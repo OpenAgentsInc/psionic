@@ -469,10 +469,10 @@ void ergo_metal_default_config(ErgoMetalConfig *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->recipe_id        = (int)COAX_ErQuantRecipe_maya_s;
     cfg->max_seq          = 32768;
-    cfg->local_ring_slots = 2048;
-    cfg->prefill_chunk    = 256;
+    cfg->local_ring_slots = 768;
+    cfg->prefill_chunk    = 512;
     cfg->spec_k           = 7;
-    cfg->dynamic_dl_gate  = true;
+    cfg->dynamic_dl_gate  = false;
     cfg->bound_kl         = 0.20;
     cfg->bound_agreement  = 0.85;
 }
@@ -870,7 +870,7 @@ int ergo_metal_open(const ErgoMetalConfig *cfg, ErgoMetalEngine **out_eng, char 
         int64_t used_so_far = (int64_t)(eng->weights_bytes + eng->dspark_bytes + eng->kv_bytes);
         int64_t headroom = ram_ceil - used_so_far;
         if (eng->prefill_chunk > 512 && headroom < (int64_t)(3ULL << 30)) eng->prefill_chunk = 512;
-        if (eng->prefill_chunk > 256 && headroom < (int64_t)(1800ULL << 20)) eng->prefill_chunk = 256;
+        if (eng->prefill_chunk > 256 && headroom < (int64_t)(512ULL << 20)) eng->prefill_chunk = 256;
     }
 
     size_t max_b = (size_t)((eng->prefill_chunk > B_VERIFY_MAX) ? eng->prefill_chunk : B_VERIFY_MAX);
