@@ -463,6 +463,52 @@ static int test_synthetic_2layer_dspark_parity(const char *metal_path, int E_tes
         fprintf(stderr, "FAIL: generate dl_gate: %s\n", err);
         return 1;
     }
+    ergo_metal_close(eng);
+
+    /* 3. Exercise B >= 16 Metal 4 Neural Accelerator BF16 prefill path (chunk=8 vs chunk=128, 72 prompt tokens) under ASan/UBSan */
+    int32_t long_prompt[72], out_pf8[8], out_pf64[8];
+    for (int i = 0; i < 72; i++) long_prompt[i] = 5 + (i * 11) % 240;
+
+    cfg.prefill_chunk = 8;
+    cfg.max_seq = 512;
+    if (ergo_metal_open(&cfg, &eng, err, sizeof(err)) != 0) {
+        fprintf(stderr, "FAIL: ergo_metal_open(chunk=8): %s\n", err);
+        return 1;
+    }
+    ergo_metal_set_spec(eng, 7, false);
+    int n_pf8 = 0;
+    ErgoGenStats st_pf8;
+    if (ergo_metal_generate(eng, long_prompt, 72, 8, out_pf8, &n_pf8, &st_pf8, NULL, NULL, err, sizeof(err)) != 0 || n_pf8 != 8) {
+        fprintf(stderr, "FAIL: generate prefill_chunk=8: %s (n=%d)\n", err, n_pf8);
+        ergo_metal_close(eng);
+        return 1;
+    }
+    ergo_metal_close(eng);
+
+    cfg.prefill_chunk = 128;
+    cfg.max_seq = 512;
+    if (ergo_metal_open(&cfg, &eng, err, sizeof(err)) != 0) {
+        fprintf(stderr, "FAIL: ergo_metal_open(chunk=128): %s\n", err);
+        return 1;
+    }
+    ergo_metal_set_spec(eng, 7, false);
+    int n_pf64 = 0;
+    ErgoGenStats st_pf64;
+    if (ergo_metal_generate(eng, long_prompt, 72, 8, out_pf64, &n_pf64, &st_pf64, NULL, NULL, err, sizeof(err)) != 0 || n_pf64 != 8) {
+        fprintf(stderr, "FAIL: generate BF16 prefill_chunk=128: %s (n=%d)\n", err, n_pf64);
+        ergo_metal_close(eng);
+        return 1;
+    }
+    int pf_match = 0;
+    for (int i = 0; i < 8; i++) if (out_pf8[i] == out_pf64[i]) pf_match++;
+    double alpha_diff = fabs(st_pf8.mean_pred_alpha - st_pf64.mean_pred_alpha);
+    fprintf(stderr, "[ergo-metal-test] E=%d qt=%u/%u chunk=8 vs chunk=128 match=%d/8 | alpha8=%.5f alpha128=%.5f diff=%.5f\n",
+            E_test, up_qt, dn_qt, pf_match, st_pf8.mean_pred_alpha, st_pf64.mean_pred_alpha, alpha_diff);
+    if (pf_match < 6 || alpha_diff > 0.02) {
+        fprintf(stderr, "FAIL: BF16 prefill or DSpark alpha diverged from chunk=8!\n");
+        ergo_metal_close(eng);
+        return 1;
+    }
 
     ergo_metal_close(eng);
     unlink(p0); unlink(p1); unlink(p2); unlink(pd); rmdir(dir);
@@ -488,9 +534,9 @@ int main(int argc, char **argv) {
     const char *metal_path = (argc > 1) ? argv[1] : "ergo-kernels.metal";
     if (test_codecs_and_prefill(metal_path) != 0) return 1;
     if (test_fp8_kv_gqa(metal_path) != 0) return 1;
-    if (test_synthetic_2layer_dspark_parity(metal_path, 32, ER_QT_IQ2_S,  ER_QT_IQ3_S)  != 0) return 1;
-    if (test_synthetic_2layer_dspark_parity(metal_path, 48, ER_QT_IQ2_S,  ER_QT_IQ3_S)  != 0) return 1;
-    if (test_synthetic_2layer_dspark_parity(metal_path, 32, ER_QT_IQ2_XS, ER_QT_IQ4_XS) != 0) return 1;
+    if (test_synthetic_2layer_dspark_parity(metal_path, 32, ER_QT_IQ2_XXS, ER_QT_IQ3_XXS) != 0) return 1;
+    if (test_synthetic_2layer_dspark_parity(metal_path, 48, ER_QT_IQ2_S,   ER_QT_IQ3_S)   != 0) return 1;
+    if (test_synthetic_2layer_dspark_parity(metal_path, 32, ER_QT_IQ2_XS,  ER_QT_IQ4_XS)  != 0) return 1;
     fprintf(stderr, "[ergo-metal-test] ALL METAL 4 CODEC (INCL. IQ2_XS/IQ4_XS), PREFILL MMA, FP8 KV, AND B=1==B=8 PARITY TESTS PASSED\n");
     return 0;
 }
