@@ -50,7 +50,8 @@ if [[ -z "$coax" ]]; then
   fi
 fi
 [[ -x "$coax" ]] || { echo "inkling-cuda-build.sh: coax not found at ${coax:-$repo/coax/bin/coax} (run coax/build.sh or set COAX)" >&2; exit 1; }
-coax_lib="$repo/coax/lib"
+coax_lib="${COAX_LIB_DIR:-$repo/coax/lib}"
+if [[ ! -d "$coax_lib" && -d "$repo/../../coax/lib" ]]; then coax_lib="$(cd "$repo/../../coax/lib" && pwd -P)"; fi
 if [[ ! -d "$coax_lib" ]]; then coax_lib="$(cd "$(dirname "$coax")/.." && pwd -P)/lib"; fi
 coax_pkg=(--pkg "coax=$coax_lib")
 target="${TARGET:-linux}"
