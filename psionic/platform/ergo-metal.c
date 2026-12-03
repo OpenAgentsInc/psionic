@@ -49,9 +49,11 @@ enum {
     EK_ATTN_GQA,
     EK_MOE_ROUTE_PLAN,
     EK_MOE_IQ2XXS,
+    EK_MOE_IQ2XS,
     EK_MOE_IQ2S,
     EK_MOE_IQ3XXS,
     EK_MOE_IQ3S,
+    EK_MOE_IQ4XS,
     EK_MOE_OTHER,
     EK_MOE_SLOT_RMS_INV,
     EK_MOE_COMBINE_SCALED,
@@ -87,9 +89,11 @@ static const char *const G_EK_NAMES[EK_COUNT] = {
     "er_attn_gqa",
     "er_moe_route_plan_nb",
     "er_moe_iq2xxs",
+    "er_moe_iq2xs",
     "er_moe_iq2s",
     "er_moe_iq3xxs",
     "er_moe_iq3s",
+    "er_moe_iq4xs",
     "er_moe_other",
     "er_moe_slot_rms_inv_nb",
     "er_moe_combine_scaled_nb",
@@ -1017,9 +1021,11 @@ static PmStatus encode_moe_proj(ErgoMetalEngine *eng, PmBatch batch, ErView w_vi
     int64_t ind_off = is_up ? 4 : 16;
     int kid = -1;
     if      (w_view.qtype == ER_QT_IQ2_XXS) kid = EK_MOE_IQ2XXS;
+    else if (w_view.qtype == ER_QT_IQ2_XS)  kid = EK_MOE_IQ2XS;
     else if (w_view.qtype == ER_QT_IQ2_S)   kid = EK_MOE_IQ2S;
     else if (w_view.qtype == ER_QT_IQ3_XXS) kid = EK_MOE_IQ3XXS;
     else if (w_view.qtype == ER_QT_IQ3_S)   kid = EK_MOE_IQ3S;
+    else if (w_view.qtype == ER_QT_IQ4_XS)  kid = EK_MOE_IQ4XS;
 
     if (kid >= 0) {
         PmArg a[13] = {

@@ -1,0 +1,523 @@
+// Authority Cloud TPU Fleet Pylon Beacon builder & GCP Spend-Guard policy.
+// Implements Milestone 4 (psionic/docs/targets/tpu.md):
+//   - Conservative ceiling spend accounting in USD cents from physical chips,
+//     hourly chip rate, and elapsed wall seconds, with 85% drain and 100% hard-stop
+//     thresholds (zero silent over-spend on burst DWS/Spot TPU slices).
+//   - Deterministic NIP-PYLON v1 (kind 30200) JCS beacon content emission with
+//     family="tpu", tiered slice HBM classification, exact slice telemetry in
+//     JCS-ordered meta, and self-verification through pb_read == PbCode.ok.
+//   - C-callable #export_c ABI consumed directly by psionic/platform/ergo-tpu-serve.cc.
+#load "admit.coax";
+#load "../pylon/beacon.coax";
+#authority;
+
+TpuSpendState :: enum u8 {
+    ok;
+    drain;
+    stop;
+    invalid;
+}
+
+TpuBeaconCode :: enum u8 {
+    ok;
+    chip;
+    topology;
+    spend;
+    identity;
+    beacon;
+    capacity;
+}
+
+TPU_SPEND_DRAIN_PCT :: 85;
+TPU_SPEND_STOP_PCT :: 100;
+TPU_MAX_BUDGET_CENTS :: 1000000000;
+TPU_MAX_HOURLY_CENTS :: 10000000;
+TPU_MAX_ELAPSED_SECS :: 31536000;
+
+TpuSpendEval :: struct {
+    state:TpuSpendState;
+    spent_cents:int;
+    remaining_cents:int;
+    utilization_pct:int;
+}
+
+TpuBeaconConfig :: struct {
+    chip_tag:u8;
+    devices:int;
+    hosts:int;
+    tp_ways:int;
+    ep_ways:int;
+    max_seq:int;
+    dspark:bool;
+    provider:string;
+    pylon:string;
+    label:string;
+    model_digest:string;
+    generation:int;
+    since:int;
+    observed_at:int;
+    ttl:int;
+    total_slots:int;
+    busy_slots:int;
+    chip_hourly_cents:int;
+    elapsed_secs:int;
+    budget_cents:int;
+}
+
+TpuBeaconResult :: struct {
+    code:TpuBeaconCode;
+    written:int;
+    status:PbStatus;
+    spend:TpuSpendEval;
+    chips:int;
+    hbm_gib:int;
+    free_slots:int;
+}
+
+TPU_TEST_PROVIDER :: "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
+TPU_TEST_DIGEST :: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+tpu_test_beacon_cfg :: ()->TpuBeaconConfig #effects(all) {
+    return TpuBeaconConfig.{
+        chip_tag=cast(u8)TpuChip.v7x,
+        devices=8,
+        hosts=1,
+        tp_ways=8,
+        ep_ways=8,
+        max_seq=20480,
+        dspark=true,
+        provider=TPU_TEST_PROVIDER,
+        pylon="ergo-v7x-4",
+        label="Ergo 1.1T Ironwood v7x-4",
+        model_digest=TPU_TEST_DIGEST,
+        generation=1,
+        since=1791380000,
+        observed_at=1791400000,
+        ttl=300,
+        total_slots=4,
+        busy_slots=1,
+        chip_hourly_cents=600,
+        elapsed_secs=3600,
+        budget_cents=150000
+    };
+}
+
+// Checks precede the implementation.
+#test "spend guard enforces conservative ceiling cents, 85% drain, 100% hard-stop, and invalid refusals" {
+    // 4 Ironwood chips @ $6.00/chip-hr ($24/hr) for 1 hour against $1,500/mo budget = 2400 cents (1%) -> ok
+    s1:=tpu_spend_eval(4,600,3600,150000);
+    #assert s1.state==TpuSpendState.ok && s1.spent_cents==2400 && s1.remaining_cents==147600 && s1.utilization_pct==1;
+
+    // Conservative ceiling: 1 second of 1 chip @ 1 cent/hr rounds up to 1 cent (never 0)
+    s_ceil:=tpu_spend_eval(1,1,1,100);
+    #assert s_ceil.state==TpuSpendState.ok && s_ceil.spent_cents==1 && s_ceil.remaining_cents==99 && s_ceil.utilization_pct==1;
+    // Exact 0 seconds or 0 hourly rate costs 0 cents
+    s_zero:=tpu_spend_eval(4,600,0,150000);
+    #assert s_zero.state==TpuSpendState.ok && s_zero.spent_cents==0 && s_zero.remaining_cents==150000 && s_zero.utilization_pct==0;
+    s_free:=tpu_spend_eval(4,0,3600,150000);
+    #assert s_free.state==TpuSpendState.ok && s_free.spent_cents==0 && s_free.remaining_cents==150000 && s_free.utilization_pct==0;
+
+    // Unbounded (budget_cents == 0) stays ok while still reporting exact spent_cents
+    s_unb:=tpu_spend_eval(4,600,3600,0);
+    #assert s_unb.state==TpuSpendState.ok && s_unb.spent_cents==2400 && s_unb.remaining_cents==0 && s_unb.utilization_pct==0;
+
+    // Exact 85% drain boundary: 8499/10000 -> ok (84%), 8500/10000 -> drain (85%), 99/100 -> drain, 100/100 -> stop
+    b8499:=tpu_spend_eval(1,8499,3600,10000);
+    #assert b8499.state==TpuSpendState.ok && b8499.spent_cents==8499 && b8499.remaining_cents==1501 && b8499.utilization_pct==84;
+    b85:=tpu_spend_eval(1,8500,3600,10000);
+    #assert b85.state==TpuSpendState.drain && b85.spent_cents==8500 && b85.remaining_cents==1500 && b85.utilization_pct==85;
+    b99:=tpu_spend_eval(1,99,3600,100);
+    #assert b99.state==TpuSpendState.drain && b99.spent_cents==99 && b99.remaining_cents==1 && b99.utilization_pct==99;
+    b100:=tpu_spend_eval(1,100,3600,100);
+    #assert b100.state==TpuSpendState.stop && b100.spent_cents==100 && b100.remaining_cents==0 && b100.utilization_pct==100;
+    b101:=tpu_spend_eval(1,101,3600,100);
+    #assert b101.state==TpuSpendState.stop && b101.spent_cents==101 && b101.remaining_cents==0 && b101.utilization_pct==100;
+
+    // Max valid bounds pass cleanly
+    s_max:=tpu_spend_eval(TPU_MAX_DEVICES,TPU_MAX_HOURLY_CENTS,TPU_MAX_ELAPSED_SECS,TPU_MAX_BUDGET_CENTS);
+    #assert s_max.state==TpuSpendState.stop && s_max.spent_cents>0 && s_max.utilization_pct==100;
+
+    // Invalid inputs refused atomically
+    #assert tpu_spend_eval(0,600,3600,150000).state==TpuSpendState.invalid;
+    #assert tpu_spend_eval(TPU_MAX_DEVICES+1,600,3600,150000).state==TpuSpendState.invalid;
+    #assert tpu_spend_eval(4,-1,3600,150000).state==TpuSpendState.invalid;
+    #assert tpu_spend_eval(4,TPU_MAX_HOURLY_CENTS+1,3600,150000).state==TpuSpendState.invalid;
+    #assert tpu_spend_eval(4,600,-1,150000).state==TpuSpendState.invalid;
+    #assert tpu_spend_eval(4,600,TPU_MAX_ELAPSED_SECS+1,150000).state==TpuSpendState.invalid;
+    #assert tpu_spend_eval(4,600,3600,-1).state==TpuSpendState.invalid;
+    #assert tpu_spend_eval(4,600,3600,TPU_MAX_BUDGET_CENTS+1).state==TpuSpendState.invalid;
+}
+
+#test "TPU beacon builder emits pb_read-admitted JCS JSON across chip families and spend states" {
+    out:[4096]u8;
+    cfg:=tpu_test_beacon_cfg();
+    r:=tpu_beacon_content(cfg,out[..]);
+    #assert r.code==TpuBeaconCode.ok && r.written>0 && r.status==PbStatus.online;
+    #assert r.chips==4 && r.hbm_gib==768 && r.free_slots==3 && r.spend.state==TpuSpendState.ok && r.spend.spent_cents==2400;
+    body:=cast(string)out[0..<r.written];
+    #assert pb_find(body,"\"family\":\"tpu\",\"memory_gb\":512,\"tier\":\"xl\"");
+    #assert pb_find(body,"\"backend\":\"psionic-tpu-zero-python\",\"budget_usd_cents\":150000,\"chip\":\"v7x\",\"chips\":4,\"devices\":8,\"dspark\":true,\"ep\":8,\"hbm_gib\":768,\"max_ctx\":20480,\"spend_state\":\"ok\",\"spend_usd_cents\":2400,\"tp\":8");
+    #assert pb_find(body,"\"slots\":{\"free\":3,\"total\":4},\"status\":\"online\"");
+    #assert pb_find(body,"\"capability\":\"f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9:pylon/tpu-ergo\"");
+    #assert pb_find(body,"\"price_hint_msat\":null");
+    #assert pb_find(body,"\"model\":\"ergo-1.1t@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"");
+
+    // Re-read with pb_read using a matching 64-hex x digest to prove NIP-PYLON v1 validity
+    tags:[512]u8;
+    tn:=json_raw(tags[..],0,"[[\"d\",\"ergo-v7x-4\"],[\"t\",\"oa:pylon-beacon:v1\"],[\"x\",\"");
+    tn=json_raw(tags[..],tn,PB_X);
+    tn=json_raw(tags[..],tn,"\"],[\"expiration\",\"1791400300\"]]");
+    rd:=pb_read(PB_KIND,TPU_TEST_PROVIDER,cast(string)tags[0..<tn],body,PB_X);
+    #assert rd.code==PbCode.ok && rd.family=="tpu" && rd.tier=="xl" && rd.memory_gb==512 && rd.free==3 && rd.total==4 && rd.status==PbStatus.online;
+    #assert rd.generation==1 && rd.since==1791380000;
+
+    // Drain (>=85%) forces status=draining and free_slots=0 even when total_slots > busy_slots
+    cfg_dr:=cfg;cfg_dr.budget_cents=2800; // 2400/2800 = 85.7% -> drain
+    r_dr:=tpu_beacon_content(cfg_dr,out[..]);
+    #assert r_dr.code==TpuBeaconCode.ok && r_dr.status==PbStatus.draining && r_dr.free_slots==0 && r_dr.spend.state==TpuSpendState.drain;
+    #assert pb_find(cast(string)out[0..<r_dr.written],"\"spend_state\":\"drain\"");
+    #assert pb_find(cast(string)out[0..<r_dr.written],"\"slots\":{\"free\":0,\"total\":4},\"status\":\"draining\"");
+
+    // Hard-stop (>=100%) forces status=offline and free_slots=0
+    cfg_st:=cfg;cfg_st.budget_cents=2400; // 100% -> stop
+    r_st:=tpu_beacon_content(cfg_st,out[..]);
+    #assert r_st.code==TpuBeaconCode.ok && r_st.status==PbStatus.offline && r_st.free_slots==0 && r_st.spend.state==TpuSpendState.stop;
+    #assert pb_find(cast(string)out[0..<r_st.written],"\"spend_state\":\"stop\"");
+    #assert pb_find(cast(string)out[0..<r_st.written],"\"slots\":{\"free\":0,\"total\":4},\"status\":\"offline\"");
+
+    // All 4 chip families emit expected chip names, HBM GiB, and tiers (including dspark=false)
+    c_v5e:=cfg;c_v5e.chip_tag=cast(u8)TpuChip.v5e;c_v5e.devices=1;c_v5e.hosts=1;c_v5e.tp_ways=1;c_v5e.ep_ways=1;c_v5e.dspark=false;c_v5e.busy_slots=4;
+    r_v5e:=tpu_beacon_content(c_v5e,out[..]);
+    #assert r_v5e.code==TpuBeaconCode.ok && r_v5e.chips==1 && r_v5e.hbm_gib==16 && r_v5e.free_slots==0;
+    #assert pb_find(cast(string)out[0..<r_v5e.written],"\"family\":\"tpu\",\"memory_gb\":16,\"tier\":\"small\"");
+    #assert pb_find(cast(string)out[0..<r_v5e.written],"\"chip\":\"v5e\",\"chips\":1,\"devices\":1,\"dspark\":false");
+
+    c_v6e:=cfg;c_v6e.chip_tag=cast(u8)TpuChip.v6e;c_v6e.devices=1;c_v6e.hosts=1;c_v6e.tp_ways=1;c_v6e.ep_ways=1;
+    r_v6e:=tpu_beacon_content(c_v6e,out[..]);
+    #assert r_v6e.code==TpuBeaconCode.ok && r_v6e.chips==1 && r_v6e.hbm_gib==32;
+    #assert pb_find(cast(string)out[0..<r_v6e.written],"\"family\":\"tpu\",\"memory_gb\":32,\"tier\":\"medium\"");
+    #assert pb_find(cast(string)out[0..<r_v6e.written],"\"chip\":\"v6e\"");
+
+    c_v5p:=cfg;c_v5p.chip_tag=cast(u8)TpuChip.v5p;c_v5p.devices=128;c_v5p.hosts=32;c_v5p.tp_ways=16;c_v5p.ep_ways=128;
+    r_v5p:=tpu_beacon_content(c_v5p,out[..]);
+    #assert r_v5p.code==TpuBeaconCode.ok && r_v5p.chips==128 && r_v5p.hbm_gib==12160;
+    #assert pb_find(cast(string)out[0..<r_v5p.written],"\"chip\":\"v5p\",\"chips\":128,\"devices\":128");
+    #assert pb_find(cast(string)out[0..<r_v5p.written],"\"hbm_gib\":12160");
+
+    // 1-chip v5p (95 GiB -> memory_gb=64, tier=medium; 2-chip v5p = 190 GiB -> memory_gb=128, tier=large)
+    c_v5p1:=cfg;c_v5p1.chip_tag=cast(u8)TpuChip.v5p;c_v5p1.devices=1;c_v5p1.hosts=1;c_v5p1.tp_ways=1;c_v5p1.ep_ways=1;
+    #assert pb_find(cast(string)out[0..<tpu_beacon_content(c_v5p1,out[..]).written],"\"family\":\"tpu\",\"memory_gb\":64,\"tier\":\"medium\"");
+    c_v5p2:=c_v5p1;c_v5p2.devices=2;c_v5p2.tp_ways=2;c_v5p2.ep_ways=2;
+    #assert pb_find(cast(string)out[0..<tpu_beacon_content(c_v5p2,out[..]).written],"\"family\":\"tpu\",\"memory_gb\":128,\"tier\":\"large\"");
+}
+
+#test "TPU beacon builder refuses invalid chip, topology, spend, identity, beacon fields, and small buffers" {
+    out:[4096]u8;
+    base:=tpu_test_beacon_cfg();
+
+    // Unknown chip tag
+    bad:=base;bad.chip_tag=4;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.chip;
+
+    // Topology faults & exact boundaries
+    bad=base;bad.devices=0;bad.hosts=1;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.topology;
+    bad=base;bad.chip_tag=cast(u8)TpuChip.v5e;bad.devices=TPU_MAX_DEVICES;bad.hosts=512;bad.tp_ways=8;bad.ep_ways=8;
+    #assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.ok;
+    bad.devices=TPU_MAX_DEVICES+1;bad.hosts=TPU_MAX_DEVICES+1;
+    #assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.topology;
+    bad=base;bad.devices=1;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.topology; // v7x needs even devices
+    bad=base;bad.hosts=0;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.topology;
+    bad=base;bad.hosts=9;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.topology;
+    bad=base;bad.hosts=3;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.topology;
+    bad=base;bad.devices=16;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.topology; // >8/host on v7x (base.hosts==1)
+    bad=base;bad.devices=16;bad.hosts=2;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.ok; // exact 8/host on v7x
+    bad=base;bad.tp_ways=0;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.topology;
+    bad=base;bad.tp_ways=9;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.topology;
+    bad=base;bad.ep_ways=0;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.topology;
+    bad=base;bad.ep_ways=9;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.topology;
+    bad=base;bad.max_seq=511;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.topology;
+    bad=base;bad.max_seq=512;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.ok;
+
+    // Spend faults
+    bad=base;bad.budget_cents=-1;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.spend;
+    bad=base;bad.elapsed_secs=-1;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.spend;
+
+    // Identity faults
+    bad=base;bad.provider="not-hex";#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.identity;
+    bad=base;bad.model_digest="bad-digest";#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.identity;
+
+    // Beacon field faults & exact boundaries (ttl, slots, slug, since > observed_at)
+    bad=base;bad.ttl=0;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.beacon;
+    bad=base;bad.ttl=301;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.beacon;
+    bad=base;bad.total_slots=0;bad.busy_slots=0;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.beacon;
+    bad=base;bad.total_slots=1;bad.busy_slots=0;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.ok;
+    bad=base;bad.total_slots=PB_SLOTS;bad.busy_slots=0;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.ok;
+    bad=base;bad.total_slots=PB_SLOTS+1;bad.busy_slots=0;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.beacon;
+    bad=base;bad.busy_slots=-1;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.beacon;
+    bad=base;bad.busy_slots=5;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.beacon;
+    bad=base;bad.pylon="BAD_SLUG";#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.beacon;
+    long_slug:[480]u8;for i:0..<480 {long_slug[i]='a';}
+    bad=base;bad.pylon=cast(string)long_slug[..];#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.beacon;
+    bad=base;bad.since=base.observed_at+1;#assert tpu_beacon_content(bad,out[..]).code==TpuBeaconCode.beacon;
+
+    // Capacity refusal when output buffer is too small
+    #assert tpu_beacon_content(base,out[0..<128]).code==TpuBeaconCode.capacity;
+
+    // Raw C-export wrappers match exact typed functions
+    ev:=tpu_spend_eval_raw(4,600,3600,150000);
+    #assert ev.state==TpuSpendState.ok && ev.spent_cents==2400 && ev.remaining_cents==147600;
+    pb_p:[64]u8;np:=json_raw(pb_p[..],0,TPU_TEST_PROVIDER);
+    pb_s:[32]u8;ns:=json_raw(pb_s[..],0,"ergo-v7x-4");
+    pb_l:[32]u8;nl:=json_raw(pb_l[..],0,"Ergo 1.1T");
+    pb_d:[64]u8;nd:=json_raw(pb_d[..],0,TPU_TEST_DIGEST);
+    rb:=tpu_beacon_build_raw(
+        cast(u8)TpuChip.v7x,8,1,8,8,20480,true,
+        pb_p[0..<np],pb_s[0..<ns],pb_l[0..<nl],
+        pb_d[0..<nd],1,1791380000,1791400000,300,4,1,600,3600,150000,out[..]
+    );
+    #assert rb.code==TpuBeaconCode.ok && rb.written>0 && rb.status==PbStatus.online && rb.free_slots==3;
+}
+
+#forall "spend guard utilization is monotonic across elapsed hours" hrs:0..<12 {
+    e0:=tpu_spend_eval(4,600,hrs*3600,24000);
+    e1:=tpu_spend_eval(4,600,(hrs+1)*3600,24000);
+    #assert e1.spent_cents>e0.spent_cents;
+    #assert e1.utilization_pct>=e0.utilization_pct;
+    #assert cast(int)e1.state>=cast(int)e0.state;
+}
+
+// ---- Implementation
+
+tpu_spend_state_name :: (s:TpuSpendState)->string #effects(all) {
+    names:=[4]string.["ok","drain","stop","invalid"];
+    return names[cast(int)s];
+}
+
+tpu_spend_eval :: (chips:int,chip_hourly_cents:int,elapsed_secs:int,budget_cents:int)->TpuSpendEval #export_c #effects(all) {
+    bad:=TpuSpendEval.{state=TpuSpendState.invalid};
+    if chips<1 || chips>TPU_MAX_DEVICES {return bad;}
+    if chip_hourly_cents<0 || chip_hourly_cents>TPU_MAX_HOURLY_CENTS {return bad;}
+    if elapsed_secs<0 || elapsed_secs>TPU_MAX_ELAPSED_SECS {return bad;}
+    if budget_cents<0 || budget_cents>TPU_MAX_BUDGET_CENTS {return bad;}
+
+    // Exact ceiling division in cents without 64-bit overflow:
+    // chips <= 4096, chip_hourly_cents <= 1e7, elapsed_secs <= 3.1536e7
+    // => split elapsed_secs = hours * 3600 + rem so every product stays << INT64_MAX.
+    rate_per_hour:=chips*chip_hourly_cents;
+    hours:=elapsed_secs/3600;
+    rem:=elapsed_secs%3600;
+    rem_cents:=(rate_per_hour*rem+3599)/3600;
+    spent:=hours*rate_per_hour+rem_cents;
+
+    if budget_cents==0 {
+        return TpuSpendEval.{state=TpuSpendState.ok,spent_cents=spent,remaining_cents=0,utilization_pct=0};
+    }
+    if spent>=budget_cents {
+        return TpuSpendEval.{state=TpuSpendState.stop,spent_cents=spent,remaining_cents=0,utilization_pct=TPU_SPEND_STOP_PCT};
+    }
+    rem_budget:=budget_cents-spent;
+    pct:=(spent*100)/budget_cents;
+    st:=ifx spent*100>=budget_cents*TPU_SPEND_DRAIN_PCT then TpuSpendState.drain else TpuSpendState.ok;
+    return TpuSpendEval.{state=st,spent_cents=spent,remaining_cents=rem_budget,utilization_pct=pct};
+}
+
+tpu_spend_eval_raw :: (chips:int,chip_hourly_cents:int,elapsed_secs:int,budget_cents:int)->TpuSpendEval #export_c #effects(all) {
+    return tpu_spend_eval(chips,chip_hourly_cents,elapsed_secs,budget_cents);
+}
+
+tpu_beacon_content :: (cfg:TpuBeaconConfig,out:[]u8)->TpuBeaconResult #effects(all) {
+    res:TpuBeaconResult;
+    if !tpu_chip_known(cfg.chip_tag) {
+        res.code=TpuBeaconCode.chip;
+        return res;
+    }
+    chip:=cast(TpuChip)cfg.chip_tag;
+    spec:=tpu_chip_spec(chip);
+    if cfg.devices<1 || cfg.devices>TPU_MAX_DEVICES || (cfg.devices%spec.devices_per_chip)!=0 {
+        res.code=TpuBeaconCode.topology;
+        return res;
+    }
+    if cfg.hosts<1 || cfg.hosts>cfg.devices || (cfg.devices%cfg.hosts)!=0 {
+        res.code=TpuBeaconCode.topology;
+        return res;
+    }
+    if (cfg.devices/cfg.hosts)>spec.devices_per_host {
+        res.code=TpuBeaconCode.topology;
+        return res;
+    }
+    if cfg.tp_ways<1 || cfg.tp_ways>cfg.devices || cfg.ep_ways<1 || cfg.ep_ways>cfg.devices || cfg.max_seq<512 {
+        res.code=TpuBeaconCode.topology;
+        return res;
+    }
+
+    chips:=cfg.devices/spec.devices_per_chip;
+    sp:=tpu_spend_eval(chips,cfg.chip_hourly_cents,cfg.elapsed_secs,cfg.budget_cents);
+    if sp.state==TpuSpendState.invalid {
+        res.code=TpuBeaconCode.spend;
+        return res;
+    }
+
+    if !pt_hex64(cfg.provider) || !pt_hex64(cfg.model_digest) {
+        res.code=TpuBeaconCode.identity;
+        return res;
+    }
+
+    valid_until:=pb_valid_until(cfg.observed_at,cfg.ttl);
+    if valid_until<0 { // mutant: equivalent // pb_valid_until returns -1 on invalid ttl/time or >= 1 on valid input
+        res.code=TpuBeaconCode.beacon;
+        return res;
+    }
+    if cfg.total_slots<1 || cfg.busy_slots<0 || cfg.busy_slots>cfg.total_slots {
+        res.code=TpuBeaconCode.beacon;
+        return res;
+    }
+
+    hbm_gib:=(cfg.devices*spec.hbm_per_device_bytes)/(1024*1024*1024);
+    mem_gb:=pb_memory_gb(hbm_gib);
+    tier:=pb_tier("tpu",hbm_gib);
+
+    status:=ifx sp.state==TpuSpendState.ok then PbStatus.online else ifx sp.state==TpuSpendState.drain then PbStatus.draining else PbStatus.offline;
+    free_slots:=ifx sp.state==TpuSpendState.ok then cfg.total_slots-cfg.busy_slots else 0;
+
+    // JCS-ordered meta object (keys strictly alphabetical).
+    meta_buf:[512]u8;
+    mn:=json_raw(meta_buf[..],0,"{\"backend\":\"psionic-tpu-zero-python\",\"budget_usd_cents\":");
+    mn=json_write_int(meta_buf[..],mn,cfg.budget_cents);
+    mn=json_raw(meta_buf[..],mn,",\"chip\":\"");
+    mn=json_raw(meta_buf[..],mn,tpu_chip_name(chip));
+    mn=json_raw(meta_buf[..],mn,"\",\"chips\":");
+    mn=json_write_int(meta_buf[..],mn,chips);
+    mn=json_raw(meta_buf[..],mn,",\"devices\":");
+    mn=json_write_int(meta_buf[..],mn,cfg.devices);
+    mn=json_raw(meta_buf[..],mn,",\"dspark\":");
+    mn=json_raw(meta_buf[..],mn,ifx cfg.dspark then "true" else "false");
+    mn=json_raw(meta_buf[..],mn,",\"ep\":");
+    mn=json_write_int(meta_buf[..],mn,cfg.ep_ways);
+    mn=json_raw(meta_buf[..],mn,",\"hbm_gib\":");
+    mn=json_write_int(meta_buf[..],mn,hbm_gib);
+    mn=json_raw(meta_buf[..],mn,",\"max_ctx\":");
+    mn=json_write_int(meta_buf[..],mn,cfg.max_seq);
+    mn=json_raw(meta_buf[..],mn,",\"spend_state\":\"");
+    mn=json_raw(meta_buf[..],mn,tpu_spend_state_name(sp.state));
+    mn=json_raw(meta_buf[..],mn,"\",\"spend_usd_cents\":");
+    mn=json_write_int(meta_buf[..],mn,sp.spent_cents);
+    mn=json_raw(meta_buf[..],mn,",\"tp\":");
+    mn=json_write_int(meta_buf[..],mn,cfg.tp_ways);
+    mn=json_raw(meta_buf[..],mn,"}");
+
+    cap_buf:[96]u8;
+    cn:=json_raw(cap_buf[..],0,cfg.provider);
+    cn=json_raw(cap_buf[..],cn,":pylon/tpu-ergo");
+
+    mod_buf:[96]u8;
+    mdn:=json_raw(mod_buf[..],0,"ergo-1.1t@sha256:");
+    mdn=json_raw(mod_buf[..],mdn,cfg.model_digest);
+
+    lanes:=[2]string.["cj-conversation","cj-execution"];
+    services:=[1]PbService.[PbService.{
+        capability=cast(string)cap_buf[0..<cn],
+        model=cast(string)mod_buf[0..<mdn],
+        lanes=lanes[..],
+        offering="",
+        price=-1
+    }];
+    settlement:=[1]string.["free-v1"];
+    pools:[1]string;
+
+    b:=PbBeacon.{
+        provider=cfg.provider,
+        pylon=cfg.pylon,
+        label=cfg.label,
+        status=status,
+        generation=cfg.generation,
+        since=cfg.since,
+        observed_at=cfg.observed_at,
+        valid_until=valid_until,
+        hardware=PbClass.{family="tpu",tier=tier,memory_gb=mem_gb},
+        total=cfg.total_slots,
+        free=free_slots,
+        services=services[..],
+        settlement=settlement[..],
+        pools=pools[0..<0],
+        meta=cast(string)meta_buf[0..<mn]
+    };
+
+    n:=pb_content(b,out);
+    if n<0 { // mutant: equivalent // pb_content returns -1 on overflow or > 200 bytes on valid beacon
+        res.code=TpuBeaconCode.capacity;
+        return res;
+    }
+
+    // Self-verify emitted JSON through #authority pb_read so invalid beacons can never be emitted.
+    tags_buf:[512]u8;
+    tn:=json_raw(tags_buf[..],0,"[[\"d\",");
+    tn=json_write_string(tags_buf[..],tn,cfg.pylon);
+    tn=json_raw(tags_buf[..],tn,"],[\"t\",\"oa:pylon-beacon:v1\"],[\"x\",\"");
+    tn=json_raw(tags_buf[..],tn,PB_X);
+    tn=json_raw(tags_buf[..],tn,"\"],[\"expiration\",\"");
+    tn=json_write_int(tags_buf[..],tn,valid_until);
+    tn=json_raw(tags_buf[..],tn,"\"]]");
+    if tn<0 { // mutant: equivalent // json_raw returns -1 on overflow or > 90 bytes on valid tags
+        res.code=TpuBeaconCode.beacon;
+        return res;
+    }
+    if pb_read(PB_KIND,cfg.provider,cast(string)tags_buf[0..<tn],cast(string)out[0..<n],PB_X).code!=PbCode.ok {
+        res.code=TpuBeaconCode.beacon;
+        return res;
+    }
+
+    res.written=n;
+    res.status=status;
+    res.spend=sp;
+    res.chips=chips;
+    res.hbm_gib=hbm_gib;
+    res.free_slots=free_slots;
+    return res;
+}
+
+tpu_beacon_build_raw :: (
+    chip_tag:u8,
+    devices:int,
+    hosts:int,
+    tp_ways:int,
+    ep_ways:int,
+    max_seq:int,
+    dspark:bool,
+    provider:[]u8,
+    pylon:[]u8,
+    label:[]u8,
+    model_digest:[]u8,
+    generation:int,
+    since:int,
+    observed_at:int,
+    ttl:int,
+    total_slots:int,
+    busy_slots:int,
+    chip_hourly_cents:int,
+    elapsed_secs:int,
+    budget_cents:int,
+    out:[]u8
+)->TpuBeaconResult #export_c #effects(all) {
+    cfg:=TpuBeaconConfig.{
+        chip_tag=chip_tag,
+        devices=devices,
+        hosts=hosts,
+        tp_ways=tp_ways,
+        ep_ways=ep_ways,
+        max_seq=max_seq,
+        dspark=dspark,
+        provider=cast(string)provider,
+        pylon=cast(string)pylon,
+        label=cast(string)label,
+        model_digest=cast(string)model_digest,
+        generation=generation,
+        since=since,
+        observed_at=observed_at,
+        ttl=ttl,
+        total_slots=total_slots,
+        busy_slots=busy_slots,
+        chip_hourly_cents=chip_hourly_cents,
+        elapsed_secs=elapsed_secs,
+        budget_cents=budget_cents
+    };
+    return tpu_beacon_content(cfg,out);
+}

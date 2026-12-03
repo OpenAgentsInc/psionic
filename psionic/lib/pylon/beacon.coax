@@ -152,7 +152,7 @@ pb_cases :: (lo:int,hi:int) #effects(all) {
         "\"class\":{","\"slots\":{","\"class\":{\"family\":\"gpu\",\"memory_gb\":16,\"tier\":\"medium\"}","\"since\":1791380000","\"generation\":7","\"pools\":[]","\"status\":\"online\""];
     tos:=[50]string.["\"v\":\"openagents.pylon-beacon.v2\"","\"v\":1","\"requires\":[\"x\"]","\"requires\":{}","\"pylon\":\"Studio\"","\"pylon\":7",
         "\"label\":\"0123456789012345678901234567890123456789012345678901234567890123x\"","\"label\":null","\"status\":\"busy\"","\"status\":1","\"generation\":-1","\"generation\":\"7\"","\"since\":1791400001","\"since\":1.5",
-        "\"valid_until\":1791400301","\"valid_until\":1791399999","\"family\":\"tpu\"","\"tier\":\"huge\"","\"memory_gb\":24","\"memory_gb\":\"16\"",
+        "\"valid_until\":1791400301","\"valid_until\":1791399999","\"family\":\"asic\"","\"tier\":\"huge\"","\"memory_gb\":24","\"memory_gb\":\"16\"",
         "\"slots\":{\"free\":2,\"total\":1}","\"slots\":{\"free\":65,\"total\":65}","\"slots\":{\"free\":-1,\"total\":1}","\"slots\":{\"free\":1}","\"lanes\":[]","\"lanes\":[\"cj-decision\",\"cj-decision\"]",
         "\"lanes\":[\"cj-agents\"]","\"offering\":7","\"price_hint_msat\":-1","\"price_hint_msat\":\"1\"","\"model\":\"elephant-1@sha257:","\"settlement\":[]","\"settlement\":[\"free-v1\",\"free-v1\"]","\"settlement\":[1]",
         "\"pools\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\"]","\"pools\":[\"A\"]","\"pools\":[],\"pools\":[]","\"class\":{\"family\":\"gpu\",\"family\":\"gpu\",","\"services\":[","\"services\":[{\"x\":1,","\"capability\":\"e9308a","\"lanes\":[\"cj-decision\"],\"lanes\":[\"cj-decision\"],","\"group\":{},\"label\":\"Studio GPU\"",
@@ -228,7 +228,7 @@ pb_many :: (out:[]u8,what:int,n:int)->string #effects(all) {
     c2:[2048]u8;seven:=pb_case(c2[..],"\"pylon\":\"studio-gpu\"","\"pylon\":7");
     #assert pb_read(30200,PB_KEY,"[[\"d\",\"7\"],[\"t\",\"oa:pylon-beacon:v1\"],[\"x\",\"1111111111111111111111111111111111111111111111111111111111111111\"],[\"expiration\",\"1791400300\"]]",seven,PB_X).code==PbCode.slug;
     #assert pb_read(30200,PB_KEY,pb_tags_for(tags[..],PB_CONTENT,"0",""),PB_CONTENT,PB_X).code==PbCode.expiration;
-    for fam:[3]string.["unified-memory","cpu","gpu"] {
+    for fam:[4]string.["unified-memory","cpu","gpu","tpu"] {
         cls:[96]u8;q:=json_raw(cls[..],0,"\"family\":\"");q=json_raw(cls[..],q,fam);q=json_raw(cls[..],q,"\"");
         #assert pb_code(pb_case(c[..],"\"family\":\"gpu\"",cast(string)cls[0..<q]))==PbCode.ok;
     }
@@ -276,7 +276,8 @@ pb_many :: (out:[]u8,what:int,n:int)->string #effects(all) {
     #assert pb_tier("unified-memory",15)=="small" && pb_tier("unified-memory",16)=="medium" && pb_tier("unified-memory",31)=="medium" && pb_tier("unified-memory",32)=="large" && pb_tier("unified-memory",95)=="large" && pb_tier("unified-memory",96)=="xl";
     #assert pb_tier("gpu",11)=="small" && pb_tier("gpu",12)=="medium" && pb_tier("gpu",23)=="medium" && pb_tier("gpu",24)=="large" && pb_tier("gpu",47)=="large" && pb_tier("gpu",48)=="xl";
     #assert pb_tier("cpu",7)=="small" && pb_tier("cpu",8)=="medium" && pb_tier("cpu",15)=="medium" && pb_tier("cpu",16)=="large" && pb_tier("cpu",63)=="large" && pb_tier("cpu",64)=="xl";
-    #assert pb_tier("tpu",64)=="" && pb_tier("gpu",-1)=="" && pb_tier("gpu",0)=="small";
+    #assert pb_tier("tpu",31)=="small" && pb_tier("tpu",32)=="medium" && pb_tier("tpu",95)=="medium" && pb_tier("tpu",96)=="large" && pb_tier("tpu",511)=="large" && pb_tier("tpu",512)=="xl";
+    #assert pb_tier("tpu",0)=="small" && pb_tier("tpu",-1)=="" && pb_tier("asic",64)=="" && pb_tier("gpu",-1)=="" && pb_tier("gpu",0)=="small";
     #assert pb_memory_gb(7)==-1 && pb_memory_gb(8)==8 && pb_memory_gb(15)==8 && pb_memory_gb(16)==16 && pb_memory_gb(24)==16 && pb_memory_gb(511)==256 && pb_memory_gb(512)==512 && pb_memory_gb(4096)==512;
 }
 #forall "freshness: future, stale, rollback and newer by the reader's clock" lag: -32..<-28, held: 0..<3 {
@@ -359,10 +360,10 @@ pb_identity_name :: (identity:string)->string #effects(all) {at:=pb_index(identi
 pb_capability :: (out:[]u8,provider:string)->int #effects(all) {
     if !pt_hex64(provider) {return -1;}n:=json_raw(out,0,provider);return json_raw(out,n,":pylon/decision");
 }
-// tier from the family's measure: unified-memory and gpu in GB, cpu in cores.
+// tier from the family's measure: unified-memory, gpu and tpu in GB, cpu in cores.
 pb_tier :: (family:string,amount:int)->string #effects(all) {
     bands:=[3]int.[16,32,96];
-    if family=="gpu" {bands=[3]int.[12,24,48];}else if family=="cpu" {bands=[3]int.[8,16,64];}else if family!="unified-memory" {return "";}
+    if family=="gpu" {bands=[3]int.[12,24,48];}else if family=="cpu" {bands=[3]int.[8,16,64];}else if family=="tpu" {bands=[3]int.[32,96,512];}else if family!="unified-memory" {return "";}
     if amount<0 {return "";}if amount<bands[0] {return "small";}if amount<bands[1] {return "medium";}if amount<bands[2] {return "large";}return "xl";
 }
 // memory_gb: 8 to 512 in powers of two, rounded down; -1 under 8.
@@ -435,7 +436,7 @@ pb_class :: (j:[]Json,r:[]PbRead)->bool #effects(all) {
         else {return false;}
     }
     f:=r[0].family;tier:=r[0].tier;
-    if !memory || !(f=="unified-memory" || f=="gpu" || f=="cpu") {return false;}
+    if !memory || !(f=="unified-memory" || f=="gpu" || f=="cpu" || f=="tpu") {return false;}
     return tier=="small" || tier=="medium" || tier=="large" || tier=="xl";
 }
 pb_slots :: (j:[]Json,r:[]PbRead)->bool #effects(all) {

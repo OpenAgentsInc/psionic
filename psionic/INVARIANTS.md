@@ -2168,6 +2168,21 @@ parity.
   F32 collectives (`--bf16-ar` opt-in only) achieving 150/150 exact greedy
   parity vs `B=1` on live `v5p-256` (`335.23 tok/s`) and `337.19 tok/s` /
   `26.08 ms` live HTTP SSE TTFT on Trillium `v6e-128`.
+- **Milestone 4 TPU Pylon Beacon & Spend-Guard (`psionic#1163`)**:
+  `psionic/lib/pytorch-audit.coax` (`PaDevice.tpu`), `psionic/lib/pylon/beacon.coax`
+  (`"tpu"` family & `[32, 96, 512]` GiB tier bands), and `psionic/lib/tpu/beacon.coax`
+  (`#authority`, 0 surviving mutants) enforce conservative ceiling USD-cent
+  accounting (`85%` drain -> `status="draining"`, `free=0`; `100%` stop ->
+  `status="offline"`, `free=0`, HTTP `503` on `/v1/chat/completions`) and
+  self-verify every emitted kind-30200 JCS payload through `pb_read == PbCode.ok`.
+- **Complete Track 1 Sub-4-Bit Metal 4 Codec Coverage (`psionic#1163`)**:
+  `psionic/lib/ergo/quant-recipe.coax` (`er_recipe_layer_qtypes`,
+  `er_select_mac512_recipe`, 0 surviving mutants), `psionic/lib/ergo/metal-kernels.coax`
+  (`er_moe_iq2xs`, `er_moe_iq4xs`, plus `qtype` 17 & 23 in `er_any_matvec_nb`,
+  `er_mm_prefill_any`, `er_mm_moe_grouped`), and `psionic/platform/ergo-metal.c`
+  execute all 8 Track 1 single-512GB-Mac recipes natively on Metal 4, verified
+  against `#authority kq_decode` (`rel_l2 < 1e-5`) and 2-layer Ergo+DSpark
+  `B=1 == B=8` greedy parity on Apple Silicon under ASan/UBSan.
 
 ## Quantized Olmicro Split-K FlashDecoding & FP32 GDN Recurrent State (#14272)
 

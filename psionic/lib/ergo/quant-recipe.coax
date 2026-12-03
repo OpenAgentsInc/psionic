@@ -96,6 +96,20 @@ ErDistillSplitAdmit :: struct {
     leak_row:int;
 }
 
+ErLayerQtypes :: struct {
+    up_qtype:int;
+    down_qtype:int;
+}
+
+ErMac512Choice :: struct {
+    status:ErQuantStatus;
+    recipe:ErQuantRecipe;
+    plan:ErQuantPlan;
+    admit:ErMetalAdmit;
+}
+
+ER_QT_MXFP4_ID :: 100;
+
 // Checks precede the implementation.
 #test "official 1,275-tensor checkpoint accounts for ER_TOTAL_BYTES = 625,993,710,592 with Diff == 0" {
     #assert er_official_bytes()==ER_TOTAL_BYTES;
@@ -416,6 +430,70 @@ ErDistillSplitAdmit :: struct {
     #assert er_dspark_calib_admit(nan_v, 0.75, 4.8) == ErQuantStatus.calibration_gate;
     #assert er_dspark_calib_admit(0.75, nan_v, 4.8) == ErQuantStatus.calibration_gate;
     #assert er_dspark_calib_admit(0.75, 0.75, nan_v) == ErQuantStatus.calibration_gate;
+}
+
+#forall "er_recipe_layer_qtypes matches er_expert_bytes via kq_plan for all 8 recipes and outer/inner layers" r:0..<8,o:0..<2 {
+    rec:=cast(ErQuantRecipe)r;
+    outer:=o==1;
+    qt:=er_recipe_layer_qtypes(rec,outer);
+    up_b:=ifx qt.up_qtype==ER_QT_MXFP4_ID then er_mxfp4_mat_bytes(ER_MOE_INTER,ER_HIDDEN_B32)
+          else er_lattice_mat_bytes(ER_MOE_INTER,ER_HIDDEN_B256,kq_plan(qt.up_qtype,1,256).block_bytes);
+    dn_b:=ifx qt.down_qtype==ER_QT_MXFP4_ID then er_mxfp4_mat_bytes(ER_HIDDEN,ER_MOE_INTER_B32)
+          else er_lattice_mat_bytes(ER_HIDDEN,ER_MOE_INTER_B256,kq_plan(qt.down_qtype,1,256).block_bytes);
+    #assert up_b+dn_b==er_expert_bytes(rec,outer);
+}
+
+#test "er_select_mac512_recipe picks highest-quality admitted full-1.1T recipe for 512 GB Mac Studio and tighter hosts" {
+    // 512 GB Mac Studio (448 GiB = 481,036,337,152 B working set, 420 GiB = 450,971,566,080 B avail RAM)
+    // At 32K FP8 KV + DSpark Q8_0 (~5.3 GB) + 2 GB scratch: maya_m (413.5 GB + 7.3 GB = 420.8 GB) fits!
+    mac512:=ErMetalHost.{
+        max_buffer_bytes=86586540032,
+        metal_working_set=481036337152,
+        avail_ram_bytes=450971566080,
+        needed_new_disk_bytes=0,
+        free_disk_bytes=107374182400
+    };
+    bound:=QzBound.{kl=0.25,agreement=0.80};
+    card:=QzCard.{status=QzStatus.ok,items=512,bytes=379658042368,kl=0.09,kl_high=0.11,agreement=0.91,agreement_low=0.88,promoted=true};
+
+    c_m:=er_select_mac512_recipe(mac512,32768,1024,true,true,2147483648,card,bound);
+    #assert c_m.status==ErQuantStatus.ok && c_m.recipe==ErQuantRecipe.maya_m && c_m.plan.num_experts==256 && c_m.admit.shard_buffers==65;
+
+    // With 400 GB available RAM -> steps down to maya_s (379.7 GB + ~7.3 GB = 387.0 GB <= 400 GB)
+    h400:=mac512;h400.avail_ram_bytes=400000000000;
+    c_s:=er_select_mac512_recipe(h400,32768,1024,true,true,2147483648,card,bound);
+    #assert c_s.status==ErQuantStatus.ok && c_s.recipe==ErQuantRecipe.maya_s;
+
+    // With 360 GB available RAM -> steps down to iq2_xs (338.3 GB + ~7.3 GB = 345.6 GB <= 360 GB)
+    h360:=mac512;h360.avail_ram_bytes=360000000000;
+    c_i2:=er_select_mac512_recipe(h360,32768,1024,true,true,2147483648,card,bound);
+    #assert c_i2.status==ErQuantStatus.ok && c_i2.recipe==ErQuantRecipe.iq2_xs;
+    #assert er_recipe_layer_qtypes(ErQuantRecipe.iq2_xs,true).up_qtype==KQ_IQ2_XS && er_recipe_layer_qtypes(ErQuantRecipe.iq2_xs,false).down_qtype==KQ_IQ2_XS;
+
+    // With 330 GB available RAM -> steps down to iq2_xxs_floor (310.9 GB + ~7.3 GB = 318.2 GB <= 330 GB)
+    h330:=mac512;h330.avail_ram_bytes=330000000000;
+    c_fl:=er_select_mac512_recipe(h330,32768,1024,true,true,2147483648,card,bound);
+    #assert c_fl.status==ErQuantStatus.ok && c_fl.recipe==ErQuantRecipe.iq2_xxs_floor;
+
+    // With 512 GB Mac + 510 GB avail RAM -> admits iq3_xxs_dyn (475.4 GB) or iq3_s_dyn (504.5 GB without DSpark)
+    h510:=mac512;h510.metal_working_set=520000000000;h510.avail_ram_bytes=510000000000;
+    c_i3s:=er_select_mac512_recipe(h510,32768,1024,true,false,2147483648,card,bound);
+    #assert c_i3s.status==ErQuantStatus.ok && c_i3s.recipe==ErQuantRecipe.iq3_s_dyn;
+    #assert c_i3s.admit.total_mem_bytes==c_i3s.plan.qpack_total_bytes+er_kv_cache_bytes(64,32768,1024,true)+2147483648;
+    #assert er_recipe_layer_qtypes(ErQuantRecipe.iq3_s_dyn,true).up_qtype==KQ_IQ4_XS && er_recipe_layer_qtypes(ErQuantRecipe.iq3_s_dyn,false).up_qtype==KQ_IQ3_S;
+
+    // With 640 GB host -> admits q8trunk_mxfp4 (600.4 GB)
+    h640:=mac512;h640.metal_working_set=640000000000;h640.avail_ram_bytes=640000000000;
+    #assert er_select_mac512_recipe(h640,32768,1024,true,true,2147483648,card,bound).recipe==ErQuantRecipe.q8trunk_mxfp4;
+
+    // With 256 GB host -> cannot fit full 1.1T E=256 even at iq2_xxs_floor -> memory_limit
+    h256:=mac512;h256.avail_ram_bytes=256000000000;
+    #assert er_select_mac512_recipe(h256,32768,1024,true,true,2147483648,card,bound).status==ErQuantStatus.memory_limit;
+
+    // Invalid context or failed quality gate refused immediately
+    #assert er_select_mac512_recipe(mac512,511,512,true,true,2147483648,card,bound).status==ErQuantStatus.context;
+    bad_card:=card;bad_card.promoted=false;
+    #assert er_select_mac512_recipe(mac512,32768,1024,true,true,2147483648,bad_card,bound).status==ErQuantStatus.quality_gate;
 }
 
 // ---- Implementation.
@@ -747,4 +825,68 @@ er_dspark_calib_admit :: (
         return ErQuantStatus.calibration_gate;
     }
     return ErQuantStatus.ok;
+}
+
+// Per-layer routed expert GGML/Psionic qtype IDs matching er_expert_bytes byte-for-byte.
+er_recipe_layer_qtypes :: (recipe:ErQuantRecipe,outer:bool) -> ErLayerQtypes #export_c #effects(all) {
+    if recipe==ErQuantRecipe.mxfp4_official || recipe==ErQuantRecipe.q8trunk_mxfp4 {
+        return ErLayerQtypes.{up_qtype=ER_QT_MXFP4_ID,down_qtype=ER_QT_MXFP4_ID};
+    }
+    if recipe==ErQuantRecipe.iq3_s_dyn {
+        if outer {return ErLayerQtypes.{up_qtype=KQ_IQ4_XS,down_qtype=KQ_IQ4_XS};}
+        return ErLayerQtypes.{up_qtype=KQ_IQ3_S,down_qtype=KQ_IQ3_S};
+    }
+    if recipe==ErQuantRecipe.iq3_xxs_dyn {
+        if outer {return ErLayerQtypes.{up_qtype=KQ_IQ3_S,down_qtype=KQ_IQ4_XS};}
+        return ErLayerQtypes.{up_qtype=KQ_IQ3_XXS,down_qtype=KQ_IQ3_S};
+    }
+    if recipe==ErQuantRecipe.maya_m {
+        if outer {return ErLayerQtypes.{up_qtype=KQ_IQ3_XXS,down_qtype=KQ_IQ3_S};}
+        return ErLayerQtypes.{up_qtype=KQ_IQ2_S,down_qtype=KQ_IQ3_XXS};
+    }
+    if recipe==ErQuantRecipe.maya_s {
+        if outer {return ErLayerQtypes.{up_qtype=KQ_IQ2_S,down_qtype=KQ_IQ3_S};}
+        return ErLayerQtypes.{up_qtype=KQ_IQ2_XXS,down_qtype=KQ_IQ3_XXS};
+    }
+    if recipe==ErQuantRecipe.iq2_xs {
+        return ErLayerQtypes.{up_qtype=KQ_IQ2_XS,down_qtype=KQ_IQ2_XS};
+    }
+    if outer {return ErLayerQtypes.{up_qtype=KQ_IQ2_XS,down_qtype=KQ_IQ2_S};}
+    return ErLayerQtypes.{up_qtype=KQ_IQ2_XXS,down_qtype=KQ_IQ2_XXS};
+}
+
+// #authority single-host full-1.1T (64-layer, E=256) Track 1 recipe selector:
+// picks the highest-precision sub-4-bit/MXFP4 recipe admitted by er_metal_admit.
+er_select_mac512_recipe :: (
+    host:ErMetalHost,
+    max_seq:int,
+    local_slots:int,
+    global_fp8:bool,
+    include_dspark:bool,
+    scratch_bytes:int,
+    card:QzCard,
+    bound:QzBound
+) -> ErMac512Choice #export_c #effects(all) {
+    choice:ErMac512Choice;
+    kv:=er_kv_cache_bytes(ER_LAYERS,max_seq,local_slots,global_fp8);
+    if kv<1 { // mutant: equivalent // er_kv_cache_bytes returns 0 on invalid range or >= 4 MiB on valid range
+        choice.status=ErQuantStatus.context;
+        return choice;
+    }
+    ds:=ifx include_dspark then er_dspark_q8_bytes(max_seq) else 0;
+    last_status:=ErQuantStatus.memory_limit;
+    for r:1..<8 {
+        rec:=cast(ErQuantRecipe)r;
+        p:=er_quant_plan(rec,ER_LAYERS,ER_EXPERTS);
+        ad:=er_metal_admit(p,ds,kv,scratch_bytes,host,card,bound);
+        if ad.status==ErQuantStatus.ok {
+            choice.recipe=rec;
+            choice.plan=p;
+            choice.admit=ad;
+            return choice;
+        }
+        last_status=ad.status;
+    }
+    choice.status=last_status;
+    return choice;
 }

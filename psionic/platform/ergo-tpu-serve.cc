@@ -8,6 +8,7 @@
 #include "tpu-host.h"
 #include "tpu-ergo-loader.h"
 #include "tpu-coax.h"
+#include "tpu-pylon-beacon.h"
 #include "ergo-serve.h"
 
 #include <errno.h>
@@ -221,6 +222,17 @@ struct CliConfig {
     std::string coord_host = "127.0.0.1";
     int coord_port = 8476;
 
+    /* Pylon beacon & GCP spend-guard telemetry (Milestone 4) */
+    std::string pylon_provider;
+    std::string pylon_slug = "ergo-tpu";
+    std::string pylon_label = "Psionic Ergo 1.1T TPU";
+    std::string pylon_model_digest;
+    int pylon_ttl = 300;
+    int pylon_slots = 1;
+    int64_t budget_usd_cents = 0;
+    int64_t chip_hourly_cents = 0;
+    int64_t elapsed_offset_secs = 0;
+
     /* Actions */
     bool do_serve = false;
     std::string serve_host = "127.0.0.1";
@@ -254,6 +266,8 @@ struct TpuErgoEngine {
     int replica_map[64] = {0};
     bool has_dspark = false;
     int64_t h_loc = 0;
+    int64_t started_at_unix = 0;
+    coax_t_TpuChip chip_kind = COAX_TpuChip_v5e;
 
     PtErgoModel ergo;
     PtDsparkModel dspark;
@@ -1035,6 +1049,8 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
     }
 
     coax_t_TpuChip chip = detect_chip_from_info(eng.info);
+    eng.chip_kind = chip;
+    eng.started_at_unix = (int64_t)time(NULL);
     coax_t_TpuChipSpec spec = tpu_chip_spec(chip);
 
     int total_devs = eng.info.num_devices > 0 ? eng.info.num_devices : eng.info.num_addressable_devices;
@@ -1880,20 +1896,80 @@ static int run_http_server(TpuErgoEngine &eng) {
         }
 
         if (hreq.method == "GET" && hreq.path == "/health") {
-            char j[768];
+            int64_t now_u = (int64_t)time(NULL);
+            TpuPylonTelemetryCfg bcfg;
+            bcfg.chip_tag = (uint8_t)eng.chip_kind;
+            bcfg.devices = (int64_t)eng.n_local * (int64_t)eng.cfg.num_nodes;
+            bcfg.hosts = eng.cfg.num_nodes;
+            bcfg.tp_ways = eng.cfg.tp_ways;
+            bcfg.ep_ways = eng.cfg.ep_ways;
+            bcfg.max_seq = eng.cfg.max_seq;
+            bcfg.dspark = eng.has_dspark;
+            bcfg.provider = eng.cfg.pylon_provider;
+            bcfg.pylon = eng.cfg.pylon_slug;
+            bcfg.label = eng.cfg.pylon_label;
+            bcfg.model_digest = eng.cfg.pylon_model_digest;
+            bcfg.since_unix = eng.started_at_unix;
+            bcfg.ttl_secs = eng.cfg.pylon_ttl;
+            bcfg.total_slots = eng.cfg.pylon_slots;
+            bcfg.chip_hourly_cents = eng.cfg.chip_hourly_cents;
+            bcfg.budget_cents = eng.cfg.budget_usd_cents;
+            bcfg.elapsed_offset_secs = eng.cfg.elapsed_offset_secs;
+            coax_t_TpuSpendEval sev = tpu_pylon_eval_spend(bcfg, now_u);
+            int64_t n_chips = tpu_pylon_chips_for_cfg(bcfg);
+            bool pylon_ready = !bcfg.provider.empty() && !bcfg.model_digest.empty() && tpu_pylon_allows_inference(sev);
+            char j[1024];
             snprintf(j, sizeof(j),
-                     "{\"ok\":true,\"model\":\"ergo-1.1t\",\"backend\":\"psionic-tpu-zero-python\","
-                     "\"device\":\"%s\",\"tp\":%d,\"ep\":%d,\"tree_nodes\":%d,\"nodes\":%d,\"dspark\":%s,"
-                     "\"mxfp4_mode\":\"%s\",\"max_ctx\":%d,\"prefill_chunk\":%d}",
-                     eng.info.device_kind, eng.cfg.tp_ways, eng.cfg.ep_ways,
+                     "{\"ok\":%s,\"model\":\"ergo-1.1t\",\"backend\":\"psionic-tpu-zero-python\","
+                     "\"device\":\"%s\",\"chip\":\"%s\",\"devices\":%lld,\"chips\":%lld,"
+                     "\"tp\":%d,\"ep\":%d,\"tree_nodes\":%d,\"nodes\":%d,\"dspark\":%s,"
+                     "\"mxfp4_mode\":\"%s\",\"max_ctx\":%d,\"prefill_chunk\":%d,"
+                     "\"spend_state\":\"%s\",\"spend_usd_cents\":%lld,\"budget_usd_cents\":%lld,"
+                     "\"pylon_ready\":%s}",
+                     tpu_pylon_allows_inference(sev) ? "true" : "false",
+                     eng.info.device_kind, tpu_pylon_chip_str(bcfg.chip_tag),
+                     (long long)bcfg.devices, (long long)n_chips,
+                     eng.cfg.tp_ways, eng.cfg.ep_ways,
                      eng.cfg.fp8_ep ? eng.cfg.tree_nodes : 8, eng.cfg.num_nodes,
                      eng.has_dspark ? "true" : "false",
                      eng.cfg.fp8_ep ? "fp8_ep"
                          : (eng.cfg.mxfp4_mode == COAX_TpuMxfp4Mode_fp4 ? "fp4"
                          : (eng.cfg.mxfp4_mode == COAX_TpuMxfp4Mode_fused ? "fused"
                          : (eng.cfg.mxfp4_mode == COAX_TpuMxfp4Mode_mosaic ? "mosaic" : "stablehlo"))),
-                     eng.cfg.max_seq, eng.cfg.prefill_chunk);
+                     eng.cfg.max_seq, eng.cfg.prefill_chunk,
+                     tpu_pylon_spend_state_str(sev.state),
+                     (long long)sev.spent_cents, (long long)bcfg.budget_cents,
+                     pylon_ready ? "true" : "false");
             http_send_json(cfd, 200, "OK", j);
+            close(cfd);
+            continue;
+        }
+
+        if (hreq.method == "GET" && hreq.path == "/v1/pylon/beacon") {
+            int64_t now_u = (int64_t)time(NULL);
+            TpuPylonTelemetryCfg bcfg;
+            bcfg.chip_tag = (uint8_t)eng.chip_kind;
+            bcfg.devices = (int64_t)eng.n_local * (int64_t)eng.cfg.num_nodes;
+            bcfg.hosts = eng.cfg.num_nodes;
+            bcfg.tp_ways = eng.cfg.tp_ways;
+            bcfg.ep_ways = eng.cfg.ep_ways;
+            bcfg.max_seq = eng.cfg.max_seq;
+            bcfg.dspark = eng.has_dspark;
+            bcfg.provider = eng.cfg.pylon_provider;
+            bcfg.pylon = eng.cfg.pylon_slug;
+            bcfg.label = eng.cfg.pylon_label;
+            bcfg.model_digest = eng.cfg.pylon_model_digest;
+            bcfg.generation = (int64_t)req_seq + 1;
+            bcfg.since_unix = eng.started_at_unix;
+            bcfg.ttl_secs = eng.cfg.pylon_ttl;
+            bcfg.total_slots = eng.cfg.pylon_slots;
+            bcfg.chip_hourly_cents = eng.cfg.chip_hourly_cents;
+            bcfg.budget_cents = eng.cfg.budget_usd_cents;
+            bcfg.elapsed_offset_secs = eng.cfg.elapsed_offset_secs;
+            std::string b_content, b_digest, b_json;
+            coax_t_TpuBeaconResult bres;
+            bool ok = tpu_pylon_build_beacon(bcfg, now_u, b_content, b_digest, b_json, bres);
+            http_send_json(cfd, ok ? 200 : 400, ok ? "OK" : "Bad Request", b_json.c_str());
             close(cfd);
             continue;
         }
@@ -1910,6 +1986,22 @@ static int run_http_server(TpuErgoEngine &eng) {
         }
 
         if (hreq.method == "POST" && hreq.path == "/v1/chat/completions") {
+            {
+                TpuPylonTelemetryCfg scfg;
+                scfg.chip_tag = (uint8_t)eng.chip_kind;
+                scfg.devices = (int64_t)eng.n_local * (int64_t)eng.cfg.num_nodes;
+                scfg.since_unix = eng.started_at_unix;
+                scfg.chip_hourly_cents = eng.cfg.chip_hourly_cents;
+                scfg.budget_cents = eng.cfg.budget_usd_cents;
+                scfg.elapsed_offset_secs = eng.cfg.elapsed_offset_secs;
+                coax_t_TpuSpendEval sev = tpu_pylon_eval_spend(scfg, (int64_t)time(NULL));
+                if (!tpu_pylon_allows_inference(sev)) {
+                    http_send_json(cfd, 503, "Service Unavailable",
+                                   "{\"error\":{\"code\":\"spend_guard_stop\",\"message\":\"TPU spend-guard budget exhausted\"}}");
+                    close(cfd);
+                    continue;
+                }
+            }
             EjParser jp{hreq.body.data(), hreq.body.size(), 0};
             EjVal root;
             if (!jp.parse_value(root) || root.type != EJ_OBJ) {
@@ -2054,6 +2146,8 @@ static void print_usage(const char *argv0) {
             "  --num-nodes <N> --node-id <I> --coord-host <IP> --coord-port <P>  Multi-host TP/EP\n"
             "  --bench [--parity] [--bench-long] [--bench-thinking]  Run benchmark + parity suite\n"
             "  --serve [--host 127.0.0.1] [--port 8091]  Run OpenAI HTTP SSE server\n"
+            "  --pylon-provider <hex64> --pylon-model-digest <hex64> [--pylon-slug <S>] [--pylon-label <L>]\n"
+            "  --pylon-ttl <sec> --pylon-slots <N> --budget-usd-cents <C> --chip-hourly-cents <C>\n"
             "  --prompt <text> [--max-new <N>]  One-shot CLI generation\n"
             "  --synthetic-smoke          Compile/layout smoke without weight files\n"
             "  --synthetic-parity         Compile + run synthetic FP8-EP B=1 vs tree parity test\n",
@@ -2122,6 +2216,15 @@ int main(int argc, char **argv) {
         else if (a == "--serve") cfg.do_serve = true;
         else if (a == "--host" && need(1)) cfg.serve_host = argv[++i];
         else if (a == "--port" && need(1)) cfg.serve_port = atoi(argv[++i]);
+        else if (a == "--pylon-provider" && need(1)) cfg.pylon_provider = argv[++i];
+        else if (a == "--pylon-slug" && need(1)) cfg.pylon_slug = argv[++i];
+        else if (a == "--pylon-label" && need(1)) cfg.pylon_label = argv[++i];
+        else if (a == "--pylon-model-digest" && need(1)) cfg.pylon_model_digest = argv[++i];
+        else if (a == "--pylon-ttl" && need(1)) cfg.pylon_ttl = atoi(argv[++i]);
+        else if (a == "--pylon-slots" && need(1)) cfg.pylon_slots = atoi(argv[++i]);
+        else if (a == "--budget-usd-cents" && need(1)) cfg.budget_usd_cents = strtoll(argv[++i], NULL, 10);
+        else if (a == "--chip-hourly-cents" && need(1)) cfg.chip_hourly_cents = strtoll(argv[++i], NULL, 10);
+        else if (a == "--elapsed-offset-secs" && need(1)) cfg.elapsed_offset_secs = strtoll(argv[++i], NULL, 10);
         else if (a == "--bench") cfg.do_bench = true;
         else if (a == "--parity") cfg.do_parity = true;
         else if (a == "--bench-long") cfg.do_bench_long = true;

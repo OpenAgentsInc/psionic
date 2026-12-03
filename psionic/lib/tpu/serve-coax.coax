@@ -1,0 +1,39 @@
+// Unified C ABI entry for psionic/platform/ergo-tpu-serve.cc:
+// combines the Cloud TPU Ergo StableHLO/EP graph emitters, #authority HBM
+// admission, #authority Pylon beacon & GCP spend-guard contract, and SHA-256
+// x-digest helper into a single generated tpu-coax.h header + object file.
+#load "ergo-ep.coax";
+#load "beacon.coax";
+#load "@coax/crypto/sha256.coax";
+
+#test "tpu_sha256_hex computes canonical lowercase SHA-256 hex digest" {
+    hex:[64]u8;
+    empty:[1]u8;
+    #assert tpu_sha256_hex(empty[0..<0],hex[..]);
+    #assert cast(string)hex[..]=="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    #assert !tpu_sha256_hex(empty[0..<0],hex[0..<63]);
+}
+
+tpu_sha256_hex :: (data:[]u8,hex:[]u8)->bool #export_c #effects(all) {
+    if hex.count!=64 {return false;}
+    state:[SHA_STATE_BYTES]u8;
+    status:=sha256_init(state[..]);
+    chunk:[256]u8;
+    at:=0;
+    while at<data.count {
+        n:=data.count-at;
+        if n>256 {n=256;}
+        for i:0..<n {chunk[i]=data[at+i];}
+        status|=sha256_update_checked(state[..],chunk[0..<n],false);
+        at+=n;
+    }
+    sum:[32]u8;
+    status|=sha256_final_checked(state[..],sum[..],false);
+    if status!=SHA_OK {return false;}
+    digits:="0123456789abcdef";
+    for i:0..<32 {
+        hex[2*i]=digits[sum[i]>>4];
+        hex[2*i+1]=digits[sum[i]&15];
+    }
+    return true;
+}

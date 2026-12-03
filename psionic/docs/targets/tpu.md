@@ -15,7 +15,7 @@ Psionic's TPU backend extends the existing `{cpu, cuda, metal}` placement and ca
   - `TiPlacement :: {target; cpu; cuda; metal; tpu}` ([psionic/lib/tensor-ir.coax](../../lib/tensor-ir.coax))
   - `CpBackend :: {none; cpu; cuda; metal; tpu}` ([psionic/lib/serve-capability.coax](../../lib/serve-capability.coax))
   - Legacy imperative CUDA/Metal C runtimes explicitly refuse `tpu` with `absent` rather than silently falling back to CPU.
-  - Remaining fleet hooks (Milestone 4): `PaDevice` in [psionic/lib/pytorch-audit.coax](../../lib/pytorch-audit.coax) and `pb_tier("tpu", ...)` in [psionic/lib/pylon/beacon.coax](../../lib/pylon/beacon.coax).
+  - Fleet & Pylon hooks (Milestone 4 landed): `PaDevice.tpu` in [psionic/lib/pytorch-audit.coax](../../lib/pytorch-audit.coax), `"tpu"` family & tier bands (`[32, 96, 512]` GiB) in [psionic/lib/pylon/beacon.coax](../../lib/pylon/beacon.coax), and `#authority` TPU beacon + GCP spend-guard module [psionic/lib/tpu/beacon.coax](../../lib/tpu/beacon.coax).
 - **Coax TPU stack (Milestones 1–2):**
   - [psionic/lib/tpu/types.coax](../../lib/tpu/types.coax): per-PJRT-device hardware specs (`v5e`, `v5p`, `v6e`, `v7x`), topology/mesh, dtype, and sharding types.
   - [psionic/lib/tpu/admit.coax](../../lib/tpu/admit.coax): `#authority` per-device 90% HBM & Ergo TP divisibility admission checker (zero surviving mutants).
@@ -220,8 +220,10 @@ Emit **three compiled executables** for Milestone 2–3 (sharing persistent HBM 
   - **Gate C Live OpenAI HTTP SSE (`--serve`):** `[gateC] LIVE_HTTP_SSE_PASS` (**`ttft_ms: 26.08`**, `dspark_active: true`, real `reasoning_content`, `usage`, `psionic_metrics`, `[DONE]`).
   - **Ironwood `tpu7x` Capacity & `> 1,000 tok/s` Note:** All 5 Ironwood `tpu7x` DWS Flex Start topologies (`2x2x1`..`4x4x4` in `us-central1-c`) returned `ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS` throughout M3 verification. On 32-host `v5p-256` / `v6e-128`, 127 serial multi-host ICI collectives enforce an empirical `12.4–13.2 ms` `B=1` / `20–23 ms` tree floor (`335–337 tok/s` peak); crossing `> 1,000 tok/s` single-stream requires single/dual-host Ironwood `tpu7x` (`TP=8` on 1 host, `0` inter-host hops, `29.5–59.0 TB/s` HBM3E) once reserved capacity is granted.
 
-### Milestone 4 — Fleet & Pylon Integration (3–5 days)
-- Wire `psionic-ergo-tpu` behind Psionic's OpenAI-compatible `/v1/chat/completions` serving layer (`psionic/lib/serve-*`) and register `tpu` capability beacons in `psionic/lib/pylon/beacon.coax` with spend-guard telemetry (`openagents cloud budget`).
+### Milestone 4 — Fleet & Pylon Integration (Beacon & Spend-Guard Wired; Live Relay Publication Hardware-Gated)
+- Landed `PaDevice.tpu` (`psionic/lib/pytorch-audit.coax`), `"tpu"` hardware family & tier bands (`psionic/lib/pylon/beacon.coax`, 75/75 mutants killed), and `#authority` TPU beacon builder + GCP spend-guard contract (`psionic/lib/tpu/beacon.coax`, 267/267 non-equivalent mutants killed, 0 survived; unified C ABI via `psionic/lib/tpu/serve-coax.coax` + `tpu_sha256_hex`).
+- Wired Pylon beacon & spend-guard telemetry into `psionic/platform/ergo-tpu-serve.cc` (`psionic/platform/tpu-pylon-beacon.h`): enriched `GET /health`, added `GET /v1/pylon/beacon` emitting Coax-validated JCS kind-30200 payloads + SHA-256 `x` digests, and enforced HTTP `503` hard-stop admission on `POST /v1/chat/completions` when budget hits 100% (`drain` at 85% sets `status="draining"` and `free=0`). Verified under `-std=c++14 -Wall -Wextra -Werror` + ASan/UBSan (`psionic/tests/tpu_beacon_test.cc`, zero leaks).
+- Remaining hardware-gated work tracked in `OpenAgentsInc/psionic#1163`: live Nostr relay (`kind:30200`) publication from an active Cloud TPU slice and reserved single/dual-host Ironwood `tpu7x` (`> 1,000 tok/s` stretch target).
 
 ---
 

@@ -21,7 +21,7 @@
 
 PaStatus :: enum u8 {ok;layers;op;graph;dtype;device;parameters;nodes;rows;}
 PaDtype :: enum u8 {f32;f64;f16;bf16;}
-PaDevice :: enum u8 {cpu;cuda;metal;}
+PaDevice :: enum u8 {cpu;cuda;metal;tpu;}
 
 PA_OPS :: 32;
 PA_LAYERS :: 32;
@@ -104,6 +104,7 @@ PaCount :: struct {trained:int;graph:int;eager:int;none:int;}
     m.dtype=PaDtype.f16;#assert pa_audit(m).status==PaStatus.dtype;
     m.dtype=PaDtype.f32;a=pa_audit(m);#assert a.status==PaStatus.device && a.at== -1;
     m.device=PaDevice.metal;#assert pa_audit(m).status==PaStatus.device;
+    m.device=PaDevice.tpu;#assert pa_audit(m).status==PaStatus.device;
     m.device=PaDevice.cpu;m.nodes=0;#assert pa_audit(m).status==PaStatus.parameters;
     m.parameters=1;m.rows=0;#assert pa_audit(m).status==PaStatus.nodes;
     m.nodes=1;#assert pa_audit(m).status==PaStatus.rows;

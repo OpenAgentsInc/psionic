@@ -166,8 +166,14 @@ static bool tqp_finish(TestQp *q) {
 }
 
 static int test_codecs_and_prefill(const char *metal_path) {
-    static const uint32_t qts[6] = { ER_QT_Q8_0, ER_QT_IQ2_XXS, ER_QT_IQ2_S, ER_QT_IQ3_XXS, ER_QT_IQ3_S, ER_QT_MXFP4 };
-    static const char *names[6]  = { "Q8_0", "IQ2_XXS", "IQ2_S", "IQ3_XXS", "IQ3_S", "MXFP4" };
+    static const uint32_t qts[8] = {
+        ER_QT_Q8_0, ER_QT_IQ2_XXS, ER_QT_IQ2_XS, ER_QT_IQ2_S,
+        ER_QT_IQ3_XXS, ER_QT_IQ3_S, ER_QT_IQ4_XS, ER_QT_MXFP4
+    };
+    static const char *names[8]  = {
+        "Q8_0", "IQ2_XXS", "IQ2_XS", "IQ2_S",
+        "IQ3_XXS", "IQ3_S", "IQ4_XS", "MXFP4"
+    };
 
     const int rows = 72, cols = 512, nb = 8, n_pf = 40;
     float *w_ref = malloc((size_t)rows * cols * sizeof(float));
@@ -176,7 +182,7 @@ static int test_codecs_and_prefill(const char *metal_path) {
     float *y_cpu = malloc((size_t)n_pf * rows * sizeof(float));
     for (int i = 0; i < n_pf * cols; i++) x_pf[i] = rand_norm(0.5f);
 
-    for (int qi = 0; qi < 6; qi++) {
+    for (int qi = 0; qi < 8; qi++) {
         uint32_t qt = qts[qi];
         size_t wlen = (size_t)rows * (size_t)er_qtype_row_bytes(qt, cols);
         size_t slen = (qt == ER_QT_MXFP4) ? (size_t)(rows * (cols / 32)) : 64;
@@ -312,9 +318,9 @@ static int test_fp8_kv_gqa(const char *metal_path) {
     return (cos_sim > 0.999 && rel < 0.045) ? 0 : 1;
 }
 
-static int test_synthetic_2layer_dspark_parity(const char *metal_path, int E_test) {
+static int test_synthetic_2layer_dspark_parity(const char *metal_path, int E_test, uint32_t up_qt, uint32_t dn_qt) {
     char dir[256], p0[300], p1[300], p2[300], pd[300];
-    snprintf(dir, sizeof(dir), "/tmp/ergo_metal_synth_e%d_%d", E_test, (int)getpid());
+    snprintf(dir, sizeof(dir), "/tmp/ergo_metal_synth_e%d_%u_%u_%d", E_test, up_qt, dn_qt, (int)getpid());
     mkdir(dir, 0755);
     snprintf(p0, sizeof(p0), "%s/shard-00.qpack", dir);
     snprintf(p1, sizeof(p1), "%s/shard-01.qpack", dir);
@@ -357,8 +363,8 @@ static int test_synthetic_2layer_dspark_parity(const char *metal_path, int E_tes
         !tqp_add_rand(&q, "ffn_norm.weight",                            ER_QT_F32,   1, H, 0, 0, 1.0f, 0.05f) ||
         !tqp_add_rand(&q, "feed_forward.gate_kernel",                   ER_QT_F32,   2, (uint64_t)E_test, H, 0, 0.0f, 0.08f) ||
         !tqp_add_rand(&q, "feed_forward.router_bias",                   ER_QT_F32,   1, (uint64_t)E_test, 0, 0, 0.0f, 0.02f) ||
-        !tqp_add_rand(&q, "feed_forward.up_proj",                       ER_QT_IQ2_S, 3, (uint64_t)E_test, M_INT, H, 0, 0) ||
-        !tqp_add_rand(&q, "feed_forward.down_proj",                     ER_QT_IQ3_S, 3, (uint64_t)E_test, H, M_INT, 0, 0) ||
+        !tqp_add_rand(&q, "feed_forward.up_proj",                       up_qt,       3, (uint64_t)E_test, M_INT, H, 0, 0) ||
+        !tqp_add_rand(&q, "feed_forward.down_proj",                     dn_qt,       3, (uint64_t)E_test, H, M_INT, 0, 0) ||
         !tqp_add_rand(&q, "feed_forward.expert_output_norm.scale",      ER_QT_F32,   2, (uint64_t)E_test, H, 0, 1.0f, 0.05f) ||
         !tqp_add_rand(&q, "feed_forward.shared_up_proj",                ER_QT_Q8_0,  2, S_INT, H, 0, 0, 0) ||
         !tqp_add_rand(&q, "feed_forward.shared_down_proj",              ER_QT_Q8_0,  2, H, S_INT, 0, 0, 0) ||
@@ -482,8 +488,9 @@ int main(int argc, char **argv) {
     const char *metal_path = (argc > 1) ? argv[1] : "ergo-kernels.metal";
     if (test_codecs_and_prefill(metal_path) != 0) return 1;
     if (test_fp8_kv_gqa(metal_path) != 0) return 1;
-    if (test_synthetic_2layer_dspark_parity(metal_path, 32) != 0) return 1;
-    if (test_synthetic_2layer_dspark_parity(metal_path, 48) != 0) return 1;
-    fprintf(stderr, "[ergo-metal-test] ALL METAL 4 CODEC, PREFILL MMA, FP8 KV, AND E={32,48} B=1==B=8 PARITY TESTS PASSED\n");
+    if (test_synthetic_2layer_dspark_parity(metal_path, 32, ER_QT_IQ2_S,  ER_QT_IQ3_S)  != 0) return 1;
+    if (test_synthetic_2layer_dspark_parity(metal_path, 48, ER_QT_IQ2_S,  ER_QT_IQ3_S)  != 0) return 1;
+    if (test_synthetic_2layer_dspark_parity(metal_path, 32, ER_QT_IQ2_XS, ER_QT_IQ4_XS) != 0) return 1;
+    fprintf(stderr, "[ergo-metal-test] ALL METAL 4 CODEC (INCL. IQ2_XS/IQ4_XS), PREFILL MMA, FP8 KV, AND B=1==B=8 PARITY TESTS PASSED\n");
     return 0;
 }
