@@ -1,9 +1,12 @@
 /* Firm reason: 5 (minimal mock OpenXLA PJRT C API shared library used solely by
-   psionic/tests/tpu_host_test.c to test dlopen -> GetPjrtApi -> Compile ->
-   Serialize -> DeserializeAndLoad -> Execute (sync + async) -> MemoryStats
-   against the vendored official OpenXLA pjrt_c_api.h without Cloud TPU hardware). */
+   psionic/tests/tpu_host_test.c and psionic/tests/tpu_ergo_loader_test.c to test
+   dlopen -> GetPjrtApi -> Layouts Extension -> Compile -> Serialize ->
+   DeserializeAndLoad -> Zero-Copy Compiled-Layout Upload -> Execute (sync + async)
+   -> Distributed KV Store -> MemoryStats against vendored official OpenXLA
+   pjrt_c_api.h + pjrt_c_api_layouts_extension.h without Cloud TPU hardware). */
 #include "tpu-host.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,17 +36,31 @@ struct PJRT_Client {
     struct PJRT_Device devices[8];
     PJRT_Device *device_ptrs[8];
     size_t num_devices;
+    int process_index;
+};
+
+struct PJRT_Layouts_MemoryLayout {
+    char serialized[128];
+};
+
+struct PJRT_Layouts_SerializedLayout {
+    char *bytes;
+    size_t len;
 };
 
 struct PJRT_Buffer {
     struct PJRT_Device *device;
     PJRT_Buffer_Type dtype;
-    int64_t dims[4];
+    int64_t dims[8];
     size_t num_dims;
     size_t byte_size;
     int deleted;
+    int has_custom_layout;
+    PtMemoryLayout layout;
     uint8_t *data;
 };
+
+#define MOCK_MAX_PARAMS 64
 
 struct PJRT_Executable {
     char *mlir;
@@ -51,10 +68,16 @@ struct PJRT_Executable {
     int is_add;
     int is_ici;
     int has_alias;
+    int has_unpinned_4d_u8;
+    size_t num_params;
+    struct PJRT_Layouts_MemoryLayout param_layout_storage[MOCK_MAX_PARAMS];
+    PJRT_Layouts_MemoryLayout *param_layout_ptrs[MOCK_MAX_PARAMS];
 };
 
 struct PJRT_LoadedExecutable {
     struct PJRT_Executable inner;
+    PJRT_LogicalDeviceIds logical_ids[8];
+    size_t num_logical_ids;
 };
 
 struct PJRT_SerializedExecutable {
@@ -76,7 +99,8 @@ static size_t dtype_bytes(PJRT_Buffer_Type t) {
         case PJRT_Buffer_Type_U8:
         case PJRT_Buffer_Type_PRED:
         case PJRT_Buffer_Type_F8E5M2:
-        case PJRT_Buffer_Type_F8E4M3FN: return 1;
+        case PJRT_Buffer_Type_F8E4M3FN:
+        case PJRT_Buffer_Type_F4E2M1FN: return 1;
         case PJRT_Buffer_Type_S16:
         case PJRT_Buffer_Type_U16:
         case PJRT_Buffer_Type_F16:
@@ -90,6 +114,181 @@ static size_t dtype_bytes(PJRT_Buffer_Type t) {
         case PJRT_Buffer_Type_C64: return 8;
         case PJRT_Buffer_Type_C128: return 16;
         default: return 0;
+    }
+}
+
+static void format_mock_layout_string(PtMemoryLayout *l) {
+    char *p = l->serialized;
+    size_t rem = sizeof l->serialized;
+    int w = snprintf(p, rem, "{");
+    if (w < 0 || (size_t)w >= rem) return;
+    p += w;
+    rem -= (size_t)w;
+    for (size_t i = 0; i < l->minor_to_major_size; i++) {
+        w = snprintf(p, rem, "%s%lld", i ? "," : "", (long long)l->minor_to_major[i]);
+        if (w < 0 || (size_t)w >= rem) return;
+        p += w;
+        rem -= (size_t)w;
+    }
+    if (l->num_tiles > 0) {
+        w = snprintf(p, rem, ":T");
+        if (w < 0 || (size_t)w >= rem) return;
+        p += w;
+        rem -= (size_t)w;
+        size_t off = 0;
+        for (size_t t = 0; t < l->num_tiles; t++) {
+            w = snprintf(p, rem, "(");
+            if (w < 0 || (size_t)w >= rem) return;
+            p += w;
+            rem -= (size_t)w;
+            for (size_t j = 0; j < l->tile_dim_sizes[t]; j++) {
+                w = snprintf(p, rem, "%s%lld", j ? "," : "", (long long)l->tile_dims[off + j]);
+                if (w < 0 || (size_t)w >= rem) return;
+                p += w;
+                rem -= (size_t)w;
+            }
+            off += l->tile_dim_sizes[t];
+            w = snprintf(p, rem, ")");
+            if (w < 0 || (size_t)w >= rem) return;
+            p += w;
+            rem -= (size_t)w;
+        }
+    }
+    (void)snprintf(p, rem, "}");
+}
+
+static void set_default_row_major_layout(PtMemoryLayout *l, size_t num_dims) {
+    memset(l, 0, sizeof *l);
+    l->valid = true;
+    l->minor_to_major_size = num_dims;
+    for (size_t i = 0; i < num_dims; i++) {
+        l->minor_to_major[i] = (int64_t)(num_dims - 1 - i);
+    }
+    if (num_dims >= 2) {
+        l->num_tiles = 1;
+        l->tile_dim_sizes[0] = 2;
+        l->tile_dims[0] = 8;
+        l->tile_dims[1] = 128;
+    }
+    format_mock_layout_string(l);
+}
+
+/* Parse func.func @main(...) parameter list in StableHLO MLIR to populate
+   realistic XLA TPU parameter layouts (including {2,3,1,0:T(8,128)(4,1)} on 4D u8
+   MXFP4 weight tensors and honoring explicit mhlo.layout_mode = "{...}" pins). */
+static void mock_populate_exec_metadata(struct PJRT_Executable *ex) {
+    ex->is_add = strstr(ex->mlir, "stablehlo.add") != NULL;
+    ex->is_ici = strstr(ex->mlir, "psionic_tpu_ici_gate") != NULL;
+    ex->has_alias = strstr(ex->mlir, "tf.aliasing_output") != NULL;
+    ex->has_unpinned_4d_u8 = 0;
+    ex->num_params = 0;
+
+    const char *fn = strstr(ex->mlir, "func.func @main(");
+    if (!fn) fn = strstr(ex->mlir, "func.func public @main(");
+    if (!fn) return;
+    const char *p = strchr(fn, '(');
+    if (!p) return;
+    p++;
+
+    int paren_depth = 1;
+    int brace_depth = 0;
+    int angle_depth = 0;
+    const char *seg_start = p;
+
+    while (*p && paren_depth > 0) {
+        char c = *p;
+        if (c == '<') angle_depth++;
+        else if (c == '>' && angle_depth > 0) angle_depth--;
+        else if (c == '{') brace_depth++;
+        else if (c == '}' && brace_depth > 0) brace_depth--;
+        else if (c == '(' && brace_depth == 0 && angle_depth == 0) paren_depth++;
+        else if (c == ')' && brace_depth == 0 && angle_depth == 0) {
+            paren_depth--;
+            if (paren_depth > 0) { p++; continue; }
+        }
+
+        if ((c == ',' && paren_depth == 1 && brace_depth == 0 && angle_depth == 0) ||
+            (c == ')' && paren_depth == 0)) {
+            size_t len = (size_t)(p - seg_start);
+            while (len > 0 && isspace((unsigned char)*seg_start)) { seg_start++; len--; }
+            if (len > 0 && *seg_start == '%' && ex->num_params < MOCK_MAX_PARAMS) {
+                char seg[512];
+                size_t clen = len < sizeof(seg) - 1 ? len : sizeof(seg) - 1;
+                memcpy(seg, seg_start, clen);
+                seg[clen] = '\0';
+
+                /* Determine tensor rank and element type from tensor<...>. */
+                size_t rank = 0;
+                int is_u8 = 0;
+                const char *tlt = strstr(seg, "tensor<");
+                if (tlt) {
+                    tlt += 7;
+                    const char *tgt = strchr(tlt, '>');
+                    if (tgt && tgt > tlt) {
+                        /* Count 'x' separators between dimension numbers and dtype. */
+                        size_t xs = 0;
+                        for (const char *q = tlt; q < tgt; q++) {
+                            if (*q == 'x') xs++;
+                        }
+                        rank = xs;
+                        if (tgt - tlt >= 2 && memcmp(tgt - 2, "u8", 2) == 0) {
+                            is_u8 = 1;
+                        }
+                    }
+                }
+
+                /* Check mhlo.layout_mode attribute if present. */
+                char pinned[128] = {0};
+                int has_layout_mode = 0;
+                const char *lm = strstr(seg, "mhlo.layout_mode");
+                if (lm) {
+                    has_layout_mode = 1;
+                    const char *q1 = strchr(lm, '"');
+                    if (q1) {
+                        q1++;
+                        const char *q2 = strchr(q1, '"');
+                        if (q2 && q2 > q1) {
+                            size_t sl = (size_t)(q2 - q1);
+                            if (sl < sizeof pinned) {
+                                memcpy(pinned, q1, sl);
+                                pinned[sl] = '\0';
+                            }
+                        }
+                    }
+                }
+
+                size_t idx = ex->num_params++;
+                if (pinned[0] == '{') {
+                    snprintf(ex->param_layout_storage[idx].serialized,
+                             sizeof ex->param_layout_storage[idx].serialized,
+                             "%s", pinned);
+                } else if (rank == 4 && is_u8) {
+                    /* Simulate XLA TPU choosing {2,3,1,0:T(8,128)(4,1)} on 4D u8 MXFP4 weights.
+                       When mhlo.layout_mode is omitted, XLA leaves the parameter as {3,2,1,0}
+                       and inserts an internal HBM copy spike (has_unpinned_4d_u8 = 1). */
+                    if (has_layout_mode && strcmp(pinned, "auto") == 0) {
+                        snprintf(ex->param_layout_storage[idx].serialized,
+                                 sizeof ex->param_layout_storage[idx].serialized,
+                                 "{2,3,1,0:T(8,128)(4,1)}");
+                    } else {
+                        ex->has_unpinned_4d_u8 = 1;
+                        snprintf(ex->param_layout_storage[idx].serialized,
+                                 sizeof ex->param_layout_storage[idx].serialized,
+                                 "{3,2,1,0:T(8,128)(4,1)}");
+                    }
+                } else {
+                    PtMemoryLayout def;
+                    set_default_row_major_layout(&def, rank);
+                    snprintf(ex->param_layout_storage[idx].serialized,
+                             sizeof ex->param_layout_storage[idx].serialized,
+                             "%s", def.serialized);
+                }
+                ex->param_layout_ptrs[idx] = &ex->param_layout_storage[idx];
+            }
+            seg_start = p + 1;
+        }
+        if (paren_depth == 0) break;
+        p++;
     }
 }
 
@@ -149,16 +348,69 @@ static PJRT_Error *mock_client_create(PJRT_Client_Create_Args *a) {
     if (!a || a->struct_size < PJRT_Client_Create_Args_STRUCT_SIZE) {
         return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "bad Client_Create struct_size");
     }
+    int64_t node_id = 0;
+    int64_t num_nodes = 1;
+    for (size_t i = 0; i < a->num_options && a->create_options; i++) {
+        const PJRT_NamedValue *nv = &a->create_options[i];
+        if (nv->name && nv->name_size == 7 && memcmp(nv->name, "node_id", 7) == 0 &&
+            nv->type == PJRT_NamedValue_kInt64) {
+            node_id = nv->int64_value;
+        } else if (nv->name && nv->name_size == 9 && memcmp(nv->name, "num_nodes", 9) == 0 &&
+                   nv->type == PJRT_NamedValue_kInt64) {
+            num_nodes = nv->int64_value;
+        }
+    }
+
+    /* When num_nodes > 1, exercise PJRT_KeyValuePutCallback + PJRT_KeyValueGetCallback! */
+    if (num_nodes > 1) {
+        if (!a->kv_put_callback || !a->kv_get_callback) {
+            return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "num_nodes > 1 requires kv callbacks");
+        }
+        char key[64], val[64];
+        snprintf(key, sizeof key, "mock_topo_node_%lld", (long long)node_id);
+        snprintf(val, sizeof val, "ready:%lld/%lld", (long long)node_id, (long long)num_nodes);
+
+        PJRT_KeyValuePutCallback_Args pa;
+        memset(&pa, 0, sizeof pa);
+        pa.struct_size = PJRT_KeyValuePutCallback_Args_STRUCT_SIZE;
+        pa.key = key;
+        pa.key_size = strlen(key);
+        pa.value = val;
+        pa.value_size = strlen(val);
+        pa.user_arg = a->kv_put_user_arg;
+        PJRT_Error *pe = a->kv_put_callback(&pa);
+        if (pe) {
+            if (pa.callback_error) free(pa.callback_error);
+            return mock_err(PJRT_Error_Code_INTERNAL, "kv_put_callback failed");
+        }
+
+        PJRT_KeyValueGetCallback_Args ga;
+        memset(&ga, 0, sizeof ga);
+        ga.struct_size = PJRT_KeyValueGetCallback_Args_STRUCT_SIZE;
+        ga.key = key;
+        ga.key_size = strlen(key);
+        ga.timeout_in_ms = 2000;
+        ga.user_arg = a->kv_get_user_arg;
+        PJRT_Error *ge = a->kv_get_callback(&ga);
+        if (ge || !ga.value || ga.value_size != strlen(val) ||
+            memcmp(ga.value, val, ga.value_size) != 0) {
+            if (ga.value_deleter_callback) ga.value_deleter_callback(ga.value);
+            if (ga.callback_error) free(ga.callback_error);
+            return mock_err(PJRT_Error_Code_INTERNAL, "kv_get_callback roundtrip mismatch");
+        }
+        if (ga.value_deleter_callback) ga.value_deleter_callback(ga.value);
+    }
+
     PJRT_Client *c = (PJRT_Client *)calloc(1, sizeof *c);
     if (!c) return mock_err(PJRT_Error_Code_RESOURCE_EXHAUSTED, "oom");
+    c->process_index = (int)node_id;
     const char *mode = getenv("OA_MOCK_PJRT_BAD_ABI");
     /* v7x-4 exposes 8 PJRT addressable devices (2 per chip, 96 GiB HBM each). */
     c->num_devices = (mode && strcmp(mode, "no_devices") == 0) ? 0 : 8;
     for (size_t i = 0; i < 8; i++) {
-        c->devices[i].desc.id = (int)i;
+        c->devices[i].desc.id = (int)(node_id * 8 + (int64_t)i);
         snprintf(c->devices[i].desc.kind, sizeof c->devices[i].desc.kind, "TPU v7x (mock)");
         c->devices[i].bytes_in_use = 0;
-        /* Realistic allocatable HBM slightly below 96 GiB (94 GiB usable). */
         c->devices[i].bytes_limit = 94LL * 1024LL * 1024LL * 1024LL;
         c->device_ptrs[i] = &c->devices[i];
     }
@@ -187,7 +439,7 @@ static PJRT_Error *mock_client_process_index(PJRT_Client_ProcessIndex_Args *a) {
     if (!a || a->struct_size < PJRT_Client_ProcessIndex_Args_STRUCT_SIZE || !a->client) {
         return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "bad ProcessIndex args");
     }
-    a->process_index = 0;
+    a->process_index = a->client->process_index;
     return NULL;
 }
 
@@ -263,7 +515,7 @@ static PJRT_Error *mock_buffer_from_host(PJRT_Client_BufferFromHostBuffer_Args *
     if (!a || a->struct_size < PJRT_Client_BufferFromHostBuffer_Args_STRUCT_SIZE || !a->client || !a->device || !a->data) {
         return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "bad BufferFromHostBuffer args");
     }
-    if (a->num_dims > 4) return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "rank > 4");
+    if (a->num_dims > 8) return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "rank > 8");
     size_t elem = dtype_bytes(a->type);
     if (elem == 0) return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "unsupported dtype");
     size_t count = 1;
@@ -271,17 +523,57 @@ static PJRT_Error *mock_buffer_from_host(PJRT_Client_BufferFromHostBuffer_Args *
         if (a->dims[i] < 0) return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "negative dim");
         count *= (size_t)a->dims[i];
     }
+
+    PtMemoryLayout parsed_layout;
+    int has_custom = 0;
+    if (a->device_layout) {
+        if (a->device_layout->struct_size < PJRT_Buffer_MemoryLayout_STRUCT_SIZE ||
+            a->device_layout->type != PJRT_Buffer_MemoryLayout_Type_Tiled ||
+            a->device_layout->tiled.struct_size < PJRT_Buffer_MemoryLayout_Tiled_STRUCT_SIZE ||
+            a->device_layout->tiled.minor_to_major_size != a->num_dims ||
+            (a->num_dims > 0 && !a->device_layout->tiled.minor_to_major)) {
+            return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "invalid device_layout in BufferFromHostBuffer");
+        }
+        memset(&parsed_layout, 0, sizeof parsed_layout);
+        parsed_layout.valid = true;
+        parsed_layout.minor_to_major_size = a->num_dims;
+        for (size_t i = 0; i < a->num_dims; i++) {
+            parsed_layout.minor_to_major[i] = a->device_layout->tiled.minor_to_major[i];
+        }
+        parsed_layout.num_tiles = a->device_layout->tiled.num_tiles;
+        size_t off = 0;
+        for (size_t t = 0; t < parsed_layout.num_tiles; t++) {
+            size_t sz = a->device_layout->tiled.tile_dim_sizes[t];
+            if (t >= PT_MAX_LAYOUT_TILES || off + sz > PT_MAX_TILE_DIMS) {
+                return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "too many tile dims");
+            }
+            parsed_layout.tile_dim_sizes[t] = sz;
+            for (size_t j = 0; j < sz; j++) {
+                parsed_layout.tile_dims[off + j] = a->device_layout->tiled.tile_dims[off + j];
+            }
+            off += sz;
+        }
+        format_mock_layout_string(&parsed_layout);
+        has_custom = 1;
+    } else {
+        set_default_row_major_layout(&parsed_layout, a->num_dims);
+    }
+
     size_t bytes = count * elem;
     PJRT_Buffer *b = (PJRT_Buffer *)calloc(1, sizeof *b);
     if (!b) return mock_err(PJRT_Error_Code_RESOURCE_EXHAUSTED, "oom");
     b->data = (uint8_t *)malloc(bytes ? bytes : 1);
     if (!b->data) { free(b); return mock_err(PJRT_Error_Code_RESOURCE_EXHAUSTED, "oom"); }
+    /* Logical tensor values remain preserved regardless of physical device layout;
+       ToHostBuffer reconstructs row-major host bytes. */
     if (bytes) memcpy(b->data, a->data, bytes);
     b->device = a->device;
     b->dtype = a->type;
     b->num_dims = a->num_dims;
     for (size_t i = 0; i < a->num_dims; i++) b->dims[i] = a->dims[i];
     b->byte_size = bytes;
+    b->has_custom_layout = has_custom;
+    b->layout = parsed_layout;
     a->device->bytes_in_use += (int64_t)bytes;
 
     PJRT_Event *ev = (PJRT_Event *)calloc(1, sizeof *ev);
@@ -344,6 +636,21 @@ static PJRT_Error *mock_buffer_size(PJRT_Buffer_OnDeviceSizeInBytes_Args *a) {
     return NULL;
 }
 
+static PJRT_Error *mock_buffer_get_memory_layout(PJRT_Buffer_GetMemoryLayout_Args *a) {
+    if (!a || a->struct_size < PJRT_Buffer_GetMemoryLayout_Args_STRUCT_SIZE || !a->buffer) {
+        return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "bad Buffer_GetMemoryLayout args");
+    }
+    a->layout.struct_size = PJRT_Buffer_MemoryLayout_STRUCT_SIZE;
+    a->layout.type = PJRT_Buffer_MemoryLayout_Type_Tiled;
+    a->layout.tiled.struct_size = PJRT_Buffer_MemoryLayout_Tiled_STRUCT_SIZE;
+    a->layout.tiled.minor_to_major = a->buffer->layout.minor_to_major;
+    a->layout.tiled.minor_to_major_size = a->buffer->layout.minor_to_major_size;
+    a->layout.tiled.tile_dims = a->buffer->layout.tile_dims;
+    a->layout.tiled.tile_dim_sizes = a->buffer->layout.tile_dim_sizes;
+    a->layout.tiled.num_tiles = a->buffer->layout.num_tiles;
+    return NULL;
+}
+
 static PJRT_Error *mock_buffer_to_host(PJRT_Buffer_ToHostBuffer_Args *a) {
     if (!a || a->struct_size < PJRT_Buffer_ToHostBuffer_Args_STRUCT_SIZE || !a->src) {
         return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "bad Buffer_ToHostBuffer args");
@@ -387,7 +694,6 @@ static PJRT_Error *mock_client_compile(PJRT_Client_Compile_Args *a) {
     if (!a->program->format || a->program->format_size != 4 || memcmp(a->program->format, "mlir", 4) != 0) {
         return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "expected program format \"mlir\"");
     }
-    /* Require a non-empty serialized CompileOptionsProto starting with field 3 (0x1a). */
     if (!a->compile_options || a->compile_options_size < 6 ||
         (uint8_t)a->compile_options[0] != 0x1au) {
         return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "missing or invalid CompileOptionsProto");
@@ -402,9 +708,12 @@ static PJRT_Error *mock_client_compile(PJRT_Client_Compile_Args *a) {
     memcpy(lx->inner.mlir, a->program->code, a->program->code_size);
     lx->inner.mlir[a->program->code_size] = '\0';
     lx->inner.mlir_len = a->program->code_size;
-    lx->inner.is_add = strstr(lx->inner.mlir, "stablehlo.add") != NULL;
-    lx->inner.is_ici = strstr(lx->inner.mlir, "psionic_tpu_ici_gate") != NULL;
-    lx->inner.has_alias = strstr(lx->inner.mlir, "tf.aliasing_output") != NULL;
+    mock_populate_exec_metadata(&lx->inner);
+    lx->num_logical_ids = a->client->num_devices;
+    for (size_t d = 0; d < lx->num_logical_ids; d++) {
+        lx->logical_ids[d].replica = a->client->devices[d].desc.id;
+        lx->logical_ids[d].partition = 0;
+    }
     a->executable = lx;
     return NULL;
 }
@@ -420,6 +729,15 @@ static PJRT_Error *mock_loaded_exec_destroy(PJRT_LoadedExecutable_Destroy_Args *
     return NULL;
 }
 
+static PJRT_Error *mock_loaded_exec_logical_ids(PJRT_LoadedExecutable_AddressableDeviceLogicalIds_Args *a) {
+    if (!a || a->struct_size < PJRT_LoadedExecutable_AddressableDeviceLogicalIds_Args_STRUCT_SIZE || !a->executable) {
+        return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "bad AddressableDeviceLogicalIds args");
+    }
+    a->addressable_device_logical_ids = a->executable->logical_ids;
+    a->num_addressable_device_logical_ids = a->executable->num_logical_ids;
+    return NULL;
+}
+
 static PJRT_Error *mock_loaded_exec_get(PJRT_LoadedExecutable_GetExecutable_Args *a) {
     if (!a || a->struct_size < PJRT_LoadedExecutable_GetExecutable_Args_STRUCT_SIZE || !a->loaded_executable) {
         return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "bad LoadedExecutable_GetExecutable args");
@@ -430,9 +748,7 @@ static PJRT_Error *mock_loaded_exec_get(PJRT_LoadedExecutable_GetExecutable_Args
     if (!ex->mlir) { free(ex); return mock_err(PJRT_Error_Code_RESOURCE_EXHAUSTED, "oom"); }
     memcpy(ex->mlir, a->loaded_executable->inner.mlir, a->loaded_executable->inner.mlir_len + 1);
     ex->mlir_len = a->loaded_executable->inner.mlir_len;
-    ex->is_add = a->loaded_executable->inner.is_add;
-    ex->is_ici = a->loaded_executable->inner.is_ici;
-    ex->has_alias = a->loaded_executable->inner.has_alias;
+    mock_populate_exec_metadata(ex);
     a->executable = ex;
     return NULL;
 }
@@ -445,6 +761,37 @@ static PJRT_Error *mock_exec_destroy(PJRT_Executable_Destroy_Args *a) {
         free(a->executable->mlir);
         free(a->executable);
     }
+    return NULL;
+}
+
+static PJRT_Error *mock_exec_compiled_mem_stats(PJRT_Executable_GetCompiledMemoryStats_Args *a) {
+    if (!a || a->struct_size < PJRT_STRUCT_SIZE(PJRT_Executable_GetCompiledMemoryStats_Args, host_temp_size_in_bytes) || !a->executable) {
+        return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "bad GetCompiledMemoryStats args");
+    }
+    a->generated_code_size_in_bytes = 65536;
+    a->argument_size_in_bytes = (int64_t)a->executable->num_params * 1024;
+    a->output_size_in_bytes = 4096;
+    a->alias_size_in_bytes = a->executable->has_alias ? 2048 : 0;
+    /* Unpinned 4D u8 parameters trigger simulated layout-copy scratch spike! */
+    a->temp_size_in_bytes = a->executable->has_unpinned_4d_u8 ? (8LL * 1024LL * 1024LL * 1024LL) : 4096;
+    return NULL;
+}
+
+static PJRT_Error *mock_exec_optimized_program(PJRT_Executable_OptimizedProgram_Args *a) {
+    if (!a || a->struct_size < PJRT_Executable_OptimizedProgram_Args_STRUCT_SIZE || !a->executable || !a->program) {
+        return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "bad OptimizedProgram args");
+    }
+    a->program->format = "hlo";
+    a->program->format_size = 3;
+    if (!a->program->code) {
+        a->program->code_size = a->executable->mlir_len;
+        return NULL;
+    }
+    if (a->program->code_size < a->executable->mlir_len) {
+        return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "OptimizedProgram buffer too small");
+    }
+    memcpy(a->program->code, a->executable->mlir, a->executable->mlir_len);
+    a->program->code_size = a->executable->mlir_len;
     return NULL;
 }
 
@@ -490,12 +837,84 @@ static PJRT_Error *mock_exec_deserialize(PJRT_Executable_DeserializeAndLoad_Args
     memcpy(lx->inner.mlir, a->serialized_executable + 8, mlir_len);
     lx->inner.mlir[mlir_len] = '\0';
     lx->inner.mlir_len = mlir_len;
-    lx->inner.is_add = strstr(lx->inner.mlir, "stablehlo.add") != NULL;
-    lx->inner.is_ici = strstr(lx->inner.mlir, "psionic_tpu_ici_gate") != NULL;
-    lx->inner.has_alias = strstr(lx->inner.mlir, "tf.aliasing_output") != NULL;
+    mock_populate_exec_metadata(&lx->inner);
+    lx->num_logical_ids = a->client->num_devices;
+    for (size_t d = 0; d < lx->num_logical_ids; d++) {
+        lx->logical_ids[d].replica = a->client->devices[d].desc.id;
+        lx->logical_ids[d].partition = 0;
+    }
     a->loaded_executable = lx;
     return NULL;
 }
+
+/* ---- PJRT_Layouts_Extension Mock Implementation ---- */
+
+static PJRT_Error *mock_layouts_destroy(PJRT_Layouts_MemoryLayout_Destroy_Args *a) {
+    if (!a || a->struct_size < PJRT_Layouts_MemoryLayout_Destroy_Args_STRUCT_SIZE) {
+        return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "bad Layouts_MemoryLayout_Destroy args");
+    }
+    free(a->layout);
+    return NULL;
+}
+
+static void mock_serialized_layout_deleter(PJRT_Layouts_SerializedLayout *sl) {
+    if (!sl) return;
+    free(sl->bytes);
+    free(sl);
+}
+
+static PJRT_Error *mock_layouts_serialize(PJRT_Layouts_MemoryLayout_Serialize_Args *a) {
+    if (!a || a->struct_size < PJRT_Layouts_MemoryLayout_Serialize_Args_STRUCT_SIZE || !a->layout) {
+        return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "bad Layouts_MemoryLayout_Serialize args");
+    }
+    size_t len = strlen(a->layout->serialized);
+    PJRT_Layouts_SerializedLayout *sl = (PJRT_Layouts_SerializedLayout *)calloc(1, sizeof *sl);
+    if (!sl) return mock_err(PJRT_Error_Code_RESOURCE_EXHAUSTED, "oom");
+    sl->bytes = (char *)malloc(len + 1);
+    if (!sl->bytes) { free(sl); return mock_err(PJRT_Error_Code_RESOURCE_EXHAUSTED, "oom"); }
+    memcpy(sl->bytes, a->layout->serialized, len + 1);
+    sl->len = len;
+    a->serialized_bytes = sl->bytes;
+    a->serialized_bytes_size = sl->len;
+    a->serialized_layout = sl;
+    a->serialized_layout_deleter = mock_serialized_layout_deleter;
+    return NULL;
+}
+
+static PJRT_Error *mock_layouts_buffer_layout(PJRT_Layouts_PJRT_Buffer_MemoryLayout_Args *a) {
+    if (!a || a->struct_size < PJRT_Layouts_PJRT_Buffer_MemoryLayout_Args_STRUCT_SIZE || !a->buffer) {
+        return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "bad Layouts_PJRT_Buffer_MemoryLayout args");
+    }
+    PJRT_Layouts_MemoryLayout *ml = (PJRT_Layouts_MemoryLayout *)calloc(1, sizeof *ml);
+    if (!ml) return mock_err(PJRT_Error_Code_RESOURCE_EXHAUSTED, "oom");
+    snprintf(ml->serialized, sizeof ml->serialized, "%s", a->buffer->layout.serialized);
+    a->layout = ml;
+    return NULL;
+}
+
+static PJRT_Error *mock_layouts_exec_param_layouts(PJRT_Layouts_PJRT_Executable_GetParameterLayouts_Args *a) {
+    if (!a || a->struct_size < PJRT_Layouts_PJRT_Executable_GetParameterLayouts_Args_STRUCT_SIZE || !a->executable) {
+        return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "bad GetParameterLayouts args");
+    }
+    a->num_parameters = a->executable->num_params;
+    a->layouts = a->executable->param_layout_ptrs;
+    return NULL;
+}
+
+static PJRT_Layouts_Extension g_mock_layouts_ext = {
+    .base = {
+        .struct_size = PJRT_Layouts_Extension_STRUCT_SIZE,
+        .type = PJRT_Extension_Type_Layouts,
+        .next = NULL
+    },
+    .PJRT_Layouts_MemoryLayout_Destroy = mock_layouts_destroy,
+    .PJRT_Layouts_MemoryLayout_Serialize = mock_layouts_serialize,
+    .PJRT_Layouts_PJRT_Client_GetDefaultLayout = NULL,
+    .PJRT_Layouts_PJRT_Buffer_MemoryLayout = mock_layouts_buffer_layout,
+    .PJRT_Layouts_PJRT_Topology_GetDefaultLayout = NULL,
+    .PJRT_Layouts_PJRT_Executable_GetOutputLayouts = NULL,
+    .PJRT_Layouts_PJRT_Executable_GetParameterLayouts = mock_layouts_exec_param_layouts
+};
 
 static int mock_is_non_donatable(const PJRT_ExecuteOptions *opts, int64_t arg_idx) {
     if (!opts || !opts->non_donatable_input_indices) return 0;
@@ -516,6 +935,7 @@ static PJRT_Buffer *mock_alloc_buf(struct PJRT_Device *dev, PJRT_Buffer_Type dty
     out->num_dims = num_dims;
     for (size_t k = 0; k < num_dims; k++) out->dims[k] = dims[k];
     out->byte_size = bytes;
+    set_default_row_major_layout(&out->layout, num_dims);
     dev->bytes_in_use += (int64_t)bytes;
     return out;
 }
@@ -528,7 +948,6 @@ static PJRT_Error *mock_loaded_exec_execute(PJRT_LoadedExecutable_Execute_Args *
         return mock_err(PJRT_Error_Code_INVALID_ARGUMENT, "bad ExecuteOptions struct_size");
     }
     if (a->executable->inner.is_ici && a->num_args == 2) {
-        /* Simulate cross-replica all_reduce (arg0) + all_gather dim=1 (arg1) + replica_id. */
         size_t nd = a->num_devices;
         PJRT_Buffer *ar0 = a->argument_lists[0][0];
         PJRT_Buffer *ag0 = a->argument_lists[0][1];
@@ -613,7 +1032,6 @@ static PJRT_Error *mock_loaded_exec_execute(PJRT_LoadedExecutable_Execute_Args *
         float *po = (float *)out->data;
         for (size_t i = 0; i < n; i++) po[i] = pa[i] + pb[i];
         if (donate0) {
-            /* Simulated buffer donation: consume lhs device memory, mark handle deleted. */
             lhs->device->bytes_in_use -= (int64_t)lhs->byte_size;
             lhs->deleted = 1;
         }
@@ -622,7 +1040,7 @@ static PJRT_Error *mock_loaded_exec_execute(PJRT_LoadedExecutable_Execute_Args *
         if (a->device_complete_events) {
             PJRT_Event *ev = (PJRT_Event *)calloc(1, sizeof *ev);
             if (!ev) return mock_err(PJRT_Error_Code_RESOURCE_EXHAUSTED, "oom");
-            ev->ready = 0; /* becomes ready on PJRT_Event_Await to test async lifecycle */
+            ev->ready = 0;
             a->device_complete_events[d] = ev;
         }
     }
@@ -631,7 +1049,7 @@ static PJRT_Error *mock_loaded_exec_execute(PJRT_LoadedExecutable_Execute_Args *
 
 static PJRT_Api g_mock_api = {
     .struct_size = PJRT_Api_STRUCT_SIZE,
-    .extension_start = NULL,
+    .extension_start = &g_mock_layouts_ext.base,
     .pjrt_api_version = {
         .struct_size = PJRT_Api_Version_STRUCT_SIZE,
         .extension_start = NULL,
@@ -660,8 +1078,11 @@ static PJRT_Api g_mock_api = {
     .PJRT_Device_MemoryStats = mock_device_memory_stats,
     .PJRT_Executable_Destroy = mock_exec_destroy,
     .PJRT_Executable_Serialize = mock_exec_serialize,
+    .PJRT_Executable_GetCompiledMemoryStats = mock_exec_compiled_mem_stats,
+    .PJRT_Executable_OptimizedProgram = mock_exec_optimized_program,
     .PJRT_LoadedExecutable_Destroy = mock_loaded_exec_destroy,
     .PJRT_LoadedExecutable_GetExecutable = mock_loaded_exec_get,
+    .PJRT_LoadedExecutable_AddressableDeviceLogicalIds = mock_loaded_exec_logical_ids,
     .PJRT_LoadedExecutable_Execute = mock_loaded_exec_execute,
     .PJRT_Executable_DeserializeAndLoad = mock_exec_deserialize,
     .PJRT_Buffer_Destroy = mock_buffer_destroy,
@@ -669,11 +1090,13 @@ static PJRT_Api g_mock_api = {
     .PJRT_Buffer_ElementType = mock_buffer_element_type,
     .PJRT_Buffer_Dimensions = mock_buffer_dims,
     .PJRT_Buffer_OnDeviceSizeInBytes = mock_buffer_size,
-    .PJRT_Buffer_ToHostBuffer = mock_buffer_to_host
+    .PJRT_Buffer_ToHostBuffer = mock_buffer_to_host,
+    .PJRT_Buffer_GetMemoryLayout = mock_buffer_get_memory_layout
 };
 
 static PJRT_Api g_bad_major_api;
 static PJRT_Api g_bad_size_api;
+static PJRT_Api g_no_layouts_api;
 
 const PJRT_Api *GetPjrtApi(void) {
     const char *mode = getenv("OA_MOCK_PJRT_BAD_ABI");
@@ -686,6 +1109,11 @@ const PJRT_Api *GetPjrtApi(void) {
         g_bad_size_api = g_mock_api;
         g_bad_size_api.struct_size = 16;
         return &g_bad_size_api;
+    }
+    if (mode && strcmp(mode, "no_layouts_ext") == 0) {
+        g_no_layouts_api = g_mock_api;
+        g_no_layouts_api.extension_start = NULL;
+        return &g_no_layouts_api;
     }
     return &g_mock_api;
 }

@@ -1,0 +1,2231 @@
+/* Firm reason: 5 (zero-Python C++14 Cloud TPU runtime CLI & OpenAI HTTP SSE server
+   for 64-layer Amazon-FMR/Ergo 1.1T MoE + Amazon-FMR/Ergo-dspark speculative decoding;
+   links Coax-emitted StableHLO graphs, pure-C11 PJRT host tpu-host.{h,c}, pure-C11
+   streaming safetensors loader tpu-ergo-loader.{h,c}, and reuses ergo-serve.h). */
+#define _POSIX_C_SOURCE 200809L
+#include <strings.h>
+
+#include "tpu-host.h"
+#include "tpu-ergo-loader.h"
+#include "tpu-coax.h"
+#include "ergo-serve.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <string>
+#include <vector>
+
+/* ---- FNV-1a 64-bit Hash & XLA Executable Disk Cache ---------------------- */
+
+static uint64_t fnv1a_update(uint64_t h, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t hash_exec_key(const PtDeviceInfo &info, int tp_ways,
+                              const char *tag, const char *mlir, size_t mlir_len) {
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a_update(h, tag, strlen(tag));
+    h = fnv1a_update(h, "|", 1);
+    h = fnv1a_update(h, info.device_kind, strlen(info.device_kind));
+    h = fnv1a_update(h, "|", 1);
+    h = fnv1a_update(h, info.platform_version, strlen(info.platform_version));
+    h = fnv1a_update(h, &tp_ways, sizeof(tp_ways));
+    h = fnv1a_update(h, mlir, mlir_len);
+    return h;
+}
+
+static void mkdir_p(const std::string &dir) {
+    std::string cur;
+    for (size_t i = 0; i < dir.size(); i++) {
+        cur.push_back(dir[i]);
+        if (dir[i] == '/' && cur.size() > 1) {
+            (void)mkdir(cur.c_str(), 0755);
+        }
+    }
+    if (!cur.empty()) (void)mkdir(cur.c_str(), 0755);
+}
+
+static bool read_file_all(const std::string &path, std::vector<uint8_t> &out) {
+    FILE *fp = fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return false; }
+    long sz = ftell(fp);
+    if (sz <= 0) { fclose(fp); return false; }
+    rewind(fp);
+    out.resize((size_t)sz);
+    bool ok = (fread(out.data(), 1, (size_t)sz, fp) == (size_t)sz);
+    fclose(fp);
+    return ok;
+}
+
+static bool write_file_atomic(const std::string &path, const uint8_t *data, size_t len) {
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path.c_str(), (long)getpid());
+    FILE *fp = fopen(tmp, "wb");
+    if (!fp) return false;
+    bool ok = (len == 0 || fwrite(data, 1, len, fp) == len);
+    if (fclose(fp) != 0) ok = false;
+    if (!ok) { unlink(tmp); return false; }
+    if (rename(tmp, path.c_str()) != 0) { unlink(tmp); return false; }
+    return true;
+}
+
+static PtStatus compile_or_load_cached(
+    const PtDeviceInfo &info, const std::string &cache_dir, bool use_cache,
+    const char *tag, int tp_ways, const char *mlir, size_t mlir_len,
+    PtExecutable *out_exec, double *out_sec, bool *out_hit
+) {
+    if (out_hit) *out_hit = false;
+    char key_hex[32];
+    uint64_t h = hash_exec_key(info, tp_ways, tag, mlir, mlir_len);
+    snprintf(key_hex, sizeof(key_hex), "%016llx", (unsigned long long)h);
+    std::string cpath = cache_dir + "/" + std::string(tag) + "_" + key_hex + ".pjrt";
+
+    if (use_cache && !cache_dir.empty()) {
+        std::vector<uint8_t> blob;
+        if (read_file_all(cpath, blob)) {
+            PtStatus dst = pt_executable_deserialize_and_load(blob.data(), blob.size(), out_exec, out_sec);
+            if (dst == PT_OK) {
+                if (out_hit) *out_hit = true;
+                return PT_OK;
+            }
+        }
+    }
+
+    PtStatus st = pt_compile_mlir_pmap(mlir, mlir_len, tp_ways, out_exec, out_sec);
+    if (st != PT_OK) return st;
+
+    if (use_cache && !cache_dir.empty()) {
+        uint8_t *ser = nullptr;
+        size_t ser_len = 0;
+        if (pt_executable_serialize(*out_exec, &ser, &ser_len) == PT_OK && ser && ser_len > 0) {
+            mkdir_p(cache_dir);
+            (void)write_file_atomic(cpath, ser, ser_len);
+        }
+        free(ser);
+    }
+    return PT_OK;
+}
+
+/* ---- Chip Detection & Coax Helpers --------------------------------------- */
+
+static coax_t_TpuChip detect_chip_from_info(const PtDeviceInfo &info) {
+    std::string dk = info.device_kind;
+    for (size_t i = 0; i < dk.size(); i++) dk[i] = (char)tolower((unsigned char)dk[i]);
+    if (dk.find("7x") != std::string::npos || dk.find("ironwood") != std::string::npos) {
+        return COAX_TpuChip_v7x;
+    }
+    if (dk.find("v6") != std::string::npos || dk.find("trillium") != std::string::npos) {
+        return COAX_TpuChip_v6e;
+    }
+    if (dk.find("lite") != std::string::npos || dk.find("v5e") != std::string::npos) {
+        return COAX_TpuChip_v5e;
+    }
+    if (dk.find("v5") != std::string::npos) {
+        return COAX_TpuChip_v5p;
+    }
+    return COAX_TpuChip_v5e;
+}
+
+static coax_v_u8 coax_view_str(const char *s) {
+    coax_v_u8 v;
+    v.data = (uint8_t *)(s ? s : "");
+    v.count = s ? (int64_t)strlen(s) : 0;
+    return v;
+}
+
+static void log_compiled_mem(const char *name, PtExecutable exec, double sec, bool hit, int node_id) {
+    if (node_id != 0) return;
+    PtCompiledMemoryStats ms;
+    memset(&ms, 0, sizeof(ms));
+    if (pt_executable_get_compiled_memory_stats(exec, &ms) == PT_OK) {
+        fprintf(stderr,
+                "[psionic-ergo-tpu] %s: %s=%.3fs | code=%.2f MB arg=%.2f MB temp=%.2f MB peak=%.2f MB\n",
+                name, hit ? "cache_deser" : "compile", sec,
+                (double)ms.generated_code_bytes / (1024.0 * 1024.0),
+                (double)ms.argument_bytes / (1024.0 * 1024.0),
+                (double)ms.temp_bytes / (1024.0 * 1024.0),
+                (double)ms.peak_memory_bytes / (1024.0 * 1024.0));
+    } else {
+        fprintf(stderr, "[psionic-ergo-tpu] %s: %s=%.3fs\n",
+                name, hit ? "cache_deser" : "compile", sec);
+    }
+    fflush(stderr);
+}
+
+/* ---- Runtime Engine Configuration & State -------------------------------- */
+
+enum RunMode {
+    MODE_MULTICYCLE = 0,
+    MODE_DSPARK = 1,
+    MODE_B1 = 2
+};
+
+struct CliConfig {
+    std::string model_dir;
+    std::string dspark_dir;
+    std::string tokenizer_path;
+    std::string cache_dir;
+    bool use_cache = true;
+    RunMode mode = MODE_MULTICYCLE;
+    coax_t_TpuMxfp4Mode mxfp4_mode = COAX_TpuMxfp4Mode_fp4;
+    bool fp8_ep = false;
+    int tp_ways = 0;
+    int ep_ways = 0;
+    int tree_nodes = 64;
+    int tree_blocks = 1;
+    bool bf16_ar = false;
+    int attn_chunk = 512;
+    int n_layers = 64;
+    int hidden = 8192;
+    int q_heads = 64;
+    int kv_heads = 8;
+    int head_dim = 128;
+    int dense_inter = 32768;
+    int moe_inter = 4096;
+    int shared_inter = 8192;
+    int experts = 256;
+    int vocab = 262144;
+    int local_window = 512;
+    int global_every = 4;
+    int max_seq = 20480;
+    int local_kv_cap = 1024;
+    int prefill_chunk = 64;
+    int ds_layers = 5;
+    int ds_inter = 16384;
+    int ds_markov_rank = 256;
+    int stream_cycles = 2;
+    int max_out_tokens = 256;
+    int mxu_dim = 0; /* 0 => auto from chip */
+    bool grouped_moe = true;
+    bool skip_admit = false;
+
+    /* Multi-host coordination */
+    int num_nodes = 1;
+    int node_id = 0;
+    std::string coord_host = "127.0.0.1";
+    int coord_port = 8476;
+
+    /* Actions */
+    bool do_serve = false;
+    std::string serve_host = "127.0.0.1";
+    int serve_port = 8091;
+    bool do_bench = false;
+    bool do_parity = false;
+    bool do_bench_long = false;
+    bool bench_thinking = false;
+    bool synthetic_smoke = false;
+    bool synthetic_parity = false;
+    std::string prompt;
+    int max_new = 150;
+};
+
+struct GenResult {
+    std::vector<int32_t> tokens;
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    double decode_tok_s = 0.0;
+    double avg_accept = 0.0;
+    int cycles = 0;
+    int cached_prefix = 0;
+    bool stopped_eos = false;
+    std::string finish_reason = "length";
+};
+
+struct TpuErgoEngine {
+    CliConfig cfg;
+    PtDeviceInfo info;
+    size_t n_local = 0;
+    int replica_map[64] = {0};
+    bool has_dspark = false;
+    int64_t h_loc = 0;
+
+    PtErgoModel ergo;
+    PtDsparkModel dspark;
+    ErgoTokenizer tok;
+    bool has_tokenizer = false;
+
+    /* Compiled executables */
+    PtExecutable exec_b1 = nullptr;
+    PtExecutable exec_prefill = nullptr;
+    PtExecutable exec_verify_b8 = nullptr;
+    PtExecutable exec_ds_draft = nullptr;
+    PtExecutable exec_ds_prefill_chunk = nullptr;
+    PtExecutable exec_ds_prefill_8 = nullptr;
+    PtExecutable exec_ds_prefill_ctx = nullptr;
+    PtExecutable exec_ds_prefill_1 = nullptr;
+    PtExecutable exec_multicycle = nullptr;
+
+    /* Persistent on-device ctx_loc [ctx_rows, h_loc] buffer for multicycle donation */
+    int ctx_rows = 8;
+    PtReplicatedBuffer ctx_buf_8;
+
+    /* Prefix KV cache tracking */
+    std::vector<int32_t> kv_tokens;
+    int dspark_kv_len = 0;
+    int kv_high_water = 0;
+
+    /* Multi-host command sequence counter */
+    uint64_t coord_seq = 0;
+};
+
+/* ---- Multi-Host Command Broadcast over pt_coord_put / pt_coord_get ------- */
+
+enum CoordCmdType {
+    COORD_CMD_GEN = 1,
+    COORD_CMD_EXIT = 2
+};
+
+struct CoordGenCmd {
+    int32_t cmd_type;
+    int32_t run_mode;
+    int32_t max_new;
+    int32_t cached_prefix;
+    int32_t stop_on_eos;
+    int32_t cycles_per_call;
+    int32_t n_prompt;
+};
+
+static bool coord_broadcast_cmd(TpuErgoEngine &eng, CoordGenCmd &cmd, std::vector<int32_t> &prompt_ids) {
+    if (eng.cfg.num_nodes <= 1) return true;
+    uint64_t seq = ++eng.coord_seq;
+    char key[64];
+    snprintf(key, sizeof(key), "oa_m3_cmd_%llu", (unsigned long long)seq);
+
+    if (eng.cfg.node_id == 0) {
+        size_t total = sizeof(CoordGenCmd) + (size_t)cmd.n_prompt * sizeof(int32_t);
+        std::vector<uint8_t> buf(total);
+        memcpy(buf.data(), &cmd, sizeof(CoordGenCmd));
+        if (cmd.n_prompt > 0) {
+            memcpy(buf.data() + sizeof(CoordGenCmd), prompt_ids.data(), (size_t)cmd.n_prompt * sizeof(int32_t));
+        }
+        return pt_coord_put(key, buf.data(), buf.size()) == PT_OK;
+    } else {
+        void *val = nullptr;
+        size_t vlen = 0;
+        if (pt_coord_get(key, 86400000, &val, &vlen) != PT_OK || !val || vlen < sizeof(CoordGenCmd)) {
+            free(val);
+            return false;
+        }
+        memcpy(&cmd, val, sizeof(CoordGenCmd));
+        prompt_ids.resize((size_t)cmd.n_prompt);
+        if (cmd.n_prompt > 0 && vlen >= sizeof(CoordGenCmd) + (size_t)cmd.n_prompt * sizeof(int32_t)) {
+            memcpy(prompt_ids.data(), (const uint8_t *)val + sizeof(CoordGenCmd),
+                   (size_t)cmd.n_prompt * sizeof(int32_t));
+        }
+        free(val);
+        return true;
+    }
+}
+
+static bool coord_sync_flag(TpuErgoEngine &eng, uint64_t sub_id, int32_t &flag) {
+    if (eng.cfg.num_nodes <= 1) return true;
+    char key[96];
+    snprintf(key, sizeof(key), "oa_m3_flg_%llu_%llu",
+             (unsigned long long)eng.coord_seq, (unsigned long long)sub_id);
+    if (eng.cfg.node_id == 0) {
+        return pt_coord_put(key, &flag, sizeof(flag)) == PT_OK;
+    } else {
+        void *val = nullptr;
+        size_t vlen = 0;
+        if (pt_coord_get(key, 600000, &val, &vlen) != PT_OK || !val || vlen != sizeof(flag)) {
+            free(val);
+            return false;
+        }
+        memcpy(&flag, val, sizeof(flag));
+        free(val);
+        return true;
+    }
+}
+
+/* ---- Execution Wrappers for Ergo & DSpark Modules ------------------------ */
+
+static PtStatus run_target_step(
+    TpuErgoEngine &eng, PtExecutable exec, int batch,
+    const int32_t *tok_ids, int32_t pos, bool emit_taps,
+    int32_t *out_toks, PtReplicatedBuffer *out_ctx_loc
+) {
+    int64_t d_tok[1] = {batch};
+    PtReplicatedBuffer b_tok, b_pos;
+    memset(&b_tok, 0, sizeof(b_tok));
+    memset(&b_pos, 0, sizeof(b_pos));
+
+    PtStatus st = pt_upload_replicated(eng.n_local, tok_ids, PJRT_Buffer_Type_S32, d_tok, 1, &b_tok);
+    if (st == PT_OK) st = pt_upload_replicated(eng.n_local, &pos, PJRT_Buffer_Type_S32, NULL, 0, &b_pos);
+    if (st != PT_OK) {
+        pt_replicated_destroy(&b_tok);
+        pt_replicated_destroy(&b_pos);
+        return st;
+    }
+
+    PtReplicatedBuffer *args[48];
+    args[0] = &b_tok;
+    args[1] = &b_pos;
+    for (int s = 2; s < PT_ERGO_NUM_ARGS; s++) args[s] = &eng.ergo.slots[s];
+    size_t n_args = PT_ERGO_NUM_ARGS;
+    if (emit_taps) {
+        args[47] = &eng.dspark.slots[PT_DSPARK_SLOT_FC];
+        n_args = 48;
+    }
+
+    PtReplicatedBuffer o_toks, o_vals, o_kl, o_vl, o_kg, o_vg, o_ctx;
+    memset(&o_toks, 0, sizeof(o_toks));
+    memset(&o_vals, 0, sizeof(o_vals));
+    memset(&o_kl, 0, sizeof(o_kl));
+    memset(&o_vl, 0, sizeof(o_vl));
+    memset(&o_kg, 0, sizeof(o_kg));
+    memset(&o_vg, 0, sizeof(o_vg));
+    memset(&o_ctx, 0, sizeof(o_ctx));
+
+    PtReplicatedBuffer *outs[7] = {&o_toks, &o_vals, &o_kl, &o_vl, &o_kg, &o_vg, &o_ctx};
+    size_t n_outs = emit_taps ? 7 : 6;
+
+    const PtDonationPair dons[4] = {
+        {PT_ERGO_ARG_K_LOCAL, 2},
+        {PT_ERGO_ARG_V_LOCAL, 3},
+        {PT_ERGO_ARG_K_GLOBAL, 4},
+        {PT_ERGO_ARG_V_GLOBAL, 5}
+    };
+
+    st = pt_execute_replicated(exec, eng.n_local, n_args, args, n_outs, outs, dons, 4, NULL, 0, 0, NULL);
+    if (st == PT_OK && out_toks) {
+        st = pt_download_buffer(o_toks.dev[0], out_toks, (size_t)batch * sizeof(int32_t));
+    }
+
+    pt_replicated_destroy(&b_tok);
+    pt_replicated_destroy(&b_pos);
+    pt_replicated_destroy(&o_toks);
+    pt_replicated_destroy(&o_vals);
+    if (emit_taps) {
+        if (st == PT_OK && out_ctx_loc) {
+            pt_replicated_destroy(out_ctx_loc);
+            *out_ctx_loc = o_ctx;
+            memset(&o_ctx, 0, sizeof(o_ctx));
+        } else {
+            pt_replicated_destroy(&o_ctx);
+        }
+    }
+    return st;
+}
+
+static PtStatus run_dspark_kv_prefill(
+    TpuErgoEngine &eng, PtExecutable exec, PtReplicatedBuffer *ctx_loc,
+    int32_t n_valid, int32_t pos_base
+) {
+    int32_t params[2] = {n_valid, pos_base};
+    int64_t d_p[1] = {2};
+    PtReplicatedBuffer b_params;
+    memset(&b_params, 0, sizeof(b_params));
+    PtStatus st = pt_upload_replicated(eng.n_local, params, PJRT_Buffer_Type_S32, d_p, 1, &b_params);
+    if (st != PT_OK) return st;
+
+    PtReplicatedBuffer *args[9] = {
+        ctx_loc,
+        &b_params,
+        &eng.ergo.slots[PT_ERGO_ARG_ROPE_COS],
+        &eng.ergo.slots[PT_ERGO_ARG_ROPE_SIN],
+        &eng.dspark.slots[PT_DSPARK_SLOT_K_CACHE],
+        &eng.dspark.slots[PT_DSPARK_SLOT_V_CACHE],
+        &eng.dspark.slots[PT_DSPARK_SLOT_HIDDEN_NORM],
+        &eng.dspark.slots[PT_DSPARK_SLOT_K_NORM],
+        &eng.dspark.slots[PT_DSPARK_SLOT_WQKV]
+    };
+
+    PtReplicatedBuffer o_k, o_v;
+    memset(&o_k, 0, sizeof(o_k));
+    memset(&o_v, 0, sizeof(o_v));
+    PtReplicatedBuffer *outs[2] = {&o_k, &o_v};
+    const PtDonationPair dons[2] = {{4, 0}, {5, 1}};
+
+    st = pt_execute_replicated(exec, eng.n_local, 9, args, 2, outs, dons, 2, NULL, 0, 0, NULL);
+    pt_replicated_destroy(&b_params);
+    return st;
+}
+
+static PtStatus run_dspark_draft_b8(
+    TpuErgoEngine &eng, int32_t anchor_tok, int32_t n_ctx_new,
+    int32_t ctx_pos_base, int32_t draft_start, PtReplicatedBuffer *ctx_loc,
+    int32_t out_verify_toks[8]
+) {
+    int32_t din[8];
+    din[0] = anchor_tok;
+    for (int i = 1; i < 8; i++) din[i] = ER_TOK_MASK;
+    int32_t params[3] = {n_ctx_new, ctx_pos_base, draft_start};
+    int64_t d_8[1] = {8}, d_3[1] = {3};
+
+    PtReplicatedBuffer b_din, b_params;
+    memset(&b_din, 0, sizeof(b_din));
+    memset(&b_params, 0, sizeof(b_params));
+    PtStatus st = pt_upload_replicated(eng.n_local, din, PJRT_Buffer_Type_S32, d_8, 1, &b_din);
+    if (st == PT_OK) st = pt_upload_replicated(eng.n_local, params, PJRT_Buffer_Type_S32, d_3, 1, &b_params);
+    if (st != PT_OK) {
+        pt_replicated_destroy(&b_din);
+        pt_replicated_destroy(&b_params);
+        return st;
+    }
+
+    PtReplicatedBuffer *args[22];
+    args[0] = &b_din;
+    args[1] = &b_params;
+    args[2] = ctx_loc;
+    args[3] = &eng.ergo.slots[PT_ERGO_ARG_ROPE_COS];
+    args[4] = &eng.ergo.slots[PT_ERGO_ARG_ROPE_SIN];
+    args[5] = &eng.dspark.slots[PT_DSPARK_SLOT_K_CACHE];
+    args[6] = &eng.dspark.slots[PT_DSPARK_SLOT_V_CACHE];
+    args[7] = &eng.ergo.slots[PT_ERGO_ARG_TOK_EMB];
+    args[8] = &eng.ergo.slots[PT_ERGO_ARG_LM_HEAD];
+    for (int i = 0; i < 13; i++) {
+        args[9 + i] = &eng.dspark.slots[PT_DSPARK_SLOT_HIDDEN_NORM + i];
+    }
+
+    PtReplicatedBuffer o_vtoks, o_dsk, o_dsv;
+    memset(&o_vtoks, 0, sizeof(o_vtoks));
+    memset(&o_dsk, 0, sizeof(o_dsk));
+    memset(&o_dsv, 0, sizeof(o_dsv));
+    PtReplicatedBuffer *outs[3] = {&o_vtoks, &o_dsk, &o_dsv};
+    const PtDonationPair dons[2] = {{5, 1}, {6, 2}};
+
+    st = pt_execute_replicated(eng.exec_ds_draft, eng.n_local, 22, args, 3, outs, dons, 2, NULL, 0, 0, NULL);
+    if (st == PT_OK && out_verify_toks) {
+        st = pt_download_buffer(o_vtoks.dev[0], out_verify_toks, 8 * sizeof(int32_t));
+    }
+    pt_replicated_destroy(&b_din);
+    pt_replicated_destroy(&b_params);
+    pt_replicated_destroy(&o_vtoks);
+    return st;
+}
+
+static PtStatus run_dspark_multicycle(
+    TpuErgoEngine &eng, const int32_t state_in[7],
+    std::vector<int32_t> &out_toks, int32_t state_out[8]
+) {
+    int64_t d_7[1] = {7};
+    PtReplicatedBuffer b_state;
+    memset(&b_state, 0, sizeof(b_state));
+    PtStatus st = pt_upload_replicated(eng.n_local, state_in, PJRT_Buffer_Type_S32, d_7, 1, &b_state);
+    if (st != PT_OK) return st;
+
+    PtReplicatedBuffer *args[63];
+    args[0] = &b_state;
+    args[1] = &eng.ctx_buf_8;
+    args[2] = &eng.ergo.slots[PT_ERGO_ARG_ROPE_COS];
+    args[3] = &eng.ergo.slots[PT_ERGO_ARG_ROPE_SIN];
+    args[4] = &eng.ergo.slots[PT_ERGO_ARG_K_LOCAL];
+    args[5] = &eng.ergo.slots[PT_ERGO_ARG_V_LOCAL];
+    args[6] = &eng.ergo.slots[PT_ERGO_ARG_K_GLOBAL];
+    args[7] = &eng.ergo.slots[PT_ERGO_ARG_V_GLOBAL];
+    args[8] = &eng.dspark.slots[PT_DSPARK_SLOT_K_CACHE];
+    args[9] = &eng.dspark.slots[PT_DSPARK_SLOT_V_CACHE];
+    /* 39 Ergo weights: slots 8..46 -> args 10..48 */
+    for (int s = PT_ERGO_ARG_TOK_EMB; s < PT_ERGO_NUM_ARGS; s++) {
+        args[10 + (s - PT_ERGO_ARG_TOK_EMB)] = &eng.ergo.slots[s];
+    }
+    /* 14 DSpark weights: slots 0..13 -> args 49..62 */
+    for (int s = 0; s < 14; s++) {
+        args[49 + s] = &eng.dspark.slots[s];
+    }
+
+    PtReplicatedBuffer o_toks, o_st, o_ctx, o_kl, o_vl, o_kg, o_vg, o_dsk, o_dsv;
+    memset(&o_toks, 0, sizeof(o_toks));
+    memset(&o_st, 0, sizeof(o_st));
+    memset(&o_ctx, 0, sizeof(o_ctx));
+    memset(&o_kl, 0, sizeof(o_kl));
+    memset(&o_vl, 0, sizeof(o_vl));
+    memset(&o_kg, 0, sizeof(o_kg));
+    memset(&o_vg, 0, sizeof(o_vg));
+    memset(&o_dsk, 0, sizeof(o_dsk));
+    memset(&o_dsv, 0, sizeof(o_dsv));
+
+    PtReplicatedBuffer *outs[9] = {&o_toks, &o_st, &o_ctx, &o_kl, &o_vl, &o_kg, &o_vg, &o_dsk, &o_dsv};
+    const PtDonationPair dons[7] = {
+        {1, 2}, {4, 3}, {5, 4}, {6, 5}, {7, 6}, {8, 7}, {9, 8}
+    };
+
+    st = pt_execute_replicated(eng.exec_multicycle, eng.n_local, 63, args, 9, outs, dons, 7, NULL, 0, 0, NULL);
+    if (st == PT_OK) {
+        out_toks.resize((size_t)eng.cfg.max_out_tokens);
+        st = pt_download_buffer(o_toks.dev[0], out_toks.data(),
+                                (size_t)eng.cfg.max_out_tokens * sizeof(int32_t));
+        if (st == PT_OK) {
+            st = pt_download_buffer(o_st.dev[0], state_out, 8 * sizeof(int32_t));
+        }
+    }
+    pt_replicated_destroy(&b_state);
+    pt_replicated_destroy(&o_toks);
+    pt_replicated_destroy(&o_st);
+    return st;
+}
+
+/* ---- Core Generation Driver (B=1, Host-Pipelined DSpark, On-Device Multicycle) */
+
+static PtStatus generate_sequence(
+    TpuErgoEngine &eng, const std::vector<int32_t> &prompt_ids,
+    int cached_prefix, int max_new, RunMode run_mode, bool stop_on_eos,
+    int cycles_per_call, ErgoStreamState *sse, GenResult &res
+) {
+    res = GenResult{};
+    res.cached_prefix = cached_prefix;
+    int n_prompt = (int)prompt_ids.size();
+    if (n_prompt < 1 || max_new < 1) return PT_ARGUMENT;
+
+    double t_prefill0 = pt_seconds();
+    int32_t first_tok = 0;
+    int pos = cached_prefix;
+    bool exec_has_taps = eng.has_dspark;
+    bool fill_ds_kv = eng.has_dspark && (run_mode != MODE_B1);
+
+    /* 1. Chunked prefill (prefill_chunk -> verify_b8 -> b1 tail) */
+    while (pos < n_prompt) {
+        int rem = n_prompt - pos;
+        if (eng.exec_prefill && rem >= eng.cfg.prefill_chunk) {
+            int chunk = eng.cfg.prefill_chunk;
+            std::vector<int32_t> out_t((size_t)chunk, 0);
+            PtReplicatedBuffer ctx_c;
+            memset(&ctx_c, 0, sizeof(ctx_c));
+            PtStatus st = run_target_step(eng, eng.exec_prefill, chunk, prompt_ids.data() + pos, pos,
+                                          exec_has_taps, out_t.data(), fill_ds_kv ? &ctx_c : nullptr);
+            if (st != PT_OK) { pt_replicated_destroy(&ctx_c); return st; }
+            if (fill_ds_kv) {
+                st = run_dspark_kv_prefill(eng, eng.exec_ds_prefill_chunk, &ctx_c, chunk, pos);
+                pt_replicated_destroy(&ctx_c);
+                if (st != PT_OK) return st;
+            }
+            if (pos + chunk == n_prompt) first_tok = out_t[(size_t)(chunk - 1)];
+            pos += chunk;
+        } else if (eng.exec_verify_b8 && rem >= 8) {
+            int32_t out_t[8] = {0};
+            PtReplicatedBuffer ctx_8;
+            memset(&ctx_8, 0, sizeof(ctx_8));
+            PtStatus st = run_target_step(eng, eng.exec_verify_b8, 8, prompt_ids.data() + pos, pos,
+                                          exec_has_taps, out_t, fill_ds_kv ? &ctx_8 : nullptr);
+            if (st != PT_OK) { pt_replicated_destroy(&ctx_8); return st; }
+            if (fill_ds_kv) {
+                st = run_dspark_kv_prefill(eng, eng.exec_ds_prefill_8, &ctx_8, 8, pos);
+                pt_replicated_destroy(&ctx_8);
+                if (st != PT_OK) return st;
+            }
+            if (pos + 8 == n_prompt) first_tok = out_t[7];
+            pos += 8;
+        } else {
+            int32_t out_t = 0;
+            PtReplicatedBuffer ctx_1;
+            memset(&ctx_1, 0, sizeof(ctx_1));
+            PtStatus st = run_target_step(eng, eng.exec_b1, 1, prompt_ids.data() + pos, pos,
+                                          exec_has_taps, &out_t, fill_ds_kv ? &ctx_1 : nullptr);
+            if (st != PT_OK) { pt_replicated_destroy(&ctx_1); return st; }
+            if (fill_ds_kv) {
+                st = run_dspark_kv_prefill(eng, eng.exec_ds_prefill_1, &ctx_1, 1, pos);
+                pt_replicated_destroy(&ctx_1);
+                if (st != PT_OK) return st;
+            }
+            if (pos + 1 == n_prompt) first_tok = out_t;
+            pos += 1;
+        }
+    }
+
+    double t_gen0 = pt_seconds();
+    res.prefill_ms = (t_gen0 - t_prefill0) * 1000.0;
+    if (n_prompt > eng.kv_high_water) eng.kv_high_water = n_prompt;
+
+    res.tokens.push_back(first_tok);
+    bool stopped = false;
+    if (stop_on_eos && (first_tok == ER_TOK_EOS || first_tok == ER_TOK_CTRL100)) {
+        stopped = true;
+        res.stopped_eos = true;
+    }
+    if (sse && eng.cfg.node_id == 0) {
+        sse->emit_initial_role();
+        if (sse->on_token(first_tok, eng.tok)) stopped = true;
+    }
+    if (sse) {
+        int32_t flg = stopped ? 1 : 0;
+        if (!coord_sync_flag(eng, 0, flg)) return PT_DEVICE;
+        if (flg) stopped = true;
+    }
+
+    int generated = 1;
+    int start = n_prompt;
+    int32_t anchor = first_tok;
+    int n_ctx_new = 0;
+    int ctx_pos_base = n_prompt;
+    int total_acc = 0;
+    int cycles = 0;
+    uint64_t sync_id = 1;
+
+    if (!stopped && generated < max_new) {
+        if (run_mode == MODE_B1 || !eng.has_dspark) {
+            /* Pure B=1 autoregressive decode */
+            while (!stopped && generated < max_new && start < eng.cfg.max_seq) {
+                int32_t next_tok = 0;
+                PtStatus st = run_target_step(eng, eng.exec_b1, 1, &anchor, start, exec_has_taps, &next_tok, nullptr);
+                if (st != PT_OK) return st;
+                start++;
+                if (start > eng.kv_high_water) eng.kv_high_water = start;
+                res.tokens.push_back(next_tok);
+                generated++;
+                cycles++;
+                anchor = next_tok;
+                if (stop_on_eos && (next_tok == ER_TOK_EOS || next_tok == ER_TOK_CTRL100)) {
+                    stopped = true;
+                    res.stopped_eos = true;
+                }
+                if (sse && eng.cfg.node_id == 0) {
+                    if (sse->on_token(next_tok, eng.tok)) stopped = true;
+                }
+                if (sse) {
+                    int32_t flg = stopped ? 1 : 0;
+                    if (!coord_sync_flag(eng, sync_id++, flg)) return PT_DEVICE;
+                    if (flg) stopped = true;
+                }
+            }
+        } else if (run_mode == MODE_MULTICYCLE && eng.exec_multicycle) {
+            /* Zero-roundtrip on-device multi-cycle DSpark + Ergo loop */
+            std::vector<int32_t> chunk_toks;
+            while (!stopped && generated < max_new && start + eng.ctx_rows <= eng.cfg.max_seq) {
+                int rem = max_new - generated;
+                int want_out = rem < eng.cfg.max_out_tokens ? rem : eng.cfg.max_out_tokens;
+                int32_t st_in[7] = {
+                    start, anchor, n_ctx_new, ctx_pos_base,
+                    cycles_per_call, want_out, stop_on_eos ? 1 : 0
+                };
+                int32_t st_out[8] = {0};
+                PtStatus st = run_dspark_multicycle(eng, st_in, chunk_toks, st_out);
+                if (st != PT_OK) return st;
+
+                int emitted = st_out[4];
+                if (emitted < 0) emitted = 0;
+                if (emitted > want_out) emitted = want_out;
+
+                start = st_out[0];
+                anchor = st_out[1];
+                n_ctx_new = st_out[2];
+                ctx_pos_base = st_out[3];
+                total_acc += st_out[5];
+                cycles += st_out[6];
+                if (start + eng.ctx_rows > eng.kv_high_water) eng.kv_high_water = start + eng.ctx_rows;
+
+                for (int i = 0; i < emitted && generated < max_new; i++) {
+                    int32_t tk = chunk_toks[(size_t)i];
+                    res.tokens.push_back(tk);
+                    generated++;
+                    if (stop_on_eos && (tk == ER_TOK_EOS || tk == ER_TOK_CTRL100)) {
+                        stopped = true;
+                        res.stopped_eos = true;
+                    }
+                    if (sse && eng.cfg.node_id == 0) {
+                        if (sse->on_token(tk, eng.tok)) stopped = true;
+                    }
+                    if (stopped) break;
+                }
+                if (st_out[7] != 0) { stopped = true; res.stopped_eos = true; }
+                if (st_out[6] <= 0) break;
+
+                if (sse) {
+                    int32_t flg = stopped ? 1 : 0;
+                    if (!coord_sync_flag(eng, sync_id++, flg)) return PT_DEVICE;
+                    if (flg) stopped = true;
+                }
+            }
+            /* Flush trailing verified contexts to DSpark KV so Turn 2 gets 100% prefix hit */
+            PtExecutable flush_ex = eng.exec_ds_prefill_ctx ? eng.exec_ds_prefill_ctx : eng.exec_ds_prefill_8;
+            if (n_ctx_new > 0 && flush_ex) {
+                (void)run_dspark_kv_prefill(eng, flush_ex, &eng.ctx_buf_8, n_ctx_new, ctx_pos_base);
+                n_ctx_new = 0;
+            }
+        } else {
+            /* Single-cycle host-driven dspark_draft_b8 -> verify_step_b8 */
+            while (!stopped && generated < max_new && start + 8 <= eng.cfg.max_seq) {
+                int32_t vtoks[8] = {0};
+                int32_t ttoks[8] = {0};
+                PtStatus st = run_dspark_draft_b8(eng, anchor, n_ctx_new, ctx_pos_base, start,
+                                                  &eng.ctx_buf_8, vtoks);
+                if (st != PT_OK) return st;
+                st = run_target_step(eng, eng.exec_verify_b8, 8, vtoks, start, true, ttoks, &eng.ctx_buf_8);
+                if (st != PT_OK) return st;
+                if (start + 8 > eng.kv_high_water) eng.kv_high_water = start + 8;
+
+                int acc = 0;
+                while (acc < 7 && ttoks[acc] == vtoks[acc + 1]) acc++;
+                cycles++;
+                total_acc += acc;
+
+                int step_emit = acc + 1;
+                for (int i = 0; i < step_emit && generated < max_new; i++) {
+                    int32_t tk = ttoks[i];
+                    res.tokens.push_back(tk);
+                    generated++;
+                    if (stop_on_eos && (tk == ER_TOK_EOS || tk == ER_TOK_CTRL100)) {
+                        stopped = true;
+                        res.stopped_eos = true;
+                    }
+                    if (sse && eng.cfg.node_id == 0) {
+                        if (sse->on_token(tk, eng.tok)) stopped = true;
+                    }
+                    if (stopped) break;
+                }
+                ctx_pos_base = start;
+                n_ctx_new = acc + 1;
+                start += acc + 1;
+                anchor = ttoks[acc];
+
+                if (sse) {
+                    int32_t flg = stopped ? 1 : 0;
+                    if (!coord_sync_flag(eng, sync_id++, flg)) return PT_DEVICE;
+                    if (flg) stopped = true;
+                }
+            }
+            if (n_ctx_new > 0 && eng.exec_ds_prefill_8) {
+                (void)run_dspark_kv_prefill(eng, eng.exec_ds_prefill_8, &eng.ctx_buf_8, n_ctx_new, ctx_pos_base);
+                n_ctx_new = 0;
+            }
+        }
+    }
+
+    double t_end = pt_seconds();
+    double dec_s = t_end - t_gen0;
+    res.decode_ms = dec_s * 1000.0;
+    res.decode_tok_s = (generated > 1 && dec_s > 0.0) ? ((double)(generated - 1) / dec_s) : 0.0;
+    res.avg_accept = cycles > 0 ? ((double)total_acc / (double)cycles) : 0.0;
+    res.cycles = cycles;
+    if (sse && eng.cfg.node_id == 0 && !sse->all_tools.empty() && stopped) {
+        res.finish_reason = "tool_calls";
+    } else if (stopped) {
+        res.finish_reason = "stop";
+    } else {
+        res.finish_reason = "length";
+    }
+
+    /* Update prefix KV cache state (prompt + all verified tokens up to `start`) */
+    eng.kv_tokens.assign(prompt_ids.begin(), prompt_ids.end());
+    int verified_gen = start - n_prompt;
+    if (verified_gen > (int)res.tokens.size()) verified_gen = (int)res.tokens.size();
+    for (int i = 0; i < verified_gen; i++) eng.kv_tokens.push_back(res.tokens[(size_t)i]);
+    eng.dspark_kv_len = (fill_ds_kv) ? (int)eng.kv_tokens.size() : 0;
+
+    return PT_OK;
+}
+
+/* ---- Deterministic Synthetic FP8-EP Weight Uploader (for --synthetic-parity) */
+
+static uint16_t syn_f32_to_bf16(float f) {
+    uint32_t u = 0;
+    memcpy(&u, &f, 4);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7fffu + lsb;
+    return (uint16_t)(u >> 16);
+}
+
+static float syn_randf(uint32_t &st, float scale) {
+    st = st * 1664525u + 1013904223u;
+    int32_t s = (int32_t)(st >> 8) - (1 << 23);
+    return ((float)s / (float)(1 << 23)) * scale;
+}
+
+static PtStatus upload_synthetic_fp8_ep_models(
+    TpuErgoEngine &eng, const PtMemoryLayout ergo_layouts[PT_ERGO_NUM_ARGS]
+) {
+    const CliConfig &c = eng.cfg;
+    int64_t h = c.hidden, tp = c.tp_ways, ep = c.ep_ways, E = c.experts, M = c.n_layers - 1;
+    int64_t qh = c.q_heads / tp;
+    int64_t kvh = (tp <= c.kv_heads) ? (c.kv_heads / tp) : 1;
+    int64_t d = c.head_dim, hd = d / 2;
+    int64_t q_loc = qh * d, kv_loc = kvh * d, qkv_loc = q_loc + 2 * kv_loc;
+    int64_t dl = c.dense_inter / tp, h_loc = h / tp, e_loc = E / ep;
+    int64_t sh_loc = c.shared_inter / tp, vl = c.vocab / tp;
+    int64_t cap = c.local_kv_cap, G = c.max_seq;
+    int64_t n_glob = c.n_layers / c.global_every;
+    int64_t n_loc = c.n_layers - n_glob;
+    int64_t n_gslot = n_glob > 0 ? n_glob : 1;
+
+    eng.ergo.cfg.n_layers = c.n_layers;
+    eng.ergo.cfg.hidden = h;
+    eng.ergo.cfg.q_heads = c.q_heads;
+    eng.ergo.cfg.kv_heads = c.kv_heads;
+    eng.ergo.cfg.head_dim = d;
+    eng.ergo.cfg.dense_inter = c.dense_inter;
+    eng.ergo.cfg.moe_inter = c.moe_inter;
+    eng.ergo.cfg.shared_inter = c.shared_inter;
+    eng.ergo.cfg.experts = E;
+    eng.ergo.cfg.vocab = c.vocab;
+    eng.ergo.cfg.local_window = c.local_window;
+    eng.ergo.cfg.global_every = c.global_every;
+    eng.ergo.cfg.max_global_seq = G;
+    eng.ergo.cfg.tp_ways = tp;
+    eng.ergo.cfg.rope_theta = 1000000.0;
+    eng.ergo.local_kv_cap = cap;
+    eng.ergo.ep_ways = ep;
+    eng.ergo.bf16_kv = true;
+    eng.ergo.mxfp4_f8e5m2_ep = true;
+    eng.ergo.num_local_devs = eng.n_local;
+
+    uint32_t rng = 0x13579BDFu;
+    auto mk_f32 = [&](int64_t n, float sc, float bias) {
+        std::vector<float> v((size_t)n);
+        for (int64_t i = 0; i < n; i++) v[(size_t)i] = bias + syn_randf(rng, sc);
+        return v;
+    };
+    auto mk_bf16 = [&](int64_t n, float sc) {
+        std::vector<uint16_t> v((size_t)n);
+        for (int64_t i = 0; i < n; i++) v[(size_t)i] = syn_f32_to_bf16(syn_randf(rng, sc));
+        return v;
+    };
+    auto mk_f8 = [&](int64_t n) {
+        std::vector<uint8_t> v((size_t)n);
+        for (int64_t i = 0; i < n; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            uint8_t nib = (uint8_t)((rng >> 24) & 0x0Fu);
+            uint8_t sc = (uint8_t)(122 + ((rng >> 28) & 3u)); /* 2^-5 .. 2^-2 -> exact in f8E5M2 bias+6 */
+            int ov = 0;
+            v[(size_t)i] = pt_ergo_mxfp4_to_f8e5m2_bias6(nib, sc, &ov);
+        }
+        return v;
+    };
+
+    /* RoPE + BF16 KV caches */
+    std::vector<float> rcos((size_t)(G * hd)), rsin((size_t)(G * hd));
+    pt_ergo_precompute_rope(G, d, 1000000.0, rcos.data(), rsin.data());
+    int64_t d_rope[2] = {G, hd};
+    PtStatus st = pt_upload_replicated(eng.n_local, rcos.data(), PJRT_Buffer_Type_F32, d_rope, 2, &eng.ergo.slots[PT_ERGO_ARG_ROPE_COS]);
+    if (st == PT_OK) st = pt_upload_replicated(eng.n_local, rsin.data(), PJRT_Buffer_Type_F32, d_rope, 2, &eng.ergo.slots[PT_ERGO_ARG_ROPE_SIN]);
+    if (st == PT_OK) st = pt_ergo_reset_kv_caches(&eng.ergo);
+
+    auto up_f32 = [&](int slot, const std::vector<float> &v, const int64_t *dims, size_t nd) {
+        if (st != PT_OK) return;
+        st = pt_upload_replicated(eng.n_local, v.data(), PJRT_Buffer_Type_F32, dims, nd, &eng.ergo.slots[slot]);
+    };
+    auto up_bf = [&](int slot, const std::vector<uint16_t> &v, const int64_t *dims, size_t nd) {
+        if (st != PT_OK) return;
+        st = pt_upload_replicated(eng.n_local, v.data(), PJRT_Buffer_Type_BF16, dims, nd, &eng.ergo.slots[slot]);
+    };
+
+    int64_t d_vh[2] = {vl, h}, d_h[1] = {h}, d_d[1] = {d};
+    int64_t d_qkv[2] = {qkv_loc, h}, d_wo[2] = {h, q_loc}, d_lu[2] = {dl, h}, d_ld[2] = {h, dl};
+    up_f32(PT_ERGO_ARG_TOK_EMB, mk_f32(vl * h, 0.2f, 0.0f), d_vh, 2);
+    up_f32(PT_ERGO_ARG_FINAL_NORM, mk_f32(h, 0.05f, 1.0f), d_h, 1);
+    up_bf(PT_ERGO_ARG_LM_HEAD, mk_bf16(vl * h, 0.2f), d_vh, 2);
+    up_f32(PT_ERGO_ARG_L0_ATTN_NORM, mk_f32(h, 0.05f, 1.0f), d_h, 1);
+    up_bf(PT_ERGO_ARG_L0_WQKV, mk_bf16(qkv_loc * h, 0.12f), d_qkv, 2);
+    up_f32(PT_ERGO_ARG_L0_Q_NORM, mk_f32(d, 0.05f, 1.0f), d_d, 1);
+    up_f32(PT_ERGO_ARG_L0_K_NORM, mk_f32(d, 0.05f, 1.0f), d_d, 1);
+    up_bf(PT_ERGO_ARG_L0_WO, mk_bf16(h * q_loc, 0.12f), d_wo, 2);
+    up_f32(PT_ERGO_ARG_L0_POST_ATTN, mk_f32(h, 0.05f, 1.0f), d_h, 1);
+    up_f32(PT_ERGO_ARG_L0_ATTN_BG, mk_f32(h, 0.02f, 0.5f), d_h, 1);
+    up_f32(PT_ERGO_ARG_L0_ATTN_RG, mk_f32(h, 0.02f, 0.866f), d_h, 1);
+    up_f32(PT_ERGO_ARG_L0_FFN_NORM, mk_f32(h, 0.05f, 1.0f), d_h, 1);
+    up_bf(PT_ERGO_ARG_L0_UP, mk_bf16(dl * h, 0.12f), d_lu, 2);
+    up_bf(PT_ERGO_ARG_L0_DN, mk_bf16(h * dl, 0.12f), d_ld, 2);
+    up_f32(PT_ERGO_ARG_L0_POST_FFN, mk_f32(h, 0.05f, 1.0f), d_h, 1);
+    up_f32(PT_ERGO_ARG_L0_FFN_BG, mk_f32(h, 0.02f, 0.5f), d_h, 1);
+    up_f32(PT_ERGO_ARG_L0_FFN_RG, mk_f32(h, 0.02f, 0.866f), d_h, 1);
+
+    int64_t d_mh[2] = {M, h}, d_md[2] = {M, d}, d_me[2] = {M, E};
+    int64_t d_mwqkv[3] = {M, qkv_loc, h}, d_mwo[3] = {M, h, q_loc}, d_mrw[3] = {M, E, h};
+    int64_t d_men[3] = {M, e_loc, h}, d_msu[3] = {M, sh_loc, h};
+    int64_t d_mup[4] = {M, e_loc, h, c.moe_inter}, d_mdn[4] = {M, e_loc, c.moe_inter, h}, d_dum[4] = {1, 1, 1, 1};
+    up_f32(PT_ERGO_ARG_M_ATTN_NORM, mk_f32(M * h, 0.05f, 1.0f), d_mh, 2);
+    up_bf(PT_ERGO_ARG_M_WQKV, mk_bf16(M * qkv_loc * h, 0.12f), d_mwqkv, 3);
+    up_f32(PT_ERGO_ARG_M_Q_NORM, mk_f32(M * d, 0.05f, 1.0f), d_md, 2);
+    up_f32(PT_ERGO_ARG_M_K_NORM, mk_f32(M * d, 0.05f, 1.0f), d_md, 2);
+    up_bf(PT_ERGO_ARG_M_WO, mk_bf16(M * h * q_loc, 0.12f), d_mwo, 3);
+    up_f32(PT_ERGO_ARG_M_POST_ATTN, mk_f32(M * h, 0.05f, 1.0f), d_mh, 2);
+    up_f32(PT_ERGO_ARG_M_ATTN_BG, mk_f32(M * h, 0.02f, 0.5f), d_mh, 2);
+    up_f32(PT_ERGO_ARG_M_ATTN_RG, mk_f32(M * h, 0.02f, 0.866f), d_mh, 2);
+    up_f32(PT_ERGO_ARG_M_FFN_NORM, mk_f32(M * h, 0.05f, 1.0f), d_mh, 2);
+    up_bf(PT_ERGO_ARG_M_ROUTER_W, mk_bf16(M * E * h, 0.15f), d_mrw, 3);
+    up_f32(PT_ERGO_ARG_M_ROUTER_B, mk_f32(M * E, 0.05f, 0.0f), d_me, 2);
+
+    auto f8_up = mk_f8(M * e_loc * h * c.moe_inter);
+    auto f8_dn = mk_f8(M * e_loc * c.moe_inter * h);
+    uint8_t z_dum = 0;
+    const PtMemoryLayout *lup = ergo_layouts[PT_ERGO_ARG_M_UP_P].valid ? &ergo_layouts[PT_ERGO_ARG_M_UP_P] : NULL;
+    const PtMemoryLayout *ldn = ergo_layouts[PT_ERGO_ARG_M_DN_P].valid ? &ergo_layouts[PT_ERGO_ARG_M_DN_P] : NULL;
+    if (st == PT_OK) st = pt_upload_replicated_with_layout(eng.n_local, f8_up.data(), PJRT_Buffer_Type_F8E5M2, d_mup, 4, lup, &eng.ergo.slots[PT_ERGO_ARG_M_UP_P]);
+    if (st == PT_OK) st = pt_upload_replicated(eng.n_local, &z_dum, PJRT_Buffer_Type_U8, d_dum, 4, &eng.ergo.slots[PT_ERGO_ARG_M_UP_S]);
+    if (st == PT_OK) st = pt_upload_replicated_with_layout(eng.n_local, f8_dn.data(), PJRT_Buffer_Type_F8E5M2, d_mdn, 4, ldn, &eng.ergo.slots[PT_ERGO_ARG_M_DN_P]);
+    if (st == PT_OK) st = pt_upload_replicated(eng.n_local, &z_dum, PJRT_Buffer_Type_U8, d_dum, 4, &eng.ergo.slots[PT_ERGO_ARG_M_DN_S]);
+
+    up_f32(PT_ERGO_ARG_M_ENORM, mk_f32(M * e_loc * h, 0.05f, 1.0f), d_men, 3);
+    up_bf(PT_ERGO_ARG_M_SH_UP, mk_bf16(M * sh_loc * h, 0.12f), d_msu, 3);
+    up_bf(PT_ERGO_ARG_M_SH_DN, mk_bf16(M * sh_loc * h, 0.12f), d_msu, 3);
+    up_f32(PT_ERGO_ARG_M_SH_NORM, mk_f32(M * h, 0.05f, 1.0f), d_mh, 2);
+    up_f32(PT_ERGO_ARG_M_POST_FFN, mk_f32(M * h, 0.05f, 1.0f), d_mh, 2);
+    up_f32(PT_ERGO_ARG_M_FFN_BG, mk_f32(M * h, 0.02f, 0.5f), d_mh, 2);
+    up_f32(PT_ERGO_ARG_M_FFN_RG, mk_f32(M * h, 0.02f, 0.866f), d_mh, 2);
+
+    /* DSpark synthetic weights */
+    int64_t Ld = c.ds_layers, ds_loc = c.ds_inter / tp, R = c.ds_markov_rank;
+    eng.dspark.cfg.ds_layers = Ld;
+    eng.dspark.cfg.hidden = h;
+    eng.dspark.cfg.q_heads = c.q_heads;
+    eng.dspark.cfg.kv_heads = c.kv_heads;
+    eng.dspark.cfg.head_dim = d;
+    eng.dspark.cfg.ds_inter = c.ds_inter;
+    eng.dspark.cfg.markov_rank = R;
+    eng.dspark.cfg.vocab = c.vocab;
+    eng.dspark.cfg.max_seq = G;
+    eng.dspark.cfg.tp_ways = tp;
+    eng.dspark.bf16_kv = true;
+    eng.dspark.num_local_devs = eng.n_local;
+
+    auto ds_f32 = [&](int slot, const std::vector<float> &v, const int64_t *dims, size_t nd) {
+        if (st != PT_OK) return;
+        st = pt_upload_replicated(eng.n_local, v.data(), PJRT_Buffer_Type_F32, dims, nd, &eng.dspark.slots[slot]);
+    };
+    auto ds_bf = [&](int slot, const std::vector<uint16_t> &v, const int64_t *dims, size_t nd) {
+        if (st != PT_OK) return;
+        st = pt_upload_replicated(eng.n_local, v.data(), PJRT_Buffer_Type_BF16, dims, nd, &eng.dspark.slots[slot]);
+    };
+    int64_t d_fc[3] = {5, h_loc, h}, d_w1[2] = {c.vocab, R}, d_w2[2] = {vl, R};
+    int64_t d_lh[2] = {Ld, h}, d_ldim[2] = {Ld, d}, d_lqkv[3] = {Ld, qkv_loc, h}, d_lwo[3] = {Ld, h, q_loc};
+    int64_t d_lgu[3] = {Ld, ds_loc, h}, d_lwd[3] = {Ld, h, ds_loc};
+    ds_bf(PT_DSPARK_SLOT_FC, mk_bf16(5 * h_loc * h, 0.1f), d_fc, 3);
+    ds_f32(PT_DSPARK_SLOT_HIDDEN_NORM, mk_f32(h, 0.05f, 1.0f), d_h, 1);
+    ds_f32(PT_DSPARK_SLOT_NORM, mk_f32(h, 0.05f, 1.0f), d_h, 1);
+    ds_bf(PT_DSPARK_SLOT_MARKOV_W1, mk_bf16(c.vocab * R, 0.1f), d_w1, 2);
+    ds_bf(PT_DSPARK_SLOT_MARKOV_W2, mk_bf16(vl * R, 0.1f), d_w2, 2);
+    ds_f32(PT_DSPARK_SLOT_IN_NORM, mk_f32(Ld * h, 0.05f, 1.0f), d_lh, 2);
+    ds_f32(PT_DSPARK_SLOT_POST_NORM, mk_f32(Ld * h, 0.05f, 1.0f), d_lh, 2);
+    ds_f32(PT_DSPARK_SLOT_Q_NORM, mk_f32(Ld * d, 0.05f, 1.0f), d_ldim, 2);
+    ds_f32(PT_DSPARK_SLOT_K_NORM, mk_f32(Ld * d, 0.05f, 1.0f), d_ldim, 2);
+    ds_bf(PT_DSPARK_SLOT_WQKV, mk_bf16(Ld * qkv_loc * h, 0.12f), d_lqkv, 3);
+    ds_bf(PT_DSPARK_SLOT_WO, mk_bf16(Ld * h * q_loc, 0.12f), d_lwo, 3);
+    ds_bf(PT_DSPARK_SLOT_WGATE, mk_bf16(Ld * ds_loc * h, 0.12f), d_lgu, 3);
+    ds_bf(PT_DSPARK_SLOT_WUP, mk_bf16(Ld * ds_loc * h, 0.12f), d_lgu, 3);
+    ds_bf(PT_DSPARK_SLOT_WDOWN, mk_bf16(Ld * h * ds_loc, 0.12f), d_lwd, 3);
+    if (st == PT_OK) st = pt_dspark_reset_kv_caches(&eng.dspark);
+    (void)n_loc; (void)n_gslot;
+    return st;
+}
+
+/* ---- Engine Initialization: Admit -> Compile -> Layout Query -> Load ----- */
+
+static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
+    eng.cfg = cfg;
+    eng.has_dspark = !cfg.dspark_dir.empty() || cfg.synthetic_parity;
+    if (!eng.has_dspark && eng.cfg.mode != MODE_B1) eng.cfg.mode = MODE_B1;
+    if (eng.cfg.fp8_ep && eng.has_dspark && eng.cfg.mode == MODE_DSPARK) {
+        eng.cfg.mode = MODE_MULTICYCLE;
+    }
+
+    PtDistributedConfig dcfg;
+    dcfg.node_id = cfg.node_id;
+    dcfg.num_nodes = cfg.num_nodes;
+    dcfg.coord_host = cfg.coord_host.c_str();
+    dcfg.coord_port = cfg.coord_port;
+
+    PtStatus st = pt_open_distributed(&dcfg, &eng.info);
+    if (st != PT_OK) {
+        fprintf(stderr, "[psionic-ergo-tpu] pt_open_distributed failed: %s\n", pt_log());
+        return st;
+    }
+
+    coax_t_TpuChip chip = detect_chip_from_info(eng.info);
+    coax_t_TpuChipSpec spec = tpu_chip_spec(chip);
+
+    int total_devs = eng.info.num_devices > 0 ? eng.info.num_devices : eng.info.num_addressable_devices;
+    if (eng.cfg.fp8_ep) {
+        if (eng.cfg.ep_ways <= 0) eng.cfg.ep_ways = total_devs;
+        if (eng.cfg.tp_ways <= 0) {
+            int want = (chip == COAX_TpuChip_v7x) ? 8 : 16;
+            if (want > eng.cfg.q_heads) want = eng.cfg.q_heads;
+            if (want > eng.cfg.ep_ways) want = eng.cfg.ep_ways;
+            while (want > 1 && (eng.cfg.ep_ways % want != 0 || eng.cfg.q_heads % want != 0)) want /= 2;
+            eng.cfg.tp_ways = want;
+        }
+        if (eng.cfg.tree_blocks < 1) eng.cfg.tree_blocks = 1;
+        if (eng.cfg.tree_blocks > 3) eng.cfg.tree_blocks = 3;
+        if (eng.cfg.tree_blocks == 3 && eng.cfg.tree_nodes != 64) eng.cfg.tree_blocks = 2;
+        if (eng.cfg.tree_blocks == 2 && eng.cfg.tree_nodes != 32 && eng.cfg.tree_nodes != 64 && eng.cfg.tree_nodes != 128) eng.cfg.tree_blocks = 1;
+        eng.ctx_rows = (int)tpu_ep_tree_max_win(eng.cfg.tree_nodes, eng.cfg.tree_blocks);
+    } else {
+        if (eng.cfg.tp_ways <= 0) eng.cfg.tp_ways = total_devs;
+        eng.cfg.ep_ways = eng.cfg.tp_ways;
+        eng.ctx_rows = 8;
+    }
+    int compile_reps = eng.cfg.fp8_ep ? eng.cfg.ep_ways : eng.cfg.tp_ways;
+
+    if (eng.cfg.mxu_dim <= 0) eng.cfg.mxu_dim = (int)spec.mxu_dim;
+    eng.h_loc = eng.cfg.hidden / eng.cfg.tp_ways;
+
+    if (cfg.node_id == 0) {
+        fprintf(stderr,
+                "[psionic-ergo-tpu] opened PJRT v%d.%d (%s / %s) | global_devs=%d local_devs=%d tp=%d ep=%d fp8_ep=%d tree=%d blk=%d bf16_ar=%d hbm=%.2f GiB mxu=%d\n",
+                eng.info.api_major, eng.info.api_minor, eng.info.device_kind, eng.info.platform_version,
+                eng.info.num_devices, eng.info.num_addressable_devices, eng.cfg.tp_ways, eng.cfg.ep_ways,
+                eng.cfg.fp8_ep ? 1 : 0, eng.cfg.fp8_ep ? eng.cfg.tree_nodes : 8,
+                eng.cfg.fp8_ep ? eng.cfg.tree_blocks : 1, eng.cfg.bf16_ar ? 1 : 0,
+                (double)eng.info.hbm_allocatable_bytes / (1024.0 * 1024.0 * 1024.0), eng.cfg.mxu_dim);
+        fflush(stderr);
+    }
+
+    /* 1. Coax #authority admission gate against live PJRT_Device_MemoryStats */
+    if (!cfg.skip_admit && eng.cfg.n_layers == 64 && eng.cfg.hidden == 8192) {
+        if (eng.cfg.fp8_ep) {
+            int64_t hbm_dev = eng.info.hbm_allocatable_bytes > 0
+                ? eng.info.hbm_allocatable_bytes : spec.hbm_per_device_bytes;
+            int64_t limit_dev = (hbm_dev * 90LL) / 100LL;
+            /* Per-device HBM in FP8-EP: 2 * 63 * (256/ep) * 8192 * 4096 B MoE + dense/attn/embed + BF16 KV + DSpark */
+            int64_t moe_dev = 2LL * 63LL * (256LL / eng.cfg.ep_ways) * 8192LL * 4096LL;
+            int64_t dense_dev = (10LL * 1024LL * 1024LL * 1024LL) / eng.cfg.tp_ways + 512LL * 1024LL * 1024LL;
+            int64_t kv_dev = 2LL * (48LL * eng.cfg.local_kv_cap + 16LL * eng.cfg.max_seq
+                                    + (eng.has_dspark ? (int64_t)eng.cfg.ds_layers * eng.cfg.max_seq : 0LL))
+                             * 128LL * 2LL;
+            int64_t ds_dev = eng.has_dspark ? ((6500LL * 1000LL * 1000LL) / eng.cfg.tp_ways + 134LL * 1024LL * 1024LL) : 0LL;
+            int64_t scratch = 2LL * 1024LL * 1024LL * 1024LL;
+            int64_t total_dev = moe_dev + dense_dev + kv_dev + ds_dev + scratch;
+            if (total_dev > limit_dev) {
+                fprintf(stderr, "[psionic-ergo-tpu] FP8-EP admission REFUSED: %.2f GiB > 90%% limit %.2f GiB\n",
+                        (double)total_dev / (1024.0 * 1024.0 * 1024.0),
+                        (double)limit_dev / (1024.0 * 1024.0 * 1024.0));
+                return PT_MEMORY;
+            }
+            if (cfg.node_id == 0) {
+                fprintf(stderr, "[psionic-ergo-tpu] FP8-EP admission PASS | per_dev=%.2f / %.2f GiB (moe=%.2f GiB, e_loc=%d)\n",
+                        (double)total_dev / (1024.0 * 1024.0 * 1024.0),
+                        (double)limit_dev / (1024.0 * 1024.0 * 1024.0),
+                        (double)moe_dev / (1024.0 * 1024.0 * 1024.0),
+                        eng.cfg.experts / eng.cfg.ep_ways);
+            }
+        } else {
+            coax_t_TpuAdmitRequest areq;
+            coax_default_t_TpuAdmitRequest(&areq);
+            areq.topology.chip = chip;
+            areq.topology.devices = eng.cfg.tp_ways;
+            areq.topology.hosts = cfg.num_nodes;
+            areq.topology.mesh.tp_ways = eng.cfg.tp_ways;
+            areq.topology.mesh.pp_ways = 1;
+            areq.topology.mesh.dp_ways = 1;
+            areq.shape = tpu_ergo_shape();
+            areq.hbm_per_device_bytes = eng.info.hbm_allocatable_bytes > 0
+                ? eng.info.hbm_allocatable_bytes : spec.hbm_per_device_bytes;
+            areq.model_weight_bytes = 625993710592LL; /* ER_TOTAL_BYTES from model.safetensors.index.json */
+            int64_t kv_local_all = 2LL * 48LL * eng.cfg.local_kv_cap * 8LL * 128LL * 4LL;
+            int64_t kv_global_all = 2LL * 16LL * eng.cfg.max_seq * 8LL * 128LL * 4LL;
+            int64_t kv_ds_all = eng.has_dspark ? (2LL * eng.cfg.ds_layers * eng.cfg.max_seq * 8LL * 128LL * 4LL) : 0LL;
+            areq.kv_budget_bytes = kv_local_all + kv_global_all + kv_ds_all;
+            areq.dspark_bytes = eng.has_dspark ? (6500LL * 1000LL * 1000LL) : 0;
+            areq.dspark_sharded = true;
+            areq.xla_scratch_bytes = 2LL * 1024LL * 1024LL * 1024LL;
+            coax_t_TpuAdmitPlan plan = tpu_admit(areq);
+            if (plan.status != COAX_TpuAdmitStatus_ok) {
+                fprintf(stderr,
+                        "[psionic-ergo-tpu] Coax #authority tpu_admit REFUSED (status=%u, total=%.2f GiB, limit=%.2f GiB, headroom=%.2f GiB)\n",
+                        (unsigned)plan.status,
+                        (double)plan.budget.per_device_total_bytes / (1024.0 * 1024.0 * 1024.0),
+                        (double)plan.budget.per_device_limit_bytes / (1024.0 * 1024.0 * 1024.0),
+                        (double)plan.budget.per_device_headroom_bytes / (1024.0 * 1024.0 * 1024.0));
+                return PT_MEMORY;
+            }
+            if (cfg.node_id == 0) {
+                fprintf(stderr,
+                        "[psionic-ergo-tpu] Coax #authority tpu_admit PASS | per_dev=%.2f / %.2f GiB (headroom=%.2f GiB, agg_bw=%lld GB/s)\n",
+                        (double)plan.budget.per_device_total_bytes / (1024.0 * 1024.0 * 1024.0),
+                        (double)plan.budget.per_device_limit_bytes / (1024.0 * 1024.0 * 1024.0),
+                        (double)plan.budget.per_device_headroom_bytes / (1024.0 * 1024.0 * 1024.0),
+                        (long long)plan.budget.aggregate_bw_gbps);
+            }
+        }
+    }
+
+    /* 2. Build Coax configs */
+    coax_t_TpuErgoM3Config mc;
+    coax_default_t_TpuErgoM3Config(&mc);
+    mc.base.n_layers = eng.cfg.n_layers;
+    mc.base.batch = 1;
+    mc.base.hidden = eng.cfg.hidden;
+    mc.base.q_heads = eng.cfg.q_heads;
+    mc.base.kv_heads = eng.cfg.kv_heads;
+    mc.base.head_dim = eng.cfg.head_dim;
+    mc.base.dense_inter = eng.cfg.dense_inter;
+    mc.base.moe_inter = eng.cfg.moe_inter;
+    mc.base.shared_inter = eng.cfg.shared_inter;
+    mc.base.experts = eng.cfg.experts;
+    mc.base.top_k = (eng.cfg.experts >= 8) ? 8 : 2;
+    if (eng.cfg.synthetic_parity && eng.cfg.experts <= 16) mc.base.top_k = 2;
+    mc.base.vocab = eng.cfg.vocab;
+    mc.base.local_window = eng.cfg.local_window;
+    mc.base.global_every = eng.cfg.global_every;
+    mc.base.max_global_seq = eng.cfg.max_seq;
+    mc.base.tp_ways = eng.cfg.tp_ways;
+    mc.base.donate_kv = true;
+    mc.local_kv_cap = eng.cfg.local_kv_cap;
+    mc.mxfp4_mode = eng.cfg.mxfp4_mode;
+    mc.mxu_dim = eng.cfg.mxu_dim;
+    mc.grouped_moe = eng.cfg.grouped_moe;
+    mc.emit_dspark_taps = eng.has_dspark;
+    if (eng.cfg.n_layers < 64) {
+        mc.tap0 = 1;
+        mc.tap1 = (eng.cfg.n_layers > 2) ? 2 : 1;
+        mc.tap2 = (eng.cfg.n_layers > 3) ? 3 : mc.tap1;
+        mc.tap3 = mc.tap2;
+        mc.tap4 = mc.tap2;
+    }
+
+    coax_t_TpuDsparkConfig dc;
+    coax_default_t_TpuDsparkConfig(&dc);
+    dc.ds_layers = eng.cfg.ds_layers;
+    dc.ds_block = 8;
+    dc.spec_k = 7;
+    dc.max_ctx_batch = eng.ctx_rows;
+    dc.hidden = eng.cfg.hidden;
+    dc.q_heads = eng.cfg.q_heads;
+    dc.kv_heads = eng.cfg.kv_heads;
+    dc.head_dim = eng.cfg.head_dim;
+    dc.ds_inter = eng.cfg.ds_inter;
+    dc.markov_rank = eng.cfg.ds_markov_rank;
+    dc.vocab = eng.cfg.vocab;
+    dc.max_seq = eng.cfg.max_seq;
+    dc.tp_ways = eng.cfg.tp_ways;
+    dc.donate_kv = true;
+
+    coax_t_TpuErgoEpConfig ec;
+    coax_default_t_TpuErgoEpConfig(&ec);
+    ec.base = mc.base;
+    ec.ep_ways = eng.cfg.ep_ways;
+    ec.local_kv_cap = eng.cfg.local_kv_cap;
+    ec.attn_chunk = eng.cfg.attn_chunk;
+    ec.emit_dspark_taps = eng.has_dspark;
+    ec.bf16_ar = eng.cfg.bf16_ar;
+    ec.tree_nodes = 0;
+    ec.tree_blocks = eng.cfg.tree_blocks;
+    ec.tap0 = mc.tap0; ec.tap1 = mc.tap1; ec.tap2 = mc.tap2; ec.tap3 = mc.tap3; ec.tap4 = mc.tap4;
+
+    coax_t_TpuDsparkEpConfig dec;
+    coax_default_t_TpuDsparkEpConfig(&dec);
+    dec.base = dc;
+    dec.ep_ways = eng.cfg.ep_ways;
+    dec.attn_chunk = eng.cfg.attn_chunk;
+    dec.bf16_ar = eng.cfg.bf16_ar;
+    dec.tree_nodes = eng.cfg.tree_nodes;
+    dec.n_draft_blocks = eng.cfg.tree_blocks;
+
+    std::vector<uint8_t> mlir_buf(8 * 1024 * 1024);
+    coax_v_u8 mlir_v = {mlir_buf.data(), (int64_t)mlir_buf.size()};
+
+    /* 3. Compile primary executable FIRST with mhlo.layout_mode="auto" on 4D MoE weights
+          and query XLA's chosen parameter layouts so weight upload is 100% zero-copy! */
+    PtMemoryLayout ergo_layouts[PT_ERGO_NUM_ARGS];
+    memset(ergo_layouts, 0, sizeof(ergo_layouts));
+    PtExecutable primary_exec = nullptr;
+    int primary_mxfp4_base = PT_ERGO_ARG_M_UP_P;
+    const char *auto_s = "auto";
+    double csec = 0.0;
+    bool chit = false;
+
+    if (eng.has_dspark && eng.cfg.mode == MODE_MULTICYCLE) {
+        coax_t_TpuEmitResult er;
+        const char *mtag = eng.cfg.fp8_ep ? "ergo_ep_multicycle" : "ergo_multicycle";
+        if (eng.cfg.fp8_ep) {
+            coax_t_TpuErgoEpConfig ec_v = ec;
+            ec_v.base.batch = eng.cfg.tree_nodes;
+            ec_v.tree_nodes = eng.cfg.tree_nodes;
+            ec_v.emit_dspark_taps = true;
+            er = tpu_ergo_ep_emit_multicycle_module(
+                mlir_v, ec_v, dec, eng.cfg.max_out_tokens,
+                coax_view_str(auto_s), coax_view_str(auto_s));
+        } else {
+            coax_t_TpuErgoM3Config mc_v = mc;
+            mc_v.base.batch = 8;
+            mc_v.emit_dspark_taps = true;
+            er = tpu_ergo_emit_dspark_multicycle_module(
+                mlir_v, mc_v, dc, eng.cfg.max_out_tokens,
+                coax_view_str(auto_s), coax_view_str(auto_s),
+                coax_view_str(auto_s), coax_view_str(auto_s));
+        }
+        if (er.status != COAX_TpuEmitStatus_ok) {
+            fprintf(stderr, "[psionic-ergo-tpu] emit multicycle failed (status=%u)\n", (unsigned)er.status);
+            return PT_COMPILE;
+        }
+        st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
+                                    mtag, compile_reps,
+                                    (const char *)mlir_buf.data(), (size_t)er.written,
+                                    &eng.exec_multicycle, &csec, &chit);
+        if (st != PT_OK) {
+            fprintf(stderr, "[psionic-ergo-tpu] compile multicycle failed: %s\n", pt_log());
+            return st;
+        }
+        log_compiled_mem(mtag, eng.exec_multicycle, csec, chit, cfg.node_id);
+        primary_exec = eng.exec_multicycle;
+        primary_mxfp4_base = 38; /* args 38..41 in multicycle */
+    } else if (eng.has_dspark) {
+        coax_t_TpuErgoM3Config mc_v = mc;
+        mc_v.base.batch = 8;
+        mc_v.emit_dspark_taps = true;
+        coax_t_TpuEmitResult er = tpu_ergo_emit_m3_target_module(
+            mlir_v, mc_v, coax_view_str(auto_s), coax_view_str(auto_s),
+            coax_view_str(auto_s), coax_view_str(auto_s));
+        if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
+        st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
+                                    "ergo_verify_b8", compile_reps,
+                                    (const char *)mlir_buf.data(), (size_t)er.written,
+                                    &eng.exec_verify_b8, &csec, &chit);
+        if (st != PT_OK) {
+            fprintf(stderr, "[psionic-ergo-tpu] compile verify_b8 failed: %s\n", pt_log());
+            return st;
+        }
+        log_compiled_mem("verify_step_b8", eng.exec_verify_b8, csec, chit, cfg.node_id);
+        primary_exec = eng.exec_verify_b8;
+        primary_mxfp4_base = PT_ERGO_ARG_M_UP_P;
+    } else {
+        coax_t_TpuEmitResult er;
+        const char *b1tag = eng.cfg.fp8_ep ? "ergo_ep_decode_b1" : "ergo_decode_b1";
+        if (eng.cfg.fp8_ep) {
+            coax_t_TpuErgoEpConfig ec_b1 = ec;
+            ec_b1.base.batch = 1;
+            ec_b1.emit_dspark_taps = false;
+            er = tpu_ergo_ep_emit_target_module(mlir_v, ec_b1, coax_view_str(auto_s), coax_view_str(auto_s));
+        } else {
+            coax_t_TpuErgoM3Config mc_b1 = mc;
+            mc_b1.base.batch = 1;
+            mc_b1.emit_dspark_taps = false;
+            er = tpu_ergo_emit_m3_target_module(
+                mlir_v, mc_b1, coax_view_str(auto_s), coax_view_str(auto_s),
+                coax_view_str(auto_s), coax_view_str(auto_s));
+        }
+        if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
+        st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
+                                    b1tag, compile_reps,
+                                    (const char *)mlir_buf.data(), (size_t)er.written,
+                                    &eng.exec_b1, &csec, &chit);
+        if (st != PT_OK) {
+            fprintf(stderr, "[psionic-ergo-tpu] compile decode_b1 failed: %s\n", pt_log());
+            return st;
+        }
+        log_compiled_mem(b1tag, eng.exec_b1, csec, chit, cfg.node_id);
+        primary_exec = eng.exec_b1;
+        primary_mxfp4_base = PT_ERGO_ARG_M_UP_P;
+    }
+
+    /* Query exact compiled parameter layouts & local->logical replica map from primary_exec */
+    {
+        PtMemoryLayout raw_lays[64];
+        memset(raw_lays, 0, sizeof(raw_lays));
+        size_t n_lay = 0;
+        if (pt_executable_get_parameter_layouts(primary_exec, raw_lays, 64, &n_lay) == PT_OK) {
+            for (int i = 0; i < 4; i++) {
+                if (eng.cfg.fp8_ep && (i == 1 || i == 3)) continue; /* dummy 1x1x1x1 scale buffers */
+                size_t idx = (size_t)(primary_mxfp4_base + i);
+                if (idx < n_lay && raw_lays[idx].valid) {
+                    ergo_layouts[PT_ERGO_ARG_M_UP_P + i] = raw_lays[idx];
+                }
+            }
+            if (cfg.node_id == 0) {
+                fprintf(stderr, "[psionic-ergo-tpu] compiled MoE layouts (%zu params): up_p=%s up_s=%s dn_p=%s dn_s=%s\n",
+                        n_lay,
+                        ergo_layouts[PT_ERGO_ARG_M_UP_P].valid ? ergo_layouts[PT_ERGO_ARG_M_UP_P].serialized : "default",
+                        ergo_layouts[PT_ERGO_ARG_M_UP_S].valid ? ergo_layouts[PT_ERGO_ARG_M_UP_S].serialized : "default",
+                        ergo_layouts[PT_ERGO_ARG_M_DN_P].valid ? ergo_layouts[PT_ERGO_ARG_M_DN_P].serialized : "default",
+                        ergo_layouts[PT_ERGO_ARG_M_DN_S].valid ? ergo_layouts[PT_ERGO_ARG_M_DN_S].serialized : "default");
+            }
+        }
+        size_t rcnt = 0;
+        if (pt_executable_replica_map(primary_exec, eng.replica_map, 64, &rcnt) == PT_OK && rcnt > 0) {
+            eng.n_local = rcnt;
+        } else {
+            eng.n_local = (size_t)eng.info.num_addressable_devices;
+            for (size_t d = 0; d < eng.n_local; d++) eng.replica_map[d] = (int)d;
+        }
+        /* Publish exact local PJRT replica IDs so sparse range prefetchers fetch only local experts */
+        if (!eng.cfg.model_dir.empty() && !eng.cfg.synthetic_smoke && !eng.cfg.synthetic_parity) {
+            std::string rtmp = eng.cfg.model_dir + "/.local_replicas.tmp";
+            std::string rfin = eng.cfg.model_dir + "/.local_replicas";
+            FILE *rf = fopen(rtmp.c_str(), "w");
+            if (rf) {
+                for (size_t d = 0; d < eng.n_local; d++) {
+                    fprintf(rf, "%s%d", d ? " " : "", eng.replica_map[d]);
+                }
+                fprintf(rf, "\n");
+                fclose(rf);
+                (void)rename(rtmp.c_str(), rfin.c_str());
+            }
+        }
+    }
+
+    const char *l_upp = ergo_layouts[PT_ERGO_ARG_M_UP_P].valid ? ergo_layouts[PT_ERGO_ARG_M_UP_P].serialized : "";
+    const char *l_ups = ergo_layouts[PT_ERGO_ARG_M_UP_S].valid ? ergo_layouts[PT_ERGO_ARG_M_UP_S].serialized : "";
+    const char *l_dnp = ergo_layouts[PT_ERGO_ARG_M_DN_P].valid ? ergo_layouts[PT_ERGO_ARG_M_DN_P].serialized : "";
+    const char *l_dns = ergo_layouts[PT_ERGO_ARG_M_DN_S].valid ? ergo_layouts[PT_ERGO_ARG_M_DN_S].serialized : "";
+
+    /* 4. Compile remaining companion executables pinned to the EXACT same MoE layouts! */
+    if (!eng.exec_b1) {
+        coax_t_TpuEmitResult er;
+        const char *b1tag = eng.cfg.fp8_ep ? "ergo_ep_decode_b1" : "ergo_decode_b1";
+        if (eng.cfg.fp8_ep) {
+            coax_t_TpuErgoEpConfig ec_b1 = ec;
+            ec_b1.base.batch = 1;
+            ec_b1.emit_dspark_taps = eng.has_dspark;
+            er = tpu_ergo_ep_emit_target_module(mlir_v, ec_b1, coax_view_str(l_upp), coax_view_str(l_dnp));
+        } else {
+            coax_t_TpuErgoM3Config mc_b1 = mc;
+            mc_b1.base.batch = 1;
+            mc_b1.emit_dspark_taps = eng.has_dspark;
+            er = tpu_ergo_emit_m3_target_module(
+                mlir_v, mc_b1, coax_view_str(l_upp), coax_view_str(l_ups),
+                coax_view_str(l_dnp), coax_view_str(l_dns));
+        }
+        if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
+        st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
+                                    b1tag, compile_reps,
+                                    (const char *)mlir_buf.data(), (size_t)er.written,
+                                    &eng.exec_b1, &csec, &chit);
+        if (st != PT_OK) { fprintf(stderr, "[psionic-ergo-tpu] compile b1 failed: %s\n", pt_log()); return st; }
+        log_compiled_mem(b1tag, eng.exec_b1, csec, chit, cfg.node_id);
+    }
+
+    if (eng.cfg.prefill_chunk > 8 && eng.cfg.prefill_chunk <= eng.cfg.local_window) {
+        coax_t_TpuEmitResult er;
+        if (eng.cfg.fp8_ep) {
+            coax_t_TpuErgoEpConfig ec_p = ec;
+            ec_p.base.batch = eng.cfg.prefill_chunk;
+            ec_p.emit_dspark_taps = eng.has_dspark;
+            er = tpu_ergo_ep_emit_target_module(mlir_v, ec_p, coax_view_str(l_upp), coax_view_str(l_dnp));
+        } else {
+            coax_t_TpuErgoM3Config mc_p = mc;
+            mc_p.base.batch = eng.cfg.prefill_chunk;
+            mc_p.emit_dspark_taps = eng.has_dspark;
+            er = tpu_ergo_emit_m3_target_module(
+                mlir_v, mc_p, coax_view_str(l_upp), coax_view_str(l_ups),
+                coax_view_str(l_dnp), coax_view_str(l_dns));
+        }
+        if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
+        char ptag[64];
+        snprintf(ptag, sizeof(ptag), "%s_b%d", eng.cfg.fp8_ep ? "ergo_ep_prefill" : "ergo_prefill", eng.cfg.prefill_chunk);
+        st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
+                                    ptag, compile_reps,
+                                    (const char *)mlir_buf.data(), (size_t)er.written,
+                                    &eng.exec_prefill, &csec, &chit);
+        if (st != PT_OK) { fprintf(stderr, "[psionic-ergo-tpu] compile prefill failed: %s\n", pt_log()); return st; }
+        log_compiled_mem(ptag, eng.exec_prefill, csec, chit, cfg.node_id);
+    }
+
+    if (eng.has_dspark) {
+        if (!eng.exec_verify_b8) {
+            coax_t_TpuEmitResult er;
+            const char *vtag = eng.cfg.fp8_ep ? "ergo_ep_prefill_b8" : "ergo_verify_b8";
+            if (eng.cfg.fp8_ep) {
+                coax_t_TpuErgoEpConfig ec_v = ec;
+                ec_v.base.batch = 8;
+                ec_v.emit_dspark_taps = true;
+                er = tpu_ergo_ep_emit_target_module(mlir_v, ec_v, coax_view_str(l_upp), coax_view_str(l_dnp));
+            } else {
+                coax_t_TpuErgoM3Config mc_v = mc;
+                mc_v.base.batch = 8;
+                mc_v.emit_dspark_taps = true;
+                er = tpu_ergo_emit_m3_target_module(
+                    mlir_v, mc_v, coax_view_str(l_upp), coax_view_str(l_ups),
+                    coax_view_str(l_dnp), coax_view_str(l_dns));
+            }
+            if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
+            st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
+                                        vtag, compile_reps,
+                                        (const char *)mlir_buf.data(), (size_t)er.written,
+                                        &eng.exec_verify_b8, &csec, &chit);
+            if (st != PT_OK) return st;
+            log_compiled_mem(vtag, eng.exec_verify_b8, csec, chit, cfg.node_id);
+        }
+
+        if (!eng.cfg.fp8_ep && eng.cfg.mode == MODE_DSPARK) {
+            coax_t_TpuEmitResult er = tpu_ergo_emit_dspark_draft_module(mlir_v, dc);
+            if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
+            st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
+                                        "dspark_draft_b8", compile_reps,
+                                        (const char *)mlir_buf.data(), (size_t)er.written,
+                                        &eng.exec_ds_draft, &csec, &chit);
+            if (st != PT_OK) return st;
+            log_compiled_mem("dspark_draft_b8", eng.exec_ds_draft, csec, chit, cfg.node_id);
+        }
+
+        /* DSpark KV prefill helpers (chunk, 8, ctx_rows if != 8, and 1) */
+        auto emit_ds_pf = [&](int cb) -> coax_t_TpuEmitResult {
+            if (eng.cfg.fp8_ep) return tpu_ergo_ep_emit_dspark_prefill_module(mlir_v, dec, cb);
+            return tpu_ergo_emit_dspark_prefill_module(mlir_v, dc, cb);
+        };
+        if (eng.exec_prefill) {
+            coax_t_TpuEmitResult er = emit_ds_pf(eng.cfg.prefill_chunk);
+            if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
+            char dtag[64];
+            snprintf(dtag, sizeof(dtag), "%s_b%d", eng.cfg.fp8_ep ? "dspark_ep_prefill" : "dspark_prefill", eng.cfg.prefill_chunk);
+            st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
+                                        dtag, compile_reps,
+                                        (const char *)mlir_buf.data(), (size_t)er.written,
+                                        &eng.exec_ds_prefill_chunk, &csec, &chit);
+            if (st != PT_OK) return st;
+            log_compiled_mem(dtag, eng.exec_ds_prefill_chunk, csec, chit, cfg.node_id);
+        }
+        {
+            coax_t_TpuEmitResult er = emit_ds_pf(8);
+            if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
+            const char *dtag = eng.cfg.fp8_ep ? "dspark_ep_prefill_b8" : "dspark_prefill_b8";
+            st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
+                                        dtag, compile_reps,
+                                        (const char *)mlir_buf.data(), (size_t)er.written,
+                                        &eng.exec_ds_prefill_8, &csec, &chit);
+            if (st != PT_OK) return st;
+            log_compiled_mem(dtag, eng.exec_ds_prefill_8, csec, chit, cfg.node_id);
+        }
+        if (eng.ctx_rows != 8) {
+            coax_t_TpuEmitResult er = emit_ds_pf(eng.ctx_rows);
+            if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
+            char dtag[64];
+            snprintf(dtag, sizeof(dtag), "dspark_ep_prefill_b%d", eng.ctx_rows);
+            st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
+                                        dtag, compile_reps,
+                                        (const char *)mlir_buf.data(), (size_t)er.written,
+                                        &eng.exec_ds_prefill_ctx, &csec, &chit);
+            if (st != PT_OK) return st;
+            log_compiled_mem(dtag, eng.exec_ds_prefill_ctx, csec, chit, cfg.node_id);
+        }
+        {
+            coax_t_TpuEmitResult er = emit_ds_pf(1);
+            if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
+            const char *dtag = eng.cfg.fp8_ep ? "dspark_ep_prefill_b1" : "dspark_prefill_b1";
+            st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
+                                        dtag, compile_reps,
+                                        (const char *)mlir_buf.data(), (size_t)er.written,
+                                        &eng.exec_ds_prefill_1, &csec, &chit);
+            if (st != PT_OK) return st;
+            log_compiled_mem(dtag, eng.exec_ds_prefill_1, csec, chit, cfg.node_id);
+        }
+    }
+
+    /* 5. Load tokenizer on node 0 (or all nodes if available) */
+    std::string tok_path = eng.cfg.tokenizer_path;
+    if (tok_path.empty() && !eng.cfg.model_dir.empty()) {
+        tok_path = eng.cfg.model_dir + "/tokenizer.json";
+    }
+    if (!tok_path.empty() && access(tok_path.c_str(), R_OK) == 0) {
+        if (eng.tok.load(tok_path.c_str())) {
+            eng.has_tokenizer = true;
+            if (cfg.node_id == 0) {
+                fprintf(stderr, "[psionic-ergo-tpu] loaded tokenizer (%zu vocab) from %s\n",
+                        eng.tok.id_to_str.size(), tok_path.c_str());
+            }
+        }
+    }
+
+    /* 6. Stream weights onto TPU HBM directly in XLA's compiled device layouts! */
+    if (eng.cfg.synthetic_parity) {
+        st = upload_synthetic_fp8_ep_models(eng, ergo_layouts);
+        if (st != PT_OK) {
+            fprintf(stderr, "[psionic-ergo-tpu] synthetic FP8-EP upload failed: %s\n", pt_log());
+            return st;
+        }
+    } else if (!eng.cfg.synthetic_smoke) {
+        PtErgoLoaderConfig lcfg;
+        memset(&lcfg, 0, sizeof(lcfg));
+        lcfg.n_layers = eng.cfg.n_layers;
+        lcfg.hidden = eng.cfg.hidden;
+        lcfg.q_heads = eng.cfg.q_heads;
+        lcfg.kv_heads = eng.cfg.kv_heads;
+        lcfg.head_dim = eng.cfg.head_dim;
+        lcfg.dense_inter = eng.cfg.dense_inter;
+        lcfg.moe_inter = eng.cfg.moe_inter;
+        lcfg.shared_inter = eng.cfg.shared_inter;
+        lcfg.experts = eng.cfg.experts;
+        lcfg.vocab = eng.cfg.vocab;
+        lcfg.local_window = eng.cfg.local_window;
+        lcfg.global_every = eng.cfg.global_every;
+        lcfg.max_global_seq = eng.cfg.max_seq;
+        lcfg.tp_ways = eng.cfg.tp_ways;
+        lcfg.rope_theta = 1000000.0;
+
+        PtErgoLoadOptions lopts;
+        memset(&lopts, 0, sizeof(lopts));
+        lopts.local_kv_cap = eng.cfg.local_kv_cap;
+        lopts.param_layouts = ergo_layouts;
+        lopts.num_param_layouts = PT_ERGO_NUM_ARGS;
+        lopts.replica_for_local_dev = eng.replica_map;
+        lopts.num_local_devs = eng.n_local;
+        lopts.mxfp4_f4_direct = (!eng.cfg.fp8_ep && eng.cfg.mxfp4_mode == COAX_TpuMxfp4Mode_fp4);
+        lopts.mxfp4_f8e5m2_ep = eng.cfg.fp8_ep;
+        lopts.ep_ways = eng.cfg.ep_ways;
+        lopts.bf16_kv = eng.cfg.fp8_ep;
+
+        char err[512] = {0};
+        st = pt_ergo_load_safetensors_ex(eng.cfg.model_dir.c_str(), &lcfg, &lopts, &eng.ergo, err, sizeof(err));
+        if (st != PT_OK) {
+            fprintf(stderr, "[psionic-ergo-tpu] Ergo load failed: %s\n", err[0] ? err : pt_log());
+            return st;
+        }
+        if (cfg.node_id == 0) {
+            int64_t used = 0, lim = 0;
+            (void)pt_device_memory_stats(0, &used, &lim);
+            fprintf(stderr, "[psionic-ergo-tpu] loaded Ergo in %.2fs (%.2f GiB/dev; f8_ovf=%llu; live HBM %.2f / %.2f GiB)\n",
+                    eng.ergo.load_seconds,
+                    (double)eng.ergo.bytes_per_device / (1024.0 * 1024.0 * 1024.0),
+                    (unsigned long long)eng.ergo.f8e5m2_overflow_count,
+                    (double)used / (1024.0 * 1024.0 * 1024.0),
+                    (double)lim / (1024.0 * 1024.0 * 1024.0));
+            fflush(stderr);
+        }
+
+        if (eng.has_dspark) {
+            PtDsparkLoaderConfig dscfg;
+            memset(&dscfg, 0, sizeof(dscfg));
+            dscfg.ds_layers = eng.cfg.ds_layers;
+            dscfg.hidden = eng.cfg.hidden;
+            dscfg.q_heads = eng.cfg.q_heads;
+            dscfg.kv_heads = eng.cfg.kv_heads;
+            dscfg.head_dim = eng.cfg.head_dim;
+            dscfg.ds_inter = eng.cfg.ds_inter;
+            dscfg.markov_rank = eng.cfg.ds_markov_rank;
+            dscfg.vocab = eng.cfg.vocab;
+            dscfg.max_seq = eng.cfg.max_seq;
+            dscfg.tp_ways = eng.cfg.tp_ways;
+
+            PtDsparkLoadOptions dsopts;
+            memset(&dsopts, 0, sizeof(dsopts));
+            dsopts.replica_for_local_dev = eng.replica_map;
+            dsopts.num_local_devs = eng.n_local;
+            dsopts.ep_ways = eng.cfg.ep_ways;
+            dsopts.bf16_kv = eng.cfg.fp8_ep;
+            dsopts.replicate_markov_w1 = eng.cfg.fp8_ep;
+
+            st = pt_dspark_load_safetensors(eng.cfg.dspark_dir.c_str(), &dscfg, &dsopts,
+                                            &eng.dspark, err, sizeof(err));
+            if (st != PT_OK) {
+                fprintf(stderr, "[psionic-ergo-tpu] DSpark load failed: %s\n", err[0] ? err : pt_log());
+                return st;
+            }
+            if (cfg.node_id == 0) {
+                int64_t used = 0, lim = 0;
+                (void)pt_device_memory_stats(0, &used, &lim);
+                fprintf(stderr, "[psionic-ergo-tpu] loaded DSpark in %.2fs (%.2f GiB/dev; total live HBM %.2f / %.2f GiB)\n",
+                        eng.dspark.load_seconds,
+                        (double)eng.dspark.bytes_per_device / (1024.0 * 1024.0 * 1024.0),
+                        (double)used / (1024.0 * 1024.0 * 1024.0),
+                        (double)lim / (1024.0 * 1024.0 * 1024.0));
+                fflush(stderr);
+            }
+        }
+    }
+
+    if (eng.has_dspark) {
+        std::vector<float> z((size_t)((int64_t)eng.ctx_rows * eng.h_loc), 0.0f);
+        int64_t d_ctx[2] = {eng.ctx_rows, eng.h_loc};
+        st = pt_upload_replicated(eng.n_local, z.data(), PJRT_Buffer_Type_F32, d_ctx, 2, &eng.ctx_buf_8);
+        if (st != PT_OK) return st;
+    }
+
+    return PT_OK;
+}
+
+static void destroy_engine(TpuErgoEngine &eng) {
+    pt_replicated_destroy(&eng.ctx_buf_8);
+    pt_dspark_model_destroy(&eng.dspark);
+    pt_ergo_model_destroy(&eng.ergo);
+    if (eng.exec_b1) pt_executable_destroy(eng.exec_b1);
+    if (eng.exec_prefill) pt_executable_destroy(eng.exec_prefill);
+    if (eng.exec_verify_b8) pt_executable_destroy(eng.exec_verify_b8);
+    if (eng.exec_ds_draft) pt_executable_destroy(eng.exec_ds_draft);
+    if (eng.exec_ds_prefill_chunk) pt_executable_destroy(eng.exec_ds_prefill_chunk);
+    if (eng.exec_ds_prefill_8) pt_executable_destroy(eng.exec_ds_prefill_8);
+    if (eng.exec_ds_prefill_ctx) pt_executable_destroy(eng.exec_ds_prefill_ctx);
+    if (eng.exec_ds_prefill_1) pt_executable_destroy(eng.exec_ds_prefill_1);
+    if (eng.exec_multicycle) pt_executable_destroy(eng.exec_multicycle);
+    (void)pt_close();
+}
+
+/* ---- Benchmark Mode (Gate A + Gate B + Optional 4K/8K/16K Long Context) -- */
+
+static int run_bench_one(
+    TpuErgoEngine &eng, const char *label, const std::string &prompt_text,
+    int max_new, RunMode run_mode, bool use_prefix_cache, GenResult &out
+) {
+    std::vector<int32_t> pids;
+    if (eng.cfg.node_id == 0) {
+        if (eng.has_tokenizer) {
+            EjVal msgs;
+            msgs.type = EJ_ARR;
+            EjVal m;
+            m.type = EJ_OBJ;
+            EjVal r; r.type = EJ_STR; r.sval = "user";
+            EjVal c; c.type = EJ_STR; c.sval = prompt_text;
+            m.obj.push_back(std::make_pair(std::string("role"), r));
+            m.obj.push_back(std::make_pair(std::string("content"), c));
+            msgs.arr.push_back(m);
+            std::string formatted = ergo_format_chat(&msgs, nullptr, eng.cfg.bench_thinking);
+            std::vector<int> enc;
+            eng.tok.encode(formatted, enc, false);
+            pids.assign(enc.begin(), enc.end());
+        } else {
+            pids = {2, 10, 11, 12};
+        }
+    }
+    int cached = 0;
+    if (eng.cfg.node_id == 0 && use_prefix_cache) {
+        int max_m = (int)pids.size() - 1;
+        if (max_m > eng.dspark_kv_len) max_m = eng.dspark_kv_len;
+        while (cached < max_m && pids[(size_t)cached] == eng.kv_tokens[(size_t)cached]) cached++;
+        if (cached > 0 && (eng.kv_high_water - cached) > (eng.cfg.local_kv_cap - eng.cfg.local_window)) {
+            cached = 0;
+        }
+    }
+
+    CoordGenCmd cmd;
+    cmd.cmd_type = COORD_CMD_GEN;
+    cmd.run_mode = (int32_t)run_mode;
+    cmd.max_new = max_new;
+    cmd.cached_prefix = cached;
+    cmd.stop_on_eos = 0;
+    cmd.cycles_per_call = 64;
+    cmd.n_prompt = (int32_t)pids.size();
+    if (!coord_broadcast_cmd(eng, cmd, pids)) return 1;
+
+    PtStatus st = generate_sequence(eng, pids, cmd.cached_prefix, cmd.max_new,
+                                    (RunMode)cmd.run_mode, cmd.stop_on_eos != 0,
+                                    cmd.cycles_per_call, nullptr, out);
+    if (st != PT_OK) {
+        fprintf(stderr, "[bench:%s] FAILED: %s\n", label, pt_log());
+        return 1;
+    }
+
+    if (eng.cfg.node_id == 0) {
+        double avg_emit = (out.cycles > 0 && out.tokens.size() > 1)
+            ? ((double)(out.tokens.size() - 1) / (double)out.cycles) : 0.0;
+        printf("[bench:%s] mode=%s prompt=%zu (cached=%d, prefill=%.1f ms @ %.0f tok/s) | "
+               "gen=%zu tok in %.1f ms = %.2f tok/s | cycles=%d (%.2f ms/cyc) avg_accept=%.2f avg_emit=%.2f\n",
+               label,
+               run_mode == MODE_MULTICYCLE ? "multicycle" : (run_mode == MODE_DSPARK ? "dspark" : "b1"),
+               pids.size(), out.cached_prefix, out.prefill_ms,
+               out.prefill_ms > 0.0 ? (double)(pids.size() - (size_t)out.cached_prefix) * 1000.0 / out.prefill_ms : 0.0,
+               out.tokens.size(), out.decode_ms, out.decode_tok_s, out.cycles,
+               out.cycles > 0 ? (out.decode_ms / (double)out.cycles) : 0.0, out.avg_accept, avg_emit);
+        if (eng.has_tokenizer) {
+            std::string preview;
+            size_t lim = out.tokens.size() < 40 ? out.tokens.size() : 40;
+            for (size_t i = 0; i < lim; i++) preview += eng.tok.decode_piece(out.tokens[i]);
+            for (size_t i = 0; i < preview.size(); i++) {
+                if (preview[i] == '\n' || preview[i] == '\r') preview[i] = ' ';
+            }
+            printf("  preview: %.140s\n", preview.c_str());
+        }
+        fflush(stdout);
+    }
+    return 0;
+}
+
+static int run_bench_suite(TpuErgoEngine &eng, bool send_exit) {
+    const std::string p_fib =
+        "Write a Python function to compute the nth Fibonacci number.";
+    const std::string p_c11 =
+        "Write a concise C11 function implementing binary search on a sorted int array.";
+
+    int rc = 0;
+    /* Warmup 1 short call to populate XLA instruction caches */
+    GenResult warm;
+    if (run_bench_one(eng, "warmup", p_fib, 16, eng.cfg.mode, false, warm) != 0) rc = 1;
+
+    GenResult r_fib, r_c11;
+    if (rc == 0 && run_bench_one(eng, "fib_150", p_fib, 150, eng.cfg.mode, false, r_fib) != 0) rc = 1;
+    if (rc == 0 && run_bench_one(eng, "c11_200", p_c11, 200, eng.cfg.mode, false, r_c11) != 0) rc = 1;
+
+    if (rc == 0 && eng.cfg.fp8_ep && !eng.cfg.bench_thinking) {
+        eng.cfg.bench_thinking = true;
+        GenResult r_fib_t, r_c11_t;
+        if (run_bench_one(eng, "fib_150_think", p_fib, 150, eng.cfg.mode, false, r_fib_t) != 0) rc = 1;
+        if (rc == 0 && run_bench_one(eng, "c11_200_think", p_c11, 200, eng.cfg.mode, false, r_c11_t) != 0) rc = 1;
+        eng.cfg.bench_thinking = false;
+    }
+
+    if (rc == 0 && eng.cfg.do_parity && eng.cfg.mode != MODE_B1) {
+        GenResult r_fib_b1;
+        if (run_bench_one(eng, "fib_150_b1_ref", p_fib, 150, MODE_B1, false, r_fib_b1) != 0) {
+            rc = 1;
+        } else if (eng.cfg.node_id == 0) {
+            size_t n = std::min(r_fib.tokens.size(), r_fib_b1.tokens.size());
+            size_t match = 0;
+            for (size_t i = 0; i < n; i++) {
+                if (r_fib.tokens[i] == r_fib_b1.tokens[i]) match++;
+                else break;
+            }
+            printf("[parity:fib_150] %zu/%zu exact greedy match vs B=1 (%s)\n",
+                   match, n, (match == n && r_fib.tokens.size() == r_fib_b1.tokens.size()) ? "PASS" : "MISMATCH");
+            if (match < n) {
+                printf("  first_diff pos=%zu mc=%d b1=%d\n",
+                       match, r_fib.tokens[match], r_fib_b1.tokens[match]);
+            }
+            fflush(stdout);
+            if (match != n || r_fib.tokens.size() != r_fib_b1.tokens.size()) rc = 1;
+        }
+    }
+
+    if (rc == 0 && eng.cfg.do_bench_long) {
+        const int targets[3] = {4096, 8192, 16384};
+        for (int ti = 0; ti < 3 && rc == 0; ti++) {
+            int want = targets[ti];
+            if (want + 256 > eng.cfg.max_seq) continue;
+            std::string lp = "Analyze the following C11 systems repository excerpt and summarize its architecture:\n";
+            const char *blk = "static inline int ring_advance(int pos, int cap) { return (pos + 1) % cap; }\n"
+                              "/* Verify zero-copy HBM layout match and donated KV cache invariance. */\n";
+            while ((int)lp.size() < want * 4) lp += blk;
+            char lb[64];
+            snprintf(lb, sizeof(lb), "long_%d_t1", want);
+            GenResult r1, r2;
+            if (run_bench_one(eng, lb, lp, 128, eng.cfg.mode, false, r1) != 0) { rc = 1; break; }
+            snprintf(lb, sizeof(lb), "long_%d_t2_prefix", want);
+            std::string lp2 = lp + "\nNow list the three most critical invariants in one bullet list.";
+            if (run_bench_one(eng, lb, lp2, 128, eng.cfg.mode, true, r2) != 0) { rc = 1; break; }
+        }
+    }
+
+    if ((send_exit || rc != 0) && eng.cfg.num_nodes > 1 && eng.cfg.node_id == 0) {
+        CoordGenCmd exit_cmd;
+        memset(&exit_cmd, 0, sizeof(exit_cmd));
+        exit_cmd.cmd_type = COORD_CMD_EXIT;
+        std::vector<int32_t> empty;
+        (void)coord_broadcast_cmd(eng, exit_cmd, empty);
+    }
+    return rc;
+}
+
+/* ---- OpenAI HTTP SSE Server (--serve) ------------------------------------ */
+
+static volatile sig_atomic_t g_stop_server = 0;
+static void on_sigint(int) { g_stop_server = 1; }
+
+static int run_worker_loop(TpuErgoEngine &eng) {
+    for (;;) {
+        CoordGenCmd cmd;
+        memset(&cmd, 0, sizeof(cmd));
+        std::vector<int32_t> pids;
+        if (!coord_broadcast_cmd(eng, cmd, pids)) return 1;
+        if (cmd.cmd_type == COORD_CMD_EXIT) return 0;
+        GenResult res;
+        PtStatus st = generate_sequence(eng, pids, cmd.cached_prefix, cmd.max_new,
+                                        (RunMode)cmd.run_mode, cmd.stop_on_eos != 0,
+                                        cmd.cycles_per_call, nullptr, res);
+        if (st != PT_OK) {
+            fprintf(stderr, "[psionic-ergo-tpu worker %d] generate failed: %s\n", eng.cfg.node_id, pt_log());
+            return 1;
+        }
+    }
+}
+
+static int run_http_server(TpuErgoEngine &eng) {
+    if (eng.cfg.node_id != 0) return run_worker_loop(eng);
+
+    signal(SIGPIPE, SIG_IGN);
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = on_sigint;
+        sa.sa_flags = 0; /* Do NOT set SA_RESTART so accept() wakes immediately on SIGTERM/SIGINT */
+        sigaction(SIGINT, &sa, NULL);
+        sigaction(SIGTERM, &sa, NULL);
+    }
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) { perror("socket"); return 1; }
+    int opt = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)eng.cfg.serve_port);
+    if (inet_pton(AF_INET, eng.cfg.serve_host.c_str(), &addr.sin_addr) <= 0) {
+        fprintf(stderr, "invalid --host: %s\n", eng.cfg.serve_host.c_str());
+        close(srv);
+        return 1;
+    }
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0) { perror("bind"); close(srv); return 1; }
+    if (listen(srv, 16) < 0) { perror("listen"); close(srv); return 1; }
+
+    fprintf(stderr,
+            "[psionic-ergo-tpu] HTTP SSE server ready on http://%s:%d (model=ergo-1.1t, tp=%d, device=%s, dspark=%s, max_ctx=%d)\n",
+            eng.cfg.serve_host.c_str(), eng.cfg.serve_port, eng.cfg.tp_ways, eng.info.device_kind,
+            eng.has_dspark ? "true" : "false", eng.cfg.max_seq);
+    fflush(stderr);
+
+    unsigned long req_seq = 0;
+    while (!g_stop_server) {
+        int cfd = accept(srv, NULL, NULL);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            perror("accept");
+            break;
+        }
+        int nodelay = 1;
+        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
+        HttpRequest hreq;
+        if (!http_read_request(cfd, hreq)) { close(cfd); continue; }
+
+        if (hreq.method == "OPTIONS") {
+            static const char cors[] =
+                "HTTP/1.1 204 No Content\r\n"
+                "Access-Control-Allow-Origin: *\r\n"
+                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                "Access-Control-Allow-Headers: Content-Type, Authorization, X-OpenAgents-Client\r\n"
+                "Connection: close\r\n\r\n";
+            http_send_all(cfd, cors, sizeof(cors) - 1);
+            close(cfd);
+            continue;
+        }
+
+        if (hreq.method == "GET" && hreq.path == "/health") {
+            char j[768];
+            snprintf(j, sizeof(j),
+                     "{\"ok\":true,\"model\":\"ergo-1.1t\",\"backend\":\"psionic-tpu-zero-python\","
+                     "\"device\":\"%s\",\"tp\":%d,\"ep\":%d,\"tree_nodes\":%d,\"nodes\":%d,\"dspark\":%s,"
+                     "\"mxfp4_mode\":\"%s\",\"max_ctx\":%d,\"prefill_chunk\":%d}",
+                     eng.info.device_kind, eng.cfg.tp_ways, eng.cfg.ep_ways,
+                     eng.cfg.fp8_ep ? eng.cfg.tree_nodes : 8, eng.cfg.num_nodes,
+                     eng.has_dspark ? "true" : "false",
+                     eng.cfg.fp8_ep ? "fp8_ep"
+                         : (eng.cfg.mxfp4_mode == COAX_TpuMxfp4Mode_fp4 ? "fp4"
+                         : (eng.cfg.mxfp4_mode == COAX_TpuMxfp4Mode_fused ? "fused"
+                         : (eng.cfg.mxfp4_mode == COAX_TpuMxfp4Mode_mosaic ? "mosaic" : "stablehlo"))),
+                     eng.cfg.max_seq, eng.cfg.prefill_chunk);
+            http_send_json(cfd, 200, "OK", j);
+            close(cfd);
+            continue;
+        }
+
+        if (hreq.method == "GET" && hreq.path == "/v1/models") {
+            char j[512];
+            snprintf(j, sizeof(j),
+                     "{\"object\":\"list\",\"data\":[{\"id\":\"ergo-1.1t\",\"object\":\"model\","
+                     "\"created\":%ld,\"owned_by\":\"psionic\",\"max_context_length\":%d}]}",
+                     (long)time(NULL), eng.cfg.max_seq);
+            http_send_json(cfd, 200, "OK", j);
+            close(cfd);
+            continue;
+        }
+
+        if (hreq.method == "POST" && hreq.path == "/v1/chat/completions") {
+            EjParser jp{hreq.body.data(), hreq.body.size(), 0};
+            EjVal root;
+            if (!jp.parse_value(root) || root.type != EJ_OBJ) {
+                http_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}");
+                close(cfd);
+                continue;
+            }
+            const EjVal *msgs = root.get("messages");
+            if (!msgs || msgs->type != EJ_ARR) {
+                http_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Missing messages array\"}}");
+                close(cfd);
+                continue;
+            }
+
+            bool is_stream = false;
+            if (const EjVal *sv = root.get("stream")) is_stream = (sv->type == EJ_BOOL && sv->bval);
+            int req_max = 1024;
+            if (const EjVal *mv = root.get("max_completion_tokens")) {
+                if (mv->type == EJ_NUM && mv->nval >= 1.0) req_max = (int)mv->nval;
+            } else if (const EjVal *mv2 = root.get("max_tokens")) {
+                if (mv2->type == EJ_NUM && mv2->nval >= 1.0) req_max = (int)mv2->nval;
+            }
+            bool enable_thinking = true;
+            if (const EjVal *et = root.get("enable_thinking")) {
+                if (et->type == EJ_BOOL) enable_thinking = et->bval;
+            }
+            std::vector<std::string> stops;
+            if (const EjVal *stv = root.get("stop")) {
+                if (stv->type == EJ_STR && !stv->sval.empty()) stops.push_back(stv->sval);
+                else if (stv->type == EJ_ARR) {
+                    for (const auto &s : stv->arr) if (s.type == EJ_STR && !s.sval.empty()) stops.push_back(s.sval);
+                }
+            }
+
+            std::vector<int32_t> prompt_ids;
+            if (eng.has_tokenizer) {
+                std::string prompt_str = ergo_format_chat(msgs, root.get("tools"), enable_thinking);
+                std::vector<int> enc;
+                enc.reserve(prompt_str.size() / 3 + 32);
+                eng.tok.encode(prompt_str, enc, false);
+                prompt_ids.assign(enc.begin(), enc.end());
+            } else {
+                prompt_ids = {2, 10, 11};
+            }
+
+            int n_prompt = (int)prompt_ids.size();
+            if (n_prompt <= 0 || n_prompt + 16 > eng.cfg.max_seq) {
+                char eb[256];
+                snprintf(eb, sizeof(eb), "{\"error\":{\"message\":\"Prompt tokens (%d) exceed max_ctx (%d)\"}}",
+                         n_prompt, eng.cfg.max_seq);
+                http_send_json(cfd, 400, "Bad Request", eb);
+                close(cfd);
+                continue;
+            }
+            if (n_prompt + req_max + 9 > eng.cfg.max_seq) {
+                req_max = eng.cfg.max_seq - n_prompt - 9;
+                if (req_max < 1) req_max = 1;
+            }
+
+            int cached = 0;
+            int max_match = n_prompt - 1;
+            if (eng.has_dspark && max_match > eng.dspark_kv_len) max_match = eng.dspark_kv_len;
+            if (max_match > (int)eng.kv_tokens.size()) max_match = (int)eng.kv_tokens.size();
+            while (cached < max_match && prompt_ids[(size_t)cached] == eng.kv_tokens[(size_t)cached]) cached++;
+            if (cached > 0 && (eng.kv_high_water - cached) > (eng.cfg.local_kv_cap - eng.cfg.local_window)) {
+                cached = 0;
+            }
+
+            char rid[64];
+            snprintf(rid, sizeof(rid), "chatcmpl-ergo-tpu-%lu", ++req_seq);
+            long created = (long)time(NULL);
+            ErgoStreamState sse;
+            sse.init(cfd, is_stream, rid, created, "ergo-1.1t", enable_thinking, stops);
+            if (is_stream) http_begin_sse(cfd);
+
+            CoordGenCmd cmd;
+            cmd.cmd_type = COORD_CMD_GEN;
+            cmd.run_mode = (int32_t)eng.cfg.mode;
+            cmd.max_new = req_max;
+            cmd.cached_prefix = cached;
+            cmd.stop_on_eos = 1;
+            cmd.cycles_per_call = eng.cfg.stream_cycles;
+            cmd.n_prompt = n_prompt;
+            if (!coord_broadcast_cmd(eng, cmd, prompt_ids)) {
+                close(cfd);
+                break;
+            }
+
+            GenResult res;
+            PtStatus st = generate_sequence(eng, prompt_ids, cached, req_max, eng.cfg.mode, true,
+                                            eng.cfg.stream_cycles, &sse, res);
+            if (st != PT_OK) {
+                fprintf(stderr, "[psionic-ergo-tpu] request %s failed: %s\n", rid, pt_log());
+                if (!is_stream) http_send_json(cfd, 500, "Internal Server Error", "{\"error\":{\"message\":\"TPU execution error\"}}");
+                close(cfd);
+                continue;
+            }
+
+            sse.finish(res.finish_reason.c_str(), n_prompt, cached,
+                       res.prefill_ms, res.decode_ms, res.decode_tok_s, res.avg_accept);
+            close(cfd);
+            continue;
+        }
+
+        http_send_json(cfd, 404, "Not Found", "{\"error\":{\"message\":\"Not found\"}}");
+        close(cfd);
+    }
+
+    if (eng.cfg.num_nodes > 1) {
+        CoordGenCmd exit_cmd;
+        memset(&exit_cmd, 0, sizeof(exit_cmd));
+        exit_cmd.cmd_type = COORD_CMD_EXIT;
+        std::vector<int32_t> empty;
+        (void)coord_broadcast_cmd(eng, exit_cmd, empty);
+    }
+    close(srv);
+    return 0;
+}
+
+/* ---- CLI Argument Parsing ------------------------------------------------ */
+
+static void print_usage(const char *argv0) {
+    fprintf(stderr,
+            "Usage: %s --model-dir <dir> [options]\n"
+            "  --dspark-dir <dir>         Optional Amazon-FMR/Ergo-dspark directory\n"
+            "  --tokenizer <path>         Path to tokenizer.json (default <model-dir>/tokenizer.json)\n"
+            "  --cache-dir <dir>          XLA cache dir (default ~/.openagents/cache/tpu-xla)\n"
+            "  --no-cache                 Disable XLA disk cache\n"
+            "  --mode multicycle|dspark|b1  Decode mode (default multicycle if --dspark-dir else b1)\n"
+            "  --mxfp4-mode fp8_ep|fp4|fused|mosaic|stablehlo  MXFP4 matmul kernel (default fp4)\n"
+            "  --tp <N>                   Attention TP ways (default auto: 8 on v7x, 16 on v5p/v6e in fp8_ep)\n"
+            "  --ep-ways <N>              Global EP replicas in fp8_ep mode (default global devices)\n"
+            "  --tree-nodes 8|32|64|128   Dynamic beam speculative tree size in fp8_ep mode (default 64)\n"
+            "  --tree-blocks 1|2          Speculative draft blocks for 64/128 tree (default 1)\n"
+            "  --bf16-ar                  Use BF16 all_reduce in target (default F32 for exact parity)\n"
+            "  --attn-chunk <C>           Online BF16 Flash-Attention chunk size (default 512)\n"
+            "  --n-layers <L>             Model layers (default 64)\n"
+            "  --max-seq <S>              Max global context length (default 20480)\n"
+            "  --local-kv-cap <C>         Local ring KV capacity >= 512 (default 1024)\n"
+            "  --prefill-chunk <B>        Prefill chunk size (default 64)\n"
+            "  --stream-cycles <N>        On-device speculative cycles per SSE flush (default 2)\n"
+            "  --num-nodes <N> --node-id <I> --coord-host <IP> --coord-port <P>  Multi-host TP/EP\n"
+            "  --bench [--parity] [--bench-long] [--bench-thinking]  Run benchmark + parity suite\n"
+            "  --serve [--host 127.0.0.1] [--port 8091]  Run OpenAI HTTP SSE server\n"
+            "  --prompt <text> [--max-new <N>]  One-shot CLI generation\n"
+            "  --synthetic-smoke          Compile/layout smoke without weight files\n"
+            "  --synthetic-parity         Compile + run synthetic FP8-EP B=1 vs tree parity test\n",
+            argv0);
+}
+
+int main(int argc, char **argv) {
+    CliConfig cfg;
+    const char *home = getenv("HOME");
+    cfg.cache_dir = (home && home[0]) ? (std::string(home) + "/.openagents/cache/tpu-xla") : "/tmp/tpu-xla-cache";
+
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        auto need = [&](int n) -> bool { return i + n < argc; };
+        if (a == "--model-dir" && need(1)) cfg.model_dir = argv[++i];
+        else if (a == "--dspark-dir" && need(1)) cfg.dspark_dir = argv[++i];
+        else if (a == "--tokenizer" && need(1)) cfg.tokenizer_path = argv[++i];
+        else if (a == "--cache-dir" && need(1)) cfg.cache_dir = argv[++i];
+        else if (a == "--no-cache") cfg.use_cache = false;
+        else if (a == "--mode" && need(1)) {
+            std::string m = argv[++i];
+            if (m == "multicycle") cfg.mode = MODE_MULTICYCLE;
+            else if (m == "dspark") cfg.mode = MODE_DSPARK;
+            else if (m == "b1") cfg.mode = MODE_B1;
+            else { fprintf(stderr, "unknown --mode: %s\n", m.c_str()); return 2; }
+        } else if (a == "--mxfp4-mode" && need(1)) {
+            std::string m = argv[++i];
+            if (m == "fp8_ep") { cfg.fp8_ep = true; }
+            else if (m == "fp4") { cfg.fp8_ep = false; cfg.mxfp4_mode = COAX_TpuMxfp4Mode_fp4; }
+            else if (m == "fused") { cfg.fp8_ep = false; cfg.mxfp4_mode = COAX_TpuMxfp4Mode_fused; }
+            else if (m == "mosaic") { cfg.fp8_ep = false; cfg.mxfp4_mode = COAX_TpuMxfp4Mode_mosaic; }
+            else if (m == "stablehlo") { cfg.fp8_ep = false; cfg.mxfp4_mode = COAX_TpuMxfp4Mode_stablehlo; }
+            else { fprintf(stderr, "unknown --mxfp4-mode: %s\n", m.c_str()); return 2; }
+        } else if (a == "--tp" && need(1)) cfg.tp_ways = atoi(argv[++i]);
+        else if (a == "--ep-ways" && need(1)) cfg.ep_ways = atoi(argv[++i]);
+        else if (a == "--tree-nodes" && need(1)) cfg.tree_nodes = atoi(argv[++i]);
+        else if (a == "--tree-blocks" && need(1)) cfg.tree_blocks = atoi(argv[++i]);
+        else if (a == "--bf16-ar") cfg.bf16_ar = true;
+        else if (a == "--attn-chunk" && need(1)) cfg.attn_chunk = atoi(argv[++i]);
+        else if (a == "--n-layers" && need(1)) cfg.n_layers = atoi(argv[++i]);
+        else if (a == "--hidden" && need(1)) cfg.hidden = atoi(argv[++i]);
+        else if (a == "--q-heads" && need(1)) cfg.q_heads = atoi(argv[++i]);
+        else if (a == "--kv-heads" && need(1)) cfg.kv_heads = atoi(argv[++i]);
+        else if (a == "--head-dim" && need(1)) cfg.head_dim = atoi(argv[++i]);
+        else if (a == "--dense-inter" && need(1)) cfg.dense_inter = atoi(argv[++i]);
+        else if (a == "--moe-inter" && need(1)) cfg.moe_inter = atoi(argv[++i]);
+        else if (a == "--shared-inter" && need(1)) cfg.shared_inter = atoi(argv[++i]);
+        else if (a == "--experts" && need(1)) cfg.experts = atoi(argv[++i]);
+        else if (a == "--vocab" && need(1)) cfg.vocab = atoi(argv[++i]);
+        else if (a == "--local-window" && need(1)) cfg.local_window = atoi(argv[++i]);
+        else if (a == "--max-seq" && need(1)) cfg.max_seq = atoi(argv[++i]);
+        else if (a == "--local-kv-cap" && need(1)) cfg.local_kv_cap = atoi(argv[++i]);
+        else if (a == "--prefill-chunk" && need(1)) cfg.prefill_chunk = atoi(argv[++i]);
+        else if (a == "--ds-layers" && need(1)) cfg.ds_layers = atoi(argv[++i]);
+        else if (a == "--ds-inter" && need(1)) cfg.ds_inter = atoi(argv[++i]);
+        else if (a == "--ds-markov-rank" && need(1)) cfg.ds_markov_rank = atoi(argv[++i]);
+        else if (a == "--stream-cycles" && need(1)) cfg.stream_cycles = atoi(argv[++i]);
+        else if (a == "--max-out-tokens" && need(1)) cfg.max_out_tokens = atoi(argv[++i]);
+        else if (a == "--mxu-dim" && need(1)) cfg.mxu_dim = atoi(argv[++i]);
+        else if (a == "--no-grouped-moe") cfg.grouped_moe = false;
+        else if (a == "--skip-admit") cfg.skip_admit = true;
+        else if (a == "--num-nodes" && need(1)) cfg.num_nodes = atoi(argv[++i]);
+        else if (a == "--node-id" && need(1)) cfg.node_id = atoi(argv[++i]);
+        else if (a == "--coord-host" && need(1)) cfg.coord_host = argv[++i];
+        else if (a == "--coord-port" && need(1)) cfg.coord_port = atoi(argv[++i]);
+        else if (a == "--serve") cfg.do_serve = true;
+        else if (a == "--host" && need(1)) cfg.serve_host = argv[++i];
+        else if (a == "--port" && need(1)) cfg.serve_port = atoi(argv[++i]);
+        else if (a == "--bench") cfg.do_bench = true;
+        else if (a == "--parity") cfg.do_parity = true;
+        else if (a == "--bench-long") cfg.do_bench_long = true;
+        else if (a == "--bench-thinking") cfg.bench_thinking = true;
+        else if (a == "--synthetic-smoke") cfg.synthetic_smoke = true;
+        else if (a == "--synthetic-parity") { cfg.synthetic_parity = true; cfg.fp8_ep = true; }
+        else if (a == "--prompt" && need(1)) cfg.prompt = argv[++i];
+        else if (a == "--max-new" && need(1)) cfg.max_new = atoi(argv[++i]);
+        else if (a == "-h" || a == "--help") { print_usage(argv[0]); return 0; }
+        else { fprintf(stderr, "unknown argument: %s\n", a.c_str()); print_usage(argv[0]); return 2; }
+    }
+
+    if (cfg.model_dir.empty() && !cfg.synthetic_smoke && !cfg.synthetic_parity) {
+        print_usage(argv[0]);
+        return 2;
+    }
+
+    TpuErgoEngine eng;
+    memset(&eng.info, 0, sizeof(eng.info));
+    memset(&eng.ergo, 0, sizeof(eng.ergo));
+    memset(&eng.dspark, 0, sizeof(eng.dspark));
+    memset(&eng.ctx_buf_8, 0, sizeof(eng.ctx_buf_8));
+
+    PtStatus st = init_engine(eng, cfg);
+    if (st != PT_OK) {
+        destroy_engine(eng);
+        return 1;
+    }
+
+    int rc = 0;
+    if (cfg.synthetic_parity) {
+        std::vector<int32_t> pids = {2, 7, 13, 19, 23, 29, 31, 37, 41};
+        GenResult r_b1, r_mc;
+        PtStatus st1 = generate_sequence(eng, pids, 0, 32, MODE_B1, false, 32, nullptr, r_b1);
+        if (st1 == PT_OK) st1 = pt_ergo_reset_kv_caches(&eng.ergo);
+        if (st1 == PT_OK) st1 = pt_dspark_reset_kv_caches(&eng.dspark);
+        if (st1 == PT_OK) st1 = generate_sequence(eng, pids, 0, 32, MODE_MULTICYCLE, false, 32, nullptr, r_mc);
+        if (st1 != PT_OK) {
+            fprintf(stderr, "synthetic-parity FAILED: %s\n", pt_log());
+            rc = 1;
+        } else if (cfg.node_id == 0) {
+            size_t n = std::min(r_b1.tokens.size(), r_mc.tokens.size());
+            size_t match = 0;
+            for (size_t i = 0; i < n; i++) {
+                if (r_b1.tokens[i] == r_mc.tokens[i]) match++;
+                else break;
+            }
+            printf("psionic-ergo-tpu synthetic-parity %s (%zu/%zu exact match, tree=%d, b1=%.1fms, mc=%.1fms, cyc=%d, avg_acc=%.2f)\n",
+                   (match == n && r_b1.tokens.size() == r_mc.tokens.size()) ? "PASS" : "MISMATCH",
+                   match, n, eng.cfg.tree_nodes, r_b1.decode_ms, r_mc.decode_ms, r_mc.cycles, r_mc.avg_accept);
+            if (match < n) {
+                printf("  first_diff pos=%zu mc=%d b1=%d\n", match, r_mc.tokens[match], r_b1.tokens[match]);
+                rc = 1;
+            }
+        }
+    } else if (cfg.synthetic_smoke) {
+        if (cfg.node_id == 0) {
+            printf("psionic-ergo-tpu synthetic-smoke PASS (tp=%d, ep=%d, local=%zu, dspark=%s, mxfp4=%s, tree=%d)\n",
+                   eng.cfg.tp_ways, eng.cfg.ep_ways, eng.n_local, eng.has_dspark ? "on" : "off",
+                   eng.cfg.fp8_ep ? "fp8_ep" : "mxfp4", eng.cfg.fp8_ep ? eng.cfg.tree_nodes : 8);
+        }
+    } else if (cfg.do_bench && cfg.do_serve) {
+        if (cfg.num_nodes > 1 && cfg.node_id != 0) {
+            rc = run_worker_loop(eng);
+        } else {
+            rc = run_bench_suite(eng, false);
+            if (rc == 0) rc = run_http_server(eng);
+            else if (cfg.num_nodes > 1) {
+                CoordGenCmd exit_cmd;
+                memset(&exit_cmd, 0, sizeof(exit_cmd));
+                exit_cmd.cmd_type = COORD_CMD_EXIT;
+                std::vector<int32_t> empty;
+                (void)coord_broadcast_cmd(eng, exit_cmd, empty);
+            }
+        }
+    } else if (cfg.do_serve) {
+        rc = run_http_server(eng);
+    } else if (cfg.do_bench) {
+        if (cfg.num_nodes > 1 && cfg.node_id != 0) rc = run_worker_loop(eng);
+        else rc = run_bench_suite(eng, true);
+    } else if (!cfg.prompt.empty()) {
+        if (cfg.num_nodes > 1 && cfg.node_id != 0) {
+            rc = run_worker_loop(eng);
+        } else {
+            GenResult out;
+            rc = run_bench_one(eng, "prompt", cfg.prompt, cfg.max_new, eng.cfg.mode, false, out);
+            if (rc == 0 && eng.has_tokenizer) {
+                std::string text;
+                for (size_t i = 0; i < out.tokens.size(); i++) text += eng.tok.decode_piece(out.tokens[i]);
+                printf("%s\n", text.c_str());
+            }
+            if (cfg.num_nodes > 1) {
+                CoordGenCmd exit_cmd;
+                memset(&exit_cmd, 0, sizeof(exit_cmd));
+                exit_cmd.cmd_type = COORD_CMD_EXIT;
+                std::vector<int32_t> empty;
+                (void)coord_broadcast_cmd(eng, exit_cmd, empty);
+            }
+        }
+    } else {
+        fprintf(stderr, "specify one of --serve, --bench, --prompt <text>, or --synthetic-smoke\n");
+        rc = 2;
+    }
+
+    destroy_engine(eng);
+    return rc;
+}

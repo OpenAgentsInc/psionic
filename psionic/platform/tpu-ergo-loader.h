@@ -86,11 +86,91 @@ typedef struct {
 } PtErgoLoaderConfig;
 
 typedef struct {
+    int64_t local_kv_cap;               /* <= 0 defaults to cfg->local_window */
+    const PtMemoryLayout *param_layouts;/* optional [num_param_layouts] indexed by PT_ERGO_ARG_* */
+    size_t num_param_layouts;
+    const int *replica_for_local_dev;   /* optional [num_local_devs] logical replica IDs 0..global_replicas-1 */
+    size_t num_local_devs;              /* 0 => single-host (num_local_devs = global_replicas, identity) */
+    bool skip_kv_caches;                /* optional: skip initial KV alloc if caller resets later */
+    bool mxfp4_f4_direct;               /* true => upload m_up_p/m_dn_p as native PJRT_Buffer_Type_F4E2M1FN */
+    bool mxfp4_f8e5m2_ep;               /* true => lossless 2^6-biased f8E5M2 NN EP weights + col-sharded sh_dn */
+    int64_t ep_ways;                    /* global replicas for EP MoE (0 or tp_ways => pure TP; e.g. 64/128/256) */
+    bool bf16_kv;                       /* true => allocate/upload Ergo KV caches in BF16 instead of F32 */
+} PtErgoLoadOptions;
+
+typedef struct {
     PtErgoLoaderConfig cfg;
+    int64_t local_kv_cap;                       /* allocated local KV ring capacity (>= local_window) */
+    int64_t ep_ways;                            /* global EP replica count (defaults to cfg.tp_ways) */
+    bool bf16_kv;                               /* true => KV caches stored in BF16 */
+    bool mxfp4_f8e5m2_ep;                       /* true => MoE weights uploaded as NN f8E5M2 EP */
+    uint64_t f8e5m2_overflow_count;             /* count of MXFP4 values clamped at f8E5M2 max (expect 0) */
+    size_t num_local_devs;                      /* local addressable device count (<= ep_ways) */
     PtReplicatedBuffer slots[PT_ERGO_NUM_ARGS]; /* slots 2..46 populated on load */
+    PtMemoryLayout kv_layouts[4];               /* optional saved layouts for slots 4..7 */
     size_t bytes_per_device;                    /* total weight+rope+KV bytes uploaded/dev */
     double load_seconds;
 } PtErgoModel;
+
+/* Exact slot indices for Amazon-FMR/Ergo-dspark (matches ergo_dspark_multicycle args 49..62
+   for slots 0..13 and dspark_draft_b8 args 9..21 for slots 1..13). */
+enum {
+    PT_DSPARK_SLOT_FC = 0,           /* [5, h_loc, hidden] BF16 */
+    PT_DSPARK_SLOT_HIDDEN_NORM = 1,  /* [hidden] F32 */
+    PT_DSPARK_SLOT_NORM = 2,         /* [hidden] F32 */
+    PT_DSPARK_SLOT_MARKOV_W1 = 3,    /* [vl, markov_rank] BF16 */
+    PT_DSPARK_SLOT_MARKOV_W2 = 4,    /* [vl, markov_rank] BF16 */
+    PT_DSPARK_SLOT_IN_NORM = 5,      /* [ds_layers, hidden] F32 */
+    PT_DSPARK_SLOT_POST_NORM = 6,    /* [ds_layers, hidden] F32 */
+    PT_DSPARK_SLOT_Q_NORM = 7,       /* [ds_layers, head_dim] F32 */
+    PT_DSPARK_SLOT_K_NORM = 8,       /* [ds_layers, head_dim] F32 */
+    PT_DSPARK_SLOT_WQKV = 9,         /* [ds_layers, qkv_loc, hidden] BF16 */
+    PT_DSPARK_SLOT_WO = 10,          /* [ds_layers, hidden, q_loc] BF16 */
+    PT_DSPARK_SLOT_WGATE = 11,       /* [ds_layers, ds_loc, hidden] BF16 */
+    PT_DSPARK_SLOT_WUP = 12,         /* [ds_layers, ds_loc, hidden] BF16 */
+    PT_DSPARK_SLOT_WDOWN = 13,       /* [ds_layers, hidden, ds_loc] BF16 */
+    PT_DSPARK_SLOT_K_CACHE = 14,     /* [ds_layers, max_seq, kvh_loc, head_dim] F32 */
+    PT_DSPARK_SLOT_V_CACHE = 15,     /* [ds_layers, max_seq, kvh_loc, head_dim] F32 */
+    PT_DSPARK_NUM_SLOTS = 16
+};
+
+typedef struct {
+    int64_t ds_layers;       /* 5 */
+    int64_t hidden;          /* 8192 */
+    int64_t q_heads;         /* 64 */
+    int64_t kv_heads;        /* 8 */
+    int64_t head_dim;        /* 128 */
+    int64_t ds_inter;        /* 16384 */
+    int64_t markov_rank;     /* 256 */
+    int64_t vocab;           /* 262144 */
+    int64_t max_seq;         /* matches Ergo max_global_seq */
+    int64_t tp_ways;         /* 1..64 global TP degree */
+} PtDsparkLoaderConfig;
+
+typedef struct {
+    const PtMemoryLayout *slot_layouts; /* optional [num_slot_layouts] indexed by PT_DSPARK_SLOT_* */
+    size_t num_slot_layouts;
+    const int *replica_for_local_dev;   /* optional [num_local_devs] logical replica IDs 0..ep_ways-1 */
+    size_t num_local_devs;              /* 0 => single-host (num_local_devs = cfg->tp_ways, identity) */
+    int64_t ep_ways;                    /* global replica count when > cfg->tp_ways (uses rep % tp_ways) */
+    bool bf16_kv;                       /* true => DSpark KV caches in BF16 instead of F32 */
+    bool replicate_markov_w1;           /* true => upload full [vocab, R] BF16 markov_w1 replicated */
+} PtDsparkLoadOptions;
+
+typedef struct {
+    PtDsparkLoaderConfig cfg;
+    bool bf16_kv;
+    size_t num_local_devs;
+    PtReplicatedBuffer slots[PT_DSPARK_NUM_SLOTS];
+    PtMemoryLayout kv_layouts[2];       /* optional saved layouts for K/V caches */
+    size_t bytes_per_device;
+    double load_seconds;
+} PtDsparkModel;
+
+/* Bit-exact MXFP4 (E2M1 nibble + UE8M0 scale) -> 2^6-biased f8E5M2 conversion (shift=6,
+   unscale dot output by 2^-6 = 0.015625f). Returns encoded f8E5M2 byte; sets *overflow=1 on clamp. */
+uint8_t pt_ergo_mxfp4_to_f8e5m2_bias6(uint8_t nibble, uint8_t ue8m0_scale, int *overflow);
+float pt_ergo_f8e5m2_to_f32(uint8_t f8);
 
 /* Precompute F32 branch_gate & residual_gate from F32 residual.scale in float64. */
 void pt_ergo_precompute_residual_gate(const float *weight, size_t n,
@@ -100,17 +180,33 @@ void pt_ergo_precompute_residual_gate(const float *weight, size_t n,
 void pt_ergo_precompute_rope(int64_t max_seq, int64_t head_dim, double rope_theta,
                              float *out_cos, float *out_sin);
 
-/* Stream Amazon-FMR/Ergo safetensors shards from model_dir directly onto cfg->tp_ways
-   PJRT devices, precomputing RoPE tables & residual gate constants and allocating
-   zero-initialized local/global KV caches. Zero Python. */
+/* Stream Amazon-FMR/Ergo safetensors shards from model_dir directly onto TPU PJRT
+   devices, with optional compiled-layout zero-copy upload, custom local_kv_cap,
+   and multi-host replica subset sharding. Zero Python. */
+PtStatus pt_ergo_load_safetensors_ex(const char *model_dir, const PtErgoLoaderConfig *cfg,
+                                     const PtErgoLoadOptions *opts, PtErgoModel *out,
+                                     char *err_buf, size_t err_cap);
+
+/* Convenience M2 wrapper: single-host identity replicas, default layouts, local_kv_cap = local_window. */
 PtStatus pt_ergo_load_safetensors(const char *model_dir, const PtErgoLoaderConfig *cfg,
                                   PtErgoModel *out, char *err_buf, size_t err_cap);
 
-/* Zero-reset KV caches (slots 4..7) without reloading weights. */
+/* Zero-reset Ergo KV caches (slots 4..7) without reloading weights. */
 PtStatus pt_ergo_reset_kv_caches(PtErgoModel *model);
 
 /* Destroy all replicated device buffers owned by model. */
 PtStatus pt_ergo_model_destroy(PtErgoModel *model);
+
+/* Stream Amazon-FMR/Ergo-dspark model.safetensors from dspark_dir onto TPU devices. Zero Python. */
+PtStatus pt_dspark_load_safetensors(const char *dspark_dir, const PtDsparkLoaderConfig *cfg,
+                                    const PtDsparkLoadOptions *opts, PtDsparkModel *out,
+                                    char *err_buf, size_t err_cap);
+
+/* Zero-reset DSpark KV caches (slots 14..15) without reloading weights. */
+PtStatus pt_dspark_reset_kv_caches(PtDsparkModel *model);
+
+/* Destroy all replicated device buffers owned by DSpark model. */
+PtStatus pt_dspark_model_destroy(PtDsparkModel *model);
 
 #ifdef __cplusplus
 }

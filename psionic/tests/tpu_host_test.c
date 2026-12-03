@@ -394,6 +394,132 @@ int main(int argc, char **argv) {
         free(big_mlir);
     }
 
+    /* 7. Zero-copy compiled-layout query + upload + async pipelined execution! */
+    {
+        PtMemoryLayout parsed = {0};
+        CHECK(pt_parse_xla_layout_string("{2,3,1,0:T(8,128)(4,1)}", 23, &parsed) == PT_OK);
+        CHECK(parsed.valid && parsed.minor_to_major_size == 4);
+        CHECK(parsed.minor_to_major[0] == 2 && parsed.minor_to_major[1] == 3 &&
+              parsed.minor_to_major[2] == 1 && parsed.minor_to_major[3] == 0);
+        CHECK(parsed.num_tiles == 2);
+        CHECK(parsed.tile_dim_sizes[0] == 2 && parsed.tile_dims[0] == 8 && parsed.tile_dims[1] == 128);
+        CHECK(parsed.tile_dim_sizes[1] == 2 && parsed.tile_dims[2] == 4 && parsed.tile_dims[3] == 1);
+        CHECK(strcmp(parsed.serialized, "{2,3,1,0:T(8,128)(4,1)}") == 0);
+
+        PtMemoryLayout bad_l = {0};
+        CHECK(pt_parse_xla_layout_string("not-a-layout", 12, &bad_l) == PT_ARGUMENT);
+        CHECK(pt_parse_xla_layout_string("{2,9,1,0}", 9, &bad_l) == PT_ARGUMENT);
+
+        CHECK(pt_has_layouts_extension());
+
+        /* Unpinned 4D u8 parameter causes internal layout-copy temp scratch spike;
+           mhlo.layout_mode = "auto" exposes XLA's preferred {2,3,1,0:T(8,128)(4,1)} layout
+           directly on @main with zero copy scratch! */
+        static const char unpinned_mlir[] =
+            "module @m_unpinned attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 8 : i32} {\n"
+            "  func.func @main(%w: tensor<2x4x8x16xu8>, %x: tensor<4xf32>) -> tensor<4xf32> {\n"
+            "    return %x : tensor<4xf32>\n"
+            "  }\n"
+            "}\n";
+        static const char auto_mlir[] =
+            "module @m_auto attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 8 : i32} {\n"
+            "  func.func @main(%w: tensor<2x4x8x16xu8> {mhlo.layout_mode = \"auto\"}, %x: tensor<4xf32>) -> tensor<4xf32> {\n"
+            "    return %x : tensor<4xf32>\n"
+            "  }\n"
+            "}\n";
+        PtExecutable ex_unpinned = NULL, ex_auto = NULL;
+        CHECK(pt_compile_mlir_pmap(unpinned_mlir, strlen(unpinned_mlir), 8, &ex_unpinned, NULL) == PT_OK);
+        CHECK(pt_compile_mlir_pmap(auto_mlir, strlen(auto_mlir), 8, &ex_auto, NULL) == PT_OK);
+
+        PtCompiledMemoryStats ms_unpinned = {0}, ms_auto = {0};
+        CHECK(pt_executable_get_compiled_memory_stats(ex_unpinned, &ms_unpinned) == PT_OK);
+        CHECK(pt_executable_get_compiled_memory_stats(ex_auto, &ms_auto) == PT_OK);
+        CHECK(ms_unpinned.temp_bytes > ms_auto.temp_bytes * 1000);
+
+        char *opt_hlo = NULL;
+        size_t opt_len = 0;
+        CHECK(pt_executable_get_optimized_hlo(ex_auto, &opt_hlo, &opt_len) == PT_OK);
+        CHECK(opt_hlo != NULL && opt_len > 20 && strstr(opt_hlo, "@m_auto") != NULL);
+        free(opt_hlo);
+
+        int rep_map[8] = {0};
+        size_t rep_cnt = 0;
+        CHECK(pt_executable_replica_map(ex_auto, rep_map, 8, &rep_cnt) == PT_OK && rep_cnt == 8);
+        for (int d = 0; d < 8; d++) CHECK(rep_map[d] == d);
+
+        PtMemoryLayout param_layouts[4];
+        size_t param_cnt = 0;
+        CHECK(pt_executable_get_parameter_layouts(ex_auto, param_layouts, 4, &param_cnt) == PT_OK);
+        CHECK(param_cnt == 2 && param_layouts[0].valid);
+        CHECK(strcmp(param_layouts[0].serialized, "{2,3,1,0:T(8,128)(4,1)}") == 0);
+
+        /* Upload 4D u8 MXFP4 tensor directly in XLA's compiled layout across 8 devices:
+           verify exact HBM usage == 2*4*8*16 = 1024 B/dev (0 bytes of layout-copy overhead)
+           and exact round-trip download! */
+        uint8_t shards_u8[8][1024];
+        const void *shard_ptrs[8];
+        for (int d = 0; d < 8; d++) {
+            for (int i = 0; i < 1024; i++) shards_u8[d][i] = (uint8_t)((d * 37 + i * 13) & 0xff);
+            shard_ptrs[d] = shards_u8[d];
+        }
+        int64_t dims4d[4] = {2, 4, 8, 16};
+        PtReplicatedBuffer rb_w = {0};
+        CHECK(pt_upload_sharded_with_layout(8, shard_ptrs, PJRT_Buffer_Type_U8, dims4d, 4, &param_layouts[0], &rb_w) == PT_OK);
+
+        for (int d = 0; d < 8; d++) {
+            int64_t dev_used = -1;
+            CHECK(pt_device_memory_stats(d, &dev_used, NULL) == PT_OK && dev_used == 1024);
+            PtMemoryLayout bl = {0};
+            CHECK(pt_buffer_get_memory_layout(rb_w.dev[d], &bl) == PT_OK && bl.valid);
+            CHECK(strcmp(bl.serialized, "{2,3,1,0:T(8,128)(4,1)}") == 0);
+            uint8_t roundtrip[1024] = {0};
+            CHECK(pt_download_buffer(rb_w.dev[d], roundtrip, sizeof roundtrip) == PT_OK);
+            CHECK(memcmp(roundtrip, shards_u8[d], sizeof roundtrip) == 0);
+        }
+        CHECK(pt_replicated_destroy(&rb_w) == PT_OK);
+        CHECK(pt_executable_destroy(ex_unpinned) == PT_OK);
+        CHECK(pt_executable_destroy(ex_auto) == PT_OK);
+
+        /* Non-blocking pipelined pt_execute_replicated_async chaining 3 donated steps! */
+        static const char pipe_mlir[] =
+            "module @psionic_pipe_test attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 4 : i32} {\n"
+            "  func.func @main(%acc: tensor<4xf32> {tf.aliasing_output = 0 : i32}, %inc: tensor<4xf32>) -> tensor<4xf32> {\n"
+            "    %0 = stablehlo.add %acc, %inc : tensor<4xf32>\n"
+            "    return %0 : tensor<4xf32>\n"
+            "  }\n"
+            "}\n";
+        PtExecutable pexec = NULL;
+        CHECK(pt_compile_mlir_pmap(pipe_mlir, strlen(pipe_mlir), 4, &pexec, NULL) == PT_OK);
+        float p_init[4] = {10.0f, 20.0f, 30.0f, 40.0f};
+        float p_inc[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+        PtReplicatedBuffer p_acc = {0}, p_step = {0}, p_out = {0};
+        CHECK(pt_upload_replicated(4, p_init, PJRT_Buffer_Type_F32, dims4, 1, &p_acc) == PT_OK);
+        CHECK(pt_upload_replicated(4, p_inc, PJRT_Buffer_Type_F32, dims4, 1, &p_step) == PT_OK);
+        CHECK(pt_replicated_alloc(4, &p_out) == PT_OK);
+        PtReplicatedBuffer *p_args[2] = {&p_acc, &p_step};
+        PtReplicatedBuffer *p_outs[1] = {&p_out};
+        PtDonationPair p_don[1] = {{0, 0}};
+
+        /* Enqueue 2 steps fire-and-forget (events == NULL), then 3rd step with events! */
+        CHECK(pt_execute_replicated_async(pexec, 4, 2, p_args, 1, p_outs, p_don, 1, NULL, 0, 100, NULL) == PT_OK);
+        CHECK(pt_execute_replicated_async(pexec, 4, 2, p_args, 1, p_outs, p_don, 1, NULL, 0, 101, NULL) == PT_OK);
+        PtEvent p_ev[4] = {0};
+        CHECK(pt_execute_replicated_async(pexec, 4, 2, p_args, 1, p_outs, p_don, 1, NULL, 0, 102, p_ev) == PT_OK);
+        for (int d = 0; d < 4; d++) {
+            bool rdy = true;
+            CHECK(pt_event_is_ready(p_ev[d], &rdy) == PT_OK && !rdy);
+            CHECK(pt_event_await(p_ev[d]) == PT_OK);
+            CHECK(pt_event_destroy(p_ev[d]) == PT_OK);
+            float p_got[4] = {0};
+            CHECK(pt_download_buffer(p_acc.dev[d], p_got, sizeof p_got) == PT_OK);
+            for (int i = 0; i < 4; i++) CHECK(fabsf(p_got[i] - (p_init[i] + 3.0f * p_inc[i])) < 1e-5f);
+        }
+        CHECK(pt_replicated_destroy(&p_acc) == PT_OK);
+        CHECK(pt_replicated_destroy(&p_step) == PT_OK);
+        CHECK(pt_replicated_destroy(&p_out) == PT_OK);
+        CHECK(pt_executable_destroy(pexec) == PT_OK);
+    }
+
     /* Compile refusal error propagation. */
     PtExecutable bad_exec = NULL;
     CHECK(pt_compile_mlir("not valid mlir", 14, NULL, 0, &bad_exec, NULL) == PT_COMPILE);
@@ -404,6 +530,45 @@ int main(int argc, char **argv) {
     CHECK(pt_addressable_device_count() == 0);
     CHECK(pt_compile_mlir((const char *)smoke_mlir, (size_t)sr.written, NULL, 0, &bad_exec, NULL) == PT_ABSENT);
 
-    printf("tpu-host PJRT C ABI test PASS: vendored pjrt_c_api.h, CompileOptionsProto, MemoryStats/UNIMPLEMENTED, async/sync execute, Coax admission(TP=8) + pmap StableHLO verified\n");
+    /* 8. Verify fallback PJRT_Buffer_GetMemoryLayout when Layouts extension is absent,
+          and verify distributed TCP PJRT_KeyValueStore coordinator! */
+    {
+        CHECK(setenv("OA_MOCK_PJRT_BAD_ABI", "no_layouts_ext", 1) == 0);
+        PtDistributedConfig dist = {
+            .node_id = 0,
+            .num_nodes = 2,
+            .coord_host = "127.0.0.1",
+            .coord_port = 18477
+        };
+        PtDeviceInfo dinfo;
+        CHECK(pt_open_distributed(&dist, &dinfo) == PT_OK);
+        CHECK(!pt_has_layouts_extension());
+        CHECK(dinfo.process_index == 0);
+
+        /* Exercise pt_coord_put + pt_coord_get over loopback TCP KV coordinator! */
+        const char *kv_msg = "ergo-m3-sync-barrier-ok";
+        CHECK(pt_coord_put("barrier_step_1", kv_msg, strlen(kv_msg)) == PT_OK);
+        void *kv_out = NULL;
+        size_t kv_len = 0;
+        CHECK(pt_coord_get("barrier_step_1", 1000, &kv_out, &kv_len) == PT_OK);
+        CHECK(kv_out != NULL && kv_len == strlen(kv_msg) && memcmp(kv_out, kv_msg, kv_len) == 0);
+        free(kv_out);
+
+        /* Verify custom layout upload + PJRT_Buffer_GetMemoryLayout fallback without extension. */
+        PtMemoryLayout custom_l = {0};
+        CHECK(pt_parse_xla_layout_string("{2,3,1,0:T(8,128)(4,1)}", 23, &custom_l) == PT_OK);
+        uint8_t tiny4d[64] = {0};
+        int64_t tdims[4] = {2, 2, 4, 4};
+        PtBuffer cb = NULL;
+        CHECK(pt_upload_buffer_with_layout(0, tiny4d, PJRT_Buffer_Type_U8, tdims, 4, &custom_l, &cb) == PT_OK);
+        PtMemoryLayout got_l = {0};
+        CHECK(pt_buffer_get_memory_layout(cb, &got_l) == PT_OK && got_l.valid);
+        CHECK(strcmp(got_l.serialized, "{2,3,1,0:T(8,128)(4,1)}") == 0);
+        CHECK(pt_buffer_destroy(cb) == PT_OK);
+        CHECK(pt_close() == PT_OK);
+        unsetenv("OA_MOCK_PJRT_BAD_ABI");
+    }
+
+    printf("tpu-host PJRT C ABI test PASS: vendored pjrt_c_api.h + layouts extension, zero-copy layout upload, async pipelined execute, TCP KV coordinator, Coax admission(TP=8) + pmap StableHLO verified\n");
     return 0;
 }

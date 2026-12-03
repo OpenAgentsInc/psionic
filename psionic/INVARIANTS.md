@@ -2141,6 +2141,34 @@ zero-div/mod index plans (`meta[57..59]`, `meta[60..62]`, and `meta[43..45]`
 for operand C) and `tik_read_fast` with bit-exact value and non-finite flag
 parity.
 
+## Psionic Cloud TPU Milestone 3 invariants (#14246)
+
+- **Zero-Python runtime & vendored PJRT ABI**: `psionic/platform/tpu-host.{h,c}`,
+  `psionic/platform/tpu-ergo-loader.{h,c}`, and `psionic/platform/ergo-tpu-serve.cc`
+  speak directly to `libtpu.so` via vendored OpenXLA `pjrt_c_api.h` and
+  `pjrt_c_api_layouts_extension.h` with zero Python runtime dependency.
+- **Snake-torus physical device slot remapping**: On 2D/3D snake-ordered TPU
+  topologies (`v6e-128` `8×16`, `v6e-256` `16×16`), `PJRT_LoadedExecutable_AddressableDevices`
+  can reorder local devices relative to `PJRT_Client_AddressableDevices`. Both
+  `pt_executable_replica_map` and `pt_execute_replicated_async` (inputs,
+  outputs, and donated-buffer swaps) map each executable slot `k` to its exact
+  matching `PJRT_Device*` client index via `pt_exec_slot_to_client_map`.
+- **Zero-copy compiled-layout pinning**: `ergo-tpu-serve.cc` queries the
+  primary executable's compiled MoE parameter layouts via
+  `pt_executable_get_parameter_layouts`, uploads weights directly in that
+  device layout, and pins all companion executables (`decode_b1`, `prefill_b64`,
+  `prefill_b8`) to the identical layout string so zero extra HBM layout copies
+  occur.
+- **Lossless `2^6`-biased `f8E5M2` FP8-EP & exact F32 collective parity**:
+  `psionic/lib/tpu/ergo-ep.coax` keeps MoE experts in lossless `2^6`-biased
+  `f8E5M2` (`f8_ovf == 0` verified across all 63 MoE layers of `Amazon-FMR/Ergo`
+  1.1T) with exact local F32 per-expert RMSNorm over full `H=8192`, unrolled
+  63-layer static target verification + static MoE slicing, unrolled 5-layer
+  static DSpark drafting, 2-leaf batched Block-2 `64:2` tree construction, and
+  F32 collectives (`--bf16-ar` opt-in only) achieving 150/150 exact greedy
+  parity vs `B=1` on live `v5p-256` (`335.23 tok/s`) and `337.19 tok/s` /
+  `26.08 ms` live HTTP SSE TTFT on Trillium `v6e-128`.
+
 ## Quantized Olmicro Split-K FlashDecoding & FP32 GDN Recurrent State (#14272)
 
 `psionic/lib/device/olmicro-fast-kernels.coax` (`#authority`) implements

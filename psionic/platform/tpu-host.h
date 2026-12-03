@@ -19,6 +19,7 @@
 #include <stdint.h>
 
 #include "third_party/pjrt_c_api.h"
+#include "third_party/pjrt_c_api_layouts_extension.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -86,27 +87,77 @@ typedef struct {
     size_t num_device_ids;         /* 0 => XLA default device assignment */
 } PtCompileOptions;
 
+/* Optional multi-host PJRT coordination config (for 2-host v5p-16 TP=8 slices).
+   When num_nodes <= 1, pt_open_distributed behaves identically to pt_open. */
+typedef struct {
+    int node_id;                   /* 0..num_nodes-1 */
+    int num_nodes;                 /* <= 1 => single-host */
+    const char *coord_host;        /* IPv4 address of node 0 */
+    int coord_port;                /* TCP port on node 0 (e.g. 8476) */
+} PtDistributedConfig;
+
+#define PT_MAX_LAYOUT_DIMS 8
+#define PT_MAX_LAYOUT_TILES 8
+#define PT_MAX_TILE_DIMS 16
+
+/* Parsed XLA/PJRT device memory layout (minor-to-major order + optional tiling). */
+typedef struct {
+    bool valid;
+    size_t minor_to_major_size;
+    int64_t minor_to_major[PT_MAX_LAYOUT_DIMS];
+    size_t num_tiles;
+    size_t tile_dim_sizes[PT_MAX_LAYOUT_TILES];
+    int64_t tile_dims[PT_MAX_TILE_DIMS];
+    char serialized[128];          /* XLA layout string, e.g. "{2,3,1,0:T(8,128)(4,1)}" */
+} PtMemoryLayout;
+
+typedef struct {
+    int64_t generated_code_bytes;
+    int64_t argument_bytes;
+    int64_t output_bytes;
+    int64_t alias_bytes;
+    int64_t temp_bytes;
+    int64_t peak_memory_bytes;
+} PtCompiledMemoryStats;
+
 /* Open libtpu.so, negotiate PJRT ABI, create PJRT_Client, enumerate addressable
    devices, and probe live allocatable HBM via PJRT_Device_MemoryStats.
    Returns PT_ABSENT cleanly when libtpu.so or devices are missing. */
 PtStatus pt_open(PtDeviceInfo *info);
+PtStatus pt_open_distributed(const PtDistributedConfig *dist, PtDeviceInfo *info);
 PtStatus pt_close(void);
 const char *pt_log(void);
 int pt_addressable_device_count(void);
+int pt_global_device_count(void);
 PtStatus pt_device_id(int device_index, int *out_id);
 PtStatus pt_device_memory_stats_full(int device_index, PtMemoryStats *out_stats);
 PtStatus pt_device_memory_stats(int device_index, int64_t *bytes_in_use, int64_t *bytes_limit);
+bool pt_has_layouts_extension(void);
+
+/* Multi-host TCP key-value coordinator helpers (active when opened with num_nodes > 1). */
+PtStatus pt_coord_put(const char *key, const void *val, size_t val_len);
+PtStatus pt_coord_get(const char *key, int timeout_ms, void **out_val, size_t *out_len);
+
+/* Parse XLA textual layout strings such as "{2,3,1,0:T(8,128)(4,1)}" into PtMemoryLayout. */
+PtStatus pt_parse_xla_layout_string(const char *str, size_t len, PtMemoryLayout *out);
 
 /* Serialize an xla::CompileOptionsProto (ExecutableBuildOptionsProto + optional
    DeviceAssignmentProto) for PJRT_Client_Compile. */
 PtStatus pt_serialize_compile_options(const PtCompileOptions *opts,
                                       uint8_t *out, size_t cap, size_t *out_len);
 
-/* Host <-> TPU HBM transfers (synchronous wait on host-buffer release / D2H event). */
+/* Host <-> TPU HBM transfers (synchronous wait on host-buffer release / D2H event).
+   When device_layout != NULL && device_layout->valid, uploads directly into XLA's
+   expected tiled/permuted device layout with zero HBM layout-copy overhead. */
 PtStatus pt_upload_buffer(int device_index, const void *host_data, PJRT_Buffer_Type dtype,
                           const int64_t *dims, size_t num_dims, PtBuffer *out_buffer);
+PtStatus pt_upload_buffer_with_layout(int device_index, const void *host_data,
+                                      PJRT_Buffer_Type dtype, const int64_t *dims,
+                                      size_t num_dims, const PtMemoryLayout *device_layout,
+                                      PtBuffer *out_buffer);
 PtStatus pt_download_buffer(PtBuffer buffer, void *host_dst, size_t host_bytes);
 PtStatus pt_buffer_size_bytes(PtBuffer buffer, size_t *out_bytes);
+PtStatus pt_buffer_get_memory_layout(PtBuffer buffer, PtMemoryLayout *out_layout);
 PtStatus pt_buffer_is_deleted(PtBuffer buffer, bool *out_deleted);
 PtStatus pt_buffer_destroy(PtBuffer buffer);
 
@@ -126,15 +177,21 @@ PtStatus pt_replicated_destroy(PtReplicatedBuffer *buf);
 PtStatus pt_upload_replicated(size_t num_devices, const void *host_data,
                               PJRT_Buffer_Type dtype, const int64_t *dims,
                               size_t num_dims, PtReplicatedBuffer *out);
+PtStatus pt_upload_replicated_with_layout(size_t num_devices, const void *host_data,
+                                          PJRT_Buffer_Type dtype, const int64_t *dims,
+                                          size_t num_dims, const PtMemoryLayout *device_layout,
+                                          PtReplicatedBuffer *out);
 PtStatus pt_upload_sharded(size_t num_devices, const void *const *host_shards,
                            PJRT_Buffer_Type dtype, const int64_t *dims,
                            size_t num_dims, PtReplicatedBuffer *out);
+PtStatus pt_upload_sharded_with_layout(size_t num_devices, const void *const *host_shards,
+                                       PJRT_Buffer_Type dtype, const int64_t *dims,
+                                       size_t num_dims, const PtMemoryLayout *device_layout,
+                                       PtReplicatedBuffer *out);
 
 /* Compile textual/bytecode StableHLO MLIR (format = "mlir"), serialize for disk
-   cache, and deserialize+load without recompiling.
-   If compile_options == NULL and compile_options_len == 0, pt_compile_mlir
-   serializes a default pmap CompileOptionsProto (num_replicas=1, num_partitions=1,
-   use_spmd_partitioning=false, device_ordinal=-1). */
+   cache, deserialize+load without recompiling, and inspect compiled parameter
+   layouts, memory stats, optimized HLO, and logical replica assignments. */
 PtStatus pt_compile_mlir(const char *mlir_code, size_t mlir_len,
                          const uint8_t *compile_options, size_t compile_options_len,
                          PtExecutable *out_exec, double *seconds);
@@ -143,6 +200,13 @@ PtStatus pt_compile_mlir_pmap(const char *mlir_code, size_t mlir_len,
 PtStatus pt_executable_serialize(PtExecutable exec, uint8_t **out_bytes, size_t *out_len);
 PtStatus pt_executable_deserialize_and_load(const uint8_t *bytes, size_t len,
                                             PtExecutable *out_exec, double *seconds);
+PtStatus pt_executable_get_parameter_layouts(PtExecutable exec, PtMemoryLayout *out_layouts,
+                                             size_t cap, size_t *out_count);
+PtStatus pt_executable_get_compiled_memory_stats(PtExecutable exec,
+                                                 PtCompiledMemoryStats *out_stats);
+PtStatus pt_executable_get_optimized_hlo(PtExecutable exec, char **out_hlo, size_t *out_len);
+PtStatus pt_executable_replica_map(PtExecutable exec, int *out_replica_for_local_dev,
+                                   size_t cap, size_t *out_count);
 PtStatus pt_executable_destroy(PtExecutable exec);
 
 /* Non-blocking execution across num_devices addressable devices.
@@ -165,15 +229,18 @@ PtStatus pt_execute(PtExecutable exec, size_t num_devices, size_t num_args,
                     const int64_t *non_donatable_indices, size_t num_non_donatable,
                     int launch_id, double *seconds);
 
-/* Multi-device pmap execution over PtReplicatedBuffer arrays with explicit buffer
-   donation swap:
-   - args[0..num_args-1]: replicated input buffers (each having >= num_devices handles)
-   - outputs[0..num_outputs-1]: caller-owned replicated output buffers (populated on success)
-   - donations[0..num_donations-1]: for each (arg_index, out_index) pair, destroys the
-     consumed input PtBuffer handle after execution and moves outputs[out_index]->dev[d]
-     into args[arg_index]->dev[d] (clearing outputs[out_index]->dev[d] = NULL so ownership
-     remains unique with zero double-free).
-   - non_donatable_indices[0..num_non_donatable-1]: optional runtime donation suppression. */
+/* Non-blocking multi-device pmap execution over PtReplicatedBuffer arrays with
+   in-place donated KV handle swap. Allows chaining dspark_draft_b8 -> verify_step_b8
+   directly on TPU device queues without any host stall between launches. */
+PtStatus pt_execute_replicated_async(PtExecutable exec, size_t num_devices,
+                                     size_t num_args, PtReplicatedBuffer **args,
+                                     size_t num_outputs, PtReplicatedBuffer **outputs,
+                                     const PtDonationPair *donations, size_t num_donations,
+                                     const int64_t *non_donatable_indices,
+                                     size_t num_non_donatable,
+                                     int launch_id, PtEvent *out_events);
+
+/* Synchronous multi-device pmap execution wrapper around pt_execute_replicated_async. */
 PtStatus pt_execute_replicated(PtExecutable exec, size_t num_devices,
                                size_t num_args, PtReplicatedBuffer **args,
                                size_t num_outputs, PtReplicatedBuffer **outputs,

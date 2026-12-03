@@ -330,6 +330,25 @@ tpu_w_replica_groups :: (out:[]u8,w:[]TpuMlirWriter,tp_ways:int) #effects(all) {
     tpu_w_str(out,w,"xi64>");
 }
 
+tpu_w_replica_groups_tiled :: (out:[]u8,w:[]TpuMlirWriter,total_reps:int,grp_sz:int) #effects(all) {
+    ngrp:=total_reps/grp_sz;
+    tpu_w_str(out,w,"replica_groups = dense<[");
+    for g:0..<ngrp {
+        if g>0 {tpu_w_str(out,w,", ");}
+        tpu_w_str(out,w,"[");
+        for i:0..<grp_sz {
+            if i>0 {tpu_w_str(out,w,", ");}
+            tpu_w_int(out,w,g*grp_sz+i);
+        }
+        tpu_w_str(out,w,"]");
+    }
+    tpu_w_str(out,w,"]> : tensor<");
+    tpu_w_int(out,w,ngrp);
+    tpu_w_str(out,w,"x");
+    tpu_w_int(out,w,grp_sz);
+    tpu_w_str(out,w,"xi64>");
+}
+
 tpu_w_module_open :: (out:[]u8,w:[]TpuMlirWriter,name:string,num_replicas:int) #effects(all) {
     tpu_w_str(out,w,"module @");
     tpu_w_str(out,w,name);
@@ -357,6 +376,48 @@ tpu_shlo_bf16_dot_general :: (out:[]u8,w:[]TpuMlirWriter,lhs:string,rhs:string,m
     tpu_w_tensor2(out,w,m,n,"f32");
     tpu_w_str(out,w,"\n");
     return id;
+}
+
+// Emit NN BF16 matmul: lhs [m, k] bf16 x rhs [k, n] bf16 -> [m, n] f32 (contracting [1] x [0]).
+tpu_shlo_bf16_dot_nn :: (out:[]u8,w:[]TpuMlirWriter,lhs:string,rhs:string,m:int,k:int,n:int)->int #effects(all) {
+    id:=tpu_fresh(w);
+    tpu_w_str(out,w,"    ");
+    tpu_w_ssa(out,w,id);
+    tpu_w_str(out,w," = stablehlo.dot_general ");
+    tpu_w_str(out,w,lhs);
+    tpu_w_str(out,w,", ");
+    tpu_w_str(out,w,rhs);
+    tpu_w_str(out,w,", contracting_dims = [1] x [0], precision = [DEFAULT, DEFAULT] : (");
+    tpu_w_tensor2(out,w,m,k,"bf16");
+    tpu_w_str(out,w,", ");
+    tpu_w_tensor2(out,w,k,n,"bf16");
+    tpu_w_str(out,w,") -> ");
+    tpu_w_tensor2(out,w,m,n,"f32");
+    tpu_w_str(out,w,"\n");
+    return id;
+}
+
+// Emit NN lossless 2^6-biased f8E5M2 matmul: lhs [m, k] bf16 x rhs [k, n] f8E5M2 -> [m, n] f32 * 2^-6.
+tpu_shlo_fp8_dot_nn_unbias6 :: (out:[]u8,w:[]TpuMlirWriter,lhs:string,rhs_f8:string,m:int,k:int,n:int)->int #effects(all) {
+    wb:=tpu_fresh(w);
+    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,wb);tpu_w_str(out,w," = stablehlo.convert ");
+    tpu_w_str(out,w,rhs_f8);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,k,n,"f8E5M2");
+    tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,k,n,"bf16");tpu_w_str(out,w,"\n");
+    dot:=tpu_fresh(w);
+    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,dot);tpu_w_str(out,w," = stablehlo.dot_general ");
+    tpu_w_str(out,w,lhs);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,wb);
+    tpu_w_str(out,w,", contracting_dims = [1] x [0], precision = [DEFAULT, DEFAULT] : (");
+    tpu_w_tensor2(out,w,m,k,"bf16");tpu_w_str(out,w,", ");tpu_w_tensor2(out,w,k,n,"bf16");
+    tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,m,n,"f32");tpu_w_str(out,w,"\n");
+    sc:=tpu_fresh(w);
+    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,sc);
+    tpu_w_str(out,w," = stablehlo.constant dense<1.5625e-02> : ");
+    tpu_w_tensor2(out,w,m,n,"f32");tpu_w_str(out,w,"\n");
+    res:=tpu_fresh(w);
+    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,res);tpu_w_str(out,w," = stablehlo.multiply ");
+    tpu_w_ssa(out,w,dot);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,sc);tpu_w_str(out,w," : ");
+    tpu_w_tensor2(out,w,m,n,"f32");tpu_w_str(out,w,"\n");
+    return res;
 }
 
 // Convert f32 [m, k] -> bf16 [m, k] before MXU dot_general.
@@ -629,6 +690,43 @@ tpu_shlo_all_reduce :: (out:[]u8,w:[]TpuMlirWriter,src:string,b:int,n:int,tp_way
     return id;
 }
 
+// Grouped-replica sum all_reduce on [b, n] f32 (in f32 or bf16 wire format) over total_reps/grp_sz sub-cubes.
+tpu_shlo_all_reduce_grp :: (out:[]u8,w:[]TpuMlirWriter,src:string,b:int,n:int,total_reps:int,grp_sz:int,bf16_wire:bool)->int #effects(all) {
+    if bf16_wire {
+        sb:=tpu_fresh(w);
+        tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,sb);tpu_w_str(out,w," = stablehlo.convert ");
+        tpu_w_str(out,w,src);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,b,n,"f32");
+        tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,n,"bf16");tpu_w_str(out,w,"\n");
+        ar:=tpu_fresh(w);
+        tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,ar);tpu_w_str(out,w," = \"stablehlo.all_reduce\"(");
+        tpu_w_ssa(out,w,sb);tpu_w_str(out,w,") ({\n");
+        tpu_w_str(out,w,"    ^bb0(%lhs: tensor<bf16>, %rhs: tensor<bf16>):\n");
+        tpu_w_str(out,w,"      %sum = stablehlo.add %lhs, %rhs : tensor<bf16>\n");
+        tpu_w_str(out,w,"      stablehlo.return %sum : tensor<bf16>\n");
+        tpu_w_str(out,w,"    }) {");
+        tpu_w_replica_groups_tiled(out,w,total_reps,grp_sz);
+        tpu_w_str(out,w,"} : (");tpu_w_tensor2(out,w,b,n,"bf16");tpu_w_str(out,w,") -> ");
+        tpu_w_tensor2(out,w,b,n,"bf16");tpu_w_str(out,w,"\n");
+        rf:=tpu_fresh(w);
+        tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,rf);tpu_w_str(out,w," = stablehlo.convert ");
+        tpu_w_ssa(out,w,ar);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,b,n,"bf16");
+        tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b,n,"f32");tpu_w_str(out,w,"\n");
+        return rf;
+    }
+    id:=tpu_fresh(w);
+    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,id);tpu_w_str(out,w," = \"stablehlo.all_reduce\"(");
+    tpu_w_str(out,w,src);
+    tpu_w_str(out,w,") ({\n");
+    tpu_w_str(out,w,"    ^bb0(%lhs: tensor<f32>, %rhs: tensor<f32>):\n");
+    tpu_w_str(out,w,"      %sum = stablehlo.add %lhs, %rhs : tensor<f32>\n");
+    tpu_w_str(out,w,"      stablehlo.return %sum : tensor<f32>\n");
+    tpu_w_str(out,w,"    }) {");
+    tpu_w_replica_groups_tiled(out,w,total_reps,grp_sz);
+    tpu_w_str(out,w,"} : (");tpu_w_tensor2(out,w,b,n,"f32");tpu_w_str(out,w,") -> ");
+    tpu_w_tensor2(out,w,b,n,"f32");tpu_w_str(out,w,"\n");
+    return id;
+}
+
 // Emit pmap-style cross-replica ICI all_gather along dim 1 from [b, local_n] -> [b, local_n * tp_ways] f32.
 tpu_shlo_all_gather :: (out:[]u8,w:[]TpuMlirWriter,src:string,b:int,local_n:int,tp_ways:int)->int #effects(all) {
     id:=tpu_fresh(w);
@@ -639,6 +737,18 @@ tpu_shlo_all_gather :: (out:[]u8,w:[]TpuMlirWriter,src:string,b:int,local_n:int,
     tpu_w_str(out,w,"} : (");
     tpu_w_tensor2(out,w,b,local_n,"f32");tpu_w_str(out,w,") -> ");
     tpu_w_tensor2(out,w,b,local_n*tp_ways,"f32");tpu_w_str(out,w,"\n");
+    return id;
+}
+
+tpu_shlo_all_gather_grp :: (out:[]u8,w:[]TpuMlirWriter,src:string,b:int,local_n:int,total_reps:int,grp_sz:int)->int #effects(all) {
+    id:=tpu_fresh(w);
+    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,id);tpu_w_str(out,w," = \"stablehlo.all_gather\"(");
+    tpu_w_str(out,w,src);
+    tpu_w_str(out,w,") {all_gather_dim = 1 : i64, ");
+    tpu_w_replica_groups_tiled(out,w,total_reps,grp_sz);
+    tpu_w_str(out,w,"} : (");
+    tpu_w_tensor2(out,w,b,local_n,"f32");tpu_w_str(out,w,") -> ");
+    tpu_w_tensor2(out,w,b,local_n*grp_sz,"f32");tpu_w_str(out,w,"\n");
     return id;
 }
 

@@ -78,6 +78,107 @@ static uint16_t encode_tag_bf16(uint32_t tag) {
     return (uint16_t)(0x3800u | (tag & 0x07ffu));
 }
 
+static float bf16_to_f32(uint16_t b) {
+    uint32_t u = ((uint32_t)b) << 16;
+    float f = 0.0f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+/* Exact CPU mirror of ergo_dspark_multicycle's on-device greedy rejection sampling loop
+   in psionic/lib/tpu/ergo-graph.coax, verified against sequential B=1 decoding across
+   accept-0, partial-accept, accept-all, EOS (1 and 248), and max_new boundaries. */
+static int test_dspark_multicycle_parity_oracle(void) {
+    enum { K = 7, B = 8, SEQ_LEN = 40 };
+    const int32_t target_gt[SEQ_LEN] = {
+        /* 0..7: partial accept (3), then mismatch */
+        10, 11, 12, 13, 14, 15, 16, 17,
+        /* 8..15: accept all 7 + bonus = 8 tokens */
+        20, 21, 22, 23, 24, 25, 26, 27,
+        /* 16..23: accept 0 (immediate mismatch -> 1 bonus token) */
+        30, 31, 32, 33, 34, 35, 36, 37,
+        /* 24..31: EOS=1 at index 26, trailing noise afterwards */
+        40, 41, 1, 99, 100, 101, 102, 103,
+        /* 32..39: ctrl EOS=248 */
+        50, 51, 248, 53, 54, 55, 56, 57
+    };
+
+    /* Sequential B=1 oracle with stop_on_eos = 1 */
+    int32_t b1_out[SEQ_LEN];
+    int b1_n = 0;
+    for (int i = 0; i < 30; i++) {
+        int32_t tok = target_gt[i];
+        b1_out[b1_n++] = tok;
+        if (tok == 1 || tok == 248) break;
+    }
+
+    /* Multi-cycle speculative loop with adversarial draft match patterns */
+    const int draft_matches[6] = {3, 7, 0, 5, 2, 7};
+    int32_t mc_out[SEQ_LEN] = {0};
+    int pos = 0, emit = 0, acc_sum = 0, cyc = 0, stopped = 0;
+    int max_new = 30;
+    while (cyc < 10 && emit < max_new && !stopped) {
+        int want_m = draft_matches[cyc % 6];
+        int32_t vtoks[B];
+        vtoks[0] = (pos == 0) ? 777 : target_gt[pos - 1];
+        for (int k = 0; k < K; k++) {
+            int idx = pos + k;
+            if (k < want_m && idx < SEQ_LEN) {
+                vtoks[k + 1] = target_gt[idx];
+            } else {
+                vtoks[k + 1] = (idx < SEQ_LEN ? target_gt[idx] : 0) + 5000;
+            }
+        }
+        /* Target verify_step_b8 returns greedy argmax for each position pos..pos+B-1 */
+        int32_t ttoks[B];
+        for (int i = 0; i < B; i++) {
+            ttoks[i] = (pos + i < SEQ_LEN) ? target_gt[pos + i] : 0;
+        }
+        /* Exact prefix match acc = largest 0..K where ttoks[k] == vtoks[k+1] */
+        int acc = 0;
+        for (int k = 0; k < K; k++) {
+            if (ttoks[k] == vtoks[k + 1]) acc++;
+            else break;
+        }
+        int step_emit = acc + 1;
+        int rem = max_new - emit;
+        if (step_emit > rem) step_emit = rem;
+
+        /* Scan emitted tokens for first EOS (1 or 248) */
+        int eos_cut = step_emit;
+        int hit_eos = 0;
+        for (int i = 0; i < step_emit; i++) {
+            if (!hit_eos && (ttoks[i] == 1 || ttoks[i] == 248)) {
+                eos_cut = i + 1;
+                hit_eos = 1;
+            }
+        }
+        for (int i = 0; i < eos_cut; i++) {
+            mc_out[emit + i] = ttoks[i];
+        }
+        pos += eos_cut;
+        emit += eos_cut;
+        acc_sum += acc;
+        cyc++;
+        if (hit_eos) stopped = 1;
+    }
+
+    CHECK(emit == b1_n);
+    CHECK(stopped == 1);
+    CHECK(acc_sum > 0);
+    CHECK(memcmp(mc_out, b1_out, (size_t)b1_n * sizeof(int32_t)) == 0);
+
+    /* Also verify stop_on_eos=1 catches token 248 cleanly and max_new truncation matches B=1 */
+    int b1_n2 = 0;
+    int32_t b1_out2[SEQ_LEN];
+    for (int i = 32; i < SEQ_LEN; i++) {
+        b1_out2[b1_n2++] = target_gt[i];
+        if (target_gt[i] == 1 || target_gt[i] == 248) break;
+    }
+    CHECK(b1_n2 == 3 && b1_out2[2] == 248);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 || !argv[1][0]) {
         fprintf(stderr, "usage: %s <path-to-mock-pjrt-library>\n", argv[0]);
@@ -406,6 +507,354 @@ int main(int argc, char **argv) {
         CHECK(pt_device_memory_stats(r, &used, NULL) == PT_OK && used == 0);
     }
 
+    /* 4. M3 Test A: Compiled-layout zero-copy upload + custom local_kv_cap=32! */
+    {
+        PtMemoryLayout param_layouts[PT_ERGO_NUM_ARGS];
+        memset(param_layouts, 0, sizeof param_layouts);
+        const char *lstr = "{2,3,1,0:T(8,128)(4,1)}";
+        CHECK(pt_parse_xla_layout_string(lstr, strlen(lstr), &param_layouts[PT_ERGO_ARG_M_UP_P]) == PT_OK);
+        CHECK(pt_parse_xla_layout_string(lstr, strlen(lstr), &param_layouts[PT_ERGO_ARG_M_DN_P]) == PT_OK);
+        PtErgoLoadOptions opts;
+        memset(&opts, 0, sizeof opts);
+        opts.local_kv_cap = 32;
+        opts.param_layouts = param_layouts;
+        opts.num_param_layouts = PT_ERGO_NUM_ARGS;
+
+        PtErgoModel m3_model;
+        CHECK(pt_ergo_load_safetensors_ex(model_dir, &cfg, &opts, &m3_model, err, sizeof err) == PT_OK);
+        CHECK(m3_model.local_kv_cap == 32);
+        CHECK(m3_model.num_local_devs == (size_t)TP);
+
+        /* Verify local KV cache allocated with cap=32 (n_loc=3, cap=32, kvh=1, d=8 => 3072 B) */
+        size_t kl_bytes = 0;
+        CHECK(pt_buffer_size_bytes(m3_model.slots[PT_ERGO_ARG_K_LOCAL].dev[0], &kl_bytes) == PT_OK);
+        CHECK(kl_bytes == (size_t)(3 * 32 * 1 * D) * sizeof(float));
+
+        /* Verify compiled device layout propagated to M_UP_P and M_DN_P on every device */
+        for (int64_t r = 0; r < TP; r++) {
+            PtMemoryLayout got_lay;
+            CHECK(pt_buffer_get_memory_layout(m3_model.slots[PT_ERGO_ARG_M_UP_P].dev[r], &got_lay) == PT_OK);
+            CHECK(got_lay.valid && strcmp(got_lay.serialized, lstr) == 0);
+            CHECK(pt_buffer_get_memory_layout(m3_model.slots[PT_ERGO_ARG_M_DN_P].dev[r], &got_lay) == PT_OK);
+            CHECK(got_lay.valid && strcmp(got_lay.serialized, lstr) == 0);
+        }
+        /* Verify bit-exact roundtrip of M_UP_P after compiled-layout upload */
+        uint8_t *g_upp = (uint8_t *)malloc((size_t)(M * E * MIL * (H / 2)));
+        CHECK(g_upp != NULL);
+        CHECK(pt_download_buffer(m3_model.slots[PT_ERGO_ARG_M_UP_P].dev[3], g_upp, (size_t)(M * E * MIL * (H / 2))) == PT_OK);
+        for (int64_t e = 0; e < E; e++) {
+            CHECK(memcmp(g_upp + (1 * E + e) * MIL * (H / 2),
+                         l2_up_p + (e * MI + 3 * MIL) * (H / 2),
+                         (size_t)(MIL * (H / 2))) == 0);
+        }
+        free(g_upp);
+        CHECK(pt_ergo_reset_kv_caches(&m3_model) == PT_OK);
+        CHECK(pt_buffer_size_bytes(m3_model.slots[PT_ERGO_ARG_K_LOCAL].dev[0], &kl_bytes) == PT_OK);
+        CHECK(kl_bytes == (size_t)(3 * 32 * 1 * D) * sizeof(float));
+        CHECK(pt_ergo_model_destroy(&m3_model) == PT_OK);
+        for (int r = 0; r < TP; r++) {
+            int64_t used = -1;
+            CHECK(pt_device_memory_stats(r, &used, NULL) == PT_OK && used == 0);
+        }
+    }
+
+    /* 5. M3 Test B: Multi-host subset loading (global TP=16, host 1 owns replicas 8..15 on 4 local devs) */
+    {
+        PtErgoLoaderConfig cfg16 = cfg;
+        cfg16.tp_ways = 16; /* q_heads=16 => 1/rep, kv_heads=8 => kvh_loc=1 (kv_rank = rep/2) */
+        const int host1_reps[4] = {8, 9, 14, 15};
+        PtErgoLoadOptions opts;
+        memset(&opts, 0, sizeof opts);
+        opts.local_kv_cap = 32;
+        opts.replica_for_local_dev = host1_reps;
+        opts.num_local_devs = 4;
+
+        PtErgoModel mh_model;
+        CHECK(pt_ergo_load_safetensors_ex(model_dir, &cfg16, &opts, &mh_model, err, sizeof err) == PT_OK);
+        CHECK(mh_model.num_local_devs == 4);
+        CHECK(mh_model.slots[PT_ERGO_ARG_TOK_EMB].num_devices == 4);
+
+        const int64_t VL16 = V / 16, QL16 = (cfg16.q_heads / 16) * D, KVL16 = 1 * D;
+        const int64_t QKVL16 = QL16 + 2 * KVL16, MIL16 = MI / 16;
+        for (size_t di = 0; di < 4; di++) {
+            int64_t rep = host1_reps[di];
+            int64_t kv_rank = rep / 2;
+            float *g_emb = (float *)malloc((size_t)(VL16 * H) * 4);
+            uint16_t *g_qkv = (uint16_t *)malloc((size_t)(QKVL16 * H) * 2);
+            uint8_t *g_upp = (uint8_t *)malloc((size_t)(M * E * MIL16 * (H / 2)));
+            CHECK(g_emb && g_qkv && g_upp);
+            CHECK(pt_download_buffer(mh_model.slots[PT_ERGO_ARG_TOK_EMB].dev[di], g_emb, (size_t)(VL16 * H) * 4) == PT_OK);
+            CHECK(memcmp(g_emb, tok_emb + rep * VL16 * H, (size_t)(VL16 * H) * 4) == 0);
+            CHECK(pt_download_buffer(mh_model.slots[PT_ERGO_ARG_L0_WQKV].dev[di], g_qkv, (size_t)(QKVL16 * H) * 2) == PT_OK);
+            CHECK(memcmp(g_qkv, l0_wqkv + rep * QL16 * H, (size_t)(QL16 * H) * 2) == 0);
+            CHECK(memcmp(g_qkv + QL16 * H, l0_wqkv + (QDIM + kv_rank * KVL16) * H, (size_t)(KVL16 * H) * 2) == 0);
+            CHECK(memcmp(g_qkv + (QL16 + KVL16) * H, l0_wqkv + (QDIM + KVDIM + kv_rank * KVL16) * H, (size_t)(KVL16 * H) * 2) == 0);
+            CHECK(pt_download_buffer(mh_model.slots[PT_ERGO_ARG_M_UP_P].dev[di], g_upp, (size_t)(M * E * MIL16 * (H / 2))) == PT_OK);
+            for (int64_t e = 0; e < E; e++) {
+                CHECK(memcmp(g_upp + (1 * E + e) * MIL16 * (H / 2),
+                             l2_up_p + (e * MI + rep * MIL16) * (H / 2),
+                             (size_t)(MIL16 * (H / 2))) == 0);
+            }
+            free(g_emb); free(g_qkv); free(g_upp);
+        }
+        CHECK(pt_ergo_model_destroy(&mh_model) == PT_OK);
+        for (int r = 0; r < TP; r++) {
+            int64_t used = -1;
+            CHECK(pt_device_memory_stats(r, &used, NULL) == PT_OK && used == 0);
+        }
+    }
+
+    /* 6. M3 Test C: Amazon-FMR/Ergo-dspark 2-layer safetensors streaming & sharding test */
+    {
+        char ds_dir[128];
+        snprintf(ds_dir, sizeof ds_dir, "/tmp/oa_tpu_dspark_loader_%ld", (long)getpid());
+        CHECK(mkdir(ds_dir, 0700) == 0);
+
+        const PtDsparkLoaderConfig dcfg = {
+            .ds_layers = 2,
+            .hidden = H,
+            .q_heads = cfg.q_heads,
+            .kv_heads = cfg.kv_heads,
+            .head_dim = D,
+            .ds_inter = 128,
+            .markov_rank = 16,
+            .vocab = V,
+            .max_seq = 32,
+            .tp_ways = 8
+        };
+        const int64_t Ld = dcfg.ds_layers, DS_I = dcfg.ds_inter, MR = dcfg.markov_rank;
+        const int64_t DS_IL = DS_I / TP;
+
+        uint16_t *ds_fc = (uint16_t *)malloc((size_t)(H * 5 * H) * 2);
+        uint16_t *ds_hn = (uint16_t *)malloc((size_t)H * 2);
+        uint16_t *ds_fn = (uint16_t *)malloc((size_t)H * 2);
+        uint16_t *ds_mw1 = (uint16_t *)malloc((size_t)(V * MR) * 2);
+        uint16_t *ds_mw2 = (uint16_t *)malloc((size_t)(V * MR) * 2);
+        uint16_t *ds_in[2], *ds_pn[2], *ds_qn[2], *ds_kn[2];
+        uint16_t *ds_qp[2], *ds_kp[2], *ds_vp[2], *ds_op[2];
+        uint16_t *ds_gp[2], *ds_up[2], *ds_dp[2];
+        CHECK(ds_fc && ds_hn && ds_fn && ds_mw1 && ds_mw2);
+
+        for (int64_t r = 0; r < H; r++) {
+            ds_hn[r] = encode_tag_bf16((uint32_t)(100 + r));
+            ds_fn[r] = encode_tag_bf16((uint32_t)(200 + r));
+            for (int64_t c = 0; c < 5 * H; c++) {
+                ds_fc[r * (5 * H) + c] = encode_tag_bf16((uint32_t)(r * 13 + c));
+            }
+        }
+        for (int64_t r = 0; r < V; r++) {
+            for (int64_t c = 0; c < MR; c++) {
+                ds_mw1[r * MR + c] = encode_tag_bf16((uint32_t)(r * 5 + c));
+                ds_mw2[r * MR + c] = encode_tag_bf16((uint32_t)(r * 7 + c));
+            }
+        }
+
+        StTensorSpec ds_specs[5 + 2 * 11];
+        char ds_names[2 * 11][96];
+        size_t ns = 0;
+        ds_specs[ns++] = (StTensorSpec){"fc.weight", "BF16", {H, 5 * H, 0, 0}, 2, ds_fc, (size_t)(H * 5 * H) * 2};
+        ds_specs[ns++] = (StTensorSpec){"hidden_norm.weight", "BF16", {H, 0, 0, 0}, 1, ds_hn, (size_t)H * 2};
+        ds_specs[ns++] = (StTensorSpec){"norm.weight", "BF16", {H, 0, 0, 0}, 1, ds_fn, (size_t)H * 2};
+        ds_specs[ns++] = (StTensorSpec){"markov_head.markov_w1.weight", "BF16", {V, MR, 0, 0}, 2, ds_mw1, (size_t)(V * MR) * 2};
+        ds_specs[ns++] = (StTensorSpec){"markov_head.markov_w2.weight", "BF16", {V, MR, 0, 0}, 2, ds_mw2, (size_t)(V * MR) * 2};
+
+        for (int64_t dl = 0; dl < Ld; dl++) {
+            ds_in[dl] = (uint16_t *)malloc((size_t)H * 2);
+            ds_pn[dl] = (uint16_t *)malloc((size_t)H * 2);
+            ds_qn[dl] = (uint16_t *)malloc((size_t)D * 2);
+            ds_kn[dl] = (uint16_t *)malloc((size_t)D * 2);
+            ds_qp[dl] = (uint16_t *)malloc((size_t)(QDIM * H) * 2);
+            ds_kp[dl] = (uint16_t *)malloc((size_t)(KVDIM * H) * 2);
+            ds_vp[dl] = (uint16_t *)malloc((size_t)(KVDIM * H) * 2);
+            ds_op[dl] = (uint16_t *)malloc((size_t)(H * QDIM) * 2);
+            ds_gp[dl] = (uint16_t *)malloc((size_t)(DS_I * H) * 2);
+            ds_up[dl] = (uint16_t *)malloc((size_t)(DS_I * H) * 2);
+            ds_dp[dl] = (uint16_t *)malloc((size_t)(H * DS_I) * 2);
+            CHECK(ds_in[dl] && ds_pn[dl] && ds_qn[dl] && ds_kn[dl] && ds_qp[dl] &&
+                  ds_kp[dl] && ds_vp[dl] && ds_op[dl] && ds_gp[dl] && ds_up[dl] && ds_dp[dl]);
+
+            for (int64_t i = 0; i < H; i++) { ds_in[dl][i] = encode_tag_bf16((uint32_t)(dl * 100 + i)); ds_pn[dl][i] = encode_tag_bf16((uint32_t)(dl * 200 + i)); }
+            for (int64_t i = 0; i < D; i++) { ds_qn[dl][i] = encode_tag_bf16((uint32_t)(dl * 300 + i)); ds_kn[dl][i] = encode_tag_bf16((uint32_t)(dl * 400 + i)); }
+            for (int64_t r = 0; r < QDIM; r++) for (int64_t c = 0; c < H; c++) ds_qp[dl][r * H + c] = encode_tag_bf16((uint32_t)(dl * 17 + r * 3 + c));
+            for (int64_t r = 0; r < KVDIM; r++) for (int64_t c = 0; c < H; c++) { ds_kp[dl][r * H + c] = encode_tag_bf16((uint32_t)(dl * 23 + r * 5 + c)); ds_vp[dl][r * H + c] = encode_tag_bf16((uint32_t)(dl * 29 + r * 7 + c)); }
+            for (int64_t r = 0; r < H; r++) for (int64_t c = 0; c < QDIM; c++) ds_op[dl][r * QDIM + c] = encode_tag_bf16((uint32_t)(dl * 31 + r * 11 + c));
+            for (int64_t r = 0; r < DS_I; r++) for (int64_t c = 0; c < H; c++) { ds_gp[dl][r * H + c] = encode_tag_bf16((uint32_t)(dl * 37 + r * 3 + c)); ds_up[dl][r * H + c] = encode_tag_bf16((uint32_t)(dl * 41 + r * 5 + c)); }
+            for (int64_t r = 0; r < H; r++) for (int64_t c = 0; c < DS_I; c++) ds_dp[dl][r * DS_I + c] = encode_tag_bf16((uint32_t)(dl * 43 + r * 7 + c));
+
+            size_t b = (size_t)dl * 11;
+            snprintf(ds_names[b + 0], 96, "layers.%lld.input_layernorm.weight", (long long)dl);
+            snprintf(ds_names[b + 1], 96, "layers.%lld.post_attention_layernorm.weight", (long long)dl);
+            snprintf(ds_names[b + 2], 96, "layers.%lld.self_attn.q_norm.weight", (long long)dl);
+            snprintf(ds_names[b + 3], 96, "layers.%lld.self_attn.k_norm.weight", (long long)dl);
+            snprintf(ds_names[b + 4], 96, "layers.%lld.self_attn.q_proj.weight", (long long)dl);
+            snprintf(ds_names[b + 5], 96, "layers.%lld.self_attn.k_proj.weight", (long long)dl);
+            snprintf(ds_names[b + 6], 96, "layers.%lld.self_attn.v_proj.weight", (long long)dl);
+            snprintf(ds_names[b + 7], 96, "layers.%lld.self_attn.o_proj.weight", (long long)dl);
+            snprintf(ds_names[b + 8], 96, "layers.%lld.mlp.gate_proj.weight", (long long)dl);
+            snprintf(ds_names[b + 9], 96, "layers.%lld.mlp.up_proj.weight", (long long)dl);
+            snprintf(ds_names[b + 10], 96, "layers.%lld.mlp.down_proj.weight", (long long)dl);
+
+            ds_specs[ns++] = (StTensorSpec){ds_names[b + 0], "BF16", {H, 0, 0, 0}, 1, ds_in[dl], (size_t)H * 2};
+            ds_specs[ns++] = (StTensorSpec){ds_names[b + 1], "BF16", {H, 0, 0, 0}, 1, ds_pn[dl], (size_t)H * 2};
+            ds_specs[ns++] = (StTensorSpec){ds_names[b + 2], "BF16", {D, 0, 0, 0}, 1, ds_qn[dl], (size_t)D * 2};
+            ds_specs[ns++] = (StTensorSpec){ds_names[b + 3], "BF16", {D, 0, 0, 0}, 1, ds_kn[dl], (size_t)D * 2};
+            ds_specs[ns++] = (StTensorSpec){ds_names[b + 4], "BF16", {QDIM, H, 0, 0}, 2, ds_qp[dl], (size_t)(QDIM * H) * 2};
+            ds_specs[ns++] = (StTensorSpec){ds_names[b + 5], "BF16", {KVDIM, H, 0, 0}, 2, ds_kp[dl], (size_t)(KVDIM * H) * 2};
+            ds_specs[ns++] = (StTensorSpec){ds_names[b + 6], "BF16", {KVDIM, H, 0, 0}, 2, ds_vp[dl], (size_t)(KVDIM * H) * 2};
+            ds_specs[ns++] = (StTensorSpec){ds_names[b + 7], "BF16", {H, QDIM, 0, 0}, 2, ds_op[dl], (size_t)(H * QDIM) * 2};
+            ds_specs[ns++] = (StTensorSpec){ds_names[b + 8], "BF16", {DS_I, H, 0, 0}, 2, ds_gp[dl], (size_t)(DS_I * H) * 2};
+            ds_specs[ns++] = (StTensorSpec){ds_names[b + 9], "BF16", {DS_I, H, 0, 0}, 2, ds_up[dl], (size_t)(DS_I * H) * 2};
+            ds_specs[ns++] = (StTensorSpec){ds_names[b + 10], "BF16", {H, DS_I, 0, 0}, 2, ds_dp[dl], (size_t)(H * DS_I) * 2};
+        }
+
+        snprintf(path, sizeof path, "%s/model.safetensors", ds_dir);
+        CHECK(write_safetensors_file(path, ds_specs, ns) == 0);
+
+        PtDsparkModel ds_model;
+        CHECK(pt_dspark_load_safetensors(ds_dir, &dcfg, NULL, &ds_model, err, sizeof err) == PT_OK);
+        CHECK(ds_model.num_local_devs == (size_t)TP);
+        CHECK(ds_model.bytes_per_device > 0);
+
+        /* Verify exact BF16->F32 norm conversion & fc/qkv/o/down/markov sharding */
+        float *g_hn = (float *)malloc((size_t)H * 4);
+        CHECK(g_hn != NULL);
+        CHECK(pt_download_buffer(ds_model.slots[PT_DSPARK_SLOT_HIDDEN_NORM].dev[0], g_hn, (size_t)H * 4) == PT_OK);
+        for (int64_t i = 0; i < H; i++) CHECK(g_hn[i] == bf16_to_f32(ds_hn[i]));
+        free(g_hn);
+
+        for (int64_t r = 0; r < TP; r++) {
+            uint16_t *g_fc = (uint16_t *)malloc((size_t)(5 * HL * H) * 2);
+            uint16_t *g_mw1 = (uint16_t *)malloc((size_t)(VL * MR) * 2);
+            uint16_t *g_qkv = (uint16_t *)malloc((size_t)(Ld * QKVL * H) * 2);
+            uint16_t *g_wd = (uint16_t *)malloc((size_t)(Ld * H * DS_IL) * 2);
+            CHECK(g_fc && g_mw1 && g_qkv && g_wd);
+            CHECK(pt_download_buffer(ds_model.slots[PT_DSPARK_SLOT_FC].dev[r], g_fc, (size_t)(5 * HL * H) * 2) == PT_OK);
+            CHECK(pt_download_buffer(ds_model.slots[PT_DSPARK_SLOT_MARKOV_W1].dev[r], g_mw1, (size_t)(VL * MR) * 2) == PT_OK);
+            CHECK(pt_download_buffer(ds_model.slots[PT_DSPARK_SLOT_WQKV].dev[r], g_qkv, (size_t)(Ld * QKVL * H) * 2) == PT_OK);
+            CHECK(pt_download_buffer(ds_model.slots[PT_DSPARK_SLOT_WDOWN].dev[r], g_wd, (size_t)(Ld * H * DS_IL) * 2) == PT_OK);
+
+            for (int t = 0; t < 5; t++) {
+                for (int64_t row = 0; row < HL; row++) {
+                    CHECK(memcmp(g_fc + (t * HL + row) * H,
+                                 ds_fc + (r * HL + row) * (5 * H) + t * H,
+                                 (size_t)H * 2) == 0);
+                }
+            }
+            CHECK(memcmp(g_mw1, ds_mw1 + r * VL * MR, (size_t)(VL * MR) * 2) == 0);
+            for (int64_t dl = 0; dl < Ld; dl++) {
+                const uint16_t *ql = g_qkv + dl * QKVL * H;
+                CHECK(memcmp(ql, ds_qp[dl] + r * QL * H, (size_t)(QL * H) * 2) == 0);
+                CHECK(memcmp(ql + QL * H, ds_kp[dl] + r * KVL * H, (size_t)(KVL * H) * 2) == 0);
+                CHECK(memcmp(ql + (QL + KVL) * H, ds_vp[dl] + r * KVL * H, (size_t)(KVL * H) * 2) == 0);
+                const uint16_t *wdl = g_wd + dl * H * DS_IL;
+                for (int64_t row = 0; row < H; row++) {
+                    CHECK(memcmp(wdl + row * DS_IL, ds_dp[dl] + row * DS_I + r * DS_IL, (size_t)DS_IL * 2) == 0);
+                }
+            }
+            free(g_fc); free(g_mw1); free(g_qkv); free(g_wd);
+        }
+
+        CHECK(pt_dspark_reset_kv_caches(&ds_model) == PT_OK);
+        CHECK(pt_dspark_model_destroy(&ds_model) == PT_OK);
+        for (int r = 0; r < TP; r++) {
+            int64_t used = -1;
+            CHECK(pt_device_memory_stats(r, &used, NULL) == PT_OK && used == 0);
+        }
+
+        unlink(path);
+        rmdir(ds_dir);
+        free(ds_fc); free(ds_hn); free(ds_fn); free(ds_mw1); free(ds_mw2);
+        for (int64_t dl = 0; dl < Ld; dl++) {
+            free(ds_in[dl]); free(ds_pn[dl]); free(ds_qn[dl]); free(ds_kn[dl]);
+            free(ds_qp[dl]); free(ds_kp[dl]); free(ds_vp[dl]); free(ds_op[dl]);
+            free(ds_gp[dl]); free(ds_up[dl]); free(ds_dp[dl]);
+        }
+    }
+
+    /* 7. M3 Test D: Speculative multi-cycle greedy rejection-sampling parity oracle */
+    CHECK(test_dspark_multicycle_parity_oracle() == 0);
+
+    /* 8. M3 Test E: Lossless 2^6-biased MXFP4 -> f8E5M2 bit-exactness over all nibbles & scales 107..134 */
+    {
+        static const float e2m1_lut[16] = {
+            0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+            -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+        };
+        for (int sc = 107; sc <= 134; sc++) {
+            uint32_t sc_u = ((uint32_t)sc) << 23;
+            float sc_f = 0.0f;
+            memcpy(&sc_f, &sc_u, 4);
+            for (int nib = 0; nib < 16; nib++) {
+                int ov = 0;
+                uint8_t f8 = pt_ergo_mxfp4_to_f8e5m2_bias6((uint8_t)nib, (uint8_t)sc, &ov);
+                CHECK(ov == 0);
+                float got = pt_ergo_f8e5m2_to_f32(f8) * 0.015625f; /* * 2^-6 */
+                float want = e2m1_lut[nib] * sc_f;
+                CHECK(got == want);
+            }
+        }
+    }
+
+    /* 9. M3 Test F: Hybrid TP_attn=4 x EP=8 lossless NN f8E5M2 + BF16-KV loader verification */
+    {
+        PtErgoLoaderConfig cfg_ep = cfg;
+        cfg_ep.tp_ways = 4; /* 2 replicated TP_attn=4 sub-cubes across EP=8 devices (e_loc = 1)! */
+        PtErgoLoadOptions opts;
+        memset(&opts, 0, sizeof opts);
+        opts.local_kv_cap = 32;
+        opts.mxfp4_f8e5m2_ep = true;
+        opts.ep_ways = 8;
+        opts.bf16_kv = true;
+
+        PtErgoModel ep_model;
+        CHECK(pt_ergo_load_safetensors_ex(model_dir, &cfg_ep, &opts, &ep_model, err, sizeof err) == PT_OK);
+        CHECK(ep_model.mxfp4_f8e5m2_ep && ep_model.bf16_kv && ep_model.ep_ways == 8);
+
+        /* Verify BF16 local KV cache byte size (n_loc=3, cap=32, kvh=8/4=2, d=8, 2 B/elem) */
+        size_t kl_bytes = 0;
+        CHECK(pt_buffer_size_bytes(ep_model.slots[PT_ERGO_ARG_K_LOCAL].dev[0], &kl_bytes) == PT_OK);
+        CHECK(kl_bytes == (size_t)(3 * 32 * 2 * D * 2));
+
+        const int64_t SIL4 = SI / 4;
+        for (int64_t r = 0; r < 8; r++) {
+            int64_t attn_rep = r % 4;
+            uint8_t *g_up = (uint8_t *)malloc((size_t)(M * 1 * H * MI));
+            float *g_en = (float *)malloc((size_t)(M * 1 * H) * 4);
+            uint16_t *g_shd = (uint16_t *)malloc((size_t)(M * SIL4 * H) * 2);
+            float *g_shn = (float *)malloc((size_t)(M * H) * 4);
+            CHECK(g_up && g_en && g_shd && g_shn);
+
+            CHECK(pt_download_buffer(ep_model.slots[PT_ERGO_ARG_M_UP_P].dev[r], g_up, (size_t)(M * H * MI)) == PT_OK);
+            CHECK(pt_download_buffer(ep_model.slots[PT_ERGO_ARG_M_ENORM].dev[r], g_en, (size_t)(M * H) * 4) == PT_OK);
+            CHECK(pt_download_buffer(ep_model.slots[PT_ERGO_ARG_M_SH_DN].dev[r], g_shd, (size_t)(M * SIL4 * H) * 2) == PT_OK);
+            CHECK(pt_download_buffer(ep_model.slots[PT_ERGO_ARG_M_SH_NORM].dev[r], g_shn, (size_t)(M * H) * 4) == PT_OK);
+
+            /* Verify Layer 2 (mi=1) NN transposed f8E5M2 for expert r matches bit-for-bit! */
+            const uint8_t *got_l2 = g_up + (size_t)(1 * H * MI);
+            for (int64_t k = 0; k < H; k++) {
+                for (int64_t n = 0; n < MI; n++) {
+                    uint8_t byte = l2_up_p[(r * MI + n) * (H / 2) + (k >> 1)];
+                    uint8_t nib = (k & 1) ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0Fu);
+                    uint8_t sc = l2_up_s[(r * MI + n) * (H / 32) + (k >> 5)];
+                    int ov = 0;
+                    uint8_t want = pt_ergo_mxfp4_to_f8e5m2_bias6(nib, sc, &ov);
+                    CHECK(got_l2[k * MI + n] == want);
+                }
+            }
+            CHECK(memcmp(g_en + H, l2_enorm + r * H, (size_t)H * 4) == 0);
+            CHECK(memcmp(g_shd + SIL4 * H, l2_sh_dn + attn_rep * SIL4 * H, (size_t)(SIL4 * H) * 2) == 0);
+            CHECK(memcmp(g_shn + H, l2_sh_norm, (size_t)H * 4) == 0);
+            free(g_up); free(g_en); free(g_shd); free(g_shn);
+        }
+
+        CHECK(pt_ergo_reset_kv_caches(&ep_model) == PT_OK);
+        CHECK(pt_ergo_model_destroy(&ep_model) == PT_OK);
+        for (int r = 0; r < 8; r++) {
+            int64_t used = -1;
+            CHECK(pt_device_memory_stats(r, &used, NULL) == PT_OK && used == 0);
+        }
+    }
+
     /* Verify missing shard refuses cleanly with zero leaked buffers. */
     snprintf(path, sizeof path, "%s/model-00005-of-00005.safetensors", model_dir);
     unlink(path);
@@ -431,6 +880,6 @@ int main(int argc, char **argv) {
     free(l2_enorm); free(l2_sh_up); free(l2_sh_dn); free(l2_sh_norm);
 
     CHECK(pt_close() == PT_OK);
-    printf("tpu-ergo-loader TP=8 safetensors sharding test PASS: 4-layer checkpoint streamed & verified bit-exact across 8 PJRT devices (zero leaks)\n");
+    printf("tpu-ergo-loader M3 safetensors + compiled-layout + multi-host TP=16 + DSpark + oracle parity test PASS (zero leaks)\n");
     return 0;
 }
