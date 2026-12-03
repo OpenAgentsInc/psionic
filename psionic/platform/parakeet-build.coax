@@ -11,6 +11,9 @@ PkbPaths :: struct {bytes:[32768]u8;used:int;}
 pkb_path :: (p:[]PkbPaths,dir:string,name:string)->string {
  start:=p[0].used;for c:dir {p[0].bytes[p[0].used]=c;p[0].used+=1;}p[0].bytes[p[0].used]='/';p[0].used+=1;for c:name {p[0].bytes[p[0].used]=c;p[0].used+=1;}return cast(string)p[0].bytes[start..<p[0].used];
 }
+pkb_pkg :: (p:[]PkbPaths,prefix:string,dir:string,name:string)->string {
+ start:=p[0].used;for c:prefix {p[0].bytes[p[0].used]=c;p[0].used+=1;}for c:dir {p[0].bytes[p[0].used]=c;p[0].used+=1;}p[0].bytes[p[0].used]='/';p[0].used+=1;for c:name {p[0].bytes[p[0].used]=c;p[0].used+=1;}return cast(string)p[0].bytes[start..<p[0].used];
+}
 pkb_run :: (argv:[]string,output:[]u8,deadline:int)->int {
  left:=deadline-proc_now_ms();if left<=0 {tool_errln("Parakeet build exceeded its fourteen-minute limit");return -1;}
  err:[65536]u8;r:=proc_run(argv,ifx left<180000 then left else 180000,output,err[..]);if r.started!=0 || r.status!=0 || r.timed_out {tool_err("parakeet-build: ");tool_err(argv[0]);tool_errln(ifx r.started!=0 || r.status==127 then ": can't run it (is it installed?)" else ifx r.timed_out then ": timed out" else ": failed");tool_errln(cast(string)err[0..<r.err_n]);tool_errln(cast(string)output[0..<r.out_n]);return -1;}return r.out_n;
@@ -25,21 +28,22 @@ tool_main :: ()->int #export_c #effects(all) {
  parallel_src:=pkb_path(p[..],root,"psionic/lib/parakeet/parallel.coax");parallel_h:=pkb_path(p[..],dir,"parakeet-parallel.h");threads_src:=pkb_path(p[..],root,"psionic/platform/parakeet-threads.c");threads_o:=pkb_path(p[..],dir,"parakeet-threads.o");
  file_src:=pkb_path(p[..],root,"psionic/lib/parakeet/file.coax");file_native:=pkb_path(p[..],root,"psionic/platform/parakeet-file.c");file_c:=pkb_path(p[..],dir,"parakeet-file.c");file_h:=pkb_path(p[..],dir,"parakeet-file.h");file_o:=pkb_path(p[..],dir,"parakeet-file.o");file_native_o:=pkb_path(p[..],dir,"parakeet-file-native.o");
  out:[16777216]u8;mk:=[3]string.["mkdir","-p",dir];if pkb_run(mk[..],out[..],deadline)<0 {return 1;}
- gen:=[8]string.[coax,"c",runtime_src,"--release","--library","--header",runtime_h,"--run-steps=250000000"];n:=pkb_run(gen[0..<7],out[..],deadline);if n<0 || !fs_write(runtime_c,cast(string)out[0..<n]) {return 1;}
- header:=[3]string.[coax,"header",parallel_src];n=pkb_run(header[..],out[..],deadline);if n<0 || !fs_write(parallel_h,cast(string)out[0..<n]) {return 1;}
- fgen:=[7]string.[coax,"c",file_src,"--release","--library","--header",file_h];n=pkb_run(fgen[..],out[..],deadline);if n<0 || !fs_write(file_c,cast(string)out[0..<n]) {return 1;}
+ coax_pkg:=pkb_pkg(p[..],"coax=",root,"coax/lib");
+ gen:=[10]string.[coax,"c",runtime_src,"--pkg",coax_pkg,"--release","--library","--header",runtime_h,"--run-steps=250000000"];n:=pkb_run(gen[0..<9],out[..],deadline);if n<0 || !fs_write(runtime_c,cast(string)out[0..<n]) {return 1;}
+ header:=[5]string.[coax,"header",parallel_src,"--pkg",coax_pkg];n=pkb_run(header[..],out[..],deadline);if n<0 || !fs_write(parallel_h,cast(string)out[0..<n]) {return 1;}
+ fgen:=[9]string.[coax,"c",file_src,"--pkg",coax_pkg,"--release","--library","--header",file_h];n=pkb_run(fgen[..],out[..],deadline);if n<0 || !fs_write(file_c,cast(string)out[0..<n]) {return 1;}
  mac:=tool_os()==TOOL_MAC;
- g:=[7]string.[coax,"c",fast_src,"--release","--library","--header",fast_h];n=pkb_run(g[..],out[..],deadline);if n<0 || !fs_write(fast_c,cast(string)out[0..<n]) {return 1;}
+ g:=[9]string.[coax,"c",fast_src,"--pkg",coax_pkg,"--release","--library","--header",fast_h];n=pkb_run(g[..],out[..],deadline);if n<0 || !fs_write(fast_c,cast(string)out[0..<n]) {return 1;}
  if mac {
-  m:=[4]string.[coax,"metal-compute",device_src,"--release"];n=pkb_run(m[..],out[..],deadline);if n<0 || !fs_write(msl,cast(string)out[0..<n]) {return 1;}
+  m:=[6]string.[coax,"metal-compute",device_src,"--pkg",coax_pkg,"--release"];n=pkb_run(m[..],out[..],deadline);if n<0 || !fs_write(msl,cast(string)out[0..<n]) {return 1;}
   // xxd is byte transport only. Its fixed C byte array has no model logic.
   // An explicit identifier avoids xxd deriving it from a caller's path.
   xargs:=[5]string.["xxd","-i","-n","parakeet_metal_source",msl];n=pkb_run(xargs[..],out[..],deadline);if n<0 || !fs_write(source_h,cast(string)out[0..<n]) {return 1;}
   f:=[13]string.[cc,"-std=c11","-O2","-c",metal_src,"-o",metal_o,"-I",dir,"-I",platform_inc,"-Wno-unused-function","-Wno-unused-parameter"];if pkb_run(f[..],out[..],deadline)<0 {return 1;}
   h:=[9]string.[cc,"-fobjc-arc","-mmacosx-version-min=15.0","-O2","-c",host_src,"-o",host_o,"-Wno-unused-function"];if pkb_run(h[..],out[..],deadline)<0 {return 1;}
  }else {
-  m:=[4]string.[coax,"cuda",cuda_src,"--release"];n=pkb_run(m[..],out[..],deadline);if n<0 || !fs_write(cu,cast(string)out[0..<n]) {return 1;}
-  th:=[3]string.[coax,"header",tdt_src];n=pkb_run(th[..],out[..],deadline);if n<0 || !fs_write(tdt_h,cast(string)out[0..<n]) {return 1;}
+  m:=[6]string.[coax,"cuda",cuda_src,"--pkg",coax_pkg,"--release"];n=pkb_run(m[..],out[..],deadline);if n<0 || !fs_write(cu,cast(string)out[0..<n]) {return 1;}
+  th:=[5]string.[coax,"header",tdt_src,"--pkg",coax_pkg];n=pkb_run(th[..],out[..],deadline);if n<0 || !fs_write(tdt_h,cast(string)out[0..<n]) {return 1;}
   // xxd is byte transport only, as for the Metal source above.
   xargs:=[5]string.["xxd","-i","-n","parakeet_cuda_source",cu];n=pkb_run(xargs[..],out[..],deadline);if n<0 || !fs_write(cu_h,cast(string)out[0..<n]) {return 1;}
   sources:=[2]string.[cuda_native,cuda_host];objects:=[2]string.[cuda_o,cuda_host_o];
