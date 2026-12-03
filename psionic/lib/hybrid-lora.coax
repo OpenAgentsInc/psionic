@@ -13,7 +13,7 @@
 //     any base mismatch, core mismatch, or 1-byte weight tamper.
 //   - Trains via Ch 124 AdamW on multi-class cross-entropy + Brier calibration
 //     loss exclusively on admitted rows matching base_model_sha256.
-#load "../../coax/lib/crypto/sha256.coax";
+#load "@coax/crypto/sha256.coax";
 #load "counter-rng.coax";
 #load "optim/adamw.coax";
 #load "hybrid-exec-policy.coax";

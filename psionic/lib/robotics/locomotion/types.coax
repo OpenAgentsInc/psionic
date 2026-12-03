@@ -1,5 +1,5 @@
 // Normalized reward semantics are nominal, not a physical-unit conversion.
-#load "../../../../coax/lib/quantity.coax" as rlu;
+#load "@coax/quantity.coax" as rlu;
 RgaReward :: struct {value:f64;}
 RgaStatus :: enum u8 {ok;shape;number;range;}
 RcpStatus :: enum u8 {ok;shape;number;range;}

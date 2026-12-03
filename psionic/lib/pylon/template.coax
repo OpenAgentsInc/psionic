@@ -4,7 +4,7 @@
 // Signing (coax/lib/nostr/event_sign.coax) computes the id over exactly
 // these fields and adds id and sig; for an encrypted job answer the content
 // passed here is already NIP-44 ciphertext. Nothing here signs or encrypts.
-#load "../../../coax/lib/nostr/json.coax";
+#load "@coax/nostr/json.coax";
 #authority;
 
 PT_MAX_TAG_VALUES :: 4;

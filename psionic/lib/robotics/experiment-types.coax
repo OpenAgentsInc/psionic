@@ -1,5 +1,5 @@
 // RB-01 decoded CPU query profile. These structs are not a stored or wire format.
-#load "../../../coax/lib/quantity.coax" as rxu;
+#load "@coax/quantity.coax" as rxu;
 REX_JOINTS :: 16;
 REX_OBSERVATIONS :: 32; // joint angle and angular rate only; no 61-channel vendor profile
 RexStatus :: enum u8 {ok;shape;number;range;convention;duplicate;identity;}

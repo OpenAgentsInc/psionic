@@ -1,6 +1,6 @@
 // Nonce-specific NIP44 opening capability. No conversation/signing key is
 // disclosed. Reuses checked MAC/ChaCha/padding primitives; never signs events.
-#load "../../../coax/lib/nostr/nip44.coax";
+#load "@coax/nostr/nip44.coax";
 #authority;
 
 #test "message capabilities authenticate only their own signed ciphertext bytes" {

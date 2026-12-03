@@ -6,7 +6,7 @@
 #load "decision-answer.coax";
 #load "serve-request.coax";
 #load "../fixtures/models/serve/toy.coax";
-#load "../../coax/lib/sequence.coax" as sequence;
+#load "@coax/sequence.coax" as sequence;
 #authority;
 // book:begin engine
 SvEngine :: struct {ok:bool;sealed:bool;session:PsSession;name:string;alias:string;digest:string;temperature:f32;capacity:int;options:int;}

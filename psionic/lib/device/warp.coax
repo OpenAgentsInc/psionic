@@ -1,5 +1,5 @@
 // Warp kernels: one 32-lane warp per work item, with tensor-core products.
-#load "../../../coax/lib/compute/mma.coax";
+#load "@coax/compute/mma.coax";
 #authority;
 
 // book:begin tile

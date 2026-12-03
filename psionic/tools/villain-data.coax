@@ -1,7 +1,7 @@
 #load "../lib/villain-dialogue.coax";
 #load "../lib/gptoss/weights.coax";
 #load "../lib/harmony/admission.coax";
-#load "../../coax/lib/sys/fs.coax";
+#load "@coax/sys/fs.coax";
 VW_ROOT :: "psionic/fixtures/verse-villain/";
 VwData :: struct {model:[32]u8;shard:[32]u8;bias:[184320]u8;norm:[5760]u8;direction:[2880]f64;}
 VwCandidate :: struct {bytes:[184320]u8;digest:[32]u8;windows:[32][32]u8;base:[32][32]u8;changed:int;norm2:f64;alpha:f64;}

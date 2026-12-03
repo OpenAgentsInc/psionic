@@ -3,7 +3,7 @@
 // an observation surrogate, not a load-bearing gearbox/contact simulation.
 #load "actuator-types.coax";
 #load "locomotion/gaussian-density.coax";
-#load "../../../coax/lib/clip.coax";
+#load "@coax/clip.coax";
 #authority;
 #load "actuator-checks.coax" #test;
 

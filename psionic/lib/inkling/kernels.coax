@@ -1,7 +1,7 @@
 // inkling-metal-f32-v1: Inkling 2 Mini (inkling2_loop) compute-subset kernels
 // for `coax metal-compute`. Weights stay in their GGUF blocks (IQ4_NL, Q8_0, F32).
 // Activations and accumulators are f32; KV cache is f16.
-#load "../../../coax/lib/compute/apple.coax";
+#load "@coax/compute/apple.coax";
 
 INK_T :: 64;
 INK_NT :: 256;

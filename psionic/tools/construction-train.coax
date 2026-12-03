@@ -1,7 +1,7 @@
 // Prepare the chapter 254 baselines once. No held-out evaluation in this tool.
 #import "Basic";
 #load "../lib/construction-learn.coax";
-#load "../../coax/lib/sys/tool.coax";
+#load "@coax/sys/tool.coax";
 
 ct_train :: (task:int,seed:u64)->[56]f64 {
     s:=cs_shape(task);n:=cn_count(s);p:[56]f64;

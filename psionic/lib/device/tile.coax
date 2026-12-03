@@ -4,7 +4,7 @@
 // a BF16 weight and an f32 activation is accumulated in f32 in one pass over
 // all columns, so there are no split activations, slices or reduce launch.
 // Metal only: the CUDA engine keeps warp.coax's tensor-core projection.
-#load "../../../coax/lib/compute/apple.coax";
+#load "@coax/compute/apple.coax";
 #authority;
 
 // book:begin tiles

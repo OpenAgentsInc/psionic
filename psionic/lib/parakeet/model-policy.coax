@@ -1,7 +1,7 @@
 // Pinned Parakeet model admission. Metadata/payload-size checks need no weight allocation.
 #load "../parakeet.coax";
-#load "../../../coax/lib/crypto/sha256-kernel.coax";
-#load "../../../coax/lib/nostr/json.coax";
+#load "@coax/crypto/sha256-kernel.coax";
+#load "@coax/nostr/json.coax";
 #load "../../tests/parakeet-model-checks.coax";
 #authority;
 PkRtStatus :: enum u8 {ok;file;digest;header;tensor;vocabulary;audio;capacity;encoder;decoder;text;gpu;}

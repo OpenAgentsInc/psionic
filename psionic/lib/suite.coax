@@ -5,7 +5,7 @@
 // and two results compare only over the same items, partition and gate.
 // Profile sha256-suite-v1: SHA-256 over a fixed little-endian encoding, up to
 // 64 items and 64 partitions, and a store of up to 4,096 receipts.
-#load "../../coax/lib/crypto/sha256.coax";
+#load "@coax/crypto/sha256.coax";
 #authority;
 
 SuStatus :: enum u8 {ok;shape;capacity;number;locked;broken;items;gate;partition;}

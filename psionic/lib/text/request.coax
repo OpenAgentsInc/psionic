@@ -1,6 +1,6 @@
 #load "unicode.coax";
 #load "../../fixtures/text/ch05/slots.coax";
-#load "../../../coax/lib/nostr/json.coax";
+#load "@coax/nostr/json.coax";
 #authority;
 // book:begin types
 PtEntryKind :: enum u8 {none;text;json;}

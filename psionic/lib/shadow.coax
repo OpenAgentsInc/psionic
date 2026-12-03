@@ -11,8 +11,8 @@
 // Profile shadow-sim-v1: a simulated three-way decision with label outcomes,
 // binary64 statistics with a margin of two standard errors, and up to 16
 // registered models.
-#load "../../coax/lib/crypto/sha256.coax";
-#load "../../coax/lib/bounded.coax";
+#load "@coax/crypto/sha256.coax";
+#load "@coax/bounded.coax";
 #authority;
 
 ShStatus :: enum u8 {ok;shape;capacity;immutable;digest;approval;version;}

@@ -9,7 +9,7 @@
 // for bit (see coax/lib/compute/apple.coax).
 //
 // Checks: coax test psionic/lib/whisper/device.coax --library
-#load "../../../coax/lib/compute/apple.coax";
+#load "@coax/compute/apple.coax";
 // WD_THREADS, wd_expf and wd_norm: plain f32, shared with CUDA.
 #load "device-common.coax";
 

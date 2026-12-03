@@ -1,7 +1,7 @@
 // running-statistics-f64-v1: bounded streaming observation moments and a
 // population-variance transform. Actor/staged/frozen lifecycle is the caller's.
 #load "running-stats-types.coax";
-#load "../../coax/lib/ieee.coax";
+#load "@coax/ieee.coax";
 #authority;
 #load "running-stats-checks.coax" #test;
 

@@ -50,12 +50,15 @@ if [[ -z "$coax" ]]; then
   fi
 fi
 [[ -x "$coax" ]] || { echo "inkling-cuda-build.sh: coax not found at ${coax:-$repo/coax/bin/coax} (run coax/build.sh or set COAX)" >&2; exit 1; }
+coax_lib="$repo/coax/lib"
+if [[ ! -d "$coax_lib" ]]; then coax_lib="$(cd "$(dirname "$coax")/.." && pwd -P)/lib"; fi
+coax_pkg=(--pkg "coax=$coax_lib")
 target="${TARGET:-linux}"
 ptx_bundle="${PTX_BUNDLE:-0}"
 out="${1:-$repo/psionic/build}"
 mkdir -p "$out/obj"
 
-"$coax" cuda "$repo/psionic/lib/inkling/kernels-cuda.coax" --release > "$out/inkling-kernels-cuda.cu"
+"$coax" cuda "$repo/psionic/lib/inkling/kernels-cuda.coax" "${coax_pkg[@]}" --release > "$out/inkling-kernels-cuda.cu"
 
 build_ptx_bundle() {
   local cu_in="$1"
@@ -216,7 +219,7 @@ if [ "$ptx_bundle" = "only" ]; then
   exit 0
 fi
 
-"$coax" c "$repo/psionic/lib/inkling/json-schema.coax" --release --library --header "$out/obj/json-schema.h" > "$out/obj/json-schema.c"
+"$coax" c "$repo/psionic/lib/inkling/json-schema.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/json-schema.h" > "$out/obj/json-schema.c"
 
 cflags=(-std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -I"$here" -I"$out/obj")
 if [ "$target" = windows ]; then

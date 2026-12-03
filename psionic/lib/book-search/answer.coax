@@ -10,7 +10,7 @@
 // Profile cpu-f64-answer-v1: binary64 support, SHA-256 digests, ASCII case
 // folding; bytes at or above 128 are word bytes and compare exactly.
 #authority;
-#load "../../../coax/lib/crypto/sha256.coax";
+#load "@coax/crypto/sha256.coax";
 
 AnVerdict :: enum u8 { answer; abstain; }
 AnCheck :: enum u8 { current; changed; deleted; span; }

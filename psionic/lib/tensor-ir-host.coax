@@ -1,7 +1,7 @@
 #load "tensor-ir.coax";
 #load "tensor-ir-kernels.coax";
 #load "tensor-ops.coax";
-#load "../../coax/lib/crypto/sha256.coax";
+#load "@coax/crypto/sha256.coax";
 #load "../tests/tensor-ir-host-checks.coax";  // the checks' one-operation programs and both-mode runner
 #authority;
 TiBuffers :: struct {input:int;workspace:int;stage:int;flags:int;metadata:int;total:int;}

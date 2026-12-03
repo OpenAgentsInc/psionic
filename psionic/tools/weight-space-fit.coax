@@ -5,7 +5,7 @@
 #import "Basic";
 #load "../lib/weight-space.coax";
 #load "../fixtures/weight-space/fresh.coax";
-#load "../../coax/lib/sys/tool.coax";
+#load "@coax/sys/tool.coax";
 
 tool_main :: ()->int #export_c #effects(all) {
     print("// Prepared once by weight-space-fit.coax: ten AdamW steps on development conflicts.\nWS_FIT :: [5][664]u64.[\n");

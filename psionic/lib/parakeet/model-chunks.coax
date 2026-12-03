@@ -9,7 +9,7 @@
 // admitted only when every piece matches, so every byte is still checked.
 // Threads are an effect (parakeet-face.c); which pieces exist, what each
 // covers and when the set is complete are decided here.
-#load "../../../coax/lib/crypto/sha256-kernel.coax";
+#load "@coax/crypto/sha256-kernel.coax";
 #authority;
 PKCH_SIZE :: 67108864;
 PKCH_BYTES :: 2508311120;

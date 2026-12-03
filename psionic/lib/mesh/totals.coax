@@ -3,8 +3,8 @@
 // supported features and free jobs=1 profile before constructing these DTOs.
 // This unit does not verify signatures or accept a verified bit. Trust lists
 // are explicit, empty by default. Totals describe buyer/checker claims.
-#load "../../../coax/lib/crypto/sha256.coax";
-#load "../../../coax/lib/kept.coax";
+#load "@coax/crypto/sha256.coax";
+#load "@coax/kept.coax";
 #authority;
 
 MT_BEACONS :: 32; MT_RECEIPTS :: 64; MT_CHECKS :: 128;

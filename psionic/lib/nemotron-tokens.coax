@@ -8,7 +8,7 @@
 // (ignore_merges) or the lowest-ranked adjacent pair is merged until none
 // is left. The same pattern and family as chapter 81's Tekken, written for
 // this file's own vocabulary and merge list.
-#load "../../coax/lib/nostr/json.coax";
+#load "@coax/nostr/json.coax";
 #load "../fixtures/nemotron-tokens.coax";
 
 // book:begin types

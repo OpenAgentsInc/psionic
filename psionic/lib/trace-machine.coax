@@ -1,5 +1,5 @@
 // A bounded integer stack machine whose output is its own execution trace.
-#load "../../coax/lib/crypto/sha256.coax";
+#load "@coax/crypto/sha256.coax";
 #load "../fixtures/trace-vectors.coax";
 #authority;
 

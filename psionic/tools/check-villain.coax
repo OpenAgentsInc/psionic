@@ -1,9 +1,9 @@
 // Bounded original-model dialogue experiment. No model download.
 #import "Basic";
-#load "../../coax/lib/sys/tool.coax";
-#load "../../coax/lib/sys/fs.coax";
-#load "../../coax/lib/sys/proc.coax";
-#load "../../coax/lib/json/json.coax";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/fs.coax";
+#load "@coax/sys/proc.coax";
+#load "@coax/json/json.coax";
 och_run :: (args:[]string,seconds:int,out:[]u8)->int {
     err:[65536]u8;r:=proc_run(args,seconds*1000,out,err[..]);if r.status!=0 || r.timed_out || r.cut {tool_errln(cast(string)err[0..<r.err_n]);tool_errln(cast(string)out[0..<r.out_n]);return -1;}return r.out_n;
 }

@@ -4,7 +4,7 @@
 #load "../lib/original-proposal.coax";
 #load "../lib/gptoss/weights.coax";
 #load "../lib/harmony/admission.coax";
-#load "../../coax/lib/sys/fs.coax";
+#load "@coax/sys/fs.coax";
 OdData :: struct {model:[32]u8;shard:[32]u8;ids:[2]int;original:[2][5760]u8;direction:[2880]f64;}
 OdCandidate :: struct {valid:bool;alpha:f64;scales:[2]int;row:[2]OwResult;digest:[32]u8;changed:int;norm2:f64;}
 od_path :: (stem:string,id:int,suffix:string,out:[]u8)->string {j:[1]Jo;b:[64]u8;jo_start(j[..],b[..]);jo_int(j[..],id);n:=0;for part:[4]string.["psionic/fixtures/original-edit/",stem,jo_text(j[..]),suffix] {for c:part {out[n]=c;n+=1;}}return cast(string)out[0..<n];}

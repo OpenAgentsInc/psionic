@@ -6,10 +6,10 @@
 #load "../lib/weight-space.coax";
 #load "../lib/weight-space-mlp.coax";
 #load "../fixtures/weight-space/fresh.coax";
-#load "../../coax/lib/sys/tool.coax";
-#load "../../coax/lib/sys/fs.coax";
-#load "../../coax/lib/sys/proc.coax";
-#load "../../coax/lib/json/json.coax";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/fs.coax";
+#load "@coax/sys/proc.coax";
+#load "@coax/json/json.coax";
 
 WlText :: struct {b:[16384]u8;n:int;}
 wl_add :: (o:[]WlText,s:string) {#assert o[0].n+s.count<=16384;for c:s {o[0].b[o[0].n]=c;o[0].n+=1;}}

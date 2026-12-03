@@ -39,13 +39,16 @@ if [[ -z "$coax" ]]; then
   fi
 fi
 [[ -x "$coax" ]] || { echo "ergo-metal-build.sh: coax not found at ${coax:-$repo/coax/bin/coax} (run coax/build.sh or set COAX)" >&2; exit 1; }
+coax_lib="$repo/coax/lib"
+if [[ ! -d "$coax_lib" ]]; then coax_lib="$(cd "$(dirname "$coax")/.." && pwd -P)/lib"; fi
+coax_pkg=(--pkg "coax=$coax_lib")
 out="${1:-$repo/psionic/build-ergo}"
 mkdir -p "$out/obj"
 
 pids=()
-"$coax" metal-compute "$repo/psionic/lib/ergo/metal-kernels.coax" --release > "$out/ergo-kernels.metal" & pids+=($!)
-"$coax" header "$repo/psionic/lib/ergo/quant-recipe.coax" -o "$out/obj/ergo-quant-recipe-gen.h" & pids+=($!)
-"$coax" lib "$repo/psionic/lib/ergo/quant-recipe.coax" --release -o "$out/obj/quant-recipe.o" & pids+=($!)
+"$coax" metal-compute "$repo/psionic/lib/ergo/metal-kernels.coax" "${coax_pkg[@]}" --release > "$out/ergo-kernels.metal" & pids+=($!)
+"$coax" header "$repo/psionic/lib/ergo/quant-recipe.coax" "${coax_pkg[@]}" -o "$out/obj/ergo-quant-recipe-gen.h" & pids+=($!)
+"$coax" lib "$repo/psionic/lib/ergo/quant-recipe.coax" "${coax_pkg[@]}" --release -o "$out/obj/quant-recipe.o" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 # Validate emitted Metal kernel source at build time whenever the macOS Metal toolchain is installed.

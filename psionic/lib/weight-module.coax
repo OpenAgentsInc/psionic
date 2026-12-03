@@ -12,7 +12,7 @@
 // Profile module-v1: chapter 229's blocks in binary64, at most 4 seams, the
 // linked residual within 64 slots and 32 layers.
 #load "gate-graph.coax";
-#load "../../coax/lib/crypto/sha256.coax";
+#load "@coax/crypto/sha256.coax";
 #authority;
 
 // Weakest first, so the weaker of two labels is the smaller.

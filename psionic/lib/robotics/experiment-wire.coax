@@ -1,6 +1,6 @@
 // psionic.robotics.experiment.v1: the one RXE1 codec. See docs/protocol/robotics-experiment-v1.md.
 #load "experiment-policy.coax";
-#load "../../../coax/lib/crypto/sha256.coax";
+#load "@coax/crypto/sha256.coax";
 #authority;
 RXW_HEAD :: 240;
 RXW_MAX :: 2096;

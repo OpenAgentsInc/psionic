@@ -1,7 +1,7 @@
 // Pinned NVIDIA SingleArm metadata and inert F32 excerpt admission. No Parquet
 // decoder, simulator adapter, controller scaling or real-robot execution.
 #load "singlearm-types.coax";
-#load "../../../coax/lib/json/json.coax";
+#load "@coax/json/json.coax";
 #load "singlearm-check-fixtures.coax";
 #authority;
 

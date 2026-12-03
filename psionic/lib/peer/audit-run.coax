@@ -8,7 +8,7 @@
 // sums it as a pairwise tree. Both add the bias last. Receipts and records
 // are this chapter's text layouts, not a published protocol.
 #load "audit.coax";
-#load "../../../coax/lib/crypto/hmac.coax";
+#load "@coax/crypto/hmac.coax";
 
 // book:begin stage
 PJ_IN :: 16;

@@ -1,7 +1,7 @@
 // Fixed numerical source: gear1, no activation, gains1/1000, zero joint springs.
 // The private raw clamp trusts finite admitted values and ordered finite bounds.
 #load "panda-actuation-types.coax";
-#load "../../../coax/lib/clip.coax";
+#load "@coax/clip.coax";
 #authority;
 #forall "actuation clamp exact endpoints and outside values preserve value and strict clip flag" side:0..<5 {
  values:=[5]f64.[-3,-2,0,4,5];r:=pa_clip(values[side],-2,4);#assert r.value==(ifx side==0 then -2.0 else ifx side==4 then 4.0 else values[side]);#assert r.clipped==(side==0 || side==4);

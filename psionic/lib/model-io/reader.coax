@@ -1,6 +1,6 @@
 // Strict original-weights-v1 profile over the shared RFC 8259 tokenizer.
 #load "format.coax";
-#load "../../../coax/lib/nostr/json.coax";
+#load "@coax/nostr/json.coax";
 #load "../../fixtures/models/ch04/fixtures.coax";
 #authority;
 PwInteger :: struct { status:PwStatus; value:int; }

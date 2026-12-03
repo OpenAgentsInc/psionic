@@ -9,8 +9,8 @@
 // Ch 234 replay (wx_replay_verify) and reporting honest side-by-side steps/s.
 // tool.sh: release
 #import "Basic";
-#load "../../coax/lib/sys/tool.coax";
-#load "../../coax/lib/sys/clock.coax";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/clock.coax";
 #load "../lib/wasm-benchmarks.coax";
 #load "../lib/wasm-exec.coax";
 

@@ -3,7 +3,7 @@
 // Admission here does not grant buyer/checker trust or prove private work.
 // Consumers must pin trust and ensure checker differs from buyer/provider.
 #load "../fleet/protocol.coax";
-#load "../../../coax/lib/nostr/jcs.coax";
+#load "@coax/nostr/jcs.coax";
 #authority;
 MrReceipt :: struct {ok:bool;buyer:string;provider:string;pylon:string;request:string;request_digest:string;result_digest:string;started_at:int;finished_at:int;created_at:int;}
 MrCheck :: struct {ok:bool;checker:string;receipt:string;provider:string;result_digest:string;method:string;created_at:int;verdict:int;}

@@ -1,6 +1,6 @@
 // Shared inert artifact export for the chapter 254 experiment tools.
 #load "../lib/construction-study.coax";
-#load "../../coax/lib/sys/fs.coax";
+#load "@coax/sys/fs.coax";
 ca_path :: (prefix:string,id:int,suffix:string,out:[]u8)->string {
     b:[64]u8;j:[1]Jo;jo_start(j[..],b[..]);jo_int(j[..],id);digits:=jo_text(j[..]);n:=0;
     for c:prefix {out[n]=c;n+=1;}for c:digits {out[n]=c;n+=1;}for c:suffix {out[n]=c;n+=1;}return cast(string)out[0..<n];

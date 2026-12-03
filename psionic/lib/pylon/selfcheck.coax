@@ -6,7 +6,7 @@
 // The served identity is gated too: a Pylon that served one identity refuses
 // to serve another unless the new one is declared. The doctor reports these
 // steps in order without publishing or recording anything.
-#load "../../../coax/lib/nostr/json.coax";
+#load "@coax/nostr/json.coax";
 #authority;
 
 PsStatus :: enum u8 {ok;header;line;identity;tolerance;cases;expect;}

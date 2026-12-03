@@ -2,8 +2,8 @@
 // Run with: coax/web/tool.sh psionic/tools/hull-bench.coax
 // tool.sh: release
 #import "Basic";
-#load "../../coax/lib/sys/tool.coax";
-#load "../../coax/lib/sys/clock.coax";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/clock.coax";
 #load "../lib/hull-tree.coax";
 
 HB_WRITES :: 1048576;

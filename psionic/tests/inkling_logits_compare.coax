@@ -7,8 +7,8 @@
 // Usage: coax/web/tool.sh psionic/tests/inkling_logits_compare.coax A.bin B.bin [--min-cos 0.99999]
 // tool.sh: release
 #import "Basic";
-#load "../../coax/lib/sys/tool.coax";
-#load "../../coax/lib/sys/fs.coax";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/fs.coax";
 
 ILC_CHUNK_FLOATS :: 4096;
 ILC_CHUNK_BYTES :: ILC_CHUNK_FLOATS * 4;

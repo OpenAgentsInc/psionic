@@ -3,7 +3,7 @@
 // header is at most 65,535 bytes and may list at most 16 tensors with dtypes F8_E4M3, F8_E8M0, F32 or
 // BF16; their spans must tile the payload exactly.
 #load "fp8.coax";
-#load "../../coax/lib/nostr/json.coax";
+#load "@coax/nostr/json.coax";
 #authority;
 
 FP8_FILE_TENSORS :: 16;

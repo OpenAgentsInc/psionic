@@ -11,7 +11,7 @@
 // matrices. The checks are psionic/tests/granite-kernel-checks.coax and the
 // CPU repeat, and granite_run compare holds the prompt in one call within
 // 1e-3 of the decoder fed a token at a time.
-#load "../../../coax/lib/compute/apple.coax";
+#load "@coax/compute/apple.coax";
 
 GR_T :: 64;      // threads in a product group
 GR_R :: 4;       // rows a product group writes

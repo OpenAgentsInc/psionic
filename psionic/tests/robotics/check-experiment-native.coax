@@ -1,6 +1,6 @@
 // Native effects reuse the same qualifier as construction; assertions stay in Coax.
 #import "Basic";
-#load "../../../coax/lib/sys/native-check.coax";
+#load "@coax/sys/native-check.coax";
 tool_main :: ()->int #export_c #effects(all) {
   args:[1]Args;if !args_load(args[..]) || args_count(args[..])>1 {return 2;}
   phase:=ifx args_count(args[..])==0 then "all" else args_at(args[..],0);

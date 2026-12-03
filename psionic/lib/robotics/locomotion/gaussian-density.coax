@@ -23,7 +23,7 @@
 }
 
 // Shared predicates only interpret raw numeric observations; no provenance seal.
-#load "../../../../coax/lib/ieee.coax";
+#load "@coax/ieee.coax";
 rgp_finite :: (bits:u64)->bool #effects(all) {return ieee_f64_finite(bits);}
 rgp_finite2 :: (a:u64,b:u64)->bool #effects(all) {return rgp_finite(a) && rgp_finite(b);}
 rgp_finite3 :: (a:u64,b:u64,c:u64)->bool #effects(all) {return rgp_finite(a) && rgp_finite(b) && rgp_finite(c);}

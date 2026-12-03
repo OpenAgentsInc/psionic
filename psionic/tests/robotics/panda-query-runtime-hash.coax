@@ -4,7 +4,7 @@
 // Private16MiB file profile, using the qualified streaming SHA contract.
 // Low-level sized helper is source-visible and requires admitted input/output
 // and1..1MiB chunk metadata; it is not a separate arbitrary-input gate.
-#load "../../../coax/lib/crypto/sha256.coax";
+#load "@coax/crypto/sha256.coax";
 #authority;
 PqhPlan :: struct {status:u32;full:int;tail:int;}
 #test "owned runtime file hash admission and integer chunk plan have exact boundaries" {

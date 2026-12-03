@@ -7,7 +7,7 @@
 // run.coax past the compiler's 64-unit source graph).
 #load "decision.coax";
 #load "relays.coax";
-#load "../../../coax/lib/crypto/sha256.coax";
+#load "@coax/crypto/sha256.coax";
 
 #test "SHA-256 of content is the x tag" {
     hex:[64]u8;#assert ph_digest("",hex[..]) && cast(string)hex[..]=="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" && !ph_digest("",hex[0..<63]);

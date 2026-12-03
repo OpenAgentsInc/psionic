@@ -4,7 +4,7 @@
 #load "original-edit-data.coax";
 #load "../lib/harmony.coax";
 #load "../lib/verdict.coax";
-#load "../../coax/lib/sys/tool.coax";
+#load "@coax/sys/tool.coax";
 OtMetric :: struct {total:int;complete:int;correct:int;tokens:int;limits:int;repeats:int;parse:int;loss:f64;confident:int;}
 ot_read :: (id:int,which:int)->OtMetric {
     source:=od_run_id(id);path:[1024]u8;bytes:[32768]u8;n:=fs_read(od_path("runs/",source*100+which,".json",path[..]),bytes[..]);#assert n>0;j:[1]Jv;nodes:[512]JvNode;#assert jv_parse(j[..],cast(string)bytes[0..<n],nodes[..]);

@@ -10,7 +10,7 @@
 // (psionic-tdt-v1).
 #load "conformer.coax";
 #load "tdt.coax";
-#load "../../coax/lib/json/json.coax";
+#load "@coax/json/json.coax";
 
 // book:begin types
 PkStatus :: enum u8 {ok;shape;audio;features;encoder;decoder;capacity;text;vocabulary;}

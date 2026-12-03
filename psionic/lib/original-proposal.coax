@@ -1,5 +1,5 @@
 // Bounded experimental readout-edit proposals; no quality authority.
-#load "../../coax/lib/json/json.coax";
+#load "@coax/json/json.coax";
 #authority;
 OpProposal :: struct {valid:bool;analysis:int;final:int;alpha:int;}
 #test "readout proposals are exactly three bounded JSON integers" {

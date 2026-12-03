@@ -6,7 +6,7 @@
 // psionic/fixtures/models/pins/*.json are this file's manifests, byte for byte.
 #load "decision-models.coax";
 #load "model-io/identity.coax";
-#load "../../coax/lib/nostr/json.coax";
+#load "@coax/nostr/json.coax";
 #authority;
 
 MpStatus :: enum u8 {ok;target;path;bytes;digest;scope;length;options;score;}

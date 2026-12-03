@@ -1,6 +1,6 @@
 // Bounded postfix proposal front end for chapter 229's existing compiler.
 #load "gate-graph.coax";
-#load "../../coax/lib/json/json.coax";
+#load "@coax/json/json.coax";
 #authority;
 CpStatus :: enum u8 {ok;shape;json;token;stack;type;}
 CpGraph :: struct {status:CpStatus;count:int;outputs:int;nodes:[100]GgNode;out:[4]int;}

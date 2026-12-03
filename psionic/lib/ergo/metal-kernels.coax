@@ -3,7 +3,7 @@
 // and dispatched over Metal 4 (`MTL4CommandQueue`, `MTL4ArgumentTable`, `MTLResidencySet`)
 // via `psionic/platform/metal-host.m`.
 
-#load "../../../coax/lib/compute/apple.coax";
+#load "@coax/compute/apple.coax";
 
 ER_NT256 :: 256;
 ER_NT128 :: 128;

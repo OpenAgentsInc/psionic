@@ -2,8 +2,8 @@
 // The caller supplies its expected embodiment; matching IDs alone never authorize a changed map.
 #load "experiment-types.coax";
 #load "locomotion/gaussian-density.coax"; // rgp_finite: reuse IEEE F64 admission
-#load "../../../coax/lib/crypto/bytes.coax";
-#load "../../../coax/lib/clip.coax";
+#load "@coax/crypto/bytes.coax";
+#load "@coax/clip.coax";
 #authority;
 #load "experiment-checks.coax" #test;
 

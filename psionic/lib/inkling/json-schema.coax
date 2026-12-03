@@ -15,7 +15,7 @@
 //
 // Checks:
 //   coax/bin/coax test psionic/lib/inkling/json-schema.coax
-#load "../../../coax/lib/json/json.coax";
+#load "@coax/json/json.coax";
 
 JS_KIND_ANY     :: 0;
 JS_KIND_OBJECT  :: 1;

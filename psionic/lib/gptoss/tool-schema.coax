@@ -1,7 +1,7 @@
 // gpt-oss-json-enum-v1: a finite root-object enum JSON schema. Canonical
 // serializations are supplied explicitly. Unsupported schemas are not widened.
 #load "types.coax";
-#load "../../../coax/lib/nostr/json.coax";
+#load "@coax/nostr/json.coax";
 #authority;
 GT_MASK_BUDGET :: 16777216;
 #test "finite schema admission requires complete flat JSON objects" {

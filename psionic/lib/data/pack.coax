@@ -5,7 +5,7 @@
 // resumed run needs only the cursor. Every document begins with PK_BOS; a
 // trainer never predicts a BOS, so no target crosses a document boundary.
 #load "../counter-rng.coax";
-#load "../../../coax/lib/crypto/sha256.coax";
+#load "@coax/crypto/sha256.coax";
 #load "../../fixtures/resume/reference.coax";
 #authority;
 PkStatus :: enum u8 {ok;shape;order;token;split;cursor;alias;hash;}

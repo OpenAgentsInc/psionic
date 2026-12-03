@@ -9,8 +9,8 @@
 // no-secret/no-invoice invariants, and truthful real_bitcoin_moved semantics.
 //   coax/bin/coax test psionic/lib/executor-wire.coax
 //   coax/bin/coax mutate psionic/lib/executor-wire.coax
-#load "../../coax/lib/json/shape.coax";
-#load "../../coax/lib/crypto/sha256-kernel.coax";
+#load "@coax/json/shape.coax";
+#load "@coax/crypto/sha256-kernel.coax";
 #authority;
 
 EXW_SCHEMA_MODULE :: "openagents.executor.module.v1alpha1";

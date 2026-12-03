@@ -9,8 +9,8 @@
 // a published contract: nothing here opens a socket. Lane, join and route
 // decisions are policy.coax's.
 #load "policy.coax";
-#load "../../../coax/lib/nostr/nip44-key.coax";
-#load "../../../coax/lib/crypto/xchacha20_poly1305.coax";
+#load "@coax/nostr/nip44-key.coax";
+#load "@coax/crypto/xchacha20_poly1305.coax";
 
 // book:begin frame
 // A frame: "P" "M", version 0, the lane, a 32-bit sequence number and the

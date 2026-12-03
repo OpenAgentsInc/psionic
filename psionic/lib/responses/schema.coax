@@ -1,5 +1,5 @@
 #load "types.coax";
-#load "../../../coax/lib/json/schema.coax";
+#load "@coax/json/schema.coax";
 #load "schema-checks.coax" #test;
 #authority;
 rs_tool_prompt :: (tools:[]RsTool,nodes:[]RsNode,out:[]u8)->int #export_c #effects(all) {

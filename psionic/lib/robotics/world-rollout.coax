@@ -8,8 +8,8 @@
 #load "../running-stats.coax";
 #load "locomotion/gaussian-sampling.coax";
 #load "locomotion/gae.coax";
-#load "../../../coax/lib/clip.coax";
-#load "../../../coax/lib/crypto/sha256.coax";
+#load "@coax/clip.coax";
+#load "@coax/crypto/sha256.coax";
 #authority;
 #load "world-rollout-checks.coax" #test;
 

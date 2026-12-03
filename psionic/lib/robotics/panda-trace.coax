@@ -1,6 +1,6 @@
 // Canonical512byte simulator records. SHA chains detect accidental changes;
 // they are not signatures or remote model/scene authentication.
-#load "../../../coax/lib/crypto/sha256.coax";
+#load "@coax/crypto/sha256.coax";
 #authority;
 PrStatus :: enum u8 {ok;shape;number;range;overlap;canonical;}
 PrSample :: struct {epoch:int;serial:int;tick:int;substep:int;flags:int;action:[7]u32;control:[9]u64;state:[45]u64;}

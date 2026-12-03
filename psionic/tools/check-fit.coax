@@ -6,8 +6,8 @@
 // synthetic IDX bytes. Dependency units (module, trainer, data/mnist) keep
 // their own gates. Each phase stays well under fifteen minutes.
 #import "Basic";
-#load "../../coax/lib/sys/tool.coax";
-#load "../../coax/lib/sys/proc.coax";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/proc.coax";
 
 cf_run :: (argv:[]string,seconds:int,out:[]u8)->int {
     err:[65536]u8;r:=proc_run(argv,seconds*1000,out,err[..]);

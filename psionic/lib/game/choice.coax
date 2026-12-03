@@ -1,6 +1,6 @@
 // A complete local decision distribution, decoded before a game's ticket can stage its enum.
 #authority;
-#load "../../../coax/lib/json/json.coax";
+#load "@coax/json/json.coax";
 #load "../../tests/game-choice-fixtures.coax";
 ChoiceReply :: struct { ok: bool; action: int; units: [8] int; }
 CHOICE_UNIT :: 1000000000;

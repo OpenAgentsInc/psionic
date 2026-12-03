@@ -1,8 +1,8 @@
 #import "Basic";
 #load "original-edit-data.coax";
 #load "../lib/optim/adamw.coax";
-#load "../../coax/lib/sys/tool.coax";
-#load "../../coax/lib/sys/proc.coax";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/proc.coax";
 #test "the channel-only fitting derivative agrees with independent central differences" {
     for z:[3]f64.[-4,1,7] {for t:[3]f64.[0.1,1,2] {for a:[3]f64.[-2,0,3] {
         hi:=log(1+exp(z-2*(a+1e-6)*t));lo:=log(1+exp(z-2*(a-1e-6)*t));#assert abs((hi-lo)/2e-6-od_channel_gradient(a,t,z))<1e-8;

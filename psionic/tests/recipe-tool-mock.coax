@@ -1,10 +1,10 @@
 // Controlled compiler effects for the recipe tool's CLI and byte checks.
 // It reads the existing fixtures; it performs no model evaluation.
 #import "Basic";
-#load "../../coax/lib/sys/tool.coax";
-#load "../../coax/lib/sys/fs.coax";
-#load "../../coax/lib/sys/proc.coax";
-#load "../../coax/lib/json/json.coax";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/fs.coax";
+#load "@coax/sys/proc.coax";
+#load "@coax/json/json.coax";
 tool_main :: () -> int #export_c #effects(all) {
   a: [1] Args; if !args_load(a[..]) { return 2; }
   mode_buf: [256] u8; mode := proc_getenv("RECIPE_TOOL_MODE", mode_buf[..]);

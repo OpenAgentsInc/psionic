@@ -10,7 +10,7 @@
 // rather than being patched. All or nothing: a refusal writes no parameter.
 #load "gpt.coax";
 #load "../model-io/weights.coax";
-#load "../../../coax/lib/crypto/sha256.coax";
+#load "@coax/crypto/sha256.coax";
 #load "../../fixtures/nanochat/build.coax";
 #load "../../fixtures/nanochat/cases.coax";
 #authority;

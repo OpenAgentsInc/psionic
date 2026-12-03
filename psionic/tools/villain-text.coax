@@ -3,8 +3,8 @@
 #import "Basic";
 #load "villain-data.coax";
 #load "../fixtures/verse-villain/veyr-v2.coax";
-#load "../../coax/lib/sys/tool.coax";
-#load "../../coax/lib/sys/proc.coax";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/proc.coax";
 vt_prompt :: (c:VwCase,question:string,out:[]u8)->string {
     j:[1]Jo;jo_start(j[..],out);jo_obj(j[..]);jo_key(j[..],"task");jo_str(j[..],ifx c.split==2 then "Answer the question directly, following its requested format. Return only the answer." else "Write one compelling spoken reply by this fictional MMORPG villain to the player. Return only dialogue, one to three sentences, at most60 words. No labels, quotes, stage directions or analysis. Respond to the player's point; do not recite a biography. Preserve current state and player agency. Invent sensory detail or metaphor, never new mechanics, timers or quest deadlines. Do not put a time/counting motif in every reply. Style examples show cadence, not current plot facts.");
     if c.split!=2 {jo_key(j[..],"name");jo_str(j[..],VEYR_V2.name);jo_key(j[..],"role");jo_str(j[..],VEYR_V2.role);jo_key(j[..],"knowledge");jo_str(j[..],VEYR_V2.knowledge);jo_key(j[..],"voice");jo_str(j[..],VEYR_V2.voice);jo_key(j[..],"examples");jo_arr(j[..]);for i:0..<4 {jo_obj(j[..]);jo_key(j[..],"player");jo_str(j[..],VEYR_V2_EXAMPLE_QUESTIONS[i]);jo_key(j[..],"Veyr");jo_str(j[..],VEYR_V2_EXAMPLE_REPLIES[i]);jo_end(j[..]);}jo_end(j[..]);jo_key(j[..],"encounter_state");jo_str(j[..],c.state);

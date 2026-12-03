@@ -1,10 +1,10 @@
 // Build the Coax streaming engine and file-backed Metaverse Engine consumer. Each
 // subprocess is bounded; no CUDA toolkit or Python is a runtime dependency.
 #import "Basic";
-#load "../../coax/lib/sys/tool.coax";
-#load "../../coax/lib/sys/args.coax";
-#load "../../coax/lib/sys/fs.coax";
-#load "../../coax/lib/sys/proc.coax";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/args.coax";
+#load "@coax/sys/fs.coax";
+#load "@coax/sys/proc.coax";
 IabPaths :: struct {data:[32768]u8;n:int;}
 iab_path :: (p:[]IabPaths,a:string,b:string)->string {at:=p[0].n;for c:a {p[0].data[p[0].n]=c;p[0].n+=1;}p[0].data[p[0].n]='/';p[0].n+=1;for c:b {p[0].data[p[0].n]=c;p[0].n+=1;}return cast(string)p[0].data[at..<p[0].n];}
 iab_run :: (args:[]string,out:[]u8,deadline:int)->int {

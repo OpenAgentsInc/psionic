@@ -11,7 +11,7 @@
 // Every kernel takes a batch of tokens: activations are [tokens, width], and
 // a kernel's work items are the tokens times one token's items. Decode is a
 // batch of one, so prefill and decode run the same code.
-#load "../../../coax/lib/compute/mma.coax";
+#load "@coax/compute/mma.coax";
 
 INK_T :: 64;
 INK_NT :: 256;

@@ -1,4 +1,4 @@
-#load "../../coax/lib/json/json.coax";
+#load "@coax/json/json.coax";
 choice_test_fixture :: (go: string, stop: string, selected: string, out: [] u8) -> string {
   o: [1] Jo; jo_start(o[..], out); jo_obj(o[..]);
   jo_key(o[..], "model"); jo_str(o[..], "m"); jo_key(o[..], "answers"); jo_obj(o[..]);

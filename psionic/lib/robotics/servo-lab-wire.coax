@@ -1,7 +1,7 @@
 // psionic.robotics.servo-lab.v1, inert finite SLV1 status/telemetry packets.
 // coax/bin/coax test psionic/lib/robotics/servo-lab-wire.coax
 #load "servo-lab.coax";
-#load "../../../coax/lib/crypto/sha256.coax";
+#load "@coax/crypto/sha256.coax";
 #authority;
 SLW_SIZE :: 312;
 RslPacket :: struct {config:RslConfig;status:RslStatus;revision:int;count:int;row:RslRow;}

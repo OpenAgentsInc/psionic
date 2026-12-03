@@ -1,7 +1,7 @@
 // Chapter 255's frozen tasks and exploratory measurements; no promotion.
 #load "original-window.coax";
 #load "gptoss/sampling.coax";
-#load "../../coax/lib/json/json.coax";
+#load "@coax/json/json.coax";
 OsCase :: struct {prompt:string;answer:string;target:bool;held:bool;}
 OsRun :: struct {ids:[128]int;count:int;prefix:int;complete:bool;correct:bool;parse:int;repeat:int;final:[4096]u8;final_n:int;milliseconds:int;}
 OS_CASES :: [54]OsCase.[

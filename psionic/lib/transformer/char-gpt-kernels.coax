@@ -15,7 +15,7 @@
 // two conversions into BF16 storage. Their numerical contract is below.
 //
 // Checks: coax test psionic/lib/transformer/char-gpt-kernels.coax
-#load "../../../coax/lib/compute/mma.coax";
+#load "@coax/compute/mma.coax";
 #load "../../tests/char-gpt-kernels-checks.coax";
 
 CK_T :: 256;      // threads of a product item

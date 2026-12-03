@@ -5,10 +5,10 @@
 // (layers * n * width f32), the prompt's logits (vocab f32), and for each step its token (i64) and
 // logits (vocab f32).
 #import "Basic";
-#load "../../coax/lib/sys/tool.coax";
-#load "../../coax/lib/sys/fs.coax";
-#load "../../coax/lib/sys/args.coax";
-#load "../../coax/lib/sys/proc.coax";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/fs.coax";
+#load "@coax/sys/args.coax";
+#load "@coax/sys/proc.coax";
 
 cxproc_self_path :: (out: [] u8) -> int #foreign #effects(all);
 

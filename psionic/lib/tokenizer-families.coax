@@ -1,4 +1,4 @@
-#load "../../coax/lib/nostr/json.coax";
+#load "@coax/nostr/json.coax";
 #load "../fixtures/tokenizer-families/ascii.coax";
 #authority;
 TfStatus :: enum u8 {ok;size;vocabulary;unsupported;}

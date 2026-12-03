@@ -1,5 +1,5 @@
 // Authenticated Cloud Run snapshot admission for a fleet image-only rollout.
-#load "../../coax/lib/json/json.coax";
+#load "@coax/json/json.coax";
 #authority;
 FR_PREFIX :: "us-central1-docker.pkg.dev/openagentsgemini/cloud-run-source-deploy/psionic-fleet@sha256:";
 #test "only exact immutable fleet image references are admitted" {

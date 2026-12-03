@@ -3,7 +3,7 @@
 // own their storage. Tensor names/profile borrow valid immutable strings for
 // the synchronous call only. A digest identifies bytes; it is not provenance,
 // a signature, a quality verdict or permission to deploy a model.
-#load "../../coax/lib/crypto/sha256.coax";
+#load "@coax/crypto/sha256.coax";
 #authority;
 
 // book:begin types

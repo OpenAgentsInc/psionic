@@ -1,6 +1,6 @@
 // Fixed local backend recovery. Readiness is an observation, never model admission.
 #load "fleet-watch.coax";
-#load "../../../coax/lib/nostr/json.coax";
+#load "@coax/nostr/json.coax";
 #authority;
 BwState :: struct {present:bool;unit:int;boot:string;invocation:string;started:int;seen:int;last:int;failures:int;}
 BwObs :: struct {unit:int;now:int;mono:int;start:int;end:int;boot:string;invocation:string;started:int;loaded:string;health:int;}

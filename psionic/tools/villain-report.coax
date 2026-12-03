@@ -1,6 +1,6 @@
 #import "Basic";
 #load "villain-data.coax";
-#load "../../coax/lib/sys/tool.coax";
+#load "@coax/sys/tool.coax";
 VrMetric :: struct {n:int;complete:int;tokens:int;prompt:int;words:int;over:int;repeat:int;correct:int;milliseconds:int;}
 vr_line :: (id:int,which:int,out:[]u8)->int {
     path:[1024]u8;raw:[65536]u8;stem:=ifx id==20 then "external/" else ifx id==21 then "external-initial/" else ifx id==22 then "external-second/" else "runs/";name:=vw_path(stem,ifx id>=20 then which else id*100+which,ifx id>=20 then ".response.json" else ".json",path[..]);n:=fs_read(name,raw[..]);#assert n>0;j:[1]Jv;nodes:[4096]JvNode;#assert jv_parse(j[..],cast(string)raw[0..<n],nodes[..]);return jv_str(j[0],jv_get(j[0],0,ifx id>=20 then "result" else "final"),out);

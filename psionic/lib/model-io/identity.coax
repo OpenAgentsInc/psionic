@@ -1,6 +1,6 @@
 // Exact original-byte identities via the existing checked streaming SHA-256 API.
 #load "format.coax";
-#load "../../../coax/lib/crypto/sha256.coax";
+#load "@coax/crypto/sha256.coax";
 #authority;
 
 #test "digest text and streaming bounds are explicit" {

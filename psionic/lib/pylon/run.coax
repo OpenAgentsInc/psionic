@@ -43,20 +43,20 @@
 #load "text.coax";
 #load "text-probe-policy.coax";
 #load "text-runtime.coax";
-#load "../../../coax/lib/nostr/nip19-core.coax";
+#load "@coax/nostr/nip19-core.coax";
 #load "host.coax";
 #load "queue.coax";
-#load "../../../coax/lib/nostr/event_sign.coax";
+#load "@coax/nostr/event_sign.coax";
 #load "selfcheck.coax";
-#load "../../../coax/lib/net/relay_conn.coax";
-#load "../../../coax/lib/nostr/relay.coax";
-#load "../../../coax/lib/crypto/entropy.coax";
-#load "../../../coax/lib/nostr/event.coax";
-#load "../../../coax/lib/nostr/nip44.coax";
-#load "../../../coax/lib/nostr/nip44-key.coax";
-#load "../../../coax/lib/nostr/nip42.coax";
-#load "../../../coax/lib/nostr/relay_read.coax";
-#load "../../../coax/lib/nostr/xp_keys.coax";
+#load "@coax/net/relay_conn.coax";
+#load "@coax/nostr/relay.coax";
+#load "@coax/crypto/entropy.coax";
+#load "@coax/nostr/event.coax";
+#load "@coax/nostr/nip44.coax";
+#load "@coax/nostr/nip44-key.coax";
+#load "@coax/nostr/nip42.coax";
+#load "@coax/nostr/relay_read.coax";
+#load "@coax/nostr/xp_keys.coax";
 
 // queue.coax names these PdCode and PdType values as integers.
 #assert PQ_NONE==cast(int)PdCode.none && PQ_BUSY==cast(int)PdCode.busy && PQ_TIMEOUT==cast(int)PdCode.timeout;

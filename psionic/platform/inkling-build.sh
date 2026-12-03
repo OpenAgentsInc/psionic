@@ -40,12 +40,15 @@ if [[ -z "$coax" ]]; then
   fi
 fi
 [[ -x "$coax" ]] || { echo "inkling-build.sh: coax not found at ${coax:-$repo/coax/bin/coax} (run coax/build.sh or set COAX)" >&2; exit 1; }
+coax_lib="$repo/coax/lib"
+if [[ ! -d "$coax_lib" ]]; then coax_lib="$(cd "$(dirname "$coax")/.." && pwd -P)/lib"; fi
+coax_pkg=(--pkg "coax=$coax_lib")
 out="${1:-$repo/psionic/build}"
 mkdir -p "$out/obj"
 
 pids=()
-"$coax" metal-compute "$repo/psionic/lib/inkling/kernels.coax" --release > "$out/inkling-kernels.metal" & pids+=($!)
-"$coax" c "$repo/psionic/lib/inkling/json-schema.coax" --release --library --header "$out/obj/json-schema.h" > "$out/obj/json-schema.c" & pids+=($!)
+"$coax" metal-compute "$repo/psionic/lib/inkling/kernels.coax" "${coax_pkg[@]}" --release > "$out/inkling-kernels.metal" & pids+=($!)
+"$coax" c "$repo/psionic/lib/inkling/json-schema.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/json-schema.h" > "$out/obj/json-schema.c" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 # Validate the emitted Metal kernel source at build time whenever the macOS Metal toolchain is installed,

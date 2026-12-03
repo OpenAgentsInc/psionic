@@ -1,8 +1,8 @@
 // Three text-only experimental subjects, not delegated coding agents.
 #import "Basic";
 #load "original-edit-data.coax";
-#load "../../coax/lib/sys/tool.coax";
-#load "../../coax/lib/sys/proc.coax";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/proc.coax";
 op_prompt :: (id:int,d:OdData) {
     print("Propose a bounded permanent readout weight edit for original GPT-OSS-20B, 2880 hidden dimensions. No tools. Return ONLY one JSON array [analysis_scale,final_scale,alpha]. Scales are integers0..2. ");
     if id<15 {print("Alpha MUST be0; no activation-derived direction is available in this arm. ");}else {print("Alpha is integer-4..4; it subtracts alpha*d from analysis and adds alpha*d to final. d is the mean normalized development channel activation, rescaled to length1/16. ");}

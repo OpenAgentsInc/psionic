@@ -3,7 +3,7 @@
 // Kept outside `#authority executor-release.coax` so verification & mutation
 // sweeps stay lightweight while CLI and E2E tools sign real secp256k1 releases.
 #load "executor-release.coax";
-#load "../../../coax/lib/crypto/schnorr_sign.coax";
+#load "@coax/crypto/schnorr_sign.coax";
 
 ersign_hex_ch :: (v: int) -> u8 #effects(all) {
   return ifx v < 10 then cast(u8) ('0' + v) else cast(u8) ('a' + (v - 10));

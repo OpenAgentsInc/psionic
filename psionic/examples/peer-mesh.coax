@@ -6,7 +6,7 @@
 // relay may tamper with are refused. Every clock is simulated.
 #import "Basic";
 #load "../lib/peer/link.coax";
-#load "../../coax/lib/nostr/hex.coax";
+#load "@coax/nostr/hex.coax";
 
 EX_HEAD :: 0; EX_A :: 1; EX_B :: 2; EX_OUT :: 3;
 EX_NOW :: 1791400100;                 // unix seconds, for beacons and invitations

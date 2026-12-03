@@ -5,7 +5,7 @@
 // round each value to its nearest code, or each group of 8 to its nearest
 // grid point; they are not llama.cpp's searches.
 #load "../fixtures/kquant-vectors.coax";
-#load "../../coax/lib/crypto/sha256.coax";
+#load "@coax/crypto/sha256.coax";
 
 // A table's entries as little-endian bytes, hashed, against the digest the
 // oracle recorded when it extracted the table from ggml-common.h.

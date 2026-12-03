@@ -1,5 +1,5 @@
 #load "gguf-types.coax";
-#load "../../coax/lib/nostr/json.coax";
+#load "@coax/nostr/json.coax";
 #authority;
 
 #test "GGUF integers and UTF8 string lengths refuse before slicing" {

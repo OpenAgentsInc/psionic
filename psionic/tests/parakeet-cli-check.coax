@@ -1,9 +1,9 @@
 // The built OpenAgents CLI against a separate child argv fixture. This
 // verifies dispatch, paths with spaces and refusal before any model effect.
 #import "Basic";
-#load "../../coax/lib/sys/tool.coax";
-#load "../../coax/lib/sys/fs.coax";
-#load "../../coax/lib/sys/proc.coax";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/fs.coax";
+#load "@coax/sys/proc.coax";
 tool_main :: ()->int #export_c #effects(all) {
  a:[1]Args;if !args_load(a[..]) || args_count(a[..])!=2 {return 2;}
  cli:=args_at(a[..],0);fixture:=args_at(a[..],1);tmpbuf:[1024]u8;tmp:=fs_temp("parakeet-cli",tmpbuf[..]);if tmp=="" {return 3;}

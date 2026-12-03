@@ -1,7 +1,7 @@
 // Offsets in NVIDIA's exact hash-pinned original F32 payload. Derived from
 // the 74,136-byte safetensors header at revision ebe59e5a; no converted weights.
 #load "../parakeet.coax";
-#load "../../../coax/lib/crypto/sha256-kernel.coax";
+#load "@coax/crypto/sha256-kernel.coax";
 #load "policy.coax";
 IAS_FILE_BYTES :: 2472413604;
 IAS_HEADER_BYTES :: 74144;

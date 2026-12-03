@@ -2,7 +2,7 @@
 // Degraded-Candidate Auto-Rollback & Tamper-Refusal Verifier (Executor W6.3, #13928).
 // tool.sh: run-steps 250000000
 #import "Basic";
-#load "../../coax/lib/sys/tool.coax";
+#load "@coax/sys/tool.coax";
 #load "../lib/peer/executor-release-sign.coax";
 #load "../lib/peer/executor-release-store.coax";
 

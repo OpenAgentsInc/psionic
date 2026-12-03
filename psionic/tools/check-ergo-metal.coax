@@ -1,9 +1,9 @@
 // Build and verify Psionic's Apple Silicon Metal 4 Ergo Sub-MoE + Ergo-dspark engine.
 // Usage: ./coax/web/tool.sh psionic/tools/check-ergo-metal.coax [build | test]
 #import "Basic";
-#load "../../coax/lib/sys/tool.coax";
-#load "../../coax/lib/sys/fs.coax";
-#load "../../coax/lib/sys/proc.coax";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/fs.coax";
+#load "@coax/sys/proc.coax";
 
 em_run :: (args:[]string, seconds:int, out:[]u8) -> int {
     err:[65536]u8;

@@ -1,5 +1,5 @@
 // Isolated constant rotor, not Panda/nonlinear-plant or motor admission.
-#load "../../../coax/lib/quantity.coax" as rpu;
+#load "@coax/quantity.coax" as rpu;
 RpdInertia :: struct @unit(mass=1,length=2,time=0,angle=-2,numerator=1,denominator=1) {}
 RpdDamping :: struct @unit(mass=1,length=2,time=-1,angle=-2,numerator=1,denominator=1) {}
 RpdStiffness :: struct @unit(mass=1,length=2,time=-2,angle=-2,numerator=1,denominator=1) {}

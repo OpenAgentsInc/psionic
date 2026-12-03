@@ -13,9 +13,9 @@
 // - `~/.openagents/models/executor/<sha256>/adapter.bin` Content-addressed compact delta payload
 // - `~/.openagents/pylon/state/`                      Local Pylon runtime state
 // - `~/.openagents/pylon/settlement/receipts.jsonl`   Append-only W2.1 SettlementReceipt log
-#load "../../../coax/lib/sys/fs.coax";
-#load "../../../coax/lib/sys/proc.coax";
-#load "../../../coax/lib/sys/clock.coax";
+#load "@coax/sys/fs.coax";
+#load "@coax/sys/proc.coax";
+#load "@coax/sys/clock.coax";
 #load "executor-release.coax";
 #load "settled-feed.coax";
 

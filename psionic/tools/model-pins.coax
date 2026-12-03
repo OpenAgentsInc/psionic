@@ -5,8 +5,8 @@
 // and 1 unless the synthetic toy file admits through mp_admit. No network.
 #import "Basic";
 #load "../lib/model-pins.coax";
-#load "../../coax/lib/sys/tool.coax";
-#load "../../coax/lib/sys/fs.coax";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/fs.coax";
 tool_main :: ()->int #export_c #effects(all) {
     args:[2]Args;
     if !args_load(args[..]) || args[0].n!=2 {tool_errln("usage: model-pins write|check DIR");return 2;}

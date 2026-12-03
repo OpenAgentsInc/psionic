@@ -3,7 +3,7 @@
 // request, decodes its NIP-DEC body into typed text decisions, checks every
 // NIP-DEC bound before a model is consulted, and writes every response head
 // and refusal. Strings borrow the body or the caller's arena; nothing allocates.
-#load "../../coax/lib/nostr/json.coax";
+#load "@coax/nostr/json.coax";
 #load "text.coax";
 #authority;
 // book:begin codes

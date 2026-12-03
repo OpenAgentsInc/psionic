@@ -7,8 +7,8 @@
 // 128-node static ceiling). Dense weight matrices (W_Q, W_K, W_V, W_O, W_up,
 // W_gate, W_down, W_out) serialize to and load from standard F64 safetensors
 // pinned by SHA-256 artifact digest.
-#load "../../coax/lib/crypto/sha256.coax";
-#load "../../coax/lib/encoding/json.coax";
+#load "@coax/crypto/sha256.coax";
+#load "@coax/encoding/json.coax";
 #authority;
 
 EV_VALUE_MAX :: 67108864;          // 2^26: operands within +/-2^26 keep products <= 2^52 < 2^53

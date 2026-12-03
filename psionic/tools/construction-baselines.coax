@@ -2,9 +2,9 @@
 #import "Basic";
 #load "construction-artifact.coax";
 #load "../fixtures/construction/trained.coax";
-#load "../../coax/lib/sys/tool.coax";
-#load "../../coax/lib/sys/fs.coax";
-#load "../../coax/lib/sys/proc.coax";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/fs.coax";
+#load "@coax/sys/proc.coax";
 
 cb_weights :: (task:int,p:[]f64)->CsCandidate {
     c:=CsCandidate.{valid=true,task=task,count=cn_count(cs_shape(task))};

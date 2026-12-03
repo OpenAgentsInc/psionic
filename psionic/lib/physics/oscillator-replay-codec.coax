@@ -1,5 +1,5 @@
 #load "oscillator-replay.coax";
-#load "../../../coax/lib/crypto/sha256.coax";
+#load "@coax/crypto/sha256.coax";
 #authority;
 
 #test "canonical OSRP bytes preserve the version inventory every field and destination tail" {

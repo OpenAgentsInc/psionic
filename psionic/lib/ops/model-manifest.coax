@@ -1,7 +1,7 @@
 // Download metadata comes from the same pinned target that admits execution.
 // The shell moves bytes; it cannot substitute a host-maintained model pin.
 #load "../decision-models.coax";
-#load "../../../coax/lib/nostr/json.coax";
+#load "@coax/nostr/json.coax";
 #authority;
 PmdAsset :: struct {ok:bool;name:string;sha256:string;bytes:int;}
 #test "the download plan shares its serving target and bounded context" {

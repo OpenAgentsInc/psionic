@@ -2,7 +2,7 @@
 // Public checked forward returns owned output. Inputs/weights are borrowed
 // immutable valid views for the call. No deployment or quality authority.
 #load "weight-edit.coax";
-#load "../../coax/lib/json/json.coax";
+#load "@coax/json/json.coax";
 #authority;
 // book:begin types
 CnShape :: struct {inputs:int;outputs:int;}
