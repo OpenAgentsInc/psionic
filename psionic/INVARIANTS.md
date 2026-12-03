@@ -2183,6 +2183,15 @@ parity.
   execute all 8 Track 1 single-512GB-Mac recipes natively on Metal 4, verified
   against `#authority kq_decode` (`rel_l2 < 1e-5`) and 2-layer Ergo+DSpark
   `B=1 == B=8` greedy parity on Apple Silicon under ASan/UBSan.
+- **Ergo Metal 4 Batched Prefill Ring Capacity & Dynamic-Range-Centered MMA32 (`#14245`)**:
+  `psionic/platform/ergo-metal.c` enforces `local_ring_slots >= local_win + prefill_chunk + 64`
+  before allocating local `SWA-512` BF16 KV rings so `er_qkv_prep_store` across a
+  `B = prefill_chunk` Metal 4 `am_matmul_bf16` chunk never wraps over earlier
+  positions' sliding window prior to `er_attn_gqa`, and `psionic/lib/ergo/metal-kernels.coax`
+  centers every token's activation dynamic range at `max |x_t| == 64.0`
+  (`er_prescale_fp16_nb` / `er_postscale_fp16_nb`) around `am_dot_q8_mma32_nb`
+  (`simdgroup_half8x8`) so outlier RMSNorm / post-`ReLU^2` channels never overflow
+  `FP16_MAX` (`65,504`).
 
 ## Quantized Olmicro Split-K FlashDecoding & FP32 GDN Recurrent State (#14272)
 

@@ -469,7 +469,7 @@ void ergo_metal_default_config(ErgoMetalConfig *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->recipe_id        = (int)COAX_ErQuantRecipe_maya_s;
     cfg->max_seq          = 32768;
-    cfg->local_ring_slots = 768;
+    cfg->local_ring_slots = 1536;
     cfg->prefill_chunk    = 512;
     cfg->spec_k           = 7;
     cfg->dynamic_dl_gate  = false;
@@ -830,6 +830,11 @@ int ergo_metal_open(const ErgoMetalConfig *cfg, ErgoMetalEngine **out_eng, char 
         }
     } else {
         eng->spec_k = 0;
+    }
+
+    /* Enforce SWA ring capacity >= local_win + prefill_chunk + 64 so EK_QKV_PREP_STORE across B=prefill_chunk never wraps over t=0's window before EK_ATTN_GQA! */
+    if (eng->local_ring_slots < eng->local_win + eng->prefill_chunk + 64) {
+        eng->local_ring_slots = eng->local_win + eng->prefill_chunk + 64;
     }
 
     /* Allocate local BF16 ring KV + global NoPE FP8 (E4M3 + UE8M0/32) KV + DSpark KV + scratch */
