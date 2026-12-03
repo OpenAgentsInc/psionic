@@ -1,2 +1,0 @@
-Alpha draft
-Alpha clause
