@@ -367,23 +367,37 @@ static char *read_text_file(const char *path, size_t *out_len) {
     return buf;
 }
 
-static int64_t query_mac_avail_ram_bytes(int64_t fallback) {
+static int64_t query_mac_avail_ram_bytes(const PmDeviceInfo *dev_info) {
+    int64_t fallback = (int64_t)dev_info->working_set_bytes;
     uint64_t memsize = 0;
     size_t mlen = sizeof(memsize);
     if (sysctlbyname("hw.memsize", &memsize, &mlen, NULL, 0) == 0 && memsize > 0) {
-        /* Unified memory reclaimable working ceiling for mmap'd read-only model pages + wired scratch */
+        /* Measure physical RAM & IOGPU headroom that IOMemoryDescriptor::prepare can wire WITHOUT swapping dirty anonymous heaps (prevents macOS 26 kIOReturnNoMemory kernel panic). */
         vm_size_t pg = 16384;
         host_page_size(mach_host_self(), &pg);
         vm_statistics64_data_t vm;
         mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
         if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &cnt) == KERN_SUCCESS) {
-            uint64_t wired = (uint64_t)vm.wire_count * (uint64_t)pg;
-            uint64_t comp  = (uint64_t)vm.compressor_page_count * (uint64_t)pg;
-            if (memsize > wired + comp + (4ULL << 30)) {
-                return (int64_t)(memsize - wired - comp);
+            uint64_t wired       = (uint64_t)vm.wire_count * (uint64_t)pg;
+            uint64_t reclaimable = ((uint64_t)vm.free_count + (uint64_t)vm.external_page_count + (uint64_t)vm.purgeable_count) * (uint64_t)pg;
+            const uint64_t os_floor = 6ULL << 30; /* 6 GiB mandatory unpinned reserve for Xnu + WindowServer */
+            uint64_t wireable_phys = (reclaimable > os_floor) ? (reclaimable - os_floor) : (16ULL << 20);
+
+            uint64_t wired_limit_mb = 0;
+            uint32_t wl32 = 0;
+            size_t wlen = sizeof(wired_limit_mb);
+            if (sysctlbyname("iogpu.wired_limit_mb", &wired_limit_mb, &wlen, NULL, 0) != 0) {
+                wlen = sizeof(wl32);
+                if (sysctlbyname("iogpu.wired_limit_mb", &wl32, &wlen, NULL, 0) == 0) wired_limit_mb = wl32;
             }
+            uint64_t iogpu_cap = (wired_limit_mb > 0) ? (wired_limit_mb * (1ULL << 20)) : (uint64_t)dev_info->working_set_bytes;
+            uint64_t iogpu_used = wired + (uint64_t)dev_info->allocated_bytes + (4ULL << 30);
+            uint64_t wireable_iogpu = (iogpu_cap > iogpu_used) ? (iogpu_cap - iogpu_used) : (16ULL << 20);
+
+            uint64_t safe_bytes = (wireable_phys < wireable_iogpu) ? wireable_phys : wireable_iogpu;
+            return (int64_t)safe_bytes;
         }
-        return (int64_t)memsize;
+        return (fallback < (int64_t)memsize) ? fallback : (int64_t)memsize;
     }
     return fallback;
 }
@@ -472,7 +486,7 @@ void ergo_metal_default_config(ErgoMetalConfig *cfg) {
     cfg->local_ring_slots = 1536;
     cfg->prefill_chunk    = 512;
     cfg->spec_k           = 7;
-    cfg->dynamic_dl_gate  = false;
+    cfg->dynamic_dl_gate  = true;
     cfg->bound_kl         = 0.20;
     cfg->bound_agreement  = 0.85;
 }
@@ -615,8 +629,8 @@ int ergo_metal_open(const ErgoMetalConfig *cfg, ErgoMetalEngine **out_eng, char 
         free(eng);
         return -1;
     }
-    /* Sample host RAM before wiring our own 65 zero-copy shards into MTLResidencySet! */
-    int64_t pre_open_avail_ram = query_mac_avail_ram_bytes((int64_t)eng->dev_info.working_set_bytes);
+    /* Sample wireable physical + IOGPU headroom before wrapping any zero-copy shards! */
+    int64_t pre_open_avail_ram = query_mac_avail_ram_bytes(&eng->dev_info);
 
     size_t src_len = 0;
     char *msl_raw = read_text_file(cfg->kernel_metal_path, &src_len);
@@ -704,7 +718,97 @@ int ergo_metal_open(const ErgoMetalConfig *cfg, ErgoMetalEngine **out_eng, char 
         size_t sz = eng->shard_maps[s].size;
         if ((uint64_t)sz > max_shard_b) max_shard_b = (uint64_t)sz;
         eng->weights_bytes += (uint64_t)sz;
-        if (pm_wrap(eng->shard_maps[s].base, sz, &eng->shard_bufs[s]) != PM_OK) {
+    }
+
+    char dpath[512];
+    if (cfg->dspark_path && cfg->dspark_path[0]) snprintf(dpath, sizeof(dpath), "%s", cfg->dspark_path);
+    else snprintf(dpath, sizeof(dpath), "%s/dspark.qpack", cfg->model_dir);
+    bool want_dspark = (access(dpath, R_OK) == 0);
+    if (want_dspark) {
+        if (!er_qpack_open(&eng->ds_map, dpath, err, err_cap)) {
+            ergo_metal_close(eng);
+            return -1;
+        }
+        eng->dspark_bytes = (uint64_t)eng->ds_map.size;
+        eng->has_dspark   = true;
+        eng->ds_layers    = (int)eng->ds_map.hdr->n_layers;
+    } else {
+        eng->spec_k = 0;
+    }
+
+    /* Enforce #authority er_metal_admit BEFORE calling pm_wrap/newBufferWithBytesNoCopy on ANY shard so tight RAM refuses with 0 bytes wired! */
+    {
+        const ErQpackEntry *wqkv_e = er_qpack_find(&eng->shard_maps[1], "attention.wqkv.weight");
+        int est_qkv_rows = wqkv_e ? (int)wqkv_e->dims[0] : (eng->hidden + 1024);
+        int est_kv_heads = (est_qkv_rows - eng->hidden) / (2 * ER_HEAD_DIM);
+        if (est_kv_heads < 1) est_kv_heads = 1;
+        size_t est_kv_dim = (size_t)est_kv_heads * ER_HEAD_DIM;
+        int est_ring = eng->local_ring_slots;
+        if (est_ring < eng->local_win + eng->prefill_chunk + 64) est_ring = eng->local_win + eng->prefill_chunk + 64;
+        int64_t pre_kv = 0;
+        for (int l = 0; l < eng->n_layers; l++) {
+            bool is_glob = (((l + 1) % 4) == 0) || (eng->n_layers < 4 && l == eng->n_layers - 1);
+            if (!is_glob) pre_kv += 2 * (int64_t)((size_t)est_ring * est_kv_dim * sizeof(uint16_t));
+            else pre_kv += 2 * (int64_t)((size_t)eng->max_seq * est_kv_dim + (size_t)eng->max_seq * (size_t)est_kv_heads * sizeof(uint32_t));
+        }
+        for (int dl = 0; dl < eng->ds_layers; dl++) {
+            pre_kv += 2 * (int64_t)((size_t)eng->max_seq * est_kv_dim * sizeof(uint16_t));
+        }
+        if (pre_kv < 4096) pre_kv = 4096;
+        int64_t pre_scratch = (eng->hidden == 8192) ? (int64_t)(512ULL << 20) : (int64_t)(8ULL << 20);
+        int64_t ws_pre   = (int64_t)eng->dev_info.working_set_bytes;
+        int64_t mbuf_pre = (int64_t)eng->dev_info.max_buffer_bytes;
+        int64_t fdisk_pre = query_mac_free_disk_bytes(cfg->model_dir);
+        double pre_kl = 0.08, pre_ag = 0.85;
+        bool pre_has_card = load_qz_card_metrics(cfg->model_dir, eng->num_experts, &pre_kl, &pre_ag);
+        int64_t pre_st = 0;
+        if (eng->hidden == 8192) {
+            if (!pre_has_card) {
+                if (err) snprintf(err, err_cap, "missing or incomplete qz_card.json in %s", cfg->model_dir);
+                ergo_metal_close(eng);
+                return -1;
+            }
+            pre_st = er_metal_admit_raw(
+                (int64_t)cfg->recipe_id, (int64_t)eng->n_layers, (int64_t)eng->num_experts,
+                (int64_t)eng->dspark_bytes, pre_kv, pre_scratch,
+                mbuf_pre, ws_pre, pre_open_avail_ram, 0, fdisk_pre,
+                true, pre_kl, pre_ag, cfg->bound_kl, cfg->bound_agreement
+            );
+        } else {
+            coax_t_ErQuantPlan plan;
+            memset(&plan, 0, sizeof(plan));
+            plan.status            = COAX_ErQuantStatus_ok;
+            plan.recipe            = (coax_t_ErQuantRecipe)cfg->recipe_id;
+            plan.n_layers          = eng->n_layers;
+            plan.num_experts       = eng->num_experts;
+            plan.total_bytes       = (int64_t)eng->weights_bytes;
+            plan.qpack_total_bytes = (int64_t)eng->weights_bytes;
+            plan.max_shard_bytes   = (int64_t)max_shard_b;
+            coax_t_ErMetalHost host = { mbuf_pre, ws_pre, pre_open_avail_ram, 0, fdisk_pre };
+            coax_t_QzCard card;
+            memset(&card, 0, sizeof(card));
+            card.status = 0; card.kl = pre_kl; card.kl_high = pre_kl;
+            card.agreement = pre_ag; card.agreement_low = pre_ag; card.promoted = true;
+            coax_t_QzBound bound = { cfg->bound_kl, cfg->bound_agreement };
+            pre_st = (int64_t)er_metal_admit(plan, (int64_t)eng->dspark_bytes, pre_kv, pre_scratch, host, card, bound).status;
+        }
+        if (pre_st != (int64_t)COAX_ErQuantStatus_ok) {
+            if (err) snprintf(err, err_cap,
+                              "er_metal_admit refused checkpoint BEFORE GPU wiring (status=%lld, weights=%.2f GiB, kv=%.2f GiB, ws=%.2f GiB, wireable_ram=%.2f GiB, free_disk=%.2f GiB, kl=%.4f, agree=%.4f; close memory-heavy apps or raise sysctl iogpu.wired_limit_mb)",
+                              (long long)pre_st,
+                              (double)eng->weights_bytes / (double)(1ULL << 30),
+                              (double)pre_kv / (double)(1ULL << 30),
+                              (double)ws_pre / (double)(1ULL << 30),
+                              (double)pre_open_avail_ram / (double)(1ULL << 30),
+                              (double)fdisk_pre / (double)(1ULL << 30),
+                              pre_kl, pre_ag);
+            ergo_metal_close(eng);
+            return -1;
+        }
+    }
+
+    for (int s = 0; s < eng->n_shards; s++) {
+        if (pm_wrap(eng->shard_maps[s].base, eng->shard_maps[s].size, &eng->shard_bufs[s]) != PM_OK) {
             if (err) snprintf(err, err_cap, "pm_wrap shard-%02d failed: %s", s, pm_log());
             ergo_metal_close(eng);
             return -1;
@@ -769,25 +873,14 @@ int ergo_metal_open(const ErgoMetalConfig *cfg, ErgoMetalEngine **out_eng, char 
         }
     }
 
-    /* Optional dspark.qpack zero-copy load */
-    char dpath[512];
-    if (cfg->dspark_path && cfg->dspark_path[0]) snprintf(dpath, sizeof(dpath), "%s", cfg->dspark_path);
-    else snprintf(dpath, sizeof(dpath), "%s/dspark.qpack", cfg->model_dir);
-
-    if (access(dpath, R_OK) == 0) {
-        if (!er_qpack_open(&eng->ds_map, dpath, err, err_cap)) {
-            ergo_metal_close(eng);
-            return -1;
-        }
-        eng->dspark_bytes = (uint64_t)eng->ds_map.size;
+    /* Optional dspark.qpack zero-copy wrap (already opened and pre-admitted above) */
+    if (want_dspark) {
         if (pm_wrap(eng->ds_map.base, eng->ds_map.size, &eng->ds_buf) != PM_OK) {
             if (err) snprintf(err, err_cap, "pm_wrap dspark failed: %s", pm_log());
             ergo_metal_close(eng);
             return -1;
         }
         pm_mark_readonly(eng->ds_buf);
-        eng->has_dspark = true;
-        eng->ds_layers  = (int)eng->ds_map.hdr->n_layers;
         const ErQpackMap *dm = &eng->ds_map;
         PmBuffer db = eng->ds_buf;
         if (!bind_qpack_view(dm, db, "fc.weight",                    false, &eng->ds_fc, err, err_cap) ||
@@ -1916,6 +2009,17 @@ static PmStatus encode_dspark_ctx_kv(ErgoMetalEngine *eng, PmBatch batch, int n_
                 CHK(encode_dspark_postscale(eng, batch, eng->buf_qkv, (int64_t)(dl * 2 + 1) * slice_bytes, kv_dim, n_ctx));
             }
             pm_barrier(batch);
+        } else if (n_ctx >= 16 && pm_is_m4() && (H % 32) == 0 &&
+                   (size_t)kv_dim * ((size_t)H / 2) <= eng->w_bf16_u32_cap) {
+            for (int dl = 0; dl < eng->ds_layers; dl++) {
+                const ErDSparkLayerBind *dsl = &eng->ds_l[dl];
+                int64_t k_off = (int64_t)(dl * 2 + 0) * slice_bytes;
+                int64_t v_off = (int64_t)(dl * 2 + 1) * slice_bytes;
+                CHK(encode_q8_proj_mode(eng, batch, dsl->wk, eng->buf_ctx_norm, 0, eng->buf_qkv, k_off, kv_dim, H, n_ctx, 0));
+                pm_barrier(batch);
+                CHK(encode_q8_proj_mode(eng, batch, dsl->wv, eng->buf_ctx_norm, 0, eng->buf_qkv, v_off, kv_dim, H, n_ctx, 0));
+                pm_barrier(batch);
+            }
         } else {
             /* Launch all 2 * ds_layers wk/wv projections into disjoint slices of idle buf_qkv in ONE concurrent wave! */
             for (int dl = 0; dl < eng->ds_layers; dl++) {
@@ -2455,6 +2559,9 @@ int ergo_metal_generate(
 
         double tc1 = tc0;
         int k_prim = (K_max > 7) ? 7 : K_max;
+        if (eng->dynamic_dl_gate && in_think && cycles >= 2 && eng->ema_emp_alpha < 0.58 && k_prim > 3) {
+            k_prim = 3;
+        }
         int k_ver  = lookup_hit ? lookup_k : k_prim;
 
         int tree_parent[B_VERIFY_MAX];
@@ -2525,8 +2632,9 @@ int ergo_metal_generate(
                 last_expected = dlc_prosp.expected;
             }
             k_ver = k_prim;
-            if (dlc_sunk.status == 0 && eng->dynamic_dl_gate) {
-                k_ver = (dlc_sunk.k >= 0 && dlc_sunk.k <= k_prim) ? (int)dlc_sunk.k : k_prim;
+            if (dlc_sunk.status == 0 && eng->dynamic_dl_gate && in_think) {
+                int ks = (int)dlc_sunk.k;
+                if (ks >= 3 && ks < k_ver) k_ver = ks;
             }
             chosen_k_last = ch102_opt_k;
 
@@ -3237,6 +3345,7 @@ int main(int argc, char **argv) {
     int serve_port          = 8092;
     bool serve_mode         = false;
     bool parity_bench       = false;
+    bool dl_gate_explicit   = false;
     bool cli_think          = true;
     int max_new             = 100;
 
@@ -3250,8 +3359,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--max-new") == 0 && i + 1 < argc) max_new = atoi(argv[++i]);
         else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) cfg.max_seq = atoi(argv[++i]);
         else if (strcmp(argv[i], "--spec-k") == 0 && i + 1 < argc) cfg.spec_k = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--dl-gate") == 0) cfg.dynamic_dl_gate = true;
-        else if (strcmp(argv[i], "--no-dl-gate") == 0) cfg.dynamic_dl_gate = false;
+        else if (strcmp(argv[i], "--dl-gate") == 0) { cfg.dynamic_dl_gate = true; dl_gate_explicit = true; }
+        else if (strcmp(argv[i], "--no-dl-gate") == 0) { cfg.dynamic_dl_gate = false; dl_gate_explicit = true; }
         else if (strcmp(argv[i], "--no-think") == 0) cli_think = false;
         else if (strcmp(argv[i], "--prefill-chunk") == 0 && i + 1 < argc) cfg.prefill_chunk = atoi(argv[++i]);
         else if (strcmp(argv[i], "--serve") == 0) serve_mode = true;
@@ -3327,6 +3436,7 @@ int main(int argc, char **argv) {
 
     if (parity_bench) {
         int k_target = (cfg.spec_k > 0) ? cfg.spec_k : 7;
+        bool bench_dl_gate = dl_gate_explicit ? cfg.dynamic_dl_gate : false;
         std::vector<int32_t> out_k0((size_t)max_new), out_k7((size_t)max_new);
         int n0 = 0, n7 = 0, nw = 0;
         ErgoGenStats st0, st7, st_turn2, st_warm;
@@ -3334,7 +3444,7 @@ int main(int argc, char **argv) {
         /* Fault in zero-copy mmap pages across all 32 experts on a 16-token warmup pass so steady-state decode is measured cleanly */
         std::vector<int32_t> out_warm(18);
         ergo_metal_reset_kv(eng);
-        ergo_metal_set_spec(eng, k_target, cfg.dynamic_dl_gate);
+        ergo_metal_set_spec(eng, k_target, bench_dl_gate);
         (void)ergo_metal_generate(eng, prompt_ids.data(), (int)prompt_ids.size(), 16, out_warm.data(), &nw, &st_warm, NULL, NULL, err, sizeof(err));
 
         ergo_metal_reset_kv(eng);
@@ -3346,7 +3456,7 @@ int main(int argc, char **argv) {
         }
 
         ergo_metal_reset_kv(eng);
-        ergo_metal_set_spec(eng, k_target, cfg.dynamic_dl_gate);
+        ergo_metal_set_spec(eng, k_target, bench_dl_gate);
         if (ergo_metal_generate(eng, prompt_ids.data(), (int)prompt_ids.size(), max_new, out_k7.data(), &n7, &st7, NULL, NULL, err, sizeof(err)) != 0) {
             fprintf(stderr, "[parity-bench] spec_k=%d failed: %s\n", k_target, err);
             ergo_metal_close(eng);

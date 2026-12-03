@@ -3912,7 +3912,7 @@ er_dspark_markov_argmax_s1 :: (
                 s1 := am_simd_sum(a1);
                 if lane == 0 {
                     lv0 := base_logits[lb + r0] + s0;
-                    if do_pen != 0 {
+                    if do_pen != 0 && r0 >= 256 {
                         cnt0 := cast(int)seen_cnt[r0];
                         if cnt0 > 0 {
                             if rep_p > 1.0f32 { lv0 = ifx lv0 > 0.0f32 then lv0 / rep_p else lv0 * rep_p; }
@@ -3925,7 +3925,7 @@ er_dspark_markov_argmax_s1 :: (
 
                     if has_r1 {
                         lv1 := base_logits[lb + r1] + s1;
-                        if do_pen != 0 {
+                        if do_pen != 0 && r1 >= 256 {
                             cnt1 := cast(int)seen_cnt[r1];
                             if cnt1 > 0 {
                                 if rep_p > 1.0f32 { lv1 = ifx lv1 > 0.0f32 then lv1 / rep_p else lv1 * rep_p; }

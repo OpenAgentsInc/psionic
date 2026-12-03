@@ -114,7 +114,6 @@ PmStatus pm_open(PmDeviceInfo *info) {
                             [m4_res addAllocation:m4_errors[s]];
                         }
                         [m4_res commit];
-                        [m4_res requestResidency];
                         [m4_queue addResidencySet:m4_res];
                         [queue addResidencySet:m4_res];
                         m4_res_dirty = 0;
@@ -522,7 +521,6 @@ void pm_commit_residency(void) {
         if (m4_enabled && m4_res_dirty) {
             if (@available(macOS 26.0, *)) {
                 [m4_res commit];
-                [m4_res requestResidency];
                 m4_res_dirty = 0;
             }
         }

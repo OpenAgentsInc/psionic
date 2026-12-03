@@ -986,8 +986,9 @@ static std::string ergo_format_chat(
                 out += tools_block;
                 tools_pending = false;
             }
-            /* Keep tool-completion provenance inside Ergo's 512-token SWA local window on long outputs (#14245). */
-            if ((role == "tool" || role == "function") && body.size() > 512) {
+            /* Keep tool-completion provenance inside Ergo's 512-token SWA local window (#14245). */
+            if ((role == "tool" || role == "function") && !body.empty() &&
+                (body.size() > 512 || (tool_sig && !tool_sig->empty()))) {
                 out += "\n[End of CodeExecutor output";
                 if (tool_sig && !tool_sig->empty()) {
                     out += " for ";
@@ -997,6 +998,16 @@ static std::string ergo_format_chat(
             }
         }
         out += "<ctrl100>";
+    };
+
+    auto is_harness_meta_user = [](const EjVal &m) -> bool {
+        const EjVal *rv = m.get("role");
+        if (!rv || rv->type != EJ_STR || rv->sval != "user") return false;
+        std::string txt = ergo_text_of(m.get("content"));
+        size_t p = 0;
+        while (p < txt.size() && (txt[p] == ' ' || txt[p] == '\t' || txt[p] == '\n' || txt[p] == '\r')) p++;
+        return (txt.compare(p, 17, "<system-reminder>") == 0 ||
+                txt.compare(p, 14, "<context_delta") == 0);
     };
 
     bool has_sys = false;
@@ -1015,22 +1026,31 @@ static std::string ergo_format_chat(
     }
 
     if (messages && messages->type == EJ_ARR) {
-        bool answered = false;
         for (size_t i = 0; i < messages->arr.size(); i++) {
             const EjVal &m = messages->arr[i];
             const EjVal *rv = m.get("role");
             std::string role = (rv && rv->type == EJ_STR) ? rv->sval : "user";
-            if ((role == "tool" || role == "function") && answered) continue;
-            answered = false;
             emit_turn(role, &m);
             const EjVal *tcs = m.get("tool_calls");
             if (role == "assistant" && tcs && tcs->type == EJ_ARR && !tcs->arr.empty()) {
-                answered = true;
                 std::vector<const EjVal *> results;
-                for (size_t j = i + 1; j < messages->arr.size(); j++) {
+                size_t j = i + 1;
+                for (; j < messages->arr.size(); j++) {
                     const EjVal *rj = messages->arr[j].get("role");
                     if (!rj || (rj->sval != "tool" && rj->sval != "function")) break;
                     results.push_back(&messages->arr[j]);
+                }
+                std::vector<const EjVal *> meta_users;
+                size_t k = j;
+                if (!results.empty()) {
+                    for (; k < messages->arr.size(); k++) {
+                        if (!is_harness_meta_user(messages->arr[k])) break;
+                        meta_users.push_back(&messages->arr[k]);
+                    }
+                }
+                /* Emit harness <system-reminder>/<context_delta> blocks BEFORE CodeExecutor so tool outputs stay inside SWA-512! */
+                for (const EjVal *mu : meta_users) {
+                    emit_turn("user", mu);
                 }
                 std::vector<std::string> call_ids;
                 std::vector<std::string> call_sigs;
@@ -1057,6 +1077,9 @@ static std::string ergo_format_chat(
                     if (std::find(call_ids.begin(), call_ids.end(), sv) == call_ids.end()) {
                         emit_turn("tool", res, fallback_sig.empty() ? nullptr : &fallback_sig);
                     }
+                }
+                if (k > i + 1) {
+                    i = k - 1;
                 }
             }
         }
