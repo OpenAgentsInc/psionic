@@ -96,6 +96,7 @@ typedef struct {
     bool mxfp4_f8e5m2_ep;               /* true => lossless 2^6-biased f8E5M2 NN EP weights + col-sharded sh_dn */
     int64_t ep_ways;                    /* global replicas for EP MoE (0 or tp_ways => pure TP; e.g. 64/128/256) */
     bool bf16_kv;                       /* true => allocate/upload Ergo KV caches in BF16 instead of F32 */
+    bool fp8_dense;                     /* true => 2^5-biased f8E4M3FN dense/attn/shared/lm_head weights */
 } PtErgoLoadOptions;
 
 typedef struct {
@@ -104,7 +105,9 @@ typedef struct {
     int64_t ep_ways;                            /* global EP replica count (defaults to cfg.tp_ways) */
     bool bf16_kv;                               /* true => KV caches stored in BF16 */
     bool mxfp4_f8e5m2_ep;                       /* true => MoE weights uploaded as NN f8E5M2 EP */
+    bool fp8_dense;                             /* true => dense/attn/shared/lm_head uploaded as f8E4M3FN */
     uint64_t f8e5m2_overflow_count;             /* count of MXFP4 values clamped at f8E5M2 max (expect 0) */
+    uint64_t f8e4m3_overflow_count;             /* count of BF16 weights clamped at f8E4M3FN 448/32=14.0 */
     size_t num_local_devs;                      /* local addressable device count (<= ep_ways) */
     PtReplicatedBuffer slots[PT_ERGO_NUM_ARGS]; /* slots 2..46 populated on load */
     PtMemoryLayout kv_layouts[4];               /* optional saved layouts for slots 4..7 */
@@ -155,11 +158,14 @@ typedef struct {
     int64_t ep_ways;                    /* global replica count when > cfg->tp_ways (uses rep % tp_ways) */
     bool bf16_kv;                       /* true => DSpark KV caches in BF16 instead of F32 */
     bool replicate_markov_w1;           /* true => upload full [vocab, R] BF16 markov_w1 replicated */
+    bool fp8_dspark;                    /* true => unbiased IEEE f8E4M3FN DSpark layer weights (max=448.0) */
 } PtDsparkLoadOptions;
 
 typedef struct {
     PtDsparkLoaderConfig cfg;
     bool bf16_kv;
+    bool fp8_dspark;
+    uint64_t f8e4m3_overflow_count;
     size_t num_local_devs;
     PtReplicatedBuffer slots[PT_DSPARK_NUM_SLOTS];
     PtMemoryLayout kv_layouts[2];       /* optional saved layouts for K/V caches */
@@ -171,6 +177,13 @@ typedef struct {
    unscale dot output by 2^-6 = 0.015625f). Returns encoded f8E5M2 byte; sets *overflow=1 on clamp. */
 uint8_t pt_ergo_mxfp4_to_f8e5m2_bias6(uint8_t nibble, uint8_t ue8m0_scale, int *overflow);
 float pt_ergo_f8e5m2_to_f32(uint8_t f8);
+
+/* Exact round-to-nearest-even BF16 -> IEEE f8E4M3FN conversion (never emits NaN 0x7F/0xFF).
+   bias5 scales by 2^5 (max 14.0, unscale by 0.03125f) for Ergo dense weights;
+   unbiased uses scale 1.0 (max 448.0, no unscale) for DSpark weights. */
+uint8_t pt_ergo_bf16_to_f8e4m3_bias5(uint16_t bf16, int *overflow);
+uint8_t pt_ergo_bf16_to_f8e4m3_unbiased(uint16_t bf16, int *overflow);
+float pt_ergo_f8e4m3_to_f32(uint8_t f8);
 
 /* Precompute F32 branch_gate & residual_gate from F32 residual.scale in float64. */
 void pt_ergo_precompute_residual_gate(const float *weight, size_t n,

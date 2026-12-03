@@ -1549,34 +1549,265 @@ PtStatus pt_compile_mlir(const char *mlir_code, size_t mlir_len,
     return PT_OK;
 }
 
-PtStatus pt_compile_mlir_pmap(const char *mlir_code, size_t mlir_len,
-                              int num_replicas, PtExecutable *out_exec, double *seconds) {
+typedef struct {
+    int64_t id;
+    int process_index;
+    int x, y, z, core;
+    int has_coords;
+    int64_t major_key;
+    int64_t minor_key;
+} PtTopoDev;
+
+static int pt_topo_dev_cmp(const void *a, const void *b) {
+    const PtTopoDev *da = (const PtTopoDev *)a;
+    const PtTopoDev *db = (const PtTopoDev *)b;
+    if (da->major_key != db->major_key) return da->major_key < db->major_key ? -1 : 1;
+    if (da->minor_key != db->minor_key) return da->minor_key < db->minor_key ? -1 : 1;
+    if (da->id != db->id) return da->id < db->id ? -1 : 1;
+    return 0;
+}
+
+PtStatus pt_build_topology_device_ids(int tp_ways, int64_t *out_ids, size_t cap,
+                                      size_t *out_count) {
+    if (!g_tpu.ready) return PT_ABSENT;
+    if (!out_ids || !out_count || tp_ways < 1) return PT_ARGUMENT;
+    size_t n = g_tpu.num_devices;
+    if (n == 0 || !g_tpu.devices) {
+        n = g_tpu.num_addressable_devices;
+        if (n == 0 || n > cap) return PT_ARGUMENT;
+        for (size_t i = 0; i < n; i++) {
+            int did = (int)i;
+            (void)pt_device_id((int)i, &did);
+            out_ids[i] = (int64_t)did;
+        }
+        *out_count = n;
+        return PT_OK;
+    }
+    if (n > cap) return PT_ARGUMENT;
+
+    PtTopoDev *devs = (PtTopoDev *)calloc(n, sizeof(PtTopoDev));
+    if (!devs) return PT_MEMORY;
+
+    int all_have_coords = 1;
+    int max_x = 0, max_y = 0, max_z = 0, max_core = 0;
+    int max_proc = 0;
+
+    for (size_t i = 0; i < n; i++) {
+        devs[i].id = (int64_t)i;
+        devs[i].process_index = (int)(i / (g_tpu.num_addressable_devices > 0 ? g_tpu.num_addressable_devices : 1));
+        if (!PT_API_HAS(g_tpu.api, PJRT_Device_GetDescription)) {
+            all_have_coords = 0;
+            continue;
+        }
+        PJRT_Device_GetDescription_Args dga;
+        memset(&dga, 0, sizeof dga);
+        dga.struct_size = PJRT_Device_GetDescription_Args_STRUCT_SIZE;
+        dga.device = g_tpu.devices[i];
+        if (pt_consume_error(g_tpu.api->PJRT_Device_GetDescription(&dga),
+                             "PJRT_Device_GetDescription(topo)", PT_DEVICE) != PT_OK ||
+            !dga.device_description) {
+            all_have_coords = 0;
+            continue;
+        }
+        if (PT_API_HAS(g_tpu.api, PJRT_DeviceDescription_Id)) {
+            PJRT_DeviceDescription_Id_Args ia;
+            memset(&ia, 0, sizeof ia);
+            ia.struct_size = PJRT_DeviceDescription_Id_Args_STRUCT_SIZE;
+            ia.device_description = dga.device_description;
+            if (pt_consume_error(g_tpu.api->PJRT_DeviceDescription_Id(&ia),
+                                 "PJRT_DeviceDescription_Id(topo)", PT_DEVICE) == PT_OK) {
+                devs[i].id = (int64_t)ia.id;
+            }
+        }
+        if (PT_API_HAS(g_tpu.api, PJRT_DeviceDescription_ProcessIndex)) {
+            PJRT_DeviceDescription_ProcessIndex_Args pa;
+            memset(&pa, 0, sizeof pa);
+            pa.struct_size = PJRT_DeviceDescription_ProcessIndex_Args_STRUCT_SIZE;
+            pa.device_description = dga.device_description;
+            if (pt_consume_error(g_tpu.api->PJRT_DeviceDescription_ProcessIndex(&pa),
+                                 "PJRT_DeviceDescription_ProcessIndex(topo)", PT_DEVICE) == PT_OK) {
+                devs[i].process_index = pa.process_index;
+            }
+        }
+        if (devs[i].process_index > max_proc) max_proc = devs[i].process_index;
+
+        if (PT_API_HAS(g_tpu.api, PJRT_DeviceDescription_Attributes)) {
+            PJRT_DeviceDescription_Attributes_Args aa;
+            memset(&aa, 0, sizeof aa);
+            aa.struct_size = PJRT_DeviceDescription_Attributes_Args_STRUCT_SIZE;
+            aa.device_description = dga.device_description;
+            if (pt_consume_error(g_tpu.api->PJRT_DeviceDescription_Attributes(&aa),
+                                 "PJRT_DeviceDescription_Attributes(topo)", PT_DEVICE) == PT_OK &&
+                aa.attributes) {
+                for (size_t k = 0; k < aa.num_attributes; k++) {
+                    const PJRT_NamedValue *nv = &aa.attributes[k];
+                    if (!nv->name) continue;
+                    if (nv->name_size == 6 && memcmp(nv->name, "coords", 6) == 0 &&
+                        nv->type == PJRT_NamedValue_kInt64List && nv->int64_array_value &&
+                        nv->value_size >= 2) {
+                        devs[i].x = (int)nv->int64_array_value[0];
+                        devs[i].y = (int)nv->int64_array_value[1];
+                        devs[i].z = nv->value_size >= 3 ? (int)nv->int64_array_value[2] : 0;
+                        devs[i].has_coords = 1;
+                    } else if (nv->name_size == 12 && memcmp(nv->name, "core_on_chip", 12) == 0 &&
+                               nv->type == PJRT_NamedValue_kInt64) {
+                        devs[i].core = (int)nv->int64_value;
+                    }
+                }
+            }
+        }
+        if (!devs[i].has_coords) {
+            all_have_coords = 0;
+        } else {
+            if (devs[i].x > max_x) max_x = devs[i].x;
+            if (devs[i].y > max_y) max_y = devs[i].y;
+            if (devs[i].z > max_z) max_z = devs[i].z;
+            if (devs[i].core > max_core) max_core = devs[i].core;
+        }
+    }
+
+    size_t n_local = g_tpu.num_addressable_devices > 0 ? g_tpu.num_addressable_devices : 1;
+    int nx = max_x + 1, ny = max_y + 1, nz = max_z + 1, ncores = max_core + 1;
+
+    if (!all_have_coords || (size_t)tp_ways <= n_local ||
+        (size_t)nx * (size_t)ny * (size_t)nz * (size_t)ncores != n) {
+        /* Host-major ordering: guarantees every group of tp_ways <= n_local devices stays 100%
+           inside a single physical host (0 inter-host optical hops!), while ordering hosts by
+           their physical min (z, y, x) torus coordinates when available. */
+        int n_procs = max_proc + 1;
+        int *hmin_x = (int *)malloc((size_t)n_procs * sizeof(int));
+        int *hmin_y = (int *)malloc((size_t)n_procs * sizeof(int));
+        int *hmin_z = (int *)malloc((size_t)n_procs * sizeof(int));
+        if (hmin_x && hmin_y && hmin_z) {
+            for (int p = 0; p < n_procs; p++) {
+                hmin_x[p] = 1000000;
+                hmin_y[p] = 1000000;
+                hmin_z[p] = 1000000;
+            }
+            for (size_t i = 0; i < n; i++) {
+                int p = devs[i].process_index;
+                if (p >= 0 && p < n_procs && devs[i].has_coords) {
+                    if (devs[i].x < hmin_x[p]) hmin_x[p] = devs[i].x;
+                    if (devs[i].y < hmin_y[p]) hmin_y[p] = devs[i].y;
+                    if (devs[i].z < hmin_z[p]) hmin_z[p] = devs[i].z;
+                }
+            }
+            for (size_t i = 0; i < n; i++) {
+                int p = devs[i].process_index;
+                if (all_have_coords && p >= 0 && p < n_procs && hmin_x[p] < 1000000) {
+                    devs[i].major_key = (((int64_t)hmin_z[p] * 256 + (int64_t)hmin_y[p]) * 256 +
+                                         (int64_t)hmin_x[p]) * 65536 + (int64_t)p;
+                    devs[i].minor_key = (((int64_t)devs[i].z * 256 + (int64_t)devs[i].y) * 256 +
+                                         (int64_t)devs[i].x) * 16 + (int64_t)devs[i].core;
+                } else {
+                    devs[i].major_key = (int64_t)p;
+                    devs[i].minor_key = devs[i].id;
+                }
+            }
+        } else {
+            for (size_t i = 0; i < n; i++) {
+                devs[i].major_key = (int64_t)devs[i].process_index;
+                devs[i].minor_key = devs[i].id;
+            }
+        }
+        free(hmin_x);
+        free(hmin_y);
+        free(hmin_z);
+    } else {
+        /* Multi-host compact physical 2D/3D sub-cube tiling aligned with host footprints! */
+        int hdx = 1, hdy = 1, hdz = 1;
+        {
+            int p0 = devs[0].process_index;
+            int minx = devs[0].x, maxx = devs[0].x;
+            int miny = devs[0].y, maxy = devs[0].y;
+            int minz = devs[0].z, maxz = devs[0].z;
+            for (size_t i = 1; i < n; i++) {
+                if (devs[i].process_index != p0) continue;
+                if (devs[i].x < minx) minx = devs[i].x;
+                if (devs[i].x > maxx) maxx = devs[i].x;
+                if (devs[i].y < miny) miny = devs[i].y;
+                if (devs[i].y > maxy) maxy = devs[i].y;
+                if (devs[i].z < minz) minz = devs[i].z;
+                if (devs[i].z > maxz) maxz = devs[i].z;
+            }
+            hdx = maxx - minx + 1;
+            hdy = maxy - miny + 1;
+            hdz = maxz - minz + 1;
+        }
+        int chips_per_tp = tp_ways / ncores;
+        int best_tx = 1, best_ty = 1, best_tz = 1, best_score = 1000000;
+        for (int tx = 1; tx <= nx; tx++) {
+            if (nx % tx != 0 || chips_per_tp % tx != 0) continue;
+            for (int ty = 1; ty <= ny; ty++) {
+                if (ny % ty != 0 || (chips_per_tp / tx) % ty != 0) continue;
+                int tz = chips_per_tp / (tx * ty);
+                if (tz < 1 || tz > nz || nz % tz != 0) continue;
+                int host_aligned = (tx % hdx == 0 && ty % hdy == 0 && tz % hdz == 0) ? 0 : 1000;
+                int score = host_aligned + (tx + ty + tz) * 10;
+                if (score < best_score) {
+                    best_score = score;
+                    best_tx = tx;
+                    best_ty = ty;
+                    best_tz = tz;
+                }
+            }
+        }
+        int gnx = nx / best_tx;
+        int gny = ny / best_ty;
+        for (size_t i = 0; i < n; i++) {
+            int gx = devs[i].x / best_tx, gy = devs[i].y / best_ty, gz = devs[i].z / best_tz;
+            int lx = devs[i].x % best_tx, ly = devs[i].y % best_ty, lz = devs[i].z % best_tz;
+            devs[i].major_key = ((int64_t)gz * gny + (int64_t)gy) * gnx + (int64_t)gx;
+            devs[i].minor_key = (((int64_t)lz * best_ty + (int64_t)ly) * best_tx + (int64_t)lx) *
+                                ncores + (int64_t)devs[i].core;
+        }
+    }
+
+    qsort(devs, n, sizeof(PtTopoDev), pt_topo_dev_cmp);
+    for (size_t i = 0; i < n; i++) out_ids[i] = devs[i].id;
+    *out_count = n;
+    free(devs);
+    return PT_OK;
+}
+
+PtStatus pt_compile_mlir_pmap_ordered(const char *mlir_code, size_t mlir_len,
+                                      int num_replicas, const int64_t *device_ids,
+                                      size_t num_device_ids, PtExecutable *out_exec,
+                                      double *seconds) {
     if (!g_tpu.ready) return PT_ABSENT;
     if (num_replicas < 1 || num_replicas > 4096) return PT_ARGUMENT;
 
-    int64_t dev_ids[64];
-    size_t num_dev_ids = 0;
-    if ((size_t)num_replicas <= g_tpu.num_addressable_devices && (size_t)num_replicas <= 64) {
+    int64_t local_ids[64];
+    const int64_t *use_ids = device_ids;
+    size_t use_n = num_device_ids;
+    if ((!use_ids || use_n == 0) &&
+        (size_t)num_replicas <= g_tpu.num_addressable_devices && (size_t)num_replicas <= 64) {
         for (int i = 0; i < num_replicas; i++) {
             int did = i;
-            if (pt_device_id(i, &did) == PT_OK) dev_ids[i] = (int64_t)did;
-            else dev_ids[i] = (int64_t)i;
+            if (pt_device_id(i, &did) == PT_OK) local_ids[i] = (int64_t)did;
+            else local_ids[i] = (int64_t)i;
         }
-        num_dev_ids = (size_t)num_replicas;
+        use_ids = local_ids;
+        use_n = (size_t)num_replicas;
     }
 
     PtCompileOptions opts = {
         .num_replicas = num_replicas,
         .num_partitions = 1,
         .use_spmd_partitioning = false,
-        .device_ids = num_dev_ids > 0 ? dev_ids : NULL,
-        .num_device_ids = num_dev_ids
+        .device_ids = use_n > 0 ? use_ids : NULL,
+        .num_device_ids = use_n
     };
     uint8_t pb[4352];
     size_t pb_len = 0;
     PtStatus st = pt_serialize_compile_options(&opts, pb, sizeof pb, &pb_len);
     if (st != PT_OK) return st;
     return pt_compile_mlir(mlir_code, mlir_len, pb, pb_len, out_exec, seconds);
+}
+
+PtStatus pt_compile_mlir_pmap(const char *mlir_code, size_t mlir_len,
+                              int num_replicas, PtExecutable *out_exec, double *seconds) {
+    return pt_compile_mlir_pmap_ordered(mlir_code, mlir_len, num_replicas, NULL, 0, out_exec, seconds);
 }
 
 static PtStatus pt_get_raw_executable(PtExecutable exec, PJRT_Executable **out_raw) {

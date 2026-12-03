@@ -420,6 +420,82 @@ tpu_shlo_fp8_dot_nn_unbias6 :: (out:[]u8,w:[]TpuMlirWriter,lhs:string,rhs_f8:str
     return res;
 }
 
+// Emit TN 2^5-biased f8E4M3FN matmul: lhs [m, k] bf16 x rhs [n, k] f8E4M3FN -> [m, n] f32 * 2^-5.
+tpu_shlo_f8e4m3_dot_general_unbias5 :: (out:[]u8,w:[]TpuMlirWriter,lhs:string,rhs_f8:string,m:int,k:int,n:int)->int #effects(all) {
+    wb:=tpu_fresh(w);
+    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,wb);tpu_w_str(out,w," = stablehlo.convert ");
+    tpu_w_str(out,w,rhs_f8);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,n,k,"f8E4M3FN");
+    tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,n,k,"bf16");tpu_w_str(out,w,"\n");
+    dot:=tpu_fresh(w);
+    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,dot);tpu_w_str(out,w," = stablehlo.dot_general ");
+    tpu_w_str(out,w,lhs);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,wb);
+    tpu_w_str(out,w,", contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (");
+    tpu_w_tensor2(out,w,m,k,"bf16");tpu_w_str(out,w,", ");tpu_w_tensor2(out,w,n,k,"bf16");
+    tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,m,n,"f32");tpu_w_str(out,w,"\n");
+    sc:=tpu_fresh(w);
+    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,sc);
+    tpu_w_str(out,w," = stablehlo.constant dense<3.125e-02> : ");
+    tpu_w_tensor2(out,w,m,n,"f32");tpu_w_str(out,w,"\n");
+    res:=tpu_fresh(w);
+    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,res);tpu_w_str(out,w," = stablehlo.multiply ");
+    tpu_w_ssa(out,w,dot);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,sc);tpu_w_str(out,w," : ");
+    tpu_w_tensor2(out,w,m,n,"f32");tpu_w_str(out,w,"\n");
+    return res;
+}
+
+// Emit NN 2^5-biased f8E4M3FN matmul: lhs [m, k] bf16 x rhs [k, n] f8E4M3FN -> [m, n] f32 * 2^-5.
+tpu_shlo_f8e4m3_dot_nn_unbias5 :: (out:[]u8,w:[]TpuMlirWriter,lhs:string,rhs_f8:string,m:int,k:int,n:int)->int #effects(all) {
+    wb:=tpu_fresh(w);
+    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,wb);tpu_w_str(out,w," = stablehlo.convert ");
+    tpu_w_str(out,w,rhs_f8);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,k,n,"f8E4M3FN");
+    tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,k,n,"bf16");tpu_w_str(out,w,"\n");
+    dot:=tpu_fresh(w);
+    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,dot);tpu_w_str(out,w," = stablehlo.dot_general ");
+    tpu_w_str(out,w,lhs);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,wb);
+    tpu_w_str(out,w,", contracting_dims = [1] x [0], precision = [DEFAULT, DEFAULT] : (");
+    tpu_w_tensor2(out,w,m,k,"bf16");tpu_w_str(out,w,", ");tpu_w_tensor2(out,w,k,n,"bf16");
+    tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,m,n,"f32");tpu_w_str(out,w,"\n");
+    sc:=tpu_fresh(w);
+    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,sc);
+    tpu_w_str(out,w," = stablehlo.constant dense<3.125e-02> : ");
+    tpu_w_tensor2(out,w,m,n,"f32");tpu_w_str(out,w,"\n");
+    res:=tpu_fresh(w);
+    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,res);tpu_w_str(out,w," = stablehlo.multiply ");
+    tpu_w_ssa(out,w,dot);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,sc);tpu_w_str(out,w," : ");
+    tpu_w_tensor2(out,w,m,n,"f32");tpu_w_str(out,w,"\n");
+    return res;
+}
+
+// Emit TN unbiased IEEE f8E4M3FN matmul (scale = 1.0, max finite 448.0): for DSpark layer weights (p50=1.74, max=21.1).
+tpu_shlo_f8e4m3_dot_general_unbiased :: (out:[]u8,w:[]TpuMlirWriter,lhs:string,rhs_f8:string,m:int,k:int,n:int)->int #effects(all) {
+    wb:=tpu_fresh(w);
+    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,wb);tpu_w_str(out,w," = stablehlo.convert ");
+    tpu_w_str(out,w,rhs_f8);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,n,k,"f8E4M3FN");
+    tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,n,k,"bf16");tpu_w_str(out,w,"\n");
+    dot:=tpu_fresh(w);
+    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,dot);tpu_w_str(out,w," = stablehlo.dot_general ");
+    tpu_w_str(out,w,lhs);tpu_w_str(out,w,", ");tpu_w_ssa(out,w,wb);
+    tpu_w_str(out,w,", contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (");
+    tpu_w_tensor2(out,w,m,k,"bf16");tpu_w_str(out,w,", ");tpu_w_tensor2(out,w,n,k,"bf16");
+    tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,m,n,"f32");tpu_w_str(out,w,"\n");
+    return dot;
+}
+
+tpu_shlo_ds_dot_general :: (out:[]u8,w:[]TpuMlirWriter,lhs:string,rhs:string,m:int,k:int,n:int,fp8:bool)->int #effects(all) {
+    if fp8 {return tpu_shlo_f8e4m3_dot_general_unbiased(out,w,lhs,rhs,m,k,n);}
+    return tpu_shlo_bf16_dot_general(out,w,lhs,rhs,m,k,n);
+}
+
+tpu_shlo_w_dot_general :: (out:[]u8,w:[]TpuMlirWriter,lhs:string,rhs:string,m:int,k:int,n:int,fp8:bool)->int #effects(all) {
+    if fp8 {return tpu_shlo_f8e4m3_dot_general_unbias5(out,w,lhs,rhs,m,k,n);}
+    return tpu_shlo_bf16_dot_general(out,w,lhs,rhs,m,k,n);
+}
+
+tpu_shlo_w_dot_nn :: (out:[]u8,w:[]TpuMlirWriter,lhs:string,rhs:string,m:int,k:int,n:int,fp8:bool)->int #effects(all) {
+    if fp8 {return tpu_shlo_f8e4m3_dot_nn_unbias5(out,w,lhs,rhs,m,k,n);}
+    return tpu_shlo_bf16_dot_nn(out,w,lhs,rhs,m,k,n);
+}
+
 // Convert f32 [m, k] -> bf16 [m, k] before MXU dot_general.
 tpu_shlo_to_bf16 :: (out:[]u8,w:[]TpuMlirWriter,src:string,m:int,k:int)->int #effects(all) {
     id:=tpu_fresh(w);

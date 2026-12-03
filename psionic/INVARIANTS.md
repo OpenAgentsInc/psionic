@@ -46,8 +46,16 @@ devices returns `PT_ABSENT`, and ABI mismatches return `PT_ABI`.
 `psionic/platform/tpu-ergo-loader.{h,c}` streams `Amazon-FMR/Ergo` `.safetensors`
 shards directly onto `N` PJRT devices via `mmap` with unaligned-safe header reads
 and precomputed F32 `ErgoResidualGate` and `f64`-derived RoPE tables (zero Python).
+`psionic/lib/tpu/ergo-ep.coax` emits hybrid `TP_attn × EP_moe` FP8-EP modules with
+2-leaf deep dynamic beam speculative trees (`8:1`..`256:6`), zero-broadcast GQA +
+native BF16 `P@V`, 1-shot contiguous KV commits (`--local-kv-cap >= 512 + max_win`),
+and Ironwood `v7x` straight-line (`e_loc <= 16, B >= 64`) / branchless-`while`
+(`B >= 128`) MoE kernels; `psionic/platform/ergo-tpu-serve.cc` auto-detects live
+`--ep-ways 0` and atomically publishes `.ep_ways` + `.local_replicas` so sparse MoE
+prefetching is invariant to Dual-Core (`8/VM`) vs MegaCore (`4/VM`) `tpu7x` modes,
+keeping clean exact BF16 (`fp8_ds=0, fp8_dn=0, mshort=0`) as default.
 
-Check: `./coax/bin/coax test psionic/lib/tpu/{types,admit,stablehlo,ergo-graph}.coax --library`,
+Check: `./coax/bin/coax test psionic/lib/tpu/{types,admit,stablehlo,ergo-graph,ergo-ep}.coax --library`,
 `./coax/bin/coax mutate psionic/lib/tpu/admit.coax --changed origin/main`
 (zero surviving mutants), `psionic/tests/tpu_host_test.c` and
 `psionic/tests/tpu_ergo_loader_test.c` with `psionic/tests/tpu_mock_pjrt.c`

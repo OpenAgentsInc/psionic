@@ -855,6 +855,99 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* 10. M3 Test G: 2^5-biased f8E4M3FN dense quantizer exhaustive RNE + fp8_dense loader verification */
+    {
+        /* Exhaustive check across all 65,536 BF16 values: never emit NaN (0x7F/0xFF). */
+        for (int u = 0; u < 65536; u++) {
+            int ov = 0;
+            uint8_t f8 = pt_ergo_bf16_to_f8e4m3_bias5((uint16_t)u, &ov);
+            CHECK((f8 & 0x7Fu) != 0x7Fu);
+        }
+        /* Exact representable spot checks: 0.0, 1.0, -0.5, 0.03125, 14.0, and overflow 20.0 -> 14.0 */
+        const float exact_vals[5] = {0.0f, 1.0f, -0.5f, 0.03125f, 14.0f};
+        for (int i = 0; i < 5; i++) {
+            uint32_t fb = 0;
+            memcpy(&fb, &exact_vals[i], 4);
+            uint16_t b16 = (uint16_t)(fb >> 16);
+            int ov = 0;
+            uint8_t f8 = pt_ergo_bf16_to_f8e4m3_bias5(b16, &ov);
+            CHECK(ov == 0);
+            float got = pt_ergo_f8e4m3_to_f32(f8) * 0.03125f;
+            CHECK(got == exact_vals[i]);
+        }
+        {
+            float big = 20.0f;
+            uint32_t fb = 0;
+            memcpy(&fb, &big, 4);
+            int ov = 0;
+            uint8_t f8 = pt_ergo_bf16_to_f8e4m3_bias5((uint16_t)(fb >> 16), &ov);
+            CHECK(ov == 1 && f8 == 0x7Eu);
+            CHECK(pt_ergo_f8e4m3_to_f32(f8) * 0.03125f == 14.0f);
+        }
+        /* Unbiased f8E4M3FN quantizer (used by --fp8-dspark; real DSpark weights reach ~21.125, max=448.0). */
+        for (int u = 0; u < 65536; u++) {
+            int ov = 0;
+            uint8_t f8 = pt_ergo_bf16_to_f8e4m3_unbiased((uint16_t)u, &ov);
+            CHECK((f8 & 0x7Fu) != 0x7Fu);
+        }
+        {
+            const float uvals[5] = {0.0f, 1.75f, -9.0f, 22.0f, 448.0f};
+            for (int i = 0; i < 5; i++) {
+                uint32_t fb = 0;
+                memcpy(&fb, &uvals[i], 4);
+                int ov = 0;
+                uint8_t f8 = pt_ergo_bf16_to_f8e4m3_unbiased((uint16_t)(fb >> 16), &ov);
+                CHECK(ov == 0);
+                CHECK(pt_ergo_f8e4m3_to_f32(f8) == uvals[i]);
+            }
+            /* Tie-to-even check: -9.5 is midpoint between -9.0 (odd) and -10.0 (even) -> -10.0 */
+            float tie = -9.5f;
+            uint32_t fb_tie = 0;
+            memcpy(&fb_tie, &tie, 4);
+            int ov_tie = 0;
+            uint8_t f8_tie = pt_ergo_bf16_to_f8e4m3_unbiased((uint16_t)(fb_tie >> 16), &ov_tie);
+            CHECK(ov_tie == 0 && pt_ergo_f8e4m3_to_f32(f8_tie) == -10.0f);
+            float huge = 500.0f;
+            uint32_t fb = 0;
+            memcpy(&fb, &huge, 4);
+            int ov = 0;
+            uint8_t f8 = pt_ergo_bf16_to_f8e4m3_unbiased((uint16_t)(fb >> 16), &ov);
+            CHECK(ov == 1 && f8 == 0x7Eu && pt_ergo_f8e4m3_to_f32(f8) == 448.0f);
+        }
+
+        /* Loader fp8_dense=true verification: halves dense/attn/shared/lm_head byte size & matches bit-exact! */
+        PtErgoLoaderConfig cfg_fp8 = cfg;
+        cfg_fp8.tp_ways = 4;
+        PtErgoLoadOptions opts;
+        memset(&opts, 0, sizeof opts);
+        opts.local_kv_cap = 32;
+        opts.mxfp4_f8e5m2_ep = true;
+        opts.ep_ways = 8;
+        opts.bf16_kv = true;
+        opts.fp8_dense = true;
+
+        PtErgoModel fp8_model;
+        CHECK(pt_ergo_load_safetensors_ex(model_dir, &cfg_fp8, &opts, &fp8_model, err, sizeof err) == PT_OK);
+        CHECK(fp8_model.fp8_dense);
+        size_t lm_bytes = 0, shd_bytes = 0;
+        CHECK(pt_buffer_size_bytes(fp8_model.slots[PT_ERGO_ARG_LM_HEAD].dev[0], &lm_bytes) == PT_OK);
+        CHECK(lm_bytes == (size_t)((V / 4) * H)); /* 1 byte/elem! */
+        CHECK(pt_buffer_size_bytes(fp8_model.slots[PT_ERGO_ARG_M_SH_DN].dev[0], &shd_bytes) == PT_OK);
+        CHECK(shd_bytes == (size_t)(M * (SI / 4) * H)); /* 1 byte/elem! */
+        uint8_t *got_lm = (uint8_t *)malloc(lm_bytes);
+        CHECK(got_lm);
+        CHECK(pt_download_buffer(fp8_model.slots[PT_ERGO_ARG_LM_HEAD].dev[0], got_lm, lm_bytes) == PT_OK);
+        for (size_t i = 0; i < lm_bytes; i++) {
+            CHECK(got_lm[i] == pt_ergo_bf16_to_f8e4m3_bias5(lm_head[i], NULL));
+        }
+        free(got_lm);
+        CHECK(pt_ergo_model_destroy(&fp8_model) == PT_OK);
+        for (int r = 0; r < 8; r++) {
+            int64_t used = -1;
+            CHECK(pt_device_memory_stats(r, &used, NULL) == PT_OK && used == 0);
+        }
+    }
+
     /* Verify missing shard refuses cleanly with zero leaked buffers. */
     snprintf(path, sizeof path, "%s/model-00005-of-00005.safetensors", model_dir);
     unlink(path);

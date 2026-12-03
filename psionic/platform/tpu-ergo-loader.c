@@ -560,6 +560,171 @@ static void ensure_f8_lut(void) {
     g_f8_lut_init = true;
 }
 
+/* ---- Exact IEEE RNE BF16 -> 2^5-Biased f8E4M3FN Conversion (max finite 448/32 = 14.0) ---- */
+
+float pt_ergo_f8e4m3_to_f32(uint8_t f8) {
+    uint32_t s = (uint32_t)(f8 >> 7);
+    uint32_t e = (uint32_t)((f8 >> 3) & 0x0Fu);
+    uint32_t m = (uint32_t)(f8 & 0x07u);
+    if (e == 0) {
+        if (m == 0) return s ? -0.0f : 0.0f;
+        float val = (float)m * (1.0f / 512.0f); /* 2^-6 * (m / 8) = m * 2^-9 */
+        return s ? -val : val;
+    }
+    if (e == 15 && m == 7) return NAN;
+    uint32_t bits = (s << 31) | ((e + (127u - 7u)) << 23) | (m << 20);
+    float f = 0.0f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
+static uint8_t bf16_to_f8e4m3_scaled(uint16_t bf16, double scale, int *overflow) {
+    static double mag_val[127];
+    static bool mag_init = false;
+    if (!mag_init) {
+        for (int code = 0; code < 127; code++) {
+            mag_val[code] = (double)pt_ergo_f8e4m3_to_f32((uint8_t)code);
+        }
+        mag_init = true;
+    }
+    uint8_t sign = (uint8_t)((bf16 >> 8) & 0x80u);
+    uint32_t bits = (uint32_t)bf16 << 16;
+    float f = 0.0f;
+    memcpy(&f, &bits, 4);
+    if (isnan(f)) return 0u;
+    if (isinf(f)) {
+        if (overflow) *overflow = 1;
+        return (uint8_t)(sign | 0x7Eu);
+    }
+    double v = fabs((double)f) * scale;
+    if (v == 0.0) return sign;
+    if (v >= 448.0) {
+        if (v > 448.0 && overflow) *overflow = 1;
+        return (uint8_t)(sign | 0x7Eu);
+    }
+    /* Binary search largest lo in [0..125] with mag_val[lo] <= v < mag_val[lo+1]. */
+    int lo = 0, hi = 126;
+    while (lo + 1 < hi) {
+        int mid = (lo + hi) >> 1;
+        if (mag_val[mid] <= v) lo = mid;
+        else hi = mid;
+    }
+    double d_lo = v - mag_val[lo];
+    double d_hi = mag_val[hi] - v;
+    int best = (d_lo < d_hi) ? lo : ((d_hi < d_lo) ? hi : ((lo & 1) ? hi : lo));
+    return (uint8_t)(sign | (uint8_t)best);
+}
+
+uint8_t pt_ergo_bf16_to_f8e4m3_bias5(uint16_t bf16, int *overflow) {
+    return bf16_to_f8e4m3_scaled(bf16, 32.0, overflow);
+}
+
+uint8_t pt_ergo_bf16_to_f8e4m3_unbiased(uint16_t bf16, int *overflow) {
+    return bf16_to_f8e4m3_scaled(bf16, 1.0, overflow);
+}
+
+static uint8_t g_bf16_to_f8e4m3_b5_lut[65536];
+static uint8_t g_bf16_to_f8e4m3_b5_ovf[65536];
+static uint8_t g_bf16_to_f8e4m3_b0_lut[65536];
+static uint8_t g_bf16_to_f8e4m3_b0_ovf[65536];
+static bool g_bf16_f8e4m3_lut_init = false;
+
+static void ensure_bf16_f8e4m3_lut(void) {
+    if (g_bf16_f8e4m3_lut_init) return;
+    for (int i = 0; i < 65536; i++) {
+        int ovf5 = 0, ovf0 = 0;
+        g_bf16_to_f8e4m3_b5_lut[i] = pt_ergo_bf16_to_f8e4m3_bias5((uint16_t)i, &ovf5);
+        g_bf16_to_f8e4m3_b5_ovf[i] = (uint8_t)ovf5;
+        g_bf16_to_f8e4m3_b0_lut[i] = pt_ergo_bf16_to_f8e4m3_unbiased((uint16_t)i, &ovf0);
+        g_bf16_to_f8e4m3_b0_ovf[i] = (uint8_t)ovf0;
+    }
+    g_bf16_f8e4m3_lut_init = true;
+}
+
+typedef struct {
+    const uint8_t *src;
+    uint8_t *dst;
+    const uint8_t *lut;
+    const uint8_t *ovf_lut;
+    size_t count;
+    uint64_t ovf;
+} Bf16ToF8Job;
+
+static void *bf16_to_f8_worker(void *arg) {
+    Bf16ToF8Job *j = (Bf16ToF8Job *)arg;
+    const uint8_t *src = j->src;
+    uint8_t *dst = j->dst;
+    const uint8_t *lut = j->lut;
+    const uint8_t *ovf_lut = j->ovf_lut;
+    size_t n = j->count;
+    uint64_t ovf = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint16_t u = 0;
+        memcpy(&u, src + i * 2, 2);
+        dst[i] = lut[u];
+        ovf += ovf_lut[u];
+    }
+    j->ovf = ovf;
+    return NULL;
+}
+
+static PtStatus upload_sharded_bf16_or_f8e4m3_slot(
+    PtReplicatedBuffer *dst_slot, size_t *bytes_counter, uint64_t *ovf_counter,
+    size_t n_local, const void *const *shards, bool as_fp8, bool unbiased,
+    const int64_t *dims, size_t ndims, const PtMemoryLayout *layout
+) {
+    if (!as_fp8) {
+        return upload_sharded_slot(dst_slot, bytes_counter, n_local, shards,
+                                   PJRT_Buffer_Type_BF16, dims, ndims, 2, layout);
+    }
+    if (n_local > 64) return PT_ARGUMENT;
+    ensure_bf16_f8e4m3_lut();
+    const uint8_t *lut = unbiased ? g_bf16_to_f8e4m3_b0_lut : g_bf16_to_f8e4m3_b5_lut;
+    const uint8_t *ovf_lut = unbiased ? g_bf16_to_f8e4m3_b0_ovf : g_bf16_to_f8e4m3_b5_ovf;
+    size_t cnt = 1;
+    for (size_t i = 0; i < ndims; i++) cnt *= (size_t)dims[i];
+    void **f8_bufs = alloc_shard_ptrs(n_local, cnt);
+    if (!f8_bufs) return PT_MEMORY;
+    Bf16ToF8Job jobs[64];
+    pthread_t th[64];
+    bool spawned[64] = {0};
+    for (size_t d = 0; d < n_local; d++) {
+        jobs[d].src = (const uint8_t *)shards[d];
+        jobs[d].dst = (uint8_t *)f8_bufs[d];
+        jobs[d].lut = lut;
+        jobs[d].ovf_lut = ovf_lut;
+        jobs[d].count = cnt;
+        jobs[d].ovf = 0;
+        if (n_local > 1 && cnt >= 65536 && pthread_create(&th[d], NULL, bf16_to_f8_worker, &jobs[d]) == 0) {
+            spawned[d] = true;
+        } else {
+            bf16_to_f8_worker(&jobs[d]);
+        }
+    }
+    uint64_t ovf_sum = 0;
+    for (size_t d = 0; d < n_local; d++) {
+        if (spawned[d]) pthread_join(th[d], NULL);
+        ovf_sum += jobs[d].ovf;
+    }
+    if (ovf_counter) *ovf_counter += ovf_sum;
+    PtStatus st = upload_sharded_slot(dst_slot, bytes_counter, n_local,
+                                      (const void *const *)f8_bufs,
+                                      PJRT_Buffer_Type_F8E4M3FN, dims, ndims, 1, layout);
+    free_shard_ptrs(f8_bufs, n_local);
+    return st;
+}
+
+static PtStatus upload_sharded_dense_counted(
+    PtErgoModel *m, int slot, size_t n_local, const void *const *shards,
+    const int64_t *dims, size_t ndims, const PtErgoLoadOptions *opts
+) {
+    const PtMemoryLayout *lay = opts ? opt_layout_for(opts->param_layouts, opts->num_param_layouts, slot) : NULL;
+    return upload_sharded_bf16_or_f8e4m3_slot(
+        &m->slots[slot], &m->bytes_per_device, &m->f8e4m3_overflow_count,
+        n_local, shards, m->fp8_dense, false, dims, ndims, lay
+    );
+}
+
 /* Convert one expert's packed MXFP4 [rows, cols/2] + scales [rows, cols/32] into
    transposed NN [cols, rows] F8E5M2 using 32x32 cache-blocked L1 LUT unpack. */
 static void mxfp4_expert_to_f8e5m2_nn(const uint8_t *packed, const uint8_t *scales,
@@ -932,6 +1097,7 @@ PtStatus pt_ergo_load_safetensors_ex(const char *model_dir, const PtErgoLoaderCo
     int64_t ep_ways = (opts && opts->ep_ways > 0) ? opts->ep_ways : cfg->tp_ways;
     bool fp8_ep = opts && opts->mxfp4_f8e5m2_ep;
     bool bf16_kv = opts && opts->bf16_kv;
+    bool fp8_dense = opts && opts->fp8_dense;
     if (ep_ways < cfg->tp_ways || ep_ways > 256 || (ep_ways % cfg->tp_ways) != 0) {
         loader_err(err_buf, err_cap, "invalid ep_ways=%lld for tp_ways=%lld",
                    (long long)ep_ways, (long long)cfg->tp_ways);
@@ -966,6 +1132,7 @@ PtStatus pt_ergo_load_safetensors_ex(const char *model_dir, const PtErgoLoaderCo
     out->ep_ways = ep_ways;
     out->bf16_kv = bf16_kv;
     out->mxfp4_f8e5m2_ep = fp8_ep;
+    out->fp8_dense = fp8_dense;
     out->num_local_devs = n_local;
     if (opts && opts->param_layouts) {
         for (int k = 0; k < 4; k++) {
@@ -1049,7 +1216,7 @@ PtStatus pt_ergo_load_safetensors_ex(const char *model_dir, const PtErgoLoaderCo
         int64_t d_h[1] = {h};
         st = upload_sharded_counted(out, PT_ERGO_ARG_TOK_EMB, n_local, emb_ptrs, PJRT_Buffer_Type_F32, d_vlh, 2, 4, opts);
         if (st == PT_OK) st = upload_rep_counted(out, PT_ERGO_ARG_FINAL_NORM, n_local, fn, PJRT_Buffer_Type_F32, d_h, 1, 4, opts);
-        if (st == PT_OK) st = upload_sharded_counted(out, PT_ERGO_ARG_LM_HEAD, n_local, lm_ptrs, PJRT_Buffer_Type_BF16, d_vlh, 2, 2, opts);
+        if (st == PT_OK) st = upload_sharded_dense_counted(out, PT_ERGO_ARG_LM_HEAD, n_local, lm_ptrs, d_vlh, 2, opts);
         st_shard_close_ex(&s1, true);
         if (st != PT_OK) goto fail_status;
     }
@@ -1103,10 +1270,10 @@ PtStatus pt_ergo_load_safetensors_ex(const char *model_dir, const PtErgoLoaderCo
         int64_t d_up[2] = {dl, h}, d_dn[2] = {h, dl};
 
         st = upload_rep_counted(out, PT_ERGO_ARG_L0_ATTN_NORM, n_local, an, PJRT_Buffer_Type_F32, d_h, 1, 4, opts);
-        if (st == PT_OK) st = upload_sharded_counted(out, PT_ERGO_ARG_L0_WQKV, n_local, (const void *const *)qkv_s, PJRT_Buffer_Type_BF16, d_qkv, 2, 2, opts);
+        if (st == PT_OK) st = upload_sharded_dense_counted(out, PT_ERGO_ARG_L0_WQKV, n_local, (const void *const *)qkv_s, d_qkv, 2, opts);
         if (st == PT_OK) st = upload_rep_counted(out, PT_ERGO_ARG_L0_Q_NORM, n_local, qn, PJRT_Buffer_Type_F32, d_d, 1, 4, opts);
         if (st == PT_OK) st = upload_rep_counted(out, PT_ERGO_ARG_L0_K_NORM, n_local, kn, PJRT_Buffer_Type_F32, d_d, 1, 4, opts);
-        if (st == PT_OK) st = upload_sharded_counted(out, PT_ERGO_ARG_L0_WO, n_local, (const void *const *)wo_s, PJRT_Buffer_Type_BF16, d_wo, 2, 2, opts);
+        if (st == PT_OK) st = upload_sharded_dense_counted(out, PT_ERGO_ARG_L0_WO, n_local, (const void *const *)wo_s, d_wo, 2, opts);
         if (st == PT_OK) st = upload_rep_counted(out, PT_ERGO_ARG_L0_POST_ATTN, n_local, pan, PJRT_Buffer_Type_F32, d_h, 1, 4, opts);
         if (st == PT_OK) {
             precompute_residual_gate_bytes(pars, (size_t)h, bg, rg);
@@ -1114,8 +1281,8 @@ PtStatus pt_ergo_load_safetensors_ex(const char *model_dir, const PtErgoLoaderCo
         }
         if (st == PT_OK) st = upload_rep_counted(out, PT_ERGO_ARG_L0_ATTN_RG, n_local, rg, PJRT_Buffer_Type_F32, d_h, 1, 4, opts);
         if (st == PT_OK) st = upload_rep_counted(out, PT_ERGO_ARG_L0_FFN_NORM, n_local, fn, PJRT_Buffer_Type_F32, d_h, 1, 4, opts);
-        if (st == PT_OK) st = upload_sharded_counted(out, PT_ERGO_ARG_L0_UP, n_local, up_ptrs, PJRT_Buffer_Type_BF16, d_up, 2, 2, opts);
-        if (st == PT_OK) st = upload_sharded_counted(out, PT_ERGO_ARG_L0_DN, n_local, (const void *const *)dn_s, PJRT_Buffer_Type_BF16, d_dn, 2, 2, opts);
+        if (st == PT_OK) st = upload_sharded_dense_counted(out, PT_ERGO_ARG_L0_UP, n_local, up_ptrs, d_up, 2, opts);
+        if (st == PT_OK) st = upload_sharded_dense_counted(out, PT_ERGO_ARG_L0_DN, n_local, (const void *const *)dn_s, d_dn, 2, opts);
         if (st == PT_OK) st = upload_rep_counted(out, PT_ERGO_ARG_L0_POST_FFN, n_local, pfn, PJRT_Buffer_Type_F32, d_h, 1, 4, opts);
         if (st == PT_OK) {
             precompute_residual_gate_bytes(pfrs, (size_t)h, bg, rg);
@@ -1401,10 +1568,10 @@ PtStatus pt_ergo_load_safetensors_ex(const char *model_dir, const PtErgoLoaderCo
         int64_t d_msd[3] = {M, fp8_ep ? sh_loc : h_loc, fp8_ep ? h : c->shared_inter};
 
         if (st == PT_OK) st = upload_rep_counted(out, PT_ERGO_ARG_M_ATTN_NORM, n_local, m_an, PJRT_Buffer_Type_F32, d_mh, 2, 4, opts);
-        if (st == PT_OK) st = upload_sharded_counted(out, PT_ERGO_ARG_M_WQKV, n_local, (const void *const *)m_wqkv, PJRT_Buffer_Type_BF16, d_mwqkv, 3, 2, opts);
+        if (st == PT_OK) st = upload_sharded_dense_counted(out, PT_ERGO_ARG_M_WQKV, n_local, (const void *const *)m_wqkv, d_mwqkv, 3, opts);
         if (st == PT_OK) st = upload_rep_counted(out, PT_ERGO_ARG_M_Q_NORM, n_local, m_qn, PJRT_Buffer_Type_F32, d_md, 2, 4, opts);
         if (st == PT_OK) st = upload_rep_counted(out, PT_ERGO_ARG_M_K_NORM, n_local, m_kn, PJRT_Buffer_Type_F32, d_md, 2, 4, opts);
-        if (st == PT_OK) st = upload_sharded_counted(out, PT_ERGO_ARG_M_WO, n_local, (const void *const *)m_wo, PJRT_Buffer_Type_BF16, d_mwo, 3, 2, opts);
+        if (st == PT_OK) st = upload_sharded_dense_counted(out, PT_ERGO_ARG_M_WO, n_local, (const void *const *)m_wo, d_mwo, 3, opts);
         if (st == PT_OK) st = upload_rep_counted(out, PT_ERGO_ARG_M_POST_ATTN, n_local, m_pan, PJRT_Buffer_Type_F32, d_mh, 2, 4, opts);
         if (st == PT_OK) st = upload_rep_counted(out, PT_ERGO_ARG_M_ATTN_BG, n_local, m_abg, PJRT_Buffer_Type_F32, d_mh, 2, 4, opts);
         if (st == PT_OK) st = upload_rep_counted(out, PT_ERGO_ARG_M_ATTN_RG, n_local, m_arg, PJRT_Buffer_Type_F32, d_mh, 2, 4, opts);
@@ -1412,8 +1579,8 @@ PtStatus pt_ergo_load_safetensors_ex(const char *model_dir, const PtErgoLoaderCo
         if (st == PT_OK) st = upload_rep_counted(out, PT_ERGO_ARG_M_ROUTER_W, n_local, m_rw, PJRT_Buffer_Type_BF16, d_mrw, 3, 2, opts);
         if (st == PT_OK) st = upload_rep_counted(out, PT_ERGO_ARG_M_ROUTER_B, n_local, m_rb, PJRT_Buffer_Type_F32, d_me, 2, 4, opts);
         if (st == PT_OK) st = upload_sharded_counted(out, PT_ERGO_ARG_M_ENORM, n_local, (const void *const *)m_enorm, PJRT_Buffer_Type_F32, d_men, 3, 4, opts);
-        if (st == PT_OK) st = upload_sharded_counted(out, PT_ERGO_ARG_M_SH_UP, n_local, (const void *const *)m_sh_up, PJRT_Buffer_Type_BF16, d_msu, 3, 2, opts);
-        if (st == PT_OK) st = upload_sharded_counted(out, PT_ERGO_ARG_M_SH_DN, n_local, (const void *const *)m_sh_dn, PJRT_Buffer_Type_BF16, d_msd, 3, 2, opts);
+        if (st == PT_OK) st = upload_sharded_dense_counted(out, PT_ERGO_ARG_M_SH_UP, n_local, (const void *const *)m_sh_up, d_msu, 3, opts);
+        if (st == PT_OK) st = upload_sharded_dense_counted(out, PT_ERGO_ARG_M_SH_DN, n_local, (const void *const *)m_sh_dn, d_msd, 3, opts);
         if (st == PT_OK) {
             if (fp8_ep) st = upload_rep_counted(out, PT_ERGO_ARG_M_SH_NORM, n_local, m_sh_norm_full, PJRT_Buffer_Type_F32, d_mh, 2, 4, opts);
             else st = upload_sharded_counted(out, PT_ERGO_ARG_M_SH_NORM, n_local, (const void *const *)m_sh_norm, PJRT_Buffer_Type_F32, d_mhl, 2, 4, opts);
@@ -1586,6 +1753,7 @@ PtStatus pt_dspark_load_safetensors(const char *dspark_dir, const PtDsparkLoader
     int64_t ep_ways = (opts && opts->ep_ways > 0) ? opts->ep_ways : cfg->tp_ways;
     bool bf16_kv = opts && opts->bf16_kv;
     bool rep_w1 = opts && opts->replicate_markov_w1;
+    bool fp8_dspark = opts && opts->fp8_dspark;
     if (ep_ways < cfg->tp_ways || ep_ways > 256 || (ep_ways % cfg->tp_ways) != 0) {
         loader_err(err_buf, err_cap, "invalid DSpark ep_ways=%lld for tp_ways=%lld",
                    (long long)ep_ways, (long long)cfg->tp_ways);
@@ -1604,6 +1772,7 @@ PtStatus pt_dspark_load_safetensors(const char *dspark_dir, const PtDsparkLoader
     double t0 = pt_seconds();
     out->cfg = *cfg;
     out->bf16_kv = bf16_kv;
+    out->fp8_dspark = fp8_dspark;
     out->num_local_devs = n_local;
     if (opts && opts->slot_layouts) {
         const PtMemoryLayout *lk = opt_layout_for(opts->slot_layouts, opts->num_slot_layouts, PT_DSPARK_SLOT_K_CACHE);
@@ -1782,16 +1951,16 @@ PtStatus pt_dspark_load_safetensors(const char *dspark_dir, const PtDsparkLoader
                                               q_norm, PJRT_Buffer_Type_F32, d_ld, 2, 4, DS_LAY(PT_DSPARK_SLOT_Q_NORM));
         if (st == PT_OK) st = upload_rep_slot(&out->slots[PT_DSPARK_SLOT_K_NORM], &out->bytes_per_device, n_local,
                                               k_norm, PJRT_Buffer_Type_F32, d_ld, 2, 4, DS_LAY(PT_DSPARK_SLOT_K_NORM));
-        if (st == PT_OK) st = upload_sharded_slot(&out->slots[PT_DSPARK_SLOT_WQKV], &out->bytes_per_device, n_local,
-                                                  (const void *const *)wqkv_s, PJRT_Buffer_Type_BF16, d_qkv, 3, 2, DS_LAY(PT_DSPARK_SLOT_WQKV));
-        if (st == PT_OK) st = upload_sharded_slot(&out->slots[PT_DSPARK_SLOT_WO], &out->bytes_per_device, n_local,
-                                                  (const void *const *)wo_s, PJRT_Buffer_Type_BF16, d_wo, 3, 2, DS_LAY(PT_DSPARK_SLOT_WO));
-        if (st == PT_OK) st = upload_sharded_slot(&out->slots[PT_DSPARK_SLOT_WGATE], &out->bytes_per_device, n_local,
-                                                  (const void *const *)wgate_s, PJRT_Buffer_Type_BF16, d_gu, 3, 2, DS_LAY(PT_DSPARK_SLOT_WGATE));
-        if (st == PT_OK) st = upload_sharded_slot(&out->slots[PT_DSPARK_SLOT_WUP], &out->bytes_per_device, n_local,
-                                                  (const void *const *)wup_s, PJRT_Buffer_Type_BF16, d_gu, 3, 2, DS_LAY(PT_DSPARK_SLOT_WUP));
-        if (st == PT_OK) st = upload_sharded_slot(&out->slots[PT_DSPARK_SLOT_WDOWN], &out->bytes_per_device, n_local,
-                                                  (const void *const *)wdown_s, PJRT_Buffer_Type_BF16, d_wd, 3, 2, DS_LAY(PT_DSPARK_SLOT_WDOWN));
+        if (st == PT_OK) st = upload_sharded_bf16_or_f8e4m3_slot(&out->slots[PT_DSPARK_SLOT_WQKV], &out->bytes_per_device, &out->f8e4m3_overflow_count,
+                                                                 n_local, (const void *const *)wqkv_s, fp8_dspark, true, d_qkv, 3, DS_LAY(PT_DSPARK_SLOT_WQKV));
+        if (st == PT_OK) st = upload_sharded_bf16_or_f8e4m3_slot(&out->slots[PT_DSPARK_SLOT_WO], &out->bytes_per_device, &out->f8e4m3_overflow_count,
+                                                                 n_local, (const void *const *)wo_s, fp8_dspark, true, d_wo, 3, DS_LAY(PT_DSPARK_SLOT_WO));
+        if (st == PT_OK) st = upload_sharded_bf16_or_f8e4m3_slot(&out->slots[PT_DSPARK_SLOT_WGATE], &out->bytes_per_device, &out->f8e4m3_overflow_count,
+                                                                 n_local, (const void *const *)wgate_s, fp8_dspark, true, d_gu, 3, DS_LAY(PT_DSPARK_SLOT_WGATE));
+        if (st == PT_OK) st = upload_sharded_bf16_or_f8e4m3_slot(&out->slots[PT_DSPARK_SLOT_WUP], &out->bytes_per_device, &out->f8e4m3_overflow_count,
+                                                                 n_local, (const void *const *)wup_s, fp8_dspark, true, d_gu, 3, DS_LAY(PT_DSPARK_SLOT_WUP));
+        if (st == PT_OK) st = upload_sharded_bf16_or_f8e4m3_slot(&out->slots[PT_DSPARK_SLOT_WDOWN], &out->bytes_per_device, &out->f8e4m3_overflow_count,
+                                                                 n_local, (const void *const *)wdown_s, fp8_dspark, true, d_wd, 3, DS_LAY(PT_DSPARK_SLOT_WDOWN));
         #undef DS_LAY
     }
 

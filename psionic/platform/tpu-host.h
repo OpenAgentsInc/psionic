@@ -197,6 +197,15 @@ PtStatus pt_compile_mlir(const char *mlir_code, size_t mlir_len,
                          PtExecutable *out_exec, double *seconds);
 PtStatus pt_compile_mlir_pmap(const char *mlir_code, size_t mlir_len,
                               int num_replicas, PtExecutable *out_exec, double *seconds);
+PtStatus pt_compile_mlir_pmap_ordered(const char *mlir_code, size_t mlir_len,
+                                      int num_replicas, const int64_t *device_ids,
+                                      size_t num_device_ids, PtExecutable *out_exec,
+                                      double *seconds);
+/* Build a physical-topology-aligned global device_ids[0..num_devices-1] ordering for
+   ExecutableBuildOptionsProto.device_assignment so every tp_ways group is a compact
+   intra-host (tp_ways <= local_devs) or minimal-diameter 2D/3D physical sub-cube. */
+PtStatus pt_build_topology_device_ids(int tp_ways, int64_t *out_ids, size_t cap,
+                                      size_t *out_count);
 PtStatus pt_executable_serialize(PtExecutable exec, uint8_t **out_bytes, size_t *out_len);
 PtStatus pt_executable_deserialize_and_load(const uint8_t *bytes, size_t len,
                                             PtExecutable *out_exec, double *seconds);

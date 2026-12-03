@@ -89,11 +89,15 @@ static bool write_file_atomic(const std::string &path, const uint8_t *data, size
 static PtStatus compile_or_load_cached(
     const PtDeviceInfo &info, const std::string &cache_dir, bool use_cache,
     const char *tag, int tp_ways, const char *mlir, size_t mlir_len,
-    PtExecutable *out_exec, double *out_sec, bool *out_hit
+    PtExecutable *out_exec, double *out_sec, bool *out_hit,
+    const int64_t *dev_ids = nullptr, size_t n_dev_ids = 0
 ) {
     if (out_hit) *out_hit = false;
     char key_hex[32];
     uint64_t h = hash_exec_key(info, tp_ways, tag, mlir, mlir_len);
+    if (dev_ids && n_dev_ids > 0) {
+        h = fnv1a_update(h, dev_ids, n_dev_ids * sizeof(int64_t));
+    }
     snprintf(key_hex, sizeof(key_hex), "%016llx", (unsigned long long)h);
     std::string cpath = cache_dir + "/" + std::string(tag) + "_" + key_hex + ".pjrt";
 
@@ -108,7 +112,7 @@ static PtStatus compile_or_load_cached(
         }
     }
 
-    PtStatus st = pt_compile_mlir_pmap(mlir, mlir_len, tp_ways, out_exec, out_sec);
+    PtStatus st = pt_compile_mlir_pmap_ordered(mlir, mlir_len, tp_ways, dev_ids, n_dev_ids, out_exec, out_sec);
     if (st != PT_OK) return st;
 
     if (use_cache && !cache_dir.empty()) {
@@ -126,9 +130,10 @@ static PtStatus compile_or_load_cached(
 /* ---- Chip Detection & Coax Helpers --------------------------------------- */
 
 static coax_t_TpuChip detect_chip_from_info(const PtDeviceInfo &info) {
-    std::string dk = info.device_kind;
+    std::string dk = std::string(info.device_kind) + " " + std::string(info.platform_version);
     for (size_t i = 0; i < dk.size(); i++) dk[i] = (char)tolower((unsigned char)dk[i]);
-    if (dk.find("7x") != std::string::npos || dk.find("ironwood") != std::string::npos) {
+    if (dk.find("7x") != std::string::npos || dk.find("v7") != std::string::npos ||
+        dk.find("ironwood") != std::string::npos) {
         return COAX_TpuChip_v7x;
     }
     if (dk.find("v6") != std::string::npos || dk.find("trillium") != std::string::npos) {
@@ -190,7 +195,14 @@ struct CliConfig {
     int ep_ways = 0;
     int tree_nodes = 64;
     int tree_blocks = 1;
+    int markov_shortlist = 0;
+    bool fp8_dspark = false;
+    bool fp8_dense = false;
+    bool scanned_moe = false;
+    bool fuse_moe_ar = false;
     bool bf16_ar = false;
+    bool host_order = true;
+    bool bench_b1 = false;
     int attn_chunk = 512;
     int n_layers = 64;
     int hidden = 8192;
@@ -924,7 +936,13 @@ static PtStatus upload_synthetic_fp8_ep_models(
     };
     auto up_bf = [&](int slot, const std::vector<uint16_t> &v, const int64_t *dims, size_t nd) {
         if (st != PT_OK) return;
-        st = pt_upload_replicated(eng.n_local, v.data(), PJRT_Buffer_Type_BF16, dims, nd, &eng.ergo.slots[slot]);
+        if (eng.cfg.fp8_dense && slot != PT_ERGO_ARG_M_ROUTER_W) {
+            std::vector<uint8_t> f8(v.size());
+            for (size_t i = 0; i < v.size(); i++) f8[i] = pt_ergo_bf16_to_f8e4m3_bias5(v[i], nullptr);
+            st = pt_upload_replicated(eng.n_local, f8.data(), PJRT_Buffer_Type_F8E4M3FN, dims, nd, &eng.ergo.slots[slot]);
+        } else {
+            st = pt_upload_replicated(eng.n_local, v.data(), PJRT_Buffer_Type_BF16, dims, nd, &eng.ergo.slots[slot]);
+        }
     };
 
     int64_t d_vh[2] = {vl, h}, d_h[1] = {h}, d_d[1] = {d};
@@ -1002,7 +1020,16 @@ static PtStatus upload_synthetic_fp8_ep_models(
     };
     auto ds_bf = [&](int slot, const std::vector<uint16_t> &v, const int64_t *dims, size_t nd) {
         if (st != PT_OK) return;
-        st = pt_upload_replicated(eng.n_local, v.data(), PJRT_Buffer_Type_BF16, dims, nd, &eng.dspark.slots[slot]);
+        bool is_layer = (slot == PT_DSPARK_SLOT_WQKV || slot == PT_DSPARK_SLOT_WO ||
+                         slot == PT_DSPARK_SLOT_WGATE || slot == PT_DSPARK_SLOT_WUP ||
+                         slot == PT_DSPARK_SLOT_WDOWN);
+        if (eng.cfg.fp8_dspark && is_layer) {
+            std::vector<uint8_t> f8(v.size());
+            for (size_t i = 0; i < v.size(); i++) f8[i] = pt_ergo_bf16_to_f8e4m3_unbiased(v[i], nullptr);
+            st = pt_upload_replicated(eng.n_local, f8.data(), PJRT_Buffer_Type_F8E4M3FN, dims, nd, &eng.dspark.slots[slot]);
+        } else {
+            st = pt_upload_replicated(eng.n_local, v.data(), PJRT_Buffer_Type_BF16, dims, nd, &eng.dspark.slots[slot]);
+        }
     };
     int64_t d_fc[3] = {5, h_loc, h}, d_w1[2] = {c.vocab, R}, d_w2[2] = {vl, R};
     int64_t d_lh[2] = {Ld, h}, d_ldim[2] = {Ld, d}, d_lqkv[3] = {Ld, qkv_loc, h}, d_lwo[3] = {Ld, h, q_loc};
@@ -1064,9 +1091,12 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
             eng.cfg.tp_ways = want;
         }
         if (eng.cfg.tree_blocks < 1) eng.cfg.tree_blocks = 1;
-        if (eng.cfg.tree_blocks > 3) eng.cfg.tree_blocks = 3;
-        if (eng.cfg.tree_blocks == 3 && eng.cfg.tree_nodes != 64) eng.cfg.tree_blocks = 2;
-        if (eng.cfg.tree_blocks == 2 && eng.cfg.tree_nodes != 32 && eng.cfg.tree_nodes != 64 && eng.cfg.tree_nodes != 128) eng.cfg.tree_blocks = 1;
+        if (eng.cfg.tree_blocks > 6) eng.cfg.tree_blocks = 6;
+        if (eng.cfg.tree_nodes == 8) eng.cfg.tree_blocks = 1;
+        else if (eng.cfg.tree_nodes == 32 && eng.cfg.tree_blocks > 4) eng.cfg.tree_blocks = 4;
+        else if (eng.cfg.tree_nodes == 64 && eng.cfg.tree_blocks > 5) eng.cfg.tree_blocks = 5;
+        else if (eng.cfg.tree_nodes == 128 && eng.cfg.tree_blocks > 4) eng.cfg.tree_blocks = 4;
+        else if (eng.cfg.tree_nodes == 256 && (eng.cfg.tree_blocks < 4 || eng.cfg.tree_blocks > 6)) eng.cfg.tree_blocks = 4;
         eng.ctx_rows = (int)tpu_ep_tree_max_win(eng.cfg.tree_nodes, eng.cfg.tree_blocks);
     } else {
         if (eng.cfg.tp_ways <= 0) eng.cfg.tp_ways = total_devs;
@@ -1075,16 +1105,30 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
     }
     int compile_reps = eng.cfg.fp8_ep ? eng.cfg.ep_ways : eng.cfg.tp_ways;
 
+    std::vector<int64_t> topo_ids;
+    if (eng.cfg.fp8_ep && eng.cfg.host_order && eng.cfg.num_nodes > 1 && compile_reps == total_devs) {
+        topo_ids.resize((size_t)compile_reps);
+        size_t got_ids = 0;
+        if (pt_build_topology_device_ids(eng.cfg.tp_ways, topo_ids.data(), topo_ids.size(), &got_ids) != PT_OK ||
+            got_ids != (size_t)compile_reps) {
+            topo_ids.clear();
+        }
+    }
+    const int64_t *topo_ptr = topo_ids.empty() ? nullptr : topo_ids.data();
+    size_t topo_n = topo_ids.size();
+
     if (eng.cfg.mxu_dim <= 0) eng.cfg.mxu_dim = (int)spec.mxu_dim;
     eng.h_loc = eng.cfg.hidden / eng.cfg.tp_ways;
 
     if (cfg.node_id == 0) {
         fprintf(stderr,
-                "[psionic-ergo-tpu] opened PJRT v%d.%d (%s / %s) | global_devs=%d local_devs=%d tp=%d ep=%d fp8_ep=%d tree=%d blk=%d bf16_ar=%d hbm=%.2f GiB mxu=%d\n",
+                "[psionic-ergo-tpu] opened PJRT v%d.%d (%s / %s) | global_devs=%d local_devs=%d tp=%d ep=%d fp8_ep=%d tree=%d blk=%d mshort=%d fp8_ds=%d fp8_dn=%d scan=%d fuse_ar=%d bf16_ar=%d topo=%s hbm=%.2f GiB mxu=%d\n",
                 eng.info.api_major, eng.info.api_minor, eng.info.device_kind, eng.info.platform_version,
                 eng.info.num_devices, eng.info.num_addressable_devices, eng.cfg.tp_ways, eng.cfg.ep_ways,
                 eng.cfg.fp8_ep ? 1 : 0, eng.cfg.fp8_ep ? eng.cfg.tree_nodes : 8,
-                eng.cfg.fp8_ep ? eng.cfg.tree_blocks : 1, eng.cfg.bf16_ar ? 1 : 0,
+                eng.cfg.fp8_ep ? eng.cfg.tree_blocks : 1, eng.cfg.markov_shortlist,
+                eng.cfg.fp8_dspark ? 1 : 0, eng.cfg.fp8_dense ? 1 : 0, eng.cfg.scanned_moe ? 1 : 0, eng.cfg.fuse_moe_ar ? 1 : 0, eng.cfg.bf16_ar ? 1 : 0,
+                topo_n > 0 ? "host_cube" : "default",
                 (double)eng.info.hbm_allocatable_bytes / (1024.0 * 1024.0 * 1024.0), eng.cfg.mxu_dim);
         fflush(stderr);
     }
@@ -1097,10 +1141,12 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
             int64_t limit_dev = (hbm_dev * 90LL) / 100LL;
             /* Per-device HBM in FP8-EP: 2 * 63 * (256/ep) * 8192 * 4096 B MoE + dense/attn/embed + BF16 KV + DSpark */
             int64_t moe_dev = 2LL * 63LL * (256LL / eng.cfg.ep_ways) * 8192LL * 4096LL;
-            int64_t dense_dev = (10LL * 1024LL * 1024LL * 1024LL) / eng.cfg.tp_ways + 512LL * 1024LL * 1024LL;
+            int64_t dense_dev = (36LL * 1024LL * 1024LL * 1024LL) / eng.cfg.tp_ways + 512LL * 1024LL * 1024LL;
+            int64_t kvh_loc = (eng.cfg.kv_heads > eng.cfg.tp_ways)
+                ? ((int64_t)eng.cfg.kv_heads / eng.cfg.tp_ways) : 1LL;
             int64_t kv_dev = 2LL * (48LL * eng.cfg.local_kv_cap + 16LL * eng.cfg.max_seq
                                     + (eng.has_dspark ? (int64_t)eng.cfg.ds_layers * eng.cfg.max_seq : 0LL))
-                             * 128LL * 2LL;
+                             * kvh_loc * 128LL * 2LL;
             int64_t ds_dev = eng.has_dspark ? ((6500LL * 1000LL * 1000LL) / eng.cfg.tp_ways + 134LL * 1024LL * 1024LL) : 0LL;
             int64_t scratch = 2LL * 1024LL * 1024LL * 1024LL;
             int64_t total_dev = moe_dev + dense_dev + kv_dev + ds_dev + scratch;
@@ -1219,6 +1265,9 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
     ec.bf16_ar = eng.cfg.bf16_ar;
     ec.tree_nodes = 0;
     ec.tree_blocks = eng.cfg.tree_blocks;
+    ec.fp8_dense = eng.cfg.fp8_dense;
+    ec.scanned_moe = eng.cfg.scanned_moe;
+    ec.fuse_moe_ar = eng.cfg.fuse_moe_ar;
     ec.tap0 = mc.tap0; ec.tap1 = mc.tap1; ec.tap2 = mc.tap2; ec.tap3 = mc.tap3; ec.tap4 = mc.tap4;
 
     coax_t_TpuDsparkEpConfig dec;
@@ -1229,8 +1278,11 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
     dec.bf16_ar = eng.cfg.bf16_ar;
     dec.tree_nodes = eng.cfg.tree_nodes;
     dec.n_draft_blocks = eng.cfg.tree_blocks;
+    dec.fp8_dspark = eng.cfg.fp8_dspark;
+    dec.fp8_lm_head = eng.cfg.fp8_dense;
+    dec.markov_shortlist = eng.cfg.markov_shortlist;
 
-    std::vector<uint8_t> mlir_buf(8 * 1024 * 1024);
+    std::vector<uint8_t> mlir_buf(16 * 1024 * 1024);
     coax_v_u8 mlir_v = {mlir_buf.data(), (int64_t)mlir_buf.size()};
 
     /* 3. Compile primary executable FIRST with mhlo.layout_mode="auto" on 4D MoE weights
@@ -1270,7 +1322,7 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     mtag, compile_reps,
                                     (const char *)mlir_buf.data(), (size_t)er.written,
-                                    &eng.exec_multicycle, &csec, &chit);
+                                    &eng.exec_multicycle, &csec, &chit, topo_ptr, topo_n);
         if (st != PT_OK) {
             fprintf(stderr, "[psionic-ergo-tpu] compile multicycle failed: %s\n", pt_log());
             return st;
@@ -1289,7 +1341,7 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     "ergo_verify_b8", compile_reps,
                                     (const char *)mlir_buf.data(), (size_t)er.written,
-                                    &eng.exec_verify_b8, &csec, &chit);
+                                    &eng.exec_verify_b8, &csec, &chit, topo_ptr, topo_n);
         if (st != PT_OK) {
             fprintf(stderr, "[psionic-ergo-tpu] compile verify_b8 failed: %s\n", pt_log());
             return st;
@@ -1317,7 +1369,7 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     b1tag, compile_reps,
                                     (const char *)mlir_buf.data(), (size_t)er.written,
-                                    &eng.exec_b1, &csec, &chit);
+                                    &eng.exec_b1, &csec, &chit, topo_ptr, topo_n);
         if (st != PT_OK) {
             fprintf(stderr, "[psionic-ergo-tpu] compile decode_b1 failed: %s\n", pt_log());
             return st;
@@ -1356,8 +1408,23 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
             eng.n_local = (size_t)eng.info.num_addressable_devices;
             for (size_t d = 0; d < eng.n_local; d++) eng.replica_map[d] = (int)d;
         }
-        /* Publish exact local PJRT replica IDs so sparse range prefetchers fetch only local experts */
+        if (cfg.node_id == 0) {
+            fprintf(stderr, "[psionic-ergo-tpu] w0 local_replicas=[");
+            for (size_t d = 0; d < eng.n_local; d++) fprintf(stderr, "%s%d", d ? " " : "", eng.replica_map[d]);
+            fprintf(stderr, "]\n");
+            fflush(stderr);
+        }
+        /* Publish exact live EP count and local PJRT replica IDs so sparse range prefetchers
+           fetch only local experts without assuming MegaCore (4/VM) vs Dual-Core (8/VM) on v7x. */
         if (!eng.cfg.model_dir.empty() && !eng.cfg.synthetic_smoke && !eng.cfg.synthetic_parity) {
+            std::string etmp = eng.cfg.model_dir + "/.ep_ways.tmp";
+            std::string efin = eng.cfg.model_dir + "/.ep_ways";
+            FILE *ef = fopen(etmp.c_str(), "w");
+            if (ef) {
+                fprintf(ef, "%d\n", eng.cfg.ep_ways);
+                fclose(ef);
+                (void)rename(etmp.c_str(), efin.c_str());
+            }
             std::string rtmp = eng.cfg.model_dir + "/.local_replicas.tmp";
             std::string rfin = eng.cfg.model_dir + "/.local_replicas";
             FILE *rf = fopen(rtmp.c_str(), "w");
@@ -1398,7 +1465,7 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     b1tag, compile_reps,
                                     (const char *)mlir_buf.data(), (size_t)er.written,
-                                    &eng.exec_b1, &csec, &chit);
+                                    &eng.exec_b1, &csec, &chit, topo_ptr, topo_n);
         if (st != PT_OK) { fprintf(stderr, "[psionic-ergo-tpu] compile b1 failed: %s\n", pt_log()); return st; }
         log_compiled_mem(b1tag, eng.exec_b1, csec, chit, cfg.node_id);
     }
@@ -1424,7 +1491,7 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
         st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                     ptag, compile_reps,
                                     (const char *)mlir_buf.data(), (size_t)er.written,
-                                    &eng.exec_prefill, &csec, &chit);
+                                    &eng.exec_prefill, &csec, &chit, topo_ptr, topo_n);
         if (st != PT_OK) { fprintf(stderr, "[psionic-ergo-tpu] compile prefill failed: %s\n", pt_log()); return st; }
         log_compiled_mem(ptag, eng.exec_prefill, csec, chit, cfg.node_id);
     }
@@ -1450,7 +1517,7 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
             st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                         vtag, compile_reps,
                                         (const char *)mlir_buf.data(), (size_t)er.written,
-                                        &eng.exec_verify_b8, &csec, &chit);
+                                        &eng.exec_verify_b8, &csec, &chit, topo_ptr, topo_n);
             if (st != PT_OK) return st;
             log_compiled_mem(vtag, eng.exec_verify_b8, csec, chit, cfg.node_id);
         }
@@ -1461,7 +1528,7 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
             st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                         "dspark_draft_b8", compile_reps,
                                         (const char *)mlir_buf.data(), (size_t)er.written,
-                                        &eng.exec_ds_draft, &csec, &chit);
+                                        &eng.exec_ds_draft, &csec, &chit, topo_ptr, topo_n);
             if (st != PT_OK) return st;
             log_compiled_mem("dspark_draft_b8", eng.exec_ds_draft, csec, chit, cfg.node_id);
         }
@@ -1479,7 +1546,7 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
             st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                         dtag, compile_reps,
                                         (const char *)mlir_buf.data(), (size_t)er.written,
-                                        &eng.exec_ds_prefill_chunk, &csec, &chit);
+                                        &eng.exec_ds_prefill_chunk, &csec, &chit, topo_ptr, topo_n);
             if (st != PT_OK) return st;
             log_compiled_mem(dtag, eng.exec_ds_prefill_chunk, csec, chit, cfg.node_id);
         }
@@ -1490,7 +1557,7 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
             st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                         dtag, compile_reps,
                                         (const char *)mlir_buf.data(), (size_t)er.written,
-                                        &eng.exec_ds_prefill_8, &csec, &chit);
+                                        &eng.exec_ds_prefill_8, &csec, &chit, topo_ptr, topo_n);
             if (st != PT_OK) return st;
             log_compiled_mem(dtag, eng.exec_ds_prefill_8, csec, chit, cfg.node_id);
         }
@@ -1502,7 +1569,7 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
             st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                         dtag, compile_reps,
                                         (const char *)mlir_buf.data(), (size_t)er.written,
-                                        &eng.exec_ds_prefill_ctx, &csec, &chit);
+                                        &eng.exec_ds_prefill_ctx, &csec, &chit, topo_ptr, topo_n);
             if (st != PT_OK) return st;
             log_compiled_mem(dtag, eng.exec_ds_prefill_ctx, csec, chit, cfg.node_id);
         }
@@ -1513,7 +1580,7 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
             st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
                                         dtag, compile_reps,
                                         (const char *)mlir_buf.data(), (size_t)er.written,
-                                        &eng.exec_ds_prefill_1, &csec, &chit);
+                                        &eng.exec_ds_prefill_1, &csec, &chit, topo_ptr, topo_n);
             if (st != PT_OK) return st;
             log_compiled_mem(dtag, eng.exec_ds_prefill_1, csec, chit, cfg.node_id);
         }
@@ -1571,6 +1638,7 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
         lopts.mxfp4_f8e5m2_ep = eng.cfg.fp8_ep;
         lopts.ep_ways = eng.cfg.ep_ways;
         lopts.bf16_kv = eng.cfg.fp8_ep;
+        lopts.fp8_dense = eng.cfg.fp8_dense;
 
         char err[512] = {0};
         st = pt_ergo_load_safetensors_ex(eng.cfg.model_dir.c_str(), &lcfg, &lopts, &eng.ergo, err, sizeof(err));
@@ -1581,10 +1649,11 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
         if (cfg.node_id == 0) {
             int64_t used = 0, lim = 0;
             (void)pt_device_memory_stats(0, &used, &lim);
-            fprintf(stderr, "[psionic-ergo-tpu] loaded Ergo in %.2fs (%.2f GiB/dev; f8_ovf=%llu; live HBM %.2f / %.2f GiB)\n",
+            fprintf(stderr, "[psionic-ergo-tpu] loaded Ergo in %.2fs (%.2f GiB/dev; f8e5m2_ovf=%llu f8e4m3_ovf=%llu; live HBM %.2f / %.2f GiB)\n",
                     eng.ergo.load_seconds,
                     (double)eng.ergo.bytes_per_device / (1024.0 * 1024.0 * 1024.0),
                     (unsigned long long)eng.ergo.f8e5m2_overflow_count,
+                    (unsigned long long)eng.ergo.f8e4m3_overflow_count,
                     (double)used / (1024.0 * 1024.0 * 1024.0),
                     (double)lim / (1024.0 * 1024.0 * 1024.0));
             fflush(stderr);
@@ -1611,6 +1680,7 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
             dsopts.ep_ways = eng.cfg.ep_ways;
             dsopts.bf16_kv = eng.cfg.fp8_ep;
             dsopts.replicate_markov_w1 = eng.cfg.fp8_ep;
+            dsopts.fp8_dspark = eng.cfg.fp8_dspark;
 
             st = pt_dspark_load_safetensors(eng.cfg.dspark_dir.c_str(), &dscfg, &dsopts,
                                             &eng.dspark, err, sizeof(err));
@@ -1621,9 +1691,10 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
             if (cfg.node_id == 0) {
                 int64_t used = 0, lim = 0;
                 (void)pt_device_memory_stats(0, &used, &lim);
-                fprintf(stderr, "[psionic-ergo-tpu] loaded DSpark in %.2fs (%.2f GiB/dev; total live HBM %.2f / %.2f GiB)\n",
+                fprintf(stderr, "[psionic-ergo-tpu] loaded DSpark in %.2fs (%.2f GiB/dev; f8e4m3_ovf=%llu; total live HBM %.2f / %.2f GiB)\n",
                         eng.dspark.load_seconds,
                         (double)eng.dspark.bytes_per_device / (1024.0 * 1024.0 * 1024.0),
+                        (unsigned long long)eng.dspark.f8e4m3_overflow_count,
                         (double)used / (1024.0 * 1024.0 * 1024.0),
                         (double)lim / (1024.0 * 1024.0 * 1024.0));
                 fflush(stderr);
@@ -1712,16 +1783,22 @@ static int run_bench_one(
     }
 
     if (eng.cfg.node_id == 0) {
+        uint64_t thash = 14695981039346656037ULL;
+        for (size_t i = 0; i < out.tokens.size(); i++) {
+            thash ^= (uint64_t)(uint32_t)out.tokens[i];
+            thash *= 1099511628211ULL;
+        }
         double avg_emit = (out.cycles > 0 && out.tokens.size() > 1)
             ? ((double)(out.tokens.size() - 1) / (double)out.cycles) : 0.0;
         printf("[bench:%s] mode=%s prompt=%zu (cached=%d, prefill=%.1f ms @ %.0f tok/s) | "
-               "gen=%zu tok in %.1f ms = %.2f tok/s | cycles=%d (%.2f ms/cyc) avg_accept=%.2f avg_emit=%.2f\n",
+               "gen=%zu tok in %.1f ms = %.2f tok/s | cycles=%d (%.2f ms/cyc) avg_accept=%.2f avg_emit=%.2f tok_hash=%016llx\n",
                label,
                run_mode == MODE_MULTICYCLE ? "multicycle" : (run_mode == MODE_DSPARK ? "dspark" : "b1"),
                pids.size(), out.cached_prefix, out.prefill_ms,
                out.prefill_ms > 0.0 ? (double)(pids.size() - (size_t)out.cached_prefix) * 1000.0 / out.prefill_ms : 0.0,
                out.tokens.size(), out.decode_ms, out.decode_tok_s, out.cycles,
-               out.cycles > 0 ? (out.decode_ms / (double)out.cycles) : 0.0, out.avg_accept, avg_emit);
+               out.cycles > 0 ? (out.decode_ms / (double)out.cycles) : 0.0, out.avg_accept, avg_emit,
+               (unsigned long long)thash);
         if (eng.has_tokenizer) {
             std::string preview;
             size_t lim = out.tokens.size() < 40 ? out.tokens.size() : 40;
@@ -1757,6 +1834,11 @@ static int run_bench_suite(TpuErgoEngine &eng, bool send_exit) {
         if (run_bench_one(eng, "fib_150_think", p_fib, 150, eng.cfg.mode, false, r_fib_t) != 0) rc = 1;
         if (rc == 0 && run_bench_one(eng, "c11_200_think", p_c11, 200, eng.cfg.mode, false, r_c11_t) != 0) rc = 1;
         eng.cfg.bench_thinking = false;
+    }
+
+    if (rc == 0 && eng.cfg.bench_b1 && eng.cfg.mode != MODE_B1) {
+        GenResult r_b1;
+        if (run_bench_one(eng, "fib_32_b1", p_fib, 32, MODE_B1, false, r_b1) != 0) rc = 1;
     }
 
     if (rc == 0 && eng.cfg.do_parity && eng.cfg.mode != MODE_B1) {
@@ -2134,8 +2216,12 @@ static void print_usage(const char *argv0) {
             "  --mxfp4-mode fp8_ep|fp4|fused|mosaic|stablehlo  MXFP4 matmul kernel (default fp4)\n"
             "  --tp <N>                   Attention TP ways (default auto: 8 on v7x, 16 on v5p/v6e in fp8_ep)\n"
             "  --ep-ways <N>              Global EP replicas in fp8_ep mode (default global devices)\n"
-            "  --tree-nodes 8|32|64|128   Dynamic beam speculative tree size in fp8_ep mode (default 64)\n"
-            "  --tree-blocks 1|2          Speculative draft blocks for 64/128 tree (default 1)\n"
+            "  --tree-nodes 8|32|64|128|256  Dynamic beam speculative tree size in fp8_ep mode (default 64)\n"
+            "  --tree-blocks 1..6         Speculative draft blocks (up to 6 for 256-node tree; default 1)\n"
+            "  --markov-shortlist <S>     [experimental] Zero-collective Markov shortlist (0=exact full vocab, recommended)\n"
+            "  --fp8-dspark               [deprecated] Unbiased f8E4M3FN DSpark weights (degrades avg_accept; use BF16)\n"
+            "  --fp8-dense                [experimental] 2^5-biased f8E4M3FN dense/attn/lm_head (use BF16 for best accept)\n"
+            "  --fuse-moe-ar              Fuse MoE routed+shared all_reduce into one AR_ep (saves 63 collectives)\n"
             "  --bf16-ar                  Use BF16 all_reduce in target (default F32 for exact parity)\n"
             "  --attn-chunk <C>           Online BF16 Flash-Attention chunk size (default 512)\n"
             "  --n-layers <L>             Model layers (default 64)\n"
@@ -2185,7 +2271,18 @@ int main(int argc, char **argv) {
         else if (a == "--ep-ways" && need(1)) cfg.ep_ways = atoi(argv[++i]);
         else if (a == "--tree-nodes" && need(1)) cfg.tree_nodes = atoi(argv[++i]);
         else if (a == "--tree-blocks" && need(1)) cfg.tree_blocks = atoi(argv[++i]);
+        else if (a == "--markov-shortlist" && need(1)) cfg.markov_shortlist = atoi(argv[++i]);
+        else if (a == "--fp8-dspark") {
+            fprintf(stderr, "[psionic-ergo-tpu] WARN: --fp8-dspark degrades DSpark avg_accept; omit for clean BF16!\n");
+            cfg.fp8_dspark = true;
+        }
+        else if (a == "--fp8-dense") cfg.fp8_dense = true;
+        else if (a == "--scanned-moe") cfg.scanned_moe = true;
+        else if (a == "--fuse-moe-ar") cfg.fuse_moe_ar = true;
         else if (a == "--bf16-ar") cfg.bf16_ar = true;
+        else if (a == "--no-host-order") cfg.host_order = false;
+        else if (a == "--host-order") cfg.host_order = true;
+        else if (a == "--bench-b1") cfg.bench_b1 = true;
         else if (a == "--attn-chunk" && need(1)) cfg.attn_chunk = atoi(argv[++i]);
         else if (a == "--n-layers" && need(1)) cfg.n_layers = atoi(argv[++i]);
         else if (a == "--hidden" && need(1)) cfg.hidden = atoi(argv[++i]);
