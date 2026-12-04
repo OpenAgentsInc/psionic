@@ -1,0 +1,1320 @@
+// Authority Multi-Token Prediction (MTP, `blk.40.nextn.*`) input fusion,
+// hyper-connection output head mixer, lossless greedy & stochastic rejection-
+// sampling verification, and hybrid QSA KV / k-pool / Gated DeltaNet recurrent /
+// PLE dilated-conv / MTP state rollback planner for Qwen4 (`qwen4exp`).
+//
+// Exact `qwen4exp.cpp` `graph_mtp` contract (`blk.40`, lines 590-679):
+//   1. `h_norm` (`[n_embd, hc, T]`): grouped RMSNorm per hyper-connection stream
+//      `s in 0..<hc` of trunk/MTP `h_nextn` (`[n_embd * hc, T]`), scaled by
+//      `blk.40.nextn.hnorm.weight` (`[n_embd, hc]` = `[2048, 4]`, flat `[8192]`).
+//   2. `e_norm` (`[n_embd, hc, T]`): RMSNorm of `tok_embd` (`[n_embd, T]`) scaled
+//      by `blk.40.nextn.enorm.weight` (`[2048]`) and repeated across `hc = 4` streams.
+//   3. `res_hc` (`[n_embd, hc, T]`): per-stream concatenation `[e_norm ; h_norm_s]`
+//      (`[2 * n_embd, hc, T]` = `[4096, 4, T]`) projected by
+//      `blk.40.nextn.eh_proj.weight` (`[4096, 2048]`).
+//   4. After the QSA + MoE layer (`blk.40`), `res_hc` flattened to `[8192, T]`
+//      becomes the next draft step's `h_nextn`, while `blk.40.nextn.hc_head_{norm,down,up}`
+//      (`[8192]`, `[8192, 256]`, `[256, 8192]`) mixes the 4 streams to `[2048, T]`
+//      before the shared `output.weight` (`[2048, 248320]`) LM head.
+#load "types.coax";
+#authority;
+
+QWEN4_MTP_MAX_DRAFT :: 8;
+QWEN4_MTP_MAX_DIM :: 65536;
+QWEN4_MTP_MAX_HC :: 64;
+QWEN4_MTP_MAX_RING :: 1024;
+QWEN4_MTP_MAX_SSM_HIST :: 16;
+QWEN4_MTP_MAX_PLE_HIST :: 64;
+
+Qwen4MtpStatus :: enum u8 {
+    ok;
+    shape;
+    capacity;
+    number;
+    token_range;
+    overlap;
+}
+
+Qwen4MtpVerifyResult :: struct {
+    status:Qwen4MtpStatus;
+    accepted_count:int;
+    committed_count:int;
+    bonus_token:int;
+    used_residual_fallback:bool;
+    committed_tokens:[9]int;
+    accept_probs:[8]f64;
+}
+
+Qwen4MtpRollbackSpec :: struct {
+    pos:int;                  // committed trunk KV cursor before verification batch [pos..pos+K]
+    context_length:int;       // total KV cache capacity (>= pos + k_draft + 1)
+    k_draft:int;              // drafted tokens K in 1..8
+    accepted_count:int;       // accepted prefix length a in 0..K
+    kpool:int;                // QSA k-pool block ratio (0 = dense, >= 2 = pooled, 4 in Qwen4-35B-A3B)
+    n_attn_layers:int;        // trunk full-attention QSA layers (10 in Qwen4-35B-A3B)
+    n_recurrent_layers:int;   // trunk Gated DeltaNet layers (30 in Qwen4-35B-A3B)
+    ssm_conv_history:int;     // linear conv history cols (ssm_conv_kernel - 1 = 3 in Qwen4-35B-A3B)
+    ple_enabled:bool;         // true when PLE layer (blk.1) is active
+    ple_conv_history:int;     // dilated PLE conv history cols ((4 - 1) * 3 = 9 in Qwen4-35B-A3B)
+    ring_capacity:int;        // recurrent + PLE state ring slots (>= K + 2 when has_verify_ring)
+    ring_cursor:int;          // committed state ring slot before verification
+    has_verify_ring:bool;     // true = per-step verify ring saved; false = pre-verify snapshot + replay
+    mtp_tentative_kv_len:int; // MTP (blk.40) KV cursor after drafting (pos + K or pos + K - 1)
+}
+
+Qwen4MtpRollbackPlan :: struct {
+    status:Qwen4MtpStatus;
+
+    // Sequence position progression
+    prev_pos:int;
+    accepted_count:int;
+    committed_tokens:int;
+    rejected_tokens:int;
+    next_pos:int;
+
+    // 1. Trunk QSA KV cache (10 full-attention layers in Qwen4-35B-A3B)
+    n_attn_layers:int;
+    trunk_kv_tentative_len:int;
+    trunk_kv_committed_len:int;
+    trunk_kv_rewound_cells:int;
+
+    // 2. Trunk QSA 4-token k-pool indexer
+    kpool:int;
+    trunk_n_pool_tentative:int;
+    trunk_n_pool_valid:int;
+    trunk_n_pool_rewound:int;
+    trunk_n_tail_valid:int;
+
+    // 3. 30 Gated DeltaNet FP32 recurrent states + 30 linear 3-token conv histories
+    n_recurrent_layers:int;
+    ssm_conv_history:int;
+    recr_verify_slot:int;
+    recr_committed_ring_slot:int;
+    recr_restore_snapshot:bool;
+    recr_replay_steps:int;
+
+    // 4. Layer-1 (blk.1) PLE 9-token dilated conv history
+    ple_enabled:bool;
+    ple_conv_history:int;
+    ple_verify_slot:int;
+    ple_committed_ring_slot:int;
+    ple_restore_snapshot:bool;
+    ple_replay_steps:int;
+
+    // 5. MTP (blk.40) KV + k-pool cache rewind & trunk_h_nextn[a] handoff
+    mtp_kv_rewind_len:int;
+    mtp_kv_rewound_cells:int;
+    mtp_n_pool_rewind:int;
+    mtp_n_tail_rewind:int;
+    mtp_prime_start_pos:int;
+    mtp_prime_tokens:int;
+    mtp_bonus_pos:int;
+    mtp_handoff_h_slot:int;
+    mtp_kv_after_prime:int;
+    mtp_n_pool_after_prime:int;
+}
+
+Qwen4MtpSingleStep :: struct {
+    status:Qwen4MtpStatus;
+    next_pos:int;
+    trunk_kv_committed_len:int;
+    trunk_n_pool_valid:int;
+    trunk_n_tail_valid:int;
+    recr_committed_ring_slot:int;
+    ple_committed_ring_slot:int;
+    mtp_kv_rewind_len:int;
+    mtp_n_pool_rewind:int;
+    mtp_bonus_pos:int;
+    mtp_kv_after_prime:int;
+    mtp_n_pool_after_prime:int;
+}
+
+#test "blk.40.nextn input fusion (q4_mtp_eh_fuse) matches exact qwen4exp.cpp graph_mtp per-stream math and refuses invalid inputs" {
+    // Canonical Qwen4-35B-A3B blk.40.nextn tensor byte footprints match ggml-org MTP Q4_K_M header:
+    hp:=qwen4_hparams_35b_a3b();
+    #assert qwen4_ggml_row_bytes(QWEN4_GGML_Q4_K,2*hp.n_embd)*hp.n_embd==4718592;
+    #assert qwen4_ggml_row_bytes(QWEN4_GGML_F32,hp.n_embd)==8192;
+    #assert qwen4_ggml_row_bytes(QWEN4_GGML_F32,qwen4_hc_dim(hp))==32768;
+    #assert qwen4_ggml_row_bytes(QWEN4_GGML_BF16,qwen4_hc_dim(hp))*hp.hc_lowrank==4194304;
+    #assert qwen4_ggml_row_bytes(QWEN4_GGML_BF16,hp.hc_lowrank)*qwen4_hc_dim(hp)==4194304;
+
+    inf32:=1e38f32;inf32=inf32*100.0f32;
+    ninf32:=-inf32;
+    nan32:=inf32-inf32;
+
+    // Exact dyadic test (n_embd=2, hc_count=4, n_tokens=2, eps=3.5f32):
+    tok:=[5]f32.[1.0f32,0.0f32, 3.0f32,4.0f32, 0.0f32];
+    tok[4]=nan32; // trailing NaN past tok_len=4 proves slice bound < tok_len
+    h_in:=[17]f32.[
+        5.0f32,0.0f32, 0.0f32,-1.0f32, 3.0f32,4.0f32, -3.0f32,4.0f32,
+        1.0f32,0.0f32, 5.0f32,0.0f32,  0.0f32,-1.0f32, 3.0f32,4.0f32,
+        0.0f32
+    ];
+    h_in[16]=inf32;
+    w_en:=[3]f32.[2.0f32,-4.0f32,0.0f32];w_en[2]=nan32;
+    w_hn:=[9]f32.[1.0f32,2.0f32, 3.0f32,4.0f32, -2.0f32,0.5f32, 0.5f32,-1.0f32, 0.0f32];w_hn[8]=nan32;
+    w_eh:=[9]f32.[
+        1.0f32,2.0f32,0.5f32,-1.0f32,
+        -0.5f32,1.5f32,2.0f32,3.0f32,
+        0.0f32
+    ];
+    w_eh[8]=nan32;
+    out:[16]f32;
+    for i:0..<16 {out[i]=-99.0f32;}
+    st:=q4_mtp_eh_fuse(2,4,2,3.5f32,tok[..],h_in[..],w_en[..],w_hn[..],w_eh[..],out[..],false);
+    #assert st==Qwen4MtpStatus.ok;
+
+    want:=[16]f32.[
+        1.625f32,2.0f32, 3.0f32,-6.5f32, -0.25f32,-2.0f32, 1.8125f32,-4.25f32,
+        -6.25f32,-5.75f32, -4.625f32,0.75f32, -6.25f32,-7.5f32, -5.3125f32,-9.0f32
+    ];
+    for i:0..<16 {#assert f32_bits(out[i])==f32_bits(want[i]);}
+    #assert out[0]!=out[2] && out[2]!=out[4] && out[4]!=out[6];
+
+    // n_embd=3 test distinguishes `2 * n_embd` (= 6) from `2 + n_embd` (= 5) on row stride!
+    t3:=[3]f32.[3.0f32,0.0f32,0.0f32]; // mean_sq = 3.0; with eps=1.0 -> inv_rms = 0.5 -> e_norm = [1.5, 0, 0]
+    h3:=[6]f32.[0.0f32,3.0f32,0.0f32, 0.0f32,0.0f32,3.0f32]; // s=0:[0,1.5,0], s=1:[0,0,1.5]
+    we3:=[3]f32.[1.0f32,1.0f32,1.0f32];
+    wh3:=[6]f32.[1.0f32,1.0f32,1.0f32, 1.0f32,1.0f32,1.0f32];
+    wp3:[18]f32; // 3 rows of 6: row 0 picks e[0], row 1 picks h[1], row 2 picks h[2]
+    wp3[0]=2.0f32;
+    wp3[6+3+1]=4.0f32;
+    wp3[12+3+2]=6.0f32;
+    o3:[6]f32;
+    #assert q4_mtp_eh_fuse(3,2,1,1.0f32,t3[..],h3[..],we3[..],wh3[..],wp3[..],o3[..],false)==Qwen4MtpStatus.ok;
+    #assert o3[0]==3.0f32 && o3[1]==6.0f32 && o3[2]==0.0f32;
+    #assert o3[3]==3.0f32 && o3[4]==0.0f32 && o3[5]==9.0f32;
+
+    // Minimal valid shapes: n_embd=1, hc_count=2, n_tokens=1, AND max-exponent finite float (exp=254) accepted.
+    t1:=[1]f32.[f32_from_bits(0x7f000000)];
+    h1:=[2]f32.[1.0f32,-1.0f32];
+    we1:=[1]f32.[1.0f32];
+    wh1:=[2]f32.[1.0f32,2.0f32];
+    wp1:=[2]f32.[1.0f32,1.0f32];
+    o1:=[2]f32.[0.0f32,0.0f32];
+    #assert q4_mtp_eh_fuse(1,2,1,1e-6f32,t1[..],h1[..],we1[..],wh1[..],wp1[..],o1[..],false)==Qwen4MtpStatus.ok;
+
+    // Shape, overlap, capacity, and number refusals (each slice isolated independently!).
+    sentinel:=[2]f32.[42.0f32,-42.0f32];
+    out_guard:[16]f32;
+    out_guard[0]=42.0f32;out_guard[15]=-42.0f32;
+    #assert q4_mtp_eh_fuse(0,2,1,1e-6f32,t1[..],h1[..],we1[..],wh1[..],wp1[..],sentinel[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_eh_fuse(QWEN4_MTP_MAX_DIM,2,1,1e-6f32,t1[..],h1[..],we1[..],wh1[..],wp1[..],sentinel[..],false)==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_eh_fuse(QWEN4_MTP_MAX_DIM+1,2,1,1e-6f32,t1[..],h1[..],we1[..],wh1[..],wp1[..],sentinel[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_eh_fuse(1,1,1,1e-6f32,t1[..],h1[..],we1[..],wh1[..],wp1[..],sentinel[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_eh_fuse(1,QWEN4_MTP_MAX_HC,1,1e-6f32,t1[..],h1[..],we1[..],wh1[..],wp1[..],sentinel[..],false)==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_eh_fuse(1,QWEN4_MTP_MAX_HC+1,1,1e-6f32,t1[..],h1[..],we1[..],wh1[..],wp1[..],sentinel[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_eh_fuse(1,2,0,1e-6f32,t1[..],h1[..],we1[..],wh1[..],wp1[..],sentinel[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_eh_fuse(1,2,QWEN4_35B_CONTEXT,1e-6f32,t1[..],h1[..],we1[..],wh1[..],wp1[..],sentinel[..],false)==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_eh_fuse(1,2,QWEN4_35B_CONTEXT+1,1e-6f32,t1[..],h1[..],we1[..],wh1[..],wp1[..],sentinel[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_eh_fuse(1,2,1,0.0f32,t1[..],h1[..],we1[..],wh1[..],wp1[..],sentinel[..],false)==Qwen4MtpStatus.number;
+    #assert q4_mtp_eh_fuse(1,2,1,-1.0f32,t1[..],h1[..],we1[..],wh1[..],wp1[..],sentinel[..],false)==Qwen4MtpStatus.number;
+    #assert q4_mtp_eh_fuse(1,2,1,inf32,t1[..],h1[..],we1[..],wh1[..],wp1[..],sentinel[..],false)==Qwen4MtpStatus.number;
+    #assert q4_mtp_eh_fuse(1,2,1,ninf32,t1[..],h1[..],we1[..],wh1[..],wp1[..],sentinel[..],false)==Qwen4MtpStatus.number;
+    #assert q4_mtp_eh_fuse(1,2,1,1e-6f32,t1[..],h1[..],we1[..],wh1[..],wp1[..],sentinel[..],true)==Qwen4MtpStatus.overlap;
+
+    #assert q4_mtp_eh_fuse(2,4,2,3.5f32,tok[0..<3],h_in[..],w_en[..],w_hn[..],w_eh[..],out_guard[..],false)==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_eh_fuse(2,4,2,3.5f32,tok[..],h_in[0..<15],w_en[..],w_hn[..],w_eh[..],out_guard[..],false)==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_eh_fuse(2,4,2,3.5f32,tok[..],h_in[..],w_en[0..<1],w_hn[..],w_eh[..],out_guard[..],false)==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_eh_fuse(2,4,2,3.5f32,tok[..],h_in[..],w_en[..],w_hn[0..<7],w_eh[..],out_guard[..],false)==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_eh_fuse(2,4,2,3.5f32,tok[..],h_in[..],w_en[..],w_hn[..],w_eh[0..<7],out_guard[..],false)==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_eh_fuse(2,4,2,3.5f32,tok[..],h_in[..],w_en[..],w_hn[..],w_eh[..],out_guard[0..<15],false)==Qwen4MtpStatus.capacity;
+
+    bad_f32:=nan32;
+    t_bad:=tok;t_bad[0]=bad_f32;
+    #assert q4_mtp_eh_fuse(2,4,2,3.5f32,t_bad[..],h_in[..],w_en[..],w_hn[..],w_eh[..],out_guard[..],false)==Qwen4MtpStatus.number;
+    t_bad=tok;t_bad[3]=inf32;
+    #assert q4_mtp_eh_fuse(2,4,2,3.5f32,t_bad[..],h_in[..],w_en[..],w_hn[..],w_eh[..],out_guard[..],false)==Qwen4MtpStatus.number;
+    h_bad:=h_in;h_bad[15]=bad_f32;
+    #assert q4_mtp_eh_fuse(2,4,2,3.5f32,tok[..],h_bad[..],w_en[..],w_hn[..],w_eh[..],out_guard[..],false)==Qwen4MtpStatus.number;
+    we_bad:=w_en;we_bad[1]=bad_f32;
+    #assert q4_mtp_eh_fuse(2,4,2,3.5f32,tok[..],h_in[..],we_bad[..],w_hn[..],w_eh[..],out_guard[..],false)==Qwen4MtpStatus.number;
+    wh_bad:=w_hn;wh_bad[7]=bad_f32;
+    #assert q4_mtp_eh_fuse(2,4,2,3.5f32,tok[..],h_in[..],w_en[..],wh_bad[..],w_eh[..],out_guard[..],false)==Qwen4MtpStatus.number;
+    wp_bad:=w_eh;wp_bad[7]=bad_f32;
+    #assert q4_mtp_eh_fuse(2,4,2,3.5f32,tok[..],h_in[..],w_en[..],w_hn[..],wp_bad[..],out_guard[..],false)==Qwen4MtpStatus.number;
+    #assert out_guard[0]==42.0f32 && out_guard[15]==-42.0f32 && sentinel[0]==42.0f32 && sentinel[1]==-42.0f32;
+}
+
+#test "blk.40.nextn.hc_head_mix matches exact qwen4exp.cpp build_hc_mix output norm + low-rank SiLU/sigmoid stream mixer" {
+    inf32:=1e38f32;inf32=inf32*100.0f32;
+    nan32:=inf32-inf32;
+
+    res_hc:=[16]f32.[
+        1.0f32,0.0f32, 0.0f32,-1.0f32, 3.0f32,4.0f32, -3.0f32,4.0f32,
+        5.0f32,0.0f32, 1.0f32,0.0f32,  0.0f32,-1.0f32, 3.0f32,4.0f32
+    ];
+    w_norm:=[8]f32.[2.0f32,1.0f32, -1.0f32,2.0f32, 1.0f32,-2.0f32, 0.5f32,1.5f32];
+    w_down:=[16]f32.[
+        1.0f32,0.5f32,-0.5f32,1.0f32, 2.0f32,-1.0f32,0.25f32,0.5f32,
+        -2.0f32,1.0f32,1.5f32,-0.5f32,-1.0f32,0.5f32,1.0f32,-1.5f32
+    ];
+    w_up:=[16]f32.[
+        1.5f32,-0.5f32, -1.0f32,2.0f32,
+        0.5f32,1.0f32,   2.0f32,-1.5f32,
+        -0.75f32,0.25f32,1.25f32,0.5f32,
+        0.25f32,-1.25f32,-0.5f32,0.75f32
+    ];
+    xn_scr:[8]f32;
+    lo_scr:[2]f32;
+    out:[4]f32;
+    st:=q4_mtp_hc_head_mix(2,4,2,2,3.5f32,res_hc[..],w_norm[..],w_down[..],w_up[..],xn_scr[..],lo_scr[..],out[..],false);
+    #assert st==Qwen4MtpStatus.ok;
+
+    for t:0..<2 {
+        xn_ref:[8]f32;
+        for s:0..<4 {
+            sq:=0.0;
+            for d:0..<2 {
+                v:=f64(res_hc[(t*4+s)*2+d]);
+                sq+=v*v;
+            }
+            sc:=f32(1.0/sqrt(sq/2.0+3.5));
+            for d:0..<2 {
+                xn_ref[s*2+d]=(res_hc[(t*4+s)*2+d]*sc)*w_norm[s*2+d];
+            }
+        }
+        lo_ref:[2]f32;
+        for r:0..<2 {
+            dot_d:=0.0;
+            for idx:0..<8 {dot_d+=f64(w_down[r*8+idx])*f64(xn_ref[idx]);}
+            scaled:=f64(f32(dot_d)*(1.0f32/4.0f32));
+            sig_l:=1.0/(1.0+exp(-scaled));
+            lo_ref[r]=f32(scaled*sig_l);
+        }
+        for d:0..<2 {
+            acc_m:=0.0;
+            for s:0..<4 {
+                idx:=s*2+d;
+                dot_u:=f64(w_up[idx*2])*f64(lo_ref[0])+f64(w_up[idx*2+1])*f64(lo_ref[1]);
+                g:=f64(f32(dot_u));
+                sig_g:=1.0/(1.0+exp(-g));
+                gated:=f32(f64(xn_ref[idx])*sig_g);
+                acc_m+=f64(gated);
+            }
+            want_v:=f32(acc_m/4.0);
+            #assert abs(f64(out[t*2+d])-f64(want_v))<1e-6;
+        }
+    }
+
+    r_min:=[2]f32.[1.0f32,2.0f32];
+    wn_min:=[2]f32.[1.0f32,1.0f32];
+    wd_min:=[2]f32.[1.0f32,-1.0f32];
+    wu_min:=[2]f32.[0.5f32,-0.5f32];
+    xs_min:[2]f32;ls_min:[1]f32;om_min:[1]f32;
+    #assert q4_mtp_hc_head_mix(1,2,1,1,1e-6f32,r_min[..],wn_min[..],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.ok;
+    #assert q4_mtp_hc_head_mix(0,2,1,1,1e-6f32,r_min[..],wn_min[..],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_hc_head_mix(QWEN4_MTP_MAX_DIM,2,1,1,1e-6f32,r_min[..],wn_min[..],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_hc_head_mix(QWEN4_MTP_MAX_DIM+1,2,1,1,1e-6f32,r_min[..],wn_min[..],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_hc_head_mix(1,1,1,1,1e-6f32,r_min[..],wn_min[..],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_hc_head_mix(1,QWEN4_MTP_MAX_HC,1,1,1e-6f32,r_min[..],wn_min[..],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_hc_head_mix(1,QWEN4_MTP_MAX_HC+1,1,1,1e-6f32,r_min[..],wn_min[..],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_hc_head_mix(1,2,0,1,1e-6f32,r_min[..],wn_min[..],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_hc_head_mix(1,2,QWEN4_MTP_MAX_DIM,1,1e-6f32,r_min[..],wn_min[..],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_hc_head_mix(1,2,QWEN4_MTP_MAX_DIM+1,1,1e-6f32,r_min[..],wn_min[..],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_hc_head_mix(1,2,1,0,1e-6f32,r_min[..],wn_min[..],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_hc_head_mix(1,2,1,QWEN4_35B_CONTEXT,1e-6f32,r_min[..],wn_min[..],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_hc_head_mix(1,2,1,QWEN4_35B_CONTEXT+1,1e-6f32,r_min[..],wn_min[..],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_hc_head_mix(1,2,1,1,0.0f32,r_min[..],wn_min[..],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.number;
+    #assert q4_mtp_hc_head_mix(1,2,1,1,inf32,r_min[..],wn_min[..],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.number;
+    #assert q4_mtp_hc_head_mix(1,2,1,1,1e-6f32,r_min[..],wn_min[..],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],true)==Qwen4MtpStatus.overlap;
+    #assert q4_mtp_hc_head_mix(1,2,1,1,1e-6f32,r_min[0..<1],wn_min[..],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_hc_head_mix(1,2,1,1,1e-6f32,r_min[..],wn_min[0..<1],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_hc_head_mix(1,2,1,1,1e-6f32,r_min[..],wn_min[..],wd_min[0..<1],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_hc_head_mix(1,2,1,1,1e-6f32,r_min[..],wn_min[..],wd_min[..],wu_min[0..<1],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_hc_head_mix(1,2,1,1,1e-6f32,r_min[..],wn_min[..],wd_min[..],wu_min[..],xs_min[0..<1],ls_min[..],om_min[..],false)==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_hc_head_mix(1,2,1,1,1e-6f32,r_min[..],wn_min[..],wd_min[..],wu_min[..],xs_min[..],ls_min[0..<0],om_min[..],false)==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_hc_head_mix(1,2,1,1,1e-6f32,r_min[..],wn_min[..],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[0..<0],false)==Qwen4MtpStatus.capacity;
+
+    rb:=r_min;rb[1]=nan32;#assert q4_mtp_hc_head_mix(1,2,1,1,1e-6f32,rb[..],wn_min[..],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.number;
+    wnb:=wn_min;wnb[1]=nan32;#assert q4_mtp_hc_head_mix(1,2,1,1,1e-6f32,r_min[..],wnb[..],wd_min[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.number;
+    wdb:=wd_min;wdb[1]=nan32;#assert q4_mtp_hc_head_mix(1,2,1,1,1e-6f32,r_min[..],wn_min[..],wdb[..],wu_min[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.number;
+    wub:=wu_min;wub[1]=nan32;#assert q4_mtp_hc_head_mix(1,2,1,1,1e-6f32,r_min[..],wn_min[..],wd_min[..],wub[..],xs_min[..],ls_min[..],om_min[..],false)==Qwen4MtpStatus.number;
+}
+
+#test "lossless greedy & stochastic speculative verification across K=1..8, residual sampling, and fallback" {
+    // 1. Greedy verification: K=4 partial match (a=2), full match (a=4), immediate mismatch (a=0), and K=8 max draft.
+    draft4:=[4]int.[100,200,300,400];
+    targ_part:=[5]int.[100,200,999,400,777];
+    gp:=q4_mtp_verify_greedy(4,248320,draft4[..],targ_part[..]);
+    #assert gp.status==Qwen4MtpStatus.ok && gp.accepted_count==2 && gp.committed_count==3 && gp.bonus_token==999 && !gp.used_residual_fallback;
+    #assert gp.committed_tokens[0]==100 && gp.committed_tokens[1]==200 && gp.committed_tokens[2]==999;
+    #assert gp.accept_probs[0]==1.0 && gp.accept_probs[1]==1.0 && gp.accept_probs[2]==0.0;
+
+    targ_all:=[5]int.[100,200,300,400,888];
+    ga:=q4_mtp_verify_greedy(4,248320,draft4[..],targ_all[..]);
+    #assert ga.status==Qwen4MtpStatus.ok && ga.accepted_count==4 && gp.committed_count==3 && ga.committed_count==5 && ga.bonus_token==888;
+    #assert ga.committed_tokens[3]==400 && ga.committed_tokens[4]==888 && ga.accept_probs[3]==1.0;
+
+    targ_zero:=[5]int.[555,200,300,400,888];
+    gz:=q4_mtp_verify_greedy(4,248320,draft4[..],targ_zero[..]);
+    #assert gz.status==Qwen4MtpStatus.ok && gz.accepted_count==0 && gz.committed_count==1 && gz.bonus_token==555 && gz.committed_tokens[0]==555;
+
+    d8:=[8]int.[0,1,2,3,4,5,6,7];
+    t9:=[9]int.[0,1,2,3,4,5,6,7,8];
+    g8:=q4_mtp_verify_greedy(8,9,d8[..],t9[..]);
+    #assert g8.status==Qwen4MtpStatus.ok && g8.accepted_count==8 && g8.committed_count==9 && g8.bonus_token==8 && g8.committed_tokens[8]==8;
+
+    d1:=[1]int.[0];t2:=[2]int.[0,0];
+    #assert q4_mtp_verify_greedy(1,1,d1[..],t2[..]).status==Qwen4MtpStatus.ok;
+    #assert q4_mtp_verify_greedy(0,9,d8[..],t9[..]).status==Qwen4MtpStatus.shape;
+    #assert q4_mtp_verify_greedy(9,9,d8[..],t9[..]).status==Qwen4MtpStatus.shape;
+    #assert q4_mtp_verify_greedy(1,0,d1[..],t2[..]).status==Qwen4MtpStatus.shape;
+    #assert q4_mtp_verify_greedy(4,9,d8[0..<3],t9[..]).status==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_verify_greedy(4,9,d8[..],t9[0..<4]).status==Qwen4MtpStatus.capacity;
+
+    bad_d0:=[2]int.[-1,0];ok_t:=[3]int.[0,1,2];
+    #assert q4_mtp_verify_greedy(2,3,bad_d0[..],ok_t[..]).status==Qwen4MtpStatus.token_range;
+    bad_d:=[2]int.[0,3];
+    #assert q4_mtp_verify_greedy(2,3,bad_d[..],ok_t[..]).status==Qwen4MtpStatus.token_range;
+    bad_t0:=[3]int.[-1,1,2];ok_d:=[2]int.[0,1];
+    #assert q4_mtp_verify_greedy(2,3,ok_d[..],bad_t0[..]).status==Qwen4MtpStatus.token_range;
+    bad_t:=[3]int.[0,1,3];
+    #assert q4_mtp_verify_greedy(2,3,ok_d[..],bad_t[..]).status==Qwen4MtpStatus.token_range;
+
+    // 2. Stochastic rejection sampling (K=2, V=4):
+    //   Step 1 residual: [0.25, 0.25, 0.0, 0.0], sum = 0.5 -> normalized [0.5, 0.5, 0.0, 0.0]!
+    //   Tests exact u_sample = 0.5 boundary (`target == acc` picks bucket 1, killing `<` -> `<=`!)
+    //   and trailing zero-residual buckets 2 & 3 at u_sample = 0.99 (`res_last == 1`, killing `diff > 0` -> `>=`!).
+    sd:=[2]int.[1,2];
+    pd:=[8]f32.[
+        0.1f32,0.2f32,0.3f32,0.4f32,
+        0.0f32,0.0f32,0.5f32,0.5f32
+    ];
+    pt:=[12]f32.[
+        0.2f32,0.5f32,0.2f32,0.1f32,
+        0.25f32,0.25f32,0.25f32,0.25f32,
+        0.50f32,0.50f32,0.0f32,0.0f32
+    ];
+    u_rej:=[2]f64.[0.99,0.50]; // 0.25 / 0.50 = 0.50 -> exact u == accept_prob rejects!
+    sr0:=q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt[..],u_rej[..],0.49,1e-12);
+    #assert sr0.status==Qwen4MtpStatus.ok && sr0.accepted_count==1 && sr0.committed_count==2;
+    #assert sr0.bonus_token==0 && !sr0.used_residual_fallback;
+    #assert sr0.committed_tokens[0]==1 && sr0.committed_tokens[1]==0;
+    #assert sr0.accept_probs[0]==1.0 && abs(sr0.accept_probs[1]-0.5)<1e-6;
+
+    // Exact u_sample == 0.5 on [0.25, 0.25, 0, 0] (`target == acc == 0.25`) picks bucket 1; u_sample == 0.99 also stays on bucket 1 (not 3!).
+    sr_eq:=q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt[..],u_rej[..],0.50,1e-12);
+    #assert sr_eq.status==Qwen4MtpStatus.ok && sr_eq.bonus_token==1 && sr_eq.committed_tokens[1]==1;
+    sr_hi:=q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt[..],u_rej[..],0.99,1e-12);
+    #assert sr_hi.status==Qwen4MtpStatus.ok && sr_hi.bonus_token==1;
+
+    // Residual & target bonus with positive mass at v = n_vocab - 1 = 3 ([0.25, 0.0, 0.0, 0.25]) and bonus_token == 3:
+    pd_last:=[4]f32.[0.0f32,0.5f32,0.5f32,0.0f32];
+    pt_last:=[8]f32.[0.25f32,0.25f32,0.25f32,0.25f32, 0.1f32,0.2f32,0.3f32,0.4f32];
+    d_l1:=[1]int.[1];u_l1:=[1]f64.[0.9];
+    rl_hi:=q4_mtp_verify_stochastic(1,4,d_l1[..],pd_last[..],pt_last[..],u_l1[..],0.90,1e-12);
+    #assert rl_hi.status==Qwen4MtpStatus.ok && rl_hi.bonus_token==3 && rl_hi.committed_tokens[0]==3;
+    u_l1_acc:=[1]f64.[0.1];
+    ra_hi:=q4_mtp_verify_stochastic(1,4,d_l1[..],pd_last[..],pt_last[..],u_l1_acc[..],0.90,1e-12);
+    #assert ra_hi.status==Qwen4MtpStatus.ok && ra_hi.accepted_count==1 && ra_hi.bonus_token==3 && ra_hi.committed_tokens[1]==3;
+
+    // Only v=0 positive in residual ([0.5, 0.0, 0.0, 0.0]) -> res_last stays 0 (`0 -> 1` killed!):
+    pd_v0:=[4]f32.[0.0f32,0.5f32,0.5f32,0.0f32];
+    pt_v0:=[8]f32.[0.5f32,0.25f32,0.25f32,0.0f32, 1.0f32,0.0f32,0.0f32,0.0f32];
+    d_v0:=[1]int.[1];u_v0:=[1]f64.[0.9]; // 0.25/0.5 = 0.5 < 0.9 rejects
+    rv0:=q4_mtp_verify_stochastic(1,4,d_v0[..],pd_v0[..],pt_v0[..],u_v0[..],0.75,1e-12);
+    #assert rv0.status==Qwen4MtpStatus.ok && rv0.accepted_count==0 && rv0.bonus_token==0;
+
+    // All K=2 accepted (`a == K`) samples bonus from pt row 2 = [0.5, 0.5, 0.0, 0.0]:
+    //   - u_sample = 0.49 -> 0
+    //   - u_sample = 0.50 -> 1 (exact `target == acc` boundary in q4_sample_target_row!)
+    //   - u_sample = 0.60 -> 1 (kills `for v: 0 -> 1` skipping v=0 from row_sum!)
+    //   - u_sample = 0.99 -> 1 (kills `pv > 0 -> >= 0` setting last_pos=3!)
+    //   - pt_v0 row 1 = [1.0, 0.0, 0.0, 0.0] with u_sample = 0.75 -> 0 (kills `last_pos := 0 -> 1`!)
+    u_acc:=[2]f64.[0.99,0.49];
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt[..],u_acc[..],0.49,1e-12).bonus_token==0;
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt[..],u_acc[..],0.50,1e-12).bonus_token==1;
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt[..],u_acc[..],0.60,1e-12).bonus_token==1;
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt[..],u_acc[..],0.99,1e-12).bonus_token==1;
+    u_v0_acc:=[1]f64.[0.1];
+    #assert q4_mtp_verify_stochastic(1,4,d_v0[..],pd_v0[..],pt_v0[..],u_v0_acc[..],0.75,1e-12).bonus_token==0;
+
+    // Max K=8 and minimal n_vocab=1 accepted on q4_mtp_verify_stochastic:
+    pd8:=[8]f32.[1.0f32,1.0f32,1.0f32,1.0f32,1.0f32,1.0f32,1.0f32,1.0f32];
+    pt9:=[9]f32.[1.0f32,1.0f32,1.0f32,1.0f32,1.0f32,1.0f32,1.0f32,1.0f32,1.0f32];
+    d8z:=[8]int.[0,0,0,0,0,0,0,0];
+    u8z:=[8]f64.[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0];
+    s8:=q4_mtp_verify_stochastic(8,1,d8z[..],pd8[..],pt9[..],u8z[..],0.0,1e-12);
+    #assert s8.status==Qwen4MtpStatus.ok && s8.accepted_count==8 && s8.committed_count==9 && s8.bonus_token==0;
+
+    // Denominator eps floor `max(p_draft[i, d], eps)` AND residual fallback (`res_sum <= 0`):
+    d_fb:=[1]int.[0];
+    p_fb_d:=[4]f32.[0.0f32,0.25f32,0.75f32,0.0f32];
+    p_fb_t:=[8]f32.[0.0f32,0.25f32,0.75f32,0.0f32, 0.5f32,0.5f32,0.0f32,0.0f32];
+    u_fb:=[1]f64.[0.0];
+    fb1:=q4_mtp_verify_stochastic(1,4,d_fb[..],p_fb_d[..],p_fb_t[..],u_fb[..],0.10,0.5);
+    #assert fb1.status==Qwen4MtpStatus.ok && fb1.accepted_count==0 && fb1.used_residual_fallback && fb1.bonus_token==1;
+    fb2:=q4_mtp_verify_stochastic(1,4,d_fb[..],p_fb_d[..],p_fb_t[..],u_fb[..],0.90,0.5);
+    #assert fb2.status==Qwen4MtpStatus.ok && fb2.accepted_count==0 && fb2.used_residual_fallback && fb2.bonus_token==2;
+
+    p_eps_t:=[8]f32.[0.25f32,0.25f32,0.5f32,0.0f32, 1.0f32,0.0f32,0.0f32,0.0f32];
+    fe:=q4_mtp_verify_stochastic(1,4,d_fb[..],p_fb_d[..],p_eps_t[..],u_fb[..],0.0,0.5);
+    #assert fe.status==Qwen4MtpStatus.ok && fe.accepted_count==1 && abs(fe.accept_probs[0]-0.5)<1e-9;
+
+    // Shape, capacity, token_range, and number refusals on q4_mtp_verify_stochastic (including j=0 and row=0!).
+    #assert q4_mtp_verify_stochastic(0,4,sd[..],pd[..],pt[..],u_acc[..],0.5,1e-12).status==Qwen4MtpStatus.shape;
+    #assert q4_mtp_verify_stochastic(9,4,sd[..],pd[..],pt[..],u_acc[..],0.5,1e-12).status==Qwen4MtpStatus.shape;
+    #assert q4_mtp_verify_stochastic(2,0,sd[..],pd[..],pt[..],u_acc[..],0.5,1e-12).status==Qwen4MtpStatus.shape;
+    #assert q4_mtp_verify_stochastic(2,4,sd[0..<1],pd[..],pt[..],u_acc[..],0.5,1e-12).status==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[0..<7],pt[..],u_acc[..],0.5,1e-12).status==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt[0..<11],u_acc[..],0.5,1e-12).status==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt[..],u_acc[0..<1],0.5,1e-12).status==Qwen4MtpStatus.capacity;
+
+    inf64:=1e308;inf64=inf64*10.0;
+    inf32_s:=1e38f32;inf32_s=inf32_s*100.0f32;
+    big64:=f64_from_bits(0x7fe0000000000000);
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt[..],u_acc[..],0.5,big64).status==Qwen4MtpStatus.ok;
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt[..],u_acc[..],0.5,0.0).status==Qwen4MtpStatus.number;
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt[..],u_acc[..],0.5,-1.0).status==Qwen4MtpStatus.number;
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt[..],u_acc[..],0.5,inf64).status==Qwen4MtpStatus.number;
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt[..],u_acc[..],-0.01,1e-12).status==Qwen4MtpStatus.number;
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt[..],u_acc[..],1.0,1e-12).status==Qwen4MtpStatus.number;
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt[..],u_acc[..],inf64,1e-12).status==Qwen4MtpStatus.number;
+    u_bad:=u_acc;u_bad[1]=-0.1;
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt[..],u_bad[..],0.5,1e-12).status==Qwen4MtpStatus.number;
+    u_bad=u_acc;u_bad[1]=1.0;
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt[..],u_bad[..],0.5,1e-12).status==Qwen4MtpStatus.number;
+    u_bad=u_acc;u_bad[0]=inf64;
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt[..],u_bad[..],0.5,1e-12).status==Qwen4MtpStatus.number;
+
+    sd_bad:=sd;sd_bad[0]=-1;
+    #assert q4_mtp_verify_stochastic(2,4,sd_bad[..],pd[..],pt[..],u_acc[..],0.5,1e-12).status==Qwen4MtpStatus.token_range;
+    sd_bad=sd;sd_bad[1]=4;
+    #assert q4_mtp_verify_stochastic(2,4,sd_bad[..],pd[..],pt[..],u_acc[..],0.5,1e-12).status==Qwen4MtpStatus.token_range;
+
+    pd_neg:=pd;pd_neg[0]=-0.01f32;
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd_neg[..],pt[..],u_acc[..],0.5,1e-12).status==Qwen4MtpStatus.number;
+    pd_inf:=pd;pd_inf[7]=inf32_s;
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd_inf[..],pt[..],u_acc[..],0.5,1e-12).status==Qwen4MtpStatus.number;
+    pt_neg:=pt;pt_neg[0]=-0.01f32;
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt_neg[..],u_acc[..],0.5,1e-12).status==Qwen4MtpStatus.number;
+    pt_inf:=pt;pt_inf[11]=inf32_s;
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt_inf[..],u_acc[..],0.5,1e-12).status==Qwen4MtpStatus.number;
+    pt_zero0:=pt;for v:0..<4 {pt_zero0[v]=0.0f32;}
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt_zero0[..],u_acc[..],0.5,1e-12).status==Qwen4MtpStatus.number;
+    pt_zero:=pt;for v:0..<4 {pt_zero[8+v]=0.0f32;}
+    #assert q4_mtp_verify_stochastic(2,4,sd[..],pd[..],pt_zero[..],u_acc[..],0.5,1e-12).status==Qwen4MtpStatus.number;
+}
+
+#forall "stochastic rejection sampling preserves exact target marginal distribution across draft/target pairs" p0:1..<6, p1:1..<6, q0:1..<6, q1:1..<6 {
+    p2:=2;q2:=2;
+    ps:=f64(p0+p1+p2);
+    qs:=f64(q0+q1+q2);
+    pt_row:=[6]f32.[
+        f32(f64(p0)/ps),f32(f64(p1)/ps),f32(f64(p2)/ps),
+        0.5f32,0.25f32,0.25f32
+    ];
+    pd_row:=[3]f32.[f32(f64(q0)/qs),f32(f64(q1)/qs),f32(f64(q2)/qs)];
+    n_grid:=200;
+    emit_mass:[3]f64;
+    for d:0..<3 {
+        qd:=f64(pd_row[d]);
+        u0:=[1]f64.[0.0];
+        da:=[1]int.[d];
+        r_probe:=q4_mtp_verify_stochastic(1,3,da[..],pd_row[..],pt_row[..],u0[..],0.5,1e-12);
+        alpha:=r_probe.accept_probs[0];
+        emit_mass[d]+=qd*alpha;
+        rej_prob:=qd*(1.0-alpha);
+        if rej_prob>0.0 {
+            u_rej:=[1]f64.[alpha+(1.0-alpha)*0.5];
+            for g:0..<n_grid {
+                us:=(f64(g)+0.5)/f64(n_grid);
+                rr:=q4_mtp_verify_stochastic(1,3,da[..],pd_row[..],pt_row[..],u_rej[..],us,1e-12);
+                emit_mass[rr.bonus_token]+=rej_prob/f64(n_grid);
+            }
+        }
+    }
+    pt_sum:=f64(pt_row[0])+f64(pt_row[1])+f64(pt_row[2]);
+    for v:0..<3 {
+        want_p:=f64(pt_row[v])/pt_sum;
+        #assert abs(emit_mass[v]-want_p)<0.01;
+    }
+}
+
+#test "hybrid 5-subsystem rollback planner rewinds kpool boundary crossings, commits ring/snapshot state, and selects MTP handoff" {
+    hp:=qwen4_hparams_35b_a3b();
+    base:=q4_mtp_default_rollback_spec(hp,8192,12);
+    #assert base.pos==0 && base.k_draft==4 && base.accepted_count==0 && base.ring_cursor==0 && base.mtp_tentative_kv_len==4;
+    #assert base.n_attn_layers==10 && base.n_recurrent_layers==30 && base.kpool==4;
+    #assert base.ssm_conv_history==3 && base.ple_enabled && base.ple_conv_history==9;
+    #assert base.ring_capacity==12 && base.has_verify_ring;
+
+    // Default spec derivation on dense/no-recurrent/no-PLE vs 1-layer kpool=2 at layer 0:
+    hp_dense:=hp;
+    hp_dense.n_layer=1;hp_dense.is_recurrent[0]=false;hp_dense.compress_ratios[0]=0;hp_dense.n_ple=0;
+    bd0:=q4_mtp_default_rollback_spec(hp_dense,64,6);
+    #assert bd0.kpool==0 && bd0.n_attn_layers==1 && bd0.n_recurrent_layers==0 && bd0.ssm_conv_history==0 && !bd0.ple_enabled && bd0.ple_conv_history==0;
+    hp_l0:=hp_dense;hp_l0.compress_ratios[0]=1;
+    #assert q4_mtp_default_rollback_spec(hp_l0,64,6).kpool==0;
+    hp_l0.compress_ratios[0]=2;
+    #assert q4_mtp_default_rollback_spec(hp_l0,64,6).kpool==2;
+    hp_r1:=hp_dense;hp_r1.n_layer=2;hp_r1.is_recurrent[0]=true;hp_r1.is_recurrent[1]=false;hp_r1.compress_ratios[1]=0;
+    #assert q4_mtp_default_rollback_spec(hp_r1,64,6).n_recurrent_layers==1 && q4_mtp_default_rollback_spec(hp_r1,64,6).ssm_conv_history==3;
+
+    // Boundary-crossing QSA k-pool rewind test:
+    s:=base;
+    s.pos=5;
+    s.k_draft=4;
+    s.accepted_count=1;
+    s.ring_cursor=10;
+    s.mtp_tentative_kv_len=9;
+    p:=q4_mtp_rollback_plan(s);
+    #assert p.status==Qwen4MtpStatus.ok;
+    #assert p.prev_pos==5 && p.accepted_count==1 && p.committed_tokens==2 && p.rejected_tokens==3 && p.next_pos==7;
+    #assert p.n_attn_layers==10 && p.trunk_kv_tentative_len==10 && p.trunk_kv_committed_len==7 && p.trunk_kv_rewound_cells==3;
+    #assert p.kpool==4 && p.trunk_n_pool_tentative==2 && p.trunk_n_pool_valid==1 && p.trunk_n_pool_rewound==1 && p.trunk_n_tail_valid==3;
+    #assert p.n_recurrent_layers==30 && p.ssm_conv_history==3;
+    #assert p.recr_verify_slot==1 && p.recr_committed_ring_slot==0 && !p.recr_restore_snapshot && p.recr_replay_steps==0;
+    #assert p.ple_enabled && p.ple_conv_history==9 && p.ple_verify_slot==1 && p.ple_committed_ring_slot==0 && !p.ple_restore_snapshot && p.ple_replay_steps==0;
+    #assert p.mtp_kv_rewind_len==6 && p.mtp_kv_rewound_cells==3 && p.mtp_n_pool_rewind==1 && p.mtp_n_tail_rewind==2;
+    #assert p.mtp_prime_start_pos==6 && p.mtp_prime_tokens==1 && p.mtp_bonus_pos==6 && p.mtp_handoff_h_slot==1;
+    #assert p.mtp_kv_after_prime==7 && p.mtp_n_pool_after_prime==1;
+
+    // Snapshot-and-replay mode (`has_verify_ring == false`):
+    snap:=s;
+    snap.has_verify_ring=false;
+    snap.ring_capacity=1;
+    snap.ring_cursor=0;
+    snap.accepted_count=2;
+    ps_rej:=q4_mtp_rollback_plan(snap);
+    #assert ps_rej.status==Qwen4MtpStatus.ok && ps_rej.recr_restore_snapshot && ps_rej.recr_replay_steps==3;
+    #assert ps_rej.ple_restore_snapshot && ps_rej.ple_replay_steps==3 && ps_rej.recr_committed_ring_slot==0;
+    snap.accepted_count=4;
+    ps_all:=q4_mtp_rollback_plan(snap);
+    #assert ps_all.status==Qwen4MtpStatus.ok && !ps_all.recr_restore_snapshot && ps_all.recr_replay_steps==0;
+    #assert !ps_all.ple_restore_snapshot && ps_all.ple_replay_steps==0;
+
+    // `K - 1` post-prime MTP draft mode (`mtp_tentative_kv_len == pos + K - 1 == 8`) when all K=4 accepted:
+    km1:=s;
+    km1.mtp_tentative_kv_len=8;
+    km1.accepted_count=4;
+    pk:=q4_mtp_rollback_plan(km1);
+    #assert pk.status==Qwen4MtpStatus.ok && pk.mtp_kv_rewind_len==8 && pk.mtp_kv_rewound_cells==0;
+    #assert pk.mtp_prime_start_pos==8 && pk.mtp_prime_tokens==2 && pk.mtp_bonus_pos==9 && pk.mtp_handoff_h_slot==4 && pk.mtp_kv_after_prime==10;
+
+    // Dense QSA (`kpool == 0`) & PLE disabled (`ple_enabled == false`) & 0 recurrent layers (`n_recurrent_layers == 0`):
+    dense:=s;
+    dense.kpool=0;
+    dense.ple_enabled=false;
+    dense.ple_conv_history=0;
+    dense.n_recurrent_layers=0;
+    dense.ssm_conv_history=0;
+    pd_plan:=q4_mtp_rollback_plan(dense);
+    #assert pd_plan.status==Qwen4MtpStatus.ok && pd_plan.trunk_n_pool_tentative==0 && pd_plan.trunk_n_pool_valid==0 && pd_plan.trunk_n_tail_valid==0;
+    #assert pd_plan.mtp_n_pool_rewind==0 && pd_plan.mtp_n_tail_rewind==0 && pd_plan.mtp_n_pool_after_prime==0;
+    #assert pd_plan.ple_verify_slot==-1 && pd_plan.ple_committed_ring_slot==-1 && !pd_plan.ple_restore_snapshot && pd_plan.ple_replay_steps==0;
+
+    // Minimal 1-unit valid configuration (k_draft=1, context_length=2, n_attn=1, n_recr=1, ssm_hist=1, ple_hist=1):
+    min1:=Qwen4MtpRollbackSpec.{
+        pos=0,
+        context_length=2,
+        k_draft=1,
+        accepted_count=0,
+        kpool=0,
+        n_attn_layers=1,
+        n_recurrent_layers=1,
+        ssm_conv_history=1,
+        ple_enabled=true,
+        ple_conv_history=1,
+        ring_capacity=3,
+        ring_cursor=0,
+        has_verify_ring=true,
+        mtp_tentative_kv_len=0
+    };
+    #assert q4_mtp_rollback_plan(min1).status==Qwen4MtpStatus.ok;
+    min_ctx1:=min1;min_ctx1.context_length=1;
+    #assert q4_mtp_rollback_plan(min_ctx1).status==Qwen4MtpStatus.capacity;
+
+    // Data-plane FP32 ring commit & trunk_h_nextn[a] handoff helpers (including exact 1-unit & 8-unit boundaries):
+    vring:=[6]f32.[1.0f32,2.0f32, 3.0f32,4.0f32, 5.0f32,6.0f32];
+    live_st:=[2]f32.[0.0f32,0.0f32];
+    #assert q4_mtp_commit_verify_slot(2,1,2,vring[..],live_st[..],false)==Qwen4MtpStatus.ok;
+    #assert live_st[0]==3.0f32 && live_st[1]==4.0f32;
+    vr1:=[9]f32.[7.0f32,8.0f32,1.0f32,2.0f32,3.0f32,4.0f32,5.0f32,6.0f32,9.0f32];
+    ls1:=[1]f32.[0.0f32];
+    #assert q4_mtp_commit_verify_slot(1,0,1,vr1[..],ls1[..],false)==Qwen4MtpStatus.ok && ls1[0]==7.0f32;
+    #assert q4_mtp_commit_verify_slot(8,8,1,vr1[..],ls1[..],false)==Qwen4MtpStatus.ok && ls1[0]==9.0f32;
+    #assert q4_mtp_commit_verify_slot(0,0,2,vring[..],live_st[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_commit_verify_slot(9,0,2,vring[..],live_st[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_commit_verify_slot(2,-1,2,vring[..],live_st[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_commit_verify_slot(2,3,2,vring[..],live_st[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_commit_verify_slot(2,1,0,vring[..],live_st[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_commit_verify_slot(2,1,2,vring[..],live_st[..],true)==Qwen4MtpStatus.overlap;
+    #assert q4_mtp_commit_verify_slot(2,1,2,vring[0..<5],live_st[..],false)==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_commit_verify_slot(2,1,2,vring[..],live_st[0..<1],false)==Qwen4MtpStatus.capacity;
+
+    h_batch:=[12]f32.[10.0f32,11.0f32,12.0f32,13.0f32, 20.0f32,21.0f32,22.0f32,23.0f32, 30.0f32,31.0f32,32.0f32,33.0f32];
+    h_out:=[4]f32.[0.0f32,0.0f32,0.0f32,0.0f32];
+    #assert q4_mtp_select_h_nextn(2,2,4,h_batch[..],h_out[..],false)==Qwen4MtpStatus.ok;
+    #assert h_out[0]==30.0f32 && h_out[3]==33.0f32;
+    #assert q4_mtp_select_h_nextn(0,0,4,h_batch[..],h_out[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_select_h_nextn(9,0,4,h_batch[..],h_out[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_select_h_nextn(2,-1,4,h_batch[..],h_out[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_select_h_nextn(2,3,4,h_batch[..],h_out[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_select_h_nextn(2,1,0,h_batch[..],h_out[..],false)==Qwen4MtpStatus.shape;
+    #assert q4_mtp_select_h_nextn(2,1,4,h_batch[..],h_out[..],true)==Qwen4MtpStatus.overlap;
+    #assert q4_mtp_select_h_nextn(2,1,4,h_batch[0..<11],h_out[..],false)==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_select_h_nextn(2,1,4,h_batch[..],h_out[0..<3],false)==Qwen4MtpStatus.capacity;
+
+    // Exhaustive shape/capacity boundary checks on q4_mtp_rollback_plan and q4_mtp_single_step_advance:
+    ex:=s;ex.pos=0;ex.k_draft=8;ex.accepted_count=8;ex.context_length=9;ex.ring_capacity=10;ex.ring_cursor=9;ex.mtp_tentative_kv_len=8;
+    #assert q4_mtp_rollback_plan(ex).status==Qwen4MtpStatus.ok;
+    ex_over:=ex;ex_over.context_length=8;
+    #assert q4_mtp_rollback_plan(ex_over).status==Qwen4MtpStatus.capacity;
+    ex_ring:=ex;ex_ring.ring_capacity=9;ex_ring.ring_cursor=0;
+    #assert q4_mtp_rollback_plan(ex_ring).status==Qwen4MtpStatus.capacity;
+
+    b:=s;b.pos=-1;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.k_draft=0;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.k_draft=9;b.mtp_tentative_kv_len=b.pos+9;b.ring_capacity=12;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.accepted_count=-1;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.accepted_count=5;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.context_length=0;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.kpool=-1;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.kpool=1;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.kpool=2;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.ok;
+    b=s;b.n_attn_layers=0;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.n_attn_layers=64;b.n_recurrent_layers=0;b.ssm_conv_history=0;b.ple_enabled=false;b.ple_conv_history=0;
+    #assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.ok;
+    b.n_attn_layers=65;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.n_recurrent_layers=-1;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.n_attn_layers=35;b.n_recurrent_layers=30;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.ssm_conv_history=0;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.ssm_conv_history=QWEN4_MTP_MAX_SSM_HIST;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.ok;
+    b=s;b.ssm_conv_history=QWEN4_MTP_MAX_SSM_HIST+1;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=dense;b.ssm_conv_history=1;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=dense;b.ple_enabled=true;b.ple_conv_history=9;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.ple_conv_history=0;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.ple_conv_history=QWEN4_MTP_MAX_PLE_HIST;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.ok;
+    b=s;b.ple_conv_history=QWEN4_MTP_MAX_PLE_HIST+1;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.ple_enabled=false;b.ple_conv_history=1;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.ring_capacity=0;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.ring_capacity=QWEN4_MTP_MAX_RING;b.ring_cursor=QWEN4_MTP_MAX_RING-1;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.ok;
+    b=s;b.ring_capacity=QWEN4_MTP_MAX_RING+1;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.ring_cursor=-1;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.ring_cursor=s.ring_capacity;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.mtp_tentative_kv_len=s.pos+s.k_draft-2;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.shape;
+    b=s;b.mtp_tentative_kv_len=s.context_length;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.ok;
+    b=s;b.mtp_tentative_kv_len=s.context_length+1;#assert q4_mtp_rollback_plan(b).status==Qwen4MtpStatus.capacity;
+
+    // Single-step non-speculative helper edge cases:
+    ss0:=q4_mtp_single_step_advance(0,1,0,1,0,false);
+    #assert ss0.status==Qwen4MtpStatus.ok && ss0.trunk_n_pool_valid==0 && ss0.trunk_n_tail_valid==0;
+    #assert ss0.mtp_n_pool_rewind==0 && ss0.ple_committed_ring_slot==-1 && ss0.recr_committed_ring_slot==0;
+    #assert q4_mtp_single_step_advance(-1,8,4,6,0,true).status==Qwen4MtpStatus.shape;
+    #assert q4_mtp_single_step_advance(0,0,4,6,0,true).status==Qwen4MtpStatus.shape;
+    #assert q4_mtp_single_step_advance(1,1,4,6,0,true).status==Qwen4MtpStatus.capacity;
+    #assert q4_mtp_single_step_advance(0,8,-1,6,0,true).status==Qwen4MtpStatus.shape;
+    #assert q4_mtp_single_step_advance(0,8,1,6,0,true).status==Qwen4MtpStatus.shape;
+    #assert q4_mtp_single_step_advance(0,8,2,6,0,true).status==Qwen4MtpStatus.ok;
+    #assert q4_mtp_single_step_advance(0,8,4,0,0,true).status==Qwen4MtpStatus.shape;
+    #assert q4_mtp_single_step_advance(0,8,4,QWEN4_MTP_MAX_RING,QWEN4_MTP_MAX_RING-1,true).status==Qwen4MtpStatus.ok;
+    #assert q4_mtp_single_step_advance(0,8,4,QWEN4_MTP_MAX_RING+1,0,true).status==Qwen4MtpStatus.shape;
+    #assert q4_mtp_single_step_advance(0,8,4,6,-1,true).status==Qwen4MtpStatus.shape;
+    #assert q4_mtp_single_step_advance(0,8,4,6,6,true).status==Qwen4MtpStatus.shape;
+}
+
+#forall "multi-round speculative rollback matches sum(a_t + 1) single-token steps across all 5 subsystems with zero drift" pos0:0..<9, a0:0..<5, a1:0..<5, a2:0..<5 {
+    hp:=qwen4_hparams_35b_a3b();
+    k_draft:=4;
+    ring_cap:=7;
+    ring0:=pos0%ring_cap;
+    ctx_len:=128;
+
+    spec_pos:=pos0;
+    spec_ring:=ring0;
+    accepts:=[3]int.[a0,a1,a2];
+    last_plan:Qwen4MtpRollbackPlan;
+    for r:0..<3 {
+        sp:=q4_mtp_default_rollback_spec(hp,ctx_len,ring_cap);
+        sp.pos=spec_pos;
+        sp.k_draft=k_draft;
+        sp.accepted_count=accepts[r];
+        sp.ring_cursor=spec_ring;
+        sp.mtp_tentative_kv_len=spec_pos+k_draft;
+        last_plan=q4_mtp_rollback_plan(sp);
+        #assert last_plan.status==Qwen4MtpStatus.ok;
+        spec_pos=last_plan.next_pos;
+        spec_ring=last_plan.recr_committed_ring_slot;
+    }
+
+    total_single:=(a0+1)+(a1+1)+(a2+1);
+    ref_pos:=pos0;
+    ref_ring:=ring0;
+    last_single:Qwen4MtpSingleStep;
+    for s_idx:0..<total_single {
+        last_single=q4_mtp_single_step_advance(ref_pos,ctx_len,4,ring_cap,ref_ring,true);
+        #assert last_single.status==Qwen4MtpStatus.ok;
+        ref_pos=last_single.next_pos;
+        ref_ring=last_single.recr_committed_ring_slot;
+    }
+
+    #assert last_plan.next_pos==pos0+total_single && last_plan.next_pos==last_single.next_pos;
+    #assert last_plan.trunk_kv_committed_len==last_single.trunk_kv_committed_len;
+    #assert last_plan.trunk_n_pool_valid==last_single.trunk_n_pool_valid;
+    #assert last_plan.trunk_n_tail_valid==last_single.trunk_n_tail_valid;
+    #assert last_plan.recr_committed_ring_slot==last_single.recr_committed_ring_slot;
+    #assert last_plan.ple_committed_ring_slot==last_single.ple_committed_ring_slot;
+    #assert last_plan.mtp_kv_rewind_len==last_single.mtp_kv_rewind_len;
+    #assert last_plan.mtp_n_pool_rewind==last_single.mtp_n_pool_rewind;
+    #assert last_plan.mtp_bonus_pos==last_single.mtp_bonus_pos;
+    #assert last_plan.mtp_kv_after_prime==last_single.mtp_kv_after_prime;
+    #assert last_plan.mtp_n_pool_after_prime==last_single.mtp_n_pool_after_prime;
+}
+
+q4_f32_finite :: (x:f32)->bool #effects(all) {
+    return ((f32_bits(x)>>23)&255)<255;
+}
+
+q4_f64_finite :: (x:f64)->bool #effects(all) {
+    return ((f64_bits(x)>>52)&2047)<2047;
+}
+
+q4_f32_slice_finite :: (xs:[]f32,n:int)->bool #effects(all) {
+    for i:0..<n {
+        if !q4_f32_finite(xs[i]) {return false;}
+    }
+    return true;
+}
+
+q4_sigmoid_f64 :: (x:f64)->f64 #effects(all) {
+    e:=exp(-abs(x));
+    return exp((x-abs(x))/2.0)/(1.0+e);
+}
+
+q4_silu_f64 :: (x:f64)->f64 #effects(all) {
+    return x*q4_sigmoid_f64(x);
+}
+
+q4_kpool_div :: (n:int,kpool:int)->int #effects(all) {
+    if kpool==0 {return 0;}
+    return n/kpool;
+}
+
+q4_kpool_mod :: (n:int,kpool:int)->int #effects(all) {
+    if kpool==0 {return 0;}
+    return n%kpool;
+}
+
+q4_mtp_eh_fuse :: (
+    n_embd:int,
+    hc_count:int,
+    n_tokens:int,
+    eps:f32,
+    tok_embd:[]f32,
+    h_nextn:[]f32,
+    w_enorm:[]f32,
+    w_hnorm:[]f32,
+    w_eh_proj:[]f32,
+    out_res_hc:[]f32,
+    overlap:bool
+)->Qwen4MtpStatus #export_c #effects(all) {
+    if n_embd<1 || n_embd>QWEN4_MTP_MAX_DIM || hc_count<2 || hc_count>QWEN4_MTP_MAX_HC || n_tokens<1 || n_tokens>QWEN4_35B_CONTEXT {
+        return Qwen4MtpStatus.shape;
+    }
+    if !q4_f32_finite(eps) || eps<=0.0f32 {
+        return Qwen4MtpStatus.number;
+    }
+    if overlap {
+        return Qwen4MtpStatus.overlap;
+    }
+    hc_dim:=n_embd*hc_count;
+    tok_len:=n_tokens*n_embd;
+    hc_total:=n_tokens*hc_dim;
+    proj_len:=2*n_embd*n_embd;
+    if tok_embd.count<tok_len || h_nextn.count<hc_total || w_enorm.count<n_embd ||
+       w_hnorm.count<hc_dim || w_eh_proj.count<proj_len || out_res_hc.count<hc_total {
+        return Qwen4MtpStatus.capacity;
+    }
+    if !q4_f32_slice_finite(tok_embd,tok_len) || !q4_f32_slice_finite(h_nextn,hc_total) ||
+       !q4_f32_slice_finite(w_enorm,n_embd) || !q4_f32_slice_finite(w_hnorm,hc_dim) ||
+       !q4_f32_slice_finite(w_eh_proj,proj_len) {
+        return Qwen4MtpStatus.number;
+    }
+
+    h_scales:[64]f32;
+    for t:0..<n_tokens {
+        e_base:=t*n_embd;
+        e_sq:=0.0;
+        for d:0..<n_embd {
+            ev:=f64(tok_embd[e_base+d]);
+            e_sq+=ev*ev;
+        }
+        e_scale:=f32(1.0/sqrt(e_sq/f64(n_embd)+f64(eps)));
+
+        for s:0..<hc_count {
+            h_base:=(t*hc_count+s)*n_embd;
+            h_sq:=0.0;
+            for d:0..<n_embd {
+                hv:=f64(h_nextn[h_base+d]);
+                h_sq+=hv*hv;
+            }
+            h_scales[s]=f32(1.0/sqrt(h_sq/f64(n_embd)+f64(eps)));
+        }
+
+        for o:0..<n_embd {
+            w_row:=o*(2*n_embd);
+            e_part:=0.0;
+            for d:0..<n_embd {
+                en:=(tok_embd[e_base+d]*e_scale)*w_enorm[d];
+                e_part+=f64(w_eh_proj[w_row+d])*f64(en);
+            }
+            for s:0..<hc_count {
+                h_base:=(t*hc_count+s)*n_embd;
+                hs:=h_scales[s];
+                acc:=e_part;
+                for d:0..<n_embd {
+                    hn:=(h_nextn[h_base+d]*hs)*w_hnorm[s*n_embd+d];
+                    acc+=f64(w_eh_proj[w_row+n_embd+d])*f64(hn);
+                }
+                out_res_hc[h_base+o]=f32(acc);
+            }
+        }
+    }
+    return Qwen4MtpStatus.ok;
+}
+
+q4_mtp_hc_head_mix :: (
+    n_embd:int,
+    hc_count:int,
+    hc_lowrank:int,
+    n_tokens:int,
+    eps:f32,
+    res_hc:[]f32,
+    w_head_norm:[]f32,
+    w_head_down:[]f32,
+    w_head_up:[]f32,
+    scratch_xn:[]f32,
+    scratch_lo:[]f32,
+    out_cur:[]f32,
+    overlap:bool
+)->Qwen4MtpStatus #export_c #effects(all) {
+    if n_embd<1 || n_embd>QWEN4_MTP_MAX_DIM || hc_count<2 || hc_count>QWEN4_MTP_MAX_HC ||
+       hc_lowrank<1 || hc_lowrank>QWEN4_MTP_MAX_DIM || n_tokens<1 || n_tokens>QWEN4_35B_CONTEXT {
+        return Qwen4MtpStatus.shape;
+    }
+    if !q4_f32_finite(eps) || eps<=0.0f32 {
+        return Qwen4MtpStatus.number;
+    }
+    if overlap {
+        return Qwen4MtpStatus.overlap;
+    }
+    hc_dim:=n_embd*hc_count;
+    hc_total:=n_tokens*hc_dim;
+    down_len:=hc_dim*hc_lowrank;
+    out_len:=n_tokens*n_embd;
+    if res_hc.count<hc_total || w_head_norm.count<hc_dim || w_head_down.count<down_len ||
+       w_head_up.count<down_len || scratch_xn.count<hc_dim || scratch_lo.count<hc_lowrank || out_cur.count<out_len {
+        return Qwen4MtpStatus.capacity;
+    }
+    if !q4_f32_slice_finite(res_hc,hc_total) || !q4_f32_slice_finite(w_head_norm,hc_dim) ||
+       !q4_f32_slice_finite(w_head_down,down_len) || !q4_f32_slice_finite(w_head_up,down_len) {
+        return Qwen4MtpStatus.number;
+    }
+
+    inv_hc:=1.0f32/f32(hc_count);
+    for t:0..<n_tokens {
+        for s:0..<hc_count {
+            base:=(t*hc_count+s)*n_embd;
+            sq:=0.0;
+            for d:0..<n_embd {
+                v:=f64(res_hc[base+d]);
+                sq+=v*v;
+            }
+            sc:=f32(1.0/sqrt(sq/f64(n_embd)+f64(eps)));
+            for d:0..<n_embd {
+                scratch_xn[s*n_embd+d]=(res_hc[base+d]*sc)*w_head_norm[s*n_embd+d];
+            }
+        }
+
+        for r:0..<hc_lowrank {
+            row_d:=r*hc_dim;
+            dot_d:=0.0;
+            for idx:0..<hc_dim {
+                dot_d+=f64(w_head_down[row_d+idx])*f64(scratch_xn[idx]);
+            }
+            lo_in:=f64(f32(dot_d)*inv_hc);
+            scratch_lo[r]=f32(q4_silu_f64(lo_in));
+        }
+
+        out_base:=t*n_embd;
+        for d:0..<n_embd {
+            stream_sum:=0.0;
+            for s:0..<hc_count {
+                idx:=s*n_embd+d;
+                row_u:=idx*hc_lowrank;
+                dot_u:=0.0;
+                for r:0..<hc_lowrank {
+                    dot_u+=f64(w_head_up[row_u+r])*f64(scratch_lo[r]);
+                }
+                gate:=q4_sigmoid_f64(f64(f32(dot_u)));
+                gated:=f32(f64(scratch_xn[idx])*gate);
+                stream_sum+=f64(gated);
+            }
+            out_cur[out_base+d]=f32(stream_sum/f64(hc_count));
+        }
+    }
+    return Qwen4MtpStatus.ok;
+}
+
+q4_mtp_verify_greedy :: (
+    k_draft:int,
+    n_vocab:int,
+    draft_ids:[]int,
+    target_argmax:[]int
+)->Qwen4MtpVerifyResult #export_c #effects(all) {
+    if k_draft<1 || k_draft>QWEN4_MTP_MAX_DRAFT || n_vocab<1 {
+        return Qwen4MtpVerifyResult.{status=Qwen4MtpStatus.shape};
+    }
+    if draft_ids.count<k_draft || target_argmax.count<k_draft+1 {
+        return Qwen4MtpVerifyResult.{status=Qwen4MtpStatus.capacity};
+    }
+    for i:0..<k_draft {
+        if draft_ids[i]<0 || draft_ids[i]>=n_vocab {
+            return Qwen4MtpVerifyResult.{status=Qwen4MtpStatus.token_range};
+        }
+    }
+    for i:0..<k_draft+1 {
+        if target_argmax[i]<0 || target_argmax[i]>=n_vocab {
+            return Qwen4MtpVerifyResult.{status=Qwen4MtpStatus.token_range};
+        }
+    }
+
+    res:=Qwen4MtpVerifyResult.{status=Qwen4MtpStatus.ok};
+    a:=0;
+    while a<k_draft && draft_ids[a]==target_argmax[a] {
+        res.committed_tokens[a]=draft_ids[a];
+        res.accept_probs[a]=1.0;
+        a+=1;
+    }
+    bonus:=target_argmax[a];
+    res.accepted_count=a;
+    res.committed_count=a+1;
+    res.bonus_token=bonus;
+    res.committed_tokens[a]=bonus;
+    return res;
+}
+
+q4_sample_target_row :: (probs:[]f32,row_off:int,n_vocab:int,u:f64)->int #effects(all) {
+    row_sum:=0.0;
+    for v:0..<n_vocab {
+        row_sum+=f64(probs[row_off+v]);
+    }
+    target:=u*row_sum;
+    acc:=0.0;
+    for v:0..<n_vocab-1 { // mutant: equivalent (if reached at v == n_vocab - 1, acc == row_sum > u * row_sum returns n_vocab - 1 before v == n_vocab)
+        acc+=f64(probs[row_off+v]);
+        if target<acc {return v;}
+    }
+    return n_vocab-1;
+}
+
+q4_mtp_verify_stochastic :: (
+    k_draft:int,
+    n_vocab:int,
+    draft_ids:[]int,
+    p_draft:[]f32,
+    p_target:[]f32,
+    u_accept:[]f64,
+    u_sample:f64,
+    eps:f64
+)->Qwen4MtpVerifyResult #export_c #effects(all) {
+    if k_draft<1 || k_draft>QWEN4_MTP_MAX_DRAFT || n_vocab<1 {
+        return Qwen4MtpVerifyResult.{status=Qwen4MtpStatus.shape};
+    }
+    draft_elems:=k_draft*n_vocab;
+    target_elems:=(k_draft+1)*n_vocab;
+    if draft_ids.count<k_draft || p_draft.count<draft_elems || p_target.count<target_elems || u_accept.count<k_draft {
+        return Qwen4MtpVerifyResult.{status=Qwen4MtpStatus.capacity};
+    }
+    if !q4_f64_finite(eps) || eps<=0.0 || !q4_f64_finite(u_sample) || u_sample<0.0 || u_sample>=1.0 {
+        return Qwen4MtpVerifyResult.{status=Qwen4MtpStatus.number};
+    }
+    for i:0..<k_draft {
+        if !q4_f64_finite(u_accept[i]) || u_accept[i]<0.0 || u_accept[i]>=1.0 {
+            return Qwen4MtpVerifyResult.{status=Qwen4MtpStatus.number};
+        }
+        if draft_ids[i]<0 || draft_ids[i]>=n_vocab {
+            return Qwen4MtpVerifyResult.{status=Qwen4MtpStatus.token_range};
+        }
+    }
+    for j:0..<draft_elems {
+        if !q4_f32_finite(p_draft[j]) || p_draft[j]<0.0f32 {
+            return Qwen4MtpVerifyResult.{status=Qwen4MtpStatus.number};
+        }
+    }
+    for row:0..<k_draft+1 {
+        r_off:=row*n_vocab;
+        r_sum:=0.0;
+        for v:0..<n_vocab {
+            pv:=p_target[r_off+v];
+            if !q4_f32_finite(pv) || pv<0.0f32 {
+                return Qwen4MtpVerifyResult.{status=Qwen4MtpStatus.number};
+            }
+            r_sum+=f64(pv);
+        }
+        if r_sum<=0.0 {
+            return Qwen4MtpVerifyResult.{status=Qwen4MtpStatus.number};
+        }
+    }
+
+    res:=Qwen4MtpVerifyResult.{status=Qwen4MtpStatus.ok};
+    a:=0;
+    while a<k_draft {
+        d:=draft_ids[a];
+        pd_d:=f64(p_draft[a*n_vocab+d]);
+        pt_d:=f64(p_target[a*n_vocab+d]);
+        denom:=ifx pd_d>eps then pd_d else eps; // mutant: equivalent (pd_d == eps yields eps in both branches)
+        ratio:=pt_d/denom;
+        ap:=ifx ratio<1.0 then ratio else 1.0; // mutant: equivalent (ratio == 1.0 yields 1.0 in both branches)
+        res.accept_probs[a]=ap;
+        if u_accept[a]<ap {
+            res.committed_tokens[a]=d;
+            a+=1;
+        } else {
+            break;
+        }
+    }
+
+    if a<k_draft {
+        t_off:=a*n_vocab;
+        d_off:=a*n_vocab;
+        res_sum:=0.0;
+        for v:0..<n_vocab {
+            diff:=f64(p_target[t_off+v])-f64(p_draft[d_off+v]);
+            if diff>0.0 {res_sum+=diff;} // mutant: equivalent (diff == 0.0 adds 0.0 to res_sum)
+        }
+        if res_sum>0.0 {
+            target:=u_sample*res_sum;
+            acc:=0.0;
+            chosen:=n_vocab-1;
+            for v:0..<n_vocab-1 { // mutant: equivalent (if reached at v == n_vocab - 1, acc == res_sum > u_sample * res_sum picks n_vocab - 1 and breaks before v == n_vocab)
+                diff:=f64(p_target[t_off+v])-f64(p_draft[d_off+v]);
+                if diff>0.0 { // mutant: equivalent (diff == 0.0 adds 0.0 to acc and cannot cross target < acc)
+                    acc+=diff;
+                    if target<acc {
+                        chosen=v;
+                        break;
+                    }
+                }
+            }
+            res.bonus_token=chosen;
+        } else {
+            res.used_residual_fallback=true;
+            res.bonus_token=q4_sample_target_row(p_target,t_off,n_vocab,u_sample);
+        }
+    } else {
+        res.bonus_token=q4_sample_target_row(p_target,k_draft*n_vocab,n_vocab,u_sample);
+    }
+
+    res.accepted_count=a;
+    res.committed_count=a+1;
+    res.committed_tokens[a]=res.bonus_token;
+    return res;
+}
+
+q4_mtp_default_rollback_spec :: (hp:Qwen4Hparams,context_length:int,ring_capacity:int)->Qwen4MtpRollbackSpec #export_c #effects(all) {
+    recr:=qwen4_recurrent_trunk_layers(hp);
+    full:=qwen4_full_attn_trunk_layers(hp);
+    kpool:=0;
+    for i:0..<hp.n_layer {
+        if hp.compress_ratios[i]>1 {kpool=hp.compress_ratios[i];}
+    }
+    ssm_hist:=ifx recr>0 then hp.ssm_conv_kernel-1 else 0;
+    ple_on:=hp.n_ple==1;
+    ple_hist:=ifx ple_on then (hp.ple_conv_kernel-1)*hp.ple_ngram_size else 0;
+    return Qwen4MtpRollbackSpec.{
+        pos=0,
+        context_length=context_length,
+        k_draft=4,
+        accepted_count=0,
+        kpool=kpool,
+        n_attn_layers=full,
+        n_recurrent_layers=recr,
+        ssm_conv_history=ssm_hist,
+        ple_enabled=ple_on,
+        ple_conv_history=ple_hist,
+        ring_capacity=ring_capacity,
+        ring_cursor=0,
+        has_verify_ring=true,
+        mtp_tentative_kv_len=4
+    };
+}
+
+q4_mtp_rollback_plan :: (spec:Qwen4MtpRollbackSpec)->Qwen4MtpRollbackPlan #export_c #effects(all) {
+    if spec.pos<0 || spec.context_length<1 ||
+       spec.k_draft<1 || spec.k_draft>QWEN4_MTP_MAX_DRAFT ||
+       spec.accepted_count<0 || spec.accepted_count>spec.k_draft ||
+       spec.kpool<0 || spec.kpool==1 ||
+       spec.n_attn_layers<1 || spec.n_recurrent_layers<0 ||
+       spec.n_attn_layers+spec.n_recurrent_layers>QWEN4_MAX_LAYERS {
+        return Qwen4MtpRollbackPlan.{status=Qwen4MtpStatus.shape};
+    }
+    if spec.n_recurrent_layers>0 {
+        if spec.ssm_conv_history<1 || spec.ssm_conv_history>QWEN4_MTP_MAX_SSM_HIST {
+            return Qwen4MtpRollbackPlan.{status=Qwen4MtpStatus.shape};
+        }
+    } else if spec.ssm_conv_history!=0 {
+        return Qwen4MtpRollbackPlan.{status=Qwen4MtpStatus.shape};
+    }
+    if spec.ple_enabled {
+        if spec.n_recurrent_layers<1 || spec.ple_conv_history<1 || spec.ple_conv_history>QWEN4_MTP_MAX_PLE_HIST {
+            return Qwen4MtpRollbackPlan.{status=Qwen4MtpStatus.shape};
+        }
+    } else if spec.ple_conv_history!=0 {
+        return Qwen4MtpRollbackPlan.{status=Qwen4MtpStatus.shape};
+    }
+    if spec.ring_capacity<1 || spec.ring_capacity>QWEN4_MTP_MAX_RING ||
+       spec.ring_cursor<0 || spec.ring_cursor>=spec.ring_capacity {
+        return Qwen4MtpRollbackPlan.{status=Qwen4MtpStatus.shape};
+    }
+    if spec.mtp_tentative_kv_len<spec.pos+spec.k_draft-1 {
+        return Qwen4MtpRollbackPlan.{status=Qwen4MtpStatus.shape};
+    }
+    tentative_kv:=spec.pos+spec.k_draft+1;
+    if tentative_kv>spec.context_length || spec.mtp_tentative_kv_len>spec.context_length {
+        return Qwen4MtpRollbackPlan.{status=Qwen4MtpStatus.capacity};
+    }
+    if spec.has_verify_ring && spec.ring_capacity<spec.k_draft+2 {
+        return Qwen4MtpRollbackPlan.{status=Qwen4MtpStatus.capacity};
+    }
+
+    a:=spec.accepted_count;
+    committed:=a+1;
+    rejected:=spec.k_draft-a;
+    next_pos:=spec.pos+committed;
+
+    pool_tent:=q4_kpool_div(tentative_kv,spec.kpool);
+    pool_valid:=q4_kpool_div(next_pos,spec.kpool);
+    tail_valid:=q4_kpool_mod(next_pos,spec.kpool);
+
+    recr_slot:=ifx spec.has_verify_ring then (spec.ring_cursor+committed)%spec.ring_capacity else spec.ring_cursor;
+    recr_restore:=!spec.has_verify_ring && a<spec.k_draft;
+    recr_replay:=ifx recr_restore then committed else 0;
+
+    ple_vslot:=ifx spec.ple_enabled then a else -1;
+    ple_rslot:=ifx spec.ple_enabled then recr_slot else -1;
+    ple_restore:=spec.ple_enabled && recr_restore;
+    ple_replay:=ifx ple_restore then committed else 0;
+
+    bonus_pos:=spec.pos+a;
+    mtp_rewind:=ifx spec.mtp_tentative_kv_len<bonus_pos then spec.mtp_tentative_kv_len else bonus_pos; // mutant: equivalent (equal values yield bonus_pos in both branches)
+    mtp_rewound:=spec.mtp_tentative_kv_len-mtp_rewind;
+    mtp_pool_rew:=q4_kpool_div(mtp_rewind,spec.kpool);
+    mtp_tail_rew:=q4_kpool_mod(mtp_rewind,spec.kpool);
+    mtp_prime_toks:=next_pos-mtp_rewind;
+
+    return Qwen4MtpRollbackPlan.{
+        status=Qwen4MtpStatus.ok,
+        prev_pos=spec.pos,
+        accepted_count=a,
+        committed_tokens=committed,
+        rejected_tokens=rejected,
+        next_pos=next_pos,
+        n_attn_layers=spec.n_attn_layers,
+        trunk_kv_tentative_len=tentative_kv,
+        trunk_kv_committed_len=next_pos,
+        trunk_kv_rewound_cells=rejected,
+        kpool=spec.kpool,
+        trunk_n_pool_tentative=pool_tent,
+        trunk_n_pool_valid=pool_valid,
+        trunk_n_pool_rewound=pool_tent-pool_valid,
+        trunk_n_tail_valid=tail_valid,
+        n_recurrent_layers=spec.n_recurrent_layers,
+        ssm_conv_history=spec.ssm_conv_history,
+        recr_verify_slot=a,
+        recr_committed_ring_slot=recr_slot,
+        recr_restore_snapshot=recr_restore,
+        recr_replay_steps=recr_replay,
+        ple_enabled=spec.ple_enabled,
+        ple_conv_history=spec.ple_conv_history,
+        ple_verify_slot=ple_vslot,
+        ple_committed_ring_slot=ple_rslot,
+        ple_restore_snapshot=ple_restore,
+        ple_replay_steps=ple_replay,
+        mtp_kv_rewind_len=mtp_rewind,
+        mtp_kv_rewound_cells=mtp_rewound,
+        mtp_n_pool_rewind=mtp_pool_rew,
+        mtp_n_tail_rewind=mtp_tail_rew,
+        mtp_prime_start_pos=mtp_rewind,
+        mtp_prime_tokens=mtp_prime_toks,
+        mtp_bonus_pos=bonus_pos,
+        mtp_handoff_h_slot=a,
+        mtp_kv_after_prime=next_pos,
+        mtp_n_pool_after_prime=pool_valid
+    };
+}
+
+q4_mtp_single_step_advance :: (
+    pos:int,
+    context_length:int,
+    kpool:int,
+    ring_capacity:int,
+    ring_cursor:int,
+    ple_enabled:bool
+)->Qwen4MtpSingleStep #export_c #effects(all) {
+    if pos<0 || context_length<1 || kpool<0 || kpool==1 ||
+       ring_capacity<1 || ring_capacity>QWEN4_MTP_MAX_RING ||
+       ring_cursor<0 || ring_cursor>=ring_capacity {
+        return Qwen4MtpSingleStep.{status=Qwen4MtpStatus.shape};
+    }
+    next_pos:=pos+1;
+    if next_pos>context_length {
+        return Qwen4MtpSingleStep.{status=Qwen4MtpStatus.capacity};
+    }
+    pool_valid:=q4_kpool_div(next_pos,kpool);
+    tail_valid:=q4_kpool_mod(next_pos,kpool);
+    mtp_pool_rew:=q4_kpool_div(pos,kpool);
+    next_ring:=(ring_cursor+1)%ring_capacity;
+    ple_ring:=ifx ple_enabled then next_ring else -1;
+    return Qwen4MtpSingleStep.{
+        status=Qwen4MtpStatus.ok,
+        next_pos=next_pos,
+        trunk_kv_committed_len=next_pos,
+        trunk_n_pool_valid=pool_valid,
+        trunk_n_tail_valid=tail_valid,
+        recr_committed_ring_slot=next_ring,
+        ple_committed_ring_slot=ple_ring,
+        mtp_kv_rewind_len=pos,
+        mtp_n_pool_rewind=mtp_pool_rew,
+        mtp_bonus_pos=pos,
+        mtp_kv_after_prime=next_pos,
+        mtp_n_pool_after_prime=pool_valid
+    };
+}
+
+q4_mtp_commit_verify_slot :: (
+    k_draft:int,
+    accepted_count:int,
+    state_elems:int,
+    verify_ring:[]f32,
+    out_live_state:[]f32,
+    overlap:bool
+)->Qwen4MtpStatus #export_c #effects(all) {
+    if k_draft<1 || k_draft>QWEN4_MTP_MAX_DRAFT || accepted_count<0 || accepted_count>k_draft || state_elems<1 {
+        return Qwen4MtpStatus.shape;
+    }
+    if overlap {
+        return Qwen4MtpStatus.overlap;
+    }
+    if verify_ring.count<(k_draft+1)*state_elems || out_live_state.count<state_elems {
+        return Qwen4MtpStatus.capacity;
+    }
+    src_off:=accepted_count*state_elems;
+    for i:0..<state_elems {
+        out_live_state[i]=verify_ring[src_off+i];
+    }
+    return Qwen4MtpStatus.ok;
+}
+
+q4_mtp_select_h_nextn :: (
+    k_draft:int,
+    accepted_count:int,
+    hc_dim:int,
+    trunk_h_nextn_batch:[]f32,
+    out_h_nextn:[]f32,
+    overlap:bool
+)->Qwen4MtpStatus #export_c #effects(all) {
+    return q4_mtp_commit_verify_slot(k_draft,accepted_count,hc_dim,trunk_h_nextn_batch,out_h_nextn,overlap);
+}
