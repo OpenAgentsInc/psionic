@@ -1,0 +1,74 @@
+// Coax qualification runner for Qwen4 GGUF v3 & lazy-mmap 20B PLE admission:
+//   1. Runs Coax #test + #forall checks on psionic/lib/qwen4/{types,gguf-admit}.coax
+//   2. Emits C ABI from gguf-admit.coax and compiles qwen4-gguf.c + qwen4_gguf_test.c
+//      under strict C11 (-O2 -Wall -Wextra -Werror) AND ASan/UBSan, forwarding
+//      optional --real-headers-dir / --real-models-dir flags for real GGUF checks.
+#load "@coax/sys/native-check.coax";
+#load "../lib/qwen4/gguf-admit.coax";
+
+#test "Qwen4 tool qualification imports canonical Q4_K_M and UD-IQ2_XS admission contracts" {
+    hp:=qwen4_hparams_35b_a3b();
+    p:=qwen4_admit_gguf(3,true,qwen4_single_shard_35b(),hp);
+    #assert p.status==Qwen4AdmitStatus.ok && p.ple_n_heads==16 && p.hc_dim==8192;
+}
+
+tool_main :: ()->int #export_c #effects(all) {
+    args:[1]Args;
+    if !args_load(args[..]) {return 2;}
+
+    transcript:[131072]u8;
+    for src:[2]string.["psionic/lib/qwen4/types.coax","psionic/lib/qwen4/gguf-admit.coax"] {
+        cmd:=[3]string.["coax/bin/coax","test",src];
+        n:=nc_run(cmd[..],60,transcript[..]);
+        if n<0 {return 1;}
+        print("%\n",cast(string)transcript[0..<n]);
+    }
+
+    tbuf:[1024]u8;
+    dir:=fs_temp("qwen4-gguf-qual-",tbuf[..]);
+    if dir.count==0 {return 1;}
+    cb:[1024]u8;hb:[1024]u8;ob:[1024]u8;eb1:[1024]u8;eb2:[1024]u8;
+    admit_c:=fs_join(dir,"qwen4-gguf-admit.c",cb[..]);
+    admit_h:=fs_join(dir,"qwen4-gguf-admit.h",hb[..]);
+    admit_o:=fs_join(dir,"qwen4-gguf-admit.o",ob[..]);
+    exe_rel:=fs_join(dir,"qwen4_gguf_test_rel",eb1[..]);
+    exe_san:=fs_join(dir,"qwen4_gguf_test_san",eb2[..]);
+
+    emit_cmd:=[6]string.["coax/bin/coax","c","psionic/lib/qwen4/gguf-admit.coax","--release","--header",admit_h];
+    cn:=nc_run(emit_cmd[..],60,transcript[..]);
+    if cn<0 {_ = fs_remove(dir);return 1;}
+    if !fs_write(admit_c,cast(string)transcript[0..<cn]) {_ = fs_remove(dir);return 1;}
+
+    cc_admit:=[9]string.["/usr/bin/clang","-std=c11","-O2","-Wno-unused-function","-Wno-unused-variable","-c",admit_c,"-o",admit_o];
+    if nc_run(cc_admit[..],60,transcript[..])<0 {_ = fs_remove(dir);return 1;}
+
+    cc_rel:=[16]string.[
+        "/usr/bin/clang","-std=c11","-O2","-Wall","-Wextra","-Werror",
+        "-DQWEN4_LINK_COAX_ADMIT=1","-Ipsionic/platform","-I",dir,
+        "psionic/platform/qwen4-gguf.c","psionic/tests/qwen4_gguf_test.c",admit_o,
+        "-lm","-o",exe_rel
+    ];
+    if nc_run(cc_rel[..],60,transcript[..])<0 {_ = fs_remove(dir);return 1;}
+
+    cc_san:=[18]string.[
+        "/usr/bin/clang","-std=c11","-O1","-g","-fsanitize=address,undefined","-Wall","-Wextra","-Werror",
+        "-DQWEN4_LINK_COAX_ADMIT=1","-Ipsionic/platform","-I",dir,
+        "psionic/platform/qwen4-gguf.c","psionic/tests/qwen4_gguf_test.c",admit_o,
+        "-lm","-o",exe_san
+    ];
+    if nc_run(cc_san[..],60,transcript[..])<0 {_ = fs_remove(dir);return 1;}
+
+    for bin:[2]string.[exe_rel,exe_san] {
+        run_argv:[16]string;
+        run_argv[0]=bin;
+        ac:=args_count(args[..]);
+        if ac>14 {ac=14;}
+        for i:0..<ac {run_argv[1+i]=args_at(args[..],i);}
+        rn:=nc_run(run_argv[0..<1+ac],60,transcript[..]);
+        if rn<0 {_ = fs_remove(dir);return 1;}
+        print("%\n",cast(string)transcript[0..<rn]);
+    }
+
+    _ = fs_remove(dir);
+    return 0;
+}

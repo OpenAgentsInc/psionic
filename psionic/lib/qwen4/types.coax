@@ -1,0 +1,619 @@
+// Qwen4 (qwen4exp) frozen architecture constants, GGML quantization block
+// traits, hyperparameter/PLE-range descriptors, and GPU-resident vs host-lazy
+// PLE mmap memory budget admission for Psionic.
+//
+// In Qwen4-35B-A3B, per_layer_token_embd.weight holds [128, 160003584] (~20.48B
+// parameters: 14.08 GB in Q5_0 or 11.52 GB in IQ4_NL), while the 40-layer hybrid
+// DeltaNet + QSA + 256-expert MoE trunk is 21.92 GB in Q4_K_M (12.94 GB in
+// UD-IQ2_XS). Admission strictly separates GPU-resident trunk/MTP/mmproj/KV/
+// scratch bytes from host-lazy mmap PLE bytes so 24-32 GB GPUs and Macs admit
+// Qwen4-35B-A3B without faulting or copying the 20B PLE table into VRAM.
+#authority;
+
+QWEN4_ARCH :: "qwen4exp";
+QWEN4_MAX_LAYERS :: 64;
+QWEN4_MAX_SHARDS :: 16;
+QWEN4_MAX_PLE_NGRAM :: 4;
+QWEN4_MAX_PLE_HEADS :: 32;
+QWEN4_INT32_MAX :: 2147483647;
+QWEN4_MAX_MEMORY_BYTES :: 1125899906842624; // 1 PiB overflow guard
+
+// Canonical Qwen4-35B-A3B dimensions (verified against ggml-org & Unsloth GGUF v3).
+QWEN4_35B_LAYERS :: 40;
+QWEN4_35B_CONTEXT :: 1048576;
+QWEN4_35B_EMBD :: 2048;
+QWEN4_35B_VOCAB :: 248320;
+QWEN4_35B_HEAD_Q :: 16;
+QWEN4_35B_HEAD_KV :: 2;
+QWEN4_35B_HEAD_DIM :: 256;
+QWEN4_35B_ROPE_DIM :: 64;
+QWEN4_35B_EXPERTS :: 256;
+QWEN4_35B_EXPERT_USED :: 8;
+QWEN4_35B_FF_EXP :: 512;
+QWEN4_35B_FF_SHEXP :: 512;
+QWEN4_35B_HC_COUNT :: 4;
+QWEN4_35B_HC_LOWRANK :: 256;
+QWEN4_35B_SSM_CONV :: 4;
+QWEN4_35B_SSM_STATE :: 128;
+QWEN4_35B_SSM_GROUPS :: 16;
+QWEN4_35B_SSM_DT_RANK :: 32;
+QWEN4_35B_SSM_INNER :: 4096;
+QWEN4_35B_IDX_HEADS :: 4;
+QWEN4_35B_IDX_KEY_DIM :: 128;
+QWEN4_35B_IDX_TOP_K :: 2048;
+QWEN4_35B_COMPRESS_RATIO :: 4;
+QWEN4_35B_FULL_ATTN_INTERVAL :: 4;
+QWEN4_35B_PLE_LAYER :: 1;
+QWEN4_35B_PLE_NGRAM :: 3;
+QWEN4_35B_PLE_HEADS_PER_NGRAM :: 8;
+QWEN4_35B_PLE_HEADS :: 16;
+QWEN4_35B_PLE_HEAD_DIM :: 128;
+QWEN4_35B_PLE_CONV :: 4;
+QWEN4_35B_PLE_EOS_TOKEN :: 248044;
+QWEN4_35B_PLE_IMAGE_TOKEN :: 248056;
+QWEN4_35B_PLE_ROWS :: 160003584;
+QWEN4_35B_PLE_MULTIPLIERS :: [4]int.[23703573157769,20109073645365,8052911324071,0];
+QWEN4_35B_PLE_OFFSETS :: [16]int.[
+    0,10000019,20000098,30000201,40000322,50000461,60000602,70000771,
+    80000960,90001183,100001412,110001659,120001912,130002173,140002444,150002747
+];
+QWEN4_35B_PLE_VOCABS :: [16]int.[
+    10000019,10000079,10000103,10000121,10000139,10000141,10000169,10000189,
+    10000223,10000229,10000247,10000253,10000261,10000271,10000303,10000339
+];
+
+// Exact GGUF v3 byte footprints from HuggingFace headers.
+QWEN4_35B_Q4KM_TRUNK_BYTES :: 21916594688;
+QWEN4_35B_Q4KM_PLE_BYTES :: 14080315392;
+QWEN4_35B_UDIQ2XS_TRUNK_BYTES :: 12943101440;
+QWEN4_35B_UDIQ2XS_PLE_BYTES :: 11520258048;
+QWEN4_35B_MTP_Q4KM_BLK_BYTES :: 574721024;
+QWEN4_35B_MMPROJ_BF16_BYTES :: 902802368;
+
+// GGML tensor type IDs supported by Psionic's Qwen4 loader & CPU dequantizer.
+QWEN4_GGML_F32 :: 0;
+QWEN4_GGML_F16 :: 1;
+QWEN4_GGML_Q4_0 :: 2;
+QWEN4_GGML_Q4_1 :: 3;
+QWEN4_GGML_Q5_0 :: 6;
+QWEN4_GGML_Q5_1 :: 7;
+QWEN4_GGML_Q8_0 :: 8;
+QWEN4_GGML_Q2_K :: 10;
+QWEN4_GGML_Q3_K :: 11;
+QWEN4_GGML_Q4_K :: 12;
+QWEN4_GGML_Q5_K :: 13;
+QWEN4_GGML_Q6_K :: 14;
+QWEN4_GGML_IQ2_XXS :: 16;
+QWEN4_GGML_IQ2_XS :: 17;
+QWEN4_GGML_IQ3_XXS :: 18;
+QWEN4_GGML_IQ4_NL :: 20;
+QWEN4_GGML_IQ3_S :: 21;
+QWEN4_GGML_IQ2_S :: 22;
+QWEN4_GGML_IQ4_XS :: 23;
+QWEN4_GGML_BF16 :: 30;
+
+Qwen4BudgetStatus :: enum u8 {
+    ok;
+    shape;
+    gpu_exceeded;
+    mmap_exceeded;
+}
+
+Qwen4Hparams :: struct {
+    n_layer:int;
+    n_layer_nextn:int;
+    context_length:int;
+    n_embd:int;
+    n_vocab:int;
+    n_head:int;
+    n_head_kv:int;
+    key_length:int;
+    value_length:int;
+    rope_dim:int;
+    rope_sections:[4]int;
+    n_expert:int;
+    n_expert_used:int;
+    n_ff_exp:int;
+    n_ff_shexp:int;
+    ssm_conv_kernel:int;
+    ssm_state_size:int;
+    ssm_group_count:int;
+    ssm_dt_rank:int;
+    ssm_inner_size:int;
+    hc_count:int;
+    hc_lowrank:int;
+    indexer_head_count:int;
+    indexer_key_length:int;
+    indexer_top_k:int;
+    full_attention_interval:int;
+    is_recurrent:[64]bool;
+    compress_ratios:[64]int;
+    n_ple:int;
+    ple_layer:int;
+    ple_ngram_size:int;
+    ple_heads_per_ngram:int;
+    ple_conv_kernel:int;
+    ple_head_dim:int;
+    ple_eos_token_id:int;
+    ple_image_token_id:int;
+    ple_multipliers_len:int;
+    ple_offsets_len:int;
+    ple_vocabs_len:int;
+    ple_layer_multipliers:[4]int;
+    ple_head_offsets:[32]int;
+    ple_head_vocab_sizes:[32]int;
+    ple_rows:int;
+}
+
+Qwen4BudgetSpec :: struct {
+    gpu_vram_limit_bytes:int;    // usable GPU VRAM / Metal working set limit
+    host_mmap_limit_bytes:int;   // 0 => unlimited lazy mmap VA; >0 => explicit PLE mmap cap
+    trunk_gpu_bytes:int;         // non-PLE trunk weights (resident on GPU)
+    mtp_gpu_bytes:int;           // optional NextN MTP block weights on GPU (0 if unused)
+    mmproj_gpu_bytes:int;        // optional vision encoder + merger weights on GPU (0 if unused)
+    kv_cache_gpu_bytes:int;      // hybrid GQA KV + QSA indexer + recurrent/PLE conv state on GPU
+    scratch_gpu_bytes:int;       // GPU activation / workspace scratch reserve
+    margin_gpu_bytes:int;        // OS / driver GPU safety margin
+    ple_mmap_bytes:int;          // host-lazy mmap bytes for per_layer_token_embd (never on GPU)
+}
+
+Qwen4Budget :: struct {
+    status:Qwen4BudgetStatus;
+    gpu_resident_weights_bytes:int;
+    gpu_resident_bytes:int;
+    gpu_headroom_bytes:int;
+    ple_mmap_bytes:int;
+    total_checkpoint_bytes:int;
+}
+
+#test "GGML quantization block element counts, byte sizes, and real PLE/trunk row bytes match GGUF v3" {
+    #assert qwen4_ggml_block_elems(QWEN4_GGML_F32)==1 && qwen4_ggml_block_bytes(QWEN4_GGML_F32)==4;
+    #assert qwen4_ggml_block_elems(QWEN4_GGML_F16)==1 && qwen4_ggml_block_bytes(QWEN4_GGML_F16)==2;
+    #assert qwen4_ggml_block_elems(QWEN4_GGML_BF16)==1 && qwen4_ggml_block_bytes(QWEN4_GGML_BF16)==2;
+    #assert qwen4_ggml_block_elems(QWEN4_GGML_Q4_0)==32 && qwen4_ggml_block_bytes(QWEN4_GGML_Q4_0)==18;
+    #assert qwen4_ggml_block_elems(QWEN4_GGML_Q4_1)==32 && qwen4_ggml_block_bytes(QWEN4_GGML_Q4_1)==20;
+    #assert qwen4_ggml_block_elems(QWEN4_GGML_Q5_0)==32 && qwen4_ggml_block_bytes(QWEN4_GGML_Q5_0)==22;
+    #assert qwen4_ggml_block_elems(QWEN4_GGML_Q5_1)==32 && qwen4_ggml_block_bytes(QWEN4_GGML_Q5_1)==24;
+    #assert qwen4_ggml_block_elems(QWEN4_GGML_Q8_0)==32 && qwen4_ggml_block_bytes(QWEN4_GGML_Q8_0)==34;
+    #assert qwen4_ggml_block_elems(QWEN4_GGML_IQ4_NL)==32 && qwen4_ggml_block_bytes(QWEN4_GGML_IQ4_NL)==18;
+    #assert qwen4_ggml_block_elems(QWEN4_GGML_Q2_K)==256 && qwen4_ggml_block_bytes(QWEN4_GGML_Q2_K)==84;
+    #assert qwen4_ggml_block_elems(QWEN4_GGML_Q3_K)==256 && qwen4_ggml_block_bytes(QWEN4_GGML_Q3_K)==110;
+    #assert qwen4_ggml_block_elems(QWEN4_GGML_Q4_K)==256 && qwen4_ggml_block_bytes(QWEN4_GGML_Q4_K)==144;
+    #assert qwen4_ggml_block_elems(QWEN4_GGML_Q5_K)==256 && qwen4_ggml_block_bytes(QWEN4_GGML_Q5_K)==176;
+    #assert qwen4_ggml_block_elems(QWEN4_GGML_Q6_K)==256 && qwen4_ggml_block_bytes(QWEN4_GGML_Q6_K)==210;
+    #assert qwen4_ggml_block_elems(QWEN4_GGML_IQ2_XXS)==256 && qwen4_ggml_block_bytes(QWEN4_GGML_IQ2_XXS)==66;
+    #assert qwen4_ggml_block_elems(QWEN4_GGML_IQ2_XS)==256 && qwen4_ggml_block_bytes(QWEN4_GGML_IQ2_XS)==74;
+    #assert qwen4_ggml_block_elems(QWEN4_GGML_IQ3_XXS)==256 && qwen4_ggml_block_bytes(QWEN4_GGML_IQ3_XXS)==98;
+    #assert qwen4_ggml_block_elems(QWEN4_GGML_IQ3_S)==256 && qwen4_ggml_block_bytes(QWEN4_GGML_IQ3_S)==110;
+    #assert qwen4_ggml_block_elems(QWEN4_GGML_IQ2_S)==256 && qwen4_ggml_block_bytes(QWEN4_GGML_IQ2_S)==82;
+    #assert qwen4_ggml_block_elems(QWEN4_GGML_IQ4_XS)==256 && qwen4_ggml_block_bytes(QWEN4_GGML_IQ4_XS)==136;
+
+    // Unsupported types return 0 on both helpers.
+    for bad:[7]int.[-1,4,5,9,15,19,31] {
+        #assert qwen4_ggml_block_elems(bad)==0 && qwen4_ggml_block_bytes(bad)==0;
+        #assert qwen4_ggml_row_bytes(bad,256)==0;
+    }
+
+    // Exact PLE table bytes in ggml-org Q4_K_M (Q5_0: [128, 160003584] -> 88 B/row = 14,080,315,392 B)
+    // and Unsloth UD-IQ2_XS (IQ4_NL: [128, 160003584] -> 72 B/row = 11,520,258,048 B).
+    #assert qwen4_ggml_row_bytes(QWEN4_GGML_Q5_0,128)==88;
+    #assert qwen4_ggml_row_bytes(QWEN4_GGML_Q5_0,128)*QWEN4_35B_PLE_ROWS==QWEN4_35B_Q4KM_PLE_BYTES;
+    #assert qwen4_ggml_row_bytes(QWEN4_GGML_IQ4_NL,128)==72;
+    #assert qwen4_ggml_row_bytes(QWEN4_GGML_IQ4_NL,128)*QWEN4_35B_PLE_ROWS==QWEN4_35B_UDIQ2XS_PLE_BYTES;
+
+    // Exact output.weight [2048, 248320] in Q6_K = 417,177,600 B; token_embd.weight in Q4_K = 286,064,640 B.
+    #assert qwen4_ggml_row_bytes(QWEN4_GGML_Q6_K,2048)*248320==417177600;
+    #assert qwen4_ggml_row_bytes(QWEN4_GGML_Q4_K,2048)*248320==286064640;
+
+    // Non-multiple row lengths, zero/negative counts, and overflow bounds refuse cleanly with 0.
+    #assert qwen4_ggml_row_bytes(QWEN4_GGML_Q5_0,0)==0;
+    #assert qwen4_ggml_row_bytes(QWEN4_GGML_Q5_0,-32)==0;
+    #assert qwen4_ggml_row_bytes(QWEN4_GGML_Q5_0,31)==0;
+    #assert qwen4_ggml_row_bytes(QWEN4_GGML_Q4_K,128)==0;
+    #assert qwen4_ggml_row_bytes(QWEN4_GGML_F32,1)==4;
+    #assert qwen4_ggml_row_bytes(QWEN4_GGML_F32,QWEN4_MAX_MEMORY_BYTES)==QWEN4_MAX_MEMORY_BYTES*4;
+    #assert qwen4_ggml_row_bytes(QWEN4_GGML_F32,QWEN4_MAX_MEMORY_BYTES+1)==0;
+}
+
+#test "canonical Qwen4-35B-A3B hyperparameters derive exact HC, SSM, layer, and 16-head PLE bounds" {
+    hp:=qwen4_hparams_35b_a3b();
+    #assert hp.n_layer==40 && hp.n_layer_nextn==0 && hp.context_length==1048576 && hp.n_embd==2048 && hp.n_vocab==248320;
+    #assert hp.n_head==16 && hp.n_head_kv==2 && hp.key_length==256 && hp.value_length==256;
+    #assert hp.rope_dim==64 && hp.rope_sections[0]==11 && hp.rope_sections[1]==11 && hp.rope_sections[2]==10 && hp.rope_sections[3]==0;
+    #assert hp.n_expert==256 && hp.n_expert_used==8 && hp.n_ff_exp==512 && hp.n_ff_shexp==512;
+    #assert hp.ssm_conv_kernel==4 && hp.ssm_state_size==128 && hp.ssm_group_count==16 && hp.ssm_dt_rank==32 && hp.ssm_inner_size==4096;
+    #assert hp.hc_count==4 && hp.hc_lowrank==256;
+    #assert hp.indexer_head_count==4 && hp.indexer_key_length==128 && hp.indexer_top_k==2048 && hp.full_attention_interval==4;
+    #assert hp.n_ple==1 && hp.ple_layer==1 && hp.ple_ngram_size==3 && hp.ple_heads_per_ngram==8 && hp.ple_conv_kernel==4 && hp.ple_head_dim==128;
+    #assert hp.ple_eos_token_id==248044 && hp.ple_image_token_id==248056 && hp.ple_rows==160003584;
+    #assert hp.ple_multipliers_len==3 && hp.ple_offsets_len==16 && hp.ple_vocabs_len==16;
+    for m:0..<4 {#assert hp.ple_layer_multipliers[m]==QWEN4_35B_PLE_MULTIPLIERS[m];}
+    for h:0..<16 {
+        #assert hp.ple_head_offsets[h]==QWEN4_35B_PLE_OFFSETS[h];
+        #assert hp.ple_head_vocab_sizes[h]==QWEN4_35B_PLE_VOCABS[h];
+    }
+    for i:0..<40 {
+        want_rec:=(i%4)!=3;
+        #assert hp.is_recurrent[i]==want_rec;
+        #assert hp.compress_ratios[i]==(ifx want_rec then 0 else 4);
+    }
+
+    #assert qwen4_hc_dim(hp)==8192;
+    #assert qwen4_ssm_conv_channels(hp)==8192;
+    #assert qwen4_ple_head_count(hp.ple_ngram_size,hp.ple_heads_per_ngram)==16;
+    #assert qwen4_ple_embd_token(hp)==QWEN4_35B_PLE_IMAGE_TOKEN;
+    no_img:=hp;no_img.ple_image_token_id=0;
+    #assert qwen4_ple_embd_token(no_img)==QWEN4_35B_PLE_EOS_TOKEN;
+
+    // 30 recurrent DeltaNet layers + 10 QSA full-attention layers = 40 trunk layers.
+    #assert qwen4_recurrent_trunk_layers(hp)==30;
+    #assert qwen4_full_attn_trunk_layers(hp)==10;
+    one_l:=hp;one_l.n_layer=1;
+    #assert qwen4_recurrent_trunk_layers(one_l)==1 && qwen4_full_attn_trunk_layers(one_l)==0;
+    one_f:=one_l;one_f.is_recurrent[0]=false;
+    #assert qwen4_recurrent_trunk_layers(one_f)==0 && qwen4_full_attn_trunk_layers(one_f)==1;
+    bad_l:=hp;bad_l.n_layer=0;
+    #assert qwen4_recurrent_trunk_layers(bad_l)==0 && qwen4_full_attn_trunk_layers(bad_l)==0;
+    bad_l.n_layer=QWEN4_MAX_LAYERS;
+    #assert qwen4_recurrent_trunk_layers(bad_l)==30 && qwen4_full_attn_trunk_layers(bad_l)==34;
+    bad_l.n_layer=QWEN4_MAX_LAYERS+1;
+    #assert qwen4_recurrent_trunk_layers(bad_l)==0 && qwen4_full_attn_trunk_layers(bad_l)==0;
+
+    // Exact ground-truth last head end: 150002747 + 10000339 = 160003086 <= 160003584 padded rows.
+    #assert qwen4_ple_min_rows(hp)==160003086;
+    #assert qwen4_ple_min_rows(hp)<=hp.ple_rows;
+
+    // Invalid and 1-unit boundary checks on PLE head count, min_rows, HC, and SSM helpers.
+    #assert qwen4_ple_head_count(1,8)==0 && qwen4_ple_head_count(5,8)==0;
+    #assert qwen4_ple_head_count(3,0)==0 && qwen4_ple_head_count(3,17)==0;
+    #assert qwen4_ple_head_count(4,11)==0 && qwen4_ple_head_count(4,10)==30;
+    #assert qwen4_ple_head_count(2,1)==1 && qwen4_ple_head_count(4,8)==24 && qwen4_ple_head_count(2,32)==32;
+
+    no_ple:=hp;no_ple.n_ple=0;
+    #assert qwen4_ple_min_rows(no_ple)==0;
+    bad_ple_ng:=hp;bad_ple_ng.ple_ngram_size=1;
+    #assert qwen4_ple_min_rows(bad_ple_ng)==0;
+    zero_rows:=hp;for h:0..<16 {zero_rows.ple_head_offsets[h]=0;zero_rows.ple_head_vocab_sizes[h]=0;}
+    #assert qwen4_ple_min_rows(zero_rows)==0;
+    head0_max:=zero_rows;head0_max.ple_head_offsets[0]=500;head0_max.ple_head_vocab_sizes[0]=25;
+    #assert qwen4_ple_min_rows(head0_max)==525;
+
+    min_hc:=hp;min_hc.hc_count=1;min_hc.n_embd=1;#assert qwen4_hc_dim(min_hc)==1;
+    bad_hc:=min_hc;bad_hc.hc_count=-1;#assert qwen4_hc_dim(bad_hc)==0;
+    bad_hc=min_hc;bad_hc.hc_count=0;#assert qwen4_hc_dim(bad_hc)==0;
+    bad_hc=min_hc;bad_hc.n_embd=-1;#assert qwen4_hc_dim(bad_hc)==0;
+    bad_hc=min_hc;bad_hc.n_embd=0;#assert qwen4_hc_dim(bad_hc)==0;
+
+    min_ssm:=hp;min_ssm.ssm_state_size=1;min_ssm.ssm_group_count=1;min_ssm.ssm_dt_rank=1;
+    #assert qwen4_ssm_conv_channels(min_ssm)==3;
+    bad_ssm:=min_ssm;bad_ssm.ssm_state_size=0;#assert qwen4_ssm_conv_channels(bad_ssm)==0;
+    bad_ssm=min_ssm;bad_ssm.ssm_group_count=0;#assert qwen4_ssm_conv_channels(bad_ssm)==0;
+    bad_ssm=min_ssm;bad_ssm.ssm_dt_rank=0;#assert qwen4_ssm_conv_channels(bad_ssm)==0;
+}
+
+#test "hybrid KV + QSA indexer + recurrent SSM + PLE conv state bytes and lazy-PLE GPU admission" {
+    hp:=qwen4_hparams_35b_a3b();
+    // At 8192 context with FP16 KV (2B) and FP16 indexer cache (2B):
+    //   - 10 full-attn layers: per token = 2 * 2 * 256 * 2 (2048 B KV) + 2 * 128 * 2 (512 B idx) = 2560 B/tok
+    //     => 10 * 8192 * 2560 = 209,715,200 B
+    //   - 30 recurrent layers: per layer = 128 * 128 * 32 * 4 (2,097,152 B SSM) + 3 * 8192 * 4 (98,304 B conv) = 2,195,456 B
+    //     => 30 * 2,195,456 = 65,863,680 B
+    //   - 1 PLE layer: (4 - 1) * 3 * 8192 * 4 = 294,912 B
+    //   Total = 275,873,792 B (~263.1 MiB!).
+    kv8k:=qwen4_hybrid_state_bytes(hp,8192,2,2);
+    #assert kv8k==209715200+65863680+294912;
+    #assert qwen4_hybrid_state_bytes(hp,0,2,2)==0;
+    #assert qwen4_hybrid_state_bytes(hp,8192,0,2)==0;
+    #assert qwen4_hybrid_state_bytes(hp,8192,2,0)==0;
+    hp_bad_n:=hp;hp_bad_n.n_layer=0;#assert qwen4_hybrid_state_bytes(hp_bad_n,1,1,1)==0;
+    hp_bad_n.n_layer=QWEN4_MAX_LAYERS;#assert qwen4_hybrid_state_bytes(hp_bad_n,1,1,1)>0;
+    hp_bad_n.n_layer=QWEN4_MAX_LAYERS+1;#assert qwen4_hybrid_state_bytes(hp_bad_n,1,1,1)==0;
+    // 1-layer full-attn with n_head_kv=3, key_length=4, idx_key=5, n_ple=0:
+    // kv_per_tok = 2*3*4*1 + 2*5*1 = 24 + 10 = 34.
+    hp_1f:=hp;hp_1f.n_layer=1;hp_1f.is_recurrent[0]=false;hp_1f.n_head_kv=3;hp_1f.key_length=4;hp_1f.indexer_key_length=5;hp_1f.n_ple=0;
+    #assert qwen4_hybrid_state_bytes(hp_1f,1,1,1)==34;
+
+    // 24 GiB GPU (25,769,803,776 B) admits 21.92 GB Q4_K_M trunk + 8K KV + 512 MiB scratch + 512 MiB margin
+    // while keeping 14.08 GB Q5_0 PLE strictly host-mmapped (total checkpoint = 36.00 GB > 24 GiB VRAM!).
+    mib:=1048576;
+    gib:=1073741824;
+    spec:=Qwen4BudgetSpec.{
+        gpu_vram_limit_bytes=24*gib,
+        host_mmap_limit_bytes=0,
+        trunk_gpu_bytes=QWEN4_35B_Q4KM_TRUNK_BYTES,
+        mtp_gpu_bytes=0,
+        mmproj_gpu_bytes=0,
+        kv_cache_gpu_bytes=kv8k,
+        scratch_gpu_bytes=512*mib,
+        margin_gpu_bytes=512*mib,
+        ple_mmap_bytes=QWEN4_35B_Q4KM_PLE_BYTES
+    };
+    b:=qwen4_admit_budget(spec);
+    #assert b.status==Qwen4BudgetStatus.ok;
+    #assert b.gpu_resident_weights_bytes==QWEN4_35B_Q4KM_TRUNK_BYTES;
+    #assert b.gpu_resident_bytes==QWEN4_35B_Q4KM_TRUNK_BYTES+kv8k+1024*mib;
+    #assert b.ple_mmap_bytes==QWEN4_35B_Q4KM_PLE_BYTES;
+    #assert b.total_checkpoint_bytes==QWEN4_35B_Q4KM_TRUNK_BYTES+QWEN4_35B_Q4KM_PLE_BYTES;
+    #assert b.gpu_headroom_bytes==24*gib-b.gpu_resident_bytes && b.gpu_headroom_bytes>0;
+    // Crucially: if PLE were mistakenly placed on GPU, it would exceed 24 GiB by >11 GB!
+    #assert b.total_checkpoint_bytes>24*gib;
+
+    // Attaching MTP (575 MB) + mmproj (903 MB) on a 32 GiB Mac/GPU fits cleanly.
+    s32:=spec;
+    s32.gpu_vram_limit_bytes=32*gib;
+    s32.mtp_gpu_bytes=QWEN4_35B_MTP_Q4KM_BLK_BYTES;
+    s32.mmproj_gpu_bytes=QWEN4_35B_MMPROJ_BF16_BYTES;
+    b32:=qwen4_admit_budget(s32);
+    #assert b32.status==Qwen4BudgetStatus.ok;
+    #assert b32.gpu_resident_weights_bytes==QWEN4_35B_Q4KM_TRUNK_BYTES+QWEN4_35B_MTP_Q4KM_BLK_BYTES+QWEN4_35B_MMPROJ_BF16_BYTES;
+    #assert b32.total_checkpoint_bytes==b32.gpu_resident_weights_bytes+QWEN4_35B_Q4KM_PLE_BYTES;
+
+    // Exact boundary tests on gpu_vram_limit_bytes and host_mmap_limit_bytes.
+    exact:=spec;
+    exact.gpu_vram_limit_bytes=b.gpu_resident_bytes;
+    #assert qwen4_admit_budget(exact).status==Qwen4BudgetStatus.ok && qwen4_admit_budget(exact).gpu_headroom_bytes==0;
+    exact.gpu_vram_limit_bytes=b.gpu_resident_bytes-1;
+    over_gpu:=qwen4_admit_budget(exact);
+    #assert over_gpu.status==Qwen4BudgetStatus.gpu_exceeded && over_gpu.gpu_resident_bytes==0 && over_gpu.ple_mmap_bytes==0;
+
+    mmap_cap:=spec;
+    mmap_cap.host_mmap_limit_bytes=QWEN4_35B_Q4KM_PLE_BYTES;
+    #assert qwen4_admit_budget(mmap_cap).status==Qwen4BudgetStatus.ok;
+    mmap_cap.host_mmap_limit_bytes=QWEN4_35B_Q4KM_PLE_BYTES-1;
+    #assert qwen4_admit_budget(mmap_cap).status==Qwen4BudgetStatus.mmap_exceeded;
+    mmap_one:=spec;mmap_one.host_mmap_limit_bytes=1;mmap_one.ple_mmap_bytes=2;
+    #assert qwen4_admit_budget(mmap_one).status==Qwen4BudgetStatus.mmap_exceeded;
+
+    // Shape bounds on every budget field (exact lower and upper endpoints).
+    min_ok:=Qwen4BudgetSpec.{gpu_vram_limit_bytes=1,trunk_gpu_bytes=1};
+    #assert qwen4_admit_budget(min_ok).status==Qwen4BudgetStatus.ok;
+    for k:0..<18 {
+        bad:=min_ok;
+        bad.gpu_vram_limit_bytes=QWEN4_MAX_MEMORY_BYTES;
+        if k==0 {bad.gpu_vram_limit_bytes=0;}
+        else if k==1 {bad.gpu_vram_limit_bytes=QWEN4_MAX_MEMORY_BYTES+1;}
+        else if k==2 {bad.host_mmap_limit_bytes=-1;}
+        else if k==3 {bad.host_mmap_limit_bytes=QWEN4_MAX_MEMORY_BYTES+1;}
+        else if k==4 {bad.trunk_gpu_bytes=0;}
+        else if k==5 {bad.trunk_gpu_bytes=QWEN4_MAX_MEMORY_BYTES+1;}
+        else if k==6 {bad.mtp_gpu_bytes=-1;}
+        else if k==7 {bad.mtp_gpu_bytes=QWEN4_MAX_MEMORY_BYTES+1;}
+        else if k==8 {bad.mmproj_gpu_bytes=-1;}
+        else if k==9 {bad.mmproj_gpu_bytes=QWEN4_MAX_MEMORY_BYTES+1;}
+        else if k==10 {bad.kv_cache_gpu_bytes=-1;}
+        else if k==11 {bad.kv_cache_gpu_bytes=QWEN4_MAX_MEMORY_BYTES+1;}
+        else if k==12 {bad.scratch_gpu_bytes=-1;}
+        else if k==13 {bad.scratch_gpu_bytes=QWEN4_MAX_MEMORY_BYTES+1;}
+        else if k==14 {bad.margin_gpu_bytes=-1;}
+        else if k==15 {bad.margin_gpu_bytes=QWEN4_MAX_MEMORY_BYTES+1;}
+        else if k==16 {bad.ple_mmap_bytes=-1;}
+        else {bad.ple_mmap_bytes=QWEN4_MAX_MEMORY_BYTES+1;}
+        #assert qwen4_admit_budget(bad).status==Qwen4BudgetStatus.shape;
+    }
+    // Exact upper bound QWEN4_MAX_MEMORY_BYTES on individual fields passes shape check.
+    up:=min_ok;up.gpu_vram_limit_bytes=QWEN4_MAX_MEMORY_BYTES;up.host_mmap_limit_bytes=QWEN4_MAX_MEMORY_BYTES;up.ple_mmap_bytes=QWEN4_MAX_MEMORY_BYTES;
+    #assert qwen4_admit_budget(up).status==Qwen4BudgetStatus.ok;
+    up2:=min_ok;up2.gpu_vram_limit_bytes=QWEN4_MAX_MEMORY_BYTES;up2.trunk_gpu_bytes=QWEN4_MAX_MEMORY_BYTES;
+    #assert qwen4_admit_budget(up2).status==Qwen4BudgetStatus.ok;
+    for m:0..<5 {
+        upm:=min_ok;upm.gpu_vram_limit_bytes=QWEN4_MAX_MEMORY_BYTES;
+        if m==0 {upm.mtp_gpu_bytes=QWEN4_MAX_MEMORY_BYTES;}
+        else if m==1 {upm.mmproj_gpu_bytes=QWEN4_MAX_MEMORY_BYTES;}
+        else if m==2 {upm.kv_cache_gpu_bytes=QWEN4_MAX_MEMORY_BYTES;}
+        else if m==3 {upm.scratch_gpu_bytes=QWEN4_MAX_MEMORY_BYTES;}
+        else {upm.margin_gpu_bytes=QWEN4_MAX_MEMORY_BYTES;}
+        #assert qwen4_admit_budget(upm).status==Qwen4BudgetStatus.gpu_exceeded;
+    }
+}
+
+#forall "GPU budget admission never charges host-mmap PLE bytes to GPU VRAM across any PLE size" vram_gb:16..<36, ple_gb:0..<20 {
+    gib:=1073741824;
+    trunk:=20*gib;
+    kv:=1*gib;
+    scratch:=1*gib;
+    ple:=ple_gb*gib;
+    b:=qwen4_admit_budget(Qwen4BudgetSpec.{
+        gpu_vram_limit_bytes=vram_gb*gib,
+        host_mmap_limit_bytes=0,
+        trunk_gpu_bytes=trunk,
+        kv_cache_gpu_bytes=kv,
+        scratch_gpu_bytes=scratch,
+        ple_mmap_bytes=ple
+    });
+    want_gpu:=trunk+kv+scratch;
+    if want_gpu<=vram_gb*gib {
+        #assert b.status==Qwen4BudgetStatus.ok;
+        #assert b.gpu_resident_bytes==want_gpu;
+        #assert b.ple_mmap_bytes==ple;
+        #assert b.total_checkpoint_bytes==trunk+ple;
+        #assert b.gpu_headroom_bytes==vram_gb*gib-want_gpu;
+    } else {
+        #assert b.status==Qwen4BudgetStatus.gpu_exceeded;
+        #assert b.gpu_resident_bytes==0 && b.ple_mmap_bytes==0;
+    }
+}
+
+qwen4_ggml_block_elems :: (type_id:int)->int #export_c #effects(all) {
+    if type_id==QWEN4_GGML_F32 || type_id==QWEN4_GGML_F16 || type_id==QWEN4_GGML_BF16 {return 1;}
+    if type_id==QWEN4_GGML_Q4_0 || type_id==QWEN4_GGML_Q4_1 || type_id==QWEN4_GGML_Q5_0 ||
+       type_id==QWEN4_GGML_Q5_1 || type_id==QWEN4_GGML_Q8_0 || type_id==QWEN4_GGML_IQ4_NL {return 32;}
+    if type_id==QWEN4_GGML_Q2_K || type_id==QWEN4_GGML_Q3_K || type_id==QWEN4_GGML_Q4_K ||
+       type_id==QWEN4_GGML_Q5_K || type_id==QWEN4_GGML_Q6_K || type_id==QWEN4_GGML_IQ2_XXS ||
+       type_id==QWEN4_GGML_IQ2_XS || type_id==QWEN4_GGML_IQ3_XXS || type_id==QWEN4_GGML_IQ3_S ||
+       type_id==QWEN4_GGML_IQ2_S || type_id==QWEN4_GGML_IQ4_XS {return 256;}
+    return 0;
+}
+
+qwen4_ggml_block_bytes :: (type_id:int)->int #export_c #effects(all) {
+    if type_id==QWEN4_GGML_F32 {return 4;}
+    if type_id==QWEN4_GGML_F16 || type_id==QWEN4_GGML_BF16 {return 2;}
+    if type_id==QWEN4_GGML_Q4_0 || type_id==QWEN4_GGML_IQ4_NL {return 18;}
+    if type_id==QWEN4_GGML_Q4_1 {return 20;}
+    if type_id==QWEN4_GGML_Q5_0 {return 22;}
+    if type_id==QWEN4_GGML_Q5_1 {return 24;}
+    if type_id==QWEN4_GGML_Q8_0 {return 34;}
+    if type_id==QWEN4_GGML_Q2_K {return 84;}
+    if type_id==QWEN4_GGML_Q3_K || type_id==QWEN4_GGML_IQ3_S {return 110;}
+    if type_id==QWEN4_GGML_Q4_K {return 144;}
+    if type_id==QWEN4_GGML_Q5_K {return 176;}
+    if type_id==QWEN4_GGML_Q6_K {return 210;}
+    if type_id==QWEN4_GGML_IQ2_XXS {return 66;}
+    if type_id==QWEN4_GGML_IQ2_XS {return 74;}
+    if type_id==QWEN4_GGML_IQ3_XXS {return 98;}
+    if type_id==QWEN4_GGML_IQ2_S {return 82;}
+    if type_id==QWEN4_GGML_IQ4_XS {return 136;}
+    return 0;
+}
+
+qwen4_ggml_row_bytes :: (type_id:int,elems:int)->int #export_c #effects(all) {
+    be:=qwen4_ggml_block_elems(type_id);
+    bb:=qwen4_ggml_block_bytes(type_id);
+    if be==0 || elems<1 || elems>QWEN4_MAX_MEMORY_BYTES || elems%be!=0 {return 0;}
+    return (elems/be)*bb;
+}
+
+qwen4_hc_dim :: (hp:Qwen4Hparams)->int #export_c #effects(all) {
+    if hp.hc_count<1 || hp.n_embd<1 {return 0;}
+    return hp.hc_count*hp.n_embd;
+}
+
+qwen4_ssm_conv_channels :: (hp:Qwen4Hparams)->int #export_c #effects(all) {
+    if hp.ssm_state_size<1 || hp.ssm_group_count<1 || hp.ssm_dt_rank<1 {return 0;}
+    return hp.ssm_state_size*(hp.ssm_group_count*2+hp.ssm_dt_rank);
+}
+
+qwen4_ple_head_count :: (ngram_size:int,heads_per_ngram:int)->int #export_c #effects(all) {
+    if ngram_size<2 || ngram_size>QWEN4_MAX_PLE_NGRAM || heads_per_ngram<1 || heads_per_ngram>QWEN4_MAX_PLE_HEADS {return 0;} // mutant: equivalent (if heads_per_ngram > 32, (ngram_size - 1) >= 1 gives heads > 32 which the next guard also rejects)
+    heads:=(ngram_size-1)*heads_per_ngram;
+    if heads>QWEN4_MAX_PLE_HEADS {return 0;}
+    return heads;
+}
+
+qwen4_ple_embd_token :: (hp:Qwen4Hparams)->int #export_c #effects(all) {
+    if hp.ple_image_token_id!=0 {return hp.ple_image_token_id;}
+    return hp.ple_eos_token_id;
+}
+
+qwen4_ple_min_rows :: (hp:Qwen4Hparams)->int #export_c #effects(all) {
+    if hp.n_ple!=1 {return 0;}
+    n_heads:=qwen4_ple_head_count(hp.ple_ngram_size,hp.ple_heads_per_ngram);
+    hi:=0;
+    for h:0..<n_heads {
+        end_row:=hp.ple_head_offsets[h]+hp.ple_head_vocab_sizes[h];
+        if end_row>hi {hi=end_row;} // mutant: equivalent (equal values preserve hi)
+    }
+    return hi;
+}
+
+qwen4_recurrent_trunk_layers :: (hp:Qwen4Hparams)->int #export_c #effects(all) {
+    if hp.n_layer<1 || hp.n_layer>QWEN4_MAX_LAYERS {return 0;}
+    cnt:=0;
+    for i:0..<hp.n_layer {
+        if hp.is_recurrent[i] {cnt+=1;}
+    }
+    return cnt;
+}
+
+qwen4_full_attn_trunk_layers :: (hp:Qwen4Hparams)->int #export_c #effects(all) {
+    if hp.n_layer<1 || hp.n_layer>QWEN4_MAX_LAYERS {return 0;}
+    return hp.n_layer-qwen4_recurrent_trunk_layers(hp);
+}
+
+qwen4_hybrid_state_bytes :: (hp:Qwen4Hparams,context_tokens:int,kv_elem_bytes:int,idx_elem_bytes:int)->int #export_c #effects(all) {
+    if hp.n_layer<1 || hp.n_layer>QWEN4_MAX_LAYERS || context_tokens<1 || kv_elem_bytes<1 || idx_elem_bytes<1 {return 0;}
+    recr:=qwen4_recurrent_trunk_layers(hp);
+    full:=hp.n_layer-recr;
+    kv_per_tok:=2*hp.n_head_kv*hp.key_length*kv_elem_bytes+2*hp.indexer_key_length*idx_elem_bytes;
+    attn_bytes:=full*context_tokens*kv_per_tok;
+    ssm_per_layer:=hp.ssm_state_size*hp.ssm_state_size*hp.ssm_dt_rank*4+(hp.ssm_conv_kernel-1)*qwen4_ssm_conv_channels(hp)*4;
+    recr_bytes:=recr*ssm_per_layer;
+    ple_bytes:=0;
+    if hp.n_ple==1 {
+        ple_bytes=(hp.ple_conv_kernel-1)*hp.ple_ngram_size*qwen4_hc_dim(hp)*4;
+    }
+    return attn_bytes+recr_bytes+ple_bytes;
+}
+
+qwen4_admit_budget :: (spec:Qwen4BudgetSpec)->Qwen4Budget #export_c #effects(all) {
+    if spec.gpu_vram_limit_bytes<1 || spec.gpu_vram_limit_bytes>QWEN4_MAX_MEMORY_BYTES ||
+       spec.host_mmap_limit_bytes<0 || spec.host_mmap_limit_bytes>QWEN4_MAX_MEMORY_BYTES ||
+       spec.trunk_gpu_bytes<1 || spec.trunk_gpu_bytes>QWEN4_MAX_MEMORY_BYTES ||
+       spec.mtp_gpu_bytes<0 || spec.mtp_gpu_bytes>QWEN4_MAX_MEMORY_BYTES ||
+       spec.mmproj_gpu_bytes<0 || spec.mmproj_gpu_bytes>QWEN4_MAX_MEMORY_BYTES ||
+       spec.kv_cache_gpu_bytes<0 || spec.kv_cache_gpu_bytes>QWEN4_MAX_MEMORY_BYTES ||
+       spec.scratch_gpu_bytes<0 || spec.scratch_gpu_bytes>QWEN4_MAX_MEMORY_BYTES ||
+       spec.margin_gpu_bytes<0 || spec.margin_gpu_bytes>QWEN4_MAX_MEMORY_BYTES ||
+       spec.ple_mmap_bytes<0 || spec.ple_mmap_bytes>QWEN4_MAX_MEMORY_BYTES {
+        return Qwen4Budget.{status=Qwen4BudgetStatus.shape};
+    }
+    gpu_weights:=spec.trunk_gpu_bytes+spec.mtp_gpu_bytes+spec.mmproj_gpu_bytes;
+    gpu_total:=gpu_weights+spec.kv_cache_gpu_bytes+spec.scratch_gpu_bytes+spec.margin_gpu_bytes;
+    if gpu_total>spec.gpu_vram_limit_bytes {
+        return Qwen4Budget.{status=Qwen4BudgetStatus.gpu_exceeded};
+    }
+    if spec.host_mmap_limit_bytes>0 && spec.ple_mmap_bytes>spec.host_mmap_limit_bytes {
+        return Qwen4Budget.{status=Qwen4BudgetStatus.mmap_exceeded};
+    }
+    return Qwen4Budget.{
+        status=Qwen4BudgetStatus.ok,
+        gpu_resident_weights_bytes=gpu_weights,
+        gpu_resident_bytes=gpu_total,
+        gpu_headroom_bytes=spec.gpu_vram_limit_bytes-gpu_total,
+        ple_mmap_bytes=spec.ple_mmap_bytes,
+        total_checkpoint_bytes=gpu_weights+spec.ple_mmap_bytes
+    };
+}
+
+qwen4_hparams_35b_a3b :: ()->Qwen4Hparams #effects(all) {
+    hp:=Qwen4Hparams.{
+        n_layer=QWEN4_35B_LAYERS,
+        n_layer_nextn=0,
+        context_length=QWEN4_35B_CONTEXT,
+        n_embd=QWEN4_35B_EMBD,
+        n_vocab=QWEN4_35B_VOCAB,
+        n_head=QWEN4_35B_HEAD_Q,
+        n_head_kv=QWEN4_35B_HEAD_KV,
+        key_length=QWEN4_35B_HEAD_DIM,
+        value_length=QWEN4_35B_HEAD_DIM,
+        rope_dim=QWEN4_35B_ROPE_DIM,
+        rope_sections=[4]int.[11,11,10,0],
+        n_expert=QWEN4_35B_EXPERTS,
+        n_expert_used=QWEN4_35B_EXPERT_USED,
+        n_ff_exp=QWEN4_35B_FF_EXP,
+        n_ff_shexp=QWEN4_35B_FF_SHEXP,
+        ssm_conv_kernel=QWEN4_35B_SSM_CONV,
+        ssm_state_size=QWEN4_35B_SSM_STATE,
+        ssm_group_count=QWEN4_35B_SSM_GROUPS,
+        ssm_dt_rank=QWEN4_35B_SSM_DT_RANK,
+        ssm_inner_size=QWEN4_35B_SSM_INNER,
+        hc_count=QWEN4_35B_HC_COUNT,
+        hc_lowrank=QWEN4_35B_HC_LOWRANK,
+        indexer_head_count=QWEN4_35B_IDX_HEADS,
+        indexer_key_length=QWEN4_35B_IDX_KEY_DIM,
+        indexer_top_k=QWEN4_35B_IDX_TOP_K,
+        full_attention_interval=QWEN4_35B_FULL_ATTN_INTERVAL,
+        n_ple=1,
+        ple_layer=QWEN4_35B_PLE_LAYER,
+        ple_ngram_size=QWEN4_35B_PLE_NGRAM,
+        ple_heads_per_ngram=QWEN4_35B_PLE_HEADS_PER_NGRAM,
+        ple_conv_kernel=QWEN4_35B_PLE_CONV,
+        ple_head_dim=QWEN4_35B_PLE_HEAD_DIM,
+        ple_eos_token_id=QWEN4_35B_PLE_EOS_TOKEN,
+        ple_image_token_id=QWEN4_35B_PLE_IMAGE_TOKEN,
+        ple_multipliers_len=3,
+        ple_offsets_len=16,
+        ple_vocabs_len=16,
+        ple_layer_multipliers=QWEN4_35B_PLE_MULTIPLIERS,
+        ple_rows=QWEN4_35B_PLE_ROWS
+    };
+    for h:0..<16 {
+        hp.ple_head_offsets[h]=QWEN4_35B_PLE_OFFSETS[h];
+        hp.ple_head_vocab_sizes[h]=QWEN4_35B_PLE_VOCABS[h];
+    }
+    for i:0..<QWEN4_35B_LAYERS {
+        rec:=(i%QWEN4_35B_FULL_ATTN_INTERVAL)!=3;
+        hp.is_recurrent[i]=rec;
+        hp.compress_ratios[i]=ifx rec then 0 else QWEN4_35B_COMPRESS_RATIO;
+    }
+    return hp;
+}
