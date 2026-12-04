@@ -1,0 +1,1059 @@
+// Authority Qwen Sparse Attention (QSA) MQA 4-token k-pool indexer, 64-dim
+// interleaved 3D M-RoPE (IMRoPE), top-K block + incomplete causal tail cell
+// selection, and O(n_valid) online-softmax sparse gather GQA specification for
+// Qwen4 (`general.architecture == "qwen4exp"`).
+//
+// Exact parity with upstream llama.cpp (`models/qwen4exp.cpp` `build_inp_kpool`,
+// `build_qsa_sel`, `build_attn_qsa` and `llama-memory-hybrid-idx.cpp`
+// `kpool_layout_update`, `set_input_kpool`):
+//   1. Raw indexer keys `k_raw = index_k_proj @ cur` ([128], MQA 1 KV head) are
+//      cached un-normalized and un-rotated.
+//   2. Complete consecutive `kpool = 4` blocks `b` (`cells [4b..4b+3]` in cache
+//      order, `indexer_kpool_by_order = true`) are pooled by raw arithmetic mean
+//      `0.25 * sum_{m=0..3} k_raw[4b+m]`, normalized with `LLM_NORM_RMS`
+//      (`indexer.k_norm.weight` [128], no mean subtraction, no bias), and rotated
+//      over the leading 64 channels via split-half interleaved 3D M-RoPE
+//      (`LLAMA_ROPE_TYPE_IMROPE`, sections `[11, 11, 10]`, `theta = 1e7`) at the
+//      3D `[t, h, w]` M-RoPE position of the block's FIRST member (`4b`).
+//   3. Per-token indexer queries `q_raw = index_q_proj @ cur` ([128, 4]) are
+//      RMS-normalized per head (`indexer.q_norm.weight` [128]) and IMRoPE-rotated
+//      at the query token's 3D `[t, h, w]` position.
+//   4. For query rank `pos_q` (`causal_len = pos_q + 1`), complete causal blocks
+//      are `0 ..< (pos_q + 1) / kpool` (`pool_end <= pos_q`) and the incomplete
+//      causal tail has `n_tail = (pos_q + 1) % kpool` (`0 .. kpool - 1`) cells
+//      `[n_causal_blocks * kpool .. pos_q]`. Each complete causal block is scored
+//      by `ggml_lightning_indexer`: unweighted sum across all 4 query heads of
+//      `max(dot(q_h, k_pool_b), 0) / sqrt(idx_dim)`.
+//   5. Top `min(n_causal_blocks, budget / kpool)` blocks (ties broken to earlier
+//      block index) expand to `kpool` cells each and union with the `n_tail`
+//      incomplete causal tail cells, yielding `n_valid <= budget + kpool - 1`
+//      (`<= 2051` even at `n_kv = 1,048,576`) strictly increasing KV slot indices.
+//      Whenever `seq_len <= budget` (`<= 2048`), `sel_idx` equals 100% of `{0..pos_q}`.
+#load "types.coax";
+#authority;
+
+Q4_QSA_IDX_HEADS :: 4;
+Q4_QSA_IDX_KV_HEADS :: 1;
+Q4_QSA_IDX_HEAD_DIM :: 128;
+Q4_QSA_KPOOL :: 4;
+Q4_QSA_BUDGET :: 2048;
+Q4_QSA_MAX_BLOCKS :: 512;
+Q4_QSA_ROTARY_DIM :: 64;
+Q4_QSA_MROPE_SECTIONS :: [3]int.[11, 11, 10];
+Q4_QSA_ROPE_THETA :: 10000000.0f32;
+Q4_QSA_RMS_EPS :: 0.000001f32;
+Q4_QSA_MAX_SEL_35B :: 2051;
+
+Q4_QSA_HEADS_MAX :: 64;
+Q4_QSA_KV_HEADS_MAX :: 64;
+Q4_QSA_HEAD_DIM_MAX :: 256;
+Q4_QSA_KPOOL_MAX :: 16;
+Q4_QSA_MAX_BLOCKS_CAP :: 2048;
+Q4_QSA_CONTEXT_MAX :: 1048576;
+Q4_QSA_BATCH_MAX :: 4096;
+Q4_QSA_SEL_MAX :: 4096;
+
+Q4QsaStatus :: enum u8 {
+    ok;
+    shape;
+    range;
+    capacity;
+    number;
+    arithmetic;
+}
+
+Q4QsaConfig :: struct {
+    indexer_n_heads:int;
+    indexer_kv_heads:int;
+    indexer_head_dim:int;
+    compress_ratio:int;
+    indexer_budget:int;
+    rotary_dim:int;
+    mrope_sections:[3]int;
+    rope_theta:f32;
+    rms_eps:f32;
+}
+
+Q4MropePos :: struct {
+    t:int;
+    h:int;
+    w:int;
+}
+
+Q4GqaShape :: struct {
+    n_head:int;
+    n_kv_head:int;
+    head_dim:int;
+    n_tokens:int;
+    n_kv:int;
+    kq_scale:f32;
+}
+
+Q4QsaResult :: struct {
+    status:Q4QsaStatus;
+    written:int;
+}
+
+#test "canonical Qwen4-35B-A3B QSA configuration, 1M-context n_sel_max <= 2051 bound, and config admission endpoints" {
+    cfg:=q4_qsa_config_35b_a3b();
+    #assert q4_qsa_valid_config(cfg);
+    #assert cfg.indexer_n_heads==QWEN4_35B_IDX_HEADS && cfg.indexer_kv_heads==1;
+    #assert cfg.indexer_head_dim==QWEN4_35B_IDX_KEY_DIM && cfg.compress_ratio==QWEN4_35B_COMPRESS_RATIO;
+    #assert cfg.indexer_budget==QWEN4_35B_IDX_TOP_K && cfg.indexer_budget/cfg.compress_ratio==Q4_QSA_MAX_BLOCKS;
+    #assert cfg.rotary_dim==QWEN4_35B_ROPE_DIM;
+    #assert cfg.mrope_sections[0]==11 && cfg.mrope_sections[1]==11 && cfg.mrope_sections[2]==10;
+    #assert cfg.rope_theta==10000000.0f32 && cfg.rms_eps==0.000001f32;
+
+    // Exact n_sel_max = kpool * min(n_pool, budget / kpool) + (kpool - 1) from qwen4exp.cpp:804.
+    #assert q4_qsa_max_selected(cfg,0)==3;
+    #assert q4_qsa_max_selected(cfg,1)==7;
+    #assert q4_qsa_max_selected(cfg,511)==2047;
+    #assert q4_qsa_max_selected(cfg,512)==Q4_QSA_MAX_SEL_35B;
+    #assert q4_qsa_max_selected(cfg,513)==Q4_QSA_MAX_SEL_35B;
+    // At full 1M context (n_kv = 1,048,576 => n_pool = 262,144), selected KV cells never exceed 2051!
+    #assert q4_qsa_max_selected(cfg,QWEN4_35B_CONTEXT/cfg.compress_ratio)==2051;
+    #assert q4_qsa_max_selected(cfg,Q4_QSA_CONTEXT_MAX)==2051;
+    #assert q4_qsa_max_selected(cfg,-1)==0;
+    #assert q4_qsa_max_selected(cfg,Q4_QSA_CONTEXT_MAX+1)==0;
+
+    // Minimum and maximum legal configuration boundaries (including zero on each individual M-RoPE section and FLT_MAX theta/eps).
+    flt_max:=f32_from_bits(0x7f7fffff);
+    min_cfg:=Q4QsaConfig.{
+        indexer_n_heads=1,
+        indexer_kv_heads=1,
+        indexer_head_dim=2,
+        compress_ratio=2,
+        indexer_budget=2,
+        rotary_dim=2,
+        mrope_sections=[3]int.[1,0,0],
+        rope_theta=flt_max,
+        rms_eps=flt_max
+    };
+    #assert q4_qsa_valid_config(min_cfg);
+    #assert q4_qsa_max_selected(min_cfg,10)==3;
+
+    sec0_zero:=min_cfg;
+    sec0_zero.indexer_head_dim=4;
+    sec0_zero.rotary_dim=4;
+    sec0_zero.mrope_sections=[3]int.[0,1,1];
+    #assert q4_qsa_valid_config(sec0_zero);
+
+    max_cfg:=Q4QsaConfig.{
+        indexer_n_heads=Q4_QSA_HEADS_MAX,
+        indexer_kv_heads=1,
+        indexer_head_dim=Q4_QSA_HEAD_DIM_MAX,
+        compress_ratio=Q4_QSA_KPOOL_MAX,
+        indexer_budget=Q4_QSA_KPOOL_MAX*Q4_QSA_MAX_BLOCKS_CAP,
+        rotary_dim=Q4_QSA_HEAD_DIM_MAX,
+        mrope_sections=[3]int.[43,43,42],
+        rope_theta=10000000.0f32,
+        rms_eps=1.0f32
+    };
+    #assert q4_qsa_valid_config(max_cfg);
+
+    // Exact 1-block-above-cap refusal: kpool=2, budget=2*2048=4096 ok; budget=2*2049=4098 refused!
+    cap_ok:=min_cfg;cap_ok.indexer_budget=2*Q4_QSA_MAX_BLOCKS_CAP;#assert q4_qsa_valid_config(cap_ok);
+    cap_over:=min_cfg;cap_over.indexer_budget=2*(Q4_QSA_MAX_BLOCKS_CAP+1);#assert !q4_qsa_valid_config(cap_over);
+
+    // Independent 1-unit refusal checks on every field of Q4QsaConfig.
+    c:=cfg;c.indexer_n_heads=0;#assert !q4_qsa_valid_config(c) && q4_qsa_max_selected(c,1)==0;
+    c=cfg;c.indexer_n_heads=Q4_QSA_HEADS_MAX+1;#assert !q4_qsa_valid_config(c);
+    c=cfg;c.indexer_kv_heads=0;#assert !q4_qsa_valid_config(c);
+    c=cfg;c.indexer_kv_heads=2;#assert !q4_qsa_valid_config(c);
+    c=min_cfg;c.rotary_dim=0;c.mrope_sections=[3]int.[0,0,0];#assert !q4_qsa_valid_config(c);
+    c=min_cfg;c.indexer_head_dim=1;#assert !q4_qsa_valid_config(c);
+    c=max_cfg;c.indexer_head_dim=Q4_QSA_HEAD_DIM_MAX+1;#assert !q4_qsa_valid_config(c);
+    c=cfg;c.compress_ratio=1;#assert !q4_qsa_valid_config(c);
+    c=cfg;c.compress_ratio=Q4_QSA_KPOOL_MAX+1;c.indexer_budget=34;#assert !q4_qsa_valid_config(c);
+    c=min_cfg;c.indexer_budget=0;#assert !q4_qsa_valid_config(c);
+    c=min_cfg;c.indexer_budget=-2;#assert !q4_qsa_valid_config(c);
+    c=cfg;c.indexer_budget=2050;#assert !q4_qsa_valid_config(c);
+    c=cfg;c.mrope_sections=[3]int.[-1,23,10];#assert !q4_qsa_valid_config(c);
+    c=cfg;c.mrope_sections=[3]int.[23,-1,10];#assert !q4_qsa_valid_config(c);
+    c=cfg;c.mrope_sections=[3]int.[22,11,-1];#assert !q4_qsa_valid_config(c);
+    c=cfg;c.mrope_sections=[3]int.[11,11,11];#assert !q4_qsa_valid_config(c);
+    c=cfg;c.rope_theta=1.0f32;#assert !q4_qsa_valid_config(c);
+    c=cfg;c.rope_theta=f32_from_bits(0x7f800000);#assert !q4_qsa_valid_config(c);
+    c=cfg;c.rope_theta=f32_from_bits(0x7fc00000);#assert !q4_qsa_valid_config(c);
+    c=cfg;c.rms_eps=0.0f32;#assert !q4_qsa_valid_config(c);
+    c=cfg;c.rms_eps=-0.001f32;#assert !q4_qsa_valid_config(c);
+    c=cfg;c.rms_eps=f32_from_bits(0x7f800000);#assert !q4_qsa_valid_config(c);
+}
+
+#test "micro-block 4-token raw key pooling, RMSNorm (not LayerNorm), and first-member 3D IMRoPE match llama.cpp" {
+    // 1. Constant non-zero-mean block with non-trivial rms_eps = 1.0 proves BOTH:
+    //    (a) LLM_NORM_RMS (RMSNorm) vs LayerNorm (mean subtraction would give 0), AND
+    //    (b) exact 1/kpool mean scaling BEFORE RMSNorm (since rms_eps = 1.0 breaks scale invariance:
+    //        mean=1 => 1 / sqrt(1 + 1) = 1/sqrt(2), whereas unaveraged sum=4 would give 4 / sqrt(16 + 1)!),
+    //    AND all-zero raw keys give finite 0 via sqrt(0 + eps) rather than NaN!
+    scfg:=Q4QsaConfig.{
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=6,
+        compress_ratio=4,
+        indexer_budget=8,
+        rotary_dim=4,
+        mrope_sections=[3]int.[1,1,0],
+        rope_theta=10000.0f32,
+        rms_eps=1.0f32
+    };
+    k_raw:=[24]f32.[
+        1, 2, 3, 4, 5, -5,
+        5, 6, 3, 4, 5, -5,
+        2, 0, 3, 4, 5, -5,
+        4, 8, 3, 4, 5, -5
+    ];
+    k_norm:=[6]f32.[2.0f32, 0.5f32, 1.0f32, 1.5f32, 1.0f32, 2.0f32];
+    out:=[7]f32.[-9,-9,-9,-9,-9,-9,-9];
+
+    r0:=q4_qsa_pool_block(scfg,k_raw[..],k_norm[..],q4_mrope_1d(0),out[..]);
+    #assert r0.status==Q4QsaStatus.ok && r0.written==6 && out[6]==-9.0f32;
+    rms_ref:=sqrt(100.0/6.0+1.0);
+    #assert abs(f64(out[0])-(3.0/rms_ref)*2.0)<0.000001;
+    #assert abs(f64(out[1])-(4.0/rms_ref)*0.5)<0.000001;
+    #assert abs(f64(out[2])-(3.0/rms_ref)*1.0)<0.000001;
+    #assert abs(f64(out[3])-(4.0/rms_ref)*1.5)<0.000001;
+    #assert abs(f64(out[4])-(5.0/rms_ref)*1.0)<0.000001;
+    #assert abs(f64(out[5])-(-5.0/rms_ref)*2.0)<0.000001;
+
+    zero_raw:[24]f32;
+    rz:=q4_qsa_pool_block(scfg,zero_raw[..],k_norm[..],q4_mrope_1d(3),out[..]);
+    #assert rz.status==Q4QsaStatus.ok;
+    for d:0..<6 {#assert out[d]==0.0f32;}
+
+    // 2. Non-trivial 3D first-member position (t=5, h=13, w=29) on canonical 128-dim Qwen4-35B-A3B config:
+    //    - Pair 0..31 split-half rotates (d, d+32); channels 64..127 stay unrotated.
+    //    - Sector cycle in [11, 11, 10]: pair%3==0 -> t (11 pairs: 0..30), pair%3==1 -> h (11 pairs: 1..31), pair%3==2 -> w (10 pairs: 2..29).
+    cfg:=q4_qsa_config_35b_a3b();
+    raw128:[512]f32;
+    kn128:[128]f32;
+    for m:0..<4 {
+        for d:0..<128 {
+            raw128[m*128+d]=f32((m+1)*(d+1))*0.01f32;
+        }
+    }
+    for d:0..<128 {kn128[d]=1.0f32+f32(d)*0.005f32;}
+    pos3d:=Q4MropePos.{t=5,h=13,w=29};
+    pooled:[128]f32;
+    rp:=q4_qsa_pool_block(cfg,raw128[..],kn128[..],pos3d,pooled[..]);
+    #assert rp.status==Q4QsaStatus.ok && rp.written==128;
+
+    mean128:[128]f64;
+    sq128:=0.0;
+    for d:0..<128 {
+        mean128[d]=0.25*(f64(raw128[d])+f64(raw128[128+d])+f64(raw128[256+d])+f64(raw128[384+d]));
+        sq128+=mean128[d]*mean128[d];
+    }
+    rms128:=sqrt(sq128/128.0+f64(cfg.rms_eps));
+    norm128:[128]f64;
+    for d:0..<128 {norm128[d]=(mean128[d]/rms128)*f64(kn128[d]);}
+    for p:0..<32 {
+        coord:=pos3d.t;
+        if p%3==1 {coord=pos3d.h;}
+        else if p%3==2 {coord=pos3d.w;}
+        ang:=f64(coord)*exp(-log(10000000.0)*f64(2*p)/64.0);
+        cs:=cos(ang);sn:=sin(ang);
+        want0:=norm128[p]*cs-norm128[p+32]*sn;
+        want1:=norm128[p]*sn+norm128[p+32]*cs;
+        #assert abs(f64(pooled[p])-want0)<0.000001;
+        #assert abs(f64(pooled[p+32])-want1)<0.000001;
+    }
+    for d:64..<128 {
+        #assert abs(f64(pooled[d])-norm128[d])<0.000001;
+    }
+
+    // 3. Asymmetric IMRoPE sections [5, 2, 1] (rotary_dim=16, half=8):
+    //    - Pairs 1 and 4 have rem=1 and p/3 in {0, 1} < s1=2 -> use pos.h!
+    //    - Pair 2 has rem=2 and p/3 = 0 < s2=1 -> uses pos.w!
+    //    - Pair 5 has rem=2 and p/3 = 1 == s2 -> falls back to pos.t!
+    //    - Pair 7 has rem=1 and p/3 = 2 == s1 -> falls back to pos.t (distinguishing p/3 from p/4)!
+    acfg:=Q4QsaConfig.{
+        indexer_n_heads=1,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        compress_ratio=2,
+        indexer_budget=4,
+        rotary_dim=16,
+        mrope_sections=[3]int.[5,2,1],
+        rope_theta=10000.0f32,
+        rms_eps=0.000001f32
+    };
+    araw:[32]f32;awn:[16]f32;aout:[16]f32;aout_t:[16]f32;
+    for i:0..<32 {araw[i]=f32((i%16)+1);}
+    for i:0..<16 {awn[i]=1.0f32;}
+    #assert q4_qsa_pool_block(acfg,araw[..],awn[..],Q4MropePos.{t=7,h=19,w=31},aout[..]).status==Q4QsaStatus.ok;
+    #assert q4_qsa_pool_block(acfg,araw[..],awn[..],q4_mrope_1d(7),aout_t[..]).status==Q4QsaStatus.ok;
+    for p:[5]int.[0,3,5,6,7] {
+        #assert aout[p]==aout_t[p] && aout[p+8]==aout_t[p+8];
+    }
+    for p:[3]int.[1,2,4] {
+        #assert abs(aout[p]-aout_t[p])>0.001f32;
+    }
+
+    // 4. Refusal & overflow guards preserve caller output buffer untouched.
+    guard:=[6]f32.[-7,-7,-7,-7,-7,-7];
+    bad_cfg:=scfg;bad_cfg.indexer_kv_heads=2;
+    #assert q4_qsa_pool_block(bad_cfg,k_raw[..],k_norm[..],q4_mrope_1d(0),guard[..]).status==Q4QsaStatus.shape;
+    #assert q4_qsa_pool_block(scfg,k_raw[..],k_norm[..],Q4MropePos.{t=-1,h=0,w=0},guard[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_pool_block(scfg,k_raw[..],k_norm[..],Q4MropePos.{t=0,h=-1,w=0},guard[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_pool_block(scfg,k_raw[..],k_norm[..],Q4MropePos.{t=0,h=0,w=-1},guard[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_pool_block(scfg,k_raw[..],k_norm[..],Q4MropePos.{t=Q4_QSA_CONTEXT_MAX,h=0,w=0},guard[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_pool_block(scfg,k_raw[..],k_norm[..],Q4MropePos.{t=0,h=Q4_QSA_CONTEXT_MAX,w=0},guard[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_pool_block(scfg,k_raw[..],k_norm[..],Q4MropePos.{t=0,h=0,w=Q4_QSA_CONTEXT_MAX},guard[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_pool_block(scfg,k_raw[..],k_norm[..],Q4MropePos.{t=Q4_QSA_CONTEXT_MAX-1,h=Q4_QSA_CONTEXT_MAX-1,w=Q4_QSA_CONTEXT_MAX-1},out[..]).status==Q4QsaStatus.ok;
+    #assert q4_qsa_pool_block(scfg,k_raw[0..<23],k_norm[..],q4_mrope_1d(0),guard[..]).status==Q4QsaStatus.capacity;
+    #assert q4_qsa_pool_block(scfg,k_raw[..],k_norm[0..<5],q4_mrope_1d(0),guard[..]).status==Q4QsaStatus.capacity;
+    #assert q4_qsa_pool_block(scfg,k_raw[..],k_norm[..],q4_mrope_1d(0),guard[0..<5]).status==Q4QsaStatus.capacity;
+
+    nan_f:=f32_from_bits(0x7fc00001);
+    neg_inf:=f32_from_bits(0xff800000);
+    flt_max:=f32_from_bits(0x7f7fffff);
+    bad_raw:=k_raw;bad_raw[11]=nan_f;
+    #assert q4_qsa_pool_block(scfg,bad_raw[..],k_norm[..],q4_mrope_1d(0),guard[..]).status==Q4QsaStatus.number;
+    bad_kn:=k_norm;bad_kn[3]=neg_inf;
+    #assert q4_qsa_pool_block(scfg,k_raw[..],bad_kn[..],q4_mrope_1d(0),guard[..]).status==Q4QsaStatus.number;
+
+    // Arithmetic overflow during RMSNorm (unrotated tail channel overflows FLT_MAX) and during IMRoPE rotation.
+    ov_kn:=[6]f32.[1,1,1,1,flt_max,1];
+    #assert q4_qsa_pool_block(scfg,k_raw[..],ov_kn[..],q4_mrope_1d(0),guard[..]).status==Q4QsaStatus.arithmetic;
+    rot_raw:[24]f32;
+    for m:0..<4 {rot_raw[m*6+0]=2.0f32;rot_raw[m*6+2]=-2.0f32;}
+    rot_kn:=[6]f32.[flt_max*0.65f32,1,flt_max*0.65f32,1,1,1];
+    #assert q4_qsa_pool_block(scfg,rot_raw[..],rot_kn[..],q4_mrope_1d(0),out[..]).status==Q4QsaStatus.ok;
+    #assert q4_qsa_pool_block(scfg,rot_raw[..],rot_kn[..],q4_mrope_1d(1),guard[..]).status==Q4QsaStatus.arithmetic;
+    for v:guard {#assert v==-7.0f32;}
+}
+
+#test "MQA rectified head-sum scoring, deterministic tie-breaking, causal mask, and canonical 2048/4096 selection" {
+    // 1. 3-head, dim=4, kpool=4, budget=4 (max_blocks=1) test isolating:
+    //    - distinct per-head strides h * dim (0, 4, 8),
+    //    - multiplicative dot * head_scale vs additive bias across unequal active-head counts,
+    //    - 1 / sqrt(dim) scaling at 0.6 * FLT_MAX (fits with / sqrt(4) = 0.5, overflows under * sqrt(4) = 2.0!),
+    //    - single-slot top-1 replacement when block 1 beats block 0!
+    cfg3:=Q4QsaConfig.{
+        indexer_n_heads=3,
+        indexer_kv_heads=1,
+        indexer_head_dim=4,
+        compress_ratio=4,
+        indexer_budget=4,
+        rotary_dim=4,
+        mrope_sections=[3]int.[2,0,0],
+        rope_theta=10000.0f32,
+        rms_eps=0.0000001f32
+    };
+    // q_raw: head 0 = [1,0,0,0] (-> [2,0,0,0]), head 1 = [0,1,0,0] (-> [0,2,0,0]), head 2 = [0,0,1,0] (-> [0,0,2,0]).
+    // So q_h . k_b = 2 * k_b[h], and score(b) = sum_{h=0..2} max(2*k_b[h], 0) * 0.5 = sum_{h=0..2} max(k_b[h], 0)!
+    q3:=[12]f32.[1,0,0,0, 0,1,0,0, 0,0,1,0];
+    qn3:=[4]f32.[1,1,1,1];
+    // Block 0: [0.1, 0.1, 0.1, 0] -> 3 positive heads, sum = 0.3
+    // Block 1: [0.0, 0.0, 0.5, 0] -> 1 positive head (head 2 only!), sum = 0.5 > 0.3!
+    pk3:=[8]f32.[0.1f32,0.1f32,0.1f32,0.0f32, 0.0f32,0.0f32,0.5f32,0.0f32];
+    sel1:[4]int;
+    r3:=q4_qsa_select_cells(cfg3,q3[..],qn3[..],q4_mrope_1d(0),pk3[..],8,7,sel1[..]);
+    #assert r3.status==Q4QsaStatus.ok && r3.written==4;
+    #assert sel1[0]==4 && sel1[1]==5 && sel1[2]==6 && sel1[3]==7;
+
+    // Exact 1 / sqrt(dim) boundary: head 0 has q_rot[0] = 2 * 0.6 * FLT_MAX / 2 = 0.6 * FLT_MAX (with q_raw=[1,1,1,1] => rms=1),
+    // k_pool = [1, 0, 0, 0] => dot = 0.8 * FLT_MAX; multiplied by 1/sqrt(4) = 0.5 gives 0.4 * FLT_MAX <= FLT_MAX (ok!).
+    flt_max:=f32_from_bits(0x7f7fffff);
+    q3_ones:=[12]f32.[1,1,1,1, 0,1,1,1, 0,1,1,1];
+    qn3_big:=[4]f32.[flt_max*0.8f32,1,1,1];
+    pk3_unit:=[4]f32.[1.0f32,0.0f32,0.0f32,0.0f32];
+    #assert q4_qsa_select_cells(cfg3,q3_ones[..],qn3_big[..],q4_mrope_1d(0),pk3_unit[..],4,3,sel1[..]).status==Q4QsaStatus.ok;
+
+    // Exact out_sel_idx capacity check with kpool=4, n_top_blocks=3 => n_valid=12 (distinct from 3+4=7!):
+    cfg12:=cfg3;cfg12.indexer_budget=12;
+    pk12:[16]f32;
+    sel12:[12]int;
+    #assert q4_qsa_select_cells(cfg12,q3[..],qn3[..],q4_mrope_1d(0),pk12[0..<12],12,11,sel12[0..<12]).status==Q4QsaStatus.ok;
+    #assert q4_qsa_select_cells(cfg12,q3[..],qn3[..],q4_mrope_1d(0),pk12[0..<12],12,11,sel12[0..<11]).status==Q4QsaStatus.capacity;
+
+    // 2. Small hand-verifiable config: 2 query heads, dim=2, kpool=2, budget=4 (max_blocks=2), rotary_dim=2, pos=0.
+    cfg:=Q4QsaConfig.{
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=2,
+        compress_ratio=2,
+        indexer_budget=4,
+        rotary_dim=2,
+        mrope_sections=[3]int.[1,0,0],
+        rope_theta=10000.0f32,
+        rms_eps=0.0000001f32
+    };
+    q_raw:=[4]f32.[1.0f32,0.0f32, 0.0f32,1.0f32];
+    q_norm:=[2]f32.[1.0f32,1.0f32];
+    q_out:=[5]f32.[-3,-3,-3,-3,-3];
+    rq:=q4_qsa_prepare_query(cfg,q_raw[..],q_norm[..],q4_mrope_1d(0),q_out[..]);
+    #assert rq.status==Q4QsaStatus.ok && rq.written==4 && q_out[4]==-3.0f32;
+    #assert abs(f64(q_out[0])-sqrt(2.0))<0.00001 && abs(f64(q_out[1]))<0.00001;
+    #assert abs(f64(q_out[2]))<0.00001 && abs(f64(q_out[3])-sqrt(2.0))<0.00001;
+
+    pk:=[10]f32.[
+        -5.0f32,  2.0f32,
+         1.5f32,  1.5f32,
+         2.0f32,  0.0f32,
+         2.5f32, -9.0f32,
+       100.0f32,100.0f32
+    ];
+    sel:=[8]int.[-1,-1,-1,-1,-1,-1,-1,-1];
+    rs:=q4_qsa_select_cells(cfg,q_raw[..],q_norm[..],q4_mrope_1d(0),pk[..],10,8,sel[..]);
+    #assert rs.status==Q4QsaStatus.ok && rs.written==5 && sel[5]==-1;
+    #assert sel[0]==2 && sel[1]==3 && sel[2]==6 && sel[3]==7 && sel[4]==8;
+
+    pk_tie:=pk;pk_tie[6]=-1.0f32;pk_tie[7]=-1.0f32;
+    rs_tie:=q4_qsa_select_cells(cfg,q_raw[..],q_norm[..],q4_mrope_1d(0),pk_tie[..],10,8,sel[..]);
+    #assert rs_tie.status==Q4QsaStatus.ok && rs_tie.written==5;
+    #assert sel[0]==0 && sel[1]==1 && sel[2]==2 && sel[3]==3 && sel[4]==8;
+
+    pk_tie3:=[10]f32.[2.0f32,0.0f32, 2.0f32,0.0f32, 2.0f32,0.0f32, 3.0f32,0.0f32, 50.0f32,50.0f32];
+    rs_tie3:=q4_qsa_select_cells(cfg,q_raw[..],q_norm[..],q4_mrope_1d(0),pk_tie3[..],10,8,sel[..]);
+    #assert rs_tie3.status==Q4QsaStatus.ok && rs_tie3.written==5;
+    #assert sel[0]==0 && sel[1]==1 && sel[2]==6 && sel[3]==7 && sel[4]==8;
+
+    // Zero-rectified score on block 1 (after positive block 0) must still occupy slot count-1 = 1 cleanly!
+    pk_z1:=[4]f32.[1.0f32,0.0f32, -2.0f32,-2.0f32];
+    rs_z1:=q4_qsa_select_cells(cfg,q_raw[..],q_norm[..],q4_mrope_1d(0),pk_z1[..],4,3,sel[..]);
+    #assert rs_z1.status==Q4QsaStatus.ok && rs_z1.written==4;
+    #assert sel[0]==0 && sel[1]==1 && sel[2]==2 && sel[3]==3;
+
+    // Canonical Qwen4-35B-A3B budget=2048, kpool=4 test at seq_len=2048 (100% dense {0..pos_q}) and seq_len=2060 (>2048 sparse):
+    cfg35:=q4_qsa_config_35b_a3b();
+    q35:[512]f32;qn35:[128]f32;
+    for i:0..<512 {q35[i]=f32((i%17)-8)*0.1f32;}
+    for i:0..<128 {qn35[i]=1.0f32;}
+    pk35:[65920]f32;
+    for b:0..<515 {
+        for d:0..<128 {pk35[b*128+d]=f32(((b*7+d)%19)-9)*0.05f32;}
+    }
+    sel35:[2052]int;
+    r2048:=q4_qsa_select_cells(cfg35,q35[..],qn35[..],q4_mrope_1d(2047),pk35[..],2048,2047,sel35[..]);
+    #assert r2048.status==Q4QsaStatus.ok && r2048.written==2048;
+    for i:0..<2048 {#assert sel35[i]==i;}
+
+    r2060:=q4_qsa_select_cells(cfg35,q35[..],qn35[..],q4_mrope_1d(2058),pk35[..],2060,2058,sel35[..]);
+    #assert r2060.status==Q4QsaStatus.ok && r2060.written==2051;
+    for i:0..<2051 {
+        #assert sel35[i]>=0 && sel35[i]<=2058;
+        if i>0 {#assert sel35[i]>sel35[i-1];}
+    }
+    #assert sel35[2048]==2056 && sel35[2049]==2057 && sel35[2050]==2058;
+
+    // Refusal & overflow checks on q4_qsa_prepare_query and q4_qsa_select_cells.
+    q_guard:=[4]f32.[-5,-5,-5,-5];
+    s_guard:=[6]int.[-9,-9,-9,-9,-9,-9];
+    bad_c:=cfg;bad_c.indexer_n_heads=0;
+    #assert q4_qsa_prepare_query(bad_c,q_raw[..],q_norm[..],q4_mrope_1d(0),q_guard[..]).status==Q4QsaStatus.shape;
+    #assert q4_qsa_prepare_query(cfg,q_raw[..],q_norm[..],Q4MropePos.{t=-1,h=0,w=0},q_guard[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_prepare_query(cfg,q_raw[0..<3],q_norm[..],q4_mrope_1d(0),q_guard[..]).status==Q4QsaStatus.capacity;
+    #assert q4_qsa_prepare_query(cfg,q_raw[..],q_norm[0..<1],q4_mrope_1d(0),q_guard[..]).status==Q4QsaStatus.capacity;
+    #assert q4_qsa_prepare_query(cfg,q_raw[..],q_norm[..],q4_mrope_1d(0),q_guard[0..<3]).status==Q4QsaStatus.capacity;
+    bad_q:=q_raw;bad_q[2]=f32_from_bits(0x7f800000);
+    #assert q4_qsa_prepare_query(cfg,bad_q[..],q_norm[..],q4_mrope_1d(0),q_guard[..]).status==Q4QsaStatus.number;
+    bad_qn:=q_norm;bad_qn[1]=f32_from_bits(0x7fc00000);
+    #assert q4_qsa_prepare_query(cfg,q_raw[..],bad_qn[..],q4_mrope_1d(0),q_guard[..]).status==Q4QsaStatus.number;
+    ov_qn:=[2]f32.[flt_max,1.0f32];
+    #assert q4_qsa_prepare_query(cfg,q_raw[..],ov_qn[..],q4_mrope_1d(0),q_guard[..]).status==Q4QsaStatus.arithmetic;
+    for v:q_guard {#assert v==-5.0f32;}
+
+    #assert q4_qsa_select_cells(bad_c,q_raw[..],q_norm[..],q4_mrope_1d(0),pk[..],10,8,s_guard[..]).status==Q4QsaStatus.shape;
+    #assert q4_qsa_select_cells(cfg,q_raw[..],q_norm[..],q4_mrope_1d(0),pk[..],0,0,s_guard[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_select_cells(cfg,q_raw[..],q_norm[..],q4_mrope_1d(0),pk[..],Q4_QSA_CONTEXT_MAX+1,0,s_guard[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_select_cells(cfg,q_raw[..],q_norm[..],q4_mrope_1d(0),pk[..],Q4_QSA_CONTEXT_MAX,0,sel[..]).status==Q4QsaStatus.ok && sel[0]==0;
+    #assert q4_qsa_select_cells(cfg,q_raw[..],q_norm[..],q4_mrope_1d(0),pk[..],10,-1,s_guard[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_select_cells(cfg,q_raw[..],q_norm[..],q4_mrope_1d(0),pk[..],10,10,s_guard[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_select_cells(cfg,q_raw[..],q_norm[..],q4_mrope_1d(0),pk[0..<7],10,8,s_guard[..]).status==Q4QsaStatus.capacity;
+    #assert q4_qsa_select_cells(cfg,q_raw[..],q_norm[..],q4_mrope_1d(0),pk[..],10,8,s_guard[0..<4]).status==Q4QsaStatus.capacity;
+    #assert q4_qsa_select_cells(cfg,bad_q[..],q_norm[..],q4_mrope_1d(0),pk[..],10,8,s_guard[..]).status==Q4QsaStatus.number;
+    bad_pk0:=pk;bad_pk0[0]=f32_from_bits(0x7fc00000);
+    #assert q4_qsa_select_cells(cfg,q_raw[..],q_norm[..],q4_mrope_1d(0),bad_pk0[..],10,8,s_guard[..]).status==Q4QsaStatus.number;
+    ok_pk:=pk;ok_pk[8]=f32_from_bits(0x7fc00000);
+    #assert q4_qsa_select_cells(cfg,q_raw[..],q_norm[..],q4_mrope_1d(0),ok_pk[..],10,8,sel[..]).status==Q4QsaStatus.ok;
+    huge_qn:=[2]f32.[1.0e20f32,1.0e20f32];
+    huge_pk:=[8]f32.[1.0e20f32,1.0e20f32,1.0f32,1.0f32,1.0f32,1.0f32,1.0f32,1.0f32];
+    #assert q4_qsa_select_cells(cfg,q_raw[..],huge_qn[..],q4_mrope_1d(0),huge_pk[..],8,7,s_guard[..]).status==Q4QsaStatus.arithmetic;
+    for v:s_guard {#assert v==-9;}
+}
+
+#test "online-softmax sparse gather GQA matches masked dense GQA on 16/2x256, 1M KV cache, and exact shape endpoints" {
+    // 1. Multi-token (T=2), GQA (n_head=4, n_kv_head=2, head_dim=4), n_kv=6 with NaNs in unselected KV slots [1, 4]!
+    sh:=Q4GqaShape.{n_head=4,n_kv_head=2,head_dim=4,n_tokens=2,n_kv=6,kq_scale=0.5f32};
+    q:[32]f32;
+    for i:0..<32 {q[i]=f32(((i*5+3)%13)-6)*0.25f32;}
+    k_cache:[48]f32;
+    v_cache:[48]f32;
+    for s:0..<6 {
+        for hk:0..<2 {
+            for d:0..<4 {
+                idx:=(s*2+hk)*4+d;
+                k_cache[idx]=f32(((s*7+hk*3+d)%17)-8)*0.4f32;
+                v_cache[idx]=f32(((s*11+hk*5+d)%19)-9)*0.3f32;
+            }
+        }
+    }
+    nan_f:=f32_from_bits(0x7fc00000);
+    pos_inf:=f32_from_bits(0x7f800000);
+    k_cache[(1*2+0)*4+0]=nan_f;
+    v_cache[(4*2+1)*4+2]=pos_inf;
+
+    sel_idx:=[8]int.[0,2,-99,-99, 0,2,3,5];
+    sel_counts:=[2]int.[2,4];
+    out:[33]f32;
+    for i:0..<33 {out[i]=-77.0f32;}
+
+    rg:=q4_qsa_sparse_gqa(sh,q[..],k_cache[..],v_cache[..],sel_idx[..],4,sel_counts[..],out[..]);
+    #assert rg.status==Q4QsaStatus.ok && rg.written==32 && out[32]==-77.0f32;
+
+    for t:0..<2 {
+        cnt:=sel_counts[t];
+        for h:0..<4 {
+            hk:=h/2;
+            logits:[4]f64;
+            mx:=-1.0e300;
+            for i:0..<cnt {
+                slot:=sel_idx[t*4+i];
+                dot:=0.0;
+                for d:0..<4 {
+                    dot+=f64(q[(t*4+h)*4+d])*f64(k_cache[(slot*2+hk)*4+d]);
+                }
+                logits[i]=dot*f64(sh.kq_scale);
+                if logits[i]>mx {mx=logits[i];}
+            }
+            den:=0.0;
+            for i:0..<cnt {den+=exp(logits[i]-mx);}
+            for d:0..<4 {
+                acc:=0.0;
+                for i:0..<cnt {
+                    slot:=sel_idx[t*4+i];
+                    acc+=(exp(logits[i]-mx)/den)*f64(v_cache[(slot*2+hk)*4+d]);
+                }
+                got:=f64(out[(t*4+h)*4+d]);
+                #assert abs(got-acc)<0.000001;
+            }
+        }
+    }
+
+    // 2. Canonical Qwen4-35B-A3B GQA head geometry: n_head=16, n_kv_head=2, head_dim=256, kq_scale=1/16.
+    sh35:=Q4GqaShape.{n_head=16,n_kv_head=2,head_dim=256,n_tokens=1,n_kv=5,kq_scale=0.0625f32};
+    q256:[4096]f32;k256:[2560]f32;v256:[2560]f32;o256:[4096]f32;
+    for i:0..<4096 {q256[i]=f32((i%11)-5)*0.05f32;}
+    for i:0..<2560 {k256[i]=f32((i%13)-6)*0.05f32;v256[i]=f32((i%9)-4)*0.1f32;}
+    s35:=[3]int.[0,2,4];c35:=[1]int.[3];
+    #assert q4_qsa_sparse_gqa(sh35,q256[..],k256[..],v256[..],s35[..],3,c35[..],o256[..]).status==Q4QsaStatus.ok;
+
+    // 3. Exact valid lower/upper shape endpoints:
+    //    - 1x1x1 minimal head shape
+    //    - 64x64x1 max head/kv_head shape
+    //    - T = Q4_QSA_BATCH_MAX (4096) max batch tokens
+    //    - sel_stride = Q4_QSA_SEL_MAX (4096) max selection stride
+    //    - n_kv = Q4_QSA_CONTEXT_MAX (1,048,576) live 1M-slot KV cache O(1) gather!
+    sh_min:=Q4GqaShape.{n_head=1,n_kv_head=1,head_dim=1,n_tokens=1,n_kv=1,kq_scale=1.0f32};
+    q1:=[1]f32.[2.0f32];kv1:=[1]f32.[3.5f32];o1:=[1]f32.[0.0f32];i0:=[1]int.[0];c1:=[1]int.[1];
+    #assert q4_qsa_sparse_gqa(sh_min,q1[..],kv1[..],kv1[..],i0[..],1,c1[..],o1[..]).status==Q4QsaStatus.ok && o1[0]==3.5f32;
+
+    sh_h64:=Q4GqaShape.{n_head=Q4_QSA_HEADS_MAX,n_kv_head=Q4_QSA_KV_HEADS_MAX,head_dim=1,n_tokens=1,n_kv=1,kq_scale=1.0f32};
+    q64:[64]f32;kv64:[64]f32;o64:[64]f32;
+    #assert q4_qsa_sparse_gqa(sh_h64,q64[..],kv64[..],kv64[..],i0[..],1,c1[..],o64[..]).status==Q4QsaStatus.ok;
+
+    sh_t4k:=Q4GqaShape.{n_head=1,n_kv_head=1,head_dim=1,n_tokens=Q4_QSA_BATCH_MAX,n_kv=1,kq_scale=1.0f32};
+    q4k:[4096]f32;o4k:[4096]f32;i4k:[4096]int;c4k:[4096]int;
+    for t:0..<Q4_QSA_BATCH_MAX {c4k[t]=1;}
+    #assert q4_qsa_sparse_gqa(sh_t4k,q4k[..],kv1[..],kv1[..],i4k[..],1,c4k[..],o4k[..]).status==Q4QsaStatus.ok;
+    #assert q4_qsa_sparse_gqa(sh_min,q1[..],kv1[..],kv1[..],i4k[..],Q4_QSA_SEL_MAX,c1[..],o1[..]).status==Q4QsaStatus.ok;
+
+    kv_1m:[1048576]f32;
+    kv_1m[0]=1.25f32;
+    kv_1m[Q4_QSA_CONTEXT_MAX-1]=4.75f32;
+    sh_1m:=Q4GqaShape.{n_head=1,n_kv_head=1,head_dim=1,n_tokens=1,n_kv=Q4_QSA_CONTEXT_MAX,kq_scale=1.0f32};
+    sel_1m:=[2]int.[0,Q4_QSA_CONTEXT_MAX-1];cnt_1m:=[1]int.[2];q_zero:=[1]f32.[0.0f32];
+    #assert q4_qsa_sparse_gqa(sh_1m,q_zero[..],kv_1m[..],kv_1m[..],sel_1m[..],2,cnt_1m[..],o1[..]).status==Q4QsaStatus.ok;
+    #assert abs(o1[0]-3.0f32)<0.000001f32;
+
+    // 4. Refusal checks on every Q4GqaShape, capacity, selection order, and NaN/Inf boundary.
+    og:[32]f32;for i:0..<32 {og[i]=-11.0f32;}
+    bs:=sh;bs.n_head=0;#assert q4_qsa_sparse_gqa(bs,q[..],k_cache[..],v_cache[..],sel_idx[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.shape;
+    bs=sh;bs.n_head=Q4_QSA_HEADS_MAX+1;bs.n_kv_head=1;#assert q4_qsa_sparse_gqa(bs,q[..],k_cache[..],v_cache[..],sel_idx[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.shape;
+    bs=sh;bs.n_head=Q4_QSA_KV_HEADS_MAX+1;bs.n_kv_head=Q4_QSA_KV_HEADS_MAX+1;#assert q4_qsa_sparse_gqa(bs,q[..],k_cache[..],v_cache[..],sel_idx[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.shape;
+    bs=sh;bs.n_kv_head=0;#assert q4_qsa_sparse_gqa(bs,q[..],k_cache[..],v_cache[..],sel_idx[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.shape;
+    bs=sh;bs.n_head=3;bs.n_kv_head=2;#assert q4_qsa_sparse_gqa(bs,q[..],k_cache[..],v_cache[..],sel_idx[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.shape;
+    bs=sh;bs.head_dim=0;#assert q4_qsa_sparse_gqa(bs,q[..],k_cache[..],v_cache[..],sel_idx[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.shape;
+    bs=sh;bs.head_dim=257;#assert q4_qsa_sparse_gqa(bs,q[..],k_cache[..],v_cache[..],sel_idx[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.shape;
+    bs=sh;bs.n_tokens=0;#assert q4_qsa_sparse_gqa(bs,q[..],k_cache[..],v_cache[..],sel_idx[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.range;
+    bs=sh;bs.n_tokens=Q4_QSA_BATCH_MAX+1;#assert q4_qsa_sparse_gqa(bs,q[..],k_cache[..],v_cache[..],sel_idx[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.range;
+    bs=sh;bs.n_kv=0;#assert q4_qsa_sparse_gqa(bs,q[..],k_cache[..],v_cache[..],sel_idx[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.range;
+    bs=sh;bs.n_kv=Q4_QSA_CONTEXT_MAX+1;#assert q4_qsa_sparse_gqa(bs,q[..],k_cache[..],v_cache[..],sel_idx[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.range;
+    bs=sh;bs.kq_scale=0.0f32;#assert q4_qsa_sparse_gqa(bs,q[..],k_cache[..],v_cache[..],sel_idx[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.number;
+    bs=sh;bs.kq_scale=nan_f;#assert q4_qsa_sparse_gqa(bs,q[..],k_cache[..],v_cache[..],sel_idx[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.number;
+
+    #assert q4_qsa_sparse_gqa(sh,q[..],k_cache[..],v_cache[..],sel_idx[..],0,sel_counts[..],og[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_sparse_gqa(sh,q[..],k_cache[..],v_cache[..],sel_idx[..],Q4_QSA_SEL_MAX+1,sel_counts[..],og[..]).status==Q4QsaStatus.range;
+    #assert q4_qsa_sparse_gqa(sh,q[0..<31],k_cache[..],v_cache[..],sel_idx[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.capacity;
+    #assert q4_qsa_sparse_gqa(sh,q[..],k_cache[0..<47],v_cache[..],sel_idx[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.capacity;
+    #assert q4_qsa_sparse_gqa(sh,q[..],k_cache[..],v_cache[0..<47],sel_idx[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.capacity;
+    #assert q4_qsa_sparse_gqa(sh,q[..],k_cache[..],v_cache[..],sel_idx[0..<7],4,sel_counts[..],og[..]).status==Q4QsaStatus.capacity;
+    #assert q4_qsa_sparse_gqa(sh,q[..],k_cache[..],v_cache[..],sel_idx[..],4,sel_counts[0..<1],og[..]).status==Q4QsaStatus.capacity;
+    #assert q4_qsa_sparse_gqa(sh,q[..],k_cache[..],v_cache[..],sel_idx[..],4,sel_counts[..],og[0..<31]).status==Q4QsaStatus.capacity;
+
+    bad_cnt:=[2]int.[0,4];
+    #assert q4_qsa_sparse_gqa(sh,q[..],k_cache[..],v_cache[..],sel_idx[..],4,bad_cnt[..],og[..]).status==Q4QsaStatus.range;
+    bad_cnt=[2]int.[5,4];
+    #assert q4_qsa_sparse_gqa(sh,q[..],k_cache[..],v_cache[..],sel_idx[..],4,bad_cnt[..],og[..]).status==Q4QsaStatus.range;
+    bad_sel:=sel_idx;bad_sel[0]=-1;
+    #assert q4_qsa_sparse_gqa(sh,q[..],k_cache[..],v_cache[..],bad_sel[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.range;
+    bad_sel=sel_idx;bad_sel[7]=6;
+    #assert q4_qsa_sparse_gqa(sh,q[..],k_cache[..],v_cache[..],bad_sel[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.range;
+    bad_sel=sel_idx;bad_sel[0]=2;bad_sel[1]=2; // duplicate at i=1!
+    #assert q4_qsa_sparse_gqa(sh,q[..],k_cache[..],v_cache[..],bad_sel[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.range;
+    bad_sel=sel_idx;bad_sel[0]=3;bad_sel[1]=2; // out-of-order at i=1!
+    #assert q4_qsa_sparse_gqa(sh,q[..],k_cache[..],v_cache[..],bad_sel[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.range;
+    bad_sel=sel_idx;bad_sel[1]=1;
+    #assert q4_qsa_sparse_gqa(sh,q[..],k_cache[..],v_cache[..],bad_sel[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.number;
+    bad_sel=sel_idx;bad_sel[6]=4;
+    #assert q4_qsa_sparse_gqa(sh,q[..],k_cache[..],v_cache[..],bad_sel[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.number;
+    bad_qg:=q;bad_qg[17]=nan_f;
+    #assert q4_qsa_sparse_gqa(sh,bad_qg[..],k_cache[..],v_cache[..],sel_idx[..],4,sel_counts[..],og[..]).status==Q4QsaStatus.number;
+    for v:og {#assert v==-11.0f32;}
+}
+
+#forall "QSA exactness theorem: seq_len <= budget selects 100% of {0..pos_q} matching dense GQA; seq_len > budget bounds n_valid and preserves causal tail" kpool_step:0..<2, max_blk:1..<4, seq_len:1..<22, pos_step:0..<22 {
+    if pos_step<seq_len {
+        kpool:=2+2*kpool_step;        // kpool in {2, 4}
+        budget:=kpool*max_blk;        // budget in {2, 4, 6, 8, 12}
+        pos_q:=pos_step;
+        cfg:=Q4QsaConfig.{
+            indexer_n_heads=4,
+            indexer_kv_heads=1,
+            indexer_head_dim=6,
+            compress_ratio=kpool,
+            indexer_budget=budget,
+            rotary_dim=6,
+            mrope_sections=[3]int.[2,1,0],
+            rope_theta=10000000.0f32,
+            rms_eps=0.000001f32
+        };
+
+        k_raw:[132]f32;
+        k_norm:=[6]f32.[1.0f32,1.2f32,0.8f32,1.1f32,0.9f32,1.0f32];
+        q_norm:=[6]f32.[1.0f32,0.9f32,1.1f32,1.0f32,1.2f32,0.8f32];
+        for t:0..<seq_len {
+            for d:0..<6 {
+                k_raw[t*6+d]=f32(((t*5+d*3+1)%13)-6)*0.2f32;
+            }
+        }
+        n_total_blocks:=seq_len/kpool;
+        pooled_cache:[132]f32;
+        for b:0..<n_total_blocks {
+            blk_slice:=k_raw[b*kpool*6..<(b+1)*kpool*6];
+            out_slice:=pooled_cache[b*6..<(b+1)*6];
+            pr:=q4_qsa_pool_block(cfg,blk_slice,k_norm[..],q4_mrope_1d(b*kpool),out_slice);
+            #assert pr.status==Q4QsaStatus.ok;
+        }
+
+        q_raw:[24]f32;
+        for i:0..<24 {q_raw[i]=f32(((pos_q*7+i*3+2)%15)-7)*0.25f32;}
+        sel:[24]int;
+        sr:=q4_qsa_select_cells(cfg,q_raw[..],q_norm[..],q4_mrope_1d(pos_q),pooled_cache[0..<n_total_blocks*6],seq_len,pos_q,sel[..]);
+        #assert sr.status==Q4QsaStatus.ok;
+        n_valid:=sr.written;
+
+        n_causal:=pos_q+1;
+        n_causal_blocks:=n_causal/kpool;
+        n_tail:=n_causal%kpool;
+        top_blocks:=ifx n_causal_blocks<max_blk then n_causal_blocks else max_blk;
+        want_valid:=top_blocks*kpool+n_tail;
+        #assert n_valid==want_valid;
+        #assert n_valid>=1 && n_valid<=q4_qsa_max_selected(cfg,n_total_blocks);
+        #assert n_valid<=budget+kpool-1;
+
+        for i:0..<n_valid {
+            #assert sel[i]>=0 && sel[i]<=pos_q;
+            if i>0 {#assert sel[i]>sel[i-1];}
+        }
+        for tc:0..<n_tail {
+            #assert sel[n_valid-n_tail+tc]==n_causal_blocks*kpool+tc;
+        }
+        if n_tail>0 {
+            #assert sel[n_valid-1]==pos_q;
+        }
+
+        if seq_len<=budget {
+            #assert n_valid==pos_q+1;
+            for i:0..<pos_q+1 {#assert sel[i]==i;}
+
+            gsh:=Q4GqaShape.{n_head=4,n_kv_head=2,head_dim=4,n_tokens=1,n_kv=seq_len,kq_scale=0.5f32};
+            gq:[16]f32;gk:[176]f32;gv:[176]f32;
+            for i:0..<16 {gq[i]=f32(((pos_q+i*3)%11)-5)*0.2f32;}
+            for i:0..<seq_len*8 {
+                gk[i]=f32(((i*7+1)%13)-6)*0.2f32;
+                gv[i]=f32(((i*5+2)%11)-5)*0.3f32;
+            }
+            sparse_out:[16]f32;dense_out:[16]f32;
+            cnt_arr:=[1]int.[n_valid];
+            #assert q4_qsa_sparse_gqa(gsh,gq[..],gk[0..<seq_len*8],gv[0..<seq_len*8],sel[0..<n_valid],n_valid,cnt_arr[..],sparse_out[..]).status==Q4QsaStatus.ok;
+
+            dense_idx:[22]int;
+            for i:0..<pos_q+1 {dense_idx[i]=i;}
+            dense_cnt:=[1]int.[pos_q+1];
+            #assert q4_qsa_sparse_gqa(gsh,gq[..],gk[0..<seq_len*8],gv[0..<seq_len*8],dense_idx[0..<pos_q+1],pos_q+1,dense_cnt[..],dense_out[..]).status==Q4QsaStatus.ok;
+            for i:0..<16 {
+                #assert f32_bits(sparse_out[i])==f32_bits(dense_out[i]);
+            }
+        }
+    }
+}
+
+q4_qsa_finite_f32 :: (x:f32)->bool #effects(all) {
+    return abs(x)<=f32_from_bits(0x7f7fffff);
+}
+
+q4_qsa_fits_f32 :: (x:f64)->bool #effects(all) {
+    max_f32:=f64(f32_from_bits(0x7f7fffff));
+    return abs(x)<=max_f32; // mutant: equivalent (at abs(x) == max_f32, f32(x) rounds to finite +/-FLT_MAX)
+}
+
+q4_qsa_valid_pos :: (pos:Q4MropePos)->bool #effects(all) {
+    return pos.t>=0 && pos.t<Q4_QSA_CONTEXT_MAX &&
+           pos.h>=0 && pos.h<Q4_QSA_CONTEXT_MAX &&
+           pos.w>=0 && pos.w<Q4_QSA_CONTEXT_MAX;
+}
+
+q4_mrope_1d :: (pos:int)->Q4MropePos #export_c #effects(all) {
+    return Q4MropePos.{t=pos,h=pos,w=pos};
+}
+
+q4_qsa_config_35b_a3b :: ()->Q4QsaConfig #export_c #effects(all) {
+    return Q4QsaConfig.{
+        indexer_n_heads=Q4_QSA_IDX_HEADS,
+        indexer_kv_heads=Q4_QSA_IDX_KV_HEADS,
+        indexer_head_dim=Q4_QSA_IDX_HEAD_DIM,
+        compress_ratio=Q4_QSA_KPOOL,
+        indexer_budget=Q4_QSA_BUDGET,
+        rotary_dim=Q4_QSA_ROTARY_DIM,
+        mrope_sections=Q4_QSA_MROPE_SECTIONS,
+        rope_theta=Q4_QSA_ROPE_THETA,
+        rms_eps=Q4_QSA_RMS_EPS
+    };
+}
+
+q4_qsa_valid_config :: (cfg:Q4QsaConfig)->bool #export_c #effects(all) {
+    if cfg.indexer_n_heads<1 || cfg.indexer_n_heads>Q4_QSA_HEADS_MAX {return false;}
+    if cfg.indexer_kv_heads!=1 {return false;}
+    if cfg.compress_ratio<2 || cfg.compress_ratio>Q4_QSA_KPOOL_MAX {return false;}
+    if cfg.indexer_budget<cfg.compress_ratio || cfg.indexer_budget%cfg.compress_ratio!=0 || cfg.indexer_budget/cfg.compress_ratio>Q4_QSA_MAX_BLOCKS_CAP {return false;}
+    if cfg.rotary_dim<2 || cfg.rotary_dim>cfg.indexer_head_dim || cfg.indexer_head_dim>Q4_QSA_HEAD_DIM_MAX {return false;}
+    if cfg.mrope_sections[0]<0 || cfg.mrope_sections[1]<0 || cfg.mrope_sections[2]<0 {return false;}
+    if 2*(cfg.mrope_sections[0]+cfg.mrope_sections[1]+cfg.mrope_sections[2])!=cfg.rotary_dim {return false;}
+    if !q4_qsa_finite_f32(cfg.rope_theta) || cfg.rope_theta<=1.0f32 {return false;}
+    if !q4_qsa_finite_f32(cfg.rms_eps) || cfg.rms_eps<=0.0f32 {return false;}
+    return true;
+}
+
+q4_qsa_max_selected :: (cfg:Q4QsaConfig,n_pool:int)->int #export_c #effects(all) {
+    if !q4_qsa_valid_config(cfg) || n_pool<0 || n_pool>Q4_QSA_CONTEXT_MAX {return 0;}
+    max_blocks:=cfg.indexer_budget/cfg.compress_ratio;
+    top_blocks:=ifx n_pool<max_blocks then n_pool else max_blocks; // mutant: equivalent (at n_pool == max_blocks both branches evaluate to max_blocks)
+    return cfg.compress_ratio*top_blocks+(cfg.compress_ratio-1);
+}
+
+// Applies LLM_NORM_RMS (`(x / sqrt(mean(x^2) + eps)) * norm_weight`) followed by
+// split-half interleaved 3D M-RoPE (`LLAMA_ROPE_TYPE_IMROPE`) on `0..<cfg.rotary_dim`
+// while leaving `cfg.rotary_dim..<cfg.indexer_head_dim` unrotated.
+q4_qsa_norm_imrope :: (cfg:Q4QsaConfig,x:[] const f64,norm_weight:[] const f32,pos:Q4MropePos,out:[]f32,out_off:int)->bool #effects(all) {
+    dim:=cfg.indexer_head_dim;
+    sq_sum:=0.0;
+    for d:0..<dim {
+        sq_sum+=x[d]*x[d];
+    }
+    rms:=sqrt(sq_sum/f64(dim)+f64(cfg.rms_eps));
+    normed:[256]f64;
+    for d:0..<dim {
+        v:=(x[d]/rms)*f64(norm_weight[d]);
+        if !q4_qsa_fits_f32(v) {return false;}
+        normed[d]=f64(f32(v));
+    }
+
+    half:=cfg.rotary_dim/2;
+    log_theta:=log(f64(cfg.rope_theta));
+    rdim_f:=f64(cfg.rotary_dim);
+    staged:[256]f32;
+    for p:0..<half {
+        tri:=p/3;
+        rem:=p%3;
+        coord:=pos.t;
+        if rem==1 && tri<cfg.mrope_sections[1] {
+            coord=pos.h;
+        } else if rem==2 && tri<cfg.mrope_sections[2] {
+            coord=pos.w;
+        }
+        angle:=f64(coord)*exp(-log_theta*f64(2*p)/rdim_f);
+        cs:=cos(angle);
+        sn:=sin(angle);
+        x0:=normed[p];
+        x1:=normed[p+half];
+        y0:=x0*cs-x1*sn;
+        y1:=x0*sn+x1*cs;
+        if !q4_qsa_fits_f32(y0) || !q4_qsa_fits_f32(y1) {return false;}
+        staged[p]=f32(y0);
+        staged[p+half]=f32(y1);
+    }
+    for d:cfg.rotary_dim..<dim {
+        staged[d]=f32(normed[d]);
+    }
+    for d:0..<dim {
+        out[out_off+d]=staged[d];
+    }
+    return true;
+}
+
+q4_qsa_pool_block :: (cfg:Q4QsaConfig,k_raw_block:[] const f32,k_norm_weight:[] const f32,first_member_pos:Q4MropePos,out_pooled_k:[]f32)->Q4QsaResult #export_c #effects(all) {
+    if !q4_qsa_valid_config(cfg) {return Q4QsaResult.{status=Q4QsaStatus.shape};}
+    if !q4_qsa_valid_pos(first_member_pos) {return Q4QsaResult.{status=Q4QsaStatus.range};}
+    dim:=cfg.indexer_head_dim;
+    kpool:=cfg.compress_ratio;
+    if k_raw_block.count!=kpool*dim || k_norm_weight.count!=dim || out_pooled_k.count<dim {
+        return Q4QsaResult.{status=Q4QsaStatus.capacity};
+    }
+    for v:k_raw_block {if !q4_qsa_finite_f32(v) {return Q4QsaResult.{status=Q4QsaStatus.number};}}
+    for v:k_norm_weight {if !q4_qsa_finite_f32(v) {return Q4QsaResult.{status=Q4QsaStatus.number};}}
+
+    inv_kpool:=1.0/f64(kpool);
+    k_mean:[256]f64;
+    for d:0..<dim {
+        acc:=0.0;
+        for m:0..<kpool {
+            acc+=f64(k_raw_block[m*dim+d]);
+        }
+        k_mean[d]=acc*inv_kpool;
+    }
+    if !q4_qsa_norm_imrope(cfg,k_mean[0..<dim],k_norm_weight,first_member_pos,out_pooled_k,0) {
+        return Q4QsaResult.{status=Q4QsaStatus.arithmetic};
+    }
+    return Q4QsaResult.{status=Q4QsaStatus.ok,written=dim};
+}
+
+q4_qsa_prepare_query :: (cfg:Q4QsaConfig,q_raw:[] const f32,q_norm_weight:[] const f32,query_pos:Q4MropePos,out_q:[]f32)->Q4QsaResult #export_c #effects(all) {
+    if !q4_qsa_valid_config(cfg) {return Q4QsaResult.{status=Q4QsaStatus.shape};}
+    if !q4_qsa_valid_pos(query_pos) {return Q4QsaResult.{status=Q4QsaStatus.range};}
+    dim:=cfg.indexer_head_dim;
+    n_heads:=cfg.indexer_n_heads;
+    total:=n_heads*dim;
+    if q_raw.count!=total || q_norm_weight.count!=dim || out_q.count<total {
+        return Q4QsaResult.{status=Q4QsaStatus.capacity};
+    }
+    for v:q_raw {if !q4_qsa_finite_f32(v) {return Q4QsaResult.{status=Q4QsaStatus.number};}}
+    for v:q_norm_weight {if !q4_qsa_finite_f32(v) {return Q4QsaResult.{status=Q4QsaStatus.number};}}
+
+    staged_q:[16384]f32;
+    head_buf:[256]f64;
+    for h:0..<n_heads {
+        for d:0..<dim {
+            head_buf[d]=f64(q_raw[h*dim+d]);
+        }
+        if !q4_qsa_norm_imrope(cfg,head_buf[0..<dim],q_norm_weight,query_pos,staged_q[..],h*dim) {
+            return Q4QsaResult.{status=Q4QsaStatus.arithmetic};
+        }
+    }
+    for i:0..<total {
+        out_q[i]=staged_q[i];
+    }
+    return Q4QsaResult.{status=Q4QsaStatus.ok,written=total};
+}
+
+q4_qsa_select_cells :: (cfg:Q4QsaConfig,q_raw:[] const f32,q_norm_weight:[] const f32,query_pos:Q4MropePos,pooled_k_cache:[] const f32,seq_len:int,pos_q:int,out_sel_idx:[]int)->Q4QsaResult #export_c #effects(all) {
+    if !q4_qsa_valid_config(cfg) {return Q4QsaResult.{status=Q4QsaStatus.shape};}
+    if seq_len<1 || seq_len>Q4_QSA_CONTEXT_MAX || pos_q<0 || pos_q>=seq_len {
+        return Q4QsaResult.{status=Q4QsaStatus.range};
+    }
+    dim:=cfg.indexer_head_dim;
+    kpool:=cfg.compress_ratio;
+    n_causal:=pos_q+1;
+    n_causal_blocks:=n_causal/kpool;
+    n_tail:=n_causal%kpool;
+    max_blocks:=cfg.indexer_budget/kpool;
+    n_top_blocks:=ifx n_causal_blocks<max_blocks then n_causal_blocks else max_blocks; // mutant: equivalent (at n_causal_blocks == max_blocks both branches equal max_blocks)
+    n_valid:=n_top_blocks*kpool+n_tail;
+
+    if pooled_k_cache.count<n_causal_blocks*dim || out_sel_idx.count<n_valid {
+        return Q4QsaResult.{status=Q4QsaStatus.capacity};
+    }
+    for i:0..<n_causal_blocks*dim {
+        if !q4_qsa_finite_f32(pooled_k_cache[i]) {
+            return Q4QsaResult.{status=Q4QsaStatus.number};
+        }
+    }
+
+    q_rot:[16384]f32;
+    qr:=q4_qsa_prepare_query(cfg,q_raw,q_norm_weight,query_pos,q_rot[..]);
+    if qr.status!=Q4QsaStatus.ok {
+        return qr;
+    }
+
+    // Score each complete causal block in O(1) memory without allocating O(n_pool),
+    // maintaining best_blk[0..<count] ordered best-first (ties broken to smaller block index).
+    head_scale:=1.0/sqrt(f64(dim));
+    best_blk:[2048]int;
+    best_score:[2048]f32;
+    count:=0;
+    for b:0..<n_causal_blocks {
+        score_acc:=0.0;
+        k_off:=b*dim;
+        for h:0..<cfg.indexer_n_heads {
+            q_off:=h*dim;
+            dot:=0.0;
+            for d:0..<dim {
+                dot+=f64(q_rot[q_off+d])*f64(pooled_k_cache[k_off+d]);
+            }
+            if dot>0.0 { // mutant: equivalent (at dot == 0.0 adding 0.0 * head_scale == 0.0 is a no-op)
+                score_acc+=dot*head_scale;
+            }
+        }
+        if !q4_qsa_fits_f32(score_acc) {
+            return Q4QsaResult.{status=Q4QsaStatus.arithmetic};
+        }
+        sc:=f32(score_acc);
+
+        if count==n_top_blocks && sc<=best_score[count-1] {
+            continue;
+        }
+        if count<n_top_blocks {
+            count+=1;
+        }
+        ins:=count-1;
+        while ins>0 && sc>best_score[ins-1] {
+            best_score[ins]=best_score[ins-1];
+            best_blk[ins]=best_blk[ins-1];
+            ins-=1;
+        }
+        best_score[ins]=sc;
+        best_blk[ins]=b;
+    }
+
+    // Sort the chosen distinct block indices in ascending order so expanding each
+    // block to [kpool*b ..< kpool*(b+1)] followed by the incomplete causal tail
+    // produces strictly increasing, deduplicated KV cell indices directly.
+    for i:1..<count {
+        key:=best_blk[i];
+        j:=i;
+        while j>0 && best_blk[j-1]>key { // mutant: equivalent (chosen block indices in best_blk[0..<count] are strictly distinct)
+            best_blk[j]=best_blk[j-1];
+            j-=1;
+        }
+        best_blk[j]=key;
+    }
+
+    w:=0;
+    for i:0..<count {
+        base_cell:=best_blk[i]*kpool;
+        for m:0..<kpool {
+            out_sel_idx[w]=base_cell+m;
+            w+=1;
+        }
+    }
+    tail_base:=n_causal_blocks*kpool;
+    for m:0..<n_tail {
+        out_sel_idx[w]=tail_base+m;
+        w+=1;
+    }
+    return Q4QsaResult.{status=Q4QsaStatus.ok,written=w};
+}
+
+q4_qsa_sparse_gqa :: (shape:Q4GqaShape,q:[] const f32,k_cache:[] const f32,v_cache:[] const f32,sel_idx:[] const int,sel_stride:int,sel_counts:[] const int,out:[]f32)->Q4QsaResult #export_c #effects(all) {
+    if shape.n_head<1 || shape.n_head>Q4_QSA_HEADS_MAX ||
+       shape.n_kv_head<1 || shape.n_head%shape.n_kv_head!=0 ||
+       shape.head_dim<1 || shape.head_dim>Q4_QSA_HEAD_DIM_MAX {
+        return Q4QsaResult.{status=Q4QsaStatus.shape};
+    }
+    if shape.n_tokens<1 || shape.n_tokens>Q4_QSA_BATCH_MAX ||
+       shape.n_kv<1 || shape.n_kv>Q4_QSA_CONTEXT_MAX ||
+       sel_stride<1 || sel_stride>Q4_QSA_SEL_MAX {
+        return Q4QsaResult.{status=Q4QsaStatus.range};
+    }
+    if !q4_qsa_finite_f32(shape.kq_scale) || shape.kq_scale<=0.0f32 {
+        return Q4QsaResult.{status=Q4QsaStatus.number};
+    }
+
+    d_head:=shape.head_dim;
+    q_elems:=d_head*shape.n_head*shape.n_tokens;
+    kv_elems:=d_head*shape.n_kv_head*shape.n_kv;
+    if q.count!=q_elems || k_cache.count!=kv_elems || v_cache.count!=kv_elems ||
+       sel_counts.count!=shape.n_tokens || sel_idx.count<shape.n_tokens*sel_stride ||
+       out.count<q_elems {
+        return Q4QsaResult.{status=Q4QsaStatus.capacity};
+    }
+
+    for v:q {
+        if !q4_qsa_finite_f32(v) {return Q4QsaResult.{status=Q4QsaStatus.number};}
+    }
+    for t:0..<shape.n_tokens {
+        cnt:=sel_counts[t];
+        if cnt<1 || cnt>sel_stride {
+            return Q4QsaResult.{status=Q4QsaStatus.range};
+        }
+        row_off:=t*sel_stride;
+        for i:0..<cnt {
+            slot:=sel_idx[row_off+i];
+            if slot<0 || slot>=shape.n_kv || (i>0 && slot<=sel_idx[row_off+i-1]) {
+                return Q4QsaResult.{status=Q4QsaStatus.range};
+            }
+            kv_base:=slot*shape.n_kv_head*d_head;
+            for j:0..<shape.n_kv_head*d_head {
+                if !q4_qsa_finite_f32(k_cache[kv_base+j]) || !q4_qsa_finite_f32(v_cache[kv_base+j]) {
+                    return Q4QsaResult.{status=Q4QsaStatus.number};
+                }
+            }
+        }
+    }
+
+    // Streaming 1-pass online-softmax gather GQA in O(n_valid) time and O(head_dim) stack
+    // (zero O(n_kv) or O(n_valid) score allocation).
+    gqa_group:=shape.n_head/shape.n_kv_head;
+    scale:=f64(shape.kq_scale);
+    acc:[256]f64;
+    for t:0..<shape.n_tokens {
+        cnt:=sel_counts[t];
+        row_off:=t*sel_stride;
+        for h:0..<shape.n_head {
+            hk:=h/gqa_group;
+            q_off:=(t*shape.n_head+h)*d_head;
+
+            slot0:=sel_idx[row_off];
+            kv0:=(slot0*shape.n_kv_head+hk)*d_head;
+            dot0:=0.0;
+            for d:0..<d_head {
+                dot0+=f64(q[q_off+d])*f64(k_cache[kv0+d]);
+                acc[d]=f64(v_cache[kv0+d]);
+            }
+            m:=dot0*scale;
+            denom:=1.0;
+
+            for i:1..<cnt {
+                slot:=sel_idx[row_off+i];
+                kv_off:=(slot*shape.n_kv_head+hk)*d_head;
+                dot:=0.0;
+                for d:0..<d_head {
+                    dot+=f64(q[q_off+d])*f64(k_cache[kv_off+d]);
+                }
+                logit:=dot*scale;
+                if logit>m { // mutant: equivalent (at logit == m both branches scale by exp(0) == 1.0 and add v_cache)
+                    alpha:=exp(m-logit);
+                    m=logit;
+                    denom=denom*alpha+1.0;
+                    for d:0..<d_head {
+                        acc[d]=acc[d]*alpha+f64(v_cache[kv_off+d]);
+                    }
+                } else {
+                    beta:=exp(logit-m);
+                    denom+=beta;
+                    for d:0..<d_head {
+                        acc[d]+=beta*f64(v_cache[kv_off+d]);
+                    }
+                }
+            }
+
+            inv_denom:=1.0/denom;
+            for d:0..<d_head {
+                out[q_off+d]=f32(acc[d]*inv_denom);
+            }
+        }
+    }
+    return Q4QsaResult.{status=Q4QsaStatus.ok,written=q_elems};
+}
