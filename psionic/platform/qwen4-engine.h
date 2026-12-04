@@ -109,6 +109,9 @@ void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens);
 int  qwen4_prefix_restore(Qwen4Session *s, const int32_t *tokens, int n_tokens);
 
 /* Standard 1D text prefill & single-token decode (M-RoPE pos = (pos, pos, pos)). */
+typedef void (*Qwen4PrefillProgressFn)(void *ctx, int done_tokens, int total_tokens, double elapsed_ms);
+void qwen4_set_prefill_progress_cb(Qwen4Session *s, Qwen4PrefillProgressFn cb, void *ctx);
+
 int  qwen4_prefill(Qwen4Session *s, const int32_t *tokens, int n_tokens, int compute_last_logits);
 int  qwen4_step(Qwen4Session *s, int32_t token_id, int compute_logits);
 

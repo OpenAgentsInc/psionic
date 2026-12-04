@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -330,6 +331,49 @@ static int send_sse_event(int fd, const char *event_name, const char *json_data)
     int rc = write_all(fd, b.data, b.len);
     buf_free(&b);
     return rc;
+}
+
+static int send_sse_oa_status(int fd, const char *phase, const char *detail,
+                              int prompt_tokens, int cached_tokens,
+                              int prefill_done, int prefill_total, double prefill_tps) {
+    Buf b = {0};
+    buf_adds(&b, ": oa-status {\"phase\":");
+    buf_add_json_str(&b, phase ? phase : "", phase ? strlen(phase) : 0);
+    buf_adds(&b, ",\"detail\":");
+    buf_add_json_str(&b, detail ? detail : "", detail ? strlen(detail) : 0);
+    buf_addf(&b, ",\"prompt_tokens\":%d,\"cached_tokens\":%d,\"prefill_done\":%d,\"prefill_total\":%d,\"prefill_tps\":%.1f}\n\n",
+             prompt_tokens, cached_tokens, prefill_done, prefill_total, prefill_tps);
+    int rc = write_all(fd, b.data, b.len);
+    buf_free(&b);
+    return rc;
+}
+
+typedef struct {
+    int fd;
+    int prompt_tokens;
+    int cached_tokens;
+} SsePrefillCtx;
+
+static void on_sse_prefill_progress(void *vctx, int done_tokens, int total_tokens, double elapsed_ms) {
+    SsePrefillCtx *ctx = (SsePrefillCtx *)vctx;
+    if (!ctx) return;
+    double tps = (elapsed_ms > 0.5 && done_tokens > 0) ? ((double)done_tokens * 1000.0 / elapsed_ms) : 0.0;
+    char detail[192];
+    if (ctx->cached_tokens > 0) {
+        if (tps > 0.5) {
+            snprintf(detail, sizeof(detail), "%d / %d new tokens (%d cached) · %.0f tok/s",
+                     done_tokens, total_tokens, ctx->cached_tokens, tps);
+        } else {
+            snprintf(detail, sizeof(detail), "%d / %d new tokens (%d cached)",
+                     done_tokens, total_tokens, ctx->cached_tokens);
+        }
+    } else if (tps > 0.5) {
+        snprintf(detail, sizeof(detail), "%d / %d tokens · %.0f tok/s", done_tokens, total_tokens, tps);
+    } else {
+        snprintf(detail, sizeof(detail), "%d / %d tokens · Metal 4", done_tokens, total_tokens);
+    }
+    send_sse_oa_status(ctx->fd, "Prefilling prompt…", detail,
+                       ctx->prompt_tokens, ctx->cached_tokens, done_tokens, total_tokens, tps);
 }
 typedef struct {
     Qwen4Session *sess;
@@ -966,22 +1010,62 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
         qwen4_session_reset(sv->sess);
     }
 
+    int to_prefill = (imgs.count > 0) ? pp.n_ids : (pp.n_ids - cached_toks);
+    if (to_prefill < 0) to_prefill = 0;
+
+    if (stream) {
+        send_sse_headers(fd);
+        char init_detail[192];
+        if (to_prefill == 0) {
+            snprintf(init_detail, sizeof(init_detail), "%d prompt tokens cached · Metal 4", cached_toks);
+            send_sse_oa_status(fd, "Generating first token…", init_detail,
+                               pp.n_ids, cached_toks, 0, 0, 0.0);
+        } else if (cached_toks > 0) {
+            snprintf(init_detail, sizeof(init_detail), "0 / %d new tokens (%d cached) · Metal 4",
+                     to_prefill, cached_toks);
+            send_sse_oa_status(fd, "Prefilling prompt…", init_detail,
+                               pp.n_ids, cached_toks, 0, to_prefill, 0.0);
+        } else {
+            snprintf(init_detail, sizeof(init_detail), "0 / %d tokens · Metal 4", to_prefill);
+            send_sse_oa_status(fd, "Prefilling prompt…", init_detail,
+                               pp.n_ids, 0, 0, to_prefill, 0.0);
+        }
+    }
+
+    SsePrefillCtx pf_ctx = { fd, pp.n_ids, cached_toks };
+    if (stream && to_prefill > 0) {
+        qwen4_set_prefill_progress_cb(sv->sess, on_sse_prefill_progress, &pf_ctx);
+    }
+
     int pf_rc = 0;
     if (imgs.count > 0) {
         pf_rc = qwen4_prefill_multimodal(sv->sess, pp.ids, pp.ov_mask, pp.ov_embd, pp.mrope, pp.n_ids, 1);
     } else if (cached_toks < pp.n_ids) {
         pf_rc = qwen4_prefill(sv->sess, pp.ids + cached_toks, pp.n_ids - cached_toks, 1);
     }
+    if (stream && to_prefill > 0) {
+        qwen4_set_prefill_progress_cb(sv->sess, NULL, NULL);
+    }
     double t_pf_done = now_ms();
     double prefill_ms = t_pf_done - t_req0;
 
     if (pf_rc != 0) {
         const char *se = qwen4_session_error(sv->sess);
+        const char *msg = (se && se[0]) ? se : "prefill failed";
         pthread_mutex_unlock(&sv->mu);
         prepared_prompt_free(&pp);
         buf_free(&tools_buf);
         image_list_free(&imgs);
-        send_error_json(fd, 500, "Internal Server Error", (se && se[0]) ? se : "prefill failed");
+        if (stream) {
+            Buf eb = {0};
+            buf_adds(&eb, "{\"error\":{\"message\":");
+            buf_add_json_str(&eb, msg, strlen(msg));
+            buf_adds(&eb, ",\"type\":\"server_error\"}}");
+            send_sse_event(fd, "error", eb.data ? eb.data : "{}");
+            buf_free(&eb);
+        } else {
+            send_error_json(fd, 500, "Internal Server Error", msg);
+        }
         return;
     }
 
@@ -994,7 +1078,19 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
     const Qwen4Tokenizer *tok = qwen4_session_tokenizer(sv->sess);
 
     if (stream) {
-        send_sse_headers(fd);
+        if (to_prefill > 0) {
+            double pf_tps = (prefill_ms > 0.5) ? ((double)to_prefill * 1000.0 / prefill_ms) : 0.0;
+            char gen_detail[192];
+            if (draft_k > 0 && qwen4_session_mtp_ready(sv->sess)) {
+                snprintf(gen_detail, sizeof(gen_detail), "Prefilled %d tokens (%.0f tok/s) · MTP K=%d",
+                         to_prefill, pf_tps, draft_k);
+            } else {
+                snprintf(gen_detail, sizeof(gen_detail), "Prefilled %d tokens (%.0f tok/s)",
+                         to_prefill, pf_tps);
+            }
+            send_sse_oa_status(fd, "Generating first token…", gen_detail,
+                               pp.n_ids, cached_toks, to_prefill, to_prefill, pf_tps);
+        }
         if (!is_responses) {
             Buf r0 = {0};
             buf_adds(&r0, "{\"id\":");
@@ -1396,6 +1492,8 @@ int main(int argc, char **argv) {
     sv.default_draft_k = draft_k;
     sv.rng_state = 0x9e3779b97f4a7c15ULL ^ (uint64_t)time(NULL);
 
+    setenv("PSIONIC_QWEN4_STATUS", "1", 0);
+
     char err[512] = {0};
     if (qwen4_session_open(&opts, &sv.sess, err, sizeof(err)) != 0) {
         fprintf(stderr, "psionic-qwen4-serve: failed to open session: %s\n", err);
@@ -1439,6 +1537,8 @@ int main(int argc, char **argv) {
             if (errno == EINTR) continue;
             break;
         }
+        int nd = 1;
+        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
         handle_client(&sv, cfd);
         close(cfd);
     }

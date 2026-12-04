@@ -3135,6 +3135,10 @@ int qwen4_prefill_multimodal(Qwen4Session *s,
     return rc;
 }
 
+void qwen4_set_prefill_progress_cb(Qwen4Session *s, Qwen4PrefillProgressFn cb, void *ctx) {
+    (void)s; (void)cb; (void)ctx;
+}
+
 int qwen4_prefill(Qwen4Session *s, const int32_t *tokens, int n_tokens, int compute_last_logits) {
     return qwen4_prefill_multimodal(s, tokens, NULL, NULL, NULL, n_tokens, compute_last_logits);
 }

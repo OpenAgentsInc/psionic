@@ -504,9 +504,9 @@ static int run_mtp_parity_test(const char *model_path, const char *mtp_path, con
     printf("[MTP-BASE] prompt_toks=%d gen_toks=%d decode_ms=%.1f tok_per_sec=%.2f\n",
            n_p, base_cnt, tb1 - tb0, base_tps);
 
-    /* 2. MTP greedy runs for K = 1, 2, 3 */
+    /* 2. MTP greedy runs for K = 1, 2, 3, 4 */
     int all_ok = 1;
-    for (int K = 1; K <= 3; K++) {
+    for (int K = 1; K <= 4; K++) {
         qwen4_session_reset(s);
         if (qwen4_prefill(s, p_ids, n_p, 1) != 0) return 1;
         int m_cnt = 0;
