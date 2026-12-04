@@ -1,0 +1,114 @@
+// Coax qualification runner for Qwen4 multimodal vision runtime (`mmproj` `qwen3vl_merger`):
+//   1. Runs Coax #test + #forall checks on psionic/lib/qwen4/vision.coax
+//   2. Emits C ABI from vision.coax and compiles qwen4-gguf.c + qwen4-vision.c +
+//      qwen4_vision_test.c under strict C11 (-O2 -Wall -Wextra -Werror) AND
+//      ASan/UBSan, verifying exact C <-> Coax #authority ABI parity, image/data-URL
+//      decoders, Pillow 22-bit bicubic resizer, synthetic ViT + merger parity, and
+//      real mmproj-Qwen4-35B-A3B-BF16.gguf cosine parity (> 0.9999) + < 150 ms latency.
+#load "@coax/sys/native-check.coax";
+#load "../lib/qwen4/vision.coax";
+
+#test "Qwen4 vision tool qualification imports canonical mmproj, smart_resize, and 3D M-RoPE contracts" {
+    vhp:=q4_vision_hparams_35b_a3b();
+    #assert q4_vision_admit_mmproj(vhp,2048)==Q4VisionStatus.ok;
+    g:=q4_vision_smart_resize(Q4VisionResizeSpec.{
+        height=512,width=512,n_frames=1,patch_size=16,temporal_patch_size=2,spatial_merge_size=2,
+        min_pixels=QWEN4_VIS_IMAGE_MIN_PIXELS,max_pixels=QWEN4_VIS_IMAGE_MAX_PIXELS
+    });
+    #assert g.status==Q4VisionStatus.ok && g.n_patches==1024 && g.n_vis_tokens==256;
+    #assert q4_vision_imrope_axis(31,[4]int.[11,11,10,0])==1;
+}
+
+tool_main :: ()->int #export_c #effects(all) {
+    args:[1]Args;
+    if !args_load(args[..]) {return 2;}
+
+    transcript:[262144]u8;
+    test_cmd:=[3]string.["coax/bin/coax","test","psionic/lib/qwen4/vision.coax"];
+    tn:=nc_run(test_cmd[..],60,transcript[..]);
+    if tn<0 {return 1;}
+    print("%\n",cast(string)transcript[0..<tn]);
+
+    tbuf:[1024]u8;
+    dir:=fs_temp("qwen4-vision-qual-",tbuf[..]);
+    if dir.count==0 {return 1;}
+    cb:[1024]u8;hb:[1024]u8;ob:[1024]u8;eb1:[1024]u8;eb2:[1024]u8;
+    vis_c:=fs_join(dir,"qwen4-vision-coax.c",cb[..]);
+    vis_h:=fs_join(dir,"qwen4-vision-coax.h",hb[..]);
+    vis_o:=fs_join(dir,"qwen4-vision-coax.o",ob[..]);
+    exe_rel:=fs_join(dir,"qwen4_vision_test_rel",eb1[..]);
+    exe_san:=fs_join(dir,"qwen4_vision_test_san",eb2[..]);
+
+    emit_cmd:=[6]string.["coax/bin/coax","c","psionic/lib/qwen4/vision.coax","--release","--header",vis_h];
+    cn:=nc_run(emit_cmd[..],60,transcript[..]);
+    if cn<0 {_ = fs_remove(dir);return 1;}
+    if !fs_write(vis_c,cast(string)transcript[0..<cn]) {_ = fs_remove(dir);return 1;}
+
+    is_mac:=fs_exists("/System/Library/Frameworks/Accelerate.framework");
+    cc_bin:=ifx is_mac then "/usr/bin/clang" else "cc";
+
+    cc_vis:=[9]string.[cc_bin,"-std=c11","-O2","-Wno-unused-function","-Wno-unused-variable","-c",vis_c,"-o",vis_o];
+    if nc_run(cc_vis[..],60,transcript[..])<0 {_ = fs_remove(dir);return 1;}
+
+    if is_mac {
+        cc_rel:=[25]string.[
+            cc_bin,"-std=c11","-O2","-Wall","-Wextra","-Werror",
+            "-DQWEN4_LINK_COAX_VISION=1","-Ipsionic/platform","-I",dir,
+            "psionic/platform/qwen4-gguf.c","psionic/platform/qwen4-vision.c","psionic/tests/qwen4_vision_test.c",vis_o,
+            "-framework","Accelerate","-framework","ImageIO","-framework","CoreGraphics","-framework","CoreFoundation",
+            "-lm","-o",exe_rel
+        ];
+        if nc_run(cc_rel[..],60,transcript[..])<0 {_ = fs_remove(dir);return 1;}
+
+        cc_san:=[27]string.[
+            cc_bin,"-std=c11","-O1","-g","-fsanitize=address,undefined","-Wall","-Wextra","-Werror",
+            "-DQWEN4_LINK_COAX_VISION=1","-Ipsionic/platform","-I",dir,
+            "psionic/platform/qwen4-gguf.c","psionic/platform/qwen4-vision.c","psionic/tests/qwen4_vision_test.c",vis_o,
+            "-framework","Accelerate","-framework","ImageIO","-framework","CoreGraphics","-framework","CoreFoundation",
+            "-lm","-o",exe_san
+        ];
+        if nc_run(cc_san[..],60,transcript[..])<0 {_ = fs_remove(dir);return 1;}
+    } else {
+        cc_rel:=[18]string.[
+            cc_bin,"-std=c11","-O2","-Wall","-Wextra","-Werror",
+            "-DQWEN4_LINK_COAX_VISION=1","-Ipsionic/platform","-I",dir,
+            "psionic/platform/qwen4-gguf.c","psionic/platform/qwen4-vision.c","psionic/tests/qwen4_vision_test.c",vis_o,
+            "-lm","-lpthread","-o",exe_rel
+        ];
+        if nc_run(cc_rel[..],60,transcript[..])<0 {_ = fs_remove(dir);return 1;}
+
+        cc_san:=[20]string.[
+            cc_bin,"-std=c11","-O1","-g","-fsanitize=address,undefined","-Wall","-Wextra","-Werror",
+            "-DQWEN4_LINK_COAX_VISION=1","-Ipsionic/platform","-I",dir,
+            "psionic/platform/qwen4-gguf.c","psionic/platform/qwen4-vision.c","psionic/tests/qwen4_vision_test.c",vis_o,
+            "-lm","-lpthread","-o",exe_san
+        ];
+        if nc_run(cc_san[..],60,transcript[..])<0 {_ = fs_remove(dir);return 1;}
+    }
+
+    default_mmproj:="/Users/christopherdavid/.openagents/models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-BF16.gguf";
+    rel_argv:[16]string;
+    rel_argv[0]=exe_rel;
+    ac:=args_count(args[..]);
+    if ac>14 {ac=14;}
+    rel_argc:=1;
+    if ac>0 {
+        for i:0..<ac {rel_argv[1+i]=args_at(args[..],i);}
+        rel_argc=1+ac;
+    } else if fs_exists(default_mmproj) {
+        rel_argv[1]="--real-mmproj";
+        rel_argv[2]=default_mmproj;
+        rel_argc=3;
+    }
+    rn:=nc_run(rel_argv[0..<rel_argc],120,transcript[..]);
+    if rn<0 {_ = fs_remove(dir);return 1;}
+    print("%\n",cast(string)transcript[0..<rn]);
+
+    san_argv:=[1]string.[exe_san];
+    sn:=nc_run(san_argv[..],60,transcript[..]);
+    if sn<0 {_ = fs_remove(dir);return 1;}
+    print("%\n",cast(string)transcript[0..<sn]);
+
+    _ = fs_remove(dir);
+    return 0;
+}

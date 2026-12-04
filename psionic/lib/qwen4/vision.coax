@@ -1,0 +1,892 @@
+// Authority Qwen4 multimodal vision math, mmproj hyperparameter admission,
+// Qwen4VLProcessor smart_resize, 3D interleaved M-RoPE position planner, and
+// Layer-1 (blk.1) 20B PLE stand-in token stream preparation.
+//
+// Grounded in Qwen/Qwen4-35B-A3B (`config.json`, `preprocessor_config.json`,
+// `video_preprocessor_config.json`, `processing_qwen4.py`) and llama.cpp
+// (`tools/mtmd/models/qwen3vl.cpp`, `mtmd-image.cpp`, `mtmd-subcontext.cpp`,
+// `qwen4exp.cpp`):
+//   - `factor = patch_size * spatial_merge_size = 16 * 2 = 32` with Python
+//     round-half-to-even (`round()`), aspect ratio `<= 200`, `[min_pixels,
+//     max_pixels]` scaling, `grid_h = H_out / 16`, `grid_w = W_out / 16`, and
+//     merged LLM token count `n_vis_tokens = grid_t * (grid_h / 2) * (grid_w / 2)`.
+//   - 3D M-RoPE (`mrope_section = [11, 11, 10]`, `mrope_interleaved = true`):
+//     text tokens (including `<|vision_start|>` 248053 and `<|vision_end|>`
+//     248054) receive `(p, p, p)` and advance `p += 1`; visual pad runs inside
+//     `<|vision_start|> ... <|vision_end|>` receive `(p + t, p + h, p + w)` for
+//     `t in 0..<T_m, h in 0..<H_m, w in 0..<W_m` and advance `p += max(T_m, H_m, W_m)`.
+//   - Layer-1 (`blk.1`) 20B PLE n-gram hashing maps every visual embedding slot
+//     (`<|image_pad|>` 248056 or `<|video_pad|>` 248057) to `ple_image_token_id`
+//     (`248056`, falling back to `ple_eos_token_id` when unset).
+#load "types.coax";
+#authority;
+
+QWEN4_VISION_START_TOKEN :: 248053;
+QWEN4_VISION_END_TOKEN :: 248054;
+QWEN4_IMAGE_PAD_TOKEN :: 248056;
+QWEN4_VIDEO_PAD_TOKEN :: 248057;
+
+QWEN4_VIS_MAX_LAYERS :: 64;
+QWEN4_VIS_MAX_IMAGE_DIM :: 65536;
+QWEN4_VIS_MAX_MERGED_SIDE :: 2048;
+QWEN4_VIS_MAX_FRAMES :: 4096;
+QWEN4_VIS_MAX_ASPECT_RATIO :: 200;
+
+// Canonical Qwen4-35B-A3B mmproj (`mmproj-Qwen4-35B-A3B-BF16.gguf`) constants.
+QWEN4_VIS_35B_DEPTH :: 27;
+QWEN4_VIS_35B_EMBD :: 1152;
+QWEN4_VIS_35B_HEADS :: 16;
+QWEN4_VIS_35B_HEAD_DIM :: 72;
+QWEN4_VIS_35B_FFN :: 4304;
+QWEN4_VIS_35B_OUT_DIM :: 2048;
+QWEN4_VIS_35B_IMAGE_SIZE :: 768;
+QWEN4_VIS_35B_PATCH :: 16;
+QWEN4_VIS_35B_TEMPORAL_PATCH :: 2;
+QWEN4_VIS_35B_MERGE :: 2;
+QWEN4_VIS_35B_FACTOR :: 32;
+QWEN4_VIS_35B_POS_EMBD :: 2304; // 48 x 48 learned grid
+
+// Canonical Qwen4VLProcessor pixel budgets from preprocessor_config.json & video_preprocessor_config.json.
+QWEN4_VIS_IMAGE_MIN_PIXELS :: 65536;    // 64 * 32 * 32
+QWEN4_VIS_IMAGE_MAX_PIXELS :: 16777216; // 16384 * 32 * 32
+QWEN4_VIS_VIDEO_MIN_PIXELS :: 4096;     // 4 * 32 * 32
+QWEN4_VIS_VIDEO_MAX_PIXELS :: 25165824; // 24576 * 32 * 32
+
+Q4VisionStatus :: enum u8 {
+    ok;
+    bad_dims;
+    bad_factor;
+    bad_pixel_budget;
+    bad_aspect;
+    bad_token_stream;
+    grid_mismatch;
+    bad_ple;
+    bad_mmproj;
+}
+
+Q4VisionHparams :: struct {
+    has_vision_encoder:bool;
+    is_qwen3vl_merger:bool;
+    use_gelu:bool;
+    block_count:int;
+    embedding_length:int;
+    head_count:int;
+    feed_forward_length:int;
+    projection_dim:int;
+    image_size:int;
+    patch_size:int;
+    temporal_patch_size:int;
+    spatial_merge_size:int;
+    num_position_embeddings:int;
+}
+
+Q4VisionResizeSpec :: struct {
+    height:int;
+    width:int;
+    n_frames:int;            // 1 for still image; >= 2 for video clip
+    patch_size:int;          // 16
+    temporal_patch_size:int; // 2
+    spatial_merge_size:int;  // 2
+    min_pixels:int;          // >= (patch_size * spatial_merge_size)^2
+    max_pixels:int;          // >= min_pixels
+}
+
+Q4VisionGrid :: struct {
+    status:Q4VisionStatus;
+    resized_height:int;
+    resized_width:int;
+    padded_frames:int;
+    grid_t:int;
+    grid_h:int;
+    grid_w:int;
+    merged_h:int;
+    merged_w:int;
+    n_patches:int;
+    n_vis_tokens:int;
+}
+
+Q4VisionSpan :: struct {
+    merged_t:int;
+    merged_h:int;
+    merged_w:int;
+    is_video:bool;
+}
+
+Q4MropePlan :: struct {
+    status:Q4VisionStatus;
+    n_tokens:int;
+    n_visual_spans:int;
+    n_visual_tokens:int;
+    next_pos:int;
+    position_delta:int;
+}
+
+#test "admits canonical Qwen4-35B-A3B mmproj hyperparameters and refuses malformed vision schemas" {
+    vhp:=q4_vision_hparams_35b_a3b();
+    #assert vhp.has_vision_encoder && vhp.is_qwen3vl_merger && vhp.use_gelu;
+    #assert vhp.block_count==27 && vhp.embedding_length==1152 && vhp.head_count==16;
+    #assert vhp.feed_forward_length==4304 && vhp.projection_dim==2048 && vhp.image_size==768;
+    #assert vhp.patch_size==16 && vhp.temporal_patch_size==2 && vhp.spatial_merge_size==2;
+    #assert vhp.num_position_embeddings==2304;
+    #assert q4_vision_admit_mmproj(vhp,2048)==Q4VisionStatus.ok;
+
+    // Boundary acceptances: 1..64 layers, minimal 4-dim 1-head (head_dim=4), image_size=1, 2x2=4 pos_embed.
+    min_v:=vhp;
+    min_v.block_count=1;min_v.embedding_length=4;min_v.head_count=1;min_v.feed_forward_length=1;
+    min_v.projection_dim=1;min_v.patch_size=1;min_v.temporal_patch_size=1;min_v.image_size=1;min_v.num_position_embeddings=4;
+    #assert q4_vision_admit_mmproj(min_v,1)==Q4VisionStatus.ok;
+    max_l:=vhp;max_l.block_count=QWEN4_VIS_MAX_LAYERS;
+    #assert q4_vision_admit_mmproj(max_l,2048)==Q4VisionStatus.ok;
+
+    // Refusals across every vision hyperparameter invariant.
+    b:=vhp;b.has_vision_encoder=false;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.is_qwen3vl_merger=false;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.use_gelu=false;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.block_count=0;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.block_count=QWEN4_VIS_MAX_LAYERS+1;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.embedding_length=0;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.embedding_length=-4;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.head_count=0;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.head_count=17;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.embedding_length=36;b.head_count=6; // head_dim = 6, not divisible by 4 for 2D axial RoPE
+    #assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.feed_forward_length=0;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.projection_dim=0;#assert q4_vision_admit_mmproj(b,0)==Q4VisionStatus.bad_mmproj;
+    b=vhp;#assert q4_vision_admit_mmproj(b,4096)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.patch_size=0;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.patch_size=256;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.ok;
+    b=vhp;b.patch_size=257;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.temporal_patch_size=0;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.temporal_patch_size=16;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.ok;
+    b=vhp;b.temporal_patch_size=17;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.spatial_merge_size=1;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.spatial_merge_size=3;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.image_size=0;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.num_position_embeddings=0;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.num_position_embeddings=1;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.num_position_embeddings=3;#assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.num_position_embeddings=2300; // not a perfect square
+    #assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+    b=vhp;b.num_position_embeddings=65536; // 256 x 256 max grid
+    #assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.ok;
+    b=vhp;b.num_position_embeddings=66049; // 257 x 257 > 256 x 256
+    #assert q4_vision_admit_mmproj(b,2048)==Q4VisionStatus.bad_mmproj;
+}
+
+#test "smart_resize matches Python round-half-to-even, min/max pixel scaling, and video temporal padding" {
+    base:=Q4VisionResizeSpec.{
+        height=512,
+        width=512,
+        n_frames=1,
+        patch_size=16,
+        temporal_patch_size=2,
+        spatial_merge_size=2,
+        min_pixels=QWEN4_VIS_IMAGE_MIN_PIXELS,
+        max_pixels=QWEN4_VIS_IMAGE_MAX_PIXELS
+    };
+
+    // Exact 512x512 still image -> 512x512, grid 1x32x32 = 1024 patches, 1x16x16 = 256 LLM visual tokens.
+    g512:=q4_vision_smart_resize(base);
+    #assert g512.status==Q4VisionStatus.ok;
+    #assert g512.resized_height==512 && g512.resized_width==512 && g512.padded_frames==2;
+    #assert g512.grid_t==1 && g512.grid_h==32 && g512.grid_w==32;
+    #assert g512.merged_h==16 && g512.merged_w==16 && g512.n_patches==1024 && g512.n_vis_tokens==256;
+
+    // Round-half-to-even ties across q=1,2,3,4 (`48->64`, `80->64`, `112->128`, `144->128`):
+    tie_spec:=base;
+    tie_spec.min_pixels=1024;
+    tie_spec.height=48;tie_spec.width=80;
+    gt:=q4_vision_smart_resize(tie_spec);
+    #assert gt.status==Q4VisionStatus.ok && gt.resized_height==64 && gt.resized_width==64;
+    tie_spec.height=112;tie_spec.width=144;
+    gt2:=q4_vision_smart_resize(tie_spec);
+    #assert gt2.status==Q4VisionStatus.ok && gt2.resized_height==128 && gt2.resized_width==128;
+    // Non-ties: 47/32 -> 32; 49/32 -> 64; 81/32 -> 96.
+    tie_spec.height=47;tie_spec.width=81;
+    gn:=q4_vision_smart_resize(tie_spec);
+    #assert gn.status==Q4VisionStatus.ok && gn.resized_height==32 && gn.resized_width==96;
+    tie_spec.height=49;tie_spec.width=79;
+    gn2:=q4_vision_smart_resize(tie_spec);
+    #assert gn2.status==Q4VisionStatus.ok && gn2.resized_height==64 && gn2.resized_width==64;
+
+    // Small image upscaling when h_bar * w_bar < min_pixels, and exact cur_pixels == min_pixels non-upscale!
+    s_small:=base;s_small.height=64;s_small.width=64;
+    gs:=q4_vision_smart_resize(s_small);
+    #assert gs.status==Q4VisionStatus.ok && gs.resized_height==256 && gs.resized_width==256 && gs.n_vis_tokens==64;
+    // 70x64 rounds to 64x64 = 4096 == min_pixels -> stays 64x64 (if `<` mutated to `<=`, 70*beta would ceil to 96!).
+    s_min_exact:=base;s_min_exact.height=70;s_min_exact.width=64;s_min_exact.min_pixels=4096;
+    #assert q4_vision_smart_resize(s_min_exact).resized_height==64 && q4_vision_smart_resize(s_min_exact).resized_width==64;
+
+    // Large image downscaling when h_bar * w_bar > max_pixels, and exact cur_pixels == max_pixels non-downscale!
+    s_big:=base;s_big.height=1024;s_big.width=1024;s_big.max_pixels=262144;
+    gb:=q4_vision_smart_resize(s_big);
+    #assert gb.status==Q4VisionStatus.ok && gb.resized_height==512 && gb.resized_width==512 && gb.n_vis_tokens==256;
+    // 49x64 rounds to 64x64 = 4096 == max_pixels -> stays 64x64 (if `>` mutated to `>=`, 49/beta would floor to 32!).
+    s_max_exact:=base;s_max_exact.height=49;s_max_exact.width=64;s_max_exact.min_pixels=1024;s_max_exact.max_pixels=4096;
+    #assert q4_vision_smart_resize(s_max_exact).resized_height==64 && q4_vision_smart_resize(s_max_exact).resized_width==64;
+
+    // Extreme legal 200:1 aspect ratio under tight max_pixels=1024 clamps floored 0 side back to factor=32!
+    s_clamp_h:=base;s_clamp_h.min_pixels=1024;s_clamp_h.max_pixels=1024;s_clamp_h.height=32;s_clamp_h.width=6400;
+    gch:=q4_vision_smart_resize(s_clamp_h);
+    #assert gch.status==Q4VisionStatus.ok && gch.resized_height==32 && gch.resized_width==448;
+    s_clamp_w:=s_clamp_h;s_clamp_w.height=6400;s_clamp_w.width=32;
+    gcw:=q4_vision_smart_resize(s_clamp_w);
+    #assert gcw.status==Q4VisionStatus.ok && gcw.resized_height==448 && gcw.resized_width==32;
+    s_zero:=base;s_zero.min_pixels=1024;s_zero.height=16;s_zero.width=2048;
+    gz:=q4_vision_smart_resize(s_zero);
+    #assert gz.status==Q4VisionStatus.ok && gz.resized_height==32 && gz.resized_width==384;
+
+    // Video pre-upscale & temporal t_budget boundary checks:
+    // 1. n_frames=1 vs n_frames=2 at 20x40 (min_pixels=1024): n_frames=1 rounds 20->32, 40->32; n_frames=2 upscales 20->32, 40->64!
+    v_f1:=base;v_f1.min_pixels=1024;v_f1.height=20;v_f1.width=40;v_f1.n_frames=1;
+    #assert q4_vision_smart_resize(v_f1).resized_height==32 && q4_vision_smart_resize(v_f1).resized_width==32;
+    v_f2:=v_f1;v_f2.n_frames=2;
+    #assert q4_vision_smart_resize(v_f2).resized_height==32 && q4_vision_smart_resize(v_f2).resized_width==64;
+    // 2. temporal_patch_size=1 vs temporal_patch_size=2 at n_frames=2, 20x40: temporal_patch_size=1 stays 32x32!
+    v_tp1:=v_f2;v_tp1.temporal_patch_size=1;
+    #assert q4_vision_smart_resize(v_tp1).resized_height==32 && q4_vision_smart_resize(v_tp1).resized_width==32 && q4_vision_smart_resize(v_tp1).grid_t==2;
+    // 3. Single-axis < factor in video (16x48 vs 48x16) upscales 48->96, while 32x48 and 48x32 do NOT upscale (48->64)!
+    v_hsmall:=v_f2;v_hsmall.height=16;v_hsmall.width=48;
+    #assert q4_vision_smart_resize(v_hsmall).resized_height==32 && q4_vision_smart_resize(v_hsmall).resized_width==96;
+    v_wsmall:=v_f2;v_wsmall.height=48;v_wsmall.width=16;
+    #assert q4_vision_smart_resize(v_wsmall).resized_height==96 && q4_vision_smart_resize(v_wsmall).resized_width==32;
+    v_heq:=v_f2;v_heq.height=32;v_heq.width=48;
+    #assert q4_vision_smart_resize(v_heq).resized_height==32 && q4_vision_smart_resize(v_heq).resized_width==64;
+    v_weq:=v_f2;v_weq.height=48;v_weq.width=32;
+    #assert q4_vision_smart_resize(v_weq).resized_height==64 && q4_vision_smart_resize(v_weq).resized_width==32;
+    // 4. n_frames=2 uses t_budget=2 in pixel cap (64x64 with max_pixels=4096: 2*4096=8192 > 4096 -> downscales to 32x32!).
+    v_tbud:=v_f2;v_tbud.height=64;v_tbud.width=64;v_tbud.max_pixels=4096;
+    #assert q4_vision_smart_resize(v_tbud).resized_height==32 && q4_vision_smart_resize(v_tbud).resized_width==32;
+    // 5. Odd frame count (5 frames) pads to 6 -> grid_t = 3.
+    vid5:=Q4VisionResizeSpec.{
+        height=64,width=64,n_frames=5,patch_size=16,temporal_patch_size=2,spatial_merge_size=2,
+        min_pixels=QWEN4_VIS_VIDEO_MIN_PIXELS,max_pixels=QWEN4_VIS_VIDEO_MAX_PIXELS
+    };
+    gv5:=q4_vision_smart_resize(vid5);
+    #assert gv5.status==Q4VisionStatus.ok && gv5.padded_frames==6 && gv5.grid_t==3;
+
+    // Validation boundaries (exact 1-unit endpoints accepted; 0 and max+1 refused).
+    r:=base;r.min_pixels=1024;
+    r.height=1;r.width=32;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.ok;
+    r=base;r.min_pixels=1024;r.height=32;r.width=1;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.ok;
+    r=base;r.height=0;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.bad_dims;
+    r=base;r.height=QWEN4_VIS_MAX_IMAGE_DIM;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.ok;
+    r=base;r.height=QWEN4_VIS_MAX_IMAGE_DIM+1;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.bad_dims;
+    r=base;r.width=0;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.bad_dims;
+    r=base;r.width=QWEN4_VIS_MAX_IMAGE_DIM;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.ok;
+    r=base;r.width=QWEN4_VIS_MAX_IMAGE_DIM+1;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.bad_dims;
+    r=base;r.n_frames=0;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.bad_dims;
+    r=base;r.n_frames=QWEN4_VIS_MAX_FRAMES;r.max_pixels=QWEN4_MAX_MEMORY_BYTES;
+    #assert q4_vision_smart_resize(r).status==Q4VisionStatus.ok;
+    r=base;r.n_frames=QWEN4_VIS_MAX_FRAMES+1;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.bad_dims;
+
+    r=base;r.patch_size=0;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.bad_factor;
+    r=base;r.patch_size=1;r.min_pixels=4;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.ok;
+    r=base;r.patch_size=256;r.min_pixels=256*256*4;r.max_pixels=256*256*16;
+    #assert q4_vision_smart_resize(r).status==Q4VisionStatus.ok;
+    r.patch_size=257;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.bad_factor;
+    r=base;r.temporal_patch_size=0;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.bad_factor;
+    r=base;r.temporal_patch_size=16;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.ok;
+    r=base;r.temporal_patch_size=17;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.bad_factor;
+    r=base;r.spatial_merge_size=0;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.bad_factor;
+    r=base;r.spatial_merge_size=1;r.min_pixels=256;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.ok;
+    r=base;r.spatial_merge_size=16;r.min_pixels=256*256;r.max_pixels=256*256*4;
+    #assert q4_vision_smart_resize(r).status==Q4VisionStatus.ok;
+    r.spatial_merge_size=17;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.bad_factor;
+
+    r=base;r.min_pixels=1023;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.bad_pixel_budget;
+    r=base;r.min_pixels=1024;r.max_pixels=1024;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.ok;
+    r=base;r.min_pixels=2048;r.max_pixels=2047;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.bad_pixel_budget;
+    r=base;r.max_pixels=QWEN4_MAX_MEMORY_BYTES;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.ok;
+    r=base;r.max_pixels=QWEN4_MAX_MEMORY_BYTES+1;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.bad_pixel_budget;
+
+    // Aspect ratio 200:1 accepted, 201:1 refused in both orientations.
+    r=base;r.height=10;r.width=2000;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.ok;
+    r=base;r.height=2000;r.width=10;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.ok;
+    r=base;r.height=10;r.width=2001;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.bad_aspect;
+    r=base;r.height=2001;r.width=10;#assert q4_vision_smart_resize(r).status==Q4VisionStatus.bad_aspect;
+}
+
+#test "3D interleaved M-RoPE axis layout, image/video position planning, and atomic refusal" {
+    // Qwen4-35B-A3B interleaved M-RoPE sections [11, 11, 10] = 32 rotary pairs (rope_dim = 64).
+    sec:=[4]int.[11,11,10,0];
+    cnt_t:=0;cnt_h:=0;cnt_w:=0;
+    for s:0..<32 {
+        ax:=q4_vision_imrope_axis(s,sec);
+        if s<30 {
+            #assert ax==(s%3);
+        } else if s==30 {
+            #assert ax==0;
+        } else {
+            #assert ax==1;
+        }
+        if ax==0 {cnt_t+=1;}
+        else if ax==1 {cnt_h+=1;}
+        else if ax==2 {cnt_w+=1;}
+    }
+    #assert cnt_t==11 && cnt_h==11 && cnt_w==10;
+    #assert q4_vision_imrope_axis(-1,sec)==-1 && q4_vision_imrope_axis(32,sec)==-1;
+
+    // Exact 1-section and 0-section boundaries on each axis + extra 4th section fallback (`ax == 3`).
+    #assert q4_vision_imrope_axis(0,[4]int.[1,0,0,0])==0 && q4_vision_imrope_axis(1,[4]int.[1,0,0,0])==-1;
+    #assert q4_vision_imrope_axis(0,[4]int.[0,1,0,0])==3 && q4_vision_imrope_axis(1,[4]int.[0,1,0,0])==-1;
+    #assert q4_vision_imrope_axis(0,[4]int.[0,0,1,0])==3 && q4_vision_imrope_axis(1,[4]int.[0,0,1,0])==-1;
+    #assert q4_vision_imrope_axis(0,[4]int.[0,0,0,1])==3 && q4_vision_imrope_axis(1,[4]int.[0,0,0,1])==-1;
+    // Asymmetric [1, 1, 1, 3] hits exact triplet==1 transitions on lanes 0, 1, and 2 into extra lane 3!
+    sec_asym:=[4]int.[1,1,1,3];
+    #assert q4_vision_imrope_axis(0,sec_asym)==0 && q4_vision_imrope_axis(1,sec_asym)==1 && q4_vision_imrope_axis(2,sec_asym)==2;
+    #assert q4_vision_imrope_axis(3,sec_asym)==3 && q4_vision_imrope_axis(4,sec_asym)==3 && q4_vision_imrope_axis(5,sec_asym)==3;
+    #assert q4_vision_imrope_axis(6,sec_asym)==-1;
+    #assert q4_vision_imrope_axis(0,[4]int.[-1,2,1,0])==-1;
+    #assert q4_vision_imrope_axis(0,[4]int.[2,-1,1,0])==-1;
+    #assert q4_vision_imrope_axis(0,[4]int.[2,1,-1,0])==-1;
+    #assert q4_vision_imrope_axis(0,[4]int.[2,1,1,-1])==-1;
+    #assert q4_vision_imrope_axis(0,[4]int.[0,0,0,0])==-1;
+
+    // Mixed stream with start_pos=5:
+    toks:=[21]s32.[
+        100,
+        QWEN4_VISION_START_TOKEN,
+        QWEN4_IMAGE_PAD_TOKEN,QWEN4_IMAGE_PAD_TOKEN,QWEN4_IMAGE_PAD_TOKEN,
+        QWEN4_IMAGE_PAD_TOKEN,QWEN4_IMAGE_PAD_TOKEN,QWEN4_IMAGE_PAD_TOKEN,
+        QWEN4_VISION_END_TOKEN,
+        101,
+        QWEN4_VISION_START_TOKEN,
+        QWEN4_VIDEO_PAD_TOKEN,QWEN4_VIDEO_PAD_TOKEN,QWEN4_VIDEO_PAD_TOKEN,QWEN4_VIDEO_PAD_TOKEN,
+        QWEN4_VIDEO_PAD_TOKEN,QWEN4_VIDEO_PAD_TOKEN,QWEN4_VIDEO_PAD_TOKEN,QWEN4_VIDEO_PAD_TOKEN,
+        QWEN4_VISION_END_TOKEN,
+        102
+    ];
+    spans:=[2]Q4VisionSpan.[
+        Q4VisionSpan.{merged_t=1,merged_h=2,merged_w=3,is_video=false},
+        Q4VisionSpan.{merged_t=4,merged_h=2,merged_w=1,is_video=true}
+    ];
+    pt:[24]s32;ph:[24]s32;pw:[24]s32;
+    for i:0..<24 {pt[i]=-99;ph[i]=-99;pw[i]=-99;}
+    plan:=q4_vision_mrope_positions(toks[..],spans[..],5,pt[..],ph[..],pw[..]);
+    #assert plan.status==Q4VisionStatus.ok;
+    #assert plan.n_tokens==21 && plan.n_visual_spans==2 && plan.n_visual_tokens==14;
+    #assert plan.next_pos==19 && plan.position_delta==-7;
+    #assert pt[21]==-99 && ph[21]==-99 && pw[21]==-99;
+
+    #assert pt[0]==5 && ph[0]==5 && pw[0]==5;
+    #assert pt[1]==6 && ph[1]==6 && pw[1]==6;
+    for h:0..<2 {
+        for w:0..<3 {
+            k:=2+h*3+w;
+            #assert pt[k]==7 && ph[k]==cast(s32)(7+h) && pw[k]==cast(s32)(7+w);
+        }
+    }
+    #assert pt[8]==10 && ph[8]==10 && pw[8]==10;
+    #assert pt[9]==11 && ph[9]==11 && pw[9]==11;
+    #assert pt[10]==12 && ph[10]==12 && pw[10]==12;
+    for t:0..<4 {
+        for h:0..<2 {
+            k:=11+t*2+h;
+            #assert pt[k]==cast(s32)(13+t) && ph[k]==cast(s32)(13+h) && pw[k]==13;
+        }
+    }
+    #assert pt[19]==17 && ph[19]==17 && pw[19]==17;
+    #assert pt[20]==18 && ph[20]==18 && pw[20]==18;
+
+    // Back-to-back visual blocks without intervening text tokens (verifies exact `i += cnt + 2` step):
+    adj_toks:=[6]s32.[
+        QWEN4_VISION_START_TOKEN,QWEN4_IMAGE_PAD_TOKEN,QWEN4_VISION_END_TOKEN,
+        QWEN4_VISION_START_TOKEN,QWEN4_VIDEO_PAD_TOKEN,QWEN4_VISION_END_TOKEN
+    ];
+    adj_sp:=[2]Q4VisionSpan.[
+        Q4VisionSpan.{merged_t=1,merged_h=1,merged_w=1,is_video=false},
+        Q4VisionSpan.{merged_t=1,merged_h=1,merged_w=1,is_video=true}
+    ];
+    #assert q4_vision_mrope_positions(adj_toks[..],adj_sp[..],0,pt[0..<6],ph[0..<6],pw[0..<6]).status==Q4VisionStatus.ok;
+
+    // H_m dominant case: (1, 3, 2) advances p by 1 + 3 + 1 = 5; also verify exact INT32_MAX boundary on visual span!
+    toks_h:=[8]s32.[
+        QWEN4_VISION_START_TOKEN,
+        QWEN4_IMAGE_PAD_TOKEN,QWEN4_IMAGE_PAD_TOKEN,QWEN4_IMAGE_PAD_TOKEN,
+        QWEN4_IMAGE_PAD_TOKEN,QWEN4_IMAGE_PAD_TOKEN,QWEN4_IMAGE_PAD_TOKEN,
+        QWEN4_VISION_END_TOKEN
+    ];
+    span_h:=[1]Q4VisionSpan.[Q4VisionSpan.{merged_t=1,merged_h=3,merged_w=2,is_video=false}];
+    pth:[8]s32;phh:[8]s32;pwh:[8]s32;
+    pl_h:=q4_vision_mrope_positions(toks_h[..],span_h[..],QWEN4_INT32_MAX-5,pth[..],phh[..],pwh[..]);
+    #assert pl_h.status==Q4VisionStatus.ok && pl_h.next_pos==QWEN4_INT32_MAX && pth[7]==cast(s32)(QWEN4_INT32_MAX-1);
+
+    // Maximum legal span dimensions (merged_t == 4096, merged_h == 2048, merged_w == 2048) accepted!
+    big_buf:[4100]s32;big_t:[4100]s32;big_h:[4100]s32;big_w:[4100]s32;
+    big_buf[0]=QWEN4_VISION_START_TOKEN;
+    for k:0..<QWEN4_VIS_MAX_FRAMES {big_buf[1+k]=QWEN4_VIDEO_PAD_TOKEN;}
+    big_buf[1+QWEN4_VIS_MAX_FRAMES]=QWEN4_VISION_END_TOKEN;
+    sp_max_t:=[1]Q4VisionSpan.[Q4VisionSpan.{merged_t=QWEN4_VIS_MAX_FRAMES,merged_h=1,merged_w=1,is_video=true}];
+    #assert q4_vision_mrope_positions(big_buf[0..<QWEN4_VIS_MAX_FRAMES+2],sp_max_t[..],0,big_t[..],big_h[..],big_w[..]).status==Q4VisionStatus.ok;
+
+    for k:0..<QWEN4_VIS_MAX_MERGED_SIDE {big_buf[1+k]=QWEN4_IMAGE_PAD_TOKEN;}
+    big_buf[1+QWEN4_VIS_MAX_MERGED_SIDE]=QWEN4_VISION_END_TOKEN;
+    sp_max_h:=[1]Q4VisionSpan.[Q4VisionSpan.{merged_t=1,merged_h=QWEN4_VIS_MAX_MERGED_SIDE,merged_w=1,is_video=false}];
+    #assert q4_vision_mrope_positions(big_buf[0..<QWEN4_VIS_MAX_MERGED_SIDE+2],sp_max_h[..],0,big_t[..],big_h[..],big_w[..]).status==Q4VisionStatus.ok;
+    sp_max_w:=[1]Q4VisionSpan.[Q4VisionSpan.{merged_t=1,merged_h=1,merged_w=QWEN4_VIS_MAX_MERGED_SIDE,is_video=false}];
+    #assert q4_vision_mrope_positions(big_buf[0..<QWEN4_VIS_MAX_MERGED_SIDE+2],sp_max_w[..],0,big_t[..],big_h[..],big_w[..]).status==Q4VisionStatus.ok;
+
+    // Pure text stream with 0 spans (and empty stream at start_pos == INT32_MAX vs INT32_MAX + 1).
+    txt:=[3]s32.[10,20,30];
+    empty_sp:=span_h[0..<0];
+    pl_txt:=q4_vision_mrope_positions(txt[..],empty_sp,0,pth[0..<3],phh[0..<3],pwh[0..<3]);
+    #assert pl_txt.status==Q4VisionStatus.ok && pl_txt.next_pos==3 && pl_txt.position_delta==0 && pl_txt.n_visual_spans==0;
+    empty_tok:=txt[0..<0];
+    pl_emp:=q4_vision_mrope_positions(empty_tok,empty_sp,QWEN4_INT32_MAX,pth[0..<0],phh[0..<0],pwh[0..<0]);
+    #assert pl_emp.status==Q4VisionStatus.ok && pl_emp.next_pos==QWEN4_INT32_MAX && pl_emp.n_tokens==0;
+    #assert q4_vision_mrope_positions(empty_tok,empty_sp,QWEN4_INT32_MAX+1,pth[..],phh[..],pwh[..]).status==Q4VisionStatus.bad_dims;
+
+    // Atomic refusal checks: sentinel values in sent_t/sent_h/sent_w MUST remain untouched on every error!
+    sent_t:=[8]s32.[-7,-7,-7,-7,-7,-7,-7,-7];
+    sent_h:=sent_t;sent_w:=sent_t;
+    #assert q4_vision_mrope_positions(txt[..],empty_sp,-1,sent_t[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.bad_dims;
+    #assert q4_vision_mrope_positions(txt[..],empty_sp,QWEN4_INT32_MAX-2,sent_t[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.bad_dims;
+    #assert q4_vision_mrope_positions(toks_h[..],span_h[..],QWEN4_INT32_MAX-4,sent_t[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.bad_dims;
+    tmp_t:[3]s32;tmp_h:[3]s32;tmp_w:[3]s32;
+    pl_max:=q4_vision_mrope_positions(txt[..],empty_sp,QWEN4_INT32_MAX-3,tmp_t[..],tmp_h[..],tmp_w[..]);
+    #assert pl_max.status==Q4VisionStatus.ok && pl_max.next_pos==QWEN4_INT32_MAX && tmp_t[2]==cast(s32)(QWEN4_INT32_MAX-1);
+
+    short2:[2]s32;
+    #assert q4_vision_mrope_positions(txt[..],empty_sp,0,short2[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.bad_dims;
+    #assert q4_vision_mrope_positions(txt[..],empty_sp,0,sent_t[..],short2[..],sent_w[..]).status==Q4VisionStatus.bad_dims;
+    #assert q4_vision_mrope_positions(txt[..],empty_sp,0,sent_t[..],sent_h[..],short2[..]).status==Q4VisionStatus.bad_dims;
+
+    stray1:=[2]s32.[10,QWEN4_VISION_END_TOKEN];
+    stray2:=[2]s32.[10,QWEN4_IMAGE_PAD_TOKEN];
+    stray3:=[2]s32.[10,QWEN4_VIDEO_PAD_TOKEN];
+    #assert q4_vision_mrope_positions(stray1[..],empty_sp,0,sent_t[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.bad_token_stream;
+    #assert q4_vision_mrope_positions(stray2[..],empty_sp,0,sent_t[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.bad_token_stream;
+    #assert q4_vision_mrope_positions(stray3[..],empty_sp,0,sent_t[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.bad_token_stream;
+    #assert q4_vision_mrope_positions(toks_h[..],empty_sp,0,sent_t[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.grid_mismatch;
+    #assert q4_vision_mrope_positions(txt[..],span_h[..],0,sent_t[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.grid_mismatch;
+
+    bad_sp:=[1]Q4VisionSpan.[Q4VisionSpan.{merged_t=0,merged_h=3,merged_w=2}];
+    #assert q4_vision_mrope_positions(toks_h[..],bad_sp[..],0,sent_t[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.bad_dims;
+    bad_sp[0]=Q4VisionSpan.{merged_t=1,merged_h=0,merged_w=2};
+    #assert q4_vision_mrope_positions(toks_h[..],bad_sp[..],0,sent_t[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.bad_dims;
+    bad_sp[0]=Q4VisionSpan.{merged_t=1,merged_h=3,merged_w=0};
+    #assert q4_vision_mrope_positions(toks_h[..],bad_sp[..],0,sent_t[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.bad_dims;
+    bad_sp[0]=Q4VisionSpan.{merged_t=QWEN4_VIS_MAX_FRAMES+1,merged_h=1,merged_w=1};
+    #assert q4_vision_mrope_positions(toks_h[..],bad_sp[..],0,sent_t[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.bad_dims;
+    bad_sp[0]=Q4VisionSpan.{merged_t=1,merged_h=QWEN4_VIS_MAX_MERGED_SIDE+1,merged_w=1};
+    #assert q4_vision_mrope_positions(toks_h[..],bad_sp[..],0,sent_t[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.bad_dims;
+    bad_sp[0]=Q4VisionSpan.{merged_t=1,merged_h=1,merged_w=QWEN4_VIS_MAX_MERGED_SIDE+1};
+    #assert q4_vision_mrope_positions(toks_h[..],bad_sp[..],0,sent_t[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.bad_dims;
+
+    trunc_v:=[7]s32.[
+        QWEN4_VISION_START_TOKEN,
+        QWEN4_IMAGE_PAD_TOKEN,QWEN4_IMAGE_PAD_TOKEN,QWEN4_IMAGE_PAD_TOKEN,
+        QWEN4_IMAGE_PAD_TOKEN,QWEN4_IMAGE_PAD_TOKEN,QWEN4_IMAGE_PAD_TOKEN
+    ];
+    #assert q4_vision_mrope_positions(trunc_v[..],span_h[..],0,sent_t[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.bad_token_stream;
+    bad_first:=toks_h;bad_first[1]=42;
+    #assert q4_vision_mrope_positions(bad_first[..],span_h[..],0,sent_t[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.bad_token_stream;
+    bad_mid:=toks_h;bad_mid[6]=42;
+    #assert q4_vision_mrope_positions(bad_mid[..],span_h[..],0,sent_t[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.bad_token_stream;
+    bad_end:=toks_h;bad_end[7]=QWEN4_IMAGE_PAD_TOKEN;
+    #assert q4_vision_mrope_positions(bad_end[..],span_h[..],0,sent_t[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.bad_token_stream;
+    vid_sp:=[1]Q4VisionSpan.[Q4VisionSpan.{merged_t=1,merged_h=3,merged_w=2,is_video=true}];
+    #assert q4_vision_mrope_positions(toks_h[..],vid_sp[..],0,sent_t[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.bad_token_stream;
+    neg_tok:=[2]s32.[10,-1];
+    #assert q4_vision_mrope_positions(neg_tok[..],empty_sp,0,sent_t[..],sent_h[..],sent_w[..]).status==Q4VisionStatus.bad_token_stream;
+    zero_tok:=[1]s32.[0];
+    z_t:[1]s32;z_h:[1]s32;z_w:[1]s32;
+    #assert q4_vision_mrope_positions(zero_tok[..],empty_sp,0,z_t[..],z_h[..],z_w[..]).status==Q4VisionStatus.ok;
+
+    for i:0..<8 {#assert sent_t[i]==-7 && sent_h[i]==-7 && sent_w[i]==-7;}
+}
+
+#test "PLE stand-in token helper maps both image_pad and video_pad slots to ple_image_token_id (248056)" {
+    hp:=qwen4_hparams_35b_a3b();
+    #assert q4_vision_is_visual_pad(QWEN4_IMAGE_PAD_TOKEN) && q4_vision_is_visual_pad(QWEN4_VIDEO_PAD_TOKEN);
+    #assert !q4_vision_is_visual_pad(QWEN4_VISION_START_TOKEN) && !q4_vision_is_visual_pad(QWEN4_VISION_END_TOKEN) && !q4_vision_is_visual_pad(0);
+
+    #assert q4_vision_ple_standin_token(hp,QWEN4_IMAGE_PAD_TOKEN,false)==248056;
+    #assert q4_vision_ple_standin_token(hp,QWEN4_VIDEO_PAD_TOKEN,false)==248056;
+    #assert q4_vision_ple_standin_token(hp,-1,true)==248056;
+    #assert q4_vision_ple_standin_token(hp,QWEN4_VISION_START_TOKEN,false)==QWEN4_VISION_START_TOKEN;
+    #assert q4_vision_ple_standin_token(hp,QWEN4_VISION_END_TOKEN,false)==QWEN4_VISION_END_TOKEN;
+    #assert q4_vision_ple_standin_token(hp,0,false)==0;
+    #assert q4_vision_ple_standin_token(hp,hp.n_vocab-1,false)==hp.n_vocab-1;
+
+    // Minimal n_vocab == 1 boundary accepted!
+    hp_v1:=hp;hp_v1.n_vocab=1;hp_v1.ple_image_token_id=0;hp_v1.ple_eos_token_id=0;
+    #assert q4_vision_ple_standin_token(hp_v1,0,false)==0 && q4_vision_ple_standin_token(hp_v1,QWEN4_IMAGE_PAD_TOKEN,false)==0;
+
+    // Fallback when ple_image_token_id == 0 uses ple_eos_token_id (248044).
+    hp_noimg:=hp;hp_noimg.ple_image_token_id=0;
+    #assert q4_vision_ple_standin_token(hp_noimg,QWEN4_VIDEO_PAD_TOKEN,false)==248044;
+
+    // Invalid PLE configurations or out-of-vocab text tokens return -1.
+    hp_nople:=hp;hp_nople.n_ple=0;
+    #assert q4_vision_ple_standin_token(hp_nople,10,false)==-1;
+    hp_novoc:=hp;hp_novoc.n_vocab=0;
+    #assert q4_vision_ple_standin_token(hp_novoc,0,true)==-1;
+    hp_bad_emb:=hp;hp_bad_emb.ple_image_token_id=hp.n_vocab;
+    #assert q4_vision_ple_standin_token(hp_bad_emb,10,true)==-1;
+    hp_bad_emb2:=hp;hp_bad_emb2.ple_image_token_id=-1;
+    #assert q4_vision_ple_standin_token(hp_bad_emb2,10,true)==-1;
+    hp_max_stand:=hp;hp_max_stand.ple_image_token_id=hp.n_vocab-1;
+    #assert q4_vision_ple_standin_token(hp_max_stand,10,true)==hp.n_vocab-1;
+    #assert q4_vision_ple_standin_token(hp,-1,false)==-1;
+    #assert q4_vision_ple_standin_token(hp,hp.n_vocab,false)==-1;
+
+    // Full stream preparation for Layer-1 (blk.1) PLE n-gram hashing (including exact-length output slices):
+    stream:=[6]s32.[0,QWEN4_VISION_START_TOKEN,QWEN4_IMAGE_PAD_TOKEN,QWEN4_VIDEO_PAD_TOKEN,QWEN4_VISION_END_TOKEN,cast(s32)(hp.n_vocab-1)];
+    mask:[8]u8;ple_ids:[8]s32;
+    for i:0..<8 {mask[i]=9;ple_ids[i]=-5;}
+    st:=q4_vision_prepare_ple_stream(hp,stream[..],mask[0..<6],ple_ids[0..<6]);
+    #assert st==Q4VisionStatus.ok;
+    #assert mask[0]==0 && mask[1]==0 && mask[2]==1 && mask[3]==1 && mask[4]==0 && mask[5]==0 && mask[6]==9;
+    #assert ple_ids[0]==0 && ple_ids[1]==QWEN4_VISION_START_TOKEN && ple_ids[2]==248056 && ple_ids[3]==248056 && ple_ids[4]==QWEN4_VISION_END_TOKEN && ple_ids[5]==cast(s32)(hp.n_vocab-1) && ple_ids[6]==-5;
+    s1:=[1]s32.[0];
+    #assert q4_vision_prepare_ple_stream(hp_v1,s1[..],mask[0..<1],ple_ids[0..<1])==Q4VisionStatus.ok;
+    #assert q4_vision_prepare_ple_stream(hp_max_stand,stream[..],mask[..],ple_ids[..])==Q4VisionStatus.ok;
+
+    // Atomic refusal on bad hp, short output buffers, or out-of-range token ID at index 0 and middle.
+    sm_mask:[5]u8;sm_ids:[5]s32;
+    #assert q4_vision_prepare_ple_stream(hp_nople,stream[..],mask[..],ple_ids[..])==Q4VisionStatus.bad_ple;
+    #assert q4_vision_prepare_ple_stream(hp_novoc,stream[..],mask[..],ple_ids[..])==Q4VisionStatus.bad_ple;
+    #assert q4_vision_prepare_ple_stream(hp_bad_emb,stream[..],mask[..],ple_ids[..])==Q4VisionStatus.bad_ple;
+    #assert q4_vision_prepare_ple_stream(hp_bad_emb2,stream[..],mask[..],ple_ids[..])==Q4VisionStatus.bad_ple;
+    #assert q4_vision_prepare_ple_stream(hp,stream[..],sm_mask[..],ple_ids[..])==Q4VisionStatus.bad_dims;
+    #assert q4_vision_prepare_ple_stream(hp,stream[..],mask[..],sm_ids[..])==Q4VisionStatus.bad_dims;
+    bad_tok0:=[3]s32.[-1,10,20];
+    bad_tok:=[3]s32.[10,cast(s32)hp.n_vocab,20];
+    for i:0..<8 {mask[i]=7;ple_ids[i]=-3;}
+    #assert q4_vision_prepare_ple_stream(hp,bad_tok0[..],mask[..],ple_ids[..])==Q4VisionStatus.bad_token_stream;
+    #assert q4_vision_prepare_ple_stream(hp,bad_tok[..],mask[..],ple_ids[..])==Q4VisionStatus.bad_token_stream;
+    for i:0..<8 {#assert mask[i]==7 && ple_ids[i]==-3;}
+}
+
+#forall "smart_resize always emits multiples of 32 and consistent patch/LLM token counts across aspect grids" h_mul:1..<20, w_mul:1..<20 {
+    h:=h_mul*19;
+    w:=w_mul*23;
+    g:=q4_vision_smart_resize(Q4VisionResizeSpec.{
+        height=h,
+        width=w,
+        n_frames=1,
+        patch_size=16,
+        temporal_patch_size=2,
+        spatial_merge_size=2,
+        min_pixels=QWEN4_VIS_IMAGE_MIN_PIXELS,
+        max_pixels=QWEN4_VIS_IMAGE_MAX_PIXELS
+    });
+    #assert g.status==Q4VisionStatus.ok;
+    #assert g.resized_height>=32 && g.resized_width>=32;
+    #assert g.resized_height%32==0 && g.resized_width%32==0;
+    #assert g.grid_t==1 && g.grid_h==g.resized_height/16 && g.grid_w==g.resized_width/16;
+    #assert g.merged_h==g.grid_h/2 && g.merged_w==g.grid_w/2;
+    #assert g.n_patches==g.grid_h*g.grid_w && g.n_vis_tokens==g.merged_h*g.merged_w;
+    #assert g.n_patches==4*g.n_vis_tokens;
+    px:=g.resized_height*g.resized_width;
+    #assert px>=QWEN4_VIS_IMAGE_MIN_PIXELS && px<=QWEN4_VIS_IMAGE_MAX_PIXELS;
+}
+
+#forall "M-RoPE position planner advances next_pos by text + 2 delimiters + max(T_m, H_m, W_m)" tm:1..<5, hm:1..<5, wm:1..<5, lead:0..<4 {
+    n_vis:=tm*hm*wm;
+    total:=lead+2+n_vis+1;
+    toks:[140]s32;
+    for i:0..<lead {toks[i]=cast(s32)(10+i);}
+    toks[lead]=QWEN4_VISION_START_TOKEN;
+    is_vid:=tm>1;
+    pad_id:=ifx is_vid then cast(s32)QWEN4_VIDEO_PAD_TOKEN else cast(s32)QWEN4_IMAGE_PAD_TOKEN;
+    for i:0..<n_vis {toks[lead+1+i]=pad_id;}
+    toks[lead+1+n_vis]=QWEN4_VISION_END_TOKEN;
+    toks[lead+2+n_vis]=99;
+
+    sp:=[1]Q4VisionSpan.[Q4VisionSpan.{merged_t=tm,merged_h=hm,merged_w=wm,is_video=is_vid}];
+    pt:[140]s32;ph:[140]s32;pw:[140]s32;
+    pl:=q4_vision_mrope_positions(toks[0..<total],sp[..],3,pt[0..<total],ph[0..<total],pw[0..<total]);
+    #assert pl.status==Q4VisionStatus.ok;
+    max_d:=tm;
+    if hm>max_d {max_d=hm;}
+    if wm>max_d {max_d=wm;}
+    want_next:=3+lead+1+max_d+2;
+    #assert pl.next_pos==want_next;
+    #assert pl.position_delta==want_next-(3+total);
+    #assert pt[total-1]==cast(s32)(want_next-1) && ph[total-1]==cast(s32)(want_next-1) && pw[total-1]==cast(s32)(want_next-1);
+}
+
+q4_round_half_even_div :: (n:int,d:int)->int #effects(all) {
+    q:=n/d;
+    twice_rem:=2*(n%d);
+    if twice_rem>d || (twice_rem==d && q%2==1) {return q+1;}
+    return q;
+}
+
+q4_ceil_f64 :: (x:f64)->int #effects(all) {
+    return -cast(int)floor(-x);
+}
+
+q4_is_valid_pos_grid :: (n:int)->bool #effects(all) {
+    if n<4 {return false;} // mutant: equivalent (for n in 1..3, either side < 2 or side*side != n also returns false)
+    side:=cast(int)floor(sqrt(f64(n))+0.5);
+    return side>=2 && side<=256 && side*side==n;
+}
+
+q4_vision_hparams_35b_a3b :: ()->Q4VisionHparams #export_c #effects(all) {
+    return Q4VisionHparams.{
+        has_vision_encoder=true,
+        is_qwen3vl_merger=true,
+        use_gelu=true,
+        block_count=QWEN4_VIS_35B_DEPTH,
+        embedding_length=QWEN4_VIS_35B_EMBD,
+        head_count=QWEN4_VIS_35B_HEADS,
+        feed_forward_length=QWEN4_VIS_35B_FFN,
+        projection_dim=QWEN4_VIS_35B_OUT_DIM,
+        image_size=QWEN4_VIS_35B_IMAGE_SIZE,
+        patch_size=QWEN4_VIS_35B_PATCH,
+        temporal_patch_size=QWEN4_VIS_35B_TEMPORAL_PATCH,
+        spatial_merge_size=QWEN4_VIS_35B_MERGE,
+        num_position_embeddings=QWEN4_VIS_35B_POS_EMBD
+    };
+}
+
+q4_vision_admit_mmproj :: (hp:Q4VisionHparams,model_n_embd:int)->Q4VisionStatus #export_c #effects(all) {
+    if !hp.has_vision_encoder || !hp.is_qwen3vl_merger || !hp.use_gelu {
+        return Q4VisionStatus.bad_mmproj;
+    }
+    if hp.block_count<1 || hp.block_count>QWEN4_VIS_MAX_LAYERS ||
+       hp.embedding_length<1 || hp.head_count<1 || hp.embedding_length%hp.head_count!=0 || // mutant: equivalent (for embedding_length in 1..3 and head_count >= 1, either embedding_length % head_count != 0 or (embedding_length / head_count) % 4 != 0 also rejects)
+       (hp.embedding_length/hp.head_count)%4!=0 ||
+       hp.feed_forward_length<1 || hp.projection_dim<1 || hp.projection_dim!=model_n_embd ||
+       hp.patch_size<1 || hp.patch_size>256 ||
+       hp.temporal_patch_size<1 || hp.temporal_patch_size>16 ||
+       hp.spatial_merge_size!=2 || hp.image_size<1 ||
+       !q4_is_valid_pos_grid(hp.num_position_embeddings) {
+        return Q4VisionStatus.bad_mmproj;
+    }
+    return Q4VisionStatus.ok;
+}
+
+q4_vision_smart_resize :: (spec:Q4VisionResizeSpec)->Q4VisionGrid #export_c #effects(all) {
+    if spec.height<1 || spec.height>QWEN4_VIS_MAX_IMAGE_DIM ||
+       spec.width<1 || spec.width>QWEN4_VIS_MAX_IMAGE_DIM ||
+       spec.n_frames<1 || spec.n_frames>QWEN4_VIS_MAX_FRAMES {
+        return Q4VisionGrid.{status=Q4VisionStatus.bad_dims};
+    }
+    if spec.patch_size<1 || spec.patch_size>256 ||
+       spec.temporal_patch_size<1 || spec.temporal_patch_size>16 ||
+       spec.spatial_merge_size<1 || spec.spatial_merge_size>16 {
+        return Q4VisionGrid.{status=Q4VisionStatus.bad_factor};
+    }
+    factor:=spec.patch_size*spec.spatial_merge_size;
+    factor_area:=factor*factor;
+    if spec.min_pixels<factor_area || spec.max_pixels<spec.min_pixels || spec.max_pixels>QWEN4_MAX_MEMORY_BYTES {
+        return Q4VisionGrid.{status=Q4VisionStatus.bad_pixel_budget};
+    }
+
+    h_eff:=spec.height;
+    w_eff:=spec.width;
+    lo_in:=ifx h_eff<w_eff then h_eff else w_eff; // mutant: equivalent (when h_eff == w_eff, both equal h_eff)
+    if spec.n_frames>1 && spec.temporal_patch_size>1 && lo_in<factor { // mutant: equivalent (when lo_in == factor, (x * factor) / lo_in == x)
+        h_eff=(h_eff*factor)/lo_in;
+        w_eff=(w_eff*factor)/lo_in;
+    }
+
+    hi_side:=ifx h_eff>w_eff then h_eff else w_eff; // mutant: equivalent (when h_eff == w_eff, both equal h_eff)
+    lo_side:=ifx h_eff<w_eff then h_eff else w_eff; // mutant: equivalent (when h_eff == w_eff, both equal h_eff)
+    if hi_side>QWEN4_VIS_MAX_ASPECT_RATIO*lo_side {
+        return Q4VisionGrid.{status=Q4VisionStatus.bad_aspect};
+    }
+
+    padded_frames:=((spec.n_frames+spec.temporal_patch_size-1)/spec.temporal_patch_size)*spec.temporal_patch_size;
+    grid_t:=padded_frames/spec.temporal_patch_size;
+    t_budget:=ifx spec.n_frames>1 then padded_frames else 1;
+
+    h_bar:=q4_round_half_even_div(h_eff,factor)*factor;
+    w_bar:=q4_round_half_even_div(w_eff,factor)*factor;
+    cur_pixels:=t_budget*h_bar*w_bar;
+    raw_pixels:=f64(t_budget*h_eff*w_eff);
+
+    if cur_pixels>spec.max_pixels {
+        beta:=sqrt(raw_pixels/f64(spec.max_pixels));
+        h_bar=cast(int)floor(f64(h_eff)/beta/f64(factor))*factor;
+        w_bar=cast(int)floor(f64(w_eff)/beta/f64(factor))*factor;
+    } else if cur_pixels<spec.min_pixels {
+        beta:=sqrt(f64(spec.min_pixels)/raw_pixels);
+        h_bar=q4_ceil_f64(f64(h_eff)*beta/f64(factor))*factor;
+        w_bar=q4_ceil_f64(f64(w_eff)*beta/f64(factor))*factor;
+    }
+
+    if h_bar<factor {h_bar=factor;} // mutant: equivalent (when h_bar == factor, assignment is a no-op)
+    if w_bar<factor {w_bar=factor;} // mutant: equivalent (when w_bar == factor, assignment is a no-op)
+
+    grid_h:=h_bar/spec.patch_size;
+    grid_w:=w_bar/spec.patch_size;
+    merged_h:=grid_h/spec.spatial_merge_size;
+    merged_w:=grid_w/spec.spatial_merge_size;
+
+    return Q4VisionGrid.{
+        status=Q4VisionStatus.ok,
+        resized_height=h_bar,
+        resized_width=w_bar,
+        padded_frames=padded_frames,
+        grid_t=grid_t,
+        grid_h=grid_h,
+        grid_w=grid_w,
+        merged_h=merged_h,
+        merged_w=merged_w,
+        n_patches=grid_t*grid_h*grid_w,
+        n_vis_tokens=grid_t*merged_h*merged_w
+    };
+}
+
+q4_vision_imrope_axis :: (sector:int,sections:[4]int)->int #export_c #effects(all) {
+    if sections[0]<0 || sections[1]<0 || sections[2]<0 || sections[3]<0 {return -1;}
+    total:=sections[0]+sections[1]+sections[2]+sections[3];
+    if sector<0 || sector>=total {return -1;}
+    triplet:=sector/3;
+    lane:=sector%3;
+    if lane==0 && triplet<sections[0] {return 0;}
+    if lane==1 && triplet<sections[1] {return 1;}
+    if lane==2 && triplet<sections[2] {return 2;}
+    return 3;
+}
+
+q4_vision_is_visual_pad :: (token_id:int)->bool #export_c #effects(all) {
+    return token_id==QWEN4_IMAGE_PAD_TOKEN || token_id==QWEN4_VIDEO_PAD_TOKEN;
+}
+
+q4_vision_mrope_positions :: (tokens:[]s32,spans:[]Q4VisionSpan,start_pos:int,pos_t:[]s32,pos_h:[]s32,pos_w:[]s32)->Q4MropePlan #export_c #effects(all) {
+    n:=tokens.count;
+    if start_pos<0 || start_pos>QWEN4_INT32_MAX || pos_t.count<n || pos_h.count<n || pos_w.count<n {
+        return Q4MropePlan.{status=Q4VisionStatus.bad_dims};
+    }
+
+    // Pass 1: validate the complete token stream, visual brackets, grid counts, and int32 bounds before mutating outputs.
+    i:=0;
+    g:=0;
+    p:=start_pos;
+    vis_toks:=0;
+    while i<n {
+        tok:=cast(int)tokens[i];
+        if tok<0 {
+            return Q4MropePlan.{status=Q4VisionStatus.bad_token_stream};
+        }
+        if tok==QWEN4_VISION_END_TOKEN || tok==QWEN4_IMAGE_PAD_TOKEN || tok==QWEN4_VIDEO_PAD_TOKEN {
+            return Q4MropePlan.{status=Q4VisionStatus.bad_token_stream};
+        }
+        if tok==QWEN4_VISION_START_TOKEN {
+            if g>=spans.count {
+                return Q4MropePlan.{status=Q4VisionStatus.grid_mismatch};
+            }
+            sp:=spans[g];
+            if sp.merged_t<1 || sp.merged_h<1 || sp.merged_w<1 ||
+               sp.merged_t>QWEN4_VIS_MAX_FRAMES || sp.merged_h>QWEN4_VIS_MAX_MERGED_SIDE || sp.merged_w>QWEN4_VIS_MAX_MERGED_SIDE {
+                return Q4MropePlan.{status=Q4VisionStatus.bad_dims};
+            }
+            cnt:=sp.merged_t*sp.merged_h*sp.merged_w;
+            if i+1+cnt>=n {
+                return Q4MropePlan.{status=Q4VisionStatus.bad_token_stream};
+            }
+            want_pad:=ifx sp.is_video then QWEN4_VIDEO_PAD_TOKEN else QWEN4_IMAGE_PAD_TOKEN;
+            for k:0..<cnt {
+                if cast(int)tokens[i+1+k]!=want_pad {
+                    return Q4MropePlan.{status=Q4VisionStatus.bad_token_stream};
+                }
+            }
+            if cast(int)tokens[i+1+cnt]!=QWEN4_VISION_END_TOKEN {
+                return Q4MropePlan.{status=Q4VisionStatus.bad_token_stream};
+            }
+            step_max:=sp.merged_t;
+            if sp.merged_h>step_max {step_max=sp.merged_h;} // mutant: equivalent (equal values preserve step_max)
+            if sp.merged_w>step_max {step_max=sp.merged_w;} // mutant: equivalent (equal values preserve step_max)
+            p+=step_max+2;
+            vis_toks+=cnt;
+            g+=1;
+            i+=cnt+2;
+        } else {
+            p+=1;
+            i+=1;
+        }
+        if p>QWEN4_INT32_MAX {
+            return Q4MropePlan.{status=Q4VisionStatus.bad_dims};
+        }
+    }
+    if g!=spans.count {
+        return Q4MropePlan.{status=Q4VisionStatus.grid_mismatch};
+    }
+
+    // Pass 2: emit validated (T, H, W) positions atomically.
+    i=0;
+    g=0;
+    p=start_pos;
+    while i<n {
+        tok:=cast(int)tokens[i];
+        if tok==QWEN4_VISION_START_TOKEN {
+            pos_t[i]=cast(s32)p;pos_h[i]=cast(s32)p;pos_w[i]=cast(s32)p;
+            p+=1;
+            sp:=spans[g];
+            idx:=i+1;
+            for t:0..<sp.merged_t {
+                for h:0..<sp.merged_h {
+                    for w:0..<sp.merged_w {
+                        pos_t[idx]=cast(s32)(p+t);
+                        pos_h[idx]=cast(s32)(p+h);
+                        pos_w[idx]=cast(s32)(p+w);
+                        idx+=1;
+                    }
+                }
+            }
+            step_max:=sp.merged_t;
+            if sp.merged_h>step_max {step_max=sp.merged_h;} // mutant: equivalent (equal values preserve step_max)
+            if sp.merged_w>step_max {step_max=sp.merged_w;} // mutant: equivalent (equal values preserve step_max)
+            p+=step_max;
+            pos_t[idx]=cast(s32)p;pos_h[idx]=cast(s32)p;pos_w[idx]=cast(s32)p;
+            p+=1;
+            g+=1;
+            i=idx+1;
+        } else {
+            pos_t[i]=cast(s32)p;pos_h[i]=cast(s32)p;pos_w[i]=cast(s32)p;
+            p+=1;
+            i+=1;
+        }
+    }
+
+    return Q4MropePlan.{
+        status=Q4VisionStatus.ok,
+        n_tokens=n,
+        n_visual_spans=g,
+        n_visual_tokens=vis_toks,
+        next_pos=p,
+        position_delta=p-(start_pos+n)
+    };
+}
+
+q4_vision_ple_standin_token :: (hp:Qwen4Hparams,token_id:int,is_visual_embd:bool)->int #export_c #effects(all) {
+    if hp.n_ple!=1 || hp.n_vocab<1 {return -1;}
+    standin:=qwen4_ple_embd_token(hp);
+    if standin<0 || standin>=hp.n_vocab {return -1;}
+    if is_visual_embd || q4_vision_is_visual_pad(token_id) {return standin;}
+    if token_id<0 || token_id>=hp.n_vocab {return -1;}
+    return token_id;
+}
+
+q4_vision_prepare_ple_stream :: (hp:Qwen4Hparams,tokens:[]s32,is_embd_out:[]u8,ple_tokens_out:[]s32)->Q4VisionStatus #export_c #effects(all) {
+    if hp.n_ple!=1 || hp.n_vocab<1 {return Q4VisionStatus.bad_ple;}
+    standin:=qwen4_ple_embd_token(hp);
+    if standin<0 || standin>=hp.n_vocab {return Q4VisionStatus.bad_ple;}
+    n:=tokens.count;
+    if is_embd_out.count<n || ple_tokens_out.count<n {return Q4VisionStatus.bad_dims;}
+
+    for i:0..<n {
+        tok:=cast(int)tokens[i];
+        if !q4_vision_is_visual_pad(tok) && (tok<0 || tok>=hp.n_vocab) {
+            return Q4VisionStatus.bad_token_stream;
+        }
+    }
+    for i:0..<n {
+        tok:=cast(int)tokens[i];
+        if q4_vision_is_visual_pad(tok) {
+            is_embd_out[i]=1;
+            ple_tokens_out[i]=cast(s32)standin;
+        } else {
+            is_embd_out[i]=0;
+            ple_tokens_out[i]=cast(s32)tok;
+        }
+    }
+    return Q4VisionStatus.ok;
+}
