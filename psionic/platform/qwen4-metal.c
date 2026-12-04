@@ -156,6 +156,13 @@ enum {
     K_MV_Q6K,
     K_MV_BF16,
     K_MV_ANY,
+    K_P16_Q4K,
+    K_P16_Q6K,
+    K_P16_BF16,
+    K_P16_F32,
+    K_P4_BF16,
+    K_P4_Q4K,
+    K_P4_Q6K,
     K_MM_BF16,
     K_MMA_Q46,
     K_MMA_ANY,
@@ -163,6 +170,7 @@ enum {
     K_HC_NORM,
     K_HC_LO,
     K_HC_MIX,
+    K_HC_UP_MIX,
     K_HC_COMB,
     K_PLE_GATE,
     K_PLE_CONV,
@@ -180,13 +188,18 @@ enum {
     K_QSA_RED,
     K_SWIGLU,
     K_MOE_ROUTE,
+    K_MOE_RPLAN,
     K_MOE_GROUP,
     K_MOE_GATH,
+    K_MOE_GU_16R,
+    K_MOE_DN_16R,
     K_MOE_GU_DEC,
     K_MOE_DN_DEC,
     K_MOE_MMA,
     K_MOE_COMB,
+    K_MOE_HC_COMB,
     K_MTP_PREP,
+    K_MTP_COMMIT,
     K_COPY_F32,
     K_ARGMAX_S1,
     K_ARGMAX_S2,
@@ -198,6 +211,13 @@ static const char *const g_kernel_names[K_COUNT] = {
     "q4k_matvec_q6k_nb",
     "q4k_matvec_bf16_nb",
     "q4k_matvec_any_nb",
+    "q4k_proj16_q4k",
+    "q4k_proj16_q6k",
+    "q4k_proj16_bf16",
+    "q4k_proj16_f32",
+    "q4k_proj4_bf16",
+    "q4k_proj4_q4k",
+    "q4k_proj4_q6k",
     "q4k_mm_bf16_64x128",
     "q4k_mma_q4k_q6k",
     "q4k_mma_any",
@@ -205,6 +225,7 @@ static const char *const g_kernel_names[K_COUNT] = {
     "q4k_hc_norm_streams",
     "q4k_hc_lo_prep",
     "q4k_hc_mix_reduce",
+    "q4k_hc_up_mix_fused",
     "q4k_hc_combine",
     "q4k_ple_gate_norm",
     "q4k_ple_conv_add",
@@ -222,13 +243,18 @@ static const char *const g_kernel_names[K_COUNT] = {
     "q4k_qsa_gqa_reduce",
     "q4k_swiglu_batch",
     "q4k_moe_router",
+    "q4k_moe_route_plan",
     "q4k_moe_group_batch",
     "q4k_moe_gather_x",
+    "q4k_moe_gu_16r",
+    "q4k_moe_down_16r",
     "q4k_moe_gu_decode",
     "q4k_moe_down_decode",
     "q4k_moe_mma_proj",
     "q4k_moe_combine_batch",
+    "q4k_moe_hc_combine",
     "q4k_mtp_eh_prep",
+    "q4k_mtp_commit_state",
     "q4k_copy_f32",
     "q4k_argmax_s1",
     "q4k_argmax_s2"
@@ -256,6 +282,7 @@ struct Qwen4Session {
     int               disable_qsa;
     int               mtp_ready;
     int               vision_ready;
+    int               m4_slot;
 
     int               pos;
     int               mrope_pos;
@@ -307,6 +334,10 @@ struct Qwen4Session {
     int32_t           ple_prev_ring[QWEN4_MTP_RING_SLOTS][2];
     PmBuffer          mtp_h_nextn;    /* [8192] f32 */
     PmBuffer          trunk_h_batch;  /* [QWEN4_PREFILL_CHUNK, 8192] f32 */
+    int               mtp_pend_a;
+    int               mtp_pend_pos;
+    int               mtp_pend_mrope;
+    int32_t           mtp_pend_toks[4];
 
     /* Activation & workspace buffers for up to QWEN4_PREFILL_CHUNK = 512 tokens */
     PmBuffer          toks_buf;       /* [512] u32 */
@@ -967,27 +998,53 @@ static PmStatus encode_linear(Qwen4Session *s, PmBatch b, const Q4GpuWeight *w,
     const int64_t y_cnt = (int64_t)n_tok * (int64_t)rows;
 
     if (n_tok <= 8) {
-        int items = (rows + 7) / 8;
-        if (w->type == QWEN4_GGML_Q4_K || w->type == QWEN4_GGML_Q6_K || w->type == QWEN4_GGML_BF16) {
-            int ki = (w->type == QWEN4_GGML_Q4_K) ? K_MV_Q4K :
-                     (w->type == QWEN4_GGML_Q6_K ? K_MV_Q6K : K_MV_BF16);
-            PmArg args[7] = {
-                arg_i(rows), arg_i(cols), arg_i(n_tok), arg_i(add),
-                arg_v16(w->buf, w->byte_off, w_u16),
-                arg_v32(x_buf, x_off, x_cnt),
-                arg_v32(y_buf, y_off, y_cnt)
-            };
-            return pm_launch(b, s->kernels[ki], items, 128, 128, args, 7);
-        } else {
-            PmArg args[9] = {
-                arg_i(w->type), arg_i(rows), arg_i(cols), arg_i(n_tok), arg_i(add),
-                arg_v16(w->buf, w->byte_off, w_u16),
-                arg_v32(s->grids_buf, 0, QWEN4_GRID_TOTAL_U32),
-                arg_v32(x_buf, x_off, x_cnt),
-                arg_v32(y_buf, y_off, y_cnt)
-            };
-            return pm_launch(b, s->kernels[K_MV_ANY], items, 128, 128, args, 9);
+        if ((cols & 255) == 0 &&
+            (w->type == QWEN4_GGML_Q4_K || w->type == QWEN4_GGML_Q6_K ||
+             (w->type == QWEN4_GGML_BF16 && (w->byte_off & 3) == 0 && (w->nbytes & 3) == 0) ||
+             (w->type == QWEN4_GGML_F32 && (w->byte_off & 3) == 0 && (w->nbytes & 3) == 0))) {
+            int use_p4 = (rows <= 2048 && w->type != QWEN4_GGML_F32);
+            int items_p = use_p4 ? ((rows + 3) / 4) : ((rows + 15) / 16);
+            for (int b0 = 0; b0 < n_tok; b0 += 4) {
+                int tb = (b0 + 4 <= n_tok) ? 4 : (n_tok - b0);
+                int64_t xb_off = x_off + (int64_t)b0 * (int64_t)cols * 4;
+                int64_t yb_off = y_off + (int64_t)b0 * (int64_t)rows * 4;
+                int64_t xb_cnt = (int64_t)tb * (int64_t)cols;
+                int64_t yb_cnt = (int64_t)tb * (int64_t)rows;
+                PmStatus st;
+                if (w->type == QWEN4_GGML_Q4_K || w->type == QWEN4_GGML_Q6_K) {
+                    int ki = use_p4
+                        ? ((w->type == QWEN4_GGML_Q4_K) ? K_P4_Q4K : K_P4_Q6K)
+                        : ((w->type == QWEN4_GGML_Q4_K) ? K_P16_Q4K : K_P16_Q6K);
+                    PmArg args[7] = {
+                        arg_i(rows), arg_i(cols), arg_i(tb), arg_i(add),
+                        arg_v16(w->buf, w->byte_off, w_u16),
+                        arg_v32(x_buf, xb_off, xb_cnt),
+                        arg_v32(y_buf, yb_off, yb_cnt)
+                    };
+                    st = pm_launch(b, s->kernels[ki], items_p, 128, 128, args, 7);
+                } else {
+                    int ki = (w->type == QWEN4_GGML_BF16) ? (use_p4 ? K_P4_BF16 : K_P16_BF16) : K_P16_F32;
+                    PmArg args[7] = {
+                        arg_i(rows), arg_i(cols), arg_i(tb), arg_i(add),
+                        arg_v32(w->buf, w->byte_off, w->nbytes / 4),
+                        arg_v32(x_buf, xb_off, xb_cnt),
+                        arg_v32(y_buf, yb_off, yb_cnt)
+                    };
+                    st = pm_launch(b, s->kernels[ki], items_p, 128, 128, args, 7);
+                }
+                if (st != PM_OK) return st;
+            }
+            return PM_OK;
         }
+        int items = (rows + 7) / 8;
+        PmArg args[9] = {
+            arg_i(w->type), arg_i(rows), arg_i(cols), arg_i(n_tok), arg_i(add),
+            arg_v16(w->buf, w->byte_off, w_u16),
+            arg_v32(s->grids_buf, 0, QWEN4_GRID_TOTAL_U32),
+            arg_v32(x_buf, x_off, x_cnt),
+            arg_v32(y_buf, y_off, y_cnt)
+        };
+        return pm_launch(b, s->kernels[K_MV_ANY], items, 128, 128, args, 9);
     }
 
     if (w->type == QWEN4_GGML_BF16 && add == 0 && ((w->byte_off & 3) == 0)) {
@@ -1048,6 +1105,7 @@ static PmStatus encode_hc_mix(Qwen4Session *s, PmBatch b, int n_tok,
     };
     st = pm_launch(b, s->kernels[K_HC_NORM], (int64_t)n_tok * hc, 256, 256, a_norm, 7);
     if (st != PM_OK) return st;
+    pm_barrier(b);
 
     int in_stride = lowrank;
     int split_inj = 0;
@@ -1064,6 +1122,24 @@ static PmStatus encode_hc_mix(Qwen4Session *s, PmBatch b, int n_tok,
             if (st != PM_OK) return st;
         }
     }
+    pm_barrier(b);
+
+    if (n_tok <= 4 && lowrank == 256 && hc == 4 && w_up && w_up->present &&
+        w_up->type == QWEN4_GGML_BF16 && (w_up->byte_off & 3) == 0 && (w_up->nbytes & 3) == 0) {
+        PmArg a_up_mix[11] = {
+            arg_i(n_tok), arg_i(dim), arg_i(in_stride), arg_i(has_inject), arg_i(split_inj),
+            arg_v32(s->hc_lo_inj_buf, 0, (int64_t)n_tok * in_stride),
+            arg_v32(s->hc_inj_sep_buf, 0, (int64_t)n_tok * hc),
+            arg_v32(w_up->buf, w_up->byte_off, w_up->nbytes / 4),
+            arg_v32(s->hc_xn_buf, 0, (int64_t)n_tok * hc_dim),
+            arg_v32(s->hc_inj_buf, 0, (int64_t)n_tok * hc),
+            arg_v32(mixed_out, mixed_off, (int64_t)n_tok * dim)
+        };
+        st = pm_launch(b, s->kernels[K_HC_UP_MIX], (dim + 3) / 4, 128, 128, a_up_mix, 11);
+        if (st != PM_OK) return st;
+        pm_barrier(b);
+        return PM_OK;
+    }
 
     PmArg a_lo[10] = {
         arg_i(n_tok), arg_i(lowrank), arg_i(hc), arg_i(in_stride), arg_i(has_inject), arg_i(split_inj),
@@ -1074,9 +1150,11 @@ static PmStatus encode_hc_mix(Qwen4Session *s, PmBatch b, int n_tok,
     };
     st = pm_launch(b, s->kernels[K_HC_LO], n_tok, 256, 256, a_lo, 10);
     if (st != PM_OK) return st;
+    pm_barrier(b);
 
     st = encode_linear(s, b, w_up, s->hc_lo_buf, 0, s->hc_gate_buf, 0, n_tok, 0);
     if (st != PM_OK) return st;
+    pm_barrier(b);
 
     PmArg a_mix[6] = {
         arg_i(n_tok), arg_i(dim), arg_i(hc),
@@ -1084,7 +1162,10 @@ static PmStatus encode_hc_mix(Qwen4Session *s, PmBatch b, int n_tok,
         arg_v32(s->hc_gate_buf, 0, (int64_t)n_tok * hc_dim),
         arg_v32(mixed_out, mixed_off, (int64_t)n_tok * dim)
     };
-    return pm_launch(b, s->kernels[K_HC_MIX], n_tok, 256, 256, a_mix, 6);
+    st = pm_launch(b, s->kernels[K_HC_MIX], (int64_t)n_tok * ((dim + 255) / 256), 256, 256, a_mix, 6);
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+    return PM_OK;
 }
 
 static PmStatus encode_hc_combine(Qwen4Session *s, PmBatch b, int n_tok, PmBuffer res_hc_buf, int64_t res_hc_off) {
@@ -1096,7 +1177,10 @@ static PmStatus encode_hc_combine(Qwen4Session *s, PmBatch b, int n_tok, PmBuffe
         arg_v32(s->block_out_buf, 0, (int64_t)n_tok * dim),
         arg_v32(res_hc_buf, res_hc_off, (int64_t)n_tok * dim * hc)
     };
-    return pm_launch(b, s->kernels[K_HC_COMB], n_tok, 256, 256, args, 6);
+    PmStatus st = pm_launch(b, s->kernels[K_HC_COMB], (int64_t)n_tok * ((dim + 255) / 256), 256, 256, args, 6);
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+    return PM_OK;
 }
 
 static PmStatus encode_qsa_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L,
@@ -1121,6 +1205,7 @@ static PmStatus encode_qsa_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     if (st != PM_OK) return st;
     st = encode_linear(s, b, &L->indexer_q_proj, s->cur_x_buf, 0, s->idx_q_raw, 0, n_tok, 0);
     if (st != PM_OK) return st;
+    pm_barrier(b);
 
     int64_t kv_cap_u16 = (int64_t)s->max_ctx * n_head_kv * 256;
     PmArg a_prep[16] = {
@@ -1135,14 +1220,13 @@ static PmStatus encode_qsa_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
         arg_v32(s->attn_q_rot, 0, (int64_t)n_tok * n_head * 256),
         arg_v16(qs->k_cache_bf16, 0, kv_cap_u16)
     };
-    /* Wait: q4k_attn_qk_prep_store has 17 args after item (v_cache_bf16 is 17th)! */
     PmArg a_prep17[17];
     memcpy(a_prep17, a_prep, sizeof(a_prep));
     a_prep17[16] = arg_v16(qs->v_cache_bf16, 0, kv_cap_u16);
     st = pm_launch(b, s->kernels[K_ATTN_PREP], (int64_t)n_tok * (n_head + 2 * n_head_kv), 32, 128, a_prep17, 17);
     if (st != PM_OK) return st;
 
-    /* QSA 1024-slot ring write + newly completed 4-token blocks pool */
+    /* Concurrent in same wave: QSA 1024-slot ring write + rotated indexer queries [n_tok, 4, 128] */
     PmArg a_ring[6] = {
         arg_i(n_tok), arg_i(pos_base),
         arg_v32(s->idx_k_raw, 0, (int64_t)n_tok * 128),
@@ -1152,6 +1236,19 @@ static PmStatus encode_qsa_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     };
     st = pm_launch(b, s->kernels[K_QSA_RING], n_tok, 128, 128, a_ring, 6);
     if (st != PM_OK) return st;
+
+    PmArg a_qp[8] = {
+        arg_i(n_tok), arg_i(s1), arg_i(s2), arg_f(theta), arg_f(eps),
+        arg_v32(s->idx_q_raw, 0, (int64_t)n_tok * 512),
+        arg_v32(s->f32_weights_buf, L->indexer_q_norm.f32_off, 128),
+        arg_v32(mrope_buf, mrope_off, (int64_t)n_tok * 3)
+    };
+    PmArg a_qp9[9];
+    memcpy(a_qp9, a_qp, sizeof(a_qp));
+    a_qp9[8] = arg_v32(s->idx_q_rot, 0, (int64_t)n_tok * 512);
+    st = pm_launch(b, s->kernels[K_QSA_QPREP], (int64_t)n_tok * 4, 32, 128, a_qp9, 9);
+    if (st != PM_OK) return st;
+    pm_barrier(b);
 
     int b_start = pos_base / 4;
     int b_end = (pos_base + n_tok) / 4;
@@ -1166,20 +1263,8 @@ static PmStatus encode_qsa_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
         };
         st = pm_launch(b, s->kernels[K_QSA_POOL], nb_pool, 128, 128, a_pool, 10);
         if (st != PM_OK) return st;
+        pm_barrier(b);
     }
-
-    /* Prepare rotated indexer queries [n_tok, 4, 128] */
-    PmArg a_qp[8] = {
-        arg_i(n_tok), arg_i(s1), arg_i(s2), arg_f(theta), arg_f(eps),
-        arg_v32(s->idx_q_raw, 0, (int64_t)n_tok * 512),
-        arg_v32(s->f32_weights_buf, L->indexer_q_norm.f32_off, 128),
-        arg_v32(mrope_buf, mrope_off, (int64_t)n_tok * 3)
-    };
-    PmArg a_qp9[9];
-    memcpy(a_qp9, a_qp, sizeof(a_qp));
-    a_qp9[8] = arg_v32(s->idx_q_rot, 0, (int64_t)n_tok * 512);
-    st = pm_launch(b, s->kernels[K_QSA_QPREP], (int64_t)n_tok * 4, 32, 128, a_qp9, 9);
-    if (st != PM_OK) return st;
 
     /* Score & select top-512 blocks + causal tail in bounded windows of QWEN4_SCORE_BATCH = 64 tokens */
     for (int sub0 = 0; sub0 < n_tok; sub0 += QWEN4_SCORE_BATCH) {
@@ -1198,6 +1283,7 @@ static PmStatus encode_qsa_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
             };
             st = pm_launch(b, s->kernels[K_QSA_SCORE], (int64_t)tg_tok * b_tiles, 128, 128, a_sc, 7);
             if (st != PM_OK) return st;
+            pm_barrier(b);
         }
 
         PmArg a_tk[8] = {
@@ -1208,6 +1294,7 @@ static PmStatus encode_qsa_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
         };
         st = pm_launch(b, s->kernels[K_QSA_TOPK], sub_n, 256, 256, a_tk, 8);
         if (st != PM_OK) return st;
+        pm_barrier(b);
     }
 
     /* Gather-indexed GQA FlashDecoding (n_splits=8 for decode/MTP n_tok<=16, n_splits=1 for chunked prefill!) */
@@ -1227,6 +1314,7 @@ static PmStatus encode_qsa_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     };
     st = pm_launch(b, s->kernels[K_QSA_GQA], (int64_t)n_tok * 2 * n_splits, 256, 256, a_gqa, 15);
     if (st != PM_OK) return st;
+    pm_barrier(b);
 
     if (n_splits > 1) {
         PmArg a_red[6] = {
@@ -1238,9 +1326,13 @@ static PmStatus encode_qsa_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
         };
         st = pm_launch(b, s->kernels[K_QSA_RED], (int64_t)n_tok * 16, 256, 256, a_red, 6);
         if (st != PM_OK) return st;
+        pm_barrier(b);
     }
 
-    return encode_linear(s, b, &L->attn_output, s->attn_cur_buf, 0, s->block_out_buf, 0, n_tok, 0);
+    st = encode_linear(s, b, &L->attn_output, s->attn_cur_buf, 0, s->block_out_buf, 0, n_tok, 0);
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+    return PM_OK;
 }
 
 static PmStatus encode_gdn_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L, int n_tok, int save_ring) {
@@ -1283,6 +1375,7 @@ static PmStatus encode_gdn_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
         st = encode_linear(s, b, &L->ssm_alpha, s->cur_x_buf, 0, s->alpha_sep_buf, 0, n_tok, 0);
         if (st != PM_OK) return st;
     }
+    pm_barrier(b);
 
     PmArg a_conv[9] = {
         arg_i(n_tok), arg_i(8192), arg_i(qkv_stride), arg_i(save_ring),
@@ -1294,6 +1387,7 @@ static PmStatus encode_gdn_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     };
     st = pm_launch(b, s->kernels[K_GDN_CONV], 32, 256, 256, a_conv, 9);
     if (st != PM_OK) return st;
+    pm_barrier(b);
 
     PmArg a_l2[4] = {
         arg_i(n_tok), arg_f(eps),
@@ -1302,6 +1396,7 @@ static PmStatus encode_gdn_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     };
     st = pm_launch(b, s->kernels[K_GDN_L2], (int64_t)n_tok * 32, 32, 128, a_l2, 4);
     if (st != PM_OK) return st;
+    pm_barrier(b);
 
     PmArg a_rec[14] = {
         arg_i(n_tok), arg_i(1), arg_i(ba_stride), arg_i(split_ba), arg_i(save_ring),
@@ -1317,6 +1412,7 @@ static PmStatus encode_gdn_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     };
     st = pm_launch(b, s->kernels[K_GDN_REC], 256, 128, 128, a_rec, 14);
     if (st != PM_OK) return st;
+    pm_barrier(b);
 
     PmArg a_ng[8] = {
         arg_i(n_tok), arg_i(z_stride), arg_i(z_off), arg_f(eps),
@@ -1327,8 +1423,12 @@ static PmStatus encode_gdn_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     };
     st = pm_launch(b, s->kernels[K_GDN_NORM], (int64_t)n_tok * 32, 32, 128, a_ng, 8);
     if (st != PM_OK) return st;
+    pm_barrier(b);
 
-    return encode_linear(s, b, &L->ssm_out, s->gdn_gated, 0, s->block_out_buf, 0, n_tok, 0);
+    st = encode_linear(s, b, &L->ssm_out, s->gdn_gated, 0, s->block_out_buf, 0, n_tok, 0);
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+    return PM_OK;
 }
 
 static PmStatus encode_ple_subblock(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L,
@@ -1343,6 +1443,7 @@ static PmStatus encode_ple_subblock(Qwen4Session *s, PmBatch b, const Q4LayerGpu
     if (st != PM_OK) return st;
     st = encode_linear(s, b, &L->ple_value, s->ple_emb_buf, 0, s->ple_val_buf, 0, n_tok, 0);
     if (st != PM_OK) return st;
+    pm_barrier(b);
 
     PmArg a_gn[12] = {
         arg_i(n_tok), arg_i(dim), arg_i(hc), arg_f(eps),
@@ -1357,6 +1458,7 @@ static PmStatus encode_ple_subblock(Qwen4Session *s, PmBatch b, const Q4LayerGpu
     };
     st = pm_launch(b, s->kernels[K_PLE_GATE], (int64_t)n_tok * hc, 256, 256, a_gn, 12);
     if (st != PM_OK) return st;
+    pm_barrier(b);
 
     PmArg a_cv[9] = {
         arg_i(n_tok), arg_i(hc_dim), arg_i(save_ring),
@@ -1367,84 +1469,148 @@ static PmStatus encode_ple_subblock(Qwen4Session *s, PmBatch b, const Q4LayerGpu
         arg_v32(save_ring ? s->ple_conv_ring : s->dummy_buf, 0, save_ring ? (QWEN4_MTP_RING_SLOTS * hc_dim * 9) : 4),
         arg_v32(res_hc_buf, 0, (int64_t)n_tok * hc_dim)
     };
-    return pm_launch(b, s->kernels[K_PLE_CONV], (hc_dim + 255) / 256, 256, 256, a_cv, 9);
+    st = pm_launch(b, s->kernels[K_PLE_CONV], (hc_dim + 255) / 256, 256, 256, a_cv, 9);
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+    return PM_OK;
 }
 
-static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L, int il, int n_tok) {
+static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L, int il, int n_tok,
+                                 PmBuffer res_hc_buf, int64_t res_hc_off) {
     const Qwen4GGUFHParams *hp = &s->gguf.hp;
     const int dim = (int)hp->n_embd;
+    const int hc = (int)hp->hc_count;
     const int n_used = (int)hp->n_expert_used;
     const int n_ff_exp = (int)(hp->n_ff_exp_arr[il] > 0 ? hp->n_ff_exp_arr[il] : hp->n_ff_exp);
     const int n_ff_sh = (int)hp->n_ff_shexp;
     const float scale = hp->has_expert_weights_scale ? hp->expert_weights_scale : 1.0f;
     const int total_slots = n_tok * n_used;
+    const int sh_tot = n_tok * n_ff_sh;
     PmStatus st;
 
+    /* Wave M1 (CONCURRENT): router gate_inp || shexp_gate || shexp_up */
     st = encode_linear(s, b, &L->ffn_gate_inp, s->cur_x_buf, 0, s->router_logits, 0, n_tok, 0);
     if (st != PM_OK) return st;
-
-    PmArg a_rt[10] = {
-        arg_i(n_tok), arg_i(dim), arg_i(n_used), arg_f(scale),
-        arg_v32(s->router_logits, 0, (int64_t)n_tok * 256),
-        arg_v32(s->cur_x_buf, 0, (int64_t)n_tok * dim),
-        arg_v32(s->f32_weights_buf, L->ffn_gate_inp_shexp.f32_off, dim),
-        arg_v32(s->route_ids, 0, total_slots),
-        arg_v32(s->route_wts, 0, total_slots),
-        arg_v32(s->shexp_scale, 0, n_tok)
-    };
-    st = pm_launch(b, s->kernels[K_MOE_ROUTE], n_tok, 256, 256, a_rt, 10);
+    st = encode_linear(s, b, &L->ffn_gate_shexp, s->cur_x_buf, 0, s->shexp_gate, 0, n_tok, 0);
     if (st != PM_OK) return st;
-
-    PmArg a_grp[12] = {
-        arg_i(n_tok), arg_i(n_used), arg_i(n_ff_exp), arg_i(dim),
-        arg_v32(s->route_ids, 0, total_slots),
-        arg_v32(s->exp_cnt, 0, 256),
-        arg_v32(s->exp_off, 0, 256),
-        arg_v32(s->gather_tok, 0, total_slots),
-        arg_v32(s->scatter_slot, 0, total_slots),
-        arg_v32(s->active_exp, 0, 256),
-        arg_v32(s->mma_tiles, 0, 512),
-        arg_v32(s->indirect_buf, 0, 12)
-    };
-    st = pm_launch(b, s->kernels[K_MOE_GROUP], 1, 256, 256, a_grp, 12);
+    st = encode_linear(s, b, &L->ffn_up_shexp, s->cur_x_buf, 0, s->shexp_up, 0, n_tok, 0);
     if (st != PM_OK) return st;
+    pm_barrier(b);
 
-    PmArg a_gath[5] = {
-        arg_i(total_slots), arg_i(dim),
-        arg_v32(s->cur_x_buf, 0, (int64_t)n_tok * dim),
-        arg_v32(s->gather_tok, 0, total_slots),
-        arg_v32(s->moe_x_grp, 0, (int64_t)total_slots * dim)
-    };
-    st = pm_launch(b, s->kernels[K_MOE_GATH], total_slots, 256, 256, a_gath, 5);
-    if (st != PM_OK) return st;
+    if (n_tok <= 8 && n_used == 8) {
+        /* Wave M2 (CONCURRENT): fused warp-parallel top-8 route + <=4-chunk group plan || shexp SwiGLU */
+        PmArg a_rp[16] = {
+            arg_i(n_tok), arg_i(dim), arg_i(n_used), arg_i(n_ff_exp), arg_i(dim), arg_f(scale),
+            arg_v32(s->router_logits, 0, (int64_t)n_tok * 256),
+            arg_v32(s->cur_x_buf, 0, (int64_t)n_tok * dim),
+            arg_v32(s->f32_weights_buf, L->ffn_gate_inp_shexp.f32_off, dim),
+            arg_v32(s->route_ids, 0, total_slots),
+            arg_v32(s->route_wts, 0, total_slots),
+            arg_v32(s->shexp_scale, 0, n_tok),
+            arg_v32(s->gather_tok, 0, total_slots),
+            arg_v32(s->scatter_slot, 0, total_slots),
+            arg_v32(s->active_exp, 0, 512),
+            arg_v32(s->indirect_buf, 0, 12)
+        };
+        st = pm_launch(b, s->kernels[K_MOE_RPLAN], 1, 256, 256, a_rp, 16);
+        if (st != PM_OK) return st;
 
-    if (n_tok <= 8) {
-        int max_gu_items = total_slots * ((n_ff_exp + 7) / 8);
-        PmArg a_gu[9] = {
+        PmArg a_sw[4] = {
+            arg_i(sh_tot),
+            arg_v32(s->shexp_gate, 0, sh_tot),
+            arg_v32(s->shexp_up, 0, sh_tot),
+            arg_v32(s->shexp_swiglu, 0, sh_tot)
+        };
+        st = pm_launch(b, s->kernels[K_SWIGLU], (sh_tot + 255) / 256, 256, 256, a_sw, 4);
+        if (st != PM_OK) return st;
+        pm_barrier(b);
+
+        /* Wave M3 (CONCURRENT): 16-row/TG routed gate+up SwiGLU || shexp_down */
+        int max_gu_items = total_slots * ((n_ff_exp + 15) / 16);
+        PmArg a_gu[10] = {
             arg_i(L->ffn_gate_exps.type), arg_i(n_ff_exp), arg_i(dim),
-            arg_v32(s->active_exp, 0, 256),
+            arg_v32(s->active_exp, 0, 512),
+            arg_v32(s->gather_tok, 0, total_slots),
             arg_v16(L->ffn_gate_exps.buf, L->ffn_gate_exps.byte_off, L->ffn_gate_exps.nbytes / 2),
             arg_v16(L->ffn_up_exps.buf, L->ffn_up_exps.byte_off, L->ffn_up_exps.nbytes / 2),
             arg_v32(s->grids_buf, 0, QWEN4_GRID_TOTAL_U32),
-            arg_v32(s->moe_x_grp, 0, (int64_t)total_slots * dim),
+            arg_v32(s->cur_x_buf, 0, (int64_t)n_tok * dim),
             arg_v32(s->moe_swiglu_grp, 0, (int64_t)total_slots * n_ff_exp)
         };
-        st = pm_launch_indirect(b, s->kernels[K_MOE_GU_DEC], max_gu_items, s->indirect_buf, 0, 128, a_gu, 9);
+        st = pm_launch_indirect(b, s->kernels[K_MOE_GU_16R], max_gu_items, s->indirect_buf, 0, 128, a_gu, 10);
         if (st != PM_OK) return st;
 
-        int max_dn_items = total_slots * ((dim + 7) / 8);
+        st = encode_linear(s, b, &L->ffn_down_shexp, s->shexp_swiglu, 0, s->shexp_out, 0, n_tok, 0);
+        if (st != PM_OK) return st;
+        pm_barrier(b);
+
+        /* Wave M4: 16-row/TG routed down_exps */
+        int max_dn_items = total_slots * ((dim + 15) / 16);
         PmArg a_dn[9] = {
             arg_i(L->ffn_down_exps.type), arg_i(dim), arg_i(n_ff_exp),
-            arg_v32(s->active_exp, 0, 256),
+            arg_v32(s->active_exp, 0, 512),
             arg_v32(s->scatter_slot, 0, total_slots),
             arg_v16(L->ffn_down_exps.buf, L->ffn_down_exps.byte_off, L->ffn_down_exps.nbytes / 2),
             arg_v32(s->grids_buf, 0, QWEN4_GRID_TOTAL_U32),
             arg_v32(s->moe_swiglu_grp, 0, (int64_t)total_slots * n_ff_exp),
             arg_v32(s->moe_slot_out, 0, (int64_t)total_slots * dim)
         };
-        st = pm_launch_indirect(b, s->kernels[K_MOE_DN_DEC], max_dn_items, s->indirect_buf, 12, 128, a_dn, 9);
+        st = pm_launch_indirect(b, s->kernels[K_MOE_DN_16R], max_dn_items, s->indirect_buf, 12, 128, a_dn, 9);
         if (st != PM_OK) return st;
+        pm_barrier(b);
     } else {
+        /* Prefill (n_tok > 8): hybrid 16-row decode for sparse experts (1 <= ce <= 8) + 64x32x32 MMA for dense (ce > 8) */
+        PmArg a_rt[10] = {
+            arg_i(n_tok), arg_i(dim), arg_i(n_used), arg_f(scale),
+            arg_v32(s->router_logits, 0, (int64_t)n_tok * 256),
+            arg_v32(s->cur_x_buf, 0, (int64_t)n_tok * dim),
+            arg_v32(s->f32_weights_buf, L->ffn_gate_inp_shexp.f32_off, dim),
+            arg_v32(s->route_ids, 0, total_slots),
+            arg_v32(s->route_wts, 0, total_slots),
+            arg_v32(s->shexp_scale, 0, n_tok)
+        };
+        st = pm_launch(b, s->kernels[K_MOE_ROUTE], n_tok, 256, 256, a_rt, 10);
+        if (st != PM_OK) return st;
+
+        PmArg a_sw[4] = {
+            arg_i(sh_tot),
+            arg_v32(s->shexp_gate, 0, sh_tot),
+            arg_v32(s->shexp_up, 0, sh_tot),
+            arg_v32(s->shexp_swiglu, 0, sh_tot)
+        };
+        st = pm_launch(b, s->kernels[K_SWIGLU], (sh_tot + 255) / 256, 256, 256, a_sw, 4);
+        if (st != PM_OK) return st;
+        pm_barrier(b);
+
+        PmArg a_grp[12] = {
+            arg_i(n_tok), arg_i(n_used), arg_i(n_ff_exp), arg_i(dim),
+            arg_v32(s->route_ids, 0, total_slots),
+            arg_v32(s->exp_cnt, 0, 256),
+            arg_v32(s->exp_off, 0, 256),
+            arg_v32(s->gather_tok, 0, total_slots),
+            arg_v32(s->scatter_slot, 0, total_slots),
+            arg_v32(s->active_exp, 0, 512),
+            arg_v32(s->mma_tiles, 0, 512),
+            arg_v32(s->indirect_buf, 0, 12)
+        };
+        st = pm_launch(b, s->kernels[K_MOE_GROUP], 1, 256, 256, a_grp, 12);
+        if (st != PM_OK) return st;
+
+        st = encode_linear(s, b, &L->ffn_down_shexp, s->shexp_swiglu, 0, s->shexp_out, 0, n_tok, 0);
+        if (st != PM_OK) return st;
+        pm_barrier(b);
+
+        /* Gather moe_x_grp then run batch-size-invariant 64x32x32 MMA for all active experts */
+        PmArg a_gath[5] = {
+            arg_i(total_slots), arg_i(dim),
+            arg_v32(s->cur_x_buf, 0, (int64_t)n_tok * dim),
+            arg_v32(s->gather_tok, 0, total_slots),
+            arg_v32(s->moe_x_grp, 0, (int64_t)total_slots * dim)
+        };
+        st = pm_launch(b, s->kernels[K_MOE_GATH], total_slots, 256, 256, a_gath, 5);
+        if (st != PM_OK) return st;
+        pm_barrier(b);
+
         int max_mma_tiles = 256 + (total_slots + 63) / 64;
         int max_gu_mma = max_mma_tiles * ((n_ff_exp + 31) / 32);
         PmArg a_mg[13] = {
@@ -1461,6 +1627,7 @@ static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
         };
         st = pm_launch_indirect(b, s->kernels[K_MOE_MMA], max_gu_mma, s->indirect_buf, 24, 128, a_mg, 13);
         if (st != PM_OK) return st;
+        pm_barrier(b);
 
         PmArg a_mu[13] = {
             arg_i(1), arg_i(L->ffn_up_exps.type), arg_i(n_ff_exp), arg_i(dim),
@@ -1476,6 +1643,7 @@ static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
         };
         st = pm_launch_indirect(b, s->kernels[K_MOE_MMA], max_gu_mma, s->indirect_buf, 24, 128, a_mu, 13);
         if (st != PM_OK) return st;
+        pm_barrier(b);
 
         int max_dn_mma = max_mma_tiles * ((dim + 31) / 32);
         PmArg a_md[13] = {
@@ -1492,36 +1660,23 @@ static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
         };
         st = pm_launch_indirect(b, s->kernels[K_MOE_MMA], max_dn_mma, s->indirect_buf, 36, 128, a_md, 13);
         if (st != PM_OK) return st;
+        pm_barrier(b);
     }
 
-    /* Shared expert SwiGLU */
-    st = encode_linear(s, b, &L->ffn_gate_shexp, s->cur_x_buf, 0, s->shexp_gate, 0, n_tok, 0);
-    if (st != PM_OK) return st;
-    st = encode_linear(s, b, &L->ffn_up_shexp, s->cur_x_buf, 0, s->shexp_up, 0, n_tok, 0);
-    if (st != PM_OK) return st;
-
-    int sh_tot = n_tok * n_ff_sh;
-    PmArg a_sw[4] = {
-        arg_i(sh_tot),
-        arg_v32(s->shexp_gate, 0, sh_tot),
-        arg_v32(s->shexp_up, 0, sh_tot),
-        arg_v32(s->shexp_swiglu, 0, sh_tot)
-    };
-    st = pm_launch(b, s->kernels[K_SWIGLU], (sh_tot + 255) / 256, 256, 256, a_sw, 4);
-    if (st != PM_OK) return st;
-
-    st = encode_linear(s, b, &L->ffn_down_shexp, s->shexp_swiglu, 0, s->shexp_out, 0, n_tok, 0);
-    if (st != PM_OK) return st;
-
-    PmArg a_cb[8] = {
-        arg_i(n_tok), arg_i(dim), arg_i(n_used),
+    /* Wave M5: Fused multi-TG MoE weighted combine + Hyper-Connection residual injection */
+    PmArg a_cb[10] = {
+        arg_i(n_tok), arg_i(dim), arg_i(n_used), arg_i(hc),
         arg_v32(s->route_wts, 0, total_slots),
         arg_v32(s->moe_slot_out, 0, (int64_t)total_slots * dim),
         arg_v32(s->shexp_scale, 0, n_tok),
         arg_v32(s->shexp_out, 0, (int64_t)n_tok * dim),
-        arg_v32(s->block_out_buf, 0, (int64_t)n_tok * dim)
+        arg_v32(s->hc_inj_buf, 0, (int64_t)n_tok * hc),
+        arg_v32(res_hc_buf, res_hc_off, (int64_t)n_tok * dim * hc)
     };
-    return pm_launch(b, s->kernels[K_MOE_COMB], n_tok, 256, 256, a_cb, 8);
+    st = pm_launch(b, s->kernels[K_MOE_HC_COMB], (int64_t)n_tok * ((dim + 255) / 256), 256, 256, a_cb, 10);
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+    return PM_OK;
 }
 
 static PmStatus encode_copy_f32(Qwen4Session *s, PmBatch b,
@@ -1547,6 +1702,7 @@ static PmStatus encode_argmax_rows(Qwen4Session *s, PmBatch b, PmBuffer logits_b
     };
     PmStatus st = pm_launch(b, s->kernels[K_ARGMAX_S1], (int64_t)n_rows * nb, 256, 256, a1, 6);
     if (st != PM_OK) return st;
+    pm_barrier(b);
 
     PmArg a2[6] = {
         arg_i(n_rows), arg_i(n_vocab), arg_i(nb),
@@ -1554,7 +1710,39 @@ static PmStatus encode_argmax_rows(Qwen4Session *s, PmBatch b, PmBuffer logits_b
         arg_v32(s->argmax_pidx, 0, n_rows * nb),
         arg_v32(s->argmax_out, 0, n_rows)
     };
-    return pm_launch(b, s->kernels[K_ARGMAX_S2], n_rows, 1, 32, a2, 6);
+    st = pm_launch(b, s->kernels[K_ARGMAX_S2], n_rows, 1, 32, a2, 6);
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+    return PM_OK;
+}
+
+static PmStatus encode_mtp_commit(Qwen4Session *s, PmBatch b, int do_rb, int a_slot, int h_slot) {
+    const Qwen4GGUFHParams *hp = &s->gguf.hp;
+    const int hc_dim = (int)(hp->n_embd * hp->hc_count);
+    const int V = (int)hp->n_vocab;
+    const int has_ple = (hp->n_ple == 1) ? 1 : 0;
+    const int64_t ssm_per = 32 * 128 * 128;
+    const int64_t conv_per = 8192 * 3;
+    const int64_t ple_per = 8192 * 9;
+    int64_t total_elems = (int64_t)hc_dim + (int64_t)V;
+    if (do_rb) {
+        total_elems += (int64_t)s->n_gdn * (ssm_per + conv_per) + (has_ple ? ple_per : 0);
+    }
+    PmArg args[18] = {
+        arg_i(hc_dim), arg_i(V), arg_i(do_rb), arg_i(a_slot), arg_i(h_slot),
+        arg_i(s->n_gdn), arg_i(QWEN4_MTP_RING_SLOTS), arg_i(has_ple),
+        arg_v32(s->trunk_h_batch, 0, (int64_t)QWEN4_PREFILL_CHUNK * hc_dim),
+        arg_v32(s->mtp_h_nextn, 0, hc_dim),
+        arg_v32(s->verify_logits, 0, (int64_t)QWEN4_MTP_RING_SLOTS * V),
+        arg_v32(s->logits_buf, 0, V),
+        arg_v32(s->gdn_ssm_ring, 0, (int64_t)s->n_gdn * QWEN4_MTP_RING_SLOTS * ssm_per),
+        arg_v32(s->gdn_ssm_buf, 0, (int64_t)s->n_gdn * ssm_per),
+        arg_v32(s->gdn_conv_ring, 0, (int64_t)s->n_gdn * QWEN4_MTP_RING_SLOTS * conv_per),
+        arg_v32(s->gdn_conv_buf, 0, (int64_t)s->n_gdn * conv_per),
+        arg_v32(s->ple_conv_ring, 0, (int64_t)QWEN4_MTP_RING_SLOTS * ple_per),
+        arg_v32(s->ple_conv_buf, 0, ple_per)
+    };
+    return pm_launch(b, s->kernels[K_MTP_COMMIT], (total_elems + 1023) / 1024, 256, 256, args, 18);
 }
 
 /* ---- MTP (`blk.40.nextn`) Forward Helper ---- */
@@ -1591,7 +1779,7 @@ static int run_mtp_chunk(Qwen4Session *s, const int32_t *tokens, const Qwen4Mrop
     }
 
     PmBatch b = NULL;
-    if (pm_begin(&b) != PM_OK) { sess_err(s, "pm_begin MTP failed: %s", pm_log()); return -1; }
+    if (pm_begin_concurrent_slot(&b, s->m4_slot++ & 1) != PM_OK) { sess_err(s, "pm_begin MTP failed: %s", pm_log()); return -1; }
     PmStatus st;
 
     /* Lookup tok_embd [n_tok, dim] */
@@ -1606,6 +1794,7 @@ static int run_mtp_chunk(Qwen4Session *s, const int32_t *tokens, const Qwen4Mrop
         arg_v32(s->res_hc_buf, 0, (int64_t)n_tok * hc_dim)
     };
     st = pm_launch(b, s->kernels[K_EMBED_HC], n_tok, 256, 256, a_emb, 12);
+    if (st == PM_OK) pm_barrier(b);
 
     /* Per-stream [e_norm ; h_norm_s] -> nextn.eh_proj -> res_hc_buf [n_tok * 4, 2048] */
     if (st == PM_OK) {
@@ -1618,9 +1807,11 @@ static int run_mtp_chunk(Qwen4Session *s, const int32_t *tokens, const Qwen4Mrop
             arg_v32(s->mtp_eh_cat, 0, (int64_t)n_tok * hc * (2 * dim))
         };
         st = pm_launch(b, s->kernels[K_MTP_PREP], (int64_t)n_tok * hc, 256, 256, a_mp, 9);
+        if (st == PM_OK) pm_barrier(b);
     }
     if (st == PM_OK) {
         st = encode_linear(s, b, &L->nextn_eh_proj, s->mtp_eh_cat, 0, s->res_hc_buf, 0, n_tok * hc, 0);
+        if (st == PM_OK) pm_barrier(b);
     }
 
     /* blk.40 QSA + MoE */
@@ -1637,8 +1828,7 @@ static int run_mtp_chunk(Qwen4Session *s, const int32_t *tokens, const Qwen4Mrop
                            &L->hc_ffn_norm, &L->hc_ffn_down_inject, &L->hc_ffn_down, &L->hc_ffn_inject, &L->hc_ffn_up,
                            1, s->cur_x_buf, 0);
     }
-    if (st == PM_OK) st = encode_moe_layer(s, b, L, mtp_il, n_tok);
-    if (st == PM_OK) st = encode_hc_combine(s, b, n_tok, s->res_hc_buf, 0);
+    if (st == PM_OK) st = encode_moe_layer(s, b, L, mtp_il, n_tok, s->res_hc_buf, 0);
 
     if (st == PM_OK && opt_h_out_buf) {
         st = encode_copy_f32(s, b, s->res_hc_buf, (int64_t)(n_tok - 1) * hc_dim * 4, opt_h_out_buf, opt_h_out_off, hc_dim);
@@ -1654,6 +1844,7 @@ static int run_mtp_chunk(Qwen4Session *s, const int32_t *tokens, const Qwen4Mrop
             st = encode_linear(s, b, &s->w_output, s->cur_x_buf, 0, out_logits_buf, out_logits_off, lg_tok, 0);
         }
         if (st == PM_OK && compute_logits_mode == 3) {
+            pm_barrier(b);
             st = encode_argmax_rows(s, b, out_logits_buf, out_logits_off, 1);
         }
     }
@@ -1738,9 +1929,9 @@ static int run_trunk_chunk(Qwen4Session *s,
         memcpy(pm_contents(s->ov_embd_buf), opt_ov_dense, (size_t)n_tok * (size_t)dim * sizeof(float));
     }
 
-    /* 3. Encode 40-layer trunk command buffer */
+    /* 3. Encode 40-layer trunk command buffer on Metal 4 concurrent queue */
     PmBatch b = NULL;
-    if (pm_begin(&b) != PM_OK) { sess_err(s, "pm_begin failed: %s", pm_log()); return -1; }
+    if (pm_begin_concurrent_slot(&b, s->m4_slot++ & 1) != PM_OK) { sess_err(s, "pm_begin failed: %s", pm_log()); return -1; }
     PmStatus st;
 
     PmArg a_emb[12] = {
@@ -1754,6 +1945,7 @@ static int run_trunk_chunk(Qwen4Session *s,
         arg_v32(s->res_hc_buf, 0, (int64_t)n_tok * hc_dim)
     };
     st = pm_launch(b, s->kernels[K_EMBED_HC], n_tok, 256, 256, a_emb, 12);
+    if (st == PM_OK) pm_barrier(b);
 
     for (int il = 0; il < (int)hp->n_layer && st == PM_OK; il++) {
         const Q4LayerGpu *L = &s->layers[il];
@@ -1783,10 +1975,7 @@ static int run_trunk_chunk(Qwen4Session *s,
                            1, s->cur_x_buf, 0);
         if (st != PM_OK) break;
 
-        st = encode_moe_layer(s, b, L, il, n_tok);
-        if (st != PM_OK) break;
-
-        st = encode_hc_combine(s, b, n_tok, s->res_hc_buf, 0);
+        st = encode_moe_layer(s, b, L, il, n_tok, s->res_hc_buf, 0);
         if (st != PM_OK) break;
     }
 
@@ -1805,6 +1994,7 @@ static int run_trunk_chunk(Qwen4Session *s,
             st = encode_linear(s, b, &s->w_output, s->cur_x_buf, 0, dst_lg, 0, lg_tok, 0);
         }
         if (st == PM_OK && logits_mode == 2) {
+            pm_barrier(b);
             st = encode_argmax_rows(s, b, s->verify_logits, 0, lg_tok);
         }
     }
@@ -2175,7 +2365,7 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
     ALLOC_SCR(s->exp_off, 256u * 4u);
     ALLOC_SCR(s->gather_tok, B * 8u * 4u);
     ALLOC_SCR(s->scatter_slot, B * 8u * 4u);
-    ALLOC_SCR(s->active_exp, 256u * 4u);
+    ALLOC_SCR(s->active_exp, 512u * 4u);
     ALLOC_SCR(s->mma_tiles, 512u * 4u);
     ALLOC_SCR(s->indirect_buf, 16u * 4u);
     ALLOC_SCR(s->moe_x_grp, B * 8u * 2048u * 4u);
@@ -2308,6 +2498,7 @@ void qwen4_session_reset(Qwen4Session *s) {
     s->mrope_pos = 0;
     s->mtp_pos = 0;
     s->mtp_mrope_pos = 0;
+    s->mtp_pend_a = 0;
     s->logits_valid_at = -1;
     s->ple_prev[0] = -1;
     s->ple_prev[1] = -1;
@@ -2330,8 +2521,17 @@ const float             *qwen4_logits(const Qwen4Session *s)            { return
 
 /* ---- Hybrid Prefix Cache Save & Restore (QSA KV + k_pool + 30 GDN + PLE + MTP!) ---- */
 
+static int flush_mtp_pending(Qwen4Session *s) {
+    if (!s || s->mtp_pend_a <= 0) return 0;
+    int pa = s->mtp_pend_a;
+    s->mtp_pend_a = 0;
+    return run_mtp_chunk(s, s->mtp_pend_toks, NULL, s->trunk_h_batch, 0,
+                         s->mtp_pend_pos, s->mtp_pend_mrope, pa, 0, NULL, 0, NULL, 0);
+}
+
 void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
     if (!s || !tokens || n_tokens <= 0 || n_tokens != s->pos || n_tokens > s->max_ctx) return;
+    if (flush_mtp_pending(s) != 0) return;
 
     int slot = -1;
     for (int i = 0; i < QWEN4_MAX_SNAPS; i++) {
@@ -2513,6 +2713,7 @@ int qwen4_prefix_restore(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
 
     s->pos = sp;
     s->mrope_pos = sn->mrope_pos;
+    s->mtp_pend_a = 0;
     if (s->mtp_ready) {
         s->mtp_pos = sn->mtp_pos;
         s->mtp_mrope_pos = sn->mtp_mrope_pos;
@@ -2542,6 +2743,7 @@ int qwen4_prefill_multimodal(Qwen4Session *s,
         sess_err(s, "context overflow: pos=%d + n_tokens=%d > max_ctx=%d", s->pos, n_tokens, s->max_ctx);
         return -1;
     }
+    if (flush_mtp_pending(s) != 0) return -1;
 
     const int dim = (int)s->gguf.hp.n_embd;
     const int hc_dim = dim * (int)s->gguf.hp.hc_count;
@@ -2867,6 +3069,7 @@ int qwen4_step_mtp(Qwen4Session *s,
 
     /* Fall back cleanly to exact single-step trunk decode if MTP not loaded, K <= 0, pos == 0, or near max_ctx */
     if (!s->mtp_ready || K <= 0 || s->pos < 1 || s->pos + K + 1 > s->max_ctx) {
+        if (flush_mtp_pending(s) != 0) return -1;
         if (qwen4_step(s, current_token, 1) != 0) return -1;
         *out_bonus_token = qwen4_sample(s, sample_params, rng_state);
         return 0;
@@ -2894,18 +3097,43 @@ int qwen4_step_mtp(Qwen4Session *s,
     int32_t verify_batch[5] = {0};
     verify_batch[0] = current_token;
 
-    int64_t draft_h_scratch_off = (int64_t)4 * hc_dim * 4; /* slot 4 of trunk_h_batch */
+    int64_t draft_h_scratch_off = (int64_t)8 * hc_dim * 4; /* slot 8 of trunk_h_batch */
     for (int j = 0; j < K; j++) {
         int32_t in_tok = (j == 0) ? current_token : draft_toks[j - 1];
-        PmBuffer h_src = (j == 0) ? s->mtp_h_nextn : s->trunk_h_batch;
-        int64_t  h_off = (j == 0) ? 0 : draft_h_scratch_off;
-
-        int mtp_mr_j = (j == 0) ? s->mtp_mrope_pos : (s->mrope_pos + j - 1);
         int lg_mode = (greedy && !has_pen) ? 3 : 1;
-        if (run_mtp_chunk(s, &in_tok, NULL, h_src, h_off, (P - 1) + j, mtp_mr_j, 1,
-                          lg_mode, s->logits_buf, 0,
-                          s->trunk_h_batch, draft_h_scratch_off) != 0) {
-            return -1;
+        if (j == 0 && s->mtp_pend_a > 0) {
+            int pa = s->mtp_pend_a;
+            s->mtp_pend_a = 0;
+            if (s->mtp_pend_pos + pa == (P - 1) && s->mtp_pend_mrope + pa == s->mtp_mrope_pos) {
+                int32_t fused_toks[5];
+                for (int m = 0; m < pa; m++) fused_toks[m] = s->mtp_pend_toks[m];
+                fused_toks[pa] = in_tok;
+                if (run_mtp_chunk(s, fused_toks, NULL, s->trunk_h_batch, 0,
+                                  s->mtp_pend_pos, s->mtp_pend_mrope, pa + 1,
+                                  lg_mode, s->logits_buf, 0,
+                                  s->trunk_h_batch, draft_h_scratch_off) != 0) {
+                    return -1;
+                }
+            } else {
+                if (run_mtp_chunk(s, s->mtp_pend_toks, NULL, s->trunk_h_batch, 0,
+                                  s->mtp_pend_pos, s->mtp_pend_mrope, pa, 0, NULL, 0, NULL, 0) != 0) {
+                    return -1;
+                }
+                if (run_mtp_chunk(s, &in_tok, NULL, s->mtp_h_nextn, 0, (P - 1), s->mtp_mrope_pos, 1,
+                                  lg_mode, s->logits_buf, 0,
+                                  s->trunk_h_batch, draft_h_scratch_off) != 0) {
+                    return -1;
+                }
+            }
+        } else {
+            PmBuffer h_src = (j == 0) ? s->mtp_h_nextn : s->trunk_h_batch;
+            int64_t  h_off = (j == 0) ? 0 : draft_h_scratch_off;
+            int mtp_mr_j = (j == 0) ? s->mtp_mrope_pos : (s->mrope_pos + j - 1);
+            if (run_mtp_chunk(s, &in_tok, NULL, h_src, h_off, (P - 1) + j, mtp_mr_j, 1,
+                              lg_mode, s->logits_buf, 0,
+                              s->trunk_h_batch, draft_h_scratch_off) != 0) {
+                return -1;
+            }
         }
 
         if (greedy && !has_pen) {
@@ -3003,39 +3231,16 @@ int qwen4_step_mtp(Qwen4Session *s,
         return -1;
     }
 
-    /* 5. Commit slot `a`: restore GPU recurrent/conv states if `a < K` (0 replay!), copy logits[a] & trunk_h_nextn[a] */
+    /* 5. Commit slot `a`: single fused GPU launch restores recurrent/conv states if `a < K` + copies logits[a] & trunk_h_nextn[a] */
+    if (a < K && s->gguf.hp.n_ple == 1) {
+        s->ple_prev[0] = s->ple_prev_ring[a][0];
+        s->ple_prev[1] = s->ple_prev_ring[a][1];
+    }
+
     PmBatch rb = NULL;
-    if (pm_begin(&rb) != PM_OK) return -1;
-    PmStatus st = PM_OK;
-
-    if (a < K) {
-        const int64_t state_elems = 32 * 128 * 128;
-        const int64_t conv_elems = 8192 * 3;
-        const int64_t ple_elems = 8192 * 9;
-        for (int gs = 0; gs < s->n_gdn && st == PM_OK; gs++) {
-            int64_t sr_src = ((int64_t)gs * QWEN4_MTP_RING_SLOTS + a) * state_elems * 4;
-            int64_t sr_dst = (int64_t)gs * state_elems * 4;
-            st = encode_copy_f32(s, rb, s->gdn_ssm_ring, sr_src, s->gdn_ssm_buf, sr_dst, state_elems);
-            if (st != PM_OK) break;
-
-            int64_t cr_src = ((int64_t)gs * QWEN4_MTP_RING_SLOTS + a) * conv_elems * 4;
-            int64_t cr_dst = (int64_t)gs * conv_elems * 4;
-            st = encode_copy_f32(s, rb, s->gdn_conv_ring, cr_src, s->gdn_conv_buf, cr_dst, conv_elems);
-        }
-        if (st == PM_OK && s->gguf.hp.n_ple == 1) {
-            st = encode_copy_f32(s, rb, s->ple_conv_ring, (int64_t)a * ple_elems * 4, s->ple_conv_buf, 0, ple_elems);
-            s->ple_prev[0] = s->ple_prev_ring[a][0];
-            s->ple_prev[1] = s->ple_prev_ring[a][1];
-        }
-    }
-
-    if (st == PM_OK) {
-        st = encode_copy_f32(s, rb, s->trunk_h_batch, (int64_t)rplan.mtp_handoff_h_slot * hc_dim * 4,
-                             s->mtp_h_nextn, 0, hc_dim);
-    }
-    if (st == PM_OK) {
-        st = encode_copy_f32(s, rb, s->verify_logits, (int64_t)a * V * 4, s->logits_buf, 0, V);
-    }
+    if (pm_begin_concurrent_slot(&rb, s->m4_slot++ & 1) != PM_OK) return -1;
+    PmStatus st = encode_mtp_commit(s, rb, (a < K) ? 1 : 0, a, (int)rplan.mtp_handoff_h_slot);
+    if (st == PM_OK) pm_barrier(rb);
 
     double gs = 0.0;
     if (st != PM_OK || pm_wait(rb, &gs) != PM_OK) {
@@ -3043,11 +3248,14 @@ int qwen4_step_mtp(Qwen4Session *s,
         return -1;
     }
 
-    /* Refresh MTP KV slots P .. P + a - 1 with true trunk_h_nextn[0 .. a - 1] when a >= 1 */
+    /* Defer MTP KV slots P .. P + a - 1 refresh to fuse with next step's j == 0 draft launch! */
     if (a >= 1) {
-        if (run_mtp_chunk(s, draft_toks, NULL, s->trunk_h_batch, 0, P, s->mrope_pos, a, 0, NULL, 0, NULL, 0) != 0) {
-            return -1;
-        }
+        s->mtp_pend_a = a;
+        s->mtp_pend_pos = P;
+        s->mtp_pend_mrope = s->mrope_pos;
+        for (int m = 0; m < a; m++) s->mtp_pend_toks[m] = draft_toks[m];
+    } else {
+        s->mtp_pend_a = 0;
     }
 
     (void)record_live_tokens(s, P, verify_batch, a + 1);
