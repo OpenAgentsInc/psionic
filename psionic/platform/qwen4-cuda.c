@@ -26,6 +26,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -410,10 +411,51 @@ struct Qwen4Session {
     uint64_t          snap_clock;
     Q4PrefixSnap      snaps[Q4_MAX_SNAPS];
 
+    /* Optional chunk-by-chunk prefill progress callback */
+    Qwen4PrefillProgressFn prefill_progress_cb;
+    void                  *prefill_progress_ctx;
+
     char              error[512];
 };
 
 /* ---- Small utilities & PcArg builders ---- */
+
+static double q4_now_ms(void) {
+#ifdef _WIN32
+    LARGE_INTEGER freq, cnt;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&cnt);
+    return (double)cnt.QuadPart * 1000.0 / (double)freq.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+#endif
+}
+
+static void q4_emit_startup_status(const char *phase, const char *detail_fmt, ...) {
+    const char *env = getenv("PSIONIC_QWEN4_STATUS");
+    if (!env || !env[0] || env[0] == '0') return;
+    char detail[256] = {0};
+    if (detail_fmt && detail_fmt[0]) {
+        va_list ap;
+        va_start(ap, detail_fmt);
+        vsnprintf(detail, sizeof(detail), detail_fmt, ap);
+        va_end(ap);
+    }
+    fprintf(stderr, "[psionic-qwen4-status] {\"phase\":\"");
+    for (const char *p = phase ? phase : ""; *p; p++) {
+        if (*p == '"' || *p == '\\') fputc('\\', stderr);
+        if ((unsigned char)*p >= 0x20) fputc(*p, stderr);
+    }
+    fprintf(stderr, "\",\"detail\":\"");
+    for (const char *p = detail; *p; p++) {
+        if (*p == '"' || *p == '\\') fputc('\\', stderr);
+        if ((unsigned char)*p >= 0x20) fputc(*p, stderr);
+    }
+    fprintf(stderr, "\"}\n");
+    fflush(stderr);
+}
 
 static void q4_set_err(char *err, size_t cap, const char *fmt, ...) {
     if (!err || cap == 0) return;
@@ -530,7 +572,9 @@ static int q4_is_valid_ptxb_file(const char *path) {
     return (ver == PC_PTXB_VERSION && res == 0 && cnt >= 1 && cnt <= PC_PTXB_MAX_COUNT) ? 1 : 0;
 }
 
-static int q4_load_cuda_module(const char *kernel_path, PcModule *out_mod, char *err, size_t err_bytes) {
+static int q4_load_cuda_module(const char *kernel_path, PcModule *out_mod,
+                               char *loaded_path, size_t loaded_cap, double *out_sec,
+                               char *err, size_t err_bytes) {
     char cand[8][1200];
     int n_cand = 0;
 
@@ -562,8 +606,16 @@ static int q4_load_cuda_module(const char *kernel_path, PcModule *out_mod, char 
         if (!bytes) continue;
         double sec = 0.0;
         PcStatus rc = pc_compile_bytes(bytes, len, cand[i], out_mod, &sec);
+        int is_ptxb = (len >= PC_PTXB_HEADER_LEN && memcmp(bytes, PC_PTXB_MAGIC, PC_PTXB_MAGIC_LEN) == 0);
         free(bytes);
-        if (rc == PC_OK) return 0;
+        if (rc == PC_OK) {
+            if (loaded_path && loaded_cap) snprintf(loaded_path, loaded_cap, "%.*s", (int)(loaded_cap - 1), cand[i]);
+            if (out_sec) *out_sec = sec;
+            fprintf(stderr, "[psionic-qwen4-cuda] loaded %s (%s, %.1f ms)\n",
+                    cand[i], is_ptxb ? "precompiled .ptxb, zero-NVRTC" : "NVRTC .cu", sec * 1000.0);
+            fflush(stderr);
+            return 0;
+        }
         snprintf(last_reason, sizeof last_reason, "%.120s: %.240s", cand[i], pc_log());
     }
     q4_set_err(err, err_bytes, "failed to load Qwen4 CUDA module (%s)", last_reason);
@@ -648,7 +700,7 @@ int qwen4_cuda_selftest_quants(const char *kernel_path, char *err, size_t err_by
         return 1;
     }
     PcModule mod = NULL;
-    if (q4_load_cuda_module(kernel_path, &mod, err, err_bytes) != 0) return 1;
+    if (q4_load_cuda_module(kernel_path, &mod, NULL, 0, NULL, err, err_bytes) != 0) return 1;
 
     PcKernel k_deq = NULL, k_mmvq = NULL, k_mmvq_1r = NULL, k_mmvq_nb8 = NULL;
     if (pc_kernel(mod, "q4_dequant_row", &k_deq) != PC_OK ||
@@ -1132,16 +1184,22 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
     s->graph_dense_mode = -1;
     s->graph_btiles = -1;
 
+    q4_emit_startup_status("Opening CUDA GPU…", "Initializing NVIDIA CUDA driver");
     if (pc_open(&s->dev_info) != PC_OK) {
         q4_set_err(err, err_bytes, "CUDA device unavailable: %s", pc_log());
         qwen4_session_close(s);
         return 1;
     }
 
+    q4_emit_startup_status("Loading Qwen4 weights…", "%s · mapping GGUF shards & PLE table",
+                           s->dev_info.name[0] ? s->dev_info.name : "NVIDIA CUDA");
     int admit = qwen4_gguf_open(opts->gguf_path, &s->gguf, err, err_bytes);
     if (admit != QWEN4_ADMIT_OK) {
         qwen4_session_close(s);
         return 1;
+    }
+    if ((opts->mtp_path && opts->mtp_path[0]) || (opts->mmproj_path && opts->mmproj_path[0])) {
+        q4_emit_startup_status("Loading MTP & vision…", "Attaching speculative head and vision encoder");
     }
     if (opts->mtp_path && opts->mtp_path[0]) {
         if (qwen4_gguf_attach_mtp(&s->gguf, opts->mtp_path, 0, err, err_bytes) != QWEN4_ADMIT_OK) {
@@ -1172,7 +1230,11 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
         return 1;
     }
 
-    if (q4_load_cuda_module(opts->kernel_path, &s->module, err, err_bytes) != 0) {
+    q4_emit_startup_status("Loading CUDA kernels…", "Loading qwen4-kernels-cuda (.ptxb / sm_%d%d)",
+                           s->dev_info.major, s->dev_info.minor);
+    char loaded_kpath[1200] = {0};
+    double k_sec = 0.0;
+    if (q4_load_cuda_module(opts->kernel_path, &s->module, loaded_kpath, sizeof loaded_kpath, &k_sec, err, err_bytes) != 0) {
         qwen4_session_close(s);
         return 1;
     }
@@ -1320,6 +1382,11 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
             }
         }
     }
+
+    q4_emit_startup_status("Uploading GPU weights…", "%llu MB VRAM trunk · %llu MB host PLE mmap%s",
+                           (unsigned long long)((fixed_gpu_weights + resident_moe_bytes) >> 20),
+                           (unsigned long long)(s->gguf.ple_mmap_bytes >> 20),
+                           s->offloaded_moe_layers > 0 ? " (hybrid MoE)" : "");
 
     /* Upload IQ grid table */
     size_t grid_u32 = 0;
@@ -1492,6 +1559,9 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
         return 1;
     }
 
+    q4_emit_startup_status("Allocating KV & DeltaNet cache…", "%d ctx · QSA sparse KV + %d GDN layers",
+                           s->max_ctx, s->n_recr_trunk);
+
     /* Allocate KV + QSA indexer + GDN recurrent + conv + MTP caches */
     for (int a = 0; a < s->n_attn_all; a++) {
         if (pc_alloc(kv_per_layer, &s->d_kv_k[a]) != PC_OK ||
@@ -1651,6 +1721,9 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
                                    (uint64_t)total_recr_bytes + (uint64_t)(scratch_actual + stage_gpu + ple_batch_bytes);
 
     qwen4_session_reset(s);
+    q4_emit_startup_status("Qwen4 35B-A3B ready", "%lld MB GPU · %lld MB host PLE · %d ctx · MTP K=%d",
+                           (long long)s->budget.total_gpu_mb, (long long)s->budget.ple_mmap_mb,
+                           s->max_ctx, s->mtp_loaded ? s->draft_k_default : 0);
     *out = s;
     return 0;
 }
@@ -3024,6 +3097,7 @@ int qwen4_prefill_multimodal(Qwen4Session *s,
         }
     }
 
+    const double t_pf0 = s->prefill_progress_cb ? q4_now_ms() : 0.0;
     int rc = 0;
     for (int i = 0; i < n_tokens && !rc; ) {
         int chunk = n_tokens - i;
@@ -3125,6 +3199,9 @@ int qwen4_prefill_multimodal(Qwen4Session *s,
             }
         }
         i += chunk;
+        if (s->prefill_progress_cb) {
+            s->prefill_progress_cb(s->prefill_progress_ctx, i, n_tokens, q4_now_ms() - t_pf0);
+        }
     }
 
     free(dense_ov);
@@ -3136,7 +3213,9 @@ int qwen4_prefill_multimodal(Qwen4Session *s,
 }
 
 void qwen4_set_prefill_progress_cb(Qwen4Session *s, Qwen4PrefillProgressFn cb, void *ctx) {
-    (void)s; (void)cb; (void)ctx;
+    if (!s) return;
+    s->prefill_progress_cb = cb;
+    s->prefill_progress_ctx = ctx;
 }
 
 int qwen4_prefill(Qwen4Session *s, const int32_t *tokens, int n_tokens, int compute_last_logits) {

@@ -1952,8 +1952,8 @@ static Qwen4AdmitCode parse_qwen4_shard(Qwen4Shard *sh,
     sh->data_offset = (hdr_pos + align - 1u) & ~(align - 1u);
     if (!header_only && sh->data_offset > sh->file_size) {
         free(raw);
-        set_err(err, err_bytes, "GGUF data_offset %llu exceeds file size %zu in %s",
-                (unsigned long long)sh->data_offset, sh->file_size, sh->path);
+        set_err(err, err_bytes, "GGUF data_offset %llu exceeds file size %llu in %s",
+                (unsigned long long)sh->data_offset, (unsigned long long)sh->file_size, sh->path);
         return QWEN4_ADMIT_BAD_TENSOR_EXTENT;
     }
 
@@ -1968,11 +1968,11 @@ static Qwen4AdmitCode parse_qwen4_shard(Qwen4Shard *sh,
         if (t->offset + t->nbytes <= sh->file_size) {
             t->data = sh->map + t->offset;
         } else if (!header_only) {
-            set_err(err, err_bytes, "tensor %.*s extent [%llu, %llu) exceeds shard %s size %zu",
+            set_err(err, err_bytes, "tensor %.*s extent [%llu, %llu) exceeds shard %s size %llu",
                     (int)raw[i].nlen, raw[i].name,
                     (unsigned long long)t->offset,
                     (unsigned long long)(t->offset + t->nbytes),
-                    sh->path, sh->file_size);
+                    sh->path, (unsigned long long)sh->file_size);
             free(raw);
             return QWEN4_ADMIT_BAD_TENSOR_EXTENT;
         } else {

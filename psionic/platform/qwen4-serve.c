@@ -1,37 +1,94 @@
 /* Native OpenAI-compatible HTTP/SSE server for Psionic Qwen4 (/v1/chat/completions & /v1/responses).
-   Links qwen4-metal.c, qwen4-gguf.c, qwen4-tokenizer.c, qwen4-vision.c, and #authority
-   chat-encode.coax + tool-parse.coax + qsa.coax + mtp.coax + vision.coax. */
+   Links qwen4-metal.c (macOS) or qwen4-cuda.c (Linux/Windows), qwen4-gguf.c, qwen4-tokenizer.c,
+   qwen4-vision.c, and #authority chat-encode.coax + tool-parse.coax + qsa.coax + mtp.coax + vision.coax. */
+#ifndef _WIN32
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE 1
+#endif
 #endif
 
 #include "qwen4-engine.h"
 
-#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
-#include <sys/socket.h>
-#include <sys/time.h>
 #include <time.h>
-#include <unistd.h>
 
 static volatile sig_atomic_t g_stop = 0;
 static void on_sigint(int sig) { (void)sig; g_stop = 1; }
 
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#ifdef _MSC_VER
+#include <BaseTsd.h>
+typedef SSIZE_T ssize_t;
+#define strncasecmp _strnicmp
+#else
+#include <strings.h>
+#endif
+typedef CRITICAL_SECTION Q4Mutex;
+static void q4_mutex_init(Q4Mutex *m)    { InitializeCriticalSection(m); }
+static void q4_mutex_destroy(Q4Mutex *m) { DeleteCriticalSection(m); }
+static void q4_mutex_lock(Q4Mutex *m)    { EnterCriticalSection(m); }
+static void q4_mutex_unlock(Q4Mutex *m)  { LeaveCriticalSection(m); }
+static int  q4_sock_close(int fd)        { return closesocket((SOCKET)(uintptr_t)fd); }
+static int  q4_sock_eintr(void)          { return WSAGetLastError() == WSAEINTR; }
+#define Q4_SOCK(fd) ((SOCKET)(uintptr_t)(fd))
+static volatile LONG g_listen_fd = -1;
+static BOOL WINAPI on_win_ctrl(DWORD ctrl) {
+    (void)ctrl;
+    g_stop = 1;
+    LONG fd = InterlockedExchange(&g_listen_fd, -1);
+    if (fd >= 0) closesocket((SOCKET)(uintptr_t)fd);
+    return TRUE;
+}
+static double now_ms(void) {
+    LARGE_INTEGER freq, cnt;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&cnt);
+    return (double)cnt.QuadPart * 1000.0 / (double)freq.QuadPart;
+}
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <pthread.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+typedef pthread_mutex_t Q4Mutex;
+static void q4_mutex_init(Q4Mutex *m)    { pthread_mutex_init(m, NULL); }
+static void q4_mutex_destroy(Q4Mutex *m) { pthread_mutex_destroy(m); }
+static void q4_mutex_lock(Q4Mutex *m)    { pthread_mutex_lock(m); }
+static void q4_mutex_unlock(Q4Mutex *m)  { pthread_mutex_unlock(m); }
+static int  q4_sock_close(int fd)        { return close(fd); }
+static int  q4_sock_eintr(void)          { return errno == EINTR; }
+#define Q4_SOCK(fd) (fd)
 static double now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+#endif
+
+static const char *backend_label(const Qwen4Session *s) {
+    const char *bn = qwen4_backend_name(s);
+    if (bn && strcmp(bn, "psionic-cuda") == 0) return "CUDA";
+    return "Metal 4";
 }
 
 typedef struct {
@@ -276,9 +333,14 @@ static char *js_get_str_alloc(const char *obj, const char *end, const char *key)
 static int write_all(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     while (len > 0) {
+#ifdef _WIN32
+        int chunk = (len > 65536u) ? 65536 : (int)len;
+        int n = send((SOCKET)(uintptr_t)fd, (const char *)p, chunk, 0);
+#else
         ssize_t n = send(fd, p, len, 0);
+#endif
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (q4_sock_eintr()) continue;
             return -1;
         }
         if (n == 0) return -1;
@@ -352,6 +414,7 @@ typedef struct {
     int fd;
     int prompt_tokens;
     int cached_tokens;
+    const char *backend;
 } SsePrefillCtx;
 
 static void on_sse_prefill_progress(void *vctx, int done_tokens, int total_tokens, double elapsed_ms) {
@@ -370,14 +433,15 @@ static void on_sse_prefill_progress(void *vctx, int done_tokens, int total_token
     } else if (tps > 0.5) {
         snprintf(detail, sizeof(detail), "%d / %d tokens · %.0f tok/s", done_tokens, total_tokens, tps);
     } else {
-        snprintf(detail, sizeof(detail), "%d / %d tokens · Metal 4", done_tokens, total_tokens);
+        snprintf(detail, sizeof(detail), "%d / %d tokens · %s",
+                 done_tokens, total_tokens, ctx->backend ? ctx->backend : "Psionic");
     }
     send_sse_oa_status(ctx->fd, "Prefilling prompt…", detail,
                        ctx->prompt_tokens, ctx->cached_tokens, done_tokens, total_tokens, tps);
 }
 typedef struct {
     Qwen4Session *sess;
-    pthread_mutex_t mu;
+    Q4Mutex       mu;
     const char   *model_id;
     int           default_draft_k;
     uint64_t      req_seq;
@@ -971,7 +1035,7 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
         }
     }
 
-    pthread_mutex_lock(&sv->mu);
+    q4_mutex_lock(&sv->mu);
     uint64_t seq = ++sv->req_seq;
     int64_t created = (int64_t)time(NULL);
     char req_id[64];
@@ -983,7 +1047,7 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
     free(effort_str);
     buf_free(&msgs_buf);
     if (prep_rc != 0) {
-        pthread_mutex_unlock(&sv->mu);
+        q4_mutex_unlock(&sv->mu);
         buf_free(&tools_buf);
         image_list_free(&imgs);
         send_error_json(fd, 400, "Bad Request", err[0] ? err : "failed to encode chat prompt");
@@ -991,7 +1055,7 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
     }
 
     if (pp.n_ids + 4 >= qwen4_session_max_ctx(sv->sess)) {
-        pthread_mutex_unlock(&sv->mu);
+        q4_mutex_unlock(&sv->mu);
         prepared_prompt_free(&pp);
         buf_free(&tools_buf);
         image_list_free(&imgs);
@@ -1013,26 +1077,27 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
     int to_prefill = (imgs.count > 0) ? pp.n_ids : (pp.n_ids - cached_toks);
     if (to_prefill < 0) to_prefill = 0;
 
+    const char *blabel = backend_label(sv->sess);
     if (stream) {
         send_sse_headers(fd);
         char init_detail[192];
         if (to_prefill == 0) {
-            snprintf(init_detail, sizeof(init_detail), "%d prompt tokens cached · Metal 4", cached_toks);
+            snprintf(init_detail, sizeof(init_detail), "%d prompt tokens cached · %s", cached_toks, blabel);
             send_sse_oa_status(fd, "Generating first token…", init_detail,
                                pp.n_ids, cached_toks, 0, 0, 0.0);
         } else if (cached_toks > 0) {
-            snprintf(init_detail, sizeof(init_detail), "0 / %d new tokens (%d cached) · Metal 4",
-                     to_prefill, cached_toks);
+            snprintf(init_detail, sizeof(init_detail), "0 / %d new tokens (%d cached) · %s",
+                     to_prefill, cached_toks, blabel);
             send_sse_oa_status(fd, "Prefilling prompt…", init_detail,
                                pp.n_ids, cached_toks, 0, to_prefill, 0.0);
         } else {
-            snprintf(init_detail, sizeof(init_detail), "0 / %d tokens · Metal 4", to_prefill);
+            snprintf(init_detail, sizeof(init_detail), "0 / %d tokens · %s", to_prefill, blabel);
             send_sse_oa_status(fd, "Prefilling prompt…", init_detail,
                                pp.n_ids, 0, 0, to_prefill, 0.0);
         }
     }
 
-    SsePrefillCtx pf_ctx = { fd, pp.n_ids, cached_toks };
+    SsePrefillCtx pf_ctx = { fd, pp.n_ids, cached_toks, blabel };
     if (stream && to_prefill > 0) {
         qwen4_set_prefill_progress_cb(sv->sess, on_sse_prefill_progress, &pf_ctx);
     }
@@ -1052,7 +1117,7 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
     if (pf_rc != 0) {
         const char *se = qwen4_session_error(sv->sess);
         const char *msg = (se && se[0]) ? se : "prefill failed";
-        pthread_mutex_unlock(&sv->mu);
+        q4_mutex_unlock(&sv->mu);
         prepared_prompt_free(&pp);
         buf_free(&tools_buf);
         image_list_free(&imgs);
@@ -1236,7 +1301,7 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
         }
     }
 
-    pthread_mutex_unlock(&sv->mu);
+    q4_mutex_unlock(&sv->mu);
 
     Buf usage_json = {0};
     buf_addf(&usage_json,
@@ -1360,17 +1425,27 @@ static size_t parse_content_length(const char *hdr, size_t hdr_len) {
 }
 
 static void handle_client(ServerState *sv, int fd) {
+#ifdef _WIN32
+    DWORD timeout_ms = 300000;
+    setsockopt((SOCKET)(uintptr_t)fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout_ms, (int)sizeof(timeout_ms));
+    setsockopt((SOCKET)(uintptr_t)fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout_ms, (int)sizeof(timeout_ms));
+#else
     struct timeval tv;
     tv.tv_sec = 300;
     tv.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
 
     Buf req = {0};
     char tmp[8192];
     size_t hdr_end = 0;
     while (hdr_end == 0 && req.len < (64u * 1024u * 1024u)) {
+#ifdef _WIN32
+        int n = recv((SOCKET)(uintptr_t)fd, tmp, (int)sizeof(tmp), 0);
+#else
         ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+#endif
         if (n <= 0) { buf_free(&req); return; }
         if (buf_add(&req, tmp, (size_t)n) != 0) { buf_free(&req); return; }
         const char *sep = strstr(req.data, "\r\n\r\n");
@@ -1389,7 +1464,11 @@ static void handle_client(ServerState *sv, int fd) {
         return;
     }
     while (req.len < hdr_end + clen) {
+#ifdef _WIN32
+        int n = recv((SOCKET)(uintptr_t)fd, tmp, (int)sizeof(tmp), 0);
+#else
         ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+#endif
         if (n <= 0) { buf_free(&req); return; }
         if (buf_add(&req, tmp, (size_t)n) != 0) { buf_free(&req); return; }
     }
@@ -1422,7 +1501,11 @@ static void handle_client(ServerState *sv, int fd) {
 
 int main(int argc, char **argv) {
     const char *model_path = NULL;
+#ifdef __APPLE__
     const char *kernel_path = "psionic/build/qwen4-kernels.metal";
+#else
+    const char *kernel_path = NULL;
+#endif
     const char *mtp_path = NULL;
     const char *mmproj_path = NULL;
     const char *model_id = "qwen4-35b-a3b";
@@ -1447,9 +1530,9 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--no-qsa") == 0) disable_qsa = 1;
         else if (strcmp(argv[i], "--probe-hw") == 0) probe_hw = 1;
         else {
-            fprintf(stderr, "Usage: %s --model <path.gguf> [--kernels <qwen4-kernels.metal>] [--mtp <mtp.gguf>] "
+            fprintf(stderr, "Usage: %s --model <path.gguf> [--kernels <qwen4-kernels.{metal,ptxb,cu}>] [--mtp <mtp.gguf>] "
                             "[--mmproj <mmproj.gguf>] [--host 127.0.0.1] [--port 8091] [--ctx-size N] "
-                            "[--draft-k 3] [--no-mtp] [--no-qsa] [--probe-hw]\n", argv[0]);
+                            "[--draft-k 2] [--no-mtp] [--no-qsa] [--probe-hw]\n", argv[0]);
             return 2;
         }
     }
@@ -1457,12 +1540,20 @@ int main(int argc, char **argv) {
     if (probe_hw) {
         Qwen4HwProbe hp;
         qwen4_probe_hw(&hp);
-        printf("{\"ok\":%s,\"backend\":\"%s\",\"device_name\":\"%s\",\"unified_memory\":%s,"
-               "\"system_ram_mb\":%" PRId64 ",\"working_set_mb\":%" PRId64 ",\"apple_family\":%d,"
-               "\"recommended_ctx\":%d}\n",
-               hp.ok ? "true" : "false", hp.backend, hp.device_name,
-               hp.unified_memory ? "true" : "false", hp.system_ram_mb,
-               hp.working_set_mb, hp.apple_family, hp.recommended_ctx);
+        Buf pb = {0};
+        buf_addf(&pb, "{\"ok\":%s,\"backend\":\"%s\",\"device_name\":", hp.ok ? "true" : "false", hp.backend);
+        buf_add_json_str(&pb, hp.device_name, strlen(hp.device_name));
+        buf_addf(&pb, ",\"unified_memory\":%s,\"system_ram_mb\":%" PRId64 ",\"working_set_mb\":%" PRId64
+                      ",\"apple_family\":%d,\"gpu_vram_total_mb\":%" PRId64 ",\"gpu_vram_free_mb\":%" PRId64
+                      ",\"sm_major\":%d,\"sm_minor\":%d,\"has_nvrtc\":%s,\"has_ptx\":%s,\"recommended_ctx\":%d,\"error\":",
+                 hp.unified_memory ? "true" : "false", hp.system_ram_mb, hp.working_set_mb,
+                 hp.apple_family, hp.gpu_vram_total_mb, hp.gpu_vram_free_mb,
+                 hp.sm_major, hp.sm_minor, hp.has_nvrtc ? "true" : "false", hp.has_ptx ? "true" : "false",
+                 hp.recommended_ctx);
+        buf_add_json_str(&pb, hp.error, strlen(hp.error));
+        buf_adds(&pb, "}\n");
+        if (pb.data) fwrite(pb.data, 1, pb.len, stdout);
+        buf_free(&pb);
         return hp.ok ? 0 : 1;
     }
 
@@ -1471,9 +1562,20 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        fprintf(stderr, "psionic-qwen4-serve: WSAStartup failed\n");
+        return 1;
+    }
+    SetConsoleCtrlHandler(on_win_ctrl, TRUE);
+    signal(SIGINT, on_sigint);
+    signal(SIGTERM, on_sigint);
+#else
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_sigint);
     signal(SIGTERM, on_sigint);
+#endif
 
     Qwen4SessionOpts opts;
     memset(&opts, 0, sizeof(opts));
@@ -1487,27 +1589,48 @@ int main(int argc, char **argv) {
 
     ServerState sv;
     memset(&sv, 0, sizeof(sv));
-    pthread_mutex_init(&sv.mu, NULL);
+    q4_mutex_init(&sv.mu);
     sv.model_id = model_id;
     sv.default_draft_k = draft_k;
     sv.rng_state = 0x9e3779b97f4a7c15ULL ^ (uint64_t)time(NULL);
 
+#ifdef _WIN32
+    if (!getenv("PSIONIC_QWEN4_STATUS")) _putenv_s("PSIONIC_QWEN4_STATUS", "1");
+#else
     setenv("PSIONIC_QWEN4_STATUS", "1", 0);
+#endif
 
     char err[512] = {0};
     if (qwen4_session_open(&opts, &sv.sess, err, sizeof(err)) != 0) {
         fprintf(stderr, "psionic-qwen4-serve: failed to open session: %s\n", err);
+        q4_mutex_destroy(&sv.mu);
+#ifdef _WIN32
+        WSACleanup();
+#endif
         return 1;
     }
 
+#ifdef _WIN32
+    SOCKET lsock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (lsock == INVALID_SOCKET) {
+        fprintf(stderr, "psionic-qwen4-serve: socket failed (%d)\n", WSAGetLastError());
+        qwen4_session_close(sv.sess);
+        q4_mutex_destroy(&sv.mu);
+        WSACleanup();
+        return 1;
+    }
+    int lfd = (int)lsock;
+#else
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) {
         perror("socket");
         qwen4_session_close(sv.sess);
+        q4_mutex_destroy(&sv.mu);
         return 1;
     }
+#endif
     int yes = 1;
-    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    setsockopt(Q4_SOCK(lfd), SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, (int)sizeof(yes));
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -1515,36 +1638,61 @@ int main(int argc, char **argv) {
     addr.sin_port = htons((uint16_t)port);
     if (inet_pton(AF_INET, host, &addr.sin_addr) <= 0) addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(lfd, 64) < 0) {
+    if (bind(Q4_SOCK(lfd), (struct sockaddr *)&addr, (int)sizeof(addr)) < 0 || listen(Q4_SOCK(lfd), 64) < 0) {
         perror("bind/listen");
-        close(lfd);
+        q4_sock_close(lfd);
         qwen4_session_close(sv.sess);
+        q4_mutex_destroy(&sv.mu);
+#ifdef _WIN32
+        WSACleanup();
+#endif
         return 1;
     }
+#ifdef _WIN32
+    InterlockedExchange(&g_listen_fd, (LONG)lfd);
+#endif
 
     const Qwen4EngineBudget *bg = qwen4_session_budget(sv.sess);
     fprintf(stderr, "[psionic-qwen4-serve] listening on http://%s:%d | model=%s | ctx=%d | mtp=%d (K=%d) | vision=%d | gpu_mb=%" PRId64 " | ple_mmap_mb=%" PRId64 "\n",
             host, port, sv.model_id, qwen4_session_max_ctx(sv.sess),
             qwen4_session_mtp_ready(sv.sess), draft_k, qwen4_session_vision_ready(sv.sess),
-            qwen4_allocated_bytes(sv.sess) / (1024LL * 1024LL), bg ? bg->ple_mmap_mb : 0);
+            (int64_t)(qwen4_allocated_bytes(sv.sess) / (1024LL * 1024LL)), bg ? bg->ple_mmap_mb : (int64_t)0);
     fflush(stderr);
 
     while (!g_stop) {
         struct sockaddr_in cli;
+#ifdef _WIN32
+        int clen = (int)sizeof(cli);
+        SOCKET csock = accept((SOCKET)(uintptr_t)lfd, (struct sockaddr *)&cli, &clen);
+        if (csock == INVALID_SOCKET) {
+            if (q4_sock_eintr()) continue;
+            break;
+        }
+        int cfd = (int)csock;
+#else
         socklen_t clen = sizeof(cli);
         int cfd = accept(lfd, (struct sockaddr *)&cli, &clen);
         if (cfd < 0) {
-            if (errno == EINTR) continue;
+            if (q4_sock_eintr()) continue;
             break;
         }
+#endif
         int nd = 1;
-        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
+        setsockopt(Q4_SOCK(cfd), IPPROTO_TCP, TCP_NODELAY, (const char *)&nd, (int)sizeof(nd));
         handle_client(&sv, cfd);
-        close(cfd);
+        q4_sock_close(cfd);
     }
 
-    close(lfd);
+#ifdef _WIN32
+    LONG rem = InterlockedExchange(&g_listen_fd, -1);
+    if (rem >= 0) closesocket((SOCKET)(uintptr_t)rem);
+#else
+    q4_sock_close(lfd);
+#endif
     qwen4_session_close(sv.sess);
-    pthread_mutex_destroy(&sv.mu);
+    q4_mutex_destroy(&sv.mu);
+#ifdef _WIN32
+    WSACleanup();
+#endif
     return 0;
 }

@@ -564,7 +564,11 @@ static int run_mtp_parity_test(const char *model_path, const char *mtp_path, con
 
 int main(int argc, char **argv) {
     const char *model_path = NULL;
+#ifdef __APPLE__
     const char *kernel_path = "psionic/build/qwen4-kernels.metal";
+#else
+    const char *kernel_path = NULL;
+#endif
     const char *mtp_path = NULL;
     const char *mmproj_path = NULL;
     const char *image_path = NULL;
@@ -629,9 +633,14 @@ int main(int argc, char **argv) {
         int rc = qwen4_probe_hw(&hw);
         printf("{\"ok\":%s,\"backend\":\"%s\",\"device\":\"%s\",\"unified_memory\":%d,"
                "\"system_ram_mb\":%" PRId64 ",\"working_set_mb\":%" PRId64 ",\"apple_family\":%d,"
+               "\"gpu_vram_total_mb\":%" PRId64 ",\"gpu_vram_free_mb\":%" PRId64 ","
+               "\"sm_major\":%d,\"sm_minor\":%d,\"has_nvrtc\":%s,\"has_ptx\":%s,"
                "\"recommended_ctx\":%d}\n",
                hw.ok ? "true" : "false", hw.backend, hw.device_name, hw.unified_memory,
-               hw.system_ram_mb, hw.working_set_mb, hw.apple_family, hw.recommended_ctx);
+               hw.system_ram_mb, hw.working_set_mb, hw.apple_family,
+               hw.gpu_vram_total_mb, hw.gpu_vram_free_mb,
+               hw.sm_major, hw.sm_minor, hw.has_nvrtc ? "true" : "false", hw.has_ptx ? "true" : "false",
+               hw.recommended_ctx);
         return rc == 0 ? 0 : 1;
     }
 
@@ -642,7 +651,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "QUANT_TEST_FAIL: %s\n", err);
             return 1;
         }
-        printf("QUANT_TEST_PASS: all 20 GGML quantization formats verified on Metal (%.1f ms)\n", now_ms() - t0);
+        printf("QUANT_TEST_PASS: all 20 GGML quantization formats verified on %s (%.1f ms)\n",
+               qwen4_backend_name(NULL), now_ms() - t0);
         return 0;
     }
 
@@ -836,7 +846,7 @@ int main(int argc, char **argv) {
 
     double dec_steps = emitted > 1 ? (double)(emitted - 1) : 0.0;
     double dec_tps = (t_dec1 > t_dec0 && dec_steps > 0.0) ? (dec_steps * 1000.0 / (t_dec1 - t_dec0)) : 0.0;
-    fprintf(stderr, "[psionic-qwen4] prompt=%d (%.1f ms) gen=%d (%.1f ms, %.2f tok/s) mtp_k=%d avg_accept=%.3f metal_gib=%.2f\n",
+    fprintf(stderr, "[psionic-qwen4] prompt=%d (%.1f ms) gen=%d (%.1f ms, %.2f tok/s) mtp_k=%d avg_accept=%.3f gpu_gib=%.2f\n",
             n_prompt_toks, t_pre1 - t_pre0, emitted, t_dec1 - t_dec0, dec_tps,
             (draft_k > 0 && qwen4_session_mtp_ready(s)) ? draft_k : 0,
             verify_calls > 0 ? ((double)accepted_tot / (double)verify_calls) : 0.0,

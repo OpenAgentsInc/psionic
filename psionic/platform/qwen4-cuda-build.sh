@@ -226,12 +226,17 @@ if [ "$target" = windows ]; then
   mingw_shim="$out/obj/qwen4-mingw-shim.h"
   cat > "$mingw_shim" <<'EOF'
 #ifdef _WIN32
-#include <stdlib.h>
-#include <time.h>
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <stdlib.h>
+#include <time.h>
 static inline int q4_mingw_posix_memalign(void **memptr, size_t alignment, size_t size) {
     (void)alignment;
     if (!memptr) return 22;
@@ -273,7 +278,7 @@ for unit in cuda-host qwen4-gguf qwen4-tokenizer qwen4-vision qwen4-cuda; do
 done
 
 built_bins=()
-if [[ -f "$here/qwen4-serve.c" && "$target" != "windows" ]]; then
+if [[ -f "$here/qwen4-serve.c" ]]; then
   "$cc" "${cflags[@]}" -c "$here/qwen4-serve.c" -o "$out/obj/qwen4-serve.o"
   "$cc" "${core_objs[@]}" "$out/obj/qwen4-serve.o" ${LDFLAGS:-} "${libs[@]}" -o "$out/psionic-qwen4-serve$exe"
   built_bins+=("$out/psionic-qwen4-serve$exe")
