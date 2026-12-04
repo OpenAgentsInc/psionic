@@ -1,0 +1,431 @@
+// Qwen4 256-expert + sigmoid-gated shared SwiGLU Mixture of Experts.
+#load "../ops.coax";
+#authority;
+
+Q4MoeStatus :: enum u8 { ok; shape; capacity; alias; number; arithmetic; }
+
+Q4MoeRoute :: struct {
+    status: Q4MoeStatus;
+    count: int;
+    ids: [32] int;
+    weights: [32] f32;
+}
+
+Q4MoeShape :: struct {
+    n_embd: int;
+    n_ff_exp: int;
+    n_ff_shexp: int;
+    n_expert: int;
+    n_expert_used: int;
+    expert_weights_scale: f32;
+}
+
+Q4MoeWeights :: struct {
+    ffn_gate_inp: [] const f32;
+    ffn_gate_exps: [] const f32;
+    ffn_up_exps: [] const f32;
+    ffn_down_exps: [] const f32;
+    ffn_gate_inp_shexp: [] const f32;
+    ffn_gate_shexp: [] const f32;
+    ffn_up_shexp: [] const f32;
+    ffn_down_shexp: [] const f32;
+}
+
+Q4MoeResult :: struct { status: Q4MoeStatus; written: int; }
+
+q4_moe_route_valid :: (n_expert: int, k: int, scale: f32) -> bool #effects(all) {
+    if n_expert < 1 || n_expert > 512 || k < 1 || k > 32 || k > n_expert { return false; }
+    return psionic_tensor_finite_bits(f32_bits(scale)) && scale > 0;
+}
+
+q4_moe_valid :: (s: Q4MoeShape) -> bool #effects(all) {
+    if s.n_embd < 1 || s.n_embd > 8192 { return false; }
+    if s.n_ff_exp < 1 || s.n_ff_exp > 16384 || s.n_ff_shexp < 1 || s.n_ff_shexp > 16384 { return false; }
+    return q4_moe_route_valid(s.n_expert, s.n_expert_used, s.expert_weights_scale);
+}
+
+q4_moe_tokens_valid :: (tokens: int) -> bool #effects(all) {
+    return tokens >= 1 && tokens <= 16384;
+}
+
+q4_moe_weights_valid :: (s: Q4MoeShape, w: Q4MoeWeights) -> bool #effects(all) {
+    exp_mat := s.n_expert * s.n_ff_exp * s.n_embd;
+    sh_mat := s.n_ff_shexp * s.n_embd;
+    return w.ffn_gate_inp.count == s.n_expert * s.n_embd &&
+           w.ffn_gate_exps.count == exp_mat &&
+           w.ffn_up_exps.count == exp_mat &&
+           w.ffn_down_exps.count == exp_mat &&
+           w.ffn_gate_inp_shexp.count == s.n_embd &&
+           w.ffn_gate_shexp.count == sh_mat &&
+           w.ffn_up_shexp.count == sh_mat &&
+           w.ffn_down_shexp.count == sh_mat;
+}
+
+q4_moe_work_count :: (s: Q4MoeShape, tokens: int) -> int #effects(all) {
+    return s.n_expert + 2 * s.n_ff_exp + 2 * s.n_ff_shexp + 2 * s.n_embd + tokens * s.n_embd;
+}
+
+q4_moe_data_status :: (a: [] const f32) -> Q4MoeStatus #effects(all) {
+    for v: a { if !psionic_tensor_finite_bits(f32_bits(v)) { return Q4MoeStatus.number; } }
+    return Q4MoeStatus.ok;
+}
+
+q4_moe_put :: (value: f64, a: [] f32, i: int) -> bool #effects(all) {
+    if !psionic_ops_fits_f32(value) { return false; }
+    a[i] = f32(value);
+    return true;
+}
+
+q4_moe_sigmoid :: (x: f64) -> f64 #effects(all) {
+    e := exp(-abs(x));
+    return exp((x - abs(x)) / 2) / (1 + e);
+}
+
+q4_moe_matvec :: (w: [] const f32, rows: int, cols: int, x: [] const f32, dst: [] f32) -> bool #effects(all) {
+    for r: 0..<rows {
+        acc: PsionicAccumulator;
+        base := r * cols;
+        for c: 0..<cols { acc = psionic_ops_accumulate(acc, f64(w[base + c]) * f64(x[c])); }
+        if !q4_moe_put(psionic_ops_total(acc), dst, r) { return false; }
+    }
+    return true;
+}
+
+// Internal: `logits` count, `k`, `scale`, and finiteness are already admitted.
+q4_moe_route_admitted :: (logits: [] const f32, k: int, scale: f32) -> Q4MoeRoute #effects(all) {
+    n := logits.count;
+    avail: [512] u8;
+    scores: [512] f32;
+    for e: 0..<n { avail[e] = 1; scores[e] = logits[e]; }
+
+    res: Q4MoeRoute;
+    for slot: 0..<k {
+        best := psionic_ops_argmax(scores[0..<n], avail[0..<n], 0, n);
+        avail[best] = 0;
+        res.ids[slot] = best;
+    }
+
+    top_l := f64(logits[res.ids[0]]);
+    nums: [32] f64;
+    sel_acc: PsionicAccumulator;
+    for slot: 0..<k {
+        nums[slot] = exp(f64(logits[res.ids[slot]]) - top_l);
+        sel_acc = psionic_ops_accumulate(sel_acc, nums[slot]);
+    }
+    sel_sum := psionic_ops_total(sel_acc);
+    for slot: 0..<k {
+        // Since 0 <= nums[slot] <= sel_sum and scale is finite > 0, (nums[slot]/sel_sum)*scale <= scale <= f32_max.
+        res.weights[slot] = f32(nums[slot] / sel_sum * f64(scale));
+    }
+    res.count = k;
+    return res;
+}
+
+q4_moe_route :: (logits: [] const f32, k: int, scale: f32) -> Q4MoeRoute #export_c #effects(all) {
+    if !q4_moe_route_valid(logits.count, k, scale) { return Q4MoeRoute.{status = Q4MoeStatus.shape}; }
+    if q4_moe_data_status(logits) != Q4MoeStatus.ok { return Q4MoeRoute.{status = Q4MoeStatus.number}; }
+    return q4_moe_route_admitted(logits, k, scale);
+}
+
+q4_moe_forward :: (s: Q4MoeShape, tokens: int, w: Q4MoeWeights, x: [] const f32,
+        out: [] f32, work: [] f32, overlap: bool) -> Q4MoeResult #export_c #effects(all) {
+    if !q4_moe_valid(s) || !q4_moe_tokens_valid(tokens) { return Q4MoeResult.{status = Q4MoeStatus.shape}; }
+    out_len := tokens * s.n_embd;
+    if !q4_moe_weights_valid(s, w) || x.count != out_len || out.count < out_len ||
+            work.count < q4_moe_work_count(s, tokens) {
+        return Q4MoeResult.{status = Q4MoeStatus.capacity};
+    }
+    if overlap { return Q4MoeResult.{status = Q4MoeStatus.alias}; }
+    if q4_moe_data_status(x) != Q4MoeStatus.ok { return Q4MoeResult.{status = Q4MoeStatus.number}; }
+    if q4_moe_data_status(w.ffn_gate_inp) != Q4MoeStatus.ok { return Q4MoeResult.{status = Q4MoeStatus.number}; }
+    if q4_moe_data_status(w.ffn_gate_inp_shexp) != Q4MoeStatus.ok { return Q4MoeResult.{status = Q4MoeStatus.number}; }
+    if q4_moe_data_status(w.ffn_gate_shexp) != Q4MoeStatus.ok { return Q4MoeResult.{status = Q4MoeStatus.number}; }
+    if q4_moe_data_status(w.ffn_up_shexp) != Q4MoeStatus.ok { return Q4MoeResult.{status = Q4MoeStatus.number}; }
+    if q4_moe_data_status(w.ffn_down_shexp) != Q4MoeStatus.ok { return Q4MoeResult.{status = Q4MoeStatus.number}; }
+
+    o1 := s.n_expert;
+    o2 := o1 + s.n_ff_exp;
+    o3 := o2 + s.n_ff_exp;
+    o4 := o3 + s.n_ff_shexp;
+    o5 := o4 + s.n_ff_shexp;
+    o6 := o5 + s.n_embd;
+    o7 := o6 + s.n_embd;
+    o8 := o7 + out_len;
+
+    logits := work[0 ..< o1];
+    exp_g := work[o1 ..< o2];
+    exp_u := work[o2 ..< o3];
+    sh_g := work[o3 ..< o4];
+    sh_u := work[o4 ..< o5];
+    down_tmp := work[o5 ..< o6];
+    moe_tok := work[o6 ..< o7];
+    out_stage := work[o7 ..< o8];
+
+    exp_stride := s.n_ff_exp * s.n_embd;
+
+    for t: 0..<tokens {
+        xt := x[t * s.n_embd ..< (t + 1) * s.n_embd];
+        if !q4_moe_matvec(w.ffn_gate_inp, s.n_expert, s.n_embd, xt, logits) {
+            return Q4MoeResult.{status = Q4MoeStatus.arithmetic};
+        }
+        route := q4_moe_route_admitted(logits, s.n_expert_used, s.expert_weights_scale);
+
+        for d: 0..<s.n_embd { moe_tok[d] = 0; }
+        for slot: 0..<route.count {
+            e := route.ids[slot];
+            ge := w.ffn_gate_exps[e * exp_stride ..< (e + 1) * exp_stride];
+            ue := w.ffn_up_exps[e * exp_stride ..< (e + 1) * exp_stride];
+            de := w.ffn_down_exps[e * exp_stride ..< (e + 1) * exp_stride];
+            if q4_moe_data_status(ge) != Q4MoeStatus.ok { return Q4MoeResult.{status = Q4MoeStatus.number}; }
+            if q4_moe_data_status(ue) != Q4MoeStatus.ok { return Q4MoeResult.{status = Q4MoeStatus.number}; }
+            if q4_moe_data_status(de) != Q4MoeStatus.ok { return Q4MoeResult.{status = Q4MoeStatus.number}; }
+            if !q4_moe_matvec(ge, s.n_ff_exp, s.n_embd, xt, exp_g) {
+                return Q4MoeResult.{status = Q4MoeStatus.arithmetic};
+            }
+            if !q4_moe_matvec(ue, s.n_ff_exp, s.n_embd, xt, exp_u) {
+                return Q4MoeResult.{status = Q4MoeStatus.arithmetic};
+            }
+            for i: 0..<s.n_ff_exp {
+                gv := f64(exp_g[i]);
+                silu_g := f32(gv * q4_moe_sigmoid(gv));
+                if !q4_moe_put(f64(silu_g) * f64(exp_u[i]), exp_g, i) {
+                    return Q4MoeResult.{status = Q4MoeStatus.arithmetic};
+                }
+            }
+            if !q4_moe_matvec(de, s.n_embd, s.n_ff_exp, exp_g, down_tmp) {
+                return Q4MoeResult.{status = Q4MoeStatus.arithmetic};
+            }
+            wt := f64(route.weights[slot]);
+            for d: 0..<s.n_embd {
+                if !q4_moe_put(f64(moe_tok[d]) + wt * f64(down_tmp[d]), moe_tok, d) {
+                    return Q4MoeResult.{status = Q4MoeStatus.arithmetic};
+                }
+            }
+        }
+
+        if !q4_moe_matvec(w.ffn_gate_shexp, s.n_ff_shexp, s.n_embd, xt, sh_g) {
+            return Q4MoeResult.{status = Q4MoeStatus.arithmetic};
+        }
+        if !q4_moe_matvec(w.ffn_up_shexp, s.n_ff_shexp, s.n_embd, xt, sh_u) {
+            return Q4MoeResult.{status = Q4MoeStatus.arithmetic};
+        }
+        for i: 0..<s.n_ff_shexp {
+            gv := f64(sh_g[i]);
+            silu_g := f32(gv * q4_moe_sigmoid(gv));
+            if !q4_moe_put(f64(silu_g) * f64(sh_u[i]), sh_g, i) {
+                return Q4MoeResult.{status = Q4MoeStatus.arithmetic};
+            }
+        }
+        if !q4_moe_matvec(w.ffn_down_shexp, s.n_embd, s.n_ff_shexp, sh_g, down_tmp) {
+            return Q4MoeResult.{status = Q4MoeStatus.arithmetic};
+        }
+
+        sh_inp_acc: PsionicAccumulator;
+        for d: 0..<s.n_embd {
+            sh_inp_acc = psionic_ops_accumulate(sh_inp_acc, f64(w.ffn_gate_inp_shexp[d]) * f64(xt[d]));
+        }
+        sh_inp_raw := psionic_ops_total(sh_inp_acc);
+        if !psionic_ops_fits_f32(sh_inp_raw) { return Q4MoeResult.{status = Q4MoeStatus.arithmetic}; }
+        sh_coeff := f32(q4_moe_sigmoid(f64(f32(sh_inp_raw))));
+
+        for d: 0..<s.n_embd {
+            sh_gated := f32(f64(down_tmp[d]) * f64(sh_coeff));
+            if !q4_moe_put(f64(moe_tok[d]) + f64(sh_gated), out_stage, t * s.n_embd + d) {
+                return Q4MoeResult.{status = Q4MoeStatus.arithmetic};
+            }
+        }
+    }
+
+    for i: 0..<out_len { out[i] = out_stage[i]; }
+    return Q4MoeResult.{written = out_len};
+}
+
+#test "Qwen4-35B-A3B 256-expert top-8 routing and shape admission boundaries hold" {
+    q4 := Q4MoeShape.{n_embd = 2048, n_ff_exp = 512, n_ff_shexp = 512, n_expert = 256, n_expert_used = 8, expert_weights_scale = 1.0f32};
+    #assert q4_moe_valid(q4) && q4_moe_work_count(q4, 2) == 10496;
+    #assert q4_moe_valid(Q4MoeShape.{n_embd = 1, n_ff_exp = 1, n_ff_shexp = 1, n_expert = 1, n_expert_used = 1, expert_weights_scale = 1});
+    #assert q4_moe_valid(Q4MoeShape.{n_embd = 8192, n_ff_exp = 16384, n_ff_shexp = 16384, n_expert = 512, n_expert_used = 32, expert_weights_scale = 1});
+
+    bad := q4; bad.n_embd = 0; #assert !q4_moe_valid(bad);
+    bad = q4; bad.n_embd = 8193; #assert !q4_moe_valid(bad);
+    bad = q4; bad.n_ff_exp = 0; #assert !q4_moe_valid(bad);
+    bad = q4; bad.n_ff_exp = 16385; #assert !q4_moe_valid(bad);
+    bad = q4; bad.n_ff_shexp = 0; #assert !q4_moe_valid(bad);
+    bad = q4; bad.n_ff_shexp = 16385; #assert !q4_moe_valid(bad);
+    bad = q4; bad.n_expert = 0; #assert !q4_moe_valid(bad);
+    bad = q4; bad.n_expert = 513; #assert !q4_moe_valid(bad);
+    bad = q4; bad.n_expert_used = 0; #assert !q4_moe_valid(bad);
+    bad = q4; bad.n_expert_used = 33; #assert !q4_moe_valid(bad);
+    bad = q4; bad.n_expert = 4; bad.n_expert_used = 5; #assert !q4_moe_valid(bad);
+    bad = q4; bad.expert_weights_scale = 0; #assert !q4_moe_valid(bad);
+    bad = q4; bad.expert_weights_scale = -1; #assert !q4_moe_valid(bad);
+    #assert !q4_moe_tokens_valid(0) && q4_moe_tokens_valid(1) && q4_moe_tokens_valid(16384) && !q4_moe_tokens_valid(16385);
+
+    // 256-expert top-8 router test + full 256-expert MoE + shared expert execution!
+    logits256: [256] f32;
+    for e: 0..<256 { logits256[e] = -10.0f32; }
+    for slot: 0..<8 { logits256[slot * 30 + 5] = f32(8 - slot); }
+    rt := q4_moe_route(logits256[..], 8, 1.5f32);
+    #assert rt.status == Q4MoeStatus.ok && rt.count == 8;
+    w_sum: f32 = 0;
+    for slot: 0..<8 {
+        #assert rt.ids[slot] == slot * 30 + 5;
+        w_sum += rt.weights[slot];
+    }
+    #assert abs(w_sum - 1.5f32) < 0.000002f32;
+    #assert q4_moe_route(logits256[0..<0], 1, 1).status == Q4MoeStatus.shape;
+    // Large shifted logits verify shift-invariant numerically stable routing without exp overflow.
+    big_l := [3] f32.[0.0f32, 999.0f32, 1000.0f32];
+    rbig := q4_moe_route(big_l[..], 2, 1.0f32);
+    #assert rbig.status == Q4MoeStatus.ok && rbig.ids[0] == 2 && rbig.ids[1] == 1 && abs(rbig.weights[0] + rbig.weights[1] - 1.0f32) < 0.000001f32;
+    rbig1 := q4_moe_route(big_l[..], 1, 1.0f32);
+    #assert rbig1.status == Q4MoeStatus.ok && rbig1.ids[0] == 2 && rbig1.weights[0] == 1.0f32;
+
+    // 256-expert, top-8, n_embd = 2, n_ff = 2 forward pass
+    s256 := Q4MoeShape.{n_embd = 2, n_ff_exp = 2, n_ff_shexp = 2, n_expert = 256, n_expert_used = 8, expert_weights_scale = 1.0f32};
+    gi256: [512] f32; ge256: [1024] f32; ue256: [1024] f32; de256: [1024] f32;
+    for i: 0..<512 { gi256[i] = f32((i * 7 + 1) % 13 - 6) * 0.125f32; }
+    for i: 0..<1024 {
+        ge256[i] = f32((i * 5 + 3) % 11 - 5) * 0.125f32;
+        ue256[i] = f32((i * 3 + 2) % 9 - 4) * 0.125f32;
+        de256[i] = f32((i * 11 + 1) % 7 - 3) * 0.125f32;
+    }
+    // Put huge weight inside unselected expert 0 while boosting experts 200..207 so unselected coefficient skip is verified!
+    for e: 0..<256 { gi256[e * 2] = ifx e >= 200 && e < 208 then 20.0f32 else -20.0f32; gi256[e * 2 + 1] = 0; }
+    ge256[0] = f32_from_bits(0x7f7fffff);
+    ue256[0] = f32_from_bits(0x7f7fffff);
+    gis2 := [2] f32.[0.5f32, -0.25f32];
+    gs4 := [4] f32.[0.5f32, 0.25f32, -0.5f32, 0.75f32];
+    us4 := [4] f32.[1.0f32, -0.5f32, 0.25f32, 0.5f32];
+    ds4 := [4] f32.[0.25f32, 0.5f32, -0.25f32, 0.75f32];
+    w256 := Q4MoeWeights.{ffn_gate_inp = gi256[..], ffn_gate_exps = ge256[..], ffn_up_exps = ue256[..], ffn_down_exps = de256[..],
+        ffn_gate_inp_shexp = gis2[..], ffn_gate_shexp = gs4[..], ffn_up_shexp = us4[..], ffn_down_shexp = ds4[..]};
+    x2 := [2] f32.[1.0f32, 0.5f32]; out2: [2] f32; work256: [270] f32;
+    r256 := q4_moe_forward(s256, 1, w256, x2[..], out2[..], work256[..], false);
+    #assert r256.status == Q4MoeStatus.ok && r256.written == 2;
+}
+
+#test "MoE + sigmoid-gated shared expert matches Python oracle and batch equals step" {
+    s := Q4MoeShape.{n_embd = 3, n_ff_exp = 2, n_ff_shexp = 2, n_expert = 5, n_expert_used = 2, expert_weights_scale = 1.25f32};
+    mx: [6] f32; mgi: [15] f32; mge: [30] f32; mue: [30] f32; mde: [30] f32;
+    mgis: [3] f32; mgs: [6] f32; mus: [6] f32; mds: [6] f32;
+    for i: 0..<6 {
+        mx[i] = f32(((i + 4) * 17 + 5) % 19 - 9) * 0.25f32;
+        mgs[i] = f32(((i + 142) * 17 + 5) % 19 - 9) * 0.125f32;
+        mus[i] = f32(((i + 152) * 17 + 5) % 19 - 9) * 0.125f32;
+        mds[i] = f32(((i + 162) * 17 + 5) % 19 - 9) * 0.125f32;
+    }
+    for i: 0..<15 { mgi[i] = f32(((i + 14) * 17 + 5) % 19 - 9) * 0.25f32; }
+    for i: 0..<30 {
+        mge[i] = f32(((i + 34) * 17 + 5) % 19 - 9) * 0.125f32;
+        mue[i] = f32(((i + 68) * 17 + 5) % 19 - 9) * 0.125f32;
+        mde[i] = f32(((i + 102) * 17 + 5) % 19 - 9) * 0.125f32;
+    }
+    for i: 0..<3 { mgis[i] = f32(((i + 136) * 17 + 5) % 19 - 9) * 0.25f32; }
+    w := Q4MoeWeights.{ffn_gate_inp = mgi[..], ffn_gate_exps = mge[..], ffn_up_exps = mue[..], ffn_down_exps = mde[..],
+        ffn_gate_inp_shexp = mgis[..], ffn_gate_shexp = mgs[..], ffn_up_shexp = mus[..], ffn_down_shexp = mds[..]};
+
+    out := [7] f32.[-7, -7, -7, -7, -7, -7, -7];
+    work: [32] f32;
+    rb := q4_moe_forward(s, 2, w, mx[..], out[..], work[..], false);
+    #assert rb.status == Q4MoeStatus.ok && rb.written == 6 && out[6] == -7;
+    want := [6] f32.[-2.22505975f32, 0.35508537f32, 4.93556261f32, -0.18799640f32, -0.18942972f32, 0.09690113f32];
+    for i: 0..<6 { #assert abs(out[i] - want[i]) < 0.000001f32; }
+
+    out_s: [6] f32;
+    for t: 0..<2 {
+        #assert q4_moe_forward(s, 1, w, mx[t * 3 ..< (t + 1) * 3], out_s[t * 3 ..< (t + 1) * 3], work[..], false).status == Q4MoeStatus.ok;
+    }
+    for i: 0..<6 { #assert f32_bits(out_s[i]) == f32_bits(out[i]); }
+}
+
+#forall "equal router logits select lowest expert indices with uniform scaled weights" k: 1..<5 {
+    ties := [5] f32.[2, 2, 2, 2, 2];
+    r := q4_moe_route(ties[..], k, 2.0f32);
+    #assert r.status == Q4MoeStatus.ok && r.count == k;
+    for slot: 0..<k {
+        #assert r.ids[slot] == slot && abs(r.weights[slot] - 2.0f32 / f32(k)) < 0.000001f32;
+    }
+}
+
+#test "every MoE weight, span, alias, and overflow check refuses cleanly without writing output" {
+    s := Q4MoeShape.{n_embd = 2, n_ff_exp = 1, n_ff_shexp = 1, n_expert = 2, n_expert_used = 2, expert_weights_scale = 1.0f32};
+    f2 := [3] f32.[1, 1, 0]; f4 := [5] f32.[1, 1, 1, 1, 0];
+    w := Q4MoeWeights.{ffn_gate_inp = f4[0..<4], ffn_gate_exps = f4[0..<4], ffn_up_exps = f4[0..<4], ffn_down_exps = f4[0..<4],
+        ffn_gate_inp_shexp = f2[0..<2], ffn_gate_shexp = f2[0..<2], ffn_up_shexp = f2[0..<2], ffn_down_shexp = f2[0..<2]};
+    #assert q4_moe_weights_valid(s, w);
+
+    bw := w; bw.ffn_gate_inp = f4[0..<3]; #assert !q4_moe_weights_valid(s, bw);
+    bw = w; bw.ffn_gate_inp = f4[0..<5]; #assert !q4_moe_weights_valid(s, bw);
+    bw = w; bw.ffn_gate_exps = f4[0..<3]; #assert !q4_moe_weights_valid(s, bw);
+    bw = w; bw.ffn_gate_exps = f4[0..<5]; #assert !q4_moe_weights_valid(s, bw);
+    bw = w; bw.ffn_up_exps = f4[0..<3]; #assert !q4_moe_weights_valid(s, bw);
+    bw = w; bw.ffn_up_exps = f4[0..<5]; #assert !q4_moe_weights_valid(s, bw);
+    bw = w; bw.ffn_down_exps = f4[0..<3]; #assert !q4_moe_weights_valid(s, bw);
+    bw = w; bw.ffn_down_exps = f4[0..<5]; #assert !q4_moe_weights_valid(s, bw);
+    bw = w; bw.ffn_gate_inp_shexp = f2[0..<1]; #assert !q4_moe_weights_valid(s, bw);
+    bw = w; bw.ffn_gate_inp_shexp = f2[0..<3]; #assert !q4_moe_weights_valid(s, bw);
+    bw = w; bw.ffn_gate_shexp = f2[0..<1]; #assert !q4_moe_weights_valid(s, bw);
+    bw = w; bw.ffn_gate_shexp = f2[0..<3]; #assert !q4_moe_weights_valid(s, bw);
+    bw = w; bw.ffn_up_shexp = f2[0..<1]; #assert !q4_moe_weights_valid(s, bw);
+    bw = w; bw.ffn_up_shexp = f2[0..<3]; #assert !q4_moe_weights_valid(s, bw);
+    bw = w; bw.ffn_down_shexp = f2[0..<1]; #assert !q4_moe_weights_valid(s, bw);
+    bw = w; bw.ffn_down_shexp = f2[0..<3]; #assert !q4_moe_weights_valid(s, bw);
+
+    need_w := q4_moe_work_count(s, 1);
+    #assert need_w == 12;
+    out := [3] f32.[-7, -7, -7]; work: [16] f32;
+    #assert q4_moe_forward(s, 1, w, f2[0..<2], out[0..<2], work[0..<need_w], false).status == Q4MoeStatus.ok;
+    out[0] = -7; out[1] = -7;
+
+    #assert q4_moe_forward(Q4MoeShape.{}, 1, w, f2[0..<2], out[..], work[..], false).status == Q4MoeStatus.shape;
+    #assert q4_moe_forward(s, 0, w, f2[0..<0], out[..], work[..], false).status == Q4MoeStatus.shape;
+    #assert q4_moe_forward(s, 1, bw, f2[0..<2], out[..], work[..], false).status == Q4MoeStatus.capacity;
+    #assert q4_moe_forward(s, 1, w, f2[0..<1], out[..], work[..], false).status == Q4MoeStatus.capacity;
+    #assert q4_moe_forward(s, 1, w, f2[0..<3], out[..], work[..], false).status == Q4MoeStatus.capacity;
+    #assert q4_moe_forward(s, 1, w, f2[0..<2], out[0..<1], work[..], false).status == Q4MoeStatus.capacity;
+    #assert q4_moe_forward(s, 1, w, f2[0..<2], out[..], work[0..<need_w - 1], false).status == Q4MoeStatus.capacity;
+    #assert q4_moe_forward(s, 1, w, f2[0..<2], out[..], work[..], true).status == Q4MoeStatus.alias;
+
+    // Arithmetic overflow on every projection / SwiGLU / accumulation stage
+    huge := f32_from_bits(0x7f7fffff);
+    x_big := [2] f32.[huge, huge]; w4_big := [4] f32.[huge, huge, huge, huge]; w2_big := [2] f32.[huge, huge];
+    w4_med := [4] f32.[1e25f32, 0, 1e25f32, 0]; w2_med := [2] f32.[1e25f32, 0];
+
+    bw = w; bw.ffn_gate_inp = w4_big[..];
+    #assert q4_moe_forward(s, 1, bw, x_big[..], out[..], work[..], false).status == Q4MoeStatus.arithmetic;
+    bw = w; bw.ffn_gate_exps = w4_big[..];
+    #assert q4_moe_forward(s, 1, bw, f2[0..<2], out[..], work[..], false).status == Q4MoeStatus.arithmetic;
+    bw = w; bw.ffn_up_exps = w4_big[..];
+    #assert q4_moe_forward(s, 1, bw, f2[0..<2], out[..], work[..], false).status == Q4MoeStatus.arithmetic;
+    bw = w; bw.ffn_gate_exps = w4_med[..]; bw.ffn_up_exps = w4_med[..];
+    #assert q4_moe_forward(s, 1, bw, f2[0..<2], out[..], work[..], false).status == Q4MoeStatus.arithmetic;
+    w4_mod := [4] f32.[10, 0, 10, 0];
+    bw = w; bw.ffn_gate_exps = w4_mod[..]; bw.ffn_up_exps = w4_med[..]; bw.ffn_down_exps = w4_med[..];
+    #assert q4_moe_forward(s, 1, bw, f2[0..<2], out[..], work[..], false).status == Q4MoeStatus.arithmetic;
+
+    // Routed sum overflow across the 2 selected experts (each down_tmp == huge, weight == 1.5 -> 3.0*huge)
+    s_sc := s; s_sc.expert_weights_scale = 2.0f32;
+    w4_down_h := [4] f32.[huge, 0, huge, 0]; w4_one := [4] f32.[1, 0, 1, 0];
+    bw = w; bw.ffn_gate_exps = w4_one[..]; bw.ffn_up_exps = w4_one[..]; bw.ffn_down_exps = w4_down_h[..];
+    #assert q4_moe_forward(s_sc, 1, bw, f2[0..<2], out[..], work[..], false).status == Q4MoeStatus.arithmetic;
+
+    // Shared expert gate, up, SwiGLU product, down, gate_inp_shexp, and final combine overflows
+    bw = w; bw.ffn_gate_shexp = w2_big[..];
+    #assert q4_moe_forward(s, 1, bw, f2[0..<2], out[..], work[..], false).status == Q4MoeStatus.arithmetic;
+    bw = w; bw.ffn_up_shexp = w2_big[..];
+    #assert q4_moe_forward(s, 1, bw, f2[0..<2], out[..], work[..], false).status == Q4MoeStatus.arithmetic;
+    bw = w; bw.ffn_gate_shexp = w2_med[..]; bw.ffn_up_shexp = w2_med[..];
+    #assert q4_moe_forward(s, 1, bw, f2[0..<2], out[..], work[..], false).status == Q4MoeStatus.arithmetic;
+    w2_mod := [2] f32.[10, 0];
+    bw = w; bw.ffn_gate_shexp = w2_mod[..]; bw.ffn_up_shexp = w2_med[..]; bw.ffn_down_shexp = w2_med[..];
+    #assert q4_moe_forward(s, 1, bw, f2[0..<2], out[..], work[..], false).status == Q4MoeStatus.arithmetic;
+    bw = w; bw.ffn_gate_inp_shexp = w2_big[..];
+    #assert q4_moe_forward(s, 1, bw, f2[0..<2], out[..], work[..], false).status == Q4MoeStatus.arithmetic;
+    w2_down_h := [2] f32.[huge, 0]; w2_pos := [2] f32.[20, 0]; w2_one := [2] f32.[1, 0];
+    bw = w; bw.ffn_gate_exps = w4_one[..]; bw.ffn_up_exps = w4_one[..]; bw.ffn_down_exps = w4_down_h[..];
+    bw.ffn_gate_shexp = w2_one[..]; bw.ffn_up_shexp = w2_one[..]; bw.ffn_down_shexp = w2_down_h[..]; bw.ffn_gate_inp_shexp = w2_pos[..];
+    #assert q4_moe_forward(s, 1, bw, f2[0..<2], out[..], work[..], false).status == Q4MoeStatus.arithmetic;
+
+    for v: out { #assert v == -7; }
+}

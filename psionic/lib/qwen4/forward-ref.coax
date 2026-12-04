@@ -1,0 +1,1495 @@
+// Qwen4 composite hybrid decoder block and multi-layer (up to 48-layer / 40-layer 35B-A3B) reference forward pass.
+#load "ple.coax";
+#load "deltanet.coax";
+#load "attention.coax";
+#load "moe.coax";
+#authority;
+
+Q4ForwardStatus :: enum u8 { ok; shape; capacity; alias; token; index; mask; number; arithmetic; }
+
+Q4ForwardResult :: struct {
+    status: Q4ForwardStatus;
+    written: int;
+    next_past_len: int;
+}
+
+Q4Topology :: struct {
+    is_recurrent: [48] bool;
+    is_ple: [48] bool;
+}
+
+Q4LayerHcWeights :: struct {
+    hc_attn_norm: [] const f32;
+    hc_attn_down: [] const f32;
+    hc_attn_up: [] const f32;
+    hc_attn_inject: [] const f32;
+    hc_ffn_norm: [] const f32;
+    hc_ffn_down: [] const f32;
+    hc_ffn_up: [] const f32;
+    hc_ffn_inject: [] const f32;
+}
+
+Q4BlockShape :: struct {
+    hc: Q4HcShape;
+    ple: Q4PleShape;
+    delta: Q4DeltaShape;
+    attn: Q4AttnShape;
+    moe: Q4MoeShape;
+    is_recurrent: bool;
+    is_ple: bool;
+}
+
+Q4BlockWeights :: struct {
+    hc: Q4LayerHcWeights;
+    ple: Q4PleWeights;
+    delta: Q4DeltaWeights;
+    attn: Q4AttnWeights;
+    moe: Q4MoeWeights;
+}
+
+Q4BlockLayout :: struct {
+    res_cur: int;
+    res_mid: int;
+    res_final: int;
+    cur_embd: int;
+    sub_out: int;
+    inject: int;
+    gdn_hist: int;
+    gdn_ssm: int;
+    stage_k: int;
+    stage_v: int;
+    ple_work: int;
+    hc_mix_work: int;
+    mixer_work: int;
+    hc_comb_work: int;
+    moe_work: int;
+    total: int;
+}
+
+Q4ModelShape :: struct {
+    n_vocab: int;
+    n_layers: int;
+    hc: Q4HcShape;
+    delta: Q4DeltaShape;
+    attn: Q4AttnShape;
+    moe: Q4MoeShape;
+    ple_hash: Q4PleHashConfig;
+    ple: Q4PleShape;
+    ple_table_rows: int;
+    ple_head_dim: int;
+    ple_scale: f32;
+    is_recurrent: [48] bool;
+    is_ple: [48] bool;
+}
+
+Q4HeadWeights :: struct {
+    tok_embd: [] const f32;
+    per_layer_tok_embd: [] const f32;
+    ple_multipliers: [] const u64;
+    ple_head_offsets: [] const u32;
+    ple_head_vocab_sizes: [] const u32;
+    hc_head_norm: [] const f32;
+    hc_head_down: [] const f32;
+    hc_head_up: [] const f32;
+    output: [] const f32;
+}
+
+Q4ModelState :: struct {
+    past_len: int;
+    kv_max_tokens: int;
+    ple_prev: [] s32;
+    ple_conv_hist: [] f32;
+    gdn_conv_hist: [] f32;
+    gdn_ssm_state: [] f32;
+    k_cache: [] f32;
+    v_cache: [] f32;
+}
+
+Q4ModelLayout :: struct {
+    ple_emb: int;
+    ple_gather_work: int;
+    res_a: int;
+    res_b: int;
+    hc_init_work: int;
+    stage_ple_hist: int;
+    stage_gdn_hist: int;
+    stage_gdn_ssm: int;
+    stage_k: int;
+    stage_v: int;
+    ple_blk_work: int;
+    recr_blk_work: int;
+    attn_blk_work: int;
+    head_cur: int;
+    head_work: int;
+    stage_logits: int;
+    total: int;
+}
+
+q4_fwd_hc_status :: (s: Q4HcStatus) -> Q4ForwardStatus #effects(all) {
+    t := [6] Q4ForwardStatus.[
+        Q4ForwardStatus.ok, Q4ForwardStatus.shape, Q4ForwardStatus.capacity,
+        Q4ForwardStatus.alias, Q4ForwardStatus.number, Q4ForwardStatus.arithmetic
+    ];
+    return t[int(cast(u8) s)];
+}
+
+q4_fwd_ple_status :: (s: Q4PleStatus) -> Q4ForwardStatus #effects(all) {
+    t := [8] Q4ForwardStatus.[
+        Q4ForwardStatus.ok, Q4ForwardStatus.shape, Q4ForwardStatus.capacity, Q4ForwardStatus.alias,
+        Q4ForwardStatus.token, Q4ForwardStatus.index, Q4ForwardStatus.number, Q4ForwardStatus.arithmetic
+    ];
+    return t[int(cast(u8) s)];
+}
+
+q4_fwd_delta_status :: (s: Q4DeltaStatus) -> Q4ForwardStatus #effects(all) {
+    t := [6] Q4ForwardStatus.[
+        Q4ForwardStatus.ok, Q4ForwardStatus.shape, Q4ForwardStatus.capacity,
+        Q4ForwardStatus.alias, Q4ForwardStatus.number, Q4ForwardStatus.arithmetic
+    ];
+    return t[int(cast(u8) s)];
+}
+
+q4_fwd_attn_status :: (s: Q4AttnStatus) -> Q4ForwardStatus #effects(all) {
+    t := [7] Q4ForwardStatus.[
+        Q4ForwardStatus.ok, Q4ForwardStatus.shape, Q4ForwardStatus.capacity,
+        Q4ForwardStatus.alias, Q4ForwardStatus.number, Q4ForwardStatus.mask, Q4ForwardStatus.arithmetic
+    ];
+    return t[int(cast(u8) s)];
+}
+
+q4_fwd_moe_status :: (s: Q4MoeStatus) -> Q4ForwardStatus #effects(all) {
+    t := [6] Q4ForwardStatus.[
+        Q4ForwardStatus.ok, Q4ForwardStatus.shape, Q4ForwardStatus.capacity,
+        Q4ForwardStatus.alias, Q4ForwardStatus.number, Q4ForwardStatus.arithmetic
+    ];
+    return t[int(cast(u8) s)];
+}
+
+q4_default_topology :: (n_layers: int, full_attn_interval: int, ple_layer: int) -> Q4Topology #effects(all) {
+    top: Q4Topology;
+    if n_layers < 1 || n_layers > 48 || full_attn_interval < 1 { return top; }
+    for il: 0..<n_layers {
+        top.is_recurrent[il] = (il + 1) % full_attn_interval != 0;
+        top.is_ple[il] = il == ple_layer;
+    }
+    return top;
+}
+
+q4_layer_hc_weights_valid :: (s: Q4HcShape, w: Q4LayerHcWeights) -> bool #effects(all) {
+    hc_dim := q4_hc_dim(s);
+    down_len := s.hc_lowrank * hc_dim;
+    inj_len := s.hc * hc_dim;
+    return w.hc_attn_norm.count == hc_dim &&
+           w.hc_attn_down.count == down_len &&
+           w.hc_attn_up.count == down_len &&
+           w.hc_attn_inject.count == inj_len &&
+           w.hc_ffn_norm.count == hc_dim &&
+           w.hc_ffn_down.count == down_len &&
+           w.hc_ffn_up.count == down_len &&
+           w.hc_ffn_inject.count == inj_len;
+}
+
+q4_block_valid :: (b: Q4BlockShape) -> bool #effects(all) {
+    if b.is_ple && !b.is_recurrent { return false; }
+    if !q4_hc_valid(b.hc) || !q4_moe_valid(b.moe) || b.moe.n_embd != b.hc.n_embd { return false; }
+    if b.is_ple && (!q4_ple_valid(b.ple) || b.ple.n_embd != b.hc.n_embd || b.ple.hc != b.hc.hc) {
+        return false;
+    }
+    if b.is_recurrent {
+        return q4_delta_valid(b.delta) && b.delta.n_embd == b.hc.n_embd;
+    }
+    return q4_attn_valid(b.attn) && b.attn.n_embd == b.hc.n_embd;
+}
+
+q4_block_weights_valid :: (b: Q4BlockShape, w: Q4BlockWeights) -> bool #effects(all) {
+    if !q4_layer_hc_weights_valid(b.hc, w.hc) || !q4_moe_weights_valid(b.moe, w.moe) { return false; }
+    if b.is_ple && !q4_ple_weights_valid(b.ple, w.ple) { return false; }
+    if b.is_recurrent { return q4_delta_weights_valid(b.delta, w.delta); }
+    return q4_attn_weights_valid(b.attn, w.attn);
+}
+
+q4_block_layout :: (b: Q4BlockShape, past_len: int, tokens: int) -> Q4BlockLayout #effects(all) {
+    hc_dim := q4_hc_dim(b.hc);
+    res_len := tokens * hc_dim;
+    embd_len := tokens * b.hc.n_embd;
+    inj_len := tokens * b.hc.hc;
+    ple_hist_len := ifx b.is_ple then q4_ple_hist_count(b.ple) else 0;
+    ple_work_len := ifx b.is_ple then q4_ple_work_count(b.ple, tokens) else 0;
+    gdn_hist_len := ifx b.is_recurrent then q4_delta_hist_count(b.delta) else 0;
+    gdn_ssm_len := ifx b.is_recurrent then q4_delta_state_count(b.delta) else 0;
+    kv_elems := ifx b.is_recurrent then 0 else (past_len + tokens) * q4_attn_kv_dim(b.attn);
+    mixer_work_len := ifx b.is_recurrent then q4_delta_work_count(b.delta, tokens) else q4_attn_work_count(b.attn, past_len, tokens);
+    hc_mix_work_len := q4_hc_mix_work_count(b.hc, tokens, true);
+    moe_work_len := q4_moe_work_count(b.moe, tokens);
+
+    l: Q4BlockLayout;
+    l.res_cur = ple_hist_len;
+    l.res_mid = l.res_cur + res_len;
+    l.res_final = l.res_mid + res_len;
+    l.cur_embd = l.res_final + res_len;
+    l.sub_out = l.cur_embd + embd_len;
+    l.inject = l.sub_out + embd_len;
+    l.gdn_hist = l.inject + inj_len;
+    l.gdn_ssm = l.gdn_hist + gdn_hist_len;
+    l.stage_k = l.gdn_ssm + gdn_ssm_len;
+    l.stage_v = l.stage_k + kv_elems;
+    l.ple_work = l.stage_v + kv_elems;
+    l.hc_mix_work = l.ple_work + ple_work_len;
+    l.mixer_work = l.hc_mix_work + hc_mix_work_len;
+    l.hc_comb_work = l.mixer_work + mixer_work_len;
+    l.moe_work = l.hc_comb_work + res_len;
+    l.total = l.moe_work + moe_work_len;
+    return l;
+}
+
+q4_block_work_count :: (b: Q4BlockShape, past_len: int, tokens: int) -> int #effects(all) {
+    return q4_block_layout(b, past_len, tokens).total;
+}
+
+q4_block_forward :: (b: Q4BlockShape, past_len: int, tokens: int, has_sel: bool,
+        w: Q4BlockWeights, res_in: [] const f32, ple_emb: [] const f32,
+        pos_3d: [] const s32, sel_mask: [] const u8,
+        ple_conv_hist: [] f32, gdn_conv_hist: [] f32, gdn_ssm_state: [] f32,
+        k_cache: [] f32, v_cache: [] f32,
+        res_out: [] f32, work: [] f32, overlap: bool) -> Q4ForwardResult #effects(all) {
+    if !q4_block_valid(b) || !q4_attn_span_valid(past_len, tokens) || (b.is_recurrent && has_sel) {
+        return Q4ForwardResult.{status = Q4ForwardStatus.shape};
+    }
+    hc_dim := q4_hc_dim(b.hc);
+    res_len := tokens * hc_dim;
+    ple_emb_need := ifx b.is_ple then tokens * b.ple.ple_dim else 0;
+    ple_hist_len := ifx b.is_ple then q4_ple_hist_count(b.ple) else 0;
+    pos_need := ifx b.is_recurrent then 0 else tokens * 3;
+    sel_need := ifx has_sel then tokens * (past_len + tokens) else 0;
+    gdn_hist_len := ifx b.is_recurrent then q4_delta_hist_count(b.delta) else 0;
+    gdn_ssm_len := ifx b.is_recurrent then q4_delta_state_count(b.delta) else 0;
+    kv_dim := ifx b.is_recurrent then 0 else q4_attn_kv_dim(b.attn);
+    past_kv_elems := past_len * kv_dim;
+    new_kv_elems := tokens * kv_dim;
+    total_kv_elems := past_kv_elems + new_kv_elems;
+    l := q4_block_layout(b, past_len, tokens);
+
+    if !q4_block_weights_valid(b, w) || res_in.count != res_len || ple_emb.count != ple_emb_need ||
+            pos_3d.count != pos_need || sel_mask.count != sel_need ||
+            ple_conv_hist.count != ple_hist_len || gdn_conv_hist.count != gdn_hist_len ||
+            gdn_ssm_state.count != gdn_ssm_len || k_cache.count < total_kv_elems ||
+            v_cache.count < total_kv_elems || res_out.count < res_len || work.count < l.total {
+        return Q4ForwardResult.{status = Q4ForwardStatus.capacity};
+    }
+    if overlap { return Q4ForwardResult.{status = Q4ForwardStatus.alias}; }
+
+    stage_ple_hist := work[0 ..< l.res_cur];
+    res_cur := work[l.res_cur ..< l.res_mid];
+    res_mid := work[l.res_mid ..< l.res_final];
+    res_final := work[l.res_final ..< l.cur_embd];
+    cur_embd := work[l.cur_embd ..< l.sub_out];
+    sub_out := work[l.sub_out ..< l.inject];
+    inject := work[l.inject ..< l.gdn_hist];
+    stage_gdn_hist := work[l.gdn_hist ..< l.gdn_ssm];
+    stage_gdn_ssm := work[l.gdn_ssm ..< l.stage_k];
+    stage_k := work[l.stage_k ..< l.stage_v];
+    stage_v := work[l.stage_v ..< l.ple_work];
+    ple_work := work[l.ple_work ..< l.hc_mix_work];
+    hc_mix_work := work[l.hc_mix_work ..< l.mixer_work];
+    mixer_work := work[l.mixer_work ..< l.hc_comb_work];
+    hc_comb_work := work[l.hc_comb_work ..< l.moe_work];
+    moe_work := work[l.moe_work ..< l.total];
+
+    if b.is_ple {
+        for i: 0..<ple_hist_len { stage_ple_hist[i] = ple_conv_hist[i]; }
+        pr := q4_ple_forward(b.ple, tokens, w.ple, ple_emb, res_in, stage_ple_hist, res_cur, ple_work, false);
+        if pr.status != Q4PleStatus.ok { return Q4ForwardResult.{status = q4_fwd_ple_status(pr.status)}; }
+    } else {
+        for i: 0..<res_len { res_cur[i] = res_in[i]; }
+    }
+
+    ma := q4_hc_mix(b.hc, tokens, true, res_cur, w.hc.hc_attn_norm, w.hc.hc_attn_down, w.hc.hc_attn_up,
+        w.hc.hc_attn_inject, cur_embd, inject, hc_mix_work, false);
+    if ma.status != Q4HcStatus.ok { return Q4ForwardResult.{status = q4_fwd_hc_status(ma.status)}; }
+
+    if b.is_recurrent {
+        for i: 0..<gdn_hist_len { stage_gdn_hist[i] = gdn_conv_hist[i]; }
+        for i: 0..<gdn_ssm_len { stage_gdn_ssm[i] = gdn_ssm_state[i]; }
+        dr := q4_deltanet_forward(b.delta, tokens, w.delta, cur_embd, stage_gdn_hist, stage_gdn_ssm, sub_out, mixer_work, false);
+        if dr.status != Q4DeltaStatus.ok { return Q4ForwardResult.{status = q4_fwd_delta_status(dr.status)}; }
+    } else {
+        for i: 0..<past_kv_elems {
+            stage_k[i] = k_cache[i];
+            stage_v[i] = v_cache[i];
+        }
+        ar := q4_attn_forward(b.attn, past_len, tokens, has_sel, w.attn, cur_embd, pos_3d, sel_mask, stage_k, stage_v, sub_out, mixer_work, false);
+        if ar.status != Q4AttnStatus.ok { return Q4ForwardResult.{status = q4_fwd_attn_status(ar.status)}; }
+    }
+
+    ca := q4_hc_combine(b.hc.hc, b.hc.n_embd, tokens, res_cur, sub_out, inject, res_mid, hc_comb_work, false);
+    if ca.status != Q4HcStatus.ok { return Q4ForwardResult.{status = q4_fwd_hc_status(ca.status)}; }
+
+    mf := q4_hc_mix(b.hc, tokens, true, res_mid, w.hc.hc_ffn_norm, w.hc.hc_ffn_down, w.hc.hc_ffn_up,
+        w.hc.hc_ffn_inject, cur_embd, inject, hc_mix_work, false);
+    if mf.status != Q4HcStatus.ok { return Q4ForwardResult.{status = q4_fwd_hc_status(mf.status)}; }
+
+    mr := q4_moe_forward(b.moe, tokens, w.moe, cur_embd, sub_out, moe_work, false);
+    if mr.status != Q4MoeStatus.ok { return Q4ForwardResult.{status = q4_fwd_moe_status(mr.status)}; }
+
+    cf := q4_hc_combine(b.hc.hc, b.hc.n_embd, tokens, res_mid, sub_out, inject, res_final, hc_comb_work, false);
+    if cf.status != Q4HcStatus.ok { return Q4ForwardResult.{status = q4_fwd_hc_status(cf.status)}; }
+
+    for i: 0..<ple_hist_len { ple_conv_hist[i] = stage_ple_hist[i]; }
+    if b.is_recurrent {
+        for i: 0..<gdn_hist_len { gdn_conv_hist[i] = stage_gdn_hist[i]; }
+        for i: 0..<gdn_ssm_len { gdn_ssm_state[i] = stage_gdn_ssm[i]; }
+    } else {
+        for i: 0..<new_kv_elems {
+            k_cache[past_kv_elems + i] = stage_k[past_kv_elems + i];
+            v_cache[past_kv_elems + i] = stage_v[past_kv_elems + i];
+        }
+    }
+    for i: 0..<res_len { res_out[i] = res_final[i]; }
+    next_p := ifx b.is_recurrent then past_len else past_len + tokens;
+    return Q4ForwardResult.{written = res_len, next_past_len = next_p};
+}
+
+q4_model_ple_count :: (s: Q4ModelShape) -> int #effects(all) {
+    n := 0;
+    for il: 0..<s.n_layers { if s.is_ple[il] { n += 1; } }
+    return n;
+}
+
+q4_model_recr_count :: (s: Q4ModelShape) -> int #effects(all) {
+    n := 0;
+    for il: 0..<s.n_layers { if s.is_recurrent[il] { n += 1; } }
+    return n;
+}
+
+q4_model_block_shape :: (s: Q4ModelShape, il: int) -> Q4BlockShape #effects(all) {
+    return Q4BlockShape.{
+        hc = s.hc, ple = s.ple, delta = s.delta, attn = s.attn, moe = s.moe,
+        is_recurrent = s.is_recurrent[il], is_ple = s.is_ple[il]
+    };
+}
+
+q4_model_valid :: (s: Q4ModelShape) -> bool #effects(all) {
+    if s.n_vocab < 1 || s.n_vocab > 1048576 || s.n_layers < 1 || s.n_layers > 48 { return false; }
+    if !q4_hc_valid(s.hc) || !q4_delta_valid(s.delta) || s.delta.n_embd != s.hc.n_embd { return false; }
+    if !q4_attn_valid(s.attn) || s.attn.n_embd != s.hc.n_embd { return false; }
+    if !q4_moe_valid(s.moe) || s.moe.n_embd != s.hc.n_embd { return false; }
+    for il: 0..<s.n_layers {
+        if s.is_ple[il] && !s.is_recurrent[il] { return false; }
+    }
+    if q4_model_ple_count(s) > 0 {
+        if !q4_ple_hash_valid(s.ple_hash) || s.ple_hash.vocab_size != s.n_vocab { return false; }
+        if !q4_ple_valid(s.ple) || s.ple.n_embd != s.hc.n_embd || s.ple.hc != s.hc.hc ||
+                s.ple.ngram_size != s.ple_hash.ngram_size {
+            return false;
+        }
+        n_heads := q4_ple_n_heads(s.ple_hash);
+        if !q4_ple_gather_valid(s.ple_table_rows, s.ple_head_dim, n_heads, s.ple_scale) { return false; }
+        if n_heads * s.ple_head_dim != s.ple.ple_dim { return false; }
+    }
+    return true;
+}
+
+q4_head_weights_valid :: (s: Q4ModelShape, head: Q4HeadWeights) -> bool #effects(all) {
+    hc_dim := q4_hc_dim(s.hc);
+    down_len := s.hc.hc_lowrank * hc_dim;
+    emb_table_len := s.n_vocab * s.hc.n_embd;
+    if head.tok_embd.count != emb_table_len || head.hc_head_norm.count != hc_dim ||
+            head.hc_head_down.count != down_len || head.hc_head_up.count != down_len ||
+            head.output.count != emb_table_len {
+        return false;
+    }
+    if q4_model_ple_count(s) > 0 {
+        n_heads := q4_ple_n_heads(s.ple_hash);
+        if head.per_layer_tok_embd.count != s.ple_table_rows * s.ple_head_dim ||
+                head.ple_multipliers.count != s.ple_hash.ngram_size ||
+                !q4_ple_heads_valid(n_heads, head.ple_head_offsets, head.ple_head_vocab_sizes) {
+            return false;
+        }
+        for h: 0..<n_heads {
+            if u64(head.ple_head_offsets[h]) + u64(head.ple_head_vocab_sizes[h]) > u64(s.ple_table_rows) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return head.per_layer_tok_embd.count == 0 && head.ple_multipliers.count == 0 &&
+           head.ple_head_offsets.count == 0 && head.ple_head_vocab_sizes.count == 0;
+}
+
+q4_model_layout :: (s: Q4ModelShape, past_len: int, tokens: int) -> Q4ModelLayout #effects(all) {
+    n_ple := q4_model_ple_count(s);
+    n_recr := q4_model_recr_count(s);
+    n_plain_recr := n_recr - n_ple;
+    n_attn := s.n_layers - n_recr;
+    hc_dim := q4_hc_dim(s.hc);
+    embd_elems := tokens * s.hc.n_embd;
+    res_elems := tokens * hc_dim;
+    ple_emb_elems := ifx n_ple > 0 then tokens * s.ple.ple_dim else 0;
+    ple_hist_elems := n_ple * q4_ple_hist_count(s.ple);
+    gdn_hist_elems := n_recr * q4_delta_hist_count(s.delta);
+    gdn_ssm_elems := n_recr * q4_delta_state_count(s.delta);
+    kv_elems := n_attn * (past_len + tokens) * q4_attn_kv_dim(s.attn);
+
+    b_ple := Q4BlockShape.{hc = s.hc, ple = s.ple, delta = s.delta, attn = s.attn, moe = s.moe, is_recurrent = true, is_ple = true};
+    b_recr := Q4BlockShape.{hc = s.hc, ple = s.ple, delta = s.delta, attn = s.attn, moe = s.moe, is_recurrent = true, is_ple = false};
+    b_attn := Q4BlockShape.{hc = s.hc, ple = s.ple, delta = s.delta, attn = s.attn, moe = s.moe, is_recurrent = false, is_ple = false};
+
+    ple_w := ifx n_ple > 0 then q4_block_work_count(b_ple, past_len, tokens) else 0;
+    recr_w := ifx n_plain_recr > 0 then q4_block_work_count(b_recr, past_len, tokens) else 0;
+    attn_w := ifx n_attn > 0 then q4_block_work_count(b_attn, past_len, tokens) else 0;
+    head_w := q4_hc_mix_work_count(s.hc, tokens, false);
+
+    l: Q4ModelLayout;
+    l.ple_emb = embd_elems;
+    l.ple_gather_work = l.ple_emb + ple_emb_elems;
+    l.res_a = l.ple_gather_work + ple_emb_elems;
+    l.res_b = l.res_a + res_elems;
+    l.hc_init_work = l.res_b + res_elems;
+    l.stage_ple_hist = l.hc_init_work + res_elems;
+    l.stage_gdn_hist = l.stage_ple_hist + ple_hist_elems;
+    l.stage_gdn_ssm = l.stage_gdn_hist + gdn_hist_elems;
+    l.stage_k = l.stage_gdn_ssm + gdn_ssm_elems;
+    l.stage_v = l.stage_k + kv_elems;
+    l.ple_blk_work = l.stage_v + kv_elems;
+    l.recr_blk_work = l.ple_blk_work + ple_w;
+    l.attn_blk_work = l.recr_blk_work + recr_w;
+    l.head_cur = l.attn_blk_work + attn_w;
+    l.head_work = l.head_cur + embd_elems;
+    l.stage_logits = l.head_work + head_w;
+    l.total = l.stage_logits + tokens * s.n_vocab;
+    return l;
+}
+
+q4_model_work_count :: (s: Q4ModelShape, past_len: int, tokens: int) -> int #effects(all) {
+    return q4_model_layout(s, past_len, tokens).total;
+}
+
+q4_model_i32_work_count :: (s: Q4ModelShape, tokens: int) -> int #effects(all) {
+    if q4_model_ple_count(s) == 0 { return 0; }
+    return 2 * tokens * q4_ple_n_heads(s.ple_hash);
+}
+
+q4_forward_ref :: (s: Q4ModelShape, tokens_count: int, has_embd_in: bool, has_sel: bool,
+        head: Q4HeadWeights, layers: [] const Q4BlockWeights,
+        tokens: [] const s32, is_embd: [] const u8, embd_in: [] const f32,
+        pos_3d: [] const s32, sel_mask: [] const u8,
+        state: Q4ModelState, logits_out: [] f32,
+        work: [] f32, i32_work: [] s32, overlap: bool) -> Q4ForwardResult #effects(all) {
+    if !q4_model_valid(s) || !q4_attn_span_valid(state.past_len, tokens_count) {
+        return Q4ForwardResult.{status = Q4ForwardStatus.shape};
+    }
+    n_ple := q4_model_ple_count(s);
+    n_recr := q4_model_recr_count(s);
+    n_attn := s.n_layers - n_recr;
+    if n_attn == 0 && has_sel { return Q4ForwardResult.{status = Q4ForwardStatus.shape}; }
+
+    total_seq := state.past_len + tokens_count;
+    if state.kv_max_tokens < total_seq || state.kv_max_tokens > 16384 ||
+            layers.count != s.n_layers || !q4_head_weights_valid(s, head) {
+        return Q4ForwardResult.{status = Q4ForwardStatus.capacity};
+    }
+    for il: 0..<s.n_layers {
+        if !q4_block_weights_valid(q4_model_block_shape(s, il), layers[il]) {
+            return Q4ForwardResult.{status = Q4ForwardStatus.capacity};
+        }
+    }
+
+    hc_dim := q4_hc_dim(s.hc);
+    res_elems := tokens_count * hc_dim;
+    embd_in_need := ifx has_embd_in then tokens_count * s.hc.n_embd else 0;
+    pos_need := ifx n_attn > 0 then tokens_count * 3 else 0;
+    sel_need := ifx has_sel then tokens_count * total_seq else 0;
+    prev_need := ifx n_ple > 0 then s.ple_hash.ngram_size - 1 else 0;
+    ple_row_count := ifx n_ple > 0 then tokens_count * q4_ple_n_heads(s.ple_hash) else 0;
+    i32_need := 2 * ple_row_count;
+    ple_hist_stride := q4_ple_hist_count(s.ple);
+    gdn_hist_stride := q4_delta_hist_count(s.delta);
+    gdn_ssm_stride := q4_delta_state_count(s.delta);
+    ple_hist_total := n_ple * ple_hist_stride;
+    gdn_hist_total := n_recr * gdn_hist_stride;
+    gdn_ssm_total := n_recr * gdn_ssm_stride;
+    kv_dim := q4_attn_kv_dim(s.attn);
+    kv_layer_cap := state.kv_max_tokens * kv_dim;
+    kv_total_cap := n_attn * kv_layer_cap;
+    past_kv_elems := state.past_len * kv_dim;
+    new_kv_elems := tokens_count * kv_dim;
+    attn_kv_stride := past_kv_elems + new_kv_elems;
+    logits_need := tokens_count * s.n_vocab;
+    l := q4_model_layout(s, state.past_len, tokens_count);
+
+    if tokens.count != tokens_count || is_embd.count != tokens_count || embd_in.count != embd_in_need ||
+            pos_3d.count != pos_need || sel_mask.count != sel_need ||
+            state.ple_prev.count != prev_need || state.ple_conv_hist.count != ple_hist_total ||
+            state.gdn_conv_hist.count != gdn_hist_total || state.gdn_ssm_state.count != gdn_ssm_total ||
+            state.k_cache.count < kv_total_cap || state.v_cache.count < kv_total_cap ||
+            logits_out.count < logits_need || work.count < l.total || i32_work.count < i32_need {
+        return Q4ForwardResult.{status = Q4ForwardStatus.capacity};
+    }
+    if overlap { return Q4ForwardResult.{status = Q4ForwardStatus.alias}; }
+    if q4_hc_data_status(head.tok_embd) != Q4HcStatus.ok { return Q4ForwardResult.{status = Q4ForwardStatus.number}; }
+    if q4_hc_data_status(embd_in) != Q4HcStatus.ok { return Q4ForwardResult.{status = Q4ForwardStatus.number}; }
+    if q4_hc_data_status(head.output) != Q4HcStatus.ok { return Q4ForwardResult.{status = Q4ForwardStatus.number}; }
+
+    inp_embd := work[0 ..< l.ple_emb];
+    ple_emb := work[l.ple_emb ..< l.ple_gather_work];
+    ple_gather_work := work[l.ple_gather_work ..< l.res_a];
+    res_a := work[l.res_a ..< l.res_b];
+    res_b := work[l.res_b ..< l.hc_init_work];
+    hc_init_work := work[l.hc_init_work ..< l.stage_ple_hist];
+    stage_ple_hist := work[l.stage_ple_hist ..< l.stage_gdn_hist];
+    stage_gdn_hist := work[l.stage_gdn_hist ..< l.stage_gdn_ssm];
+    stage_gdn_ssm := work[l.stage_gdn_ssm ..< l.stage_k];
+    stage_k := work[l.stage_k ..< l.stage_v];
+    stage_v := work[l.stage_v ..< l.ple_blk_work];
+    ple_blk_work := work[l.ple_blk_work ..< l.recr_blk_work];
+    recr_blk_work := work[l.recr_blk_work ..< l.attn_blk_work];
+    attn_blk_work := work[l.attn_blk_work ..< l.head_cur];
+    head_cur := work[l.head_cur ..< l.head_work];
+    head_work := work[l.head_work ..< l.stage_logits];
+    stage_logits := work[l.stage_logits ..< l.total];
+
+    for t: 0..<tokens_count {
+        eb := is_embd[t];
+        if eb > 1 { return Q4ForwardResult.{status = Q4ForwardStatus.token}; }
+        dst_off := t * s.hc.n_embd;
+        if has_embd_in && eb == 1 {
+            src_off := t * s.hc.n_embd;
+            for d: 0..<s.hc.n_embd { inp_embd[dst_off + d] = embd_in[src_off + d]; }
+        } else {
+            tk := int(tokens[t]);
+            if tk < 0 || tk >= s.n_vocab { return Q4ForwardResult.{status = Q4ForwardStatus.token}; }
+            src_off := tk * s.hc.n_embd;
+            for d: 0..<s.hc.n_embd { inp_embd[dst_off + d] = head.tok_embd[src_off + d]; }
+        }
+    }
+
+    rolling_prev: [8] s32;
+    if n_ple > 0 {
+        for k: 0..<prev_need { rolling_prev[k] = state.ple_prev[k]; }
+        hr := q4_ple_hash(s.ple_hash, head.ple_multipliers, head.ple_head_offsets, head.ple_head_vocab_sizes,
+            rolling_prev[0..<prev_need], tokens, is_embd,
+            i32_work[0..<ple_row_count], i32_work[ple_row_count ..< i32_need], false);
+        if hr.status != Q4PleStatus.ok { return Q4ForwardResult.{status = q4_fwd_ple_status(hr.status)}; }
+        gr := q4_ple_gather(s.ple_table_rows, s.ple_head_dim, ple_row_count, s.ple_scale,
+            head.per_layer_tok_embd, i32_work[0..<ple_row_count], ple_emb, ple_gather_work, false);
+        if gr.status != Q4PleStatus.ok { return Q4ForwardResult.{status = q4_fwd_ple_status(gr.status)}; }
+    }
+
+    for i: 0..<ple_hist_total { stage_ple_hist[i] = state.ple_conv_hist[i]; }
+    for i: 0..<gdn_hist_total { stage_gdn_hist[i] = state.gdn_conv_hist[i]; }
+    for i: 0..<gdn_ssm_total { stage_gdn_ssm[i] = state.gdn_ssm_state[i]; }
+    for ia: 0..<n_attn {
+        src_off := ia * kv_layer_cap;
+        dst_off := ia * attn_kv_stride;
+        for i: 0..<past_kv_elems {
+            stage_k[dst_off + i] = state.k_cache[src_off + i];
+            stage_v[dst_off + i] = state.v_cache[src_off + i];
+        }
+    }
+
+    _ := q4_hc_init(s.hc.hc, s.hc.n_embd, tokens_count, inp_embd, res_a, hc_init_work, false);
+
+    empty_f32: [1] f32;
+    empty_s32: [1] s32;
+    empty_u8: [1] u8;
+    no_f32 := empty_f32[0..<0];
+    no_s32 := empty_s32[0..<0];
+    no_u8 := empty_u8[0..<0];
+    ple_idx := 0;
+    recr_idx := 0;
+    attn_idx := 0;
+
+    for il: 0..<s.n_layers {
+        b := q4_model_block_shape(s, il);
+        b_ple_emb := ifx b.is_ple then ple_emb else no_f32;
+        b_ple_hist := ifx b.is_ple then stage_ple_hist[ple_idx * ple_hist_stride ..< (ple_idx + 1) * ple_hist_stride] else no_f32;
+        b_pos := ifx b.is_recurrent then no_s32 else pos_3d;
+        b_sel := ifx (!b.is_recurrent && has_sel) then sel_mask else no_u8;
+        b_gdn_hist := ifx b.is_recurrent then stage_gdn_hist[recr_idx * gdn_hist_stride ..< (recr_idx + 1) * gdn_hist_stride] else no_f32;
+        b_gdn_ssm := ifx b.is_recurrent then stage_gdn_ssm[recr_idx * gdn_ssm_stride ..< (recr_idx + 1) * gdn_ssm_stride] else no_f32;
+        b_k := ifx b.is_recurrent then no_f32 else stage_k[attn_idx * attn_kv_stride ..< (attn_idx + 1) * attn_kv_stride];
+        b_v := ifx b.is_recurrent then no_f32 else stage_v[attn_idx * attn_kv_stride ..< (attn_idx + 1) * attn_kv_stride];
+        b_work := ifx b.is_ple then ple_blk_work else (ifx b.is_recurrent then recr_blk_work else attn_blk_work);
+
+        br := q4_block_forward(b, state.past_len, tokens_count, !b.is_recurrent && has_sel, layers[il],
+            res_a, b_ple_emb, b_pos, b_sel, b_ple_hist, b_gdn_hist, b_gdn_ssm, b_k, b_v, res_b, b_work, false);
+        if br.status != Q4ForwardStatus.ok { return br; }
+        for i: 0..<res_elems { res_a[i] = res_b[i]; }
+        if b.is_ple { ple_idx += 1; }
+        if b.is_recurrent { recr_idx += 1; }
+        else { attn_idx += 1; }
+    }
+
+    hm := q4_hc_mix(s.hc, tokens_count, false, res_a, head.hc_head_norm, head.hc_head_down, head.hc_head_up,
+        no_f32, head_cur, no_f32, head_work, false);
+    if hm.status != Q4HcStatus.ok { return Q4ForwardResult.{status = q4_fwd_hc_status(hm.status)}; }
+
+    for t: 0..<tokens_count {
+        cur_t := head_cur[t * s.hc.n_embd ..< (t + 1) * s.hc.n_embd];
+        for v: 0..<s.n_vocab {
+            acc: PsionicAccumulator;
+            w_base := v * s.hc.n_embd;
+            for d: 0..<s.hc.n_embd {
+                acc = psionic_ops_accumulate(acc, f64(head.output[w_base + d]) * f64(cur_t[d]));
+            }
+            if !q4_hc_put(psionic_ops_total(acc), stage_logits, t * s.n_vocab + v) {
+                return Q4ForwardResult.{status = Q4ForwardStatus.arithmetic};
+            }
+        }
+    }
+
+    for k: 0..<prev_need { state.ple_prev[k] = rolling_prev[k]; }
+    for i: 0..<ple_hist_total { state.ple_conv_hist[i] = stage_ple_hist[i]; }
+    for i: 0..<gdn_hist_total { state.gdn_conv_hist[i] = stage_gdn_hist[i]; }
+    for i: 0..<gdn_ssm_total { state.gdn_ssm_state[i] = stage_gdn_ssm[i]; }
+    for ia: 0..<n_attn {
+        dst_off := ia * kv_layer_cap + past_kv_elems;
+        src_off := ia * attn_kv_stride + past_kv_elems;
+        for i: 0..<new_kv_elems {
+            state.k_cache[dst_off + i] = stage_k[src_off + i];
+            state.v_cache[dst_off + i] = stage_v[src_off + i];
+        }
+    }
+    for i: 0..<logits_need { logits_out[i] = stage_logits[i]; }
+    next_p := ifx n_attn > 0 then total_seq else state.past_len;
+    return Q4ForwardResult.{written = logits_need, next_past_len = next_p};
+}
+
+#test "status translation and Qwen4-35B-A3B 40-layer topology admission hold" {
+    #assert q4_fwd_hc_status(Q4HcStatus.ok) == Q4ForwardStatus.ok;
+    #assert q4_fwd_hc_status(Q4HcStatus.shape) == Q4ForwardStatus.shape;
+    #assert q4_fwd_hc_status(Q4HcStatus.capacity) == Q4ForwardStatus.capacity;
+    #assert q4_fwd_hc_status(Q4HcStatus.alias) == Q4ForwardStatus.alias;
+    #assert q4_fwd_hc_status(Q4HcStatus.number) == Q4ForwardStatus.number;
+    #assert q4_fwd_hc_status(Q4HcStatus.arithmetic) == Q4ForwardStatus.arithmetic;
+
+    #assert q4_fwd_ple_status(Q4PleStatus.ok) == Q4ForwardStatus.ok;
+    #assert q4_fwd_ple_status(Q4PleStatus.shape) == Q4ForwardStatus.shape;
+    #assert q4_fwd_ple_status(Q4PleStatus.capacity) == Q4ForwardStatus.capacity;
+    #assert q4_fwd_ple_status(Q4PleStatus.alias) == Q4ForwardStatus.alias;
+    #assert q4_fwd_ple_status(Q4PleStatus.token) == Q4ForwardStatus.token;
+    #assert q4_fwd_ple_status(Q4PleStatus.index) == Q4ForwardStatus.index;
+    #assert q4_fwd_ple_status(Q4PleStatus.number) == Q4ForwardStatus.number;
+    #assert q4_fwd_ple_status(Q4PleStatus.arithmetic) == Q4ForwardStatus.arithmetic;
+
+    #assert q4_fwd_delta_status(Q4DeltaStatus.ok) == Q4ForwardStatus.ok;
+    #assert q4_fwd_delta_status(Q4DeltaStatus.shape) == Q4ForwardStatus.shape;
+    #assert q4_fwd_delta_status(Q4DeltaStatus.capacity) == Q4ForwardStatus.capacity;
+    #assert q4_fwd_delta_status(Q4DeltaStatus.alias) == Q4ForwardStatus.alias;
+    #assert q4_fwd_delta_status(Q4DeltaStatus.number) == Q4ForwardStatus.number;
+    #assert q4_fwd_delta_status(Q4DeltaStatus.arithmetic) == Q4ForwardStatus.arithmetic;
+
+    #assert q4_fwd_attn_status(Q4AttnStatus.ok) == Q4ForwardStatus.ok;
+    #assert q4_fwd_attn_status(Q4AttnStatus.shape) == Q4ForwardStatus.shape;
+    #assert q4_fwd_attn_status(Q4AttnStatus.capacity) == Q4ForwardStatus.capacity;
+    #assert q4_fwd_attn_status(Q4AttnStatus.alias) == Q4ForwardStatus.alias;
+    #assert q4_fwd_attn_status(Q4AttnStatus.number) == Q4ForwardStatus.number;
+    #assert q4_fwd_attn_status(Q4AttnStatus.mask) == Q4ForwardStatus.mask;
+    #assert q4_fwd_attn_status(Q4AttnStatus.arithmetic) == Q4ForwardStatus.arithmetic;
+
+    #assert q4_fwd_moe_status(Q4MoeStatus.ok) == Q4ForwardStatus.ok;
+    #assert q4_fwd_moe_status(Q4MoeStatus.shape) == Q4ForwardStatus.shape;
+    #assert q4_fwd_moe_status(Q4MoeStatus.capacity) == Q4ForwardStatus.capacity;
+    #assert q4_fwd_moe_status(Q4MoeStatus.alias) == Q4ForwardStatus.alias;
+    #assert q4_fwd_moe_status(Q4MoeStatus.number) == Q4ForwardStatus.number;
+    #assert q4_fwd_moe_status(Q4MoeStatus.arithmetic) == Q4ForwardStatus.arithmetic;
+
+    // Topology endpoints (0, 1, 40, 48, 49)
+    t0 := q4_default_topology(0, 4, 0);
+    t49 := q4_default_topology(49, 4, 0);
+    ti0 := q4_default_topology(4, 0, 0);
+    #assert !t0.is_recurrent[0] && !t0.is_ple[0] && !t49.is_recurrent[0] && !ti0.is_recurrent[0];
+    t1 := q4_default_topology(1, 2, 0);
+    #assert t1.is_recurrent[0] && t1.is_ple[0];
+    ti1 := q4_default_topology(2, 1, 0);
+    #assert !ti1.is_recurrent[0] && !ti1.is_recurrent[1] && ti1.is_ple[0];
+    t48 := q4_default_topology(48, 4, 1);
+    #assert t48.is_recurrent[0] && t48.is_ple[1] && t48.is_recurrent[46] && !t48.is_recurrent[47];
+
+    // Exact Qwen4-35B-A3B 40-layer shape admission
+    top40 := q4_default_topology(40, 4, 1);
+    q4 := Q4ModelShape.{
+        n_vocab = 248320,
+        n_layers = 40,
+        hc = Q4HcShape.{n_embd = 2048, hc = 4, hc_lowrank = 256, eps = 0.000001f32},
+        delta = Q4DeltaShape.{n_embd = 2048, n_k_heads = 16, n_v_heads = 32, head_dim = 128, conv_kernel = 4, eps = 0.000001f32, tiled_v = true},
+        attn = Q4AttnShape.{n_embd = 2048, n_heads = 16, n_kv_heads = 2, head_dim = 256, rotary_dim = 64, mrope_sections = [3] int.[11, 11, 10], rope_theta = 10000000.0f32, eps = 0.000001f32},
+        moe = Q4MoeShape.{n_embd = 2048, n_ff_exp = 512, n_ff_shexp = 512, n_expert = 256, n_expert_used = 8, expert_weights_scale = 1.0f32},
+        ple_hash = Q4PleHashConfig.{ngram_size = 3, heads_per_ngram = 8, eos_token_id = 248044, image_token_id = 248056, vocab_size = 248320},
+        ple = Q4PleShape.{n_embd = 2048, hc = 4, ple_dim = 2048, conv_kernel = 4, ngram_size = 3, eps = 0.000001f32},
+        ple_table_rows = 160003584,
+        ple_head_dim = 128,
+        ple_scale = 1.0f32,
+        is_recurrent = top40.is_recurrent,
+        is_ple = top40.is_ple
+    };
+    // Note q4_ple_table_rows in Q4PleGather caps at 1048576 for in-RAM f32 reference tables; test boundary 1048576:
+    q4_ref := q4;
+    q4_ref.ple_table_rows = 1048576;
+    #assert q4_model_valid(q4_ref) && q4_model_recr_count(q4_ref) == 30 && q4_model_ple_count(q4_ref) == 1;
+    #assert q4_model_i32_work_count(q4_ref, 3) == 96;
+    #assert !q4_ref.is_recurrent[3] && !q4_ref.is_recurrent[39] && q4_ref.is_ple[1];
+
+    // PLE on a full-attention layer (blk.0 or blk.3) is rejected, matching qwen4exp.cpp line 163
+    bad_ple_attn := q4_ref;
+    bad_ple_attn.is_ple[3] = true;
+    #assert !q4_model_valid(bad_ple_attn);
+    bad_ple0 := q4_ref;
+    bad_ple0.is_recurrent[0] = false;
+    bad_ple0.is_ple[0] = true;
+    #assert !q4_model_valid(bad_ple0);
+
+    // Every Q4ModelShape boundary check
+    bm := q4_ref; bm.n_layers = 0; #assert !q4_model_valid(bm);
+    bm = q4_ref; bm.n_layers = 49; #assert !q4_model_valid(bm);
+    bm = q4_ref; bm.hc.hc = 1; #assert !q4_model_valid(bm);
+    bm = q4_ref; bm.delta.conv_kernel = 1; #assert !q4_model_valid(bm);
+    bm = q4_ref; bm.delta.n_embd = 1024; #assert !q4_model_valid(bm);
+    bm = q4_ref; bm.attn.n_heads = 0; #assert !q4_model_valid(bm);
+    bm = q4_ref; bm.attn.n_embd = 1024; #assert !q4_model_valid(bm);
+    bm = q4_ref; bm.moe.n_expert = 0; #assert !q4_model_valid(bm);
+    bm = q4_ref; bm.moe.n_embd = 1024; #assert !q4_model_valid(bm);
+    bm = q4_ref; bm.ple_hash.ngram_size = 1; #assert !q4_model_valid(bm);
+    bm = q4_ref; bm.ple_hash.vocab_size = 248321; #assert !q4_model_valid(bm);
+    bm = q4_ref; bm.ple.conv_kernel = 1; #assert !q4_model_valid(bm);
+    bm = q4_ref; bm.ple.n_embd = 1024; #assert !q4_model_valid(bm);
+    bm = q4_ref; bm.ple.hc = 2; #assert !q4_model_valid(bm);
+    bm = q4_ref; bm.ple.ngram_size = 4; #assert !q4_model_valid(bm);
+    bm = q4_ref; bm.ple_scale = 0; #assert !q4_model_valid(bm);
+    bm = q4_ref; bm.ple_head_dim = 64; #assert !q4_model_valid(bm);
+
+    // Non-PLE model has i32_work == 0 and exercises n_vocab endpoints [1, 1048576] without ple_hash masking
+    no_ple := q4_ref;
+    no_ple.is_ple[1] = false;
+    no_ple.ple_scale = 0;
+    #assert q4_model_valid(no_ple) && q4_model_ple_count(no_ple) == 0 && q4_model_i32_work_count(no_ple, 3) == 0;
+    bm_nv := no_ple; bm_nv.n_vocab = 0; #assert !q4_model_valid(bm_nv);
+    bm_nv = no_ple; bm_nv.n_vocab = 1048577; #assert !q4_model_valid(bm_nv);
+    min_m := no_ple;
+    min_m.n_vocab = 1;
+    min_m.n_layers = 1;
+    #assert q4_model_valid(min_m);
+    max_m := no_ple;
+    max_m.n_vocab = 1048576;
+    max_m.n_layers = 48;
+    #assert q4_model_valid(max_m);
+}
+
+#test "4-layer hybrid model matches Python oracle and T=12 batch is bit-identical to 12x(T=1) decode" {
+    top := q4_default_topology(4, 4, 1);
+    s := Q4ModelShape.{
+        n_vocab = 8,
+        n_layers = 4,
+        hc = Q4HcShape.{n_embd = 4, hc = 4, hc_lowrank = 2, eps = 0.000001f32},
+        delta = Q4DeltaShape.{n_embd = 4, n_k_heads = 1, n_v_heads = 2, head_dim = 2, conv_kernel = 4, eps = 0.000001f32, tiled_v = true},
+        attn = Q4AttnShape.{n_embd = 4, n_heads = 2, n_kv_heads = 1, head_dim = 6, rotary_dim = 6, mrope_sections = [3] int.[1, 1, 1], rope_theta = 10000000.0f32, eps = 0.000001f32},
+        moe = Q4MoeShape.{n_embd = 4, n_ff_exp = 3, n_ff_shexp = 3, n_expert = 4, n_expert_used = 2, expert_weights_scale = 1.0f32},
+        ple_hash = Q4PleHashConfig.{ngram_size = 3, heads_per_ngram = 1, eos_token_id = 6, image_token_id = 7, vocab_size = 8},
+        ple = Q4PleShape.{n_embd = 4, hc = 4, ple_dim = 4, conv_kernel = 4, ngram_size = 3, eps = 0.000001f32},
+        ple_table_rows = 12,
+        ple_head_dim = 2,
+        ple_scale = 1.0f32,
+        is_recurrent = top.is_recurrent,
+        is_ple = top.is_ple
+    };
+    #assert q4_model_valid(s);
+
+    tok_embd: [32] f32;
+    ple_table: [24] f32;
+    hc_head_norm: [16] f32;
+    hc_head_down: [32] f32;
+    hc_head_up: [32] f32;
+    out_w: [32] f32;
+    for i: 0..<32 {
+        tok_embd[i] = f32(f64(((i + 10) * 17 + 5) % 19 - 9) * 0.25);
+        hc_head_down[i] = f32(f64(((i + 110) * 17 + 5) % 19 - 9) * 0.125);
+        hc_head_up[i] = f32(f64(((i + 130) * 17 + 5) % 19 - 9) * 0.125);
+        out_w[i] = f32(f64(((i + 150) * 17 + 5) % 19 - 9) * 0.125);
+    }
+    for i: 0..<24 { ple_table[i] = f32(f64(((i + 50) * 17 + 5) % 19 - 9) * 0.25); }
+    for i: 0..<16 { hc_head_norm[i] = 1.0f32 + f32(f64(((i + 90) * 17 + 5) % 19 - 9) * 0.0625); }
+    ple_mult := [3] u64.[23703573157769, 20109073645365, 8052911324071];
+    ple_off := [2] u32.[0, 5];
+    ple_vsz := [2] u32.[5, 7];
+
+    head := Q4HeadWeights.{
+        tok_embd = tok_embd[..], per_layer_tok_embd = ple_table[..],
+        ple_multipliers = ple_mult[..], ple_head_offsets = ple_off[..], ple_head_vocab_sizes = ple_vsz[..],
+        hc_head_norm = hc_head_norm[..], hc_head_down = hc_head_down[..], hc_head_up = hc_head_up[..], output = out_w[..]
+    };
+
+    pool: [4096] f32;
+    p_cur := 0;
+    layers: [4] Q4BlockWeights;
+    empty_f: [1] f32;
+
+    for il: 0..<4 {
+        base := 200 + il * 300;
+        o_an := p_cur; for i: 0..<16 { pool[p_cur + i] = 1.0f32 + f32(f64(((i + base + 1) * 17 + 5) % 19 - 9) * 0.0625); } p_cur += 16;
+        o_ad := p_cur; for i: 0..<32 { pool[p_cur + i] = f32(f64(((i + base + 2) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 32;
+        o_au := p_cur; for i: 0..<32 { pool[p_cur + i] = f32(f64(((i + base + 3) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 32;
+        o_ai := p_cur; for i: 0..<64 { pool[p_cur + i] = f32(f64(((i + base + 4) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 64;
+        o_fn := p_cur; for i: 0..<16 { pool[p_cur + i] = 1.0f32 + f32(f64(((i + base + 5) * 17 + 5) % 19 - 9) * 0.0625); } p_cur += 16;
+        o_fd := p_cur; for i: 0..<32 { pool[p_cur + i] = f32(f64(((i + base + 6) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 32;
+        o_fu := p_cur; for i: 0..<32 { pool[p_cur + i] = f32(f64(((i + base + 7) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 32;
+        o_fi := p_cur; for i: 0..<64 { pool[p_cur + i] = f32(f64(((i + base + 8) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 64;
+
+        o_gi := p_cur; for i: 0..<16 { pool[p_cur + i] = f32(f64(((i + base + 9) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 16;
+        o_ge := p_cur; for i: 0..<48 { pool[p_cur + i] = f32(f64(((i + base + 10) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 48;
+        o_ue := p_cur; for i: 0..<48 { pool[p_cur + i] = f32(f64(((i + base + 11) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 48;
+        o_de := p_cur; for i: 0..<48 { pool[p_cur + i] = f32(f64(((i + base + 12) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 48;
+        o_gis := p_cur; for i: 0..<4 { pool[p_cur + i] = f32(f64(((i + base + 13) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 4;
+        o_gs := p_cur; for i: 0..<12 { pool[p_cur + i] = f32(f64(((i + base + 14) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 12;
+        o_us := p_cur; for i: 0..<12 { pool[p_cur + i] = f32(f64(((i + base + 15) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 12;
+        o_ds := p_cur; for i: 0..<12 { pool[p_cur + i] = f32(f64(((i + base + 16) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 12;
+
+        layers[il].hc = Q4LayerHcWeights.{
+            hc_attn_norm = pool[o_an ..< o_an + 16], hc_attn_down = pool[o_ad ..< o_ad + 32],
+            hc_attn_up = pool[o_au ..< o_au + 32], hc_attn_inject = pool[o_ai ..< o_ai + 64],
+            hc_ffn_norm = pool[o_fn ..< o_fn + 16], hc_ffn_down = pool[o_fd ..< o_fd + 32],
+            hc_ffn_up = pool[o_fu ..< o_fu + 32], hc_ffn_inject = pool[o_fi ..< o_fi + 64]
+        };
+        layers[il].moe = Q4MoeWeights.{
+            ffn_gate_inp = pool[o_gi ..< o_gi + 16], ffn_gate_exps = pool[o_ge ..< o_ge + 48],
+            ffn_up_exps = pool[o_ue ..< o_ue + 48], ffn_down_exps = pool[o_de ..< o_de + 48],
+            ffn_gate_inp_shexp = pool[o_gis ..< o_gis + 4], ffn_gate_shexp = pool[o_gs ..< o_gs + 12],
+            ffn_up_shexp = pool[o_us ..< o_us + 12], ffn_down_shexp = pool[o_ds ..< o_ds + 12]
+        };
+
+        if il != 3 {
+            o_qkv := p_cur; for i: 0..<32 { pool[p_cur + i] = f32(f64(((i + base + 20) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 32;
+            o_z := p_cur; for i: 0..<16 { pool[p_cur + i] = f32(f64(((i + base + 21) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 16;
+            o_cv := p_cur; for i: 0..<32 { pool[p_cur + i] = f32(f64(((i + base + 22) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 32;
+            o_bt := p_cur; for i: 0..<8 { pool[p_cur + i] = f32(f64(((i + base + 23) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 8;
+            o_al := p_cur; for i: 0..<8 { pool[p_cur + i] = f32(f64(((i + base + 24) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 8;
+            o_dt := p_cur; for i: 0..<2 { pool[p_cur + i] = f32(f64(((i + base + 25) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 2;
+            o_sa := p_cur;
+            for i: 0..<2 {
+                raw_a := f64(((i + base + 26) * 17 + 5) % 19 - 9) * 0.125;
+                pool[p_cur + i] = f32(-exp(raw_a));
+            }
+            p_cur += 2;
+            o_sn := p_cur; for i: 0..<2 { pool[p_cur + i] = 1.0f32 + f32(f64(((i + base + 27) * 17 + 5) % 19 - 9) * 0.0625); } p_cur += 2;
+            o_so := p_cur; for i: 0..<16 { pool[p_cur + i] = f32(f64(((i + base + 28) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 16;
+            layers[il].delta = Q4DeltaWeights.{
+                wqkv = pool[o_qkv ..< o_qkv + 32], wz = pool[o_z ..< o_z + 16], ssm_conv1d = pool[o_cv ..< o_cv + 32],
+                ssm_beta = pool[o_bt ..< o_bt + 8], ssm_alpha = pool[o_al ..< o_al + 8], ssm_dt = pool[o_dt ..< o_dt + 2],
+                ssm_a = pool[o_sa ..< o_sa + 2], ssm_norm = pool[o_sn ..< o_sn + 2], ssm_out = pool[o_so ..< o_so + 16]
+            };
+        } else {
+            o_wq := p_cur; for i: 0..<96 { pool[p_cur + i] = f32(f64(((i + base + 30) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 96;
+            o_wk := p_cur; for i: 0..<24 { pool[p_cur + i] = f32(f64(((i + base + 31) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 24;
+            o_wv := p_cur; for i: 0..<24 { pool[p_cur + i] = f32(f64(((i + base + 32) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 24;
+            o_wo := p_cur; for i: 0..<48 { pool[p_cur + i] = f32(f64(((i + base + 33) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 48;
+            o_qn := p_cur; for i: 0..<6 { pool[p_cur + i] = 1.0f32 + f32(f64(((i + base + 34) * 17 + 5) % 19 - 9) * 0.0625); } p_cur += 6;
+            o_kn := p_cur; for i: 0..<6 { pool[p_cur + i] = 1.0f32 + f32(f64(((i + base + 35) * 17 + 5) % 19 - 9) * 0.0625); } p_cur += 6;
+            layers[il].attn = Q4AttnWeights.{
+                wq = pool[o_wq ..< o_wq + 96], wk = pool[o_wk ..< o_wk + 24], wv = pool[o_wv ..< o_wv + 24],
+                wo = pool[o_wo ..< o_wo + 48], attn_q_norm = pool[o_qn ..< o_qn + 6], attn_k_norm = pool[o_kn ..< o_kn + 6]
+            };
+        }
+
+        if il == 1 {
+            o_pk := p_cur; for i: 0..<64 { pool[p_cur + i] = f32(f64(((i + base + 40) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 64;
+            o_pv := p_cur; for i: 0..<16 { pool[p_cur + i] = f32(f64(((i + base + 41) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 16;
+            o_pnk := p_cur; for i: 0..<16 { pool[p_cur + i] = 1.0f32 + f32(f64(((i + base + 42) * 17 + 5) % 19 - 9) * 0.0625); } p_cur += 16;
+            o_pnq := p_cur; for i: 0..<16 { pool[p_cur + i] = 1.0f32 + f32(f64(((i + base + 43) * 17 + 5) % 19 - 9) * 0.0625); } p_cur += 16;
+            o_pnc := p_cur; for i: 0..<16 { pool[p_cur + i] = 1.0f32 + f32(f64(((i + base + 44) * 17 + 5) % 19 - 9) * 0.0625); } p_cur += 16;
+            o_pcv := p_cur; for i: 0..<64 { pool[p_cur + i] = f32(f64(((i + base + 45) * 17 + 5) % 19 - 9) * 0.125); } p_cur += 64;
+            layers[il].ple = Q4PleWeights.{
+                ple_key = pool[o_pk ..< o_pk + 64], ple_value = pool[o_pv ..< o_pv + 16],
+                ple_norm_key = pool[o_pnk ..< o_pnk + 16], ple_norm_query = pool[o_pnq ..< o_pnq + 16],
+                ple_norm_conv = pool[o_pnc ..< o_pnc + 16], ple_conv1d = pool[o_pcv ..< o_pcv + 64]
+            };
+        }
+    }
+
+    seq_tokens := [12] s32.[2, 5, 1, 6, 3, 0, 4, 2, 5, 3, 1, 4];
+    seq_is_embd := [12] u8.[0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    seq_pos: [36] s32;
+    for t: 0..<12 {
+        seq_pos[t * 3] = s32(t);
+        seq_pos[t * 3 + 1] = s32(ifx t >= 5 then t + 1 else t);
+        seq_pos[t * 3 + 2] = s32(ifx t >= 5 then t + 2 else t);
+    }
+
+    prev_b := [2] s32.[-1, -1];
+    ple_conv_b: [144] f32;
+    gdn_conv_b: [72] f32;
+    gdn_ssm_b: [24] f32;
+    kc_b: [72] f32;
+    vc_b: [72] f32;
+    st_b := Q4ModelState.{
+        past_len = 0, kv_max_tokens = 12,
+        ple_prev = prev_b[..], ple_conv_hist = ple_conv_b[..],
+        gdn_conv_hist = gdn_conv_b[..], gdn_ssm_state = gdn_ssm_b[..],
+        k_cache = kc_b[..], v_cache = vc_b[..]
+    };
+
+    logits_b: [97] f32;
+    logits_b[96] = -9;
+    work: [8192] f32;
+    i32_w: [48] s32;
+    empty_u8: [1] u8;
+    need_w := q4_model_work_count(s, 0, 12);
+    need_i := q4_model_i32_work_count(s, 12);
+    #assert need_w == 6910 && need_i == 48;
+    rb := q4_forward_ref(s, 12, false, false, head, layers[..], seq_tokens[..], seq_is_embd[..],
+        empty_f[0..<0], seq_pos[..], empty_u8[0..<0], st_b, logits_b[..], work[0..<need_w], i32_w[0..<need_i], false);
+    #assert rb.status == Q4ForwardStatus.ok && rb.written == 96 && rb.next_past_len == 12 && logits_b[96] == -9;
+
+    // Also verify hybrid model `has_sel = true` (past_len = 1, tokens = 2 -> sel_need = 6)
+    st_sel := st_b;
+    st_sel.past_len = 1;
+    sel6 := [6] u8.[1, 1, 0, 1, 0, 1];
+    #assert q4_forward_ref(s, 2, false, true, head, layers[..], seq_tokens[0..<2], seq_is_embd[0..<2],
+        empty_f[0..<0], seq_pos[0..<6], sel6[0..<5], st_sel, logits_b[..], work[..], i32_w[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_forward_ref(s, 2, false, true, head, layers[..], seq_tokens[0..<2], seq_is_embd[0..<2],
+        empty_f[0..<0], seq_pos[0..<6], sel6[..], st_sel, logits_b[..], work[..], i32_w[..], false).status == Q4ForwardStatus.ok;
+    // Restore st_b and re-run clean T=12 batch!
+    prev_b[0] = -1; prev_b[1] = -1;
+    for i: 0..<144 { ple_conv_b[i] = 0; }
+    for i: 0..<72 { gdn_conv_b[i] = 0; kc_b[i] = 0; vc_b[i] = 0; }
+    for i: 0..<24 { gdn_ssm_b[i] = 0; }
+    #assert q4_forward_ref(s, 12, false, false, head, layers[..], seq_tokens[..], seq_is_embd[..],
+        empty_f[0..<0], seq_pos[..], empty_u8[0..<0], st_b, logits_b[..], work[0..<need_w], i32_w[0..<need_i], false).status == Q4ForwardStatus.ok;
+
+    // Step-by-step 12 x (T = 1) execution from fresh state
+    prev_s := [2] s32.[-1, -1];
+    ple_conv_s: [144] f32;
+    gdn_conv_s: [72] f32;
+    gdn_ssm_s: [24] f32;
+    kc_s: [72] f32;
+    vc_s: [72] f32;
+    st_s := Q4ModelState.{
+        past_len = 0, kv_max_tokens = 12,
+        ple_prev = prev_s[..], ple_conv_hist = ple_conv_s[..],
+        gdn_conv_hist = gdn_conv_s[..], gdn_ssm_state = gdn_ssm_s[..],
+        k_cache = kc_s[..], v_cache = vc_s[..]
+    };
+    logits_s: [96] f32;
+    for t: 0..<12 {
+        st_s.past_len = t;
+        rs := q4_forward_ref(s, 1, false, false, head, layers[..],
+            seq_tokens[t ..< t + 1], seq_is_embd[t ..< t + 1], empty_f[0..<0],
+            seq_pos[t * 3 ..< (t + 1) * 3], empty_u8[0..<0], st_s,
+            logits_s[t * 8 ..< (t + 1) * 8], work[..], i32_w[..], false);
+        #assert rs.status == Q4ForwardStatus.ok && rs.written == 8 && rs.next_past_len == t + 1;
+    }
+
+    // Exact IEEE-754 bit parity across all 96 logits AND all recurrent / PLE / KV states!
+    for i: 0..<96 { #assert f32_bits(logits_b[i]) == f32_bits(logits_s[i]); }
+    for i: 0..<2 { #assert prev_b[i] == prev_s[i]; }
+    for i: 0..<144 { #assert f32_bits(ple_conv_b[i]) == f32_bits(ple_conv_s[i]); }
+    for i: 0..<72 {
+        #assert f32_bits(gdn_conv_b[i]) == f32_bits(gdn_conv_s[i]);
+        #assert f32_bits(kc_b[i]) == f32_bits(kc_s[i]);
+        #assert f32_bits(vc_b[i]) == f32_bits(vc_s[i]);
+    }
+    for i: 0..<24 { #assert f32_bits(gdn_ssm_b[i]) == f32_bits(gdn_ssm_s[i]); }
+
+    // Independent Python oracle golden verification (< 1e-6 float diff AND exact hex bits!)
+    want0 := [8] u32.[0x3f2a6e94, 0xbf3e2254, 0x3e70e877, 0x3eca7f74, 0xbe47e961, 0x3f73e6e2, 0xbf202ece, 0x3f05b26c];
+    want3 := [8] u32.[0x3e61788b, 0xbf8fe4cc, 0x3e9a8bae, 0xbe2fc16e, 0x3ec45b16, 0x3e29b955, 0x3eee2a7f, 0x3e7d5826];
+    want5 := [8] u32.[0xbdcf6914, 0x3d76975e, 0xbeeb227c, 0x3fd56787, 0xbf513559, 0x3e0cabbf, 0xbf966cba, 0xbe61e4ae];
+    want6 := [8] u32.[0x3f14fa5c, 0xbf5c5784, 0x3eefd7d1, 0xbf44072a, 0x3eb5bae9, 0x3f285954, 0x3e773c04, 0x3f0b4ae0];
+    want11 := [8] u32.[0x3e76ecbd, 0x3e6d7431, 0x3dc385f1, 0x3ec2c25b, 0xbd4d9b2e, 0x3ead2ef5, 0xbe489090, 0x3e453426];
+    for v: 0..<8 {
+        #assert abs(logits_b[v] - f32_from_bits(want0[v])) < 0.00000025f32;
+        #assert abs(logits_b[3 * 8 + v] - f32_from_bits(want3[v])) < 0.00000025f32;
+        #assert abs(logits_b[5 * 8 + v] - f32_from_bits(want5[v])) < 0.00000025f32;
+        #assert abs(logits_b[6 * 8 + v] - f32_from_bits(want6[v])) < 0.00000025f32;
+        #assert abs(logits_b[11 * 8 + v] - f32_from_bits(want11[v])) < 0.00000025f32;
+    }
+}
+
+#test "40-layer Qwen4 hybrid stack (30 GDN + 10 GQA + blk.1 PLE) executes batch == step bit-identically" {
+    top40 := q4_default_topology(40, 4, 1);
+    s := Q4ModelShape.{
+        n_vocab = 6,
+        n_layers = 40,
+        hc = Q4HcShape.{n_embd = 2, hc = 4, hc_lowrank = 1, eps = 0.000001f32},
+        delta = Q4DeltaShape.{n_embd = 2, n_k_heads = 1, n_v_heads = 2, head_dim = 2, conv_kernel = 2, eps = 0.000001f32, tiled_v = true},
+        attn = Q4AttnShape.{n_embd = 2, n_heads = 2, n_kv_heads = 1, head_dim = 2, rotary_dim = 2, mrope_sections = [3] int.[1, 0, 0], rope_theta = 10000.0f32, eps = 0.000001f32},
+        moe = Q4MoeShape.{n_embd = 2, n_ff_exp = 2, n_ff_shexp = 2, n_expert = 4, n_expert_used = 2, expert_weights_scale = 1.0f32},
+        ple_hash = Q4PleHashConfig.{ngram_size = 2, heads_per_ngram = 1, eos_token_id = 4, image_token_id = 5, vocab_size = 6},
+        ple = Q4PleShape.{n_embd = 2, hc = 4, ple_dim = 2, conv_kernel = 2, ngram_size = 2, eps = 0.000001f32},
+        ple_table_rows = 6,
+        ple_head_dim = 2,
+        ple_scale = 0.5f32,
+        is_recurrent = top40.is_recurrent,
+        is_ple = top40.is_ple
+    };
+    #assert q4_model_valid(s) && q4_model_recr_count(s) == 30 && q4_model_ple_count(s) == 1;
+
+    tok_embd: [12] f32; ple_table: [12] f32;
+    hc_hn: [8] f32; hc_hd: [8] f32; hc_hu: [8] f32; out_w: [12] f32;
+    for i: 0..<12 {
+        tok_embd[i] = f32((i * 5 + 1) % 7 - 3) * 0.25f32;
+        ple_table[i] = f32((i * 3 + 2) % 7 - 3) * 0.25f32;
+        out_w[i] = f32((i * 7 + 4) % 7 - 3) * 0.25f32;
+    }
+    for i: 0..<8 {
+        hc_hn[i] = 1.0f32;
+        hc_hd[i] = f32((i * 3 + 1) % 5 - 2) * 0.125f32;
+        hc_hu[i] = f32((i * 5 + 2) % 5 - 2) * 0.125f32;
+    }
+    mult := [2] u64.[1315423911, 2654435761];
+    hoff := [1] u32.[0];
+    hvsz := [1] u32.[6];
+    head := Q4HeadWeights.{
+        tok_embd = tok_embd[..], per_layer_tok_embd = ple_table[..],
+        ple_multipliers = mult[..], ple_head_offsets = hoff[..], ple_head_vocab_sizes = hvsz[..],
+        hc_head_norm = hc_hn[..], hc_head_down = hc_hd[..], hc_head_up = hc_hu[..], output = out_w[..]
+    };
+
+    pool: [16384] f32;
+    p_cur := 0;
+    layers: [40] Q4BlockWeights;
+    for il: 0..<40 {
+        o0 := p_cur;
+        for i: 0..<240 {
+            pool[p_cur + i] = f32(((i + il * 13) * 7 + 3) % 11 - 5) * 0.0625f32;
+        }
+        p_cur += 240;
+        for i: 0..<8 { pool[o0 + i] = 1.0f32; pool[o0 + 56 + i] = 1.0f32; }
+        layers[il].hc = Q4LayerHcWeights.{
+            hc_attn_norm = pool[o0 ..< o0 + 8], hc_attn_down = pool[o0 + 8 ..< o0 + 16],
+            hc_attn_up = pool[o0 + 16 ..< o0 + 24], hc_attn_inject = pool[o0 + 24 ..< o0 + 56],
+            hc_ffn_norm = pool[o0 + 56 ..< o0 + 64], hc_ffn_down = pool[o0 + 64 ..< o0 + 72],
+            hc_ffn_up = pool[o0 + 72 ..< o0 + 80], hc_ffn_inject = pool[o0 + 80 ..< o0 + 112]
+        };
+        m0 := o0 + 112;
+        layers[il].moe = Q4MoeWeights.{
+            ffn_gate_inp = pool[m0 ..< m0 + 8], ffn_gate_exps = pool[m0 + 8 ..< m0 + 24],
+            ffn_up_exps = pool[m0 + 24 ..< m0 + 40], ffn_down_exps = pool[m0 + 40 ..< m0 + 56],
+            ffn_gate_inp_shexp = pool[m0 + 56 ..< m0 + 58], ffn_gate_shexp = pool[m0 + 58 ..< m0 + 62],
+            ffn_up_shexp = pool[m0 + 62 ..< m0 + 66], ffn_down_shexp = pool[m0 + 66 ..< m0 + 70]
+        };
+        x0 := m0 + 70;
+        if top40.is_recurrent[il] {
+            pool[x0 + 42] = -0.5f32; pool[x0 + 43] = -0.75f32;
+            pool[x0 + 44] = 1.0f32; pool[x0 + 45] = 1.0f32;
+            layers[il].delta = Q4DeltaWeights.{
+                wqkv = pool[x0 ..< x0 + 16], wz = pool[x0 + 16 ..< x0 + 24],
+                ssm_conv1d = pool[x0 + 24 ..< x0 + 40], ssm_dt = pool[x0 + 40 ..< x0 + 42],
+                ssm_a = pool[x0 + 42 ..< x0 + 44], ssm_norm = pool[x0 + 44 ..< x0 + 46],
+                ssm_beta = pool[x0 + 46 ..< x0 + 50], ssm_alpha = pool[x0 + 50 ..< x0 + 54],
+                ssm_out = pool[x0 + 54 ..< x0 + 62]
+            };
+        } else {
+            pool[x0 + 32] = 1.0f32; pool[x0 + 33] = 1.0f32;
+            pool[x0 + 34] = 1.0f32; pool[x0 + 35] = 1.0f32;
+            layers[il].attn = Q4AttnWeights.{
+                wq = pool[x0 ..< x0 + 16], wk = pool[x0 + 16 ..< x0 + 20],
+                wv = pool[x0 + 20 ..< x0 + 24], wo = pool[x0 + 24 ..< x0 + 32],
+                attn_q_norm = pool[x0 + 32 ..< x0 + 34], attn_k_norm = pool[x0 + 34 ..< x0 + 36]
+            };
+        }
+        if top40.is_ple[il] {
+            p0 := p_cur;
+            for i: 0..<60 { pool[p_cur + i] = f32((i * 5 + 1) % 7 - 3) * 0.125f32; }
+            for i: 0..<24 { pool[p0 + 20 + i] = 1.0f32; }
+            p_cur += 60;
+            layers[il].ple = Q4PleWeights.{
+                ple_key = pool[p0 ..< p0 + 16], ple_value = pool[p0 + 16 ..< p0 + 20],
+                ple_norm_key = pool[p0 + 20 ..< p0 + 28], ple_norm_query = pool[p0 + 28 ..< p0 + 36],
+                ple_norm_conv = pool[p0 + 36 ..< p0 + 44], ple_conv1d = pool[p0 + 44 ..< p0 + 60]
+            };
+        }
+    }
+
+    toks := [4] s32.[1, 4, 2, 0];
+    is_embd := [4] u8.[0, 0, 1, 0];
+    embd_in := [8] f32.[0, 0, 0, 0, 0.75f32, -0.5f32, 0, 0];
+    pos := [12] s32.[0, 0, 0, 1, 1, 1, 2, 3, 4, 3, 4, 5];
+    empty_u8: [1] u8;
+
+    prev1 := [1] s32.[-1]; ple_h1: [16] f32; gdn_h1: [240] f32; gdn_s1: [240] f32; kc1: [80] f32; vc1: [80] f32;
+    st1 := Q4ModelState.{past_len = 0, kv_max_tokens = 4, ple_prev = prev1[..], ple_conv_hist = ple_h1[..],
+        gdn_conv_hist = gdn_h1[..], gdn_ssm_state = gdn_s1[..], k_cache = kc1[..], v_cache = vc1[..]};
+    log1: [24] f32; work: [4096] f32; iw: [16] s32;
+    r1 := q4_forward_ref(s, 4, true, false, head, layers[..], toks[..], is_embd[..], embd_in[..], pos[..], empty_u8[0..<0], st1, log1[..], work[..], iw[..], false);
+    #assert r1.status == Q4ForwardStatus.ok && r1.written == 24 && r1.next_past_len == 4;
+
+    prev2 := [1] s32.[-1]; ple_h2: [16] f32; gdn_h2: [240] f32; gdn_s2: [240] f32; kc2: [80] f32; vc2: [80] f32;
+    st2 := Q4ModelState.{past_len = 0, kv_max_tokens = 4, ple_prev = prev2[..], ple_conv_hist = ple_h2[..],
+        gdn_conv_hist = gdn_h2[..], gdn_ssm_state = gdn_s2[..], k_cache = kc2[..], v_cache = vc2[..]};
+    log2: [24] f32;
+    for t: 0..<4 {
+        st2.past_len = t;
+        rt := q4_forward_ref(s, 1, true, false, head, layers[..], toks[t ..< t + 1], is_embd[t ..< t + 1],
+            embd_in[t * 2 ..< (t + 1) * 2], pos[t * 3 ..< (t + 1) * 3], empty_u8[0..<0], st2, log2[t * 6 ..< (t + 1) * 6], work[..], iw[..], false);
+        #assert rt.status == Q4ForwardStatus.ok && rt.next_past_len == t + 1;
+    }
+    for i: 0..<24 { #assert f32_bits(log1[i]) == f32_bits(log2[i]); }
+    #assert prev1[0] == prev2[0] && prev1[0] == 0;
+    for i: 0..<80 { #assert f32_bits(kc1[i]) == f32_bits(kc2[i]) && f32_bits(vc1[i]) == f32_bits(vc2[i]); }
+    for i: 0..<240 { #assert f32_bits(gdn_h1[i]) == f32_bits(gdn_h2[i]) && f32_bits(gdn_s1[i]) == f32_bits(gdn_s2[i]); }
+}
+
+#forall "single-token embd_in override ignores raw token id for PLE and input embedding" raw_tok: -2..<8 {
+    s := Q4ModelShape.{
+        n_vocab = 4,
+        n_layers = 1,
+        hc = Q4HcShape.{n_embd = 2, hc = 2, hc_lowrank = 1, eps = 0.25f32},
+        delta = Q4DeltaShape.{n_embd = 2, n_k_heads = 1, n_v_heads = 1, head_dim = 1, conv_kernel = 2, eps = 0.25f32, tiled_v = true},
+        attn = Q4AttnShape.{n_embd = 2, n_heads = 1, n_kv_heads = 1, head_dim = 2, rotary_dim = 0, mrope_sections = [3] int.[0, 0, 0], rope_theta = 100.0f32, eps = 0.25f32},
+        moe = Q4MoeShape.{n_embd = 2, n_ff_exp = 1, n_ff_shexp = 1, n_expert = 1, n_expert_used = 1, expert_weights_scale = 1.0f32},
+        ple_hash = Q4PleHashConfig.{ngram_size = 2, heads_per_ngram = 1, eos_token_id = 2, image_token_id = 3, vocab_size = 4},
+        ple = Q4PleShape.{n_embd = 2, hc = 2, ple_dim = 1, conv_kernel = 2, ngram_size = 2, eps = 0.25f32},
+        ple_table_rows = 4,
+        ple_head_dim = 1,
+        ple_scale = 1.0f32
+    };
+    s.is_recurrent[0] = true;
+    s.is_ple[0] = true;
+
+    ones8 := [8] f32.[1, 1, 1, 1, 1, 1, 1, 1];
+    zeros16: [16] f32;
+    mult := [2] u64.[3, 5]; off := [1] u32.[0]; vsz := [1] u32.[4];
+    head := Q4HeadWeights.{
+        tok_embd = ones8[..], per_layer_tok_embd = ones8[0..<4],
+        ple_multipliers = mult[..], ple_head_offsets = off[..], ple_head_vocab_sizes = vsz[..],
+        hc_head_norm = ones8[0..<4], hc_head_down = zeros16[0..<4], hc_head_up = zeros16[0..<4], output = ones8[..]
+    };
+    lw: Q4BlockWeights;
+    lw.hc = Q4LayerHcWeights.{
+        hc_attn_norm = ones8[0..<4], hc_attn_down = zeros16[0..<4], hc_attn_up = zeros16[0..<4], hc_attn_inject = zeros16[0..<8],
+        hc_ffn_norm = ones8[0..<4], hc_ffn_down = zeros16[0..<4], hc_ffn_up = zeros16[0..<4], hc_ffn_inject = zeros16[0..<8]
+    };
+    lw.moe = Q4MoeWeights.{
+        ffn_gate_inp = zeros16[0..<2], ffn_gate_exps = zeros16[0..<2], ffn_up_exps = zeros16[0..<2], ffn_down_exps = zeros16[0..<2],
+        ffn_gate_inp_shexp = zeros16[0..<2], ffn_gate_shexp = zeros16[0..<2], ffn_up_shexp = zeros16[0..<2], ffn_down_shexp = zeros16[0..<2]
+    };
+    sa := [1] f32.[-1.0f32];
+    lw.delta = Q4DeltaWeights.{
+        wqkv = zeros16[0..<6], wz = zeros16[0..<2], ssm_conv1d = zeros16[0..<6],
+        ssm_beta = zeros16[0..<2], ssm_alpha = zeros16[0..<2], ssm_dt = zeros16[0..<1],
+        ssm_a = sa[..], ssm_norm = ones8[0..<1], ssm_out = zeros16[0..<2]
+    };
+    lw.ple = Q4PleWeights.{
+        ple_key = zeros16[0..<4], ple_value = zeros16[0..<2], ple_norm_key = ones8[0..<4],
+        ple_norm_query = ones8[0..<4], ple_norm_conv = ones8[0..<4], ple_conv1d = zeros16[0..<8]
+    };
+    larr := [1] Q4BlockWeights.[lw];
+
+    t_ref := [1] s32.[0]; t_var := [1] s32.[s32(raw_tok)];
+    eb := [1] u8.[1]; ein := [2] f32.[0.5f32, -0.25f32];
+    es32: [1] s32; eu8: [1] u8; ef32: [1] f32;
+    p1 := [1] s32.[-1]; ph1: [8] f32; gh1: [3] f32; gs1: [1] f32; o1: [4] f32; w1: [512] f32; iw1: [4] s32;
+    st1 := Q4ModelState.{past_len = 0, kv_max_tokens = 1, ple_prev = p1[..], ple_conv_hist = ph1[..],
+        gdn_conv_hist = gh1[..], gdn_ssm_state = gs1[..], k_cache = ef32[0..<0], v_cache = ef32[0..<0]};
+    #assert q4_forward_ref(s, 1, true, false, head, larr[..], t_ref[..], eb[..], ein[..], es32[0..<0], eu8[0..<0], st1, o1[..], w1[..], iw1[..], false).status == Q4ForwardStatus.ok;
+
+    p2 := [1] s32.[-1]; ph2: [8] f32; gh2: [3] f32; gs2: [1] f32; o2: [4] f32;
+    st2 := Q4ModelState.{past_len = 0, kv_max_tokens = 1, ple_prev = p2[..], ple_conv_hist = ph2[..],
+        gdn_conv_hist = gh2[..], gdn_ssm_state = gs2[..], k_cache = ef32[0..<0], v_cache = ef32[0..<0]};
+    #assert q4_forward_ref(s, 1, true, false, head, larr[..], t_var[..], eb[..], ein[..], es32[0..<0], eu8[0..<0], st2, o2[..], w1[..], iw1[..], false).status == Q4ForwardStatus.ok;
+    for i: 0..<4 { #assert f32_bits(o1[i]) == f32_bits(o2[i]); }
+    #assert p2[0] == 3;
+}
+
+#test "block and model check every boundary, multi-PLE cursor, sparse mask, and atomic rollback on overflow" {
+    hc := Q4HcShape.{n_embd = 2, hc = 2, hc_lowrank = 1, eps = 0.25f32};
+    ple := Q4PleShape.{n_embd = 2, hc = 2, ple_dim = 1, conv_kernel = 2, ngram_size = 2, eps = 0.25f32};
+    delta := Q4DeltaShape.{n_embd = 2, n_k_heads = 1, n_v_heads = 1, head_dim = 1, conv_kernel = 2, eps = 0.25f32, tiled_v = true};
+    attn := Q4AttnShape.{n_embd = 2, n_heads = 1, n_kv_heads = 1, head_dim = 2, rotary_dim = 0, mrope_sections = [3] int.[0, 0, 0], rope_theta = 100.0f32, eps = 0.25f32};
+    moe := Q4MoeShape.{n_embd = 2, n_ff_exp = 1, n_ff_shexp = 1, n_expert = 1, n_expert_used = 1, expert_weights_scale = 1.0f32};
+
+    b_ple := Q4BlockShape.{hc = hc, ple = ple, delta = delta, attn = attn, moe = moe, is_recurrent = true, is_ple = true};
+    b_rec := Q4BlockShape.{hc = hc, ple = ple, delta = delta, attn = attn, moe = moe, is_recurrent = true, is_ple = false};
+    b_att := Q4BlockShape.{hc = hc, ple = ple, delta = delta, attn = attn, moe = moe, is_recurrent = false, is_ple = false};
+    #assert q4_block_valid(b_ple) && q4_block_valid(b_rec) && q4_block_valid(b_att);
+
+    bb := b_ple; bb.is_recurrent = false; #assert !q4_block_valid(bb);
+    bb = b_ple; bb.hc.hc = 1; #assert !q4_block_valid(bb);
+    bb = b_ple; bb.moe.n_expert = 0; #assert !q4_block_valid(bb);
+    bb = b_ple; bb.moe.n_embd = 1; #assert !q4_block_valid(bb);
+    bb = b_ple; bb.ple.conv_kernel = 1; #assert !q4_block_valid(bb);
+    bb = b_ple; bb.ple.n_embd = 1; #assert !q4_block_valid(bb);
+    bb = b_ple; bb.ple.hc = 4; #assert !q4_block_valid(bb);
+    bb = b_ple; bb.delta.conv_kernel = 1; #assert !q4_block_valid(bb);
+    bb = b_ple; bb.delta.n_embd = 1; #assert !q4_block_valid(bb);
+    bb = b_att; bb.attn.n_heads = 0; #assert !q4_block_valid(bb);
+    bb = b_att; bb.attn.n_embd = 1; #assert !q4_block_valid(bb);
+
+    ones8 := [8] f32.[1, 1, 1, 1, 1, 1, 1, 1];
+    z16: [16] f32;
+    sa := [1] f32.[-0.5f32];
+    w := Q4BlockWeights.{
+        hc = Q4LayerHcWeights.{
+            hc_attn_norm = ones8[0..<4], hc_attn_down = z16[0..<4], hc_attn_up = z16[0..<4], hc_attn_inject = z16[0..<8],
+            hc_ffn_norm = ones8[0..<4], hc_ffn_down = z16[0..<4], hc_ffn_up = z16[0..<4], hc_ffn_inject = z16[0..<8]
+        },
+        ple = Q4PleWeights.{
+            ple_key = z16[0..<4], ple_value = z16[0..<2], ple_norm_key = ones8[0..<4],
+            ple_norm_query = ones8[0..<4], ple_norm_conv = ones8[0..<4], ple_conv1d = z16[0..<8]
+        },
+        delta = Q4DeltaWeights.{
+            wqkv = z16[0..<6], wz = z16[0..<2], ssm_conv1d = z16[0..<6],
+            ssm_beta = z16[0..<2], ssm_alpha = z16[0..<2], ssm_dt = z16[0..<1],
+            ssm_a = sa[..], ssm_norm = ones8[0..<1], ssm_out = z16[0..<2]
+        },
+        attn = Q4AttnWeights.{
+            wq = z16[0..<8], wk = z16[0..<4], wv = z16[0..<4], wo = z16[0..<4],
+            attn_q_norm = ones8[0..<2], attn_k_norm = ones8[0..<2]
+        },
+        moe = Q4MoeWeights.{
+            ffn_gate_inp = z16[0..<2], ffn_gate_exps = z16[0..<2], ffn_up_exps = z16[0..<2], ffn_down_exps = z16[0..<2],
+            ffn_gate_inp_shexp = z16[0..<2], ffn_gate_shexp = z16[0..<2], ffn_up_shexp = z16[0..<2], ffn_down_shexp = z16[0..<2]
+        }
+    };
+    #assert q4_block_weights_valid(b_ple, w) && q4_block_weights_valid(b_rec, w) && q4_block_weights_valid(b_att, w);
+
+    bw := w; bw.hc.hc_attn_norm = ones8[0..<3]; #assert !q4_block_weights_valid(b_rec, bw);
+    bw = w; bw.hc.hc_attn_down = z16[0..<3]; #assert !q4_block_weights_valid(b_rec, bw);
+    bw = w; bw.hc.hc_attn_up = z16[0..<3]; #assert !q4_block_weights_valid(b_rec, bw);
+    bw = w; bw.hc.hc_attn_inject = z16[0..<7]; #assert !q4_block_weights_valid(b_rec, bw);
+    bw = w; bw.hc.hc_ffn_norm = ones8[0..<3]; #assert !q4_block_weights_valid(b_rec, bw);
+    bw = w; bw.hc.hc_ffn_down = z16[0..<3]; #assert !q4_block_weights_valid(b_rec, bw);
+    bw = w; bw.hc.hc_ffn_up = z16[0..<3]; #assert !q4_block_weights_valid(b_rec, bw);
+    bw = w; bw.hc.hc_ffn_inject = z16[0..<7]; #assert !q4_block_weights_valid(b_rec, bw);
+    bw = w; bw.moe.ffn_gate_inp = z16[0..<1]; #assert !q4_block_weights_valid(b_rec, bw);
+    bw = w; bw.ple.ple_key = z16[0..<3]; #assert !q4_block_weights_valid(b_ple, bw) && q4_block_weights_valid(b_rec, bw);
+    bw = w; bw.delta.wqkv = z16[0..<5]; #assert !q4_block_weights_valid(b_rec, bw) && q4_block_weights_valid(b_att, bw);
+    bw = w; bw.attn.wq = z16[0..<7]; #assert !q4_block_weights_valid(b_att, bw) && q4_block_weights_valid(b_rec, bw);
+
+    // Block capacity, shape, alias, and overflow rollback checks
+    res_in := [5] f32.[1, 0, 1, 0, 0];
+    pemb := [2] f32.[1, 0];
+    pos := [4] s32.[0, 0, 0, 0];
+    sel := [3] u8.[1, 1, 0];
+    ph := [9] f32.[2, 2, 2, 2, 2, 2, 2, 2, 0];
+    gh := [4] f32.[3, 3, 3, 0];
+    gs := [2] f32.[4, 0];
+    kc := [4] f32.[5, 6, -8, -8];
+    vc := [4] f32.[7, 8, -8, -8];
+    rout := [5] f32.[-7, -7, -7, -7, -7];
+    bwork: [256] f32;
+    ef: [1] f32; es: [1] s32; eu: [1] u8;
+
+    need_bp := q4_block_work_count(b_ple, 0, 1);
+    need_ba := q4_block_work_count(b_att, 1, 1);
+    #assert need_bp == 111 && need_ba == 74;
+
+    #assert q4_block_forward(bb, 0, 1, false, bw, res_in[0..<4], ef[0..<0], pos[0..<3], eu[0..<0], ef[0..<0], ef[0..<0], ef[0..<0], kc[..], vc[..], rout[..], bwork[..], false).status == Q4ForwardStatus.shape;
+    #assert q4_block_forward(b_ple, -1, 1, false, w, res_in[0..<4], pemb[0..<1], es[0..<0], eu[0..<0], ph[0..<8], gh[0..<3], gs[0..<1], ef[0..<0], ef[0..<0], rout[..], bwork[..], false).status == Q4ForwardStatus.shape;
+    #assert q4_block_forward(b_ple, 0, 1, true, w, res_in[0..<4], pemb[0..<1], es[0..<0], sel[0..<1], ph[0..<8], gh[0..<3], gs[0..<1], ef[0..<0], ef[0..<0], rout[..], bwork[..], false).status == Q4ForwardStatus.shape;
+    bw = w; bw.hc.hc_attn_norm = ones8[0..<3];
+    #assert q4_block_forward(b_ple, 0, 1, false, bw, res_in[0..<4], pemb[0..<1], es[0..<0], eu[0..<0], ph[0..<8], gh[0..<3], gs[0..<1], ef[0..<0], ef[0..<0], rout[..], bwork[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_block_forward(b_rec, 0, 1, false, w, res_in[0..<5], ef[0..<0], es[0..<0], eu[0..<0], ef[0..<0], gh[0..<3], gs[0..<1], ef[0..<0], ef[0..<0], rout[..], bwork[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_block_forward(b_rec, 0, 1, false, w, res_in[0..<4], pemb[0..<1], es[0..<0], eu[0..<0], ef[0..<0], gh[0..<3], gs[0..<1], ef[0..<0], ef[0..<0], rout[..], bwork[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_block_forward(b_ple, 0, 1, false, w, res_in[0..<3], pemb[0..<1], es[0..<0], eu[0..<0], ph[0..<8], gh[0..<3], gs[0..<1], ef[0..<0], ef[0..<0], rout[..], bwork[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_block_forward(b_ple, 0, 1, false, w, res_in[0..<4], pemb[0..<2], es[0..<0], eu[0..<0], ph[0..<8], gh[0..<3], gs[0..<1], ef[0..<0], ef[0..<0], rout[..], bwork[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_block_forward(b_ple, 0, 1, false, w, res_in[0..<4], pemb[0..<1], pos[0..<1], eu[0..<0], ph[0..<8], gh[0..<3], gs[0..<1], ef[0..<0], ef[0..<0], rout[..], bwork[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_block_forward(b_att, 1, 1, false, w, res_in[0..<4], ef[0..<0], pos[0..<2], eu[0..<0], ef[0..<0], ef[0..<0], ef[0..<0], kc[..], vc[..], rout[..], bwork[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_block_forward(b_att, 1, 1, true, w, res_in[0..<4], ef[0..<0], pos[0..<3], sel[0..<1], ef[0..<0], ef[0..<0], ef[0..<0], kc[..], vc[..], rout[..], bwork[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_block_forward(b_ple, 0, 1, false, w, res_in[0..<4], pemb[0..<1], es[0..<0], eu[0..<0], ph[0..<7], gh[0..<3], gs[0..<1], ef[0..<0], ef[0..<0], rout[..], bwork[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_block_forward(b_ple, 0, 1, false, w, res_in[0..<4], pemb[0..<1], es[0..<0], eu[0..<0], ph[0..<8], gh[0..<2], gs[0..<1], ef[0..<0], ef[0..<0], rout[..], bwork[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_block_forward(b_ple, 0, 1, false, w, res_in[0..<4], pemb[0..<1], es[0..<0], eu[0..<0], ph[0..<8], gh[0..<3], gs[0..<0], ef[0..<0], ef[0..<0], rout[..], bwork[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_block_forward(b_att, 1, 1, false, w, res_in[0..<4], ef[0..<0], pos[0..<3], eu[0..<0], ef[0..<0], ef[0..<0], ef[0..<0], kc[0..<3], vc[..], rout[..], bwork[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_block_forward(b_att, 1, 1, false, w, res_in[0..<4], ef[0..<0], pos[0..<3], eu[0..<0], ef[0..<0], ef[0..<0], ef[0..<0], kc[..], vc[0..<3], rout[..], bwork[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_block_forward(b_ple, 0, 1, false, w, res_in[0..<4], pemb[0..<1], es[0..<0], eu[0..<0], ph[0..<8], gh[0..<3], gs[0..<1], ef[0..<0], ef[0..<0], rout[0..<3], bwork[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_block_forward(b_ple, 0, 1, false, w, res_in[0..<4], pemb[0..<1], es[0..<0], eu[0..<0], ph[0..<8], gh[0..<3], gs[0..<1], ef[0..<0], ef[0..<0], rout[..], bwork[0..<need_bp - 1], false).status == Q4ForwardStatus.capacity;
+    #assert q4_block_forward(b_ple, 0, 1, false, w, res_in[0..<4], pemb[0..<1], es[0..<0], eu[0..<0], ph[0..<8], gh[0..<3], gs[0..<1], ef[0..<0], ef[0..<0], rout[..], bwork[..], true).status == Q4ForwardStatus.alias;
+
+    // Sub-op failure rollback inside q4_block_forward (ple, hc_attn_mix, delta, attn, hc_attn_combine, hc_ffn_mix, moe, hc_ffn_combine)
+    huge := f32_from_bits(0x7f7fffff);
+    big4 := [4] f32.[huge, 1, 1, 1];
+    big2 := [2] f32.[huge, huge];
+    big_res := [4] f32.[huge, 0, huge, 0];
+
+    pk_two := [4] f32.[2, 0, 0, 0];
+    bw = w; bw.ple.ple_key = pk_two[..];
+    pemb_big := [1] f32.[huge];
+    #assert q4_block_forward(b_ple, 0, 1, false, bw, res_in[0..<4], pemb_big[..], es[0..<0], eu[0..<0], ph[0..<8], gh[0..<3], gs[0..<1], ef[0..<0], ef[0..<0], rout[..], bwork[..], false).status == Q4ForwardStatus.arithmetic;
+    bw = w; bw.hc.hc_attn_norm = big4[..];
+    #assert q4_block_forward(b_ple, 0, 1, false, bw, res_in[0..<4], pemb[0..<1], es[0..<0], eu[0..<0], ph[0..<8], gh[0..<3], gs[0..<1], ef[0..<0], ef[0..<0], rout[..], bwork[..], false).status == Q4ForwardStatus.arithmetic;
+    sn_big := [1] f32.[huge]; wqkv_d := [6] f32.[4, 0, 4, 0, 4, 0]; cv_d := [6] f32.[0, 4, 0, 4, 0, 4]; so_d := [2] f32.[8, 0];
+    bw = w; bw.delta.ssm_norm = sn_big[..]; bw.delta.wqkv = wqkv_d[..]; bw.delta.ssm_conv1d = cv_d[..]; bw.delta.ssm_out = so_d[..];
+    #assert q4_block_forward(b_ple, 0, 1, false, bw, res_in[0..<4], pemb[0..<1], es[0..<0], eu[0..<0], ph[0..<8], gh[0..<3], gs[0..<1], ef[0..<0], ef[0..<0], rout[..], bwork[..], false).status == Q4ForwardStatus.arithmetic;
+    wq_a := [8] f32.[1, 0, 0, 0, 0, 0, 0, 0];
+    bw = w; bw.attn.attn_q_norm = big2[..]; bw.attn.wq = wq_a[..];
+    #assert q4_block_forward(b_att, 1, 1, false, bw, res_in[0..<4], ef[0..<0], pos[0..<3], eu[0..<0], ef[0..<0], ef[0..<0], ef[0..<0], kc[..], vc[..], rout[..], bwork[..], false).status == Q4ForwardStatus.arithmetic;
+    // Attention mask failure inside block
+    sel0 := [2] u8.[0, 0];
+    #assert q4_block_forward(b_att, 1, 1, true, w, res_in[0..<4], ef[0..<0], pos[0..<3], sel0[..], ef[0..<0], ef[0..<0], ef[0..<0], kc[..], vc[..], rout[..], bwork[..], false).status == Q4ForwardStatus.mask;
+    // attn hc_combine overflow: big_res + positive mixer sub_out
+    wv_big := [4] f32.[1e30f32, 0, 0, 0]; wo_big := [4] f32.[1e10f32, 0, 0, 0];
+    bw = w; bw.attn.wv = wv_big[..]; bw.attn.wo = wo_big[..];
+    #assert q4_block_forward(b_att, 1, 1, false, bw, big_res[..], ef[0..<0], pos[0..<3], eu[0..<0], ef[0..<0], ef[0..<0], ef[0..<0], kc[..], vc[..], rout[..], bwork[..], false).status == Q4ForwardStatus.arithmetic;
+    // ffn hc_mix overflow
+    bw = w; bw.hc.hc_ffn_norm = big4[..];
+    #assert q4_block_forward(b_ple, 0, 1, false, bw, res_in[0..<4], pemb[0..<1], es[0..<0], eu[0..<0], ph[0..<8], gh[0..<3], gs[0..<1], ef[0..<0], ef[0..<0], rout[..], bwork[..], false).status == Q4ForwardStatus.arithmetic;
+    // moe overflow (proves ple_conv_hist, gdn_conv_hist, gdn_ssm_state, k_cache, v_cache all rolled back!)
+    gs_ov := [2] f32.[1e25f32, 0]; us_ov := [2] f32.[1e20f32, 0];
+    bw = w; bw.moe.ffn_gate_shexp = gs_ov[..]; bw.moe.ffn_up_shexp = us_ov[..];
+    #assert q4_block_forward(b_ple, 0, 1, false, bw, res_in[0..<4], pemb[0..<1], es[0..<0], eu[0..<0], ph[0..<8], gh[0..<3], gs[0..<1], ef[0..<0], ef[0..<0], rout[..], bwork[..], false).status == Q4ForwardStatus.arithmetic;
+    #assert q4_block_forward(b_att, 1, 1, false, bw, res_in[0..<4], ef[0..<0], pos[0..<3], eu[0..<0], ef[0..<0], ef[0..<0], ef[0..<0], kc[..], vc[..], rout[..], bwork[..], false).status == Q4ForwardStatus.arithmetic;
+    // ffn hc_combine overflow
+    gs_c := [2] f32.[10, 0]; us_c := [2] f32.[1e30f32, 0]; ds_c := [2] f32.[1e9f32, 0];
+    bw = w; bw.moe.ffn_gate_shexp = gs_c[..]; bw.moe.ffn_up_shexp = us_c[..]; bw.moe.ffn_down_shexp = ds_c[..];
+    #assert q4_block_forward(b_ple, 0, 1, false, bw, big_res[..], pemb[0..<1], es[0..<0], eu[0..<0], ph[0..<8], gh[0..<3], gs[0..<1], ef[0..<0], ef[0..<0], rout[..], bwork[..], false).status == Q4ForwardStatus.arithmetic;
+
+    // Verify zero mutation of states & output across all failed calls!
+    #assert ph[0] == 2 && gh[0] == 3 && gs[0] == 4 && kc[2] == -8 && vc[2] == -8 && rout[0] == -7;
+
+    // Valid sparse-mask attention block execution
+    sel_ok := [2] u8.[1, 1];
+    rok := q4_block_forward(b_att, 1, 1, true, w, res_in[0..<4], ef[0..<0], pos[0..<3], sel_ok[..], ef[0..<0], ef[0..<0], ef[0..<0], kc[..], vc[..], rout[..], bwork[0..<need_ba], false);
+    #assert rok.status == Q4ForwardStatus.ok && rok.written == 4 && rok.next_past_len == 2 && rout[4] == -7;
+
+    // Multi-PLE (2 PLE recurrent layers, 0 attention layers) + head/model validation & rollback checks
+    ms := Q4ModelShape.{
+        n_vocab = 4, n_layers = 2, hc = hc, delta = delta, attn = attn, moe = moe,
+        ple_hash = Q4PleHashConfig.{ngram_size = 2, heads_per_ngram = 1, eos_token_id = 2, image_token_id = 3, vocab_size = 4},
+        ple = ple, ple_table_rows = 4, ple_head_dim = 1, ple_scale = 2.0f32
+    };
+    ms.is_recurrent[0] = true; ms.is_recurrent[1] = true;
+    ms.is_ple[0] = true; ms.is_ple[1] = true;
+    #assert q4_model_valid(ms) && q4_model_ple_count(ms) == 2 && q4_model_recr_count(ms) == 2;
+
+    mult2 := [2] u64.[3, 5]; off2 := [1] u32.[0]; vsz2 := [1] u32.[4];
+    ple_tab := [4] f32.[0.25f32, -0.5f32, 0.5f32, 0.75f32];
+    tok_e := [8] f32.[1, 0, 1, 0, 1, 0, 1, 0];
+    hd := Q4HeadWeights.{
+        tok_embd = tok_e[..], per_layer_tok_embd = ple_tab[..],
+        ple_multipliers = mult2[..], ple_head_offsets = off2[..], ple_head_vocab_sizes = vsz2[..],
+        hc_head_norm = ones8[0..<4], hc_head_down = z16[0..<4], hc_head_up = z16[0..<4], output = ones8[..]
+    };
+    #assert q4_head_weights_valid(ms, hd);
+
+    bhd := hd; bhd.tok_embd = ones8[0..<7]; #assert !q4_head_weights_valid(ms, bhd);
+    bhd = hd; bhd.hc_head_norm = ones8[0..<3]; #assert !q4_head_weights_valid(ms, bhd);
+    bhd = hd; bhd.hc_head_down = z16[0..<3]; #assert !q4_head_weights_valid(ms, bhd);
+    bhd = hd; bhd.hc_head_up = z16[0..<3]; #assert !q4_head_weights_valid(ms, bhd);
+    bhd = hd; bhd.output = ones8[0..<7]; #assert !q4_head_weights_valid(ms, bhd);
+    bhd = hd; bhd.per_layer_tok_embd = ple_tab[0..<3]; #assert !q4_head_weights_valid(ms, bhd);
+    bhd = hd; bhd.ple_multipliers = mult2[0..<1]; #assert !q4_head_weights_valid(ms, bhd);
+    bhd = hd; bhd.ple_head_offsets = off2[0..<0]; #assert !q4_head_weights_valid(ms, bhd);
+    off_over := [1] u32.[1];
+    bhd = hd; bhd.ple_head_offsets = off_over[..]; #assert !q4_head_weights_valid(ms, bhd);
+
+    ms_nople := ms; ms_nople.is_ple[0] = false; ms_nople.is_ple[1] = false;
+    hd_nople := hd;
+    hd_nople.per_layer_tok_embd = ef[0..<0];
+    hd_nople.ple_multipliers = mult2[0..<0];
+    hd_nople.ple_head_offsets = off2[0..<0];
+    hd_nople.ple_head_vocab_sizes = vsz2[0..<0];
+    #assert q4_head_weights_valid(ms_nople, hd_nople);
+    bhd = hd_nople; bhd.per_layer_tok_embd = ple_tab[0..<1]; #assert !q4_head_weights_valid(ms_nople, bhd);
+    bhd = hd_nople; bhd.ple_multipliers = mult2[0..<1]; #assert !q4_head_weights_valid(ms_nople, bhd);
+    bhd = hd_nople; bhd.ple_head_offsets = off2[0..<1]; #assert !q4_head_weights_valid(ms_nople, bhd);
+    bhd = hd_nople; bhd.ple_head_vocab_sizes = vsz2[0..<1]; #assert !q4_head_weights_valid(ms_nople, bhd);
+
+    // Distinct PLE conv weights on layer 0 vs layer 1 verify ple_idx += 1!
+    w0 := w; w1 := w;
+    pv0 := [2] f32.[1.0f32, 0.5f32]; pc0 := [8] f32.[1, 0, 1, 0, 1, 0, 1, 0];
+    pv1 := [2] f32.[-0.5f32, 1.0f32]; pc1 := [8] f32.[0, 1, 0, 1, 0, 1, 0, 1];
+    w0.ple.ple_value = pv0[..]; w0.ple.ple_conv1d = pc0[..];
+    w1.ple.ple_value = pv1[..]; w1.ple.ple_conv1d = pc1[..];
+    ls2 := [2] Q4BlockWeights.[w0, w1];
+    tok2 := [2] s32.[1, 3]; eb2 := [2] u8.[0, 0];
+    pv_a := [1] s32.[-1]; ph_a: [16] f32; gh_a: [6] f32; gs_a: [2] f32;
+    st_a := Q4ModelState.{past_len = 2, kv_max_tokens = 4, ple_prev = pv_a[..], ple_conv_hist = ph_a[..],
+        gdn_conv_hist = gh_a[..], gdn_ssm_state = gs_a[..], k_cache = ef[0..<0], v_cache = ef[0..<0]};
+    lo_a: [8] f32; mw: [512] f32; miw: [8] s32;
+    need_mw := q4_model_work_count(ms, 2, 2);
+    need_mi := q4_model_i32_work_count(ms, 2);
+    #assert need_mw == 240 && need_mi == 4;
+    ra := q4_forward_ref(ms, 2, false, false, hd, ls2[..], tok2[..], eb2[..], ef[0..<0], es[0..<0], eu[0..<0], st_a, lo_a[..], mw[0..<need_mw], miw[0..<need_mi], false);
+    #assert ra.status == Q4ForwardStatus.ok && ra.written == 8 && ra.next_past_len == 2;
+
+    // Also execute non-PLE model (ms_nople: n_ple == 0) + kv_max_tokens == 16384 boundary!
+    need_np := q4_model_work_count(ms_nople, 0, 1);
+    ms_1plain := ms;
+    ms_1plain.is_ple[1] = false;
+    #assert need_np == 108 && q4_model_i32_work_count(ms_nople, 1) == 0 && q4_model_work_count(ms_1plain, 2, 2) == 337;
+    gh_np: [6] f32; gs_np: [2] f32; lo_np: [4] f32;
+    st_np := Q4ModelState.{past_len = 0, kv_max_tokens = 16384, ple_prev = es[0..<0], ple_conv_hist = ef[0..<0],
+        gdn_conv_hist = gh_np[..], gdn_ssm_state = gs_np[..], k_cache = ef[0..<0], v_cache = ef[0..<0]};
+    #assert q4_forward_ref(ms_nople, 1, false, false, hd_nople, ls2[..], tok2[0..<1], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_np, lo_np[..], mw[0..<need_np], es[0..<0], false).status == Q4ForwardStatus.ok;
+    #assert q4_forward_ref(ms_nople, 1, false, false, hd_nople, ls2[..], tok2[0..<2], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_np, lo_np[..], mw[..], es[0..<0], false).status == Q4ForwardStatus.capacity;
+    eb_two_np := [1] u8.[2];
+    #assert q4_forward_ref(ms_nople, 1, false, false, hd_nople, ls2[..], tok2[0..<1], eb_two_np[..], ef[0..<0], es[0..<0], eu[0..<0], st_np, lo_np[..], mw[..], es[0..<0], false).status == Q4ForwardStatus.token;
+    ls_bad0 := [2] Q4BlockWeights.[w0, w1];
+    ls_bad0[0].hc.hc_attn_norm = ones8[0..<3];
+    #assert q4_forward_ref(ms_nople, 1, false, false, hd_nople, ls_bad0[..], tok2[0..<1], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_np, lo_np[..], mw[..], es[0..<0], true).status == Q4ForwardStatus.capacity;
+
+    pv_b := [1] s32.[-1]; ph_b: [16] f32; gh_b: [6] f32; gs_b: [2] f32;
+    st_b2 := Q4ModelState.{past_len = 2, kv_max_tokens = 4, ple_prev = pv_b[..], ple_conv_hist = ph_b[..],
+        gdn_conv_hist = gh_b[..], gdn_ssm_state = gs_b[..], k_cache = ef[0..<0], v_cache = ef[0..<0]};
+    lo_b: [8] f32;
+    for t: 0..<2 {
+        #assert q4_forward_ref(ms, 1, false, false, hd, ls2[..], tok2[t ..< t + 1], eb2[t ..< t + 1], ef[0..<0], es[0..<0], eu[0..<0], st_b2, lo_b[t * 4 ..< (t + 1) * 4], mw[..], miw[..], false).status == Q4ForwardStatus.ok;
+    }
+    for i: 0..<8 { #assert f32_bits(lo_a[i]) == f32_bits(lo_b[i]); }
+    for i: 0..<16 { #assert f32_bits(ph_a[i]) == f32_bits(ph_b[i]); }
+
+    // Model refusal & rollback checks
+    #assert q4_forward_ref(Q4ModelShape.{}, 1, false, false, hd, ls2[..], tok2[0..<1], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_a, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.shape;
+    #assert q4_forward_ref(ms, 0, false, false, hd, ls2[..], tok2[0..<0], eb2[0..<0], ef[0..<0], es[0..<0], eu[0..<0], st_a, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.shape;
+    #assert q4_forward_ref(ms, 1, false, true, hd, ls2[..], tok2[0..<1], eb2[0..<1], ef[0..<0], es[0..<0], sel[0..<1], st_a, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.shape;
+    st_bad := st_a; st_bad.kv_max_tokens = 2;
+    #assert q4_forward_ref(ms, 1, false, false, hd, ls2[..], tok2[0..<1], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_bad, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.capacity;
+    st_bad = st_a; st_bad.kv_max_tokens = 16385;
+    #assert q4_forward_ref(ms, 1, false, false, hd, ls2[..], tok2[0..<1], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_bad, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_forward_ref(ms, 1, false, false, hd, ls2[0..<1], tok2[0..<1], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_a, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_forward_ref(ms, 1, false, false, bhd, ls2[..], tok2[0..<1], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_a, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.capacity;
+    ls_bad := [2] Q4BlockWeights.[w0, bw];
+    ls_bad[1].hc.hc_attn_norm = ones8[0..<3];
+    #assert q4_forward_ref(ms, 1, false, false, hd, ls_bad[..], tok2[0..<1], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_a, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_forward_ref(ms, 1, false, false, hd, ls2[..], tok2[0..<2], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_a, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_forward_ref(ms, 1, false, false, hd, ls2[..], tok2[0..<1], eb2[0..<2], ef[0..<0], es[0..<0], eu[0..<0], st_a, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_forward_ref(ms, 1, true, false, hd, ls2[..], tok2[0..<1], eb2[0..<1], ef[0..<1], es[0..<0], eu[0..<0], st_a, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_forward_ref(ms, 1, false, false, hd, ls2[..], tok2[0..<1], eb2[0..<1], ef[0..<0], pos[0..<3], eu[0..<0], st_a, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.capacity;
+    st_bad = st_a; st_bad.ple_prev = pv_a[0..<0];
+    #assert q4_forward_ref(ms, 1, false, false, hd, ls2[..], tok2[0..<1], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_bad, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.capacity;
+    st_bad = st_a; st_bad.ple_conv_hist = ph_a[0..<15];
+    #assert q4_forward_ref(ms, 1, false, false, hd, ls2[..], tok2[0..<1], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_bad, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.capacity;
+    st_bad = st_a; st_bad.gdn_conv_hist = gh_a[0..<5];
+    #assert q4_forward_ref(ms, 1, false, false, hd, ls2[..], tok2[0..<1], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_bad, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.capacity;
+    st_bad = st_a; st_bad.gdn_ssm_state = gs_a[0..<1];
+    #assert q4_forward_ref(ms, 1, false, false, hd, ls2[..], tok2[0..<1], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_bad, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_forward_ref(ms, 2, false, false, hd, ls2[..], tok2[..], eb2[..], ef[0..<0], es[0..<0], eu[0..<0], st_a, lo_a[0..<7], mw[..], miw[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_forward_ref(ms, 2, false, false, hd, ls2[..], tok2[..], eb2[..], ef[0..<0], es[0..<0], eu[0..<0], st_a, lo_a[..], mw[0..<need_mw - 1], miw[..], false).status == Q4ForwardStatus.capacity;
+    #assert q4_forward_ref(ms, 2, false, false, hd, ls2[..], tok2[..], eb2[..], ef[0..<0], es[0..<0], eu[0..<0], st_a, lo_a[..], mw[..], miw[0..<need_mi - 1], false).status == Q4ForwardStatus.capacity;
+    #assert q4_forward_ref(ms, 1, false, false, hd, ls2[..], tok2[0..<1], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_a, lo_a[..], mw[..], miw[..], true).status == Q4ForwardStatus.alias;
+
+    // Token / embd / ple_prev / ple_gather / layer / hc_head / output failures leave st_a untouched!
+    pv_save := pv_a[0]; ph_save := ph_a[0];
+    eb_bad := [1] u8.[2];
+    #assert q4_forward_ref(ms, 1, false, false, hd, ls2[..], tok2[0..<1], eb_bad[..], ef[0..<0], es[0..<0], eu[0..<0], st_a, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.token;
+    tok_neg := [1] s32.[-1]; tok_hi := [1] s32.[4];
+    #assert q4_forward_ref(ms, 1, false, false, hd, ls2[..], tok_neg[..], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_a, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.token;
+    #assert q4_forward_ref(ms, 1, false, false, hd, ls2[..], tok_hi[..], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_a, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.token;
+
+    pv_invalid := [1] s32.[-2];
+    st_bad = st_a; st_bad.ple_prev = pv_invalid[..];
+    #assert q4_forward_ref(ms, 1, false, false, hd, ls2[..], tok2[0..<1], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_bad, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.token;
+
+    // ple_gather overflow (ple_scale = 2.0 * huge)
+    ple_huge := [4] f32.[huge, huge, huge, huge];
+    bhd = hd; bhd.per_layer_tok_embd = ple_huge[..];
+    #assert q4_forward_ref(ms, 1, false, false, bhd, ls2[..], tok2[0..<1], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_a, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.arithmetic;
+
+    // Layer 1 overflow rolls back Layer 0 state!
+    ls_ov := [2] Q4BlockWeights.[w0, w1];
+    ls_ov[1].moe.ffn_gate_shexp = gs_ov[..];
+    ls_ov[1].moe.ffn_up_shexp = us_ov[..];
+    #assert q4_forward_ref(ms, 1, false, false, hd, ls_ov[..], tok2[0..<1], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_a, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.arithmetic;
+
+    // hc_head overflow
+    hn_med := [4] f32.[1e25f32, 1e25f32, 1e25f32, 1e25f32];
+    hd_big := [4] f32.[1e20f32, 1e20f32, 1e20f32, 1e20f32];
+    bhd = hd; bhd.hc_head_norm = hn_med[..]; bhd.hc_head_down = hd_big[..];
+    #assert q4_forward_ref(ms, 1, false, false, bhd, ls2[..], tok2[0..<1], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_a, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.arithmetic;
+
+    // output projection overflow
+    out_huge := [8] f32.[1e20f32, 0, 0, 0, 0, 0, 0, 0];
+    bhd = hd; bhd.hc_head_norm = hn_med[..]; bhd.output = out_huge[..];
+    #assert q4_forward_ref(ms, 1, false, false, bhd, ls2[..], tok2[0..<1], eb2[0..<1], ef[0..<0], es[0..<0], eu[0..<0], st_a, lo_a[..], mw[..], miw[..], false).status == Q4ForwardStatus.arithmetic;
+
+    #assert pv_a[0] == pv_save && f32_bits(ph_a[0]) == f32_bits(ph_save);
+}

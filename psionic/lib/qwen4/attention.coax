@@ -1,0 +1,530 @@
+// Qwen4 full attention: interleaved [q|gate] wq, per-head Q/K RMSNorm, IMRoPE [t,h,w], causal/sparse GQA, and sigmoid gate.
+#load "../ops.coax";
+#authority;
+
+Q4AttnStatus :: enum u8 { ok; shape; capacity; alias; number; mask; arithmetic; }
+
+Q4AttnShape :: struct {
+    n_embd: int;
+    n_heads: int;
+    n_kv_heads: int;
+    head_dim: int;
+    rotary_dim: int;
+    mrope_sections: [3] int;
+    rope_theta: f32;
+    eps: f32;
+}
+
+Q4AttnWeights :: struct {
+    wq: [] const f32;
+    wk: [] const f32;
+    wv: [] const f32;
+    wo: [] const f32;
+    attn_q_norm: [] const f32;
+    attn_k_norm: [] const f32;
+}
+
+Q4AttnResult :: struct { status: Q4AttnStatus; written: int; }
+
+q4_attn_valid :: (s: Q4AttnShape) -> bool #effects(all) {
+    if s.n_embd < 1 || s.n_embd > 8192 { return false; }
+    if s.n_heads < 1 || s.n_heads > 64 || s.n_kv_heads < 1 || s.n_kv_heads > 32 { return false; }
+    if s.head_dim < 1 || s.head_dim > 256 { return false; }
+    if s.rotary_dim < 0 || s.rotary_dim > s.head_dim || s.rotary_dim % 2 != 0 { return false; }
+    if s.n_heads % s.n_kv_heads != 0 { return false; }
+    if s.mrope_sections[0] < 0 || s.mrope_sections[1] < 0 || s.mrope_sections[2] < 0 { return false; }
+    if s.mrope_sections[0] + s.mrope_sections[1] + s.mrope_sections[2] != s.rotary_dim / 2 { return false; }
+    if !(psionic_tensor_finite_bits(f32_bits(s.rope_theta)) && s.rope_theta > 0) { return false; }
+    return psionic_tensor_finite_bits(f32_bits(s.eps)) && s.eps > 0;
+}
+
+q4_attn_span_valid :: (past_len: int, tokens: int) -> bool #effects(all) {
+    return past_len >= 0 && tokens >= 1 && tokens <= 16384 - past_len;
+}
+
+q4_attn_q_dim :: (s: Q4AttnShape) -> int #effects(all) { return s.n_heads * s.head_dim; }
+q4_attn_kv_dim :: (s: Q4AttnShape) -> int #effects(all) { return s.n_kv_heads * s.head_dim; }
+
+q4_attn_weights_valid :: (s: Q4AttnShape, w: Q4AttnWeights) -> bool #effects(all) {
+    q_dim := q4_attn_q_dim(s);
+    kv_dim := q4_attn_kv_dim(s);
+    return w.wq.count == 2 * q_dim * s.n_embd &&
+           w.wk.count == kv_dim * s.n_embd &&
+           w.wv.count == kv_dim * s.n_embd &&
+           w.wo.count == s.n_embd * q_dim &&
+           w.attn_q_norm.count == s.head_dim &&
+           w.attn_k_norm.count == s.head_dim;
+}
+
+q4_attn_work_count :: (s: Q4AttnShape, past_len: int, tokens: int) -> int #effects(all) {
+    q_dim := q4_attn_q_dim(s);
+    kv_dim := q4_attn_kv_dim(s);
+    total_kv := past_len + tokens;
+    return tokens * (2 * q_dim + 2 * kv_dim + s.n_embd) + 3 * q_dim + kv_dim + total_kv;
+}
+
+q4_attn_data_status :: (a: [] const f32) -> Q4AttnStatus #effects(all) {
+    for v: a { if !psionic_tensor_finite_bits(f32_bits(v)) { return Q4AttnStatus.number; } }
+    return Q4AttnStatus.ok;
+}
+
+q4_attn_put :: (value: f64, a: [] f32, i: int) -> bool #effects(all) {
+    if !psionic_ops_fits_f32(value) { return false; }
+    a[i] = f32(value);
+    return true;
+}
+
+q4_attn_sigmoid :: (x: f64) -> f64 #effects(all) {
+    e := exp(-abs(x));
+    return exp((x - abs(x)) / 2) / (1 + e);
+}
+
+q4_attn_matvec :: (w: [] const f32, rows: int, cols: int, x: [] const f32, dst: [] f32) -> bool #effects(all) {
+    for r: 0..<rows {
+        acc: PsionicAccumulator;
+        base := r * cols;
+        for c: 0..<cols { acc = psionic_ops_accumulate(acc, f64(w[base + c]) * f64(x[c])); }
+        if !q4_attn_put(psionic_ops_total(acc), dst, r) { return false; }
+    }
+    return true;
+}
+
+q4_attn_rms_norm_head :: (src: [] const f32, norm_w: [] const f32, dim: int, eps: f32, dst: [] f32) -> bool #effects(all) {
+    sq: PsionicAccumulator;
+    for d: 0..<dim {
+        v := f64(src[d]);
+        sq = psionic_ops_accumulate(sq, v * v);
+    }
+    div := sqrt(psionic_ops_total(sq) / f64(dim) + f64(eps));
+    for d: 0..<dim {
+        if !q4_attn_put(f64(src[d]) / div * f64(norm_w[d]), dst, d) { return false; }
+    }
+    return true;
+}
+
+// Applies Qwen4 interleaved M-RoPE (`GGML_ROPE_TYPE_IMROPE`):
+// frequency slot `ic in 0..<rotary_dim/2` picks `[t, h, w, t, h, w, ...]` within `mrope_sections`,
+// rotating split-half pairs `(vec[ic], vec[ic + rotary_dim/2])` and leaving `rotary_dim..<head_dim` unchanged.
+q4_imrope_rotate_in_place :: (vec: [] f32, rotary_dim: int, sections: [3] int, rope_theta: f32, pos3: [3] s32) -> bool #effects(all) {
+    half := rotary_dim / 2;
+    log_theta := log(f64(rope_theta));
+    for ic: 0..<half {
+        p: s32 = pos3[0];
+        if ic % 3 == 1 && ic / 3 < sections[1] { p = pos3[1]; }
+        else if ic % 3 == 2 && ic / 3 < sections[2] { p = pos3[2]; }
+        inv_freq := exp(-log_theta * f64(2 * ic) / f64(rotary_dim));
+        angle := f64(p) * inv_freq;
+        c := cos(angle);
+        sn := sin(angle);
+        x0 := f64(vec[ic]);
+        x1 := f64(vec[ic + half]);
+        if !q4_attn_put(x0 * c - x1 * sn, vec, ic) { return false; }
+        if !q4_attn_put(x0 * sn + x1 * c, vec, ic + half) { return false; }
+    }
+    return true;
+}
+
+q4_attn_forward :: (s: Q4AttnShape, past_len: int, tokens: int, has_sel: bool,
+        w: Q4AttnWeights, x: [] const f32, pos_3d: [] const s32, sel_mask: [] const u8,
+        k_cache: [] f32, v_cache: [] f32, out: [] f32, work: [] f32, overlap: bool) -> Q4AttnResult #export_c #effects(all) {
+    if !q4_attn_valid(s) || !q4_attn_span_valid(past_len, tokens) {
+        return Q4AttnResult.{status = Q4AttnStatus.shape};
+    }
+    q_dim := q4_attn_q_dim(s);
+    kv_dim := q4_attn_kv_dim(s);
+    total_kv := past_len + tokens;
+    past_kv_elems := past_len * kv_dim;
+    new_kv_elems := tokens * kv_dim;
+    total_kv_elems := past_kv_elems + new_kv_elems;
+    out_len := tokens * s.n_embd;
+    sel_need := ifx has_sel then tokens * total_kv else 0;
+
+    if !q4_attn_weights_valid(s, w) || x.count != out_len || pos_3d.count != tokens * 3 ||
+            sel_mask.count != sel_need || k_cache.count < total_kv_elems ||
+            v_cache.count < total_kv_elems || out.count < out_len ||
+            work.count < q4_attn_work_count(s, past_len, tokens) {
+        return Q4AttnResult.{status = Q4AttnStatus.capacity};
+    }
+    if overlap { return Q4AttnResult.{status = Q4AttnStatus.alias}; }
+    if q4_attn_data_status(x) != Q4AttnStatus.ok { return Q4AttnResult.{status = Q4AttnStatus.number}; }
+    if q4_attn_data_status(k_cache[0 ..< past_kv_elems]) != Q4AttnStatus.ok { return Q4AttnResult.{status = Q4AttnStatus.number}; }
+    if q4_attn_data_status(v_cache[0 ..< past_kv_elems]) != Q4AttnStatus.ok { return Q4AttnResult.{status = Q4AttnStatus.number}; }
+    if q4_attn_data_status(w.wq) != Q4AttnStatus.ok { return Q4AttnResult.{status = Q4AttnStatus.number}; }
+    if q4_attn_data_status(w.wk) != Q4AttnStatus.ok { return Q4AttnResult.{status = Q4AttnStatus.number}; }
+    if q4_attn_data_status(w.wv) != Q4AttnStatus.ok { return Q4AttnResult.{status = Q4AttnStatus.number}; }
+    if q4_attn_data_status(w.wo) != Q4AttnStatus.ok { return Q4AttnResult.{status = Q4AttnStatus.number}; }
+    if q4_attn_data_status(w.attn_q_norm) != Q4AttnStatus.ok { return Q4AttnResult.{status = Q4AttnStatus.number}; }
+    if q4_attn_data_status(w.attn_k_norm) != Q4AttnStatus.ok { return Q4AttnResult.{status = Q4AttnStatus.number}; }
+
+    if has_sel {
+        for t: 0..<tokens {
+            any := false;
+            for j: 0..<total_kv {
+                mv := sel_mask[t * total_kv + j];
+                if mv > 1 { return Q4AttnResult.{status = Q4AttnStatus.mask}; }
+                if mv == 1 { any = true; }
+            }
+            if !any { return Q4AttnResult.{status = Q4AttnStatus.mask}; }
+        }
+    }
+
+    o1 := tokens * q_dim;
+    o2 := o1 + tokens * q_dim;
+    o3 := o2 + tokens * kv_dim;
+    o4 := o3 + tokens * kv_dim;
+    o5 := o4 + out_len;
+    o6 := o5 + 2 * q_dim;
+    o7 := o6 + kv_dim;
+    o8 := o7 + q_dim;
+    o9 := o8 + total_kv;
+
+    q_rot_all := work[0 ..< o1];
+    gate_all := work[o1 ..< o2];
+    k_new := work[o2 ..< o3];
+    v_new := work[o3 ..< o4];
+    out_stage := work[o4 ..< o5];
+    q_full_tmp := work[o5 ..< o6];
+    k_raw_tmp := work[o6 ..< o7];
+    gated_tok := work[o7 ..< o8];
+    scores := work[o8 ..< o9];
+
+    for t: 0..<tokens {
+        xt := x[t * s.n_embd ..< (t + 1) * s.n_embd];
+        pos3 := [3] s32.[pos_3d[t * 3], pos_3d[t * 3 + 1], pos_3d[t * 3 + 2]];
+        if !q4_attn_matvec(w.wq, 2 * q_dim, s.n_embd, xt, q_full_tmp) {
+            return Q4AttnResult.{status = Q4AttnStatus.arithmetic};
+        }
+        if !q4_attn_matvec(w.wk, kv_dim, s.n_embd, xt, k_raw_tmp) {
+            return Q4AttnResult.{status = Q4AttnStatus.arithmetic};
+        }
+        if !q4_attn_matvec(w.wv, kv_dim, s.n_embd, xt, v_new[t * kv_dim ..< (t + 1) * kv_dim]) {
+            return Q4AttnResult.{status = Q4AttnStatus.arithmetic};
+        }
+        for hq: 0..<s.n_heads {
+            src_off := hq * 2 * s.head_dim;
+            dst_off := t * q_dim + hq * s.head_dim;
+            q_dst := q_rot_all[dst_off ..< dst_off + s.head_dim];
+            if !q4_attn_rms_norm_head(q_full_tmp[src_off ..< src_off + s.head_dim], w.attn_q_norm, s.head_dim, s.eps, q_dst) {
+                return Q4AttnResult.{status = Q4AttnStatus.arithmetic};
+            }
+            if !q4_imrope_rotate_in_place(q_dst, s.rotary_dim, s.mrope_sections, s.rope_theta, pos3) {
+                return Q4AttnResult.{status = Q4AttnStatus.arithmetic};
+            }
+            for d: 0..<s.head_dim {
+                gate_all[dst_off + d] = q_full_tmp[src_off + s.head_dim + d];
+            }
+        }
+        for hkv: 0..<s.n_kv_heads {
+            k_src_off := hkv * s.head_dim;
+            k_dst_off := t * kv_dim + k_src_off;
+            k_dst := k_new[k_dst_off ..< k_dst_off + s.head_dim];
+            if !q4_attn_rms_norm_head(k_raw_tmp[k_src_off ..< k_src_off + s.head_dim], w.attn_k_norm, s.head_dim, s.eps, k_dst) {
+                return Q4AttnResult.{status = Q4AttnStatus.arithmetic};
+            }
+            if !q4_imrope_rotate_in_place(k_dst, s.rotary_dim, s.mrope_sections, s.rope_theta, pos3) {
+                return Q4AttnResult.{status = Q4AttnStatus.arithmetic};
+            }
+        }
+    }
+
+    row_mask: [16384] u8;
+    group := s.n_heads / s.n_kv_heads;
+    scale := 1.0 / sqrt(f64(s.head_dim));
+
+    for t: 0..<tokens {
+        for j: 0..<total_kv {
+            row_mask[j] = ifx has_sel then sel_mask[t * total_kv + j] else (ifx j <= past_len + t then u8(1) else u8(0));
+        }
+        for hq: 0..<s.n_heads {
+            hkv := hq / group;
+            q_off := t * q_dim + hq * s.head_dim;
+            for j: 0..<total_kv {
+                if row_mask[j] == 1 {
+                    dot_acc: PsionicAccumulator;
+                    k_base := ifx j < past_len then j * kv_dim + hkv * s.head_dim else (j - past_len) * kv_dim + hkv * s.head_dim;
+                    for d: 0..<s.head_dim {
+                        kv_val := ifx j < past_len then k_cache[k_base + d] else k_new[k_base + d];
+                        dot_acc = psionic_ops_accumulate(dot_acc, f64(q_rot_all[q_off + d]) * f64(kv_val));
+                    }
+                    if !q4_attn_put(psionic_ops_total(dot_acc) * scale, scores, j) {
+                        return Q4AttnResult.{status = Q4AttnStatus.arithmetic};
+                    }
+                }
+            }
+            max_idx := psionic_ops_argmax(scores, row_mask[0..<total_kv], 0, total_kv);
+            max_s := f64(scores[max_idx]);
+            den_acc: PsionicAccumulator;
+            for j: 0..<total_kv {
+                if row_mask[j] == 1 {
+                    den_acc = psionic_ops_accumulate(den_acc, exp(f64(scores[j]) - max_s));
+                }
+            }
+            den := psionic_ops_total(den_acc);
+            for d: 0..<s.head_dim {
+                v_acc: PsionicAccumulator;
+                for j: 0..<total_kv {
+                    if row_mask[j] == 1 {
+                        prob := exp(f64(scores[j]) - max_s) / den;
+                        v_base := ifx j < past_len then j * kv_dim + hkv * s.head_dim else (j - past_len) * kv_dim + hkv * s.head_dim;
+                        vv := ifx j < past_len then v_cache[v_base + d] else v_new[v_base + d];
+                        v_acc = psionic_ops_accumulate(v_acc, prob * f64(vv));
+                    }
+                }
+                attn_d := f64(f32(psionic_ops_total(v_acc)));
+                g_val := f64(gate_all[q_off + d]);
+                gated_tok[hq * s.head_dim + d] = f32(attn_d * q4_attn_sigmoid(g_val));
+            }
+        }
+        if !q4_attn_matvec(w.wo, s.n_embd, q_dim, gated_tok, out_stage[t * s.n_embd ..< (t + 1) * s.n_embd]) {
+            return Q4AttnResult.{status = Q4AttnStatus.arithmetic};
+        }
+    }
+
+    for i: 0..<new_kv_elems {
+        k_cache[past_kv_elems + i] = k_new[i];
+        v_cache[past_kv_elems + i] = v_new[i];
+    }
+    for i: 0..<out_len { out[i] = out_stage[i]; }
+    return Q4AttnResult.{written = out_len};
+}
+
+#test "Qwen4-35B-A3B full-attention IMRoPE dimensions and shape endpoints are admitted safely" {
+    q4 := Q4AttnShape.{n_embd = 2048, n_heads = 16, n_kv_heads = 2, head_dim = 256, rotary_dim = 64,
+        mrope_sections = [3] int.[11, 11, 10], rope_theta = 10000000.0f32, eps = 0.000001f32};
+    #assert q4_attn_valid(q4) && q4_attn_q_dim(q4) == 4096 && q4_attn_kv_dim(q4) == 512 && q4_attn_work_count(q4, 5, 3) == 46600;
+    #assert q4_attn_valid(Q4AttnShape.{n_embd = 1, n_heads = 1, n_kv_heads = 1, head_dim = 1, rotary_dim = 0, mrope_sections = [3] int.[0, 0, 0], rope_theta = 1, eps = 1});
+    #assert q4_attn_valid(Q4AttnShape.{n_embd = 8192, n_heads = 64, n_kv_heads = 32, head_dim = 256, rotary_dim = 256, mrope_sections = [3] int.[43, 43, 42], rope_theta = 1, eps = 1});
+
+    bad := q4; bad.n_embd = 0; #assert !q4_attn_valid(bad);
+    bad = q4; bad.n_embd = 8193; #assert !q4_attn_valid(bad);
+    bad = q4; bad.n_heads = 0; #assert !q4_attn_valid(bad);
+    bad = q4; bad.n_heads = 65; bad.n_kv_heads = 1; #assert !q4_attn_valid(bad);
+    bad = q4; bad.n_kv_heads = 0; #assert !q4_attn_valid(bad);
+    bad = q4; bad.n_heads = 33; bad.n_kv_heads = 33; #assert !q4_attn_valid(bad);
+    bad = q4; bad.n_heads = 5; bad.n_kv_heads = 2; #assert !q4_attn_valid(bad);
+    bad = q4; bad.head_dim = 0; bad.rotary_dim = 0; bad.mrope_sections = [3] int.[0, 0, 0]; #assert !q4_attn_valid(bad);
+    bad = q4; bad.head_dim = 257; #assert !q4_attn_valid(bad);
+    bad = q4; bad.rotary_dim = -2; #assert !q4_attn_valid(bad);
+    bad = q4; bad.head_dim = 62; #assert !q4_attn_valid(bad);
+    bad = q4; bad.rotary_dim = 63; #assert !q4_attn_valid(bad);
+    bad = q4; bad.mrope_sections = [3] int.[-1, 12, 21]; #assert !q4_attn_valid(bad);
+    bad = q4; bad.mrope_sections = [3] int.[12, -1, 21]; #assert !q4_attn_valid(bad);
+    bad = q4; bad.mrope_sections = [3] int.[12, 21, -1]; #assert !q4_attn_valid(bad);
+    bad = q4; bad.mrope_sections = [3] int.[11, 11, 9]; #assert !q4_attn_valid(bad);
+    bad = q4; bad.rope_theta = 0; #assert !q4_attn_valid(bad);
+    bad = q4; bad.rope_theta = -1; #assert !q4_attn_valid(bad);
+    bad = q4; bad.eps = 0; #assert !q4_attn_valid(bad);
+    bad = q4; bad.eps = -1; #assert !q4_attn_valid(bad);
+
+    #assert q4_attn_span_valid(0, 1) && q4_attn_span_valid(0, 16384) && q4_attn_span_valid(16383, 1);
+    #assert !q4_attn_span_valid(-1, 1) && !q4_attn_span_valid(0, 0) && !q4_attn_span_valid(0, 16385) && !q4_attn_span_valid(16383, 2);
+
+    // Direct IMRoPE section-cutoff test: sections = [7, 2, 3], rotary_dim = 24 (ic = 0..11)
+    // Exercises both h-cutoff (ic = 7) and w-cutoff (ic = 5 active, ic = 11 falls back to t).
+    v24: [24] f32;
+    for i: 0..<12 { v24[i] = 1.0f32; v24[12 + i] = 0.0f32; }
+    p3 := [3] s32.[1, 2, 3];
+    #assert q4_imrope_rotate_in_place(v24[..], 24, [3] int.[7, 2, 3], 100.0f32, p3);
+    expect_p := [12] int.[1, 2, 3, 1, 2, 3, 1, 1, 3, 1, 1, 1];
+    for ic: 0..<12 {
+        ang := f64(expect_p[ic]) * exp(-log(100.0) * f64(2 * ic) / 24.0);
+        #assert abs(v24[ic] - f32(cos(ang))) < 0.000001f32 && abs(v24[12 + ic] - f32(sin(ang))) < 0.000001f32;
+    }
+    huge := f32_from_bits(0x7f7fffff);
+    vh_neg := [2] f32.[huge, huge];
+    vh_pos := [2] f32.[huge, huge];
+    #assert !q4_imrope_rotate_in_place(vh_neg[..], 2, [3] int.[1, 0, 0], 100.0f32, [3] s32.[-1, 0, 0]);
+    #assert !q4_imrope_rotate_in_place(vh_pos[..], 2, [3] int.[1, 0, 0], 100.0f32, [3] s32.[1, 0, 0]);
+}
+
+#test "IMRoPE interleaving, causal GQA, sparse QSA mask, and batch-vs-step KV cache match Python oracle" {
+    s := Q4AttnShape.{n_embd = 3, n_heads = 2, n_kv_heads = 1, head_dim = 8, rotary_dim = 6,
+        mrope_sections = [3] int.[1, 1, 1], rope_theta = 10000000.0f32, eps = 0.000001f32};
+    ax: [6] f32; awq: [96] f32; awk: [24] f32; awv: [24] f32; awo: [48] f32;
+    aqn: [8] f32; akn: [8] f32;
+    for i: 0..<6 { ax[i] = f32(((i + 7) * 17 + 5) % 19 - 9) * 0.25f32; }
+    for i: 0..<96 { awq[i] = f32(((i + 20) * 17 + 5) % 19 - 9) * 0.125f32; }
+    for i: 0..<24 {
+        awk[i] = f32(((i + 120) * 17 + 5) % 19 - 9) * 0.125f32;
+        awv[i] = f32(((i + 150) * 17 + 5) % 19 - 9) * 0.125f32;
+    }
+    for i: 0..<48 { awo[i] = f32(((i + 180) * 17 + 5) % 19 - 9) * 0.125f32; }
+    for i: 0..<8 {
+        aqn[i] = 1.0f32 + f32(((i + 230) * 17 + 5) % 19 - 9) * 0.125f32;
+        akn[i] = 1.0f32 + f32(((i + 240) * 17 + 5) % 19 - 9) * 0.125f32;
+    }
+    w := Q4AttnWeights.{wq = awq[..], wk = awk[..], wv = awv[..], wo = awo[..], attn_q_norm = aqn[..], attn_k_norm = akn[..]};
+
+    kc_c: [25] f32; vc_c: [25] f32; kc_s: [24] f32; vc_s: [24] f32;
+    for i: 0..<8 {
+        kc_c[i] = f32(((i + 250) * 17 + 5) % 19 - 9) * 0.125f32;
+        vc_c[i] = f32(((i + 260) * 17 + 5) % 19 - 9) * 0.125f32;
+        kc_s[i] = kc_c[i];
+        vc_s[i] = vc_c[i];
+    }
+    kc_c[24] = -9; vc_c[24] = -9;
+    pos := [6] s32.[1, 2, 3, 2, 4, 5];
+    empty_sel: [1] u8;
+    out_c := [7] f32.[-7, -7, -7, -7, -7, -7, -7];
+    work: [200] f32;
+    rc := q4_attn_forward(s, 1, 2, false, w, ax[..], pos[..], empty_sel[0..<0], kc_c[..], vc_c[..], out_c[..], work[..], false);
+    #assert rc.status == Q4AttnStatus.ok && rc.written == 6 && out_c[6] == -7 && kc_c[24] == -9 && vc_c[24] == -9;
+    want_c := [6] f32.[-1.61115944f32, 1.41409135f32, 0.56635928f32, -1.02488697f32, 1.16959870f32, -0.00878801f32];
+    for i: 0..<6 { #assert abs(out_c[i] - want_c[i]) < 0.000001f32; }
+
+    // Sparse selection mask `sel`
+    sel := [6] u8.[1, 0, 0, 1, 0, 1];
+    out_s: [6] f32;
+    rs := q4_attn_forward(s, 1, 2, true, w, ax[..], pos[..], sel[..], kc_s[..], vc_s[..], out_s[..], work[..], false);
+    #assert rs.status == Q4AttnStatus.ok && rs.written == 6;
+    want_s := [6] f32.[-1.98937452f32, 1.50136387f32, 0.90020990f32, -1.50900602f32, 1.20618665f32, 0.41688916f32];
+    for i: 0..<6 { #assert abs(out_s[i] - want_s[i]) < 0.000001f32; }
+
+    // Also test asymmetrical sections [2, 1, 0] (so fallback `else -> pos_t` when ic % 3 == 2 && ic >= 3*s2 is exercised)
+    // AND verify T = 4 prefill vs 4 x (T = 1) decode exact bit parity!
+    s2 := Q4AttnShape.{n_embd = 3, n_heads = 2, n_kv_heads = 1, head_dim = 8, rotary_dim = 6,
+        mrope_sections = [3] int.[2, 1, 0], rope_theta = 10000.0f32, eps = 0.000001f32};
+    ax4: [12] f32; pos4: [12] s32;
+    for i: 0..<12 {
+        ax4[i] = f32((i * 7 + 2) % 11 - 5) * 0.25f32;
+        pos4[i] = s32(i + 1);
+    }
+    kb: [32] f32; vb: [32] f32; ob: [12] f32; wb: [320] f32;
+    #assert q4_attn_forward(s2, 0, 4, false, w, ax4[..], pos4[..], empty_sel[0..<0], kb[..], vb[..], ob[..], wb[..], false).status == Q4AttnStatus.ok;
+
+    ks: [32] f32; vs: [32] f32; os: [12] f32;
+    for t: 0..<4 {
+        #assert q4_attn_forward(s2, t, 1, false, w, ax4[t * 3 ..< (t + 1) * 3], pos4[t * 3 ..< (t + 1) * 3], empty_sel[0..<0], ks[0 ..< (t + 1) * 8], vs[0 ..< (t + 1) * 8], os[t * 3 ..< (t + 1) * 3], wb[..], false).status == Q4AttnStatus.ok;
+    }
+    for i: 0..<12 { #assert f32_bits(ob[i]) == f32_bits(os[i]); }
+    for i: 0..<32 { #assert f32_bits(kb[i]) == f32_bits(ks[i]) && f32_bits(vb[i]) == f32_bits(vs[i]); }
+
+    // Multi-KV-head GQA test (n_heads = 4, n_kv_heads = 2 -> group = 2, hkv in {0, 1}) across past_len = 2 + tokens = 2
+    sg := Q4AttnShape.{n_embd = 2, n_heads = 4, n_kv_heads = 2, head_dim = 2, rotary_dim = 2,
+        mrope_sections = [3] int.[1, 0, 0], rope_theta = 1000.0f32, eps = 0.000001f32};
+    wqg: [32] f32; wkg: [8] f32; wvg: [8] f32; wog: [16] f32; qng := [2] f32.[1.0f32, 1.25f32]; kng := [2] f32.[0.75f32, 1.0f32];
+    for i: 0..<32 { wqg[i] = f32((i * 5 + 1) % 9 - 4) * 0.25f32; }
+    for i: 0..<8 { wkg[i] = f32((i * 7 + 2) % 9 - 4) * 0.25f32; wvg[i] = f32((i * 3 + 4) % 9 - 4) * 0.25f32; }
+    for i: 0..<16 { wog[i] = f32((i * 11 + 1) % 9 - 4) * 0.25f32; }
+    wg := Q4AttnWeights.{wq = wqg[..], wk = wkg[..], wv = wvg[..], wo = wog[..], attn_q_norm = qng[..], attn_k_norm = kng[..]};
+    xg4 := [8] f32.[1.0f32, -0.5f32, 0.25f32, 0.75f32, -0.5f32, 1.25f32, 0.5f32, -0.25f32];
+    pg4 := [12] s32.[0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3];
+    kcg1: [16] f32; vcg1: [16] f32; og1: [8] f32; wkg_buf: [160] f32;
+    #assert q4_attn_forward(sg, 0, 4, false, wg, xg4[..], pg4[..], empty_sel[0..<0], kcg1[..], vcg1[..], og1[..], wkg_buf[..], false).status == Q4AttnStatus.ok;
+    kcg2: [16] f32; vcg2: [16] f32; og2: [8] f32;
+    // Prefill 2 tokens (past_len = 0, tokens = 2), then decode 2 tokens (past_len = 2, tokens = 2)!
+    #assert q4_attn_forward(sg, 0, 2, false, wg, xg4[0..<4], pg4[0..<6], empty_sel[0..<0], kcg2[0..<8], vcg2[0..<8], og2[0..<4], wkg_buf[..], false).status == Q4AttnStatus.ok;
+    #assert q4_attn_forward(sg, 2, 2, false, wg, xg4[4..<8], pg4[6..<12], empty_sel[0..<0], kcg2[0..<16], vcg2[0..<16], og2[4..<8], wkg_buf[..], false).status == Q4AttnStatus.ok;
+    for i: 0..<8 { #assert f32_bits(og1[i]) == f32_bits(og2[i]); }
+    for i: 0..<16 { #assert f32_bits(kcg1[i]) == f32_bits(kcg2[i]) && f32_bits(vcg1[i]) == f32_bits(vcg2[i]); }
+
+    // Exact multi-KV-head mapping oracle: hq = 0,1 read hkv = 0 (V = 0), while hq = 2,3 read hkv = 1 (V = [4, 0]).
+    // With gate = 0 (sigmoid = 0.5) and wo selecting hq = 2 d = 0, exact output must be 4 * 0.5 = 2.0.
+    sg_map := Q4AttnShape.{n_embd = 1, n_heads = 4, n_kv_heads = 2, head_dim = 2, rotary_dim = 0,
+        mrope_sections = [3] int.[0, 0, 0], rope_theta = 1000.0f32, eps = 1.0f32};
+    wq_m: [16] f32; wk_m: [4] f32; wv_m := [4] f32.[0, 0, 4, 0]; wo_m := [8] f32.[0, 0, 0, 0, 1, 0, 0, 0];
+    xm := [1] f32.[1.0f32]; pm := [3] s32.[0, 0, 0]; kcm: [4] f32; vcm: [4] f32; om: [1] f32;
+    wm := Q4AttnWeights.{wq = wq_m[..], wk = wk_m[..], wv = wv_m[..], wo = wo_m[..], attn_q_norm = qng[..], attn_k_norm = kng[..]};
+    #assert q4_attn_forward(sg_map, 0, 1, false, wm, xm[..], pm[..], empty_sel[0..<0], kcm[..], vcm[..], om[..], wkg_buf[..], false).status == Q4AttnStatus.ok;
+    #assert om[0] == 2.0f32;
+}
+
+#forall "masked KV cells never influence attention output regardless of their cached values" m: 1..<4 {
+    s := Q4AttnShape.{n_embd = 1, n_heads = 1, n_kv_heads = 1, head_dim = 2, rotary_dim = 0,
+        mrope_sections = [3] int.[0, 0, 0], rope_theta = 10000.0f32, eps = 1};
+    wq := [4] f32.[1, 0, 0, 0]; wk := [2] f32.[1, 0]; wv := [2] f32.[2, 4]; wo := [2] f32.[1, 1]; ones := [2] f32.[1, 1];
+    w := Q4AttnWeights.{wq = wq[..], wk = wk[..], wv = wv[..], wo = wo[..], attn_q_norm = ones[..], attn_k_norm = ones[..]};
+    x := [1] f32.[1]; pos := [3] s32.[0, 0, 0];
+    sel := [2] u8.[u8(m & 1), u8((m >> 1) & 1)];
+    kc1 := [4] f32.[1, 0, 0, 0]; vc1 := [4] f32.[10, 20, 0, 0]; o1: [1] f32; wk1: [32] f32;
+    #assert q4_attn_forward(s, 1, 1, true, w, x[..], pos[..], sel[..], kc1[..], vc1[..], o1[..], wk1[..], false).status == Q4AttnStatus.ok;
+    kc2 := [4] f32.[1, 0, 0, 0]; vc2 := [4] f32.[10, 20, 0, 0]; o2: [1] f32;
+    if sel[0] == 0 { kc2[0] = 99; vc2[0] = -999; }
+    #assert q4_attn_forward(s, 1, 1, true, w, x[..], pos[..], sel[..], kc2[..], vc2[..], o2[..], wk1[..], false).status == Q4AttnStatus.ok;
+    #assert f32_bits(o1[0]) == f32_bits(o2[0]);
+}
+
+#test "every attention weight, span, mask, alias, and overflow check refuses without mutating KV cache or output" {
+    s := Q4AttnShape.{n_embd = 1, n_heads = 1, n_kv_heads = 1, head_dim = 2, rotary_dim = 2,
+        mrope_sections = [3] int.[1, 0, 0], rope_theta = 100.0f32, eps = 0.25f32};
+    f1 := [2] f32.[1, 0]; f2 := [3] f32.[1, 0, 0]; f4 := [5] f32.[1, 0, 0, 0, 0];
+    w := Q4AttnWeights.{wq = f4[0..<4], wk = f2[0..<2], wv = f2[0..<2], wo = f2[0..<2], attn_q_norm = f2[0..<2], attn_k_norm = f2[0..<2]};
+    #assert q4_attn_weights_valid(s, w);
+
+    bw := w; bw.wq = f4[0..<3]; #assert !q4_attn_weights_valid(s, bw);
+    bw = w; bw.wq = f4[0..<5]; #assert !q4_attn_weights_valid(s, bw);
+    bw = w; bw.wk = f2[0..<1]; #assert !q4_attn_weights_valid(s, bw);
+    bw = w; bw.wk = f2[0..<3]; #assert !q4_attn_weights_valid(s, bw);
+    bw = w; bw.wv = f2[0..<1]; #assert !q4_attn_weights_valid(s, bw);
+    bw = w; bw.wv = f2[0..<3]; #assert !q4_attn_weights_valid(s, bw);
+    bw = w; bw.wo = f2[0..<1]; #assert !q4_attn_weights_valid(s, bw);
+    bw = w; bw.wo = f2[0..<3]; #assert !q4_attn_weights_valid(s, bw);
+    bw = w; bw.attn_q_norm = f2[0..<1]; #assert !q4_attn_weights_valid(s, bw);
+    bw = w; bw.attn_q_norm = f2[0..<3]; #assert !q4_attn_weights_valid(s, bw);
+    bw = w; bw.attn_k_norm = f2[0..<1]; #assert !q4_attn_weights_valid(s, bw);
+    bw = w; bw.attn_k_norm = f2[0..<3]; #assert !q4_attn_weights_valid(s, bw);
+
+    pos := [4] s32.[1, 1, 1, 0];
+    empty_sel: [1] u8;
+    kc := [4] f32.[5, 6, -8, -8]; vc := [4] f32.[7, 8, -8, -8];
+    out := [2] f32.[-7, -7];
+    need_w := q4_attn_work_count(s, 1, 1);
+    work: [24] f32;
+    #assert need_w == 19;
+    #assert q4_attn_forward(s, 1, 1, false, w, f1[0..<1], pos[0..<3], empty_sel[0..<0], kc[0..<4], vc[0..<4], out[0..<1], work[0..<need_w], false).status == Q4AttnStatus.ok;
+    kc[2] = -8; kc[3] = -8; vc[2] = -8; vc[3] = -8; out[0] = -7;
+
+    #assert q4_attn_forward(Q4AttnShape.{}, 1, 1, false, w, f1[0..<1], pos[0..<3], empty_sel[0..<0], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.shape;
+    #assert q4_attn_forward(s, -1, 1, false, w, f1[0..<1], pos[0..<3], empty_sel[0..<0], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.shape;
+    #assert q4_attn_forward(s, 1, 1, false, bw, f1[0..<1], pos[0..<3], empty_sel[0..<0], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.capacity;
+    #assert q4_attn_forward(s, 1, 1, false, w, f1[0..<0], pos[0..<3], empty_sel[0..<0], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.capacity;
+    #assert q4_attn_forward(s, 1, 1, false, w, f1[0..<2], pos[0..<3], empty_sel[0..<0], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.capacity;
+    #assert q4_attn_forward(s, 1, 1, false, w, f1[0..<1], pos[0..<2], empty_sel[0..<0], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.capacity;
+    #assert q4_attn_forward(s, 1, 1, false, w, f1[0..<1], pos[0..<4], empty_sel[0..<0], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.capacity;
+    #assert q4_attn_forward(s, 1, 1, false, w, f1[0..<1], pos[0..<3], empty_sel[0..<1], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.capacity;
+    #assert q4_attn_forward(s, 1, 1, true, w, f1[0..<1], pos[0..<3], empty_sel[0..<1], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.capacity;
+    sel3 := [3] u8.[1, 1, 1];
+    #assert q4_attn_forward(s, 1, 1, true, w, f1[0..<1], pos[0..<3], sel3[..], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.capacity;
+    #assert q4_attn_forward(s, 1, 1, false, w, f1[0..<1], pos[0..<3], empty_sel[0..<0], kc[0..<3], vc[..], out[..], work[..], false).status == Q4AttnStatus.capacity;
+    #assert q4_attn_forward(s, 1, 1, false, w, f1[0..<1], pos[0..<3], empty_sel[0..<0], kc[..], vc[0..<3], out[..], work[..], false).status == Q4AttnStatus.capacity;
+    #assert q4_attn_forward(s, 1, 1, false, w, f1[0..<1], pos[0..<3], empty_sel[0..<0], kc[..], vc[..], out[0..<0], work[..], false).status == Q4AttnStatus.capacity;
+    #assert q4_attn_forward(s, 1, 1, false, w, f1[0..<1], pos[0..<3], empty_sel[0..<0], kc[..], vc[..], out[..], work[0..<need_w - 1], false).status == Q4AttnStatus.capacity;
+    #assert q4_attn_forward(s, 1, 1, false, w, f1[0..<1], pos[0..<3], empty_sel[0..<0], kc[..], vc[..], out[..], work[..], true).status == Q4AttnStatus.alias;
+
+    sel_zero := [2] u8.[0, 0]; sel_two := [2] u8.[1, 2];
+    #assert q4_attn_forward(s, 1, 1, true, w, f1[0..<1], pos[0..<3], sel_zero[..], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.mask;
+    #assert q4_attn_forward(s, 1, 1, true, w, f1[0..<1], pos[0..<3], sel_two[..], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.mask;
+
+    // Overflow checks on wq, wk, wv, q_norm, q_rope, k_norm, k_rope, score dot, and wo
+    huge := f32_from_bits(0x7f7fffff);
+    x_big := [1] f32.[huge]; w4_2 := [4] f32.[2, 0, 0, 0]; w2_2 := [2] f32.[2, 0]; w2_big := [2] f32.[huge, 1];
+    bw = w; bw.wq = w4_2[..];
+    #assert q4_attn_forward(s, 1, 1, false, bw, x_big[..], pos[0..<3], empty_sel[0..<0], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.arithmetic;
+    bw = w; bw.wk = w2_2[..];
+    #assert q4_attn_forward(s, 1, 1, false, bw, x_big[..], pos[0..<3], empty_sel[0..<0], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.arithmetic;
+    bw = w; bw.wv = w2_2[..];
+    #assert q4_attn_forward(s, 1, 1, false, bw, x_big[..], pos[0..<3], empty_sel[0..<0], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.arithmetic;
+    bw = w; bw.attn_q_norm = w2_big[..];
+    #assert q4_attn_forward(s, 1, 1, false, bw, f1[0..<1], pos[0..<3], empty_sel[0..<0], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.arithmetic;
+    bw = w; bw.attn_k_norm = w2_big[..];
+    #assert q4_attn_forward(s, 1, 1, false, bw, f1[0..<1], pos[0..<3], empty_sel[0..<0], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.arithmetic;
+
+    // IMRoPE x0*c - x1*s and x0*s + x1*c overflow, score overflow, and wo overflow
+    wq_pair := [4] f32.[1, 1, 0, 0]; wk_pair := [2] f32.[1, 1]; norm_huge := [2] f32.[huge, huge];
+    bw = w; bw.wq = wq_pair[..]; bw.attn_q_norm = norm_huge[..];
+    pos_neg := [3] s32.[-1, -1, -1];
+    #assert q4_attn_forward(s, 1, 1, false, bw, f1[0..<1], pos_neg[..], empty_sel[0..<0], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.arithmetic;
+    #assert q4_attn_forward(s, 1, 1, false, bw, f1[0..<1], pos[0..<3], empty_sel[0..<0], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.arithmetic;
+    bw = w; bw.wk = wk_pair[..]; bw.attn_k_norm = norm_huge[..];
+    #assert q4_attn_forward(s, 1, 1, false, bw, f1[0..<1], pos[0..<3], empty_sel[0..<0], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.arithmetic;
+
+    norm_med := [2] f32.[1e25f32, 1e25f32];
+    bw = w; bw.attn_q_norm = norm_med[..]; bw.attn_k_norm = norm_med[..];
+    #assert q4_attn_forward(s, 1, 1, false, bw, f1[0..<1], pos[0..<3], empty_sel[0..<0], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.arithmetic;
+
+    wv_med := [2] f32.[1e25f32, 1e25f32]; wo_big := [2] f32.[1e20f32, 1e20f32];
+    bw = w; bw.wv = wv_med[..]; bw.wo = wo_big[..];
+    #assert q4_attn_forward(s, 1, 1, false, bw, f1[0..<1], pos[0..<3], empty_sel[0..<0], kc[..], vc[..], out[..], work[..], false).status == Q4AttnStatus.arithmetic;
+
+    #assert kc[2] == -8 && kc[3] == -8 && vc[2] == -8 && vc[3] == -8 && out[0] == -7 && out[1] == -7;
+}

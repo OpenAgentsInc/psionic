@@ -1,0 +1,619 @@
+// Qwen4 Per-Layer Embedding (PLE): n-gram hash, table gather, signed-sqrt gate, and dilated causal conv1d.
+#load "hc.coax";
+#authority;
+
+Q4PleStatus :: enum u8 { ok; shape; capacity; alias; token; index; number; arithmetic; }
+
+Q4PleHashConfig :: struct {
+    ngram_size: int;
+    heads_per_ngram: int;
+    eos_token_id: int;
+    image_token_id: int;
+    vocab_size: int;
+}
+Q4PleHashResult :: struct { status: Q4PleStatus; written: int; }
+
+Q4PleShape :: struct {
+    n_embd: int;
+    hc: int;
+    ple_dim: int;
+    conv_kernel: int;
+    ngram_size: int;
+    eps: f32;
+}
+Q4PleWeights :: struct {
+    ple_key: [] const f32;
+    ple_value: [] const f32;
+    ple_norm_key: [] const f32;
+    ple_norm_query: [] const f32;
+    ple_norm_conv: [] const f32;
+    ple_conv1d: [] const f32;
+}
+Q4PleResult :: struct { status: Q4PleStatus; written: int; }
+
+q4_ple_hash_valid :: (c: Q4PleHashConfig) -> bool #effects(all) {
+    if c.ngram_size < 2 || c.ngram_size > 8 { return false; }
+    if c.heads_per_ngram < 1 || c.heads_per_ngram > 16 { return false; }
+    if c.vocab_size < 1 || c.vocab_size > 1048576 { return false; }
+    if c.eos_token_id < 0 || c.eos_token_id >= c.vocab_size { return false; }
+    return c.image_token_id >= 0 && c.image_token_id < c.vocab_size;
+}
+
+q4_ple_n_heads :: (c: Q4PleHashConfig) -> int #effects(all) {
+    return (c.ngram_size - 1) * c.heads_per_ngram;
+}
+
+q4_ple_heads_valid :: (n_heads: int, head_offsets: [] const u32, head_vocab_sizes: [] const u32) -> bool #effects(all) {
+    if head_offsets.count != n_heads || head_vocab_sizes.count != n_heads { return false; }
+    for h: 0..<n_heads {
+        if head_vocab_sizes[h] == 0 || u64(head_offsets[h]) + u64(head_vocab_sizes[h]) > 2147483647 {
+            return false;
+        }
+    }
+    return true;
+}
+
+q4_ple_hash :: (cfg: Q4PleHashConfig, multipliers: [] const u64, head_offsets: [] const u32,
+        head_vocab_sizes: [] const u32, prev: [] s32, tokens: [] const s32, is_embd: [] const u8,
+        rows_out: [] s32, work_rows: [] s32, overlap: bool) -> Q4PleHashResult #export_c #effects(all) {
+    if !q4_ple_hash_valid(cfg) || !q4_hc_tokens_valid(tokens.count) {
+        return Q4PleHashResult.{status = Q4PleStatus.shape};
+    }
+    n_heads := q4_ple_n_heads(cfg);
+    n_prev := cfg.ngram_size - 1;
+    total_rows := tokens.count * n_heads;
+    if multipliers.count != cfg.ngram_size || !q4_ple_heads_valid(n_heads, head_offsets, head_vocab_sizes) ||
+            prev.count != n_prev || is_embd.count != tokens.count ||
+            rows_out.count < total_rows || work_rows.count < total_rows {
+        return Q4PleHashResult.{status = Q4PleStatus.capacity};
+    }
+    if overlap { return Q4PleHashResult.{status = Q4PleStatus.alias}; }
+
+    rolling: [8] s32;
+    for k: 0..<n_prev {
+        p := prev[k];
+        if p < -1 || int(p) >= cfg.vocab_size { return Q4PleHashResult.{status = Q4PleStatus.token}; }
+        rolling[k] = p;
+    }
+
+    img_tok := ifx cfg.image_token_id != 0 then s32(cfg.image_token_id) else s32(cfg.eos_token_id);
+    eos_tok := s32(cfg.eos_token_id);
+
+    for i: 0..<tokens.count {
+        eb := is_embd[i];
+        if eb > 1 { return Q4PleHashResult.{status = Q4PleStatus.token}; }
+        eff: s32 = img_tok;
+        if eb == 0 {
+            tk := tokens[i];
+            if tk < 0 || int(tk) >= cfg.vocab_size { return Q4PleHashResult.{status = Q4PleStatus.token}; }
+            eff = tk;
+        }
+        ctx: [8] s32;
+        ctx[0] = eff;
+        cut := false;
+        for s: 1..<cfg.ngram_size {
+            if !cut {
+                t_back := rolling[n_prev - s];
+                if t_back < 0 || t_back == eos_tok { cut = true; }
+                else { ctx[s] = t_back; }
+            }
+            if cut { ctx[s] = eos_tok; }
+        }
+        for n: 2..<(cfg.ngram_size + 1) {
+            mixed := mul_wrap(u64(u32(ctx[0])), multipliers[0]);
+            for j: 1..<n {
+                mixed = mixed ^ mul_wrap(u64(u32(ctx[j])), multipliers[j]);
+            }
+            base := (n - 2) * cfg.heads_per_ngram;
+            for g: 0..<cfg.heads_per_ngram {
+                h_i := base + g;
+                row := u64(head_offsets[h_i]) + (mixed % u64(head_vocab_sizes[h_i]));
+                work_rows[i * n_heads + h_i] = s32(row);
+            }
+        }
+        for k: 0..<(n_prev - 1) { rolling[k] = rolling[k + 1]; }
+        rolling[n_prev - 1] = eff;
+    }
+
+    for k: 0..<n_prev { prev[k] = rolling[k]; }
+    for i: 0..<total_rows { rows_out[i] = work_rows[i]; }
+    return Q4PleHashResult.{written = total_rows};
+}
+
+q4_ple_data_status :: (a: [] const f32) -> Q4PleStatus #effects(all) {
+    for v: a { if !psionic_tensor_finite_bits(f32_bits(v)) { return Q4PleStatus.number; } }
+    return Q4PleStatus.ok;
+}
+
+q4_ple_gather_valid :: (table_rows: int, head_dim: int, count: int, scale: f32) -> bool #effects(all) {
+    if table_rows < 1 || table_rows > 1048576 || head_dim < 1 || head_dim > 1024 || count < 1 || count > 262144 {
+        return false;
+    }
+    return psionic_tensor_finite_bits(f32_bits(scale)) && scale != 0;
+}
+
+q4_ple_gather :: (table_rows: int, head_dim: int, count: int, scale: f32,
+        table: [] const f32, rows: [] const s32, out: [] f32, work: [] f32, overlap: bool) -> Q4PleResult #export_c #effects(all) {
+    if !q4_ple_gather_valid(table_rows, head_dim, count, scale) {
+        return Q4PleResult.{status = Q4PleStatus.shape};
+    }
+    total := count * head_dim;
+    if table.count != table_rows * head_dim || rows.count != count || out.count < total || work.count < total {
+        return Q4PleResult.{status = Q4PleStatus.capacity};
+    }
+    if overlap { return Q4PleResult.{status = Q4PleStatus.alias}; }
+    for i: 0..<count {
+        r := int(rows[i]);
+        if r < 0 || r >= table_rows { return Q4PleResult.{status = Q4PleStatus.index}; }
+        base := r * head_dim;
+        if q4_ple_data_status(table[base ..< base + head_dim]) != Q4PleStatus.ok {
+            return Q4PleResult.{status = Q4PleStatus.number};
+        }
+        for d: 0..<head_dim {
+            v := table[base + d];
+            if !q4_hc_put(f64(v) * f64(scale), work, i * head_dim + d) {
+                return Q4PleResult.{status = Q4PleStatus.arithmetic};
+            }
+        }
+    }
+    for i: 0..<total { out[i] = work[i]; }
+    return Q4PleResult.{written = total};
+}
+
+q4_ple_valid :: (s: Q4PleShape) -> bool #effects(all) {
+    if !q4_hc_stream_valid(s.hc, s.n_embd) { return false; }
+    if s.ple_dim < 1 || s.ple_dim > 8192 { return false; }
+    if s.conv_kernel < 2 || s.conv_kernel > 8 || s.ngram_size < 2 || s.ngram_size > 8 { return false; }
+    return psionic_tensor_finite_bits(f32_bits(s.eps)) && s.eps > 0;
+}
+
+q4_ple_hist_steps :: (s: Q4PleShape) -> int #effects(all) {
+    return (s.conv_kernel - 1) * s.ngram_size;
+}
+
+q4_ple_hist_count :: (s: Q4PleShape) -> int #effects(all) {
+    return s.hc * s.n_embd * q4_ple_hist_steps(s);
+}
+
+q4_ple_weights_valid :: (s: Q4PleShape, w: Q4PleWeights) -> bool #effects(all) {
+    hc_dim := s.hc * s.n_embd;
+    return w.ple_key.count == hc_dim * s.ple_dim &&
+           w.ple_value.count == s.n_embd * s.ple_dim &&
+           w.ple_norm_key.count == hc_dim &&
+           w.ple_norm_query.count == hc_dim &&
+           w.ple_norm_conv.count == hc_dim &&
+           w.ple_conv1d.count == hc_dim * s.conv_kernel;
+}
+
+q4_ple_work_count :: (s: Q4PleShape, tokens: int) -> int #effects(all) {
+    hc_dim := s.hc * s.n_embd;
+    // Per-token scratch: key_raw(hc_dim), key(hc_dim), val(n_embd), query(hc_dim)
+    // Batch scratch: gated(T*hc_dim), norm(T*hc_dim), next_hist(hist_count), out_stage(T*hc_dim)
+    return 3 * hc_dim + s.n_embd + 3 * tokens * hc_dim + q4_ple_hist_count(s);
+}
+
+q4_ple_forward :: (s: Q4PleShape, tokens: int, w: Q4PleWeights, emb: [] const f32, hidden_hc: [] const f32,
+        conv_hist: [] f32, out_hc: [] f32, work: [] f32, overlap: bool) -> Q4PleResult #export_c #effects(all) {
+    if !q4_ple_valid(s) || !q4_hc_tokens_valid(tokens) { return Q4PleResult.{status = Q4PleStatus.shape}; }
+    hc_dim := s.hc * s.n_embd;
+    total := tokens * hc_dim;
+    hist_steps := q4_ple_hist_steps(s);
+    hist_len := hc_dim * hist_steps;
+    if !q4_ple_weights_valid(s, w) || emb.count != tokens * s.ple_dim || hidden_hc.count != total ||
+            conv_hist.count != hist_len || out_hc.count < total || work.count < q4_ple_work_count(s, tokens) {
+        return Q4PleResult.{status = Q4PleStatus.capacity};
+    }
+    if overlap { return Q4PleResult.{status = Q4PleStatus.alias}; }
+    if q4_ple_data_status(emb) != Q4PleStatus.ok { return Q4PleResult.{status = Q4PleStatus.number}; }
+    if q4_ple_data_status(hidden_hc) != Q4PleStatus.ok { return Q4PleResult.{status = Q4PleStatus.number}; }
+    if q4_ple_data_status(conv_hist) != Q4PleStatus.ok { return Q4PleResult.{status = Q4PleStatus.number}; }
+    if q4_ple_data_status(w.ple_key) != Q4PleStatus.ok { return Q4PleResult.{status = Q4PleStatus.number}; }
+    if q4_ple_data_status(w.ple_value) != Q4PleStatus.ok { return Q4PleResult.{status = Q4PleStatus.number}; }
+    if q4_ple_data_status(w.ple_norm_key) != Q4PleStatus.ok { return Q4PleResult.{status = Q4PleStatus.number}; }
+    if q4_ple_data_status(w.ple_norm_query) != Q4PleStatus.ok { return Q4PleResult.{status = Q4PleStatus.number}; }
+    if q4_ple_data_status(w.ple_norm_conv) != Q4PleStatus.ok { return Q4PleResult.{status = Q4PleStatus.number}; }
+    if q4_ple_data_status(w.ple_conv1d) != Q4PleStatus.ok { return Q4PleResult.{status = Q4PleStatus.number}; }
+
+    k_end := hc_dim;
+    kn_end := k_end + hc_dim;
+    val_off := kn_end + hc_dim;
+    key_raw := work[0 ..< k_end];
+    key_norm := work[k_end ..< kn_end];
+    query_norm := work[kn_end ..< val_off];
+    val := work[val_off ..< val_off + s.n_embd];
+    g_off := val_off + s.n_embd;
+    gated_all := work[g_off ..< g_off + total];
+    n_off := g_off + total;
+    norm_all := work[n_off ..< n_off + total];
+    h_off := n_off + total;
+    next_hist := work[h_off ..< h_off + hist_len];
+    o_off := h_off + hist_len;
+    out_stage := work[o_off ..< o_off + total];
+
+    inv_sqrt_d := 1.0 / sqrt(f64(s.n_embd));
+
+    for t: 0..<tokens {
+        e_off := t * s.ple_dim;
+        t_off := t * hc_dim;
+        for c: 0..<hc_dim {
+            acc: PsionicAccumulator;
+            for j: 0..<s.ple_dim { acc = psionic_ops_accumulate(acc, f64(w.ple_key[c * s.ple_dim + j]) * f64(emb[e_off + j])); }
+            if !q4_hc_put(psionic_ops_total(acc), key_raw, c) { return Q4PleResult.{status = Q4PleStatus.arithmetic}; }
+        }
+        if !q4_hc_norm_streams(s.hc, s.n_embd, s.eps, key_raw, w.ple_norm_key, key_norm) {
+            return Q4PleResult.{status = Q4PleStatus.arithmetic};
+        }
+        for d: 0..<s.n_embd {
+            acc: PsionicAccumulator;
+            for j: 0..<s.ple_dim { acc = psionic_ops_accumulate(acc, f64(w.ple_value[d * s.ple_dim + j]) * f64(emb[e_off + j])); }
+            if !q4_hc_put(psionic_ops_total(acc), val, d) { return Q4PleResult.{status = Q4PleStatus.arithmetic}; }
+        }
+        if !q4_hc_norm_streams(s.hc, s.n_embd, s.eps, hidden_hc[t_off ..< t_off + hc_dim], w.ple_norm_query, query_norm) {
+            return Q4PleResult.{status = Q4PleStatus.arithmetic};
+        }
+        for st: 0..<s.hc {
+            s_base := st * s.n_embd;
+            dot_acc: PsionicAccumulator;
+            for d: 0..<s.n_embd {
+                dot_acc = psionic_ops_accumulate(dot_acc, f64(key_norm[s_base + d]) * f64(query_norm[s_base + d]));
+            }
+            sc_raw := psionic_ops_total(dot_acc) * inv_sqrt_d;
+            if !psionic_ops_fits_f32(sc_raw) { return Q4PleResult.{status = Q4PleStatus.arithmetic}; }
+            sc := f32(sc_raw);
+            abs_sc := abs(f64(sc));
+            clamped := ifx abs_sc < 0.000001 then 0.000001 else abs_sc; // mutant: equivalent — abs_sc == 0.000001 returns 0.000001 on both branches
+            mag := sqrt(clamped);
+            signed_mag := ifx sc > 0 then mag else ifx sc < 0 then -mag else 0.0;
+            gate_s := f32(q4_hc_sigmoid(signed_mag));
+            for d: 0..<s.n_embd {
+                gated_all[t_off + s_base + d] = f32(f64(val[d]) * f64(gate_s));
+            }
+        }
+        if !q4_hc_norm_streams(s.hc, s.n_embd, s.eps, gated_all[t_off ..< t_off + hc_dim], w.ple_norm_conv, norm_all[t_off ..< t_off + hc_dim]) {
+            return Q4PleResult.{status = Q4PleStatus.arithmetic};
+        }
+    }
+
+    for t: 0..<tokens {
+        for ch: 0..<hc_dim {
+            acc: PsionicAccumulator;
+            for k: 0..<s.conv_kernel {
+                pos := t + k * s.ngram_size;
+                sample := ifx pos < hist_steps then conv_hist[ch * hist_steps + pos] else norm_all[(pos - hist_steps) * hc_dim + ch];
+                acc = psionic_ops_accumulate(acc, f64(w.ple_conv1d[ch * s.conv_kernel + k]) * f64(sample));
+            }
+            conv_raw := psionic_ops_total(acc);
+            if !psionic_ops_fits_f32(conv_raw) { return Q4PleResult.{status = Q4PleStatus.arithmetic}; }
+            cr := f64(f32(conv_raw));
+            conv_silu := f32(cr * q4_hc_sigmoid(cr));
+            idx := t * hc_dim + ch;
+            total_val := f64(hidden_hc[idx]) + f64(gated_all[idx]) + f64(conv_silu);
+            if !q4_hc_put(total_val, out_stage, idx) { return Q4PleResult.{status = Q4PleStatus.arithmetic}; }
+        }
+    }
+
+    for ch: 0..<hc_dim {
+        for u: 0..<hist_steps {
+            pos := tokens + u;
+            next_hist[ch * hist_steps + u] = ifx pos < hist_steps then conv_hist[ch * hist_steps + pos] else norm_all[(pos - hist_steps) * hc_dim + ch];
+        }
+    }
+
+    for i: 0..<hist_len { conv_hist[i] = next_hist[i]; }
+    for i: 0..<total { out_hc[i] = out_stage[i]; }
+    return Q4PleResult.{written = total};
+}
+
+#test "Qwen4-35B-A3B exact PLE n-gram hash matches oracle across EOS resets, image tokens, and 64-bit wraparound" {
+    cfg := Q4PleHashConfig.{ngram_size = 3, heads_per_ngram = 8, eos_token_id = 248044, image_token_id = 248056, vocab_size = 248320};
+    #assert q4_ple_hash_valid(cfg) && q4_ple_n_heads(cfg) == 16;
+    mult := [3] u64.[23703573157769, 20109073645365, 8052911324071];
+    off := [16] u32.[0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771,
+        80000960, 90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747];
+    vsz := [16] u32.[10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189,
+        10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339];
+
+    toks := [6] s32.[101, 202, 248044, 303, 404, 505];
+    embd := [6] u8.[0, 0, 0, 0, 1, 0];
+    prev := [2] s32.[-1, -1];
+    rows: [97] s32; rows[96] = -77;
+    work: [96] s32;
+    rb := q4_ple_hash(cfg, mult[..], off[..], vsz[..], prev[..], toks[..], embd[..], rows[..], work[..], false);
+    #assert rb.status == Q4PleStatus.ok && rb.written == 96 && rows[96] == -77;
+    #assert prev[0] == 248056 && prev[1] == 505;
+    #assert rows[0] == 355766 && rows[7] == 74665228 && rows[8] == 89872276 && rows[15] == 150598712;
+    #assert rows[16] == 8778713 && rows[23] == 70607207 && rows[24] == 82873553 && rows[31] == 150557691;
+    // Token 2 is EOS: its own predecessors [202, 101] are NOT cut!
+    #assert rows[32] == 2120254 && rows[39] == 74486693 && rows[40] == 80208468 && rows[47] == 154296335;
+    // Token 3 follows EOS: both s=1 and s=2 are cut to EOS!
+    #assert rows[48] == 5879920 && rows[55] == 72249570 && rows[56] == 82873106 && rows[63] == 154309167;
+    // Token 4 is an image embedding (is_embd=1 -> stands in 248056, ignoring tok[4]=404)
+    #assert rows[64] == 900119 && rows[71] == 76665159 && rows[72] == 82069411 && rows[79] == 152023065;
+    // Token 5 sees predecessor 248056 at s=1 and cuts at s=2 (EOS at token 2)!
+    #assert rows[80] == 5567612 && rows[87] == 71403345 && rows[88] == 84432610 && rows[95] == 156440361;
+
+    // Step-by-step 6 x (T=1) equals single-shot T=6 bit-for-bit.
+    prev_s := [2] s32.[-1, -1];
+    one: [16] s32; one_w: [16] s32;
+    for t: 0..<6 {
+        rs := q4_ple_hash(cfg, mult[..], off[..], vsz[..], prev_s[..], toks[t ..< t + 1], embd[t ..< t + 1], one[..], one_w[..], false);
+        #assert rs.status == Q4PleStatus.ok && rs.written == 16;
+        for h: 0..<16 { #assert one[h] == rows[t * 16 + h]; }
+    }
+    #assert prev_s[0] == prev[0] && prev_s[1] == prev[1];
+
+    // Verify full 64-bit unsigned wraparound (multipliers near 2^64-1) and image_token_id == 0 fallback to EOS.
+    cfg_fb := Q4PleHashConfig.{ngram_size = 2, heads_per_ngram = 1, eos_token_id = 3, image_token_id = 0, vocab_size = 8};
+    big_m := [2] u64.[18446744073709551615, 12345678901234567891];
+    o1 := [1] u32.[10]; v1 := [1] u32.[97];
+    pv1 := [1] s32.[2]; tk1 := [1] s32.[99]; em1 := [1] u8.[1]; ro1: [1] s32; wk1: [1] s32;
+    // is_embd=1 -> stands in eos_token_id=3 (even though tk1[0]=99 is out of range for text!).
+    rf := q4_ple_hash(cfg_fb, big_m[..], o1[..], v1[..], pv1[..], tk1[..], em1[..], ro1[..], wk1[..], false);
+    want_mix := mul_wrap(u64(3), big_m[0]) ^ mul_wrap(u64(2), big_m[1]);
+    #assert rf.status == Q4PleStatus.ok && ro1[0] == s32(10 + (want_mix % 97)) && pv1[0] == 3;
+
+    // Verify token 0 (valid non-EOS predecessor and current token) and max ngram_size = 8 rolling shift.
+    cfg8 := Q4PleHashConfig.{ngram_size = 8, heads_per_ngram = 1, eos_token_id = 7, image_token_id = 0, vocab_size = 8};
+    m8 := [8] u64.[3, 5, 7, 11, 13, 17, 19, 23];
+    o7 := [7] u32.[0, 10, 20, 30, 40, 50, 60];
+    v7 := [7] u32.[10, 10, 10, 10, 10, 10, 10];
+    pv7 := [7] s32.[1, 2, 3, 4, 5, 6, 0];
+    tk2 := [2] s32.[0, 1];
+    em2 := [2] u8.[0, 0];
+    ro14: [14] s32; wk14: [14] s32;
+    r8 := q4_ple_hash(cfg8, m8[..], o7[..], v7[..], pv7[..], tk2[..], em2[..], ro14[..], wk14[..], false);
+    #assert r8.status == Q4PleStatus.ok && r8.written == 14;
+    // Token 0 had ctx = [0, 0, 6, 5, 4, 3, 2, 1] -> bigram (0, 0) mix == 0 -> row 0;
+    // Token 1 had ctx = [1, 0, 0, 6, 5, 4, 3, 2] -> bigram (1, 0) mix == 3 -> row 3!
+    #assert ro14[0] == 0 && ro14[7] == 3;
+    #assert pv7[0] == 3 && pv7[5] == 0 && pv7[6] == 1;
+}
+
+#test "PLE forward and chunked 9-step dilated conv history match independent Python oracle" {
+    q4 := Q4PleShape.{n_embd = 2048, hc = 4, ple_dim = 2048, conv_kernel = 4, ngram_size = 3, eps = 0.000001f32};
+    #assert q4_ple_valid(q4) && q4_ple_hist_steps(q4) == 9 && q4_ple_hist_count(q4) == 73728;
+
+    s := Q4PleShape.{n_embd = 2, hc = 2, ple_dim = 2, conv_kernel = 4, ngram_size = 3, eps = 0.000001f32};
+    emb: [4] f32; hid: [8] f32; pk: [8] f32; pv: [4] f32;
+    pnk: [4] f32; pnq: [4] f32; pnc: [4] f32; pcv: [16] f32;
+    hist_b: [36] f32;
+    for i: 0..<4 {
+        emb[i] = f32(((i + 3) * 17 + 5) % 19 - 9) * 0.25f32;
+        pv[i] = f32(((i + 27) * 17 + 5) % 19 - 9) * 0.25f32;
+        pnk[i] = 1.0f32 + f32(((i + 33) * 17 + 5) % 19 - 9) * 0.125f32;
+        pnq[i] = 1.0f32 + f32(((i + 39) * 17 + 5) % 19 - 9) * 0.125f32;
+        pnc[i] = 1.0f32 + f32(((i + 45) * 17 + 5) % 19 - 9) * 0.125f32;
+    }
+    for i: 0..<8 {
+        hid[i] = f32(((i + 9) * 17 + 5) % 19 - 9) * 0.25f32;
+        pk[i] = f32(((i + 17) * 17 + 5) % 19 - 9) * 0.25f32;
+    }
+    for i: 0..<16 { pcv[i] = f32(((i + 51) * 17 + 5) % 19 - 9) * 0.25f32; }
+    for i: 0..<36 { hist_b[i] = f32(((i + 71) * 17 + 5) % 19 - 9) * 0.125f32; }
+    hist_s := hist_b;
+
+    w := Q4PleWeights.{ple_key = pk[..], ple_value = pv[..], ple_norm_key = pnk[..], ple_norm_query = pnq[..], ple_norm_conv = pnc[..], ple_conv1d = pcv[..]};
+    out_b := [9] f32.[-7, -7, -7, -7, -7, -7, -7, -7, -7];
+    work_b: [80] f32;
+    rb := q4_ple_forward(s, 2, w, emb[..], hid[..], hist_b[..], out_b[..], work_b[..], false);
+    #assert rb.status == Q4PleStatus.ok && rb.written == 8 && out_b[8] == -7;
+
+    want := [8] f32.[-1.48087728f32, -2.40991783f32, -2.30532408f32, -2.30812216f32, 1.40885687f32, 2.80540538f32, 0.31442744f32, -0.37684602f32];
+    for i: 0..<8 { #assert abs(out_b[i] - want[i]) < 0.000001f32; }
+
+    // 2 x (T=1) equals T=2 batch bit-for-bit on both output and 9-step conv history!
+    out_s: [8] f32; work_s: [68] f32;
+    for t: 0..<2 {
+        rs := q4_ple_forward(s, 1, w, emb[t * 2 ..< (t + 1) * 2], hid[t * 4 ..< (t + 1) * 4], hist_s[..], out_s[t * 4 ..< (t + 1) * 4], work_s[..], false);
+        #assert rs.status == Q4PleStatus.ok && rs.written == 4;
+    }
+    for i: 0..<8 { #assert f32_bits(out_s[i]) == f32_bits(out_b[i]); }
+    for i: 0..<36 { #assert f32_bits(hist_s[i]) == f32_bits(hist_b[i]); }
+
+    // Also test T > hist_steps (T = 11 > 9) batch vs 11 x (T=1) so pos - hist_steps branch in next_hist is exercised!
+    emb11: [22] f32; hid11: [44] f32;
+    for i: 0..<22 { emb11[i] = f32((i * 7 + 3) % 13 - 6) * 0.125f32; }
+    for i: 0..<44 { hid11[i] = f32((i * 5 + 1) % 11 - 5) * 0.125f32; }
+    hb11: [36] f32; hs11: [36] f32; ob11: [44] f32; os11: [44] f32; wb11: [182] f32;
+    #assert q4_ple_forward(s, 11, w, emb11[..], hid11[..], hb11[..], ob11[..], wb11[..], false).status == Q4PleStatus.ok;
+    for t: 0..<11 {
+        #assert q4_ple_forward(s, 1, w, emb11[t * 2 ..< (t + 1) * 2], hid11[t * 4 ..< (t + 1) * 4], hs11[..], os11[t * 4 ..< (t + 1) * 4], work_s[..], false).status == Q4PleStatus.ok;
+    }
+    for i: 0..<44 { #assert f32_bits(ob11[i]) == f32_bits(os11[i]); }
+    for i: 0..<36 { #assert f32_bits(hb11[i]) == f32_bits(hs11[i]); }
+}
+
+#forall "signed-sqrt gate is 0.5 at zero dot product and strictly monotonic across signs" sign_dir: -1..<2 {
+    // Construct 1-token, hc=2, n_embd=1 so dot/sqrt(1) == key * query.
+    s := Q4PleShape.{n_embd = 1, hc = 2, ple_dim = 1, conv_kernel = 2, ngram_size = 2, eps = 0.000001f32};
+    emb := [1] f32.[1];
+    hid := [2] f32.[1, 1];
+    pk := [2] f32.[f32(sign_dir), 0];
+    pv := [1] f32.[2];
+    ones := [2] f32.[2, 2];
+    zeros_conv := [4] f32.[0, 0, 0, 0];
+    hist: [4] f32;
+    out: [2] f32; work: [17] f32;
+    w := Q4PleWeights.{ple_key = pk[..], ple_value = pv[..], ple_norm_key = ones[..], ple_norm_query = ones[..], ple_norm_conv = ones[..], ple_conv1d = zeros_conv[..]};
+    r := q4_ple_forward(s, 1, w, emb[..], hid[..], hist[..], out[..], work[..], false);
+    #assert r.status == Q4PleStatus.ok;
+    // Stream 1 always has pk[1]=0 -> sc=0 -> sgn=0 -> gate=0.5 -> hid(1) + val(2)*0.5 + conv(0) == 2.0!
+    #assert out[1] == 2.0f32;
+    if sign_dir == 0 { #assert out[0] == 2.0f32; }
+    else if sign_dir > 0 { #assert out[0] > 2.0f32; }
+    else { #assert out[0] < 2.0f32; }
+}
+
+#test "ple_gather and all PLE hash and forward refusal paths preserve public outputs and state" {
+    // Gather valid + exact endpoint + count*head_dim != count+head_dim + refusal checks
+    #assert q4_ple_gather_valid(1, 1, 1, 1) && q4_ple_gather_valid(1048576, 1024, 262144, -1);
+    #assert !q4_ple_gather_valid(0, 1, 1, 1) && !q4_ple_gather_valid(1048577, 1, 1, 1);
+    #assert !q4_ple_gather_valid(1, 0, 1, 1) && !q4_ple_gather_valid(1, 1025, 1, 1);
+    #assert !q4_ple_gather_valid(1, 1, 0, 1) && !q4_ple_gather_valid(1, 1, 262145, 1);
+    #assert !q4_ple_gather_valid(1, 1, 1, 0);
+    tbl3 := [6] f32.[1, 2, 3, 4, 5, 6]; r2 := [2] s32.[1, 0]; go6: [6] f32; gw6: [6] f32;
+    #assert q4_ple_gather(2, 3, 2, 1, tbl3[..], r2[..], go6[..], gw6[..], false).status == Q4PleStatus.ok && go6[0] == 4 && go6[5] == 3;
+
+    tbl := [6] f32.[1, -2, 3, 4, -5, 6];
+    ridx := [3] s32.[2, 0, 1];
+    gout := [5] f32.[-7, -7, -7, -7, -7];
+    gwork: [4] f32;
+    rg := q4_ple_gather(3, 2, 2, 0.5f32, tbl[..], ridx[0..<2], gout[..], gwork[..], false);
+    #assert rg.status == Q4PleStatus.ok && rg.written == 4 && gout[4] == -7;
+    #assert gout[0] == -2.5f32 && gout[1] == 3.0f32 && gout[2] == 0.5f32 && gout[3] == -1.0f32;
+
+    for i: 0..<5 { gout[i] = -7; }
+    huge := f32_from_bits(0x7f7fffff);
+    #assert q4_ple_gather(0, 2, 2, 1, tbl[0..<0], ridx[0..<2], gout[..], gwork[..], false).status == Q4PleStatus.shape;
+    #assert q4_ple_gather(1048577, 1, 1, 1, tbl[0..<1], ridx[0..<1], gout[..], gwork[..], false).status == Q4PleStatus.shape;
+    #assert q4_ple_gather(3, 0, 2, 1, tbl[0..<0], ridx[0..<2], gout[..], gwork[..], false).status == Q4PleStatus.shape;
+    #assert q4_ple_gather(1, 1025, 1, 1, tbl[0..<1], ridx[0..<1], gout[..], gwork[..], false).status == Q4PleStatus.shape;
+    #assert q4_ple_gather(3, 2, 0, 1, tbl[..], ridx[0..<0], gout[..], gwork[..], false).status == Q4PleStatus.shape;
+    #assert q4_ple_gather(3, 2, 262145, 1, tbl[..], ridx[0..<2], gout[..], gwork[..], false).status == Q4PleStatus.shape;
+    #assert q4_ple_gather(3, 2, 2, 0, tbl[..], ridx[0..<2], gout[..], gwork[..], false).status == Q4PleStatus.shape;
+    #assert q4_ple_gather(3, 2, 2, 1, tbl[..], ridx[0..<2], gout[0..<4], gwork[..], false).status == Q4PleStatus.ok;
+    gout[0] = -7; gout[1] = -7; gout[2] = -7; gout[3] = -7;
+    #assert q4_ple_gather(3, 2, 2, 1, tbl[0..<5], ridx[0..<2], gout[..], gwork[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_gather(2, 2, 2, 1, tbl[0..<5], ridx[0..<2], gout[..], gwork[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_gather(3, 2, 2, 1, tbl[..], ridx[0..<1], gout[..], gwork[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_gather(3, 2, 2, 1, tbl[..], ridx[0..<3], gout[..], gwork[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_gather(3, 2, 2, 1, tbl[..], ridx[0..<2], gout[0..<3], gwork[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_gather(3, 2, 2, 1, tbl[..], ridx[0..<2], gout[..], gwork[0..<3], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_gather(3, 2, 2, 1, tbl[..], ridx[0..<2], gout[..], gwork[..], true).status == Q4PleStatus.alias;
+    bad_idx := [2] s32.[0, -1];
+    #assert q4_ple_gather(3, 2, 2, 1, tbl[..], bad_idx[..], gout[..], gwork[..], false).status == Q4PleStatus.index;
+    bad_idx[1] = 3;
+    #assert q4_ple_gather(3, 2, 2, 1, tbl[..], bad_idx[..], gout[..], gwork[..], false).status == Q4PleStatus.index;
+    // Unselected row with huge value is ignored; selected row with overflow refuses!
+    tbl_big := [6] f32.[1, 2, huge, 4, 5, 6];
+    sel_ok := [2] s32.[0, 2];
+    #assert q4_ple_gather(3, 2, 2, 2, tbl_big[..], sel_ok[..], gout[..], gwork[..], false).status == Q4PleStatus.ok;
+    gout[0] = -7; gout[1] = -7; gout[2] = -7; gout[3] = -7;
+    sel_bad := [2] s32.[0, 1];
+    #assert q4_ple_gather(3, 2, 2, 2, tbl_big[..], sel_bad[..], gout[..], gwork[..], false).status == Q4PleStatus.arithmetic;
+    for v: gout { #assert v == -7; }
+
+    // Hash config & input validation boundaries
+    #assert q4_ple_hash_valid(Q4PleHashConfig.{ngram_size = 2, heads_per_ngram = 1, eos_token_id = 0, image_token_id = 0, vocab_size = 1});
+    #assert q4_ple_hash_valid(Q4PleHashConfig.{ngram_size = 8, heads_per_ngram = 16, eos_token_id = 1048575, image_token_id = 1048575, vocab_size = 1048576});
+    #assert !q4_ple_hash_valid(Q4PleHashConfig.{ngram_size = 1, heads_per_ngram = 1, eos_token_id = 0, image_token_id = 0, vocab_size = 1});
+    #assert !q4_ple_hash_valid(Q4PleHashConfig.{ngram_size = 9, heads_per_ngram = 1, eos_token_id = 0, image_token_id = 0, vocab_size = 1});
+    #assert !q4_ple_hash_valid(Q4PleHashConfig.{ngram_size = 2, heads_per_ngram = 0, eos_token_id = 0, image_token_id = 0, vocab_size = 1});
+    #assert !q4_ple_hash_valid(Q4PleHashConfig.{ngram_size = 2, heads_per_ngram = 17, eos_token_id = 0, image_token_id = 0, vocab_size = 1});
+    #assert !q4_ple_hash_valid(Q4PleHashConfig.{ngram_size = 2, heads_per_ngram = 1, eos_token_id = 0, image_token_id = 0, vocab_size = 0});
+    #assert !q4_ple_hash_valid(Q4PleHashConfig.{ngram_size = 2, heads_per_ngram = 1, eos_token_id = 0, image_token_id = 0, vocab_size = 1048577});
+    #assert !q4_ple_hash_valid(Q4PleHashConfig.{ngram_size = 2, heads_per_ngram = 1, eos_token_id = -1, image_token_id = 0, vocab_size = 2});
+    #assert !q4_ple_hash_valid(Q4PleHashConfig.{ngram_size = 2, heads_per_ngram = 1, eos_token_id = 2, image_token_id = 0, vocab_size = 2});
+    #assert !q4_ple_hash_valid(Q4PleHashConfig.{ngram_size = 2, heads_per_ngram = 1, eos_token_id = 0, image_token_id = -1, vocab_size = 2});
+    #assert !q4_ple_hash_valid(Q4PleHashConfig.{ngram_size = 2, heads_per_ngram = 1, eos_token_id = 0, image_token_id = 2, vocab_size = 2});
+
+    u1a := [1] u32.[2147483646]; u1b := [1] u32.[1]; u1c := [1] u32.[2147483647]; u1z := [1] u32.[0]; u2z := [2] u32.[0, 0]; u2o := [2] u32.[1, 1];
+    #assert q4_ple_heads_valid(1, u1a[..], u1b[..]);
+    #assert !q4_ple_heads_valid(1, u1c[..], u1b[..]);
+    #assert !q4_ple_heads_valid(1, u1z[..], u1z[..]);
+    #assert !q4_ple_heads_valid(1, u2z[..], u1b[..]);
+    #assert !q4_ple_heads_valid(1, u1z[..], u2o[..]);
+
+    hc := Q4PleHashConfig.{ngram_size = 3, heads_per_ngram = 1, eos_token_id = 3, image_token_id = 2, vocab_size = 4};
+    hm := [4] u64.[3, 5, 7, 11]; ho := [2] u32.[0, 10]; hv := [2] u32.[10, 10];
+    hp := [3] s32.[-1, 1, 0]; ht := [1] s32.[2]; he := [2] u8.[0, 0]; hro := [2] s32.[-9, -9]; hwk: [2] s32;
+    #assert q4_ple_hash(Q4PleHashConfig.{}, hm[0..<3], ho[..], hv[..], hp[0..<2], ht[..], he[0..<1], hro[..], hwk[..], false).status == Q4PleStatus.shape;
+    #assert q4_ple_hash(hc, hm[0..<3], ho[..], hv[..], hp[0..<2], ht[0..<0], he[0..<0], hro[..], hwk[..], false).status == Q4PleStatus.shape;
+    #assert q4_ple_hash(hc, hm[0..<2], ho[..], hv[..], hp[0..<2], ht[..], he[0..<1], hro[..], hwk[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_hash(hc, hm[0..<4], ho[..], hv[..], hp[0..<2], ht[..], he[0..<1], hro[..], hwk[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_hash(hc, hm[0..<3], ho[0..<1], hv[..], hp[0..<2], ht[..], he[0..<1], hro[..], hwk[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_hash(hc, hm[0..<3], ho[..], hv[..], hp[0..<1], ht[..], he[0..<1], hro[..], hwk[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_hash(hc, hm[0..<3], ho[..], hv[..], hp[0..<3], ht[..], he[0..<1], hro[..], hwk[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_hash(hc, hm[0..<3], ho[..], hv[..], hp[0..<2], ht[..], he[0..<0], hro[..], hwk[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_hash(hc, hm[0..<3], ho[..], hv[..], hp[0..<2], ht[..], he[0..<2], hro[..], hwk[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_hash(hc, hm[0..<3], ho[..], hv[..], hp[0..<2], ht[..], he[0..<1], hro[0..<1], hwk[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_hash(hc, hm[0..<3], ho[..], hv[..], hp[0..<2], ht[..], he[0..<1], hro[..], hwk[0..<1], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_hash(hc, hm[0..<3], ho[..], hv[..], hp[0..<2], ht[..], he[0..<1], hro[..], hwk[..], true).status == Q4PleStatus.alias;
+    hp_bad := [2] s32.[-2, 0];
+    #assert q4_ple_hash(hc, hm[0..<3], ho[..], hv[..], hp_bad[..], ht[..], he[0..<1], hro[..], hwk[..], false).status == Q4PleStatus.token;
+    hp_bad[0] = 4;
+    #assert q4_ple_hash(hc, hm[0..<3], ho[..], hv[..], hp_bad[..], ht[..], he[0..<1], hro[..], hwk[..], false).status == Q4PleStatus.token;
+    he_bad := [1] u8.[2];
+    #assert q4_ple_hash(hc, hm[0..<3], ho[..], hv[..], hp[0..<2], ht[..], he_bad[..], hro[..], hwk[..], false).status == Q4PleStatus.token;
+    ht_bad := [1] s32.[-1];
+    #assert q4_ple_hash(hc, hm[0..<3], ho[..], hv[..], hp[0..<2], ht_bad[..], he[0..<1], hro[..], hwk[..], false).status == Q4PleStatus.token;
+    ht_bad[0] = 4;
+    #assert q4_ple_hash(hc, hm[0..<3], ho[..], hv[..], hp[0..<2], ht_bad[..], he[0..<1], hro[..], hwk[..], false).status == Q4PleStatus.token;
+    #assert hro[0] == -9 && hro[1] == -9 && hp[0] == -1 && hp[1] == 1;
+
+    // PLE shape & forward refusal boundaries
+    #assert q4_ple_valid(Q4PleShape.{n_embd = 1, hc = 2, ple_dim = 1, conv_kernel = 2, ngram_size = 2, eps = 1});
+    #assert q4_ple_valid(Q4PleShape.{n_embd = 8192, hc = 8, ple_dim = 8192, conv_kernel = 8, ngram_size = 8, eps = 1});
+    #assert !q4_ple_valid(Q4PleShape.{n_embd = 0, hc = 2, ple_dim = 1, conv_kernel = 2, ngram_size = 2, eps = 1});
+    #assert !q4_ple_valid(Q4PleShape.{n_embd = 1, hc = 2, ple_dim = 0, conv_kernel = 2, ngram_size = 2, eps = 1});
+    #assert !q4_ple_valid(Q4PleShape.{n_embd = 1, hc = 2, ple_dim = 8193, conv_kernel = 2, ngram_size = 2, eps = 1});
+    #assert !q4_ple_valid(Q4PleShape.{n_embd = 1, hc = 2, ple_dim = 1, conv_kernel = 1, ngram_size = 2, eps = 1});
+    #assert !q4_ple_valid(Q4PleShape.{n_embd = 1, hc = 2, ple_dim = 1, conv_kernel = 9, ngram_size = 2, eps = 1});
+    #assert !q4_ple_valid(Q4PleShape.{n_embd = 1, hc = 2, ple_dim = 1, conv_kernel = 2, ngram_size = 1, eps = 1});
+    #assert !q4_ple_valid(Q4PleShape.{n_embd = 1, hc = 2, ple_dim = 1, conv_kernel = 2, ngram_size = 9, eps = 1});
+    #assert !q4_ple_valid(Q4PleShape.{n_embd = 1, hc = 2, ple_dim = 1, conv_kernel = 2, ngram_size = 2, eps = 0});
+    #assert !q4_ple_valid(Q4PleShape.{n_embd = 1, hc = 2, ple_dim = 1, conv_kernel = 2, ngram_size = 2, eps = -1});
+
+    ps := Q4PleShape.{n_embd = 1, hc = 2, ple_dim = 1, conv_kernel = 2, ngram_size = 2, eps = 0.25f32};
+    f1 := [2] f32.[1, 0]; f2 := [3] f32.[1, 1, 0]; f4 := [5] f32.[1, 1, 1, 1, 0];
+    pw := Q4PleWeights.{ple_key = f2[0..<2], ple_value = f1[0..<1], ple_norm_key = f2[0..<2], ple_norm_query = f2[0..<2], ple_norm_conv = f2[0..<2], ple_conv1d = f4[0..<4]};
+    #assert q4_ple_weights_valid(ps, pw);
+    bw := pw; bw.ple_key = f2[0..<1]; #assert !q4_ple_weights_valid(ps, bw);
+    bw = pw; bw.ple_key = f2[0..<3]; #assert !q4_ple_weights_valid(ps, bw);
+    bw = pw; bw.ple_value = f1[0..<0]; #assert !q4_ple_weights_valid(ps, bw);
+    bw = pw; bw.ple_value = f1[0..<2]; #assert !q4_ple_weights_valid(ps, bw);
+    bw = pw; bw.ple_norm_key = f2[0..<1]; #assert !q4_ple_weights_valid(ps, bw);
+    bw = pw; bw.ple_norm_key = f2[0..<3]; #assert !q4_ple_weights_valid(ps, bw);
+    bw = pw; bw.ple_norm_query = f2[0..<1]; #assert !q4_ple_weights_valid(ps, bw);
+    bw = pw; bw.ple_norm_query = f2[0..<3]; #assert !q4_ple_weights_valid(ps, bw);
+    bw = pw; bw.ple_norm_conv = f2[0..<1]; #assert !q4_ple_weights_valid(ps, bw);
+    bw = pw; bw.ple_norm_conv = f2[0..<3]; #assert !q4_ple_weights_valid(ps, bw);
+    bw = pw; bw.ple_conv1d = f4[0..<3]; #assert !q4_ple_weights_valid(ps, bw);
+    bw = pw; bw.ple_conv1d = f4[0..<5]; #assert !q4_ple_weights_valid(ps, bw);
+
+    ph := [5] f32.[2, 2, 2, 2, 0]; po := [3] f32.[-7, -7, -7]; pwk: [17] f32;
+    #assert q4_ple_forward(Q4PleShape.{}, 1, pw, f1[0..<1], f2[0..<2], ph[0..<4], po[..], pwk[..], false).status == Q4PleStatus.shape;
+    #assert q4_ple_forward(ps, 0, pw, f1[0..<0], f2[0..<0], ph[0..<4], po[..], pwk[..], false).status == Q4PleStatus.shape;
+    #assert q4_ple_forward(ps, 1, bw, f1[0..<1], f2[0..<2], ph[0..<4], po[..], pwk[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_forward(ps, 1, pw, f1[0..<0], f2[0..<2], ph[0..<4], po[..], pwk[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_forward(ps, 1, pw, f1[0..<2], f2[0..<2], ph[0..<4], po[..], pwk[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_forward(ps, 1, pw, f1[0..<1], f2[0..<1], ph[0..<4], po[..], pwk[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_forward(ps, 1, pw, f1[0..<1], f2[0..<3], ph[0..<4], po[..], pwk[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_forward(ps, 1, pw, f1[0..<1], f2[0..<2], ph[0..<3], po[..], pwk[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_forward(ps, 1, pw, f1[0..<1], f2[0..<2], ph[0..<5], po[..], pwk[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_forward(ps, 1, pw, f1[0..<1], f2[0..<2], ph[0..<4], po[0..<1], pwk[..], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_forward(ps, 1, pw, f1[0..<1], f2[0..<2], ph[0..<4], po[..], pwk[0..<16], false).status == Q4PleStatus.capacity;
+    #assert q4_ple_forward(ps, 1, pw, f1[0..<1], f2[0..<2], ph[0..<4], po[..], pwk[..], true).status == Q4PleStatus.alias;
+
+    // Arithmetic overflow at every stage (ple_key, ple_norm_key, ple_value, ple_norm_query, dot_kq, ple_norm_conv, conv1d, final sum)
+    emb_big := [1] f32.[huge]; w2 := [2] f32.[2, 2]; w1 := [1] f32.[2];
+    w_med2 := [2] f32.[1e25f32, 1];
+    conv_huge4 := [4] f32.[huge, huge, 1, 1]; ph_two := [4] f32.[2, 2, 2, 2];
+    w_huge1 := [1] f32.[huge]; hid_huge2 := [2] f32.[huge, huge];
+    bw = pw; bw.ple_key = w2[..];
+    #assert q4_ple_forward(ps, 1, bw, emb_big[..], f2[0..<2], ph[0..<4], po[..], pwk[..], false).status == Q4PleStatus.arithmetic;
+    bw = pw; bw.ple_value = w1[..];
+    #assert q4_ple_forward(ps, 1, bw, emb_big[..], f2[0..<2], ph[0..<4], po[..], pwk[..], false).status == Q4PleStatus.arithmetic;
+    bw = pw; bw.ple_norm_key = w_med2[..]; bw.ple_norm_query = w_med2[..];
+    #assert q4_ple_forward(ps, 1, bw, f1[0..<1], f2[0..<2], ph[0..<4], po[..], pwk[..], false).status == Q4PleStatus.arithmetic;
+    bw = pw; bw.ple_conv1d = conv_huge4[..];
+    #assert q4_ple_forward(ps, 1, bw, f1[0..<1], f2[0..<2], ph_two[..], po[..], pwk[..], false).status == Q4PleStatus.arithmetic;
+    bw = pw; bw.ple_value = w_huge1[..];
+    #assert q4_ple_forward(ps, 1, bw, f1[0..<1], hid_huge2[..], ph[0..<4], po[..], pwk[..], false).status == Q4PleStatus.arithmetic;
+
+    // Norm-stage overflows (ple_norm_key, ple_norm_query, ple_norm_conv) with n_embd = 2 where x / rms > 1:
+    ps2 := Q4PleShape.{n_embd = 2, hc = 2, ple_dim = 1, conv_kernel = 2, ngram_size = 2, eps = 0.25f32};
+    pk2 := [4] f32.[1, 0, 1, 0]; pv2 := [2] f32.[1, 0]; pnk2 := [4] f32.[1, 1, 1, 1]; pc2 := [8] f32.[1, 1, 1, 1, 1, 1, 1, 1];
+    ph2: [8] f32; po2 := [4] f32.[-7, -7, -7, -7]; pwk2: [34] f32;
+    pw2 := Q4PleWeights.{ple_key = pk2[..], ple_value = pv2[..], ple_norm_key = pnk2[..], ple_norm_query = pnk2[..], ple_norm_conv = pnk2[..], ple_conv1d = pc2[..]};
+    wh4 := [4] f32.[huge, 1, 1, 1]; hid2 := [4] f32.[1, 0, 1, 0];
+    bw2 := pw2; bw2.ple_norm_key = wh4[..];
+    #assert q4_ple_forward(ps2, 1, bw2, f1[0..<1], hid2[..], ph2[..], po2[..], pwk2[..], false).status == Q4PleStatus.arithmetic;
+    bw2 = pw2; bw2.ple_norm_query = wh4[..];
+    #assert q4_ple_forward(ps2, 1, bw2, f1[0..<1], hid2[..], ph2[..], po2[..], pwk2[..], false).status == Q4PleStatus.arithmetic;
+    bw2 = pw2; bw2.ple_norm_conv = wh4[..];
+    #assert q4_ple_forward(ps2, 1, bw2, f1[0..<1], hid2[..], ph2[..], po2[..], pwk2[..], false).status == Q4PleStatus.arithmetic;
+    for v: po2 { #assert v == -7; }
+    for v: po { #assert v == -7; }
+    for i: 0..<4 { #assert ph[i] == 2; }
+}

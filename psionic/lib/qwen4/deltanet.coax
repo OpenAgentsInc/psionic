@@ -1,0 +1,468 @@
+// Qwen4 Gated DeltaNet linear attention: causal conv1d, L2-norm GQA recurrence, and sigmoid-gated RMSNorm.
+#load "../ops.coax";
+#authority;
+
+Q4DeltaStatus :: enum u8 { ok; shape; capacity; alias; number; arithmetic; }
+
+Q4DeltaShape :: struct {
+    n_embd: int;
+    n_k_heads: int;
+    n_v_heads: int;
+    head_dim: int;
+    conv_kernel: int;
+    eps: f32;
+    tiled_v: bool;
+}
+
+Q4DeltaWeights :: struct {
+    wqkv: [] const f32;
+    wz: [] const f32;
+    ssm_conv1d: [] const f32;
+    ssm_beta: [] const f32;
+    ssm_alpha: [] const f32;
+    ssm_dt: [] const f32;
+    ssm_a: [] const f32;
+    ssm_norm: [] const f32;
+    ssm_out: [] const f32;
+}
+
+Q4DeltaResult :: struct { status: Q4DeltaStatus; written: int; }
+
+q4_delta_valid :: (s: Q4DeltaShape) -> bool #effects(all) {
+    if s.n_embd < 1 || s.n_embd > 8192 { return false; }
+    if s.n_k_heads < 1 || s.n_k_heads > 32 || s.n_v_heads < 1 || s.n_v_heads > 64 { return false; }
+    if s.head_dim < 1 || s.head_dim > 256 || s.conv_kernel < 2 || s.conv_kernel > 8 { return false; }
+    if s.n_v_heads % s.n_k_heads != 0 { return false; }
+    return psionic_tensor_finite_bits(f32_bits(s.eps)) && s.eps > 0;
+}
+
+q4_delta_tokens_valid :: (tokens: int) -> bool #effects(all) {
+    return tokens >= 1 && tokens <= 16384;
+}
+
+q4_delta_key_dim :: (s: Q4DeltaShape) -> int #effects(all) { return s.n_k_heads * s.head_dim; }
+q4_delta_val_dim :: (s: Q4DeltaShape) -> int #effects(all) { return s.n_v_heads * s.head_dim; }
+q4_delta_conv_dim :: (s: Q4DeltaShape) -> int #effects(all) { return 2 * q4_delta_key_dim(s) + q4_delta_val_dim(s); }
+q4_delta_hist_count :: (s: Q4DeltaShape) -> int #effects(all) { return q4_delta_conv_dim(s) * (s.conv_kernel - 1); }
+q4_delta_state_count :: (s: Q4DeltaShape) -> int #effects(all) { return s.n_v_heads * s.head_dim * s.head_dim; }
+
+q4_delta_weights_valid :: (s: Q4DeltaShape, w: Q4DeltaWeights) -> bool #effects(all) {
+    c_dim := q4_delta_conv_dim(s);
+    v_dim := q4_delta_val_dim(s);
+    return w.wqkv.count == c_dim * s.n_embd &&
+           w.wz.count == v_dim * s.n_embd &&
+           w.ssm_conv1d.count == c_dim * s.conv_kernel &&
+           w.ssm_beta.count == s.n_v_heads * s.n_embd &&
+           w.ssm_alpha.count == s.n_v_heads * s.n_embd &&
+           w.ssm_dt.count == s.n_v_heads &&
+           w.ssm_a.count == s.n_v_heads &&
+           w.ssm_norm.count == s.head_dim &&
+           w.ssm_out.count == s.n_embd * v_dim;
+}
+
+q4_delta_work_count :: (s: Q4DeltaShape, tokens: int) -> int #effects(all) {
+    k_dim := q4_delta_key_dim(s);
+    v_dim := q4_delta_val_dim(s);
+    c_dim := q4_delta_conv_dim(s);
+    per_batch := tokens * (c_dim + v_dim + 2 * s.n_v_heads + s.n_embd);
+    per_tok := c_dim + 2 * k_dim + s.head_dim + v_dim;
+    return per_batch + per_tok + q4_delta_hist_count(s) + q4_delta_state_count(s);
+}
+
+q4_delta_data_status :: (a: [] const f32) -> Q4DeltaStatus #effects(all) {
+    for v: a { if !psionic_tensor_finite_bits(f32_bits(v)) { return Q4DeltaStatus.number; } }
+    return Q4DeltaStatus.ok;
+}
+
+q4_delta_put :: (value: f64, a: [] f32, i: int) -> bool #effects(all) {
+    if !psionic_ops_fits_f32(value) { return false; }
+    a[i] = f32(value);
+    return true;
+}
+
+q4_delta_sigmoid :: (x: f64) -> f64 #effects(all) {
+    e := exp(-abs(x));
+    return exp((x - abs(x)) / 2) / (1 + e);
+}
+
+q4_delta_softplus :: (x: f64) -> f64 #effects(all) {
+    return (x + abs(x)) / 2 + log(1 + exp(-abs(x)));
+}
+
+q4_delta_matvec :: (w: [] const f32, rows: int, cols: int, x: [] const f32, dst: [] f32) -> bool #effects(all) {
+    for r: 0..<rows {
+        acc: PsionicAccumulator;
+        base := r * cols;
+        for c: 0..<cols { acc = psionic_ops_accumulate(acc, f64(w[base + c]) * f64(x[c])); }
+        if !q4_delta_put(psionic_ops_total(acc), dst, r) { return false; }
+    }
+    return true;
+}
+
+q4_deltanet_forward :: (s: Q4DeltaShape, tokens: int, w: Q4DeltaWeights, x: [] const f32,
+        conv_hist: [] f32, ssm_state: [] f32, out: [] f32, work: [] f32, overlap: bool) -> Q4DeltaResult #export_c #effects(all) {
+    if !q4_delta_valid(s) || !q4_delta_tokens_valid(tokens) {
+        return Q4DeltaResult.{status = Q4DeltaStatus.shape};
+    }
+    k_dim := q4_delta_key_dim(s);
+    v_dim := q4_delta_val_dim(s);
+    c_dim := q4_delta_conv_dim(s);
+    hist_steps := s.conv_kernel - 1;
+    hist_len := c_dim * hist_steps;
+    state_len := q4_delta_state_count(s);
+    out_len := tokens * s.n_embd;
+
+    if !q4_delta_weights_valid(s, w) || x.count != out_len || conv_hist.count != hist_len ||
+            ssm_state.count != state_len || out.count < out_len || work.count < q4_delta_work_count(s, tokens) {
+        return Q4DeltaResult.{status = Q4DeltaStatus.capacity};
+    }
+    if overlap { return Q4DeltaResult.{status = Q4DeltaStatus.alias}; }
+    if q4_delta_data_status(x) != Q4DeltaStatus.ok { return Q4DeltaResult.{status = Q4DeltaStatus.number}; }
+    if q4_delta_data_status(conv_hist) != Q4DeltaStatus.ok { return Q4DeltaResult.{status = Q4DeltaStatus.number}; }
+    if q4_delta_data_status(ssm_state) != Q4DeltaStatus.ok { return Q4DeltaResult.{status = Q4DeltaStatus.number}; }
+    if q4_delta_data_status(w.wqkv) != Q4DeltaStatus.ok { return Q4DeltaResult.{status = Q4DeltaStatus.number}; }
+    if q4_delta_data_status(w.wz) != Q4DeltaStatus.ok { return Q4DeltaResult.{status = Q4DeltaStatus.number}; }
+    if q4_delta_data_status(w.ssm_conv1d) != Q4DeltaStatus.ok { return Q4DeltaResult.{status = Q4DeltaStatus.number}; }
+    if q4_delta_data_status(w.ssm_beta) != Q4DeltaStatus.ok { return Q4DeltaResult.{status = Q4DeltaStatus.number}; }
+    if q4_delta_data_status(w.ssm_alpha) != Q4DeltaStatus.ok { return Q4DeltaResult.{status = Q4DeltaStatus.number}; }
+    if q4_delta_data_status(w.ssm_dt) != Q4DeltaStatus.ok { return Q4DeltaResult.{status = Q4DeltaStatus.number}; }
+    if q4_delta_data_status(w.ssm_a) != Q4DeltaStatus.ok { return Q4DeltaResult.{status = Q4DeltaStatus.number}; }
+    if q4_delta_data_status(w.ssm_norm) != Q4DeltaStatus.ok { return Q4DeltaResult.{status = Q4DeltaStatus.number}; }
+    if q4_delta_data_status(w.ssm_out) != Q4DeltaStatus.ok { return Q4DeltaResult.{status = Q4DeltaStatus.number}; }
+
+    o1 := tokens * c_dim;
+    o2 := o1 + tokens * v_dim;
+    o3 := o2 + tokens * s.n_v_heads;
+    o4 := o3 + tokens * s.n_v_heads;
+    o5 := o4 + c_dim;
+    o6 := o5 + k_dim;
+    o7 := o6 + k_dim;
+    o8 := o7 + s.head_dim;
+    o9 := o8 + v_dim;
+    o10 := o9 + hist_len;
+    o11 := o10 + state_len;
+    o12 := o11 + out_len;
+
+    qkv_all := work[0 ..< o1];
+    z_all := work[o1 ..< o2];
+    beta_all := work[o2 ..< o3];
+    alpha_all := work[o3 ..< o4];
+    conv_t := work[o4 ..< o5];
+    q_l2 := work[o5 ..< o6];
+    k_l2 := work[o6 ..< o7];
+    head_out := work[o7 ..< o8];
+    gated_tok := work[o8 ..< o9];
+    next_hist := work[o9 ..< o10];
+    next_state := work[o10 ..< o11];
+    out_stage := work[o11 ..< o12];
+
+    for i: 0..<state_len { next_state[i] = ssm_state[i]; }
+
+    for t: 0..<tokens {
+        xt := x[t * s.n_embd ..< (t + 1) * s.n_embd];
+        if !q4_delta_matvec(w.wqkv, c_dim, s.n_embd, xt, qkv_all[t * c_dim ..< (t + 1) * c_dim]) {
+            return Q4DeltaResult.{status = Q4DeltaStatus.arithmetic};
+        }
+        if !q4_delta_matvec(w.wz, v_dim, s.n_embd, xt, z_all[t * v_dim ..< (t + 1) * v_dim]) {
+            return Q4DeltaResult.{status = Q4DeltaStatus.arithmetic};
+        }
+        if !q4_delta_matvec(w.ssm_beta, s.n_v_heads, s.n_embd, xt, beta_all[t * s.n_v_heads ..< (t + 1) * s.n_v_heads]) {
+            return Q4DeltaResult.{status = Q4DeltaStatus.arithmetic};
+        }
+        if !q4_delta_matvec(w.ssm_alpha, s.n_v_heads, s.n_embd, xt, alpha_all[t * s.n_v_heads ..< (t + 1) * s.n_v_heads]) {
+            return Q4DeltaResult.{status = Q4DeltaStatus.arithmetic};
+        }
+    }
+
+    scale := 1.0 / sqrt(f64(s.head_dim));
+    group := s.n_v_heads / s.n_k_heads;
+
+    for t: 0..<tokens {
+        for ch: 0..<c_dim {
+            acc: PsionicAccumulator;
+            for k: 0..<s.conv_kernel {
+                pos := t + k;
+                sample := ifx pos < hist_steps then conv_hist[ch * hist_steps + pos] else qkv_all[(pos - hist_steps) * c_dim + ch];
+                acc = psionic_ops_accumulate(acc, f64(w.ssm_conv1d[ch * s.conv_kernel + k]) * f64(sample));
+            }
+            if !q4_delta_put(psionic_ops_total(acc), conv_t, ch) {
+                return Q4DeltaResult.{status = Q4DeltaStatus.arithmetic};
+            }
+            cv := f64(conv_t[ch]);
+            conv_t[ch] = f32(cv * q4_delta_sigmoid(cv));
+        }
+
+        for hk: 0..<s.n_k_heads {
+            q_base := hk * s.head_dim;
+            k_base := k_dim + q_base;
+            q_sq: PsionicAccumulator;
+            k_sq: PsionicAccumulator;
+            for d: 0..<s.head_dim {
+                qv := f64(conv_t[q_base + d]);
+                kv := f64(conv_t[k_base + d]);
+                q_sq = psionic_ops_accumulate(q_sq, qv * qv);
+                k_sq = psionic_ops_accumulate(k_sq, kv * kv);
+            }
+            q_inv := 1.0 / sqrt(psionic_ops_total(q_sq) + f64(s.eps));
+            k_inv := 1.0 / sqrt(psionic_ops_total(k_sq) + f64(s.eps));
+            for d: 0..<s.head_dim {
+                q_l2[q_base + d] = f32(f64(conv_t[q_base + d]) * q_inv);
+                k_l2[q_base + d] = f32(f64(conv_t[k_base + d]) * k_inv);
+            }
+        }
+
+        for hv: 0..<s.n_v_heads {
+            hk := ifx s.tiled_v then hv % s.n_k_heads else hv / group;
+            b_val := q4_delta_sigmoid(f64(beta_all[t * s.n_v_heads + hv]));
+            sp := q4_delta_softplus(f64(alpha_all[t * s.n_v_heads + hv]) + f64(w.ssm_dt[hv]));
+            gate := f64(w.ssm_a[hv]) * sp;
+            if gate > 88.0 { return Q4DeltaResult.{status = Q4DeltaStatus.arithmetic}; }
+            decay := exp(gate);
+
+            qk_off := hk * s.head_dim;
+            v_off := 2 * k_dim + hv * s.head_dim;
+            s_base := hv * s.head_dim * s.head_dim;
+
+            for jv: 0..<s.head_dim {
+                row_off := s_base + jv * s.head_dim;
+                sk_acc: PsionicAccumulator;
+                for ik: 0..<s.head_dim {
+                    sk_acc = psionic_ops_accumulate(sk_acc, (f64(next_state[row_off + ik]) * decay) * f64(k_l2[qk_off + ik]));
+                }
+                v_err := (f64(conv_t[v_off + jv]) - psionic_ops_total(sk_acc)) * b_val;
+                out_acc: PsionicAccumulator;
+                for ik: 0..<s.head_dim {
+                    s_next := f64(next_state[row_off + ik]) * decay + v_err * f64(k_l2[qk_off + ik]);
+                    if !q4_delta_put(s_next, next_state, row_off + ik) {
+                        return Q4DeltaResult.{status = Q4DeltaStatus.arithmetic};
+                    }
+                    out_acc = psionic_ops_accumulate(out_acc, f64(next_state[row_off + ik]) * f64(q_l2[qk_off + ik]));
+                }
+                // By Cauchy-Schwarz, ||next_state_row||_2 <= sqrt(D)*f32_max and ||q_l2||_2 < 1, so |out_acc * scale| < f32_max.
+                head_out[jv] = f32(psionic_ops_total(out_acc) * scale);
+            }
+
+            rms_sq: PsionicAccumulator;
+            for jv: 0..<s.head_dim {
+                hv_val := f64(head_out[jv]);
+                rms_sq = psionic_ops_accumulate(rms_sq, hv_val * hv_val);
+            }
+            rms_div := sqrt(psionic_ops_total(rms_sq) / f64(s.head_dim) + f64(s.eps));
+            z_base := t * v_dim + hv * s.head_dim;
+            for jv: 0..<s.head_dim {
+                normed := f64(head_out[jv]) / rms_div * f64(w.ssm_norm[jv]);
+                gated_val := normed * q4_delta_sigmoid(f64(z_all[z_base + jv]));
+                if !q4_delta_put(gated_val, gated_tok, hv * s.head_dim + jv) {
+                    return Q4DeltaResult.{status = Q4DeltaStatus.arithmetic};
+                }
+            }
+        }
+
+        if !q4_delta_matvec(w.ssm_out, s.n_embd, v_dim, gated_tok, out_stage[t * s.n_embd ..< (t + 1) * s.n_embd]) {
+            return Q4DeltaResult.{status = Q4DeltaStatus.arithmetic};
+        }
+    }
+
+    for ch: 0..<c_dim {
+        for u: 0..<hist_steps {
+            pos := tokens + u;
+            next_hist[ch * hist_steps + u] = ifx pos < hist_steps then conv_hist[ch * hist_steps + pos] else qkv_all[(pos - hist_steps) * c_dim + ch];
+        }
+    }
+
+    for i: 0..<hist_len { conv_hist[i] = next_hist[i]; }
+    for i: 0..<state_len { ssm_state[i] = next_state[i]; }
+    for i: 0..<out_len { out[i] = out_stage[i]; }
+    return Q4DeltaResult.{written = out_len};
+}
+
+#test "Qwen4-35B-A3B Gated DeltaNet dimensions and shape boundaries are admitted safely" {
+    q4 := Q4DeltaShape.{n_embd = 2048, n_k_heads = 16, n_v_heads = 32, head_dim = 128, conv_kernel = 4, eps = 0.000001f32, tiled_v = true};
+    #assert q4_delta_valid(q4) && q4_delta_key_dim(q4) == 2048 && q4_delta_val_dim(q4) == 4096 && q4_delta_conv_dim(q4) == 8192;
+    #assert q4_delta_hist_count(q4) == 24576 && q4_delta_state_count(q4) == 524288;
+    #assert q4_delta_valid(Q4DeltaShape.{n_embd = 1, n_k_heads = 1, n_v_heads = 1, head_dim = 1, conv_kernel = 2, eps = 1, tiled_v = false});
+    #assert q4_delta_valid(Q4DeltaShape.{n_embd = 8192, n_k_heads = 32, n_v_heads = 64, head_dim = 256, conv_kernel = 8, eps = 1, tiled_v = true});
+    #assert !q4_delta_valid(Q4DeltaShape.{n_embd = 0, n_k_heads = 1, n_v_heads = 1, head_dim = 1, conv_kernel = 2, eps = 1});
+    #assert !q4_delta_valid(Q4DeltaShape.{n_embd = 8193, n_k_heads = 1, n_v_heads = 1, head_dim = 1, conv_kernel = 2, eps = 1});
+    #assert !q4_delta_valid(Q4DeltaShape.{n_embd = 1, n_k_heads = 0, n_v_heads = 1, head_dim = 1, conv_kernel = 2, eps = 1});
+    #assert !q4_delta_valid(Q4DeltaShape.{n_embd = 1, n_k_heads = 33, n_v_heads = 33, head_dim = 1, conv_kernel = 2, eps = 1});
+    #assert !q4_delta_valid(Q4DeltaShape.{n_embd = 1, n_k_heads = 1, n_v_heads = 0, head_dim = 1, conv_kernel = 2, eps = 1});
+    #assert !q4_delta_valid(Q4DeltaShape.{n_embd = 1, n_k_heads = 1, n_v_heads = 65, head_dim = 1, conv_kernel = 2, eps = 1});
+    #assert !q4_delta_valid(Q4DeltaShape.{n_embd = 1, n_k_heads = 2, n_v_heads = 3, head_dim = 1, conv_kernel = 2, eps = 1});
+    #assert !q4_delta_valid(Q4DeltaShape.{n_embd = 1, n_k_heads = 1, n_v_heads = 1, head_dim = 0, conv_kernel = 2, eps = 1});
+    #assert !q4_delta_valid(Q4DeltaShape.{n_embd = 1, n_k_heads = 1, n_v_heads = 1, head_dim = 257, conv_kernel = 2, eps = 1});
+    #assert !q4_delta_valid(Q4DeltaShape.{n_embd = 1, n_k_heads = 1, n_v_heads = 1, head_dim = 1, conv_kernel = 1, eps = 1});
+    #assert !q4_delta_valid(Q4DeltaShape.{n_embd = 1, n_k_heads = 1, n_v_heads = 1, head_dim = 1, conv_kernel = 9, eps = 1});
+    #assert !q4_delta_valid(Q4DeltaShape.{n_embd = 1, n_k_heads = 1, n_v_heads = 1, head_dim = 1, conv_kernel = 2, eps = 0});
+    #assert !q4_delta_valid(Q4DeltaShape.{n_embd = 1, n_k_heads = 1, n_v_heads = 1, head_dim = 1, conv_kernel = 2, eps = -1});
+    #assert !q4_delta_tokens_valid(0) && q4_delta_tokens_valid(1) && q4_delta_tokens_valid(16384) && !q4_delta_tokens_valid(16385);
+}
+
+#test "Gated DeltaNet matches Python oracle for both GGUF tiled and HF grouped V-head layouts, and batch equals step" {
+    s_t := Q4DeltaShape.{n_embd = 3, n_k_heads = 2, n_v_heads = 4, head_dim = 2, conv_kernel = 4, eps = 0.000001f32, tiled_v = true};
+    s_g := Q4DeltaShape.{n_embd = 3, n_k_heads = 2, n_v_heads = 4, head_dim = 2, conv_kernel = 4, eps = 0.000001f32, tiled_v = false};
+
+    dx: [6] f32; wqkv: [48] f32; wz: [24] f32; sconv: [64] f32;
+    sbeta: [12] f32; salpha: [12] f32; sdt: [4] f32; sa: [4] f32;
+    snorm: [2] f32; sout: [24] f32; dhist0: [48] f32; dstate0: [16] f32;
+
+    for i: 0..<6 { dx[i] = f32(((i + 5) * 17 + 5) % 19 - 9) * 0.25f32; }
+    for i: 0..<48 {
+        wqkv[i] = f32(((i + 15) * 17 + 5) % 19 - 9) * 0.125f32;
+        dhist0[i] = f32(((i + 265) * 17 + 5) % 19 - 9) * 0.125f32;
+    }
+    for i: 0..<24 {
+        wz[i] = f32(((i + 65) * 17 + 5) % 19 - 9) * 0.125f32;
+        sout[i] = f32(((i + 235) * 17 + 5) % 19 - 9) * 0.125f32;
+    }
+    for i: 0..<64 { sconv[i] = f32(((i + 95) * 17 + 5) % 19 - 9) * 0.125f32; }
+    for i: 0..<12 {
+        sbeta[i] = f32(((i + 165) * 17 + 5) % 19 - 9) * 0.125f32;
+        salpha[i] = f32(((i + 185) * 17 + 5) % 19 - 9) * 0.125f32;
+    }
+    for i: 0..<4 {
+        sdt[i] = f32(((i + 205) * 17 + 5) % 19 - 9) * 0.125f32;
+        av := f32(((i + 215) * 17 + 5) % 19 - 9) * 0.125f32;
+        sa[i] = -abs(av) - 0.25f32;
+    }
+    for i: 0..<2 { snorm[i] = 1.0f32 + f32(((i + 225) * 17 + 5) % 19 - 9) * 0.125f32; }
+    for i: 0..<16 { dstate0[i] = f32(((i + 315) * 17 + 5) % 19 - 9) * 0.125f32; }
+
+    w := Q4DeltaWeights.{wqkv = wqkv[..], wz = wz[..], ssm_conv1d = sconv[..], ssm_beta = sbeta[..],
+        ssm_alpha = salpha[..], ssm_dt = sdt[..], ssm_a = sa[..], ssm_norm = snorm[..], ssm_out = sout[..]};
+
+    hist_t := dhist0; state_t := dstate0;
+    out_t := [7] f32.[-7, -7, -7, -7, -7, -7, -7];
+    work: [200] f32;
+    rt := q4_deltanet_forward(s_t, 2, w, dx[..], hist_t[..], state_t[..], out_t[..], work[..], false);
+    #assert rt.status == Q4DeltaStatus.ok && rt.written == 6 && out_t[6] == -7;
+    want_t := [6] f32.[0.85315299f32, 1.20578945f32, 0.08355169f32, -0.46709168f32, -2.44783139f32, -0.47351974f32];
+    for i: 0..<6 { #assert abs(out_t[i] - want_t[i]) < 0.000001f32; }
+
+    hist_g := dhist0; state_g := dstate0; out_g: [6] f32;
+    rg := q4_deltanet_forward(s_g, 2, w, dx[..], hist_g[..], state_g[..], out_g[..], work[..], false);
+    #assert rg.status == Q4DeltaStatus.ok && rg.written == 6;
+    want_g := [6] f32.[-1.35244799f32, 0.41117272f32, 0.69991904f32, 0.84795034f32, -1.76306474f32, -0.41902861f32];
+    for i: 0..<6 { #assert abs(out_g[i] - want_g[i]) < 0.000001f32; }
+
+    // 5-token batch (T = 5 > hist_steps = 3) vs 5 x (T = 1) step-by-step bit equivalence!
+    dx5: [15] f32;
+    for i: 0..<15 { dx5[i] = f32((i * 11 + 3) % 13 - 6) * 0.25f32; }
+    hb := dhist0; sb := dstate0; ob: [15] f32; wb: [300] f32;
+    #assert q4_deltanet_forward(s_t, 5, w, dx5[..], hb[..], sb[..], ob[..], wb[..], false).status == Q4DeltaStatus.ok;
+    hs := dhist0; ss := dstate0; os: [15] f32;
+    for t: 0..<5 {
+        #assert q4_deltanet_forward(s_t, 1, w, dx5[t * 3 ..< (t + 1) * 3], hs[..], ss[..], os[t * 3 ..< (t + 1) * 3], work[..], false).status == Q4DeltaStatus.ok;
+    }
+    for i: 0..<15 { #assert f32_bits(ob[i]) == f32_bits(os[i]); }
+    for i: 0..<48 { #assert f32_bits(hb[i]) == f32_bits(hs[i]); }
+    for i: 0..<16 { #assert f32_bits(sb[i]) == f32_bits(ss[i]); }
+}
+
+#forall "sigmoid z-gate scales output monotonically and equals half of large-z limit at z = 0" z_sign: -1..<2 {
+    s := Q4DeltaShape.{n_embd = 1, n_k_heads = 1, n_v_heads = 1, head_dim = 1, conv_kernel = 2, eps = 0.000001f32, tiled_v = true};
+    wqkv := [3] f32.[2, 2, 2]; wz := [1] f32.[f32(10 * z_sign)]; sconv := [6] f32.[0, 1, 0, 1, 0, 1];
+    z1 := [1] f32.[0]; o1 := [1] f32.[1];
+    w := Q4DeltaWeights.{wqkv = wqkv[..], wz = wz[..], ssm_conv1d = sconv[..], ssm_beta = z1[..], ssm_alpha = z1[..], ssm_dt = z1[..], ssm_a = z1[..], ssm_norm = o1[..], ssm_out = o1[..]};
+    x := [1] f32.[1]; hist: [3] f32; state: [1] f32; out: [1] f32; work: [18] f32;
+    r := q4_deltanet_forward(s, 1, w, x[..], hist[..], state[..], out[..], work[..], false);
+    #assert r.status == Q4DeltaStatus.ok;
+    if z_sign == 0 { #assert abs(out[0] - 0.5f32) < 0.001f32; }
+    else if z_sign > 0 { #assert out[0] > 0.9f32; }
+    else { #assert out[0] < 0.1f32; }
+}
+
+#test "every DeltaNet weight, capacity, alias, gate ceiling, and overflow refusal preserves state and output" {
+    s := Q4DeltaShape.{n_embd = 1, n_k_heads = 1, n_v_heads = 1, head_dim = 2, conv_kernel = 2, eps = 0.25f32, tiled_v = true};
+    // key_dim=2, val_dim=2, conv_dim=6, hist_len=6, state_len=4
+    f1 := [2] f32.[1, 0]; f2 := [3] f32.[1, 1, 0];
+    f6 := [7] f32.[1, 1, 1, 1, 1, 1, 0]; f12 := [13] f32.[0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0];
+    sa_neg := [1] f32.[-0.5f32];
+    w := Q4DeltaWeights.{wqkv = f6[0..<6], wz = f2[0..<2], ssm_conv1d = f12[0..<12], ssm_beta = f1[0..<1],
+        ssm_alpha = f1[0..<1], ssm_dt = f1[0..<1], ssm_a = sa_neg[..], ssm_norm = f2[0..<2], ssm_out = f2[0..<2]};
+    #assert q4_delta_weights_valid(s, w);
+
+    bw := w; bw.wqkv = f6[0..<5]; #assert !q4_delta_weights_valid(s, bw);
+    bw = w; bw.wqkv = f6[0..<7]; #assert !q4_delta_weights_valid(s, bw);
+    bw = w; bw.wz = f2[0..<1]; #assert !q4_delta_weights_valid(s, bw);
+    bw = w; bw.wz = f2[0..<3]; #assert !q4_delta_weights_valid(s, bw);
+    bw = w; bw.ssm_conv1d = f12[0..<11]; #assert !q4_delta_weights_valid(s, bw);
+    bw = w; bw.ssm_conv1d = f12[0..<13]; #assert !q4_delta_weights_valid(s, bw);
+    bw = w; bw.ssm_beta = f1[0..<0]; #assert !q4_delta_weights_valid(s, bw);
+    bw = w; bw.ssm_beta = f1[0..<2]; #assert !q4_delta_weights_valid(s, bw);
+    bw = w; bw.ssm_alpha = f1[0..<0]; #assert !q4_delta_weights_valid(s, bw);
+    bw = w; bw.ssm_alpha = f1[0..<2]; #assert !q4_delta_weights_valid(s, bw);
+    bw = w; bw.ssm_dt = f1[0..<0]; #assert !q4_delta_weights_valid(s, bw);
+    bw = w; bw.ssm_dt = f1[0..<2]; #assert !q4_delta_weights_valid(s, bw);
+    bw = w; bw.ssm_a = f1[0..<0]; #assert !q4_delta_weights_valid(s, bw);
+    bw = w; bw.ssm_a = f1[0..<2]; #assert !q4_delta_weights_valid(s, bw);
+    bw = w; bw.ssm_norm = f2[0..<1]; #assert !q4_delta_weights_valid(s, bw);
+    bw = w; bw.ssm_norm = f2[0..<3]; #assert !q4_delta_weights_valid(s, bw);
+    bw = w; bw.ssm_out = f2[0..<1]; #assert !q4_delta_weights_valid(s, bw);
+    bw = w; bw.ssm_out = f2[0..<3]; #assert !q4_delta_weights_valid(s, bw);
+
+    need_w := q4_delta_work_count(s, 1);
+    hist := [7] f32.[2, 2, 2, 2, 2, 2, 0];
+    state := [5] f32.[3, 3, 3, 3, 0];
+    out := [2] f32.[-7, -7];
+    work: [40] f32;
+    #assert need_w == 35;
+    #assert q4_deltanet_forward(s, 1, w, f1[0..<1], hist[0..<6], state[0..<4], out[0..<1], work[0..<need_w], false).status == Q4DeltaStatus.ok;
+    out[0] = -7; for i: 0..<6 { hist[i] = 2; } for i: 0..<4 { state[i] = 3; }
+
+    #assert q4_deltanet_forward(Q4DeltaShape.{}, 1, w, f1[0..<1], hist[0..<6], state[0..<4], out[..], work[..], false).status == Q4DeltaStatus.shape;
+    #assert q4_deltanet_forward(s, 0, w, f1[0..<0], hist[0..<6], state[0..<4], out[..], work[..], false).status == Q4DeltaStatus.shape;
+    #assert q4_deltanet_forward(s, 1, bw, f1[0..<1], hist[0..<6], state[0..<4], out[..], work[..], false).status == Q4DeltaStatus.capacity;
+    #assert q4_deltanet_forward(s, 1, w, f1[0..<0], hist[0..<6], state[0..<4], out[..], work[..], false).status == Q4DeltaStatus.capacity;
+    #assert q4_deltanet_forward(s, 1, w, f1[0..<2], hist[0..<6], state[0..<4], out[..], work[..], false).status == Q4DeltaStatus.capacity;
+    #assert q4_deltanet_forward(s, 1, w, f1[0..<1], hist[0..<5], state[0..<4], out[..], work[..], false).status == Q4DeltaStatus.capacity;
+    #assert q4_deltanet_forward(s, 1, w, f1[0..<1], hist[0..<7], state[0..<4], out[..], work[..], false).status == Q4DeltaStatus.capacity;
+    #assert q4_deltanet_forward(s, 1, w, f1[0..<1], hist[0..<6], state[0..<3], out[..], work[..], false).status == Q4DeltaStatus.capacity;
+    #assert q4_deltanet_forward(s, 1, w, f1[0..<1], hist[0..<6], state[0..<5], out[..], work[..], false).status == Q4DeltaStatus.capacity;
+    #assert q4_deltanet_forward(s, 1, w, f1[0..<1], hist[0..<6], state[0..<4], out[0..<0], work[..], false).status == Q4DeltaStatus.capacity;
+    #assert q4_deltanet_forward(s, 1, w, f1[0..<1], hist[0..<6], state[0..<4], out[..], work[0..<need_w - 1], false).status == Q4DeltaStatus.capacity;
+    #assert q4_deltanet_forward(s, 1, w, f1[0..<1], hist[0..<6], state[0..<4], out[..], work[..], true).status == Q4DeltaStatus.alias;
+
+    // Gate ceiling (gate == 88.0 exact ok when state=0, gate > 88.0 refuses) and q_sq + eps sensitivity
+    huge := f32_from_bits(0x7f7fffff);
+    z_state: [4] f32; z_hist: [6] f32; out_ok: [1] f32;
+    dt_88 := [1] f32.[88]; sa_1 := [1] f32.[1.0f32]; sa_over := [1] f32.[1.01f32]; z0 := [1] f32.[0];
+    gw := w; gw.ssm_alpha = z0[..]; gw.ssm_dt = dt_88[..]; gw.ssm_a = sa_1[..];
+    #assert q4_deltanet_forward(s, 1, gw, f1[0..<1], z_hist[..], z_state[..], out_ok[..], work[..], false).status == Q4DeltaStatus.ok;
+    gw.ssm_a = sa_over[..];
+    #assert q4_deltanet_forward(s, 1, gw, f1[0..<1], hist[0..<6], state[0..<4], out[..], work[..], false).status == Q4DeltaStatus.arithmetic;
+
+    // Exact L2 eps check: q = [0, 0] with nonzero state requires sqrt(0 + eps) > 0 (plus vs minus)
+    qkv_konly := [6] f32.[0, 0, 1, 0, 1, 0]; st_nz := [4] f32.[1, 1, 1, 1]; h_z: [6] f32; o_z: [1] f32;
+    ew := w; ew.wqkv = qkv_konly[..];
+    #assert q4_deltanet_forward(s, 1, ew, f1[0..<1], h_z[..], st_nz[..], o_z[..], work[..], false).status == Q4DeltaStatus.ok && o_z[0] == 0;
+
+    x_big := [1] f32.[huge]; w6_2 := [6] f32.[2, 1, 1, 1, 1, 1]; w2_2 := [2] f32.[2, 1]; w1_2 := [1] f32.[2];
+    w12_big := [12] f32.[huge, huge, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    bw = w; bw.wqkv = w6_2[..];
+    #assert q4_deltanet_forward(s, 1, bw, x_big[..], hist[0..<6], state[0..<4], out[..], work[..], false).status == Q4DeltaStatus.arithmetic;
+    bw = w; bw.wz = w2_2[..];
+    #assert q4_deltanet_forward(s, 1, bw, x_big[..], hist[0..<6], state[0..<4], out[..], work[..], false).status == Q4DeltaStatus.arithmetic;
+    bw = w; bw.ssm_beta = w1_2[..];
+    #assert q4_deltanet_forward(s, 1, bw, x_big[..], hist[0..<6], state[0..<4], out[..], work[..], false).status == Q4DeltaStatus.arithmetic;
+    bw = w; bw.ssm_alpha = w1_2[..];
+    #assert q4_deltanet_forward(s, 1, bw, x_big[..], hist[0..<6], state[0..<4], out[..], work[..], false).status == Q4DeltaStatus.arithmetic;
+    bw = w; bw.ssm_conv1d = w12_big[..];
+    #assert q4_deltanet_forward(s, 1, bw, f1[0..<1], hist[0..<6], state[0..<4], out[..], work[..], false).status == Q4DeltaStatus.arithmetic;
+
+    // State update overflow (positive gate decay * existing state), norm overflow, and ssm_out overflow
+    sa_pos := [1] f32.[2]; st_big := [4] f32.[huge, 0, 0, 0];
+    bw = w; bw.ssm_a = sa_pos[..];
+    #assert q4_deltanet_forward(s, 1, bw, f1[0..<1], hist[0..<6], st_big[..], out[..], work[..], false).status == Q4DeltaStatus.arithmetic;
+    qkv_q := [6] f32.[10, 10, 0, 0, 0, 0]; sa_z := [1] f32.[0];
+    st_one := [4] f32.[10, 0, 0, 0]; norm_big := [2] f32.[huge, 1]; wz_big := [2] f32.[20, 20];
+    bw = w; bw.wqkv = qkv_q[..]; bw.ssm_a = sa_z[..]; bw.ssm_norm = norm_big[..]; bw.wz = wz_big[..];
+    #assert q4_deltanet_forward(s, 1, bw, f1[0..<1], hist[0..<6], st_one[..], out[..], work[..], false).status == Q4DeltaStatus.arithmetic;
+    norm_med := [2] f32.[1e25f32, 1e25f32]; sout_big := [2] f32.[1e20f32, 1e20f32];
+    bw = w; bw.wqkv = qkv_q[..]; bw.ssm_a = sa_z[..]; bw.ssm_norm = norm_med[..]; bw.wz = wz_big[..]; bw.ssm_out = sout_big[..];
+    #assert q4_deltanet_forward(s, 1, bw, f1[0..<1], hist[0..<6], st_one[..], out[..], work[..], false).status == Q4DeltaStatus.arithmetic;
+
+    #assert out[0] == -7 && out[1] == -7;
+    for i: 0..<6 { #assert hist[i] == 2; }
+    for i: 0..<4 { #assert state[i] == 3; }
+}
