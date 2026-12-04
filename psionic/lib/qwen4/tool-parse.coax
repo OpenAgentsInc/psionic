@@ -1,0 +1,977 @@
+// Qwen4 streaming reasoning (<think>...</think>) & XML <tool_call> parser (#authority).
+// Mirrors upstream qwen4_detector.py and encoding_qwen4.py:
+//   - Adaptive (<think> prefilled), thinking-off (<think></think> prefilled), and raw-body modes
+//   - _partial_open_suffix holdback on <think>, </think>, and <tool_call> plus UTF-8 tail holdback
+//   - CRLF and LF newline handling in <tool_call> / <function=...> / <parameter=...>
+//   - JSON-Schema type inference & coercion (_schema_type + _decode_value) with raw-string fallback
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/qwen4/tool-parse.coax
+//   ./coax/bin/coax mutate psionic/lib/qwen4/tool-parse.coax --changed origin/main
+#load "@coax/json/json.coax";
+#authority;
+
+Q4P_OK       :: 0;
+Q4P_ERR_MODE :: 1;
+Q4P_ERR_JSON :: 2;
+Q4P_ERR_CAP  :: 3;
+
+Q4P_MODE_ADAPTIVE :: 0;
+Q4P_MODE_OFF      :: 1;
+Q4P_MODE_RAW      :: 2;
+
+Q4P_PHASE_RAW_START :: 0;
+Q4P_PHASE_THINK     :: 1;
+Q4P_PHASE_CONTENT   :: 2;
+Q4P_PHASE_TOOLS     :: 3;
+
+Q4P_SK_NONE    :: 0;
+Q4P_SK_STRING  :: 1;
+Q4P_SK_INTEGER :: 2;
+Q4P_SK_NUMBER  :: 3;
+Q4P_SK_BOOLEAN :: 4;
+Q4P_SK_OBJECT  :: 5;
+Q4P_SK_ARRAY   :: 6;
+Q4P_SK_NULL    :: 7;
+Q4P_SK_OTHER   :: 8;
+
+Q4P_MAX_PARAMS :: 64;
+Q4P_MAX_BODY   :: 32768;
+
+Q4ToolCallSpan :: struct {
+  name_off: int;
+  name_len: int;
+  args_off: int;
+  args_len: int;
+}
+
+Q4ParseState :: struct {
+  phase: int;
+  cursor: int;
+  content_base: int;
+  emitted_calls: int;
+  incomplete: bool;
+}
+
+Q4StepOut :: struct {
+  reasoning_off: int;
+  reasoning_len: int;
+  content_off: int;
+  content_len: int;
+  new_calls: int;
+  err: int;
+}
+
+// Format a parsed Jv node identically to Python json.dumps(v, ensure_ascii=False).
+q4p_json_dumps :: (o: [] Jo, d: Jv, at: int) #effects(all) {
+  if o[0].bad { return; }
+  k := jv_kind(d, at);
+  if k == JV_STRING { jo_requote(o, jv_raw(d, at)); return; }
+  if k != JV_ARRAY && k != JV_OBJECT { jo_put(o, jv_raw(d, at)); return; }
+  jo_byte(o, ifx k == JV_OBJECT then cast(u8) '{' else cast(u8) '[');
+  c := d.nodes[at].first;
+  first := true;
+  while c != -1 && !o[0].bad {
+    if !first { jo_put(o, ", "); }
+    first = false;
+    if k == JV_OBJECT {
+      jo_requote(o, jv_key(d, c));
+      jo_put(o, ": ");
+    }
+    q4p_json_dumps(o, d, c);
+    c = d.nodes[c].next;
+  }
+  jo_byte(o, ifx k == JV_OBJECT then cast(u8) '}' else cast(u8) ']');
+}
+
+// Length of longest non-empty proper prefix of tag that is a suffix of s[from..<s.count].
+q4p_partial_suffix :: (s: string, from: int, tag: string) -> int #export_c #effects(all) {
+  avail := s.count - from;
+  max_k := tag.count - 1;
+  if avail < max_k { max_k = avail; } // mutant: equivalent (when avail == max_k assigning max_k is a no-op)
+  for back: 0..<max_k {
+    k := max_k - back;
+    if s[s.count - k..<s.count] == tag[0..<k] { return k; }
+  }
+  return 0;
+}
+
+// Safe end offset in s[from..<limit] that does not split a trailing multi-byte UTF-8 character.
+q4p_utf8_safe_end :: (s: string, from: int, limit: int) -> int #effects(all) {
+  if limit < from { return from; } // mutant: equivalent (when limit == from, avail == 0 returns limit == from)
+  avail := limit - from;
+  if avail >= 1 && s[limit - 1] >= 0xc0 && s[limit - 1] < 0xf8 { return limit - 1; }
+  if avail >= 2 && (s[limit - 1] & 0xc0) == 0x80 && s[limit - 2] >= 0xe0 && s[limit - 2] < 0xf8 { return limit - 2; }
+  if avail >= 3 && (s[limit - 1] & 0xc0) == 0x80 && (s[limit - 2] & 0xc0) == 0x80 && s[limit - 3] >= 0xf0 && s[limit - 3] < 0xf8 { return limit - 3; }
+  return limit;
+}
+
+q4p_find :: (s: string, from: int, needle: string) -> int #effects(all) {
+  i := from;
+  while i + needle.count <= s.count {
+    if s[i..<i + needle.count] == needle { return i; }
+    i += 1;
+  }
+  return -1;
+}
+
+// Find earliest `pre + ("\n" | "\r\n") + post` at or after `from`, setting next_pos[0] to match end.
+q4p_find_crlf :: (s: string, from: int, pre: string, post: string, next_pos: [] int) -> int #effects(all) {
+  i := from;
+  while i + pre.count + 1 + post.count <= s.count {
+    if s[i..<i + pre.count] == pre {
+      p := i + pre.count;
+      nl := 0;
+      if s[p] == '\n' {
+        nl = 1;
+      } else if p + 2 + post.count <= s.count && s[p] == '\r' && s[p + 1] == '\n' {
+        nl = 2;
+      }
+      if nl > 0 && s[p + nl..<p + nl + post.count] == post {
+        next_pos[0] = p + nl + post.count;
+        return i;
+      }
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+q4p_ascii_ws :: (c: u8) -> bool #effects(all) {
+  return (c >= 9 && c <= 13) || c == ' ';
+}
+
+q4p_trim_ascii :: (s: string) -> string #effects(all) {
+  a := 0;
+  b := s.count;
+  while a < b && q4p_ascii_ws(s[a]) { a += 1; }
+  while b > a && q4p_ascii_ws(s[b - 1]) { b -= 1; }
+  return s[a..<b];
+}
+
+q4p_eq_ascii_ci :: (s: string, lower_kw: string) -> bool #effects(all) {
+  if s.count != lower_kw.count { return false; }
+  for i: 0..<s.count {
+    c := s[i];
+    lo := ifx (c >= 'A' && c <= 'Z') then c + 32 else c;
+    if lo != lower_kw[i] { return false; }
+  }
+  return true;
+}
+
+q4p_lower_kind :: (s: string) -> int #effects(all) {
+  if q4p_eq_ascii_ci(s, "string") { return Q4P_SK_STRING; }
+  if q4p_eq_ascii_ci(s, "integer") { return Q4P_SK_INTEGER; }
+  if q4p_eq_ascii_ci(s, "number") { return Q4P_SK_NUMBER; }
+  if q4p_eq_ascii_ci(s, "boolean") { return Q4P_SK_BOOLEAN; }
+  if q4p_eq_ascii_ci(s, "object") { return Q4P_SK_OBJECT; }
+  if q4p_eq_ascii_ci(s, "array") { return Q4P_SK_ARRAY; }
+  if q4p_eq_ascii_ci(s, "null") { return Q4P_SK_NULL; }
+  return Q4P_SK_OTHER;
+}
+
+q4p_is_plain_int_token :: (raw: string) -> bool #effects(all) {
+  for c: raw {
+    if c == '.' || c == 'e' || c == 'E' { return false; }
+  }
+  return true;
+}
+
+// Matches qwen4_detector.py _schema_type(schema)
+q4p_schema_type :: (d: Jv, snode: int, depth: int) -> int #effects(all) {
+  if depth > 8 || jv_kind(d, snode) != JV_OBJECT { return Q4P_SK_NONE; }
+  direct := jv_get(d, snode, "type");
+  dk := jv_kind(d, direct);
+  if dk == JV_STRING {
+    tb: [32] u8;
+    tl := jv_str(d, direct, tb[..]);
+    if tl == -1 { return Q4P_SK_OTHER; }
+    return q4p_lower_kind(cast(string) tb[0..<tl]);
+  }
+  if dk == JV_ARRAY {
+    item := d.nodes[direct].first;
+    while item != -1 {
+      if jv_kind(d, item) == JV_STRING {
+        tb: [32] u8;
+        tl := jv_str(d, item, tb[..]);
+        if tl != -1 {
+          s := cast(string) tb[0..<tl];
+          if s != "null" { return q4p_lower_kind(s); }
+        }
+      }
+      item = d.nodes[item].next;
+    }
+    return Q4P_SK_NULL;
+  }
+  for ukey: [2] string.["anyOf", "oneOf"] {
+    unode := jv_get(d, snode, ukey);
+    if jv_kind(d, unode) == JV_ARRAY {
+      ch := d.nodes[unode].first;
+      while ch != -1 {
+        ck := q4p_schema_type(d, ch, depth + 1);
+        if ck != Q4P_SK_NONE && ck != Q4P_SK_NULL { return ck; }
+        ch = d.nodes[ch].next;
+      }
+      return Q4P_SK_NONE;
+    }
+  }
+  if jv_get(d, snode, "properties") != -1 { return Q4P_SK_OBJECT; }
+  if jv_get(d, snode, "items") != -1 { return Q4P_SK_ARRAY; }
+  enode := jv_get(d, snode, "enum");
+  if jv_kind(d, enode) == JV_ARRAY {
+    has_val := false;
+    all_str := true;
+    all_bool := true;
+    all_int := true;
+    all_num := true;
+    ev := d.nodes[enode].first;
+    while ev != -1 {
+      ek := jv_kind(d, ev);
+      if ek != JV_NULL {
+        has_val = true;
+        if ek != JV_STRING { all_str = false; }
+        if ek != JV_TRUE && ek != JV_FALSE { all_bool = false; }
+        if ek != JV_NUMBER { all_int = false; all_num = false; }
+        else if !q4p_is_plain_int_token(jv_raw(d, ev)) { all_int = false; }
+      }
+      ev = d.nodes[ev].next;
+    }
+    if !has_val { return Q4P_SK_NULL; }
+    if all_str { return Q4P_SK_STRING; }
+    if all_bool { return Q4P_SK_BOOLEAN; }
+    if all_int { return Q4P_SK_INTEGER; }
+    if all_num { return Q4P_SK_NUMBER; }
+  }
+  return Q4P_SK_NONE;
+}
+
+// Convert validated JV_NUMBER raw text to canonical integer text if value is integral, else false.
+q4p_try_integral_number :: (raw: string, out: [] Jo) -> bool #effects(all) {
+  i := 0;
+  neg := false;
+  if raw[0] == '-' { neg = true; i = 1; }
+  digits: [128] u8;
+  nd := 0;
+  while i < raw.count && raw[i] != '.' && raw[i] != 'e' && raw[i] != 'E' {
+    if nd >= digits.count { return false; }
+    digits[nd] = raw[i];
+    nd += 1;
+    i += 1;
+  }
+  int_digits := nd;
+  if i < raw.count && raw[i] == '.' {
+    i += 1;
+    while i < raw.count && raw[i] != 'e' && raw[i] != 'E' {
+      if nd >= digits.count { return false; }
+      digits[nd] = raw[i];
+      nd += 1;
+      i += 1;
+    }
+  }
+  expon := 0;
+  if i < raw.count {
+    i += 1;
+    eneg := false;
+    if raw[i] == '-' { eneg = true; i += 1; }
+    else if raw[i] == '+' { i += 1; }
+    while i < raw.count {
+      expon = expon * 10 + cast(int) (raw[i] - '0');
+      if expon > 128 { return false; }
+      i += 1;
+    }
+    if eneg { expon = -expon; }
+  }
+  dec_pos := int_digits + expon;
+  if dec_pos > 128 { return false; }
+  check_from := ifx dec_pos > 0 then dec_pos else 0; // mutant: equivalent (dec_pos == 0 yields 0 in both branches)
+  for k: check_from..<nd {
+    if digits[k] != '0' { return false; }
+  }
+  limit_int := ifx dec_pos < nd then dec_pos else nd; // mutant: equivalent (dec_pos == nd yields nd in both branches)
+  first_nz := 0;
+  while first_nz < limit_int && digits[first_nz] == '0' { first_nz += 1; } // mutant: equivalent (when first_nz == limit_int, first_nz >= limit_int holds below without reading digits)
+  if first_nz >= limit_int {
+    jo_byte(out, '0');
+    return true;
+  }
+  if neg { jo_byte(out, '-'); }
+  for k: first_nz..<limit_int { jo_byte(out, digits[k]); }
+  for z: nd..<dec_pos { jo_byte(out, '0'); }
+  return true;
+}
+
+// Matches qwen4_detector.py _decode_value(raw, schema) and writes JSON value into out.
+q4p_decode_value :: (o: [] Jo, raw: string, kind: int, vnodes: [] JvNode) #effects(all) {
+  if kind == Q4P_SK_STRING {
+    jo_quoted(o, raw);
+    return;
+  }
+  vd: [1] Jv;
+  if !jv_parse(vd[..], raw, vnodes) {
+    jo_quoted(o, raw);
+    return;
+  }
+  vk := jv_kind(vd[0], 0);
+  if kind == Q4P_SK_INTEGER {
+    if vk != JV_NUMBER || !q4p_try_integral_number(jv_raw(vd[0], 0), o) {
+      jo_quoted(o, raw);
+    }
+    return;
+  }
+  if kind == Q4P_SK_NUMBER {
+    if vk == JV_NUMBER { q4p_json_dumps(o, vd[0], 0); }
+    else { jo_quoted(o, raw); }
+    return;
+  }
+  if kind == Q4P_SK_BOOLEAN {
+    if vk == JV_TRUE || vk == JV_FALSE { q4p_json_dumps(o, vd[0], 0); }
+    else { jo_quoted(o, raw); }
+    return;
+  }
+  if kind == Q4P_SK_OBJECT {
+    if vk == JV_OBJECT { q4p_json_dumps(o, vd[0], 0); }
+    else { jo_quoted(o, raw); }
+    return;
+  }
+  if kind == Q4P_SK_ARRAY {
+    if vk == JV_ARRAY { q4p_json_dumps(o, vd[0], 0); }
+    else { jo_quoted(o, raw); }
+    return;
+  }
+  if kind == Q4P_SK_NULL {
+    if vk == JV_NULL { jo_put(o, "null"); }
+    else { jo_quoted(o, raw); }
+    return;
+  }
+  q4p_json_dumps(o, vd[0], 0);
+}
+
+// Find properties object node for function_name in tools doc, or -1.
+q4p_find_properties :: (td: Jv, has_tools: bool, fn_name: string) -> int #effects(all) {
+  if !has_tools { return -1; }
+  t := td.nodes[0].first;
+  while t != -1 {
+    if jv_kind(td, t) == JV_OBJECT {
+      ty := jv_get(td, t, "type");
+      if jv_raw_eq(jv_raw(td, ty), "function") {
+        fn := jv_get(td, t, "function");
+        nm := jv_get(td, fn, "name");
+        if jv_kind(td, nm) == JV_STRING && jv_raw_eq(jv_raw(td, nm), fn_name) {
+          params := jv_get(td, fn, "parameters");
+          props := jv_get(td, params, "properties");
+          return ifx jv_kind(td, props) == JV_OBJECT then props else -1;
+        }
+      }
+    }
+    t = td.nodes[t].next;
+  }
+  return -1;
+}
+
+// Parse one <function=NAME> BODY, emitting name & JSON arguments into ob and writing Q4ToolCallSpan to out_span[0].
+q4p_decode_call :: (
+  name: string,
+  body_raw: string,
+  td: Jv,
+  has_tools: bool,
+  vnodes: [] JvNode,
+  ob: [] Jo,
+  out_span: [] Q4ToolCallSpan
+) #effects(all) {
+  norm_buf: [Q4P_MAX_BODY] u8;
+  nb := 0;
+  bi := 0;
+  while bi < body_raw.count {
+    if nb >= norm_buf.count { ob[0].bad = true; return; }
+    if body_raw[bi] == '\r' && bi + 1 < body_raw.count && body_raw[bi + 1] == '\n' {
+      norm_buf[nb] = '\n';
+      nb += 1;
+      bi += 2;
+    } else {
+      norm_buf[nb] = body_raw[bi];
+      nb += 1;
+      bi += 1;
+    }
+  }
+  body := cast(string) norm_buf[0..<nb];
+
+  k_offs: [Q4P_MAX_PARAMS] int;
+  k_lens: [Q4P_MAX_PARAMS] int;
+  v_offs: [Q4P_MAX_PARAMS] int;
+  v_lens: [Q4P_MAX_PARAMS] int;
+  n_params := 0;
+
+  p := 0;
+  param_open := "<parameter=";
+  param_close := "\n</parameter>";
+  while p + param_open.count < body.count { // mutant: equivalent (when p + 11 == body.count, k_start == body.count cannot contain ">\n")
+    at_line_start := p == 0 || body[p - 1] == '\n';
+    if at_line_start && body[p..<p + param_open.count] == param_open {
+      k_start := p + param_open.count;
+      gt_nl := q4p_find(body, k_start, ">\n");
+      if gt_nl < k_start { break; }
+      v_start := gt_nl + 2;
+      c_pos := q4p_find(body, v_start, param_close);
+      if c_pos < v_start { break; }
+      key_s := body[k_start..<gt_nl];
+      existing := -1;
+      for ei: 0..<n_params {
+        if body[k_offs[ei]..<k_offs[ei] + k_lens[ei]] == key_s { existing = ei; break; }
+      }
+      if existing != -1 {
+        v_offs[existing] = v_start;
+        v_lens[existing] = c_pos - v_start;
+      } else {
+        if n_params >= Q4P_MAX_PARAMS { ob[0].bad = true; return; }
+        k_offs[n_params] = k_start;
+        k_lens[n_params] = gt_nl - k_start;
+        v_offs[n_params] = v_start;
+        v_lens[n_params] = c_pos - v_start;
+        n_params += 1;
+      }
+      p = c_pos + param_close.count;
+    } else {
+      p += 1;
+    }
+  }
+
+  name_off := ob[0].n;
+  jo_put(ob, name);
+  name_len := ob[0].n - name_off;
+
+  props_node := q4p_find_properties(td, has_tools, name);
+  args_off := ob[0].n;
+  jo_byte(ob, '{');
+  for pi: 0..<n_params {
+    if pi > 0 { jo_put(ob, ", "); }
+    key_s := body[k_offs[pi]..<k_offs[pi] + k_lens[pi]];
+    val_s := body[v_offs[pi]..<v_offs[pi] + v_lens[pi]];
+    jo_quoted(ob, key_s);
+    jo_put(ob, ": ");
+    prop_schema := jv_get(td, props_node, key_s);
+    kind := q4p_schema_type(td, prop_schema, 0);
+    q4p_decode_value(ob, val_s, kind, vnodes);
+  }
+  jo_byte(ob, '}');
+  args_len := ob[0].n - args_off;
+
+  out_span[0] = Q4ToolCallSpan.{name_off = name_off, name_len = name_len, args_off = args_off, args_len = args_len};
+}
+
+q4_parse_init :: (st: [] Q4ParseState, mode: int) -> int #export_c #effects(all) {
+  if st.count < 1 { return Q4P_ERR_CAP; }
+  if mode == Q4P_MODE_ADAPTIVE {
+    st[0] = Q4ParseState.{phase = Q4P_PHASE_THINK};
+    return Q4P_OK;
+  }
+  if mode == Q4P_MODE_OFF {
+    st[0] = Q4ParseState.{phase = Q4P_PHASE_CONTENT};
+    return Q4P_OK;
+  }
+  if mode == Q4P_MODE_RAW {
+    st[0] = Q4ParseState.{phase = Q4P_PHASE_RAW_START};
+    return Q4P_OK;
+  }
+  st[0] = Q4ParseState.{};
+  return Q4P_ERR_MODE;
+}
+
+// Streaming increment (or final flush when is_final=true) over accumulated assistant text `acc`.
+q4_parse_step :: (
+  st: [] Q4ParseState,
+  acc: string,
+  tools_json: string,
+  is_final: bool,
+  jnodes: [] JvNode,
+  out_calls: [] Q4ToolCallSpan,
+  out_call_bytes: [] u8,
+  out_step: [] Q4StepOut
+) -> int #export_c #effects(all) {
+  if st.count < 1 || out_step.count < 1 {
+    if out_step.count >= 1 { out_step[0] = Q4StepOut.{err = Q4P_ERR_CAP}; }
+    return Q4P_ERR_CAP;
+  }
+  out_step[0] = Q4StepOut.{};
+
+  has_tools := false;
+  td: [1] Jv;
+  used_nodes: int;
+  if tools_json.count > 0 {
+    if !jv_parse(td[..], tools_json, jnodes) {
+      out_step[0] = Q4StepOut.{err = Q4P_ERR_JSON};
+      return Q4P_ERR_JSON;
+    }
+    used_nodes = td[0].count;
+    tk := jv_kind(td[0], 0);
+    if tk == JV_ARRAY { has_tools = true; }
+    else if tk != JV_NULL {
+      out_step[0] = Q4StepOut.{err = Q4P_ERR_JSON};
+      return Q4P_ERR_JSON;
+    }
+  }
+  vnodes := jnodes[used_nodes..<jnodes.count];
+
+  think_open := "<think>";
+  think_close := "</think>";
+  tool_open := "<tool_call>";
+
+  // Phase 0: Raw start (decide whether acc begins with <think>)
+  if st[0].phase == Q4P_PHASE_RAW_START {
+    if acc.count >= think_open.count && acc[0..<think_open.count] == think_open {
+      st[0].phase = Q4P_PHASE_THINK;
+      st[0].cursor = think_open.count;
+    } else if !is_final && acc.count < think_open.count && think_open[0..<acc.count] == acc { // mutant: equivalent (acc.count == think_open.count with acc == think_open already matched first branch)
+      return Q4P_OK;
+    } else {
+      st[0].phase = Q4P_PHASE_CONTENT;
+    }
+  }
+
+  // Phase 1: Inside <think>...</think>
+  if st[0].phase == Q4P_PHASE_THINK {
+    close_pos := q4p_find(acc, st[0].cursor, think_close);
+    if close_pos == -1 {
+      if is_final {
+        st[0].incomplete = true;
+        out_step[0].reasoning_off = st[0].cursor;
+        out_step[0].reasoning_len = acc.count - st[0].cursor;
+        st[0].cursor = acc.count;
+        return Q4P_OK;
+      }
+      hold := q4p_partial_suffix(acc, st[0].cursor, think_close);
+      safe := q4p_utf8_safe_end(acc, st[0].cursor, acc.count - hold);
+      out_step[0].reasoning_off = st[0].cursor;
+      out_step[0].reasoning_len = safe - st[0].cursor;
+      st[0].cursor = safe;
+      return Q4P_OK;
+    }
+    out_step[0].reasoning_off = st[0].cursor;
+    out_step[0].reasoning_len = close_pos - st[0].cursor;
+    after_think := close_pos + think_close.count;
+    st[0].phase = Q4P_PHASE_CONTENT;
+    st[0].content_base = after_think;
+    st[0].cursor = after_think;
+  }
+
+  // Phase 2: Normal assistant content before first <tool_call>
+  if st[0].phase == Q4P_PHASE_CONTENT {
+    open_pos := q4p_find(acc, st[0].content_base, tool_open);
+    if open_pos == -1 {
+      if is_final {
+        out_step[0].content_off = st[0].cursor;
+        out_step[0].content_len = acc.count - st[0].cursor;
+        st[0].cursor = acc.count;
+        return Q4P_OK;
+      }
+      hold := q4p_partial_suffix(acc, st[0].content_base, tool_open);
+      safe := q4p_utf8_safe_end(acc, st[0].cursor, acc.count - hold);
+      out_step[0].content_off = st[0].cursor;
+      out_step[0].content_len = safe - st[0].cursor;
+      st[0].cursor = safe;
+      return Q4P_OK;
+    }
+    out_step[0].content_off = st[0].cursor;
+    out_step[0].content_len = open_pos - st[0].cursor;
+    st[0].cursor = open_pos;
+    st[0].phase = Q4P_PHASE_TOOLS;
+  }
+
+  // Phase 3: Tool call scanning from first <tool_call> at st[0].cursor
+  ob: [1] Jo;
+  jo_start(ob[..], out_call_bytes);
+  scan := st[0].cursor;
+  valid_idx: int;
+  new_calls: int;
+  last_match_end := st[0].cursor;
+
+  while true {
+    name_start: [1] int;
+    open_at := q4p_find_crlf(acc, scan, tool_open, "<function=", name_start[..]);
+    if open_at < scan { break; }
+    body_start: [1] int;
+    gt_pos := q4p_find_crlf(acc, name_start[0], ">", "", body_start[..]);
+    if gt_pos < name_start[0] { break; }
+    next_scan: [1] int;
+    close_pos := q4p_find_crlf(acc, body_start[0], "</function>", "</tool_call>", next_scan[..]);
+    if close_pos < body_start[0] { break; }
+
+    last_match_end = next_scan[0];
+    trimmed_name := q4p_trim_ascii(acc[name_start[0]..<gt_pos]);
+    if trimmed_name.count > 0 {
+      if valid_idx >= st[0].emitted_calls {
+        if new_calls >= out_calls.count {
+          out_step[0].err = Q4P_ERR_CAP;
+          return Q4P_ERR_CAP;
+        }
+        span: [1] Q4ToolCallSpan;
+        q4p_decode_call(trimmed_name, acc[body_start[0]..<close_pos], td[0], has_tools, vnodes, ob[..], span[..]);
+        if ob[0].bad {
+          out_step[0].err = Q4P_ERR_CAP;
+          return Q4P_ERR_CAP;
+        }
+        out_calls[new_calls] = span[0];
+        new_calls += 1;
+      }
+      valid_idx += 1;
+    }
+    scan = next_scan[0];
+  }
+
+  st[0].emitted_calls += new_calls;
+  out_step[0].new_calls = new_calls;
+
+  if is_final && q4p_find(acc, last_match_end, tool_open) != -1 {
+    st[0].incomplete = true;
+  }
+
+  return Q4P_OK;
+}
+
+// ---------------------------------------------------------------------------
+// #test and #forall authority checks
+// ---------------------------------------------------------------------------
+
+#forall "ASCII whitespace and case-insensitive equality boundaries" b: 0..<128 {
+  c := cast(u8) b;
+  #assert q4p_ascii_ws(c) == ((b >= 9 && b <= 13) || b == 32);
+  one := [1] u8.[c];
+  #assert q4p_eq_ascii_ci(cast(string) one[..], "a") == (b == 'a' || b == 'A');
+  #assert q4p_eq_ascii_ci(cast(string) one[..], "z") == (b == 'z' || b == 'Z');
+}
+
+#test "q4p_lower_kind covers ASCII '[' vs 'Z' boundary, empty, non-matching lengths, and keywords" {
+  #assert !q4p_eq_ascii_ci("[", "{") && !q4p_eq_ascii_ci("@", "`");
+  #assert q4p_lower_kind("") == Q4P_SK_OTHER && q4p_lower_kind("a") == Q4P_SK_OTHER;
+  #assert q4p_lower_kind("STRING") == Q4P_SK_STRING && q4p_lower_kind("string") == Q4P_SK_STRING;
+  #assert q4p_lower_kind("INTEGER") == Q4P_SK_INTEGER && q4p_lower_kind("NUMBER") == Q4P_SK_NUMBER;
+  #assert q4p_lower_kind("BOOLEAN") == Q4P_SK_BOOLEAN && q4p_lower_kind("OBJECT") == Q4P_SK_OBJECT;
+  #assert q4p_lower_kind("ARRAY") == Q4P_SK_ARRAY && q4p_lower_kind("NULL") == Q4P_SK_NULL;
+  #assert q4p_lower_kind("strinZ") == Q4P_SK_OTHER;
+}
+
+#test "partial suffix holdback matches every proper prefix of <tool_call> and </think>" {
+  #assert q4p_partial_suffix("", 0, "<tool_call>") == 0;
+  #assert q4p_partial_suffix("hello", 0, "<tool_call>") == 0;
+  #assert q4p_partial_suffix("hello<", 0, "<tool_call>") == 1;
+  #assert q4p_partial_suffix("hello<tool_", 0, "<tool_call>") == 6;
+  #assert q4p_partial_suffix("hello<tool_call", 0, "<tool_call>") == 10;
+  #assert q4p_partial_suffix("<tool_call>", 0, "<tool_call>") == 0;
+  #assert q4p_partial_suffix("<tool_call", 0, "<tool_call>") == 10;
+  #assert q4p_partial_suffix("<tool_call", 5, "<tool_call>") == 0;
+  #assert q4p_partial_suffix("xx</thi", 2, "</think>") == 5;
+}
+
+#test "UTF-8 tail holdback keeps incomplete 2, 3, and 4 byte codepoints across exact lead and continuation ranges" {
+  raw := [11] u8.['a', 0xc3, 0xa9, 0xe0, 0xa0, 0x80, 0xf0, 0x9f, 0x9a, 0x80, '!'];
+  s := cast(string) raw[..];
+  #assert q4p_utf8_safe_end(s, 3, 2) == 3 && q4p_utf8_safe_end(s, 3, 3) == 3;
+  #assert q4p_utf8_safe_end(s, 0, 1) == 1;
+  #assert q4p_utf8_safe_end(s, 0, 2) == 1 && q4p_utf8_safe_end(s, 0, 3) == 3;
+  #assert q4p_utf8_safe_end(s, 0, 4) == 3 && q4p_utf8_safe_end(s, 0, 5) == 3 && q4p_utf8_safe_end(s, 0, 6) == 6;
+  #assert q4p_utf8_safe_end(s, 0, 7) == 6 && q4p_utf8_safe_end(s, 0, 8) == 6 && q4p_utf8_safe_end(s, 0, 9) == 6 && q4p_utf8_safe_end(s, 0, 10) == 10;
+  #assert q4p_utf8_safe_end(s, 0, 11) == 11;
+
+  leads := [8] u8.[0xbf, 0xc0, 0xdf, 0xe0, 0xef, 0xf0, 0xf7, 0xf8];
+  expected_1 := [8] int.[1, 0, 0, 0, 0, 0, 0, 1];
+  for idx: 0..<8 {
+    one := [1] u8.[leads[idx]];
+    #assert q4p_utf8_safe_end(cast(string) one[..], 0, 1) == expected_1[idx];
+  }
+  // 2-byte cases: [lead, cont] vs [lead, non-cont]
+  expected_2 := [8] int.[2, 2, 2, 0, 0, 0, 0, 2];
+  for idx: 0..<8 {
+    two := [2] u8.[leads[idx], 0x80];
+    #assert q4p_utf8_safe_end(cast(string) two[..], 0, 2) == expected_2[idx];
+  }
+  // 3-byte cases: [lead, cont, cont]
+  expected_3 := [8] int.[3, 3, 3, 3, 3, 0, 0, 3];
+  for idx: 0..<8 {
+    three := [3] u8.[leads[idx], 0x80, 0x80];
+    #assert q4p_utf8_safe_end(cast(string) three[..], 0, 3) == expected_3[idx];
+  }
+  // Non-zero `from` cutting off lookback (avail == 1, 2)
+  #assert q4p_utf8_safe_end(s, 7, 8) == 8 && q4p_utf8_safe_end(s, 7, 9) == 9;
+  bad_cont2 := [2] u8.[0xe0, 0x41];
+  bad_cont3a := [3] u8.[0xf0, 0x41, 0x80];
+  bad_cont3b := [3] u8.[0xf0, 0x80, 0x41];
+  good_cont2 := [2] u8.[0xe0, 0x81];
+  good_cont3a := [3] u8.[0xf0, 0x81, 0x80];
+  good_cont3b := [3] u8.[0xf0, 0x80, 0x81];
+  #assert q4p_utf8_safe_end(cast(string) bad_cont2[..], 0, 2) == 2;
+  #assert q4p_utf8_safe_end(cast(string) bad_cont3a[..], 0, 3) == 3;
+  #assert q4p_utf8_safe_end(cast(string) bad_cont3b[..], 0, 3) == 3;
+  #assert q4p_utf8_safe_end(cast(string) good_cont2[..], 0, 2) == 0;
+  #assert q4p_utf8_safe_end(cast(string) good_cont3a[..], 0, 3) == 0;
+  #assert q4p_utf8_safe_end(cast(string) good_cont3b[..], 0, 3) == 0;
+}
+
+#test "q4p_find_crlf validates empty strings and exact LF/CRLF boundaries" {
+  np: [1] int;
+  #assert q4p_find_crlf("", 0, "ab", "", np[..]) == -1;
+  #assert q4p_find_crlf("a", 0, "a", "", np[..]) == -1;
+  #assert q4p_find_crlf("a\n", 0, "a", "bc", np[..]) == -1;
+  #assert q4p_find_crlf("xx", 1, "a", "bc", np[..]) == -1;
+  #assert q4p_find_crlf("xx", 2, "a", "", np[..]) == -1;
+  #assert q4p_find_crlf("a\nb", 0, "a", "b", np[..]) == 0 && np[0] == 3;
+  #assert q4p_find_crlf("a\r\nb", 0, "a", "b", np[..]) == 0 && np[0] == 4;
+  #assert q4p_find_crlf("a\rb", 0, "a", "b", np[..]) == -1;
+  #assert q4p_find_crlf("abx", 0, "a", "b", np[..]) == -1;
+  #assert q4p_find_crlf("a\r\n", 0, "a", "b", np[..]) == -1;
+  #assert q4p_find_crlf("a\nb", 1, "a", "b", np[..]) == -1;
+  #assert q4p_find_crlf("x\nb", 0, "a", "b", np[..]) == -1;
+  #assert q4p_find_crlf("a\nx", 0, "a", "b", np[..]) == -1;
+  #assert q4p_find_crlf("xxa\r\nb", 1, "a", "b", np[..]) == 2 && np[0] == 6;
+  #assert q4p_find_crlf("xxa\rb", 1, "a", "b", np[..]) == -1;
+  #assert q4p_find("abc", 0, "c") == 2 && q4p_find("abc", 0, "d") == -1;
+}
+
+#test "q4p_try_integral_number handles signs, E/e exponents, 3 leading zeros, and exact bounds" {
+  buf: [256] u8;
+  o: [1] Jo;
+  good := [12] string.["0", "-0", "0.00", "-42.0", "1.5e2", "1.5E+2", "2E2", "0.007e3", "150e-1", "0e-128", "1e127", "0.0e1"];
+  want := [12] string.["0", "0", "0", "-42", "150", "150", "200", "7", "15", "0", "10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", "0"];
+  for idx: 0..<12 {
+    jo_start(o[..], buf[..]);
+    #assert q4p_try_integral_number(good[idx], o[..]) && jo_text(o[..]) == want[idx];
+  }
+  bad := [6] string.["3.5", "0.1", "1e-1", "0e-129", "0e129", "1e128"];
+  for s: bad {
+    jo_start(o[..], buf[..]);
+    #assert !q4p_try_integral_number(s, o[..]) && o[0].n == 0;
+  }
+  d129: [132] u8;
+  for i: 0..<129 { d129[i] = '1'; }
+  jo_start(o[..], buf[..]);
+  #assert q4p_try_integral_number(cast(string) d129[0..<128], o[..]) && o[0].n == 128;
+  jo_start(o[..], buf[..]);
+  #assert !q4p_try_integral_number(cast(string) d129[0..<129], o[..]);
+  d129[0] = '1'; d129[1] = '.';
+  for i: 2..<130 { d129[i] = '0'; }
+  jo_start(o[..], buf[..]);
+  #assert !q4p_try_integral_number(cast(string) d129[0..<130], o[..]);
+}
+
+#test "streaming adaptive, off, and raw modes split <think>, hold back tags across multiple chunks, and stream 3 calls" {
+  jnodes: [256] JvNode;
+  calls: [8] Q4ToolCallSpan;
+  cbuf: [1024] u8;
+  step: [1] Q4StepOut;
+  st: [1] Q4ParseState;
+
+  #assert q4_parse_init(st[0..<0], Q4P_MODE_ADAPTIVE) == Q4P_ERR_CAP;
+  st[0].cursor = 77;
+  #assert q4_parse_init(st[..], 3) == Q4P_ERR_MODE && st[0].cursor == 0;
+  #assert q4_parse_init(st[..], -1) == Q4P_ERR_MODE;
+
+  #assert q4_parse_init(st[..], Q4P_MODE_ADAPTIVE) == Q4P_OK;
+  full := "use <tool_call> soon</think>Hello world <tool_call>\r\n<function= run_cmd >\r\n<parameter=cmd>\r\necho 1\r\nline 2\r\n</parameter>\r\n</function>\r\n</tool_call>\n<tool_call>\n<function=second>\n<parameter=>\n\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=third>\n<parameter=x>\n7\n</parameter>\n</function>\n</tool_call>";
+  // Reasoning chunk 1: "use <tool_call> " (16 bytes)
+  step[0].new_calls = 99;
+  #assert q4_parse_step(st[..], full[0..<16], "", false, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert step[0].new_calls == 0 && step[0].reasoning_off == 0 && step[0].reasoning_len == 16;
+  // Reasoning chunk 2 (with st[0].cursor == 16 > 0 AND hold == 5 "</thi"!): "use <tool_call> soon</thi" (25 bytes)
+  #assert q4_parse_step(st[..], full[0..<25], "", false, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert step[0].reasoning_off == 16 && step[0].reasoning_len == 4 && full[16..<20] == "soon";
+  // Content chunk 1: closes </think> at 20..28, emits "Hello " (28..34)
+  #assert q4_parse_step(st[..], full[0..<34], "", false, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert step[0].reasoning_len == 0 && step[0].content_off == 28 && step[0].content_len == 6;
+  // Content chunk 2 (with st[0].cursor == 34 > 28 AND hold == 6 "<tool_"): "Hello world <tool_" (46 bytes)
+  #assert q4_parse_step(st[..], full[0..<46], "", false, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert step[0].content_off == 34 && step[0].content_len == 6 && full[34..<40] == "world ";
+  // Tool header incomplete (open_pos == 40, no ">\r\n" yet): sets st[0].cursor = 40, phase = PHASE_TOOLS
+  #assert q4_parse_step(st[..], full[0..<68], "", false, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert st[0].phase == Q4P_PHASE_TOOLS && st[0].cursor == 40 && step[0].content_len == 0 && step[0].new_calls == 0;
+  // Tool body incomplete (has ">\r\n", no "</function>\r\n</tool_call>")
+  #assert q4_parse_step(st[..], full[0..<100], "", false, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert step[0].new_calls == 0;
+  // First 2 calls complete, 3rd call incomplete
+  #assert q4_parse_step(st[..], full[0..<245], "", false, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert step[0].new_calls == 2 && st[0].emitted_calls == 2;
+  #assert cast(string) cbuf[calls[0].name_off..<calls[0].name_off + calls[0].name_len] == "run_cmd";
+  #assert cast(string) cbuf[calls[0].args_off..<calls[0].args_off + calls[0].args_len] == "{\"cmd\": \"echo 1\\nline 2\"}";
+  #assert cast(string) cbuf[calls[1].name_off..<calls[1].name_off + calls[1].name_len] == "second";
+  #assert cast(string) cbuf[calls[1].args_off..<calls[1].args_off + calls[1].args_len] == "{\"\": \"\"}";
+  // 3rd call completes
+  #assert q4_parse_step(st[..], full, "", true, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert step[0].new_calls == 1 && st[0].emitted_calls == 3 && !st[0].incomplete;
+  #assert cast(string) cbuf[calls[0].name_off..<calls[0].name_off + calls[0].name_len] == "third";
+  #assert cast(string) cbuf[calls[0].args_off..<calls[0].args_off + calls[0].args_len] == "{\"x\": 7}";
+}
+
+#test "thinking off and raw modes handle exact 7-byte think boundaries and double-finish idempotence" {
+  jnodes: [128] JvNode;
+  calls: [4] Q4ToolCallSpan;
+  cbuf: [512] u8;
+  step: [1] Q4StepOut;
+  st: [1] Q4ParseState;
+
+  // Mode OFF: flush held-back "<tool" on finish, then calling finish again emits 0 (kills st[0].cursor = acc.count removal!)
+  #assert q4_parse_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  txt := "ok <tool";
+  #assert q4_parse_step(st[..], txt, "null", false, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert q4_parse_step(st[..], txt, "null", true, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert step[0].content_off == 3 && step[0].content_len == 5 && !st[0].incomplete;
+  #assert q4_parse_step(st[..], txt, "null", true, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert step[0].content_len == 0;
+
+  // Mode RAW: 7-byte non-"<think>" ("<thinkX") enters content immediately (kills >= vs > and < vs <= on think_open.count == 7!)
+  #assert q4_parse_init(st[..], Q4P_MODE_RAW) == Q4P_OK;
+  #assert q4_parse_step(st[..], "<thinkX", "", false, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert st[0].phase == Q4P_PHASE_CONTENT && step[0].content_len == 7;
+
+  #assert q4_parse_init(st[..], Q4P_MODE_RAW) == Q4P_OK;
+  #assert q4_parse_step(st[..], "<think>", "", false, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert st[0].phase == Q4P_PHASE_THINK && st[0].cursor == 7;
+
+  #assert q4_parse_init(st[..], Q4P_MODE_RAW) == Q4P_OK;
+  raw1 := "<think>r</think>c";
+  #assert q4_parse_step(st[..], raw1, "", true, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert raw1[step[0].reasoning_off..<step[0].reasoning_off + step[0].reasoning_len] == "r";
+  #assert raw1[step[0].content_off..<step[0].content_off + step[0].content_len] == "c";
+
+  #assert q4_parse_init(st[..], Q4P_MODE_RAW) == Q4P_OK;
+  #assert q4_parse_step(st[..], "<thi", "", false, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert st[0].phase == Q4P_PHASE_RAW_START && step[0].content_len == 0;
+  #assert q4_parse_step(st[..], "<thi", "", true, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert step[0].content_len == 4 && !st[0].incomplete;
+
+  // Incomplete think + second finish call emits 0 (kills st[0].cursor = acc.count removal in PHASE_THINK!)
+  #assert q4_parse_init(st[..], Q4P_MODE_ADAPTIVE) == Q4P_OK;
+  #assert q4_parse_step(st[..], "ab", "", false, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert q4_parse_step(st[..], "abcd", "", true, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert st[0].incomplete && step[0].reasoning_off == 2 && step[0].reasoning_len == 2;
+  #assert q4_parse_step(st[..], "abcd", "", true, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert step[0].reasoning_len == 0;
+
+  #assert q4_parse_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_parse_step(st[..], "ab", "", false, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert q4_parse_step(st[..], "abcd<tool_call>\n<function=unclosed", "", true, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert st[0].incomplete && st[0].cursor == 4 && step[0].content_off == 2 && step[0].content_len == 2 && step[0].new_calls == 0;
+
+  #assert q4_parse_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_parse_step(st[..], "<tool_call>\n<function=f>\n</function>\n</tool_call><tool_call>", "", true, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert st[0].incomplete && step[0].new_calls == 1;
+}
+
+#test "q4p_find_properties, schema inference, enum coercion, duplicate index-0 param, and CRLF edge cases" {
+  jnodes: [512] JvNode;
+  calls: [8] Q4ToolCallSpan;
+  cbuf: [2048] u8;
+  step: [1] Q4StepOut;
+  st: [1] Q4ParseState;
+
+  snodes: [128] JvNode; sd: [1] Jv;
+  #assert jv_parse(sd[..], "[]", snodes[..]);
+  #assert q4p_find_properties(sd[0], false, "f") == -1 && q4p_find_properties(sd[0], true, "f") == -1;
+  // Function with non-string name `true` must NOT match fn_name `"true"`!
+  #assert jv_parse(sd[..], "[{\"type\":\"function\",\"function\":{\"name\":true,\"parameters\":{\"properties\":{}}}}]", snodes[..]);
+  #assert q4p_find_properties(sd[0], true, "true") == -1;
+  #assert jv_parse(sd[..], "[{\"type\":\"function\",\"function\":{\"name\":\"noprops\",\"parameters\":{\"properties\":123}}}]", snodes[..]);
+  #assert q4p_find_properties(sd[0], true, "noprops") == -1 && q4p_find_properties(sd[0], true, "missing") == -1;
+
+  // Schema edge cases: empty anyOf, depth+1 at depth=8, mixed boolean+string enum, false-only enum
+  #assert jv_parse(sd[..], "{\"anyOf\":[]}", snodes[..]);
+  #assert q4p_schema_type(sd[0], 0, 0) == Q4P_SK_NONE;
+  #assert jv_parse(sd[..], "{\"anyOf\":[{\"type\":\"object\"}]}", snodes[..]);
+  #assert q4p_schema_type(sd[0], 0, 7) == Q4P_SK_OBJECT && q4p_schema_type(sd[0], 0, 8) == Q4P_SK_NONE;
+  #assert jv_parse(sd[..], "{\"type\":\"string\"}", snodes[..]);
+  #assert q4p_schema_type(sd[0], 0, 8) == Q4P_SK_STRING && q4p_schema_type(sd[0], 0, 9) == Q4P_SK_NONE && q4p_schema_type(sd[0], -1, 0) == Q4P_SK_NONE;
+  #assert jv_parse(sd[..], "{\"type\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}", snodes[..]);
+  #assert q4p_schema_type(sd[0], 0, 0) == Q4P_SK_OTHER;
+  #assert jv_parse(sd[..], "{\"type\":[123,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"boolean\"]}", snodes[..]);
+  #assert q4p_schema_type(sd[0], 0, 0) == Q4P_SK_BOOLEAN;
+  #assert jv_parse(sd[..], "{\"enum\":[null,\"a\"]}", snodes[..]);
+  #assert q4p_schema_type(sd[0], 0, 0) == Q4P_SK_STRING;
+  #assert jv_parse(sd[..], "{\"enum\":[true,\"a\"]}", snodes[..]);
+  #assert q4p_schema_type(sd[0], 0, 0) == Q4P_SK_NONE;
+  #assert jv_parse(sd[..], "{\"enum\":[false]}", snodes[..]);
+  #assert q4p_schema_type(sd[0], 0, 0) == Q4P_SK_BOOLEAN;
+  #assert jv_parse(sd[..], "{\"enum\":[1.5]}", snodes[..]);
+  #assert q4p_schema_type(sd[0], 0, 0) == Q4P_SK_NUMBER;
+  #assert jv_parse(sd[..], "{\"enum\":[1e2]}", snodes[..]);
+  #assert q4p_schema_type(sd[0], 0, 0) == Q4P_SK_NUMBER;
+  #assert jv_parse(sd[..], "{\"enum\":[1E2]}", snodes[..]);
+  #assert q4p_schema_type(sd[0], 0, 0) == Q4P_SK_NUMBER;
+  #assert jv_parse(sd[..], "{\"enum\":[null]}", snodes[..]);
+  #assert q4p_schema_type(sd[0], 0, 0) == Q4P_SK_NULL;
+
+  tools := "[123,{\"type\":\"other\"},{\"type\":\"function\",\"function\":{\"name\":123}},{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{\"s\":{\"type\":\"STRING\"},\"i\":{\"type\":[\"null\",\"integer\"]},\"n\":{\"anyOf\":[{},{\"type\":\"null\"},{\"type\":\"number\"}]},\"bf\":{\"type\":\"boolean\"},\"bt\":{\"oneOf\":[{\"enum\":[true,false]}]},\"o\":{\"properties\":{\"k\":{\"type\":\"string\"}}},\"a\":{\"items\":{\"type\":\"integer\"}},\"nl\":{\"type\":[\"null\"]},\"es\":{\"enum\":[\"x\",\"y\"]},\"ei\":{\"enum\":[1,2]},\"en\":{\"enum\":[1.5]},\"enull\":{\"enum\":[null]},\"u\":{\"anyOf\":[{\"type\":\"null\"}]},\"deep\":{\"anyOf\":[{\"anyOf\":[{\"anyOf\":[{\"anyOf\":[{\"anyOf\":[{\"anyOf\":[{\"anyOf\":[{\"anyOf\":[{\"type\":\"string\"}]}]}]}]}]}]}]}]}}}}}]";
+
+  // Duplicate FIRST parameter s ("1" -> "123", changing length 1 -> 3!) + bare "\r" not followed by "\n" ("a\rb") + u="77" -> 77 (SK_NONE, not "77"!)
+  acc1 := "<tool_call>\n<function=f>\njunk<parameter=ignored>\n1\n</parameter>\n<parameter=s>\n1\n</parameter>\n<parameter=s>\na\rb\r\nc\n</parameter>\n<parameter=i>\n1.5e2\n</parameter>\n<parameter=n>\n-2.5\n</parameter>\n<parameter=bf>\nfalse\n</parameter>\n<parameter=bt>\ntrue\n</parameter>\n<parameter=o>\n{\"k\":\"v\"}\n</parameter>\n<parameter=a>\n[1,2]\n</parameter>\n<parameter=nl>\nnull\n</parameter>\n<parameter=es>\n99\n</parameter>\n<parameter=ei>\n-3.00\n</parameter>\n<parameter=en>\n4.5\n</parameter>\n<parameter=enull>\n123\n</parameter>\n<parameter=u>\n77\n</parameter>\n<parameter=deep>\n999\n</parameter>\n<parameter=</function>\n</tool_call><tool_call>\n<function=trail_cr>\n\r</function>\n</tool_call>";
+  #assert q4_parse_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_parse_step(st[..], acc1, tools, true, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert step[0].new_calls == 2 && !st[0].incomplete;
+  expected1 := "{\"s\": \"a\\rb\\nc\", \"i\": 150, \"n\": -2.5, \"bf\": false, \"bt\": true, \"o\": {\"k\": \"v\"}, \"a\": [1, 2], \"nl\": null, \"es\": \"99\", \"ei\": -3, \"en\": 4.5, \"enull\": \"123\", \"u\": 77, \"deep\": \"999\"}";
+  #assert cast(string) cbuf[calls[0].args_off..<calls[0].args_off + calls[0].args_len] == expected1;
+
+  acc2 := "<tool_call>\n<function=>\n</function>\n</tool_call><tool_call>\n<function=   >\n</function>\n</tool_call><tool_call>\n<function=f>\n<parameter=i>\n3.5\n</parameter>\n<parameter=n>\ntrue\n</parameter>\n<parameter=bf>\n1\n</parameter>\n<parameter=o>\n[1]\n</parameter>\n<parameter=a>\n{}\n</parameter>\n<parameter=nl>\n0\n</parameter>\n<parameter=ei>\ntrue\n</parameter>\n<parameter=unclosed_val>\nfoo\n</function>\n</tool_call><tool_call>\n<function=f>\n<parameter=no_gt</function>\n</tool_call>";
+  #assert q4_parse_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_parse_step(st[..], acc2, tools, true, jnodes[..], calls[0..<2], cbuf[..], step[..]) == Q4P_OK;
+  #assert step[0].new_calls == 2;
+  expected2 := "{\"i\": \"3.5\", \"n\": \"true\", \"bf\": \"1\", \"o\": \"[1]\", \"a\": \"{}\", \"nl\": \"0\", \"ei\": \"true\"}";
+  #assert cast(string) cbuf[calls[0].args_off..<calls[0].args_off + calls[0].args_len] == expected2;
+  #assert cast(string) cbuf[calls[1].args_off..<calls[1].args_off + calls[1].args_len] == "{}";
+}
+
+#test "error codes and capacity limits on tools_json, out_calls, out_call_bytes, max params, and max body" {
+  jnodes: [256] JvNode;
+  calls: [4] Q4ToolCallSpan;
+  cbuf: [1024] u8;
+  step: [1] Q4StepOut;
+  st: [1] Q4ParseState;
+
+  #assert q4_parse_step(st[0..<0], "", "", false, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_ERR_CAP && step[0].err == Q4P_ERR_CAP;
+  #assert q4_parse_step(st[..], "", "", false, jnodes[..], calls[..], cbuf[..], step[0..<0]) == Q4P_ERR_CAP;
+
+  #assert q4_parse_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_parse_step(st[..], "", " ", false, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_ERR_JSON && step[0].err == Q4P_ERR_JSON;
+  #assert q4_parse_step(st[..], "", "{bad", false, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_ERR_JSON && step[0].err == Q4P_ERR_JSON;
+  #assert q4_parse_step(st[..], "", "{}", false, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_ERR_JSON && step[0].err == Q4P_ERR_JSON;
+
+  one_call := "<tool_call>\n<function=f>\n<parameter=x>\n{\"a\":1}\n</parameter>\n</function>\n</tool_call>";
+  #assert q4_parse_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_parse_step(st[..], one_call, "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"properties\":{\"x\":{\"type\":\"object\"}}}}}]", true, jnodes[0..<9], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert cast(string) cbuf[calls[0].args_off..<calls[0].args_off + calls[0].args_len] == "{\"x\": \"{\\\"a\\\":1}\"}";
+
+  #assert q4_parse_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_parse_step(st[..], one_call, "", true, jnodes[..], calls[0..<0], cbuf[..], step[..]) == Q4P_ERR_CAP && step[0].err == Q4P_ERR_CAP;
+  #assert q4_parse_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_parse_step(st[..], one_call, "", true, jnodes[..], calls[..], cbuf[0..<4], step[..]) == Q4P_ERR_CAP && step[0].err == Q4P_ERR_CAP;
+
+  pbuf: [4096] u8;
+  po: [1] Jo;
+  jo_start(po[..], pbuf[..]);
+  jo_put(po[..], "<tool_call>\n<function=f>\n");
+  for i: 0..<64 {
+    jo_put(po[..], "<parameter=p"); jo_int(po[..], i); jo_put(po[..], ">\n1\n</parameter>\n");
+  }
+  jo_put(po[..], "</function>\n</tool_call>");
+  #assert q4_parse_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_parse_step(st[..], jo_text(po[..]), "", true, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK && step[0].new_calls == 1;
+
+  jo_start(po[..], pbuf[..]);
+  jo_put(po[..], "<tool_call>\n<function=f>\n");
+  for i: 0..<65 {
+    jo_put(po[..], "<parameter=p"); jo_int(po[..], i); jo_put(po[..], ">\n1\n</parameter>\n");
+  }
+  jo_put(po[..], "</function>\n</tool_call>");
+  #assert q4_parse_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_parse_step(st[..], jo_text(po[..]), "", true, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_ERR_CAP;
+
+  bbuf: [33000] u8;
+  bo: [1] Jo;
+  jo_start(bo[..], bbuf[..]);
+  jo_put(bo[..], "<tool_call>\n<function=f>\n");
+  for i: 0..<32767 { jo_byte(bo[..], 'x'); }
+  jo_put(bo[..], "\r\n</function>\n</tool_call>");
+  #assert q4_parse_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_parse_step(st[..], jo_text(bo[..]), "", true, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+
+  jo_start(bo[..], bbuf[..]);
+  jo_put(bo[..], "<tool_call>\n<function=f>\n");
+  for i: 0..<32769 { jo_byte(bo[..], 'x'); }
+  jo_put(bo[..], "</function>\n</tool_call>");
+  #assert q4_parse_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_parse_step(st[..], jo_text(bo[..]), "", true, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_ERR_CAP;
+}
