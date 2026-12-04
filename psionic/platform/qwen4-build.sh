@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Firm reason: 5 (thin wrapper around coax metal-compute, coax lib, and clang; holds no logic)
+# Builds the native Psionic Apple Metal runtime for Qwen4-35B-A3B (qwen4exp):
+#   - qwen4-kernels.metal   (emitted from psionic/lib/qwen4/kernels.coax via coax metal-compute)
+#   - psionic-qwen4-serve   (local HTTP /v1/chat/completions & /v1/responses server on Metal)
+#   - psionic-qwen4-cli     (standalone CLI runner & verification harness on Metal)
+# Usage: psionic/platform/qwen4-build.sh [OUT_DIR]
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd -P)"
+repo="$(cd "$here/../.." && pwd -P)"
+
+coax="${COAX:-}"
+if [[ -z "$coax" ]]; then
+  for cand in "$repo" "$repo/.." "$repo/../.."; do
+    [[ -d "$cand/coax" ]] || continue
+    cand_abs="$(cd "$cand" && pwd -P)"
+    prov="$cand_abs/coax/provenance.sh"
+    coax_root="$(cd "$(dirname "$(cd "$cand_abs/coax" && pwd -P)")" && pwd -P 2>/dev/null || printf '%s' "$cand_abs")"
+    verify_coax_dir() {
+      local dir="$1"
+      [[ -x "$dir/coax" && -x "$dir/provenance-check" && -f "$dir/provenance.record" ]] || return 1
+      "$prov" verify "$coax_root" "$dir/coax" "$dir/provenance-check" "$dir/provenance.record" >/dev/null 2>&1
+    }
+    if [[ -x "$prov" ]]; then
+      if verify_coax_dir "$cand_abs/coax/bin"; then
+        coax="$cand_abs/coax/bin/coax"
+        break
+      fi
+      fp="$("$prov" fingerprint "$coax_root" 2>/dev/null || true)"
+      cache_dir="${COAX_RELEASE_CACHE:-$HOME/.cache/coax-release}/$fp"
+      if [[ -n "$fp" ]] && verify_coax_dir "$cache_dir"; then
+        coax="$cache_dir/coax"
+        break
+      fi
+      main_wt="$(git -C "$cand_abs" worktree list --porcelain 2>/dev/null | awk '/^worktree /{print substr($0, 10); exit}')"
+      if [[ -n "$main_wt" ]] && verify_coax_dir "$main_wt/coax/bin"; then
+        coax="$main_wt/coax/bin/coax"
+        break
+      elif [[ -x "$cand_abs/coax/build.sh" ]]; then
+        "$cand_abs/coax/build.sh"
+        coax="$cand_abs/coax/bin/coax"
+        break
+      fi
+    elif [[ -x "$cand_abs/coax/bin/coax" ]]; then
+      coax="$cand_abs/coax/bin/coax"
+      break
+    fi
+  done
+fi
+[[ -x "$coax" ]] || { echo "qwen4-build.sh: coax not found (run coax/build.sh or set COAX)" >&2; exit 1; }
+
+coax_lib="${COAX_LIB_DIR:-}"
+if [[ -z "$coax_lib" ]]; then
+  for d in "$repo/coax/lib" "$repo/../coax/lib" "$repo/../../coax/lib" "$(cd "$(dirname "$coax")/.." && pwd -P)/lib"; do
+    if [[ -d "$d" ]]; then
+      coax_lib="$(cd "$d" && pwd -P)"
+      break
+    fi
+  done
+fi
+[[ -d "$coax_lib" ]] || { echo "qwen4-build.sh: coax/lib not found" >&2; exit 1; }
+coax_pkg=(--pkg "coax=$coax_lib")
+
+out="${1:-$repo/psionic/build}"
+mkdir -p "$out/obj"
+
+bundle_src="$out/obj/qwen4-coax-bundle.coax"
+cat > "$bundle_src" <<EOF
+#load "$repo/psionic/lib/qwen4/chat-encode.coax";
+#load "$repo/psionic/lib/qwen4/tool-parse.coax";
+#load "$repo/psionic/lib/qwen4/qsa.coax";
+#load "$repo/psionic/lib/qwen4/mtp.coax";
+#load "$repo/psionic/lib/qwen4/vision.coax";
+EOF
+
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+pids=()
+"$coax" metal-compute "$repo/psionic/lib/qwen4/kernels.coax" "${coax_pkg[@]}" --release > "$out/qwen4-kernels.metal" & pids+=($!)
+"$coax" lib "$bundle_src" "${coax_pkg[@]}" --release -o "$out/obj/qwen4-coax-bundle.o" & pids+=($!)
+"$coax" header "$bundle_src" "${coax_pkg[@]}" > "$out/obj/qwen4-coax-bundle.h" & pids+=($!)
+for p in "${pids[@]}"; do wait "$p"; done
+
+if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+  metal_std="metal3.1"
+  if printf 'kernel void _oa_probe() {}\n' | xcrun -sdk macosx metal -x metal -std=metal4.0 -fsyntax-only - >/dev/null 2>&1; then
+    metal_std="metal4.0"
+  fi
+  if ! xcrun -sdk macosx metal -std="$metal_std" -Wno-unused-variable -fsyntax-only "$out/qwen4-kernels.metal"; then
+    echo "qwen4-build.sh: Metal shader validation failed for $out/qwen4-kernels.metal (coax=$coax, std=$metal_std)" >&2
+    exit 1
+  fi
+fi
+
+cflags=(-mmacosx-version-min=14.0 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -I"$here" -I"$out/obj")
+extra_objs=()
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+pids=()
+/usr/bin/clang -fobjc-arc -mmacosx-version-min=14.0 -O2 -Wall -Wextra -I"$here" -c "$here/metal-host.m" -o "$out/obj/metal-host.o" & pids+=($!)
+/usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-gguf.c" -o "$out/obj/qwen4-gguf.o" & pids+=($!)
+/usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-tokenizer.c" -o "$out/obj/qwen4-tokenizer.o" & pids+=($!)
+/usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-metal.c" -o "$out/obj/qwen4-metal.o" & pids+=($!)
+/usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-serve.c" -o "$out/obj/qwen4-serve.o" & pids+=($!)
+/usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-cli.c" -o "$out/obj/qwen4-cli.o" & pids+=($!)
+if [[ -f "$here/qwen4-vision.c" ]]; then
+  /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-vision.c" -o "$out/obj/qwen4-vision.o" & pids+=($!)
+  extra_objs+=("$out/obj/qwen4-vision.o")
+fi
+for p in "${pids[@]}"; do wait "$p"; done
+
+common_objs=(
+  "$out/obj/metal-host.o"
+  "$out/obj/qwen4-gguf.o"
+  "$out/obj/qwen4-tokenizer.o"
+  "$out/obj/qwen4-coax-bundle.o"
+  "$out/obj/qwen4-metal.o"
+)
+if [[ ${#extra_objs[@]} -gt 0 ]]; then
+  common_objs+=("${extra_objs[@]}")
+fi
+
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+pids=()
+/usr/bin/clang -mmacosx-version-min=14.0 -O2 \
+  "${common_objs[@]}" "$out/obj/qwen4-serve.o" \
+  -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics -framework Accelerate -lm -lpthread -o "$out/psionic-qwen4-serve" & pids+=($!)
+/usr/bin/clang -mmacosx-version-min=14.0 -O2 \
+  "${common_objs[@]}" "$out/obj/qwen4-cli.o" \
+  -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics -framework Accelerate -lm -lpthread -o "$out/psionic-qwen4-cli" & pids+=($!)
+for p in "${pids[@]}"; do wait "$p"; done
+
+echo "built $out/psionic-qwen4-serve, $out/psionic-qwen4-cli, and $out/qwen4-kernels.metal"
