@@ -1,0 +1,2615 @@
+// Bidirectional Qwen4-35B-A3B (`qwen4exp`) Hugging Face Safetensors <-> GGUF v3
+// tensor & MoE-LoRA / rsLoRA descriptor bridge (#1184 Milestone M0).
+//
+// Covers all 8 Qwen4-35B-A3B parameter groups with exact shape, layout-transform,
+// precision, trainability, PLE host-mmap-frozen, and round-trip invariants:
+//   1. Root embeddings, output norm / 4-stream readout mixer, & untied LM head
+//      (`model.[language_model.]embed_tokens.weight` <-> `token_embd.weight`,
+//       `model.[language_model.]norm.weight` <-> `output_norm.weight`,
+//       `output_hc_{norm,down,up}.weight`, `lm_head.weight` <-> `output.weight`),
+//   2. 4-stream Hyper-Connections (`hc_count=4`, `hc_lowrank` pre/post/res
+//      dynamic projections `norm`/`down`/`up`/`inject`/`down_inject` & biases),
+//   3. Layer-2 (`blk.1`) 20.48B Per-Layer Token Embedding (`per_layer_token_embd`
+//      full & 128-shard lookup table with `ple_mmap_frozen == true` vs trainable
+//      dense `ple_key` / `ple_value` / `ple_conv1d` / `ple_norm_*` projections),
+//   4. 30x Gated DeltaNet recurrent layers (`layers % 4 != 3`: split/fused `wqkv`
+//      & `wz`, split/fused `beta` & `alpha`, `A_log` <-> `ssm_a = -exp(A_log)`,
+//      `dt_bias`, `conv1d`, `norm`, `out` + mandatory FP32 state/master flags),
+//   5. 10x Qwen Sparse Attention (`QSA`, `layers % 4 == 3`: `wq`, `wk`, `wv`,
+//      `wo`, `q_norm`, `k_norm` + 4-token `kpool` MQA indexer weights),
+//   6. 40x 256-expert top-8 routed SwiGLU MoE + sigmoid-gated shared SwiGLU expert
+//      (FP32 router master-weight flags, stacked 3D vs per-expert 2D & TPU
+//       `ragged_dot` transpose/packing relations, and `ffn_{gate,up,down}_shexp`),
+//   7. `blk.40.nextn` 1-layer hybrid MTP companion (`enorm`, `hnorm`, `eh_proj` /
+//      `fc_embedding`+`fc_hidden`, `hc_head_*`, plus `blk.40` HC + QSA + MoE),
+//   8. `MoE-LoRA` / `rsLoRA` target classification (`trunk_attn_gdn`,
+//      `shared_expert_ple`, `routed_moe_3d`, `frozen_lookup_or_router`),
+//      `alpha / sqrt(r)` scale (`r in 8..128`), and `#1179` `--lora` GGUF v3
+//      parameter & byte accounting.
+#load "gguf-admit.coax";
+#load "../ops.coax";
+#authority;
+
+Q4_KIND_COUNT :: 69;
+Q4_LORA_MIN_RANK :: 8;
+Q4_LORA_MAX_RANK :: 128;
+Q4_LORA_MAX_ALPHA :: 1024.0;
+Q4_PLE_MAX_SHARDS :: 256;
+Q4_MAX_NAME_LEN :: 192;
+Q4_FUSE_PAIR_COUNT :: 7;
+
+Q4BridgeStatus :: enum u8 {
+    ok;
+    bad_hparams;
+    bad_kind;
+    bad_layer;
+    bad_expert;
+    bad_shard;
+    bad_shape;
+    bad_dtype;
+    bad_name;
+    bad_lora;
+    bad_value;
+    bad_capacity;
+}
+
+Q4ParamGroup :: enum u8 {
+    embeddings_lm_head;
+    hyper_connections;
+    ple_layer;
+    gated_deltanet;
+    qsa_sparse_attn;
+    routed_shared_moe;
+    nextn_mtp;
+    lora_adapter;
+}
+
+Q4LoraTargetClass :: enum u8 {
+    trunk_attn_gdn;
+    shared_expert_ple;
+    routed_moe_3d;
+    frozen_lookup_or_router;
+}
+
+Q4LayoutTransform :: enum u8 {
+    identity_1d;
+    neg_exp_1d;
+    linear_2d;
+    conv1d_squeeze;
+    moe_stacked_3d;
+    moe_expert_slice_2d;
+    ple_shard_2d;
+}
+
+Q4HfPrefix :: enum u8 {
+    text_causal_lm;
+    vlm_language_model;
+}
+
+Q4PrecisionProfile :: enum u8 {
+    bf16_canonical;
+    f32_master;
+    f16_canonical;
+}
+
+Q4Dtype :: enum u8 {
+    bf16;
+    f32;
+    f16;
+}
+
+Q4TensorKind :: enum u8 {
+    invalid;
+    // Group 1: Embeddings, output norm / HC readout mixer, & untied LM head
+    tok_embd;
+    output_norm;
+    output_hc_norm;
+    output_hc_down;
+    output_hc_up;
+    lm_head;
+    // Group 2: 4-stream Hyper-Connections (pre-attn/GDN & pre-FFN/MoE)
+    hc_attn_norm;
+    hc_attn_down;
+    hc_attn_up;
+    hc_attn_inject;
+    hc_attn_down_inject;
+    hc_attn_pre_bias;
+    hc_attn_post_bias;
+    hc_attn_res_bias;
+    hc_ffn_norm;
+    hc_ffn_down;
+    hc_ffn_up;
+    hc_ffn_inject;
+    hc_ffn_down_inject;
+    hc_ffn_pre_bias;
+    hc_ffn_post_bias;
+    hc_ffn_res_bias;
+    // Group 3: Layer-2 (blk.1) 20.48B PLE lookup + dense projections
+    ple_token_embd;
+    ple_key;
+    ple_value;
+    ple_conv1d;
+    ple_norm_key;
+    ple_norm_query;
+    ple_norm_conv;
+    // Group 4: 30x Gated DeltaNet recurrent layers
+    gdn_wqkv;
+    gdn_wz;
+    gdn_wqkv_gate;
+    gdn_beta;
+    gdn_alpha;
+    gdn_beta_alpha;
+    gdn_a_log;
+    gdn_dt_bias;
+    gdn_conv1d;
+    gdn_norm;
+    gdn_out;
+    // Group 5: 10x Qwen Sparse Attention (QSA) + 4-token kpool MQA indexer
+    qsa_wq;
+    qsa_wk;
+    qsa_wv;
+    qsa_wo;
+    qsa_q_norm;
+    qsa_k_norm;
+    qsa_idx_q_proj;
+    qsa_idx_k_proj;
+    qsa_idx_qk_proj;
+    qsa_idx_q_norm;
+    qsa_idx_k_norm;
+    // Group 6: 40x 256-expert top-8 routed SwiGLU MoE + shared SwiGLU expert
+    moe_router_gate;
+    moe_gate_exps;
+    moe_up_exps;
+    moe_gate_up_exps;
+    moe_down_exps;
+    moe_shexp_gate_inp;
+    moe_gate_shexp;
+    moe_up_shexp;
+    moe_down_shexp;
+    // Group 7: blk.40.nextn 1-layer hybrid MTP companion head & fusion
+    nextn_enorm;
+    nextn_hnorm;
+    nextn_eh_proj;
+    nextn_fc_embedding;
+    nextn_fc_hidden;
+    nextn_hc_head_norm;
+    nextn_hc_head_down;
+    nextn_hc_head_up;
+}
+
+Q4HfTensorDesc :: struct {
+    status: Q4BridgeStatus;
+    kind: Q4TensorKind;
+    param_group: Q4ParamGroup;
+    hf_prefix: Q4HfPrefix;
+    precision: Q4PrecisionProfile;
+    dtype: Q4Dtype;
+    layer: int;
+    per_expert: bool;
+    expert_idx: int;
+    ple_shards: int;
+    shard_idx: int;
+    lora_rank: int;
+    lora_is_b: bool;
+    ndims: int;
+    dims: [4] int;
+    elem_count: int;
+    nbytes: int;
+    transform: Q4LayoutTransform;
+    lora_target: Q4LoraTargetClass;
+    trainable: bool;
+    ple_mmap_frozen: bool;
+    fp32_master: bool;
+    fp32_ssm_state: bool;
+    no_weight_decay: bool;
+    tpu_transpose_2d: bool;
+}
+
+Q4GgufTensorDesc :: struct {
+    status: Q4BridgeStatus;
+    kind: Q4TensorKind;
+    param_group: Q4ParamGroup;
+    hf_prefix: Q4HfPrefix;
+    precision: Q4PrecisionProfile;
+    dtype: Q4Dtype;
+    ggml_type: int;
+    layer: int;
+    per_expert: bool;
+    expert_idx: int;
+    ple_shards: int;
+    shard_idx: int;
+    lora_rank: int;
+    lora_is_b: bool;
+    ndims: int;
+    dims: [4] int;
+    elem_count: int;
+    nbytes: int;
+    slice_elem_offset: int;
+    slice_elems: int;
+    slice_byte_offset: int;
+    slice_nbytes: int;
+    transform: Q4LayoutTransform;
+    lora_target: Q4LoraTargetClass;
+    trainable: bool;
+    ple_mmap_frozen: bool;
+    fp32_master: bool;
+    fp32_ssm_state: bool;
+    no_weight_decay: bool;
+    tpu_transpose_2d: bool;
+}
+
+Q4HfSplitPair :: struct {
+    status: Q4BridgeStatus;
+    first: Q4HfTensorDesc;
+    second: Q4HfTensorDesc;
+}
+
+Q4LoraPairPlan :: struct {
+    status: Q4BridgeStatus;
+    target_class: Q4LoraTargetClass;
+    rank: int;
+    alpha: f64;
+    rslora_scale: f64;
+    effective_gguf_alpha: f64;
+    hf_a: Q4HfTensorDesc;
+    hf_b: Q4HfTensorDesc;
+    gguf_a: Q4GgufTensorDesc;
+    gguf_b: Q4GgufTensorDesc;
+    total_params: int;
+    total_bytes: int;
+}
+
+Q4MoeLoraBudget :: struct {
+    status: Q4BridgeStatus;
+    r_attn: int;
+    r_exp: int;
+    rslora_scale_attn: f64;
+    rslora_scale_exp: f64;
+    gguf_alpha_attn: f64;
+    gguf_alpha_exp: f64;
+    trunk_attn_gdn_params: int;
+    shared_expert_ple_params: int;
+    routed_moe_3d_params: int;
+    mtp_lora_params: int;
+    total_lora_params: int;
+    total_lora_tensors: int;
+    export_adapter_bytes: int;
+    train_fp32_adamw_bytes: int;
+}
+
+Q4CheckpointInventory :: struct {
+    status: Q4BridgeStatus;
+    gguf_tensor_count: int;
+    embeddings_lm_head_params: int;
+    hyper_connections_params: int;
+    ple_frozen_lookup_params: int;
+    ple_trainable_dense_params: int;
+    gated_deltanet_params: int;
+    qsa_main_attn_params: int;
+    qsa_frozen_indexer_params: int;
+    routed_moe_params: int;
+    shared_moe_params: int;
+    moe_router_params: int;
+    nextn_mtp_params: int;
+    total_trunk_params: int;
+    total_params: int;
+    hf_bf16_bytes: int;
+    gguf_canonical_bytes: int;
+    ple_mmap_bf16_bytes: int;
+}
+
+Q4CommonTraits :: struct {
+    param_group: Q4ParamGroup;
+    transform: Q4LayoutTransform;
+    lora_target: Q4LoraTargetClass;
+    trainable: bool;
+    ple_mmap_frozen: bool;
+    fp32_master: bool;
+    fp32_ssm_state: bool;
+    no_weight_decay: bool;
+    tpu_transpose_2d: bool;
+}
+
+// Internal scope, shape, and symbolic dimension codes.
+Q4_SC_INVALID  :: 0;
+Q4_SC_ROOT     :: 1;
+Q4_SC_LAYER    :: 2;
+Q4_SC_PLE      :: 3;
+Q4_SC_GDN      :: 4;
+Q4_SC_QSA      :: 5;
+Q4_SC_QSA_IDX  :: 6;
+Q4_SC_MOE      :: 7;
+Q4_SC_MOE_SH   :: 8;
+Q4_SC_NEXTN    :: 9;
+
+Q4_SH_INVALID    :: 0;
+Q4_SH_1D         :: 1;
+Q4_SH_1D_NEGEXP  :: 2;
+Q4_SH_2D_LINEAR  :: 3;
+Q4_SH_2D_LOOKUP  :: 4;
+Q4_SH_2D_BIAS    :: 5;
+Q4_SH_CONV1D     :: 6;
+Q4_SH_PLE_TABLE  :: 7;
+Q4_SH_MOE_3D     :: 8;
+Q4_SH_MOE_3D_STK :: 9;
+
+Q4_DM_ZERO      :: 0;
+Q4_DM_ONE       :: 1;
+Q4_DM_EMBD      :: 2;
+Q4_DM_EMBD_2    :: 3;
+Q4_DM_VOCAB     :: 4;
+Q4_DM_HC_CNT    :: 5;
+Q4_DM_HC_DIM    :: 6;
+Q4_DM_HC_LR     :: 7;
+Q4_DM_HC_LR_INJ :: 8;
+Q4_DM_PLE_ROWS  :: 9;
+Q4_DM_PLE_HDIM  :: 10;
+Q4_DM_PLE_EDIM  :: 11;
+Q4_DM_PLE_CONV  :: 12;
+Q4_DM_SSM_CDIM  :: 13;
+Q4_DM_SSM_VDIM  :: 14;
+Q4_DM_SSM_QKVZ  :: 15;
+Q4_DM_SSM_DT    :: 16;
+Q4_DM_SSM_2DT   :: 17;
+Q4_DM_SSM_CONV  :: 18;
+Q4_DM_SSM_ST    :: 19;
+Q4_DM_QSA_2Q    :: 20;
+Q4_DM_QSA_Q     :: 21;
+Q4_DM_QSA_KV    :: 22;
+Q4_DM_KEY_LEN   :: 23;
+Q4_DM_IDX_Q     :: 24;
+Q4_DM_IDX_K     :: 25;
+Q4_DM_IDX_QK    :: 26;
+Q4_DM_N_EXP     :: 27;
+Q4_DM_FF_EXP    :: 28;
+Q4_DM_FF_2EXP   :: 29;
+Q4_DM_FF_SHEXP  :: 30;
+
+Q4_ALL_KINDS :: [Q4_KIND_COUNT] Q4TensorKind.[
+    Q4TensorKind.invalid,
+    Q4TensorKind.tok_embd, Q4TensorKind.output_norm, Q4TensorKind.output_hc_norm,
+    Q4TensorKind.output_hc_down, Q4TensorKind.output_hc_up, Q4TensorKind.lm_head,
+    Q4TensorKind.hc_attn_norm, Q4TensorKind.hc_attn_down, Q4TensorKind.hc_attn_up,
+    Q4TensorKind.hc_attn_inject, Q4TensorKind.hc_attn_down_inject,
+    Q4TensorKind.hc_attn_pre_bias, Q4TensorKind.hc_attn_post_bias, Q4TensorKind.hc_attn_res_bias,
+    Q4TensorKind.hc_ffn_norm, Q4TensorKind.hc_ffn_down, Q4TensorKind.hc_ffn_up,
+    Q4TensorKind.hc_ffn_inject, Q4TensorKind.hc_ffn_down_inject,
+    Q4TensorKind.hc_ffn_pre_bias, Q4TensorKind.hc_ffn_post_bias, Q4TensorKind.hc_ffn_res_bias,
+    Q4TensorKind.ple_token_embd, Q4TensorKind.ple_key, Q4TensorKind.ple_value,
+    Q4TensorKind.ple_conv1d, Q4TensorKind.ple_norm_key, Q4TensorKind.ple_norm_query, Q4TensorKind.ple_norm_conv,
+    Q4TensorKind.gdn_wqkv, Q4TensorKind.gdn_wz, Q4TensorKind.gdn_wqkv_gate,
+    Q4TensorKind.gdn_beta, Q4TensorKind.gdn_alpha, Q4TensorKind.gdn_beta_alpha,
+    Q4TensorKind.gdn_a_log, Q4TensorKind.gdn_dt_bias, Q4TensorKind.gdn_conv1d,
+    Q4TensorKind.gdn_norm, Q4TensorKind.gdn_out,
+    Q4TensorKind.qsa_wq, Q4TensorKind.qsa_wk, Q4TensorKind.qsa_wv, Q4TensorKind.qsa_wo,
+    Q4TensorKind.qsa_q_norm, Q4TensorKind.qsa_k_norm,
+    Q4TensorKind.qsa_idx_q_proj, Q4TensorKind.qsa_idx_k_proj, Q4TensorKind.qsa_idx_qk_proj,
+    Q4TensorKind.qsa_idx_q_norm, Q4TensorKind.qsa_idx_k_norm,
+    Q4TensorKind.moe_router_gate, Q4TensorKind.moe_gate_exps, Q4TensorKind.moe_up_exps,
+    Q4TensorKind.moe_gate_up_exps, Q4TensorKind.moe_down_exps,
+    Q4TensorKind.moe_shexp_gate_inp, Q4TensorKind.moe_gate_shexp,
+    Q4TensorKind.moe_up_shexp, Q4TensorKind.moe_down_shexp,
+    Q4TensorKind.nextn_enorm, Q4TensorKind.nextn_hnorm, Q4TensorKind.nextn_eh_proj,
+    Q4TensorKind.nextn_fc_embedding, Q4TensorKind.nextn_fc_hidden,
+    Q4TensorKind.nextn_hc_head_norm, Q4TensorKind.nextn_hc_head_down, Q4TensorKind.nextn_hc_head_up
+];
+
+Q4_KIND_SCOPE :: [Q4_KIND_COUNT] int.[
+    Q4_SC_INVALID,
+    Q4_SC_ROOT, Q4_SC_ROOT, Q4_SC_ROOT, Q4_SC_ROOT, Q4_SC_ROOT, Q4_SC_ROOT,
+    Q4_SC_LAYER, Q4_SC_LAYER, Q4_SC_LAYER, Q4_SC_LAYER, Q4_SC_LAYER, Q4_SC_LAYER, Q4_SC_LAYER, Q4_SC_LAYER,
+    Q4_SC_LAYER, Q4_SC_LAYER, Q4_SC_LAYER, Q4_SC_LAYER, Q4_SC_LAYER, Q4_SC_LAYER, Q4_SC_LAYER, Q4_SC_LAYER,
+    Q4_SC_PLE, Q4_SC_PLE, Q4_SC_PLE, Q4_SC_PLE, Q4_SC_PLE, Q4_SC_PLE, Q4_SC_PLE,
+    Q4_SC_GDN, Q4_SC_GDN, Q4_SC_GDN, Q4_SC_GDN, Q4_SC_GDN, Q4_SC_GDN, Q4_SC_GDN, Q4_SC_GDN, Q4_SC_GDN, Q4_SC_GDN, Q4_SC_GDN,
+    Q4_SC_QSA, Q4_SC_QSA, Q4_SC_QSA, Q4_SC_QSA, Q4_SC_QSA, Q4_SC_QSA,
+    Q4_SC_QSA_IDX, Q4_SC_QSA_IDX, Q4_SC_QSA_IDX, Q4_SC_QSA_IDX, Q4_SC_QSA_IDX,
+    Q4_SC_MOE, Q4_SC_MOE, Q4_SC_MOE, Q4_SC_MOE, Q4_SC_MOE,
+    Q4_SC_MOE_SH, Q4_SC_MOE_SH, Q4_SC_MOE_SH, Q4_SC_MOE_SH,
+    Q4_SC_NEXTN, Q4_SC_NEXTN, Q4_SC_NEXTN, Q4_SC_NEXTN, Q4_SC_NEXTN, Q4_SC_NEXTN, Q4_SC_NEXTN, Q4_SC_NEXTN
+];
+
+Q4_KIND_GROUP :: [Q4_KIND_COUNT] Q4ParamGroup.[
+    Q4ParamGroup.embeddings_lm_head,
+    Q4ParamGroup.embeddings_lm_head, Q4ParamGroup.embeddings_lm_head, Q4ParamGroup.embeddings_lm_head,
+    Q4ParamGroup.embeddings_lm_head, Q4ParamGroup.embeddings_lm_head, Q4ParamGroup.embeddings_lm_head,
+    Q4ParamGroup.hyper_connections, Q4ParamGroup.hyper_connections, Q4ParamGroup.hyper_connections,
+    Q4ParamGroup.hyper_connections, Q4ParamGroup.hyper_connections,
+    Q4ParamGroup.hyper_connections, Q4ParamGroup.hyper_connections, Q4ParamGroup.hyper_connections,
+    Q4ParamGroup.hyper_connections, Q4ParamGroup.hyper_connections, Q4ParamGroup.hyper_connections,
+    Q4ParamGroup.hyper_connections, Q4ParamGroup.hyper_connections,
+    Q4ParamGroup.hyper_connections, Q4ParamGroup.hyper_connections, Q4ParamGroup.hyper_connections,
+    Q4ParamGroup.ple_layer, Q4ParamGroup.ple_layer, Q4ParamGroup.ple_layer,
+    Q4ParamGroup.ple_layer, Q4ParamGroup.ple_layer, Q4ParamGroup.ple_layer, Q4ParamGroup.ple_layer,
+    Q4ParamGroup.gated_deltanet, Q4ParamGroup.gated_deltanet, Q4ParamGroup.gated_deltanet,
+    Q4ParamGroup.gated_deltanet, Q4ParamGroup.gated_deltanet, Q4ParamGroup.gated_deltanet,
+    Q4ParamGroup.gated_deltanet, Q4ParamGroup.gated_deltanet, Q4ParamGroup.gated_deltanet,
+    Q4ParamGroup.gated_deltanet, Q4ParamGroup.gated_deltanet,
+    Q4ParamGroup.qsa_sparse_attn, Q4ParamGroup.qsa_sparse_attn, Q4ParamGroup.qsa_sparse_attn,
+    Q4ParamGroup.qsa_sparse_attn, Q4ParamGroup.qsa_sparse_attn, Q4ParamGroup.qsa_sparse_attn,
+    Q4ParamGroup.qsa_sparse_attn, Q4ParamGroup.qsa_sparse_attn, Q4ParamGroup.qsa_sparse_attn,
+    Q4ParamGroup.qsa_sparse_attn, Q4ParamGroup.qsa_sparse_attn,
+    Q4ParamGroup.routed_shared_moe, Q4ParamGroup.routed_shared_moe, Q4ParamGroup.routed_shared_moe,
+    Q4ParamGroup.routed_shared_moe, Q4ParamGroup.routed_shared_moe,
+    Q4ParamGroup.routed_shared_moe, Q4ParamGroup.routed_shared_moe,
+    Q4ParamGroup.routed_shared_moe, Q4ParamGroup.routed_shared_moe,
+    Q4ParamGroup.nextn_mtp, Q4ParamGroup.nextn_mtp, Q4ParamGroup.nextn_mtp,
+    Q4ParamGroup.nextn_mtp, Q4ParamGroup.nextn_mtp,
+    Q4ParamGroup.nextn_mtp, Q4ParamGroup.nextn_mtp, Q4ParamGroup.nextn_mtp
+];
+
+Q4_KIND_LORA :: [Q4_KIND_COUNT] Q4LoraTargetClass.[
+    Q4LoraTargetClass.frozen_lookup_or_router,
+    Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.frozen_lookup_or_router,
+    Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.trunk_attn_gdn,
+    Q4LoraTargetClass.trunk_attn_gdn, Q4LoraTargetClass.frozen_lookup_or_router,
+    Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.trunk_attn_gdn,
+    Q4LoraTargetClass.trunk_attn_gdn, Q4LoraTargetClass.trunk_attn_gdn, Q4LoraTargetClass.trunk_attn_gdn,
+    Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.frozen_lookup_or_router,
+    Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.trunk_attn_gdn,
+    Q4LoraTargetClass.trunk_attn_gdn, Q4LoraTargetClass.trunk_attn_gdn, Q4LoraTargetClass.trunk_attn_gdn,
+    Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.frozen_lookup_or_router,
+    Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.shared_expert_ple, Q4LoraTargetClass.shared_expert_ple,
+    Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.frozen_lookup_or_router,
+    Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.frozen_lookup_or_router,
+    Q4LoraTargetClass.trunk_attn_gdn, Q4LoraTargetClass.trunk_attn_gdn, Q4LoraTargetClass.trunk_attn_gdn,
+    Q4LoraTargetClass.trunk_attn_gdn, Q4LoraTargetClass.trunk_attn_gdn, Q4LoraTargetClass.trunk_attn_gdn,
+    Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.frozen_lookup_or_router,
+    Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.trunk_attn_gdn,
+    Q4LoraTargetClass.trunk_attn_gdn, Q4LoraTargetClass.trunk_attn_gdn,
+    Q4LoraTargetClass.trunk_attn_gdn, Q4LoraTargetClass.trunk_attn_gdn,
+    Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.frozen_lookup_or_router,
+    Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.frozen_lookup_or_router,
+    Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.frozen_lookup_or_router,
+    Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.routed_moe_3d,
+    Q4LoraTargetClass.routed_moe_3d, Q4LoraTargetClass.routed_moe_3d, Q4LoraTargetClass.routed_moe_3d,
+    Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.shared_expert_ple,
+    Q4LoraTargetClass.shared_expert_ple, Q4LoraTargetClass.shared_expert_ple,
+    Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.frozen_lookup_or_router,
+    Q4LoraTargetClass.trunk_attn_gdn, Q4LoraTargetClass.trunk_attn_gdn, Q4LoraTargetClass.trunk_attn_gdn,
+    Q4LoraTargetClass.frozen_lookup_or_router, Q4LoraTargetClass.trunk_attn_gdn, Q4LoraTargetClass.trunk_attn_gdn
+];
+
+Q4_KIND_SHAPE :: [Q4_KIND_COUNT] int.[
+    Q4_SH_INVALID,
+    Q4_SH_2D_LOOKUP, Q4_SH_1D, Q4_SH_1D, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR,
+    Q4_SH_1D, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR, Q4_SH_1D, Q4_SH_1D, Q4_SH_2D_BIAS,
+    Q4_SH_1D, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR, Q4_SH_1D, Q4_SH_1D, Q4_SH_2D_BIAS,
+    Q4_SH_PLE_TABLE, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR, Q4_SH_CONV1D, Q4_SH_1D, Q4_SH_1D, Q4_SH_1D,
+    Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR,
+    Q4_SH_1D_NEGEXP, Q4_SH_1D, Q4_SH_CONV1D, Q4_SH_1D, Q4_SH_2D_LINEAR,
+    Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR, Q4_SH_1D, Q4_SH_1D,
+    Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR, Q4_SH_1D, Q4_SH_1D,
+    Q4_SH_2D_LINEAR, Q4_SH_MOE_3D, Q4_SH_MOE_3D, Q4_SH_MOE_3D_STK, Q4_SH_MOE_3D,
+    Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR,
+    Q4_SH_1D, Q4_SH_1D, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR,
+    Q4_SH_1D, Q4_SH_2D_LINEAR, Q4_SH_2D_LINEAR
+];
+
+Q4_KIND_ROW :: [Q4_KIND_COUNT] int.[
+    Q4_DM_ZERO,
+    Q4_DM_VOCAB, Q4_DM_EMBD, Q4_DM_HC_DIM, Q4_DM_HC_LR, Q4_DM_HC_DIM, Q4_DM_VOCAB,
+    Q4_DM_HC_DIM, Q4_DM_HC_LR, Q4_DM_HC_DIM, Q4_DM_HC_CNT, Q4_DM_HC_LR_INJ, Q4_DM_HC_CNT, Q4_DM_HC_CNT, Q4_DM_HC_CNT,
+    Q4_DM_HC_DIM, Q4_DM_HC_LR, Q4_DM_HC_DIM, Q4_DM_HC_CNT, Q4_DM_HC_LR_INJ, Q4_DM_HC_CNT, Q4_DM_HC_CNT, Q4_DM_HC_CNT,
+    Q4_DM_PLE_ROWS, Q4_DM_HC_DIM, Q4_DM_EMBD, Q4_DM_HC_DIM, Q4_DM_HC_DIM, Q4_DM_HC_DIM, Q4_DM_HC_DIM,
+    Q4_DM_SSM_CDIM, Q4_DM_SSM_VDIM, Q4_DM_SSM_QKVZ, Q4_DM_SSM_DT, Q4_DM_SSM_DT, Q4_DM_SSM_2DT,
+    Q4_DM_SSM_DT, Q4_DM_SSM_DT, Q4_DM_SSM_CDIM, Q4_DM_SSM_ST, Q4_DM_EMBD,
+    Q4_DM_QSA_2Q, Q4_DM_QSA_KV, Q4_DM_QSA_KV, Q4_DM_EMBD, Q4_DM_KEY_LEN, Q4_DM_KEY_LEN,
+    Q4_DM_IDX_Q, Q4_DM_IDX_K, Q4_DM_IDX_QK, Q4_DM_IDX_K, Q4_DM_IDX_K,
+    Q4_DM_N_EXP, Q4_DM_FF_EXP, Q4_DM_FF_EXP, Q4_DM_FF_2EXP, Q4_DM_EMBD,
+    Q4_DM_ONE, Q4_DM_FF_SHEXP, Q4_DM_FF_SHEXP, Q4_DM_EMBD,
+    Q4_DM_EMBD, Q4_DM_HC_DIM, Q4_DM_EMBD, Q4_DM_EMBD, Q4_DM_EMBD,
+    Q4_DM_HC_DIM, Q4_DM_HC_LR, Q4_DM_HC_DIM
+];
+
+Q4_KIND_COL :: [Q4_KIND_COUNT] int.[
+    Q4_DM_ZERO,
+    Q4_DM_EMBD, Q4_DM_ONE, Q4_DM_ONE, Q4_DM_HC_DIM, Q4_DM_HC_LR, Q4_DM_EMBD,
+    Q4_DM_ONE, Q4_DM_HC_DIM, Q4_DM_HC_LR, Q4_DM_HC_DIM, Q4_DM_HC_DIM, Q4_DM_ONE, Q4_DM_ONE, Q4_DM_HC_CNT,
+    Q4_DM_ONE, Q4_DM_HC_DIM, Q4_DM_HC_LR, Q4_DM_HC_DIM, Q4_DM_HC_DIM, Q4_DM_ONE, Q4_DM_ONE, Q4_DM_HC_CNT,
+    Q4_DM_PLE_HDIM, Q4_DM_PLE_EDIM, Q4_DM_PLE_EDIM, Q4_DM_PLE_CONV, Q4_DM_ONE, Q4_DM_ONE, Q4_DM_ONE,
+    Q4_DM_EMBD, Q4_DM_EMBD, Q4_DM_EMBD, Q4_DM_EMBD, Q4_DM_EMBD, Q4_DM_EMBD,
+    Q4_DM_ONE, Q4_DM_ONE, Q4_DM_SSM_CONV, Q4_DM_ONE, Q4_DM_SSM_VDIM,
+    Q4_DM_EMBD, Q4_DM_EMBD, Q4_DM_EMBD, Q4_DM_QSA_Q, Q4_DM_ONE, Q4_DM_ONE,
+    Q4_DM_EMBD, Q4_DM_EMBD, Q4_DM_EMBD, Q4_DM_ONE, Q4_DM_ONE,
+    Q4_DM_EMBD, Q4_DM_EMBD, Q4_DM_EMBD, Q4_DM_EMBD, Q4_DM_FF_EXP,
+    Q4_DM_EMBD, Q4_DM_EMBD, Q4_DM_EMBD, Q4_DM_FF_SHEXP,
+    Q4_DM_ONE, Q4_DM_ONE, Q4_DM_EMBD_2, Q4_DM_EMBD, Q4_DM_EMBD,
+    Q4_DM_ONE, Q4_DM_HC_DIM, Q4_DM_HC_LR
+];
+
+// Base TPU 2D/3D inner-contraction transpose flag (true on linear projections, false on 1D/lookup/conv/bias).
+Q4_KIND_TPU_TR :: [Q4_KIND_COUNT] bool.[
+    false,
+    false, false, false, true, true, true,
+    false, true, true, true, true, false, false, false,
+    false, true, true, true, true, false, false, false,
+    false, true, true, false, false, false, false,
+    true, true, true, true, true, true, false, false, false, false, true,
+    true, true, true, true, false, false,
+    true, true, true, false, false,
+    true, true, true, true, true,
+    true, true, true, true,
+    false, false, true, true, true, false, true, true
+];
+
+// Promoted to F32 in canonical BF16/F16 `qwen4exp` GGUF v3 exports (`convert_hf_to_gguf.py`),
+// and held in FP32 master precision during Cloud TPU post-training.
+Q4_KIND_FP32 :: [Q4_KIND_COUNT] bool.[
+    false,
+    false, true, true, false, false, false,
+    true, false, false, false, false, true, true, true,
+    true, false, false, false, false, true, true, true,
+    false, false, false, false, true, true, true,
+    false, false, false, false, false, false, true, true, true, true, false,
+    false, false, false, false, true, true,
+    false, false, false, true, true,
+    true, false, false, false, false,
+    true, false, false, false,
+    true, true, false, false, false, true, false, false
+];
+
+Q4_KIND_TRAINABLE :: [Q4_KIND_COUNT] bool.[
+    false,
+    true, true, true, true, true, true,
+    true, true, true, true, true, true, true, true,
+    true, true, true, true, true, true, true, true,
+    false, true, true, true, true, true, true,
+    true, true, true, true, true, true, true, true, true, true, true,
+    true, true, true, true, true, true,
+    false, false, false, false, false,
+    true, true, true, true, true,
+    true, true, true, true,
+    true, true, true, true, true, true, true, true
+];
+
+Q4_KIND_NO_WD :: [Q4_KIND_COUNT] bool.[
+    true,
+    true, true, true, false, false, false,
+    true, false, false, false, false, true, true, true,
+    true, false, false, false, false, true, true, true,
+    true, false, false, true, true, true, true,
+    false, false, false, false, false, false, true, true, true, true, false,
+    false, false, false, false, true, true,
+    false, false, false, true, true,
+    true, false, false, false, false,
+    true, false, false, false,
+    true, true, false, false, false, true, false, false
+];
+
+Q4_KIND_HF_SUFFIX :: [Q4_KIND_COUNT] string.[
+    "",
+    "embed_tokens.weight",
+    "norm.weight",
+    "hyper_connection_mixer.hc_norm.weight",
+    "hyper_connection_mixer.input_mix_weight_down.weight",
+    "hyper_connection_mixer.input_mix_weight_up.weight",
+    "lm_head.weight",
+    "attn_hyper_connection.hc_norm.weight",
+    "attn_hyper_connection.input_mix_weight_down.weight",
+    "attn_hyper_connection.input_mix_weight_up.weight",
+    "attn_hyper_connection.block_inject_weight.weight",
+    "attn_hyper_connection.down_inject.weight",
+    "attn_hyper_connection.pre_bias",
+    "attn_hyper_connection.post_bias",
+    "attn_hyper_connection.res_bias",
+    "mlp_hyper_connection.hc_norm.weight",
+    "mlp_hyper_connection.input_mix_weight_down.weight",
+    "mlp_hyper_connection.input_mix_weight_up.weight",
+    "mlp_hyper_connection.block_inject_weight.weight",
+    "mlp_hyper_connection.down_inject.weight",
+    "mlp_hyper_connection.pre_bias",
+    "mlp_hyper_connection.post_bias",
+    "mlp_hyper_connection.res_bias",
+    "ple.ple_embedding.ngram_embedding.weight",
+    "ple.key_proj.weight",
+    "ple.value_proj.weight",
+    "ple.conv1d.weight",
+    "ple.norm_key.weight",
+    "ple.norm_query.weight",
+    "ple.norm_conv.weight",
+    "linear_attn.in_proj_qkv.weight",
+    "linear_attn.in_proj_z.weight",
+    "linear_attn.in_proj_qkvz.weight",
+    "linear_attn.in_proj_b.weight",
+    "linear_attn.in_proj_a.weight",
+    "linear_attn.in_proj_ba.weight",
+    "linear_attn.A_log",
+    "linear_attn.dt_bias",
+    "linear_attn.conv1d.weight",
+    "linear_attn.norm.weight",
+    "linear_attn.out_proj.weight",
+    "self_attn.q_proj.weight",
+    "self_attn.k_proj.weight",
+    "self_attn.v_proj.weight",
+    "self_attn.o_proj.weight",
+    "self_attn.q_norm.weight",
+    "self_attn.k_norm.weight",
+    "self_attn.indexer.q_proj.weight",
+    "self_attn.indexer.k_proj.weight",
+    "self_attn.indexer.index_qk_proj.weight",
+    "self_attn.indexer.q_layernorm.weight",
+    "self_attn.indexer.k_layernorm.weight",
+    "mlp.gate.weight",
+    "mlp.experts.gate_proj",
+    "mlp.experts.up_proj",
+    "mlp.experts.gate_up_proj",
+    "mlp.experts.down_proj",
+    "mlp.shared_expert_gate.weight",
+    "mlp.shared_expert.gate_proj.weight",
+    "mlp.shared_expert.up_proj.weight",
+    "mlp.shared_expert.down_proj.weight",
+    "pre_fc_norm_embedding.weight",
+    "pre_fc_norm_hidden.weight",
+    "eh_proj.weight",
+    "fc_embedding.weight",
+    "fc_hidden.weight",
+    "hyper_connection_mixer.hc_norm.weight",
+    "hyper_connection_mixer.input_mix_weight_down.weight",
+    "hyper_connection_mixer.input_mix_weight_up.weight"
+];
+
+Q4_KIND_GGUF_SUFFIX :: [Q4_KIND_COUNT] string.[
+    "",
+    "token_embd.weight",
+    "output_norm.weight",
+    "output_hc_norm.weight",
+    "output_hc_down.weight",
+    "output_hc_up.weight",
+    "output.weight",
+    "hc_attn_norm.weight",
+    "hc_attn_down.weight",
+    "hc_attn_up.weight",
+    "hc_attn_inject.weight",
+    "hc_attn_down_inject.weight",
+    "hc_attn_pre.bias",
+    "hc_attn_post.bias",
+    "hc_attn_res.bias",
+    "hc_ffn_norm.weight",
+    "hc_ffn_down.weight",
+    "hc_ffn_up.weight",
+    "hc_ffn_inject.weight",
+    "hc_ffn_down_inject.weight",
+    "hc_ffn_pre.bias",
+    "hc_ffn_post.bias",
+    "hc_ffn_res.bias",
+    "per_layer_token_embd.weight",
+    "ple_key.weight",
+    "ple_value.weight",
+    "ple_conv1d.weight",
+    "ple_norm_key.weight",
+    "ple_norm_query.weight",
+    "ple_norm_conv.weight",
+    "attn_qkv.weight",
+    "attn_gate.weight",
+    "attn_qkv_gate.weight",
+    "ssm_beta.weight",
+    "ssm_alpha.weight",
+    "ssm_beta_alpha.weight",
+    "ssm_a",
+    "ssm_dt.bias",
+    "ssm_conv1d.weight",
+    "ssm_norm.weight",
+    "ssm_out.weight",
+    "attn_q.weight",
+    "attn_k.weight",
+    "attn_v.weight",
+    "attn_output.weight",
+    "attn_q_norm.weight",
+    "attn_k_norm.weight",
+    "indexer.q_proj.weight",
+    "indexer.k_proj.weight",
+    "indexer.qk_proj.weight",
+    "indexer.q_norm.weight",
+    "indexer.k_norm.weight",
+    "ffn_gate_inp.weight",
+    "ffn_gate_exps.weight",
+    "ffn_up_exps.weight",
+    "ffn_gate_up_exps.weight",
+    "ffn_down_exps.weight",
+    "ffn_gate_inp_shexp.weight",
+    "ffn_gate_shexp.weight",
+    "ffn_up_shexp.weight",
+    "ffn_down_shexp.weight",
+    "nextn.enorm.weight",
+    "nextn.hnorm.weight",
+    "nextn.eh_proj.weight",
+    "nextn.fc_embedding.weight",
+    "nextn.fc_hidden.weight",
+    "nextn.hc_head_norm.weight",
+    "nextn.hc_head_down.weight",
+    "nextn.hc_head_up.weight"
+];
+
+Q4_FUSE_OUT :: [Q4_FUSE_PAIR_COUNT] Q4TensorKind.[
+    Q4TensorKind.hc_attn_down_inject,
+    Q4TensorKind.hc_ffn_down_inject,
+    Q4TensorKind.gdn_wqkv_gate,
+    Q4TensorKind.gdn_beta_alpha,
+    Q4TensorKind.qsa_idx_qk_proj,
+    Q4TensorKind.moe_gate_up_exps,
+    Q4TensorKind.nextn_eh_proj
+];
+
+Q4_FUSE_FIRST :: [Q4_FUSE_PAIR_COUNT] Q4TensorKind.[
+    Q4TensorKind.hc_attn_down,
+    Q4TensorKind.hc_ffn_down,
+    Q4TensorKind.gdn_wqkv,
+    Q4TensorKind.gdn_beta,
+    Q4TensorKind.qsa_idx_q_proj,
+    Q4TensorKind.moe_gate_exps,
+    Q4TensorKind.nextn_fc_embedding
+];
+
+Q4_FUSE_SECOND :: [Q4_FUSE_PAIR_COUNT] Q4TensorKind.[
+    Q4TensorKind.hc_attn_inject,
+    Q4TensorKind.hc_ffn_inject,
+    Q4TensorKind.gdn_wz,
+    Q4TensorKind.gdn_alpha,
+    Q4TensorKind.qsa_idx_k_proj,
+    Q4TensorKind.moe_up_exps,
+    Q4TensorKind.nextn_fc_hidden
+];
+
+// Canonical GGUF tensor sets for whole-checkpoint & Regime A MoE-LoRA accounting.
+Q4_INV_ROOT :: [5] Q4TensorKind.[
+    Q4TensorKind.tok_embd, Q4TensorKind.output_hc_norm, Q4TensorKind.output_hc_down,
+    Q4TensorKind.output_hc_up, Q4TensorKind.lm_head
+];
+Q4_INV_HC :: [6] Q4TensorKind.[
+    Q4TensorKind.hc_attn_norm, Q4TensorKind.hc_attn_up, Q4TensorKind.hc_attn_down_inject,
+    Q4TensorKind.hc_ffn_norm, Q4TensorKind.hc_ffn_up, Q4TensorKind.hc_ffn_down_inject
+];
+Q4_INV_PLE_DENSE :: [6] Q4TensorKind.[
+    Q4TensorKind.ple_key, Q4TensorKind.ple_value, Q4TensorKind.ple_conv1d,
+    Q4TensorKind.ple_norm_key, Q4TensorKind.ple_norm_query, Q4TensorKind.ple_norm_conv
+];
+Q4_INV_GDN :: [7] Q4TensorKind.[
+    Q4TensorKind.gdn_wqkv_gate, Q4TensorKind.gdn_beta_alpha, Q4TensorKind.gdn_a_log,
+    Q4TensorKind.gdn_dt_bias, Q4TensorKind.gdn_conv1d, Q4TensorKind.gdn_norm, Q4TensorKind.gdn_out
+];
+Q4_INV_QSA :: [6] Q4TensorKind.[
+    Q4TensorKind.qsa_wq, Q4TensorKind.qsa_wk, Q4TensorKind.qsa_wv,
+    Q4TensorKind.qsa_wo, Q4TensorKind.qsa_q_norm, Q4TensorKind.qsa_k_norm
+];
+Q4_INV_IDX :: [4] Q4TensorKind.[
+    Q4TensorKind.qsa_idx_q_proj, Q4TensorKind.qsa_idx_k_proj,
+    Q4TensorKind.qsa_idx_q_norm, Q4TensorKind.qsa_idx_k_norm
+];
+Q4_INV_MOE_ROUTED :: [3] Q4TensorKind.[
+    Q4TensorKind.moe_gate_exps, Q4TensorKind.moe_up_exps, Q4TensorKind.moe_down_exps
+];
+Q4_INV_MOE_SHEXP :: [3] Q4TensorKind.[
+    Q4TensorKind.moe_gate_shexp, Q4TensorKind.moe_up_shexp, Q4TensorKind.moe_down_shexp
+];
+Q4_INV_NEXTN :: [6] Q4TensorKind.[
+    Q4TensorKind.nextn_enorm, Q4TensorKind.nextn_hnorm, Q4TensorKind.nextn_eh_proj,
+    Q4TensorKind.nextn_hc_head_norm, Q4TensorKind.nextn_hc_head_down, Q4TensorKind.nextn_hc_head_up
+];
+
+Q4_LORA_OUT_HC :: [2] Q4TensorKind.[Q4TensorKind.output_hc_down, Q4TensorKind.output_hc_up];
+Q4_LORA_HC :: [6] Q4TensorKind.[
+    Q4TensorKind.hc_attn_down, Q4TensorKind.hc_attn_up, Q4TensorKind.hc_attn_inject,
+    Q4TensorKind.hc_ffn_down, Q4TensorKind.hc_ffn_up, Q4TensorKind.hc_ffn_inject
+];
+Q4_LORA_GDN :: [5] Q4TensorKind.[
+    Q4TensorKind.gdn_wqkv, Q4TensorKind.gdn_wz, Q4TensorKind.gdn_beta,
+    Q4TensorKind.gdn_alpha, Q4TensorKind.gdn_out
+];
+Q4_LORA_QSA :: [4] Q4TensorKind.[
+    Q4TensorKind.qsa_wq, Q4TensorKind.qsa_wk, Q4TensorKind.qsa_wv, Q4TensorKind.qsa_wo
+];
+Q4_LORA_PLE :: [2] Q4TensorKind.[Q4TensorKind.ple_key, Q4TensorKind.ple_value];
+Q4_LORA_MTP_HEAD :: [3] Q4TensorKind.[
+    Q4TensorKind.nextn_eh_proj, Q4TensorKind.nextn_hc_head_down, Q4TensorKind.nextn_hc_head_up
+];
+
+// ---- #test & #forall Verification Suite ----
+
+#test "all 8 Qwen4-35B-A3B parameter groups match exact upstream HF (56.38B text+MTP) and GGUF v3 (882/912 tensors) inventories" {
+    #assert q4_dtype_bytes(Q4Dtype.bf16) == 2 && q4_dtype_bytes(Q4Dtype.f16) == 2 && q4_dtype_bytes(Q4Dtype.f32) == 4;
+    #assert q4_dtype_ggml(Q4Dtype.bf16) == QWEN4_GGML_BF16 && q4_dtype_ggml(Q4Dtype.f32) == QWEN4_GGML_F32 && q4_dtype_ggml(Q4Dtype.f16) == QWEN4_GGML_F16;
+
+    hp := qwen4_hparams_35b_a3b();
+    inv := q4_checkpoint_inventory(hp);
+    #assert inv.status == Q4BridgeStatus.ok;
+    #assert inv.gguf_tensor_count == 882;
+    #assert inv.embeddings_lm_head_params == 1021321216;
+    #assert inv.hyper_connections_params == 338821120;
+    #assert inv.ple_frozen_lookup_params == 20480458752;
+    #assert inv.ple_trainable_dense_params == 21028864;
+    #assert inv.gated_deltanet_params == 1011553920;
+    #assert inv.qsa_main_attn_params == 272634880;
+    #assert inv.qsa_frozen_indexer_params == 13109760;
+    #assert inv.routed_moe_params == 32212254720;
+    #assert inv.shared_moe_params == 125829120;
+    #assert inv.moe_router_params == 21053440;
+    #assert inv.nextn_mtp_params == 0;
+    #assert inv.total_trunk_params == 35037607040;
+    #assert inv.total_params == 55518065792;
+    #assert inv.ple_mmap_bf16_bytes == 40960917504;
+    #assert inv.hf_bf16_bytes == 111036131584;
+    #assert inv.gguf_canonical_bytes == 111081607680;
+
+    // With blk.40 NextN MTP enabled: 882 + 30 = 912 GGUF tensors, +858,624,768 MTP params!
+    // Together with 446,571,248 vision params * 2 B + 280 B I64 PLE buffers = exact 113,646,523,896 B in index.json!
+    hp_mtp := hp;
+    hp_mtp.n_layer_nextn = 1;
+    hp_mtp.is_recurrent[40] = false;
+    hp_mtp.compress_ratios[40] = 4;
+    inv_m := q4_checkpoint_inventory(hp_mtp);
+    #assert inv_m.status == Q4BridgeStatus.ok;
+    #assert inv_m.gguf_tensor_count == 912;
+    #assert inv_m.nextn_mtp_params == 858624768;
+    #assert inv_m.total_params == 56376690560;
+    #assert inv_m.hf_bf16_bytes == 112753381120;
+    #assert inv_m.gguf_canonical_bytes == 112799981056;
+    #assert inv_m.hf_bf16_bytes + 446571248 * 2 + 280 == 113646523896;
+
+    // Layer 0 full-attention with indexer checks `i == 0` in indexer loop!
+    hp_l0q := hp;
+    hp_l0q.is_recurrent[0] = false;
+    hp_l0q.compress_ratios[0] = 4;
+    inv_l0q := q4_checkpoint_inventory(hp_l0q);
+    #assert inv_l0q.status == Q4BridgeStatus.ok && inv_l0q.qsa_frozen_indexer_params == 11 * 1310976;
+
+    // Model without PLE (`n_ple = 0`), without shared expert (`n_ff_shexp = 0`), without indexer (`compress_ratios = 0`), + MTP:
+    hp_np := hp_mtp;
+    hp_np.n_ple = 0;
+    hp_np.n_ff_shexp = 0;
+    for i: 0..<41 { hp_np.compress_ratios[i] = 0; }
+    inv_np := q4_checkpoint_inventory(hp_np);
+    #assert inv_np.status == Q4BridgeStatus.ok;
+    // 912 - 7 (PLE) - 4*41 (shared expert) - 4*11 (indexer) = 697 tensors!
+    #assert inv_np.gguf_tensor_count == 697;
+    #assert inv_np.ple_frozen_lookup_params == 0 && inv_np.ple_trainable_dense_params == 0 && inv_np.ple_mmap_bf16_bytes == 0;
+    #assert inv_np.shared_moe_params == 0 && inv_np.qsa_frozen_indexer_params == 0;
+    #assert inv_np.moe_router_params == 40 * 256 * 2048;
+
+    hp_dense := hp_np;
+    hp_dense.n_expert = 0;
+    hp_dense.n_expert_used = 0;
+    inv_d := q4_checkpoint_inventory(hp_dense);
+    #assert inv_d.status == Q4BridgeStatus.ok;
+    #assert inv_d.gguf_tensor_count == 697 - 41 * 4;
+    #assert inv_d.routed_moe_params == 0 && inv_d.moe_router_params == 0;
+
+    bad_hp := hp;
+    bad_hp.n_layer = 0;
+    #assert q4_checkpoint_inventory(bad_hp).status == Q4BridgeStatus.bad_hparams;
+}
+
+#test "groups 1..7 descriptors, PLE mmap-frozen vs trainable dense flags, FP32 SSM/router flags, and asymmetric shapes hold" {
+    hp := qwen4_hparams_35b_a3b();
+    hp.n_layer_nextn = 1;
+    hp.is_recurrent[40] = false;
+    hp.compress_ratios[40] = 4;
+
+    // Group 1: model.embed_tokens.weight <-> token_embd.weight, model.norm.weight <-> output_norm.weight, lm_head.weight <-> output.weight
+    emb := q4_make_hf_desc(hp, Q4TensorKind.tok_embd, -1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    emb_g := q4_hf_to_gguf(hp, emb);
+    #assert emb.status == Q4BridgeStatus.ok && emb_g.status == Q4BridgeStatus.ok;
+    #assert emb.param_group == Q4ParamGroup.embeddings_lm_head && emb.ndims == 2 && emb.dims[0] == 248320 && emb.dims[1] == 2048;
+    #assert emb_g.ndims == 2 && emb_g.dims[0] == 2048 && emb_g.dims[1] == 248320 && emb_g.ggml_type == QWEN4_GGML_BF16;
+    #assert emb.trainable && !emb.ple_mmap_frozen && !emb.tpu_transpose_2d && emb_g.tpu_transpose_2d == false && emb.no_weight_decay;
+    #assert q4_hf_desc_eq(q4_gguf_to_hf(hp, emb_g), emb);
+
+    onorm := q4_make_hf_desc(hp, Q4TensorKind.output_norm, -1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    onorm_g := q4_hf_to_gguf(hp, onorm);
+    #assert onorm.ndims == 1 && onorm.dims[0] == 2048 && onorm.dims[1] == 1 && onorm.dtype == Q4Dtype.bf16 && onorm.fp32_master;
+    #assert onorm_g.ndims == 1 && onorm_g.dims[0] == 2048 && onorm_g.dims[1] == 1 && onorm_g.dtype == Q4Dtype.f32 && onorm_g.ggml_type == QWEN4_GGML_F32;
+
+    lmh := q4_make_hf_desc(hp, Q4TensorKind.lm_head, -1, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    lmh_g := q4_hf_to_gguf(hp, lmh);
+    #assert lmh.dims[0] == 248320 && lmh.dims[1] == 2048 && lmh.tpu_transpose_2d && lmh_g.tpu_transpose_2d && !lmh.no_weight_decay;
+    #assert lmh_g.dims[0] == 2048 && lmh_g.dims[1] == 248320;
+
+    // Group 2: 4-stream HC dynamic projections & static pre/post/res biases
+    hcdi := q4_make_hf_desc(hp, Q4TensorKind.hc_attn_down_inject, 0, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    hcdi_g := q4_hf_to_gguf(hp, hcdi);
+    #assert hcdi.param_group == Q4ParamGroup.hyper_connections && hcdi.dims[0] == 260 && hcdi.dims[1] == 8192;
+    #assert hcdi_g.dims[0] == 8192 && hcdi_g.dims[1] == 260 && hcdi.lora_target == Q4LoraTargetClass.trunk_attn_gdn;
+
+    hcrb := q4_make_hf_desc(hp, Q4TensorKind.hc_ffn_res_bias, 0, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    hcrb_g := q4_hf_to_gguf(hp, hcrb);
+    #assert hcrb.ndims == 2 && hcrb.dims[0] == 4 && hcrb.dims[1] == 4 && hcrb.fp32_master && !hcrb.tpu_transpose_2d && !hcrb_g.tpu_transpose_2d;
+    #assert hcrb_g.dtype == Q4Dtype.f32 && hcrb_g.nbytes == 64;
+
+    // Group 3: Layer-2 (`blk.1`) 20.48B PLE lookup (`ple_mmap_frozen == true`) vs trainable dense PLE projections!
+    ple_tbl := q4_make_hf_desc(hp, Q4TensorKind.ple_token_embd, 1, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    ple_tbl_g := q4_hf_to_gguf(hp, ple_tbl);
+    #assert ple_tbl.param_group == Q4ParamGroup.ple_layer && ple_tbl.ple_mmap_frozen && !ple_tbl.trainable && !ple_tbl.tpu_transpose_2d;
+    #assert ple_tbl.dims[0] == 160003584 && ple_tbl.dims[1] == 128 && ple_tbl.elem_count == 20480458752 && ple_tbl.transform == Q4LayoutTransform.linear_2d;
+    #assert ple_tbl_g.dims[0] == 128 && ple_tbl_g.dims[1] == 160003584 && ple_tbl_g.ple_mmap_frozen && !ple_tbl_g.trainable && !ple_tbl_g.tpu_transpose_2d;
+
+    // Sharded HF PLE (`shard_127` of 128 and max `256` shards) maps to exact slice inside GGUF `{128, 160003584}`!
+    ple_sh := q4_make_hf_desc(hp, Q4TensorKind.ple_token_embd, 1, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 128, 127, 0, false);
+    ple_sh_g := q4_hf_to_gguf(hp, ple_sh);
+    #assert ple_sh.dims[0] == 1250028 && ple_sh.dims[1] == 128 && ple_sh.transform == Q4LayoutTransform.ple_shard_2d;
+    #assert ple_sh_g.transform == Q4LayoutTransform.ple_shard_2d && ple_sh_g.dims[0] == 128 && ple_sh_g.dims[1] == 160003584;
+    #assert ple_sh_g.slice_elem_offset == 127 * 1250028 * 128 && ple_sh_g.slice_elems == 1250028 * 128;
+    #assert ple_sh_g.slice_byte_offset == 127 * 1250028 * 128 * 2 && ple_sh_g.slice_nbytes == 1250028 * 128 * 2;
+    #assert q4_hf_desc_eq(q4_gguf_to_hf(hp, ple_sh_g), ple_sh);
+    #assert q4_make_hf_desc(hp, Q4TensorKind.ple_token_embd, 1, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 256, 255, 0, false).status == Q4BridgeStatus.ok;
+
+    // Dense PLE projections on blk.1 are trainable and NOT ple_mmap_frozen!
+    for pk: [6] Q4TensorKind.[Q4TensorKind.ple_key, Q4TensorKind.ple_value, Q4TensorKind.ple_conv1d,
+                              Q4TensorKind.ple_norm_key, Q4TensorKind.ple_norm_query, Q4TensorKind.ple_norm_conv] {
+        pd := q4_make_hf_desc(hp, pk, 1, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+        pg := q4_hf_to_gguf(hp, pd);
+        #assert pd.status == Q4BridgeStatus.ok && pg.status == Q4BridgeStatus.ok;
+        #assert pd.param_group == Q4ParamGroup.ple_layer && !pd.ple_mmap_frozen && pd.trainable;
+        #assert !pg.ple_mmap_frozen && pg.trainable;
+    }
+
+    // Group 4: 30x Gated DeltaNet (`layers % 4 != 3`), mandatory FP32 state/master flags on A_log & dt_bias, 3D->2D conv1d
+    alog := q4_make_hf_desc(hp, Q4TensorKind.gdn_a_log, 2, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    alog_g := q4_hf_to_gguf(hp, alog);
+    dtb := q4_make_hf_desc(hp, Q4TensorKind.gdn_dt_bias, 2, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    dtb_g := q4_hf_to_gguf(hp, dtb);
+    #assert alog.fp32_master && alog.fp32_ssm_state && alog.transform == Q4LayoutTransform.neg_exp_1d && alog_g.transform == Q4LayoutTransform.neg_exp_1d && alog_g.dtype == Q4Dtype.f32;
+    #assert dtb.fp32_master && dtb.fp32_ssm_state && dtb.transform == Q4LayoutTransform.identity_1d && dtb_g.transform == Q4LayoutTransform.identity_1d && dtb_g.dtype == Q4Dtype.f32;
+
+    gconv := q4_make_hf_desc(hp, Q4TensorKind.gdn_conv1d, 0, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    gconv_g := q4_hf_to_gguf(hp, gconv);
+    #assert gconv.ndims == 3 && gconv.dims[0] == 8192 && gconv.dims[1] == 1 && gconv.dims[2] == 4 && gconv.transform == Q4LayoutTransform.conv1d_squeeze && !gconv.tpu_transpose_2d;
+    #assert gconv_g.ndims == 2 && gconv_g.dims[0] == 4 && gconv_g.dims[1] == 8192 && gconv_g.dtype == Q4Dtype.f32 && !gconv_g.tpu_transpose_2d;
+
+    // Group 5: 10x QSA (`layers % 4 == 3`: layer 3..39) + 4-token kpool MQA indexer
+    qwq := q4_make_hf_desc(hp, Q4TensorKind.qsa_wq, 3, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    idx_qk := q4_make_hf_desc(hp, Q4TensorKind.qsa_idx_qk_proj, 3, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    #assert qwq.param_group == Q4ParamGroup.qsa_sparse_attn && qwq.dims[0] == 8192 && qwq.dims[1] == 2048 && qwq.trainable;
+    #assert idx_qk.param_group == Q4ParamGroup.qsa_sparse_attn && idx_qk.dims[0] == 640 && idx_qk.dims[1] == 2048 && !idx_qk.trainable;
+
+    // Group 6: 256-expert MoE router FP32 flag, stacked 3D vs per-expert 2D, and shared expert
+    rt := q4_make_hf_desc(hp, Q4TensorKind.moe_router_gate, 0, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    rt_g := q4_hf_to_gguf(hp, rt);
+    #assert rt.fp32_master && rt_g.dtype == Q4Dtype.f32 && rt.lora_target == Q4LoraTargetClass.frozen_lookup_or_router;
+    shg := q4_make_hf_desc(hp, Q4TensorKind.moe_shexp_gate_inp, 0, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    #assert shg.dims[0] == 1 && shg.dims[1] == 2048 && shg.fp32_master;
+
+    ge_stk := q4_make_hf_desc(hp, Q4TensorKind.moe_gate_exps, 0, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    ge_stk_g := q4_hf_to_gguf(hp, ge_stk);
+    #assert ge_stk.ndims == 3 && ge_stk.dims[0] == 256 && ge_stk.dims[1] == 512 && ge_stk.dims[2] == 2048 && ge_stk.transform == Q4LayoutTransform.moe_stacked_3d;
+    #assert ge_stk_g.ndims == 3 && ge_stk_g.dims[0] == 2048 && ge_stk_g.dims[1] == 512 && ge_stk_g.dims[2] == 256 && ge_stk_g.transform == Q4LayoutTransform.moe_stacked_3d;
+
+    de_e := q4_make_hf_desc(hp, Q4TensorKind.moe_down_exps, 39, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, true, 255, 1, 0, 0, false);
+    de_e_g := q4_hf_to_gguf(hp, de_e);
+    #assert de_e.ndims == 2 && de_e.dims[0] == 2048 && de_e.dims[1] == 512 && de_e.transform == Q4LayoutTransform.moe_expert_slice_2d;
+    #assert de_e_g.ndims == 3 && de_e_g.dims[0] == 512 && de_e_g.dims[1] == 2048 && de_e_g.dims[2] == 256 && de_e_g.transform == Q4LayoutTransform.moe_expert_slice_2d;
+    #assert de_e_g.slice_elem_offset == 255 * 2048 * 512 && de_e_g.slice_elems == 2048 * 512;
+    #assert q4_hf_desc_eq(q4_gguf_to_hf(hp, de_e_g), de_e);
+
+    // Group 7: blk.40.nextn MTP head & blk.40 QSA/MoE/HC classified as `nextn_mtp`
+    eh := q4_make_hf_desc(hp, Q4TensorKind.nextn_eh_proj, 40, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    eh_g := q4_hf_to_gguf(hp, eh);
+    #assert eh.param_group == Q4ParamGroup.nextn_mtp && eh.dims[0] == 2048 && eh.dims[1] == 4096;
+    #assert eh_g.param_group == Q4ParamGroup.nextn_mtp && eh_g.dims[0] == 4096 && eh_g.dims[1] == 2048;
+    mtp_q := q4_make_hf_desc(hp, Q4TensorKind.qsa_wq, 40, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    #assert mtp_q.status == Q4BridgeStatus.ok && mtp_q.param_group == Q4ParamGroup.nextn_mtp && q4_hf_to_gguf(hp, mtp_q).param_group == Q4ParamGroup.nextn_mtp;
+
+    // Asymmetric hparams (built inline inside #test!) pins every distinct row vs col formula without 2048==2048 or 8192==8192 coincidences!
+    ahp := hp;
+    ahp.n_layer = 4; ahp.n_layer_nextn = 1; ahp.n_embd = 24; ahp.n_vocab = 120;
+    ahp.n_head = 6; ahp.n_head_kv = 2; ahp.key_length = 10; ahp.value_length = 10;
+    ahp.rope_dim = 6; ahp.rope_sections = [4] int.[1, 1, 1, 0];
+    ahp.n_expert = 8; ahp.n_expert_used = 2; ahp.n_ff_exp = 14; ahp.n_ff_shexp = 18;
+    ahp.ssm_conv_kernel = 3; ahp.ssm_state_size = 6; ahp.ssm_group_count = 2; ahp.ssm_dt_rank = 4; ahp.ssm_inner_size = 24;
+    ahp.hc_count = 3; ahp.hc_lowrank = 5; ahp.indexer_head_count = 3; ahp.indexer_key_length = 7; ahp.indexer_top_k = 16;
+    ahp.is_recurrent[0] = true; ahp.is_recurrent[1] = true; ahp.is_recurrent[2] = true;
+    ahp.is_recurrent[3] = false; ahp.is_recurrent[4] = false;
+    ahp.compress_ratios[0] = 0; ahp.compress_ratios[1] = 0; ahp.compress_ratios[2] = 0;
+    ahp.compress_ratios[3] = 4; ahp.compress_ratios[4] = 4;
+    ahp.ple_ngram_size = 2; ahp.ple_heads_per_ngram = 4; ahp.ple_conv_kernel = 5; ahp.ple_head_dim = 11;
+    ahp.ple_eos_token_id = 3; ahp.ple_image_token_id = 5; ahp.ple_multipliers_len = 2; ahp.ple_offsets_len = 4; ahp.ple_vocabs_len = 4;
+    for h: 0..<4 { ahp.ple_head_offsets[h] = h * 10; ahp.ple_head_vocab_sizes[h] = 10; }
+    ahp.ple_rows = 40;
+
+    apv := q4_make_hf_desc(ahp, Q4TensorKind.ple_value, 1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    apv_g := q4_hf_to_gguf(ahp, apv);
+    #assert apv.dims[0] == 24 && apv.dims[1] == 44 && apv_g.dims[0] == 44 && apv_g.dims[1] == 24;
+    awk := q4_make_hf_desc(ahp, Q4TensorKind.qsa_wk, 3, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    #assert awk.dims[0] == 20 && awk.dims[1] == 24;
+    aqk := q4_make_hf_desc(ahp, Q4TensorKind.qsa_idx_qk_proj, 3, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    #assert aqk.dims[0] == 28 && aqk.dims[1] == 24;
+    agdn := q4_make_hf_desc(ahp, Q4TensorKind.gdn_wqkv_gate, 0, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    #assert agdn.dims[0] == 72 && agdn.dims[1] == 24;
+    ash := q4_make_hf_desc(ahp, Q4TensorKind.moe_gate_shexp, 0, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    art := q4_make_hf_desc(ahp, Q4TensorKind.moe_gate_exps, 0, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    #assert ash.dims[0] == 18 && art.dims[1] == 14;
+}
+
+#test "exact HF & GGUF string formatting/parsing, 7 split/fuse pairs, A_log <-> ssm_a, and 3D TPU MoE packing round-trip" {
+    hp := qwen4_hparams_35b_a3b();
+    hp.n_layer_nextn = 1;
+    hp.is_recurrent[40] = false;
+    hp.compress_ratios[40] = 4;
+    hb: [Q4_MAX_NAME_LEN] u8;
+    gb: [Q4_MAX_NAME_LEN] u8;
+
+    // Direct helper endpoint checks:
+    #assert q4_starts_with("abc", "abc") && !q4_starts_with("ab", "abc");
+    #assert q4_ends_with("abc", "abc") && !q4_ends_with("bc", "abc");
+    num_chk: [1] int;
+    #assert q4_parse_uint_dot("9.", num_chk[..]) == 2 && num_chk[0] == 9;
+    #assert q4_parse_uint_dot("0.", num_chk[..]) == 2 && num_chk[0] == 0;
+    #assert q4_parse_uint_dot("9999.", num_chk[..]) == 5 && num_chk[0] == 9999;
+    #assert q4_parse_uint_dot("10000.", num_chk[..]) == 0;
+    #assert q4_parse_uint_dot("0", num_chk[..]) == 0 && q4_parse_uint_dot("0a", num_chk[..]) == 0;
+    #assert q4_parse_uint_dot("/.", num_chk[..]) == 0 && q4_parse_uint_dot(":.", num_chk[..]) == 0;
+    #assert q4_parse_uint_dot("1:.", num_chk[..]) == 0 && q4_parse_uint_dot("1/.", num_chk[..]) == 0 && q4_parse_uint_dot("1", num_chk[..]) == 0;
+
+    // Exact buffer boundary tests on q4_buf_put_str & q4_buf_put_uint (exact fit succeeds, 1-short fails):
+    b3: [3] u8;
+    #assert q4_buf_put_str(b3[..], 0, "abc") == 3 && q4_buf_put_str(b3[..], 0, "abcd") == -1 && q4_buf_put_str(b3[..], -1, "a") == -1;
+    #assert q4_buf_put_uint(b3[..], 0, 0) == 1 && q4_buf_put_uint(b3[..], 3, 0) == -1 && q4_buf_put_uint(b3[..], -1, 5) == -1;
+    #assert q4_buf_put_uint(b3[..], 0, 999) == 3 && q4_buf_put_uint(b3[..], 0, 1000) == -1 && q4_buf_put_uint(b3[..], 1, 999) == -1;
+
+    // Exact canonical upstream & text-LM string checks across all 8 groups:
+    d1 := q4_parse_hf_name(hp, "model.embed_tokens.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical);
+    g1 := q4_hf_to_gguf(hp, d1);
+    n_g1 := q4_format_gguf_name(hp, g1, gb[..]);
+    #assert d1.status == Q4BridgeStatus.ok && cast(string) gb[0..<n_g1] == "token_embd.weight";
+
+    d2 := q4_parse_hf_name(hp, "model.norm.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical);
+    n_g2 := q4_format_gguf_name(hp, q4_hf_to_gguf(hp, d2), gb[..]);
+    #assert d2.status == Q4BridgeStatus.ok && cast(string) gb[0..<n_g2] == "output_norm.weight";
+
+    d3 := q4_parse_hf_name(hp, "lm_head.weight", Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical);
+    n_g3 := q4_format_gguf_name(hp, q4_hf_to_gguf(hp, d3), gb[..]);
+    #assert d3.status == Q4BridgeStatus.ok && cast(string) gb[0..<n_g3] == "output.weight";
+
+    // PLE shard_0 .. shard_127 string formatting & parsing:
+    d_sh0 := q4_parse_hf_name(hp, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+                              Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical);
+    #assert d_sh0.status == Q4BridgeStatus.ok && d_sh0.ple_shards == 128 && d_sh0.shard_idx == 0 && d_sh0.ple_mmap_frozen;
+    n_h0 := q4_format_hf_name(hp, d_sh0, hb[..]);
+    #assert cast(string) hb[0..<n_h0] == "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
+    n_gp := q4_format_gguf_name(hp, q4_hf_to_gguf(hp, d_sh0), gb[..]);
+    #assert cast(string) gb[0..<n_gp] == "per_layer_token_embd.weight";
+
+    // Per-expert 2D HF names for gate_proj, up_proj, and down_proj (trunk & MTP):
+    for e_case: 0..<3 {
+        ekind := [3] Q4TensorKind.[Q4TensorKind.moe_gate_exps, Q4TensorKind.moe_up_exps, Q4TensorKind.moe_down_exps][e_case];
+        ed := q4_make_hf_desc(hp, ekind, 39, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, true, 255, 1, 0, 0, false);
+        ne := q4_format_hf_name(hp, ed, hb[..]);
+        pe := q4_parse_hf_name(hp, cast(string) hb[0..<ne], Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical);
+        #assert q4_hf_desc_eq(pe, ed);
+
+        med := q4_make_hf_desc(hp, ekind, 40, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, true, 7, 1, 0, 0, false);
+        nme := q4_format_hf_name(hp, med, hb[..]);
+        pme := q4_parse_hf_name(hp, cast(string) hb[0..<nme], Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical);
+        #assert q4_hf_desc_eq(pme, med);
+    }
+
+    // LoRA HF PEFT <-> GGUF `--lora` string round-trip (default rank 8 & explicit rank, both A & B, 2D & 3D):
+    la_def := q4_parse_hf_name(hp, "base_model.model.model.layers.3.self_attn.o_proj.lora_A.weight",
+                               Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.f32_master);
+    ga_def := q4_parse_gguf_name(hp, "blk.3.attn_output.weight.lora_a", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.f32_master);
+    gb_def := q4_parse_gguf_name(hp, "blk.3.attn_output.weight.lora_b", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.f32_master);
+    #assert la_def.status == Q4BridgeStatus.ok && la_def.lora_rank == 8 && !la_def.lora_is_b;
+    #assert q4_gguf_desc_eq(ga_def, q4_hf_to_gguf(hp, la_def)) && gb_def.lora_rank == 8 && gb_def.lora_is_b;
+
+    n_ha_def := q4_format_hf_name(hp, la_def, hb[..]);
+    #assert cast(string) hb[0..<n_ha_def] == "base_model.model.model.layers.3.self_attn.o_proj.lora_A.weight";
+    // Exact-fit and 1-byte-short buffer tests on LoRA HF and GGUF formatting (proves mid-string overflow propagates -1):
+    #assert q4_format_hf_name(hp, la_def, hb[0..<n_ha_def]) == n_ha_def;
+    #assert q4_format_hf_name(hp, la_def, hb[0..<n_ha_def - 1]) == 0;
+    #assert q4_format_hf_name(hp, la_def, hb[0..<20]) == 0;
+    n_ga_def := q4_format_gguf_name(hp, ga_def, gb[..]);
+    #assert q4_format_gguf_name(hp, ga_def, gb[0..<n_ga_def]) == n_ga_def;
+    #assert q4_format_gguf_name(hp, ga_def, gb[0..<n_ga_def - 1]) == 0;
+    #assert q4_format_gguf_name(hp, ga_def, gb[0..<10]) == 0;
+
+    lb_3d := q4_parse_hf_name_ranked(hp, "base_model.model.model.language_model.layers.0.mlp.experts.gate_up_proj.lora_B.weight",
+                                     Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, 16);
+    #assert lb_3d.status == Q4BridgeStatus.ok && lb_3d.lora_rank == 16 && lb_3d.lora_is_b && lb_3d.ndims == 3;
+    #assert lb_3d.transform == Q4LayoutTransform.moe_stacked_3d && !lb_3d.no_weight_decay;
+    gb_3d := q4_hf_to_gguf(hp, lb_3d);
+    #assert gb_3d.ndims == 3 && gb_3d.transform == Q4LayoutTransform.moe_stacked_3d;
+    n_gb := q4_format_gguf_name(hp, gb_3d, gb[..]);
+    #assert cast(string) gb[0..<n_gb] == "blk.0.ffn_gate_up_exps.weight.lora_b";
+    n_hb := q4_format_hf_name(hp, lb_3d, hb[..]);
+    #assert cast(string) hb[0..<n_hb] == "base_model.model.model.language_model.layers.0.mlp.experts.gate_up_proj.lora_B.weight";
+
+    // MTP LoRA string formatting & parsing (`mtp.eh_proj` & `mtp.layers.0.self_attn.q_proj`):
+    mtp_la := q4_make_hf_desc(hp, Q4TensorKind.nextn_eh_proj, 40, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 8, false);
+    n_mla := q4_format_hf_name(hp, mtp_la, hb[..]);
+    #assert q4_hf_desc_eq(q4_parse_hf_name(hp, cast(string) hb[0..<n_mla], Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical), mtp_la);
+    mtp_lq := q4_make_hf_desc(hp, Q4TensorKind.qsa_wq, 40, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 8, true);
+    n_mlq := q4_format_hf_name(hp, mtp_lq, hb[..]);
+    #assert q4_hf_desc_eq(q4_parse_hf_name(hp, cast(string) hb[0..<n_mlq], Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical), mtp_lq);
+
+    // All 7 split <-> fuse pairs conserve exact element counts and round-trip losslessly:
+    fused_layers := [7] int.[0, 0, 0, 0, 3, 0, 40];
+    for p: 0..<Q4_FUSE_PAIR_COUNT {
+        fd := q4_make_hf_desc(hp, Q4_FUSE_OUT[p], fused_layers[p], Q4HfPrefix.vlm_language_model,
+                              Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+        sp := q4_split_hf_fused(hp, fd);
+        #assert sp.status == Q4BridgeStatus.ok;
+        #assert sp.first.elem_count + sp.second.elem_count == fd.elem_count;
+        re_fd := q4_fuse_hf_pair(hp, sp.first, sp.second);
+        #assert q4_hf_desc_eq(re_fd, fd);
+        // Swapped or mismatched second/first kinds refused:
+        #assert q4_fuse_hf_pair(hp, sp.first, sp.first).status == Q4BridgeStatus.bad_kind;
+        #assert q4_fuse_hf_pair(hp, sp.second, sp.second).status == Q4BridgeStatus.bad_kind;
+    }
+
+    // Exact A_log <-> ssm_a = -exp(A_log) numerical bridge:
+    alog_in := [4] f32.[0.0f32, 1.0f32, -2.0f32, 0.5f32];
+    ssma_buf: [4] f32;
+    alog_rt: [4] f32;
+    #assert q4_ssm_a_from_hf_alog(alog_in[..], ssma_buf[..]) == Q4BridgeStatus.ok;
+    #assert ssma_buf[0] == -1.0f32 && ssma_buf[1] < -2.7f32 && ssma_buf[2] < 0.0f32;
+    #assert q4_hf_alog_from_ssm_a(ssma_buf[..], alog_rt[..]) == Q4BridgeStatus.ok;
+    for i: 0..<4 { #assert abs(alog_rt[i] - alog_in[i]) < 0.000001f32; }
+
+    // Exact per-expert [rows_out, cols_in] <-> stacked TPU ragged_dot [n_expert, cols_in, rows_out] transpose/packing:
+    e0 := [6] f32.[1, 2, 3, 4, 5, 6];
+    e1 := [6] f32.[7, 8, 9, 10, 11, 12];
+    e2 := [6] f32.[13, 14, 15, 16, 17, 18];
+    tpu_3d: [18] f32;
+    #assert q4_moe_pack_expert_tpu(3, 2, 3, 0, e0[..], tpu_3d[..]) == Q4BridgeStatus.ok;
+    #assert q4_moe_pack_expert_tpu(3, 2, 3, 1, e1[..], tpu_3d[..]) == Q4BridgeStatus.ok;
+    #assert q4_moe_pack_expert_tpu(3, 2, 3, 2, e2[..], tpu_3d[..]) == Q4BridgeStatus.ok;
+    #assert tpu_3d[0] == 1 && tpu_3d[1] == 4 && tpu_3d[2] == 2 && tpu_3d[3] == 5 && tpu_3d[4] == 3 && tpu_3d[5] == 6;
+    rt_e0: [6] f32;
+    rt_e2: [6] f32;
+    #assert q4_moe_unpack_expert_tpu(3, 2, 3, 0, tpu_3d[..], rt_e0[..]) == Q4BridgeStatus.ok;
+    #assert q4_moe_unpack_expert_tpu(3, 2, 3, 2, tpu_3d[..], rt_e2[..]) == Q4BridgeStatus.ok;
+    for i: 0..<6 { #assert rt_e0[i] == e0[i] && rt_e2[i] == e2[i]; }
+
+    // 1x1x1 minimal pack/unpack boundary:
+    s1_in := [1] f32.[3.5f32];
+    s1_tpu: [1] f32;
+    s1_out: [1] f32;
+    #assert q4_moe_pack_expert_tpu(1, 1, 1, 0, s1_in[..], s1_tpu[..]) == Q4BridgeStatus.ok && s1_tpu[0] == 3.5f32;
+    #assert q4_moe_unpack_expert_tpu(1, 1, 1, 0, s1_tpu[..], s1_out[..]) == Q4BridgeStatus.ok && s1_out[0] == 3.5f32;
+}
+
+#test "group 8 MoE-LoRA and rsLoRA target classification, alpha/sqrt(r) scale, and #1179 --lora GGUF v3 accounting" {
+    hp := qwen4_hparams_35b_a3b();
+    hp.n_layer_nextn = 1;
+    hp.is_recurrent[40] = false;
+    hp.compress_ratios[40] = 4;
+
+    #assert q4_classify_lora_target(Q4TensorKind.qsa_wq) == Q4LoraTargetClass.trunk_attn_gdn;
+    #assert q4_classify_lora_target(Q4TensorKind.gdn_wqkv) == Q4LoraTargetClass.trunk_attn_gdn;
+    #assert q4_classify_lora_target(Q4TensorKind.hc_attn_down) == Q4LoraTargetClass.trunk_attn_gdn;
+    #assert q4_classify_lora_target(Q4TensorKind.nextn_eh_proj) == Q4LoraTargetClass.trunk_attn_gdn;
+    #assert q4_classify_lora_target(Q4TensorKind.ple_key) == Q4LoraTargetClass.shared_expert_ple;
+    #assert q4_classify_lora_target(Q4TensorKind.ple_value) == Q4LoraTargetClass.shared_expert_ple;
+    #assert q4_classify_lora_target(Q4TensorKind.moe_gate_shexp) == Q4LoraTargetClass.shared_expert_ple;
+    #assert q4_classify_lora_target(Q4TensorKind.moe_down_shexp) == Q4LoraTargetClass.shared_expert_ple;
+    #assert q4_classify_lora_target(Q4TensorKind.moe_gate_exps) == Q4LoraTargetClass.routed_moe_3d;
+    #assert q4_classify_lora_target(Q4TensorKind.moe_down_exps) == Q4LoraTargetClass.routed_moe_3d;
+    #assert q4_classify_lora_target(Q4TensorKind.ple_token_embd) == Q4LoraTargetClass.frozen_lookup_or_router;
+    #assert q4_classify_lora_target(Q4TensorKind.moe_router_gate) == Q4LoraTargetClass.frozen_lookup_or_router;
+    #assert q4_classify_lora_target(Q4TensorKind.qsa_idx_q_proj) == Q4LoraTargetClass.frozen_lookup_or_router;
+    #assert q4_classify_lora_target(Q4TensorKind.invalid) == Q4LoraTargetClass.frozen_lookup_or_router;
+
+    // Exact rsLoRA scale `alpha / sqrt(r)` for r in 8..128:
+    #assert q4_rslora_scale(16, 32.0) == 8.0;
+    #assert q4_rslora_scale(64, 16.0) == 2.0;
+    #assert abs(q4_rslora_scale(8, 16.0) - 16.0 / sqrt(8.0)) < 1e-12;
+    #assert abs(q4_rslora_scale(128, 32.0) - 32.0 / sqrt(128.0)) < 1e-12;
+    #assert q4_rslora_scale(7, 16.0) == 0.0 && q4_rslora_scale(129, 16.0) == 0.0;
+    #assert q4_rslora_scale(16, 0.0) == 0.0 && q4_rslora_scale(16, -1.0) == 0.0 && q4_rslora_scale(16, 1025.0) == 0.0;
+    #assert q4_rslora_scale(16, Q4_LORA_MAX_ALPHA) == 256.0;
+
+    // Per-tensor LoRA pair builder: 2D QSA wo [2048, 4096] at r = 32, BF16 export
+    pair2d := q4_build_lora_pair(hp, Q4TensorKind.qsa_wo, 3, Q4HfPrefix.vlm_language_model,
+                                 Q4PrecisionProfile.bf16_canonical, 32, 64.0);
+    #assert pair2d.status == Q4BridgeStatus.ok && pair2d.target_class == Q4LoraTargetClass.trunk_attn_gdn;
+    #assert abs(pair2d.rslora_scale - 64.0 / sqrt(32.0)) < 1e-12;
+    #assert abs(pair2d.effective_gguf_alpha / 32.0 - pair2d.rslora_scale) < 1e-12;
+    #assert pair2d.hf_a.dims[0] == 32 && pair2d.hf_a.dims[1] == 4096 && pair2d.gguf_a.dims[0] == 4096 && pair2d.gguf_a.dims[1] == 32;
+    #assert pair2d.hf_b.dims[0] == 2048 && pair2d.hf_b.dims[1] == 32 && pair2d.gguf_b.dims[0] == 32 && pair2d.gguf_b.dims[1] == 2048;
+    #assert pair2d.total_params == 32 * (4096 + 2048) && pair2d.total_bytes == pair2d.total_params * 2;
+    #assert q4_hf_desc_eq(q4_gguf_to_hf(hp, pair2d.gguf_a), pair2d.hf_a);
+    #assert q4_hf_desc_eq(q4_gguf_to_hf(hp, pair2d.gguf_b), pair2d.hf_b);
+
+    // 3D routed MoE `moe_down_exps` [256, 2048, 512] at r = 8, F32 master export:
+    pair3d := q4_build_lora_pair(hp, Q4TensorKind.moe_down_exps, 0, Q4HfPrefix.vlm_language_model,
+                                 Q4PrecisionProfile.f32_master, 8, 16.0);
+    #assert pair3d.status == Q4BridgeStatus.ok && pair3d.target_class == Q4LoraTargetClass.routed_moe_3d;
+    #assert pair3d.hf_a.dims[0] == 256 && pair3d.hf_a.dims[1] == 8 && pair3d.hf_a.dims[2] == 512;
+    #assert pair3d.gguf_a.dims[0] == 512 && pair3d.gguf_a.dims[1] == 8 && pair3d.gguf_a.dims[2] == 256;
+    #assert pair3d.hf_b.dims[0] == 256 && pair3d.hf_b.dims[1] == 2048 && pair3d.hf_b.dims[2] == 8;
+    #assert pair3d.gguf_b.dims[0] == 8 && pair3d.gguf_b.dims[1] == 2048 && pair3d.gguf_b.dims[2] == 256;
+    #assert pair3d.total_params == 256 * 8 * (512 + 2048) && pair3d.total_bytes == pair3d.total_params * 4;
+
+    #assert q4_rslora_scale(8, 0.5) > 0.0 && q4_rslora_scale(8, 1024.0) == 1024.0 / sqrt(8.0);
+    #assert q4_rslora_scale(8, 1025.0) == 0.0 && q4_rslora_scale(8, -0.5) == 0.0;
+    #assert f32_bits(f32(q4_rslora_scale(8, -0.0))) == 0;
+    #assert q4_build_lora_pair(hp, Q4TensorKind.ple_token_embd, 1, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, 16, 16.0).status == Q4BridgeStatus.bad_lora;
+    #assert q4_build_lora_pair(hp, Q4TensorKind.moe_router_gate, 0, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, 16, 16.0).status == Q4BridgeStatus.bad_lora;
+    #assert q4_build_lora_pair(hp, Q4TensorKind.qsa_wo, 3, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, 7, 16.0).status == Q4BridgeStatus.bad_lora;
+    #assert q4_build_lora_pair(hp, Q4TensorKind.qsa_wo, 3, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, 129, 16.0).status == Q4BridgeStatus.bad_lora;
+    #assert q4_build_lora_pair(hp, Q4TensorKind.qsa_wo, 3, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, 16, 0.0).status == Q4BridgeStatus.bad_lora;
+    #assert q4_build_lora_pair(hp, Q4TensorKind.qsa_wo, 0, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, 16, 16.0).status == Q4BridgeStatus.bad_layer;
+
+    // Exact Regime A MoE-LoRA whole-model parameter & byte counts (`r_attn = 32, r_exp = 8`):
+    hp_no_mtp := qwen4_hparams_35b_a3b();
+    bud_t := q4_plan_moe_lora_budget(hp_no_mtp, 32, 64.0, 8, 16.0, Q4Dtype.bf16);
+    bud_m := q4_plan_moe_lora_budget(hp, 32, 64.0, 8, 16.0, Q4Dtype.bf16);
+    bud_f := q4_plan_moe_lora_budget(hp, 32, 64.0, 8, 16.0, Q4Dtype.f32);
+    #assert bud_t.status == Q4BridgeStatus.ok && bud_m.status == Q4BridgeStatus.ok && bud_f.status == Q4BridgeStatus.ok;
+    #assert bud_t.r_attn == 32 && bud_t.r_exp == 8;
+    #assert abs(bud_t.rslora_scale_attn - 64.0 / sqrt(32.0)) < 1e-12 && abs(bud_t.gguf_alpha_attn - 64.0 * sqrt(32.0)) < 1e-11;
+    #assert abs(bud_t.rslora_scale_exp - 16.0 / sqrt(8.0)) < 1e-12 && abs(bud_t.gguf_alpha_exp - 16.0 * sqrt(8.0)) < 1e-11;
+    #assert bud_t.trunk_attn_gdn_params == 97277952;
+    #assert bud_t.shared_expert_ple_params == 10289152;
+    #assert bud_t.routed_moe_3d_params == 629145600;
+    #assert bud_t.mtp_lora_params == 0;
+    #assert bud_t.total_lora_params == 736712704 && bud_t.total_lora_tensors == 1348;
+    #assert bud_m.mtp_lora_params == 19005696;
+    #assert bud_m.total_lora_params == 755718400 && bud_m.total_lora_tensors == 1386;
+    #assert bud_m.export_adapter_bytes == 755718400 * 2 && bud_f.export_adapter_bytes == 755718400 * 4;
+    #assert bud_m.train_fp32_adamw_bytes == 755718400 * 12;
+
+    // No-PLE and no-shared-expert variants + refusal checks on q4_plan_moe_lora_budget:
+    hp_np := hp; hp_np.n_ple = 0; hp_np.n_ff_shexp = 0;
+    bud_np := q4_plan_moe_lora_budget(hp_np, 32, 64.0, 8, 16.0, Q4Dtype.bf16);
+    #assert bud_np.status == Q4BridgeStatus.ok && bud_np.shared_expert_ple_params == 0 && bud_np.total_lora_tensors == 1386 - 4 - 41 * 6;
+    hp_bad := hp; hp_bad.n_layer = 0;
+    #assert q4_plan_moe_lora_budget(hp_bad, 32, 64.0, 8, 16.0, Q4Dtype.bf16).status == Q4BridgeStatus.bad_hparams;
+    hp_dense := hp; hp_dense.n_expert = 0; hp_dense.n_expert_used = 0; hp_dense.n_ff_shexp = 0;
+    #assert q4_plan_moe_lora_budget(hp_dense, 32, 64.0, 8, 16.0, Q4Dtype.bf16).status == Q4BridgeStatus.bad_hparams;
+    #assert q4_plan_moe_lora_budget(hp, 7, 64.0, 8, 16.0, Q4Dtype.bf16).status == Q4BridgeStatus.bad_lora;
+    #assert q4_plan_moe_lora_budget(hp, 32, 64.0, 7, 16.0, Q4Dtype.bf16).status == Q4BridgeStatus.bad_lora;
+}
+
+#test "every invalid hparams, kind, layer, expert, shard, shape, dtype, single-field inequality, and malformed name refuses cleanly" {
+    hp := qwen4_hparams_35b_a3b();
+    hp.n_layer_nextn = 1;
+    hp.is_recurrent[40] = false;
+    hp.compress_ratios[40] = 4;
+
+    bad_hp := hp; bad_hp.n_layer = 0;
+    #assert q4_make_hf_desc(bad_hp, Q4TensorKind.tok_embd, -1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_hparams;
+    #assert q4_make_gguf_desc(bad_hp, Q4TensorKind.tok_embd, -1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_hparams;
+    #assert q4_parse_hf_name(bad_hp, "lm_head.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_hparams;
+    #assert q4_parse_gguf_name(bad_hp, "output.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_hparams;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.invalid, -1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_kind;
+
+    // Layer scope boundary checks (isolating `< 0`, `>= n_layer`, `>= n_all`, `is_recurrent`, `n_ff_shexp == 1`, `n_expert == 1` independently!):
+    #assert q4_make_hf_desc(hp, Q4TensorKind.tok_embd, 0, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.tok_embd, -2, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.hc_attn_norm, -1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.hc_attn_norm, 40, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.ok;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.hc_attn_norm, 41, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+
+    #assert q4_make_hf_desc(hp, Q4TensorKind.ple_key, 0, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.ple_key, 2, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+    hp_nople := hp; hp_nople.n_ple = 0;
+    #assert q4_make_hf_desc(hp_nople, Q4TensorKind.ple_key, 1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+
+    // GDN: `< 0`, `== n_layer - 1` recurrent ok, `== n_layer` with `is_recurrent[n_layer] = true` (no MTP) refused!
+    #assert q4_make_hf_desc(hp, Q4TensorKind.gdn_wqkv, -1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.gdn_wqkv, 3, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+    hp_rec40 := qwen4_hparams_35b_a3b();
+    hp_rec40.is_recurrent[39] = true; hp_rec40.compress_ratios[39] = 0; hp_rec40.is_recurrent[40] = true;
+    #assert q4_make_hf_desc(hp_rec40, Q4TensorKind.gdn_wqkv, 39, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.ok;
+    #assert q4_make_hf_desc(hp_rec40, Q4TensorKind.gdn_wqkv, 40, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+
+    // QSA & QSA_IDX: `< 0`, `layer == 0` when non-recurrent ok, `layer == n_all` refused!
+    hp_qsa0 := hp; hp_qsa0.is_recurrent[0] = false; hp_qsa0.compress_ratios[0] = 4;
+    hp_qsa0.is_recurrent[41] = false; hp_qsa0.compress_ratios[41] = 4;
+    #assert q4_make_hf_desc(hp_qsa0, Q4TensorKind.qsa_wq, -1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+    #assert q4_make_hf_desc(hp_qsa0, Q4TensorKind.qsa_wq, 0, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.ok;
+    #assert q4_make_hf_desc(hp_qsa0, Q4TensorKind.qsa_wq, 41, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+    #assert q4_make_hf_desc(hp_qsa0, Q4TensorKind.qsa_idx_q_proj, -1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+    #assert q4_make_hf_desc(hp_qsa0, Q4TensorKind.qsa_idx_q_proj, 0, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.ok;
+    #assert q4_make_hf_desc(hp_qsa0, Q4TensorKind.qsa_idx_q_proj, 1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+    #assert q4_make_hf_desc(hp_qsa0, Q4TensorKind.qsa_idx_q_proj, 41, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+
+    // MoE & shared expert: `< 0`, `== n_all - 1` ok, `== n_all` refused, `n_ff_shexp == 1` ok:
+    #assert q4_make_hf_desc(hp, Q4TensorKind.moe_gate_exps, -1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.moe_gate_exps, 40, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.ok;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.moe_gate_exps, 41, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.moe_gate_shexp, -1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.moe_gate_shexp, 40, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.ok;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.moe_gate_shexp, 41, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+    hp_sh1 := hp; hp_sh1.n_expert = 1; hp_sh1.n_expert_used = 1; hp_sh1.n_ff_shexp = 1;
+    #assert q4_make_hf_desc(hp_sh1, Q4TensorKind.moe_gate_shexp, 0, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.ok;
+    #assert q4_plan_moe_lora_budget(hp_sh1, 8, 8.0, 8, 8.0, Q4Dtype.bf16).status == Q4BridgeStatus.ok;
+    #assert q4_checkpoint_inventory(hp_sh1).status == Q4BridgeStatus.ok;
+
+    #assert q4_make_hf_desc(hp, Q4TensorKind.nextn_eh_proj, 39, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+    hp_nomtp := qwen4_hparams_35b_a3b();
+    #assert q4_make_hf_desc(hp_nomtp, Q4TensorKind.nextn_eh_proj, 40, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+
+    hp_noidx := hp; for i: 0..<41 { hp_noidx.compress_ratios[i] = 0; }
+    #assert q4_make_hf_desc(hp_noidx, Q4TensorKind.qsa_idx_q_proj, 3, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+    hp_dense := hp; hp_dense.n_expert = 0; hp_dense.n_expert_used = 0; hp_dense.n_ff_shexp = 0;
+    #assert q4_make_hf_desc(hp_dense, Q4TensorKind.moe_gate_exps, 0, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+    #assert q4_make_hf_desc(hp_dense, Q4TensorKind.moe_gate_shexp, 0, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+    hp_nosh := hp; hp_nosh.n_ff_shexp = 0;
+    #assert q4_make_hf_desc(hp_nosh, Q4TensorKind.moe_gate_shexp, 0, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_layer;
+
+    // Expert, PLE shard, and direct LoRA rank boundary checks:
+    #assert q4_make_hf_desc(hp, Q4TensorKind.moe_gate_exps, 0, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 1, 1, 0, 0, false).status == Q4BridgeStatus.bad_expert;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.moe_gate_exps, 0, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, true, -1, 1, 0, 0, false).status == Q4BridgeStatus.bad_expert;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.moe_gate_exps, 0, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, true, 256, 1, 0, 0, false).status == Q4BridgeStatus.bad_expert;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.moe_gate_up_exps, 0, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, true, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_expert;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.qsa_wq, 3, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, true, 0, 1, 0, 0, false).status == Q4BridgeStatus.bad_expert;
+
+    hp257 := hp; hp257.ple_rows = 257 * 622600;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.ple_token_embd, 1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 256, 0, 0, false).status == Q4BridgeStatus.ok;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.ple_token_embd, 1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 0, 0, 0, false).status == Q4BridgeStatus.bad_shard;
+    #assert q4_make_hf_desc(hp257, Q4TensorKind.ple_token_embd, 1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 257, 0, 0, false).status == Q4BridgeStatus.bad_shard;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.ple_token_embd, 1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 5, 0, 0, false).status == Q4BridgeStatus.bad_shard;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.ple_token_embd, 1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 128, -1, 0, false).status == Q4BridgeStatus.bad_shard;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.ple_token_embd, 1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 128, 128, 0, false).status == Q4BridgeStatus.bad_shard;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.ple_key, 1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 2, 0, 0, false).status == Q4BridgeStatus.bad_shard;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.ple_key, 1, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 1, 0, false).status == Q4BridgeStatus.bad_shard;
+
+    #assert q4_make_hf_desc(hp, Q4TensorKind.qsa_wq, 3, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, true).status == Q4BridgeStatus.bad_lora;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.qsa_wq, 3, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 7, false).status == Q4BridgeStatus.bad_lora;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.qsa_wq, 3, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 129, false).status == Q4BridgeStatus.bad_lora;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.moe_gate_exps, 0, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, true, 0, 1, 0, 8, false).status == Q4BridgeStatus.bad_lora;
+    #assert q4_make_hf_desc(hp, Q4TensorKind.gdn_a_log, 0, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 8, false).status == Q4BridgeStatus.bad_lora;
+
+    // Exhaustive single-field inequality checks on `q4_hf_desc_eq` and `q4_gguf_desc_eq`:
+    ok_d := q4_make_hf_desc(hp, Q4TensorKind.gdn_a_log, 0, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    ok_g := q4_hf_to_gguf(hp, ok_d);
+    for f: 0..<24 {
+        md := ok_d;
+        if f == 0 { md.status = Q4BridgeStatus.bad_name; }
+        else if f == 1 { md.kind = Q4TensorKind.gdn_dt_bias; }
+        else if f == 2 { md.param_group = Q4ParamGroup.ple_layer; }
+        else if f == 3 { md.hf_prefix = Q4HfPrefix.text_causal_lm; }
+        else if f == 4 { md.precision = Q4PrecisionProfile.f32_master; }
+        else if f == 5 { md.dtype = Q4Dtype.f32; }
+        else if f == 6 { md.layer = 3; }
+        else if f == 7 { md.per_expert = true; }
+        else if f == 8 { md.expert_idx = 1; }
+        else if f == 9 { md.ple_shards = 2; }
+        else if f == 10 { md.shard_idx = 1; }
+        else if f == 11 { md.lora_rank = 8; }
+        else if f == 12 { md.lora_is_b = true; }
+        else if f == 13 { md.ndims = 2; }
+        else if f == 14 { md.dims[0] = 31; }
+        else if f == 15 { md.dims[1] = 2; }
+        else if f == 16 { md.dims[2] = 2; }
+        else if f == 17 { md.dims[3] = 2; }
+        else if f == 18 { md.elem_count = 99; }
+        else if f == 19 { md.nbytes = 99; }
+        else if f == 20 { md.transform = Q4LayoutTransform.identity_1d; }
+        else if f == 21 { md.lora_target = Q4LoraTargetClass.trunk_attn_gdn; }
+        else if f == 22 { md.trainable = false; }
+        else { md.ple_mmap_frozen = true; }
+        #assert !q4_hf_desc_eq(ok_d, md);
+        st_m := q4_hf_to_gguf(hp, md).status;
+        if f == 3 { #assert st_m == Q4BridgeStatus.ok; }
+        else if f >= 13 && f <= 18 { #assert st_m == Q4BridgeStatus.bad_shape; }
+        else { #assert st_m != Q4BridgeStatus.ok; }
+    }
+    md2 := ok_d; md2.fp32_master = false; #assert !q4_hf_desc_eq(ok_d, md2) && q4_hf_to_gguf(hp, md2).status == Q4BridgeStatus.bad_dtype;
+    md2 = ok_d; md2.fp32_ssm_state = false; #assert !q4_hf_desc_eq(ok_d, md2) && q4_hf_to_gguf(hp, md2).status == Q4BridgeStatus.bad_dtype;
+    md2 = ok_d; md2.no_weight_decay = false; #assert !q4_hf_desc_eq(ok_d, md2) && q4_hf_to_gguf(hp, md2).status == Q4BridgeStatus.bad_dtype;
+    md2 = ok_d; md2.tpu_transpose_2d = true; #assert !q4_hf_desc_eq(ok_d, md2) && q4_hf_to_gguf(hp, md2).status == Q4BridgeStatus.bad_dtype;
+
+    for f: 0..<29 {
+        mg := ok_g;
+        if f == 0 { mg.status = Q4BridgeStatus.bad_name; }
+        else if f == 1 { mg.kind = Q4TensorKind.gdn_dt_bias; }
+        else if f == 2 { mg.param_group = Q4ParamGroup.ple_layer; }
+        else if f == 3 { mg.hf_prefix = Q4HfPrefix.text_causal_lm; }
+        else if f == 4 { mg.precision = Q4PrecisionProfile.f32_master; }
+        else if f == 5 { mg.dtype = Q4Dtype.bf16; }
+        else if f == 6 { mg.ggml_type = QWEN4_GGML_BF16; }
+        else if f == 7 { mg.layer = 3; }
+        else if f == 8 { mg.per_expert = true; }
+        else if f == 9 { mg.expert_idx = 1; }
+        else if f == 10 { mg.ple_shards = 2; }
+        else if f == 11 { mg.shard_idx = 1; }
+        else if f == 12 { mg.lora_rank = 8; }
+        else if f == 13 { mg.lora_is_b = true; }
+        else if f == 14 { mg.ndims = 2; }
+        else if f == 15 { mg.dims[0] = 33; }
+        else if f == 16 { mg.dims[1] = 2; }
+        else if f == 17 { mg.dims[2] = 2; }
+        else if f == 18 { mg.dims[3] = 2; }
+        else if f == 19 { mg.elem_count = 99; }
+        else if f == 20 { mg.nbytes = 99; }
+        else if f == 21 { mg.slice_elem_offset = 1; }
+        else if f == 22 { mg.slice_elems = 1; }
+        else if f == 23 { mg.slice_byte_offset = 4; }
+        else if f == 24 { mg.slice_nbytes = 4; }
+        else if f == 25 { mg.transform = Q4LayoutTransform.identity_1d; }
+        else if f == 26 { mg.lora_target = Q4LoraTargetClass.trunk_attn_gdn; }
+        else if f == 27 { mg.trainable = false; }
+        else { mg.ple_mmap_frozen = true; }
+        #assert !q4_gguf_desc_eq(ok_g, mg);
+        st_g := q4_gguf_to_hf(hp, mg).status;
+        if f == 3 || f == 4 { #assert st_g == Q4BridgeStatus.ok; }
+        else if f >= 14 && f <= 19 { #assert st_g == Q4BridgeStatus.bad_shape; }
+        else { #assert st_g != Q4BridgeStatus.ok; }
+    }
+    mg2 := ok_g; mg2.fp32_master = false; #assert !q4_gguf_desc_eq(ok_g, mg2) && q4_gguf_to_hf(hp, mg2).status == Q4BridgeStatus.bad_dtype;
+    mg2 = ok_g; mg2.fp32_ssm_state = false; #assert !q4_gguf_desc_eq(ok_g, mg2) && q4_gguf_to_hf(hp, mg2).status == Q4BridgeStatus.bad_dtype;
+    mg2 = ok_g; mg2.no_weight_decay = false; #assert !q4_gguf_desc_eq(ok_g, mg2) && q4_gguf_to_hf(hp, mg2).status == Q4BridgeStatus.bad_dtype;
+    mg2 = ok_g; mg2.tpu_transpose_2d = true; #assert !q4_gguf_desc_eq(ok_g, mg2) && q4_gguf_to_hf(hp, mg2).status == Q4BridgeStatus.bad_dtype;
+
+    // Invalid descriptor & exact capacity boundaries on format:
+    bad_d := ok_d; bad_d.status = Q4BridgeStatus.bad_name;
+    bad_g := ok_g; bad_g.status = Q4BridgeStatus.bad_name;
+    out_buf: [Q4_MAX_NAME_LEN] u8;
+    #assert q4_format_hf_name(hp, bad_d, out_buf[..]) == 0;
+    #assert q4_format_gguf_name(hp, bad_g, out_buf[..]) == 0;
+    #assert q4_format_gguf_name(hp, ok_g, out_buf[0..<11]) == 11;
+    #assert q4_format_gguf_name(hp, ok_g, out_buf[0..<10]) == 0;
+    #assert q4_format_gguf_name(hp, ok_g, out_buf[0..<2]) == 0;
+
+    // Valid multi-digit / '9' indices plus malformed strings, max-len, leading zeros, digit bounds, and missing-index prefixes:
+    #assert q4_parse_gguf_name(hp, "blk.9.ssm_a", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).layer == 9;
+    #assert q4_parse_gguf_name(hp, "blk.10.ssm_a", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).layer == 10;
+    #assert q4_parse_gguf_name(hp, "blk.9999.ssm_a", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_layer;
+    #assert q4_parse_gguf_name(hp, "blk.10000.ssm_a", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+
+    long193: [193] u8;
+    for i: 0..<193 { long193[i] = cast(u8) 'a'; }
+    #assert q4_parse_hf_name(hp, "", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_hf_name(hp, cast(string) long193[..], Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_hf_name(hp, "lm_head", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_hf_name(hp, "base_model.model.lm_head.bad_tail", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_hf_name(hp, "base_model.model.lm_head.lora_A.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_lora;
+    #assert q4_parse_hf_name(hp, "base_model.model.model.layers.0.mlp.experts.0.gate_proj.lora_A.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_hf_name(hp, "model.lm_head.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_hf_name(hp, "model.layers.self_attn.q_proj.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_hf_name(hp, "model.layers.01.self_attn.q_proj.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_hf_name(hp, "model.layers.x.self_attn.q_proj.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_hf_name(hp, "model.layers.0.mlp.experts.0.bad_proj.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_hf_name(hp, "model.layers.1.ple.ple_embedding.ngram_embedding.shard_weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_hf_name(hp, "model.layers.1.ple.ple_embedding.ngram_embedding.shard_x.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_hf_name(hp, "model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.bad", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_hf_name(hp, "mtp.layers.self_attn.q_proj.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_hf_name(hp, "mtp.layers.x.self_attn.q_proj.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_hf_name(hp, "mtp.layers.1.self_attn.q_proj.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_hf_name(hp, "mtp.layers.0.unknown.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_hf_name(hp, "mtp.unknown.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_hf_name(hp, "mtp.self_attn.q_proj.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_hf_name(hp, "model.layers.0.pre_fc_norm_embedding.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_hf_name(hp, "unknown.tensor", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+
+    #assert q4_parse_gguf_name(hp, "", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_gguf_name(hp, cast(string) long193[..], Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_gguf_name(hp, "blk.ssm_a", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_gguf_name(hp, "blk..ssm_a", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_gguf_name(hp, "blk.12", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_gguf_name(hp, "blk.0_ssm_a", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_gguf_name(hp, "blk.1/.ssm_a", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_gguf_name(hp, "blk.:.ssm_a", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_gguf_name(hp, "blk.00.ssm_a", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_gguf_name(hp, "blk.01.ssm_a", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_gguf_name(hp, "blk.x.ssm_a", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_gguf_name(hp, "blk.1.per_layer_token_embd.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_gguf_name(hp, "hc_attn_norm.weight", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+    #assert q4_parse_gguf_name(hp, "blk.0.unknown", Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical).status == Q4BridgeStatus.bad_name;
+
+    // Split/fuse & numerical data-bridge refusals (isolating each operand!):
+    fd0 := q4_make_hf_desc(hp, Q4TensorKind.gdn_wqkv_gate, 0, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    fd0_lora := q4_make_hf_desc(hp, Q4TensorKind.gdn_wqkv_gate, 0, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 8, false);
+    #assert q4_split_hf_fused(hp, bad_d).status == Q4BridgeStatus.bad_kind;
+    #assert q4_split_hf_fused(hp, fd0_lora).status == Q4BridgeStatus.bad_kind;
+    #assert q4_split_hf_fused(hp, ok_d).status == Q4BridgeStatus.bad_kind;
+
+    sp0 := q4_split_hf_fused(hp, fd0);
+    bad_first := sp0.first; bad_first.dims[0] = 999;
+    bad_second := sp0.second; bad_second.dims[0] = 999;
+    sp2 := q4_split_hf_fused(hp, q4_make_hf_desc(hp, Q4TensorKind.gdn_wqkv_gate, 2, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false));
+    sp0_txt := q4_split_hf_fused(hp, q4_make_hf_desc(hp, Q4TensorKind.gdn_wqkv_gate, 0, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false));
+    sp0_f32 := q4_split_hf_fused(hp, q4_make_hf_desc(hp, Q4TensorKind.gdn_wqkv_gate, 0, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.f32_master, false, 0, 1, 0, 0, false));
+    f_lora := q4_make_hf_desc(hp, Q4TensorKind.gdn_wqkv, 0, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 8, false);
+    s_lora := q4_make_hf_desc(hp, Q4TensorKind.gdn_wz, 0, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 8, false);
+    ex_g := q4_make_hf_desc(hp, Q4TensorKind.moe_gate_exps, 0, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, true, 0, 1, 0, 0, false);
+    ex_u := q4_make_hf_desc(hp, Q4TensorKind.moe_up_exps, 0, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, true, 0, 1, 0, 0, false);
+    stk_g := q4_make_hf_desc(hp, Q4TensorKind.moe_gate_exps, 0, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+    stk_u := q4_make_hf_desc(hp, Q4TensorKind.moe_up_exps, 0, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+
+    #assert q4_fuse_hf_pair(hp, bad_first, sp0.second).status == Q4BridgeStatus.bad_kind;
+    #assert q4_fuse_hf_pair(hp, sp0.first, bad_second).status == Q4BridgeStatus.bad_kind;
+    #assert q4_fuse_hf_pair(hp, f_lora, sp0.second).status == Q4BridgeStatus.bad_kind;
+    #assert q4_fuse_hf_pair(hp, sp0.first, s_lora).status == Q4BridgeStatus.bad_kind;
+    #assert q4_fuse_hf_pair(hp, ex_g, stk_u).status == Q4BridgeStatus.bad_kind;
+    #assert q4_fuse_hf_pair(hp, stk_g, ex_u).status == Q4BridgeStatus.bad_kind;
+    #assert q4_fuse_hf_pair(hp, sp0.first, sp2.second).status == Q4BridgeStatus.bad_layer;
+    #assert q4_fuse_hf_pair(hp, sp0.first, sp0_txt.second).status == Q4BridgeStatus.bad_layer;
+    #assert q4_fuse_hf_pair(hp, sp0.first, sp0_f32.second).status == Q4BridgeStatus.bad_layer;
+
+    pos_a := [1] f32.[0.0f32];
+    neg_a := [1] f32.[-1.0f32];
+    huge_l := [1] f32.[100.0f32];
+    out1: [1] f32;
+    out2: [2] f32;
+    #assert q4_hf_alog_from_ssm_a(pos_a[..], out1[..]) == Q4BridgeStatus.bad_value;
+    #assert q4_hf_alog_from_ssm_a(neg_a[0..<0], out1[..]) == Q4BridgeStatus.bad_capacity;
+    #assert q4_hf_alog_from_ssm_a(neg_a[..], out2[..]) == Q4BridgeStatus.bad_capacity;
+    #assert q4_ssm_a_from_hf_alog(huge_l[..], out1[..]) == Q4BridgeStatus.bad_value;
+    #assert q4_ssm_a_from_hf_alog(pos_a[0..<0], out1[..]) == Q4BridgeStatus.bad_capacity;
+    #assert q4_ssm_a_from_hf_alog(pos_a[..], out2[..]) == Q4BridgeStatus.bad_capacity;
+
+    v4: [4] f32;
+    v8: [8] f32;
+    #assert q4_moe_pack_expert_tpu(0, 2, 2, 0, v4[..], v8[..]) == Q4BridgeStatus.bad_shape;
+    #assert q4_moe_pack_expert_tpu(2, 0, 2, 0, v4[..], v8[..]) == Q4BridgeStatus.bad_shape;
+    #assert q4_moe_pack_expert_tpu(2, 2, 0, 0, v4[..], v8[..]) == Q4BridgeStatus.bad_shape;
+    #assert q4_moe_pack_expert_tpu(2, 2, 2, -1, v4[..], v8[..]) == Q4BridgeStatus.bad_expert;
+    #assert q4_moe_pack_expert_tpu(2, 2, 2, 2, v4[..], v8[..]) == Q4BridgeStatus.bad_expert;
+    #assert q4_moe_pack_expert_tpu(2, 2, 2, 0, out2[..], v8[..]) == Q4BridgeStatus.bad_capacity;
+    #assert q4_moe_pack_expert_tpu(2, 2, 2, 0, v4[..], v4[..]) == Q4BridgeStatus.bad_capacity;
+
+    #assert q4_moe_unpack_expert_tpu(0, 2, 2, 0, v8[..], v4[..]) == Q4BridgeStatus.bad_shape;
+    #assert q4_moe_unpack_expert_tpu(2, 0, 2, 0, v8[..], v4[..]) == Q4BridgeStatus.bad_shape;
+    #assert q4_moe_unpack_expert_tpu(2, 2, 0, 0, v8[..], v4[..]) == Q4BridgeStatus.bad_shape;
+    #assert q4_moe_unpack_expert_tpu(2, 2, 2, -1, v8[..], v4[..]) == Q4BridgeStatus.bad_expert;
+    #assert q4_moe_unpack_expert_tpu(2, 2, 2, 2, v8[..], v4[..]) == Q4BridgeStatus.bad_expert;
+    #assert q4_moe_unpack_expert_tpu(2, 2, 2, 0, v8[..], out2[..]) == Q4BridgeStatus.bad_capacity;
+    #assert q4_moe_unpack_expert_tpu(2, 2, 2, 0, v4[..], v4[..]) == Q4BridgeStatus.bad_capacity;
+}
+
+#test "non-finite NaN f32 values refuse cleanly in A_log <-> ssm_a bridge" {
+    nan_a := [1] f32.[f32_from_bits(0x7fc00000)];
+    out1: [1] f32;
+    #assert q4_hf_alog_from_ssm_a(nan_a[..], out1[..]) == Q4BridgeStatus.bad_value;
+    #assert q4_ssm_a_from_hf_alog(nan_a[..], out1[..]) == Q4BridgeStatus.bad_value;
+    #assert q4_rslora_scale(8, f64(nan_a[0])) == 0.0;
+}
+
+#forall "bidirectional HF <-> GGUF descriptor and string round-trip invertibility holds across all 68 tensor kinds" kind_id: 1..<69, pref_id: 0..<2, prec_id: 0..<3 {
+    hp := qwen4_hparams_35b_a3b();
+    hp.n_layer_nextn = 1;
+    hp.is_recurrent[40] = false;
+    hp.compress_ratios[40] = 4;
+
+    kind := Q4_ALL_KINDS[kind_id];
+    sc := Q4_KIND_SCOPE[kind_id];
+    layer := 0;
+    if sc == Q4_SC_ROOT { layer = -1; }
+    else if sc == Q4_SC_PLE { layer = 1; }
+    else if sc == Q4_SC_QSA || sc == Q4_SC_QSA_IDX { layer = 3; }
+    else if sc == Q4_SC_NEXTN { layer = 40; }
+
+    prefixes := [2] Q4HfPrefix.[Q4HfPrefix.text_causal_lm, Q4HfPrefix.vlm_language_model];
+    precs := [3] Q4PrecisionProfile.[Q4PrecisionProfile.bf16_canonical, Q4PrecisionProfile.f32_master, Q4PrecisionProfile.f16_canonical];
+    pref := prefixes[pref_id];
+    prec := precs[prec_id];
+
+    desc := q4_make_hf_desc(hp, kind, layer, pref, prec, false, 0, 1, 0, 0, false);
+    #assert desc.status == Q4BridgeStatus.ok;
+    gdesc := q4_hf_to_gguf(hp, desc);
+    #assert gdesc.status == Q4BridgeStatus.ok;
+
+    // Exact cross-side invariant & trait agreement:
+    #assert gdesc.param_group == desc.param_group && gdesc.transform == desc.transform;
+    #assert gdesc.lora_target == desc.lora_target && gdesc.trainable == desc.trainable;
+    #assert gdesc.ple_mmap_frozen == desc.ple_mmap_frozen && gdesc.fp32_master == desc.fp32_master;
+    #assert gdesc.fp32_ssm_state == desc.fp32_ssm_state && gdesc.no_weight_decay == desc.no_weight_decay;
+    #assert gdesc.tpu_transpose_2d == desc.tpu_transpose_2d;
+    #assert desc.dims[3] == 1 && gdesc.dims[3] == 1;
+    #assert desc.elem_count == gdesc.elem_count;
+    #assert desc.nbytes == desc.elem_count * q4_dtype_bytes(desc.dtype);
+    #assert gdesc.nbytes == gdesc.elem_count * q4_dtype_bytes(gdesc.dtype);
+    #assert gdesc.slice_elem_offset == 0 && gdesc.slice_elems == gdesc.elem_count;
+
+    // Exact bidirectional descriptor round-trip: gguf_to_hf(hf_to_gguf(desc)) == desc & hf_to_gguf(gguf_to_hf(gdesc)) == gdesc!
+    rt_hf := q4_gguf_to_hf(hp, gdesc);
+    rt_gg := q4_hf_to_gguf(hp, rt_hf);
+    #assert q4_hf_desc_eq(rt_hf, desc);
+    #assert q4_gguf_desc_eq(rt_gg, gdesc);
+
+    // Exact bidirectional name string round-trip:
+    hb: [Q4_MAX_NAME_LEN] u8;
+    gb: [Q4_MAX_NAME_LEN] u8;
+    nh := q4_format_hf_name(hp, desc, hb[..]);
+    ng := q4_format_gguf_name(hp, gdesc, gb[..]);
+    #assert nh > 0 && ng > 0;
+    ph := q4_parse_hf_name(hp, cast(string) hb[0..<nh], pref, prec);
+    pg := q4_parse_gguf_name(hp, cast(string) gb[0..<ng], pref, prec);
+    #assert q4_hf_desc_eq(ph, desc);
+    #assert q4_gguf_desc_eq(pg, gdesc);
+}
+
+#forall "MoE-LoRA / rsLoRA ranks 8..128 and per-expert slices preserve exact bidirectional invertibility and scaling" r_slot: 0..<5, is_b_slot: 0..<2, cls_slot: 0..<3 {
+    hp := qwen4_hparams_35b_a3b();
+    ranks := [5] int.[8, 16, 32, 64, 128];
+    kinds := [3] Q4TensorKind.[Q4TensorKind.qsa_wq, Q4TensorKind.moe_down_shexp, Q4TensorKind.moe_up_exps];
+    layers := [3] int.[3, 0, 0];
+    r := ranks[r_slot];
+    is_b := is_b_slot == 1;
+    k := kinds[cls_slot];
+    il := layers[cls_slot];
+
+    ld := q4_make_hf_desc(hp, k, il, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, r, is_b);
+    #assert ld.status == Q4BridgeStatus.ok && ld.param_group == Q4ParamGroup.lora_adapter;
+    #assert ld.fp32_master && ld.trainable && !ld.no_weight_decay && !ld.fp32_ssm_state && !ld.ple_mmap_frozen;
+    lg := q4_hf_to_gguf(hp, ld);
+    #assert lg.status == Q4BridgeStatus.ok && lg.param_group == Q4ParamGroup.lora_adapter;
+    #assert lg.fp32_master && lg.trainable && !lg.no_weight_decay && !lg.fp32_ssm_state && !lg.ple_mmap_frozen;
+    #assert q4_hf_desc_eq(q4_gguf_to_hf(hp, lg), ld);
+    #assert q4_gguf_desc_eq(q4_hf_to_gguf(hp, q4_gguf_to_hf(hp, lg)), lg);
+
+    lhb: [Q4_MAX_NAME_LEN] u8;
+    lgb: [Q4_MAX_NAME_LEN] u8;
+    lnh := q4_format_hf_name(hp, ld, lhb[..]);
+    lng := q4_format_gguf_name(hp, lg, lgb[..]);
+    #assert lnh > 0 && lng > 0;
+    #assert q4_hf_desc_eq(q4_parse_hf_name_ranked(hp, cast(string) lhb[0..<lnh], Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, r), ld);
+    #assert q4_gguf_desc_eq(q4_parse_gguf_name_ranked(hp, cast(string) lgb[0..<lng], Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, r), lg);
+
+    pair := q4_build_lora_pair(hp, k, il, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, r, 32.0);
+    #assert pair.status == Q4BridgeStatus.ok;
+    #assert pair.total_params == pair.hf_a.elem_count + pair.hf_b.elem_count;
+    #assert abs(pair.rslora_scale * sqrt(f64(r)) - 32.0) < 1e-11;
+}
+
+// ---- Implementation ----
+
+q4_bridge_hparams_ok :: (hp: Qwen4Hparams) -> bool #effects(all) {
+    return qwen4_admit_gguf(3, true, qwen4_single_shard_35b(), hp).status == Qwen4AdmitStatus.ok;
+}
+
+q4_dtype_bytes :: (dt: Q4Dtype) -> int #export_c #effects(all) {
+    if dt == Q4Dtype.f32 { return 4; }
+    return 2;
+}
+
+q4_dtype_ggml :: (dt: Q4Dtype) -> int #export_c #effects(all) {
+    if dt == Q4Dtype.f32 { return QWEN4_GGML_F32; }
+    if dt == Q4Dtype.f16 { return QWEN4_GGML_F16; }
+    return QWEN4_GGML_BF16;
+}
+
+q4_hf_dtype_for :: (prec: Q4PrecisionProfile) -> Q4Dtype #effects(all) {
+    if prec == Q4PrecisionProfile.f32_master { return Q4Dtype.f32; }
+    if prec == Q4PrecisionProfile.f16_canonical { return Q4Dtype.f16; }
+    return Q4Dtype.bf16;
+}
+
+q4_gguf_dtype_for :: (kind_id: int, lora_rank: int, prec: Q4PrecisionProfile) -> Q4Dtype #effects(all) {
+    if prec == Q4PrecisionProfile.f32_master || (lora_rank == 0 && Q4_KIND_FP32[kind_id]) {
+        return Q4Dtype.f32;
+    }
+    if prec == Q4PrecisionProfile.f16_canonical { return Q4Dtype.f16; }
+    return Q4Dtype.bf16;
+}
+
+q4_classify_lora_target :: (kind: Q4TensorKind) -> Q4LoraTargetClass #export_c #effects(all) {
+    return Q4_KIND_LORA[int(cast(u8) kind)];
+}
+
+q4_rslora_scale :: (rank: int, alpha: f64) -> f64 #export_c #effects(all) {
+    if rank < Q4_LORA_MIN_RANK || rank > Q4_LORA_MAX_RANK { return 0.0; }
+    if !(alpha > 0.0 && alpha <= Q4_LORA_MAX_ALPHA) { return 0.0; }
+    return alpha / sqrt(f64(rank));
+}
+
+q4_resolve_dim :: (hp: Qwen4Hparams, code: int) -> int #effects(all) {
+    hc_dim := hp.hc_count * hp.n_embd;
+    ssm_cdim := hp.ssm_state_size * (hp.ssm_group_count * 2 + hp.ssm_dt_rank);
+    ssm_vdim := hp.ssm_state_size * hp.ssm_dt_rank;
+    qsa_q := hp.n_head * hp.key_length;
+    idx_q := hp.indexer_head_count * hp.indexer_key_length;
+    ple_heads := qwen4_ple_head_count(hp.ple_ngram_size, hp.ple_heads_per_ngram);
+    if code == Q4_DM_ONE { return 1; }
+    if code == Q4_DM_EMBD { return hp.n_embd; }
+    if code == Q4_DM_EMBD_2 { return 2 * hp.n_embd; }
+    if code == Q4_DM_VOCAB { return hp.n_vocab; }
+    if code == Q4_DM_HC_CNT { return hp.hc_count; }
+    if code == Q4_DM_HC_DIM { return hc_dim; }
+    if code == Q4_DM_HC_LR { return hp.hc_lowrank; }
+    if code == Q4_DM_HC_LR_INJ { return hp.hc_lowrank + hp.hc_count; }
+    if code == Q4_DM_PLE_ROWS { return hp.ple_rows; }
+    if code == Q4_DM_PLE_HDIM { return hp.ple_head_dim; }
+    if code == Q4_DM_PLE_EDIM { return ple_heads * hp.ple_head_dim; }
+    if code == Q4_DM_PLE_CONV { return hp.ple_conv_kernel; }
+    if code == Q4_DM_SSM_CDIM { return ssm_cdim; }
+    if code == Q4_DM_SSM_VDIM { return ssm_vdim; }
+    if code == Q4_DM_SSM_QKVZ { return ssm_cdim + ssm_vdim; }
+    if code == Q4_DM_SSM_DT { return hp.ssm_dt_rank; }
+    if code == Q4_DM_SSM_2DT { return 2 * hp.ssm_dt_rank; }
+    if code == Q4_DM_SSM_CONV { return hp.ssm_conv_kernel; }
+    if code == Q4_DM_SSM_ST { return hp.ssm_state_size; }
+    if code == Q4_DM_QSA_2Q { return 2 * qsa_q; }
+    if code == Q4_DM_QSA_Q { return qsa_q; }
+    if code == Q4_DM_QSA_KV { return hp.n_head_kv * hp.key_length; }
+    if code == Q4_DM_KEY_LEN { return hp.key_length; }
+    if code == Q4_DM_IDX_Q { return idx_q; }
+    if code == Q4_DM_IDX_K { return hp.indexer_key_length; }
+    if code == Q4_DM_IDX_QK { return idx_q + hp.indexer_key_length; }
+    if code == Q4_DM_N_EXP { return hp.n_expert; }
+    if code == Q4_DM_FF_EXP { return hp.n_ff_exp; }
+    if code == Q4_DM_FF_2EXP { return 2 * hp.n_ff_exp; }
+    return hp.n_ff_shexp;
+}
+
+q4_admit_common :: (hp: Qwen4Hparams, kind: Q4TensorKind, layer: int, per_expert: bool, expert_idx: int,
+                    ple_shards: int, shard_idx: int, lora_rank: int, lora_is_b: bool) -> Q4BridgeStatus #effects(all) {
+    if !q4_bridge_hparams_ok(hp) { return Q4BridgeStatus.bad_hparams; }
+    kid := int(cast(u8) kind);
+    if kid == 0 { return Q4BridgeStatus.bad_kind; }
+    sc := Q4_KIND_SCOPE[kid];
+    sh := Q4_KIND_SHAPE[kid];
+    n_all := hp.n_layer + hp.n_layer_nextn;
+
+    if sc == Q4_SC_ROOT {
+        if layer != -1 { return Q4BridgeStatus.bad_layer; }
+    } else if sc == Q4_SC_PLE {
+        if hp.n_ple != 1 || layer != hp.ple_layer { return Q4BridgeStatus.bad_layer; }
+    } else if sc == Q4_SC_GDN {
+        if layer < 0 || layer >= hp.n_layer || !hp.is_recurrent[layer] { return Q4BridgeStatus.bad_layer; }
+    } else if sc == Q4_SC_QSA {
+        if layer < 0 || layer >= n_all || hp.is_recurrent[layer] { return Q4BridgeStatus.bad_layer; }
+    } else if sc == Q4_SC_QSA_IDX {
+        if layer < 0 || layer >= n_all || hp.is_recurrent[layer] || hp.compress_ratios[layer] == 0 {
+            return Q4BridgeStatus.bad_layer;
+        }
+    } else if sc == Q4_SC_MOE {
+        if hp.n_expert == 0 || layer < 0 || layer >= n_all { return Q4BridgeStatus.bad_layer; }
+    } else if sc == Q4_SC_MOE_SH {
+        if hp.n_expert == 0 || hp.n_ff_shexp == 0 || layer < 0 || layer >= n_all { return Q4BridgeStatus.bad_layer; }
+    } else if sc == Q4_SC_NEXTN {
+        if hp.n_layer_nextn != 1 || layer != hp.n_layer { return Q4BridgeStatus.bad_layer; }
+    } else {
+        if layer < 0 || layer >= n_all { return Q4BridgeStatus.bad_layer; }
+    }
+
+    if per_expert {
+        if sh != Q4_SH_MOE_3D || expert_idx < 0 || expert_idx >= hp.n_expert {
+            return Q4BridgeStatus.bad_expert;
+        }
+    } else if expert_idx != 0 {
+        return Q4BridgeStatus.bad_expert;
+    }
+
+    if sh == Q4_SH_PLE_TABLE {
+        if ple_shards < 1 || ple_shards > Q4_PLE_MAX_SHARDS || hp.ple_rows % ple_shards != 0 ||
+           shard_idx < 0 || shard_idx >= ple_shards {
+            return Q4BridgeStatus.bad_shard;
+        }
+    } else if ple_shards != 1 || shard_idx != 0 {
+        return Q4BridgeStatus.bad_shard;
+    }
+
+    if lora_rank == 0 {
+        if lora_is_b { return Q4BridgeStatus.bad_lora; }
+    } else {
+        if lora_rank < Q4_LORA_MIN_RANK || lora_rank > Q4_LORA_MAX_RANK || per_expert ||
+           Q4_KIND_LORA[kid] == Q4LoraTargetClass.frozen_lookup_or_router {
+            return Q4BridgeStatus.bad_lora;
+        }
+    }
+    return Q4BridgeStatus.ok;
+}
+
+q4_common_traits :: (hp: Qwen4Hparams, kind: Q4TensorKind, layer: int, per_expert: bool,
+                     ple_shards: int, lora_rank: int) -> Q4CommonTraits #effects(all) {
+    kid := int(cast(u8) kind);
+    sh := Q4_KIND_SHAPE[kid];
+    is_lora := lora_rank != 0;
+
+    grp := Q4_KIND_GROUP[kid];
+    if is_lora { grp = Q4ParamGroup.lora_adapter; }
+    else if layer == hp.n_layer { grp = Q4ParamGroup.nextn_mtp; }
+
+    xf := Q4LayoutTransform.linear_2d;
+    if sh == Q4_SH_1D { xf = Q4LayoutTransform.identity_1d; }
+    else if sh == Q4_SH_1D_NEGEXP { xf = Q4LayoutTransform.neg_exp_1d; }
+    else if sh == Q4_SH_CONV1D { xf = Q4LayoutTransform.conv1d_squeeze; }
+    else if sh == Q4_SH_PLE_TABLE && ple_shards != 1 { xf = Q4LayoutTransform.ple_shard_2d; }
+    else if sh == Q4_SH_MOE_3D || sh == Q4_SH_MOE_3D_STK {
+        xf = ifx per_expert then Q4LayoutTransform.moe_expert_slice_2d else Q4LayoutTransform.moe_stacked_3d;
+    }
+
+    return Q4CommonTraits.{
+        param_group = grp,
+        transform = xf,
+        lora_target = Q4_KIND_LORA[kid],
+        trainable = ifx is_lora then true else Q4_KIND_TRAINABLE[kid],
+        ple_mmap_frozen = kind == Q4TensorKind.ple_token_embd,
+        fp32_master = ifx is_lora then true else Q4_KIND_FP32[kid],
+        fp32_ssm_state = kind == Q4TensorKind.gdn_a_log || kind == Q4TensorKind.gdn_dt_bias,
+        no_weight_decay = ifx is_lora then false else Q4_KIND_NO_WD[kid],
+        tpu_transpose_2d = Q4_KIND_TPU_TR[kid]
+    };
+}
+
+q4_make_hf_desc :: (hp: Qwen4Hparams, kind: Q4TensorKind, layer: int, hf_prefix: Q4HfPrefix,
+                    precision: Q4PrecisionProfile, per_expert: bool, expert_idx: int,
+                    ple_shards: int, shard_idx: int, lora_rank: int, lora_is_b: bool) -> Q4HfTensorDesc #export_c #effects(all) {
+    st := q4_admit_common(hp, kind, layer, per_expert, expert_idx, ple_shards, shard_idx, lora_rank, lora_is_b);
+    if st != Q4BridgeStatus.ok { return Q4HfTensorDesc.{status = st}; }
+
+    kid := int(cast(u8) kind);
+    sh := Q4_KIND_SHAPE[kid];
+    r_dim := q4_resolve_dim(hp, Q4_KIND_ROW[kid]);
+    c_dim := q4_resolve_dim(hp, Q4_KIND_COL[kid]);
+    dt := q4_hf_dtype_for(precision);
+    tr := q4_common_traits(hp, kind, layer, per_expert, ple_shards, lora_rank);
+
+    nd := 2;
+    d0 := r_dim;
+    d1 := c_dim;
+    d2 := 1;
+
+    if lora_rank != 0 {
+        if sh == Q4_SH_MOE_3D || sh == Q4_SH_MOE_3D_STK {
+            nd = 3;
+            d0 = hp.n_expert;
+            d1 = ifx lora_is_b then r_dim else lora_rank;
+            d2 = ifx lora_is_b then lora_rank else c_dim;
+        } else {
+            d0 = ifx lora_is_b then r_dim else lora_rank;
+            d1 = ifx lora_is_b then lora_rank else c_dim;
+        }
+    } else if sh == Q4_SH_1D || sh == Q4_SH_1D_NEGEXP {
+        nd = 1;
+    } else if sh == Q4_SH_CONV1D {
+        nd = 3;
+        d1 = 1;
+        d2 = c_dim;
+    } else if sh == Q4_SH_PLE_TABLE {
+        d0 = r_dim / ple_shards;
+    } else if (sh == Q4_SH_MOE_3D || sh == Q4_SH_MOE_3D_STK) && !per_expert {
+        nd = 3;
+        d0 = hp.n_expert;
+        d1 = r_dim;
+        d2 = c_dim;
+    }
+
+    elems := d0 * d1 * d2;
+    return Q4HfTensorDesc.{
+        status = Q4BridgeStatus.ok,
+        kind = kind,
+        param_group = tr.param_group,
+        hf_prefix = hf_prefix,
+        precision = precision,
+        dtype = dt,
+        layer = layer,
+        per_expert = per_expert,
+        expert_idx = expert_idx,
+        ple_shards = ple_shards,
+        shard_idx = shard_idx,
+        lora_rank = lora_rank,
+        lora_is_b = lora_is_b,
+        ndims = nd,
+        dims = [4] int.[d0, d1, d2, 1],
+        elem_count = elems,
+        nbytes = elems * q4_dtype_bytes(dt),
+        transform = tr.transform,
+        lora_target = tr.lora_target,
+        trainable = tr.trainable,
+        ple_mmap_frozen = tr.ple_mmap_frozen,
+        fp32_master = tr.fp32_master,
+        fp32_ssm_state = tr.fp32_ssm_state,
+        no_weight_decay = tr.no_weight_decay,
+        tpu_transpose_2d = tr.tpu_transpose_2d
+    };
+}
+
+q4_make_gguf_desc :: (hp: Qwen4Hparams, kind: Q4TensorKind, layer: int, hf_prefix: Q4HfPrefix,
+                      precision: Q4PrecisionProfile, per_expert: bool, expert_idx: int,
+                      ple_shards: int, shard_idx: int, lora_rank: int, lora_is_b: bool) -> Q4GgufTensorDesc #export_c #effects(all) {
+    st := q4_admit_common(hp, kind, layer, per_expert, expert_idx, ple_shards, shard_idx, lora_rank, lora_is_b);
+    if st != Q4BridgeStatus.ok { return Q4GgufTensorDesc.{status = st}; }
+
+    kid := int(cast(u8) kind);
+    sh := Q4_KIND_SHAPE[kid];
+    r_dim := q4_resolve_dim(hp, Q4_KIND_ROW[kid]);
+    c_dim := q4_resolve_dim(hp, Q4_KIND_COL[kid]);
+    dt := q4_gguf_dtype_for(kid, lora_rank, precision);
+    eb := q4_dtype_bytes(dt);
+    tr := q4_common_traits(hp, kind, layer, per_expert, ple_shards, lora_rank);
+
+    nd := 2;
+    ne0 := c_dim;
+    ne1 := r_dim;
+    ne2 := 1;
+
+    if lora_rank != 0 {
+        ne0 = ifx lora_is_b then lora_rank else c_dim;
+        ne1 = ifx lora_is_b then r_dim else lora_rank;
+        if sh == Q4_SH_MOE_3D || sh == Q4_SH_MOE_3D_STK {
+            nd = 3;
+            ne2 = hp.n_expert;
+        }
+    } else if sh == Q4_SH_1D || sh == Q4_SH_1D_NEGEXP {
+        nd = 1;
+        ne0 = r_dim;
+        ne1 = 1;
+    } else if sh == Q4_SH_MOE_3D || sh == Q4_SH_MOE_3D_STK {
+        nd = 3;
+        ne2 = hp.n_expert;
+    }
+
+    elems := ne0 * ne1 * ne2;
+    sl_cnt := elems;
+    sl_off := 0;
+    if sh == Q4_SH_PLE_TABLE {
+        sl_cnt = (r_dim / ple_shards) * c_dim;
+        sl_off = shard_idx * sl_cnt;
+    } else if per_expert {
+        sl_cnt = r_dim * c_dim;
+        sl_off = expert_idx * sl_cnt;
+    }
+
+    return Q4GgufTensorDesc.{
+        status = Q4BridgeStatus.ok,
+        kind = kind,
+        param_group = tr.param_group,
+        hf_prefix = hf_prefix,
+        precision = precision,
+        dtype = dt,
+        ggml_type = q4_dtype_ggml(dt),
+        layer = layer,
+        per_expert = per_expert,
+        expert_idx = expert_idx,
+        ple_shards = ple_shards,
+        shard_idx = shard_idx,
+        lora_rank = lora_rank,
+        lora_is_b = lora_is_b,
+        ndims = nd,
+        dims = [4] int.[ne0, ne1, ne2, 1],
+        elem_count = elems,
+        nbytes = elems * eb,
+        slice_elem_offset = sl_off,
+        slice_elems = sl_cnt,
+        slice_byte_offset = sl_off * eb,
+        slice_nbytes = sl_cnt * eb,
+        transform = tr.transform,
+        lora_target = tr.lora_target,
+        trainable = tr.trainable,
+        ple_mmap_frozen = tr.ple_mmap_frozen,
+        fp32_master = tr.fp32_master,
+        fp32_ssm_state = tr.fp32_ssm_state,
+        no_weight_decay = tr.no_weight_decay,
+        tpu_transpose_2d = tr.tpu_transpose_2d
+    };
+}
+
+q4_hf_desc_eq :: (a: Q4HfTensorDesc, b: Q4HfTensorDesc) -> bool #export_c #effects(all) {
+    return a.status == b.status && a.kind == b.kind && a.param_group == b.param_group &&
+           a.hf_prefix == b.hf_prefix && a.precision == b.precision && a.dtype == b.dtype &&
+           a.layer == b.layer && a.per_expert == b.per_expert && a.expert_idx == b.expert_idx &&
+           a.ple_shards == b.ple_shards && a.shard_idx == b.shard_idx &&
+           a.lora_rank == b.lora_rank && a.lora_is_b == b.lora_is_b &&
+           a.ndims == b.ndims && a.dims[0] == b.dims[0] && a.dims[1] == b.dims[1] &&
+           a.dims[2] == b.dims[2] && a.dims[3] == b.dims[3] &&
+           a.elem_count == b.elem_count && a.nbytes == b.nbytes &&
+           a.transform == b.transform && a.lora_target == b.lora_target &&
+           a.trainable == b.trainable && a.ple_mmap_frozen == b.ple_mmap_frozen &&
+           a.fp32_master == b.fp32_master && a.fp32_ssm_state == b.fp32_ssm_state &&
+           a.no_weight_decay == b.no_weight_decay && a.tpu_transpose_2d == b.tpu_transpose_2d;
+}
+
+q4_gguf_desc_eq :: (a: Q4GgufTensorDesc, b: Q4GgufTensorDesc) -> bool #export_c #effects(all) {
+    return a.status == b.status && a.kind == b.kind && a.param_group == b.param_group &&
+           a.hf_prefix == b.hf_prefix && a.precision == b.precision && a.dtype == b.dtype &&
+           a.ggml_type == b.ggml_type && a.layer == b.layer &&
+           a.per_expert == b.per_expert && a.expert_idx == b.expert_idx &&
+           a.ple_shards == b.ple_shards && a.shard_idx == b.shard_idx &&
+           a.lora_rank == b.lora_rank && a.lora_is_b == b.lora_is_b &&
+           a.ndims == b.ndims && a.dims[0] == b.dims[0] && a.dims[1] == b.dims[1] &&
+           a.dims[2] == b.dims[2] && a.dims[3] == b.dims[3] &&
+           a.elem_count == b.elem_count && a.nbytes == b.nbytes &&
+           a.slice_elem_offset == b.slice_elem_offset && a.slice_elems == b.slice_elems &&
+           a.slice_byte_offset == b.slice_byte_offset && a.slice_nbytes == b.slice_nbytes &&
+           a.transform == b.transform && a.lora_target == b.lora_target &&
+           a.trainable == b.trainable && a.ple_mmap_frozen == b.ple_mmap_frozen &&
+           a.fp32_master == b.fp32_master && a.fp32_ssm_state == b.fp32_ssm_state &&
+           a.no_weight_decay == b.no_weight_decay && a.tpu_transpose_2d == b.tpu_transpose_2d;
+}
+
+q4_hf_to_gguf :: (hp: Qwen4Hparams, desc: Q4HfTensorDesc) -> Q4GgufTensorDesc #export_c #effects(all) {
+    if desc.status != Q4BridgeStatus.ok { return Q4GgufTensorDesc.{status = desc.status}; }
+    want := q4_make_hf_desc(hp, desc.kind, desc.layer, desc.hf_prefix, desc.precision,
+                            desc.per_expert, desc.expert_idx, desc.ple_shards, desc.shard_idx,
+                            desc.lora_rank, desc.lora_is_b);
+    if want.status != Q4BridgeStatus.ok { return Q4GgufTensorDesc.{status = want.status}; }
+    if desc.ndims != want.ndims || desc.dims[0] != want.dims[0] || desc.dims[1] != want.dims[1] ||
+       desc.dims[2] != want.dims[2] || desc.dims[3] != want.dims[3] || desc.elem_count != want.elem_count {
+        return Q4GgufTensorDesc.{status = Q4BridgeStatus.bad_shape};
+    }
+    if !q4_hf_desc_eq(desc, want) { return Q4GgufTensorDesc.{status = Q4BridgeStatus.bad_dtype}; }
+    return q4_make_gguf_desc(hp, desc.kind, desc.layer, desc.hf_prefix, desc.precision,
+                             desc.per_expert, desc.expert_idx, desc.ple_shards, desc.shard_idx,
+                             desc.lora_rank, desc.lora_is_b);
+}
+
+q4_gguf_to_hf :: (hp: Qwen4Hparams, gdesc: Q4GgufTensorDesc) -> Q4HfTensorDesc #export_c #effects(all) {
+    if gdesc.status != Q4BridgeStatus.ok { return Q4HfTensorDesc.{status = gdesc.status}; }
+    want := q4_make_gguf_desc(hp, gdesc.kind, gdesc.layer, gdesc.hf_prefix, gdesc.precision,
+                              gdesc.per_expert, gdesc.expert_idx, gdesc.ple_shards, gdesc.shard_idx,
+                              gdesc.lora_rank, gdesc.lora_is_b);
+    if want.status != Q4BridgeStatus.ok { return Q4HfTensorDesc.{status = want.status}; }
+    if gdesc.ndims != want.ndims || gdesc.dims[0] != want.dims[0] || gdesc.dims[1] != want.dims[1] ||
+       gdesc.dims[2] != want.dims[2] || gdesc.dims[3] != want.dims[3] || gdesc.elem_count != want.elem_count {
+        return Q4HfTensorDesc.{status = Q4BridgeStatus.bad_shape};
+    }
+    if !q4_gguf_desc_eq(gdesc, want) { return Q4HfTensorDesc.{status = Q4BridgeStatus.bad_dtype}; }
+    return q4_make_hf_desc(hp, gdesc.kind, gdesc.layer, gdesc.hf_prefix, gdesc.precision,
+                           gdesc.per_expert, gdesc.expert_idx, gdesc.ple_shards, gdesc.shard_idx,
+                           gdesc.lora_rank, gdesc.lora_is_b);
+}
+
+// ---- Bounded String Formatting & Parsing ----
+
+q4_buf_put_byte :: (dst: [] u8, pos: int, b: u8) -> int #effects(all) {
+    if pos == -1 || pos >= dst.count { return -1; }
+    dst[pos] = b;
+    return pos + 1;
+}
+
+q4_buf_put_str :: (dst: [] u8, pos: int, s: string) -> int #effects(all) {
+    cur := pos;
+    for i: 0..<s.count { cur = q4_buf_put_byte(dst, cur, s[i]); }
+    return cur;
+}
+
+q4_buf_put_uint :: (dst: [] u8, pos: int, v: int) -> int #effects(all) {
+    digits: [20] u8;
+    n := 0;
+    cur_v := v;
+    while true {
+        digits[n] = cast(u8) ('0' + (cur_v % 10));
+        cur_v = cur_v / 10;
+        n += 1;
+        if cur_v == 0 { break; }
+    }
+    cur := pos;
+    for i: 0..<n { cur = q4_buf_put_byte(dst, cur, digits[n - 1 - i]); }
+    return cur;
+}
+
+q4_starts_with :: (s: string, pref: string) -> bool #effects(all) {
+    if s.count < pref.count { return false; }
+    return s[0..<pref.count] == pref;
+}
+
+q4_ends_with :: (s: string, suf: string) -> bool #effects(all) {
+    if s.count < suf.count { return false; }
+    return s[s.count - suf.count ..< s.count] == suf;
+}
+
+// Parses 1..4 canonical decimal digits (`0..9999`) before `.`, returning consumed length (`>= 2`) or `0` on failure.
+q4_parse_uint_dot :: (s: string, out_val: [] int) -> int #effects(all) {
+    val := 0;
+    i := 0;
+    while i < s.count && i < 4 && s[i] >= cast(u8) '0' && s[i] <= cast(u8) '9' {
+        val = val * 10 + int(s[i] - cast(u8) '0');
+        i += 1;
+    }
+    if i == 0 || i == s.count || s[i] != cast(u8) '.' || (i > 1 && s[0] == cast(u8) '0') {
+        return 0;
+    }
+    out_val[0] = val;
+    return i + 1;
+}
+
+q4_format_hf_name :: (hp: Qwen4Hparams, desc: Q4HfTensorDesc, out: [] u8) -> int #export_c #effects(all) {
+    if q4_hf_to_gguf(hp, desc).status != Q4BridgeStatus.ok { return 0; }
+    kid := int(cast(u8) desc.kind);
+    sc := Q4_KIND_SCOPE[kid];
+    suf := Q4_KIND_HF_SUFFIX[kid];
+    pos := 0;
+
+    if desc.lora_rank != 0 {
+        pos = q4_buf_put_str(out, pos, "base_model.model.");
+        if q4_ends_with(suf, ".weight") {
+            suf = suf[0 ..< suf.count - 7];
+        }
+    }
+
+    if sc == Q4_SC_ROOT {
+        if desc.kind != Q4TensorKind.lm_head {
+            pos = q4_buf_put_str(out, pos, ifx desc.hf_prefix == Q4HfPrefix.vlm_language_model then "model.language_model." else "model.");
+        }
+        pos = q4_buf_put_str(out, pos, suf);
+    } else if sc == Q4_SC_NEXTN {
+        pos = q4_buf_put_str(out, pos, "mtp.");
+        pos = q4_buf_put_str(out, pos, suf);
+    } else {
+        if desc.layer == hp.n_layer {
+            pos = q4_buf_put_str(out, pos, "mtp.layers.0.");
+        } else {
+            pos = q4_buf_put_str(out, pos, ifx desc.hf_prefix == Q4HfPrefix.vlm_language_model then "model.language_model.layers." else "model.layers.");
+            pos = q4_buf_put_uint(out, pos, desc.layer);
+            pos = q4_buf_put_str(out, pos, ".");
+        }
+        if desc.per_expert {
+            pos = q4_buf_put_str(out, pos, "mlp.experts.");
+            pos = q4_buf_put_uint(out, pos, desc.expert_idx);
+            if desc.kind == Q4TensorKind.moe_gate_exps { pos = q4_buf_put_str(out, pos, ".gate_proj.weight"); }
+            else if desc.kind == Q4TensorKind.moe_up_exps { pos = q4_buf_put_str(out, pos, ".up_proj.weight"); }
+            else { pos = q4_buf_put_str(out, pos, ".down_proj.weight"); }
+        } else if desc.kind == Q4TensorKind.ple_token_embd && desc.ple_shards != 1 {
+            pos = q4_buf_put_str(out, pos, "ple.ple_embedding.ngram_embedding.shard_");
+            pos = q4_buf_put_uint(out, pos, desc.shard_idx);
+            pos = q4_buf_put_str(out, pos, ".weight");
+        } else {
+            pos = q4_buf_put_str(out, pos, suf);
+        }
+    }
+
+    if desc.lora_rank != 0 {
+        pos = q4_buf_put_str(out, pos, ifx desc.lora_is_b then ".lora_B.weight" else ".lora_A.weight");
+    }
+    if pos == -1 { return 0; }
+    return pos;
+}
+
+q4_format_gguf_name :: (hp: Qwen4Hparams, gdesc: Q4GgufTensorDesc, out: [] u8) -> int #export_c #effects(all) {
+    if q4_gguf_to_hf(hp, gdesc).status != Q4BridgeStatus.ok { return 0; }
+    kid := int(cast(u8) gdesc.kind);
+    sc := Q4_KIND_SCOPE[kid];
+    pos := 0;
+    if sc == Q4_SC_ROOT || gdesc.kind == Q4TensorKind.ple_token_embd {
+        pos = q4_buf_put_str(out, pos, Q4_KIND_GGUF_SUFFIX[kid]);
+    } else {
+        pos = q4_buf_put_str(out, pos, "blk.");
+        pos = q4_buf_put_uint(out, pos, gdesc.layer);
+        pos = q4_buf_put_str(out, pos, ".");
+        pos = q4_buf_put_str(out, pos, Q4_KIND_GGUF_SUFFIX[kid]);
+    }
+    if gdesc.lora_rank != 0 {
+        pos = q4_buf_put_str(out, pos, ifx gdesc.lora_is_b then ".lora_b" else ".lora_a");
+    }
+    if pos == -1 { return 0; }
+    return pos;
+}
+
+q4_match_hf_suffix :: (rest: string, want_root: bool, want_nextn: bool, lora_active: bool) -> Q4TensorKind #effects(all) {
+    for k: 1..<Q4_KIND_COUNT {
+        sc := Q4_KIND_SCOPE[k];
+        is_root := sc == Q4_SC_ROOT;
+        is_nextn := sc == Q4_SC_NEXTN;
+        if is_root != want_root || is_nextn != want_nextn { continue; }
+        suf := Q4_KIND_HF_SUFFIX[k];
+        if lora_active && q4_ends_with(suf, ".weight") {
+            suf = suf[0 ..< suf.count - 7];
+        }
+        if rest == suf { return Q4_ALL_KINDS[k]; }
+    }
+    return Q4TensorKind.invalid;
+}
+
+q4_parse_hf_layer_body :: (hp: Qwen4Hparams, rest: string, layer: int, pref: Q4HfPrefix,
+                           precision: Q4PrecisionProfile, lora_rank: int, lora_is_b: bool) -> Q4HfTensorDesc #effects(all) {
+    num: [1] int;
+    if q4_starts_with(rest, "mlp.experts.") {
+        eadv := q4_parse_uint_dot(rest[12..<rest.count], num[..]);
+        if eadv != 0 {
+            etail := rest[12 + eadv ..< rest.count];
+            ek := Q4TensorKind.invalid;
+            if etail == "gate_proj.weight" { ek = Q4TensorKind.moe_gate_exps; }
+            else if etail == "up_proj.weight" { ek = Q4TensorKind.moe_up_exps; }
+            else if etail == "down_proj.weight" { ek = Q4TensorKind.moe_down_exps; }
+            if ek == Q4TensorKind.invalid { return Q4HfTensorDesc.{status = Q4BridgeStatus.bad_name}; }
+            return q4_make_hf_desc(hp, ek, layer, pref, precision, true, num[0], 1, 0, lora_rank, lora_is_b);
+        }
+    }
+    if q4_starts_with(rest, "ple.ple_embedding.ngram_embedding.shard_") {
+        sadv := q4_parse_uint_dot(rest[40..<rest.count], num[..]);
+        if sadv == 0 || rest[40 + sadv ..< rest.count] != "weight" {
+            return Q4HfTensorDesc.{status = Q4BridgeStatus.bad_name};
+        }
+        return q4_make_hf_desc(hp, Q4TensorKind.ple_token_embd, layer, pref, precision, false, 0, 128, num[0], lora_rank, lora_is_b);
+    }
+    lk := q4_match_hf_suffix(rest, false, false, lora_rank != 0);
+    if lk == Q4TensorKind.invalid { return Q4HfTensorDesc.{status = Q4BridgeStatus.bad_name}; }
+    return q4_make_hf_desc(hp, lk, layer, pref, precision, false, 0, 1, 0, lora_rank, lora_is_b);
+}
+
+q4_parse_hf_name_ranked :: (hp: Qwen4Hparams, name: string, default_prefix: Q4HfPrefix,
+                            precision: Q4PrecisionProfile, lora_rank_if_lora: int) -> Q4HfTensorDesc #export_c #effects(all) {
+    if !q4_bridge_hparams_ok(hp) { return Q4HfTensorDesc.{status = Q4BridgeStatus.bad_hparams}; }
+
+    cur := name;
+    lora_rank := 0;
+    lora_is_b := false;
+    if q4_starts_with(cur, "base_model.model.") {
+        cur = cur[17..<cur.count];
+        if q4_ends_with(cur, ".lora_A.weight") {
+            cur = cur[0 ..< cur.count - 14];
+            lora_rank = lora_rank_if_lora;
+        } else if q4_ends_with(cur, ".lora_B.weight") {
+            cur = cur[0 ..< cur.count - 14];
+            lora_rank = lora_rank_if_lora;
+            lora_is_b = true;
+        } else {
+            return Q4HfTensorDesc.{status = Q4BridgeStatus.bad_name};
+        }
+    }
+
+    if cur == "lm_head.weight" || (lora_rank != 0 && cur == "lm_head") {
+        return q4_make_hf_desc(hp, Q4TensorKind.lm_head, -1, default_prefix, precision, false, 0, 1, 0, lora_rank, lora_is_b);
+    }
+
+    num: [1] int;
+    if q4_starts_with(cur, "mtp.layers.") {
+        adv := q4_parse_uint_dot(cur[11..<cur.count], num[..]);
+        if adv == 0 || num[0] != 0 { return Q4HfTensorDesc.{status = Q4BridgeStatus.bad_name}; }
+        return q4_parse_hf_layer_body(hp, cur[11 + adv ..< cur.count], hp.n_layer, default_prefix, precision, lora_rank, lora_is_b);
+    }
+
+    if q4_starts_with(cur, "mtp.") {
+        nk := q4_match_hf_suffix(cur[4..<cur.count], false, true, lora_rank != 0);
+        if nk == Q4TensorKind.invalid { return Q4HfTensorDesc.{status = Q4BridgeStatus.bad_name}; }
+        return q4_make_hf_desc(hp, nk, hp.n_layer, default_prefix, precision, false, 0, 1, 0, lora_rank, lora_is_b);
+    }
+
+    pref := Q4HfPrefix.text_causal_lm;
+    if q4_starts_with(cur, "model.language_model.") {
+        pref = Q4HfPrefix.vlm_language_model;
+        cur = cur[21..<cur.count];
+    } else if q4_starts_with(cur, "model.") {
+        cur = cur[6..<cur.count];
+    } else {
+        return Q4HfTensorDesc.{status = Q4BridgeStatus.bad_name};
+    }
+
+    if q4_starts_with(cur, "layers.") {
+        adv := q4_parse_uint_dot(cur[7..<cur.count], num[..]);
+        if adv == 0 { return Q4HfTensorDesc.{status = Q4BridgeStatus.bad_name}; }
+        return q4_parse_hf_layer_body(hp, cur[7 + adv ..< cur.count], num[0], pref, precision, lora_rank, lora_is_b);
+    }
+
+    rk := q4_match_hf_suffix(cur, true, false, lora_rank != 0);
+    if rk == Q4TensorKind.invalid || rk == Q4TensorKind.lm_head {
+        return Q4HfTensorDesc.{status = Q4BridgeStatus.bad_name};
+    }
+    return q4_make_hf_desc(hp, rk, -1, pref, precision, false, 0, 1, 0, lora_rank, lora_is_b);
+}
+
+q4_parse_hf_name :: (hp: Qwen4Hparams, name: string, default_prefix: Q4HfPrefix,
+                     precision: Q4PrecisionProfile) -> Q4HfTensorDesc #export_c #effects(all) {
+    return q4_parse_hf_name_ranked(hp, name, default_prefix, precision, Q4_LORA_MIN_RANK);
+}
+
+q4_parse_gguf_name_ranked :: (hp: Qwen4Hparams, name: string, hf_prefix: Q4HfPrefix,
+                              precision: Q4PrecisionProfile, lora_rank_if_lora: int) -> Q4GgufTensorDesc #export_c #effects(all) {
+    if !q4_bridge_hparams_ok(hp) { return Q4GgufTensorDesc.{status = Q4BridgeStatus.bad_hparams}; }
+
+    cur := name;
+    lora_rank := 0;
+    lora_is_b := false;
+    if q4_ends_with(cur, ".lora_a") {
+        cur = cur[0 ..< cur.count - 7];
+        lora_rank = lora_rank_if_lora;
+    } else if q4_ends_with(cur, ".lora_b") {
+        cur = cur[0 ..< cur.count - 7];
+        lora_rank = lora_rank_if_lora;
+        lora_is_b = true;
+    }
+
+    if cur == "per_layer_token_embd.weight" {
+        return q4_make_gguf_desc(hp, Q4TensorKind.ple_token_embd, hp.ple_layer, hf_prefix, precision, false, 0, 1, 0, lora_rank, lora_is_b);
+    }
+
+    if q4_starts_with(cur, "blk.") {
+        num: [1] int;
+        adv := q4_parse_uint_dot(cur[4..<cur.count], num[..]);
+        if adv == 0 { return Q4GgufTensorDesc.{status = Q4BridgeStatus.bad_name}; }
+        rest := cur[4 + adv ..< cur.count];
+        for k: 7..<Q4_KIND_COUNT {
+            if k != int(cast(u8) Q4TensorKind.ple_token_embd) && rest == Q4_KIND_GGUF_SUFFIX[k] {
+                return q4_make_gguf_desc(hp, Q4_ALL_KINDS[k], num[0], hf_prefix, precision, false, 0, 1, 0, lora_rank, lora_is_b);
+            }
+        }
+        return Q4GgufTensorDesc.{status = Q4BridgeStatus.bad_name};
+    }
+
+    for k: 1..<7 {
+        if cur == Q4_KIND_GGUF_SUFFIX[k] {
+            return q4_make_gguf_desc(hp, Q4_ALL_KINDS[k], -1, hf_prefix, precision, false, 0, 1, 0, lora_rank, lora_is_b);
+        }
+    }
+    return Q4GgufTensorDesc.{status = Q4BridgeStatus.bad_name};
+}
+
+q4_parse_gguf_name :: (hp: Qwen4Hparams, name: string, hf_prefix: Q4HfPrefix,
+                       precision: Q4PrecisionProfile) -> Q4GgufTensorDesc #export_c #effects(all) {
+    return q4_parse_gguf_name_ranked(hp, name, hf_prefix, precision, Q4_LORA_MIN_RANK);
+}
+
+// ---- Split <-> Fuse Descriptor Pairs & Data-Bridge Primitives ----
+
+q4_split_hf_fused :: (hp: Qwen4Hparams, fused: Q4HfTensorDesc) -> Q4HfSplitPair #export_c #effects(all) {
+    if q4_hf_to_gguf(hp, fused).status != Q4BridgeStatus.ok || fused.lora_rank != 0 {
+        return Q4HfSplitPair.{status = Q4BridgeStatus.bad_kind};
+    }
+    for i: 0..<Q4_FUSE_PAIR_COUNT {
+        if fused.kind == Q4_FUSE_OUT[i] {
+            d1 := q4_make_hf_desc(hp, Q4_FUSE_FIRST[i], fused.layer, fused.hf_prefix, fused.precision, false, 0, 1, 0, 0, false);
+            d2 := q4_make_hf_desc(hp, Q4_FUSE_SECOND[i], fused.layer, fused.hf_prefix, fused.precision, false, 0, 1, 0, 0, false);
+            return Q4HfSplitPair.{status = Q4BridgeStatus.ok, first = d1, second = d2};
+        }
+    }
+    return Q4HfSplitPair.{status = Q4BridgeStatus.bad_kind};
+}
+
+q4_fuse_hf_pair :: (hp: Qwen4Hparams, first: Q4HfTensorDesc, second: Q4HfTensorDesc) -> Q4HfTensorDesc #export_c #effects(all) {
+    if q4_hf_to_gguf(hp, first).status != Q4BridgeStatus.ok || q4_hf_to_gguf(hp, second).status != Q4BridgeStatus.ok ||
+       first.lora_rank != 0 || second.lora_rank != 0 || first.per_expert || second.per_expert {
+        return Q4HfTensorDesc.{status = Q4BridgeStatus.bad_kind};
+    }
+    if first.layer != second.layer || first.hf_prefix != second.hf_prefix || first.precision != second.precision {
+        return Q4HfTensorDesc.{status = Q4BridgeStatus.bad_layer};
+    }
+    for i: 0..<Q4_FUSE_PAIR_COUNT {
+        if first.kind == Q4_FUSE_FIRST[i] && second.kind == Q4_FUSE_SECOND[i] {
+            return q4_make_hf_desc(hp, Q4_FUSE_OUT[i], first.layer, first.hf_prefix, first.precision, false, 0, 1, 0, 0, false);
+        }
+    }
+    return Q4HfTensorDesc.{status = Q4BridgeStatus.bad_kind};
+}
+
+q4_ssm_a_from_hf_alog :: (a_log: [] const f32, out_ssm_a: [] f32) -> Q4BridgeStatus #export_c #effects(all) {
+    if a_log.count < 1 || out_ssm_a.count != a_log.count { return Q4BridgeStatus.bad_capacity; }
+    for i: 0..<a_log.count {
+        v := a_log[i];
+        if !psionic_tensor_finite_bits(f32_bits(v)) { return Q4BridgeStatus.bad_value; }
+        neg_exp := -exp(f64(v));
+        if !psionic_ops_fits_f32(neg_exp) { return Q4BridgeStatus.bad_value; }
+        out_ssm_a[i] = f32(neg_exp);
+    }
+    return Q4BridgeStatus.ok;
+}
+
+q4_hf_alog_from_ssm_a :: (ssm_a: [] const f32, out_a_log: [] f32) -> Q4BridgeStatus #export_c #effects(all) {
+    if ssm_a.count < 1 || out_a_log.count != ssm_a.count { return Q4BridgeStatus.bad_capacity; }
+    for i: 0..<ssm_a.count {
+        v := ssm_a[i];
+        if !psionic_tensor_finite_bits(f32_bits(v)) || v >= 0.0f32 { return Q4BridgeStatus.bad_value; }
+        out_a_log[i] = f32(log(-f64(v)));
+    }
+    return Q4BridgeStatus.ok;
+}
+
+// Packs one per-expert HF 2D matrix `[rows_out, cols_in]` into TPU `ragged_dot`
+// stacked 3D `[n_expert, cols_in, rows_out]` at `expert_idx` (transposing inner dims).
+q4_moe_pack_expert_tpu :: (n_expert: int, rows_out: int, cols_in: int, expert_idx: int,
+                           hf_expert_2d: [] const f32, tpu_stacked_3d: [] f32) -> Q4BridgeStatus #export_c #effects(all) {
+    if n_expert < 1 || rows_out < 1 || cols_in < 1 { return Q4BridgeStatus.bad_shape; }
+    if expert_idx < 0 || expert_idx >= n_expert { return Q4BridgeStatus.bad_expert; }
+    stride := rows_out * cols_in;
+    if hf_expert_2d.count != stride || tpu_stacked_3d.count != n_expert * stride {
+        return Q4BridgeStatus.bad_capacity;
+    }
+    base := expert_idx * stride;
+    for r: 0..<rows_out {
+        for c: 0..<cols_in {
+            tpu_stacked_3d[base + c * rows_out + r] = hf_expert_2d[r * cols_in + c];
+        }
+    }
+    return Q4BridgeStatus.ok;
+}
+
+q4_moe_unpack_expert_tpu :: (n_expert: int, rows_out: int, cols_in: int, expert_idx: int,
+                             tpu_stacked_3d: [] const f32, hf_expert_2d: [] f32) -> Q4BridgeStatus #export_c #effects(all) {
+    if n_expert < 1 || rows_out < 1 || cols_in < 1 { return Q4BridgeStatus.bad_shape; }
+    if expert_idx < 0 || expert_idx >= n_expert { return Q4BridgeStatus.bad_expert; }
+    stride := rows_out * cols_in;
+    if hf_expert_2d.count != stride || tpu_stacked_3d.count != n_expert * stride {
+        return Q4BridgeStatus.bad_capacity;
+    }
+    base := expert_idx * stride;
+    for r: 0..<rows_out {
+        for c: 0..<cols_in {
+            hf_expert_2d[r * cols_in + c] = tpu_stacked_3d[base + c * rows_out + r];
+        }
+    }
+    return Q4BridgeStatus.ok;
+}
+
+// ---- Group 8: MoE-LoRA / rsLoRA Pair Builder & Full-Model Accounting ----
+
+q4_build_lora_pair :: (hp: Qwen4Hparams, base_kind: Q4TensorKind, layer: int, hf_prefix: Q4HfPrefix,
+                       precision: Q4PrecisionProfile, rank: int, alpha: f64) -> Q4LoraPairPlan #export_c #effects(all) {
+    base := q4_make_hf_desc(hp, base_kind, layer, hf_prefix, precision, false, 0, 1, 0, 0, false);
+    if base.status != Q4BridgeStatus.ok { return Q4LoraPairPlan.{status = base.status}; }
+    scale := q4_rslora_scale(rank, alpha);
+    if scale == 0.0 || base.lora_target == Q4LoraTargetClass.frozen_lookup_or_router {
+        return Q4LoraPairPlan.{status = Q4BridgeStatus.bad_lora};
+    }
+    hf_a := q4_make_hf_desc(hp, base_kind, layer, hf_prefix, precision, false, 0, 1, 0, rank, false);
+    hf_b := q4_make_hf_desc(hp, base_kind, layer, hf_prefix, precision, false, 0, 1, 0, rank, true);
+    gg_a := q4_make_gguf_desc(hp, base_kind, layer, hf_prefix, precision, false, 0, 1, 0, rank, false);
+    gg_b := q4_make_gguf_desc(hp, base_kind, layer, hf_prefix, precision, false, 0, 1, 0, rank, true);
+    return Q4LoraPairPlan.{
+        status = Q4BridgeStatus.ok,
+        target_class = base.lora_target,
+        rank = rank,
+        alpha = alpha,
+        rslora_scale = scale,
+        effective_gguf_alpha = alpha * sqrt(f64(rank)),
+        hf_a = hf_a,
+        hf_b = hf_b,
+        gguf_a = gg_a,
+        gguf_b = gg_b,
+        total_params = hf_a.elem_count + hf_b.elem_count,
+        total_bytes = gg_a.nbytes + gg_b.nbytes
+    };
+}
+
+q4_add_lora_kinds :: (hp: Qwen4Hparams, kinds: [] const Q4TensorKind, layer: int, rank: int,
+                      out_params: [] int, out_tensors: [] int) #effects(all) {
+    for k: kinds {
+        a := q4_make_hf_desc(hp, k, layer, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, rank, false);
+        b := q4_make_hf_desc(hp, k, layer, Q4HfPrefix.text_causal_lm, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, rank, true);
+        out_params[0] += a.elem_count + b.elem_count;
+        out_tensors[0] += 2;
+    }
+}
+
+q4_plan_moe_lora_budget :: (hp: Qwen4Hparams, r_attn: int, alpha_attn: f64,
+                            r_exp: int, alpha_exp: f64, export_dtype: Q4Dtype) -> Q4MoeLoraBudget #export_c #effects(all) {
+    if !q4_bridge_hparams_ok(hp) || hp.n_expert == 0 {
+        return Q4MoeLoraBudget.{status = Q4BridgeStatus.bad_hparams};
+    }
+    sc_attn := q4_rslora_scale(r_attn, alpha_attn);
+    sc_exp := q4_rslora_scale(r_exp, alpha_exp);
+    if sc_attn == 0.0 || sc_exp == 0.0 {
+        return Q4MoeLoraBudget.{status = Q4BridgeStatus.bad_lora};
+    }
+
+    trunk_attn_p: [1] int;
+    shared_ple_p: [1] int;
+    routed_p: [1] int;
+    mtp_p: [1] int;
+    tensors: [1] int;
+
+    q4_add_lora_kinds(hp, Q4_LORA_OUT_HC[..], -1, r_attn, trunk_attn_p[..], tensors[..]);
+
+    for il: 0..<hp.n_layer {
+        q4_add_lora_kinds(hp, Q4_LORA_HC[..], il, r_attn, trunk_attn_p[..], tensors[..]);
+        if hp.is_recurrent[il] {
+            q4_add_lora_kinds(hp, Q4_LORA_GDN[..], il, r_attn, trunk_attn_p[..], tensors[..]);
+        } else {
+            q4_add_lora_kinds(hp, Q4_LORA_QSA[..], il, r_attn, trunk_attn_p[..], tensors[..]);
+        }
+        q4_add_lora_kinds(hp, Q4_INV_MOE_ROUTED[..], il, r_exp, routed_p[..], tensors[..]);
+        if hp.n_ff_shexp != 0 {
+            q4_add_lora_kinds(hp, Q4_INV_MOE_SHEXP[..], il, r_attn, shared_ple_p[..], tensors[..]);
+        }
+    }
+    if hp.n_ple == 1 {
+        q4_add_lora_kinds(hp, Q4_LORA_PLE[..], hp.ple_layer, r_attn, shared_ple_p[..], tensors[..]);
+    }
+
+    if hp.n_layer_nextn == 1 {
+        ml := hp.n_layer;
+        q4_add_lora_kinds(hp, Q4_LORA_MTP_HEAD[..], ml, r_attn, mtp_p[..], tensors[..]);
+        q4_add_lora_kinds(hp, Q4_LORA_HC[..], ml, r_attn, mtp_p[..], tensors[..]);
+        q4_add_lora_kinds(hp, Q4_LORA_QSA[..], ml, r_attn, mtp_p[..], tensors[..]);
+        q4_add_lora_kinds(hp, Q4_INV_MOE_ROUTED[..], ml, r_exp, mtp_p[..], tensors[..]);
+        if hp.n_ff_shexp != 0 {
+            q4_add_lora_kinds(hp, Q4_INV_MOE_SHEXP[..], ml, r_attn, mtp_p[..], tensors[..]);
+        }
+    }
+
+    tot_p := trunk_attn_p[0] + shared_ple_p[0] + routed_p[0] + mtp_p[0];
+    return Q4MoeLoraBudget.{
+        status = Q4BridgeStatus.ok,
+        r_attn = r_attn,
+        r_exp = r_exp,
+        rslora_scale_attn = sc_attn,
+        rslora_scale_exp = sc_exp,
+        gguf_alpha_attn = alpha_attn * sqrt(f64(r_attn)),
+        gguf_alpha_exp = alpha_exp * sqrt(f64(r_exp)),
+        trunk_attn_gdn_params = trunk_attn_p[0],
+        shared_expert_ple_params = shared_ple_p[0],
+        routed_moe_3d_params = routed_p[0],
+        mtp_lora_params = mtp_p[0],
+        total_lora_params = tot_p,
+        total_lora_tensors = tensors[0],
+        export_adapter_bytes = tot_p * q4_dtype_bytes(export_dtype),
+        train_fp32_adamw_bytes = tot_p * 12
+    };
+}
+
+// ---- Whole-Checkpoint Parameter & Byte Inventory ----
+
+q4_add_gguf_kinds :: (hp: Qwen4Hparams, kinds: [] const Q4TensorKind, layer: int,
+                      out_elems: [] int, out_bytes: [] int, out_cnt: [] int) #effects(all) {
+    for k: kinds {
+        g := q4_make_gguf_desc(hp, k, layer, Q4HfPrefix.vlm_language_model, Q4PrecisionProfile.bf16_canonical, false, 0, 1, 0, 0, false);
+        out_elems[0] += g.elem_count;
+        out_bytes[0] += g.nbytes;
+        out_cnt[0] += 1;
+    }
+}
+
+q4_checkpoint_inventory :: (hp: Qwen4Hparams) -> Q4CheckpointInventory #export_c #effects(all) {
+    if !q4_bridge_hparams_ok(hp) {
+        return Q4CheckpointInventory.{status = Q4BridgeStatus.bad_hparams};
+    }
+
+    gguf_bytes: [1] int;
+    gguf_cnt: [1] int;
+    emb_p: [1] int;
+    hc_p: [1] int;
+    ple_lookup_p: [1] int;
+    ple_dense_p: [1] int;
+    gdn_p: [1] int;
+    qsa_main_p: [1] int;
+    qsa_idx_p: [1] int;
+    routed_p: [1] int;
+    shared_p: [1] int;
+    router_p: [1] int;
+    mtp_p: [1] int;
+
+    q4_add_gguf_kinds(hp, Q4_INV_ROOT[..], -1, emb_p[..], gguf_bytes[..], gguf_cnt[..]);
+
+    if hp.n_ple == 1 {
+        ple_tbl := [1] Q4TensorKind.[Q4TensorKind.ple_token_embd];
+        q4_add_gguf_kinds(hp, ple_tbl[..], hp.ple_layer, ple_lookup_p[..], gguf_bytes[..], gguf_cnt[..]);
+        q4_add_gguf_kinds(hp, Q4_INV_PLE_DENSE[..], hp.ple_layer, ple_dense_p[..], gguf_bytes[..], gguf_cnt[..]);
+    }
+
+    rt_only := [1] Q4TensorKind.[Q4TensorKind.moe_router_gate];
+    rt_shexp := [1] Q4TensorKind.[Q4TensorKind.moe_shexp_gate_inp];
+
+    for il: 0..<hp.n_layer {
+        q4_add_gguf_kinds(hp, Q4_INV_HC[..], il, hc_p[..], gguf_bytes[..], gguf_cnt[..]);
+        if hp.is_recurrent[il] {
+            q4_add_gguf_kinds(hp, Q4_INV_GDN[..], il, gdn_p[..], gguf_bytes[..], gguf_cnt[..]);
+        } else {
+            q4_add_gguf_kinds(hp, Q4_INV_QSA[..], il, qsa_main_p[..], gguf_bytes[..], gguf_cnt[..]);
+            if hp.compress_ratios[il] != 0 {
+                q4_add_gguf_kinds(hp, Q4_INV_IDX[..], il, qsa_idx_p[..], gguf_bytes[..], gguf_cnt[..]);
+            }
+        }
+        if hp.n_expert != 0 {
+            q4_add_gguf_kinds(hp, Q4_INV_MOE_ROUTED[..], il, routed_p[..], gguf_bytes[..], gguf_cnt[..]);
+            q4_add_gguf_kinds(hp, rt_only[..], il, router_p[..], gguf_bytes[..], gguf_cnt[..]);
+            if hp.n_ff_shexp != 0 {
+                q4_add_gguf_kinds(hp, rt_shexp[..], il, router_p[..], gguf_bytes[..], gguf_cnt[..]);
+                q4_add_gguf_kinds(hp, Q4_INV_MOE_SHEXP[..], il, shared_p[..], gguf_bytes[..], gguf_cnt[..]);
+            }
+        }
+    }
+
+    if hp.n_layer_nextn == 1 {
+        ml := hp.n_layer;
+        q4_add_gguf_kinds(hp, Q4_INV_NEXTN[..], ml, mtp_p[..], gguf_bytes[..], gguf_cnt[..]);
+        q4_add_gguf_kinds(hp, Q4_INV_HC[..], ml, mtp_p[..], gguf_bytes[..], gguf_cnt[..]);
+        q4_add_gguf_kinds(hp, Q4_INV_QSA[..], ml, mtp_p[..], gguf_bytes[..], gguf_cnt[..]);
+        if hp.compress_ratios[ml] != 0 {
+            q4_add_gguf_kinds(hp, Q4_INV_IDX[..], ml, mtp_p[..], gguf_bytes[..], gguf_cnt[..]);
+        }
+        if hp.n_expert != 0 {
+            q4_add_gguf_kinds(hp, Q4_INV_MOE_ROUTED[..], ml, mtp_p[..], gguf_bytes[..], gguf_cnt[..]);
+            q4_add_gguf_kinds(hp, rt_only[..], ml, mtp_p[..], gguf_bytes[..], gguf_cnt[..]);
+            if hp.n_ff_shexp != 0 {
+                q4_add_gguf_kinds(hp, rt_shexp[..], ml, mtp_p[..], gguf_bytes[..], gguf_cnt[..]);
+                q4_add_gguf_kinds(hp, Q4_INV_MOE_SHEXP[..], ml, mtp_p[..], gguf_bytes[..], gguf_cnt[..]);
+            }
+        }
+    }
+
+    trunk_p := emb_p[0] + hc_p[0] + ple_dense_p[0] + gdn_p[0] + qsa_main_p[0] + qsa_idx_p[0] + routed_p[0] + shared_p[0] + router_p[0];
+    tot_p := trunk_p + ple_lookup_p[0] + mtp_p[0];
+
+    return Q4CheckpointInventory.{
+        status = Q4BridgeStatus.ok,
+        gguf_tensor_count = gguf_cnt[0],
+        embeddings_lm_head_params = emb_p[0],
+        hyper_connections_params = hc_p[0],
+        ple_frozen_lookup_params = ple_lookup_p[0],
+        ple_trainable_dense_params = ple_dense_p[0],
+        gated_deltanet_params = gdn_p[0],
+        qsa_main_attn_params = qsa_main_p[0],
+        qsa_frozen_indexer_params = qsa_idx_p[0],
+        routed_moe_params = routed_p[0],
+        shared_moe_params = shared_p[0],
+        moe_router_params = router_p[0],
+        nextn_mtp_params = mtp_p[0],
+        total_trunk_params = trunk_p,
+        total_params = tot_p,
+        hf_bf16_bytes = tot_p * 2,
+        gguf_canonical_bytes = gguf_bytes[0],
+        ple_mmap_bf16_bytes = ple_lookup_p[0] * 2
+    };
+}
