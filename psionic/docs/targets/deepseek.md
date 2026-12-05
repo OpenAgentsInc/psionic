@@ -21,9 +21,11 @@ Psionic claims.
 
 ## The model
 
-`deepseek-ai/DeepSeek-V4.1-Flash-1017` at `1bae0e10…`: 510.3 GB in 48
-shards. It has 40 decoder layers of one block type, plus 3 draft layers.
+`deepseek-ai/DeepSeek-V4.1-Flash-1017` at `08c8657f02291e11b6f6b63e0e16014f8e748518` (**official MIT License**; pre-reset captures used `1bae0e10…`): 510.3 GB (`510,286,023,000` payload bytes across `96,085` tensors) in 48
+shards. It has 40 decoder layers of one block type, plus 3 draft layers (`mtp.0..2`, DSpark).
 Width is 5,120 and the vocabulary is 129,280.
+
+> **Active Target Policy:** Psionic's Cloud TPU, Metal 4, CUDA, and post-training teacher stacks strictly target **`deepseek-ai/DeepSeek-V4.1-Flash-1017`** (`08c8657f02291e11b6f6b63e0e16014f8e748518`, **MIT License**) — **never `DeepSeek-V3.2`**.
 
 - **Attention.** There are 64 query heads and one shared 512-wide KV head
   (64 rotary dimensions), with a sink in the softmax. Layers 0–1 use only a
@@ -216,6 +218,48 @@ worth. They are not targets for a first single-request implementation.
   makes it approximate.
 - **The compressed-scale CSF checkpoint.** Its licence forbids reuploading.
 - **DFlash2.** Its licence (CC BY-NC-ND) rules it out.
-- **The redistribution licence of the V4.1 checkpoint itself.** This was
-  left open at the reset. It is an owner question to settle before
-  distributing weights or stage packages.
+- **`DeepSeek-V3.2` in production or post-training.** Psionic standardizes strictly on **`deepseek-ai/DeepSeek-V4.1-Flash-1017`** (`08c8657f02291e11b6f6b63e0e16014f8e748518`).
+
+## Official MIT License Resolution (`08c8657f`)
+
+At the October 2026 reset, the redistribution license of V4.1 Flash was still marked as an open owner question. Upstream **`deepseek-ai/DeepSeek-V4.1-Flash-1017`** at commit `08c8657f02291e11b6f6b63e0e16014f8e748518` resolves this unconditionally: both the repository (`README.md` `license: mit`, root `LICENSE`) and all 48 `.safetensors` model weight shards are released under the **MIT License**. This clears `DeepSeek-V4.1-Flash-1017` for:
+1. Direct zero-Python Cloud TPU Pylon serving (`psionic-deepseek-tpu-serve`) and single-workstation Metal 4 / CUDA execution (`psionic-deepseek-serve`), and
+2. Clean-room trajectory generation and sparse top-128 logit distillation into Apache-2.0 `OpenAgents-Qwen4-35B-A3B` ([`../post-training/desktop-coding-agent-plan.md`](../post-training/desktop-coding-agent-plan.md), [#1186](https://github.com/OpenAgentsInc/psionic/issues/1186), [#1181](https://github.com/OpenAgentsInc/psionic/issues/1181), [#1183](https://github.com/OpenAgentsInc/psionic/issues/1183)) under Google Cloud Service Specific Terms §17.a/b's open-model carve-out.
+
+## Native Execution Roadmap: Cloud TPU (`DS1`–`DS4`), Metal 4, & CUDA (`DS5`) ([#1192](https://github.com/OpenAgentsInc/psionic/issues/1192))
+
+### Why Psionic Native Coax → StableHLO → `libtpu.so` Beats Stock Python Engines
+
+Upstream `DeepSeek-V4.1-Flash-1017/inference/` (`model.py` + `kernel.py`) relies on SM100 Blackwell CUDA / TileLang custom kernels (`fp4_gemm`, `fp8_gemm`, `act_quant`, `fp4_act_quant`, `hc_split_sinkhorn`, `sparse_attn` / `FlashMLA` / `DeepGEMM`) and leaves the 3-layer `DSpark` (`mtp.0..2`) speculative decoding loop uncalled (`forward_spec`), so stock `vLLM-TPU` cannot execute `deepseek_v41` out of the box.
+
+Meanwhile, `OpenAgentsInc/psionic` already owns **59 `.coax` files (`41` `#authority` zero-survivor modules)** in [`psionic/lib/deepseek/`](../../lib/deepseek/) pinning every V4.1 equation and tensor header (`flash-manifest.coax`, `front-v41-token.coax`, `front-recipe.coax`, `front-stream.coax`, `engram-hash.coax`, `engram-rows.coax`, `hyper.coax`, `mla.coax`, `cache.coax`, `sparse-*.coax`, `router.coax`, `expert.coax`, `hot-*.coax`, `prefill-*.coax`, `flash-split.coax`) alongside our production zero-Python Cloud TPU stack ([`tpu.md`](tpu.md): `psionic/lib/tpu/{types,admit,stablehlo,ergo-graph,ergo-ep,beacon}.coax` + `psionic/platform/tpu-host.c`, [#1163](https://github.com/OpenAgentsInc/psionic/issues/1163)).
+
+### Zero-HBM Host-RAM `mmap` Engram Breakthrough (`510.3 GB` → `~307.5 GB` TPU HBM)
+
+Exact byte accounting from `#authority` [`flash-manifest.coax`](../../lib/deepseek/flash-manifest.coax) (`dv_bytes` over `48` shards, `96,085` tensors, `510,286,023,000` B = `510.29 GB` / `475.24 GiB`):
+- **40 × 384 Routed Experts (`FP4 E2M1` + per-32 `UE8M0`):** `288,777,830,400` B (`288.78 GB` / `268.95 GiB`)
+- **Layers `[1, 14]` 4-Gram Engram Tables (`shards 00047 & 00048`, `[384006168, 256]` & `[384016682, 256]` `FP8` + per-32 `UE8M0`):** `202,758,032,400` B (**`202.76 GB` / `188.83 GiB` — 39.7% of checkpoint**)
+- **40 × 1 Shared Experts (`FP8` + `32×32` `UE8M0`):** `1,416,960,000` B (`1.42 GB` / `1.32 GiB`)
+- **40-Layer Dense MLA / Compressors / Indexers / `F32` HC / Engram `wkv`:** `5,782,123,968` B (`5.78 GB` / `5.39 GiB`)
+- **Embed + Final Norm + Untied LM Head (`[129280, 5120]` `BF16`):** `2,647,664,640` B (`2.65 GB` / `2.47 GiB`)
+- **3-Layer `DSpark` Drafter (`mtp.0..2`, `128` `FP4` experts `top_k=3`, `Markov-256`):** `7,932,874,632` B (`7.93 GB` / `7.39 GiB`)
+- **32-Layer Vision ViT + Aligner (`BF16`):** `970,536,960` B (`0.97 GB` / `0.90 GiB`)
+
+Because `engram_layer_ids = [1, 14]` hashes **only input token IDs** (`129,280 -> 99,092` compressed classes via `engram-hash.coax`, zero hidden-state dependency), keeping shards `00047` and `00048` in **CPU host RAM `mmap`** on TPU host VMs (analogous to `Qwen4`'s host-`mmap` `20.48B` `blk.1` PLE table) gathers `(4 - 1) × 8 = 24` rows (`3` n-gram orders × `[B, 8, 256]` = `12.7 KB` raw / `24.6 KB` BF16 per token in `< 5 µs`) on CPU and **slashes Cloud TPU HBM from `510.29 GB` down to `306.56 GB` (`285.50 GiB`)** (`307.53 GB` / `286.41 GiB` including Vision):
+
+| Cloud TPU Slice | Hosts / PJRT Devices | Slice HBM (`90%` Admit Limit/Dev) | Sharding (`TP_attn × EP_moe`) | Per-Device Weights (`40L` + `DSpark` + VL) | Per-Device KV + Scratch Headroom | Est. Spot / Flex Rate (`openagentsgemini`) |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Single-Host `v5p-8` Spot** | `1` host / `4` MegaCores (`95 GiB`/dev) | `380 GiB` (`85.50 GiB`/dev) | `TP=4 × EP=4` | `~71.60 GiB/dev` | `~13.90 GiB/dev` (`~55 GiB` slice) | **`~$8.00/hr` Spot** |
+| **Trillium `v6e-16` Spot** | `2` hosts / `16` chips (`32 GiB`/dev) | `512 GiB` (`28.80 GiB`/dev) | `TP=8 × EP=16` | `~18.57 GiB/dev` | `~10.23 GiB/dev` (`~163 GiB` slice) | **`~$8.80/hr` Spot** |
+| **Trillium `v6e-32` Spot** | `4` hosts / `32` chips (`32 GiB`/dev) | `1,024 GiB` (`28.80 GiB`/dev) | `TP=8 × EP=32` | `~9.96 GiB/dev` | `~18.84 GiB/dev` (`~600 GiB` slice) | **`~$17.60/hr` Spot** |
+| **`v5p-16` Spot** | `2` hosts / `8` MegaCores (`95 GiB`/dev) | `760 GiB` (`85.50 GiB`/dev) | `TP=8 × EP=8` | `~35.80 GiB/dev` | `~49.70 GiB/dev` (`~397 GiB` slice) | **`~$16.00/hr` Spot** |
+| **Single-Host `v7x-4` Ironwood** | `1` host / `8` PJRT devs (`96 GiB`/dev) | `768 GiB` (`86.40 GiB`/dev) | `TP=8 × EP=8` | `~35.80 GiB/dev` | `~50.60 GiB/dev` (`~404 GiB` slice) | DWS Flex Start (`us-central1-c`) |
+
+### Tracked GitHub Issue Tree (`OpenAgentsInc/psionic`)
+
+- **[#1192](https://github.com/OpenAgentsInc/psionic/issues/1192) — `[DeepSeek-V4.1] Master Roadmap`:** Full native `deepseek-ai/DeepSeek-V4.1-Flash-1017` support across Cloud TPU, Apple Silicon Metal 4, & NVIDIA CUDA (cross-linked with [#1186](https://github.com/OpenAgentsInc/psionic/issues/1186), [#1181](https://github.com/OpenAgentsInc/psionic/issues/1181), [#1183](https://github.com/OpenAgentsInc/psionic/issues/1183), and [#1163](https://github.com/OpenAgentsInc/psionic/issues/1163)).
+  - **[#1187 (`DS1`)](https://github.com/OpenAgentsInc/psionic/issues/1187):** Exact `129,280` BPE + `encoding.py` prompt formatter, numeric `reasoning_effort` (`1..100`, `"low"=50`, `"high"=75`, `"max"=100`, chat `</think>`), `namespace::name` tools, `drop_thinking` rules, mid-conversation `<｜System｜>`, & streaming `<｜DSML｜ calls>` OpenAI tool-call server adapter.
+  - **[#1188 (`DS2`)](https://github.com/OpenAgentsInc/psionic/issues/1188):** `#authority` TPU/host-RAM admission planner (`TP_attn × EP_moe`, `90%` HBM + host RAM) + zero-Python streaming 48-shard `.safetensors` PJRT loader (`FP8`/`FP4` `UE8M0`, `wo_a` BF16 block-dequant, compiled-layout upload, & zero-HBM host-`mmap` shards `00047`/`00048` layers `[1, 14]` 4-gram Engram gather).
+  - **[#1189 (`DS3`)](https://github.com/OpenAgentsInc/psionic/issues/1189):** Whole-program Coax → StableHLO Cloud TPU 40-layer engine (`4`-stream Sinkhorn-20 HC with 1-subblock delayed `pre_mix` carry, host-gathered Engram signed-sqrt gate, MLA + `attn_sink` + shared compressed KV `[2, 8, 14, 20]` + 2-level FP4 sparse indexer with layer-20 `2,048 × 8` candidate blocks, & `384`-expert top-6 `sqrtsoftplus` FP4 VMEM/VPU-unpacked MoE).
+  - **[#1190 (`DS4`)](https://github.com/OpenAgentsInc/psionic/issues/1190):** Native 3-layer `DSpark` MoE (`mtp.0..2`, `block_size=5`, `noise_token_id=128799`, taps `[37, 38, 39]`, `128`-expert top-3, `Markov-256`, confidence-gated adaptive truncation) multicycle + `psionic-deepseek-tpu-serve` OpenAI SSE, 4-slot LRU prefix cache, `--capture-jsonl` `ATIF` traces, `--dump-top-logprobs 128` (`768 B/tok` teacher distillation), & Pylon `beacon.coax` spend-guard.
+  - **[#1191 (`DS5`)](https://github.com/OpenAgentsInc/psionic/issues/1191):** Native Apple Silicon Metal 4 & NVIDIA `.ptxb` CUDA `Maya-S` (`IQ2_XS`/`IQ3_XXS` importance-weighted GPTQ experts + `Q8_0`/`FP8` trunk + `QzCard` receipt + host-`mmap` Engram + Ch 96 `hot-cache.coax` VRAM expert residency + exact layers `21–39` `S > 2,414` prompt skip) single-workstation runtime (`psionic-deepseek-serve`).

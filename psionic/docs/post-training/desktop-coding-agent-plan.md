@@ -2,6 +2,11 @@
 
 Concrete end-to-end engineering specification for upgrading, benchmarking, generating data for, and post-training **`Qwen4-35B-A3B` (`qwen4exp`, Apache-2.0)** to power the built-in coding agent inside **OpenAgents Desktop** (Effect Desktop + **OpenCode SDK** over **`psionic-qwen4-serve`**).
 
+> **GitHub Tracking Roadmap (`OpenAgentsInc/psionic`):**
+> - **Master Epic:** [#1186](https://github.com/OpenAgentsInc/psionic/issues/1186) (`[Qwen4 Post-Train] Master Roadmap`)
+> - **Phases:** [#1181](https://github.com/OpenAgentsInc/psionic/issues/1181) (`P0A` Teacher Bake-Off & Eval Harness) · [#1182](https://github.com/OpenAgentsInc/psionic/issues/1182) (`P0B` `psionic-qwen4-serve` OpenCode Loop Upgrades) · [#1183](https://github.com/OpenAgentsInc/psionic/issues/1183) (`P1` 4-Stream Execution-Verified Data Factory) · [#1184](https://github.com/OpenAgentsInc/psionic/issues/1184) (`P2` Zero-Python Cloud TPU BF16 Trainer) · [#1185](https://github.com/OpenAgentsInc/psionic/issues/1185) (`P3` 3-Specialist `MOPD`, Stage 6 MTP Realignment, & Desktop Release Gate)
+> - **Native `deepseek-ai/DeepSeek-V4.1-Flash-1017` (MIT) Teacher & TPU Stack:** [#1192](https://github.com/OpenAgentsInc/psionic/issues/1192) ([#1187 `DS1`](https://github.com/OpenAgentsInc/psionic/issues/1187) · [#1188 `DS2`](https://github.com/OpenAgentsInc/psionic/issues/1188) · [#1189 `DS3`](https://github.com/OpenAgentsInc/psionic/issues/1189) · [#1190 `DS4`](https://github.com/OpenAgentsInc/psionic/issues/1190) · [#1191 `DS5`](https://github.com/OpenAgentsInc/psionic/issues/1191); see [`../targets/deepseek.md`](../targets/deepseek.md))
+
 ---
 
 ## 1. System Boundary: What OpenAgents Desktop Actually Runs
@@ -66,6 +71,11 @@ Every Phase 0 server/harness change and every TPU post-training checkpoint is ga
      3. **End-to-end wall-clock seconds per task** on reference M-series Mac & RTX 4080,
      4. **Prefix-cache hit ratio** (`cached_tokens / prompt_tokens`, target `>= 92%`),
      5. **MTP speculative acceptance** (`avgAccept` at `draft_k = 2`, target `>= 70%` after Stage 6 realignment).
+3. **Phase `P0A` ([#1181](https://github.com/OpenAgentsInc/psionic/issues/1181)) — `oa-shootout-v1` Three-Way Clean-License Teacher Bake-Off (`30–50` Tasks):**
+   - Before spending Cloud TPU training budget, evaluate head-to-head inside identical OpenCode sandboxes (`0` `ExposureLedger` overlap with held-out suites):
+     1. **`Qwen/Qwen4-35B-A3B` (Apache-2.0)** via `psionic-qwen4-serve` (`@high` / `xhigh` + privileged git-diff hint oracle),
+     2. **`Amazon-FMR/Ergo` 1.1T (`Ergo + DSpark`)** via `ergo-tpu-serve` ([#1163](https://github.com/OpenAgentsInc/psionic/issues/1163)) on Spot Cloud TPU, and
+     3. **`deepseek-ai/DeepSeek-V4.1-Flash-1017` (`08c8657f02291e11b6f6b63e0e16014f8e748518`, MIT License)** executed natively via Psionic's zero-Python Coax → StableHLO → `libtpu.so` engine & `psionic-deepseek-tpu-serve` ([#1192](https://github.com/OpenAgentsInc/psionic/issues/1192): [#1187 `DS1`](https://github.com/OpenAgentsInc/psionic/issues/1187)–[#1190 `DS4`](https://github.com/OpenAgentsInc/psionic/issues/1190)), keeping the `202.8 GB` layers `[1, 14]` 4-gram Engram tables in zero-HBM host RAM `mmap` so the `510.3 GB` checkpoint runs in `~307.5 GB` TPU HBM on Spot `v6e-16` (`~$8.8/hr`), `v6e-32` (`~$17.6/hr`), or single-host `v5p-8` (`~$8/hr`).
 
 ---
 
@@ -82,13 +92,13 @@ Before designing the synthetic data and RL judge pipeline, we audited both gover
 ### Binding Operational Rule for `openagentsgemini`
 
 - **Direct Prohibition Found — Do NOT use Gemini API / Vertex Gemini `Generated Output` (synthetic traces, rewritten `<think>` chains, RL judge scores, or Gemini-generated tasks/tests) to train, distill, or RL-score `Qwen4-35B-A3B`.** Beyond tainting Apache-2.0 weight redistribution, §17.a carries immediate GCP account/service suspension risk for `openagentsgemini`!
-- **Explicit GCP Carve-Out That Protects Our Cloud TPU Stack:** Under §17.a, training open-weight models on **Google Cloud TPUs (`v6e`, `v5p`, `v7x`) and GCE VMs** is **100% permitted** *"so long as Customer does not use a Google Pre-Trained Model"*. Furthermore, GCP's definition of *"Google Pre-Trained Model"* explicitly **excludes** models *"released as an open model under an open source or other license"* (so Apache-2.0 open weights such as `Qwen4-35B-A3B`, `Gemma 4`, `DeepSeek-V3.2`, `GLM-5`, and `Olmicro` are completely unrestricted!).
+- **Explicit GCP Carve-Out That Protects Our Cloud TPU Stack:** Under §17.a, training open-weight models on **Google Cloud TPUs (`v6e`, `v5p`, `v7x`) and GCE VMs** is **100% permitted** *"so long as Customer does not use a Google Pre-Trained Model"*. Furthermore, GCP's definition of *"Google Pre-Trained Model"* explicitly **excludes** models *"released as an open model under an open source or other license"* (so permissive open weights such as Apache-2.0 `Qwen4-35B-A3B`, `Gemma 4`, **MIT `deepseek-ai/DeepSeek-V4.1-Flash-1017` (`08c8657f`)**, `GLM-5`, and `Olmicro` are completely unrestricted!).
 
 ---
 
 ## 5. The Four-Stream Execution-Verified Data Factory (100% Apache-2.0 Clean)
 
-Instead of cross-model distillation from proprietary APIs (which also causes `<think>` distribution mismatch and entropy collapse), Psionic generates all SFT, self-distillation, and RLVR data through **four execution-verified streams**:
+Instead of cross-model distillation from proprietary APIs (which also causes `<think>` distribution mismatch and entropy collapse), Psionic generates all SFT, self-distillation, and RLVR data through **four execution-verified streams** ([#1183 `P1`](https://github.com/OpenAgentsInc/psionic/issues/1183), pairing `Qwen4 @ xhigh` privileged self-distillation with verified multi-turn rollouts & `--dump-top-logprobs 128` sparse teacher logits from the [#1181 `P0A`](https://github.com/OpenAgentsInc/psionic/issues/1181) winner — `Amazon-FMR/Ergo 1.1T` and/or native MIT `deepseek-ai/DeepSeek-V4.1-Flash-1017` via `psionic-deepseek-tpu-serve`, [#1190 `DS4`](https://github.com/OpenAgentsInc/psionic/issues/1190)):
 
 ```text
   Real Git Commits / PRs (OpenAgents, Psionic, Coax, Effect/TS, Rust, Python, C11)

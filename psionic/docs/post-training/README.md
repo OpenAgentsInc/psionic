@@ -16,8 +16,19 @@ Architecture, repository layout, book audit, mathematical reference, and Cloud T
 
 Related target & runtime specifications:
 - **[Qwen 4 (`qwen4exp`) Target Survey & Runtime Status](../targets/qwen4.md)** — `psionic/lib/qwen4/` `#authority` specs and `psionic-qwen4-{serve,cli}` Metal 4 / CUDA inference runtimes.
-- **[Psionic Cloud TPU Backend & Ergo 1.1T Spec](../targets/tpu.md)** — `psionic/lib/tpu/` `#authority` admission, StableHLO emitter, `dlopen("libtpu.so")` PJRT C11 host, and live `openagentsgemini` TPU quotas & spend guards.
+- **[DeepSeek-V4.1-Flash-1017 (`08c8657f`, MIT) Target & Native TPU/GPU Roadmap](../targets/deepseek.md)** — `psionic/lib/deepseek/` (`59` `.coax` / `41` `#authority` files), zero-HBM host-`mmap` layers `[1, 14]` Engram (`510.3 GB` → `~307.5 GB` TPU HBM on Spot `v6e-16` / `v6e-32` / `v5p-8`), whole-program Cloud TPU `DS1`–`DS4` (`psionic-deepseek-tpu-serve`), and Metal 4 / CUDA `Maya-S` `DS5` (**[#1192](https://github.com/OpenAgentsInc/psionic/issues/1192)**).
+- **[Psionic Cloud TPU Backend & Ergo 1.1T Spec](../targets/tpu.md)** — `psionic/lib/tpu/` `#authority` admission, StableHLO emitter, `dlopen("libtpu.so")` PJRT C11 host, and live `openagentsgemini` TPU quotas & spend guards (**[#1163](https://github.com/OpenAgentsInc/psionic/issues/1163)**).
 - **[Measure, Then Improve](../self-improvement.md)** & **[Decisions in Production](../decisions.md)** — digested evaluation suites, noise floors, three-way promotion gates, exposure ledgers, and probability calibration.
+
+### Active GitHub Tracking Epics (`OpenAgentsInc/psionic`)
+
+- **[#1186](https://github.com/OpenAgentsInc/psionic/issues/1186) — `[Qwen4 Post-Train] Master Roadmap`:** End-to-end `OpenAgents-Qwen4-35B-A3B` coding agent post-training:
+  - **[#1181 (`P0A`)](https://github.com/OpenAgentsInc/psionic/issues/1181):** Teacher & baseline quality bake-off (`Qwen4-35B-A3B` vs `Ergo 1.1T` TPU vs MIT `deepseek-ai/DeepSeek-V4.1-Flash-1017` native TPU) + `Harbor` OpenCode Terminal-Bench 2.0 & `oa-desktop-bench` (`250` tasks).
+  - **[#1182 (`P0B`)](https://github.com/OpenAgentsInc/psionic/issues/1182):** `psionic-qwen4-serve` OpenCode loop upgrades (`< 50 ms` abort-on-disconnect, 4-slot LRU prefix cache, adaptive `reasoning_effort`, `tool_choice`, & `--capture-jsonl` `ATIF` `TrainingTrace`).
+  - **[#1183 (`P1`)](https://github.com/OpenAgentsInc/psionic/issues/1183):** Execution-verified 4-stream coding trajectory factory (`Repo2Task`, `DeepSeek-V4.1-Flash-1017` / `Ergo` / `Qwen4 @ xhigh` privileged self-distill rollouts, fault-recovery injection, & Coax `#authority` filters).
+  - **[#1184 (`P2`)](https://github.com/OpenAgentsInc/psionic/issues/1184):** Zero-Python Coax → StableHLO Cloud TPU BF16 Qwen4 trainer (Safetensors ↔ GGUF v3 bridge, 7-subsystem `#authority` VJPs, `FSDP × EP` `MoE-LoRA`, & disaggregated async `GSPO + Keep Routing`).
+  - **[#1185 (`P3`)](https://github.com/OpenAgentsInc/psionic/issues/1185):** 3-specialist `MOPD` consolidation, Stage 6 `blk.40.nextn` MTP realignment, `imatrix` GGUF / `MoE-LoRA` export, & `Quarantine` Desktop release gate.
+- **[#1192](https://github.com/OpenAgentsInc/psionic/issues/1192) — `[DeepSeek-V4.1] Master Roadmap`:** Full native `deepseek-ai/DeepSeek-V4.1-Flash-1017` (`08c8657f`, MIT) support across Cloud TPU (**[#1187 `DS1`](https://github.com/OpenAgentsInc/psionic/issues/1187)**–**[#1190 `DS4`](https://github.com/OpenAgentsInc/psionic/issues/1190)**, including `--dump-top-logprobs 128` teacher serving & Pylon spend-guard) and Apple Silicon Metal 4 / NVIDIA CUDA (**[#1191 `DS5`](https://github.com/OpenAgentsInc/psionic/issues/1191)**).
 
 ---
 
