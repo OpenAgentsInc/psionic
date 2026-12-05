@@ -50,6 +50,14 @@ typedef struct {
 } PcNodeParams;
 typedef struct {void *graph,*exec;void **nodes;size_t count,capacity;} PcProgramData;
 typedef struct {int64_t i;uint32_t u;float f;double d;struct {PcBuffer data;int64_t count;} v;} PcSlot;
+typedef struct { PcKernel func; char name[64]; } PcKNameEntry;
+typedef struct {
+    const char *name;
+    int64_t items;
+    int block;
+    PcEvent ev_start;
+    PcEvent ev_stop;
+} PcProfRec;
 
 static struct {
     void *cuda, *nvrtc;
@@ -57,6 +65,16 @@ static struct {
     CUdevice device;
     int major, minor, driver_version, ready;
     char log[16384];
+    int prof_mode;
+    int prof_target_step;
+    int prof_seq;
+    int prof_count;
+    int prof_cap;
+    int prof_unprofiled_launches;
+    int in_capture;
+    PcProfRec *prof_recs;
+    PcKNameEntry knames[512];
+    int n_knames;
     CUresult (*cuInit)(unsigned);
     CUresult (*cuDriverGetVersion)(int *);
     CUresult (*cuDeviceGetCount)(int *);
@@ -70,6 +88,10 @@ static struct {
     CUresult (*cuModuleLoadDataEx)(PcModule *, const void *, unsigned, void *, void **);
     CUresult (*cuModuleUnload)(PcModule);
     CUresult (*cuModuleGetFunction)(PcKernel *, PcModule, const char *);
+    CUresult (*cuLinkCreate)(unsigned, void *, void **, void **);
+    CUresult (*cuLinkAddData)(void *, int, void *, size_t, const char *, unsigned, void *, void **);
+    CUresult (*cuLinkComplete)(void *, void **, size_t *);
+    CUresult (*cuLinkDestroy)(void *);
     CUresult (*cuMemAlloc)(PcBuffer *, size_t);
     CUresult (*cuMemFree)(PcBuffer);
     CUresult (*cuMemAllocHost)(void **, size_t);
@@ -183,6 +205,12 @@ static int load_cuda(void) {
     LOAD(g.cuda, cuEventElapsedTime, "cuEventElapsedTime_v2");
     LOAD(g.cuda, cuLaunchKernel, "cuLaunchKernel");
     LOAD(g.cuda, cuGetErrorString, "cuGetErrorString");
+    *(void **)&g.cuLinkCreate   = pc_lib_symbol(g.cuda, "cuLinkCreate_v2");
+    if (!g.cuLinkCreate) *(void **)&g.cuLinkCreate = pc_lib_symbol(g.cuda, "cuLinkCreate");
+    *(void **)&g.cuLinkAddData  = pc_lib_symbol(g.cuda, "cuLinkAddData_v2");
+    if (!g.cuLinkAddData) *(void **)&g.cuLinkAddData = pc_lib_symbol(g.cuda, "cuLinkAddData");
+    *(void **)&g.cuLinkComplete = pc_lib_symbol(g.cuda, "cuLinkComplete");
+    *(void **)&g.cuLinkDestroy  = pc_lib_symbol(g.cuda, "cuLinkDestroy");
     return 1;
 }
 
@@ -245,6 +273,11 @@ PcStatus pc_open(PcDeviceInfo *info) {
         if (check(g.cuDeviceGetAttribute(&g.minor, 76, g.device), "cuDeviceGetAttribute")) return PC_DRIVER;
         g.driver_version = 0;
         g.cuDriverGetVersion(&g.driver_version);
+        const char *penv = getenv("PC_PASS_PROF");
+        g.prof_mode = (penv && penv[0] && strcmp(penv, "0") != 0) ? atoi(penv) : 0;
+        const char *senv = getenv("PC_PASS_PROF_STEP");
+        g.prof_target_step = (senv && senv[0]) ? atoi(senv) : 10;
+        g.prof_seq = 1;
         g.ready = 1;
     } else if (check(g.cuCtxSetCurrent(g.context), "cuCtxSetCurrent")) return PC_DRIVER;
     if (info) {
@@ -291,29 +324,37 @@ static int pc_mkdir_one(const char *dir) {
 #endif
 }
 
-static int pc_cache_path(const char *source, size_t length, char *out, size_t cap) {
+static int pc_cache_dir(char *dir, size_t cap) {
     const char *off = getenv("PSIONIC_NO_PTX_CACHE");
     if (off && *off && strcmp(off, "0") != 0) return 0;
     const char *override = getenv("PSIONIC_PTX_CACHE");
-    char dir[3800];
     if (override && *override) {
-        snprintf(dir, sizeof dir, "%s", override);
+        int n = snprintf(dir, cap, "%s", override);
+        if (n <= 0 || (size_t)n >= cap) return 0;
         pc_mkdir_one(dir);
-    } else {
-#ifdef _WIN32
-        const char *home = getenv("USERPROFILE");
-        const char sep = '\\';
-        if (!home || !*home) home = getenv("LOCALAPPDATA");
-        if (!home || !*home) return 0;
-#else
-        const char *home = getenv("HOME");
-        const char sep = '/';
-        if (!home || !*home) return 0;
-#endif
-        snprintf(dir, sizeof dir, "%s%c.openagents", home, sep); pc_mkdir_one(dir);
-        snprintf(dir, sizeof dir, "%s%c.openagents%ccache", home, sep, sep); pc_mkdir_one(dir);
-        snprintf(dir, sizeof dir, "%s%c.openagents%ccache%cpsionic", home, sep, sep, sep); pc_mkdir_one(dir);
+        return 1;
     }
+#ifdef _WIN32
+    const char *home = getenv("USERPROFILE");
+    const char sep = '\\';
+    if (!home || !*home) home = getenv("LOCALAPPDATA");
+    if (!home || !*home) return 0;
+#else
+    const char *home = getenv("HOME");
+    const char sep = '/';
+    if (!home || !*home) return 0;
+#endif
+    snprintf(dir, cap, "%s%c.openagents", home, sep); pc_mkdir_one(dir);
+    snprintf(dir, cap, "%s%c.openagents%ccache", home, sep, sep); pc_mkdir_one(dir);
+    int n = snprintf(dir, cap, "%s%c.openagents%ccache%cpsionic", home, sep, sep, sep);
+    if (n <= 0 || (size_t)n >= cap) return 0;
+    pc_mkdir_one(dir);
+    return 1;
+}
+
+static int pc_cache_path(const char *source, size_t length, char *out, size_t cap) {
+    char dir[3800];
+    if (!pc_cache_dir(dir, sizeof dir)) return 0;
     uint64_t h1 = 0, h2 = 0;
     pc_hash128(source, length, &h1, &h2);
 #ifdef _WIN32
@@ -321,7 +362,7 @@ static int pc_cache_path(const char *source, size_t length, char *out, size_t ca
 #else
     const char sep = '/';
 #endif
-    int n = snprintf(out, cap, "%s%cptx-v1-%016llx%016llx-%zu-sm%d%d-d%d.ptx",
+    int n = snprintf(out, cap, "%s%cptx-v2-%016llx%016llx-%zu-sm%d%d-d%d.ptx",
                      dir, sep, (unsigned long long)h1, (unsigned long long)h2,
                      length, g.major, g.minor, g.driver_version);
     return n > 0 && (size_t)n < cap;
@@ -464,6 +505,77 @@ static int pc_is_raw_ptx(const uint8_t *bytes, size_t len) {
             (bytes[i + 8] == ' ' || bytes[i + 8] == '\t'));
 }
 
+static int pc_cubin_cache_path(const uint8_t *ptx_bytes, size_t ptx_len, char *out, size_t cap) {
+    char dir[3800];
+    if (!pc_cache_dir(dir, sizeof dir)) return 0;
+    uint8_t digest[32];
+    pc_sha256(ptx_bytes, ptx_len, digest);
+    char hex[33];
+    for (int i = 0; i < 16; i++) snprintf(hex + i * 2, 3, "%02x", (unsigned)digest[i]);
+#ifdef _WIN32
+    const char sep = '\\';
+#else
+    const char sep = '/';
+#endif
+    int n = snprintf(out, cap, "%s%ccuda-mod-%s-sm%d%d.cubin", dir, sep, hex, g.major, g.minor);
+    return n > 0 && (size_t)n < cap;
+}
+
+/* Loads PTX via persistent disk CUBIN cache (`cuda-mod-<hash>-sm<XX>.cubin`) using
+   driver `cuLinkCreate` -> `cuLinkAddData(PTX)` -> `cuLinkComplete` so JIT fallback
+   only ever runs once per PTX hash + GPU architecture. */
+static PcStatus pc_load_ptx_with_cubin_cache(const uint8_t *ptx_bytes, size_t ptx_len, int nul_terminated, PcModule *module) {
+    char cubin_file[4096];
+    int has_cubin_cache = pc_cubin_cache_path(ptx_bytes, ptx_len, cubin_file, sizeof cubin_file);
+    if (has_cubin_cache) {
+        size_t clen = 0;
+        char *cached = pc_cache_read(cubin_file, &clen);
+        if (cached) {
+            if (clen >= 4 && memcmp(cached, "\x7f" "ELF", 4) == 0 &&
+                g.cuModuleLoadDataEx(module, cached, 0, NULL, NULL) == 0) {
+                free(cached);
+                return PC_OK;
+            }
+            free(cached);
+            remove(cubin_file);
+        }
+    }
+
+    char *copy = NULL;
+    const uint8_t *ptx_nul = ptx_bytes;
+    if (!nul_terminated) {
+        copy = (char *)malloc(ptx_len + 1);
+        if (!copy) return PC_MEMORY;
+        memcpy(copy, ptx_bytes, ptx_len);
+        copy[ptx_len] = '\0';
+        ptx_nul = (const uint8_t *)copy;
+    }
+
+    if (has_cubin_cache && g.cuLinkCreate && g.cuLinkAddData && g.cuLinkComplete && g.cuLinkDestroy) {
+        void *lstate = NULL;
+        if (g.cuLinkCreate(0, NULL, NULL, &lstate) == 0 && lstate) {
+            /* CU_JIT_INPUT_PTX == 1 */
+            if (g.cuLinkAddData(lstate, 1, (void *)ptx_nul, ptx_len + 1, "module.ptx", 0, NULL, NULL) == 0) {
+                void *cubin_out = NULL;
+                size_t cubin_sz = 0;
+                if (g.cuLinkComplete(lstate, &cubin_out, &cubin_sz) == 0 && cubin_out && cubin_sz > 0) {
+                    if (g.cuModuleLoadDataEx(module, cubin_out, 0, NULL, NULL) == 0) {
+                        pc_cache_write(cubin_file, (const char *)cubin_out, cubin_sz);
+                        g.cuLinkDestroy(lstate);
+                        free(copy);
+                        return PC_OK;
+                    }
+                }
+            }
+            g.cuLinkDestroy(lstate);
+        }
+    }
+
+    PcStatus s = check(g.cuModuleLoadDataEx(module, (const void *)ptx_nul, 0, NULL, NULL), "cuModuleLoadDataEx (.ptx)");
+    free(copy);
+    return s;
+}
+
 static PcStatus pc_load_ptxb(const uint8_t *bytes, size_t length, PcModule *module, double began, double *seconds) {
     if (length < PC_PTXB_HEADER_LEN) {
         note("invalid .ptxb bundle: truncated header (%zu bytes)", length);
@@ -492,10 +604,13 @@ static PcStatus pc_load_ptxb(const uint8_t *bytes, size_t length, PcModule *modu
 
     int sm_signed = g.major * 10 + g.minor;
     uint32_t device_sm = sm_signed > 0 ? (uint32_t)sm_signed : 0u;
-    int found = 0;
-    uint32_t best_sm = 0;
-    uint64_t best_off = 0, best_len = 0;
-    const uint8_t *best_sha = NULL;
+    int found_cubin = 0;
+    uint64_t cubin_off = 0, cubin_len = 0;
+    const uint8_t *cubin_sha = NULL;
+    int found_ptx = 0;
+    uint32_t best_ptx_sm = 0;
+    uint64_t ptx_off = 0, ptx_len = 0;
+    const uint8_t *ptx_sha = NULL;
     char avail[512] = "";
     size_t avail_pos = 0;
 
@@ -510,7 +625,7 @@ static PcStatus pc_load_ptxb(const uint8_t *bytes, size_t length, PcModule *modu
             note("invalid .ptxb entry %u: sm_arch=0", (unsigned)i);
             return PC_ARGUMENT;
         }
-        if (flags != 0) {
+        if (flags != PC_PTXB_FLAG_PTX && flags != PC_PTXB_FLAG_CUBIN) {
             note("invalid .ptxb entry %u (sm_%u): unsupported flags 0x%x", (unsigned)i, (unsigned)sm_arch, (unsigned)flags);
             return PC_ARGUMENT;
         }
@@ -519,64 +634,107 @@ static PcStatus pc_load_ptxb(const uint8_t *bytes, size_t length, PcModule *modu
                  (unsigned)i, (unsigned)sm_arch, (unsigned long long)offset, length);
             return PC_ARGUMENT;
         }
-        if (byte_len == 0 || byte_len >= (uint64_t)length - offset) {
-            note("invalid .ptxb entry %u (sm_%u): length %llu out of bounds at offset %llu (%zu)",
-                 (unsigned)i, (unsigned)sm_arch, (unsigned long long)byte_len, (unsigned long long)offset, length);
-            return PC_ARGUMENT;
-        }
-        if (bytes[offset + byte_len] != 0) {
-            note("invalid .ptxb entry %u (sm_%u): PTX payload is not NUL-terminated", (unsigned)i, (unsigned)sm_arch);
-            return PC_ARGUMENT;
+        if (flags == PC_PTXB_FLAG_PTX) {
+            if (byte_len == 0 || byte_len >= (uint64_t)length - offset) {
+                note("invalid .ptxb entry %u (sm_%u): length %llu out of bounds at offset %llu (%zu)",
+                     (unsigned)i, (unsigned)sm_arch, (unsigned long long)byte_len, (unsigned long long)offset, length);
+                return PC_ARGUMENT;
+            }
+            if (bytes[offset + byte_len] != 0) {
+                note("invalid .ptxb entry %u (sm_%u): PTX payload is not NUL-terminated", (unsigned)i, (unsigned)sm_arch);
+                return PC_ARGUMENT;
+            }
+        } else {
+            if (byte_len < 4 || byte_len > (uint64_t)length - offset ||
+                memcmp(bytes + offset, "\x7f" "ELF", 4) != 0) {
+                note("invalid .ptxb entry %u (sm_%u): malformed CUBIN ELF payload", (unsigned)i, (unsigned)sm_arch);
+                return PC_ARGUMENT;
+            }
         }
         if (avail_pos < sizeof avail - 1) {
-            int n = snprintf(avail + avail_pos, sizeof avail - avail_pos, "%ssm_%u",
-                             avail_pos ? ", " : "", (unsigned)sm_arch);
+            int n = snprintf(avail + avail_pos, sizeof avail - avail_pos, "%s%s_%u",
+                             avail_pos ? ", " : "",
+                             flags == PC_PTXB_FLAG_CUBIN ? "cubin:sm" : "ptx:sm",
+                             (unsigned)sm_arch);
             if (n > 0) avail_pos += (size_t)n < sizeof avail - avail_pos ? (size_t)n : sizeof avail - avail_pos - 1;
         }
-        if (sm_arch <= device_sm && (!found || sm_arch > best_sm)) {
-            found = 1;
-            best_sm = sm_arch;
-            best_off = offset;
-            best_len = byte_len;
-            best_sha = sha;
+        if (flags == PC_PTXB_FLAG_CUBIN) {
+            if (sm_arch == device_sm && !found_cubin) {
+                found_cubin = 1;
+                cubin_off = offset;
+                cubin_len = byte_len;
+                cubin_sha = sha;
+            }
+        } else {
+            if (sm_arch <= device_sm && (!found_ptx || sm_arch > best_ptx_sm)) {
+                found_ptx = 1;
+                best_ptx_sm = sm_arch;
+                ptx_off = offset;
+                ptx_len = byte_len;
+                ptx_sha = sha;
+            }
         }
     }
 
-    if (!found) {
-        note("no compatible PTX in .ptxb bundle for device sm_%u (available: %s)",
+    /* Fast path: exact native sm_XX CUBIN slice (< 50 ms load, zero driver PTX JIT). */
+    if (found_cubin) {
+        int has_sha = 0;
+        for (int i = 0; i < 32; i++) if (cubin_sha[i] != 0) { has_sha = 1; break; }
+        if (has_sha) {
+            uint8_t digest[32];
+            pc_sha256(bytes + cubin_off, (size_t)cubin_len, digest);
+            if (memcmp(digest, cubin_sha, 32) != 0) {
+                note(".ptxb bundle SHA-256 mismatch for cubin sm_%u entry", (unsigned)device_sm);
+                return PC_COMPILE;
+            }
+        }
+        const void *img = (const void *)(bytes + cubin_off);
+        void *aligned_copy = NULL;
+        if (((uintptr_t)img & 7u) != 0) {
+            aligned_copy = malloc((size_t)cubin_len);
+            if (!aligned_copy) return PC_MEMORY;
+            memcpy(aligned_copy, img, (size_t)cubin_len);
+            img = aligned_copy;
+        }
+        CUresult cr = g.cuModuleLoadDataEx(module, img, 0, NULL, NULL);
+        free(aligned_copy);
+        if (cr == 0) {
+            if (seconds) *seconds = pc_now() - began;
+            return PC_OK;
+        }
+        if (!found_ptx) {
+            PcStatus st = check(cr, "cuModuleLoadDataEx (.ptxb cubin)");
+            if (seconds) *seconds = pc_now() - began;
+            return st;
+        }
+    }
+
+    if (!found_ptx) {
+        note("no compatible CUBIN or PTX in .ptxb bundle for device sm_%u (available: %s)",
              (unsigned)device_sm, avail[0] ? avail : "none");
         return PC_COMPILE;
     }
 
     int has_sha = 0;
-    for (int i = 0; i < 32; i++) if (best_sha[i] != 0) { has_sha = 1; break; }
+    for (int i = 0; i < 32; i++) if (ptx_sha[i] != 0) { has_sha = 1; break; }
     if (has_sha) {
         uint8_t digest[32];
-        pc_sha256(bytes + best_off, (size_t)best_len, digest);
-        if (memcmp(digest, best_sha, 32) != 0) {
-            note(".ptxb bundle SHA-256 mismatch for sm_%u entry", (unsigned)best_sm);
+        pc_sha256(bytes + ptx_off, (size_t)ptx_len, digest);
+        if (memcmp(digest, ptx_sha, 32) != 0) {
+            note(".ptxb bundle SHA-256 mismatch for sm_%u entry", (unsigned)best_ptx_sm);
             return PC_COMPILE;
         }
     }
 
-    PcStatus s = check(g.cuModuleLoadDataEx(module, (const void *)(bytes + best_off), 0, NULL, NULL),
-                       "cuModuleLoadDataEx (.ptxb)");
+    PcStatus s = pc_load_ptx_with_cubin_cache(bytes + ptx_off, (size_t)ptx_len, 1, module);
     if (seconds) *seconds = pc_now() - began;
     return s;
 }
 
 static PcStatus pc_load_raw_ptx(const uint8_t *bytes, size_t length, PcModule *module, double began, double *seconds) {
-    PcStatus s;
-    if (bytes[length - 1] == 0) {
-        s = check(g.cuModuleLoadDataEx(module, (const void *)bytes, 0, NULL, NULL), "cuModuleLoadDataEx (.ptx)");
-    } else {
-        char *copy = malloc(length + 1);
-        if (!copy) return PC_MEMORY;
-        memcpy(copy, bytes, length);
-        copy[length] = '\0';
-        s = check(g.cuModuleLoadDataEx(module, copy, 0, NULL, NULL), "cuModuleLoadDataEx (.ptx)");
-        free(copy);
-    }
+    int nul_term = (length > 0 && bytes[length - 1] == 0) ? 1 : 0;
+    size_t plen = nul_term ? (length - 1) : length;
+    PcStatus s = pc_load_ptx_with_cubin_cache(bytes, plen, nul_term, module);
     if (seconds) *seconds = pc_now() - began;
     return s;
 }
@@ -607,7 +765,7 @@ PcStatus pc_compile_bytes(const void *data, size_t length, const char *name, PcM
         size_t clen = 0;
         char *cached = pc_cache_read(cache_file, &clen);
         if (cached) {
-            if (g.cuModuleLoadDataEx(module, cached, 0, NULL, NULL) == 0) {
+            if (pc_load_ptx_with_cubin_cache((const uint8_t *)cached, clen, 1, module) == PC_OK) {
                 free(cached);
                 if (seconds) *seconds = pc_now() - began;
                 return PC_OK;
@@ -627,8 +785,8 @@ PcStatus pc_compile_bytes(const void *data, size_t length, const char *name, PcM
     if (r) { note("nvrtcCreateProgram failed: %d", r); return PC_COMPILE; }
     char arch[64];
     snprintf(arch, sizeof arch, "--gpu-architecture=compute_%d%d", g.major, g.minor);
-    /* One rounding per operation, IEEE division and square root, no flushing. */
-    const char *options[] = {arch, "--fmad=false", "--prec-div=true", "--prec-sqrt=true", "--ftz=false", "--std=c++17"};
+    /* Enable FMA contraction (--fmad=true) while preserving IEEE div/sqrt and subnormals. */
+    const char *options[] = {arch, "--fmad=true", "--prec-div=true", "--prec-sqrt=true", "--ftz=false", "--std=c++17"};
     r = g.nvrtcCompileProgram(program, (int)(sizeof options / sizeof *options), options);
     size_t log_size = 0;
     g.nvrtcGetProgramLogSize(program, &log_size);
@@ -643,9 +801,11 @@ PcStatus pc_compile_bytes(const void *data, size_t length, const char *name, PcM
     char *ptx = malloc(ptx_size + 1);
     if (!ptx) { g.nvrtcDestroyProgram(&program); return PC_MEMORY; }
     g.nvrtcGetPTX(program, ptx);
+    ptx[ptx_size] = '\0';
     g.nvrtcDestroyProgram(&program);
-    PcStatus s = check(g.cuModuleLoadDataEx(module, ptx, 0, NULL, NULL), "cuModuleLoadDataEx");
-    if (s == PC_OK && has_cache && ptx_size > 0) pc_cache_write(cache_file, ptx, ptx_size);
+    size_t raw_ptx_len = (ptx_size > 0 && ptx[ptx_size - 1] == '\0') ? (ptx_size - 1) : ptx_size;
+    PcStatus s = pc_load_ptx_with_cubin_cache((const uint8_t *)ptx, raw_ptx_len, 1, module);
+    if (s == PC_OK && has_cache && raw_ptx_len > 0) pc_cache_write(cache_file, ptx, raw_ptx_len);
     free(ptx);
     if (seconds) *seconds = pc_now() - began;
     return s;
@@ -655,9 +815,28 @@ PcStatus pc_compile(const char *source, size_t length, const char *name, PcModul
     return pc_compile_bytes(source, length, name, module, seconds);
 }
 
+static const char *pc_lookup_kname(PcKernel kernel) {
+    for (int i = 0; i < g.n_knames; i++) {
+        if (g.knames[i].func == kernel) return g.knames[i].name;
+    }
+    return "(kernel)";
+}
+
 PcStatus pc_kernel(PcModule module, const char *name, PcKernel *kernel) {
     if (!g.ready) return PC_ABSENT;
-    return check(g.cuModuleGetFunction(kernel, module, name), name);
+    PcStatus st = check(g.cuModuleGetFunction(kernel, module, name), name);
+    if (st == PC_OK && kernel && *kernel && name) {
+        int slot = -1;
+        for (int i = 0; i < g.n_knames; i++) {
+            if (g.knames[i].func == *kernel) { slot = i; break; }
+        }
+        if (slot < 0 && g.n_knames < 512) slot = g.n_knames++;
+        if (slot >= 0) {
+            g.knames[slot].func = *kernel;
+            snprintf(g.knames[slot].name, sizeof g.knames[slot].name, "%s", name);
+        }
+    }
+    return st;
 }
 PcStatus pc_unload(PcModule module) { return g.ready ? check(g.cuModuleUnload(module), "cuModuleUnload") : PC_ABSENT; }
 
@@ -692,12 +871,105 @@ PcStatus pc_event_seconds(PcEvent start, PcEvent end, double *seconds) {
     if (seconds) *seconds = ms / 1000.0;
     return s;
 }
+int pc_prof_active(void) {
+    if (!g.ready || g.prof_mode <= 0 || g.in_capture) return 0;
+    return (g.prof_target_step <= 0 || g.prof_seq == g.prof_target_step) ? 1 : 0;
+}
+
+static void pc_prof_flush(void) {
+    if (g.prof_mode <= 0) return;
+    if (g.prof_count > 0) {
+        typedef struct {
+            const char *name;
+            int calls;
+            double ms;
+            int64_t items_sum;
+            int block;
+        } PcProfAgg;
+        PcProfAgg aggs[256];
+        int n_agg = 0;
+        double sum_ms = 0.0;
+        float span_f = 0.0f;
+        if (g.cuEventElapsedTime(&span_f, g.prof_recs[0].ev_start, g.prof_recs[g.prof_count - 1].ev_stop) != 0) {
+            span_f = 0.0f;
+        }
+        double span_ms = (double)span_f;
+
+        for (int i = 0; i < g.prof_count; i++) {
+            float dt_ms = 0.0f;
+            if (g.cuEventElapsedTime(&dt_ms, g.prof_recs[i].ev_start, g.prof_recs[i].ev_stop) != 0 || dt_ms < 0.0f) {
+                continue;
+            }
+            sum_ms += (double)dt_ms;
+            const char *nm = g.prof_recs[i].name ? g.prof_recs[i].name : "(kernel)";
+            int k = 0;
+            for (; k < n_agg; k++) {
+                if (strcmp(aggs[k].name, nm) == 0) break;
+            }
+            if (k == n_agg && n_agg < 256) {
+                aggs[n_agg].name = nm;
+                aggs[n_agg].calls = 0;
+                aggs[n_agg].ms = 0.0;
+                aggs[n_agg].items_sum = 0;
+                aggs[n_agg].block = g.prof_recs[i].block;
+                n_agg++;
+            }
+            if (k < 256) {
+                aggs[k].calls++;
+                aggs[k].ms += (double)dt_ms;
+                aggs[k].items_sum += g.prof_recs[i].items;
+            }
+        }
+        for (int i = 0; i < n_agg; i++) {
+            for (int j = i + 1; j < n_agg; j++) {
+                if (aggs[j].ms > aggs[i].ms) {
+                    PcProfAgg tmp = aggs[i];
+                    aggs[i] = aggs[j];
+                    aggs[j] = tmp;
+                }
+            }
+        }
+        double gap_ms = (span_ms > sum_ms) ? (span_ms - sum_ms) : 0.0;
+        fprintf(stderr, "\n[PC_PASS_PROF step=%d launches=%d total_span=%.3f ms sum_kernels=%.3f ms gaps=%.3f ms]\n",
+                g.prof_seq, g.prof_count, span_ms, sum_ms, gap_ms);
+        fprintf(stderr, "  %-28s %6s %10s %10s %8s %10s %6s\n",
+                "kernel_name", "calls", "total_ms", "avg_us", "%_step", "avg_items", "block");
+        for (int i = 0; i < n_agg; i++) {
+            fprintf(stderr, "  %-28s %6d %10.3f %10.2f %7.1f%% %10.1f %6d\n",
+                    aggs[i].name, aggs[i].calls, aggs[i].ms,
+                    (aggs[i].ms * 1000.0) / aggs[i].calls,
+                    100.0 * aggs[i].ms / (sum_ms > 0.0 ? sum_ms : 1.0),
+                    (double)aggs[i].items_sum / aggs[i].calls,
+                    aggs[i].block);
+        }
+        fflush(stderr);
+        g.prof_count = 0;
+        g.prof_unprofiled_launches = 0;
+        g.prof_seq++;
+    } else if (g.prof_unprofiled_launches > 0) {
+        g.prof_unprofiled_launches = 0;
+        g.prof_seq++;
+    }
+}
+
 /* Chapter 99 counts every host wait on the device: these two calls are the
    only ones in this file that block the host until device work completes. */
 static uint64_t host_waits;
 uint64_t pc_waits(void) { return host_waits; }
-PcStatus pc_sync_stream(PcStream stream) { host_waits++; return g.ready ? check(g.cuStreamSynchronize(stream), "cuStreamSynchronize") : PC_ABSENT; }
-PcStatus pc_sync(void) { host_waits++; return g.ready ? check(g.cuCtxSynchronize(), "cuCtxSynchronize") : PC_ABSENT; }
+PcStatus pc_sync_stream(PcStream stream) {
+    host_waits++;
+    if (!g.ready) return PC_ABSENT;
+    PcStatus st = check(g.cuStreamSynchronize(stream), "cuStreamSynchronize");
+    if (st == PC_OK && g.prof_mode > 0) pc_prof_flush();
+    return st;
+}
+PcStatus pc_sync(void) {
+    host_waits++;
+    if (!g.ready) return PC_ABSENT;
+    PcStatus st = check(g.cuCtxSynchronize(), "cuCtxSynchronize");
+    if (st == PC_OK && g.prof_mode > 0) pc_prof_flush();
+    return st;
+}
 
 static PcStatus pack(int64_t items,const PcArg *args,int count,PcSlot *slot,void **pointers){
     slot[0].i = items;
@@ -724,6 +996,38 @@ static PcStatus launch(PcKernel kernel, int64_t items, int64_t threads, int bloc
     if (blocks > 2147483647) return PC_ARGUMENT;
     PcSlot slot[31];void *pointers[31];
     PcStatus packed=pack(items,args,count,slot,pointers);if(packed)return packed;
+    if (g.prof_mode > 0 && !g.in_capture) {
+        if (pc_prof_active()) {
+            if (g.prof_count >= g.prof_cap) {
+                int new_cap = g.prof_cap ? (g.prof_cap * 2) : 2048;
+                if (new_cap <= 16384) {
+                    PcProfRec *nr = (PcProfRec *)realloc(g.prof_recs, (size_t)new_cap * sizeof(PcProfRec));
+                    if (nr) {
+                        memset(nr + g.prof_cap, 0, (size_t)(new_cap - g.prof_cap) * sizeof(PcProfRec));
+                        g.prof_recs = nr;
+                        g.prof_cap = new_cap;
+                    }
+                }
+            }
+            if (g.prof_count < g.prof_cap) {
+                PcProfRec *rec = &g.prof_recs[g.prof_count];
+                if (!rec->ev_start) g.cuEventCreate(&rec->ev_start, 0);
+                if (!rec->ev_stop)  g.cuEventCreate(&rec->ev_stop, 0);
+                if (rec->ev_start && rec->ev_stop) {
+                    rec->name  = pc_lookup_kname(kernel);
+                    rec->items = items;
+                    rec->block = block;
+                    g.cuEventRecord(rec->ev_start, stream);
+                    PcStatus ls = check(g.cuLaunchKernel(kernel, (unsigned)blocks, 1, 1, (unsigned)block, 1, 1, 0, stream, pointers, NULL), "cuLaunchKernel");
+                    g.cuEventRecord(rec->ev_stop, stream);
+                    if (ls == PC_OK) g.prof_count++;
+                    return ls;
+                }
+            }
+        } else {
+            g.prof_unprofiled_launches++;
+        }
+    }
     return check(g.cuLaunchKernel(kernel, (unsigned)blocks, 1, 1, (unsigned)block, 1, 1, 0, stream, pointers, NULL), "cuLaunchKernel");
 }
 PcStatus pc_launch(PcKernel kernel, int64_t items, int block, const PcArg *args, int count, PcStream stream) {
@@ -805,12 +1109,16 @@ PcStatus pc_destroy_event(PcEvent event) { return g.ready ? check(g.cuEventDestr
 PcStatus pc_capture_begin(PcStream stream) {
     if (!g.ready) return PC_ABSENT;
     pc_ensure_ctx();
+    g.in_capture = 1;
     /* 2: CU_STREAM_CAPTURE_MODE_RELAXED */
-    return check(g.cuStreamBeginCapture(stream, 2), "cuStreamBeginCapture");
+    PcStatus s = check(g.cuStreamBeginCapture(stream, 2), "cuStreamBeginCapture");
+    if (s) g.in_capture = 0;
+    return s;
 }
 PcStatus pc_capture_end(PcStream stream, PcGraph *graph) {
     if (!g.ready) return PC_ABSENT;
     pc_ensure_ctx();
+    g.in_capture = 0;
     void *recorded = NULL;
     PcStatus s = check(g.cuStreamEndCapture(stream, &recorded), "cuStreamEndCapture");
     if (s) return s;
@@ -821,6 +1129,7 @@ PcStatus pc_capture_end(PcStream stream, PcGraph *graph) {
 PcStatus pc_replay(PcGraph graph, PcStream stream) {
     if (!g.ready) return PC_ABSENT;
     pc_ensure_ctx();
+    if (g.prof_mode > 0) g.prof_unprofiled_launches++;
     return check(g.cuGraphLaunch(graph, stream), "cuGraphLaunch");
 }
 PcStatus pc_graph_free(PcGraph graph) {

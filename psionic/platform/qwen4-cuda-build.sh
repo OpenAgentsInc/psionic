@@ -3,7 +3,7 @@
 # Builds the native Psionic CUDA runtime for Qwen4-35B-A3B (qwen4exp GGUF) on Linux
 # (x64/arm64), or cross-compiles it for Windows:
 #   - qwen4-kernels-cuda.cu   (emitted from psionic/lib/qwen4/kernels-cuda.coax via coax cuda)
-#   - qwen4-kernels-cuda.ptxb (optional: when PTX_BUNDLE=1 or PTX_BUNDLE=only, multi-arch PTX bundle via nvcc --ptx)
+#   - qwen4-kernels-cuda.ptxb (precompiled native CUBIN slices for sm_75/80/86/89/90/120 + PTX fallback)
 #   - psionic-qwen4-serve     (local HTTP /v1/chat/completions, /v1/messages & /v1/responses server on CUDA)
 #   - psionic-qwen4-cli       (standalone CLI runner on CUDA)
 # Usage: psionic/platform/qwen4-cuda-build.sh [OUT_DIR]
@@ -50,44 +50,78 @@ if [[ ! -d "$coax_lib" && -d "$repo/../../coax/lib" ]]; then coax_lib="$(cd "$re
 if [[ ! -d "$coax_lib" ]]; then coax_lib="$(cd "$(dirname "$coax")/.." && pwd -P)/lib"; fi
 coax_pkg=(--pkg "coax=$coax_lib")
 target="${TARGET:-linux}"
-ptx_bundle="${PTX_BUNDLE:-0}"
+ptx_bundle="${PTX_BUNDLE:-auto}"
 out="${1:-$repo/psionic/build}"
 mkdir -p "$out/obj"
 
 "$coax" cuda "$repo/psionic/lib/qwen4/kernels-cuda.coax" "${coax_pkg[@]}" --release > "$out/qwen4-kernels-cuda.cu"
 
+find_nvcc_bin() {
+  local cand="${NVCC:-}"
+  if [ -z "$cand" ]; then
+    if command -v nvcc >/dev/null 2>&1; then
+      cand="$(command -v nvcc)"
+    elif [ -n "${CUDA_TOOLKIT_PATH:-}" ] && [ -x "${CUDA_TOOLKIT_PATH}/bin/nvcc" ]; then
+      cand="${CUDA_TOOLKIT_PATH}/bin/nvcc"
+    elif [ -n "${CUDA_HOME:-}" ] && [ -x "${CUDA_HOME}/bin/nvcc" ]; then
+      cand="${CUDA_HOME}/bin/nvcc"
+    elif [ -x "/usr/local/cuda/bin/nvcc" ]; then
+      cand="/usr/local/cuda/bin/nvcc"
+    elif [ -x "$HOME/cuda-13.2/bin/nvcc" ]; then
+      cand="$HOME/cuda-13.2/bin/nvcc"
+    fi
+  fi
+  if [ -n "$cand" ] && [ -x "$cand" ]; then
+    printf '%s\n' "$cand"
+    return 0
+  fi
+  return 1
+}
+
 build_ptx_bundle() {
   local cu_in="$1"
   local bundle_out="$2"
-  local nvcc_bin="${NVCC:-}"
-  if [ -z "$nvcc_bin" ]; then
-    if command -v nvcc >/dev/null 2>&1; then
-      nvcc_bin="$(command -v nvcc)"
-    elif [ -n "${CUDA_TOOLKIT_PATH:-}" ] && [ -x "${CUDA_TOOLKIT_PATH}/bin/nvcc" ]; then
-      nvcc_bin="${CUDA_TOOLKIT_PATH}/bin/nvcc"
-    elif [ -n "${CUDA_HOME:-}" ] && [ -x "${CUDA_HOME}/bin/nvcc" ]; then
-      nvcc_bin="${CUDA_HOME}/bin/nvcc"
-    elif [ -x "/usr/local/cuda/bin/nvcc" ]; then
-      nvcc_bin="/usr/local/cuda/bin/nvcc"
-    elif [ -x "$HOME/cuda-13.2/bin/nvcc" ]; then
-      nvcc_bin="$HOME/cuda-13.2/bin/nvcc"
-    fi
-  fi
+  local nvcc_bin=""
+  nvcc_bin="$(find_nvcc_bin || true)"
   if [ -z "$nvcc_bin" ] || [ ! -x "$nvcc_bin" ]; then
     echo "qwen4-cuda-build.sh: PTX_BUNDLE=${ptx_bundle} requires nvcc (set NVCC or CUDA_HOME)" >&2
     exit 1
   fi
-  if command -v readlink >/dev/null 2>&1; then
-    local resolved
-    resolved="$(readlink -f "$nvcc_bin" 2>/dev/null || true)"
-    [ -n "$resolved" ] && [ -x "$resolved" ] && nvcc_bin="$resolved"
-  fi
 
-  local nvcc_flags=(--ptx --fmad=false --prec-div=true --prec-sqrt=true --ftz=false --std=c++17)
+  local inc_dir=""
+  local orig_root
+  orig_root="$(cd "$(dirname "$nvcc_bin")/.." && pwd)"
+  if [ -f "$orig_root/include/cuda_runtime.h" ]; then
+    inc_dir="$orig_root/include"
+  elif command -v readlink >/dev/null 2>&1; then
+    local link1
+    link1="$(readlink "$nvcc_bin" 2>/dev/null || true)"
+    if [ -n "$link1" ] && [ -x "$link1" ]; then
+      local link1_root
+      link1_root="$(cd "$(dirname "$link1")/.." && pwd)"
+      if [ -f "$link1_root/include/cuda_runtime.h" ]; then
+        nvcc_bin="$link1"
+        inc_dir="$link1_root/include"
+      fi
+    fi
+    if [ -z "$inc_dir" ]; then
+      local resolved
+      resolved="$(readlink -f "$nvcc_bin" 2>/dev/null || true)"
+      [ -n "$resolved" ] && [ -x "$resolved" ] && nvcc_bin="$resolved"
+    fi
+  fi
   local nvcc_root
   nvcc_root="$(cd "$(dirname "$nvcc_bin")/.." && pwd)"
-  if [ ! -f "$nvcc_root/include/cuda_runtime.h" ] && [ -n "${CUDA_TOOLKIT_PATH:-}" ] && [ -f "${CUDA_TOOLKIT_PATH}/include/cuda_runtime.h" ]; then
-    nvcc_flags+=(-I"${CUDA_TOOLKIT_PATH}/include")
+  if [ -z "$inc_dir" ] && [ -f "$nvcc_root/include/cuda_runtime.h" ]; then
+    inc_dir="$nvcc_root/include"
+  fi
+  if [ -z "$inc_dir" ] && [ -n "${CUDA_TOOLKIT_PATH:-}" ] && [ -f "${CUDA_TOOLKIT_PATH}/include/cuda_runtime.h" ]; then
+    inc_dir="${CUDA_TOOLKIT_PATH}/include"
+  fi
+
+  local nvcc_common=(--fmad=true --prec-div=true --prec-sqrt=true --ftz=false --std=c++17)
+  if [ -n "$inc_dir" ]; then
+    nvcc_common+=(-I"$inc_dir")
   fi
 
   local nvcc_src="$out/obj/qwen4-kernels-nvcc.cu"
@@ -113,60 +147,89 @@ with open(dst_path, "w", encoding="utf-8") as f:
     f.writelines(out)
 PY
 
-  local supported_list=""
-  supported_list="$("$nvcc_bin" --list-gpu-arch 2>/dev/null || true)"
-  local requested="${PTX_ARCHES:-75 80 89 90 100 120}"
-  local arches=()
+  local supported_arch=""
+  local supported_code=""
+  supported_arch="$("$nvcc_bin" --list-gpu-arch 2>/dev/null || true)"
+  supported_code="$("$nvcc_bin" --list-gpu-code 2>/dev/null || true)"
+  local req_cubin="${CUBIN_ARCHES:-75 80 86 89 90 120}"
+  local req_ptx="${PTX_ARCHES:-75}"
+  local cubin_arches=()
+  local ptx_arches=()
   local probe_cu="$out/obj/q4-arch-probe.cu"
   printf '__global__ void oa_probe(void) {}\n' > "$probe_cu"
-  for sm in $requested; do
-    if [ -n "$supported_list" ]; then
-      if printf '%s\n' "$supported_list" | grep -qx "compute_${sm}"; then
-        arches+=("$sm")
+
+  for sm in $req_cubin; do
+    if [ -n "$supported_code" ]; then
+      if printf '%s\n' "$supported_code" | grep -qx "sm_${sm}"; then
+        cubin_arches+=("$sm")
       fi
     else
-      if "$nvcc_bin" --ptx -arch="compute_${sm}" "$probe_cu" -o "$out/obj/q4-arch-probe.ptx" >/dev/null 2>&1; then
-        arches+=("$sm")
+      if "$nvcc_bin" "${nvcc_common[@]}" -cubin -arch="sm_${sm}" "$probe_cu" -o "$out/obj/q4-arch-probe.cubin" >/dev/null 2>&1; then
+        cubin_arches+=("$sm")
       fi
     fi
   done
-  rm -f "$probe_cu" "$out/obj/q4-arch-probe.ptx"
-  if [ "${#arches[@]}" -eq 0 ]; then
-    echo "qwen4-cuda-build.sh: nvcc ($nvcc_bin) supports none of requested PTX_ARCHES ($requested)" >&2
+
+  for sm in $req_ptx; do
+    if [ -n "$supported_arch" ]; then
+      if printf '%s\n' "$supported_arch" | grep -qx "compute_${sm}"; then
+        ptx_arches+=("$sm")
+      fi
+    else
+      if "$nvcc_bin" "${nvcc_common[@]}" --ptx -arch="compute_${sm}" "$probe_cu" -o "$out/obj/q4-arch-probe.ptx" >/dev/null 2>&1; then
+        ptx_arches+=("$sm")
+      fi
+    fi
+  done
+  if [ "${#ptx_arches[@]}" -eq 0 ] && [ "${#cubin_arches[@]}" -gt 0 ]; then
+    ptx_arches=("${cubin_arches[0]}")
+  fi
+  rm -f "$probe_cu" "$out/obj/q4-arch-probe.ptx" "$out/obj/q4-arch-probe.cubin"
+  if [ "${#cubin_arches[@]}" -eq 0 ] && [ "${#ptx_arches[@]}" -eq 0 ]; then
+    echo "qwen4-cuda-build.sh: nvcc ($nvcc_bin) supports none of requested arches ($req_cubin / $req_ptx)" >&2
     exit 1
   fi
 
   local pids=()
-  local ptx_args=()
-  for sm in "${arches[@]}"; do
-    local ptx_file="$out/obj/qwen4-kernels-sm${sm}.ptx"
-    "$nvcc_bin" "${nvcc_flags[@]}" -arch="compute_${sm}" "$nvcc_src" -o "$ptx_file" &
+  local bundle_args=()
+  for sm in "${cubin_arches[@]}"; do
+    local cubin_file="$out/obj/qwen4-kernels-sm${sm}.cubin"
+    "$nvcc_bin" "${nvcc_common[@]}" -cubin -arch="sm_${sm}" "$nvcc_src" -o "$cubin_file" &
     pids+=($!)
-    ptx_args+=("${sm}:${ptx_file}")
+    bundle_args+=("cubin:${sm}:${cubin_file}")
+  done
+  for sm in "${ptx_arches[@]}"; do
+    local ptx_file="$out/obj/qwen4-kernels-sm${sm}.ptx"
+    "$nvcc_bin" "${nvcc_common[@]}" --ptx -arch="compute_${sm}" "$nvcc_src" -o "$ptx_file" &
+    pids+=($!)
+    bundle_args+=("ptx:${sm}:${ptx_file}")
   done
   local failed=0
   for p in "${pids[@]}"; do
     if ! wait "$p"; then failed=1; fi
   done
   if [ "$failed" -ne 0 ]; then
-    echo "qwen4-cuda-build.sh: nvcc --ptx compilation failed" >&2
+    echo "qwen4-cuda-build.sh: nvcc CUBIN/PTX compilation failed" >&2
     exit 1
   fi
 
-  python3 - "$bundle_out" "${ptx_args[@]}" << 'PY'
+  python3 - "$bundle_out" "${bundle_args[@]}" << 'PY'
 import hashlib, os, struct, sys
 
 out_path = sys.argv[1]
 items = []
 for spec in sys.argv[2:]:
-    sm_str, ptx_path = spec.split(":", 1)
+    kind, sm_str, img_path = spec.split(":", 2)
     sm = int(sm_str)
-    with open(ptx_path, "rb") as f:
-        data = f.read().rstrip(b"\x00")
+    flags = 1 if kind == "cubin" else 0
+    with open(img_path, "rb") as f:
+        data = f.read()
+    if flags == 0:
+        data = data.rstrip(b"\x00")
     if not data:
-        raise SystemExit(f"empty PTX image for sm_{sm}: {ptx_path}")
-    items.append((sm, data, hashlib.sha256(data).digest()))
-items.sort(key=lambda x: x[0])
+        raise SystemExit(f"empty {kind} image for sm_{sm}: {img_path}")
+    items.append((flags, sm, data, hashlib.sha256(data).digest()))
+items.sort(key=lambda x: (x[1], -x[0]))
 
 header_size = 16
 entry_size = 56
@@ -176,15 +239,18 @@ offset = (offset + 7) & ~7
 table = bytearray()
 payloads = bytearray()
 cur = offset
-for sm, data, digest in items:
+for flags, sm, data, digest in items:
     pad = ((cur + 7) & ~7) - cur
     if pad:
         payloads.extend(b"\x00" * pad)
         cur += pad
-    table.extend(struct.pack("<IIQQ32s", sm, 0, cur, len(data), digest))
+    table.extend(struct.pack("<IIQQ32s", sm, flags, cur, len(data), digest))
     payloads.extend(data)
-    payloads.append(0)
-    cur += len(data) + 1
+    if flags == 0:
+        payloads.append(0)
+        cur += len(data) + 1
+    else:
+        cur += len(data)
 
 head_pad = offset - (header_size + len(table))
 tmp_path = out_path + f".tmp.{os.getpid()}"
@@ -196,9 +262,12 @@ with open(tmp_path, "wb") as f:
     f.write(payloads)
 os.replace(tmp_path, out_path)
 
-arch_summary = ", ".join(f"sm_{sm}({len(d) // 1024}KB)" for sm, d, _ in items)
+arch_summary = ", ".join(
+    f"{'cubin' if fl == 1 else 'ptx'}:sm_{sm}({len(d) // 1024}KB)"
+    for fl, sm, d, _ in items
+)
 total_bytes = os.path.getsize(out_path)
-print(f"packed {out_path} ({total_bytes} bytes, {len(items)} arches: {arch_summary})")
+print(f"packed {out_path} ({total_bytes} bytes, {len(items)} slices: {arch_summary})")
 PY
 }
 
@@ -294,9 +363,16 @@ if [[ -f "$here/qwen4-cli.c" ]]; then
   built_bins+=("$out/psionic-qwen4-cli$exe")
 fi
 
-if [ "$ptx_bundle" != "0" ]; then
+if [ "$ptx_bundle" = "auto" ]; then
+  if find_nvcc_bin >/dev/null 2>&1; then
+    build_ptx_bundle "$out/qwen4-kernels-cuda.cu" "$out/qwen4-kernels-cuda.ptxb"
+    built_bins+=("$out/qwen4-kernels-cuda.ptxb")
+  fi
+elif [ "$ptx_bundle" != "0" ]; then
   build_ptx_bundle "$out/qwen4-kernels-cuda.cu" "$out/qwen4-kernels-cuda.ptxb"
   built_bins+=("$out/qwen4-kernels-cuda.ptxb")
+else
+  rm -f "$out/qwen4-kernels-cuda.ptxb"
 fi
 built_bins+=("$out/qwen4-kernels-cuda.cu")
 echo "built ${built_bins[*]}"

@@ -16,21 +16,23 @@
      [8..11]  count      = uint32_t (number of architecture entries, 1..1024)
      [12..15] reserved   = uint32_t (0)
    Entry headers (count * 56 bytes, immediately following header):
-     [0..3]   sm_arch    = uint32_t (virtual compute arch, e.g. 75, 80, 89, 90, 100, 120)
-     [4..7]   flags      = uint32_t (0)
-     [8..15]  offset     = uint64_t (byte offset from bundle start to PTX payload)
-     [16..23] byte_len   = uint64_t (PTX payload byte length, excluding trailing NUL)
+     [0..3]   sm_arch    = uint32_t (compute arch, e.g. 75, 80, 86, 89, 90, 100, 120)
+     [4..7]   flags      = uint32_t (0 = PTX virtual slice, 1 = native ELF CUBIN slice)
+     [8..15]  offset     = uint64_t (byte offset from bundle start to payload, 8-byte aligned)
+     [16..23] byte_len   = uint64_t (payload byte length, excluding trailing NUL for PTX)
      [24..55] sha256[32] = SHA-256 digest of data[offset .. offset + byte_len)
    Payloads:
-     Each entry payload at data[offset .. offset + byte_len) is followed by a
-     NUL terminator byte at data[offset + byte_len] == 0x00 so the selected
-     PTX slice can be passed directly to cuModuleLoadDataEx() with zero copy. */
+     PTX entries (flags == 0) are followed by a NUL byte at data[offset + byte_len] == 0x00.
+     CUBIN entries (flags == 1) hold native ELF SASS images loaded directly via cuModuleLoadDataEx
+     in < 50 ms with zero PTX JIT when sm_arch == device_sm. */
 #define PC_PTXB_MAGIC      "PSPTX1"
 #define PC_PTXB_MAGIC_LEN  6u
 #define PC_PTXB_VERSION    1u
 #define PC_PTXB_HEADER_LEN 16u
 #define PC_PTXB_ENTRY_LEN  56u
 #define PC_PTXB_MAX_COUNT  1024u
+#define PC_PTXB_FLAG_PTX   0u
+#define PC_PTXB_FLAG_CUBIN 1u
 
 typedef enum {
     PC_OK = 0,
@@ -126,5 +128,7 @@ PcStatus pc_launch_warps(PcKernel kernel, int64_t warps, int block, const PcArg 
 PcStatus pc_launch_groups(PcKernel kernel, int64_t groups, int threads, const PcArg *args, int count, PcStream stream);
 /* A monotonic clock in seconds, for timing host waits on either system. */
 double pc_seconds(void);
+/* Returns 1 when PC_PASS_PROF=1 is capturing CUevent kernel timings on the current pass. */
+int pc_prof_active(void);
 
 #endif
