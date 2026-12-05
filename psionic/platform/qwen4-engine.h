@@ -24,6 +24,7 @@ typedef struct {
     int         max_ctx;          /* Max context tokens (e.g. 32768, 65536, 262144; <=0 -> auto) */
     int         draft_k;          /* MTP draft steps K (0 disables MTP, 1..4 enables when MTP block loaded) */
     int         disable_qsa;      /* 0 = enable QSA sparse indexer (default), 1 = force dense GQA */
+    int         prefix_slots;     /* LRU prefix snapshot slots (<=0 -> default 4, clamped to 1..8) */
 } Qwen4SessionOpts;
 
 typedef struct {
@@ -140,9 +141,13 @@ int                      qwen4_session_vision_ready(const Qwen4Session *s);
    10 QSA KV + 10 QSA raw/pooled indexer + 30 FP32 Gated DeltaNet + 30 conv + blk.1 PLE 9-step conv (+ MTP KV/h_nextn). */
 void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens);
 int  qwen4_prefix_restore(Qwen4Session *s, const int32_t *tokens, int n_tokens);
+void qwen4_prefix_preserve_resident(Qwen4Session *s);
+int  qwen4_prefix_slot_count(const Qwen4Session *s);
 
-/* Standard 1D text prefill & single-token decode (M-RoPE pos = (pos, pos, pos)). */
-typedef void (*Qwen4PrefillProgressFn)(void *ctx, int done_tokens, int total_tokens, double elapsed_ms);
+/* Standard 1D text prefill & single-token decode (M-RoPE pos = (pos, pos, pos)).
+   Progress callback returns 0 to continue or non-zero to abort after the completed chunk (returning QWEN4_PREFILL_ABORTED). */
+#define QWEN4_PREFILL_ABORTED (-2)
+typedef int (*Qwen4PrefillProgressFn)(void *ctx, int done_tokens, int total_tokens, double elapsed_ms);
 void qwen4_set_prefill_progress_cb(Qwen4Session *s, Qwen4PrefillProgressFn cb, void *ctx);
 
 int  qwen4_prefill(Qwen4Session *s, const int32_t *tokens, int n_tokens, int compute_last_logits);

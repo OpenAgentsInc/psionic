@@ -1,12 +1,15 @@
 /* Native OpenAI-compatible HTTP/SSE server for Psionic Qwen4 (/v1/chat/completions & /v1/responses).
    Links qwen4-metal.c (macOS) or qwen4-cuda.c (Linux/Windows), qwen4-gguf.c, qwen4-tokenizer.c,
-   qwen4-vision.c, and #authority chat-encode.coax + tool-parse.coax + qsa.coax + mtp.coax + vision.coax. */
+   qwen4-vision.c, and #authority prefix-lru.coax + chat-encode.coax + tool-parse.coax + qsa.coax + mtp.coax + vision.coax. */
 #ifndef _WIN32
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE 1
 #endif
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE 1
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
 #endif
 #endif
 
@@ -15,6 +18,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <math.h>
 #include <signal.h>
@@ -22,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 static volatile sig_atomic_t g_stop = 0;
@@ -38,10 +43,12 @@ static void on_sigint(int sig) { (void)sig; g_stop = 1; }
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <direct.h>
+#include <io.h>
 #ifdef _MSC_VER
 #include <BaseTsd.h>
 typedef SSIZE_T ssize_t;
 #define strncasecmp _strnicmp
+#define strcasecmp _stricmp
 #else
 #include <strings.h>
 #endif
@@ -49,10 +56,36 @@ typedef CRITICAL_SECTION Q4Mutex;
 static void q4_mutex_init(Q4Mutex *m)    { InitializeCriticalSection(m); }
 static void q4_mutex_destroy(Q4Mutex *m) { DeleteCriticalSection(m); }
 static void q4_mutex_lock(Q4Mutex *m)    { EnterCriticalSection(m); }
+static int  q4_mutex_trylock(Q4Mutex *m) { return TryEnterCriticalSection(m) != 0; }
 static void q4_mutex_unlock(Q4Mutex *m)  { LeaveCriticalSection(m); }
 static int  q4_sock_close(int fd)        { return closesocket((SOCKET)(uintptr_t)fd); }
 static int  q4_sock_eintr(void)          { return WSAGetLastError() == WSAEINTR; }
+static void q4_sleep_ms(int ms)          { Sleep((DWORD)(ms > 0 ? ms : 1)); }
+static int  q4_mkdir_p(const char *path) {
+    if (!path || !path[0]) return -1;
+    char tmp[1024];
+    size_t n = strlen(path);
+    if (n >= sizeof(tmp)) return -1;
+    memcpy(tmp, path, n + 1u);
+    for (size_t i = 1; i < n; i++) {
+        if (tmp[i] == '/' || tmp[i] == '\\') {
+            char saved = tmp[i];
+            tmp[i] = '\0';
+            (void)_mkdir(tmp);
+            tmp[i] = saved;
+        }
+    }
+    return (_mkdir(tmp) == 0 || errno == EEXIST) ? 0 : -1;
+}
 #define Q4_SOCK(fd) ((SOCKET)(uintptr_t)(fd))
+typedef volatile LONG Q4AtomicInt;
+typedef volatile LONGLONG Q4AtomicI64;
+static int     q4_atomic_load_int(const Q4AtomicInt *p)       { return (int)InterlockedCompareExchange((LONG *)p, 0, 0); }
+static void    q4_atomic_store_int(Q4AtomicInt *p, int v)     { InterlockedExchange((LONG *)p, (LONG)v); }
+static int     q4_atomic_add_int(Q4AtomicInt *p, int d)       { return (int)InterlockedExchangeAdd((LONG *)p, (LONG)d) + d; }
+static int64_t q4_atomic_load_i64(const Q4AtomicI64 *p)       { return (int64_t)InterlockedCompareExchange64((LONGLONG *)p, 0, 0); }
+static void    q4_atomic_store_i64(Q4AtomicI64 *p, int64_t v) { InterlockedExchange64((LONGLONG *)p, (LONGLONG)v); }
+static int64_t q4_atomic_add_i64(Q4AtomicI64 *p, int64_t d)   { return (int64_t)InterlockedExchangeAdd64((LONGLONG *)p, (LONGLONG)d) + d; }
 static volatile LONG g_listen_fd = -1;
 static BOOL WINAPI on_win_ctrl(DWORD ctrl) {
     (void)ctrl;
@@ -67,36 +100,252 @@ static double now_ms(void) {
     QueryPerformanceCounter(&cnt);
     return (double)cnt.QuadPart * 1000.0 / (double)freq.QuadPart;
 }
+static int64_t wall_epoch_ms(void) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER u;
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    return (int64_t)((u.QuadPart - 116444736000000000ULL) / 10000ULL);
+}
 #else
 #include <arpa/inet.h>
-#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <strings.h>
 #include <sys/mman.h>
 #include <sys/select.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 typedef pthread_mutex_t Q4Mutex;
 static void q4_mutex_init(Q4Mutex *m)    { pthread_mutex_init(m, NULL); }
 static void q4_mutex_destroy(Q4Mutex *m) { pthread_mutex_destroy(m); }
 static void q4_mutex_lock(Q4Mutex *m)    { pthread_mutex_lock(m); }
+static int  q4_mutex_trylock(Q4Mutex *m) { return pthread_mutex_trylock(m) == 0; }
 static void q4_mutex_unlock(Q4Mutex *m)  { pthread_mutex_unlock(m); }
 static int  q4_sock_close(int fd)        { return close(fd); }
 static int  q4_sock_eintr(void)          { return errno == EINTR; }
+static void q4_sleep_ms(int ms) {
+    struct timespec ts;
+    ts.tv_sec = (ms > 0) ? (ms / 1000) : 0;
+    ts.tv_nsec = (long)((ms > 0 ? (ms % 1000) : 1) * 1000000L);
+    nanosleep(&ts, NULL);
+}
+static int q4_mkdir_p(const char *path) {
+    if (!path || !path[0]) return -1;
+    char tmp[1024];
+    size_t n = strlen(path);
+    if (n >= sizeof(tmp)) return -1;
+    memcpy(tmp, path, n + 1u);
+    for (size_t i = 1; i < n; i++) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+            tmp[i] = '/';
+        }
+    }
+    return (mkdir(tmp, 0755) == 0 || errno == EEXIST) ? 0 : -1;
+}
 #define Q4_SOCK(fd) (fd)
+typedef _Atomic int Q4AtomicInt;
+typedef _Atomic int64_t Q4AtomicI64;
+static int     q4_atomic_load_int(const Q4AtomicInt *p)       { return atomic_load_explicit((Q4AtomicInt *)p, memory_order_acquire); }
+static void    q4_atomic_store_int(Q4AtomicInt *p, int v)     { atomic_store_explicit(p, v, memory_order_release); }
+static int     q4_atomic_add_int(Q4AtomicInt *p, int d)       { return atomic_fetch_add_explicit(p, d, memory_order_acq_rel) + d; }
+static int64_t q4_atomic_load_i64(const Q4AtomicI64 *p)       { return atomic_load_explicit((Q4AtomicI64 *)p, memory_order_relaxed); }
+static void    q4_atomic_store_i64(Q4AtomicI64 *p, int64_t v) { atomic_store_explicit(p, v, memory_order_relaxed); }
+static int64_t q4_atomic_add_i64(Q4AtomicI64 *p, int64_t d)   { return atomic_fetch_add_explicit(p, d, memory_order_acq_rel) + d; }
 static double now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
 }
+static int64_t wall_epoch_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
 #endif
 
-static const char *backend_label(const Qwen4Session *s) {
-    const char *bn = qwen4_backend_name(s);
+/* Non-blocking socket peer-disconnect probe (< 1 us): returns 1 if peer closed/reset, 0 if still open. */
+static int q4_sock_disconnected(int fd) {
+    if (fd < 0) return 1;
+#ifdef _WIN32
+    WSAPOLLFD pfd;
+    pfd.fd = (SOCKET)(uintptr_t)fd;
+    pfd.events = POLLRDNORM;
+    pfd.revents = 0;
+    int pr = WSAPoll(&pfd, 1, 0);
+    if (pr <= 0) return 0;
+    if (pfd.revents & (POLLERR | POLLNVAL)) return 1;
+    if (pfd.revents & (POLLHUP | POLLRDNORM)) {
+        char b = 0;
+        u_long nb = 1;
+        ioctlsocket(pfd.fd, FIONBIO, &nb);
+        int r = recv(pfd.fd, &b, 1, MSG_PEEK);
+        int werr = (r < 0) ? WSAGetLastError() : 0;
+        nb = 0;
+        ioctlsocket(pfd.fd, FIONBIO, &nb);
+        if (r == 0) return 1;
+        if (r < 0 && werr != WSAEWOULDBLOCK && werr != WSAEINTR) return 1;
+        if (r < 0 && (pfd.revents & POLLHUP)) return 1;
+    }
+    return 0;
+#else
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLHUP | POLLERR;
+    pfd.revents = 0;
+    int pr = poll(&pfd, 1, 0);
+    if (pr <= 0) return 0;
+    if (pfd.revents & (POLLERR | POLLNVAL)) return 1;
+    if (pfd.revents & (POLLIN | POLLHUP)) {
+        char b = 0;
+        ssize_t r = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (r == 0) return 1;
+        if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return 1;
+        if (r < 0 && (pfd.revents & POLLHUP)) return 1;
+    }
+    return 0;
+#endif
+}
+
+/* ---- Minimal FIPS 180-4 SHA-256 for --capture-jsonl checkpoint provenance ---- */
+
+typedef struct {
+    uint32_t h[8];
+    uint64_t total_bits;
+    uint8_t  buf[64];
+    size_t   buf_len;
+} Q4Sha256;
+
+static const uint32_t g_sha256_k[64] = {
+    0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+    0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+    0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+    0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+    0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+    0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+    0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+    0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+};
+
+static inline uint32_t q4_rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32u - n)); }
+
+static void q4_sha256_block(Q4Sha256 *s, const uint8_t blk[64]) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)blk[i * 4] << 24) | ((uint32_t)blk[i * 4 + 1] << 16) |
+               ((uint32_t)blk[i * 4 + 2] << 8) | (uint32_t)blk[i * 4 + 3];
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = q4_rotr32(w[i - 15], 7) ^ q4_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = q4_rotr32(w[i - 2], 17) ^ q4_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = s->h[0], b = s->h[1], c = s->h[2], d = s->h[3];
+    uint32_t e = s->h[4], f = s->h[5], g = s->h[6], h = s->h[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = q4_rotr32(e, 6) ^ q4_rotr32(e, 11) ^ q4_rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + g_sha256_k[i] + w[i];
+        uint32_t S0 = q4_rotr32(a, 2) ^ q4_rotr32(a, 13) ^ q4_rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+    }
+    s->h[0] += a; s->h[1] += b; s->h[2] += c; s->h[3] += d;
+    s->h[4] += e; s->h[5] += f; s->h[6] += g; s->h[7] += h;
+}
+
+static void q4_sha256_init(Q4Sha256 *s) {
+    memset(s, 0, sizeof(*s));
+    s->h[0] = 0x6a09e667u; s->h[1] = 0xbb67ae85u; s->h[2] = 0x3c6ef372u; s->h[3] = 0xa54ff53au;
+    s->h[4] = 0x510e527fu; s->h[5] = 0x9b05688cu; s->h[6] = 0x1f83d9abu; s->h[7] = 0x5be0cd19u;
+}
+
+static void q4_sha256_update(Q4Sha256 *s, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    s->total_bits += (uint64_t)len * 8ULL;
+    while (len > 0) {
+        size_t take = 64u - s->buf_len;
+        if (take > len) take = len;
+        memcpy(s->buf + s->buf_len, p, take);
+        s->buf_len += take;
+        p += take;
+        len -= take;
+        if (s->buf_len == 64u) {
+            q4_sha256_block(s, s->buf);
+            s->buf_len = 0;
+        }
+    }
+}
+
+static void q4_sha256_final_hex(Q4Sha256 *s, char out_hex[65]) {
+    s->buf[s->buf_len++] = 0x80u;
+    if (s->buf_len > 56u) {
+        memset(s->buf + s->buf_len, 0, 64u - s->buf_len);
+        q4_sha256_block(s, s->buf);
+        s->buf_len = 0;
+    }
+    memset(s->buf + s->buf_len, 0, 56u - s->buf_len);
+    for (int i = 0; i < 8; i++) {
+        s->buf[56 + i] = (uint8_t)(s->total_bits >> (56 - i * 8));
+    }
+    q4_sha256_block(s, s->buf);
+    for (int i = 0; i < 8; i++) {
+        snprintf(out_hex + i * 8, 9, "%08x", s->h[i]);
+    }
+    out_hex[64] = '\0';
+}
+
+static void compute_model_sha256(const Qwen4Session *sess, const char *model_path, const char *model_id, char out_hex[65]) {
+    const char *env_sha = getenv("PSIONIC_MODEL_SHA256");
+    if (env_sha && strlen(env_sha) == 64) {
+        memcpy(out_hex, env_sha, 65);
+        return;
+    }
+    Q4Sha256 st;
+    q4_sha256_init(&st);
+    const Qwen4GGUF *g = sess ? qwen4_session_gguf(sess) : NULL;
+    if (g && g->n_shards > 0 && g->shards[0].map && g->shards[0].file_size > 0) {
+        size_t fsz = g->shards[0].file_size;
+        if (fsz <= (64u * 1024u * 1024u)) {
+            q4_sha256_update(&st, g->shards[0].map, fsz);
+        } else {
+            uint64_t sz64 = (uint64_t)fsz;
+            q4_sha256_update(&st, &sz64, sizeof(sz64));
+            q4_sha256_update(&st, g->shards[0].map, 4u * 1024u * 1024u);
+            q4_sha256_update(&st, g->shards[0].map + (fsz - 1024u * 1024u), 1024u * 1024u);
+        }
+        q4_sha256_final_hex(&st, out_hex);
+        return;
+    }
+    if (model_path && model_path[0]) {
+        FILE *fp = fopen(model_path, "rb");
+        if (fp) {
+            uint8_t buf[65536];
+            size_t got = 0, total = 0;
+            while (total < (8u * 1024u * 1024u) && (got = fread(buf, 1, sizeof(buf), fp)) > 0) {
+                q4_sha256_update(&st, buf, got);
+                total += got;
+            }
+            fclose(fp);
+            q4_sha256_final_hex(&st, out_hex);
+            return;
+        }
+        q4_sha256_update(&st, model_path, strlen(model_path));
+    } else if (model_id) {
+        q4_sha256_update(&st, model_id, strlen(model_id));
+    }
+    q4_sha256_final_hex(&st, out_hex);
+}
+
+static const char *backend_label_str(const char *bn) {
     if (bn && strcmp(bn, "psionic-cuda") == 0) return "CUDA";
     return "Metal 4";
 }
@@ -220,6 +469,13 @@ static const char *js_skip_value(const char *p, const char *end) {
         p++;
     }
     return p;
+}
+
+static int js_array_is_nonempty(const char *a0, const char *a1) {
+    a0 = js_skip_ws(a0, a1);
+    if (a0 >= a1 || *a0 != '[') return 0;
+    const char *p = js_skip_ws(a0 + 1, a1);
+    return (p < a1 && *p != ']') ? 1 : 0;
 }
 
 static char *js_unescape_string(const char *q_start, const char *q_end, size_t *out_len) {
@@ -360,19 +616,29 @@ static int write_all(int fd, const void *buf, size_t len) {
     return 0;
 }
 
-static int send_json_resp(int fd, int status, const char *reason, const char *json, size_t json_len) {
-    char hdr[512];
+#define Q4_CORS_ALLOW_HEADERS \
+    "Content-Type, Authorization, X-OpenAgents-Fail-Fast, X-Psionic-Wait, X-OpenCode-Session-Id, X-Psionic-Parent-Call-Id, X-Psionic-Turn-Index"
+
+static int send_json_resp_ex(int fd, int status, const char *reason, const char *extra_hdrs,
+                             const char *json, size_t json_len) {
+    char hdr[768];
     int hn = snprintf(hdr, sizeof(hdr),
                       "HTTP/1.1 %d %s\r\n"
                       "Content-Type: application/json; charset=utf-8\r\n"
                       "Access-Control-Allow-Origin: *\r\n"
-                      "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                      "Access-Control-Allow-Headers: " Q4_CORS_ALLOW_HEADERS "\r\n"
                       "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                      "%s"
                       "Content-Length: %zu\r\n"
                       "Connection: close\r\n\r\n",
-                      status, reason, json_len);
+                      status, reason, extra_hdrs ? extra_hdrs : "", json_len);
+    if (hn < 0 || (size_t)hn >= sizeof(hdr)) return -1;
     if (write_all(fd, hdr, (size_t)hn) != 0) return -1;
     return write_all(fd, json, json_len);
+}
+
+static int send_json_resp(int fd, int status, const char *reason, const char *json, size_t json_len) {
+    return send_json_resp_ex(fd, status, reason, NULL, json, json_len);
 }
 
 static int send_error_json(int fd, int status, const char *reason, const char *msg) {
@@ -385,13 +651,20 @@ static int send_error_json(int fd, int status, const char *reason, const char *m
     return rc;
 }
 
+static int send_busy_503(int fd) {
+    static const char k_busy_json[] =
+        "{\"error\":{\"type\":\"engine_busy\",\"message\":\"Generation already in progress\"}}";
+    return send_json_resp_ex(fd, 503, "Service Unavailable", "Retry-After: 1\r\n",
+                             k_busy_json, sizeof(k_busy_json) - 1u);
+}
+
 static int send_sse_headers(int fd) {
     const char *hdr =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream; charset=utf-8\r\n"
         "Cache-Control: no-cache\r\n"
         "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+        "Access-Control-Allow-Headers: " Q4_CORS_ALLOW_HEADERS "\r\n"
         "Connection: close\r\n\r\n";
     return write_all(fd, hdr, strlen(hdr));
 }
@@ -420,44 +693,23 @@ static int send_sse_oa_status(int fd, const char *phase, const char *detail,
     return rc;
 }
 
-/* Non-blocking socket disconnect probe (< 1 us): returns 1 if client closed/reset connection. */
-static int client_disconnected(int fd) {
-    if (fd < 0) return 1;
-#ifdef _WIN32
-    u_long nonblock = 1;
-    if (ioctlsocket((SOCKET)(uintptr_t)fd, FIONBIO, &nonblock) != 0) return 0;
-    char peek = 0;
-    int r = recv((SOCKET)(uintptr_t)fd, &peek, 1, MSG_PEEK);
-    int err = (r < 0) ? WSAGetLastError() : 0;
-    u_long block = 0;
-    (void)ioctlsocket((SOCKET)(uintptr_t)fd, FIONBIO, &block);
-    if (r == 0) return 1;
-    if (r < 0 && err != WSAEWOULDBLOCK && err != WSAEINTR) return 1;
-    return 0;
-#else
-    char peek = 0;
-    ssize_t r = recv(fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
-    if (r == 0) return 1;
-    if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return 1;
-    return 0;
-#endif
-}
-
 typedef struct {
     int fd;
+    int stream;
+    int aborted;
     int prompt_tokens;
     int cached_tokens;
     const char *backend;
-    int aborted;
 } SsePrefillCtx;
 
-static void on_sse_prefill_progress(void *vctx, int done_tokens, int total_tokens, double elapsed_ms) {
+static int on_sse_prefill_progress(void *vctx, int done_tokens, int total_tokens, double elapsed_ms) {
     SsePrefillCtx *ctx = (SsePrefillCtx *)vctx;
-    if (!ctx || ctx->aborted) return;
-    if (client_disconnected(ctx->fd)) {
+    if (!ctx) return 0;
+    if (ctx->aborted || q4_sock_disconnected(ctx->fd)) {
         ctx->aborted = 1;
-        return;
+        return 1;
     }
+    if (!ctx->stream) return 0;
     double tps = (elapsed_ms > 0.5 && done_tokens > 0) ? ((double)done_tokens * 1000.0 / elapsed_ms) : 0.0;
     char detail[192];
     if (ctx->cached_tokens > 0) {
@@ -475,19 +727,39 @@ static void on_sse_prefill_progress(void *vctx, int done_tokens, int total_token
                  done_tokens, total_tokens, ctx->backend ? ctx->backend : "Psionic");
     }
     if (send_sse_oa_status(ctx->fd, "Prefilling prompt…", detail,
-                           ctx->prompt_tokens, ctx->cached_tokens, done_tokens, total_tokens, tps) < 0) {
+                           ctx->prompt_tokens, ctx->cached_tokens, done_tokens, total_tokens, tps) != 0) {
         ctx->aborted = 1;
+        return 1;
     }
+    return 0;
 }
+
+#define Q4_MAX_CLIENT_THREADS 64
 
 typedef struct {
     Qwen4Session         *sess;
     Q4Mutex               mu;
+    Q4Mutex               capture_mu;
+    Q4AtomicInt           engine_busy;
+    Q4AtomicInt           active_clients;
+    Q4AtomicInt           stop_flag;
+    Q4AtomicI64           allocated_mb;
+    Q4AtomicI64           aborted_requests;
+    Q4AtomicInt           ws_files;
+    Q4AtomicInt           ws_tokens;
     const char           *model_id;
+    const char           *backend_name;
+    int                   mtp_ready;
+    int                   vision_ready;
+    int                   max_ctx;
+    int                   prefix_slots;
+    int64_t               ple_mmap_mb;
     int                   default_draft_k;
+    int                   reject_when_busy;
+    int                   capture_fd;
+    char                  model_sha256[65];
     uint64_t              req_seq;
     uint64_t              rng_state;
-    uint64_t              aborted_requests;
     char                  prefix_cache_dir[512];
     const char           *prefix_snapshot_save;
     const char           *prefix_snapshot_load;
@@ -1014,9 +1286,9 @@ static int convert_responses_request(const char *body, const char *body_end,
     }
     buf_adds(out_msgs, "]");
 
-    /* Normalize tools: Responses API allows flat {"type":"function","name":...,"parameters":...} */
+    /* Normalize tools (stripping empty `tools: []`): Responses API allows flat {"type":"function","name":...,"parameters":...} */
     const char *t0 = NULL, *t1 = NULL;
-    if (js_obj_get(body, body_end, "tools", &t0, &t1) && *t0 == '[') {
+    if (js_obj_get(body, body_end, "tools", &t0, &t1) && js_array_is_nonempty(t0, t1)) {
         buf_adds(out_tools, "[");
         const char *p = t0 + 1;
         int ft = 1;
@@ -1280,27 +1552,327 @@ static int build_prepared_prompt(Qwen4Session *s,
     return 0;
 }
 
-/* ---- HTTP Endpoints: /health, /v1/models, /v1/chat/completions, /v1/responses ---- */
+/* ---- HTTP Header Extraction, Tool-Choice, & TrainingTrace Helpers ---- */
+
+static int parse_http_header(const char *hdr, size_t hdr_len, const char *name,
+                             char *out_val, size_t out_cap) {
+    if (!hdr || !name || !out_val || out_cap == 0) return 0;
+    out_val[0] = '\0';
+    size_t nlen = strlen(name);
+    const char *p = hdr;
+    const char *end = hdr + hdr_len;
+    while (p < end) {
+        const char *le = (const char *)memchr(p, '\n', (size_t)(end - p));
+        if (!le) le = end;
+        size_t ln = (size_t)(le - p);
+        if (ln > nlen && strncasecmp(p, name, nlen) == 0 && p[nlen] == ':') {
+            const char *v = p + nlen + 1;
+            const char *ve = le;
+            while (v < ve && (*v == ' ' || *v == '\t')) v++;
+            while (ve > v && (ve[-1] == '\r' || ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+            size_t vn = (size_t)(ve - v);
+            if (vn >= out_cap) vn = out_cap - 1u;
+            memcpy(out_val, v, vn);
+            out_val[vn] = '\0';
+            return 1;
+        }
+        p = (le < end) ? le + 1 : end;
+    }
+    return 0;
+}
+
+static size_t parse_content_length(const char *hdr, size_t hdr_len) {
+    char buf[64];
+    if (!parse_http_header(hdr, hdr_len, "Content-Length", buf, sizeof(buf))) return 0;
+    return (size_t)strtoull(buf, NULL, 10);
+}
+
+static int request_wants_fail_fast(const ServerState *sv, const char *hdr, size_t hdr_len,
+                                   const char *body, const char *body_end) {
+    if (sv->reject_when_busy) return 1;
+    char val[32];
+    if (parse_http_header(hdr, hdr_len, "X-OpenAgents-Fail-Fast", val, sizeof(val))) {
+        if (strcmp(val, "1") == 0 || strcasecmp(val, "true") == 0) return 1;
+    }
+    if (parse_http_header(hdr, hdr_len, "X-Psionic-Wait", val, sizeof(val))) {
+        if (strcmp(val, "0") == 0 || strcasecmp(val, "false") == 0) return 1;
+    }
+    if (js_get_bool(body, body_end, "nonblocking", 0)) return 1;
+    if (js_get_bool(body, body_end, "fail_fast", 0)) return 1;
+    return 0;
+}
+
+static const char *effort_code_label(int effort_code) {
+    switch (effort_code) {
+        case 0: return "off";
+        case 1: return "low";
+        case 2: return "high";
+        case 3: return "xhigh";
+        case 4: return "medium";
+        default: return "high";
+    }
+}
+
+static int messages_have_error_signal(const char *msgs_json) {
+    if (!msgs_json) return 0;
+    size_t len = strlen(msgs_json);
+    const char *tail = (len > 4096u) ? (msgs_json + len - 4096u) : msgs_json;
+    return (strstr(tail, "Traceback") != NULL ||
+            strstr(tail, "FAIL") != NULL ||
+            strstr(tail, "error:") != NULL ||
+            strstr(tail, "Error:") != NULL ||
+            strstr(tail, "exit code") != NULL ||
+            strstr(tail, "mutant survived") != NULL) ? 1 : 0;
+}
+
+static int count_user_or_tool_turns(const char *msgs_json) {
+    if (!msgs_json) return 0;
+    int turns = 0;
+    const char *p = msgs_json;
+    while ((p = strstr(p, "\"role\":")) != NULL) {
+        p += 7;
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncmp(p, "\"user\"", 6) == 0 || strncmp(p, "\"tool\"", 6) == 0) turns++;
+    }
+    return turns;
+}
+
+enum {
+    Q4_TC_AUTO_MODE     = 0,
+    Q4_TC_NONE_MODE     = 1,
+    Q4_TC_REQUIRED_MODE = 2,
+    Q4_TC_NAMED_MODE    = 3
+};
+
+static const char *tool_choice_mode_label(int tc_mode) {
+    switch (tc_mode) {
+        case Q4_TC_NONE_MODE:     return "none";
+        case Q4_TC_REQUIRED_MODE: return "required";
+        case Q4_TC_NAMED_MODE:    return "function";
+        default:                  return "auto";
+    }
+}
+
+static int parse_request_tool_choice(const char *body, const char *body_end,
+                                     const char *tools_json, size_t tools_len,
+                                     int *out_mode, char out_fn_name[256],
+                                     char *err, size_t err_cap) {
+    *out_mode = Q4_TC_AUTO_MODE;
+    out_fn_name[0] = '\0';
+    const char *tc0 = NULL, *tc1 = NULL;
+    if (!js_obj_get(body, body_end, "tool_choice", &tc0, &tc1)) return 0;
+
+    size_t tc_len = (size_t)(tc1 - tc0);
+    size_t jcap = (tc_len + tools_len) / 2u + 256u;
+    coax_t_JvNode *jnodes = (coax_t_JvNode *)malloc(jcap * sizeof(coax_t_JvNode));
+    if (!jnodes) {
+        snprintf(err, err_cap, "out of memory parsing tool_choice");
+        return -1;
+    }
+    uint8_t fnbuf[255];
+    coax_string c_tc = { tc0, (int64_t)tc_len };
+    coax_string c_tools = { tools_json ? tools_json : "", tools_json ? (int64_t)tools_len : 0 };
+    coax_v_t_JvNode v_jn = { jnodes, (int64_t)jcap };
+    coax_v_u8 v_fn = { fnbuf, (int64_t)sizeof(fnbuf) };
+
+    coax_t_Q4ToolChoicePlan plan = q4_parse_tool_choice(c_tc, c_tools, v_jn, v_fn);
+    free(jnodes);
+    if (plan.status != 0) {
+        snprintf(err, err_cap, "invalid tool_choice or requested tool not present in non-empty tools");
+        return -1;
+    }
+    *out_mode = (int)plan.mode;
+    if (plan.mode == Q4_TC_NAMED_MODE && plan.fn_len > 0 && plan.fn_len < (int64_t)sizeof(fnbuf)) {
+        memcpy(out_fn_name, fnbuf, (size_t)plan.fn_len);
+        out_fn_name[plan.fn_len] = '\0';
+    }
+    return 0;
+}
+
+static int32_t sample_filtered_token(Qwen4Session *s, const Qwen4SampleParams *sp_cfg,
+                                     uint64_t *rng_state, int suppress_tool_call) {
+    int32_t tok_id = qwen4_sample(s, sp_cfg, rng_state);
+    if (!suppress_tool_call || tok_id != QWEN4_TOK_TOOL_CALL_OPEN) return tok_id;
+
+    const float *lg = qwen4_logits(s);
+    int n_vocab = qwen4_session_vocab_size(s);
+    if (!lg || n_vocab <= 0) return QWEN4_TOK_IM_END;
+
+    int32_t best_id = QWEN4_TOK_IM_END;
+    float best_val = -1e30f;
+    for (int i = 0; i < n_vocab; i++) {
+        if (i == QWEN4_TOK_TOOL_CALL_OPEN) continue;
+        if (lg[i] > best_val) {
+            best_val = lg[i];
+            best_id = (int32_t)i;
+        }
+    }
+    return best_id;
+}
+
+static float compute_sampled_logprob(const Qwen4Session *s, int32_t tok_id) {
+    const float *lg = qwen4_logits(s);
+    int n_vocab = qwen4_session_vocab_size(s);
+    if (!lg || tok_id < 0 || tok_id >= n_vocab) return 0.0f;
+    float max_l = lg[0];
+    for (int i = 1; i < n_vocab; i++) {
+        if (lg[i] > max_l) max_l = lg[i];
+    }
+    double sum_exp = 0.0;
+    for (int i = 0; i < n_vocab; i++) {
+        sum_exp += exp((double)(lg[i] - max_l));
+    }
+    return (float)((double)(lg[tok_id] - max_l) - log(sum_exp));
+}
+
+static void write_capture_trace_line(ServerState *sv,
+                                     const char *req_id,
+                                     const char *hdr, size_t hdr_len,
+                                     const char *body, const char *body_end,
+                                     int is_responses,
+                                     int effort_code,
+                                     int tc_mode,
+                                     const char *finish_reason,
+                                     int aborted,
+                                     const int32_t *prompt_ids, int n_prompt,
+                                     int cached_toks,
+                                     const int32_t *comp_ids, const float *comp_lps,
+                                     const uint8_t *has_lp, int n_comp,
+                                     int think_toks) {
+    if (!sv || sv->capture_fd < 0) return;
+
+    char sess_hdr[256] = {0};
+    char parent_hdr[256] = {0};
+    char turn_hdr[64] = {0};
+    if (!parse_http_header(hdr, hdr_len, "X-OpenCode-Session-Id", sess_hdr, sizeof(sess_hdr))) {
+        (void)parse_http_header(hdr, hdr_len, "X-Session-Id", sess_hdr, sizeof(sess_hdr));
+    }
+    (void)parse_http_header(hdr, hdr_len, "X-Psionic-Parent-Call-Id", parent_hdr, sizeof(parent_hdr));
+    (void)parse_http_header(hdr, hdr_len, "X-Psionic-Turn-Index", turn_hdr, sizeof(turn_hdr));
+
+    char *body_sess = NULL;
+    char *body_parent = NULL;
+    int turn_idx = -1;
+    if (turn_hdr[0]) turn_idx = atoi(turn_hdr);
+
+    const char *md0 = NULL, *md1 = NULL;
+    int has_meta = js_obj_get(body, body_end, "metadata", &md0, &md1);
+    if (!sess_hdr[0]) {
+        body_sess = js_get_str_alloc(body, body_end, "session_id");
+        if (!body_sess && has_meta) body_sess = js_get_str_alloc(md0, md1, "session_id");
+    }
+    if (!parent_hdr[0]) {
+        body_parent = js_get_str_alloc(body, body_end, "parent_call_id");
+        if (!body_parent && has_meta) body_parent = js_get_str_alloc(md0, md1, "parent_call_id");
+    }
+    if (turn_idx < 0) {
+        double bt = js_get_num(body, body_end, "turn_index", -1.0);
+        if (bt < 0.0 && has_meta) bt = js_get_num(md0, md1, "turn_index", -1.0);
+        if (bt >= 0.0) turn_idx = (int)bt;
+    }
+    if (turn_idx < 0) turn_idx = count_user_or_tool_turns(body);
+
+    const char *sess_id = sess_hdr[0] ? sess_hdr : (body_sess && body_sess[0] ? body_sess : req_id);
+    const char *parent_id = parent_hdr[0] ? parent_hdr : (body_parent && body_parent[0] ? body_parent : NULL);
+
+    Buf ln = {0};
+    buf_adds(&ln, "{\"schema\":\"psionic.training_trace.v1\",\"atif_version\":\"1.6\",\"call_id\":");
+    buf_add_json_str(&ln, req_id, strlen(req_id));
+    buf_adds(&ln, ",\"session_id\":");
+    buf_add_json_str(&ln, sess_id, strlen(sess_id));
+    buf_adds(&ln, ",\"parent_call_id\":");
+    if (parent_id) buf_add_json_str(&ln, parent_id, strlen(parent_id));
+    else buf_adds(&ln, "null");
+    buf_addf(&ln, ",\"turn_index\":%d,\"timestamp_ms\":%" PRId64 ",\"endpoint\":",
+             turn_idx, wall_epoch_ms());
+    const char *ep = is_responses ? "/v1/responses" : "/v1/chat/completions";
+    buf_add_json_str(&ln, ep, strlen(ep));
+    buf_adds(&ln, ",\"engine\":");
+    const char *eng = sv->backend_name ? sv->backend_name : "psionic";
+    buf_add_json_str(&ln, eng, strlen(eng));
+    buf_adds(&ln, ",\"model\":");
+    buf_add_json_str(&ln, sv->model_id, strlen(sv->model_id));
+    buf_adds(&ln, ",\"model_sha256\":");
+    buf_add_json_str(&ln, sv->model_sha256, strlen(sv->model_sha256));
+    const char *eff_lbl = effort_code_label(effort_code);
+    const char *tc_lbl = tool_choice_mode_label(tc_mode);
+    buf_adds(&ln, ",\"reasoning_effort\":");
+    buf_add_json_str(&ln, eff_lbl, strlen(eff_lbl));
+    buf_adds(&ln, ",\"tool_choice\":");
+    buf_add_json_str(&ln, tc_lbl, strlen(tc_lbl));
+    buf_adds(&ln, ",\"finish_reason\":");
+    buf_add_json_str(&ln, finish_reason, strlen(finish_reason));
+    buf_addf(&ln, ",\"aborted\":%s,\"prompt_tokens\":%d,\"cached_tokens\":%d,\"completion_tokens\":%d,\"think_tokens\":%d",
+             aborted ? "true" : "false", n_prompt, cached_toks, n_comp, think_toks);
+
+    buf_adds(&ln, ",\"prompt_token_ids\":[");
+    for (int i = 0; i < n_prompt; i++) {
+        if (i > 0) buf_add(&ln, ",", 1);
+        buf_addf(&ln, "%" PRId32, prompt_ids[i]);
+    }
+    buf_adds(&ln, "],\"completion_token_ids\":[");
+    for (int i = 0; i < n_comp; i++) {
+        if (i > 0) buf_add(&ln, ",", 1);
+        buf_addf(&ln, "%" PRId32, comp_ids[i]);
+    }
+    buf_adds(&ln, "],\"behavior_logprobs\":[");
+    for (int i = 0; i < n_comp; i++) {
+        if (i > 0) buf_add(&ln, ",", 1);
+        if (comp_lps && has_lp && has_lp[i]) buf_addf(&ln, "%.6f", (double)comp_lps[i]);
+        else buf_adds(&ln, "null");
+    }
+    buf_adds(&ln, "]}\n");
+
+    if (ln.data && ln.len > 0) {
+        q4_mutex_lock(&sv->capture_mu);
+        size_t off = 0;
+        while (off < ln.len) {
+#ifdef _WIN32
+            int nw = _write(sv->capture_fd, ln.data + off, (unsigned int)(ln.len - off));
+#else
+            ssize_t nw = write(sv->capture_fd, ln.data + off, ln.len - off);
+#endif
+            if (nw <= 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            off += (size_t)nw;
+        }
+        q4_mutex_unlock(&sv->capture_mu);
+    }
+
+    free(body_sess);
+    free(body_parent);
+    buf_free(&ln);
+}
+
+/* ---- HTTP Endpoints: Lock-Free /health & /v1/models, /v1/chat/completions, /v1/responses ---- */
 
 static void handle_health(ServerState *sv, int fd) {
     Buf b = {0};
-    const Qwen4EngineBudget *bg = qwen4_session_budget(sv->sess);
-    int64_t alloc_mb = qwen4_allocated_bytes(sv->sess) / (1024LL * 1024LL);
+    int busy = q4_atomic_load_int(&sv->engine_busy);
+    int64_t alloc_mb = q4_atomic_load_i64(&sv->allocated_mb);
+    int64_t aborted = q4_atomic_load_i64(&sv->aborted_requests);
+    int wfiles = q4_atomic_load_int(&sv->ws_files);
+    int wtoks = q4_atomic_load_int(&sv->ws_tokens);
+    const char *bn = sv->backend_name ? sv->backend_name : "psionic";
     buf_adds(&b, "{\"status\":\"ok\",\"backend\":");
-    buf_add_json_str(&b, qwen4_backend_name(sv->sess), strlen(qwen4_backend_name(sv->sess)));
+    buf_add_json_str(&b, bn, strlen(bn));
     buf_adds(&b, ",\"model\":");
     buf_add_json_str(&b, sv->model_id, strlen(sv->model_id));
-    buf_addf(&b, ",\"mtp_ready\":%s,\"vision_ready\":%s,\"max_ctx\":%d,\"allocated_mb\":%" PRId64
-                 ",\"ple_mmap_mb\":%" PRId64 ",\"aborted_requests\":%" PRIu64
-                 ",\"workspace_files\":%d,\"workspace_tokens\":%d}",
-             qwen4_session_mtp_ready(sv->sess) ? "true" : "false",
-             qwen4_session_vision_ready(sv->sess) ? "true" : "false",
-             qwen4_session_max_ctx(sv->sess),
+    buf_addf(&b, ",\"engine_busy\":%s,\"prefix_slots\":%d,\"mtp_ready\":%s,\"vision_ready\":%s,"
+                 "\"max_ctx\":%d,\"allocated_mb\":%" PRId64 ",\"ple_mmap_mb\":%" PRId64
+                 ",\"aborted_requests\":%" PRId64 ",\"workspace_files\":%d,\"workspace_tokens\":%d}",
+             busy ? "true" : "false",
+             sv->prefix_slots,
+             sv->mtp_ready ? "true" : "false",
+             sv->vision_ready ? "true" : "false",
+             sv->max_ctx,
              alloc_mb,
-             bg ? bg->ple_mmap_mb : 0,
-             sv->aborted_requests,
-             sv->ws_drafter.ws_files,
-             sv->ws_drafter.ws_len);
+             sv->ple_mmap_mb,
+             aborted,
+             wfiles,
+             wtoks);
     send_json_resp(fd, 200, "OK", b.data, b.len);
     buf_free(&b);
 }
@@ -1310,7 +1882,7 @@ static void handle_models(ServerState *sv, int fd) {
     buf_adds(&b, "{\"object\":\"list\",\"data\":[{\"id\":");
     buf_add_json_str(&b, sv->model_id, strlen(sv->model_id));
     buf_addf(&b, ",\"object\":\"model\",\"owned_by\":\"psionic\",\"max_model_len\":%d}]}",
-             qwen4_session_max_ctx(sv->sess));
+             sv->max_ctx);
     send_json_resp(fd, 200, "OK", b.data, b.len);
     buf_free(&b);
 }
@@ -1438,6 +2010,7 @@ static void handle_lora(ServerState *sv, int fd, const char *body, size_t body_l
         const char *aid = qwen4_session_active_lora_id(sv->sess);
         const char *apth = qwen4_session_active_lora_path(sv->sess);
         int64_t alloc_mb = qwen4_allocated_bytes(sv->sess) / (1024LL * 1024LL);
+        q4_atomic_store_i64(&sv->allocated_mb, alloc_mb);
         Buf out = {0};
         buf_adds(&out, "{\"ok\":true,\"action\":\"load\",\"active_lora_id\":");
         if (aid) buf_add_json_str(&out, aid, strlen(aid)); else buf_adds(&out, "null");
@@ -1458,6 +2031,7 @@ static void handle_lora(ServerState *sv, int fd, const char *body, size_t body_l
         qwen4_session_unload_lora(sv->sess);
         double elapsed = now_ms() - t0;
         int64_t alloc_mb = qwen4_allocated_bytes(sv->sess) / (1024LL * 1024LL);
+        q4_atomic_store_i64(&sv->allocated_mb, alloc_mb);
         q4_mutex_unlock(&sv->mu);
         Buf out = {0};
         buf_addf(&out, "{\"ok\":true,\"action\":\"unload\",\"active_lora_id\":null,\"active_lora_path\":null,\"elapsed_ms\":%.3f,\"gpu_allocated_mb\":%" PRId64 "}",
@@ -1795,8 +2369,19 @@ static void record_parsed_delta(const Qwen4ParseDelta *d, int phase, uint64_t se
     }
 }
 
-static void handle_inference(ServerState *sv, int fd, const char *body, size_t body_len, int is_responses) {
+static void handle_inference(ServerState *sv, int fd,
+                             const char *hdr, size_t hdr_len,
+                             const char *body, size_t body_len, int is_responses) {
     const char *end = body + body_len;
+    int fail_fast = request_wants_fail_fast(sv, hdr, hdr_len, body, end);
+    if (fail_fast && q4_atomic_load_int(&sv->engine_busy)) {
+        if (!q4_mutex_trylock(&sv->mu)) {
+            send_busy_503(fd);
+            return;
+        }
+        q4_mutex_unlock(&sv->mu);
+    }
+
     int stream = js_get_bool(body, end, "stream", 0);
     int cache_prompt = js_get_bool(body, end, "cache_prompt", 1);
     int parallel_tool_calls = js_get_bool(body, end, "parallel_tool_calls", 0);
@@ -1830,16 +2415,15 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
     if (copts.enable_thinking == QWEN4_TRI_NONE && js_obj_get(body, end, "chat_template_kwargs", &kw0, &kw1)) {
         copts.enable_thinking = parse_tri_bool(kw0, kw1, "enable_thinking");
     }
-    if (copts.enable_thinking == QWEN4_TRI_NONE) {
-        if (strcmp(sv->thinking_control, "none") == 0) copts.enable_thinking = QWEN4_TRI_FALSE;
-        else if (strcmp(sv->thinking_control, "always") == 0) copts.enable_thinking = QWEN4_TRI_TRUE;
-    }
     char *effort_str = js_get_str_alloc(body, end, "reasoning_effort");
     const char *ro0 = NULL, *ro1 = NULL;
     if (!effort_str && js_obj_get(body, end, "reasoning", &ro0, &ro1)) {
         effort_str = js_get_str_alloc(ro0, ro1, "effort");
     }
-    copts.reasoning_effort = effort_str;
+    if (copts.enable_thinking == QWEN4_TRI_NONE && (!effort_str || !effort_str[0])) {
+        if (strcmp(sv->thinking_control, "none") == 0) copts.enable_thinking = QWEN4_TRI_FALSE;
+        else if (strcmp(sv->thinking_control, "always") == 0) copts.enable_thinking = QWEN4_TRI_TRUE;
+    }
 
     Buf msgs_buf = {0}, tools_buf = {0};
     ImageList imgs = {0};
@@ -1863,13 +2447,49 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
             send_error_json(fd, 400, "Bad Request", err[0] ? err : "invalid messages array");
             return;
         }
+        /* Sanitize empty tools: [] so summary/title turns omit empty tool scaffolding */
         const char *t0 = NULL, *t1 = NULL;
-        if (js_obj_get(body, end, "tools", &t0, &t1) && *t0 == '[') {
+        if (js_obj_get(body, end, "tools", &t0, &t1) && js_array_is_nonempty(t0, t1)) {
             buf_add(&tools_buf, t0, (size_t)(t1 - t0));
         }
     }
 
-    q4_mutex_lock(&sv->mu);
+    int has_tools = (tools_buf.len > 0) ? 1 : 0;
+    int tc_mode = Q4_TC_AUTO_MODE;
+    char tc_fn_name[256] = {0};
+    if (parse_request_tool_choice(body, end, tools_buf.data, tools_buf.len, &tc_mode, tc_fn_name, err, sizeof(err)) != 0) {
+        free(effort_str); buf_free(&msgs_buf); buf_free(&tools_buf); image_list_free(&imgs);
+        send_error_json(fd, 400, "Bad Request", err[0] ? err : "invalid tool_choice");
+        return;
+    }
+
+    /* Adaptive "auto" reasoning_effort routing via #authority q4_resolve_auto_effort */
+    if (effort_str && strcasecmp(effort_str, "auto") == 0) {
+        int auto_eff = (int)q4_resolve_auto_effort(has_tools != 0, messages_have_error_signal(msgs_buf.data) != 0);
+        if (copts.enable_thinking == QWEN4_TRI_FALSE) auto_eff = 0;
+        else if (copts.enable_thinking == QWEN4_TRI_TRUE && auto_eff == 0) auto_eff = 1;
+        free(effort_str);
+        effort_str = strdup(effort_code_label(auto_eff));
+    }
+    copts.reasoning_effort = effort_str;
+
+    if (fail_fast) {
+        if (!q4_mutex_trylock(&sv->mu)) {
+            free(effort_str); buf_free(&msgs_buf); buf_free(&tools_buf); image_list_free(&imgs);
+            send_busy_503(fd);
+            return;
+        }
+    } else {
+        q4_mutex_lock(&sv->mu);
+        if (q4_sock_disconnected(fd)) {
+            q4_atomic_add_i64(&sv->aborted_requests, 1);
+            q4_mutex_unlock(&sv->mu);
+            free(effort_str); buf_free(&msgs_buf); buf_free(&tools_buf); image_list_free(&imgs);
+            return;
+        }
+    }
+    q4_atomic_store_int(&sv->engine_busy, 1);
+
     uint64_t seq = ++sv->req_seq;
     int64_t created = (int64_t)time(NULL);
     char req_id[64];
@@ -1881,6 +2501,7 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
     free(effort_str);
     buf_free(&msgs_buf);
     if (prep_rc != 0) {
+        q4_atomic_store_int(&sv->engine_busy, 0);
         q4_mutex_unlock(&sv->mu);
         buf_free(&tools_buf);
         image_list_free(&imgs);
@@ -1889,6 +2510,7 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
     }
 
     if (pp.n_ids + 4 >= qwen4_session_max_ctx(sv->sess)) {
+        q4_atomic_store_int(&sv->engine_busy, 0);
         q4_mutex_unlock(&sv->mu);
         prepared_prompt_free(&pp);
         buf_free(&tools_buf);
@@ -1905,6 +2527,8 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
     if (imgs.count == 0 && cache_prompt) {
         cached_toks = qwen4_prefix_restore(sv->sess, pp.ids, pp.n_ids);
     } else {
+        /* Snapshot resident >0 session into LRU cache before cache_prompt:false wipes GPU KV! */
+        qwen4_prefix_preserve_resident(sv->sess);
         qwen4_session_reset(sv->sess);
     }
 
@@ -1912,7 +2536,7 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
     if (to_prefill < 0) to_prefill = 0;
 
     int client_aborted = 0;
-    const char *blabel = backend_label(sv->sess);
+    const char *blabel = backend_label_str(sv->backend_name);
     if (stream) {
         if (send_sse_headers(fd) < 0) client_aborted = 1;
         char init_detail[192];
@@ -1938,8 +2562,8 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
         }
     }
 
-    SsePrefillCtx pf_ctx = { fd, pp.n_ids, cached_toks, blabel, client_aborted };
-    if (stream && to_prefill > 0 && !client_aborted) {
+    SsePrefillCtx pf_ctx = { fd, stream, client_aborted, pp.n_ids, cached_toks, blabel };
+    if (to_prefill > 0 && !client_aborted) {
         qwen4_set_prefill_progress_cb(sv->sess, on_sse_prefill_progress, &pf_ctx);
     }
 
@@ -1961,16 +2585,30 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
             }
         }
     }
-    if (stream && to_prefill > 0) {
+    if (to_prefill > 0) {
         qwen4_set_prefill_progress_cb(sv->sess, NULL, NULL);
     }
-    if (pf_ctx.aborted) client_aborted = 1;
+    if (pf_rc == QWEN4_PREFILL_ABORTED || pf_ctx.aborted) {
+        client_aborted = 1;
+    }
     double t_pf_done = now_ms();
     double prefill_ms = t_pf_done - t_req0;
 
     if (client_aborted) {
-        sv->aborted_requests++;
+        int stepped_pf = qwen4_session_pos(sv->sess);
+        if (imgs.count == 0 && cache_prompt && stepped_pf > cached_toks && stepped_pf <= pp.n_ids) {
+            qwen4_prefix_save(sv->sess, pp.ids, stepped_pf);
+        }
+        if (imgs.count == 0 && stepped_pf > 0 && stepped_pf <= pp.n_ids) {
+            qwen4_ws_drafter_ingest_session(&sv->ws_drafter, pp.ids, stepped_pf);
+        }
+        q4_atomic_add_i64(&sv->aborted_requests, 1);
+        q4_atomic_store_i64(&sv->allocated_mb, qwen4_allocated_bytes(sv->sess) / (1024LL * 1024LL));
+        q4_atomic_store_int(&sv->engine_busy, 0);
         q4_mutex_unlock(&sv->mu);
+        write_capture_trace_line(sv, req_id, hdr, hdr_len, body, end, is_responses,
+                                 pp.effort_code, tc_mode, "aborted", 1,
+                                 pp.ids, pp.n_ids, cached_toks, NULL, NULL, NULL, 0, 0);
         prepared_prompt_free(&pp);
         buf_free(&tools_buf);
         image_list_free(&imgs);
@@ -1980,6 +2618,7 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
     if (pf_rc != 0) {
         const char *se = qwen4_session_error(sv->sess);
         const char *msg = (se && se[0]) ? se : "prefill failed";
+        q4_atomic_store_int(&sv->engine_busy, 0);
         q4_mutex_unlock(&sv->mu);
         prepared_prompt_free(&pp);
         buf_free(&tools_buf);
@@ -1997,9 +2636,6 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
         return;
     }
 
-    if (imgs.count == 0 && cache_prompt && cached_toks < pp.n_ids) {
-        qwen4_prefix_save(sv->sess, pp.ids, pp.n_ids);
-    }
     if (imgs.count == 0) {
         qwen4_ws_drafter_ingest_session(&sv->ws_drafter, pp.ids, pp.n_ids);
     }
@@ -2008,11 +2644,23 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
     qwen4_stream_parser_init(&sp, qwen4_parse_mode_for_effort(pp.effort_code), tools_buf.data, tools_buf.len);
     const Qwen4Tokenizer *tok = qwen4_session_tokenizer(sv->sess);
 
+    int32_t nl_id = -1;
+    {
+        size_t nl_cnt = 0;
+        int32_t tmp_nl[4];
+        if (qwen4_tokenize_segment(tok, "\n", 1, 0, tmp_nl, 4, &nl_cnt) == QWEN4_OK && nl_cnt == 1) {
+            nl_id = tmp_nl[0];
+        }
+    }
+
+    int think_budget = (int)qwen4_think_budget((int64_t)pp.effort_code, (int64_t)max_tok, has_tools != 0);
+    int suppress_tool_call = (tc_mode == Q4_TC_NONE_MODE) ? 1 : 0;
+
     if (stream) {
         if (to_prefill > 0) {
             double pf_tps = (prefill_ms > 0.5) ? ((double)to_prefill * 1000.0 / prefill_ms) : 0.0;
             char gen_detail[192];
-            if (draft_k > 0 && qwen4_session_mtp_ready(sv->sess)) {
+            if (draft_k > 0 && qwen4_session_mtp_ready(sv->sess) && !suppress_tool_call) {
                 snprintf(gen_detail, sizeof(gen_detail), "Prefilled %d tokens (%.0f tok/s) · MTP K=%d",
                          to_prefill, pf_tps, draft_k);
             } else {
@@ -2040,6 +2688,8 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
     size_t step_cap = (size_t)pp.n_ids + gen_cap + 64u;
     int32_t *gen_ids = (int32_t *)malloc(gen_cap * sizeof(int32_t));
     int32_t *stepped_ids = (int32_t *)malloc(step_cap * sizeof(int32_t));
+    float *gen_lps = (sv->capture_fd >= 0) ? (float *)calloc(gen_cap, sizeof(float)) : NULL;
+    uint8_t *gen_has_lp = (sv->capture_fd >= 0) ? (uint8_t *)calloc(gen_cap, 1) : NULL;
     int n_stepped = pp.n_ids;
     if (stepped_ids && pp.n_ids > 0) {
         memcpy(stepped_ids, pp.ids, (size_t)pp.n_ids * sizeof(int32_t));
@@ -2054,21 +2704,101 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
 
     sp_cfg.recent_tokens = gen_ids;
     sp_cfg.n_recent_tokens = 0;
-    int32_t cur_tok = qwen4_sample(sv->sess, &sp_cfg, active_rng);
+    int32_t cur_tok = sample_filtered_token(sv->sess, &sp_cfg, active_rng, suppress_tool_call);
+    float cur_lp = (gen_lps != NULL) ? compute_sampled_logprob(sv->sess, cur_tok) : 0.0f;
+    uint8_t cur_has_lp = (gen_lps != NULL) ? 1 : 0;
     double ttft_ms = now_ms() - t_req0;
     double t_dec0 = now_ms();
 
-    int use_mtp = (draft_k > 0 && qwen4_session_mtp_ready(sv->sess));
+    int use_mtp = (draft_k > 0 && qwen4_session_mtp_ready(sv->sess) && !suppress_tool_call);
     int mtp_steps = 0, mtp_accepted_sum = 0;
     int sess_max_ctx = qwen4_session_max_ctx(sv->sess);
 
+    int32_t forced_q[128];
+    int forced_head = 0, forced_len = 0;
+    int cur_is_forced = 0;
+    int think_close_forced = 0;
+    int tool_choice_satisfied = (tc_mode != Q4_TC_REQUIRED_MODE && tc_mode != Q4_TC_NAMED_MODE);
+    int saw_post_think_nl = 0;
+
     while (!client_aborted && n_gen < max_tok) {
-        if (client_disconnected(fd)) {
+        if (q4_sock_disconnected(fd)) {
             client_aborted = 1;
             break;
         }
-        if (qwen4_tokenizer_is_stop(tok, cur_tok)) { hit_stop = 1; break; }
-        gen_ids[n_gen++] = cur_tok;
+
+        /* 0.3 / 0.4: Close <think> deterministically on think_budget OR if model attempts early stop under tool_choice=required/named */
+        if (!cur_is_forced && !think_close_forced && sp.phase == 1 && cur_tok != QWEN4_TOK_THINK_CLOSE &&
+            ((think_budget >= 0 && reasoning_toks >= think_budget) ||
+             (!tool_choice_satisfied && qwen4_tokenizer_is_stop(tok, cur_tok)))) {
+            think_close_forced = 1;
+            saw_post_think_nl = 1;
+            forced_head = 0;
+            forced_len = 0;
+            if (nl_id >= 0) forced_q[forced_len++] = nl_id;
+            forced_q[forced_len++] = QWEN4_TOK_THINK_CLOSE;
+            if (nl_id >= 0) forced_q[forced_len++] = nl_id;
+            cur_tok = forced_q[forced_head++];
+            cur_is_forced = 1;
+            cur_lp = 0.0f;
+            cur_has_lp = 1;
+        }
+
+        /* 0.4: Deterministic `<tool_call>\n<function=...` transition upon exiting `</think>\n` */
+        if (!cur_is_forced && !tool_choice_satisfied && sp.phase == 2) {
+            if (nl_id >= 0 && cur_tok == nl_id && !saw_post_think_nl) {
+                saw_post_think_nl = 1;
+            } else {
+                tool_choice_satisfied = 1;
+                char fn_prefix[320];
+                if (tc_mode == Q4_TC_NAMED_MODE) {
+                    snprintf(fn_prefix, sizeof(fn_prefix), "\n<function=%s>\n", tc_fn_name);
+                } else {
+                    snprintf(fn_prefix, sizeof(fn_prefix), "\n<function=");
+                }
+                int32_t fn_toks[96];
+                size_t n_fn_toks = 0;
+                (void)qwen4_tokenize_segment(tok, fn_prefix, strlen(fn_prefix), 0, fn_toks, 96, &n_fn_toks);
+
+                if (tc_mode == Q4_TC_REQUIRED_MODE) {
+                    if (cur_tok != QWEN4_TOK_TOOL_CALL_OPEN) {
+                        forced_head = 0;
+                        forced_len = 0;
+                        forced_q[forced_len++] = QWEN4_TOK_TOOL_CALL_OPEN;
+                        for (size_t fi = 0; fi < n_fn_toks && forced_len < 128; fi++) {
+                            forced_q[forced_len++] = fn_toks[fi];
+                        }
+                        cur_tok = forced_q[forced_head++];
+                        cur_is_forced = 1;
+                        cur_lp = 0.0f;
+                        cur_has_lp = 1;
+                    }
+                } else if (tc_mode == Q4_TC_NAMED_MODE) {
+                    forced_head = 0;
+                    forced_len = 0;
+                    if (cur_tok != QWEN4_TOK_TOOL_CALL_OPEN) {
+                        forced_q[forced_len++] = QWEN4_TOK_TOOL_CALL_OPEN;
+                    }
+                    for (size_t fi = 0; fi < n_fn_toks && forced_len < 128; fi++) {
+                        forced_q[forced_len++] = fn_toks[fi];
+                    }
+                    if (cur_tok != QWEN4_TOK_TOOL_CALL_OPEN) {
+                        cur_tok = forced_q[forced_head++];
+                        cur_lp = 0.0f;
+                        cur_has_lp = 1;
+                    }
+                    cur_is_forced = 1;
+                }
+            }
+        }
+
+        if (!cur_is_forced && qwen4_tokenizer_is_stop(tok, cur_tok)) {
+            hit_stop = 1;
+            break;
+        }
+        gen_ids[n_gen] = cur_tok;
+        if (gen_lps) { gen_lps[n_gen] = cur_lp; gen_has_lp[n_gen] = cur_has_lp; }
+        n_gen++;
 
         Qwen4ParseDelta d = {0};
         qwen4_stream_parser_push_token(&sp, tok, cur_tok, &d, err, sizeof(err));
@@ -2076,17 +2806,30 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
         if (stream) {
             int er = is_responses ? emit_resp_sse_delta(fd, req_id, &d, &tool_idx)
                                   : emit_chat_sse_delta(fd, req_id, sv->model_id, created, &d, &tool_idx);
-            if (er < 0 || client_disconnected(fd)) { client_aborted = 1; break; }
+            if (er < 0 || q4_sock_disconnected(fd)) { client_aborted = 1; break; }
         } else {
             tool_idx += (int)d.n_calls;
         }
         if (n_gen >= max_tok) break;
+        if (q4_sock_disconnected(fd)) { client_aborted = 1; break; }
+
+        if (forced_head < forced_len) {
+            if (qwen4_step(sv->sess, cur_tok, 0) != 0) break;
+            if (stepped_ids && (size_t)(n_stepped + 1) <= step_cap) {
+                stepped_ids[n_stepped++] = cur_tok;
+            }
+            cur_tok = forced_q[forced_head++];
+            cur_is_forced = 1;
+            cur_lp = 0.0f;
+            cur_has_lp = 1;
+            continue;
+        }
 
         /* Deterministic Qwen4 XML tool-call scaffolding skip (#1177 item 3):
            When `sp` is inside `<tool_call>` and active `tools[]` schema uniquely determines
            the next XML scaffolding tokens, batch `[cur_tok, inj_ids...]` through `qwen4_prefill`
            with zero model guesswork while preserving 100% Snapshot-B BPE parity! */
-        if (enable_xml_skip && tools_buf.len > 0 && sp.phase == 3) {
+        if (enable_xml_skip && !suppress_tool_call && tools_buf.len > 0 && sp.phase == 3) {
             int32_t inj_ids[64];
             int max_inj = max_tok - n_gen;
             if (max_inj > 48) max_inj = 48;
@@ -2109,7 +2852,9 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
                         break;
                     }
                     if (n_gen >= max_tok) break;
-                    gen_ids[n_gen++] = inj_ids[k];
+                    gen_ids[n_gen] = inj_ids[k];
+                    if (gen_lps) { gen_lps[n_gen] = 0.0f; gen_has_lp[n_gen] = 1; }
+                    n_gen++;
                     xml_skipped_toks++;
                     Qwen4ParseDelta ds = {0};
                     qwen4_stream_parser_push_token(&sp, tok, inj_ids[k], &ds, err, sizeof(err));
@@ -2134,9 +2879,12 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
                     break;
                 }
                 if (n_gen >= max_tok) break;
+                cur_is_forced = 0;
                 sp_cfg.recent_tokens = gen_ids;
                 sp_cfg.n_recent_tokens = n_gen;
-                cur_tok = qwen4_sample(sv->sess, &sp_cfg, &sv->rng_state);
+                cur_tok = sample_filtered_token(sv->sess, &sp_cfg, active_rng, suppress_tool_call);
+                cur_lp = (gen_lps != NULL) ? compute_sampled_logprob(sv->sess, cur_tok) : 0.0f;
+                cur_has_lp = (gen_lps != NULL) ? 1 : 0;
                 continue;
             }
         }
@@ -2144,7 +2892,12 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
         sp_cfg.recent_tokens = gen_ids;
         sp_cfg.n_recent_tokens = n_gen;
 
-        if (use_mtp) {
+        int step_mtp_ok = use_mtp && !cur_is_forced && tool_choice_satisfied;
+        if (step_mtp_ok && sp.phase == 1 && think_budget >= 0 && reasoning_toks + draft_k + 1 >= think_budget) {
+            step_mtp_ok = 0;
+        }
+
+        if (step_mtp_ok) {
             int32_t acc[8];
             int32_t bonus = 0;
             int na = qwen4_step_mtp(sv->sess, cur_tok, draft_k, &sp_cfg, active_rng, acc, &bonus);
@@ -2158,7 +2911,9 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
             int stop_in_acc = 0;
             for (int a = 0; a < na && n_gen < max_tok; a++) {
                 if (qwen4_tokenizer_is_stop(tok, acc[a])) { hit_stop = 1; stop_in_acc = 1; break; }
-                gen_ids[n_gen++] = acc[a];
+                gen_ids[n_gen] = acc[a];
+                if (gen_lps) { gen_lps[n_gen] = 0.0f; gen_has_lp[n_gen] = 0; }
+                n_gen++;
                 Qwen4ParseDelta da = {0};
                 qwen4_stream_parser_push_token(&sp, tok, acc[a], &da, err, sizeof(err));
                 record_parsed_delta(&da, (int)sp.phase, seq, tool_idx, &reasoning_toks,
@@ -2166,20 +2921,28 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
                 if (stream) {
                     int er = is_responses ? emit_resp_sse_delta(fd, req_id, &da, &tool_idx)
                                           : emit_chat_sse_delta(fd, req_id, sv->model_id, created, &da, &tool_idx);
-                    if (er < 0 || client_disconnected(fd)) { client_aborted = 1; break; }
+                    if (er < 0 || q4_sock_disconnected(fd)) { client_aborted = 1; break; }
                 } else {
                     tool_idx += (int)da.n_calls;
                 }
             }
             if (client_aborted || stop_in_acc || n_gen >= max_tok) break;
             cur_tok = bonus;
+            cur_is_forced = 0;
+            cur_lp = (gen_lps != NULL) ? compute_sampled_logprob(sv->sess, cur_tok) : 0.0f;
+            cur_has_lp = (gen_lps != NULL) ? 1 : 0;
         } else {
+            forced_head = 0;
+            forced_len = 0;
+            cur_is_forced = 0;
             if (qwen4_step(sv->sess, cur_tok, 1) != 0) break;
             if (stepped_ids && (size_t)(n_stepped + 1) <= step_cap) {
                 stepped_ids[n_stepped++] = cur_tok;
             }
             sp_cfg.n_recent_tokens = n_gen;
-            cur_tok = qwen4_sample(sv->sess, &sp_cfg, active_rng);
+            cur_tok = sample_filtered_token(sv->sess, &sp_cfg, active_rng, suppress_tool_call);
+            cur_lp = (gen_lps != NULL) ? compute_sampled_logprob(sv->sess, cur_tok) : 0.0f;
+            cur_has_lp = (gen_lps != NULL) ? 1 : 0;
         }
     }
 
@@ -2200,18 +2963,19 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
     double decode_ms = now_ms() - t_dec0;
     double tok_per_s = (decode_ms > 0.0 && n_gen > 0) ? ((double)n_gen * 1000.0 / decode_ms) : 0.0;
     double avg_accept = (mtp_steps > 0) ? ((double)mtp_accepted_sum / (double)mtp_steps) : 0.0;
-    const char *finish_reason = (tool_idx > 0) ? "tool_calls" : (hit_stop ? "stop" : "length");
+    const char *finish_reason = client_aborted ? "aborted"
+                                               : ((tool_idx > 0) ? "tool_calls" : (hit_stop ? "stop" : "length"));
 
-    /* Save full Snapshot-B prefix:
+    /* Single coalescing Snapshot-B prefix save per turn (covers prompt-only, completed decode, AND mid-decode abort!):
        - Fast path: when generated tokens already match canonical Qwen4 framing, save `stepped_ids` directly (0 extra GPU ops).
        - Whitespace-resync path: if the model emitted leading/trailing whitespace in `<think>...</think>` or whitespace-only
          `content` before `<tool_call>` (which `chat-encode.coax` / client `.strip()` trims on Turn 2), re-encode the
-         canonical assistant turn onto Snapshot A (`pp.n_ids`) so Turn 2 still achieves a 100% Snapshot-B cache hit! */
+         canonical assistant turn onto the longest cached prefix so Turn 2 still achieves a 100% Snapshot-B cache hit! */
     int has_nonws_content = (full_content.len > 0 && !is_ascii_ws_only(full_content.data, full_content.len));
     int stepped_pos = qwen4_session_pos(sv->sess);
-    if (imgs.count == 0 && stepped_ids && stepped_pos > pp.n_ids && stepped_pos == n_stepped) {
+    if (imgs.count == 0 && stepped_ids && stepped_pos >= pp.n_ids && stepped_pos == n_stepped) {
         int saved_canon = 0;
-        if (cache_prompt && !client_aborted && hit_stop) {
+        if (stepped_pos > pp.n_ids && cache_prompt && !client_aborted && hit_stop) {
             int reason_has_outer_ws = (full_reason.len > 0 &&
                 ((unsigned char)full_reason.data[0] <= ' ' ||
                  (unsigned char)full_reason.data[full_reason.len - 1] <= ' '));
@@ -2239,7 +3003,7 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
 
                 Qwen4ChatOptions copts_one = qwen4_chat_options_default();
                 copts_one.add_generation_prompt = 0;
-                copts_one.reasoning_effort = (pp.effort_code == 0) ? "off" : "high";
+                copts_one.reasoning_effort = effort_code_label(pp.effort_code);
                 int32_t *one_ids = NULL, *one_lab = NULL;
                 size_t n_one = 0;
                 int one_eff = 0;
@@ -2257,7 +3021,7 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
                             break;
                         }
                     }
-                    /* Include up through `<|im_end|>` (exclude trailing `\n` at `n_one - 1` if desired, or include it!) */
+                    /* Include up through `<|im_end|>` */
                     size_t end_off = n_one;
                     while (end_off > body_off && one_ids[end_off - 1] != QWEN4_TOK_IM_END) end_off--;
                     if (body_off > 0 && end_off > body_off) {
@@ -2285,17 +3049,29 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
             }
         }
         if (!saved_canon) {
-            if (cache_prompt) {
+            if (cache_prompt && (stepped_pos > pp.n_ids || stepped_pos > cached_toks)) {
                 qwen4_prefix_save(sv->sess, stepped_ids, stepped_pos);
             }
-            qwen4_ws_drafter_ingest_session(&sv->ws_drafter, stepped_ids, stepped_pos);
+            if (stepped_pos > pp.n_ids) {
+                qwen4_ws_drafter_ingest_session(&sv->ws_drafter, stepped_ids, stepped_pos);
+            }
         }
+    }
+    if (!cache_prompt) {
+        qwen4_session_reset(sv->sess);
     }
 
     if (client_aborted) {
-        sv->aborted_requests++;
+        q4_atomic_add_i64(&sv->aborted_requests, 1);
     }
+    q4_atomic_store_i64(&sv->allocated_mb, qwen4_allocated_bytes(sv->sess) / (1024LL * 1024LL));
+    q4_atomic_store_int(&sv->engine_busy, 0);
     q4_mutex_unlock(&sv->mu);
+
+    write_capture_trace_line(sv, req_id, hdr, hdr_len, body, end, is_responses,
+                             pp.effort_code, tc_mode, finish_reason, client_aborted,
+                             pp.ids, pp.n_ids, cached_toks,
+                             gen_ids, gen_lps, gen_has_lp, n_gen, reasoning_toks);
 
     if (!client_aborted) {
         Buf usage_json = {0};
@@ -2398,6 +3174,8 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
     image_list_free(&imgs);
     free(stepped_ids);
     free(gen_ids);
+    free(gen_lps);
+    free(gen_has_lp);
 }
 
 /* ---- /v1/prefix-prewarm & /v1/workspace-context Endpoints ---- */
@@ -2436,11 +3214,12 @@ static void handle_prefix_prewarm(ServerState *sv, int fd, const char *body, siz
         buf_adds(&msgs_buf, "[]");
     }
     const char *t0 = NULL, *t1 = NULL;
-    if (js_obj_get(body, end, "tools", &t0, &t1) && *t0 == '[') {
+    if (js_obj_get(body, end, "tools", &t0, &t1) && js_array_is_nonempty(t0, t1)) {
         buf_add(&tools_buf, t0, (size_t)(t1 - t0));
     }
 
     q4_mutex_lock(&sv->mu);
+    q4_atomic_store_int(&sv->engine_busy, 1);
     PreparedPrompt pp;
     int prep_rc = build_prepared_prompt(sv->sess, sv->chat_template_override_src, msgs_buf.data, msgs_buf.len,
                                         tools_buf.data, tools_buf.len, &copts, &imgs, &pp, err, sizeof(err));
@@ -2450,6 +3229,7 @@ static void handle_prefix_prewarm(ServerState *sv, int fd, const char *body, siz
     image_list_free(&imgs);
 
     if (prep_rc != 0) {
+        q4_atomic_store_int(&sv->engine_busy, 0);
         q4_mutex_unlock(&sv->mu);
         send_error_json(fd, 400, "Bad Request", err[0] ? err : "failed to encode prewarm prompt");
         return;
@@ -2461,6 +3241,7 @@ static void handle_prefix_prewarm(ServerState *sv, int fd, const char *body, siz
         if (slen > 0) target_toks = slen;
     }
     if (target_toks <= 0 || target_toks + 4 >= qwen4_session_max_ctx(sv->sess)) {
+        q4_atomic_store_int(&sv->engine_busy, 0);
         q4_mutex_unlock(&sv->mu);
         prepared_prompt_free(&pp);
         send_error_json(fd, 400, "Bad Request", "prewarm prefix empty or exceeds max_ctx");
@@ -2483,6 +3264,8 @@ static void handle_prefix_prewarm(ServerState *sv, int fd, const char *body, siz
         qwen4_ws_drafter_ingest_session(&sv->ws_drafter, pp.ids, target_toks);
     }
     double elapsed_ms = now_ms() - t_start;
+    q4_atomic_store_i64(&sv->allocated_mb, qwen4_allocated_bytes(sv->sess) / (1024LL * 1024LL));
+    q4_atomic_store_int(&sv->engine_busy, 0);
     q4_mutex_unlock(&sv->mu);
     prepared_prompt_free(&pp);
 
@@ -2602,6 +3385,8 @@ static void handle_workspace_context(ServerState *sv, int fd, const char *method
         buf_add_json_str(&out, draft_text ? draft_text : "", draft_text ? draft_text_len : 0);
     }
     buf_adds(&out, "}");
+    q4_atomic_store_int(&sv->ws_files, sv->ws_drafter.ws_files);
+    q4_atomic_store_int(&sv->ws_tokens, sv->ws_drafter.ws_len);
     q4_mutex_unlock(&sv->mu);
 
     free(propose_ctx);
@@ -3009,24 +3794,7 @@ static void handle_qualify(ServerState *sv, int fd) {
     buf_free(&out);
 }
 
-/* ---- HTTP/1.1 Socket Reader & Server Main ---- */
-
-static size_t parse_content_length(const char *hdr, size_t hdr_len) {
-    const char *p = hdr;
-    const char *end = hdr + hdr_len;
-    while (p < end) {
-        const char *le = (const char *)memchr(p, '\n', (size_t)(end - p));
-        if (!le) le = end;
-        size_t ln = (size_t)(le - p);
-        if (ln >= 15 && strncasecmp(p, "Content-Length:", 15) == 0) {
-            const char *v = p + 15;
-            while (v < le && (*v == ' ' || *v == '\t')) v++;
-            return (size_t)strtoull(v, NULL, 10);
-        }
-        p = (le < end) ? le + 1 : end;
-    }
-    return 0;
-}
+/* ---- HTTP/1.1 Threaded Client Dispatch & Server Lifecycle ---- */
 
 static void handle_client(ServerState *sv, int fd) {
 #ifdef _WIN32
@@ -3099,9 +3867,9 @@ static void handle_client(ServerState *sv, int fd) {
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/qualify") == 0) {
         handle_qualify(sv, fd);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/chat/completions") == 0) {
-        handle_inference(sv, fd, req.data + hdr_end, clen, 0);
+        handle_inference(sv, fd, req.data, hdr_end, req.data + hdr_end, clen, 0);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/responses") == 0) {
-        handle_inference(sv, fd, req.data + hdr_end, clen, 1);
+        handle_inference(sv, fd, req.data, hdr_end, req.data + hdr_end, clen, 1);
     } else if (strcmp(method, "POST") == 0 &&
                (strcmp(path, "/v1/prefix-prewarm") == 0 || strcmp(path, "/v1/prefix/prewarm") == 0)) {
         handle_prefix_prewarm(sv, fd, req.data + hdr_end, clen);
@@ -3115,6 +3883,233 @@ static void handle_client(ServerState *sv, int fd) {
     buf_free(&req);
 }
 
+typedef struct {
+    ServerState *sv;
+    int          cfd;
+} ClientTask;
+
+#ifdef _WIN32
+static DWORD WINAPI client_worker_entry(LPVOID arg) {
+    ClientTask *t = (ClientTask *)arg;
+    handle_client(t->sv, t->cfd);
+    q4_sock_close(t->cfd);
+    q4_atomic_add_int(&t->sv->active_clients, -1);
+    free(t);
+    return 0;
+}
+#else
+static void *client_worker_entry(void *arg) {
+    ClientTask *t = (ClientTask *)arg;
+    handle_client(t->sv, t->cfd);
+    q4_sock_close(t->cfd);
+    q4_atomic_add_int(&t->sv->active_clients, -1);
+    free(t);
+    return NULL;
+}
+#endif
+
+static void dispatch_client_conn(ServerState *sv, int cfd) {
+    if (q4_atomic_load_int(&sv->active_clients) >= Q4_MAX_CLIENT_THREADS) {
+        send_busy_503(cfd);
+        q4_sock_close(cfd);
+        return;
+    }
+    ClientTask *t = (ClientTask *)malloc(sizeof(ClientTask));
+    if (!t) {
+        q4_sock_close(cfd);
+        return;
+    }
+    t->sv = sv;
+    t->cfd = cfd;
+    q4_atomic_add_int(&sv->active_clients, 1);
+
+#ifdef _WIN32
+    HANDLE th = CreateThread(NULL, 0, client_worker_entry, t, 0, NULL);
+    if (!th) {
+        q4_atomic_add_int(&sv->active_clients, -1);
+        handle_client(sv, cfd);
+        q4_sock_close(cfd);
+        free(t);
+        return;
+    }
+    CloseHandle(th);
+#else
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&th, &attr, client_worker_entry, t);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        q4_atomic_add_int(&sv->active_clients, -1);
+        handle_client(sv, cfd);
+        q4_sock_close(cfd);
+        free(t);
+    }
+#endif
+}
+
+static int q4_server_init_state(ServerState *sv, Qwen4Session *sess,
+                                const char *model_path, const char *model_id,
+                                int draft_k, int reject_when_busy,
+                                const char *capture_dir, char *err, size_t err_cap) {
+    memset(sv, 0, sizeof(*sv));
+    q4_mutex_init(&sv->mu);
+    q4_mutex_init(&sv->capture_mu);
+    sv->sess = sess;
+    sv->model_id = model_id;
+    sv->backend_name = qwen4_backend_name(sess);
+    sv->mtp_ready = qwen4_session_mtp_ready(sess);
+    sv->vision_ready = qwen4_session_vision_ready(sess);
+    sv->max_ctx = qwen4_session_max_ctx(sess);
+    sv->prefix_slots = qwen4_prefix_slot_count(sess);
+    const Qwen4EngineBudget *bg = qwen4_session_budget(sess);
+    sv->ple_mmap_mb = bg ? bg->ple_mmap_mb : 0;
+    q4_atomic_store_i64(&sv->allocated_mb, qwen4_allocated_bytes(sess) / (1024LL * 1024LL));
+    sv->default_draft_k = draft_k;
+    sv->reject_when_busy = reject_when_busy;
+    sv->capture_fd = -1;
+    sv->rng_state = 0x9e3779b97f4a7c15ULL ^ (uint64_t)time(NULL);
+    compute_model_sha256(sess, model_path, model_id, sv->model_sha256);
+    memcpy(sv->weights_sha256, sv->model_sha256, sizeof(sv->weights_sha256));
+    snprintf(sv->thinking_control, sizeof(sv->thinking_control), "reasoning_effort");
+    sv->supports_tools = 1;
+    (void)qwen4_ws_drafter_init(&sv->ws_drafter);
+    qwen4_session_set_ws_drafter(sess, &sv->ws_drafter);
+
+    if (capture_dir && capture_dir[0]) {
+        if (q4_mkdir_p(capture_dir) != 0) {
+            snprintf(err, err_cap, "failed to create --capture-jsonl directory '%s'", capture_dir);
+            qwen4_ws_drafter_free(&sv->ws_drafter);
+            q4_mutex_destroy(&sv->capture_mu);
+            q4_mutex_destroy(&sv->mu);
+            return -1;
+        }
+        char trace_path[1200];
+        snprintf(trace_path, sizeof(trace_path), "%s/traces.jsonl", capture_dir);
+#ifdef _WIN32
+        sv->capture_fd = _open(trace_path, _O_WRONLY | _O_CREAT | _O_APPEND | _O_BINARY, 0644);
+#else
+        sv->capture_fd = open(trace_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+#endif
+        if (sv->capture_fd < 0) {
+            snprintf(err, err_cap, "failed to open trace file '%s'", trace_path);
+            qwen4_ws_drafter_free(&sv->ws_drafter);
+            q4_mutex_destroy(&sv->capture_mu);
+            q4_mutex_destroy(&sv->mu);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void q4_server_destroy_state(ServerState *sv) {
+    if (!sv) return;
+    while (q4_atomic_load_int(&sv->active_clients) > 0) {
+        q4_sleep_ms(2);
+    }
+    if (sv->capture_fd >= 0) {
+#ifdef _WIN32
+        _close(sv->capture_fd);
+#else
+        close(sv->capture_fd);
+#endif
+        sv->capture_fd = -1;
+    }
+    free(sv->baseline_logits);
+    sv->baseline_logits = NULL;
+    free(sv->chat_template_override_src);
+    sv->chat_template_override_src = NULL;
+    qwen4_ws_drafter_free(&sv->ws_drafter);
+    q4_mutex_destroy(&sv->capture_mu);
+    q4_mutex_destroy(&sv->mu);
+}
+
+static int q4_server_bind_listen(const char *host, int port, int *out_bound_port) {
+#ifdef _WIN32
+    SOCKET lsock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (lsock == INVALID_SOCKET) return -1;
+    int lfd = (int)lsock;
+#else
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) return -1;
+#endif
+    int yes = 1;
+    setsockopt(Q4_SOCK(lfd), SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, (int)sizeof(yes));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host, &addr.sin_addr) <= 0) addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (bind(Q4_SOCK(lfd), (struct sockaddr *)&addr, (int)sizeof(addr)) < 0 || listen(Q4_SOCK(lfd), 64) < 0) {
+        q4_sock_close(lfd);
+        return -1;
+    }
+    if (out_bound_port) {
+        struct sockaddr_in bound;
+        memset(&bound, 0, sizeof(bound));
+#ifdef _WIN32
+        int blen = (int)sizeof(bound);
+#else
+        socklen_t blen = sizeof(bound);
+#endif
+        if (getsockname(Q4_SOCK(lfd), (struct sockaddr *)&bound, &blen) == 0) {
+            *out_bound_port = (int)ntohs(bound.sin_port);
+        } else {
+            *out_bound_port = port;
+        }
+    }
+    return lfd;
+}
+
+static void q4_server_run_loop(ServerState *sv, int lfd) {
+    while (!g_stop && !q4_atomic_load_int(&sv->stop_flag)) {
+#ifdef _WIN32
+        WSAPOLLFD lpfd;
+        lpfd.fd = (SOCKET)(uintptr_t)lfd;
+        lpfd.events = POLLRDNORM;
+        lpfd.revents = 0;
+        int pr = WSAPoll(&lpfd, 1, 50);
+        if (pr <= 0) continue;
+        struct sockaddr_in cli;
+        int clen = (int)sizeof(cli);
+        SOCKET csock = accept((SOCKET)(uintptr_t)lfd, (struct sockaddr *)&cli, &clen);
+        if (csock == INVALID_SOCKET) {
+            if (q4_sock_eintr()) continue;
+            break;
+        }
+        int cfd = (int)csock;
+#else
+        struct pollfd lpfd;
+        lpfd.fd = lfd;
+        lpfd.events = POLLIN;
+        lpfd.revents = 0;
+        int pr = poll(&lpfd, 1, 50);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
+        struct sockaddr_in cli;
+        socklen_t clen = sizeof(cli);
+        int cfd = accept(lfd, (struct sockaddr *)&cli, &clen);
+        if (cfd < 0) {
+            if (q4_sock_eintr()) continue;
+            break;
+        }
+#endif
+        int nd = 1;
+        setsockopt(Q4_SOCK(cfd), IPPROTO_TCP, TCP_NODELAY, (const char *)&nd, (int)sizeof(nd));
+        dispatch_client_conn(sv, cfd);
+    }
+    while (q4_atomic_load_int(&sv->active_clients) > 0) {
+        q4_sleep_ms(2);
+    }
+}
+
+#ifndef QWEN4_SERVE_NO_MAIN
 int main(int argc, char **argv) {
     const char *model_path = NULL;
 #ifdef __APPLE__
@@ -3130,10 +4125,13 @@ int main(int argc, char **argv) {
     const char *inspect_gguf_path = NULL;
     const char *model_id = "qwen4-35b-a3b";
     const char *host = "127.0.0.1";
+    const char *capture_dir = NULL;
     int port = 8091;
     int max_ctx = 0;
     int draft_k = 2;
     int disable_qsa = 0;
+    int prefix_slots = 4;
+    int reject_when_busy = 0;
     int probe_hw = 0;
     int auto_prefix_cache = 0;
     const char *prefix_cache_dir = NULL;
@@ -3155,6 +4153,9 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--ctx-size") == 0 && i + 1 < argc) max_ctx = atoi(argv[++i]);
         else if (strcmp(argv[i], "--draft-k") == 0 && i + 1 < argc) draft_k = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--prefix-slots") == 0 && i + 1 < argc) prefix_slots = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--reject-when-busy") == 0) reject_when_busy = 1;
+        else if (strcmp(argv[i], "--capture-jsonl") == 0 && i + 1 < argc) capture_dir = argv[++i];
         else if (strcmp(argv[i], "--no-qsa") == 0) disable_qsa = 1;
         else if (strcmp(argv[i], "--probe-hw") == 0) probe_hw = 1;
         else if (strcmp(argv[i], "--prefix-cache-dir") == 0 && i + 1 < argc) prefix_cache_dir = argv[++i];
@@ -3165,7 +4166,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Usage: %s --model <path.gguf> [--kernels <qwen4-kernels.{metal,ptxb,cu}>] [--mtp <mtp.gguf>] "
                             "[--mmproj <mmproj.gguf>] [--lora <adapter.{gguf,safetensors}>] [--chat-template-file <path.jinja>] "
                             "[--qualify-json <out.json>] [--inspect-gguf <path.gguf>] [--host 127.0.0.1] [--port 8091] "
-                            "[--ctx-size N] [--draft-k 2] [--no-mtp] [--no-qsa] [--prefix-cache-dir <dir>] [--auto-prefix-cache] "
+                            "[--ctx-size N] [--draft-k 2] [--prefix-slots 4] [--reject-when-busy] [--capture-jsonl <dir>] "
+                            "[--no-mtp] [--no-qsa] [--prefix-cache-dir <dir>] [--auto-prefix-cache] "
                             "[--prefix-snapshot-save <path>] [--prefix-snapshot-load <path>] [--probe-hw]\n", argv[0]);
             return 2;
         }
@@ -3336,16 +4338,37 @@ int main(int argc, char **argv) {
     opts.max_ctx = max_ctx;
     opts.draft_k = draft_k;
     opts.disable_qsa = disable_qsa;
+    opts.prefix_slots = prefix_slots;
+
+#ifdef _WIN32
+    if (!getenv("PSIONIC_QWEN4_STATUS")) _putenv_s("PSIONIC_QWEN4_STATUS", "1");
+#else
+    setenv("PSIONIC_QWEN4_STATUS", "1", 0);
+#endif
+
+    Qwen4Session *sess = NULL;
+    char err[512] = {0};
+    if (qwen4_session_open(&opts, &sess, err, sizeof(err)) != 0) {
+        fprintf(stderr, "psionic-qwen4-serve: failed to open session: %s\n", err);
+        free(tpl_override_buf);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return 1;
+    }
 
     ServerState sv;
-    memset(&sv, 0, sizeof(sv));
-    q4_mutex_init(&sv.mu);
-    sv.model_id = model_id;
-    sv.default_draft_k = draft_k;
-    sv.rng_state = 0x9e3779b97f4a7c15ULL ^ (uint64_t)time(NULL);
+    if (q4_server_init_state(&sv, sess, model_path, model_id, draft_k, reject_when_busy, capture_dir, err, sizeof(err)) != 0) {
+        fprintf(stderr, "psionic-qwen4-serve: %s\n", err);
+        free(tpl_override_buf);
+        qwen4_session_close(sess);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return 1;
+    }
     sv.prefix_snapshot_save = prefix_snapshot_save;
     sv.prefix_snapshot_load = prefix_snapshot_load;
-    (void)qwen4_ws_drafter_init(&sv.ws_drafter);
 
     if (prefix_cache_dir && prefix_cache_dir[0]) {
         snprintf(sv.prefix_cache_dir, sizeof(sv.prefix_cache_dir), "%s", prefix_cache_dir);
@@ -3363,26 +4386,6 @@ int main(int argc, char **argv) {
             }
         }
     }
-
-#ifdef _WIN32
-    if (!getenv("PSIONIC_QWEN4_STATUS")) _putenv_s("PSIONIC_QWEN4_STATUS", "1");
-#else
-    setenv("PSIONIC_QWEN4_STATUS", "1", 0);
-#endif
-
-    char err[512] = {0};
-    if (qwen4_session_open(&opts, &sv.sess, err, sizeof(err)) != 0) {
-        fprintf(stderr, "psionic-qwen4-serve: failed to open session: %s\n", err);
-        qwen4_ws_drafter_free(&sv.ws_drafter);
-        free(tpl_override_buf);
-        q4_mutex_destroy(&sv.mu);
-#ifdef _WIN32
-        WSACleanup();
-#endif
-        return 1;
-    }
-
-    qwen4_session_set_ws_drafter(sv.sess, &sv.ws_drafter);
 
     if (sv.prefix_snapshot_load && sv.prefix_snapshot_load[0]) {
         int loaded_toks = 0;
@@ -3405,15 +4408,15 @@ int main(int argc, char **argv) {
     if (lora_path) {
         if (qwen4_session_load_lora(sv.sess, lora_path, NULL, 1.0f, err, sizeof(err)) != 0) {
             fprintf(stderr, "psionic-qwen4-serve: failed to load --lora '%s': %s\n", lora_path, err);
-            qwen4_session_close(sv.sess);
-            qwen4_ws_drafter_free(&sv.ws_drafter);
             free(tpl_override_buf);
-            q4_mutex_destroy(&sv.mu);
+            q4_server_destroy_state(&sv);
+            qwen4_session_close(sess);
 #ifdef _WIN32
             WSACleanup();
 #endif
             return 1;
         }
+        q4_atomic_store_i64(&sv.allocated_mb, qwen4_allocated_bytes(sv.sess) / (1024LL * 1024LL));
     }
 
     /* Populate /props digests & active template metadata via #authority gi_analyze_template. */
@@ -3466,49 +4469,20 @@ int main(int argc, char **argv) {
         }
         if (qjson.data && qjson.len > 0) fwrite(qjson.data, 1, qjson.len, stdout);
         buf_free(&qjson);
-        free(sv.baseline_logits);
-        free(sv.chat_template_override_src);
-        qwen4_session_close(sv.sess);
-        qwen4_ws_drafter_free(&sv.ws_drafter);
-        q4_mutex_destroy(&sv.mu);
+        q4_server_destroy_state(&sv);
+        qwen4_session_close(sess);
 #ifdef _WIN32
         WSACleanup();
 #endif
         return qrc;
     }
-#ifdef _WIN32
-    SOCKET lsock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (lsock == INVALID_SOCKET) {
-        fprintf(stderr, "psionic-qwen4-serve: socket failed (%d)\n", WSAGetLastError());
-        qwen4_session_close(sv.sess);
-        q4_mutex_destroy(&sv.mu);
-        WSACleanup();
-        return 1;
-    }
-    int lfd = (int)lsock;
-#else
-    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+
+    int bound_port = port;
+    int lfd = q4_server_bind_listen(host, port, &bound_port);
     if (lfd < 0) {
-        perror("socket");
-        qwen4_session_close(sv.sess);
-        q4_mutex_destroy(&sv.mu);
-        return 1;
-    }
-#endif
-    int yes = 1;
-    setsockopt(Q4_SOCK(lfd), SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, (int)sizeof(yes));
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-    if (inet_pton(AF_INET, host, &addr.sin_addr) <= 0) addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-    if (bind(Q4_SOCK(lfd), (struct sockaddr *)&addr, (int)sizeof(addr)) < 0 || listen(Q4_SOCK(lfd), 64) < 0) {
         perror("bind/listen");
-        q4_sock_close(lfd);
-        qwen4_session_close(sv.sess);
-        q4_mutex_destroy(&sv.mu);
+        q4_server_destroy_state(&sv);
+        qwen4_session_close(sess);
 #ifdef _WIN32
         WSACleanup();
 #endif
@@ -3518,45 +4492,13 @@ int main(int argc, char **argv) {
     InterlockedExchange(&g_listen_fd, (LONG)lfd);
 #endif
 
-    const Qwen4EngineBudget *bg = qwen4_session_budget(sv.sess);
-    fprintf(stderr, "[psionic-qwen4-serve] listening on http://%s:%d | model=%s | ctx=%d | mtp=%d (K=%d) | vision=%d | gpu_mb=%" PRId64 " | ple_mmap_mb=%" PRId64 "\n",
-            host, port, sv.model_id, qwen4_session_max_ctx(sv.sess),
-            qwen4_session_mtp_ready(sv.sess), draft_k, qwen4_session_vision_ready(sv.sess),
-            (int64_t)(qwen4_allocated_bytes(sv.sess) / (1024LL * 1024LL)), bg ? bg->ple_mmap_mb : (int64_t)0);
+    fprintf(stderr, "[psionic-qwen4-serve] listening on http://%s:%d | model=%s | ctx=%d | slots=%d | mtp=%d (K=%d) | vision=%d | gpu_mb=%" PRId64 " | ple_mmap_mb=%" PRId64 "\n",
+            host, bound_port, sv.model_id, sv.max_ctx, sv.prefix_slots,
+            sv.mtp_ready, draft_k, sv.vision_ready,
+            q4_atomic_load_i64(&sv.allocated_mb), sv.ple_mmap_mb);
     fflush(stderr);
 
-    while (!g_stop) {
-        struct sockaddr_in cli;
-#ifdef _WIN32
-        int clen = (int)sizeof(cli);
-        SOCKET csock = accept((SOCKET)(uintptr_t)lfd, (struct sockaddr *)&cli, &clen);
-        if (csock == INVALID_SOCKET) {
-            if (q4_sock_eintr()) continue;
-            break;
-        }
-        int cfd = (int)csock;
-#else
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(lfd, &rfds);
-        struct timeval tv_acc = { 0, 200000 };
-        int src = select(lfd + 1, &rfds, NULL, NULL, &tv_acc);
-        if (src <= 0) {
-            if (src < 0 && !q4_sock_eintr()) break;
-            continue;
-        }
-        socklen_t clen = sizeof(cli);
-        int cfd = accept(lfd, (struct sockaddr *)&cli, &clen);
-        if (cfd < 0) {
-            if (q4_sock_eintr()) continue;
-            break;
-        }
-#endif
-        int nd = 1;
-        setsockopt(Q4_SOCK(cfd), IPPROTO_TCP, TCP_NODELAY, (const char *)&nd, (int)sizeof(nd));
-        handle_client(&sv, cfd);
-        q4_sock_close(cfd);
-    }
+    q4_server_run_loop(&sv, lfd);
 
 #ifdef _WIN32
     LONG rem = InterlockedExchange(&g_listen_fd, -1);
@@ -3564,13 +4506,11 @@ int main(int argc, char **argv) {
 #else
     q4_sock_close(lfd);
 #endif
-    free(sv.baseline_logits);
-    free(sv.chat_template_override_src);
-    qwen4_session_close(sv.sess);
-    qwen4_ws_drafter_free(&sv.ws_drafter);
-    q4_mutex_destroy(&sv.mu);
+    q4_server_destroy_state(&sv);
+    qwen4_session_close(sess);
 #ifdef _WIN32
     WSACleanup();
 #endif
     return 0;
 }
+#endif /* QWEN4_SERVE_NO_MAIN */

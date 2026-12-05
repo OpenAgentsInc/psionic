@@ -7,6 +7,7 @@
 //   ./coax/bin/coax test psionic/lib/qwen4/chat-encode.coax
 //   ./coax/bin/coax mutate psionic/lib/qwen4/chat-encode.coax --changed origin/main
 #load "@coax/json/json.coax";
+#load "prefix-lru.coax";
 #authority;
 
 Q4_OK           :: 0;
@@ -19,10 +20,11 @@ Q4_ERR_TOOL     :: 6;
 Q4_ERR_ARGS     :: 7;
 Q4_ERR_CAP      :: 8;
 
-Q4_EFFORT_OFF   :: 0;
-Q4_EFFORT_LOW   :: 1;
-Q4_EFFORT_HIGH  :: 2;
-Q4_EFFORT_XHIGH :: 3;
+Q4_EFFORT_OFF    :: 0;
+Q4_EFFORT_LOW    :: 1;
+Q4_EFFORT_HIGH   :: 2;
+Q4_EFFORT_XHIGH  :: 3;
+Q4_EFFORT_MEDIUM :: 4;
 
 Q4_ROLE_SYSTEM    :: 0;
 Q4_ROLE_USER      :: 1;
@@ -56,8 +58,9 @@ Q4CallId :: struct {
 
 q4_effort_parse :: (effort: string) -> int #effects(all) {
   if effort == "" { return -1; }
-  if effort == "off" { return Q4_EFFORT_OFF; }
+  if effort == "off" || effort == "none" { return Q4_EFFORT_OFF; }
   if effort == "low" { return Q4_EFFORT_LOW; }
+  if effort == "medium" { return Q4_EFFORT_MEDIUM; }
   if effort == "high" { return Q4_EFFORT_HIGH; }
   if effort == "xhigh" { return Q4_EFFORT_XHIGH; }
   return -2;
@@ -65,7 +68,7 @@ q4_effort_parse :: (effort: string) -> int #effects(all) {
 
 // Normalize (enable_thinking_mode, reasoning_effort):
 //   enable_mode: -1 = None, 0 = False, 1 = True
-//   returns Q4_EFFORT_* (0..3), -1 on unsupported input, or -2 on conflict.
+//   returns Q4_EFFORT_* (0..4), -1 on unsupported input, or -2 on conflict.
 q4_normalize_thinking :: (enable_mode: int, effort: string) -> int #export_c #effects(all) {
   if enable_mode < -1 || enable_mode > 1 { return -1; }
   ec := q4_effort_parse(effort);
@@ -84,8 +87,37 @@ q4_normalize_thinking :: (enable_mode: int, effort: string) -> int #export_c #ef
 q4_effort_instruction :: (effort_code: int) -> string #effects(all) {
   if effort_code == Q4_EFFORT_OFF { return "Reasoning effort is set to off."; }
   if effort_code == Q4_EFFORT_LOW { return "Reasoning effort is set to low."; }
+  if effort_code == Q4_EFFORT_MEDIUM { return "Reasoning effort is set to medium."; }
   if effort_code == Q4_EFFORT_HIGH { return "Reasoning effort is set to high."; }
   return "Reasoning effort is set to xhigh.";
+}
+
+// Route adaptive "auto" effort: off on tool-free side turns, high after error signals, low otherwise.
+q4_resolve_auto_effort :: (has_tools: bool, has_error_signal: bool) -> int #export_c #effects(all) {
+  if !has_tools { return Q4_EFFORT_OFF; }
+  if has_error_signal { return Q4_EFFORT_HIGH; }
+  return Q4_EFFORT_LOW;
+}
+
+// Compute maximum <think> token budget before deterministic `\n</think>\n` (3-token) closure,
+// reserving at least min(256, max_tokens / 4) post-</think> tokens when has_tools is true.
+qwen4_think_budget :: (effort: int, max_tokens: int, has_tools: bool) -> int #export_c #effects(all) {
+  if effort < Q4_EFFORT_OFF || effort > Q4_EFFORT_MEDIUM { return -1; }
+  if effort == Q4_EFFORT_OFF { return 0; }
+  cap := 32768;
+  if effort == Q4_EFFORT_LOW { cap = 256; }
+  else if effort == Q4_EFFORT_MEDIUM { cap = 1024; }
+  else if effort == Q4_EFFORT_HIGH { cap = 4096; }
+
+  q4 := max_tokens / 4;
+  q8 := max_tokens / 8;
+  res_tools := ifx q4 < 256 then q4 else 256; // mutant: equivalent (q4 == 256 yields 256 in both branches)
+  res_plain := ifx q8 < 64 then q8 else 64;   // mutant: equivalent (q8 == 64 yields 64 in both branches)
+  reserve := ifx has_tools then res_tools else res_plain;
+
+  avail := max_tokens - reserve - 3;
+  if avail <= 0 { return 0; } // mutant: equivalent (avail == 0 returns 0 in both branches since cap >= 256)
+  return ifx cap < avail then cap else avail; // mutant: equivalent (cap == avail yields cap in both branches)
 }
 
 q4_role_parse :: (role: string) -> int #effects(all) {
@@ -735,33 +767,91 @@ q4_chat_encode_json :: (
 // #test and #forall authority checks
 // ---------------------------------------------------------------------------
 
-#test "thinking control mapping covers all 15 valid pairs and rejects conflicts and invalid inputs" {
+#test "thinking control mapping covers all valid pairs (including none and medium) and rejects conflicts and invalid inputs" {
   #assert q4_normalize_thinking(-1, "") == Q4_EFFORT_HIGH;
   #assert q4_normalize_thinking(-1, "off") == Q4_EFFORT_OFF;
+  #assert q4_normalize_thinking(-1, "none") == Q4_EFFORT_OFF;
   #assert q4_normalize_thinking(-1, "low") == Q4_EFFORT_LOW;
+  #assert q4_normalize_thinking(-1, "medium") == Q4_EFFORT_MEDIUM;
   #assert q4_normalize_thinking(-1, "high") == Q4_EFFORT_HIGH;
   #assert q4_normalize_thinking(-1, "xhigh") == Q4_EFFORT_XHIGH;
 
   #assert q4_normalize_thinking(0, "") == Q4_EFFORT_OFF;
   #assert q4_normalize_thinking(0, "off") == Q4_EFFORT_OFF;
+  #assert q4_normalize_thinking(0, "none") == Q4_EFFORT_OFF;
   #assert q4_normalize_thinking(0, "low") == -2;
+  #assert q4_normalize_thinking(0, "medium") == -2;
   #assert q4_normalize_thinking(0, "high") == -2;
   #assert q4_normalize_thinking(0, "xhigh") == -2;
 
   #assert q4_normalize_thinking(1, "") == Q4_EFFORT_HIGH;
   #assert q4_normalize_thinking(1, "off") == -2;
+  #assert q4_normalize_thinking(1, "none") == -2;
   #assert q4_normalize_thinking(1, "low") == Q4_EFFORT_LOW;
+  #assert q4_normalize_thinking(1, "medium") == Q4_EFFORT_MEDIUM;
   #assert q4_normalize_thinking(1, "high") == Q4_EFFORT_HIGH;
   #assert q4_normalize_thinking(1, "xhigh") == Q4_EFFORT_XHIGH;
 
   #assert q4_normalize_thinking(-2, "high") == -1;
   #assert q4_normalize_thinking(2, "high") == -1;
-  #assert q4_normalize_thinking(-1, "medium") == -1;
+  #assert q4_normalize_thinking(-1, "turbo") == -1;
 
   #assert q4_effort_instruction(Q4_EFFORT_OFF) == "Reasoning effort is set to off.";
   #assert q4_effort_instruction(Q4_EFFORT_LOW) == "Reasoning effort is set to low.";
+  #assert q4_effort_instruction(Q4_EFFORT_MEDIUM) == "Reasoning effort is set to medium.";
   #assert q4_effort_instruction(Q4_EFFORT_HIGH) == "Reasoning effort is set to high.";
   #assert q4_effort_instruction(Q4_EFFORT_XHIGH) == "Reasoning effort is set to xhigh.";
+
+  #assert q4_resolve_auto_effort(false, false) == Q4_EFFORT_OFF;
+  #assert q4_resolve_auto_effort(false, true) == Q4_EFFORT_OFF;
+  #assert q4_resolve_auto_effort(true, false) == Q4_EFFORT_LOW;
+  #assert q4_resolve_auto_effort(true, true) == Q4_EFFORT_HIGH;
+}
+
+#test "qwen4_think_budget enforces invalid-effort refusals, off/non-positive zeroes, effort caps, and exact tool/non-tool reservations" {
+  #assert qwen4_think_budget(-1, 1024, true) == -1;
+  #assert qwen4_think_budget(5, 1024, true) == -1;
+  #assert qwen4_think_budget(Q4_EFFORT_OFF, 4096, true) == 0;
+  #assert qwen4_think_budget(Q4_EFFORT_HIGH, 0, true) == 0;
+  #assert qwen4_think_budget(Q4_EFFORT_HIGH, -10, false) == 0;
+
+  // Small max_tokens boundaries around avail == 0 and avail == 1
+  #assert qwen4_think_budget(Q4_EFFORT_LOW, 4, true) == 0;
+  #assert qwen4_think_budget(Q4_EFFORT_LOW, 5, true) == 1;
+  #assert qwen4_think_budget(Q4_EFFORT_LOW, 3, false) == 0;
+  #assert qwen4_think_budget(Q4_EFFORT_LOW, 4, false) == 1;
+
+  // Exact reservation boundaries: has_tools q4 == 256 at max_tokens == 1024; !has_tools q8 == 64 at max_tokens == 512
+  #assert qwen4_think_budget(Q4_EFFORT_HIGH, 1024, true) == 765;
+  #assert qwen4_think_budget(Q4_EFFORT_HIGH, 1028, true) == 769;
+  #assert qwen4_think_budget(Q4_EFFORT_HIGH, 512, false) == 445;
+  #assert qwen4_think_budget(Q4_EFFORT_HIGH, 520, false) == 453;
+
+  // Nominal effort caps when max_tokens is ample (65536)
+  #assert qwen4_think_budget(Q4_EFFORT_LOW, 65536, true) == 256;
+  #assert qwen4_think_budget(Q4_EFFORT_MEDIUM, 65536, true) == 1024;
+  #assert qwen4_think_budget(Q4_EFFORT_HIGH, 65536, true) == 4096;
+  #assert qwen4_think_budget(Q4_EFFORT_XHIGH, 65536, true) == 32768;
+
+  // Encode "none" -> off (<think></think>) and "medium" -> adaptive (<think> + medium system instruction)
+  jnodes: [64] JvNode;
+  segs: [16] Q4Seg;
+  bytes: [512] u8;
+  ns: [1] int; nb: [1] int; eff: [1] int;
+  msgs := "[{\"role\":\"user\",\"content\":\"hi\"}]";
+  #assert q4_chat_encode_json(msgs, "", true, -1, "none", 1, jnodes[..], segs[..], bytes[..], ns[..], nb[..], eff[..]) == Q4_OK;
+  #assert eff[0] == Q4_EFFORT_OFF && cast(string) bytes[0..<nb[0]] == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>";
+  #assert q4_chat_encode_json(msgs, "", true, -1, "medium", 1, jnodes[..], segs[..], bytes[..], ns[..], nb[..], eff[..]) == Q4_OK;
+  #assert eff[0] == Q4_EFFORT_MEDIUM && cast(string) bytes[0..<nb[0]] == "<|im_start|>system\nReasoning effort is set to medium.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>";
+}
+
+#forall "qwen4_think_budget always leaves at least min(256, max_tokens / 4) post-closer tokens when tools are active" k: 1..<64 {
+  mt := k * 32;
+  want_res := ifx (mt / 4) < 256 then (mt / 4) else 256;
+  for eff: [4] int.[Q4_EFFORT_LOW, Q4_EFFORT_MEDIUM, Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH] {
+    b := qwen4_think_budget(eff, mt, true);
+    #assert b >= 0 && mt - b - 3 >= want_res;
+  }
 }
 
 #forall "ASCII whitespace prefix classification matches Python str.strip" c: 0..<128 {

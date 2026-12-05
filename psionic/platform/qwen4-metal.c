@@ -31,7 +31,7 @@
 #define QWEN4_INTERNAL_Q8S   0x7008u
 #define QWEN4_MAX_WRAPS      512
 #define QWEN4_MAX_SNAPS      8
-#define QWEN4_SNAP_KV_MAX    8192
+#define QWEN4_SNAP_KV_MAX    32768
 
 typedef struct {
     PmBuffer buf;
@@ -506,6 +506,7 @@ struct Qwen4Session {
     float             active_lora_scale;
 
     /* Hybrid prefix snapshots */
+    int               active_snaps;
     Q4PrefixSnap      snaps[QWEN4_MAX_SNAPS];
     uint64_t          snap_clock;
 
@@ -2813,6 +2814,7 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
     s->mtp_ready = (s->gguf.hp.n_layer_nextn == 1) ? 1 : 0;
     s->draft_k = (s->mtp_ready && opts->draft_k > 0) ? opts->draft_k : 0;
     if (s->draft_k > 4) s->draft_k = 4;
+    s->active_snaps = (int)q4_clamp_prefix_slots((int64_t)opts->prefix_slots);
 
     /* Compile Metal 4 shader library & pipelines */
     emit_startup_status("Compiling Metal 4 shaders…", "Loading qwen4-kernels pipelines (%d ctx)", s->max_ctx);
@@ -3285,30 +3287,66 @@ static int append_mtp_pending(Qwen4Session *s, int pos0, int mr0,
     return 0;
 }
 
+int qwen4_prefix_slot_count(const Qwen4Session *s) {
+    if (!s) return 0;
+    return (s->active_snaps > 0 && s->active_snaps <= QWEN4_MAX_SNAPS) ? s->active_snaps : 4;
+}
+
+static void build_prefix_slot_views(const Qwen4Session *s,
+                                    const int32_t *req_tokens, int req_len,
+                                    coax_t_Q4PrefixSlot out_slots[QWEN4_MAX_SNAPS]) {
+    const int n_slots = qwen4_prefix_slot_count(s);
+    const coax_rv_s32 req_rv = { req_tokens, req_tokens && req_len > 0 ? (int64_t)req_len : 0 };
+    const coax_rv_s32 live_rv = { s->live_tokens, (s->live_tokens && s->live_len > 0) ? (int64_t)s->live_len : 0 };
+    for (int i = 0; i < n_slots; i++) {
+        const Q4PrefixSnap *sn = &s->snaps[i];
+        coax_t_Q4PrefixSlot m;
+        memset(&m, 0, sizeof(m));
+        if (sn->valid && sn->pos > 0 && sn->tokens) {
+            const coax_rv_s32 sn_rv = { sn->tokens, (int64_t)sn->pos };
+            m.valid = 1;
+            m.pos = (int64_t)sn->pos;
+            m.last_used = (int64_t)sn->last_used;
+            m.has_logits = sn->has_logits ? 1 : 0;
+            m.has_kv_backup = sn->has_kv_backup ? 1 : 0;
+            m.kv_live = (s->live_tokens && s->live_len >= sn->pos &&
+                         q4_common_prefix_len(live_rv, sn_rv) == (int64_t)sn->pos) ? 1 : 0;
+            m.common_prefix = req_tokens ? q4_common_prefix_len(sn_rv, req_rv) : 0;
+        }
+        out_slots[i] = m;
+    }
+}
+
+void qwen4_prefix_preserve_resident(Qwen4Session *s) {
+    if (!s || s->pos <= 0 || !s->live_tokens || s->live_len < s->pos || s->pos > QWEN4_SNAP_KV_MAX) return;
+    const int n_slots = qwen4_prefix_slot_count(s);
+    coax_t_Q4PrefixSlot slots[QWEN4_MAX_SNAPS];
+    _Bool live_matches[QWEN4_MAX_SNAPS];
+    build_prefix_slot_views(s, s->live_tokens, s->pos, slots);
+    for (int i = 0; i < n_slots; i++) {
+        live_matches[i] = (slots[i].valid && slots[i].common_prefix == slots[i].pos) ? 1 : 0;
+    }
+    const coax_rv_t_Q4PrefixSlot slots_rv = { slots, (int64_t)n_slots };
+    const coax_rv_bool matches_rv = { live_matches, (int64_t)n_slots };
+    if (q4_resident_needs_backup(slots_rv, (int64_t)n_slots, (int64_t)s->pos, matches_rv)) {
+        qwen4_prefix_save(s, s->live_tokens, s->pos);
+    }
+}
+
 void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
     if (!s || !tokens || n_tokens <= 0 || n_tokens != s->pos || n_tokens > s->max_ctx) return;
     if (flush_mtp_pending(s) != 0) return;
 
-    int slot = -1;
-    for (int i = 0; i < QWEN4_MAX_SNAPS; i++) {
-        if (s->snaps[i].valid && s->snaps[i].pos == n_tokens &&
-            memcmp(s->snaps[i].tokens, tokens, (size_t)n_tokens * sizeof(int32_t)) == 0) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot < 0) {
-        for (int i = 0; i < QWEN4_MAX_SNAPS; i++) if (!s->snaps[i].valid) { slot = i; break; }
-    }
-    if (slot < 0) {
-        slot = 0;
-        for (int i = 1; i < QWEN4_MAX_SNAPS; i++) {
-            if (s->snaps[i].last_used < s->snaps[slot].last_used) slot = i;
-        }
-    }
+    const int n_slots = qwen4_prefix_slot_count(s);
+    coax_t_Q4PrefixSlot slots[QWEN4_MAX_SNAPS];
+    build_prefix_slot_views(s, tokens, n_tokens, slots);
+    const coax_rv_t_Q4PrefixSlot slots_rv = { slots, (int64_t)n_slots };
+    coax_t_Q4PrefixSavePlan plan = q4_prefix_plan_save(slots_rv, (int64_t)n_slots, (int64_t)n_tokens, (int64_t)s->max_ctx);
+    if (plan.action == 0 || plan.slot < 0 || plan.slot >= n_slots) return;
+    int slot = (int)plan.slot;
 
-    Q4PrefixSnap *sn = &s->snaps[slot];
-    free_snap(sn);
+    Q4PrefixSnap next_sn;
+    memset(&next_sn, 0, sizeof(next_sn));
 
     size_t ssm_n = (size_t)s->n_gdn * 32u * 128u * 128u;
     size_t conv_n = (size_t)s->n_gdn * 8192u * 3u;
@@ -3317,27 +3355,27 @@ void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
     size_t tail_p_n = (size_t)s->n_qsa_all * 4u * 3u;
     size_t V = (size_t)s->gguf.hp.n_vocab;
 
-    sn->tokens       = (int32_t *)malloc((size_t)n_tokens * sizeof(int32_t));
-    sn->gdn_ssm      = (float *)malloc(ssm_n * sizeof(float));
-    sn->gdn_conv     = (float *)malloc(conv_n * sizeof(float));
-    sn->ple_conv     = (float *)malloc(ple_n * sizeof(float));
-    sn->qsa_tail_k   = (float *)malloc(tail_k_n * sizeof(float));
-    sn->qsa_tail_pos = (uint32_t *)malloc(tail_p_n * sizeof(uint32_t));
-    if (s->mtp_ready) sn->mtp_h_nextn = (float *)malloc(8192u * sizeof(float));
-    if (s->logits_valid_at == n_tokens) sn->logits = (float *)malloc(V * sizeof(float));
+    next_sn.tokens       = (int32_t *)malloc((size_t)n_tokens * sizeof(int32_t));
+    next_sn.gdn_ssm      = (float *)malloc(ssm_n * sizeof(float));
+    next_sn.gdn_conv     = (float *)malloc(conv_n * sizeof(float));
+    next_sn.ple_conv     = (float *)malloc(ple_n * sizeof(float));
+    next_sn.qsa_tail_k   = (float *)malloc(tail_k_n * sizeof(float));
+    next_sn.qsa_tail_pos = (uint32_t *)malloc(tail_p_n * sizeof(uint32_t));
+    if (s->mtp_ready) next_sn.mtp_h_nextn = (float *)malloc(8192u * sizeof(float));
+    if (s->logits_valid_at == n_tokens) next_sn.logits = (float *)malloc(V * sizeof(float));
 
-    if (!sn->tokens || !sn->gdn_ssm || !sn->gdn_conv || !sn->ple_conv ||
-        !sn->qsa_tail_k || !sn->qsa_tail_pos || (s->mtp_ready && !sn->mtp_h_nextn)) {
-        free_snap(sn);
+    if (!next_sn.tokens || !next_sn.gdn_ssm || !next_sn.gdn_conv || !next_sn.ple_conv ||
+        !next_sn.qsa_tail_k || !next_sn.qsa_tail_pos || (s->mtp_ready && !next_sn.mtp_h_nextn)) {
+        free_snap(&next_sn);
         return;
     }
 
-    memcpy(sn->tokens, tokens, (size_t)n_tokens * sizeof(int32_t));
-    memcpy(sn->gdn_ssm, pm_contents(s->gdn_ssm_buf), ssm_n * sizeof(float));
-    memcpy(sn->gdn_conv, pm_contents(s->gdn_conv_buf), conv_n * sizeof(float));
-    memcpy(sn->ple_conv, pm_contents(s->ple_conv_buf), ple_n * sizeof(float));
-    sn->ple_prev[0] = s->ple_prev[0];
-    sn->ple_prev[1] = s->ple_prev[1];
+    memcpy(next_sn.tokens, tokens, (size_t)n_tokens * sizeof(int32_t));
+    memcpy(next_sn.gdn_ssm, pm_contents(s->gdn_ssm_buf), ssm_n * sizeof(float));
+    memcpy(next_sn.gdn_conv, pm_contents(s->gdn_conv_buf), conv_n * sizeof(float));
+    memcpy(next_sn.ple_conv, pm_contents(s->ple_conv_buf), ple_n * sizeof(float));
+    next_sn.ple_prev[0] = s->ple_prev[0];
+    next_sn.ple_prev[1] = s->ple_prev[1];
 
     for (int qi = 0; qi < s->n_qsa_all; qi++) {
         int qpos = (qi < s->n_qsa_trunk) ? n_tokens : s->mtp_pos;
@@ -3346,80 +3384,81 @@ void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
         const uint32_t *pr = (const uint32_t *)pm_contents(s->qsa[qi].pos_ring);
         for (int m = 0; m < 4; m++) {
             int rs = (base_pos + m) & 1023;
-            memcpy(sn->qsa_tail_k + ((size_t)qi * 4u + (size_t)m) * 128u, kr + (size_t)rs * 128u, 128u * sizeof(float));
-            memcpy(sn->qsa_tail_pos + ((size_t)qi * 4u + (size_t)m) * 3u, pr + (size_t)rs * 3u, 3u * sizeof(uint32_t));
+            memcpy(next_sn.qsa_tail_k + ((size_t)qi * 4u + (size_t)m) * 128u, kr + (size_t)rs * 128u, 128u * sizeof(float));
+            memcpy(next_sn.qsa_tail_pos + ((size_t)qi * 4u + (size_t)m) * 3u, pr + (size_t)rs * 3u, 3u * sizeof(uint32_t));
         }
     }
 
     if (s->mtp_ready) {
-        sn->mtp_pos = s->mtp_pos;
-        sn->mtp_mrope_pos = s->mtp_mrope_pos;
-        memcpy(sn->mtp_h_nextn, pm_contents(s->mtp_h_nextn), 8192u * sizeof(float));
+        next_sn.mtp_pos = s->mtp_pos;
+        next_sn.mtp_mrope_pos = s->mtp_mrope_pos;
+        memcpy(next_sn.mtp_h_nextn, pm_contents(s->mtp_h_nextn), 8192u * sizeof(float));
     }
-    if (sn->logits) {
-        memcpy(sn->logits, pm_contents(s->logits_buf), V * sizeof(float));
-        sn->has_logits = 1;
+    if (next_sn.logits) {
+        memcpy(next_sn.logits, pm_contents(s->logits_buf), V * sizeof(float));
+        next_sn.has_logits = 1;
     }
 
-    if (n_tokens <= QWEN4_SNAP_KV_MAX) {
+    if (plan.save_kv_backup && n_tokens <= QWEN4_SNAP_KV_MAX) {
         size_t kv_elems = (size_t)s->n_qsa_all * (size_t)n_tokens * 512u;
         size_t kp_blocks = (size_t)(n_tokens / 4);
         size_t kp_elems = (size_t)s->n_qsa_all * kp_blocks * 128u;
-        sn->kv_k_bak = (uint16_t *)malloc(kv_elems * sizeof(uint16_t));
-        sn->kv_v_bak = (uint16_t *)malloc(kv_elems * sizeof(uint16_t));
-        sn->kpool_bak = kp_elems > 0 ? (float *)malloc(kp_elems * sizeof(float)) : NULL;
-        if (sn->kv_k_bak && sn->kv_v_bak && (kp_elems == 0 || sn->kpool_bak)) {
+        next_sn.kv_k_bak = (uint16_t *)malloc(kv_elems * sizeof(uint16_t));
+        next_sn.kv_v_bak = (uint16_t *)malloc(kv_elems * sizeof(uint16_t));
+        next_sn.kpool_bak = kp_elems > 0 ? (float *)malloc(kp_elems * sizeof(float)) : NULL;
+        if (next_sn.kv_k_bak && next_sn.kv_v_bak && (kp_elems == 0 || next_sn.kpool_bak)) {
             for (int qi = 0; qi < s->n_qsa_all; qi++) {
                 int qpos = (qi < s->n_qsa_trunk) ? n_tokens : s->mtp_pos;
                 if (qpos > 0) {
-                    memcpy(sn->kv_k_bak + (size_t)qi * (size_t)n_tokens * 512u,
+                    memcpy(next_sn.kv_k_bak + (size_t)qi * (size_t)n_tokens * 512u,
                            pm_contents(s->qsa[qi].k_cache_bf16), (size_t)qpos * 512u * sizeof(uint16_t));
-                    memcpy(sn->kv_v_bak + (size_t)qi * (size_t)n_tokens * 512u,
+                    memcpy(next_sn.kv_v_bak + (size_t)qi * (size_t)n_tokens * 512u,
                            pm_contents(s->qsa[qi].v_cache_bf16), (size_t)qpos * 512u * sizeof(uint16_t));
                 }
                 int qb = qpos / 4;
-                if (qb > 0 && sn->kpool_bak) {
-                    memcpy(sn->kpool_bak + (size_t)qi * kp_blocks * 128u,
+                if (qb > 0 && next_sn.kpool_bak) {
+                    memcpy(next_sn.kpool_bak + (size_t)qi * kp_blocks * 128u,
                            pm_contents(s->qsa[qi].k_pool_f32), (size_t)qb * 128u * sizeof(float));
                 }
             }
-            sn->has_kv_backup = 1;
+            next_sn.has_kv_backup = 1;
         }
     }
 
-    sn->pos = n_tokens;
-    sn->mrope_pos = s->mrope_pos;
-    sn->last_used = ++s->snap_clock;
-    sn->valid = 1;
+    next_sn.pos = n_tokens;
+    next_sn.mrope_pos = s->mrope_pos;
+    next_sn.last_used = ++s->snap_clock;
+    next_sn.valid = 1;
+
+    free_snap(&s->snaps[slot]);
+    s->snaps[slot] = next_sn;
 }
 
 int qwen4_prefix_restore(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
-    if (!s || !tokens || n_tokens <= 0) {
+    if (!s) return 0;
+    if (!tokens || n_tokens <= 0) {
+        qwen4_prefix_preserve_resident(s);
         qwen4_session_reset(s);
         return 0;
     }
 
-    int best = -1;
-    int best_live_kv = 0;
-    for (int i = 0; i < QWEN4_MAX_SNAPS; i++) {
-        const Q4PrefixSnap *sn = &s->snaps[i];
-        if (!sn->valid || sn->pos <= 0 || sn->pos > n_tokens) continue;
-        if (sn->pos == n_tokens && !sn->has_logits) continue;
-        if (memcmp(sn->tokens, tokens, (size_t)sn->pos * sizeof(int32_t)) != 0) continue;
+    const int n_slots = qwen4_prefix_slot_count(s);
+    coax_t_Q4PrefixSlot slots[QWEN4_MAX_SNAPS];
+    build_prefix_slot_views(s, tokens, n_tokens, slots);
+    const coax_rv_t_Q4PrefixSlot slots_rv = { slots, (int64_t)n_slots };
+    coax_t_Q4PrefixRestorePlan plan = q4_prefix_plan_restore(slots_rv, (int64_t)n_slots, (int64_t)n_tokens, 1);
 
-        int kv_still_live = (s->live_tokens && s->live_len >= sn->pos &&
-                             memcmp(s->live_tokens, sn->tokens, (size_t)sn->pos * sizeof(int32_t)) == 0);
-        if (!kv_still_live && !sn->has_kv_backup) continue;
-
-        if (best < 0 || sn->pos > s->snaps[best].pos) {
-            best = i;
-            best_live_kv = kv_still_live;
-        }
-    }
-
-    if (best < 0) {
+    if (!plan.hit || plan.slot < 0 || plan.slot >= n_slots) {
+        if (plan.preserve_resident) qwen4_prefix_preserve_resident(s);
         qwen4_session_reset(s);
         return 0;
+    }
+
+    int best = (int)plan.slot;
+    int best_live_kv = !plan.need_kv_upload;
+    s->snaps[best].last_used = ++s->snap_clock;
+    if (plan.preserve_resident && n_slots > 1) {
+        qwen4_prefix_preserve_resident(s);
     }
 
     Q4PrefixSnap *sn = &s->snaps[best];
@@ -3622,7 +3661,11 @@ int qwen4_prefill_multimodal(Qwen4Session *s,
         s->mrope_pos = next_mr;
         if (lg_mode) s->logits_valid_at = s->pos;
         if (s->prefill_progress_cb) {
-            s->prefill_progress_cb(s->prefill_progress_ctx, off + chunk, n_tokens, q4_now_ms() - t_pf0);
+            if (s->prefill_progress_cb(s->prefill_progress_ctx, off + chunk, n_tokens, q4_now_ms() - t_pf0) != 0) {
+                sess_err(s, "prefill aborted by caller");
+                free(ov_dense);
+                return QWEN4_PREFILL_ABORTED;
+            }
         }
     }
 

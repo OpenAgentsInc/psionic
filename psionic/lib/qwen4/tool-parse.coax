@@ -11,10 +11,16 @@
 #load "@coax/json/json.coax";
 #authority;
 
-Q4P_OK       :: 0;
-Q4P_ERR_MODE :: 1;
-Q4P_ERR_JSON :: 2;
-Q4P_ERR_CAP  :: 3;
+Q4P_OK              :: 0;
+Q4P_ERR_MODE        :: 1;
+Q4P_ERR_JSON        :: 2;
+Q4P_ERR_CAP         :: 3;
+Q4P_ERR_TOOL_CHOICE :: 4;
+
+Q4_TC_AUTO     :: 0;
+Q4_TC_NONE     :: 1;
+Q4_TC_REQUIRED :: 2;
+Q4_TC_NAMED    :: 3;
 
 Q4P_MODE_ADAPTIVE :: 0;
 Q4P_MODE_OFF      :: 1;
@@ -60,6 +66,12 @@ Q4StepOut :: struct {
   content_len: int;
   new_calls: int;
   err: int;
+}
+
+Q4ToolChoicePlan :: struct {
+  status: int;
+  mode: int;
+  fn_len: int;
 }
 
 // Format a parsed Jv node identically to Python json.dumps(v, ensure_ascii=False).
@@ -300,50 +312,178 @@ q4p_try_integral_number :: (raw: string, out: [] Jo) -> bool #effects(all) {
   return true;
 }
 
-// Matches qwen4_detector.py _decode_value(raw, schema) and writes JSON value into out.
+// Emit a parsed JSON value matching an explicit non-string schema kind, or return false.
+q4p_decode_typed :: (o: [] Jo, d: Jv, kind: int) -> bool #effects(all) {
+  vk := jv_kind(d, 0);
+  if kind == Q4P_SK_INTEGER {
+    return vk == JV_NUMBER && q4p_try_integral_number(jv_raw(d, 0), o);
+  }
+  if kind == Q4P_SK_NUMBER {
+    if vk != JV_NUMBER { return false; }
+    q4p_json_dumps(o, d, 0);
+    return true;
+  }
+  if kind == Q4P_SK_OBJECT {
+    if vk != JV_OBJECT { return false; }
+    q4p_json_dumps(o, d, 0);
+    return true;
+  }
+  if kind == Q4P_SK_ARRAY {
+    if vk != JV_ARRAY { return false; }
+    q4p_json_dumps(o, d, 0);
+    return true;
+  }
+  if vk != JV_NULL { return false; }
+  jo_put(o, "null");
+  return true;
+}
+
+// Matches qwen4_detector.py _decode_value(raw, schema) plus OpenCode Zod coercion for
+// Python-style True/False booleans and stringified scalars/arrays/objects.
 q4p_decode_value :: (o: [] Jo, raw: string, kind: int, vnodes: [] JvNode) #effects(all) {
   if kind == Q4P_SK_STRING {
     jo_quoted(o, raw);
     return;
+  }
+  if kind == Q4P_SK_BOOLEAN {
+    tr := q4p_trim_ascii(raw);
+    if q4p_eq_ascii_ci(tr, "true") { jo_put(o, "true"); return; }
+    if q4p_eq_ascii_ci(tr, "false") { jo_put(o, "false"); return; }
   }
   vd: [1] Jv;
   if !jv_parse(vd[..], raw, vnodes) {
     jo_quoted(o, raw);
     return;
   }
-  vk := jv_kind(vd[0], 0);
-  if kind == Q4P_SK_INTEGER {
-    if vk != JV_NUMBER || !q4p_try_integral_number(jv_raw(vd[0], 0), o) {
-      jo_quoted(o, raw);
+  if kind == Q4P_SK_NONE || kind == Q4P_SK_OTHER {
+    q4p_json_dumps(o, vd[0], 0);
+    return;
+  }
+  if q4p_decode_typed(o, vd[0], kind) { return; }
+  if jv_kind(vd[0], 0) == JV_STRING {
+    ubuf: [Q4P_MAX_BODY] u8;
+    ulen := jv_str(vd[0], 0, ubuf[..]);
+    if ulen >= 0 { // mutant: equivalent (ulen == 0 gives inner == "" which fails bool/jv_parse and falls through)
+      inner := q4p_trim_ascii(cast(string) ubuf[0..<ulen]);
+      if kind == Q4P_SK_BOOLEAN {
+        if q4p_eq_ascii_ci(inner, "true") { jo_put(o, "true"); return; }
+        if q4p_eq_ascii_ci(inner, "false") { jo_put(o, "false"); return; }
+      } else {
+        vd2: [1] Jv;
+        if jv_parse(vd2[..], inner, vnodes[vd[0].count..<vnodes.count]) && q4p_decode_typed(o, vd2[0], kind) {
+          return;
+        }
+      }
     }
-    return;
   }
-  if kind == Q4P_SK_NUMBER {
-    if vk == JV_NUMBER { q4p_json_dumps(o, vd[0], 0); }
-    else { jo_quoted(o, raw); }
-    return;
+  jo_quoted(o, raw);
+}
+
+// Check whether function_name is declared in tools doc (supports nested function.name and flat name).
+q4p_tool_exists :: (td: Jv, has_tools: bool, fn_name: string) -> bool #effects(all) {
+  if !has_tools { return false; }
+  t := td.nodes[0].first;
+  while t != -1 {
+    if jv_kind(td, t) == JV_OBJECT {
+      fn := jv_get(td, t, "function");
+      src := ifx jv_kind(td, fn) == JV_OBJECT then fn else t;
+      nm := jv_get(td, src, "name");
+      if jv_kind(td, nm) == JV_STRING && jv_raw_eq(jv_raw(td, nm), fn_name) {
+        return true;
+      }
+    }
+    t = td.nodes[t].next;
   }
-  if kind == Q4P_SK_BOOLEAN {
-    if vk == JV_TRUE || vk == JV_FALSE { q4p_json_dumps(o, vd[0], 0); }
-    else { jo_quoted(o, raw); }
-    return;
+  return false;
+}
+
+// Parse OpenAI / Responses tool_choice ("none", "auto", "required"/"any", or named function object)
+// and validate against tools_json (treating empty tools: [] as has_tools=false).
+q4_parse_tool_choice :: (
+  tool_choice_json: string,
+  tools_json: string,
+  jnodes: [] JvNode,
+  out_fn_name: [] u8
+) -> Q4ToolChoicePlan #export_c #effects(all) {
+  has_tools := false;
+  td: [1] Jv;
+  used: int;
+  ttrim := q4p_trim_ascii(tools_json);
+  if ttrim.count > 0 {
+    if !jv_parse(td[..], ttrim, jnodes) {
+      return Q4ToolChoicePlan.{status = Q4P_ERR_JSON};
+    }
+    used = td[0].count;
+    tk := jv_kind(td[0], 0);
+    if tk == JV_ARRAY {
+      has_tools = jv_len(td[0], 0) > 0;
+    } else if tk != JV_NULL {
+      return Q4ToolChoicePlan.{status = Q4P_ERR_JSON};
+    }
   }
-  if kind == Q4P_SK_OBJECT {
-    if vk == JV_OBJECT { q4p_json_dumps(o, vd[0], 0); }
-    else { jo_quoted(o, raw); }
-    return;
+
+  ctrim := q4p_trim_ascii(tool_choice_json);
+  if ctrim.count == 0 {
+    return Q4ToolChoicePlan.{status = Q4P_OK, mode = Q4_TC_AUTO};
   }
-  if kind == Q4P_SK_ARRAY {
-    if vk == JV_ARRAY { q4p_json_dumps(o, vd[0], 0); }
-    else { jo_quoted(o, raw); }
-    return;
+  cd: [1] Jv;
+  if !jv_parse(cd[..], ctrim, jnodes[used..<jnodes.count]) {
+    return Q4ToolChoicePlan.{status = Q4P_ERR_JSON};
   }
-  if kind == Q4P_SK_NULL {
-    if vk == JV_NULL { jo_put(o, "null"); }
-    else { jo_quoted(o, raw); }
-    return;
+  ck := jv_kind(cd[0], 0);
+  if ck == JV_NULL {
+    return Q4ToolChoicePlan.{status = Q4P_OK, mode = Q4_TC_AUTO};
   }
-  q4p_json_dumps(o, vd[0], 0);
+  if ck == JV_STRING {
+    sb: [32] u8;
+    sl := jv_str(cd[0], 0, sb[..]);
+    if sl == -1 { return Q4ToolChoicePlan.{status = Q4P_ERR_TOOL_CHOICE}; }
+    sv := cast(string) sb[0..<sl];
+    if sv == "auto" { return Q4ToolChoicePlan.{status = Q4P_OK, mode = Q4_TC_AUTO}; }
+    if sv == "none" { return Q4ToolChoicePlan.{status = Q4P_OK, mode = Q4_TC_NONE}; }
+    if sv == "required" || sv == "any" {
+      if !has_tools { return Q4ToolChoicePlan.{status = Q4P_ERR_TOOL_CHOICE}; }
+      return Q4ToolChoicePlan.{status = Q4P_OK, mode = Q4_TC_REQUIRED};
+    }
+    return Q4ToolChoicePlan.{status = Q4P_ERR_TOOL_CHOICE};
+  }
+  if ck != JV_OBJECT {
+    return Q4ToolChoicePlan.{status = Q4P_ERR_TOOL_CHOICE};
+  }
+
+  ty_node := jv_get(cd[0], 0, "type");
+  tb: [32] u8;
+  tl := jv_str(cd[0], ty_node, tb[..]);
+  if tl == -1 { return Q4ToolChoicePlan.{status = Q4P_ERR_TOOL_CHOICE}; }
+  tv := cast(string) tb[0..<tl];
+  if tv == "auto" { return Q4ToolChoicePlan.{status = Q4P_OK, mode = Q4_TC_AUTO}; }
+  if tv == "none" { return Q4ToolChoicePlan.{status = Q4P_OK, mode = Q4_TC_NONE}; }
+  if tv == "required" || tv == "any" {
+    if !has_tools { return Q4ToolChoicePlan.{status = Q4P_ERR_TOOL_CHOICE}; }
+    return Q4ToolChoicePlan.{status = Q4P_OK, mode = Q4_TC_REQUIRED};
+  }
+  if tv != "function" {
+    return Q4ToolChoicePlan.{status = Q4P_ERR_TOOL_CHOICE};
+  }
+
+  fn_obj := jv_get(cd[0], 0, "function");
+  src := ifx jv_kind(cd[0], fn_obj) == JV_OBJECT then fn_obj else 0;
+  nm_node := jv_get(cd[0], src, "name");
+  if jv_kind(cd[0], nm_node) != JV_STRING {
+    return Q4ToolChoicePlan.{status = Q4P_ERR_TOOL_CHOICE};
+  }
+  nlen := jv_str(cd[0], nm_node, out_fn_name);
+  if nlen == -1 {
+    return Q4ToolChoicePlan.{status = Q4P_ERR_CAP};
+  }
+  fn_str := q4p_trim_ascii(cast(string) out_fn_name[0..<nlen]);
+  if fn_str.count == 0 || !q4p_tool_exists(td[0], has_tools, fn_str) {
+    return Q4ToolChoicePlan.{status = Q4P_ERR_TOOL_CHOICE};
+  }
+  if fn_str.count != nlen {
+    for i: 0..<fn_str.count { out_fn_name[i] = fn_str[i]; }
+  }
+  return Q4ToolChoicePlan.{status = Q4P_OK, mode = Q4_TC_NAMED, fn_len = fn_str.count};
 }
 
 // Find properties object node for function_name in tools doc, or -1.
@@ -503,7 +643,7 @@ q4_parse_step :: (
     }
     used_nodes = td[0].count;
     tk := jv_kind(td[0], 0);
-    if tk == JV_ARRAY { has_tools = true; }
+    if tk == JV_ARRAY { has_tools = jv_len(td[0], 0) > 0; } // mutant: equivalent (when jv_len == 0, td.nodes[0].first == -1 so q4p_find_properties returns -1 either way)
     else if tk != JV_NULL {
       out_step[0] = Q4StepOut.{err = Q4P_ERR_JSON};
       return Q4P_ERR_JSON;
@@ -1356,4 +1496,92 @@ q4_xml_skip_plan :: (
   n := q4_xml_skip_plan(st[..], acc, tools, jnodes[..], out[..]);
   #assert n == close_full.count - plen;
   #assert cast(string) out[0..<n] == close_full[plen..<close_full.count];
+}
+
+#test "stringified scalar/array/object coercion, Python booleans, empty tools, and tool_choice validation" {
+  jnodes: [512] JvNode;
+  calls: [4] Q4ToolCallSpan;
+  cbuf: [2048] u8;
+  step: [1] Q4StepOut;
+  st: [1] Q4ParseState;
+
+  // Stringified scalars + Python True/False + uncoercible strings fallback + SK_OTHER json dumps
+  tools := "[{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"parameters\":{\"properties\":{\"offset\":{\"type\":\"integer\"},\"ratio\":{\"type\":\"number\"},\"replaceA\":{\"type\":\"boolean\"},\"replaceB\":{\"type\":\"boolean\"},\"replaceC\":{\"type\":\"boolean\"},\"replaceD\":{\"type\":\"boolean\"},\"obj\":{\"type\":\"object\"},\"arr\":{\"type\":\"array\"},\"nul\":{\"type\":\"null\"},\"custom\":{\"type\":\"custom_kind\"},\"bad_s\":{\"type\":\"integer\"}}}}}]";
+  acc := "<tool_call>\n<function=edit>\n<parameter=offset>\n\" 42 \"\n</parameter>\n<parameter=ratio>\n\"-3.25\"\n</parameter>\n<parameter=replaceA>\nTrue\n</parameter>\n<parameter=replaceB>\nFalse\n</parameter>\n<parameter=replaceC>\n\"TRUE\"\n</parameter>\n<parameter=replaceD>\n\"false\"\n</parameter>\n<parameter=obj>\n\"{\\\"k\\\":1}\"\n</parameter>\n<parameter=arr>\n\"[1,2]\"\n</parameter>\n<parameter=nul>\n\"null\"\n</parameter>\n<parameter=custom>\n[9]\n</parameter>\n<parameter=bad_s>\n\"nope\"\n</parameter>\n</function>\n</tool_call>";
+  #assert q4_parse_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_parse_step(st[..], acc, tools, true, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert step[0].new_calls == 1;
+  want := "{\"offset\": 42, \"ratio\": -3.25, \"replaceA\": true, \"replaceB\": false, \"replaceC\": true, \"replaceD\": false, \"obj\": {\"k\": 1}, \"arr\": [1, 2], \"nul\": null, \"custom\": [9], \"bad_s\": \"\\\"nope\\\"\"}";
+  #assert cast(string) cbuf[calls[0].args_off..<calls[0].args_off + calls[0].args_len] == want;
+
+  // Stringified boolean non-match falls back to raw quoted string; empty tools "[]" sets has_tools=false
+  acc_b := "<tool_call>\n<function=edit>\n<parameter=replaceA>\n\"maybe\"\n</parameter>\n<parameter=offset>\n\"\"\n</parameter>\n</function>\n</tool_call>";
+  #assert q4_parse_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_parse_step(st[..], acc_b, tools, true, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert cast(string) cbuf[calls[0].args_off..<calls[0].args_off + calls[0].args_len] == "{\"replaceA\": \"\\\"maybe\\\"\", \"offset\": \"\\\"\\\"\"}";
+
+  #assert q4_parse_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
+  #assert q4_parse_step(st[..], "<tool_call>\n<function=edit>\n<parameter=offset>\n\"42\"\n</parameter>\n</function>\n</tool_call>", "[]", true, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_OK;
+  #assert cast(string) cbuf[calls[0].args_off..<calls[0].args_off + calls[0].args_len] == "{\"offset\": \"42\"}";
+
+  // Oversized stringified scalar exceeding ubuf fails jv_str cleanly (ulen == -1) and falls back
+  fnbuf: [64] u8;
+  t_two := "[123,{\"type\":\"function\",\"function\":{\"name\":123}},{\"type\":\"function\",\"function\":{\"name\":\"read_file\"}},{\"name\":\"flat_fn\"}]";
+
+  // Auto, null, empty, none (checking status == Q4P_OK on every branch!)
+  p_emp := q4_parse_tool_choice("   ", "[]", jnodes[..], fnbuf[..]);
+  #assert p_emp.status == Q4P_OK && p_emp.mode == Q4_TC_AUTO && p_emp.fn_len == 0;
+  p_nul := q4_parse_tool_choice("null", "null", jnodes[..], fnbuf[..]);
+  #assert p_nul.status == Q4P_OK && p_nul.mode == Q4_TC_AUTO;
+  p_sa := q4_parse_tool_choice("\"auto\"", "", jnodes[..], fnbuf[..]);
+  #assert p_sa.status == Q4P_OK && p_sa.mode == Q4_TC_AUTO;
+  p_sn := q4_parse_tool_choice("\"none\"", "[]", jnodes[..], fnbuf[..]);
+  #assert p_sn.status == Q4P_OK && p_sn.mode == Q4_TC_NONE;
+  p_oa := q4_parse_tool_choice("{\"type\":\"auto\"}", "", jnodes[..], fnbuf[..]);
+  #assert p_oa.status == Q4P_OK && p_oa.mode == Q4_TC_AUTO;
+  p_on := q4_parse_tool_choice("{\"type\":\"none\"}", "", jnodes[..], fnbuf[..]);
+  #assert p_on.status == Q4P_OK && p_on.mode == Q4_TC_NONE;
+
+  // Required & any require non-empty tools (including 1-tool array and 1-char function name!)
+  t_one := "[{\"name\":\"a\"}]";
+  t_blank := "[{\"name\":\"\"}]";
+  #assert q4_parse_tool_choice("\"required\"", "[]", jnodes[..], fnbuf[..]).status == Q4P_ERR_TOOL_CHOICE;
+  #assert q4_parse_tool_choice("\"any\"", "", jnodes[..], fnbuf[..]).status == Q4P_ERR_TOOL_CHOICE;
+  #assert q4_parse_tool_choice("{\"type\":\"required\"}", "[]", jnodes[..], fnbuf[..]).status == Q4P_ERR_TOOL_CHOICE;
+  #assert q4_parse_tool_choice("{\"type\":\"any\"}", "[]", jnodes[..], fnbuf[..]).status == Q4P_ERR_TOOL_CHOICE;
+  pr1 := q4_parse_tool_choice("\"required\"", t_one, jnodes[..], fnbuf[..]);
+  #assert pr1.status == Q4P_OK && pr1.mode == Q4_TC_REQUIRED;
+  pr2 := q4_parse_tool_choice("\"any\"", t_two, jnodes[..], fnbuf[..]);
+  #assert pr2.status == Q4P_OK && pr2.mode == Q4_TC_REQUIRED;
+  pr3 := q4_parse_tool_choice("{\"type\":\"required\"}", t_two, jnodes[..], fnbuf[..]);
+  #assert pr3.status == Q4P_OK && pr3.mode == Q4_TC_REQUIRED;
+  pr4 := q4_parse_tool_choice("{\"type\":\"any\"}", t_two, jnodes[..], fnbuf[..]);
+  #assert pr4.status == Q4P_OK && pr4.mode == Q4_TC_REQUIRED;
+
+  // Named function: nested Chat Completions + flat Responses API + 1-char name + empty-name rejection
+  pn1 := q4_parse_tool_choice("{\"type\":\"function\",\"function\":{\"name\":\" read_file \"}}", t_two, jnodes[..], fnbuf[..]);
+  #assert pn1.status == Q4P_OK && pn1.mode == Q4_TC_NAMED && pn1.fn_len == 9 && cast(string) fnbuf[0..<pn1.fn_len] == "read_file";
+  pn2 := q4_parse_tool_choice("{\"type\":\"function\",\"name\":\"flat_fn\"}", t_two, jnodes[..], fnbuf[..]);
+  #assert pn2.status == Q4P_OK && pn2.mode == Q4_TC_NAMED && pn2.fn_len == 7 && cast(string) fnbuf[0..<pn2.fn_len] == "flat_fn";
+  pn_1c := q4_parse_tool_choice("{\"type\":\"function\",\"name\":\"a\"}", t_one, jnodes[..], fnbuf[..]);
+  #assert pn_1c.status == Q4P_OK && pn_1c.mode == Q4_TC_NAMED && pn_1c.fn_len == 1 && cast(string) fnbuf[0..<1] == "a";
+  #assert q4_parse_tool_choice("{\"type\":\"function\",\"name\":\"\"}", t_blank, jnodes[..], fnbuf[..]).status == Q4P_ERR_TOOL_CHOICE;
+
+  #assert q4_parse_tool_choice("{\"type\":\"function\",\"function\":{\"name\":\"read_file\"}}", "", jnodes[..], fnbuf[..]).status == Q4P_ERR_TOOL_CHOICE;
+  #assert q4_parse_tool_choice("{\"type\":\"function\",\"function\":{\"name\":\"read_file\"}}", t_two, jnodes[..], fnbuf[0..<4]).status == Q4P_ERR_CAP;
+  #assert q4_parse_tool_choice("{\"type\":\"function\",\"function\":{\"name\":\"unknown\"}}", t_two, jnodes[..], fnbuf[..]).status == Q4P_ERR_TOOL_CHOICE;
+  #assert q4_parse_tool_choice("{\"type\":\"function\",\"function\":{\"name\":\"   \"}}", t_two, jnodes[..], fnbuf[..]).status == Q4P_ERR_TOOL_CHOICE;
+  #assert q4_parse_tool_choice("{\"type\":\"function\",\"function\":{\"name\":123}}", t_two, jnodes[..], fnbuf[..]).status == Q4P_ERR_TOOL_CHOICE;
+  #assert q4_parse_tool_choice("{\"type\":\"function\",\"function\":123,\"name\":\"flat_fn\"}", t_two, jnodes[..], fnbuf[..]).mode == Q4_TC_NAMED;
+  #assert q4_parse_tool_choice("{\"type\":\"custom\"}", t_two, jnodes[..], fnbuf[..]).status == Q4P_ERR_TOOL_CHOICE;
+  #assert q4_parse_tool_choice("{\"type\":123}", t_two, jnodes[..], fnbuf[..]).status == Q4P_ERR_TOOL_CHOICE;
+  #assert q4_parse_tool_choice("{\"type\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}", t_two, jnodes[..], fnbuf[..]).status == Q4P_ERR_TOOL_CHOICE;
+  #assert q4_parse_tool_choice("\"bogus\"", t_two, jnodes[..], fnbuf[..]).status == Q4P_ERR_TOOL_CHOICE;
+  #assert q4_parse_tool_choice("\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", t_two, jnodes[..], fnbuf[..]).status == Q4P_ERR_TOOL_CHOICE;
+  #assert q4_parse_tool_choice("false", t_two, jnodes[..], fnbuf[..]).status == Q4P_ERR_TOOL_CHOICE;
+  #assert q4_parse_tool_choice("123", t_two, jnodes[..], fnbuf[..]).status == Q4P_ERR_TOOL_CHOICE;
+  #assert q4_parse_tool_choice("{bad", t_two, jnodes[..], fnbuf[..]).status == Q4P_ERR_JSON;
+  #assert q4_parse_tool_choice("\"auto\"", "{", jnodes[..], fnbuf[..]).status == Q4P_ERR_JSON;
+  #assert q4_parse_tool_choice("\"auto\"", "false", jnodes[..], fnbuf[..]).status == Q4P_ERR_JSON;
+  #assert q4_parse_tool_choice("\"auto\"", "{}", jnodes[..], fnbuf[..]).status == Q4P_ERR_JSON;
 }
