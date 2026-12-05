@@ -1,6 +1,6 @@
 # Invariants — psionic/INVARIANTS.md
 
-> Scope: Psionic ML, tensors, kernels, models, serving, Pylon, robotics, ASR (86 invariants). Indexed from root [INVARIANTS.md](../INVARIANTS.md).
+> Scope: Psionic ML, tensors, kernels, models, serving, Pylon, robotics, ASR (87 invariants). Indexed from root [INVARIANTS.md](../INVARIANTS.md).
 
 ## Post-quantum executor releases, settlement verdicts, mesh witnesses, and GPU SHA-256 kernels refuse classical downgrade and fault mismatch
 
@@ -2259,3 +2259,32 @@ all 8 Gated DeltaNet `[8, 256, 128]` recurrent state tensors and `conv1d`
 histories (`8.38 MiB`) remain strictly 32-bit FP32 (`OlmicroShipStatus.narrow_ssm_state_refused`
 for `ssm_state_bits < 32`) and chat mode deterministically refuses raw base
 checkpoints lacking `chat_template` (`OlmicroShipStatus.base_model_chat_refused`).
+
+## Qwen4 Hardware Topology, Zero-Tensor GGUF Inspection, Memory Estimator & P1–P6 Runtime Qualification (`psionic#1179`)
+
+- **Multi-GPU topology, contention & driver admission (`psionic/lib/qwen4/hw-policy.coax`, `#authority`)**:
+  `psionic-qwen4-serve --probe-hw` (`schema_version: 2`, preserving all v1 fields)
+  classifies lone `0`/`N/A`-VRAM `arm64`/SoC NVIDIA devices (`GB10`, `GB200`, Tegra)
+  as `memory_type = "unified"` bound to `75%` of `system_ram_mb` (or explicit
+  `working_set_mb`), drops `N/A` phantom NPU rows and excludes secondary integrated
+  iGPUs (`integrated_igpu = true`) when paired alongside discrete GPUs while
+  preserving standalone high-GTT APUs (`gtt_mb >= 32768`), flags external VRAM
+  contention (`vram_used > max(4096, vram_total / 10)` MiB) and discrete display
+  margin (`max(256, 3% * vram_total)` MiB), and enforces NVIDIA driver floors
+  (`>= 570` for Blackwell `sm >= 12.0`, `>= 535` for CUDA 12 `.ptxb` `sm_75..sm_100`).
+- **Zero-tensor `< 50 ms` GGUF v3 header inspector (`psionic/lib/gguf-inspect.coax`, `#authority`)**:
+  `psionic-qwen4-serve --inspect-gguf <path>` streams only the GGUF v3 KV and
+  tensor-info header with `max_array_depth <= 64`, checked 64-bit arithmetic, and
+  $O(1)$ fixed-width scalar array `fseeko` skipping (never `mmap`-ing or reading
+  tensor payloads), classifying `chat`, `vision_projector`, `lora_adapter`,
+  `embedding`, and `reranker` artifacts, mapping all 30 `LlamaFileType` codes, and
+  emitting template SHA-256, `supports_tools`, and `thinking_mode`.
+- **Inference memory estimator & runtime qualification (`psionic/lib/qwen4/{memory-budget,qualify}.coax`, `#authority`)**:
+  `q4_mem_estimate` models hybrid `qwen4exp` (`Device_inf` excluding CPU-`mmap` PLE +
+  optional MTP/mmproj + KV/QSA + GDN recurrent state + workspace, matching live
+  `/health` `allocated_mb` within `<= 3%`) and dense/SWA GGUFs, distinguishing `fits`,
+  `vram_contention_temporary`, and `insufficient_capacity`. `psionic-qwen4-serve`
+  exposes content-free `GET /props`, `--chat-template-file`, `--lora` / `POST /v1/lora`
+  (32-lane-aligned low-rank delta overlay restoring bit-exact `cosine == 1.000000`
+  trunk logits on `unload` in `< 250 ms`), and deterministic `seed=7, temp=0`
+  `--qualify-json` / `POST /v1/qualify` (`P1–P6` within a `90 s` monotonic budget).

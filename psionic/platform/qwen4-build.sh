@@ -71,6 +71,10 @@ cat > "$bundle_src" <<EOF
 #load "$repo/psionic/lib/qwen4/qsa.coax";
 #load "$repo/psionic/lib/qwen4/mtp.coax";
 #load "$repo/psionic/lib/qwen4/vision.coax";
+#load "$repo/psionic/lib/qwen4/hw-policy.coax";
+#load "$repo/psionic/lib/qwen4/memory-budget.coax";
+#load "$repo/psionic/lib/qwen4/qualify.coax";
+#load "$repo/psionic/lib/gguf-inspect.coax";
 EOF
 
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
@@ -91,7 +95,7 @@ if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
   fi
 fi
 
-cflags=(-mmacosx-version-min=14.0 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -I"$here" -I"$out/obj")
+cflags=(-mmacosx-version-min=14.0 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DQWEN4_HAS_COAX_BUNDLE=1 -I"$here" -I"$out/obj")
 extra_objs=()
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 pids=()

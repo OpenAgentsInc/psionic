@@ -1,0 +1,387 @@
+// Authority post-load runtime qualification verdicts & markup leak detection
+// (P1 ready_plain, P2 tool_call_emit, P3 tool_roundtrip, P4 thinking_hygiene,
+// P5 vision_mmproj, P6 throughput_receipt, and 90s suite gate) for Qwen4
+// (`psionic-qwen4-serve --qualify-json` & `POST /v1/qualify`).
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/qwen4/qualify.coax --library
+//   ./coax/bin/coax mutate psionic/lib/qwen4/qualify.coax --changed origin/main
+#load "@coax/json/json.coax";
+#authority;
+
+QWEN4_QUALIFY_BUDGET_MS      :: 90000.0;
+QWEN4_QUALIFY_ALWAYS_MIN_TOK :: 1024;
+QWEN4_QUALIFY_DEFAULT_TOK    :: 64;
+
+Qwen4ProbeStatus :: enum u8 {
+    pass;
+    fail;
+    skipped;
+}
+
+Qwen4ProbeReason :: enum u8 {
+    ok;
+    mmproj_not_loaded;
+    bad_finish_reason;
+    markup_leak;
+    missing_expected_answer;
+    empty_reasoning;
+    bad_tool_call;
+    bad_tool_args_json;
+    bad_tool_arg_types;
+    bad_metrics;
+}
+
+Qwen4ProbeResult :: struct {
+    status:Qwen4ProbeStatus;
+    reason:Qwen4ProbeReason;
+}
+
+q4_qual_contains :: (hay:string,needle:string)->bool #effects(all) {
+    i:=0;
+    while i+needle.count<=hay.count {
+        if hay[i..<i+needle.count]==needle {return true;}
+        i+=1;
+    }
+    return false;
+}
+
+q4_qual_ascii_lower :: (c:u8)->u8 #effects(all) {
+    return ifx c>='A' && c<='Z' then c+32 else c;
+}
+
+q4_qual_contains_ci :: (hay:string,needle_lower:string)->bool #effects(all) {
+    i:=0;
+    while i+needle_lower.count<=hay.count {
+        ok:=true;
+        for j:0..<needle_lower.count {
+            if q4_qual_ascii_lower(hay[i+j])!=needle_lower[j] {
+                ok=false;
+                break;
+            }
+        }
+        if ok {return true;}
+        i+=1;
+    }
+    return false;
+}
+
+q4_qual_is_digit :: (c:u8)->bool #effects(all) {
+    return c>='0' && c<='9';
+}
+
+// Checks standalone decimal integer token `num` not adjacent to other ASCII digits.
+q4_qual_contains_exact_int :: (hay:string,num:string)->bool #effects(all) {
+    i:=0;
+    while i+num.count<=hay.count {
+        if hay[i..<i+num.count]==num {
+            left_ok:=i==0 || !q4_qual_is_digit(hay[i-1]);
+            right_ok:=(i+num.count)==hay.count || !q4_qual_is_digit(hay[i+num.count]);
+            if left_ok && right_ok {return true;}
+        }
+        i+=1;
+    }
+    return false;
+}
+
+q4_qual_has_non_ws :: (s:string)->bool #effects(all) {
+    for i:0..<s.count {
+        c:=s[i];
+        if c!=' ' && c!='\t' && c!='\r' && c!='\n' {return true;}
+    }
+    return false;
+}
+
+q4_qual_has_markup_leak :: (s:string)->bool #export_c #effects(all) {
+    return q4_qual_contains(s,"<think>") ||
+           q4_qual_contains(s,"</think>") ||
+           q4_qual_contains(s,"<tool_call>") ||
+           q4_qual_contains(s,"</tool_call>") ||
+           q4_qual_contains(s,"<function=") ||
+           q4_qual_contains(s,"</function>") ||
+           q4_qual_contains(s,"<tool_response>") ||
+           q4_qual_contains(s,"</tool_response>") ||
+           q4_qual_contains(s,"<|im_end|>") ||
+           q4_qual_contains(s,"<|im_start|>") ||
+           q4_qual_contains(s,"<|endoftext|>");
+}
+
+q4_qual_p1_max_tokens :: (thinking_is_always:bool,requested_max_tokens:int)->int #export_c #effects(all) {
+    base:=ifx requested_max_tokens<1 then QWEN4_QUALIFY_DEFAULT_TOK else requested_max_tokens;
+    if thinking_is_always && base<QWEN4_QUALIFY_ALWAYS_MIN_TOK { // mutant: equivalent (when base == 1024 both branches return 1024)
+        return QWEN4_QUALIFY_ALWAYS_MIN_TOK;
+    }
+    return base;
+}
+
+// P1 (ready_plain): checks READY answer, stop finish_reason, and zero markup leaks.
+q4_qual_check_p1 :: (content:string,finish_is_stop:bool)->Qwen4ProbeResult #export_c #effects(all) {
+    if q4_qual_has_markup_leak(content) {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.markup_leak};
+    }
+    if !finish_is_stop {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.bad_finish_reason};
+    }
+    if !q4_qual_contains(content,"READY") {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.missing_expected_answer};
+    }
+    return Qwen4ProbeResult.{status=Qwen4ProbeStatus.pass,reason=Qwen4ProbeReason.ok};
+}
+
+// P2 (tool_call_emit): checks structured tool call `read_workspace_file` with typed
+// string `path` and integer `max_lines == 50`, and zero markup leaks in `content`.
+q4_qual_check_p2 :: (
+    content:string,
+    finish_is_tool_calls:bool,
+    n_tool_calls:int,
+    tool_name:string,
+    args_json:string
+)->Qwen4ProbeResult #export_c #effects(all) {
+    if q4_qual_has_markup_leak(content) {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.markup_leak};
+    }
+    if !finish_is_tool_calls {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.bad_finish_reason};
+    }
+    if n_tool_calls<1 || tool_name!="read_workspace_file" {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.bad_tool_call};
+    }
+    nodes:[64]JvNode;
+    doc:[1]Jv;
+    if !jv_parse(doc[..],args_json,nodes[..]) || jv_kind(doc[0],0)!=JV_OBJECT {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.bad_tool_args_json};
+    }
+    v:=doc[0];
+    p_node:=jv_get(v,0,"path");
+    ml_node:=jv_get(v,0,"max_lines");
+    path_buf:[256]u8;
+    plen:=jv_str(v,p_node,path_buf[..]);
+    ml_val:=jv_int(v,ml_node,0); // mutant: equivalent (fallback 0 or 1 both differ from required 50)
+    if jv_kind(v,p_node)!=JV_STRING || plen<1 || jv_kind(v,ml_node)!=JV_NUMBER || ml_val!=50 {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.bad_tool_arg_types};
+    }
+    return Qwen4ProbeResult.{status=Qwen4ProbeStatus.pass,reason=Qwen4ProbeReason.ok};
+}
+
+// P3 (tool_roundtrip): checks assistant synthesizes returned <tool_response> sentinel cleanly.
+q4_qual_check_p3 :: (content:string,finish_is_stop:bool,sentinel:string)->Qwen4ProbeResult #export_c #effects(all) {
+    if q4_qual_has_markup_leak(content) {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.markup_leak};
+    }
+    if !finish_is_stop {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.bad_finish_reason};
+    }
+    if sentinel.count<1 || !q4_qual_contains(content,sentinel) {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.missing_expected_answer};
+    }
+    return Qwen4ProbeResult.{status=Qwen4ProbeStatus.pass,reason=Qwen4ProbeReason.ok};
+}
+
+// P4 (thinking_hygiene): with enable_thinking=true, checks non-empty reasoning_content,
+// exact arithmetic answer (17 + 25 = 42) in content, and zero leaked tags.
+q4_qual_check_p4 :: (reasoning_content:string,content:string,finish_is_stop:bool)->Qwen4ProbeResult #export_c #effects(all) {
+    if q4_qual_has_markup_leak(content) || q4_qual_has_markup_leak(reasoning_content) {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.markup_leak};
+    }
+    if !finish_is_stop {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.bad_finish_reason};
+    }
+    if !q4_qual_has_non_ws(reasoning_content) {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.empty_reasoning};
+    }
+    if !q4_qual_contains_exact_int(content,"42") {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.missing_expected_answer};
+    }
+    return Qwen4ProbeResult.{status=Qwen4ProbeStatus.pass,reason=Qwen4ProbeReason.ok};
+}
+
+// P5 (vision_mmproj): skipped when --mmproj is inactive; checks solid-red 64x64 color identification when active.
+q4_qual_check_p5 :: (vision_loaded:bool,content:string,finish_is_stop:bool)->Qwen4ProbeResult #export_c #effects(all) {
+    if !vision_loaded {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.skipped,reason=Qwen4ProbeReason.mmproj_not_loaded};
+    }
+    if q4_qual_has_markup_leak(content) {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.markup_leak};
+    }
+    if !finish_is_stop {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.bad_finish_reason};
+    }
+    if !q4_qual_contains_ci(content,"red") {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.missing_expected_answer};
+    }
+    return Qwen4ProbeResult.{status=Qwen4ProbeStatus.pass,reason=Qwen4ProbeReason.ok};
+}
+
+// P6 (throughput_receipt): validates cold/warm TTFT, prefill/decode tok/s, allocated_mb, and ple_mmap_mb.
+q4_qual_check_p6 :: (
+    cold_ttft_ms:f64,
+    warm_ttft_ms:f64,
+    prefill_tok_s:f64,
+    decode_tok_s:f64,
+    allocated_mb:int,
+    ple_mmap_mb:int
+)->Qwen4ProbeResult #export_c #effects(all) {
+    if cold_ttft_ms<=0.0 || cold_ttft_ms>QWEN4_QUALIFY_BUDGET_MS ||
+       warm_ttft_ms<=0.0 || warm_ttft_ms>QWEN4_QUALIFY_BUDGET_MS ||
+       prefill_tok_s<=0.0 || prefill_tok_s>10000000.0 ||
+       decode_tok_s<=0.0 || decode_tok_s>10000000.0 ||
+       allocated_mb<1 || ple_mmap_mb<0 {
+        return Qwen4ProbeResult.{status=Qwen4ProbeStatus.fail,reason=Qwen4ProbeReason.bad_metrics};
+    }
+    return Qwen4ProbeResult.{status=Qwen4ProbeStatus.pass,reason=Qwen4ProbeReason.ok};
+}
+
+q4_qual_suite_gate :: (
+    p1:Qwen4ProbeStatus,
+    p2:Qwen4ProbeStatus,
+    p3:Qwen4ProbeStatus,
+    p4:Qwen4ProbeStatus,
+    p5:Qwen4ProbeStatus,
+    p6:Qwen4ProbeStatus,
+    total_elapsed_ms:f64,
+    budget_ms:f64
+)->bool #export_c #effects(all) {
+    if budget_ms<=0.0 || total_elapsed_ms<0.0 || total_elapsed_ms>budget_ms {
+        return false;
+    }
+    return p1==Qwen4ProbeStatus.pass &&
+           p2==Qwen4ProbeStatus.pass &&
+           p3==Qwen4ProbeStatus.pass &&
+           p4==Qwen4ProbeStatus.pass &&
+           (p5==Qwen4ProbeStatus.pass || p5==Qwen4ProbeStatus.skipped) &&
+           p6==Qwen4ProbeStatus.pass;
+}
+
+q4_qual_status_name :: (s:Qwen4ProbeStatus)->string #effects(all) {
+    if s==Qwen4ProbeStatus.pass {return "pass";}
+    if s==Qwen4ProbeStatus.skipped {return "skipped";}
+    return "fail";
+}
+
+#test "P1 ready_plain, max_tokens floor for always-thinking templates, and all 11 markup leak tags" {
+    #assert q4_qual_p1_max_tokens(false,0)==64 && q4_qual_p1_max_tokens(false,-5)==64;
+    #assert q4_qual_p1_max_tokens(false,1)==1 && q4_qual_p1_max_tokens(false,64)==64;
+    #assert q4_qual_p1_max_tokens(true,0)==1024 && q4_qual_p1_max_tokens(true,1023)==1024;
+    #assert q4_qual_p1_max_tokens(true,1024)==1024 && q4_qual_p1_max_tokens(true,1025)==1025 && q4_qual_p1_max_tokens(true,2048)==2048;
+
+    r_ok:=q4_qual_check_p1("READY",true);
+    #assert r_ok.status==Qwen4ProbeStatus.pass && r_ok.reason==Qwen4ProbeReason.ok && q4_qual_status_name(r_ok.status)=="pass";
+    #assert q4_qual_check_p1("  READY. ",true).status==Qwen4ProbeStatus.pass;
+    #assert q4_qual_check_p1("READY",false).reason==Qwen4ProbeReason.bad_finish_reason;
+    #assert q4_qual_check_p1("ready",true).reason==Qwen4ProbeReason.missing_expected_answer;
+
+    leaks:=[11]string.[
+        "<think>","</think>","<tool_call>","</tool_call>","<function=","</function>",
+        "<tool_response>","</tool_response>","<|im_end|>","<|im_start|>","<|endoftext|>"
+    ];
+    for tag:leaks {
+        #assert q4_qual_has_markup_leak(tag);
+        bad:=q4_qual_check_p1(tag,true);
+        #assert bad.status==Qwen4ProbeStatus.fail && bad.reason==Qwen4ProbeReason.markup_leak && q4_qual_status_name(bad.status)=="fail";
+    }
+    #assert !q4_qual_has_markup_leak("clean assistant text with <angle> brackets");
+}
+
+#test "P2 tool_call_emit enforces typed JSON string path, exact integer max_lines == 50, and zero content leaks" {
+    ok:=q4_qual_check_p2("",true,1,"read_workspace_file","{\"path\":\"README.md\",\"max_lines\":50}");
+    #assert ok.status==Qwen4ProbeStatus.pass && ok.reason==Qwen4ProbeReason.ok;
+
+    // 1-char path accepted; empty string path refused!
+    #assert q4_qual_check_p2("",true,1,"read_workspace_file","{\"path\":\"a\",\"max_lines\":50}").status==Qwen4ProbeStatus.pass;
+    #assert q4_qual_check_p2("",true,1,"read_workspace_file","{\"path\":\"\",\"max_lines\":50}").reason==Qwen4ProbeReason.bad_tool_arg_types;
+
+    // String "50", float 50.0, integer 49/51, non-string path, missing keys, malformed JSON, array root, wrong tool/count/finish, and content leak all fail!
+    #assert q4_qual_check_p2("",true,1,"read_workspace_file","{\"path\":\"a\",\"max_lines\":\"50\"}").reason==Qwen4ProbeReason.bad_tool_arg_types;
+    #assert q4_qual_check_p2("",true,1,"read_workspace_file","{\"path\":\"a\",\"max_lines\":50.0}").reason==Qwen4ProbeReason.bad_tool_arg_types;
+    #assert q4_qual_check_p2("",true,1,"read_workspace_file","{\"path\":\"a\",\"max_lines\":49}").reason==Qwen4ProbeReason.bad_tool_arg_types;
+    #assert q4_qual_check_p2("",true,1,"read_workspace_file","{\"path\":\"a\",\"max_lines\":51}").reason==Qwen4ProbeReason.bad_tool_arg_types;
+    #assert q4_qual_check_p2("",true,1,"read_workspace_file","{\"path\":123,\"max_lines\":50}").reason==Qwen4ProbeReason.bad_tool_arg_types;
+    #assert q4_qual_check_p2("",true,1,"read_workspace_file","{\"path\":\"a\"}").reason==Qwen4ProbeReason.bad_tool_arg_types;
+    #assert q4_qual_check_p2("",true,1,"read_workspace_file","[1,2]").reason==Qwen4ProbeReason.bad_tool_args_json;
+    #assert q4_qual_check_p2("",true,1,"read_workspace_file","{bad").reason==Qwen4ProbeReason.bad_tool_args_json;
+    #assert q4_qual_check_p2("",true,0,"read_workspace_file","{\"path\":\"a\",\"max_lines\":50}").reason==Qwen4ProbeReason.bad_tool_call;
+    #assert q4_qual_check_p2("",true,1,"other_tool","{\"path\":\"a\",\"max_lines\":50}").reason==Qwen4ProbeReason.bad_tool_call;
+    #assert q4_qual_check_p2("",false,1,"read_workspace_file","{\"path\":\"a\",\"max_lines\":50}").reason==Qwen4ProbeReason.bad_finish_reason;
+    #assert q4_qual_check_p2("<tool_call>",true,1,"read_workspace_file","{\"path\":\"a\",\"max_lines\":50}").reason==Qwen4ProbeReason.markup_leak;
+    #assert q4_qual_check_p2("<function=read_workspace_file>",true,1,"read_workspace_file","{\"path\":\"a\",\"max_lines\":50}").reason==Qwen4ProbeReason.markup_leak;
+}
+
+#test "P3 tool_roundtrip, P4 thinking_hygiene, P5 vision_mmproj, P6 throughput_receipt, and 90s suite gate" {
+    // P3
+    #assert q4_qual_check_p3("The sentinel is OA_QUALIFY_7F3A.",true,"OA_QUALIFY_7F3A").status==Qwen4ProbeStatus.pass;
+    #assert q4_qual_check_p3("x",true,"x").status==Qwen4ProbeStatus.pass;
+    #assert q4_qual_check_p3("x",true,"").reason==Qwen4ProbeReason.missing_expected_answer;
+    #assert q4_qual_check_p3("wrong",true,"OA_QUALIFY_7F3A").reason==Qwen4ProbeReason.missing_expected_answer;
+    #assert q4_qual_check_p3("OA_QUALIFY_7F3A",false,"OA_QUALIFY_7F3A").reason==Qwen4ProbeReason.bad_finish_reason;
+    #assert q4_qual_check_p3("<tool_response>OA_QUALIFY_7F3A",true,"OA_QUALIFY_7F3A").reason==Qwen4ProbeReason.markup_leak;
+
+    // P4: non-empty reasoning, standalone 42 (not 142 or 420 or 042 or 429!), zero leaks in both reasoning and content!
+    #assert q4_qual_check_p4("17 + 25 is 42.","17 + 25 = 42.",true).status==Qwen4ProbeStatus.pass;
+    #assert q4_qual_check_p4("x ","42",true).status==Qwen4ProbeStatus.pass;
+    #assert q4_qual_check_p4("step","x42",true).status==Qwen4ProbeStatus.pass;
+    #assert q4_qual_check_p4(" \t\r\n","42",true).reason==Qwen4ProbeReason.empty_reasoning;
+    #assert q4_qual_check_p4("step","142",true).reason==Qwen4ProbeReason.missing_expected_answer;
+    #assert q4_qual_check_p4("step","420",true).reason==Qwen4ProbeReason.missing_expected_answer;
+    #assert q4_qual_check_p4("step","042",true).reason==Qwen4ProbeReason.missing_expected_answer;
+    #assert q4_qual_check_p4("step","429",true).reason==Qwen4ProbeReason.missing_expected_answer;
+    #assert q4_qual_check_p4("step","a/42:b",true).status==Qwen4ProbeStatus.pass; // '/' is '0'-1, ':' is '9'+1!
+    #assert q4_qual_check_p4("step","42",false).reason==Qwen4ProbeReason.bad_finish_reason;
+    #assert q4_qual_check_p4("<think>step","42",true).reason==Qwen4ProbeReason.markup_leak;
+    #assert q4_qual_check_p4("step","42<|im_end|>",true).reason==Qwen4ProbeReason.markup_leak;
+
+    // P5: skipped when !vision_loaded; case-insensitive red check ('A'..'Z' bounds '@', 'A', 'R', 'Z', '[') when loaded!
+    sk:=q4_qual_check_p5(false,"",false);
+    #assert sk.status==Qwen4ProbeStatus.skipped && sk.reason==Qwen4ProbeReason.mmproj_not_loaded && q4_qual_status_name(sk.status)=="skipped";
+    #assert q4_qual_check_p5(true,"Red",true).status==Qwen4ProbeStatus.pass;
+    #assert q4_qual_check_p5(true,"The color is Red!",true).status==Qwen4ProbeStatus.pass;
+    #assert q4_qual_check_p5(true,"bed",true).reason==Qwen4ProbeReason.missing_expected_answer;
+    #assert q4_qual_check_p5(true,"RED",false).reason==Qwen4ProbeReason.bad_finish_reason;
+    #assert q4_qual_check_p5(true,"<think>red",true).reason==Qwen4ProbeReason.markup_leak;
+    #assert q4_qual_ascii_lower('@')=='@' && q4_qual_ascii_lower('A')=='a' && q4_qual_ascii_lower('Z')=='z' && q4_qual_ascii_lower('[')=='[';
+
+    // P6: throughput receipt bounds.
+    #assert q4_qual_check_p6(120.0,25.0,850.0,62.0,25200,13428).status==Qwen4ProbeStatus.pass;
+    #assert q4_qual_check_p6(90000.0,90000.0,10000000.0,10000000.0,1,0).status==Qwen4ProbeStatus.pass;
+    #assert q4_qual_check_p6(0.0,25.0,850.0,62.0,1,0).reason==Qwen4ProbeReason.bad_metrics;
+    #assert q4_qual_check_p6(90000.1,25.0,850.0,62.0,1,0).reason==Qwen4ProbeReason.bad_metrics;
+    #assert q4_qual_check_p6(10.0,0.0,850.0,62.0,1,0).reason==Qwen4ProbeReason.bad_metrics;
+    #assert q4_qual_check_p6(10.0,90000.1,850.0,62.0,1,0).reason==Qwen4ProbeReason.bad_metrics;
+    #assert q4_qual_check_p6(10.0,10.0,0.0,62.0,1,0).reason==Qwen4ProbeReason.bad_metrics;
+    #assert q4_qual_check_p6(10.0,10.0,10000000.1,62.0,1,0).reason==Qwen4ProbeReason.bad_metrics;
+    #assert q4_qual_check_p6(10.0,10.0,100.0,0.0,1,0).reason==Qwen4ProbeReason.bad_metrics;
+    #assert q4_qual_check_p6(10.0,10.0,100.0,10000000.1,1,0).reason==Qwen4ProbeReason.bad_metrics;
+    #assert q4_qual_check_p6(10.0,10.0,100.0,50.0,0,0).reason==Qwen4ProbeReason.bad_metrics;
+    #assert q4_qual_check_p6(10.0,10.0,100.0,50.0,1,-1).reason==Qwen4ProbeReason.bad_metrics;
+
+    // Suite gate: P5 pass or skipped allowed; any fail or skipped P1..P4/P6 or elapsed > 90s fails!
+    P:=Qwen4ProbeStatus.pass;
+    F:=Qwen4ProbeStatus.fail;
+    S:=Qwen4ProbeStatus.skipped;
+    #assert q4_qual_suite_gate(P,P,P,P,P,P,0.0,90000.0);
+    #assert q4_qual_suite_gate(P,P,P,P,S,P,90000.0,90000.0);
+    #assert !q4_qual_suite_gate(P,P,P,P,F,P,1000.0,90000.0);
+    #assert !q4_qual_suite_gate(F,P,P,P,P,P,1000.0,90000.0);
+    #assert !q4_qual_suite_gate(P,F,P,P,P,P,1000.0,90000.0);
+    #assert !q4_qual_suite_gate(P,P,F,P,P,P,1000.0,90000.0);
+    #assert !q4_qual_suite_gate(P,P,P,F,P,P,1000.0,90000.0);
+    #assert !q4_qual_suite_gate(P,P,P,P,P,F,1000.0,90000.0);
+    #assert !q4_qual_suite_gate(P,P,P,P,P,P,-0.1,90000.0);
+    #assert !q4_qual_suite_gate(P,P,P,P,P,P,90000.1,90000.0);
+    #assert !q4_qual_suite_gate(P,P,P,P,P,P,0.0,0.0);
+}
+
+#forall "leak detector catches every control tag regardless of surrounding prefix or suffix" tag_idx:0..<11, pre_n:0..<4, suf_n:0..<4 {
+    tags:=[11]string.[
+        "<think>","</think>","<tool_call>","</tool_call>","<function=","</function>",
+        "<tool_response>","</tool_response>","<|im_end|>","<|im_start|>","<|endoftext|>"
+    ];
+    t:=tags[tag_idx];
+    buf:[64]u8;
+    w:=0;
+    for _:0..<pre_n {buf[w]='x';w+=1;}
+    for k:0..<t.count {buf[w]=t[k];w+=1;}
+    for _:0..<suf_n {buf[w]='y';w+=1;}
+    s:=cast(string)buf[0..<w];
+    #assert q4_qual_has_markup_leak(s);
+    #assert q4_qual_check_p1(s,true).status==Qwen4ProbeStatus.fail;
+}

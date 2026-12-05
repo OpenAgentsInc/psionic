@@ -1,0 +1,640 @@
+// Authority inference memory estimator (Device_inf & Host_inf in bytes/MiB)
+// and live device admission classifier (fits / vram_contention_temporary /
+// insufficient_capacity) for hybrid Qwen4 (qwen4exp with CPU-mmap PLE, QSA KV,
+// BF16/FP32 Gated DeltaNet state, MTP & mmproj companions) and dense/SWA GGUFs.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/qwen4/memory-budget.coax --library
+//   ./coax/bin/coax mutate psionic/lib/qwen4/memory-budget.coax --changed origin/main
+#load "types.coax";
+#authority;
+
+QWEN4_MIB_BYTES :: 1048576;
+
+QWEN4_KV_BF16 :: 0;
+QWEN4_KV_Q8_0 :: 1;
+QWEN4_KV_Q4_0 :: 2;
+
+QWEN4_SSM_BF16 :: 0;
+QWEN4_SSM_FP32 :: 1;
+
+Qwen4MemCalcStatus :: enum u8 {
+    ok;
+    bad_shape;
+    bad_dtype;
+    overflow;
+}
+
+Qwen4MemFitVerdict :: enum u8 {
+    bad_input;
+    fits;
+    vram_contention_temporary;
+    insufficient_capacity;
+}
+
+Qwen4MemEstimateSpec :: struct {
+    trunk_gpu_bytes:int;          // GPU-resident trunk weights (excludes PLE!)
+    ple_mmap_bytes:int;           // CPU lazy-mmap PLE table (0 on non-PLE models)
+    mtp_gpu_bytes:int;            // Optional NextN MTP block weights on GPU
+    mmproj_gpu_bytes:int;         // Optional mmproj vision encoder GGUF bytes
+    mmproj_dequant_f32:bool;      // True when BF16/F16 mmproj is expanded 2x to F32 arena on GPU
+    lora_gpu_bytes:int;           // Optional active LoRA adapter (A, B) buffers on GPU
+
+    ctx_tokens:int;               // Max sequence context length (>= 1)
+    n_seqs:int;                   // Concurrent KV/SSM sequence slots (>= 1)
+    kv_dtype:int;                 // QWEN4_KV_BF16 (0), QWEN4_KV_Q8_0 (1), QWEN4_KV_Q4_0 (2)
+    full_attn_layers:int;         // Full-context attention layers (10 on Qwen4-35B-A3B)
+    swa_layers:int;               // Sliding-window attention layers (0 on Qwen4-35B-A3B)
+    sliding_window:int;           // SWA window cells (0 = disabled / full ctx)
+    n_head_kv:int;
+    key_length:int;
+    value_length:int;
+    indexer_key_length:int;       // QSA indexer key dim (128 on Qwen4-35B-A3B; 0 on dense GQA)
+    indexer_kpool:int;            // QSA k-pool compression ratio (4 on Qwen4-35B-A3B; 0 on dense)
+
+    recurrent_layers:int;         // Recurrent SSM layers (30 on Qwen4-35B-A3B; 0 on dense)
+    ssm_dtype:int;                // QWEN4_SSM_BF16 (0) or QWEN4_SSM_FP32 (1)
+    ssm_conv_kernel:int;
+    ssm_state_size:int;
+    ssm_group_count:int;
+    ssm_dt_rank:int;
+    ple_enabled:bool;
+    ple_conv_kernel:int;
+    ple_ngram_size:int;
+
+    n_embd:int;
+    n_vocab:int;
+    hc_count:int;                 // >= 2 on Qwen4; 0 or 1 on standard dense models
+    hc_lowrank:int;
+    n_expert:int;
+    n_expert_used:int;
+    n_ff_exp:int;
+    mtp_enabled:bool;
+    mtp_verify_ring_slots:int;    // 5 on Metal MTP verification ring; 0 when unused
+    include_turbo_tables:bool;    // Pre-packed BF16 router + Q8S HC + 40.9K Q8S dvocab
+    prefill_chunk:int;            // Compute workspace token chunk (e.g. 512)
+    explicit_scratch_bytes:int;   // > 0 overrides formula scratchpad_bytes
+    host_overhead_bytes:int;      // Tokenizer / host buffer overhead bytes
+}
+
+Qwen4MemEstimate :: struct {
+    status:Qwen4MemCalcStatus;
+    weights_gpu_bytes:int;
+    turbo_gpu_bytes:int;
+    kv_cache_gpu_bytes:int;
+    recurrent_gpu_bytes:int;
+    scratchpad_gpu_bytes:int;
+    device_inf_bytes:int;
+    device_inf_mb:int;
+    ple_mmap_bytes:int;
+    host_inf_bytes:int;
+    host_inf_mb:int;
+}
+
+Qwen4MemFitResult :: struct {
+    verdict:Qwen4MemFitVerdict;
+    live_usable_mb:int;
+    max_usable_mb:int;
+    shortfall_mb:int;
+}
+
+q4_mem_kv_head_cell_bytes :: (kv_dtype:int,key_length:int,value_length:int)->int #export_c #effects(all) {
+    if key_length<1 || value_length<1 {return -1;}
+    if kv_dtype==QWEN4_KV_BF16 {
+        return (key_length+value_length)*2;
+    }
+    k_blks:=(key_length+31)/32;
+    v_blks:=(value_length+31)/32;
+    if kv_dtype==QWEN4_KV_Q8_0 {
+        return (k_blks+v_blks)*34;
+    }
+    if kv_dtype==QWEN4_KV_Q4_0 {
+        return (k_blks+v_blks)*18;
+    }
+    return -1;
+}
+
+q4_mem_ssm_elem_bytes :: (ssm_dtype:int)->int #export_c #effects(all) {
+    if ssm_dtype==QWEN4_SSM_BF16 {return 2;}
+    if ssm_dtype==QWEN4_SSM_FP32 {return 4;}
+    return 0;
+}
+
+q4_mem_default_qwen4_35b_spec :: (ctx_tokens:int,with_mtp:bool,with_mmproj:bool)->Qwen4MemEstimateSpec #export_c #effects(all) {
+    return Qwen4MemEstimateSpec.{
+        trunk_gpu_bytes=QWEN4_35B_Q4KM_TRUNK_BYTES,
+        ple_mmap_bytes=QWEN4_35B_Q4KM_PLE_BYTES,
+        mtp_gpu_bytes=ifx with_mtp then QWEN4_35B_MTP_Q4KM_BLK_BYTES else 0,
+        mmproj_gpu_bytes=ifx with_mmproj then QWEN4_35B_MMPROJ_BF16_BYTES else 0,
+        mmproj_dequant_f32=with_mmproj,
+        lora_gpu_bytes=0,
+        ctx_tokens=ctx_tokens,
+        n_seqs=1,
+        kv_dtype=QWEN4_KV_BF16,
+        full_attn_layers=10,
+        swa_layers=0,
+        sliding_window=0,
+        n_head_kv=QWEN4_35B_HEAD_KV,
+        key_length=QWEN4_35B_HEAD_DIM,
+        value_length=QWEN4_35B_HEAD_DIM,
+        indexer_key_length=QWEN4_35B_IDX_KEY_DIM,
+        indexer_kpool=QWEN4_35B_COMPRESS_RATIO,
+        recurrent_layers=30,
+        ssm_dtype=QWEN4_SSM_FP32,
+        ssm_conv_kernel=QWEN4_35B_SSM_CONV,
+        ssm_state_size=QWEN4_35B_SSM_STATE,
+        ssm_group_count=QWEN4_35B_SSM_GROUPS,
+        ssm_dt_rank=QWEN4_35B_SSM_DT_RANK,
+        ple_enabled=true,
+        ple_conv_kernel=QWEN4_35B_PLE_CONV,
+        ple_ngram_size=QWEN4_35B_PLE_NGRAM,
+        n_embd=QWEN4_35B_EMBD,
+        n_vocab=QWEN4_35B_VOCAB,
+        hc_count=QWEN4_35B_HC_COUNT,
+        hc_lowrank=QWEN4_35B_HC_LOWRANK,
+        n_expert=QWEN4_35B_EXPERTS,
+        n_expert_used=QWEN4_35B_EXPERT_USED,
+        n_ff_exp=QWEN4_35B_FF_EXP,
+        mtp_enabled=with_mtp,
+        mtp_verify_ring_slots=ifx with_mtp then 5 else 0,
+        include_turbo_tables=true,
+        prefill_chunk=512,
+        explicit_scratch_bytes=0,
+        host_overhead_bytes=64*QWEN4_MIB_BYTES
+    };
+}
+
+q4_mem_estimate :: (s:Qwen4MemEstimateSpec)->Qwen4MemEstimate #export_c #effects(all) {
+    n_layer_trunk:=s.full_attn_layers+s.swa_layers+s.recurrent_layers;
+    if s.trunk_gpu_bytes<1 || s.trunk_gpu_bytes>QWEN4_MAX_MEMORY_BYTES ||
+       s.ple_mmap_bytes<0 || s.ple_mmap_bytes>QWEN4_MAX_MEMORY_BYTES ||
+       s.mtp_gpu_bytes<0 || s.mtp_gpu_bytes>QWEN4_MAX_MEMORY_BYTES ||
+       s.mmproj_gpu_bytes<0 || s.mmproj_gpu_bytes>QWEN4_MAX_MEMORY_BYTES ||
+       s.lora_gpu_bytes<0 || s.lora_gpu_bytes>QWEN4_MAX_MEMORY_BYTES ||
+       s.ctx_tokens<1 || s.ctx_tokens>16777216 ||
+       s.n_seqs<1 || s.n_seqs>1024 ||
+       s.full_attn_layers<0 || s.swa_layers<0 || s.recurrent_layers<0 ||
+       n_layer_trunk<1 || n_layer_trunk>512 ||
+       s.sliding_window<0 || s.mtp_verify_ring_slots<0 || s.mtp_verify_ring_slots>16 ||
+       s.hc_lowrank<0 || s.n_expert<0 || s.n_expert_used<0 || s.n_ff_exp<0 ||
+       s.n_embd<1 || s.n_embd>65536 || s.n_vocab<1 || s.n_vocab>2097152 ||
+       s.prefill_chunk<1 || s.prefill_chunk>16384 ||
+       s.explicit_scratch_bytes<0 || s.explicit_scratch_bytes>QWEN4_MAX_MEMORY_BYTES ||
+       s.host_overhead_bytes<0 || s.host_overhead_bytes>QWEN4_MAX_MEMORY_BYTES {
+        return Qwen4MemEstimate.{status=Qwen4MemCalcStatus.bad_shape};
+    }
+
+    mmproj_eff:=ifx s.mmproj_dequant_f32 then s.mmproj_gpu_bytes*2 else s.mmproj_gpu_bytes;
+    weights_gpu:=s.trunk_gpu_bytes+s.mtp_gpu_bytes+mmproj_eff+s.lora_gpu_bytes;
+
+    // 1. Attention KV + SWA + QSA indexer cache bytes
+    kv_gpu:=0;
+    mtp_layers:=ifx s.mtp_enabled then 1 else 0;
+    n_attn_total:=s.full_attn_layers+s.swa_layers+mtp_layers;
+    if n_attn_total>0 {
+        if s.n_head_kv<1 || s.n_head_kv>512 {
+            return Qwen4MemEstimate.{status=Qwen4MemCalcStatus.bad_shape};
+        }
+        head_cell_b:=q4_mem_kv_head_cell_bytes(s.kv_dtype,s.key_length,s.value_length);
+        if head_cell_b<0 { // mutant: equivalent (q4_mem_kv_head_cell_bytes returns >= 4 or -1, never 0)
+            return Qwen4MemEstimate.{status=Qwen4MemCalcStatus.bad_dtype};
+        }
+        cell_b:=s.n_head_kv*head_cell_b;
+        n_full:=s.full_attn_layers+mtp_layers;
+        swa_cells:=ifx s.sliding_window>0 && s.sliding_window<s.ctx_tokens then s.sliding_window else s.ctx_tokens; // mutant: equivalent (when sliding_window == ctx_tokens both branches yield ctx_tokens)
+        kv_cells_total:=s.n_seqs*(n_full*s.ctx_tokens+s.swa_layers*swa_cells);
+        kv_gpu=kv_cells_total*cell_b;
+
+        if s.indexer_key_length<0 || s.indexer_kpool<0 || s.indexer_kpool==1 {
+            return Qwen4MemEstimate.{status=Qwen4MemCalcStatus.bad_shape};
+        }
+        if s.indexer_key_length>0 && s.indexer_kpool>=2 {
+            n_blocks:=(s.ctx_tokens+s.indexer_kpool-1)/s.indexer_kpool+4;
+            idx_per_layer:=n_blocks*s.indexer_key_length*4+1024*(s.indexer_key_length*4+12);
+            kv_gpu+=s.n_seqs*n_attn_total*idx_per_layer;
+        }
+    }
+
+    // 2. Gated DeltaNet recurrent SSM + conv + PLE dilated conv + MTP rollback ring
+    rec_gpu:=0;
+    ssm_eb:=q4_mem_ssm_elem_bytes(s.ssm_dtype);
+    if ssm_eb==0 {
+        return Qwen4MemEstimate.{status=Qwen4MemCalcStatus.bad_dtype};
+    }
+    eff_hc:=ifx s.hc_count>1 then s.hc_count else 1; // mutant: equivalent (when hc_count == 1 both branches yield 1)
+    hc_dim:=eff_hc*s.n_embd;
+
+    if s.recurrent_layers>0 {
+        if s.ssm_conv_kernel<1 || s.ssm_state_size<1 || s.ssm_group_count<1 || s.ssm_dt_rank<1 {
+            return Qwen4MemEstimate.{status=Qwen4MemCalcStatus.bad_shape};
+        }
+        conv_ch:=s.ssm_state_size*(s.ssm_group_count*2+s.ssm_dt_rank);
+        ssm_layer_b:=s.ssm_state_size*s.ssm_state_size*s.ssm_dt_rank*ssm_eb+(s.ssm_conv_kernel-1)*conv_ch*4;
+        rec_gpu+=s.n_seqs*s.recurrent_layers*ssm_layer_b;
+    }
+    if s.ple_enabled {
+        if s.ple_conv_kernel<1 || s.ple_ngram_size<2 {
+            return Qwen4MemEstimate.{status=Qwen4MemCalcStatus.bad_shape};
+        }
+        ple_conv_b:=(s.ple_conv_kernel-1)*s.ple_ngram_size*hc_dim*4;
+        rec_gpu+=s.n_seqs*ple_conv_b;
+    }
+    if s.mtp_enabled && s.mtp_verify_ring_slots>0 {
+        rec_gpu=rec_gpu*(1+s.mtp_verify_ring_slots)+(s.prefill_chunk+9)*hc_dim*4;
+    }
+
+    // 3. Optional pre-packed GPU Turbo tables (BF16 router + Q8S HC + 40.9K Q8S draft head)
+    turbo_gpu:=0;
+    n_layer_all:=n_layer_trunk+mtp_layers;
+    if s.include_turbo_tables {
+        f32_1d_b:=n_layer_all*hc_dim*8+16*QWEN4_MIB_BYTES;
+        router_b:=ifx s.n_expert>0 then n_layer_all*(s.n_expert+1)*s.n_embd*2 else 0;
+        hc_b:=0;
+        if s.hc_count>1 && (hc_dim%32)==0 {
+            n_hc_mats:=2+n_layer_trunk*6+(ifx s.mtp_enabled then 8 else 0);
+            hc_blks:=n_hc_mats*hc_dim*s.hc_lowrank/32;
+            hc_b=hc_blks*34;
+        }
+        dvocab_b:=0;
+        if s.mtp_enabled && s.n_vocab>40960 && (s.n_embd%32)==0 {
+            dv_blks:=40960*(s.n_embd/32);
+            dvocab_b=40960*4+dv_blks*34;
+        }
+        turbo_gpu=f32_1d_b+router_b+hc_b+dvocab_b;
+    }
+
+    // 4. Compute workspace / scratchpad
+    scr_gpu:=s.explicit_scratch_bytes;
+    if scr_gpu==0 {
+        b:=s.prefill_chunk;
+        act_b:=b*(hc_dim*8+s.n_embd*18)*4;
+        moe_b:=ifx s.n_expert_used>0 && s.n_ff_exp>0 then b*s.n_expert_used*(s.n_embd*2+s.n_ff_exp*2)*4 else b*s.n_embd*16;
+        lg_slots:=1+(ifx s.mtp_enabled then s.mtp_verify_ring_slots else 0);
+        logits_b:=lg_slots*s.n_vocab*4;
+        mtp_scr_b:=ifx s.mtp_enabled then b*16384*4 else 0;
+        scr_gpu=act_b+moe_b+logits_b+mtp_scr_b;
+    }
+
+    dev_bytes:=weights_gpu+turbo_gpu+kv_gpu+rec_gpu+scr_gpu;
+    host_bytes:=s.ple_mmap_bytes+s.host_overhead_bytes;
+    if dev_bytes>QWEN4_MAX_MEMORY_BYTES || host_bytes>QWEN4_MAX_MEMORY_BYTES {
+        return Qwen4MemEstimate.{status=Qwen4MemCalcStatus.overflow};
+    }
+
+    return Qwen4MemEstimate.{
+        status=Qwen4MemCalcStatus.ok,
+        weights_gpu_bytes=weights_gpu,
+        turbo_gpu_bytes=turbo_gpu,
+        kv_cache_gpu_bytes=kv_gpu,
+        recurrent_gpu_bytes=rec_gpu,
+        scratchpad_gpu_bytes=scr_gpu,
+        device_inf_bytes=dev_bytes,
+        device_inf_mb=dev_bytes/QWEN4_MIB_BYTES,
+        ple_mmap_bytes=s.ple_mmap_bytes,
+        host_inf_bytes=host_bytes,
+        host_inf_mb=host_bytes/QWEN4_MIB_BYTES
+    };
+}
+
+q4_mem_fits_device :: (device_inf_mb:int,vram_total_mb:int,vram_free_mb:int,display_margin_mb:int)->Qwen4MemFitResult #export_c #effects(all) {
+    if device_inf_mb<1 || vram_total_mb<0 || vram_free_mb<0 || display_margin_mb<0 {
+        return Qwen4MemFitResult.{verdict=Qwen4MemFitVerdict.bad_input};
+    }
+    max_usable:=ifx vram_total_mb>display_margin_mb then vram_total_mb-display_margin_mb else 0; // mutant: equivalent (when vram_total_mb == display_margin_mb difference is 0)
+    eff_free:=ifx vram_free_mb<vram_total_mb then vram_free_mb else vram_total_mb; // mutant: equivalent (when vram_free_mb == vram_total_mb both branches yield vram_total_mb)
+    live_usable:=ifx eff_free>display_margin_mb then eff_free-display_margin_mb else 0; // mutant: equivalent (when eff_free == display_margin_mb difference is 0)
+
+    if device_inf_mb<=live_usable {
+        return Qwen4MemFitResult.{
+            verdict=Qwen4MemFitVerdict.fits,
+            live_usable_mb=live_usable,
+            max_usable_mb=max_usable,
+            shortfall_mb=0
+        };
+    }
+    if device_inf_mb<=max_usable {
+        return Qwen4MemFitResult.{
+            verdict=Qwen4MemFitVerdict.vram_contention_temporary,
+            live_usable_mb=live_usable,
+            max_usable_mb=max_usable,
+            shortfall_mb=device_inf_mb-live_usable
+        };
+    }
+    return Qwen4MemFitResult.{
+        verdict=Qwen4MemFitVerdict.insufficient_capacity,
+        live_usable_mb=live_usable,
+        max_usable_mb=max_usable,
+        shortfall_mb=device_inf_mb-max_usable
+    };
+}
+
+q4_mem_verdict_name :: (v:Qwen4MemFitVerdict)->string #effects(all) {
+    if v==Qwen4MemFitVerdict.fits {return "fits";}
+    if v==Qwen4MemFitVerdict.vram_contention_temporary {return "vram_contention_temporary";}
+    if v==Qwen4MemFitVerdict.insufficient_capacity {return "insufficient_capacity";}
+    return "bad_input";
+}
+
+#test "hybrid Qwen4-35B-A3B Device_inf & Host_inf separate CPU-mmap PLE from GPU trunk, MTP, mmproj, KV dtypes, and BF16/FP32 GDN state" {
+    s32k:=q4_mem_default_qwen4_35b_spec(32768,true,true);
+    #assert s32k.kv_dtype==QWEN4_KV_BF16 && s32k.full_attn_layers==10 && s32k.swa_layers==0 && s32k.sliding_window==0;
+    #assert s32k.n_head_kv==2 && s32k.key_length==256 && s32k.value_length==256 && s32k.indexer_key_length==128 && s32k.indexer_kpool==4;
+    #assert s32k.recurrent_layers==30 && s32k.ssm_dtype==QWEN4_SSM_FP32 && s32k.n_vocab==248320 && s32k.hc_lowrank==256;
+    #assert s32k.n_expert==256 && s32k.n_expert_used==8 && s32k.n_ff_exp==512 && s32k.mtp_verify_ring_slots==5;
+    #assert s32k.include_turbo_tables && s32k.prefill_chunk==512 && s32k.explicit_scratch_bytes==0;
+
+    e:=q4_mem_estimate(s32k);
+    #assert e.status==Qwen4MemCalcStatus.ok;
+    #assert e.ple_mmap_bytes==QWEN4_35B_Q4KM_PLE_BYTES;
+    #assert e.host_inf_bytes==QWEN4_35B_Q4KM_PLE_BYTES+64*QWEN4_MIB_BYTES;
+    #assert e.host_inf_mb==13492;
+    #assert e.weights_gpu_bytes==QWEN4_35B_Q4KM_TRUNK_BYTES+QWEN4_35B_MTP_Q4KM_BLK_BYTES+QWEN4_35B_MMPROJ_BF16_BYTES*2;
+    #assert e.turbo_gpu_bytes==708972544;
+    #assert e.kv_cache_gpu_bytes==790259712;
+    #assert e.recurrent_gpu_bytes==414023680;
+    #assert e.scratchpad_gpu_bytes==333115392;
+    #assert e.device_inf_bytes==e.weights_gpu_bytes+e.turbo_gpu_bytes+e.kv_cache_gpu_bytes+e.recurrent_gpu_bytes+e.scratchpad_gpu_bytes;
+    #assert e.device_inf_mb==e.device_inf_bytes/QWEN4_MIB_BYTES;
+
+    // Text-only without MTP or mmproj drops companion weights, dvocab, MTP scratch, and 5-slot MTP ring.
+    s_txt:=q4_mem_default_qwen4_35b_spec(8192,false,false);
+    #assert s_txt.mtp_verify_ring_slots==0 && !s_txt.mtp_enabled && !s_txt.mmproj_dequant_f32;
+    et:=q4_mem_estimate(s_txt);
+    #assert et.status==Qwen4MemCalcStatus.ok;
+    #assert et.weights_gpu_bytes==QWEN4_35B_Q4KM_TRUNK_BYTES;
+    #assert et.turbo_gpu_bytes==(40*8192*8+16*QWEN4_MIB_BYTES)+(40*257*2048*2)+((2+40*6)*8192*256/32)*34;
+    #assert et.recurrent_gpu_bytes==30*(128*128*32*4+3*8192*4)+3*3*8192*4;
+    #assert et.scratchpad_gpu_bytes==512*(8192*8+2048*18)*4+512*8*(4096+1024)*4+248320*4;
+
+    // mtp_enabled == false with non-zero mtp_verify_ring_slots must NOT multiply recurrent or logit rings!
+    s_nmtp_ring:=s_txt;s_nmtp_ring.mtp_verify_ring_slots=5;
+    enr:=q4_mem_estimate(s_nmtp_ring);
+    #assert enr.recurrent_gpu_bytes==et.recurrent_gpu_bytes && enr.scratchpad_gpu_bytes==et.scratchpad_gpu_bytes;
+
+    s_mm1:=s_txt;s_mm1.mmproj_gpu_bytes=100*QWEN4_MIB_BYTES;s_mm1.mmproj_dequant_f32=false;s_mm1.lora_gpu_bytes=32*QWEN4_MIB_BYTES;
+    em1:=q4_mem_estimate(s_mm1);
+    #assert em1.weights_gpu_bytes==QWEN4_35B_Q4KM_TRUNK_BYTES+132*QWEN4_MIB_BYTES;
+
+    #assert q4_mem_kv_head_cell_bytes(QWEN4_KV_BF16,256,256)==1024;
+    #assert q4_mem_kv_head_cell_bytes(QWEN4_KV_Q8_0,256,256)==544;
+    #assert q4_mem_kv_head_cell_bytes(QWEN4_KV_Q4_0,256,256)==288;
+    #assert q4_mem_kv_head_cell_bytes(QWEN4_KV_Q8_0,33,1)==(2+1)*34;
+    #assert q4_mem_kv_head_cell_bytes(QWEN4_KV_Q8_0,32,32)==2*34;
+    #assert q4_mem_kv_head_cell_bytes(QWEN4_KV_Q4_0,1,33)==(1+2)*18;
+    #assert q4_mem_kv_head_cell_bytes(QWEN4_KV_BF16,0,256)==-1 && q4_mem_kv_head_cell_bytes(QWEN4_KV_BF16,256,0)==-1;
+    #assert q4_mem_kv_head_cell_bytes(-1,256,256)==-1 && q4_mem_kv_head_cell_bytes(3,256,256)==-1;
+
+    #assert q4_mem_ssm_elem_bytes(QWEN4_SSM_BF16)==2 && q4_mem_ssm_elem_bytes(QWEN4_SSM_FP32)==4;
+    #assert q4_mem_ssm_elem_bytes(-1)==0 && q4_mem_ssm_elem_bytes(2)==0;
+    s_bf16:=s_txt;s_bf16.ssm_dtype=QWEN4_SSM_BF16;
+    eb:=q4_mem_estimate(s_bf16);
+    #assert eb.status==Qwen4MemCalcStatus.ok;
+    #assert et.recurrent_gpu_bytes-eb.recurrent_gpu_bytes==30*128*128*32*2;
+}
+
+#test "dense + SWA GGUF layouts, explicit scratchpad, turbo-table branches, and all shape/dtype/overflow guards" {
+    dense_swa:=Qwen4MemEstimateSpec.{
+        trunk_gpu_bytes=8*1073741824,
+        ctx_tokens=32768,
+        n_seqs=2,
+        kv_dtype=QWEN4_KV_Q8_0,
+        full_attn_layers=8,
+        swa_layers=24,
+        sliding_window=4096,
+        n_head_kv=8,
+        key_length=128,
+        value_length=128,
+        indexer_key_length=0,
+        indexer_kpool=4,
+        n_embd=4096,
+        n_vocab=151936,
+        hc_count=1,
+        prefill_chunk=512,
+        explicit_scratch_bytes=0
+    };
+    ed:=q4_mem_estimate(dense_swa);
+    #assert ed.status==Qwen4MemCalcStatus.ok && ed.ple_mmap_bytes==0 && ed.recurrent_gpu_bytes==0 && ed.turbo_gpu_bytes==0;
+    #assert ed.kv_cache_gpu_bytes==720896*2176;
+    #assert ed.scratchpad_gpu_bytes==512*(4096*26)*4+512*4096*16+151936*4;
+
+    // 1-layer attention (n_attn_total == 1) and 1-dim indexer (indexer_key_length == 1, kpool == 2).
+    one_attn:=dense_swa;one_attn.full_attn_layers=1;one_attn.swa_layers=0;one_attn.n_seqs=1;one_attn.ctx_tokens=4;
+    #assert q4_mem_estimate(one_attn).kv_cache_gpu_bytes==4*2176;
+    one_idx:=one_attn;one_idx.indexer_key_length=1;one_idx.indexer_kpool=2;
+    #assert q4_mem_estimate(one_idx).kv_cache_gpu_bytes>4*2176;
+
+    no_win:=dense_swa;no_win.sliding_window=0;
+    #assert q4_mem_estimate(no_win).kv_cache_gpu_bytes==2*32*32768*2176;
+    big_win:=dense_swa;big_win.sliding_window=65536;
+    #assert q4_mem_estimate(big_win).kv_cache_gpu_bytes==2*32*32768*2176;
+
+    // Turbo & MoE 1-unit boundaries: n_expert==1, hc_lowrank==1, n_expert_used==1, n_ff_exp==1, swa_layers>0 in turbo!
+    pure_rec:=Qwen4MemEstimateSpec.{
+        trunk_gpu_bytes=QWEN4_MIB_BYTES,ctx_tokens=1,n_seqs=1,recurrent_layers=1,ssm_dtype=QWEN4_SSM_FP32,
+        ssm_conv_kernel=1,ssm_state_size=1,ssm_group_count=1,ssm_dt_rank=1,
+        n_embd=32,n_vocab=40961,hc_count=2,hc_lowrank=1,n_expert=1,n_expert_used=1,n_ff_exp=1,
+        mtp_enabled=false,include_turbo_tables=true,prefill_chunk=1,explicit_scratch_bytes=4096
+    };
+    epr:=q4_mem_estimate(pure_rec);
+    #assert epr.status==Qwen4MemCalcStatus.ok && epr.kv_cache_gpu_bytes==0 && epr.scratchpad_gpu_bytes==4096;
+    #assert epr.turbo_gpu_bytes==(1*64*8+16*QWEN4_MIB_BYTES)+(1*2*32*2)+((2+6)*64*1/32)*34;
+
+    // Verify 1-expert router_b > 0 vs 0-expert, and n_expert_used==1, n_ff_exp==1 MoE scratch vs dense.
+    pr_e0:=pure_rec;pr_e0.n_expert=0;
+    #assert q4_mem_estimate(pr_e0).turbo_gpu_bytes==(1*64*8+16*QWEN4_MIB_BYTES)+((2+6)*64*1/32)*34;
+    #assert epr.turbo_gpu_bytes>q4_mem_estimate(pr_e0).turbo_gpu_bytes;
+    pr_scr:=pure_rec;pr_scr.explicit_scratch_bytes=0;
+    #assert q4_mem_estimate(pr_scr).scratchpad_gpu_bytes==1*(64*8+32*18)*4+1*1*(64+2)*4+40961*4;
+    pr_scr0:=pr_scr;pr_scr0.n_expert_used=0;
+    #assert q4_mem_estimate(pr_scr0).scratchpad_gpu_bytes!=q4_mem_estimate(pr_scr).scratchpad_gpu_bytes;
+    pr_ff0:=pr_scr;pr_ff0.n_ff_exp=0;
+    #assert q4_mem_estimate(pr_ff0).scratchpad_gpu_bytes==q4_mem_estimate(pr_scr0).scratchpad_gpu_bytes;
+
+    // SWA layer included in n_layer_trunk turbo calculation.
+    pr_swa:=pure_rec;pr_swa.swa_layers=1;pr_swa.n_head_kv=1;pr_swa.key_length=32;pr_swa.value_length=32;
+    #assert q4_mem_estimate(pr_swa).turbo_gpu_bytes>epr.turbo_gpu_bytes;
+
+    t_v:=pure_rec;t_v.mtp_enabled=true;t_v.n_head_kv=1;t_v.key_length=32;t_v.value_length=32;t_v.n_vocab=40960;
+    t_v1:=t_v;t_v1.n_vocab=40961;
+    #assert q4_mem_estimate(t_v1).turbo_gpu_bytes>q4_mem_estimate(t_v).turbo_gpu_bytes;
+    t_odd:=t_v1;t_odd.n_embd=30;
+    #assert q4_mem_estimate(t_odd).status==Qwen4MemCalcStatus.ok && q4_mem_estimate(t_odd).turbo_gpu_bytes==2*60*8+16*QWEN4_MIB_BYTES+2*2*30*2;
+    t_hc1:=t_v1;t_hc1.hc_count=1;t_hc1.hc_lowrank=8;
+    #assert q4_mem_estimate(t_hc1).turbo_gpu_bytes==(2*32*8+16*QWEN4_MIB_BYTES)+(2*2*32*2)+(163840+40960*34);
+    t_hc2:=t_v1;t_hc2.hc_count=2;t_hc2.hc_lowrank=8;
+    #assert q4_mem_estimate(t_hc2).turbo_gpu_bytes>q4_mem_estimate(t_hc1).turbo_gpu_bytes;
+    t_lr0:=t_v1;t_lr0.hc_lowrank=0;
+    #assert q4_mem_estimate(t_lr0).turbo_gpu_bytes<q4_mem_estimate(t_v1).turbo_gpu_bytes;
+
+    t_ring0:=q4_mem_default_qwen4_35b_spec(1024,true,false);t_ring0.mtp_verify_ring_slots=0;
+    #assert q4_mem_estimate(t_ring0).recurrent_gpu_bytes==30*(128*128*32*4+3*8192*4)+3*3*8192*4;
+    t_ring1:=t_ring0;t_ring1.mtp_verify_ring_slots=1;
+    #assert q4_mem_estimate(t_ring1).recurrent_gpu_bytes>q4_mem_estimate(t_ring0).recurrent_gpu_bytes;
+    #assert q4_mem_estimate(t_ring1).scratchpad_gpu_bytes>q4_mem_estimate(t_ring0).scratchpad_gpu_bytes;
+
+    qsa2:=dense_swa;qsa2.swa_layers=0;qsa2.n_seqs=1;qsa2.ctx_tokens=5;qsa2.indexer_key_length=8;qsa2.indexer_kpool=2;
+    eq2:=q4_mem_estimate(qsa2);
+    #assert eq2.status==Qwen4MemCalcStatus.ok && eq2.kv_cache_gpu_bytes==8*(5*2176+45280);
+
+    // Exact MiB divisor check (1048576 vs 1048577) on both device_inf_mb and host_inf_mb.
+    ex_mb:=pure_rec;ex_mb.include_turbo_tables=false;ex_mb.recurrent_layers=1;ex_mb.explicit_scratch_bytes=QWEN4_MIB_BYTES-4;
+    ex_mb.trunk_gpu_bytes=0+1; // trunk=1, rec=4, scr=1048571 => dev_bytes == 1048576!
+    ex_mb.explicit_scratch_bytes=QWEN4_MIB_BYTES-5;
+    ex_mb.ple_mmap_bytes=QWEN4_MIB_BYTES;
+    ex_mb.host_overhead_bytes=0;
+    emb:=q4_mem_estimate(ex_mb);
+    #assert emb.device_inf_bytes==QWEN4_MIB_BYTES && emb.device_inf_mb==1;
+    #assert emb.host_inf_bytes==QWEN4_MIB_BYTES && emb.host_inf_mb==1;
+
+    // Shape, dtype, and overflow refusals across every boundary (including exact QWEN4_MAX_MEMORY_BYTES upper bounds).
+    base:=q4_mem_default_qwen4_35b_spec(1024,false,false);
+    ok_b:=base;ok_b.trunk_gpu_bytes=1;ok_b.ctx_tokens=1;ok_b.n_seqs=1;ok_b.n_embd=1;ok_b.n_vocab=1;ok_b.prefill_chunk=1;
+    ok_b.ple_enabled=false;ok_b.ple_mmap_bytes=0;ok_b.host_overhead_bytes=0;ok_b.include_turbo_tables=false;
+    #assert q4_mem_estimate(ok_b).status==Qwen4MemCalcStatus.ok;
+
+    // Exact QWEN4_MAX_MEMORY_BYTES passes shape check (returning overflow rather than bad_shape when summed with >0!).
+    for m:0..<6 {
+        bm:=ok_b;
+        if m==0 {bm.mtp_gpu_bytes=QWEN4_MAX_MEMORY_BYTES;}
+        else if m==1 {bm.mmproj_gpu_bytes=QWEN4_MAX_MEMORY_BYTES;}
+        else if m==2 {bm.lora_gpu_bytes=QWEN4_MAX_MEMORY_BYTES;}
+        else if m==3 {bm.explicit_scratch_bytes=QWEN4_MAX_MEMORY_BYTES;}
+        else if m==4 {bm.trunk_gpu_bytes=QWEN4_MAX_MEMORY_BYTES;}
+        else {bm.host_overhead_bytes=QWEN4_MAX_MEMORY_BYTES;}
+        if m<5 {#assert q4_mem_estimate(bm).status==Qwen4MemCalcStatus.overflow;}
+        else {#assert q4_mem_estimate(bm).status==Qwen4MemCalcStatus.ok;}
+    }
+    for neg:0..<4 {
+        bn:=ok_b;
+        if neg==0 {bn.hc_lowrank=-1;}
+        else if neg==1 {bn.n_expert=-1;}
+        else if neg==2 {bn.n_expert_used=-1;}
+        else {bn.n_ff_exp=-1;}
+        #assert q4_mem_estimate(bn).status==Qwen4MemCalcStatus.bad_shape;
+    }
+
+    ok_hi:=ok_b;ok_hi.ctx_tokens=16777216;ok_hi.n_seqs=1;ok_hi.full_attn_layers=0;ok_hi.recurrent_layers=512;
+    ok_hi.mtp_verify_ring_slots=16;ok_hi.n_embd=65536;ok_hi.n_vocab=2097152;ok_hi.prefill_chunk=16384;ok_hi.explicit_scratch_bytes=1;
+    #assert q4_mem_estimate(ok_hi).status==Qwen4MemCalcStatus.ok;
+    bad_swa513:=ok_b;bad_swa513.full_attn_layers=0;bad_swa513.swa_layers=513;bad_swa513.recurrent_layers=0;
+    #assert q4_mem_estimate(bad_swa513).status==Qwen4MemCalcStatus.bad_shape;
+    ok_seq:=ok_b;ok_seq.n_seqs=1024;#assert q4_mem_estimate(ok_seq).status==Qwen4MemCalcStatus.ok;
+    ok_hk:=ok_b;ok_hk.n_head_kv=512;#assert q4_mem_estimate(ok_hk).status==Qwen4MemCalcStatus.ok;
+    ok_hk1:=ok_b;ok_hk1.n_head_kv=1;#assert q4_mem_estimate(ok_hk1).status==Qwen4MemCalcStatus.ok;
+    ok_ple:=base;ok_ple.ple_conv_kernel=1;ok_ple.ple_ngram_size=2;#assert q4_mem_estimate(ok_ple).status==Qwen4MemCalcStatus.ok;
+
+    for f:0..<37 {
+        b:=base;
+        if f==0 {b.trunk_gpu_bytes=0;}
+        else if f==1 {b.trunk_gpu_bytes=QWEN4_MAX_MEMORY_BYTES+1;}
+        else if f==2 {b.ple_mmap_bytes=-1;}
+        else if f==3 {b.ple_mmap_bytes=QWEN4_MAX_MEMORY_BYTES+1;}
+        else if f==4 {b.mtp_gpu_bytes=-1;}
+        else if f==5 {b.mtp_gpu_bytes=QWEN4_MAX_MEMORY_BYTES+1;}
+        else if f==6 {b.mmproj_gpu_bytes=-1;}
+        else if f==7 {b.mmproj_gpu_bytes=QWEN4_MAX_MEMORY_BYTES+1;}
+        else if f==8 {b.lora_gpu_bytes=-1;}
+        else if f==9 {b.lora_gpu_bytes=QWEN4_MAX_MEMORY_BYTES+1;}
+        else if f==10 {b.ctx_tokens=0;}
+        else if f==11 {b.ctx_tokens=16777217;}
+        else if f==12 {b.n_seqs=0;}
+        else if f==13 {b.n_seqs=1025;}
+        else if f==14 {b.full_attn_layers=-1;}
+        else if f==15 {b.swa_layers=-1;}
+        else if f==16 {b.recurrent_layers=-1;}
+        else if f==17 {b.full_attn_layers=0;b.swa_layers=0;b.recurrent_layers=0;}
+        else if f==18 {b.full_attn_layers=500;b.recurrent_layers=13;}
+        else if f==19 {b.sliding_window=-1;}
+        else if f==20 {b.mtp_verify_ring_slots=-1;}
+        else if f==21 {b.mtp_verify_ring_slots=17;}
+        else if f==22 {b.n_embd=0;}
+        else if f==23 {b.n_embd=65537;}
+        else if f==24 {b.n_vocab=0;}
+        else if f==25 {b.n_vocab=2097153;}
+        else if f==26 {b.prefill_chunk=0;}
+        else if f==27 {b.prefill_chunk=16385;}
+        else if f==28 {b.explicit_scratch_bytes=-1;}
+        else if f==29 {b.explicit_scratch_bytes=QWEN4_MAX_MEMORY_BYTES+1;}
+        else if f==30 {b.host_overhead_bytes=-1;}
+        else if f==31 {b.host_overhead_bytes=QWEN4_MAX_MEMORY_BYTES+1;}
+        else if f==32 {b.n_head_kv=0;}
+        else if f==33 {b.n_head_kv=513;}
+        else if f==34 {b.indexer_key_length=-1;}
+        else if f==35 {b.indexer_key_length=128;b.indexer_kpool=1;}
+        else {b.indexer_key_length=128;b.indexer_kpool=-1;}
+        #assert q4_mem_estimate(b).status==Qwen4MemCalcStatus.bad_shape;
+    }
+    for g:0..<6 {
+        b:=base;
+        if g==0 {b.ssm_conv_kernel=0;}
+        else if g==1 {b.ssm_state_size=0;}
+        else if g==2 {b.ssm_group_count=0;}
+        else if g==3 {b.ssm_dt_rank=0;}
+        else if g==4 {b.ple_conv_kernel=0;}
+        else {b.ple_ngram_size=1;}
+        #assert q4_mem_estimate(b).status==Qwen4MemCalcStatus.bad_shape;
+    }
+
+    bad_kv:=base;bad_kv.kv_dtype=9;#assert q4_mem_estimate(bad_kv).status==Qwen4MemCalcStatus.bad_dtype;
+    bad_ssm:=base;bad_ssm.ssm_dtype=9;#assert q4_mem_estimate(bad_ssm).status==Qwen4MemCalcStatus.bad_dtype;
+
+    exact_dev:=ok_b;exact_dev.full_attn_layers=0;exact_dev.recurrent_layers=1;
+    exact_dev.ssm_conv_kernel=1;exact_dev.ssm_state_size=1;exact_dev.ssm_group_count=1;exact_dev.ssm_dt_rank=1;
+    exact_dev.explicit_scratch_bytes=1;exact_dev.trunk_gpu_bytes=QWEN4_MAX_MEMORY_BYTES-5;
+    #assert q4_mem_estimate(exact_dev).status==Qwen4MemCalcStatus.ok && q4_mem_estimate(exact_dev).device_inf_bytes==QWEN4_MAX_MEMORY_BYTES;
+    ov_dev1:=exact_dev;ov_dev1.trunk_gpu_bytes=QWEN4_MAX_MEMORY_BYTES-4;
+    #assert q4_mem_estimate(ov_dev1).status==Qwen4MemCalcStatus.overflow;
+
+    ov_host:=exact_dev;ov_host.trunk_gpu_bytes=1;ov_host.ple_mmap_bytes=QWEN4_MAX_MEMORY_BYTES;ov_host.host_overhead_bytes=1;
+    #assert q4_mem_estimate(ov_host).status==Qwen4MemCalcStatus.overflow;
+    ok_host:=ov_host;ok_host.host_overhead_bytes=0;
+    #assert q4_mem_estimate(ok_host).status==Qwen4MemCalcStatus.ok && q4_mem_estimate(ok_host).host_inf_bytes==QWEN4_MAX_MEMORY_BYTES;
+}
+
+#test "memory_fits_device distinguishes fits, vram_contention_temporary, and insufficient_capacity at exact 1-MiB boundaries" {
+    f1:=q4_mem_fits_device(22263,24576,23000,737);
+    #assert f1.verdict==Qwen4MemFitVerdict.fits && q4_mem_verdict_name(f1.verdict)=="fits";
+    #assert f1.live_usable_mb==22263 && f1.max_usable_mb==23839 && f1.shortfall_mb==0;
+
+    f2:=q4_mem_fits_device(22264,24576,23000,737);
+    #assert f2.verdict==Qwen4MemFitVerdict.vram_contention_temporary && q4_mem_verdict_name(f2.verdict)=="vram_contention_temporary";
+    #assert f2.shortfall_mb==1;
+
+    f2_edge:=q4_mem_fits_device(23839,24576,18576,737);
+    #assert f2_edge.verdict==Qwen4MemFitVerdict.vram_contention_temporary && f2_edge.shortfall_mb==6000;
+
+    f3:=q4_mem_fits_device(23840,24576,24576,737);
+    #assert f3.verdict==Qwen4MemFitVerdict.insufficient_capacity && q4_mem_verdict_name(f3.verdict)=="insufficient_capacity";
+    #assert f3.shortfall_mb==1;
+
+    // 0-MiB total / 0-MiB free / 0-MiB margin are valid inputs (not bad_input!).
+    #assert q4_mem_fits_device(1,0,0,0).verdict==Qwen4MemFitVerdict.insufficient_capacity;
+    #assert q4_mem_fits_device(1,100,0,0).verdict==Qwen4MemFitVerdict.vram_contention_temporary;
+
+    fc:=q4_mem_fits_device(1,100,200,0);
+    #assert fc.verdict==Qwen4MemFitVerdict.fits && fc.live_usable_mb==100;
+    fm:=q4_mem_fits_device(1,100,100,200);
+    #assert fm.verdict==Qwen4MemFitVerdict.insufficient_capacity && fm.max_usable_mb==0 && fm.live_usable_mb==0 && fm.shortfall_mb==1;
+
+    #assert q4_mem_fits_device(0,100,100,0).verdict==Qwen4MemFitVerdict.bad_input;
+    #assert q4_mem_fits_device(1,-1,0,0).verdict==Qwen4MemFitVerdict.bad_input;
+    #assert q4_mem_fits_device(1,100,-1,0).verdict==Qwen4MemFitVerdict.bad_input;
+    #assert q4_mem_fits_device(1,100,100,-1).verdict==Qwen4MemFitVerdict.bad_input;
+    #assert q4_mem_verdict_name(Qwen4MemFitVerdict.bad_input)=="bad_input";
+}
+
+#forall "memory_fits_device partitions positive demands monotonically into fits <= contention <= insufficient" demand:1..<30, free_u:0..<25 {
+    tot:=24;
+    margin:=4;
+    r:=q4_mem_fits_device(demand,tot,free_u,margin);
+    eff_free:=ifx free_u<tot then free_u else tot;
+    live:=ifx eff_free>margin then eff_free-margin else 0;
+    cap:=tot-margin;
+    if demand<=live {
+        #assert r.verdict==Qwen4MemFitVerdict.fits && r.shortfall_mb==0;
+    } else if demand<=cap {
+        #assert r.verdict==Qwen4MemFitVerdict.vram_contention_temporary && r.shortfall_mb==demand-live;
+    } else {
+        #assert r.verdict==Qwen4MemFitVerdict.insufficient_capacity && r.shortfall_mb==demand-cap;
+    }
+}

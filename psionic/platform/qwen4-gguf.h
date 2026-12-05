@@ -428,6 +428,72 @@ int qwen4_ple_gather_f32(const Qwen4GGUF *g,
                          char *err,
                          size_t err_bytes);
 
+/* Zero-tensor streaming GGUF v3 header inspector (< 50 ms, zero mmap, zero tensor payload reads). */
+typedef struct {
+    int      ok;
+    char     path[1024];
+    int64_t  size_bytes;
+    int      gguf_version;
+    char     kind[32];            /* "chat", "vision_projector", "lora_adapter", "embedding", "reranker" */
+    char     architecture[64];
+    char     quantization[32];
+    int64_t  block_count;
+    int64_t  embedding_length;
+    int64_t  head_count;
+    int64_t  head_count_kv;
+    int64_t  key_length;
+    int64_t  value_length;
+    int64_t  sliding_window;
+    int64_t  attention_layer_count;
+    int64_t  recurrent_layer_count;
+    int64_t  ssm_state_bytes_per_seq;
+    int      ple_enabled;
+    int64_t  gpu_resident_bytes;
+    int64_t  ple_mmap_bytes;
+    int64_t  n_layer_nextn;
+    int64_t  context_length;
+    int      split_no;
+    int      split_count;
+    int      template_present;
+    char     template_sha256[65];
+    int      template_supports_tools;
+    char     template_thinking_mode[32]; /* "none", "enable_thinking", "reasoning_effort", "always" */
+    char     error[256];
+} Qwen4GgufInspect;
+
+int qwen4_gguf_inspect_file(const char *path, Qwen4GgufInspect *out);
+
+/* Low-rank LoRA adapter loader (GGUF v3 `.lora_a`/`.lora_b` & Safetensors `.lora_A.weight`/`.lora_B.weight`).
+   Validates every target projection & (in_dim, out_dim) against base_gguf and zero-pads rank r -> r_pad (multiple of 32)
+   for direct F32 execution on existing Metal/CUDA matvec & MMA kernels without mutating base weights. */
+typedef struct {
+    char     target_name[128];    /* Canonical GGUF weight name, e.g. "output.weight" or "blk.3.attn_q.weight" */
+    int      in_dim;              /* cols */
+    int      out_dim;             /* rows */
+    int      rank;                /* raw rank r >= 1 */
+    int      rank_pad;            /* ((r + 31) / 32) * 32 */
+    float   *a_pad;               /* [rank_pad * in_dim] F32 row-major */
+    float   *b_pad;               /* [out_dim * rank_pad] F32 row-major, pre-scaled by user_scale * (alpha / r) */
+} Qwen4LoraPair;
+
+typedef struct {
+    char           path[1024];
+    float          alpha;
+    float          user_scale;
+    Qwen4LoraPair *pairs;
+    int            n_pairs;
+    int            max_rank_pad;
+    uint64_t       total_gpu_bytes;
+} Qwen4LoraAdapter;
+
+int  qwen4_lora_load_file(const char *path,
+                          float user_scale,
+                          const Qwen4GGUF *base_gguf,
+                          Qwen4LoraAdapter *out,
+                          char *err,
+                          size_t err_bytes);
+void qwen4_lora_free(Qwen4LoraAdapter *a);
+
 #ifdef __cplusplus
 }
 #endif

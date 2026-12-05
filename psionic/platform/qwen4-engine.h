@@ -57,22 +57,53 @@ typedef struct {
     int     mmproj_loaded;
 } Qwen4EngineBudget;
 
+#define QWEN4_HW_MAX_DEVICES 16
+
 typedef struct {
-    int     ok;
-    char    backend[32];          /* "psionic-metal", "psionic-cuda", or "none" */
-    char    device_name[128];
-    int     unified_memory;
-    int64_t system_ram_mb;
-    int64_t working_set_mb;
-    int     apple_family;
-    int64_t gpu_vram_total_mb;
-    int64_t gpu_vram_free_mb;
+    int     index;
+    char    vendor[16];           /* "apple", "nvidia", "amd", "intel", "unknown" */
+    char    name[128];
+    char    pci_device_id[16];    /* e.g. "0x0000" or "0x2684" */
+    char    memory_type[16];      /* "unified" or "discrete" */
+    int64_t vram_total_mb;
+    int64_t vram_free_mb;
+    int64_t vram_used_by_others_mb;
+    int     contention_warning;
     int     sm_major;
     int     sm_minor;
-    int     has_nvrtc;
-    int     has_ptx;
-    int     recommended_ctx;
-    char    error[256];
+    int     apple_family;
+    int     integrated_igpu;
+    char    interconnect[16];     /* "uma", "nvlink", "pcie_p2p", "pcie", "none" */
+    int     interconnect_rank;
+    int     supported_by_engine;
+    char    diagnostic_code[48];
+} Qwen4HwDevice;
+
+typedef struct {
+    int           ok;
+    char          backend[32];          /* "psionic-metal", "psionic-cuda", or "none" */
+    char          device_name[128];
+    int           unified_memory;
+    int64_t       system_ram_mb;
+    int64_t       working_set_mb;
+    int           apple_family;
+    int64_t       gpu_vram_total_mb;
+    int64_t       gpu_vram_free_mb;
+    int           sm_major;
+    int           sm_minor;
+    int           has_nvrtc;
+    int           has_ptx;
+    int           recommended_ctx;
+    char          error[256];
+
+    /* Schema v2 multi-GPU topology, contention, & driver readiness */
+    int           schema_version;       /* 2 */
+    char          platform[16];         /* "macos", "linux", "wsl2", "windows" */
+    char          arch[16];             /* "arm64", "x86_64" */
+    char          driver_version[64];
+    int           cuda_driver_floor_ok;
+    int           n_devices;
+    Qwen4HwDevice devices[QWEN4_HW_MAX_DEVICES];
 } Qwen4HwProbe;
 
 typedef struct {
@@ -144,6 +175,14 @@ int  qwen4_step_mtp(Qwen4Session *s,
 
 const float *qwen4_logits(const Qwen4Session *s);
 int32_t      qwen4_sample(const Qwen4Session *s, const Qwen4SampleParams *p, uint64_t *rng_state);
+
+/* Runtime inference-only low-rank LoRA overlay (attaches/detaches without reloading base GGUF). */
+int         qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *lora_id,
+                                    float scale, char *err, size_t err_bytes);
+void        qwen4_session_unload_lora(Qwen4Session *s);
+const char *qwen4_session_active_lora_id(const Qwen4Session *s);
+const char *qwen4_session_active_lora_path(const Qwen4Session *s);
+float       qwen4_session_active_lora_scale(const Qwen4Session *s);
 
 /* Additive backend diagnostics, quantization unit verification, and multimodal vision accessors. */
 int                       qwen4_test_quant_kernels(const char *kernel_path, char *err, size_t err_bytes);
@@ -422,9 +461,6 @@ static inline int qwen4_ws_drafter_propose(const Qwen4WorkspaceDrafter *d,
     return k;
 }
 
-/* Optional backend hooks for raw prefix state serialization & workspace-drafter attachment.
-   Guarded via weak linkage on POSIX and inline fallbacks on Windows so unmodified backends
-   (qwen4-metal.c / qwen4-cuda.c) compile cleanly without missing-symbol errors. */
 /* Optional backend hooks for raw prefix state serialization & workspace-drafter attachment.
    Backends may provide strong definitions; qwen4-serve provides weak default fallbacks so
    unmodified qwen4-metal.c / qwen4-cuda.c link cleanly across macOS, Linux, and Windows. */

@@ -495,6 +495,16 @@ struct Qwen4Session {
     float            *sample_probs;
     int32_t          *sample_idx;
 
+    /* Optional runtime low-rank LoRA overlay (inference-only, zero base weight mutation) */
+    PmBuffer          lora_w_buf;
+    PmBuffer          lora_r_buf;
+    void             *lora_binds;
+    int               n_lora_binds;
+    int               lora_in_dispatch;
+    char              active_lora_id[128];
+    char              active_lora_path[1024];
+    float             active_lora_scale;
+
     /* Hybrid prefix snapshots */
     Q4PrefixSnap      snaps[QWEN4_MAX_SNAPS];
     uint64_t          snap_clock;
@@ -605,9 +615,39 @@ const char *qwen4_backend_name(const Qwen4Session *s) {
     return "psionic-metal";
 }
 
+static const char *q4_metal_diag_str(coax_t_Qwen4HwDiag d) {
+    switch (d) {
+        case COAX_Qwen4HwDiag_driver_too_old:                    return "driver_too_old";
+        case COAX_Qwen4HwDiag_wsl_windows_driver_required:       return "wsl_windows_driver_required";
+        case COAX_Qwen4HwDiag_unsupported_gpu_vendor_amd_apu:    return "unsupported_gpu_vendor_amd_apu";
+        case COAX_Qwen4HwDiag_unsupported_gpu_vendor_amd_discrete: return "unsupported_gpu_vendor_amd_discrete";
+        case COAX_Qwen4HwDiag_unsupported_gpu_vendor_intel_arc:  return "unsupported_gpu_vendor_intel_arc";
+        case COAX_Qwen4HwDiag_sm_unsupported:                    return "sm_unsupported";
+        case COAX_Qwen4HwDiag_missing_kernels:                   return "missing_kernels";
+        default:                                                 return "none";
+    }
+}
+
 int qwen4_probe_hw(Qwen4HwProbe *out) {
     if (!out) return -1;
     memset(out, 0, sizeof(*out));
+    out->schema_version = 2;
+    snprintf(out->platform, sizeof(out->platform), "macos");
+#if defined(__aarch64__) || defined(__arm64__)
+    snprintf(out->arch, sizeof(out->arch), "arm64");
+#elif defined(__x86_64__)
+    snprintf(out->arch, sizeof(out->arch), "x86_64");
+#else
+    snprintf(out->arch, sizeof(out->arch), "unknown");
+#endif
+    char osv[64] = {0};
+    size_t osv_len = sizeof(osv) - 1u;
+    if (sysctlbyname("kern.osproductversion", osv, &osv_len, NULL, 0) == 0 && osv[0]) {
+        snprintf(out->driver_version, sizeof(out->driver_version), "macOS %s (Metal)", osv);
+    } else {
+        snprintf(out->driver_version, sizeof(out->driver_version), "Metal");
+    }
+    out->cuda_driver_floor_ok = 1;
     snprintf(out->backend, sizeof(out->backend), "psionic-metal");
 
     PmDeviceInfo info;
@@ -620,20 +660,57 @@ int qwen4_probe_hw(Qwen4HwProbe *out) {
     }
     (void)pm_memory(&info);
     uint64_t ram_b = query_host_ram_bytes();
-    out->ok = 1;
     snprintf(out->device_name, sizeof(out->device_name), "%s", info.name);
     out->unified_memory = info.unified_memory;
     out->system_ram_mb = (int64_t)(ram_b / (1024ULL * 1024ULL));
     out->working_set_mb = (int64_t)(info.working_set_bytes / (1024ULL * 1024ULL));
     out->apple_family = info.apple_family;
-    out->gpu_vram_total_mb = out->working_set_mb > 0 ? out->working_set_mb : out->system_ram_mb;
+    int64_t raw_tot_mb = out->working_set_mb > 0 ? out->working_set_mb : out->system_ram_mb;
     int64_t alloc_mb = (int64_t)(info.allocated_bytes / (1024ULL * 1024ULL));
-    out->gpu_vram_free_mb = out->gpu_vram_total_mb > alloc_mb ? (out->gpu_vram_total_mb - alloc_mb) : 0;
-    if (out->system_ram_mb >= 96 * 1024) out->recommended_ctx = 262144;
-    else if (out->system_ram_mb >= 60 * 1024) out->recommended_ctx = 65536;
-    else if (out->system_ram_mb >= 36 * 1024) out->recommended_ctx = 32768;
-    else out->recommended_ctx = 8192;
-    return 0;
+    int64_t raw_free_mb = raw_tot_mb > alloc_mb ? (raw_tot_mb - alloc_mb) : 0;
+
+    coax_t_Qwen4HwRawDevice raw_dev;
+    memset(&raw_dev, 0, sizeof(raw_dev));
+    raw_dev.vendor = 1; /* QWEN4_HW_VENDOR_APPLE */
+    raw_dev.raw_vram_total_mb = raw_tot_mb;
+    raw_dev.raw_vram_free_mb = raw_free_mb;
+    raw_dev.working_set_mb = out->working_set_mb;
+    raw_dev.apple_family = info.apple_family;
+    raw_dev.unified_hint = (info.unified_memory != 0);
+    raw_dev.interconnect = 4; /* QWEN4_HW_LINK_UMA */
+
+    coax_rv_t_Qwen4HwRawDevice rview = { &raw_dev, 1 };
+    coax_t_Qwen4HwTopologyEval topo = q4_hw_evaluate_topology(rview, out->system_ram_mb, 0, 0, 1, 0);
+
+    out->ok = topo.ok ? 1 : 0;
+    out->cuda_driver_floor_ok = topo.cuda_driver_floor_ok ? 1 : 0;
+    out->gpu_vram_total_mb = raw_tot_mb;
+    out->gpu_vram_free_mb = raw_free_mb;
+    out->recommended_ctx = (int)topo.recommended_ctx;
+
+    if (topo.device_count >= 1) {
+        const coax_t_Qwen4HwDeviceEval *ev = &topo.devices.e[0];
+        Qwen4HwDevice *dv = &out->devices[0];
+        out->n_devices = 1;
+        dv->index = 0;
+        snprintf(dv->vendor, sizeof(dv->vendor), "apple");
+        snprintf(dv->name, sizeof(dv->name), "%s", info.name);
+        snprintf(dv->pci_device_id, sizeof(dv->pci_device_id), "0x0000");
+        snprintf(dv->memory_type, sizeof(dv->memory_type), "%s", ev->memory_type == 1 ? "unified" : "discrete");
+        dv->vram_total_mb = ev->vram_total_mb;
+        dv->vram_free_mb = ev->vram_free_mb;
+        dv->vram_used_by_others_mb = ev->vram_used_by_others_mb;
+        dv->contention_warning = ev->contention_warning ? 1 : 0;
+        dv->sm_major = (int)ev->sm_major;
+        dv->sm_minor = (int)ev->sm_minor;
+        dv->apple_family = (int)ev->apple_family;
+        dv->integrated_igpu = ev->integrated_igpu ? 1 : 0;
+        snprintf(dv->interconnect, sizeof(dv->interconnect), "uma");
+        dv->interconnect_rank = (int)ev->interconnect_rank;
+        dv->supported_by_engine = ev->supported_by_engine ? 1 : 0;
+        snprintf(dv->diagnostic_code, sizeof(dv->diagnostic_code), "%s", q4_metal_diag_str(ev->diagnostic));
+    }
+    return out->ok ? 0 : -1;
 }
 
 int64_t qwen4_allocated_bytes(const Qwen4Session *s) {
@@ -1090,10 +1167,16 @@ static int fill_f32_vec(Qwen4Session *s, const Qwen4Tensor *t, size_t *cursor, Q
 
 /* ---- Linear Projection Dispatcher (Matvec nb=1..8 vs BF16 / Simdgroup MMA n_tok>=9) ---- */
 
-static PmStatus encode_linear(Qwen4Session *s, PmBatch b, const Q4GpuWeight *w,
-                              PmBuffer x_buf, int64_t x_off,
-                              PmBuffer y_buf, int64_t y_off,
-                              int n_tok, int add) {
+typedef struct {
+    const Q4GpuWeight *target;
+    Q4GpuWeight        w_a; /* [r_pad, cols] F32 */
+    Q4GpuWeight        w_b; /* [rows, r_pad] F32 pre-scaled */
+} Q4MetalLoraBind;
+
+static PmStatus encode_linear_raw(Qwen4Session *s, PmBatch b, const Q4GpuWeight *w,
+                                  PmBuffer x_buf, int64_t x_off,
+                                  PmBuffer y_buf, int64_t y_off,
+                                  int n_tok, int add) {
     if (!w->present || n_tok <= 0) return PM_ARGUMENT;
     const int rows = w->rows;
     const int cols = w->cols;
@@ -1235,6 +1318,31 @@ static PmStatus encode_linear(Qwen4Session *s, PmBatch b, const Q4GpuWeight *w,
     }
 }
 
+static PmStatus encode_linear(Qwen4Session *s, PmBatch b, const Q4GpuWeight *w,
+                              PmBuffer x_buf, int64_t x_off,
+                              PmBuffer y_buf, int64_t y_off,
+                              int n_tok, int add) {
+    PmStatus st = encode_linear_raw(s, b, w, x_buf, x_off, y_buf, y_off, n_tok, add);
+    if (st != PM_OK || s->n_lora_binds <= 0 || s->lora_in_dispatch || !s->lora_r_buf) return st;
+
+    const Q4MetalLoraBind *binds = (const Q4MetalLoraBind *)s->lora_binds;
+    for (int i = 0; i < s->n_lora_binds; i++) {
+        if (binds[i].target == w) {
+            s->lora_in_dispatch = 1;
+            pm_barrier(b);
+            st = encode_linear_raw(s, b, &binds[i].w_a, x_buf, x_off, s->lora_r_buf, 0, n_tok, 0);
+            if (st == PM_OK) {
+                pm_barrier(b);
+                st = encode_linear_raw(s, b, &binds[i].w_b, s->lora_r_buf, 0, y_buf, y_off, n_tok, 1);
+                if (st == PM_OK) pm_barrier(b);
+            }
+            s->lora_in_dispatch = 0;
+            break;
+        }
+    }
+    return st;
+}
+
 static PmStatus encode_hc_mix(Qwen4Session *s, PmBatch b, int n_tok,
                               PmBuffer res_hc_buf, int64_t res_hc_off,
                               const Q4F32Vec *w_norm,
@@ -1281,7 +1389,7 @@ static PmStatus encode_hc_mix(Qwen4Session *s, PmBatch b, int n_tok,
     }
     pm_barrier(b);
 
-    if (n_tok <= 5 && lowrank == 256 && hc == 4 && w_up && w_up->present) {
+    if (s->n_lora_binds == 0 && n_tok <= 5 && lowrank == 256 && hc == 4 && w_up && w_up->present) {
         if (w_up->type == QWEN4_INTERNAL_Q8S) {
             PmArg a_up_q8[12] = {
                 arg_i(n_tok), arg_i(dim), arg_i(in_stride), arg_i(has_inject), arg_i(split_inj),
@@ -1638,10 +1746,10 @@ static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     const int sh_tot = n_tok * n_ff_sh;
     PmStatus st;
 
-    int use_merged_rt = (n_tok <= 8 && L->ffn_gate_inp_merged.present);
+    int use_merged_rt = (s->n_lora_binds == 0 && n_tok <= 8 && L->ffn_gate_inp_merged.present);
     const Q4GpuWeight *w_rt = use_merged_rt ? &L->ffn_gate_inp_merged
                             : (L->ffn_gate_inp_bf16.present ? &L->ffn_gate_inp_bf16 : &L->ffn_gate_inp);
-    int fuse_shexp_gu = (n_tok <= 5 && (dim & 255) == 0 &&
+    int fuse_shexp_gu = (s->n_lora_binds == 0 && n_tok <= 5 && (dim & 255) == 0 &&
                          L->ffn_gate_shexp.type == QWEN4_GGML_Q4_K && L->ffn_up_shexp.type == QWEN4_GGML_Q4_K &&
                          (L->ffn_gate_shexp.byte_off & 3) == 0 && (L->ffn_up_shexp.byte_off & 3) == 0);
 
@@ -2067,7 +2175,7 @@ static int run_mtp_chunk(Qwen4Session *s, const int32_t *tokens, const Qwen4Mrop
     const int dim = (int)hp->n_embd;
     const int hc = (int)hp->hc_count;
     const int hc_dim = dim * hc;
-    const int dv = (use_dvocab_head && s->mtp_dvocab_ready && s->w_mtp_dvocab.present) ? 1 : 0;
+    const int dv = (use_dvocab_head && s->mtp_dvocab_ready && s->w_mtp_dvocab.present && s->n_lora_binds == 0) ? 1 : 0;
 
     uint32_t *t_dst = (uint32_t *)pm_contents(s->toks_buf);
     uint32_t *m_dst = (uint32_t *)pm_contents(s->mrope_buf);
@@ -3056,6 +3164,7 @@ static void free_snap(Q4PrefixSnap *sn) {
 
 void qwen4_session_close(Qwen4Session *s) {
     if (!s) return;
+    qwen4_session_unload_lora(s);
     for (int i = 0; i < QWEN4_MAX_SNAPS; i++) free_snap(&s->snaps[i]);
     free(s->live_tokens);
     free(s->ple_prev_scr);
@@ -4127,4 +4236,179 @@ int qwen4_debug_qsa_last_q(const Qwen4Session *s, int qsa_slot, float *out_q_raw
     if (!s || qsa_slot < 0 || qsa_slot >= s->n_qsa_trunk || !out_q_raw512) return -1;
     memcpy(out_q_raw512, s->qsa[qsa_slot].last_q_raw, 512u * sizeof(float));
     return 0;
+}
+
+/* ---- Runtime Inference-Only LoRA Overlay ---- */
+
+static const Q4GpuWeight *resolve_metal_lora_target(const Qwen4Session *s, const char *name) {
+    if (strcmp(name, "output.weight") == 0) return &s->w_output;
+    if (strcmp(name, "output_hc_down.weight") == 0) return &s->w_output_hc_down;
+    if (strcmp(name, "output_hc_up.weight") == 0) return &s->w_output_hc_up;
+
+    if (strncmp(name, "blk.", 4) != 0) return NULL;
+    char *ep = NULL;
+    long il = strtol(name + 4, &ep, 10);
+    if (!ep || *ep != '.' || il < 0 || il >= s->gguf.hp.n_layer_all) return NULL;
+    const char *rest = ep + 1;
+    const Q4LayerGpu *L = &s->layers[il];
+
+    if      (strcmp(rest, "hc_attn_up.weight") == 0)          return &L->hc_attn_up;
+    else if (strcmp(rest, "hc_attn_down_inject.weight") == 0) return &L->hc_attn_down_inject;
+    else if (strcmp(rest, "hc_attn_down.weight") == 0)        return &L->hc_attn_down;
+    else if (strcmp(rest, "hc_attn_inject.weight") == 0)      return &L->hc_attn_inject;
+    else if (strcmp(rest, "hc_ffn_up.weight") == 0)           return &L->hc_ffn_up;
+    else if (strcmp(rest, "hc_ffn_down_inject.weight") == 0)  return &L->hc_ffn_down_inject;
+    else if (strcmp(rest, "hc_ffn_down.weight") == 0)         return &L->hc_ffn_down;
+    else if (strcmp(rest, "hc_ffn_inject.weight") == 0)       return &L->hc_ffn_inject;
+    else if (strcmp(rest, "attn_qkv_gate.weight") == 0)       return &L->attn_qkv_gate;
+    else if (strcmp(rest, "attn_qkv.weight") == 0)            return &L->attn_qkv;
+    else if (strcmp(rest, "attn_gate.weight") == 0)           return &L->attn_gate;
+    else if (strcmp(rest, "ssm_beta_alpha.weight") == 0)      return &L->ssm_beta_alpha;
+    else if (strcmp(rest, "ssm_beta.weight") == 0)            return &L->ssm_beta;
+    else if (strcmp(rest, "ssm_alpha.weight") == 0)           return &L->ssm_alpha;
+    else if (strcmp(rest, "ssm_out.weight") == 0)             return &L->ssm_out;
+    else if (strcmp(rest, "attn_q.weight") == 0)              return &L->attn_q;
+    else if (strcmp(rest, "attn_k.weight") == 0)              return &L->attn_k;
+    else if (strcmp(rest, "attn_v.weight") == 0)              return &L->attn_v;
+    else if (strcmp(rest, "attn_output.weight") == 0)         return &L->attn_output;
+    else if (strcmp(rest, "indexer.q_proj.weight") == 0)      return &L->indexer_q_proj;
+    else if (strcmp(rest, "indexer.k_proj.weight") == 0)      return &L->indexer_k_proj;
+    else if (strcmp(rest, "ple_key.weight") == 0)             return &L->ple_key;
+    else if (strcmp(rest, "ple_value.weight") == 0)           return &L->ple_value;
+    else if (strcmp(rest, "ffn_gate_inp.weight") == 0)        return L->ffn_gate_inp_bf16.present ? &L->ffn_gate_inp_bf16 : &L->ffn_gate_inp;
+    else if (strcmp(rest, "ffn_gate_shexp.weight") == 0)      return &L->ffn_gate_shexp;
+    else if (strcmp(rest, "ffn_up_shexp.weight") == 0)        return &L->ffn_up_shexp;
+    else if (strcmp(rest, "ffn_down_shexp.weight") == 0)      return &L->ffn_down_shexp;
+    else if (strcmp(rest, "nextn.eh_proj.weight") == 0)       return &L->nextn_eh_proj;
+    else if (strcmp(rest, "nextn.hc_head_down.weight") == 0)  return &L->nextn_hc_head_down;
+    else if (strcmp(rest, "nextn.hc_head_up.weight") == 0)    return &L->nextn_hc_head_up;
+    return NULL;
+}
+
+void qwen4_session_unload_lora(Qwen4Session *s) {
+    if (!s) return;
+    int had_lora = (s->n_lora_binds > 0 || s->lora_w_buf != NULL || s->lora_r_buf != NULL);
+    s->n_lora_binds = 0;
+    s->lora_in_dispatch = 0;
+    free(s->lora_binds);
+    s->lora_binds = NULL;
+    if (s->lora_w_buf) { pm_free(s->lora_w_buf); s->lora_w_buf = NULL; }
+    if (s->lora_r_buf) { pm_free(s->lora_r_buf); s->lora_r_buf = NULL; }
+    s->active_lora_id[0] = '\0';
+    s->active_lora_path[0] = '\0';
+    s->active_lora_scale = 0.0f;
+    if (had_lora) {
+        for (int i = 0; i < QWEN4_MAX_SNAPS; i++) free_snap(&s->snaps[i]);
+        qwen4_session_reset(s);
+    }
+}
+
+int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *lora_id,
+                            float scale, char *err, size_t err_bytes) {
+    if (err && err_bytes > 0) err[0] = '\0';
+    if (!s || !lora_path || !lora_path[0]) {
+        if (err && err_bytes > 0) snprintf(err, err_bytes, "missing session or LoRA path");
+        return -1;
+    }
+
+    Qwen4LoraAdapter ad;
+    if (qwen4_lora_load_file(lora_path, scale, &s->gguf, &ad, err, err_bytes) != 0) {
+        return -1;
+    }
+
+    Q4MetalLoraBind *binds = (Q4MetalLoraBind *)calloc((size_t)ad.n_pairs, sizeof(Q4MetalLoraBind));
+    if (!binds) {
+        qwen4_lora_free(&ad);
+        if (err && err_bytes > 0) snprintf(err, err_bytes, "out of memory allocating LoRA bindings");
+        return -1;
+    }
+
+    size_t total_w_bytes = 0;
+    for (int i = 0; i < ad.n_pairs; i++) {
+        const Q4GpuWeight *tgt = resolve_metal_lora_target(s, ad.pairs[i].target_name);
+        if (!tgt || !tgt->present || tgt->cols != ad.pairs[i].in_dim || tgt->rows != ad.pairs[i].out_dim) {
+            free(binds);
+            qwen4_lora_free(&ad);
+            if (err && err_bytes > 0) {
+                snprintf(err, err_bytes, "LoRA target '%s' could not bind to active Metal weight",
+                         ad.pairs[i].target_name);
+            }
+            return -1;
+        }
+        binds[i].target = tgt;
+        size_t ab = ((size_t)ad.pairs[i].rank_pad * (size_t)ad.pairs[i].in_dim * sizeof(float) + 255u) & ~(size_t)255u;
+        size_t bb = ((size_t)ad.pairs[i].out_dim * (size_t)ad.pairs[i].rank_pad * sizeof(float) + 255u) & ~(size_t)255u;
+        total_w_bytes += ab + bb;
+    }
+
+    size_t r_scr_bytes = (size_t)(QWEN4_PREFILL_CHUNK * 4) * (size_t)ad.max_rank_pad * sizeof(float);
+    PmBuffer w_buf = NULL, r_buf = NULL;
+    if (pm_alloc(total_w_bytes, &w_buf) != PM_OK || pm_alloc(r_scr_bytes, &r_buf) != PM_OK) {
+        if (w_buf) pm_free(w_buf);
+        if (r_buf) pm_free(r_buf);
+        free(binds);
+        qwen4_lora_free(&ad);
+        if (err && err_bytes > 0) snprintf(err, err_bytes, "Metal buffer allocation failed for LoRA adapter");
+        return -1;
+    }
+
+    uint8_t *base = (uint8_t *)pm_contents(w_buf);
+    size_t cur = 0;
+    for (int i = 0; i < ad.n_pairs; i++) {
+        const Qwen4LoraPair *p = &ad.pairs[i];
+        size_t a_raw = (size_t)p->rank_pad * (size_t)p->in_dim * sizeof(float);
+        size_t b_raw = (size_t)p->out_dim * (size_t)p->rank_pad * sizeof(float);
+        size_t a_al = (a_raw + 255u) & ~(size_t)255u;
+        size_t b_al = (b_raw + 255u) & ~(size_t)255u;
+
+        memcpy(base + cur, p->a_pad, a_raw);
+        binds[i].w_a.buf = w_buf;
+        binds[i].w_a.byte_off = (int64_t)cur;
+        binds[i].w_a.nbytes = (int64_t)a_raw;
+        binds[i].w_a.type = QWEN4_GGML_F32;
+        binds[i].w_a.rows = p->rank_pad;
+        binds[i].w_a.cols = p->in_dim;
+        binds[i].w_a.present = 1;
+        cur += a_al;
+
+        memcpy(base + cur, p->b_pad, b_raw);
+        binds[i].w_b.buf = w_buf;
+        binds[i].w_b.byte_off = (int64_t)cur;
+        binds[i].w_b.nbytes = (int64_t)b_raw;
+        binds[i].w_b.type = QWEN4_GGML_F32;
+        binds[i].w_b.rows = p->out_dim;
+        binds[i].w_b.cols = p->rank_pad;
+        binds[i].w_b.present = 1;
+        cur += b_al;
+    }
+
+    qwen4_session_unload_lora(s);
+    s->lora_w_buf = w_buf;
+    s->lora_r_buf = r_buf;
+    s->lora_binds = binds;
+    s->n_lora_binds = ad.n_pairs;
+    s->active_lora_scale = scale;
+    snprintf(s->active_lora_path, sizeof(s->active_lora_path), "%s", lora_path);
+    if (lora_id && lora_id[0]) {
+        snprintf(s->active_lora_id, sizeof(s->active_lora_id), "%s", lora_id);
+    } else {
+        const char *sl = strrchr(lora_path, '/');
+        snprintf(s->active_lora_id, sizeof(s->active_lora_id), "%s", sl ? (sl + 1) : lora_path);
+    }
+    for (int i = 0; i < QWEN4_MAX_SNAPS; i++) free_snap(&s->snaps[i]);
+    qwen4_session_reset(s);
+    qwen4_lora_free(&ad);
+    return 0;
+}
+
+const char *qwen4_session_active_lora_id(const Qwen4Session *s) {
+    return (s && s->n_lora_binds > 0 && s->active_lora_id[0]) ? s->active_lora_id : NULL;
+}
+
+const char *qwen4_session_active_lora_path(const Qwen4Session *s) {
+    return (s && s->n_lora_binds > 0 && s->active_lora_path[0]) ? s->active_lora_path : NULL;
+}
+
+float qwen4_session_active_lora_scale(const Qwen4Session *s) {
+    return (s && s->n_lora_binds > 0) ? s->active_lora_scale : 0.0f;
 }

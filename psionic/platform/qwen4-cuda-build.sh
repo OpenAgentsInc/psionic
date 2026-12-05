@@ -215,11 +215,15 @@ cat > "$bundle_src" <<EOF
 #load "$repo/psionic/lib/qwen4/qsa.coax";
 #load "$repo/psionic/lib/qwen4/mtp.coax";
 #load "$repo/psionic/lib/qwen4/vision.coax";
+#load "$repo/psionic/lib/qwen4/hw-policy.coax";
+#load "$repo/psionic/lib/qwen4/memory-budget.coax";
+#load "$repo/psionic/lib/qwen4/qualify.coax";
+#load "$repo/psionic/lib/gguf-inspect.coax";
 EOF
 
 "$coax" c "$bundle_src" "${coax_pkg[@]}" --release --library --header "$out/obj/qwen4-coax-bundle.h" > "$out/obj/qwen4-coax-bundle.c"
 
-cflags=(-std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -I"$here" -I"$out/obj")
+cflags=(-std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -DQWEN4_HAS_COAX_BUNDLE=1 -I"$here" -I"$out/obj")
 if [ "$target" = windows ]; then
   cc="${CC:-x86_64-w64-mingw32-gcc}"
   exe=.exe

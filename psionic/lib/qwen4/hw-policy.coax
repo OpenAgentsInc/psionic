@@ -1,0 +1,642 @@
+// Authority hardware topology, unified-memory NVIDIA capacity binding, phantom
+// NPU & secondary integrated GPU filtering, live VRAM contention & display
+// margin calculation, and NVIDIA driver / SM readiness diagnostics for Qwen4
+// (`psionic-qwen4-serve --probe-hw` v2).
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/qwen4/hw-policy.coax --library
+//   ./coax/bin/coax mutate psionic/lib/qwen4/hw-policy.coax --changed origin/main
+#load "types.coax";
+#authority;
+
+QWEN4_HW_SCHEMA_VERSION :: 2;
+QWEN4_HW_MAX_DEVICES :: 16;
+
+QWEN4_HW_VENDOR_UNKNOWN :: 0;
+QWEN4_HW_VENDOR_APPLE   :: 1;
+QWEN4_HW_VENDOR_NVIDIA  :: 2;
+QWEN4_HW_VENDOR_AMD     :: 3;
+QWEN4_HW_VENDOR_INTEL   :: 4;
+QWEN4_HW_VENDOR_NPU     :: 5;
+
+QWEN4_HW_MEM_DISCRETE :: 0;
+QWEN4_HW_MEM_UNIFIED  :: 1;
+
+QWEN4_HW_LINK_NONE     :: 0;
+QWEN4_HW_LINK_PCIE     :: 1;
+QWEN4_HW_LINK_PCIE_P2P :: 2;
+QWEN4_HW_LINK_NVLINK   :: 3;
+QWEN4_HW_LINK_UMA      :: 4;
+
+Qwen4HwDiag :: enum u8 {
+    none;
+    driver_too_old;
+    wsl_windows_driver_required;
+    unsupported_gpu_vendor_amd_apu;
+    unsupported_gpu_vendor_amd_discrete;
+    unsupported_gpu_vendor_intel_arc;
+    sm_unsupported;
+    missing_kernels;
+}
+
+Qwen4HwRawDevice :: struct {
+    vendor:int;
+    raw_vram_total_mb:int;        // <= 0 when dedicated framebuffer VRAM is N/A or 0 (e.g. GB10, Tegra, NPU)
+    raw_vram_free_mb:int;         // <= 0 when N/A or exhausted
+    gtt_mb:int;                   // Linux amdgpu GTT aperture MiB (>= 32768 on standalone Strix Halo gfx1151)
+    working_set_mb:int;           // Apple Metal recommendedMaxWorkingSetSize MiB (0 when unavailable)
+    sm_major:int;
+    sm_minor:int;
+    apple_family:int;
+    amdgpu_metrics_format:int;    // amdgpu gpu_metrics header format_revision (2 or 3 => APU/integrated)
+    integrated_igpu:bool;         // PCIe / CUDA CU_DEVICE_ATTRIBUTE_INTEGRATED or platform iGPU flag
+    unified_hint:bool;            // Platform unified-memory flag (Apple Silicon, arm64 SoC)
+    interconnect:int;             // QWEN4_HW_LINK_*
+}
+
+Qwen4HwDeviceEval :: struct {
+    included:bool;
+    vendor:int;
+    memory_type:int;              // QWEN4_HW_MEM_DISCRETE or QWEN4_HW_MEM_UNIFIED
+    vram_total_mb:int;
+    vram_free_mb:int;
+    vram_used_by_others_mb:int;
+    display_margin_mb:int;
+    usable_vram_mb:int;
+    contention_warning:bool;
+    sm_major:int;
+    sm_minor:int;
+    apple_family:int;
+    integrated_igpu:bool;
+    interconnect:int;
+    interconnect_rank:int;
+    supported_by_engine:bool;
+    selected_for_inference:bool;
+    diagnostic:Qwen4HwDiag;
+}
+
+Qwen4HwTopologyEval :: struct {
+    ok:bool;
+    cuda_driver_floor_ok:bool;
+    device_count:int;
+    primary_index:int;            // Index in devices[0..<device_count], or -1 if none selected
+    recommended_ctx:int;
+    devices:[16]Qwen4HwDeviceEval;
+}
+
+q4_hw_interconnect_rank :: (link_kind:int)->int #export_c #effects(all) {
+    if link_kind<QWEN4_HW_LINK_NONE || link_kind>QWEN4_HW_LINK_UMA {return 0;} // mutant: equivalent (when link_kind == 0 both branches return 0)
+    return link_kind;
+}
+
+q4_hw_is_igpu :: (amdgpu_metrics_format:int,integrated_flag:bool)->bool #export_c #effects(all) {
+    return integrated_flag || amdgpu_metrics_format==2 || amdgpu_metrics_format==3;
+}
+
+q4_hw_nvidia_driver_floor :: (sm_major:int,sm_minor:int)->int #export_c #effects(all) {
+    if sm_minor<0 || sm_minor>9 {return 0;}
+    sm:=sm_major*10+sm_minor;
+    if sm<75 {return 0;}
+    if sm_major>=12 {return 570;}
+    return 535;
+}
+
+q4_hw_display_margin_mb :: (memory_type:int,vram_total_mb:int)->int #export_c #effects(all) {
+    if memory_type==QWEN4_HW_MEM_UNIFIED || vram_total_mb<=0 {return 0;}
+    pct:=(vram_total_mb*3)/100;
+    return ifx pct>256 then pct else 256; // mutant: equivalent (when pct == 256 both branches return 256)
+}
+
+q4_hw_contention_warning :: (memory_type:int,vram_total_mb:int,vram_free_mb:int)->bool #export_c #effects(all) {
+    if memory_type!=QWEN4_HW_MEM_DISCRETE {return false;}
+    free_clamped:=ifx vram_free_mb<0 then 0 else vram_free_mb; // mutant: equivalent (when vram_free_mb == 0 both branches yield 0)
+    used:=ifx vram_total_mb>free_clamped then vram_total_mb-free_clamped else 0; // mutant: equivalent (when vram_total_mb == free_clamped difference is 0; else branch 0 vs 1 stays <= 4096)
+    tenth:=vram_total_mb/10;
+    thresh:=ifx tenth>4096 then tenth else 4096; // mutant: equivalent (when tenth == 4096 both branches yield 4096)
+    return used>thresh;
+}
+
+q4_hw_bind_unified_capacity_mb :: (system_ram_mb:int,working_set_mb:int)->int #export_c #effects(all) {
+    if working_set_mb>0 {return working_set_mb;}
+    if system_ram_mb<=0 {return 0;} // mutant: equivalent (for system_ram_mb in 0..1, (system_ram_mb * 75) / 100 == 0)
+    return (system_ram_mb*75)/100;
+}
+
+q4_hw_recommended_ctx :: (memory_type:int,system_ram_mb:int,usable_mb:int)->int #export_c #effects(all) {
+    if memory_type==QWEN4_HW_MEM_UNIFIED {
+        cap:=ifx system_ram_mb>usable_mb then system_ram_mb else usable_mb; // mutant: equivalent (when system_ram_mb == usable_mb both branches yield the same cap)
+        if cap>=98304 {return 262144;}
+        if cap>=61440 {return 65536;}
+        if cap>=36864 {return 32768;}
+        return 8192;
+    }
+    if usable_mb>=70000 {return 262144;}
+    if usable_mb>=40000 {return 131072;}
+    if usable_mb>=28000 {return 65536;}
+    if usable_mb>=14000 {return 32768;}
+    return 8192;
+}
+
+q4_hw_diag_name :: (d:Qwen4HwDiag)->string #effects(all) {
+    if d==Qwen4HwDiag.none {return "none";}
+    if d==Qwen4HwDiag.driver_too_old {return "driver_too_old";}
+    if d==Qwen4HwDiag.wsl_windows_driver_required {return "wsl_windows_driver_required";}
+    if d==Qwen4HwDiag.unsupported_gpu_vendor_amd_apu {return "unsupported_gpu_vendor_amd_apu";}
+    if d==Qwen4HwDiag.unsupported_gpu_vendor_amd_discrete {return "unsupported_gpu_vendor_amd_discrete";}
+    if d==Qwen4HwDiag.unsupported_gpu_vendor_intel_arc {return "unsupported_gpu_vendor_intel_arc";}
+    if d==Qwen4HwDiag.sm_unsupported {return "sm_unsupported";}
+    return "missing_kernels";
+}
+
+q4_hw_clamp_nonneg :: (v:int)->int #effects(all) {
+    return ifx v<0 then 0 else v; // mutant: equivalent (when v == 0 both branches return 0)
+}
+
+q4_hw_sub_floor0 :: (a:int,b:int)->int #effects(all) {
+    return ifx a>b then a-b else 0; // mutant: equivalent (when a == b, a - b == 0)
+}
+
+q4_hw_evaluate_topology :: (
+    raw:[] const Qwen4HwRawDevice,
+    system_ram_mb:int,
+    driver_major:int,
+    is_wsl:bool,
+    has_ptx:bool,
+    has_nvrtc:bool
+)->Qwen4HwTopologyEval #export_c #effects(all) {
+    n_in:=raw.count;
+    if n_in<1 || n_in>QWEN4_HW_MAX_DEVICES || system_ram_mb<0 {
+        return Qwen4HwTopologyEval.{cuda_driver_floor_ok=false,primary_index=-1};
+    }
+
+    has_discrete:=false;
+    for i:0..<n_in {
+        d:=raw[i];
+        igpu:=q4_hw_is_igpu(d.amdgpu_metrics_format,d.integrated_igpu);
+        is_apu_gtt:=d.vendor==QWEN4_HW_VENDOR_AMD && d.gtt_mb>=32768;
+        if d.vendor!=QWEN4_HW_VENDOR_APPLE && d.vendor!=QWEN4_HW_VENDOR_NPU &&
+           !d.unified_hint && !igpu && !is_apu_gtt && d.raw_vram_total_mb>0 {
+            has_discrete=true;
+        }
+    }
+
+    res:=Qwen4HwTopologyEval.{cuda_driver_floor_ok=true,primary_index=-1};
+
+    for i:0..<n_in {
+        d:=raw[i];
+        igpu:=q4_hw_is_igpu(d.amdgpu_metrics_format,d.integrated_igpu);
+
+        if d.vendor==QWEN4_HW_VENDOR_NPU || (has_discrete && d.raw_vram_total_mb<=0) {
+            continue;
+        }
+
+        mem_type:=QWEN4_HW_MEM_DISCRETE;
+        tot_mb:=q4_hw_clamp_nonneg(d.raw_vram_total_mb);
+        free_mb:=q4_hw_clamp_nonneg(d.raw_vram_free_mb);
+
+        if d.vendor==QWEN4_HW_VENDOR_APPLE {
+            mem_type=QWEN4_HW_MEM_UNIFIED;
+            tot_mb=q4_hw_bind_unified_capacity_mb(system_ram_mb,d.working_set_mb);
+            used_apple:=ifx d.raw_vram_free_mb>=0 then q4_hw_sub_floor0(d.raw_vram_total_mb,d.raw_vram_free_mb) else 0;
+            free_mb=q4_hw_sub_floor0(tot_mb,used_apple);
+        } else if d.vendor==QWEN4_HW_VENDOR_NVIDIA && !has_discrete && (d.raw_vram_total_mb<=0 || d.unified_hint) {
+            mem_type=QWEN4_HW_MEM_UNIFIED;
+            tot_mb=q4_hw_bind_unified_capacity_mb(system_ram_mb,d.working_set_mb);
+            used_nv:=ifx d.raw_vram_total_mb>0 && d.raw_vram_free_mb>=0 then q4_hw_sub_floor0(d.raw_vram_total_mb,d.raw_vram_free_mb) else 0; // mutant: equivalent (when raw_vram_total_mb == 0 and raw_vram_free_mb >= 0, q4_hw_sub_floor0(0, free) == 0)
+            free_mb=q4_hw_sub_floor0(tot_mb,used_nv);
+        } else if d.vendor==QWEN4_HW_VENDOR_AMD && !has_discrete && (igpu || d.gtt_mb>=32768 || d.unified_hint) {
+            mem_type=QWEN4_HW_MEM_UNIFIED;
+            tot_mb=ifx d.gtt_mb>=32768 then d.gtt_mb else q4_hw_bind_unified_capacity_mb(system_ram_mb,d.working_set_mb);
+            free_mb=ifx d.raw_vram_free_mb>0 && d.raw_vram_free_mb<tot_mb then d.raw_vram_free_mb else tot_mb; // mutant: equivalent (when raw_vram_free_mb == tot_mb both branches yield tot_mb)
+        }
+
+        if free_mb>tot_mb {free_mb=tot_mb;} // mutant: equivalent (when free_mb == tot_mb assigning tot_mb is a no-op)
+        used_mb:=tot_mb-free_mb;
+
+        margin_mb:=q4_hw_display_margin_mb(mem_type,tot_mb);
+        usable_mb:=q4_hw_sub_floor0(free_mb,margin_mb);
+        cont:=q4_hw_contention_warning(mem_type,tot_mb,free_mb);
+        link_rank:=q4_hw_interconnect_rank(d.interconnect);
+
+        diag:=Qwen4HwDiag.none;
+        supported:=false;
+
+        if d.vendor==QWEN4_HW_VENDOR_APPLE {
+            if d.apple_family>=7 && tot_mb>0 {
+                supported=true;
+            } else {
+                diag=Qwen4HwDiag.sm_unsupported;
+            }
+        } else if d.vendor==QWEN4_HW_VENDOR_NVIDIA {
+            drv_floor:=q4_hw_nvidia_driver_floor(d.sm_major,d.sm_minor);
+            if drv_floor==0 {
+                diag=Qwen4HwDiag.sm_unsupported;
+            } else if driver_major<drv_floor {
+                res.cuda_driver_floor_ok=false;
+                diag=ifx is_wsl then Qwen4HwDiag.wsl_windows_driver_required else Qwen4HwDiag.driver_too_old;
+            } else if !has_ptx && !has_nvrtc {
+                diag=Qwen4HwDiag.missing_kernels;
+            } else if tot_mb>=10000 {
+                supported=true;
+            } else {
+                diag=Qwen4HwDiag.sm_unsupported;
+            }
+        } else if d.vendor==QWEN4_HW_VENDOR_AMD {
+            if igpu || mem_type==QWEN4_HW_MEM_UNIFIED {
+                diag=Qwen4HwDiag.unsupported_gpu_vendor_amd_apu;
+            } else {
+                diag=Qwen4HwDiag.unsupported_gpu_vendor_amd_discrete;
+            }
+        } else if d.vendor==QWEN4_HW_VENDOR_INTEL {
+            diag=Qwen4HwDiag.unsupported_gpu_vendor_intel_arc;
+        } else {
+            diag=Qwen4HwDiag.sm_unsupported;
+        }
+
+        selectable:=supported && !(igpu && has_discrete);
+
+        out_idx:=res.device_count;
+        res.devices[out_idx]=Qwen4HwDeviceEval.{
+            included=true,
+            vendor=d.vendor,
+            memory_type=mem_type,
+            vram_total_mb=tot_mb,
+            vram_free_mb=free_mb,
+            vram_used_by_others_mb=used_mb,
+            display_margin_mb=margin_mb,
+            usable_vram_mb=usable_mb,
+            contention_warning=cont,
+            sm_major=d.sm_major,
+            sm_minor=d.sm_minor,
+            apple_family=d.apple_family,
+            integrated_igpu=igpu,
+            interconnect=link_rank,
+            interconnect_rank=link_rank,
+            supported_by_engine=supported,
+            selected_for_inference=selectable,
+            diagnostic=diag
+        };
+        res.device_count=out_idx+1;
+
+        if selectable {
+            if res.primary_index<0 {
+                res.primary_index=out_idx;
+            } else {
+                prev:=res.devices[res.primary_index];
+                if usable_mb>prev.usable_vram_mb || (usable_mb==prev.usable_vram_mb && link_rank>prev.interconnect_rank) {
+                    res.primary_index=out_idx;
+                }
+            }
+        }
+    }
+
+    if res.primary_index>=0 {
+        res.ok=true;
+        prim:=res.devices[res.primary_index];
+        res.recommended_ctx=q4_hw_recommended_ctx(prim.memory_type,system_ram_mb,prim.usable_vram_mb);
+    }
+    return res;
+}
+
+#test "unified-memory NVIDIA (GB10/GB200/Tegra) binds 75% host RAM or working_set_mb instead of failing with 0 MB VRAM" {
+    gb10:=[1]Qwen4HwRawDevice.[Qwen4HwRawDevice.{
+        vendor=QWEN4_HW_VENDOR_NVIDIA,
+        raw_vram_total_mb=0,
+        raw_vram_free_mb=-1,
+        sm_major=12,
+        sm_minor=0,
+        interconnect=QWEN4_HW_LINK_UMA
+    }];
+    ev:=q4_hw_evaluate_topology(gb10[..],131072,570,false,true,false);
+    #assert ev.ok && ev.cuda_driver_floor_ok && ev.device_count==1 && ev.primary_index==0;
+    #assert ev.devices[0].included && ev.devices[0].memory_type==QWEN4_HW_MEM_UNIFIED;
+    #assert ev.devices[0].vram_total_mb==98304 && ev.devices[0].vram_free_mb==98304 && ev.devices[0].usable_vram_mb==98304;
+    #assert ev.devices[0].display_margin_mb==0 && !ev.devices[0].contention_warning;
+    #assert ev.devices[0].supported_by_engine && ev.devices[0].selected_for_inference;
+    #assert ev.devices[0].diagnostic==Qwen4HwDiag.none && q4_hw_diag_name(ev.devices[0].diagnostic)=="none";
+    #assert ev.recommended_ctx==262144;
+
+    // Negative raw_vram_total_mb (< 0) and explicit working_set_mb > 0 also bind unified capacity cleanly.
+    gb200:=gb10;
+    gb200[0].raw_vram_total_mb=-1;
+    gb200[0].working_set_mb=110000;
+    gb200[0].sm_major=10;
+    gb200[0].sm_minor=0;
+    ev2:=q4_hw_evaluate_topology(gb200[..],131072,535,false,false,true);
+    #assert ev2.ok && ev2.devices[0].memory_type==QWEN4_HW_MEM_UNIFIED && ev2.devices[0].vram_total_mb==110000;
+
+    // Unified hint with non-zero reported total and used memory preserves live usage delta (including free == 0).
+    gb_used:=gb10;
+    gb_used[0].unified_hint=true;
+    gb_used[0].raw_vram_total_mb=98304;
+    gb_used[0].raw_vram_free_mb=90000;
+    ev3:=q4_hw_evaluate_topology(gb_used[..],131072,575,false,true,true);
+    #assert ev3.ok && ev3.devices[0].vram_used_by_others_mb==8304 && ev3.devices[0].vram_free_mb==90000;
+
+    gb_zero_free:=gb_used;
+    gb_zero_free[0].raw_vram_total_mb=1000;
+    gb_zero_free[0].raw_vram_free_mb=0;
+    ev4:=q4_hw_evaluate_topology(gb_zero_free[..],131072,575,false,true,true);
+    #assert ev4.devices[0].vram_used_by_others_mb==1000 && ev4.devices[0].vram_free_mb==97304;
+
+    gb_neg_free:=gb_used;
+    gb_neg_free[0].raw_vram_total_mb=1000;
+    gb_neg_free[0].raw_vram_free_mb=-1;
+    ev5:=q4_hw_evaluate_topology(gb_neg_free[..],131072,575,false,true,true);
+    #assert ev5.devices[0].vram_used_by_others_mb==0 && ev5.devices[0].vram_free_mb==98304;
+
+    // Small 1 MiB NVIDIA GPU (both discrete and integrated_igpu without unified_hint) is NOT bound as unified.
+    tiny_disc:=[1]Qwen4HwRawDevice.[Qwen4HwRawDevice.{
+        vendor=QWEN4_HW_VENDOR_NVIDIA,raw_vram_total_mb=1,raw_vram_free_mb=1,sm_major=8,sm_minor=9
+    }];
+    ev_td:=q4_hw_evaluate_topology(tiny_disc[..],131072,570,false,true,true);
+    #assert !ev_td.ok && ev_td.devices[0].memory_type==QWEN4_HW_MEM_DISCRETE && ev_td.devices[0].vram_total_mb==1;
+    tiny_igpu:=tiny_disc;tiny_igpu[0].integrated_igpu=true;
+    #assert q4_hw_evaluate_topology(tiny_igpu[..],131072,570,false,true,true).devices[0].vram_total_mb==1;
+
+    // Boundary checks on q4_hw_bind_unified_capacity_mb, q4_hw_clamp_nonneg, q4_hw_sub_floor0.
+    #assert q4_hw_bind_unified_capacity_mb(0,0)==0;
+    #assert q4_hw_bind_unified_capacity_mb(-100,0)==0;
+    #assert q4_hw_bind_unified_capacity_mb(2,0)==1;
+    #assert q4_hw_bind_unified_capacity_mb(100,0)==75;
+    #assert q4_hw_bind_unified_capacity_mb(100,80)==80;
+    #assert q4_hw_bind_unified_capacity_mb(100,1)==1;
+    #assert q4_hw_clamp_nonneg(-5)==0 && q4_hw_clamp_nonneg(0)==0 && q4_hw_clamp_nonneg(1)==1;
+    #assert q4_hw_sub_floor0(5,8)==0 && q4_hw_sub_floor0(5,5)==0 && q4_hw_sub_floor0(6,5)==1;
+}
+
+#test "phantom NPU & N/A rows alongside discrete GPU are filtered, secondary iGPU is excluded from selection, and standalone Strix Halo APU is retained" {
+    // Discrete GPU at index 0 + N/A row at index 1 verifies index-0 discrete scan!
+    d0_first:=[2]Qwen4HwRawDevice.[
+        Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_NVIDIA,raw_vram_total_mb=1,raw_vram_free_mb=1,sm_major=8,sm_minor=9},
+        Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_NVIDIA,raw_vram_total_mb=0,raw_vram_free_mb=0,sm_major=8,sm_minor=9}
+    ];
+    #assert q4_hw_evaluate_topology(d0_first[..],65536,570,false,true,true).device_count==1;
+
+    // 1. Windows-on-Arm NPU (vram <= 0) + secondary AMD Radeon iGPU (gpu_metrics v2) + discrete RTX 4090 (24576 MB).
+    mix:=[4]Qwen4HwRawDevice.[
+        Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_NVIDIA,raw_vram_total_mb=0,raw_vram_free_mb=0},
+        Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_NPU,raw_vram_total_mb=4096,raw_vram_free_mb=4096},
+        Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_AMD,raw_vram_total_mb=512,raw_vram_free_mb=400,amdgpu_metrics_format=2,interconnect=QWEN4_HW_LINK_PCIE},
+        Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_NVIDIA,raw_vram_total_mb=24576,raw_vram_free_mb=23000,sm_major=8,sm_minor=9,interconnect=QWEN4_HW_LINK_PCIE}
+    ];
+    ev:=q4_hw_evaluate_topology(mix[..],65536,560,false,true,true);
+    #assert ev.ok && ev.device_count==2 && ev.primary_index==1;
+    #assert ev.devices[0].vendor==QWEN4_HW_VENDOR_AMD && ev.devices[0].integrated_igpu && ev.devices[0].memory_type==QWEN4_HW_MEM_DISCRETE;
+    #assert !ev.devices[0].supported_by_engine && !ev.devices[0].selected_for_inference;
+    #assert ev.devices[0].diagnostic==Qwen4HwDiag.unsupported_gpu_vendor_amd_apu;
+    #assert q4_hw_diag_name(ev.devices[0].diagnostic)=="unsupported_gpu_vendor_amd_apu";
+    #assert ev.devices[1].vendor==QWEN4_HW_VENDOR_NVIDIA && !ev.devices[1].integrated_igpu;
+    #assert ev.devices[1].display_margin_mb==737 && ev.devices[1].usable_vram_mb==22263;
+    #assert ev.devices[1].supported_by_engine && ev.devices[1].selected_for_inference;
+    #assert ev.devices[1].diagnostic==Qwen4HwDiag.none;
+
+    // Discrete 1 MiB companion next to discrete RTX 4090 is retained (not filtered as N/A vram <= 0).
+    mix_1mb:=[2]Qwen4HwRawDevice.[
+        Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_AMD,raw_vram_total_mb=1,raw_vram_free_mb=1},
+        Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_NVIDIA,raw_vram_total_mb=24576,raw_vram_free_mb=23000,sm_major=8,sm_minor=9}
+    ];
+    #assert q4_hw_evaluate_topology(mix_1mb[..],65536,560,false,true,true).device_count==2;
+
+    // Vendor 6 (unknown > NPU=5) with vram > 0 is not discarded as NPU.
+    v6:=[1]Qwen4HwRawDevice.[Qwen4HwRawDevice.{vendor=6,raw_vram_total_mb=16384,raw_vram_free_mb=16384}];
+    ev_v6:=q4_hw_evaluate_topology(v6[..],65536,0,false,false,false);
+    #assert ev_v6.device_count==1 && ev_v6.devices[0].diagnostic==Qwen4HwDiag.sm_unsupported;
+
+    // NPU alongside GB10 (vram <= 0) must NOT set has_discrete = true!
+    npu_gb10:=[2]Qwen4HwRawDevice.[
+        Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_NPU,raw_vram_total_mb=8192,raw_vram_free_mb=8192},
+        Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_NVIDIA,raw_vram_total_mb=0,raw_vram_free_mb=0,sm_major=12,sm_minor=0}
+    ];
+    ev_ng:=q4_hw_evaluate_topology(npu_gb10[..],131072,570,false,true,false);
+    #assert ev_ng.ok && ev_ng.device_count==1 && ev_ng.devices[0].memory_type==QWEN4_HW_MEM_UNIFIED;
+
+    // Apple device + GB10 in synthetic pair: Apple does NOT set has_discrete = true!
+    apple_gb10:=[2]Qwen4HwRawDevice.[
+        Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_APPLE,raw_vram_total_mb=32768,raw_vram_free_mb=32768,working_set_mb=32768,apple_family=9},
+        Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_NVIDIA,raw_vram_total_mb=0,raw_vram_free_mb=0,sm_major=12,sm_minor=0}
+    ];
+    #assert q4_hw_evaluate_topology(apple_gb10[..],65536,570,false,true,false).device_count==2;
+
+    // Non-AMD GPU with gtt_mb >= 32768 is still discrete (is_apu_gtt requires vendor == AMD).
+    nv_gtt:=[2]Qwen4HwRawDevice.[
+        Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_NVIDIA,raw_vram_total_mb=24576,raw_vram_free_mb=24000,gtt_mb=65536,sm_major=8,sm_minor=9},
+        Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_NVIDIA,raw_vram_total_mb=0,raw_vram_free_mb=0}
+    ];
+    #assert q4_hw_evaluate_topology(nv_gtt[..],65536,570,false,true,false).device_count==1;
+
+    // Integrated NVIDIA iGPU alongside discrete NVIDIA GPU is excluded from default selection.
+    nv_igpu:=[2]Qwen4HwRawDevice.[
+        Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_NVIDIA,raw_vram_total_mb=16384,raw_vram_free_mb=16000,sm_major=8,sm_minor=7,integrated_igpu=true,interconnect=QWEN4_HW_LINK_PCIE},
+        Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_NVIDIA,raw_vram_total_mb=16384,raw_vram_free_mb=15000,sm_major=8,sm_minor=9,integrated_igpu=false,interconnect=QWEN4_HW_LINK_PCIE}
+    ];
+    ev_nv:=q4_hw_evaluate_topology(nv_igpu[..],65536,560,false,true,false);
+    #assert ev_nv.ok && ev_nv.device_count==2 && ev_nv.primary_index==1;
+    #assert ev_nv.devices[0].supported_by_engine && !ev_nv.devices[0].selected_for_inference && ev_nv.devices[0].integrated_igpu;
+    #assert ev_nv.devices[1].supported_by_engine && ev_nv.devices[1].selected_for_inference;
+
+    // 2. Standalone Ryzen AI Max+ 395 Strix Halo (gfx1151, gpu_metrics v3, gtt_mb == 32768) is kept as unified!
+    strix:=[1]Qwen4HwRawDevice.[Qwen4HwRawDevice.{
+        vendor=QWEN4_HW_VENDOR_AMD,
+        raw_vram_total_mb=512,
+        raw_vram_free_mb=0,
+        gtt_mb=32768,
+        amdgpu_metrics_format=3,
+        interconnect=QWEN4_HW_LINK_UMA
+    }];
+    ev_s:=q4_hw_evaluate_topology(strix[..],131072,0,false,false,false);
+    #assert !ev_s.ok && ev_s.device_count==1 && ev_s.primary_index==-1;
+    #assert ev_s.devices[0].memory_type==QWEN4_HW_MEM_UNIFIED && ev_s.devices[0].vram_total_mb==32768 && ev_s.devices[0].vram_free_mb==32768;
+    #assert ev_s.devices[0].integrated_igpu && ev_s.devices[0].diagnostic==Qwen4HwDiag.unsupported_gpu_vendor_amd_apu;
+
+    // Standalone APU with positive raw_vram_free_mb == 1 preserves free_mb == 1.
+    strix_f1:=strix;strix_f1[0].raw_vram_free_mb=1;
+    #assert q4_hw_evaluate_topology(strix_f1[..],131072,0,false,false,false).devices[0].vram_free_mb==1;
+
+    // Boundary gtt_mb == 32767 without igpu flag is discrete AMD GPU; gtt_mb == 32768 is unified APU.
+    amd_b:=strix;
+    amd_b[0].amdgpu_metrics_format=1;
+    amd_b[0].gtt_mb=32767;
+    amd_b[0].raw_vram_total_mb=16384;
+    amd_b[0].raw_vram_free_mb=16000;
+    ev_ad:=q4_hw_evaluate_topology(amd_b[..],65536,0,false,false,false);
+    #assert ev_ad.devices[0].memory_type==QWEN4_HW_MEM_DISCRETE && !ev_ad.devices[0].integrated_igpu;
+    #assert ev_ad.devices[0].diagnostic==Qwen4HwDiag.unsupported_gpu_vendor_amd_discrete;
+    #assert q4_hw_diag_name(ev_ad.devices[0].diagnostic)=="unsupported_gpu_vendor_amd_discrete";
+
+    amd_b[0].gtt_mb=32768;
+    ev_au:=q4_hw_evaluate_topology(amd_b[..],65536,0,false,false,false);
+    #assert ev_au.devices[0].memory_type==QWEN4_HW_MEM_UNIFIED && ev_au.devices[0].vram_total_mb==32768;
+    #assert ev_au.devices[0].diagnostic==Qwen4HwDiag.unsupported_gpu_vendor_amd_apu;
+
+    // Standalone igpu with gtt_mb < 32768 falls back to 75% system RAM.
+    amd_ig:=strix;amd_ig[0].gtt_mb=16384;
+    ev_ig:=q4_hw_evaluate_topology(amd_ig[..],32768,0,false,false,false);
+    #assert ev_ig.devices[0].vram_total_mb==24576;
+
+    // Intel Arc discrete GPU diagnostic (must NOT be misclassified by AMD unified check even if unified_hint=true).
+    arc:=[1]Qwen4HwRawDevice.[Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_INTEL,raw_vram_total_mb=16384,raw_vram_free_mb=16000,unified_hint=true,interconnect=QWEN4_HW_LINK_PCIE}];
+    ev_i:=q4_hw_evaluate_topology(arc[..],65536,0,false,false,false);
+    #assert !ev_i.ok && ev_i.device_count==1 && ev_i.devices[0].memory_type==QWEN4_HW_MEM_DISCRETE;
+    #assert ev_i.devices[0].diagnostic==Qwen4HwDiag.unsupported_gpu_vendor_intel_arc;
+    #assert q4_hw_diag_name(ev_i.devices[0].diagnostic)=="unsupported_gpu_vendor_intel_arc";
+
+    lone_npu:=[1]Qwen4HwRawDevice.[Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_NPU,raw_vram_total_mb=0}];
+    #assert q4_hw_evaluate_topology(lone_npu[..],32768,0,false,false,false).device_count==0;
+
+    #assert !q4_hw_is_igpu(1,false) && q4_hw_is_igpu(2,false) && q4_hw_is_igpu(3,false) && !q4_hw_is_igpu(4,false) && q4_hw_is_igpu(0,true);
+}
+
+#test "live contention threshold max(4096, total/10) and discrete display margin max(256, 3% total) hit every 1-MiB boundary" {
+    #assert !q4_hw_contention_warning(QWEN4_HW_MEM_DISCRETE,24576,24576-4096);
+    #assert q4_hw_contention_warning(QWEN4_HW_MEM_DISCRETE,24576,24576-4097);
+    #assert q4_hw_contention_warning(QWEN4_HW_MEM_DISCRETE,4097,0);
+    #assert !q4_hw_contention_warning(QWEN4_HW_MEM_DISCRETE,4097,1);
+    #assert q4_hw_contention_warning(QWEN4_HW_MEM_DISCRETE,4097,-1);
+
+    #assert !q4_hw_contention_warning(QWEN4_HW_MEM_DISCRETE,81920,81920-8192);
+    #assert q4_hw_contention_warning(QWEN4_HW_MEM_DISCRETE,81920,81920-8193);
+    #assert !q4_hw_contention_warning(QWEN4_HW_MEM_DISCRETE,40970,40970-4097);
+    #assert q4_hw_contention_warning(QWEN4_HW_MEM_DISCRETE,40970,40970-4098);
+
+    #assert !q4_hw_contention_warning(QWEN4_HW_MEM_UNIFIED,65536,1000);
+    #assert !q4_hw_contention_warning(QWEN4_HW_MEM_DISCRETE,0,0);
+    #assert !q4_hw_contention_warning(QWEN4_HW_MEM_DISCRETE,-1,0);
+    #assert q4_hw_contention_warning(QWEN4_HW_MEM_DISCRETE,8192,-5);
+    #assert !q4_hw_contention_warning(QWEN4_HW_MEM_DISCRETE,4096,-5);
+    #assert !q4_hw_contention_warning(QWEN4_HW_MEM_DISCRETE,8192,9000);
+
+    #assert q4_hw_display_margin_mb(QWEN4_HW_MEM_UNIFIED,65536)==0;
+    #assert q4_hw_display_margin_mb(QWEN4_HW_MEM_DISCRETE,0)==0;
+    #assert q4_hw_display_margin_mb(QWEN4_HW_MEM_DISCRETE,-1)==0;
+    #assert q4_hw_display_margin_mb(QWEN4_HW_MEM_DISCRETE,1)==256;
+    #assert q4_hw_display_margin_mb(QWEN4_HW_MEM_DISCRETE,8533)==256;
+    #assert q4_hw_display_margin_mb(QWEN4_HW_MEM_DISCRETE,8567)==257;
+    #assert q4_hw_display_margin_mb(QWEN4_HW_MEM_DISCRETE,24576)==737;
+}
+
+#test "NVIDIA driver floor (570 Blackwell sm>=12, 535 CUDA 12 sm_75..sm_100), WSL diagnostic, Apple Silicon, and multi-GPU ranking" {
+    #assert q4_hw_nvidia_driver_floor(-1,5)==0 && q4_hw_nvidia_driver_floor(8,-1)==0 && q4_hw_nvidia_driver_floor(8,10)==0;
+    #assert q4_hw_nvidia_driver_floor(8,0)==535 && q4_hw_nvidia_driver_floor(8,9)==535 && q4_hw_nvidia_driver_floor(0,0)==0;
+    #assert q4_hw_nvidia_driver_floor(7,4)==0 && q4_hw_nvidia_driver_floor(7,5)==535;
+    #assert q4_hw_nvidia_driver_floor(10,0)==535 && q4_hw_nvidia_driver_floor(11,9)==535;
+    #assert q4_hw_nvidia_driver_floor(12,0)==570 && q4_hw_nvidia_driver_floor(12,1)==570;
+
+    rtx5090:=[1]Qwen4HwRawDevice.[Qwen4HwRawDevice.{
+        vendor=QWEN4_HW_VENDOR_NVIDIA,raw_vram_total_mb=32768,raw_vram_free_mb=31000,sm_major=12,sm_minor=0,interconnect=QWEN4_HW_LINK_PCIE
+    }];
+    e_old:=q4_hw_evaluate_topology(rtx5090[..],65536,569,false,true,false);
+    #assert !e_old.ok && !e_old.cuda_driver_floor_ok && e_old.devices[0].diagnostic==Qwen4HwDiag.driver_too_old;
+    #assert q4_hw_diag_name(e_old.devices[0].diagnostic)=="driver_too_old";
+
+    e_wsl:=q4_hw_evaluate_topology(rtx5090[..],65536,569,true,true,false);
+    #assert !e_wsl.ok && !e_wsl.cuda_driver_floor_ok && e_wsl.devices[0].diagnostic==Qwen4HwDiag.wsl_windows_driver_required;
+    #assert q4_hw_diag_name(e_wsl.devices[0].diagnostic)=="wsl_windows_driver_required";
+
+    e_ok:=q4_hw_evaluate_topology(rtx5090[..],65536,570,true,true,false);
+    #assert e_ok.ok && e_ok.cuda_driver_floor_ok && e_ok.devices[0].diagnostic==Qwen4HwDiag.none && e_ok.recommended_ctx==65536;
+
+    rtx4080:=[1]Qwen4HwRawDevice.[Qwen4HwRawDevice.{
+        vendor=QWEN4_HW_VENDOR_NVIDIA,raw_vram_total_mb=16384,raw_vram_free_mb=15500,sm_major=8,sm_minor=9,interconnect=QWEN4_HW_LINK_PCIE
+    }];
+    #assert !q4_hw_evaluate_topology(rtx4080[..],32768,534,false,true,false).cuda_driver_floor_ok;
+    #assert q4_hw_evaluate_topology(rtx4080[..],32768,535,false,true,false).ok;
+    e_nk:=q4_hw_evaluate_topology(rtx4080[..],32768,535,false,false,false);
+    #assert !e_nk.ok && e_nk.cuda_driver_floor_ok && e_nk.devices[0].diagnostic==Qwen4HwDiag.missing_kernels;
+    #assert q4_hw_diag_name(e_nk.devices[0].diagnostic)=="missing_kernels";
+
+    small_nv:=rtx4080;small_nv[0].raw_vram_total_mb=9999;small_nv[0].raw_vram_free_mb=9999;
+    e_sn:=q4_hw_evaluate_topology(small_nv[..],32768,535,false,true,false);
+    #assert !e_sn.ok && e_sn.devices[0].diagnostic==Qwen4HwDiag.sm_unsupported;
+    small_nv[0].raw_vram_total_mb=10000;small_nv[0].raw_vram_free_mb=10000;
+    #assert q4_hw_evaluate_topology(small_nv[..],32768,535,false,true,false).ok;
+
+    pas:=rtx4080;pas[0].sm_major=6;pas[0].sm_minor=1;
+    e_pas:=q4_hw_evaluate_topology(pas[..],32768,570,false,true,true);
+    #assert !e_pas.ok && e_pas.devices[0].diagnostic==Qwen4HwDiag.sm_unsupported && q4_hw_diag_name(e_pas.devices[0].diagnostic)=="sm_unsupported";
+
+    // Apple Silicon M1..M5 (apple_family >= 7 vs 6, working_set_mb == 1 vs 0, free == 0 vs -1).
+    mac:=[1]Qwen4HwRawDevice.[Qwen4HwRawDevice.{
+        vendor=QWEN4_HW_VENDOR_APPLE,raw_vram_total_mb=49152,raw_vram_free_mb=48000,working_set_mb=49152,apple_family=9,interconnect=QWEN4_HW_LINK_UMA
+    }];
+    em:=q4_hw_evaluate_topology(mac[..],65536,0,false,false,false);
+    #assert em.ok && em.devices[0].vram_total_mb==49152 && em.devices[0].vram_used_by_others_mb==1152 && em.recommended_ctx==65536;
+    mac_f0:=mac;mac_f0[0].raw_vram_free_mb=0;
+    #assert q4_hw_evaluate_topology(mac_f0[..],65536,0,false,false,false).devices[0].vram_free_mb==0;
+    mac_fn:=mac;mac_fn[0].raw_vram_free_mb=-1;
+    #assert q4_hw_evaluate_topology(mac_fn[..],65536,0,false,false,false).devices[0].vram_free_mb==49152;
+    mac_old:=mac;mac_old[0].apple_family=6;
+    em_old:=q4_hw_evaluate_topology(mac_old[..],65536,0,false,false,false);
+    #assert !em_old.ok && em_old.devices[0].diagnostic==Qwen4HwDiag.sm_unsupported;
+    mac_zero:=mac;mac_zero[0].working_set_mb=0;
+    em_z:=q4_hw_evaluate_topology(mac_zero[..],0,0,false,false,false);
+    #assert !em_z.ok && em_z.devices[0].diagnostic==Qwen4HwDiag.sm_unsupported;
+    mac_1mb:=mac;mac_1mb[0].working_set_mb=1;mac_1mb[0].raw_vram_total_mb=1;mac_1mb[0].raw_vram_free_mb=1;
+    #assert q4_hw_evaluate_topology(mac_1mb[..],0,0,false,false,false).ok;
+    mac_m1:=mac;mac_m1[0].apple_family=7;
+    #assert q4_hw_evaluate_topology(mac_m1[..],36864,0,false,false,false).recommended_ctx==32768;
+
+    // Multi-GPU selection: usable_mb==0 link_rank==0 still beats initial (-1, -1); strictly larger usable wins; tie on usable picks higher link_rank without overwriting when lower!
+    zero_usable:=[1]Qwen4HwRawDevice.[Qwen4HwRawDevice.{
+        vendor=QWEN4_HW_VENDOR_NVIDIA,raw_vram_total_mb=10000,raw_vram_free_mb=100,sm_major=8,sm_minor=9,interconnect=QWEN4_HW_LINK_NONE
+    }];
+    ez:=q4_hw_evaluate_topology(zero_usable[..],32768,570,false,true,true);
+    #assert ez.ok && ez.primary_index==0 && ez.devices[0].usable_vram_mb==0;
+
+    tri:=[3]Qwen4HwRawDevice.[
+        Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_NVIDIA,raw_vram_total_mb=24576,raw_vram_free_mb=20000,sm_major=9,sm_minor=0,interconnect=QWEN4_HW_LINK_NVLINK},
+        Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_NVIDIA,raw_vram_total_mb=81920,raw_vram_free_mb=80000,sm_major=9,sm_minor=0,interconnect=QWEN4_HW_LINK_NVLINK},
+        Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_NVIDIA,raw_vram_total_mb=81920,raw_vram_free_mb=80000,sm_major=9,sm_minor=0,interconnect=QWEN4_HW_LINK_PCIE}
+    ];
+    et:=q4_hw_evaluate_topology(tri[..],262144,570,false,true,true);
+    #assert et.ok && et.primary_index==1 && et.recommended_ctx==262144;
+
+    tri_rev:=[3]Qwen4HwRawDevice.[tri[0],tri[2],tri[1]];
+    etr:=q4_hw_evaluate_topology(tri_rev[..],262144,570,false,true,true);
+    #assert etr.ok && etr.primary_index==2;
+
+    tri_smaller_high_link:=[2]Qwen4HwRawDevice.[tri[2],tri[0]];
+    #assert q4_hw_evaluate_topology(tri_smaller_high_link[..],262144,570,false,true,true).primary_index==0;
+    twin:=[2]Qwen4HwRawDevice.[tri[1],tri[1]];
+    #assert q4_hw_evaluate_topology(twin[..],262144,570,false,true,true).primary_index==0;
+
+    #assert q4_hw_interconnect_rank(-1)==0 && q4_hw_interconnect_rank(0)==0 && q4_hw_interconnect_rank(1)==1 && q4_hw_interconnect_rank(4)==4 && q4_hw_interconnect_rank(5)==0;
+    unk:=[1]Qwen4HwRawDevice.[Qwen4HwRawDevice.{vendor=QWEN4_HW_VENDOR_UNKNOWN,raw_vram_total_mb=16384,raw_vram_free_mb=20000,interconnect=99}];
+    eu:=q4_hw_evaluate_topology(unk[..],32768,0,false,false,false);
+    #assert !eu.ok && eu.devices[0].vram_free_mb==16384 && eu.devices[0].interconnect==QWEN4_HW_LINK_NONE && eu.devices[0].interconnect_rank==0 && eu.devices[0].diagnostic==Qwen4HwDiag.sm_unsupported;
+
+    empty:[1]Qwen4HwRawDevice;
+    bad_em:=q4_hw_evaluate_topology(empty[0..<0],32768,570,false,true,true);
+    #assert !bad_em.ok && !bad_em.cuda_driver_floor_ok && bad_em.primary_index==-1;
+    bad_ram:=q4_hw_evaluate_topology(mac[..],-1,0,false,false,false);
+    #assert !bad_ram.ok && !bad_ram.cuda_driver_floor_ok && bad_ram.primary_index==-1;
+    #assert q4_hw_evaluate_topology(rtx4080[..],0,570,false,true,true).ok;
+
+    many:[17]Qwen4HwRawDevice;
+    for i:0..<17 {many[i]=rtx4080[0];}
+    #assert q4_hw_evaluate_topology(many[0..<16],65536,570,false,true,true).device_count==16;
+    #assert q4_hw_evaluate_topology(many[..],65536,570,false,true,true).device_count==0;
+
+    #assert q4_hw_recommended_ctx(QWEN4_HW_MEM_UNIFIED,98303,0)==65536 && q4_hw_recommended_ctx(QWEN4_HW_MEM_UNIFIED,98304,0)==262144;
+    #assert q4_hw_recommended_ctx(QWEN4_HW_MEM_UNIFIED,61439,0)==32768 && q4_hw_recommended_ctx(QWEN4_HW_MEM_UNIFIED,61440,0)==65536;
+    #assert q4_hw_recommended_ctx(QWEN4_HW_MEM_UNIFIED,36863,0)==8192 && q4_hw_recommended_ctx(QWEN4_HW_MEM_UNIFIED,36864,0)==32768;
+    #assert q4_hw_recommended_ctx(QWEN4_HW_MEM_UNIFIED,0,98304)==262144;
+    #assert q4_hw_recommended_ctx(QWEN4_HW_MEM_DISCRETE,0,69999)==131072 && q4_hw_recommended_ctx(QWEN4_HW_MEM_DISCRETE,0,70000)==262144;
+    #assert q4_hw_recommended_ctx(QWEN4_HW_MEM_DISCRETE,0,39999)==65536 && q4_hw_recommended_ctx(QWEN4_HW_MEM_DISCRETE,0,40000)==131072;
+    #assert q4_hw_recommended_ctx(QWEN4_HW_MEM_DISCRETE,0,27999)==32768 && q4_hw_recommended_ctx(QWEN4_HW_MEM_DISCRETE,0,28000)==65536;
+    #assert q4_hw_recommended_ctx(QWEN4_HW_MEM_DISCRETE,0,13999)==8192 && q4_hw_recommended_ctx(QWEN4_HW_MEM_DISCRETE,0,14000)==32768;
+}
+
+#forall "discrete contention warning and display margin match independent reference across VRAM sizes" vram_gb:8..<96, used_gb:0..<16 {
+    tot:=vram_gb*1024;
+    used:=used_gb*1024;
+    free:=ifx tot>used then tot-used else 0;
+    got_warn:=q4_hw_contention_warning(QWEN4_HW_MEM_DISCRETE,tot,free);
+    eff_used:=tot-free;
+    want_thresh:=ifx tot/10>4096 then tot/10 else 4096;
+    #assert got_warn==(eff_used>want_thresh);
+
+    got_margin:=q4_hw_display_margin_mb(QWEN4_HW_MEM_DISCRETE,tot);
+    want_margin:=ifx (tot*3)/100>256 then (tot*3)/100 else 256;
+    #assert got_margin==want_margin;
+}

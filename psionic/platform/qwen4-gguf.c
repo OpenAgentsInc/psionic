@@ -9,6 +9,9 @@
 #endif
 
 #include "qwen4-gguf.h"
+#ifdef QWEN4_HAS_COAX_BUNDLE
+#include "qwen4-coax-bundle.h"
+#endif
 
 #include <ctype.h>
 #include <errno.h>
@@ -3442,4 +3445,1437 @@ int qwen4_ple_gather_f32(const Qwen4GGUF *g,
     }
 
     return QWEN4_ADMIT_OK;
+}
+
+/* ============================================================================
+ * Zero-Tensor Streaming GGUF v3 Header Inspector (`--inspect-gguf <path>`)
+ * Reads ONLY the GGUF v3 header + KV metadata + tensor info via bounded pread/ReadFile
+ * rolling window (zero mmap, zero tensor payload reads, O(1) fixed-width array skip).
+ * ============================================================================ */
+
+#ifdef QWEN4_HAS_COAX_BUNDLE
+
+#define Q4_INSPECT_WIN_BYTES (256u * 1024u)
+
+typedef struct {
+#ifdef _WIN32
+    HANDLE   fh;
+#else
+    int      fd;
+#endif
+    int64_t  file_size;
+    int64_t  cursor;
+    uint8_t *win;
+    int64_t  win_off;
+    int64_t  win_len;
+} GgufStream;
+
+static int gs_pread_raw(GgufStream *s, int64_t off, void *dst, size_t len) {
+    uint8_t *p = (uint8_t *)dst;
+    size_t rem = len;
+    int64_t cur = off;
+    while (rem > 0) {
+#ifdef _WIN32
+        LARGE_INTEGER li;
+        li.QuadPart = cur;
+        if (!SetFilePointerEx(s->fh, li, NULL, FILE_BEGIN)) return -1;
+        DWORD chunk = (rem > (1u << 20)) ? (DWORD)(1u << 20) : (DWORD)rem;
+        DWORD got = 0;
+        if (!ReadFile(s->fh, p, chunk, &got, NULL) || got == 0) return -1;
+        p += (size_t)got;
+        cur += (int64_t)got;
+        rem -= (size_t)got;
+#else
+        ssize_t got = pread(s->fd, p, rem, (off_t)cur);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (got == 0) return -1;
+        p += (size_t)got;
+        cur += (int64_t)got;
+        rem -= (size_t)got;
+#endif
+    }
+    return 0;
+}
+
+static int gs_read(GgufStream *s, void *dst, size_t len) {
+    if (len == 0) return 0;
+    if (s->cursor < 0 || (uint64_t)len > (uint64_t)(s->file_size - s->cursor)) return -1;
+
+    if (s->cursor >= s->win_off && s->cursor + (int64_t)len <= s->win_off + s->win_len) {
+        if (dst) memcpy(dst, s->win + (s->cursor - s->win_off), len);
+        s->cursor += (int64_t)len;
+        return 0;
+    }
+
+    if (len > Q4_INSPECT_WIN_BYTES / 2u) {
+        if (dst && gs_pread_raw(s, s->cursor, dst, len) != 0) return -1;
+        s->cursor += (int64_t)len;
+        return 0;
+    }
+
+    int64_t rem_file = s->file_size - s->cursor;
+    size_t fill = (rem_file < (int64_t)Q4_INSPECT_WIN_BYTES) ? (size_t)rem_file : (size_t)Q4_INSPECT_WIN_BYTES;
+    if (gs_pread_raw(s, s->cursor, s->win, fill) != 0) return -1;
+    s->win_off = s->cursor;
+    s->win_len = (int64_t)fill;
+    if (dst) memcpy(dst, s->win, len);
+    s->cursor += (int64_t)len;
+    return 0;
+}
+
+static int gs_u32(GgufStream *s, uint32_t *out) {
+    uint8_t b[4];
+    if (gs_read(s, b, 4) != 0) return -1;
+    *out = rd_le32(b);
+    return 0;
+}
+
+static int gs_u64(GgufStream *s, uint64_t *out) {
+    uint8_t b[8];
+    if (gs_read(s, b, 8) != 0) return -1;
+    *out = (uint64_t)rd_le32(b) | ((uint64_t)rd_le32(b + 4) << 32);
+    return 0;
+}
+
+static int gs_scalar_i64(GgufStream *s, uint32_t vt, int64_t *out) {
+    uint8_t b[8];
+    switch (vt) {
+        case QGT_UINT8:  if (gs_read(s, b, 1) != 0) return -1; *out = (int64_t)b[0]; return 0;
+        case QGT_INT8:   if (gs_read(s, b, 1) != 0) return -1; *out = (int64_t)(int8_t)b[0]; return 0;
+        case QGT_UINT16: if (gs_read(s, b, 2) != 0) return -1; *out = (int64_t)rd_le16(b); return 0;
+        case QGT_INT16:  if (gs_read(s, b, 2) != 0) return -1; *out = (int64_t)(int16_t)rd_le16(b); return 0;
+        case QGT_UINT32: if (gs_read(s, b, 4) != 0) return -1; *out = (int64_t)rd_le32(b); return 0;
+        case QGT_INT32:  if (gs_read(s, b, 4) != 0) return -1; *out = (int64_t)(int32_t)rd_le32(b); return 0;
+        case QGT_UINT64: {
+            uint64_t u = 0;
+            if (gs_u64(s, &u) != 0 || u > (uint64_t)INT64_MAX) return -1;
+            *out = (int64_t)u;
+            return 0;
+        }
+        case QGT_INT64: {
+            uint64_t u = 0;
+            if (gs_u64(s, &u) != 0) return -1;
+            int64_t v = 0;
+            memcpy(&v, &u, 8);
+            *out = v;
+            return 0;
+        }
+        case QGT_BOOL:   if (gs_read(s, b, 1) != 0) return -1; *out = (b[0] != 0) ? 1 : 0; return 0;
+        default:         return -1;
+    }
+}
+
+static int gs_skip_val(GgufStream *s, uint32_t vt, int64_t depth, coax_t_GgufInspectStatus *st_out) {
+    int64_t w = gi_scalar_width((int64_t)vt);
+    if (w > 0) {
+        if (s->cursor > s->file_size - w) {
+            *st_out = COAX_GgufInspectStatus_truncated;
+            return -1;
+        }
+        s->cursor += w;
+        return 0;
+    }
+    if (vt == QGT_STRING) {
+        uint64_t slen = 0;
+        if (gs_u64(s, &slen) != 0) {
+            *st_out = COAX_GgufInspectStatus_truncated;
+            return -1;
+        }
+        if (slen > (uint64_t)INT64_MAX) {
+            *st_out = COAX_GgufInspectStatus_bad_string_bounds;
+            return -1;
+        }
+        coax_t_GgufInspectStatus sst = gi_admit_string_span(s->cursor, (int64_t)slen, s->file_size);
+        if (sst != COAX_GgufInspectStatus_ok) {
+            *st_out = sst;
+            return -1;
+        }
+        s->cursor += (int64_t)slen;
+        return 0;
+    }
+    if (vt == QGT_ARRAY) {
+        int64_t next_depth = depth + 1;
+        coax_t_GgufInspectStatus ast = gi_admit_array_depth(next_depth);
+        if (ast != COAX_GgufInspectStatus_ok) {
+            *st_out = ast;
+            return -1;
+        }
+        uint32_t elem_vt = 0;
+        uint64_t elem_cnt = 0;
+        if (gs_u32(s, &elem_vt) != 0 || gs_u64(s, &elem_cnt) != 0) {
+            *st_out = COAX_GgufInspectStatus_truncated;
+            return -1;
+        }
+        if (elem_cnt > (uint64_t)INT64_MAX) {
+            *st_out = COAX_GgufInspectStatus_overflow;
+            return -1;
+        }
+        if (elem_vt != QGT_STRING && elem_vt != QGT_ARRAY) {
+            if (gi_scalar_width((int64_t)elem_vt) <= 0) {
+                *st_out = COAX_GgufInspectStatus_bad_value_type;
+                return -1;
+            }
+            int64_t skip = gi_scalar_array_skip_bytes((int64_t)elem_vt, (int64_t)elem_cnt, s->file_size - s->cursor);
+            if (skip < 0) {
+                *st_out = COAX_GgufInspectStatus_truncated;
+                return -1;
+            }
+            s->cursor += skip;
+            return 0;
+        }
+        for (uint64_t i = 0; i < elem_cnt; i++) {
+            if (gs_skip_val(s, elem_vt, next_depth, st_out) != 0) return -1;
+        }
+        return 0;
+    }
+    *st_out = COAX_GgufInspectStatus_bad_value_type;
+    return -1;
+}
+
+static int gs_read_max_i64_or_arr(GgufStream *s, uint32_t vt, int64_t *out_max,
+                                  int64_t *opt_arr, size_t arr_cap, uint64_t *opt_len,
+                                  coax_t_GgufInspectStatus *st_out) {
+    if (vt == QGT_ARRAY) {
+        coax_t_GgufInspectStatus ast = gi_admit_array_depth(1);
+        if (ast != COAX_GgufInspectStatus_ok) { *st_out = ast; return -1; }
+        uint32_t at = 0;
+        uint64_t al = 0;
+        if (gs_u32(s, &at) != 0 || gs_u64(s, &al) != 0) { *st_out = COAX_GgufInspectStatus_truncated; return -1; }
+        if (al > (uint64_t)INT64_MAX || al > (1ULL << 20)) { *st_out = COAX_GgufInspectStatus_bad_counts; return -1; }
+        if (opt_len) *opt_len = al;
+        int64_t mx = 0;
+        for (uint64_t i = 0; i < al; i++) {
+            int64_t v = 0;
+            if (gs_scalar_i64(s, at, &v) != 0) { *st_out = COAX_GgufInspectStatus_bad_value_type; return -1; }
+            if (i == 0 || v > mx) mx = v;
+            if (opt_arr && i < arr_cap) opt_arr[i] = v;
+        }
+        if (out_max) *out_max = mx;
+        return 0;
+    }
+    int64_t v = 0;
+    if (gs_scalar_i64(s, vt, &v) != 0) { *st_out = COAX_GgufInspectStatus_bad_value_type; return -1; }
+    if (out_max) *out_max = v;
+    if (opt_arr) {
+        for (size_t i = 0; i < arr_cap; i++) opt_arr[i] = v;
+    }
+    if (opt_len) *opt_len = 1;
+    return 0;
+}
+
+static int str_ends_with(const char *s, size_t n, const char *suf) {
+    size_t sn = strlen(suf);
+    return n >= sn && memcmp(s + (n - sn), suf, sn) == 0;
+}
+
+static const char *quant_code_str(coax_t_GgufQuantCode qc) {
+    switch (qc) {
+        case COAX_GgufQuantCode_f32_q:   return "F32";
+        case COAX_GgufQuantCode_f16_q:   return "F16";
+        case COAX_GgufQuantCode_q4_0:    return "Q4_0";
+        case COAX_GgufQuantCode_q4_1:    return "Q4_1";
+        case COAX_GgufQuantCode_q8_0:    return "Q8_0";
+        case COAX_GgufQuantCode_q5_0:    return "Q5_0";
+        case COAX_GgufQuantCode_q5_1:    return "Q5_1";
+        case COAX_GgufQuantCode_q2_k:    return "Q2_K";
+        case COAX_GgufQuantCode_q3_k_s:  return "Q3_K_S";
+        case COAX_GgufQuantCode_q3_k_m:  return "Q3_K_M";
+        case COAX_GgufQuantCode_q3_k_l:  return "Q3_K_L";
+        case COAX_GgufQuantCode_q4_k_s:  return "Q4_K_S";
+        case COAX_GgufQuantCode_q4_k_m:  return "Q4_K_M";
+        case COAX_GgufQuantCode_q5_k_s:  return "Q5_K_S";
+        case COAX_GgufQuantCode_q5_k_m:  return "Q5_K_M";
+        case COAX_GgufQuantCode_q6_k:    return "Q6_K";
+        case COAX_GgufQuantCode_iq2_xxs: return "IQ2_XXS";
+        case COAX_GgufQuantCode_iq2_xs:  return "IQ2_XS";
+        case COAX_GgufQuantCode_q2_k_s:  return "Q2_K_S";
+        case COAX_GgufQuantCode_iq3_xs:  return "IQ3_XS";
+        case COAX_GgufQuantCode_iq3_xxs: return "IQ3_XXS";
+        case COAX_GgufQuantCode_iq1_s:   return "IQ1_S";
+        case COAX_GgufQuantCode_iq4_nl:  return "IQ4_NL";
+        case COAX_GgufQuantCode_iq3_s:   return "IQ3_S";
+        case COAX_GgufQuantCode_iq3_m:   return "IQ3_M";
+        case COAX_GgufQuantCode_iq2_s:   return "IQ2_S";
+        case COAX_GgufQuantCode_iq2_m:   return "IQ2_M";
+        case COAX_GgufQuantCode_iq4_xs:  return "IQ4_XS";
+        case COAX_GgufQuantCode_iq1_m:   return "IQ1_M";
+        case COAX_GgufQuantCode_bf16_q:  return "BF16";
+        default:                         return "UNKNOWN";
+    }
+}
+
+static const char *inspect_status_msg(coax_t_GgufInspectStatus st) {
+    switch (st) {
+        case COAX_GgufInspectStatus_bad_magic:            return "not a GGUF file (bad magic)";
+        case COAX_GgufInspectStatus_bad_version:          return "unsupported GGUF version (expected v3)";
+        case COAX_GgufInspectStatus_bad_counts:           return "GGUF header tensor/KV count out of bounds";
+        case COAX_GgufInspectStatus_bad_alignment:        return "invalid GGUF general.alignment";
+        case COAX_GgufInspectStatus_bad_value_type:       return "invalid GGUF metadata value type";
+        case COAX_GgufInspectStatus_bad_string_bounds:    return "GGUF string length exceeds header/file bounds";
+        case COAX_GgufInspectStatus_array_depth_exceeded: return "GGUF array nesting depth exceeds maximum (64)";
+        case COAX_GgufInspectStatus_overflow:             return "GGUF arithmetic overflow in header bounds";
+        case COAX_GgufInspectStatus_truncated:            return "truncated GGUF header";
+        case COAX_GgufInspectStatus_bad_tensor_shape:     return "invalid GGUF tensor shape or type";
+        case COAX_GgufInspectStatus_bad_tensor_extent:    return "GGUF tensor payload extends past EOF or misaligns";
+        default:                                          return "GGUF inspection failed";
+    }
+}
+
+typedef struct {
+    int64_t rel_off;
+    int64_t nbytes;
+} GiTensorSpan;
+
+int qwen4_gguf_inspect_file(const char *path, Qwen4GgufInspect *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->template_thinking_mode, sizeof(out->template_thinking_mode), "none");
+    if (!path || !path[0]) {
+        snprintf(out->error, sizeof(out->error), "empty GGUF path");
+        return -1;
+    }
+    snprintf(out->path, sizeof(out->path), "%s", path);
+
+    GgufStream s;
+    memset(&s, 0, sizeof(s));
+#ifdef _WIN32
+    s.fh = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (s.fh == INVALID_HANDLE_VALUE) {
+        snprintf(out->error, sizeof(out->error), "cannot open file (%lu)", (unsigned long)GetLastError());
+        return -1;
+    }
+    LARGE_INTEGER fsz;
+    if (!GetFileSizeEx(s.fh, &fsz) || fsz.QuadPart < 0) {
+        CloseHandle(s.fh);
+        snprintf(out->error, sizeof(out->error), "cannot stat file size");
+        return -1;
+    }
+    s.file_size = (int64_t)fsz.QuadPart;
+#else
+    s.fd = open(path, O_RDONLY);
+    if (s.fd < 0) {
+        snprintf(out->error, sizeof(out->error), "cannot open file: %s", strerror(errno));
+        return -1;
+    }
+    struct stat st;
+    if (fstat(s.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        close(s.fd);
+        snprintf(out->error, sizeof(out->error), "path is not a regular file");
+        return -1;
+    }
+    s.file_size = (int64_t)st.st_size;
+#endif
+    out->size_bytes = s.file_size;
+
+    s.win = (uint8_t *)malloc(Q4_INSPECT_WIN_BYTES);
+    char *tpl_buf = NULL;
+    size_t tpl_len = 0;
+    int tpl_present = 0;
+    GiTensorSpan *tspans = NULL;
+
+    if (!s.win) {
+        snprintf(out->error, sizeof(out->error), "out of memory");
+        goto fail;
+    }
+    if (s.file_size < 24) {
+        snprintf(out->error, sizeof(out->error), "%s",
+                 s.file_size >= 4 ? "truncated GGUF header (< 24 bytes)" : "not a GGUF file (too small)");
+        goto fail;
+    }
+
+    uint32_t magic = 0, ver = 0;
+    uint64_t n_tensors_u = 0, n_kv_u = 0;
+    if (gs_u32(&s, &magic) != 0 || gs_u32(&s, &ver) != 0 ||
+        gs_u64(&s, &n_tensors_u) != 0 || gs_u64(&s, &n_kv_u) != 0) {
+        snprintf(out->error, sizeof(out->error), "truncated GGUF header");
+        goto fail;
+    }
+    if (n_tensors_u > (uint64_t)INT64_MAX || n_kv_u > (uint64_t)INT64_MAX) {
+        snprintf(out->error, sizeof(out->error), "GGUF header counts overflow int64");
+        goto fail;
+    }
+
+    coax_t_GgufInspectStatus hst = gi_admit_header(magic, (int64_t)ver, (int64_t)n_tensors_u, (int64_t)n_kv_u);
+    if (hst != COAX_GgufInspectStatus_ok) {
+        snprintf(out->error, sizeof(out->error), "%s", inspect_status_msg(hst));
+        goto fail;
+    }
+    out->gguf_version = (int)ver;
+
+    coax_t_GgufKindSpec kind_spec;
+    memset(&kind_spec, 0, sizeof(kind_spec));
+    kind_spec.pooling_type = -1;
+
+    int64_t alignment = 32;
+    int has_file_type = 0;
+    int64_t file_type = -1;
+    int64_t split_count_raw = 0;
+    int64_t full_attn_interval = 0;
+    int has_rec_arr = 0;
+    int64_t rec_arr[QWEN4_MAX_LAYERS];
+    memset(rec_arr, 0, sizeof(rec_arr));
+    uint64_t rec_arr_len = 0;
+    int64_t ssm_conv_kernel = 0, ssm_state_size = 0, ssm_group_count = 0, ssm_dt_rank = 0;
+
+    for (uint64_t i = 0; i < n_kv_u; i++) {
+        uint64_t klen = 0;
+        if (gs_u64(&s, &klen) != 0) {
+            snprintf(out->error, sizeof(out->error), "truncated GGUF KV key length");
+            goto fail;
+        }
+        if (klen == 0 || klen > 1024u) {
+            snprintf(out->error, sizeof(out->error), "invalid GGUF KV key length");
+            goto fail;
+        }
+        coax_t_GgufInspectStatus kst = gi_admit_string_span(s.cursor, (int64_t)klen, s.file_size);
+        if (kst != COAX_GgufInspectStatus_ok) {
+            snprintf(out->error, sizeof(out->error), "%s", inspect_status_msg(kst));
+            goto fail;
+        }
+        char kbuf[1025];
+        if (gs_read(&s, kbuf, (size_t)klen) != 0) {
+            snprintf(out->error, sizeof(out->error), "truncated GGUF KV key");
+            goto fail;
+        }
+        kbuf[klen] = '\0';
+
+        uint32_t vt = 0;
+        if (gs_u32(&s, &vt) != 0) {
+            snprintf(out->error, sizeof(out->error), "truncated GGUF KV value type");
+            goto fail;
+        }
+
+        if (strncmp(kbuf, "clip.", 5) == 0) kind_spec.has_clip_prefix = 1;
+        if (strncmp(kbuf, "adapter.lora", 12) == 0) kind_spec.has_lora_keys = 1;
+        if (strcmp(kbuf, "tokenizer.chat_template.rerank") == 0) kind_spec.has_rerank_template = 1;
+        if (str_ends_with(kbuf, (size_t)klen, ".classifier.output_labels") ||
+            str_ends_with(kbuf, (size_t)klen, ".classifier_labels")) {
+            kind_spec.has_classifier_labels = 1;
+        }
+
+        coax_t_GgufInspectStatus sk_st = COAX_GgufInspectStatus_ok;
+        if (strcmp(kbuf, "general.architecture") == 0 && vt == QGT_STRING) {
+            uint64_t sl = 0;
+            if (gs_u64(&s, &sl) != 0 || sl > (uint64_t)INT64_MAX ||
+                gi_admit_string_span(s.cursor, (int64_t)sl, s.file_size) != COAX_GgufInspectStatus_ok) {
+                snprintf(out->error, sizeof(out->error), "invalid general.architecture string");
+                goto fail;
+            }
+            size_t cp = (sl < sizeof(out->architecture) - 1u) ? (size_t)sl : (sizeof(out->architecture) - 1u);
+            if (cp > 0 && gs_read(&s, out->architecture, cp) != 0) {
+                snprintf(out->error, sizeof(out->error), "truncated general.architecture");
+                goto fail;
+            }
+            out->architecture[cp] = '\0';
+            if (sl > cp) s.cursor += (int64_t)(sl - cp);
+            if (strcmp(out->architecture, "clip") == 0) kind_spec.arch_is_clip = 1;
+        } else if (strcmp(kbuf, "general.type") == 0 && vt == QGT_STRING) {
+            uint64_t sl = 0;
+            if (gs_u64(&s, &sl) != 0 || sl > (uint64_t)INT64_MAX ||
+                gi_admit_string_span(s.cursor, (int64_t)sl, s.file_size) != COAX_GgufInspectStatus_ok) {
+                snprintf(out->error, sizeof(out->error), "invalid general.type string");
+                goto fail;
+            }
+            char gt[64];
+            size_t cp = (sl < sizeof(gt) - 1u) ? (size_t)sl : (sizeof(gt) - 1u);
+            if (cp > 0 && gs_read(&s, gt, cp) != 0) { snprintf(out->error, sizeof(out->error), "truncated general.type"); goto fail; }
+            gt[cp] = '\0';
+            if (sl > cp) s.cursor += (int64_t)(sl - cp);
+            if (strcmp(gt, "mmproj") == 0) kind_spec.general_type_is_mmproj = 1;
+            if (strcmp(gt, "adapter") == 0) kind_spec.general_type_is_adapter = 1;
+        } else if (strcmp(kbuf, "adapter.type") == 0 && vt == QGT_STRING) {
+            uint64_t sl = 0;
+            if (gs_u64(&s, &sl) != 0 || sl > (uint64_t)INT64_MAX ||
+                gi_admit_string_span(s.cursor, (int64_t)sl, s.file_size) != COAX_GgufInspectStatus_ok) {
+                snprintf(out->error, sizeof(out->error), "invalid adapter.type string");
+                goto fail;
+            }
+            char atp[64];
+            size_t cp = (sl < sizeof(atp) - 1u) ? (size_t)sl : (sizeof(atp) - 1u);
+            if (cp > 0 && gs_read(&s, atp, cp) != 0) { snprintf(out->error, sizeof(out->error), "truncated adapter.type"); goto fail; }
+            atp[cp] = '\0';
+            if (sl > cp) s.cursor += (int64_t)(sl - cp);
+            if (strcmp(atp, "lora") == 0) kind_spec.adapter_type_is_lora = 1;
+        } else if (strcmp(kbuf, "general.alignment") == 0) {
+            if (gs_scalar_i64(&s, vt, &alignment) != 0 ||
+                gi_admit_alignment(alignment) != COAX_GgufInspectStatus_ok) {
+                snprintf(out->error, sizeof(out->error), "invalid GGUF general.alignment");
+                goto fail;
+            }
+        } else if (strcmp(kbuf, "general.file_type") == 0) {
+            if (gs_scalar_i64(&s, vt, &file_type) != 0) {
+                snprintf(out->error, sizeof(out->error), "invalid general.file_type");
+                goto fail;
+            }
+            has_file_type = 1;
+        } else if (strcmp(kbuf, "split.no") == 0) {
+            int64_t v = 0;
+            if (gs_scalar_i64(&s, vt, &v) != 0 || v < 0 || v > 65535) {
+                snprintf(out->error, sizeof(out->error), "invalid split.no");
+                goto fail;
+            }
+            out->split_no = (int)v;
+        } else if (strcmp(kbuf, "split.count") == 0) {
+            if (gs_scalar_i64(&s, vt, &split_count_raw) != 0 || split_count_raw < 0 || split_count_raw > 65535) {
+                snprintf(out->error, sizeof(out->error), "invalid split.count");
+                goto fail;
+            }
+        } else if (strcmp(kbuf, "tokenizer.chat_template") == 0 && vt == QGT_STRING) {
+            uint64_t sl = 0;
+            if (gs_u64(&s, &sl) != 0 || sl > (uint64_t)INT64_MAX || sl > (16ULL << 20) ||
+                gi_admit_string_span(s.cursor, (int64_t)sl, s.file_size) != COAX_GgufInspectStatus_ok) {
+                snprintf(out->error, sizeof(out->error), "invalid tokenizer.chat_template bounds");
+                goto fail;
+            }
+            free(tpl_buf);
+            tpl_buf = (char *)malloc((size_t)sl + 1u);
+            if (!tpl_buf) { snprintf(out->error, sizeof(out->error), "out of memory"); goto fail; }
+            if (sl > 0 && gs_read(&s, tpl_buf, (size_t)sl) != 0) {
+                snprintf(out->error, sizeof(out->error), "truncated tokenizer.chat_template");
+                goto fail;
+            }
+            tpl_buf[sl] = '\0';
+            tpl_len = (size_t)sl;
+            tpl_present = 1;
+        } else if (str_ends_with(kbuf, (size_t)klen, ".pooling_type")) {
+            if (gs_scalar_i64(&s, vt, &kind_spec.pooling_type) != 0) {
+                snprintf(out->error, sizeof(out->error), "invalid pooling_type");
+                goto fail;
+            }
+        } else if (str_ends_with(kbuf, (size_t)klen, ".attention.causal")) {
+            int64_t cv = 1;
+            if (gs_scalar_i64(&s, vt, &cv) != 0) {
+                snprintf(out->error, sizeof(out->error), "invalid attention.causal");
+                goto fail;
+            }
+            if (cv == 0) kind_spec.attention_causal_false = 1;
+        } else if (strncmp(kbuf, "tokenizer.", 10) != 0 && strncmp(kbuf, "general.", 8) != 0 &&
+                   str_ends_with(kbuf, (size_t)klen, ".block_count")) {
+            if (gs_scalar_i64(&s, vt, &out->block_count) != 0) { snprintf(out->error, sizeof(out->error), "invalid block_count"); goto fail; }
+        } else if (strncmp(kbuf, "tokenizer.", 10) != 0 && strncmp(kbuf, "general.", 8) != 0 &&
+                   str_ends_with(kbuf, (size_t)klen, ".embedding_length")) {
+            if (gs_scalar_i64(&s, vt, &out->embedding_length) != 0) { snprintf(out->error, sizeof(out->error), "invalid embedding_length"); goto fail; }
+        } else if (strncmp(kbuf, "tokenizer.", 10) != 0 && strncmp(kbuf, "general.", 8) != 0 &&
+                   str_ends_with(kbuf, (size_t)klen, ".context_length")) {
+            if (gs_scalar_i64(&s, vt, &out->context_length) != 0) { snprintf(out->error, sizeof(out->error), "invalid context_length"); goto fail; }
+        } else if (str_ends_with(kbuf, (size_t)klen, ".nextn_predict_layers") ||
+                   str_ends_with(kbuf, (size_t)klen, ".n_layer_nextn")) {
+            if (gs_scalar_i64(&s, vt, &out->n_layer_nextn) != 0) { snprintf(out->error, sizeof(out->error), "invalid n_layer_nextn"); goto fail; }
+        } else if (str_ends_with(kbuf, (size_t)klen, ".attention.head_count") &&
+                   !str_ends_with(kbuf, (size_t)klen, ".indexer.head_count")) {
+            if (gs_read_max_i64_or_arr(&s, vt, &out->head_count, NULL, 0, NULL, &sk_st) != 0) {
+                snprintf(out->error, sizeof(out->error), "%s", inspect_status_msg(sk_st));
+                goto fail;
+            }
+        } else if (str_ends_with(kbuf, (size_t)klen, ".attention.head_count_kv")) {
+            if (gs_read_max_i64_or_arr(&s, vt, &out->head_count_kv, NULL, 0, NULL, &sk_st) != 0) {
+                snprintf(out->error, sizeof(out->error), "%s", inspect_status_msg(sk_st));
+                goto fail;
+            }
+        } else if (str_ends_with(kbuf, (size_t)klen, ".attention.key_length") &&
+                   !str_ends_with(kbuf, (size_t)klen, ".indexer.key_length")) {
+            if (gs_read_max_i64_or_arr(&s, vt, &out->key_length, NULL, 0, NULL, &sk_st) != 0) {
+                snprintf(out->error, sizeof(out->error), "%s", inspect_status_msg(sk_st));
+                goto fail;
+            }
+        } else if (str_ends_with(kbuf, (size_t)klen, ".attention.value_length")) {
+            if (gs_read_max_i64_or_arr(&s, vt, &out->value_length, NULL, 0, NULL, &sk_st) != 0) {
+                snprintf(out->error, sizeof(out->error), "%s", inspect_status_msg(sk_st));
+                goto fail;
+            }
+        } else if (str_ends_with(kbuf, (size_t)klen, ".attention.sliding_window")) {
+            if (gs_read_max_i64_or_arr(&s, vt, &out->sliding_window, NULL, 0, NULL, &sk_st) != 0) {
+                snprintf(out->error, sizeof(out->error), "%s", inspect_status_msg(sk_st));
+                goto fail;
+            }
+        } else if (str_ends_with(kbuf, (size_t)klen, ".full_attention_interval")) {
+            if (gs_scalar_i64(&s, vt, &full_attn_interval) != 0) { snprintf(out->error, sizeof(out->error), "invalid full_attention_interval"); goto fail; }
+        } else if (str_ends_with(kbuf, (size_t)klen, ".attention.recurrent_layers") && vt == QGT_ARRAY) {
+            if (gs_read_max_i64_or_arr(&s, vt, NULL, rec_arr, QWEN4_MAX_LAYERS, &rec_arr_len, &sk_st) != 0) {
+                snprintf(out->error, sizeof(out->error), "%s", inspect_status_msg(sk_st));
+                goto fail;
+            }
+            has_rec_arr = 1;
+        } else if (str_ends_with(kbuf, (size_t)klen, ".ssm.conv_kernel")) {
+            if (gs_scalar_i64(&s, vt, &ssm_conv_kernel) != 0) { snprintf(out->error, sizeof(out->error), "invalid ssm.conv_kernel"); goto fail; }
+        } else if (str_ends_with(kbuf, (size_t)klen, ".ssm.state_size")) {
+            if (gs_scalar_i64(&s, vt, &ssm_state_size) != 0) { snprintf(out->error, sizeof(out->error), "invalid ssm.state_size"); goto fail; }
+        } else if (str_ends_with(kbuf, (size_t)klen, ".ssm.group_count")) {
+            if (gs_scalar_i64(&s, vt, &ssm_group_count) != 0) { snprintf(out->error, sizeof(out->error), "invalid ssm.group_count"); goto fail; }
+        } else if (str_ends_with(kbuf, (size_t)klen, ".ssm.time_step_rank")) {
+            if (gs_scalar_i64(&s, vt, &ssm_dt_rank) != 0) { snprintf(out->error, sizeof(out->error), "invalid ssm.time_step_rank"); goto fail; }
+        } else if (str_ends_with(kbuf, (size_t)klen, ".ple.layers") && vt == QGT_ARRAY) {
+            int64_t ple_l = -1;
+            uint64_t ple_cnt = 0;
+            if (gs_read_max_i64_or_arr(&s, vt, &ple_l, NULL, 0, &ple_cnt, &sk_st) != 0) {
+                snprintf(out->error, sizeof(out->error), "%s", inspect_status_msg(sk_st));
+                goto fail;
+            }
+            if (ple_cnt > 0) out->ple_enabled = 1;
+        } else {
+            if (gs_skip_val(&s, vt, 0, &sk_st) != 0) {
+                snprintf(out->error, sizeof(out->error), "%s", inspect_status_msg(sk_st));
+                goto fail;
+            }
+        }
+    }
+
+    if (n_tensors_u > 0) {
+        tspans = (GiTensorSpan *)calloc((size_t)n_tensors_u, sizeof(GiTensorSpan));
+        if (!tspans) { snprintf(out->error, sizeof(out->error), "out of memory"); goto fail; }
+    }
+
+    int64_t type_bytes_hist[64];
+    memset(type_bytes_hist, 0, sizeof(type_bytes_hist));
+
+    for (uint64_t ti = 0; ti < n_tensors_u; ti++) {
+        uint64_t nlen = 0;
+        if (gs_u64(&s, &nlen) != 0) {
+            snprintf(out->error, sizeof(out->error), "truncated GGUF tensor info");
+            goto fail;
+        }
+        if (nlen == 0 || nlen > 256u ||
+            gi_admit_string_span(s.cursor, (int64_t)nlen, s.file_size) != COAX_GgufInspectStatus_ok) {
+            snprintf(out->error, sizeof(out->error), "invalid GGUF tensor name bounds");
+            goto fail;
+        }
+        char tname[257];
+        if (gs_read(&s, tname, (size_t)nlen) != 0) {
+            snprintf(out->error, sizeof(out->error), "truncated GGUF tensor name");
+            goto fail;
+        }
+        tname[nlen] = '\0';
+
+        uint32_t ndims = 0, ggml_type = 0;
+        if (gs_u32(&s, &ndims) != 0 || ndims < 1 || ndims > 4) {
+            snprintf(out->error, sizeof(out->error), "invalid GGUF tensor ndims");
+            goto fail;
+        }
+        coax_a4_s64 dims4 = {{ 1, 1, 1, 1 }};
+        for (uint32_t d = 0; d < ndims; d++) {
+            uint64_t dv = 0;
+            if (gs_u64(&s, &dv) != 0 || dv == 0 || dv > (uint64_t)INT64_MAX) {
+                snprintf(out->error, sizeof(out->error), "invalid GGUF tensor dimension");
+                goto fail;
+            }
+            dims4.e[d] = (int64_t)dv;
+        }
+        uint64_t rel_off_u = 0;
+        if (gs_u32(&s, &ggml_type) != 0 || gs_u64(&s, &rel_off_u) != 0 || rel_off_u > (uint64_t)INT64_MAX) {
+            snprintf(out->error, sizeof(out->error), "truncated GGUF tensor descriptor");
+            goto fail;
+        }
+
+        int64_t nb = gi_tensor_bytes((int64_t)ggml_type, (int64_t)ndims, dims4);
+        if (nb <= 0) {
+            snprintf(out->error, sizeof(out->error), "unsupported or misaligned GGML tensor type %u on %s", ggml_type, tname);
+            goto fail;
+        }
+        tspans[ti].rel_off = (int64_t)rel_off_u;
+        tspans[ti].nbytes = nb;
+
+        if (strncmp(tname, "clip.", 5) == 0) kind_spec.has_clip_prefix = 1;
+        if (str_ends_with(tname, (size_t)nlen, ".lora_a") ||
+            str_ends_with(tname, (size_t)nlen, ".lora_b") ||
+            strstr(tname, "lora_A") != NULL || strstr(tname, "lora_B") != NULL) {
+            kind_spec.has_lora_keys = 1;
+        }
+
+        if (strncmp(tname, "per_layer_token_embd.", 21) == 0) {
+            out->ple_enabled = 1;
+            out->ple_mmap_bytes += nb;
+        } else {
+            out->gpu_resident_bytes += nb;
+            if (ggml_type < 64u && ndims >= 2) {
+                type_bytes_hist[ggml_type] += nb;
+            }
+        }
+    }
+
+    int64_t data_offset = gi_align_offset(s.cursor, alignment);
+    if (data_offset < 0 || data_offset > s.file_size) {
+        snprintf(out->error, sizeof(out->error), "truncated GGUF file before aligned data_offset");
+        goto fail;
+    }
+
+    for (uint64_t ti = 0; ti < n_tensors_u; ti++) {
+        coax_t_GgufInspectStatus est = gi_admit_tensor_extent(data_offset, tspans[ti].rel_off,
+                                                              tspans[ti].nbytes, s.file_size, alignment);
+        if (est != COAX_GgufInspectStatus_ok) {
+            snprintf(out->error, sizeof(out->error), "%s", inspect_status_msg(est));
+            goto fail;
+        }
+    }
+
+    coax_t_GgufArtifactKind akind = gi_classify_kind(kind_spec);
+    switch (akind) {
+        case COAX_GgufArtifactKind_vision_projector: snprintf(out->kind, sizeof(out->kind), "vision_projector"); break;
+        case COAX_GgufArtifactKind_lora_adapter:     snprintf(out->kind, sizeof(out->kind), "lora_adapter"); break;
+        case COAX_GgufArtifactKind_embedding:        snprintf(out->kind, sizeof(out->kind), "embedding"); break;
+        case COAX_GgufArtifactKind_reranker:         snprintf(out->kind, sizeof(out->kind), "reranker"); break;
+        default:                                     snprintf(out->kind, sizeof(out->kind), "chat"); break;
+    }
+
+    int64_t best_ggml = -1, best_bytes = 0;
+    for (int t = 0; t < 64; t++) {
+        if (type_bytes_hist[t] > best_bytes) {
+            best_bytes = type_bytes_hist[t];
+            best_ggml = t;
+        }
+    }
+    coax_t_GgufQuantCode qc = has_file_type ? gi_file_type_to_quant(file_type) : COAX_GgufQuantCode_unknown;
+    if (qc == COAX_GgufQuantCode_unknown && best_ggml >= 0) {
+        qc = gi_ggml_type_to_quant(best_ggml);
+    }
+    snprintf(out->quantization, sizeof(out->quantization), "%s", quant_code_str(qc));
+
+    if (out->key_length == 0 && out->head_count > 0 && out->embedding_length > 0 &&
+        (out->embedding_length % out->head_count) == 0) {
+        out->key_length = out->embedding_length / out->head_count;
+    }
+    if (out->value_length == 0 && out->key_length > 0) {
+        out->value_length = out->key_length;
+    }
+
+    int64_t trunk_blocks = out->block_count;
+    if (out->n_layer_nextn > 0 && trunk_blocks > out->n_layer_nextn) {
+        trunk_blocks -= out->n_layer_nextn;
+        out->block_count = trunk_blocks;
+    }
+    if (trunk_blocks > 0 && akind != COAX_GgufArtifactKind_lora_adapter) {
+        if (has_rec_arr) {
+            int64_t rc = 0;
+            for (int64_t l = 0; l < trunk_blocks && l < QWEN4_MAX_LAYERS && (uint64_t)l < rec_arr_len; l++) {
+                if (rec_arr[l] != 0) rc++;
+            }
+            out->recurrent_layer_count = rc;
+            out->attention_layer_count = trunk_blocks - rc;
+        } else if (full_attn_interval > 1) {
+            int64_t rc = 0;
+            for (int64_t l = 0; l < trunk_blocks; l++) {
+                if (((l + 1) % full_attn_interval) != 0) rc++;
+            }
+            out->recurrent_layer_count = rc;
+            out->attention_layer_count = trunk_blocks - rc;
+        } else if (ssm_state_size > 0 && out->head_count == 0) {
+            out->recurrent_layer_count = trunk_blocks;
+            out->attention_layer_count = 0;
+        } else {
+            out->recurrent_layer_count = 0;
+            out->attention_layer_count = trunk_blocks;
+        }
+    }
+
+    if (out->recurrent_layer_count > 0 && ssm_conv_kernel > 0 && ssm_state_size > 0 &&
+        ssm_group_count > 0 && ssm_dt_rank > 0) {
+        coax_t_GgufSsmStateSpec sspec;
+        sspec.recurrent_layer_count = out->recurrent_layer_count;
+        sspec.ssm_conv_kernel = ssm_conv_kernel;
+        sspec.ssm_state_size = ssm_state_size;
+        sspec.ssm_group_count = ssm_group_count;
+        sspec.ssm_dt_rank = ssm_dt_rank;
+        int64_t sb = gi_ssm_state_bytes_per_seq(sspec);
+        out->ssm_state_bytes_per_seq = (sb > 0) ? sb : 0;
+    }
+
+    out->split_count = (split_count_raw > 0) ? (int)split_count_raw : 1;
+
+    uint8_t hex64[64];
+    memset(hex64, 0, sizeof(hex64));
+    coax_string tpl_cs = { tpl_present ? tpl_buf : "", tpl_present ? (int64_t)tpl_len : 0 };
+    coax_v_u8 hex_v = { hex64, 64 };
+    coax_t_GgufTemplateInfo tinfo = gi_analyze_template(tpl_present != 0, tpl_cs, hex_v);
+    out->template_present = tinfo.present ? 1 : 0;
+    out->template_supports_tools = tinfo.supports_tools ? 1 : 0;
+    if (tinfo.present) {
+        memcpy(out->template_sha256, hex64, 64);
+        out->template_sha256[64] = '\0';
+    }
+    switch (tinfo.thinking_mode) {
+        case COAX_GgufThinkingMode_enable_thinking:
+            snprintf(out->template_thinking_mode, sizeof(out->template_thinking_mode), "enable_thinking");
+            break;
+        case COAX_GgufThinkingMode_reasoning_effort:
+            snprintf(out->template_thinking_mode, sizeof(out->template_thinking_mode), "reasoning_effort");
+            break;
+        case COAX_GgufThinkingMode_always:
+            snprintf(out->template_thinking_mode, sizeof(out->template_thinking_mode), "always");
+            break;
+        default:
+            snprintf(out->template_thinking_mode, sizeof(out->template_thinking_mode), "none");
+            break;
+    }
+
+    out->ok = 1;
+    free(tspans);
+    free(tpl_buf);
+    free(s.win);
+#ifdef _WIN32
+    CloseHandle(s.fh);
+#else
+    close(s.fd);
+#endif
+    return 0;
+
+fail:
+    out->ok = 0;
+    free(tspans);
+    free(tpl_buf);
+    free(s.win);
+#ifdef _WIN32
+    if (s.fh != INVALID_HANDLE_VALUE) CloseHandle(s.fh);
+#else
+    if (s.fd >= 0) close(s.fd);
+#endif
+    return -1;
+}
+
+#else /* !QWEN4_HAS_COAX_BUNDLE */
+
+int qwen4_gguf_inspect_file(const char *path, Qwen4GgufInspect *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (path) snprintf(out->path, sizeof(out->path), "%s", path);
+    snprintf(out->error, sizeof(out->error), "built without Coax bundle");
+    return -1;
+}
+
+#endif /* QWEN4_HAS_COAX_BUNDLE */
+
+/* ============================================================================
+ * Inference-Only Low-Rank LoRA Adapter Loader (GGUF v3 & Safetensors)
+ * ============================================================================ */
+
+static const Qwen4Tensor *find_base_linear_tensor(const Qwen4GGUF *g, const char *name) {
+    if (!g || !name) return NULL;
+    if (strcmp(name, "output.weight") == 0) return g->output.present ? &g->output : NULL;
+    if (strcmp(name, "output_hc_down.weight") == 0) return g->output_hc_down.present ? &g->output_hc_down : NULL;
+    if (strcmp(name, "output_hc_up.weight") == 0) return g->output_hc_up.present ? &g->output_hc_up : NULL;
+
+    if (strncmp(name, "blk.", 4) != 0) return NULL;
+    int il = -1;
+    const char *rest = NULL;
+    if (parse_block_index(name + 4, &il, &rest) != 0 || il < 0 || il >= g->hp.n_layer_all) return NULL;
+    const Qwen4LayerTensors *L = &g->layers[il];
+
+    const Qwen4Tensor *t = NULL;
+    if      (strcmp(rest, "hc_attn_up.weight") == 0)          t = &L->hc_attn_up;
+    else if (strcmp(rest, "hc_attn_down_inject.weight") == 0) t = &L->hc_attn_down_inject;
+    else if (strcmp(rest, "hc_attn_down.weight") == 0)        t = &L->hc_attn_down;
+    else if (strcmp(rest, "hc_attn_inject.weight") == 0)      t = &L->hc_attn_inject;
+    else if (strcmp(rest, "hc_ffn_up.weight") == 0)           t = &L->hc_ffn_up;
+    else if (strcmp(rest, "hc_ffn_down_inject.weight") == 0)  t = &L->hc_ffn_down_inject;
+    else if (strcmp(rest, "hc_ffn_down.weight") == 0)         t = &L->hc_ffn_down;
+    else if (strcmp(rest, "hc_ffn_inject.weight") == 0)       t = &L->hc_ffn_inject;
+    else if (strcmp(rest, "attn_qkv_gate.weight") == 0)       t = &L->attn_qkv_gate;
+    else if (strcmp(rest, "attn_qkv.weight") == 0)            t = &L->attn_qkv;
+    else if (strcmp(rest, "attn_gate.weight") == 0)           t = &L->attn_gate;
+    else if (strcmp(rest, "ssm_beta_alpha.weight") == 0)      t = &L->ssm_beta_alpha;
+    else if (strcmp(rest, "ssm_beta.weight") == 0)            t = &L->ssm_beta;
+    else if (strcmp(rest, "ssm_alpha.weight") == 0)           t = &L->ssm_alpha;
+    else if (strcmp(rest, "ssm_out.weight") == 0)             t = &L->ssm_out;
+    else if (strcmp(rest, "attn_q.weight") == 0)              t = &L->attn_q;
+    else if (strcmp(rest, "attn_k.weight") == 0)              t = &L->attn_k;
+    else if (strcmp(rest, "attn_v.weight") == 0)              t = &L->attn_v;
+    else if (strcmp(rest, "attn_output.weight") == 0)         t = &L->attn_output;
+    else if (strcmp(rest, "indexer.q_proj.weight") == 0)      t = &L->indexer_q_proj;
+    else if (strcmp(rest, "indexer.k_proj.weight") == 0)      t = &L->indexer_k_proj;
+    else if (strcmp(rest, "ple_key.weight") == 0)             t = &L->ple_key;
+    else if (strcmp(rest, "ple_value.weight") == 0)           t = &L->ple_value;
+    else if (strcmp(rest, "ffn_gate_inp.weight") == 0)        t = &L->ffn_gate_inp;
+    else if (strcmp(rest, "ffn_gate_shexp.weight") == 0)      t = &L->ffn_gate_shexp;
+    else if (strcmp(rest, "ffn_up_shexp.weight") == 0)        t = &L->ffn_up_shexp;
+    else if (strcmp(rest, "ffn_down_shexp.weight") == 0)      t = &L->ffn_down_shexp;
+    else if (strcmp(rest, "ffn_gate.weight") == 0)            t = &L->ffn_gate;
+    else if (strcmp(rest, "ffn_up.weight") == 0)              t = &L->ffn_up;
+    else if (strcmp(rest, "ffn_down.weight") == 0)            t = &L->ffn_down;
+    else if (strcmp(rest, "nextn.eh_proj.weight") == 0)       t = &L->nextn.eh_proj;
+    else if (strcmp(rest, "nextn.hc_head_down.weight") == 0)  t = &L->nextn.hc_head_down;
+    else if (strcmp(rest, "nextn.hc_head_up.weight") == 0)    t = &L->nextn.hc_head_up;
+
+    return (t && t->present && t->ndims == 2) ? t : NULL;
+}
+
+typedef struct {
+    char           target[128];
+    int            has_a;
+    int            has_b;
+    const uint8_t *a_ptr;
+    uint32_t       a_type;
+    int            a_in_dim;
+    int            a_rank;
+    const uint8_t *b_ptr;
+    uint32_t       b_type;
+    int            b_rank;
+    int            b_out_dim;
+} RawLoraEntry;
+
+static int find_or_add_lora_entry(RawLoraEntry **arr, int *cnt, int *cap, const char *target) {
+    for (int i = 0; i < *cnt; i++) {
+        if (strcmp((*arr)[i].target, target) == 0) return i;
+    }
+    if (*cnt >= *cap) {
+        int ncap = (*cap == 0) ? 32 : (*cap * 2);
+        RawLoraEntry *p = (RawLoraEntry *)realloc(*arr, (size_t)ncap * sizeof(RawLoraEntry));
+        if (!p) return -1;
+        memset(p + *cap, 0, (size_t)(ncap - *cap) * sizeof(RawLoraEntry));
+        *arr = p;
+        *cap = ncap;
+    }
+    int idx = (*cnt)++;
+    snprintf((*arr)[idx].target, sizeof((*arr)[idx].target), "%s", target);
+    return idx;
+}
+
+static int normalize_safetensors_lora_key(const char *key, char *out_target, size_t cap, char *out_side) {
+    const char *la = strstr(key, ".lora_A");
+    const char *lb = strstr(key, ".lora_B");
+    char side = 0;
+    size_t prefix_len = 0;
+    if (la) { side = 'a'; prefix_len = (size_t)(la - key); }
+    else if (lb) { side = 'b'; prefix_len = (size_t)(lb - key); }
+    else if (strlen(key) > 7 && strcmp(key + strlen(key) - 7, ".lora_a") == 0) {
+        side = 'a'; prefix_len = strlen(key) - 7u;
+    } else if (strlen(key) > 7 && strcmp(key + strlen(key) - 7, ".lora_b") == 0) {
+        side = 'b'; prefix_len = strlen(key) - 7u;
+    } else {
+        return -1;
+    }
+    *out_side = side;
+
+    char pfx[256];
+    if (prefix_len == 0 || prefix_len >= sizeof(pfx)) return -1;
+    memcpy(pfx, key, prefix_len);
+    pfx[prefix_len] = '\0';
+
+    const char *p = pfx;
+    if (strncmp(p, "base_model.model.", 17) == 0) p += 17;
+    if (strncmp(p, "model.", 6) == 0) p += 6;
+
+    if (strcmp(p, "lm_head") == 0 || strcmp(p, "output") == 0 || strcmp(p, "output.weight") == 0) {
+        snprintf(out_target, cap, "output.weight");
+        return 0;
+    }
+    if (strncmp(p, "blk.", 4) == 0) {
+        if (strlen(p) > 7 && strcmp(p + strlen(p) - 7, ".weight") == 0) snprintf(out_target, cap, "%s", p);
+        else snprintf(out_target, cap, "%s.weight", p);
+        return 0;
+    }
+    if (strncmp(p, "layers.", 7) == 0) {
+        int il = -1;
+        const char *rest = NULL;
+        if (parse_block_index(p + 7, &il, &rest) != 0 || il < 0) return -1;
+        const char *mapped = NULL;
+        if      (strcmp(rest, "self_attn.q_proj") == 0)              mapped = "attn_q.weight";
+        else if (strcmp(rest, "self_attn.k_proj") == 0)              mapped = "attn_k.weight";
+        else if (strcmp(rest, "self_attn.v_proj") == 0)              mapped = "attn_v.weight";
+        else if (strcmp(rest, "self_attn.o_proj") == 0)              mapped = "attn_output.weight";
+        else if (strcmp(rest, "linear_attn.in_proj_qkvz") == 0)      mapped = "attn_qkv_gate.weight";
+        else if (strcmp(rest, "linear_attn.in_proj_qkv") == 0)       mapped = "attn_qkv.weight";
+        else if (strcmp(rest, "linear_attn.in_proj_z") == 0)         mapped = "attn_gate.weight";
+        else if (strcmp(rest, "linear_attn.out_proj") == 0)          mapped = "ssm_out.weight";
+        else if (strcmp(rest, "mlp.shared_expert.gate_proj") == 0)   mapped = "ffn_gate_shexp.weight";
+        else if (strcmp(rest, "mlp.shared_expert.up_proj") == 0)     mapped = "ffn_up_shexp.weight";
+        else if (strcmp(rest, "mlp.shared_expert.down_proj") == 0)   mapped = "ffn_down_shexp.weight";
+        else if (strcmp(rest, "mlp.gate_proj") == 0)                 mapped = "ffn_gate.weight";
+        else if (strcmp(rest, "mlp.up_proj") == 0)                   mapped = "ffn_up.weight";
+        else if (strcmp(rest, "mlp.down_proj") == 0)                 mapped = "ffn_down.weight";
+        if (!mapped) return -1;
+        snprintf(out_target, cap, "blk.%d.%s", il, mapped);
+        return 0;
+    }
+    return -1;
+}
+
+static const char *st_skip_ws(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
+}
+
+static const char *st_parse_str(const char *p, const char *end, char *dst, size_t cap) {
+    if (p >= end || *p != '"') return NULL;
+    p++;
+    size_t w = 0;
+    while (p < end && *p != '"') {
+        char c = *p++;
+        if (c == '\\') {
+            if (p >= end) return NULL;
+            c = *p++;
+        }
+        if (w + 1u < cap) dst[w++] = c;
+    }
+    if (p >= end || *p != '"') return NULL;
+    if (cap > 0) dst[w] = '\0';
+    return p + 1;
+}
+
+static const char *st_skip_json_val(const char *p, const char *end, int depth) {
+    if (depth > 32) return NULL;
+    p = st_skip_ws(p, end);
+    if (p >= end) return NULL;
+    if (*p == '"') {
+        char dummy[4];
+        return st_parse_str(p, end, dummy, sizeof(dummy));
+    }
+    if (*p == '{' || *p == '[') {
+        char close_c = (*p == '{') ? '}' : ']';
+        p++;
+        for (;;) {
+            p = st_skip_ws(p, end);
+            if (p >= end) return NULL;
+            if (*p == close_c) return p + 1;
+            if (close_c == '}') {
+                char dummy[4];
+                p = st_parse_str(p, end, dummy, sizeof(dummy));
+                if (!p) return NULL;
+                p = st_skip_ws(p, end);
+                if (p >= end || *p != ':') return NULL;
+                p++;
+            }
+            p = st_skip_json_val(p, end, depth + 1);
+            if (!p) return NULL;
+            p = st_skip_ws(p, end);
+            if (p < end && *p == ',') p++;
+        }
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+    return p;
+}
+
+static int parse_safetensors_lora(const uint8_t *map, size_t file_size,
+                                  RawLoraEntry **entries, int *n_entries, int *cap_entries,
+                                  char *err, size_t err_bytes) {
+    if (file_size < 16) {
+        set_err(err, err_bytes, "truncated Safetensors header");
+        return -1;
+    }
+    uint64_t hdr_len = (uint64_t)rd_le32(map) | ((uint64_t)rd_le32(map + 4) << 32);
+    if (hdr_len < 2 || hdr_len > (16ULL << 20) || 8ULL + hdr_len > (uint64_t)file_size) {
+        set_err(err, err_bytes, "invalid Safetensors header length");
+        return -1;
+    }
+    const char *p = (const char *)(map + 8);
+    const char *end = p + (size_t)hdr_len;
+    const uint8_t *data_base = map + 8 + (size_t)hdr_len;
+    const size_t data_avail = file_size - (8u + (size_t)hdr_len);
+
+    p = st_skip_ws(p, end);
+    if (p >= end || *p != '{') {
+        set_err(err, err_bytes, "Safetensors header is not a JSON object");
+        return -1;
+    }
+    p++;
+    for (;;) {
+        p = st_skip_ws(p, end);
+        if (p >= end) { set_err(err, err_bytes, "unterminated Safetensors header"); return -1; }
+        if (*p == '}') break;
+        char tkey[256];
+        p = st_parse_str(p, end, tkey, sizeof(tkey));
+        if (!p) { set_err(err, err_bytes, "malformed key in Safetensors header"); return -1; }
+        p = st_skip_ws(p, end);
+        if (p >= end || *p != ':') { set_err(err, err_bytes, "expected ':' in Safetensors header"); return -1; }
+        p = st_skip_ws(p + 1, end);
+
+        if (strcmp(tkey, "__metadata__") == 0) {
+            p = st_skip_json_val(p, end, 1);
+            if (!p) { set_err(err, err_bytes, "invalid __metadata__ in Safetensors header"); return -1; }
+        } else {
+            if (p >= end || *p != '{') { set_err(err, err_bytes, "expected tensor object for %s", tkey); return -1; }
+            p++;
+            char dtype_s[16] = {0};
+            int64_t shape[4] = {0};
+            int nd = 0;
+            uint64_t off0 = 0, off1 = 0;
+            int has_offs = 0;
+            for (;;) {
+                p = st_skip_ws(p, end);
+                if (p >= end) { set_err(err, err_bytes, "truncated tensor object"); return -1; }
+                if (*p == '}') { p++; break; }
+                char fk[32];
+                p = st_parse_str(p, end, fk, sizeof(fk));
+                if (!p) { set_err(err, err_bytes, "bad field in tensor object"); return -1; }
+                p = st_skip_ws(p, end);
+                if (p >= end || *p != ':') { set_err(err, err_bytes, "expected ':'"); return -1; }
+                p = st_skip_ws(p + 1, end);
+                if (strcmp(fk, "dtype") == 0) {
+                    p = st_parse_str(p, end, dtype_s, sizeof(dtype_s));
+                    if (!p) { set_err(err, err_bytes, "bad dtype string"); return -1; }
+                } else if (strcmp(fk, "shape") == 0 && p < end && *p == '[') {
+                    p++;
+                    while (p < end) {
+                        p = st_skip_ws(p, end);
+                        if (p < end && *p == ']') { p++; break; }
+                        char *ep = NULL;
+                        long long v = strtoll(p, &ep, 10);
+                        if (ep == p || v <= 0 || nd >= 4) { set_err(err, err_bytes, "bad shape in %s", tkey); return -1; }
+                        shape[nd++] = (int64_t)v;
+                        p = st_skip_ws(ep, end);
+                        if (p < end && *p == ',') p++;
+                    }
+                } else if (strcmp(fk, "data_offsets") == 0 && p < end && *p == '[') {
+                    char *ep1 = NULL, *ep2 = NULL;
+                    off0 = strtoull(p + 1, &ep1, 10);
+                    ep1 = (char *)st_skip_ws(ep1, end);
+                    if (!ep1 || ep1 >= end || *ep1 != ',') { set_err(err, err_bytes, "bad data_offsets"); return -1; }
+                    off1 = strtoull(ep1 + 1, &ep2, 10);
+                    ep2 = (char *)st_skip_ws(ep2, end);
+                    if (!ep2 || ep2 >= end || *ep2 != ']') { set_err(err, err_bytes, "bad data_offsets end"); return -1; }
+                    p = ep2 + 1;
+                    has_offs = 1;
+                } else {
+                    p = st_skip_json_val(p, end, 2);
+                    if (!p) return -1;
+                }
+                p = st_skip_ws(p, end);
+                if (p < end && *p == ',') p++;
+            }
+
+            uint32_t gtype = UINT32_MAX;
+            uint64_t elem_b = 0;
+            if      (strcmp(dtype_s, "F32") == 0)  { gtype = QWEN4_GGML_F32;  elem_b = 4; }
+            else if (strcmp(dtype_s, "F16") == 0)  { gtype = QWEN4_GGML_F16;  elem_b = 2; }
+            else if (strcmp(dtype_s, "BF16") == 0) { gtype = QWEN4_GGML_BF16; elem_b = 2; }
+            else {
+                set_err(err, err_bytes, "unsupported Safetensors LoRA dtype '%s' on %s", dtype_s, tkey);
+                return -1;
+            }
+            if (nd != 2 || !has_offs || off1 < off0 || off1 > (uint64_t)data_avail ||
+                (uint64_t)shape[0] * (uint64_t)shape[1] * elem_b != (off1 - off0)) {
+                set_err(err, err_bytes, "invalid Safetensors 2D shape or byte extent on %s", tkey);
+                return -1;
+            }
+
+            char target[128] = {0}, side = 0;
+            if (normalize_safetensors_lora_key(tkey, target, sizeof(target), &side) != 0) {
+                set_err(err, err_bytes, "unrecognized Safetensors LoRA target key '%s'", tkey);
+                return -1;
+            }
+            int idx = find_or_add_lora_entry(entries, n_entries, cap_entries, target);
+            if (idx < 0) { set_err(err, err_bytes, "out of memory"); return -1; }
+            if (side == 'a') {
+                (*entries)[idx].has_a = 1;
+                (*entries)[idx].a_ptr = data_base + (size_t)off0;
+                (*entries)[idx].a_type = gtype;
+                (*entries)[idx].a_rank = (int)shape[0];
+                (*entries)[idx].a_in_dim = (int)shape[1];
+            } else {
+                (*entries)[idx].has_b = 1;
+                (*entries)[idx].b_ptr = data_base + (size_t)off0;
+                (*entries)[idx].b_type = gtype;
+                (*entries)[idx].b_out_dim = (int)shape[0];
+                (*entries)[idx].b_rank = (int)shape[1];
+            }
+        }
+        p = st_skip_ws(p, end);
+        if (p < end && *p == ',') p++;
+    }
+    return 0;
+}
+
+static int parse_gguf_lora(const uint8_t *map, size_t file_size, float *out_alpha,
+                           RawLoraEntry **entries, int *n_entries, int *cap_entries,
+                           char *err, size_t err_bytes) {
+    GgufReader r = { map, map + file_size };
+    uint32_t magic = 0, ver = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (gr_u32(&r, &magic) || magic != QWEN4_GGUF_MAGIC || gr_u32(&r, &ver) || ver != 3u ||
+        gr_u64(&r, &n_tensors) || gr_u64(&r, &n_kv) || n_tensors == 0 || n_tensors > 16384u || n_kv > 65536u) {
+        set_err(err, err_bytes, "invalid GGUF v3 LoRA header");
+        return -1;
+    }
+    uint64_t alignment = 32;
+    for (uint64_t i = 0; i < n_kv; i++) {
+        const char *k = NULL;
+        uint64_t kl = 0;
+        uint32_t vt = 0;
+        if (gr_str_view(&r, &k, &kl) || gr_u32(&r, &vt)) {
+            set_err(err, err_bytes, "truncated GGUF LoRA KV header");
+            return -1;
+        }
+        if (key_eq(k, kl, "general.alignment")) {
+            if (gr_scalar_u64(&r, vt, &alignment) || alignment == 0 || (alignment & (alignment - 1u)) != 0) {
+                set_err(err, err_bytes, "bad GGUF LoRA alignment");
+                return -1;
+            }
+        } else if (key_eq(k, kl, "adapter.lora.alpha") || key_eq(k, kl, "adapter.lora_alpha")) {
+            if (gr_scalar_f32(&r, vt, out_alpha)) {
+                set_err(err, err_bytes, "invalid adapter.lora.alpha");
+                return -1;
+            }
+        } else {
+            if (gr_skip_val(&r, vt)) {
+                set_err(err, err_bytes, "corrupt KV entry in GGUF LoRA");
+                return -1;
+            }
+        }
+    }
+
+    typedef struct {
+        char     name[160];
+        uint32_t ndims;
+        uint64_t dims[4];
+        uint32_t type;
+        uint64_t rel_off;
+    } TmpDesc;
+
+    TmpDesc *descs = (TmpDesc *)calloc((size_t)n_tensors, sizeof(TmpDesc));
+    if (!descs) { set_err(err, err_bytes, "out of memory"); return -1; }
+
+    for (uint64_t i = 0; i < n_tensors; i++) {
+        const char *nm = NULL;
+        uint64_t nl = 0;
+        if (gr_str_view(&r, &nm, &nl) || nl == 0 || nl >= sizeof(descs[i].name) ||
+            gr_u32(&r, &descs[i].ndims) || descs[i].ndims != 2) {
+            free(descs);
+            set_err(err, err_bytes, "LoRA tensor must have valid name and 2D shape");
+            return -1;
+        }
+        memcpy(descs[i].name, nm, (size_t)nl);
+        descs[i].name[nl] = '\0';
+        for (uint32_t d = 0; d < 2; d++) {
+            if (gr_u64(&r, &descs[i].dims[d]) || descs[i].dims[d] == 0 || descs[i].dims[d] > (1ULL << 24)) {
+                free(descs);
+                set_err(err, err_bytes, "invalid LoRA tensor dimension on %s", descs[i].name);
+                return -1;
+            }
+        }
+        if (gr_u32(&r, &descs[i].type) || gr_u64(&r, &descs[i].rel_off)) {
+            free(descs);
+            set_err(err, err_bytes, "truncated LoRA tensor descriptor");
+            return -1;
+        }
+    }
+
+    size_t hdr_bytes = (size_t)(r.p - map);
+    size_t data_off = (hdr_bytes + (size_t)alignment - 1u) & ~((size_t)alignment - 1u);
+    if (data_off > file_size) {
+        free(descs);
+        set_err(err, err_bytes, "truncated GGUF LoRA before tensor payload");
+        return -1;
+    }
+
+    for (uint64_t i = 0; i < n_tensors; i++) {
+        uint64_t d4[4] = { descs[i].dims[0], descs[i].dims[1], 1, 1 };
+        uint64_t nb = qwen4_type_tensor_bytes(descs[i].type, 2, d4);
+        if (nb == 0 || descs[i].rel_off > (uint64_t)(file_size - data_off) ||
+            nb > (uint64_t)(file_size - data_off) - descs[i].rel_off) {
+            free(descs);
+            set_err(err, err_bytes, "LoRA tensor %s out of file bounds or unsupported dtype %u",
+                    descs[i].name, descs[i].type);
+            return -1;
+        }
+        size_t sl = strlen(descs[i].name);
+        int is_a = (sl > 7 && strcmp(descs[i].name + sl - 7, ".lora_a") == 0);
+        int is_b = (sl > 7 && strcmp(descs[i].name + sl - 7, ".lora_b") == 0);
+        if (!is_a && !is_b) {
+            free(descs);
+            set_err(err, err_bytes, "unexpected non-LoRA tensor '%s' in adapter", descs[i].name);
+            return -1;
+        }
+        char target[128];
+        if (sl - 7 >= sizeof(target)) { free(descs); set_err(err, err_bytes, "LoRA target name too long"); return -1; }
+        memcpy(target, descs[i].name, sl - 7);
+        target[sl - 7] = '\0';
+
+        int idx = find_or_add_lora_entry(entries, n_entries, cap_entries, target);
+        if (idx < 0) { free(descs); set_err(err, err_bytes, "out of memory"); return -1; }
+        const uint8_t *ptr = map + data_off + (size_t)descs[i].rel_off;
+        if (is_a) {
+            (*entries)[idx].has_a = 1;
+            (*entries)[idx].a_ptr = ptr;
+            (*entries)[idx].a_type = descs[i].type;
+            (*entries)[idx].a_in_dim = (int)descs[i].dims[0];
+            (*entries)[idx].a_rank = (int)descs[i].dims[1];
+        } else {
+            (*entries)[idx].has_b = 1;
+            (*entries)[idx].b_ptr = ptr;
+            (*entries)[idx].b_type = descs[i].type;
+            (*entries)[idx].b_rank = (int)descs[i].dims[0];
+            (*entries)[idx].b_out_dim = (int)descs[i].dims[1];
+        }
+    }
+    free(descs);
+    return 0;
+}
+
+void qwen4_lora_free(Qwen4LoraAdapter *a) {
+    if (!a) return;
+    if (a->pairs) {
+        for (int i = 0; i < a->n_pairs; i++) {
+            free(a->pairs[i].a_pad);
+            free(a->pairs[i].b_pad);
+        }
+        free(a->pairs);
+    }
+    memset(a, 0, sizeof(*a));
+}
+
+int qwen4_lora_load_file(const char *path,
+                         float user_scale,
+                         const Qwen4GGUF *base_gguf,
+                         Qwen4LoraAdapter *out,
+                         char *err,
+                         size_t err_bytes) {
+    if (err && err_bytes > 0) err[0] = '\0';
+    if (!out || !base_gguf || !path || !path[0]) {
+        set_err(err, err_bytes, "invalid arguments to qwen4_lora_load_file");
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!isfinite(user_scale)) {
+        set_err(err, err_bytes, "LoRA scale must be finite");
+        return -1;
+    }
+    snprintf(out->path, sizeof(out->path), "%s", path);
+    out->user_scale = user_scale;
+
+    uint8_t *map = NULL;
+    size_t file_size = 0, map_size = 0;
+    if (qwen4_map_file(path, &map, &file_size, &map_size, err, err_bytes) != 0) {
+        return -1;
+    }
+    if (file_size < 16) {
+        qwen4_unmap_file(map, map_size);
+        set_err(err, err_bytes, "LoRA adapter file is too small (%zu bytes)", file_size);
+        return -1;
+    }
+
+    RawLoraEntry *entries = NULL;
+    int n_entries = 0, cap_entries = 0;
+    float alpha = 0.0f;
+    int prc = 0;
+
+    if (rd_le32(map) == QWEN4_GGUF_MAGIC) {
+        prc = parse_gguf_lora(map, file_size, &alpha, &entries, &n_entries, &cap_entries, err, err_bytes);
+    } else {
+        prc = parse_safetensors_lora(map, file_size, &entries, &n_entries, &cap_entries, err, err_bytes);
+    }
+    if (prc != 0 || n_entries == 0) {
+        if (prc == 0) set_err(err, err_bytes, "LoRA adapter contains zero tensor pairs");
+        free(entries);
+        qwen4_unmap_file(map, map_size);
+        return -1;
+    }
+
+    out->alpha = alpha;
+    out->pairs = (Qwen4LoraPair *)calloc((size_t)n_entries, sizeof(Qwen4LoraPair));
+    if (!out->pairs) {
+        free(entries);
+        qwen4_unmap_file(map, map_size);
+        set_err(err, err_bytes, "out of memory allocating LoRA pairs");
+        return -1;
+    }
+    out->n_pairs = n_entries;
+
+    float *row_tmp = NULL;
+    size_t row_tmp_cap = 0;
+
+    for (int i = 0; i < n_entries; i++) {
+        const RawLoraEntry *e = &entries[i];
+        if (!e->has_a || !e->has_b) {
+            set_err(err, err_bytes, "incomplete LoRA pair for '%s' (missing %s)",
+                    e->target, !e->has_a ? "lora_a" : "lora_b");
+            goto fail;
+        }
+        if (e->a_rank != e->b_rank || e->a_rank < 1 || e->a_rank > 1024) {
+            set_err(err, err_bytes, "LoRA rank mismatch or out-of-range on '%s' (a_rank=%d, b_rank=%d)",
+                    e->target, e->a_rank, e->b_rank);
+            goto fail;
+        }
+        const Qwen4Tensor *base_t = find_base_linear_tensor(base_gguf, e->target);
+        if (!base_t) {
+            set_err(err, err_bytes, "LoRA target '%s' [in=%d, out=%d] does not exist in loaded %s trunk",
+                    e->target, e->a_in_dim, e->b_out_dim, base_gguf->hp.name[0] ? base_gguf->hp.name : "qwen4exp");
+            goto fail;
+        }
+        int exp_in = (int)base_t->dims[0];
+        int exp_out = (int)base_t->dims[1];
+        if (e->a_in_dim != exp_in || e->b_out_dim != exp_out) {
+            set_err(err, err_bytes, "LoRA dimension mismatch on '%s': adapter [%d -> %d] vs model [%d -> %d]",
+                    e->target, e->a_in_dim, e->b_out_dim, exp_in, exp_out);
+            goto fail;
+        }
+
+        int r = e->a_rank;
+        int r_pad = ((r + 31) / 32) * 32;
+        Qwen4LoraPair *dst = &out->pairs[i];
+        snprintf(dst->target_name, sizeof(dst->target_name), "%s", e->target);
+        dst->in_dim = exp_in;
+        dst->out_dim = exp_out;
+        dst->rank = r;
+        dst->rank_pad = r_pad;
+        if (r_pad > out->max_rank_pad) out->max_rank_pad = r_pad;
+
+        size_t a_elems = (size_t)r_pad * (size_t)exp_in;
+        size_t b_elems = (size_t)exp_out * (size_t)r_pad;
+        dst->a_pad = (float *)calloc(a_elems, sizeof(float));
+        dst->b_pad = (float *)calloc(b_elems, sizeof(float));
+        if (!dst->a_pad || !dst->b_pad) {
+            set_err(err, err_bytes, "out of memory allocating padded LoRA matrices");
+            goto fail;
+        }
+
+        uint64_t a_row_bytes = qwen4_type_row_bytes(e->a_type, (uint64_t)exp_in);
+        uint64_t b_row_bytes = qwen4_type_row_bytes(e->b_type, (uint64_t)r);
+        if (a_row_bytes == 0 || b_row_bytes == 0) {
+            set_err(err, err_bytes, "unsupported LoRA quantization row layout on '%s'", e->target);
+            goto fail;
+        }
+
+        for (int ri = 0; ri < r; ri++) {
+            float *arow = dst->a_pad + (size_t)ri * (size_t)exp_in;
+            if (qwen4_dequant_row_f32(e->a_type, e->a_ptr + (uint64_t)ri * a_row_bytes, arow, exp_in) != 0) {
+                set_err(err, err_bytes, "failed to dequantize LoRA A row on '%s'", e->target);
+                goto fail;
+            }
+            for (int c = 0; c < exp_in; c++) {
+                if (!isfinite(arow[c])) {
+                    set_err(err, err_bytes, "non-finite weight in LoRA A on '%s'", e->target);
+                    goto fail;
+                }
+            }
+        }
+
+        if ((size_t)r > row_tmp_cap) {
+            float *np = (float *)realloc(row_tmp, (size_t)r * sizeof(float));
+            if (!np) { set_err(err, err_bytes, "out of memory"); goto fail; }
+            row_tmp = np;
+            row_tmp_cap = (size_t)r;
+        }
+        float eff_scale = user_scale * ((alpha > 0.0f) ? (alpha / (float)r) : 1.0f);
+        for (int oi = 0; oi < exp_out; oi++) {
+            if (qwen4_dequant_row_f32(e->b_type, e->b_ptr + (uint64_t)oi * b_row_bytes, row_tmp, r) != 0) {
+                set_err(err, err_bytes, "failed to dequantize LoRA B row on '%s'", e->target);
+                goto fail;
+            }
+            float *brow = dst->b_pad + (size_t)oi * (size_t)r_pad;
+            for (int ri = 0; ri < r; ri++) {
+                float v = row_tmp[ri] * eff_scale;
+                if (!isfinite(v)) {
+                    set_err(err, err_bytes, "non-finite weight in LoRA B on '%s'", e->target);
+                    goto fail;
+                }
+                brow[ri] = v;
+            }
+        }
+
+        out->total_gpu_bytes += (uint64_t)(a_elems + b_elems) * sizeof(float);
+    }
+
+    free(row_tmp);
+    free(entries);
+    qwen4_unmap_file(map, map_size);
+    return 0;
+
+fail:
+    free(row_tmp);
+    free(entries);
+    qwen4_unmap_file(map, map_size);
+    qwen4_lora_free(out);
+    return -1;
 }

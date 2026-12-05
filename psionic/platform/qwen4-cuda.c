@@ -15,6 +15,7 @@
 
 #include "qwen4-engine.h"
 #include "cuda-host.h"
+#include "qwen4-coax-bundle.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -26,8 +27,12 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
+#include <dlfcn.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <dirent.h>
+#endif
 #endif
 
 #define Q4_MAX_BATCH       16
@@ -415,6 +420,17 @@ struct Qwen4Session {
     Qwen4PrefillProgressFn prefill_progress_cb;
     void                  *prefill_progress_ctx;
 
+    /* Optional runtime low-rank LoRA overlay */
+    PcBuffer               d_lora_w;
+    PcBuffer               d_lora_r;
+    uint64_t               lora_gpu_bytes;
+    void                  *lora_binds;
+    int                    n_lora_binds;
+    int                    lora_in_dispatch;
+    char                   active_lora_id[128];
+    char                   active_lora_path[1024];
+    float                  active_lora_scale;
+
     char              error[512];
 };
 
@@ -627,28 +643,226 @@ const char *qwen4_backend_name(const Qwen4Session *s) {
     return "psionic-cuda";
 }
 
+static const char *q4_cuda_diag_str(coax_t_Qwen4HwDiag d) {
+    switch (d) {
+        case COAX_Qwen4HwDiag_driver_too_old:                      return "driver_too_old";
+        case COAX_Qwen4HwDiag_wsl_windows_driver_required:         return "wsl_windows_driver_required";
+        case COAX_Qwen4HwDiag_unsupported_gpu_vendor_amd_apu:      return "unsupported_gpu_vendor_amd_apu";
+        case COAX_Qwen4HwDiag_unsupported_gpu_vendor_amd_discrete: return "unsupported_gpu_vendor_amd_discrete";
+        case COAX_Qwen4HwDiag_unsupported_gpu_vendor_intel_arc:    return "unsupported_gpu_vendor_intel_arc";
+        case COAX_Qwen4HwDiag_sm_unsupported:                      return "sm_unsupported";
+        case COAX_Qwen4HwDiag_missing_kernels:                     return "missing_kernels";
+        default:                                                   return "none";
+    }
+}
+
+static const char *q4_cuda_vendor_str(int64_t v) {
+    switch (v) {
+        case 1:  return "apple";
+        case 2:  return "nvidia";
+        case 3:  return "amd";
+        case 4:  return "intel";
+        default: return "unknown";
+    }
+}
+
+static const char *q4_cuda_link_str(int64_t lk) {
+    switch (lk) {
+        case 4:  return "uma";
+        case 3:  return "nvlink";
+        case 2:  return "pcie_p2p";
+        case 1:  return "pcie";
+        default: return "none";
+    }
+}
+
+static int q4_detect_wsl(void) {
+#ifdef __linux__
+    FILE *f = fopen("/proc/sys/kernel/osrelease", "r");
+    if (!f) return 0;
+    char buf[256] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1u, f);
+    fclose(f);
+    buf[n] = '\0';
+    return (strstr(buf, "microsoft") != NULL || strstr(buf, "WSL") != NULL) ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+static int q4_probe_nvidia_driver_str(char *out_ver, size_t cap, int *out_major) {
+    if (out_ver && cap > 0) out_ver[0] = '\0';
+    if (out_major) *out_major = 0;
+
+    void *nvml = NULL;
+#ifdef _WIN32
+    nvml = (void *)LoadLibraryA("nvml.dll");
+#else
+    const char *nvml_paths[] = {
+        "libnvidia-ml.so.1",
+        "/usr/lib/wsl/lib/libnvidia-ml.so.1",
+        "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
+        "/usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1",
+        "/run/opengl-driver/lib/libnvidia-ml.so.1"
+    };
+    for (size_t i = 0; i < sizeof(nvml_paths) / sizeof(nvml_paths[0]) && !nvml; i++) {
+        nvml = dlopen(nvml_paths[i], RTLD_NOW | RTLD_LOCAL);
+    }
+#endif
+    if (nvml) {
+#ifdef _WIN32
+        int (*fn_init)(void) = (int (*)(void))(uintptr_t)GetProcAddress((HMODULE)nvml, "nvmlInit_v2");
+        int (*fn_ver)(char *, unsigned) = (int (*)(char *, unsigned))(uintptr_t)GetProcAddress((HMODULE)nvml, "nvmlSystemGetDriverVersion");
+#else
+        int (*fn_init)(void) = (int (*)(void))dlsym(nvml, "nvmlInit_v2");
+        int (*fn_ver)(char *, unsigned) = (int (*)(char *, unsigned))dlsym(nvml, "nvmlSystemGetDriverVersion");
+#endif
+        char vbuf[80] = {0};
+        if (fn_init && fn_ver && fn_init() == 0 && fn_ver(vbuf, (unsigned)(sizeof(vbuf) - 1u)) == 0 && vbuf[0]) {
+            if (out_ver && cap > 0) snprintf(out_ver, cap, "%s", vbuf);
+            if (out_major) *out_major = atoi(vbuf);
+#ifdef _WIN32
+            FreeLibrary((HMODULE)nvml);
+#else
+            dlclose(nvml);
+#endif
+            return 1;
+        }
+#ifdef _WIN32
+        FreeLibrary((HMODULE)nvml);
+#else
+        dlclose(nvml);
+#endif
+    }
+
+#ifdef __linux__
+    FILE *f = fopen("/proc/driver/nvidia/version", "r");
+    if (f) {
+        char line[256] = {0};
+        if (fgets(line, sizeof(line), f)) {
+            const char *p = line;
+            while (*p) {
+                if ((*p >= '3' && *p <= '9') && (p[1] >= '0' && p[1] <= '9') &&
+                    (p[2] >= '0' && p[2] <= '9') && p[3] == '.') {
+                    char vbuf[64] = {0};
+                    size_t w = 0;
+                    while (p[w] && ((p[w] >= '0' && p[w] <= '9') || p[w] == '.') && w + 1u < sizeof(vbuf)) {
+                        vbuf[w] = p[w];
+                        w++;
+                    }
+                    vbuf[w] = '\0';
+                    if (out_ver && cap > 0) snprintf(out_ver, cap, "%s", vbuf);
+                    if (out_major) *out_major = atoi(vbuf);
+                    fclose(f);
+                    return 1;
+                }
+                p++;
+            }
+        }
+        fclose(f);
+    }
+#endif
+    return 0;
+}
+
+typedef struct {
+    char name[128];
+    char pci_id[16];
+} Q4RawDevLabels;
+
+#ifdef __linux__
+static int64_t q4_sysfs_read_u64(const char *path, int hex_mode) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    char buf[64] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1u, f);
+    fclose(f);
+    if (n == 0) return -1;
+    buf[n] = '\0';
+    unsigned long long v = strtoull(buf, NULL, hex_mode ? 0 : 10);
+    return (int64_t)v;
+}
+
+static void q4_probe_linux_drm_non_nvidia(coax_t_Qwen4HwRawDevice *raw, Q4RawDevLabels *lbl,
+                                          int *io_cnt, int max_cnt) {
+    DIR *d = opendir("/sys/class/drm");
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && *io_cnt < max_cnt) {
+        if (strncmp(de->d_name, "card", 4) != 0 || strchr(de->d_name, '-') != NULL) continue;
+        char p_ven[320], p_dev[320], p_vt[320], p_vu[320], p_gt[320], p_gm[320];
+        snprintf(p_ven, sizeof(p_ven), "/sys/class/drm/%s/device/vendor", de->d_name);
+        snprintf(p_dev, sizeof(p_dev), "/sys/class/drm/%s/device/device", de->d_name);
+        int64_t ven = q4_sysfs_read_u64(p_ven, 1);
+        int64_t dev = q4_sysfs_read_u64(p_dev, 1);
+        if (ven != 0x1002 && ven != 0x8086) continue; /* Only AMD (0x1002) & Intel (0x8086); NVIDIA handled via CUDA */
+
+        int idx = (*io_cnt)++;
+        memset(&raw[idx], 0, sizeof(raw[idx]));
+        memset(&lbl[idx], 0, sizeof(lbl[idx]));
+        raw[idx].vendor = (ven == 0x1002) ? 3 : 4;
+        raw[idx].interconnect = 1; /* PCIe */
+        snprintf(lbl[idx].pci_id, sizeof(lbl[idx].pci_id), "0x%04llx", (unsigned long long)(dev > 0 ? dev : 0));
+        snprintf(lbl[idx].name, sizeof(lbl[idx].name), "%s GPU (%s)",
+                 (ven == 0x1002) ? "AMD Radeon" : "Intel", lbl[idx].pci_id);
+
+        snprintf(p_vt, sizeof(p_vt), "/sys/class/drm/%s/device/mem_info_vram_total", de->d_name);
+        snprintf(p_vu, sizeof(p_vu), "/sys/class/drm/%s/device/mem_info_vram_used", de->d_name);
+        snprintf(p_gt, sizeof(p_gt), "/sys/class/drm/%s/device/mem_info_gtt_total", de->d_name);
+        snprintf(p_gm, sizeof(p_gm), "/sys/class/drm/%s/device/gpu_metrics", de->d_name);
+
+        int64_t vt_b = q4_sysfs_read_u64(p_vt, 0);
+        int64_t vu_b = q4_sysfs_read_u64(p_vu, 0);
+        int64_t gt_b = q4_sysfs_read_u64(p_gt, 0);
+        if (vt_b > 0) {
+            raw[idx].raw_vram_total_mb = vt_b / (1024LL * 1024LL);
+            int64_t used_mb = (vu_b > 0) ? (vu_b / (1024LL * 1024LL)) : 0;
+            raw[idx].raw_vram_free_mb = (raw[idx].raw_vram_total_mb > used_mb) ? (raw[idx].raw_vram_total_mb - used_mb) : 0;
+        }
+        if (gt_b > 0) raw[idx].gtt_mb = gt_b / (1024LL * 1024LL);
+
+        FILE *f_gm = fopen(p_gm, "rb");
+        if (f_gm) {
+            uint8_t hdr[4] = {0};
+            if (fread(hdr, 1, 4, f_gm) == 4) {
+                raw[idx].amdgpu_metrics_format = (int64_t)hdr[2];
+                if (hdr[2] == 2 || hdr[2] == 3) raw[idx].integrated_igpu = 1;
+            }
+            fclose(f_gm);
+        }
+    }
+    closedir(d);
+}
+#endif
+
 int qwen4_probe_hw(Qwen4HwProbe *out) {
     if (!out) return 1;
     memset(out, 0, sizeof *out);
+    out->schema_version = 2;
+    int is_wsl = q4_detect_wsl();
+#ifdef _WIN32
+    snprintf(out->platform, sizeof out->platform, "windows");
+#elif defined(__linux__)
+    snprintf(out->platform, sizeof out->platform, "%s", is_wsl ? "wsl2" : "linux");
+#elif defined(__APPLE__)
+    snprintf(out->platform, sizeof out->platform, "macos");
+#else
+    snprintf(out->platform, sizeof out->platform, "unknown");
+#endif
+#if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
+    snprintf(out->arch, sizeof out->arch, "arm64");
+    int is_arm_soc = 1;
+#elif defined(__x86_64__) || defined(_M_X64)
+    snprintf(out->arch, sizeof out->arch, "x86_64");
+    int is_arm_soc = 0;
+#else
+    snprintf(out->arch, sizeof out->arch, "unknown");
+    int is_arm_soc = 0;
+#endif
+
     snprintf(out->backend, sizeof out->backend, "psionic-cuda");
     out->system_ram_mb = q4_host_ram_mb();
-
-    PcDeviceInfo info;
-    memset(&info, 0, sizeof info);
-    PcStatus st = pc_open(&info);
-    if (st != PC_OK) {
-        snprintf(out->backend, sizeof out->backend, "none");
-        snprintf(out->error, sizeof out->error, "%s", pc_log());
-        return 1;
-    }
-
-    snprintf(out->device_name, sizeof out->device_name, "%s", info.name);
-    out->gpu_vram_total_mb = (int64_t)(info.total_bytes / (1024ULL * 1024ULL));
-    out->gpu_vram_free_mb  = (int64_t)(info.free_bytes / (1024ULL * 1024ULL));
-    out->working_set_mb    = out->gpu_vram_free_mb;
-    out->sm_major          = info.major;
-    out->sm_minor          = info.minor;
-    out->has_nvrtc         = pc_has_nvrtc();
+    out->has_nvrtc     = pc_has_nvrtc();
 
     char edir[1024];
     if (q4_exe_dir(edir, sizeof edir)) {
@@ -659,13 +873,215 @@ int qwen4_probe_hw(Qwen4HwProbe *out) {
     if (!out->has_ptx && q4_is_valid_ptxb_file("psionic/build/qwen4-kernels-cuda.ptxb")) out->has_ptx = 1;
     if (!out->has_ptx && q4_is_valid_ptxb_file("qwen4-kernels-cuda.ptxb")) out->has_ptx = 1;
 
-    int sm = info.major * 10 + info.minor;
-    if (sm < 75) {
-        snprintf(out->error, sizeof out->error, "NVIDIA sm_%d unsupported (requires Turing sm_75+)", sm);
+    int drv_major = 0;
+    (void)q4_probe_nvidia_driver_str(out->driver_version, sizeof out->driver_version, &drv_major);
+
+    coax_t_Qwen4HwRawDevice raw_devs[QWEN4_HW_MAX_DEVICES];
+    Q4RawDevLabels labels[QWEN4_HW_MAX_DEVICES];
+    memset(raw_devs, 0, sizeof raw_devs);
+    memset(labels, 0, sizeof labels);
+    int raw_cnt = 0;
+
+    /* Enumerate all CUDA GPUs via libcuda/nvcuda driver entry points (falling back to single-device pc_open). */
+    void *cuda_lib = NULL;
+#ifdef _WIN32
+    cuda_lib = (void *)LoadLibraryA("nvcuda.dll");
+#else
+    const char *cpaths[] = {
+        "libcuda.so.1",
+        "/usr/lib/wsl/lib/libcuda.so.1",
+        "/run/opengl-driver/lib/libcuda.so.1",
+        "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+        "/usr/lib/aarch64-linux-gnu/libcuda.so.1"
+    };
+    for (size_t i = 0; i < sizeof(cpaths) / sizeof(cpaths[0]) && !cuda_lib; i++) {
+        cuda_lib = dlopen(cpaths[i], RTLD_NOW | RTLD_LOCAL);
+    }
+#endif
+    if (cuda_lib) {
+#ifdef _WIN32
+        #define Q4_CSYM(fn) (void *)(uintptr_t)GetProcAddress((HMODULE)cuda_lib, (fn))
+#else
+        #define Q4_CSYM(fn) dlsym(cuda_lib, (fn))
+#endif
+        int (*fn_init)(unsigned) = (int (*)(unsigned))Q4_CSYM("cuInit");
+        int (*fn_drv_ver)(int *) = (int (*)(int *))Q4_CSYM("cuDriverGetVersion");
+        int (*fn_cnt)(int *) = (int (*)(int *))Q4_CSYM("cuDeviceGetCount");
+        int (*fn_get)(int *, int) = (int (*)(int *, int))Q4_CSYM("cuDeviceGet");
+        int (*fn_name)(char *, int, int) = (int (*)(char *, int, int))Q4_CSYM("cuDeviceGetName");
+        int (*fn_attr)(int *, int, int) = (int (*)(int *, int, int))Q4_CSYM("cuDeviceGetAttribute");
+        int (*fn_tot)(size_t *, int) = (int (*)(size_t *, int))Q4_CSYM("cuDeviceTotalMem_v2");
+        int (*fn_ctx_ret)(void **, int) = (int (*)(void **, int))Q4_CSYM("cuDevicePrimaryCtxRetain");
+        int (*fn_ctx_rel)(int) = (int (*)(int))Q4_CSYM("cuDevicePrimaryCtxRelease_v2");
+        int (*fn_ctx_set)(void *) = (int (*)(void *))Q4_CSYM("cuCtxSetCurrent");
+        int (*fn_mem_info)(size_t *, size_t *) = (int (*)(size_t *, size_t *))Q4_CSYM("cuMemGetInfo_v2");
+        int (*fn_p2p)(int *, int, int) = (int (*)(int *, int, int))Q4_CSYM("cuDeviceCanAccessPeer");
+        #undef Q4_CSYM
+
+        if (fn_init && fn_init(0) == 0) {
+            int cuda_rt_ver = 0;
+            if (fn_drv_ver && fn_drv_ver(&cuda_rt_ver) == 0 && drv_major == 0) {
+                /* Fallback mapping from CUDA toolkit driver API version (e.g. 12080 -> >= 570, 12020 -> >= 535) */
+                if (cuda_rt_ver >= 12080) drv_major = 570;
+                else if (cuda_rt_ver >= 12000) drv_major = 535;
+                if (!out->driver_version[0]) {
+                    snprintf(out->driver_version, sizeof out->driver_version, "CUDA %d.%d",
+                             cuda_rt_ver / 1000, (cuda_rt_ver % 1000) / 10);
+                }
+            }
+            int ndev = 0;
+            if (fn_cnt && fn_cnt(&ndev) == 0 && ndev > 0) {
+                if (ndev > QWEN4_HW_MAX_DEVICES) ndev = QWEN4_HW_MAX_DEVICES;
+                int dev_handles[QWEN4_HW_MAX_DEVICES] = {0};
+                for (int di = 0; di < ndev; di++) {
+                    if (!fn_get || fn_get(&dev_handles[di], di) != 0) dev_handles[di] = di;
+                }
+                for (int di = 0; di < ndev && raw_cnt < QWEN4_HW_MAX_DEVICES; di++) {
+                    int dh = dev_handles[di];
+                    int idx = raw_cnt++;
+                    raw_devs[idx].vendor = 2; /* QWEN4_HW_VENDOR_NVIDIA */
+                    if (fn_name) fn_name(labels[idx].name, (int)sizeof(labels[idx].name), dh);
+                    int maj = 0, min = 0, integ = 0, pci_dev = 0, managed = 0;
+                    if (fn_attr) {
+                        (void)fn_attr(&maj, 75, dh);     /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR */
+                        (void)fn_attr(&min, 76, dh);     /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR */
+                        (void)fn_attr(&integ, 18, dh);   /* CU_DEVICE_ATTRIBUTE_INTEGRATED */
+                        (void)fn_attr(&pci_dev, 34, dh); /* CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID */
+                        (void)fn_attr(&managed, 83, dh); /* CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY */
+                    }
+                    snprintf(labels[idx].pci_id, sizeof(labels[idx].pci_id), "0x%04x", (unsigned)(pci_dev & 0xffff));
+                    raw_devs[idx].sm_major = maj;
+                    raw_devs[idx].sm_minor = min;
+                    raw_devs[idx].integrated_igpu = (integ != 0 && !is_arm_soc);
+                    raw_devs[idx].unified_hint = (is_arm_soc || integ != 0 ||
+                                                  strstr(labels[idx].name, "GB10") != NULL ||
+                                                  strstr(labels[idx].name, "GB200") != NULL ||
+                                                  strstr(labels[idx].name, "GH200") != NULL ||
+                                                  strstr(labels[idx].name, "Orin") != NULL ||
+                                                  strstr(labels[idx].name, "Thor") != NULL);
+                    (void)managed;
+
+                    size_t tot_b = 0, free_b = 0;
+                    int got_mem = 0;
+                    if (fn_ctx_ret && fn_ctx_set && fn_mem_info) {
+                        void *ctx = NULL;
+                        if (fn_ctx_ret(&ctx, dh) == 0 && ctx && fn_ctx_set(ctx) == 0) {
+                            if (fn_mem_info(&free_b, &tot_b) == 0) got_mem = 1;
+                            if (fn_ctx_rel) (void)fn_ctx_rel(dh);
+                        }
+                    }
+                    if (!got_mem && fn_tot && fn_tot(&tot_b, dh) == 0) {
+                        free_b = tot_b;
+                    }
+                    raw_devs[idx].raw_vram_total_mb = (int64_t)(tot_b / (1024ULL * 1024ULL));
+                    raw_devs[idx].raw_vram_free_mb  = (int64_t)(free_b / (1024ULL * 1024ULL));
+
+                    int link = raw_devs[idx].unified_hint ? 4 : 1; /* UMA vs PCIe */
+                    if (ndev > 1 && fn_p2p) {
+                        for (int pj = 0; pj < ndev; pj++) {
+                            if (pj == di) continue;
+                            int can = 0;
+                            if (fn_p2p(&can, dh, dev_handles[pj]) == 0 && can != 0) {
+                                link = 2; /* pcie_p2p */
+                                break;
+                            }
+                        }
+                    }
+                    raw_devs[idx].interconnect = link;
+                }
+            }
+        }
+#ifdef _WIN32
+        FreeLibrary((HMODULE)cuda_lib);
+#else
+        dlclose(cuda_lib);
+#endif
+    }
+
+    if (raw_cnt == 0) {
+        PcDeviceInfo info;
+        memset(&info, 0, sizeof info);
+        if (pc_open(&info) == PC_OK) {
+            raw_devs[0].vendor = 2;
+            raw_devs[0].raw_vram_total_mb = (int64_t)(info.total_bytes / (1024ULL * 1024ULL));
+            raw_devs[0].raw_vram_free_mb  = (int64_t)(info.free_bytes / (1024ULL * 1024ULL));
+            raw_devs[0].sm_major = info.major;
+            raw_devs[0].sm_minor = info.minor;
+            raw_devs[0].unified_hint = is_arm_soc ? 1 : 0;
+            raw_devs[0].interconnect = is_arm_soc ? 4 : 1;
+            snprintf(labels[0].name, sizeof labels[0].name, "%s", info.name);
+            snprintf(labels[0].pci_id, sizeof labels[0].pci_id, "0x0000");
+            if (drv_major == 0 && info.driver_version >= 12080) drv_major = 570;
+            else if (drv_major == 0 && info.driver_version >= 12000) drv_major = 535;
+            raw_cnt = 1;
+        }
+    }
+
+#ifdef __linux__
+    q4_probe_linux_drm_non_nvidia(raw_devs, labels, &raw_cnt, QWEN4_HW_MAX_DEVICES);
+#endif
+
+    if (raw_cnt == 0) {
+        snprintf(out->backend, sizeof out->backend, "none");
+        snprintf(out->error, sizeof out->error, "%s", pc_log()[0] ? pc_log() : "no GPU devices detected");
         return 1;
     }
-    if (!out->has_ptx && !out->has_nvrtc) {
-        snprintf(out->error, sizeof out->error, "neither precompiled .ptxb nor libnvrtc found");
+
+    coax_rv_t_Qwen4HwRawDevice rview = { raw_devs, raw_cnt };
+    coax_t_Qwen4HwTopologyEval topo = q4_hw_evaluate_topology(
+        rview, out->system_ram_mb, drv_major, is_wsl != 0, out->has_ptx != 0, out->has_nvrtc != 0);
+
+    out->cuda_driver_floor_ok = topo.cuda_driver_floor_ok ? 1 : 0;
+
+    /* Map back non-excluded raw devices to their labels in order! */
+    int raw_non_excl = 0;
+    out->n_devices = (int)topo.device_count;
+    for (int r = 0; r < raw_cnt && raw_non_excl < (int)topo.device_count; r++) {
+        /* Reconstruct inclusion match: phantom NPU/0-VRAM alongside discrete is skipped by q4_hw_evaluate_topology */
+        const coax_t_Qwen4HwDeviceEval *ev = &topo.devices.e[raw_non_excl];
+        if (raw_devs[r].vendor != ev->vendor) continue;
+        Qwen4HwDevice *dv = &out->devices[raw_non_excl];
+        dv->index = raw_non_excl;
+        snprintf(dv->vendor, sizeof dv->vendor, "%s", q4_cuda_vendor_str(ev->vendor));
+        snprintf(dv->name, sizeof dv->name, "%s", labels[r].name[0] ? labels[r].name : "GPU");
+        snprintf(dv->pci_device_id, sizeof dv->pci_device_id, "%s", labels[r].pci_id[0] ? labels[r].pci_id : "0x0000");
+        snprintf(dv->memory_type, sizeof dv->memory_type, "%s", ev->memory_type == 1 ? "unified" : "discrete");
+        dv->vram_total_mb = ev->vram_total_mb;
+        dv->vram_free_mb = ev->vram_free_mb;
+        dv->vram_used_by_others_mb = ev->vram_used_by_others_mb;
+        dv->contention_warning = ev->contention_warning ? 1 : 0;
+        dv->sm_major = (int)ev->sm_major;
+        dv->sm_minor = (int)ev->sm_minor;
+        dv->apple_family = (int)ev->apple_family;
+        dv->integrated_igpu = ev->integrated_igpu ? 1 : 0;
+        snprintf(dv->interconnect, sizeof dv->interconnect, "%s", q4_cuda_link_str(ev->interconnect));
+        dv->interconnect_rank = (int)ev->interconnect_rank;
+        dv->supported_by_engine = ev->supported_by_engine ? 1 : 0;
+        snprintf(dv->diagnostic_code, sizeof dv->diagnostic_code, "%s", q4_cuda_diag_str(ev->diagnostic));
+        raw_non_excl++;
+    }
+
+    int pidx = (topo.primary_index >= 0 && topo.primary_index < topo.device_count) ? (int)topo.primary_index : 0;
+    if (out->n_devices > 0) {
+        const Qwen4HwDevice *pd = &out->devices[pidx];
+        const coax_t_Qwen4HwDeviceEval *pe = &topo.devices.e[pidx];
+        snprintf(out->device_name, sizeof out->device_name, "%s", pd->name);
+        out->unified_memory    = (pe->memory_type == 1) ? 1 : 0;
+        out->gpu_vram_total_mb = pd->vram_total_mb;
+        out->gpu_vram_free_mb  = pd->vram_free_mb;
+        out->working_set_mb    = pd->vram_free_mb;
+        out->sm_major          = pd->sm_major;
+        out->sm_minor          = pd->sm_minor;
+    }
+
+    if (!topo.ok) {
+        snprintf(out->backend, sizeof out->backend, "none");
+        if (out->n_devices > 0) {
+            snprintf(out->error, sizeof out->error, "GPU unavailable for Psionic CUDA (%s)",
+                     out->devices[pidx].diagnostic_code);
+        } else {
+            snprintf(out->error, sizeof out->error, "no supported NVIDIA GPU found");
+        }
         return 1;
     }
     if (out->gpu_vram_total_mb < 10000) {
@@ -673,12 +1089,7 @@ int qwen4_probe_hw(Qwen4HwProbe *out) {
         return 1;
     }
 
-    if (out->gpu_vram_free_mb >= 70000)      out->recommended_ctx = 262144;
-    else if (out->gpu_vram_free_mb >= 40000) out->recommended_ctx = 131072;
-    else if (out->gpu_vram_free_mb >= 28000) out->recommended_ctx = 65536;
-    else if (out->gpu_vram_free_mb >= 14000) out->recommended_ctx = 32768;
-    else                                     out->recommended_ctx = 8192;
-
+    out->recommended_ctx = (int)topo.recommended_ctx;
     out->ok = 1;
     return 0;
 }
@@ -986,6 +1397,7 @@ static void q4_free_snap(Q4PrefixSnap *sn) {
 
 void qwen4_session_close(Qwen4Session *s) {
     if (!s) return;
+    qwen4_session_unload_lora(s);
     q4_destroy_decode_graph(s);
     if (s->stream) pc_sync_stream(s->stream);
     if (s->ple_stream) pc_sync_stream(s->ple_stream);
@@ -1743,8 +2155,14 @@ int64_t                   qwen4_allocated_bytes(const Qwen4Session *s)     { ret
 
 /* ---- Core CUDA forward subroutines ---- */
 
-static int q4_launch_mm(Qwen4Session *s, const Q4GpuTensor *W, PcBuffer d_x, uint64_t x_byte_off,
-                        PcBuffer d_out, uint64_t out_byte_off, int n_tokens, float scale_out, int add_out) {
+typedef struct {
+    const Q4GpuTensor *target;
+    Q4GpuTensor        w_a;
+    Q4GpuTensor        w_b;
+} Q4CudaLoraBind;
+
+static int q4_launch_mm_raw(Qwen4Session *s, const Q4GpuTensor *W, PcBuffer d_x, uint64_t x_byte_off,
+                            PcBuffer d_out, uint64_t out_byte_off, int n_tokens, float scale_out, int add_out) {
     if (!W || !W->present || n_tokens <= 0) return 0;
     int64_t rows = W->rows;
     int64_t cols = W->cols;
@@ -1791,6 +2209,26 @@ static int q4_launch_mm(Qwen4Session *s, const Q4GpuTensor *W, PcBuffer d_x, uin
         a_view(d_out, out_byte_off, (int64_t)n_tokens * rows)
     };
     return q4_call(s, Q4K_MMVQ_NB8, rtiles * ttiles, 11, args);
+}
+
+static int q4_launch_mm(Qwen4Session *s, const Q4GpuTensor *W, PcBuffer d_x, uint64_t x_byte_off,
+                        PcBuffer d_out, uint64_t out_byte_off, int n_tokens, float scale_out, int add_out) {
+    int rc = q4_launch_mm_raw(s, W, d_x, x_byte_off, d_out, out_byte_off, n_tokens, scale_out, add_out);
+    if (rc != 0 || s->n_lora_binds <= 0 || s->lora_in_dispatch || !s->d_lora_r) return rc;
+
+    const Q4CudaLoraBind *binds = (const Q4CudaLoraBind *)s->lora_binds;
+    for (int i = 0; i < s->n_lora_binds; i++) {
+        if (binds[i].target == W) {
+            s->lora_in_dispatch = 1;
+            rc = q4_launch_mm_raw(s, &binds[i].w_a, d_x, x_byte_off, s->d_lora_r, 0, n_tokens, 1.0f, 0);
+            if (rc == 0) {
+                rc = q4_launch_mm_raw(s, &binds[i].w_b, s->d_lora_r, 0, d_out, out_byte_off, n_tokens, scale_out, 1);
+            }
+            s->lora_in_dispatch = 0;
+            break;
+        }
+    }
+    return rc;
 }
 
 static int q4_run_hc_mix(Qwen4Session *s, int n_tokens, PcBuffer d_res_in,
@@ -3819,4 +4257,205 @@ int qwen4_debug_qsa_select(Qwen4Session *s, int qsa_slot, int pos_q, int32_t *ou
             pc_sync_stream(s->stream) != PC_OK) return -1;
     }
     return cnt;
+}
+
+/* ---- Runtime Inference-Only LoRA Overlay ---- */
+
+static const Q4GpuTensor *resolve_cuda_lora_target(const Qwen4Session *s, const char *name) {
+    if (strcmp(name, "output.weight") == 0) return &s->output;
+    if (strcmp(name, "output_hc_down.weight") == 0) return &s->output_hc_down;
+    if (strcmp(name, "output_hc_up.weight") == 0) return &s->output_hc_up;
+
+    if (strncmp(name, "blk.", 4) != 0) return NULL;
+    char *ep = NULL;
+    long il = strtol(name + 4, &ep, 10);
+    if (!ep || *ep != '.' || il < 0 || il >= s->gguf.hp.n_layer_all) return NULL;
+    const char *rest = ep + 1;
+    const Q4CudaLayer *L = &s->layers[il];
+
+    if      (strcmp(rest, "hc_attn_up.weight") == 0)          return &L->hc_attn_up;
+    else if (strcmp(rest, "hc_attn_down_inject.weight") == 0) return &L->hc_attn_down_inject;
+    else if (strcmp(rest, "hc_attn_down.weight") == 0)        return &L->hc_attn_down;
+    else if (strcmp(rest, "hc_attn_inject.weight") == 0)      return &L->hc_attn_inject;
+    else if (strcmp(rest, "hc_ffn_up.weight") == 0)           return &L->hc_ffn_up;
+    else if (strcmp(rest, "hc_ffn_down_inject.weight") == 0)  return &L->hc_ffn_down_inject;
+    else if (strcmp(rest, "hc_ffn_down.weight") == 0)         return &L->hc_ffn_down;
+    else if (strcmp(rest, "hc_ffn_inject.weight") == 0)       return &L->hc_ffn_inject;
+    else if (strcmp(rest, "attn_qkv_gate.weight") == 0)       return &L->attn_qkv_gate;
+    else if (strcmp(rest, "attn_qkv.weight") == 0)            return &L->attn_qkv;
+    else if (strcmp(rest, "attn_gate.weight") == 0)           return &L->attn_gate;
+    else if (strcmp(rest, "ssm_beta_alpha.weight") == 0)      return &L->ssm_beta_alpha;
+    else if (strcmp(rest, "ssm_beta.weight") == 0)            return &L->ssm_beta;
+    else if (strcmp(rest, "ssm_alpha.weight") == 0)           return &L->ssm_alpha;
+    else if (strcmp(rest, "ssm_out.weight") == 0)             return &L->ssm_out;
+    else if (strcmp(rest, "attn_q.weight") == 0)              return &L->attn_q;
+    else if (strcmp(rest, "attn_k.weight") == 0)              return &L->attn_k;
+    else if (strcmp(rest, "attn_v.weight") == 0)              return &L->attn_v;
+    else if (strcmp(rest, "attn_output.weight") == 0)         return &L->attn_output;
+    else if (strcmp(rest, "indexer.q_proj.weight") == 0)      return &L->indexer_q_proj;
+    else if (strcmp(rest, "indexer.k_proj.weight") == 0)      return &L->indexer_k_proj;
+    else if (strcmp(rest, "ple_key.weight") == 0)             return &L->ple_key;
+    else if (strcmp(rest, "ple_value.weight") == 0)           return &L->ple_value;
+    else if (strcmp(rest, "ffn_gate_inp.weight") == 0)        return &L->ffn_gate_inp;
+    else if (strcmp(rest, "ffn_gate_shexp.weight") == 0)      return &L->ffn_gate_shexp;
+    else if (strcmp(rest, "ffn_up_shexp.weight") == 0)        return &L->ffn_up_shexp;
+    else if (strcmp(rest, "ffn_down_shexp.weight") == 0)      return &L->ffn_down_shexp;
+    else if (strcmp(rest, "ffn_gate.weight") == 0)            return &L->ffn_gate;
+    else if (strcmp(rest, "ffn_up.weight") == 0)              return &L->ffn_up;
+    else if (strcmp(rest, "ffn_down.weight") == 0)            return &L->ffn_down;
+    else if (strcmp(rest, "nextn.eh_proj.weight") == 0)       return &L->nextn_eh_proj;
+    else if (strcmp(rest, "nextn.hc_head_down.weight") == 0)  return &L->nextn_hc_head_down;
+    else if (strcmp(rest, "nextn.hc_head_up.weight") == 0)    return &L->nextn_hc_head_up;
+    return NULL;
+}
+
+void qwen4_session_unload_lora(Qwen4Session *s) {
+    if (!s) return;
+    int had_lora = (s->n_lora_binds > 0 || s->d_lora_w != 0 || s->d_lora_r != 0);
+    if (had_lora) {
+        q4_destroy_decode_graph(s);
+        if (s->stream) pc_sync_stream(s->stream);
+    }
+    s->n_lora_binds = 0;
+    s->lora_in_dispatch = 0;
+    free(s->lora_binds);
+    s->lora_binds = NULL;
+    if (s->d_lora_w) { pc_free(s->d_lora_w); s->d_lora_w = 0; }
+    if (s->d_lora_r) { pc_free(s->d_lora_r); s->d_lora_r = 0; }
+    if (s->allocated_gpu_bytes >= s->lora_gpu_bytes) s->allocated_gpu_bytes -= s->lora_gpu_bytes;
+    s->lora_gpu_bytes = 0;
+    s->active_lora_id[0] = '\0';
+    s->active_lora_path[0] = '\0';
+    s->active_lora_scale = 0.0f;
+    if (had_lora) {
+        for (int i = 0; i < Q4_MAX_SNAPS; i++) q4_free_snap(&s->snaps[i]);
+        qwen4_session_reset(s);
+    }
+}
+
+int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *lora_id,
+                            float scale, char *err, size_t err_bytes) {
+    if (err && err_bytes > 0) err[0] = '\0';
+    if (!s || !lora_path || !lora_path[0]) {
+        if (err && err_bytes > 0) snprintf(err, err_bytes, "missing session or LoRA path");
+        return -1;
+    }
+
+    Qwen4LoraAdapter ad;
+    if (qwen4_lora_load_file(lora_path, scale, &s->gguf, &ad, err, err_bytes) != 0) {
+        return -1;
+    }
+
+    Q4CudaLoraBind *binds = (Q4CudaLoraBind *)calloc((size_t)ad.n_pairs, sizeof(Q4CudaLoraBind));
+    if (!binds) {
+        qwen4_lora_free(&ad);
+        if (err && err_bytes > 0) snprintf(err, err_bytes, "out of memory allocating LoRA bindings");
+        return -1;
+    }
+
+    size_t total_w_bytes = 0;
+    for (int i = 0; i < ad.n_pairs; i++) {
+        const Q4GpuTensor *tgt = resolve_cuda_lora_target(s, ad.pairs[i].target_name);
+        if (!tgt || !tgt->present || tgt->cols != ad.pairs[i].in_dim || tgt->rows != ad.pairs[i].out_dim) {
+            free(binds);
+            qwen4_lora_free(&ad);
+            if (err && err_bytes > 0) {
+                snprintf(err, err_bytes, "LoRA target '%s' could not bind to active CUDA weight",
+                         ad.pairs[i].target_name);
+            }
+            return -1;
+        }
+        binds[i].target = tgt;
+        size_t ab = ((size_t)ad.pairs[i].rank_pad * (size_t)ad.pairs[i].in_dim * sizeof(float) + 255u) & ~(size_t)255u;
+        size_t bb = ((size_t)ad.pairs[i].out_dim * (size_t)ad.pairs[i].rank_pad * sizeof(float) + 255u) & ~(size_t)255u;
+        total_w_bytes += ab + bb;
+    }
+
+    size_t r_scr_bytes = (size_t)(Q4_MAX_BATCH * 4) * (size_t)ad.max_rank_pad * sizeof(float);
+    PcBuffer d_w = 0, d_r = 0;
+    if (pc_alloc(total_w_bytes, &d_w) != PC_OK || pc_alloc(r_scr_bytes, &d_r) != PC_OK) {
+        if (d_w) pc_free(d_w);
+        if (d_r) pc_free(d_r);
+        free(binds);
+        qwen4_lora_free(&ad);
+        if (err && err_bytes > 0) snprintf(err, err_bytes, "CUDA buffer allocation failed for LoRA adapter");
+        return -1;
+    }
+
+    size_t cur = 0;
+    for (int i = 0; i < ad.n_pairs; i++) {
+        const Qwen4LoraPair *p = &ad.pairs[i];
+        size_t a_raw = (size_t)p->rank_pad * (size_t)p->in_dim * sizeof(float);
+        size_t b_raw = (size_t)p->out_dim * (size_t)p->rank_pad * sizeof(float);
+        size_t a_al = (a_raw + 255u) & ~(size_t)255u;
+        size_t b_al = (b_raw + 255u) & ~(size_t)255u;
+
+        if (pc_upload(d_w + cur, p->a_pad, a_raw, s->stream) != PC_OK) {
+            pc_free(d_w); pc_free(d_r); free(binds); qwen4_lora_free(&ad);
+            if (err && err_bytes > 0) snprintf(err, err_bytes, "CUDA upload failed for LoRA A");
+            return -1;
+        }
+        binds[i].w_a.dev = d_w + cur;
+        binds[i].w_a.nbytes = a_raw;
+        binds[i].w_a.u16_count = (int64_t)(a_raw / 2u);
+        binds[i].w_a.qtype = QWEN4_GGML_F32;
+        binds[i].w_a.cols = p->in_dim;
+        binds[i].w_a.rows = p->rank_pad;
+        binds[i].w_a.depth = 1;
+        binds[i].w_a.row_bytes = (int64_t)p->in_dim * 4;
+        binds[i].w_a.present = 1;
+        binds[i].w_a.aliased = 1;
+        cur += a_al;
+
+        if (pc_upload(d_w + cur, p->b_pad, b_raw, s->stream) != PC_OK) {
+            pc_free(d_w); pc_free(d_r); free(binds); qwen4_lora_free(&ad);
+            if (err && err_bytes > 0) snprintf(err, err_bytes, "CUDA upload failed for LoRA B");
+            return -1;
+        }
+        binds[i].w_b.dev = d_w + cur;
+        binds[i].w_b.nbytes = b_raw;
+        binds[i].w_b.u16_count = (int64_t)(b_raw / 2u);
+        binds[i].w_b.qtype = QWEN4_GGML_F32;
+        binds[i].w_b.cols = p->rank_pad;
+        binds[i].w_b.rows = p->out_dim;
+        binds[i].w_b.depth = 1;
+        binds[i].w_b.row_bytes = (int64_t)p->rank_pad * 4;
+        binds[i].w_b.present = 1;
+        binds[i].w_b.aliased = 1;
+        cur += b_al;
+    }
+    (void)pc_sync_stream(s->stream);
+
+    qwen4_session_unload_lora(s);
+    q4_destroy_decode_graph(s);
+    s->d_lora_w = d_w;
+    s->d_lora_r = d_r;
+    s->lora_gpu_bytes = (uint64_t)(total_w_bytes + r_scr_bytes);
+    s->allocated_gpu_bytes += s->lora_gpu_bytes;
+    s->lora_binds = binds;
+    s->n_lora_binds = ad.n_pairs;
+    s->active_lora_scale = scale;
+    snprintf(s->active_lora_path, sizeof(s->active_lora_path), "%s", lora_path);
+    if (lora_id && lora_id[0]) {
+        snprintf(s->active_lora_id, sizeof(s->active_lora_id), "%s", lora_id);
+    } else {
+        const char *sl = strrchr(lora_path, '/');
+        snprintf(s->active_lora_id, sizeof(s->active_lora_id), "%s", sl ? (sl + 1) : lora_path);
+    }
+    for (int i = 0; i < Q4_MAX_SNAPS; i++) q4_free_snap(&s->snaps[i]);
+    qwen4_session_reset(s);
+    qwen4_lora_free(&ad);
+    return 0;
+}
+
+const char *qwen4_session_active_lora_id(const Qwen4Session *s) {
+    return (s && s->n_lora_binds > 0 && s->active_lora_id[0]) ? s->active_lora_id : NULL;
+}
+
+const char *qwen4_session_active_lora_path(const Qwen4Session *s) {
+    return (s && s->n_lora_binds > 0 && s->active_lora_path[0]) ? s->active_lora_path : NULL;
+}
+
+float qwen4_session_active_lora_scale(const Qwen4Session *s) {
+    return (s && s->n_lora_binds > 0) ? s->active_lora_scale : 0.0f;
 }
