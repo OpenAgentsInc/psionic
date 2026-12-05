@@ -25,6 +25,10 @@ QWEN4_MTP_MAX_HC :: 64;
 QWEN4_MTP_MAX_RING :: 1024;
 QWEN4_MTP_MAX_SSM_HIST :: 16;
 QWEN4_MTP_MAX_PLE_HIST :: 64;
+MTP_MAX_TREE_NODES :: 8;
+MTP_UNIQUE_EXPERTS_X100 :: [8]int.[800, 1503, 2170, 2818, 3460, 4072, 4670, 5248];
+MTP_BRANCH_MAX_P1 :: 0.82f32;
+MTP_BRANCH_MIN_TOP2_SUM :: 0.35f32;
 
 Qwen4MtpStatus :: enum u8 {
     ok;
@@ -127,6 +131,35 @@ Qwen4MtpSingleStep :: struct {
     mtp_bonus_pos:int;
     mtp_kv_after_prime:int;
     mtp_n_pool_after_prime:int;
+}
+
+Qwen4MtpTreeNode :: struct {
+    parent_slot:int;
+    depth:int;
+    token_id:int;
+    draft_prob:f32;
+    ancestor_mask:u32;
+}
+
+Qwen4MtpTree :: struct {
+    status:Qwen4MtpStatus;
+    n_nodes:int;
+    max_depth:int;
+    nodes:[8]Qwen4MtpTreeNode;
+}
+
+Qwen4MtpTreeVerifyResult :: struct {
+    status:Qwen4MtpStatus;
+    accepted_count:int;
+    path_len:int;
+    next_tok:int;
+    terminal_slot:int;
+    needs_kv_compact:bool;
+    used_residual_fallback:bool;
+    accepted_slots:[8]int;
+    parent_chain:[8]int;
+    committed_tokens:[9]int;
+    accept_probs:[8]f64;
 }
 
 #test "blk.40.nextn input fusion (q4_mtp_eh_fuse) matches exact qwen4exp.cpp graph_mtp per-stream math and refuses invalid inputs" {
@@ -238,6 +271,7 @@ Qwen4MtpSingleStep :: struct {
 
 #test "blk.40.nextn.hc_head_mix matches exact qwen4exp.cpp build_hc_mix output norm + low-rank SiLU/sigmoid stream mixer" {
     inf32:=1e38f32;inf32=inf32*100.0f32;
+    ninf32:=-inf32;
     nan32:=inf32-inf32;
 
     res_hc:=[16]f32.[
@@ -761,6 +795,584 @@ Qwen4MtpSingleStep :: struct {
     #assert last_plan.mtp_bonus_pos==last_single.mtp_bonus_pos;
     #assert last_plan.mtp_kv_after_prime==last_single.mtp_kv_after_prime;
     #assert last_plan.mtp_n_pool_after_prime==last_single.mtp_n_pool_after_prime;
+}
+
+#test "256-expert birthday-paradox fanout U(T) and optimal marginal speculative stopping rule (mtp_should_continue_draft)" {
+    // 1. Exact Qwen4 256-expert top-8 birthday-paradox fanout table x100 for T in 1..8:
+    want_u:=[8]int.[800,1503,2170,2818,3460,4072,4670,5248];
+    for t:1..<9 {
+        #assert mtp_expected_unique_experts_x100(t)==want_u[t-1];
+    }
+    #assert mtp_expected_unique_experts_x100(-1)==0;
+    #assert mtp_expected_unique_experts_x100(0)==0;
+    #assert mtp_expected_unique_experts_x100(9)==0;
+
+    // Strict monotonicity U(T+1) > U(T) and strict concavity (diminishing marginal MoE fanout):
+    for t:1..<8 {
+        d_cur:=mtp_expected_unique_experts_x100(t+1)-mtp_expected_unique_experts_x100(t);
+        #assert d_cur>0;
+        if t>1 {
+            d_prev:=mtp_expected_unique_experts_x100(t)-mtp_expected_unique_experts_x100(t-1);
+            #assert d_cur<d_prev;
+        }
+    }
+
+    // Cycle byte-cost helper telescoping identity: B_j - B_{j-1} == B_draft + B_moe(1)*(U(j+1)-U(j))/8
+    b_step1:=2534.2f32;
+    b_moe1:=609.5f32;
+    b_draft:=105.0f32;
+    #assert mtp_cycle_cost_bytes(0,b_step1,b_draft,b_moe1)==b_step1;
+    for j:1..<8 {
+        bj_prev:=mtp_cycle_cost_bytes(j-1,b_step1,b_draft,b_moe1);
+        bj_cur:=mtp_cycle_cost_bytes(j,b_step1,b_draft,b_moe1);
+        du:=mtp_expected_unique_experts_x100(j+1)-mtp_expected_unique_experts_x100(j);
+        want_delta:=f64(b_draft)+f64(b_moe1)*(f64(du)/800.0);
+        #assert abs((f64(bj_cur)-f64(bj_prev))-want_delta)<1e-3;
+    }
+    inf32:=1e38f32;inf32=inf32*100.0f32;
+    ninf32:=-inf32;
+    nan32:=inf32-inf32;
+    #assert mtp_cycle_cost_bytes(-1,b_step1,b_draft,b_moe1)==0.0f32;
+    #assert mtp_cycle_cost_bytes(8,b_step1,b_draft,b_moe1)==0.0f32;
+    #assert mtp_cycle_cost_bytes(1,0.0f32,b_draft,b_moe1)==0.0f32;
+    #assert mtp_cycle_cost_bytes(1,-1.0f32,b_draft,b_moe1)==0.0f32;
+    #assert mtp_cycle_cost_bytes(1,nan32,b_draft,b_moe1)==0.0f32;
+    #assert mtp_cycle_cost_bytes(1,b_step1,-0.01f32,b_moe1)==0.0f32;
+    #assert mtp_cycle_cost_bytes(1,b_step1,inf32,b_moe1)==0.0f32;
+    #assert mtp_cycle_cost_bytes(1,b_step1,b_draft,-0.01f32)==0.0f32;
+    #assert mtp_cycle_cost_bytes(1,b_step1,b_draft,nan32)==0.0f32;
+    #assert mtp_cycle_cost_bytes(1,10.0f32,0.0f32,0.0f32)==10.0f32;
+
+    // 2. (a) High-confidence coding chain (p_1 = 0.98, p_2 = 0.96 => P_2 = 0.9408, E_2 = 2.9208):
+    //    At j = 3, p_crit(3) = (2.9208 / 0.9408) * (598.695 / 3788.01875) = 0.49067 (~0.49):
+    //    continues drafting down to p_3 = 0.50 (and 0.80, whereas static 0.85 stopped prematurely!), stops at 0.49!
+    p1_code:=0.98f32;
+    p2_code:=0.96f32;
+    surv2:=p1_code*p2_code;
+    exp2:=1.0f32+p1_code+surv2;
+    b2_code:=mtp_cycle_cost_bytes(2,b_step1,b_draft,b_moe1);
+    #assert mtp_should_continue_draft(3,0.80f32,surv2,exp2,b2_code,b_draft,b_moe1);
+    #assert mtp_should_continue_draft(3,0.50f32,surv2,exp2,b2_code,b_draft,b_moe1);
+    #assert !mtp_should_continue_draft(3,0.49f32,surv2,exp2,b2_code,b_draft,b_moe1);
+
+    // Also on UD-IQ4_XS (B_step(1)=2020, B_moe(1)=534.8, B_draft=85.5 => p_crit(3)=0.5183):
+    b2_iq4:=mtp_cycle_cost_bytes(2,2020.0f32,85.5f32,534.8f32);
+    #assert mtp_should_continue_draft(3,0.52f32,surv2,exp2,b2_iq4,85.5f32,534.8f32);
+    #assert !mtp_should_continue_draft(3,0.51f32,surv2,exp2,b2_iq4,85.5f32,534.8f32);
+
+    // 3. (b) Low-confidence prose (p_1 = 0.40 => P_1 = 0.40, E_1 = 1.40) at j = 2:
+    //    With rho_moe = 0.265, r_draft = 0.060 (p_crit(2) = 0.7606 > 0.75): demands p_2 > 0.75 and stops early!
+    b1_prose:=mtp_cycle_cost_bytes(1,1.0f32,0.060f32,0.265f32);
+    #assert !mtp_should_continue_draft(2,0.75f32,0.40f32,1.40f32,b1_prose,0.060f32,0.265f32);
+    #assert mtp_should_continue_draft(2,0.77f32,0.40f32,1.40f32,b1_prose,0.060f32,0.265f32);
+
+    // 4. Exact strict-inequality tie boundary (`lhs == rhs` returns false, `lhs > rhs` returns true)
+    //    plus valid endpoints j=1, j=7, p_j=1.0, p_survive_prev=1.0, expected_tokens_prev=1.0, b_draft=0.0, b_moe_1=0.0:
+    #assert !mtp_should_continue_draft(1,0.5f32,1.0f32,2.0f32,1.0f32,0.25f32,0.0f32);
+    #assert mtp_should_continue_draft(1,0.5001f32,1.0f32,2.0f32,1.0f32,0.25f32,0.0f32);
+    #assert mtp_should_continue_draft(1,1.0f32,1.0f32,1.0f32,1.0f32,0.0f32,0.5f32);
+    #assert mtp_should_continue_draft(7,1.0f32,1.0f32,1.0f32,1.0f32,0.1f32,0.1f32);
+    #assert mtp_should_continue_draft(1,0.01f32,1.0f32,1.0f32,1.0f32,0.0f32,0.0f32);
+
+    // 5. Independent 1-unit & non-finite refusals on every parameter of mtp_should_continue_draft:
+    #assert !mtp_should_continue_draft(0,1.0f32,1.0f32,1.0f32,1.0f32,0.1f32,0.1f32);
+    #assert !mtp_should_continue_draft(8,1.0f32,1.0f32,1.0f32,1.0f32,0.1f32,0.1f32);
+    #assert !mtp_should_continue_draft(1,0.0f32,1.0f32,1.0f32,1.0f32,0.0f32,0.0f32);
+    #assert !mtp_should_continue_draft(1,-0.5f32,-0.5f32,1.0f32,10.0f32,0.1f32,0.1f32);
+    #assert !mtp_should_continue_draft(1,-0.1f32,1.0f32,1.0f32,10.0f32,0.0f32,0.0f32);
+    #assert !mtp_should_continue_draft(1,1.01f32,1.0f32,1.0f32,10.0f32,0.1f32,0.1f32);
+    #assert !mtp_should_continue_draft(1,nan32,1.0f32,1.0f32,10.0f32,0.1f32,0.1f32);
+    #assert !mtp_should_continue_draft(1,1.0f32,0.0f32,1.0f32,10.0f32,0.0f32,0.0f32);
+    #assert !mtp_should_continue_draft(1,1.0f32,-0.1f32,1.0f32,10.0f32,0.0f32,0.0f32);
+    #assert !mtp_should_continue_draft(1,1.0f32,1.01f32,1.0f32,10.0f32,0.1f32,0.1f32);
+    #assert !mtp_should_continue_draft(1,1.0f32,nan32,1.0f32,10.0f32,0.1f32,0.1f32);
+    #assert !mtp_should_continue_draft(1,0.75f32,1.0f32,0.5f32,1.0f32,1.0f32,0.0f32);
+    #assert !mtp_should_continue_draft(1,1.0f32,1.0f32,inf32,10.0f32,0.1f32,0.1f32);
+    #assert !mtp_should_continue_draft(1,1.0f32,1.0f32,1.0f32,0.0f32,0.0f32,0.0f32);
+    #assert !mtp_should_continue_draft(1,1.0f32,1.0f32,1.0f32,-1.0f32,0.0f32,0.0f32);
+    #assert !mtp_should_continue_draft(1,1.0f32,1.0f32,1.0f32,nan32,0.1f32,0.1f32);
+    #assert !mtp_should_continue_draft(1,0.1f32,1.0f32,1.0f32,1.0f32,-10.0f32,0.1f32);
+    #assert !mtp_should_continue_draft(1,1.0f32,1.0f32,1.0f32,10.0f32,inf32,0.1f32);
+    #assert !mtp_should_continue_draft(1,0.1f32,1.0f32,1.0f32,1.0f32,0.1f32,-10.0f32);
+    #assert !mtp_should_continue_draft(1,1.0f32,1.0f32,1.0f32,10.0f32,0.1f32,nan32);
+}
+
+#forall "optimal speculative stopping monotonicity and zero-confidence invariant across all steps j=1..7" j:1..<8, surv_step:1..<6, p_lo_step:0..<11, p_hi_step:0..<11 {
+    surv:=f32(surv_step)*0.2f32;
+    exp_prev:=1.0f32+f32(j-1)*surv;
+    b_prev:=mtp_cycle_cost_bytes(j-1,2020.0f32,85.5f32,534.8f32);
+
+    // p_j == 0 ALWAYS stops:
+    #assert !mtp_should_continue_draft(j,0.0f32,surv,exp_prev,b_prev,85.5f32,534.8f32);
+
+    // Monotonicity: higher p_j never turns true into false:
+    if p_lo_step<=p_hi_step {
+        p_lo:=f32(p_lo_step)*0.1f32;
+        p_hi:=f32(p_hi_step)*0.1f32;
+        go_lo:=mtp_should_continue_draft(j,p_lo,surv,exp_prev,b_prev,85.5f32,534.8f32);
+        go_hi:=mtp_should_continue_draft(j,p_hi,surv,exp_prev,b_prev,85.5f32,534.8f32);
+        if go_lo {#assert go_hi;}
+    }
+}
+
+#test "dynamic Top-2 branching policy (mtp_should_branch_top2), DAG ancestor masks (mtp_build_tree_masks), and topology builder" {
+    inf32:=1e38f32;inf32=inf32*100.0f32;
+    ninf32:=-inf32;
+    nan32:=inf32-inf32;
+
+    // 1. Canonical Qwen4 blk.40 Top-2 branch decision (`p1=0.56, p2=0.31, marginal_cost_ratio=0.18`):
+    #assert mtp_should_branch_top2(0.56f32,0.31f32,2,8,0.18f32);
+    // Near-certain linear chain (`p1 > 0.82`) suppresses branching; exact `p1 == 0.82` allows branching:
+    #assert !mtp_should_branch_top2(0.83f32,0.17f32,2,8,0.16f32);
+    #assert mtp_should_branch_top2(0.82f32,0.17f32,2,8,0.16f32);
+    // Flat high-entropy noise (`p1 + p2 < 0.35`) suppresses branching; exact IEEE-754 `p1 + p2 == 0.35` allows:
+    p_a:=0.25f32;
+    p_b:=0.35f32-0.25f32;
+    #assert mtp_should_branch_top2(p_a,p_b,2,8,0.05f32);
+    #assert !mtp_should_branch_top2(p_a,0.09f32,2,8,0.05f32);
+    // Runner-up marginal cost threshold (`p2 == marginal_cost_ratio` stops; `p2 > marginal_cost_ratio` branches):
+    #assert !mtp_should_branch_top2(0.50f32,0.18f32,2,8,0.18f32);
+    #assert mtp_should_branch_top2(0.50f32,0.1801f32,2,8,0.18f32);
+    // Exact tie `p1 == p2`, exact sum `p1 + p2 == 1.0`, `marginal_cost_ratio == 0.0`, and capacity endpoints:
+    #assert mtp_should_branch_top2(0.25f32,0.25f32,1,2,0.0f32);
+    #assert mtp_should_branch_top2(0.625f32,0.375f32,7,8,0.18f32);
+    #assert !mtp_should_branch_top2(0.25f32,0.26f32,2,8,0.18f32);
+    #assert !mtp_should_branch_top2(0.625f32,0.50f32,2,8,0.18f32);
+    #assert !mtp_should_branch_top2(0.50f32,0.25f32,0,8,0.18f32);
+    #assert !mtp_should_branch_top2(0.50f32,0.25f32,8,8,0.18f32);
+    #assert !mtp_should_branch_top2(0.50f32,0.25f32,2,2,0.18f32);
+    #assert !mtp_should_branch_top2(0.50f32,0.25f32,2,9,0.18f32);
+    #assert !mtp_should_branch_top2(0.50f32,0.25f32,2,8,-0.01f32);
+    #assert !mtp_should_branch_top2(nan32,0.25f32,2,8,0.18f32);
+    #assert !mtp_should_branch_top2(0.50f32,nan32,2,8,0.18f32);
+    #assert !mtp_should_branch_top2(0.50f32,0.25f32,2,8,nan32);
+    #assert !mtp_should_branch_top2(0.50f32,0.25f32,2,8,inf32);
+    #assert !mtp_should_branch_top2(0.50f32,0.25f32,2,8,ninf32);
+
+    // 2. Hybrid K7 (8-node) speculative tree ancestor bitmasks & topology builder:
+    //    0 (root) -> 1 -> 2 -> 3 -> 4 (primary chain, depth 0..4)
+    //             \-> 5 -> 6         (root side branch, depth 1..2)
+    //                  \-> 7         (2nd-level branch under 1: parent=1, depth=2)
+    par_k7:=[8]int.[-1,0,1,2,3,0,5,1];
+    masks:[9]u32;
+    for i:0..<9 {masks[i]=cast(u32)0xdeadbeef;}
+    #assert mtp_build_tree_masks(par_k7[..],8,masks[..]);
+    #assert masks[0]==cast(u32)0x01; // {0}
+    #assert masks[1]==cast(u32)0x03; // {0,1}
+    #assert masks[2]==cast(u32)0x07; // {0,1,2}
+    #assert masks[3]==cast(u32)0x0f; // {0,1,2,3}
+    #assert masks[4]==cast(u32)0x1f; // {0,1,2,3,4}
+    #assert masks[5]==cast(u32)0x21; // {0,5} (slots 1..4 invisible!)
+    #assert masks[6]==cast(u32)0x61; // {0,5,6}
+    #assert masks[7]==cast(u32)0x83; // {0,1,7} (slots 2..6 invisible!)
+    #assert masks[8]==cast(u32)0xdeadbeef;
+
+    // 1-node root-only tree:
+    par1:=[1]int.[-1];
+    m1:=[1]u32.[cast(u32)99];
+    #assert mtp_build_tree_masks(par1[..],1,m1[..]) && m1[0]==cast(u32)1;
+
+    // DAG/tree refusal checks leave caller out_masks untouched:
+    m_guard:=[8]u32.[7,7,7,7,7,7,7,7];
+    par9:=[9]int.[-1,0,1,2,3,4,5,6,7];
+    m_guard9:[9]u32;
+    #assert !mtp_build_tree_masks(par_k7[..],0,m_guard[..]);
+    #assert !mtp_build_tree_masks(par9[..],9,m_guard9[..]);
+    #assert !mtp_build_tree_masks(par_k7[0..<7],8,m_guard[..]);
+    #assert !mtp_build_tree_masks(par_k7[..],8,m_guard[0..<7]);
+    bad_p:=par_k7;bad_p[0]=0;
+    #assert !mtp_build_tree_masks(bad_p[..],8,m_guard[..]);
+    bad_p=par_k7;bad_p[0]=-2;
+    #assert !mtp_build_tree_masks(bad_p[..],8,m_guard[..]);
+    bad_p=par_k7;bad_p[3]=-1;
+    #assert !mtp_build_tree_masks(bad_p[..],8,m_guard[..]);
+    bad_p=par_k7;bad_p[3]=3; // self-loop!
+    #assert !mtp_build_tree_masks(bad_p[..],8,m_guard[..]);
+    bad_p=par_k7;bad_p[3]=4; // forward edge!
+    #assert !mtp_build_tree_masks(bad_p[..],8,m_guard[..]);
+    for i:0..<8 {#assert m_guard[i]==cast(u32)7;}
+
+    // Full Qwen4MtpTree topology builder:
+    toks_k7:=[8]int.[10,11,12,13,14,21,22,32];
+    probs_k7:=[8]f32.[1.0f32,0.56f32,0.88f32,0.91f32,0.79f32,0.31f32,0.84f32,0.22f32];
+    tr:=mtp_build_tree_topology(8,248320,par_k7[..],toks_k7[..],probs_k7[..]);
+    #assert tr.status==Qwen4MtpStatus.ok && tr.n_nodes==8 && tr.max_depth==4;
+    want_depths:=[8]int.[0,1,2,3,4,1,2,2];
+    for i:0..<8 {
+        #assert tr.nodes[i].parent_slot==par_k7[i];
+        #assert tr.nodes[i].depth==want_depths[i];
+        #assert tr.nodes[i].token_id==toks_k7[i];
+        #assert f32_bits(tr.nodes[i].draft_prob)==f32_bits(probs_k7[i]);
+        #assert tr.nodes[i].ancestor_mask==masks[i];
+    }
+    tk1_z:=[1]int.[0];pr1_z:=[1]f32.[0.0f32];
+    tr1:=mtp_build_tree_topology(1,1,par1[..],tk1_z[..],pr1_z[..]);
+    #assert tr1.status==Qwen4MtpStatus.ok && tr1.n_nodes==1 && tr1.max_depth==0 && tr1.nodes[0].ancestor_mask==cast(u32)1;
+
+    // Topology builder validation refusals (shape, capacity, token_range, number, duplicate sibling token):
+    #assert mtp_build_tree_topology(0,100,par_k7[..],toks_k7[..],probs_k7[..]).status==Qwen4MtpStatus.shape;
+    #assert mtp_build_tree_topology(9,100,par_k7[..],toks_k7[..],probs_k7[..]).status==Qwen4MtpStatus.shape;
+    #assert mtp_build_tree_topology(8,0,par_k7[..],toks_k7[..],probs_k7[..]).status==Qwen4MtpStatus.shape;
+    #assert mtp_build_tree_topology(8,100,par_k7[0..<7],toks_k7[..],probs_k7[..]).status==Qwen4MtpStatus.capacity;
+    #assert mtp_build_tree_topology(8,100,par_k7[..],toks_k7[0..<7],probs_k7[..]).status==Qwen4MtpStatus.capacity;
+    #assert mtp_build_tree_topology(8,100,par_k7[..],toks_k7[..],probs_k7[0..<7]).status==Qwen4MtpStatus.capacity;
+    #assert mtp_build_tree_topology(8,100,bad_p[..],toks_k7[..],probs_k7[..]).status==Qwen4MtpStatus.shape;
+    dup_sib:=toks_k7;dup_sib[5]=11; // slots 1 & 5 share parent 0 with identical token 11!
+    #assert mtp_build_tree_topology(8,100,par_k7[..],dup_sib[..],probs_k7[..]).status==Qwen4MtpStatus.shape;
+    par_adj:=[3]int.[-1,0,0];
+    tok_adj:=[3]int.[10,11,11]; // adjacent slots 1 & 2 share parent 0 with identical token 11!
+    pr_adj:=[3]f32.[1.0f32,0.5f32,0.3f32];
+    #assert mtp_build_tree_topology(3,100,par_adj[..],tok_adj[..],pr_adj[..]).status==Qwen4MtpStatus.shape;
+    bad_tk:=toks_k7;bad_tk[0]=-1;
+    #assert mtp_build_tree_topology(8,100,par_k7[..],bad_tk[..],probs_k7[..]).status==Qwen4MtpStatus.token_range;
+    bad_tk=toks_k7;bad_tk[7]=100;
+    #assert mtp_build_tree_topology(8,100,par_k7[..],bad_tk[..],probs_k7[..]).status==Qwen4MtpStatus.token_range;
+    bad_pr:=probs_k7;bad_pr[0]=-0.01f32;
+    #assert mtp_build_tree_topology(8,100,par_k7[..],toks_k7[..],bad_pr[..]).status==Qwen4MtpStatus.number;
+    bad_pr=probs_k7;bad_pr[7]=1.01f32;
+    #assert mtp_build_tree_topology(8,100,par_k7[..],toks_k7[..],bad_pr[..]).status==Qwen4MtpStatus.number;
+    bad_pr=probs_k7;bad_pr[3]=nan32;
+    #assert mtp_build_tree_topology(8,100,par_k7[..],toks_k7[..],bad_pr[..]).status==Qwen4MtpStatus.number;
+}
+
+#forall "exhaustive 5-node tree topologies satisfy reflexive-transitive-antisymmetric causal mask invariants" p2:0..<2, p3:0..<3, p4:0..<4 {
+    pars:=[5]int.[-1,0,p2,p3,p4];
+    masks:[5]u32;
+    #assert mtp_build_tree_masks(pars[..],5,masks[..]);
+    depths:[5]int;
+    depths[0]=0;
+    for i:1..<5 {depths[i]=depths[pars[i]]+1;}
+
+    for i:0..<5 {
+        mi:=masks[i];
+        // Root bit 0 and self bit i are always set; no bit above i is ever set:
+        #assert (mi&cast(u32)1)==cast(u32)1;
+        #assert ((mi>>cast(u32)i)&cast(u32)1)==cast(u32)1;
+        #assert (mi>>cast(u32)(i+1))==cast(u32)0;
+
+        pop:=0;
+        for s:0..<5 {
+            in_i:=((mi>>cast(u32)s)&cast(u32)1)!=cast(u32)0;
+            if in_i {
+                pop+=1;
+                // Transitivity: every ancestor of s is also an ancestor of i:
+                #assert (mi&masks[s])==masks[s];
+                // Anti-symmetry: if s != i and s is an ancestor of i, i is never an ancestor of s:
+                if s!=i {
+                    #assert ((masks[s]>>cast(u32)i)&cast(u32)1)==cast(u32)0;
+                }
+            }
+        }
+        #assert pop==depths[i]+1;
+    }
+}
+
+#test "lossless greedy & multi-branch residual tree verification (mtp_verify_tree_greedy & mtp_verify_tree_lossless)" {
+    // K7 (8-node) hybrid tree:
+    //   0 (tok=10)
+    //   ├── 1 (tok=11)
+    //   │   ├── 2 (tok=12) -> 3 (tok=13) -> 4 (tok=14)
+    //   │   └── 7 (tok=32)
+    //   └── 5 (tok=21) -> 6 (tok=22)
+    par_k7:=[8]int.[-1,0,1,2,3,0,5,1];
+    tok_k7:=[8]int.[10,11,12,13,14,21,22,32];
+
+    // 1a. Primary chain prefix accepted (`0 -> 1 -> 2`, slots `[0,1,2]`, `needs_kv_compact == false`):
+    arg_prim:=[8]int.[11,12,99,14,15,22,23,33];
+    rg_prim:=mtp_verify_tree_greedy(8,200,par_k7[..],tok_k7[..],arg_prim[..]);
+    #assert rg_prim.status==Qwen4MtpStatus.ok && rg_prim.accepted_count==2 && rg_prim.path_len==3;
+    #assert rg_prim.next_tok==99 && rg_prim.terminal_slot==2 && !rg_prim.needs_kv_compact && !rg_prim.used_residual_fallback;
+    #assert rg_prim.accepted_slots[0]==0 && rg_prim.accepted_slots[1]==1 && rg_prim.accepted_slots[2]==2;
+    #assert rg_prim.parent_chain[0]==-1 && rg_prim.parent_chain[1]==0 && rg_prim.parent_chain[2]==1;
+    #assert rg_prim.committed_tokens[0]==11 && rg_prim.committed_tokens[1]==12 && rg_prim.committed_tokens[2]==99;
+    #assert rg_prim.accept_probs[1]==1.0 && rg_prim.accept_probs[2]==1.0;
+
+    // 1b. Root side-branch rescue (`0 -> 5 -> 6`, bonus 77 from slot 6; `needs_kv_compact == true`!):
+    arg_side:=[8]int.[21,12,13,14,15,22,77,33];
+    rg_side:=mtp_verify_tree_greedy(8,200,par_k7[..],tok_k7[..],arg_side[..]);
+    #assert rg_side.status==Qwen4MtpStatus.ok && rg_side.accepted_count==2 && rg_side.path_len==3;
+    #assert rg_side.next_tok==77 && rg_side.terminal_slot==6 && rg_side.needs_kv_compact;
+    #assert rg_side.accepted_slots[0]==0 && rg_side.accepted_slots[1]==5 && rg_side.accepted_slots[2]==6;
+    #assert rg_side.parent_chain[0]==-1 && rg_side.parent_chain[1]==0 && rg_side.parent_chain[2]==5;
+    #assert rg_side.committed_tokens[0]==21 && rg_side.committed_tokens[1]==22 && rg_side.committed_tokens[2]==77;
+
+    // 1c. Depth-2 branch rescue (`0 -> 1 -> 7`, bonus 88 from slot 7; `needs_kv_compact == true`!):
+    arg_d2:=[8]int.[11,32,13,14,15,22,23,88];
+    rg_d2:=mtp_verify_tree_greedy(8,200,par_k7[..],tok_k7[..],arg_d2[..]);
+    #assert rg_d2.status==Qwen4MtpStatus.ok && rg_d2.accepted_count==2 && rg_d2.path_len==3;
+    #assert rg_d2.next_tok==88 && rg_d2.terminal_slot==7 && rg_d2.needs_kv_compact;
+    #assert rg_d2.accepted_slots[0]==0 && rg_d2.accepted_slots[1]==1 && rg_d2.accepted_slots[2]==7;
+    #assert rg_d2.parent_chain[0]==-1 && rg_d2.parent_chain[1]==0 && rg_d2.parent_chain[2]==1;
+    #assert rg_d2.committed_tokens[0]==11 && rg_d2.committed_tokens[1]==32 && rg_d2.committed_tokens[2]==88;
+
+    // 1d. Immediate root rejection (`accepted_count == 0`, `path_len == 1`, `!needs_kv_compact`):
+    arg_rej0:=[8]int.[55,12,13,14,15,22,23,88];
+    rg_z:=mtp_verify_tree_greedy(8,200,par_k7[..],tok_k7[..],arg_rej0[..]);
+    #assert rg_z.status==Qwen4MtpStatus.ok && rg_z.accepted_count==0 && rg_z.path_len==1;
+    #assert rg_z.next_tok==55 && rg_z.terminal_slot==0 && !rg_z.needs_kv_compact;
+    #assert rg_z.accepted_slots[0]==0 && rg_z.parent_chain[0]==-1 && rg_z.committed_tokens[0]==55;
+    #assert rg_z.accept_probs[0]==1.0 && rg_z.accept_probs[1]==0.0;
+
+    // 1e. Single-node root-only tree (`n_nodes == 1`) & linear-chain exact parity with q4_mtp_verify_greedy:
+    p1_arr:=[1]int.[-1];t1_arr:=[1]int.[0];a1_arr:=[1]int.[0];
+    rg1:=mtp_verify_tree_greedy(1,1,p1_arr[..],t1_arr[..],a1_arr[..]);
+    #assert rg1.status==Qwen4MtpStatus.ok && rg1.accepted_count==0 && rg1.path_len==1 && rg1.next_tok==0;
+
+    par_lin:=[5]int.[-1,0,1,2,3];
+    tok_lin:=[5]int.[7,100,200,300,400];
+    arg_lin:=[5]int.[100,200,999,400,777];
+    rg_lin:=mtp_verify_tree_greedy(5,1000,par_lin[..],tok_lin[..],arg_lin[..]);
+    ref_lin:=q4_mtp_verify_greedy(4,1000,tok_lin[1..<5],arg_lin[..]);
+    #assert rg_lin.accepted_count==ref_lin.accepted_count && rg_lin.next_tok==ref_lin.bonus_token;
+    for i:0..<rg_lin.path_len {#assert rg_lin.committed_tokens[i]==ref_lin.committed_tokens[i];}
+
+    // Greedy refusal checks:
+    #assert mtp_verify_tree_greedy(0,200,par_k7[..],tok_k7[..],arg_prim[..]).status==Qwen4MtpStatus.shape;
+    #assert mtp_verify_tree_greedy(9,200,par_k7[..],tok_k7[..],arg_prim[..]).status==Qwen4MtpStatus.shape;
+    #assert mtp_verify_tree_greedy(8,0,par_k7[..],tok_k7[..],arg_prim[..]).status==Qwen4MtpStatus.shape;
+    #assert mtp_verify_tree_greedy(8,200,par_k7[0..<7],tok_k7[..],arg_prim[..]).status==Qwen4MtpStatus.capacity;
+    #assert mtp_verify_tree_greedy(8,200,par_k7[..],tok_k7[0..<7],arg_prim[..]).status==Qwen4MtpStatus.capacity;
+    #assert mtp_verify_tree_greedy(8,200,par_k7[..],tok_k7[..],arg_prim[0..<7]).status==Qwen4MtpStatus.capacity;
+    bad_par:=par_k7;bad_par[2]=2;
+    #assert mtp_verify_tree_greedy(8,200,bad_par[..],tok_k7[..],arg_prim[..]).status==Qwen4MtpStatus.shape;
+    dup_g:=tok_k7;dup_g[5]=11;
+    #assert mtp_verify_tree_greedy(8,200,par_k7[..],dup_g[..],arg_prim[..]).status==Qwen4MtpStatus.shape;
+    bad_tok:=tok_k7;bad_tok[0]=-1;
+    #assert mtp_verify_tree_greedy(8,200,par_k7[..],bad_tok[..],arg_prim[..]).status==Qwen4MtpStatus.token_range;
+    bad_tok=tok_k7;bad_tok[7]=200;
+    #assert mtp_verify_tree_greedy(8,200,par_k7[..],bad_tok[..],arg_prim[..]).status==Qwen4MtpStatus.token_range;
+    bad_arg:=arg_prim;bad_arg[0]=-1;
+    #assert mtp_verify_tree_greedy(8,200,par_k7[..],tok_k7[..],bad_arg[..]).status==Qwen4MtpStatus.token_range;
+    bad_arg=arg_prim;bad_arg[7]=200;
+    #assert mtp_verify_tree_greedy(8,200,par_k7[..],tok_k7[..],bad_arg[..]).status==Qwen4MtpStatus.token_range;
+
+    // 2. Stochastic multi-branch lossless tree verification (`mtp_verify_tree_lossless`):
+    //    3-node Top-2 tree (`0 -> 1 (tok 0), 0 -> 2 (tok 1)`) over V=4 with exact dyadic probabilities:
+    //    p_trunk[0] = [0.50, 0.25, 0.1875, 0.0625] (sum == 1.0 bit-exact!)
+    //    - Slot 1 (q_1 = [1,0,0,0], tok=0): alpha_1 == 0.50 bit-exact.
+    //    - If rejected, p^(2) = [0, 0.50, 0.375, 0.125] bit-exact!
+    //    - Slot 2 (q_2 = [0,1,0,0], tok=1): alpha_2 == 0.50 bit-exact (unconditional accept = 0.50 * 0.50 == 0.25 == p_trunk[0,1]!).
+    //    - If both rejected, p^(3) = [0, 0, 0.75, 0.25] == normalize([p_trunk - max_c q_c]_+) bit-exact!
+    par3:=[3]int.[-1,0,0];
+    tok3:=[3]int.[0,0,1];
+    pd3:=[8]f32.[
+        1.0f32,0.0f32,0.0f32,0.0f32,
+        0.0f32,1.0f32,0.0f32,0.0f32
+    ];
+    pt3:=[12]f32.[
+        0.50f32,0.25f32,0.1875f32,0.0625f32,
+        0.125f32,0.25f32,0.625f32,0.00f32,
+        0.00f32,0.00f32,0.25f32,0.75f32
+    ];
+    // Case A: u_accept[0] = 0.49 < 0.50 -> accepts slot 1 (tok 0), then samples leaf slot 1's target row -> tok 2!
+    ua_a:=[2]f64.[0.49,0.0];
+    rl_a:=mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd3[..],pt3[..],ua_a[..],0.50,1e-12);
+    #assert rl_a.status==Qwen4MtpStatus.ok && rl_a.accepted_count==1 && rl_a.path_len==2;
+    #assert rl_a.accepted_slots[1]==1 && !rl_a.needs_kv_compact && rl_a.terminal_slot==1 && rl_a.next_tok==2;
+    #assert rl_a.committed_tokens[0]==0 && rl_a.committed_tokens[1]==2 && rl_a.accept_probs[1]==0.50;
+
+    // Case B: u_accept[0] = 0.50 (exact boundary rejects slot 1!), u_accept[1] = 0.49 < 0.50 -> rescues on slot 2 (tok 1)!
+    ua_b:=[2]f64.[0.50,0.49];
+    rl_b:=mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd3[..],pt3[..],ua_b[..],0.80,1e-12);
+    #assert rl_b.status==Qwen4MtpStatus.ok && rl_b.accepted_count==1 && rl_b.path_len==2;
+    #assert rl_b.accepted_slots[1]==2 && rl_b.parent_chain[1]==0 && rl_b.needs_kv_compact && rl_b.terminal_slot==2 && rl_b.next_tok==3;
+    #assert rl_b.committed_tokens[0]==1 && rl_b.committed_tokens[1]==3 && rl_b.accept_probs[2]==0.50;
+
+    // Case C: Both rejected (`u_accept = [0.50, 0.50]` exact boundary!) -> samples from p^(3) = [0, 0, 0.75, 0.25]:
+    //   u_sample = 0.74 -> tok 2; u_sample = 0.75 (exact boundary!) -> tok 3!
+    ua_c:=[2]f64.[0.50,0.50];
+    rl_c2:=mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd3[..],pt3[..],ua_c[..],0.74,1e-12);
+    #assert rl_c2.status==Qwen4MtpStatus.ok && rl_c2.accepted_count==0 && rl_c2.path_len==1 && !rl_c2.needs_kv_compact;
+    #assert rl_c2.terminal_slot==0 && rl_c2.next_tok==2 && rl_c2.committed_tokens[0]==2 && !rl_c2.used_residual_fallback;
+    rl_c3:=mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd3[..],pt3[..],ua_c[..],0.75,1e-12);
+    #assert rl_c3.status==Qwen4MtpStatus.ok && rl_c3.next_tok==3 && rl_c3.committed_tokens[0]==3;
+
+    // Case D: Residual mass only on v=0 (`[1, 0, 0, 0]`) and root-only `n_nodes == 1` (`0` drafts):
+    par2_lin:=[2]int.[-1,0];
+    tok2_v1:=[2]int.[0,1];
+    pd_1:=[4]f32.[0.0f32,0.5f32,0.5f32,0.0f32];
+    pt_v0:=[8]f32.[0.5f32,0.25f32,0.25f32,0.0f32, 1.0f32,0.0f32,0.0f32,0.0f32];
+    u1_9:=[1]f64.[0.9];
+    rl_v0:=mtp_verify_tree_lossless(2,4,par2_lin[..],tok2_v1[..],pd_1[..],pt_v0[..],u1_9[..],0.99,1e-12);
+    #assert rl_v0.status==Qwen4MtpStatus.ok && rl_v0.accepted_count==0 && rl_v0.next_tok==0;
+
+    empty_f32:[1]f32;empty_f64:[1]f64;
+    pt_root1:=[4]f32.[0.25f32,0.75f32,0.0f32,0.0f32];
+    rl_n1:=mtp_verify_tree_lossless(1,4,p1_arr[..],t1_arr[..],empty_f32[0..<0],pt_root1[..],empty_f64[0..<0],0.25,1e-12);
+    #assert rl_n1.status==Qwen4MtpStatus.ok && rl_n1.accepted_count==0 && rl_n1.path_len==1 && rl_n1.next_tok==1;
+    #assert rl_n1.accepted_slots[0]==0 && rl_n1.parent_chain[0]==-1 && rl_n1.accept_probs[0]==1.0 && rl_n1.accept_probs[1]==0.0;
+
+    // Case E: Denominator eps floor & residual fallback (`z_next == 0` when p_draft == p_target and drafted zero-prob token 0):
+    tok2_fb:=[2]int.[0,0];
+    pd_fb:=[4]f32.[0.0f32,0.25f32,0.75f32,0.0f32];
+    pt_fb:=[8]f32.[0.0f32,0.25f32,0.75f32,0.0f32, 0.5f32,0.5f32,0.0f32,0.0f32];
+    u1_0:=[1]f64.[0.0];
+    rl_fb:=mtp_verify_tree_lossless(2,4,par2_lin[..],tok2_fb[..],pd_fb[..],pt_fb[..],u1_0[..],0.90,0.5);
+    #assert rl_fb.status==Qwen4MtpStatus.ok && rl_fb.accepted_count==0 && rl_fb.used_residual_fallback && rl_fb.next_tok==2;
+
+    pt_eps:=[8]f32.[0.25f32,0.25f32,0.5f32,0.0f32, 1.0f32,0.0f32,0.0f32,0.0f32];
+    rl_eps:=mtp_verify_tree_lossless(2,4,par2_lin[..],tok2_fb[..],pd_fb[..],pt_eps[..],u1_0[..],0.0,0.5);
+    #assert rl_eps.status==Qwen4MtpStatus.ok && rl_eps.accepted_count==1 && abs(rl_eps.accept_probs[1]-0.5)<1e-9;
+
+    // Case F: Unnormalized scaling check (`p_target` scaled by 2.0, `p_draft` scaled by 4.0 gives identical normalized ratios):
+    pd3_sc:=[8]f32.[4.0f32,0.0f32,0.0f32,0.0f32, 0.0f32,4.0f32,0.0f32,0.0f32];
+    pt3_sc:[12]f32;
+    for i:0..<12 {pt3_sc[i]=pt3[i]*2.0f32;}
+    rl_sc:=mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd3_sc[..],pt3_sc[..],ua_b[..],0.80,1e-12);
+    #assert rl_sc.status==Qwen4MtpStatus.ok && rl_sc.accepted_count==1 && rl_sc.accepted_slots[1]==2 && rl_sc.accept_probs[2]==0.50;
+
+    // Case G: Max 8-node tree & minimal n_vocab=1 accepted:
+    par8_lin:=[8]int.[-1,0,1,2,3,4,5,6];
+    tok8_z:=[8]int.[0,0,0,0,0,0,0,0];
+    pd7_1:=[7]f32.[1.0f32,1.0f32,1.0f32,1.0f32,1.0f32,1.0f32,1.0f32];
+    pt8_1:=[8]f32.[1.0f32,1.0f32,1.0f32,1.0f32,1.0f32,1.0f32,1.0f32,1.0f32];
+    u7_z:=[7]f64.[0.0,0.0,0.0,0.0,0.0,0.0,0.0];
+    rl_8:=mtp_verify_tree_lossless(8,1,par8_lin[..],tok8_z[..],pd7_1[..],pt8_1[..],u7_z[..],0.0,1e-12);
+    #assert rl_8.status==Qwen4MtpStatus.ok && rl_8.accepted_count==7 && rl_8.path_len==8 && rl_8.terminal_slot==7 && rl_8.next_tok==0;
+    #assert rl_8.parent_chain[0]==-1 && rl_8.parent_chain[1]==0 && rl_8.parent_chain[2]==1 && rl_8.parent_chain[7]==6;
+
+    // Refusal checks on mtp_verify_tree_lossless (shape, capacity, DAG, token_range, number):
+    inf64:=1e308;inf64=inf64*10.0;
+    inf32_s:=1e38f32;inf32_s=inf32_s*100.0f32;
+    u2_ok:=[2]f64.[0.2,0.3];
+    #assert mtp_verify_tree_lossless(0,4,par3[..],tok3[..],pd3[..],pt3[..],u2_ok[..],0.5,1e-12).status==Qwen4MtpStatus.shape;
+    #assert mtp_verify_tree_lossless(9,4,par3[..],tok3[..],pd3[..],pt3[..],u2_ok[..],0.5,1e-12).status==Qwen4MtpStatus.shape;
+    #assert mtp_verify_tree_lossless(3,0,par3[..],tok3[..],pd3[..],pt3[..],u2_ok[..],0.5,1e-12).status==Qwen4MtpStatus.shape;
+    #assert mtp_verify_tree_lossless(3,4,par3[0..<2],tok3[..],pd3[..],pt3[..],u2_ok[..],0.5,1e-12).status==Qwen4MtpStatus.capacity;
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tok3[0..<2],pd3[..],pt3[..],u2_ok[..],0.5,1e-12).status==Qwen4MtpStatus.capacity;
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd3[0..<7],pt3[..],u2_ok[..],0.5,1e-12).status==Qwen4MtpStatus.capacity;
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd3[..],pt3[0..<11],u2_ok[..],0.5,1e-12).status==Qwen4MtpStatus.capacity;
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd3[..],pt3[..],u2_ok[0..<1],0.5,1e-12).status==Qwen4MtpStatus.capacity;
+    bad_p3:=[3]int.[-1,0,2];
+    #assert mtp_verify_tree_lossless(3,4,bad_p3[..],tok3[..],pd3[..],pt3[..],u2_ok[..],0.5,1e-12).status==Qwen4MtpStatus.shape;
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd3[..],pt3[..],u2_ok[..],0.5,0.0).status==Qwen4MtpStatus.number;
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd3[..],pt3[..],u2_ok[..],0.5,-1.0).status==Qwen4MtpStatus.number;
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd3[..],pt3[..],u2_ok[..],0.5,inf64).status==Qwen4MtpStatus.number;
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd3[..],pt3[..],u2_ok[..],-0.01,1e-12).status==Qwen4MtpStatus.number;
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd3[..],pt3[..],u2_ok[..],1.0,1e-12).status==Qwen4MtpStatus.number;
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd3[..],pt3[..],u2_ok[..],inf64,1e-12).status==Qwen4MtpStatus.number;
+    u2_b0:=[2]f64.[-0.1,0.3];
+    u2_b1:=[2]f64.[0.2,1.0];
+    u2_bi:=[2]f64.[inf64,0.3];
+    tk3_neg:=[3]int.[-1,0,1];
+    tk3_hi:=[3]int.[0,0,4];
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd3[..],pt3[..],u2_b0[..],0.5,1e-12).status==Qwen4MtpStatus.number;
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd3[..],pt3[..],u2_b1[..],0.5,1e-12).status==Qwen4MtpStatus.number;
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd3[..],pt3[..],u2_bi[..],0.5,1e-12).status==Qwen4MtpStatus.number;
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tk3_neg[..],pd3[..],pt3[..],u2_ok[..],0.5,1e-12).status==Qwen4MtpStatus.token_range;
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tk3_hi[..],pd3[..],pt3[..],u2_ok[..],0.5,1e-12).status==Qwen4MtpStatus.token_range;
+    pd_bad:=pd3;pd_bad[0]=-0.01f32;
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd_bad[..],pt3[..],u2_ok[..],0.5,1e-12).status==Qwen4MtpStatus.number;
+    pd_bad=pd3;pd_bad[7]=inf32_s;
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd_bad[..],pt3[..],u2_ok[..],0.5,1e-12).status==Qwen4MtpStatus.number;
+    pd_zero:=pd3;pd_zero[0]=0.0f32;
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd_zero[..],pt3[..],u2_ok[..],0.5,1e-12).status==Qwen4MtpStatus.number;
+    pt_bad:=pt3;pt_bad[0]=-0.01f32;
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd3[..],pt_bad[..],u2_ok[..],0.5,1e-12).status==Qwen4MtpStatus.number;
+    pt_bad=pt3;pt_bad[11]=inf32_s;
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd3[..],pt_bad[..],u2_ok[..],0.5,1e-12).status==Qwen4MtpStatus.number;
+    pt_zero:=pt3;for v:0..<4 {pt_zero[8+v]=0.0f32;}
+    #assert mtp_verify_tree_lossless(3,4,par3[..],tok3[..],pd3[..],pt_zero[..],u2_ok[..],0.5,1e-12).status==Qwen4MtpStatus.number;
+}
+
+#forall "multi-branch tree rejection sampling preserves exact trunk target distribution across Top-2 without-replacement and independent sibling drafts" p0:1..<5, p1:1..<5, q0:1..<5, q1:1..<5 {
+    p2:=2;q2:=2;
+    ps:=f64(p0+p1+p2);
+    qs:=f64(q0+q1+q2);
+    pt:=[9]f32.[
+        f32(f64(p0)/ps),f32(f64(p1)/ps),f32(f64(p2)/ps),
+        0.5f32,0.25f32,0.25f32,
+        0.25f32,0.5f32,0.25f32
+    ];
+    q_base:=[3]f32.[f32(f64(q0)/qs),f32(f64(q1)/qs),f32(f64(q2)/qs)];
+    qb_sum:=f64(q_base[0])+f64(q_base[1])+f64(q_base[2]);
+    par:=[3]int.[-1,0,0];
+    n_grid:=80;
+
+    // Without-replacement 2-branch tree: x1 ~ q_base, x2 ~ q_base conditioned on x != x1!
+    emit_wor:[3]f64;
+    for x1:0..<3 {
+        px1:=f64(q_base[x1])/qb_sum;
+        rem_q:=qb_sum-f64(q_base[x1]);
+        q_wor:[3]f32;
+        for v:0..<3 {
+            q_wor[v]=ifx v==x1 then 0.0f32 else f32(f64(q_base[v])/rem_q);
+        }
+        qw_sum:=f64(q_wor[0])+f64(q_wor[1])+f64(q_wor[2]);
+        pd:=[6]f32.[q_base[0],q_base[1],q_base[2], q_wor[0],q_wor[1],q_wor[2]];
+        for x2:0..<3 {
+            if x2!=x1 {
+                px2:=f64(q_wor[x2])/qw_sum;
+                w_pair:=px1*px2;
+                toks:=[3]int.[0,x1,x2];
+                // Probe alpha_1 at slot 1:
+                u_z0:=[2]f64.[0.0,0.0];
+                r1:=mtp_verify_tree_lossless(3,3,par[..],toks[..],pd[..],pt[..],u_z0[..],0.5,1e-12);
+                a1:=r1.accept_probs[1];
+                emit_wor[x1]+=w_pair*a1;
+                rej1:=w_pair*(1.0-a1);
+                if rej1>1e-15 {
+                    u1_rej:=a1+(1.0-a1)*0.5;
+                    u_z1:=[2]f64.[u1_rej,0.0];
+                    r2:=mtp_verify_tree_lossless(3,3,par[..],toks[..],pd[..],pt[..],u_z1[..],0.5,1e-12);
+                    a2:=r2.accept_probs[2];
+                    emit_wor[x2]+=rej1*a2;
+                    rej2:=rej1*(1.0-a2);
+                    if rej2>1e-15 {
+                        u2_rej:=a2+(1.0-a2)*0.5;
+                        u_z2:=[2]f64.[u1_rej,u2_rej];
+                        for g:0..<n_grid {
+                            us:=(f64(g)+0.5)/f64(n_grid);
+                            rr:=mtp_verify_tree_lossless(3,3,par[..],toks[..],pd[..],pt[..],u_z2[..],us,1e-12);
+                            emit_wor[rr.next_tok]+=rej2/f64(n_grid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2. Independent 2-drafter sibling tree: x1 ~ q_base, x2 ~ q_alt (overlapping support on all 3 tokens!):
+    q_alt:=[3]f32.[q_base[1],q_base[2],q_base[0]];
+    qa_sum:=f64(q_alt[0])+f64(q_alt[1])+f64(q_alt[2]);
+    pd_ind:=[6]f32.[q_base[0],q_base[1],q_base[2], q_alt[0],q_alt[1],q_alt[2]];
+    emit_ind:[3]f64;
+    for x1:0..<3 {
+        px1:=f64(q_base[x1])/qb_sum;
+        for x2:0..<3 {
+            px2:=f64(q_alt[x2])/qa_sum;
+            w_pair:=px1*px2;
+            toks_i:=[3]int.[0,x1,x2];
+            u_z0:=[2]f64.[0.0,0.0];
+            r1:=mtp_verify_tree_lossless(3,3,par[..],toks_i[..],pd_ind[..],pt[..],u_z0[..],0.5,1e-12);
+            a1:=r1.accept_probs[1];
+            emit_ind[x1]+=w_pair*a1;
+            rej1:=w_pair*(1.0-a1);
+            if rej1>1e-15 {
+                u1_rej:=a1+(1.0-a1)*0.5;
+                u_z1:=[2]f64.[u1_rej,0.0];
+                r2:=mtp_verify_tree_lossless(3,3,par[..],toks_i[..],pd_ind[..],pt[..],u_z1[..],0.5,1e-12);
+                a2:=r2.accept_probs[2];
+                emit_ind[x2]+=rej1*a2;
+                rej2:=rej1*(1.0-a2);
+                if rej2>1e-15 {
+                    u2_rej:=a2+(1.0-a2)*0.5;
+                    u_z2:=[2]f64.[u1_rej,u2_rej];
+                    for g:0..<n_grid {
+                        us:=(f64(g)+0.5)/f64(n_grid);
+                        rr:=mtp_verify_tree_lossless(3,3,par[..],toks_i[..],pd_ind[..],pt[..],u_z2[..],us,1e-12);
+                        emit_ind[rr.next_tok]+=rej2/f64(n_grid);
+                    }
+                }
+            }
+        }
+    }
+
+    pt_sum:=f64(pt[0])+f64(pt[1])+f64(pt[2]);
+    for v:0..<3 {
+        want_p:=f64(pt[v])/pt_sum;
+        #assert abs(emit_wor[v]-want_p)<0.015;
+        #assert abs(emit_ind[v]-want_p)<0.015;
+    }
 }
 
 q4_f32_finite :: (x:f32)->bool #effects(all) {
@@ -1317,4 +1929,409 @@ q4_mtp_select_h_nextn :: (
     overlap:bool
 )->Qwen4MtpStatus #export_c #effects(all) {
     return q4_mtp_commit_verify_slot(k_draft,accepted_count,hc_dim,trunk_h_nextn_batch,out_h_nextn,overlap);
+}
+
+mtp_expected_unique_experts_x100 :: (n_verify_tokens:int)->int #export_c #effects(all) {
+    if n_verify_tokens<1 || n_verify_tokens>MTP_MAX_TREE_NODES {
+        return 0;
+    }
+    return MTP_UNIQUE_EXPERTS_X100[n_verify_tokens-1];
+}
+
+mtp_cycle_cost_bytes :: (
+    n_drafted:int,
+    b_step_1:f32,
+    b_draft:f32,
+    b_moe_1:f32
+)->f32 #export_c #effects(all) {
+    if n_drafted<0 || n_drafted>=MTP_MAX_TREE_NODES {
+        return 0.0f32;
+    }
+    if !q4_f32_finite(b_step_1) || b_step_1<=0.0f32 ||
+       !q4_f32_finite(b_draft) || b_draft<0.0f32 ||
+       !q4_f32_finite(b_moe_1) || b_moe_1<0.0f32 {
+        return 0.0f32;
+    }
+    u:=mtp_expected_unique_experts_x100(n_drafted+1);
+    total:=f64(b_step_1)+f64(b_moe_1)*(f64(u-800)/800.0)+f64(n_drafted)*f64(b_draft);
+    return f32(total);
+}
+
+mtp_should_continue_draft :: (
+    draft_step:int,
+    p_j:f32,
+    p_survive_prev:f32,
+    expected_tokens_prev:f32,
+    b_prev:f32,
+    b_draft:f32,
+    b_moe_1:f32
+)->bool #export_c #effects(all) {
+    if draft_step<1 || draft_step>=MTP_MAX_TREE_NODES {
+        return false;
+    }
+    if !q4_f32_finite(p_j) || p_j<=0.0f32 || p_j>1.0f32 || // mutant: equivalent (at p_j == 0.0f32, lhs == 0.0 <= rhs also returns false)
+       !q4_f32_finite(p_survive_prev) || p_survive_prev<=0.0f32 || p_survive_prev>1.0f32 || // mutant: equivalent (at p_survive_prev == 0.0f32, lhs == 0.0 <= rhs also returns false)
+       !q4_f32_finite(expected_tokens_prev) || expected_tokens_prev<1.0f32 ||
+       !q4_f32_finite(b_prev) || b_prev<=0.0f32 || // mutant: equivalent (at b_prev == 0.0f32, lhs == 0.0 <= rhs also returns false)
+       !q4_f32_finite(b_draft) || b_draft<0.0f32 ||
+       !q4_f32_finite(b_moe_1) || b_moe_1<0.0f32 {
+        return false;
+    }
+    u_cur:=mtp_expected_unique_experts_x100(draft_step);
+    u_next:=mtp_expected_unique_experts_x100(draft_step+1);
+    delta_b:=f64(b_draft)+f64(b_moe_1)*(f64(u_next-u_cur)/800.0);
+    lhs:=f64(p_survive_prev)*f64(p_j)*f64(b_prev);
+    rhs:=f64(expected_tokens_prev)*delta_b;
+    return lhs>rhs;
+}
+
+mtp_should_branch_top2 :: (
+    p1:f32,
+    p2:f32,
+    current_nodes:int,
+    max_nodes:int,
+    marginal_cost_ratio:f32
+)->bool #export_c #effects(all) {
+    if current_nodes<1 || max_nodes>MTP_MAX_TREE_NODES || current_nodes+1>max_nodes {
+        return false;
+    }
+    top2_sum:=p1+p2;
+    return marginal_cost_ratio>=0.0f32 && p2<=p1 && p1<=MTP_BRANCH_MAX_P1 &&
+           top2_sum>=MTP_BRANCH_MIN_TOP2_SUM && top2_sum<=1.0f32 && p2>marginal_cost_ratio;
+}
+
+mtp_build_tree_masks :: (
+    parent_slots:[]int,
+    n_nodes:int,
+    out_masks:[]u32
+)->bool #export_c #effects(all) {
+    if n_nodes<1 || n_nodes>MTP_MAX_TREE_NODES {
+        return false;
+    }
+    if parent_slots.count<n_nodes || out_masks.count<n_nodes {
+        return false;
+    }
+    if parent_slots[0]!=-1 {
+        return false;
+    }
+    staged:[8]u32;
+    staged[0]=cast(u32)1;
+    for i:1..<n_nodes {
+        p:=parent_slots[i];
+        if p<0 || p>=i {
+            return false;
+        }
+        staged[i]=staged[p]|(cast(u32)1<<cast(u32)i);
+    }
+    for i:0..<n_nodes {
+        out_masks[i]=staged[i];
+    }
+    return true;
+}
+
+mtp_has_duplicate_sibling :: (parent_slots:[]int,token_ids:[]int,n_nodes:int)->bool #effects(all) {
+    for i:1..<n_nodes {
+        for j:i+1..<n_nodes {
+            if parent_slots[i]==parent_slots[j] && token_ids[i]==token_ids[j] {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+mtp_build_tree_topology :: (
+    n_nodes:int,
+    n_vocab:int,
+    parent_slots:[]int,
+    token_ids:[]int,
+    draft_probs:[]f32
+)->Qwen4MtpTree #export_c #effects(all) {
+    if n_nodes<1 || n_nodes>MTP_MAX_TREE_NODES || n_vocab<1 {
+        return Qwen4MtpTree.{status=Qwen4MtpStatus.shape};
+    }
+    if parent_slots.count<n_nodes || token_ids.count<n_nodes || draft_probs.count<n_nodes {
+        return Qwen4MtpTree.{status=Qwen4MtpStatus.capacity};
+    }
+    masks:[8]u32;
+    if !mtp_build_tree_masks(parent_slots,n_nodes,masks[..]) {
+        return Qwen4MtpTree.{status=Qwen4MtpStatus.shape};
+    }
+    for i:0..<n_nodes {
+        if token_ids[i]<0 || token_ids[i]>=n_vocab {
+            return Qwen4MtpTree.{status=Qwen4MtpStatus.token_range};
+        }
+        pr:=draft_probs[i];
+        if !q4_f32_finite(pr) || pr<0.0f32 || pr>1.0f32 {
+            return Qwen4MtpTree.{status=Qwen4MtpStatus.number};
+        }
+    }
+    if mtp_has_duplicate_sibling(parent_slots,token_ids,n_nodes) {
+        return Qwen4MtpTree.{status=Qwen4MtpStatus.shape};
+    }
+
+    tree:=Qwen4MtpTree.{status=Qwen4MtpStatus.ok,n_nodes=n_nodes,max_depth=0};
+    tree.nodes[0]=Qwen4MtpTreeNode.{
+        parent_slot=-1,
+        depth=0,
+        token_id=token_ids[0],
+        draft_prob=draft_probs[0],
+        ancestor_mask=masks[0]
+    };
+    for i:1..<n_nodes {
+        p:=parent_slots[i];
+        d:=tree.nodes[p].depth+1;
+        if d>tree.max_depth {tree.max_depth=d;} // mutant: equivalent (d == tree.max_depth leaves max_depth unchanged)
+        tree.nodes[i]=Qwen4MtpTreeNode.{
+            parent_slot=p,
+            depth=d,
+            token_id=token_ids[i],
+            draft_prob=draft_probs[i],
+            ancestor_mask=masks[i]
+        };
+    }
+    return tree;
+}
+
+mtp_verify_tree_greedy :: (
+    n_nodes:int,
+    n_vocab:int,
+    parent_slots:[]int,
+    token_ids:[]int,
+    target_argmax:[]int
+)->Qwen4MtpTreeVerifyResult #export_c #effects(all) {
+    if n_nodes<1 || n_nodes>MTP_MAX_TREE_NODES || n_vocab<1 {
+        return Qwen4MtpTreeVerifyResult.{status=Qwen4MtpStatus.shape};
+    }
+    if parent_slots.count<n_nodes || token_ids.count<n_nodes || target_argmax.count<n_nodes {
+        return Qwen4MtpTreeVerifyResult.{status=Qwen4MtpStatus.capacity};
+    }
+    masks:[8]u32;
+    if !mtp_build_tree_masks(parent_slots,n_nodes,masks[..]) {
+        return Qwen4MtpTreeVerifyResult.{status=Qwen4MtpStatus.shape};
+    }
+    for i:0..<n_nodes {
+        if token_ids[i]<0 || token_ids[i]>=n_vocab || target_argmax[i]<0 || target_argmax[i]>=n_vocab {
+            return Qwen4MtpTreeVerifyResult.{status=Qwen4MtpStatus.token_range};
+        }
+    }
+    if mtp_has_duplicate_sibling(parent_slots,token_ids,n_nodes) {
+        return Qwen4MtpTreeVerifyResult.{status=Qwen4MtpStatus.shape};
+    }
+
+    res:=Qwen4MtpTreeVerifyResult.{status=Qwen4MtpStatus.ok};
+    res.parent_chain[0]=-1;
+    res.accept_probs[0]=1.0;
+
+    cur:=0;
+    a:=0;
+    while true {
+        want:=target_argmax[cur];
+        next_slot:=0;
+        for cand:cur+1..<n_nodes {
+            if parent_slots[cand]==cur && token_ids[cand]==want {
+                next_slot=cand;
+                break;
+            }
+        }
+        if next_slot==0 {
+            res.next_tok=want;
+            break;
+        }
+        a+=1;
+        res.accepted_slots[a]=next_slot;
+        res.parent_chain[a]=cur;
+        res.committed_tokens[a-1]=want;
+        res.accept_probs[next_slot]=1.0;
+        cur=next_slot;
+    }
+
+    res.accepted_count=a;
+    res.path_len=a+1;
+    res.terminal_slot=cur;
+    res.needs_kv_compact=res.accepted_slots[a]!=a;
+    res.committed_tokens[a]=res.next_tok;
+    return res;
+}
+
+mtp_tree_eval_residual_prob :: (
+    p_target:[]f32,
+    t_off:int,
+    inv_t_sum:f64,
+    p_draft:[]f32,
+    n_vocab:int,
+    n_rej:int,
+    rej_slots:[8]int,
+    rej_inv_q:[8]f64,
+    rej_inv_z:[8]f64,
+    v:int
+)->f64 #effects(all) {
+    pv:=f64(p_target[t_off+v])*inv_t_sum;
+    for s:0..<n_rej {
+        c_prev:=rej_slots[s];
+        qv:=f64(p_draft[(c_prev-1)*n_vocab+v])*rej_inv_q[s];
+        diff:=pv-qv;
+        pv=ifx diff>0.0 then diff*rej_inv_z[s] else 0.0; // mutant: equivalent (at diff == 0.0, 0.0 * rej_inv_z[s] == 0.0)
+    }
+    return pv;
+}
+
+mtp_verify_tree_lossless :: (
+    n_nodes:int,
+    n_vocab:int,
+    parent_slots:[]int,
+    token_ids:[]int,
+    p_draft:[]f32,
+    p_target:[]f32,
+    u_accept:[]f64,
+    u_sample:f64,
+    eps:f64
+)->Qwen4MtpTreeVerifyResult #export_c #effects(all) {
+    if n_nodes<1 || n_nodes>MTP_MAX_TREE_NODES || n_vocab<1 {
+        return Qwen4MtpTreeVerifyResult.{status=Qwen4MtpStatus.shape};
+    }
+    n_draft:=n_nodes-1;
+    draft_elems:=n_draft*n_vocab;
+    target_elems:=n_nodes*n_vocab;
+    if parent_slots.count<n_nodes || token_ids.count<n_nodes ||
+       p_draft.count<draft_elems || p_target.count<target_elems || u_accept.count<n_draft {
+        return Qwen4MtpTreeVerifyResult.{status=Qwen4MtpStatus.capacity};
+    }
+    masks:[8]u32;
+    if !mtp_build_tree_masks(parent_slots,n_nodes,masks[..]) {
+        return Qwen4MtpTreeVerifyResult.{status=Qwen4MtpStatus.shape};
+    }
+    if !q4_f64_finite(eps) || eps<=0.0 || !q4_f64_finite(u_sample) || u_sample<0.0 || u_sample>=1.0 {
+        return Qwen4MtpTreeVerifyResult.{status=Qwen4MtpStatus.number};
+    }
+    for i:0..<n_nodes {
+        if token_ids[i]<0 || token_ids[i]>=n_vocab {
+            return Qwen4MtpTreeVerifyResult.{status=Qwen4MtpStatus.token_range};
+        }
+    }
+    for i:0..<n_draft {
+        if !q4_f64_finite(u_accept[i]) || u_accept[i]<0.0 || u_accept[i]>=1.0 {
+            return Qwen4MtpTreeVerifyResult.{status=Qwen4MtpStatus.number};
+        }
+        d_off:=i*n_vocab;
+        q_sum:=0.0;
+        for v:0..<n_vocab {
+            qv:=p_draft[d_off+v];
+            if !q4_f32_finite(qv) || qv<0.0f32 {
+                return Qwen4MtpTreeVerifyResult.{status=Qwen4MtpStatus.number};
+            }
+            q_sum+=f64(qv);
+        }
+        if q_sum<=0.0 {
+            return Qwen4MtpTreeVerifyResult.{status=Qwen4MtpStatus.number};
+        }
+    }
+
+    t_inv_sums:[8]f64;
+    for row:0..<n_nodes {
+        r_off:=row*n_vocab;
+        r_sum:=0.0;
+        for v:0..<n_vocab {
+            pv:=p_target[r_off+v];
+            if !q4_f32_finite(pv) || pv<0.0f32 {
+                return Qwen4MtpTreeVerifyResult.{status=Qwen4MtpStatus.number};
+            }
+            r_sum+=f64(pv);
+        }
+        if r_sum<=0.0 {
+            return Qwen4MtpTreeVerifyResult.{status=Qwen4MtpStatus.number};
+        }
+        t_inv_sums[row]=1.0/r_sum;
+    }
+
+    res:=Qwen4MtpTreeVerifyResult.{status=Qwen4MtpStatus.ok};
+    res.parent_chain[0]=-1;
+    res.accept_probs[0]=1.0;
+
+    cur:=0;
+    a:=0;
+    while true {
+        t_off:=cur*n_vocab;
+        inv_t_sum:=t_inv_sums[cur];
+        n_rej:=0;
+        rej_slots:[8]int;
+        rej_inv_q:[8]f64;
+        rej_inv_z:[8]f64;
+        accepted_child:=0;
+
+        for cand:cur+1..<n_nodes {
+            if parent_slots[cand]==cur {
+                d_off:=(cand-1)*n_vocab;
+                q_sum:=0.0;
+                for v:0..<n_vocab {
+                    q_sum+=f64(p_draft[d_off+v]);
+                }
+                inv_q:=1.0/q_sum;
+                tok_c:=token_ids[cand];
+                pt_c:=mtp_tree_eval_residual_prob(p_target,t_off,inv_t_sum,p_draft,n_vocab,n_rej,rej_slots,rej_inv_q,rej_inv_z,tok_c);
+                qd_c:=f64(p_draft[d_off+tok_c])*inv_q;
+                denom:=ifx qd_c>eps then qd_c else eps; // mutant: equivalent (qd_c == eps yields eps in both branches)
+                ratio:=pt_c/denom;
+                ap:=ifx ratio<1.0 then ratio else 1.0; // mutant: equivalent (ratio == 1.0 yields 1.0 in both branches)
+                res.accept_probs[cand]=ap;
+
+                if u_accept[cand-1]<ap {
+                    accepted_child=cand;
+                    break;
+                }
+
+                z_next:=0.0;
+                for v:0..<n_vocab {
+                    pv:=mtp_tree_eval_residual_prob(p_target,t_off,inv_t_sum,p_draft,n_vocab,n_rej,rej_slots,rej_inv_q,rej_inv_z,v);
+                    qv:=f64(p_draft[d_off+v])*inv_q;
+                    diff:=pv-qv;
+                    if diff>0.0 {z_next+=diff;} // mutant: equivalent (diff == 0.0 adds 0.0 to z_next)
+                }
+                if z_next>0.0 {
+                    rej_slots[n_rej]=cand;
+                    rej_inv_q[n_rej]=inv_q;
+                    rej_inv_z[n_rej]=1.0/z_next;
+                    n_rej+=1;
+                } else {
+                    res.used_residual_fallback=true;
+                    break;
+                }
+            }
+        }
+
+        if accepted_child>0 {
+            a+=1;
+            res.accepted_slots[a]=accepted_child;
+            res.parent_chain[a]=cur;
+            res.committed_tokens[a-1]=token_ids[accepted_child];
+            cur=accepted_child;
+        } else {
+            dist_sum:=0.0;
+            for v:0..<n_vocab {
+                dist_sum+=mtp_tree_eval_residual_prob(p_target,t_off,inv_t_sum,p_draft,n_vocab,n_rej,rej_slots,rej_inv_q,rej_inv_z,v);
+            }
+            target:=u_sample*dist_sum;
+            acc_p:=0.0;
+            chosen:=n_vocab-1;
+            for v:0..<n_vocab-1 { // mutant: equivalent (if reached at v == n_vocab - 1, acc_p == dist_sum > u_sample * dist_sum picks n_vocab - 1 and breaks before v == n_vocab)
+                pv:=mtp_tree_eval_residual_prob(p_target,t_off,inv_t_sum,p_draft,n_vocab,n_rej,rej_slots,rej_inv_q,rej_inv_z,v);
+                if pv>0.0 { // mutant: equivalent (pv == 0.0 adds 0.0 to acc_p and cannot cross target < acc_p)
+                    acc_p+=pv;
+                    if target<acc_p {
+                        chosen=v;
+                        break;
+                    }
+                }
+            }
+            res.next_tok=chosen;
+            break;
+        }
+    }
+
+    res.accepted_count=a;
+    res.path_len=a+1;
+    res.terminal_slot=cur;
+    res.needs_kv_compact=res.accepted_slots[a]!=a;
+    res.committed_tokens[a]=res.next_tok;
+    return res;
 }
