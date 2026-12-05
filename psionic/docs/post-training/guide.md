@@ -143,7 +143,8 @@ $$\mathcal{L}_{\text{SFT}} = \frac{1}{|\mathcal{S}|} \sum_{t \in \mathcal{S}} \B
 **Why LoRA shines uniquely for On-Policy RLVR ("RL without Forging a Second Base"):**
 1. On-policy RL updates carry low information density per step (1 scalar outcome bit per rollout trajectory, bounded by KL to $\pi_{\text{ref}}$), so low-rank updates ($r = 16..64$ across all layers) regularly match full-weight RLVR performance!
 2. Setting the LoRA scale $s = 0$ evaluates the **exact bit-identical reference policy $\pi_{\text{ref}}$** ([`post-train.coax`](../../lib/post-train.coax), [`hybrid-lora.coax`](../../lib/hybrid-lora.coax)) using the **same resident base weights in HBM** — saving **`70+ GB` of HBM** on `Qwen4-35B-A3B`!
-3. Syncing updated actor weights to rollout workers transfers **`50–500 MB` of LoRA deltas** instead of `70 GB` of full weights!
+3. Syncing updated actor weights to rollout workers transfers **`50–500 MB` of LoRA deltas** instead of `70 GB` of full weights (eliminating the massive `EP -> TP` `all_gather` broadcast bottleneck in disaggregated async MoE RL; see [`agentic-harnesses-and-scale.md`](agentic-harnesses-and-scale.md))!
+4. **Canonical Split-Subtensor LoRA (`canonical_lora`):** When base checkpoints pack merged projections (such as Qwen 4's interleaved `wq = [q | gate]` or Gated DeltaNet's `attn_qkv_gate`), attach **independent `B` output matrices per logical target (`Q`, `K`, `V`, `gate`)** rather than one shared output matrix across heterogeneous subspaces — preventing cross-subspace gradient interference.
 
 ### 3.3 Optimizer & Precision Contracts (`AdamW` vs. `Muon`)
 
@@ -177,7 +178,7 @@ When a task lacks a deterministic executable checker — or when shaping tone, c
    $$\mathcal{L}_{\text{BT}}(\phi) = -\log \sigma\big(r_\phi(x, y_w) - r_\phi(x, y_l)\big) + \lambda_{\text{center}} \big(r_\phi(x, y_w) + r_\phi(x, y_l)\big)^2$$
    *(The centering penalty prevents scalar drift across training.)*
 2. **Process Reward Models (PRMs):** Score intermediate reasoning/tool steps $s_1, \dots, s_m$ (trained via Monte Carlo rollout completion rates or step-level verifiers). Useful for Best-of-$N$ search, though vulnerable to step-boundary gaming inside online RL loops unless heavily constrained.
-3. **Generative Rubric Judges ([Ch 246](../../../books/psionic/ch246-judges-are-components.md)):** Prompt or post-train a thinking judge model to `<think>` against an explicit rubric, compare $(y_A, y_B)$ in **both orders** $(A, B)$ and $(B, A)$ to cancel position bias, and emit a structured verdict.
+3. **Generative Rubric Judges ([Ch 246](../../../books/psionic/ch246-judges-are-components.md)) & Verifier-Anchored Critics:** Prompt or post-train a thinking judge model (`GRM`) to `<think>` against an explicit rubric, compare $(y_A, y_B)$ in **both orders** $(A, B)$ and $(B, A)$ to cancel position bias, and emit a structured verdict. **Frontier best practice (`Kimi K2`, `GLM-5`):** Continuously anchor and update the generative critic itself on on-policy RLVR rollouts where executable ground truth *is* known — distilling objective verification accuracy directly into the open-ended judge!
 4. **Classic RM Failure Modes to Audit Explicitly:**
    - **Length & markdown bias:** Scalar RMs systematically reward longer, bullet-heavy answers even when factually wrong. Audit correlation $\text{corr}(r_\phi(x, y), |y|)$ on correctness-controlled pairs!
    - **Sycophancy:** Rewarding agreement with false user premises.
@@ -211,9 +212,10 @@ RLVR is the primary engine behind modern mathematical reasoning, compiler-verifi
 2. **Hermetic sandboxing & anti-tamper execution:**
    - Code and compiler verifiers (`./coax/bin/coax check`, `coax test`, `coax mutate`) run in read-only-test, network-isolated sandboxes with hard CPU/wall/memory limits (`RLIMIT_CPU`, `RLIMIT_AS`).
    - Tests and `#authority` assertions are mounted outside the model's editable file span or verified by SHA-256 so the policy cannot pass by deleting `#test` blocks, editing fixtures, or calling `exit(0)`.
-3. **Keep rewards sparse and non-hackable:**
-   - Primary outcome reward $r_{\text{task}} \in \{0, 1\}$ (e.g., all tests pass + zero surviving mutants = `1.0`, else `0.0`).
-   - Minimal format guard $r_{\text{fmt}} \in \{0, 0.05..0.10\}$ *only* during early cold-start if needed (valid `<think>...</think>` closure + parseable answer/tool block), **gated or dominated by $r_{\text{task}}$** so failing answers with pretty tags never beat terse working solutions. Avoid dense heuristic partial-credit shaped rewards (e.g., "compiled but failed tests = 0.5" permanently traps policies in compiling no-op stubs!).
+3. **Keep rewards sparse, sound, and non-hackable:**
+   - **Dead sandboxes / unrun verifiers return `unscorable` (`None`), NEVER `0.0`:** Scoring container crashes, timeouts, or network faults as `0.0` injects false negative gradients on valid reasoning. Drop `unscorable` episodes before computing group advantages.
+   - **Primary outcome reward $r_{\text{task}} \in \{0, 1\}$** (or test-difficulty-weighted pass score when sparse binary rewards stall on multi-assertion code suites). **Never** grant ungated partial credit for "submitting" or "compiling": adding `+0.2` for submitting regardless of correctness caused real coding-agent RL runs to crash from `74.0%` to `17.8%` held-out accuracy while training reward rose!
+   - **Correctness-gated tool-efficiency tie-breaker (`r = 1.0 + b_eff <= 1.1` iff `r_task == 1`, `0.0` if wrong):** On multi-turn agentic RL, pure `0/1` correctness leaves `100%`-correct GRPO groups (`~18–23%` of groups) with zero variance while tool calls per episode drift `2–3×` higher. Gating a small `<= 0.1` efficiency bonus **strictly on passing the task** turns all-correct groups into clean efficiency updates (`~30%` fewer tool calls) without ever rewarding premature surrender.
 
 ### 5.2 Policy Gradient Evolution: PPO → GRPO → Dr.GRPO → DAPO
 
@@ -260,9 +262,10 @@ Psionic adopts **two complementary defenses** specifically proven for large spar
   $$\mathbb{D}_{\text{KL}}^{(k3)}(\pi_{\text{ref}} \,\|\, \pi_\theta)_t = \exp(\delta_t) - \delta_t - 1 \ge 0, \qquad \delta_t = \log \pi_{\text{ref}}(y_t) - \log \pi_\theta(y_t)$$
   - For general chat/tool RL or LoRA RL where preserving base calibration matters: $\beta_{\text{KL}} \in [0.005, 0.04]$.
   - For pure math/compiler reasoning breakthroughs where the policy needs freedom to discover much longer `<think>` chains: $\beta_{\text{KL}} \in [0.0, 0.001]$ with periodic reference resets ($\pi_{\text{ref}} \leftarrow \pi_\theta$ every `100–200` steps after passing held-out drift gates).
-- **Mandatory Rollout-vs-Trainer Logprob Drift Gate (`olmicro_check_rollout_drift`):**
-  - If rollouts run in quantized `Q4_K` or with `BF16` Gated DeltaNet recurrent states while training runs in `BF16` weights + `FP32` Gated DeltaNet states, $\log \pi_{\text{train}}(y_t) \neq \log \pi_{\text{rollout}}(y_t)$ even at step 0!
-  - **Psionic rule:** Rollouts for on-policy RL **must** run in matched `BF16` weights + **mandatory `FP32` recurrent/PLE states** (`ssm_state_bits == 32`), and every rollout batch verifies $\max_t |\log \pi_{\text{rollout}}(y_t) - \log \pi_{\text{train}}^{(0)}(y_t)| \le \tau_{\text{drift}}$ (or applies Truncated Importance Sampling $\min(\pi_{\text{train}}^{(0)} / \pi_{\text{rollout}}, C)$ when using asynchronous 1-step-lagged rollout workers).
+- **Mandatory Rollout-vs-Trainer Logprob & Support Parity (`olmicro_check_rollout_drift` + `Keep Sampling Mask`):**
+  - **Precision parity:** If rollouts run in quantized `Q4_K`, `NVFP4` KV, or `BF16` Gated DeltaNet recurrent states while training runs in `BF16` weights + `FP32` Gated DeltaNet states, $\log \pi_{\text{train}}(y_t) \neq \log \pi_{\text{rollout}}(y_t)$ even at step 0! Rollouts for on-policy RL **must** use matched `BF16` weights + **mandatory `FP32` recurrent/PLE states** (`ssm_state_bits == 32`) and verify $\max_t |\log \pi_{\text{rollout}}(y_t) - \log \pi_{\text{train}}^{(0)}(y_t)| \le \tau_{\text{drift}}$.
+  - **Sampling truncation parity (`top_p = 1.0, top_k = -1` vs. DeepSeek-V3.2 `Keep Sampling Mask`):** Sampling with `top_p < 1.0` or `top_k > 0` truncates the support of $\pi_{\text{old}}$ while the trainer normalizes $\pi_\theta$ over the full vocabulary — violating the importance-sampling identity and accelerating entropy collapse (moving `top_p -> 1.0` lifts step-0 importance ratios from `~0.988` to `0.999+`). Always default to **`temperature = 1.0, top_p = 1.0, top_k = -1`** in RL rollouts; if vocabulary truncation is ever enabled, record the per-token truncation threshold and apply `Keep Sampling Mask` to $\pi_\theta$ in training!
+  - **Async staleness correction (`TIS` + `OPSM`):** In disaggregated async RL where tokens carry per-token `model_version` lag (`<= 2..4` steps), combine **Truncated Importance Sampling (`TIS`)** with **Off-Policy Sequence Masking (`OPSM`)** — zeroing gradients on stale off-policy sequences whose advantage is negative ($\hat{A}_i < 0$) and divergence exceeds threshold.
 
 ---
 
@@ -272,7 +275,8 @@ Psionic adopts **two complementary defenses** specifically proven for large spar
    - An episode alternates policy generation $(a_1, \dots, a_K)$ with environment/tool observations $(o_1, \dots, o_K)$:
      $$\tau = (x,\; \underbrace{a_1}_{\text{supervised}},\; \underbrace{o_1}_{\text{masked}},\; \underbrace{a_2}_{\text{supervised}},\; \underbrace{o_2}_{\text{masked}},\; \dots,\; \underbrace{a_K}_{\text{supervised}})$$
    - Each turn $k$ draws from a deterministic, turn-indexed RNG stream `cr_bits(episode_seed, k)` so variable-length tool outputs never couple downstream RNG draws across sibling rollouts.
-   - Enforce a hard `max_tool_turns` (`e.g., 6–12`), per-call wall timeout, and strict XML/JSON schema validation (`qwen4/tool-parse.coax`). Malformed `<tool_call>` syntax returns a structured error observation inside `<tool_response>` (giving the model a chance to self-correct within the episode, while charging turn budget) rather than crashing the worker.
+   - Enforce a hard `max_tool_turns` (`e.g., 6–12`), **match per-turn/episode `max_tokens` between training and evaluation** (training at `16K` while evaluating at `4K` causes late-RL pass@1 collapse from truncated reasoning!), and validate XML/JSON schemas (`qwen4/tool-parse.coax`). Malformed `<tool_call>` syntax returns a structured error observation inside `<tool_response>` (giving the model a chance to self-correct within the episode, while charging turn budget) rather than crashing the worker.
+   - For multi-harness agentic RL, wire-level black-box `CaptureProxy` trace reconstruction across context compaction/sub-agents, and 1-sandbox-per-rollout disaggregated async architecture, see **[`agentic-harnesses-and-scale.md`](agentic-harnesses-and-scale.md)**.
 2. **Training Controllable Reasoning Effort (`off`, `low`, `high`, `xhigh`):**
    - Models like `Qwen4` expose explicit effort levels (`Q4_EFFORT_{OFF,LOW,HIGH,XHIGH}` in [`chat-encode.coax`](../../lib/qwen4/chat-encode.coax)).
    - Without explicit effort-conditioned post-training, RLVR pushes *every* mode toward maximum-length `16K` thinking — ruining latency on trivial queries!
@@ -285,19 +289,20 @@ Psionic adopts **two complementary defenses** specifically proven for large spar
 
 ## 7. Knowledge Distillation, Model Merging & Speculative Head Alignment
 
-### 7.1 Off-Policy vs. On-Policy Distillation (`GKD`)
+### 7.1 The Three 2026 Frontier Distillation Modes (`GKD`, `MOPD`, and Self-Distillation)
 
-Distilling a large RL-tuned teacher $\pi_T$ (e.g., a 64-layer `1.1T` Ergo or large Qwen 4 teacher, or a `high`-effort specialized checkpoint) into a fast student $\pi_\theta$ (or `low`-effort / compact variant):
+Distillation provides **dense token-level supervision** (`1` probability vector per token vs. `1` scalar outcome per episode in RL — converging in `~1/10` the accelerator hours of RL when a capable teacher exists!). Modern frontier recipes use one unified teacher-student mechanic in three distinct configurations:
 
-- **Static Off-Policy Logit Distillation:** Minimizes $\mathbb{D}_{\text{KL}}(\pi_T(\cdot \mid x, y^*_{<t}) \,\|\, \pi_\theta(\cdot \mid x, y^*_{<t}))$ on fixed teacher trajectories $y^*$.
-  - **Storage trick (`ergo-small.md`):** Storing full $248\text{K}$ FP32 teacher logits takes `1 MB/token` (`1 TB` per `1M` tokens). Instead, store **Top-$K$ (`K = 128`) `(int32 id, bf16 logprob)` pairs + 1 residual tail mass scalar** = **`~770 bytes/token`** (`>1,200×` smaller, capturing `>99.99%` of probability mass), computing exact sparse KL + tail bucket loss!
-  - **Limitation:** Exposure bias — during inference, the student visits its *own* prefix states where it never saw teacher guidance.
-- **On-Policy Generalized Knowledge Distillation (`GKD` — Gold Standard for Post-Training):**
-  1. Student $\pi_\theta$ samples on-policy rollouts $y \sim \pi_\theta(\cdot \mid x)$ (fast with MTP!).
-  2. Teacher $\pi_T$ runs **one parallel prefill pass** (zero sequential decode!) over $(x, y)$ to yield $\pi_T(\cdot \mid x, y_{<t})$ at every position $t$.
-  3. Minimize Reverse KL $\mathbb{D}_{\text{KL}}(\pi_\theta \,\|\, \pi_T)$ (mode-seeking — prevents student from hedging across multiple incompatible reasoning paths) or generalized Jensen-Shannon Divergence $\text{JSD}_\beta(\pi_T \,\|\, \pi_\theta)$ at temperature $T = 1.0$:
+1. **Mode 1 — Large Teacher $\to$ Compact Student (`Off-Policy` vs. `On-Policy GKD`):**
+   - **Static Off-Policy Logit Distillation:** Minimizes $\mathbb{D}_{\text{KL}}(\pi_T(\cdot \mid x, y^*_{<t}) \,\|\, \pi_\theta(\cdot \mid x, y^*_{<t}))$ on fixed teacher trajectories $y^*$. Store **Top-$K$ (`K = 128`) `(int32 id, bf16 logprob)` pairs + 1 residual tail mass scalar** = **`~770 bytes/token`** (`>1,200×` smaller than `1 MB/tok` full `248K` FP32 logits, capturing `>99.99%` of mass!). Suffers from *exposure bias* because the student never visits its own mistakes.
+   - **On-Policy Generalized Knowledge Distillation (`GKD`):** Student $\pi_\theta$ samples on-policy rollouts $y \sim \pi_\theta(\cdot \mid x)$; teacher $\pi_T$ runs **one parallel compute-bound prefill pass** over $(x, y)$ (`>2,000+ tok/s` on TPU `256×256` MXUs, zero sequential decode!); student minimizes per-token **Reverse KL** $\mathbb{D}_{\text{KL}}(\pi_\theta \,\|\, \pi_T)$ (mode-seeking) or $\text{JSD}_\beta(\pi_T \,\|\, \pi_\theta)$:
      $$\mathcal{L}_{\text{GKD}}(\theta) = \frac{1}{|\mathcal{T}|} \sum_{t \in \mathcal{T}} \mathbb{D}_{\text{KL}}\big(\pi_\theta(\cdot \mid x, y_{<t}) \;\big\|\; \pi_T(\cdot \mid x, y_{<t})\big)$$
-  - Notice why `GKD` is extraordinarily cheap on Cloud TPUs: teacher scoring is **100% compute-bound prefill** on `256×256` MXUs (`>2,000+ tok/s`), never bandwidth-bound `B=1` decode!
+2. **Mode 2 — `MOPD` (Multi-Teacher On-Policy Distillation: Merging RL Specialists Into One Model):**
+   - Sequential multi-domain RL (math $\to$ code $\to$ agentic tool use) notoriously degrades earlier stages. Instead of fragile sequential RL, frontier pipelines (`DeepSeek-V4`, `MiMo-V2-Flash`, `Nemotron 3 Ultra`, `LFM2.5`) train **separate domain RLVR specialists** $\pi_{T_1}, \dots, \pi_{T_D}$ (often the **exact same size and architecture** as the student!) and then train **one unified student on-policy**:
+   - For each prompt $x \in \mathcal{D}_d$, the unified student generates rollout $y \sim \pi_\theta(\cdot \mid x)$ and minimizes Reverse KL against domain $d$'s specialist teacher $\pi_{T_d}(\cdot \mid x, y_{<t})$! RL discovers behavior via sparse outcomes; `MOPD` consolidates all specialists losslessly via dense token-level signals.
+3. **Mode 3 — Self-Distillation ("When the Teacher Is a Better-Conditioned You"):**
+   - **Privileged-Context Self-Distillation (`Composer 2.5`):** Condition the frozen teacher copy on privileged context $c_{\text{priv}}$ (a rubric, compiler hint, skill guide, or reference plan) while the student sees only the raw prompt $x$. Minimizing $\mathbb{D}_{\text{KL}}(\pi_\theta(\cdot \mid x, y_{<t}) \,\|\, \text{sg}(\pi_{\theta_0}(\cdot \mid x, c_{\text{priv}}, y_{<t})))$ bakes the privileged behavior directly into the weights with zero inference-time prompt tax!
+   - **Earlier-Checkpoint Continual Self-Distillation (`GLM-5`, `Thinking Machines`):** After domain SFT or sequential RL, run a short on-policy distillation pass using the **pre-adaptation checkpoint $\theta_{\text{earlier}}$** as teacher on general prompts — restoring erased general behaviors while retaining newly learned domain capabilities.
 
 ### 7.2 Weight-Space Specialist Merging
 
@@ -347,3 +352,18 @@ No post-trained checkpoint or LoRA adapter is promoted on training loss or cherr
 | **Domain SFT aced new task, general coding/math dropped 15 points** | Catastrophic forgetting from 100%-domain batches or excessive LR | Held-out base-skill `bpb` / accuracy (`SF_DRIFT_MAX`) | Mix `10–15%` general replay windows ([Ch 137](../../../books/psionic/ch137-continued-pretraining-and-task-adaptation.md)), switch to **MoE-LoRA**, or lower full-weight LR `3×`. |
 | **Post-trained model works in BF16, degrades badly in `Q4_K_M` GGUF** | Weight outliers from zero weight decay / high LR blowing up 32-element block scales | Max per-channel weight kurtosis / `absmax` before vs. after tuning | Keep decoupled weight decay (`0.01–0.05`) on 2D matrices, merge bounded-norm LoRA, and calibrate importance matrix (`imatrix`) for sub-4-bit (`IQ2_XS`/`IQ4_XS`) exports. |
 | **Serving `tok/s` drops 40% after post-training despite identical FLOPs** | `blk.40.nextn` MTP head left frozen while trunk shifted | `Qwen4TurnStats.mtp_accepted_total / mtp_drafted_total` | Run Stage 6 **Frozen-Trunk MTP Distillation** (`500–2,000` steps) or joint `L_trunk + 0.15 L_mtp` during SFT. |
+| **Coding agent gains `+20%` in one harness, drops to `<5%` in another** | Single-harness action-format, context-compaction, or control-flow overfitting | Held-out cross-harness matrix (`OpenAgents Coder`, `OpenCode`, `Claude Code`, `Codex`) | Rotate harnesses per GRPO group (fixed within each group) + randomize tool schemas ([`agentic-harnesses-and-scale.md`](agentic-harnesses-and-scale.md)). |
+| **Agentic RL peaks at step `50–500`, then held-out `pass@1` falls while train reward rises** | Train `max_tokens` (`16K`) > eval `max_tokens` (`4K`), or small-dataset overfitting | Truncated eval cell count; held-out checkpoint curve (`Qwen4` CyberDefense step 50 vs. 100) | Match train and eval `max_tokens` caps, gate checkpoints on held-out eval every `25–50` steps, and add gated tool-efficiency bonus (`<= 0.1`). |
+
+---
+
+## 9. Primary References & Companion Curriculum
+
+- **Psionic Internal Authorities:** [`books/psionic/`](../../../books/psionic/SUMMARY.md) (`Ch 124`, `Ch 136–141`, `Ch 215`, `Ch 239–248`, `Ch 272–274`, `Ch 277–284`), [`psionic/docs/self-improvement.md`](../self-improvement.md), and [`psionic/docs/decisions.md`](../decisions.md).
+- **Agentic Post-Training Curriculum & Surveys (2026):**
+  - [A Curriculum for Post-Training Agents](https://huggingface.co/blog/huggingface/train-agents) & [Agent Terms Glossary: Model, Scaffolding, Harness](https://huggingface.co/blog/agent-glossary)
+  - [Distillation in 2026: Off-Policy, On-Policy, MOPD, and Self-Distillation](https://huggingface.co/blog/sergiopaniego/distillation-2026)
+  - [How Frontier Models Train on Outcomes in 2026 (`GRPO`, `DAPO`, `Dr.GRPO`, `GSPO`, `CISPO`)](https://huggingface.co/blog/sergiopaniego/agentic-rl-2026)
+  - [One Sandbox Per Rollout: RL Environments in 2026](https://huggingface.co/blog/sergiopaniego/rl-environments-2026) & [The Ultimate Guide to Multi-Harness RL](https://huggingface.co/spaces/FineEnvs/multi-harness-rl)
+  - [Keep the Tokens Flowing: Lessons from 16 Open-Source Async RL Libraries](https://huggingface.co/blog/async-rl-training-landscape)
+  - [Welcome Qwen 4: Architecture, Inference & TRL Harness-Adapter RL](https://huggingface.co/blog/qwen4)

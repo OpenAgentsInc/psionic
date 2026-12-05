@@ -6,7 +6,7 @@ Architecture, `#authority` Coax specifications, GPU/host memory separation, loca
 
 ## 1. Architecture Summary (`Qwen4-35B-A3B`)
 
-`Qwen4-35B-A3B` combines a `40`-layer, `1,048,576`-context (`1M`) hybrid linear/sparse-attention Mixture-of-Experts trunk (`~35.05B` parameters, `~3.3B` active/token) with a `20.48B` Layer-1 Per-Layer Embedding (`PLE`) n-gram lookup table, a `blk.40` NextN Multi-Token Prediction (`MTP`) head, and a 3D `M-RoPE` vision encoder (`mmproj`):
+`Qwen4-35B-A3B` (**Apache-2.0**, released 2026-12-04; [announcement](https://huggingface.co/blog/qwen4)) combines a `40`-layer, `1,048,576`-context (`1M`) hybrid linear/sparse-attention Mixture-of-Experts trunk (`~35.05B` text trunk parameters / `~3.8B` active multimodal accounting, `~3.3B` text trunk active/token) with a `20.48B` Layer-1 Per-Layer Embedding (`PLE`) n-gram lookup table, a `blk.40` NextN Multi-Token Prediction (`MTP`) head, and a 3D `M-RoPE` image/video vision encoder (`mmproj`). Upstream publishes `Qwen/Qwen4-35B-A3B` (BF16), `Qwen/Qwen4-35B-A3B-FP8` (FP8), `ggml-org/Qwen4-35B-A3B-GGUF` (`Q4_K_M`, `Q6_K`, `Q8_0`), and Unsloth `UD-IQ2_XS`:
 
 - **Core dimensions ([`psionic/lib/qwen4/types.coax`](../../lib/qwen4/types.coax)):** `n_layer = 40`, `n_embd = 2048`, `n_vocab = 248,320`, `context_length = 1,048,576`.
 - **4-Stream Low-Rank Gated Hyper-Connections ([`hc.coax`](../../lib/qwen4/hc.coax)):** `hc_count = 4` residual streams (`hc_dim = 8192`), `hc_lowrank = 256`, per-stream RMSNorm, and sigmoid stream-injection gates before every attention/SSM and MoE sub-block.
@@ -16,8 +16,9 @@ Architecture, `#authority` Coax specifications, GPU/host memory separation, loca
 - **256-Expert + Sigmoid-Gated Shared SwiGLU MoE ([`moe.coax`](../../lib/qwen4/moe.coax)):** `256` routed experts (`top_k = 8`, `n_ff_exp = 512`) plus `1` sigmoid-gated shared expert (`n_ff_shexp = 512`).
 - **Layer-1 (`blk.1`) 20.48B Per-Layer Embedding ([`ple.coax`](../../lib/qwen4/ple.coax)):** `per_layer_token_embd.weight [128, 160003584]` (`14.08 GB` in `Q5_0`, `11.52 GB` in `IQ4_NL`, `40.96 GB` in `BF16`) indexed by `3`-gram rolling hashes across `16` heads (`8` heads/ngram), gated by signed-sqrt, and mixed through a `4`-tap `3`-dilated causal `conv1d`. Kept **strictly host-lazy `mmap`'d (`0 MB` GPU VRAM)** during local inference so `16–32 GB` GPUs and Macs admit `Qwen4-35B-A3B` cleanly.
 - **NextN Multi-Token Prediction (`blk.40.nextn.*`, [`mtp.coax`](../../lib/qwen4/mtp.coax)):** Self-speculative `QSA + 256-expert MoE` draft block (`574.7 MB` in `Q4_K_M`) with lossless greedy/rejection verification and `#authority` 5-subsystem rollback (QSA KV, `kpool` indexer, `30` FP32 GDN states + conv, `blk.1` PLE dilated conv, and MTP KV/`h_nextn`).
-- **Chat, `<think>` Effort & XML Tool Protocol ([`chat-encode.coax`](../../lib/qwen4/chat-encode.coax), [`tool-parse.coax`](../../lib/qwen4/tool-parse.coax)):** Exact `248,320` BPE tokenizer, segment-isolated special-token admission (`allow_special`), reasoning effort modes (`off`, `low`, `high`, `xhigh`), and streaming `<think>` + XML `<tool_call>` JSON-Schema parser.
-- **Multimodal Vision ([`vision.coax`](../../lib/qwen4/vision.coax)):** `mmproj-Qwen4-35B-A3B-BF16.gguf` (`902.8 MB`), `factor = 32` (`patch = 16, merge = 2`) smart resize, 3D `IMRoPE` coordinate planner, and `248056` (`<|image_pad|>`) PLE hash stand-in.
+- **Chat, `<think>` Effort & XML Tool Protocol ([`chat-encode.coax`](../../lib/qwen4/chat-encode.coax), [`tool-parse.coax`](../../lib/qwen4/tool-parse.coax)):** Exact `248,320` BPE tokenizer, segment-isolated special-token admission (`allow_special`), reasoning effort modes (`off`, `low`, `high`, `xhigh` — **defaults to `high` when unspecified**), and streaming `<think>` + XML `<tool_call>` JSON-Schema parser.
+- **Multimodal Image & Video Vision ([`vision.coax`](../../lib/qwen4/vision.coax)):** `mmproj-Qwen4-35B-A3B-BF16.gguf` (`902.8 MB`), `factor = 32` (`16×16` patches + `2×2` spatial merge) smart resize, `2 FPS` consecutive frame-pair video attention, 3D `IMRoPE` coordinate planner, and `248056` (`<|image_pad|>`) PLE hash stand-in.
+- **Prefix-cache advantage over generic GPU engines:** External KV-only cache layers (such as `LMCache` in upstream vLLM deployments) must be disabled on `Qwen4-35B-A3B` because they cannot snapshot its `30` Gated DeltaNet + `blk.1` PLE dilated-conv states; Psionic's `qwen4_prefix_save` / `qwen4_prefix_restore` snapshots all **5 stateful subsystems** atomically.
 
 ---
 
@@ -35,6 +36,8 @@ Architecture, `#authority` Coax specifications, GPU/host memory separation, loca
 ## 3. Cloud TPU Post-Training Roadmap
 
 Qwen 4 is the inaugural target for Psionic's Cloud TPU post-training stack (`StableHLO` + Mosaic TPU via `libtpu.so` PJRT C API):
+- **[Qwen4-35B-A3B 3×–8× Performance Master Plan](qwen4-performance-master-plan.md)** — Metal 4 / CUDA kernel bottleneck anatomy, Rank-1 GDN lazy fold, and speculative MoE stopping theory (`#1178`).
 - **[Post-Training Overview & Repository Layout](../post-training/README.md)**
 - **[Complete Field Guide to Modern Post-Training](../post-training/guide.md)**
+- **[Agentic Harnesses, Sandboxes, Capture Proxies & Async RL at Scale](../post-training/agentic-harnesses-and-scale.md)**
 - **[Post-Training Qwen 4 (`qwen4exp`) on Cloud TPUs](../post-training/tpu-qwen4.md)** — `FSDP × EP` sharding, `v6e`/`v5p`/`v7x` HBM budgets, `MoE-LoRA` vs. full-trunk vs. sparse-PLE regimes, `GSPO` + MoE Routing Replay RLVR, `blk.40` MTP realignment, and GGUF v3 round-trip export.

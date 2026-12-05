@@ -9,8 +9,9 @@ Architecture, repository layout, book audit, mathematical reference, and Cloud T
 | Document | Scope |
 | --- | --- |
 | **[README.md](README.md)** *(this file)* | Audit of what *The Psionic Book* and `psionic/lib/` already implement for post-training, what is missing at 35B+ hybrid MoE scale, and the canonical repository layout carved out for post-training code, fixtures, platform hosts, and verification gates. |
-| **[guide.md](guide.md)** | **The Complete Field Guide to Modern Post-Training:** end-to-end stage taxonomy (Midtraining/CPT → Cold-Start SFT → Preference/DPO → RLVR → Generative Judges → On-Policy Distillation → MTP Realignment → Quantization & Promotion), data/masking/packing rules, LoRA/DoRA/MoE-LoRA, AdamW vs. Muon, DPO/IPO/KTO/SimPO/ORPO, GRPO/Dr.GRPO/DAPO/GSPO/CISPO + MoE Routing Replay, multi-turn tool RL, `<think>` effort control, calibration gates, and a symptom-to-fix debugging playbook. |
-| **[tpu-qwen4.md](tpu-qwen4.md)** | **Post-Training Qwen 4 (`qwen4exp`) on Cloud TPUs:** exact `Qwen4-35B-A3B` `57.1B`-parameter (`~35.3B` trunk + `20.48B` PLE + `0.88B` MTP + `0.45B` vision) memory & byte accounting, Safetensors ↔ PJRT ↔ GGUF v3 round-trip pipeline, `v6e`/`v5p`/`v7x` 90%-HBM slice sizing across LoRA / full-trunk / sparse-PLE regimes, `FSDP × EP` sharding for `256×256` MXUs, subsystem-by-subsystem StableHLO/Mosaic backward passes (HC, Chunked-WY FP32 Gated DeltaNet, QSA sparse attention + lightning indexer, sparse PLE, 256-expert MoE + Routing Replay, chunked 248K CE + `z-loss`, `blk.40` MTP alignment), `<think>` & XML `<tool_call>` RLVR verifiers, and Milestones M0–M5. |
+| **[guide.md](guide.md)** | **The Complete Field Guide to Modern Post-Training:** end-to-end stage taxonomy (Midtraining/CPT → Cold-Start SFT → Preference/DPO → RLVR → Verifier-Anchored Judges → `GKD`/`MOPD`/Self-Distillation → MTP Realignment → Quantization & Promotion), data/masking/packing rules, `canonical_lora` & `MoE-LoRA`, AdamW vs. Muon, RPO/DPO/IPO/SimPO/KTO, GRPO/Dr.GRPO/DAPO/GSPO/CISPO + `Keep Routing` & `Keep Sampling Mask`, `<think>` effort control, calibration gates, and a 14-mode debugging playbook. |
+| **[agentic-harnesses-and-scale.md](agentic-harnesses-and-scale.md)** | **Post-Training Agents, Harnesses, Sandboxes & Async RL at Scale:** 5-rung agentic curriculum (`Model` vs. `Scaffolding` vs. `Harness`), multi-harness rotation to prevent format/context/control-flow lock-in, wire-level black-box `CaptureProxy` + call-DAG `TrainingTrace` reconstruction across context compaction/sub-agents, 1-sandbox-per-rollout isolation, correctness-gated tool-efficiency rewards, and the 7-axis disaggregated async RL architecture (per-token `model_version`, `TIS+OPSM`, sub-ms `MoE-LoRA` sync, Prefix-Resume). |
+| **[tpu-qwen4.md](tpu-qwen4.md)** | **Post-Training Qwen 4 (`qwen4exp`) on Cloud TPUs:** exact Apache-2.0 `Qwen4-35B-A3B` `56.8B`-parameter (`~35.05B` trunk + `20.48B` PLE + `0.86B` MTP + `0.45B` vision) memory & byte accounting, Safetensors ↔ PJRT ↔ GGUF v3 round-trip pipeline, `v6e`/`v5p`/`v7x` 90%-HBM slice sizing across LoRA / full-trunk / sparse-PLE regimes, `FSDP × EP` sharding for `256×256` MXUs, subsystem StableHLO/Mosaic VJPs, disaggregated TPU rollout + trainer async RLVR, `MOPD` consolidation, and Milestones M0–M5. |
 
 Related target & runtime specifications:
 - **[Qwen 4 (`qwen4exp`) Target Survey & Runtime Status](../targets/qwen4.md)** — `psionic/lib/qwen4/` `#authority` specs and `psionic-qwen4-{serve,cli}` Metal 4 / CUDA inference runtimes.
@@ -71,6 +72,7 @@ psionic/
 │   ├── post-training/                 # ◄── Post-training architecture, field guide & target playbooks
 │   │   ├── README.md                  #     Master index, book audit & repository layout contract
 │   │   ├── guide.md                   #     Comprehensive reference on modern post-training methods
+│   │   ├── agentic-harnesses-and-scale.md # Multi-harness RL, CaptureProxy, sandboxes & async RL
 │   │   └── tpu-qwen4.md               #     Cloud TPU post-training spec & roadmap for Qwen 4 (qwen4exp)
 │   └── targets/
 │       ├── qwen4.md                   # ◄── Qwen 4 (qwen4exp) architecture & runtime target survey
@@ -83,8 +85,9 @@ psionic/
 │   │   ├── admit.coax                 #     Dataset, split, exposure-ledger, mask & TPU HBM training admission
 │   │   ├── packing.coax               #     Best-fit sequence packing, doc_id masks, M-RoPE & SSM reset maps
 │   │   ├── objectives.coax            #     Chunked CE+z-loss, DPO/RPO/IPO/SimPO/KTO, GRPO/Dr.GRPO/DAPO/GSPO/CISPO
-│   │   ├── lora.coax                  #     Dense + grouped 256-expert MoE LoRA/rsLoRA/DoRA & base-digest pins
-│   │   ├── distill.coax               #     Top-K + tail sparse logit KL/JSD & on-policy GKD objectives
+│   │   ├── lora.coax                  #     Canonical split-QKV + grouped 256-expert MoE LoRA/DoRA & pins
+│   │   ├── distill.coax               #     Top-K+tail sparse KL/JSD, GKD, MOPD & self-distillation
+│   │   ├── capture-trace.coax         #     Call-DAG prefix linker, ATIF audit & per-token model_version queue
 │   │   ├── mtp-align.coax             #     NextN MTP / drafter hidden+logit alignment loss & acceptance gate
 │   │   ├── verifiers.coax             #     3-way admitted math, JSON/XML tool-schema & Coax compiler checkers
 │   │   └── checkpoint.coax            #     Atomic distributed shard manifest, RNG/step/moment state & rollback
@@ -119,6 +122,7 @@ psionic/
 
 ## 4. Recommended Reading Order
 
-1. Read **[guide.md](guide.md)** for the full landscape of modern post-training stages, objectives, data hygiene, MoE/hybrid RL stability tricks (`DAPO`, `Dr.GRPO`, `GSPO`/`CISPO`, Routing Replay, on-policy `GKD`), MTP alignment, evaluation gates, and failure-mode diagnostics.
-2. Read **[../targets/qwen4.md](../targets/qwen4.md)** for a concise reference on `Qwen4-35B-A3B` (`qwen4exp`) as implemented in `psionic/lib/qwen4/` and `psionic/platform/qwen4-*`.
-3. Read **[tpu-qwen4.md](tpu-qwen4.md)** for the concrete Cloud TPU memory budgets, `FSDP × EP` sharding topology, subsystem backward graphs, PLE/QSA/MTP training treatments, and Milestones M0–M5 to execute our first Qwen 4 post-training runs on `v6e`, `v5p`, and `v7x`.
+1. Read **[guide.md](guide.md)** for the full landscape of modern post-training stages, objectives, data hygiene, MoE/hybrid RL stability tricks (`DAPO`, `Dr.GRPO`, `GSPO`/`CISPO`, `Keep Routing`, `Keep Sampling Mask`), `GKD`/`MOPD`/self-distillation, MTP alignment, evaluation gates, and failure-mode diagnostics.
+2. Read **[agentic-harnesses-and-scale.md](agentic-harnesses-and-scale.md)** for multi-turn agentic RL, preventing single-harness lock-in, wire-level `CaptureProxy` call-DAG trace reconstruction, 1-sandbox-per-rollout isolation, and disaggregated async RL systems design.
+3. Read **[../targets/qwen4.md](../targets/qwen4.md)** for a concise reference on Apache-2.0 `Qwen4-35B-A3B` (`qwen4exp`) as implemented in `psionic/lib/qwen4/` and `psionic/platform/qwen4-*`.
+4. Read **[tpu-qwen4.md](tpu-qwen4.md)** for the concrete Cloud TPU memory budgets, `FSDP × EP` sharding topology, subsystem backward graphs, PLE/QSA/MTP training treatments, and Milestones M0–M5 to execute our first Qwen 4 post-training runs on `v6e`, `v5p`, and `v7x`.
