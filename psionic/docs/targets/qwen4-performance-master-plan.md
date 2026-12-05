@@ -1,11 +1,10 @@
 # Theory & Master Plan for 3×–8× Qwen4-35B-A3B Performance in Psionic
 
-**Canonical Baseline Audited:** `OpenAgentsInc/psionic` @ `28dc00773a` (incorporating Metal 4 commits `f1a4226f` & `76085831`), `OpenAgentsInc/coax` @ `07d2f5b`, and `OpenAgentsInc/openagents` @ `6299696535` (`v1.0.0-rc8`).
+**Canonical Baseline Audited:** `OpenAgentsInc/psionic` @ `28dc00773a` (initial baseline) → **`9ac213e496` (Waves 1–2B / Phases 1–5 shipped)**, `OpenAgentsInc/coax` @ `07d2f5b` → **`5e67005` (`7f26dc4` + `f2fcb2a` shipped)**, and `OpenAgentsInc/openagents` @ `6299696535` → **`e218e5bf7c` (`#14357` shipped)**.
 
 **Committed Specs & GitHub Tracking Issues:**
-- **Master Roadmap (`OpenAgentsInc/psionic`):** [#1178](https://github.com/OpenAgentsInc/psionic/issues/1178) — Phases [#1173](https://github.com/OpenAgentsInc/psionic/issues/1173) (`P1`), [#1174](https://github.com/OpenAgentsInc/psionic/issues/1174) (`P2`), [#1175](https://github.com/OpenAgentsInc/psionic/issues/1175) (`P3`), [#1176](https://github.com/OpenAgentsInc/psionic/issues/1176) (`P4`), [#1177](https://github.com/OpenAgentsInc/psionic/issues/1177) (`P5`) — Canonical doc: `psionic/docs/targets/qwen4-performance-master-plan.md`
-- **Upstream Coax GPU Backend (`OpenAgentsInc/coax`):** [#4](https://github.com/OpenAgentsInc/coax/issues/4) — Canonical doc: `coax/docs/gpu-compute-codegen-primitives.md`
-- **OpenAgents Desktop & Agent Integration (`OpenAgentsInc/openagents`):** [#14357](https://github.com/OpenAgentsInc/openagents/issues/14357) — Canonical doc: `docs/desktop/2026-12-04-qwen4-psionic-acceleration-spec.md`
+- **Wave 1–3 Shipped (`CLOSED`):** `OpenAgentsInc/psionic` [#1178](https://github.com/OpenAgentsInc/psionic/issues/1178) ([#1173](https://github.com/OpenAgentsInc/psionic/issues/1173)–[#1177](https://github.com/OpenAgentsInc/psionic/issues/1177)), `OpenAgentsInc/coax` [#4](https://github.com/OpenAgentsInc/coax/issues/4), `OpenAgentsInc/openagents` [#14357](https://github.com/OpenAgentsInc/openagents/issues/14357) — Canonical doc: `psionic/docs/targets/qwen4-performance-master-plan.md`
+- **Post-Wave-1..5 Empirical Audit & Phases 6–8 Roofline Closure Plan:** See **Part VI** and **Part VII** below for the exact `PM_PASS_PROF` / `PC_PASS_PROF` reconciliation of all four terms of the Master Multiplicative Identity and the concrete Phase 6–8 roadmap.
 
 > [!IMPORTANT]
 > **Core Thesis:** Qwen4-35B-A3B is **not** a generic Transformer, and treating it like one leaves **3×–4× on Apple Silicon Metal 4** and **5×–8× on NVIDIA CUDA** on the table. Its hybrid geometry — **81 Hyper-Connection (`HC=4`) sublayers** (`0.342B` active params), **30 Gated DeltaNet (`GDN`) linear-recurrence layers** (`1.011B` active params + `60 MiB` state), **10 Sparse GQA (`QSA`) layers** (`0.286B` active params), **40 layers of `256`-expert top-`8` + `1` shared MoE** (`1.154B` active params), **Layer-1 `20B` host-mmap PLE**, **untied `248,320`-vocab LM head** (`0.509B` active params), and **`blk.40` NextN MTP** — activates **`3.322B` parameters (`6.643 GFLOP`) per token**, reading **`2.41 GB` (`Q4_K_M` w/ `Q8S` HC)** to **`2.35 GB` (`UD-IQ2_XS`)** of weights.
@@ -176,7 +175,11 @@ $$
 \text{TPS}(K) = \underbrace{\left(\frac{\text{BW}_{\text{peak}}}{B_{\text{step}}(1)}\right)}_{\substack{\text{Axis 1: Physical}\\\text{Byte Roofline}}} \times \underbrace{\eta_{\text{alu/mem}}}_{\substack{\text{Axes 1 \& 5: Kernel}\\\text{BW Efficiency}}} \times \underbrace{\eta_{\text{sched}}}_{\substack{\text{Axis 2: Graph \&}\\\text{Barrier Occupancy}}} \times \underbrace{\left(\frac{\mathbb{E}[\text{accepted}(K) + 1]}{\frac{C_{\text{verify}}(K+1)}{C_{\text{verify}}(1)} + K \frac{C_{\text{draft}}}{C_{\text{verify}}(1)}}\right)}_{\substack{\text{Axis 3: Speculative Amplification}\\\text{on a 256-Expert MoE}}}
 $$
 
-Today on M5 Max: $254 \times 0.31 \times 0.67 \times 1.26 = \mathbf{66.2\text{ tok/s}}$. Raising $\frac{\text{BW}_{\text{peak}}}{B_{\text{step}}(1)} \to 304$, $\eta_{\text{alu/mem}} \to 0.78$, $\eta_{\text{sched}} \to 0.90$, and $S_{\text{spec}} \to 1.95$ yields **$304 \times 0.78 \times 0.90 \times 1.95 = \mathbf{416\text{ tok/s}}$** (`6.3×` over current coding!). On RTX 4080: $454 \times 0.76 \times 0.91 \times 2.05 = \mathbf{643\text{ tok/s}}$ (`12.4×` over current `51.8 tok/s`!).
+Today (`28dc0077` baseline) on M5 Max: $254 \times 0.31 \times 0.67 \times 1.26 = \mathbf{66.2\text{ tok/s}}$. Raising $\frac{\text{BW}_{\text{peak}}}{B_{\text{step}}(1)} \to 304$, $\eta_{\text{alu/mem}} \to 0.78$, $\eta_{\text{sched}} \to 0.90$, and $S_{\text{spec}} \to 1.95$ yields **$304 \times 0.78 \times 0.90 \times 1.95 = \mathbf{416\text{ tok/s}}$** (`6.3×` over baseline coding). On RTX 4080: $454 \times 0.76 \times 0.91 \times 2.05 = \mathbf{643\text{ tok/s}}$ (`12.4×` over `51.8 tok/s` baseline).
+
+> [!WARNING]
+> **Post-Phases 1–5 Measured Reality Check (`9ac213e4` — Full Accounting in Part VI):**
+> After shipping Waves 1–3 (`#1173`–`#1177`), prefill jumped **`3.37×`–`3.92×`** (`2,294 tok/s` M5 Max, `1,258 tok/s` RTX 4080), cold-restart Desktop TTFT dropped **`20.4×`** (`5,600 → 108.5 ms`), `.ptxb` load dropped **`70×`** (`74.8 s → 1.06 s`), and `256K` context runs in **`12.45 GiB` VRAM** on a `16 GB` RTX 4080. **However, decode throughput is currently `59.7 / 75.1 tok/s` on M5 Max (`1.14×`) and `105.4 / 147.4 tok/s` on RTX 4080 (`2.18×` / `2.85×`) — still `4.4×`–`5.5×` below the `416` / `643 tok/s` theoretical targets.** Hardware counter profiling (`PM_PASS_PROF` / `PC_PASS_PROF`) in **Part VI** proves the Master Multiplicative Identity was **not** wrong — rather, three specific implementation shortcuts left $\eta_{\text{alu/mem}}$ at `0.325` / `0.422` (vs `0.78` / `0.76`), $\eta_{\text{sched}}$ at `0.741` / `0.621` (`682` Metal passes and `937` CUDA launches still un-fused vs `< 180`), and $S_{\text{spec}}$ at `1.26` / `1.40` (`3.0 ms` ungraphed CUDA `blk.40` draft + un-tiled `T > 1` verify). **Part VII** specifies Phases 6–8 to close each factor directly.
 
 ```mermaid
 flowchart TD
@@ -443,3 +446,124 @@ Standalone CLI/server engines see only an opaque OpenAI HTTP socket. Psionic + C
 5. **Do NOT Quantize GDN Recurrent State Below `BF16`/`FP16` (e.g., `INT8`/`INT4` SSM State):** Across `30` layers, `BF16` GDN state is already only **`30 MiB` (`60 MB/tok` R+W = `< 3%` of `B_step`)**. Compressing `30 MiB` to `INT8` saves `< 0.05 ms/tok` (`< 1.2%`) while introducing cumulative rounding drift across 100K+ recurrent steps.
 6. **Do NOT Train or Ship External Draft Models (Standalone `0.5B` Drafter or Layer-Skip Self-Speculation):** A standalone `0.5B` `Q4` draft model reads `~300 MB/draft` (`3.5×` heavier than `85.5 MB` `Q4_0` `blk.40`), requires its own 24-layer KV cache, and has *lower* acceptance than Qwen4's co-trained `blk.40` NextN head (`92.4%` step-1 acceptance).
 7. **Do NOT Use CUDA Dynamic Parallelism (`cudaLaunchDevice` / `-rdc=true` / `libcudadevrt`) for Indirect MoE Grids:** `-rdc=true` breaks standalone zero-Toolkit `.ptxb` driver JIT loading (`cuModuleLoadData`) and adds `~15–25 µs` device-launch latency per layer (`+0.8 ms/tok`). A **persistent grid-stride CTA loop reading `*d_active_tiles` in global L2** works inside standard CUDA Graphs on every driver (`sm_75..sm_120`) with `0 µs` launch overhead.
+
+---
+
+## Part VI — Post-Wave-1..5 Empirical Audit: Why We Are at `75 tok/s` (Mac) & `147 tok/s` (4080) Instead of `416` & `643 tok/s`
+
+Following the completion of Phases 1–5 (`OpenAgentsInc/coax` `f2fcb2a`, `OpenAgentsInc/psionic` `9ac213e4`, `OpenAgentsInc/openagents` `e218e5bf7c`), we ran fresh per-kernel hardware counter profiles (`PM_PASS_PROF=1` on Apple M5 Max and `PC_PASS_PROF=1` on NVIDIA RTX 4080 `coderos-4080`) to audit **predicted vs. achieved** numbers across every term of the Master Multiplicative Identity.
+
+### 6.1 Exact 4-Term Master Multiplicative Identity Reconciliation
+
+$$
+\text{TPS}(K) = \underbrace{\left(\frac{\text{BW}_{\text{peak}}}{B_{\text{step}}(1)}\right)}_{\text{Term 1: Byte Roofline}} \times \underbrace{\eta_{\text{alu/mem}}}_{\text{Term 2: Kernel BW Eff}} \times \underbrace{\eta_{\text{sched}}}_{\text{Term 3: Dispatch/Tail}} \times \underbrace{S_{\text{spec}}(K)}_{\text{Term 4: Speculative Gain}}
+$$
+
+| Hardware & Checkpoint | Stage | $\frac{\text{BW}_{\text{peak}}}{B_{\text{step}}(1)}$ (tok/s) | $\eta_{\text{alu/mem}}$ | $\eta_{\text{sched}}$ | `T=1` Decode (tok/s) | $S_{\text{spec}}(K)$ | **Speculative Decode (tok/s)** | Remaining Gap to Target |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Apple M5 Max**<br>`614 GB/s` peak (`~530 GB/s` sus)<br>`Q4_K_M` (`2.47 GB`) vs `UD-IQ4_XS` (`2.02 GB`) | Baseline (`28dc0077`) | `242` | `0.326` | `0.665` | `52.4` | `1.26×` | **`66.2`** | `6.28×` |
+| | **Actual Post-P1..P5 (`9ac213e4`)** | **`248`** | **`0.325`** | **`0.741`** | **`59.7`** | **`1.26×`** | **`75.1`** *(+35% XML)* | **`5.54×` (`1.23 × 2.40 × 1.21 × 1.55`)** |
+| | Target (Part III) | `304` | `0.780` | `0.900` | `213.4` | `1.95×` | **`416.1`** | `1.00×` |
+| **NVIDIA RTX 4080 (16 GB)**<br>`716.8 GB/s` peak (`~635 GB/s` sus)<br>`UD-IQ2_XS` + `Q4RP` (`1.78 GB` vs `1.58 GB`) | Baseline (`28dc0077`) | `289` | `0.251` | `0.668` | `48.4` | `1.07×` | **`51.8`** | `12.41×` |
+| | **Actual Post-P1..P5 (`9501f271`)** | **`402`** | **`0.422`** | **`0.621`** | **`105.4`** | **`1.40×`** | **`147.4`** | **`4.37×` (`1.13 × 1.80 × 1.47 × 1.47`)** |
+| | Target (Part III) | `454` | `0.760` | `0.910` | `314.0` | `2.05×` | **`643.7`** | `1.00×` |
+
+> [!IMPORTANT]
+> **Key Takeaway from the Reconciliation Table:**
+> Every multiplicative factor accounts to `< 0.5%` for the measured throughput. Phases 1–5 **delivered** on memory-footprint compression (`256K` in `12.45 GiB` VRAM on RTX 4080 and `21.75 GiB` on Mac), cold startup (`74.8 s → 1.06 s`), `.q4p` disk-mmap TTFT (`5.6 s → 108.5 ms`), `Snapshot B` tool-loop caching (`100.0%` hit), and prefill (`3.37×`–`3.92×`), **but left `75–85%` of the decode leap unrealized** because seven concrete kernel-layout, fusion, and draft-graph items in Phases 2–4 were only partially implemented or bypassed on the `n_tok <= 8` path.
+
+---
+
+### 6.2 Measured Post-P1..P5 Kernel Profiles (`9ac213e4`) — The 7 Smoking Guns
+
+#### A. Apple M5 Max `T=1` Decode Profile (`PM_PASS_PROF=1`, `9ac213e4`: `682` Passes, `19.576 ms` Kernel Sum)
+
+| Kernel (`9ac213e4`, M5 Max `T=1`) | Calls | GPU Time (ms) | % Step | Avg TGs (`items`) | Achieved BW | Why It Missed the Target |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`q4k_proj16_q4k_u32`** *(GDN/QSA/shexp Q4_K)* | `88` | **`4.401`** | `22.5%` | `296.0` | **`145 GB/s`** (`24%`) | **No `Q4S4` planar repack & no `Q8_1` dot:** 32 SIMD lanes read `1,152 B`-strided AoS rows (`32` cache lines/load!) + scalar FP32 bitshift unpack instead of coalesced `uint4` + `char4` dot. |
+| **`q4k_moe_gu_q4k_1`** *(40L × 8 routed gate+up)* | `40` | **`2.369`** | `12.1%` | `512.0` | **`159 GB/s`** (`26%`) | Same strided `Q4_K` AoS layout + split `gate`/`up` pointers (`16` streams) + scalar FP32 unpack. |
+| **`q4k_proj16_q6s4`** *(`w_output` + 34 Q6_K projs)* | `35` | **`1.934`** | `9.9%` | `823.8` | **`340 GB/s`** (`55%`) | **Control proof:** Where we *did* repack to planar `u32x4` (`Q6S4`), BW jumped **`2.34×`** (`145 → 340 GB/s`, `~420 GB/s` on `w_output`!). |
+| **`q4k_hc_up_mix_q8s_v2` + `hc_down_silu_q8s` + `hc_combine_norm`** *(81 HC sublayers)* | **`243`** | **`4.441`** | **`22.7%`** | `512` / `260` / **`4.0`!** | **`82 GB/s`** (`13%`) | **Barrier collapse was NOT completed (`682` passes vs `< 180` target!):** `81` `4`-TG `hc_combine_norm` passes alone burn **`1.688 ms` (`8.6%` of step) on 4 of 40 cores (`14.8 GB/s`)**! |
+| **`q4k_moe_dn_q6k_nb` + `q4k_moe_dn_q4k_nb`** | `40` | **`1.836`** | `9.4%` | `1024.0` | **`126 GB/s`** (`21%`) | `down_exps` (`Q6_K` on 20 layers) was **not** wired to `q4k_moe_dn_q6s4_nb` on `T=1`, and `1,024` TGs compute `1` row of `cols=512` (`2` superblocks/lane). |
+| **`q4k_proj4_bf16_v2` (`80`) + `q4k_moe_route_1` (`40`) + `q4k_shexp_gu_q4k` (`40`)** | **`160`** | **`2.558`** | **`13.1%`** | `58.5` / **`1.0`!** / `128` | **`38 GB/s`** (`6%`) | `q4k_moe_route_1` still launches **1 single warp (`32` threads) + full-GPU barrier `40×`/tok (`0.743 ms`)**; `[64, 2048]` `ssm_ba` and `shexp` remain un-merged. |
+| **`q4k_gdn_step_fused` (`30`) + `qsa` (`30`) + misc** | `66` | **`1.756`** | `9.0%` | `32.0` / `16.0` | — | `FP32` GDN state (`120 MB` R+W vs `60 MB` `BF16` because `fold_a` vs in-step rounding differed by `1` ULP before fix). |
+
+#### B. NVIDIA RTX 4080 `T=1`, `T=2` Verify & `blk.40` Draft Profiles (`PC_PASS_PROF=1`, `9501f271`: `937` Trunk Launches + `279` Draft Launches)
+
+| Kernel (`9501f271`, RTX 4080 `sm_89`) | `T=1` Calls | `T=1` Time (ms) | `T=2` Time (ms) | Avg CTAs (`76` SMs) | Achieved BW | Exact Physical Bottleneck Proven by Profile |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`q4_dp4a_q4_k`** *(140 repacked trunk projs)* | `140` | **`2.483`** | **`3.126`** (`+26%`) | `1,115.4` | **`298 GB/s`** (`42%`) | Non-planar `144 B` `Q4_K` AoS stride caps BW at `42%`; `140` fragmented launches (`shexp_dn`, `attn_k/v`); **`T > 1` re-streams weights (`+51%` at `T=3`)** instead of register-tiling `mr=2..6` tokens! |
+| **`q4_moe_gu_iq2_*` (`40`) + `q4_moe_dn_iq2_*/iq3_*` (`40`)** | `80` | **`2.057`** | **`3.282`** (`+60%`) | `1,024` / **`4,096`!** | **`161 GB/s`** (`22%`) | **`4,096`-CTA Shared-LUT Thrash:** `moe_dn` launches **`4,096` CTAs (`1` row = `148 B` of weights/warp!)**, each initializing `2–4 KB` `__shared__` codebook LUTs (`335 MB` of redundant LUT writes/tok!). |
+| **`q4_hc_up_mix` (`81`) + `dp4a_q8s` (`81`) + `hc_combine_norm` (`81`)** | **`243`** | **`2.561`** | **`2.873`** | `512` / `260` / **`4.0`!** | **`142 GB/s`** (`20%`) | `81` `4`-CTA `hc_combine_norm` launches (`1.111 ms` on `4` of `76` SMs = **`3.1%` BW**!) + `3` launches/sublayer tail drain inside `decode_graph`. |
+| **`q4_dp4a_q6_k`** *(`w_output` `248K` LM head)* | `1` | **`1.053`** | **`1.148`** | `62,080` | **`396 GB/s`** (`55%`) | `w_output` (`417 MB`) was left in `Q6_K` by default (`QWEN4_REPACK_LM_HEAD` not default -> `+137 MB/tok`, `+0.45 ms`). |
+| **`q4_quantize_q8_1`** *(standalone activation quant)* | **`171`** | **`0.582`** | **`0.579`** | **`4.5`!** | **`5 GB/s`** (`0.7%`) | **`QFUSE` was NOT wired:** `171` standalone `4.5`-CTA launches (`94%` SMs idle) instead of fusing `Q8_1` write into preceding norm/combine/SwiGLU epilogues! |
+| **`q4_shexp_gu` (`40`) + `proj_bf16` (`52`) + `moe_route_1` (`40`)** | **`132`** | **`1.371`** | **`1.766`** | `128` / `105` / **`1.0`!** | **`45 GB/s`** (`6%`) | Shared expert (`LFUSE`) not merged as 9th expert slot; router left in `BF16` (`42 MB`); `40` `1`-warp `moe_route_1` launches (`0.359 ms`). |
+| **`q4_qsa_flash_tile4` on `T=1` Decode (BUG!)** | `10` | **`0.452`** | `0.492` | **`2.0`!** | — | **Dispatch bug:** `qwen4-cuda.c` calls the heavy Tensor-Core `flash_tile4` prefill kernel (`2` CTAs, `45 µs/call`) during `T=1` decode instead of Split-K `q4_attn_gqa_sk` (`0.05 ms`), wasting **`0.40 ms/tok`**! |
+| **`q4_gdn_conv_l2` (`30`) + `step_t` (`30`) + `norm_gate` (`30`) + `ba` (`30`)** | `120` | **`0.756`** | `0.918` | `64` / `256` / **`8.0`!** | — | Split into `4` launches/layer (`120` launches) instead of `1` fused GDN kernel (`0.32 ms`). |
+| **Ungraphed `blk.40` Draft Loop (`K=4..6`, `step=8/10`)** | **`279`** | — | **`2.93–3.01 ms`!** | `1`–`2,754` | — | **Biggest MTP bottleneck on CUDA:** `blk.40` drafting (`279` host launches, `Q8S` `dvocab` `0.62 ms`, `Q4_K` `blk.40` `0.42 ms`) is **NOT in a CUDA Graph**, burning **`3.0 ms/cycle` (`31%` of a 40L trunk pass!)** instead of `0.45 ms`! |
+
+#### C. Why Prefill Hit `2,294 tok/s` (M5 Max) & `1,258 tok/s` (RTX 4080) Instead of `5,200` & `7,500 tok/s`
+1. **On-the-fly lattice dequantization inside single-buffered CUDA Tensor Core loops (`q4_moe_gu_mma` / `q4_moe_dn_mma`):** On `UD-IQ2_XS`, unpacking `IQ2_XS`/`IQ2_S`/`IQ3_XXS` codebooks in software every `32` K-columns with `2` `__syncthreads()` barriers (`128` barriers per `K=2048` GEMM, `0` `cp.async` double-buffering, `16×32` per-warp tile) stalls `sm_89` Tensor Cores at **`~11 TFLOP/s` (`11%` of `97.5 TFLOP/s` peak)**.
+2. **Serial token-by-token GDN recurrence (`for t: 0..<512`) in prefill:** Both `q4k_gdn_rec_fast` and `q4_gdn_step_t` step `512` prompt tokens sequentially (`512` dependent loop iterations × `30` layers = **`15,360` serial recurrent steps**), whereas **Chunkwise-Parallel WY Gated DeltaNet (`chunk = 64`)** converts intra-chunk state evolution into hardware `64×64` `matmul2d` / `mma.sync` matrix multiplies (`8×` fewer serial steps).
+
+---
+
+## Part VII — Phases 6–8 Master Execution Plan: Closing the Remaining `3×–4.4×` Roofline Gap
+
+All proposed work strictly preserves the three core invariants: **100% Coax-generated kernels**, **zero-NVRTC multi-arch `.ptxb`**, and **100% lossless trunk verification (`--mtp-parity-test exact_match=PASS`)**.
+
+### Revised Physics-Grounded Trajectory (`9ac213e4` Current → Phase 6 → Phase 7 → Phase 8)
+
+| Hardware & Checkpoint | Metric | Original (`28dc0077`) | **Current (`9ac213e4`)** | **Phase 6** (Planar `Q4S4` / Multi-Row MoE + `QFUSE`) | **Phase 7** (Mega-HC `<140` Passes + `LFUSE`) | **Phase 8** (Draft Graph + `mr4`/`M8` Verify + WY-GDN) | Physical Roofline |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Apple M5 Max (128 GB)**<br>`Q4_K_M` / `UD-IQ4_XS` | **Decode `T=1` (tok/s)** | `52.4` | **`59.7`** | `118–132` | `165–185` | **`190–210`** | `248–304` |
+| | **Decode Coding + Spec (tok/s)** | `62.0` | **`75.1`** *(~100 w/ XML)* | `160–185` | `245–285` | **`330–410`** | `550+` |
+| | **Prefill `pp2048` (tok/s)** | `~680` | **`2,294`** | `2,900` | `3,400` | **`4,800–6,000`** | `~11,500` |
+| **NVIDIA RTX 4080 (16 GB)**<br>`UD-IQ2_XS` + `Q4RP` v2 | **Decode `T=1` (tok/s)** | `48.4` | **`105.4`** | `175–195` | `245–275` | **`285–310`** | `454` |
+| | **Decode Coding + Spec (tok/s)** | `51.8` | **`147.4`** | `260–300` | `380–440` | **`500–620`** | `850+` |
+| | **Prefill `pp2048` (tok/s)** | `320.6` | **`1,210`** (`1,258` `pp512`) | `2,200` | `2,600` | **`5,800–8,200`** | `~18,000` |
+
+---
+
+### Phase 6 — Unlock $\eta_{\text{alu/mem}}: 0.33\text{--}0.42 \to 0.74+$ (Planar `Q4S4` + `Q8_1` SIMD on Metal; Multi-Row MoE LUT + `QFUSE` on CUDA)
+
+- **Target Gain:** M5 Max `T=1` **`59.7 → 125+ tok/s` (`2.1×`)**; RTX 4080 `T=1` **`105.4 → 185+ tok/s` (`1.75×`)**.
+- **Exact Scope:**
+  1. **Metal Planar `Q4S4` (`u32x4`) Repack + Sublayer `Q8_1` Integer/Half4 SIMD Matvec (`kernels.coax`, `qwen4-metal.c`):**
+     - Apply the exact planar 128-bit `am_load_u32x4` interleaving already proven on `q4k_proj16_q6s4` (`340–420 GB/s`!) to **all `Q4_K` trunk & MoE weights (`Q4S4`)** AND wire `down_exps` (`Q6_K`) to `q4k_moe_dn_q6s4_nb` (replacing the `145 GB/s` strided `q4k_proj16_q4k_u32`, `159 GB/s` `q4k_moe_gu_q4k_1`, and `126 GB/s` `q4k_moe_dn_q6k_nb`, saving **`~5.2 ms/tok`** on M5 Max!).
+     - Pre-quantize sublayer input `x` once into `Q8_1` (`int8[32] + f16 d + f16 sum`) so Metal inner loops use packed 4-way integer dot (`dot(char4, char4)` in Coax `apple.coax`) instead of `32` scalar bitshifts + `int->f32` conversions per superblock.
+  2. **CUDA Multi-Row Shared-LUT MoE (`16` Rows/CTA) + Planar `Q4RP` v2 + Default `Q4_K` `lm_head` (`kernels-cuda.coax`, `qwen4-gguf.c`):**
+     - Refactor `q4_moe_dn_iq2_s/iq2_xs/iq3_xxs_dp4a` and `q4_moe_gu_iq2_*` from `1` row/warp (`4,096` CTAs initializing `335 MB` of `__shared__` LUTs/tok!) to **`16–32` rows per CTA** sharing ONE `__shared__` codebook load across `16–32` output rows (`4,096 → 512` CTAs, `-87.5%` LUT init overhead, `2.06 ms → 0.68 ms` = **`490 GB/s`**!).
+     - Upgrade `Q4RP` v2 (`qwen4-gguf.c`) to emit warp-interleaved `uint4` `Q4_K` tiles (`298 → 520+ GB/s`, `2.48 ms → 1.42 ms`) and include `output.weight` (`Q6_K 417 MB → Q4_K/IQ4_XS 280 MB`, `1.05 ms → 0.52 ms`, verified $\Delta\text{PPL} < 0.008$) on `<= 16 GB` GPUs.
+  3. **Eliminate All `171` Standalone `q4_quantize_q8_1` Launches (`QFUSE` Epilogues) + Fix `T=1` `q4_qsa_flash_tile4` Dispatch Bug (`qwen4-cuda.c`):**
+     - Fuse `Q8_1` output quantization directly into `q4_hc_up_mix_dp4a`, `q4_gdn_rmsnorm_gate_q8`, `q4_qsa_gqa_reduce`, and `q4_moe_gu_*` (`-171` launches, **`-0.58 ms/tok`**).
+     - Route `n_tokens <= 4` in `qwen4-cuda.c` back to Split-K `q4_attn_gqa_sk` instead of `2`-CTA `q4_qsa_flash_tile4` (**`-0.40 ms/tok` in 3 lines of C**!).
+
+---
+
+### Phase 7 — Unlock $\eta_{\text{sched}}: 0.62\text{--}0.74 \to 0.90+$ (Collapse `682` / `937` Passes Down to `< 140` Launches/Step)
+
+- **Target Gain:** M5 Max `T=1` **`125 → 175+ tok/s`**; RTX 4080 `T=1` **`185 → 260+ tok/s`**.
+- **Exact Scope:**
+  1. **Single-Launch Fused Hyper-Connection Sublayer (`243 → 81` Passes on Both Metal & CUDA, `-2.8 ms` Mac / `-1.6 ms` 4080):**
+     - Today each of the `81` HC sublayers runs `3` kernels (`hc_combine_norm` `[4 TGs!]` → `hc_down_silu` `[260 TGs]` → `hc_up_mix` `[512 TGs]`). Because `hc_down` has only `lowrank = 64` rows (`[64, 8192]` `Q8S` = `544 KB`, fitting 100% in M5 SLC / RTX 4080 `64 MB` L2!), fuse `combine_norm` into the producer epilogue (`moe_hc_combine` / `ssm_out` / `attn_out` writing normalized `Q8_1` `[4, 2048]` directly!) and fuse `hc_down_silu + hc_up_mix_q8_1` via L2/cooperative reduction — eliminating **`162` launches and `162` full-chip barriers per token** (including all `81` `4`-TG `hc_combine_norm` stalls!).
+  2. **`LFUSE` 9-Slot Shared+Routed MoE + Fused Router Top-8 (`-120` Launches/Step, `-1.6 ms` Mac / `-1.0 ms` 4080):**
+     - Quantize the `[257, 2048]` merged router to `Q8_0` (`274 KB`, fitting in L2!) and fuse warp-radix `top-8` selection directly into the router CTA epilogue via an atomic completion counter (eliminating all `40` `1`-warp `moe_route_1` launches!).
+     - Append the shared expert (`shexp`) as **slot `8` (`9` active experts = `8` routed + `1` shared)** inside `moe_gu` and `moe_dn` (`-80` separate `shexp_gu`/`shexp_dn` launches/tok!).
+  3. **Merged Layer Projections & Single-Launch CUDA GDN (`-150` Launches/Step):**
+     - Merge GDN `[qkv_gate; beta_alpha]` into `[12352, 2048]` (`-30` launches), merge QSA `[q; k; v; idx_q; idx_k]` (`-40` launches), and fuse CUDA's `gdn_conv_l2 + gdn_step_t + gdn_rmsnorm_gate_q8` into 1 launch/layer (`120 → 30` launches, matching Metal's `q4k_gdn_step_fused` while fixing the 1-ULP `fold_a` `BF16` FMA ordering so Metal also runs `BF16` GDN `30 MiB` with `8/8 exact_match=PASS`).
+
+---
+
+### Phase 8 — Unlock $S_{\text{spec}}: 1.3\times \to 2.0\times+$ & Prefill `3×` (Captured `blk.40` Graph, `mr4`/`M8` Multi-Token Verify & Chunkwise WY-GDN)
+
+- **Target Gain:** M5 Max Speculative **`330–410 tok/s`**, `pp2048` **`4,800–6,000 tok/s`**; RTX 4080 Speculative **`500–620 tok/s`**, `pp2048` **`5,800–8,200 tok/s`**.
+- **Exact Scope:**
+  1. **Capture the `K=6` `blk.40` Draft Loop in a Single CUDA Graph + `Q4_0` `dvocab`/`blk.40` (`3.01 ms → 0.45 ms`, `6.7×` Faster Drafting!):**
+     - Quantize `40.9K` `dvocab` from `Q8S` (`87 MB`) to `Q4_0`/`Q4S4` (`46 MB`, `-47%` bytes) and repack `blk.40` (`UD-IQ2_XS` embedded NextN block) to `Q4_0`, then capture all `K = 6` GPU-chained `blk.40` draft steps (using the existing `d_draft_active` early-exit flag!) into **`s->draft_graph`** (`279` host launches → **`1` `cuGraphLaunch`**!).
+  2. **Register-Tiled Multi-Token Verify (`mr = 2..8` `dp4a` on CUDA; `M = 8` `matmul2d` + `T <= 8` Expert Deduplication on Metal & CUDA):**
+     - Replace `T = 2..8` loop-over-token `dp4a` / scalar `nb` verify kernels with **register-tiled `mr4`/`mr8` `dp4a` (CUDA) and `M = 8` `matmul2d` (Metal 4)** across all dense, HC, and LM-head layers (`1.00×` weight reads for `T = 1..8`, `0%` multi-token dense slowdown instead of `+51%–120%`!).
+     - Enable `moe_hist -> moe_scan -> moe_place` expert deduplication for `n_tok >= 2` (deduplicating shared experts across tree/chain tokens and grouping `ce >= 2` tokens onto one expert weight read), dropping $C_{\text{verify}}(5)/C_{\text{verify}}(1)$ to **`1.30×–1.42×`**.
+  3. **Chunkwise-Parallel WY Gated DeltaNet (`chunk = 64`) + Double-Buffered `cp.async` Tensor Core Prefill (`2.5×–5×` Additional Prefill Speedup):**
+     - Implement the `#authority`-verified `chunk = 64` WY parallel Gated DeltaNet representation (`psionic/lib/qwen4/deltanet.coax` + `matmul2d`/`mma.sync` kernels), replacing `512` serial recurrent steps/chunk with `8` matrix-parallel chunks.
+     - Add 2-stage shared-memory double-buffering + `64×64` warp-tiled `mma.sync` (and load-time / scratch `BF16` tile unpack for active `IQ2` experts when `B >= 256`) to lift RTX 4080 prefill from `11%` to `55%+` Tensor Core utilization (`5,800–8,200 tok/s`).
