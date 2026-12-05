@@ -13,7 +13,8 @@ MpStatus :: enum u8 {ok;target;path;bytes;digest;scope;length;options;score;}
 // One pinned source file. role is what it is to the engine: weights, index,
 // config, tokenizer, readout and renderer are data an admission reads;
 // reference is code to read, never to run; card and license are notices.
-MpFile :: struct {target:int;path:string;bytes:int;sha:string;role:string;}
+// pieces_root and btmh are optional BEP 52 32-byte Merkle root and per-file v2 infohash (64 lowercase hex).
+MpFile :: struct {target:int;path:string;bytes:int;sha:string;role:string;pieces_root:string;btmh:string;}
 MpNum :: struct {target:int;name:string;value:int;}
 MpOp :: struct {target:int;name:string;unit:string;}
 MpTarget :: struct {name:string;origin:string;source:string;revision:string;architecture:string;storage:string;scope:string;license_metadata:string;license_text:string;inventory:string;inventory_sha:string;}
@@ -33,12 +34,12 @@ MP_FILES :: [42]MpFile.[
     MpFile.{target=0,path="constraints.txt",bytes=1416,sha="7afb5334b5d57ef09e3d8ac2fc670f07182c50ffb51035d5b6eb7898f863edfb",role="reference"},
     MpFile.{target=0,path="engine.py",bytes=2799,sha="72373353379c53b7cabfb5d05b6fef3c898d48c87cc386e03fc3de9c07e67ca7",role="reference"},
     MpFile.{target=0,path="generation_config.json",bytes=116,sha="290866a6d7d4a4442fe83ba2434a31517446f40a01de500ff97b4354e7e5d082",role="config"},
-    MpFile.{target=0,path="model.safetensors",bytes=18819722392,sha="682f02348dfe4617dd21bba2915c12e805de8cf16327a61e895a831ea681d0ba",role="weights"},
+    MpFile.{target=0,path="model.safetensors",bytes=18819722392,sha="682f02348dfe4617dd21bba2915c12e805de8cf16327a61e895a831ea681d0ba",role="weights",pieces_root="f42bec962245038202180613968264b9e97d2a452c36b9576f22475635c22af3",btmh="81506d02c87ba529e731732569e369f48e0c163beb2fdbd025226ae688e93b01"},
     MpFile.{target=0,path="processor_config.json",bytes=1220,sha="bfbc24af59a3e73a9cd0653b8d4ae758dfaec4e3e6c15dfb1c6c8ee8d5683c85",role="reference"},
     MpFile.{target=0,path="readout.json",bytes=63,sha="96ea8a5c6ecfc30c20cdd369762db5997c5f4fb9821ce0a0318941343eb5e8ba",role="readout"},
     MpFile.{target=0,path="serve.patch",bytes=41045,sha="f234c125f1d38d82104b9e1f24e75bde51e4401928acfba2fbf5c59ef2fb46b8",role="renderer"},
     MpFile.{target=0,path="setup.sh",bytes=1285,sha="6bf9514c6b80f585a94f9a40c03f87c27cce9e2de8d2ba4cf4b41434babca62a",role="reference"},
-    MpFile.{target=0,path="tokenizer.json",bytes=19989339,sha="a5cd9732badce41de57e6efce8302930ded1c1188c5f81feb2bd6c24c4a1941f",role="tokenizer"},
+    MpFile.{target=0,path="tokenizer.json",bytes=19989339,sha="a5cd9732badce41de57e6efce8302930ded1c1188c5f81feb2bd6c24c4a1941f",role="tokenizer",pieces_root="8d842cf3f7c38a6fe47808c77d3b8af48573980eca81f5beb143a57cf42ea066",btmh="5fe4659de960e82225a8fa7d2d056f6931942a08f0449f8c83978adecdf4dbe7"},
     MpFile.{target=0,path="tokenizer_config.json",bytes=1505,sha="2984c03425a28d242744e234a5003786fd289b3713db79fe0958c65eb59d85b2",role="tokenizer"},
     MpFile.{target=1,path="README.md",bytes=5468,sha="dac5b380cf360cbc76cd9b0f6a187d933e1b9c3307c1ebd443019e38135f161c",role="card"},
     MpFile.{target=1,path="chat_template.jinja",bytes=7756,sha="a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715",role="renderer"},
@@ -46,14 +47,14 @@ MP_FILES :: [42]MpFile.[
     MpFile.{target=1,path="constraints.txt",bytes=1416,sha="7afb5334b5d57ef09e3d8ac2fc670f07182c50ffb51035d5b6eb7898f863edfb",role="reference"},
     MpFile.{target=1,path="engine.py",bytes=2799,sha="72373353379c53b7cabfb5d05b6fef3c898d48c87cc386e03fc3de9c07e67ca7",role="reference"},
     MpFile.{target=1,path="generation_config.json",bytes=214,sha="eb67f249756eede535dd6f8c941570e91a2a73f0c8d05d00c6012216ecfca869",role="config"},
-    MpFile.{target=1,path="model-00001-of-00002.safetensors",bytes=49825162976,sha="29701f9a7b131bedb3fe1d565dad69b912d9128c6fc27e3d8fb0aedc47ae0e06",role="weights"},
-    MpFile.{target=1,path="model-00002-of-00002.safetensors",bytes=4888445168,sha="4da0ff5476813bbd9898454f0d7f7ba3c82914c42e32e2b87577c6d69daae671",role="weights"},
+    MpFile.{target=1,path="model-00001-of-00002.safetensors",bytes=49825162976,sha="29701f9a7b131bedb3fe1d565dad69b912d9128c6fc27e3d8fb0aedc47ae0e06",role="weights",pieces_root="a0c61039f1486af73789680c9e107dec59a757930cd70fa185c94ff67a74da42",btmh="f6c788e28802850af1be77cf86c86a2f7edd9666c0037072916673352e3ae4a2"},
+    MpFile.{target=1,path="model-00002-of-00002.safetensors",bytes=4888445168,sha="4da0ff5476813bbd9898454f0d7f7ba3c82914c42e32e2b87577c6d69daae671",role="weights",pieces_root="a80d3f229fa27fb9722eb64371c9d4b19672a8ceaa1276650e970023b078232c",btmh="3b83640472fbd9c6e5d8f9a469ddc81b5b59ceddb70eab1e9dbcf3fe3e6cc971"},
     MpFile.{target=1,path="model.safetensors.index.json",bytes=111110,sha="0424520f63f04816eee4d229a4487dc9744866ceb46513e591dd987e401b1663",role="index"},
     MpFile.{target=1,path="processor_config.json",bytes=1220,sha="bfbc24af59a3e73a9cd0653b8d4ae758dfaec4e3e6c15dfb1c6c8ee8d5683c85",role="reference"},
     MpFile.{target=1,path="readout.json",bytes=63,sha="96ea8a5c6ecfc30c20cdd369762db5997c5f4fb9821ce0a0318941343eb5e8ba",role="readout"},
     MpFile.{target=1,path="serve.patch",bytes=41045,sha="f234c125f1d38d82104b9e1f24e75bde51e4401928acfba2fbf5c59ef2fb46b8",role="renderer"},
     MpFile.{target=1,path="setup.sh",bytes=1285,sha="6bf9514c6b80f585a94f9a40c03f87c27cce9e2de8d2ba4cf4b41434babca62a",role="reference"},
-    MpFile.{target=1,path="tokenizer.json",bytes=19989339,sha="a5cd9732badce41de57e6efce8302930ded1c1188c5f81feb2bd6c24c4a1941f",role="tokenizer"},
+    MpFile.{target=1,path="tokenizer.json",bytes=19989339,sha="a5cd9732badce41de57e6efce8302930ded1c1188c5f81feb2bd6c24c4a1941f",role="tokenizer",pieces_root="8d842cf3f7c38a6fe47808c77d3b8af48573980eca81f5beb143a57cf42ea066",btmh="5fe4659de960e82225a8fa7d2d056f6931942a08f0449f8c83978adecdf4dbe7"},
     MpFile.{target=1,path="tokenizer_config.json",bytes=1505,sha="2984c03425a28d242744e234a5003786fd289b3713db79fe0958c65eb59d85b2",role="tokenizer"},
     MpFile.{target=2,path="LICENSE",bytes=1072,sha="42bb09f339a8af8b90d3b4969b6f6e4ba4aff3b5c614103b031fccdf71c8f772",role="license"},
     MpFile.{target=2,path="nanochat/checkpoint_manager.py",bytes=8722,sha="aa63399ddaf2a0412dc099287bf0dc879f9cb0cce00f861db50eeec58746f3ba",role="reference"},
@@ -114,8 +115,8 @@ MP_OPS :: [33]MpOp.[
 
 MP_STATUS_NAMES :: [9]string.["ok","psionic.pin.target","psionic.pin.path","psionic.pin.bytes","psionic.pin.digest","psionic.pin.scope","psionic.pin.length","psionic.pin.options","psionic.pin.score"];
 // The committed manifests' digests: any change to a pin changes its bytes.
-MP_MANIFEST_SHA :: [4]string.["7b402750100c28af8a394f645d552130f14d3bba3d4b9737a1bfa593d0a51dbb",
-    "bca3bd550067608e56c8a7287be29d809568ccaecb7200555700ab2c1212c559",
+MP_MANIFEST_SHA :: [4]string.["c6d08b0f5fd5b629f2c72f996cf11b406ce261011f59528606c3f10fb591ea69",
+    "04c3ae901cd7e74b14832c160e3bce81214b138e03e19a42b003fbda3703113f",
     "086b62a36ac322fbda5639f7cfc788253b4192085d406fdb867f0b457ef29b17",
     "39b5e874356a5e904a492a630d15e286040f261162f07de0417944705e4291c8"];
 MP_TOY_READOUT :: "{\"readout\":\"slot_lm\",\"head_dim\":4,\"n_slots\":2}\n";
@@ -156,7 +157,15 @@ MP_TOY_READOUT :: "{\"readout\":\"slot_lm\",\"head_dim\":4,\"n_slots\":2}\n";
         f:=MP_FILES[i];#assert pw_hex_digest(f.sha) && f.bytes>0 && f.target>=0 && f.target<MP_TARGETS && f.path!="";
         for j:0..<i {#assert MP_FILES[j].target!=f.target || MP_FILES[j].path!=f.path;}
         #assert f.role=="weights" || f.role=="index" || f.role=="config" || f.role=="tokenizer" || f.role=="readout" || f.role=="renderer" || f.role=="reference" || f.role=="card" || f.role=="license";
+        #assert (f.pieces_root=="" && f.btmh=="") || (pw_hex_digest(f.pieces_root) && pw_hex_digest(f.btmh) && f.bytes>=1048576);
     }
+    ew:=mp_find(0,"model.safetensors");et:=mp_find(0,"tokenizer.json");
+    #assert ew.pieces_root=="f42bec962245038202180613968264b9e97d2a452c36b9576f22475635c22af3" && ew.btmh=="81506d02c87ba529e731732569e369f48e0c163beb2fdbd025226ae688e93b01";
+    #assert et.pieces_root=="8d842cf3f7c38a6fe47808c77d3b8af48573980eca81f5beb143a57cf42ea066" && et.btmh=="5fe4659de960e82225a8fa7d2d056f6931942a08f0449f8c83978adecdf4dbe7";
+    m1:=mp_find(1,"model-00001-of-00002.safetensors");m2:=mp_find(1,"model-00002-of-00002.safetensors");mt:=mp_find(1,"tokenizer.json");
+    #assert m1.pieces_root=="a0c61039f1486af73789680c9e107dec59a757930cd70fa185c94ff67a74da42" && m1.btmh=="f6c788e28802850af1be77cf86c86a2f7edd9666c0037072916673352e3ae4a2";
+    #assert m2.pieces_root=="a80d3f229fa27fb9722eb64371c9d4b19672a8ceaa1276650e970023b078232c" && m2.btmh=="3b83640472fbd9c6e5d8f9a469ddc81b5b59ceddb70eab1e9dbcf3fe3e6cc971";
+    #assert mt.pieces_root==et.pieces_root && mt.btmh==et.btmh && mp_find(0,"config.json").pieces_root=="" && mp_find(0,"config.json").btmh=="";
     for i:0..<MP_NUM_COUNT {#assert MP_NUMS[i].value>0;for j:0..<i {#assert MP_NUMS[j].target!=MP_NUMS[i].target || MP_NUMS[j].name!=MP_NUMS[i].name;}}
     for i:0..<MP_OP_COUNT {for j:0..<i {#assert MP_OPS[j].target!=MP_OPS[i].target || MP_OPS[j].name!=MP_OPS[i].name;}}
     #assert mp_num(0,"absent")==0 && mp_num(4,"layers")==0 && mp_find(4,"config.json").path=="" && !mp_file(0,13).ok && !mp_file(0,-1).ok && !mp_file(4,0).ok;
@@ -304,7 +313,10 @@ mp_manifest :: (t:int,out:[]u8)->int #export_c #effects(all) {
         if !first {n=json_raw(out,n,",");}first=false;
         n=json_raw(out,n,"\n    {\"path\": ");n=json_write_string(out,n,f.path);n=json_raw(out,n,", \"role\": ");n=json_write_string(out,n,f.role);
         n=json_raw(out,n,", \"use\": ");n=json_write_string(out,n,mp_role_use(f.role));
-        n=json_raw(out,n,", \"bytes\": ");n=json_write_int(out,n,f.bytes);n=json_raw(out,n,", \"sha256\": ");n=json_write_string(out,n,f.sha);n=json_raw(out,n,"}");
+        n=json_raw(out,n,", \"bytes\": ");n=json_write_int(out,n,f.bytes);n=json_raw(out,n,", \"sha256\": ");n=json_write_string(out,n,f.sha);
+        if f.pieces_root!="" {n=json_raw(out,n,", \"pieces_root\": ");n=json_write_string(out,n,f.pieces_root);}
+        if f.btmh!="" {n=json_raw(out,n,", \"btmh\": ");n=json_write_string(out,n,f.btmh);}
+        n=json_raw(out,n,"}");
     }
     n=json_raw(out,n,"\n  ],\n  \"operations\": [");first=true;
     for i:0..<MP_OP_COUNT {

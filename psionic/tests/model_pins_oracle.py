@@ -44,6 +44,10 @@ def common(m, name):
         want = 'read-only; never executed' if f['role'] == 'reference' else 'notice' if f['role'] in ('card', 'license') else 'data'
         if f['use'] != want:
             fail(f'{name}: {f["path"]} use')
+        if ('pieces_root' in f) != ('btmh' in f):
+            fail(f'{name}: {f["path"]} partial swarm pin')
+        if 'pieces_root' in f and (not SHA.match(f['pieces_root']) or not SHA.match(f['btmh']) or f['bytes'] < (1 << 20)):
+            fail(f'{name}: {f["path"]} invalid swarm pin')
     for o in m['operations']:
         if o['unit'] not in UNITS and not o['unit'].startswith('planned:'):
             fail(f'{name}: operation {o["name"]} names no unit')

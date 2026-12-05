@@ -38,14 +38,14 @@
     {"path": "constraints.txt", "role": "reference", "use": "read-only; never executed", "bytes": 1416, "sha256": "7afb5334b5d57ef09e3d8ac2fc670f07182c50ffb51035d5b6eb7898f863edfb"},
     {"path": "engine.py", "role": "reference", "use": "read-only; never executed", "bytes": 2799, "sha256": "72373353379c53b7cabfb5d05b6fef3c898d48c87cc386e03fc3de9c07e67ca7"},
     {"path": "generation_config.json", "role": "config", "use": "data", "bytes": 214, "sha256": "eb67f249756eede535dd6f8c941570e91a2a73f0c8d05d00c6012216ecfca869"},
-    {"path": "model-00001-of-00002.safetensors", "role": "weights", "use": "data", "bytes": 49825162976, "sha256": "29701f9a7b131bedb3fe1d565dad69b912d9128c6fc27e3d8fb0aedc47ae0e06"},
-    {"path": "model-00002-of-00002.safetensors", "role": "weights", "use": "data", "bytes": 4888445168, "sha256": "4da0ff5476813bbd9898454f0d7f7ba3c82914c42e32e2b87577c6d69daae671"},
+    {"path": "model-00001-of-00002.safetensors", "role": "weights", "use": "data", "bytes": 49825162976, "sha256": "29701f9a7b131bedb3fe1d565dad69b912d9128c6fc27e3d8fb0aedc47ae0e06", "pieces_root": "a0c61039f1486af73789680c9e107dec59a757930cd70fa185c94ff67a74da42", "btmh": "f6c788e28802850af1be77cf86c86a2f7edd9666c0037072916673352e3ae4a2"},
+    {"path": "model-00002-of-00002.safetensors", "role": "weights", "use": "data", "bytes": 4888445168, "sha256": "4da0ff5476813bbd9898454f0d7f7ba3c82914c42e32e2b87577c6d69daae671", "pieces_root": "a80d3f229fa27fb9722eb64371c9d4b19672a8ceaa1276650e970023b078232c", "btmh": "3b83640472fbd9c6e5d8f9a469ddc81b5b59ceddb70eab1e9dbcf3fe3e6cc971"},
     {"path": "model.safetensors.index.json", "role": "index", "use": "data", "bytes": 111110, "sha256": "0424520f63f04816eee4d229a4487dc9744866ceb46513e591dd987e401b1663"},
     {"path": "processor_config.json", "role": "reference", "use": "read-only; never executed", "bytes": 1220, "sha256": "bfbc24af59a3e73a9cd0653b8d4ae758dfaec4e3e6c15dfb1c6c8ee8d5683c85"},
     {"path": "readout.json", "role": "readout", "use": "data", "bytes": 63, "sha256": "96ea8a5c6ecfc30c20cdd369762db5997c5f4fb9821ce0a0318941343eb5e8ba"},
     {"path": "serve.patch", "role": "renderer", "use": "data", "bytes": 41045, "sha256": "f234c125f1d38d82104b9e1f24e75bde51e4401928acfba2fbf5c59ef2fb46b8"},
     {"path": "setup.sh", "role": "reference", "use": "read-only; never executed", "bytes": 1285, "sha256": "6bf9514c6b80f585a94f9a40c03f87c27cce9e2de8d2ba4cf4b41434babca62a"},
-    {"path": "tokenizer.json", "role": "tokenizer", "use": "data", "bytes": 19989339, "sha256": "a5cd9732badce41de57e6efce8302930ded1c1188c5f81feb2bd6c24c4a1941f"},
+    {"path": "tokenizer.json", "role": "tokenizer", "use": "data", "bytes": 19989339, "sha256": "a5cd9732badce41de57e6efce8302930ded1c1188c5f81feb2bd6c24c4a1941f", "pieces_root": "8d842cf3f7c38a6fe47808c77d3b8af48573980eca81f5beb143a57cf42ea066", "btmh": "5fe4659de960e82225a8fa7d2d056f6931942a08f0449f8c83978adecdf4dbe7"},
     {"path": "tokenizer_config.json", "role": "tokenizer", "use": "data", "bytes": 1505, "sha256": "2984c03425a28d242744e234a5003786fd289b3713db79fe0958c65eb59d85b2"}
   ],
   "operations": [
