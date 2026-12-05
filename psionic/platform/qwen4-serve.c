@@ -4372,8 +4372,11 @@ int main(int argc, char **argv) {
 
     if (prefix_cache_dir && prefix_cache_dir[0]) {
         snprintf(sv.prefix_cache_dir, sizeof(sv.prefix_cache_dir), "%s", prefix_cache_dir);
-    } else if (auto_prefix_cache || getenv("PSIONIC_PREFIX_CACHE_DIR")) {
-        const char *env_dir = getenv("PSIONIC_PREFIX_CACHE_DIR");
+    } else if (auto_prefix_cache || getenv("QWEN4_PREFIX_CACHE_DIR") ||
+               getenv("PSIONIC_PREFIX_CACHE_DIR") || getenv("QWEN4_CACHE_DIR")) {
+        const char *env_dir = getenv("QWEN4_PREFIX_CACHE_DIR");
+        if (!env_dir || !env_dir[0]) env_dir = getenv("PSIONIC_PREFIX_CACHE_DIR");
+        if (!env_dir || !env_dir[0]) env_dir = getenv("QWEN4_CACHE_DIR");
         if (env_dir && env_dir[0]) {
             snprintf(sv.prefix_cache_dir, sizeof(sv.prefix_cache_dir), "%s", env_dir);
         } else {
