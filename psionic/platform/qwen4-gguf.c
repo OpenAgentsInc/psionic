@@ -26,7 +26,10 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <direct.h>
+#include <io.h>
 #else
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -876,7 +879,7 @@ const int8_t *qwen4_type_iq4nl_table(void) {
     return g_kvalues_iq4nl;
 }
 
-static float qwen4_fp16_to_f32(uint16_t h) {
+static inline float qwen4_fp16_to_f32(uint16_t h) {
     uint32_t s = (uint32_t)(h >> 15) << 31;
     uint32_t e = (h >> 10) & 0x1fu;
     uint32_t m = h & 0x3ffu;
@@ -931,6 +934,13 @@ static void get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t *m) {
     }
 }
 
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+#define QWEN4_TARGET_SIMD __attribute__((target_clones("default","avx2,fma")))
+#else
+#define QWEN4_TARGET_SIMD
+#endif
+
+QWEN4_TARGET_SIMD
 int qwen4_dequant_row_f32(uint32_t type, const uint8_t *src, float *dst, int64_t n) {
     int be = qwen4_type_block_elems(type);
     int bb = qwen4_type_block_bytes(type);
@@ -1312,6 +1322,397 @@ int qwen4_dequant_row_f32(uint32_t type, const uint8_t *src, float *dst, int64_t
         default:
             return 1;
     }
+}
+
+static inline uint16_t qwen4_f32_to_fp16(float f) {
+    uint32_t bits = 0;
+    memcpy(&bits, &f, sizeof(bits));
+    uint32_t sign = (bits >> 16) & 0x8000u;
+    uint32_t abs_bits = bits & 0x7fffffffu;
+
+    if (abs_bits >= 0x7f800000u) {
+        return (uint16_t)(sign | (abs_bits > 0x7f800000u ? 0x7e00u : 0x7c00u));
+    }
+    if (abs_bits >= 0x477fe000u) {
+        return (uint16_t)(sign | 0x7bffu);
+    }
+    if (abs_bits < 0x33000000u) {
+        return (uint16_t)sign;
+    }
+    if (abs_bits < 0x38800000u) {
+        uint32_t exp = abs_bits >> 23;
+        uint32_t mant = (abs_bits & 0x7fffffu) | 0x800000u;
+        uint32_t shift = 126u - exp;
+        uint32_t half_bit = 1u << (shift - 1u);
+        uint32_t rem = mant & ((1u << shift) - 1u);
+        uint32_t res = mant >> shift;
+        if (rem > half_bit || (rem == half_bit && (res & 1u))) res++;
+        return (uint16_t)(sign | res);
+    }
+    uint32_t exp16 = ((abs_bits >> 23) - 112u) << 10;
+    uint32_t mant = abs_bits & 0x7fffffu;
+    uint32_t res = exp16 + (mant >> 13);
+    uint32_t rem = mant & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (res & 1u))) res++;
+    if (res >= 0x7c00u) res = 0x7bffu;
+    return (uint16_t)(sign | res);
+}
+
+static inline void quantize_block_q4_K_inner(const float *x, uint8_t *out) {
+    static const float k_steps[5]     = { 14.3f, 14.7f, 15.0f, 15.4f, 15.9f };
+    static const float k_sigma_mul[4] = { 3.2f, 2.75f, 2.45f, 2.20f };
+
+    float scales_f[8];
+    float mins_f[8];
+    float mean_q[8];
+
+    for (int j = 0; j < 8; j++) {
+        const float *xb = x + 32 * j;
+        float min_x = xb[0];
+        float max_x = xb[0];
+        float sx0 = 0.0f, sx1 = 0.0f, sx2 = 0.0f, sx3 = 0.0f;
+        float q2_0 = 0.0f, q2_1 = 0.0f;
+        for (int l = 0; l < 32; l += 4) {
+            float v0 = xb[l + 0], v1 = xb[l + 1], v2 = xb[l + 2], v3 = xb[l + 3];
+            min_x = (v0 < min_x) ? v0 : min_x;
+            max_x = (v0 > max_x) ? v0 : max_x;
+            min_x = (v1 < min_x) ? v1 : min_x;
+            max_x = (v1 > max_x) ? v1 : max_x;
+            min_x = (v2 < min_x) ? v2 : min_x;
+            max_x = (v2 > max_x) ? v2 : max_x;
+            min_x = (v3 < min_x) ? v3 : min_x;
+            max_x = (v3 > max_x) ? v3 : max_x;
+            sx0 += v0; sx1 += v1; sx2 += v2; sx3 += v3;
+            q2_0 += v0 * v0 + v1 * v1;
+            q2_1 += v2 * v2 + v3 * v3;
+        }
+        float sum_x  = (sx0 + sx1) + (sx2 + sx3);
+        float sum_x2 = q2_0 + q2_1;
+        float mx     = sum_x * (1.0f / 32.0f);
+        float min_c  = (min_x < 0.0f) ? min_x : 0.0f;
+        if (!(max_x > min_c) || !(sum_x2 > 0.0f)) {
+            scales_f[j] = 0.0f;
+            mins_f[j]   = (min_c < 0.0f) ? -min_c : 0.0f;
+            mean_q[j]   = 0.0f;
+            continue;
+        }
+
+        /* 1. Fast integer-q L2 projection LSQ:
+              ||sc*q + mn - x||_2^2 = ||x||_2^2 - (sc * sum_xl + mn * sum_x) */
+        float inv_range = 1.0f / (max_x - min_c);
+        float best_score = -1e38f;
+        float best_scale = (max_x - min_c) * (1.0f / 15.0f);
+        float best_min   = min_c;
+        int   best_sum_l = 0;
+
+        for (int is = 0; is < 5; is++) {
+            float iscale = k_steps[is] * inv_range;
+            int sum_l = 0, sum_l2 = 0;
+            float xl0 = 0.0f, xl1 = 0.0f, xl2 = 0.0f, xl3 = 0.0f;
+            for (int l = 0; l < 32; l += 4) {
+                float f0 = iscale * (xb[l + 0] - min_c);
+                float f1 = iscale * (xb[l + 1] - min_c);
+                float f2 = iscale * (xb[l + 2] - min_c);
+                float f3 = iscale * (xb[l + 3] - min_c);
+                f0 = (f0 > 0.0f) ? f0 : 0.0f; f0 = (f0 < 15.0f) ? f0 : 15.0f;
+                f1 = (f1 > 0.0f) ? f1 : 0.0f; f1 = (f1 < 15.0f) ? f1 : 15.0f;
+                f2 = (f2 > 0.0f) ? f2 : 0.0f; f2 = (f2 < 15.0f) ? f2 : 15.0f;
+                f3 = (f3 > 0.0f) ? f3 : 0.0f; f3 = (f3 < 15.0f) ? f3 : 15.0f;
+                int q0 = (int)(f0 + 0.5f), q1 = (int)(f1 + 0.5f);
+                int q2 = (int)(f2 + 0.5f), q3 = (int)(f3 + 0.5f);
+                sum_l  += (q0 + q1) + (q2 + q3);
+                sum_l2 += (q0 * q0 + q1 * q1) + (q2 * q2 + q3 * q3);
+                xl0 += (float)q0 * xb[l + 0];
+                xl1 += (float)q1 * xb[l + 1];
+                xl2 += (float)q2 * xb[l + 2];
+                xl3 += (float)q3 * xb[l + 3];
+            }
+            int Di = 32 * sum_l2 - sum_l * sum_l;
+            if (Di <= 0) continue;
+            float sum_xl = (xl0 + xl1) + (xl2 + xl3);
+            float fl = (float)sum_l, fl2 = (float)sum_l2;
+            float inv_D = 1.0f / (float)Di;
+            float sc = (32.0f * sum_xl - sum_x * fl) * inv_D;
+            float mn = (fl2 * sum_x - fl * sum_xl) * inv_D;
+            if (mn > 0.0f) {
+                mn = 0.0f;
+                sc = (sum_l2 > 0) ? (sum_xl / fl2) : 0.0f;
+            }
+            if (!(sc > 0.0f)) continue;
+            float score = sc * sum_xl + mn * sum_x;
+            if (score > best_score) {
+                best_score = score;
+                best_scale = sc;
+                best_min   = mn;
+                best_sum_l = sum_l;
+            }
+        }
+
+        /* Single alternating Lloyd-Max polish step */
+        if (best_scale > 0.0f) {
+            float inv_sc = 1.0f / best_scale;
+            int sum_l = 0, sum_l2 = 0;
+            float xl0 = 0.0f, xl1 = 0.0f, xl2 = 0.0f, xl3 = 0.0f;
+            for (int l = 0; l < 32; l += 4) {
+                float f0 = (xb[l + 0] - best_min) * inv_sc;
+                float f1 = (xb[l + 1] - best_min) * inv_sc;
+                float f2 = (xb[l + 2] - best_min) * inv_sc;
+                float f3 = (xb[l + 3] - best_min) * inv_sc;
+                f0 = (f0 > 0.0f) ? f0 : 0.0f; f0 = (f0 < 15.0f) ? f0 : 15.0f;
+                f1 = (f1 > 0.0f) ? f1 : 0.0f; f1 = (f1 < 15.0f) ? f1 : 15.0f;
+                f2 = (f2 > 0.0f) ? f2 : 0.0f; f2 = (f2 < 15.0f) ? f2 : 15.0f;
+                f3 = (f3 > 0.0f) ? f3 : 0.0f; f3 = (f3 < 15.0f) ? f3 : 15.0f;
+                int q0 = (int)(f0 + 0.5f), q1 = (int)(f1 + 0.5f);
+                int q2 = (int)(f2 + 0.5f), q3 = (int)(f3 + 0.5f);
+                sum_l  += (q0 + q1) + (q2 + q3);
+                sum_l2 += (q0 * q0 + q1 * q1) + (q2 * q2 + q3 * q3);
+                xl0 += (float)q0 * xb[l + 0];
+                xl1 += (float)q1 * xb[l + 1];
+                xl2 += (float)q2 * xb[l + 2];
+                xl3 += (float)q3 * xb[l + 3];
+            }
+            int Di = 32 * sum_l2 - sum_l * sum_l;
+            if (Di > 0) {
+                float sum_xl = (xl0 + xl1) + (xl2 + xl3);
+                float fl = (float)sum_l, fl2 = (float)sum_l2;
+                float inv_D = 1.0f / (float)Di;
+                float sc2 = (32.0f * sum_xl - sum_x * fl) * inv_D;
+                float mn2 = (fl2 * sum_x - fl * sum_xl) * inv_D;
+                if (mn2 > 0.0f) {
+                    mn2 = 0.0f;
+                    sc2 = (sum_l2 > 0) ? (sum_xl / fl2) : 0.0f;
+                }
+                if (sc2 > 0.0f && (sc2 * sum_xl + mn2 * sum_x) >= best_score) {
+                    best_score = sc2 * sum_xl + mn2 * sum_x;
+                    best_scale = sc2;
+                    best_min   = mn2;
+                    best_sum_l = sum_l;
+                }
+            }
+        }
+
+        /* 2. Only on heavy-tailed sub-blocks (> 2.45 sigma), check symmetric clipping */
+        float var = sum_x2 * (1.0f / 32.0f) - mx * mx;
+        float sigma = (var > 0.0f) ? sqrtf(var) : 0.0f;
+        if (sigma > 0.0f && (max_x - mx > 2.45f * sigma || mx - min_x > 2.45f * sigma)) {
+            float best_err = sum_x2 - best_score;
+            if (best_scale > 0.0f) {
+                float inv_sc = 1.0f / best_scale;
+                float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f;
+                for (int l = 0; l < 32; l += 4) {
+                    float f0 = (xb[l + 0] - best_min) * inv_sc;
+                    float f1 = (xb[l + 1] - best_min) * inv_sc;
+                    float f2 = (xb[l + 2] - best_min) * inv_sc;
+                    float f3 = (xb[l + 3] - best_min) * inv_sc;
+                    f0 = (f0 > 0.0f) ? f0 : 0.0f; f0 = (f0 < 15.0f) ? f0 : 15.0f;
+                    f1 = (f1 > 0.0f) ? f1 : 0.0f; f1 = (f1 < 15.0f) ? f1 : 15.0f;
+                    f2 = (f2 > 0.0f) ? f2 : 0.0f; f2 = (f2 < 15.0f) ? f2 : 15.0f;
+                    f3 = (f3 > 0.0f) ? f3 : 0.0f; f3 = (f3 < 15.0f) ? f3 : 15.0f;
+                    float d0 = best_scale * (float)(int)(f0 + 0.5f) + best_min - xb[l + 0];
+                    float d1 = best_scale * (float)(int)(f1 + 0.5f) + best_min - xb[l + 1];
+                    float d2 = best_scale * (float)(int)(f2 + 0.5f) + best_min - xb[l + 2];
+                    float d3 = best_scale * (float)(int)(f3 + 0.5f) + best_min - xb[l + 3];
+                    e0 += d0 * d0; e1 += d1 * d1; e2 += d2 * d2; e3 += d3 * d3;
+                }
+                best_err = (e0 + e1) + (e2 + e3);
+            }
+            for (int k = 0; k < 4; k++) {
+                float rad = k_sigma_mul[k] * sigma;
+                float lo = mx - rad;
+                float hi = mx + rad;
+                if (lo < min_x) lo = min_x;
+                if (lo > 0.0f)  lo = 0.0f;
+                if (hi > max_x) hi = max_x;
+                if (hi <= lo + 1e-12f) continue;
+                float sc = (hi - lo) * (1.0f / 15.0f);
+                float inv_sc = 1.0f / sc;
+                float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f;
+                int ql_sum = 0;
+                for (int l = 0; l < 32; l += 4) {
+                    float f0 = (xb[l + 0] - lo) * inv_sc;
+                    float f1 = (xb[l + 1] - lo) * inv_sc;
+                    float f2 = (xb[l + 2] - lo) * inv_sc;
+                    float f3 = (xb[l + 3] - lo) * inv_sc;
+                    f0 = (f0 > 0.0f) ? f0 : 0.0f; f0 = (f0 < 15.0f) ? f0 : 15.0f;
+                    f1 = (f1 > 0.0f) ? f1 : 0.0f; f1 = (f1 < 15.0f) ? f1 : 15.0f;
+                    f2 = (f2 > 0.0f) ? f2 : 0.0f; f2 = (f2 < 15.0f) ? f2 : 15.0f;
+                    f3 = (f3 > 0.0f) ? f3 : 0.0f; f3 = (f3 < 15.0f) ? f3 : 15.0f;
+                    int q0 = (int)(f0 + 0.5f), q1 = (int)(f1 + 0.5f);
+                    int q2 = (int)(f2 + 0.5f), q3 = (int)(f3 + 0.5f);
+                    ql_sum += (q0 + q1) + (q2 + q3);
+                    float d0 = sc * (float)q0 + lo - xb[l + 0];
+                    float d1 = sc * (float)q1 + lo - xb[l + 1];
+                    float d2 = sc * (float)q2 + lo - xb[l + 2];
+                    float d3 = sc * (float)q3 + lo - xb[l + 3];
+                    e0 += d0 * d0; e1 += d1 * d1; e2 += d2 * d2; e3 += d3 * d3;
+                }
+                float err = (e0 + e1) + (e2 + e3);
+                if (err < best_err) {
+                    best_err   = err;
+                    best_scale = sc;
+                    best_min   = lo;
+                    best_sum_l = ql_sum;
+                }
+            }
+        }
+
+        scales_f[j] = best_scale;
+        mins_f[j]   = (best_min < 0.0f) ? -best_min : 0.0f;
+        mean_q[j]   = (float)best_sum_l * (1.0f / 32.0f);
+    }
+
+    float max_scale = 0.0f, sum_scale = 0.0f;
+    float max_min   = 0.0f;
+    for (int j = 0; j < 8; j++) {
+        if (scales_f[j] > max_scale) max_scale = scales_f[j];
+        if (mins_f[j] > max_min)     max_min   = mins_f[j];
+        sum_scale += scales_f[j];
+    }
+    float avg_scale = sum_scale * 0.125f;
+
+    uint16_t d_cands[2];
+    int n_dc = 1;
+    d_cands[0] = (max_scale > 0.0f) ? qwen4_f32_to_fp16(max_scale * (1.0f / 63.0f)) : 0u;
+    if (max_scale > 1.35f * avg_scale && avg_scale > 0.0f) {
+        uint16_t d_alt = qwen4_f32_to_fp16((0.80f * max_scale) * (1.0f / 63.0f));
+        if (d_alt != 0u && d_alt != d_cands[0]) d_cands[n_dc++] = d_alt;
+    }
+
+    uint16_t dmin_f16 = (max_min > 0.0f) ? qwen4_f32_to_fp16(max_min * (1.0f / 63.0f)) : 0u;
+    float dmin_eff = qwen4_fp16_to_f32(dmin_f16);
+    float idm_eff  = (dmin_eff > 0.0f) ? (1.0f / dmin_eff) : 0.0f;
+
+    uint16_t d_f16 = d_cands[0];
+    uint8_t ls[8], lm[8];
+    float best_blk_err = 1e38f;
+
+    for (int di = 0; di < n_dc; di++) {
+        float d_eff  = qwen4_fp16_to_f32(d_cands[di]);
+        float id_eff = (d_eff > 0.0f) ? (1.0f / d_eff) : 0.0f;
+        uint8_t cur_ls[8], cur_lm[8];
+        float blk_err = 0.0f;
+
+        for (int j = 0; j < 8; j++) {
+            const float *xb = x + 32 * j;
+            float sv = scales_f[j] * id_eff;
+            sv = (sv > 0.0f) ? sv : 0.0f;
+            int cs_lo = (sv >= 63.0f) ? 63 : (int)sv;
+            int cs_hi = (cs_lo < 63 && sv > (float)cs_lo) ? (cs_lo + 1) : cs_lo;
+
+            float best_sb_err = 1e38f;
+            int best_cs = cs_lo, best_cm = 0;
+            for (int cs = cs_lo; cs <= cs_hi; cs++) {
+                float dl = d_eff * (float)cs;
+                float t_ml = mins_f[j] + (dl - scales_f[j]) * mean_q[j];
+                t_ml = (t_ml > 0.0f) ? t_ml : 0.0f;
+                float mv = t_ml * idm_eff;
+                mv = (mv < 63.0f) ? mv : 63.0f;
+                int cm0   = (int)(mv + 0.5f);
+                int cm_lo = (cm0 > 0)  ? (cm0 - 1) : 0;
+                int cm_hi = (cm0 < 63) ? (cm0 + 1) : 63;
+
+                for (int cm = cm_lo; cm <= cm_hi; cm++) {
+                    float ml = dmin_eff * (float)cm;
+                    float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f;
+                    if (dl > 0.0f) {
+                        float idl = 1.0f / dl;
+                        for (int l = 0; l < 32; l += 4) {
+                            float f0 = (xb[l + 0] + ml) * idl;
+                            float f1 = (xb[l + 1] + ml) * idl;
+                            float f2 = (xb[l + 2] + ml) * idl;
+                            float f3 = (xb[l + 3] + ml) * idl;
+                            f0 = (f0 > 0.0f) ? f0 : 0.0f; f0 = (f0 < 15.0f) ? f0 : 15.0f;
+                            f1 = (f1 > 0.0f) ? f1 : 0.0f; f1 = (f1 < 15.0f) ? f1 : 15.0f;
+                            f2 = (f2 > 0.0f) ? f2 : 0.0f; f2 = (f2 < 15.0f) ? f2 : 15.0f;
+                            f3 = (f3 > 0.0f) ? f3 : 0.0f; f3 = (f3 < 15.0f) ? f3 : 15.0f;
+                            float d0 = dl * (float)(int)(f0 + 0.5f) - ml - xb[l + 0];
+                            float d1 = dl * (float)(int)(f1 + 0.5f) - ml - xb[l + 1];
+                            float d2 = dl * (float)(int)(f2 + 0.5f) - ml - xb[l + 2];
+                            float d3 = dl * (float)(int)(f3 + 0.5f) - ml - xb[l + 3];
+                            e0 += d0 * d0; e1 += d1 * d1; e2 += d2 * d2; e3 += d3 * d3;
+                        }
+                    } else {
+                        for (int l = 0; l < 32; l += 4) {
+                            float d0 = -ml - xb[l + 0];
+                            float d1 = -ml - xb[l + 1];
+                            float d2 = -ml - xb[l + 2];
+                            float d3 = -ml - xb[l + 3];
+                            e0 += d0 * d0; e1 += d1 * d1; e2 += d2 * d2; e3 += d3 * d3;
+                        }
+                    }
+                    float err = (e0 + e1) + (e2 + e3);
+                    if (err < best_sb_err) {
+                        best_sb_err = err;
+                        best_cs = cs;
+                        best_cm = cm;
+                    }
+                }
+            }
+            cur_ls[j] = (uint8_t)best_cs;
+            cur_lm[j] = (uint8_t)best_cm;
+            blk_err += best_sb_err;
+        }
+        if (blk_err < best_blk_err) {
+            best_blk_err = blk_err;
+            d_f16 = d_cands[di];
+            memcpy(ls, cur_ls, 8);
+            memcpy(lm, cur_lm, 8);
+        }
+    }
+
+    float d_eff = qwen4_fp16_to_f32(d_f16);
+    uint8_t L[256];
+    for (int j = 0; j < 8; j++) {
+        const float *xb = x + 32 * j;
+        uint8_t *Lb = L + 32 * j;
+        float dl = d_eff * (float)ls[j];
+        float ml = dmin_eff * (float)lm[j];
+        if (dl > 0.0f) {
+            float idl = 1.0f / dl;
+            for (int l = 0; l < 32; l++) {
+                float fv = (xb[l] + ml) * idl;
+                fv = (fv > 0.0f) ? fv : 0.0f;
+                fv = (fv < 15.0f) ? fv : 15.0f;
+                Lb[l] = (uint8_t)(int)(fv + 0.5f);
+            }
+        } else {
+            memset(Lb, 0, 32);
+        }
+    }
+
+    out[0] = (uint8_t)(d_f16 & 0xffu);
+    out[1] = (uint8_t)(d_f16 >> 8);
+    out[2] = (uint8_t)(dmin_f16 & 0xffu);
+    out[3] = (uint8_t)(dmin_f16 >> 8);
+
+    uint8_t *sc_out = out + 4;
+    for (int j = 0; j < 4; j++) {
+        sc_out[j]     = (uint8_t)((ls[j] & 63u) | ((ls[j + 4] >> 4) << 6));
+        sc_out[j + 4] = (uint8_t)((lm[j] & 63u) | ((lm[j + 4] >> 4) << 6));
+        sc_out[j + 8] = (uint8_t)((ls[j + 4] & 0x0fu) | ((lm[j + 4] & 0x0fu) << 4));
+    }
+
+    uint8_t *qs_out = out + 16;
+    for (int j = 0; j < 4; j++) {
+        const uint8_t *l0 = L + 64 * j;
+        const uint8_t *l1 = l0 + 32;
+        for (int l = 0; l < 32; l++) {
+            qs_out[l] = (uint8_t)((l0[l] & 0x0fu) | ((l1[l] & 0x0fu) << 4));
+        }
+        qs_out += 32;
+    }
+}
+
+QWEN4_TARGET_SIMD
+int qwen4_quantize_row_q4_K(const float *src, uint8_t *dst, int64_t n) {
+    if (n < 0 || (n % 256) != 0) return 1;
+    if (n == 0) return 0;
+    if (!src || !dst) return 1;
+    int64_t nb = n / 256;
+    for (int64_t i = 0; i < nb; i++) {
+        quantize_block_q4_K_inner(src + i * 256, dst + i * 144);
+    }
+    return 0;
 }
 
 /* ---- Safe bounded GGUF v3 binary cursor ---- */
@@ -2528,6 +2929,812 @@ static Qwen4AdmitCode admit_hparams_and_shards(Qwen4GGUF *g, const Qwen4ParseMet
     return QWEN4_ADMIT_OK;
 }
 
+/* ---- Automatic 16 GB 2D Trunk Q4_K Repack & Zero-Copy Mmap Disk Cache ---- */
+
+#define QWEN4_REPACK_MAGIC          0x50523451u /* "Q4RP" little-endian */
+#define QWEN4_REPACK_VERSION        1u
+#define QWEN4_REPACK_ALIGN          64ULL
+#define QWEN4_REPACK_PAGE_ALIGN     16384ULL
+#define QWEN4_REPACK_CHUNK_ROWS     128u
+
+/* 64-byte aligned file header ("Q4RP" v1) */
+typedef struct {
+    uint8_t  magic[4];
+    uint32_t version;
+    uint32_t n_tensors;
+    uint32_t flags;
+    uint64_t key_hash;
+    uint64_t total_payload_bytes;
+    uint64_t file_bytes;
+    uint8_t  reserved[24];
+} Qwen4RepackHeader;
+
+/* 64-byte aligned tensor directory entry */
+typedef struct {
+    uint64_t name_hash;
+    uint32_t orig_type;
+    uint32_t new_type;
+    uint64_t rows;
+    uint64_t cols;
+    uint64_t offset;
+    uint64_t byte_len;
+    uint64_t reserved[2];
+} Qwen4RepackEntry;
+
+_Static_assert(sizeof(Qwen4RepackHeader) == 64, "Qwen4RepackHeader must be 64 bytes");
+_Static_assert(sizeof(Qwen4RepackEntry)  == 64, "Qwen4RepackEntry must be 64 bytes");
+
+typedef struct {
+    Qwen4Tensor *t;
+    char         name[96];
+    uint64_t     name_hash;
+    uint32_t     orig_type;
+    uint64_t     cols;
+    uint64_t     rows;
+    uint64_t     orig_bytes;
+    uint64_t     new_bytes;
+    uint64_t     dst_offset;
+    int          is_mtp;
+} Qwen4RepackCand;
+
+typedef struct {
+    uint32_t cand_idx;
+    uint32_t row_start;
+    uint32_t row_count;
+} Qwen4RepackChunk;
+
+static void wr_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void wr_le64(uint8_t *p, uint64_t v) {
+    wr_le32(p, (uint32_t)(v & 0xffffffffu));
+    wr_le32(p + 4, (uint32_t)(v >> 32));
+}
+
+static uint64_t rd_le64(const uint8_t *p) {
+    return (uint64_t)rd_le32(p) | ((uint64_t)rd_le32(p + 4) << 32);
+}
+
+static uint64_t fnv1a_mix(uint64_t h, const void *data, size_t n) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t fnv1a_mix_u64(uint64_t h, uint64_t v) {
+    uint8_t b[8];
+    wr_le64(b, v);
+    return fnv1a_mix(h, b, sizeof(b));
+}
+
+static int qwen4_is_sub4b_expert_type(uint32_t t) {
+    return t == QWEN4_GGML_IQ2_XXS ||
+           t == QWEN4_GGML_IQ2_XS  ||
+           t == QWEN4_GGML_IQ2_S   ||
+           t == QWEN4_GGML_IQ3_XXS ||
+           t == QWEN4_GGML_IQ3_S;
+}
+
+static int qwen4_is_oversized_trunk_type(uint32_t t) {
+    return t == QWEN4_GGML_Q8_0 ||
+           t == QWEN4_GGML_Q6_K ||
+           t == QWEN4_GGML_Q5_K ||
+           t == QWEN4_GGML_Q5_0 ||
+           t == QWEN4_GGML_Q5_1 ||
+           t == QWEN4_GGML_BF16;
+}
+
+static void qwen4_repack_add_cand(Qwen4RepackCand *cands, int *n_cands, int cap,
+                                  Qwen4Tensor *t, const char *name, int is_mtp) {
+    if (!t || !t->present || !t->data || t->host_lazy || *n_cands >= cap) return;
+    if (t->ndims != 2 || t->dims[0] < 256ULL || (t->dims[0] % 256ULL) != 0 || t->dims[1] < 1ULL) return;
+    if (!qwen4_is_oversized_trunk_type(t->type)) return;
+
+    uint64_t new_bytes = qwen4_type_tensor_bytes(QWEN4_GGML_Q4_K, 2, t->dims);
+    if (new_bytes == 0 || new_bytes >= t->nbytes) return;
+
+    Qwen4RepackCand *c = &cands[(*n_cands)++];
+    memset(c, 0, sizeof(*c));
+    c->t = t;
+    snprintf(c->name, sizeof(c->name), "%s", name);
+    c->name_hash = fnv1a_bytes(c->name, strlen(c->name));
+    c->orig_type = t->type;
+    c->cols = t->dims[0];
+    c->rows = t->dims[1];
+    c->orig_bytes = t->nbytes;
+    c->new_bytes = new_bytes;
+    c->is_mtp = is_mtp;
+}
+
+static int qwen4_mkdir_p(const char *dir) {
+    if (!dir || !dir[0]) return -1;
+    char tmp[1024];
+    size_t len = strlen(dir);
+    if (len >= sizeof(tmp)) return -1;
+    memcpy(tmp, dir, len + 1);
+
+    while (len > 1 && (tmp[len - 1] == '/' || tmp[len - 1] == '\\')) {
+        tmp[--len] = '\0';
+    }
+
+    for (size_t i = 1; i <= len; i++) {
+        char ch = tmp[i];
+        if (ch == '/' || ch == '\\' || ch == '\0') {
+#ifdef _WIN32
+            if (i == 2 && tmp[1] == ':') continue;
+            tmp[i] = '\0';
+            if (_mkdir(tmp) != 0 && errno != EEXIST) {
+                DWORD attr = GetFileAttributesA(tmp);
+                if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) return -1;
+            }
+#else
+            tmp[i] = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+                struct stat st;
+                if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
+            }
+#endif
+            tmp[i] = ch;
+        }
+    }
+    return 0;
+}
+
+static int qwen4_resolve_repack_cache_dir(char *out, size_t cap) {
+    const char *envs[3] = {
+        getenv("QWEN4_REPACK_CACHE_DIR"),
+        getenv("QWEN4_CACHE_DIR"),
+        getenv("QWEN4_PREFIX_CACHE_DIR")
+    };
+    for (int i = 0; i < 3; i++) {
+        if (envs[i] && envs[i][0]) {
+            int n = snprintf(out, cap, "%s", envs[i]);
+            return (n > 0 && (size_t)n < cap) ? 0 : -1;
+        }
+    }
+    const char *home = getenv("HOME");
+#ifdef _WIN32
+    if (!home || !home[0]) home = getenv("USERPROFILE");
+#endif
+    if (!home || !home[0]) return -1;
+    int n = snprintf(out, cap, "%s/.openagents/cache/psionic", home);
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+static uint64_t qwen4_mix_shard_identity(uint64_t h, const Qwen4Shard *sh) {
+#ifdef _WIN32
+    h = fnv1a_mix(h, sh->path, strlen(sh->path));
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExA(sh->path, GetFileExInfoStandard, &fad)) {
+        h = fnv1a_mix_u64(h, (uint64_t)fad.ftLastWriteTime.dwLowDateTime |
+                             ((uint64_t)fad.ftLastWriteTime.dwHighDateTime << 32));
+    }
+#else
+    char resolved[PATH_MAX];
+    const char *canon = realpath(sh->path, resolved);
+    const char *use_p = canon ? canon : sh->path;
+    h = fnv1a_mix(h, use_p, strlen(use_p));
+    struct stat st;
+    if (stat(sh->path, &st) == 0) {
+        h = fnv1a_mix_u64(h, (uint64_t)st.st_mtime);
+#ifdef __APPLE__
+        h = fnv1a_mix_u64(h, (uint64_t)st.st_mtimespec.tv_nsec);
+#else
+        h = fnv1a_mix_u64(h, (uint64_t)st.st_mtim.tv_nsec);
+#endif
+    }
+#endif
+    h = fnv1a_mix_u64(h, (uint64_t)sh->file_size);
+    h = fnv1a_mix_u64(h, sh->data_offset);
+    if (sh->map && sh->file_size > 0) {
+        size_t hdr_n = (size_t)(sh->data_offset < sh->file_size ? sh->data_offset : sh->file_size);
+        if (hdr_n > 65536u) hdr_n = 65536u;
+        h = fnv1a_mix(h, sh->map, hdr_n);
+    }
+    return h;
+}
+
+static void qwen4_emit_repack_progress(int pct, uint64_t done_bytes, uint64_t total_bytes) {
+    const char *st_env = getenv("PSIONIC_QWEN4_STATUS");
+    if (st_env && strcmp(st_env, "0") == 0) return;
+    uint64_t total_mb = (total_bytes + 524288ULL) >> 20;
+    if (total_mb == 0 && total_bytes > 0) total_mb = 1;
+    uint64_t done_mb = (pct >= 100) ? total_mb : ((done_bytes + 524288ULL) >> 20);
+    if (done_mb > total_mb) done_mb = total_mb;
+    fprintf(stderr,
+            "[psionic-qwen4-status] {\"phase\":\"repack\",\"repack_pct\":%d,\"repack_done_mb\":%llu,\"repack_total_mb\":%llu}\n",
+            pct,
+            (unsigned long long)done_mb,
+            (unsigned long long)total_mb);
+    fflush(stderr);
+}
+
+static int qwen4_try_map_repack_cache(const char *cache_path,
+                                      uint64_t expected_key,
+                                      const Qwen4RepackCand *cands,
+                                      int n_cands,
+                                      uint64_t expected_payload_bytes,
+                                      uint64_t expected_file_bytes,
+                                      Qwen4Map *out_map) {
+    uint8_t *base = NULL;
+    size_t fsize = 0, msize = 0;
+    if (qwen4_map_file(cache_path, &base, &fsize, &msize, NULL, 0) != QWEN4_ADMIT_OK) {
+        return -1;
+    }
+    size_t table_bytes = 64u + (size_t)n_cands * 64u;
+    if (fsize != (size_t)expected_file_bytes || fsize < table_bytes) {
+        qwen4_unmap_file(base, msize);
+        return -1;
+    }
+
+    uint32_t magic     = rd_le32(base + 0);
+    uint32_t version   = rd_le32(base + 4);
+    uint32_t n_tensors = rd_le32(base + 8);
+    uint64_t key_hash  = rd_le64(base + 16);
+    uint64_t payload_b = rd_le64(base + 24);
+    uint64_t file_b    = rd_le64(base + 32);
+
+    if (magic != QWEN4_REPACK_MAGIC ||
+        version != QWEN4_REPACK_VERSION ||
+        n_tensors != (uint32_t)n_cands ||
+        key_hash != expected_key ||
+        payload_b != expected_payload_bytes ||
+        file_b != expected_file_bytes) {
+        qwen4_unmap_file(base, msize);
+        return -1;
+    }
+
+    uint64_t sum_payload = 0;
+    for (int i = 0; i < n_cands; i++) {
+        const uint8_t *ep = base + 64u + (size_t)i * 64u;
+        uint64_t name_h    = rd_le64(ep + 0);
+        uint32_t orig_type = rd_le32(ep + 8);
+        uint32_t new_type  = rd_le32(ep + 12);
+        uint64_t rows      = rd_le64(ep + 16);
+        uint64_t cols      = rd_le64(ep + 24);
+        uint64_t offset    = rd_le64(ep + 32);
+        uint64_t byte_len  = rd_le64(ep + 40);
+
+        if (name_h != cands[i].name_hash ||
+            orig_type != cands[i].orig_type ||
+            new_type != QWEN4_GGML_Q4_K ||
+            rows != cands[i].rows ||
+            cols != cands[i].cols ||
+            offset != cands[i].dst_offset ||
+            (offset & (QWEN4_REPACK_ALIGN - 1ULL)) != 0 ||
+            byte_len != cands[i].new_bytes ||
+            offset < (uint64_t)table_bytes ||
+            offset > (uint64_t)fsize ||
+            byte_len > (uint64_t)fsize - offset) {
+            qwen4_unmap_file(base, msize);
+            return -1;
+        }
+        sum_payload += byte_len;
+    }
+    if (sum_payload != expected_payload_bytes) {
+        qwen4_unmap_file(base, msize);
+        return -1;
+    }
+
+    memset(out_map, 0, sizeof(*out_map));
+    out_map->base = base;
+    out_map->file_size = fsize;
+    out_map->map_size = msize;
+    snprintf(out_map->path, sizeof(out_map->path), "%s", cache_path);
+    return 0;
+}
+
+#ifndef _WIN32
+static int qwen4_pwrite_all(int fd, const uint8_t *buf, size_t len, uint64_t offset) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t w = pwrite(fd, buf + done, len - done, (off_t)(offset + (uint64_t)done));
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) return -1;
+        done += (size_t)w;
+    }
+    return 0;
+}
+
+typedef struct {
+    int                     fd;
+    const Qwen4RepackCand  *cands;
+    const Qwen4RepackChunk *chunks;
+    size_t                  n_chunks;
+    size_t                  next_chunk;
+    uint64_t                max_cols;
+    size_t                  max_chunk_dst_bytes;
+    uint64_t                total_src_bytes;
+    uint64_t                done_src_bytes;
+    int                     next_milestone;
+    int                     failed;
+    pthread_mutex_t         mu;
+} Qwen4RepackShared;
+
+static void *qwen4_repack_worker(void *arg) {
+    Qwen4RepackShared *sh = (Qwen4RepackShared *)arg;
+    float   *row_f32 = (float *)malloc((size_t)sh->max_cols * sizeof(float));
+    uint8_t *q4_buf  = (uint8_t *)malloc(sh->max_chunk_dst_bytes);
+    if (!row_f32 || !q4_buf) {
+        free(row_f32);
+        free(q4_buf);
+        pthread_mutex_lock(&sh->mu);
+        sh->failed = 1;
+        pthread_mutex_unlock(&sh->mu);
+        return NULL;
+    }
+
+    for (;;) {
+        pthread_mutex_lock(&sh->mu);
+        if (sh->failed || sh->next_chunk >= sh->n_chunks) {
+            pthread_mutex_unlock(&sh->mu);
+            break;
+        }
+        size_t idx = sh->next_chunk++;
+        pthread_mutex_unlock(&sh->mu);
+
+        const Qwen4RepackChunk *ck = &sh->chunks[idx];
+        const Qwen4RepackCand  *c  = &sh->cands[ck->cand_idx];
+        uint64_t src_rb = qwen4_type_row_bytes(c->orig_type, c->cols);
+        uint64_t dst_rb = (c->cols / 256ULL) * 144ULL;
+        const uint8_t *src_base = c->t->data + (uint64_t)ck->row_start * src_rb;
+
+        int local_err = 0;
+        for (uint32_t r = 0; r < ck->row_count; r++) {
+            if (qwen4_dequant_row_f32(c->orig_type, src_base + (uint64_t)r * src_rb,
+                                      row_f32, (int64_t)c->cols) != 0 ||
+                qwen4_quantize_row_q4_K(row_f32, q4_buf + (size_t)r * (size_t)dst_rb,
+                                        (int64_t)c->cols) != 0) {
+                local_err = 1;
+                break;
+            }
+        }
+        if (!local_err) {
+            uint64_t dst_off = c->dst_offset + (uint64_t)ck->row_start * dst_rb;
+            size_t   dst_len = (size_t)ck->row_count * (size_t)dst_rb;
+            if (qwen4_pwrite_all(sh->fd, q4_buf, dst_len, dst_off) != 0) {
+                local_err = 1;
+            }
+        }
+
+        uint64_t chunk_src_b = (uint64_t)ck->row_count * src_rb;
+        pthread_mutex_lock(&sh->mu);
+        if (local_err) {
+            sh->failed = 1;
+        } else {
+            sh->done_src_bytes += chunk_src_b;
+            while (sh->next_milestone <= 3 &&
+                   sh->done_src_bytes * 4ULL >= sh->total_src_bytes * (uint64_t)sh->next_milestone) {
+                qwen4_emit_repack_progress(sh->next_milestone * 25,
+                                           sh->done_src_bytes,
+                                           sh->total_src_bytes);
+                sh->next_milestone++;
+            }
+        }
+        pthread_mutex_unlock(&sh->mu);
+    }
+
+    free(row_f32);
+    free(q4_buf);
+    return NULL;
+}
+#endif
+
+static int qwen4_build_repack_cache_file(const char *cache_path,
+                                         uint64_t key_hash,
+                                         uint32_t flags,
+                                         const Qwen4RepackCand *cands,
+                                         int n_cands,
+                                         uint64_t total_src_bytes,
+                                         uint64_t total_payload_bytes,
+                                         uint64_t total_file_bytes) {
+    static unsigned int s_tmp_seq = 0;
+    unsigned int seq = ++s_tmp_seq;
+    char tmp_path[1100];
+#ifdef _WIN32
+    unsigned long pid = (unsigned long)GetCurrentProcessId();
+#else
+    unsigned long pid = (unsigned long)getpid();
+#endif
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%lu.%u", cache_path, pid, seq);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) return -1;
+
+    size_t hdr_table_bytes = 64u + (size_t)n_cands * 64u;
+    uint8_t *hdr_buf = (uint8_t *)calloc(1, hdr_table_bytes);
+    if (!hdr_buf) return -1;
+
+    wr_le32(hdr_buf + 0,  QWEN4_REPACK_MAGIC);
+    wr_le32(hdr_buf + 4,  QWEN4_REPACK_VERSION);
+    wr_le32(hdr_buf + 8,  (uint32_t)n_cands);
+    wr_le32(hdr_buf + 12, flags);
+    wr_le64(hdr_buf + 16, key_hash);
+    wr_le64(hdr_buf + 24, total_payload_bytes);
+    wr_le64(hdr_buf + 32, total_file_bytes);
+
+    for (int i = 0; i < n_cands; i++) {
+        uint8_t *ep = hdr_buf + 64u + (size_t)i * 64u;
+        wr_le64(ep + 0,  cands[i].name_hash);
+        wr_le32(ep + 8,  cands[i].orig_type);
+        wr_le32(ep + 12, QWEN4_GGML_Q4_K);
+        wr_le64(ep + 16, cands[i].rows);
+        wr_le64(ep + 24, cands[i].cols);
+        wr_le64(ep + 32, cands[i].dst_offset);
+        wr_le64(ep + 40, cands[i].new_bytes);
+    }
+
+#ifdef _WIN32
+    FILE *fp = fopen(tmp_path, "wb");
+    if (!fp) {
+        free(hdr_buf);
+        return -1;
+    }
+    uint64_t max_cols = 256;
+    for (int i = 0; i < n_cands; i++) {
+        if (cands[i].cols > max_cols) max_cols = cands[i].cols;
+    }
+    float   *row_f32 = (float *)malloc((size_t)max_cols * sizeof(float));
+    uint8_t *row_q4  = (uint8_t *)malloc((size_t)(max_cols / 256ULL) * 144u);
+    uint8_t  zeros[4096];
+    memset(zeros, 0, sizeof(zeros));
+
+    int ok = (row_f32 != NULL && row_q4 != NULL);
+    if (ok && fwrite(hdr_buf, 1, hdr_table_bytes, fp) != hdr_table_bytes) ok = 0;
+    free(hdr_buf);
+
+    if (ok) qwen4_emit_repack_progress(0, 0, total_src_bytes);
+    uint64_t cur_pos = (uint64_t)hdr_table_bytes;
+    uint64_t done_src = 0;
+    int next_ms = 1;
+
+    for (int i = 0; i < n_cands && ok; i++) {
+        const Qwen4RepackCand *c = &cands[i];
+        while (cur_pos < c->dst_offset) {
+            size_t pad = (size_t)(c->dst_offset - cur_pos);
+            if (pad > sizeof(zeros)) pad = sizeof(zeros);
+            if (fwrite(zeros, 1, pad, fp) != pad) { ok = 0; break; }
+            cur_pos += pad;
+        }
+        if (!ok) break;
+        uint64_t src_rb = qwen4_type_row_bytes(c->orig_type, c->cols);
+        uint64_t dst_rb = (c->cols / 256ULL) * 144ULL;
+        for (uint64_t r = 0; r < c->rows; r++) {
+            if (qwen4_dequant_row_f32(c->orig_type, c->t->data + r * src_rb, row_f32, (int64_t)c->cols) != 0 ||
+                qwen4_quantize_row_q4_K(row_f32, row_q4, (int64_t)c->cols) != 0 ||
+                fwrite(row_q4, 1, (size_t)dst_rb, fp) != (size_t)dst_rb) {
+                ok = 0;
+                break;
+            }
+            cur_pos += dst_rb;
+            done_src += src_rb;
+            while (next_ms <= 3 && done_src * 4ULL >= total_src_bytes * (uint64_t)next_ms) {
+                qwen4_emit_repack_progress(next_ms * 25, done_src, total_src_bytes);
+                next_ms++;
+            }
+        }
+    }
+    while (ok && cur_pos < total_file_bytes) {
+        size_t pad = (size_t)(total_file_bytes - cur_pos);
+        if (pad > sizeof(zeros)) pad = sizeof(zeros);
+        if (fwrite(zeros, 1, pad, fp) != pad) { ok = 0; break; }
+        cur_pos += pad;
+    }
+    free(row_f32);
+    free(row_q4);
+    if (ok && fflush(fp) != 0) ok = 0;
+    if (ok && _commit(_fileno(fp)) != 0) ok = 0;
+    if (fclose(fp) != 0) ok = 0;
+    if (!ok || !MoveFileExA(tmp_path, cache_path, MOVEFILE_REPLACE_EXISTING)) {
+        _unlink(tmp_path);
+        return -1;
+    }
+    qwen4_emit_repack_progress(100, total_src_bytes, total_src_bytes);
+    return 0;
+#else
+    int fd = open(tmp_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        free(hdr_buf);
+        return -1;
+    }
+    if (ftruncate(fd, (off_t)total_file_bytes) != 0 ||
+        qwen4_pwrite_all(fd, hdr_buf, hdr_table_bytes, 0) != 0) {
+        free(hdr_buf);
+        close(fd);
+        unlink(tmp_path);
+        return -1;
+    }
+    free(hdr_buf);
+
+    size_t n_chunks = 0;
+    uint64_t max_cols = 256;
+    size_t max_chunk_dst = 144;
+    for (int i = 0; i < n_cands; i++) {
+        uint64_t rows = cands[i].rows;
+        n_chunks += (size_t)((rows + QWEN4_REPACK_CHUNK_ROWS - 1ULL) / QWEN4_REPACK_CHUNK_ROWS);
+        if (cands[i].cols > max_cols) max_cols = cands[i].cols;
+        uint32_t rc = (rows < QWEN4_REPACK_CHUNK_ROWS) ? (uint32_t)rows : QWEN4_REPACK_CHUNK_ROWS;
+        size_t cb = (size_t)rc * (size_t)((cands[i].cols / 256ULL) * 144ULL);
+        if (cb > max_chunk_dst) max_chunk_dst = cb;
+    }
+
+    Qwen4RepackChunk *chunks = (Qwen4RepackChunk *)malloc((n_chunks ? n_chunks : 1u) * sizeof(Qwen4RepackChunk));
+    if (!chunks) {
+        close(fd);
+        unlink(tmp_path);
+        return -1;
+    }
+    size_t ci = 0;
+    for (int i = 0; i < n_cands; i++) {
+        uint64_t rows = cands[i].rows;
+        for (uint64_t r0 = 0; r0 < rows; r0 += QWEN4_REPACK_CHUNK_ROWS) {
+            uint64_t rem = rows - r0;
+            chunks[ci].cand_idx  = (uint32_t)i;
+            chunks[ci].row_start = (uint32_t)r0;
+            chunks[ci].row_count = (uint32_t)(rem < QWEN4_REPACK_CHUNK_ROWS ? rem : QWEN4_REPACK_CHUNK_ROWS);
+            ci++;
+        }
+    }
+
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    int n_threads = (ncpu > 1) ? (ncpu > 16 ? 16 : (int)ncpu) : 1;
+    const char *th_env = getenv("QWEN4_REPACK_THREADS");
+    if (th_env && atoi(th_env) > 0) {
+        n_threads = atoi(th_env);
+        if (n_threads > 32) n_threads = 32;
+    }
+    if ((size_t)n_threads > n_chunks && n_chunks > 0) n_threads = (int)n_chunks;
+
+    qwen4_emit_repack_progress(0, 0, total_src_bytes);
+
+    Qwen4RepackShared sh;
+    memset(&sh, 0, sizeof(sh));
+    sh.fd = fd;
+    sh.cands = cands;
+    sh.chunks = chunks;
+    sh.n_chunks = n_chunks;
+    sh.max_cols = max_cols;
+    sh.max_chunk_dst_bytes = max_chunk_dst;
+    sh.total_src_bytes = total_src_bytes;
+    sh.next_milestone = 1;
+    pthread_mutex_init(&sh.mu, NULL);
+
+    if (n_threads <= 1) {
+        (void)qwen4_repack_worker(&sh);
+    } else {
+        pthread_t tids[32];
+        int spawned = 0;
+        for (int t = 0; t < n_threads; t++) {
+            if (pthread_create(&tids[t], NULL, qwen4_repack_worker, &sh) == 0) {
+                spawned++;
+            } else {
+                break;
+            }
+        }
+        if (spawned == 0) {
+            (void)qwen4_repack_worker(&sh);
+        } else {
+            for (int t = 0; t < spawned; t++) {
+                pthread_join(tids[t], NULL);
+            }
+        }
+    }
+
+    pthread_mutex_destroy(&sh.mu);
+    free(chunks);
+
+    if (sh.failed || fsync(fd) != 0) {
+        close(fd);
+        unlink(tmp_path);
+        return -1;
+    }
+    if (close(fd) != 0) {
+        unlink(tmp_path);
+        return -1;
+    }
+    if (rename(tmp_path, cache_path) != 0) {
+        unlink(tmp_path);
+        return -1;
+    }
+
+    qwen4_emit_repack_progress(100, total_src_bytes, total_src_bytes);
+    return 0;
+#endif
+}
+
+static void qwen4_maybe_repack_trunk(Qwen4GGUF *g) {
+    if (!g || g->header_only) return;
+
+    const char *no_env = getenv("QWEN4_NO_TRUNK_REPACK");
+    if (no_env && strcmp(no_env, "1") == 0) return;
+
+    const char *force_env = getenv("QWEN4_FORCE_TRUNK_REPACK");
+    int force = (force_env && strcmp(force_env, "1") == 0);
+
+    const char *lm_env = getenv("QWEN4_REPACK_LM_HEAD");
+    int include_lm_head = (lm_env && strcmp(lm_env, "1") == 0);
+
+    if (!force) {
+        int has_sub4b_experts = 0;
+        for (int il = 0; il < (int)g->hp.n_layer_all; il++) {
+            const Qwen4LayerTensors *L = &g->layers[il];
+            if ((L->ffn_gate_exps.present    && qwen4_is_sub4b_expert_type(L->ffn_gate_exps.type)) ||
+                (L->ffn_up_exps.present      && qwen4_is_sub4b_expert_type(L->ffn_up_exps.type)) ||
+                (L->ffn_gate_up_exps.present && qwen4_is_sub4b_expert_type(L->ffn_gate_up_exps.type))) {
+                has_sub4b_experts = 1;
+                break;
+            }
+        }
+        if (!has_sub4b_experts) return;
+    }
+
+    const int cap = 1024;
+    Qwen4RepackCand *cands = (Qwen4RepackCand *)calloc((size_t)cap, sizeof(Qwen4RepackCand));
+    if (!cands) return;
+    int n_cands = 0;
+
+    if (include_lm_head && !g->output_tied) {
+        qwen4_repack_add_cand(cands, &n_cands, cap, &g->output, "output.weight", 0);
+    }
+
+    for (int il = 0; il < (int)g->hp.n_layer_all; il++) {
+        int is_mtp = (il >= (int)g->hp.n_layer) ? 1 : 0;
+        Qwen4LayerTensors *L = &g->layers[il];
+        char nm[96];
+
+        if (g->hp.is_recurrent[il]) {
+            snprintf(nm, sizeof(nm), "blk.%d.attn_qkv_gate.weight", il);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_qkv_gate, nm, is_mtp);
+            snprintf(nm, sizeof(nm), "blk.%d.attn_qkv.weight", il);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_qkv, nm, is_mtp);
+            snprintf(nm, sizeof(nm), "blk.%d.attn_gate.weight", il);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_gate, nm, is_mtp);
+            snprintf(nm, sizeof(nm), "blk.%d.ssm_out.weight", il);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->ssm_out, nm, is_mtp);
+        } else {
+            snprintf(nm, sizeof(nm), "blk.%d.attn_qkv.weight", il);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_qkv, nm, is_mtp);
+            snprintf(nm, sizeof(nm), "blk.%d.attn_q.weight", il);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_q, nm, is_mtp);
+            snprintf(nm, sizeof(nm), "blk.%d.attn_k.weight", il);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_k, nm, is_mtp);
+            snprintf(nm, sizeof(nm), "blk.%d.attn_v.weight", il);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_v, nm, is_mtp);
+            snprintf(nm, sizeof(nm), "blk.%d.attn_output.weight", il);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_output, nm, is_mtp);
+        }
+
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_shexp.weight", il);
+        qwen4_repack_add_cand(cands, &n_cands, cap, &L->ffn_gate_shexp, nm, is_mtp);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_up_shexp.weight", il);
+        qwen4_repack_add_cand(cands, &n_cands, cap, &L->ffn_up_shexp, nm, is_mtp);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_down_shexp.weight", il);
+        qwen4_repack_add_cand(cands, &n_cands, cap, &L->ffn_down_shexp, nm, is_mtp);
+
+        if (g->hp.n_expert == 0) {
+            snprintf(nm, sizeof(nm), "blk.%d.ffn_gate.weight", il);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->ffn_gate, nm, is_mtp);
+            snprintf(nm, sizeof(nm), "blk.%d.ffn_up.weight", il);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->ffn_up, nm, is_mtp);
+            snprintf(nm, sizeof(nm), "blk.%d.ffn_down.weight", il);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->ffn_down, nm, is_mtp);
+        }
+    }
+
+    if (n_cands == 0) {
+        free(cands);
+        return;
+    }
+
+    uint64_t table_end = 64ULL + (uint64_t)n_cands * 64ULL;
+    uint64_t cur_off = (table_end + QWEN4_REPACK_PAGE_ALIGN - 1ULL) & ~(QWEN4_REPACK_PAGE_ALIGN - 1ULL);
+    uint64_t total_payload_bytes = 0;
+    uint64_t total_src_bytes = 0;
+
+    for (int i = 0; i < n_cands; i++) {
+        cur_off = (cur_off + QWEN4_REPACK_ALIGN - 1ULL) & ~(QWEN4_REPACK_ALIGN - 1ULL);
+        cands[i].dst_offset = cur_off;
+        cur_off += cands[i].new_bytes;
+        total_payload_bytes += cands[i].new_bytes;
+        total_src_bytes += cands[i].orig_bytes;
+    }
+    uint64_t total_file_bytes = (cur_off + QWEN4_REPACK_PAGE_ALIGN - 1ULL) & ~(QWEN4_REPACK_PAGE_ALIGN - 1ULL);
+
+    uint64_t key_hash = 14695981039346656037ULL;
+    key_hash = fnv1a_mix(key_hash, "Q4RP_CACHE_V1", 13);
+    key_hash = fnv1a_mix_u64(key_hash, QWEN4_REPACK_VERSION);
+    key_hash = fnv1a_mix_u64(key_hash, (uint64_t)(include_lm_head ? 1u : 0u));
+    key_hash = fnv1a_mix_u64(key_hash, (uint64_t)g->n_shards);
+    for (int s = 0; s < g->n_shards; s++) {
+        key_hash = qwen4_mix_shard_identity(key_hash, &g->shards[s]);
+    }
+    key_hash = fnv1a_mix_u64(key_hash, (uint64_t)n_cands);
+    for (int i = 0; i < n_cands; i++) {
+        key_hash = fnv1a_mix(key_hash, cands[i].name, strlen(cands[i].name) + 1u);
+        key_hash = fnv1a_mix_u64(key_hash, cands[i].orig_type);
+        key_hash = fnv1a_mix_u64(key_hash, QWEN4_GGML_Q4_K);
+        key_hash = fnv1a_mix_u64(key_hash, cands[i].rows);
+        key_hash = fnv1a_mix_u64(key_hash, cands[i].cols);
+        key_hash = fnv1a_mix_u64(key_hash, (uint64_t)(uint32_t)cands[i].t->shard_idx);
+        key_hash = fnv1a_mix_u64(key_hash, cands[i].t->offset);
+        key_hash = fnv1a_mix_u64(key_hash, cands[i].orig_bytes);
+        key_hash = fnv1a_mix_u64(key_hash, cands[i].new_bytes);
+    }
+
+    char cache_dir[960];
+    if (qwen4_resolve_repack_cache_dir(cache_dir, sizeof(cache_dir)) != 0 ||
+        qwen4_mkdir_p(cache_dir) != 0) {
+        free(cands);
+        return;
+    }
+
+    char cache_path[1024];
+    int cn = snprintf(cache_path, sizeof(cache_path), "%s/repack-%016llx.bin",
+                      cache_dir, (unsigned long long)key_hash);
+    if (cn <= 0 || (size_t)cn >= sizeof(cache_path)) {
+        free(cands);
+        return;
+    }
+
+    Qwen4Map rmap;
+    if (qwen4_try_map_repack_cache(cache_path, key_hash, cands, n_cands,
+                                   total_payload_bytes, total_file_bytes, &rmap) != 0) {
+        uint32_t flags = include_lm_head ? 1u : 0u;
+        if (qwen4_build_repack_cache_file(cache_path, key_hash, flags, cands, n_cands,
+                                          total_src_bytes, total_payload_bytes, total_file_bytes) != 0 ||
+            qwen4_try_map_repack_cache(cache_path, key_hash, cands, n_cands,
+                                       total_payload_bytes, total_file_bytes, &rmap) != 0) {
+            free(cands);
+            return;
+        }
+    }
+
+    g->repack_map = rmap;
+    int32_t repack_shard_idx = -1;
+    if (g->n_shards < QWEN4_MAX_SHARDS) {
+        repack_shard_idx = (int32_t)g->n_shards++;
+        Qwen4Shard *rsh = &g->shards[repack_shard_idx];
+        memset(rsh, 0, sizeof(*rsh));
+        snprintf(rsh->path, sizeof(rsh->path), "%s", rmap.path);
+        rsh->map = rmap.base;
+        rsh->file_size = rmap.file_size;
+        rsh->map_size = rmap.map_size;
+        rsh->alignment = QWEN4_REPACK_ALIGN;
+        rsh->n_tensors = (uint64_t)n_cands;
+        rsh->version = 3u;
+    }
+
+    for (int i = 0; i < n_cands; i++) {
+        Qwen4Tensor *t = cands[i].t;
+        uint64_t saved = cands[i].orig_bytes - cands[i].new_bytes;
+        t->type       = QWEN4_GGML_Q4_K;
+        t->nbytes     = cands[i].new_bytes;
+        t->data       = rmap.base + cands[i].dst_offset;
+        t->offset     = cands[i].dst_offset;
+        t->rel_offset = cands[i].dst_offset;
+        if (repack_shard_idx >= 0) {
+            t->shard_idx = repack_shard_idx;
+        }
+        if (cands[i].is_mtp) {
+            if (g->mtp_gpu_bytes >= saved) g->mtp_gpu_bytes -= saved;
+        } else {
+            if (g->trunk_gpu_bytes >= saved) g->trunk_gpu_bytes -= saved;
+        }
+        g->repacked_tensors++;
+        g->repacked_saved_bytes += saved;
+    }
+
+    free(cands);
+}
+
 /* ---- Public open / close API ---- */
 
 int qwen4_gguf_open(const char *path, Qwen4GGUF *g, char *err, size_t err_bytes) {
@@ -2729,6 +3936,10 @@ int qwen4_gguf_open_ex(const Qwen4OpenOpts *opts, Qwen4GGUF *g, char *err, size_
         if (rc != QWEN4_ADMIT_OK) goto fail;
     }
 
+    if (!g->header_only) {
+        qwen4_maybe_repack_trunk(g);
+    }
+
     g->gpu_resident_weights_bytes = g->trunk_gpu_bytes + g->mtp_gpu_bytes + g->mmproj_gpu_bytes;
 
     for (int i = 0; i < n_paths; i++) free(shard_raw[i]);
@@ -2743,9 +3954,12 @@ fail:
 void qwen4_gguf_close(Qwen4GGUF *g) {
     if (!g) return;
     for (int i = 0; i < g->n_shards; i++) {
-        if (g->shards[i].map && g->shards[i].map_size > 0) {
+        if (g->shards[i].map && g->shards[i].map != g->repack_map.base && g->shards[i].map_size > 0) {
             qwen4_unmap_file(g->shards[i].map, g->shards[i].map_size);
         }
+    }
+    if (g->repack_map.base && g->repack_map.map_size > 0) {
+        qwen4_unmap_file(g->repack_map.base, g->repack_map.map_size);
     }
     if (g->mtp_shard.map && g->mtp_shard.map_size > 0) {
         qwen4_unmap_file(g->mtp_shard.map, g->mtp_shard.map_size);

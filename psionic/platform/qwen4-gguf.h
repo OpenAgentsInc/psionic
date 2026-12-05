@@ -32,6 +32,8 @@ extern "C" {
 #define QWEN4_GGML_IQ4_XS  23u
 #define QWEN4_GGML_BF16    30u
 
+#define QWEN4_TYPE_Q4_K    QWEN4_GGML_Q4_K
+
 #define QWEN4_MAX_LAYERS     64
 #define QWEN4_MAX_SHARDS     16
 #define QWEN4_MAX_PLE_NGRAM  4
@@ -331,6 +333,13 @@ typedef struct {
 } Qwen4OpenOpts;
 
 typedef struct {
+    uint8_t *base;
+    size_t   file_size;
+    size_t   map_size;
+    char     path[1024];
+} Qwen4Map;
+
+typedef struct {
     int               n_shards;
     Qwen4Shard        shards[QWEN4_MAX_SHARDS];
     int               header_only;
@@ -371,6 +380,11 @@ typedef struct {
     uint64_t          mmproj_gpu_bytes;
     uint64_t          gpu_resident_weights_bytes;
     uint64_t          ple_mmap_bytes;
+
+    /* Automatic first-load Q4_K 2D trunk repack mmap cache (16 GB sub-4b presets) */
+    Qwen4Map          repack_map;
+    uint32_t          repacked_tensors;
+    uint64_t          repacked_saved_bytes;
 } Qwen4GGUF;
 
 const char *qwen4_admit_code_name(Qwen4AdmitCode code);
@@ -409,6 +423,11 @@ uint64_t        qwen4_type_tensor_bytes(uint32_t type, uint32_t ndims, const uin
 const uint32_t *qwen4_type_grid_table(size_t *out_u32_count);
 const int8_t   *qwen4_type_iq4nl_table(void);
 int             qwen4_dequant_row_f32(uint32_t type, const uint8_t *src, float *dst, int64_t n);
+int             qwen4_quantize_row_q4_K(const float *src, uint8_t *dst, int64_t n);
+
+static inline int quantize_row_q4_K(const float *src, void *dst, int64_t n) {
+    return qwen4_quantize_row_q4_K(src, (uint8_t *)dst, n);
+}
 
 /* Host-side PLE n-gram hash, MADV_WILLNEED page prefetch, and lazy mmap F32 gather.
    prev_tokens has length n_tokens * (ple_ngram_size - 1), oldest-first per token (-1 = missing/null).
