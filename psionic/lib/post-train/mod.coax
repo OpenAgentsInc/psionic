@@ -1,0 +1,90 @@
+// Post-training data factory authority aggregator (Issue #1183):
+//   - trace-dag.coax   : Wire-level TrainingTrace / ATIF v1.6 call-DAG coalescer,
+//                        Ch 136 token-only assistant mask auditor, and 8-stage hygiene gate
+//   - pack-doc.coax    : Document-isolated sequence packer for Qwen4-35B-A3B &
+//                        DeepSeek-V4.1-Flash (QSA/MLA, 30-layer GDN, blk.1 PLE, Engram [1, 14])
+//   - contaminate.coax : ExposureLedger & 3-tier repo / commit / 13-gram decontamination gate
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/post-train/mod.coax
+#load "trace-dag.coax";
+#load "pack-doc.coax";
+#load "contaminate.coax";
+#authority;
+
+#test "end-to-end post-training factory pipeline: ExposureLedger -> ATIF DAG coalescing & hygiene -> isolated TPU bin packing" {
+    // Stage 1: Register held-out suites in ExposureLedger and admit candidate repo task.
+    repos: [4] CtRepoEntry;
+    commits: [4] CtCommitEntry;
+    ngrams: [8] CtNgramEntry;
+    ng_scratch: [8] u64;
+
+    led := ct_open_ledger(repos[..], commits[..], ngrams[..]);
+    led = ct_register_repo(led, CtSuite.TerminalBench2_0, "Laude-Institute/Terminal-Bench").ledger;
+    led = ct_register_commit(led, CtSuite.SweBenchVerified, "99887766554433221100aabbccddeeff00112233").ledger;
+    led = ct_register_ngrams(led, CtSuite.OaDesktopBench,
+        "Benchmark heldout prompt verifying four slot prefix cache eviction under concurrent subagent load",
+        ng_scratch[..]).ledger;
+
+    no_anc: [1] string;
+    audit := ct_check_candidate(
+        led,
+        "https://github.com/OpenAgentsInc/psionic.git",
+        "1234567abcdef",
+        no_anc[0..<0],
+        "Fix causal conv1d history reset across packed trajectories in hybrid Gated DeltaNet trainer"
+    );
+    #assert audit.verdict == CtVerdict.Clean;
+
+    // Stage 2: Coalesce 2-turn main trajectory + 1-turn sub-agent + 1 dead-sandbox episode,
+    // verify Ch 136 assistant_mask, and drop the unscorable dead-sandbox trajectory!
+    spec := td_test_spec(false, true);
+    // Main T1: <|im_start|>user\n 201 <|im_end|> <|im_start|>assistant\n<think> (prompt=9) + 301 </think> <tool_call> 302 </tool_call> <|im_end|> (comp=6)
+    // Main T2: T1(15) + <|im_start|>tool\n 401 <|im_end|> <|im_start|>assistant\n<think> (obs=9 -> prompt=24) + 303 </think> 304 <|im_end|> (comp=4)
+    // Sub-agent (parent_call_id=1, branch=1): <|im_start|>user\n 202 <|im_end|> <|im_start|>assistant\n<think> (prompt=9) + 305 </think> 306 <|im_end|> (comp=4)
+    // Dead sandbox session 2: prompt [100, 103, 10, 209, 101] (5), comp [309] (1), sandbox_dead=true -> PtVerdict.unscorable!
+    pool := [62] s32.[
+        100, 103, 10, 201, 101, 100, 104, 10, 106,
+        301, 107, 108, 302, 109, 101,
+        100, 103, 10, 201, 101, 100, 104, 10, 106, 301, 107, 108, 302, 109, 101, 100, 105, 10, 401, 101, 100, 104, 10, 106,
+        303, 107, 304, 101,
+        100, 103, 10, 202, 101, 100, 104, 10, 106,
+        305, 107, 306, 101,
+        100, 103, 10, 209, 101,
+        309
+    ];
+    calls := [4] TdCall.[
+        TdCall.{call_id = 1, session_id = 1, agent_branch = 0, parent_call_id = 0, prompt_off = 0, prompt_len = 9, comp_off = 9, comp_len = 6, obs_bytes = 256, status_code = 200, logprobs_ok = true},
+        TdCall.{call_id = 2, session_id = 1, agent_branch = 1, parent_call_id = 1, prompt_off = 43, prompt_len = 9, comp_off = 52, comp_len = 4, obs_bytes = 128, status_code = 200, logprobs_ok = true},
+        TdCall.{call_id = 3, session_id = 1, agent_branch = 0, parent_call_id = 1, prompt_off = 15, prompt_len = 24, comp_off = 39, comp_len = 4, obs_bytes = 512, status_code = 200, logprobs_ok = true},
+        TdCall.{call_id = 4, session_id = 2, agent_branch = 0, parent_call_id = 0, prompt_off = 56, prompt_len = 5, comp_off = 61, comp_len = 1, obs_bytes = 64, status_code = 504, sandbox_dead = true, logprobs_ok = true}
+    ];
+
+    trajs: [4] TdTrajectory;
+    coal_toks: [64] s32;
+    coal_mask: [64] u8;
+    cr := td_coalesce_dag(calls[..], pool[..], trajs[..], coal_toks[..], coal_mask[..], false);
+    #assert cr.status == TdStatus.ok && cr.traj_count == 3 && cr.dedup_saved_tokens == 15;
+
+    g0 := td_hygiene_gate(trajs[0], coal_toks[..], coal_mask[..],
+        "<think>plan</think><tool_call><function=edit></function></tool_call>", true, 64, 4096, 2, 10, true, spec);
+    g1 := td_hygiene_gate(trajs[1], coal_toks[..], coal_mask[..],
+        "<think>sub</think>ok", false, 64, 4096, 1, 4, true, spec);
+    g2 := td_hygiene_gate(trajs[2], coal_toks[..], coal_mask[..],
+        "<think>dead", true, 64, 4096, 1, 1, true, spec);
+    #assert g0.verdict == PtVerdict.admitted && g0.supervised_tokens == 10 && g0.advantage_weight == 1.0;
+    #assert g1.verdict == PtVerdict.admitted && g1.supervised_tokens == 4 && trajs[1].is_subagent && trajs[1].parent_call_id == 1;
+    #assert g2.verdict == PtVerdict.unscorable && g2.hygiene == TdHygiene.sandbox_dead && g2.advantage_weight == 0.0;
+
+    // Stage 3: Pack ONLY the 2 admitted trajectories (lengths 28 + 13 = 41) into a 48-token bin!
+    admitted_docs := [2] PdDocSpan.[
+        PdDocSpan.{token_off = trajs[0].token_off, token_len = trajs[0].token_len},
+        PdDocSpan.{token_off = trajs[1].token_off, token_len = trajs[1].token_len}
+    ];
+    p_tok: [48] s32; p_tgt: [48] s32; p_seg: [48] int; p_pos: [48] int; p_rst: [48] bool;
+    pr := pd_pack_sequences(admitted_docs[..], coal_toks[..], coal_mask[..], 48, 1, PD_QWEN4_PLE_PAD,
+        PdPolicy.best_fit, false, p_tok[..], p_tgt[..], p_seg[..], p_pos[..], p_rst[..], false);
+    #assert pr.status == PdStatus.ok && pr.bins_used == 1 && pr.total_doc_tokens == 41 && pr.padding_tokens == 7 && pr.supervised_tokens == 14;
+    #assert p_rst[0] && p_rst[28] && !p_rst[41] && p_seg[0] == 1 && p_seg[28] == 2 && p_seg[41] == 0;
+    #assert !pd_qsa_mla_allowed(28, 27, p_seg[..], p_pos[..]) && !pd_conv_tap_allowed(28, 1, p_seg[..], p_rst[..]);
+}

@@ -1,0 +1,780 @@
+// Benchmark ExposureLedger & 3-tier decontamination authority (Issue #1183, Ch 247).
+//
+// Refuses any candidate training task whose:
+//   1. Normalized repository slug (`owner/repo`),
+//   2. Normalized Git commit SHA / ancestry prefix (`7..40` lowercase hex chars), or
+//   3. Rolling 64-bit Karp-Rabin hashes of normalized 13-grams
+// overlap any registered evaluation suite:
+//   - Terminal-Bench 2.0
+//   - Terminal-Bench 4.0
+//   - SWE-bench Verified
+//   - oa-shootout-v1
+//   - oa-desktop-bench
+// Distinguishes Clean, RepoOverlap, CommitOverlap, NgramOverlap, and InvalidInput.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/post-train/contaminate.coax
+//   ./coax/bin/coax mutate psionic/lib/post-train/contaminate.coax --changed origin/main
+#authority;
+
+CT_MAX_SLUG         :: 128;
+CT_MIN_SHA_HEX      :: 7;
+CT_MAX_SHA_HEX      :: 40;
+CT_NGRAM_K          :: 13;
+CT_FNV_OFFSET       :: cast(u64) 0xcbf29ce484222325;
+CT_FNV_PRIME        :: cast(u64) 0x100000001b3;
+CT_ROLL_BASE        :: cast(u64) 0x9e3779b97f4a7c15;
+
+// Zero value is InvalidInput so uninitialized results fail closed.
+CtVerdict :: enum u8 {
+    InvalidInput;
+    Clean;
+    RepoOverlap;
+    CommitOverlap;
+    NgramOverlap;
+}
+
+CtRegStatus :: enum u8 {
+    ok;
+    invalid_input;
+    capacity;
+}
+
+CtSuite :: enum u8 {
+    TerminalBench2_0;
+    TerminalBench4_0;
+    SweBenchVerified;
+    OaShootoutV1;
+    OaDesktopBench;
+}
+
+CtRepoEntry :: struct {
+    suite: CtSuite;
+    slug_len: int;
+    slug: [CT_MAX_SLUG] u8;
+}
+
+CtCommitEntry :: struct {
+    suite: CtSuite;
+    sha_len: int;
+    sha: [CT_MAX_SHA_HEX] u8;
+}
+
+CtNgramEntry :: struct {
+    suite: CtSuite;
+    hash64: u64;
+}
+
+ExposureLedger :: struct {
+    repos: [] CtRepoEntry;
+    repo_count: int;
+    commits: [] CtCommitEntry;
+    commit_count: int;
+    ngrams: [] CtNgramEntry;
+    ngram_count: int;
+}
+
+CtRegResult :: struct {
+    status: CtRegStatus;
+    ledger: ExposureLedger;
+    added: int;
+}
+
+CtAuditResult :: struct {
+    verdict: CtVerdict;
+    matched_suite: CtSuite;
+    matched_index: int;
+    checked_ngrams: int;
+}
+
+CtRoller :: struct {
+    ring: [CT_NGRAM_K] u64;
+    roll: u64;
+    seen_words: int;
+    lead_pow: u64;
+}
+
+ct_suite_name :: (suite: CtSuite) -> string #export_c #effects(all) {
+    if suite == CtSuite.TerminalBench2_0 { return "Terminal-Bench 2.0"; }
+    if suite == CtSuite.TerminalBench4_0 { return "Terminal-Bench 4.0"; }
+    if suite == CtSuite.SweBenchVerified { return "SWE-bench Verified"; }
+    if suite == CtSuite.OaShootoutV1 { return "oa-shootout-v1"; }
+    return "oa-desktop-bench";
+}
+
+ct_suite_parse :: (name: string, out_suite: [] CtSuite) -> bool #export_c #effects(all) {
+    if out_suite.count < 1 { return false; }
+    if name == "Terminal-Bench 2.0" { out_suite[0] = CtSuite.TerminalBench2_0; return true; }
+    if name == "Terminal-Bench 4.0" { out_suite[0] = CtSuite.TerminalBench4_0; return true; }
+    if name == "SWE-bench Verified" { out_suite[0] = CtSuite.SweBenchVerified; return true; }
+    if name == "oa-shootout-v1" { out_suite[0] = CtSuite.OaShootoutV1; return true; }
+    if name == "oa-desktop-bench" { out_suite[0] = CtSuite.OaDesktopBench; return true; }
+    return false;
+}
+
+ct_is_ws :: (c: u8) -> bool #effects(all) {
+    return (c >= 9 && c <= 13) || c == ' ';
+}
+
+ct_trim_ws :: (raw: string) -> string #effects(all) {
+    a := 0;
+    b := raw.count;
+    while a < b && ct_is_ws(raw[a]) { a += 1; }
+    while b > a && ct_is_ws(raw[b - 1]) { b -= 1; }
+    return raw[a..<b];
+}
+
+ct_ascii_lower :: (c: u8) -> u8 #effects(all) {
+    return ifx (c >= 'A' && c <= 'Z') then c + 32 else c;
+}
+
+ct_is_slug_char :: (c: u8) -> bool #effects(all) {
+    lo := ct_ascii_lower(c);
+    return (lo >= 'a' && lo <= 'z') || (lo >= '0' && lo <= '9') || lo == '.' || lo == '_' || lo == '-';
+}
+
+ct_is_word_char :: (c: u8) -> bool #effects(all) {
+    lo := ct_ascii_lower(c);
+    return (lo >= 'a' && lo <= 'z') || (lo >= '0' && lo <= '9') || lo == '_';
+}
+
+ct_is_hex_char :: (c: u8) -> bool #effects(all) {
+    lo := ct_ascii_lower(c);
+    return (lo >= '0' && lo <= '9') || (lo >= 'a' && lo <= 'f');
+}
+
+ct_bytes_eq :: (a: [] const u8, b: [] const u8) -> bool #effects(all) {
+    if a.count != b.count { return false; }
+    for i: 0..<a.count {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+ct_find_sub :: (s: string, needle: string) -> int #effects(all) {
+    i := 0;
+    while i + needle.count <= s.count {
+        if s[i..<i + needle.count] == needle { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+ct_has_git_suffix :: (s: string) -> bool #effects(all) {
+    if s.count < 4 { return false; }
+    n := s.count;
+    return s[n - 4] == '.' &&
+           ct_ascii_lower(s[n - 3]) == 'g' &&
+           ct_ascii_lower(s[n - 2]) == 'i' &&
+           ct_ascii_lower(s[n - 1]) == 't';
+}
+
+// Normalize repository URL or slug (`https://github.com/Owner/Repo.git`,
+// `git@github.com:Owner/Repo.git`, `Owner/Repo/`) into canonical lowercase
+// `owner/repo` in `out_slug[0..<len]`. Returns length `>= 3`, or `-1` on invalid input.
+ct_normalize_repo_slug :: (raw: string, out_slug: [] u8) -> int #export_c #effects(all) {
+    if out_slug.count < CT_MAX_SLUG { return -1; }
+    s := ct_trim_ws(raw);
+
+    scheme_at := ct_find_sub(s, "://");
+    if scheme_at != -1 {
+        if scheme_at == 0 { return -1; }
+        after_scheme := scheme_at + 3;
+        rel_slash := ct_find_sub(s[after_scheme..<s.count], "/");
+        if rel_slash <= 0 { return -1; }
+        s = s[after_scheme + rel_slash + 1..<s.count];
+    } else {
+        k := 0;
+        while k < s.count && s[k] != ':' && s[k] != '/' { k += 1; }
+        if k < s.count && s[k] == ':' {
+            if k == 0 { return -1; }
+            s = s[k + 1..<s.count];
+        }
+    }
+
+    end := s.count;
+    while end > 0 && s[end - 1] == '/' { end -= 1; } // mutant: equivalent (at end == 1, s[0] != '/' stops loop and s == "/" fails s.count < 3)
+    s = s[0..<end];
+
+    if ct_has_git_suffix(s) {
+        s = s[0..<s.count - 4];
+    }
+
+    if s.count < 3 || s.count > CT_MAX_SLUG { return -1; }
+
+    sep := -1;
+    for i: 0..<s.count {
+        c := s[i];
+        if c == '/' {
+            if sep != -1 { return -1; }
+            sep = i;
+        } else if !ct_is_slug_char(c) {
+            return -1;
+        }
+    }
+    if sep <= 0 || sep == s.count - 1 { return -1; }
+
+    owner := s[0..<sep];
+    repo := s[sep + 1..<s.count];
+    if owner == "." || owner == ".." || repo == "." || repo == ".." {
+        return -1;
+    }
+
+    for i: 0..<s.count {
+        out_slug[i] = ct_ascii_lower(s[i]);
+    }
+    return s.count;
+}
+
+// Normalize Git commit SHA prefix (`7..40` ASCII hex digits) to lowercase hex.
+// Returns normalized length (`7..40`), or `-1` on invalid input.
+ct_normalize_commit_sha :: (raw: string, out_sha: [] u8) -> int #export_c #effects(all) {
+    if out_sha.count < CT_MAX_SHA_HEX { return -1; }
+    s := ct_trim_ws(raw);
+    if s.count < CT_MIN_SHA_HEX || s.count > CT_MAX_SHA_HEX { return -1; }
+    for i: 0..<s.count {
+        c := s[i];
+        if !ct_is_hex_char(c) { return -1; }
+        out_sha[i] = ct_ascii_lower(c);
+    }
+    return s.count;
+}
+
+ct_sha_prefix_overlap :: (a: [] const u8, a_len: int, b: [] const u8, b_len: int) -> bool #effects(all) {
+    common := ifx a_len < b_len then a_len else b_len; // mutant: equivalent (a_len == b_len yields identical common)
+    if common < CT_MIN_SHA_HEX { return false; }
+    for i: 0..<common {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+ct_roller_init :: () -> CtRoller #effects(all) {
+    p: u64 = 1;
+    for k: 0..<(CT_NGRAM_K - 1) {
+        p = mul_wrap(p, CT_ROLL_BASE);
+    }
+    return CtRoller.{lead_pow = p};
+}
+
+// Feed one normalized word hash into the 13-gram Karp-Rabin roller; returns true
+// once the window holds 13 words (`r[0].roll` is the current 64-bit 13-gram hash).
+ct_roller_push :: (r: [] CtRoller, tok_h: u64) -> bool #effects(all) {
+    slot := r[0].seen_words % CT_NGRAM_K;
+    if r[0].seen_words < CT_NGRAM_K {
+        r[0].ring[slot] = tok_h;
+        r[0].roll = add_wrap(mul_wrap(r[0].roll, CT_ROLL_BASE), tok_h);
+        r[0].seen_words += 1;
+        return r[0].seen_words == CT_NGRAM_K;
+    }
+    oldest := r[0].ring[slot];
+    r[0].ring[slot] = tok_h;
+    without_lead := sub_wrap(r[0].roll, mul_wrap(oldest, r[0].lead_pow));
+    r[0].roll = add_wrap(mul_wrap(without_lead, CT_ROLL_BASE), tok_h);
+    r[0].seen_words += 1;
+    return true;
+}
+
+ct_next_word_hash :: (text: string, cursor: [] int, out_hash: [] u64) -> bool #effects(all) {
+    i := cursor[0];
+    while i < text.count && !ct_is_word_char(text[i]) { i += 1; }
+    if i == text.count {
+        return false;
+    }
+    tok_h := CT_FNV_OFFSET;
+    while i < text.count && ct_is_word_char(text[i]) {
+        lo := ct_ascii_lower(text[i]);
+        tok_h = mul_wrap(tok_h ^ cast(u64) lo, CT_FNV_PRIME);
+        i += 1;
+    }
+    cursor[0] = i;
+    out_hash[0] = tok_h;
+    return true;
+}
+
+// Reject empty or NUL-containing strings so C-string truncation cannot hide suffixes.
+ct_text_valid :: (text: string) -> bool #effects(all) {
+    if text.count < 1 { return false; }
+    for c: text {
+        if c == 0 { return false; }
+    }
+    return true;
+}
+
+// Public 13-gram rolling 64-bit hash extractor (`-1` on invalid input, `-2` on capacity).
+ct_extract_13grams :: (text: string, out_hashes: [] u64) -> int #export_c #effects(all) {
+    if !ct_text_valid(text) { return -1; }
+    r: [1] CtRoller;
+    r[0] = ct_roller_init();
+    cur: [1] int;
+    th: [1] u64;
+    emitted := 0;
+    while ct_next_word_hash(text, cur[..], th[..]) {
+        if ct_roller_push(r[..], th[0]) {
+            if emitted >= out_hashes.count { return -2; }
+            out_hashes[emitted] = r[0].roll;
+            emitted += 1;
+        }
+    }
+    return emitted;
+}
+
+ct_ledger_valid :: (led: ExposureLedger) -> bool #effects(all) {
+    return led.repo_count >= 0 && led.repo_count <= led.repos.count &&
+           led.commit_count >= 0 && led.commit_count <= led.commits.count &&
+           led.ngram_count >= 0 && led.ngram_count <= led.ngrams.count;
+}
+
+ct_open_ledger :: (
+    repos: [] CtRepoEntry,
+    commits: [] CtCommitEntry,
+    ngrams: [] CtNgramEntry
+) -> ExposureLedger #export_c #effects(all) {
+    return ExposureLedger.{repos = repos, commits = commits, ngrams = ngrams};
+}
+
+// Register a protected benchmark repository (`owner/repo`) in Tier 1 of ExposureLedger.
+ct_register_repo :: (led: ExposureLedger, suite: CtSuite, raw_repo: string) -> CtRegResult #export_c #effects(all) {
+    if !ct_ledger_valid(led) {
+        return CtRegResult.{status = CtRegStatus.invalid_input, ledger = led};
+    }
+    norm: [CT_MAX_SLUG] u8;
+    slen := ct_normalize_repo_slug(raw_repo, norm[..]);
+    if slen == -1 {
+        return CtRegResult.{status = CtRegStatus.invalid_input, ledger = led};
+    }
+    for i: 0..<led.repo_count {
+        e := led.repos[i];
+        if ct_bytes_eq(e.slug[0..<e.slug_len], norm[0..<slen]) {
+            return CtRegResult.{status = CtRegStatus.ok, ledger = led, added = 0};
+        }
+    }
+    if led.repo_count == led.repos.count {
+        return CtRegResult.{status = CtRegStatus.capacity, ledger = led};
+    }
+    next := led;
+    next.repos[led.repo_count] = CtRepoEntry.{suite = suite, slug_len = slen, slug = norm};
+    next.repo_count += 1;
+    return CtRegResult.{status = CtRegStatus.ok, ledger = next, added = 1};
+}
+
+// Register a protected benchmark commit SHA (`7..40` hex chars) in Tier 2 of ExposureLedger.
+ct_register_commit :: (led: ExposureLedger, suite: CtSuite, raw_sha: string) -> CtRegResult #export_c #effects(all) {
+    if !ct_ledger_valid(led) {
+        return CtRegResult.{status = CtRegStatus.invalid_input, ledger = led};
+    }
+    norm: [CT_MAX_SHA_HEX] u8;
+    hlen := ct_normalize_commit_sha(raw_sha, norm[..]);
+    if hlen == -1 {
+        return CtRegResult.{status = CtRegStatus.invalid_input, ledger = led};
+    }
+    for i: 0..<led.commit_count {
+        e := led.commits[i];
+        if ct_bytes_eq(e.sha[0..<e.sha_len], norm[0..<hlen]) {
+            return CtRegResult.{status = CtRegStatus.ok, ledger = led, added = 0};
+        }
+    }
+    if led.commit_count == led.commits.count {
+        return CtRegResult.{status = CtRegStatus.capacity, ledger = led};
+    }
+    next := led;
+    next.commits[led.commit_count] = CtCommitEntry.{suite = suite, sha_len = hlen, sha = norm};
+    next.commit_count += 1;
+    return CtRegResult.{status = CtRegStatus.ok, ledger = next, added = 1};
+}
+
+// Register rolling 64-bit hashes of all normalized 13-grams from `benchmark_text`
+// into Tier 3 of ExposureLedger (atomic: preserves `ngram_count` on capacity overflow).
+ct_register_ngrams :: (
+    led: ExposureLedger,
+    suite: CtSuite,
+    benchmark_text: string,
+    scratch_hashes: [] u64
+) -> CtRegResult #export_c #effects(all) {
+    if !ct_ledger_valid(led) {
+        return CtRegResult.{status = CtRegStatus.invalid_input, ledger = led};
+    }
+    n_hashes := ct_extract_13grams(benchmark_text, scratch_hashes);
+    if n_hashes == -1 {
+        return CtRegResult.{status = CtRegStatus.invalid_input, ledger = led};
+    }
+    if n_hashes == -2 {
+        return CtRegResult.{status = CtRegStatus.capacity, ledger = led};
+    }
+
+    cur_count := led.ngram_count;
+    added := 0;
+    for k: 0..<n_hashes {
+        h := scratch_hashes[k];
+        dup := false;
+        for existing: 0..<cur_count {
+            if led.ngrams[existing].hash64 == h {
+                dup = true;
+                break;
+            }
+        }
+        if !dup {
+            if cur_count == led.ngrams.count {
+                return CtRegResult.{status = CtRegStatus.capacity, ledger = led};
+            }
+            led.ngrams[cur_count] = CtNgramEntry.{suite = suite, hash64 = h};
+            cur_count += 1;
+            added += 1;
+        }
+    }
+    next := led;
+    next.ngram_count = cur_count;
+    return CtRegResult.{status = CtRegStatus.ok, ledger = next, added = added};
+}
+
+// 3-Tier ExposureLedger Candidate Task Decontamination Gate:
+// Validates candidate inputs first, then checks:
+//   Tier 1 -> RepoOverlap   (normalized `owner/repo` slug)
+//   Tier 2 -> CommitOverlap (candidate commit SHA + optional ancestry SHAs)
+//   Tier 3 -> NgramOverlap  (rolling 64-bit hashes of normalized 13-grams)
+//   Pass   -> Clean
+ct_check_candidate :: (
+    led: ExposureLedger,
+    candidate_repo: string,
+    candidate_commit: string,
+    ancestry_commits: [] const string,
+    candidate_text: string
+) -> CtAuditResult #export_c #effects(all) {
+    if !ct_ledger_valid(led) || !ct_text_valid(candidate_text) {
+        return CtAuditResult.{verdict = CtVerdict.InvalidInput, matched_index = -1};
+    }
+
+    cand_slug: [CT_MAX_SLUG] u8;
+    slen := ct_normalize_repo_slug(candidate_repo, cand_slug[..]);
+    if slen == -1 {
+        return CtAuditResult.{verdict = CtVerdict.InvalidInput, matched_index = -1};
+    }
+
+    cand_sha: [CT_MAX_SHA_HEX] u8;
+    hlen := ct_normalize_commit_sha(candidate_commit, cand_sha[..]);
+    if hlen == -1 {
+        return CtAuditResult.{verdict = CtVerdict.InvalidInput, matched_index = -1};
+    }
+
+    for a: 0..<ancestry_commits.count {
+        anc_tmp: [CT_MAX_SHA_HEX] u8;
+        if ct_normalize_commit_sha(ancestry_commits[a], anc_tmp[..]) == -1 {
+            return CtAuditResult.{verdict = CtVerdict.InvalidInput, matched_index = -1};
+        }
+    }
+
+    // Tier 1: Repository slug check (`owner/repo`).
+    for r: 0..<led.repo_count {
+        re := led.repos[r];
+        if ct_bytes_eq(re.slug[0..<re.slug_len], cand_slug[0..<slen]) {
+            return CtAuditResult.{
+                verdict = CtVerdict.RepoOverlap,
+                matched_suite = re.suite,
+                matched_index = r
+            };
+        }
+    }
+
+    // Tier 2: Commit SHA prefix & commit ancestry check.
+    for c: 0..<led.commit_count {
+        ce := led.commits[c];
+        if ct_sha_prefix_overlap(cand_sha[..], hlen, ce.sha[..], ce.sha_len) {
+            return CtAuditResult.{
+                verdict = CtVerdict.CommitOverlap,
+                matched_suite = ce.suite,
+                matched_index = c
+            };
+        }
+    }
+    for a: 0..<ancestry_commits.count {
+        anc_sha: [CT_MAX_SHA_HEX] u8;
+        alen := ct_normalize_commit_sha(ancestry_commits[a], anc_sha[..]);
+        for c: 0..<led.commit_count {
+            ce := led.commits[c];
+            if ct_sha_prefix_overlap(anc_sha[..], alen, ce.sha[..], ce.sha_len) {
+                return CtAuditResult.{
+                    verdict = CtVerdict.CommitOverlap,
+                    matched_suite = ce.suite,
+                    matched_index = c
+                };
+            }
+        }
+    }
+
+    // Tier 3: Streaming rolling 64-bit normalized 13-gram overlap check.
+    roller: [1] CtRoller;
+    roller[0] = ct_roller_init();
+    cur: [1] int;
+    th: [1] u64;
+    checked := 0;
+    while ct_next_word_hash(candidate_text, cur[..], th[..]) {
+        if ct_roller_push(roller[..], th[0]) {
+            checked += 1;
+            for m: 0..<led.ngram_count {
+                if led.ngrams[m].hash64 == roller[0].roll {
+                    return CtAuditResult.{
+                        verdict = CtVerdict.NgramOverlap,
+                        matched_suite = led.ngrams[m].suite,
+                        matched_index = m,
+                        checked_ngrams = checked
+                    };
+                }
+            }
+        }
+    }
+
+    return CtAuditResult.{
+        verdict = CtVerdict.Clean,
+        matched_index = -1,
+        checked_ngrams = checked
+    };
+}
+
+// ---------------------------------------------------------------------------
+// #test and #forall authority checks
+// ---------------------------------------------------------------------------
+
+ct_fnv1a_oracle :: (bytes: [] const u8) -> u64 #effects(all) {
+    h := CT_FNV_OFFSET;
+    for b: bytes {
+        h = mul_wrap(h ^ cast(u64) b, CT_FNV_PRIME);
+    }
+    return h;
+}
+
+ct_direct_13gram_hash :: (words: [] const u64, start: int) -> u64 #effects(all) {
+    acc: u64 = 0;
+    for j: 0..<CT_NGRAM_K {
+        acc = add_wrap(mul_wrap(acc, CT_ROLL_BASE), words[start + j]);
+    }
+    return acc;
+}
+
+#test "all 5 canonical benchmark suite names round-trip and reject unknown suites" {
+    names := [5] string.[
+        "Terminal-Bench 2.0",
+        "Terminal-Bench 4.0",
+        "SWE-bench Verified",
+        "oa-shootout-v1",
+        "oa-desktop-bench"
+    ];
+    parsed: [1] CtSuite;
+    for idx: 0..<5 {
+        parsed[0] = ifx idx == 0 then CtSuite.OaDesktopBench else CtSuite.TerminalBench2_0;
+        #assert ct_suite_parse(names[idx], parsed[..]);
+        #assert cast(int) (cast(u8) parsed[0]) == idx;
+        #assert ct_suite_name(parsed[0]) == names[idx];
+    }
+    #assert !ct_suite_parse("unknown-bench", parsed[..]);
+    #assert !ct_suite_parse("Terminal-Bench 2.0", parsed[0..<0]);
+}
+
+#test "repository URL and git commit SHA normalization enforce canonical lowercase forms and strict bounds" {
+    #assert ct_find_sub("://", "://") == 0 && ct_find_sub("a://", "://") == 1 && ct_find_sub("ab", "://") == -1;
+    #assert ct_has_git_suffix(".git") && ct_has_git_suffix(".GIT") && !ct_has_git_suffix("git");
+    #assert !ct_has_git_suffix("xgIt") && !ct_has_git_suffix(".xit") && !ct_has_git_suffix(".gxt") && !ct_has_git_suffix(".gix");
+
+    slug: [CT_MAX_SLUG] u8;
+    variants := [7] string.[
+        " https://github.com/Django/Django.git ",
+        "http://x/django/django/",
+        "ssh://git@github.com/DJANGO/DJANGO.GIT///",
+        "git@github.com:Django/Django.git",
+        "g:django/django",
+        "Django/Django",
+        "\t\ndjango/django\r"
+    ];
+    for v: variants {
+        n := ct_normalize_repo_slug(v, slug[..]);
+        #assert n == 13 && cast(string) slug[0..<n] == "django/django";
+    }
+    n_punc := ct_normalize_repo_slug("Open_Agents-1.0/Psionic_Repo-2.0.git", slug[..]);
+    #assert n_punc == 32 && cast(string) slug[0..<n_punc] == "open_agents-1.0/psionic_repo-2.0";
+
+    #assert ct_normalize_repo_slug("A/Z", slug[..]) == 3 && cast(string) slug[0..<3] == "a/z";
+    #assert ct_normalize_repo_slug("0/9", slug[..]) == 3 && cast(string) slug[0..<3] == "0/9";
+    long_buf: [130] u8;
+    for i: 0..<130 { long_buf[i] = 'a'; }
+    long_buf[60] = '/';
+    #assert ct_normalize_repo_slug(cast(string) long_buf[0..<128], slug[..]) == 128;
+    #assert ct_normalize_repo_slug(cast(string) long_buf[0..<129], slug[..]) == -1;
+
+    #assert ct_normalize_repo_slug("a/b", slug[0..<127]) == -1;
+    bad_repos := [23] string.[
+        "", "   ", "///", "x", "://github.com/a/b", "https:///a/b", "https://github.com",
+        ":a/b", "/x:a/b", "a/b:c", "a/b:c/d", "noslash", "/repo", "owner/", "owner/.git", "a/.git", "a/b/c",
+        "./repo", "../repo", "owner/.", "owner/..", "$bad/repo", "owner/re po"
+    ];
+    for br: bad_repos {
+        #assert ct_normalize_repo_slug(br, slug[..]) == -1;
+    }
+
+    #assert !ct_is_ws(8) && ct_is_ws(9) && ct_is_ws(13) && !ct_is_ws(14) && !ct_is_ws(31) && ct_is_ws(32) && !ct_is_ws(33);
+    #assert ct_ascii_lower('@') == '@' && ct_ascii_lower('A') == 'a' && ct_ascii_lower('Z') == 'z' && ct_ascii_lower('[') == '[';
+    #assert !ct_is_slug_char('/') && !ct_is_slug_char(':') && !ct_is_slug_char('`') && !ct_is_slug_char('{');
+    #assert !ct_is_word_char('-') && !ct_is_word_char('.') && !ct_is_word_char(':') && !ct_is_word_char('`') && !ct_is_word_char('{');
+    #assert ct_is_word_char('_') && ct_is_word_char('0') && ct_is_word_char('9') && ct_is_word_char('a') && ct_is_word_char('z');
+    #assert !ct_is_hex_char('/') && !ct_is_hex_char(':') && !ct_is_hex_char('`') && !ct_is_hex_char('g') && ct_is_hex_char('f') && ct_is_hex_char('F');
+
+    sha: [CT_MAX_SHA_HEX] u8;
+    #assert ct_normalize_commit_sha(" A1B2C3F ", sha[..]) == 7 && cast(string) sha[0..<7] == "a1b2c3f";
+    full40 := "0123456789ABCDEFabcdef0123456789abcdef00";
+    #assert ct_normalize_commit_sha(full40, sha[..]) == 40 && sha[10] == 'a' && sha[39] == '0';
+    #assert ct_normalize_commit_sha("a1b2c3", sha[..]) == -1;
+    #assert ct_normalize_commit_sha("0123456789abcdef0123456789abcdef012345678", sha[..]) == -1;
+    #assert ct_normalize_commit_sha("a1b2c3g", sha[..]) == -1;
+    #assert ct_normalize_commit_sha("a1b2c3f", sha[0..<39]) == -1;
+    sha_a := [7] u8.['0', '1', '2', '3', '4', '5', '6'];
+    sha_b := [7] u8.['9', '1', '2', '3', '4', '5', '6'];
+    #assert !ct_sha_prefix_overlap(sha_a[..], 7, sha_b[..], 7);
+    #assert !ct_sha_prefix_overlap(sha_a[..], 6, sha_a[..], 7);
+}
+
+#forall "rolling 64-bit Karp-Rabin 13-gram hashes match direct from-scratch polynomial oracle across multiple wraparound turns" extra_words: 0..<20 {
+    n_words := CT_NGRAM_K + extra_words;
+    buf: [512] u8;
+    word_hashes: [36] u64;
+    pos := 0;
+    for w: 0..<n_words {
+        c0 := cast(u8) ('A' + (w % 26));
+        c1 := cast(u8) ('0' + (w / 10));
+        c2 := cast(u8) ('0' + (w % 10));
+        buf[pos] = c0; buf[pos + 1] = '_'; buf[pos + 2] = c1; buf[pos + 3] = c2;
+        buf[pos + 4] = ifx w % 2 == 0 then cast(u8) ' ' else cast(u8) ',';
+        pos += 5;
+
+        wbytes := [4] u8.[ct_ascii_lower(c0), '_', c1, c2];
+        word_hashes[w] = ct_fnv1a_oracle(wbytes[..]);
+    }
+
+    rolling_out: [24] u64;
+    n_emitted := ct_extract_13grams(cast(string) buf[0..<pos], rolling_out[..]);
+    #assert n_emitted == extra_words + 1;
+    for k: 0..<n_emitted {
+        want_h := ct_direct_13gram_hash(word_hashes[..], k);
+        #assert rolling_out[k] == want_h;
+    }
+}
+
+#test "ExposureLedger 3-tier gate distinguishes Clean, RepoOverlap, CommitOverlap, NgramOverlap, and InvalidInput across all 5 suites" {
+    repo_store: [4] CtRepoEntry;
+    commit_store: [4] CtCommitEntry;
+    ngram_store: [4] CtNgramEntry;
+    scratch: [16] u64;
+
+    led := ct_open_ledger(repo_store[..], commit_store[..], ngram_store[..]);
+
+    r1 := ct_register_repo(led, CtSuite.TerminalBench2_0, "https://github.com/Laude-Institute/Terminal-Bench.git");
+    #assert r1.status == CtRegStatus.ok && r1.added == 1 && r1.ledger.repo_count == 1;
+    r1_dup := ct_register_repo(r1.ledger, CtSuite.TerminalBench4_0, "git@github.com:laude-institute/terminal-bench.git");
+    #assert r1_dup.status == CtRegStatus.ok && r1_dup.added == 0 && r1_dup.ledger.repo_count == 1;
+
+    r2 := ct_register_repo(r1.ledger, CtSuite.SweBenchVerified, "psf/requests");
+    #assert r2.status == CtRegStatus.ok && r2.added == 1 && r2.ledger.repo_count == 2;
+
+    c1 := ct_register_commit(r2.ledger, CtSuite.TerminalBench4_0, "deadbeef1234567890abcdef1234567890abcdef");
+    #assert c1.status == CtRegStatus.ok && c1.added == 1 && c1.ledger.commit_count == 1;
+    c1_dup := ct_register_commit(c1.ledger, CtSuite.TerminalBench4_0, "DEADBEEF1234567890ABCDEF1234567890ABCDEF");
+    #assert c1_dup.status == CtRegStatus.ok && c1_dup.added == 0 && c1_dup.ledger.commit_count == 1;
+    c2 := ct_register_commit(c1.ledger, CtSuite.OaShootoutV1, "cafebabe998877");
+    #assert c2.status == CtRegStatus.ok && c2.added == 1 && c2.ledger.commit_count == 2;
+
+    // Register 4 unique 13-grams filling ngram_store[0..<4] completely (tests ngram_count == ngrams.count boundary!)
+    bench_prompt := "Implement atomic four slot LRU prefix cache in qwen4 metal runtime without thrashing OpenCode background";
+    ng1 := ct_register_ngrams(c2.ledger, CtSuite.OaDesktopBench, bench_prompt, scratch[..]);
+    #assert ng1.status == CtRegStatus.ok && ng1.added == 3 && ng1.ledger.ngram_count == 3;
+    ng2 := ct_register_ngrams(ng1.ledger, CtSuite.OaDesktopBench,
+        "Implement atomic four slot LRU prefix cache in qwen4 metal runtime without thrashing OpenCode background sessions",
+        scratch[..]);
+    #assert ng2.status == CtRegStatus.ok && ng2.added == 1 && ng2.ledger.ngram_count == 4;
+    active := ng2.ledger;
+
+    no_anc: [1] string;
+    empty_anc := no_anc[0..<0];
+
+    // 1. Clean candidate (including 1-char text "x", short prompt, punctuation-only text, and same-length diff-first-byte repo "xsf/requests")
+    anc_ok := [1] string.["1122334455667788"];
+    clean_res := ct_check_candidate(
+        active,
+        "xsf/requests",
+        "abcdef1234567",
+        anc_ok[..],
+        "Add vectorized RMSNorm backward pass and verify central finite differences across sixteen random seeds cleanly"
+    );
+    #assert clean_res.verdict == CtVerdict.Clean && clean_res.matched_index == -1 && clean_res.checked_ngrams == 3;
+
+    one_char_res := ct_check_candidate(active, "OpenAgentsInc/coax", "7654321fedcba", empty_anc, "x");
+    #assert one_char_res.verdict == CtVerdict.Clean && one_char_res.checked_ngrams == 0;
+    punc_res := ct_check_candidate(active, "OpenAgentsInc/coax", "7654321fedcba", empty_anc, "   --- !!!   ");
+    #assert punc_res.verdict == CtVerdict.Clean && punc_res.checked_ngrams == 0;
+
+    // 2. RepoOverlap
+    ro0 := ct_check_candidate(active, "git@github.com:LAUDE-INSTITUTE/TERMINAL-BENCH.git", "1111111", empty_anc, "x");
+    #assert ro0.verdict == CtVerdict.RepoOverlap && ro0.matched_suite == CtSuite.TerminalBench2_0 && ro0.matched_index == 0;
+    ro1 := ct_check_candidate(active, "https://github.com/PSF/Requests/", "1111111", empty_anc, "x");
+    #assert ro1.verdict == CtVerdict.RepoOverlap && ro1.matched_suite == CtSuite.SweBenchVerified && ro1.matched_index == 1;
+
+    // 3. CommitOverlap (direct c=0 & c=1, plus ancestry at a=0->c=0 AND a=1->c=1!)
+    co0 := ct_check_candidate(active, "forked-user/renamed-bench", "DEADBEE", empty_anc, "x");
+    #assert co0.verdict == CtVerdict.CommitOverlap && co0.matched_suite == CtSuite.TerminalBench4_0 && co0.matched_index == 0;
+    co1 := ct_check_candidate(active, "forked-user/renamed-shootout", "cafebabe99887700112233445566778899aabbcc", empty_anc, "x");
+    #assert co1.verdict == CtVerdict.CommitOverlap && co1.matched_suite == CtSuite.OaShootoutV1 && co1.matched_index == 1;
+    anc_hit0 := [1] string.["deadbeef12"];
+    co_anc0 := ct_check_candidate(active, "forked-user/clean-fork", "9999999", anc_hit0[..], "x");
+    #assert co_anc0.verdict == CtVerdict.CommitOverlap && co_anc0.matched_suite == CtSuite.TerminalBench4_0 && co_anc0.matched_index == 0;
+    anc_hit1 := [2] string.["1122334455667788", "cafebabe99"];
+    co_anc1 := ct_check_candidate(active, "forked-user/clean-fork", "9999999", anc_hit1[..], "x");
+    #assert co_anc1.verdict == CtVerdict.CommitOverlap && co_anc1.matched_suite == CtSuite.OaShootoutV1 && co_anc1.matched_index == 1;
+
+    // 4. NgramOverlap (matching index 3 and index 0)
+    leaked_text := "Taskwrapper:\n  /* LETS_SEE */  lru_prefix? no: SLOT, lru prefix cache in QWEN4 METAL runtime!! without thrashing opencode background sessions now.";
+    ngo := ct_check_candidate(active, "other-org/other-repo", "1234567", empty_anc, leaked_text);
+    #assert ngo.verdict == CtVerdict.NgramOverlap && ngo.matched_suite == CtSuite.OaDesktopBench && ngo.matched_index == 3;
+    ngo0 := ct_check_candidate(active, "other-org/other-repo", "1234567", empty_anc, bench_prompt);
+    #assert ngo0.verdict == CtVerdict.NgramOverlap && ngo0.matched_suite == CtSuite.OaDesktopBench && ngo0.matched_index == 0 && ngo0.checked_ngrams == 1;
+
+    // 5. InvalidInput (verifying matched_index == -1 on every error path!)
+    inv_repo := ct_check_candidate(active, "bad repo", "1234567", empty_anc, "x");
+    #assert inv_repo.verdict == CtVerdict.InvalidInput && inv_repo.matched_index == -1;
+    inv_sha := ct_check_candidate(active, "psf/requests", "short", empty_anc, "x");
+    #assert inv_sha.verdict == CtVerdict.InvalidInput && inv_sha.matched_index == -1;
+    bad_anc := [1] string.["bad_hex"];
+    inv_anc := ct_check_candidate(active, "psf/requests", "1234567", bad_anc[..], "x");
+    #assert inv_anc.verdict == CtVerdict.InvalidInput && inv_anc.matched_index == -1;
+    inv_empty := ct_check_candidate(active, "psf/requests", "1234567", empty_anc, "");
+    #assert inv_empty.verdict == CtVerdict.InvalidInput && inv_empty.matched_index == -1;
+    nul_bytes := [3] u8.['a', 0, 'b'];
+    #assert ct_check_candidate(active, "psf/requests", "1234567", empty_anc, cast(string) nul_bytes[..]).verdict == CtVerdict.InvalidInput;
+
+    bad_led := active; bad_led.repo_count = -1;
+    #assert ct_check_candidate(bad_led, "a/b", "1234567", empty_anc, "x").verdict == CtVerdict.InvalidInput;
+    bad_led = active; bad_led.repo_count = 5;
+    #assert ct_check_candidate(bad_led, "a/b", "1234567", empty_anc, "x").verdict == CtVerdict.InvalidInput;
+    bad_led = active; bad_led.commit_count = -1;
+    #assert ct_check_candidate(bad_led, "a/b", "1234567", empty_anc, "x").verdict == CtVerdict.InvalidInput;
+    bad_led = active; bad_led.commit_count = 5;
+    #assert ct_check_candidate(bad_led, "a/b", "1234567", empty_anc, "x").verdict == CtVerdict.InvalidInput;
+    bad_led = active; bad_led.ngram_count = -1;
+    #assert ct_check_candidate(bad_led, "a/b", "1234567", empty_anc, "x").verdict == CtVerdict.InvalidInput;
+    bad_led = active; bad_led.ngram_count = 5;
+    #assert ct_check_candidate(bad_led, "a/b", "1234567", empty_anc, "x").verdict == CtVerdict.InvalidInput;
+
+    // Registration capacity & invalid-input refusals preserve ledger counts atomically
+    tiny_r: [1] CtRepoEntry; tiny_c: [1] CtCommitEntry; tiny_n: [2] CtNgramEntry;
+    tled := ct_open_ledger(tiny_r[..], tiny_c[..], tiny_n[..]);
+    tled = ct_register_repo(tled, CtSuite.TerminalBench2_0, "a/b").ledger;
+    #assert ct_register_repo(tled, CtSuite.TerminalBench2_0, "c/d").status == CtRegStatus.capacity;
+    #assert ct_register_repo(tled, CtSuite.TerminalBench2_0, "bad").status == CtRegStatus.invalid_input;
+    #assert ct_register_repo(bad_led, CtSuite.TerminalBench2_0, "c/d").status == CtRegStatus.invalid_input;
+
+    tled = ct_register_commit(tled, CtSuite.TerminalBench2_0, "1234567").ledger;
+    #assert ct_register_commit(tled, CtSuite.TerminalBench2_0, "7654321").status == CtRegStatus.capacity;
+    #assert ct_register_commit(tled, CtSuite.TerminalBench2_0, "bad").status == CtRegStatus.invalid_input;
+    #assert ct_register_commit(bad_led, CtSuite.TerminalBench2_0, "7654321").status == CtRegStatus.invalid_input;
+
+    ng_ov := ct_register_ngrams(tled, CtSuite.OaDesktopBench, bench_prompt, scratch[..]);
+    #assert ng_ov.status == CtRegStatus.capacity && ng_ov.ledger.ngram_count == 0;
+    #assert ct_register_ngrams(tled, CtSuite.OaDesktopBench, bench_prompt, scratch[0..<2]).status == CtRegStatus.capacity;
+    #assert ct_register_ngrams(tled, CtSuite.OaDesktopBench, "", scratch[..]).status == CtRegStatus.invalid_input;
+    #assert ct_register_ngrams(bad_led, CtSuite.OaDesktopBench, bench_prompt, scratch[..]).status == CtRegStatus.invalid_input;
+}

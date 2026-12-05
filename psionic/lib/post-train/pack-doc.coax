@@ -1,0 +1,813 @@
+// Document-isolated sequence packer for hybrid recurrent + sparse-attention +
+// N-gram architectures (Qwen4-35B-A3B & DeepSeek-V4.1-Flash-1017, Issue #1183).
+//
+// Packs variable-length trajectories into fixed-length TPU compile bins
+// (e.g. 32768 or 65536) via best-fit or first-fit bounded bin packing without
+// splitting trajectories unless explicitly configured, and emits:
+//   - segment_id   (0 for padding, 1..K for packed documents in the bin)
+//   - pos_in_doc   (0..len-1 resetting 1D RoPE/YaRN & 3D M-RoPE per document)
+//   - state_reset  (true at token 0 of every packed document)
+// proving zero cross-document bleed across QSA/MLA causal attention, Qwen4
+// 30-layer Gated DeltaNet [128,128,32] recurrent + conv1d states, Qwen4 blk.1
+// Layer-2 PLE (3-gram + 9-tap dilated conv1d), and DeepSeek-V4.1 Engram [1, 14]
+// 4-gram lookback tables.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/post-train/pack-doc.coax
+//   ./coax/bin/coax mutate psionic/lib/post-train/pack-doc.coax --changed origin/main
+#authority;
+
+PD_SEQ_32K              :: 32768;
+PD_SEQ_64K              :: 65536;
+PD_MAX_SEQ_CAP          :: 131072;
+PD_MAX_PIECES           :: 512;
+PD_MAX_BINS             :: 256;
+PD_MAX_NGRAM            :: 8;
+
+// Canonical hybrid architecture constants (Qwen4-35B-A3B & DeepSeek-V4.1-Flash).
+PD_QWEN4_LAYERS         :: 40;
+PD_QWEN4_ATTN_INTERVAL  :: 4;
+PD_QWEN4_GDN_LAYERS     :: 30;
+PD_QWEN4_GDN_HEAD_DIM   :: 128;
+PD_QWEN4_GDN_V_HEADS    :: 32;
+PD_QWEN4_GDN_CONV_TAPS  :: 3;
+PD_QWEN4_PLE_LAYER      :: 1;      // blk.1 (Layer-2 1-indexed)
+PD_QWEN4_PLE_NGRAM      :: 3;
+PD_QWEN4_PLE_CONV_HIST  :: 9;      // (conv_kernel=4 - 1) * ngram_size=3
+PD_QWEN4_PLE_PAD        :: 248044; // Qwen4 EOS/PAD boundary token
+PD_DSV41_ENGRAM_L0      :: 1;
+PD_DSV41_ENGRAM_L1      :: 14;
+PD_DSV41_ENGRAM_NGRAM   :: 4;
+PD_DSV41_ENGRAM_PAD     :: 2;      // DeepSeek-V4.1 compressed Engram PAD ID
+
+PdStatus :: enum u8 {
+    ok;
+    shape;
+    capacity;
+    alias;
+    oversize_doc;
+}
+
+PdPolicy :: enum u8 {
+    best_fit;
+    first_fit;
+}
+
+PdDocSpan :: struct {
+    token_off: int;
+    token_len: int;
+}
+
+PdPackResult :: struct {
+    status: PdStatus;
+    bins_used: int;
+    pieces_packed: int;
+    total_doc_tokens: int;
+    supervised_tokens: int;
+    padding_tokens: int;
+    efficiency: f64;
+}
+
+// Qwen4-35B-A3B layer predicates: 30 Gated DeltaNet layers (all except every 4th
+// full QSA layer 3, 7, ..., 39) and Layer-2 (blk.1, 0-indexed 1) PLE.
+pd_qwen4_is_gdn_layer :: (layer_idx: int) -> bool #export_c #effects(all) {
+    if layer_idx < 0 || layer_idx >= PD_QWEN4_LAYERS { return false; }
+    return (layer_idx + 1) % PD_QWEN4_ATTN_INTERVAL != 0;
+}
+
+pd_qwen4_is_ple_layer :: (layer_idx: int) -> bool #export_c #effects(all) {
+    return layer_idx == PD_QWEN4_PLE_LAYER;
+}
+
+// DeepSeek-V4.1-Flash Engram lookup layers [1, 14].
+pd_dsv41_is_engram_layer :: (layer_idx: int) -> bool #export_c #effects(all) {
+    return layer_idx == PD_DSV41_ENGRAM_L0 || layer_idx == PD_DSV41_ENGRAM_L1;
+}
+
+// Exact per-layer Qwen4 Gated DeltaNet recurrent element count (128 * 128 * 32 = 524,288).
+pd_qwen4_gdn_state_elems :: () -> int #export_c #effects(all) {
+    return PD_QWEN4_GDN_HEAD_DIM * PD_QWEN4_GDN_HEAD_DIM * PD_QWEN4_GDN_V_HEADS;
+}
+
+// Pack admitted variable-length documents into fixed-length `seq_cap` bins and
+// materialize isolated tokens, intra-document next-token targets, segment_id
+// (1..K for docs, 0 for padding), pos_in_doc (0..len-1), and state_reset.
+pd_pack_sequences :: (
+    docs: [] const PdDocSpan,
+    token_pool: [] const s32,
+    mask_pool: [] const u8,
+    seq_cap: int,
+    max_bins: int,
+    pad_token_id: s32,
+    policy: PdPolicy,
+    allow_split: bool,
+    out_tokens: [] s32,
+    out_targets: [] s32,
+    out_segment_id: [] int,
+    out_pos_in_doc: [] int,
+    out_state_reset: [] bool,
+    overlap: bool
+) -> PdPackResult #export_c #effects(all) {
+    if overlap { return PdPackResult.{status = PdStatus.alias}; }
+    if docs.count < 1 || seq_cap < 1 || seq_cap > PD_MAX_SEQ_CAP ||
+       max_bins < 1 || max_bins > PD_MAX_BINS {
+        return PdPackResult.{status = PdStatus.shape};
+    }
+    pool_n := token_pool.count;
+    if mask_pool.count < pool_n {
+        return PdPackResult.{status = PdStatus.capacity};
+    }
+
+    // Pass 1: validate every document span & mask bit, expanding into bounded pieces.
+    piece_off: [PD_MAX_PIECES] int;
+    piece_len: [PD_MAX_PIECES] int;
+    n_pieces := 0;
+    total_toks := 0;
+
+    for d: 0..<docs.count {
+        sp := docs[d];
+        if sp.token_off < 0 || sp.token_len < 1 || sp.token_off > pool_n - sp.token_len {
+            return PdPackResult.{status = PdStatus.shape};
+        }
+        for k: 0..<sp.token_len {
+            if mask_pool[sp.token_off + k] > 1 {
+                return PdPackResult.{status = PdStatus.shape};
+            }
+        }
+        if sp.token_len > seq_cap && !allow_split {
+            return PdPackResult.{status = PdStatus.oversize_doc};
+        }
+        rem := sp.token_len;
+        cur := sp.token_off;
+        while rem > 0 {
+            take := ifx rem > seq_cap then seq_cap else rem; // mutant: equivalent (rem == seq_cap yields seq_cap on both branches)
+            if n_pieces >= PD_MAX_PIECES {
+                return PdPackResult.{status = PdStatus.capacity};
+            }
+            piece_off[n_pieces] = cur;
+            piece_len[n_pieces] = take;
+            n_pieces += 1;
+            cur += take;
+            rem -= take;
+        }
+        total_toks += sp.token_len;
+    }
+
+    // Pass 2: assign pieces to bins using best-fit or first-fit bounded bin packing.
+    bin_used: [PD_MAX_BINS] int;
+    bin_docs: [PD_MAX_BINS] int;
+    piece_bin: [PD_MAX_PIECES] int;
+    piece_seg: [PD_MAX_PIECES] int;
+    piece_bin_off: [PD_MAX_PIECES] int;
+    bins := 1;
+
+    for p: 0..<n_pieces {
+        plen := piece_len[p];
+        chosen := -1;
+        if policy == PdPolicy.best_fit {
+            best_rem := seq_cap + 1; // mutant: equivalent (every rem = seq_cap - bin_used[b] <= seq_cap < seq_cap + 1)
+            for b: 0..<bins {
+                rem_b := seq_cap - bin_used[b];
+                if rem_b >= plen && rem_b < best_rem {
+                    best_rem = rem_b;
+                    chosen = b;
+                }
+            }
+        } else {
+            for b: 0..<bins {
+                if seq_cap - bin_used[b] >= plen {
+                    chosen = b;
+                    break;
+                }
+            }
+        }
+
+        if chosen == -1 {
+            if bins == max_bins {
+                return PdPackResult.{status = PdStatus.capacity};
+            }
+            chosen = bins;
+            bins += 1;
+        }
+
+        seg := bin_docs[chosen] + 1;
+        piece_bin[p] = chosen;
+        piece_seg[p] = seg;
+        piece_bin_off[p] = bin_used[chosen];
+        bin_docs[chosen] = seg;
+        bin_used[chosen] += plen;
+    }
+
+    out_need := bins * seq_cap;
+    if out_tokens.count < out_need || out_targets.count < out_need ||
+       out_segment_id.count < out_need || out_pos_in_doc.count < out_need ||
+       out_state_reset.count < out_need {
+        return PdPackResult.{status = PdStatus.capacity};
+    }
+
+    // Pass 3: write packed document pieces and zero-initialize trailing padding per bin.
+    sup_count := 0;
+    for p: 0..<n_pieces {
+        b := piece_bin[p];
+        seg := piece_seg[p];
+        base := b * seq_cap + piece_bin_off[p];
+        poff := piece_off[p];
+        plen := piece_len[p];
+
+        for k: 0..<plen {
+            dst := base + k;
+            out_tokens[dst] = token_pool[poff + k];
+            out_segment_id[dst] = seg;
+            out_pos_in_doc[dst] = k;
+            out_state_reset[dst] = k == 0;
+            if k + 1 < plen && mask_pool[poff + k + 1] == 1 {
+                out_targets[dst] = token_pool[poff + k + 1];
+                sup_count += 1;
+            } else {
+                out_targets[dst] = -1;
+            }
+        }
+    }
+
+    for b: 0..<bins {
+        bin_base := b * seq_cap;
+        for k: bin_used[b]..<seq_cap {
+            idx := bin_base + k;
+            out_tokens[idx] = pad_token_id;
+            out_targets[idx] = -1;
+            out_segment_id[idx] = 0;
+            out_pos_in_doc[idx] = 0;
+            out_state_reset[idx] = false;
+        }
+    }
+
+    pad_toks := out_need - total_toks;
+    eff := f64(total_toks) / f64(out_need);
+    return PdPackResult.{
+        status = PdStatus.ok,
+        bins_used = bins,
+        pieces_packed = n_pieces,
+        total_doc_tokens = total_toks,
+        supervised_tokens = sup_count,
+        padding_tokens = pad_toks,
+        efficiency = eff
+    };
+}
+
+// Emit 3D M-RoPE [temporal, height, width] coordinates per token, resetting to
+// (0, 0, 0) at every document start (state_reset[t] == true) and on padding.
+pd_emit_mrope_3d :: (
+    segment_id: [] const int,
+    pos_in_doc: [] const int,
+    state_reset: [] const bool,
+    out_mrope_3d: [] int
+) -> PdStatus #export_c #effects(all) {
+    n := segment_id.count;
+    if n < 1 || pos_in_doc.count != n || state_reset.count != n {
+        return PdStatus.shape;
+    }
+    if out_mrope_3d.count < 3 * n {
+        return PdStatus.capacity;
+    }
+    cur_pos: int;
+    in_doc := false;
+    for t: 0..<n {
+        if segment_id[t] <= 0 {
+            cur_pos = 0;
+            in_doc = false;
+        } else if state_reset[t] {
+            cur_pos = 0;
+            in_doc = true;
+            if pos_in_doc[t] != 0 { return PdStatus.shape; }
+        } else {
+            if !in_doc { return PdStatus.shape; }
+            cur_pos += 1;
+            if pos_in_doc[t] != cur_pos { return PdStatus.shape; }
+        }
+        base := 3 * t;
+        out_mrope_3d[base] = cur_pos;
+        out_mrope_3d[base + 1] = cur_pos;
+        out_mrope_3d[base + 2] = cur_pos;
+    }
+    return PdStatus.ok;
+}
+
+// 1. QSA / MLA block-diagonal causal attention predicate:
+// Enforces segment_id[q] > 0 && segment_id[q] == segment_id[k] && pos[k] <= pos[q]
+// (and k <= q), proving zero cross-document attention bleed and zero padding attention.
+pd_qsa_mla_allowed :: (
+    q: int,
+    k: int,
+    segment_id: [] const int,
+    pos_in_doc: [] const int
+) -> bool #export_c #effects(all) {
+    n := segment_id.count;
+    if pos_in_doc.count != n || q < 0 || k < 0 || q >= n || k > q {
+        return false;
+    }
+    seg_q := segment_id[q];
+    if seg_q <= 0 || seg_q != segment_id[k] {
+        return false;
+    }
+    return pos_in_doc[k] <= pos_in_doc[q];
+}
+
+// 2. Causal / dilated conv1d tap validity (Qwen4 GDN 3-tap conv1d & blk.1 PLE 9-tap dilated conv1d):
+// Returns true iff `t - tap_lag` belongs to the exact same packed document with
+// no intervening state_reset[u] across (t - tap_lag + 1)..=t.
+pd_conv_tap_allowed :: (
+    t: int,
+    tap_lag: int,
+    segment_id: [] const int,
+    state_reset: [] const bool
+) -> bool #export_c #effects(all) {
+    n := segment_id.count;
+    if state_reset.count != n || t < 0 || t >= n || tap_lag < 0 || t < tap_lag {
+        return false;
+    }
+    seg := segment_id[t];
+    if seg <= 0 || segment_id[t - tap_lag] != seg {
+        return false;
+    }
+    for u: (t - tap_lag + 1)..<(t + 1) {
+        if state_reset[u] { return false; }
+    }
+    return true;
+}
+
+// Reference document-isolated Gated DeltaNet + causal conv1d recurrence scan:
+// Zeros both recurrent state S [state_len] and conv1d history whenever state_reset[t]
+// is true (or segment_id[t] == 0), proving packed execution equals standalone execution.
+pd_gdn_isolated_scan :: (
+    x: [] const f64,
+    decay: [] const f64,
+    conv_w: [] const f64,
+    segment_id: [] const int,
+    state_reset: [] const bool,
+    out_y: [] f64,
+    out_final_state: [] f64
+) -> PdStatus #export_c #effects(all) {
+    n := x.count;
+    k_conv := conv_w.count;
+    if n < 1 || k_conv < 1 || decay.count != n || segment_id.count != n || state_reset.count != n {
+        return PdStatus.shape;
+    }
+    if out_y.count < n || out_final_state.count < 1 {
+        return PdStatus.capacity;
+    }
+    s: f64 = 0.0;
+    for t: 0..<n {
+        if segment_id[t] <= 0 {
+            s = 0.0;
+            out_y[t] = 0.0;
+        } else {
+            if state_reset[t] { s = 0.0; }
+            conv_sum: f64 = 0.0;
+            for tap: 0..<k_conv {
+                if pd_conv_tap_allowed(t, tap, segment_id, state_reset) {
+                    conv_sum += conv_w[tap] * x[t - tap];
+                }
+            }
+            s = decay[t] * s + conv_sum;
+            out_y[t] = s;
+        }
+    }
+    out_final_state[0] = s;
+    return PdStatus.ok;
+}
+
+// 3. Qwen4 Layer-2 (blk.1) PLE & DeepSeek-V4.1 Engram [1, 14] N-gram lookback:
+// Treats any lookback slot crossing `state_reset[u] == true` (and all older slots)
+// as `pad_token_id`, guaranteeing zero cross-document bigram/trigram/4-gram bleed.
+pd_ngram_lookback :: (
+    tokens: [] const s32,
+    segment_id: [] const int,
+    state_reset: [] const bool,
+    t: int,
+    ngram_size: int,
+    pad_token_id: s32,
+    out_ngram: [] s32
+) -> PdStatus #export_c #effects(all) {
+    n := tokens.count;
+    if n < 1 || segment_id.count != n || state_reset.count != n ||
+       t < 0 || t >= n || ngram_size < 2 || ngram_size > PD_MAX_NGRAM {
+        return PdStatus.shape;
+    }
+    if out_ngram.count < ngram_size {
+        return PdStatus.capacity;
+    }
+
+    seg := segment_id[t];
+    if seg <= 0 {
+        for j: 0..<ngram_size { out_ngram[j] = pad_token_id; }
+        return PdStatus.ok;
+    }
+
+    out_ngram[0] = tokens[t];
+    blocked := state_reset[t];
+    for lag: 1..<ngram_size {
+        if !blocked {
+            prev_idx := t - lag;
+            if prev_idx < 0 || segment_id[prev_idx] != seg {
+                blocked = true;
+            } else {
+                out_ngram[lag] = tokens[prev_idx];
+                if state_reset[prev_idx] { blocked = true; }
+                continue;
+            }
+        }
+        out_ngram[lag] = pad_token_id;
+    }
+    return PdStatus.ok;
+}
+
+// 4. NextN Multi-Token Prediction (blk.40 MTP) target boundary mask:
+// Position `t` may supervise `t + ahead` iff both belong to the same non-padding document.
+pd_mtp_target_allowed :: (
+    t: int,
+    ahead: int,
+    segment_id: [] const int,
+    state_reset: [] const bool
+) -> bool #export_c #effects(all) {
+    n := segment_id.count;
+    if state_reset.count != n || ahead < 1 || t < 0 || t >= n - ahead {
+        return false;
+    }
+    seg := segment_id[t];
+    if seg <= 0 || segment_id[t + ahead] != seg {
+        return false;
+    }
+    for u: (t + 1)..<(t + ahead + 1) {
+        if state_reset[u] { return false; }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// #test and #forall authority checks
+// ---------------------------------------------------------------------------
+
+#test "Qwen4 30-layer GDN / blk.1 PLE and DeepSeek-V4.1 Engram [1, 14] architecture predicates match canonical layouts" {
+    gdn_count := 0;
+    ple_count := 0;
+    for l: 0..<PD_QWEN4_LAYERS {
+        if pd_qwen4_is_gdn_layer(l) { gdn_count += 1; }
+        if pd_qwen4_is_ple_layer(l) { ple_count += 1; }
+    }
+    #assert gdn_count == PD_QWEN4_GDN_LAYERS && ple_count == 1;
+    #assert pd_qwen4_is_gdn_layer(0) && pd_qwen4_is_gdn_layer(1) && pd_qwen4_is_gdn_layer(2) && !pd_qwen4_is_gdn_layer(3);
+    #assert pd_qwen4_is_gdn_layer(38) && !pd_qwen4_is_gdn_layer(39);
+    #assert !pd_qwen4_is_gdn_layer(-1) && !pd_qwen4_is_gdn_layer(40);
+    #assert pd_qwen4_is_ple_layer(1) && !pd_qwen4_is_ple_layer(0) && !pd_qwen4_is_ple_layer(2);
+    #assert pd_qwen4_gdn_state_elems() == 524288;
+
+    #assert pd_dsv41_is_engram_layer(1) && pd_dsv41_is_engram_layer(14);
+    #assert !pd_dsv41_is_engram_layer(0) && !pd_dsv41_is_engram_layer(2) && !pd_dsv41_is_engram_layer(13) && !pd_dsv41_is_engram_layer(15);
+}
+
+#test "best-fit vs first-fit packing, intra-doc target isolation, 3D M-RoPE reset, and optional splitting" {
+    // Pool of 4 trajectories of lengths [4, 7, 3, 5] into seq_cap = 10:
+    // - Best-fit:
+    //   doc0(4)->bin0(used=4, rem=6, seg=1), doc1(7)->bin1(used=7, rem=3, seg=1),
+    //   doc2(3)->bin1(tighter rem 3 < 6! used=10, seg=2), doc3(5)->bin0(used=9, rem=1, seg=2)
+    //   -> 2 bins, 19 doc tokens, 1 padding token in bin0[9]!
+    // - First-fit on same [4, 7, 3, 5]:
+    //   doc0(4)->bin0(used=4), doc1(7)->bin1(used=7),
+    //   doc2(3)->bin0(first fit! used=7, rem=3), doc3(5)->bin2(neither rem 3 fits 5!)
+    //   -> 3 bins!
+    pool := [19] s32.[
+        11, 12, 13, 14,                 // doc0 (len 4): mask [0, 1, 0, 1] -> targets [12, -1, 14, -1]
+        21, 22, 23, 24, 25, 26, 27,     // doc1 (len 7): mask [1, 1, 0, 0, 1, 0, 1] (note mask[0]=1 on doc start!)
+        31, 32, 33,                     // doc2 (len 3): mask [1, 1, 1] (mask[0]=1 MUST NOT bleed into doc1's last target!)
+        41, 42, 43, 44, 45              // doc3 (len 5): mask [0, 0, 1, 1, 0]
+    ];
+    mask := [19] u8.[
+        0, 1, 0, 1,
+        1, 1, 0, 0, 1, 0, 1,
+        1, 1, 1,
+        0, 0, 1, 1, 0
+    ];
+    docs := [4] PdDocSpan.[
+        PdDocSpan.{token_off = 0, token_len = 4},
+        PdDocSpan.{token_off = 4, token_len = 7},
+        PdDocSpan.{token_off = 11, token_len = 3},
+        PdDocSpan.{token_off = 14, token_len = 5}
+    ];
+
+    toks: [30] s32;
+    tgts: [30] s32;
+    segs: [30] int;
+    pos: [30] int;
+    rst: [30] bool;
+    // Pre-dirty all output buffers so both active and padding writes are verified!
+    for i: 0..<30 {
+        toks[i] = -99; tgts[i] = 99; segs[i] = 99; pos[i] = 99; rst[i] = true;
+    }
+
+    rb := pd_pack_sequences(docs[..], pool[..], mask[..], 10, 4, 999, PdPolicy.best_fit, false,
+        toks[..], tgts[..], segs[..], pos[..], rst[..], false);
+    #assert rb.status == PdStatus.ok && rb.bins_used == 2 && rb.pieces_packed == 4;
+    #assert rb.total_doc_tokens == 19 && rb.padding_tokens == 1 && rb.supervised_tokens == 9;
+    #assert abs(rb.efficiency - 0.95) < 0.000001;
+
+    // Bin 0: doc0 [0..4] (seg 1, pos 0..3, rst [T,F,F,F]), doc3 [4..9] (seg 2, pos 0..4, rst [T,F,F,F,F]), pad [9] (seg 0, pos 0, rst F)!
+    want_b0_tok := [10] s32.[11, 12, 13, 14, 41, 42, 43, 44, 45, 999];
+    want_b0_tgt := [10] s32.[12, -1, 14, -1, -1, 43, 44, -1, -1, -1];
+    want_b0_seg := [10] int.[1, 1, 1, 1, 2, 2, 2, 2, 2, 0];
+    want_b0_pos := [10] int.[0, 1, 2, 3, 0, 1, 2, 3, 4, 0];
+    want_b0_rst := [10] bool.[true, false, false, false, true, false, false, false, false, false];
+    for t: 0..<10 {
+        #assert toks[t] == want_b0_tok[t] && tgts[t] == want_b0_tgt[t];
+        #assert segs[t] == want_b0_seg[t] && pos[t] == want_b0_pos[t] && rst[t] == want_b0_rst[t];
+    }
+
+    // Bin 1: doc1 [10..17] (seg 1, pos 0..6) followed by doc2 [17..20] (seg 2, pos 0..2).
+    // Crucially, doc2 starts with mask=1 (token 31), yet bin1[16] (last token of doc1) has target == -1!
+    #assert tgts[16] == -1 && rst[17] && segs[17] == 2 && pos[17] == 0 && tgts[17] == 32 && tgts[18] == 33 && tgts[19] == -1;
+
+    // 3D M-RoPE emission resets (t, h, w) to (0, 0, 0) at every state_reset and on padding!
+    mrope: [30] int;
+    #assert pd_emit_mrope_3d(segs[0..<10], pos[0..<10], rst[0..<10], mrope[..]) == PdStatus.ok;
+    for t: 0..<10 {
+        #assert mrope[3 * t] == want_b0_pos[t] && mrope[3 * t + 1] == want_b0_pos[t] && mrope[3 * t + 2] == want_b0_pos[t];
+    }
+
+    // First-fit policy uses 3 bins on [4, 7, 3, 5], and exact-fits [4, 6] into 1 bin!
+    rf := pd_pack_sequences(docs[..], pool[..], mask[..], 10, 4, 999, PdPolicy.first_fit, false,
+        toks[..], tgts[..], segs[..], pos[..], rst[..], false);
+    #assert rf.status == PdStatus.ok && rf.bins_used == 3 && segs[4] == 2 && toks[4] == 31 && toks[20] == 41;
+    docs_ff_exact := [2] PdDocSpan.[PdDocSpan.{token_off = 0, token_len = 4}, PdDocSpan.{token_off = 4, token_len = 6}];
+    rfe := pd_pack_sequences(docs_ff_exact[..], pool[..], mask[..], 10, 2, 999, PdPolicy.first_fit, false,
+        toks[..], tgts[..], segs[..], pos[..], rst[..], false);
+    #assert rfe.status == PdStatus.ok && rfe.bins_used == 1 && segs[9] == 2;
+
+    // Tie-breaking on best-fit when two bins have equal remaining capacity (rem 4 == 4 -> picks earlier bin 0)
+    docs_tie := [3] PdDocSpan.[
+        PdDocSpan.{token_off = 0, token_len = 6},
+        PdDocSpan.{token_off = 4, token_len = 6},
+        PdDocSpan.{token_off = 11, token_len = 3}
+    ];
+    rt := pd_pack_sequences(docs_tie[..], pool[..], mask[..], 10, 2, 999, PdPolicy.best_fit, false,
+        toks[..], tgts[..], segs[..], pos[..], rst[..], false);
+    #assert rt.status == PdStatus.ok && rt.bins_used == 2 && segs[6] == 2 && segs[16] == 0;
+
+    // Oversize trajectory refused when allow_split == false, and split cleanly when allow_split == true!
+    oversize := [1] PdDocSpan.[PdDocSpan.{token_off = 0, token_len = 12}];
+    toks[0] = -55;
+    #assert pd_pack_sequences(oversize[..], pool[..], mask[..], 5, 4, 999, PdPolicy.best_fit, false,
+        toks[..], tgts[..], segs[..], pos[..], rst[..], false).status == PdStatus.oversize_doc;
+    #assert toks[0] == -55;
+    rsplit := pd_pack_sequences(oversize[..], pool[..], mask[..], 5, 4, 999, PdPolicy.best_fit, true,
+        toks[..], tgts[..], segs[..], pos[..], rst[..], false);
+    #assert rsplit.status == PdStatus.ok && rsplit.bins_used == 3 && rsplit.pieces_packed == 3 && rsplit.total_doc_tokens == 12 && rsplit.padding_tokens == 3;
+    #assert toks[0] == 11 && toks[5] == 22 && toks[10] == 27 && toks[11] == 31 && toks[12] == 999;
+    #assert rst[0] && rst[5] && rst[10] && pos[4] == 4 && pos[5] == 0 && pos[10] == 0 && pos[11] == 1 && segs[12] == 0;
+}
+
+#forall "packed hybrid execution (QSA/MLA, GDN+conv1d, Qwen4 PLE 3-gram/9-tap, DeepSeek Engram 4-gram, MTP) is invariant to preceding document tokens" seed_a: 0..<16 {
+    // Pack [doc_A (len 5, varying wildly with seed_a), doc_B (len 6, fixed), PAD (len 5)] into seq_cap = 16,
+    // and compare every output / mask / N-gram / GDN state on doc_B against standalone [doc_B, PAD]!
+    pool_packed: [11] s32;
+    mask_packed: [11] u8;
+    for i: 0..<5 {
+        pool_packed[i] = s32(100 + seed_a * 37 + i * 13);
+        mask_packed[i] = cast(u8) ((seed_a + i) % 2);
+    }
+    doc_b := [6] s32.[501, 502, 503, 504, 505, 506];
+    mask_b := [6] u8.[0, 1, 1, 0, 1, 1];
+    for i: 0..<6 {
+        pool_packed[5 + i] = doc_b[i];
+        mask_packed[5 + i] = mask_b[i];
+    }
+
+    docs_ab := [2] PdDocSpan.[PdDocSpan.{token_off = 0, token_len = 5}, PdDocSpan.{token_off = 5, token_len = 6}];
+    docs_b_only := [1] PdDocSpan.[PdDocSpan.{token_off = 5, token_len = 6}];
+
+    p_tok: [16] s32; p_tgt: [16] s32; p_seg: [16] int; p_pos: [16] int; p_rst: [16] bool;
+    s_tok: [16] s32; s_tgt: [16] s32; s_seg: [16] int; s_pos: [16] int; s_rst: [16] bool;
+
+    #assert pd_pack_sequences(docs_ab[..], pool_packed[..], mask_packed[..], 16, 1, 0, PdPolicy.best_fit, false,
+        p_tok[..], p_tgt[..], p_seg[..], p_pos[..], p_rst[..], false).status == PdStatus.ok;
+    #assert pd_pack_sequences(docs_b_only[..], pool_packed[..], mask_packed[..], 16, 1, 0, PdPolicy.best_fit, false,
+        s_tok[..], s_tgt[..], s_seg[..], s_pos[..], s_rst[..], false).status == PdStatus.ok;
+
+    // 1. QSA / MLA causal attention: doc_B [5..11] never attends to doc_A [0..5] or PAD [11..16],
+    //    and intra-doc_B causal mask matches standalone [0..6] identically!
+    for q_b: 0..<6 {
+        for k_a: 0..<5 {
+            #assert !pd_qsa_mla_allowed(5 + q_b, k_a, p_seg[..], p_pos[..]);
+        }
+        for k_b: 0..<6 {
+            #assert pd_qsa_mla_allowed(5 + q_b, 5 + k_b, p_seg[..], p_pos[..]) ==
+                    pd_qsa_mla_allowed(q_b, k_b, s_seg[..], s_pos[..]);
+        }
+    }
+    // Diagonal self-attention (k == q, pos[k] == pos[q]) is allowed; future k > q is forbidden; padding never attends!
+    #assert pd_qsa_mla_allowed(5, 5, p_seg[..], p_pos[..]) && pd_qsa_mla_allowed(6, 5, p_seg[..], p_pos[..]) && !pd_qsa_mla_allowed(5, 6, p_seg[..], p_pos[..]);
+    #assert !pd_qsa_mla_allowed(11, 11, p_seg[..], p_pos[..]);
+    #assert !pd_qsa_mla_allowed(11, 5, p_seg[..], p_pos[..]);
+
+    // 2. Gated DeltaNet recurrent + 4-tap conv1d scan AND blk.1 PLE 9-tap dilated conv1d taps:
+    x_pack: [16] f64; d_pack: [16] f64;
+    x_solo: [16] f64; d_solo: [16] f64;
+    for i: 0..<5 {
+        x_pack[i] = f64(seed_a * 11 + i + 1) * 1.75;
+        d_pack[i] = 0.9;
+    }
+    for i: 0..<6 {
+        v := f64(i + 2) * 0.5;
+        x_pack[5 + i] = v; d_pack[5 + i] = 0.85;
+        x_solo[i] = v;     d_solo[i] = 0.85;
+    }
+    for i: 11..<16 {
+        x_pack[i] = 7.5; d_pack[i] = 0.9;
+    }
+    cw := [4] f64.[1.0, 0.5, -0.25, 0.125];
+    y_pack: [16] f64; st_pack: [1] f64;
+    y_solo: [16] f64; st_solo: [1] f64;
+    #assert pd_gdn_isolated_scan(x_pack[..], d_pack[..], cw[..], p_seg[..], p_rst[..], y_pack[..], st_pack[..]) == PdStatus.ok;
+    #assert pd_gdn_isolated_scan(x_solo[..], d_solo[..], cw[..], s_seg[..], s_rst[..], y_solo[..], st_solo[..]) == PdStatus.ok;
+    for i: 0..<6 {
+        #assert y_pack[5 + i] == y_solo[i];
+        // Also check 9-tap dilated PLE conv lags (0, 3, 6, 9) match standalone!
+        for k_ple: 0..<4 {
+            lag := k_ple * PD_QWEN4_PLE_NGRAM;
+            #assert pd_conv_tap_allowed(5 + i, lag, p_seg[..], p_rst[..]) ==
+                    pd_conv_tap_allowed(i, lag, s_seg[..], s_rst[..]);
+        }
+    }
+    #assert y_pack[11] == 0.0 && st_pack[0] == 0.0;
+
+    // 3. Qwen4 PLE 3-gram (PAD=248044) & DeepSeek-V4.1 Engram 4-gram (PAD=2) match standalone bit-for-bit!
+    ng_p3: [3] s32; ng_s3: [3] s32;
+    ng_p4: [4] s32; ng_s4: [4] s32;
+    for i: 0..<6 {
+        #assert pd_ngram_lookback(p_tok[..], p_seg[..], p_rst[..], 5 + i, PD_QWEN4_PLE_NGRAM, PD_QWEN4_PLE_PAD, ng_p3[..]) == PdStatus.ok;
+        #assert pd_ngram_lookback(s_tok[..], s_seg[..], s_rst[..], i, PD_QWEN4_PLE_NGRAM, PD_QWEN4_PLE_PAD, ng_s3[..]) == PdStatus.ok;
+        for j: 0..<3 { #assert ng_p3[j] == ng_s3[j]; }
+
+        #assert pd_ngram_lookback(p_tok[..], p_seg[..], p_rst[..], 5 + i, PD_DSV41_ENGRAM_NGRAM, PD_DSV41_ENGRAM_PAD, ng_p4[..]) == PdStatus.ok;
+        #assert pd_ngram_lookback(s_tok[..], s_seg[..], s_rst[..], i, PD_DSV41_ENGRAM_NGRAM, PD_DSV41_ENGRAM_PAD, ng_s4[..]) == PdStatus.ok;
+        for j: 0..<4 { #assert ng_p4[j] == ng_s4[j]; }
+    }
+    // Verify exact boundary PAD values at doc_B[0..3] for 4-gram Engram:
+    #assert pd_ngram_lookback(p_tok[..], p_seg[..], p_rst[..], 5, 4, PD_DSV41_ENGRAM_PAD, ng_p4[..]) == PdStatus.ok;
+    #assert ng_p4[0] == 501 && ng_p4[1] == 2 && ng_p4[2] == 2 && ng_p4[3] == 2;
+    #assert pd_ngram_lookback(p_tok[..], p_seg[..], p_rst[..], 6, 4, PD_DSV41_ENGRAM_PAD, ng_p4[..]) == PdStatus.ok;
+    #assert ng_p4[0] == 502 && ng_p4[1] == 501 && ng_p4[2] == 2 && ng_p4[3] == 2;
+    #assert pd_ngram_lookback(p_tok[..], p_seg[..], p_rst[..], 7, 4, PD_DSV41_ENGRAM_PAD, ng_p4[..]) == PdStatus.ok;
+    #assert ng_p4[0] == 503 && ng_p4[1] == 502 && ng_p4[2] == 501 && ng_p4[3] == 2;
+    // Padding slot returns all PADs:
+    #assert pd_ngram_lookback(p_tok[..], p_seg[..], p_rst[..], 11, 4, PD_DSV41_ENGRAM_PAD, ng_p4[..]) == PdStatus.ok;
+    for j: 0..<4 { #assert ng_p4[j] == 2; }
+
+    // 4. NextN MTP boundary masking (ahead = 1 and ahead = 2):
+    #assert pd_mtp_target_allowed(3, 1, p_seg[..], p_rst[..]);
+    #assert !pd_mtp_target_allowed(3, 2, p_seg[..], p_rst[..]); // crosses doc_A -> doc_B!
+    #assert !pd_mtp_target_allowed(4, 1, p_seg[..], p_rst[..]); // last token of doc_A!
+    #assert pd_mtp_target_allowed(9, 1, p_seg[..], p_rst[..]);  // doc_B[4] -> doc_B[5] ok
+    #assert !pd_mtp_target_allowed(9, 2, p_seg[..], p_rst[..]); // doc_B[4] -> PAD[11] blocked!
+    #assert !pd_mtp_target_allowed(11, 1, p_seg[..], p_rst[..]); // PAD -> PAD blocked!
+}
+
+#test "pack-doc boundary endpoints, corrupted state_reset / segment_id defense-in-depth, and atomic refusals" {
+    pool := [4] s32.[10, 20, 30, 40];
+    mask := [4] u8.[0, 1, 1, 0];
+    d1 := [1] PdDocSpan.[PdDocSpan.{token_off = 0, token_len = 1}];
+    ot := [4] s32.[-7, -7, -7, -7];
+    tg := [4] s32.[-7, -7, -7, -7];
+    sg := [4] int.[-7, -7, -7, -7];
+    ps := [4] int.[-7, -7, -7, -7];
+    rs := [4] bool.[true, true, true, true];
+
+    // Minimal 1-doc, seq_cap=1, max_bins=1 exact endpoint
+    r1 := pd_pack_sequences(d1[..], pool[..], mask[..], 1, 1, 0, PdPolicy.best_fit, false,
+        ot[0..<1], tg[0..<1], sg[0..<1], ps[0..<1], rs[0..<1], false);
+    #assert r1.status == PdStatus.ok && r1.bins_used == 1 && ot[0] == 10 && tg[0] == -1 && sg[0] == 1 && ps[0] == 0 && rs[0];
+
+    // Exact PD_MAX_SEQ_CAP and PD_MAX_BINS shape bounds + refusal checks
+    ot[0] = -7;
+    #assert pd_pack_sequences(d1[..], pool[..], mask[..], 1, 1, 0, PdPolicy.best_fit, false, ot[..], tg[..], sg[..], ps[..], rs[..], true).status == PdStatus.alias;
+    #assert pd_pack_sequences(d1[0..<0], pool[..], mask[..], 4, 1, 0, PdPolicy.best_fit, false, ot[..], tg[..], sg[..], ps[..], rs[..], false).status == PdStatus.shape;
+    #assert pd_pack_sequences(d1[..], pool[..], mask[..], 0, 1, 0, PdPolicy.best_fit, false, ot[..], tg[..], sg[..], ps[..], rs[..], false).status == PdStatus.shape;
+    #assert pd_pack_sequences(d1[..], pool[..], mask[..], PD_MAX_SEQ_CAP + 1, 1, 0, PdPolicy.best_fit, false, ot[..], tg[..], sg[..], ps[..], rs[..], false).status == PdStatus.shape;
+    #assert pd_pack_sequences(d1[..], pool[..], mask[..], PD_MAX_SEQ_CAP, 1, 0, PdPolicy.best_fit, false, ot[..], tg[..], sg[..], ps[..], rs[..], false).status == PdStatus.capacity;
+    #assert pd_pack_sequences(d1[..], pool[..], mask[..], 4, 0, 0, PdPolicy.best_fit, false, ot[..], tg[..], sg[..], ps[..], rs[..], false).status == PdStatus.shape;
+    #assert pd_pack_sequences(d1[..], pool[..], mask[..], 4, PD_MAX_BINS + 1, 0, PdPolicy.best_fit, false, ot[..], tg[..], sg[..], ps[..], rs[..], false).status == PdStatus.shape;
+    #assert pd_pack_sequences(d1[..], pool[..], mask[..], 1, PD_MAX_BINS, 0, PdPolicy.best_fit, false, ot[..], tg[..], sg[..], ps[..], rs[..], false).status == PdStatus.ok;
+    ot[0] = -7;
+    #assert pd_pack_sequences(d1[..], pool[..], mask[0..<3], 4, 1, 0, PdPolicy.best_fit, false, ot[..], tg[..], sg[..], ps[..], rs[..], false).status == PdStatus.capacity;
+
+    bad_sp := [1] PdDocSpan.[PdDocSpan.{token_off = -1, token_len = 1}];
+    #assert pd_pack_sequences(bad_sp[..], pool[..], mask[..], 4, 1, 0, PdPolicy.best_fit, false, ot[..], tg[..], sg[..], ps[..], rs[..], false).status == PdStatus.shape;
+    bad_sp[0] = PdDocSpan.{token_off = 0, token_len = 0};
+    #assert pd_pack_sequences(bad_sp[..], pool[..], mask[..], 4, 1, 0, PdPolicy.best_fit, false, ot[..], tg[..], sg[..], ps[..], rs[..], false).status == PdStatus.shape;
+    bad_sp[0] = PdDocSpan.{token_off = 3, token_len = 2};
+    #assert pd_pack_sequences(bad_sp[..], pool[..], mask[..], 4, 1, 0, PdPolicy.best_fit, false, ot[..], tg[..], sg[..], ps[..], rs[..], false).status == PdStatus.shape;
+    bad_mask := [4] u8.[2, 0, 0, 0];
+    #assert pd_pack_sequences(d1[..], pool[..], bad_mask[..], 4, 1, 0, PdPolicy.best_fit, false, ot[..], tg[..], sg[..], ps[..], rs[..], false).status == PdStatus.shape;
+
+    // Overflowing PD_MAX_PIECES and max_bins, plus each of the 5 output slice capacity guards
+    many_docs: [PD_MAX_PIECES + 1] PdDocSpan;
+    for i: 0..<many_docs.count { many_docs[i] = PdDocSpan.{token_off = 0, token_len = 1}; }
+    #assert pd_pack_sequences(many_docs[..], pool[..], mask[..], 4, PD_MAX_BINS, 0, PdPolicy.best_fit, false, ot[..], tg[..], sg[..], ps[..], rs[..], false).status == PdStatus.capacity;
+    two_bins := [2] PdDocSpan.[PdDocSpan.{token_off = 0, token_len = 3}, PdDocSpan.{token_off = 0, token_len = 3}];
+    #assert pd_pack_sequences(two_bins[..], pool[..], mask[..], 4, 1, 0, PdPolicy.best_fit, false, ot[..], tg[..], sg[..], ps[..], rs[..], false).status == PdStatus.capacity;
+    #assert pd_pack_sequences(d1[..], pool[..], mask[..], 4, 1, 0, PdPolicy.best_fit, false, ot[0..<3], tg[..], sg[..], ps[..], rs[..], false).status == PdStatus.capacity;
+    #assert pd_pack_sequences(d1[..], pool[..], mask[..], 4, 1, 0, PdPolicy.best_fit, false, ot[..], tg[0..<3], sg[..], ps[..], rs[..], false).status == PdStatus.capacity;
+    #assert pd_pack_sequences(d1[..], pool[..], mask[..], 4, 1, 0, PdPolicy.best_fit, false, ot[..], tg[..], sg[0..<3], ps[..], rs[..], false).status == PdStatus.capacity;
+    #assert pd_pack_sequences(d1[..], pool[..], mask[..], 4, 1, 0, PdPolicy.best_fit, false, ot[..], tg[..], sg[..], ps[0..<3], rs[..], false).status == PdStatus.capacity;
+    #assert pd_pack_sequences(d1[..], pool[..], mask[..], 4, 1, 0, PdPolicy.best_fit, false, ot[..], tg[..], sg[..], ps[..], rs[0..<3], false).status == PdStatus.capacity;
+    #assert ot[0] == -7;
+
+    // Defense-in-depth checks: what if caller passes equal segment_id across a state_reset == true boundary
+    // (e.g. split chunks sharing segment_id == 1 with state_reset[2] == true), or non-monotonic pos_in_doc?
+    seg_same := [4] int.[1, 1, 1, 1];
+    pos_reset := [4] int.[0, 1, 0, 1];
+    rst_mid := [4] bool.[true, false, true, false];
+    // QSA/MLA: q=2 (pos 0) cannot attend to k=1 (pos 1 > 0)!
+    #assert !pd_qsa_mla_allowed(2, 1, seg_same[..], pos_reset[..]);
+    #assert !pd_qsa_mla_allowed(-1, 0, seg_same[..], pos_reset[..]);
+    #assert !pd_qsa_mla_allowed(0, -1, seg_same[..], pos_reset[..]);
+    #assert !pd_qsa_mla_allowed(4, 0, seg_same[..], pos_reset[..]);
+    #assert !pd_qsa_mla_allowed(0, 0, seg_same[..], pos_reset[0..<3]);
+    seg_neg := [1] int.[-1]; pos_z := [1] int.[0];
+    #assert !pd_qsa_mla_allowed(0, 0, seg_neg[..], pos_z[..]);
+
+    // Conv tap & MTP & N-gram across mid-segment state_reset[2] == true and zero/negative segment_id!
+    seg_zero := [1] int.[0];
+    #assert !pd_conv_tap_allowed(0, 0, seg_zero[..], rst_mid[0..<1]);
+    #assert !pd_conv_tap_allowed(2, 1, seg_same[..], rst_mid[..]);
+    #assert !pd_conv_tap_allowed(3, 2, seg_same[..], rst_mid[..]);
+    #assert pd_conv_tap_allowed(3, 1, seg_same[..], rst_mid[..]);
+    #assert !pd_conv_tap_allowed(-1, 0, seg_same[..], rst_mid[..]);
+    #assert !pd_conv_tap_allowed(4, 0, seg_same[..], rst_mid[..]);
+    #assert !pd_conv_tap_allowed(0, -1, seg_same[..], rst_mid[..]);
+    #assert !pd_conv_tap_allowed(0, 1, seg_same[..], rst_mid[..]);
+    #assert !pd_conv_tap_allowed(0, 0, seg_same[..], rst_mid[0..<3]);
+    #assert !pd_conv_tap_allowed(0, 0, seg_neg[..], rst_mid[0..<1]);
+
+    #assert !pd_mtp_target_allowed(1, 1, seg_same[..], rst_mid[..]);
+    #assert !pd_mtp_target_allowed(0, 2, seg_same[..], rst_mid[..]);
+    #assert pd_mtp_target_allowed(0, 1, seg_same[..], rst_mid[..]);
+    #assert !pd_mtp_target_allowed(0, 0, seg_same[..], rst_mid[..]);
+    #assert !pd_mtp_target_allowed(-1, 1, seg_same[..], rst_mid[..]);
+    #assert !pd_mtp_target_allowed(3, 1, seg_same[..], rst_mid[..]);
+    #assert !pd_mtp_target_allowed(0, 1, seg_same[..], rst_mid[0..<3]);
+    #assert !pd_mtp_target_allowed(0, 1, seg_neg[..], rst_mid[0..<1]);
+
+    ng4: [8] s32;
+    #assert pd_ngram_lookback(pool[..], seg_same[..], rst_mid[..], 2, 3, 99, ng4[..]) == PdStatus.ok;
+    #assert ng4[0] == 30 && ng4[1] == 99 && ng4[2] == 99;
+    #assert pd_ngram_lookback(pool[..], seg_same[..], rst_mid[..], 3, 3, 99, ng4[..]) == PdStatus.ok;
+    #assert ng4[0] == 40 && ng4[1] == 30 && ng4[2] == 99;
+    // Non-contiguous segment_id [1, 2, 1] without state_reset: lag=1 blocks so lag=2 MUST NOT leak token[0]!
+    rst_false := [4] bool.[false, false, false, false];
+    seg_gap := [4] int.[1, 2, 1, 1];
+    #assert pd_ngram_lookback(pool[..], seg_gap[..], rst_false[..], 2, 3, 99, ng4[..]) == PdStatus.ok;
+    #assert ng4[0] == 30 && ng4[1] == 99 && ng4[2] == 99;
+    #assert pd_ngram_lookback(pool[..], seg_same[..], rst_false[..], 0, 2, 99, ng4[..]) == PdStatus.ok && ng4[0] == 10 && ng4[1] == 99;
+    #assert pd_ngram_lookback(pool[..], seg_same[..], rst_false[..], 3, PD_MAX_NGRAM, 99, ng4[..]) == PdStatus.ok && ng4[3] == 10 && ng4[4] == 99;
+    #assert pd_ngram_lookback(pool[0..<1], seg_neg[..], rst_false[0..<1], 0, 2, 99, ng4[..]) == PdStatus.ok && ng4[0] == 99;
+    // N-gram error paths
+    #assert pd_ngram_lookback(pool[0..<0], seg_same[0..<0], rst_mid[0..<0], 0, 2, 99, ng4[..]) == PdStatus.shape;
+    #assert pd_ngram_lookback(pool[..], seg_same[0..<3], rst_mid[..], 0, 2, 99, ng4[..]) == PdStatus.shape;
+    #assert pd_ngram_lookback(pool[..], seg_same[..], rst_mid[0..<3], 0, 2, 99, ng4[..]) == PdStatus.shape;
+    #assert pd_ngram_lookback(pool[..], seg_same[..], rst_mid[..], -1, 2, 99, ng4[..]) == PdStatus.shape;
+    #assert pd_ngram_lookback(pool[..], seg_same[..], rst_mid[..], 4, 2, 99, ng4[..]) == PdStatus.shape;
+    #assert pd_ngram_lookback(pool[..], seg_same[..], rst_mid[..], 0, 1, 99, ng4[..]) == PdStatus.shape;
+    #assert pd_ngram_lookback(pool[..], seg_same[..], rst_mid[..], 0, PD_MAX_NGRAM + 1, 99, ng4[..]) == PdStatus.shape;
+    #assert pd_ngram_lookback(pool[..], seg_same[..], rst_mid[..], 0, 3, 99, ng4[0..<2]) == PdStatus.capacity;
+
+    // M-RoPE 3D validation & error paths (including missing state_reset[0] at document start!)
+    mr12: [12] int;
+    #assert pd_emit_mrope_3d(seg_same[..], pos_reset[..], rst_mid[..], mr12[..]) == PdStatus.ok && mr12[6] == 0 && mr12[9] == 1;
+    #assert pd_emit_mrope_3d(seg_neg[..], pos_z[..], rst_mid[0..<1], mr12[..]) == PdStatus.ok && mr12[0] == 0;
+    pos_one := [1] int.[1];
+    #assert pd_emit_mrope_3d(seg_same[0..<1], pos_one[..], rst_false[0..<1], mr12[..]) == PdStatus.shape;
+    seg_doc_pad_doc := [3] int.[1, 0, 1]; pos_001 := [3] int.[0, 0, 1]; rst_tff := [3] bool.[true, false, false];
+    #assert pd_emit_mrope_3d(seg_doc_pad_doc[..], pos_001[..], rst_tff[..], mr12[..]) == PdStatus.shape;
+    bad_pos0 := [4] int.[1, 1, 0, 1];
+    #assert pd_emit_mrope_3d(seg_same[..], bad_pos0[..], rst_mid[..], mr12[..]) == PdStatus.shape;
+    bad_pos1 := [4] int.[0, 5, 0, 1];
+    #assert pd_emit_mrope_3d(seg_same[..], bad_pos1[..], rst_mid[..], mr12[..]) == PdStatus.shape;
+    #assert pd_emit_mrope_3d(seg_same[0..<0], pos_reset[0..<0], rst_mid[0..<0], mr12[..]) == PdStatus.shape;
+    #assert pd_emit_mrope_3d(seg_same[..], pos_reset[0..<3], rst_mid[..], mr12[..]) == PdStatus.shape;
+    #assert pd_emit_mrope_3d(seg_same[..], pos_reset[..], rst_mid[0..<3], mr12[..]) == PdStatus.shape;
+    #assert pd_emit_mrope_3d(seg_same[..], pos_reset[..], rst_mid[..], mr12[0..<11]) == PdStatus.capacity;
+
+    // GDN isolated scan: exact 2-tap causal conv1d values (kills x[t - tap] `-` -> `+`!), k_conv=1, and error paths
+    x1 := [2] f64.[2.0, 3.0]; d1f := [2] f64.[0.5, 0.5]; cw2 := [2] f64.[1.0, 0.5]; y1: [2] f64; st1: [1] f64;
+    #assert pd_gdn_isolated_scan(x1[..], d1f[..], cw2[..], seg_same[0..<2], rst_mid[0..<2], y1[..], st1[..]) == PdStatus.ok;
+    // t=0: conv = 1.0*2.0 = 2.0, s = 2.0; t=1: conv = 1.0*3.0 + 0.5*2.0 = 4.0, s = 0.5*2.0 + 4.0 = 5.0!
+    #assert y1[0] == 2.0 && y1[1] == 5.0 && st1[0] == 5.0;
+    cw1 := [1] f64.[1.0];
+    #assert pd_gdn_isolated_scan(x1[0..<1], d1f[0..<1], cw1[..], seg_neg[..], rst_mid[0..<1], y1[..], st1[..]) == PdStatus.ok && y1[0] == 0.0;
+    #assert pd_gdn_isolated_scan(x1[0..<0], d1f[0..<0], cw1[..], seg_same[0..<0], rst_mid[0..<0], y1[..], st1[..]) == PdStatus.shape;
+    #assert pd_gdn_isolated_scan(x1[..], d1f[..], cw1[0..<0], seg_same[0..<2], rst_mid[0..<2], y1[..], st1[..]) == PdStatus.shape;
+    #assert pd_gdn_isolated_scan(x1[..], d1f[0..<1], cw1[..], seg_same[0..<2], rst_mid[0..<2], y1[..], st1[..]) == PdStatus.shape;
+    #assert pd_gdn_isolated_scan(x1[..], d1f[..], cw1[..], seg_same[0..<1], rst_mid[0..<2], y1[..], st1[..]) == PdStatus.shape;
+    #assert pd_gdn_isolated_scan(x1[..], d1f[..], cw1[..], seg_same[0..<2], rst_mid[0..<1], y1[..], st1[..]) == PdStatus.shape;
+    #assert pd_gdn_isolated_scan(x1[..], d1f[..], cw1[..], seg_same[0..<2], rst_mid[0..<2], y1[0..<1], st1[..]) == PdStatus.capacity;
+    #assert pd_gdn_isolated_scan(x1[..], d1f[..], cw1[..], seg_same[0..<2], rst_mid[0..<2], y1[..], st1[0..<0]) == PdStatus.capacity;
+}

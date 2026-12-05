@@ -1,0 +1,1322 @@
+// Wire-level TrainingTrace / ATIF v1.6 call-DAG coalescer, independent
+// token-only assistant loss-mask auditor (Ch 136 sf_check invariant), and
+// 8-stage trajectory markup & dead-sandbox hygiene authority (Issue #1183).
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/post-train/trace-dag.coax
+//   ./coax/bin/coax mutate psionic/lib/post-train/trace-dag.coax --changed origin/main
+#authority;
+
+TD_HTTP_OK              :: 200;
+TD_MAX_CALLS            :: 256;
+TD_MAX_OBS_BYTES_CAP    :: 131072; // 128 KiB observation ceiling
+
+// Zero value is unscorable so uninitialized or faulted episodes never inject
+// false negative advantages into RLVR updates.
+PtVerdict :: enum u8 {
+    unscorable;
+    admitted;
+    rejected;
+}
+
+TdStatus :: enum u8 {
+    ok;
+    shape;
+    capacity;
+    alias;
+    duplicate_call;
+    bad_parent;
+}
+
+TdHygiene :: enum u8 {
+    clean;
+    sandbox_dead;
+    http_error;
+    atif_mismatch;
+    mask_mismatch;
+    unclosed_think;
+    leaked_markup;
+    obs_overflow;
+    empty_assistant;
+}
+
+TdCall :: struct {
+    call_id: int;
+    session_id: int;
+    agent_branch: int;
+    parent_call_id: int;
+    prompt_off: int;
+    prompt_len: int;
+    comp_off: int;
+    comp_len: int;
+    obs_bytes: int;
+    status_code: int;
+    sandbox_dead: bool;
+    logprobs_ok: bool;
+}
+
+TdTrajectory :: struct {
+    session_id: int;
+    agent_branch: int;
+    root_call_id: int;
+    leaf_call_id: int;
+    parent_call_id: int;
+    token_off: int;
+    token_len: int;
+    turn_count: int;
+    comp_tokens: int;
+    supervised_tokens: int;
+    max_obs_tokens: int;
+    max_obs_bytes: int;
+    last_status_code: int;
+    sandbox_dead: bool;
+    is_subagent: bool;
+    is_compacted_root: bool;
+}
+
+TdCoalesceResult :: struct {
+    status: TdStatus;
+    traj_count: int;
+    tokens_written: int;
+    raw_prompt_tokens: int;
+    dedup_saved_tokens: int;
+}
+
+TdProtoSpec :: struct {
+    im_start: s32;
+    im_end: s32;
+    role_system: s32;
+    role_user: s32;
+    role_assistant: s32;
+    role_tool: s32;
+    newline: s32;
+    think_open: s32;
+    think_close: s32;
+    tool_call_open: s32;
+    tool_call_close: s32;
+    tool_resp_open: s32;
+    tool_resp_close: s32;
+    tool_result_open: s32;
+    tool_result_close: s32;
+    effort_off: bool;
+    prefill_think_open: bool;
+}
+
+TdGateReport :: struct {
+    status: TdStatus;
+    verdict: PtVerdict;
+    hygiene: TdHygiene;
+    advantage_weight: f64;
+    supervised_tokens: int;
+}
+
+// Check whether pool[a_off..<a_off+a_len] ++ pool[b_off..<b_off+b_len] is an
+// exact prefix of pool[c_off..<c_off+c_len].
+td_prefix_match :: (
+    pool: [] const s32,
+    a_off: int,
+    a_len: int,
+    b_off: int,
+    b_len: int,
+    c_off: int,
+    c_len: int
+) -> bool #effects(all) {
+    ab_len := a_len + b_len;
+    if c_len < ab_len { return false; }
+    for i: 0..<a_len {
+        if pool[a_off + i] != pool[c_off + i] { return false; }
+    }
+    for j: 0..<b_len {
+        if pool[b_off + j] != pool[c_off + a_len + j] { return false; }
+    }
+    return true;
+}
+
+td_call_spans_valid :: (c: TdCall, pool_len: int) -> bool #effects(all) {
+    if c.call_id < 1 || c.session_id < 1 || c.agent_branch < 0 || c.parent_call_id < 0 || c.obs_bytes < 0 {
+        return false;
+    }
+    if c.prompt_off < 0 || c.prompt_len < 1 || c.prompt_off > pool_len - c.prompt_len {
+        return false;
+    }
+    if c.comp_off < 0 || c.comp_len < 0 || c.comp_off > pool_len - c.comp_len {
+        return false;
+    }
+    return true;
+}
+
+// Reconstruct and coalesce captured HTTP inference calls into root-to-leaf
+// multi-turn trajectories without retokenization drift or O(K^2) prompt copies.
+// Linear prefix extensions within the same (session_id, agent_branch) merge in
+// place; sub-agent spawns (parent_call_id != 0 with fresh prefix or distinct
+// agent_branch) and retry branches remain distinct linked trajectories.
+td_coalesce_dag :: (
+    calls: [] const TdCall,
+    token_pool: [] const s32,
+    out_trajs: [] TdTrajectory,
+    out_tokens: [] s32,
+    out_mask: [] u8,
+    overlap: bool
+) -> TdCoalesceResult #export_c #effects(all) {
+    if overlap { return TdCoalesceResult.{status = TdStatus.alias}; }
+    n := calls.count;
+    if n < 1 || n > TD_MAX_CALLS {
+        return TdCoalesceResult.{status = TdStatus.shape};
+    }
+
+    pool_len := token_pool.count;
+    parent_idx: [TD_MAX_CALLS] int;
+    for i: 0..<n {
+        ci := calls[i];
+        if !td_call_spans_valid(ci, pool_len) {
+            return TdCoalesceResult.{status = TdStatus.shape};
+        }
+        for prev: 0..<i {
+            if calls[prev].call_id == ci.call_id {
+                return TdCoalesceResult.{status = TdStatus.duplicate_call};
+            }
+        }
+        pidx := -1;
+        if ci.parent_call_id != 0 {
+            for prev: 0..<i {
+                if calls[prev].call_id == ci.parent_call_id && calls[prev].session_id == ci.session_id {
+                    pidx = prev;
+                    break;
+                }
+            }
+            if pidx == -1 { return TdCoalesceResult.{status = TdStatus.bad_parent}; }
+        }
+        parent_idx[i] = pidx;
+    }
+
+    // Pass 1: link each call into its parent turn in the call forest; linear
+    // extensions update traj_leaf[t] in place while retries open a sibling leaf.
+    turn_prev: [TD_MAX_CALLS] int;
+    call_traj: [TD_MAX_CALLS] int;
+    extended: [TD_MAX_CALLS] bool;
+    root_subagent: [TD_MAX_CALLS] bool;
+    root_compacted: [TD_MAX_CALLS] bool;
+    traj_leaf: [TD_MAX_CALLS] int;
+    traj_parent: [TD_MAX_CALLS] int;
+
+    ntraj := 0;
+    raw_prompt := 0;
+    dedup_saved := 0;
+
+    for i: 0..<n {
+        ci := calls[i];
+        raw_prompt += ci.prompt_len;
+        pidx := parent_idx[i];
+        ext := -1;
+        is_sub := false;
+
+        if pidx != -1 {
+            cp := calls[pidx];
+            can_extend := cp.agent_branch == ci.agent_branch &&
+                cp.status_code == TD_HTTP_OK && cp.comp_len >= 1 &&
+                td_prefix_match(token_pool, cp.prompt_off, cp.prompt_len, cp.comp_off, cp.comp_len, ci.prompt_off, ci.prompt_len);
+            if can_extend {
+                ext = pidx;
+            } else {
+                is_sub = true;
+            }
+        } else {
+            best_len := 0; // mutant: equivalent (cand_len = prompt_len + comp_len >= 2 > 1)
+            for prev: 0..<i {
+                cp := calls[prev];
+                if cp.session_id == ci.session_id && cp.agent_branch == ci.agent_branch &&
+                   cp.status_code == TD_HTTP_OK && cp.comp_len >= 1 {
+                    cand_len := cp.prompt_len + cp.comp_len;
+                    if cand_len >= best_len &&
+                       td_prefix_match(token_pool, cp.prompt_off, cp.prompt_len, cp.comp_off, cp.comp_len, ci.prompt_off, ci.prompt_len) {
+                        best_len = cand_len;
+                        ext = prev;
+                    }
+                }
+            }
+        }
+
+        if ext != -1 && !extended[ext] {
+            t := call_traj[ext];
+            turn_prev[i] = ext;
+            traj_leaf[t] = i;
+            call_traj[i] = t;
+            extended[ext] = true;
+            dedup_saved += calls[ext].prompt_len + calls[ext].comp_len;
+        } else if ext != -1 {
+            t := ntraj;
+            ntraj += 1;
+            turn_prev[i] = ext;
+            traj_leaf[t] = i;
+            traj_parent[t] = calls[ext].call_id;
+            call_traj[i] = t;
+        } else {
+            had_same_branch := false;
+            if !is_sub {
+                for prev: 0..<i {
+                    if calls[prev].session_id == ci.session_id && calls[prev].agent_branch == ci.agent_branch {
+                        had_same_branch = true;
+                        break;
+                    }
+                }
+            }
+            t := ntraj;
+            ntraj += 1;
+            turn_prev[i] = -1;
+            traj_leaf[t] = i;
+            traj_parent[t] = ci.parent_call_id;
+            root_subagent[i] = is_sub;
+            root_compacted[i] = had_same_branch;
+            call_traj[i] = t;
+        }
+    }
+
+    total_needed := 0;
+    for t: 0..<ntraj {
+        last_c := calls[traj_leaf[t]];
+        total_needed += last_c.prompt_len + last_c.comp_len;
+    }
+    if out_trajs.count < ntraj || out_tokens.count < total_needed || out_mask.count < total_needed {
+        return TdCoalesceResult.{status = TdStatus.capacity};
+    }
+
+    // Pass 2: materialize contiguous token & exact assistant_mask spans per trajectory.
+    chain_rev: [TD_MAX_CALLS] int;
+    cursor := 0;
+    for t: 0..<ntraj {
+        t_turns := 0;
+        walk := traj_leaf[t];
+        while walk != -1 {
+            chain_rev[t_turns] = walk;
+            t_turns += 1;
+            walk = turn_prev[walk];
+        }
+
+        first_idx := chain_rev[t_turns - 1];
+        c0 := calls[first_idx];
+        start_off := cursor;
+        comp_sum := 0;
+        sup_sum := 0;
+        max_obs_tok := 0;
+        max_obs_b := c0.obs_bytes;
+        dead := false;
+
+        for p: 0..<c0.prompt_len {
+            out_tokens[cursor] = token_pool[c0.prompt_off + p];
+            out_mask[cursor] = 0;
+            cursor += 1;
+        }
+
+        for k: 0..<t_turns {
+            ck := calls[chain_rev[t_turns - 1 - k]];
+            if k > 0 {
+                cprev := calls[chain_rev[t_turns - k]];
+                prev_end := cprev.prompt_len + cprev.comp_len;
+                obs_delta := ck.prompt_len - prev_end;
+                if obs_delta > max_obs_tok { max_obs_tok = obs_delta; } // mutant: equivalent (equal obs_delta leaves max_obs_tok unchanged)
+                if ck.obs_bytes > max_obs_b { max_obs_b = ck.obs_bytes; } // mutant: equivalent (equal obs_bytes leaves max_obs_b unchanged)
+                for p: prev_end..<ck.prompt_len {
+                    out_tokens[cursor] = token_pool[ck.prompt_off + p];
+                    out_mask[cursor] = 0;
+                    cursor += 1;
+                }
+            }
+            if ck.sandbox_dead { dead = true; }
+            train_turn := ck.status_code == TD_HTTP_OK && ck.logprobs_ok && !ck.sandbox_dead;
+            mval: u8 = ifx train_turn then cast(u8) 1 else cast(u8) 0;
+            for cpos: 0..<ck.comp_len {
+                out_tokens[cursor] = token_pool[ck.comp_off + cpos];
+                out_mask[cursor] = mval;
+                cursor += 1;
+            }
+            comp_sum += ck.comp_len;
+            if train_turn { sup_sum += ck.comp_len; }
+        }
+
+        last_c := calls[traj_leaf[t]];
+        out_trajs[t] = TdTrajectory.{
+            session_id = c0.session_id,
+            agent_branch = c0.agent_branch,
+            root_call_id = c0.call_id,
+            leaf_call_id = last_c.call_id,
+            parent_call_id = traj_parent[t],
+            token_off = start_off,
+            token_len = cursor - start_off,
+            turn_count = t_turns,
+            comp_tokens = comp_sum,
+            supervised_tokens = sup_sum,
+            max_obs_tokens = max_obs_tok,
+            max_obs_bytes = max_obs_b,
+            last_status_code = last_c.status_code,
+            sandbox_dead = dead,
+            is_subagent = root_subagent[first_idx],
+            is_compacted_root = root_compacted[first_idx]
+        };
+    }
+
+    return TdCoalesceResult.{
+        status = TdStatus.ok,
+        traj_count = ntraj,
+        tokens_written = cursor,
+        raw_prompt_tokens = raw_prompt,
+        dedup_saved_tokens = dedup_saved
+    };
+}
+
+// Convert per-token assistant_mask (mask[t] == 1 iff token t was generated by
+// the assistant policy) into next-token cross-entropy targets:
+//   targets[t] = tokens[t + 1] if mask[t + 1] == 1 else -1, targets[n - 1] = -1.
+td_build_targets :: (
+    tokens: [] const s32,
+    mask: [] const u8,
+    out_targets: [] s32
+) -> TdStatus #export_c #effects(all) {
+    n := tokens.count;
+    if n < 1 { return TdStatus.shape; }
+    if mask.count < n || out_targets.count < n { return TdStatus.capacity; }
+    for i: 0..<n {
+        if mask[i] > 1 { return TdStatus.shape; }
+    }
+    for i: 0..<(n - 1) {
+        out_targets[i] = ifx mask[i + 1] == 1 then tokens[i + 1] else cast(s32) -1;
+    }
+    out_targets[n - 1] = -1;
+    return TdStatus.ok;
+}
+
+TdTurnMode :: enum u8 {
+    outside;
+    awaiting_role;
+    other_turn;
+    assistant_turn;
+}
+
+TdHdrStep :: enum u8 {
+    body;
+    opt_newline;
+    turn_start;
+    effort_off_close;
+}
+
+// Independent token-only protocol & assistant-mask state machine (Ch 136 sf_check):
+// Reconstructs expected mask[t] purely from token IDs + effort metadata and checks
+// that system, user, tool-schema, turn-open headers, prefilled empty <think></think>
+// (when effort_off), and <tool_response>/<tool_result> spans are strictly mask == 0,
+// while assistant <think>, <tool_call>, answer, and <|im_end|> tokens are mask == 1.
+td_audit_token_mask :: (
+    tokens: [] const s32,
+    claimed_mask: [] const u8,
+    check_claimed: bool,
+    out_mask: [] u8,
+    write_out: bool,
+    spec: TdProtoSpec
+) -> TdHygiene #effects(all) {
+    turn_mode := TdTurnMode.outside;
+    asst_hdr_step := TdHdrStep.body;
+    in_think := false;
+    saw_think := false;
+    in_tool_call := false;
+    in_env_obs := 0; // 0 = none, 1 = tool_resp, 2 = tool_result
+
+    for i: 0..<tokens.count {
+        tk := tokens[i];
+        want: u8 = 0;
+
+        if turn_mode == TdTurnMode.outside {
+            if tk == spec.im_start {
+                turn_mode = TdTurnMode.awaiting_role;
+            } else if tk == spec.think_open || tk == spec.think_close {
+                return TdHygiene.unclosed_think;
+            } else if tk == spec.tool_call_open || tk == spec.tool_call_close || tk == spec.im_end {
+                return TdHygiene.leaked_markup;
+            }
+        } else if turn_mode == TdTurnMode.awaiting_role {
+            if tk == spec.role_assistant {
+                turn_mode = TdTurnMode.assistant_turn;
+                asst_hdr_step = TdHdrStep.opt_newline;
+            } else if tk == spec.role_system || tk == spec.role_user || tk == spec.role_tool {
+                turn_mode = TdTurnMode.other_turn;
+            } else {
+                return TdHygiene.leaked_markup;
+            }
+        } else if turn_mode == TdTurnMode.other_turn {
+            if tk == spec.im_start {
+                return TdHygiene.leaked_markup;
+            }
+            if tk == spec.im_end {
+                turn_mode = TdTurnMode.outside;
+            }
+        } else {
+            consumed_scaffold := false;
+            if asst_hdr_step == TdHdrStep.opt_newline {
+                asst_hdr_step = TdHdrStep.turn_start;
+                if tk == spec.newline {
+                    consumed_scaffold = true;
+                }
+            }
+            if !consumed_scaffold && asst_hdr_step == TdHdrStep.turn_start {
+                if spec.prefill_think_open && tk == spec.think_open {
+                    in_think = true;
+                    saw_think = true;
+                    asst_hdr_step = ifx spec.effort_off then TdHdrStep.effort_off_close else TdHdrStep.body;
+                    consumed_scaffold = true;
+                } else {
+                    asst_hdr_step = TdHdrStep.body;
+                }
+            } else if !consumed_scaffold && asst_hdr_step == TdHdrStep.effort_off_close {
+                if tk != spec.think_close {
+                    return TdHygiene.unclosed_think;
+                }
+                in_think = false;
+                asst_hdr_step = TdHdrStep.body;
+                consumed_scaffold = true;
+            }
+
+            if !consumed_scaffold {
+                if in_env_obs == 1 {
+                    if tk == spec.im_end { return TdHygiene.leaked_markup; }
+                    if tk == spec.tool_resp_close { in_env_obs = 0; }
+                } else if in_env_obs == 2 {
+                    if tk == spec.im_end { return TdHygiene.leaked_markup; }
+                    if tk == spec.tool_result_close { in_env_obs = 0; }
+                } else if tk == spec.tool_resp_open && !in_think && !in_tool_call {
+                    in_env_obs = 1;
+                } else if tk == spec.tool_result_open && !in_think && !in_tool_call {
+                    in_env_obs = 2;
+                } else if tk == spec.tool_resp_close || tk == spec.tool_result_close {
+                    return TdHygiene.leaked_markup;
+                } else if tk == spec.think_open {
+                    if in_think || saw_think || in_tool_call || spec.effort_off {
+                        return TdHygiene.unclosed_think;
+                    }
+                    in_think = true;
+                    saw_think = true;
+                    want = 1;
+                } else if tk == spec.think_close {
+                    if !in_think { return TdHygiene.unclosed_think; }
+                    in_think = false;
+                    want = 1;
+                } else if in_think {
+                    if tk == spec.im_end || tk == spec.im_start {
+                        return TdHygiene.unclosed_think;
+                    }
+                    want = 1;
+                } else if tk == spec.tool_call_open {
+                    if in_tool_call { return TdHygiene.leaked_markup; }
+                    in_tool_call = true;
+                    want = 1;
+                } else if tk == spec.tool_call_close {
+                    if !in_tool_call { return TdHygiene.leaked_markup; }
+                    in_tool_call = false;
+                    want = 1;
+                } else if tk == spec.im_start {
+                    return TdHygiene.leaked_markup;
+                } else if tk == spec.im_end {
+                    if in_tool_call { return TdHygiene.leaked_markup; }
+                    turn_mode = TdTurnMode.outside;
+                    saw_think = false;
+                    want = 1;
+                } else {
+                    want = 1;
+                }
+            }
+        }
+
+        if check_claimed {
+            if claimed_mask[i] != want {
+                return TdHygiene.mask_mismatch;
+            }
+        }
+        if write_out { out_mask[i] = want; }
+    }
+
+    if in_think { return TdHygiene.unclosed_think; }
+    if turn_mode != TdTurnMode.outside { return TdHygiene.leaked_markup; }
+    return TdHygiene.clean;
+}
+
+td_derive_assistant_mask :: (
+    tokens: [] const s32,
+    spec: TdProtoSpec,
+    out_mask: [] u8
+) -> TdHygiene #export_c #effects(all) {
+    if tokens.count < 1 || out_mask.count < tokens.count {
+        return TdHygiene.mask_mismatch;
+    }
+    return td_audit_token_mask(tokens, out_mask, false, out_mask, true, spec);
+}
+
+td_verify_assistant_mask :: (
+    tokens: [] const s32,
+    mask: [] const u8,
+    spec: TdProtoSpec
+) -> TdHygiene #export_c #effects(all) {
+    if tokens.count < 1 || mask.count < tokens.count {
+        return TdHygiene.mask_mismatch;
+    }
+    scratch: [1] u8;
+    return td_audit_token_mask(tokens, mask, true, scratch[..], false, spec);
+}
+
+td_find_str :: (s: string, from: int, needle: string) -> int #effects(all) {
+    i := from;
+    while i + needle.count <= s.count {
+        if s[i..<i + needle.count] == needle { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+td_contains_str :: (s: string, needle: string) -> bool #effects(all) {
+    return td_find_str(s, 0, needle) != -1;
+}
+
+td_is_ascii_ws :: (c: u8) -> bool #effects(all) {
+    return (c >= 9 && c <= 13) || c == ' ';
+}
+
+td_starts_at :: (s: string, at: int, prefix: string) -> bool #effects(all) {
+    if s.count - at < prefix.count { return false; }
+    return s[at..<at + prefix.count] == prefix;
+}
+
+// Plain-text markup & special-tag hygiene scanner over decoded assistant output:
+// - Rejects unclosed, stray, or repeated <think>...</think> blocks
+// - Rejects leaked <｜DSML｜...> / <|DSML|...> / <ctrl3> / <|im_start|> /
+//   <tool_response> / <tool_result> tags anywhere in assistant output
+// - Rejects leaked or malformed <tool_call> blocks (unclosed <tool_call>, stray
+//   </tool_call>, missing <function=...>/</function>, trailing non-whitespace prose
+//   after </tool_call>, or <tool_call> when allow_tool_calls == false).
+td_scan_markup_text :: (text: string, allow_tool_calls: bool) -> TdHygiene #export_c #effects(all) {
+    if td_contains_str(text, "<｜DSML｜") ||
+       td_contains_str(text, "<|DSML|") ||
+       td_contains_str(text, "<ctrl3>") ||
+       td_contains_str(text, "<|im_start|>") ||
+       td_contains_str(text, "<tool_response>") ||
+       td_contains_str(text, "</tool_response>") ||
+       td_contains_str(text, "<tool_result>") ||
+       td_contains_str(text, "</tool_result>") {
+        return TdHygiene.leaked_markup;
+    }
+
+    think_open := "<think>";
+    think_close := "</think>";
+    body_from := 0;
+    t_open := td_find_str(text, 0, think_open);
+    t_close := td_find_str(text, 0, think_close);
+    if t_open != -1 {
+        for k: 0..<t_open {
+            if !td_is_ascii_ws(text[k]) { return TdHygiene.unclosed_think; }
+        }
+        after_open := t_open + think_open.count;
+        close_after := td_find_str(text, after_open, think_close);
+        if close_after == -1 { return TdHygiene.unclosed_think; }
+        if td_find_str(text, after_open, think_open) != -1 { return TdHygiene.unclosed_think; }
+        body_from = close_after + think_close.count;
+        if td_find_str(text, body_from, think_close) != -1 { return TdHygiene.unclosed_think; }
+    } else if t_close != -1 {
+        return TdHygiene.unclosed_think;
+    }
+
+    tc_open := "<tool_call>";
+    tc_close := "</tool_call>";
+    first_tc := td_find_str(text, body_from, tc_open);
+    if first_tc == -1 {
+        if td_find_str(text, body_from, tc_close) != -1 { return TdHygiene.leaked_markup; }
+        return TdHygiene.clean;
+    }
+    if !allow_tool_calls { return TdHygiene.leaked_markup; }
+    if td_contains_str(text[body_from..<first_tc], tc_close) { return TdHygiene.leaked_markup; }
+
+    scan := first_tc;
+    fn_open_tag := "<function=";
+    fn_close_tag := "</function>";
+    while true {
+        while scan < text.count && td_is_ascii_ws(text[scan]) { scan += 1; }
+        if scan == text.count { break; }
+        if !td_starts_at(text, scan, tc_open) {
+            return TdHygiene.leaked_markup;
+        }
+        inner_start := scan + tc_open.count;
+        end_tc := td_find_str(text, inner_start, tc_close);
+        if end_tc == -1 { return TdHygiene.leaked_markup; }
+        inner := text[inner_start..<end_tc];
+        if td_contains_str(inner, tc_open) { return TdHygiene.leaked_markup; }
+        fn_open := td_find_str(inner, 0, fn_open_tag);
+        if fn_open == -1 { return TdHygiene.leaked_markup; }
+        if td_find_str(inner, fn_open + fn_open_tag.count, fn_close_tag) == -1 {
+            return TdHygiene.leaked_markup;
+        }
+        scan = end_tc + tc_close.count;
+    }
+    return TdHygiene.clean;
+}
+
+// Full 8-stage trajectory hygiene & dead-sandbox admission gate:
+// - Marks sandbox_dead, non-200 HTTP status, or ATIF v1.6 turn/token mismatch
+//   as PtVerdict.unscorable (advantage_weight = 0.0, never negative RL reward!).
+// - Marks observation overflows, unclosed <think>, leaked <tool_call> / <｜DSML｜> /
+//   <ctrl3> markup, mask mismatches, and empty supervised spans as PtVerdict.rejected.
+// - Admits clean verified trajectories with PtVerdict.admitted (advantage_weight = 1.0).
+td_hygiene_gate :: (
+    traj: TdTrajectory,
+    tokens: [] const s32,
+    mask: [] const u8,
+    assistant_text: string,
+    allow_tool_calls: bool,
+    max_obs_tokens: int,
+    max_obs_bytes: int,
+    expected_atif_turns: int,
+    expected_atif_comp_tokens: int,
+    check_proto_mask: bool,
+    spec: TdProtoSpec
+) -> TdGateReport #export_c #effects(all) {
+    if max_obs_tokens < 1 || max_obs_bytes < 1 || max_obs_bytes > TD_MAX_OBS_BYTES_CAP ||
+       traj.token_off < 0 || traj.token_len < 1 ||
+       traj.token_off > tokens.count - traj.token_len ||
+       traj.token_off > mask.count - traj.token_len {
+        return TdGateReport.{status = TdStatus.shape, verdict = PtVerdict.unscorable};
+    }
+
+    if traj.sandbox_dead {
+        return TdGateReport.{
+            status = TdStatus.ok,
+            verdict = PtVerdict.unscorable,
+            hygiene = TdHygiene.sandbox_dead,
+            advantage_weight = 0.0
+        };
+    }
+    if traj.last_status_code != TD_HTTP_OK {
+        return TdGateReport.{
+            status = TdStatus.ok,
+            verdict = PtVerdict.unscorable,
+            hygiene = TdHygiene.http_error,
+            advantage_weight = 0.0
+        };
+    }
+    if expected_atif_turns >= 0 &&
+       (traj.turn_count != expected_atif_turns || traj.comp_tokens != expected_atif_comp_tokens) {
+        return TdGateReport.{
+            status = TdStatus.ok,
+            verdict = PtVerdict.unscorable,
+            hygiene = TdHygiene.atif_mismatch,
+            advantage_weight = 0.0
+        };
+    }
+    if traj.max_obs_tokens > max_obs_tokens || traj.max_obs_bytes > max_obs_bytes {
+        return TdGateReport.{
+            status = TdStatus.ok,
+            verdict = PtVerdict.rejected,
+            hygiene = TdHygiene.obs_overflow,
+            advantage_weight = 0.0
+        };
+    }
+
+    text_hyg := td_scan_markup_text(assistant_text, allow_tool_calls);
+    if text_hyg != TdHygiene.clean {
+        return TdGateReport.{
+            status = TdStatus.ok,
+            verdict = PtVerdict.rejected,
+            hygiene = text_hyg,
+            advantage_weight = 0.0
+        };
+    }
+
+    tok_slice := tokens[traj.token_off ..< traj.token_off + traj.token_len];
+    mask_slice := mask[traj.token_off ..< traj.token_off + traj.token_len];
+    if check_proto_mask {
+        proto_hyg := td_verify_assistant_mask(tok_slice, mask_slice, spec);
+        if proto_hyg != TdHygiene.clean {
+            return TdGateReport.{
+                status = TdStatus.ok,
+                verdict = PtVerdict.rejected,
+                hygiene = proto_hyg,
+                advantage_weight = 0.0
+            };
+        }
+    }
+
+    sup := 0;
+    for i: 0..<traj.token_len {
+        mv := mask_slice[i];
+        if mv > 1 {
+            return TdGateReport.{
+                status = TdStatus.ok,
+                verdict = PtVerdict.rejected,
+                hygiene = TdHygiene.mask_mismatch,
+                advantage_weight = 0.0
+            };
+        }
+        if mv == 1 { sup += 1; }
+    }
+    if sup == 0 {
+        return TdGateReport.{
+            status = TdStatus.ok,
+            verdict = PtVerdict.rejected,
+            hygiene = TdHygiene.empty_assistant,
+            advantage_weight = 0.0
+        };
+    }
+
+    return TdGateReport.{
+        status = TdStatus.ok,
+        verdict = PtVerdict.admitted,
+        hygiene = TdHygiene.clean,
+        advantage_weight = 1.0,
+        supervised_tokens = sup
+    };
+}
+
+// ---------------------------------------------------------------------------
+// #test and #forall authority checks
+// ---------------------------------------------------------------------------
+
+td_test_spec :: (effort_off: bool, prefill_think: bool) -> TdProtoSpec #effects(all) {
+    return TdProtoSpec.{
+        im_start = 100,
+        im_end = 101,
+        role_system = 102,
+        role_user = 103,
+        role_assistant = 104,
+        role_tool = 105,
+        newline = 10,
+        think_open = 106,
+        think_close = 107,
+        tool_call_open = 108,
+        tool_call_close = 109,
+        tool_resp_open = 110,
+        tool_resp_close = 111,
+        tool_result_open = 112,
+        tool_result_close = 113,
+        effort_off = effort_off,
+        prefill_think_open = prefill_think
+    };
+}
+
+#test "prefix-extension DAG coalescing eliminates O(K^2) prompt copies while isolating sub-agents, retries, and compactions" {
+    pool := [43] s32.[
+        1, 2, 3,                         // 0..3: main T1 prompt (3)
+        4, 5,                            // 3..5: main T1 comp (2)
+        50, 51,                          // 5..7: sub T1 prompt (2)
+        52,                              // 7..8: sub T1 comp (1)
+        1, 2, 3, 4, 5, 6, 7,             // 8..15: main T2 prompt (7: prefix 5 + obs [6,7])
+        8, 9,                            // 15..17: main T2 comp (2)
+        50, 51, 52, 53,                  // 17..21: sub T2 prompt (4: prefix 3 + obs [53])
+        54,                              // 21..22: sub T2 comp (1)
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,   // 22..32: main T3 prompt (10: prefix 9 + obs [10])
+        11,                              // 32..33: main T3 comp (1)
+        1, 2, 3, 4, 5, 60,               // 33..39: retry from T1 prompt (6: prefix 5 + obs [60])
+        61,                              // 39..40: retry comp (1)
+        70, 71, 72                       // 40..43: fresh sub/compacted tokens
+    ];
+
+    calls := [8] TdCall.[
+        TdCall.{call_id = 1, session_id = 10, agent_branch = 0, parent_call_id = 0, prompt_off = 0, prompt_len = 3, comp_off = 3, comp_len = 2, obs_bytes = 100, status_code = 200, logprobs_ok = true},
+        TdCall.{call_id = 2, session_id = 10, agent_branch = 1, parent_call_id = 1, prompt_off = 5, prompt_len = 2, comp_off = 7, comp_len = 1, obs_bytes = 50, status_code = 200, logprobs_ok = true},
+        TdCall.{call_id = 3, session_id = 10, agent_branch = 0, parent_call_id = 0, prompt_off = 8, prompt_len = 7, comp_off = 15, comp_len = 2, obs_bytes = 400, status_code = 200, logprobs_ok = true},
+        TdCall.{call_id = 4, session_id = 10, agent_branch = 1, parent_call_id = 2, prompt_off = 17, prompt_len = 4, comp_off = 21, comp_len = 1, obs_bytes = 120, status_code = 200, logprobs_ok = true},
+        TdCall.{call_id = 5, session_id = 10, agent_branch = 0, parent_call_id = 3, prompt_off = 22, prompt_len = 10, comp_off = 32, comp_len = 1, obs_bytes = 250, status_code = 200, logprobs_ok = true},
+        TdCall.{call_id = 6, session_id = 10, agent_branch = 0, parent_call_id = 0, prompt_off = 33, prompt_len = 6, comp_off = 39, comp_len = 1, obs_bytes = 80, status_code = 200, logprobs_ok = true},
+        TdCall.{call_id = 7, session_id = 10, agent_branch = 0, parent_call_id = 3, prompt_off = 40, prompt_len = 2, comp_off = 42, comp_len = 1, obs_bytes = 30, status_code = 200, logprobs_ok = true},
+        TdCall.{call_id = 8, session_id = 10, agent_branch = 0, parent_call_id = 0, prompt_off = 40, prompt_len = 2, comp_off = 42, comp_len = 1, obs_bytes = 60, status_code = 200, logprobs_ok = true}
+    ];
+
+    trajs: [8] TdTrajectory;
+    out_toks: [64] s32;
+    out_mask: [64] u8;
+    res := td_coalesce_dag(calls[..], pool[..], trajs[..], out_toks[..], out_mask[..], false);
+    #assert res.status == TdStatus.ok && res.traj_count == 5;
+    #assert res.raw_prompt_tokens == 36 && res.dedup_saved_tokens == 17 && res.tokens_written == 29;
+
+    t0 := trajs[0];
+    #assert t0.session_id == 10 && t0.agent_branch == 0 && t0.root_call_id == 1 && t0.leaf_call_id == 5 && t0.parent_call_id == 0;
+    #assert t0.token_off == 0 && t0.token_len == 11 && t0.turn_count == 3 && t0.comp_tokens == 5 && t0.supervised_tokens == 5;
+    #assert t0.max_obs_tokens == 2 && t0.max_obs_bytes == 400 && !t0.is_subagent && !t0.is_compacted_root && !t0.sandbox_dead;
+    want_m0 := [11] u8.[0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1];
+    for k: 0..<11 {
+        #assert out_toks[k] == s32(k + 1) && out_mask[k] == want_m0[k];
+    }
+
+    t1 := trajs[1];
+    #assert t1.agent_branch == 1 && t1.root_call_id == 2 && t1.leaf_call_id == 4 && t1.parent_call_id == 1;
+    #assert t1.token_off == 11 && t1.token_len == 5 && t1.turn_count == 2 && t1.comp_tokens == 2 && t1.supervised_tokens == 2;
+    #assert t1.max_obs_tokens == 1 && t1.max_obs_bytes == 120 && t1.is_subagent && !t1.is_compacted_root;
+    want_t1 := [5] s32.[50, 51, 52, 53, 54];
+    want_m1 := [5] u8.[0, 0, 1, 0, 1];
+    for k: 0..<5 {
+        #assert out_toks[11 + k] == want_t1[k] && out_mask[11 + k] == want_m1[k];
+    }
+
+    t2 := trajs[2];
+    #assert t2.root_call_id == 1 && t2.leaf_call_id == 6 && t2.parent_call_id == 1 && t2.turn_count == 2 && t2.token_len == 7;
+    #assert !t2.is_subagent && !t2.is_compacted_root;
+    #assert out_toks[16 + 5] == 60 && out_mask[16 + 5] == 0 && out_toks[16 + 6] == 61 && out_mask[16 + 6] == 1;
+
+    t3 := trajs[3];
+    #assert t3.root_call_id == 7 && t3.parent_call_id == 3 && t3.is_subagent && !t3.is_compacted_root && t3.token_len == 3;
+
+    t4 := trajs[4];
+    #assert t4.root_call_id == 8 && t4.parent_call_id == 0 && !t4.is_subagent && t4.is_compacted_root && t4.token_len == 3;
+
+    // Longest-prefix selection, tie-breaking to latest equal prefix, zero-obs-delta extension,
+    // and multi-turn continuation AFTER a retry branch!
+    // Call 1: prompt [1], comp [2] (len 2, prompt-comp diff 0)
+    // Call 2: retry/duplicate of Call 1: prompt [1], comp [2] (len 2 -> ties Call 1, wins latest!)
+    // Call 3: extends Call 2 with ZERO extra obs tokens: prompt [1, 2] (c_len == ab_len == 2!), comp [3, 4] (len 4, diff 0!)
+    //         Note: if cand_len used `-` instead of `+`, Call 3 would have 2 - 2 = 0 == Call 1's 1 - 1 = 0!
+    //         To distinguish `+` from `-` strictly: Call 4 has prompt [1, 2, 3, 4, 5], comp [6]:
+    //         Call 2 has 1+1=2 (1-1=0), Call 3 has 2+2=4 (2-2=0); if Call 2 came AFTER Call 3 in pool,
+    //         let's test [long_first, short_second, query] so short_second has LARGER `prompt - comp` (e.g. 2 - 1 = 1)
+    //         while long_first has LARGER `prompt + comp` (2 + 3 = 5, 2 - 3 = -1)!
+    pool_lp := [12] s32.[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    calls_lp := [4] TdCall.[
+        // Call 10: prompt [1,2] (2), comp [3,4,5] (3) -> sum = 5, diff = -1
+        TdCall.{call_id = 10, session_id = 1, prompt_off = 0, prompt_len = 2, comp_off = 2, comp_len = 3, status_code = 200, logprobs_ok = true},
+        // Call 11: compacted shorter prefix [1,2] (2), comp [3] (1) -> sum = 3, diff = +1 (both [1,2,3] and [1,2,3,4,5] are prefixes of [1..6]!)
+        TdCall.{call_id = 11, session_id = 1, prompt_off = 0, prompt_len = 2, comp_off = 2, comp_len = 1, status_code = 200, logprobs_ok = true},
+        // Call 12: prompt [1,2,3,4,5] (exact c_len == ab_len == 5 -> obs_delta == 0!), comp [6] -> MUST pick Call 10 (sum 5 > 3), NOT Call 11!
+        TdCall.{call_id = 12, session_id = 1, prompt_off = 0, prompt_len = 5, comp_off = 5, comp_len = 1, status_code = 200, logprobs_ok = true},
+        // Call 13: retry from Call 10 [1..5, 7], comp [8], followed by Call 14 extending Call 13!
+        TdCall.{call_id = 13, session_id = 1, prompt_off = 0, prompt_len = 5, comp_off = 6, comp_len = 1, status_code = 200, logprobs_ok = true}
+    ];
+    r_lp := td_coalesce_dag(calls_lp[..], pool_lp[..], trajs[..], out_toks[..], out_mask[..], false);
+    #assert r_lp.status == TdStatus.ok && r_lp.traj_count == 3;
+    #assert trajs[0].root_call_id == 10 && trajs[0].leaf_call_id == 12 && trajs[0].max_obs_tokens == 0;
+    #assert trajs[1].root_call_id == 11 && trajs[1].leaf_call_id == 11;
+    #assert trajs[2].root_call_id == 10 && trajs[2].leaf_call_id == 13 && trajs[2].parent_call_id == 10;
+
+    // Equal-length prefix tie-break to latest call, plus linear extension of a retry trajectory!
+    calls_tie := [4] TdCall.[
+        TdCall.{call_id = 1, session_id = 1, prompt_off = 0, prompt_len = 1, comp_off = 1, comp_len = 1, status_code = 200, logprobs_ok = true},
+        TdCall.{call_id = 2, session_id = 1, prompt_off = 0, prompt_len = 1, comp_off = 1, comp_len = 1, status_code = 200, logprobs_ok = true},
+        // Both Call 1 and Call 2 have prefix [1, 2] (cand_len = 2): Call 3 must tie-break to latest Call 2!
+        TdCall.{call_id = 3, session_id = 1, prompt_off = 0, prompt_len = 2, comp_off = 2, comp_len = 1, status_code = 200, logprobs_ok = true},
+        // Call 4 retries Call 2 (prompt [1, 2], comp [4]), and Call 5 extends Call 4? Let's check Call 3 picked Call 2!
+        TdCall.{call_id = 4, session_id = 1, parent_call_id = 2, prompt_off = 0, prompt_len = 2, comp_off = 3, comp_len = 1, status_code = 200, logprobs_ok = true}
+    ];
+    r_tie := td_coalesce_dag(calls_tie[..], pool_lp[..], trajs[..], out_toks[..], out_mask[..], false);
+    #assert r_tie.status == TdStatus.ok && r_tie.traj_count == 3;
+    #assert trajs[0].root_call_id == 1 && trajs[0].leaf_call_id == 1;
+    #assert trajs[1].root_call_id == 2 && trajs[1].leaf_call_id == 3;
+    #assert trajs[2].root_call_id == 2 && trajs[2].leaf_call_id == 4 && trajs[2].parent_call_id == 2;
+
+    // Extending a retry branch linearly across 3 turns (`call_traj[i] = t` for t == 1 > 0!)
+    calls_rext := [5] TdCall.[
+        TdCall.{call_id = 1, session_id = 1, prompt_off = 0, prompt_len = 1, comp_off = 1, comp_len = 1, status_code = 200, logprobs_ok = true},
+        TdCall.{call_id = 2, session_id = 1, parent_call_id = 1, prompt_off = 0, prompt_len = 2, comp_off = 4, comp_len = 1, status_code = 200, logprobs_ok = true},
+        TdCall.{call_id = 3, session_id = 1, parent_call_id = 1, prompt_off = 0, prompt_len = 2, comp_off = 2, comp_len = 1, status_code = 200, logprobs_ok = true},
+        TdCall.{call_id = 4, session_id = 1, parent_call_id = 3, prompt_off = 0, prompt_len = 3, comp_off = 3, comp_len = 1, status_code = 200, logprobs_ok = true},
+        TdCall.{call_id = 5, session_id = 1, parent_call_id = 4, prompt_off = 0, prompt_len = 4, comp_off = 4, comp_len = 1, status_code = 200, logprobs_ok = true}
+    ];
+    r_rext := td_coalesce_dag(calls_rext[..], pool_lp[..], trajs[..], out_toks[..], out_mask[..], false);
+    #assert r_rext.status == TdStatus.ok && r_rext.traj_count == 2;
+    #assert trajs[0].leaf_call_id == 2 && trajs[0].turn_count == 2;
+    #assert trajs[1].leaf_call_id == 5 && trajs[1].turn_count == 4 && trajs[1].parent_call_id == 1;
+}
+
+#forall "K-turn linear agent loop coalesces O(K^2) wire prompt tokens into exact O(K) linear sequence" k_turns: 1..<9 {
+    pool: [256] s32;
+    calls: [8] TdCall;
+    canon: [32] s32;
+    for t: 0..<32 { canon[t] = s32(1000 + t); }
+
+    p_cur := 0;
+    for j: 0..<k_turns {
+        plen := 2 + 3 * j;
+        clen := 2;
+        poff := p_cur;
+        for u: 0..<plen { pool[p_cur] = canon[u]; p_cur += 1; }
+        coff := p_cur;
+        for u: 0..<clen { pool[p_cur] = canon[plen + u]; p_cur += 1; }
+        calls[j] = TdCall.{
+            call_id = j + 1,
+            session_id = 1,
+            agent_branch = 0,
+            parent_call_id = 0,
+            prompt_off = poff,
+            prompt_len = plen,
+            comp_off = coff,
+            comp_len = clen,
+            obs_bytes = 64,
+            status_code = 200,
+            logprobs_ok = true
+        };
+    }
+
+    trajs: [8] TdTrajectory;
+    out_toks: [32] s32;
+    out_mask: [32] u8;
+    r := td_coalesce_dag(calls[0..<k_turns], pool[0..<p_cur], trajs[..], out_toks[..], out_mask[..], false);
+    want_len := 2 + 3 * (k_turns - 1) + 2;
+    #assert r.status == TdStatus.ok && r.traj_count == 1 && r.tokens_written == want_len;
+    #assert trajs[0].turn_count == k_turns && trajs[0].supervised_tokens == 2 * k_turns;
+    want_raw := 2 * k_turns + (3 * k_turns * (k_turns - 1)) / 2;
+    #assert r.raw_prompt_tokens == want_raw;
+    for t: 0..<want_len {
+        #assert out_toks[t] == canon[t];
+    }
+}
+
+#test "coalesce_dag demotes turns without logprobs or dead/non-200 status and refuses invalid inputs atomically" {
+    pool := [12] s32.[1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8];
+    c2 := [2] TdCall.[
+        TdCall.{call_id = 10, session_id = 1, agent_branch = 0, prompt_off = 0, prompt_len = 2, comp_off = 2, comp_len = 2, status_code = 200, logprobs_ok = false},
+        TdCall.{call_id = 11, session_id = 1, agent_branch = 0, prompt_off = 4, prompt_len = 5, comp_off = 9, comp_len = 1, status_code = 504, sandbox_dead = true, logprobs_ok = true}
+    ];
+    tr: [2] TdTrajectory;
+    ot := [10] s32.[-9, -9, -9, -9, -9, -9, -9, -9, -9, -9];
+    om := [10] u8.[9, 9, 9, 9, 9, 9, 9, 9, 9, 9];
+    r := td_coalesce_dag(c2[..], pool[..], tr[..], ot[..], om[..], false);
+    #assert r.status == TdStatus.ok && r.traj_count == 1 && r.tokens_written == 6;
+    #assert tr[0].sandbox_dead && tr[0].last_status_code == 504 && tr[0].supervised_tokens == 0 && tr[0].comp_tokens == 3;
+    for i: 0..<6 { #assert om[i] == 0; }
+    #assert ot[6] == -9 && om[6] == 9;
+
+    // Explicit parent_call_id != 0 with non-200 status OR comp_len == 0 does NOT coalesce (becomes sub-agent child)
+    c_pbad1 := [2] TdCall.[
+        TdCall.{call_id = 1, session_id = 1, prompt_off = 0, prompt_len = 2, comp_off = 2, comp_len = 2, status_code = 500, logprobs_ok = true},
+        TdCall.{call_id = 2, session_id = 1, parent_call_id = 1, prompt_off = 4, prompt_len = 5, comp_off = 9, comp_len = 1, status_code = 200, logprobs_ok = true}
+    ];
+    #assert td_coalesce_dag(c_pbad1[..], pool[..], tr[..], ot[..], om[..], false).traj_count == 2 && tr[1].is_subagent;
+    c_pbad2 := c_pbad1;
+    c_pbad2[0].status_code = 200;
+    c_pbad2[0].comp_len = 0;
+    #assert td_coalesce_dag(c_pbad2[..], pool[..], tr[..], ot[..], om[..], false).traj_count == 2 && tr[1].is_subagent;
+
+    // Implicit parent_call_id == 0 with non-200 status or comp_len == 0
+    c_noext := c_pbad1;
+    c_noext[1].parent_call_id = 0;
+    r_ne := td_coalesce_dag(c_noext[..], pool[..], tr[..], ot[..], om[..], false);
+    #assert r_ne.status == TdStatus.ok && r_ne.traj_count == 2 && tr[1].is_compacted_root;
+    c_zero_comp := c_noext;
+    c_zero_comp[0].status_code = 200;
+    c_zero_comp[0].comp_len = 0;
+    #assert td_coalesce_dag(c_zero_comp[..], pool[..], tr[..], ot[..], om[..], false).traj_count == 2;
+
+    // Different session_id
+    c_sess := c_noext;
+    c_sess[0].status_code = 200;
+    c_sess[1].session_id = 2;
+    r_sess := td_coalesce_dag(c_sess[..], pool[..], tr[..], ot[..], om[..], false);
+    #assert r_sess.status == TdStatus.ok && r_sess.traj_count == 2 && !tr[1].is_compacted_root;
+    c_sess[1].parent_call_id = 1;
+    #assert td_coalesce_dag(c_sess[..], pool[..], tr[..], ot[..], om[..], false).status == TdStatus.bad_parent;
+
+    // Prefix mismatch at a[0], b[0], b[1], and c_len < ab_len vs c_len == ab_len
+    p_mis := [10] s32.[1, 2, 3, 4, 9, 2, 3, 4, 5, 6];
+    #assert !td_prefix_match(p_mis[..], 0, 2, 2, 2, 4, 5);
+    p_mis_b0 := [10] s32.[1, 2, 3, 4, 1, 2, 9, 4, 5, 6];
+    #assert !td_prefix_match(p_mis_b0[..], 0, 2, 2, 2, 4, 5);
+    p_mis_b1 := [10] s32.[1, 2, 3, 4, 1, 2, 3, 9, 5, 6];
+    #assert !td_prefix_match(p_mis_b1[..], 0, 2, 2, 2, 4, 5);
+    #assert !td_prefix_match(p_mis_b1[..], 0, 2, 2, 2, 4, 3);
+    p_exact := [8] s32.[1, 2, 3, 4, 1, 2, 3, 4];
+    #assert td_prefix_match(p_exact[..], 0, 2, 2, 2, 4, 4);
+
+    // Atomic refusals
+    ot[0] = -77; om[0] = 77; tr[0] = TdTrajectory.{session_id = 77};
+    #assert td_coalesce_dag(c2[..], pool[..], tr[..], ot[..], om[..], true).status == TdStatus.alias;
+    #assert td_coalesce_dag(c2[0..<0], pool[..], tr[..], ot[..], om[..], false).status == TdStatus.shape;
+    big_calls: [TD_MAX_CALLS + 1] TdCall;
+    for i: 0..<big_calls.count {
+        big_calls[i] = TdCall.{call_id = i + 1, session_id = 1, prompt_off = 0, prompt_len = 1, comp_off = 0, comp_len = 0, status_code = 200};
+    }
+    big_tr: [TD_MAX_CALLS + 1] TdTrajectory;
+    big_ot: [TD_MAX_CALLS + 1] s32;
+    big_om: [TD_MAX_CALLS + 1] u8;
+    #assert td_coalesce_dag(big_calls[0..<TD_MAX_CALLS], pool[..], big_tr[..], big_ot[..], big_om[..], false).status == TdStatus.ok;
+    #assert td_coalesce_dag(big_calls[..], pool[..], big_tr[..], big_ot[..], big_om[..], false).status == TdStatus.shape;
+
+    bad := c2[0];
+    bad.call_id = 0; #assert !td_call_spans_valid(bad, 12);
+    bad = c2[0]; bad.session_id = 0; #assert !td_call_spans_valid(bad, 12);
+    bad = c2[0]; bad.agent_branch = -1; #assert !td_call_spans_valid(bad, 12);
+    bad = c2[0]; bad.parent_call_id = -1; #assert !td_call_spans_valid(bad, 12);
+    bad = c2[0]; bad.obs_bytes = -1; #assert !td_call_spans_valid(bad, 12);
+    bad = c2[0]; bad.prompt_off = -1; #assert !td_call_spans_valid(bad, 12);
+    bad = c2[0]; bad.prompt_len = 0; #assert !td_call_spans_valid(bad, 12);
+    bad = c2[0]; bad.prompt_off = 11; bad.prompt_len = 2; #assert !td_call_spans_valid(bad, 12);
+    bad = c2[0]; bad.prompt_off = 10; bad.prompt_len = 2; #assert td_call_spans_valid(bad, 12);
+    bad = c2[0]; bad.comp_off = -1; #assert !td_call_spans_valid(bad, 12);
+    bad = c2[0]; bad.comp_len = -1; #assert !td_call_spans_valid(bad, 12);
+    bad = c2[0]; bad.comp_off = 11; bad.comp_len = 2; #assert !td_call_spans_valid(bad, 12);
+    bad = c2[0]; bad.comp_off = 10; bad.comp_len = 2; #assert td_call_spans_valid(bad, 12);
+    bad_arr := [1] TdCall.[TdCall.{call_id = 0, session_id = 1, prompt_off = 0, prompt_len = 1}];
+    #assert td_coalesce_dag(bad_arr[..], pool[..], tr[..], ot[..], om[..], false).status == TdStatus.shape;
+
+    dup := c2; dup[1].call_id = 10;
+    #assert td_coalesce_dag(dup[..], pool[..], tr[..], ot[..], om[..], false).status == TdStatus.duplicate_call;
+    bp := c2; bp[0].parent_call_id = 999;
+    #assert td_coalesce_dag(bp[..], pool[..], tr[..], ot[..], om[..], false).status == TdStatus.bad_parent;
+
+    ot[0] = -77; om[0] = 77; tr[0] = TdTrajectory.{session_id = 77};
+    #assert td_coalesce_dag(c_noext[..], pool[..], tr[0..<1], ot[..], om[..], false).status == TdStatus.capacity;
+    #assert td_coalesce_dag(c2[..], pool[..], tr[..], ot[0..<5], om[..], false).status == TdStatus.capacity;
+    #assert td_coalesce_dag(c2[..], pool[..], tr[..], ot[..], om[0..<5], false).status == TdStatus.capacity;
+    #assert ot[0] == -77 && om[0] == 77 && tr[0].session_id == 77;
+}
+
+#test "Ch 136 independent token-only assistant mask auditor proves zero supervision on system, user, tool_response, tool_result, and effort=off scaffolds" {
+    spec := td_test_spec(false, true);
+    toks := [40] s32.[
+        100, 102, 10, 201, 101,
+        100, 103, 10, 202, 101,
+        100, 104, 10, 106, 301, 107, 108, 302, 109, 110, 401, 111, 112, 402, 113, 303, 101,
+        100, 105, 10, 501, 101,
+        100, 104, 10, 106, 601, 107, 602, 101
+    ];
+    want := [40] u8.[
+        0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0,
+        0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1,
+        0, 0, 0, 0, 0,
+        0, 0, 0, 0, 1, 1, 1, 1
+    ];
+
+    derived: [40] u8;
+    for i: 0..<40 { derived[i] = 99; } // pre-dirty so check_claimed=false -> true is caught!
+    #assert td_derive_assistant_mask(toks[..], spec, derived[..]) == TdHygiene.clean;
+    for i: 0..<40 { #assert derived[i] == want[i]; }
+    #assert td_verify_assistant_mask(toks[..], want[..], spec) == TdHygiene.clean;
+
+    for i: 0..<40 {
+        tampered := want;
+        tampered[i] = 1 - tampered[i];
+        #assert td_verify_assistant_mask(toks[..], tampered[..], spec) == TdHygiene.mask_mismatch;
+    }
+    bad_val := want; bad_val[14] = 2;
+    #assert td_verify_assistant_mask(toks[..], bad_val[..], spec) == TdHygiene.mask_mismatch;
+
+    // Separate <tool_response> only turn (kills in_env_obs = 1 -> 2!)
+    toks_tr1 := [10] s32.[100, 104, 10, 106, 301, 107, 110, 401, 111, 101];
+    want_tr1 := [10] u8.[0, 0, 0, 0, 1, 1, 0, 0, 0, 1];
+    #assert td_verify_assistant_mask(toks_tr1[..], want_tr1[..], spec) == TdHygiene.clean;
+    // Prefilled <think> followed by a second illegal <think> in same turn (kills saw_think = true removal!)
+    toks_2th := [10] s32.[100, 104, 10, 106, 301, 107, 106, 302, 107, 101];
+    #assert td_derive_assistant_mask(toks_2th[..], spec, derived[..]) == TdHygiene.unclosed_think;
+    // Assistant turn with prefill_think_open=true where model started without <think> and later emitted <think> (kills asst_hdr_step = body removal!)
+    toks_noth := [8] s32.[100, 104, 10, 602, 106, 301, 107, 101];
+    want_noth := [8] u8.[0, 0, 0, 1, 1, 1, 1, 1];
+    #assert td_verify_assistant_mask(toks_noth[..], want_noth[..], spec) == TdHygiene.clean;
+
+    // Causal next-token targets including n=1, n=2, and bad mask at index 0
+    targets: [40] s32;
+    #assert td_build_targets(toks[..], want[..], targets[..]) == TdStatus.ok;
+    #assert targets[13] == 301 && targets[18] == -1 && targets[24] == 303 && targets[25] == 101 && targets[26] == -1 && targets[39] == -1;
+    t1_tok := [2] s32.[77, 88]; t1_m := [2] u8.[0, 1]; t1_out := [2] s32.[99, 99];
+    #assert td_build_targets(t1_tok[0..<1], t1_m[0..<1], t1_out[0..<1]) == TdStatus.ok && t1_out[0] == -1;
+    #assert td_build_targets(t1_tok[..], t1_m[..], t1_out[..]) == TdStatus.ok && t1_out[0] == 88 && t1_out[1] == -1;
+    bad_m0 := [2] u8.[2, 0];
+    #assert td_build_targets(t1_tok[..], bad_m0[..], t1_out[..]) == TdStatus.shape;
+    #assert td_build_targets(toks[0..<0], want[..], targets[..]) == TdStatus.shape;
+    #assert td_build_targets(toks[..], want[0..<39], targets[..]) == TdStatus.capacity;
+    #assert td_build_targets(toks[..], want[..], targets[0..<39]) == TdStatus.capacity;
+
+    // effort_off mode
+    spec_off := td_test_spec(true, true);
+    toks_off := [8] s32.[100, 104, 10, 106, 107, 602, 101, 10];
+    want_off := [8] u8.[0, 0, 0, 0, 0, 1, 1, 0];
+    d_off: [8] u8;
+    #assert td_derive_assistant_mask(toks_off[..], spec_off, d_off[..]) == TdHygiene.clean;
+    for i: 0..<8 { #assert d_off[i] == want_off[i]; }
+    toks_off_bad := [8] s32.[100, 104, 10, 106, 601, 107, 602, 101];
+    #assert td_derive_assistant_mask(toks_off_bad[..], spec_off, d_off[..]) == TdHygiene.unclosed_think;
+
+    // Raw mode: 2-turn conversation where BOTH assistant turns generate <think>...</think> (kills saw_think = false at im_end!)
+    spec_raw := td_test_spec(false, false);
+    toks_raw2 := [14] s32.[100, 104, 106, 601, 107, 602, 101, 100, 104, 106, 603, 107, 604, 101];
+    want_raw2 := [14] u8.[0, 0, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1];
+    d_raw2: [14] u8;
+    #assert td_derive_assistant_mask(toks_raw2[..], spec_raw, d_raw2[..]) == TdHygiene.clean;
+    for i: 0..<14 { #assert d_raw2[i] == want_raw2[i]; }
+    // Also raw mode with newline right after role_assistant vs without newline
+    toks_raw_nl := [6] s32.[100, 104, 10, 10, 602, 101];
+    want_raw_nl := [6] u8.[0, 0, 0, 1, 1, 1];
+    #assert td_verify_assistant_mask(toks_raw_nl[..], want_raw_nl[..], spec_raw) == TdHygiene.clean;
+
+    spec_raw_off := td_test_spec(true, false);
+    #assert td_derive_assistant_mask(toks_raw2[0..<7], spec_raw_off, d_raw2[..]) == TdHygiene.unclosed_think;
+
+    // 1-token minimal clean stream (outside turn ordinary token -> mask = 0, kills tokens.count < 1 -> <= 1!)
+    tok1 := [1] s32.[42]; m1 := [1] u8.[0]; o1: [1] u8;
+    #assert td_derive_assistant_mask(tok1[..], spec_raw, o1[..]) == TdHygiene.clean && o1[0] == 0;
+    #assert td_verify_assistant_mask(tok1[..], m1[..], spec_raw) == TdHygiene.clean;
+
+    // Token-level structural violations
+    u1 := [5] s32.[100, 104, 106, 601, 101];
+    #assert td_derive_assistant_mask(u1[..], spec_raw, d_off[..]) == TdHygiene.unclosed_think;
+    u2 := [4] s32.[100, 104, 106, 601];
+    #assert td_derive_assistant_mask(u2[..], spec_raw, d_off[..]) == TdHygiene.unclosed_think;
+    u3 := [4] s32.[100, 104, 107, 101];
+    #assert td_derive_assistant_mask(u3[..], spec_raw, d_off[..]) == TdHygiene.unclosed_think;
+    u4 := [7] s32.[100, 104, 106, 107, 106, 107, 101];
+    #assert td_derive_assistant_mask(u4[..], spec_raw, d_off[..]) == TdHygiene.unclosed_think;
+    u5 := [1] s32.[106];
+    #assert td_derive_assistant_mask(u5[..], spec_raw, d_off[..]) == TdHygiene.unclosed_think;
+    u6 := [1] s32.[107];
+    #assert td_derive_assistant_mask(u6[..], spec_raw, d_off[..]) == TdHygiene.unclosed_think;
+    u7 := [1] s32.[108];
+    #assert td_derive_assistant_mask(u7[..], spec_raw, d_off[..]) == TdHygiene.leaked_markup;
+    u8s := [1] s32.[109];
+    #assert td_derive_assistant_mask(u8s[..], spec_raw, d_off[..]) == TdHygiene.leaked_markup;
+    u8e := [1] s32.[101];
+    #assert td_derive_assistant_mask(u8e[..], spec_raw, d_off[..]) == TdHygiene.leaked_markup;
+    u9 := [3] s32.[100, 999, 101];
+    #assert td_derive_assistant_mask(u9[..], spec_raw, d_off[..]) == TdHygiene.leaked_markup;
+    u9b := [4] s32.[100, 103, 100, 101];
+    #assert td_derive_assistant_mask(u9b[..], spec_raw, d_off[..]) == TdHygiene.leaked_markup;
+    u10 := [5] s32.[100, 104, 108, 108, 101];
+    #assert td_derive_assistant_mask(u10[..], spec_raw, d_off[..]) == TdHygiene.leaked_markup;
+    u11 := [4] s32.[100, 104, 109, 101];
+    #assert td_derive_assistant_mask(u11[..], spec_raw, d_off[..]) == TdHygiene.leaked_markup;
+    u12 := [4] s32.[100, 104, 108, 101];
+    #assert td_derive_assistant_mask(u12[..], spec_raw, d_off[..]) == TdHygiene.leaked_markup;
+    u13 := [4] s32.[100, 104, 110, 101];
+    #assert td_derive_assistant_mask(u13[..], spec_raw, d_off[..]) == TdHygiene.leaked_markup;
+    u14 := [4] s32.[100, 104, 112, 101];
+    #assert td_derive_assistant_mask(u14[..], spec_raw, d_off[..]) == TdHygiene.leaked_markup;
+    u15 := [4] s32.[100, 104, 111, 101];
+    #assert td_derive_assistant_mask(u15[..], spec_raw, d_off[..]) == TdHygiene.leaked_markup;
+    u16 := [4] s32.[100, 104, 113, 101];
+    #assert td_derive_assistant_mask(u16[..], spec_raw, d_off[..]) == TdHygiene.leaked_markup;
+    u17 := [4] s32.[100, 104, 100, 101];
+    #assert td_derive_assistant_mask(u17[..], spec_raw, d_off[..]) == TdHygiene.leaked_markup;
+    u18 := [3] s32.[100, 104, 601];
+    #assert td_derive_assistant_mask(u18[..], spec_raw, d_off[..]) == TdHygiene.leaked_markup;
+    u21 := [5] s32.[100, 104, 106, 100, 107];
+    #assert td_derive_assistant_mask(u21[..], spec_raw, d_off[..]) == TdHygiene.unclosed_think;
+    #assert td_derive_assistant_mask(u5[0..<0], spec_raw, d_off[..]) == TdHygiene.mask_mismatch;
+    #assert td_derive_assistant_mask(toks_raw2[..], spec_raw, d_raw2[0..<13]) == TdHygiene.mask_mismatch;
+    #assert td_verify_assistant_mask(u5[0..<0], want_raw2[..], spec_raw) == TdHygiene.mask_mismatch;
+    #assert td_verify_assistant_mask(toks_raw2[..], want_raw2[0..<13], spec_raw) == TdHygiene.mask_mismatch;
+}
+
+#test "markup hygiene scanner and 8-stage gate catch unclosed <think>, <｜DSML｜ calls>, <ctrl3>, leaked <tool_call>, obs overflow, and mark sandbox_dead unscorable" {
+    #assert td_starts_at("abc", 0, "abc") && td_starts_at("zabc", 1, "abc") && !td_starts_at("ab", 0, "abc") && !td_starts_at("abd", 0, "abc");
+    #assert td_scan_markup_text("Clean final answer.", false) == TdHygiene.clean;
+    #assert td_scan_markup_text("<think></think>", false) == TdHygiene.clean;
+    #assert td_scan_markup_text("  \n<think>\nCheck invariants.\n</think>\nDone!", false) == TdHygiene.clean;
+    #assert td_scan_markup_text("<tool_call><function=></function></tool_call>", true) == TdHygiene.clean;
+    #assert td_scan_markup_text("<tool_call><function=x></function></tool_call>", true) == TdHygiene.clean;
+    good_tc := "<think>Plan edit.</think>\nLet's inspect the file.\n<tool_call>\n<function=read_file>\n<parameter=path>\na.coax\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=bash>\n</function>\n</tool_call>\n  ";
+    #assert td_scan_markup_text(good_tc, true) == TdHygiene.clean;
+    #assert td_scan_markup_text(good_tc, false) == TdHygiene.leaked_markup;
+
+    // Test every forbidden tag BOTH at offset 0 AND at offset > 0!
+    #assert td_scan_markup_text("<｜DSML｜ calls>", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("x<｜DSML｜function_calls>", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("<|DSML|invoke>", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("x<|DSML|invoke>", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("<ctrl3>next", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("x<ctrl3>", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("<|im_start|>user", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("x<|im_start|>", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("<tool_response>ok", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("x<tool_response>", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("</tool_response>", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("x</tool_response>", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("<tool_result>ok", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("x<tool_result>", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("</tool_result>", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("x</tool_result>", true) == TdHygiene.leaked_markup;
+
+    // Unclosed / malformed <think> (including non-ws at index 0 vs index 1 before <think>, and </think> at index 0)
+    #assert td_scan_markup_text("<think>truncated reasoning without close", true) == TdHygiene.unclosed_think;
+    #assert td_scan_markup_text("</think>", true) == TdHygiene.unclosed_think;
+    #assert td_scan_markup_text("x</think>", true) == TdHygiene.unclosed_think;
+    #assert td_scan_markup_text("x<think>ok</think>", true) == TdHygiene.unclosed_think;
+    #assert td_scan_markup_text(" x<think>ok</think>", true) == TdHygiene.unclosed_think;
+    #assert td_scan_markup_text("<think><think>bad</think>", true) == TdHygiene.unclosed_think;
+    #assert td_scan_markup_text("<think>ok</think></think>", true) == TdHygiene.unclosed_think;
+
+    // Leaked / malformed <tool_call> (including exact short tail "<tool_call><function=x></function></tool_call>x" and exact length 10 tail "<tool_call><function=x></function></tool_call>0123456789")
+    #assert td_scan_markup_text("Unclosed <tool_call>\n<function=x>\n</function>", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("</tool_call>", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("</tool_call><tool_call><function=x></function></tool_call>", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("<tool_call>raw json without function tag</tool_call>", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("<tool_call><function=x>no close</tool_call>", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("<tool_call>no open</function></tool_call>", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("<tool_call></function><function=x></tool_call>", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("<tool_call><tool_call><function=x></function></tool_call>", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("<tool_call><function=x></function></tool_call>x", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("<tool_call><function=x></function></tool_call>0123456789", true) == TdHygiene.leaked_markup;
+    #assert td_scan_markup_text("<tool_call><function=x></function></tool_call>0123456789a", true) == TdHygiene.leaked_markup;
+
+    #assert !td_is_ascii_ws(8) && td_is_ascii_ws(9) && td_is_ascii_ws(13) && !td_is_ascii_ws(14) && !td_is_ascii_ws(31) && td_is_ascii_ws(32) && !td_is_ascii_ws(33);
+
+    spec := td_test_spec(false, true);
+    toks := [12] s32.[100, 103, 10, 202, 101, 100, 104, 10, 106, 601, 107, 101];
+    mask := [12] u8.[0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1];
+    base_t := TdTrajectory.{
+        session_id = 1,
+        root_call_id = 1,
+        leaf_call_id = 1,
+        token_off = 0,
+        token_len = 12,
+        turn_count = 1,
+        comp_tokens = 3,
+        supervised_tokens = 3,
+        max_obs_tokens = 64,
+        max_obs_bytes = 4096,
+        last_status_code = 200,
+        sandbox_dead = false
+    };
+
+    g_ok := td_hygiene_gate(base_t, toks[..], mask[..], "<think>ok</think>", true, 64, TD_MAX_OBS_BYTES_CAP, 1, 3, true, spec);
+    #assert g_ok.status == TdStatus.ok && g_ok.verdict == PtVerdict.admitted && g_ok.hygiene == TdHygiene.clean;
+    #assert g_ok.advantage_weight == 1.0 && g_ok.supervised_tokens == 3;
+
+    // Minimal boundary: max_obs_tokens == 1, max_obs_bytes == 1, token_len == 1, mask[0] == 1 vs mask[0] == 2!
+    t_min := TdTrajectory.{token_off = 0, token_len = 1, turn_count = 1, comp_tokens = 1, max_obs_tokens = 1, max_obs_bytes = 1, last_status_code = 200};
+    tok_min := [1] s32.[42]; mask_min := [1] u8.[1]; mask_bad0 := [1] u8.[2];
+    #assert td_hygiene_gate(t_min, tok_min[..], mask_min[..], "ok", false, 1, 1, -1, 0, false, spec).verdict == PtVerdict.admitted;
+    #assert td_hygiene_gate(t_min, tok_min[..], mask_bad0[..], "ok", false, 1, 1, -1, 0, false, spec).hygiene == TdHygiene.mask_mismatch;
+
+    t_dead := base_t; t_dead.sandbox_dead = true;
+    g_dead := td_hygiene_gate(t_dead, toks[..], mask[..], "<think>unclosed", true, 64, 4096, 1, 3, true, spec);
+    #assert g_dead.status == TdStatus.ok && g_dead.verdict == PtVerdict.unscorable && g_dead.hygiene == TdHygiene.sandbox_dead && g_dead.advantage_weight == 0.0;
+
+    t_http := base_t; t_http.last_status_code = 400;
+    g_http := td_hygiene_gate(t_http, toks[..], mask[..], "<think>ok</think>", true, 64, 4096, 1, 3, true, spec);
+    #assert g_http.verdict == PtVerdict.unscorable && g_http.hygiene == TdHygiene.http_error && g_http.advantage_weight == 0.0;
+
+    g_atif1 := td_hygiene_gate(base_t, toks[..], mask[..], "<think>ok</think>", true, 64, 4096, 2, 3, true, spec);
+    #assert g_atif1.verdict == PtVerdict.unscorable && g_atif1.hygiene == TdHygiene.atif_mismatch && g_atif1.advantage_weight == 0.0;
+    g_atif2 := td_hygiene_gate(base_t, toks[..], mask[..], "<think>ok</think>", true, 64, 4096, 1, 4, true, spec);
+    #assert g_atif2.verdict == PtVerdict.unscorable && g_atif2.hygiene == TdHygiene.atif_mismatch;
+    g_atif0 := td_hygiene_gate(base_t, toks[..], mask[..], "<think>ok</think>", true, 64, 4096, 0, 3, true, spec);
+    #assert g_atif0.verdict == PtVerdict.unscorable && g_atif0.hygiene == TdHygiene.atif_mismatch;
+
+    g_obst := td_hygiene_gate(base_t, toks[..], mask[..], "<think>ok</think>", true, 63, 4096, 1, 3, true, spec);
+    #assert g_obst.verdict == PtVerdict.rejected && g_obst.hygiene == TdHygiene.obs_overflow && g_obst.advantage_weight == 0.0;
+    g_obsb := td_hygiene_gate(base_t, toks[..], mask[..], "<think>ok</think>", true, 64, 4095, 1, 3, true, spec);
+    #assert g_obsb.verdict == PtVerdict.rejected && g_obsb.hygiene == TdHygiene.obs_overflow;
+
+    g_mk := td_hygiene_gate(base_t, toks[..], mask[..], "<｜DSML｜ calls>", true, 64, 4096, 1, 3, true, spec);
+    #assert g_mk.verdict == PtVerdict.rejected && g_mk.hygiene == TdHygiene.leaked_markup && g_mk.advantage_weight == 0.0;
+
+    bad_m := mask; bad_m[3] = 1;
+    g_mm := td_hygiene_gate(base_t, toks[..], bad_m[..], "<think>ok</think>", true, 64, 4096, 1, 3, true, spec);
+    #assert g_mm.verdict == PtVerdict.rejected && g_mm.hygiene == TdHygiene.mask_mismatch;
+
+    zero_m: [12] u8;
+    g_emp := td_hygiene_gate(base_t, toks[..], zero_m[..], "<think>ok</think>", true, 64, 4096, 1, 3, false, spec);
+    #assert g_emp.verdict == PtVerdict.rejected && g_emp.hygiene == TdHygiene.empty_assistant;
+
+    padded_toks := [14] s32.[999, 999, 100, 103, 10, 202, 101, 100, 104, 10, 106, 601, 107, 101];
+    padded_mask := [14] u8.[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1];
+    off_t := base_t; off_t.token_off = 2;
+    #assert td_hygiene_gate(off_t, padded_toks[..], padded_mask[..], "<think>ok</think>", true, 64, 4096, 1, 3, true, spec).verdict == PtVerdict.admitted;
+
+    // Shape guards including token_off = 2, token_len = 2 on tokens[0..<3] (2 > 3 - 2, kills `-` -> `+`!)
+    #assert td_hygiene_gate(base_t, toks[..], mask[..], "ok", true, 0, 4096, 1, 3, false, spec).status == TdStatus.shape;
+    #assert td_hygiene_gate(base_t, toks[..], mask[..], "ok", true, 64, 0, 1, 3, false, spec).status == TdStatus.shape;
+    #assert td_hygiene_gate(base_t, toks[..], mask[..], "ok", true, 64, TD_MAX_OBS_BYTES_CAP + 1, 1, 3, false, spec).status == TdStatus.shape;
+    bt := base_t; bt.token_off = -1;
+    #assert td_hygiene_gate(bt, toks[..], mask[..], "ok", true, 64, 4096, 1, 3, false, spec).status == TdStatus.shape;
+    bt = base_t; bt.token_len = 0;
+    #assert td_hygiene_gate(bt, toks[..], mask[..], "ok", true, 64, 4096, 1, 3, false, spec).status == TdStatus.shape;
+    bt = TdTrajectory.{token_off = 2, token_len = 2, last_status_code = 200};
+    #assert td_hygiene_gate(bt, toks[0..<3], mask[0..<4], "ok", true, 64, 4096, -1, 0, false, spec).status == TdStatus.shape;
+    #assert td_hygiene_gate(bt, toks[0..<4], mask[0..<3], "ok", true, 64, 4096, -1, 0, false, spec).status == TdStatus.shape;
+}
