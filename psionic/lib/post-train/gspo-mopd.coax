@@ -1,0 +1,1518 @@
+// Disaggregated async GSPO + TIS + OPSM + Keep Routing (R3) + MOPD sparse-KL
+// authority module (Issues #1184 P2 & #1185 P3):
+//   1. gm_group_advantages      : Dr.GRPO / GSPO group reward shaping with
+//                                 unscorable dead-sandbox exclusion, strict
+//                                 correctness-gated <=0.10 tool-efficiency bonus,
+//                                 and DAPO zero-variance group skip filter.
+//   2. gm_gspo_seq_loss         : Length-normalized sequence importance ratio
+//                                 s_i(theta) = exp(Delta_i), per-token async
+//                                 model_version staleness gate, asymmetric DAPO /
+//                                 CISPO + TIS bounds, OPSM off-policy masking, and
+//                                 non-negative Schulman k3 reference-KL + exact VJP.
+//   3. gm_verify_routing_replay : Keep Routing (R3) [T, n_layers, top_k] expert ID
+//                                 range & uniqueness gate (Qwen4 256/8, DeepSeek-V4.1
+//                                 384/6) + Keep Sampling Mask (top_p == 1.0) gate.
+//   4. gm_mopd_sparse_kl        : Temperature-scaled Forward KL / Reverse KL / JSD
+//                                 on-policy distillation over cached top-128 sparse
+//                                 teacher (token_id, logprob) tuples (768 B/tok)
+//                                 with explicit tail mass accounting.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/post-train/gspo-mopd.coax
+//   ./coax/bin/coax mutate psionic/lib/post-train/gspo-mopd.coax --changed origin/main
+#load "trace-dag.coax";
+#authority;
+
+GM_MAX_GROUP                :: 64;
+GM_MAX_EFF_BONUS            :: 0.10;
+GM_MAX_PARTIAL_WEIGHT       :: 0.50;
+GM_LOG_RATIO_CLAMP          :: 20.0;
+GM_MAX_EPS_HIGH             :: 10.0;
+GM_MAX_TIS_CAP              :: 100.0;
+
+// Canonical MoE routing replay dimensions (Qwen4-35B-A3B & DeepSeek-V4.1-Flash).
+GM_QWEN4_MOE_LAYERS         :: 40;
+GM_QWEN4_TOP_K              :: 8;
+GM_QWEN4_EXPERTS            :: 256;
+GM_DSV41_MOE_LAYERS         :: 40;
+GM_DSV41_TOP_K              :: 6;
+GM_DSV41_EXPERTS            :: 384;
+GM_MAX_LAYERS               :: 128;
+GM_MAX_TOP_K                :: 16;
+GM_MAX_EXPERTS              :: 1024;
+GM_MAX_ROUTE_TOKENS         :: 131072;
+
+// Sparse top-128 teacher cache geometry: 128 * (4B int32 id + 2B bf16 logprob) = 768 B/tok.
+GM_MOPD_MAX_K               :: 128;
+GM_MOPD_SPARSE_BYTES_128    :: 768;
+GM_MAX_TEMP                 :: 100.0;
+GM_PROB_SUM_TOL             :: 1.0 / 1024.0;
+GM_PROB_FLOOR               :: 1.0e-12;
+GM_MAX_TEACHERS             :: 16;
+
+GmStatus :: enum u8 {
+    ok;
+    shape;
+    capacity;
+    all_unscorable;
+    zero_variance_skipped;
+    empty_supervised;
+    stale_version;
+    truncated_sampling_refused;
+    expert_out_of_range;
+    duplicate_expert;
+    token_out_of_range;
+    duplicate_token;
+    invalid_distribution;
+}
+
+GmRollout :: struct {
+    verified_pass: bool;
+    partial_test_score: f64;
+    tool_calls_used: int;
+    target_tool_budget: int;
+    verdict: PtVerdict;
+}
+
+GmGroupResult :: struct {
+    status: GmStatus;
+    group_active: bool;
+    valid_count: int;
+    unscorable_count: int;
+    mean_reward: f64;
+    std_reward: f64;
+}
+
+GmGspoConfig :: struct {
+    trainer_version: int;
+    max_staleness_tau: int;
+    eps_low: f64;
+    eps_high: f64;
+    tis_cap: f64;
+    opsm_kl_cap: f64;
+    beta_kl: f64;
+    opsm_neg_adv_only: bool;
+    cispo_detached: bool;
+}
+
+GmGspoResult :: struct {
+    status: GmStatus;
+    opsm_masked: bool;
+    supervised_tokens: int;
+    max_version_lag: int;
+    seq_log_ratio: f64;
+    seq_ratio: f64;
+    behav_kl: f64;
+    ref_kl: f64;
+    surrogate_loss: f64;
+    total_loss: f64;
+}
+
+GmRoutingReport :: struct {
+    status: GmStatus;
+    active_tokens: int;
+    checked_routes: int;
+    bad_token: int;
+    bad_layer: int;
+}
+
+GmDistillMode :: enum u8 {
+    forward_kl;
+    reverse_kl;
+    jsd;
+}
+
+GmSparseLogit :: struct {
+    token_id: s32;
+    logprob: f64;
+}
+
+GmMopdResult :: struct {
+    status: GmStatus;
+    loss: f64;
+    teacher_top_mass: f64;
+    teacher_tail_mass: f64;
+    student_top_mass: f64;
+    student_tail_mass: f64;
+}
+
+gm_f64_finite :: (x: f64) -> bool #export_c #effects(all) {
+    bits := f64_bits(x);
+    return ((bits >> 52) & 0x7ff) != 0x7ff;
+}
+
+gm_clamp_log_ratio :: (x: f64) -> f64 #effects(all) {
+    if x < -GM_LOG_RATIO_CLAMP { return -GM_LOG_RATIO_CLAMP; } // mutant: equivalent (continuous at -GM_LOG_RATIO_CLAMP)
+    if x > GM_LOG_RATIO_CLAMP { return GM_LOG_RATIO_CLAMP; }   // mutant: equivalent (continuous at +GM_LOG_RATIO_CLAMP)
+    return x;
+}
+
+// Numerically stable non-negative Bregman unit exp(u) - u - 1 >= 0:
+// switches to 3rd-order Taylor polynomial for |u| < 1e-4 to eliminate
+// catastrophic subtraction cancellation near u == 0 while preserving exact >= 0.
+gm_k3_unit :: (u: f64) -> f64 #effects(all) {
+    if abs(u) < 0.0001 {
+        return 0.5 * u * u * (1.0 + u / 3.0);
+    }
+    return exp(u) - u - 1.0;
+}
+
+// Pointwise Schulman k3 KL estimator D_KL^(k3)(pi_ref || pi_theta) >= 0.
+gm_schulman_k3_kl :: (logp_theta: f64, logp_ref: f64) -> f64 #export_c #effects(all) {
+    if !gm_f64_finite(logp_theta) || !gm_f64_finite(logp_ref) { return -1.0; }
+    d := gm_clamp_log_ratio(logp_ref - logp_theta);
+    return gm_k3_unit(d);
+}
+
+// ---------------------------------------------------------------------------
+// 1. Group Reward & Correctness-Gated Shaping (`gm_group_advantages`)
+// ---------------------------------------------------------------------------
+
+// Compute shaped rollout rewards and group-centered Dr.GRPO / GSPO (or std-scaled
+// GRPO) advantages for a G-trajectory prompt group:
+//   - PtVerdict.unscorable trajectories (dead sandboxes, HTTP 504, ATIF mismatch)
+//     are excluded from the group baseline and receive reward = 0, adv = 0, active = false.
+//   - PtVerdict.rejected trajectories (hygiene/markup violations) are scored as
+//     hard 0.0 failures (ignoring verified_pass / partial_test_score).
+//   - PtVerdict.admitted trajectories earn 1.0 + eff_bonus when verified_pass == true,
+//     where eff_bonus = eff_bonus_cap * max(0, target_tool_budget - tool_calls_used) / target_tool_budget
+//     is strictly capped at <= 0.10 and strictly 0.0 whenever verified_pass == false.
+//   - Zero-variance groups (all valid rewards equal, or <= 1 valid rollout) return
+//     GmStatus.zero_variance_skipped with group_active = false and zeroed advantages
+//     for DAPO dynamic sampling backfill.
+gm_group_advantages :: (
+    rollouts: [] const GmRollout,
+    eff_bonus_cap: f64,
+    partial_weight: f64,
+    dr_grpo_unscaled: bool,
+    std_eps: f64,
+    out_rewards: [] f64,
+    out_advantages: [] f64,
+    out_active: [] bool
+) -> GmGroupResult #export_c #effects(all) {
+    g := rollouts.count;
+    if g < 2 || g > GM_MAX_GROUP ||
+       !gm_f64_finite(eff_bonus_cap) || eff_bonus_cap < 0.0 || eff_bonus_cap > GM_MAX_EFF_BONUS ||
+       !gm_f64_finite(partial_weight) || partial_weight < 0.0 || partial_weight > GM_MAX_PARTIAL_WEIGHT ||
+       !gm_f64_finite(std_eps) || std_eps < 0.0 {
+        return GmGroupResult.{status = GmStatus.shape};
+    }
+    if out_rewards.count < g || out_advantages.count < g || out_active.count < g {
+        return GmGroupResult.{status = GmStatus.capacity};
+    }
+
+    staged_r: [GM_MAX_GROUP] f64;
+    staged_valid: [GM_MAX_GROUP] bool;
+    valid_count := 0;
+    unscorable_count := 0;
+    sum_r: f64 = 0.0;
+    first_r: f64 = 0.0;
+    has_diff := false;
+
+    for i: 0..<g {
+        ri := rollouts[i];
+        if !gm_f64_finite(ri.partial_test_score) ||
+           ri.partial_test_score < 0.0 || ri.partial_test_score > 1.0 ||
+           ri.tool_calls_used < 0 || ri.target_tool_budget < 0 {
+            return GmGroupResult.{status = GmStatus.shape};
+        }
+
+        if ri.verdict == PtVerdict.unscorable {
+            unscorable_count += 1;
+        } else {
+            r_val: f64 = 0.0;
+            if ri.verdict == PtVerdict.admitted {
+                if ri.verified_pass {
+                    eff_bonus: f64 = 0.0;
+                    if ri.target_tool_budget > 0 && ri.tool_calls_used < ri.target_tool_budget { // mutant: equivalent (tool_calls_used == target_tool_budget yields saved == 0 -> eff_bonus == 0.0)
+                        saved := ri.target_tool_budget - ri.tool_calls_used;
+                        eff_bonus = eff_bonus_cap * (f64(saved) / f64(ri.target_tool_budget));
+                    }
+                    r_val = 1.0 + eff_bonus;
+                } else {
+                    r_val = partial_weight * ri.partial_test_score;
+                }
+            }
+            staged_r[i] = r_val;
+            staged_valid[i] = true;
+            if valid_count == 0 {
+                first_r = r_val;
+            } else if r_val != first_r {
+                has_diff = true;
+            }
+            sum_r += r_val;
+            valid_count += 1;
+        }
+    }
+
+    for i: 0..<g {
+        out_rewards[i] = staged_r[i];
+    }
+
+    if valid_count == 0 {
+        for i: 0..<g {
+            out_advantages[i] = 0.0;
+            out_active[i] = false;
+        }
+        return GmGroupResult.{
+            status = GmStatus.all_unscorable,
+            group_active = false,
+            valid_count = 0,
+            unscorable_count = unscorable_count,
+            mean_reward = 0.0,
+            std_reward = 0.0
+        };
+    }
+
+    if !has_diff {
+        for i: 0..<g {
+            out_advantages[i] = 0.0;
+            out_active[i] = false;
+        }
+        return GmGroupResult.{
+            status = GmStatus.zero_variance_skipped,
+            group_active = false,
+            valid_count = valid_count,
+            unscorable_count = unscorable_count,
+            mean_reward = first_r,
+            std_reward = 0.0
+        };
+    }
+
+    mean_r := sum_r / f64(valid_count);
+    var_sum: f64 = 0.0;
+    for i: 0..<g {
+        if staged_valid[i] {
+            d := staged_r[i] - mean_r;
+            var_sum += d * d;
+        }
+    }
+    var_r := var_sum / f64(valid_count);
+    std_out := ifx dr_grpo_unscaled then sqrt(var_r) else sqrt(var_r + std_eps);
+
+    for i: 0..<g {
+        if staged_valid[i] {
+            diff := staged_r[i] - mean_r;
+            out_advantages[i] = ifx dr_grpo_unscaled then diff else diff / std_out;
+            out_active[i] = true;
+        } else {
+            out_advantages[i] = 0.0;
+            out_active[i] = false;
+        }
+    }
+
+    return GmGroupResult.{
+        status = GmStatus.ok,
+        group_active = true,
+        valid_count = valid_count,
+        unscorable_count = unscorable_count,
+        mean_reward = mean_r,
+        std_reward = std_out
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 2. Sequence-Level GSPO + TIS + OPSM Staleness & Off-Policy Gate
+// ---------------------------------------------------------------------------
+
+gm_gspo_seq_loss :: (
+    logp_theta: [] const f64,
+    logp_behav: [] const f64,
+    logp_ref: [] const f64,
+    mask: [] const u8,
+    token_versions: [] const int,
+    advantage: f64,
+    cfg: GmGspoConfig,
+    out_d_logp_theta: [] f64
+) -> GmGspoResult #export_c #effects(all) {
+    n := mask.count;
+    if n < 1 || cfg.trainer_version < 0 || cfg.max_staleness_tau < 0 ||
+       !gm_f64_finite(advantage) ||
+       !gm_f64_finite(cfg.eps_low) || cfg.eps_low <= 0.0 || cfg.eps_low >= 1.0 ||
+       !gm_f64_finite(cfg.eps_high) || cfg.eps_high <= 0.0 || cfg.eps_high > GM_MAX_EPS_HIGH ||
+       !gm_f64_finite(cfg.tis_cap) || cfg.tis_cap < 1.0 + cfg.eps_high || cfg.tis_cap > GM_MAX_TIS_CAP ||
+       !gm_f64_finite(cfg.opsm_kl_cap) || cfg.opsm_kl_cap <= 0.0 ||
+       !gm_f64_finite(cfg.beta_kl) || cfg.beta_kl < 0.0 {
+        return GmGspoResult.{status = GmStatus.shape};
+    }
+    if logp_theta.count < n || logp_behav.count < n || logp_ref.count < n ||
+       token_versions.count < n || out_d_logp_theta.count < n {
+        return GmGspoResult.{status = GmStatus.capacity};
+    }
+
+    sup_count := 0;
+    max_lag := 0;
+    for t: 0..<n {
+        mv := mask[t];
+        if mv > 1 || !gm_f64_finite(logp_theta[t]) ||
+           !gm_f64_finite(logp_behav[t]) || !gm_f64_finite(logp_ref[t]) {
+            return GmGspoResult.{status = GmStatus.shape};
+        }
+        if mv == 1 {
+            ver := token_versions[t];
+            if ver < 0 || ver > cfg.trainer_version {
+                return GmGspoResult.{status = GmStatus.shape};
+            }
+            lag := cfg.trainer_version - ver;
+            if lag > max_lag { max_lag = lag; } // mutant: equivalent (equal lag leaves max_lag unchanged)
+            sup_count += 1;
+        }
+    }
+
+    if sup_count == 0 {
+        return GmGspoResult.{status = GmStatus.empty_supervised};
+    }
+
+    if max_lag > cfg.max_staleness_tau {
+        for t: 0..<n { out_d_logp_theta[t] = 0.0; }
+        return GmGspoResult.{
+            status = GmStatus.stale_version,
+            supervised_tokens = sup_count,
+            max_version_lag = max_lag
+        };
+    }
+
+    inv_sup := 1.0 / f64(sup_count);
+    sum_diff: f64 = 0.0;
+    sum_behav_kl: f64 = 0.0;
+    sum_ref_kl: f64 = 0.0;
+
+    for t: 0..<n {
+        if mask[t] == 1 {
+            d_behav := logp_theta[t] - logp_behav[t];
+            sum_diff += d_behav;
+            sum_behav_kl += gm_k3_unit(gm_clamp_log_ratio(d_behav));
+            d_ref := gm_clamp_log_ratio(logp_ref[t] - logp_theta[t]);
+            sum_ref_kl += gm_k3_unit(d_ref);
+        }
+    }
+
+    raw_delta := sum_diff * inv_sup;
+    clamped := raw_delta < -GM_LOG_RATIO_CLAMP || raw_delta > GM_LOG_RATIO_CLAMP;
+    seq_delta := gm_clamp_log_ratio(raw_delta);
+    seq_ratio := exp(seq_delta);
+    behav_kl := sum_behav_kl * inv_sup;
+    ref_kl := sum_ref_kl * inv_sup;
+
+    opsm_gate := !cfg.opsm_neg_adv_only || advantage < 0.0;
+    if opsm_gate && behav_kl > cfg.opsm_kl_cap {
+        for t: 0..<n { out_d_logp_theta[t] = 0.0; }
+        return GmGspoResult.{
+            status = GmStatus.ok,
+            opsm_masked = true,
+            supervised_tokens = sup_count,
+            max_version_lag = max_lag,
+            seq_log_ratio = seq_delta,
+            seq_ratio = seq_ratio,
+            behav_kl = behav_kl,
+            ref_kl = ref_kl,
+            surrogate_loss = 0.0,
+            total_loss = 0.0
+        };
+    }
+
+    lo := 1.0 - cfg.eps_low;
+    hi := 1.0 + cfg.eps_high;
+    surr: f64 = 0.0;
+    d_surr_d_raw: f64 = 0.0;
+
+    if cfg.cispo_detached {
+        w_cispo := seq_ratio;
+        if w_cispo < lo { w_cispo = lo; } // mutant: equivalent (continuous at w_cispo == lo)
+        if w_cispo > hi { w_cispo = hi; } // mutant: equivalent (continuous at w_cispo == hi)
+        surr = w_cispo * advantage * seq_delta;
+        if !clamped {
+            d_surr_d_raw = w_cispo * advantage;
+        }
+    } else {
+        s_tis := seq_ratio;
+        tis_hit := false;
+        if s_tis > cfg.tis_cap {
+            s_tis = cfg.tis_cap;
+            tis_hit = true;
+        }
+        s_clip := s_tis;
+        if s_clip < lo { s_clip = lo; } // mutant: equivalent (continuous at s_clip == lo)
+        if s_clip > hi { s_clip = hi; } // mutant: equivalent (continuous at s_clip == hi)
+        u_unclipped := s_tis * advantage;
+        u_clipped := s_clip * advantage;
+        surr = u_unclipped;
+        if u_clipped < u_unclipped {
+            surr = u_clipped;
+        } else if !clamped && !tis_hit {
+            d_surr_d_raw = seq_ratio * advantage;
+        }
+    }
+
+    surrogate_loss := -surr;
+    total_loss := surrogate_loss + cfg.beta_kl * ref_kl;
+
+    for t: 0..<n {
+        if mask[t] == 1 {
+            diff_ref := logp_ref[t] - logp_theta[t];
+            d_ref_kl: f64 = 0.0;
+            if diff_ref > -GM_LOG_RATIO_CLAMP && diff_ref < GM_LOG_RATIO_CLAMP {
+                d_ref_kl = 1.0 - exp(diff_ref);
+            }
+            out_d_logp_theta[t] = (-d_surr_d_raw + cfg.beta_kl * d_ref_kl) * inv_sup;
+        } else {
+            out_d_logp_theta[t] = 0.0;
+        }
+    }
+
+    return GmGspoResult.{
+        status = GmStatus.ok,
+        opsm_masked = false,
+        supervised_tokens = sup_count,
+        max_version_lag = max_lag,
+        seq_log_ratio = seq_delta,
+        seq_ratio = seq_ratio,
+        behav_kl = behav_kl,
+        ref_kl = ref_kl,
+        surrogate_loss = surrogate_loss,
+        total_loss = total_loss
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 3. Keep Routing (R3) & Keep Sampling Mask (top_p == 1.0) Admission
+// ---------------------------------------------------------------------------
+
+// Verify captured rollout MoE routing table [seq_len, n_layers, top_k] and
+// uncensored rollout sampling support (top_p == 1.0, vocab_top_k <= 0) before
+// trainer forward/backward MoE expert replay.
+gm_verify_routing_replay :: (
+    routed_experts: [] const s32,
+    active_mask: [] const u8,
+    seq_len: int,
+    n_layers: int,
+    top_k: int,
+    n_experts: int,
+    rollout_top_p: f64,
+    rollout_vocab_top_k: int
+) -> GmRoutingReport #export_c #effects(all) {
+    if seq_len < 1 || seq_len > GM_MAX_ROUTE_TOKENS ||
+       n_layers < 1 || n_layers > GM_MAX_LAYERS ||
+       top_k < 1 || top_k > GM_MAX_TOP_K ||
+       n_experts < top_k || n_experts > GM_MAX_EXPERTS ||
+       !gm_f64_finite(rollout_top_p) || rollout_top_p <= 0.0 || rollout_top_p > 1.0 ||
+       rollout_vocab_top_k < -1 {
+        return GmRoutingReport.{status = GmStatus.shape, bad_token = -1, bad_layer = -1};
+    }
+
+    needed := seq_len * n_layers * top_k;
+    if active_mask.count < seq_len || routed_experts.count < needed {
+        return GmRoutingReport.{status = GmStatus.capacity, bad_token = -1, bad_layer = -1};
+    }
+
+    for t: 0..<seq_len {
+        if active_mask[t] > 1 {
+            return GmRoutingReport.{status = GmStatus.shape, bad_token = t, bad_layer = -1};
+        }
+    }
+
+    if rollout_top_p < 1.0 || rollout_vocab_top_k > 0 {
+        return GmRoutingReport.{
+            status = GmStatus.truncated_sampling_refused,
+            bad_token = -1,
+            bad_layer = -1
+        };
+    }
+
+    active_tokens := 0;
+    for t: 0..<seq_len {
+        if active_mask[t] == 1 {
+            active_tokens += 1;
+            for l: 0..<n_layers {
+                base := (t * n_layers + l) * top_k;
+                for k: 0..<top_k {
+                    eid := int(routed_experts[base + k]);
+                    if eid < 0 || eid >= n_experts {
+                        return GmRoutingReport.{
+                            status = GmStatus.expert_out_of_range,
+                            active_tokens = active_tokens,
+                            bad_token = t,
+                            bad_layer = l
+                        };
+                    }
+                    for prev: 0..<k {
+                        if int(routed_experts[base + prev]) == eid {
+                            return GmRoutingReport.{
+                                status = GmStatus.duplicate_expert,
+                                active_tokens = active_tokens,
+                                bad_token = t,
+                                bad_layer = l
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if active_tokens == 0 {
+        return GmRoutingReport.{status = GmStatus.empty_supervised, bad_token = -1, bad_layer = -1};
+    }
+
+    return GmRoutingReport.{
+        status = GmStatus.ok,
+        active_tokens = active_tokens,
+        checked_routes = active_tokens * n_layers * top_k,
+        bad_token = -1,
+        bad_layer = -1
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 4. MOPD Multi-Teacher Top-128 Sparse-Logit On-Policy Distillation
+// ---------------------------------------------------------------------------
+
+// Compute exact temperature-scaled Forward KL, Reverse KL (GKD / MOPD default),
+// or generalized JSD_beta distillation loss between student log-probabilities
+// (`student_logprobs` of length `vocab_size`) and cached sparse top-K (K <= 128)
+// teacher `(token_id, logprob)` tuples, explicitly accounting for residual tail
+// probability mass p_tail = max(0, 1 - sum_{k=1}^K exp(l_k)).
+gm_mopd_sparse_kl :: (
+    student_logprobs: [] const f64,
+    teacher_topk: [] const GmSparseLogit,
+    temperature: f64,
+    mode: GmDistillMode,
+    jsd_beta: f64
+) -> GmMopdResult #export_c #effects(all) {
+    vocab_size := student_logprobs.count;
+    k_count := teacher_topk.count;
+    if k_count < 1 || k_count > GM_MOPD_MAX_K || vocab_size < k_count ||
+       !gm_f64_finite(temperature) || temperature <= 0.0 || temperature > GM_MAX_TEMP ||
+       !gm_f64_finite(jsd_beta) {
+        return GmMopdResult.{status = GmStatus.shape};
+    }
+    if mode == GmDistillMode.jsd && (jsd_beta <= 0.0 || jsd_beta >= 1.0) {
+        return GmMopdResult.{status = GmStatus.shape};
+    }
+
+    t_sum: f64 = 0.0;
+    s_sum: f64 = 0.0;
+    for k: 0..<k_count {
+        tid := int(teacher_topk[k].token_id);
+        tlp := teacher_topk[k].logprob;
+        if tid < 0 || tid >= vocab_size {
+            return GmMopdResult.{status = GmStatus.token_out_of_range};
+        }
+        for prev: 0..<k {
+            if int(teacher_topk[prev].token_id) == tid {
+                return GmMopdResult.{status = GmStatus.duplicate_token};
+            }
+        }
+        slp := student_logprobs[tid];
+        if !gm_f64_finite(tlp) || !gm_f64_finite(slp) {
+            return GmMopdResult.{status = GmStatus.shape};
+        }
+        if tlp > 0.0 || slp > 0.0 {
+            return GmMopdResult.{status = GmStatus.invalid_distribution};
+        }
+        t_sum += exp(tlp);
+        s_sum += exp(slp);
+    }
+
+    if t_sum > 1.0 + GM_PROB_SUM_TOL || s_sum > 1.0 + GM_PROB_SUM_TOL {
+        return GmMopdResult.{status = GmStatus.invalid_distribution};
+    }
+
+    has_tail := vocab_size > k_count;
+    if !has_tail && (t_sum < 1.0 - GM_PROB_SUM_TOL || s_sum < 1.0 - GM_PROB_SUM_TOL) {
+        return GmMopdResult.{status = GmStatus.invalid_distribution};
+    }
+
+    p_tail_1: f64 = 0.0;
+    q_tail_1: f64 = 0.0;
+    if has_tail {
+        if t_sum < 1.0 { p_tail_1 = 1.0 - t_sum; } // mutant: equivalent (at t_sum == 1.0, 1.0 - t_sum == 0.0)
+        if s_sum < 1.0 { q_tail_1 = 1.0 - s_sum; } // mutant: equivalent (at s_sum == 1.0, 1.0 - s_sum == 0.0)
+    }
+
+    inv_temp := 1.0 / temperature;
+
+    w_t: [GM_MOPD_MAX_K + 1] f64;
+    w_s: [GM_MOPD_MAX_K + 1] f64;
+    z_t: f64 = 0.0;
+    z_s: f64 = 0.0;
+
+    for k: 0..<k_count {
+        tid := int(teacher_topk[k].token_id);
+        wt := exp(teacher_topk[k].logprob * inv_temp);
+        ws := exp(student_logprobs[tid] * inv_temp);
+        w_t[k] = wt;
+        w_s[k] = ws;
+        z_t += wt;
+        z_s += ws;
+    }
+
+    m_bins := k_count;
+    if has_tail {
+        log_v_tail := log(f64(vocab_size - k_count));
+        wt_tail := ifx p_tail_1 > 0.0 then exp(log_v_tail + (log(p_tail_1) - log_v_tail) * inv_temp) else 0.0;
+        ws_tail := ifx q_tail_1 > 0.0 then exp(log_v_tail + (log(q_tail_1) - log_v_tail) * inv_temp) else 0.0;
+        w_t[k_count] = wt_tail;
+        w_s[k_count] = ws_tail;
+        z_t += wt_tail;
+        z_s += ws_tail;
+        m_bins = k_count + 1;
+    }
+
+    denom_smooth := 1.0 + f64(m_bins) * GM_PROB_FLOOR;
+    raw_div: f64 = 0.0;
+    for m: 0..<m_bins {
+        p_m := (w_t[m] / z_t + GM_PROB_FLOOR) / denom_smooth;
+        q_m := (w_s[m] / z_s + GM_PROB_FLOOR) / denom_smooth;
+        if mode == GmDistillMode.forward_kl {
+            raw_div += p_m * gm_k3_unit(log(q_m) - log(p_m));
+        } else if mode == GmDistillMode.reverse_kl {
+            raw_div += q_m * gm_k3_unit(log(p_m) - log(q_m));
+        } else {
+            m_mix := jsd_beta * p_m + (1.0 - jsd_beta) * q_m;
+            raw_div += jsd_beta * p_m * gm_k3_unit(log(m_mix) - log(p_m)) +
+                       (1.0 - jsd_beta) * q_m * gm_k3_unit(log(m_mix) - log(q_m));
+        }
+    }
+
+    t_tail_mass := ifx has_tail then w_t[k_count] / z_t else 0.0;
+    s_tail_mass := ifx has_tail then w_s[k_count] / z_s else 0.0;
+
+    return GmMopdResult.{
+        status = GmStatus.ok,
+        loss = raw_div * temperature * temperature,
+        teacher_top_mass = 1.0 - t_tail_mass,
+        teacher_tail_mass = t_tail_mass,
+        student_top_mass = 1.0 - s_tail_mass,
+        student_tail_mass = s_tail_mass
+    };
+}
+
+// Combine per-specialist MOPD distillation losses across M domain teachers
+// (e.g., SWE + Terminal + Coax + Base Replay) under validated simplex weights.
+gm_mopd_combine_teachers :: (
+    teacher_losses: [] const f64,
+    teacher_weights: [] const f64
+) -> GmMopdResult #export_c #effects(all) {
+    m := teacher_losses.count;
+    if m < 1 || m > GM_MAX_TEACHERS {
+        return GmMopdResult.{status = GmStatus.shape};
+    }
+    if teacher_weights.count < m {
+        return GmMopdResult.{status = GmStatus.capacity};
+    }
+    w_sum: f64 = 0.0;
+    for i: 0..<m {
+        li := teacher_losses[i];
+        wi := teacher_weights[i];
+        if !gm_f64_finite(li) || !gm_f64_finite(wi) {
+            return GmMopdResult.{status = GmStatus.shape};
+        }
+        if li < 0.0 || wi < 0.0 {
+            return GmMopdResult.{status = GmStatus.invalid_distribution};
+        }
+        w_sum += wi;
+    }
+    if abs(w_sum - 1.0) > GM_PROB_SUM_TOL {
+        return GmMopdResult.{status = GmStatus.invalid_distribution};
+    }
+    blended: f64 = 0.0;
+    for i: 0..<m {
+        blended += (teacher_weights[i] / w_sum) * teacher_losses[i];
+    }
+    return GmMopdResult.{
+        status = GmStatus.ok,
+        loss = blended,
+        teacher_top_mass = 1.0,
+        student_top_mass = 1.0
+    };
+}
+
+// ---------------------------------------------------------------------------
+// #test and #forall authority proofs
+// ---------------------------------------------------------------------------
+
+#forall "Schulman k3 KL estimator is strictly non-negative across logprob grids and zero iff equal" a:0..<9,b:0..<9 {
+    grid := [9] f64.[-50.0, -20.0, -4.0, -1.0, -0.25, -0.00001, -0.00000001, -0.000000000001, 0.0];
+    lp_theta := grid[a];
+    lp_ref := grid[b];
+    kl := gm_schulman_k3_kl(lp_theta, lp_ref);
+    #assert kl >= 0.0;
+    if a == b {
+        #assert kl == 0.0;
+    } else {
+        #assert kl > 0.0;
+    }
+}
+
+#test "gm_f64_finite and gm_schulman_k3_kl bit-level & Taylor/clamp boundaries" {
+    pos_inf := 1.0e308 * 10.0;
+    neg_inf := -pos_inf;
+    nan_val := pos_inf - pos_inf;
+    big_fin := 1.35e308; // exponent 0x7fe with bit 51 == 1 (kills >> 52 -> >> 51)
+    #assert gm_f64_finite(0.0) && gm_f64_finite(-0.0) && gm_f64_finite(big_fin) && gm_f64_finite(-big_fin);
+    #assert !gm_f64_finite(pos_inf) && !gm_f64_finite(neg_inf) && !gm_f64_finite(nan_val);
+    #assert gm_schulman_k3_kl(pos_inf, -1.0) == -1.0;
+    #assert gm_schulman_k3_kl(-1.0, neg_inf) == -1.0;
+
+    // Exact 3rd-order Taylor value at u = +3e-5 and u = -3e-5, plus exact switchover u == 1e-4!
+    kp := gm_schulman_k3_kl(-1.00003, -1.0);
+    km := gm_schulman_k3_kl(-0.99997, -1.0);
+    k_sw := gm_schulman_k3_kl(-0.0001, 0.0);
+    #assert abs(kp - 4.500045e-10) < 1.0e-15 && abs(km - 4.499955e-10) < 1.0e-15 && kp > km;
+    #assert k_sw == exp(0.0001) - 0.0001 - 1.0;
+
+    // Clamp saturation at +-20.0
+    k_hi20 := gm_schulman_k3_kl(-21.0, -1.0);
+    k_hi30 := gm_schulman_k3_kl(-31.0, -1.0);
+    k_lo20 := gm_schulman_k3_kl(-1.0, -21.0);
+    k_lo30 := gm_schulman_k3_kl(-1.0, -31.0);
+    #assert k_hi20 == k_hi30 && abs(k_hi20 - (exp(20.0) - 21.0)) < 1.0e-4;
+    #assert k_lo20 == k_lo30 && abs(k_lo20 - (exp(-20.0) + 19.0)) < 1.0e-12;
+}
+
+#forall "group advantages: zero eff bonus on failures, <=0.10 cap on passes, unscorable invariance, and DAPO skip" mask_bits:0..<16,dead_extra:0..<3 {
+    // 4 scorable trajectories + `dead_extra` unscorable dead-sandbox trajectories
+    grp: [6] GmRollout;
+    for i: 0..<4 {
+        pass_i := ((mask_bits >> i) & 1) == 1;
+        // Alternate tool calls (0 vs 5 out of 10) ONLY when all 4 pass? Keep tool_calls_used = 4 so all-pass tests pure DAPO skip first,
+        // and test tool-efficiency tie-breaking separately too!
+        grp[i] = GmRollout.{
+            verified_pass = pass_i,
+            partial_test_score = 0.8,
+            tool_calls_used = 0, // premature 0-tool attempt on failures MUST still get 0.0 bonus!
+            target_tool_budget = 10,
+            verdict = PtVerdict.admitted
+        };
+    }
+    for d: 0..<dead_extra {
+        grp[4 + d] = GmRollout.{
+            verified_pass = false,
+            partial_test_score = 0.0,
+            tool_calls_used = 9,
+            target_tool_budget = 10,
+            verdict = PtVerdict.unscorable
+        };
+    }
+    g_n := 4 + dead_extra;
+    rew: [6] f64;
+    adv: [6] f64;
+    act: [6] bool;
+    res := gm_group_advantages(grp[0..<g_n], GM_MAX_EFF_BONUS, 0.0, true, 0.0, rew[..], adv[..], act[..]);
+    #assert res.valid_count == 4 && res.unscorable_count == dead_extra;
+
+    // Every failed trajectory has exact reward 0.0 despite 0 tool calls & 0.8 partial_test_score (when partial_weight == 0);
+    // every passed trajectory has reward in [1.0, 1.10].
+    for i: 0..<4 {
+        if grp[i].verified_pass {
+            #assert rew[i] >= 1.0 && rew[i] <= 1.0 + GM_MAX_EFF_BONUS + 1.0e-15;
+        } else {
+            #assert rew[i] == 0.0;
+        }
+    }
+    // Unscorable trajectories always get reward = 0, adv = 0, active = false.
+    for d: 0..<dead_extra {
+        #assert rew[4 + d] == 0.0 && adv[4 + d] == 0.0 && !act[4 + d];
+    }
+
+    if mask_bits == 0 || mask_bits == 15 {
+        // DAPO dynamic filter: all-fail (0) and uniform all-pass (15) skip cleanly!
+        #assert res.status == GmStatus.zero_variance_skipped && !res.group_active && res.std_reward == 0.0;
+        for i: 0..<g_n { #assert adv[i] == 0.0 && !act[i]; }
+    } else {
+        #assert res.status == GmStatus.ok && res.group_active && res.std_reward > 0.0;
+        sum_adv: f64 = 0.0;
+        for i: 0..<4 {
+            #assert act[i];
+            sum_adv += adv[i];
+        }
+        #assert abs(sum_adv) < 1.0e-12;
+        // Verify unscorable invariance: advantages of the 4 valid rollouts are bit-identical to dead_extra == 0!
+        rew0: [4] f64; adv0: [4] f64; act0: [4] bool;
+        res0 := gm_group_advantages(grp[0..<4], GM_MAX_EFF_BONUS, 0.0, true, 0.0, rew0[..], adv0[..], act0[..]);
+        #assert res.mean_reward == res0.mean_reward && res.std_reward == res0.std_reward;
+        for i: 0..<4 { #assert adv[i] == adv0[i]; }
+    }
+}
+
+#test "gm_group_advantages: efficiency tie-breaking on all-pass groups, rejected hygiene zeroing, partial credit, std scaling, and atomic refusals" {
+    // 1. All-pass group with distinct tool calls (2 vs 6 out of 10, cap 0.10):
+    //    r0 = 1.0 + 0.10*(8/10) = 1.08, r1 = 1.0 + 0.10*(4/10) = 1.04, r2 = 1.0 + 0.0 (12 >= 10), r3 = unscorable!
+    //    Valid 3 rewards = [1.08, 1.04, 1.00] -> mean = 1.04 -> unscaled adv = [+0.04, 0.0, -0.04]!
+    g4 := [4] GmRollout.[
+        GmRollout.{verified_pass = true, partial_test_score = 1.0, tool_calls_used = 2, target_tool_budget = 10, verdict = PtVerdict.admitted},
+        GmRollout.{verified_pass = true, partial_test_score = 1.0, tool_calls_used = 6, target_tool_budget = 10, verdict = PtVerdict.admitted},
+        GmRollout.{verified_pass = true, partial_test_score = 1.0, tool_calls_used = 12, target_tool_budget = 10, verdict = PtVerdict.admitted},
+        GmRollout.{verified_pass = false, partial_test_score = 0.0, tool_calls_used = 1, target_tool_budget = 10, verdict = PtVerdict.unscorable}
+    ];
+    rew: [4] f64; adv: [4] f64; act: [4] bool;
+    rew[3] = 77.0; adv[3] = 77.0; act[3] = true;
+    r_eff := gm_group_advantages(g4[..], 0.10, 0.0, true, 0.0, rew[..], adv[..], act[..]);
+    #assert r_eff.status == GmStatus.ok && r_eff.group_active && r_eff.valid_count == 3 && r_eff.unscorable_count == 1;
+    #assert abs(rew[0] - 1.08) < 1.0e-12 && abs(rew[1] - 1.04) < 1.0e-12 && abs(rew[2] - 1.00) < 1.0e-12 && rew[3] == 0.0;
+    #assert abs(r_eff.mean_reward - 1.04) < 1.0e-12 && abs(adv[0] - 0.04) < 1.0e-12 && abs(adv[1]) < 1.0e-12 && abs(adv[2] + 0.04) < 1.0e-12;
+    #assert act[0] && act[1] && act[2] && !act[3] && adv[3] == 0.0;
+
+    // 2. target_tool_budget == 0 disables efficiency bonus cleanly even when verified_pass && tool_calls_used == 0.
+    g_nobud := [2] GmRollout.[
+        GmRollout.{verified_pass = true, partial_test_score = 1.0, tool_calls_used = 0, target_tool_budget = 0, verdict = PtVerdict.admitted},
+        GmRollout.{verified_pass = false, partial_test_score = 0.8, tool_calls_used = 0, target_tool_budget = 10, verdict = PtVerdict.admitted}
+    ];
+    // With partial_weight = 0.50: r0 = 1.0, r1 = 0.50 * 0.8 = 0.40 (strictly 0.0 eff bonus on failed r1!)
+    // Also test scaled GRPO (dr_grpo_unscaled = false) with std_eps = 0.16:
+    // mean = 0.70, var = 0.09, std = sqrt(0.09 + 0.16) = 0.50 -> adv = [+0.60, -0.60]!
+    r_sc := gm_group_advantages(g_nobud[..], 0.10, 0.50, false, 0.16, rew[..], adv[..], act[..]);
+    #assert r_sc.status == GmStatus.ok && abs(rew[0] - 1.0) < 1.0e-12 && abs(rew[1] - 0.40) < 1.0e-12;
+    #assert abs(r_sc.std_reward - 0.50) < 1.0e-12 && abs(adv[0] - 0.60) < 1.0e-12 && abs(adv[1] + 0.60) < 1.0e-12;
+
+    // 3. PtVerdict.rejected forces reward = 0.0 even if verified_pass == true and partial_test_score == 1.0!
+    g_rej := [2] GmRollout.[
+        GmRollout.{verified_pass = true, partial_test_score = 1.0, tool_calls_used = 1, target_tool_budget = 5, verdict = PtVerdict.admitted},
+        GmRollout.{verified_pass = true, partial_test_score = 1.0, tool_calls_used = 1, target_tool_budget = 5, verdict = PtVerdict.rejected}
+    ];
+    r_rej := gm_group_advantages(g_rej[..], 0.10, 0.50, true, 0.0, rew[..], adv[..], act[..]);
+    #assert r_rej.status == GmStatus.ok && abs(rew[0] - 1.08) < 1.0e-12 && rew[1] == 0.0 && adv[0] > 0.0 && adv[1] < 0.0;
+
+    // 4. IEEE-754 non-dyadic 3-element identical reward [1.07, 1.07, 1.07] + 1 unscorable skips cleanly!
+    g_ulp := [4] GmRollout.[
+        GmRollout.{verified_pass = true, tool_calls_used = 3, target_tool_budget = 10, verdict = PtVerdict.admitted},
+        GmRollout.{verified_pass = true, tool_calls_used = 3, target_tool_budget = 10, verdict = PtVerdict.admitted},
+        GmRollout.{verified_pass = true, tool_calls_used = 3, target_tool_budget = 10, verdict = PtVerdict.admitted},
+        GmRollout.{verdict = PtVerdict.unscorable}
+    ];
+    rew[0] = 99.0; adv[0] = 99.0; act[0] = true;
+    r_ulp := gm_group_advantages(g_ulp[..], 0.10, 0.0, false, 0.0, rew[..], adv[..], act[..]);
+    #assert r_ulp.status == GmStatus.zero_variance_skipped && !r_ulp.group_active && r_ulp.valid_count == 3;
+    #assert abs(r_ulp.mean_reward - 1.07) < 1.0e-12 && r_ulp.std_reward == 0.0;
+    for i: 0..<4 { #assert adv[i] == 0.0 && !act[i]; }
+
+    // 5. All-unscorable group & single-valid-survivor group.
+    g_dead2 := [2] GmRollout.[GmRollout.{verdict = PtVerdict.unscorable}, GmRollout.{verdict = PtVerdict.unscorable}];
+    adv[0] = 7.0; act[0] = true;
+    r_dead := gm_group_advantages(g_dead2[..], 0.10, 0.0, true, 0.0, rew[..], adv[..], act[..]);
+    #assert r_dead.status == GmStatus.all_unscorable && !r_dead.group_active && r_dead.valid_count == 0 && r_dead.unscorable_count == 2;
+    #assert adv[0] == 0.0 && !act[0] && adv[1] == 0.0 && !act[1];
+
+    g_one := [2] GmRollout.[GmRollout.{verified_pass = true, verdict = PtVerdict.admitted}, GmRollout.{verdict = PtVerdict.unscorable}];
+    r_one := gm_group_advantages(g_one[..], 0.0, 0.0, true, 0.0, rew[..], adv[..], act[..]);
+    #assert r_one.status == GmStatus.zero_variance_skipped && r_one.valid_count == 1 && r_one.mean_reward == 1.0 && !act[0];
+
+    // 6. Max group size boundary (GM_MAX_GROUP = 64 ok, 65 shape) and atomic refusal preservation.
+    big_g: [65] GmRollout;
+    big_r: [65] f64; big_a: [65] f64; big_act: [65] bool;
+    for i: 0..<65 {
+        big_g[i] = GmRollout.{verified_pass = (i % 2 == 0), verdict = PtVerdict.admitted};
+    }
+    #assert gm_group_advantages(big_g[0..<GM_MAX_GROUP], 0.0, 0.0, true, 0.0, big_r[..], big_a[..], big_act[..]).status == GmStatus.ok;
+    #assert gm_group_advantages(big_g[0..<65], 0.0, 0.0, true, 0.0, big_r[..], big_a[..], big_act[..]).status == GmStatus.shape;
+
+    rew[0] = -42.0; adv[0] = -42.0; act[0] = true;
+    pos_inf := 1.0e308 * 10.0;
+    #assert gm_group_advantages(g_nobud[0..<1], 0.05, 0.0, true, 0.0, rew[..], adv[..], act[..]).status == GmStatus.shape;
+    #assert gm_group_advantages(g_nobud[..], -0.001, 0.0, true, 0.0, rew[..], adv[..], act[..]).status == GmStatus.shape;
+    #assert gm_group_advantages(g_nobud[..], 0.1001, 0.0, true, 0.0, rew[..], adv[..], act[..]).status == GmStatus.shape;
+    #assert gm_group_advantages(g_nobud[..], pos_inf, 0.0, true, 0.0, rew[..], adv[..], act[..]).status == GmStatus.shape;
+    #assert gm_group_advantages(g_nobud[..], 0.05, -0.01, true, 0.0, rew[..], adv[..], act[..]).status == GmStatus.shape;
+    #assert gm_group_advantages(g_nobud[..], 0.05, 0.5001, true, 0.0, rew[..], adv[..], act[..]).status == GmStatus.shape;
+    #assert gm_group_advantages(g_nobud[..], 0.05, pos_inf, true, 0.0, rew[..], adv[..], act[..]).status == GmStatus.shape;
+    #assert gm_group_advantages(g_nobud[..], 0.05, 0.0, true, -0.01, rew[..], adv[..], act[..]).status == GmStatus.shape;
+    #assert gm_group_advantages(g_nobud[..], 0.05, 0.0, true, pos_inf, rew[..], adv[..], act[..]).status == GmStatus.shape;
+    #assert gm_group_advantages(g_nobud[..], 0.05, 0.0, true, 0.0, rew[0..<1], adv[..], act[..]).status == GmStatus.capacity;
+    #assert gm_group_advantages(g_nobud[..], 0.05, 0.0, true, 0.0, rew[..], adv[0..<1], act[..]).status == GmStatus.capacity;
+    #assert gm_group_advantages(g_nobud[..], 0.05, 0.0, true, 0.0, rew[..], adv[..], act[0..<1]).status == GmStatus.capacity;
+
+    bad_r := g_nobud; bad_r[1].partial_test_score = -0.01;
+    #assert gm_group_advantages(bad_r[..], 0.05, 0.0, true, 0.0, rew[..], adv[..], act[..]).status == GmStatus.shape;
+    bad_r = g_nobud; bad_r[1].partial_test_score = 1.01;
+    #assert gm_group_advantages(bad_r[..], 0.05, 0.0, true, 0.0, rew[..], adv[..], act[..]).status == GmStatus.shape;
+    bad_r = g_nobud; bad_r[1].partial_test_score = pos_inf;
+    #assert gm_group_advantages(bad_r[..], 0.05, 0.0, true, 0.0, rew[..], adv[..], act[..]).status == GmStatus.shape;
+    bad_r = g_nobud; bad_r[1].tool_calls_used = -1;
+    #assert gm_group_advantages(bad_r[..], 0.05, 0.0, true, 0.0, rew[..], adv[..], act[..]).status == GmStatus.shape;
+    bad_r = g_nobud; bad_r[1].target_tool_budget = -1;
+    #assert gm_group_advantages(bad_r[..], 0.05, 0.0, true, 0.0, rew[..], adv[..], act[..]).status == GmStatus.shape;
+    // Verify atomic refusal left caller outputs untouched!
+    #assert rew[0] == -42.0 && adv[0] == -42.0 && act[0];
+}
+
+#test "gm_gspo_seq_loss: length-normalized GSPO ratio, asymmetric DAPO/CISPO, TIS, OPSM, staleness gate, and central FD VJP" {
+    cfg := GmGspoConfig.{
+        trainer_version = 10,
+        max_staleness_tau = 2,
+        eps_low = 0.20,
+        eps_high = 0.28,
+        tis_cap = 2.0,
+        opsm_kl_cap = 5.0,
+        beta_kl = 0.04,
+        opsm_neg_adv_only = true,
+        cispo_detached = false
+    };
+
+    // 4 tokens: t=0 prompt (mask=0), t=1,2 assistant (mask=1), t=3 tool_response (mask=0).
+    // Prompt/tool tokens carry arbitrary old versions & logprobs that MUST NOT affect sequence ratio or staleness!
+    mask := [4] u8.[0, 1, 1, 0];
+    vers := [4] int.[0, 10, 8, 0]; // active lags: 0 and 2 <= max_staleness_tau=2!
+    lp_behav := [4] f64.[-9.0, -1.0, -1.2, -9.0];
+    lp_ref   := [4] f64.[-9.0, -1.1, -1.0, -9.0];
+
+    // Case A: Unclipped positive advantage (Delta = (+0.10 + 0.10)/2 = +0.10, s = exp(0.10) = 1.10517 < 1.28)
+    lp_th := [4] f64.[-3.0, -0.9, -1.1, -4.0];
+    grad := [4] f64.[99.0, 99.0, 99.0, 99.0];
+    grad_tmp: [4] f64;
+    res_a := gm_gspo_seq_loss(lp_th[..], lp_behav[..], lp_ref[..], mask[..], vers[..], 0.75, cfg, grad[..]);
+    #assert res_a.status == GmStatus.ok && !res_a.opsm_masked && res_a.supervised_tokens == 2 && res_a.max_version_lag == 2;
+    #assert abs(res_a.seq_log_ratio - 0.10) < 1.0e-12 && abs(res_a.seq_ratio - exp(0.10)) < 1.0e-12;
+    want_bkl := gm_k3_unit(0.10);
+    want_rkl := 0.5 * (gm_k3_unit(-0.20) + gm_k3_unit(0.10));
+    #assert abs(res_a.behav_kl - want_bkl) < 1.0e-12 && abs(res_a.ref_kl - want_rkl) < 1.0e-12;
+    #assert grad[0] == 0.0 && grad[3] == 0.0;
+
+    eps_fd := 1.0e-6;
+    for t: 0..<4 {
+        lp_p := lp_th; lp_m := lp_th;
+        lp_p[t] += eps_fd; lp_m[t] -= eps_fd;
+        rp := gm_gspo_seq_loss(lp_p[..], lp_behav[..], lp_ref[..], mask[..], vers[..], 0.75, cfg, grad_tmp[..]);
+        rm := gm_gspo_seq_loss(lp_m[..], lp_behav[..], lp_ref[..], mask[..], vers[..], 0.75, cfg, grad_tmp[..]);
+        fd := (rp.total_loss - rm.total_loss) / (2.0 * eps_fd);
+        #assert abs(grad[t] - fd) < 1.0e-8;
+    }
+
+    // Case B: Asymmetric DAPO Clip-Higher verification!
+    // Set Delta = +0.22 -> s = exp(0.22) = 1.246077: UNCLIPPED under eps_high = 0.28 (1.28), would clip under symmetric 0.20!
+    lp_dapo := [4] f64.[-3.0, -0.78, -0.98, -4.0];
+    cfg_nk := cfg; cfg_nk.beta_kl = 0.0;
+    r_dapo := gm_gspo_seq_loss(lp_dapo[..], lp_behav[..], lp_ref[..], mask[..], vers[..], 1.0, cfg_nk, grad[..]);
+    #assert r_dapo.status == GmStatus.ok && abs(r_dapo.surrogate_loss + exp(0.22)) < 1.0e-12 && grad[1] < -0.60;
+
+    // Above 1 + eps_high = 1.28 (Delta = +0.35 -> s = 1.41907 > 1.28) with A > 0: clipped at -1.28 * A, surr grad == 0!
+    lp_hi := [4] f64.[-3.0, -0.65, -0.85, -4.0];
+    r_hi := gm_gspo_seq_loss(lp_hi[..], lp_behav[..], lp_ref[..], mask[..], vers[..], 1.0, cfg, grad[..]);
+    #assert abs(r_hi.surrogate_loss + 1.28) < 1.0e-12;
+    for t: 1..<3 {
+        lp_p := lp_hi; lp_m := lp_hi;
+        lp_p[t] += eps_fd; lp_m[t] -= eps_fd;
+        rp := gm_gspo_seq_loss(lp_p[..], lp_behav[..], lp_ref[..], mask[..], vers[..], 1.0, cfg, grad_tmp[..]);
+        rm := gm_gspo_seq_loss(lp_m[..], lp_behav[..], lp_ref[..], mask[..], vers[..], 1.0, cfg, grad_tmp[..]);
+        #assert abs(grad[t] - (rp.total_loss - rm.total_loss) / (2.0 * eps_fd)) < 1.0e-8;
+    }
+
+    // Below 1 - eps_low = 0.80 (Delta = -0.35 -> s = 0.70469 < 0.80) with A = -1.0: clipped at +0.80, surr grad == 0!
+    lp_lo := [4] f64.[-3.0, -1.35, -1.55, -4.0];
+    r_lo := gm_gspo_seq_loss(lp_lo[..], lp_behav[..], lp_ref[..], mask[..], vers[..], -1.0, cfg_nk, grad[..]);
+    #assert abs(r_lo.surrogate_loss - 0.80) < 1.0e-12 && grad[1] == 0.0 && grad[2] == 0.0;
+
+    // Case C: TIS dual-clip truncation when A < 0 and s > tis_cap (Delta = +0.80 -> s = 2.2255 > tis_cap = 2.0):
+    // Standard PPO would leave s=2.2255 unclipped for A=-1.0; TIS truncates at tis_cap=2.0 with zero surrogate gradient!
+    lp_tis := [4] f64.[-3.0, -0.20, -0.40, -4.0];
+    cfg_tis := cfg_nk; cfg_tis.opsm_kl_cap = 10.0;
+    r_tis := gm_gspo_seq_loss(lp_tis[..], lp_behav[..], lp_ref[..], mask[..], vers[..], -1.0, cfg_tis, grad[..]);
+    #assert abs(r_tis.surrogate_loss - 2.0) < 1.0e-12 && grad[1] == 0.0 && grad[2] == 0.0;
+    // Whereas between hi=1.28 and tis_cap=2.0 (Delta = +0.40 -> s = 1.4918 < 2.0) and exact endpoint s == tis_cap == 2.0:
+    lp_mid := [4] f64.[-3.0, -0.60, -0.80, -4.0];
+    r_mid := gm_gspo_seq_loss(lp_mid[..], lp_behav[..], lp_ref[..], mask[..], vers[..], -1.0, cfg_tis, grad[..]);
+    #assert abs(r_mid.surrogate_loss - exp(0.40)) < 1.0e-12 && abs(grad[1] - 0.5 * exp(0.40)) < 1.0e-12;
+    lp_tis_eq := [4] f64.[-3.0, -1.0 + log(2.0), -1.2 + log(2.0), -4.0];
+    r_tis_eq := gm_gspo_seq_loss(lp_tis_eq[..], lp_behav[..], lp_ref[..], mask[..], vers[..], -1.0, cfg_tis, grad[..]);
+    #assert abs(r_tis_eq.surrogate_loss - 2.0) < 1.0e-12 && abs(grad[1] - 1.0) < 1.0e-12;
+
+    // Case D: CISPO detached importance weight keeps REINFORCE gradient alive even when s > hi!
+    cfg_cispo := cfg_nk; cfg_cispo.cispo_detached = true;
+    r_cispo := gm_gspo_seq_loss(lp_hi[..], lp_behav[..], lp_ref[..], mask[..], vers[..], 1.0, cfg_cispo, grad[..]);
+    // w_cispo = 1.28, seq_delta = 0.35 -> surr = 1.28 * 0.35 = 0.448, grad = -1.28 / 2 = -0.64!
+    #assert abs(r_cispo.surrogate_loss + 0.448) < 1.0e-12 && abs(grad[1] + 0.64) < 1.0e-12 && abs(grad[2] + 0.64) < 1.0e-12;
+
+    // Case E: OPSM off-policy sequence masking!
+    cfg_opsm := cfg; cfg_opsm.opsm_kl_cap = 0.02; // behav_kl at Delta=0.35 is ~0.068 > 0.02
+    // With opsm_neg_adv_only = true: A > 0 is NOT masked, A == 0 is NOT masked, A < 0 IS masked!
+    #assert !gm_gspo_seq_loss(lp_hi[..], lp_behav[..], lp_ref[..], mask[..], vers[..], 1.0, cfg_opsm, grad[..]).opsm_masked;
+    r_opsm_z := gm_gspo_seq_loss(lp_hi[..], lp_behav[..], lp_ref[..], mask[..], vers[..], 0.0, cfg_opsm, grad[..]);
+    #assert !r_opsm_z.opsm_masked && r_opsm_z.total_loss > 0.0;
+    grad[0] = 5.0; grad[1] = 5.0;
+    r_opsm_m := gm_gspo_seq_loss(lp_hi[..], lp_behav[..], lp_ref[..], mask[..], vers[..], -0.5, cfg_opsm, grad[..]);
+    #assert r_opsm_m.status == GmStatus.ok && r_opsm_m.opsm_masked && r_opsm_m.total_loss == 0.0 && r_opsm_m.surrogate_loss == 0.0;
+    for t: 0..<4 { #assert grad[t] == 0.0; }
+    // With opsm_neg_adv_only = false: A > 0 IS masked too! Also check exact boundary behav_kl == opsm_kl_cap!
+    cfg_opsm_all := cfg_opsm; cfg_opsm_all.opsm_neg_adv_only = false;
+    #assert gm_gspo_seq_loss(lp_hi[..], lp_behav[..], lp_ref[..], mask[..], vers[..], 1.0, cfg_opsm_all, grad[..]).opsm_masked;
+    cfg_opsm_eq := cfg_opsm_all; cfg_opsm_eq.opsm_kl_cap = r_opsm_m.behav_kl;
+    #assert !gm_gspo_seq_loss(lp_hi[..], lp_behav[..], lp_ref[..], mask[..], vers[..], -1.0, cfg_opsm_eq, grad[..]).opsm_masked;
+
+    // Case F: Overflow clamp boundaries (+-20.0 vs +-25.0) on both sequence Delta and ref_kl!
+    m1 := [1] u8.[1]; v1 := [1] int.[10];
+    b0 := [1] f64.[-25.0];
+    th_p20 := [1] f64.[-5.0];  // raw_delta = +20.0 (unclamped endpoint!)
+    th_p25 := [1] f64.[0.0];   // raw_delta = +25.0 (clamped!)
+    th_m20 := [1] f64.[-45.0]; // raw_delta = -20.0 (unclamped endpoint!)
+    th_m25 := [1] f64.[-50.0]; // raw_delta = -25.0 (clamped!)
+    cfg_clamp := cfg; cfg_clamp.beta_kl = 0.5; cfg_clamp.opsm_kl_cap = 1.0e12; cfg_clamp.cispo_detached = true;
+    g1: [1] f64;
+    // CISPO at raw_delta = +20 vs +25 and -20 vs -25 (with ref = th so d_ref_kl = 0):
+    c_p20 := gm_gspo_seq_loss(th_p20[..], b0[..], th_p20[..], m1[..], v1[..], 1.0, cfg_clamp, g1[..]);
+    #assert c_p20.seq_log_ratio == 20.0 && abs(g1[0] + 1.28) < 1.0e-12;
+    c_p25 := gm_gspo_seq_loss(th_p25[..], b0[..], th_p25[..], m1[..], v1[..], 1.0, cfg_clamp, g1[..]);
+    #assert c_p25.seq_log_ratio == 20.0 && g1[0] == 0.0;
+    c_m20 := gm_gspo_seq_loss(th_m20[..], b0[..], th_m20[..], m1[..], v1[..], 1.0, cfg_clamp, g1[..]);
+    #assert c_m20.seq_log_ratio == -20.0 && abs(g1[0] + 0.80) < 1.0e-12;
+    c_m25 := gm_gspo_seq_loss(th_m25[..], b0[..], th_m25[..], m1[..], v1[..], 1.0, cfg_clamp, g1[..]);
+    #assert c_m25.seq_log_ratio == -20.0 && g1[0] == 0.0;
+    // diff_ref clamp endpoints: diff_ref = +-20.0 (outside (-20, 20) -> d_ref_kl == 0) vs +-19.5 (inside -> nonzero)!
+    ref_at_p20 := [1] f64.[-25.0]; th_at_0 := [1] f64.[-45.0]; // diff_ref = +20.0
+    _ = gm_gspo_seq_loss(th_at_0[..], th_at_0[..], ref_at_p20[..], m1[..], v1[..], 0.0, cfg_clamp, g1[..]);
+    #assert g1[0] == 0.0;
+    _ = gm_gspo_seq_loss(ref_at_p20[..], ref_at_p20[..], th_at_0[..], m1[..], v1[..], 0.0, cfg_clamp, g1[..]);
+    #assert g1[0] == 0.0;
+    ref_in := [1] f64.[-25.5]; // diff_ref = +19.5 (inside!)
+    _ = gm_gspo_seq_loss(th_at_0[..], th_at_0[..], ref_in[..], m1[..], v1[..], 0.0, cfg_clamp, g1[..]);
+    #assert g1[0] < -1.0e7;
+    _ = gm_gspo_seq_loss(ref_in[..], ref_in[..], th_at_0[..], m1[..], v1[..], 0.0, cfg_clamp, g1[..]);
+    #assert abs(g1[0] - 0.5 * (1.0 - exp(-19.5))) < 1.0e-12;
+
+    // Case G: Async staleness gate & all validation error paths!
+    vers_stale := [4] int.[0, 10, 7, 0]; // lag = 10 - 7 = 3 > 2!
+    grad[0] = 9.0; grad[1] = 9.0;
+    r_st := gm_gspo_seq_loss(lp_th[..], lp_behav[..], lp_ref[..], mask[..], vers_stale[..], 1.0, cfg, grad[..]);
+    #assert r_st.status == GmStatus.stale_version && r_st.max_version_lag == 3 && r_st.supervised_tokens == 2 && grad[0] == 0.0 && grad[1] == 0.0;
+
+    // trainer_version = 0, max_staleness_tau = 0, ver = 0 boundary:
+    cfg_v0 := cfg; cfg_v0.trainer_version = 0; cfg_v0.max_staleness_tau = 0;
+    v_zero := [1] int.[0];
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v_zero[..], 0.0, cfg_v0, g1[..]).status == GmStatus.ok;
+    v_neg := [1] int.[-1]; v_fut := [1] int.[11];
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v_neg[..], 0.0, cfg, g1[..]).status == GmStatus.shape;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v_fut[..], 0.0, cfg, g1[..]).status == GmStatus.shape;
+
+    m_empty := [2] u8.[0, 0];
+    #assert gm_gspo_seq_loss(lp_th[0..<2], lp_behav[0..<2], lp_ref[0..<2], m_empty[..], vers[0..<2], 1.0, cfg, grad[..]).status == GmStatus.empty_supervised;
+    m_bad := [1] u8.[2];
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m_bad[..], v1[..], 1.0, cfg, g1[..]).status == GmStatus.shape;
+
+    pos_inf := 1.0e308 * 10.0;
+    bad_f := [1] f64.[pos_inf];
+    #assert gm_gspo_seq_loss(lp_th[0..<0], lp_behav[..], lp_ref[..], mask[0..<0], vers[..], 1.0, cfg, grad[..]).status == GmStatus.shape;
+    #assert gm_gspo_seq_loss(bad_f[..], th_p20[..], th_p20[..], m1[..], v1[..], 1.0, cfg, g1[..]).status == GmStatus.shape;
+    #assert gm_gspo_seq_loss(th_p20[..], bad_f[..], th_p20[..], m1[..], v1[..], 1.0, cfg, g1[..]).status == GmStatus.shape;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], bad_f[..], m1[..], v1[..], 1.0, cfg, g1[..]).status == GmStatus.shape;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v1[..], pos_inf, cfg, g1[..]).status == GmStatus.shape;
+
+    c_bad := cfg; c_bad.trainer_version = -1;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v1[..], 1.0, c_bad, g1[..]).status == GmStatus.shape;
+    c_bad = cfg; c_bad.max_staleness_tau = -1;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v1[..], 1.0, c_bad, g1[..]).status == GmStatus.shape;
+    c_bad = cfg; c_bad.eps_low = 0.0;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v1[..], 1.0, c_bad, g1[..]).status == GmStatus.shape;
+    c_bad = cfg; c_bad.eps_low = 1.0;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v1[..], 1.0, c_bad, g1[..]).status == GmStatus.shape;
+    c_bad = cfg; c_bad.eps_low = pos_inf;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v1[..], 1.0, c_bad, g1[..]).status == GmStatus.shape;
+    c_bad = cfg; c_bad.eps_high = 0.0;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v1[..], 1.0, c_bad, g1[..]).status == GmStatus.shape;
+    c_bad = cfg; c_bad.eps_high = GM_MAX_EPS_HIGH; c_bad.tis_cap = 1.0 + GM_MAX_EPS_HIGH;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v1[..], 1.0, c_bad, g1[..]).status == GmStatus.ok;
+    c_bad = cfg; c_bad.eps_high = GM_MAX_EPS_HIGH + 0.01; c_bad.tis_cap = GM_MAX_TIS_CAP;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v1[..], 1.0, c_bad, g1[..]).status == GmStatus.shape;
+    c_bad = cfg; c_bad.eps_high = pos_inf;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v1[..], 1.0, c_bad, g1[..]).status == GmStatus.shape;
+    c_bad = cfg; c_bad.tis_cap = 1.0 + cfg.eps_high;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v1[..], 1.0, c_bad, g1[..]).status == GmStatus.ok;
+    c_bad = cfg; c_bad.tis_cap = 1.0 + cfg.eps_high - 0.001;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v1[..], 1.0, c_bad, g1[..]).status == GmStatus.shape;
+    c_bad = cfg; c_bad.tis_cap = GM_MAX_TIS_CAP;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v1[..], 1.0, c_bad, g1[..]).status == GmStatus.ok;
+    c_bad = cfg; c_bad.tis_cap = GM_MAX_TIS_CAP + 0.01;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v1[..], 1.0, c_bad, g1[..]).status == GmStatus.shape;
+    c_bad = cfg; c_bad.tis_cap = pos_inf;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v1[..], 1.0, c_bad, g1[..]).status == GmStatus.shape;
+    c_bad = cfg; c_bad.opsm_kl_cap = 0.0;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v1[..], 1.0, c_bad, g1[..]).status == GmStatus.shape;
+    c_bad = cfg; c_bad.opsm_kl_cap = pos_inf;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v1[..], 1.0, c_bad, g1[..]).status == GmStatus.shape;
+    c_bad = cfg; c_bad.beta_kl = -0.001;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v1[..], 1.0, c_bad, g1[..]).status == GmStatus.shape;
+    c_bad = cfg; c_bad.beta_kl = pos_inf;
+    #assert gm_gspo_seq_loss(th_p20[..], th_p20[..], th_p20[..], m1[..], v1[..], 1.0, c_bad, g1[..]).status == GmStatus.shape;
+
+    #assert gm_gspo_seq_loss(lp_th[0..<3], lp_behav[..], lp_ref[..], mask[..], vers[..], 1.0, cfg, grad[..]).status == GmStatus.capacity;
+    #assert gm_gspo_seq_loss(lp_th[..], lp_behav[0..<3], lp_ref[..], mask[..], vers[..], 1.0, cfg, grad[..]).status == GmStatus.capacity;
+    #assert gm_gspo_seq_loss(lp_th[..], lp_behav[..], lp_ref[0..<3], mask[..], vers[..], 1.0, cfg, grad[..]).status == GmStatus.capacity;
+    #assert gm_gspo_seq_loss(lp_th[..], lp_behav[..], lp_ref[..], mask[..], vers[0..<3], 1.0, cfg, grad[..]).status == GmStatus.capacity;
+    #assert gm_gspo_seq_loss(lp_th[..], lp_behav[..], lp_ref[..], mask[..], vers[..], 1.0, cfg, grad[0..<3]).status == GmStatus.capacity;
+}
+
+#forall "gm_gspo_seq_loss: non-negative ref_kl & behav_kl, positive seq_ratio, and central FD gradient parity across regimes" d_idx:0..<5,a_idx:0..<3,sup_len:1..<4 {
+    deltas := [5] f64.[-0.40, -0.10, 0.0, 0.15, 0.45]; // spans lo-clipped, unclipped, exact 0, DAPO Clip-Higher, hi-clipped
+    advs := [3] f64.[-0.8, 0.0, 0.8];
+    cfg := GmGspoConfig.{
+        trainer_version = 6,
+        max_staleness_tau = 2,
+        eps_low = 0.20,
+        eps_high = 0.28,
+        tis_cap = 2.0,
+        opsm_kl_cap = 10.0,
+        beta_kl = 0.02,
+        opsm_neg_adv_only = true,
+        cispo_detached = false
+    };
+
+    lp_th: [4] f64;
+    lp_bh: [4] f64;
+    lp_rf: [4] f64;
+    mk: [4] u8;
+    vr: [4] int;
+    gr: [4] f64;
+    gr_tmp: [4] f64;
+    for t: 0..<4 {
+        mk[t] = ifx t < sup_len then cast(u8) 1 else cast(u8) 0;
+        vr[t] = 5;
+        lp_bh[t] = -1.2 - 0.1 * f64(t);
+        lp_th[t] = lp_bh[t] + deltas[d_idx];
+        lp_rf[t] = -1.1 - 0.05 * f64(t);
+    }
+
+    res := gm_gspo_seq_loss(lp_th[..], lp_bh[..], lp_rf[..], mk[..], vr[..], advs[a_idx], cfg, gr[..]);
+    #assert res.status == GmStatus.ok && res.supervised_tokens == sup_len;
+    #assert res.ref_kl >= 0.0 && res.behav_kl >= 0.0 && res.seq_ratio > 0.0;
+    if d_idx == 2 {
+        #assert abs(res.seq_log_ratio) < 1.0e-12 && abs(res.seq_ratio - 1.0) < 1.0e-12 && res.behav_kl == 0.0;
+    }
+
+    // Away from exact clip kinks (-0.40, -0.10, 0.0, +0.15, +0.45 all avoid 1-0.20=0.80 and 1+0.28=1.28),
+    // analytical gradient matches central finite differences on every token!
+    eps_fd := 1.0e-6;
+    for t: 0..<4 {
+        lp_p := lp_th; lp_m := lp_th;
+        lp_p[t] += eps_fd; lp_m[t] -= eps_fd;
+        rp := gm_gspo_seq_loss(lp_p[..], lp_bh[..], lp_rf[..], mk[..], vr[..], advs[a_idx], cfg, gr_tmp[..]);
+        rm := gm_gspo_seq_loss(lp_m[..], lp_bh[..], lp_rf[..], mk[..], vr[..], advs[a_idx], cfg, gr_tmp[..]);
+        fd := (rp.total_loss - rm.total_loss) / (2.0 * eps_fd);
+        #assert abs(gr[t] - fd) < 1.0e-8;
+    }
+}
+
+#forall "gm_verify_routing_replay: valid cyclic MoE routes pass iff top_p == 1.0 and pinpoint exact fault coordinates" n_lay:1..<4,tk:2..<5,fault:0..<3 {
+    n_exp := 16;
+    routes: [36] s32; // max 3 * 3 * 4 = 36
+    mask := [3] u8.[0, 1, 1];
+    total := 3 * n_lay * tk;
+    for t: 0..<3 {
+        for l: 0..<n_lay {
+            b := (t * n_lay + l) * tk;
+            for k: 0..<tk {
+                routes[b + k] = cast(s32) ((t * 3 + l * 5 + k) % n_exp);
+            }
+        }
+    }
+    if fault == 0 {
+        ok_rep := gm_verify_routing_replay(routes[0..<total], mask[..], 3, n_lay, tk, n_exp, 1.0, -1);
+        #assert ok_rep.status == GmStatus.ok && ok_rep.active_tokens == 2 && ok_rep.checked_routes == 2 * n_lay * tk;
+        tr_rep := gm_verify_routing_replay(routes[0..<total], mask[..], 3, n_lay, tk, n_exp, 0.9, -1);
+        #assert tr_rep.status == GmStatus.truncated_sampling_refused;
+    } else if fault == 1 {
+        bad_l := n_lay - 1;
+        routes[(2 * n_lay + bad_l) * tk + (tk - 1)] = cast(s32) n_exp;
+        oor := gm_verify_routing_replay(routes[0..<total], mask[..], 3, n_lay, tk, n_exp, 1.0, -1);
+        #assert oor.status == GmStatus.expert_out_of_range && oor.bad_token == 2 && oor.bad_layer == bad_l;
+    } else {
+        bad_l := n_lay - 1;
+        routes[(1 * n_lay + bad_l) * tk + (tk - 1)] = routes[(1 * n_lay + bad_l) * tk];
+        dup := gm_verify_routing_replay(routes[0..<total], mask[..], 3, n_lay, tk, n_exp, 1.0, -1);
+        #assert dup.status == GmStatus.duplicate_expert && dup.bad_token == 1 && dup.bad_layer == bad_l;
+    }
+}
+
+#test "gm_verify_routing_replay: Keep Routing (R3) for Qwen4 (40x8/256) & DeepSeek-V4.1 (40x6/384) and Keep Sampling Mask (top_p == 1.0)" {
+    // 1. Qwen4-35B-A3B canonical geometry: T=3, n_layers=40, top_k=8, n_experts=256 (active tokens 0 and 2, inactive 1)
+    q4_routes: [960] s32; // 3 * 40 * 8
+    q4_mask := [3] u8.[1, 0, 1];
+    for t: 0..<3 {
+        for l: 0..<GM_QWEN4_MOE_LAYERS {
+            base := (t * GM_QWEN4_MOE_LAYERS + l) * GM_QWEN4_TOP_K;
+            for k: 0..<GM_QWEN4_TOP_K {
+                // Include boundary expert IDs 0 and 255!
+                q4_routes[base + k] = cast(s32) ((l * 7 + k * 31 + t) % GM_QWEN4_EXPERTS);
+            }
+        }
+    }
+    // Inactive token t=1 may hold uninitialized/sentinel routes without poisoning active replay!
+    q4_routes[1 * GM_QWEN4_MOE_LAYERS * GM_QWEN4_TOP_K] = -1;
+    q4_routes[1 * GM_QWEN4_MOE_LAYERS * GM_QWEN4_TOP_K + 1] = -1;
+
+    rq4 := gm_verify_routing_replay(
+        q4_routes[..], q4_mask[..], 3,
+        GM_QWEN4_MOE_LAYERS, GM_QWEN4_TOP_K, GM_QWEN4_EXPERTS,
+        1.0, -1
+    );
+    #assert rq4.status == GmStatus.ok && rq4.active_tokens == 2 && rq4.checked_routes == 2 * 40 * 8;
+    #assert rq4.bad_token == -1 && rq4.bad_layer == -1;
+    // vocab_top_k == 0 also admitted as uncensored
+    #assert gm_verify_routing_replay(q4_routes[..], q4_mask[..], 3, 40, 8, 256, 1.0, 0).status == GmStatus.ok;
+
+    // 2. DeepSeek-V4.1-Flash canonical geometry: T=2, n_layers=40, top_k=6, n_experts=384 (expert IDs > 255 up to 383!)
+    ds_routes: [480] s32; // 2 * 40 * 6
+    ds_mask := [2] u8.[1, 1];
+    for t: 0..<2 {
+        for l: 0..<GM_DSV41_MOE_LAYERS {
+            base := (t * GM_DSV41_MOE_LAYERS + l) * GM_DSV41_TOP_K;
+            for k: 0..<GM_DSV41_TOP_K {
+                ds_routes[base + k] = cast(s32) (378 + k); // [378, 379, 380, 381, 382, 383] hits max valid 383!
+            }
+        }
+    }
+    rds := gm_verify_routing_replay(
+        ds_routes[..], ds_mask[..], 2,
+        GM_DSV41_MOE_LAYERS, GM_DSV41_TOP_K, GM_DSV41_EXPERTS,
+        1.0, -1
+    );
+    #assert rds.status == GmStatus.ok && rds.active_tokens == 2 && rds.checked_routes == 480;
+
+    // 3. Keep Sampling Mask refusals: top_p < 1.0 (e.g. 0.95) or vocab_top_k > 0 (including exact boundary 1)!
+    r_trunc_p := gm_verify_routing_replay(ds_routes[..], ds_mask[..], 2, 40, 6, 384, 0.95, -1);
+    #assert r_trunc_p.status == GmStatus.truncated_sampling_refused && r_trunc_p.bad_token == -1 && r_trunc_p.bad_layer == -1;
+    #assert gm_verify_routing_replay(ds_routes[..], ds_mask[..], 2, 40, 6, 384, 1.0, 1).status == GmStatus.truncated_sampling_refused;
+
+    // 4. Out-of-range expert IDs (-1 and n_experts) and duplicate expert IDs on active tokens!
+    bad_ds := ds_routes;
+    bad_ds[(1 * 40 + 17) * 6 + 5] = 384; // exact n_experts out-of-range at token 1, layer 17
+    r_oor := gm_verify_routing_replay(bad_ds[..], ds_mask[..], 2, 40, 6, 384, 1.0, -1);
+    #assert r_oor.status == GmStatus.expert_out_of_range && r_oor.bad_token == 1 && r_oor.bad_layer == 17;
+
+    bad_ds = ds_routes;
+    bad_ds[(0 * 40 + 0) * 6 + 0] = -1; // negative at index 0
+    r_neg := gm_verify_routing_replay(bad_ds[..], ds_mask[..], 2, 40, 6, 384, 1.0, -1);
+    #assert r_neg.status == GmStatus.expert_out_of_range && r_neg.bad_token == 0 && r_neg.bad_layer == 0;
+
+    bad_ds = ds_routes;
+    bad_ds[(1 * 40 + 5) * 6 + 4] = bad_ds[(1 * 40 + 5) * 6 + 0]; // duplicate of k=0 at k=4!
+    r_dup := gm_verify_routing_replay(bad_ds[..], ds_mask[..], 2, 40, 6, 384, 1.0, -1);
+    #assert r_dup.status == GmStatus.duplicate_expert && r_dup.bad_token == 1 && r_dup.bad_layer == 5;
+
+    // 5. Boundary shapes (seq_len=1, GM_MAX_ROUTE_TOKENS, n_layers=1..128, top_k=1..16, n_experts=1..1024) & refusals!
+    r1 := [1] s32.[0]; m1 := [1] u8.[1]; m0 := [1] u8.[0]; mbad := [1] u8.[2];
+    #assert gm_verify_routing_replay(r1[..], m1[..], 1, 1, 1, 1, 1.0, -1).status == GmStatus.ok;
+    r_emp := gm_verify_routing_replay(r1[..], m0[..], 1, 1, 1, 1, 1.0, -1);
+    #assert r_emp.status == GmStatus.empty_supervised && r_emp.bad_token == -1 && r_emp.bad_layer == -1;
+    r_mbad := gm_verify_routing_replay(r1[..], mbad[..], 1, 1, 1, 1, 1.0, -1);
+    #assert r_mbad.status == GmStatus.shape && r_mbad.bad_token == 0 && r_mbad.bad_layer == -1;
+
+    max_tok_r: [GM_MAX_ROUTE_TOKENS] s32;
+    max_tok_m: [GM_MAX_ROUTE_TOKENS] u8;
+    max_tok_m[0] = 1;
+    #assert gm_verify_routing_replay(max_tok_r[..], max_tok_m[..], GM_MAX_ROUTE_TOKENS, 1, 1, 1, 1.0, -1).status == GmStatus.ok;
+
+    max_k_r: [16] s32;
+    for k: 0..<GM_MAX_TOP_K { max_k_r[k] = cast(s32) k; }
+    #assert gm_verify_routing_replay(max_k_r[..], m1[..], 1, 1, GM_MAX_TOP_K, GM_MAX_EXPERTS, 1.0, -1).status == GmStatus.ok;
+    max_l_r: [128] s32;
+    #assert gm_verify_routing_replay(max_l_r[..], m1[..], 1, GM_MAX_LAYERS, 1, 1, 1.0, -1).status == GmStatus.ok;
+
+    pos_inf := 1.0e308 * 10.0;
+    r_sh0 := gm_verify_routing_replay(r1[..], m1[..], 0, 1, 1, 1, 1.0, -1);
+    #assert r_sh0.status == GmStatus.shape && r_sh0.bad_token == -1 && r_sh0.bad_layer == -1;
+    #assert gm_verify_routing_replay(r1[..], m1[..], GM_MAX_ROUTE_TOKENS + 1, 1, 1, 1, 1.0, -1).status == GmStatus.shape;
+    #assert gm_verify_routing_replay(r1[..], m1[..], 1, 0, 1, 1, 1.0, -1).status == GmStatus.shape;
+    #assert gm_verify_routing_replay(r1[..], m1[..], 1, GM_MAX_LAYERS + 1, 1, 1, 1.0, -1).status == GmStatus.shape;
+    #assert gm_verify_routing_replay(r1[..], m1[..], 1, 1, 0, 1, 1.0, -1).status == GmStatus.shape;
+    #assert gm_verify_routing_replay(r1[..], m1[..], 1, 1, GM_MAX_TOP_K + 1, 32, 1.0, -1).status == GmStatus.shape;
+    #assert gm_verify_routing_replay(max_k_r[..], m1[..], 1, 1, 4, 3, 1.0, -1).status == GmStatus.shape;
+    #assert gm_verify_routing_replay(r1[..], m1[..], 1, 1, 1, GM_MAX_EXPERTS + 1, 1.0, -1).status == GmStatus.shape;
+    #assert gm_verify_routing_replay(r1[..], m1[..], 1, 1, 1, 1, 0.0, -1).status == GmStatus.shape;
+    #assert gm_verify_routing_replay(r1[..], m1[..], 1, 1, 1, 1, 1.01, -1).status == GmStatus.shape;
+    #assert gm_verify_routing_replay(r1[..], m1[..], 1, 1, 1, 1, pos_inf, -1).status == GmStatus.shape;
+    #assert gm_verify_routing_replay(r1[..], m1[..], 1, 1, 1, 1, 1.0, -2).status == GmStatus.shape;
+    r_cap0 := gm_verify_routing_replay(ds_routes[..], ds_mask[0..<1], 2, 40, 6, 384, 1.0, -1);
+    #assert r_cap0.status == GmStatus.capacity && r_cap0.bad_token == -1 && r_cap0.bad_layer == -1;
+    #assert gm_verify_routing_replay(ds_routes[0..<479], ds_mask[..], 2, 40, 6, 384, 1.0, -1).status == GmStatus.capacity;
+}
+
+#forall "MOPD sparse top-K KL and JSD are non-negative, sum probabilities to 1.0, and equal 0.0 iff student == teacher" t_idx:0..<4,s_idx:0..<4,temp_idx:0..<3,mode_idx:0..<3 {
+    // 4 valid distributions over V=5 tokens; teacher caches only top K=3 (tokens 1, 3, 4), leaving 2 tail tokens (0, 2)!
+    probs := [20] f64.[
+        0.05, 0.50, 0.05, 0.25, 0.15, // dist 0: top3 = 0.90, tail = 0.10
+        0.10, 0.35, 0.15, 0.25, 0.15, // dist 1: top3 = 0.75, tail = 0.25
+        0.01, 0.70, 0.01, 0.20, 0.08, // dist 2: top3 = 0.98, tail = 0.02
+        0.00, 0.60, 0.00, 0.25, 0.15  // dist 3: top3 = 1.00, tail = 0.00 (sharp zero-tail specialist!)
+    ];
+    temps := [3] f64.[0.5, 1.0, 2.0];
+    modes := [3] GmDistillMode.[GmDistillMode.forward_kl, GmDistillMode.reverse_kl, GmDistillMode.jsd];
+
+    t_off := t_idx * 5;
+    s_off := s_idx * 5;
+    top3 := [3] GmSparseLogit.[
+        GmSparseLogit.{token_id = 1, logprob = log(probs[t_off + 1])},
+        GmSparseLogit.{token_id = 3, logprob = log(probs[t_off + 3])},
+        GmSparseLogit.{token_id = 4, logprob = log(probs[t_off + 4])}
+    ];
+    s_logp: [5] f64;
+    for v: 0..<5 {
+        pv := probs[s_off + v];
+        s_logp[v] = ifx pv > 0.0 then log(pv) else -50.0;
+    }
+
+    res := gm_mopd_sparse_kl(s_logp[..], top3[..], temps[temp_idx], modes[mode_idx], 0.5);
+    #assert res.status == GmStatus.ok;
+    #assert res.loss >= 0.0;
+    #assert abs((res.teacher_top_mass + res.teacher_tail_mass) - 1.0) < 1.0e-12;
+    #assert abs((res.student_top_mass + res.student_tail_mass) - 1.0) < 1.0e-12;
+    #assert res.teacher_tail_mass >= 0.0 && res.student_tail_mass >= 0.0;
+
+    if t_idx == s_idx && s_idx != 3 {
+        #assert res.loss == 0.0;
+    } else if t_idx != s_idx {
+        #assert res.loss > 0.0;
+    }
+}
+
+#test "gm_mopd_sparse_kl & gm_mopd_combine_teachers: full K=128 (768 B/tok), exact T=2.0 & asymmetric JSD oracle, BF16 sum>1 renormalization, and error paths" {
+    #assert GM_MOPD_MAX_K == 128 && GM_MOPD_SPARSE_BYTES_128 == 768;
+
+    // 1. Exact hand-derived oracle at V = 6, K = 2 (tail V_tail = 4), T = 2.0:
+    //    Teacher top-2: p1 = 0.64, p2 = 0.16 -> p_tail_1 = 0.20 (4 tail tokens @ 0.05 each).
+    //    At T = 2.0: w_t = [sqrt(0.64)=0.8, sqrt(0.16)=0.4, 4*sqrt(0.05)=0.894427191], z_t = 2.094427191!
+    //    Student top-2: q1 = 0.36, q2 = 0.25 -> q_tail_1 = 0.39.
+    //    At T = 2.0: w_s = [0.6, 0.5, 4*sqrt(0.39/4)=1.249], z_s = 2.349!
+    s_v6 := [6] f64.[log(0.36), log(0.25), -3.0, -3.0, -3.0, -3.0];
+    t_k2 := [2] GmSparseLogit.[
+        GmSparseLogit.{token_id = 0, logprob = log(0.64)},
+        GmSparseLogit.{token_id = 1, logprob = log(0.16)}
+    ];
+    r_fkl := gm_mopd_sparse_kl(s_v6[..], t_k2[..], 2.0, GmDistillMode.forward_kl, 0.5);
+    r_rkl := gm_mopd_sparse_kl(s_v6[..], t_k2[..], 2.0, GmDistillMode.reverse_kl, 0.5);
+    want_t_tail := (4.0 * sqrt(0.05)) / (1.2 + 4.0 * sqrt(0.05));
+    want_s_tail := (4.0 * sqrt(0.39 / 4.0)) / (1.1 + 4.0 * sqrt(0.39 / 4.0));
+    #assert r_fkl.status == GmStatus.ok && r_rkl.status == GmStatus.ok;
+    #assert abs(r_fkl.teacher_tail_mass - want_t_tail) < 1.0e-12 && abs(r_fkl.student_tail_mass - want_s_tail) < 1.0e-12;
+    p0 := (0.8 / (1.2 + 4.0 * sqrt(0.05)) + GM_PROB_FLOOR) / (1.0 + 3.0 * GM_PROB_FLOOR);
+    p1 := (0.4 / (1.2 + 4.0 * sqrt(0.05)) + GM_PROB_FLOOR) / (1.0 + 3.0 * GM_PROB_FLOOR);
+    p2 := (want_t_tail + GM_PROB_FLOOR) / (1.0 + 3.0 * GM_PROB_FLOOR);
+    q0 := (0.6 / (1.1 + 4.0 * sqrt(0.39 / 4.0)) + GM_PROB_FLOOR) / (1.0 + 3.0 * GM_PROB_FLOOR);
+    q1 := (0.5 / (1.1 + 4.0 * sqrt(0.39 / 4.0)) + GM_PROB_FLOOR) / (1.0 + 3.0 * GM_PROB_FLOOR);
+    q2 := (want_s_tail + GM_PROB_FLOOR) / (1.0 + 3.0 * GM_PROB_FLOOR);
+    oracle_fkl := 4.0 * (p0 * log(p0 / q0) + p1 * log(p1 / q1) + p2 * log(p2 / q2));
+    oracle_rkl := 4.0 * (q0 * log(q0 / p0) + q1 * log(q1 / p1) + q2 * log(q2 / p2));
+    #assert abs(r_fkl.loss - oracle_fkl) < 1.0e-14 && abs(r_rkl.loss - oracle_rkl) < 1.0e-14 && abs(r_fkl.loss - r_rkl.loss) > 1.0e-4;
+
+    // Asymmetric JSD with beta = 0.25 vs beta = 0.75
+    r_jsd := gm_mopd_sparse_kl(s_v6[..], t_k2[..], 2.0, GmDistillMode.jsd, 0.25);
+    m0 := 0.25 * p0 + 0.75 * q0; m1 := 0.25 * p1 + 0.75 * q1; m2 := 0.25 * p2 + 0.75 * q2;
+    oracle_jsd := 4.0 * (
+        0.25 * (p0 * log(p0 / m0) + p1 * log(p1 / m1) + p2 * log(p2 / m2)) +
+        0.75 * (q0 * log(q0 / m0) + q1 * log(q1 / m1) + q2 * log(q2 / m2))
+    );
+    #assert r_jsd.status == GmStatus.ok && abs(r_jsd.loss - oracle_jsd) < 1.0e-9;
+
+    // 2. Full top-128 (K = 128 == GM_MOPD_MAX_K) over V = 256 student logprobs, plus Student == Teacher exact 0.0!
+    s_256: [256] f64;
+    t_128: [128] GmSparseLogit;
+    lp_each := log(0.007); // 128 * 0.007 = 0.896, tail = 0.104
+    lp_tail := log(0.104 / 128.0);
+    for v: 0..<256 {
+        s_256[v] = ifx v < 128 then lp_each else lp_tail;
+    }
+    for k: 0..<128 {
+        t_128[k] = GmSparseLogit.{token_id = cast(s32) k, logprob = lp_each};
+    }
+    r128 := gm_mopd_sparse_kl(s_256[..], t_128[..], 1.0, GmDistillMode.reverse_kl, 0.5);
+    #assert r128.status == GmStatus.ok && r128.loss == 0.0 && abs(r128.teacher_tail_mass - 0.104) < 1.0e-12;
+
+    // 3. Single-token K == 1, deterministic logprob == 0.0, V == K == 2, and dyadic BF16 tolerance endpoints!
+    s_det := [2] f64.[0.0, -40.0];
+    t_det := [1] GmSparseLogit.[GmSparseLogit.{token_id = 0, logprob = 0.0}];
+    r_det := gm_mopd_sparse_kl(s_det[..], t_det[..], 1.0, GmDistillMode.forward_kl, 0.5);
+    #assert r_det.status == GmStatus.ok && r_det.loss == 0.0 && r_det.teacher_tail_mass == 0.0;
+
+    // Tiny positive logprob (+0.0002, exp = 1.0002 <= 1 + tol) rejected independently on teacher OR student!
+    t_pos1 := [1] GmSparseLogit.[GmSparseLogit.{token_id = 0, logprob = 0.0002}];
+    s_neg1 := [2] f64.[-0.5, -1.0];
+    #assert gm_mopd_sparse_kl(s_neg1[..], t_pos1[..], 1.0, GmDistillMode.reverse_kl, 0.5).status == GmStatus.invalid_distribution;
+    t_neg1 := [1] GmSparseLogit.[GmSparseLogit.{token_id = 0, logprob = -0.5}];
+    s_pos1 := [2] f64.[0.0002, -1.0];
+    #assert gm_mopd_sparse_kl(s_pos1[..], t_neg1[..], 1.0, GmDistillMode.reverse_kl, 0.5).status == GmStatus.invalid_distribution;
+
+    // Exact dyadic tolerance endpoint 1.0 + 1/1024 (exp(0) + exp(log(1/1024)) == 1.0 + GM_PROB_SUM_TOL) & 1.0 - 1/1024!
+    lp_dyad := log(GM_PROB_SUM_TOL);
+    s_v2 := [2] f64.[0.0, lp_dyad]; // exact sum = 1.0 + 1/1024!
+    t_v2 := [2] GmSparseLogit.[
+        GmSparseLogit.{token_id = 0, logprob = log(0.5)},
+        GmSparseLogit.{token_id = 1, logprob = log(0.5 - GM_PROB_SUM_TOL)} // exact sum = 1.0 - 1/1024!
+    ];
+    r_v2 := gm_mopd_sparse_kl(s_v2[..], t_v2[..], 1.0, GmDistillMode.reverse_kl, 0.5);
+    #assert r_v2.status == GmStatus.ok && r_v2.loss > 0.0 && r_v2.teacher_tail_mass == 0.0 && r_v2.student_tail_mass == 0.0;
+    // Flip teacher vs student at exact dyadic endpoints so both t_sum and s_sum boundaries are exercised!
+    s_v2_lo := [2] f64.[log(0.5), log(0.5 - GM_PROB_SUM_TOL)];
+    t_v2_hi := [2] GmSparseLogit.[
+        GmSparseLogit.{token_id = 0, logprob = 0.0},
+        GmSparseLogit.{token_id = 1, logprob = lp_dyad}
+    ];
+    #assert gm_mopd_sparse_kl(s_v2_lo[..], t_v2_hi[..], 1.0, GmDistillMode.forward_kl, 0.5).status == GmStatus.ok;
+
+    // 4. Multi-teacher combiner (3 coding specialists + 10% base replay = [0.30, 0.30, 0.30, 0.10]):
+    losses4 := [4] f64.[0.20, 0.40, 0.10, 0.05];
+    weights4 := [4] f64.[0.30, 0.30, 0.30, 0.10]; // blended = 0.06 + 0.12 + 0.03 + 0.005 = 0.215
+    rc := gm_mopd_combine_teachers(losses4[..], weights4[..]);
+    #assert rc.status == GmStatus.ok && abs(rc.loss - 0.215) < 1.0e-12 && rc.teacher_top_mass == 1.0;
+    // Zero-weight inactive specialist [1.0, 0.0] and exact dyadic tolerance endpoint 1.0 + 1/1024 & 1.0 - 1/1024!
+    w_zero := [2] f64.[1.0, 0.0]; l_two := [2] f64.[0.75, 2.0];
+    #assert abs(gm_mopd_combine_teachers(l_two[..], w_zero[..]).loss - 0.75) < 1.0e-12;
+    w_slight_hi := [2] f64.[0.5, 0.5 + GM_PROB_SUM_TOL];
+    w_slight_lo := [2] f64.[0.5, 0.5 - GM_PROB_SUM_TOL];
+    l_ones := [2] f64.[1.0, 1.0];
+    #assert abs(gm_mopd_combine_teachers(l_ones[..], w_slight_hi[..]).loss - 1.0) < 1.0e-12;
+    #assert abs(gm_mopd_combine_teachers(l_ones[..], w_slight_lo[..]).loss - 1.0) < 1.0e-12;
+
+    // 5. MOPD & multi-teacher error paths!
+    pos_inf := 1.0e308 * 10.0;
+    t_129: [129] GmSparseLogit;
+    #assert gm_mopd_sparse_kl(s_v6[..], t_k2[0..<0], 1.0, GmDistillMode.reverse_kl, 0.5).status == GmStatus.shape;
+    #assert gm_mopd_sparse_kl(s_256[..], t_129[..], 1.0, GmDistillMode.reverse_kl, 0.5).status == GmStatus.shape;
+    #assert gm_mopd_sparse_kl(s_v6[0..<1], t_k2[..], 1.0, GmDistillMode.reverse_kl, 0.5).status == GmStatus.shape;
+    #assert gm_mopd_sparse_kl(s_v6[..], t_k2[..], 0.0, GmDistillMode.reverse_kl, 0.5).status == GmStatus.shape;
+    #assert gm_mopd_sparse_kl(s_v6[..], t_k2[..], GM_MAX_TEMP, GmDistillMode.reverse_kl, 0.5).status == GmStatus.ok;
+    #assert gm_mopd_sparse_kl(s_v6[..], t_k2[..], GM_MAX_TEMP + 0.1, GmDistillMode.reverse_kl, 0.5).status == GmStatus.shape;
+    #assert gm_mopd_sparse_kl(s_v6[..], t_k2[..], pos_inf, GmDistillMode.reverse_kl, 0.5).status == GmStatus.shape;
+    #assert gm_mopd_sparse_kl(s_v6[..], t_k2[..], 1.0, GmDistillMode.reverse_kl, pos_inf).status == GmStatus.shape;
+    #assert gm_mopd_sparse_kl(s_v6[..], t_k2[..], 1.0, GmDistillMode.jsd, 0.0).status == GmStatus.shape;
+    #assert gm_mopd_sparse_kl(s_v6[..], t_k2[..], 1.0, GmDistillMode.jsd, 1.0).status == GmStatus.shape;
+    #assert gm_mopd_sparse_kl(s_v6[..], t_k2[..], 1.0, GmDistillMode.reverse_kl, 0.0).status == GmStatus.ok;
+
+    bad_t := t_k2; bad_t[0].token_id = -1;
+    #assert gm_mopd_sparse_kl(s_v6[..], bad_t[..], 1.0, GmDistillMode.reverse_kl, 0.5).status == GmStatus.token_out_of_range;
+    bad_t = t_k2; bad_t[1].token_id = 6;
+    #assert gm_mopd_sparse_kl(s_v6[..], bad_t[..], 1.0, GmDistillMode.reverse_kl, 0.5).status == GmStatus.token_out_of_range;
+    bad_t = t_k2; bad_t[1].token_id = 0;
+    #assert gm_mopd_sparse_kl(s_v6[..], bad_t[..], 1.0, GmDistillMode.reverse_kl, 0.5).status == GmStatus.duplicate_token;
+    bad_t = t_k2; bad_t[1].logprob = pos_inf;
+    #assert gm_mopd_sparse_kl(s_v6[..], bad_t[..], 1.0, GmDistillMode.reverse_kl, 0.5).status == GmStatus.shape;
+    bad_s := s_v6; bad_s[1] = pos_inf;
+    #assert gm_mopd_sparse_kl(bad_s[..], t_k2[..], 1.0, GmDistillMode.reverse_kl, 0.5).status == GmStatus.shape;
+    bad_t = t_k2; bad_t[0].logprob = 0.01;
+    #assert gm_mopd_sparse_kl(s_v6[..], bad_t[..], 1.0, GmDistillMode.reverse_kl, 0.5).status == GmStatus.invalid_distribution;
+    bad_s = s_v6; bad_s[0] = 0.01;
+    #assert gm_mopd_sparse_kl(bad_s[..], t_k2[..], 1.0, GmDistillMode.reverse_kl, 0.5).status == GmStatus.invalid_distribution;
+
+    // Sum > 1.001 and V == K sum < 0.999
+    over_t := [2] GmSparseLogit.[GmSparseLogit.{token_id = 0, logprob = -0.2}, GmSparseLogit.{token_id = 1, logprob = -0.2}];
+    #assert gm_mopd_sparse_kl(s_v6[..], over_t[..], 1.0, GmDistillMode.reverse_kl, 0.5).status == GmStatus.invalid_distribution;
+    over_s := [6] f64.[-0.2, -0.2, -5.0, -5.0, -5.0, -5.0];
+    #assert gm_mopd_sparse_kl(over_s[..], t_k2[..], 1.0, GmDistillMode.reverse_kl, 0.5).status == GmStatus.invalid_distribution;
+    under_v2 := [2] f64.[-1.0, -1.0];
+    #assert gm_mopd_sparse_kl(under_v2[..], t_v2[..], 1.0, GmDistillMode.reverse_kl, 0.5).status == GmStatus.invalid_distribution;
+    #assert gm_mopd_sparse_kl(s_v2[..], t_k2[..], 1.0, GmDistillMode.reverse_kl, 0.5).status == GmStatus.invalid_distribution;
+
+    // Multi-teacher combiner boundaries & refusals
+    l16: [17] f64; w16: [17] f64;
+    for i: 0..<16 { l16[i] = 0.5; w16[i] = 1.0 / 16.0; }
+    #assert gm_mopd_combine_teachers(l16[0..<1], w16[0..<0]).status == GmStatus.capacity;
+    #assert gm_mopd_combine_teachers(l16[0..<0], w16[..]).status == GmStatus.shape;
+    #assert gm_mopd_combine_teachers(l16[0..<16], w16[0..<16]).status == GmStatus.ok;
+    #assert gm_mopd_combine_teachers(l16[0..<17], w16[0..<17]).status == GmStatus.shape;
+    w1 := [1] f64.[1.0]; l1_ok := [1] f64.[0.0]; l1_neg := [1] f64.[-0.01]; l1_inf := [1] f64.[pos_inf];
+    #assert gm_mopd_combine_teachers(l1_ok[..], w1[..]).status == GmStatus.ok && gm_mopd_combine_teachers(l1_ok[..], w1[..]).loss == 0.0;
+    #assert gm_mopd_combine_teachers(l1_neg[..], w1[..]).status == GmStatus.invalid_distribution;
+    #assert gm_mopd_combine_teachers(l1_inf[..], w1[..]).status == GmStatus.shape;
+    #assert gm_mopd_combine_teachers(l1_ok[..], l1_inf[..]).status == GmStatus.shape;
+    w_neg := [2] f64.[-0.1, 1.1];
+    #assert gm_mopd_combine_teachers(l_two[..], w_neg[..]).status == GmStatus.invalid_distribution;
+    w_low := [2] f64.[0.49, 0.50]; w_high := [2] f64.[0.51, 0.50];
+    #assert gm_mopd_combine_teachers(l_two[..], w_low[..]).status == GmStatus.invalid_distribution;
+    #assert gm_mopd_combine_teachers(l_two[..], w_high[..]).status == GmStatus.invalid_distribution;
+}
