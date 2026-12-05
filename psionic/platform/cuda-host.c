@@ -785,8 +785,8 @@ PcStatus pc_compile_bytes(const void *data, size_t length, const char *name, PcM
     if (r) { note("nvrtcCreateProgram failed: %d", r); return PC_COMPILE; }
     char arch[64];
     snprintf(arch, sizeof arch, "--gpu-architecture=compute_%d%d", g.major, g.minor);
-    /* Enable FMA contraction (--fmad=true) while preserving IEEE div/sqrt and subnormals. */
-    const char *options[] = {arch, "--fmad=true", "--prec-div=true", "--prec-sqrt=true", "--ftz=false", "--std=c++17"};
+    /* Preserve bit-exact IEEE-754 multiply/add rounding (--fmad=false per psionic/INVARIANTS.md). */
+    const char *options[] = {arch, "--fmad=false", "--prec-div=true", "--prec-sqrt=true", "--ftz=false", "--std=c++17"};
     r = g.nvrtcCompileProgram(program, (int)(sizeof options / sizeof *options), options);
     size_t log_size = 0;
     g.nvrtcGetProgramLogSize(program, &log_size);

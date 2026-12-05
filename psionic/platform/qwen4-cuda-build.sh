@@ -14,47 +14,55 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 coax="${COAX:-}"
-if [[ -z "$coax" ]]; then
-  prov="$repo/coax/provenance.sh"
-  coax_root="$(cd "$(dirname "$(cd "$repo/coax" && pwd -P)")" && pwd -P 2>/dev/null || printf '%s' "$repo")"
+coax_dir="$repo/coax"
+if [[ ! -d "$coax_dir" && -d "$repo/vendor/coax/coax" ]]; then coax_dir="$repo/vendor/coax/coax"; fi
+if [[ "$coax" != "skip" && -z "$coax" ]]; then
+  prov="$coax_dir/provenance.sh"
+  coax_root="$(cd "$(dirname "$(cd "$coax_dir" && pwd -P)")" && pwd -P 2>/dev/null || printf '%s' "$repo")"
   verify_coax_dir() {
     local dir="$1"
     [[ -x "$dir/coax" && -x "$dir/provenance-check" && -f "$dir/provenance.record" ]] || return 1
     "$prov" verify "$coax_root" "$dir/coax" "$dir/provenance-check" "$dir/provenance.record" >/dev/null 2>&1
   }
   if [[ -x "$prov" ]]; then
-    if verify_coax_dir "$repo/coax/bin"; then
-      coax="$repo/coax/bin/coax"
+    if verify_coax_dir "$coax_dir/bin"; then
+      coax="$coax_dir/bin/coax"
     else
       fp="$("$prov" fingerprint "$coax_root" 2>/dev/null || true)"
       cache_dir="${COAX_RELEASE_CACHE:-$HOME/.cache/coax-release}/$fp"
       if [[ -n "$fp" ]] && verify_coax_dir "$cache_dir"; then
         coax="$cache_dir/coax"
       else
-        main_wt="$(git -C "$repo" worktree list --porcelain 2>/dev/null | awk '/^worktree /{print substr($0, 10); exit}')"
+        main_wt="$( { git -C "$repo" worktree list --porcelain 2>/dev/null || true; } | awk '/^worktree /{print substr($0, 10); exit}')"
         if [[ -n "$main_wt" ]] && verify_coax_dir "$main_wt/coax/bin"; then
           coax="$main_wt/coax/bin/coax"
-        elif [[ -x "$repo/coax/build.sh" ]]; then
-          "$repo/coax/build.sh"
-          coax="$repo/coax/bin/coax"
+        elif [[ -n "$main_wt" ]] && verify_coax_dir "$main_wt/vendor/coax/coax/bin"; then
+          coax="$main_wt/vendor/coax/coax/bin/coax"
+        elif [[ -x "$coax_dir/build.sh" ]]; then
+          "$coax_dir/build.sh"
+          coax="$coax_dir/bin/coax"
         fi
       fi
     fi
-  elif [[ -x "$repo/coax/bin/coax" ]]; then
-    coax="$repo/coax/bin/coax"
+  elif [[ -x "$coax_dir/bin/coax" ]]; then
+    coax="$coax_dir/bin/coax"
   fi
 fi
-[[ -x "$coax" ]] || { echo "qwen4-cuda-build.sh: coax not found at ${coax:-$repo/coax/bin/coax} (run coax/build.sh or set COAX)" >&2; exit 1; }
-coax_lib="${COAX_LIB_DIR:-$repo/coax/lib}"
-if [[ ! -d "$coax_lib" && -d "$repo/../../coax/lib" ]]; then coax_lib="$(cd "$repo/../../coax/lib" && pwd -P)"; fi
-if [[ ! -d "$coax_lib" ]]; then coax_lib="$(cd "$(dirname "$coax")/.." && pwd -P)/lib"; fi
-coax_pkg=(--pkg "coax=$coax_lib")
 target="${TARGET:-linux}"
 ptx_bundle="${PTX_BUNDLE:-auto}"
 out="${1:-$repo/psionic/build}"
 mkdir -p "$out/obj"
 
-"$coax" cuda "$repo/psionic/lib/qwen4/kernels-cuda.coax" "${coax_pkg[@]}" --release > "$out/qwen4-kernels-cuda.cu"
+if [[ "$coax" == "skip" ]]; then
+  [[ -s "$out/qwen4-kernels-cuda.cu" ]] || { echo "qwen4-cuda-build.sh: COAX=skip requires pre-emitted $out/qwen4-kernels-cuda.cu" >&2; exit 1; }
+else
+  [[ -x "$coax" ]] || { echo "qwen4-cuda-build.sh: coax not found at ${coax:-$coax_dir/bin/coax} (run coax/build.sh or set COAX)" >&2; exit 1; }
+  coax_lib="${COAX_LIB_DIR:-$coax_dir/lib}"
+  if [[ ! -d "$coax_lib" && -d "$repo/../../coax/lib" ]]; then coax_lib="$(cd "$repo/../../coax/lib" && pwd -P)"; fi
+  if [[ ! -d "$coax_lib" ]]; then coax_lib="$(cd "$(dirname "$coax")/.." && pwd -P)/lib"; fi
+  coax_pkg=(--pkg "coax=$coax_lib")
+  "$coax" cuda "$repo/psionic/lib/qwen4/kernels-cuda.coax" "${coax_pkg[@]}" --release > "$out/qwen4-kernels-cuda.cu"
+fi
 
 find_nvcc_bin() {
   local cand="${NVCC:-}"
@@ -119,17 +127,44 @@ build_ptx_bundle() {
     inc_dir="${CUDA_TOOLKIT_PATH}/include"
   fi
 
-  local nvcc_common=(--fmad=true --prec-div=true --prec-sqrt=true --ftz=false --std=c++17)
+  local nvcc_common=(--fmad=false --prec-div=true --prec-sqrt=true --ftz=false --std=c++17)
   if [ -n "$inc_dir" ]; then
     nvcc_common+=(-I"$inc_dir")
+  elif [ -d "/nix/store" ]; then
+    local nix_ver=""
+    nix_ver="$(basename "$nvcc_root" | sed -n 's/.*-\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
+    local nix_cudart=""
+    local nix_cccl=""
+    for d in /nix/store/*cuda_cudart*"${nix_ver}"*/include /nix/store/*cuda_cudart*/include; do
+      if [ -f "$d/cuda_runtime.h" ]; then nix_cudart="$d"; break; fi
+    done
+    for d in /nix/store/*cuda_cccl*"${nix_ver}"*/include /nix/store/*cuda_cccl*/include; do
+      if [ -d "$d" ]; then nix_cccl="$d"; break; fi
+    done
+    [ -n "$nix_cudart" ] && nvcc_common+=(-I"$nix_cudart")
+    [ -n "$nix_cccl" ] && nvcc_common+=(-I"$nix_cccl")
+    [ -d "$nvcc_root/include" ] && nvcc_common+=(-I"$nvcc_root/include")
   fi
 
   local nvcc_src="$out/obj/qwen4-kernels-nvcc.cu"
   python3 - "$cu_in" "$nvcc_src" << 'PY'
-import sys
+import re, sys
 src_path, dst_path = sys.argv[1], sys.argv[2]
 with open(src_path, "r", encoding="utf-8") as f:
     lines = f.readlines()
+lb128 = {
+    "q4_proj_bf16_u32", "q4_quantize_q8_1", "q4_dp4a_q8s", "q4_hc_up_mix_dp4a",
+    "q4_dp4a_q8_0", "q4_dp4a_q6_k", "q4_dp4a_q5_k", "q4_dp4a_q4_k", "q4_dp4a_q4_0",
+    "q4_dp4a_iq4_xs", "q4_dp4a_iq4_nl", "q4_shexp_gu_q8_0_dp4a", "q4_shexp_gu_q4_dp4a",
+    "q4_moe_gu_iq2_xs_dp4a", "q4_moe_gu_iq2_s_dp4a", "q4_moe_gu_iq3_xxs_dp4a",
+    "q4_moe_gu_q4_dp4a", "q4_moe_dn_iq2_s_dp4a", "q4_moe_dn_iq3_xxs_dp4a",
+    "q4_moe_dn_iq2_xs_dp4a", "q4_moe_dn_q4_dp4a", "q4_gdn_rmsnorm_gate_q8",
+}
+lb256 = {
+    "q4_hc_combine_norm_q8", "q4_moe_hc_combine_norm",
+    "q4_gdn_step_t", "q4_gdn_apply_rank1", "q4_argmax_conf_s2_stop",
+}
+re_fn = re.compile(r'^extern "C" __global__ void (\w+)\(')
 out = ["#include <stdint.h>\n"]
 for ln in lines:
     if (ln.startswith("typedef signed char int8_t;")
@@ -137,6 +172,13 @@ for ln in lines:
         or ln.startswith("#define INT64_")
         or ln.startswith("#define UINT64_")):
         continue
+    m = re_fn.match(ln)
+    if m:
+        nm = m.group(1)
+        if nm in lb128:
+            ln = ln.replace("__global__ void ", "__global__ __launch_bounds__(128, 8) void ", 1)
+        elif nm in lb256:
+            ln = ln.replace("__global__ void ", "__global__ __launch_bounds__(256, 4) void ", 1)
     if "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" in ln:
         out.append("#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800\n")
         out.append(ln)
@@ -277,8 +319,14 @@ if [ "$ptx_bundle" = "only" ]; then
   exit 0
 fi
 
-bundle_src="$out/obj/qwen4-coax-bundle.coax"
-cat > "$bundle_src" <<EOF
+if [[ "$coax" == "skip" ]]; then
+  [[ -s "$out/obj/qwen4-coax-bundle.c" && -s "$out/obj/qwen4-coax-bundle.h" ]] || {
+    echo "qwen4-cuda-build.sh: COAX=skip requires pre-emitted $out/obj/qwen4-coax-bundle.{c,h}" >&2
+    exit 1
+  }
+else
+  bundle_src="$out/obj/qwen4-coax-bundle.coax"
+  cat > "$bundle_src" <<EOF
 #load "$repo/psionic/lib/qwen4/chat-encode.coax";
 #load "$repo/psionic/lib/qwen4/tool-parse.coax";
 #load "$repo/psionic/lib/qwen4/qsa.coax";
@@ -290,7 +338,8 @@ cat > "$bundle_src" <<EOF
 #load "$repo/psionic/lib/gguf-inspect.coax";
 EOF
 
-"$coax" c "$bundle_src" "${coax_pkg[@]}" --release --library --header "$out/obj/qwen4-coax-bundle.h" > "$out/obj/qwen4-coax-bundle.c"
+  "$coax" c "$bundle_src" "${coax_pkg[@]}" --release --library --header "$out/obj/qwen4-coax-bundle.h" > "$out/obj/qwen4-coax-bundle.c"
+fi
 
 cflags=(-std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -DQWEN4_HAS_COAX_BUNDLE=1 -I"$here" -I"$out/obj")
 if [ "$target" = windows ]; then
