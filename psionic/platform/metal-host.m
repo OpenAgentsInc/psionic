@@ -173,7 +173,7 @@ static void metal_cache_path(const char *source, size_t length, int fast_math, i
     const char *osstr = osver ? osver.UTF8String : "macos";
     hash128_mix(&h0, &h1, dname, strlen(dname));
     hash128_mix(&h0, &h1, osstr, strlen(osstr));
-    uint32_t flags[2] = { (uint32_t)fast_math, (uint32_t)lang_ver };
+    uint32_t flags[2] = { fast_math ? 2u : 0u, (uint32_t)lang_ver };
     hash128_mix(&h0, &h1, flags, sizeof flags);
     hash128_mix(&h0, &h1, source, length);
     snprintf(out, out_cap, "%s/metal-%016llx%016llx.binarchive", dir, (unsigned long long)h0, (unsigned long long)h1);
@@ -183,8 +183,11 @@ static PmStatus compile_impl(const char *source, size_t length, const char *name
     @autoreleasepool {
         if (!device) return PM_ABSENT;
         double t0 = now();
-        NSString *text = [[NSString alloc] initWithBytes:source length:length encoding:NSUTF8StringEncoding];
-        if (!text) { note("%s: not UTF-8", name); return PM_ARGUMENT; }
+        NSString *raw_text = [[NSString alloc] initWithBytes:source length:length encoding:NSUTF8StringEncoding];
+        if (!raw_text) { note("%s: not UTF-8", name); return PM_ARGUMENT; }
+        NSString *text = (fast_math && ![raw_text hasPrefix:@"#pragma METAL fp contract(fast)"])
+            ? [@"#pragma METAL fp contract(fast)\n" stringByAppendingString:raw_text]
+            : raw_text;
         MTLCompileOptions *options = [MTLCompileOptions new];
         if (@available(macOS 15.0, *)) {
             if (fast_math) {
@@ -341,7 +344,9 @@ PmStatus pm_kernels_batch(PmModule module, const char *const *names, int count, 
             for (int i = 0; i < count; i++) [descs addObject:[NSNull null]];
         }
         dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_semaphore_t sem = m->cache_hit ? nil : dispatch_semaphore_create(4);
         dispatch_apply((size_t)count, q, ^(size_t idx) {
+            if (sem) dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
             @autoreleasepool {
                 MTLComputePipelineDescriptor *d = nil;
                 PmKernel k = NULL;
@@ -353,16 +358,33 @@ PmStatus pm_kernels_batch(PmModule module, const char *const *names, int count, 
                             descs[idx] = d;
                         }
                     }
-                } else {
-                    @synchronized(q) {
-                        if (first_err == PM_OK) { first_err = st; first_idx = (int)idx; }
-                    }
                 }
             }
+            if (sem) dispatch_semaphore_signal(sem);
         });
+        /* Retry any transient XPC compiler failures sequentially (falling back off archive if needed). */
+        for (int i = 0; i < count; i++) {
+            if (!out_kernels[i]) {
+                int saved_hit = m->cache_hit;
+                m->cache_hit = 0;
+                MTLComputePipelineDescriptor *d = nil;
+                PmKernel k = NULL;
+                PmStatus st = build_one_kernel(m, names[i], &k, want_save ? &d : NULL);
+                m->cache_hit = saved_hit;
+                if (st == PM_OK) {
+                    out_kernels[i] = k;
+                    if (want_save && d) descs[i] = d;
+                } else if (first_err == PM_OK) {
+                    first_err = st;
+                    first_idx = i;
+                }
+            }
+        }
         if (first_err != PM_OK) {
+            char prev_err[384];
+            snprintf(prev_err, sizeof prev_err, "%s", pm_log());
             for (int i = 0; i < count; i++) { pm_kernel_free(out_kernels[i]); out_kernels[i] = NULL; }
-            if (first_idx >= 0) note("pm_kernels_batch failed at %s", names[first_idx]);
+            if (first_idx >= 0) note("pm_kernels_batch failed at %s: %s", names[first_idx], prev_err);
             return first_err;
         }
         if (want_save) {

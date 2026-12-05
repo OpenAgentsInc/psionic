@@ -11,7 +11,7 @@ repo="$(cd "$here/../.." && pwd -P)"
 
 coax="${COAX:-}"
 if [[ -z "$coax" ]]; then
-  for cand in "$repo" "$repo/.." "$repo/../.."; do
+  for cand in "$repo" "$repo/vendor/coax" "$repo/.." "$repo/../.."; do
     [[ -d "$cand/coax" ]] || continue
     cand_abs="$(cd "$cand" && pwd -P)"
     prov="$cand_abs/coax/provenance.sh"
@@ -51,7 +51,7 @@ fi
 
 coax_lib="${COAX_LIB_DIR:-}"
 if [[ -z "$coax_lib" ]]; then
-  for d in "$repo/coax/lib" "$repo/../coax/lib" "$repo/../../coax/lib" "$(cd "$(dirname "$coax")/.." && pwd -P)/lib"; do
+  for d in "$repo/coax/lib" "$repo/vendor/coax/coax/lib" "$repo/../coax/lib" "$repo/../../coax/lib" "$(cd "$(dirname "$coax")/.." && pwd -P)/lib"; do
     if [[ -d "$d" ]]; then
       coax_lib="$(cd "$d" && pwd -P)"
       break
@@ -79,7 +79,7 @@ EOF
 
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 pids=()
-"$coax" metal-compute "$repo/psionic/lib/qwen4/kernels.coax" "${coax_pkg[@]}" --release > "$out/qwen4-kernels.metal" & pids+=($!)
+{ printf '#pragma METAL fp contract(fast)\n'; "$coax" metal-compute "$repo/psionic/lib/qwen4/kernels.coax" "${coax_pkg[@]}" --release; } > "$out/qwen4-kernels.metal" & pids+=($!)
 "$coax" lib "$bundle_src" "${coax_pkg[@]}" --release -o "$out/obj/qwen4-coax-bundle.o" & pids+=($!)
 "$coax" header "$bundle_src" "${coax_pkg[@]}" > "$out/obj/qwen4-coax-bundle.h" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
