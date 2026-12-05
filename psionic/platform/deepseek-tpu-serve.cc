@@ -7,8 +7,10 @@
 
 #include "tpu-host.h"
 #include "tpu-coax.h"
+#include "tpu-deepseek-loader.h"
 #define tpu_sha256_hex tpu_ds41_sha256_hex
 #include "tpu-pylon-beacon.h"
+#include "deepseek-v41-serve.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -183,7 +185,8 @@ static bool write_file_atomic(const std::string &path, const uint8_t *data, size
 static PtStatus compile_or_load_cached(
     const PtDeviceInfo &info, const std::string &cache_dir, bool use_cache,
     const char *tag, int num_replicas, const char *mlir, size_t mlir_len,
-    PtExecutable *out_exec, double *out_sec, bool *out_hit
+    PtExecutable *out_exec, double *out_sec, bool *out_hit,
+    const int64_t *device_ids = nullptr, size_t num_device_ids = 0
 ) {
     if (out_hit) *out_hit = false;
     uint64_t h = 14695981039346656037ULL;
@@ -193,6 +196,9 @@ static PtStatus compile_or_load_cached(
     h = fnv1a_update(h, "|", 1);
     h = fnv1a_update(h, info.platform_version, strlen(info.platform_version));
     h = fnv1a_update(h, &num_replicas, sizeof(num_replicas));
+    if (device_ids && num_device_ids > 0) {
+        h = fnv1a_update(h, device_ids, num_device_ids * sizeof(int64_t));
+    }
     h = fnv1a_update(h, mlir, mlir_len);
 
     char key_hex[32];
@@ -210,7 +216,9 @@ static PtStatus compile_or_load_cached(
         }
     }
 
-    PtStatus st = pt_compile_mlir_pmap(mlir, mlir_len, num_replicas, out_exec, out_sec);
+    PtStatus st = (device_ids && num_device_ids > 0)
+        ? pt_compile_mlir_pmap_ordered(mlir, mlir_len, num_replicas, device_ids, num_device_ids, out_exec, out_sec)
+        : pt_compile_mlir_pmap(mlir, mlir_len, num_replicas, out_exec, out_sec);
     if (st != PT_OK) return st;
 
     if (use_cache && !cache_dir.empty()) {
@@ -446,6 +454,12 @@ static bool http_send_sse_data(int fd, const std::string &payload) {
 
 struct Ds41CliCfg {
     std::string model_dir;
+    std::string tokenizer_path;
+    std::string engram_map_path;
+    std::string engram_shard47_path;
+    std::string engram_shard48_path;
+    std::string eng_proj_shard_path;
+    std::string thinking_mode = "thinking";
     std::string cache_dir;
     std::string dump_top128_path;
     std::string prompt;
@@ -455,6 +469,7 @@ struct Ds41CliCfg {
 
     int n_layers = 40;
     int batch = 1;
+    int prefill_chunk = 32;
     int max_comp_seq = 2048;
     int max_seq = 8192;
     int max_new = 16;
@@ -463,6 +478,9 @@ struct Ds41CliCfg {
     bool enable_dspark = true;
     bool donate_kv = true;
     bool use_cache = true;
+    bool host_order = true;
+    bool bf16_dense = true;
+    bool engram_ici_sum = true;
     bool skip_admit = false;
 
     bool synthetic_smoke = false;
@@ -493,20 +511,35 @@ struct Ds41TpuEngine {
     coax_t_TpuBudget hbm_budget;
     size_t n_local = 0;
     size_t exec_devs = 0;
+    int replica_map[64] = {0};
     int64_t started_at_unix = 0;
+    bool real_weights = false;
 
     PtExecutable exec_hc = nullptr;
     PtExecutable exec_fp8 = nullptr;
     PtExecutable exec_moe = nullptr;
     PtExecutable exec_mla = nullptr;
     PtExecutable exec_decode = nullptr;
+    PtExecutable exec_prefill = nullptr;
     PtExecutable exec_dspark = nullptr;
     PtExecutable exec_kv_gate = nullptr;
     PtExecutable exec_ici_gate = nullptr;
 
     PtCompiledMemoryStats decode_mem;
+    PtCompiledMemoryStats prefill_mem;
     PtCompiledMemoryStats dspark_mem;
     size_t decode_param_layouts = 0;
+
+    PtDeepseekTpuWeights weights;
+    bool weights_loaded = false;
+    uint32_t *token_map = nullptr;
+    PtDeepseekShardMap eng_shard[2];
+    PtDeepseekEngramHost eng_host[2];
+    bool has_eng_slot[2] = {false, false};
+    int eng_owner_node[2] = {0, 0};
+    DsV41Tokenizer tok;
+    bool has_tokenizer = false;
+    uint64_t coord_seq = 0;
 
     PtReplicatedBuffer kv_state;
     PtReplicatedBuffer kv_delta;
@@ -521,12 +554,27 @@ static coax_t_TpuChip detect_chip_kind(const char *device_kind) {
         return COAX_TpuChip_v7x;
     }
     if (strstr(device_kind, "v6e") || strstr(device_kind, "Trillium")) return COAX_TpuChip_v6e;
-    if (strstr(device_kind, "v5p")) return COAX_TpuChip_v5p;
-    if (strstr(device_kind, "v5e") || strstr(device_kind, "v5lite")) return COAX_TpuChip_v5e;
+    if (strstr(device_kind, "v5e") || strstr(device_kind, "v5lite") || strstr(device_kind, "v5 lite")) {
+        return COAX_TpuChip_v5e;
+    }
+    if (strstr(device_kind, "v5p") || strstr(device_kind, "TPU v5")) return COAX_TpuChip_v5p;
     return COAX_TpuChip_v7x;
 }
 
 static void destroy_ds41_engine(Ds41TpuEngine &eng) {
+    for (int s = 0; s < 2; s++) {
+        if (eng.has_eng_slot[s]) {
+            pt_deepseek_engram_close(&eng.eng_host[s]);
+            pt_deepseek_shard_close(&eng.eng_shard[s]);
+            eng.has_eng_slot[s] = false;
+        }
+    }
+    free(eng.token_map);
+    eng.token_map = nullptr;
+    if (eng.weights_loaded) {
+        (void)pt_deepseek_tpu_weights_destroy(&eng.weights);
+        eng.weights_loaded = false;
+    }
     if (eng.kv_initialized) {
         (void)pt_replicated_destroy(&eng.kv_state);
         (void)pt_replicated_destroy(&eng.kv_delta);
@@ -535,6 +583,7 @@ static void destroy_ds41_engine(Ds41TpuEngine &eng) {
     if (eng.exec_ici_gate) { (void)pt_executable_destroy(eng.exec_ici_gate); eng.exec_ici_gate = nullptr; }
     if (eng.exec_kv_gate)  { (void)pt_executable_destroy(eng.exec_kv_gate);  eng.exec_kv_gate = nullptr; }
     if (eng.exec_dspark)   { (void)pt_executable_destroy(eng.exec_dspark);   eng.exec_dspark = nullptr; }
+    if (eng.exec_prefill)  { (void)pt_executable_destroy(eng.exec_prefill);  eng.exec_prefill = nullptr; }
     if (eng.exec_decode)   { (void)pt_executable_destroy(eng.exec_decode);   eng.exec_decode = nullptr; }
     if (eng.exec_mla)      { (void)pt_executable_destroy(eng.exec_mla);      eng.exec_mla = nullptr; }
     if (eng.exec_moe)      { (void)pt_executable_destroy(eng.exec_moe);      eng.exec_moe = nullptr; }
@@ -546,12 +595,333 @@ static void destroy_ds41_engine(Ds41TpuEngine &eng) {
     }
 }
 
+static coax_string coax_cstr(const char *s) {
+    return coax_string{ s, s ? (int64_t)strlen(s) : 0 };
+}
+
+static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
+    eng.cfg.batch = 1;
+    int total_devs = eng.info.num_devices > 0 ? eng.info.num_devices : eng.info.num_addressable_devices;
+    if (eng.cfg.ep_ways <= 1 && total_devs > eng.info.num_addressable_devices) {
+        eng.cfg.ep_ways = total_devs;
+    }
+    if (eng.cfg.tp_ways <= 0) {
+        int want = (eng.cfg.ep_ways > 1)
+            ? (eng.info.num_addressable_devices > 0 ? eng.info.num_addressable_devices : 4)
+            : total_devs;
+        if (want > 8) want = 8;
+        if (eng.cfg.ep_ways > 1 && want > eng.cfg.ep_ways) want = eng.cfg.ep_ways;
+        while (want > 1 && (8 % want != 0 || (eng.cfg.ep_ways > 1 && eng.cfg.ep_ways % want != 0))) {
+            want /= 2;
+        }
+        eng.cfg.tp_ways = want < 1 ? 1 : want;
+    }
+    if (eng.cfg.ep_ways < 1) eng.cfg.ep_ways = 1;
+
+    coax_default_t_TpuDs41Config(&eng.gcfg);
+    eng.gcfg.n_layers = eng.cfg.n_layers;
+    eng.gcfg.batch = 1;
+    eng.gcfg.max_comp_seq = eng.cfg.max_comp_seq;
+    eng.gcfg.max_seq = eng.cfg.max_seq;
+    eng.gcfg.tp_ways = eng.cfg.tp_ways;
+    eng.gcfg.ep_ways = eng.cfg.ep_ways;
+    eng.gcfg.donate_kv = eng.cfg.donate_kv;
+    eng.gcfg.bf16_dense = eng.cfg.bf16_dense;
+    eng.gcfg.engram_ici_sum = (eng.cfg.engram_ici_sum && eng.cfg.num_nodes > 1);
+
+    if (!tpu_ds41_config_valid(eng.gcfg)) {
+        fprintf(stderr, "[psionic-deepseek-tpu] invalid real-weight config (tp=%d, ep=%d, layers=%d, comp=%d, seq=%d)\n",
+                eng.cfg.tp_ways, eng.cfg.ep_ways, eng.cfg.n_layers, eng.cfg.max_comp_seq, eng.cfg.max_seq);
+        return PT_ARGUMENT;
+    }
+
+    int64_t total_reps = tpu_ds41_num_replicas(eng.gcfg);
+    eng.hbm_budget = tpu_ds41_admit_hbm(
+        eng.chip_kind, total_reps, eng.gcfg.tp_ways, eng.gcfg.ep_ways,
+        eng.gcfg.max_comp_seq, eng.info.hbm_allocatable_bytes, false
+    );
+    if (!eng.cfg.skip_admit && eng.gcfg.n_layers == 40 && eng.hbm_budget.per_device_total_bytes <= 0) {
+        fprintf(stderr, "[psionic-deepseek-tpu] HBM admission refused on %s (replicas=%lld, tp=%lld, ep=%lld)\n",
+                tpu_pylon_chip_str((uint8_t)eng.chip_kind),
+                (long long)total_reps, (long long)eng.gcfg.tp_ways, (long long)eng.gcfg.ep_ways);
+        return PT_MEMORY;
+    }
+
+    std::vector<int64_t> topo_ids;
+    if (eng.cfg.host_order && eng.cfg.num_nodes > 1 && total_reps == (int64_t)total_devs) {
+        topo_ids.resize((size_t)total_reps);
+        size_t got_ids = 0;
+        if (pt_build_topology_device_ids(eng.cfg.tp_ways, topo_ids.data(), topo_ids.size(), &got_ids) != PT_OK ||
+            got_ids != (size_t)total_reps) {
+            topo_ids.clear();
+        }
+    }
+    const int64_t *topo_ptr = topo_ids.empty() ? nullptr : topo_ids.data();
+    size_t topo_n = topo_ids.size();
+
+    if (eng.cfg.node_id == 0) {
+        fprintf(stderr,
+                "[psionic-deepseek-tpu] opened PJRT v%d.%d (%s / %s) | global_devs=%d local_devs=%d tp=%lld ep=%lld prefill_chunk=%d topo=%s hbm=%.2f GiB\n",
+                eng.info.api_major, eng.info.api_minor, eng.info.device_kind, eng.info.platform_version,
+                eng.info.num_devices, eng.info.num_addressable_devices,
+                (long long)eng.gcfg.tp_ways, (long long)eng.gcfg.ep_ways, eng.cfg.prefill_chunk,
+                topo_n > 0 ? "host_cube" : "default",
+                (double)eng.info.hbm_allocatable_bytes / (1024.0 * 1024.0 * 1024.0));
+        fflush(stderr);
+    }
+
+    std::vector<uint8_t> mlir_buf(4 * 1024 * 1024);
+    coax_v_u8 out_v = { mlir_buf.data(), (int64_t)mlir_buf.size() };
+    double sec = 0.0;
+    bool hit = false;
+
+    coax_t_TpuEmitResult er = tpu_ds41_emit_decode_step_module(out_v, eng.gcfg, coax_cstr("auto"));
+    if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
+    char dtag[64];
+    snprintf(dtag, sizeof(dtag), "ds41_real_decode_b1_bf%d_ici%d",
+             eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0);
+    PtStatus st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
+                                         dtag, (int)total_reps,
+                                         (const char *)mlir_buf.data(), (size_t)er.written,
+                                         &eng.exec_decode, &sec, &hit, topo_ptr, topo_n);
+    if (st != PT_OK) {
+        fprintf(stderr, "[psionic-deepseek-tpu] compile decode_step failed: %s\n", pt_log());
+        return st;
+    }
+    (void)pt_executable_get_compiled_memory_stats(eng.exec_decode, &eng.decode_mem);
+    if (eng.cfg.node_id == 0) {
+        fprintf(stderr, "[psionic-deepseek-tpu] compiled decode_b1 in %.2fs (cache=%d, code=%lld B, alias=%lld B)\n",
+                sec, hit ? 1 : 0, (long long)eng.decode_mem.generated_code_bytes, (long long)eng.decode_mem.alias_bytes);
+        fflush(stderr);
+    }
+
+    PtMemoryLayout decode_layouts[64];
+    memset(decode_layouts, 0, sizeof(decode_layouts));
+    size_t n_lay = 0;
+    if (pt_executable_get_parameter_layouts(eng.exec_decode, decode_layouts, 64, &n_lay) == PT_OK) {
+        eng.decode_param_layouts = n_lay;
+    }
+    size_t rcnt = 0;
+    if (pt_executable_replica_map(eng.exec_decode, eng.replica_map, 64, &rcnt) == PT_OK && rcnt > 0) {
+        eng.n_local = rcnt;
+    } else {
+        for (size_t d = 0; d < eng.n_local; d++) eng.replica_map[d] = (int)d;
+    }
+    int local_dids[64] = {0};
+    for (size_t d = 0; d < eng.n_local; d++) {
+        (void)pt_device_id((int)d, &local_dids[d]);
+        if (topo_n == (size_t)total_reps) {
+            for (size_t r = 0; r < topo_n; r++) {
+                if (topo_ids[r] == (int64_t)local_dids[d]) {
+                    eng.replica_map[d] = (int)r;
+                    break;
+                }
+            }
+        }
+    }
+    eng.exec_devs = eng.n_local;
+    {
+        fprintf(stderr, "[psionic-deepseek-tpu] node %d local_devs=%zu did=[", eng.cfg.node_id, eng.n_local);
+        for (size_t d = 0; d < eng.n_local; d++) fprintf(stderr, "%s%d", d ? " " : "", local_dids[d]);
+        fprintf(stderr, "] replica_map=[");
+        for (size_t d = 0; d < eng.n_local; d++) fprintf(stderr, "%s%d", d ? " " : "", eng.replica_map[d]);
+        fprintf(stderr, "]\n");
+        fflush(stderr);
+    }
+
+    {
+        FILE *ef = fopen((eng.cfg.model_dir + "/.ep_ways.tmp").c_str(), "w");
+        if (ef) { fprintf(ef, "%lld\n", (long long)eng.gcfg.ep_ways); fclose(ef);
+                  (void)rename((eng.cfg.model_dir + "/.ep_ways.tmp").c_str(), (eng.cfg.model_dir + "/.ep_ways").c_str()); }
+        FILE *rf = fopen((eng.cfg.model_dir + "/.local_replicas.tmp").c_str(), "w");
+        if (rf) { for (size_t d = 0; d < eng.n_local; d++) fprintf(rf, "%s%d", d ? " " : "", eng.replica_map[d]);
+                  fprintf(rf, "\n"); fclose(rf);
+                  (void)rename((eng.cfg.model_dir + "/.local_replicas.tmp").c_str(), (eng.cfg.model_dir + "/.local_replicas").c_str()); }
+    }
+
+    if (eng.cfg.prefill_chunk >= 2 && (eng.cfg.prefill_chunk % 2) == 0 &&
+        eng.cfg.prefill_chunk <= eng.gcfg.sliding_window) {
+        auto lay_at = [&](int idx) -> coax_string {
+            return ((size_t)idx < n_lay && decode_layouts[idx].valid)
+                ? coax_cstr(decode_layouts[idx].serialized)
+                : coax_cstr("auto");
+        };
+        er = tpu_ds41_emit_prefill_chunk_pinned(
+            out_v, eng.gcfg, eng.cfg.prefill_chunk,
+            lay_at(PT_DS41_ARG_MOE_W1_P), lay_at(PT_DS41_ARG_MOE_W1_S),
+            lay_at(PT_DS41_ARG_MOE_W3_P), lay_at(PT_DS41_ARG_MOE_W3_S),
+            lay_at(PT_DS41_ARG_MOE_W2_P), lay_at(PT_DS41_ARG_MOE_W2_S));
+        if (er.status != COAX_TpuEmitStatus_ok) return PT_COMPILE;
+        char ptag[64];
+        snprintf(ptag, sizeof(ptag), "ds41_real_prefill_c%d_bf%d_ici%d",
+                 eng.cfg.prefill_chunk, eng.gcfg.bf16_dense ? 1 : 0, eng.gcfg.engram_ici_sum ? 1 : 0);
+        st = compile_or_load_cached(eng.info, eng.cfg.cache_dir, eng.cfg.use_cache,
+                                    ptag, (int)total_reps,
+                                    (const char *)mlir_buf.data(), (size_t)er.written,
+                                    &eng.exec_prefill, &sec, &hit, topo_ptr, topo_n);
+        if (st != PT_OK) {
+            fprintf(stderr, "[psionic-deepseek-tpu] compile prefill_chunk(%d) failed: %s\n",
+                    eng.cfg.prefill_chunk, pt_log());
+            return st;
+        }
+        (void)pt_executable_get_compiled_memory_stats(eng.exec_prefill, &eng.prefill_mem);
+        if (eng.cfg.node_id == 0) {
+            fprintf(stderr, "[psionic-deepseek-tpu] compiled prefill_c%d in %.2fs (cache=%d)\n",
+                    eng.cfg.prefill_chunk, sec, hit ? 1 : 0);
+            fflush(stderr);
+        }
+    }
+
+    PtDeepseekLoaderConfig lcfg;
+    pt_deepseek_v41_default_config(&lcfg);
+    lcfg.n_layers = eng.gcfg.n_layers;
+
+    PtDeepseekTpuLoadOptions lopts;
+    memset(&lopts, 0, sizeof(lopts));
+    lopts.tp_ways = (int)eng.gcfg.tp_ways;
+    lopts.ep_ways = (int)eng.gcfg.ep_ways;
+    lopts.kv_batch = 1;
+    lopts.sliding_window = eng.gcfg.sliding_window;
+    lopts.max_comp_seq = eng.gcfg.max_comp_seq;
+    lopts.max_seq = eng.gcfg.max_seq;
+    lopts.replica_map = eng.replica_map;
+    lopts.num_replica_map = eng.n_local;
+    lopts.param_layouts = n_lay > 0 ? decode_layouts : nullptr;
+    lopts.num_param_layouts = n_lay;
+    lopts.eng_proj_shard_path = eng.cfg.eng_proj_shard_path.empty() ? nullptr : eng.cfg.eng_proj_shard_path.c_str();
+    lopts.bf16_dense = eng.gcfg.bf16_dense;
+
+    char err_buf[512] = {0};
+    st = pt_deepseek_tpu_stream_load(eng.cfg.model_dir.c_str(), &lcfg, &lopts, &eng.weights, err_buf, sizeof(err_buf));
+    if (st != PT_OK) {
+        fprintf(stderr, "[psionic-deepseek-tpu] node %d stream_load failed (%d): %s\n",
+                eng.cfg.node_id, (int)st, err_buf);
+        return st;
+    }
+    eng.weights_loaded = true;
+
+    int64_t hbm_used = 0, hbm_lim = 0;
+    (void)pt_device_memory_stats(0, &hbm_used, &hbm_lim);
+    fprintf(stderr, "[psionic-deepseek-tpu] node %d uploaded %.2f GiB/dev in %.2fs (HBM live=%.2f / %.2f GiB)\n",
+            eng.cfg.node_id, (double)eng.weights.bytes_per_device / (1024.0 * 1024.0 * 1024.0),
+            eng.weights.load_seconds, (double)hbm_used / (1024.0 * 1024.0 * 1024.0),
+            (double)hbm_lim / (1024.0 * 1024.0 * 1024.0));
+    fflush(stderr);
+    {
+        std::string uf_tmp = eng.cfg.model_dir + "/.hbm_uploaded.tmp";
+        std::string uf_dst = eng.cfg.model_dir + "/.hbm_uploaded";
+        FILE *uf = fopen(uf_tmp.c_str(), "w");
+        if (uf) {
+            fprintf(uf, "1\n");
+            fclose(uf);
+            (void)rename(uf_tmp.c_str(), uf_dst.c_str());
+        }
+    }
+
+    std::string map_path = !eng.cfg.engram_map_path.empty()
+        ? eng.cfg.engram_map_path
+        : (eng.cfg.model_dir + "/engram-map.u32");
+    if (eng.cfg.engram_map_path.empty() && access(map_path.c_str(), R_OK) != 0 &&
+        access("/tmp/ds41_build/engram-map.u32", R_OK) == 0) {
+        map_path = "/tmp/ds41_build/engram-map.u32";
+    }
+    if (access(map_path.c_str(), R_OK) == 0 || !eng.cfg.engram_map_path.empty()) {
+        st = pt_deepseek_load_token_map_file(map_path.c_str(), (size_t)lcfg.vocab, &eng.token_map, err_buf, sizeof(err_buf));
+        if (st != PT_OK) {
+            fprintf(stderr, "[psionic-deepseek-tpu] node %d token_map load failed: %s\n", eng.cfg.node_id, err_buf);
+            return st;
+        }
+    }
+    if (lcfg.engram_compressed_vocab > 0 && lcfg.engram_compressed_vocab < lcfg.vocab && !eng.token_map) {
+        fprintf(stderr, "[psionic-deepseek-tpu] node %d missing required Engram token_map (%s)\n",
+                eng.cfg.node_id, map_path.c_str());
+        return PT_ARGUMENT;
+    }
+
+    eng.eng_owner_node[0] = 0;
+    eng.eng_owner_node[1] = (eng.cfg.num_nodes > 1) ? 1 : 0;
+    const std::string s47 = !eng.cfg.engram_shard47_path.empty()
+        ? eng.cfg.engram_shard47_path : (eng.cfg.model_dir + "/model-00047-of-00048.safetensors");
+    const std::string s48 = !eng.cfg.engram_shard48_path.empty()
+        ? eng.cfg.engram_shard48_path : (eng.cfg.model_dir + "/model-00048-of-00048.safetensors");
+
+    for (int slot = 0; slot < 2; slot++) {
+        int req_layer = (slot == 0) ? 1 : 14;
+        if (eng.gcfg.n_layers <= req_layer || eng.cfg.node_id != eng.eng_owner_node[slot]) continue;
+        const std::string &spath = (slot == 0) ? s47 : s48;
+        memset(&eng.eng_shard[slot], 0, sizeof(eng.eng_shard[slot]));
+        memset(&eng.eng_host[slot], 0, sizeof(eng.eng_host[slot]));
+        st = pt_deepseek_engram_open_single_shard(
+            spath.c_str(), &lcfg, slot, eng.token_map,
+            &eng.eng_shard[slot], &eng.eng_host[slot], err_buf, sizeof(err_buf));
+        if (st != PT_OK) {
+            fprintf(stderr, "[psionic-deepseek-tpu] node %d open Engram slot %d (%s) failed: %s\n",
+                    eng.cfg.node_id, slot, spath.c_str(), err_buf);
+            return st;
+        }
+        eng.has_eng_slot[slot] = true;
+        fprintf(stderr, "[psionic-deepseek-tpu] node %d mmap'd Host Engram slot %d (layer %d, %.2f GiB, 0 B TPU HBM)\n",
+                eng.cfg.node_id, slot, req_layer,
+                (double)eng.eng_shard[slot].file_size / (1024.0 * 1024.0 * 1024.0));
+        fflush(stderr);
+    }
+
+    {
+        std::string tok_path = !eng.cfg.tokenizer_path.empty()
+            ? eng.cfg.tokenizer_path : (eng.cfg.model_dir + "/tokenizer.json");
+        if (eng.cfg.tokenizer_path.empty() && access(tok_path.c_str(), R_OK) != 0 &&
+            access("/tmp/ds41_build/tokenizer.json", R_OK) == 0) {
+            tok_path = "/tmp/ds41_build/tokenizer.json";
+        }
+        if (!eng.tok.load(tok_path.c_str())) {
+            fprintf(stderr, "[psionic-deepseek-tpu] node %d failed loading tokenizer from %s\n",
+                    eng.cfg.node_id, tok_path.c_str());
+            return PT_ARGUMENT;
+        }
+        eng.has_tokenizer = true;
+        if (eng.cfg.node_id == 0) {
+            fprintf(stderr, "[psionic-deepseek-tpu] loaded tokenizer (%d tokens) from %s\n",
+                    eng.tok.vocab_size, tok_path.c_str());
+            fflush(stderr);
+        }
+    }
+
+    if (eng.cfg.num_nodes > 1) {
+        char rkey[64];
+        snprintf(rkey, sizeof(rkey), "ds41_ready_%d", eng.cfg.node_id);
+        int32_t one = 1;
+        if (pt_coord_put(rkey, &one, sizeof(one)) != PT_OK) return PT_DEVICE;
+        if (eng.cfg.node_id == 0) {
+            for (int n = 1; n < eng.cfg.num_nodes; n++) {
+                snprintf(rkey, sizeof(rkey), "ds41_ready_%d", n);
+                void *val = nullptr;
+                size_t vlen = 0;
+                if (pt_coord_get(rkey, 1800000, &val, &vlen) != PT_OK) { free(val); return PT_DEVICE; }
+                free(val);
+            }
+            int32_t all_go = 1;
+            if (pt_coord_put("ds41_all_ready", &all_go, sizeof(all_go)) != PT_OK) return PT_DEVICE;
+            fprintf(stderr, "[psionic-deepseek-tpu] all %d nodes ready!\n", eng.cfg.num_nodes);
+            fflush(stderr);
+        } else {
+            void *val = nullptr;
+            size_t vlen = 0;
+            if (pt_coord_get("ds41_all_ready", 1800000, &val, &vlen) != PT_OK) { free(val); return PT_DEVICE; }
+            free(val);
+        }
+    }
+    return PT_OK;
+}
+
 static PtStatus init_ds41_engine(Ds41TpuEngine &eng, const Ds41CliCfg &cfg) {
     eng.cfg = cfg;
+    eng.real_weights = (!cfg.model_dir.empty() && !cfg.synthetic_smoke);
     eng.started_at_unix = (int64_t)time(nullptr);
     memset(&eng.info, 0, sizeof(eng.info));
     memset(&eng.decode_mem, 0, sizeof(eng.decode_mem));
+    memset(&eng.prefill_mem, 0, sizeof(eng.prefill_mem));
     memset(&eng.dspark_mem, 0, sizeof(eng.dspark_mem));
+    memset(&eng.weights, 0, sizeof(eng.weights));
     memset(&eng.kv_state, 0, sizeof(eng.kv_state));
     memset(&eng.kv_delta, 0, sizeof(eng.kv_delta));
 
@@ -570,6 +940,10 @@ static PtStatus init_ds41_engine(Ds41TpuEngine &eng, const Ds41CliCfg &cfg) {
     eng.n_local = (size_t)eng.info.num_addressable_devices;
     eng.chip_kind = detect_chip_kind(eng.info.device_kind);
 
+    if (eng.real_weights) {
+        return init_ds41_real_weights(eng);
+    }
+
     if (eng.cfg.tp_ways <= 0) {
         eng.cfg.tp_ways = (eng.n_local >= 8) ? 8 : (int)eng.n_local;
     }
@@ -583,6 +957,8 @@ static PtStatus init_ds41_engine(Ds41TpuEngine &eng, const Ds41CliCfg &cfg) {
     eng.gcfg.tp_ways = eng.cfg.tp_ways;
     eng.gcfg.ep_ways = eng.cfg.ep_ways;
     eng.gcfg.donate_kv = eng.cfg.donate_kv;
+    eng.gcfg.bf16_dense = false;
+    eng.gcfg.engram_ici_sum = false;
 
     if (!tpu_ds41_config_valid(eng.gcfg)) {
         fprintf(stderr, "[psionic-deepseek-tpu] invalid DeepSeek-V4.1 config (tp=%d, ep=%d, layers=%d)\n",
@@ -754,6 +1130,426 @@ static PtStatus run_ds41_decode_step(Ds41TpuEngine &eng, const int32_t *ctx_toks
     return PT_OK;
 }
 
+/* ---- Real-Weight Multi-Host Coordination, Split Engram & Generation ------ */
+
+enum Ds41CoordCmdType {
+    DS41_CMD_GEN  = 1,
+    DS41_CMD_EXIT = 2
+};
+
+struct Ds41CoordCmd {
+    int32_t cmd_type;
+    int32_t max_new;
+    int32_t stop_on_eos;
+    int32_t n_prompt;
+    int32_t is_thinking;
+    int32_t n_stops;
+    int32_t stops_bytes;
+};
+
+struct Ds41GenResult {
+    std::vector<int32_t> tokens;
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    double decode_tok_s = 0.0;
+    bool stopped_eos = false;
+    std::string finish_reason = "length";
+};
+
+static bool ds41_broadcast_cmd(Ds41TpuEngine &eng, Ds41CoordCmd &cmd,
+                               std::vector<int32_t> &prompt_ids,
+                               std::vector<std::string> &stops) {
+    if (eng.cfg.num_nodes <= 1) return true;
+    uint64_t seq = ++eng.coord_seq;
+    char key[64];
+    snprintf(key, sizeof(key), "ds41_cmd_%llu", (unsigned long long)seq);
+
+    if (eng.cfg.node_id == 0) {
+        std::vector<uint8_t> sbuf;
+        for (size_t i = 0; i < stops.size(); i++) {
+            uint32_t sl = (uint32_t)stops[i].size();
+            size_t off = sbuf.size();
+            sbuf.resize(off + sizeof(uint32_t) + sl);
+            memcpy(sbuf.data() + off, &sl, sizeof(uint32_t));
+            if (sl > 0) memcpy(sbuf.data() + off + sizeof(uint32_t), stops[i].data(), sl);
+        }
+        cmd.n_stops = (int32_t)stops.size();
+        cmd.stops_bytes = (int32_t)sbuf.size();
+        size_t pbytes = (size_t)cmd.n_prompt * sizeof(int32_t);
+        size_t total = sizeof(Ds41CoordCmd) + pbytes + sbuf.size();
+        std::vector<uint8_t> buf(total);
+        memcpy(buf.data(), &cmd, sizeof(Ds41CoordCmd));
+        if (pbytes > 0) memcpy(buf.data() + sizeof(Ds41CoordCmd), prompt_ids.data(), pbytes);
+        if (!sbuf.empty()) memcpy(buf.data() + sizeof(Ds41CoordCmd) + pbytes, sbuf.data(), sbuf.size());
+        return pt_coord_put(key, buf.data(), buf.size()) == PT_OK;
+    } else {
+        void *val = nullptr;
+        size_t vlen = 0;
+        if (pt_coord_get(key, 86400000, &val, &vlen) != PT_OK || !val || vlen < sizeof(Ds41CoordCmd)) {
+            free(val);
+            return false;
+        }
+        memcpy(&cmd, val, sizeof(Ds41CoordCmd));
+        size_t pbytes = (size_t)cmd.n_prompt * sizeof(int32_t);
+        size_t sbytes = (size_t)(cmd.stops_bytes > 0 ? cmd.stops_bytes : 0);
+        if (vlen < sizeof(Ds41CoordCmd) + pbytes + sbytes) {
+            free(val);
+            return false;
+        }
+        prompt_ids.resize((size_t)cmd.n_prompt);
+        if (pbytes > 0) {
+            memcpy(prompt_ids.data(), (const uint8_t *)val + sizeof(Ds41CoordCmd), pbytes);
+        }
+        stops.clear();
+        const uint8_t *sp = (const uint8_t *)val + sizeof(Ds41CoordCmd) + pbytes;
+        size_t soff = 0;
+        for (int32_t i = 0; i < cmd.n_stops && soff + sizeof(uint32_t) <= sbytes; i++) {
+            uint32_t sl = 0;
+            memcpy(&sl, sp + soff, sizeof(uint32_t));
+            soff += sizeof(uint32_t);
+            if (soff + sl > sbytes) break;
+            stops.emplace_back((const char *)(sp + soff), (size_t)sl);
+            soff += sl;
+        }
+        free(val);
+        return true;
+    }
+}
+
+static void build_ngram_b4_range(const std::vector<int32_t> &toks, int start_pos, int count,
+                                 std::vector<int32_t> &out_b4) {
+    out_b4.assign((size_t)count * 4u, -1);
+    for (int i = 0; i < count; i++) {
+        int p = start_pos + i;
+        for (int k = 0; k < 4; k++) {
+            int idx = p - k;
+            if (idx < 0 || idx >= (int)toks.size()) break;
+            int32_t tid = toks[(size_t)idx];
+            if (tid < 0 || tid == DS_V41_TOK_IMAGE) break;
+            out_b4[(size_t)i * 4u + (size_t)k] = tid;
+        }
+    }
+}
+
+/* Split Host Engram gather across Node 0 (slot 0 = layer 1) and Node 1 (slot 1 = layer 14),
+   carrying Node 0's `stop_flag_inout` in the 4-byte header of slot 0's broadcast! */
+static PtStatus gather_distributed_engram(
+    Ds41TpuEngine &eng, uint64_t seq_id, uint64_t sub_id,
+    const std::vector<int32_t> &all_toks, int start_pos, int count,
+    int32_t &stop_flag_inout, uint16_t *out_b_2_24_256
+) {
+    if (count <= 0) return PT_ARGUMENT;
+    const size_t row_u16 = 24u * 256u; /* 6144 BF16 = 12 KiB/token/slot */
+    std::vector<uint16_t> slot_buf[2];
+    slot_buf[0].assign((size_t)count * row_u16, 0);
+    slot_buf[1].assign((size_t)count * row_u16, 0);
+
+    std::vector<int32_t> ng_b4;
+    bool built_ng = false;
+    for (int s = 0; s < 2; s++) {
+        int req_layer = (s == 0) ? 1 : 14;
+        if (eng.gcfg.n_layers <= req_layer) continue;
+        if (eng.cfg.node_id == eng.eng_owner_node[s] && !(s == 0 && stop_flag_inout != 0)) {
+            if (!eng.has_eng_slot[s]) return PT_ARGUMENT;
+            if (!built_ng) { build_ngram_b4_range(all_toks, start_pos, count, ng_b4); built_ng = true; }
+            PtStatus gst = pt_deepseek_engram_gather_all_orders_host(
+                &eng.eng_host[s], req_layer, ng_b4.data(), count, nullptr, slot_buf[s].data());
+            if (gst != PT_OK) return gst;
+        }
+    }
+
+    if (eng.gcfg.engram_ici_sum && eng.cfg.num_nodes > 1) {
+        if (stop_flag_inout != 0) return PT_OK;
+    } else if (eng.cfg.num_nodes > 1) {
+        const int max_chunk = 2048; /* <= 24 MiB/packet (< 64 MiB tpu-host KV limit) */
+        /* 1. Post owned chunks first so Node 0 & Node 1 upload in parallel! */
+        for (int s = 0; s < 2; s++) {
+            int req_layer = (s == 0) ? 1 : 14;
+            if (eng.gcfg.n_layers <= req_layer && !(s == 0)) continue;
+            if (eng.cfg.node_id != eng.eng_owner_node[s]) continue;
+            for (int off = 0; off < count; off += max_chunk) {
+                int c = std::min(max_chunk, count - off);
+                char key[96];
+                snprintf(key, sizeof(key), "ds41_eg%d_%llu_%llu_%d",
+                         s, (unsigned long long)seq_id, (unsigned long long)sub_id, off);
+                if (s == 0 && off == 0) {
+                    size_t pay = (stop_flag_inout != 0 || eng.gcfg.n_layers <= 1) ? 0 : ((size_t)c * row_u16 * 2u);
+                    std::vector<uint8_t> pkt(sizeof(int32_t) + pay);
+                    memcpy(pkt.data(), &stop_flag_inout, sizeof(int32_t));
+                    if (pay > 0) memcpy(pkt.data() + sizeof(int32_t), &slot_buf[0][0], pay);
+                    if (pt_coord_put(key, pkt.data(), pkt.size()) != PT_OK) return PT_DEVICE;
+                    if (stop_flag_inout != 0) break;
+                } else if (eng.gcfg.n_layers > req_layer) {
+                    size_t pay = (size_t)c * row_u16 * 2u;
+                    if (pt_coord_put(key, &slot_buf[s][(size_t)off * row_u16], pay) != PT_OK) return PT_DEVICE;
+                }
+            }
+        }
+        /* 2. Read slot 0 chunk 0 first to check stop_flag_inout across all nodes in lockstep! */
+        for (int off = 0; off < count; off += max_chunk) {
+            int c = std::min(max_chunk, count - off);
+            if (eng.cfg.node_id != eng.eng_owner_node[0]) {
+                char key0[96];
+                snprintf(key0, sizeof(key0), "ds41_eg0_%llu_%llu_%d",
+                         (unsigned long long)seq_id, (unsigned long long)sub_id, off);
+                void *val = nullptr;
+                size_t vlen = 0;
+                if (pt_coord_get(key0, 600000, &val, &vlen) != PT_OK || !val) { free(val); return PT_DEVICE; }
+                if (off == 0) {
+                    if (vlen < sizeof(int32_t)) { free(val); return PT_DEVICE; }
+                    memcpy(&stop_flag_inout, val, sizeof(int32_t));
+                    if (stop_flag_inout != 0) { free(val); return PT_OK; }
+                    size_t pay = (eng.gcfg.n_layers <= 1) ? 0 : ((size_t)c * row_u16 * 2u);
+                    if (vlen != sizeof(int32_t) + pay) { free(val); return PT_DEVICE; }
+                    if (pay > 0) memcpy(&slot_buf[0][0], (const uint8_t *)val + sizeof(int32_t), pay);
+                } else if (eng.gcfg.n_layers > 1) {
+                    size_t pay = (size_t)c * row_u16 * 2u;
+                    if (vlen != pay) { free(val); return PT_DEVICE; }
+                    memcpy(&slot_buf[0][(size_t)off * row_u16], val, pay);
+                }
+                free(val);
+            } else if (off == 0 && stop_flag_inout != 0) {
+                return PT_OK;
+            }
+            if (eng.gcfg.n_layers > 14 && eng.cfg.node_id != eng.eng_owner_node[1]) {
+                char key1[96];
+                snprintf(key1, sizeof(key1), "ds41_eg1_%llu_%llu_%d",
+                         (unsigned long long)seq_id, (unsigned long long)sub_id, off);
+                void *val = nullptr;
+                size_t vlen = 0;
+                size_t pay = (size_t)c * row_u16 * 2u;
+                if (pt_coord_get(key1, 600000, &val, &vlen) != PT_OK || !val || vlen != pay) {
+                    free(val);
+                    return PT_DEVICE;
+                }
+                memcpy(&slot_buf[1][(size_t)off * row_u16], val, pay);
+                free(val);
+            }
+        }
+    } else if (stop_flag_inout != 0) {
+        return PT_OK;
+    }
+
+    for (int i = 0; i < count; i++) {
+        memcpy(out_b_2_24_256 + ((size_t)i * 2u + 0u) * row_u16, &slot_buf[0][(size_t)i * row_u16], row_u16 * 2u);
+        memcpy(out_b_2_24_256 + ((size_t)i * 2u + 1u) * row_u16, &slot_buf[1][(size_t)i * row_u16], row_u16 * 2u);
+    }
+    return PT_OK;
+}
+
+static PtStatus run_real_backbone_call(
+    Ds41TpuEngine &eng, PtExecutable exec, int batch,
+    const int32_t *tok_ids, int32_t pos, const uint16_t *engram_b_2_24_256,
+    int32_t *out_greedy, Ds41TeacherTop128Record *out_teacher
+) {
+    const int64_t d_tok[1] = { (int64_t)batch };
+    const int64_t d_eng[4] = { (int64_t)batch, 2, 24, 256 };
+    PtReplicatedBuffer b_tok, b_pos, b_eng;
+    memset(&b_tok, 0, sizeof(b_tok));
+    memset(&b_pos, 0, sizeof(b_pos));
+    memset(&b_eng, 0, sizeof(b_eng));
+
+    PtStatus st = pt_upload_replicated(eng.n_local, tok_ids, PJRT_Buffer_Type_S32, d_tok, 1, &b_tok);
+    if (st == PT_OK) st = pt_upload_replicated(eng.n_local, &pos, PJRT_Buffer_Type_S32, nullptr, 0, &b_pos);
+    if (st == PT_OK) {
+        if (eng.gcfg.engram_ici_sum && tpu_ds41_num_replicas(eng.gcfg) > 1 && eng.n_local > 1) {
+            std::vector<uint16_t> zero_eng((size_t)batch * 2u * 24u * 256u, 0);
+            const void *sh_eng[64];
+            sh_eng[0] = engram_b_2_24_256;
+            for (size_t d = 1; d < eng.n_local; d++) sh_eng[d] = zero_eng.data();
+            st = pt_upload_sharded(eng.n_local, sh_eng, PJRT_Buffer_Type_BF16, d_eng, 4, &b_eng);
+        } else {
+            st = pt_upload_replicated(eng.n_local, engram_b_2_24_256, PJRT_Buffer_Type_BF16, d_eng, 4, &b_eng);
+        }
+    }
+    if (st != PT_OK) {
+        (void)pt_replicated_destroy(&b_eng);
+        (void)pt_replicated_destroy(&b_pos);
+        (void)pt_replicated_destroy(&b_tok);
+        return st;
+    }
+
+    PtReplicatedBuffer *args[PT_DS41_DECODE_NUM_ARGS];
+    args[0] = &b_tok;
+    args[1] = &b_pos;
+    args[2] = &b_eng;
+    for (int s = 3; s < PT_DS41_DECODE_NUM_ARGS; s++) args[s] = &eng.weights.slots[s];
+
+    PtReplicatedBuffer outs_s[8];
+    memset(outs_s, 0, sizeof(outs_s));
+    PtReplicatedBuffer *outs[8];
+    for (int o = 0; o < 8; o++) outs[o] = &outs_s[o];
+    if (!eng.gcfg.donate_kv) {
+        outs[4] = &eng.weights.slots[3];
+        outs[5] = &eng.weights.slots[4];
+        outs[6] = &eng.weights.slots[5];
+        outs[7] = &eng.weights.slots[6];
+    }
+
+    const PtDonationPair dons[4] = { {3, 4}, {4, 5}, {5, 6}, {6, 7} };
+    st = pt_execute_replicated(
+        exec, eng.n_local, PT_DS41_DECODE_NUM_ARGS, args, 8, outs,
+        eng.gcfg.donate_kv ? dons : nullptr, eng.gcfg.donate_kv ? 4 : 0,
+        nullptr, 0, (int)(++eng.step_counter), nullptr
+    );
+    if (st == PT_OK && out_greedy) {
+        st = pt_download_buffer(outs_s[0].dev[0], out_greedy, (size_t)batch * sizeof(int32_t));
+    }
+    if (st == PT_OK && out_teacher && eng.cfg.node_id == 0) {
+        std::vector<int32_t> tids((size_t)batch * 128u);
+        std::vector<uint16_t> lps((size_t)batch * 128u);
+        st = pt_download_buffer(outs_s[1].dev[0], tids.data(), tids.size() * sizeof(int32_t));
+        if (st == PT_OK) st = pt_download_buffer(outs_s[2].dev[0], lps.data(), lps.size() * sizeof(uint16_t));
+        if (st == PT_OK) {
+            for (int b = 0; b < batch; b++) {
+                memcpy(out_teacher[b].token_ids, &tids[(size_t)b * 128u], 128u * sizeof(int32_t));
+                memcpy(out_teacher[b].logprobs_bf16, &lps[(size_t)b * 128u], 128u * sizeof(uint16_t));
+            }
+        }
+    }
+
+    for (int o = 0; o < (eng.gcfg.donate_kv ? 8 : 4); o++) (void)pt_replicated_destroy(&outs_s[o]);
+    (void)pt_replicated_destroy(&b_eng);
+    (void)pt_replicated_destroy(&b_pos);
+    (void)pt_replicated_destroy(&b_tok);
+    return st;
+}
+
+static PtStatus generate_real_sequence(
+    Ds41TpuEngine &eng, uint64_t req_seq_id, const std::vector<int32_t> &prompt_ids,
+    int max_new, bool stop_on_eos, DsV41StreamState *sse,
+    Ds41GenResult &out_res, std::vector<Ds41TeacherTop128Record> *out_teacher
+) {
+    out_res = Ds41GenResult();
+    if (prompt_ids.empty() || max_new < 1) return PT_ARGUMENT;
+    int n_prompt = (int)prompt_ids.size();
+    if (n_prompt >= eng.gcfg.max_seq) return PT_ARGUMENT;
+
+    PtStatus st = pt_deepseek_tpu_reset_kv_caches(&eng.weights);
+    if (st != PT_OK) return st;
+
+    std::vector<int32_t> all_toks = prompt_ids;
+    const size_t pair_u16 = 2u * 24u * 256u;
+    uint64_t sub_id = 0;
+
+    double t_pf0 = now_ms();
+    std::vector<uint16_t> pf_eng((size_t)n_prompt * pair_u16, 0);
+    int32_t zero_stop = 0;
+    st = gather_distributed_engram(eng, req_seq_id, ++sub_id, all_toks, 0, n_prompt, zero_stop, pf_eng.data());
+    if (st != PT_OK) return st;
+
+    int pos = 0;
+    int32_t next_tok = 0;
+    Ds41TeacherTop128Record last_trec;
+    bool want_trec = (out_teacher != nullptr && eng.cfg.node_id == 0);
+    const int pchunk = eng.exec_prefill ? eng.cfg.prefill_chunk : 0;
+    std::vector<int32_t> c_toks((size_t)(pchunk > 0 ? pchunk : 1));
+    std::vector<Ds41TeacherTop128Record> c_trecs((size_t)(pchunk > 0 ? pchunk : 1));
+
+    while (pos < n_prompt) {
+        int rem = n_prompt - pos;
+        if (pchunk >= 2 && rem >= pchunk && (pos % 2) == 0) {
+            st = run_real_backbone_call(eng, eng.exec_prefill, pchunk, &all_toks[(size_t)pos], pos,
+                                        &pf_eng[(size_t)pos * pair_u16], c_toks.data(),
+                                        want_trec ? c_trecs.data() : nullptr);
+            if (st != PT_OK) return st;
+            next_tok = c_toks[(size_t)(pchunk - 1)];
+            if (want_trec) last_trec = c_trecs[(size_t)(pchunk - 1)];
+            pos += pchunk;
+        } else {
+            st = run_real_backbone_call(eng, eng.exec_decode, 1, &all_toks[(size_t)pos], pos,
+                                        &pf_eng[(size_t)pos * pair_u16], &next_tok,
+                                        want_trec ? &last_trec : nullptr);
+            if (st != PT_OK) return st;
+            pos += 1;
+        }
+    }
+    out_res.prefill_ms = now_ms() - t_pf0;
+
+    auto step_sse = [&](int32_t tok) -> bool {
+        if (!sse || !(eng.cfg.node_id == 0 || eng.gcfg.engram_ici_sum)) return false;
+        (void)sse->on_token(tok, eng.tok);
+        if (eng.gcfg.engram_ici_sum && eng.cfg.num_nodes > 1) {
+            return sse->mode == DsV41StreamState::MODE_STOPPED || sse->hit_eos || sse->hit_stop_seq;
+        }
+        return sse->mode == DsV41StreamState::MODE_STOPPED || sse->hit_eos || sse->hit_stop_seq || !sse->client_alive;
+    };
+
+    if (stop_on_eos && next_tok == DS_V41_TOK_EOS) {
+        out_res.stopped_eos = true;
+        out_res.finish_reason = "stop";
+        (void)step_sse(next_tok);
+        return PT_OK;
+    }
+
+    int32_t cur_tok = next_tok;
+    all_toks.push_back(cur_tok);
+    out_res.tokens.push_back(cur_tok);
+    if (want_trec) out_teacher->push_back(last_trec);
+    bool sse_stop = step_sse(cur_tok);
+
+    int generated = 1;
+    double t_dec0 = now_ms();
+    std::vector<uint16_t> step_eng(pair_u16, 0);
+
+    while (generated < max_new && pos < (int)eng.gcfg.max_seq - 1) {
+        int32_t stop_flg = ((eng.cfg.node_id == 0 || eng.gcfg.engram_ici_sum) && sse_stop) ? 1 : 0;
+        st = gather_distributed_engram(eng, req_seq_id, ++sub_id, all_toks, pos, 1, stop_flg, step_eng.data());
+        if (st != PT_OK) return st;
+        if (stop_flg != 0) break;
+
+        st = run_real_backbone_call(eng, eng.exec_decode, 1, &cur_tok, pos, step_eng.data(),
+                                    &next_tok, want_trec ? &last_trec : nullptr);
+        if (st != PT_OK) return st;
+        pos += 1;
+
+        if (stop_on_eos && next_tok == DS_V41_TOK_EOS) {
+            out_res.stopped_eos = true;
+            out_res.finish_reason = "stop";
+            (void)step_sse(next_tok);
+            break;
+        }
+
+        cur_tok = next_tok;
+        all_toks.push_back(cur_tok);
+        out_res.tokens.push_back(cur_tok);
+        if (want_trec) out_teacher->push_back(last_trec);
+        generated += 1;
+        if (step_sse(cur_tok)) sse_stop = true;
+    }
+
+    out_res.decode_ms = now_ms() - t_dec0;
+    out_res.decode_tok_s = (generated > 1 && out_res.decode_ms > 0.0)
+        ? ((double)(generated - 1) * 1000.0 / out_res.decode_ms)
+        : 0.0;
+    if (out_res.stopped_eos || sse_stop) out_res.finish_reason = "stop";
+    return PT_OK;
+}
+
+static int run_worker_loop(Ds41TpuEngine &eng) {
+    while (true) {
+        Ds41CoordCmd cmd;
+        memset(&cmd, 0, sizeof(cmd));
+        std::vector<int32_t> prompt_ids;
+        std::vector<std::string> stops;
+        if (!ds41_broadcast_cmd(eng, cmd, prompt_ids, stops)) return 1;
+        if (cmd.cmd_type == DS41_CMD_EXIT) return 0;
+        if (cmd.cmd_type == DS41_CMD_GEN) {
+            DsV41StreamState worker_sse;
+            worker_sse.init(-1, false, "worker", 0, "deepseek-v4.1-flash-1017", cmd.is_thinking != 0, stops);
+            Ds41GenResult res;
+            PtStatus st = generate_real_sequence(
+                eng, eng.coord_seq, prompt_ids, cmd.max_new,
+                cmd.stop_on_eos != 0, &worker_sse, res, nullptr);
+            if (st != PT_OK) {
+                fprintf(stderr, "[psionic-deepseek-tpu] worker %d generation failed (%d): %s\n",
+                        eng.cfg.node_id, (int)st, pt_log());
+                return 1;
+            }
+        }
+    }
+}
+
 static TpuPylonTelemetryCfg make_pylon_cfg(const Ds41TpuEngine &eng, int64_t generation, int64_t busy_slots) {
     TpuPylonTelemetryCfg bcfg;
     int64_t reps = tpu_ds41_num_replicas(eng.gcfg);
@@ -784,8 +1580,26 @@ static TpuPylonTelemetryCfg make_pylon_cfg(const Ds41TpuEngine &eng, int64_t gen
 
 /* ---- OpenAI HTTP SSE + Pylon Beacon + Spend-Guard Server ----------------- */
 
+static volatile sig_atomic_t g_ds41_sig_stop = 0;
+static void ds41_on_sig(int) { g_ds41_sig_stop = 1; }
+
+static void ds41_send_workers_exit(Ds41TpuEngine &eng) {
+    if (eng.real_weights && eng.cfg.num_nodes > 1 && eng.cfg.node_id == 0) {
+        Ds41CoordCmd exit_cmd = { DS41_CMD_EXIT, 0, 0, 0, 0, 0, 0 };
+        std::vector<int32_t> empty_ids;
+        std::vector<std::string> empty_stops;
+        (void)ds41_broadcast_cmd(eng, exit_cmd, empty_ids, empty_stops);
+    }
+}
+
 static int run_http_server(Ds41TpuEngine &eng) {
     signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = ds41_on_sig;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGINT, &sa, nullptr);
+    (void)sigaction(SIGTERM, &sa, nullptr);
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) {
         perror("socket");
@@ -820,10 +1634,10 @@ static int run_http_server(Ds41TpuEngine &eng) {
 
     uint64_t req_seq = 0;
     bool first_dump = true;
-    while (eng.cfg.max_requests <= 0 || (int)req_seq < eng.cfg.max_requests) {
+    while (!g_ds41_sig_stop && (eng.cfg.max_requests <= 0 || (int)req_seq < eng.cfg.max_requests)) {
         int cfd = accept(srv, nullptr, nullptr);
         if (cfd < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR && !g_ds41_sig_stop) continue;
             break;
         }
         int nodelay = 1;
@@ -831,6 +1645,11 @@ static int run_http_server(Ds41TpuEngine &eng) {
 
         HttpReq hreq;
         if (!read_http_request(cfd, hreq)) {
+            close(cfd);
+            continue;
+        }
+        if (hreq.method == "OPTIONS") {
+            ds_http_send_json(cfd, 204, "No Content", "");
             close(cfd);
             continue;
         }
@@ -904,6 +1723,150 @@ static int run_http_server(Ds41TpuEngine &eng) {
                 http_send_json(cfd, 503, "Service Unavailable",
                                "{\"error\":{\"code\":\"spend_guard_stop\","
                                "\"message\":\"TPU spend-guard budget exhausted\"}}");
+                close(cfd);
+                continue;
+            }
+
+            if (eng.real_weights) {
+                DsJsonVal root;
+                if (!ds_parse_json_strict(hreq.body, root) || root.type != DSJ_OBJ) {
+                    ds_http_send_json(cfd, 400, "Bad Request",
+                                      "{\"error\":{\"message\":\"Invalid JSON request body\"}}");
+                    close(cfd);
+                    continue;
+                }
+                const DsJsonVal *msgs_v = root.get("messages");
+                if (!msgs_v || msgs_v->type != DSJ_ARR || msgs_v->arr.empty()) {
+                    ds_http_send_json(cfd, 400, "Bad Request",
+                                      "{\"error\":{\"message\":\"Missing or empty messages array\"}}");
+                    close(cfd);
+                    continue;
+                }
+                std::vector<DsJsonVal> msgs_vec = msgs_v->arr;
+                const DsJsonVal *tools_v = root.get("tools");
+                if (tools_v && tools_v->type == DSJ_ARR && !tools_v->arr.empty()) {
+                    const DsJsonVal *r0 = msgs_vec[0].get("role");
+                    if (!r0 || r0->type != DSJ_STR || r0->sval != "system") {
+                        DsJsonVal sys_m = DsJsonVal::make_obj();
+                        sys_m.set_key("role", DsJsonVal::make_str("system"));
+                        sys_m.set_key("content", DsJsonVal::make_str(""));
+                        msgs_vec.insert(msgs_vec.begin(), sys_m);
+                    }
+                }
+
+                std::string tm = eng.cfg.thinking_mode;
+                if (const DsJsonVal *tm_v = root.get("thinking_mode")) {
+                    if (tm_v->type == DSJ_STR && (tm_v->sval == "thinking" || tm_v->sval == "chat")) tm = tm_v->sval;
+                }
+                if (const DsJsonVal *et_v = root.get("enable_thinking")) {
+                    if (et_v->type == DSJ_BOOL) tm = et_v->bval ? "thinking" : "chat";
+                }
+                if (const DsJsonVal *ctk = root.get("chat_template_kwargs")) {
+                    if (const DsJsonVal *et2 = ctk->get("enable_thinking")) {
+                        if (et2->type == DSJ_BOOL) tm = et2->bval ? "thinking" : "chat";
+                    } else if (const DsJsonVal *th2 = ctk->get("thinking")) {
+                        if (th2->type == DSJ_BOOL) tm = th2->bval ? "thinking" : "chat";
+                    }
+                }
+
+                std::string formatted_prompt, enc_err;
+                if (!ds_v41_encode_messages(msgs_vec, tm, formatted_prompt, nullptr,
+                                            true, true, root.get("reasoning_effort"),
+                                            tools_v, nullptr, &enc_err)) {
+                    ds_http_send_json(cfd, 400, "Bad Request",
+                                      "{\"error\":{\"message\":" + ds_quote_json_str(enc_err) + "}}");
+                    close(cfd);
+                    continue;
+                }
+
+                std::vector<int> raw_ids;
+                eng.tok.encode(formatted_prompt, raw_ids, false);
+                if (raw_ids.empty() || (int)raw_ids.size() + 4 >= (int)eng.gcfg.max_seq) {
+                    ds_http_send_json(cfd, 400, "Bad Request",
+                                      "{\"error\":{\"message\":\"Prompt exceeds max_seq\"}}");
+                    close(cfd);
+                    continue;
+                }
+                std::vector<int32_t> prompt_ids(raw_ids.begin(), raw_ids.end());
+
+                bool is_stream = false;
+                if (const DsJsonVal *sv = root.get("stream")) {
+                    if (sv->type == DSJ_BOOL) is_stream = sv->bval;
+                }
+                int max_toks = std::max(eng.cfg.max_new, 2048);
+                if (const DsJsonVal *mt = root.get("max_completion_tokens")) {
+                    if (mt->type == DSJ_NUM) max_toks = (int)mt->ival;
+                } else if (const DsJsonVal *mt2 = root.get("max_tokens")) {
+                    if (mt2->type == DSJ_NUM) max_toks = (int)mt2->ival;
+                }
+                int max_room = (int)eng.gcfg.max_seq - (int)prompt_ids.size() - 2;
+                if (max_toks < 1) max_toks = 1;
+                if (max_toks > max_room) max_toks = max_room;
+
+                std::vector<std::string> stops;
+                if (const DsJsonVal *stv = root.get("stop")) {
+                    if (stv->type == DSJ_STR && !stv->sval.empty()) stops.push_back(stv->sval);
+                    else if (stv->type == DSJ_ARR) {
+                        for (size_t si = 0; si < stv->arr.size(); si++) {
+                            if (stv->arr[si].type == DSJ_STR && !stv->arr[si].sval.empty())
+                                stops.push_back(stv->arr[si].sval);
+                        }
+                    }
+                }
+
+                Ds41CoordCmd cmd = { DS41_CMD_GEN, max_toks, 1, (int32_t)prompt_ids.size(),
+                                     (tm == "thinking") ? 1 : 0, 0, 0 };
+                if (!ds41_broadcast_cmd(eng, cmd, prompt_ids, stops)) {
+                    ds_http_send_json(cfd, 500, "Internal Server Error",
+                                      "{\"error\":{\"message\":\"Coordinator broadcast failed\"}}");
+                    close(cfd);
+                    continue;
+                }
+
+                char rid[64];
+                snprintf(rid, sizeof(rid), "chatcmpl-ds41-tpu-%llu", (unsigned long long)req_seq);
+                long created = (long)time(nullptr);
+                DsV41StreamState sse;
+                sse.init(cfd, is_stream, rid, created, "deepseek-v4.1-flash-1017", tm == "thinking", stops);
+                if (is_stream) {
+                    if (!ds_http_begin_sse(cfd)) sse.client_alive = false;
+                    else sse.emit_initial_role();
+                }
+
+                std::vector<Ds41TeacherTop128Record> teacher_recs;
+                Ds41GenResult res;
+                PtStatus gst = generate_real_sequence(
+                    eng, eng.coord_seq, prompt_ids, max_toks, true, &sse, res,
+                    eng.cfg.dump_top128_path.empty() ? nullptr : &teacher_recs);
+                if (gst != PT_OK) {
+                    if (!is_stream) {
+                        ds_http_send_json(cfd, 500, "Internal Server Error",
+                                          "{\"error\":{\"message\":\"TPU generation failed\"}}");
+                    }
+                    close(cfd);
+                    continue;
+                }
+
+                if (!eng.cfg.dump_top128_path.empty()) {
+                    (void)append_teacher_records(eng.cfg.dump_top128_path, teacher_recs, first_dump);
+                    first_dump = false;
+                }
+
+                const char *fin_override =
+                    (!res.stopped_eos && !sse.hit_eos && !sse.hit_stop_seq && sse.all_tools.empty())
+                    ? "length" : nullptr;
+                std::string fin_json = sse.finish(
+                    fin_override, (int)prompt_ids.size(), 0,
+                    res.prefill_ms, res.decode_ms, res.decode_tok_s, 1.0);
+                if (!is_stream) {
+                    ds_http_send_json(cfd, 200, "OK", fin_json);
+                }
+                fprintf(stderr,
+                        "[psionic-deepseek-tpu] req=%llu prompt=%zu comp=%d reason_chunks=%d tools=%zu prefill=%.1fms tok/s=%.2f fin=%s\n",
+                        (unsigned long long)req_seq, prompt_ids.size(), sse.completion_tokens,
+                        sse.reasoning_chunks, sse.all_tools.size(), res.prefill_ms, res.decode_tok_s,
+                        fin_override ? fin_override : (!sse.all_tools.empty() ? "tool_calls" : "stop"));
+                fflush(stderr);
                 close(cfd);
                 continue;
             }
@@ -1014,6 +1977,7 @@ static int run_http_server(Ds41TpuEngine &eng) {
     }
 
     close(srv);
+    ds41_send_workers_exit(eng);
     return 0;
 }
 
@@ -1142,6 +2106,19 @@ int main(int argc, char **argv) {
         std::string a = argv[i];
         auto need = [&](int n) -> bool { return i + n < argc; };
         if (a == "--model-dir" && need(1)) cfg.model_dir = argv[++i];
+        else if (a == "--tokenizer" && need(1)) cfg.tokenizer_path = argv[++i];
+        else if (a == "--engram-map" && need(1)) cfg.engram_map_path = argv[++i];
+        else if (a == "--engram-shard47" && need(1)) cfg.engram_shard47_path = argv[++i];
+        else if (a == "--engram-shard48" && need(1)) cfg.engram_shard48_path = argv[++i];
+        else if (a == "--eng-proj-shard" && need(1)) cfg.eng_proj_shard_path = argv[++i];
+        else if (a == "--prefill-chunk" && need(1)) cfg.prefill_chunk = atoi(argv[++i]);
+        else if (a == "--thinking-mode" && need(1)) cfg.thinking_mode = argv[++i];
+        else if (a == "--no-host-order") cfg.host_order = false;
+        else if (a == "--host-order") cfg.host_order = true;
+        else if (a == "--no-bf16-dense") cfg.bf16_dense = false;
+        else if (a == "--bf16-dense") cfg.bf16_dense = true;
+        else if (a == "--no-engram-ici-sum") cfg.engram_ici_sum = false;
+        else if (a == "--engram-ici-sum") cfg.engram_ici_sum = true;
         else if (a == "--cache-dir" && need(1)) cfg.cache_dir = argv[++i];
         else if (a == "--no-cache") cfg.use_cache = false;
         else if (a == "--tp" && need(1)) cfg.tp_ways = atoi(argv[++i]);
@@ -1197,8 +2174,51 @@ int main(int argc, char **argv) {
     }
 
     int rc = 0;
-    if (cfg.do_serve) {
+    if (eng.real_weights && cfg.node_id != 0) {
+        rc = run_worker_loop(eng);
+    } else if (cfg.do_serve) {
         rc = run_http_server(eng);
+    } else if (eng.real_weights && (!cfg.prompt.empty() || cfg.do_bench)) {
+        std::string user_txt = cfg.prompt.empty() ? "Write a C function int add(int a, int b)." : cfg.prompt;
+        DsJsonVal umsg = DsJsonVal::make_obj();
+        umsg.set_key("role", DsJsonVal::make_str("user"));
+        umsg.set_key("content", DsJsonVal::make_str(user_txt));
+        std::vector<DsJsonVal> msgs(1, umsg);
+        std::string fprompt, eerr;
+        if (!ds_v41_encode_messages(msgs, cfg.thinking_mode, fprompt, nullptr, true, true, nullptr, nullptr, nullptr, &eerr)) {
+            fprintf(stderr, "encode_messages failed: %s\n", eerr.c_str());
+            rc = 1;
+        } else {
+            std::vector<int> rids;
+            eng.tok.encode(fprompt, rids, false);
+            std::vector<int32_t> pids(rids.begin(), rids.end());
+            std::vector<std::string> empty_stops;
+            Ds41CoordCmd cmd = { DS41_CMD_GEN, cfg.max_new, cfg.do_bench ? 0 : 1,
+                                 (int32_t)pids.size(), (cfg.thinking_mode == "thinking") ? 1 : 0, 0, 0 };
+            if (!ds41_broadcast_cmd(eng, cmd, pids, empty_stops)) {
+                rc = 1;
+            } else {
+                std::vector<Ds41TeacherTop128Record> recs;
+                Ds41GenResult res;
+                DsV41StreamState sse;
+                sse.init(-1, false, "cli", (long)time(nullptr), "deepseek-v4.1-flash-1017", cfg.thinking_mode == "thinking");
+                if (generate_real_sequence(eng, eng.coord_seq, pids, cfg.max_new, !cfg.do_bench, &sse, res,
+                                           cfg.dump_top128_path.empty() ? nullptr : &recs) != PT_OK) {
+                    rc = 1;
+                } else {
+                    (void)sse.finish(nullptr, (int)pids.size(), 0, res.prefill_ms, res.decode_ms, res.decode_tok_s, 1.0);
+                    if (!cfg.dump_top128_path.empty() && !append_teacher_records(cfg.dump_top128_path, recs, true)) {
+                        rc = 1;
+                    } else {
+                        if (!sse.all_reasoning.empty()) printf("<think>%s</think>\n", sse.all_reasoning.c_str());
+                        printf("%s\n", sse.all_content.c_str());
+                        fprintf(stderr, "[psionic-deepseek-tpu] prompt=%zu gen=%zu prefill=%.1fms decode=%.1fms (%.2f tok/s)\n",
+                                pids.size(), res.tokens.size(), res.prefill_ms, res.decode_ms, res.decode_tok_s);
+                    }
+                }
+            }
+        }
+        ds41_send_workers_exit(eng);
     } else if (cfg.do_bench) {
         rc = run_smoke_or_bench(eng, true);
     } else if (!cfg.prompt.empty()) {

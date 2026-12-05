@@ -5,6 +5,7 @@
 
 #include "tpu-host.h"
 #include "tpu-coax.h"
+#include "tpu-deepseek-loader.h"
 #define tpu_sha256_hex tpu_ds41_sha256_hex
 #include "tpu-pylon-beacon.h"
 
@@ -13,7 +14,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -187,12 +191,13 @@ static int test_all_ds41_modules_across_tp8_and_ep64(void) {
             if (compile_and_check_exec(mlir, (int)reps, 26, true, nullptr) != 0) return 1;
         }
 
-        /* 3c. Whole-program 40-layer decode_step (Engram [B,2,8,256] BF16 + [37,38,39] taps + top-128 teacher) */
+        /* 3c. Whole-program 40-layer decode_step & 32-token prefill_chunk (Engram [B,2,24,256] BF16) */
         {
             coax_t_TpuEmitResult r = tpu_ds41_emit_decode_step_module(out_v, cfg, lay4_s);
             CHECK(r.status == COAX_TpuEmitStatus_ok);
             std::string mlir((const char *)buf.data(), (size_t)r.written);
-            CHECK(mlir.find("%engram_in: tensor<2x2x8x256xbf16>") != std::string::npos);
+            CHECK(mlir.find("%engram_in: tensor<2x2x24x256xbf16>") != std::string::npos);
+            CHECK(mlir.find("%eng_wkv_f8: tensor<2x25600x6144xf8E4M3FN>") != std::string::npos);
             CHECK(mlir.find("tf.aliasing_output = 4 : i32") != std::string::npos);
             CHECK(mlir.find("tf.aliasing_output = 5 : i32") != std::string::npos);
             CHECK(mlir.find("tf.aliasing_output = 6 : i32") != std::string::npos);
@@ -212,6 +217,17 @@ static int test_all_ds41_modules_across_tp8_and_ep64(void) {
             if (compile_and_check_exec(mlir, (int)reps, 57, true, &pinned_lay) != 0) return 1;
             CHECK(pinned_lay.valid && strcmp(pinned_lay.serialized, lay_4d) == 0);
 
+            /* Verify batched chunked prefill (S=32, batch=1) shares exact 57-arg signature & donated KV! */
+            coax_t_TpuDs41Config pf_cfg = cfg;
+            pf_cfg.batch = 1;
+            coax_t_TpuEmitResult r_pf = tpu_ds41_emit_prefill_chunk_module(out_v, pf_cfg, 32, lay4_s);
+            CHECK(r_pf.status == COAX_TpuEmitStatus_ok);
+            std::string mlir_pf((const char *)buf.data(), (size_t)r_pf.written);
+            CHECK(mlir_pf.find("%tok_ids: tensor<32xi32>") != std::string::npos);
+            CHECK(mlir_pf.find("%engram_in: tensor<32x2x24x256xbf16>") != std::string::npos);
+            CHECK(mlir_pf.find("%win_kv: tensor<40x1x128x512xbf16> {tf.aliasing_output = 4 : i32}") != std::string::npos);
+            if (compile_and_check_exec(mlir_pf, (int)reps, 57, true, nullptr) != 0) return 1;
+
             /* Verify donate_kv == false drops alias_bytes to 0 cleanly. */
             coax_t_TpuDs41Config no_don = cfg;
             no_don.donate_kv = false;
@@ -219,6 +235,28 @@ static int test_all_ds41_modules_across_tp8_and_ep64(void) {
             CHECK(r_nd.status == COAX_TpuEmitStatus_ok);
             std::string mlir_nd((const char *)buf.data(), (size_t)r_nd.written);
             if (compile_and_check_exec(mlir_nd, (int)reps, 57, false, nullptr) != 0) return 1;
+
+            /* Verify bf16_dense + engram_ici_sum decode_step & prefill_chunk preserve 57-arg ABI & compile! */
+            coax_t_TpuDs41Config fast_cfg = cfg;
+            fast_cfg.batch = 1;
+            fast_cfg.bf16_dense = true;
+            fast_cfg.engram_ici_sum = true;
+            coax_t_TpuEmitResult r_fb = tpu_ds41_emit_decode_step_module(out_v, fast_cfg, lay4_s);
+            CHECK(r_fb.status == COAX_TpuEmitStatus_ok);
+            std::string mlir_fb((const char *)buf.data(), (size_t)r_fb.written);
+            CHECK(mlir_fb.find("%eng_wkv_f8: tensor<2x25600x6144xbf16>") != std::string::npos);
+            CHECK(mlir_fb.find("%eng_wkv_sc: tensor<1xui8>") != std::string::npos);
+            CHECK(mlir_fb.find("%sh_w2_sc: tensor<1xui8>") != std::string::npos);
+            CHECK(mlir_fb.find("%eng_ici =") != std::string::npos);
+            CHECK(mlir_fb.find("f8E4M3FN") == std::string::npos);
+            if (compile_and_check_exec(mlir_fb, (int)reps, 57, true, nullptr) != 0) return 1;
+
+            coax_t_TpuEmitResult r_fp = tpu_ds41_emit_prefill_chunk_module(out_v, fast_cfg, 32, lay4_s);
+            CHECK(r_fp.status == COAX_TpuEmitStatus_ok);
+            std::string mlir_fp((const char *)buf.data(), (size_t)r_fp.written);
+            CHECK(mlir_fp.find("%eng_ici =") != std::string::npos);
+            CHECK(mlir_fp.find("f8E4M3FN") == std::string::npos);
+            if (compile_and_check_exec(mlir_fp, (int)reps, 57, true, nullptr) != 0) return 1;
         }
 
         /* 3d. 3-layer DSpark block_size = 5 verifier */
@@ -413,6 +451,953 @@ static int test_pylon_beacon_and_spend_guard(void) {
     return 0;
 }
 
+struct GraphStTensor {
+    std::string name;
+    std::string dtype;
+    std::vector<int64_t> shape;
+    std::vector<uint8_t> bytes;
+};
+
+static GraphStTensor make_gst(const std::string &name, const std::string &dt,
+                              const std::vector<int64_t> &sh, size_t eb, uint8_t seed) {
+    GraphStTensor t;
+    t.name = name;
+    t.dtype = dt;
+    t.shape = sh;
+    size_t cnt = 1;
+    for (size_t i = 0; i < sh.size(); i++) cnt *= (size_t)sh[i];
+    t.bytes.resize(cnt * eb);
+    if (dt == "F8_E8M0" || (dt == "U8" && name.find(".scale") != std::string::npos)) {
+        for (size_t i = 0; i < t.bytes.size(); i++) t.bytes[i] = (uint8_t)(124u + ((i + seed) % 5u));
+    } else if (dt == "BF16") {
+        for (size_t i = 0; i < cnt; i++) {
+            float v = (float)(((int)((i * 13u + seed) % 33u) - 16)) / 64.0f;
+            if (name.find("norm") != std::string::npos) v = 1.0f + v * 0.25f;
+            uint32_t bits = 0;
+            memcpy(&bits, &v, 4);
+            uint16_t bf = (uint16_t)(bits >> 16);
+            memcpy(&t.bytes[i * 2], &bf, 2);
+        }
+    } else if (dt == "F32") {
+        for (size_t i = 0; i < cnt; i++) {
+            float v = (float)(((int)((i * 7u + seed) % 21u) - 10)) / 128.0f;
+            memcpy(&t.bytes[i * 4], &v, 4);
+        }
+    } else {
+        for (size_t i = 0; i < t.bytes.size(); i++) {
+            t.bytes[i] = (uint8_t)(8u + ((i * 19u + seed) % 48u));
+        }
+    }
+    return t;
+}
+
+static bool write_gst_shard(const std::string &path, const std::vector<GraphStTensor> &ts) {
+    std::string hdr = "{";
+    uint64_t off = 0;
+    for (size_t i = 0; i < ts.size(); i++) {
+        if (i) hdr.push_back(',');
+        hdr += "\"" + ts[i].name + "\":{\"dtype\":\"" + ts[i].dtype + "\",\"shape\":[";
+        for (size_t d = 0; d < ts[i].shape.size(); d++) {
+            if (d) hdr.push_back(',');
+            hdr += std::to_string((long long)ts[i].shape[d]);
+        }
+        uint64_t nxt = off + (uint64_t)ts[i].bytes.size();
+        hdr += "],\"data_offsets\":[" + std::to_string((unsigned long long)off) + "," +
+               std::to_string((unsigned long long)nxt) + "]}";
+        off = nxt;
+    }
+    hdr.push_back('}');
+    FILE *fp = fopen(path.c_str(), "wb");
+    if (!fp) return false;
+    uint64_t hlen = (uint64_t)hdr.size();
+    bool ok = (fwrite(&hlen, 8, 1, fp) == 1) && (fwrite(hdr.data(), 1, hdr.size(), fp) == hdr.size());
+    for (size_t i = 0; ok && i < ts.size(); i++) {
+        ok = ts[i].bytes.empty() || (fwrite(ts[i].bytes.data(), 1, ts[i].bytes.size(), fp) == ts[i].bytes.size());
+    }
+    fclose(fp);
+    return ok;
+}
+
+static float bf16_to_f32_ref(uint16_t bf) {
+    uint32_t u = ((uint32_t)bf) << 16;
+    float f = 0.0f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static uint16_t f32_to_bf16_ref(float f) {
+    uint32_t u = 0;
+    memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+static float bf16_round_f32(float f) { return bf16_to_f32_ref(f32_to_bf16_ref(f)); }
+
+static void rms_norm_ref(const float *x, const float *w, int64_t d, float *out) {
+    float sq = 0.0f;
+    for (int64_t i = 0; i < d; i++) sq += x[i] * x[i];
+    float rs = 1.0f / sqrtf(sq / (float)d + 1.0e-20f);
+    for (int64_t i = 0; i < d; i++) out[i] = x[i] * rs * w[i];
+}
+
+static void tail_rope_ref(float *v, int64_t heads, int64_t dim, int64_t rd, const float *cs, bool inv) {
+    int64_t nope = dim - rd, hd = rd / 2;
+    for (int64_t h = 0; h < heads; h++) {
+        float *p = v + h * dim + nope;
+        for (int64_t j = 0; j < hd; j++) {
+            float x0 = p[2 * j], x1 = p[2 * j + 1];
+            float c = cs[j], s = inv ? -cs[hd + j] : cs[hd + j];
+            p[2 * j]     = x0 * c - x1 * s;
+            p[2 * j + 1] = x1 * c + x0 * s;
+        }
+    }
+}
+
+static void deq_f8_blk32(const uint8_t *wf8, const uint8_t *wsc, int64_t rows, int64_t cols, std::vector<float> &out) {
+    out.resize((size_t)(rows * cols));
+    int64_t cblk = cols / 32;
+    for (int64_t r = 0; r < rows; r++) {
+        for (int64_t c = 0; c < cols; c++) {
+            uint16_t bf = 0;
+            (void)pt_deepseek_f8e4m3_ue8m0_to_bf16(wf8[r * cols + c], wsc[(r / 32) * cblk + (c / 32)], &bf);
+            out[(size_t)(r * cols + c)] = bf16_to_f32_ref(bf);
+        }
+    }
+}
+
+static void deq_fp4_blk32(const uint8_t *wp, const uint8_t *ws, int64_t rows, int64_t cols, std::vector<float> &out) {
+    out.resize((size_t)(rows * cols));
+    int64_t cblk = cols / 32, hp = cols / 2;
+    for (int64_t r = 0; r < rows; r++) {
+        for (int64_t c = 0; c < cols; c++) {
+            uint8_t b = wp[r * hp + (c / 2)];
+            uint8_t nib = (c & 1) ? (b >> 4) : (b & 0xFu);
+            float f = 0.0f;
+            (void)pt_deepseek_fp4e2m1_ue8m0_to_f32(nib, ws[r * cblk + (c / 32)], &f);
+            out[(size_t)(r * cols + c)] = bf16_round_f32(f);
+        }
+    }
+}
+
+static void matvec_bf16_ref(const float *x, const float *w_bf, int64_t rows, int64_t cols, float *y) {
+    for (int64_t r = 0; r < rows; r++) {
+        float acc = 0.0f;
+        for (int64_t c = 0; c < cols; c++) acc += bf16_round_f32(x[c]) * w_bf[r * cols + c];
+        y[r] = acc;
+    }
+}
+
+/* Verify 8-replica hybrid TP=2 x EP=8 sharded weights (downloaded from PJRT) produce identical
+   logits, greedy token IDs, and KV/Idx caches across step-by-step decode_step (pos=0..3) AND
+   chunked prefill_chunk (S=4 at pos=0) vs. unsharded global reference math! */
+static int verify_cpu_ref_vs_sharded_decode_and_prefill(
+    const PtDeepseekLoaderConfig &cfg,
+    const std::vector<GraphStTensor> &sh_bb,
+    const std::vector<GraphStTensor> &sh_ep,
+    const uint16_t *eng_4_24_256,
+    const PtDeepseekTpuWeights *wt)
+{
+    auto find_t = [&](const std::string &nm) -> const GraphStTensor * {
+        for (size_t i = 0; i < sh_bb.size(); i++) if (sh_bb[i].name == nm) return &sh_bb[i];
+        for (size_t i = 0; i < sh_ep.size(); i++) if (sh_ep[i].name == nm) return &sh_ep[i];
+        return nullptr;
+    };
+    auto get_f32 = [&](const std::string &nm) -> std::vector<float> {
+        const GraphStTensor *t = find_t(nm);
+        std::vector<float> v(t->bytes.size() / (t->dtype == "BF16" ? 2 : 4));
+        if (t->dtype == "BF16") {
+            for (size_t i = 0; i < v.size(); i++) {
+                uint16_t b = 0; memcpy(&b, &t->bytes[i * 2], 2); v[i] = bf16_to_f32_ref(b);
+            }
+        } else {
+            memcpy(v.data(), t->bytes.data(), t->bytes.size());
+        }
+        return v;
+    };
+    auto get_f8 = [&](const std::string &nm, int64_t r, int64_t c) -> std::vector<float> {
+        std::vector<float> v;
+        deq_f8_blk32(find_t(nm + ".weight")->bytes.data(), find_t(nm + ".scale")->bytes.data(), r, c, v);
+        return v;
+    };
+
+    /* 1. Reconstruct global weights from the 8 uploaded PJRT device buffers (TP=2, EP=8) and verify
+          exact bit-for-bit agreement with raw safetensors dequantization on every sharded slot! */
+    const int64_t V = cfg.vocab, H = cfg.hidden, L = cfg.n_layers, D = cfg.head_dim, RD = cfg.qk_rope_dim;
+    const int64_t QL = cfg.q_lora, OL = cfg.o_lora, G = cfg.o_groups, QH = cfg.q_heads;
+    const int64_t E = cfg.experts, K = cfg.top_k, MI = cfg.moe_inter, IH = cfg.index_heads, ID = cfg.index_dim;
+    const int64_t VL = V / 8, QH_L = QH / 2, G_L = G / 2, O_L = G_L * OL, IH_L = IH / 2, MI_SH = MI / 2, E_L = E / 8;
+
+    std::vector<float> rope_win((size_t)(wt->max_seq * RD)), rope_yarn((size_t)(wt->max_seq * RD));
+    CHECK(pt_download_buffer(wt->slots[PT_DS41_ARG_ROPE_WIN_CS].dev[0], rope_win.data(), rope_win.size() * 4) == PT_OK);
+    CHECK(pt_download_buffer(wt->slots[PT_DS41_ARG_ROPE_YARN_CS].dev[0], rope_yarn.data(), rope_yarn.size() * 4) == PT_OK);
+
+    std::vector<float> ref_emb = get_f32("embed.weight"), ref_head = get_f32("head.weight"), ref_fnorm = get_f32("norm.weight");
+    for (int rep = 0; rep < 8; rep++) {
+        std::vector<float> e_sh((size_t)(VL * H));
+        std::vector<uint16_t> h_sh((size_t)(VL * H));
+        CHECK(pt_download_buffer(wt->slots[PT_DS41_ARG_TOK_EMB].dev[rep], e_sh.data(), e_sh.size() * 4) == PT_OK);
+        CHECK(pt_download_buffer(wt->slots[PT_DS41_ARG_LM_HEAD].dev[rep], h_sh.data(), h_sh.size() * 2) == PT_OK);
+        for (int64_t i = 0; i < VL * H; i++) {
+            CHECK(e_sh[(size_t)i] == ref_emb[(size_t)(rep * VL * H + i)]);
+            CHECK(bf16_to_f32_ref(h_sh[(size_t)i]) == ref_head[(size_t)(rep * VL * H + i)]);
+        }
+    }
+
+    /* 2. Execute reference global forward (mode=0) vs 8-replica hybrid TP=2/EP=8 step-by-step decode
+          (mode=1) vs 8-replica hybrid TP=2/EP=8 S=4 prefill_chunk -> 2x decode_step handoff (mode=2) over 6 tokens! */
+    const int32_t toks[6] = { 5, 37, 91, 114, 17, 203 };
+    std::vector<float> logits_out[3][6];
+    std::vector<uint16_t> win_cache_out[3], comp_cache_out[3], idxk_cache_out[3];
+
+    /* Download per-device buffers once for the 8-replica simulator */
+    auto dl_u8 = [&](int slot, int dev, size_t n) {
+        std::vector<uint8_t> b(n);
+        (void)pt_download_buffer(wt->slots[slot].dev[dev], b.data(), n);
+        return b;
+    };
+    auto dl_u16 = [&](int slot, int dev, size_t n) {
+        std::vector<uint16_t> b(n);
+        (void)pt_download_buffer(wt->slots[slot].dev[dev], b.data(), n * 2);
+        return b;
+    };
+    auto dl_f32 = [&](int slot, int dev, size_t n) {
+        std::vector<float> b(n);
+        (void)pt_download_buffer(wt->slots[slot].dev[dev], b.data(), n * 4);
+        return b;
+    };
+
+    for (int mode = 0; mode < 3; mode++) {
+        const int64_t W = wt->sliding_window, C = wt->max_comp_seq;
+        std::vector<uint16_t> win_kv((size_t)(L * W * D), 0);
+        std::vector<uint16_t> comp_kv((size_t)(C * D), 0);
+        std::vector<uint16_t> idx_k((size_t)(C * ID), 0);
+        std::vector<float> carry_kv((size_t)D, 0.0f), carry_sc((size_t)D, 0.0f);
+
+        int n_calls = (mode == 2) ? 3 : 6;
+        for (int call = 0; call < n_calls; call++) {
+            int S = (mode == 2 && call == 0) ? 4 : 1;
+            int pos0 = (mode == 2) ? (call == 0 ? 0 : 3 + call) : call;
+            std::vector<float> hs((size_t)(S * 4 * H), 0.0f), pm((size_t)(S * 4), 0.0f);
+            for (int s = 0; s < S; s++) {
+                int32_t tid = toks[pos0 + s];
+                if (mode == 0) {
+                    for (int c = 0; c < 4; c++)
+                        memcpy(&hs[(size_t)((s * 4 + c) * H)], &ref_emb[(size_t)(tid * H)], (size_t)H * 4);
+                } else {
+                    std::vector<float> emb_ar((size_t)H, 0.0f);
+                    for (int rep = 0; rep < 8; rep++) {
+                        std::vector<float> esh = dl_f32(PT_DS41_ARG_TOK_EMB, rep, (size_t)(VL * H));
+                        if (tid >= rep * VL && tid < (rep + 1) * VL) {
+                            for (int64_t j = 0; j < H; j++) emb_ar[(size_t)j] += esh[(size_t)((tid - rep * VL) * H + j)];
+                        }
+                    }
+                    for (int c = 0; c < 4; c++)
+                        memcpy(&hs[(size_t)((s * 4 + c) * H)], emb_ar.data(), (size_t)H * 4);
+                }
+                pm[(size_t)(s * 4 + 0)] = 1.0f;
+            }
+
+            for (int64_t l = 0; l < L; l++) {
+                std::string lp = "layers." + std::to_string((long long)l) + ".";
+                /* 2a. Layer 1 Engram injection */
+                if (l == 1) {
+                    std::vector<float> ew;
+                    if (mode == 0) {
+                        ew = get_f8("layers.1.engram.wkv", 5 * H, 24 * 256);
+                    } else {
+                        std::vector<uint8_t> wf = dl_u8(PT_DS41_ARG_ENG_WKV_F8, 0, (size_t)(2 * 5 * H * 24 * 256));
+                        std::vector<uint8_t> ws = dl_u8(PT_DS41_ARG_ENG_WKV_SC, 0, (size_t)(2 * ((5 * H + 31) / 32) * (24 * 256 / 32)));
+                        deq_f8_blk32(wf.data(), ws.data(), 5 * H, 24 * 256, ew);
+                    }
+                    std::vector<float> qkw = dl_f32(PT_DS41_ARG_ENG_QKW, 0, (size_t)(2 * 4 * H));
+                    for (int s = 0; s < S; s++) {
+                        std::vector<float> e_in(24 * 256), kv_proj((size_t)(5 * H));
+                        for (int i = 0; i < 24 * 256; i++) e_in[(size_t)i] = bf16_to_f32_ref(eng_4_24_256[(pos0 + s) * 24 * 256 + i]);
+                        matvec_bf16_ref(e_in.data(), ew.data(), 5 * H, 24 * 256, kv_proj.data());
+                        for (int c = 0; c < 4; c++) {
+                            float hsq = 0.0f, ksq = 0.0f, dot = 0.0f;
+                            for (int64_t j = 0; j < H; j++) {
+                                float hv = hs[(size_t)((s * 4 + c) * H + j)];
+                                float kv = kv_proj[(size_t)(c * H + j)];
+                                float wv = (mode == 0) ? (get_f32("layers.1.engram.q_weight")[(size_t)(c * H + j)] *
+                                                          get_f32("layers.1.engram.k_weight")[(size_t)(c * H + j)])
+                                                       : qkw[(size_t)(c * H + j)];
+                                hsq += hv * hv; ksq += kv * kv; dot += hv * wv * kv;
+                            }
+                            float rstd = (1.0f / sqrtf(hsq / (float)H + 1.0e-20f)) * (1.0f / sqrtf(ksq / (float)H + 1.0e-20f));
+                            float d = dot * rstd / sqrtf((float)H);
+                            float a = fabsf(d) < 1.0e-6f ? 1.0e-6f : fabsf(d);
+                            float z = (d < 0.0f) ? -sqrtf(a) : sqrtf(a);
+                            float gate = 1.0f / (1.0f + expf(-z));
+                            for (int64_t j = 0; j < H; j++)
+                                hs[(size_t)((s * 4 + c) * H + j)] += gate * kv_proj[(size_t)(4 * H + j)];
+                        }
+                    }
+                }
+
+                /* Helper for 4-stream Sinkhorn-Knopp HC prepare + finish */
+                auto hc_prep = [&](const std::vector<float> &x_in, const std::vector<float> &prev_p,
+                                   const float *fn, const float *sc, const float *bs,
+                                   std::vector<float> &sub_in, std::vector<float> &next_p,
+                                   std::vector<float> &post_o, std::vector<float> &comb_o) {
+                    sub_in.assign((size_t)(S * H), 0.0f);
+                    next_p.resize((size_t)(S * 4)); post_o.resize((size_t)(S * 4)); comb_o.resize((size_t)(S * 16));
+                    for (int s = 0; s < S; s++) {
+                        const float *xs = &x_in[(size_t)(s * 4 * H)];
+                        float sq = 0.0f;
+                        for (int64_t j = 0; j < 4 * H; j++) sq += xs[j] * xs[j];
+                        float rs = 1.0f / sqrtf(sq / (float)(4 * H) + 1.0e-20f);
+                        float aff[24];
+                        for (int m = 0; m < 24; m++) {
+                            float pr = 0.0f;
+                            for (int64_t j = 0; j < 4 * H; j++) pr += xs[j] * fn[m * 4 * H + j];
+                            int grp = (m < 4) ? 0 : (m < 8 ? 1 : 2);
+                            aff[m] = (pr * rs) * sc[grp] + bs[m];
+                        }
+                        for (int i = 0; i < 4; i++) {
+                            next_p[(size_t)(s * 4 + i)] = 1.0f / (1.0f + expf(-aff[i])) + 1.0e-6f;
+                            post_o[(size_t)(s * 4 + i)] = 2.0f / (1.0f + expf(-aff[4 + i]));
+                        }
+                        float *cb = &comb_o[(size_t)(s * 16)];
+                        for (int r = 0; r < 4; r++) {
+                            float mx = aff[8 + r * 4];
+                            for (int c = 1; c < 4; c++) if (aff[8 + r * 4 + c] > mx) mx = aff[8 + r * 4 + c];
+                            float sm = 0.0f;
+                            for (int c = 0; c < 4; c++) { cb[r * 4 + c] = expf(aff[8 + r * 4 + c] - mx); sm += cb[r * 4 + c]; }
+                            for (int c = 0; c < 4; c++) cb[r * 4 + c] = cb[r * 4 + c] / sm + 1.0e-6f;
+                        }
+                        auto col_norm = [&]() {
+                            for (int c = 0; c < 4; c++) {
+                                float sm = cb[c] + cb[4 + c] + cb[8 + c] + cb[12 + c] + 1.0e-6f;
+                                for (int r = 0; r < 4; r++) cb[r * 4 + c] /= sm;
+                            }
+                        };
+                        auto row_norm = [&]() {
+                            for (int r = 0; r < 4; r++) {
+                                float sm = cb[r * 4] + cb[r * 4 + 1] + cb[r * 4 + 2] + cb[r * 4 + 3] + 1.0e-6f;
+                                for (int c = 0; c < 4; c++) cb[r * 4 + c] /= sm;
+                            }
+                        };
+                        col_norm();
+                        for (int it = 1; it < 20; it++) { row_norm(); col_norm(); }
+                        for (int c = 0; c < 4; c++)
+                            for (int64_t j = 0; j < H; j++)
+                                sub_in[(size_t)(s * H + j)] += prev_p[(size_t)(s * 4 + c)] * xs[c * H + j];
+                    }
+                };
+                auto hc_fin = [&](const std::vector<float> &res, const std::vector<float> &y,
+                                  const std::vector<float> &post_o, const std::vector<float> &comb_o,
+                                  std::vector<float> &out_h) {
+                    out_h.assign((size_t)(S * 4 * H), 0.0f);
+                    for (int s = 0; s < S; s++) {
+                        for (int t = 0; t < 4; t++) {
+                            for (int64_t j = 0; j < H; j++) {
+                                float acc = post_o[(size_t)(s * 4 + t)] * y[(size_t)(s * H + j)];
+                                for (int src = 0; src < 4; src++)
+                                    acc += comb_o[(size_t)(s * 16 + src * 4 + t)] * res[(size_t)((s * 4 + src) * H + j)];
+                                out_h[(size_t)((s * 4 + t) * H + j)] = acc;
+                            }
+                        }
+                    }
+                };
+
+                /* 2b. Attention Sub-Block */
+                std::vector<float> sub_a, attn_pre, attn_post, attn_comb, attn_y((size_t)(S * H), 0.0f);
+                std::vector<float> hca_fn = get_f32(lp + "hc_attn_fn"), hca_sc = get_f32(lp + "hc_attn_scale"), hca_bs = get_f32(lp + "hc_attn_base");
+                hc_prep(hs, pm, hca_fn.data(), hca_sc.data(), hca_bs.data(), sub_a, attn_pre, attn_post, attn_comb);
+
+                std::vector<float> anorm = get_f32(lp + "attn_norm.weight"), qnorm = get_f32(lp + "attn.q_norm.weight"), kvnorm = get_f32(lp + "attn.kv_norm.weight");
+                std::vector<float> wqa = get_f8(lp + "attn.wq_a", QL, H), wkv = get_f8(lp + "attn.wkv", D, H);
+                std::vector<float> xn((size_t)(S * H)), qrn((size_t)(S * QL));
+                for (int s = 0; s < S; s++) {
+                    int p = pos0 + s;
+                    const float *cs = (l < 2 ? rope_win : rope_yarn).data() + p * RD;
+                    rms_norm_ref(&sub_a[(size_t)(s * H)], anorm.data(), H, &xn[(size_t)(s * H)]);
+                    std::vector<float> qr_raw((size_t)QL), kv_raw((size_t)D), kv_n((size_t)D);
+                    matvec_bf16_ref(&xn[(size_t)(s * H)], wqa.data(), QL, H, qr_raw.data());
+                    rms_norm_ref(qr_raw.data(), qnorm.data(), QL, &qrn[(size_t)(s * QL)]);
+                    matvec_bf16_ref(&xn[(size_t)(s * H)], wkv.data(), D, H, kv_raw.data());
+                    rms_norm_ref(kv_raw.data(), kvnorm.data(), D, kv_n.data());
+                    tail_rope_ref(kv_n.data(), 1, D, RD, cs, false);
+                    for (int64_t j = 0; j < D; j++)
+                        win_kv[(size_t)((l * W + (p % W)) * D + j)] = f32_to_bf16_ref(kv_n[(size_t)j]);
+                }
+
+                /* Layer 2 ratio-2 Compressor + Indexer K update */
+                if (l == 2) {
+                    std::vector<float> cwkv = get_f32(lp + "attn.compressor.wkv.weight");
+                    std::vector<float> cwgt = get_f32(lp + "attn.compressor.wgate.weight");
+                    std::vector<float> cnrm = get_f32(lp + "attn.compressor.norm.weight");
+                    std::vector<float> iwk  = get_f32(lp + "attn.indexer.wk.weight");
+                    std::vector<float> iknm = get_f32(lp + "attn.indexer.k_norm.weight");
+                    for (int s = 0; s < S; s++) {
+                        int p = pos0 + s;
+                        std::vector<float> rlat((size_t)D), rsc((size_t)D);
+                        matvec_bf16_ref(&xn[(size_t)(s * H)], cwkv.data(), D, H, rlat.data());
+                        matvec_bf16_ref(&xn[(size_t)(s * H)], cwgt.data(), D, H, rsc.data());
+                        if ((p & 1) == 0) {
+                            carry_kv = rlat; carry_sc = rsc;
+                        } else {
+                            std::vector<float> pooled((size_t)D), lat((size_t)D), ik_r((size_t)ID), ik_n((size_t)ID);
+                            for (int64_t j = 0; j < D; j++) {
+                                float m = std::max(carry_sc[(size_t)j], rsc[(size_t)j]);
+                                float w0 = expf(carry_sc[(size_t)j] - m), w1 = expf(rsc[(size_t)j] - m);
+                                pooled[(size_t)j] = (carry_kv[(size_t)j] * w0 + rlat[(size_t)j] * w1) / (w0 + w1);
+                            }
+                            rms_norm_ref(pooled.data(), cnrm.data(), D, lat.data());
+                            matvec_bf16_ref(lat.data(), iwk.data(), ID, D, ik_r.data());
+                            rms_norm_ref(ik_r.data(), iknm.data(), ID, ik_n.data());
+                            const float *cs_c = rope_yarn.data() + (p - 1) * RD;
+                            tail_rope_ref(ik_n.data(), 1, ID, RD, cs_c, false);
+                            tail_rope_ref(lat.data(), 1, D, RD, cs_c, false);
+                            int cslot = p / 2;
+                            for (int64_t j = 0; j < ID; j++) idx_k[(size_t)(cslot * ID + j)] = f32_to_bf16_ref(ik_n[(size_t)j]);
+                            for (int64_t j = 0; j < D; j++)  comp_kv[(size_t)(cslot * D + j)] = f32_to_bf16_ref(lat[(size_t)j]);
+                        }
+                    }
+                }
+
+                /* Lightning Indexer + MQA Sink + Grouped Wo (global vs TP=2 sharded!) */
+                int tp_cnt = (mode == 0) ? 1 : 2;
+                int64_t qh_cur = (mode == 0) ? QH : QH_L, g_cur = (mode == 0) ? G : G_L, o_cur = g_cur * OL, ih_cur = (mode == 0) ? IH : IH_L;
+                std::vector<float> iscores((size_t)(S * C), 0.0f);
+                if (l == 2) {
+                    for (int tp = 0; tp < tp_cnt; tp++) {
+                        std::vector<float> iwqb, iwpr;
+                        if (mode == 0) {
+                            iwqb = get_f8(lp + "attn.indexer.wq_b", IH * ID, QL);
+                            iwpr = get_f32(lp + "attn.indexer.weights_proj.weight");
+                        } else {
+                            std::vector<uint8_t> wf = dl_u8(PT_DS41_ARG_IDX_WQB_F8, tp, (size_t)(8 * IH_L * ID * QL));
+                            std::vector<uint8_t> ws = dl_u8(PT_DS41_ARG_IDX_WQB_SC, tp, (size_t)(8 * ((IH_L * ID + 31) / 32) * (QL / 32)));
+                            deq_f8_blk32(wf.data(), ws.data(), IH_L * ID, QL, iwqb);
+                            std::vector<uint16_t> wp16 = dl_u16(PT_DS41_ARG_IDX_WPROJ_BF, tp, (size_t)(8 * IH_L * H));
+                            iwpr.resize((size_t)(IH_L * H));
+                            for (size_t i = 0; i < iwpr.size(); i++) iwpr[i] = bf16_to_f32_ref(wp16[i]);
+                        }
+                        for (int s = 0; s < S; s++) {
+                            int p = pos0 + s;
+                            std::vector<float> iq((size_t)(ih_cur * ID)), iw((size_t)ih_cur);
+                            matvec_bf16_ref(&qrn[(size_t)(s * QL)], iwqb.data(), ih_cur * ID, QL, iq.data());
+                            tail_rope_ref(iq.data(), ih_cur, ID, RD, rope_yarn.data() + p * RD, false);
+                            for (size_t i = 0; i < iq.size(); i++) iq[i] = bf16_round_f32(iq[i]);
+                            matvec_bf16_ref(&xn[(size_t)(s * H)], iwpr.data(), ih_cur, H, iw.data());
+                            float wsc = 1.0f / sqrtf((float)(ID * IH));
+                            for (int64_t c = 0; c < C; c++) {
+                                for (int64_t h = 0; h < ih_cur; h++) {
+                                    float dt = 0.0f;
+                                    for (int64_t j = 0; j < ID; j++)
+                                        dt += iq[(size_t)(h * ID + j)] * bf16_to_f32_ref(idx_k[(size_t)(c * ID + j)]);
+                                    if (dt > 0.0f) iscores[(size_t)(s * C + c)] += dt * (iw[(size_t)h] * wsc);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (int tp = 0; tp < tp_cnt; tp++) {
+                    std::vector<float> wqb, woa, wob, asink;
+                    if (mode == 0) {
+                        wqb = get_f8(lp + "attn.wq_b", QH * D, QL);
+                        woa = get_f8(lp + "attn.wo_a", G * OL, (QH / G) * D);
+                        wob = get_f8(lp + "attn.wo_b", H, G * OL);
+                        asink = get_f32(lp + "attn.attn_sink");
+                    } else {
+                        std::vector<uint8_t> qf = dl_u8(PT_DS41_ARG_WQ_B_F8, tp, (size_t)(L * QH_L * D * QL));
+                        std::vector<uint8_t> qs = dl_u8(PT_DS41_ARG_WQ_B_SC, tp, (size_t)(L * ((QH_L * D + 31) / 32) * (QL / 32)));
+                        deq_f8_blk32(&qf[(size_t)(l * QH_L * D * QL)], &qs[(size_t)(l * ((QH_L * D + 31) / 32) * (QL / 32))], QH_L * D, QL, wqb);
+                        std::vector<uint16_t> oa16 = dl_u16(PT_DS41_ARG_WO_A_BF, tp, (size_t)(L * O_L * ((QH / G) * D)));
+                        woa.resize((size_t)(O_L * ((QH / G) * D)));
+                        for (size_t i = 0; i < woa.size(); i++) woa[i] = bf16_to_f32_ref(oa16[(size_t)(l * (int64_t)woa.size()) + i]);
+                        std::vector<uint8_t> bf = dl_u8(PT_DS41_ARG_WO_B_F8, tp, (size_t)(L * H * O_L));
+                        std::vector<uint8_t> bs = dl_u8(PT_DS41_ARG_WO_B_SC, tp, (size_t)(L * (H / 32) * (O_L / 32)));
+                        deq_f8_blk32(&bf[(size_t)(l * H * O_L)], &bs[(size_t)(l * (H / 32) * (O_L / 32))], H, O_L, wob);
+                        std::vector<float> sk_all = dl_f32(PT_DS41_ARG_ATTN_SINK, tp, (size_t)(L * QH_L));
+                        asink.assign(&sk_all[(size_t)(l * QH_L)], &sk_all[(size_t)((l + 1) * QH_L)]);
+                    }
+                    for (int s = 0; s < S; s++) {
+                        int p = pos0 + s;
+                        const float *cs = (l < 2 ? rope_win : rope_yarn).data() + p * RD;
+                        std::vector<float> q((size_t)(qh_cur * D));
+                        matvec_bf16_ref(&qrn[(size_t)(s * QL)], wqb.data(), qh_cur * D, QL, q.data());
+                        tail_rope_ref(q.data(), qh_cur, D, RD, cs, false);
+                        for (size_t i = 0; i < q.size(); i++) q[i] = bf16_round_f32(q[i]);
+
+                        /* Collect active window + compressed KV rows */
+                        std::vector<std::vector<float> > kv_rows;
+                        for (int w = 0; w <= std::min<int>(p, (int)W - 1); w++) {
+                            std::vector<float> row((size_t)D);
+                            for (int64_t j = 0; j < D; j++) row[(size_t)j] = bf16_to_f32_ref(win_kv[(size_t)((l * W + w) * D + j)]);
+                            kv_rows.push_back(row);
+                        }
+                        if (l == 2) {
+                            int clen = (p + 1) / 2;
+                            std::vector<std::pair<float, int> > cand;
+                            for (int c = 0; c < clen; c++) cand.push_back(std::make_pair(-iscores[(size_t)(s * C + c)], c));
+                            std::sort(cand.begin(), cand.end());
+                            int tk_sp = std::min<int>((int)cand.size(), 4);
+                            for (int k = 0; k < tk_sp; k++) {
+                                std::vector<float> row((size_t)D);
+                                for (int64_t j = 0; j < D; j++) row[(size_t)j] = bf16_to_f32_ref(comp_kv[(size_t)(cand[(size_t)k].second * D + j)]);
+                                kv_rows.push_back(row);
+                            }
+                        }
+
+                        std::vector<float> o_ctx((size_t)(qh_cur * D), 0.0f);
+                        float sm_scale = 1.0f / sqrtf((float)D);
+                        for (int64_t h = 0; h < qh_cur; h++) {
+                            std::vector<float> scs(kv_rows.size());
+                            float mx = asink[(size_t)h];
+                            for (size_t r = 0; r < kv_rows.size(); r++) {
+                                float dt = 0.0f;
+                                for (int64_t j = 0; j < D; j++) dt += q[(size_t)(h * D + j)] * kv_rows[r][(size_t)j];
+                                scs[r] = dt * sm_scale;
+                                if (scs[r] > mx) mx = scs[r];
+                            }
+                            float den = expf(asink[(size_t)h] - mx);
+                            for (size_t r = 0; r < kv_rows.size(); r++) {
+                                float wt_r = expf(scs[r] - mx);
+                                den += wt_r;
+                                for (int64_t j = 0; j < D; j++) o_ctx[(size_t)(h * D + j)] += wt_r * kv_rows[r][(size_t)j];
+                            }
+                            for (int64_t j = 0; j < D; j++) o_ctx[(size_t)(h * D + j)] /= den;
+                        }
+                        tail_rope_ref(o_ctx.data(), qh_cur, D, RD, cs, true);
+                        int64_t g_dim = (QH / G) * D;
+                        std::vector<float> o_low((size_t)o_cur), o_hi((size_t)H);
+                        for (int64_t g = 0; g < g_cur; g++)
+                            matvec_bf16_ref(&o_ctx[(size_t)(g * g_dim)], &woa[(size_t)(g * OL * g_dim)], OL, g_dim, &o_low[(size_t)(g * OL)]);
+                        matvec_bf16_ref(o_low.data(), wob.data(), H, o_cur, o_hi.data());
+                        for (int64_t j = 0; j < H; j++) attn_y[(size_t)(s * H + j)] += o_hi[(size_t)j];
+                    }
+                }
+
+                std::vector<float> hs1;
+                hc_fin(hs, attn_y, attn_post, attn_comb, hs1);
+
+                /* 2c. MoE + Shared FFN Sub-Block (global vs EP=8 routed + TP=2 shared!) */
+                std::vector<float> sub_f, ffn_pre, ffn_post, ffn_comb, ffn_y((size_t)(S * H), 0.0f);
+                std::vector<float> hcf_fn = get_f32(lp + "hc_ffn_fn"), hcf_sc = get_f32(lp + "hc_ffn_scale"), hcf_bs = get_f32(lp + "hc_ffn_base");
+                hc_prep(hs1, attn_pre, hcf_fn.data(), hcf_sc.data(), hcf_bs.data(), sub_f, ffn_pre, ffn_post, ffn_comb);
+
+                std::vector<float> fnorm = get_f32(lp + "ffn_norm.weight"), gw = get_f32(lp + "ffn.gate.weight"), gb = get_f32(lp + "ffn.gate.bias");
+                auto swiglu10 = [](float g, float u) -> float {
+                    float gc = std::min(g, 10.0f);
+                    float uc = std::max(-10.0f, std::min(u, 10.0f));
+                    return (gc / (1.0f + expf(-gc))) * uc;
+                };
+                for (int s = 0; s < S; s++) {
+                    std::vector<float> fn_x((size_t)H), glog((size_t)E), rsc((size_t)E);
+                    rms_norm_ref(&sub_f[(size_t)(s * H)], fnorm.data(), H, fn_x.data());
+                    matvec_bf16_ref(fn_x.data(), gw.data(), E, H, glog.data());
+                    std::vector<std::pair<float, int> > picks;
+                    for (int e = 0; e < (int)E; e++) {
+                        float x = glog[(size_t)e];
+                        float sp = (x > 0.0f ? x : 0.0f) + log1pf(expf(-fabsf(x)));
+                        rsc[(size_t)e] = sqrtf(sp);
+                        picks.push_back(std::make_pair(-(rsc[(size_t)e] + gb[(size_t)e]), e));
+                    }
+                    std::sort(picks.begin(), picks.end());
+                    int top_e[2] = { picks[0].second, picks[1].second };
+                    float wsum = rsc[(size_t)top_e[0]] + rsc[(size_t)top_e[1]] + 1.0e-20f;
+                    float top_w[2] = { 1.5f * rsc[(size_t)top_e[0]] / wsum, 1.5f * rsc[(size_t)top_e[1]] / wsum };
+
+                    if (mode == 0) {
+                        for (int ki = 0; ki < (int)K; ki++) {
+                            std::string ep_p = lp + "ffn.experts." + std::to_string(top_e[ki]) + ".";
+                            std::vector<float> w1, w2, w3, g_v((size_t)MI), u_v((size_t)MI), a_v((size_t)MI), d_v((size_t)H);
+                            deq_fp4_blk32(find_t(ep_p + "w1.weight")->bytes.data(), find_t(ep_p + "w1.scale")->bytes.data(), MI, H, w1);
+                            deq_fp4_blk32(find_t(ep_p + "w3.weight")->bytes.data(), find_t(ep_p + "w3.scale")->bytes.data(), MI, H, w3);
+                            deq_fp4_blk32(find_t(ep_p + "w2.weight")->bytes.data(), find_t(ep_p + "w2.scale")->bytes.data(), H, MI, w2);
+                            matvec_bf16_ref(fn_x.data(), w1.data(), MI, H, g_v.data());
+                            matvec_bf16_ref(fn_x.data(), w3.data(), MI, H, u_v.data());
+                            for (int64_t j = 0; j < MI; j++) a_v[(size_t)j] = top_w[ki] * swiglu10(g_v[(size_t)j], u_v[(size_t)j]);
+                            matvec_bf16_ref(a_v.data(), w2.data(), H, MI, d_v.data());
+                            for (int64_t j = 0; j < H; j++) ffn_y[(size_t)(s * H + j)] += d_v[(size_t)j];
+                        }
+                        std::vector<float> sw1 = get_f8(lp + "ffn.shared_experts.w1", MI, H);
+                        std::vector<float> sw3 = get_f8(lp + "ffn.shared_experts.w3", MI, H);
+                        std::vector<float> sw2 = get_f8(lp + "ffn.shared_experts.w2", H, MI);
+                        std::vector<float> sg((size_t)MI), su((size_t)MI), sa((size_t)MI), sd((size_t)H);
+                        matvec_bf16_ref(fn_x.data(), sw1.data(), MI, H, sg.data());
+                        matvec_bf16_ref(fn_x.data(), sw3.data(), MI, H, su.data());
+                        for (int64_t j = 0; j < MI; j++) sa[(size_t)j] = swiglu10(sg[(size_t)j], su[(size_t)j]);
+                        matvec_bf16_ref(sa.data(), sw2.data(), H, MI, sd.data());
+                        for (int64_t j = 0; j < H; j++) ffn_y[(size_t)(s * H + j)] += sd[(size_t)j];
+                    } else {
+                        /* EP=8 routed experts all_reduce across 8 replicas */
+                        for (int rep = 0; rep < 8; rep++) {
+                            std::vector<uint8_t> w1p = dl_u8(PT_DS41_ARG_MOE_W1_P, rep, (size_t)(L * E_L * MI * (H / 2)));
+                            std::vector<uint8_t> w1s = dl_u8(PT_DS41_ARG_MOE_W1_S, rep, (size_t)(L * E_L * MI * (H / 32)));
+                            std::vector<uint8_t> w3p = dl_u8(PT_DS41_ARG_MOE_W3_P, rep, (size_t)(L * E_L * MI * (H / 2)));
+                            std::vector<uint8_t> w3s = dl_u8(PT_DS41_ARG_MOE_W3_S, rep, (size_t)(L * E_L * MI * (H / 32)));
+                            std::vector<uint8_t> w2p = dl_u8(PT_DS41_ARG_MOE_W2_P, rep, (size_t)(L * E_L * H * (MI / 2)));
+                            std::vector<uint8_t> w2s = dl_u8(PT_DS41_ARG_MOE_W2_S, rep, (size_t)(L * E_L * H * (MI / 32)));
+                            for (int ei = 0; ei < (int)E_L; ei++) {
+                                int ge = rep * (int)E_L + ei;
+                                float rw = (ge == top_e[0]) ? top_w[0] : ((ge == top_e[1]) ? top_w[1] : 0.0f);
+                                if (rw == 0.0f) continue;
+                                std::vector<float> w1, w2, w3, g_v((size_t)MI), u_v((size_t)MI), a_v((size_t)MI), d_v((size_t)H);
+                                size_t o1p = (size_t)((l * E_L + ei) * MI * (H / 2)), o1s = (size_t)((l * E_L + ei) * MI * (H / 32));
+                                size_t o2p = (size_t)((l * E_L + ei) * H * (MI / 2)), o2s = (size_t)((l * E_L + ei) * H * (MI / 32));
+                                deq_fp4_blk32(&w1p[o1p], &w1s[o1s], MI, H, w1);
+                                deq_fp4_blk32(&w3p[o1p], &w3s[o1s], MI, H, w3);
+                                deq_fp4_blk32(&w2p[o2p], &w2s[o2s], H, MI, w2);
+                                matvec_bf16_ref(fn_x.data(), w1.data(), MI, H, g_v.data());
+                                matvec_bf16_ref(fn_x.data(), w3.data(), MI, H, u_v.data());
+                                for (int64_t j = 0; j < MI; j++) a_v[(size_t)j] = rw * swiglu10(g_v[(size_t)j], u_v[(size_t)j]);
+                                matvec_bf16_ref(a_v.data(), w2.data(), H, MI, d_v.data());
+                                for (int64_t j = 0; j < H; j++) ffn_y[(size_t)(s * H + j)] += d_v[(size_t)j];
+                            }
+                        }
+                        /* TP=2 shared expert all_reduce_grp across {0, 1} */
+                        for (int tp = 0; tp < 2; tp++) {
+                            std::vector<uint8_t> s1f = dl_u8(PT_DS41_ARG_SH_W1_F8, tp, (size_t)(L * MI_SH * H));
+                            std::vector<uint8_t> s1s = dl_u8(PT_DS41_ARG_SH_W1_SC, tp, (size_t)(L * (MI_SH / 32) * (H / 32)));
+                            std::vector<uint8_t> s3f = dl_u8(PT_DS41_ARG_SH_W3_F8, tp, (size_t)(L * MI_SH * H));
+                            std::vector<uint8_t> s3s = dl_u8(PT_DS41_ARG_SH_W3_SC, tp, (size_t)(L * (MI_SH / 32) * (H / 32)));
+                            std::vector<uint8_t> s2f = dl_u8(PT_DS41_ARG_SH_W2_F8, tp, (size_t)(L * H * MI_SH));
+                            std::vector<uint8_t> s2s = dl_u8(PT_DS41_ARG_SH_W2_SC, tp, (size_t)(L * (H / 32) * (MI_SH / 32)));
+                            std::vector<float> sw1, sw3, sw2, sg((size_t)MI_SH), su((size_t)MI_SH), sa((size_t)MI_SH), sd((size_t)H);
+                            deq_f8_blk32(&s1f[(size_t)(l * MI_SH * H)], &s1s[(size_t)(l * (MI_SH / 32) * (H / 32))], MI_SH, H, sw1);
+                            deq_f8_blk32(&s3f[(size_t)(l * MI_SH * H)], &s3s[(size_t)(l * (MI_SH / 32) * (H / 32))], MI_SH, H, sw3);
+                            deq_f8_blk32(&s2f[(size_t)(l * H * MI_SH)], &s2s[(size_t)(l * (H / 32) * (MI_SH / 32))], H, MI_SH, sw2);
+                            matvec_bf16_ref(fn_x.data(), sw1.data(), MI_SH, H, sg.data());
+                            matvec_bf16_ref(fn_x.data(), sw3.data(), MI_SH, H, su.data());
+                            for (int64_t j = 0; j < MI_SH; j++) sa[(size_t)j] = swiglu10(sg[(size_t)j], su[(size_t)j]);
+                            matvec_bf16_ref(sa.data(), sw2.data(), H, MI_SH, sd.data());
+                            for (int64_t j = 0; j < H; j++) ffn_y[(size_t)(s * H + j)] += sd[(size_t)j];
+                        }
+                    }
+                }
+                hc_fin(hs1, ffn_y, ffn_post, ffn_comb, hs);
+                pm = ffn_pre;
+            }
+
+            /* Final HC collapse + RMSNorm + LM Head */
+            for (int s = 0; s < S; s++) {
+                std::vector<float> h_fin((size_t)H, 0.0f), h_n((size_t)H), lg((size_t)V);
+                for (int c = 0; c < 4; c++)
+                    for (int64_t j = 0; j < H; j++)
+                        h_fin[(size_t)j] += pm[(size_t)(s * 4 + c)] * hs[(size_t)((s * 4 + c) * H + j)];
+                rms_norm_ref(h_fin.data(), ref_fnorm.data(), H, h_n.data());
+                if (mode == 0) {
+                    matvec_bf16_ref(h_n.data(), ref_head.data(), V, H, lg.data());
+                } else {
+                    for (int rep = 0; rep < 8; rep++) {
+                        std::vector<uint16_t> h16 = dl_u16(PT_DS41_ARG_LM_HEAD, rep, (size_t)(VL * H));
+                        std::vector<float> h_sh((size_t)(VL * H));
+                        for (size_t i = 0; i < h_sh.size(); i++) h_sh[i] = bf16_to_f32_ref(h16[i]);
+                        matvec_bf16_ref(h_n.data(), h_sh.data(), VL, H, &lg[(size_t)(rep * VL)]);
+                    }
+                }
+                logits_out[mode][pos0 + s] = lg;
+            }
+        }
+        win_cache_out[mode] = win_kv;
+        comp_cache_out[mode] = comp_kv;
+        idxk_cache_out[mode] = idx_k;
+    }
+
+    /* 3. Assert strict mathematical parity across Global Ref (0), Sharded Decode (1), and Prefill->Decode Handoff (2)! */
+    for (int t = 0; t < 6; t++) {
+        int best0 = 0, best1 = 0, best2 = 0;
+        for (int v = 0; v < (int)V; v++) {
+            float l0 = logits_out[0][t][(size_t)v];
+            float l1 = logits_out[1][t][(size_t)v];
+            float l2 = logits_out[2][t][(size_t)v];
+            CHECK(isfinite(l0) && isfinite(l1) && isfinite(l2));
+            CHECK(fabsf(l0 - l1) < 1.0e-5f);
+            CHECK(fabsf(l1 - l2) < 1.0e-5f);
+            if (l0 > logits_out[0][t][(size_t)best0]) best0 = v;
+            if (l1 > logits_out[1][t][(size_t)best1]) best1 = v;
+            if (l2 > logits_out[2][t][(size_t)best2]) best2 = v;
+        }
+        CHECK(best0 == best1 && best1 == best2);
+    }
+    CHECK(win_cache_out[0] == win_cache_out[1] && win_cache_out[1] == win_cache_out[2]);
+    CHECK(comp_cache_out[0] == comp_cache_out[1] && comp_cache_out[1] == comp_cache_out[2]);
+    CHECK(idxk_cache_out[0] == idxk_cache_out[1] && idxk_cache_out[1] == idxk_cache_out[2]);
+    return 0;
+}
+
+static int test_streaming_loader_and_single_shard_engram(void) {
+    PtDeepseekLoaderConfig cfg;
+    pt_deepseek_v41_default_config(&cfg);
+    cfg.vocab = 256;          /* 256 / 8 = 32 per EP=8 replica */
+    cfg.hidden = 64;
+    cfg.n_layers = 3;         /* layer 0 window, layer 1 24-col Engram, layer 2 ratio-2 KV+Idx source */
+    cfg.q_heads = 4;          /* qh_loc = 4 / 2 = 2, q_dim_loc = 128 (% 32 == 0) */
+    cfg.kv_heads = 1;
+    cfg.head_dim = 64;
+    cfg.qk_rope_dim = 16;
+    cfg.q_lora = 64;
+    cfg.o_lora = 32;
+    cfg.o_groups = 2;         /* g_loc = 2 / 2 = 1, o_loc = 32 (% 32 == 0), g_dim = 128 */
+    cfg.experts = 16;         /* 16 / 8 = 2 experts per EP=8 replica */
+    cfg.top_k = 2;
+    cfg.moe_inter = 64;       /* mi_sh = 64 / 2 = 32 (% 32 == 0) */
+    cfg.hc_mult = 4;
+    cfg.index_heads = 4;      /* ih_loc = 2, iq_loc = 64 (% 32 == 0) */
+    cfg.index_dim = 32;
+    cfg.engram_layers[0] = 1;
+    cfg.engram_layers[1] = 14; /* >= n_layers, skipped in 3-layer test */
+    cfg.engram_vocab_size = 32;
+    cfg.engram_compressed_vocab = 128;
+    cfg.engram_rows[0] = 0;
+    cfg.engram_rows[1] = 0;
+
+    int64_t primes[2][24], offsets[2][24], erows[2] = {0, 0};
+    CHECK(pt_deepseek_engram_derive_layout(&cfg, primes, offsets, erows) == PT_OK);
+
+    char dir_c[256];
+    snprintf(dir_c, sizeof(dir_c), "/tmp/oa_ds41_stream_test_%ld", (long)getpid());
+    CHECK(mkdir(dir_c, 0700) == 0);
+    std::string dir(dir_c);
+
+    std::vector<GraphStTensor> sh_backbone, sh_eng_full, sh_eng_proj;
+    GraphStTensor t_emb = make_gst("embed.weight", "BF16", {cfg.vocab, cfg.hidden}, 2, 1);
+    sh_backbone.push_back(t_emb);
+    sh_backbone.push_back(make_gst("norm.weight", "BF16", {cfg.hidden}, 2, 2));
+    sh_backbone.push_back(make_gst("head.weight", "BF16", {cfg.vocab, cfg.hidden}, 2, 3));
+
+    GraphStTensor l0_woa_w, l0_woa_s, l0_wob_w, l0_wob_s, l0_shw2_w;
+    for (int64_t l = 0; l < cfg.n_layers; l++) {
+        std::string p = "layers." + std::to_string((long long)l) + ".";
+        int64_t Q = cfg.q_heads * cfg.head_dim;
+        int64_t O = cfg.o_groups * cfg.o_lora;
+        int64_t mix = (2 + cfg.hc_mult) * cfg.hc_mult;
+        sh_backbone.push_back(make_gst(p + "hc_attn_fn", "F32", {mix, cfg.hc_mult * cfg.hidden}, 4, (uint8_t)(10 + l)));
+        sh_backbone.push_back(make_gst(p + "hc_attn_scale", "F32", {3}, 4, 11));
+        sh_backbone.push_back(make_gst(p + "hc_attn_base", "F32", {mix}, 4, 12));
+        sh_backbone.push_back(make_gst(p + "hc_ffn_fn", "F32", {mix, cfg.hc_mult * cfg.hidden}, 4, 13));
+        sh_backbone.push_back(make_gst(p + "hc_ffn_scale", "F32", {3}, 4, 14));
+        sh_backbone.push_back(make_gst(p + "hc_ffn_base", "F32", {mix}, 4, 15));
+        sh_backbone.push_back(make_gst(p + "attn_norm.weight", "BF16", {cfg.hidden}, 2, 16));
+        sh_backbone.push_back(make_gst(p + "attn.wq_a.weight", "F8_E4M3", {cfg.q_lora, cfg.hidden}, 1, 17));
+        sh_backbone.push_back(make_gst(p + "attn.wq_a.scale", "F8_E8M0", {cfg.q_lora / 32, cfg.hidden / 32}, 1, 18));
+        sh_backbone.push_back(make_gst(p + "attn.q_norm.weight", "BF16", {cfg.q_lora}, 2, 19));
+        sh_backbone.push_back(make_gst(p + "attn.wq_b.weight", "F8_E4M3", {Q, cfg.q_lora}, 1, 20));
+        sh_backbone.push_back(make_gst(p + "attn.wq_b.scale", "F8_E8M0", {Q / 32, cfg.q_lora / 32}, 1, 21));
+        sh_backbone.push_back(make_gst(p + "attn.wkv.weight", "F8_E4M3", {cfg.head_dim, cfg.hidden}, 1, 22));
+        sh_backbone.push_back(make_gst(p + "attn.wkv.scale", "F8_E8M0", {cfg.head_dim / 32, cfg.hidden / 32}, 1, 23));
+        sh_backbone.push_back(make_gst(p + "attn.kv_norm.weight", "BF16", {cfg.head_dim}, 2, 24));
+        sh_backbone.push_back(make_gst(p + "attn.attn_sink", "F32", {cfg.q_heads}, 4, 25));
+        GraphStTensor woa_w = make_gst(p + "attn.wo_a.weight", "F8_E4M3", {O, Q / cfg.o_groups}, 1, (uint8_t)(26 + l));
+        GraphStTensor woa_s = make_gst(p + "attn.wo_a.scale", "F8_E8M0", {O / 32, (Q / cfg.o_groups) / 32}, 1, (uint8_t)(27 + l));
+        GraphStTensor wob_w = make_gst(p + "attn.wo_b.weight", "F8_E4M3", {cfg.hidden, O}, 1, (uint8_t)(28 + l));
+        GraphStTensor wob_s = make_gst(p + "attn.wo_b.scale", "F8_E8M0", {cfg.hidden / 32, O / 32}, 1, 29);
+        sh_backbone.push_back(woa_w);
+        sh_backbone.push_back(woa_s);
+        sh_backbone.push_back(wob_w);
+        sh_backbone.push_back(wob_s);
+        sh_backbone.push_back(make_gst(p + "ffn_norm.weight", "BF16", {cfg.hidden}, 2, 30));
+        sh_backbone.push_back(make_gst(p + "ffn.gate.weight", "BF16", {cfg.experts, cfg.hidden}, 2, 31));
+        sh_backbone.push_back(make_gst(p + "ffn.gate.bias", "F32", {cfg.experts}, 4, 32));
+        sh_backbone.push_back(make_gst(p + "ffn.shared_experts.w1.weight", "F8_E4M3", {cfg.moe_inter, cfg.hidden}, 1, 33));
+        sh_backbone.push_back(make_gst(p + "ffn.shared_experts.w1.scale", "F8_E8M0", {cfg.moe_inter / 32, cfg.hidden / 32}, 1, 34));
+        sh_backbone.push_back(make_gst(p + "ffn.shared_experts.w3.weight", "F8_E4M3", {cfg.moe_inter, cfg.hidden}, 1, 35));
+        sh_backbone.push_back(make_gst(p + "ffn.shared_experts.w3.scale", "F8_E8M0", {cfg.moe_inter / 32, cfg.hidden / 32}, 1, 36));
+        GraphStTensor shw2 = make_gst(p + "ffn.shared_experts.w2.weight", "F8_E4M3", {cfg.hidden, cfg.moe_inter}, 1, 37);
+        sh_backbone.push_back(shw2);
+        sh_backbone.push_back(make_gst(p + "ffn.shared_experts.w2.scale", "F8_E8M0", {cfg.hidden / 32, cfg.moe_inter / 32}, 1, 38));
+        if (l == 0) { l0_woa_w = woa_w; l0_woa_s = woa_s; l0_wob_w = wob_w; l0_wob_s = wob_s; l0_shw2_w = shw2; }
+        if (l == 2) {
+            sh_backbone.push_back(make_gst(p + "attn.compressor.wkv.weight", "BF16", {cfg.head_dim, cfg.hidden}, 2, 40));
+            sh_backbone.push_back(make_gst(p + "attn.compressor.wgate.weight", "BF16", {cfg.head_dim, cfg.hidden}, 2, 41));
+            sh_backbone.push_back(make_gst(p + "attn.compressor.norm.weight", "BF16", {cfg.head_dim}, 2, 42));
+            sh_backbone.push_back(make_gst(p + "attn.indexer.wk.weight", "BF16", {cfg.index_dim, cfg.head_dim}, 2, 43));
+            sh_backbone.push_back(make_gst(p + "attn.indexer.k_norm.weight", "BF16", {cfg.index_dim}, 2, 44));
+            sh_backbone.push_back(make_gst(p + "attn.indexer.wq_b.weight", "F8_E4M3", {cfg.index_heads * cfg.index_dim, cfg.q_lora}, 1, 45));
+            sh_backbone.push_back(make_gst(p + "attn.indexer.wq_b.scale", "F8_E8M0", {(cfg.index_heads * cfg.index_dim) / 32, cfg.q_lora / 32}, 1, 46));
+            sh_backbone.push_back(make_gst(p + "attn.indexer.weights_proj.weight", "BF16", {cfg.index_heads, cfg.hidden}, 2, 47));
+        }
+        for (int64_t e = 0; e < cfg.experts; e++) {
+            std::string ep = p + "ffn.experts." + std::to_string((long long)e) + ".";
+            sh_backbone.push_back(make_gst(ep + "w1.weight", "I8", {cfg.moe_inter, cfg.hidden / 2}, 1, (uint8_t)(50 + e)));
+            sh_backbone.push_back(make_gst(ep + "w1.scale", "F8_E8M0", {cfg.moe_inter, cfg.hidden / 32}, 1, (uint8_t)(50 + e)));
+            sh_backbone.push_back(make_gst(ep + "w2.weight", "I8", {cfg.hidden, cfg.moe_inter / 2}, 1, (uint8_t)(70 + e)));
+            sh_backbone.push_back(make_gst(ep + "w2.scale", "F8_E8M0", {cfg.hidden, cfg.moe_inter / 32}, 1, (uint8_t)(70 + e)));
+            sh_backbone.push_back(make_gst(ep + "w3.weight", "I8", {cfg.moe_inter, cfg.hidden / 2}, 1, (uint8_t)(90 + e)));
+            sh_backbone.push_back(make_gst(ep + "w3.scale", "F8_E8M0", {cfg.moe_inter, cfg.hidden / 32}, 1, (uint8_t)(90 + e)));
+        }
+    }
+
+    int64_t ekv_r = (cfg.hc_mult + 1) * cfg.hidden;
+    int64_t ekv_c = 3 * cfg.engram_heads * cfg.engram_dim;
+    GraphStTensor eq_t = make_gst("layers.1.engram.q_weight", "BF16", {cfg.hc_mult, cfg.hidden}, 2, 101);
+    GraphStTensor ek_t = make_gst("layers.1.engram.k_weight", "BF16", {cfg.hc_mult, cfg.hidden}, 2, 102);
+    GraphStTensor ew_t = make_gst("layers.1.engram.wkv.weight", "F8_E4M3", {ekv_r, ekv_c}, 1, 103);
+    GraphStTensor es_t = make_gst("layers.1.engram.wkv.scale", "F8_E8M0", {ekv_r / 32, ekv_c / 32}, 1, 104);
+    sh_eng_full.push_back(make_gst("layers.1.engram.embed.weight", "F8_E4M3", {erows[0], 256}, 1, 105));
+    sh_eng_full.push_back(make_gst("layers.1.engram.embed.scale", "F8_E8M0", {erows[0], 8}, 1, 106));
+    sh_eng_full.push_back(eq_t); sh_eng_full.push_back(ek_t); sh_eng_full.push_back(ew_t); sh_eng_full.push_back(es_t);
+    sh_eng_proj.push_back(eq_t); sh_eng_proj.push_back(ek_t); sh_eng_proj.push_back(ew_t); sh_eng_proj.push_back(es_t);
+
+    std::string f_bb = dir + "/model-00001-of-00002.safetensors";
+    std::string f_eg = dir + "/model-00002-of-00002.safetensors";
+    std::string f_ep = dir + "/eng_proj.safetensors";
+    CHECK(write_gst_shard(f_bb, sh_backbone));
+    CHECK(write_gst_shard(f_eg, sh_eng_full));
+    CHECK(write_gst_shard(f_ep, sh_eng_proj));
+
+    std::string wm = "{\n  \"weight_map\": {\n";
+    bool first = true;
+    for (size_t i = 0; i < sh_backbone.size(); i++) {
+        if (!first) wm += ",\n";
+        first = false;
+        wm += "    \"" + sh_backbone[i].name + "\": \"model-00001-of-00002.safetensors\"";
+    }
+    for (size_t i = 0; i < sh_eng_full.size(); i++) {
+        wm += ",\n    \"" + sh_eng_full[i].name + "\": \"model-00002-of-00002.safetensors\"";
+    }
+    wm += "\n  }\n}\n";
+    {
+        FILE *ifp = fopen((dir + "/model.safetensors.index.json").c_str(), "wb");
+        CHECK(ifp != nullptr && fwrite(wm.data(), 1, wm.size(), ifp) == wm.size());
+        fclose(ifp);
+    }
+
+    /* 1. Verify single-shard Host Engram opener (slot 0 = layer 1, including token_map pad_id mapping) + 24-col gather */
+    PtDeepseekShardMap single_sh;
+    PtDeepseekEngramHost single_eng;
+    memset(&single_sh, 0, sizeof(single_sh));
+    memset(&single_eng, 0, sizeof(single_eng));
+    char err[512] = {0};
+    std::vector<uint32_t> tmap((size_t)cfg.vocab);
+    for (int64_t v = 0; v < cfg.vocab; v++) tmap[(size_t)v] = (uint32_t)((v * 7 + 3) % cfg.engram_compressed_vocab);
+    cfg.engram_pad_id = 2;
+    CHECK(pt_deepseek_engram_open_single_shard(f_eg.c_str(), &cfg, 0, tmap.data(), &single_sh, &single_eng, err, sizeof(err)) == PT_OK);
+    CHECK(single_eng.pad_id == (int32_t)tmap[2]);
+    const int32_t ng_toks[24] = {
+        5, -1, -1, -1,
+        37, 5, -1, -1,
+        91, 37, 5, -1,
+        114, 91, 37, 5,
+        17, 114, 91, 37,
+        203, 17, 114, 91
+    };
+    std::vector<uint16_t> ng_bf16(6 * 24 * 256);
+    CHECK(pt_deepseek_engram_gather_all_orders_host(&single_eng, 1, ng_toks, 6, nullptr, ng_bf16.data()) == PT_OK);
+    CHECK(pt_deepseek_engram_gather_all_orders_host(&single_eng, 14, ng_toks, 1, nullptr, ng_bf16.data()) == PT_ARGUMENT); /* slot 1 unbound on Node 0! */
+    pt_deepseek_engram_close(&single_eng);
+    pt_deepseek_shard_close(&single_sh);
+
+    /* 2. Unlink model-00002 (101.5 GB Engram shard) and prove pt_deepseek_tpu_stream_load succeeds
+          using ONLY model-00001 + compact eng_proj.safetensors across TP=2, EP=8! */
+    (void)unlink(f_eg.c_str());
+
+    PtDeepseekTpuLoadOptions lopts;
+    memset(&lopts, 0, sizeof(lopts));
+    lopts.tp_ways = 2;
+    lopts.ep_ways = 8;
+    lopts.kv_batch = 1;
+    lopts.sliding_window = 128;
+    lopts.max_comp_seq = 512;
+    lopts.max_seq = 512;
+    lopts.eng_proj_shard_path = f_ep.c_str();
+
+    PtDeepseekTpuWeights weights;
+    PtStatus lst = pt_deepseek_tpu_stream_load(dir.c_str(), &cfg, &lopts, &weights, err, sizeof(err));
+    if (lst != PT_OK) {
+        fprintf(stderr, "pt_deepseek_tpu_stream_load failed: %s\n", err);
+    }
+    CHECK(lst == PT_OK);
+    CHECK(weights.num_local_devs == 8 && weights.bytes_per_device > 0);
+
+    /* 3. Download uploaded PJRT buffers on dev 0 (rep=0, tp=0) and dev 1 (rep=1, tp=1)
+          and verify exact reference math for wo_a dequant, wo_b/sh_w2 col-slice, eng_qkw, and EP experts! */
+    std::vector<uint16_t> got_woa_tp0(3 * 32 * 128), got_woa_tp1(3 * 32 * 128);
+    CHECK(pt_download_buffer(weights.slots[PT_DS41_ARG_WO_A_BF].dev[0], got_woa_tp0.data(), got_woa_tp0.size() * 2) == PT_OK);
+    CHECK(pt_download_buffer(weights.slots[PT_DS41_ARG_WO_A_BF].dev[1], got_woa_tp1.data(), got_woa_tp1.size() * 2) == PT_OK);
+    for (int r = 0; r < 32; r++) {
+        for (int c = 0; c < 128; c++) {
+            uint16_t want0 = 0, want1 = 0;
+            CHECK(pt_deepseek_f8e4m3_ue8m0_to_bf16(l0_woa_w.bytes[(size_t)r * 128 + (size_t)c],
+                                                   l0_woa_s.bytes[(size_t)(r / 32) * 4 + (size_t)(c / 32)], &want0));
+            CHECK(pt_deepseek_f8e4m3_ue8m0_to_bf16(l0_woa_w.bytes[(size_t)(32 + r) * 128 + (size_t)c],
+                                                   l0_woa_s.bytes[(size_t)((32 + r) / 32) * 4 + (size_t)(c / 32)], &want1));
+            CHECK(got_woa_tp0[(size_t)r * 128 + (size_t)c] == want0);
+            CHECK(got_woa_tp1[(size_t)r * 128 + (size_t)c] == want1);
+        }
+    }
+
+    std::vector<uint8_t> got_wob_tp1(3 * 64 * 32);
+    CHECK(pt_download_buffer(weights.slots[PT_DS41_ARG_WO_B_F8].dev[1], got_wob_tp1.data(), got_wob_tp1.size()) == PT_OK);
+    for (int r = 0; r < 64; r++) {
+        CHECK(memcmp(&got_wob_tp1[(size_t)r * 32], &l0_wob_w.bytes[(size_t)r * 64 + 32], 32) == 0);
+    }
+
+    std::vector<float> got_qkw(2 * 4 * 64);
+    CHECK(pt_download_buffer(weights.slots[PT_DS41_ARG_ENG_QKW].dev[0], got_qkw.data(), got_qkw.size() * 4) == PT_OK);
+    for (size_t i = 0; i < 4 * 64; i++) {
+        uint16_t qbf = 0, kbf = 0;
+        memcpy(&qbf, &eq_t.bytes[i * 2], 2);
+        memcpy(&kbf, &ek_t.bytes[i * 2], 2);
+        uint32_t qu = ((uint32_t)qbf) << 16, ku = ((uint32_t)kbf) << 16;
+        float qf = 0.0f, kf = 0.0f;
+        memcpy(&qf, &qu, 4); memcpy(&kf, &ku, 4);
+        CHECK(fabsf(got_qkw[i] - qf * kf) < 1e-6f);
+    }
+
+    CHECK(verify_cpu_ref_vs_sharded_decode_and_prefill(cfg, sh_backbone, sh_eng_proj, ng_bf16.data(), &weights) == 0);
+    const size_t f8_bpd = weights.bytes_per_device;
+    CHECK(f8_bpd > 0);
+    CHECK(pt_deepseek_tpu_weights_destroy(&weights) == PT_OK);
+
+    /* 4. Verify bitwise FP4xUE8M0 formula + bf16_dense = true lossless CPU dequantization upload! */
+    for (uint32_t sc = 1; sc <= 240u; sc++) {
+        for (uint32_t nib = 0; nib < 16u; nib++) {
+            uint32_t sgn = (nib & 8u) << 28;
+            uint32_t mag = nib & 7u;
+            uint32_t e2 = mag >> 1;
+            uint32_t m1 = mag & 1u;
+            uint32_t exp_raw = (e2 == 0u) ? 126u : (e2 + 126u);
+            uint32_t mant = (e2 == 0u) ? 0u : (m1 << 22);
+            uint32_t fb = (mag == 0u) ? sgn : (sgn | (exp_raw << 23) | mant);
+            uint32_t sb = sc << 23;
+            float fv = 0.0f, sv = 0.0f, ref_f = 0.0f;
+            memcpy(&fv, &fb, 4); memcpy(&sv, &sb, 4);
+            CHECK(pt_deepseek_fp4e2m1_ue8m0_to_f32((uint8_t)nib, (uint8_t)sc, &ref_f));
+            CHECK(bf16_round_f32(fv * sv) == bf16_round_f32(ref_f));
+        }
+    }
+    lopts.bf16_dense = true;
+    PtDeepseekTpuWeights weights_bf;
+    CHECK(pt_deepseek_tpu_stream_load(dir.c_str(), &cfg, &lopts, &weights_bf, err, sizeof(err)) == PT_OK);
+    CHECK(weights_bf.bf16_dense && weights_bf.bytes_per_device > f8_bpd);
+    std::vector<uint16_t> got_wob_bf_tp1(3 * 64 * 32);
+    uint8_t got_wob_sc1 = 99;
+    CHECK(pt_download_buffer(weights_bf.slots[PT_DS41_ARG_WO_B_F8].dev[1], got_wob_bf_tp1.data(), got_wob_bf_tp1.size() * 2) == PT_OK);
+    CHECK(pt_download_buffer(weights_bf.slots[PT_DS41_ARG_WO_B_SC].dev[1], &got_wob_sc1, 1) == PT_OK);
+    CHECK(got_wob_sc1 == 0);
+    for (int r = 0; r < 64; r++) {
+        for (int c = 0; c < 32; c++) {
+            uint16_t want = 0;
+            CHECK(pt_deepseek_f8e4m3_ue8m0_to_bf16(l0_wob_w.bytes[(size_t)r * 64 + 32 + (size_t)c],
+                                                   l0_wob_s.bytes[(size_t)(r / 32) * 2 + 1], &want));
+            CHECK(got_wob_bf_tp1[(size_t)r * 32 + (size_t)c] == want);
+        }
+    }
+    std::vector<uint16_t> got_eng_bf((size_t)(2 * ekv_r * ekv_c));
+    CHECK(pt_download_buffer(weights_bf.slots[PT_DS41_ARG_ENG_WKV_F8].dev[0], got_eng_bf.data(), got_eng_bf.size() * 2) == PT_OK);
+    for (int64_t r = 0; r < ekv_r; r += 17) {
+        for (int64_t c = 0; c < ekv_c; c += 29) {
+            uint16_t want = 0;
+            CHECK(pt_deepseek_f8e4m3_ue8m0_to_bf16(ew_t.bytes[(size_t)(r * ekv_c + c)],
+                                                   es_t.bytes[(size_t)((r / 32) * (ekv_c / 32) + (c / 32))], &want));
+            CHECK(got_eng_bf[(size_t)(r * ekv_c + c)] == want);
+        }
+    }
+    CHECK(pt_deepseek_tpu_weights_destroy(&weights_bf) == PT_OK);
+    (void)unlink(f_bb.c_str());
+    (void)unlink(f_ep.c_str());
+    (void)unlink((dir + "/model.safetensors.index.json").c_str());
+    (void)rmdir(dir.c_str());
+    return 0;
+}
+
 int main(int argc, char **argv) {
     std::string mock_path;
     if (argc >= 2 && argv[1][0] != '\0') {
@@ -438,6 +1423,7 @@ int main(int argc, char **argv) {
     if (test_all_ds41_modules_across_tp8_and_ep64() != 0) { (void)pt_close(); return 1; }
     if (test_donated_kv_and_ici_execution_on_pjrt() != 0) { (void)pt_close(); return 1; }
     if (test_pylon_beacon_and_spend_guard() != 0) { (void)pt_close(); return 1; }
+    if (test_streaming_loader_and_single_shard_engram() != 0) { (void)pt_close(); return 1; }
 
     /* Verify zero leaked PJRT device buffers across all 8 devices before closing. */
     for (int d = 0; d < info.num_addressable_devices; d++) {
