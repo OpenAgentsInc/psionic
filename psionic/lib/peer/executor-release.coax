@@ -1,24 +1,29 @@
 // #authority Signed Executor Release Verification & Ch 224 Shadow-to-Promote Policy
-// (Executor W6.3, GitHub #13928).
+// (Executor W6.3 #13928 + Phase 2 Post-Quantum Hybrid `openagents.executor-release.v2`).
 //
 // Enforces end-to-end cryptographic and statistical admission for signed
-// `openagents.executor-release.v1` manifests (`ExwRelease`):
-// - Strict closed-schema JCS manifest validation (`exw_release_read`)
-// - Trusted release-signer allowlist (fail closed on empty/unknown signer)
-// - Real BIP-340 secp256k1 Schnorr signature verification over the canonical
-//   domain-separated signing digest (`openagents.executor-release.v1\n` + JCS)
-// - Real SHA-256 and exact byte-length verification over downloaded compact
-//   delta / adapter / module payloads
-// - Exact Ch 224 shadow-mode statistical gate (disagreement + 2-SE error margin,
-//   bit-identical to `psionic/lib/shadow.coax` and `psionic/tests/shadow_oracle.py`)
-//   paired with `release-promote.coax` atomic promotion & auto-rollback
+// `openagents.executor-release.v1` (`ExwRelease`) and post-quantum dual-signed
+// `openagents.executor-release.v2` (`ExwReleaseV2`) manifests:
+// - Strict closed-schema JCS manifest validation (`exw_release_read`, `exw_release_v2_read`)
+// - Rollout downgrade protection (`ER_POLICY_REQUIRE_HYBRID_V2` refuses classical-only v1)
+// - Trusted release-signer allowlist (classical x-only pubkey + pinned PQ algorithm & pubkey)
+// - Canonical domain-separated signing digests (`openagents.executor-release.v1\n` + JCS,
+//   `openagents.executor-release.v2\n` + JCS) and `#authority` dual-signature admission
+//   requiring BOTH classical BIP-340 AND post-quantum `SLH-DSA-SHA2-128s` / `ML-DSA-65`
+// - Real SHA-256 and exact byte-length verification over downloaded compact delta payloads
+// - Exact Ch 224 shadow-mode statistical gate paired with `release-promote.coax`
 //
-//   coax/bin/coax test psionic/lib/peer/executor-release.coax
-//   coax/bin/coax mutate psionic/lib/peer/executor-release.coax --root-only
+// Kept free of `secp_field.coax` so `#authority` mutation sweeps finish in seconds;
+// classical BIP-340 + ML-DSA-65 glue composes in `executor-release-sign.coax`.
 #load "../executor-wire.coax";
 #load "release-promote.coax";
-#load "@coax/crypto/schnorr_fast.coax";
+#load "@coax/crypto/slh_dsa-kernel.coax";
 #authority;
+
+ER_POLICY_READ_BOTH :: 0;
+ER_POLICY_REQUIRE_HYBRID_V2 :: 1;
+
+ER_RELEASE_V2_PQ_CTX :: "openagents.executor-release.v2";
 
 ErStatus :: enum u8 {
   ok;
@@ -32,6 +37,13 @@ ErStatus :: enum u8 {
   shadow_regression;
   h7_not_qualified;
   exactness_failed;
+  downgrade_refused;
+}
+
+ErTrustedSignerV2 :: struct {
+  schnorr_pubkey: string;
+  pq_alg: string;
+  pq_pubkey: string;
 }
 
 ErAction :: enum u8 {
@@ -149,6 +161,49 @@ er_signing_digest :: (r: [] ExwRelease, out_msg: [] u8) -> bool #export_c #effec
   return sha256_hash_checked(buf[0..<n + o[0].n], out_msg[0..<32], false) == SHA_OK;
 }
 
+// Compute the canonical 32-byte SHA-256 signing digest covering every field of
+// ExwReleaseV2 except `signature` and `pq_signature`, prefixed by `EXW_SCHEMA_RELEASE_V2` + "\n".
+er_signing_digest_v2 :: (r: [] ExwReleaseV2, out_msg: [] u8) -> bool #export_c #effects(all) {
+  if r.count < 1 || out_msg.count < 32 { return false; }
+  if exw_release_v2_valid(r) != ExwErr.ok { return false; }
+  x := r[0];
+  snames := EXW_STAGE_NAMES;
+  buf: [12288] u8;
+  n := 0;
+  for c: EXW_SCHEMA_RELEASE_V2 { buf[n] = c; n += 1; }
+  buf[n] = '\n'; n += 1;
+  o: [1] Jo;
+  jo_start(o[..], buf[n..<buf.count]);
+  jo_obj(o[..]);
+  jo_key(o[..], "artifacts"); jo_arr(o[..]);
+  for i: 0..<x.n_artifacts {
+    art := x.artifacts[i];
+    jo_obj(o[..]);
+    jo_key(o[..], "artifact_id"); jo_str(o[..], art.artifact_id);
+    jo_key(o[..], "byte_count"); jo_int(o[..], art.byte_count);
+    jo_key(o[..], "sha256"); jo_str(o[..], art.sha256);
+    jo_key(o[..], "target_platform"); jo_str(o[..], art.target_platform);
+    jo_end(o[..]);
+  }
+  jo_end(o[..]);
+  jo_key(o[..], "channel"); jo_str(o[..], x.channel);
+  jo_key(o[..], "checkpoint_sha256"); jo_str(o[..], x.checkpoint_sha256);
+  jo_key(o[..], "lineage_sha256"); jo_str(o[..], x.lineage_sha256);
+  jo_key(o[..], "max_shadow_disagree_ppm"); jo_int(o[..], x.max_shadow_disagree_ppm);
+  jo_key(o[..], "min_client_version"); jo_str(o[..], x.min_client_version);
+  jo_key(o[..], "pq_alg"); jo_str(o[..], x.pq_alg);
+  jo_key(o[..], "pq_signer_pubkey"); jo_str(o[..], x.pq_signer_pubkey);
+  jo_key(o[..], "published_at"); jo_int(o[..], x.published_at);
+  jo_key(o[..], "release_id"); jo_str(o[..], x.release_id);
+  jo_key(o[..], "rollback_target_sha256"); jo_str(o[..], x.rollback_target_sha256);
+  jo_key(o[..], "schema"); jo_str(o[..], EXW_SCHEMA_RELEASE_V2);
+  jo_key(o[..], "signer_pubkey"); jo_str(o[..], x.signer_pubkey);
+  jo_key(o[..], "stage"); jo_str(o[..], exw_enum_name(cast(int) x.stage, snames[..]));
+  jo_end(o[..]);
+  if o[0].bad { return false; } // mutant: equivalent (valid ExwReleaseV2 non-signature JCS <= 8.5 KiB always fits 12288-byte buffer)
+  return sha256_hash_checked(buf[0..<n + o[0].n], out_msg[0..<32], false) == SHA_OK;
+}
+
 er_signer_trusted :: (pubkey: string, trusted: [] string) -> bool #effects(all) {
   if trusted.count < 1 || !exw_hex(pubkey, 64) { return false; }
   for k: trusted {
@@ -157,31 +212,119 @@ er_signer_trusted :: (pubkey: string, trusted: [] string) -> bool #effects(all) 
   return false;
 }
 
-// Verify a signed `openagents.executor-release.v1` JSON manifest:
-// 1. Parse and validate closed schema via exw_release_read.
-// 2. Require signer_pubkey in trusted allowlist (fail closed).
-// 3. Verify real BIP-340 Schnorr signature over canonical signing digest.
-er_verify_release :: (
+er_signer_trusted_v2 :: (
+  schnorr_pubkey: string,
+  pq_alg: string,
+  pq_pubkey: string,
+  trusted: [] ErTrustedSignerV2
+) -> bool #effects(all) {
+  if !exw_hex(schnorr_pubkey, 64) { return false; }
+  if pq_alg == EXW_PQ_ALG_SLH128S {
+    if !exw_hex(pq_pubkey, EXW_SLH128S_PK_HEX) { return false; }
+  } else if pq_alg == EXW_PQ_ALG_MLDSA65 {
+    if !exw_hex(pq_pubkey, EXW_MLDSA65_PK_HEX) { return false; }
+  } else {
+    return false;
+  }
+  for t: trusted {
+    if t.schnorr_pubkey == schnorr_pubkey && t.pq_alg == pq_alg && t.pq_pubkey == pq_pubkey {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Parse and admit a classical `openagents.executor-release.v1` manifest under `policy`,
+// extracting the 32-byte signing digest, 32-byte pubkey, and 64-byte signature for BIP-340 check.
+er_parse_and_digest_v1 :: (
+  policy: int,
   raw_manifest: string,
   trusted: [] string,
   out_rel: [] ExwRelease,
-  arena: [] u8
-) -> ErStatus #export_c #effects(all) {
-  if out_rel.count < 1 { return ErStatus.bad_manifest; }
-  e := exw_release_read(raw_manifest, out_rel, arena);
-  if e != ExwErr.ok { return ErStatus.bad_manifest; }
-  if !er_signer_trusted(out_rel[0].signer_pubkey, trusted) { return ErStatus.untrusted_signer; }
-  msg: [32] u8;
-  if !er_signing_digest(out_rel, msg[..]) { return ErStatus.bad_manifest; }
-  pub: [32] u8;
-  sig: [64] u8;
-  if !er_unhex(out_rel[0].signer_pubkey, pub[..]) || !er_unhex(out_rel[0].signature, sig[..]) {
-    return ErStatus.bad_signature;
+  arena: [] u8,
+  out_msg32: [] u8,
+  out_pub32: [] u8,
+  out_sig64: [] u8
+) -> ErStatus #effects(all) {
+  if policy == ER_POLICY_REQUIRE_HYBRID_V2 { return ErStatus.downgrade_refused; }
+  if policy != ER_POLICY_READ_BOTH { return ErStatus.bad_manifest; }
+  if out_rel.count < 1 || out_msg32.count != 32 || out_pub32.count != 32 || out_sig64.count != 64 {
+    return ErStatus.bad_manifest;
   }
-  if !schnorr_fast_verify_vartime(msg[..], pub[..], sig[..]) {
+  if exw_release_read(raw_manifest, out_rel, arena) != ExwErr.ok { return ErStatus.bad_manifest; }
+  if !er_signer_trusted(out_rel[0].signer_pubkey, trusted) { return ErStatus.untrusted_signer; }
+  if !er_signing_digest(out_rel, out_msg32) { return ErStatus.bad_manifest; } // mutant: equivalent (exw_release_read already verified exw_release_valid and out_msg32.count == 32)
+  if !er_unhex(out_rel[0].signer_pubkey, out_pub32) || !er_unhex(out_rel[0].signature, out_sig64) { // mutant: equivalent (exw_release_read already verified 64-hex signer_pubkey and 128-hex signature)
     return ErStatus.bad_signature;
   }
   return ErStatus.ok;
+}
+
+er_finalize_verify_v1 :: (pre_status: ErStatus, schnorr_ok: bool) -> ErStatus #effects(all) {
+  if pre_status != ErStatus.ok { return pre_status; }
+  return ifx schnorr_ok then ErStatus.ok else ErStatus.bad_signature;
+}
+
+// Parse and admit a post-quantum dual-signed `openagents.executor-release.v2` manifest,
+// checking closed schema, pinned hybrid signer identity, and extracting the v2 signing digest.
+er_parse_and_digest_v2 :: (
+  raw_manifest: string,
+  trusted: [] ErTrustedSignerV2,
+  out_rel: [] ExwReleaseV2,
+  arena: [] u8,
+  out_msg32: [] u8,
+  out_schnorr_pub32: [] u8,
+  out_schnorr_sig64: [] u8
+) -> ErStatus #effects(all) {
+  if out_rel.count < 1 || out_msg32.count != 32 || out_schnorr_pub32.count != 32 || out_schnorr_sig64.count != 64 {
+    return ErStatus.bad_manifest;
+  }
+  if exw_release_v2_read(raw_manifest, out_rel, arena) != ExwErr.ok { return ErStatus.bad_manifest; }
+  if !er_signer_trusted_v2(out_rel[0].signer_pubkey, out_rel[0].pq_alg, out_rel[0].pq_signer_pubkey, trusted) {
+    return ErStatus.untrusted_signer;
+  }
+  if !er_signing_digest_v2(out_rel, out_msg32) { return ErStatus.bad_manifest; } // mutant: equivalent (exw_release_v2_read already verified exw_release_v2_valid and out_msg32.count == 32)
+  if !er_unhex(out_rel[0].signer_pubkey, out_schnorr_pub32) || !er_unhex(out_rel[0].signature, out_schnorr_sig64) { // mutant: equivalent (exw_release_v2_read already verified 64-hex signer_pubkey and 128-hex signature)
+    return ErStatus.bad_signature;
+  }
+  return ErStatus.ok;
+}
+
+// Verify an `SLH-DSA-SHA2-128s` PQ release signature over `msg32` under context `"openagents.executor-release.v2"`.
+er_verify_slh128s_v2 :: (
+  ws: [] SlhDsaWork,
+  pq_pubkey_hex: string,
+  msg32: [] u8,
+  pq_sig_hex: string
+) -> bool #effects(all) {
+  if msg32.count != 32 { return false; }
+  pk32: [32] u8;
+  sig: [SLH_128S_SIG_BYTES] u8;
+  if !er_unhex(pq_pubkey_hex, pk32[..]) || !er_unhex(pq_sig_hex, sig[..]) { return false; }
+  ctx_s := ER_RELEASE_V2_PQ_CTX;
+  ctx: [30] u8;
+  for i: 0..<30 { ctx[i] = ctx_s[i]; }
+  return slh_verify_ext_p(slh_params(SLH_ALG_SHA2_128S), ws, pk32[..], msg32, ctx[..], false, sig[..]);
+}
+
+// Dual-signature `#authority` gate for `openagents.executor-release.v2`:
+// BOTH the classical BIP-340 Schnorr signature AND the post-quantum signature
+// (`SLH-DSA-SHA2-128s` verified in-kernel or `ML-DSA-65` verified by `mldsa65_verify`) MUST pass.
+er_finalize_verify_v2 :: (
+  rel: [] ExwReleaseV2,
+  msg32: [] u8,
+  schnorr_ok: bool,
+  mldsa65_ok: bool,
+  slh_ws: [] SlhDsaWork
+) -> ErStatus #effects(all) {
+  if rel.count < 1 || msg32.count != 32 { return ErStatus.bad_manifest; }
+  if exw_release_v2_valid(rel) != ExwErr.ok { return ErStatus.bad_manifest; }
+  if !schnorr_ok { return ErStatus.bad_signature; }
+  if rel[0].pq_alg == EXW_PQ_ALG_SLH128S {
+    return ifx er_verify_slh128s_v2(slh_ws, rel[0].pq_signer_pubkey, msg32, rel[0].pq_signature)
+           then ErStatus.ok else ErStatus.bad_signature;
+  }
+  return ifx mldsa65_ok then ErStatus.ok else ErStatus.bad_signature;
 }
 
 // Verify downloaded compact delta / adapter / module payload bytes against
@@ -190,7 +333,7 @@ er_verify_payload :: (art: ExwArtifact, payload: [] u8) -> ErStatus #export_c #e
   if exw_artifact_valid(art) != ExwErr.ok { return ErStatus.bad_manifest; }
   if payload.count != art.byte_count { return ErStatus.bad_payload_size; }
   want: [32] u8;
-  if !er_unhex(art.sha256, want[..]) { return ErStatus.bad_manifest; }
+  if !er_unhex(art.sha256, want[..]) { return ErStatus.bad_manifest; } // mutant: equivalent (exw_artifact_valid already verified 64 lowercase hex sha256)
   got := er_sha256(payload);
   if !er_same32(got, want) { return ErStatus.bad_payload_sha256; }
   return ErStatus.ok;
@@ -250,11 +393,8 @@ er_shadow_report_digest :: (r: ErShadowReport) -> [32] u8 #effects(all) {
   return er_sha256(bytes[..]);
 }
 
-// Evaluate a staged signed candidate in Ch 224 shadow mode beside the active
-// checkpoint, combining er_shadow_report bounds with release-promote.coax atomic
-// promotion and automatic rollback to rollback_target_sha.
-er_evaluate_shadow :: (
-  rel: [] ExwRelease,
+er_evaluate_shadow_common :: (
+  max_shadow_disagree_ppm: int,
   active_sha_id: int,
   cand_sha_id: int,
   rollback_sha_id: int,
@@ -267,10 +407,9 @@ er_evaluate_shadow :: (
   canary_pct: int,
   crash_bps: int,
   max_crash_bps: int
-) -> ErShadowResult #export_c #effects(all) {
+) -> ErShadowResult #effects(all) {
   res := ErShadowResult.{status = ErStatus.bad_manifest, action = ErAction.hold, active_sha_id = active_sha_id};
-  if rel.count < 1 || exw_release_valid(rel) != ExwErr.ok { return res; }
-  max_dis := f64(rel[0].max_shadow_disagree_ppm) / 1000000.0;
+  max_dis := f64(max_shadow_disagree_ppm) / 1000000.0;
   rep := er_shadow_report(active_sha32, cand_sha32, records, max_dis, max_error_margin, min_joined);
   if !rep.ok { return res; }
   res.report = rep;
@@ -305,8 +444,53 @@ er_evaluate_shadow :: (
   return res;
 }
 
+er_evaluate_shadow :: (
+  rel: [] ExwRelease,
+  active_sha_id: int,
+  cand_sha_id: int,
+  rollback_sha_id: int,
+  active_sha32: [32] u8,
+  cand_sha32: [32] u8,
+  records: [] ErShadowRecord,
+  qual: RpQual,
+  min_joined: int,
+  max_error_margin: f64,
+  canary_pct: int,
+  crash_bps: int,
+  max_crash_bps: int
+) -> ErShadowResult #export_c #effects(all) {
+  res := ErShadowResult.{status = ErStatus.bad_manifest, action = ErAction.hold, active_sha_id = active_sha_id};
+  if rel.count < 1 || exw_release_valid(rel) != ExwErr.ok { return res; }
+  return er_evaluate_shadow_common(
+    rel[0].max_shadow_disagree_ppm, active_sha_id, cand_sha_id, rollback_sha_id,
+    active_sha32, cand_sha32, records, qual, min_joined, max_error_margin, canary_pct, crash_bps, max_crash_bps
+  );
+}
+
+er_evaluate_shadow_v2 :: (
+  rel: [] ExwReleaseV2,
+  active_sha_id: int,
+  cand_sha_id: int,
+  rollback_sha_id: int,
+  active_sha32: [32] u8,
+  cand_sha32: [32] u8,
+  records: [] ErShadowRecord,
+  qual: RpQual,
+  min_joined: int,
+  max_error_margin: f64,
+  canary_pct: int,
+  crash_bps: int,
+  max_crash_bps: int
+) -> ErShadowResult #export_c #effects(all) {
+  res := ErShadowResult.{status = ErStatus.bad_manifest, action = ErAction.hold, active_sha_id = active_sha_id};
+  if rel.count < 1 || exw_release_v2_valid(rel) != ExwErr.ok { return res; }
+  return er_evaluate_shadow_common(
+    rel[0].max_shadow_disagree_ppm, active_sha_id, cand_sha_id, rollback_sha_id,
+    active_sha32, cand_sha32, records, qual, min_joined, max_error_margin, canary_pct, crash_bps, max_crash_bps
+  );
+}
+
 // ---- Checks (#test) ----
-// Independent Python BIP-340 oracle vector (d=3, aux=0^32) over canonical signing digest.
 ERT_PAYLOAD :: "openagents-executor-adapter-r3-payload-v1";
 ERT_PAYLOAD_SHA :: "5a03a076c47bcd164eb6f65dda14fcdd7d05eadd7fc06fcf95f23d54b82c0977";
 ERT_PUB :: "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
@@ -315,6 +499,11 @@ ERT_SIG :: "a1025d54d889f0886441b18b3afc177d2a1a765c26152723cb3865243631c4697310
 ERT_CKPT :: "2222222222222222222222222222222222222222222222222222222222222222";
 ERT_LIN :: "3333333333333333333333333333333333333333333333333333333333333333";
 ERT_ROLL :: "1111111111111111111111111111111111111111111111111111111111111111";
+
+ERT_V2_SLH_PK :: "e3eaf1f8ff060d141b222930373e454c3580d790d683de5d070271577d4096ac";
+ERT_V2_MSG    :: "fa21c9fc99a44d71d1c582d1d48016330bdf852ed3435ecfd735d1906d147d9c";
+ERT_V2_SCHNORR_SIG :: "d2971e22bfba664993915ded401fc38d71bf50f3b86d25d00ff9a5ce5c462a05cb8d3e2b611668c8c561e35c1fde3f758c66eca36c2a943cf218c4625ba51d02";
+ERT_V2_SLH_SIG :: "4391b804a4395c49b2e1dc903a2ad38bf680bab9e021689a35c9bf80fe2830a33b57720424a8629499db32eda09740b4ad9a67baff9c108d68a981d14d27abaacdd287acfc01a52324f3bc645010ed168bd50c864b2c6eac9e2874fb1bd70a6f915ecccbbf1c4bf31fe0a766091a6eaeeb66239e6f3c721d6af0048ba3840a589bbdeb7149b87091b086a678e83576313be333a29eacff10f072d4a2e53e151ca1a4847da397c92c99b425079739017932b2ea22e1efee1fec105e58dd7f9cf3b3212ed1db1fa759e03d40381aedb966a2284c04c1cec6b16fce2f5eb30df8d56ae7726d3ae0eee9c819ee422b259ab3089d4e56e1a79a07c3583800192a7e7f447cd7ccabd3fdc47a546f7fb0a77109940e7f5bda58bbb0aa9b62c36c09dcf2c5551890cbb6169a21d10e42fb45bae9555ccaaf004c88a335ad51ce277678918cd36421b9f50189af681d6cc9731ea5cdde9f9ea8cc476c3cb8f5369f8883e6c8912bc6fcfd552d80eda5e4a64ee562ba18bb3aa5110f3745d0b8293435ec9be533b59a5e8eec54da4a7ea745b13ca452522616c8e01075261122b2b308bb37bb5719933736d1f451f340534c2f166f6b78df8e438856099e6e425ea220f6f5035a9226f91a0f1123bd629340993e15ae2d8bdc36d246fda1d252c48b93fb054fb5dfe943ab4acd05682c5c1106ad6c01f28335bba6a8b5953c668d96ad4ba239b1be2e820dcb2ba9ec38d06633116a06e1149d8c6016095dbd2eda4defb37371f54ee76854728b558a5b064f6647b32123d5c7a5c259dcd76a3ea55c3954449d919a39f35b7663c2063abf45edc57546fee3fded5daf52540c46281f8a3d4f9bc847459854810d923db15cf0472e2545437fa8bd1c6174b0c6cae50a74ad71ee0239038ae88ce087edd61cb89bcaf4ecb5ce9630427bf4a2d80965ed13caf429cd53c49dbd429136469e366d5ebc3d09663e068a2387f8f256bc4850938b75df95eeea3ea15984956993bfe37e87216c1d91d763baa49c3b499a4a8c4487ca72e82f1fe506b09e05a05de5c4740d96ac83c8592d396241ca53e05adf76ff943e296964a26cd72afc0ddf8765a057d84e922590c369232daf0304f6fb56787a3f77ff334f2b93b57693620d38cc401b2e2234f47aef5fe439582986adbbd7312c97306d98e2191def826b575cd5f6c362c95301cd17f02a3ab7dd9cbcd8f6cab7c222cebad83e7c595ecac7210e7193a9e07ed61b4b8050f815846fd7639eda88070c7863bd5ae2a7be7e21a436326aeefd39e1adad028fca466ad22a057268cea219de822c53c72eba51915976a14c6569cb170d92441df97a81e5c654ed49e535bf0fd18f234efc8b35257cdac3ff398ac6c8356cb4922c1c9315dddb6e506e8bd741b8216f467633b8841a4847eef54cb7136456c7105db418860a4b52cf6b11292877914a4cd8d728c22fd646472d292900a955316080c3369d2643e794b4ea042b6c008bc03dc910c6a6ae5e652c22adabbb6b507b535d282669e42527f0bb2ed0a5ff250b90d179be9093b6a55231ba2f66de9e84dbe1e13dd6e01a30cd955f2e4287871d4bc05b34ad03797ce034c22fb7f65402790710ff99739a2e6c403f66c67fe81f888d74bc751448e425757cc507ec1b36db7062801fd3bd1edb6a1ebabdfa3b61c3329ad13d84837431d57b33d7afd95421e4dc82f3d555354c2e15081d612e95f7be058177d9875ec4b69b295158492d79e79468c07644a81e421651b13cc99c6cda3463fc86ba7bc3e1ec8bb3b037c4bdb08a4be4c244b3aca9854d495cd45f2d771f121ff9ad1b036ed6ab424730a7a3d7a5e2de32f1131df3b25d7bf3867b5208a77ba3df462b44491ab8533d5cba4a224745b681206b549b24fcd93c732384e19f154d6ba7201a2d1ffcc80a417e343f677b3f6f4243beddac53293d1c2b90f7f0570a5ba530a278f71fa5a5703ba024eb6836286b62e163d421b3be4c2664f11cc1b38494e0212d0af673d0f2c6e92c970f9eeb43473c5a225e36a56792694f414dff7ce08c729f89a84c7311053cd5c2292c2911650cecf09c52d5a8a7d5f9753e4794e51093e4f9ada4cdf55f3235cdcf940164e4f6ad2e0b5cfe507f859a6d6c24a0e4298342bb17b41f395c87a8c98a3927a4a7935133920ee3be94a687b6c40482c654f9c277259b723b1d6b1e30d7a00f5207d90cea68bf25b64a89a0a7d124cb99e877d3bc84651bc353722c2ce13a67b69fbfc9aeaca80393c69f49c3948d3335a6a03bb6494d20d3e62245ce47e03a4ed32eaf2f4570cbbaaa03a999051ca46d47cdbed89df5de07e81f7c5c9812496179912e28b049739ac3e08c0904c2be2d137672ec4259a5ca666a60681b16b584d6eb8dc2b0524f77c334caf16cedeb4e5177d50fb0574c72ef444774c7e191528f7a89fe3022e47f213899607502b9074aaa00501e59b48cd745edfe7c90cfad824d00aba9ac32669332184adb7e381700a52b70f05e158bcc0d48f5ef52ae40f428c4aab534d15001fef40847079db13227f06e367cbeaf61b299bdc3c6954e6f9f8fac7cd46cfef61c864e4cd1d13783aa760fd4aada9bf8ca864fe8ca5f694acddd4d825b4492ba63e3df16c8b05efa2fe944482e06d9b8a8d99126c89845861efa66bce9148f5b5036e58da69c9e3c7e4460424736944d73c65f5ad1dd0e43671ded433461679c25cc8127b8a5cce8d70edba742b1bdfbfb5d0236cd461a47b64d14abd87ac43b8630c7b8be7a71dfa90e3506fc5f7e1e643a84116250bc264151ebdc3c206536b9a204514fa0f7bc47813d6e89fef307af126a39f7c3784320d1062c0c4eff1fb633537bf9c8ebae876cbd04742cfea10d6e13a4dc00d26ba9e318296cb33b4c325be68df1b41fe009f55e4bf819729e0694d822c78b64ebad6b80121f33f12c5a73ca7c8523e46884323b7f21343f2a0852a654fd3e332160f5bf1f9d90fd1d216d61161563deca2982feb3ccb9f838f3decbf664c68b9064b76b7968ce3531eaba2cf0665135966d95117eafdbecf6cd5a3f7dedf91a2c690d182cfc7e1858b980b91012bc90a62638a062aa80b9b1cc3e96eb3ea84e91e1c5d21634db0ab92aa1cb770ea34fb89af46c6a3b2ed2f2aff9563a7d9183c3ee0fb33883e50f55198ac0a55721a1e2ebb7c388c25d13506eb452ba398033a39b86fadfce059d79f3d90938373d76e8a5fc57a8ac12f5d63c838755970ec34ae7d93a7a5758acd0c128107e9261c1a311359e723390c12e66be1f2c89eba356aa877c04dd0cef45b0fb9c708bcab7d96bf72b2dd821f23ee61e3354cbc87369613019125cf374a0f75094273c51cfbe812361095e36b69176e610132c64ef9b1b2e5ac7891e3cc53b18e05138f7ec9243e9135fa1d3f627e53163752a321e60b17f020a30d3ebf325e05b8a5158f6e838387b52d968f788f7616902ab999be571fb82ab738fdad2ab856c2128543d37360246def06c9ca2c8e7b67ca3d1608078420117d2d7dc8cb29533be9298565bae6432ca266c0c2ba8268a205da2ffd35f591eda65be5510b273e15f10bcfb7c76a82ce03d80f706d7dba4cd7baa567ab20bd97dad318f8d0514618c9e741b0316b80ba9d36a49d0a277eaed087627f4ca00ed5829282b0249aa3819a09f21abe28e41d8f03d86129d201c48ff417b9bfe763dbcfc36d39b681b21fdf87b1b8194d16da7e3df5dffb924a50e925cd89e3d01b1db4542f015923527208b65f4d6202f939b95da6ae9fedc2bad43ade0ac5473b4b984c888a991958cc72f1fae3d9640adc849c6158dcbbbe6abe10f9565a75f688c49d23f3ab4d386c77dd20fac013a0dbf9770892ffe64105b5d4cffcacc98d3a1a34797231542050926d4df16e54715605265d6d35c5f3df574a44f1564c9b19e29e640102c4989f10f37e643735e7e13af7dc8e9e40f095e5deacda251790fe8f8dd1b09560b870603b741b62852a08485d028a9d6997f00140f3e66c63b1540d7f3288536d8424b9069de5c00a241fd9aa1d300936a217e175561aa1b19cd9d695f41380bedbd5d0ddb6ab7c006bf45ef3c4e7441e351be125449ca2f656d939654ba311cd863b97712e076681c13f17b926804ce0061c577f94db831b92d24026ad81f1adadd4cfb35839b5db147c48ff8dd36714abc1a67077f9747cf5ca92cf6f2b9206e6ff97295b16740eea191c2d85b807adc349693f3366a7ef6470e942917c04c5b2bebd766289f32bbbe6ef5377294f352c301b2c89dc5e4c1a393702d119b9013133830a7bece824aebc3759589459bfcec6b1c1b1d286eca137ba742dd865a064162c26e3353f7ddef7b341f2d73ac32df44eef7ff8ae5c52b106504a225a306c8c353c0a2a0efdd3f4a8ddf4df33f970adf31f2bd79745c08ac875af4c07aead1b931966a7246fb08fa7f1e9df255e3632241e343b824e6f422b119dbbc59eb7212da0d22a0c2acb42e5508c3ae9d8fc3146a98b6b152fb6a54e2dc397fa191f0da6533e6938c8853a192bd714fb350f38e9661d864325d2a00007354af5cb87aecad4510b819abbfdb8576645a516420f92fff2929cf1c46b9a8d7ea2bab5581c10e2a3c4aa58fa7d352461d9252e101bbc8fbe33527c4134e5343201c3b6c0908a4c3ead7e2b3f92d1c6b500df33801e591ab560f6167e137c0bdcc4e1ed11d8d37509271968842db95dbc4968ce3219faaa534da240184fe83d7b211504e942f48288cf45dd146efa9727780faf3134607d38a08232524e8567996fca4efa5cdf80d11936c43d3c81bdac678bf5b225addd9143b5af3b131a3193df50d2209396adccfa02e3fb80b11daa3f4340589fa6edd84812894f69cd881f46797500015f5316c7e563d64a3920a8f584e973ea14f1f750d440d6d1e2189be8867e56ccca4cbe795ae034e6fc3e2731579af1a6f6dd848741a4d5a8b66eaf6637e2c6c19a230c393ca63c2c0f79d37110fb1bc2a6df7cc3535274fcf9f000a3097393a2eb450ce04d40ccf746fabc8a1bce5851c980e3bd5a7a443ed846029e6f66a1bd291ec4b3f6c1a9a541f04ced4b99237c5b8bf22302ac0d1d4508e35ec34c95436239a6bbcba889abe8d0daf6331c7f07ff6a959e0f52ff162f898a7b45ad6c9631f272b47bcf5e647479eceabfe40b91c898abfb3a877214106bc79938a0674551f9da4a1eae91536c8215bfa623b3b9b03ef1d0648e8567ed040772748172a6bc29cbea25e15446ce5a850067d1bf6f3d23591eb63cba1a29a6e2c1a89bdc8eef892154809f1caa1f18e9aa01ec680ee378aa066eb7b7ddb5bdc1e1eb133976f887da6d6904377ee42ea587c280f258b00bd777780096344d0d890b9a773f2caeb6c40e056f1de09b90c5c3e85e7b9f0ecf6ed0b92da1a8c47c9d581ce75b06f63d47a766cceda2c5eb68be165a4af68c94b1b719cc84d4c87c1415e1f24be8ab139865434f5f1572fe5773adec3f31c9469ec8b911887e357e6c3ccc9bda0718f2251e745d85225611d069fdb2182afb93e504e02757830a024eec0565a515b32987f6a8824f0f1481b66e1c039bcaa0768c6f2a21d8461032b268458f1b4a714df48d0109500e1989dd992eb4c955432e26ab4a2e8109172f5911dd44f6f72b14aba128d1007cd61a8dc20eb9e8c1326c89e1f11a7f28bb6146d229a54e2e5e7a983951fe07d7722163a8cb4b0e2fee39a7adcf945e4f6d4b7885cebcb99f65a6ad1ae3ef40be82f6b2c603971d735e0b10d292ee66d6f30964a3bf7fb0b3643d9420ec4cb06014798927233b33d73ab96e8bcec906c970face58bc444980f4b8f3a15dc8d9cf9296a5e31048dce08fce19f942aa891b83ca2a6df26830febdd00d702e9771b4b53a774f081a845a860428f1d52818e583c2136d6d1a8085947e92a414926dee1e54de5722ca834cb580608fa9e5110b5fdc15a79c4c30efe794f13fe10b7fc2c2a665f810ccec95749c7f76c2cecb77c55585c5f67e73a6cdcb66f6b50007976de0013c12b3bb3a5cff90f61aed357966109208f746350e26a88031e56501d2910809b870150885320fc0a66436aee168f76bfc18a839d5a0df982549efc1a9ce531a25e854b491ce99b99636ecc6e89ca487549a1d641a9fee65c046e44ceefed33ba3cc03f4dbb804cfa27d4f26a20b506eccb86701ac147378e142e9946b1890816c238e5c8d9c1801c72a2d8c2b16ca90fe1a88ad6ecb2ebcf6bbaeb4c40f94c5bbe14f937a5d7f36e2a6410826d0581937118e95006c3446ee1e155b04248de5f0bcc0ecc9e65b0e8bf2512866f725cb3d284da6759019d33a9339e8507bf0f5c252219f11266ed4e4318b160ede9f6ddf2a5e77523bd76126dca1806df2669b87fbb793f7271ecaa71fa3c1451eaa12bbbf49d74fbb5c97d168d01f3d1bd7134bc898101ba039fc6fce1667b9f39c394c085cd670a76187dfa892fa346d4f288774546dade7e372c96743593972d72f33e92010e13aafff23686e883632b7b2bb9755dcdd0d261eecbfff221df117e424fb9ae67cb0200a382019ba1aec0c65517373a4dee10bf802368fb78c4695d52420c718552510b5729edcd538dab4630a02e0aff2430bca9e279990dbd37d06d779adb197ab2ee49f930f44d77a57da46588fbda2a6a722ecfcb821b81a23f1c24a62e3e02d71c24361452347cb7a52ddacc8802758af77d4f906dba937663a44978ddddf227f2052a36b7e3d6c1e4bb320d57da08bc4aac9b65a77fa05f749b9091916a41de1409eb1fe5470a7147599301155db5e07a69f6ae0caccc12f6053b2d4837c10847b60e0f776a00d41f07d3e14398402a6673146059ff56f07a4443aa355d1a0134c79e908d96151f2c41600a60b777a1e1eaaf2865358ffd3426d9b3d6510ce0d53ef9159e83a340ac62b348f45b73d50a35d6d991d1510d932677a1451312beefae6458d89f548b3ae95c38ff649eeb6cdb8e6983f7759788b9d59883300a1a9e7076397e7c9fded0c3e3a5337b186cd9668e304e1bdd7cd188892bb3cea0d97e0dd50ac702278da97a95b8d7d513f8efa5421e6891b07b2f9c16c2890875e36487ac0f7be0a20b15b3a816da564e4a3ca1fe27c3fb8754c516a944dabdc73dc3f7f543e91884ba6399db9e72551c43617d47c5ea57f1db4da4d278b125360edc30e4bc6e97fe02743409329a8c22fe33c0b1c6d84378625982a22c7149f6a7707f666d2d5ae41ef554a26ec4e60d8947182070a4e3f04f8bf04400c5970b4bc2b8503c739f0d39985c05afdeee22597bc6bdd8d7164f0a51d2de59db18ca78119137f7a97bacaced45795cc3100ad890100aeb11432b19b11d71d1131eaa135ab841c2c3ae8c1a474dc1aa44b15c865aee7138b5de87908c02300b68ceb58ed41bd23f367a0c1d2f993f36b603cd64a9a0b6777b81e3fa30817daa7d97022f1a7b3ad7f2ddd46dc19f7c7f9c3a237402edd5a7841c1926f08f52a860e62652ef1d9aea1662aa79101450eeabf27a180526b4e3488dbdd2535bd79d8bfb91b81ecfe93d6849462aa066ab7dee80190f34034a4f14b04de4c8af73f2612c9bc7a8ad6b185e8ef561e77e306b293933fc9aa6693a1eec532430c8c7132b6081a0bdf51ba4562aef7825a3ad4f9953351e7f89c7b2928e757884b2db1816e5aede383f0c5f62bce14216ea4ff0d27d95f15e91d4edee6fb6d640c8a7ac28e9ff3d4be3904581f976813f3334cf80492c9c87a3a531178a84c6a85b358c4e897d81110f4c5aef7a64718914650197c730039f178c74a12d2be6a6abfd1d70b01de92935784494fb55bfad548d029fc9017adf66de1432591b7882563e8399f71d3a0d4055112e0b36005e0cce52e402a4e554346767b8d70a3ae00eb50a64335795605f6920fe14fdd5f216cb04fb1472442bde54211144108950827f6702d7b8e16460fbfb60305d4b271e2a546776011220eab91e418edffffb6bd744bbda36c6a26b37ba80286975d4dc7e8bcc67212a77a59d651cd7c7f17d5caec63534192b8eb7974465a441588d66ce64ae13ab5b8368b09e7062266beaddcff69a71f1954d790251944e2604dff59a8d97874ec385306eb4d04494f6c1c3b51cfb53973fc8ec4e65f3d9097f2279695d157b41382746173eb18e162bf9a974b8071fd95686d59a0e714f944088f9dadaa9bd929bbc6e78ba08c629e1623b66ac67c74dc7d6a044929991f1bb09a3feeb17281780b260f7ba38660ed3c26ce2cc276d64e3ea8ee530f03a0c2f75b263ec22edc43c6a2a59287deec74df1b9befe1a4b2b17545ebc634bdf21d2e15def7a6dd35fc919f3e6955ef536eaee7d1f5bed7aa0ef2d8c74ecceb9b8937b21b94e146ca8e0837e46f56235be35b649b7ae4b2f3582b42b0021eb9cf41f01e9afed4c4a8803cd900af3f91a2740a72f9dee2bfdaf9f65910487f1735567b344884a23388a9d5f3a5d416279ca8ac864cbd8fd0f1596555023311fc0f809a4002e7f7609ef526bc43ae9822d21f0f30f8c86fea7a194f189942aafe587b85087b3d2cf3b90de480c2fac87341be8ee85c5ed0e54a5689dd2da8b376220c7b909786a126efc260eda143aa441587807a97db241c828b778e33b613bc72071ede66ac4018f86a6203881c9d138b65b3f6de75482b0ec23d20a236c122c12b70b890c152539162faa2780ac6c18d207deb8535b3f642f4cb86072a0f6fd50cb340634ae6b4ab46a026e9457343f94a1195f8038ceeed859272d2f4e4d4ce96ca37bffa18f54fc2d1ba0f5c4dcba2baa382ac95dd2ed2632e43cd490d08c96e4fe1d3f0f03f0b23210d448d6092704e53e7ac679c162f895e6ec2c25a23059d396536e758eeaf545d546ca18210d3841aad984814a7cadd8464839b401f4f2b7a60230bc8de1285bba5bf468ec55cd9e88b24bdcecae0ebdf22ce41535a53f6b5e1ee4be9650aab55da2dc9ef95039d6ffe55371f69c86ca358e3453aaf19bee0a6b0d950c25bd9a9d141b4f7c9d0e14fbf82c7119221128ab4db23aae17f87c38f484f2db02f1d599a81ed923d1ecd9b63e94f3b7beb824f1c257a277f719feef80553754b35f9ad2c381cf5a197d2a975561f9018dc38f54312bd0fbaef38e50c23fd06bc114e49d572875901b6c38edfa9c8dc21fbc646a80facc286dea3496c41a843e8e81cc8624f1670cf7b588e09e7a354ce32ba6a75ca604eece4d933b58df4e6b52e0de97046992353cf10ff18a5fb8349a7c23b3d55b2e283616475fb8c6afe8d611efe868aa7e80bd6cc20706ff9a897d5e2e0aba68066ca18292d01da9cb8263ba0a600b05ae61ca4447a67fa44eb62f631cdaaf807dd9872260b48623999099bdb7bea13dd023c97248914ef747653d6aa52386c4bf98dc090170fad33fdac68ca82f61b1208fc8c60d438b692dd16c200910ee9f67d5c1ef59c7af08f2c54b5a68c7ab1c0d98dca968efdc30e932e000795f6df45251fa5bcfd2b08f5d0679a66c11b3d734753351e7649d9fdb049482bd4a3776181a47d7e5a2c5ebbfb550e1bc07d429446d3fa43212e444a74a8edfffb27fabfb512d561ef7c222226b966f65d6d76278f7e572b04bccabc9e2d6ddd6db2e977050523f6e2b117197f67804d77544d99acd318d2ac24f302a07146f96529a102b3ef70aa817228671b2db81f0612ab9043ccfd0864e1c61a7b3df144c6c9296f7d8d2d49ea0d872e0609931d9d39f73c7af30a96879b5f85c7e590ec8cec2f5abb4d997da8c776d2c55da4cec5709d84dda6351db725b1fbc07ad5c88ef4bed7fdb51c10858038c9ecff6f314d0564bb6fa1a8842288f2253a4e14c1975c8689563701547f9d3fc1c92b5a9768a7d7ce0dbc7d578be30765ea37a2b2fa863753c1e68132f4be4bd8122f0e70ffddeac3bbeed73eaafbd8369274cd3170b16d070456d07149b0243ef2094b8c71d72bf3425f55eaaa4a1985cb99f783643ebbb355e06543502f0e5f0828ba0461d5a6d9b141950214b8526121ab7b5b94c9bf1285e62ade3e39fa83cd8a00730de68fcf04390dff1760468b55d541d3ee515e7c2b0c002341c6d7c8112eafaea3bb3d90f27f8e110b698a8ddfb90f121d25fdb3b3b5b39f2de91adde7bd395a99c2a64503b91a2449f0a9176653c94a2462b3622ce740e4ce8b218f4a2e2d7a8f1803b2ce2ce92896ed6a21a36d425da82c32b48095015d0ea66205f3df053327ef671357368c841e6161c181cdc716e6e28d9845dc7781a256a721913decae135f113577ebbaac877219224538bfe3d5b4c7efa374ee361da07fb3f6e9ad5c2052c9d99490ed1768c43493a02f121a97f988c731aa098366a87482671e45d023fda8f3f88bb22665ce96d1c2978acfdc68270b2c95bd73c31ea49326bebf2d18f55db465c166101cde02bc06c5f9f7317226a957061515b3225d27ee585a0b6ecd698ce981331eee3790dad30be385286a7432ec06915e640e79fbe7006f7b226f2a525d8649a5bed86bc04ae98047cc3956e7c0385fb08886b2374ca66b0e7865bdc6e1bf62c8183e6c15efa9a97ed2c2240d6560deab45fc53250561de6a4c722102453290340dc65ccffe24eeb895ff4cb415bc87f508e4cf27458e553ece74f3427a68eb168d731396259d574e5e118dc893458ac6673397b10e2d5feb16eff014c29bd95694a0fbb730ece65dff9a0e35bc991b18f530325798c6d0a116bca38476bcc81f3df726a442fddad81aeaa86443a6a218b94bd7de810c9c4a0fa15256e0663a867be835c5b419baf3c9a2f7a0e4db3fdfedd0e6da42cd0f34c5de79f42e5e83a6c1365d051c92a8e58e10a69d2a6dbbb89b3d7a061e2c9f99e58048d6b3750c90be6e59299a3bd8bb4d7bc53086c85722b52c794c5eef7f9ee7c5e4496820ba326fdf6318670466cfae00f02e5c755556fd3adca3555015f5415e302fdfbc26556ed7f2f2c1fb669aff4880f2d69e6166da055eadc6b1b763b5e0eec0e47b6930f8a8f745d64a5f40ab9da4dbad4ef4b87a8f9d203eb9701458e759729b3598f39f84de2fafa2c827af77c23";
 
 ert_sample_release :: () -> ExwRelease #effects(all) {
   r := ExwRelease.{
@@ -340,7 +529,34 @@ ert_sample_release :: () -> ExwRelease #effects(all) {
   return r;
 }
 
-#test "executor-release: hex helpers, canonical signing digest, BIP-340 verify, and tamper refusal (#13928)" #steps 100000000 {
+ert_sample_release_v2 :: () -> ExwReleaseV2 #effects(all) {
+  r := ExwReleaseV2.{
+    n_artifacts = 1,
+    channel = "shadow",
+    checkpoint_sha256 = ERT_CKPT,
+    lineage_sha256 = ERT_LIN,
+    max_shadow_disagree_ppm = 250000,
+    min_client_version = "2.0.0",
+    pq_alg = EXW_PQ_ALG_SLH128S,
+    pq_signature = ERT_V2_SLH_SIG,
+    pq_signer_pubkey = ERT_V2_SLH_PK,
+    published_at = 1796515200,
+    release_id = "exec-r3-v2",
+    rollback_target_sha256 = ERT_ROLL,
+    signature = ERT_V2_SCHNORR_SIG,
+    signer_pubkey = ERT_PUB,
+    stage = ExwRolloutStage.shadow,
+  };
+  r.artifacts[0] = ExwArtifact.{
+    artifact_id = "adapter-r3-v2",
+    byte_count = 41,
+    sha256 = ERT_PAYLOAD_SHA,
+    target_platform = "macos-arm64",
+  };
+  return r;
+}
+
+#test "executor-release: fast unit killers (hex, v1/v2 digests, allowlists, downgrade & payload SHA-256)" {
   #assert er_hex_val('0') == 0 && er_hex_val('9') == 9 && er_hex_val('a') == 10 && er_hex_val('f') == 15;
   #assert er_hex_val('/') == -1 && er_hex_val(':') == -1 && er_hex_val('A') == -1 && er_hex_val('`') == -1 && er_hex_val('g') == -1;
   out2: [2] u8;
@@ -355,6 +571,33 @@ ert_sample_release :: () -> ExwRelease #effects(all) {
   #assert !er_signer_trusted(ERT_PUB, other[..]);
   #assert !er_signer_trusted("bad", trusted[..]);
   #assert !er_signer_trusted("bad", bad_trusted[..]);
+
+  ml_pk_buf: [3904] u8;
+  for i: 0..<3904 { ml_pk_buf[i] = 'a'; }
+  ml_pk := cast(string) ml_pk_buf[..];
+  tv2 := [2] ErTrustedSignerV2.[
+    ErTrustedSignerV2.{ schnorr_pubkey = ERT_PUB, pq_alg = EXW_PQ_ALG_SLH128S, pq_pubkey = ERT_V2_SLH_PK },
+    ErTrustedSignerV2.{ schnorr_pubkey = ERT_PUB, pq_alg = EXW_PQ_ALG_MLDSA65, pq_pubkey = ml_pk },
+  ];
+  #assert er_signer_trusted_v2(ERT_PUB, EXW_PQ_ALG_SLH128S, ERT_V2_SLH_PK, tv2[..]);
+  #assert er_signer_trusted_v2(ERT_PUB, EXW_PQ_ALG_MLDSA65, ml_pk, tv2[..]);
+  #assert !er_signer_trusted_v2(ERT_PUB, EXW_PQ_ALG_SLH128S, ERT_V2_SLH_PK, tv2[0..<0]);
+  #assert !er_signer_trusted_v2("bad", EXW_PQ_ALG_SLH128S, ERT_V2_SLH_PK, tv2[..]);
+  #assert !er_signer_trusted_v2(ERT_ROLL, EXW_PQ_ALG_SLH128S, ERT_V2_SLH_PK, tv2[..]);
+  #assert !er_signer_trusted_v2(ERT_PUB, "bad-alg", ERT_V2_SLH_PK, tv2[..]);
+  #assert !er_signer_trusted_v2(ERT_PUB, EXW_PQ_ALG_SLH128S, ERT_ROLL, tv2[..]);
+  #assert !er_signer_trusted_v2(ERT_PUB, EXW_PQ_ALG_SLH128S, "bad", tv2[..]);
+  #assert !er_signer_trusted_v2(ERT_PUB, EXW_PQ_ALG_MLDSA65, ERT_V2_SLH_PK, tv2[..]);
+  bad_tv2 := [4] ErTrustedSignerV2.[
+    ErTrustedSignerV2.{ schnorr_pubkey = "bad", pq_alg = EXW_PQ_ALG_SLH128S, pq_pubkey = ERT_V2_SLH_PK },
+    ErTrustedSignerV2.{ schnorr_pubkey = ERT_PUB, pq_alg = "bad-alg", pq_pubkey = ERT_V2_SLH_PK },
+    ErTrustedSignerV2.{ schnorr_pubkey = ERT_PUB, pq_alg = EXW_PQ_ALG_SLH128S, pq_pubkey = "bad" },
+    ErTrustedSignerV2.{ schnorr_pubkey = ERT_PUB, pq_alg = EXW_PQ_ALG_MLDSA65, pq_pubkey = "bad" },
+  ];
+  #assert !er_signer_trusted_v2("bad", EXW_PQ_ALG_SLH128S, ERT_V2_SLH_PK, bad_tv2[..]);
+  #assert !er_signer_trusted_v2(ERT_PUB, "bad-alg", ERT_V2_SLH_PK, bad_tv2[..]);
+  #assert !er_signer_trusted_v2(ERT_PUB, EXW_PQ_ALG_SLH128S, "bad", bad_tv2[..]);
+  #assert !er_signer_trusted_v2(ERT_PUB, EXW_PQ_ALG_MLDSA65, "bad", bad_tv2[..]);
 
   r: [1] ExwRelease; r[0] = ert_sample_release();
   msg: [32] u8;
@@ -375,23 +618,63 @@ ert_sample_release :: () -> ExwRelease #effects(all) {
   #assert wo.err == ExwErr.ok;
   raw := cast(string) jbuf[0..<wo.len];
   parsed: [1] ExwRelease; arena: [4096] u8;
-  #assert er_verify_release(raw, trusted[..], parsed[0..<0], arena[..]) == ErStatus.bad_manifest;
-  #assert er_verify_release("{}", trusted[..], parsed[..], arena[..]) == ErStatus.bad_manifest;
-  #assert er_verify_release(raw, trusted[0..<0], parsed[..], arena[..]) == ErStatus.untrusted_signer;
-  #assert er_verify_release(raw, other[..], parsed[..], arena[..]) == ErStatus.untrusted_signer;
-  #assert er_verify_release(raw, trusted[..], parsed[..], arena[..]) == ErStatus.ok;
-  #assert parsed[0].release_id == "exec-r3-v1" && parsed[0].checkpoint_sha256 == ERT_CKPT;
+  pub32: [32] u8; sig64: [64] u8;
+  #assert er_parse_and_digest_v1(ER_POLICY_REQUIRE_HYBRID_V2, raw, trusted[..], parsed[..], arena[..], msg[..], pub32[..], sig64[..]) == ErStatus.downgrade_refused;
+  #assert er_parse_and_digest_v1(9, raw, trusted[..], parsed[..], arena[..], msg[..], pub32[..], sig64[..]) == ErStatus.bad_manifest;
+  #assert er_parse_and_digest_v1(ER_POLICY_READ_BOTH, raw, trusted[..], parsed[0..<0], arena[..], msg[..], pub32[..], sig64[..]) == ErStatus.bad_manifest;
+  #assert er_parse_and_digest_v1(ER_POLICY_READ_BOTH, raw, trusted[..], parsed[..], arena[..], msg[0..<31], pub32[..], sig64[..]) == ErStatus.bad_manifest;
+  #assert er_parse_and_digest_v1(ER_POLICY_READ_BOTH, raw, trusted[..], parsed[..], arena[..], msg[..], pub32[0..<31], sig64[..]) == ErStatus.bad_manifest;
+  #assert er_parse_and_digest_v1(ER_POLICY_READ_BOTH, raw, trusted[..], parsed[..], arena[..], msg[..], pub32[..], sig64[0..<63]) == ErStatus.bad_manifest;
+  #assert er_parse_and_digest_v1(ER_POLICY_READ_BOTH, "{}", trusted[..], parsed[..], arena[..], msg[..], pub32[..], sig64[..]) == ErStatus.bad_manifest;
+  #assert er_parse_and_digest_v1(ER_POLICY_READ_BOTH, raw, other[..], parsed[..], arena[..], msg[..], pub32[..], sig64[..]) == ErStatus.untrusted_signer;
+  #assert er_parse_and_digest_v1(ER_POLICY_READ_BOTH, raw, trusted[..], parsed[..], arena[..], msg[..], pub32[..], sig64[..]) == ErStatus.ok;
+  #assert er_finalize_verify_v1(ErStatus.downgrade_refused, true) == ErStatus.downgrade_refused;
+  #assert er_finalize_verify_v1(ErStatus.ok, false) == ErStatus.bad_signature;
+  #assert er_finalize_verify_v1(ErStatus.ok, true) == ErStatus.ok;
 
-  r_badsig := r;
-  r_badsig[0].signature = "b1025d54d889f0886441b18b3afc177d2a1a765c26152723cb3865243631c46973105851a48acee641f0b85c6b7ec677f9ef3a62d852c829b8e6695e945b5fd6";
-  wo2 := exw_release_write(r_badsig[..], jbuf[..]);
-  #assert wo2.err == ExwErr.ok;
-  #assert er_verify_release(cast(string) jbuf[0..<wo2.len], trusted[..], parsed[..], arena[..]) == ErStatus.bad_signature;
+  // v2 canonical digest & parse checks
+  r2: [1] ExwReleaseV2; r2[0] = ert_sample_release_v2();
+  msg2: [32] u8; want_msg2: [32] u8;
+  #assert !er_signing_digest_v2(r2[0..<0], msg2[..]);
+  #assert !er_signing_digest_v2(r2[..], msg2[0..<31]);
+  bad_r2 := r2; bad_r2[0].release_id = "";
+  #assert !er_signing_digest_v2(bad_r2[..], msg2[..]);
+  #assert er_signing_digest_v2(r2[..], msg2[..]);
+  #assert er_unhex(ERT_V2_MSG, want_msg2[..]) && er_same32(msg2, want_msg2);
 
-  r_tam := r; r_tam[0].channel = "stable";
-  wo3 := exw_release_write(r_tam[..], jbuf[..]);
-  #assert wo3.err == ExwErr.ok;
-  #assert er_verify_release(cast(string) jbuf[0..<wo3.len], trusted[..], parsed[..], arena[..]) == ErStatus.bad_signature;
+  jbuf2: [24576] u8; arena2: [24576] u8; parsed2: [1] ExwReleaseV2;
+  wo_v2 := exw_release_v2_write(r2[..], jbuf2[..]);
+  #assert wo_v2.err == ExwErr.ok;
+  raw2 := cast(string) jbuf2[0..<wo_v2.len];
+  #assert er_parse_and_digest_v2(raw2, tv2[..], parsed2[0..<0], arena2[..], msg2[..], pub32[..], sig64[..]) == ErStatus.bad_manifest;
+  #assert er_parse_and_digest_v2(raw2, tv2[..], parsed2[..], arena2[..], msg2[0..<31], pub32[..], sig64[..]) == ErStatus.bad_manifest;
+  #assert er_parse_and_digest_v2(raw2, tv2[..], parsed2[..], arena2[..], msg2[..], pub32[0..<31], sig64[..]) == ErStatus.bad_manifest;
+  #assert er_parse_and_digest_v2(raw2, tv2[..], parsed2[..], arena2[..], msg2[..], pub32[..], sig64[0..<63]) == ErStatus.bad_manifest;
+  #assert er_parse_and_digest_v2("{}", tv2[..], parsed2[..], arena2[..], msg2[..], pub32[..], sig64[..]) == ErStatus.bad_manifest;
+  #assert er_parse_and_digest_v2(raw2, tv2[1..<2], parsed2[..], arena2[..], msg2[..], pub32[..], sig64[..]) == ErStatus.untrusted_signer;
+  #assert er_parse_and_digest_v2(raw2, tv2[..], parsed2[..], arena2[..], msg2[..], pub32[..], sig64[..]) == ErStatus.ok;
+  #assert er_same32(msg2, want_msg2);
+
+  ws_empty: [1] SlhDsaWork;
+  #assert !er_verify_slh128s_v2(ws_empty[0..<0], ERT_V2_SLH_PK, want_msg2[..], ERT_V2_SLH_SIG);
+  #assert !er_verify_slh128s_v2(ws_empty[..], ERT_V2_SLH_PK, want_msg2[0..<31], ERT_V2_SLH_SIG);
+  #assert !er_verify_slh128s_v2(ws_empty[..], "bad", want_msg2[..], ERT_V2_SLH_SIG);
+  #assert !er_verify_slh128s_v2(ws_empty[..], ERT_V2_SLH_PK, want_msg2[..], "bad");
+
+  #assert er_finalize_verify_v2(r2[0..<0], want_msg2[..], true, true, ws_empty[..]) == ErStatus.bad_manifest;
+  #assert er_finalize_verify_v2(r2[..], want_msg2[0..<31], true, true, ws_empty[..]) == ErStatus.bad_manifest;
+  #assert er_finalize_verify_v2(bad_r2[..], want_msg2[..], true, true, ws_empty[..]) == ErStatus.bad_manifest;
+  #assert er_finalize_verify_v2(r2[..], want_msg2[..], false, true, ws_empty[..]) == ErStatus.bad_signature;
+
+  r2_ml := r2;
+  r2_ml[0].pq_alg = EXW_PQ_ALG_MLDSA65;
+  r2_ml[0].pq_signer_pubkey = ml_pk;
+  ml_sig_buf: [6618] u8;
+  for i: 0..<6618 { ml_sig_buf[i] = 'b'; }
+  r2_ml[0].pq_signature = cast(string) ml_sig_buf[..];
+  #assert er_finalize_verify_v2(r2_ml[..], want_msg2[..], true, true, ws_empty[..]) == ErStatus.ok;
+  #assert er_finalize_verify_v2(r2_ml[..], want_msg2[..], true, false, ws_empty[..]) == ErStatus.bad_signature;
+  #assert er_finalize_verify_v2(r2_ml[..], want_msg2[..], false, true, ws_empty[..]) == ErStatus.bad_signature;
 
   pl: [41] u8;
   for i: 0..<41 { pl[i] = ERT_PAYLOAD[i]; }
@@ -403,8 +686,17 @@ ert_sample_release :: () -> ExwRelease #effects(all) {
   #assert er_verify_payload(r[0].artifacts[0], pl_tam[..]) == ErStatus.bad_payload_sha256;
 }
 
+#test "executor-release: SLH-DSA-SHA2-128s v2 dual-signature KAT & tamper refusal" #steps 150000000 {
+  ws: [1] SlhDsaWork;
+  r2: [1] ExwReleaseV2; r2[0] = ert_sample_release_v2();
+  msg2: [32] u8;
+  #assert er_signing_digest_v2(r2[..], msg2[..]);
+  #assert er_finalize_verify_v2(r2[..], msg2[..], true, false, ws[..]) == ErStatus.ok;
+  msg2_bad := msg2; msg2_bad[0] ^= 1;
+  #assert er_finalize_verify_v2(r2[..], msg2_bad[..], true, false, ws[..]) == ErStatus.bad_signature;
+}
+
 #test "executor-release: Ch 224 shadow report oracle parity, promote, wait & auto-rollback (#13928)" {
-  // Exact Ch 224 shadow_oracle.py golden check (psionic/lib/shadow.coax line 125-136)
   a0: [32] u8; c0: [32] u8;
   for i: 0..<32 { a0[i] = cast(u8) i; c0[i] = cast(u8) (32 + i); }
   rows := [18] int.[0, 0, 0,  1, 2, 1,  2, 2, -1,  0, 1, 2,  1, 1, 1,  2, 0, 0];
@@ -424,7 +716,7 @@ ert_sample_release :: () -> ExwRelease #effects(all) {
   #assert er_shadow_report(a0, c0, orecs[..], 0.9, 0.5, 6).verdict == ErShadowVerdict.wait;
   #assert er_shadow_report(a0, c0, orecs[..], 0.908248290463863, 0.6324555320336759, 5).verdict == ErShadowVerdict.promote;
   #assert er_shadow_report(a0, c0, orecs[..], 1.0, 0.6324, 5).verdict == ErShadowVerdict.regression;
-  // Non-zero paired difference (candidate fixes 1 error out of 4 -> diff = -0.25, bound = 0.25)
+
   better := [4] ErShadowRecord.[
     ErShadowRecord.{active = 1, candidate = 0, outcome = 0},
     ErShadowRecord.{active = 0, candidate = 0, outcome = 0},
@@ -434,7 +726,7 @@ ert_sample_release :: () -> ExwRelease #effects(all) {
   brep := er_shadow_report(a0, c0, better[..], 1.0, 0.25, 2);
   #assert brep.verdict == ErShadowVerdict.promote && brep.difference == -0.25 && brep.difference_bound == 0.25 && brep.rate == 0.25;
   #assert er_shadow_report(a0, c0, better[..], 1.0, 0.2499, 2).verdict == ErShadowVerdict.regression;
-  // Non-zero negative sum with |sum| = 2 so sum*sum != sum+sum (kills '*' -> '+' and '-' -> '+')
+
   better2 := [4] ErShadowRecord.[
     ErShadowRecord.{active = 1, candidate = 0, outcome = 0},
     ErShadowRecord.{active = 1, candidate = 0, outcome = 0},
@@ -448,8 +740,8 @@ ert_sample_release :: () -> ExwRelease #effects(all) {
   #assert er_unhex("5087a7ddaa41e4b572ef127f72623efb3ab1b171d688c907810eec147234c058", want_big[..]);
   #assert er_same32(er_shadow_report_digest(big), want_big);
 
-  // Full shadow-to-promote & auto-rollback integration with release-promote.coax
   r: [1] ExwRelease; r[0] = ert_sample_release();
+  r2: [1] ExwReleaseV2; r2[0] = ert_sample_release_v2();
   a32: [32] u8; c32: [32] u8;
   #assert er_unhex(ERT_ROLL, a32[..]) && er_unhex(ERT_CKPT, c32[..]);
   q := RpQual.{
@@ -466,6 +758,12 @@ ert_sample_release :: () -> ExwRelease #effects(all) {
   ok_res := er_evaluate_shadow(r[..], 1000, 2000, 1000, a32, c32, clean[..], q, 10, 0.10, 10, 0, 10);
   #assert ok_res.status == ErStatus.ok && ok_res.action == ErAction.promote && ok_res.active_sha_id == 2000;
   #assert ok_res.report.verdict == ErShadowVerdict.promote && er_same32(ok_res.report_digest, er_shadow_report_digest(ok_res.report));
+
+  ok_res2 := er_evaluate_shadow_v2(r2[..], 1000, 2000, 1000, a32, c32, clean[..], q, 10, 0.10, 10, 0, 10);
+  #assert ok_res2.status == ErStatus.ok && ok_res2.action == ErAction.promote && ok_res2.active_sha_id == 2000;
+  #assert er_evaluate_shadow_v2(r2[0..<0], 1000, 2000, 1000, a32, c32, clean[..], q, 10, 0.10, 10, 0, 10).status == ErStatus.bad_manifest;
+  bad_r2 := r2; bad_r2[0].release_id = "";
+  #assert er_evaluate_shadow_v2(bad_r2[..], 1000, 2000, 1000, a32, c32, clean[..], q, 10, 0.10, 10, 0, 10).status == ErStatus.bad_manifest;
 
   #assert er_evaluate_shadow(r[0..<0], 1000, 2000, 1000, a32, c32, clean[..], q, 10, 0.10, 10, 0, 10).status == ErStatus.bad_manifest;
   bad_r := r; bad_r[0].release_id = "";

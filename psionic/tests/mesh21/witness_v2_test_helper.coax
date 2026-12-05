@@ -1,0 +1,34 @@
+// Pure-Coax protobuf wire packer used by witness.coax #test checks.
+mwt_put_varint :: (dst:[]u8,at:int,v:u64)->int #effects(all) {
+    n:=at;x:=v;
+    while x>=128 {dst[n]=cast,trunc(u8)((x&127)|128);n+=1;x=x>>7;}
+    dst[n]=cast,trunc(u8)x;return n+1;
+}
+mwt_put_bytes :: (dst:[]u8,at:int,tag:u8,b:[]u8)->int #effects(all) {
+    dst[at]=tag;n:=mwt_put_varint(dst,at+1,cast(u64)b.count);
+    for i:0..<b.count {dst[n+i]=b[i];}
+    return n+b.count;
+}
+mwt_put_str :: (dst:[]u8,at:int,tag:u8,s:string)->int #effects(all) {
+    dst[at]=tag;n:=mwt_put_varint(dst,at+1,cast(u64)s.count);
+    for i:0..<s.count {dst[n+i]=s[i];}
+    return n+s.count;
+}
+mwt_pack_v2 :: (d1:MwData,req_pqc:[]u8,res_pqc:[]u8,kid:u64,ver:string,out:[]u8)->int #effects(all) {
+    n:=0;
+    n=mwt_put_bytes(out,n,0x0a,d1.receipt);
+    n=mwt_put_bytes(out,n,0x12,d1.request_event);
+    n=mwt_put_bytes(out,n,0x1a,d1.result_event);
+    n=mwt_put_bytes(out,n,0x22,d1.request_plain);
+    n=mwt_put_bytes(out,n,0x2a,d1.result);
+    n=mwt_put_bytes(out,n,0x32,req_pqc);
+    n=mwt_put_bytes(out,n,0x3a,res_pqc);
+    out[n]=0x40;n=mwt_put_varint(out,n+1,kid);
+    n=mwt_put_str(out,n,0x4a,d1.identity);
+    out[n]=0x50;n=mwt_put_varint(out,n+1,cast(u64)d1.draw);
+    out[n]=0x58;n=mwt_put_varint(out,n+1,cast(u64)d1.threshold);
+    n=mwt_put_str(out,n,0x62,d1.profile);
+    out[n]=0x68;n=mwt_put_varint(out,n+1,cast(u64)d1.distance);
+    n=mwt_put_str(out,n,0x72,ver);
+    return n;
+}

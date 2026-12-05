@@ -17,7 +17,7 @@ EXWG_DESCRIPTOR :: "proto/descriptors/executor.pb";
 EXWG_PROFILE :: "proto/psionic/executor-v1alpha1.json";
 
 exwg_schema_index :: (schema: string) -> int #effects(all) {
-  schemas := [12] string.[
+  schemas := [16] string.[
     EXW_SCHEMA_MODULE,
     EXW_SCHEMA_PROGRAM_REF,
     EXW_SCHEMA_TRACE_RECEIPT,
@@ -29,9 +29,13 @@ exwg_schema_index :: (schema: string) -> int #effects(all) {
     EXW_SCHEMA_CHECKPOINT_LINEAGE,
     EXW_SCHEMA_PAYOUT_INTENT,
     EXW_SCHEMA_SETTLEMENT_RECEIPT,
-    EXW_SCHEMA_RELEASE
+    EXW_SCHEMA_RELEASE,
+    EXW_SCHEMA_REPLAY_VERDICT_V2,
+    EXW_SCHEMA_TRAINING_VERDICT_V2,
+    EXW_SCHEMA_PAYOUT_INTENT_V2,
+    EXW_SCHEMA_RELEASE_V2
   ];
-  for i: 0..<12 {
+  for i: 0..<16 {
     if schemas[i] == schema { return i; }
   }
   return -1;
@@ -109,6 +113,30 @@ exwg_roundtrip :: (schema: string, body: string, out: [] u8, arena: [] u8) -> Ex
     e := exw_release_read(body, rel[..], arena);
     if e != ExwErr.ok { return ExwOut.{err = e}; }
     return exw_release_write(rel[..], out);
+  }
+  if schema == EXW_SCHEMA_REPLAY_VERDICT_V2 {
+    v2: [1] ExwReplayVerdictV2;
+    e := exw_replay_verdict_v2_read(body, v2[..], arena);
+    if e != ExwErr.ok { return ExwOut.{err = e}; }
+    return exw_replay_verdict_v2_write(v2[..], out);
+  }
+  if schema == EXW_SCHEMA_TRAINING_VERDICT_V2 {
+    tv2: [1] ExwTrainingVerdictV2;
+    e := exw_training_verdict_v2_read(body, tv2[..], arena);
+    if e != ExwErr.ok { return ExwOut.{err = e}; }
+    return exw_training_verdict_v2_write(tv2[..], out);
+  }
+  if schema == EXW_SCHEMA_PAYOUT_INTENT_V2 {
+    p2: [1] ExwPayoutIntentV2;
+    e := exw_payout_intent_v2_read(body, p2[..], arena);
+    if e != ExwErr.ok { return ExwOut.{err = e}; }
+    return exw_payout_intent_v2_write(p2[0], out);
+  }
+  if schema == EXW_SCHEMA_RELEASE_V2 {
+    rel2: [1] ExwReleaseV2;
+    e := exw_release_v2_read(body, rel2[..], arena);
+    if e != ExwErr.ok { return ExwOut.{err = e}; }
+    return exw_release_v2_write(rel2[..], out);
   }
   return ExwOut.{err = ExwErr.schema};
 }
@@ -214,6 +242,32 @@ exwg_check_proto_binary :: () -> bool {
   reld := EX_ExecutorReleaseManifest_decode(ev.wire);
   if reld.error != 0 || EX_ExecutorReleaseManifest_get_stage(reld).value != EX_RolloutStage_ROLLOUT_STAGE_SHADOW || EX_ExecutorReleaseManifest_get_max_shadow_disagree_ppm(reld).value != 500 { return false; }
 
+  // Family 5b: ExecutorReleaseManifestV2 + ReplayVerdictV2 + VerifiedPayoutIntentV2 binary encode/decode
+  rel2 := EX_ExecutorReleaseManifestV2_new();
+  rel2 = EX_ExecutorReleaseManifestV2_set_release_id(rel2, "exec-rel-2026-12-04-01", b0[..]);
+  rel2 = EX_ExecutorReleaseManifestV2_set_pq_alg(rel2, EXW_PQ_ALG_SLH128S, b1[..]);
+  rel2 = EX_ExecutorReleaseManifestV2_set_stage(rel2, EX_RolloutStage_ROLLOUT_STAGE_SHADOW, b0[..]);
+  ev = EX_ExecutorReleaseManifestV2_encode(rel2, enc[..]);
+  if ev.error != 0 { return false; }
+  rel2d := EX_ExecutorReleaseManifestV2_decode(ev.wire);
+  if rel2d.error != 0 || EX_ExecutorReleaseManifestV2_get_pq_alg(rel2d).value != EXW_PQ_ALG_SLH128S { return false; }
+
+  rv2 := EX_ReplayVerdictV2_new();
+  rv2 = EX_ReplayVerdictV2_set_sig_alg(rv2, EXW_PQ_ALG_SHRINCS, b0[..]);
+  rv2 = EX_ReplayVerdictV2_set_verdict(rv2, EX_ReplayOutcome_REPLAY_OUTCOME_EXACT_REPLAY, b1[..]);
+  ev = EX_ReplayVerdictV2_encode(rv2, enc[..]);
+  if ev.error != 0 { return false; }
+  rv2d := EX_ReplayVerdictV2_decode(ev.wire);
+  if rv2d.error != 0 || EX_ReplayVerdictV2_get_sig_alg(rv2d).value != EXW_PQ_ALG_SHRINCS { return false; }
+
+  pi2 := EX_VerifiedPayoutIntentV2_new();
+  pi2 = EX_VerifiedPayoutIntentV2_set_payee_key_alg(pi2, EXW_PQ_ALG_SHRINCS, b0[..]);
+  pi2 = EX_VerifiedPayoutIntentV2_set_amount_msat(pi2, 250000, b1[..]);
+  ev = EX_VerifiedPayoutIntentV2_encode(pi2, enc[..]);
+  if ev.error != 0 { return false; }
+  pi2d := EX_VerifiedPayoutIntentV2_decode(ev.wire);
+  if pi2d.error != 0 || EX_VerifiedPayoutIntentV2_get_payee_key_alg(pi2d).value != EXW_PQ_ALG_SHRINCS { return false; }
+
   return true;
 }
 
@@ -226,6 +280,7 @@ exwg_text :: (d: Jv, at: int, out: [] u8) -> string #effects(all) {
   #assert exwg_check_proto_enums();
   #assert exwg_schema_index(EXW_SCHEMA_MODULE) == 0;
   #assert exwg_schema_index(EXW_SCHEMA_RELEASE) == 11;
+  #assert exwg_schema_index(EXW_SCHEMA_RELEASE_V2) == 15;
   #assert exwg_schema_index("openagents.executor.unknown.v1") == -1;
 }
 
@@ -290,8 +345,8 @@ exwg_text :: (d: Jv, at: int, out: [] u8) -> string #effects(all) {
 ExwgWork :: struct {
   desc: [1] PkDescriptor;
   pb: [65536] u8;
-  file: [131072] u8;
-  nodes: [4096] JvNode;
+  file: [262144] u8;
+  nodes: [8192] JvNode;
   fields: [2048] JvNode;
   name_buf: [256] u8;
   schema_buf: [128] u8;
@@ -302,7 +357,7 @@ ExwgWork :: struct {
   encoded: [65536] u8;
   arena: [65536] u8;
   digest: [64] u8;
-  seen: [12] bool;
+  seen: [16] bool;
 }
 
 tool_main :: () -> int #export_c #effects(all) {
@@ -359,7 +414,7 @@ tool_main :: () -> int #export_c #effects(all) {
     print("ok    golden % (% bytes, sha256=%)\n", name, body.count, want_sha);
   }
 
-  for i: 0..<12 {
+  for i: 0..<16 {
     if !w[0].seen[i] { print("FAIL  schema index % had no golden in %\n", i, EXWG_PROFILE); bad += 1; }
   }
 
@@ -385,6 +440,6 @@ tool_main :: () -> int #export_c #effects(all) {
     print("executor-wire-goldens: % failures\n", bad);
     return 1;
   }
-  print("executor-wire-goldens: % goldens (12/12 schemas, exact descriptor keys & SHA-256), % refusals, and #import_proto binary/enum parity passed\n", ng, nr);
+  print("executor-wire-goldens: % goldens (16/16 schemas, exact descriptor keys & SHA-256), % refusals, and #import_proto binary/enum parity passed\n", ng, nr);
   return 0;
 }

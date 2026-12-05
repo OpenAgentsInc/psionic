@@ -1,0 +1,3 @@
+// Combined C export unit for pq_hash_device.c (links pq-sha256-plan.coax + slh_dsa.coax C exports).
+#load "../lib/device/pq-sha256-plan.coax";
+#load "@coax/crypto/slh_dsa.coax";

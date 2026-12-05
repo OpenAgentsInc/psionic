@@ -658,3 +658,258 @@ exwt_jcs_ok :: (raw: string) -> bool #effects(all) {
   jo_put(jo[..], "],\"channel\":\"shadow\",\"checkpoint_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"lineage_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"max_shadow_disagree_ppm\":0,\"min_client_version\":\"1\",\"published_at\":1,\"release_id\":\"r\",\"rollback_target_sha256\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"schema\":\"openagents.executor-release.v1\",\"signature\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"signer_pubkey\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"stage\":\"SHADOW\"}");
   #assert exw_release_read(jo_text(jo[..]), relg[..], arena[..]) == ExwErr.bounds;
 }
+
+exwt_fill_hex :: (dst: [] u8, ch: u8) -> string #effects(all) {
+  for i: 0..<dst.count { dst[i] = ch; }
+  return cast(string) dst;
+}
+
+#test "Post-Quantum v2 Contracts: ReplayVerdictV2, TrainingWindowVerdictV2, VerifiedPayoutIntentV2 & ExecutorReleaseManifestV2" #steps 400000000 {
+  out: [32768] u8; out2: [32768] u8; arena: [32768] u8;
+  sh_st_b: [EXW_SHRINCS_STATEFUL_HEX] u8;
+  sh_sl_b: [EXW_SHRINCS_STATELESS_HEX] u8;
+  slh_sig_b: [EXW_SLH128S_SIG_HEX] u8;
+  ml_pk_b: [EXW_MLDSA65_PK_HEX] u8;
+  ml_sig_b: [EXW_MLDSA65_SIG_HEX] u8;
+  _ = exwt_fill_hex(sh_st_b[..], 'a'); sh_st_b[0] = '0'; sh_st_b[1] = '1';
+  _ = exwt_fill_hex(sh_sl_b[..], 'b'); sh_sl_b[0] = '0'; sh_sl_b[1] = '2';
+  _ = exwt_fill_hex(slh_sig_b[..], 'c');
+  _ = exwt_fill_hex(ml_pk_b[..], 'd');
+  _ = exwt_fill_hex(ml_sig_b[..], 'e');
+  sh_st := cast(string) sh_st_b[..];
+  sh_sl := cast(string) sh_sl_b[..];
+  slh_sig := cast(string) slh_sig_b[..];
+  ml_pk := cast(string) ml_pk_b[..];
+  ml_sig := cast(string) ml_sig_b[..];
+
+  // Direct helper boundary checks
+  #assert exw_pq_verdict_alg_ok(EXW_PQ_ALG_SHRINCS) && exw_pq_verdict_alg_ok(EXW_PQ_ALG_SLH128S) && !exw_pq_verdict_alg_ok("ed25519");
+  #assert exw_check_verdict_pq_sig(EXW_PQ_ALG_SHRINCS, "lnbc10u1p0") == ExwErr.secret;
+  #assert exw_check_verdict_pq_sig(EXW_PQ_ALG_SHRINCS, sh_st) == ExwErr.ok;
+  #assert exw_check_verdict_pq_sig(EXW_PQ_ALG_SHRINCS, sh_sl) == ExwErr.ok;
+  #assert exw_check_verdict_pq_sig(EXW_PQ_ALG_SHRINCS, sh_st[0..<1317]) == ExwErr.digest;
+  #assert exw_check_verdict_pq_sig(EXW_PQ_ALG_SHRINCS, sh_sl[0..<8641]) == ExwErr.digest;
+  #assert exw_check_verdict_pq_sig(EXW_PQ_ALG_SLH128S, slh_sig) == ExwErr.ok;
+  #assert exw_check_verdict_pq_sig(EXW_PQ_ALG_SLH128S, slh_sig[0..<15711]) == ExwErr.digest;
+  #assert exw_check_verdict_pq_sig("bad", sh_st) == ExwErr.invalid_enum;
+
+  bad_st_b := sh_st_b; bad_st_b[2] = 'G';
+  #assert exw_check_verdict_pq_sig(EXW_PQ_ALG_SHRINCS, cast(string) bad_st_b[..]) == ExwErr.digest;
+  bad_st_b = sh_st_b; bad_st_b[0] = '1';
+  #assert exw_check_verdict_pq_sig(EXW_PQ_ALG_SHRINCS, cast(string) bad_st_b[..]) == ExwErr.invariant;
+  bad_st_b = sh_st_b; bad_st_b[1] = '2';
+  #assert exw_check_verdict_pq_sig(EXW_PQ_ALG_SHRINCS, cast(string) bad_st_b[..]) == ExwErr.invariant;
+
+  bad_sl_b := sh_sl_b; bad_sl_b[2] = 'G';
+  #assert exw_check_verdict_pq_sig(EXW_PQ_ALG_SHRINCS, cast(string) bad_sl_b[..]) == ExwErr.digest;
+  bad_sl_b = sh_sl_b; bad_sl_b[0] = '1';
+  #assert exw_check_verdict_pq_sig(EXW_PQ_ALG_SHRINCS, cast(string) bad_sl_b[..]) == ExwErr.invariant;
+  bad_sl_b = sh_sl_b; bad_sl_b[1] = '1';
+  #assert exw_check_verdict_pq_sig(EXW_PQ_ALG_SHRINCS, cast(string) bad_sl_b[..]) == ExwErr.invariant;
+
+  #assert exw_check_release_pq(EXW_PQ_ALG_SLH128S, "nsec1abc", slh_sig) == ExwErr.secret;
+  #assert exw_check_release_pq(EXW_PQ_ALG_SLH128S, EXWT_H1, "nsec1abc") == ExwErr.secret;
+  #assert exw_check_release_pq(EXW_PQ_ALG_SLH128S, EXWT_H1, slh_sig) == ExwErr.ok;
+  #assert exw_check_release_pq(EXW_PQ_ALG_SLH128S, EXWT_H1[0..<63], slh_sig) == ExwErr.digest;
+  #assert exw_check_release_pq(EXW_PQ_ALG_SLH128S, EXWT_H1, slh_sig[0..<15711]) == ExwErr.digest;
+  #assert exw_check_release_pq(EXW_PQ_ALG_MLDSA65, ml_pk, ml_sig) == ExwErr.ok;
+  #assert exw_check_release_pq(EXW_PQ_ALG_MLDSA65, ml_pk[0..<3903], ml_sig) == ExwErr.digest;
+  #assert exw_check_release_pq(EXW_PQ_ALG_MLDSA65, ml_pk, ml_sig[0..<6617]) == ExwErr.digest;
+  #assert exw_check_release_pq("rsa", EXWT_H1, slh_sig) == ExwErr.invalid_enum;
+
+  // 1. ReplayVerdictV2 (SHRINCS stateful 1318, stateless 8642, SLH-DSA-128s 15712 + FAILED/EXACT_REPLAY)
+  rv := [1] ExwReplayVerdictV2.[ExwReplayVerdictV2.{
+    n_expected = EXW_ROW_MAX, first_divergent_step = EXW_STEP_MAX, n_observed = EXW_ROW_MAX,
+    receipt_digest = EXWT_H1, sig_alg = EXW_PQ_ALG_SHRINCS, signature = sh_st,
+    validator_device_ref = EXWT_ID64, validator_pubkey = EXWT_H2, verdict = ExwReplayOutcome.failed
+  }];
+  for i: 0..<EXW_ROW_MAX { rv[0].expected_row[i] = -EXW_INT_MAX; rv[0].observed_row[i] = EXW_INT_MAX; }
+  w := exw_replay_verdict_v2_write(rv[..], out[..]);
+  #assert w.err == ExwErr.ok && exwt_jcs_ok(cast(string) out[0..<w.len]);
+  rvg: [1] ExwReplayVerdictV2;
+  #assert exw_replay_verdict_v2_read(cast(string) out[0..<w.len], rvg[..], arena[..]) == ExwErr.ok;
+  w2 := exw_replay_verdict_v2_write(rvg[..], out2[..]);
+  #assert w2.err == ExwErr.ok && cast(string) out2[0..<w2.len] == cast(string) out[0..<w.len];
+  #assert exw_replay_verdict_v2_read("{", rvg[..], arena[..]) == ExwErr.truncated;
+  #assert exw_replay_verdict_v2_read(cast(string) out[0..<w.len], rvg[..], arena[0..<10]) == ExwErr.truncated;
+
+  rv_ex := [1] ExwReplayVerdictV2.[ExwReplayVerdictV2.{
+    n_expected = 0, first_divergent_step = -1, n_observed = 0,
+    receipt_digest = EXWT_H1, sig_alg = EXW_PQ_ALG_SHRINCS, signature = sh_sl,
+    validator_device_ref = "val-1", validator_pubkey = EXWT_H2, verdict = ExwReplayOutcome.exact_replay
+  }];
+  w = exw_replay_verdict_v2_write(rv_ex[..], out[..]);
+  #assert w.err == ExwErr.ok && exw_replay_verdict_v2_read(cast(string) out[0..<w.len], rvg[..], arena[..]) == ExwErr.ok;
+  rv_ex[0].sig_alg = EXW_PQ_ALG_SLH128S; rv_ex[0].signature = slh_sig;
+  w = exw_replay_verdict_v2_write(rv_ex[..], out[..]);
+  #assert w.err == ExwErr.ok && exw_replay_verdict_v2_read(cast(string) out[0..<w.len], rvg[..], arena[..]) == ExwErr.ok;
+  rv0 := rv_ex; rv0[0].verdict = ExwReplayOutcome.failed; rv0[0].first_divergent_step = 0;
+  #assert exw_replay_verdict_v2_valid(rv0[..]) == ExwErr.ok;
+  rv1 := rv0; rv1[0].n_expected = 1; rv1[0].n_observed = 1; rv1[0].expected_row[0] = EXW_INT_MAX; rv1[0].observed_row[0] = -EXW_INT_MAX;
+  #assert exw_replay_verdict_v2_valid(rv1[..]) == ExwErr.ok;
+  rv1[0].observed_row[0] = EXW_INT_MAX; #assert exw_replay_verdict_v2_valid(rv1[..]) == ExwErr.invariant;
+
+  brv := [1] ExwReplayVerdictV2.[rv[0]];
+  brv[0].receipt_digest = "x"; #assert exw_replay_verdict_v2_write(brv[..], out[..]).err == ExwErr.digest;
+  brv[0] = rv[0]; brv[0].sig_alg = "schnorr"; #assert exw_replay_verdict_v2_valid(brv[..]) == ExwErr.invalid_enum;
+  brv[0] = rv[0]; brv[0].signature = "x"; #assert exw_replay_verdict_v2_valid(brv[..]) == ExwErr.digest;
+  brv[0] = rv[0]; brv[0].validator_device_ref = EXWT_ID65; #assert exw_replay_verdict_v2_valid(brv[..]) == ExwErr.bounds;
+  brv[0] = rv[0]; brv[0].validator_pubkey = "x"; #assert exw_replay_verdict_v2_valid(brv[..]) == ExwErr.digest;
+  brv[0] = rv[0]; brv[0].verdict = ExwReplayOutcome.unspecified; #assert exw_replay_verdict_v2_valid(brv[..]) == ExwErr.invalid_enum;
+  brv[0] = rv[0]; brv[0].n_expected = -1; #assert exw_replay_verdict_v2_valid(brv[..]) == ExwErr.bounds;
+  brv[0] = rv[0]; brv[0].n_expected = EXW_ROW_MAX + 1; #assert exw_replay_verdict_v2_valid(brv[..]) == ExwErr.bounds;
+  brv[0] = rv[0]; brv[0].n_observed = -1; #assert exw_replay_verdict_v2_valid(brv[..]) == ExwErr.bounds;
+  brv[0] = rv[0]; brv[0].n_observed = EXW_ROW_MAX + 1; #assert exw_replay_verdict_v2_valid(brv[..]) == ExwErr.bounds;
+  brv[0] = rv[0]; brv[0].expected_row[0] = -EXW_INT_MAX - 1; #assert exw_replay_verdict_v2_valid(brv[..]) == ExwErr.bounds;
+  brv[0] = rv[0]; brv[0].expected_row[0] = EXW_INT_MAX + 1; #assert exw_replay_verdict_v2_valid(brv[..]) == ExwErr.bounds;
+  brv[0] = rv[0]; brv[0].observed_row[0] = -EXW_INT_MAX - 1; #assert exw_replay_verdict_v2_valid(brv[..]) == ExwErr.bounds;
+  brv[0] = rv[0]; brv[0].observed_row[0] = EXW_INT_MAX + 1; #assert exw_replay_verdict_v2_valid(brv[..]) == ExwErr.bounds;
+  brv[0] = rv[0]; brv[0].first_divergent_step = -2; #assert exw_replay_verdict_v2_valid(brv[..]) == ExwErr.bounds;
+  brv[0] = rv[0]; brv[0].first_divergent_step = EXW_STEP_MAX + 1; #assert exw_replay_verdict_v2_valid(brv[..]) == ExwErr.bounds;
+  brv[0] = rv[0]; brv[0].first_divergent_step = -1; #assert exw_replay_verdict_v2_valid(brv[..]) == ExwErr.invariant;
+  brv[0] = rv[0]; brv[0].n_observed = 3; #assert exw_replay_verdict_v2_valid(brv[..]) == ExwErr.invariant;
+  brv[0] = rv_ex[0]; brv[0].first_divergent_step = 0; #assert exw_replay_verdict_v2_valid(brv[..]) == ExwErr.invariant;
+  brv[0] = rv_ex[0]; brv[0].n_expected = 1; #assert exw_replay_verdict_v2_valid(brv[..]) == ExwErr.invariant;
+  brv[0] = rv_ex[0]; brv[0].n_observed = 1; #assert exw_replay_verdict_v2_valid(brv[..]) == ExwErr.invariant;
+  #assert exw_replay_verdict_v2_read("{\"expected_row\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17],\"first_divergent_step\":0,\"observed_row\":[],\"receipt_digest\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"schema\":\"openagents.executor.replay-verdict.v2\",\"sig_alg\":\"shrincs\",\"signature\":\"01\",\"validator_device_ref\":\"d\",\"validator_pubkey\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"verdict\":\"FAILED\"}", rvg[..], arena[..]) == ExwErr.bounds;
+  #assert exw_replay_verdict_v2_read("{\"expected_row\":[],\"first_divergent_step\":0,\"observed_row\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17],\"receipt_digest\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"schema\":\"openagents.executor.replay-verdict.v2\",\"sig_alg\":\"shrincs\",\"signature\":\"01\",\"validator_device_ref\":\"d\",\"validator_pubkey\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"verdict\":\"FAILED\"}", rvg[..], arena[..]) == ExwErr.bounds;
+
+  // 2. TrainingWindowVerdictV2
+  tv := [1] ExwTrainingVerdictV2.[ExwTrainingVerdictV2.{
+    claim_digest = EXWT_H1,
+    outlier_metrics = ExwOutlierMetrics.{cosine_to_median_e6 = EXW_COSINE_MAX, l2_norm_e6 = EXW_INT_MAX, loss_delta_e6 = -EXW_LOSS_DELTA_MAX, step_distance_ppb = EXW_INT_MAX},
+    sig_alg = EXW_PQ_ALG_SHRINCS, signature = sh_st, n_tiers = EXW_TIERS,
+    validator_device_ref = EXWT_ID64, validator_pubkey = EXWT_H2, verdict = ExwWindowVerdict.accepted
+  }];
+  for i: 0..<EXW_TIERS { tv[0].tier_results[i] = ExwTierResult.{outcome = ExwTierOutcome.pass, tier = i}; }
+  w = exw_training_verdict_v2_write(tv[..], out[..]);
+  #assert w.err == ExwErr.ok && exwt_jcs_ok(cast(string) out[0..<w.len]);
+  tvg: [1] ExwTrainingVerdictV2;
+  #assert exw_training_verdict_v2_read(cast(string) out[0..<w.len], tvg[..], arena[..]) == ExwErr.ok;
+  w2 = exw_training_verdict_v2_write(tvg[..], out2[..]);
+  #assert w2.err == ExwErr.ok && cast(string) out2[0..<w2.len] == cast(string) out[0..<w.len];
+  #assert exw_training_verdict_v2_read("{", tvg[..], arena[..]) == ExwErr.truncated;
+  #assert exw_training_verdict_v2_read(cast(string) out[0..<w.len], tvg[..], arena[0..<10]) == ExwErr.truncated;
+  #assert exw_training_verdict_v2_read(cast(string) out[0..<w.len], tvg[..], arena[0..<50]) == ExwErr.truncated;
+  tv_min := tv;
+  tv_min[0].outlier_metrics = ExwOutlierMetrics.{cosine_to_median_e6 = -EXW_COSINE_MAX, l2_norm_e6 = 0, loss_delta_e6 = EXW_LOSS_DELTA_MAX, step_distance_ppb = 0};
+  tv_min[0].verdict = ExwWindowVerdict.rejected;
+  tv_min[0].tier_results[1].outcome = ExwTierOutcome.fail;
+  #assert exw_training_verdict_v2_valid(tv_min[..]) == ExwErr.ok;
+  btv := [1] ExwTrainingVerdictV2.[tv[0]];
+  btv[0].tier_results[5].outcome = ExwTierOutcome.fail; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.ok;
+  btv[0] = tv[0]; btv[0].claim_digest = "x"; #assert exw_training_verdict_v2_write(btv[..], out[..]).err == ExwErr.digest;
+  btv[0] = tv[0]; btv[0].outlier_metrics.cosine_to_median_e6 = -EXW_COSINE_MAX - 1; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.bounds;
+  btv[0] = tv[0]; btv[0].outlier_metrics.cosine_to_median_e6 = EXW_COSINE_MAX + 1; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.bounds;
+  btv[0] = tv[0]; btv[0].outlier_metrics.l2_norm_e6 = -1; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.bounds;
+  btv[0] = tv[0]; btv[0].outlier_metrics.l2_norm_e6 = EXW_INT_MAX + 1; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.bounds;
+  btv[0] = tv[0]; btv[0].outlier_metrics.step_distance_ppb = -1; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.bounds;
+  btv[0] = tv[0]; btv[0].outlier_metrics.step_distance_ppb = EXW_INT_MAX + 1; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.bounds;
+  btv[0] = tv[0]; btv[0].outlier_metrics.loss_delta_e6 = -EXW_LOSS_DELTA_MAX - 1; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.bounds;
+  btv[0] = tv[0]; btv[0].outlier_metrics.loss_delta_e6 = EXW_LOSS_DELTA_MAX + 1; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.bounds;
+  btv[0] = tv[0]; btv[0].sig_alg = "rsa"; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.invalid_enum;
+  btv[0] = tv[0]; btv[0].signature = "x"; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.digest;
+  btv[0] = tv[0]; btv[0].n_tiers = 5; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.bounds;
+  btv[0] = tv[0]; btv[0].tier_results[0].tier = 1; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.invariant;
+  btv[0] = tv[0]; btv[0].tier_results[0].outcome = ExwTierOutcome.unspecified; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.invalid_enum;
+  btv[0] = tv[0]; btv[0].tier_results[2].tier = 3; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.invariant;
+  btv[0] = tv[0]; btv[0].tier_results[2].outcome = ExwTierOutcome.unspecified; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.invalid_enum;
+  btv[0] = tv[0]; btv[0].validator_device_ref = EXWT_ID65; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.bounds;
+  btv[0] = tv[0]; btv[0].validator_pubkey = "x"; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.digest;
+  btv[0] = tv[0]; btv[0].verdict = ExwWindowVerdict.unspecified; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.invalid_enum;
+  btv[0] = tv[0]; btv[0].tier_results[0].outcome = ExwTierOutcome.skipped; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.invariant;
+  for k: 1..<5 { btv[0] = tv[0]; btv[0].tier_results[k].outcome = ExwTierOutcome.fail; #assert exw_training_verdict_v2_valid(btv[..]) == ExwErr.invariant; }
+  #assert exw_training_verdict_v2_read("{\"claim_digest\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"outlier_metrics\":1,\"schema\":\"openagents.executor.training-verdict.v2\",\"sig_alg\":\"shrincs\",\"signature\":\"01\",\"tier_results\":[],\"validator_device_ref\":\"d\",\"validator_pubkey\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"verdict\":\"ACCEPTED\"}", tvg[..], arena[..]) == ExwErr.unknown_field;
+  #assert exw_training_verdict_v2_read("{\"claim_digest\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"outlier_metrics\":{\"cosine_to_median_e6\":0,\"l2_norm_e6\":0,\"loss_delta_e6\":0,\"step_distance_ppb\":0},\"schema\":\"openagents.executor.training-verdict.v2\",\"sig_alg\":\"shrincs\",\"signature\":\"01\",\"tier_results\":1,\"validator_device_ref\":\"d\",\"validator_pubkey\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"verdict\":\"ACCEPTED\"}", tvg[..], arena[..]) == ExwErr.bounds;
+  #assert exw_training_verdict_v2_read("{\"claim_digest\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"outlier_metrics\":{\"cosine_to_median_e6\":0,\"l2_norm_e6\":0,\"loss_delta_e6\":0,\"step_distance_ppb\":0},\"schema\":\"openagents.executor.training-verdict.v2\",\"sig_alg\":\"shrincs\",\"signature\":\"01\",\"tier_results\":[],\"validator_device_ref\":\"d\",\"validator_pubkey\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"verdict\":\"ACCEPTED\"}", tvg[..], arena[..]) == ExwErr.bounds;
+  #assert exw_training_verdict_v2_read("{\"claim_digest\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"outlier_metrics\":{\"cosine_to_median_e6\":0,\"l2_norm_e6\":0,\"loss_delta_e6\":0,\"step_distance_ppb\":0},\"schema\":\"openagents.executor.training-verdict.v2\",\"sig_alg\":\"shrincs\",\"signature\":\"01\",\"tier_results\":[{\"bad\":1},{\"outcome\":\"PASS\",\"tier\":1},{\"outcome\":\"PASS\",\"tier\":2},{\"outcome\":\"PASS\",\"tier\":3},{\"outcome\":\"PASS\",\"tier\":4},{\"outcome\":\"SKIPPED\",\"tier\":5}],\"validator_device_ref\":\"d\",\"validator_pubkey\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"verdict\":\"ACCEPTED\"}", tvg[..], arena[..]) == ExwErr.unknown_field;
+  #assert exw_training_verdict_v2_read("{\"claim_digest\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"outlier_metrics\":{\"cosine_to_median_e6\":0,\"l2_norm_e6\":0,\"loss_delta_e6\":0,\"step_distance_ppb\":0},\"schema\":\"openagents.executor.training-verdict.v2\",\"sig_alg\":\"shrincs\",\"signature\":\"01\",\"tier_results\":[{\"outcome\":\"PASS\",\"tier\":\"x\"},{\"outcome\":\"PASS\",\"tier\":1},{\"outcome\":\"PASS\",\"tier\":2},{\"outcome\":\"PASS\",\"tier\":3},{\"outcome\":\"PASS\",\"tier\":4},{\"outcome\":\"SKIPPED\",\"tier\":5}],\"validator_device_ref\":\"d\",\"validator_pubkey\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"verdict\":\"ACCEPTED\"}", tvg[..], arena[..]) == ExwErr.bounds;
+
+  // 3. VerifiedPayoutIntentV2
+  pi2 := ExwPayoutIntentV2.{
+    amount_msat = 1, leg = ExwPayoutLeg.worker, network = "bitcoin",
+    owner_policy_digest = EXWT_H1, payee_key_alg = EXW_PQ_ALG_SHRINCS, payee_pubkey = EXWT_H2,
+    period_id = "2026-12-04", receipt_digest = EXWT_H3, verdict_digest = EXWT_H4
+  };
+  w = exw_payout_intent_v2_write(pi2, out[..]);
+  #assert w.err == ExwErr.ok && exwt_jcs_ok(cast(string) out[0..<w.len]);
+  pig2: [1] ExwPayoutIntentV2;
+  #assert exw_payout_intent_v2_read(cast(string) out[0..<w.len], pig2[..], arena[..]) == ExwErr.ok;
+  w2 = exw_payout_intent_v2_write(pig2[0], out2[..]);
+  #assert w2.err == ExwErr.ok && cast(string) out2[0..<w2.len] == cast(string) out[0..<w.len];
+  #assert exw_payout_intent_v2_read("{", pig2[..], arena[..]) == ExwErr.truncated;
+  #assert exw_payout_intent_v2_read(cast(string) out[0..<w.len], pig2[..], arena[0..<10]) == ExwErr.truncated;
+  pi2_max := pi2; pi2_max.amount_msat = EXW_INT_MAX; pi2_max.payee_key_alg = EXW_PQ_ALG_SLH128S;
+  #assert exw_payout_intent_v2_valid(pi2_max) == ExwErr.ok;
+  bpi2 := pi2; bpi2.amount_msat = 0; #assert exw_payout_intent_v2_write(bpi2, out[..]).err == ExwErr.bounds;
+  bpi2 = pi2; bpi2.amount_msat = EXW_INT_MAX + 1; #assert exw_payout_intent_v2_valid(bpi2) == ExwErr.bounds;
+  bpi2 = pi2; bpi2.leg = ExwPayoutLeg.unspecified; #assert exw_payout_intent_v2_valid(bpi2) == ExwErr.invalid_enum;
+  bpi2 = pi2; bpi2.network = "usdc"; #assert exw_payout_intent_v2_valid(bpi2) == ExwErr.invariant;
+  bpi2 = pi2; bpi2.owner_policy_digest = "x"; #assert exw_payout_intent_v2_valid(bpi2) == ExwErr.digest;
+  bpi2 = pi2; bpi2.payee_key_alg = "secp256k1"; #assert exw_payout_intent_v2_valid(bpi2) == ExwErr.invalid_enum;
+  bpi2 = pi2; bpi2.payee_pubkey = "x"; #assert exw_payout_intent_v2_valid(bpi2) == ExwErr.digest;
+  bpi2 = pi2; bpi2.period_id = "bad"; #assert exw_payout_intent_v2_valid(bpi2) == ExwErr.bounds;
+  bpi2 = pi2; bpi2.receipt_digest = "x"; #assert exw_payout_intent_v2_valid(bpi2) == ExwErr.digest;
+  bpi2 = pi2; bpi2.verdict_digest = "x"; #assert exw_payout_intent_v2_valid(bpi2) == ExwErr.digest;
+
+  // 4. ExecutorReleaseManifestV2 (both SLH-DSA-SHA2-128s and ML-DSA-65)
+  rel2 := [1] ExwReleaseV2.[ExwReleaseV2.{
+    n_artifacts = EXW_ARTIFACTS_MAX, channel = "shadow", checkpoint_sha256 = EXWT_H1, lineage_sha256 = EXWT_H2,
+    max_shadow_disagree_ppm = EXW_PPM_MAX, min_client_version = EXWT_ID32,
+    pq_alg = EXW_PQ_ALG_SLH128S, pq_signature = slh_sig, pq_signer_pubkey = EXWT_H5,
+    published_at = EXW_INT_MAX, release_id = EXWT_ID64, rollback_target_sha256 = EXWT_H3,
+    signature = EXWT_SIG, signer_pubkey = EXWT_H4, stage = ExwRolloutStage.shadow
+  }];
+  for i: 0..<EXW_ARTIFACTS_MAX { rel2[0].artifacts[i] = ExwArtifact.{artifact_id = EXWT_ID64, byte_count = EXW_INT_MAX, sha256 = EXWT_H5, target_platform = "macos-arm64"}; }
+  w = exw_release_v2_write(rel2[..], out[..]);
+  #assert w.err == ExwErr.ok && exwt_jcs_ok(cast(string) out[0..<w.len]);
+  relg2: [1] ExwReleaseV2;
+  #assert exw_release_v2_read(cast(string) out[0..<w.len], relg2[..], arena[..]) == ExwErr.ok;
+  w2 = exw_release_v2_write(relg2[..], out2[..]);
+  #assert w2.err == ExwErr.ok && cast(string) out2[0..<w2.len] == cast(string) out[0..<w.len];
+
+  rel2_ml := rel2;
+  rel2_ml[0].n_artifacts = 1;
+  rel2_ml[0].max_shadow_disagree_ppm = 0;
+  rel2_ml[0].published_at = 1;
+  rel2_ml[0].pq_alg = EXW_PQ_ALG_MLDSA65;
+  rel2_ml[0].pq_signer_pubkey = ml_pk;
+  rel2_ml[0].pq_signature = ml_sig;
+  w = exw_release_v2_write(rel2_ml[..], out[..]);
+  #assert w.err == ExwErr.ok && exw_release_v2_read(cast(string) out[0..<w.len], relg2[..], arena[..]) == ExwErr.ok;
+  #assert exw_release_v2_read("{", relg2[..], arena[..]) == ExwErr.truncated;
+  #assert exw_release_v2_read(cast(string) out[0..<w.len], relg2[..], arena[0..<10]) == ExwErr.truncated;
+  #assert exw_release_v2_read(cast(string) out[0..<w.len], relg2[..], arena[0..<160]) == ExwErr.truncated;
+
+  brel2 := [1] ExwReleaseV2.[rel2_ml[0]];
+  brel2[0].n_artifacts = 0; #assert exw_release_v2_write(brel2[..], out[..]).err == ExwErr.bounds;
+  brel2[0] = rel2_ml[0]; brel2[0].n_artifacts = EXW_ARTIFACTS_MAX + 1; #assert exw_release_v2_valid(brel2[..]) == ExwErr.bounds;
+  brel2[0] = rel2_ml[0]; brel2[0].artifacts[0].artifact_id = EXWT_ID65; #assert exw_release_v2_valid(brel2[..]) == ExwErr.bounds;
+  brel2[0] = rel2_ml[0]; brel2[0].channel = "nightly"; #assert exw_release_v2_valid(brel2[..]) == ExwErr.invalid_enum;
+  brel2[0] = rel2_ml[0]; brel2[0].checkpoint_sha256 = "x"; #assert exw_release_v2_valid(brel2[..]) == ExwErr.digest;
+  brel2[0] = rel2_ml[0]; brel2[0].lineage_sha256 = "x"; #assert exw_release_v2_valid(brel2[..]) == ExwErr.digest;
+  brel2[0] = rel2_ml[0]; brel2[0].max_shadow_disagree_ppm = -1; #assert exw_release_v2_valid(brel2[..]) == ExwErr.bounds;
+  brel2[0] = rel2_ml[0]; brel2[0].max_shadow_disagree_ppm = EXW_PPM_MAX + 1; #assert exw_release_v2_valid(brel2[..]) == ExwErr.bounds;
+  brel2[0] = rel2_ml[0]; brel2[0].min_client_version = EXWT_ID33; #assert exw_release_v2_valid(brel2[..]) == ExwErr.bounds;
+  brel2[0] = rel2_ml[0]; brel2[0].pq_alg = "ed25519"; #assert exw_release_v2_valid(brel2[..]) == ExwErr.invalid_enum;
+  brel2[0] = rel2_ml[0]; brel2[0].published_at = 0; #assert exw_release_v2_valid(brel2[..]) == ExwErr.bounds;
+  brel2[0] = rel2_ml[0]; brel2[0].published_at = EXW_INT_MAX + 1; #assert exw_release_v2_valid(brel2[..]) == ExwErr.bounds;
+  brel2[0] = rel2_ml[0]; brel2[0].release_id = EXWT_ID65; #assert exw_release_v2_valid(brel2[..]) == ExwErr.bounds;
+  brel2[0] = rel2_ml[0]; brel2[0].rollback_target_sha256 = "x"; #assert exw_release_v2_valid(brel2[..]) == ExwErr.digest;
+  brel2[0] = rel2_ml[0]; brel2[0].rollback_target_sha256 = EXWT_H1; #assert exw_release_v2_valid(brel2[..]) == ExwErr.invariant;
+  brel2[0] = rel2_ml[0]; brel2[0].signature = "x"; #assert exw_release_v2_valid(brel2[..]) == ExwErr.digest;
+  brel2[0] = rel2_ml[0]; brel2[0].signer_pubkey = "x"; #assert exw_release_v2_valid(brel2[..]) == ExwErr.digest;
+  brel2[0] = rel2_ml[0]; brel2[0].stage = ExwRolloutStage.unspecified; #assert exw_release_v2_valid(brel2[..]) == ExwErr.invalid_enum;
+
+  #assert exw_release_v2_read("{\"artifacts\":1,\"channel\":\"shadow\",\"checkpoint_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"lineage_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"max_shadow_disagree_ppm\":0,\"min_client_version\":\"1\",\"pq_alg\":\"slh-dsa-sha2-128s\",\"pq_signature\":\"aa\",\"pq_signer_pubkey\":\"bb\",\"published_at\":1,\"release_id\":\"r\",\"rollback_target_sha256\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"schema\":\"openagents.executor-release.v2\",\"signature\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"signer_pubkey\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"stage\":\"SHADOW\"}", relg2[..], arena[..]) == ExwErr.bounds;
+  #assert exw_release_v2_read("{\"artifacts\":[{\"bad\":1}],\"channel\":\"shadow\",\"checkpoint_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"lineage_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"max_shadow_disagree_ppm\":0,\"min_client_version\":\"1\",\"pq_alg\":\"slh-dsa-sha2-128s\",\"pq_signature\":\"aa\",\"pq_signer_pubkey\":\"bb\",\"published_at\":1,\"release_id\":\"r\",\"rollback_target_sha256\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"schema\":\"openagents.executor-release.v2\",\"signature\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"signer_pubkey\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"stage\":\"SHADOW\"}", relg2[..], arena[..]) == ExwErr.unknown_field;
+  jo: [1] Jo; ja: [4096] u8; jo_start(jo[..], ja[..]);
+  jo_put(jo[..], "{\"artifacts\":[");
+  for i: 0..<EXW_ARTIFACTS_MAX + 1 { if i > 0 { jo_put(jo[..], ","); } jo_put(jo[..], "{\"artifact_id\":\"a\",\"byte_count\":1,\"sha256\":\"5555555555555555555555555555555555555555555555555555555555555555\",\"target_platform\":\"portable\"}"); }
+  jo_put(jo[..], "],\"channel\":\"shadow\",\"checkpoint_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"lineage_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"max_shadow_disagree_ppm\":0,\"min_client_version\":\"1\",\"pq_alg\":\"slh-dsa-sha2-128s\",\"pq_signature\":\"aa\",\"pq_signer_pubkey\":\"bb\",\"published_at\":1,\"release_id\":\"r\",\"rollback_target_sha256\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"schema\":\"openagents.executor-release.v2\",\"signature\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"signer_pubkey\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"stage\":\"SHADOW\"}");
+  #assert exw_release_v2_read(jo_text(jo[..]), relg2[..], arena[..]) == ExwErr.bounds;
+  #assert exw_replay_verdict_v2_read("{\"expected_row\":[],\"first_divergent_step\":-1,\"observed_row\":[],\"receipt_digest\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"schema\":\"openagents.executor.replay-verdict.v2\",\"sig_alg\":\"bad\",\"signature\":\"01\",\"validator_device_ref\":\"d\",\"validator_pubkey\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"verdict\":\"EXACT_REPLAY\"}", rvg[..], arena[..]) == ExwErr.invalid_enum;
+  #assert exw_training_verdict_v2_read("{\"claim_digest\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"outlier_metrics\":{\"cosine_to_median_e6\":0,\"l2_norm_e6\":0,\"loss_delta_e6\":0,\"step_distance_ppb\":0},\"schema\":\"openagents.executor.training-verdict.v2\",\"sig_alg\":\"bad\",\"signature\":\"01\",\"tier_results\":[{\"outcome\":\"PASS\",\"tier\":0},{\"outcome\":\"PASS\",\"tier\":1},{\"outcome\":\"PASS\",\"tier\":2},{\"outcome\":\"PASS\",\"tier\":3},{\"outcome\":\"PASS\",\"tier\":4},{\"outcome\":\"SKIPPED\",\"tier\":5}],\"validator_device_ref\":\"d\",\"validator_pubkey\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"verdict\":\"ACCEPTED\"}", tvg[..], arena[..]) == ExwErr.invalid_enum;
+  #assert exw_payout_intent_v2_read("{\"amount_msat\":1,\"leg\":\"WORKER\",\"network\":\"bitcoin\",\"owner_policy_digest\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"payee_key_alg\":\"bad\",\"payee_pubkey\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"period_id\":\"2026-12-04\",\"receipt_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"schema\":\"openagents.executor.payout-intent.v2\",\"verdict_digest\":\"4444444444444444444444444444444444444444444444444444444444444444\"}", pig2[..], arena[..]) == ExwErr.invalid_enum;
+  #assert exw_release_v2_read("{\"artifacts\":[{\"artifact_id\":\"a\",\"byte_count\":1,\"sha256\":\"5555555555555555555555555555555555555555555555555555555555555555\",\"target_platform\":\"portable\"}],\"channel\":\"shadow\",\"checkpoint_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"lineage_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"max_shadow_disagree_ppm\":0,\"min_client_version\":\"1\",\"pq_alg\":\"bad\",\"pq_signature\":\"aa\",\"pq_signer_pubkey\":\"bb\",\"published_at\":1,\"release_id\":\"r\",\"rollback_target_sha256\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"schema\":\"openagents.executor-release.v2\",\"signature\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"signer_pubkey\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"stage\":\"SHADOW\"}", relg2[..], arena[..]) == ExwErr.invalid_enum;
+}

@@ -1,9 +1,8 @@
-// BIP-340 Schnorr signing helper for `openagents.executor-release.v1` manifests
-// (Executor W6.3, GitHub #13928).
-// Kept outside `#authority executor-release.coax` so verification & mutation
-// sweeps stay lightweight while CLI and E2E tools sign real secp256k1 releases.
-#load "executor-release.coax";
+// BIP-340 Schnorr + Post-Quantum (`SLH-DSA-SHA2-128s` / `ML-DSA-65`) signing helpers
+// for `openagents.executor-release.v1` and `openagents.executor-release.v2` manifests.
+#load "executor-release-verify.coax";
 #load "@coax/crypto/schnorr_sign.coax";
+#load "@coax/crypto/slh_dsa.coax";
 
 ersign_hex_ch :: (v: int) -> u8 #effects(all) {
   return ifx v < 10 then cast(u8) ('0' + v) else cast(u8) ('a' + (v - 10));
@@ -33,9 +32,19 @@ ersign_pubkey :: (secret: [] u8, out_pub_hex: [] u8) -> bool #effects(all) {
   return ok;
 }
 
+ersign_schnorr_msg :: (secret: [] u8, aux: [] u8, msg32: [] u8, out_sig_hex128: [] u8) -> bool #effects(all) {
+  work: [1] SignWork;
+  sig: [64] u8;
+  st := SIGN_MORE;
+  for _: 0..<16 {
+    st = schnorr_sign_step(secret, aux, msg32, work[..], sig[..], false);
+    if st != SIGN_MORE { break; }
+  }
+  if st != SIGN_DONE { return false; }
+  return ersign_hex(sig[..], out_sig_hex128[0..<128]);
+}
+
 // Sign an ExwRelease in place with real BIP-340 Schnorr using `secret` and `aux`.
-// Populates `out_pub_hex` (64 bytes), `out_sig_hex` (128 bytes), and binds
-// `r[0].signer_pubkey` and `r[0].signature` to those buffers.
 ersign_release :: (
   r: [] ExwRelease,
   secret: [] u8,
@@ -48,20 +57,103 @@ ersign_release :: (
   }
   if !ersign_pubkey(secret, out_pub_hex[0..<64]) { return false; }
   r[0].signer_pubkey = cast(string) out_pub_hex[0..<64];
-  // Temporary valid 128-hex placeholder while hashing non-signature fields.
   for i: 0..<128 { out_sig_hex[i] = '0'; }
   r[0].signature = cast(string) out_sig_hex[0..<128];
   msg: [32] u8;
   if !er_signing_digest(r, msg[..]) { return false; }
-  work: [1] SignWork;
-  sig: [64] u8;
-  st := SIGN_MORE;
-  for _: 0..<16 {
-    st = schnorr_sign_step(secret, aux, msg[..], work[..], sig[..], false);
-    if st != SIGN_MORE { break; }
-  }
-  if st != SIGN_DONE { return false; }
-  if !ersign_hex(sig[..], out_sig_hex[0..<128]) { return false; }
+  if !ersign_schnorr_msg(secret, aux, msg[..], out_sig_hex[0..<128]) { return false; }
   r[0].signature = cast(string) out_sig_hex[0..<128];
+  return true;
+}
+
+// Dual-sign an `ExwReleaseV2` in place with BIP-340 Schnorr + `SLH-DSA-SHA2-128s`.
+ersign_release_v2_slh128s :: (
+  r: [] ExwReleaseV2,
+  schnorr_secret32: [] u8,
+  schnorr_aux32: [] u8,
+  slh_pk32: [] u8,
+  slh_sk64: [] u8,
+  out_schnorr_pub64: [] u8,
+  out_schnorr_sig128: [] u8,
+  out_pq_pub64: [] u8,
+  out_pq_sig15712: [] u8
+) -> bool #effects(all) {
+  if r.count < 1 || schnorr_secret32.count != 32 || schnorr_aux32.count != 32 ||
+     slh_pk32.count != 32 || slh_sk64.count != 64 ||
+     out_schnorr_pub64.count < 64 || out_schnorr_sig128.count < 128 ||
+     out_pq_pub64.count < EXW_SLH128S_PK_HEX || out_pq_sig15712.count < EXW_SLH128S_SIG_HEX {
+    return false;
+  }
+  if !ersign_pubkey(schnorr_secret32, out_schnorr_pub64[0..<64]) { return false; }
+  if !ersign_hex(slh_pk32, out_pq_pub64[0..<64]) { return false; }
+
+  r[0].signer_pubkey = cast(string) out_schnorr_pub64[0..<64];
+  r[0].pq_alg = EXW_PQ_ALG_SLH128S;
+  r[0].pq_signer_pubkey = cast(string) out_pq_pub64[0..<64];
+  for i: 0..<128 { out_schnorr_sig128[i] = '0'; }
+  for i: 0..<EXW_SLH128S_SIG_HEX { out_pq_sig15712[i] = '0'; }
+  r[0].signature = cast(string) out_schnorr_sig128[0..<128];
+  r[0].pq_signature = cast(string) out_pq_sig15712[0..<EXW_SLH128S_SIG_HEX];
+
+  msg: [32] u8;
+  if !er_signing_digest_v2(r, msg[..]) { return false; }
+  if !ersign_schnorr_msg(schnorr_secret32, schnorr_aux32, msg[..], out_schnorr_sig128[0..<128]) { return false; }
+
+  ws: [1] SlhDsaWork;
+  pq_sig: [SLH_128S_SIG_BYTES] u8;
+  ctx_s := ER_RELEASE_V2_PQ_CTX;
+  ctx: [30] u8;
+  for i: 0..<30 { ctx[i] = ctx_s[i]; }
+  if !slh_sign_det(SLH_ALG_SHA2_128S, ws[..], slh_sk64, msg[..], ctx[..], pq_sig[..]) { return false; }
+  if !ersign_hex(pq_sig[..], out_pq_sig15712[0..<EXW_SLH128S_SIG_HEX]) { return false; }
+
+  r[0].signature = cast(string) out_schnorr_sig128[0..<128];
+  r[0].pq_signature = cast(string) out_pq_sig15712[0..<EXW_SLH128S_SIG_HEX];
+  return true;
+}
+
+// Dual-sign an `ExwReleaseV2` in place with BIP-340 Schnorr + `ML-DSA-65`.
+ersign_release_v2_mldsa65 :: (
+  r: [] ExwReleaseV2,
+  schnorr_secret32: [] u8,
+  schnorr_aux32: [] u8,
+  mldsa_pk1952: [] u8,
+  mldsa_sk4032: [] u8,
+  out_schnorr_pub64: [] u8,
+  out_schnorr_sig128: [] u8,
+  out_pq_pub3904: [] u8,
+  out_pq_sig6618: [] u8
+) -> bool #effects(all) {
+  if r.count < 1 || schnorr_secret32.count != 32 || schnorr_aux32.count != 32 ||
+     mldsa_pk1952.count != MLDSA65_PK_BYTES || mldsa_sk4032.count != MLDSA65_SK_BYTES ||
+     out_schnorr_pub64.count < 64 || out_schnorr_sig128.count < 128 ||
+     out_pq_pub3904.count < EXW_MLDSA65_PK_HEX || out_pq_sig6618.count < EXW_MLDSA65_SIG_HEX {
+    return false;
+  }
+  if !ersign_pubkey(schnorr_secret32, out_schnorr_pub64[0..<64]) { return false; }
+  if !ersign_hex(mldsa_pk1952, out_pq_pub3904[0..<EXW_MLDSA65_PK_HEX]) { return false; }
+
+  r[0].signer_pubkey = cast(string) out_schnorr_pub64[0..<64];
+  r[0].pq_alg = EXW_PQ_ALG_MLDSA65;
+  r[0].pq_signer_pubkey = cast(string) out_pq_pub3904[0..<EXW_MLDSA65_PK_HEX];
+  for i: 0..<128 { out_schnorr_sig128[i] = '0'; }
+  for i: 0..<EXW_MLDSA65_SIG_HEX { out_pq_sig6618[i] = '0'; }
+  r[0].signature = cast(string) out_schnorr_sig128[0..<128];
+  r[0].pq_signature = cast(string) out_pq_sig6618[0..<EXW_MLDSA65_SIG_HEX];
+
+  msg: [32] u8;
+  if !er_signing_digest_v2(r, msg[..]) { return false; }
+  if !ersign_schnorr_msg(schnorr_secret32, schnorr_aux32, msg[..], out_schnorr_sig128[0..<128]) { return false; }
+
+  ws: [1] MlDsaWork;
+  pq_sig: [MLDSA65_SIG_BYTES] u8;
+  ctx_s := ER_RELEASE_V2_PQ_CTX;
+  ctx: [30] u8;
+  for i: 0..<30 { ctx[i] = ctx_s[i]; }
+  if !mldsa65_sign_det(ws[..], mldsa_sk4032, msg[..], ctx[..], pq_sig[..]) { return false; }
+  if !ersign_hex(pq_sig[..], out_pq_sig6618[0..<EXW_MLDSA65_SIG_HEX]) { return false; }
+
+  r[0].signature = cast(string) out_schnorr_sig128[0..<128];
+  r[0].pq_signature = cast(string) out_pq_sig6618[0..<EXW_MLDSA65_SIG_HEX];
   return true;
 }

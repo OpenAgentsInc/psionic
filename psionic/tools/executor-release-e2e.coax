@@ -1,14 +1,22 @@
 // End-to-End Signed Executor Release Auto-Distribution, Ch 224 Shadow-to-Promote,
 // Degraded-Candidate Auto-Rollback & Tamper-Refusal Verifier (Executor W6.3, #13928).
+// tool.sh: release
 // tool.sh: run-steps 250000000
 #import "Basic";
 #load "@coax/sys/tool.coax";
 #load "../lib/peer/executor-release-sign.coax";
 #load "../lib/peer/executor-release-store.coax";
 
-e2e_write_rel :: (r: [] ExwRelease, path: string) -> bool {
+  e2e_write_rel :: (r: [] ExwRelease, path: string) -> bool {
   buf: [8192] u8;
   wo := exw_release_write(r, buf[..]);
+  if wo.err != ExwErr.ok { return false; }
+  return fs_replace_durable(path, cast(string) buf[0..<wo.len]);
+}
+
+e2e_write_rel_v2 :: (r: [] ExwReleaseV2, path: string) -> bool {
+  buf: [32768] u8;
+  wo := exw_release_v2_write(r, buf[..]);
   if wo.err != ExwErr.ok { return false; }
   return fs_replace_durable(path, cast(string) buf[0..<wo.len]);
 }
@@ -228,6 +236,110 @@ tool_main :: () -> int #export_c #effects(all) {
   print("STEP6_DASHBOARD_TRUTHFUL ok mainnet_msat=% regtest_msat=% simulated_excluded=% pylon_state=%\n",
         dash[0].paid_msat_bitcoin, dash[0].paid_msat_regtest, dash[0].excluded_simulated,
         cast(string) dash[0].pylon_state[0..<dash[0].pylon_state_n]);
+
+  // 8. Phase 2 Post-Quantum Hybrid `openagents.executor-release.v2`:
+  //    (a) ER_POLICY_REQUIRE_HYBRID_V2 refuses classical-only v1 manifests (`downgrade_refused`)
+  //    (b) Dual BIP-340 + SLH-DSA-SHA2-128s signing, 1-bit BIP-340 tamper refusal, 1-bit PQ tamper refusal, and Ch 224 shadow promote
+  //    (c) Dual BIP-340 + ML-DSA-65 signing, 1-bit PQ tamper refusal, and Ch 224 shadow promote
+  #assert ers_stage_signed_policy(ER_POLICY_REQUIRE_HYBRID_V2, home, m3_path, pl3_path, trusted[..], out_rel[..], arena[..], err_b[..]) == ErStatus.downgrade_refused;
+
+  slh_ws: [1] SlhDsaWork;
+  slh_seed: [48] u8; for i: 0..<48 { slh_seed[i] = cast,trunc(u8) (0x31 + i * 5); }
+  slh_pk: [32] u8; slh_sk: [64] u8;
+  #assert slh_keygen(SLH_ALG_SHA2_128S, slh_ws[..], slh_seed[..], slh_pk[..], slh_sk[..]);
+
+  ml_ws: [1] MlDsaWork;
+  ml_seed: [32] u8; for i: 0..<32 { ml_seed[i] = cast,trunc(u8) (0x55 + i * 3); }
+  ml_pk: [MLDSA65_PK_BYTES] u8; ml_sk: [MLDSA65_SK_BYTES] u8;
+  #assert mldsa65_keygen(ml_ws[..], ml_seed[..], ml_pk[..], ml_sk[..]);
+
+  r5_str := "openagents-executor-round5-pq-slh128s-promoted-adapter-v2";
+  r5_bytes: [57] u8; for i: 0..<57 { r5_bytes[i] = r5_str[i]; }
+  r5_sha_b: [64] u8;
+  r5_sha := ers_hex32(er_sha256(r5_bytes[..]), r5_sha_b[..]);
+  p_pl5: [600] u8; pl5_path := ers_path2(home, "/r5-pq-slh.bin", p_pl5[..]);
+  #assert fs_replace_durable(pl5_path, r5_str);
+
+  rel5: [1] ExwReleaseV2;
+  rel5[0] = ExwReleaseV2.{
+    n_artifacts = 1, channel = "shadow", checkpoint_sha256 = r5_sha, lineage_sha256 = r5_sha,
+    max_shadow_disagree_ppm = 250000, min_client_version = "2.0.0", published_at = 1796515200,
+    release_id = "exec-r5-pq-slh128s", rollback_target_sha256 = r1_sha, stage = ExwRolloutStage.shadow,
+  };
+  rel5[0].artifacts[0] = ExwArtifact.{ artifact_id = "adapter-r5-slh", byte_count = 57, sha256 = r5_sha, target_platform = "macos-arm64" };
+  sp5_b: [64] u8; ss5_b: [128] u8; pqp5_b: [64] u8; pqs5_b: [EXW_SLH128S_SIG_HEX] u8;
+  #assert ersign_release_v2_slh128s(rel5[..], sec_ok[..], aux[..], slh_pk[..], slh_sk[..], sp5_b[..], ss5_b[..], pqp5_b[..], pqs5_b[..]);
+  p_m5: [600] u8; m5_path := ers_path2(home, "/r5-pq-slh.manifest.json", p_m5[..]);
+  #assert e2e_write_rel_v2(rel5[..], m5_path);
+
+  ml_pk_hex_b: [EXW_MLDSA65_PK_HEX] u8;
+  #assert ersign_hex(ml_pk[..], ml_pk_hex_b[..]);
+  trusted_v2 := [2] ErTrustedSignerV2.[
+    ErTrustedSignerV2.{ schnorr_pubkey = pub_ok, pq_alg = EXW_PQ_ALG_SLH128S, pq_pubkey = cast(string) pqp5_b[..] },
+    ErTrustedSignerV2.{ schnorr_pubkey = pub_ok, pq_alg = EXW_PQ_ALG_MLDSA65, pq_pubkey = cast(string) ml_pk_hex_b[..] },
+  ];
+  out_rel2: [1] ExwReleaseV2; arena2: [32768] u8;
+
+  // 1-bit PQ signature flip on SLH-DSA-128s MUST fail even though BIP-340 signature is valid!
+  rel5_badpq := rel5;
+  pqs5_flip: [EXW_SLH128S_SIG_HEX] u8;
+  for i: 0..<EXW_SLH128S_SIG_HEX { pqs5_flip[i] = pqs5_b[i]; }
+  pqs5_flip[0] = ifx pqs5_flip[0] == '0' then cast(u8) '1' else cast(u8) '0';
+  rel5_badpq[0].pq_signature = cast(string) pqs5_flip[..];
+  p_m5b: [600] u8; m5b_path := ers_path2(home, "/r5-badpq.manifest.json", p_m5b[..]);
+  #assert e2e_write_rel_v2(rel5_badpq[..], m5b_path);
+  #assert ers_stage_signed_v2(home, m5b_path, pl5_path, trusted_v2[..], out_rel2[..], arena2[..], err_b[..]) == ErStatus.bad_signature;
+
+  // 1-bit BIP-340 flip on v2 MUST fail even though SLH-DSA-128s signature is valid!
+  rel5_badec := rel5;
+  ss5_flip: [128] u8;
+  for i: 0..<128 { ss5_flip[i] = ss5_b[i]; }
+  ss5_flip[0] = ifx ss5_flip[0] == '0' then cast(u8) '1' else cast(u8) '0';
+  rel5_badec[0].signature = cast(string) ss5_flip[..];
+  p_m5e: [600] u8; m5e_path := ers_path2(home, "/r5-badec.manifest.json", p_m5e[..]);
+  #assert e2e_write_rel_v2(rel5_badec[..], m5e_path);
+  #assert ers_stage_signed_v2(home, m5e_path, pl5_path, trusted_v2[..], out_rel2[..], arena2[..], err_b[..]) == ErStatus.bad_signature;
+
+  // Valid dual BIP-340 + SLH-DSA-128s -> stage -> Ch 224 shadow -> atomic promote!
+  #assert ers_stage_signed_v2(home, m5_path, pl5_path, trusted_v2[..], out_rel2[..], arena2[..], err_b[..]) == ErStatus.ok;
+  #assert ers_shadow_evaluate_v2(home, trusted_v2[..], clean_recs[..], qual_ok, 16, 0.10, 100, 0, 10, true, sres[..], err_b[..]) == ErStatus.ok;
+  #assert ers_load_state(home, st_chk[..]);
+  #assert cast(string) st_chk[0].active_sha[0..<st_chk[0].active_sha_n] == r5_sha;
+
+  // Dual BIP-340 + ML-DSA-65 release -> tamper refusal + Ch 224 shadow promote!
+  r6_str := "openagents-executor-round6-pq-mldsa65-promoted-adapter-v2";
+  r6_bytes: [57] u8; for i: 0..<57 { r6_bytes[i] = r6_str[i]; }
+  r6_sha_b: [64] u8;
+  r6_sha := ers_hex32(er_sha256(r6_bytes[..]), r6_sha_b[..]);
+  p_pl6: [600] u8; pl6_path := ers_path2(home, "/r6-pq-mldsa.bin", p_pl6[..]);
+  #assert fs_replace_durable(pl6_path, r6_str);
+
+  rel6: [1] ExwReleaseV2;
+  rel6[0] = ExwReleaseV2.{
+    n_artifacts = 1, channel = "shadow", checkpoint_sha256 = r6_sha, lineage_sha256 = r6_sha,
+    max_shadow_disagree_ppm = 250000, min_client_version = "2.0.0", published_at = 1796515300,
+    release_id = "exec-r6-pq-mldsa65", rollback_target_sha256 = r5_sha, stage = ExwRolloutStage.shadow,
+  };
+  rel6[0].artifacts[0] = ExwArtifact.{ artifact_id = "adapter-r6-mldsa", byte_count = 57, sha256 = r6_sha, target_platform = "macos-arm64" };
+  sp6_b: [64] u8; ss6_b: [128] u8; pqp6_b: [EXW_MLDSA65_PK_HEX] u8; pqs6_b: [EXW_MLDSA65_SIG_HEX] u8;
+  #assert ersign_release_v2_mldsa65(rel6[..], sec_ok[..], aux[..], ml_pk[..], ml_sk[..], sp6_b[..], ss6_b[..], pqp6_b[..], pqs6_b[..]);
+  p_m6: [600] u8; m6_path := ers_path2(home, "/r6-pq-mldsa.manifest.json", p_m6[..]);
+  #assert e2e_write_rel_v2(rel6[..], m6_path);
+
+  rel6_badpq := rel6;
+  pqs6_flip: [EXW_MLDSA65_SIG_HEX] u8;
+  for i: 0..<EXW_MLDSA65_SIG_HEX { pqs6_flip[i] = pqs6_b[i]; }
+  pqs6_flip[0] = ifx pqs6_flip[0] == '0' then cast(u8) '1' else cast(u8) '0';
+  rel6_badpq[0].pq_signature = cast(string) pqs6_flip[..];
+  p_m6b: [600] u8; m6b_path := ers_path2(home, "/r6-badpq.manifest.json", p_m6b[..]);
+  #assert e2e_write_rel_v2(rel6_badpq[..], m6b_path);
+  #assert ers_stage_signed_v2(home, m6b_path, pl6_path, trusted_v2[..], out_rel2[..], arena2[..], err_b[..]) == ErStatus.bad_signature;
+
+  #assert ers_stage_signed_v2(home, m6_path, pl6_path, trusted_v2[..], out_rel2[..], arena2[..], err_b[..]) == ErStatus.ok;
+  #assert ers_shadow_evaluate_v2(home, trusted_v2[..], clean_recs[..], qual_ok, 16, 0.10, 100, 0, 10, true, sres[..], err_b[..]) == ErStatus.ok;
+  #assert ers_load_state(home, st_chk[..]);
+  #assert cast(string) st_chk[0].active_sha[0..<st_chk[0].active_sha_n] == r6_sha;
+  print("STEP7_PQ_HYBRID_V2 ok v1_downgrade=refused slh128s_promoted=% mldsa65_promoted=% pq_tamper=refused ec_tamper=refused\n", r5_sha, r6_sha);
 
   // Clean up temp home
   _ = fs_remove(home);

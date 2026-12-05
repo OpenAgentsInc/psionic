@@ -16,7 +16,7 @@
 #load "@coax/sys/fs.coax";
 #load "@coax/sys/proc.coax";
 #load "@coax/sys/clock.coax";
-#load "executor-release.coax";
+#load "executor-release-verify.coax";
 #load "settled-feed.coax";
 
 ERS_MAX_PAYLOAD :: 262144;
@@ -128,6 +128,7 @@ ers_status_name :: (st: ErStatus) -> string #effects(all) {
   if st == ErStatus.shadow_disagreement { return "shadow_disagreement"; }
   if st == ErStatus.shadow_regression { return "shadow_regression"; }
   if st == ErStatus.h7_not_qualified { return "h7_not_qualified"; }
+  if st == ErStatus.downgrade_refused { return "downgrade_refused"; }
   return "exactness_failed";
 }
 
@@ -295,10 +296,11 @@ ers_init_active :: (home_in: string, payload: [] u8, out_sha: [] u8) -> bool #ef
   return true;
 }
 
-// Verify a signed `openagents.executor-release.v1` manifest and its compact delta payload,
+// Verify a signed `openagents.executor-release.v1` manifest under `policy` and its compact delta payload,
 // then stage into ~/.openagents/models/executor/<checkpoint_sha256>/adapter.bin without
-// modifying the active checkpoint. Refuses bad signature, untrusted key, or tampered SHA-256.
-ers_stage_signed :: (
+// modifying the active checkpoint. Refuses downgrade, bad signature, untrusted key, or tampered SHA-256.
+ers_stage_signed_policy :: (
+  policy: int,
   home_in: string,
   manifest_path: string,
   payload_path: string,
@@ -313,7 +315,7 @@ ers_stage_signed :: (
     _ = ers_copy_cstr(out_err, "cannot read manifest file");
     return ErStatus.bad_manifest;
   }
-  vst := er_verify_release(cast(string) raw_m[0..<mn], trusted_pubkeys, out_rel, arena);
+  vst := er_verify_release_policy(policy, cast(string) raw_m[0..<mn], trusted_pubkeys, out_rel, arena);
   if vst != ErStatus.ok {
     _ = ers_copy_cstr(out_err, ers_status_name(vst));
     return vst;
@@ -332,7 +334,6 @@ ers_stage_signed :: (
 
   hb: [1024] u8; home := ers_home(home_in, hb[..]);
   rel := out_rel[0];
-  // Stage verified compact delta under ~/.openagents/models/executor/<checkpoint_sha256>/adapter.bin
   mdb: [1400] u8;
   mdn := ers_cat(mdb[..], 0, home); mdn = ers_cat(mdb[..], mdn, "/.openagents/models/executor/"); mdn = ers_cat(mdb[..], mdn, rel.checkpoint_sha256);
   _ = fs_mkdir_all(cast(string) mdb[0..<mdn]);
@@ -341,7 +342,6 @@ ers_stage_signed :: (
     _ = ers_copy_cstr(out_err, "failed to persist staged payload");
     return ErStatus.bad_manifest;
   }
-  // Persist verified signed manifest under ~/.openagents/executor/staged/manifest.json
   sdb: [1400] u8; _ = fs_mkdir_all(ers_path2(home, "/.openagents/executor/staged", sdb[..]));
   smp: [1400] u8; sm_path := ers_path2(home, "/.openagents/executor/staged/manifest.json", smp[..]);
   if !fs_replace_durable(sm_path, cast(string) raw_m[0..<mn]) {
@@ -369,6 +369,189 @@ ers_stage_signed :: (
   st[0].shadow_cand_wrong = 0;
   st[0].updated_at = cxproc_wall_us() / 1000000;
   _ = ers_save_state(home, st[..]);
+  _ = ers_copy_cstr(out_err, "");
+  return ErStatus.ok;
+}
+
+ers_stage_signed :: (
+  home_in: string,
+  manifest_path: string,
+  payload_path: string,
+  trusted_pubkeys: [] string,
+  out_rel: [] ExwRelease,
+  arena: [] u8,
+  out_err: [] u8
+) -> ErStatus #effects(all) {
+  return ers_stage_signed_policy(ER_POLICY_READ_BOTH, home_in, manifest_path, payload_path, trusted_pubkeys, out_rel, arena, out_err);
+}
+
+// Verify a post-quantum dual-signed `openagents.executor-release.v2` manifest (`BIP-340` +
+// `SLH-DSA-SHA2-128s` or `ML-DSA-65`) and stage its SHA-256-verified compact delta payload.
+ers_stage_signed_v2 :: (
+  home_in: string,
+  manifest_path: string,
+  payload_path: string,
+  trusted_v2: [] ErTrustedSignerV2,
+  out_rel: [] ExwReleaseV2,
+  arena: [] u8,
+  out_err: [] u8
+) -> ErStatus #effects(all) {
+  raw_m: [32768] u8;
+  mn := fs_read(manifest_path, raw_m[..]);
+  if mn <= 0 {
+    _ = ers_copy_cstr(out_err, "cannot read v2 manifest file");
+    return ErStatus.bad_manifest;
+  }
+  vst := er_verify_release_v2(cast(string) raw_m[0..<mn], trusted_v2, out_rel, arena);
+  if vst != ErStatus.ok {
+    _ = ers_copy_cstr(out_err, ers_status_name(vst));
+    return vst;
+  }
+  raw_p: [ERS_MAX_PAYLOAD] u8;
+  pn := fs_read(payload_path, raw_p[..]);
+  if pn <= 0 {
+    _ = ers_copy_cstr(out_err, "cannot read payload file");
+    return ErStatus.bad_payload_size;
+  }
+  pst := er_verify_payload(out_rel[0].artifacts[0], raw_p[0..<pn]);
+  if pst != ErStatus.ok {
+    _ = ers_copy_cstr(out_err, ers_status_name(pst));
+    return pst;
+  }
+
+  hb: [1024] u8; home := ers_home(home_in, hb[..]);
+  rel := out_rel[0];
+  mdb: [1400] u8;
+  mdn := ers_cat(mdb[..], 0, home); mdn = ers_cat(mdb[..], mdn, "/.openagents/models/executor/"); mdn = ers_cat(mdb[..], mdn, rel.checkpoint_sha256);
+  _ = fs_mkdir_all(cast(string) mdb[0..<mdn]);
+  apb: [1400] u8; ap := ers_adapter_path(home, rel.checkpoint_sha256, apb[..]);
+  if !fs_replace_durable(ap, cast(string) raw_p[0..<pn]) {
+    _ = ers_copy_cstr(out_err, "failed to persist staged payload");
+    return ErStatus.bad_manifest;
+  }
+  sdb: [1400] u8; _ = fs_mkdir_all(ers_path2(home, "/.openagents/executor/staged", sdb[..]));
+  smp: [1400] u8; sm_path := ers_path2(home, "/.openagents/executor/staged/manifest-v2.json", smp[..]);
+  if !fs_replace_durable(sm_path, cast(string) raw_m[0..<mn]) {
+    _ = ers_copy_cstr(out_err, "failed to persist staged v2 manifest");
+    return ErStatus.bad_manifest;
+  }
+
+  st: [1] ErsState;
+  _ = ers_load_state(home, st[..]);
+  st[0].staged_sha_n = ers_copy_field(st[0].staged_sha[..], rel.checkpoint_sha256);
+  st[0].staged_art_sha_n = ers_copy_field(st[0].staged_art_sha[..], rel.artifacts[0].sha256);
+  st[0].staged_art_bytes = rel.artifacts[0].byte_count;
+  st[0].release_id_n = ers_copy_field(st[0].release_id[..], rel.release_id);
+  st[0].signer_pubkey_n = ers_copy_field(st[0].signer_pubkey[..], rel.signer_pubkey);
+  if st[0].rollback_sha_n == 0 {
+    st[0].rollback_sha_n = ers_copy_field(st[0].rollback_sha[..], rel.rollback_target_sha256);
+  }
+  st[0].channel_n = ers_copy_field(st[0].channel[..], "shadow");
+  st[0].shadow_verdict_n = ers_copy_field(st[0].shadow_verdict[..], "pending");
+  st[0].last_error_n = 0;
+  st[0].shadow_requests = 0;
+  st[0].shadow_joined = 0;
+  st[0].shadow_disagree = 0;
+  st[0].shadow_active_wrong = 0;
+  st[0].shadow_cand_wrong = 0;
+  st[0].updated_at = cxproc_wall_us() / 1000000;
+  _ = ers_save_state(home, st[..]);
+  _ = ers_copy_cstr(out_err, "");
+  return ErStatus.ok;
+}
+
+// Run Ch 224 shadow evaluation on a staged post-quantum dual-signed `openagents.executor-release.v2` manifest.
+ers_shadow_evaluate_v2 :: (
+  home_in: string,
+  trusted_v2: [] ErTrustedSignerV2,
+  records: [] ErShadowRecord,
+  qual: RpQual,
+  min_joined: int,
+  max_error_margin: f64,
+  canary_pct: int,
+  crash_bps: int,
+  max_crash_bps: int,
+  auto_promote: bool,
+  out_res: [] ErShadowResult,
+  out_err: [] u8
+) -> ErStatus #effects(all) {
+  st: [1] ErsState;
+  if !ers_load_state(home_in, st[..]) || st[0].staged_sha_n != 64 {
+    _ = ers_copy_cstr(out_err, "no staged release to shadow");
+    return ErStatus.bad_manifest;
+  }
+  hb: [1024] u8; home := ers_home(home_in, hb[..]);
+  smp: [1400] u8; sm_path := ers_path2(home, "/.openagents/executor/staged/manifest-v2.json", smp[..]);
+  raw_m: [32768] u8; mn := fs_read(sm_path, raw_m[..]);
+  if mn <= 0 {
+    _ = ers_copy_cstr(out_err, "staged v2 manifest missing");
+    return ErStatus.bad_manifest;
+  }
+  rel: [1] ExwReleaseV2; arena: [32768] u8;
+  vst := er_verify_release_v2(cast(string) raw_m[0..<mn], trusted_v2, rel[..], arena[..]);
+  if vst != ErStatus.ok {
+    _ = ers_copy_cstr(out_err, ers_status_name(vst));
+    return vst;
+  }
+  if !ers_verify_disk_adapter(home, rel[0].checkpoint_sha256, rel[0].artifacts[0].sha256) {
+    _ = ers_copy_cstr(out_err, "staged payload tampered on disk");
+    return ErStatus.bad_payload_sha256;
+  }
+
+  active_hex := ifx st[0].active_sha_n == 64 then cast(string) st[0].active_sha[0..<64] else rel[0].rollback_target_sha256;
+  rollback_hex := ifx st[0].active_sha_n == 64 then cast(string) st[0].active_sha[0..<64] else rel[0].rollback_target_sha256;
+  a32: [32] u8; c32: [32] u8;
+  if !er_unhex(active_hex, a32[..]) || !er_unhex(rel[0].checkpoint_sha256, c32[..]) {
+    _ = ers_copy_cstr(out_err, "invalid checkpoint hex");
+    return ErStatus.bad_manifest;
+  }
+
+  res := er_evaluate_shadow_v2(
+    rel[..],
+    ers_sha_id(active_hex),
+    ers_sha_id(rel[0].checkpoint_sha256),
+    ers_sha_id(rollback_hex),
+    a32, c32, records, qual, min_joined, max_error_margin, canary_pct, crash_bps, max_crash_bps
+  );
+  if out_res.count > 0 { out_res[0] = res; }
+
+  st[0].shadow_requests = res.report.requests;
+  st[0].shadow_joined = res.report.joined;
+  st[0].shadow_disagree = res.report.disagree;
+  st[0].shadow_active_wrong = res.report.active_wrong;
+  st[0].shadow_cand_wrong = res.report.candidate_wrong;
+  st[0].updated_at = cxproc_wall_us() / 1000000;
+
+  if res.action == ErAction.rollback {
+    st[0].active_sha_n = ers_copy_field(st[0].active_sha[..], rollback_hex);
+    st[0].staged_sha_n = 0;
+    st[0].staged_art_sha_n = 0;
+    st[0].staged_art_bytes = 0;
+    st[0].channel_n = ers_copy_field(st[0].channel[..], "rolled_back");
+    st[0].shadow_verdict_n = ers_copy_field(st[0].shadow_verdict[..], ers_status_name(res.status));
+    st[0].last_error_n = ers_copy_field(st[0].last_error[..], ers_status_name(res.status));
+    st[0].rollbacks += 1;
+    _ = ers_save_state(home, st[..]);
+    _ = ers_append_lineage(home, "auto_rollback_v2", rollback_hex, rel[0].checkpoint_sha256, rel[0].release_id, ers_status_name(res.status));
+    _ = ers_copy_cstr(out_err, ers_status_name(res.status));
+    return res.status;
+  }
+
+  if res.action == ErAction.hold {
+    st[0].shadow_verdict_n = ers_copy_field(st[0].shadow_verdict[..], ers_status_name(res.status));
+    st[0].last_error_n = ers_copy_field(st[0].last_error[..], ers_status_name(res.status));
+    _ = ers_save_state(home, st[..]);
+    _ = ers_copy_cstr(out_err, ers_status_name(res.status));
+    return res.status;
+  }
+
+  st[0].channel_n = ers_copy_field(st[0].channel[..], "canary");
+  st[0].shadow_verdict_n = ers_copy_field(st[0].shadow_verdict[..], "promote");
+  st[0].last_error_n = 0;
+  _ = ers_save_state(home, st[..]);
+  if auto_promote {
+    return ers_promote_staged(home, out_err);
+  }
   _ = ers_copy_cstr(out_err, "");
   return ErStatus.ok;
 }

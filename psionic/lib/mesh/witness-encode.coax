@@ -19,3 +19,32 @@ mw_encode :: (d:MwData,out:[]u8,work:[]u8)->Mw_PrivateReplayWitness {
     w=Mw_PrivateReplayWitness_set_version(w,MW_VERSION,out);
     return w;
 }
+
+mw_encode_v2 :: (d:MwDataV2,out:[]u8,work:[]u8)->Mw_PrivateReplayWitnessV2 {
+    w:=Mw_PrivateReplayWitnessV2_new();
+    w=Mw_PrivateReplayWitnessV2_set_receipt_event_json(w,d.receipt,out);
+    w=Mw_PrivateReplayWitnessV2_set_request_event_json(w,d.request_event,work);
+    w=Mw_PrivateReplayWitnessV2_set_result_event_json(w,d.result_event,out);
+    w=Mw_PrivateReplayWitnessV2_set_request_plaintext(w,d.request_plain,work);
+    w=Mw_PrivateReplayWitnessV2_set_result_plaintext(w,d.result,out);
+    w=Mw_PrivateReplayWitnessV2_set_request_message_keys_pqc(w,d.request_keys_pqc,work);
+    w=Mw_PrivateReplayWitnessV2_set_result_message_keys_pqc(w,d.result_keys_pqc,out);
+    w=Mw_PrivateReplayWitnessV2_set_checker_key_id(w,d.checker_kid,work);
+    w=Mw_PrivateReplayWitnessV2_set_model_identity(w,d.identity,out);
+    w=Mw_PrivateReplayWitnessV2_set_sample_byte(w,cast(u32)d.draw,work);
+    w=Mw_PrivateReplayWitnessV2_set_sample_threshold(w,cast(u32)d.threshold,out);
+    w=Mw_PrivateReplayWitnessV2_set_comparison_profile(w,d.profile,work);
+    w=Mw_PrivateReplayWitnessV2_set_maximum_distance_ppb(w,cast(u32)d.distance,out);
+    w=Mw_PrivateReplayWitnessV2_set_version(w,MW_VERSION_V2,work);
+    return w;
+}
+
+mw_seal_encode_v2_det :: (d:MwData,checker_pub1216:[]u8,checker_kid:u64,rand_req88:[]u8,rand_res88:[]u8,pqc_scratch2494:[]u8,out:[]u8,work:[]u8)->Mw_PrivateReplayWitnessV2 {
+    bad:Mw_PrivateReplayWitnessV2;bad.error=1;
+    if pqc_scratch2494.count<2*MW_KEYS_PQC_BYTES {return bad;}
+    req_pqc:=pqc_scratch2494[0..<MW_KEYS_PQC_BYTES];
+    res_pqc:=pqc_scratch2494[MW_KEYS_PQC_BYTES..<2*MW_KEYS_PQC_BYTES];
+    if !mw_seal_keys_v2_det(d,checker_pub1216,checker_kid,rand_req88,rand_res88,req_pqc,res_pqc) {return bad;}
+    d2:=MwDataV2.{ok=true,receipt=d.receipt,request_event=d.request_event,result_event=d.result_event,request_plain=d.request_plain,result=d.result,request_keys_pqc=req_pqc,result_keys_pqc=res_pqc,checker_kid=checker_kid,identity=d.identity,profile=d.profile,draw=d.draw,threshold=d.threshold,distance=d.distance};
+    return mw_encode_v2(d2,out,work);
+}

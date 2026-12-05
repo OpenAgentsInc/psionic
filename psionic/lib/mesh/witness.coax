@@ -2,10 +2,18 @@
 #load "types.coax";
 #load "selection.coax";
 #load "../fleet/protocol.coax";
+#load "@coax/crypto/pqc_envelope.coax";
+#load "@coax/crypto/sha256-kernel.coax";
 #authority;
 MW_VERSION :: "openagents.psionic.mesh-witness.v1";
+MW_VERSION_V2 :: "openagents.psionic.mesh-witness.v2";
 MW_PROFILE :: "centred-log-f64-max8-v1";
+MW_KEYS_RAW_BYTES :: 76;
+MW_KEYS_PQC_BYTES :: 1247;
+MW_AAD_BYTES :: 64;
 MwData :: struct {ok:bool;receipt:[]u8;request_event:[]u8;result_event:[]u8;request_plain:[]u8;result:[]u8;request_keys:[]u8;result_keys:[]u8;identity:string;profile:string;draw:int;threshold:int;distance:int;}
+MwDataV2 :: struct {ok:bool;receipt:[]u8;request_event:[]u8;result_event:[]u8;request_plain:[]u8;result:[]u8;request_keys_pqc:[]u8;result_keys_pqc:[]u8;checker_kid:u64;identity:string;profile:string;draw:int;threshold:int;distance:int;}
+MwOpenedV2 :: struct {ok:bool;data:MwData;request_keys:[76]u8;result_keys:[76]u8;}
 #load "../../tests/mesh21/witness_vectors.coax";
 #test "generated decoder preserves required fields and explicit zero" {
     a0:=MWF_GOOD;a1:=MWF_EDGE;a2:=MWF_EMPTY_RECEIPT_EVENT_JSON;a3:=MWF_EMPTY_REQUEST_EVENT_JSON;a4:=MWF_EMPTY_RESULT_EVENT_JSON;a5:=MWF_EMPTY_REQUEST_PLAINTEXT;a6:=MWF_EMPTY_RESULT_PLAINTEXT;a7:=MWF_BAD_IDENTITY;a8:=MWF_BAD_PROFILE;a9:=MWF_BAD_SAMPLE;a10:=MWF_BAD_LIMIT;a11:=MWF_BAD_VERSION;a12:=MWF_MISSING;a13:=MWF_UNKNOWN;
@@ -28,4 +36,165 @@ mw_decode :: (wire:[]u8)->MwData #export_c #effects(all) {
         request_plain=Mw_PrivateReplayWitness_get_request_plaintext(w).value,result=Mw_PrivateReplayWitness_get_result_plaintext(w).value,request_keys=Mw_PrivateReplayWitness_get_request_message_keys(w).value,result_keys=Mw_PrivateReplayWitness_get_result_message_keys(w).value,
         identity=Mw_PrivateReplayWitness_get_model_identity(w).value,profile=Mw_PrivateReplayWitness_get_comparison_profile(w).value,draw=cast(int)Mw_PrivateReplayWitness_get_sample_byte(w).value,threshold=cast(int)Mw_PrivateReplayWitness_get_sample_threshold(w).value,distance=cast(int)Mw_PrivateReplayWitness_get_maximum_distance_ppb(w).value};
     r.ok=mw_shape(r);return r;
+}
+
+mw_pqc_aad :: (receipt:[]u8,is_result:bool,out_aad:[]u8)->bool #effects(all) {
+    if receipt.count==0 || out_aad.count<MW_AAD_BYTES {return false;}
+    tag:="openagents.mesh.witness.v2.key:";
+    for i:0..<31 {out_aad[i]=tag[i];}
+    out_aad[31]=ifx is_result then cast(u8)'1' else cast(u8)'0';
+    dig:=S_hash(cast(string)receipt);
+    for w:0..<8 {
+        word:=dig.words[w];
+        out_aad[32+4*w]=cast,trunc(u8)(word>>24);
+        out_aad[33+4*w]=cast,trunc(u8)(word>>16);
+        out_aad[34+4*w]=cast,trunc(u8)(word>>8);
+        out_aad[35+4*w]=cast,trunc(u8)word;
+    }
+    return true;
+}
+
+mw_seal_keys_v2_det :: (d:MwData,checker_pub1216:[]u8,checker_kid:u64,rand_req88:[]u8,rand_res88:[]u8,out_req1247:[]u8,out_res1247:[]u8)->bool #export_c #effects(all) {
+    if !mw_shape(d) || d.request_keys.count!=MW_KEYS_RAW_BYTES || d.result_keys.count!=MW_KEYS_RAW_BYTES || checker_kid==0 || out_req1247.count<MW_KEYS_PQC_BYTES || out_res1247.count<MW_KEYS_PQC_BYTES {return false;}
+    aad_req:[MW_AAD_BYTES]u8;aad_res:[MW_AAD_BYTES]u8;
+    #assert mw_pqc_aad(d.receipt,false,aad_req[..]) && mw_pqc_aad(d.receipt,true,aad_res[..]);
+    if !pqc_envelope_seal_det(checker_pub1216,checker_kid,aad_req[..],d.request_keys,rand_req88,out_req1247[0..<MW_KEYS_PQC_BYTES]) {return false;}
+    return pqc_envelope_seal_det(checker_pub1216,checker_kid,aad_res[..],d.result_keys,rand_res88,out_res1247[0..<MW_KEYS_PQC_BYTES]);
+}
+
+mw_shape_v2 :: (d:MwDataV2)->bool #effects(all) {
+    return d.receipt.count>0 && d.request_event.count>0 && d.result_event.count>0 && d.request_plain.count>0 && d.result.count>0 && d.request_keys_pqc.count==MW_KEYS_PQC_BYTES && d.result_keys_pqc.count==MW_KEYS_PQC_BYTES && d.checker_kid!=0 && pb_identity(d.identity) && d.profile==MW_PROFILE && ms_selected(d.draw,d.threshold) && d.distance>=0 && d.distance<=1000000000;
+}
+
+mw_decode_v2 :: (wire:[]u8)->MwDataV2 #export_c #effects(all) {
+    bad:MwDataV2;w:=Mw_PrivateReplayWitnessV2_decode_minimal(wire);if w.error!=0 {return bad;}
+    if !Mw_PrivateReplayWitnessV2_unknown(w,0).done || Mw_PrivateReplayWitnessV2_get_version(w).value!=MW_VERSION_V2 {return bad;}
+    r:=MwDataV2.{receipt=Mw_PrivateReplayWitnessV2_get_receipt_event_json(w).value,request_event=Mw_PrivateReplayWitnessV2_get_request_event_json(w).value,result_event=Mw_PrivateReplayWitnessV2_get_result_event_json(w).value,
+        request_plain=Mw_PrivateReplayWitnessV2_get_request_plaintext(w).value,result=Mw_PrivateReplayWitnessV2_get_result_plaintext(w).value,request_keys_pqc=Mw_PrivateReplayWitnessV2_get_request_message_keys_pqc(w).value,result_keys_pqc=Mw_PrivateReplayWitnessV2_get_result_message_keys_pqc(w).value,
+        checker_kid=Mw_PrivateReplayWitnessV2_get_checker_key_id(w).value,identity=Mw_PrivateReplayWitnessV2_get_model_identity(w).value,profile=Mw_PrivateReplayWitnessV2_get_comparison_profile(w).value,draw=cast(int)Mw_PrivateReplayWitnessV2_get_sample_byte(w).value,threshold=cast(int)Mw_PrivateReplayWitnessV2_get_sample_threshold(w).value,distance=cast(int)Mw_PrivateReplayWitnessV2_get_maximum_distance_ppb(w).value};
+    r.ok=mw_shape_v2(r);return r;
+}
+
+mw_open_v2 :: (wire:[]u8,checker_dk2432:[]u8,expected_kid:u64,out:[]MwOpenedV2)->bool #export_c #effects(all) {
+    if out.count<1 {return false;}
+    out[0]=MwOpenedV2.{};
+    d2:=mw_decode_v2(wire);
+    if !d2.ok || d2.checker_kid!=expected_kid {return false;}
+    aad_req:[MW_AAD_BYTES]u8;aad_res:[MW_AAD_BYTES]u8;
+    #assert mw_pqc_aad(d2.receipt,false,aad_req[..]) && mw_pqc_aad(d2.receipt,true,aad_res[..]);
+    req_k:[MW_KEYS_RAW_BYTES]u8;res_k:[MW_KEYS_RAW_BYTES]u8;
+    defer {secure_zero(req_k[..]);secure_zero(res_k[..]);} // mutant: equivalent (erases dead stack-local key buffers before return)
+    if !pqc_envelope_open(checker_dk2432,expected_kid,aad_req[..],d2.request_keys_pqc,req_k[..]) {return false;}
+    if !pqc_envelope_open(checker_dk2432,expected_kid,aad_res[..],d2.result_keys_pqc,res_k[..]) {return false;}
+    for i:0..<MW_KEYS_RAW_BYTES {out[0].request_keys[i]=req_k[i];out[0].result_keys[i]=res_k[i];}
+    out[0].data=MwData.{ok=true,receipt=d2.receipt,request_event=d2.request_event,result_event=d2.result_event,request_plain=d2.request_plain,result=d2.result,request_keys=out[0].request_keys[..],result_keys=out[0].result_keys[..],identity=d2.identity,profile=d2.profile,draw=d2.draw,threshold=d2.threshold,distance=d2.distance};
+    out[0].ok=true;
+    return true;
+}
+
+mw_open_v2_seed :: (wire:[]u8,seed96:[]u8,expected_kid:u64,out:[]MwOpenedV2)->bool #export_c #effects(all) {
+    if seed96.count!=PQC_KEM768_SEED_SK_BYTES {return false;}
+    pub:[PQC_KEM768_PUB_BYTES]u8;dk:[PQC_KEM768_DK_BYTES]u8;
+    defer {secure_zero(dk[..]);#assert crypto_zeroed(dk[..]);} // mutant: equivalent (erases dead stack-local KEM decapsulation key before return)
+    #assert pqc_kem768_keygen(seed96,pub[..],dk[..]);
+    return mw_open_v2(wire,dk[..],expected_kid,out);
+}
+
+#load "../../tests/mesh21/witness_v2_test_helper.coax" #test;
+
+#test "PrivateReplayWitnessV2 pqc_envelope seal, binary roundtrip, open, role-swap & tamper refusals" #steps 800000000 {
+    a0:=MWF_GOOD;
+    d1:=mw_decode(a0[..]);
+    #assert d1.ok;
+    d1.request_keys[0]=0x5a;
+    d1.result_keys[0]=0xa5;
+
+    seed96:[96]u8;rand_req:[88]u8;rand_res:[88]u8;
+    for i:0..<96 {seed96[i]=cast,trunc(u8)(i*19+5);}
+    for i:0..<88 {rand_req[i]=cast,trunc(u8)(i*29+11);rand_res[i]=cast,trunc(u8)(i*37+17);}
+    pub:[PQC_KEM768_PUB_BYTES]u8;dk:[PQC_KEM768_DK_BYTES]u8;
+    #assert pqc_kem768_keygen(seed96[..],pub[..],dk[..]);
+
+    aad0:[MW_AAD_BYTES]u8;aad1:[MW_AAD_BYTES]u8;
+    #assert !mw_pqc_aad(d1.receipt[0..<0],false,aad0[..]);
+    #assert !mw_pqc_aad(d1.receipt,false,aad0[0..<63]);
+    #assert mw_pqc_aad(d1.receipt,false,aad0[..]) && mw_pqc_aad(d1.receipt,true,aad1[..]);
+    want_prefix:="openagents.mesh.witness.v2.key:0";
+    want_sha:=[32]u8.[0x45,0x43,0x49,0xe4,0x22,0xf0,0x52,0x97,0x19,0x1e,0xad,0x13,0xe2,0x1d,0x3d,0xb5,0x20,0xe5,0xab,0xef,0x52,0x05,0x5e,0x49,0x64,0xb8,0x2f,0xb2,0x13,0xf5,0x93,0xa1];
+    #assert cast(string)aad0[0..<32]==want_prefix && aad1[31]=='1' && cb_ct_equal(aad0[32..<64],want_sha[..])==CB_MAX64 && cb_ct_equal(aad1[32..<64],want_sha[..])==CB_MAX64;
+    other_rcpt:=[1]u8.[115];aad_other:[MW_AAD_BYTES]u8;
+    #assert mw_pqc_aad(other_rcpt[..],false,aad_other[..]) && cb_ct_equal(aad0[32..<64],aad_other[32..<64])==0;
+
+    kid:u64=0x2026120400000009;
+    req_pqc:[MW_KEYS_PQC_BYTES]u8;res_pqc:[MW_KEYS_PQC_BYTES]u8;
+    bad_d:=d1;bad_d.distance=-1;
+    #assert !mw_seal_keys_v2_det(bad_d,pub[..],kid,rand_req[..],rand_res[..],req_pqc[..],res_pqc[..]);
+    bad_d=d1;bad_d.request_keys=d1.request_keys[0..<75];
+    #assert !mw_seal_keys_v2_det(bad_d,pub[..],kid,rand_req[..],rand_res[..],req_pqc[..],res_pqc[..]);
+    bad_d=d1;bad_d.result_keys=d1.result_keys[0..<75];
+    #assert !mw_seal_keys_v2_det(bad_d,pub[..],kid,rand_req[..],rand_res[..],req_pqc[..],res_pqc[..]);
+    #assert !mw_seal_keys_v2_det(d1,pub[..],0,rand_req[..],rand_res[..],req_pqc[..],res_pqc[..]);
+    #assert !mw_seal_keys_v2_det(d1,pub[..],kid,rand_req[..],rand_res[..],req_pqc[0..<1246],res_pqc[..]);
+    #assert !mw_seal_keys_v2_det(d1,pub[..],kid,rand_req[..],rand_res[..],req_pqc[..],res_pqc[0..<1246]);
+    #assert !mw_seal_keys_v2_det(d1,pub[0..<100],kid,rand_req[..],rand_res[..],req_pqc[..],res_pqc[..]);
+    #assert !mw_seal_keys_v2_det(d1,pub[..],kid,rand_req[..],rand_res[0..<10],req_pqc[..],res_pqc[..]);
+    #assert mw_seal_keys_v2_det(d1,pub[..],kid,rand_req[..],rand_res[..],req_pqc[..],res_pqc[..]);
+
+    enc:[8192]u8;
+    wn:=mwt_pack_v2(d1,req_pqc[..],res_pqc[..],kid,MW_VERSION_V2,enc[..]);
+    wire:=enc[0..<wn];
+
+    d2:=mw_decode_v2(wire);
+    #assert d2.ok && d2.checker_kid==kid && d2.request_keys_pqc.count==MW_KEYS_PQC_BYTES && d2.result_keys_pqc.count==MW_KEYS_PQC_BYTES;
+    #assert !mw_decode_v2(wire[0..<0]).ok;
+    enc_badv:[8192]u8;wn_bv:=mwt_pack_v2(d1,req_pqc[..],res_pqc[..],kid,MW_VERSION,enc_badv[..]);
+    #assert !mw_decode_v2(enc_badv[0..<wn_bv]).ok;
+    // Unknown trailing field rejected
+    unk:[8200]u8;for i:0..<wn {unk[i]=wire[i];}
+    unk[wn]=0x98;unk[wn+1]=0x06;unk[wn+2]=0x01;
+    #assert !mw_decode_v2(unk[0..<wn+3]).ok;
+
+    // Shape v2 boundary checks
+    s2:=d2;s2.receipt=d2.receipt[0..<0];#assert !mw_shape_v2(s2);
+    s2=d2;s2.request_event=d2.request_event[0..<0];#assert !mw_shape_v2(s2);
+    s2=d2;s2.result_event=d2.result_event[0..<0];#assert !mw_shape_v2(s2);
+    s2=d2;s2.request_plain=d2.request_plain[0..<0];#assert !mw_shape_v2(s2);
+    s2=d2;s2.result=d2.result[0..<0];#assert !mw_shape_v2(s2);
+    s2=d2;s2.request_keys_pqc=d2.request_keys_pqc[0..<1246];#assert !mw_shape_v2(s2);
+    s2=d2;s2.result_keys_pqc=d2.result_keys_pqc[0..<1246];#assert !mw_shape_v2(s2);
+    s2=d2;s2.checker_kid=0;#assert !mw_shape_v2(s2);
+    s2=d2;s2.identity="bad";#assert !mw_shape_v2(s2);
+    s2=d2;s2.profile="other";#assert !mw_shape_v2(s2);
+    s2=d2;s2.draw=1;#assert !mw_shape_v2(s2);
+    s2=d2;s2.distance=-1;#assert !mw_shape_v2(s2);
+    s2=d2;s2.distance=1000000001;#assert !mw_shape_v2(s2);
+    s2=d2;s2.distance=1000000000;#assert mw_shape_v2(s2);
+
+    // Open with dk and seed96
+    opened:[1]MwOpenedV2;
+    #assert !mw_open_v2(wire,dk[..],kid,opened[0..<0]);
+    #assert !mw_open_v2(wire[0..<0],dk[..],kid,opened[..]) && !opened[0].ok;
+    bad_prof_d:=d1;bad_prof_d.profile="other";
+    enc_bp:[8192]u8;wn_bp:=mwt_pack_v2(bad_prof_d,req_pqc[..],res_pqc[..],kid,MW_VERSION_V2,enc_bp[..]);
+    #assert !mw_open_v2(enc_bp[0..<wn_bp],dk[..],kid,opened[..]) && !opened[0].ok;
+    #assert !mw_open_v2(wire,dk[..],kid+1,opened[..]) && !opened[0].ok;
+    #assert mw_open_v2(wire,dk[..],kid,opened[..]) && opened[0].ok && opened[0].data.ok;
+    #assert cb_ct_equal(opened[0].data.request_keys,d1.request_keys)==CB_MAX64;
+    #assert cb_ct_equal(opened[0].data.result_keys,d1.result_keys)==CB_MAX64;
+    #assert opened[0].data.identity==d1.identity && opened[0].data.profile==d1.profile && opened[0].data.threshold==d1.threshold;
+
+    opened_seed:[1]MwOpenedV2;
+    #assert !mw_open_v2_seed(wire,seed96[0..<95],kid,opened_seed[..]);
+    #assert mw_open_v2_seed(wire,seed96[..],kid,opened_seed[..]) && opened_seed[0].ok;
+    #assert cb_ct_equal(opened_seed[0].data.request_keys,d1.request_keys)==CB_MAX64;
+    #assert cb_ct_equal(opened_seed[0].data.result_keys,d1.result_keys)==CB_MAX64;
+
+    // Swapping request_keys_pqc and result_keys_pqc MUST fail role-bound AAD!
+    enc_swap:[8192]u8;wn_sw:=mwt_pack_v2(d1,res_pqc[..],req_pqc[..],kid,MW_VERSION_V2,enc_swap[..]);
+    #assert !mw_open_v2(enc_swap[0..<wn_sw],dk[..],kid,opened[..]) && !opened[0].ok;
+
+    // Corrupting result_keys_pqc only (after request_keys_pqc succeeds) MUST fail & zeroize opened[0]
+    bad_res:=res_pqc;bad_res[MW_KEYS_PQC_BYTES-1]^=1;
+    enc_bres:[8192]u8;wn_br:=mwt_pack_v2(d1,req_pqc[..],bad_res[..],kid,MW_VERSION_V2,enc_bres[..]);
+    #assert !mw_open_v2(enc_bres[0..<wn_br],dk[..],kid,opened[..]) && !opened[0].ok && crypto_zeroed(opened[0].request_keys[..]);
 }

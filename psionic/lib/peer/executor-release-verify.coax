@@ -1,0 +1,66 @@
+// Composite BIP-340 Schnorr + Post-Quantum (`SLH-DSA-SHA2-128s` / `ML-DSA-65`)
+// manifest verification wrappers over `#authority executor-release.coax`.
+//
+// Free of `schnorr_sign.coax` (`secp_mult_base_web.coax`) so `executor-release-store.coax`
+// and all callers compile within the standard 100k `#run_steps` budget.
+#load "executor-release.coax";
+#load "@coax/crypto/schnorr_fast.coax";
+#load "@coax/crypto/ml_dsa.coax";
+
+// Verify a signed `openagents.executor-release.v1` JSON manifest under `policy`.
+er_verify_release_policy :: (
+  policy: int,
+  raw_manifest: string,
+  trusted: [] string,
+  out_rel: [] ExwRelease,
+  arena: [] u8
+) -> ErStatus #export_c #effects(all) {
+  msg: [32] u8;
+  pub: [32] u8;
+  sig: [64] u8;
+  pre := er_parse_and_digest_v1(policy, raw_manifest, trusted, out_rel, arena, msg[..], pub[..], sig[..]);
+  if pre != ErStatus.ok { return pre; }
+  return er_finalize_verify_v1(pre, schnorr_fast_verify_vartime(msg[..], pub[..], sig[..]));
+}
+
+// Backwards-compatible v1 verifier (`ER_POLICY_READ_BOTH`).
+er_verify_release :: (
+  raw_manifest: string,
+  trusted: [] string,
+  out_rel: [] ExwRelease,
+  arena: [] u8
+) -> ErStatus #export_c #effects(all) {
+  return er_verify_release_policy(ER_POLICY_READ_BOTH, raw_manifest, trusted, out_rel, arena);
+}
+
+// Verify a post-quantum dual-signed `openagents.executor-release.v2` JSON manifest:
+// BOTH BIP-340 Schnorr AND the pinned PQ algorithm (`slh-dsa-sha2-128s` or `ml-dsa-65`) MUST pass.
+er_verify_release_v2 :: (
+  raw_manifest: string,
+  trusted: [] ErTrustedSignerV2,
+  out_rel: [] ExwReleaseV2,
+  arena: [] u8
+) -> ErStatus #export_c #effects(all) {
+  msg: [32] u8;
+  pub: [32] u8;
+  sig: [64] u8;
+  pre := er_parse_and_digest_v2(raw_manifest, trusted, out_rel, arena, msg[..], pub[..], sig[..]);
+  if pre != ErStatus.ok { return pre; }
+
+  schnorr_ok := schnorr_fast_verify_vartime(msg[..], pub[..], sig[..]);
+  mldsa_ok := false;
+  if schnorr_ok && out_rel[0].pq_alg == EXW_PQ_ALG_MLDSA65 {
+    ml_ws: [1] MlDsaWork;
+    ml_pk: [MLDSA65_PK_BYTES] u8;
+    ml_sig: [MLDSA65_SIG_BYTES] u8;
+    ctx_s := ER_RELEASE_V2_PQ_CTX;
+    ctx: [30] u8;
+    for i: 0..<30 { ctx[i] = ctx_s[i]; }
+    if er_unhex(out_rel[0].pq_signer_pubkey, ml_pk[..]) && er_unhex(out_rel[0].pq_signature, ml_sig[..]) {
+      mldsa_ok = mldsa65_verify(ml_ws[..], ml_pk[..], msg[..], ctx[..], ml_sig[..]);
+    }
+  }
+
+  slh_ws: [1] SlhDsaWork;
+  return er_finalize_verify_v2(out_rel, msg[..], schnorr_ok, mldsa_ok, slh_ws[..]);
+}

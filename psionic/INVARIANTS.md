@@ -1,6 +1,48 @@
 # Invariants — psionic/INVARIANTS.md
 
-> Scope: Psionic ML, tensors, kernels, models, serving, Pylon, robotics, ASR (85 invariants). Indexed from root [INVARIANTS.md](../INVARIANTS.md).
+> Scope: Psionic ML, tensors, kernels, models, serving, Pylon, robotics, ASR (86 invariants). Indexed from root [INVARIANTS.md](../INVARIANTS.md).
+
+## Post-quantum executor releases, settlement verdicts, mesh witnesses, and GPU SHA-256 kernels refuse classical downgrade and fault mismatch
+
+`openagents.executor-release.v2` (`proto/openagents/executor/v1alpha1/release.proto`,
+`psionic/lib/executor-wire.coax`, `psionic/lib/peer/executor-release{,-verify,-sign,-store}.coax`)
+requires dual classical `BIP-340` (`secp256k1` Schnorr) and post-quantum
+`SLH-DSA-SHA2-128s` (`7,856 B` / `15,712` hex) or `ML-DSA-65` (`3,309 B` / `6,618`
+hex) signatures over the canonical domain-separated manifest payload under context
+`"openagents.executor-release.v2"`. Under `ER_POLICY_REQUIRE_HYBRID_V2` (and
+`executor-release-store` v2 promotion), `v1` single-signature manifests and any
+`v2` manifest with either signature missing, malformed, or tampered are refused
+without promotion.
+
+`psionic/lib/peer/executor-settlement.coax` (`#authority`) admits 32-byte (`64`
+hex) `SHRINCS` and `SLH-DSA-SHA2-128s` validator/payee public keys alongside
+widened replay/training verdict signatures (`1,318` hex stateful `SHRINCS`,
+`8,642` hex stateless `SHRINCS`, `15,712` hex `SLH-DSA-SHA2-128s`) under context
+`"openagents.executor.verdict.v2"`, preserving versioned `v1` compatibility
+without mutating existing wire contracts in place. `PrivateReplayWitnessV2`
+(`proto/openagents/psionic/mesh/v1alpha1/witness.proto`,
+`psionic/lib/mesh/witness{,-encode}.coax`) seals private replay witness payloads in
+`pqc_envelope` (`hybrid-x25519-mlkem768-xchacha20poly1305`) bound to the manifest
+digest AAD and refuses truncated, classical-only, or wrong-AAD envelopes.
+
+`psionic/lib/device/pq-sha256-kernels.coax` (`#authority`, single Coax source
+lowered via `coax metal-compute --release` and `coax cuda --release`) and
+`psionic/lib/device/pq-sha256-plan.coax` (`#authority`), paired with thin C11
+host wrappers `psionic/platform/pq-hash-{metal,cuda}.{h,c}`, accelerate
+`SLH-DSA-SHA2-128s` (`57,344` FORS leaves + `125,440` WOTS+ chains in one
+submission) and `ConnectBlock` batch stateful `SHRINCS` WOTS+ verification
+bit-for-bit identically to `slh_dsa-kernel.coax` and `shrincs.coax`: missing
+Metal/CUDA devices or drivers return `PM_ABSENT` / `PC_ABSENT` with zero silent
+CPU fallback, and `pqp_slh128s_sign_finalize` zeroizes `sig_out` and refuses if
+the GPU-computed top XMSS root disagrees with `sk[48..<64]`.
+
+Check: `./coax/web/tool.sh psionic/lib/executor-wire-goldens.coax`,
+`./coax/web/tool.sh psionic/tools/executor-release-e2e.coax`,
+`./coax/web/tool.sh psionic/tools/executor-settle-e2e.coax`,
+`psionic/tests/check_pq_hash_device.sh`, and
+`./coax/bin/coax mutate` on `executor-wire.coax`, `witness.coax`,
+`pq-sha256-kernels.coax`, `pq-sha256-plan.coax`, `executor-settlement.coax`, and
+`executor-release.coax` (zero surviving mutants).
 
 ## Cloud TPU admission, StableHLO emission, and PJRT host refuse cleanly without CPU fallback
 

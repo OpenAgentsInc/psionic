@@ -23,8 +23,22 @@ EXW_SCHEMA_TRAINING_CLAIM :: "openagents.executor.training-claim.v1alpha1";
 EXW_SCHEMA_TRAINING_VERDICT :: "openagents.executor.training-verdict.v1alpha1";
 EXW_SCHEMA_CHECKPOINT_LINEAGE :: "openagents.executor.checkpoint-lineage.v1alpha1";
 EXW_SCHEMA_PAYOUT_INTENT :: "openagents.executor.payout-intent.v1alpha1";
+EXW_SCHEMA_PAYOUT_INTENT_V2 :: "openagents.executor.payout-intent.v2";
 EXW_SCHEMA_SETTLEMENT_RECEIPT :: "openagents.executor.settlement-receipt.v1alpha1";
 EXW_SCHEMA_RELEASE :: "openagents.executor-release.v1";
+EXW_SCHEMA_RELEASE_V2 :: "openagents.executor-release.v2";
+EXW_SCHEMA_REPLAY_VERDICT_V2 :: "openagents.executor.replay-verdict.v2";
+EXW_SCHEMA_TRAINING_VERDICT_V2 :: "openagents.executor.training-verdict.v2";
+
+EXW_PQ_ALG_SHRINCS :: "shrincs";
+EXW_PQ_ALG_SLH128S :: "slh-dsa-sha2-128s";
+EXW_PQ_ALG_MLDSA65 :: "ml-dsa-65";
+EXW_SHRINCS_STATEFUL_HEX :: 1318;
+EXW_SHRINCS_STATELESS_HEX :: 8642;
+EXW_SLH128S_SIG_HEX :: 15712;
+EXW_SLH128S_PK_HEX :: 64;
+EXW_MLDSA65_SIG_HEX :: 6618;
+EXW_MLDSA65_PK_HEX :: 3904;
 
 EXW_JSON_MAX :: 65536;
 EXW_INT_MAX :: 9007199254740991;
@@ -260,6 +274,63 @@ ExwRelease :: struct {
   stage: ExwRolloutStage;
 }
 
+ExwReplayVerdictV2 :: struct {
+  expected_row: [EXW_ROW_MAX] int;
+  n_expected: int;
+  first_divergent_step: int;
+  observed_row: [EXW_ROW_MAX] int;
+  n_observed: int;
+  receipt_digest: string;
+  sig_alg: string;
+  signature: string;
+  validator_device_ref: string;
+  validator_pubkey: string;
+  verdict: ExwReplayOutcome;
+}
+
+ExwTrainingVerdictV2 :: struct {
+  claim_digest: string;
+  outlier_metrics: ExwOutlierMetrics;
+  sig_alg: string;
+  signature: string;
+  tier_results: [EXW_TIERS] ExwTierResult;
+  n_tiers: int;
+  validator_device_ref: string;
+  validator_pubkey: string;
+  verdict: ExwWindowVerdict;
+}
+
+ExwPayoutIntentV2 :: struct {
+  amount_msat: int;
+  leg: ExwPayoutLeg;
+  network: string;
+  owner_policy_digest: string;
+  payee_key_alg: string;
+  payee_pubkey: string;
+  period_id: string;
+  receipt_digest: string;
+  verdict_digest: string;
+}
+
+ExwReleaseV2 :: struct {
+  artifacts: [EXW_ARTIFACTS_MAX] ExwArtifact;
+  n_artifacts: int;
+  channel: string;
+  checkpoint_sha256: string;
+  lineage_sha256: string;
+  max_shadow_disagree_ppm: int;
+  min_client_version: string;
+  pq_alg: string;
+  pq_signature: string;
+  pq_signer_pubkey: string;
+  published_at: int;
+  release_id: string;
+  rollback_target_sha256: string;
+  signature: string;
+  signer_pubkey: string;
+  stage: ExwRolloutStage;
+}
+
 // ---- Shared primitives ----
 
 exw_err_name :: (e: ExwErr) -> string #effects(all) {
@@ -305,6 +376,45 @@ exw_check_hex :: (s: string, want: int) -> ExwErr #effects(all) {
   if exw_secret_prefix(s) { return ExwErr.secret; }
   if !exw_hex(s, want) { return ExwErr.digest; }
   return ExwErr.ok;
+}
+
+exw_pq_verdict_alg_ok :: (alg: string) -> bool #effects(all) {
+  return alg == EXW_PQ_ALG_SHRINCS || alg == EXW_PQ_ALG_SLH128S;
+}
+
+exw_check_verdict_pq_sig :: (alg: string, sig: string) -> ExwErr #effects(all) {
+  if exw_secret_prefix(sig) { return ExwErr.secret; }
+  if alg == EXW_PQ_ALG_SHRINCS {
+    if sig.count == EXW_SHRINCS_STATEFUL_HEX {
+      if !exw_hex(sig, EXW_SHRINCS_STATEFUL_HEX) { return ExwErr.digest; }
+      if sig[0] != '0' || sig[1] != '1' { return ExwErr.invariant; }
+      return ExwErr.ok;
+    }
+    if sig.count == EXW_SHRINCS_STATELESS_HEX {
+      if !exw_hex(sig, EXW_SHRINCS_STATELESS_HEX) { return ExwErr.digest; }
+      if sig[0] != '0' || sig[1] != '2' { return ExwErr.invariant; }
+      return ExwErr.ok;
+    }
+    return ExwErr.digest;
+  }
+  if alg == EXW_PQ_ALG_SLH128S {
+    if !exw_hex(sig, EXW_SLH128S_SIG_HEX) { return ExwErr.digest; }
+    return ExwErr.ok;
+  }
+  return ExwErr.invalid_enum;
+}
+
+exw_check_release_pq :: (alg: string, pubkey: string, sig: string) -> ExwErr #effects(all) {
+  if exw_secret_prefix(pubkey) || exw_secret_prefix(sig) { return ExwErr.secret; }
+  if alg == EXW_PQ_ALG_SLH128S {
+    if !exw_hex(pubkey, EXW_SLH128S_PK_HEX) || !exw_hex(sig, EXW_SLH128S_SIG_HEX) { return ExwErr.digest; }
+    return ExwErr.ok;
+  }
+  if alg == EXW_PQ_ALG_MLDSA65 {
+    if !exw_hex(pubkey, EXW_MLDSA65_PK_HEX) || !exw_hex(sig, EXW_MLDSA65_SIG_HEX) { return ExwErr.digest; }
+    return ExwErr.ok;
+  }
+  return ExwErr.invalid_enum;
 }
 
 exw_id :: (s: string, max_len: int) -> bool #effects(all) {
@@ -1353,6 +1463,325 @@ exw_release_write :: (r: [] ExwRelease, out: [] u8) -> ExwOut #export_c #effects
   jo_key(o[..], "release_id"); jo_str(o[..], x.release_id);
   jo_key(o[..], "rollback_target_sha256"); jo_str(o[..], x.rollback_target_sha256);
   jo_key(o[..], "schema"); jo_str(o[..], EXW_SCHEMA_RELEASE);
+  jo_key(o[..], "signature"); jo_str(o[..], x.signature);
+  jo_key(o[..], "signer_pubkey"); jo_str(o[..], x.signer_pubkey);
+  jo_key(o[..], "stage"); jo_str(o[..], exw_enum_name(cast(int) x.stage, snames[..]));
+  jo_end(o[..]);
+  return exw_finish(o[..]);
+}
+
+// ---- Post-Quantum v2 Contracts (ReplayVerdictV2, TrainingWindowVerdictV2, VerifiedPayoutIntentV2, ExecutorReleaseManifestV2) ----
+
+exw_replay_verdict_v2_valid :: (rv: [] ExwReplayVerdictV2) -> ExwErr #effects(all) {
+  x := rv[0];
+  e := exw_check_hex(x.receipt_digest, 64); if e != ExwErr.ok { return e; }
+  if !exw_pq_verdict_alg_ok(x.sig_alg) { return ExwErr.invalid_enum; }
+  e = exw_check_verdict_pq_sig(x.sig_alg, x.signature); if e != ExwErr.ok { return e; }
+  e = exw_check_id(x.validator_device_ref, 64); if e != ExwErr.ok { return e; }
+  e = exw_check_hex(x.validator_pubkey, 64); if e != ExwErr.ok { return e; }
+  if x.verdict == ExwReplayOutcome.unspecified { return ExwErr.invalid_enum; }
+  if x.n_expected < 0 || x.n_expected > EXW_ROW_MAX || x.n_observed < 0 || x.n_observed > EXW_ROW_MAX { return ExwErr.bounds; }
+  for i: 0..<x.n_expected { if x.expected_row[i] < -EXW_INT_MAX || x.expected_row[i] > EXW_INT_MAX { return ExwErr.bounds; } }
+  for i: 0..<x.n_observed { if x.observed_row[i] < -EXW_INT_MAX || x.observed_row[i] > EXW_INT_MAX { return ExwErr.bounds; } }
+  if x.first_divergent_step < -1 || x.first_divergent_step > EXW_STEP_MAX { return ExwErr.bounds; }
+  if x.verdict == ExwReplayOutcome.failed {
+    if x.first_divergent_step < 0 || x.n_expected != x.n_observed { return ExwErr.invariant; }
+    if x.n_expected > 0 {
+      diff := false;
+      for i: 0..<x.n_expected { if x.expected_row[i] != x.observed_row[i] { diff = true; } }
+      if !diff { return ExwErr.invariant; }
+    }
+  } else {
+    if x.first_divergent_step != -1 || x.n_expected != 0 || x.n_observed != 0 { return ExwErr.invariant; }
+  }
+  return ExwErr.ok;
+}
+
+exw_replay_verdict_v2_read :: (raw: string, out: [] ExwReplayVerdictV2, arena: [] u8) -> ExwErr #export_c #effects(all) {
+  d: [1] Jv; nodes: [96] JvNode;
+  keys := [10] string.["expected_row", "first_divergent_step", "observed_row", "receipt_digest", "schema", "sig_alg", "signature", "validator_device_ref", "validator_pubkey", "verdict"];
+  e := exw_open_root(raw, d[..], nodes[..], keys[..], EXW_SCHEMA_REPLAY_VERDICT_V2);
+  if e != ExwErr.ok { return e; }
+  v := d[0]; a := [1] ExwArena.[ExwArena.{buf = arena}];
+  next: [1] ExwReplayVerdictV2;
+  ne: [1] int; no: [1] int;
+  e = exw_read_int_list(v, jv_get(v, 0, "expected_row"), next[0].expected_row[..], EXW_ROW_MAX, ne[..]); if e != ExwErr.ok { return e; }
+  e = exw_read_int_list(v, jv_get(v, 0, "observed_row"), next[0].observed_row[..], EXW_ROW_MAX, no[..]); if e != ExwErr.ok { return e; }
+  next[0].n_expected = ne[0]; next[0].n_observed = no[0];
+  next[0].first_divergent_step = exw_sint(v, 0, "first_divergent_step");
+  next[0].receipt_digest = exw_str(v, 0, "receipt_digest", a[..]);
+  next[0].sig_alg = exw_str(v, 0, "sig_alg", a[..]);
+  next[0].signature = exw_str(v, 0, "signature", a[..]);
+  next[0].validator_device_ref = exw_str(v, 0, "validator_device_ref", a[..]);
+  next[0].validator_pubkey = exw_str(v, 0, "validator_pubkey", a[..]);
+  vs := exw_str(v, 0, "verdict", a[..]);
+  if a[0].bad { return ExwErr.truncated; }
+  rnames := EXW_REPLAY_NAMES;
+  next[0].verdict = cast(ExwReplayOutcome) exw_enum_parse(vs, rnames[..]);
+  e = exw_replay_verdict_v2_valid(next[..]); if e != ExwErr.ok { return e; }
+  out[0] = next[0];
+  return ExwErr.ok;
+}
+
+exw_replay_verdict_v2_write :: (rv: [] ExwReplayVerdictV2, out: [] u8) -> ExwOut #export_c #effects(all) {
+  e := exw_replay_verdict_v2_valid(rv); if e != ExwErr.ok { return ExwOut.{err = e}; }
+  x := rv[0]; rnames := EXW_REPLAY_NAMES;
+  o: [1] Jo; jo_start(o[..], out); jo_obj(o[..]);
+  jo_key(o[..], "expected_row"); exw_write_int_list(o[..], x.expected_row[..], x.n_expected);
+  jo_key(o[..], "first_divergent_step"); jo_int(o[..], x.first_divergent_step);
+  jo_key(o[..], "observed_row"); exw_write_int_list(o[..], x.observed_row[..], x.n_observed);
+  jo_key(o[..], "receipt_digest"); jo_str(o[..], x.receipt_digest);
+  jo_key(o[..], "schema"); jo_str(o[..], EXW_SCHEMA_REPLAY_VERDICT_V2);
+  jo_key(o[..], "sig_alg"); jo_str(o[..], x.sig_alg);
+  jo_key(o[..], "signature"); jo_str(o[..], x.signature);
+  jo_key(o[..], "validator_device_ref"); jo_str(o[..], x.validator_device_ref);
+  jo_key(o[..], "validator_pubkey"); jo_str(o[..], x.validator_pubkey);
+  jo_key(o[..], "verdict"); jo_str(o[..], exw_enum_name(cast(int) x.verdict, rnames[..]));
+  jo_end(o[..]);
+  return exw_finish(o[..]);
+}
+
+exw_training_verdict_v2_valid :: (tv: [] ExwTrainingVerdictV2) -> ExwErr #effects(all) {
+  x := tv[0];
+  e := exw_check_hex(x.claim_digest, 64); if e != ExwErr.ok { return e; }
+  om := x.outlier_metrics;
+  if om.cosine_to_median_e6 < -EXW_COSINE_MAX || om.cosine_to_median_e6 > EXW_COSINE_MAX { return ExwErr.bounds; }
+  if om.l2_norm_e6 < 0 || om.l2_norm_e6 > EXW_INT_MAX || om.step_distance_ppb < 0 || om.step_distance_ppb > EXW_INT_MAX { return ExwErr.bounds; }
+  if om.loss_delta_e6 < -EXW_LOSS_DELTA_MAX || om.loss_delta_e6 > EXW_LOSS_DELTA_MAX { return ExwErr.bounds; }
+  if !exw_pq_verdict_alg_ok(x.sig_alg) { return ExwErr.invalid_enum; }
+  e = exw_check_verdict_pq_sig(x.sig_alg, x.signature); if e != ExwErr.ok { return e; }
+  if x.n_tiers != EXW_TIERS { return ExwErr.bounds; }
+  for i: 0..<EXW_TIERS {
+    tr := x.tier_results[i];
+    if tr.tier != i { return ExwErr.invariant; }
+    if tr.outcome == ExwTierOutcome.unspecified { return ExwErr.invalid_enum; }
+  }
+  e = exw_check_id(x.validator_device_ref, 64); if e != ExwErr.ok { return e; }
+  e = exw_check_hex(x.validator_pubkey, 64); if e != ExwErr.ok { return e; }
+  if x.verdict == ExwWindowVerdict.unspecified { return ExwErr.invalid_enum; }
+  if x.verdict == ExwWindowVerdict.accepted {
+    if x.tier_results[0].outcome != ExwTierOutcome.pass { return ExwErr.invariant; }
+    for i: 1..<5 { if x.tier_results[i].outcome == ExwTierOutcome.fail { return ExwErr.invariant; } }
+  }
+  return ExwErr.ok;
+}
+
+exw_training_verdict_v2_read :: (raw: string, out: [] ExwTrainingVerdictV2, arena: [] u8) -> ExwErr #export_c #effects(all) {
+  d: [1] Jv; nodes: [96] JvNode;
+  keys := [9] string.["claim_digest", "outlier_metrics", "schema", "sig_alg", "signature", "tier_results", "validator_device_ref", "validator_pubkey", "verdict"];
+  e := exw_open_root(raw, d[..], nodes[..], keys[..], EXW_SCHEMA_TRAINING_VERDICT_V2);
+  if e != ExwErr.ok { return e; }
+  v := d[0]; a := [1] ExwArena.[ExwArena.{buf = arena}];
+  next: [1] ExwTrainingVerdictV2;
+  omnode := jv_get(v, 0, "outlier_metrics");
+  okeys := [4] string.["cosine_to_median_e6", "l2_norm_e6", "loss_delta_e6", "step_distance_ppb"];
+  e = exw_check_obj(v, omnode, okeys[..]); if e != ExwErr.ok { return e; }
+  next[0].outlier_metrics = ExwOutlierMetrics.{cosine_to_median_e6 = exw_sint(v, omnode, "cosine_to_median_e6"), l2_norm_e6 = exw_uint(v, omnode, "l2_norm_e6"), loss_delta_e6 = exw_sint(v, omnode, "loss_delta_e6"), step_distance_ppb = exw_uint(v, omnode, "step_distance_ppb")};
+  tnode := jv_get(v, 0, "tier_results");
+  if jv_kind(v, tnode) != JV_ARRAY || jv_len(v, tnode) != EXW_TIERS { return ExwErr.bounds; }
+  tkeys := [2] string.["outcome", "tier"];
+  tnames := EXW_TIER_NAMES;
+  for i: 0..<EXW_TIERS {
+    item := jv_at(v, tnode, i);
+    e = exw_check_obj(v, item, tkeys[..]); if e != ExwErr.ok { return e; }
+    os := exw_str(v, item, "outcome", a[..]);
+    if a[0].bad { return ExwErr.truncated; }
+    ti := exw_uint(v, item, "tier");
+    if ti < 0 { return ExwErr.bounds; }
+    next[0].tier_results[i] = ExwTierResult.{outcome = cast(ExwTierOutcome) exw_enum_parse(os, tnames[..]), tier = ti};
+  }
+  next[0].n_tiers = EXW_TIERS;
+  next[0].claim_digest = exw_str(v, 0, "claim_digest", a[..]);
+  next[0].sig_alg = exw_str(v, 0, "sig_alg", a[..]);
+  next[0].signature = exw_str(v, 0, "signature", a[..]);
+  next[0].validator_device_ref = exw_str(v, 0, "validator_device_ref", a[..]);
+  next[0].validator_pubkey = exw_str(v, 0, "validator_pubkey", a[..]);
+  vs := exw_str(v, 0, "verdict", a[..]);
+  if a[0].bad { return ExwErr.truncated; }
+  wnames := EXW_WIN_VERDICT_NAMES;
+  next[0].verdict = cast(ExwWindowVerdict) exw_enum_parse(vs, wnames[..]);
+  e = exw_training_verdict_v2_valid(next[..]); if e != ExwErr.ok { return e; }
+  out[0] = next[0];
+  return ExwErr.ok;
+}
+
+exw_training_verdict_v2_write :: (tv: [] ExwTrainingVerdictV2, out: [] u8) -> ExwOut #export_c #effects(all) {
+  e := exw_training_verdict_v2_valid(tv); if e != ExwErr.ok { return ExwOut.{err = e}; }
+  x := tv[0]; tnames := EXW_TIER_NAMES; wnames := EXW_WIN_VERDICT_NAMES;
+  o: [1] Jo; jo_start(o[..], out); jo_obj(o[..]);
+  jo_key(o[..], "claim_digest"); jo_str(o[..], x.claim_digest);
+  jo_key(o[..], "outlier_metrics"); jo_obj(o[..]);
+  jo_key(o[..], "cosine_to_median_e6"); jo_int(o[..], x.outlier_metrics.cosine_to_median_e6);
+  jo_key(o[..], "l2_norm_e6"); jo_int(o[..], x.outlier_metrics.l2_norm_e6);
+  jo_key(o[..], "loss_delta_e6"); jo_int(o[..], x.outlier_metrics.loss_delta_e6);
+  jo_key(o[..], "step_distance_ppb"); jo_int(o[..], x.outlier_metrics.step_distance_ppb);
+  jo_end(o[..]);
+  jo_key(o[..], "schema"); jo_str(o[..], EXW_SCHEMA_TRAINING_VERDICT_V2);
+  jo_key(o[..], "sig_alg"); jo_str(o[..], x.sig_alg);
+  jo_key(o[..], "signature"); jo_str(o[..], x.signature);
+  jo_key(o[..], "tier_results"); jo_arr(o[..]);
+  for i: 0..<EXW_TIERS {
+    jo_obj(o[..]);
+    jo_key(o[..], "outcome"); jo_str(o[..], exw_enum_name(cast(int) x.tier_results[i].outcome, tnames[..]));
+    jo_key(o[..], "tier"); jo_int(o[..], x.tier_results[i].tier);
+    jo_end(o[..]);
+  }
+  jo_end(o[..]);
+  jo_key(o[..], "validator_device_ref"); jo_str(o[..], x.validator_device_ref);
+  jo_key(o[..], "validator_pubkey"); jo_str(o[..], x.validator_pubkey);
+  jo_key(o[..], "verdict"); jo_str(o[..], exw_enum_name(cast(int) x.verdict, wnames[..]));
+  jo_end(o[..]);
+  return exw_finish(o[..]);
+}
+
+exw_payout_intent_v2_valid :: (p: ExwPayoutIntentV2) -> ExwErr #effects(all) {
+  if p.amount_msat < 1 || p.amount_msat > EXW_INT_MAX { return ExwErr.bounds; }
+  if p.leg == ExwPayoutLeg.unspecified { return ExwErr.invalid_enum; }
+  nets := EXW_NETWORK_NAMES;
+  if !exw_in_list(p.network, nets[..]) { return ExwErr.invariant; }
+  e := exw_check_hex(p.owner_policy_digest, 64); if e != ExwErr.ok { return e; }
+  if !exw_pq_verdict_alg_ok(p.payee_key_alg) { return ExwErr.invalid_enum; }
+  e = exw_check_hex(p.payee_pubkey, 64); if e != ExwErr.ok { return e; }
+  if !exw_period_ok(p.period_id) { return ExwErr.bounds; }
+  e = exw_check_hex(p.receipt_digest, 64); if e != ExwErr.ok { return e; }
+  return exw_check_hex(p.verdict_digest, 64);
+}
+
+exw_payout_intent_v2_read :: (raw: string, out: [] ExwPayoutIntentV2, arena: [] u8) -> ExwErr #export_c #effects(all) {
+  d: [1] Jv; nodes: [48] JvNode;
+  keys := [10] string.["amount_msat", "leg", "network", "owner_policy_digest", "payee_key_alg", "payee_pubkey", "period_id", "receipt_digest", "schema", "verdict_digest"];
+  e := exw_open_root(raw, d[..], nodes[..], keys[..], EXW_SCHEMA_PAYOUT_INTENT_V2);
+  if e != ExwErr.ok { return e; }
+  v := d[0]; a := [1] ExwArena.[ExwArena.{buf = arena}];
+  ls := exw_str(v, 0, "leg", a[..]);
+  p := ExwPayoutIntentV2.{
+    amount_msat = exw_uint(v, 0, "amount_msat"),
+    network = exw_str(v, 0, "network", a[..]),
+    owner_policy_digest = exw_str(v, 0, "owner_policy_digest", a[..]),
+    payee_key_alg = exw_str(v, 0, "payee_key_alg", a[..]),
+    payee_pubkey = exw_str(v, 0, "payee_pubkey", a[..]),
+    period_id = exw_str(v, 0, "period_id", a[..]),
+    receipt_digest = exw_str(v, 0, "receipt_digest", a[..]),
+    verdict_digest = exw_str(v, 0, "verdict_digest", a[..])
+  };
+  if a[0].bad { return ExwErr.truncated; }
+  lnames := EXW_LEG_NAMES;
+  p.leg = cast(ExwPayoutLeg) exw_enum_parse(ls, lnames[..]);
+  e = exw_payout_intent_v2_valid(p); if e != ExwErr.ok { return e; }
+  out[0] = p;
+  return ExwErr.ok;
+}
+
+exw_payout_intent_v2_write :: (p: ExwPayoutIntentV2, out: [] u8) -> ExwOut #export_c #effects(all) {
+  e := exw_payout_intent_v2_valid(p); if e != ExwErr.ok { return ExwOut.{err = e}; }
+  lnames := EXW_LEG_NAMES;
+  o: [1] Jo; jo_start(o[..], out); jo_obj(o[..]);
+  jo_key(o[..], "amount_msat"); jo_int(o[..], p.amount_msat);
+  jo_key(o[..], "leg"); jo_str(o[..], exw_enum_name(cast(int) p.leg, lnames[..]));
+  jo_key(o[..], "network"); jo_str(o[..], p.network);
+  jo_key(o[..], "owner_policy_digest"); jo_str(o[..], p.owner_policy_digest);
+  jo_key(o[..], "payee_key_alg"); jo_str(o[..], p.payee_key_alg);
+  jo_key(o[..], "payee_pubkey"); jo_str(o[..], p.payee_pubkey);
+  jo_key(o[..], "period_id"); jo_str(o[..], p.period_id);
+  jo_key(o[..], "receipt_digest"); jo_str(o[..], p.receipt_digest);
+  jo_key(o[..], "schema"); jo_str(o[..], EXW_SCHEMA_PAYOUT_INTENT_V2);
+  jo_key(o[..], "verdict_digest"); jo_str(o[..], p.verdict_digest);
+  jo_end(o[..]);
+  return exw_finish(o[..]);
+}
+
+exw_release_v2_valid :: (r: [] ExwReleaseV2) -> ExwErr #effects(all) {
+  x := r[0];
+  if x.n_artifacts < 1 || x.n_artifacts > EXW_ARTIFACTS_MAX { return ExwErr.bounds; }
+  for i: 0..<x.n_artifacts { e := exw_artifact_valid(x.artifacts[i]); if e != ExwErr.ok { return e; } }
+  cnames := EXW_CHANNEL_NAMES;
+  if !exw_in_list(x.channel, cnames[..]) { return ExwErr.invalid_enum; }
+  e := exw_check_hex(x.checkpoint_sha256, 64); if e != ExwErr.ok { return e; }
+  e = exw_check_hex(x.lineage_sha256, 64); if e != ExwErr.ok { return e; }
+  if x.max_shadow_disagree_ppm < 0 || x.max_shadow_disagree_ppm > EXW_PPM_MAX { return ExwErr.bounds; }
+  e = exw_check_id(x.min_client_version, 32); if e != ExwErr.ok { return e; }
+  e = exw_check_release_pq(x.pq_alg, x.pq_signer_pubkey, x.pq_signature); if e != ExwErr.ok { return e; }
+  if x.published_at < 1 || x.published_at > EXW_INT_MAX { return ExwErr.bounds; }
+  e = exw_check_id(x.release_id, 64); if e != ExwErr.ok { return e; }
+  e = exw_check_hex(x.rollback_target_sha256, 64); if e != ExwErr.ok { return e; }
+  if x.rollback_target_sha256 == x.checkpoint_sha256 { return ExwErr.invariant; }
+  e = exw_check_hex(x.signature, 128); if e != ExwErr.ok { return e; }
+  e = exw_check_hex(x.signer_pubkey, 64); if e != ExwErr.ok { return e; }
+  if x.stage == ExwRolloutStage.unspecified { return ExwErr.invalid_enum; }
+  return ExwErr.ok;
+}
+
+exw_release_v2_read :: (raw: string, out: [] ExwReleaseV2, arena: [] u8) -> ExwErr #export_c #effects(all) {
+  d: [1] Jv; nodes: [256] JvNode;
+  keys := [16] string.["artifacts", "channel", "checkpoint_sha256", "lineage_sha256", "max_shadow_disagree_ppm", "min_client_version", "pq_alg", "pq_signature", "pq_signer_pubkey", "published_at", "release_id", "rollback_target_sha256", "schema", "signature", "signer_pubkey", "stage"];
+  e := exw_open_root(raw, d[..], nodes[..], keys[..], EXW_SCHEMA_RELEASE_V2);
+  if e != ExwErr.ok { return e; }
+  v := d[0]; a := [1] ExwArena.[ExwArena.{buf = arena}];
+  next: [1] ExwReleaseV2;
+  anode := jv_get(v, 0, "artifacts");
+  if jv_kind(v, anode) != JV_ARRAY { return ExwErr.bounds; }
+  na := jv_len(v, anode);
+  if na > EXW_ARTIFACTS_MAX { return ExwErr.bounds; }
+  akeys := [4] string.["artifact_id", "byte_count", "sha256", "target_platform"];
+  for i: 0..<na {
+    item := jv_at(v, anode, i);
+    e = exw_check_obj(v, item, akeys[..]); if e != ExwErr.ok { return e; }
+    aid := exw_str(v, item, "artifact_id", a[..]);
+    sh := exw_str(v, item, "sha256", a[..]);
+    tp := exw_str(v, item, "target_platform", a[..]);
+    if a[0].bad { return ExwErr.truncated; }
+    next[0].artifacts[i] = ExwArtifact.{artifact_id = aid, byte_count = exw_uint(v, item, "byte_count"), sha256 = sh, target_platform = tp};
+  }
+  next[0].n_artifacts = na;
+  next[0].max_shadow_disagree_ppm = exw_uint(v, 0, "max_shadow_disagree_ppm");
+  next[0].published_at = exw_uint(v, 0, "published_at");
+  next[0].channel = exw_str(v, 0, "channel", a[..]);
+  next[0].checkpoint_sha256 = exw_str(v, 0, "checkpoint_sha256", a[..]);
+  next[0].lineage_sha256 = exw_str(v, 0, "lineage_sha256", a[..]);
+  next[0].min_client_version = exw_str(v, 0, "min_client_version", a[..]);
+  next[0].pq_alg = exw_str(v, 0, "pq_alg", a[..]);
+  next[0].pq_signature = exw_str(v, 0, "pq_signature", a[..]);
+  next[0].pq_signer_pubkey = exw_str(v, 0, "pq_signer_pubkey", a[..]);
+  next[0].release_id = exw_str(v, 0, "release_id", a[..]);
+  next[0].rollback_target_sha256 = exw_str(v, 0, "rollback_target_sha256", a[..]);
+  next[0].signature = exw_str(v, 0, "signature", a[..]);
+  next[0].signer_pubkey = exw_str(v, 0, "signer_pubkey", a[..]);
+  sts := exw_str(v, 0, "stage", a[..]);
+  if a[0].bad { return ExwErr.truncated; }
+  snames := EXW_STAGE_NAMES;
+  next[0].stage = cast(ExwRolloutStage) exw_enum_parse(sts, snames[..]);
+  e = exw_release_v2_valid(next[..]); if e != ExwErr.ok { return e; }
+  out[0] = next[0];
+  return ExwErr.ok;
+}
+
+exw_release_v2_write :: (r: [] ExwReleaseV2, out: [] u8) -> ExwOut #export_c #effects(all) {
+  e := exw_release_v2_valid(r); if e != ExwErr.ok { return ExwOut.{err = e}; }
+  x := r[0]; snames := EXW_STAGE_NAMES;
+  o: [1] Jo; jo_start(o[..], out); jo_obj(o[..]);
+  jo_key(o[..], "artifacts"); jo_arr(o[..]);
+  for i: 0..<x.n_artifacts {
+    art := x.artifacts[i];
+    jo_obj(o[..]);
+    jo_key(o[..], "artifact_id"); jo_str(o[..], art.artifact_id);
+    jo_key(o[..], "byte_count"); jo_int(o[..], art.byte_count);
+    jo_key(o[..], "sha256"); jo_str(o[..], art.sha256);
+    jo_key(o[..], "target_platform"); jo_str(o[..], art.target_platform);
+    jo_end(o[..]);
+  }
+  jo_end(o[..]);
+  jo_key(o[..], "channel"); jo_str(o[..], x.channel);
+  jo_key(o[..], "checkpoint_sha256"); jo_str(o[..], x.checkpoint_sha256);
+  jo_key(o[..], "lineage_sha256"); jo_str(o[..], x.lineage_sha256);
+  jo_key(o[..], "max_shadow_disagree_ppm"); jo_int(o[..], x.max_shadow_disagree_ppm);
+  jo_key(o[..], "min_client_version"); jo_str(o[..], x.min_client_version);
+  jo_key(o[..], "pq_alg"); jo_str(o[..], x.pq_alg);
+  jo_key(o[..], "pq_signature"); jo_str(o[..], x.pq_signature);
+  jo_key(o[..], "pq_signer_pubkey"); jo_str(o[..], x.pq_signer_pubkey);
+  jo_key(o[..], "published_at"); jo_int(o[..], x.published_at);
+  jo_key(o[..], "release_id"); jo_str(o[..], x.release_id);
+  jo_key(o[..], "rollback_target_sha256"); jo_str(o[..], x.rollback_target_sha256);
+  jo_key(o[..], "schema"); jo_str(o[..], EXW_SCHEMA_RELEASE_V2);
   jo_key(o[..], "signature"); jo_str(o[..], x.signature);
   jo_key(o[..], "signer_pubkey"); jo_str(o[..], x.signer_pubkey);
   jo_key(o[..], "stage"); jo_str(o[..], exw_enum_name(cast(int) x.stage, snames[..]));

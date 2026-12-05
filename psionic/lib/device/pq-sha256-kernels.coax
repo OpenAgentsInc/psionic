@@ -1,0 +1,482 @@
+// Post-Quantum u32 Batch SHA-256 / WOTS+ / FORS Subtree Kernels (`pq-sha256-kernels.coax`).
+//
+// Pure-Coax `#authority` GPU compute kernels compiled to both Apple Metal 4
+// (`coax metal-compute --release`) and NVIDIA CUDA (`coax cuda --release`).
+// Strictly within the E0700/E0702 GPU subset: scalar returns only, fixed `[16] u32`
+// message-schedule rings in registers, and `[] u32` device views.
+#authority;
+
+PQS_ADRS_WOTS_HASH :: cast(u32) 0;
+PQS_ADRS_WOTS_PK :: cast(u32) 1;
+PQS_ADRS_TREE :: cast(u32) 2;
+PQS_ADRS_FORS_TREE :: cast(u32) 3;
+PQS_ADRS_WOTS_PRF :: cast(u32) 5;
+PQS_ADRS_FORS_PRF :: cast(u32) 6;
+
+PQS_WOTS_LEN :: 35;
+
+pqs_add2 :: (a: u32, b: u32) -> u32 #effects(all) {
+  return cast,trunc(u32) (cast(u64) a + cast(u64) b);
+}
+
+pqs_add4 :: (a: u32, b: u32, c: u32, d: u32) -> u32 #effects(all) {
+  return cast,trunc(u32) (cast(u64) a + cast(u64) b + cast(u64) c + cast(u64) d);
+}
+
+pqs_add5 :: (a: u32, b: u32, c: u32, d: u32, e: u32) -> u32 #effects(all) {
+  return cast,trunc(u32) (cast(u64) a + cast(u64) b + cast(u64) c + cast(u64) d + cast(u64) e);
+}
+
+pqs_sched_word :: (w16: u32, w15: u32, w7: u32, w2: u32) -> u32 #effects(all) {
+  s0w := ((w15 >> 7) | (w15 << 25)) ^ ((w15 >> 18) | (w15 << 14)) ^ (w15 >> 3);
+  s1w := ((w2 >> 17) | (w2 << 15)) ^ ((w2 >> 19) | (w2 << 13)) ^ (w2 >> 10);
+  return pqs_add4(w16, s0w, w7, s1w);
+}
+
+pqs_round_t1 :: (i: int, wi: u32, e: u32, f: u32, g: u32, z: u32) -> u32 #effects(all) {
+  k_tab := [64] u32.[
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ];
+  s1 := ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
+  ch := (e & f) ^ ((e ^ 0xffffffff) & g);
+  return pqs_add5(z, s1, ch, k_tab[i], wi);
+}
+
+pqs_round_t2 :: (a: u32, b: u32, c: u32) -> u32 #effects(all) {
+  s0 := ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
+  maj := (a & b) ^ (a & c) ^ (b & c);
+  return pqs_add2(s0, maj);
+}
+
+// Compress one 16-word big-endian SHA-256 block from `pk_h[pkh_base ..< pkh_base + 8]`
+// and write the truncated 128-bit (`4 x u32`) digest to `dst[dst_base ..< dst_base + 4]`.
+pqs_compress_to4 :: (pk_h: [] u32, pkh_base: int, blk: [16] u32, dst: [] u32, dst_base: int) #effects(all) {
+  w := blk;
+  h0 := pk_h[pkh_base]; h1 := pk_h[pkh_base + 1]; h2 := pk_h[pkh_base + 2]; h3 := pk_h[pkh_base + 3];
+  h4 := pk_h[pkh_base + 4]; h5 := pk_h[pkh_base + 5]; h6 := pk_h[pkh_base + 6]; h7 := pk_h[pkh_base + 7];
+  a := h0; b := h1; c := h2; d := h3;
+  e := h4; f := h5; g := h6; z := h7;
+  for i: 0..<64 {
+    if i >= 16 {
+      w[i & 15] = pqs_sched_word(w[i & 15], w[(i - 15) & 15], w[(i - 7) & 15], w[(i - 2) & 15]);
+    }
+    t1 := pqs_round_t1(i, w[i & 15], e, f, g, z);
+    t2 := pqs_round_t2(a, b, c);
+    z = g; g = f; f = e; e = pqs_add2(d, t1);
+    d = c; c = b; b = a; a = pqs_add2(t1, t2);
+  }
+  dst[dst_base] = pqs_add2(h0, a);
+  dst[dst_base + 1] = pqs_add2(h1, b);
+  dst[dst_base + 2] = pqs_add2(h2, c);
+  dst[dst_base + 3] = pqs_add2(h3, d);
+}
+
+// FIPS 205 Section 11.1 `F` / `PRF` for `n = 16`:
+// Single SHA-256 block from `pk_h`: `ADRS^c(22 B) || x(16 B) || 0x80 || 0^21 || 816_be32`.
+pqs_thash_f_to4 :: (
+  pk_h: [] u32,
+  pkh_base: int,
+  layer: u32,
+  tree_hi: u32,
+  tree_lo: u32,
+  typ: u32,
+  kp: u32,
+  ch: u32,
+  idx: u32,
+  x0: u32,
+  x1: u32,
+  x2: u32,
+  x3: u32,
+  dst: [] u32,
+  dst_base: int
+) #effects(all) {
+  blk: [16] u32;
+  blk[0] = ((layer & 0xff) << 24) | (tree_hi >> 8);
+  blk[1] = (tree_hi << 24) | (tree_lo >> 8);
+  blk[2] = (tree_lo << 24) | ((typ & 0xff) << 16) | (kp >> 16);
+  blk[3] = (kp << 16) | (ch >> 16);
+  blk[4] = (ch << 16) | (idx >> 16);
+  blk[5] = (idx << 16) | (x0 >> 16);
+  blk[6] = (x0 << 16) | (x1 >> 16);
+  blk[7] = (x1 << 16) | (x2 >> 16);
+  blk[8] = (x2 << 16) | (x3 >> 16);
+  blk[9] = (x3 << 16) | 0x00008000;
+  blk[15] = 816;
+  pqs_compress_to4(pk_h, pkh_base, blk, dst, dst_base);
+}
+
+// FIPS 205 Section 11.1 `H` for `n = 16`:
+// Single SHA-256 block from `pk_h`: `ADRS^c(22 B) || left(16 B) || right(16 B) || 0x80 || 0^5 || 944_be32`.
+pqs_thash_h_to4 :: (
+  pk_h: [] u32,
+  pkh_base: int,
+  layer: u32,
+  tree_hi: u32,
+  tree_lo: u32,
+  typ: u32,
+  kp: u32,
+  height: u32,
+  idx: u32,
+  l0: u32, l1: u32, l2: u32, l3: u32,
+  r0: u32, r1: u32, r2: u32, r3: u32,
+  dst: [] u32,
+  dst_base: int
+) #effects(all) {
+  blk: [16] u32;
+  blk[0] = ((layer & 0xff) << 24) | (tree_hi >> 8);
+  blk[1] = (tree_hi << 24) | (tree_lo >> 8);
+  blk[2] = (tree_lo << 24) | ((typ & 0xff) << 16) | (kp >> 16);
+  blk[3] = (kp << 16) | (height >> 16);
+  blk[4] = (height << 16) | (idx >> 16);
+  blk[5] = (idx << 16) | (l0 >> 16);
+  blk[6] = (l0 << 16) | (l1 >> 16);
+  blk[7] = (l1 << 16) | (l2 >> 16);
+  blk[8] = (l2 << 16) | (l3 >> 16);
+  blk[9] = (l3 << 16) | (r0 >> 16);
+  blk[10] = (r0 << 16) | (r1 >> 16);
+  blk[11] = (r1 << 16) | (r2 >> 16);
+  blk[12] = (r2 << 16) | (r3 >> 16);
+  blk[13] = (r3 << 16) | 0x00008000;
+  blk[15] = 944;
+  pqs_compress_to4(pk_h, pkh_base, blk, dst, dst_base);
+}
+
+// FIPS 205 Section 11.1 `T_35` WOTS+ public key compression (`35 * 16 = 560` bytes = 140 `u32` words
+// in device view `endpoints[ew_base ..< ew_base + 140]`): 10 SHA-256 blocks (`646` bytes = `5,168` bits).
+pqs_thash_wots_pk_to4 :: (
+  pk_h: [] u32,
+  pkh_base: int,
+  layer: u32,
+  tree_hi: u32,
+  tree_lo: u32,
+  kp: u32,
+  endpoints: [] u32,
+  ew_base: int,
+  dst: [] u32,
+  dst_base: int
+) #effects(all) {
+  h0 := pk_h[pkh_base]; h1 := pk_h[pkh_base + 1]; h2 := pk_h[pkh_base + 2]; h3 := pk_h[pkh_base + 3];
+  h4 := pk_h[pkh_base + 4]; h5 := pk_h[pkh_base + 5]; h6 := pk_h[pkh_base + 6]; h7 := pk_h[pkh_base + 7];
+
+  for b_idx: 0..<10 {
+    w: [16] u32;
+    if b_idx == 0 {
+      w[0] = ((layer & 0xff) << 24) | (tree_hi >> 8);
+      w[1] = (tree_hi << 24) | (tree_lo >> 8);
+      w[2] = (tree_lo << 24) | (PQS_ADRS_WOTS_PK << 16) | (kp >> 16);
+      w[3] = kp << 16;
+      w[5] = endpoints[ew_base] >> 16;
+      for k: 6..<16 {
+        w[k] = (endpoints[ew_base + k - 6] << 16) | (endpoints[ew_base + k - 5] >> 16);
+      }
+    } else if b_idx < 9 {
+      off := ew_base + 16 * b_idx - 6;
+      for k: 0..<16 {
+        w[k] = (endpoints[off + k] << 16) | (endpoints[off + k + 1] >> 16);
+      }
+    } else {
+      w[0] = (endpoints[ew_base + 138] << 16) | (endpoints[ew_base + 139] >> 16);
+      w[1] = (endpoints[ew_base + 139] << 16) | 0x00008000;
+      w[15] = 5168;
+    }
+
+    a := h0; b := h1; c := h2; d := h3;
+    e := h4; f := h5; g := h6; z := h7;
+    for i: 0..<64 {
+      if i >= 16 {
+        w[i & 15] = pqs_sched_word(w[i & 15], w[(i - 15) & 15], w[(i - 7) & 15], w[(i - 2) & 15]);
+      }
+      t1 := pqs_round_t1(i, w[i & 15], e, f, g, z);
+      t2 := pqs_round_t2(a, b, c);
+      z = g; g = f; f = e; e = pqs_add2(d, t1);
+      d = c; c = b; b = a; a = pqs_add2(t1, t2);
+    }
+    h0 = pqs_add2(h0, a); h1 = pqs_add2(h1, b); h2 = pqs_add2(h2, c); h3 = pqs_add2(h3, d);
+    h4 = pqs_add2(h4, e); h5 = pqs_add2(h5, f); h6 = pqs_add2(h6, g); h7 = pqs_add2(h7, z);
+  }
+
+  dst[dst_base] = h0;
+  dst[dst_base + 1] = h1;
+  dst[dst_base + 2] = h2;
+  dst[dst_base + 3] = h3;
+}
+
+// Kernel 1: Data-parallel FORS leaf generation across `k * 2^a` leaves.
+pqs_fors_leaves :: (
+  item: int,
+  base_leaf: u32,
+  tree_hi: u32,
+  tree_lo: u32,
+  idx_leaf: u32,
+  pk_h: [] u32,
+  sk_seed: [] u32,
+  out_leaves: [] u32
+) #export_c #effects(all) {
+  g_leaf := base_leaf + cast(u32) item;
+  out_off := 4 * item;
+  pqs_thash_f_to4(
+    pk_h, 0, 0, tree_hi, tree_lo, PQS_ADRS_FORS_PRF, idx_leaf, 0, g_leaf,
+    sk_seed[0], sk_seed[1], sk_seed[2], sk_seed[3], out_leaves, out_off
+  );
+  pqs_thash_f_to4(
+    pk_h, 0, 0, tree_hi, tree_lo, PQS_ADRS_FORS_TREE, idx_leaf, 0, g_leaf,
+    out_leaves[out_off], out_leaves[out_off + 1], out_leaves[out_off + 2], out_leaves[out_off + 3],
+    out_leaves, out_off
+  );
+}
+
+// Kernel 2: Data-parallel FORS revealed secret generation for `k` target indices.
+pqs_fors_secrets :: (
+  item: int,
+  leaves_per_tree: u32,
+  tree_hi: u32,
+  tree_lo: u32,
+  idx_leaf: u32,
+  pk_h: [] u32,
+  sk_seed: [] u32,
+  fors_indices: [] u32,
+  out_secrets: [] u32
+) #export_c #effects(all) {
+  g_leaf := cast(u32) item * leaves_per_tree + fors_indices[item];
+  pqs_thash_f_to4(
+    pk_h, 0, 0, tree_hi, tree_lo, PQS_ADRS_FORS_PRF, idx_leaf, 0, g_leaf,
+    sk_seed[0], sk_seed[1], sk_seed[2], sk_seed[3], out_secrets, 4 * item
+  );
+}
+
+// Kernel 3: Data-parallel WOTS+ full-chain (15 steps) evaluation across `d * leaves * 35` chains.
+pqs_wots_chains_sign :: (
+  item: int,
+  leaves_per_tree: int,
+  pk_h: [] u32,
+  sk_seed: [] u32,
+  layer_trees: [] u32,
+  out_endpoints: [] u32
+) #export_c #effects(all) {
+  chain := cast(u32) (item % PQS_WOTS_LEN);
+  t := item / PQS_WOTS_LEN;
+  leaf := cast(u32) (t % leaves_per_tree);
+  l_idx := t / leaves_per_tree;
+
+  layer := layer_trees[3 * l_idx];
+  tree_hi := layer_trees[3 * l_idx + 1];
+  tree_lo := layer_trees[3 * l_idx + 2];
+  out_off := 4 * item;
+
+  pqs_thash_f_to4(
+    pk_h, 0, layer, tree_hi, tree_lo, PQS_ADRS_WOTS_PRF, leaf, chain, 0,
+    sk_seed[0], sk_seed[1], sk_seed[2], sk_seed[3], out_endpoints, out_off
+  );
+  for step: 0..<15 {
+    pqs_thash_f_to4(
+      pk_h, 0, layer, tree_hi, tree_lo, PQS_ADRS_WOTS_HASH, leaf, chain, cast(u32) step,
+      out_endpoints[out_off], out_endpoints[out_off + 1], out_endpoints[out_off + 2], out_endpoints[out_off + 3],
+      out_endpoints, out_off
+    );
+  }
+}
+
+// Kernel 4: Data-parallel WOTS+ public key `T_35` compression across `d * leaves` leaves.
+pqs_wots_pk_compress :: (
+  item: int,
+  leaves_per_tree: int,
+  pk_h: [] u32,
+  layer_trees: [] u32,
+  endpoints: [] u32,
+  out_leaves: [] u32
+) #export_c #effects(all) {
+  leaf := cast(u32) (item % leaves_per_tree);
+  l_idx := item / leaves_per_tree;
+  layer := layer_trees[3 * l_idx];
+  tree_hi := layer_trees[3 * l_idx + 1];
+  tree_lo := layer_trees[3 * l_idx + 2];
+
+  pqs_thash_wots_pk_to4(pk_h, 0, layer, tree_hi, tree_lo, leaf, endpoints, item * 140, out_leaves, 4 * item);
+}
+
+// Kernel 5: Unified binary Merkle tree level reduction (`H`) across `num_trees * pairs_per_tree` pairs.
+pqs_merkle_level :: (
+  item: int,
+  pairs_per_tree: int,
+  adrs_type: u32,
+  height: u32,
+  pk_h: [] u32,
+  tree_descs: [] u32,
+  in_nodes: [] u32,
+  out_nodes: [] u32
+) #export_c #effects(all) {
+  local_pair := item % pairs_per_tree;
+  t_idx := item / pairs_per_tree;
+  d_off := 5 * t_idx;
+  layer := tree_descs[d_off];
+  tree_hi := tree_descs[d_off + 1];
+  tree_lo := tree_descs[d_off + 2];
+  kp := tree_descs[d_off + 3];
+  base_h0 := tree_descs[d_off + 4];
+
+  node_idx := (base_h0 >> height) + cast(u32) local_pair;
+  in_off := 8 * item;
+  pqs_thash_h_to4(
+    pk_h, 0, layer, tree_hi, tree_lo, adrs_type, kp, height, node_idx,
+    in_nodes[in_off], in_nodes[in_off + 1], in_nodes[in_off + 2], in_nodes[in_off + 3],
+    in_nodes[in_off + 4], in_nodes[in_off + 5], in_nodes[in_off + 6], in_nodes[in_off + 7],
+    out_nodes, 4 * item
+  );
+}
+
+// Kernel 6: Block-wide batch WOTS+ signature chain completion (`ConnectBlock` verification).
+pqs_batch_wots_verify :: (
+  item: int,
+  batch_pk_h: [] u32,
+  batch_adrs: [] u32,
+  batch_digits: [] u32,
+  batch_sigs: [] u32,
+  out_endpoints: [] u32
+) #export_c #effects(all) {
+  chain := cast(u32) (item % PQS_WOTS_LEN);
+  b := item / PQS_WOTS_LEN;
+  pkh_base := 8 * b;
+  a_off := 4 * b;
+  layer := batch_adrs[a_off];
+  tree_hi := batch_adrs[a_off + 1];
+  tree_lo := batch_adrs[a_off + 2];
+  kp := batch_adrs[a_off + 3];
+
+  d := batch_digits[item];
+  s_off := 4 * item;
+  out_endpoints[s_off] = batch_sigs[s_off];
+  out_endpoints[s_off + 1] = batch_sigs[s_off + 1];
+  out_endpoints[s_off + 2] = batch_sigs[s_off + 2];
+  out_endpoints[s_off + 3] = batch_sigs[s_off + 3];
+
+  rem := 15 - cast(int) d;
+  for j: 0..<rem {
+    pqs_thash_f_to4(
+      batch_pk_h, pkh_base, layer, tree_hi, tree_lo, PQS_ADRS_WOTS_HASH, kp, chain, d + cast(u32) j,
+      out_endpoints[s_off], out_endpoints[s_off + 1], out_endpoints[s_off + 2], out_endpoints[s_off + 3],
+      out_endpoints, s_off
+    );
+  }
+}
+
+// Kernel 7: Block-wide batch WOTS+ public key `T_35` compression (`ConnectBlock` verification).
+pqs_batch_wots_pk_compress :: (
+  item: int,
+  batch_pk_h: [] u32,
+  batch_adrs: [] u32,
+  endpoints: [] u32,
+  out_pks: [] u32
+) #export_c #effects(all) {
+  a_off := 4 * item;
+  layer := batch_adrs[a_off];
+  tree_hi := batch_adrs[a_off + 1];
+  tree_lo := batch_adrs[a_off + 2];
+  kp := batch_adrs[a_off + 3];
+
+  pqs_thash_wots_pk_to4(batch_pk_h, 8 * item, layer, tree_hi, tree_lo, kp, endpoints, 140 * item, out_pks, 4 * item);
+}
+
+#test "pq-sha256-kernels: FIPS 180-4 & FIPS 205 SHA-256 KATs across F, H, T_35, FORS, WOTS+, Merkle & batch verify" {
+  // 1. FIPS 180-4 "abc" at non-zero pkh_base & dst_base
+  iv2 := [16] u32.[
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+  ];
+  blk_abc: [16] u32;
+  blk_abc[0] = 0x61626380;
+  blk_abc[15] = 24;
+  out_abc: [8] u32;
+  pqs_compress_to4(iv2[..], 8, blk_abc, out_abc[..], 4);
+  #assert out_abc[4] == 0xba7816bf && out_abc[5] == 0x8f01cfea && out_abc[6] == 0x414140de && out_abc[7] == 0x5dae2223;
+
+  // 2. FIPS 205 F & H KATs with full 32-bit fields (all bytes & 16-bit halves active)
+  pk_h := [8] u32.[0xd18244c0, 0x2ac85089, 0x21186644, 0xb7ce07e9, 0x8c688cc6, 0xa1cb3c78, 0xca8d81cb, 0xac66c54f];
+  sk_seed := [4] u32.[0xca58593f, 0x2303fb6e, 0xaf4784ab, 0x999f13da];
+  r_in := [4] u32.[0x11223344, 0x55667788, 0x99aabbcc, 0xddeeff00];
+
+  out_f: [8] u32;
+  pqs_thash_f_to4(pk_h[..], 0, 0x1a5, 0x12345678, 0x9abcdef0, 0x15a, 0x13579bdf, 0x2468ace1, 0xfedcba98,
+                  sk_seed[0], sk_seed[1], sk_seed[2], sk_seed[3], out_f[..], 4);
+  #assert out_f[4] == 0x6a3527a3 && out_f[5] == 0x4bebba8f && out_f[6] == 0x714deee2 && out_f[7] == 0x9f17938a;
+
+  out_h: [8] u32;
+  pqs_thash_h_to4(pk_h[..], 0, 0x23c, 0x87654321, 0x0fedcba9, 0x2c3, 0x13579bdf, 0x2468ace1, 0xfedcba98,
+                  sk_seed[0], sk_seed[1], sk_seed[2], sk_seed[3], r_in[0], r_in[1], r_in[2], r_in[3], out_h[..], 4);
+  #assert out_h[4] == 0x5ea5732c && out_h[5] == 0x3e8f35b3 && out_h[6] == 0x6334069d && out_h[7] == 0x32add5b6;
+
+  // 3. T_35 WOTS+ PK compression KAT (10 SHA-256 blocks, 140 distinct non-zero u32 words)
+  // Tested through both pqs_wots_pk_compress (item=3, leaves_per_tree=2 -> leaf=1, l_idx=1)
+  // and pqs_batch_wots_pk_compress (item=1 -> pkh_base=8, ew_base=140).
+  ep280: [280] u32;
+  for k: 0..<140 {
+    v := pqs_add2(cast,trunc(u32) (cast(u64) 0x9e3779b9 * cast(u64) (k + 1)), 0) ^ 0xa5a55a5a;
+    ep280[140 + k] = v;
+  }
+  b_pkh16: [16] u32;
+  for k: 0..<8 { b_pkh16[8 + k] = pk_h[k]; }
+  b_adrs8 := [8] u32.[0, 0, 0, 0,  0x37e, 0x12345678, 0x9abcdef0, 0x13579bdf];
+  b_pks8: [8] u32;
+  pqs_batch_wots_pk_compress(1, b_pkh16[..], b_adrs8[..], ep280[..], b_pks8[..]);
+  #assert b_pks8[4] == 0x195d69c6 && b_pks8[5] == 0xbb1ce4a8 && b_pks8[6] == 0x16b8ae76 && b_pks8[7] == 0xf28ad27c;
+
+  ep840: [840] u32;
+  for k: 0..<140 { ep840[5 * 140 + k] = ep280[140 + k]; }
+  lt6 := [6] u32.[0, 0, 0,  0x7e, 0x12345678, 0x9abcdef0];
+  wpk24: [24] u32;
+  pqs_wots_pk_compress(5, 3, pk_h[..], lt6[..], ep840[..], wpk24[..]);
+  want_wpk2: [4] u32;
+  pqs_thash_wots_pk_to4(pk_h[..], 0, 0x7e, 0x12345678, 0x9abcdef0, 2, ep280[..], 140, want_wpk2[..], 0);
+  #assert wpk24[20] == want_wpk2[0] && wpk24[21] == want_wpk2[1] && wpk24[22] == want_wpk2[2] && wpk24[23] == want_wpk2[3];
+  #assert wpk24[20] != b_pks8[4];
+
+  // 4. FORS leaf (item=3, base_leaf=16 -> g_leaf=19) & FORS secret (item=1, leaves_per_tree=4096, idx=2731 -> g_leaf=6827) KATs
+  f_leaves16: [16] u32;
+  pqs_fors_leaves(3, 16, 0x01020304, 0x05060708, 9, pk_h[..], sk_seed[..], f_leaves16[..]);
+  #assert f_leaves16[12] == 0xef7c48ad && f_leaves16[13] == 0x5fbec649 && f_leaves16[14] == 0x1bc19832 && f_leaves16[15] == 0xe2256acb;
+
+  f_idx2 := [2] u32.[5, 2731];
+  f_sec8: [8] u32;
+  pqs_fors_secrets(1, 4096, 0x01020304, 0x05060708, 9, pk_h[..], sk_seed[..], f_idx2[..], f_sec8[..]);
+  #assert f_sec8[4] == 0xf510f3ea && f_sec8[5] == 0x5fc5f34a && f_sec8[6] == 0x9fa4e9e2 && f_sec8[7] == 0xbdba31ab;
+
+  // 5. WOTS+ full-chain sign KAT (item=177, leaves_per_tree=3 -> chain=2, t=5 -> leaf=2, l_idx=1)
+  // AND ConnectBlock batch WOTS+ verify KATs (item=0 -> digit=15; item=35 -> b=1, chain=0, digit=14; item=37 -> b=1, chain=2, digit=3)
+  lt_sign := [6] u32.[0, 0, 0,  5, 0x11223344, 0x55667788];
+  w_ep: [712] u32;
+  pqs_wots_chains_sign(177, 3, pk_h[..], sk_seed[..], lt_sign[..], w_ep[..]);
+  #assert w_ep[708] == 0x3a5b7cce && w_ep[709] == 0x724b5e62 && w_ep[710] == 0xebe54815 && w_ep[711] == 0x5ab66693;
+
+  bv_adrs := [8] u32.[2, 3, 4, 5,  5, 0x11223344, 0x55667788, 2];
+  bv_dig: [38] u32;
+  bv_dig[0] = 15;
+  bv_dig[35] = 14;
+  bv_dig[37] = 3;
+  bv_sigs: [152] u32;
+  bv_sigs[0] = 0xdeadbeef; bv_sigs[1] = 0xcafebabe; bv_sigs[2] = 0x13572468; bv_sigs[3] = 0x9bdf0ace;
+  bv_sigs[140] = sk_seed[0]; bv_sigs[141] = sk_seed[1]; bv_sigs[142] = sk_seed[2]; bv_sigs[143] = sk_seed[3];
+  bv_sigs[148] = 0xdcd2c6c6; bv_sigs[149] = 0x845ac28e; bv_sigs[150] = 0xe833a00e; bv_sigs[151] = 0xe6d8538e;
+  bv_out: [152] u32;
+  pqs_batch_wots_verify(0, b_pkh16[..], bv_adrs[..], bv_dig[..], bv_sigs[..], bv_out[..]);
+  pqs_batch_wots_verify(35, b_pkh16[..], bv_adrs[..], bv_dig[..], bv_sigs[..], bv_out[..]);
+  pqs_batch_wots_verify(37, b_pkh16[..], bv_adrs[..], bv_dig[..], bv_sigs[..], bv_out[..]);
+  #assert bv_out[0] == 0xdeadbeef && bv_out[1] == 0xcafebabe && bv_out[2] == 0x13572468 && bv_out[3] == 0x9bdf0ace;
+  #assert bv_out[140] == 0x8e1314aa && bv_out[141] == 0xf85b953b && bv_out[142] == 0xb706ad98 && bv_out[143] == 0x8a415cca;
+  #assert bv_out[148] == 0x3a5b7cce && bv_out[149] == 0x724b5e62 && bv_out[150] == 0xebe54815 && bv_out[151] == 0x5ab66693;
+
+  // 6. Merkle level KAT (item=5, pairs_per_tree=2 -> local_pair=1, t_idx=2, height=3, base_h0=64 -> node_idx=9)
+  m_desc: [15] u32;
+  m_desc[10] = 4; m_desc[11] = 0x01020304; m_desc[12] = 0x05060708; m_desc[13] = 7; m_desc[14] = 64;
+  m_in: [48] u32;
+  for k: 0..<4 { m_in[40 + k] = sk_seed[k]; m_in[44 + k] = r_in[k]; }
+  m_out: [24] u32;
+  pqs_merkle_level(5, 2, PQS_ADRS_TREE, 3, pk_h[..], m_desc[..], m_in[..], m_out[..]);
+  #assert m_out[20] == 0xee58e724 && m_out[21] == 0x8dfa921b && m_out[22] == 0x8efb91ae && m_out[23] == 0x926d0b82;
+}
