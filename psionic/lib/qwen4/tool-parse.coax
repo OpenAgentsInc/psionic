@@ -627,6 +627,232 @@ q4_parse_step :: (
   return Q4P_OK;
 }
 
+q4p_put_out :: (out: [] u8, w: [] int, s: string) -> bool #effects(all) {
+  if w[0] + s.count > out.count { return false; }
+  base := w[0];
+  for i: 0..<s.count { out[base + i] = s[i]; }
+  w[0] = base + s.count;
+  return true;
+}
+
+q4p_tool_fn_obj :: (td: Jv, t: int, out_fn: [] int) -> bool #effects(all) {
+  if jv_kind(td, t) != JV_OBJECT { return false; }
+  ty := jv_get(td, t, "type");
+  if jv_kind(td, ty) != 0 && !jv_raw_eq(jv_raw(td, ty), "function") { return false; }
+  fn := jv_get(td, t, "function");
+  if jv_kind(td, fn) == JV_OBJECT {
+    out_fn[0] = fn;
+    return true;
+  }
+  if jv_kind(td, jv_get(td, t, "name")) == JV_STRING {
+    out_fn[0] = t;
+    return true;
+  }
+  return false;
+}
+
+// Deterministic XML tool-call scaffolding completion inside Q4P_PHASE_TOOLS (#authority).
+// Returns > 0 byte count written to out_buf when the next XML scaffolding bytes are
+// unambiguously determined by the Qwen4 tool grammar + active tools_json schema,
+// 0 when model sampling must continue, or negative -Q4P_ERR_* on invalid inputs/capacity.
+q4_xml_skip_plan :: (
+  st: [] Q4ParseState,
+  acc: string,
+  tools_json: string,
+  jnodes: [] JvNode,
+  out_buf: [] u8
+) -> int #export_c #effects(all) {
+  if st.count < 1 { return -Q4P_ERR_CAP; }
+  if st[0].phase != Q4P_PHASE_TOOLS || tools_json.count == 0 { return 0; }
+
+  td: [1] Jv;
+  if !jv_parse(td[..], tools_json, jnodes) { return -Q4P_ERR_JSON; }
+  tk := jv_kind(td[0], 0);
+  if tk == JV_NULL { return 0; }
+  if tk != JV_ARRAY { return -Q4P_ERR_JSON; }
+
+  has_valid_tool := false;
+  fn_slot: [1] int;
+  t_iter := td[0].nodes[0].first;
+  while t_iter != -1 {
+    if q4p_tool_fn_obj(td[0], t_iter, fn_slot[..]) {
+      nm := jv_get(td[0], fn_slot[0], "name");
+      nbuf: [256] u8;
+      nlen := jv_str(td[0], nm, nbuf[..]);
+      if nlen > 0 {
+        has_valid_tool = true;
+        break;
+      }
+    }
+    t_iter = td[0].nodes[t_iter].next;
+  }
+  if !has_valid_tool { return 0; }
+
+  tool_open := "<tool_call>";
+  scan := st[0].cursor;
+  last_match_end := scan;
+  while true {
+    name_start: [1] int;
+    open_at := q4p_find_crlf(acc, scan, tool_open, "<function=", name_start[..]);
+    if open_at < scan { break; }
+    body_start: [1] int;
+    gt_pos := q4p_find_crlf(acc, name_start[0], ">", "", body_start[..]);
+    if gt_pos < name_start[0] { break; }
+    next_scan: [1] int;
+    close_pos := q4p_find_crlf(acc, body_start[0], "</function>", "</tool_call>", next_scan[..]);
+    if close_pos < body_start[0] { break; }
+    last_match_end = next_scan[0];
+    scan = next_scan[0];
+  }
+
+  tc_pos := q4p_find(acc, last_match_end, tool_open);
+  if tc_pos == -1 { return 0; }
+  after_tc := tc_pos + tool_open.count;
+  if q4p_find(acc, after_tc, "</tool_call>") != -1 { return 0; }
+
+  tail := acc[after_tc..<acc.count];
+  open_scaff := "\n<function=";
+  w: [1] int;
+
+  // 1. Just emitted <tool_call> (or partial "\n<function="): deterministically complete "\n<function="
+  if tail.count <= open_scaff.count {
+    if open_scaff[0..<tail.count] != tail { return 0; }
+    if !q4p_put_out(out_buf, w[..], open_scaff[tail.count..<open_scaff.count]) { return -Q4P_ERR_CAP; }
+    return w[0];
+  }
+
+  if tail[0..<open_scaff.count] != open_scaff { return 0; }
+  after_fn := open_scaff.count;
+  gt_nl := q4p_find(tail, after_fn, ">\n");
+
+  // 2. Inside <function=<prefix> (no '>' or '\n' yet): check unique tool name prefix match
+  if gt_nl == -1 {
+    if q4p_find(tail, after_fn, ">") != -1 || q4p_find(tail, after_fn, "\n") != -1 { return 0; }
+    prefix := tail[after_fn..<tail.count];
+
+    matches := 0;
+    matched_fn: int;
+    rem_buf: [256] u8;
+    rem_len: int;
+    ti := td[0].nodes[0].first;
+    while ti != -1 {
+      if q4p_tool_fn_obj(td[0], ti, fn_slot[..]) {
+        nm := jv_get(td[0], fn_slot[0], "name");
+        nbuf: [256] u8;
+        nlen := jv_str(td[0], nm, nbuf[..]);
+        if nlen >= prefix.count && cast(string) nbuf[0..<prefix.count] == prefix {
+          matches += 1;
+          matched_fn = fn_slot[0];
+          rem_len = nlen - prefix.count;
+          for i: 0..<rem_len { rem_buf[i] = nbuf[prefix.count + i]; }
+        }
+      }
+      ti = td[0].nodes[ti].next;
+    }
+    if matches != 1 { return 0; }
+
+    if !q4p_put_out(out_buf, w[..], cast(string) rem_buf[0..<rem_len]) { return -Q4P_ERR_CAP; }
+
+    params := jv_get(td[0], matched_fn, "parameters");
+    props := jv_get(td[0], params, "properties");
+    req := jv_get(td[0], params, "required");
+    empty_req := jv_kind(td[0], req) == JV_ARRAY && jv_len(td[0], req) == 0;
+
+    if jv_kind(td[0], props) == JV_OBJECT && !empty_req {
+      n_props := jv_len(td[0], props);
+      if n_props == 1 {
+        p0 := td[0].nodes[props].first;
+        pbuf: [256] u8;
+        plen := jv_unescape(jv_key(td[0], p0), pbuf[..]);
+        if plen > 0 {
+          if !q4p_put_out(out_buf, w[..], ">\n<parameter=") { return -Q4P_ERR_CAP; }
+          if !q4p_put_out(out_buf, w[..], cast(string) pbuf[0..<plen]) { return -Q4P_ERR_CAP; }
+          if !q4p_put_out(out_buf, w[..], ">\n") { return -Q4P_ERR_CAP; }
+          return w[0];
+        }
+      } else if n_props >= 2 {
+        if !q4p_put_out(out_buf, w[..], ">\n<parameter=") { return -Q4P_ERR_CAP; }
+        return w[0];
+      }
+    }
+    if !q4p_put_out(out_buf, w[..], ">\n") { return -Q4P_ERR_CAP; }
+    return w[0];
+  }
+
+  // 3. Inside <function=NAME>\n body: step past complete <parameter=K>\nV\n</parameter>\n blocks
+  fn_name := q4p_trim_ascii(tail[after_fn..<gt_nl]);
+  if fn_name.count == 0 { return 0; }
+  body_tail := tail[gt_nl + 2..<tail.count];
+  param_open := "<parameter=";
+  param_end := "\n</parameter>\n";
+
+  p := 0;
+  while p + param_open.count < body_tail.count && body_tail[p..<p + param_open.count] == param_open { // mutant: equivalent (when p + 11 == body_tail.count, pgt at end of string is -1 and breaks identically)
+    pgt := q4p_find(body_tail, p + param_open.count, ">\n");
+    if pgt == -1 { break; }
+    pcl := q4p_find(body_tail, pgt + 2, param_end);
+    if pcl < 0 { return 0; } // mutant: equivalent (q4p_find from pgt + 2 >= 13 returns either -1 or >= 13, never 0)
+    p = pcl + param_end.count;
+  }
+
+  rem_line := body_tail[p..<body_tail.count];
+
+  // 3a. Unambiguous <parameter=<p_prefix> completion against tool's declared properties
+  if rem_line.count > param_open.count && rem_line[0..<param_open.count] == param_open {
+    if q4p_find(rem_line, param_open.count, ">") != -1 || q4p_find(rem_line, param_open.count, "\n") != -1 {
+      return 0;
+    }
+    p_prefix := rem_line[param_open.count..<rem_line.count];
+    has_props: bool;
+    props: int;
+    ti := td[0].nodes[0].first;
+    while ti != -1 {
+      if q4p_tool_fn_obj(td[0], ti, fn_slot[..]) {
+        nm := jv_get(td[0], fn_slot[0], "name");
+        if jv_kind(td[0], nm) == JV_STRING && jv_raw_eq(jv_raw(td[0], nm), fn_name) {
+          pr := jv_get(td[0], jv_get(td[0], fn_slot[0], "parameters"), "properties");
+          if jv_kind(td[0], pr) == JV_OBJECT {
+            props = pr;
+            has_props = true;
+          }
+          break;
+        }
+      }
+      ti = td[0].nodes[ti].next;
+    }
+    if !has_props { return 0; }
+
+    p_matches := 0;
+    prem_buf: [256] u8;
+    prem_len: int;
+    pm := td[0].nodes[props].first;
+    while pm != -1 {
+      kbuf: [256] u8;
+      kl := jv_unescape(jv_key(td[0], pm), kbuf[..]);
+      if kl >= p_prefix.count && cast(string) kbuf[0..<p_prefix.count] == p_prefix {
+        p_matches += 1;
+        prem_len = kl - p_prefix.count;
+        for i: 0..<prem_len { prem_buf[i] = kbuf[p_prefix.count + i]; }
+      }
+      pm = td[0].nodes[pm].next;
+    }
+    if p_matches != 1 { return 0; }
+    if !q4p_put_out(out_buf, w[..], cast(string) prem_buf[0..<prem_len]) { return -Q4P_ERR_CAP; }
+    if !q4p_put_out(out_buf, w[..], ">\n") { return -Q4P_ERR_CAP; }
+    return w[0];
+  }
+
+  // 3b. Unambiguous closing "</" / "</f..." -> complete "...function>\n</tool_call><|im_end|>"
+  close_xml := "</function>\n</tool_call>";
+  close_full := "</function>\n</tool_call><|im_end|>";
+  if rem_line.count >= 2 && rem_line.count < close_xml.count && close_xml[0..<rem_line.count] == rem_line { // mutant: equivalent (if rem_line.count == close_xml.count, "</tool_call>" check at after_tc already returned 0)
+    if !q4p_put_out(out_buf, w[..], close_full[rem_line.count..<close_full.count]) { return -Q4P_ERR_CAP; }
+    return w[0];
+  }
+
+  return 0;
+}
+
 // ---------------------------------------------------------------------------
 // #test and #forall authority checks
 // ---------------------------------------------------------------------------
@@ -974,4 +1200,160 @@ q4_parse_step :: (
   jo_put(bo[..], "</function>\n</tool_call>");
   #assert q4_parse_init(st[..], Q4P_MODE_OFF) == Q4P_OK;
   #assert q4_parse_step(st[..], jo_text(bo[..]), "", true, jnodes[..], calls[..], cbuf[..], step[..]) == Q4P_ERR_CAP;
+}
+
+#test "q4_xml_skip_plan deterministically completes <tool_call>, unique tool/param names, and </f closing" {
+  jnodes: [512] JvNode;
+  out: [256] u8;
+  st: [1] Q4ParseState;
+  tools := "[123,{\"type\":\"other\",\"function\":{\"name\":\"skip_me\"}},{\"type\":\"function\",\"function\":{\"name\":\"\"}} ,{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"read_pdf\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"pages\":{\"type\":\"string\"}},\"required\":[\"path\"]}}},{\"name\":\"opt_tool\",\"parameters\":{\"type\":\"object\",\"properties\":{\"flag\":{\"type\":\"boolean\"}},\"required\":[]}},{\"type\":\"function\",\"function\":{\"name\":\"no_props\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}},{\"type\":\"function\",\"function\":{\"name\":\"empty_pname\",\"parameters\":{\"type\":\"object\",\"properties\":{\"\":{\"type\":\"string\"}}}}},{\"type\":\"function\",\"function\":{\"name\":\"bare_fn\"}}]";
+
+  // Capacity & phase/empty-tools guards
+  #assert q4_xml_skip_plan(st[0..<0], "<tool_call>", tools, jnodes[..], out[..]) == -Q4P_ERR_CAP;
+  #assert q4_parse_init(st[..], Q4P_MODE_ADAPTIVE) == Q4P_OK;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>", tools, jnodes[..], out[..]) == 0;
+  st[0].phase = Q4P_PHASE_CONTENT;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>", tools, jnodes[..], out[..]) == 0;
+  st[0].phase = Q4P_PHASE_TOOLS;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>", "", jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>", "null", jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>", "[]", jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>", "[{\"type\":\"other\"}]", jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>", "{bad", jnodes[..], out[..]) == -Q4P_ERR_JSON;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>", "{}", jnodes[..], out[..]) == -Q4P_ERR_JSON;
+  #assert q4_xml_skip_plan(st[..], "plain prose without tag", tools, jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>bogus</tool_call>", tools, jnodes[..], out[..]) == 0;
+
+  // 1. Opening <tool_call> -> "\n<function=" (and partial "\n<f" -> "unction=")
+  n := q4_xml_skip_plan(st[..], "prefix <tool_call>", tools, jnodes[..], out[..]);
+  #assert n == 11 && cast(string) out[0..<n] == "\n<function=";
+  #assert q4_xml_skip_plan(st[..], "<tool_call>", tools, jnodes[..], out[0..<10]) == -Q4P_ERR_CAP;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>", tools, jnodes[..], out[0..<11]) == 11;
+  n = q4_xml_skip_plan(st[..], "<tool_call>\n<f", tools, jnodes[..], out[..]);
+  #assert n == 8 && cast(string) out[0..<n] == "unction=";
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\r\n<function=", tools, jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=", tools, jnodes[..], out[..]) == 0;
+
+  // 2. Ambiguous prefix "read_" -> 0; unique 1-param "read_f" -> "ile>\n<parameter=path>\n"
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_", tools, jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=unknown", tools, jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_f>", tools, jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_f\n", tools, jnodes[..], out[..]) == 0;
+
+  n = q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_f", tools, jnodes[..], out[..]);
+  #assert n == 22 && cast(string) out[0..<n] == "ile>\n<parameter=path>\n";
+  // Exact match on full name ("read_file" without '>' yet) -> ">\n<parameter=path>\n"
+  n = q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_file", tools, jnodes[..], out[..]);
+  #assert n == 19 && cast(string) out[0..<n] == ">\n<parameter=path>\n";
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_f", tools, jnodes[..], out[0..<2]) == -Q4P_ERR_CAP;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_f", tools, jnodes[..], out[0..<15]) == -Q4P_ERR_CAP;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_f", tools, jnodes[..], out[0..<19]) == -Q4P_ERR_CAP;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_f", tools, jnodes[..], out[0..<21]) == -Q4P_ERR_CAP;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_f", tools, jnodes[..], out[0..<22]) == 22;
+
+  // 2-param tool "read_p" -> "df>\n<parameter="
+  n = q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_p", tools, jnodes[..], out[..]);
+  #assert n == 15 && cast(string) out[0..<n] == "df>\n<parameter=";
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_p", tools, jnodes[..], out[0..<14]) == -Q4P_ERR_CAP;
+
+  // Optional-only required:[], empty properties:{}, empty param name "", and bare_fn -> ">\n"
+  n = q4_xml_skip_plan(st[..], "<tool_call>\n<function=opt_", tools, jnodes[..], out[..]);
+  #assert n == 6 && cast(string) out[0..<n] == "tool>\n";
+  n = q4_xml_skip_plan(st[..], "<tool_call>\n<function=no_p", tools, jnodes[..], out[..]);
+  #assert n == 6 && cast(string) out[0..<n] == "rops>\n";
+  n = q4_xml_skip_plan(st[..], "<tool_call>\n<function=empty_p", tools, jnodes[..], out[..]);
+  #assert n == 6 && cast(string) out[0..<n] == "name>\n";
+  n = q4_xml_skip_plan(st[..], "<tool_call>\n<function=bare_", tools, jnodes[..], out[..]);
+  #assert n == 4 && cast(string) out[0..<n] == "fn>\n";
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=bare_", tools, jnodes[..], out[0..<3]) == -Q4P_ERR_CAP;
+
+  // 3a. Parameter completion inside read_pdf ("pa" ambiguous, "pat" -> "h>\n", "pag" -> "es>\n")
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=   >\n<parameter=p", tools, jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=bare_fn>\n<parameter=x", tools, jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_pdf>\n<parameter=", tools, jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_pdf>\n<parameter=pa", tools, jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_pdf>\n<parameter=pat>", tools, jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_pdf>\n<parameter=pat\n", tools, jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_pdf>\n<parameter=zzz", tools, jnodes[..], out[..]) == 0;
+  n = q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_pdf>\n<parameter=pat", tools, jnodes[..], out[..]);
+  #assert n == 3 && cast(string) out[0..<n] == "h>\n";
+  n = q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_pdf>\n<parameter=path", tools, jnodes[..], out[..]);
+  #assert n == 2 && cast(string) out[0..<n] == ">\n";
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_pdf>\n<parameter=pat", tools, jnodes[..], out[0..<0]) == -Q4P_ERR_CAP;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_pdf>\n<parameter=pat", tools, jnodes[..], out[0..<2]) == -Q4P_ERR_CAP;
+  // Second parameter after first </parameter>\n
+  n = q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_pdf>\n<parameter=path>\na.pdf\n</parameter>\n<parameter=pag", tools, jnodes[..], out[..]);
+  #assert n == 4 && cast(string) out[0..<n] == "es>\n";
+
+  // 3b. Never trigger inside an open parameter value (even if value contains "</f" or "<parameter=")
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_file>\n<parameter=path>\n</f", tools, jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_file>\n<parameter=path>\n<div>\n</f", tools, jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_pdf>\n<parameter=path>\n<parameter=pag", tools, jnodes[..], out[..]) == 0;
+
+  // Closing "</f" and "</" after </parameter>\n (and after 2nd completed call!)
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_file>\n<parameter=path>\na.c\n</parameter>\n<", tools, jnodes[..], out[..]) == 0;
+  n = q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_file>\n<parameter=path>\na.c\n</parameter>\n</f", tools, jnodes[..], out[..]);
+  #assert n == 31 && cast(string) out[0..<n] == "unction>\n</tool_call><|im_end|>";
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=read_file>\n<parameter=path>\na.c\n</parameter>\n</f", tools, jnodes[..], out[0..<30]) == -Q4P_ERR_CAP;
+  n = q4_xml_skip_plan(st[..], "<tool_call>\n<function=no_props>\n</", tools, jnodes[..], out[..]);
+  #assert n == 32 && cast(string) out[0..<n] == "function>\n</tool_call><|im_end|>";
+
+  // 1-char tool name + empty-name tool + delimiter-containing tool/param names + empty parameter value & key edge cases
+  pure_one := "[{\"name\":\"f\",\"parameters\":{\"properties\":{\"x\":{\"type\":\"string\"}}}}]";
+  one_tool := "[{\"name\":\"f\",\"parameters\":{\"properties\":{\"x\":{\"type\":\"string\"}}}},123,{\"type\":\"other\"},{\"name\":123},{\"name\":\"\"}]";
+  #assert q4_xml_skip_plan(st[..], "<tool_call>", "[123]", jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>", "[{\"type\":\"other\"}]", jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>", "[{}]", jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>", "[{\"name\":\"\"}]", jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>x", pure_one, jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=", pure_one, jnodes[..], out[..]) == 0;
+  n = q4_xml_skip_plan(st[..], "<tool_call>\n<function=f", one_tool, jnodes[..], out[..]);
+  #assert n == 16 && cast(string) out[0..<n] == ">\n<parameter=x>\n";
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=f>\n<parameter=", pure_one, jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=missing_fn>\n<parameter=x", one_tool, jnodes[..], out[..]) == 0;
+  n = q4_xml_skip_plan(st[..], "<tool_call>\n<function=f>\n</f", one_tool, jnodes[..], out[..]);
+  #assert n == 31 && cast(string) out[0..<n] == "unction>\n</tool_call><|im_end|>";
+  // Unclosed parameter missing newline before </parameter> MUST return 0 (kills pgt + 2 -> pgt - 2!)
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=f>\n<parameter=x>\n</parameter>\n</f", pure_one, jnodes[..], out[..]) == 0;
+  // Empty parameter value ("<parameter=x>\n\n</parameter>\n</f")
+  n = q4_xml_skip_plan(st[..], "<tool_call>\n<function=f>\n<parameter=x>\n\n</parameter>\n</f", one_tool, jnodes[..], out[..]);
+  #assert n == 31;
+
+  // Delimiter '>' and '\n' guards when schema itself has unusual names
+  weird_tools := "[{\"name\":\"bad>fn\",\"parameters\":{\"properties\":{\"p>1\":{\"type\":\"string\"},\"p\\n2\":{\"type\":\"string\"}}}},{\"name\":\"bad\\nfn\"}]";
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=bad>", weird_tools, jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=bad\n", weird_tools, jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=bad>fn>\n<parameter=p>", weird_tools, jnodes[..], out[..]) == 0;
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=bad>fn>\n<parameter=p\n", weird_tools, jnodes[..], out[..]) == 0;
+
+  // Empty function name in first completed call (`gt_pos == name_start[0]`), then second unclosed <tool_call>!
+  empty_first := "<tool_call>\n<function=>\n</function>\n</tool_call><tool_call>\n<function=read_f";
+  st[0].cursor = 0;
+  n = q4_xml_skip_plan(st[..], empty_first, tools, jnodes[..], out[..]);
+  #assert n == 22 && cast(string) out[0..<n] == "ile>\n<parameter=path>\n";
+
+  // After a first completed <tool_call>...</tool_call>, skips into a second unclosed <tool_call>!
+  two_tc := "<tool_call>\n<function=no_props>\n</function>\n</tool_call><tool_call>\n<function=read_f";
+  st[0].cursor = 0;
+  n = q4_xml_skip_plan(st[..], two_tc, tools, jnodes[..], out[..]);
+  #assert n == 22 && cast(string) out[0..<n] == "ile>\n<parameter=path>\n";
+  // Completed single call with nothing after -> 0
+  #assert q4_xml_skip_plan(st[..], "<tool_call>\n<function=no_props>\n</function>\n</tool_call>", tools, jnodes[..], out[..]) == 0;
+}
+
+#forall "q4_xml_skip_plan closing suffix matches exact remainder for every prefix length 2..23" plen: 2..<24 {
+  jnodes: [128] JvNode;
+  out: [128] u8;
+  st: [1] Q4ParseState;
+  st[0].phase = Q4P_PHASE_TOOLS;
+  tools := "[{\"type\":\"function\",\"function\":{\"name\":\"sh\",\"parameters\":{\"properties\":{\"c\":{\"type\":\"string\"}}}}}]";
+  base := "<tool_call>\n<function=sh>\n<parameter=c>\nls\n</parameter>\n";
+  close_full := "</function>\n</tool_call><|im_end|>";
+  abuf: [128] u8;
+  for i: 0..<base.count { abuf[i] = base[i]; }
+  for i: 0..<plen { abuf[base.count + i] = close_full[i]; }
+  acc := cast(string) abuf[0..<base.count + plen];
+  n := q4_xml_skip_plan(st[..], acc, tools, jnodes[..], out[..]);
+  #assert n == close_full.count - plen;
+  #assert cast(string) out[0..<n] == close_full[plen..<close_full.count];
 }

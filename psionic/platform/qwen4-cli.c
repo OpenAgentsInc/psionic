@@ -17,6 +17,69 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+
+static double current_rss_mib(void) {
+#ifdef __APPLE__
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
+        return (double)info.resident_size / (1024.0 * 1024.0);
+    }
+    return 0.0;
+#elif defined(_WIN32)
+    typedef struct {
+        DWORD  cb;
+        DWORD  PageFaultCount;
+        SIZE_T PeakWorkingSetSize;
+        SIZE_T WorkingSetSize;
+        SIZE_T QuotaPeakPagedPoolUsage;
+        SIZE_T QuotaPagedPoolUsage;
+        SIZE_T QuotaPeakNonPagedPoolUsage;
+        SIZE_T QuotaNonPagedPoolUsage;
+        SIZE_T PagefileUsage;
+        SIZE_T PeakPagefileUsage;
+    } Q4WinProcMemCounters;
+    typedef BOOL (WINAPI *GetProcMemFn)(HANDLE, Q4WinProcMemCounters *, DWORD);
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    if (k32) {
+        GetProcMemFn fn = (GetProcMemFn)(uintptr_t)GetProcAddress(k32, "K32GetProcessMemoryInfo");
+        Q4WinProcMemCounters pmc;
+        memset(&pmc, 0, sizeof(pmc));
+        pmc.cb = (DWORD)sizeof(pmc);
+        if (fn && fn(GetCurrentProcess(), &pmc, pmc.cb)) {
+            return (double)pmc.WorkingSetSize / (1024.0 * 1024.0);
+        }
+    }
+    return 0.0;
+#else
+    FILE *fp = fopen("/proc/self/statm", "r");
+    if (fp) {
+        unsigned long long total_pages = 0, rss_pages = 0;
+        int ok = (fscanf(fp, "%llu %llu", &total_pages, &rss_pages) == 2);
+        fclose(fp);
+        if (ok) {
+            long ps = sysconf(_SC_PAGESIZE);
+            if (ps > 0) return ((double)rss_pages * (double)ps) / (1024.0 * 1024.0);
+        }
+    }
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        return (double)ru.ru_maxrss / 1024.0;
+    }
+    return 0.0;
+#endif
+}
 
 static double now_ms(void) {
     struct timespec ts;
@@ -562,6 +625,233 @@ static int run_mtp_parity_test(const char *model_path, const char *mtp_path, con
     return all_ok ? 0 : 1;
 }
 
+/* Unified Phase 0/1 JSON benchmark gate (--bench-suite <out.json>) */
+static int run_bench_suite(const char *model_path, const char *mtp_path, const char *kernel_path,
+                           int max_ctx, int draft_k, int no_mtp, int disable_qsa,
+                           const char *out_json_path) {
+    int eff_k = no_mtp ? 0 : (draft_k > 0 ? draft_k : (mtp_path ? 2 : 0));
+    Qwen4SessionOpts opts = {0};
+    opts.gguf_path = model_path;
+    opts.kernel_path = kernel_path;
+    opts.mtp_path = no_mtp ? NULL : mtp_path;
+    opts.max_ctx = max_ctx > 0 ? max_ctx : 4096;
+    opts.draft_k = eff_k;
+    opts.disable_qsa = disable_qsa;
+
+    Qwen4HwProbe hw;
+    memset(&hw, 0, sizeof(hw));
+    (void)qwen4_probe_hw(&hw);
+
+    char err[512] = {0};
+    double t_open0 = now_ms();
+    Qwen4Session *s = NULL;
+    if (qwen4_session_open(&opts, &s, err, sizeof(err)) != 0) {
+        fprintf(stderr, "bench-suite open failed: %s\n", err);
+        return 1;
+    }
+    double load_ms = now_ms() - t_open0;
+    const Qwen4Tokenizer *tok = qwen4_session_tokenizer(s);
+    int mtp_ready = (!no_mtp && eff_k > 0 && qwen4_session_mtp_ready(s)) ? 1 : 0;
+    int sess_ctx = qwen4_session_max_ctx(s);
+
+    const char *code_prompt =
+        "Write a complete, self-contained C11 implementation of a 64-bit Robin Hood open-addressed hash table "
+        "with init, free, insert, lookup, erase, power-of-two resize, and thorough assertion tests.";
+    const char *prose_prompt =
+        "Explain in clear, thorough technical prose how hybrid linear recurrent state-space layers and sparse "
+        "block-indexed key-value attention complement each other in long-context language models.";
+
+    int32_t *code_ids = NULL, *prose_ids = NULL;
+    int n_code = 0, n_prose = 0;
+    if (encode_prompt_tokens(tok, code_prompt, 0, 0, &code_ids, &n_code) != 0 ||
+        encode_prompt_tokens(tok, prose_prompt, 0, 0, &prose_ids, &n_prose) != 0) {
+        free(code_ids); free(prose_ids);
+        qwen4_session_close(s);
+        return 1;
+    }
+
+    Qwen4SampleParams sp = {0};
+    sp.temperature = 0.0f;
+
+    /* 1. Prefill pp512 & pp2048 */
+    const char *pf_para =
+        "The quick brown fox jumps over the lazy dog while benchmarking hybrid recurrent DeltaNet and sparse QSA prefill throughput. ";
+    int32_t *pf_unit = NULL;
+    size_t n_pf_unit = 0;
+    if (qwen4_tokenize_segment_alloc(tok, pf_para, strlen(pf_para), 0, &pf_unit, &n_pf_unit) != QWEN4_OK || n_pf_unit == 0) {
+        free(code_ids); free(prose_ids); free(pf_unit);
+        qwen4_session_close(s);
+        return 1;
+    }
+    int32_t *pf_seq = (int32_t *)malloc(2048u * sizeof(int32_t));
+    for (int i = 0; i < 2048; i++) pf_seq[i] = pf_unit[(size_t)i % n_pf_unit];
+    free(pf_unit);
+
+    /* Warmup 1 short prefill */
+    qwen4_session_reset(s);
+    if (qwen4_prefill(s, pf_seq, 32, 1) != 0) {
+        free(pf_seq); free(code_ids); free(prose_ids);
+        qwen4_session_close(s);
+        return 1;
+    }
+
+    double pp512_ms = 0.0, pp512_tps = 0.0;
+    if (sess_ctx >= 544) {
+        qwen4_session_reset(s);
+        double t0 = now_ms();
+        if (qwen4_prefill(s, pf_seq, 512, 1) != 0) {
+            fprintf(stderr, "bench-suite pp512 failed: %s\n", qwen4_session_error(s));
+            free(pf_seq); free(code_ids); free(prose_ids);
+            qwen4_session_close(s);
+            return 1;
+        }
+        pp512_ms = now_ms() - t0;
+        pp512_tps = pp512_ms > 0.0 ? (512000.0 / pp512_ms) : 0.0;
+    }
+
+    double pp2048_ms = 0.0, pp2048_tps = 0.0;
+    if (sess_ctx >= 2080) {
+        qwen4_session_reset(s);
+        double t0 = now_ms();
+        if (qwen4_prefill(s, pf_seq, 2048, 1) != 0) {
+            fprintf(stderr, "bench-suite pp2048 failed: %s\n", qwen4_session_error(s));
+            free(pf_seq); free(code_ids); free(prose_ids);
+            qwen4_session_close(s);
+            return 1;
+        }
+        pp2048_ms = now_ms() - t0;
+        pp2048_tps = pp2048_ms > 0.0 ? (2048000.0 / pp2048_ms) : 0.0;
+    }
+    free(pf_seq);
+    double prefill_tps = (pp2048_tps > 0.0) ? pp2048_tps : pp512_tps;
+
+    /* 2. Deterministic T=1 greedy decode (64 tokens after 2-step warmup) */
+    qwen4_session_reset(s);
+    if (qwen4_prefill(s, code_ids, n_code, 1) != 0) {
+        free(code_ids); free(prose_ids); qwen4_session_close(s); return 1;
+    }
+    int32_t cur = qwen4_sample(s, &sp, NULL);
+    for (int w = 0; w < 2; w++) {
+        if (qwen4_tokenizer_is_stop(tok, cur)) cur = code_ids[w % n_code];
+        if (qwen4_step(s, cur, 1) != 0) { free(code_ids); free(prose_ids); qwen4_session_close(s); return 1; }
+        cur = qwen4_sample(s, &sp, NULL);
+    }
+    int t1_toks = 0;
+    double tt1_0 = now_ms();
+    for (int i = 0; i < 64; i++) {
+        if (qwen4_tokenizer_is_stop(tok, cur)) cur = code_ids[i % n_code];
+        if (qwen4_step(s, cur, 1) != 0) break;
+        cur = qwen4_sample(s, &sp, NULL);
+        t1_toks++;
+    }
+    double tt1_ms = now_ms() - tt1_0;
+    double t1_tps = (tt1_ms > 0.0 && t1_toks > 0) ? ((double)t1_toks * 1000.0 / tt1_ms) : 0.0;
+
+    /* 3. MTP coding decode (128 tokens) & MTP prose decode (128 tokens) when --mtp active */
+    double mtp_code_tps = 0.0, mtp_code_acc = 0.0;
+    double mtp_prose_tps = 0.0, mtp_prose_acc = 0.0;
+    if (mtp_ready) {
+        const int32_t *prompts[2] = { code_ids, prose_ids };
+        int plen[2] = { n_code, n_prose };
+        double out_tps[2] = { 0.0, 0.0 };
+        double out_acc[2] = { 0.0, 0.0 };
+        for (int m = 0; m < 2; m++) {
+            qwen4_session_reset(s);
+            if (qwen4_prefill(s, prompts[m], plen[m], 1) != 0) break;
+            int32_t m_cur = qwen4_sample(s, &sp, NULL);
+            int gen = 0, vcalls = 0, acc_sum = 0;
+            double tm0 = now_ms();
+            while (gen < 128) {
+                if (qwen4_tokenizer_is_stop(tok, m_cur)) m_cur = prompts[m][gen % plen[m]];
+                int32_t acc_ids[8] = {0};
+                int32_t bonus = 0;
+                int a = qwen4_step_mtp(s, m_cur, eff_k, &sp, NULL, acc_ids, &bonus);
+                if (a < 0) break;
+                vcalls++;
+                acc_sum += a;
+                gen += 1 + a;
+                m_cur = bonus;
+            }
+            double tm_ms = now_ms() - tm0;
+            out_tps[m] = (tm_ms > 0.0 && gen > 0) ? ((double)gen * 1000.0 / tm_ms) : 0.0;
+            out_acc[m] = vcalls > 0 ? ((double)acc_sum / (double)vcalls) : 0.0;
+        }
+        mtp_code_tps = out_tps[0];
+        mtp_code_acc = out_acc[0];
+        mtp_prose_tps = out_tps[1];
+        mtp_prose_acc = out_acc[1];
+    }
+
+    double rss_mib = current_rss_mib();
+    double vram_mib = (double)qwen4_allocated_bytes(s) / (1024.0 * 1024.0);
+    char *esc_dev = json_escape_alloc(hw.device_name, strlen(hw.device_name));
+    char *esc_mod = json_escape_alloc(model_path, strlen(model_path));
+    const char *bname = qwen4_backend_name(s);
+
+    char jbuf[2048];
+    int jlen = snprintf(jbuf, sizeof(jbuf),
+        "{\n"
+        "  \"backend\": \"%s\",\n"
+        "  \"device_name\": %s,\n"
+        "  \"model\": %s,\n"
+        "  \"max_ctx\": %d,\n"
+        "  \"mtp_enabled\": %s,\n"
+        "  \"draft_k\": %d,\n"
+        "  \"t1_tps\": %.2f,\n"
+        "  \"mtp_code_tps\": %.2f,\n"
+        "  \"mtp_code_avg_accept\": %.3f,\n"
+        "  \"mtp_prose_tps\": %.2f,\n"
+        "  \"mtp_prose_avg_accept\": %.3f,\n"
+        "  \"prefill_tps\": %.2f,\n"
+        "  \"pp512_tps\": %.2f,\n"
+        "  \"pp512_ms\": %.2f,\n"
+        "  \"pp2048_tps\": %.2f,\n"
+        "  \"pp2048_ms\": %.2f,\n"
+        "  \"load_ms\": %.2f,\n"
+        "  \"cold_load_ms\": %.2f,\n"
+        "  \"rss_mib\": %.2f,\n"
+        "  \"vram_mib\": %.2f\n"
+        "}\n",
+        bname ? bname : "unknown",
+        esc_dev ? esc_dev : "\"\"",
+        esc_mod ? esc_mod : "\"\"",
+        sess_ctx,
+        mtp_ready ? "true" : "false",
+        mtp_ready ? eff_k : 0,
+        t1_tps,
+        mtp_code_tps,
+        mtp_code_acc,
+        mtp_prose_tps,
+        mtp_prose_acc,
+        prefill_tps,
+        pp512_tps,
+        pp512_ms,
+        pp2048_tps,
+        pp2048_ms,
+        load_ms,
+        load_ms,
+        rss_mib,
+        vram_mib);
+
+    free(esc_dev);
+    free(esc_mod);
+    free(code_ids);
+    free(prose_ids);
+    qwen4_session_close(s);
+
+    if (out_json_path && out_json_path[0] && strcmp(out_json_path, "-") != 0) {
+        FILE *of = fopen(out_json_path, "wb");
+        if (!of) {
+            fprintf(stderr, "bench-suite failed to open %s: %s\n", out_json_path, strerror(errno));
+            return 1;
+        }
+        if (jlen > 0) fwrite(jbuf, 1, (size_t)jlen, of);
+        fclose(of);
+    }
+    if (jlen > 0) fwrite(jbuf, 1, (size_t)jlen, stdout);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *model_path = NULL;
 #ifdef __APPLE__
@@ -593,6 +883,8 @@ int main(int argc, char **argv) {
     int passkey_ctx = 0;
     int do_prefix_test = 0;
     int do_mtp_test = 0;
+    int do_bench_suite = 0;
+    const char *bench_suite_out = NULL;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -622,6 +914,12 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--passkey-ctx") == 0 && i + 1 < argc) passkey_ctx = atoi(argv[++i]);
         else if (strcmp(a, "--prefix-cache-test") == 0) do_prefix_test = 1;
         else if (strcmp(a, "--mtp-parity-test") == 0) do_mtp_test = 1;
+        else if (strcmp(a, "--bench-suite") == 0) {
+            do_bench_suite = 1;
+            if (i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0) {
+                bench_suite_out = argv[++i];
+            }
+        }
         else {
             fprintf(stderr, "unknown flag: %s\n", a);
             return 2;
@@ -665,6 +963,8 @@ int main(int argc, char **argv) {
     if (passkey_ctx > 0) return run_passkey_test(model_path, kernel_path, passkey_ctx);
     if (do_prefix_test)  return run_prefix_cache_test(model_path, kernel_path);
     if (do_mtp_test)     return run_mtp_parity_test(model_path, mtp_path, kernel_path, n_predict);
+    if (do_bench_suite)  return run_bench_suite(model_path, mtp_path, kernel_path, max_ctx,
+                                                draft_k, no_mtp, disable_qsa, bench_suite_out);
 
     if (no_mtp) { mtp_path = NULL; draft_k = 0; }
     else if (mtp_path && draft_k == 0) draft_k = 2;

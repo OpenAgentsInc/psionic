@@ -8,6 +8,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include "qwen4-gguf.h"
 #include "qwen4-tokenizer.h"
 #include "qwen4-vision.h"
@@ -151,5 +153,283 @@ const Qwen4VisionEncoder *qwen4_session_vision(const Qwen4Session *s);
 int                       qwen4_debug_qsa_select(Qwen4Session *s, int qsa_slot, int pos_q, int32_t *out_sel, int max_sel);
 const float              *qwen4_debug_qsa_kpool(const Qwen4Session *s, int qsa_slot, int *out_n_pool);
 int                       qwen4_debug_qsa_last_q(const Qwen4Session *s, int qsa_slot, float *out_q_raw512);
+
+/* ---- O(1) 64K-Bucket 3-Gram + 4-Gram Session + Workspace File-Context Drafter (#1177) ---- */
+
+#define QWEN4_WS_DRAFTER_BUCKETS     65536u
+#define QWEN4_WS_DRAFTER_MASK        (QWEN4_WS_DRAFTER_BUCKETS - 1u)
+#define QWEN4_WS_DRAFTER_PROBES      8u
+#define QWEN4_WS_DRAFTER_MAX_TOKENS  262144
+#define QWEN4_WS_DRAFTER_MAX_K       8
+#define QWEN4_WS_REF_WORKSPACE_BIT   0x80000000u
+#define QWEN4_WS_REF_POS_MASK        0x7FFFFFFFu
+
+typedef struct {
+    uint32_t tag; /* 0 = empty; non-zero = (uint32_t)(hash >> 32) | 1u */
+    uint32_t ref; /* bit 31: 1 = ws_tokens, 0 = session_tokens; bits 0..30: end index of n-gram */
+} Qwen4WsHashSlot;
+
+typedef struct {
+    Qwen4WsHashSlot *tab4;           /* [65536] open-addressed 4-gram hash table */
+    Qwen4WsHashSlot *tab3;           /* [65536] open-addressed 3-gram hash table */
+    int32_t         *session_tokens; /* [262144] rolling session token buffer */
+    int              session_len;
+    int32_t         *ws_tokens;      /* [262144] tokenized workspace file snippets (-1 = file boundary) */
+    int              ws_len;
+    int              ws_files;
+} Qwen4WorkspaceDrafter;
+
+static inline uint64_t qwen4_ws_mix64(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
+static inline uint64_t qwen4_ws_hash3(int32_t a, int32_t b, int32_t c) {
+    uint64_t h = (uint64_t)(uint32_t)a * 0x9e3779b97f4a7c15ULL;
+    h ^= (uint64_t)(uint32_t)b * 0xc2b2ae3d27d4eb4fULL;
+    h ^= (uint64_t)(uint32_t)c * 0x165667b19e3779f9ULL;
+    return qwen4_ws_mix64(h);
+}
+
+static inline uint64_t qwen4_ws_hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
+    uint64_t h = (uint64_t)(uint32_t)a * 0x9e3779b97f4a7c15ULL;
+    h ^= (uint64_t)(uint32_t)b * 0xc2b2ae3d27d4eb4fULL;
+    h ^= (uint64_t)(uint32_t)c * 0x165667b19e3779f9ULL;
+    h ^= (uint64_t)(uint32_t)d * 0x27d4eb2f165667c5ULL;
+    return qwen4_ws_mix64(h);
+}
+
+static inline void qwen4_ws_slot_put(Qwen4WsHashSlot *tab, uint64_t h, uint32_t ref) {
+    uint32_t base = (uint32_t)h & QWEN4_WS_DRAFTER_MASK;
+    uint32_t tag = ((uint32_t)(h >> 32)) | 1u;
+    /* Insert at most-recent front or overwrite matching tag within bounded O(1) probe window */
+    for (uint32_t p = 0; p < QWEN4_WS_DRAFTER_PROBES; p++) {
+        uint32_t idx = (base + p) & QWEN4_WS_DRAFTER_MASK;
+        if (tab[idx].tag == 0 || tab[idx].tag == tag) {
+            tab[idx].tag = tag;
+            tab[idx].ref = ref;
+            return;
+        }
+    }
+    uint32_t evict = (base + (ref & (QWEN4_WS_DRAFTER_PROBES - 1u))) & QWEN4_WS_DRAFTER_MASK;
+    tab[evict].tag = tag;
+    tab[evict].ref = ref;
+}
+
+static inline void qwen4_ws_index_span(Qwen4WorkspaceDrafter *d, const int32_t *buf,
+                                       int start_end_pos, int len, uint32_t ref_flag) {
+    if (!d || !buf || len < 3) return;
+    int s3 = start_end_pos < 2 ? 2 : start_end_pos;
+    for (int i = s3; i + 1 < len; i++) {
+        int32_t t0 = buf[i], t1 = buf[i - 1], t2 = buf[i - 2];
+        if (t0 < 0 || t1 < 0 || t2 < 0 || buf[i + 1] < 0) continue;
+        uint32_t ref = ref_flag | (uint32_t)i;
+        qwen4_ws_slot_put(d->tab3, qwen4_ws_hash3(t2, t1, t0), ref);
+        if (i >= 3 && buf[i - 3] >= 0) {
+            qwen4_ws_slot_put(d->tab4, qwen4_ws_hash4(buf[i - 3], t2, t1, t0), ref);
+        }
+    }
+}
+
+static inline int qwen4_ws_drafter_init(Qwen4WorkspaceDrafter *d) {
+    if (!d) return -1;
+    memset(d, 0, sizeof(*d));
+    d->tab4 = (Qwen4WsHashSlot *)calloc(QWEN4_WS_DRAFTER_BUCKETS, sizeof(Qwen4WsHashSlot));
+    d->tab3 = (Qwen4WsHashSlot *)calloc(QWEN4_WS_DRAFTER_BUCKETS, sizeof(Qwen4WsHashSlot));
+    d->session_tokens = (int32_t *)malloc((size_t)QWEN4_WS_DRAFTER_MAX_TOKENS * sizeof(int32_t));
+    d->ws_tokens = (int32_t *)malloc((size_t)QWEN4_WS_DRAFTER_MAX_TOKENS * sizeof(int32_t));
+    if (!d->tab4 || !d->tab3 || !d->session_tokens || !d->ws_tokens) {
+        free(d->tab4); free(d->tab3); free(d->session_tokens); free(d->ws_tokens);
+        memset(d, 0, sizeof(*d));
+        return -1;
+    }
+    return 0;
+}
+
+static inline void qwen4_ws_drafter_free(Qwen4WorkspaceDrafter *d) {
+    if (!d) return;
+    free(d->tab4);
+    free(d->tab3);
+    free(d->session_tokens);
+    free(d->ws_tokens);
+    memset(d, 0, sizeof(*d));
+}
+
+static inline void qwen4_ws_drafter_rebuild_all(Qwen4WorkspaceDrafter *d) {
+    if (!d || !d->tab4 || !d->tab3) return;
+    memset(d->tab4, 0, QWEN4_WS_DRAFTER_BUCKETS * sizeof(Qwen4WsHashSlot));
+    memset(d->tab3, 0, QWEN4_WS_DRAFTER_BUCKETS * sizeof(Qwen4WsHashSlot));
+    if (d->ws_len >= 4) {
+        qwen4_ws_index_span(d, d->ws_tokens, 2, d->ws_len, QWEN4_WS_REF_WORKSPACE_BIT);
+    }
+    if (d->session_len >= 4) {
+        qwen4_ws_index_span(d, d->session_tokens, 2, d->session_len, 0u);
+    }
+}
+
+static inline void qwen4_ws_drafter_clear_workspace(Qwen4WorkspaceDrafter *d) {
+    if (!d || !d->tab4) return;
+    d->ws_len = 0;
+    d->ws_files = 0;
+    qwen4_ws_drafter_rebuild_all(d);
+}
+
+static inline void qwen4_ws_drafter_ingest_workspace_tokens(Qwen4WorkspaceDrafter *d,
+                                                            const int32_t *tokens, int n_tokens) {
+    if (!d || !d->ws_tokens || !tokens || n_tokens <= 0) return;
+    if (n_tokens > QWEN4_WS_DRAFTER_MAX_TOKENS - 2) {
+        tokens += n_tokens - (QWEN4_WS_DRAFTER_MAX_TOKENS - 2);
+        n_tokens = QWEN4_WS_DRAFTER_MAX_TOKENS - 2;
+    }
+    if (d->ws_len + n_tokens + 1 > QWEN4_WS_DRAFTER_MAX_TOKENS) {
+        int keep = QWEN4_WS_DRAFTER_MAX_TOKENS / 2;
+        if (keep + n_tokens + 1 > QWEN4_WS_DRAFTER_MAX_TOKENS) {
+            keep = QWEN4_WS_DRAFTER_MAX_TOKENS - n_tokens - 1;
+        }
+        if (keep > 0 && d->ws_len > keep) {
+            memmove(d->ws_tokens, d->ws_tokens + (d->ws_len - keep), (size_t)keep * sizeof(int32_t));
+            d->ws_len = keep;
+        } else {
+            d->ws_len = 0;
+        }
+        memcpy(d->ws_tokens + d->ws_len, tokens, (size_t)n_tokens * sizeof(int32_t));
+        d->ws_len += n_tokens;
+        d->ws_tokens[d->ws_len++] = -1;
+        d->ws_files++;
+        qwen4_ws_drafter_rebuild_all(d);
+        return;
+    }
+    int prev_len = d->ws_len;
+    memcpy(d->ws_tokens + prev_len, tokens, (size_t)n_tokens * sizeof(int32_t));
+    d->ws_len = prev_len + n_tokens;
+    d->ws_tokens[d->ws_len++] = -1;
+    d->ws_files++;
+    qwen4_ws_index_span(d, d->ws_tokens, prev_len + 2, d->ws_len - 1, QWEN4_WS_REF_WORKSPACE_BIT);
+}
+
+static inline void qwen4_ws_drafter_ingest_session(Qwen4WorkspaceDrafter *d,
+                                                   const int32_t *tokens, int n_tokens) {
+    if (!d || !d->session_tokens || !tokens || n_tokens <= 0) return;
+    if (n_tokens > QWEN4_WS_DRAFTER_MAX_TOKENS) {
+        tokens += n_tokens - QWEN4_WS_DRAFTER_MAX_TOKENS;
+        n_tokens = QWEN4_WS_DRAFTER_MAX_TOKENS;
+    }
+    if (d->session_len > 0 && d->session_len <= n_tokens &&
+        memcmp(d->session_tokens, tokens, (size_t)d->session_len * sizeof(int32_t)) == 0) {
+        if (d->session_len == n_tokens) return;
+        int prev = d->session_len;
+        memcpy(d->session_tokens + prev, tokens + prev, (size_t)(n_tokens - prev) * sizeof(int32_t));
+        d->session_len = n_tokens;
+        qwen4_ws_index_span(d, d->session_tokens, prev > 0 ? (prev - 1) : 2, n_tokens, 0u);
+        return;
+    }
+    for (uint32_t i = 0; i < QWEN4_WS_DRAFTER_BUCKETS; i++) {
+        if (d->tab4[i].tag && !(d->tab4[i].ref & QWEN4_WS_REF_WORKSPACE_BIT)) d->tab4[i].tag = 0;
+        if (d->tab3[i].tag && !(d->tab3[i].ref & QWEN4_WS_REF_WORKSPACE_BIT)) d->tab3[i].tag = 0;
+    }
+    memcpy(d->session_tokens, tokens, (size_t)n_tokens * sizeof(int32_t));
+    d->session_len = n_tokens;
+    qwen4_ws_index_span(d, d->session_tokens, 2, n_tokens, 0u);
+}
+
+/* O(1) open-addressed 4-gram -> 3-gram lookup returning up to K <= 8 continuation draft tokens. */
+static inline int qwen4_ws_drafter_propose(const Qwen4WorkspaceDrafter *d,
+                                           const int32_t *ctx_tokens,
+                                           int n_ctx,
+                                           int32_t current_token,
+                                           int max_k,
+                                           int32_t *out_draft) {
+    if (!d || !d->tab4 || !d->tab3 || !ctx_tokens || n_ctx < 2 || !out_draft || max_k <= 0) return 0;
+    if (current_token < 0 || current_token == QWEN4_TOK_IM_END || current_token == QWEN4_TOK_ENDOFTEXT) return 0;
+    if (max_k > QWEN4_WS_DRAFTER_MAX_K) max_k = QWEN4_WS_DRAFTER_MAX_K;
+
+    int32_t t0 = current_token;
+    int32_t t1 = ctx_tokens[n_ctx - 1];
+    int32_t t2 = ctx_tokens[n_ctx - 2];
+    if (t1 < 0 || t2 < 0) return 0;
+
+    const int32_t *best_buf = NULL;
+    int best_buf_len = 0;
+    int best_pos = -1;
+    int best_mlen = 0;
+
+    /* 1. Probe 4-gram table first when >= 3 prior context tokens exist */
+    if (n_ctx >= 3 && ctx_tokens[n_ctx - 3] >= 0) {
+        int32_t t3 = ctx_tokens[n_ctx - 3];
+        uint64_t h4 = qwen4_ws_hash4(t3, t2, t1, t0);
+        uint32_t b4 = (uint32_t)h4 & QWEN4_WS_DRAFTER_MASK;
+        uint32_t tag4 = ((uint32_t)(h4 >> 32)) | 1u;
+        for (uint32_t p = 0; p < QWEN4_WS_DRAFTER_PROBES; p++) {
+            const Qwen4WsHashSlot *sl = &d->tab4[(b4 + p) & QWEN4_WS_DRAFTER_MASK];
+            if (sl->tag != tag4) continue;
+            int is_ws = (sl->ref & QWEN4_WS_REF_WORKSPACE_BIT) != 0;
+            const int32_t *buf = is_ws ? d->ws_tokens : d->session_tokens;
+            int blen = is_ws ? d->ws_len : d->session_len;
+            int pos = (int)(sl->ref & QWEN4_WS_REF_POS_MASK);
+            if (!is_ws && buf == ctx_tokens && pos >= n_ctx) continue;
+            if (pos < 3 || pos + 1 >= blen || buf[pos + 1] < 0) continue;
+            if (buf[pos] != t0 || buf[pos - 1] != t1 || buf[pos - 2] != t2 || buf[pos - 3] != t3) continue;
+            int mlen = 4;
+            while (mlen < 24 && pos >= mlen && n_ctx >= mlen &&
+                   buf[pos - mlen] >= 0 && buf[pos - mlen] == ctx_tokens[n_ctx - mlen]) {
+                mlen++;
+            }
+            if (mlen > best_mlen || (mlen == best_mlen && !is_ws && pos > best_pos)) {
+                best_mlen = mlen;
+                best_buf = buf;
+                best_buf_len = blen;
+                best_pos = pos;
+            }
+        }
+    }
+
+    /* 2. Fall back to O(1) 3-gram probe when no 4-gram matched */
+    if (!best_buf) {
+        uint64_t h3 = qwen4_ws_hash3(t2, t1, t0);
+        uint32_t b3 = (uint32_t)h3 & QWEN4_WS_DRAFTER_MASK;
+        uint32_t tag3 = ((uint32_t)(h3 >> 32)) | 1u;
+        for (uint32_t p = 0; p < QWEN4_WS_DRAFTER_PROBES; p++) {
+            const Qwen4WsHashSlot *sl = &d->tab3[(b3 + p) & QWEN4_WS_DRAFTER_MASK];
+            if (sl->tag != tag3) continue;
+            int is_ws = (sl->ref & QWEN4_WS_REF_WORKSPACE_BIT) != 0;
+            const int32_t *buf = is_ws ? d->ws_tokens : d->session_tokens;
+            int blen = is_ws ? d->ws_len : d->session_len;
+            int pos = (int)(sl->ref & QWEN4_WS_REF_POS_MASK);
+            if (!is_ws && buf == ctx_tokens && pos >= n_ctx) continue;
+            if (pos < 2 || pos + 1 >= blen || buf[pos + 1] < 0) continue;
+            if (buf[pos] != t0 || buf[pos - 1] != t1 || buf[pos - 2] != t2) continue;
+            best_mlen = 3;
+            best_buf = buf;
+            best_buf_len = blen;
+            best_pos = pos;
+            break;
+        }
+    }
+
+    if (!best_buf || best_pos < 0) return 0;
+
+    int k = 0;
+    while (k < max_k && best_pos + 1 + k < best_buf_len) {
+        int32_t cand = best_buf[best_pos + 1 + k];
+        if (cand < 0 || cand >= QWEN4_VOCAB_SIZE) break;
+        out_draft[k++] = cand;
+        if (cand == QWEN4_TOK_IM_END || cand == QWEN4_TOK_ENDOFTEXT) break;
+    }
+    return k;
+}
+
+/* Optional backend hooks for raw prefix state serialization & workspace-drafter attachment.
+   Guarded via weak linkage on POSIX and inline fallbacks on Windows so unmodified backends
+   (qwen4-metal.c / qwen4-cuda.c) compile cleanly without missing-symbol errors. */
+/* Optional backend hooks for raw prefix state serialization & workspace-drafter attachment.
+   Backends may provide strong definitions; qwen4-serve provides weak default fallbacks so
+   unmodified qwen4-metal.c / qwen4-cuda.c link cleanly across macOS, Linux, and Windows. */
+void qwen4_session_set_ws_drafter(Qwen4Session *s, const Qwen4WorkspaceDrafter *d);
+int  qwen4_prefix_save_file(Qwen4Session *s, const int32_t *tokens, int n_tokens, const char *path);
+int  qwen4_prefix_load_mmap(Qwen4Session *s, const char *path, int32_t **out_tokens, int *out_n_tokens);
 
 #endif /* PSIONIC_QWEN4_ENGINE_H */

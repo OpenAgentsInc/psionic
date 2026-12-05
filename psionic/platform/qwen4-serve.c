@@ -5,9 +5,13 @@
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE 1
 #endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #endif
 
 #include "qwen4-engine.h"
+#include "qwen4-coax-bundle.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -32,6 +36,7 @@ static void on_sigint(int sig) { (void)sig; g_stop = 1; }
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <direct.h>
 #ifdef _MSC_VER
 #include <BaseTsd.h>
 typedef SSIZE_T ssize_t;
@@ -63,11 +68,14 @@ static double now_ms(void) {
 }
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 typedef pthread_mutex_t Q4Mutex;
@@ -410,16 +418,44 @@ static int send_sse_oa_status(int fd, const char *phase, const char *detail,
     return rc;
 }
 
+/* Non-blocking socket disconnect probe (< 1 us): returns 1 if client closed/reset connection. */
+static int client_disconnected(int fd) {
+    if (fd < 0) return 1;
+#ifdef _WIN32
+    u_long nonblock = 1;
+    if (ioctlsocket((SOCKET)(uintptr_t)fd, FIONBIO, &nonblock) != 0) return 0;
+    char peek = 0;
+    int r = recv((SOCKET)(uintptr_t)fd, &peek, 1, MSG_PEEK);
+    int err = (r < 0) ? WSAGetLastError() : 0;
+    u_long block = 0;
+    (void)ioctlsocket((SOCKET)(uintptr_t)fd, FIONBIO, &block);
+    if (r == 0) return 1;
+    if (r < 0 && err != WSAEWOULDBLOCK && err != WSAEINTR) return 1;
+    return 0;
+#else
+    char peek = 0;
+    ssize_t r = recv(fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (r == 0) return 1;
+    if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return 1;
+    return 0;
+#endif
+}
+
 typedef struct {
     int fd;
     int prompt_tokens;
     int cached_tokens;
     const char *backend;
+    int aborted;
 } SsePrefillCtx;
 
 static void on_sse_prefill_progress(void *vctx, int done_tokens, int total_tokens, double elapsed_ms) {
     SsePrefillCtx *ctx = (SsePrefillCtx *)vctx;
-    if (!ctx) return;
+    if (!ctx || ctx->aborted) return;
+    if (client_disconnected(ctx->fd)) {
+        ctx->aborted = 1;
+        return;
+    }
     double tps = (elapsed_ms > 0.5 && done_tokens > 0) ? ((double)done_tokens * 1000.0 / elapsed_ms) : 0.0;
     char detail[192];
     if (ctx->cached_tokens > 0) {
@@ -436,17 +472,268 @@ static void on_sse_prefill_progress(void *vctx, int done_tokens, int total_token
         snprintf(detail, sizeof(detail), "%d / %d tokens · %s",
                  done_tokens, total_tokens, ctx->backend ? ctx->backend : "Psionic");
     }
-    send_sse_oa_status(ctx->fd, "Prefilling prompt…", detail,
-                       ctx->prompt_tokens, ctx->cached_tokens, done_tokens, total_tokens, tps);
+    if (send_sse_oa_status(ctx->fd, "Prefilling prompt…", detail,
+                           ctx->prompt_tokens, ctx->cached_tokens, done_tokens, total_tokens, tps) < 0) {
+        ctx->aborted = 1;
+    }
 }
+
 typedef struct {
-    Qwen4Session *sess;
-    Q4Mutex       mu;
-    const char   *model_id;
-    int           default_draft_k;
-    uint64_t      req_seq;
-    uint64_t      rng_state;
+    Qwen4Session         *sess;
+    Q4Mutex               mu;
+    const char           *model_id;
+    int                   default_draft_k;
+    uint64_t              req_seq;
+    uint64_t              rng_state;
+    uint64_t              aborted_requests;
+    char                  prefix_cache_dir[512];
+    const char           *prefix_snapshot_save;
+    const char           *prefix_snapshot_load;
+    Qwen4WorkspaceDrafter ws_drafter;
 } ServerState;
+
+/* ---- Disk-Persisted Mmap Prefix Snapshot (.q4p) Helpers ---- */
+
+#define Q4_DISK_SNAP_MAGIC   "PSQ4SNP1"
+#define Q4_DISK_SNAP_VERSION 1u
+
+typedef struct {
+    char     magic[8];
+    uint32_t version;
+    uint32_t n_tokens;
+    uint64_t model_hash;
+    uint64_t tokens_hash;
+} Q4DiskSnapHdr;
+
+static uint64_t fnv1a_bytes(uint64_t h, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t compute_model_snap_hash(const ServerState *sv) {
+    uint64_t h = 14695981039346656037ULL;
+    const char *mid = sv->model_id ? sv->model_id : "qwen4";
+    h = fnv1a_bytes(h, mid, strlen(mid));
+    int32_t vsz = sv->sess ? qwen4_session_vocab_size(sv->sess) : QWEN4_VOCAB_SIZE;
+    h = fnv1a_bytes(h, &vsz, sizeof(vsz));
+    return h;
+}
+
+static void ensure_dir_recursive(const char *dir_path) {
+    if (!dir_path || !dir_path[0]) return;
+    char tmp[512];
+    size_t n = strlen(dir_path);
+    if (n >= sizeof(tmp)) return;
+    memcpy(tmp, dir_path, n + 1u);
+    for (size_t i = 1; i < n; i++) {
+        if (tmp[i] == '/' || tmp[i] == '\\') {
+            char saved = tmp[i];
+            tmp[i] = '\0';
+#ifdef _WIN32
+            (void)_mkdir(tmp);
+#else
+            (void)mkdir(tmp, 0755);
+#endif
+            tmp[i] = saved;
+        }
+    }
+#ifdef _WIN32
+    (void)_mkdir(tmp);
+#else
+    (void)mkdir(tmp, 0755);
+#endif
+}
+
+/* Weak default hooks overridden automatically when backend defines strong implementations. */
+#if defined(__GNUC__) || defined(__clang__)
+#define Q4_WEAK_HOOK __attribute__((weak))
+#else
+#define Q4_WEAK_HOOK
+#endif
+
+Q4_WEAK_HOOK void qwen4_session_set_ws_drafter(Qwen4Session *s, const Qwen4WorkspaceDrafter *d) {
+    (void)s;
+    (void)d;
+}
+
+Q4_WEAK_HOOK int qwen4_prefix_save_file(Qwen4Session *s, const int32_t *tokens, int n_tokens, const char *path) {
+    (void)s;
+    (void)tokens;
+    (void)n_tokens;
+    (void)path;
+    return -1;
+}
+
+Q4_WEAK_HOOK int qwen4_prefix_load_mmap(Qwen4Session *s, const char *path, int32_t **out_tokens, int *out_n_tokens) {
+    (void)s;
+    (void)path;
+    (void)out_tokens;
+    (void)out_n_tokens;
+    return -1;
+}
+
+static int write_snap_file_atomic(const ServerState *sv, const int32_t *tokens, int n_tokens, const char *path) {
+    if (!sv || !tokens || n_tokens <= 0 || !path || !path[0]) return -1;
+    if (qwen4_prefix_save_file(sv->sess, tokens, n_tokens, path) == 0) {
+        return 0;
+    }
+    char tmp_path[600];
+#ifdef _WIN32
+    int pid_num = (int)GetCurrentProcessId();
+#else
+    int pid_num = (int)getpid();
+#endif
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", path, pid_num);
+    FILE *fp = fopen(tmp_path, "wb");
+    if (!fp) return -1;
+
+    Q4DiskSnapHdr hdr;
+    memcpy(hdr.magic, Q4_DISK_SNAP_MAGIC, 8);
+    hdr.version = Q4_DISK_SNAP_VERSION;
+    hdr.n_tokens = (uint32_t)n_tokens;
+    hdr.model_hash = compute_model_snap_hash(sv);
+    hdr.tokens_hash = fnv1a_bytes(14695981039346656037ULL, tokens, (size_t)n_tokens * sizeof(int32_t));
+
+    size_t ok1 = fwrite(&hdr, sizeof(hdr), 1, fp);
+    size_t ok2 = fwrite(tokens, sizeof(int32_t), (size_t)n_tokens, fp);
+    fclose(fp);
+    if (ok1 != 1 || ok2 != (size_t)n_tokens) {
+        remove(tmp_path);
+        return -1;
+    }
+#ifdef _WIN32
+    (void)remove(path);
+#endif
+    if (rename(tmp_path, path) != 0) {
+        remove(tmp_path);
+        return -1;
+    }
+    return 0;
+}
+
+static int persist_prefix_snapshot(const ServerState *sv, const int32_t *tokens, int n_tokens) {
+    if (!sv || !tokens || n_tokens <= 0) return -1;
+    int wrote = 0;
+    if (sv->prefix_snapshot_save && sv->prefix_snapshot_save[0]) {
+        if (write_snap_file_atomic(sv, tokens, n_tokens, sv->prefix_snapshot_save) == 0) wrote = 1;
+    }
+    if (sv->prefix_cache_dir[0]) {
+        ensure_dir_recursive(sv->prefix_cache_dir);
+        uint64_t th = fnv1a_bytes(compute_model_snap_hash(sv), tokens, (size_t)n_tokens * sizeof(int32_t));
+        char keyed[640], latest[640];
+        snprintf(keyed, sizeof(keyed), "%s/prefix-%016" PRIx64 ".q4p", sv->prefix_cache_dir, th);
+        snprintf(latest, sizeof(latest), "%s/prefix-latest.q4p", sv->prefix_cache_dir);
+        if (write_snap_file_atomic(sv, tokens, n_tokens, keyed) == 0) wrote = 1;
+        (void)write_snap_file_atomic(sv, tokens, n_tokens, latest);
+    }
+    return wrote ? 0 : -1;
+}
+
+static int load_prefix_snapshot_mmap(ServerState *sv, const char *path, int *out_loaded_tokens) {
+    if (out_loaded_tokens) *out_loaded_tokens = 0;
+    if (!sv || !sv->sess || !path || !path[0]) return -1;
+
+    {
+        int32_t *ext_toks = NULL;
+        int ext_n = 0;
+        if (qwen4_prefix_load_mmap(sv->sess, path, &ext_toks, &ext_n) == 0 && ext_n > 0) {
+            if (ext_toks) {
+                qwen4_ws_drafter_ingest_session(&sv->ws_drafter, ext_toks, ext_n);
+                free(ext_toks);
+            }
+            if (out_loaded_tokens) *out_loaded_tokens = ext_n;
+            return 0;
+        }
+    }
+
+#ifdef _WIN32
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    fseek(fp, 0, SEEK_END);
+    long fsz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (fsz < (long)sizeof(Q4DiskSnapHdr)) { fclose(fp); return -1; }
+    size_t map_len = (size_t)fsz;
+    uint8_t *mapped = (uint8_t *)malloc(map_len);
+    if (!mapped) { fclose(fp); return -1; }
+    size_t got = fread(mapped, 1, map_len, fp);
+    fclose(fp);
+    if (got != map_len) { free(mapped); return -1; }
+#else
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(Q4DiskSnapHdr)) {
+        close(fd);
+        return -1;
+    }
+    size_t map_len = (size_t)st.st_size;
+    void *raw_map = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (raw_map == MAP_FAILED) return -1;
+    const uint8_t *mapped = (const uint8_t *)raw_map;
+#endif
+
+    int rc = -1;
+    Q4DiskSnapHdr hdr;
+    memcpy(&hdr, mapped, sizeof(hdr));
+    int max_ctx = qwen4_session_max_ctx(sv->sess);
+    size_t expect_bytes = sizeof(Q4DiskSnapHdr) + (size_t)hdr.n_tokens * sizeof(int32_t);
+    if (memcmp(hdr.magic, Q4_DISK_SNAP_MAGIC, 8) == 0 &&
+        hdr.version == Q4_DISK_SNAP_VERSION &&
+        hdr.n_tokens > 0 &&
+        (int)hdr.n_tokens + 4 < max_ctx &&
+        expect_bytes == map_len &&
+        hdr.model_hash == compute_model_snap_hash(sv)) {
+        const int32_t *toks = (const int32_t *)(mapped + sizeof(Q4DiskSnapHdr));
+        uint64_t th = fnv1a_bytes(14695981039346656037ULL, toks, (size_t)hdr.n_tokens * sizeof(int32_t));
+        if (th == hdr.tokens_hash) {
+            int cached = qwen4_prefix_restore(sv->sess, toks, (int)hdr.n_tokens);
+            int pf_ok = 0;
+            if (cached < (int)hdr.n_tokens) {
+                pf_ok = qwen4_prefill(sv->sess, toks + cached, (int)hdr.n_tokens - cached, 1);
+            }
+            if (pf_ok == 0) {
+                qwen4_prefix_save(sv->sess, toks, (int)hdr.n_tokens);
+                qwen4_ws_drafter_ingest_session(&sv->ws_drafter, toks, (int)hdr.n_tokens);
+                if (out_loaded_tokens) *out_loaded_tokens = (int)hdr.n_tokens;
+                rc = 0;
+            }
+        }
+    }
+
+#ifdef _WIN32
+    free((void *)mapped);
+#else
+    munmap((void *)raw_map, map_len);
+#endif
+    return rc;
+}
+
+/* Returns exact token offset immediately after all leading `<|im_start|>system\n...<|im_end|>\n` blocks. */
+static int find_system_prefix_len(const int32_t *ids, int n_ids) {
+    if (!ids || n_ids < 5 || ids[0] != QWEN4_TOK_IM_START) return 0;
+    int32_t sys_role_tok = ids[1]; /* Always 8678 ("system") because chat-encode starts with synthesized system block */
+    int pos = 0;
+    int end_sys = 0;
+    while (pos + 4 < n_ids &&
+           ids[pos] == QWEN4_TOK_IM_START &&
+           ids[pos + 1] == sys_role_tok &&
+           ids[pos + 2] == 198) {
+        int cur = pos + 3;
+        while (cur < n_ids && ids[cur] != QWEN4_TOK_IM_END) cur++;
+        if (cur >= n_ids) break;
+        cur++; /* include <|im_end|> */
+        if (cur < n_ids && ids[cur] == 198) cur++; /* include trailing '\n' */
+        end_sys = cur;
+        pos = cur;
+    }
+    return end_sys;
+}
 
 #define MAX_REQ_IMAGES 16
 
@@ -617,39 +904,87 @@ static int convert_responses_request(const char *body, const char *body_end,
         buf_adds(out_msgs, "}");
     } else if (*in0 == '[') {
         const char *p = in0 + 1;
+        Buf pend_reason = {0};
         while (p < in1) {
             p = js_skip_ws(p, in1);
             if (p >= in1 || *p == ']') break;
             const char *el_end = js_skip_value(p, in1);
-            if (!el_end || *p != '{') { snprintf(err, err_cap, "invalid input item"); return -1; }
+            if (!el_end || *p != '{') { buf_free(&pend_reason); snprintf(err, err_cap, "invalid input item"); return -1; }
             char *tp = js_get_str_alloc(p, el_end, "type");
-            if (tp && strcmp(tp, "function_call_output") == 0) {
+            if (tp && strcmp(tp, "reasoning") == 0) {
+                const char *s0 = NULL, *s1 = NULL;
+                if (js_obj_get(p, el_end, "summary", &s0, &s1) && *s0 == '[') {
+                    const char *sp_cur = s0 + 1;
+                    while (sp_cur < s1) {
+                        sp_cur = js_skip_ws(sp_cur, s1);
+                        if (sp_cur >= s1 || *sp_cur == ']') break;
+                        const char *se = js_skip_value(sp_cur, s1);
+                        if (!se) break;
+                        if (*sp_cur == '{') {
+                            char *st = js_get_str_alloc(sp_cur, se, "text");
+                            if (st) { buf_adds(&pend_reason, st); free(st); }
+                        }
+                        sp_cur = js_skip_ws(se, s1);
+                        if (sp_cur < s1 && *sp_cur == ',') sp_cur++;
+                    }
+                } else {
+                    char *rt = js_get_str_alloc(p, el_end, "text");
+                    if (rt) { buf_adds(&pend_reason, rt); free(rt); }
+                }
+            } else if (tp && strcmp(tp, "function_call_output") == 0) {
                 const char *ov0 = NULL, *ov1 = NULL;
+                char *cid = js_get_str_alloc(p, el_end, "call_id");
+                if (!cid) cid = js_get_str_alloc(p, el_end, "id");
                 if (count++ > 0) buf_adds(out_msgs, ",");
-                buf_adds(out_msgs, "{\"role\":\"tool\",\"content\":");
+                buf_adds(out_msgs, "{\"role\":\"tool\"");
+                if (cid && cid[0]) {
+                    buf_adds(out_msgs, ",\"tool_call_id\":");
+                    buf_add_json_str(out_msgs, cid, strlen(cid));
+                }
+                buf_adds(out_msgs, ",\"content\":");
                 if (js_obj_get(p, el_end, "output", &ov0, &ov1) && *ov0 == '"') buf_add(out_msgs, ov0, (size_t)(ov1 - ov0));
                 else buf_adds(out_msgs, "\"\"");
                 buf_adds(out_msgs, "}");
+                free(cid);
             } else if (tp && strcmp(tp, "function_call") == 0) {
+                char *cid = js_get_str_alloc(p, el_end, "call_id");
+                if (!cid) cid = js_get_str_alloc(p, el_end, "id");
                 char *fn_name = js_get_str_alloc(p, el_end, "name");
                 char *fn_args = js_get_str_alloc(p, el_end, "arguments");
                 if (count++ > 0) buf_adds(out_msgs, ",");
-                buf_adds(out_msgs, "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":");
+                buf_adds(out_msgs, "{\"role\":\"assistant\",\"content\":null");
+                if (pend_reason.len > 0) {
+                    buf_adds(out_msgs, ",\"reasoning_content\":");
+                    buf_add_json_str(out_msgs, pend_reason.data, pend_reason.len);
+                    pend_reason.len = 0;
+                }
+                buf_adds(out_msgs, ",\"tool_calls\":[{");
+                if (cid && cid[0]) {
+                    buf_adds(out_msgs, "\"id\":");
+                    buf_add_json_str(out_msgs, cid, strlen(cid));
+                    buf_adds(out_msgs, ",");
+                }
+                buf_adds(out_msgs, "\"type\":\"function\",\"function\":{\"name\":");
                 buf_add_json_str(out_msgs, fn_name ? fn_name : "", fn_name ? strlen(fn_name) : 0);
                 buf_adds(out_msgs, ",\"arguments\":");
                 buf_add_json_str(out_msgs, fn_args ? fn_args : "{}", fn_args ? strlen(fn_args) : 2);
                 buf_adds(out_msgs, "}}]}");
-                free(fn_name); free(fn_args);
+                free(cid); free(fn_name); free(fn_args);
             } else {
                 char *role = js_get_str_alloc(p, el_end, "role");
                 const char *cv0 = NULL, *cv1 = NULL;
                 if (count++ > 0) buf_adds(out_msgs, ",");
                 buf_adds(out_msgs, "{\"role\":");
                 buf_add_json_str(out_msgs, role ? role : "user", role ? strlen(role) : 4);
+                if (role && strcmp(role, "assistant") == 0 && pend_reason.len > 0) {
+                    buf_adds(out_msgs, ",\"reasoning_content\":");
+                    buf_add_json_str(out_msgs, pend_reason.data, pend_reason.len);
+                    pend_reason.len = 0;
+                }
                 buf_adds(out_msgs, ",\"content\":");
                 if (js_obj_get(p, el_end, "content", &cv0, &cv1)) {
                     if (normalize_content_field(cv0, cv1, out_msgs, imgs, err, err_cap) != 0) {
-                        free(role); free(tp); return -1;
+                        buf_free(&pend_reason); free(role); free(tp); return -1;
                     }
                 } else {
                     buf_adds(out_msgs, "\"\"");
@@ -661,6 +996,7 @@ static int convert_responses_request(const char *body, const char *body_end,
             p = js_skip_ws(el_end, in1);
             if (p < in1 && *p == ',') p++;
         }
+        buf_free(&pend_reason);
     } else {
         snprintf(err, err_cap, "input must be string or array");
         return -1;
@@ -864,12 +1200,17 @@ static void handle_health(ServerState *sv, int fd) {
     buf_add_json_str(&b, qwen4_backend_name(sv->sess), strlen(qwen4_backend_name(sv->sess)));
     buf_adds(&b, ",\"model\":");
     buf_add_json_str(&b, sv->model_id, strlen(sv->model_id));
-    buf_addf(&b, ",\"mtp_ready\":%s,\"vision_ready\":%s,\"max_ctx\":%d,\"allocated_mb\":%" PRId64 ",\"ple_mmap_mb\":%" PRId64 "}",
+    buf_addf(&b, ",\"mtp_ready\":%s,\"vision_ready\":%s,\"max_ctx\":%d,\"allocated_mb\":%" PRId64
+                 ",\"ple_mmap_mb\":%" PRId64 ",\"aborted_requests\":%" PRIu64
+                 ",\"workspace_files\":%d,\"workspace_tokens\":%d}",
              qwen4_session_mtp_ready(sv->sess) ? "true" : "false",
              qwen4_session_vision_ready(sv->sess) ? "true" : "false",
              qwen4_session_max_ctx(sv->sess),
              alloc_mb,
-             bg ? bg->ple_mmap_mb : 0);
+             bg ? bg->ple_mmap_mb : 0,
+             sv->aborted_requests,
+             sv->ws_drafter.ws_files,
+             sv->ws_drafter.ws_len);
     send_json_resp(fd, 200, "OK", b.data, b.len);
     buf_free(&b);
 }
@@ -893,8 +1234,8 @@ static int parse_tri_bool(const char *obj, const char *end, const char *key) {
     return QWEN4_TRI_NONE;
 }
 
-static void emit_chat_sse_delta(int fd, const char *req_id, const char *model_id, int64_t created,
-                                const Qwen4ParseDelta *d, int *io_tool_idx) {
+static int emit_chat_sse_delta(int fd, const char *req_id, const char *model_id, int64_t created,
+                               const Qwen4ParseDelta *d, int *io_tool_idx) {
     if (d->reasoning_len > 0 || d->content_len > 0) {
         Buf ev = {0};
         buf_adds(&ev, "{\"id\":");
@@ -914,8 +1255,9 @@ static void emit_chat_sse_delta(int fd, const char *req_id, const char *model_id
             buf_add_json_str(&ev, d->content, d->content_len);
         }
         buf_adds(&ev, "},\"finish_reason\":null}]}");
-        send_sse_event(fd, NULL, ev.data);
+        int rc = send_sse_event(fd, NULL, ev.data);
         buf_free(&ev);
+        if (rc < 0) return -1;
     }
     for (size_t i = 0; i < d->n_calls; i++) {
         int tidx = (*io_tool_idx)++;
@@ -933,27 +1275,31 @@ static void emit_chat_sse_delta(int fd, const char *req_id, const char *model_id
         buf_adds(&ev, ",\"arguments\":");
         buf_add_json_str(&ev, d->calls[i].arguments_json, strlen(d->calls[i].arguments_json));
         buf_adds(&ev, "}}]},\"finish_reason\":null}]}");
-        send_sse_event(fd, NULL, ev.data);
+        int rc = send_sse_event(fd, NULL, ev.data);
         buf_free(&ev);
+        if (rc < 0) return -1;
     }
+    return 0;
 }
 
-static void emit_resp_sse_delta(int fd, const char *req_id, const Qwen4ParseDelta *d, int *io_tool_idx) {
+static int emit_resp_sse_delta(int fd, const char *req_id, const Qwen4ParseDelta *d, int *io_tool_idx) {
     if (d->reasoning_len > 0) {
         Buf ev = {0};
         buf_adds(&ev, "{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":");
         buf_add_json_str(&ev, d->reasoning, d->reasoning_len);
         buf_adds(&ev, "}");
-        send_sse_event(fd, "response.reasoning_summary_text.delta", ev.data);
+        int rc = send_sse_event(fd, "response.reasoning_summary_text.delta", ev.data);
         buf_free(&ev);
+        if (rc < 0) return -1;
     }
     if (d->content_len > 0) {
         Buf ev = {0};
         buf_adds(&ev, "{\"type\":\"response.output_text.delta\",\"delta\":");
         buf_add_json_str(&ev, d->content, d->content_len);
         buf_adds(&ev, "}");
-        send_sse_event(fd, "response.output_text.delta", ev.data);
+        int rc = send_sse_event(fd, "response.output_text.delta", ev.data);
         buf_free(&ev);
+        if (rc < 0) return -1;
     }
     for (size_t i = 0; i < d->n_calls; i++) {
         int tidx = (*io_tool_idx)++;
@@ -967,8 +1313,166 @@ static void emit_resp_sse_delta(int fd, const char *req_id, const Qwen4ParseDelt
         buf_adds(&ev, ",\"arguments\":");
         buf_add_json_str(&ev, d->calls[i].arguments_json, strlen(d->calls[i].arguments_json));
         buf_adds(&ev, "}");
-        send_sse_event(fd, "response.function_call_arguments.done", ev.data);
+        int rc = send_sse_event(fd, "response.function_call_arguments.done", ev.data);
         buf_free(&ev);
+        if (rc < 0) return -1;
+    }
+    return 0;
+}
+
+static int is_ascii_ws_only(const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return 0;
+    }
+    return 1;
+}
+
+/* Computes BPE-canonical deterministic XML scaffolding tokens to inject after `gen_ids[0..n_gen-1]`.
+   Guarantees 100% token-for-token identity with `chat-encode.coax` on Turn 2 (`Snapshot B`). */
+static int plan_xml_skip_tokens(const Qwen4StreamParser *sp,
+                                const Qwen4Tokenizer *tok,
+                                const char *tools_json,
+                                size_t tools_len,
+                                int parallel_tool_calls,
+                                const int32_t *gen_ids,
+                                int n_gen,
+                                int32_t *out_inj,
+                                int max_inj) {
+    if (!sp || !tok || !tools_json || tools_len == 0 || sp->phase != 3 || sp->utf8.pending_len != 0) return 0;
+
+    size_t jcap = (tools_len + sp->acc_len) / 2u + 256u;
+    coax_t_JvNode *jnodes = (coax_t_JvNode *)malloc(jcap * sizeof(coax_t_JvNode));
+    if (!jnodes) return 0;
+
+    coax_t_Q4ParseState cst = {
+        sp->phase, sp->cursor, sp->content_base, sp->emitted_calls, sp->incomplete != 0
+    };
+    coax_v_t_Q4ParseState vst = { &cst, 1 };
+    coax_string c_acc = { sp->acc ? sp->acc : "", (int64_t)sp->acc_len };
+    coax_string c_tools = { tools_json, (int64_t)tools_len };
+    coax_v_t_JvNode vjn = { jnodes, (int64_t)jcap };
+    uint8_t plan_buf[512];
+    coax_v_u8 vout = { plan_buf, (int64_t)sizeof(plan_buf) };
+
+    int64_t plen = q4_xml_skip_plan(vst, c_acc, c_tools, vjn, vout);
+    free(jnodes);
+    if (plen <= 0) return 0;
+
+    size_t plan_n = (size_t)plen;
+    const char *plan_s = (const char *)plan_buf;
+
+    if (parallel_tool_calls && plan_n >= 10u && memcmp(plan_s + plan_n - 10u, "<|im_end|>", 10u) == 0) {
+        plan_n -= 10u;
+    }
+    /* Hold back trailing '=' so PAT_STR merges '=name' / '=param' identically to chat-encode.coax */
+    if (plan_n > 0 && plan_s[plan_n - 1u] == '=') {
+        plan_n -= 1u;
+    }
+    if (plan_n == 0) return 0;
+
+    /* Case 1: Opening scaffolding right after <tool_call> (e.g. "\n<function") */
+    if (n_gen >= 1 && gen_ids[n_gen - 1] == QWEN4_TOK_TOOL_CALL_OPEN) {
+        size_t n_sub = 0;
+        int32_t *sub = NULL;
+        if (qwen4_tokenize_segment_alloc(tok, plan_s, plan_n, 0, &sub, &n_sub) != QWEN4_OK || !sub) {
+            free(sub);
+            return 0;
+        }
+        int cnt = ((int)n_sub <= max_inj) ? (int)n_sub : 0;
+        if (cnt > 0) memcpy(out_inj, sub, (size_t)cnt * sizeof(int32_t));
+        free(sub);
+        return cnt;
+    }
+
+    /* Case 2: Inside <tool_call>\n<function=... body — verify exact canonical BPE prefix alignment */
+    int tc_tok_idx = -1;
+    for (int i = n_gen - 1; i >= 0; i--) {
+        if (gen_ids[i] == QWEN4_TOK_TOOL_CALL_OPEN) { tc_tok_idx = i; break; }
+        if (gen_ids[i] == QWEN4_TOK_TOOL_CALL_CLOSE) break;
+    }
+    if (tc_tok_idx < 0 || tc_tok_idx + 1 >= n_gen || gen_ids[tc_tok_idx + 1] != 198) return 0;
+    int body_tok_start = tc_tok_idx + 2;
+    int emitted_body_toks = n_gen - body_tok_start;
+
+    const char *acc_s = sp->acc ? sp->acc : "";
+    size_t body_byte_off = sp->acc_len;
+    const char *tc_tag = "<tool_call>\n";
+    for (size_t pos = sp->acc_len; pos >= 12u; pos--) {
+        if (memcmp(acc_s + pos - 12u, tc_tag, 12u) == 0) {
+            body_byte_off = pos;
+            break;
+        }
+        if (pos == 12u) break;
+    }
+    if (body_byte_off > sp->acc_len) return 0;
+
+    int32_t tail_specials[2];
+    int n_tail_spec = 0;
+    size_t xml_part_n = plan_n;
+    if (xml_part_n >= 22u && memcmp(plan_s + xml_part_n - 22u, "</tool_call><|im_end|>", 22u) == 0) {
+        xml_part_n -= 22u;
+        tail_specials[n_tail_spec++] = QWEN4_TOK_TOOL_CALL_CLOSE;
+        tail_specials[n_tail_spec++] = QWEN4_TOK_IM_END;
+    } else if (xml_part_n >= 12u && memcmp(plan_s + xml_part_n - 12u, "</tool_call>", 12u) == 0) {
+        xml_part_n -= 12u;
+        tail_specials[n_tail_spec++] = QWEN4_TOK_TOOL_CALL_CLOSE;
+    }
+
+    size_t cur_body_n = sp->acc_len - body_byte_off;
+    size_t comb_n = cur_body_n + xml_part_n;
+    char *comb = (char *)malloc(comb_n + 1u);
+    if (!comb) return 0;
+    if (cur_body_n > 0) memcpy(comb, acc_s + body_byte_off, cur_body_n);
+    if (xml_part_n > 0) memcpy(comb + cur_body_n, plan_s, xml_part_n);
+    comb[comb_n] = '\0';
+
+    int32_t *canon_ids = NULL;
+    size_t n_canon = 0;
+    int trc = qwen4_tokenize_segment_alloc(tok, comb, comb_n, 0, &canon_ids, &n_canon);
+    free(comb);
+    if (trc != QWEN4_OK || !canon_ids) {
+        free(canon_ids);
+        return 0;
+    }
+
+    int ok_prefix = ((int)n_canon >= emitted_body_toks);
+    if (ok_prefix && emitted_body_toks > 0) {
+        if (memcmp(canon_ids, gen_ids + body_tok_start, (size_t)emitted_body_toks * sizeof(int32_t)) != 0) {
+            ok_prefix = 0;
+        }
+    }
+    int n_body_add = ok_prefix ? ((int)n_canon - emitted_body_toks) : 0;
+    int total_add = n_body_add + n_tail_spec;
+    if (!ok_prefix || total_add <= 0 || total_add > max_inj) {
+        free(canon_ids);
+        return 0;
+    }
+    if (n_body_add > 0) {
+        memcpy(out_inj, canon_ids + emitted_body_toks, (size_t)n_body_add * sizeof(int32_t));
+    }
+    for (int s = 0; s < n_tail_spec; s++) out_inj[n_body_add + s] = tail_specials[s];
+    free(canon_ids);
+    return total_add;
+}
+
+static void record_parsed_delta(const Qwen4ParseDelta *d, int phase, uint64_t seq, int base_tool_idx,
+                                int *io_reasoning_toks, Buf *full_reason, Buf *full_content, Buf *full_tools) {
+    if (d->reasoning_len > 0 || phase == 1) (*io_reasoning_toks)++;
+    if (d->reasoning_len > 0) buf_add(full_reason, d->reasoning, d->reasoning_len);
+    if (d->content_len > 0) buf_add(full_content, d->content, d->content_len);
+    for (size_t ci = 0; ci < d->n_calls; ci++) {
+        int idx_now = base_tool_idx + (int)ci;
+        if (full_tools->len > 0) buf_adds(full_tools, ",");
+        char cid[48];
+        snprintf(cid, sizeof(cid), "call_%" PRIu64 "_%d", seq, idx_now);
+        buf_adds(full_tools, "{\"id\":");
+        buf_add_json_str(full_tools, cid, strlen(cid));
+        buf_adds(full_tools, ",\"type\":\"function\",\"function\":{\"name\":");
+        buf_add_json_str(full_tools, d->calls[ci].name, strlen(d->calls[ci].name));
+        buf_adds(full_tools, ",\"arguments\":");
+        buf_add_json_str(full_tools, d->calls[ci].arguments_json, strlen(d->calls[ci].arguments_json));
+        buf_adds(full_tools, "}}");
     }
 }
 
@@ -976,6 +1480,8 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
     const char *end = body + body_len;
     int stream = js_get_bool(body, end, "stream", 0);
     int cache_prompt = js_get_bool(body, end, "cache_prompt", 1);
+    int parallel_tool_calls = js_get_bool(body, end, "parallel_tool_calls", 0);
+    int enable_xml_skip = js_get_bool(body, end, "xml_skip", 1);
     int max_tok = (int)js_get_num(body, end, "max_tokens", -1.0);
     if (max_tok <= 0) max_tok = (int)js_get_num(body, end, "max_completion_tokens", -1.0);
     if (max_tok <= 0) max_tok = (int)js_get_num(body, end, "max_output_tokens", 512.0);
@@ -1077,42 +1583,71 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
     int to_prefill = (imgs.count > 0) ? pp.n_ids : (pp.n_ids - cached_toks);
     if (to_prefill < 0) to_prefill = 0;
 
+    int client_aborted = 0;
     const char *blabel = backend_label(sv->sess);
     if (stream) {
-        send_sse_headers(fd);
+        if (send_sse_headers(fd) < 0) client_aborted = 1;
         char init_detail[192];
-        if (to_prefill == 0) {
+        if (!client_aborted && to_prefill == 0) {
             snprintf(init_detail, sizeof(init_detail), "%d prompt tokens cached · %s", cached_toks, blabel);
-            send_sse_oa_status(fd, "Generating first token…", init_detail,
-                               pp.n_ids, cached_toks, 0, 0, 0.0);
-        } else if (cached_toks > 0) {
+            if (send_sse_oa_status(fd, "Generating first token…", init_detail,
+                                   pp.n_ids, cached_toks, 0, 0, 0.0) < 0) {
+                client_aborted = 1;
+            }
+        } else if (!client_aborted && cached_toks > 0) {
             snprintf(init_detail, sizeof(init_detail), "0 / %d new tokens (%d cached) · %s",
                      to_prefill, cached_toks, blabel);
-            send_sse_oa_status(fd, "Prefilling prompt…", init_detail,
-                               pp.n_ids, cached_toks, 0, to_prefill, 0.0);
-        } else {
+            if (send_sse_oa_status(fd, "Prefilling prompt…", init_detail,
+                                   pp.n_ids, cached_toks, 0, to_prefill, 0.0) < 0) {
+                client_aborted = 1;
+            }
+        } else if (!client_aborted) {
             snprintf(init_detail, sizeof(init_detail), "0 / %d tokens · %s", to_prefill, blabel);
-            send_sse_oa_status(fd, "Prefilling prompt…", init_detail,
-                               pp.n_ids, 0, 0, to_prefill, 0.0);
+            if (send_sse_oa_status(fd, "Prefilling prompt…", init_detail,
+                                   pp.n_ids, 0, 0, to_prefill, 0.0) < 0) {
+                client_aborted = 1;
+            }
         }
     }
 
-    SsePrefillCtx pf_ctx = { fd, pp.n_ids, cached_toks, blabel };
-    if (stream && to_prefill > 0) {
+    SsePrefillCtx pf_ctx = { fd, pp.n_ids, cached_toks, blabel, client_aborted };
+    if (stream && to_prefill > 0 && !client_aborted) {
         qwen4_set_prefill_progress_cb(sv->sess, on_sse_prefill_progress, &pf_ctx);
     }
 
     int pf_rc = 0;
-    if (imgs.count > 0) {
-        pf_rc = qwen4_prefill_multimodal(sv->sess, pp.ids, pp.ov_mask, pp.ov_embd, pp.mrope, pp.n_ids, 1);
-    } else if (cached_toks < pp.n_ids) {
-        pf_rc = qwen4_prefill(sv->sess, pp.ids + cached_toks, pp.n_ids - cached_toks, 1);
+    if (!client_aborted) {
+        if (imgs.count > 0) {
+            pf_rc = qwen4_prefill_multimodal(sv->sess, pp.ids, pp.ov_mask, pp.ov_embd, pp.mrope, pp.n_ids, 1);
+        } else if (cached_toks < pp.n_ids) {
+            int sys_len = (cache_prompt && cached_toks == 0) ? find_system_prefix_len(pp.ids, pp.n_ids) : 0;
+            if (sys_len >= 32 && sys_len < pp.n_ids) {
+                pf_rc = qwen4_prefill(sv->sess, pp.ids, sys_len, 1);
+                if (pf_rc == 0) {
+                    qwen4_prefix_save(sv->sess, pp.ids, sys_len);
+                    (void)persist_prefix_snapshot(sv, pp.ids, sys_len);
+                    pf_rc = qwen4_prefill(sv->sess, pp.ids + sys_len, pp.n_ids - sys_len, 1);
+                }
+            } else {
+                pf_rc = qwen4_prefill(sv->sess, pp.ids + cached_toks, pp.n_ids - cached_toks, 1);
+            }
+        }
     }
     if (stream && to_prefill > 0) {
         qwen4_set_prefill_progress_cb(sv->sess, NULL, NULL);
     }
+    if (pf_ctx.aborted) client_aborted = 1;
     double t_pf_done = now_ms();
     double prefill_ms = t_pf_done - t_req0;
+
+    if (client_aborted) {
+        sv->aborted_requests++;
+        q4_mutex_unlock(&sv->mu);
+        prepared_prompt_free(&pp);
+        buf_free(&tools_buf);
+        image_list_free(&imgs);
+        return;
+    }
 
     if (pf_rc != 0) {
         const char *se = qwen4_session_error(sv->sess);
@@ -1137,6 +1672,9 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
     if (imgs.count == 0 && cache_prompt && cached_toks < pp.n_ids) {
         qwen4_prefix_save(sv->sess, pp.ids, pp.n_ids);
     }
+    if (imgs.count == 0) {
+        qwen4_ws_drafter_ingest_session(&sv->ws_drafter, pp.ids, pp.n_ids);
+    }
 
     Qwen4StreamParser sp;
     qwen4_stream_parser_init(&sp, qwen4_parse_mode_for_effort(pp.effort_code), tools_buf.data, tools_buf.len);
@@ -1153,23 +1691,33 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
                 snprintf(gen_detail, sizeof(gen_detail), "Prefilled %d tokens (%.0f tok/s)",
                          to_prefill, pf_tps);
             }
-            send_sse_oa_status(fd, "Generating first token…", gen_detail,
-                               pp.n_ids, cached_toks, to_prefill, to_prefill, pf_tps);
+            if (send_sse_oa_status(fd, "Generating first token…", gen_detail,
+                                   pp.n_ids, cached_toks, to_prefill, to_prefill, pf_tps) < 0) {
+                client_aborted = 1;
+            }
         }
-        if (!is_responses) {
+        if (!client_aborted && !is_responses) {
             Buf r0 = {0};
             buf_adds(&r0, "{\"id\":");
             buf_add_json_str(&r0, req_id, strlen(req_id));
             buf_addf(&r0, ",\"object\":\"chat.completion.chunk\",\"created\":%" PRId64 ",\"model\":", created);
             buf_add_json_str(&r0, sv->model_id, strlen(sv->model_id));
             buf_adds(&r0, ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}");
-            send_sse_event(fd, NULL, r0.data);
+            if (send_sse_event(fd, NULL, r0.data) < 0) client_aborted = 1;
             buf_free(&r0);
         }
     }
 
-    int32_t *gen_ids = (int32_t *)malloc(((size_t)max_tok + 16u) * sizeof(int32_t));
-    int n_gen = 0, reasoning_toks = 0, tool_idx = 0, hit_stop = 0;
+    size_t gen_cap = (size_t)max_tok + 128u;
+    size_t step_cap = (size_t)pp.n_ids + gen_cap + 64u;
+    int32_t *gen_ids = (int32_t *)malloc(gen_cap * sizeof(int32_t));
+    int32_t *stepped_ids = (int32_t *)malloc(step_cap * sizeof(int32_t));
+    int n_stepped = pp.n_ids;
+    if (stepped_ids && pp.n_ids > 0) {
+        memcpy(stepped_ids, pp.ids, (size_t)pp.n_ids * sizeof(int32_t));
+    }
+
+    int n_gen = 0, reasoning_toks = 0, tool_idx = 0, hit_stop = 0, xml_skipped_toks = 0;
     Buf full_reason = {0}, full_content = {0}, full_tools = {0};
     full_tools.len = 0;
 
@@ -1181,36 +1729,86 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
 
     int use_mtp = (draft_k > 0 && qwen4_session_mtp_ready(sv->sess));
     int mtp_steps = 0, mtp_accepted_sum = 0;
+    int sess_max_ctx = qwen4_session_max_ctx(sv->sess);
 
-    while (n_gen < max_tok) {
+    while (!client_aborted && n_gen < max_tok) {
+        if (client_disconnected(fd)) {
+            client_aborted = 1;
+            break;
+        }
         if (qwen4_tokenizer_is_stop(tok, cur_tok)) { hit_stop = 1; break; }
         gen_ids[n_gen++] = cur_tok;
 
         Qwen4ParseDelta d = {0};
         qwen4_stream_parser_push_token(&sp, tok, cur_tok, &d, err, sizeof(err));
-        if (d.reasoning_len > 0 || sp.phase == 1) reasoning_toks++;
-        if (d.reasoning_len > 0) buf_add(&full_reason, d.reasoning, d.reasoning_len);
-        if (d.content_len > 0) buf_add(&full_content, d.content, d.content_len);
-        for (size_t ci = 0; ci < d.n_calls; ci++) {
-            int idx_now = tool_idx + (int)ci;
-            if (full_tools.len > 0) buf_adds(&full_tools, ",");
-            char cid[48];
-            snprintf(cid, sizeof(cid), "call_%" PRIu64 "_%d", seq, idx_now);
-            buf_adds(&full_tools, "{\"id\":");
-            buf_add_json_str(&full_tools, cid, strlen(cid));
-            buf_adds(&full_tools, ",\"type\":\"function\",\"function\":{\"name\":");
-            buf_add_json_str(&full_tools, d.calls[ci].name, strlen(d.calls[ci].name));
-            buf_adds(&full_tools, ",\"arguments\":");
-            buf_add_json_str(&full_tools, d.calls[ci].arguments_json, strlen(d.calls[ci].arguments_json));
-            buf_adds(&full_tools, "}}");
-        }
+        record_parsed_delta(&d, (int)sp.phase, seq, tool_idx, &reasoning_toks, &full_reason, &full_content, &full_tools);
         if (stream) {
-            if (is_responses) emit_resp_sse_delta(fd, req_id, &d, &tool_idx);
-            else emit_chat_sse_delta(fd, req_id, sv->model_id, created, &d, &tool_idx);
+            int er = is_responses ? emit_resp_sse_delta(fd, req_id, &d, &tool_idx)
+                                  : emit_chat_sse_delta(fd, req_id, sv->model_id, created, &d, &tool_idx);
+            if (er < 0 || client_disconnected(fd)) { client_aborted = 1; break; }
         } else {
             tool_idx += (int)d.n_calls;
         }
         if (n_gen >= max_tok) break;
+
+        /* Deterministic Qwen4 XML tool-call scaffolding skip (#1177 item 3):
+           When `sp` is inside `<tool_call>` and active `tools[]` schema uniquely determines
+           the next XML scaffolding tokens, batch `[cur_tok, inj_ids...]` through `qwen4_prefill`
+           with zero model guesswork while preserving 100% Snapshot-B BPE parity! */
+        if (enable_xml_skip && tools_buf.len > 0 && sp.phase == 3) {
+            int32_t inj_ids[64];
+            int max_inj = max_tok - n_gen;
+            if (max_inj > 48) max_inj = 48;
+            int rem_ctx = sess_max_ctx - qwen4_session_pos(sv->sess) - 2;
+            if (rem_ctx < max_inj) max_inj = rem_ctx;
+            int n_inj = (max_inj > 0) ? plan_xml_skip_tokens(&sp, tok, tools_buf.data, tools_buf.len,
+                                                             parallel_tool_calls, gen_ids, n_gen,
+                                                             inj_ids, max_inj)
+                                      : 0;
+            if (n_inj > 0) {
+                int32_t batch[65];
+                batch[0] = cur_tok;
+                int batch_n = 1;
+                int inj_stop = 0;
+                for (int k = 0; k < n_inj; k++) {
+                    batch[batch_n++] = inj_ids[k];
+                    if (qwen4_tokenizer_is_stop(tok, inj_ids[k])) {
+                        inj_stop = 1;
+                        hit_stop = 1;
+                        break;
+                    }
+                    if (n_gen >= max_tok) break;
+                    gen_ids[n_gen++] = inj_ids[k];
+                    xml_skipped_toks++;
+                    Qwen4ParseDelta ds = {0};
+                    qwen4_stream_parser_push_token(&sp, tok, inj_ids[k], &ds, err, sizeof(err));
+                    record_parsed_delta(&ds, (int)sp.phase, seq, tool_idx, &reasoning_toks,
+                                        &full_reason, &full_content, &full_tools);
+                    if (stream) {
+                        int er = is_responses ? emit_resp_sse_delta(fd, req_id, &ds, &tool_idx)
+                                              : emit_chat_sse_delta(fd, req_id, sv->model_id, created, &ds, &tool_idx);
+                        if (er < 0) { client_aborted = 1; break; }
+                    } else {
+                        tool_idx += (int)ds.n_calls;
+                    }
+                }
+                if (client_aborted) break;
+                if (qwen4_prefill(sv->sess, batch, batch_n, 1) != 0) break;
+                if (stepped_ids && (size_t)(n_stepped + batch_n) <= step_cap) {
+                    memcpy(stepped_ids + n_stepped, batch, (size_t)batch_n * sizeof(int32_t));
+                    n_stepped += batch_n;
+                }
+                if (inj_stop) {
+                    xml_skipped_toks++; /* Count deterministically closed <|im_end|> too */
+                    break;
+                }
+                if (n_gen >= max_tok) break;
+                sp_cfg.recent_tokens = gen_ids;
+                sp_cfg.n_recent_tokens = n_gen;
+                cur_tok = qwen4_sample(sv->sess, &sp_cfg, &sv->rng_state);
+                continue;
+            }
+        }
 
         sp_cfg.recent_tokens = gen_ids;
         sp_cfg.n_recent_tokens = n_gen;
@@ -1220,6 +1818,10 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
             int32_t bonus = 0;
             int na = qwen4_step_mtp(sv->sess, cur_tok, draft_k, &sp_cfg, &sv->rng_state, acc, &bonus);
             if (na < 0) break;
+            if (stepped_ids && (size_t)(n_stepped + 1 + na) <= step_cap) {
+                stepped_ids[n_stepped++] = cur_tok;
+                for (int k = 0; k < na; k++) stepped_ids[n_stepped++] = acc[k];
+            }
             mtp_steps++;
             mtp_accepted_sum += na;
             int stop_in_acc = 0;
@@ -1228,60 +1830,40 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
                 gen_ids[n_gen++] = acc[a];
                 Qwen4ParseDelta da = {0};
                 qwen4_stream_parser_push_token(&sp, tok, acc[a], &da, err, sizeof(err));
-                if (da.reasoning_len > 0 || sp.phase == 1) reasoning_toks++;
-                if (da.reasoning_len > 0) buf_add(&full_reason, da.reasoning, da.reasoning_len);
-                if (da.content_len > 0) buf_add(&full_content, da.content, da.content_len);
-                for (size_t ci = 0; ci < da.n_calls; ci++) {
-                    int idx_now = tool_idx + (int)ci;
-                    if (full_tools.len > 0) buf_adds(&full_tools, ",");
-                    char cid[48];
-                    snprintf(cid, sizeof(cid), "call_%" PRIu64 "_%d", seq, idx_now);
-                    buf_adds(&full_tools, "{\"id\":");
-                    buf_add_json_str(&full_tools, cid, strlen(cid));
-                    buf_adds(&full_tools, ",\"type\":\"function\",\"function\":{\"name\":");
-                    buf_add_json_str(&full_tools, da.calls[ci].name, strlen(da.calls[ci].name));
-                    buf_adds(&full_tools, ",\"arguments\":");
-                    buf_add_json_str(&full_tools, da.calls[ci].arguments_json, strlen(da.calls[ci].arguments_json));
-                    buf_adds(&full_tools, "}}");
-                }
+                record_parsed_delta(&da, (int)sp.phase, seq, tool_idx, &reasoning_toks,
+                                    &full_reason, &full_content, &full_tools);
                 if (stream) {
-                    if (is_responses) emit_resp_sse_delta(fd, req_id, &da, &tool_idx);
-                    else emit_chat_sse_delta(fd, req_id, sv->model_id, created, &da, &tool_idx);
+                    int er = is_responses ? emit_resp_sse_delta(fd, req_id, &da, &tool_idx)
+                                          : emit_chat_sse_delta(fd, req_id, sv->model_id, created, &da, &tool_idx);
+                    if (er < 0 || client_disconnected(fd)) { client_aborted = 1; break; }
                 } else {
                     tool_idx += (int)da.n_calls;
                 }
             }
-            if (stop_in_acc || n_gen >= max_tok) break;
+            if (client_aborted || stop_in_acc || n_gen >= max_tok) break;
             cur_tok = bonus;
         } else {
             if (qwen4_step(sv->sess, cur_tok, 1) != 0) break;
+            if (stepped_ids && (size_t)(n_stepped + 1) <= step_cap) {
+                stepped_ids[n_stepped++] = cur_tok;
+            }
             sp_cfg.n_recent_tokens = n_gen;
             cur_tok = qwen4_sample(sv->sess, &sp_cfg, &sv->rng_state);
         }
     }
 
-    Qwen4ParseDelta dfin = {0};
-    qwen4_stream_parser_finish(&sp, &dfin, err, sizeof(err));
-    if (dfin.reasoning_len > 0) buf_add(&full_reason, dfin.reasoning, dfin.reasoning_len);
-    if (dfin.content_len > 0) buf_add(&full_content, dfin.content, dfin.content_len);
-    for (size_t ci = 0; ci < dfin.n_calls; ci++) {
-        int idx_now = tool_idx + (int)ci;
-        if (full_tools.len > 0) buf_adds(&full_tools, ",");
-        char cid[48];
-        snprintf(cid, sizeof(cid), "call_%" PRIu64 "_%d", seq, idx_now);
-        buf_adds(&full_tools, "{\"id\":");
-        buf_add_json_str(&full_tools, cid, strlen(cid));
-        buf_adds(&full_tools, ",\"type\":\"function\",\"function\":{\"name\":");
-        buf_add_json_str(&full_tools, dfin.calls[ci].name, strlen(dfin.calls[ci].name));
-        buf_adds(&full_tools, ",\"arguments\":");
-        buf_add_json_str(&full_tools, dfin.calls[ci].arguments_json, strlen(dfin.calls[ci].arguments_json));
-        buf_adds(&full_tools, "}}");
-    }
-    if (stream) {
-        if (is_responses) emit_resp_sse_delta(fd, req_id, &dfin, &tool_idx);
-        else emit_chat_sse_delta(fd, req_id, sv->model_id, created, &dfin, &tool_idx);
-    } else {
-        tool_idx += (int)dfin.n_calls;
+    if (!client_aborted) {
+        Qwen4ParseDelta dfin = {0};
+        qwen4_stream_parser_finish(&sp, &dfin, err, sizeof(err));
+        record_parsed_delta(&dfin, (int)sp.phase, seq, tool_idx, &reasoning_toks,
+                            &full_reason, &full_content, &full_tools);
+        if (stream) {
+            int er = is_responses ? emit_resp_sse_delta(fd, req_id, &dfin, &tool_idx)
+                                  : emit_chat_sse_delta(fd, req_id, sv->model_id, created, &dfin, &tool_idx);
+            if (er < 0) client_aborted = 1;
+        } else {
+            tool_idx += (int)dfin.n_calls;
+        }
     }
 
     double decode_ms = now_ms() - t_dec0;
@@ -1289,108 +1871,191 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
     double avg_accept = (mtp_steps > 0) ? ((double)mtp_accepted_sum / (double)mtp_steps) : 0.0;
     const char *finish_reason = (tool_idx > 0) ? "tool_calls" : (hit_stop ? "stop" : "length");
 
-    /* Save full prefix including generated tokens that have already been stepped through the trunk! */
+    /* Save full Snapshot-B prefix:
+       - Fast path: when generated tokens already match canonical Qwen4 framing, save `stepped_ids` directly (0 extra GPU ops).
+       - Whitespace-resync path: if the model emitted leading/trailing whitespace in `<think>...</think>` or whitespace-only
+         `content` before `<tool_call>` (which `chat-encode.coax` / client `.strip()` trims on Turn 2), re-encode the
+         canonical assistant turn onto Snapshot A (`pp.n_ids`) so Turn 2 still achieves a 100% Snapshot-B cache hit! */
+    int has_nonws_content = (full_content.len > 0 && !is_ascii_ws_only(full_content.data, full_content.len));
     int stepped_pos = qwen4_session_pos(sv->sess);
-    if (imgs.count == 0 && cache_prompt && stepped_pos > pp.n_ids && stepped_pos <= pp.n_ids + n_gen) {
-        int32_t *all_toks = (int32_t *)malloc((size_t)stepped_pos * sizeof(int32_t));
-        if (all_toks) {
-            memcpy(all_toks, pp.ids, (size_t)pp.n_ids * sizeof(int32_t));
-            memcpy(all_toks + pp.n_ids, gen_ids, (size_t)(stepped_pos - pp.n_ids) * sizeof(int32_t));
-            qwen4_prefix_save(sv->sess, all_toks, stepped_pos);
-            free(all_toks);
+    if (imgs.count == 0 && stepped_ids && stepped_pos > pp.n_ids && stepped_pos == n_stepped) {
+        int saved_canon = 0;
+        if (cache_prompt && !client_aborted && hit_stop) {
+            int reason_has_outer_ws = (full_reason.len > 0 &&
+                ((unsigned char)full_reason.data[0] <= ' ' ||
+                 (unsigned char)full_reason.data[full_reason.len - 1] <= ' '));
+            int content_has_trimmed_ws = (full_content.len > 0 &&
+                (!has_nonws_content ||
+                 (unsigned char)full_content.data[0] <= ' ' ||
+                 (unsigned char)full_content.data[full_content.len - 1] <= ' '));
+            if (reason_has_outer_ws || content_has_trimmed_ws) {
+                Buf one_msg = {0};
+                buf_adds(&one_msg, "[{\"role\":\"assistant\",\"content\":");
+                if (has_nonws_content || tool_idx == 0) {
+                    buf_add_json_str(&one_msg, has_nonws_content ? full_content.data : "",
+                                     has_nonws_content ? full_content.len : 0);
+                } else {
+                    buf_adds(&one_msg, "null");
+                }
+                if (full_reason.len > 0) {
+                    buf_adds(&one_msg, ",\"reasoning_content\":");
+                    buf_add_json_str(&one_msg, full_reason.data, full_reason.len);
+                }
+                if (tool_idx > 0) {
+                    buf_addf(&one_msg, ",\"tool_calls\":[%s]", full_tools.data ? full_tools.data : "");
+                }
+                buf_adds(&one_msg, "}]");
+
+                Qwen4ChatOptions copts_one = qwen4_chat_options_default();
+                copts_one.add_generation_prompt = 0;
+                copts_one.reasoning_effort = (pp.effort_code == 0) ? "off" : "high";
+                int32_t *one_ids = NULL, *one_lab = NULL;
+                size_t n_one = 0;
+                int one_eff = 0;
+                if (qwen4_encode_chat_tokens(tok, one_msg.data, one_msg.len, NULL, 0, &copts_one,
+                                             &one_ids, &one_lab, &n_one, &one_eff, err, sizeof(err)) == QWEN4_OK &&
+                    one_ids && n_one > 6) {
+                    /* Locate assistant turn `<|im_start|>assistant\n<think>` inside `one_ids` */
+                    size_t body_off = 0;
+                    for (size_t k = 1; k + 3 < n_one; k++) {
+                        if (one_ids[k] == QWEN4_TOK_IM_START && one_ids[k + 3] == QWEN4_TOK_THINK_OPEN) {
+                            body_off = k + 4;
+                            if (pp.effort_code == 0 && body_off < n_one && one_ids[body_off] == QWEN4_TOK_THINK_CLOSE) {
+                                body_off++;
+                            }
+                            break;
+                        }
+                    }
+                    /* Include up through `<|im_end|>` (exclude trailing `\n` at `n_one - 1` if desired, or include it!) */
+                    size_t end_off = n_one;
+                    while (end_off > body_off && one_ids[end_off - 1] != QWEN4_TOK_IM_END) end_off--;
+                    if (body_off > 0 && end_off > body_off) {
+                        int suf_n = (int)(end_off - body_off);
+                        int canon_total = pp.n_ids + suf_n;
+                        if (canon_total + 4 < sess_max_ctx) {
+                            int32_t *canon_full = (int32_t *)malloc((size_t)canon_total * sizeof(int32_t));
+                            if (canon_full) {
+                                memcpy(canon_full, pp.ids, (size_t)pp.n_ids * sizeof(int32_t));
+                                memcpy(canon_full + pp.n_ids, one_ids + body_off, (size_t)suf_n * sizeof(int32_t));
+                                int base = qwen4_prefix_restore(sv->sess, canon_full, pp.n_ids);
+                                if (qwen4_prefill(sv->sess, canon_full + base, canon_total - base, 1) == 0) {
+                                    qwen4_prefix_save(sv->sess, canon_full, canon_total);
+                                    qwen4_ws_drafter_ingest_session(&sv->ws_drafter, canon_full, canon_total);
+                                    saved_canon = 1;
+                                }
+                                free(canon_full);
+                            }
+                        }
+                    }
+                }
+                free(one_ids);
+                free(one_lab);
+                buf_free(&one_msg);
+            }
+        }
+        if (!saved_canon) {
+            if (cache_prompt) {
+                qwen4_prefix_save(sv->sess, stepped_ids, stepped_pos);
+            }
+            qwen4_ws_drafter_ingest_session(&sv->ws_drafter, stepped_ids, stepped_pos);
         }
     }
 
+    if (client_aborted) {
+        sv->aborted_requests++;
+    }
     q4_mutex_unlock(&sv->mu);
 
-    Buf usage_json = {0};
-    buf_addf(&usage_json,
-             "{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
-             "\"prompt_tokens_details\":{\"cached_tokens\":%d},"
-             "\"completion_tokens_details\":{\"reasoning_tokens\":%d}}",
-             pp.n_ids, n_gen, pp.n_ids + n_gen, cached_toks, reasoning_toks);
+    if (!client_aborted) {
+        Buf usage_json = {0};
+        buf_addf(&usage_json,
+                 "{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
+                 "\"prompt_tokens_details\":{\"cached_tokens\":%d},"
+                 "\"completion_tokens_details\":{\"reasoning_tokens\":%d}}",
+                 pp.n_ids, n_gen, pp.n_ids + n_gen, cached_toks, reasoning_toks);
 
-    Buf metrics_json = {0};
-    buf_addf(&metrics_json,
-             "{\"ttftMs\":%.2f,\"prefillMs\":%.2f,\"decodeMs\":%.2f,\"decodeTokPerSec\":%.2f,"
-             "\"mtpActive\":%s,\"draftK\":%d,\"avgAccept\":%.3f,\"visionTokens\":%d}",
-             ttft_ms, prefill_ms, decode_ms, tok_per_s,
-             use_mtp ? "true" : "false", use_mtp ? draft_k : 0, avg_accept, pp.n_vis_tokens);
+        Buf metrics_json = {0};
+        buf_addf(&metrics_json,
+                 "{\"ttftMs\":%.2f,\"prefillMs\":%.2f,\"decodeMs\":%.2f,\"decodeTokPerSec\":%.2f,"
+                 "\"mtpActive\":%s,\"draftK\":%d,\"avgAccept\":%.3f,\"xmlSkippedTokens\":%d,\"visionTokens\":%d}",
+                 ttft_ms, prefill_ms, decode_ms, tok_per_s,
+                 use_mtp ? "true" : "false", use_mtp ? draft_k : 0, avg_accept, xml_skipped_toks, pp.n_vis_tokens);
 
-    if (stream) {
-        Buf fin = {0};
-        if (is_responses) {
-            buf_adds(&fin, "{\"type\":\"response.completed\",\"response\":{\"id\":");
-            buf_add_json_str(&fin, req_id, strlen(req_id));
-            buf_adds(&fin, ",\"object\":\"response\",\"status\":\"completed\",\"model\":");
-            buf_add_json_str(&fin, sv->model_id, strlen(sv->model_id));
-            buf_addf(&fin, ",\"usage\":%s,\"psionic_metrics\":%s}}", usage_json.data, metrics_json.data);
-            send_sse_event(fd, "response.completed", fin.data);
-        } else {
-            buf_adds(&fin, "{\"id\":");
-            buf_add_json_str(&fin, req_id, strlen(req_id));
-            buf_addf(&fin, ",\"object\":\"chat.completion.chunk\",\"created\":%" PRId64 ",\"model\":", created);
-            buf_add_json_str(&fin, sv->model_id, strlen(sv->model_id));
-            buf_addf(&fin, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
-                           "\"usage\":%s,\"psionic_metrics\":%s}",
-                     finish_reason, usage_json.data, metrics_json.data);
-            send_sse_event(fd, NULL, fin.data);
-        }
-        buf_free(&fin);
-        write_all(fd, "data: [DONE]\n\n", 14);
-    } else {
-        Buf out = {0};
-        if (is_responses) {
-            buf_adds(&out, "{\"id\":");
-            buf_add_json_str(&out, req_id, strlen(req_id));
-            buf_addf(&out, ",\"object\":\"response\",\"created_at\":%" PRId64 ",\"status\":\"completed\",\"model\":", created);
-            buf_add_json_str(&out, sv->model_id, strlen(sv->model_id));
-            buf_adds(&out, ",\"output\":[");
-            int has_item = 0;
-            if (full_reason.len > 0) {
-                buf_adds(&out, "{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":");
-                buf_add_json_str(&out, full_reason.data, full_reason.len);
-                buf_adds(&out, "}]}");
-                has_item = 1;
-            }
-            if (full_content.len > 0 || tool_idx == 0) {
-                if (has_item) buf_adds(&out, ",");
-                buf_adds(&out, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":");
-                buf_add_json_str(&out, full_content.data ? full_content.data : "", full_content.len);
-                buf_adds(&out, "}]}");
-                has_item = 1;
-            }
-            if (tool_idx > 0 && full_tools.data) {
-                /* Also surface output_text & tool_calls summary cleanly */
-                (void)has_item;
-            }
-            buf_adds(&out, "],\"output_text\":");
-            buf_add_json_str(&out, full_content.data ? full_content.data : "", full_content.len);
-            if (tool_idx > 0) buf_addf(&out, ",\"tool_calls\":[%s]", full_tools.data ? full_tools.data : "");
-            buf_addf(&out, ",\"usage\":%s,\"psionic_metrics\":%s}", usage_json.data, metrics_json.data);
-        } else {
-            buf_adds(&out, "{\"id\":");
-            buf_add_json_str(&out, req_id, strlen(req_id));
-            buf_addf(&out, ",\"object\":\"chat.completion\",\"created\":%" PRId64 ",\"model\":", created);
-            buf_add_json_str(&out, sv->model_id, strlen(sv->model_id));
-            buf_adds(&out, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-            if (full_content.len > 0 || tool_idx == 0) {
-                buf_add_json_str(&out, full_content.data ? full_content.data : "", full_content.len);
+        if (stream) {
+            Buf fin = {0};
+            if (is_responses) {
+                buf_adds(&fin, "{\"type\":\"response.completed\",\"response\":{\"id\":");
+                buf_add_json_str(&fin, req_id, strlen(req_id));
+                buf_adds(&fin, ",\"object\":\"response\",\"status\":\"completed\",\"model\":");
+                buf_add_json_str(&fin, sv->model_id, strlen(sv->model_id));
+                buf_addf(&fin, ",\"usage\":%s,\"psionic_metrics\":%s}}", usage_json.data, metrics_json.data);
+                send_sse_event(fd, "response.completed", fin.data);
             } else {
-                buf_adds(&out, "null");
+                buf_adds(&fin, "{\"id\":");
+                buf_add_json_str(&fin, req_id, strlen(req_id));
+                buf_addf(&fin, ",\"object\":\"chat.completion.chunk\",\"created\":%" PRId64 ",\"model\":", created);
+                buf_add_json_str(&fin, sv->model_id, strlen(sv->model_id));
+                buf_addf(&fin, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
+                               "\"usage\":%s,\"psionic_metrics\":%s}",
+                         finish_reason, usage_json.data, metrics_json.data);
+                send_sse_event(fd, NULL, fin.data);
             }
-            if (full_reason.len > 0) {
-                buf_adds(&out, ",\"reasoning_content\":");
-                buf_add_json_str(&out, full_reason.data, full_reason.len);
+            buf_free(&fin);
+            write_all(fd, "data: [DONE]\n\n", 14);
+        } else {
+            Buf out = {0};
+            if (is_responses) {
+                buf_adds(&out, "{\"id\":");
+                buf_add_json_str(&out, req_id, strlen(req_id));
+                buf_addf(&out, ",\"object\":\"response\",\"created_at\":%" PRId64 ",\"status\":\"completed\",\"model\":", created);
+                buf_add_json_str(&out, sv->model_id, strlen(sv->model_id));
+                buf_adds(&out, ",\"output\":[");
+                int has_item = 0;
+                if (full_reason.len > 0) {
+                    buf_adds(&out, "{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":");
+                    buf_add_json_str(&out, full_reason.data, full_reason.len);
+                    buf_adds(&out, "}]}");
+                    has_item = 1;
+                }
+                if (has_nonws_content || tool_idx == 0) {
+                    if (has_item) buf_adds(&out, ",");
+                    buf_adds(&out, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":");
+                    buf_add_json_str(&out, has_nonws_content ? full_content.data : "", has_nonws_content ? full_content.len : 0);
+                    buf_adds(&out, "}]}");
+                    has_item = 1;
+                }
+                (void)has_item;
+                buf_adds(&out, "],\"output_text\":");
+                buf_add_json_str(&out, has_nonws_content ? full_content.data : "", has_nonws_content ? full_content.len : 0);
+                if (tool_idx > 0) buf_addf(&out, ",\"tool_calls\":[%s]", full_tools.data ? full_tools.data : "");
+                buf_addf(&out, ",\"usage\":%s,\"psionic_metrics\":%s}", usage_json.data, metrics_json.data);
+            } else {
+                buf_adds(&out, "{\"id\":");
+                buf_add_json_str(&out, req_id, strlen(req_id));
+                buf_addf(&out, ",\"object\":\"chat.completion\",\"created\":%" PRId64 ",\"model\":", created);
+                buf_add_json_str(&out, sv->model_id, strlen(sv->model_id));
+                buf_adds(&out, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+                if (has_nonws_content || tool_idx == 0) {
+                    buf_add_json_str(&out, full_content.data ? full_content.data : "", full_content.len);
+                } else {
+                    buf_adds(&out, "null");
+                }
+                if (full_reason.len > 0) {
+                    buf_adds(&out, ",\"reasoning_content\":");
+                    buf_add_json_str(&out, full_reason.data, full_reason.len);
+                }
+                if (tool_idx > 0) {
+                    buf_addf(&out, ",\"tool_calls\":[%s]", full_tools.data ? full_tools.data : "");
+                }
+                buf_addf(&out, "},\"finish_reason\":\"%s\"}],\"usage\":%s,\"psionic_metrics\":%s}",
+                         finish_reason, usage_json.data, metrics_json.data);
             }
-            if (tool_idx > 0) {
-                buf_addf(&out, ",\"tool_calls\":[%s]", full_tools.data ? full_tools.data : "");
-            }
-            buf_addf(&out, "},\"finish_reason\":\"%s\"}],\"usage\":%s,\"psionic_metrics\":%s}",
-                     finish_reason, usage_json.data, metrics_json.data);
+            send_json_resp(fd, 200, "OK", out.data, out.len);
+            buf_free(&out);
         }
-        send_json_resp(fd, 200, "OK", out.data, out.len);
-        buf_free(&out);
+
+        buf_free(&usage_json);
+        buf_free(&metrics_json);
     }
 
     qwen4_stream_parser_free(&sp);
@@ -1399,10 +2064,219 @@ static void handle_inference(ServerState *sv, int fd, const char *body, size_t b
     buf_free(&full_reason);
     buf_free(&full_content);
     buf_free(&full_tools);
-    buf_free(&usage_json);
-    buf_free(&metrics_json);
     image_list_free(&imgs);
+    free(stepped_ids);
     free(gen_ids);
+}
+
+/* ---- /v1/prefix-prewarm & /v1/workspace-context Endpoints ---- */
+
+static void handle_prefix_prewarm(ServerState *sv, int fd, const char *body, size_t body_len) {
+    const char *end = body + body_len;
+    int add_gen = js_get_bool(body, end, "add_generation_prompt", 0);
+    int system_only = js_get_bool(body, end, "system_only", 0);
+
+    Qwen4ChatOptions copts = qwen4_chat_options_default();
+    copts.add_generation_prompt = add_gen;
+    copts.enable_thinking = parse_tri_bool(body, end, "enable_thinking");
+    const char *kw0 = NULL, *kw1 = NULL;
+    if (copts.enable_thinking == QWEN4_TRI_NONE && js_obj_get(body, end, "chat_template_kwargs", &kw0, &kw1)) {
+        copts.enable_thinking = parse_tri_bool(kw0, kw1, "enable_thinking");
+    }
+    char *effort_str = js_get_str_alloc(body, end, "reasoning_effort");
+    const char *ro0 = NULL, *ro1 = NULL;
+    if (!effort_str && js_obj_get(body, end, "reasoning", &ro0, &ro1)) {
+        effort_str = js_get_str_alloc(ro0, ro1, "effort");
+    }
+    copts.reasoning_effort = effort_str;
+
+    Buf msgs_buf = {0}, tools_buf = {0};
+    ImageList imgs = {0};
+    char err[512] = {0};
+
+    const char *m0 = NULL, *m1 = NULL;
+    if (js_obj_get(body, end, "messages", &m0, &m1)) {
+        if (normalize_chat_messages(m0, m1, &msgs_buf, &imgs, err, sizeof(err)) != 0) {
+            free(effort_str); buf_free(&msgs_buf); image_list_free(&imgs);
+            send_error_json(fd, 400, "Bad Request", err[0] ? err : "invalid messages array");
+            return;
+        }
+    } else {
+        buf_adds(&msgs_buf, "[]");
+    }
+    const char *t0 = NULL, *t1 = NULL;
+    if (js_obj_get(body, end, "tools", &t0, &t1) && *t0 == '[') {
+        buf_add(&tools_buf, t0, (size_t)(t1 - t0));
+    }
+
+    q4_mutex_lock(&sv->mu);
+    PreparedPrompt pp;
+    int prep_rc = build_prepared_prompt(sv->sess, msgs_buf.data, msgs_buf.len,
+                                        tools_buf.data, tools_buf.len, &copts, &imgs, &pp, err, sizeof(err));
+    free(effort_str);
+    buf_free(&msgs_buf);
+    buf_free(&tools_buf);
+    image_list_free(&imgs);
+
+    if (prep_rc != 0) {
+        q4_mutex_unlock(&sv->mu);
+        send_error_json(fd, 400, "Bad Request", err[0] ? err : "failed to encode prewarm prompt");
+        return;
+    }
+
+    int target_toks = pp.n_ids;
+    if (system_only) {
+        int slen = find_system_prefix_len(pp.ids, pp.n_ids);
+        if (slen > 0) target_toks = slen;
+    }
+    if (target_toks <= 0 || target_toks + 4 >= qwen4_session_max_ctx(sv->sess)) {
+        q4_mutex_unlock(&sv->mu);
+        prepared_prompt_free(&pp);
+        send_error_json(fd, 400, "Bad Request", "prewarm prefix empty or exceeds max_ctx");
+        return;
+    }
+
+    double t_start = now_ms();
+    int cached = qwen4_prefix_restore(sv->sess, pp.ids, target_toks);
+    int prefilled = 0;
+    int pf_rc = 0;
+    if (cached < target_toks) {
+        prefilled = target_toks - cached;
+        pf_rc = qwen4_prefill(sv->sess, pp.ids + cached, prefilled, 1);
+        if (pf_rc == 0) {
+            qwen4_prefix_save(sv->sess, pp.ids, target_toks);
+        }
+    }
+    int saved_disk = (pf_rc == 0 && persist_prefix_snapshot(sv, pp.ids, target_toks) == 0) ? 1 : 0;
+    if (pf_rc == 0) {
+        qwen4_ws_drafter_ingest_session(&sv->ws_drafter, pp.ids, target_toks);
+    }
+    double elapsed_ms = now_ms() - t_start;
+    q4_mutex_unlock(&sv->mu);
+    prepared_prompt_free(&pp);
+
+    if (pf_rc != 0) {
+        send_error_json(fd, 500, "Internal Server Error", "prefix prewarm prefill failed");
+        return;
+    }
+
+    Buf out = {0};
+    buf_addf(&out,
+             "{\"status\":\"ok\",\"prompt_tokens\":%d,\"cached_tokens\":%d,"
+             "\"prefilled_tokens\":%d,\"prefill_ms\":%.2f,\"saved_to_disk\":%s}",
+             target_toks, cached, prefilled, elapsed_ms, saved_disk ? "true" : "false");
+    send_json_resp(fd, 200, "OK", out.data, out.len);
+    buf_free(&out);
+}
+
+static void handle_workspace_context(ServerState *sv, int fd, const char *method, const char *body, size_t body_len) {
+    if (strcmp(method, "GET") == 0) {
+        q4_mutex_lock(&sv->mu);
+        Buf out = {0};
+        buf_addf(&out,
+                 "{\"status\":\"ok\",\"buckets\":%u,\"files\":%d,\"workspace_tokens\":%d,\"session_tokens\":%d}",
+                 QWEN4_WS_DRAFTER_BUCKETS, sv->ws_drafter.ws_files,
+                 sv->ws_drafter.ws_len, sv->ws_drafter.session_len);
+        q4_mutex_unlock(&sv->mu);
+        send_json_resp(fd, 200, "OK", out.data, out.len);
+        buf_free(&out);
+        return;
+    }
+
+    const char *end = body + body_len;
+    int do_clear = js_get_bool(body, end, "clear", 0);
+    int max_k = (int)js_get_num(body, end, "max_k", (double)QWEN4_WS_DRAFTER_MAX_K);
+    char *propose_ctx = js_get_str_alloc(body, end, "propose_context");
+
+    q4_mutex_lock(&sv->mu);
+    const Qwen4Tokenizer *tok = qwen4_session_tokenizer(sv->sess);
+    if (do_clear) {
+        qwen4_ws_drafter_clear_workspace(&sv->ws_drafter);
+    }
+
+    int ingested_files = 0;
+    int ingested_toks = 0;
+    const char *f0 = NULL, *f1 = NULL;
+    if (js_obj_get(body, end, "files", &f0, &f1)) {
+        f0 = js_skip_ws(f0, f1);
+        if (f0 < f1 && *f0 == '[') {
+            const char *p = f0 + 1;
+            while (p < f1) {
+                p = js_skip_ws(p, f1);
+                if (p >= f1 || *p == ']') break;
+                const char *el_end = js_skip_value(p, f1);
+                if (!el_end) break;
+                if (*p == '{') {
+                    char *fpath = js_get_str_alloc(p, el_end, "path");
+                    char *fcontent = js_get_str_alloc(p, el_end, "content");
+                    if (fcontent && fcontent[0]) {
+                        Buf snippet = {0};
+                        if (fpath && fpath[0]) {
+                            buf_adds(&snippet, "// ");
+                            buf_adds(&snippet, fpath);
+                            buf_adds(&snippet, "\n");
+                        }
+                        buf_adds(&snippet, fcontent);
+                        int32_t *f_ids = NULL;
+                        size_t n_f = 0;
+                        if (qwen4_tokenize_segment_alloc(tok, snippet.data, snippet.len, 0, &f_ids, &n_f) == QWEN4_OK &&
+                            f_ids && n_f > 0) {
+                            qwen4_ws_drafter_ingest_workspace_tokens(&sv->ws_drafter, f_ids, (int)n_f);
+                            ingested_files++;
+                            ingested_toks += (int)n_f;
+                        }
+                        free(f_ids);
+                        buf_free(&snippet);
+                    }
+                    free(fpath);
+                    free(fcontent);
+                }
+                p = js_skip_ws(el_end, f1);
+                if (p < f1 && *p == ',') p++;
+            }
+        }
+    }
+
+    int32_t draft_ids[QWEN4_WS_DRAFTER_MAX_K];
+    int n_draft = 0;
+    char *draft_text = NULL;
+    size_t draft_text_len = 0;
+    if (propose_ctx && propose_ctx[0]) {
+        int32_t *q_ids = NULL;
+        size_t n_q = 0;
+        if (qwen4_tokenize_segment_alloc(tok, propose_ctx, strlen(propose_ctx), 0, &q_ids, &n_q) == QWEN4_OK &&
+            q_ids && n_q >= 3) {
+            n_draft = qwen4_ws_drafter_propose(&sv->ws_drafter, q_ids, (int)n_q - 1,
+                                               q_ids[n_q - 1], max_k, draft_ids);
+            if (n_draft > 0) {
+                (void)qwen4_tokenizer_decode_alloc(tok, draft_ids, (size_t)n_draft, 1, &draft_text, &draft_text_len);
+            }
+        }
+        free(q_ids);
+    }
+
+    Buf out = {0};
+    buf_addf(&out,
+             "{\"status\":\"ok\",\"ingested_files\":%d,\"ingested_tokens\":%d,"
+             "\"total_files\":%d,\"workspace_tokens\":%d,\"session_tokens\":%d",
+             ingested_files, ingested_toks, sv->ws_drafter.ws_files,
+             sv->ws_drafter.ws_len, sv->ws_drafter.session_len);
+    if (propose_ctx) {
+        buf_adds(&out, ",\"draft_tokens\":[");
+        for (int i = 0; i < n_draft; i++) {
+            if (i > 0) buf_adds(&out, ",");
+            buf_addf(&out, "%d", draft_ids[i]);
+        }
+        buf_adds(&out, "],\"draft_text\":");
+        buf_add_json_str(&out, draft_text ? draft_text : "", draft_text ? draft_text_len : 0);
+    }
+    buf_adds(&out, "}");
+    q4_mutex_unlock(&sv->mu);
+
+    free(propose_ctx);
+    free(draft_text);
+    send_json_resp(fd, 200, "OK", out.data, out.len);
+    buf_free(&out);
 }
 
 /* ---- HTTP/1.1 Socket Reader & Server Main ---- */
@@ -1492,6 +2366,12 @@ static void handle_client(ServerState *sv, int fd) {
         handle_inference(sv, fd, req.data + hdr_end, clen, 0);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/responses") == 0) {
         handle_inference(sv, fd, req.data + hdr_end, clen, 1);
+    } else if (strcmp(method, "POST") == 0 &&
+               (strcmp(path, "/v1/prefix-prewarm") == 0 || strcmp(path, "/v1/prefix/prewarm") == 0)) {
+        handle_prefix_prewarm(sv, fd, req.data + hdr_end, clen);
+    } else if ((strcmp(method, "POST") == 0 || strcmp(method, "GET") == 0) &&
+               strcmp(path, "/v1/workspace-context") == 0) {
+        handle_workspace_context(sv, fd, method, req.data + hdr_end, clen);
     } else {
         send_error_json(fd, 404, "Not Found", "unknown route");
     }
@@ -1515,6 +2395,10 @@ int main(int argc, char **argv) {
     int draft_k = 2;
     int disable_qsa = 0;
     int probe_hw = 0;
+    int auto_prefix_cache = 0;
+    const char *prefix_cache_dir = NULL;
+    const char *prefix_snapshot_save = NULL;
+    const char *prefix_snapshot_load = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_path = argv[++i];
@@ -1529,10 +2413,15 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--draft-k") == 0 && i + 1 < argc) draft_k = atoi(argv[++i]);
         else if (strcmp(argv[i], "--no-qsa") == 0) disable_qsa = 1;
         else if (strcmp(argv[i], "--probe-hw") == 0) probe_hw = 1;
+        else if (strcmp(argv[i], "--prefix-cache-dir") == 0 && i + 1 < argc) prefix_cache_dir = argv[++i];
+        else if (strcmp(argv[i], "--auto-prefix-cache") == 0) auto_prefix_cache = 1;
+        else if (strcmp(argv[i], "--prefix-snapshot-save") == 0 && i + 1 < argc) prefix_snapshot_save = argv[++i];
+        else if (strcmp(argv[i], "--prefix-snapshot-load") == 0 && i + 1 < argc) prefix_snapshot_load = argv[++i];
         else {
             fprintf(stderr, "Usage: %s --model <path.gguf> [--kernels <qwen4-kernels.{metal,ptxb,cu}>] [--mtp <mtp.gguf>] "
                             "[--mmproj <mmproj.gguf>] [--host 127.0.0.1] [--port 8091] [--ctx-size N] "
-                            "[--draft-k 2] [--no-mtp] [--no-qsa] [--probe-hw]\n", argv[0]);
+                            "[--draft-k 2] [--no-mtp] [--no-qsa] [--prefix-cache-dir <dir>] [--auto-prefix-cache] "
+                            "[--prefix-snapshot-save <path>] [--prefix-snapshot-load <path>] [--probe-hw]\n", argv[0]);
             return 2;
         }
     }
@@ -1593,6 +2482,26 @@ int main(int argc, char **argv) {
     sv.model_id = model_id;
     sv.default_draft_k = draft_k;
     sv.rng_state = 0x9e3779b97f4a7c15ULL ^ (uint64_t)time(NULL);
+    sv.prefix_snapshot_save = prefix_snapshot_save;
+    sv.prefix_snapshot_load = prefix_snapshot_load;
+    (void)qwen4_ws_drafter_init(&sv.ws_drafter);
+
+    if (prefix_cache_dir && prefix_cache_dir[0]) {
+        snprintf(sv.prefix_cache_dir, sizeof(sv.prefix_cache_dir), "%s", prefix_cache_dir);
+    } else if (auto_prefix_cache || getenv("PSIONIC_PREFIX_CACHE_DIR")) {
+        const char *env_dir = getenv("PSIONIC_PREFIX_CACHE_DIR");
+        if (env_dir && env_dir[0]) {
+            snprintf(sv.prefix_cache_dir, sizeof(sv.prefix_cache_dir), "%s", env_dir);
+        } else {
+            const char *home = getenv("HOME");
+#ifdef _WIN32
+            if (!home || !home[0]) home = getenv("USERPROFILE");
+#endif
+            if (home && home[0]) {
+                snprintf(sv.prefix_cache_dir, sizeof(sv.prefix_cache_dir), "%s/.openagents/cache/psionic", home);
+            }
+        }
+    }
 
 #ifdef _WIN32
     if (!getenv("PSIONIC_QWEN4_STATUS")) _putenv_s("PSIONIC_QWEN4_STATUS", "1");
@@ -1603,11 +2512,32 @@ int main(int argc, char **argv) {
     char err[512] = {0};
     if (qwen4_session_open(&opts, &sv.sess, err, sizeof(err)) != 0) {
         fprintf(stderr, "psionic-qwen4-serve: failed to open session: %s\n", err);
+        qwen4_ws_drafter_free(&sv.ws_drafter);
         q4_mutex_destroy(&sv.mu);
 #ifdef _WIN32
         WSACleanup();
 #endif
         return 1;
+    }
+
+    qwen4_session_set_ws_drafter(sv.sess, &sv.ws_drafter);
+
+    if (sv.prefix_snapshot_load && sv.prefix_snapshot_load[0]) {
+        int loaded_toks = 0;
+        double tl0 = now_ms();
+        if (load_prefix_snapshot_mmap(&sv, sv.prefix_snapshot_load, &loaded_toks) == 0) {
+            fprintf(stderr, "[psionic-qwen4-serve] loaded prefix snapshot %s (%d tokens, %.1f ms)\n",
+                    sv.prefix_snapshot_load, loaded_toks, now_ms() - tl0);
+        }
+    } else if (sv.prefix_cache_dir[0]) {
+        char latest[640];
+        snprintf(latest, sizeof(latest), "%s/prefix-latest.q4p", sv.prefix_cache_dir);
+        int loaded_toks = 0;
+        double tl0 = now_ms();
+        if (load_prefix_snapshot_mmap(&sv, latest, &loaded_toks) == 0) {
+            fprintf(stderr, "[psionic-qwen4-serve] auto-warmed prefix snapshot %s (%d tokens, %.1f ms)\n",
+                    latest, loaded_toks, now_ms() - tl0);
+        }
     }
 
 #ifdef _WIN32
@@ -1690,6 +2620,7 @@ int main(int argc, char **argv) {
     q4_sock_close(lfd);
 #endif
     qwen4_session_close(sv.sess);
+    qwen4_ws_drafter_free(&sv.ws_drafter);
     q4_mutex_destroy(&sv.mu);
 #ifdef _WIN32
     WSACleanup();
