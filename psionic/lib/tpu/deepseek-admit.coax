@@ -1,0 +1,805 @@
+// Authority Cloud TPU + Host-RAM admission and TP/EP sharding planner for
+// deepseek-ai/DeepSeek-V4.1-Flash-1017 (510.3 GB total across 48 shards):
+//   - Models exact V4.1 Flash architecture: vocab=129280, hidden=5120, n_layers=40,
+//     q_heads=64, kv_heads=1, head_dim=512, qk_rope_dim=64, q_lora=1280, o_lora=1024,
+//     o_groups=8, experts=384, top_k=6, moe_inter=2304, hc_mult=4, engram_layers=[1,14],
+//     dspark_layers=3, dspark_experts=128, dspark_top_k=3.
+//   - Supports BOTH Engram placement modes:
+//       * HostMmapEngram: ~202.8 GB (202,758,032,400 B) Engram tables stay in TPU host
+//         DDR5 RAM via mmap, slashing TPU HBM weights to ~307.5 GB (307,527,990,600 B)
+//         to fit v6e-16, v6e-32, v5p-8, v5p-16, and v7x-4 while proving per-node host
+//         RAM capacity AND the 90% per-PJRT-device HBM ceiling.
+//       * DeviceShardedEngram: Full 510.3 GB (510,286,023,000 B) sharded across TPU HBM
+//         on v6e-32, v6e-64, v5p-16, and v7x-4.
+//   - Enforces TP/EP divisibility: o_groups=8 divides q_heads=64 with tp_ways dividing
+//     o_groups (1, 2, 4, 8), and ep_ways dividing experts=384 = 3 * 128 (so ep_ways in
+//     {1, 2, 4, 8, 16, 32, 64, 128} divides BOTH 384 routed experts AND 128 DSpark
+//     experts cleanly: 384/128=3, 384/64=6, 384/32=12, 384/16=24, 384/8=48).
+// Spec: psionic/docs/targets/deepseek.md, psionic/docs/targets/tpu.md.
+#load "types.coax";
+#authority;
+
+TpuDsEngramMode :: enum u8 {
+    host_mmap_engram;       // HostMmapEngram: ~202.8 GB Engram tables stay in host DDR5 RAM (mmap)
+    device_sharded_engram;  // DeviceShardedEngram: full 510.3 GB sharded across TPU HBM
+}
+
+TpuDsAdmitStatus :: enum u8 {
+    ok;
+    chip;
+    engram_mode;
+    topology;
+    divisibility;
+    budget;
+    host_ram_exceeded;
+    hbm_exceeded;
+}
+
+// Pinned deepseek-ai/DeepSeek-V4.1-Flash-1017 architecture constants (config.json).
+TPU_DS_VOCAB :: 129280;
+TPU_DS_HIDDEN :: 5120;
+TPU_DS_N_LAYERS :: 40;
+TPU_DS_Q_HEADS :: 64;
+TPU_DS_KV_HEADS :: 1;
+TPU_DS_HEAD_DIM :: 512;
+TPU_DS_QK_ROPE_DIM :: 64;
+TPU_DS_Q_LORA :: 1280;
+TPU_DS_O_LORA :: 1024;
+TPU_DS_O_GROUPS :: 8;
+TPU_DS_EXPERTS :: 384;
+TPU_DS_TOP_K :: 6;
+TPU_DS_MOE_INTER :: 2304;
+TPU_DS_HC_MULT :: 4;
+TPU_DS_ENGRAM_LAYER_0 :: 1;
+TPU_DS_ENGRAM_LAYER_1 :: 14;
+TPU_DS_ENGRAM_ROWS_0 :: 384006168;
+TPU_DS_ENGRAM_ROWS_1 :: 384016682;
+TPU_DS_ENGRAM_HEADS :: 8;
+TPU_DS_ENGRAM_DIM :: 256;
+TPU_DS_DSPARK_LAYERS :: 3;
+TPU_DS_DSPARK_EXPERTS :: 128;
+TPU_DS_DSPARK_TOP_K :: 3;
+
+// Pinned checkpoint byte breakdown (model.safetensors.index.json, total_size = 510,286,023,000 B).
+TPU_DS_ROUTED_BYTES :: 288777830400;       // 40 x 384 packed FP4 E2M1 experts + UE8M0 scales (~288.8 GB)
+TPU_DS_SHARED_BYTES :: 1416960000;         // 40 x 1 FP8 E4M3 shared expert + UE8M0 scales
+TPU_DS_DENSE_BYTES :: 5782123968;          // 40 layers attention, compressor, indexer, engram wkv/q/k, norms, gates, HC
+TPU_DS_EMBED_BYTES :: 2647664640;          // embed.weight + head.weight + norm.weight
+TPU_DS_VISION_BYTES :: 970536960;          // 32-layer ViT + aligner + image span delimiters
+TPU_DS_NON_ROUTED_BYTES :: 10817285568;    // shared + dense + embed + vision (~10.82 GB)
+TPU_DS_DSPARK_BYTES :: 7932874632;         // 3-layer mtp.* DSpark drafter + 128 experts/layer + markov + confidence (~7.93 GB)
+TPU_DS_ENGRAM_BYTES :: 202758032400;       // layers.{1,14}.engram.embed.{weight,scale} (~202.8 GB)
+TPU_DS_HBM_HOST_MMAP_BYTES :: 307527990600;// routed + non_routed + dspark (~307.5 GB on HBM under HostMmapEngram)
+TPU_DS_TOTAL_BYTES :: 510286023000;        // full 48-shard checkpoint (~510.3 GB under DeviceShardedEngram)
+
+// Nominal Cloud TPU VM host DDR5 RAM per addressable PJRT device (bytes, exact GiB):
+//   - v5e: 48 GiB/dev  (ct5lp-hightpu-1t = 48 GiB, 4t = 192 GiB, 8t = 384 GiB)
+//   - v5p: 112 GiB/dev (ct5p-hightpu-4t = 448 GiB across 4 MegaCore PJRT devices)
+//   - v6e: 180 GiB/dev (ct6e-standard-1t = 180 GiB, 4t = 720 GiB, 8t = 1440 GiB)
+//   - v7x: 120 GiB/dev (tpu7x-standard-4t = 960 GiB across 8 PJRT devices / 4 Ironwood chips)
+TPU_V5E_HOST_RAM_PER_DEV_BYTES :: 51539607552;
+TPU_V5P_HOST_RAM_PER_DEV_BYTES :: 120259084288;
+TPU_V6E_HOST_RAM_PER_DEV_BYTES :: 193273528320;
+TPU_V7X_HOST_RAM_PER_DEV_BYTES :: 128849018880;
+TPU_DS_DEFAULT_HOST_RESERVE_BYTES :: 17179869184; // 16 GiB OS + PJRT host staging reserve
+TPU_MAX_HOST_RAM_BYTES :: 70368744177664;         // 64 TiB/node safety ceiling
+
+TpuDsModelShape :: struct {
+    vocab:int;
+    hidden:int;
+    n_layers:int;
+    q_heads:int;
+    kv_heads:int;
+    head_dim:int;
+    qk_rope_dim:int;
+    q_lora:int;
+    o_lora:int;
+    o_groups:int;
+    experts:int;
+    top_k:int;
+    moe_inter:int;
+    hc_mult:int;
+    engram_layer_0:int;
+    engram_layer_1:int;
+    dspark_layers:int;
+    dspark_experts:int;
+    dspark_top_k:int;
+}
+
+TpuDsAdmitRequest :: struct {
+    topology:TpuTopology;
+    ep_ways:int;                 // 0 => topology.mesh.tp_ways; otherwise tp_ways <= ep_ways <= tp_ways*dp_ways
+    engram_mode:TpuDsEngramMode;
+    shape:TpuDsModelShape;
+    hbm_per_device_bytes:int;    // 0 => chip default; >0 => live PJRT_Device_MemoryStats bytes_limit
+    host_ram_per_node_bytes:int; // 0 => TPU VM family per-node default; >0 => live host DDR5 bytes
+    host_ram_reserve_bytes:int;  // >= 0 OS/PJRT host reserve per node
+    routed_weight_bytes:int;     // total routed MoE weights sharded across ep_ways * pp_ways
+    non_routed_weight_bytes:int; // dense + shared + embed + vision sharded across tp_ways * pp_ways
+    engram_weight_bytes:int;     // Engram table bytes (host mmap OR sharded across ep_ways * pp_ways)
+    dspark_bytes:int;            // DSpark MTP drafter bytes (0 if disabled)
+    dspark_sharded:bool;         // true => shard DSpark across ep_ways; false => replicate per device
+    kv_budget_bytes:int;         // logical KV cache budget per attention replica
+    xla_scratch_bytes:int;       // per-device XLA compilation/runtime scratch reserve
+}
+
+TpuDsAdmitPlan :: struct {
+    status:TpuDsAdmitStatus;
+    engram_mode:TpuDsEngramMode;
+    devices_per_host:int;
+    tp_ways:int;
+    ep_ways:int;
+    q_heads_per_device:int;
+    kv_heads_per_device:int;
+    kv_replica_factor:int;
+    o_groups_per_device:int;
+    hidden_per_device:int;
+    moe_inter_per_device:int;
+    vocab_per_device:int;
+    experts_per_device:int;
+    dspark_experts_per_device:int;
+    per_device_routed_bytes:int;
+    per_device_non_routed_bytes:int;
+    per_device_engram_bytes:int;
+    host_ram_per_node_bytes:int;
+    host_engram_bytes:int;
+    host_ram_used_bytes:int;
+    host_ram_headroom_bytes:int;
+    budget:TpuBudget;
+}
+
+tpu_ds_test_req :: (topo:TpuTopology,ep:int,mode:TpuDsEngramMode,kv:int,dspark:int,dspark_sharded:bool,scratch:int)->TpuDsAdmitRequest #effects(all) {
+    return TpuDsAdmitRequest.{
+        topology=topo,
+        ep_ways=ep,
+        engram_mode=mode,
+        shape=tpu_ds_v41_shape(),
+        hbm_per_device_bytes=0,
+        host_ram_per_node_bytes=0,
+        host_ram_reserve_bytes=TPU_DS_DEFAULT_HOST_RESERVE_BYTES,
+        routed_weight_bytes=TPU_DS_ROUTED_BYTES,
+        non_routed_weight_bytes=TPU_DS_NON_ROUTED_BYTES,
+        engram_weight_bytes=TPU_DS_ENGRAM_BYTES,
+        dspark_bytes=dspark,
+        dspark_sharded=dspark_sharded,
+        kv_budget_bytes=kv,
+        xla_scratch_bytes=scratch
+    };
+}
+
+#test "DeepSeek-V4.1-Flash-1017 pinned constants match 510.3 GB checkpoint and 307.5 GB HostMmapEngram split" {
+    s:=tpu_ds_v41_shape();
+    #assert s.vocab==129280 && s.hidden==5120 && s.n_layers==40 && s.q_heads==64 && s.kv_heads==1;
+    #assert s.head_dim==512 && s.qk_rope_dim==64 && s.q_lora==1280 && s.o_lora==1024 && s.o_groups==8;
+    #assert s.experts==384 && s.top_k==6 && s.moe_inter==2304 && s.hc_mult==4;
+    #assert s.engram_layer_0==1 && s.engram_layer_1==14;
+    #assert s.dspark_layers==3 && s.dspark_experts==128 && s.dspark_top_k==3;
+
+    #assert TPU_DS_SHARED_BYTES+TPU_DS_DENSE_BYTES+TPU_DS_EMBED_BYTES+TPU_DS_VISION_BYTES==TPU_DS_NON_ROUTED_BYTES;
+    #assert TPU_DS_ROUTED_BYTES+TPU_DS_NON_ROUTED_BYTES+TPU_DS_DSPARK_BYTES==TPU_DS_HBM_HOST_MMAP_BYTES;
+    #assert TPU_DS_HBM_HOST_MMAP_BYTES==307527990600;
+    #assert TPU_DS_HBM_HOST_MMAP_BYTES+TPU_DS_ENGRAM_BYTES==TPU_DS_TOTAL_BYTES;
+    #assert TPU_DS_TOTAL_BYTES==510286023000;
+    // Exact layer 1 + layer 14 Engram FP8 + UE8M0 table byte formula: (384006168 + 384016682) * (256 + 8).
+    #assert (TPU_DS_ENGRAM_ROWS_0+TPU_DS_ENGRAM_ROWS_1)*(TPU_DS_ENGRAM_DIM+TPU_DS_ENGRAM_DIM/32)==TPU_DS_ENGRAM_BYTES;
+}
+
+#test "HostMmapEngram (~307.5 GB HBM + ~202.8 GB host DDR5) admits v6e-16, v6e-32, v5p-8, v5p-16, and v7x-4" {
+    kv:=2000000000;     // 2 GB/dev (>2x full 1M-token packed V4.1 KV cache of 935.9 MB)
+    scratch:=3000000000;// 3 GB/dev XLA runtime scratch
+
+    // 1. v6e-16 (16 devices x 32 GiB across 2 hosts, TP=8, EP=16):
+    //    HostMmapEngram slashes per-device weights to ~19.90 GB (vs 30.92 GB 90% limit) -> ADMITTED!
+    v6e16:=tpu_ds_admit(tpu_ds_test_req(tpu_ds_topology_v6e_16(),16,TpuDsEngramMode.host_mmap_engram,kv,TPU_DS_DSPARK_BYTES,true,scratch));
+    #assert v6e16.status==TpuDsAdmitStatus.ok && v6e16.engram_mode==TpuDsEngramMode.host_mmap_engram;
+    #assert v6e16.devices_per_host==8 && v6e16.tp_ways==8 && v6e16.ep_ways==16;
+    #assert v6e16.q_heads_per_device==8 && v6e16.kv_heads_per_device==1 && v6e16.kv_replica_factor==8 && v6e16.o_groups_per_device==1;
+    #assert v6e16.experts_per_device==24 && v6e16.dspark_experts_per_device==8;
+    #assert v6e16.per_device_engram_bytes==0 && v6e16.host_engram_bytes==TPU_DS_ENGRAM_BYTES;
+    #assert v6e16.host_ram_per_node_bytes==8*TPU_V6E_HOST_RAM_PER_DEV_BYTES;
+    #assert v6e16.host_ram_used_bytes==TPU_DS_ENGRAM_BYTES+TPU_DS_DEFAULT_HOST_RESERVE_BYTES;
+    #assert v6e16.host_ram_headroom_bytes==v6e16.host_ram_per_node_bytes-v6e16.host_ram_used_bytes;
+    // DeviceShardedEngram on v6e-16 exceeds 90% of 32 GiB even with 0 KV and 0 scratch -> REFUSED!
+    v6e16_dev:=tpu_ds_admit(tpu_ds_test_req(tpu_ds_topology_v6e_16(),16,TpuDsEngramMode.device_sharded_engram,0,TPU_DS_DSPARK_BYTES,true,0));
+    #assert v6e16_dev.status==TpuDsAdmitStatus.hbm_exceeded && v6e16_dev.budget.per_device_total_bytes==0;
+
+    // 2. v6e-32 (32 devices x 32 GiB across 4 hosts, TP=8, EP=32 -> 12 experts/dev):
+    v6e32:=tpu_ds_admit(tpu_ds_test_req(tpu_ds_topology_v6e_32(),32,TpuDsEngramMode.host_mmap_engram,kv,TPU_DS_DSPARK_BYTES,true,scratch));
+    #assert v6e32.status==TpuDsAdmitStatus.ok && v6e32.experts_per_device==12 && v6e32.dspark_experts_per_device==4;
+
+    // 3. v5p-8 (8 TensorCores = 4 MegaCore PJRT devices x 95 GiB on 1 host, 448 GiB DDR5, TP=4, EP=4):
+    //    HostMmapEngram fits ~76.88 GB/dev weights + 2 GB KV + 3 GB scratch = 81.88 GB <= 91.80 GB (90% limit)!
+    v5p8:=tpu_ds_admit(tpu_ds_test_req(tpu_ds_topology_v5p_8(),4,TpuDsEngramMode.host_mmap_engram,kv,TPU_DS_DSPARK_BYTES,true,scratch));
+    #assert v5p8.status==TpuDsAdmitStatus.ok && v5p8.devices_per_host==4 && v5p8.tp_ways==4 && v5p8.ep_ways==4;
+    #assert v5p8.q_heads_per_device==16 && v5p8.o_groups_per_device==2 && v5p8.experts_per_device==96 && v5p8.dspark_experts_per_device==32;
+    #assert v5p8.host_ram_per_node_bytes==4*TPU_V5P_HOST_RAM_PER_DEV_BYTES;
+    // DeviceShardedEngram on v5p-8 (127.57 GB/dev > 91.80 GB) -> REFUSED!
+    v5p8_dev:=tpu_ds_admit(tpu_ds_test_req(tpu_ds_topology_v5p_8(),4,TpuDsEngramMode.device_sharded_engram,0,TPU_DS_DSPARK_BYTES,true,0));
+    #assert v5p8_dev.status==TpuDsAdmitStatus.hbm_exceeded;
+
+    // 4. v5p-16 (16 TensorCores = 8 MegaCore PJRT devices x 95 GiB across 2 hosts, TP=8, EP=8 -> 48 experts/dev):
+    v5p16:=tpu_ds_admit(tpu_ds_test_req(tpu_ds_topology_v5p_16(),8,TpuDsEngramMode.host_mmap_engram,kv,TPU_DS_DSPARK_BYTES,true,scratch));
+    #assert v5p16.status==TpuDsAdmitStatus.ok && v5p16.devices_per_host==4 && v5p16.experts_per_device==48 && v5p16.dspark_experts_per_device==16;
+
+    // 5. v7x-4 (4 Ironwood chips = 8 PJRT devices x 96 GiB on 1 host, 960 GiB DDR5, TP=8, EP=8 -> 48 experts/dev):
+    v7x4:=tpu_ds_admit(tpu_ds_test_req(tpu_ds_topology_v7x_4(),8,TpuDsEngramMode.host_mmap_engram,kv,TPU_DS_DSPARK_BYTES,true,scratch));
+    #assert v7x4.status==TpuDsAdmitStatus.ok && v7x4.devices_per_host==8 && v7x4.experts_per_device==48;
+    #assert v7x4.host_ram_per_node_bytes==8*128849018880;
+    #assert v7x4.per_device_routed_bytes==TPU_DS_ROUTED_BYTES/8 && v7x4.per_device_non_routed_bytes==TPU_DS_NON_ROUTED_BYTES/8;
+    #assert v7x4.budget.per_device_weights_bytes==(TPU_DS_ROUTED_BYTES+TPU_DS_NON_ROUTED_BYTES)/8;
+    #assert v7x4.budget.aggregate_hbm_bytes==8*TPU_V7X_DEVICE_HBM_BYTES && v7x4.budget.aggregate_bw_gbps==29520;
+
+    // Insufficient host DDR5 RAM (e.g., 192 GiB node with 16 GiB reserve = 188.98 GB usable < 202.76 GB Engram) -> host_ram_exceeded!
+    low_ram:=tpu_ds_test_req(tpu_ds_topology_v7x_4(),8,TpuDsEngramMode.host_mmap_engram,kv,TPU_DS_DSPARK_BYTES,true,scratch);
+    low_ram.host_ram_per_node_bytes=192*1024*1024*1024;
+    #assert tpu_ds_admit(low_ram).status==TpuDsAdmitStatus.host_ram_exceeded;
+}
+
+#test "DeviceShardedEngram (full 510.3 GB in TPU HBM) admits v6e-32, v6e-64, v5p-16, and v7x-4" {
+    kv:=2000000000;
+    scratch:=3000000000;
+
+    // 1. v6e-32 (32 devices x 32 GiB, TP=8, EP=32): 9.02 GB routed + 1.35 GB dense + 6.34 GB engram + 0.25 GB dspark = 16.96 GB/dev <= 30.92 GB!
+    s32:=tpu_ds_admit(tpu_ds_test_req(tpu_ds_topology_v6e_32(),32,TpuDsEngramMode.device_sharded_engram,kv,TPU_DS_DSPARK_BYTES,true,scratch));
+    #assert s32.status==TpuDsAdmitStatus.ok && s32.engram_mode==TpuDsEngramMode.device_sharded_engram;
+    #assert s32.experts_per_device==12 && s32.host_engram_bytes==0 && s32.host_ram_used_bytes==TPU_DS_DEFAULT_HOST_RESERVE_BYTES;
+    #assert s32.per_device_engram_bytes==tpu_ds_ceil_div(TPU_DS_ENGRAM_BYTES,32);
+    #assert s32.budget.per_device_weights_bytes==s32.per_device_routed_bytes+s32.per_device_non_routed_bytes+s32.per_device_engram_bytes;
+
+    // 2. v6e-64 (64 devices x 32 GiB, TP=8, EP=64): 384 / 64 = 6 experts/dev, 128 / 64 = 2 DSpark experts/dev!
+    s64:=tpu_ds_admit(tpu_ds_test_req(tpu_ds_topology_v6e_64(),64,TpuDsEngramMode.device_sharded_engram,kv,TPU_DS_DSPARK_BYTES,true,scratch));
+    #assert s64.status==TpuDsAdmitStatus.ok && s64.experts_per_device==6 && s64.dspark_experts_per_device==2;
+
+    // 3. v6e-128 (128 devices x 32 GiB, TP=8, EP=128): 384 / 128 = 3 experts/dev, 128 / 128 = 1 DSpark expert/dev!
+    s128:=tpu_ds_admit(tpu_ds_test_req(tpu_ds_topology_v6e_128(),128,TpuDsEngramMode.device_sharded_engram,kv,TPU_DS_DSPARK_BYTES,true,scratch));
+    #assert s128.status==TpuDsAdmitStatus.ok && s128.experts_per_device==3 && s128.dspark_experts_per_device==1;
+
+    // 4. v5p-16 (8 MegaCores x 95 GiB, TP=8, EP=8): ~63.79 GB/dev weights + 5 GB KV/scratch <= 91.80 GB!
+    sp16:=tpu_ds_admit(tpu_ds_test_req(tpu_ds_topology_v5p_16(),8,TpuDsEngramMode.device_sharded_engram,kv,TPU_DS_DSPARK_BYTES,true,scratch));
+    #assert sp16.status==TpuDsAdmitStatus.ok && sp16.experts_per_device==48 && sp16.per_device_engram_bytes==TPU_DS_ENGRAM_BYTES/8;
+
+    // 5. v7x-4 (8 PJRT devices x 96 GiB, TP=8, EP=8): ~63.79 GB/dev weights + 5 GB KV/scratch <= 92.77 GB!
+    sx4:=tpu_ds_admit(tpu_ds_test_req(tpu_ds_topology_v7x_4(),8,TpuDsEngramMode.device_sharded_engram,kv,TPU_DS_DSPARK_BYTES,true,scratch));
+    #assert sx4.status==TpuDsAdmitStatus.ok && sx4.experts_per_device==48;
+    // DeviceShardedEngram succeeds even when host DDR5 RAM is smaller than 202.8 GB (only reserve is needed on host).
+    sx4_small_host:=tpu_ds_test_req(tpu_ds_topology_v7x_4(),8,TpuDsEngramMode.device_sharded_engram,kv,TPU_DS_DSPARK_BYTES,true,scratch);
+    sx4_small_host.host_ram_per_node_bytes=32*1024*1024*1024;
+    #assert tpu_ds_admit(sx4_small_host).status==TpuDsAdmitStatus.ok;
+
+    // EP=256 does NOT divide 384 (384 = 3 * 128) -> refused as divisibility error!
+    bad_ep256:=tpu_ds_test_req(
+        TpuTopology.{chip=TpuChip.v6e,devices=256,hosts=32,mesh=TpuMesh.{tp_ways=8,pp_ways=1,dp_ways=32}},
+        256,TpuDsEngramMode.device_sharded_engram,kv,0,false,scratch);
+    #assert tpu_ds_admit(bad_ep256).status==TpuDsAdmitStatus.divisibility;
+}
+
+#test "exact 90% HBM boundary, host RAM boundary, and ceiling division invariants" {
+    base:=tpu_ds_test_req(tpu_topology_v6e_1(),0,TpuDsEngramMode.host_mmap_engram,0,0,false,0);
+    base.hbm_per_device_bytes=1000;       // 90% limit = 900 bytes
+    base.host_ram_per_node_bytes=500;
+    base.host_ram_reserve_bytes=100;
+    base.engram_weight_bytes=400;         // 400 + 100 == 500 exact host RAM boundary
+    base.routed_weight_bytes=500;
+    base.non_routed_weight_bytes=400;     // 500 + 400 == 900 exact 90% HBM boundary
+    ok:=tpu_ds_admit(base);
+    #assert ok.status==TpuDsAdmitStatus.ok && ok.budget.per_device_limit_bytes==900 && ok.budget.per_device_headroom_bytes==0 && ok.host_ram_headroom_bytes==0;
+    #assert ok.dspark_experts_per_device==0;
+
+    over_hbm:=base;over_hbm.routed_weight_bytes=501;
+    #assert tpu_ds_admit(over_hbm).status==TpuDsAdmitStatus.hbm_exceeded;
+    over_ram:=base;over_ram.engram_weight_bytes=401;
+    #assert tpu_ds_admit(over_ram).status==TpuDsAdmitStatus.host_ram_exceeded;
+
+    // Odd HBM byte count: floor(1009 * 9 / 10) = 908.
+    odd:=base;odd.hbm_per_device_bytes=1009;odd.routed_weight_bytes=508;
+    #assert tpu_ds_admit(odd).status==TpuDsAdmitStatus.ok;
+    odd.routed_weight_bytes=509;
+    #assert tpu_ds_admit(odd).status==TpuDsAdmitStatus.hbm_exceeded;
+
+    // Ceiling division rounds up independently across routed, non_routed, engram, kv, and dspark.
+    #assert tpu_ds_ceil_div(0,8)==0 && tpu_ds_ceil_div(1,8)==1 && tpu_ds_ceil_div(8,8)==1 && tpu_ds_ceil_div(9,8)==2;
+    c8:=tpu_ds_test_req(tpu_ds_topology_v7x_4(),8,TpuDsEngramMode.device_sharded_engram,9,9,true,0);
+    c8.shape.kv_heads=8;
+    c8.hbm_per_device_bytes=1000;
+    c8.host_ram_per_node_bytes=1000;
+    c8.host_ram_reserve_bytes=0;
+    c8.routed_weight_bytes=9;
+    c8.non_routed_weight_bytes=9;
+    c8.engram_weight_bytes=9;
+    p8:=tpu_ds_admit(c8);
+    // ceil(9/8) == 2 for routed, non_routed, engram, kv, dspark => weights=6, total=10.
+    #assert p8.status==TpuDsAdmitStatus.ok && p8.per_device_routed_bytes==2 && p8.per_device_non_routed_bytes==2 && p8.per_device_engram_bytes==2;
+    #assert p8.budget.per_device_weights_bytes==6 && p8.budget.per_device_kv_bytes==2 && p8.budget.per_device_dspark_bytes==2 && p8.budget.per_device_total_bytes==10;
+
+    // Unsharded DSpark replicates full dspark_bytes and full dspark_experts per device.
+    rep_ds:=c8;rep_ds.dspark_sharded=false;
+    pr:=tpu_ds_admit(rep_ds);
+    #assert pr.status==TpuDsAdmitStatus.ok && pr.budget.per_device_dspark_bytes==9 && pr.dspark_experts_per_device==128;
+
+    // PP and DP mesh factorization check (8 devices: tp=4, pp=2, dp=1, ep=4 vs tp=4, pp=1, dp=2, ep=4).
+    pp2:=c8;pp2.topology.mesh=TpuMesh.{tp_ways=4,pp_ways=2,dp_ways=1};pp2.ep_ways=4;
+    pp2.routed_weight_bytes=800;pp2.non_routed_weight_bytes=800;pp2.engram_weight_bytes=800;pp2.kv_budget_bytes=800;pp2.dspark_bytes=0;
+    pp2.hbm_per_device_bytes=10000;
+    rpp:=tpu_ds_admit(pp2);
+    #assert rpp.status==TpuDsAdmitStatus.ok && rpp.per_device_routed_bytes==100 && rpp.per_device_non_routed_bytes==100 && rpp.per_device_engram_bytes==100 && rpp.budget.per_device_kv_bytes==100;
+
+    dp2:=pp2;dp2.topology.mesh=TpuMesh.{tp_ways=4,pp_ways=1,dp_ways=2};dp2.ep_ways=4;
+    rdp:=tpu_ds_admit(dp2);
+    #assert rdp.status==TpuDsAdmitStatus.ok && rdp.per_device_routed_bytes==200 && rdp.per_device_non_routed_bytes==200 && rdp.per_device_engram_bytes==200 && rdp.budget.per_device_kv_bytes==200;
+
+    // Multi-KV-head sharding (kv_heads=8, tp=2 => kv_per_dev=4, kv_rep=1) and replication (kv_heads=2, tp=8 => kv_per_dev=1, kv_rep=4).
+    kv_sh:=pp2;kv_sh.shape.kv_heads=8;kv_sh.topology=TpuTopology.{chip=TpuChip.v7x,devices=2,hosts=1,mesh=TpuMesh.{tp_ways=2,pp_ways=1,dp_ways=1}};kv_sh.ep_ways=2;
+    rks:=tpu_ds_admit(kv_sh);
+    #assert rks.status==TpuDsAdmitStatus.ok && rks.kv_heads_per_device==4 && rks.kv_replica_factor==1 && rks.budget.per_device_kv_bytes==400;
+    kv_rp:=pp2;kv_rp.shape.kv_heads=2;kv_rp.topology=TpuTopology.{chip=TpuChip.v7x,devices=8,hosts=1,mesh=TpuMesh.{tp_ways=8,pp_ways=1,dp_ways=1}};kv_rp.ep_ways=8;
+    rkr:=tpu_ds_admit(kv_rp);
+    #assert rkr.status==TpuDsAdmitStatus.ok && rkr.kv_heads_per_device==1 && rkr.kv_replica_factor==4 && rkr.budget.per_device_kv_bytes==400;
+}
+
+#test "chip, engram_mode, topology, divisibility, and budget refusals are distinct and exhaustive" {
+    base:=tpu_ds_test_req(tpu_ds_topology_v7x_4(),0,TpuDsEngramMode.host_mmap_engram,0,0,false,0);
+    base.host_ram_reserve_bytes=0;
+    base.routed_weight_bytes=1024;
+    base.non_routed_weight_bytes=1024;
+    base.engram_weight_bytes=1024;
+    #assert tpu_ds_admit(base).status==TpuDsAdmitStatus.ok;
+
+    // Raw C/wire tag checks for chip and engram_mode.
+    for tag:0..<8 {#assert tpu_ds_engram_mode_known(cast(u8)tag)==(tag<2);}
+    #assert tpu_ds_engram_mode_name(TpuDsEngramMode.host_mmap_engram)=="HostMmapEngram";
+    #assert tpu_ds_engram_mode_name(TpuDsEngramMode.device_sharded_engram)=="DeviceShardedEngram";
+    #assert tpu_ds_admit_raw(4,0,base).status==TpuDsAdmitStatus.chip;
+    #assert tpu_ds_admit_raw(255,0,base).status==TpuDsAdmitStatus.chip;
+    #assert tpu_ds_admit_raw(3,2,base).status==TpuDsAdmitStatus.engram_mode;
+    #assert tpu_ds_admit_raw(3,255,base).status==TpuDsAdmitStatus.engram_mode;
+    #assert tpu_ds_admit_raw(3,0,base).status==TpuDsAdmitStatus.ok && tpu_ds_admit_raw(3,0,base).engram_mode==TpuDsEngramMode.host_mmap_engram;
+    #assert tpu_ds_admit_raw(3,1,base).status==TpuDsAdmitStatus.ok && tpu_ds_admit_raw(3,1,base).engram_mode==TpuDsEngramMode.device_sharded_engram;
+    #assert tpu_ds_admit_raw(0,0,base).status==TpuDsAdmitStatus.ok && tpu_ds_admit_raw(0,0,base).host_ram_per_node_bytes==8*TPU_V5E_HOST_RAM_PER_DEV_BYTES;
+    #assert tpu_ds_admit_raw(2,0,base).status==TpuDsAdmitStatus.ok && tpu_ds_admit_raw(2,0,base).host_ram_per_node_bytes==8*TPU_V6E_HOST_RAM_PER_DEV_BYTES;
+    v5p_ok:=base;v5p_ok.topology.hosts=2;
+    #assert tpu_ds_admit_raw(1,0,v5p_ok).status==TpuDsAdmitStatus.ok && tpu_ds_admit_raw(1,0,v5p_ok).host_ram_per_node_bytes==4*TPU_V5P_HOST_RAM_PER_DEV_BYTES;
+
+    // Topology & EP/TP mesh faults.
+    bad:=base;bad.topology.devices=0;#assert tpu_ds_admit(bad).status==TpuDsAdmitStatus.topology;
+    bad=base;bad.topology.devices=TPU_MAX_DEVICES+1;#assert tpu_ds_admit(bad).status==TpuDsAdmitStatus.topology;
+    bad=base;bad.topology.hosts=0;#assert tpu_ds_admit(bad).status==TpuDsAdmitStatus.topology;
+    bad=base;bad.topology.hosts=9;#assert tpu_ds_admit(bad).status==TpuDsAdmitStatus.topology;
+    bad=base;bad.topology.hosts=3;#assert tpu_ds_admit(bad).status==TpuDsAdmitStatus.topology;
+    bad=base;bad.topology.devices=1;bad.topology.hosts=1;bad.topology.mesh=TpuMesh.{tp_ways=1,pp_ways=1,dp_ways=1};
+    #assert tpu_ds_admit(bad).status==TpuDsAdmitStatus.topology; // odd device count on 2-dev/chip v7x
+    bad=base;bad.topology.devices=16;bad.topology.hosts=1;bad.topology.mesh=TpuMesh.{tp_ways=8,pp_ways=1,dp_ways=2};
+    #assert tpu_ds_admit(bad).status==TpuDsAdmitStatus.topology; // 16 devs > 8 devs/host
+    bad.topology.hosts=2;#assert tpu_ds_admit(bad).status==TpuDsAdmitStatus.ok;
+    max_ok:=base;max_ok.topology.devices=TPU_MAX_DEVICES;max_ok.topology.hosts=512;max_ok.topology.mesh=TpuMesh.{tp_ways=8,pp_ways=64,dp_ways=8};max_ok.ep_ways=64;
+    #assert tpu_ds_admit(max_ok).status==TpuDsAdmitStatus.ok;
+    bad=base;bad.topology.mesh=TpuMesh.{tp_ways=4,pp_ways=1,dp_ways=1};#assert tpu_ds_admit(bad).status==TpuDsAdmitStatus.topology;
+    bad=base;bad.ep_ways=-8;#assert tpu_ds_admit(bad).status==TpuDsAdmitStatus.topology; // kills ep < tp -> false
+    bad=base;bad.ep_ways=4;#assert tpu_ds_admit(bad).status==TpuDsAdmitStatus.topology;  // ep(4) < tp(8)
+    bad=base;bad.topology.mesh=TpuMesh.{tp_ways=2,pp_ways=1,dp_ways=4};bad.ep_ways=3;
+    #assert tpu_ds_admit(bad).status==TpuDsAdmitStatus.topology; // ep % tp != 0
+    bad=base;bad.topology.devices=24;bad.topology.hosts=3;bad.topology.mesh=TpuMesh.{tp_ways=4,pp_ways=1,dp_ways=6};bad.ep_ways=16;
+    #assert tpu_ds_admit(bad).status==TpuDsAdmitStatus.topology; // (tp*dp=24) % ep(16) != 0
+
+    // Minimal 1-unit shape on 1 device is admitted (kills <1 -> <=1, > -> >=, <0 -> <=0, <= -> <, >= -> > mutants).
+    unit:=TpuDsAdmitRequest.{
+        topology=tpu_topology_v6e_1(),
+        ep_ways=1,
+        engram_mode=TpuDsEngramMode.host_mmap_engram,
+        shape=TpuDsModelShape.{
+            vocab=1,hidden=1,n_layers=2,q_heads=1,kv_heads=1,head_dim=1,qk_rope_dim=1,
+            q_lora=1,o_lora=1,o_groups=1,experts=1,top_k=1,moe_inter=1,hc_mult=1,
+            engram_layer_0=0,engram_layer_1=1,dspark_layers=0,dspark_experts=1,dspark_top_k=1
+        },
+        routed_weight_bytes=64,
+        non_routed_weight_bytes=64,
+        engram_weight_bytes=64,
+        dspark_bytes=64,
+        dspark_sharded=true
+    };
+    ru:=tpu_ds_admit(unit);
+    #assert ru.status==TpuDsAdmitStatus.ok && ru.q_heads_per_device==1 && ru.kv_heads_per_device==1 && ru.kv_replica_factor==1 && ru.o_groups_per_device==1;
+    #assert ru.hidden_per_device==1 && ru.moe_inter_per_device==1 && ru.vocab_per_device==1 && ru.experts_per_device==1 && ru.dspark_experts_per_device==1;
+
+    // Shape bounds and TP/EP divisibility faults.
+    for k:0..<29 {
+        x:=base;
+        if k==0 {x.shape.vocab=0;}
+        else if k==1 {x.shape.hidden=0;}
+        else if k==2 {x.shape.q_heads=0;}
+        else if k==3 {x.shape.kv_heads=0;}
+        else if k==4 {x.shape.qk_rope_dim=0;}
+        else if k==5 {x.shape.qk_rope_dim=513;}
+        else if k==6 {x.shape.q_lora=0;}
+        else if k==7 {x.shape.o_lora=0;}
+        else if k==8 {x.shape.o_groups=0;}
+        else if k==9 {x.shape.top_k=0;}
+        else if k==10 {x.shape.top_k=385;}
+        else if k==11 {x.shape.moe_inter=0;}
+        else if k==12 {x.shape.hc_mult=0;}
+        else if k==13 {x.shape.engram_layer_0=-1;}
+        else if k==14 {x.shape.engram_layer_0=5;x.shape.engram_layer_1=5;}
+        else if k==15 {x.shape.engram_layer_0=5;x.shape.engram_layer_1=4;}
+        else if k==16 {x.shape.engram_layer_1=40;}
+        else if k==17 {x.shape.dspark_layers=-1;}
+        else if k==18 {x.shape.dspark_top_k=0;}
+        else if k==19 {x.shape.dspark_top_k=129;}
+        else if k==20 {x.shape.q_heads=24;x.shape.kv_heads=16;x.shape.o_groups=8;} // q_heads % kv_heads != 0
+        else if k==21 {x.shape.q_heads=20;x.shape.kv_heads=4;x.shape.o_groups=8;}  // q_heads % o_groups != 0
+        else if k==22 {x.shape.o_groups=4;}                                        // o_groups(4) % tp(8) != 0
+        else if k==23 {x.shape.hidden=5116;}                                       // hidden % 8 != 0
+        else if k==24 {x.shape.q_lora=1276;}                                       // q_lora % 8 != 0
+        else if k==25 {x.shape.o_lora=1020;}                                       // o_lora % 8 != 0
+        else if k==26 {x.shape.moe_inter=2300;}                                    // moe_inter % 8 != 0
+        else if k==27 {x.shape.vocab=129276;}                                      // vocab % 8 != 0
+        else {x.shape.q_heads=24;x.shape.kv_heads=6;x.shape.o_groups=4;x.topology.mesh=TpuMesh.{tp_ways=4,pp_ways=2,dp_ways=1};x.ep_ways=4;} // kv_heads=6 vs tp=4
+        #assert tpu_ds_admit(x).status==TpuDsAdmitStatus.divisibility;
+    }
+
+    // Routed experts vs DSpark experts EP divisibility (ep=24 divides 384, does NOT divide 128).
+    ep24:=base;
+    ep24.topology=TpuTopology.{chip=TpuChip.v6e,devices=24,hosts=3,mesh=TpuMesh.{tp_ways=8,pp_ways=1,dp_ways=3}};
+    ep24.ep_ways=24;
+    ep24.dspark_bytes=0;ep24.dspark_sharded=true;
+    #assert tpu_ds_admit(ep24).status==TpuDsAdmitStatus.ok; // dspark_bytes==0 allowed
+    ep24.dspark_bytes=1;ep24.dspark_sharded=false;
+    #assert tpu_ds_admit(ep24).status==TpuDsAdmitStatus.ok; // replicated dspark allowed
+    ep24.dspark_bytes=1;ep24.dspark_sharded=true;
+    #assert tpu_ds_admit(ep24).status==TpuDsAdmitStatus.divisibility; // 128 % 24 != 0 refused even at 1 byte!
+    ep24_bad_exp:=ep24;ep24_bad_exp.dspark_bytes=0;ep24_bad_exp.shape.experts=256;
+    #assert tpu_ds_admit(ep24_bad_exp).status==TpuDsAdmitStatus.divisibility; // 256 % 24 != 0 refused!
+
+    // Budget bounds faults.
+    for k:0..<18 {
+        b:=base;
+        if k==0 {b.hbm_per_device_bytes=-1;}
+        else if k==1 {b.hbm_per_device_bytes=TPU_MAX_HBM_BYTES+1;}
+        else if k==2 {b.host_ram_per_node_bytes=-1;}
+        else if k==3 {b.host_ram_per_node_bytes=TPU_MAX_HOST_RAM_BYTES+1;}
+        else if k==4 {b.host_ram_reserve_bytes=-1;}
+        else if k==5 {b.host_ram_reserve_bytes=TPU_MAX_HOST_RAM_BYTES+1;}
+        else if k==6 {b.routed_weight_bytes=-1;}
+        else if k==7 {b.routed_weight_bytes=TPU_MAX_SLICE_BYTES+1;}
+        else if k==8 {b.non_routed_weight_bytes=-1;}
+        else if k==9 {b.non_routed_weight_bytes=TPU_MAX_SLICE_BYTES+1;}
+        else if k==10 {b.engram_weight_bytes=-1;}
+        else if k==11 {b.engram_weight_bytes=TPU_MAX_SLICE_BYTES+1;}
+        else if k==12 {b.dspark_bytes=-1;}
+        else if k==13 {b.dspark_bytes=TPU_MAX_SLICE_BYTES+1;}
+        else if k==14 {b.kv_budget_bytes=-1;}
+        else if k==15 {b.kv_budget_bytes=TPU_MAX_SLICE_BYTES+1;}
+        else if k==16 {b.xla_scratch_bytes=-1;}
+        else {b.xla_scratch_bytes=TPU_MAX_HBM_BYTES+1;}
+        #assert tpu_ds_admit(b).status==TpuDsAdmitStatus.budget;
+    }
+
+    // Exact upper boundaries pass budget validation (failing host_ram_exceeded or hbm_exceeded instead).
+    edge:=base;edge.hbm_per_device_bytes=TPU_MAX_HBM_BYTES;edge.routed_weight_bytes=TPU_MAX_SLICE_BYTES;
+    #assert tpu_ds_admit(edge).status==TpuDsAdmitStatus.hbm_exceeded;
+    edge=base;edge.hbm_per_device_bytes=TPU_MAX_HBM_BYTES;edge.non_routed_weight_bytes=TPU_MAX_SLICE_BYTES;
+    #assert tpu_ds_admit(edge).status==TpuDsAdmitStatus.hbm_exceeded;
+    edge=base;edge.engram_mode=TpuDsEngramMode.device_sharded_engram;edge.hbm_per_device_bytes=TPU_MAX_HBM_BYTES;edge.engram_weight_bytes=TPU_MAX_SLICE_BYTES;
+    #assert tpu_ds_admit(edge).status==TpuDsAdmitStatus.hbm_exceeded;
+    edge=base;edge.hbm_per_device_bytes=TPU_MAX_HBM_BYTES;edge.dspark_bytes=TPU_MAX_SLICE_BYTES;
+    #assert tpu_ds_admit(edge).status==TpuDsAdmitStatus.hbm_exceeded;
+    edge=base;edge.hbm_per_device_bytes=TPU_MAX_HBM_BYTES;edge.kv_budget_bytes=TPU_MAX_SLICE_BYTES;
+    #assert tpu_ds_admit(edge).status==TpuDsAdmitStatus.hbm_exceeded;
+    edge=base;edge.hbm_per_device_bytes=TPU_MAX_HBM_BYTES;edge.xla_scratch_bytes=TPU_MAX_HBM_BYTES;
+    #assert tpu_ds_admit(edge).status==TpuDsAdmitStatus.hbm_exceeded;
+    edge=base;edge.host_ram_per_node_bytes=TPU_MAX_HOST_RAM_BYTES;edge.host_ram_reserve_bytes=TPU_MAX_HOST_RAM_BYTES;edge.engram_weight_bytes=0;
+    #assert tpu_ds_admit(edge).status==TpuDsAdmitStatus.ok;
+
+    // Zero-workload 1-byte HBM + 1-byte host RAM succeeds cleanly.
+    tiny:=base;tiny.hbm_per_device_bytes=1;tiny.host_ram_per_node_bytes=1;tiny.routed_weight_bytes=0;tiny.non_routed_weight_bytes=0;tiny.engram_weight_bytes=0;
+    #assert tpu_ds_admit(tiny).status==TpuDsAdmitStatus.ok;
+
+    names:=[8]string.["ok","chip","engram_mode","topology","divisibility","budget","host_ram_exceeded","hbm_exceeded"];
+    for i:0..<8 {#assert tpu_ds_admit_status_name(cast(TpuDsAdmitStatus)i)==names[i];}
+}
+
+#forall "all chip families, Engram modes, TP in {1,2,4,8}, and EP in {1..128} uphold exact 384=3*128 sharding, host RAM, and 90% HBM invariants" c:0..<4, m_idx:0..<2, tp_exp:0..<4, ep_exp:0..<8 {
+    chip:=cast(TpuChip)c;
+    mode:=cast(TpuDsEngramMode)m_idx;
+    spec:=tpu_chip_spec(chip);
+    tp:=1<<tp_exp; // 1, 2, 4, 8 (all divide o_groups=8 and q_heads=64)
+    ep:=1<<ep_exp; // 1, 2, 4, 8, 16, 32, 64, 128 (all divide experts=384 and dspark_experts=128!)
+    devs:=ifx ep>=tp then ep else tp;
+    hosts:=ifx devs<=spec.devices_per_host then 1 else devs/spec.devices_per_host;
+    topo:=TpuTopology.{chip=chip,devices=devs,hosts=hosts,mesh=TpuMesh.{tp_ways=tp,pp_ways=1,dp_ways=devs/tp}};
+    req:=tpu_ds_test_req(topo,ep,mode,2000000000,TPU_DS_DSPARK_BYTES,true,2000000000);
+    plan:=tpu_ds_admit(req);
+
+    if devs%spec.devices_per_chip!=0 || ep<tp {
+        #assert plan.status==TpuDsAdmitStatus.topology;
+    } else {
+        dph:=devs/hosts;
+        want_host_ram:=tpu_ds_default_host_ram_per_dev(chip)*dph;
+        want_host_eng:=ifx mode==TpuDsEngramMode.host_mmap_engram then TPU_DS_ENGRAM_BYTES else 0;
+        want_host_used:=want_host_eng+TPU_DS_DEFAULT_HOST_RESERVE_BYTES;
+        if want_host_used>want_host_ram {
+            #assert plan.status==TpuDsAdmitStatus.host_ram_exceeded;
+        } else {
+            want_routed:=(TPU_DS_ROUTED_BYTES+ep-1)/ep;
+            want_non_routed:=(TPU_DS_NON_ROUTED_BYTES+tp-1)/tp;
+            want_eng_dev:=ifx mode==TpuDsEngramMode.device_sharded_engram then (TPU_DS_ENGRAM_BYTES+ep-1)/ep else 0;
+            want_w:=want_routed+want_non_routed+want_eng_dev;
+            want_ds:=(TPU_DS_DSPARK_BYTES+ep-1)/ep;
+            want_tot:=want_w+2000000000+want_ds+2000000000;
+            want_lim:=(spec.hbm_per_device_bytes*9)/10;
+            if want_tot<=want_lim {
+                #assert plan.status==TpuDsAdmitStatus.ok;
+                #assert plan.q_heads_per_device*tp==TPU_DS_Q_HEADS;
+                #assert plan.o_groups_per_device*tp==TPU_DS_O_GROUPS;
+                #assert plan.hidden_per_device*tp==TPU_DS_HIDDEN;
+                #assert plan.moe_inter_per_device*tp==TPU_DS_MOE_INTER;
+                #assert plan.vocab_per_device*tp==TPU_DS_VOCAB;
+                #assert plan.kv_heads_per_device==1 && plan.kv_replica_factor==tp;
+                #assert plan.experts_per_device*ep==TPU_DS_EXPERTS;
+                #assert plan.dspark_experts_per_device*ep==TPU_DS_DSPARK_EXPERTS;
+                #assert plan.budget.per_device_total_bytes==want_tot;
+                #assert plan.budget.per_device_total_bytes*10<=plan.budget.per_device_hbm_bytes*9;
+                #assert plan.host_ram_used_bytes==want_host_used;
+                #assert plan.host_ram_headroom_bytes==want_host_ram-want_host_used;
+            } else {
+                #assert plan.status==TpuDsAdmitStatus.hbm_exceeded;
+                #assert plan.experts_per_device==0 && plan.budget.per_device_total_bytes==0;
+            }
+        }
+    }
+}
+
+tpu_ds_v41_shape :: ()->TpuDsModelShape #export_c #effects(all) {
+    return TpuDsModelShape.{
+        vocab=TPU_DS_VOCAB,
+        hidden=TPU_DS_HIDDEN,
+        n_layers=TPU_DS_N_LAYERS,
+        q_heads=TPU_DS_Q_HEADS,
+        kv_heads=TPU_DS_KV_HEADS,
+        head_dim=TPU_DS_HEAD_DIM,
+        qk_rope_dim=TPU_DS_QK_ROPE_DIM,
+        q_lora=TPU_DS_Q_LORA,
+        o_lora=TPU_DS_O_LORA,
+        o_groups=TPU_DS_O_GROUPS,
+        experts=TPU_DS_EXPERTS,
+        top_k=TPU_DS_TOP_K,
+        moe_inter=TPU_DS_MOE_INTER,
+        hc_mult=TPU_DS_HC_MULT,
+        engram_layer_0=TPU_DS_ENGRAM_LAYER_0,
+        engram_layer_1=TPU_DS_ENGRAM_LAYER_1,
+        dspark_layers=TPU_DS_DSPARK_LAYERS,
+        dspark_experts=TPU_DS_DSPARK_EXPERTS,
+        dspark_top_k=TPU_DS_DSPARK_TOP_K
+    };
+}
+
+tpu_ds_ceil_div :: (num:int,den:int)->int #effects(all) {
+    if num==0 {return 0;}
+    return (num-1)/den+1;
+}
+
+tpu_ds_engram_mode_known :: (tag:u8)->bool #export_c #effects(all) {
+    return tag<2;
+}
+
+tpu_ds_engram_mode_name :: (mode:TpuDsEngramMode)->string #effects(all) {
+    names:=[2]string.["HostMmapEngram","DeviceShardedEngram"];
+    return names[cast(int)mode];
+}
+
+tpu_ds_admit_status_name :: (s:TpuDsAdmitStatus)->string #effects(all) {
+    names:=[8]string.["ok","chip","engram_mode","topology","divisibility","budget","host_ram_exceeded","hbm_exceeded"];
+    return names[cast(int)s];
+}
+
+tpu_ds_default_host_ram_per_dev :: (chip:TpuChip)->int #export_c #effects(all) {
+    if chip==TpuChip.v5e {return TPU_V5E_HOST_RAM_PER_DEV_BYTES;}
+    if chip==TpuChip.v5p {return TPU_V5P_HOST_RAM_PER_DEV_BYTES;}
+    if chip==TpuChip.v6e {return TPU_V6E_HOST_RAM_PER_DEV_BYTES;}
+    return TPU_V7X_HOST_RAM_PER_DEV_BYTES;
+}
+
+// Canonical Cloud TPU slice topologies for DeepSeek-V4.1-Flash-1017 (expressed in PJRT addressable devices).
+tpu_ds_topology_v5p_8 :: ()->TpuTopology #export_c #effects(all) {
+    // v5p-8 = 8 TensorCores = 4 chips = 4 MegaCore PJRT devices on 1 host VM (448 GiB DDR5).
+    return TpuTopology.{chip=TpuChip.v5p,devices=4,hosts=1,mesh=TpuMesh.{tp_ways=4,pp_ways=1,dp_ways=1}};
+}
+
+tpu_ds_topology_v5p_16 :: ()->TpuTopology #export_c #effects(all) {
+    // v5p-16 = 16 TensorCores = 8 chips = 8 MegaCore PJRT devices across 2 host VMs.
+    return TpuTopology.{chip=TpuChip.v5p,devices=8,hosts=2,mesh=TpuMesh.{tp_ways=8,pp_ways=1,dp_ways=1}};
+}
+
+tpu_ds_topology_v6e_16 :: ()->TpuTopology #export_c #effects(all) {
+    // v6e-16 = 16 Trillium chips = 16 PJRT devices across 2 host VMs (TP=8 intra-host, DP=2 / EP=16).
+    return TpuTopology.{chip=TpuChip.v6e,devices=16,hosts=2,mesh=TpuMesh.{tp_ways=8,pp_ways=1,dp_ways=2}};
+}
+
+tpu_ds_topology_v6e_32 :: ()->TpuTopology #export_c #effects(all) {
+    // v6e-32 = 32 Trillium chips = 32 PJRT devices across 4 host VMs (TP=8 intra-host, DP=4 / EP=32).
+    return TpuTopology.{chip=TpuChip.v6e,devices=32,hosts=4,mesh=TpuMesh.{tp_ways=8,pp_ways=1,dp_ways=4}};
+}
+
+tpu_ds_topology_v6e_64 :: ()->TpuTopology #export_c #effects(all) {
+    // v6e-64 = 64 Trillium chips = 64 PJRT devices across 8 host VMs (TP=8 intra-host, DP=8 / EP=64).
+    return TpuTopology.{chip=TpuChip.v6e,devices=64,hosts=8,mesh=TpuMesh.{tp_ways=8,pp_ways=1,dp_ways=8}};
+}
+
+tpu_ds_topology_v6e_128 :: ()->TpuTopology #export_c #effects(all) {
+    // v6e-128 = 128 Trillium chips = 128 PJRT devices across 16 host VMs (TP=8 intra-host, DP=16 / EP=128).
+    return TpuTopology.{chip=TpuChip.v6e,devices=128,hosts=16,mesh=TpuMesh.{tp_ways=8,pp_ways=1,dp_ways=16}};
+}
+
+tpu_ds_topology_v7x_4 :: ()->TpuTopology #export_c #effects(all) {
+    // v7x-4 = 4 Ironwood chips = 8 PJRT addressable devices (96 GiB/dev) on 1 host VM.
+    return TpuTopology.{chip=TpuChip.v7x,devices=8,hosts=1,mesh=TpuMesh.{tp_ways=8,pp_ways=1,dp_ways=1}};
+}
+
+tpu_ds_admit_raw :: (chip_tag:u8,engram_tag:u8,req:TpuDsAdmitRequest)->TpuDsAdmitPlan #export_c #effects(all) {
+    if !tpu_chip_known(chip_tag) {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.chip};
+    }
+    if !tpu_ds_engram_mode_known(engram_tag) {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.engram_mode};
+    }
+    r:=req;
+    r.topology.chip=cast(TpuChip)chip_tag;
+    r.engram_mode=cast(TpuDsEngramMode)engram_tag;
+    return tpu_ds_admit(r);
+}
+
+tpu_ds_admit :: (req:TpuDsAdmitRequest)->TpuDsAdmitPlan #export_c #effects(all) {
+    spec:=tpu_chip_spec(req.topology.chip);
+    devices:=req.topology.devices;
+    hosts:=req.topology.hosts;
+    m:=req.topology.mesh;
+    if hosts<1 || hosts>devices || devices%hosts!=0 || devices%spec.devices_per_chip!=0 {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.topology};
+    }
+    dph:=devices/hosts;
+    if dph>spec.devices_per_host {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.topology};
+    }
+    if tpu_mesh_devices(m)!=devices {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.topology};
+    }
+
+    tp:=m.tp_ways;
+    ep:=req.ep_ways;
+    if ep==0 {ep=tp;}
+    tp_dp:=tp*m.dp_ways;
+    if ep<tp || ep%tp!=0 || tp_dp%ep!=0 {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.topology};
+    }
+
+    s:=req.shape;
+    // Note: 0 <= engram_layer_0 < engram_layer_1 < n_layers proves n_layers >= 2;
+    // 1 <= qk_rope_dim <= head_dim proves head_dim >= 1;
+    // 1 <= top_k <= experts and 1 <= dspark_top_k <= dspark_experts prove experts >= 1 and dspark_experts >= 1.
+    if s.vocab<1 || s.hidden<1 || s.q_heads<1 || s.kv_heads<1 ||
+       s.qk_rope_dim<1 || s.qk_rope_dim>s.head_dim ||
+       s.q_lora<1 || s.o_lora<1 || s.o_groups<1 ||
+       s.top_k<1 || s.top_k>s.experts ||
+       s.moe_inter<1 || s.hc_mult<1 ||
+       s.engram_layer_0<0 || s.engram_layer_1<=s.engram_layer_0 || s.engram_layer_1>=s.n_layers ||
+       s.dspark_layers<0 || s.dspark_top_k<1 || s.dspark_top_k>s.dspark_experts {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.divisibility};
+    }
+    // s.q_heads % s.o_groups == 0 and s.o_groups % tp == 0 together imply s.q_heads % tp == 0.
+    if s.q_heads%s.kv_heads!=0 || s.q_heads%s.o_groups!=0 {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.divisibility};
+    }
+    if s.o_groups%tp!=0 || s.hidden%tp!=0 || s.q_lora%tp!=0 || s.o_lora%tp!=0 || s.moe_inter%tp!=0 || s.vocab%tp!=0 {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.divisibility};
+    }
+    if s.kv_heads%tp!=0 && tp%s.kv_heads!=0 {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.divisibility};
+    }
+    if s.experts%ep!=0 {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.divisibility};
+    }
+
+    hbm:=req.hbm_per_device_bytes;
+    if hbm==0 {hbm=spec.hbm_per_device_bytes;}
+    if hbm<1 || hbm>TPU_MAX_HBM_BYTES {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.budget};
+    }
+    host_ram:=req.host_ram_per_node_bytes;
+    if host_ram==0 {host_ram=tpu_ds_default_host_ram_per_dev(req.topology.chip)*dph;}
+    if host_ram<1 || host_ram>TPU_MAX_HOST_RAM_BYTES {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.budget};
+    }
+    if req.host_ram_reserve_bytes<0 || req.host_ram_reserve_bytes>TPU_MAX_HOST_RAM_BYTES {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.budget};
+    }
+    if req.routed_weight_bytes<0 || req.routed_weight_bytes>TPU_MAX_SLICE_BYTES {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.budget};
+    }
+    if req.non_routed_weight_bytes<0 || req.non_routed_weight_bytes>TPU_MAX_SLICE_BYTES {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.budget};
+    }
+    if req.engram_weight_bytes<0 || req.engram_weight_bytes>TPU_MAX_SLICE_BYTES {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.budget};
+    }
+    if req.dspark_bytes<0 || req.dspark_bytes>TPU_MAX_SLICE_BYTES {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.budget};
+    }
+    if req.kv_budget_bytes<0 || req.kv_budget_bytes>TPU_MAX_SLICE_BYTES {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.budget};
+    }
+    if req.xla_scratch_bytes<0 || req.xla_scratch_bytes>TPU_MAX_HBM_BYTES {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.budget};
+    }
+
+    if req.dspark_bytes>0 && req.dspark_sharded && s.dspark_experts%ep!=0 {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.divisibility};
+    }
+
+    host_engram:=ifx req.engram_mode==TpuDsEngramMode.host_mmap_engram then req.engram_weight_bytes else 0;
+    host_used:=host_engram+req.host_ram_reserve_bytes;
+    if host_used>host_ram {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.host_ram_exceeded};
+    }
+
+    dense_shards:=tp*m.pp_ways;
+    moe_shards:=ep*m.pp_ways;
+    kv_per_dev:=1;
+    kv_rep:=1;
+    kv_tp_shards:=s.kv_heads;
+    if tp<=s.kv_heads {  // mutant: equivalent (at tp == kv_heads both branches give kv_per_dev=1, kv_rep=1, kv_tp_shards=kv_heads)
+        kv_per_dev=s.kv_heads/tp;
+        kv_tp_shards=tp;
+    } else {
+        kv_rep=tp/s.kv_heads;
+    }
+    kv_shards:=kv_tp_shards*m.pp_ways;
+
+    routed_dev:=tpu_ds_ceil_div(req.routed_weight_bytes,moe_shards);
+    non_routed_dev:=tpu_ds_ceil_div(req.non_routed_weight_bytes,dense_shards);
+    engram_dev:=ifx req.engram_mode==TpuDsEngramMode.device_sharded_engram then tpu_ds_ceil_div(req.engram_weight_bytes,moe_shards) else 0;
+    w_dev:=routed_dev+non_routed_dev+engram_dev;
+    kv_dev:=tpu_ds_ceil_div(req.kv_budget_bytes,kv_shards);
+    ds_dev:=req.dspark_bytes;
+    if req.dspark_sharded {ds_dev=tpu_ds_ceil_div(req.dspark_bytes,ep);}
+    ds_exp_dev:=ifx req.dspark_bytes==0 then 0 else (ifx req.dspark_sharded then s.dspark_experts/ep else s.dspark_experts);
+
+    total_dev:=w_dev+kv_dev+ds_dev+req.xla_scratch_bytes;
+    limit_dev:=(hbm*TPU_HBM_UTIL_NUM)/TPU_HBM_UTIL_DEN;
+    if total_dev>limit_dev {
+        return TpuDsAdmitPlan.{status=TpuDsAdmitStatus.hbm_exceeded};
+    }
+
+    return TpuDsAdmitPlan.{
+        status=TpuDsAdmitStatus.ok,
+        engram_mode=req.engram_mode,
+        devices_per_host=dph,
+        tp_ways=tp,
+        ep_ways=ep,
+        q_heads_per_device=s.q_heads/tp,
+        kv_heads_per_device=kv_per_dev,
+        kv_replica_factor=kv_rep,
+        o_groups_per_device=s.o_groups/tp,
+        hidden_per_device=s.hidden/tp,
+        moe_inter_per_device=s.moe_inter/tp,
+        vocab_per_device=s.vocab/tp,
+        experts_per_device=s.experts/ep,
+        dspark_experts_per_device=ds_exp_dev,
+        per_device_routed_bytes=routed_dev,
+        per_device_non_routed_bytes=non_routed_dev,
+        per_device_engram_bytes=engram_dev,
+        host_ram_per_node_bytes=host_ram,
+        host_engram_bytes=host_engram,
+        host_ram_used_bytes=host_used,
+        host_ram_headroom_bytes=host_ram-host_used,
+        budget=TpuBudget.{
+            per_device_hbm_bytes=hbm,
+            per_device_limit_bytes=limit_dev,
+            per_device_weights_bytes=w_dev,
+            per_device_kv_bytes=kv_dev,
+            per_device_dspark_bytes=ds_dev,
+            per_device_scratch_bytes=req.xla_scratch_bytes,
+            per_device_total_bytes=total_dev,
+            per_device_headroom_bytes=limit_dev-total_dev,
+            aggregate_hbm_bytes=hbm*devices,
+            aggregate_bw_gbps=spec.hbm_bw_per_device_gbps*devices
+        }
+    };
+}
