@@ -1,0 +1,768 @@
+// Desktop & Pylon Quarantine Release Gate (Issue #1185 P3, Ch 240/241/274/284).
+//
+// Decides whether a post-trained Qwen4-35B-A3B checkpoint (UD-IQ2_XS, Q4_K_M,
+// Q6_K/Q8_0 GGUF or MoE-LoRA adapter) is promoted from Quarantine to active
+// OpenAgents Desktop & Pylon serving across five mandatory gates:
+//   - Gate 1: P1-P6 Runtime Qualification + 0 leaked <think>/<tool_call> markup
+//   - Gate 2: Stage 6 blk.40.nextn MTP >= 0.72 accept, speedup > 1.0, parity
+//   - Gate 3: Tiered QzCard KL divergence & top-1 agreement vs BF16 master
+//   - Gate 4: Paired Terminal-Bench 2.0 lift/McNemar-Wilson gain + unscorable
+//             dead-sandbox separation (Ch 241) + category non-regression
+//   - Gate 5: Non-zero SHA-256 provenance pins & ExposureLedger decontamination
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/post-train/quarantine-gate.coax
+//   ./coax/bin/coax mutate psionic/lib/post-train/quarantine-gate.coax --changed origin/main
+#authority;
+
+QG_QUALIFY_BUDGET_MS   :: 90000.0;
+QG_MTP_MIN_ACCEPT      :: 0.72;
+QG_MTP_MIN_SPEEDUP     :: 1.0;
+QG_KL_MOE_LORA         :: 0.01;
+QG_KL_PRO_Q6_Q8        :: 0.03;
+QG_KL_Q4_K_M           :: 0.06;
+QG_KL_UD_IQ2_XS        :: 0.14;
+QG_TOP1_MOE_LORA       :: 0.99;
+QG_TOP1_PRO_Q6_Q8      :: 0.98;
+QG_TOP1_Q4_K_M         :: 0.95;
+QG_TOP1_UD_IQ2_XS      :: 0.90;
+QG_MAJOR_MIN_LIFT_PP   :: 8.0;
+QG_WILSON_Z            :: 1.96;
+QG_WILSON_Z2           :: 3.8416;
+QG_MIN_SCORABLE_TASKS  :: 10;
+QG_MAX_CATEGORIES      :: 8;
+QG_SHA256_HEX_LEN      :: 64;
+
+// Zero values fail closed (unverifiable / fail / invalid).
+QgVerdict     :: enum u8 { unverifiable; promoted; rejected; }
+QgProbeStatus :: enum u8 { fail; pass; skipped; }
+QgTier        :: enum u8 { invalid; ud_iq2_xs; q4_k_m; q6_k; q8_0; moe_lora; }
+QgReleaseKind :: enum u8 { invalid; major_trunk; incremental_lora; }
+
+QgReason :: enum u8 {
+    none;
+    all_gates_passed;
+    invalid_input;
+    gate1_probe_failed;
+    gate1_vision_required;
+    gate1_markup_leak;
+    gate1_budget_exceeded;
+    gate2_mtp_parity_failed;
+    gate2_mtp_accept_low;
+    gate2_mtp_no_speedup;
+    gate3_kl_exceeded;
+    gate3_top1_low;
+    gate4_too_many_unscorable;
+    gate4_too_few_scorable;
+    gate4_category_regression;
+    gate4_overall_regression;
+    gate4_insufficient_major_lift;
+    gate4_within_noise_floor;
+    gate5_bad_provenance_sha;
+    gate5_identical_checkpoint;
+    gate5_contaminated;
+    quarantine_empty;
+    quarantine_bad_rollback;
+}
+
+QgQualifyInput :: struct {
+    ready_plain: QgProbeStatus;
+    tool_call_emit: QgProbeStatus;
+    tool_roundtrip: QgProbeStatus;
+    thinking_hygiene: QgProbeStatus;
+    vision_mmproj: QgProbeStatus;
+    throughput_receipt: QgProbeStatus;
+    is_multimodal: bool;
+    leaked_markup_count: int;
+    elapsed_ms: f64;
+}
+
+QgMtpInput :: struct {
+    mtp_accept_rate: f64;
+    mtp_speedup: f64;
+    parity_exact_match: bool;
+}
+
+QgQzInput :: struct {
+    tier: QgTier;
+    eval_items: int;
+    kl_nats: f64;
+    top1_agreement: f64;
+}
+
+QgTaskPair :: struct {
+    category: int;
+    base_pass: bool;
+    cand_pass: bool;
+    unscorable: bool;
+}
+
+QgCodingSummary :: struct {
+    verdict: QgVerdict;
+    reason: QgReason;
+    total_tasks: int;
+    scorable_tasks: int;
+    unscorable_tasks: int;
+    base_passes: int;
+    cand_passes: int;
+    cand_only_wins: int;
+    base_only_wins: int;
+    lift_pct_pts: f64;
+    wilson_gain_low: f64;
+    worst_cat_drop: f64;
+}
+
+QgProvenance :: struct {
+    base_sha256: string;
+    cand_sha256: string;
+    eval_suite_sha256: string;
+    decontamination_clean: bool;
+}
+
+QgPromotionDecision :: struct {
+    verdict: QgVerdict;
+    reason: QgReason;
+    failed_gate: int;
+    tier_max_kl: f64;
+    tier_min_top1: f64;
+    coding: QgCodingSummary;
+}
+
+QgQuarantineState :: struct {
+    active_sha256: string;
+    fallback_sha256: string;
+    staged_sha256: string;
+    generation: int;
+    rollbacks: int;
+}
+
+QgQuarantineResult :: struct {
+    state: QgQuarantineState;
+    verdict: QgVerdict;
+    reason: QgReason;
+}
+
+qg_f64_finite :: (x: f64) -> bool #export_c #effects(all) {
+    return ((f64_bits(x) >> 52) & 0x7ff) != 0x7ff;
+}
+
+qg_contains :: (hay: string, needle: string) -> bool #effects(all) {
+    i := 0;
+    while i + needle.count <= hay.count {
+        if hay[i..<i + needle.count] == needle { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+qg_has_markup_leak :: (s: string) -> bool #export_c #effects(all) {
+    return qg_contains(s, "<think>") ||
+           qg_contains(s, "</think>") ||
+           qg_contains(s, "<tool_call>") ||
+           qg_contains(s, "</tool_call>") ||
+           qg_contains(s, "<function=") ||
+           qg_contains(s, "</function>") ||
+           qg_contains(s, "<tool_response>") ||
+           qg_contains(s, "</tool_response>") ||
+           qg_contains(s, "<|im_end|>") ||
+           qg_contains(s, "<|im_start|>") ||
+           qg_contains(s, "<|endoftext|>");
+}
+
+qg_hex_lower :: (c: u8) -> u8 #effects(all) {
+    if c >= '0' && c <= '9' { return c; }
+    if c >= 'a' && c <= 'f' { return c; }
+    if c >= 'A' && c <= 'F' { return c + 32; }
+    return 0;
+}
+
+qg_sha256_valid_nonzero :: (hex: string) -> bool #export_c #effects(all) {
+    if hex.count != QG_SHA256_HEX_LEN { return false; }
+    nonzero := false;
+    for i: 0..<QG_SHA256_HEX_LEN {
+        lo := qg_hex_lower(hex[i]);
+        if lo == 0 { return false; }
+        if lo != '0' { nonzero = true; }
+    }
+    return nonzero;
+}
+
+qg_sha256_same_ci :: (a: string, b: string) -> bool #effects(all) {
+    if a.count != QG_SHA256_HEX_LEN || b.count != QG_SHA256_HEX_LEN { return false; }
+    for i: 0..<QG_SHA256_HEX_LEN {
+        la := qg_hex_lower(a[i]);
+        lb := qg_hex_lower(b[i]);
+        if la == 0 || la != lb { return false; }
+    }
+    return true;
+}
+
+// Gate 1: P1-P6 runtime smoke qualification + 0 leaked markup tags.
+qg_check_gate1 :: (q: QgQualifyInput, sample_output: string) -> QgReason #export_c #effects(all) {
+    if q.leaked_markup_count < 0 || !qg_f64_finite(q.elapsed_ms) || q.elapsed_ms < 0.0 {
+        return QgReason.invalid_input;
+    }
+    if q.leaked_markup_count > 0 || qg_has_markup_leak(sample_output) {
+        return QgReason.gate1_markup_leak;
+    }
+    if q.elapsed_ms > QG_QUALIFY_BUDGET_MS {
+        return QgReason.gate1_budget_exceeded;
+    }
+    if q.ready_plain != QgProbeStatus.pass ||
+       q.tool_call_emit != QgProbeStatus.pass ||
+       q.tool_roundtrip != QgProbeStatus.pass ||
+       q.thinking_hygiene != QgProbeStatus.pass ||
+       q.throughput_receipt != QgProbeStatus.pass ||
+       q.vision_mmproj == QgProbeStatus.fail {
+        return QgReason.gate1_probe_failed;
+    }
+    if q.is_multimodal && q.vision_mmproj != QgProbeStatus.pass {
+        return QgReason.gate1_vision_required;
+    }
+    return QgReason.all_gates_passed;
+}
+
+// Ch 284 wall-clock speculative speedup from K-token MTP draft/verify timings.
+qg_mtp_speedup :: (k_draft: int, draft_ms: f64, verify_ms: f64, target_ms: f64, accept_rate: f64) -> f64 #export_c #effects(all) {
+    if k_draft < 1 || !qg_f64_finite(draft_ms) || draft_ms <= 0.0 ||
+       !qg_f64_finite(verify_ms) || verify_ms <= 0.0 ||
+       !qg_f64_finite(target_ms) || target_ms <= 0.0 ||
+       !qg_f64_finite(accept_rate) || accept_rate < 0.0 || accept_rate > 1.0 {
+        return -1.0;
+    }
+    exp_toks := 1.0;
+    term := 1.0;
+    for _: 0..<k_draft {
+        term *= accept_rate;
+        exp_toks += term;
+    }
+    round_ms := f64(k_draft) * draft_ms + verify_ms;
+    return (target_ms * exp_toks) / round_ms;
+}
+
+// Gate 2: Stage 6 blk.40.nextn MTP acceptance >= 0.72, speedup > 1.0, lossless parity.
+qg_check_gate2 :: (m: QgMtpInput) -> QgReason #export_c #effects(all) {
+    if !qg_f64_finite(m.mtp_accept_rate) || m.mtp_accept_rate < 0.0 || m.mtp_accept_rate > 1.0 ||
+       !qg_f64_finite(m.mtp_speedup) || m.mtp_speedup < 0.0 {
+        return QgReason.invalid_input;
+    }
+    if !m.parity_exact_match { return QgReason.gate2_mtp_parity_failed; }
+    if m.mtp_accept_rate < QG_MTP_MIN_ACCEPT { return QgReason.gate2_mtp_accept_low; }
+    if m.mtp_speedup <= QG_MTP_MIN_SPEEDUP { return QgReason.gate2_mtp_no_speedup; }
+    return QgReason.all_gates_passed;
+}
+
+qg_tier_max_kl :: (tier: QgTier) -> f64 #export_c #effects(all) {
+    if tier == QgTier.moe_lora { return QG_KL_MOE_LORA; }
+    if tier == QgTier.q6_k || tier == QgTier.q8_0 { return QG_KL_PRO_Q6_Q8; }
+    if tier == QgTier.q4_k_m { return QG_KL_Q4_K_M; }
+    if tier == QgTier.ud_iq2_xs { return QG_KL_UD_IQ2_XS; }
+    return -1.0;
+}
+
+qg_tier_min_top1 :: (tier: QgTier) -> f64 #export_c #effects(all) {
+    if tier == QgTier.moe_lora { return QG_TOP1_MOE_LORA; }
+    if tier == QgTier.q6_k || tier == QgTier.q8_0 { return QG_TOP1_PRO_Q6_Q8; }
+    if tier == QgTier.q4_k_m { return QG_TOP1_Q4_K_M; }
+    if tier == QgTier.ud_iq2_xs { return QG_TOP1_UD_IQ2_XS; }
+    return -1.0;
+}
+
+// Gate 3: Held-out coding KL vs BF16 master <= tier_max_kl & top-1 >= tier_min_top1.
+qg_check_gate3 :: (qz: QgQzInput) -> QgReason #export_c #effects(all) {
+    if qz.tier == QgTier.invalid || qz.eval_items < 1 ||
+       !qg_f64_finite(qz.kl_nats) || qz.kl_nats < 0.0 ||
+       !qg_f64_finite(qz.top1_agreement) || qz.top1_agreement < 0.0 || qz.top1_agreement > 1.0 {
+        return QgReason.invalid_input;
+    }
+    max_kl := qg_tier_max_kl(qz.tier);
+    min_top1 := qg_tier_min_top1(qz.tier);
+    if qz.kl_nats > max_kl { return QgReason.gate3_kl_exceeded; }
+    if qz.top1_agreement < min_top1 { return QgReason.gate3_top1_low; }
+    return QgReason.all_gates_passed;
+}
+
+// Gate 4: Execution-verified paired coding margin, unscorable separation, & category floor.
+qg_check_gate4 :: (
+    tasks: [] const QgTaskPair,
+    release_kind: QgReleaseKind,
+    category_noise_floor: f64
+) -> QgCodingSummary #export_c #effects(all) {
+    if release_kind == QgReleaseKind.invalid || tasks.count < QG_MIN_SCORABLE_TASKS ||
+       !qg_f64_finite(category_noise_floor) || category_noise_floor < 0.0 || category_noise_floor > 1.0 {
+        return QgCodingSummary.{verdict = QgVerdict.rejected, reason = QgReason.invalid_input};
+    }
+    cat_n: [QG_MAX_CATEGORIES] int;
+    cat_b: [QG_MAX_CATEGORIES] int;
+    cat_c: [QG_MAX_CATEGORIES] int;
+    scorable := 0;
+    unscorable := 0;
+    b_pass := 0;
+    c_pass := 0;
+    n01 := 0;
+    n10 := 0;
+    for i: 0..<tasks.count {
+        t := tasks[i];
+        if t.category < 0 || t.category >= QG_MAX_CATEGORIES {
+            return QgCodingSummary.{verdict = QgVerdict.rejected, reason = QgReason.invalid_input};
+        }
+        if t.unscorable {
+            unscorable += 1;
+        } else {
+            scorable += 1;
+            cat_n[t.category] += 1;
+            if t.base_pass { b_pass += 1; cat_b[t.category] += 1; }
+            if t.cand_pass { c_pass += 1; cat_c[t.category] += 1; }
+            if !t.base_pass && t.cand_pass { n01 += 1; }
+            if t.base_pass && !t.cand_pass { n10 += 1; }
+        }
+    }
+    out := QgCodingSummary.{
+        total_tasks = tasks.count,
+        scorable_tasks = scorable,
+        unscorable_tasks = unscorable,
+        base_passes = b_pass,
+        cand_passes = c_pass,
+        cand_only_wins = n01,
+        base_only_wins = n10
+    };
+    // out.verdict defaults to QgVerdict.unverifiable (Ch 241 fail-closed).
+    if unscorable * 5 > tasks.count {
+        out.reason = QgReason.gate4_too_many_unscorable;
+        return out;
+    }
+    if scorable < QG_MIN_SCORABLE_TASKS {
+        out.reason = QgReason.gate4_too_few_scorable;
+        return out;
+    }
+    worst_drop := 0.0;
+    for c: 0..<QG_MAX_CATEGORIES {
+        if cat_n[c] > 0 { // mutant: equivalent (when cat_n[c] == 0, 0.0/0.0 is NaN and NaN > worst_drop is false)
+            drop := f64(cat_b[c] - cat_c[c]) / f64(cat_n[c]);
+            if drop > worst_drop { worst_drop = drop; } // mutant: equivalent (when drop == worst_drop assignment is a no-op)
+        }
+    }
+    out.worst_cat_drop = worst_drop;
+    out.lift_pct_pts = (100.0 * f64(c_pass - b_pass)) / f64(scorable);
+    d := n01 + n10;
+    if d > 0 {
+        df := f64(d);
+        w := f64(n01);
+        l := f64(n10);
+        rad := sqrt((w * l) / df + 0.25 * QG_WILSON_Z2);
+        p_low := (w + 0.5 * QG_WILSON_Z2 - QG_WILSON_Z * rad) / (df + QG_WILSON_Z2);
+        out.wilson_gain_low = (df / f64(scorable)) * (2.0 * p_low - 1.0);
+    }
+    if worst_drop > category_noise_floor {
+        out.verdict = QgVerdict.rejected;
+        out.reason = QgReason.gate4_category_regression;
+        return out;
+    }
+    if c_pass < b_pass {
+        out.verdict = QgVerdict.rejected;
+        out.reason = QgReason.gate4_overall_regression;
+        return out;
+    }
+    if release_kind == QgReleaseKind.major_trunk && out.lift_pct_pts < QG_MAJOR_MIN_LIFT_PP {
+        out.verdict = QgVerdict.rejected;
+        out.reason = QgReason.gate4_insufficient_major_lift;
+        return out;
+    }
+    if out.wilson_gain_low <= 0.0 {
+        out.reason = QgReason.gate4_within_noise_floor;
+        return out;
+    }
+    out.verdict = QgVerdict.promoted;
+    out.reason = QgReason.all_gates_passed;
+    return out;
+}
+
+// Gate 5: Non-zero SHA-256 provenance pins & ExposureLedger decontamination.
+qg_check_gate5 :: (p: QgProvenance) -> QgReason #export_c #effects(all) {
+    if !qg_sha256_valid_nonzero(p.base_sha256) ||
+       !qg_sha256_valid_nonzero(p.cand_sha256) ||
+       !qg_sha256_valid_nonzero(p.eval_suite_sha256) {
+        return QgReason.gate5_bad_provenance_sha;
+    }
+    if qg_sha256_same_ci(p.base_sha256, p.cand_sha256) {
+        return QgReason.gate5_identical_checkpoint;
+    }
+    if !p.decontamination_clean {
+        return QgReason.gate5_contaminated;
+    }
+    return QgReason.all_gates_passed;
+}
+
+qg_evaluate_promotion :: (
+    qualify: QgQualifyInput,
+    sample_output: string,
+    mtp: QgMtpInput,
+    qz: QgQzInput,
+    tasks: [] const QgTaskPair,
+    release_kind: QgReleaseKind,
+    category_noise_floor: f64,
+    prov: QgProvenance
+) -> QgPromotionDecision #export_c #effects(all) {
+    max_kl := qg_tier_max_kl(qz.tier);
+    min_top1 := qg_tier_min_top1(qz.tier);
+    r1 := qg_check_gate1(qualify, sample_output);
+    if r1 != QgReason.all_gates_passed {
+        return QgPromotionDecision.{verdict = QgVerdict.rejected, reason = r1, failed_gate = 1, tier_max_kl = max_kl, tier_min_top1 = min_top1};
+    }
+    r2 := qg_check_gate2(mtp);
+    if r2 != QgReason.all_gates_passed {
+        return QgPromotionDecision.{verdict = QgVerdict.rejected, reason = r2, failed_gate = 2, tier_max_kl = max_kl, tier_min_top1 = min_top1};
+    }
+    r3 := qg_check_gate3(qz);
+    if r3 != QgReason.all_gates_passed {
+        return QgPromotionDecision.{verdict = QgVerdict.rejected, reason = r3, failed_gate = 3, tier_max_kl = max_kl, tier_min_top1 = min_top1};
+    }
+    g4 := qg_check_gate4(tasks, release_kind, category_noise_floor);
+    if g4.verdict != QgVerdict.promoted {
+        return QgPromotionDecision.{verdict = g4.verdict, reason = g4.reason, failed_gate = 4, tier_max_kl = max_kl, tier_min_top1 = min_top1, coding = g4};
+    }
+    r5 := qg_check_gate5(prov);
+    if r5 != QgReason.all_gates_passed {
+        return QgPromotionDecision.{verdict = QgVerdict.rejected, reason = r5, failed_gate = 5, tier_max_kl = max_kl, tier_min_top1 = min_top1, coding = g4};
+    }
+    return QgPromotionDecision.{
+        verdict = QgVerdict.promoted,
+        reason = QgReason.all_gates_passed,
+        failed_gate = 0,
+        tier_max_kl = max_kl,
+        tier_min_top1 = min_top1,
+        coding = g4
+    };
+}
+
+// Ch 274 Quarantine lineage state machine: stage -> multi-gate commit -> atomic rollback.
+qg_quarantine_init :: (initial_sha256: string) -> QgQuarantineResult #export_c #effects(all) {
+    if !qg_sha256_valid_nonzero(initial_sha256) {
+        return QgQuarantineResult.{verdict = QgVerdict.rejected, reason = QgReason.invalid_input};
+    }
+    return QgQuarantineResult.{
+        state = QgQuarantineState.{active_sha256 = initial_sha256, generation = 1},
+        verdict = QgVerdict.promoted,
+        reason = QgReason.all_gates_passed
+    };
+}
+
+qg_quarantine_stage :: (st: QgQuarantineState, cand_sha256: string) -> QgQuarantineResult #export_c #effects(all) {
+    if !qg_sha256_valid_nonzero(st.active_sha256) || !qg_sha256_valid_nonzero(cand_sha256) {
+        return QgQuarantineResult.{state = st, verdict = QgVerdict.rejected, reason = QgReason.invalid_input};
+    }
+    if qg_sha256_same_ci(st.active_sha256, cand_sha256) {
+        return QgQuarantineResult.{state = st, verdict = QgVerdict.rejected, reason = QgReason.gate5_identical_checkpoint};
+    }
+    next := st;
+    next.staged_sha256 = cand_sha256;
+    return QgQuarantineResult.{state = next, verdict = QgVerdict.promoted, reason = QgReason.all_gates_passed};
+}
+
+qg_quarantine_commit :: (st: QgQuarantineState, decision: QgPromotionDecision, cand_sha256: string) -> QgQuarantineResult #export_c #effects(all) {
+    if !qg_sha256_valid_nonzero(st.staged_sha256) || !qg_sha256_same_ci(st.staged_sha256, cand_sha256) {
+        cleared := st;
+        cleared.staged_sha256 = "";
+        return QgQuarantineResult.{state = cleared, verdict = QgVerdict.rejected, reason = QgReason.quarantine_empty};
+    }
+    if decision.verdict != QgVerdict.promoted {
+        cleared := st;
+        cleared.staged_sha256 = "";
+        return QgQuarantineResult.{state = cleared, verdict = decision.verdict, reason = decision.reason};
+    }
+    promoted := st;
+    promoted.fallback_sha256 = st.active_sha256;
+    promoted.active_sha256 = st.staged_sha256;
+    promoted.staged_sha256 = "";
+    promoted.generation += 1;
+    return QgQuarantineResult.{state = promoted, verdict = QgVerdict.promoted, reason = QgReason.all_gates_passed};
+}
+
+qg_quarantine_rollback :: (st: QgQuarantineState) -> QgQuarantineResult #export_c #effects(all) {
+    if !qg_sha256_valid_nonzero(st.fallback_sha256) {
+        return QgQuarantineResult.{state = st, verdict = QgVerdict.rejected, reason = QgReason.quarantine_bad_rollback};
+    }
+    rb := st;
+    rb.active_sha256 = st.fallback_sha256;
+    rb.staged_sha256 = "";
+    rb.rollbacks += 1;
+    return QgQuarantineResult.{state = rb, verdict = QgVerdict.promoted, reason = QgReason.all_gates_passed};
+}
+
+QG_SHA_BASE  :: "111111111111111111111111111111111111111111111111111111111111111a";
+QG_SHA_CAND  :: "222222222222222222222222222222222222222222222222222222222222222b";
+QG_SHA_SUITE :: "333333333333333333333333333333333333333333333333333333333333333c";
+QG_SHA_ZEROS :: "0000000000000000000000000000000000000000000000000000000000000000";
+
+#test "Gate 1 (P1-P6 smoke qualification + markup leak hygiene) and Gate 2 (Stage 6 MTP non-regression)" {
+    nan := 0.0 / 0.0;
+    inf := 1.0e308 * 10.0;
+    #assert qg_f64_finite(0.0) && qg_f64_finite(-1.0e308) && qg_f64_finite(1.0e308);
+    #assert !qg_f64_finite(nan) && !qg_f64_finite(inf) && !qg_f64_finite(-inf);
+
+    P := QgProbeStatus.pass;
+    F := QgProbeStatus.fail;
+    S := QgProbeStatus.skipped;
+    q_ok := QgQualifyInput.{
+        ready_plain = P, tool_call_emit = P, tool_roundtrip = P,
+        thinking_hygiene = P, vision_mmproj = S, throughput_receipt = P,
+        is_multimodal = false, leaked_markup_count = 0, elapsed_ms = 90000.0
+    };
+    #assert qg_check_gate1(q_ok, "clean assistant reply") == QgReason.all_gates_passed;
+    q_zero := q_ok; q_zero.elapsed_ms = 0.0;
+    #assert qg_check_gate1(q_zero, "") == QgReason.all_gates_passed;
+
+    q_mm := q_ok; q_mm.is_multimodal = true;
+    #assert qg_check_gate1(q_mm, "ok") == QgReason.gate1_vision_required;
+    q_mm.vision_mmproj = P;
+    #assert qg_check_gate1(q_mm, "ok") == QgReason.all_gates_passed;
+
+    q_bad := q_ok; q_bad.vision_mmproj = F;
+    #assert qg_check_gate1(q_bad, "ok") == QgReason.gate1_probe_failed;
+    q_bad = q_ok; q_bad.ready_plain = S;
+    #assert qg_check_gate1(q_bad, "ok") == QgReason.gate1_probe_failed;
+    q_bad = q_ok; q_bad.tool_call_emit = S;
+    #assert qg_check_gate1(q_bad, "ok") == QgReason.gate1_probe_failed;
+    q_bad = q_ok; q_bad.tool_roundtrip = S;
+    #assert qg_check_gate1(q_bad, "ok") == QgReason.gate1_probe_failed;
+    q_bad = q_ok; q_bad.thinking_hygiene = S;
+    #assert qg_check_gate1(q_bad, "ok") == QgReason.gate1_probe_failed;
+    q_bad = q_ok; q_bad.throughput_receipt = S;
+    #assert qg_check_gate1(q_bad, "ok") == QgReason.gate1_probe_failed;
+
+    q_bad = q_ok; q_bad.leaked_markup_count = 1;
+    #assert qg_check_gate1(q_bad, "ok") == QgReason.gate1_markup_leak;
+    #assert qg_check_gate1(q_ok, "oops <think> leak") == QgReason.gate1_markup_leak;
+    q_bad = q_ok; q_bad.elapsed_ms = 90000.1;
+    #assert qg_check_gate1(q_bad, "ok") == QgReason.gate1_budget_exceeded;
+    q_bad = q_ok; q_bad.leaked_markup_count = -1;
+    #assert qg_check_gate1(q_bad, "ok") == QgReason.invalid_input;
+    q_bad = q_ok; q_bad.elapsed_ms = -0.1;
+    #assert qg_check_gate1(q_bad, "ok") == QgReason.invalid_input;
+    q_bad = q_ok; q_bad.elapsed_ms = nan;
+    #assert qg_check_gate1(q_bad, "ok") == QgReason.invalid_input;
+
+    // Gate 2: MTP speedup formula and Stage 6 acceptance >= 0.72 + speedup > 1.0 + parity.
+    sp_good := qg_mtp_speedup(4, 1.8, 15.0, 12.0, 0.80);
+    #assert abs(sp_good - 1.817056856) < 0.0001;
+    #assert abs(qg_mtp_speedup(2, 1.0, 4.0, 6.0, 1.0) - 3.0) < 0.000001;
+    #assert abs(qg_mtp_speedup(1, 2.0, 8.0, 10.0, 0.0) - 1.0) < 0.000001;
+    #assert qg_mtp_speedup(0, 1.8, 15.0, 12.0, 0.8) == -1.0;
+    #assert qg_mtp_speedup(2, 0.0, 15.0, 12.0, 0.8) == -1.0 && qg_mtp_speedup(2, inf, 15.0, 12.0, 0.8) == -1.0;
+    #assert qg_mtp_speedup(2, 1.8, 0.0, 12.0, 0.8) == -1.0 && qg_mtp_speedup(2, 1.8, inf, 12.0, 0.8) == -1.0;
+    #assert qg_mtp_speedup(2, 1.8, 15.0, 0.0, 0.8) == -1.0 && qg_mtp_speedup(2, 1.8, 15.0, inf, 0.8) == -1.0;
+    #assert qg_mtp_speedup(2, 1.8, 15.0, 12.0, -0.01) == -1.0 && qg_mtp_speedup(2, 1.8, 15.0, 12.0, 1.01) == -1.0;
+    #assert qg_mtp_speedup(2, 1.8, 15.0, 12.0, nan) == -1.0;
+
+    #assert qg_check_gate2(QgMtpInput.{mtp_accept_rate = 0.72, mtp_speedup = 1.0001, parity_exact_match = true}) == QgReason.all_gates_passed;
+    #assert qg_check_gate2(QgMtpInput.{mtp_accept_rate = 1.0, mtp_speedup = 1.85, parity_exact_match = true}) == QgReason.all_gates_passed;
+    #assert qg_check_gate2(QgMtpInput.{mtp_accept_rate = 0.72, mtp_speedup = 1.5, parity_exact_match = false}) == QgReason.gate2_mtp_parity_failed;
+    #assert qg_check_gate2(QgMtpInput.{mtp_accept_rate = 0.7199, mtp_speedup = 1.5, parity_exact_match = true}) == QgReason.gate2_mtp_accept_low;
+    #assert qg_check_gate2(QgMtpInput.{mtp_accept_rate = 0.0, mtp_speedup = 1.5, parity_exact_match = true}) == QgReason.gate2_mtp_accept_low;
+    #assert qg_check_gate2(QgMtpInput.{mtp_accept_rate = 0.80, mtp_speedup = 1.0, parity_exact_match = true}) == QgReason.gate2_mtp_no_speedup;
+    #assert qg_check_gate2(QgMtpInput.{mtp_accept_rate = 0.80, mtp_speedup = 0.0, parity_exact_match = true}) == QgReason.gate2_mtp_no_speedup;
+    #assert qg_check_gate2(QgMtpInput.{mtp_accept_rate = -0.01, mtp_speedup = 1.5, parity_exact_match = true}) == QgReason.invalid_input;
+    #assert qg_check_gate2(QgMtpInput.{mtp_accept_rate = 1.01, mtp_speedup = 1.5, parity_exact_match = true}) == QgReason.invalid_input;
+    #assert qg_check_gate2(QgMtpInput.{mtp_accept_rate = nan, mtp_speedup = 1.5, parity_exact_match = true}) == QgReason.invalid_input;
+    #assert qg_check_gate2(QgMtpInput.{mtp_accept_rate = 0.80, mtp_speedup = -0.01, parity_exact_match = true}) == QgReason.invalid_input;
+    #assert qg_check_gate2(QgMtpInput.{mtp_accept_rate = 0.80, mtp_speedup = inf, parity_exact_match = true}) == QgReason.invalid_input;
+}
+
+#test "Gate 3 (tiered QzCard KL & top-1 bounds) and Gate 5 (SHA-256 provenance & Quarantine rollback)" {
+    nan := 0.0 / 0.0;
+    #assert qg_tier_max_kl(QgTier.invalid) == -1.0 && qg_tier_min_top1(QgTier.invalid) == -1.0;
+    #assert qg_tier_max_kl(QgTier.moe_lora) == 0.01 && qg_tier_min_top1(QgTier.moe_lora) == 0.99;
+    #assert qg_tier_max_kl(QgTier.q6_k) == 0.03 && qg_tier_min_top1(QgTier.q6_k) == 0.98;
+    #assert qg_tier_max_kl(QgTier.q8_0) == 0.03 && qg_tier_min_top1(QgTier.q8_0) == 0.98;
+    #assert qg_tier_max_kl(QgTier.q4_k_m) == 0.06 && qg_tier_min_top1(QgTier.q4_k_m) == 0.95;
+    #assert qg_tier_max_kl(QgTier.ud_iq2_xs) == 0.14 && qg_tier_min_top1(QgTier.ud_iq2_xs) == 0.90;
+
+    #assert qg_check_gate3(QgQzInput.{tier = QgTier.ud_iq2_xs, eval_items = 1, kl_nats = 0.14, top1_agreement = 0.90}) == QgReason.all_gates_passed;
+    #assert qg_check_gate3(QgQzInput.{tier = QgTier.q4_k_m, eval_items = 512, kl_nats = 0.06, top1_agreement = 0.95}) == QgReason.all_gates_passed;
+    #assert qg_check_gate3(QgQzInput.{tier = QgTier.q6_k, eval_items = 512, kl_nats = 0.03, top1_agreement = 0.98}) == QgReason.all_gates_passed;
+    #assert qg_check_gate3(QgQzInput.{tier = QgTier.q8_0, eval_items = 512, kl_nats = 0.0, top1_agreement = 1.0}) == QgReason.all_gates_passed;
+    #assert qg_check_gate3(QgQzInput.{tier = QgTier.moe_lora, eval_items = 512, kl_nats = 0.01, top1_agreement = 0.99}) == QgReason.all_gates_passed;
+
+    #assert qg_check_gate3(QgQzInput.{tier = QgTier.q4_k_m, eval_items = 512, kl_nats = 0.0601, top1_agreement = 0.96}) == QgReason.gate3_kl_exceeded;
+    #assert qg_check_gate3(QgQzInput.{tier = QgTier.q4_k_m, eval_items = 512, kl_nats = 0.04, top1_agreement = 0.9499}) == QgReason.gate3_top1_low;
+    #assert qg_check_gate3(QgQzInput.{tier = QgTier.q4_k_m, eval_items = 512, kl_nats = 0.04, top1_agreement = 0.0}) == QgReason.gate3_top1_low;
+    #assert qg_check_gate3(QgQzInput.{tier = QgTier.invalid, eval_items = 512, kl_nats = 0.0, top1_agreement = 1.0}) == QgReason.invalid_input;
+    #assert qg_check_gate3(QgQzInput.{tier = QgTier.q4_k_m, eval_items = 0, kl_nats = 0.01, top1_agreement = 0.99}) == QgReason.invalid_input;
+    #assert qg_check_gate3(QgQzInput.{tier = QgTier.q4_k_m, eval_items = 1, kl_nats = -0.001, top1_agreement = 0.99}) == QgReason.invalid_input;
+    #assert qg_check_gate3(QgQzInput.{tier = QgTier.q4_k_m, eval_items = 1, kl_nats = nan, top1_agreement = 0.99}) == QgReason.invalid_input;
+    #assert qg_check_gate3(QgQzInput.{tier = QgTier.q4_k_m, eval_items = 1, kl_nats = 0.01, top1_agreement = -0.01}) == QgReason.invalid_input;
+    #assert qg_check_gate3(QgQzInput.{tier = QgTier.q4_k_m, eval_items = 1, kl_nats = 0.01, top1_agreement = 1.01}) == QgReason.invalid_input;
+    #assert qg_check_gate3(QgQzInput.{tier = QgTier.q4_k_m, eval_items = 1, kl_nats = 0.01, top1_agreement = nan}) == QgReason.invalid_input;
+
+    // Gate 5 SHA-256 validation: non-zero 64-char hex, case-insensitive identity check, decontamination.
+    sha_upper := "111111111111111111111111111111111111111111111111111111111111111A";
+    sha_head1 := "1000000000000000000000000000000000000000000000000000000000000000";
+    sha_tail1 := "0000000000000000000000000000000000000000000000000000000000000001";
+    sha_diff0 := "211111111111111111111111111111111111111111111111111111111111111a";
+    sha_long  := "111111111111111111111111111111111111111111111111111111111111111a0";
+    #assert qg_sha256_valid_nonzero(QG_SHA_BASE) && qg_sha256_valid_nonzero(sha_upper);
+    #assert qg_sha256_valid_nonzero(sha_head1) && qg_sha256_valid_nonzero(sha_tail1);
+    #assert !qg_sha256_valid_nonzero(QG_SHA_ZEROS) && !qg_sha256_valid_nonzero("1234") && !qg_sha256_valid_nonzero("");
+    #assert !qg_sha256_valid_nonzero("g000000000000000000000000000000000000000000000000000000000000001");
+    #assert !qg_sha256_valid_nonzero("111111111111111111111111111111111111111111111111111111111111111g");
+    #assert qg_sha256_same_ci(QG_SHA_BASE, sha_upper) && !qg_sha256_same_ci(QG_SHA_BASE, QG_SHA_CAND);
+    #assert !qg_sha256_same_ci(QG_SHA_BASE, sha_diff0);
+    #assert !qg_sha256_same_ci(sha_long, QG_SHA_BASE) && !qg_sha256_same_ci(QG_SHA_BASE, sha_long);
+    #assert !qg_sha256_same_ci("111111111111111111111111111111111111111111111111111111111111111g", "111111111111111111111111111111111111111111111111111111111111111g");
+
+    p_ok := QgProvenance.{base_sha256 = QG_SHA_BASE, cand_sha256 = QG_SHA_CAND, eval_suite_sha256 = QG_SHA_SUITE, decontamination_clean = true};
+    #assert qg_check_gate5(p_ok) == QgReason.all_gates_passed;
+    #assert qg_check_gate5(QgProvenance.{base_sha256 = QG_SHA_ZEROS, cand_sha256 = QG_SHA_CAND, eval_suite_sha256 = QG_SHA_SUITE, decontamination_clean = true}) == QgReason.gate5_bad_provenance_sha;
+    #assert qg_check_gate5(QgProvenance.{base_sha256 = QG_SHA_BASE, cand_sha256 = QG_SHA_ZEROS, eval_suite_sha256 = QG_SHA_SUITE, decontamination_clean = true}) == QgReason.gate5_bad_provenance_sha;
+    #assert qg_check_gate5(QgProvenance.{base_sha256 = QG_SHA_BASE, cand_sha256 = QG_SHA_CAND, eval_suite_sha256 = QG_SHA_ZEROS, decontamination_clean = true}) == QgReason.gate5_bad_provenance_sha;
+    #assert qg_check_gate5(QgProvenance.{base_sha256 = QG_SHA_BASE, cand_sha256 = sha_upper, eval_suite_sha256 = QG_SHA_SUITE, decontamination_clean = true}) == QgReason.gate5_identical_checkpoint;
+    #assert qg_check_gate5(QgProvenance.{base_sha256 = QG_SHA_BASE, cand_sha256 = QG_SHA_CAND, eval_suite_sha256 = QG_SHA_SUITE, decontamination_clean = false}) == QgReason.gate5_contaminated;
+}
+
+#test "Gate 4 paired Terminal-Bench 2.0 margin, unscorable exclusion, category regression, and full 5-gate Quarantine lifecycle" {
+    nan := 0.0 / 0.0;
+    // 104 tasks: 100 scorable + 4 unscorable dead containers (4*5 == 20 <= 104).
+    // Even if unscorable tasks have base_pass=true/cand_pass=false, they are strictly excluded!
+    tasks: [104] QgTaskPair;
+    for i: 0..<100 {
+        cat := i % 4;
+        bp := i < 40;
+        // 10 candidate wins (40..<50) and 2 base wins (0..<2) -> net +8 (+8.0 pp exact!), d=12, w=10, l=2.
+        cp := (i >= 2 && i < 50);
+        tasks[i] = QgTaskPair.{category = cat, base_pass = bp, cand_pass = cp, unscorable = false};
+    }
+    for i: 100..<104 {
+        tasks[i] = QgTaskPair.{category = 7, base_pass = true, cand_pass = false, unscorable = true};
+    }
+    // Category 0 (25 tasks: i=0,4,8..96): i=0 lost (-1), i=40,44,48 won (+3) -> net +2 (drop < 0).
+    // Category 1 (25 tasks: i=1,5..97): i=1 lost (-1), i=41,45,49 won (+3) -> net +2 (drop < 0).
+    g4_maj := qg_check_gate4(tasks[..], QgReleaseKind.major_trunk, 0.0);
+    #assert g4_maj.verdict == QgVerdict.promoted && g4_maj.reason == QgReason.all_gates_passed;
+    #assert g4_maj.total_tasks == 104 && g4_maj.scorable_tasks == 100 && g4_maj.unscorable_tasks == 4;
+    #assert g4_maj.base_passes == 40 && g4_maj.cand_passes == 48 && g4_maj.cand_only_wins == 10 && g4_maj.base_only_wins == 2;
+    #assert abs(g4_maj.lift_pct_pts - 8.0) < 0.000001 && abs(g4_maj.wilson_gain_low - 0.012471274227) < 0.000001 && g4_maj.worst_cat_drop == 0.0;
+
+    // +7.0 pp (flip task 49 from cand win to fail): fails major_trunk (< 8.0) yet promotes incremental_lora!
+    tasks[49].cand_pass = false;
+    r_maj_low := qg_check_gate4(tasks[..], QgReleaseKind.major_trunk, 0.0);
+    #assert r_maj_low.verdict == QgVerdict.rejected && r_maj_low.reason == QgReason.gate4_insufficient_major_lift;
+    g4_inc := qg_check_gate4(tasks[..], QgReleaseKind.incremental_lora, 0.0);
+    #assert g4_inc.verdict == QgVerdict.promoted && abs(g4_inc.lift_pct_pts - 7.0) < 0.000001 && g4_inc.wilson_gain_low > 0.0;
+    tasks[49].cand_pass = true;
+
+    // Category 0 regression > noise floor (also tests c == 0 and cat_n[0] == 1 singleton drop!).
+    tasks[53].cand_pass = true; tasks[57].cand_pass = true; tasks[61].cand_pass = true; tasks[65].cand_pass = true;
+    tasks[4].cand_pass = false; tasks[8].cand_pass = false; tasks[12].cand_pass = false;
+    #assert qg_check_gate4(tasks[..], QgReleaseKind.incremental_lora, 0.04).verdict == QgVerdict.promoted;
+    r_cat := qg_check_gate4(tasks[..], QgReleaseKind.incremental_lora, 0.0399);
+    #assert r_cat.verdict == QgVerdict.rejected && r_cat.reason == QgReason.gate4_category_regression && abs(r_cat.worst_cat_drop - 0.04) < 0.000001;
+    tasks[53].cand_pass = false; tasks[57].cand_pass = false; tasks[61].cand_pass = false; tasks[65].cand_pass = false;
+    tasks[4].cand_pass = true; tasks[8].cand_pass = true; tasks[12].cand_pass = true;
+
+    // Small 20-task checks: d==0, d==1 (wilson_gain_low < 0), 3 wins = unverifiable, 4 wins = promoted, singleton cat_n==1 drop!
+    small: [20] QgTaskPair;
+    for i: 0..<20 { small[i] = QgTaskPair.{category = 1, base_pass = false, cand_pass = false, unscorable = false}; }
+    r_d0 := qg_check_gate4(small[..], QgReleaseKind.incremental_lora, 0.05);
+    #assert r_d0.verdict == QgVerdict.unverifiable && r_d0.reason == QgReason.gate4_within_noise_floor && r_d0.wilson_gain_low == 0.0;
+    small[0].cand_pass = true;
+    r_d1 := qg_check_gate4(small[..], QgReleaseKind.incremental_lora, 0.05);
+    #assert r_d1.verdict == QgVerdict.unverifiable && r_d1.wilson_gain_low < 0.0;
+    small[1].cand_pass = true; small[2].cand_pass = true;
+    #assert qg_check_gate4(small[..], QgReleaseKind.incremental_lora, 0.05).verdict == QgVerdict.unverifiable;
+    small[3].cand_pass = true;
+    #assert qg_check_gate4(small[..], QgReleaseKind.incremental_lora, 0.05).verdict == QgVerdict.promoted;
+    // Singleton category 0 (cat_n[0] == 1) regression:
+    small[19] = QgTaskPair.{category = 0, base_pass = true, cand_pass = false, unscorable = false};
+    #assert qg_check_gate4(small[..], QgReleaseKind.incremental_lora, 0.5).reason == QgReason.gate4_category_regression;
+    small[19] = QgTaskPair.{category = 1, base_pass = false, cand_pass = false, unscorable = false};
+    for i: 16..<20 { small[i].unscorable = true; } // 4 * 5 == 20 -> allowed!
+    #assert qg_check_gate4(small[..], QgReleaseKind.incremental_lora, 0.05).verdict == QgVerdict.promoted;
+    small[15].unscorable = true; // 5 * 5 == 25 > 20 -> unverifiable!
+    r_unsc := qg_check_gate4(small[..], QgReleaseKind.incremental_lora, 0.05);
+    #assert r_unsc.verdict == QgVerdict.unverifiable && r_unsc.reason == QgReason.gate4_too_many_unscorable;
+
+    eleven: [11] QgTaskPair;
+    for i: 0..<9 { eleven[i] = QgTaskPair.{category = 0, base_pass = false, cand_pass = true, unscorable = false}; }
+    eleven[9].unscorable = true; eleven[10].unscorable = true; // 2*5=10 <= 11, scorable=9 < 10!
+    r_few := qg_check_gate4(eleven[..], QgReleaseKind.incremental_lora, 0.05);
+    #assert r_few.verdict == QgVerdict.unverifiable && r_few.reason == QgReason.gate4_too_few_scorable;
+    eleven[10].unscorable = false; // scorable == 10!
+    #assert qg_check_gate4(eleven[..], QgReleaseKind.incremental_lora, 0.05).verdict == QgVerdict.promoted;
+
+    reg10: [10] QgTaskPair;
+    reg10[0] = QgTaskPair.{category = 0, base_pass = true, cand_pass = false, unscorable = false};
+    r_reg := qg_check_gate4(reg10[..], QgReleaseKind.incremental_lora, 1.0);
+    #assert r_reg.verdict == QgVerdict.rejected && r_reg.reason == QgReason.gate4_overall_regression;
+
+    #assert qg_check_gate4(eleven[0..<9], QgReleaseKind.incremental_lora, 0.05).reason == QgReason.invalid_input;
+    #assert qg_check_gate4(eleven[..], QgReleaseKind.invalid, 0.05).reason == QgReason.invalid_input;
+    #assert qg_check_gate4(eleven[..], QgReleaseKind.incremental_lora, -0.01).reason == QgReason.invalid_input;
+    #assert qg_check_gate4(eleven[..], QgReleaseKind.incremental_lora, 1.01).reason == QgReason.invalid_input;
+    #assert qg_check_gate4(eleven[..], QgReleaseKind.incremental_lora, nan).reason == QgReason.invalid_input;
+    eleven[0].category = -1;
+    #assert qg_check_gate4(eleven[..], QgReleaseKind.incremental_lora, 0.05).reason == QgReason.invalid_input;
+    eleven[0].category = 8;
+    #assert qg_check_gate4(eleven[..], QgReleaseKind.incremental_lora, 0.05).reason == QgReason.invalid_input;
+
+    // End-to-end 5-gate evaluation + Ch 274 Quarantine stage / commit / rollback lifecycle.
+    P := QgProbeStatus.pass;
+    q_ok := QgQualifyInput.{ready_plain = P, tool_call_emit = P, tool_roundtrip = P, thinking_hygiene = P, vision_mmproj = P, throughput_receipt = P, is_multimodal = true, leaked_markup_count = 0, elapsed_ms = 1200.0};
+    m_ok := QgMtpInput.{mtp_accept_rate = 0.78, mtp_speedup = 1.65, parity_exact_match = true};
+    z_ok := QgQzInput.{tier = QgTier.q4_k_m, eval_items = 256, kl_nats = 0.042, top1_agreement = 0.964};
+    p_ok := QgProvenance.{base_sha256 = QG_SHA_BASE, cand_sha256 = QG_SHA_CAND, eval_suite_sha256 = QG_SHA_SUITE, decontamination_clean = true};
+
+    d_ok := qg_evaluate_promotion(q_ok, "READY", m_ok, z_ok, tasks[..], QgReleaseKind.major_trunk, 0.01, p_ok);
+    #assert d_ok.verdict == QgVerdict.promoted && d_ok.failed_gate == 0 && d_ok.tier_max_kl == 0.06 && d_ok.tier_min_top1 == 0.95;
+    #assert qg_evaluate_promotion(q_ok, "<tool_call>", m_ok, z_ok, tasks[..], QgReleaseKind.major_trunk, 0.01, p_ok).failed_gate == 1;
+    m_bad := m_ok; m_bad.mtp_accept_rate = 0.50;
+    #assert qg_evaluate_promotion(q_ok, "ok", m_bad, z_ok, tasks[..], QgReleaseKind.major_trunk, 0.01, p_ok).failed_gate == 2;
+    z_bad := z_ok; z_bad.kl_nats = 0.10;
+    #assert qg_evaluate_promotion(q_ok, "ok", m_ok, z_bad, tasks[..], QgReleaseKind.major_trunk, 0.01, p_ok).failed_gate == 3;
+    d_unv := qg_evaluate_promotion(q_ok, "ok", m_ok, z_ok, small[..], QgReleaseKind.major_trunk, 0.01, p_ok);
+    #assert d_unv.failed_gate == 4 && d_unv.verdict == QgVerdict.unverifiable;
+    p_bad := p_ok; p_bad.decontamination_clean = false;
+    #assert qg_evaluate_promotion(q_ok, "ok", m_ok, z_ok, tasks[..], QgReleaseKind.major_trunk, 0.01, p_bad).failed_gate == 5;
+
+    #assert qg_quarantine_init(QG_SHA_ZEROS).verdict == QgVerdict.rejected;
+    q0 := qg_quarantine_init(QG_SHA_BASE);
+    #assert q0.verdict == QgVerdict.promoted && q0.state.generation == 1 && qg_quarantine_rollback(q0.state).reason == QgReason.quarantine_bad_rollback;
+    #assert qg_quarantine_stage(QgQuarantineState.{}, QG_SHA_CAND).reason == QgReason.invalid_input;
+    #assert qg_quarantine_stage(q0.state, QG_SHA_ZEROS).reason == QgReason.invalid_input;
+    #assert qg_quarantine_stage(q0.state, QG_SHA_BASE).reason == QgReason.gate5_identical_checkpoint;
+    #assert qg_quarantine_commit(q0.state, d_ok, QG_SHA_CAND).reason == QgReason.quarantine_empty;
+    q1 := qg_quarantine_stage(q0.state, QG_SHA_CAND);
+    q_mismatch := qg_quarantine_commit(q1.state, d_ok, QG_SHA_SUITE);
+    #assert q_mismatch.reason == QgReason.quarantine_empty && q_mismatch.state.staged_sha256 == "";
+    q_abort := qg_quarantine_commit(q1.state, d_unv, QG_SHA_CAND);
+    #assert q_abort.verdict == QgVerdict.unverifiable && q_abort.state.active_sha256 == QG_SHA_BASE && q_abort.state.staged_sha256 == "";
+    q2 := qg_quarantine_commit(q1.state, d_ok, QG_SHA_CAND);
+    #assert q2.verdict == QgVerdict.promoted && q2.state.active_sha256 == QG_SHA_CAND && q2.state.fallback_sha256 == QG_SHA_BASE && q2.state.staged_sha256 == "" && q2.state.generation == 2;
+    q2_staged := qg_quarantine_stage(q2.state, QG_SHA_SUITE);
+    q3 := qg_quarantine_rollback(q2_staged.state);
+    #assert q3.verdict == QgVerdict.promoted && q3.state.active_sha256 == QG_SHA_BASE && q3.state.staged_sha256 == "" && q3.state.rollbacks == 1;
+}
+
+#forall "all 11 leaked markup tags and ASCII hex character boundaries classify exact endpoints" idx: 0..<128 {
+    c := cast(u8) idx;
+    is_num := c >= '0' && c <= '9';
+    is_lo := c >= 'a' && c <= 'f';
+    is_hi := c >= 'A' && c <= 'F';
+    got := qg_hex_lower(c);
+    if is_num || is_lo { #assert got == c; }
+    else if is_hi { #assert got == c + 32; }
+    else { #assert got == 0; }
+
+    tags := [11] string.[
+        "<think>", "</think>", "<tool_call>", "</tool_call>", "<function=", "</function>",
+        "<tool_response>", "</tool_response>", "<|im_end|>", "<|im_start|>", "<|endoftext|>"
+    ];
+    t := tags[idx % 11];
+    pre := (idx / 11) % 3;
+    suf := idx % 3;
+    buf: [64] u8;
+    w := 0;
+    for _: 0..<pre { buf[w] = 'a'; w += 1; }
+    for k: 0..<t.count { buf[w] = t[k]; w += 1; }
+    for _: 0..<suf { buf[w] = 'z'; w += 1; }
+    #assert qg_has_markup_leak(cast(string) buf[0..<w]);
+}
