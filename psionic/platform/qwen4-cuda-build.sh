@@ -159,10 +159,27 @@ lb128 = {
     "q4_moe_gu_iq2_xs_dp4a", "q4_moe_gu_iq2_s_dp4a", "q4_moe_gu_iq3_xxs_dp4a",
     "q4_moe_gu_q4_dp4a", "q4_moe_dn_iq2_s_dp4a", "q4_moe_dn_iq3_xxs_dp4a",
     "q4_moe_dn_iq2_xs_dp4a", "q4_moe_dn_q4_dp4a", "q4_gdn_rmsnorm_gate_q8",
+    "q4_qsa_score_blocks_nb16",
+}
+lb128_6 = {
+    "q4_mma_bf16_q8s", "q4_mma_bf16_u32",
+}
+lb128_4 = {
+    "q4_mma_bf16_q4k", "q4_mma_bf16_q6k", "q4_mma_bf16_q8_0",
+    "q4_mma_bf16_any",
+    "q4_moe_gu_mma", "q4_moe_dn_mma",
 }
 lb256 = {
     "q4_hc_combine_norm_q8", "q4_moe_hc_combine_norm",
-    "q4_gdn_step_t", "q4_gdn_apply_rank1", "q4_argmax_conf_s2_stop",
+    "q4_gdn_apply_rank1", "q4_argmax_conf_s2_stop",
+    "q4_moe_route_batch", "q4_moe_hist", "q4_moe_scan", "q4_moe_place",
+    "q4_attn_prep_qkv", "q4_attn_sk_reduce", "q4_qsa_union4",
+}
+lb256_2 = {
+    "q4_gdn_step_t",
+}
+lb256_1 = {
+    "q4_qsa_flash_tile4",
 }
 re_fn = re.compile(r'^extern "C" __global__ void (\w+)\(')
 out = ["#include <stdint.h>\n"]
@@ -177,8 +194,16 @@ for ln in lines:
         nm = m.group(1)
         if nm in lb128:
             ln = ln.replace("__global__ void ", "__global__ __launch_bounds__(128, 8) void ", 1)
+        elif nm in lb128_6:
+            ln = ln.replace("__global__ void ", "__global__ __launch_bounds__(128, 6) void ", 1)
+        elif nm in lb128_4:
+            ln = ln.replace("__global__ void ", "__global__ __launch_bounds__(128, 3) void ", 1)
         elif nm in lb256:
             ln = ln.replace("__global__ void ", "__global__ __launch_bounds__(256, 4) void ", 1)
+        elif nm in lb256_2:
+            ln = ln.replace("__global__ void ", "__global__ __launch_bounds__(256, 2) void ", 1)
+        elif nm in lb256_1:
+            ln = ln.replace("__global__ void ", "__global__ __launch_bounds__(256, 1) void ", 1)
     if "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" in ln:
         out.append("#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800\n")
         out.append(ln)
