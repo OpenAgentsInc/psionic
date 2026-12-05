@@ -1,0 +1,445 @@
+# Theory & Master Plan for 3×–8× Qwen4-35B-A3B Performance in Psionic
+
+**Canonical Baseline Audited:** `OpenAgentsInc/psionic` @ `28dc00773a` (incorporating Metal 4 commits `f1a4226f` & `76085831`), `OpenAgentsInc/coax` @ `07d2f5b`, and `OpenAgentsInc/openagents` @ `6299696535` (`v1.0.0-rc8`).
+
+**Committed Specs & GitHub Tracking Issues:**
+- **Master Roadmap (`OpenAgentsInc/psionic`):** [#1178](https://github.com/OpenAgentsInc/psionic/issues/1178) — Phases [#1173](https://github.com/OpenAgentsInc/psionic/issues/1173) (`P1`), [#1174](https://github.com/OpenAgentsInc/psionic/issues/1174) (`P2`), [#1175](https://github.com/OpenAgentsInc/psionic/issues/1175) (`P3`), [#1176](https://github.com/OpenAgentsInc/psionic/issues/1176) (`P4`), [#1177](https://github.com/OpenAgentsInc/psionic/issues/1177) (`P5`) — Canonical doc: `psionic/docs/targets/qwen4-performance-master-plan.md`
+- **Upstream Coax GPU Backend (`OpenAgentsInc/coax`):** [#4](https://github.com/OpenAgentsInc/coax/issues/4) — Canonical doc: `coax/docs/gpu-compute-codegen-primitives.md`
+- **OpenAgents Desktop & Agent Integration (`OpenAgentsInc/openagents`):** [#14357](https://github.com/OpenAgentsInc/openagents/issues/14357) — Canonical doc: `docs/desktop/2026-12-04-qwen4-psionic-acceleration-spec.md`
+
+> [!IMPORTANT]
+> **Core Thesis:** Qwen4-35B-A3B is **not** a generic Transformer, and treating it like one leaves **3×–4× on Apple Silicon Metal 4** and **5×–8× on NVIDIA CUDA** on the table. Its hybrid geometry — **81 Hyper-Connection (`HC=4`) sublayers** (`0.342B` active params), **30 Gated DeltaNet (`GDN`) linear-recurrence layers** (`1.011B` active params + `60 MiB` state), **10 Sparse GQA (`QSA`) layers** (`0.286B` active params), **40 layers of `256`-expert top-`8` + `1` shared MoE** (`1.154B` active params), **Layer-1 `20B` host-mmap PLE**, **untied `248,320`-vocab LM head** (`0.509B` active params), and **`blk.40` NextN MTP** — activates **`3.322B` parameters (`6.643 GFLOP`) per token**, reading **`2.41 GB` (`Q4_K_M` w/ `Q8S` HC)** to **`2.35 GB` (`UD-IQ2_XS`)** of weights.
+>
+> Today's gap (`52.4 tok/s` = `21%` peak BW on M5 Max; `48.4 tok/s` = `17%` of current active-byte BW and `<11%` of repacked `IQ3`/`Q4` BW on RTX 4080; `1.26×` / `1.07×` MTP gains) is explained completely by **five coupled physical mechanisms** proven below via hardware counter profiles, compiled `sm_89` PTX/SASS, and `applegpu_g17s` AIR/LLVM inspection — **every one of which is solvable inside Coax + Psionic C + OpenAgents without a single hand-written `.cu` or `.metal` kernel.**
+
+### Locked Architectural Decisions (2026-12-04 Sign-Off)
+
+1. **Upstream Coax GPU Backend First (`OpenAgentsInc/coax`):** Land all 7 general GPU compiler & compute stdlib primitives (`--release` GPU `versioned_for` slice-bounds hoisting, `#pragma METAL fp contract(fast)` + CUDA `--fmad=true` fast-contract math, `cu_dp4a` / `cu_shfl_xor_*` / `cu_f16_to_f32` / `cu_ldg_u32x4` / `am_load_u32x4`, multi-warp `for thread:` admission in `compute.coax`, 32-bit `Narrow` in `emit_cuda` with `NARROW_BOUND = 1<<30`, `const __restrict__` read-only view pointers, and adjacent barrier elision) directly in **`OpenAgentsInc/coax`** upstream first (preserving zero downstream dependencies), then bump `vendor/coax` in `OpenAgentsInc/psionic`.
+2. **Default State & KV Precision (`kv_q8` + `BF16` Persistent GDN State):**
+   - **QSA KV Cache:** Group-32 `int8` + `f16` scale (`kv_q8`, `26 MB/1K` vs. `100 MB/1K` `BF16`) + `FP16` `k_pool` becomes the **default** once validated against the $\Delta\text{PPL} < 0.005$ / $\text{KL} < 0.0015$ / $\ge 99.5\%$ block-overlap gate (`--kv-bf16` retained as a diagnostic override). On `<= 16 GB` GPUs when context exceeds `64K`, **Walsh-Hadamard `q4_0` KV (`--kv-q4`, `14 MB/1K`)** activates automatically so `256K` context fits in `1,760 MiB` (`k8v4` fallback if any head drops below `99%` passkey accuracy).
+   - **Gated DeltaNet Recurrent State:** Persistent `gdn_ssm_buf` defaults to **`BF16` (`30 MiB` across 30L, `-50%` state DRAM traffic)** while keeping intra-step `t = 0..T-1` register evolution and the `0.94 MiB/slot` Rank-1 $(\gamma_t, k_t, d_t)$ journal in exact **`FP32`** ($\text{KL} < 2 \times 10^{-4}$, `--gdn-f32` diagnostic override).
+3. **Maximum-Throughput 16 GB Trunk Repack (`B_step = 1.58 GB`):** Ship **both** a canonical fast `16 GB` OpenAgents catalog preset (`IQ2_XS`/`IQ3_XXS` routed experts + `IQ4_XS`/`Q4_K` GDN/QSA/shared-expert trunk + `Q8S` HC + `Q4_0` `blk.40`/`dvocab`) **and** an automatic disk-cached first-load trunk repack (`~/.openagents/cache/psionic/repack-<sha256>.bin`) whenever a stock community `UD-IQ2_XS` GGUF is opened (requantizing oversized `Q8_0`/`Q6_K` GDN/QSA/shexp trunk matrices to 128-bit warp-interleaved `Q4_K`/`IQ4_XS` + `Q8S` HC), unlocking the `285–315 tok/s` `T=1` and `520–640 tok/s` speculative envelope on 16 GB GPUs.
+4. **OpenAgents Desktop Local Sampling Defaults (`psionicProviderPlugin.ts`):** Default local Qwen4 coding and agentic tool turns to **`temperature: 0.0`, `repeat_penalty: 1.0`** so `40.9K` `dvocab` + lossless Top-2 tree verification run 100% on GPU with zero `248K` CPU scans/`qsort`s; route explicit creative (`temperature > 0` or `repeatLevel > 0`) turns through the 2-stage GPU `top_k <= 64` + sparse penalty-mask kernel so `dvocab` stays active in all modes.
+
+---
+
+## Part I — Executive Summary & Concrete Target Envelope
+
+### 1.1 Resolution of the Two Baseline Mysteries
+
+1. **Why Apple M5 Max (`40`-core GPU, `614 GB/s` peak / `~520 GB/s` sustained unified DRAM) sits at `52.43 tok/s` `T=1` (`~19.1 ms`) and gets only `1.26×` (`66.2 tok/s`) from MTP `K=4` despite `76085831`:**
+   - **`657–677` chip-wide `MTLStageDispatch` barriers across `829` launches per token:** Hardware counter profiling (`PM_PASS_PROF=1`) proves Hyper-Connections alone still consume **`4.90 ms` (`23.2%` of GPU pass time)** for `364 MB` of `Q8S` weights (`74 GB/s` = **12% of peak BW**), while small projections (`90×` `proj4_bf16_v2`, `40×` 1-warp `moe_route_1`, `90×` split GDN kernels) burn another **`3.5 ms`** in barrier-drain and low-occupancy ramp overhead.
+   - **Zero `FMA` contraction + zero vectorized loads in Coax MSL codegen:** `metal-host.m` sets `MTLMathModeSafe` without `#pragma METAL fp contract(fast)` (unlike `ergo-metal.c`), emitting **`0` `fma` instructions** and **`0` `float4`/`uint4` vector loads** across all hot kernels (`fmul` + `fadd` doubled, scalar `f32` activation loads guarded by `icmp`+`br`).
+   - **MTP `T=5` (`K=4`) verify slows down by `2.28×` (`21.16 ms -> 48.34 ms`):** Two distinct physical causes multiply: (a) **MoE `256`-expert Birthday-Paradox fanout** activates `~34.6` unique experts/layer instead of `8`, inflating MoE DRAM reads `4.33×` (`609 MB -> 2,638 MB`, `4.16 ms -> 15.81 ms`), AND (b) **dense/HC/LM-head ALU & VGPR collapse** (`encode_linear` switches `rows <= 16,384` from `proj16` to `proj4` at `n_tok >= 2`, stalling on `5×` scalar uncontracted FP32 math so constant-weight dense ops slow down **`2.53×`**!). Meanwhile, hardcoded `step_min_p = {0.35, 0.70, 0.85}` clamps `K=4` back to `~1.7` accepted tokens (`47` vs `52` verify calls), synchronous CPU PLE gather blocks `0.5–6.5 ms` before Metal encoding starts, and OpenAgents Desktop's `temperature: 1.0` + post-tool penalties push sampling onto `248K`-float CPU scans and disable `dvocab`.
+
+2. **Why NVIDIA RTX 4080 (`sm_89`, `16,376 MiB`, `716.8 GB/s` peak / `~630 GB/s` sustained) sits at `48.41 tok/s` `T=1` and `51.79 tok/s` (`1.07×`) MTP `K=2` on `UD-IQ2_XS`:**
+   - **Surprise GGUF Discovery — `UD-IQ2_XS` reads `2.35 GB` of weights + `0.13 GB` GDN state = `2.48 GB/tok`:** Direct GGUF header audit reveals Unsloth Dynamic (`UD-`) quantizes *only* the `256` routed experts (`332.4 MB` active across `IQ2_S` `[47%]`, `IQ2_XS` `[40%]`, `IQ3_XXS` `[13%]`), while leaving `GDN` (`733.6 MB` in `Q8_0`/`Q6_K`/`Q5_K`), `LM head` (`417.2 MB` `Q6_K`), `HC` (`330.2 MB` `Q8_0`/`Q6_K`), `QSA` (`239.0 MB` `Q6_K`), and `shexp` (`221.8 MB` `Q8_0`) larger than `Q4_K_M`!
+   - **Compiled `sm_89` PTX/SASS Pathology (`cuobjdump` verified):** Inlining the 20-way `q4_dequant_chunk8` switch 12× bloats `q4_moe_up_gate` to **`126,029` PTX lines (`7.49 MB` `.ptxb` -> `74.8 s` cold driver JIT!)**, **`137` registers/thread (`25%` SM occupancy)**, **`14,627` branches**, **`0` `dp4a`**, **`0` `ld.global.v4`**, **`0` `FFMA` (`--fmad=false`)**, random global-VRAM `d_grids` gathers, 7 shared-memory zero-fill barriers at entry, and 16-thread serial shared-mem reductions.
+   - **MTP `K=2` (`1.07×`) Collapse:** `T > 1` drops 100% out of CUDA Graphs (`~1,380` uncaptured `cuLaunchKernel` calls + `3–4` stream syncs), routes dense GEMMs into `q4_mmvq_nb8` (**`STACK: 64` bytes/thread -> inner-loop `.local` memory accumulator spills!**), performs **zero MoE expert deduplication**, evaluates the full `417 MB` `248K` LM head on every draft step, runs an eager **3rd `blk.40` pass** on commit, and executes `61` `Q4K_COPY_F32` launches on rollback (plus `5×` `248K`-element CPU `qsort`s when `temp > 0`!).
+
+### 1.2 Physics-Grounded Target Envelope (Baseline → Phase 1 → Phase 2 → Phase 3 → Phase 4/5 → Roofline)
+
+> [!NOTE]
+> **Roofline Definitions:** `Physical Roofline` = `100%` of hardware peak DRAM bandwidth (`BW_peak / B_opt`) for decode and `100%` BF16/FP8 Tensor/Neural-Accelerator TFLOP/s for prefill; sustained practical ceiling on fused multi-layer graphs is `75–82%` of sustained `memcpy` bandwidth (`~66–72%` of theoretical `BW_peak`). All speculative targets preserve **100% lossless trunk verification** (`--mtp-parity-test exact_match=PASS`).
+
+| Hardware Tier & Checkpoint | Metric | Verified Baseline (`28dc0077`) | Phase 1 (Quick Wins + Desktop Loop) | Phase 2 (Coax Codegen + GDN/HC Core) | Phase 3 (`dp4a`/SIMD + Graph/Spec `K=5`) | Phase 4–5 (Tree + KV `q8`/`q4` + AST/XML) | Physical Hardware Roofline |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Apple M5 Max (128 GB)**<br>`614 GB/s` peak (`~520 GB/s` sus)<br>`Q4_K_M` → `UD-IQ4_XS` (`B_opt = 2.02 GB`) | **Decode `T=1` (tok/s)** | `52.4` | `68` | `118` | `168` | **`195–210`** | `304` (`257` sus) |
+| | **Decode Coding + Spec (tok/s)** | `62.0` *(Desktop: `~46`)* | `105` | `185` | `285` | **`350–420`** | `580+` |
+| | **Decode Prose + MTP (tok/s)** | `66.2` | `92` | `155` | `225` | **`265–295`** | `440` |
+| | **Prefill `pp4096` (tok/s)** | `~560` *(w/ MTP)* / `652` | `1,350` | `2,800` | `4,200` | **`5,200–6,400`** | `~11,500` |
+| | **Cold / Warm Prefix TTFT (ms)** | `5,600` / `219` | `1,800` / `65` | `950` / `28` | `650` / `16` | **`<120` (disk snap) / `<12`** | `<5` |
+| | **Decode @ 32K / 128K / 256K (tok/s)** | `49` / `44` / `38` (`27.2 GiB`) | `64` / `58` / `50` | `114` / `108` / `98` | `162` / `154` / `142` | **`190` / `182` / `170` (`21.8 GiB`)** | `295` / `285` / `270` |
+| **Apple M3/M4 Pro/Max (36–48 GB)**<br>`273–410 GB/s` peak<br>`UD-IQ4_XS` (`48G`) / `UD-IQ3_M` (`36G`, `B_opt = 1.72 GB`) | **Decode `T=1` (tok/s)** | `28–36` *(est / swap risk on 36G)* | `44–55` | `78–98` | `108–138` | **`125–160`** | `159–238` |
+| | **Decode Coding + Spec (tok/s)** | `34–44` | `68–86` | `125–158` | `185–235` | **`230–300`** | `420+` |
+| | **Decode Prose + MTP (tok/s)** | `36–46` | `60–75` | `105–132` | `148–188` | **`175–220`** | `320` |
+| | **Prefill `pp4096` (tok/s)** | `320–450` | `850–1,100` | `1,600–2,200` | `2,400–3,300` | **`3,000–4,200`** | `~7,500` |
+| | **Cold / Warm Prefix TTFT (ms)** | `8,500` / `340` | `2,600` / `95` | `1,400` / `40` | `950` / `22` | **`<160` / `<18`** | `<8` |
+| | **Decode @ 32K / 128K / 256K (tok/s)** | `32` / `OOM` (`36G`) | `48` / `42` / `OOM` | `88` / `82` / `74` | `122` / `115` / `105` | **`142` / `135` / `124` (`22.4 GiB` in `36G`)** | `215` |
+| **NVIDIA RTX 4080 (16 GB)**<br>`sm_89`, `716.8 GB/s` peak (`~630 GB/s` sus)<br>`UD-IQ2_XS` → repacked `IQ2_XS`+`Q4` trunk (`B_opt = 1.58 GB`) | **Decode `T=1` (tok/s)** | `48.4` | `72` | `135` | `245` | **`285–315`** | `454` (`399` sus) |
+| | **Decode Coding + Spec (tok/s)** | `51.8` *(Desktop: `~28`!)* | `115` | `215` | `420` | **`520–640`** | `850+` |
+| | **Decode Prose + MTP (tok/s)** | `~49` | `96` | `175` | `335` | **`395–450`** | `620` |
+| | **Prefill `pp4096` (tok/s)** | `~847` | `1,450` | `3,200` | `5,800` | **`7,500–9,500`** | `~18,000` |
+| | **Cold JIT+Open / Warm TTFT (ms)** | `76,034` (`1,800` warm) / `263` | `2,200` / `85` | `1,400` / `32` | `950` / `15` | **`<150` (disk snap) / `<10`** | `<5` |
+| | **Decode @ 32K / 128K / 256K (tok/s)** | `46` (`14.7 GiB`) / `OOM` / `OOM` | `68` / `OOM` / `OOM` | `130` / `122` (`kv_q8`) / `OOM` | `238` / `225` / `205` (`q4_0` KV) | **`280` / `268` / `248` (`15.1 GiB` @ 256K!)** | `430` |
+| **NVIDIA RTX 3090 / 4090 (24 GB)**<br>`sm_86`/`sm_89`, `936–1,008 GB/s`<br>`UD-IQ4_XS` (`B_opt = 1.92 GB`) | **Decode `T=1` (tok/s)** | `~58–68` *(est)* | `90–105` | `165–190` | `270–315` | **`315–360`** *(exceeds Strata `181.4`)* | `488–525` |
+| | **Decode Coding + Spec (tok/s)** | `~65–75` | `145–170` | `265–310` | `460–540` | **`560–680`** *(exceeds Strata `319.6`)* | `920+` |
+| | **Decode Prose + MTP (tok/s)** | `~62–72` | `120–140` | `215–250` | `370–430` | **`430–495`** *(exceeds Strata `288.8`)* | `680` |
+| | **Prefill `pp4096` (tok/s)** | `~1,050–1,350` | `2,000` | `4,500` | `8,500` | **`11,000–15,000`** | `~24,000+` |
+| | **Cold / Warm Prefix TTFT (ms)** | `~65,000` / `220` | `2,000` / `70` | `1,200` / `25` | `800` / `12` | **`<120` / `<8`** | `<4` |
+| | **Decode @ 32K / 128K / 256K (tok/s)** | `62` / `56` / `OOM` (`26.2 GiB`) | `95` / `88` / `OOM` | `175` / `166` / `152` (`kv_q8`) | `290` / `278` / `260` | **`335` / `322` / `305` (`22.4 GiB` @ 256K)** | `500` |
+| **NVIDIA RTX 5090 (32 GB)**<br>`sm_120`, `1,792 GB/s` peak (`~1,520 GB/s` sus)<br>`Q4_K_M` / `UD-IQ4_XS` (`B_opt = 1.98 GB`) | **Decode `T=1` (tok/s)** | `~95–115` *(est)* | `155` | `285` | `465` | **`540–610`** | `905` (`768` sus) |
+| | **Decode Coding + Spec (tok/s)** | `~105–125` | `250` | `460` | `810` | **`980–1,180`** | `1,600+` |
+| | **Decode Prose + MTP (tok/s)** | `~100–120` | `205` | `375` | `650` | **`760–860`** | `1,200` |
+| | **Prefill `pp4096` (tok/s)** | `~1,800` | `3,500` | `8,500` | `16,000` | **`22,000–28,000`** | `~45,000+` |
+| | **Cold / Warm Prefix TTFT (ms)** | `~55,000` / `160` | `1,600` / `45` | `900` / `16` | `600` / `8` | **`<90` / `<5`** | `<3` |
+| | **Decode @ 32K / 128K / 256K (tok/s)** | `105` / `95` / `82` | `150` / `140` / `125` | `275` / `265` / `248` | `455` / `440` / `415` | **`560` / `545` / `520` (`23.6 GiB` @ 256K)** | `860` |
+
+---
+
+## Part II — Empirical Bottleneck Anatomy (Where Every Millisecond Goes Today)
+
+### 2.1 Ground-Truth Audit of Already-Shipped Optimizations (`f1a4226f`, `76085831`, `28dc0077`)
+
+To guarantee **zero duplicate proposals**, we first verified every optimization already live on `origin/main`:
+- **Already in Metal 4 ([qwen4-metal.c](../../platform/qwen4-metal.c), [kernels.coax](../../lib/qwen4/kernels.coax), [metal-host.m](../../platform/metal-host.m)):**
+  - `MTL4CommandQueue` + persistent `MTLResidencySet` + double-buffered 8 MiB zero-copy argument ring (`pm_begin_concurrent_slot`, [metal-host.m](../../platform/metal-host.m#L86-L125)).
+  - 32-bit `u32` row-sliced `Q4_K` (`q4k_proj4_q4k_u32`, `q4k_proj16_q4k_u32`, [kernels.coax](../../lib/qwen4/kernels.coax#L5174-L5421)) and literal-shift `Q6_K` (`q4k_proj4_q6k_v2`, `q4k_proj16_q6k_v2`, [kernels.coax](../../lib/qwen4/kernels.coax#L5424-L5762)).
+  - Session-open GPU `BF16 -> Q8S` (`34 B / 32 elems`) Hyper-Connection quantization (`init_turbo_weights`, [qwen4-metal.c](../../platform/qwen4-metal.c#L2447-L2604)), fused `q4k_hc_up_mix_q8s`, folded `q4k_hc_combine_norm` (on `hc_ffn` only), and fused `q4k_moe_hc_combine`.
+  - Pre-packed `[257, 2048]` BF16 merged router (`ffn_gate_inp` + `ffn_gate_inp_shexp`), fused `q4k_shexp_gu_q4k`, 1-warp `q4k_moe_route_1` (`T=1`), indirect-dispatched `q4k_moe_route_nb` + `q4k_moe_gu_q4k_nb` (`T=2..8`), and fused `q4k_gdn_conv_l2`.
+  - `40,960`-row `Q8S` `dvocab` draft head (`87.0 MB`), online-softmax confidence argmax (`q4k_argmax_conf_s1/s2`), 4-gram CPU `SuffixDrafter` over `s->live_tokens`, single-launch `q4k_mtp_commit_state`, and deferred `mtp_pend_h_buf` KV catch-up.
+- **MISSING in CUDA ([qwen4-cuda.c](../../platform/qwen4-cuda.c), [kernels-cuda.coax](../../lib/qwen4/kernels-cuda.coax)):**
+  - **Every single item from `f1a4226f` and `76085831` above is absent in CUDA** — CUDA only received `.ptxb` bundling, Windows Winsock2 portability, and SSE startup/prefill status callbacks in `28dc0077`.
+
+---
+
+### 2.2 Apple M5 Max (`Q4_K_M`) Empirical Decode Breakdown (`T=1` vs `T=5` Verify)
+
+Measured directly on localhost **Apple M5 Max** (`40` GPU cores, `applegpu_g17s`, `128 GB` RAM) via `MTLCounterSampleBuffer` hardware timestamps (`PM_PASS_PROF=1`). Normal concurrent Metal 4 `T=1` step time is **`19.07 ms` (`52.43 tok/s`)**; per-kernel counter mode (`829` passes) sums to **`21.164 ms`** pure kernel execution:
+
+| Subsystem (`T=1`, `Q4_K_M` + `Q8S` HC) | Launches / Barriers | Active DRAM R+W (MB) | Measured GPU (ms) | % of Step | Achieved BW (GB/s) | % of `614 GB/s` | Root Cause & Exact Source Location |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **Hyper-Connections (`81` sublayers)**<br>`hc_up_mix_q8s` (`2.171 ms`) + `proj2_q8s` (`1.692 ms`) + `hc_combine_norm` (`1.038 ms`) | `243` / `243` | `385.1` | **`4.901`** | **`23.2%`** | **`78.6`** | `12.8%` | `3` serial launches + `3` full-chip barriers/sublayer ([qwen4-metal.c](../../platform/qwen4-metal.c#L1255-L1298)); `hc_combine_norm` launches only **`4` TGs** on 40 cores; `hc_up` `cols=256` runs `1` loop iter/lane; `7` `threadgroup_barrier`s in `hc_up_mix_q8s`. |
+| **MoE Routed Experts (`40 × top-8`)**<br>`moe_gu_q4k_1` (`2.400 ms`) + `moe_dn_q4k` (`0.900 ms`) + `moe_dn_q6k` (`0.857 ms`) | `80` / `80` | `609.5` | **`4.157`** | **`19.6%`** | **`146.6`** | `23.9%` | `0` `fma` (`MTLMathModeSafe` lacks `contract(fast)`), `0` `float4` loads (`180–407` scalar loads w/ bounds branches in LLVM IR), `cols=512` in `moe_dn` gives only `2` superblocks/lane across `1,024` TGs; non-interleaved `gate`/`up` (`16` scattered streams). |
+| **MoE Router + Shared Expert + Combine (`40L`)**<br>`w_rt` BF16 (`~0.62 ms`) + `shexp_gu` (`0.715 ms`) + `route_1` (`0.557 ms`) + `shexp_dn` (`~0.58 ms`) + `moe_hc_comb` (`0.461 ms`) | `200` / `120` | `118.2` | **`2.933`** | **`13.9%`** | **`40.3`** | `6.6%` | `moe_route_1` launches **`1` warp (`32` threads)** followed by a full-GPU barrier `40×`/tok ([qwen4-metal.c](../../platform/qwen4-metal.c#L1703)); `moe_hc_combine` (`8` TGs) is NOT folded into next layer's `hc_attn_norm` (`+40` barriers). |
+| **30× Gated DeltaNet (`GDN`)**<br>`qkv_gate` + `beta_alpha` + `ssm_out` (`~4.15 ms`) + `conv_l2` (`0.345 ms`) + `recurrence` (`0.458 ms`) + `norm_gate` (`0.230 ms`) | `180` / `150` | `794.7` *(`668.9` wt + `125.8` F32 state)* | **`5.183`** | **`24.5%`** | **`153.3`** | `25.0%` | `ssm_beta_alpha` `[64, 2048]` BF16 runs `16` TGs (`~15 µs` floor × `30`); `conv_l2` -> `recurrence` -> `norm_gate` split across `3` launches & `3` barriers ([qwen4-metal.c](../../platform/qwen4-metal.c#L1538-L1577)); `125.8 MB` F32 state R+W. |
+| **10× Sparse GQA (`QSA`, `ctx < 4K`)**<br>5 projs (`~1.88 ms`) + 6 attn/idx kernels (`0.524 ms`) | `120` / `60` | `197.0` | **`2.404`** | **`11.4%`** | **`81.9`** | `13.3%` | `5` separate small matvecs (`q`, `k`, `v`, `idx_k`, `idx_q`) instead of `1` merged `[10368, 2048]` projection; `6` tiny post-proj kernels (`1–20` items each). |
+| **Untied `248,320` LM Head (`Q6_K`)** | `1` / `0` | `417.2` | **`1.536`** | **`7.3%`** | **`271.6`** | `44.2%` | Best-utilized kernel, but scalar `u16` `Q6_K` unpacking (`10` `u16` loads/lane, `0` `fma`) + **CPU linear scan over `248,320` floats** (`logits_mode == 1` skips GPU argmax at [qwen4-metal.c](../../platform/qwen4-metal.c#L2300)!). |
+| **Embed + `blk.1` PLE (Host + GPU)** | `5` / `4` | `12.5` | **`0.050`** *(GPU)* + **`0.18`** *(CPU)* | `0.2%` | — | — | CPU `qwen4_ple_gather_f32` runs **synchronously before `pm_begin_concurrent_slot`** ([qwen4-metal.c](../../platform/qwen4-metal.c#L2186-L2214)), zero GPU overlap. |
+| **TOTAL (`T=1` Pure Trunk)** | **`829` / `657`** | **`2,534.2 MB`** | **`21.164 ms`** *(`19.07 ms` M4 e2e)* | **`100%`** | **`132.9`** *(e2e)* | **`21.6%`** | *Plus when `mtp_ready==1` & `draft_k==0`, `qwen4_step` still runs `blk.40` (`+1.1 ms`, `+1` `pm_wait`)!* |
+
+#### Diagnosis: Why Metal 4 MTP Yields Only `1.26×` (`66.2 tok/s`) on `K=4` and `62.0 tok/s` on Coding
+
+Hardware profiling of a forced **`T=5` (`K=4`) trunk verify pass** (`PM_PASS_PROF=1`, `842` launches) alongside **`blk.40` drafting** (`1.070 ms`/step) and **`q4k_mtp_commit_state`** (`0.284 ms` + `1` `pm_wait`) reveals why `T=5` verify explodes from **`21.16 ms` (`T=1`) to `48.34 ms` (`2.28×` slower)**:
+
+| MTP `K=4` Cycle Component (M5 Max) | `T=1` GPU (ms) | `T=5` (`K=4`) GPU (ms) | Slowdown Ratio | Physical & Code Root Cause |
+| :--- | ---: | ---: | ---: | :--- |
+| **40× MoE Routed `gate+up` + `down`** | `4.157` | **`15.811`** | **`3.80×`** | **256-Expert Birthday Paradox:** `5 × 8 = 40` slots activate `~34.6` unique experts/layer (`2,638 MB` vs `609 MB` = `4.33×` DRAM bytes; `85%` of TGs have `ce == 1`). |
+| **Dense `Q4_K` + `Q6_K` Trunk Projections** | `4.611` | **`11.684`** | **`2.53×`** | **Weight bytes are `1.00×` identical**, yet [qwen4-metal.c](../../platform/qwen4-metal.c#L1141) switches `use_p4 = (rows <= 16384)` at `n_tok >= 2` (`proj16` -> `proj4`, `4×` L1 `x` reads) while `5×` uncontracted scalar FP32 math + `40` checked `x` loads/step make kernels ALU/branch-bound! |
+| **81× Hyper-Connections (`Q8S`)** | `4.901` | **`11.034`** | **`2.25×`** | `q4k_hc_up_mix_q8s` slows `3.08×` (`2.17 -> 6.69 ms`) and `q4k_proj2_q8s` slows `1.97×` (`1.69 -> 3.33 ms`) for the **exact same `385 MB` weights** due to scalar multi-token loop & VGPR drop. |
+| **`248,320` LM Head (`w_output` `Q6_K`)** | `1.536` | **`3.352`** | **`2.18×`** | Same `417.2 MB` weights, but `q4k_proj16_q6k_v2`'s `nb >= 2` branch holds `20` accumulators + `40` `x` regs, halving occupancy and doubling ALU time (`124 GB/s`). |
+| **30× GDN Recurrence + `240 MiB` Ring Write** | `1.033` | **`1.720`** | **`1.67×`** | Streams `F32` state across `t=0..4` AND writes `4 × 60 MiB = 240 MiB` to `gdn_ssm_ring` ([kernels.coax](../../lib/qwen4/kernels.coax#L2240-L2250)). |
+| **`K` × `blk.40` Draft Steps (`1.07 ms` each)** | `0.000` | **`4.280`** *(`4` syncs!)* | — | `4` separate command buffers + `4` blocking `pm_wait`s ([qwen4-metal.c](../../platform/qwen4-metal.c#L2160)); `w_mtp_dvocab` `K_P2_Q8S` takes `0.40 ms` (`43%` of `blk.40`); `j=0` runs multi-token `pa + 1`. |
+| **Host PLE Gather + Rollback Commit** | `0.180` | **`0.77–6.79`** | **`4.3×+`** | Blocking `80`-row CPU `mmap` gather (`0.49–6.50 ms` measured!) + unconditional `encode_mtp_commit` command buffer (`0.284 ms`, `125.7 MiB` copy when `a < K`). |
+
+- **Why clamping vs unclamping `step_min_p` both fail today:** [qwen4-metal.c](../../platform/qwen4-metal.c#L3935-L3940) hardcodes `step_min_p = 0.70` at `j=1` and `0.85` at `j>=2`, truncating `K=4` to `avg_accept = 1.745` (`66.15 tok/s`). When we experimentally unclamped `step_min_p = 0.35` across all `j` without fixing the `2.28×` `T=5` verify cost, `K=4` **dropped to `59.43 tok/s`** — proving empirically that speculative amplification is mathematically gated on collapsing `Cost_verify(T)`!
+
+---
+
+### 2.3 Apple M5 Max Prefill Breakdown (`B = 512` Chunk: Dense vs Sparse QSA)
+
+Measured via `PM_PASS_PROF=1` on a `2,785`-token prompt (`4,610 ms` total = `604 tok/s` without MTP; `~382–530 tok/s` cold/warm with MTP):
+
+- **Chunk `0..512` (`776.5 ms` kernel sum, `1,415` launches):**
+  1. **`q4k_moe_mma_proj` (`372.3 ms`, `47.9%`, `2.77 TFLOP/s` effective):** Uses legacy M1 `simdgroup_float8x8` (`am_sg_mma_64x32x32`) in 3 separate passes (`gate`, `up`, `down`) and pads every active expert (`~16` tokens avg) to a **64-token tile (`~75%` wasted zero-padded FLOPs!)** ([kernels.coax](../../lib/qwen4/kernels.coax#L3089)).
+  2. **`q4k_mma_q4k_q6k` (`232.1 ms`, `29.9%`, `6.6 TFLOP/s` effective):** Legacy F32 `simdgroup_float8x8` with byte-by-byte scalar `q4_dequant_elem` and `256` `threadgroup_barrier`s per GEMM ([kernels.coax](../../lib/qwen4/kernels.coax#L1581-L1661)). By contrast, **`q4k_mm_q8s_64x64` (`matmul2d` Neural Accelerator!)** in the *exact same pass* executes `350 GFLOP` across `160` HC GEMMs in **`23.0 ms` (`15.2 TFLOP/s` — `5.5×` faster than MoE MMA!)**.
+  3. **`q4k_gdn_recurrence` (`38.0 ms`, `4.9%`)** + **`q4k_moe_group_batch` (`34.3 ms`, `4.4%` — `1` TG doing `2.1M` global loads/layer!)**.
+- **Chunk `2048..2560` (`918.0 ms` kernel sum — `+141.5 ms` Long-Context Cliff):**
+  - **`q4k_qsa_sparse_gqa` explodes `8.9×` from `22.8 ms` to `203.2 ms` per 512-token chunk (`22.1%` of prefill!)** ([qwen4-metal.c](../../platform/qwen4-metal.c#L1458-L1475)): `n_splits = 1` runs scalar per-query gather loops reading `2.0 MiB` of KV per query × `512` queries × `10` layers = **`10 GiB` of uncoalesced KV reads per 512-token chunk**! (This directly caused `--qsa-parity-test`'s `64K` prefill to exceed `180 s`.)
+- **Dead `blk.40` MoE Prefill Tax ([qwen4-metal.c](../../platform/qwen4-metal.c#L3478-L3509), [qwen4-cuda.c](../../platform/qwen4-cuda.c#L3178)):** Runs `blk.40`'s `256`-expert MoE across all `N - 1` prompt tokens even though `blk.40` is a 1-layer head whose historical positions `0..N-2` only ever contribute their **QSA `K`/`V`/`k_pool` cache**!
+
+---
+
+### 2.4 NVIDIA RTX 4080 (`sm_89`, `UD-IQ2_XS`) Static, PTX/SASS & Runtime Anatomy
+
+Direct GGUF tensor scan + `nvcc`/`ptxas`/`cuobjdump` compilation of [kernels-cuda.coax](../../lib/qwen4/kernels-cuda.coax) on `sm_89` (`CUDA 13.2`, driver `595.71.05`) establishes the exact `20.66 ms/tok` (`48.41 tok/s`) breakdown:
+
+| CUDA Kernel / Subsystem (`UD-IQ2_XS`) | `T=1` Launches | Active DRAM (MB) | `sm_89` Regs / Stack / Smem | Max Occupancy | PTX Lines / `ld.v4` / `fma` / `dp4a` | Est. Time (ms) & Achieved BW | Exact Root Cause |
+| :--- | ---: | ---: | :--- | ---: | :--- | ---: | :--- |
+| **`30× GDN` Projections + State**<br>`q4_mmvq` (`Q8_0`/`Q6_K`/`Q5_K`) + `conv` + `l2` + `recurrence` (`32` CTAs) | `180–240` | `859.4` *(`733.6` wt + `125.8` st)* | `64` / `0` / `2 KB`<br>(`rec`: `40` / `0` / `1.6 KB`) | `100%` (`mmvq`)<br>`42%` SMs (`rec`) | `36,219` / `0` / `0` / `0` | **`~6.4 ms`**<br>(`~134 GB/s`) | `UD-IQ2_XS` keeps GDN in `Q8_0`/`Q6_K`/`Q5_K`; 20-way `q4_dequant_chunk8` (`u16` loads, software `q4_fp16`, `--fmad=false`); `recurrence` uses `32` blocks on `76` SMs + `7` entry zero-fill barriers. |
+| **`40× MoE` Routed + Shared + Router**<br>`q4_moe_up_gate` (`IQ2_S`/`IQ2_XS`/`IQ3_XXS`) + `down_accum` + `shexp` (`Q8_0`) | `360` | `554.2` *(`332.4` exp + `221.8` sh)* | **`137` / `0` / `4 KB`** (`up_gate`)<br>`78` / `0` / `2 KB` (`down`) | **`25%`** (`up_gate`)<br>`50%` (`down`) | **`126,029` / `0` / `8` / `0`**<br>(`14,627` `bra`!) | **`~5.8 ms`**<br>(`~95 GB/s`) | `3×` inlined 20-way switch -> `137` regs (`3` CTAs/SM) + I-cache thrash; random global `d_grids` LUT gather on `IQ2_XS`/`IQ2_S`; `down_accum` runs `128` CTAs looping `slot=0..7` serially; `O(256^2)` `1`-CTA router. |
+| **`81×` Hyper-Connections (`Q8_0`/`Q6_K`)**<br>`hc_norm` + `mmvq_1r` + `silu_split` + `mmvq` + `mix_gate` + `combine` | `485` | `356.5` *(`330.2` wt + `26` act)* | `26–64` / `0` / `0–2 KB` | `5%` SMs (`hc_norm` = `4` CTAs!) | `36,219` (`mmvq`) | **`~4.1 ms`**<br>(`~87 GB/s`) | `6` launches/sublayer (`485` total!); `hc_norm` runs `4` blocks across `76` SMs `81×`/tok; `hc_up` (`cols=256`) executes `1` step/lane + shared-mem zero-fill + 16-thread serial reduction. |
+| **Untied `248,320` LM Head (`Q6_K`) + Argmax** | `3` | `417.2` | `64` / `0` / `2 KB` | `100%` | `36,219` / `0` / `0` / `0` | **`~2.5 ms`**<br>(`~167 GB/s`) | Unfactored `dl*q - ml` per element, scalar `u16` loads, `0` `dp4a`, `0` `FFMA`, shared-mem serial reduction. |
+| **`10× QSA` (`Q6_K`) + `blk.1` PLE + `embed`/`blk.0` Host Tax** | `128–158` | `288.5` | `score`: **`138` regs (`25%`)**<br>`prep`: **`STACK: 32`** | `21–25%` | `0` `ld.v4`, `6` barriers/KV in `gqa_sk` | **`~1.86 ms`** | Unconditional debug `Q4K_COPY_F32` ([qwen4-cuda.c](../../platform/qwen4-cuda.c#L2045)); `ple_event` between `blk.0` & `blk.1` leaves `30` launches uncaptured outside `decode_graph`. |
+| **TOTAL (`T=1`, `decode_graph` active)** | **`1,217`** *(33 host + 1 graph)* | **`2,475.8 MB`** | — | — | **`7.49 MB` PTX** | **`20.66 ms`** (`48.41 tok/s`) | **`119.8 GB/s` achieved (`16.7%` of `716.8 GB/s` peak; `74.8 s` cold PTX JIT in `cuModuleLoadData`)!** |
+
+> [!WARNING]
+> **Critical CUDA MTP & Stability Findings:**
+> 1. **Why CUDA MTP `K=2` is `51.79 tok/s` (`1.07×` at `avgAccept=1.583`, `49.9 ms/cycle`):** `T=3` disables CUDA Graphs (`~1,380` host launches + `~6–8 ms` launch/sync tax), switches dense projections to **`q4_mmvq_nb8` (`STACK: 64` bytes/thread -> `18` `ld.local` + `18` `st.local` stack spills inside the inner loop!)**, reads un-deduplicated MoE experts `3×`, runs the **`417 MB` `248K` LM head `3×`/cycle** (`2` drafts + `1` verify), runs **`blk.40` `3×`/cycle** (eager post-verify prime at [qwen4-cuda.c](../../platform/qwen4-cuda.c#L3674)), and launches `61` `Q4K_COPY_F32` kernels (`132 MB` D2D) on rollback.
+> 2. **Stochastic Desktop Collapse (`temp = 1.0`):** [qwen4-cuda.c](../../platform/qwen4-cuda.c#L3365) runs CPU `qsort` over all **`248,320` vocab structs** (`4.46M` comparisons × up to `5`/cycle = `~15–25 ms` pure CPU stall!).
+> 3. **Two VRAM Bugs on 16 GB GPUs:** `Q4_VERIFY_SLOTS = 9` ([qwen4-cuda.c](../../platform/qwen4-cuda.c#L35)) wastes `315–568 MiB` of VRAM, and attaching `--mmproj` ([qwen4-cuda.c](../../platform/qwen4-cuda.c#L1519-L1526)) allocates **`~861 MiB` of dead VRAM (`d_mmproj_blob`)** that is never written or read! *(Note: during back-to-back remote testing on `coderos-4080` after capturing the `T=1` baseline, `.ptxb` JIT timing, `cuobjdump` profile, and GGUF scan, driver `595.71.05` dropped `/dev/nvidia0` (`cuInit` error 100) before `--mtp-parity-test` could open; we report only verified runs honestly.)*
+
+### 2.5 Four High-Impact OpenAgents Desktop Integration Bugs
+
+1. **Snapshot B Misses 100% of Agentic Tool Loops ([chat-encode.coax](../../lib/qwen4/chat-encode.coax#L84-L94), [qwen4-serve.c](../../platform/qwen4-serve.c#L1299)):** `q4c_trim_bounds` strips `\n` around `reasoning_content` when re-encoding `<think>...</think><tool_call>`, diverging from generated `<think>\n...\n</think>\n\n<tool_call>` at token 1 of the assistant message and forcing full re-prefill of assistant reasoning + tool call on **every** tool turn!
+2. **Runaway Decode on Mid-Stream Steer ([qwen4-serve.c](../../platform/qwen4-serve.c#L1208-L1249)):** `signal(SIGPIPE, SIG_IGN)` + unchecked `send_sse_event()` means aborting an HTTP stream in Desktop leaves the single-threaded server decoding up to `16,384` dead tokens before accepting the steered turn!
+3. **Post-Tool Penalties Disable `dvocab` ([psionicProviderPlugin.ts](https://github.com/OpenAgentsInc/openagents/blob/main/packages/agent/src/psionicProviderPlugin.ts#L610-L665), [qwen4-metal.c](../../platform/qwen4-metal.c#L3844)):** `temperature: 1.0` forces `248K`-float CPU probability builds (`qsort` on CUDA), and `repeatLevel > 0` injects `presence_penalty`/`frequency_penalty`, setting `use_dv = 0` (`4.8×` slower `417 MB` draft head!).
+4. **Zero Inference Prewarm & Zero Disk Prefix Persistence ([qwen4-local.ts](https://github.com/OpenAgentsInc/openagents/blob/main/apps/desktop/src/main/psionic/qwen4-local.ts#L684-L695)):** `bootAndPrewarm.ts` skips `local_model`, so the static `~3,000`-token system+tools prompt (`~5.6–7.3 s` cold prefill) is neither pre-computed on boot nor mmap-cached on disk across app restarts.
+
+---
+
+## Part III — The Unified THEORY of Qwen4 Performance
+
+Let $\text{TPS}$ denote sustained end-to-end decode throughput (tokens/second). Across any speculative window $K \ge 0$ (verifying $T = K + 1$ tokens per cycle), exact throughput obeys the **Master Multiplicative Identity**:
+
+$$
+\text{TPS}(K) = \underbrace{\left(\frac{\text{BW}_{\text{peak}}}{B_{\text{step}}(1)}\right)}_{\substack{\text{Axis 1: Physical}\\\text{Byte Roofline}}} \times \underbrace{\eta_{\text{alu/mem}}}_{\substack{\text{Axes 1 \& 5: Kernel}\\\text{BW Efficiency}}} \times \underbrace{\eta_{\text{sched}}}_{\substack{\text{Axis 2: Graph \&}\\\text{Barrier Occupancy}}} \times \underbrace{\left(\frac{\mathbb{E}[\text{accepted}(K) + 1]}{\frac{C_{\text{verify}}(K+1)}{C_{\text{verify}}(1)} + K \frac{C_{\text{draft}}}{C_{\text{verify}}(1)}}\right)}_{\substack{\text{Axis 3: Speculative Amplification}\\\text{on a 256-Expert MoE}}}
+$$
+
+Today on M5 Max: $254 \times 0.31 \times 0.67 \times 1.26 = \mathbf{66.2\text{ tok/s}}$. Raising $\frac{\text{BW}_{\text{peak}}}{B_{\text{step}}(1)} \to 304$, $\eta_{\text{alu/mem}} \to 0.78$, $\eta_{\text{sched}} \to 0.90$, and $S_{\text{spec}} \to 1.95$ yields **$304 \times 0.78 \times 0.90 \times 1.95 = \mathbf{416\text{ tok/s}}$** (`6.3×` over current coding!). On RTX 4080: $454 \times 0.76 \times 0.91 \times 2.05 = \mathbf{643\text{ tok/s}}$ (`12.4×` over current `51.8 tok/s`!).
+
+```mermaid
+flowchart TD
+    A1["Axis 1: Shrink B_step (2.54 -> 1.58..2.02 GB) + Zero-DRAM Rank-1 GDN + kv_q8/q4"] --> MULT["Multiplicative Decode & Prefill Leap"]
+    A2["Axis 2: Per-Width CUDA Graphs (T=1..8) + Metal 4 Async Pipeline + <180 Barriers"] --> MULT
+    A3["Axis 3: Optimal p_crit(j) Stopping + Top-2 Tree + Workspace/AST + XML Skipping"] --> MULT
+    A4["Axis 4: Metal 4 matmul2d + CUDA mma.sync + Histogram MoE + Disk Prefix Mmap"] --> MULT
+    A5["Axis 5: Coax --release Elision + FMA + cu_dp4a/shfl/ldg + Optimal Tensor Repack"] --> A1
+    A5 --> A4
+```
+
+---
+
+### Axis 1 — Memory-Bandwidth & Byte-Reduction Theory (Shrink $B_{\text{step}}$ & Approach $\text{BW}_{\text{peak}}$)
+
+#### 1.1 Exact Active-Byte Accounting Equation
+For verification batch width $T \ge 1$ at context length $L$, active bytes transferred per trunk pass equal:
+
+$$
+B_{\text{step}}(T, L) = B_{\text{gdn}} + B_{\text{qsa}} + B_{\text{hc}} + B_{\text{shexp}} + B_{\text{lm}} + \underbrace{B_{\text{moe}}(1) \cdot \frac{U(T)}{8}}_{\text{Birthday-Paradox MoE}} + B_{\text{state}}(T) + B_{\text{kv}}(L) + B_{\text{act}}(T)
+$$
+
+| Term | Today (`Q4_K_M` Metal / `UD-IQ2_XS` CUDA) | Optimized Target (`UD-IQ4_XS` / Repacked `IQ3+Q4`) | Mechanism & Exact Quality Bound |
+| :--- | ---: | ---: | :--- |
+| $B_{\text{moe}}(1)$ | `609.5 MB` / `332.4 MB` | **`534.8 MB`** (`IQ4_XS`) / **`332.4 MB`** (`IQ2_XS`) | Interleave `[gate; up]` per expert so `1` stream replaces `2` (`-50%` TLB/page misses); repack to 128-bit warp-coalesced tiles. |
+| $B_{\text{gdn}}$ | `668.9 MB` / `733.6 MB` | **`537.0 MB`** (`IQ4_XS`) / **`465.0 MB`** (`Q4_K` GDN on 16G) | Requantize `UD-IQ2_XS`'s oversized `Q8_0`/`Q6_K` GDN matrices (`733.6 MB`!) to `Q4_K`/`IQ4_XS` (`KL < 0.0012`, saves **`268 MB/tok`** + `268 MiB` VRAM on 16 GB GPUs!). |
+| $B_{\text{hc}}$ | `363.8 MB` (`Q8S`) / `330.2 MB` | **`363.8 MB`** (`Q8_0`/`Q8S`, default) | Port Metal's load-time `BF16 -> Q8S` (`KL = 0.0007`) to CUDA; fuse `hc_down_inject + hc_up_mix` via L2/threadgroup scratch to eliminate `21 MB` global `hc_xn` R+W. |
+| $B_{\text{lm}}$ | `417.2 MB` (`Q6_K`) | **`304.0 MB`** (`Q4_K`/`IQ4_XS` opt-in) or `417.2 MB` | `Q6_K` default (`KL = 0`); optional `IQ4_XS` `output.weight` on `<=16 GB` saves `113 MB/tok` (`\Delta\text{PPL} < 0.008`). |
+| $B_{\text{qsa}} + B_{\text{shexp}}$ | `357.5 MB` / `460.8 MB` | **`282.0 MB`** | Merge QSA `[q; k; v; idx_q; idx_k]` into one `[9728, 2048]` weight view (`5` launches -> `1`); fuse `shexp_gate` into `[257, 2048]` router (`LFUSE`). |
+| $B_{\text{state}}(T)$ | `125.8 MB` (`T=1`) / **`377–503 MB`** (`T=5`) | **`62.9 MB`** (`BF16` state, **`0 MB` verify ring!**) | **512-thread register-resident `gdn_step_t` + Bit-Exact Precomputed-$d_t$ Rank-1 Lazy Fold** (see §1.2 below). |
+| $B_{\text{kv}}(L)$ | `42 MB` (`10L × 2048 × BF16`) | **`22.3 MB`** (`kv_q8` default) / **`11.8 MB`** (`q4_0` Hadamard) | Wire `apple.coax`'s existing `kv_q8` (`group-32 int8 + f16 scale`, `\Delta\text{PPL} < 0.002`) + `FP16` `k_pool` (`-50%` scorer BW at 128K–256K). |
+| **Total $B_{\text{step}}(1)$** | **`2.54 GB`** / **`2.48 GB`** | **`2.02 GB`** (`M5/4090`) / **`1.58 GB`** (`4080`) | **`-20.5%` to `-36.3%` fewer DRAM bytes every single step.** |
+
+#### 1.2 Zero-DRAM Speculative GDN State: Bit-Exact Precomputed-$d_t$ Rank-1 Lazy Fold
+In Gated DeltaNet (`30` layers × `32` V-heads × `[128, 128]`), each token updates state $S_t \in \mathbb{R}^{128 \times 128}$ via a decayed **rank-1 outer product**:
+
+$$
+S_{t+1} = \gamma_t S_t + d_t k_t^\top, \qquad d_t = \beta_t (v_t - S_t k_t), \qquad o_t = \frac{1}{\sqrt{128}} S_{t+1} q_t
+$$
+
+Today, Psionic uses `128` threads (`4` warps, `8` TGs/head) and writes full `60 MiB` snapshots for every draft token (`240 MiB` written at `K=4` + `126 MiB` copied on rejection). Instead:
+1. **512-thread (`16`-warp) `gdn_step_t` (`1` TG per V-head, `32 × 30`):** Each of the `512` threads holds `32` state elements (`1` row of `32` `f32`s or `8` rows × `4` cols) permanently in registers across `t = 0 .. T-1`, fusing `conv1d + SiLU + L2-norm + recurrence + RMSNorm * SiLU(z)` into **1 launch/layer** (`-60` launches, `-60` barriers!).
+2. **Guaranteed $t=0$ Commit + Rank-1 Tuple Journal:** In `qwen4_step_mtp`, token $t = 0$ (`current_token`) was **already verified by the previous step** — it is 100% guaranteed accepted! Therefore, `gdn_step_t` writes **$S_1$** directly to `gdn_ssm_buf` at $t = 0$, continues evolving $S_2 \dots S_T$ **purely in registers (`0` DRAM state writes for $t \ge 1$!)**, and writes only the precomputed rank-1 vectors $(\gamma_t, k_t \in \mathbb{R}^{128}, d_t \in \mathbb{R}^{128})$ for $t = 1 \dots K$ (`30 × 32 × 257 × 4 B` = **`0.94 MiB/slot`**, fitting 100% in GPU L2 cache!).
+3. **Zero-ULP Lazy Fold on Next Step:** If $a = 0$ drafts are accepted, `gdn_ssm_buf` **already holds $S_1$** (`0` work!). If $a \in \{1..K\}$ drafts are accepted, the *next* step's `gdn_step_t` loads $S_1$ into registers, applies $a$ register outer products $S \leftarrow \gamma_m S + d_m k_m^\top$ (`0` `simd_sum` reductions needed because $d_m$ is already computed, and **0-ULP IEEE-754 bit-exact** to in-place verify!), and immediately steps the new batch. This eliminates **`377 MiB` of DRAM traffic**, **`568 MiB` of VRAM (`d_ring_gdn_state`)**, and **an entire command buffer + host wait**!
+
+#### 1.3 Hardware Arithmetic Efficiency (`cu_dp4a` + `QFUSE` on CUDA; `FMA` + `xprep` on Metal 4)
+- **CUDA (`sm_75..sm_120`):** Pre-quantize input activations `x` once per sublayer (fused into the epilogue of `hc_up_mix` and `moe_gu` — `QFUSE`) into `Q8_1` blocks `{half d, half sum, int8 qs[32]}` (`36 B`, **`3.55×` smaller activation reads** in L1!). Replace the 20-way FP32 `q4_dequant_chunk8` with dedicated per-format kernels (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_XS`, `IQ4_NL`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`) using:
+  - Coax `cu_dp4a(w_i8x4, x_i8x4, acc_i32)` (`1`-cycle 4-way INT8 MAC -> **`4×` fewer math instructions**),
+  - Factored zero-point subtraction `dl * float(dp4a_sum) - ml * x_block_sum`,
+  - `__shared__ uint64_t s_iq_grid[512]` (`4 KB` loaded once per CTA in `1` cycle instead of random global `d_grids` DRAM gathers on `IQ2_XS`/`IQ2_S`/`IQ3_XXS`!),
+  - `128-bit` `__ldg` (`uint4`) weight/activation loads + 5-instruction `__shfl_xor_sync` warp reductions (`0 KB` reduction smem, `0` barriers, `<= 48` registers -> **`75–100%` SM occupancy**!).
+- **Metal 4 (`M1–M5`):** Enable `#pragma METAL fp contract(fast)` (unlocking hardware 1-cycle `fma` across all `Q4_K`/`Q6_K`/`Q8S`/`GDN` loops), use `float4`/`uint4` loads (`am_load_u32x4`), and apply `xprep` pre-scaled activation bitplanes (`x_p4 = x * 16.0f`) + load-time 32-bit aligned `Q6_K` scale/quant split (`Q6_K` `210 B` odd stride -> aligned `qs_u32` + `scales_u32` views!) so `Q6_K` (`w_output` + `down_exps`) runs at full `u32x4` bandwidth (`271 -> 440+ GB/s`).
+
+#### 1.4 Memory-Tier Packing Theory (`0` PCIe / Unified-Swap Stalls Across 16 GB, 24 GB, 36 GB)
+
+| Subsystem Allocation (MiB) | **16 GB GPU** (`RTX 4080`: `15,937 MiB` usable)<br>*Repacked `UD-IQ3_XXS`/`IQ2_XS` + `Q4_K` GDN + `q4_0` KV @ **256K**!* | **24 GB GPU** (`RTX 3090/4090`: `24,100 MiB` usable)<br>*`UD-IQ4_XS` + `kv_q8` @ **256K**!* | **36 GB Mac** (`M3/M4 Pro/Max`: `~27,600 MiB` Metal working set)<br>*`UD-IQ4_XS` + `kv_q8` @ **256K**!* |
+| :--- | ---: | ---: | ---: |
+| **40L Trunk + `10,240` Experts** | `11,650 MiB` *(all 40L in VRAM, `0` PCIe offload!)* | `16,620 MiB` *(all 40L in VRAM!)* | `16,620 MiB` *(wired `< 70%` cap)* |
+| **20B Layer-1 PLE Table** | **`0 MiB` VRAM** (`11.0 GiB` host mmap + async H2D) | **`0 MiB` VRAM** (`11.0 GiB` host mmap) | **`0 MiB` wired** (`MADV_RANDOM` pageable mmap) |
+| **256K QSA KV + `FP16` `k_pool` (`11L`)** | **`1,760 MiB`** (Hadamard `q4_0` KV, elastic `--kv-grow` from 32K) | **`3,168 MiB`** (`kv_q8` group-32 INT8) | **`3,168 MiB`** (`kv_q8` group-32 INT8) |
+| **30L GDN State + Rank-1 Journal** | **`68 MiB`** (`F32` state + `4 MiB` rank-1 ring; **saves `564 MiB`!**) | **`68 MiB`** | **`68 MiB`** |
+| **Native `blk.40` MTP + `40.9K` `dvocab`** | **`520 MiB`** (`Q4_0` experts + `46 MiB` `Q4_0` `dvocab`) | **`540 MiB`** | **`540 MiB`** |
+| **Vision (`mmproj` 27L ViT)** | **`0 MiB` steady** *(delete `861 MiB` dead `d_mmproj_blob`; CPU/120s-evict)* | **`0 MiB` steady** *(120s idle-evicting GPU/CPU helper)* | **`0 MiB` steady** *(unmap/evict `1.68 GiB` F32 arena when idle)* |
+| **Graphs (`T=1..6`) + Scratch + Reserve** | `620 MiB` *(leaves **`1,319 MiB` free headroom**!)* | `950 MiB` *(leaves **`2,754 MiB` free**!)* | `750 MiB` *(total GPU **`21,146 MiB`**, zero macOS swap!)* |
+
+---
+
+### Axis 2 — Dispatch, Graph & Asynchrony Theory (Eliminate Bubbles & Host Tax)
+
+Every uncaptured launch or full-GPU barrier imposes a serialization tax $\tau_{\text{drain}} \approx 4\text{--}6\ \mu\text{s}$:
+
+$$
+\eta_{\text{sched}} = \frac{T_{\text{ideal}}}{T_{\text{ideal}} + N_{\text{barriers}} \tau_{\text{drain}} + N_{\text{host\_sync}} \tau_{\text{sync}} + T_{\text{cpu\_non\_overlapped}}}
+$$
+
+1. **Collapse Metal 4 Barriers from `657` to `< 175` per Step (`-2.5 to -3.2 ms/tok`):**
+   - **Fold `moe_hc_combine` into next layer's `hc_attn_norm`** (`q4k_moe_hc_combine_norm`, symmetric to `hc_ffn`): **`-40` launches, `-40` barriers**.
+   - **Fuse `hc_down_inject + hc_up_mix_q8s` (`1` kernel/sublayer) OR fuse `hc_combine_norm + hc_down_inject`:** **`-81` launches, `-81` barriers**.
+   - **Merge GDN `[qkv_gate; beta_alpha]` (`[12352, 2048]`) + single-kernel `gdn_step_t` (`conv + L2 + recurrence + norm_gate`):** **`-90` launches, `-90` barriers**.
+   - **Merge QSA `[q; k; v; idx_q; idx_k]` + fuse `attn_prep + ring_write + q_prep` + fuse `score + topk`:** **`-70` launches, `-30` barriers**.
+   - **Fuse `w_rt [257,2048]` + `moe_route_1` epilogue via atomic tile counter (eliminating the standalone 1-warp `K_MOE_ROUTE_1` launch + barrier!):** **`-40` launches, `-40` barriers**.
+   - **Double-Buffered Async Pipelining (`pm_submit_async`):** Submit trunk step $n$ asynchronously using GPU-side argmax/top-k sampling (`logits_mode = 3`), immediately gather PLE rows for speculative candidates or next turn on CPU while GPU executes layers `0..39`, and chain all `blk.40` draft steps inside **1 command buffer** (like `ergo-metal`'s `ergo_draft_tree_k7`, eliminating `4–5` `pm_wait` stalls per MTP cycle!).
+2. **Full-Model Per-Width CUDA Graphs (`T = 1..6` Trunk + `blk.40` Draft Graph):**
+   - **Capture `embed + blk.0` inside `decode_graph` too:** Because `d_ple_emb` depends *only* on `tokens[]` (not `blk.0`), launch `ple_stream` H2D *before* `decode_graph` and move `cuStreamWaitEvent(stream, ple_event)` inside the captured graph right before `blk.1` via an external event wait node (or pre-upload `8 KB` before `cuGraphLaunch` in `1.5 µs` over PCIe Gen4!).
+   - **Capture per-width graphs `s->verify_graphs[T]` for $T \in \{1, 2, 3, 4, 5, 6\}$ (`~25 MiB`/graph)** using dynamic device-buffer reads for `pos_base`, `past_len`, and persistent grid-stride MoE work counts (`*d_active_tiles`), reducing MTP cycle host launches from **`~1,380` to `2` `cuGraphLaunch` calls** (`-6.5 ms/cycle`!).
+
+---
+
+### Axis 3 — Speculative & Algorithmic Amplification Theory (Multiply Tokens per Memory Pass)
+
+#### 3.1 Exact Speculative Speedup Equation & Optimal Stopping Theorem on a `256`-Expert MoE
+For Qwen4's `256` routed experts with top-`8` selection, $T$ verify tokens activate $U(T) \approx 8 + 0.90 \cdot [256(1 - (31/32)^T) - 8]$ distinct experts per layer (`8.0` at $T=1$, `21.7` at $T=3$, `34.6` at $T=5$, `46.7` at $T=7$). Once dense/HC/LM-head multi-token execution uses `matmul2d` / `cu_dp4a` (`1.0×` weight reads, `0` ALU stall for $T \le 8$) and GDN uses zero-copy rank-1 lazy fold:
+
+$$
+\frac{C_{\text{verify}}(T)}{C_{\text{verify}}(1)} = 1 + \rho_{\text{moe}} \left(\frac{U(T)}{8} - 1\right), \qquad \text{where } \rho_{\text{moe}} = \frac{B_{\text{moe}}(1)}{B_{\text{step}}(1)} \approx \begin{cases} 0.265 & (\text{UD-IQ4\_XS}) \\ 0.210 & (\text{UD-IQ2\_XS / IQ3}) \end{cases}
+$$
+
+Look at the profound consequence: **when ALU collapse is fixed, `Cost_verify(5) / Cost_verify(1)` drops from `2.28×` today to $1 + 0.265(3.33) = \mathbf{1.88\times}$ on `IQ4_XS` and $1 + 0.210(3.33) = \mathbf{1.70\times}$ on `IQ2_XS`/`IQ3`**, while a `Q4_0` `blk.40` + `40.9K` `Q4_0` `dvocab` draft step reads only **`85.5 MB` (`0.042×` of `T=1`)**!
+
+**Theorem (Optimal Marginal Speculative Stopping Rule):** Given $j - 1$ drafted tokens with cumulative survival probability $P_{j-1} = \prod_{i=1}^{j-1} p_i$, expected tokens $E_{j-1} = 1 + \sum_{m=1}^{j-1} P_m$, and cycle byte cost $B_{j-1}$, drafting a $j$-th token with model confidence $p_j$ strictly increases expected `tok/s` if and only if:
+
+$$
+P_{j-1} \cdot p_j > E_{j-1} \cdot \frac{B_{\text{draft}} + B_{\text{moe}}(1)\frac{U(j+1) - U(j)}{8}}{B_{j-1}}
+$$
+
+- **Why this beats static `spec_min_p`:** On high-confidence code (`p_1 = 0.98, p_2 = 0.96 -> P_2 = 0.94`), step $j=3$ is profitable down to **$p_3 > 0.49$** (whereas today's `0.85` clamp kills it!). On uncertain prose (`p_1 = 0.40 -> P_1 = 0.40`), step $j=2$ requires **$p_2 > 0.76$**, automatically preventing wasted MoE fanout! Implementing this exact 5-line inequality on GPU inside `q4k_argmax_conf_s2` allows single-command-buffer GPU-chained drafting up to $K_{\max} = 6$ with **early-exit masked indirect launches (`grid = {0,1,1}`)** when the inequality fails!
+
+#### 3.2 Beyond-Strata Speculative Amplification (Three Multipliers Unique to Psionic + OpenAgents)
+1. **Top-2 Hybrid Tree Verification at Branch Points (`K5`/`K7` Dynamic Tree, Proven in `ergo-metal.c`):**
+   - Suppose at draft step $j=0$, `blk.40` produces top-1 token $t_1^{(1)}$ with $p_1 = 0.56$ and runner-up $t_1^{(2)}$ with $p_2 = 0.31$ (classic code branch: `return ` vs `if (`, or `const ` vs `let `). Adding $t_1^{(2)}$ as a 2nd tree child costs **zero extra `blk.40` launches** (it is already in `q4k_argmax_conf_s2`!) and adds $\Delta E = +0.31$ expected tokens for only $\Delta B / B \approx +0.17$ MoE fanout cost — a **net `+12%` throughput win on that step**! Extending QSA's causal check (`kernels.coax`) with an 8-bit ancestor mask `tree_mask: u64` (identical to `ergo_attn_tree_f32_fp16` in [ergo-metal.c](../../platform/ergo-metal.c#L2362-L2548)) and passing per-node `parent_slot` to GDN's register-resident `gdn_step_t` enables arbitrary `T <= 8` trees with **zero state copies**.
+2. **Workspace-Aware Agentic Suffix & AST Drafter (`0` GPU Bytes, `K = 6..8`):**
+   - Today's `suffix_draft_propose` ([qwen4-metal.c](../../platform/qwen4-metal.c#L3722)) only linearly scans the last `8,192` tokens of `s->live_tokens`. In OpenAgents coding turns, `60–85%` of emitted code/edits copy or modify identifiers, signatures, and lines from **read files, `<tool_response>` outputs, and recent turns beyond 8K**! Replacing the `8K` linear scan with an **O(1) open-addressed 3-gram + 4-gram hash table** indexed over the **entire session token buffer (`up to 256K`) + OpenAgents active file context** turns file edits and refactorings into `K = 6..8` zero-GPU-draft bursts (`>400 tok/s` on M5 Max, `>700 tok/s` on RTX 4080!).
+3. **Zero-Cost Deterministic XML Tool-Call Token Skipping (`12–22` Free Tokens per Tool Call):**
+   - Because [qwen4-serve.c](../../platform/qwen4-serve.c#L899-L938) already buffers `<tool_call>...</tool_call>` internally via `tool-parse.coax`, deterministic XML scaffolding requires **zero model sampling**:
+     - Upon emitting `<tool_call>` -> immediately batch-prefill `\n<function=` (`3–4` tokens) in the next verify pass!
+     - Once prefix bytes after `<function=` uniquely match one tool in `tools[]` (`sh` -> `shell`, `re` -> `read` vs `read_pdf`, `ed` -> `edit`, `gr` -> `grep`) -> force-append `<rest_of_name>>\n<parameter=` + (if single-required-param or disambiguated) `<param_name>>\n` (`5–9` tokens)!
+     - Upon emitting `\n</parameter>\n</` -> force-append `function>\n</tool_call><|im_end|>` (`6–8` tokens, immediate turn completion without another decode step!).
+4. **Honest Evaluation of EAGLE / Self-Speculative Early-Exit vs Native `blk.40`:**
+   - **Do NOT build layer-skipping self-speculation or train external EAGLE heads:** Qwen4 *already ships* a native trained NextN EAGLE-style fusion block (`blk.40`: `eh_proj([enorm(e); hnorm(h)]) -> QSA -> 256-expert MoE`) achieving `92.4%` step-1 greedy acceptance (`avg_accept = 0.924` at `K=1` measured in `--mtp-parity-test`!). Layer-skipping `8` trunk layers reads `8 × 60 = 480 MB` (`5.6×` heavier than `85.5 MB` `Q4_0` `blk.40`!) with *lower* acceptance (`<65%`). Investing in `Q4_0` `blk.40` + GPU-chained drafting + Top-2 tree strictly dominates.
+
+---
+
+### Axis 4 — Prefill, TTFT & Agentic Latency Theory
+
+#### 4.1 Compute Roofline & Unlocking Hardware Matrix Engines (`matmul2d` & `cu_mma`)
+At prefill chunk size $B = 512$, arithmetic intensity is $I(512) = \frac{2 \times 512}{0.5625\text{ B/wt}} \approx \mathbf{1,820\text{ FLOP/B}}$, far above the hardware ridge point ($\frac{38\text{ TFLOP/s}}{0.61\text{ TB/s}} \approx 62\text{ FLOP/B}$ on M5 Max; $\frac{97.5\text{ TFLOP/s}}{0.72\text{ TB/s}} \approx 135\text{ FLOP/B}$ on RTX 4080). Prefill is **100% compute/tiling-bound**:
+- **Metal 4 Neural Accelerators (`3,500–6,400 tok/s` on M5 Max):**
+  1. Add `am_matmul_q4k_bf16` and `am_matmul_q6k_bf16` to `METAL_TENSOR_RUNTIME` (mirroring `am_matmul_q8s_bf16` at [emit_c.cpp](../../../vendor/coax/src/emit_c.cpp#L10620), which **already hit `15.2 TFLOP/s` in our M5 Max profile**!) with `relaxed_precision = true` (`232 ms -> ~65 ms` per 512-token dense chunk!).
+  2. Replace `q4k_moe_group_batch` (`34.3 ms` serial scan) + `64`-padded `q4k_moe_mma_proj` (`372.3 ms`, `75%` zero-padding waste!) with a **3-kernel parallel radix histogram (`moe_hist -> moe_scan -> moe_place` in `< 0.4 ms`)** feeding adaptive **`16×64` / `32×64` / `64×64` `matmul2d` tiles** + fused `gate+up` activation load (`372 ms -> ~58 ms`!).
+- **CUDA Tensor Cores (`5,800–9,500 tok/s` on RTX 4080; `11,000–28,000 tok/s` on 4090/5090):**
+  1. Raise `Q4_MAX_BATCH` from `16` to **`256–512`** (`scratchpad_mb` grows by only `~95 MiB`).
+  2. Pre-convert activations `x` to `BF16` (`Q8_1` for `M <= 16`, `BF16` for `M >= 32`) and unpack quantized weight tiles in `__shared__` memory into **`cu_mma_bf16_16x8x16` (`mma.sync.aligned.m16n8k16.f32.bf16.bf16.f32`)** across both dense projections and histogram-grouped MoE experts!
+- **Query-Tiled QSA Sparse FlashAttention (`203.2 ms -> < 15 ms` per 512-token chunk):**
+  - Since consecutive queries $q_{4b}, q_{4b+1}, q_{4b+2}, q_{4b+3}$ in a 4-token QSA block share `>80%` of their selected top-512 4-token KV blocks, union the selected block list across `16` consecutive queries (`16 Q tokens × 16 GQA heads = 256 query rows`!) and run **tiled `matmul2d` / `cu_mma` FlashAttention** instead of `512` independent scalar gather loops (`10 GiB/chunk` KV reads -> `< 0.9 GiB/chunk`!).
+- **`blk.40` KV-Only Prefill (`-90%` `blk.40` Prefill Time):**
+  - For prompt positions `0 .. N - 2`, execute **only** `eh_proj -> hc_attn -> attn_k/v + idx_k_proj + pool` (`~18 MB` weights vs `580 MB` MoE!), running full `blk.40` (`QSA + MoE`) **only on the final token `N - 1`** to produce `mtp_h_nextn`!
+
+#### 4.2 Zero-TTFT Agentic Architecture in OpenAgents Desktop
+1. **Disk-Persisted Mmap System+Tool Prefix Snapshot (`5,600 ms -> < 120 ms` Cold Turn-1 TTFT):**
+   - Keyed by `SHA256(model_file_id + chat_template_ver + system_and_tools_tokens)` (`~3,000` tokens = `64.1 MiB` GDN/PLE state + `68.5 MiB` `BF16` KV or **`36.4 MiB` `kv_q8` KV** = **`~100.5 MiB`** file in `~/.openagents/cache/psionic/prefix-<hash>.bin`), `qwen4-local.ts` triggers background pre-prefill on sidecar boot (`bootAndPrewarm.ts` enabled for `psionic`!) and `mmap`s the snapshot on future launches — Turn 1 only prefills the user's `~30–100` message tokens (`< 40 ms`)!
+2. **Exact Whitespace-Preserving Tool-Turn Encoding (`100%` Snapshot-B Hit Rate):**
+   - Fix [chat-encode.coax](../../lib/qwen4/chat-encode.coax#L501-L519) (or record exact raw assistant token spans in `qwen4-serve.c`) so re-encoded `<think>\n...\n</think>\n\n<tool_call>` matches `Snapshot B` token-for-token — cutting tool-loop prefill from `~600–2,000` tokens down to **only `<tool_response>...</tool_response>` (`~50–250` tokens, `< 25 ms` TTFT!)**.
+3. **Instant Socket-Disconnect Steer Abort (`0` Wasted Tokens):**
+   - Poll `recv(fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT)` == `0` (and check `send_sse_event() < 0`) on every decode step in [qwen4-serve.c](../../platform/qwen4-serve.c#L1185-L1249), aborting within `< 5 ms` (`1` step) while keeping the valid prefix in `s->live_tokens` for the incoming steered turn!
+
+---
+
+### Axis 5 — Coax Compiler & Layout Co-Design Theory (Structural Moat Beyond Strata)
+
+#### 5.1 Minimal High-Leverage Coax Compiler & Stdlib Upgrades (`7` Clean Primitives, `< 350` LOC in `coax/`)
+1. **Enable `versioned_for` / Slice-Proved Bounds Elision on GPU in `--release` ([emit_c.cpp](../../../vendor/coax/src/emit_c.cpp#L3979)):** Allow `Emitter::versioned_for` on `device()` when `--release` is set (hoisting `1` view range check outside the `st` superblock loop instead of `80+` `coax_index` / `coax_err` branches inside the loop!).
+2. **GPU Fast-Contract Math Attribute / Profile ([emit_c.cpp](../../../vendor/coax/src/emit_c.cpp#L2025), [metal-host.m](../../platform/metal-host.m#L192), [qwen4-cuda-build.sh](../../platform/qwen4-cuda-build.sh#L86)):** Emit `#pragma METAL fp contract(fast)` under `COAX_METAL_FAST_MATH`, drop `precise::` on `exp`/`sqrt` in non-`#authority` compute kernels, and compile CUDA compute kernels with `--fmad=true --ftz=false --prec-div=false --prec-sqrt=false` (keeping `--fmad=false` only if a `#strict_ieee` pragma is requested).
+3. **CUDA Compute Intrinsics in `coax/lib/compute/mma.coax` + `emit_c.cpp:3002`:**
+   - `cu_dp4a(a: u32, b: u32, acc: s32) -> s32` -> inline PTX `"dp4a.s32.s32 %0, %1, %2, %3;"` (zero header deps, works in both NVRTC and `sm_75..sm_120` `.ptxb`!).
+   - `cu_shfl_xor_f32(v: f32, mask: u32) -> f32` & `cu_shfl_xor_s32` -> `__shfl_xor_sync(0xffffffffu, v, mask, 32)`.
+   - `cu_f16_to_f32(h: u32) -> f32` & `cu_f16_pair_to_f32` -> inline PTX `cvt.f32.f16`.
+   - `cu_ldg_u32x4(src: []u32, idx4: int, dst: &[4]u32)` & Metal `am_load_u32x4` -> 128-bit `__ldg(const uint4*)` / `*(device const uint4*)`.
+4. **Lift `CU_group_size`'s Ban on Warp Primitives Inside `for thread: 0..<T` ([compute.coax](../../../vendor/coax/coax/lib/compiler/compute.coax#L279-L282)):** Since `T` is already a multiple of `32`, admitting `cu_mma_bf16_16x8x16` and `cu_shfl_xor_*` inside uniform `for thread: 0..<T` blocks unlocks multi-warp shared-memory Tensor Core GEMMs and zero-smem `dp4a` reductions in pure Coax!
+5. **Run 32-Bit `struct Narrow` on `emit_cuda` + Raise `NARROW_BOUND` (`1<<20 -> 1<<30`):** Cuts CUDA integer register pressure in half (`64-bit -> 32-bit` loop/offset regs) and prevents large vocab/expert views (`>1M` elements) from falling off `_n32` on Metal!
+6. **Emit `const T * __restrict__` on Read-Only Views (`[]T`) & Coalesce Adjacent Barriers ([emit_c.cpp](../../../vendor/coax/src/emit_c.cpp#L3620-L3763), `L11439`):** Coax's borrow checker *already proves* read-only views never alias mutable views — emitting `device const T * __restrict__` (Metal) and `const T * __restrict__` (CUDA) unlocks compiler load hoisting for free, while eliding duplicate back-to-back `__syncthreads()`/`threadgroup_barrier` pairs cuts intra-kernel barrier stalls by `50%`.
+7. **Load-Time / Cached Device-Optimal Weight Repacking (`~/.openagents/cache/psionic/`):** Repacking odd-stride GGUF tensors (`Q6_K` `210 B`, `IQ2_XS` `74 B`, split `gate`/`up` experts) once into 128-bit warp-interleaved streams (cached via mmap on disk or done on GPU in `<150 ms` at load like `init_turbo_weights`) turns messy GGUF bit-unpacking into pure coalesced `uint4` streaming.
+
+#### 5.2 Psionic + OpenAgents Structural Moat Beyond Standalone Engines (e.g., Strata)
+Standalone CLI/server engines see only an opaque OpenAI HTTP socket. Psionic + Coax + OpenAgents uniquely control the **entire vertical stack**:
+1. **`#authority` Mathematically Proven Speculative & Rollback Policies (`mtp.coax`, `qsa.coax`):** Mutation-tested (`0` surviving mutants) verification of tree attention masks, rank-1 GDN lazy fold, and 5-subsystem prefix snapshots.
+2. **IDE/Agent State Co-Design:** Direct access to open workspace files, AST symbols, git diffs, and tool schemas powers the **Workspace-Aware N-Gram Drafter** and **Deterministic XML Tool-Call Token Skipper**, yielding `1.4×–1.8×` higher effective tokens/step on real coding tasks than any blind token-stream server can achieve.
+3. **Single-Source Multi-Vendor GPU Synthesis:** One Coax specification compiles to both **Apple Metal 4 (`matmul2d` + indirect command buffers)** and **zero-NVRTC 6-arch NVIDIA `.ptxb` (`sm_75..sm_120`)**.
+
+---
+
+## Part IV — Falsifiable Phased Master Plan (Ordered by ROI)
+
+### Phase 0 — Sub-Microsecond Hardware Telemetry & Benchmark Gate (`1–2 days`)
+- **Goal & Hypothesis:** Establish deterministic, automated single-command regression harnesses on Metal 4 and CUDA (`T=1`, `MTP K=1..6` code & prose, `pp4096`, `32K/128K` QSA, cold JIT/open, agentic tool-turn TTFT) with built-in per-kernel `PM_PASS_PROF` / `PC_PASS_PROF` (`CUevent`) counters.
+- **Exact Scope:**
+  - `psionic/platform/cuda-host.c`: Add `PC_PASS_PROF=1` `CUevent` per-kernel profiler (matching `metal-host.m:1011`).
+  - `psionic/platform/qwen4-cli.c`: Add `--bench-suite` outputting machine-readable JSON (`tok/s`, `achieved_gbps`, `verify_ms`, `draft_ms`, `ple_ms`, `vram_mib`).
+- **Verification & Kill Criteria:** Zero runtime overhead (`< 0.2%`) when `PC_PASS_PROF` is unset; `--test-quant-kernels` and `--mtp-parity-test` `PASS`.
+
+---
+
+### Phase 1 — Zero-Risk Server, Desktop Loop & Compiler Quick Wins (`3–4 days`)
+- **Goal & Hypothesis:**
+  - **OpenAgents Desktop Real-Turn Coding:** Metal 4 `~46 -> 105+ tok/s` (`2.3×`), RTX 4080 `~28 -> 115+ tok/s` (`4.1×`), Tool-Loop Turn-2+ TTFT `~1,200 ms -> < 65 ms`, CUDA cold `.ptxb` load `74.8 s -> < 2.0 s`, CUDA `--mmproj` VRAM `-861 MiB`.
+- **Exact Scope:**
+  1. **Coax/Build Math & `---` Shared-Array Cleanup:** Inject `#pragma METAL fp contract(fast)` in `qwen4-metal.c` / `emit_c.cpp`; switch `qwen4-cuda-build.sh` & `cuda-host.c` from `--fmad=false` to `--fmad=true` (verifying `QUANT_TEST_PASS` tolerances); add `= ---` to all temporary shared arrays in `kernels.coax` & `kernels-cuda.coax`.
+  2. **Default Greedy Local Coding Preset + GPU Top-K / Penalty-Aware Sampling:** Switch `psionicProviderPlugin.ts` local coding/tool defaults to `temperature: 0.0, repeat_penalty: 1.0`, and replace `248K` CPU `qsort` (`qwen4-cuda.c:3365`) and `248K` CPU float scans (`qwen4-metal.c:3920, 3973`) with a 2-stage GPU `top_k <= 64` + sparse penalty-token mask kernel so explicit creative (`temperature > 0`) + `repeatLevel` turns also run in `< 25 µs` on GPU **with `40.9K dvocab` enabled**!
+  3. **Port `76085831` Speculative Primitives to `qwen4-cuda.c`:** Port `40.9K` `dvocab`, `SuffixDrafter`, deferred `mtp_pend` (eliminating the eager 3rd `blk.40` pass), single-launch `q4_mtp_commit_state`, shrink `Q4_VERIFY_SLOTS` `9 -> 5` (`-252 MiB` VRAM), and delete dead `s->d_mmproj_blob` (`-861 MiB` VRAM!).
+  4. **Fix All 3 `qwen4-serve.c` / Desktop Agentic Bugs:**
+     - Preserve exact `<think>\n...\n</think>\n\n` whitespace in `chat-encode.coax` (`100%` Snapshot-B hits on tool loops!).
+     - Check `send_sse_event() < 0` + `recv(..., MSG_PEEK | MSG_DONTWAIT) == 0` in `qwen4-serve.c` decode loop (`< 5 ms` mid-stream steer abort!).
+     - Enable `qwen4Local` system+tools prefix prewarm + disk-mmap snapshot (`~/.openagents/cache/psionic/prefix-*.bin`).
+- **Verification & Parity Gate:** `--test-quant-kernels`, `--mtp-parity-test` (`exact_match=PASS`), `--prefix-cache-test` (`cosine=1.00000000`), live Desktop multi-turn tool call + mid-stream steer E2E.
+- **Kill Criteria:** If `--fmad=true` causes `> 1e-4` logit drift on `--qsa-parity-test` (`T=2048` sparse vs dense), scope `fmad` strictly to dot-product kernels while keeping `precise` on `imrope`/norms.
+
+---
+
+### Phase 2 — Coax GPU Primitives, Zero-DRAM Rank-1 GDN & Fused HC/Barrier Collapse (`1 week`)
+- **Goal & Hypothesis:**
+  - **Apple M5 Max:** `T=1` `68 -> 118+ tok/s`, Coding MTP `105 -> 185+ tok/s`.
+  - **NVIDIA RTX 4080:** `T=1` `72 -> 135+ tok/s`, Coding MTP `115 -> 215+ tok/s`.
+- **Exact Scope:**
+  1. **Coax Compiler Upgrades (`coax/src/emit_c.cpp`, `coax/src/compute.cpp`, `coax/lib/compiler/compute.coax`, `coax/lib/compute/{mma,apple}.coax`):**
+     - Enable `--release` `versioned_for` bounds-check hoisting on `device()`, `32-bit` `Narrow` pass in `emit_cuda` (`NARROW_BOUND = 1<<30`), `const __restrict__` read-only view pointers, adjacent barrier elision, and `cu_dp4a`, `cu_shfl_xor_{f32,s32}`, `cu_f16_to_f32`, `cu_ldg_u32x4` / `am_load_u32x4`.
+  2. **512-Thread Register-Resident `gdn_step_t` + Bit-Exact Precomputed-$d_t$ Rank-1 Lazy Fold (`kernels.coax`, `kernels-cuda.coax`, `qwen4-{metal,cuda}.c`):**
+     - Fuse `conv1d + SiLU + L2 + recurrence + RMSNorm*SiLU(z)` into 1 kernel (`32` TGs × `512` threads); write $S_1$ at $t=0$, log `FP32` $(\gamma_t, k_t, d_t)$ (`0.94 MiB/slot`) for $t=1..K$, fold `a` accepted outer products on next step (`0 MiB` `gdn_ssm_ring`, `0` commit command buffer, `0` ULP error!). Switch persistent `gdn_ssm_buf` to **`BF16` by default** (`KL < 0.0002`, `-62.9 MB/tok`, `--gdn-f32` override).
+  3. **Hyper-Connection & MoE Barrier Fusion:**
+     - Fold `moe_hc_combine` into `hc_attn_norm` (`q4k_moe_hc_combine_norm`, `-40` barriers); fuse `hc_down_inject + hc_up_mix_q8s` (`-81` barriers); port `Q8S` HC repack to CUDA (`-321 MB/tok` on BF16 GGUFs); overlap async CPU PLE gather with `blk.0` on Metal via `pm_submit_async`.
+- **Dependencies:** Coax stage-1 rebuild + `coax test coax/lib/compute/mma.coax --library` + `coax mutate --changed`.
+- **Verification & Parity Gate:** Bit-exact `S_t` parity test between rank-1 lazy fold and eager reference across 1,000 random speculative rejections; `--mtp-parity-test` `PASS`; Metal barrier count verified `< 180` via `PM_PASS_PROF=2`.
+- **Kill Criteria:** If 512-thread `gdn_step_t` exceeds `64` VGPRs/thread on `sm_89` or M5 Max (`maxTotalThreadsPerThreadgroup < 512`), tile as `2` TGs/head × `256` threads (`64` rows/TG, `16` regs/thread).
+
+---
+
+### Phase 3 — Per-Format `dp4a` / Vectorized Kernels, Per-Width Graphs & GPU-Chained `K=6` MTP (`1.5 weeks`)
+- **Goal & Hypothesis:**
+  - **NVIDIA RTX 4080 (`16 GB`):** `T=1` `135 -> 245+ tok/s`, Coding MTP `215 -> 420+ tok/s` (`8×` over `48.4` baseline!), `.ptxb` size `7.5 MB -> < 600 KB` (`< 1.0 s` cold JIT).
+  - **NVIDIA RTX 3090/4090 (`24 GB`, `UD-IQ4_XS`):** `T=1` `270–315 tok/s`, Coding MTP `460–540 tok/s` (surpassing Strata's `181.4` / `319.6 tok/s`).
+  - **Apple M5 Max:** `T=1` `118 -> 168+ tok/s`, Coding MTP `185 -> 285+ tok/s`.
+- **Exact Scope:**
+  1. **Specialized `cu_dp4a` + `QFUSE` (`Q8_1`) CUDA Kernel Suite (`kernels-cuda.coax`):**
+     - Dedicated zero-branch `dp4a` + `__shfl_xor_sync` + `uint4` kernels for `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q4_0`, `IQ4_XS`, `IQ4_NL`, and `__shared__`-LUT `IQ2_XS`, `IQ2_S`, `IQ3_XXS` (retaining `q4_dequant_chunk8` solely for rare fallback types), plus warp-parallel `route_and_plan_256x8` expert deduplication + `LFUSE` shared expert.
+     - Ship both a canonical fast 16 GB OpenAgents preset (`IQ2_XS`/`IQ3_XXS` experts + `IQ4_XS`/`Q4_K` trunk) and an automatic disk-cached first-load repack (`~/.openagents/cache/psionic/repack-*.bin`) converting stock `UD-IQ2_XS`'s `Q8_0`/`Q6_K` GDN, QSA, & `shexp` matrices to 128-bit warp-interleaved `Q4_K`/`IQ4_XS` (`B_step: 2.48 -> 1.58 GB` on 16 GB GPUs!).
+  2. **Metal 4 Multi-Token Verify Fix & `Q6_K` Aligned Repack (`kernels.coax`, `qwen4-metal.c`):**
+     - Fix `qwen4-metal.c:1141` (`proj16` preserved on large matrices), route `T = 4..8` dense & LM-head projections through `8×32` `simdgroup_matrix` / `matmul2d` (`Cost_verify(5)` dense time `11.7 ms -> 4.2 ms`, LM head `3.35 ms -> 1.25 ms`!), interleave `[gate; up]` expert rows, and split `Q6_K` `210 B` blocks into aligned `u32` arrays at load.
+  3. **Per-Width CUDA Graphs (`T = 1..6` incl. `embed + blk.0`) + 1-CmdBuf GPU-Chained `blk.40` Drafting + Optimal `p_crit(j)` Gate:**
+     - Chain up to `K = 6` `blk.40` draft steps in **1 command buffer / 1 CUDA Graph** with GPU-evaluated $P_{j-1} p_j > E_{j-1} (\Delta C_j / C_{j-1})$ early-exit indirect masks (`0` per-draft host syncs!).
+- **Verification & Parity Gate:** Multi-arch `.ptxb` build (`sm_75, 80, 89, 90, 100, 120`), `cuobjdump` check confirming `REG <= 64`, `STACK == 0`, `dp4a > 0` across all hot kernels; `--test-quant-kernels`, `--mtp-parity-test K=1..6` `PASS`; WikiText-2 PPL delta `< 0.015` on repacked 16 GB preset.
+- **Kill Criteria:** Any kernel exceeding `64` registers on `sm_89` or `STACK > 0` fails the build gate (`ptxas -v` CI check).
+
+---
+
+### Phase 4 — Neural Accelerator / Tensor Core Prefill (`3,000–15,000+ tok/s`) & 256K `kv_q8`/`q4_0` Tiers (`1 week`)
+- **Goal & Hypothesis:**
+  - **Prefill `pp4096`:** M5 Max `~600 -> 4,500–6,000+ tok/s`; RTX 4080 `847 -> 7,500+ tok/s`; RTX 4090 `-> 12,000+ tok/s`.
+  - **Long-Context 256K:** Fit `35B + 256K KV + MTP` cleanly in **16 GB VRAM** (`Hadamard q4_0`), **24 GB VRAM** (`kv_q8`), and **36 GB Mac** (`kv_q8`), with flat `170–305 tok/s` decode at `256K`.
+- **Exact Scope:**
+  1. **Metal 4 `matmul2d` (`am_matmul_q4k_bf16`, `am_matmul_q6k_bf16` w/ `relaxed_precision = true`) + CUDA `cu_mma_bf16_16x8x16` (`B = 256..512`)** for all dense projections.
+  2. **3-Pass Parallel Histogram MoE Prefill (`moe_hist -> moe_scan -> moe_place`)** with adaptive `16`/`32`/`64` M-tiles (eliminating `75%` padding waste and `34 ms` `q4k_moe_group_batch`).
+  3. **Query-Tiled QSA Sparse FlashAttention (`16`-query block union) + Warp-Radix Top-512 Selector + `blk.40` KV-Only Prefill (`0..N-2`).**
+  4. **Default `kv_q8` & Auto-16GB Walsh-Hadamard `q4_0` QSA KV Cache + `FP16` `k_pool` + Elastic `--kv-grow` (`32K` pages) + 120s Idle-Evicting `mmproj`:** Enable `kv_q8` (`26 MB/1K`) by default (`--kv-bf16` override) and auto-enable Hadamard `q4_0` KV (`14 MB/1K`) on `<=16 GB` GPUs when `ctx > 64K`.
+- **Verification & Parity Gate:** `--qsa-parity-test` (`>= 99.5%` block overlap, `64K` passkey retrieval `PASS` in `< 12 s` total!), `256K` passkey needle-in-a-haystack `PASS`, `kv_q8` KL-divergence `< 0.0015` (`\Delta\text{PPL} < 0.005`), Hadamard `q4_0` KL `< 0.008` (`\Delta\text{PPL} < 0.025`).
+- **Kill Criteria:** If `q4_0` KV degrades `256K` passkey accuracy below `99%` on any head, use `k8v4` (`int8` K for exact RoPE dot products + `q4_0` V, `2,464 MiB` at 256K).
+
+---
+
+### Phase 5 — Frontier Beyond-Strata: Top-2 Hybrid Tree, Workspace AST Drafter & XML Token Skipping (`1 week`)
+- **Goal & Hypothesis:** Push real OpenAgents coding/editing/tool-call loop throughput past **`350–420 tok/s` on M5 Max**, **`520–640 tok/s` on RTX 4080**, **`560–680 tok/s` on RTX 4090**, and **`1,000+ tok/s` on RTX 5090**.
+- **Exact Scope:**
+  1. **`#authority` Dynamic Top-2 Tree Speculation (`mtp.coax` + `kernels{,-cuda}.coax`):** Add 64-bit `tree_mask` to QSA + `parent_slot` indexing to register-resident `gdn_step_t`; spawn a 2nd branch from `blk.40` step `j` whenever runner-up $p^{(2)} > \Delta C / C \approx 0.18$ (`T <= 8`).
+  2. **O(1) Session + Workspace File-Context N-Gram Hash Drafter (`qwen4-serve.c` + `psionicProviderPlugin.ts`):** Maintain a rolling `64K`-bucket 3/4-gram hash table over all `live_tokens` + recently read workspace files (`0` GPU draft cost, `K = 6..8`).
+  3. **Deterministic Qwen4 XML Tool-Call Token Skipping (`tool-parse.coax` + `qwen4-serve.c`):** Auto-inject `\n<function=`, unambiguous tool/parameter name completions from `tools[]` JSON schema, and `</function>\n</tool_call><|im_end|>` inside the verify batch.
+- **Verification & Parity Gate:** `#authority` mutation gate (`coax mutate psionic/lib/qwen4/mtp.coax --changed origin/main` = `0` surviving mutants), bit-exact greedy tree-vs-`T=1` parity test, and live OpenAgents Desktop multi-file edit + tool-call benchmark.
+- **Kill Criteria:** Tree branching automatically disables on steps where $p^{(1)} > 0.82$ (linear chain optimal) or $p^{(1)} + p^{(2)} < 0.35$ (high-entropy prose).
+
+---
+
+## Part V — "What NOT to Waste Time On" (Quantitative Anti-Roadmap)
+
+1. **Do NOT Hand-Write `.cu` or `.metal` Sidecar Kernels Outside Coax:** Every missing instruction (`dp4a`, `__shfl_xor_sync`, `__ldg` `uint4`, `contract(fast)`, `versioned_for`) requires **`< 350` lines in `coax/src/emit_c.cpp` + `compute.cpp`** and permanently upgrades *every* model in Psionic (`Qwen4`, `Inkling`, `Ergo`) while keeping `#authority` CPU testability intact.
+2. **Do NOT Offload/Stream MoE Experts Over PCIe on 16 GB or 24 GB GPUs:** Even PCIe 4.0 ×16 (`~24 GB/s` sustained) streaming `332 MB/tok` of active experts caps `T=1` at `~72 tok/s` (`13.8 ms` PCIe floor!) and breaks CUDA Graph capture via host-pinned ID syncs. Our Axis 1.4 packing table fits **100% of all `10,240` experts in VRAM** even at `256K` context on a 16 GB RTX 4080!
+3. **Do NOT Move the `20B` Layer-1 PLE Table into GPU VRAM (Even on 128 GB Macs or 32 GB 5090s):** `per_layer_token_embd` is `11.0–13.4 GiB`, yet a single token reads only `16 × 128 × 4 B = 8 KB` (`0.00006%` of the table!). Overlapped with `blk.0`, async H2D of `8 KB` takes **`< 1.5 µs` (`< 0.05%` of step time)** while saving `11–13.4 GiB` of wired RAM/VRAM!
+4. **Do NOT Build Wide (`T = 16..64`) Medusa / Sequoia Speculative Trees:** On a dense model, $T=32$ tree verify is nearly free; on Qwen4's `256`-expert top-`8` MoE, $T = 32$ activates $256(1 - (31/32)^{32}) = \mathbf{163\text{ experts/layer}}$ (**`20.4×` MoE DRAM bytes = `+11 GB` per verify pass!**), making verification `5×–6×` slower than `T=1` and causing a **net slowdown**! Keep $T \le 8$ (`K <= 6` or narrow Top-2 `K5`/`K7` tree).
+5. **Do NOT Quantize GDN Recurrent State Below `BF16`/`FP16` (e.g., `INT8`/`INT4` SSM State):** Across `30` layers, `BF16` GDN state is already only **`30 MiB` (`60 MB/tok` R+W = `< 3%` of `B_step`)**. Compressing `30 MiB` to `INT8` saves `< 0.05 ms/tok` (`< 1.2%`) while introducing cumulative rounding drift across 100K+ recurrent steps.
+6. **Do NOT Train or Ship External Draft Models (Standalone `0.5B` Drafter or Layer-Skip Self-Speculation):** A standalone `0.5B` `Q4` draft model reads `~300 MB/draft` (`3.5×` heavier than `85.5 MB` `Q4_0` `blk.40`), requires its own 24-layer KV cache, and has *lower* acceptance than Qwen4's co-trained `blk.40` NextN head (`92.4%` step-1 acceptance).
+7. **Do NOT Use CUDA Dynamic Parallelism (`cudaLaunchDevice` / `-rdc=true` / `libcudadevrt`) for Indirect MoE Grids:** `-rdc=true` breaks standalone zero-Toolkit `.ptxb` driver JIT loading (`cuModuleLoadData`) and adds `~15–25 µs` device-launch latency per layer (`+0.8 ms/tok`). A **persistent grid-stride CTA loop reading `*d_active_tiles` in global L2** works inside standard CUDA Graphs on every driver (`sm_75..sm_120`) with `0 µs` launch overhead.
