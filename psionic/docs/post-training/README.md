@@ -12,6 +12,7 @@ Architecture, repository layout, book audit, mathematical reference, and Cloud T
 | **[guide.md](guide.md)** | **The Complete Field Guide to Modern Post-Training:** end-to-end stage taxonomy (Midtraining/CPT → Cold-Start SFT → Preference/DPO → RLVR → Verifier-Anchored Judges → `GKD`/`MOPD`/Self-Distillation → MTP Realignment → Quantization & Promotion), data/masking/packing rules, `canonical_lora` & `MoE-LoRA`, AdamW vs. Muon, RPO/DPO/IPO/SimPO/KTO, GRPO/Dr.GRPO/DAPO/GSPO/CISPO + `Keep Routing` & `Keep Sampling Mask`, `<think>` effort control, calibration gates, and a 14-mode debugging playbook. |
 | **[agentic-harnesses-and-scale.md](agentic-harnesses-and-scale.md)** | **Post-Training Agents, Harnesses, Sandboxes & Async RL at Scale:** 5-rung agentic curriculum (`Model` vs. `Scaffolding` vs. `Harness`), multi-harness rotation to prevent format/context/control-flow lock-in, wire-level black-box `CaptureProxy` + call-DAG `TrainingTrace` reconstruction across context compaction/sub-agents, 1-sandbox-per-rollout isolation, correctness-gated tool-efficiency rewards, and the 7-axis disaggregated async RL architecture (per-token `model_version`, `TIS+OPSM`, sub-ms `MoE-LoRA` sync, Prefix-Resume). |
 | **[tpu-qwen4.md](tpu-qwen4.md)** | **Post-Training Qwen 4 (`qwen4exp`) on Cloud TPUs:** exact Apache-2.0 `Qwen4-35B-A3B` `56.8B`-parameter (`~35.05B` trunk + `20.48B` PLE + `0.86B` MTP + `0.45B` vision) memory & byte accounting, Safetensors ↔ PJRT ↔ GGUF v3 round-trip pipeline, `v6e`/`v5p`/`v7x` 90%-HBM slice sizing across LoRA / full-trunk / sparse-PLE regimes, `FSDP × EP` sharding for `256×256` MXUs, subsystem StableHLO/Mosaic VJPs, disaggregated TPU rollout + trainer async RLVR, `MOPD` consolidation, and Milestones M0–M5. |
+| **[desktop-coding-agent-plan.md](desktop-coding-agent-plan.md)** | **OpenAgents Desktop Coding Agent Plan (`OpenCode` SDK + `psionic-qwen4-serve`):** Phase 0 server/harness upgrades (abort-on-disconnect, 4-slot LRU prefix cache, adaptive `reasoning_effort`, `tool_choice`, built-in `TrainingTrace` capture, runtime `MoE-LoRA` hot-load), **Terminal-Bench 2.0** + `oa-desktop-bench` promotion gates, verbatim Gemini API / GCP §17.a–b ToS audit, the 4-stream Apache-2.0 data factory (privileged self-distillation on `Qwen4 @ xhigh`), co-zoned GCE CPU sandbox pool, and 3-specialist `MOPD` roadmap. |
 
 Related target & runtime specifications:
 - **[Qwen 4 (`qwen4exp`) Target Survey & Runtime Status](../targets/qwen4.md)** — `psionic/lib/qwen4/` `#authority` specs and `psionic-qwen4-{serve,cli}` Metal 4 / CUDA inference runtimes.
@@ -73,7 +74,8 @@ psionic/
 │   │   ├── README.md                  #     Master index, book audit & repository layout contract
 │   │   ├── guide.md                   #     Comprehensive reference on modern post-training methods
 │   │   ├── agentic-harnesses-and-scale.md # Multi-harness RL, CaptureProxy, sandboxes & async RL
-│   │   └── tpu-qwen4.md               #     Cloud TPU post-training spec & roadmap for Qwen 4 (qwen4exp)
+│   │   ├── tpu-qwen4.md               #     Cloud TPU post-training spec & roadmap for Qwen 4 (qwen4exp)
+│   │   └── desktop-coding-agent-plan.md #   Effect Desktop (OpenCode + qwen4-serve), eval & data factory
 │   └── targets/
 │       ├── qwen4.md                   # ◄── Qwen 4 (qwen4exp) architecture & runtime target survey
 │       └── tpu.md                     #     Cloud TPU PJRT runtime, quotas & Ergo 1.1T inference spec
@@ -126,3 +128,4 @@ psionic/
 2. Read **[agentic-harnesses-and-scale.md](agentic-harnesses-and-scale.md)** for multi-turn agentic RL, preventing single-harness lock-in, wire-level `CaptureProxy` call-DAG trace reconstruction, 1-sandbox-per-rollout isolation, and disaggregated async RL systems design.
 3. Read **[../targets/qwen4.md](../targets/qwen4.md)** for a concise reference on Apache-2.0 `Qwen4-35B-A3B` (`qwen4exp`) as implemented in `psionic/lib/qwen4/` and `psionic/platform/qwen4-*`.
 4. Read **[tpu-qwen4.md](tpu-qwen4.md)** for the concrete Cloud TPU memory budgets, `FSDP × EP` sharding topology, subsystem backward graphs, PLE/QSA/MTP training treatments, and Milestones M0–M5 to execute our first Qwen 4 post-training runs on `v6e`, `v5p`, and `v7x`.
+5. Read **[desktop-coding-agent-plan.md](desktop-coding-agent-plan.md)** for the concrete OpenAgents Effect Desktop (`OpenCode` SDK + `psionic-qwen4-serve`) Phase 0 upgrades, Terminal-Bench 2.0 + `oa-desktop-bench` evaluation harness, verbatim Gemini/GCP ToS audit, and 4-stream Apache-2.0 data factory.

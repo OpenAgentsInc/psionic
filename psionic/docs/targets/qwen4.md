@@ -41,3 +41,4 @@ Qwen 4 is the inaugural target for Psionic's Cloud TPU post-training stack (`Sta
 - **[Complete Field Guide to Modern Post-Training](../post-training/guide.md)**
 - **[Agentic Harnesses, Sandboxes, Capture Proxies & Async RL at Scale](../post-training/agentic-harnesses-and-scale.md)**
 - **[Post-Training Qwen 4 (`qwen4exp`) on Cloud TPUs](../post-training/tpu-qwen4.md)** — `FSDP × EP` sharding, `v6e`/`v5p`/`v7x` HBM budgets, `MoE-LoRA` vs. full-trunk vs. sparse-PLE regimes, `GSPO` + MoE Routing Replay RLVR, `blk.40` MTP realignment, and GGUF v3 round-trip export.
+- **[OpenAgents Desktop Coding Agent Plan (`OpenCode` + `psionic-qwen4-serve`)](../post-training/desktop-coding-agent-plan.md)** — Phase 0 `qwen4-serve` upgrades, Terminal-Bench 2.0 benchmarking, Apache-2.0 data factory, and 3-specialist `MOPD` consolidation.

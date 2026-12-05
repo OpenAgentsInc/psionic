@@ -12,7 +12,7 @@ Agentic post-training breaks down quickly when "agent", "harness", and "environm
 | --- | --- | --- |
 | **Model** | Stateless function mapping `(tokens, multimodal embeddings, positions)` to next-token logits. Has no memory or loop across calls on its own. | `Qwen4-35B-A3B`, `Ergo 1.1T`, `Inkling 2 Mini`, `Olmicro` (`psionic/lib/qwen4/`, `psionic/lib/ergo/`). |
 | **Scaffolding** | The *behavior-defining context contract* presented to the model: system prompt, tool schemas, `<think>` effort controls, `<tool_call>` grammar, skills, and context compaction format. | `qwen4/chat-encode.coax`, `qwen4/tool-parse.coax`, skill prompts, and system templates. |
-| **Harness** | The *execution loop* around the model: invokes inference, parses `<tool_call>` blocks, executes tools, handles timeouts/retries, compacts history, and decides when the episode stops. | OpenAgents Coder (`books/coder/`), Claude Code, Codex, OpenCode, Pi, Mini-SWE-Agent, Terminus 2. |
+| **Harness** | The *execution loop* around the model: invokes inference, parses `<tool_call>` blocks, executes tools, handles timeouts/retries, compacts history, and decides when the episode stops. | **OpenAgents Effect Desktop (`@opencode-ai/sdk` / OpenCode over `psionic-qwen4-serve`)**, Claude Code, Codex, Mini-SWE-Agent, Pi, Terminus 2. |
 | **Agent & Policy** | **Agent = Model + Scaffolding + Harness.** The **Policy** $\pi(a \mid s)$ is the resulting action distribution induced *jointly* by model weights and the surrounding scaffold/harness. | Changing the harness around fixed weights shifts SWE-bench resolve rates by **13+ points** and can flip model rankings! |
 | **Four-Layer "Environment" Stack** | 1. **Task + Verifier** (instruction, repo fixture, sound checker)<br>2. **Interaction Contract** (white-box step API or black-box capture proxy)<br>3. **Sandbox** (isolated container / microVM per rollout)<br>4. **Async Rollout + Trainer Runtime** | Harbor-compatible task bundles + Coax 3-way admitted checkers + ephemeral/resumable sandboxes + disaggregated TPU Rollout & Trainer slices. |
 
@@ -42,7 +42,7 @@ Training an agent inside a single fixed harness teaches the model *that harness'
 Frontier open-weight agent recipes (`Inkling`, `LFM2.5`, `Kimi K3`, `Qwen3-Coder-Next`, `OpenForgeRL`, `FineEnvs`) converge on four concrete rules that Psionic adopts for Qwen 4 agentic post-training:
 
 1. **Rotate harnesses across tasks, NOT inside a GRPO group:**
-   - Sample a harness $H \in \{\text{OpenAgents Coder}, \text{OpenCode}, \text{Claude Code}, \text{Codex}, \text{Mini-SWE-Agent}, \text{Pi}\}$ per prompt group, and run all $G$ rollouts of that prompt under the **same harness $H$**.
+   - Sample a harness $H \in \{\text{OpenCode (OpenAgents Desktop primary)}, \text{Claude Code}, \text{Codex}, \text{Mini-SWE-Agent}, \text{Pi}\}$ per prompt group, and run all $G$ rollouts of that prompt under the **same harness $H$** (see [`desktop-coding-agent-plan.md`](desktop-coding-agent-plan.md)).
    - Keeping $H$ fixed within the $G$-rollout group ensures group-relative advantages $\hat{A}_i$ compare *better vs. worse actions*, never *easier vs. harder harnesses*!
 2. **Randomize tool schemas & scaffold phrasing on white-box tasks (`Inkling` rule):** Vary tool ordering, parameter naming conventions, and system-prompt boilerplate across episodes so adapters generalize zero-shot to custom user scaffolds.
 3. **Budget by supervised/processed tokens, NOT optimizer step count:**
@@ -58,7 +58,7 @@ There are two complementary ways to connect an agent loop to Psionic's RLVR / `G
 
 ### 3.1 White-Box Path (Trainer Owns the Loop)
 - The rollout worker calls `qwen4_prefill` / `qwen4_step_mtp` (or TPU batched decode), parses `<tool_call>` via `qwen4/tool-parse.coax`, executes `step(action)` against an HTTP/IPC sandbox server, appends `<tool_response>` tokens directly to the live token buffer (with `loss_mask = 0` and KV/GDN/PLE prefix preserved in memory!), and continues generation.
-- **Pros:** Zero re-prefill waste, exact 5-subsystem prefix continuity, simplest debugging. Best for high-throughput math, `coax check/test/mutate`, and OpenAgents-native Coder training.
+- **Pros:** Zero re-prefill waste, exact 5-subsystem prefix continuity, simplest debugging. Best for high-throughput math and standalone `coax check/test/mutate` RLVR.
 
 ### 3.2 Black-Box Capture Proxy Path (Training Through Unmodified External Harnesses)
 When training through external shipped binaries (`Claude Code`, `Codex`, `OpenCode`, `Pi`, `Harbor` agents) whose loop we do not own (`Agent Lightning`, `Polar`, `OpenEnv RFC 006`):
