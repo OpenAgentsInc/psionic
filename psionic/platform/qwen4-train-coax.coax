@@ -1,0 +1,103 @@
+// Zero-Python C-ABI bundle for Qwen4-35B-A3B Cloud TPU loader & post-trainer
+// (Issue #1184 Milestones M3 + M4, psionic/platform/tpu-qwen4-loader.c and
+// psionic/platform/qwen4-tpu-train.cc).
+//
+// Aggregates #authority modules into one generated C header + object file:
+//   - safetensors-bridge.coax : All 8 Qwen4 parameter groups, A_log <-> ssm_a,
+//                               3D TPU ragged_dot MoE packing, & rsLoRA / --lora GGUF v3
+//   - ple.coax                : Layer-2 (blk.1) 3-gram rolling hash & PLE forward
+//   - post-train/mod.coax     : ATIF trace-dag, pack-doc isolation, & ExposureLedger
+//   - post-train/gspo-mopd.coax: Dr.GRPO/GSPO + TIS + OPSM + Keep Routing (R3) + MOPD KL
+//   - tpu/beacon.coax         : Cloud TPU HBM admission, NIP-PYLON v1 beacon, & spend-guard
+//   - gguf-inspect.coax       : Zero-tensor GGUF v3 header & adapter extent admission
+#load "../lib/qwen4/safetensors-bridge.coax";
+#load "../lib/qwen4/ple.coax";
+#load "../lib/post-train/mod.coax";
+#load "../lib/post-train/gspo-mopd.coax";
+#load "../lib/tpu/beacon.coax";
+#load "../lib/gguf-inspect.coax";
+
+#test "qwen4-train-coax exports canonical SHA-256 hex, Qwen4-35B-A3B hparams, and ATIF proto spec" {
+    hex: [64] u8;
+    empty: [1] u8;
+    #assert tpu_sha256_hex(empty[0..<0], hex[..]);
+    #assert cast(string) hex[..] == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    #assert !tpu_sha256_hex(empty[0..<0], hex[0..<63]);
+
+    abc := [3] u8.[cast(u8) 'a', cast(u8) 'b', cast(u8) 'c'];
+    #assert tpu_sha256_hex(abc[..], hex[..]);
+    #assert cast(string) hex[..] == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    hp := q4_default_hparams_35b_a3b(true);
+    #assert hp.n_layer == 40 && hp.n_layer_nextn == 1 && hp.n_vocab == 248320 && hp.ple_rows == 160003584;
+    inv := q4_checkpoint_inventory(hp);
+    #assert inv.status == Q4BridgeStatus.ok && inv.gguf_tensor_count == 912;
+
+    spec := q4_default_atif_proto_spec(false, true);
+    #assert spec.im_start == 248045 && spec.im_end == 248046 && spec.think_open == 248068 && spec.think_close == 248069;
+    #assert spec.tool_call_open == 248058 && spec.tool_call_close == 248059 && spec.prefill_think_open && !spec.effort_off;
+}
+
+// Export canonical lowercase SHA-256 hex helper matching psionic/platform/tpu-pylon-beacon.h.
+tpu_sha256_hex :: (data: [] u8, hex: [] u8) -> bool #export_c #effects(all) {
+    if hex.count != 64 { return false; }
+    state: [SHA_STATE_BYTES] u8;
+    status := sha256_init(state[..]);
+    chunk: [256] u8;
+    at := 0;
+    while at < data.count {
+        n := data.count - at;
+        if n > 256 { n = 256; }
+        for i: 0..<n { chunk[i] = data[at + i]; }
+        status |= sha256_update_checked(state[..], chunk[0..<n], false);
+        at += n;
+    }
+    sum: [32] u8;
+    status |= sha256_final_checked(state[..], sum[..], false);
+    if status != SHA_OK { return false; }
+    digits := "0123456789abcdef";
+    for i: 0..<32 {
+        hex[2 * i] = digits[sum[i] >> 4];
+        hex[2 * i + 1] = digits[sum[i] & 15];
+    }
+    return true;
+}
+
+// Export canonical Qwen4-35B-A3B hyperparameters (with optional blk.40 NextN MTP) to C/C++.
+q4_default_hparams_35b_a3b :: (enable_mtp: bool) -> Qwen4Hparams #export_c #effects(all) {
+    hp := qwen4_hparams_35b_a3b();
+    if enable_mtp {
+        hp.n_layer_nextn = 1;
+        hp.is_recurrent[hp.n_layer] = false;
+        hp.compress_ratios[hp.n_layer] = QWEN4_35B_COMPRESS_RATIO;
+    }
+    return hp;
+}
+
+// Export GGUF/checkpoint hyperparameter admission to C/C++.
+q4_admit_hparams_c :: (hp: Qwen4Hparams) -> Qwen4AdmitPlan #export_c #effects(all) {
+    return qwen4_admit_gguf(3, true, qwen4_single_shard_35b(), hp);
+}
+
+// Export canonical Qwen4-35B-A3B special-token protocol spec for ATIF td_hygiene_gate.
+q4_default_atif_proto_spec :: (effort_off: bool, prefill_think_open: bool) -> TdProtoSpec #export_c #effects(all) {
+    return TdProtoSpec.{
+        im_start = 248045,
+        im_end = 248046,
+        role_system = 8948,
+        role_user = 872,
+        role_assistant = 77091,
+        role_tool = 14172,
+        newline = 198,
+        think_open = 248068,
+        think_close = 248069,
+        tool_call_open = 248058,
+        tool_call_close = 248059,
+        tool_resp_open = 248060,
+        tool_resp_close = 248061,
+        tool_result_open = 248062,
+        tool_result_close = 248063,
+        effort_off = effort_off,
+        prefill_think_open = prefill_think_open
+    };
+}
