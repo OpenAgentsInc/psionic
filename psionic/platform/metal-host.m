@@ -851,15 +851,21 @@ PmStatus pm_launch(PmBatch batch, PmKernel kernel, int64_t items, int lanes, int
     return PM_OK;
 }
 
-PmStatus pm_launch_indirect(PmBatch batch, PmKernel kernel, int64_t max_items,
-                            PmBuffer indirect_buf, int64_t indirect_offset, int lanes,
-                            const PmArg *args, int count) {
+PmStatus pm_launch_indirect_block(PmBatch batch, PmKernel kernel, int64_t max_items,
+                                  PmBuffer indirect_buf, int64_t indirect_offset, int lanes, int block,
+                                  const PmArg *args, int count) {
     PmBatchImpl *b = (PmBatchImpl *)batch;
     PmKernelImpl *k = (PmKernelImpl *)kernel;
     PmBufImpl *ibi = (PmBufImpl *)indirect_buf;
-    if (!ibi || max_items < 0 || lanes <= 32 || lanes % 32 != 0 || lanes > 1024 || count < 0 || count > 32) {
+    int tptg = (lanes > 32) ? lanes : (block > 0 ? block : 128);
+    if (!ibi || max_items < 0 || !(lanes == 1 || lanes == 32 || (lanes > 32 && lanes % 32 == 0)) ||
+        tptg < 32 || tptg % 32 != 0 || tptg > 1024 || count < 0 || count > 32) {
         note("malformed indirect launch");
         return PM_ARGUMENT;
+    }
+    if ((NSUInteger)tptg > k->max_threads) {
+        tptg = (int)(k->max_threads / 32 * 32);
+        if (tptg < 32 || lanes > 32) { note("indirect threadgroup exceeds pipeline limit"); return PM_ARGUMENT; }
     }
     if (max_items == 0) return PM_OK;
     uint8_t stack_bytes[8 + 32 * 16];
@@ -927,7 +933,7 @@ PmStatus pm_launch_indirect(PmBatch batch, PmKernel kernel, int64_t max_items,
             m4_fn_set_addr(m4_at[sl], @selector(setAddress:atIndex:), m4_arg_gpu[sl] + (uint64_t)ring_off, 0);
             id<MTL4ComputeCommandEncoder> enc4 = (id<MTL4ComputeCommandEncoder>)enc;
             [enc4 dispatchThreadgroupsWithIndirectBuffer:(ibi->gpu_addr + (uint64_t)indirect_offset)
-                                   threadsPerThreadgroup:MTLSizeMake((NSUInteger)lanes, 1, 1)];
+                                   threadsPerThreadgroup:MTLSizeMake((NSUInteger)tptg, 1, 1)];
         }
         return PM_OK;
     }
@@ -936,8 +942,15 @@ PmStatus pm_launch_indirect(PmBatch batch, PmKernel kernel, int64_t max_items,
     id<MTLBuffer> ibuf = (__bridge id<MTLBuffer>)ibi->buf;
     [(id<MTLComputeCommandEncoder>)enc dispatchThreadgroupsWithIndirectBuffer:ibuf
                                                          indirectBufferOffset:(NSUInteger)indirect_offset
-                                                        threadsPerThreadgroup:MTLSizeMake((NSUInteger)lanes, 1, 1)];
+                                                        threadsPerThreadgroup:MTLSizeMake((NSUInteger)tptg, 1, 1)];
     return PM_OK;
+}
+
+PmStatus pm_launch_indirect(PmBatch batch, PmKernel kernel, int64_t max_items,
+                            PmBuffer indirect_buf, int64_t indirect_offset, int lanes,
+                            const PmArg *args, int count) {
+    if (lanes <= 32) { note("malformed indirect launch"); return PM_ARGUMENT; }
+    return pm_launch_indirect_block(batch, kernel, max_items, indirect_buf, indirect_offset, lanes, lanes, args, count);
 }
 
 PmStatus pm_submit_async_after(PmBatch batch, uint64_t wait_ticket, uint64_t *ticket, int *slot_out) {

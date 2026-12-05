@@ -97,6 +97,10 @@ PmStatus pm_launch(PmBatch batch, PmKernel kernel, int64_t items, int lanes, int
 PmStatus pm_launch_indirect(PmBatch batch, PmKernel kernel, int64_t max_items,
                             PmBuffer indirect_buf, int64_t indirect_offset, int lanes,
                             const PmArg *args, int count);
+/* Indirect threadgroup launch supporting both group (lanes > 32) and warp/lane-1 (lanes <= 32, threadsPerThreadgroup = block) kernels. */
+PmStatus pm_launch_indirect_block(PmBatch batch, PmKernel kernel, int64_t max_items,
+                                  PmBuffer indirect_buf, int64_t indirect_offset, int lanes, int block,
+                                  const PmArg *args, int count);
 PmStatus pm_wait(PmBatch batch, double *gpu_seconds);
 
 /* Metal 4 double-buffered async submission (overlap CPU encoding of step t+1 with GPU execution of step t). */
