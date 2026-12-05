@@ -1,6 +1,6 @@
 # Psionic
 
-**Psionic** — pure-Coax ML inference & training engine (Metal 4 / CUDA / CPU), Pylon compute-mesh protocols, local OpenAI-compatible serving (`psionic-inkling-serve`, `psionic-ergo-metal`), and the Psionic Book.
+**Psionic** — pure-Coax ML inference & training engine (Metal 4 / CUDA / Cloud TPU PJRT / CPU), Pylon compute-mesh protocols, local OpenAI-compatible serving (`psionic-qwen4-serve`, `psionic-inkling-serve`, `psionic-ergo-metal`), and the Psionic Book.
 
 ## Quick Start
 
@@ -23,7 +23,7 @@ python3 psionic/tests/book.py
 
 ## Repository Layout
 
-- `psionic/` — Core tensor/autodiff/training/inference/serving/mesh/robotics Coax libraries (`lib/`), GPU kernels (`kernels/`), native Metal/CUDA/CPU platform shims & build scripts (`platform/`), examples (`examples/`), tests (`tests/`), fixtures (`fixtures/`), and docs (`docs/`).
+- `psionic/` — Core tensor/autodiff/training/post-training/inference/serving/mesh/robotics Coax libraries (`lib/`), GPU kernels (`kernels/`), native Metal/CUDA/TPU/CPU platform shims & build scripts (`platform/`), examples (`examples/`), tests (`tests/`), fixtures (`fixtures/`), and architecture & [post-training docs](psionic/docs/post-training/README.md) (`docs/`).
 - `books/psionic/` — *The Psionic Book* (chapters, registry, capability claims ledger, and examples).
 - `proto/` — Psionic protobuf schemas and descriptors (`executor.pb`, `mesh-pool-inputs.pb`, `mesh-witness.pb`, `systemone.pb`).
 - `assets/registry/collections/psionic-fixtures.lock.json` — Lockfile for externalized fixture blobs (`coax/web/tool.sh assets-sync --group psionic`).

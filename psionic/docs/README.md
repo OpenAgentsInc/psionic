@@ -48,11 +48,14 @@ refusals, and execution evidence throughout that progression.
 | [Amazon Ergo target survey](targets/ergo.md) | Pinned `Amazon-FMR/Ergo` (1.1T total / 55B active MoE) & `Ergo-dspark` survey: hybrid 3:1 SWA/NoPE GQA, `ReLU²` MXFP4 experts, `ErgoResidualGate`, license boundary, and initial milestones (`#14246`). |
 | [Psionic Cloud TPU backend & Ergo 1.1T spec](targets/tpu.md) | Coax-first zero-Python Cloud TPU stack (`StableHLO` → `dlopen("libtpu.so")` PJRT C API), live `openagentsgemini` TPU sizing (`v7x`, `v5p`, `v6e`, `v5e`), Mosaic MXFP4, and M0–M4 milestones. |
 | [Ergo on smaller machines & smaller variants spec](targets/ergo-small.md) | 5-rung plan for `#14245` and compact Ergo models: exact 1,275-tensor byte accounting, Maya-S `IQ2`/`IQ3` + `Q8_0` shard-streaming GPTQ, TPU `F32` `ReLU²`-drift polish, `ch096`/`ch199` tiering & Mac meshes, `Ergo-E64` / `Ergo-32L-E64` surgery, and decoupled Spot TPU distillation + `coax` RLVR. |
+| [Qwen 4 (`qwen4exp`) target survey](targets/qwen4.md) | `Qwen4-35B-A3B` `#authority` architecture (`4`-stream HC, `30` Gated DeltaNet + `10` QSA `kpool` sparse attention, `256`-expert MoE, `20.48B` host-lazy PLE, `blk.40` MTP, 3D `IMRoPE` vision, `248,320` BPE + XML tools) and Metal 4 / CUDA runtimes (`#1164`–`#1171`). |
+| [Post-training in Psionic](post-training/README.md) | Book & library post-training audit, canonical `psionic/lib/post-train/` repository layout, [complete modern post-training field guide](post-training/guide.md), and [Cloud TPU Qwen 4 (`qwen4exp`) post-training spec](post-training/tpu-qwen4.md). |
 | [NVIDIA breadth and target survey](targets/nvidia-breadth.md) | Proposed retrieval, vision, motion, speech, physics, hybrid/MoE, world-model and robotics studies; pinned sources and data/terms distinctions. |
 | [Development process](process.md) | How prose, checks, library code, examples, and evidence move together. |
 
 The planning documents live here, in `psionic/docs/`: project notes at the
-top, model surveys in `targets/` and hosting and mesh notes in `serving/`. The
+top, model surveys in `targets/`, post-training guides and TPU training plans
+in `post-training/`, and hosting and mesh notes in `serving/`. The
 rest of [psionic/](../README.md) contains `lib/`, `book/`, `examples/`,
 `platform/`, `tests/`, and small fixtures. Its examples call the same library
 as its native tests. Verification records stay with the repository's others in
