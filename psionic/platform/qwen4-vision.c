@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef __APPLE__
 #include <vecLib/vecLib.h>
@@ -1952,13 +1953,23 @@ typedef struct {
     void           * (*pool_push)(void);
     void             (*pool_pop)(void *);
 
-    /* Reusable page-aligned workspace & MTLBuffer (mutex-guarded for concurrent safety) */
+    /* Reusable page-aligned workspace & MTLBuffer (mutex-guarded for concurrent safety + 120s idle eviction) */
     pthread_mutex_t ws_mu;
     int             ws_in_use;
+    int             active_encodes;
+    double          last_use_ms;
+    float          *weight_arena;
+    size_t          weight_arena_bytes;
     float          *ws_ptr;
     size_t          ws_bytes;
     id              ws_buf;
 } Q4vMetalCtx;
+
+static double q4v_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
 
 static const char *const Q4V_MSL_SRC =
     "#include <metal_stdlib>\n"
@@ -2206,24 +2217,43 @@ static Q4vMetalCtx *q4v_metal_init(float *weight_arena, size_t weight_arena_byte
     mc->pso_softmax  = q4v_metal_make_pso(mc, "q4v_k_softmax_rows");
     mc->pso_concat   = q4v_metal_make_pso(mc, "q4v_k_concat_heads");
     mc->pso_gelu     = q4v_metal_make_pso(mc, "q4v_k_gelu_tanh");
-
-    id (*newBufNoCopy)(id, SEL, void *, unsigned long, unsigned long, id) =
-        (id (*)(id, SEL, void *, unsigned long, unsigned long, id))objc_msgSend;
-    mc->weight_buf = newBufNoCopy(
-        mc->dev,
-        sel_registerName("newBufferWithBytesNoCopy:length:options:deallocator:"),
-        weight_arena, weight_arena_bytes, 0ul, NULL);
+    mc->weight_arena = weight_arena;
+    mc->weight_arena_bytes = weight_arena_bytes;
 
     mc->pool_pop(pool);
 
     if (!mc->pso_ln || !mc->pso_bias || !mc->pso_qkv_rope ||
-        !mc->pso_softmax || !mc->pso_concat || !mc->pso_gelu || !mc->weight_buf) {
+        !mc->pso_softmax || !mc->pso_concat || !mc->pso_gelu) {
         q4v_metal_free(mc);
         return NULL;
     }
     return mc;
 }
 #endif
+
+void qwen4_vision_evict_scratch(Qwen4VisionEncoder *enc, double idle_ms) {
+    if (!enc) return;
+#ifdef __APPLE__
+    Q4vMetalCtx *mc = (Q4vMetalCtx *)enc->backend_ctx;
+    if (!mc) return;
+    pthread_mutex_lock(&mc->ws_mu);
+    if (!mc->ws_in_use && mc->active_encodes == 0 && (mc->ws_buf || mc->ws_ptr || mc->weight_buf)) {
+        double now = q4v_now_ms();
+        if (idle_ms <= 0.0 || (now - mc->last_use_ms) >= idle_ms) {
+            q4v_objc_release(mc->ws_buf);
+            free(mc->ws_ptr);
+            q4v_objc_release(mc->weight_buf);
+            mc->ws_buf = NULL;
+            mc->ws_ptr = NULL;
+            mc->ws_bytes = 0;
+            mc->weight_buf = NULL;
+        }
+    }
+    pthread_mutex_unlock(&mc->ws_mu);
+#else
+    (void)idle_ms;
+#endif
+}
 
 void qwen4_vision_free(Qwen4VisionEncoder *enc) {
     if (!enc) return;
@@ -2866,6 +2896,16 @@ static int q4v_metal_encode_pair(const Qwen4VisionEncoder *enc,
     int owns_ws = 0;
 
     pthread_mutex_lock(&mc->ws_mu);
+    if (!mc->weight_buf) {
+        void *pw = mc->pool_push();
+        mc->weight_buf = newBufNoCopy(mc->dev, s_nb, mc->weight_arena, mc->weight_arena_bytes, 0ul, NULL);
+        mc->pool_pop(pw);
+        if (!mc->weight_buf) {
+            pthread_mutex_unlock(&mc->ws_mu);
+            return -1;
+        }
+    }
+    mc->active_encodes++;
     if (!mc->ws_in_use) {
         mc->ws_in_use = 1;
         pthread_mutex_unlock(&mc->ws_mu);
@@ -2888,6 +2928,7 @@ static int q4v_metal_encode_pair(const Qwen4VisionEncoder *enc,
                 mc->ws_bytes = 0;
                 pthread_mutex_lock(&mc->ws_mu);
                 mc->ws_in_use = 0;
+                mc->active_encodes--;
                 pthread_mutex_unlock(&mc->ws_mu);
                 return -1;
             }
@@ -2899,12 +2940,20 @@ static int q4v_metal_encode_pair(const Qwen4VisionEncoder *enc,
         owns_ws = 1;
         size_t local_bytes = 0;
         ws = (float *)q4v_aligned_calloc_f32(ws_floats, &local_bytes);
-        if (!ws) return -1;
+        if (!ws) {
+            pthread_mutex_lock(&mc->ws_mu);
+            mc->active_encodes--;
+            pthread_mutex_unlock(&mc->ws_mu);
+            return -1;
+        }
         void *p0 = mc->pool_push();
         ws_buf = newBufNoCopy(mc->dev, s_nb, ws, local_bytes, 0ul, NULL);
         mc->pool_pop(p0);
         if (!ws_buf) {
             free(ws);
+            pthread_mutex_lock(&mc->ws_mu);
+            mc->active_encodes--;
+            pthread_mutex_unlock(&mc->ws_mu);
             return -1;
         }
     }
@@ -3057,11 +3106,11 @@ static int q4v_metal_encode_pair(const Qwen4VisionEncoder *enc,
         if (owns_ws) {
             q4v_objc_release(ws_buf);
             free(ws);
-        } else {
-            pthread_mutex_lock(&mc->ws_mu);
-            mc->ws_in_use = 0;
-            pthread_mutex_unlock(&mc->ws_mu);
         }
+        pthread_mutex_lock(&mc->ws_mu);
+        if (!owns_ws) mc->ws_in_use = 0;
+        mc->active_encodes--;
+        pthread_mutex_unlock(&mc->ws_mu);
         return -1;
     }
 
@@ -3250,11 +3299,12 @@ static int q4v_metal_encode_pair(const Qwen4VisionEncoder *enc,
     if (owns_ws) {
         q4v_objc_release(ws_buf);
         free(ws);
-    } else {
-        pthread_mutex_lock(&mc->ws_mu);
-        mc->ws_in_use = 0;
-        pthread_mutex_unlock(&mc->ws_mu);
     }
+    pthread_mutex_lock(&mc->ws_mu);
+    if (!owns_ws) mc->ws_in_use = 0;
+    mc->active_encodes--;
+    mc->last_use_ms = q4v_now_ms();
+    pthread_mutex_unlock(&mc->ws_mu);
     return ok ? QWEN4_VISION_OK : -1;
 }
 #endif

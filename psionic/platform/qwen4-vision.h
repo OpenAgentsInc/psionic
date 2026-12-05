@@ -217,6 +217,7 @@ int  qwen4_vision_init_from_file(const char *mmproj_path,
                                  char *err,
                                  size_t err_bytes);
 void qwen4_vision_free(Qwen4VisionEncoder *enc);
+void qwen4_vision_evict_scratch(Qwen4VisionEncoder *enc, double idle_ms);
 
 /* Encodes pre-resized, pre-normalized planar [n_frames, 3, height, width] F32 frames.
    `height` and `width` must be exact multiples of `patch_size * spatial_merge_size` (32).
