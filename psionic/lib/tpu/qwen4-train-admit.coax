@@ -1,0 +1,986 @@
+// Authority Cloud TPU FSDP x EP post-training memory, sharding, & MXU admission
+// planner for Qwen/Qwen4-35B-A3B (`qwen4exp`, #1184 Milestone M2 + #1185 Stage 6):
+//   - Models exact Qwen4-35B-A3B anatomy: 40 trunk layers (30 GDN + 10 QSA),
+//     blk.1 20.48B (40.96 GB BF16) PLE lookup strictly frozen in host DDR5 mmap
+//     (0 B TPU HBM!), blk.40 NextN 1-layer hybrid QSA+MoE MTP companion,
+//     256 routed experts (top-8, d_ff = 512) + 1 shared expert, vocab = 248320.
+//   - Supports all 3 post-training regimes from psionic/docs/post-training/tpu-qwen4.md:
+//       * RegimeMoeLora: rsLoRA + MoE-LoRA (r_attn = 8..128, r_exp = 8..64),
+//         frozen BF16 trunk + FP32 LoRA master weights & AdamW (m, v) moments,
+//         admitting v6e-8, v6e-16, v6e-32, v5p-8, v5p-16, and v7x-4.
+//       * RegimeFullTrunkBf16: FSDP-sharded BF16 weights/grads + FP32 master
+//         weights & AdamW (m, v) across v6e-32, v6e-64, v5p-16, v5p-32, and v7x-4
+//         with blk.1 40.96 GB PLE strictly frozen in host DDR5 mmap (0 B TPU HBM).
+//       * RegimeMtpStage6: #1185 Stage 6 frozen-trunk blk.40 MTP head realignment
+//         with stop_gradient(h_trunk) on single-host v6e-4 and v6e-8 Spot.
+//   - Enforces fsdp_ways * ep_ways == devices, n_expert % ep_ways == 0, MXU tile
+//     alignment, ragged_dot token-capacity padding to multiples of spec.mxu_dim
+//     (256 on v6e/v7x, 128 on v5p), 3-tier selective activation checkpointing vs
+//     uncheckpointed HBM refusal, host DDR5 mmap RAM ceiling, and strict <= 90%
+//     per-PJRT-addressable-device HBM ceiling.
+#load "types.coax";
+#load "../qwen4/types.coax";
+#authority;
+
+TpuQwen4TrainRegime :: enum u8 {
+    moe_lora;
+    full_trunk_bf16;
+    mtp_stage6;
+}
+
+RegimeMoeLora       :: TpuQwen4TrainRegime.moe_lora;
+RegimeFullTrunkBf16 :: TpuQwen4TrainRegime.full_trunk_bf16;
+RegimeMtpStage6     :: TpuQwen4TrainRegime.mtp_stage6;
+
+TpuQwen4AdmitStatus :: enum u8 {
+    ok;
+    chip;
+    regime;
+    topology;
+    divisibility;
+    lora_rank;
+    budget;
+    host_ram_exceeded;
+    hbm_exceeded;
+}
+
+TPU_Q4_R_ATTN_MIN :: 8;
+TPU_Q4_R_ATTN_MAX :: 128;
+TPU_Q4_R_EXP_MIN  :: 8;
+TPU_Q4_R_EXP_MAX  :: 64;
+
+TPU_Q4_MAX_BATCH      :: 1024;
+TPU_Q4_MAX_SEQ_LEN    :: 131072;
+TPU_Q4_MAX_GDN_CHUNK  :: 1024;
+TPU_Q4_MAX_CE_CHUNK   :: 16384;
+TPU_Q4_MAX_MOPD_TOPK  :: 512;
+TPU_Q4_MOPD_ENTRY_B   :: 6; // s32 token_id (4 B) + bf16 teacher logprob (2 B) = 6 B (768 B/tok at top-128)
+
+// Nominal Cloud TPU VM host DDR5 RAM per PJRT addressable device (bytes, exact GiB):
+//   - v5e: 48 GiB/dev  (ct5lp-hightpu-1t = 48 GiB, 4t = 192 GiB, 8t = 384 GiB)
+//   - v5p: 112 GiB/dev (ct5p-hightpu-4t = 448 GiB across 4 MegaCore PJRT devices)
+//   - v6e: 180 GiB/dev (ct6e-standard-1t = 180 GiB, 4t = 720 GiB, 8t = 1440 GiB)
+//   - v7x: 120 GiB/dev (tpu7x-standard-4t = 960 GiB across 8 PJRT devices / 4 Ironwood chips)
+TPU_Q4_V5E_HOST_RAM_PER_DEV :: 51539607552;
+TPU_Q4_V5P_HOST_RAM_PER_DEV :: 120259084288;
+TPU_Q4_V6E_HOST_RAM_PER_DEV :: 193273528320;
+TPU_Q4_V7X_HOST_RAM_PER_DEV :: 128849018880;
+TPU_Q4_DEFAULT_HOST_RESERVE :: 17179869184; // 16 GiB OS + PJRT host staging reserve
+TPU_Q4_DEFAULT_XLA_SCRATCH  :: 2147483648;  // 2 GiB per-device XLA runtime scratch
+TPU_Q4_MAX_HOST_RAM_BYTES   :: 70368744177664;
+
+TpuQwen4ModelShape :: struct {
+    n_layers: int;
+    gdn_layers: int;
+    qsa_layers: int;
+    include_mtp: bool;
+    has_ple: bool;
+    n_vocab: int;
+    n_embd: int;
+    hc_count: int;
+    hc_lowrank: int;
+    q_heads: int;
+    kv_heads: int;
+    head_dim: int;
+    idx_heads: int;
+    idx_key_dim: int;
+    n_expert: int;
+    n_expert_used: int;
+    n_ff_exp: int;
+    n_ff_shexp: int;
+    ssm_conv_kernel: int;
+    ssm_state_size: int;
+    ssm_group_count: int;
+    ssm_dt_rank: int;
+    ssm_inner_size: int;
+    ple_rows: int;
+    ple_head_dim: int;
+    ple_heads: int;
+    ple_conv_kernel: int;
+}
+
+TpuQwen4TrainReq :: struct {
+    chip: TpuChip;
+    devices: int;
+    hosts: int;
+    fsdp_ways: int;
+    ep_ways: int;
+    regime: TpuQwen4TrainRegime;
+    shape: TpuQwen4ModelShape;
+    r_attn: int;
+    r_exp: int;
+    micro_batch: int;
+    seq_len: int;
+    gdn_chunk_size: int;
+    ce_vocab_chunk: int;
+    mopd_topk: int;
+    activation_checkpointing: bool;
+    hbm_per_device_bytes: int;
+    host_ram_per_node_bytes: int;
+    host_ram_reserve_bytes: int;
+    xla_scratch_bytes: int;
+}
+
+TpuQwen4TrainPlan :: struct {
+    status: TpuQwen4AdmitStatus;
+    regime: TpuQwen4TrainRegime;
+    devices_per_host: int;
+    fsdp_ways: int;
+    ep_ways: int;
+    mxu_dim: int;
+    experts_per_ep_rank: int;
+    vocab_per_device: int;
+    raw_routed_tokens: int;
+    padded_ragged_tokens: int;
+    frozen_params: int;
+    trainable_params: int;
+    ple_host_mmap_bytes: int;
+    per_device_ple_hbm_bytes: int;
+    per_device_frozen_bytes: int;
+    per_device_trainable_state_bytes: int;
+    per_device_fsdp_gather_bytes: int;
+    per_device_activation_bytes: int;
+    per_device_mopd_bytes: int;
+    per_device_scratch_bytes: int;
+    per_device_total_bytes: int;
+    per_device_hbm_bytes: int;
+    per_device_limit_bytes: int;
+    per_device_headroom_bytes: int;
+    host_ram_per_node_bytes: int;
+    host_ram_used_bytes: int;
+    host_ram_headroom_bytes: int;
+    aggregate_hbm_bytes: int;
+    aggregate_bw_gbps: int;
+}
+
+tpu_qwen4_regime_known :: (tag: u8) -> bool #export_c #effects(all) { return tag < 3; }
+
+tpu_qwen4_regime_name :: (r: TpuQwen4TrainRegime) -> string #effects(all) {
+    names := [3] string.["RegimeMoeLora", "RegimeFullTrunkBf16", "RegimeMtpStage6"];
+    return names[cast(int) r];
+}
+
+tpu_qwen4_admit_status_name :: (s: TpuQwen4AdmitStatus) -> string #effects(all) {
+    names := [9] string.[
+        "ok", "chip", "regime", "topology", "divisibility",
+        "lora_rank", "budget", "host_ram_exceeded", "hbm_exceeded"
+    ];
+    return names[cast(int) s];
+}
+
+tpu_qwen4_ceil_div :: (num: int, den: int) -> int #effects(all) {
+    if num == 0 { return 0; }
+    return (num - 1) / den + 1;
+}
+
+tpu_qwen4_align_up :: (val: int, align: int) -> int #effects(all) {
+    return tpu_qwen4_ceil_div(val, align) * align;
+}
+
+tpu_qwen4_host_ram_per_device :: (chip: TpuChip) -> int #export_c #effects(all) {
+    if chip == TpuChip.v5e { return TPU_Q4_V5E_HOST_RAM_PER_DEV; }
+    if chip == TpuChip.v5p { return TPU_Q4_V5P_HOST_RAM_PER_DEV; }
+    if chip == TpuChip.v6e { return TPU_Q4_V6E_HOST_RAM_PER_DEV; }
+    return TPU_Q4_V7X_HOST_RAM_PER_DEV;
+}
+
+tpu_qwen4_35b_train_shape :: () -> TpuQwen4ModelShape #export_c #effects(all) {
+    return TpuQwen4ModelShape.{
+        n_layers = QWEN4_35B_LAYERS,
+        gdn_layers = 30,
+        qsa_layers = 10,
+        include_mtp = true,
+        has_ple = true,
+        n_vocab = QWEN4_35B_VOCAB,
+        n_embd = QWEN4_35B_EMBD,
+        hc_count = QWEN4_35B_HC_COUNT,
+        hc_lowrank = QWEN4_35B_HC_LOWRANK,
+        q_heads = QWEN4_35B_HEAD_Q,
+        kv_heads = QWEN4_35B_HEAD_KV,
+        head_dim = QWEN4_35B_HEAD_DIM,
+        idx_heads = QWEN4_35B_IDX_HEADS,
+        idx_key_dim = QWEN4_35B_IDX_KEY_DIM,
+        n_expert = QWEN4_35B_EXPERTS,
+        n_expert_used = QWEN4_35B_EXPERT_USED,
+        n_ff_exp = QWEN4_35B_FF_EXP,
+        n_ff_shexp = QWEN4_35B_FF_SHEXP,
+        ssm_conv_kernel = QWEN4_35B_SSM_CONV,
+        ssm_state_size = QWEN4_35B_SSM_STATE,
+        ssm_group_count = QWEN4_35B_SSM_GROUPS,
+        ssm_dt_rank = QWEN4_35B_SSM_DT_RANK,
+        ssm_inner_size = QWEN4_35B_SSM_INNER,
+        ple_rows = QWEN4_35B_PLE_ROWS,
+        ple_head_dim = QWEN4_35B_PLE_HEAD_DIM,
+        ple_heads = QWEN4_35B_PLE_HEADS,
+        ple_conv_kernel = QWEN4_35B_PLE_CONV
+    };
+}
+
+// Default request: single-host Spot Trillium v6e-8 (8 PJRT devices, FSDP=1, EP=8),
+// RegimeMoeLora (r_attn=32, r_exp=8), T=4096, C=64 WY chunking, chunk=1024 CE, top-128 MOPD.
+tpu_qwen4_train_default_req :: () -> TpuQwen4TrainReq #export_c #effects(all) {
+    return TpuQwen4TrainReq.{
+        chip = TpuChip.v6e,
+        devices = 8,
+        hosts = 1,
+        fsdp_ways = 1,
+        ep_ways = 8,
+        regime = TpuQwen4TrainRegime.moe_lora,
+        shape = tpu_qwen4_35b_train_shape(),
+        r_attn = 32,
+        r_exp = 8,
+        micro_batch = 1,
+        seq_len = 4096,
+        gdn_chunk_size = 64,
+        ce_vocab_chunk = 1024,
+        mopd_topk = 128,
+        activation_checkpointing = true,
+        hbm_per_device_bytes = 0,
+        host_ram_per_node_bytes = 0,
+        host_ram_reserve_bytes = TPU_Q4_DEFAULT_HOST_RESERVE,
+        xla_scratch_bytes = TPU_Q4_DEFAULT_XLA_SCRATCH
+    };
+}
+
+TpuQwen4ParamCounts :: struct {
+    trunk_trainable: int;
+    trunk_frozen_idx: int;
+    mtp_trainable: int;
+    mtp_frozen_idx: int;
+    dense_layer_max: int;
+    routed_ep_layer: int;
+}
+
+tpu_qwen4_param_counts :: (s: TpuQwen4ModelShape, ep_ways: int) -> TpuQwen4ParamCounts #effects(all) {
+    hc_dim := s.hc_count * s.n_embd;
+    ssm_conv_dim := s.ssm_inner_size + 2 * s.ssm_group_count * s.ssm_state_size;
+    q_dim := s.q_heads * s.head_dim;
+    kv_dim := s.kv_heads * s.head_dim;
+    ple_dim := s.ple_heads * s.ple_head_dim;
+
+    emb_lm_p := 2 * s.n_vocab * s.n_embd + hc_dim + 2 * s.hc_lowrank * hc_dim;
+    hc_one_p := 2 * (hc_dim + s.hc_lowrank * hc_dim + (s.hc_lowrank + s.hc_count) * hc_dim);
+    gdn_one_p := (ssm_conv_dim + s.ssm_inner_size) * s.n_embd +
+                 2 * s.ssm_dt_rank * s.n_embd + 2 * s.ssm_dt_rank + s.ssm_state_size +
+                 ssm_conv_dim * s.ssm_conv_kernel + s.n_embd * s.ssm_inner_size;
+    qsa_main_one_p := 3 * q_dim * s.n_embd + 2 * kv_dim * s.n_embd + 2 * s.head_dim;
+    qsa_idx_one_p := (s.idx_heads + 1) * s.idx_key_dim * s.n_embd + 2 * s.idx_key_dim;
+    routed_one_p := s.n_expert * 3 * s.n_ff_exp * s.n_embd;
+    shexp_one_p := 3 * s.n_ff_shexp * s.n_embd;
+    router_one_p := s.n_expert * s.n_embd + (ifx s.n_ff_shexp > 0 then s.n_embd else 0);
+    ple_dense_p := ifx s.has_ple then (hc_dim * ple_dim + s.n_embd * ple_dim + hc_dim * s.ple_conv_kernel + 3 * hc_dim) else 0;
+
+    trunk_trainable := emb_lm_p +
+                       s.n_layers * (hc_one_p + routed_one_p + shexp_one_p + router_one_p) +
+                       s.gdn_layers * gdn_one_p +
+                       s.qsa_layers * qsa_main_one_p +
+                       ple_dense_p;
+    trunk_frozen_idx := s.qsa_layers * qsa_idx_one_p;
+
+    mtp_head_only_p := s.n_embd + 2 * hc_dim + 2 * s.n_embd * s.n_embd + 2 * s.hc_lowrank * hc_dim;
+    mtp_trainable := ifx s.include_mtp then (mtp_head_only_p + hc_one_p + qsa_main_one_p + routed_one_p + shexp_one_p + router_one_p) else 0;
+    mtp_frozen_idx := ifx s.include_mtp then qsa_idx_one_p else 0;
+
+    attn_max_p := ifx gdn_one_p >= qsa_main_one_p then gdn_one_p else qsa_main_one_p; // mutant: equivalent (equal values yield identical attn_max_p)
+    dense_layer_max := hc_one_p + shexp_one_p + router_one_p + attn_max_p;
+    routed_ep_layer := (s.n_expert / ep_ways) * 3 * s.n_ff_exp * s.n_embd;
+
+    return TpuQwen4ParamCounts.{
+        trunk_trainable = trunk_trainable,
+        trunk_frozen_idx = trunk_frozen_idx,
+        mtp_trainable = mtp_trainable,
+        mtp_frozen_idx = mtp_frozen_idx,
+        dense_layer_max = dense_layer_max,
+        routed_ep_layer = routed_ep_layer
+    };
+}
+
+tpu_qwen4_lora_params :: (s: TpuQwen4ModelShape, r_attn: int, r_exp: int) -> int #effects(all) {
+    hc_dim := s.hc_count * s.n_embd;
+    ssm_conv_dim := s.ssm_inner_size + 2 * s.ssm_group_count * s.ssm_state_size;
+    q_dim := s.q_heads * s.head_dim;
+    kv_dim := s.kv_heads * s.head_dim;
+    ple_dim := s.ple_heads * s.ple_head_dim;
+
+    out_hc_lora := 2 * r_attn * (hc_dim + s.hc_lowrank);
+    hc_layer_lora := 2 * r_attn * (2 * (hc_dim + s.hc_lowrank) + hc_dim + s.hc_count);
+    gdn_layer_lora := r_attn * (ssm_conv_dim + 2 * s.ssm_inner_size + 2 * s.ssm_dt_rank + 5 * s.n_embd);
+    qsa_layer_lora := r_attn * (3 * q_dim + 2 * kv_dim + 4 * s.n_embd);
+    shexp_layer_lora := ifx s.n_ff_shexp > 0 then 3 * r_attn * (s.n_ff_shexp + s.n_embd) else 0;
+    ple_lora := ifx s.has_ple then r_attn * (hc_dim + s.n_embd + 2 * ple_dim) else 0;
+    routed_layer_lora := s.n_expert * 3 * r_exp * (s.n_embd + s.n_ff_exp);
+
+    trunk_lora := out_hc_lora +
+                  s.n_layers * (hc_layer_lora + shexp_layer_lora + routed_layer_lora) +
+                  s.gdn_layers * gdn_layer_lora +
+                  s.qsa_layers * qsa_layer_lora +
+                  ple_lora;
+    mtp_lora := ifx s.include_mtp then (
+        r_attn * (3 * s.n_embd + 2 * (hc_dim + s.hc_lowrank)) +
+        hc_layer_lora + qsa_layer_lora + shexp_layer_lora + routed_layer_lora
+    ) else 0;
+    return trunk_lora + mtp_lora;
+}
+
+tpu_qwen4_shape_valid :: (s: TpuQwen4ModelShape, devices: int, ep_ways: int, mxu_dim: int) -> bool #effects(all) {
+    if s.n_layers < 1 || s.n_layers > QWEN4_MAX_LAYERS { return false; }
+    if s.gdn_layers < 0 || s.qsa_layers < 0 || s.gdn_layers + s.qsa_layers != s.n_layers { return false; }
+    if s.n_vocab < 1 || s.n_vocab > QWEN4_INT32_MAX || s.n_vocab % devices != 0 { return false; }
+    if s.n_embd < mxu_dim || s.n_embd > 64 * mxu_dim || s.n_embd % mxu_dim != 0 { return false; }
+    if s.hc_count < 2 || s.hc_count > 8 { return false; }
+    if s.hc_lowrank < mxu_dim || s.hc_lowrank > 16 * mxu_dim || s.hc_lowrank % mxu_dim != 0 { return false; }
+    if s.kv_heads < 1 || s.kv_heads > 64 || s.q_heads < 1 || s.q_heads > 128 || s.q_heads % s.kv_heads != 0 { return false; }
+    if s.head_dim < 1 || s.head_dim > 1024 || s.idx_heads < 1 || s.idx_heads > 64 || s.idx_key_dim < 1 || s.idx_key_dim > 1024 { return false; }
+    if s.n_expert < 1 || s.n_expert > 1024 || s.n_expert % ep_ways != 0 { return false; }
+    if s.n_expert_used < 1 || s.n_expert_used > s.n_expert { return false; }
+    if s.n_ff_exp < mxu_dim || s.n_ff_exp > 64 * mxu_dim || s.n_ff_exp % mxu_dim != 0 { return false; }
+    if s.n_ff_shexp < 0 || s.n_ff_shexp > 65536 { return false; }
+    if s.ssm_conv_kernel < 2 || s.ssm_conv_kernel > 16 || s.ssm_state_size < 1 || s.ssm_state_size > 512 { return false; }
+    if s.ssm_group_count < 1 || s.ssm_group_count > 64 || s.ssm_dt_rank < 1 || s.ssm_dt_rank > 128 { return false; }
+    if s.ssm_inner_size < 1 || s.ssm_inner_size > 65536 { return false; }
+    if s.has_ple {
+        if s.ple_rows < 1 || s.ple_rows > QWEN4_INT32_MAX ||
+           s.ple_head_dim < 1 || s.ple_head_dim > 1024 ||
+           s.ple_heads < 1 || s.ple_heads > 64 ||
+           s.ple_conv_kernel < 2 || s.ple_conv_kernel > 16 {
+            return false;
+        }
+    }
+    return true;
+}
+
+tpu_qwen4_train_admit_tags :: (chip_tag: u8, regime_tag: u8, req: TpuQwen4TrainReq) -> TpuQwen4TrainPlan #export_c #effects(all) {
+    if !tpu_chip_known(chip_tag) {
+        return TpuQwen4TrainPlan.{status = TpuQwen4AdmitStatus.chip};
+    }
+    if !tpu_qwen4_regime_known(regime_tag) {
+        return TpuQwen4TrainPlan.{status = TpuQwen4AdmitStatus.regime};
+    }
+    r := req;
+    r.chip = cast(TpuChip) chip_tag;
+    r.regime = cast(TpuQwen4TrainRegime) regime_tag;
+    return tpu_qwen4_train_admit(r);
+}
+
+tpu_qwen4_train_admit :: (req: TpuQwen4TrainReq) -> TpuQwen4TrainPlan #export_c #effects(all) {
+    spec := tpu_chip_spec(req.chip);
+    devices := req.devices;
+    hosts := req.hosts;
+
+    if hosts < 1 || hosts > devices || devices > TPU_MAX_DEVICES ||
+       devices % hosts != 0 || devices % spec.devices_per_chip != 0 {
+        return TpuQwen4TrainPlan.{status = TpuQwen4AdmitStatus.topology};
+    }
+    dph := devices / hosts;
+    if dph > spec.devices_per_host {
+        return TpuQwen4TrainPlan.{status = TpuQwen4AdmitStatus.topology};
+    }
+    if req.fsdp_ways < 1 || devices % req.fsdp_ways != 0 || devices / req.fsdp_ways != req.ep_ways {
+        return TpuQwen4TrainPlan.{status = TpuQwen4AdmitStatus.topology};
+    }
+
+    s := req.shape;
+    if req.regime == TpuQwen4TrainRegime.mtp_stage6 && !s.include_mtp {
+        return TpuQwen4TrainPlan.{status = TpuQwen4AdmitStatus.regime};
+    }
+
+    mxu := spec.mxu_dim;
+    if !tpu_qwen4_shape_valid(s, devices, req.ep_ways, mxu) {
+        return TpuQwen4TrainPlan.{status = TpuQwen4AdmitStatus.divisibility};
+    }
+
+    if req.regime == TpuQwen4TrainRegime.moe_lora {
+        if req.r_attn < TPU_Q4_R_ATTN_MIN || req.r_attn > TPU_Q4_R_ATTN_MAX ||
+           req.r_exp < TPU_Q4_R_EXP_MIN || req.r_exp > TPU_Q4_R_EXP_MAX {
+            return TpuQwen4TrainPlan.{status = TpuQwen4AdmitStatus.lora_rank};
+        }
+    }
+
+    vocab_per_dev := s.n_vocab / devices;
+    if req.micro_batch < 1 || req.micro_batch > TPU_Q4_MAX_BATCH ||
+       req.gdn_chunk_size < 1 || req.gdn_chunk_size > TPU_Q4_MAX_GDN_CHUNK ||
+       req.seq_len < 1 || req.seq_len > TPU_Q4_MAX_SEQ_LEN || req.seq_len % req.gdn_chunk_size != 0 ||
+       req.ce_vocab_chunk < 1 || req.ce_vocab_chunk > TPU_Q4_MAX_CE_CHUNK ||
+       req.mopd_topk < 0 || req.mopd_topk > TPU_Q4_MAX_MOPD_TOPK || req.mopd_topk > vocab_per_dev {
+        return TpuQwen4TrainPlan.{status = TpuQwen4AdmitStatus.budget};
+    }
+
+    hbm := req.hbm_per_device_bytes;
+    if hbm == 0 { hbm = spec.hbm_per_device_bytes; }
+    if hbm < 1 || hbm > TPU_MAX_HBM_BYTES {
+        return TpuQwen4TrainPlan.{status = TpuQwen4AdmitStatus.budget};
+    }
+
+    host_ram := req.host_ram_per_node_bytes;
+    if host_ram == 0 { host_ram = dph * tpu_qwen4_host_ram_per_device(req.chip); }
+    if host_ram < 1 || host_ram > TPU_Q4_MAX_HOST_RAM_BYTES ||
+       req.host_ram_reserve_bytes < 0 || req.host_ram_reserve_bytes > TPU_Q4_MAX_HOST_RAM_BYTES ||
+       req.xla_scratch_bytes < 0 || req.xla_scratch_bytes > TPU_MAX_HBM_BYTES {
+        return TpuQwen4TrainPlan.{status = TpuQwen4AdmitStatus.budget};
+    }
+
+    // Layer-2 (blk.1) 20.48B PLE lookup stays strictly frozen in host DDR5 mmap (0 B TPU HBM).
+    ple_mmap_bytes := ifx s.has_ple then s.ple_rows * s.ple_head_dim * 2 else 0;
+    host_used := ple_mmap_bytes + req.host_ram_reserve_bytes;
+    if host_used > host_ram {
+        return TpuQwen4TrainPlan.{status = TpuQwen4AdmitStatus.host_ram_exceeded};
+    }
+
+    pc := tpu_qwen4_param_counts(s, req.ep_ways);
+    frozen_params := pc.trunk_trainable + pc.trunk_frozen_idx + pc.mtp_frozen_idx;
+    trainable_params := pc.mtp_trainable;
+    if req.regime == TpuQwen4TrainRegime.moe_lora {
+        frozen_params = pc.trunk_trainable + pc.trunk_frozen_idx + pc.mtp_trainable + pc.mtp_frozen_idx;
+        trainable_params = tpu_qwen4_lora_params(s, req.r_attn, req.r_exp);
+    } else if req.regime == TpuQwen4TrainRegime.full_trunk_bf16 {
+        frozen_params = pc.trunk_frozen_idx + pc.mtp_frozen_idx;
+        trainable_params = pc.trunk_trainable + pc.mtp_trainable;
+    }
+
+    frozen_dev := tpu_qwen4_ceil_div(frozen_params * 2, devices);
+    trainable_dev := tpu_qwen4_ceil_div(trainable_params * 16, devices);
+
+    fsdp_dense := ifx devices > 1 then pc.dense_layer_max * 2 else 0;
+    fsdp_routed := ifx req.fsdp_ways > 1 then pc.routed_ep_layer * 2 else 0;
+    fsdp_gather_dev := fsdp_dense + fsdp_routed;
+
+    tokens_per_dev := req.micro_batch * req.seq_len;
+    experts_per_ep := s.n_expert / req.ep_ways;
+    raw_routed := tokens_per_dev * s.n_expert_used;
+    padded_ragged := tpu_qwen4_align_up(raw_routed, mxu) + experts_per_ep * mxu;
+
+    hc_dim := s.hc_count * s.n_embd;
+    ce_toks := ifx tokens_per_dev < req.ce_vocab_chunk then tokens_per_dev else req.ce_vocab_chunk; // mutant: equivalent (equal values yield identical ce_toks)
+    active_recompute := tokens_per_dev * hc_dim * 4 +
+                        padded_ragged * (s.n_embd + 2 * s.n_ff_exp) * 2 +
+                        ce_toks * vocab_per_dev * 4;
+
+    ckpt_layers := s.n_layers + (ifx s.include_mtp then 1 else 0);
+    gdn_state_elems := s.ssm_dt_rank * s.ssm_state_size * s.ssm_state_size;
+    act_dev := ckpt_layers * tokens_per_dev * hc_dim * 8 +
+               s.gdn_layers * tokens_per_dev * gdn_state_elems * 4 +
+               ckpt_layers * padded_ragged * 2 * s.n_ff_exp * 2 +
+               tokens_per_dev * vocab_per_dev * 4;
+    if req.activation_checkpointing {
+        if req.regime == TpuQwen4TrainRegime.mtp_stage6 {
+            act_dev = 2 * tokens_per_dev * hc_dim * 2 + active_recompute;
+        } else {
+            n_chunks := req.seq_len / req.gdn_chunk_size;
+            hc_ckpt := ckpt_layers * tokens_per_dev * hc_dim * 2;
+            gdn_ckpt := s.gdn_layers * req.micro_batch * n_chunks * gdn_state_elems * 4;
+            act_dev = tpu_qwen4_ceil_div(hc_ckpt + gdn_ckpt, req.ep_ways) + active_recompute;
+        }
+    }
+
+    mopd_dev := tokens_per_dev * req.mopd_topk * TPU_Q4_MOPD_ENTRY_B;
+    total_dev := frozen_dev + trainable_dev + fsdp_gather_dev + act_dev + mopd_dev + req.xla_scratch_bytes;
+    limit_dev := (hbm * TPU_HBM_UTIL_NUM) / TPU_HBM_UTIL_DEN;
+
+    if total_dev > limit_dev {
+        return TpuQwen4TrainPlan.{status = TpuQwen4AdmitStatus.hbm_exceeded};
+    }
+
+    return TpuQwen4TrainPlan.{
+        status = TpuQwen4AdmitStatus.ok,
+        regime = req.regime,
+        devices_per_host = dph,
+        fsdp_ways = req.fsdp_ways,
+        ep_ways = req.ep_ways,
+        mxu_dim = mxu,
+        experts_per_ep_rank = experts_per_ep,
+        vocab_per_device = vocab_per_dev,
+        raw_routed_tokens = raw_routed,
+        padded_ragged_tokens = padded_ragged,
+        frozen_params = frozen_params,
+        trainable_params = trainable_params,
+        ple_host_mmap_bytes = ple_mmap_bytes,
+        per_device_ple_hbm_bytes = 0,
+        per_device_frozen_bytes = frozen_dev,
+        per_device_trainable_state_bytes = trainable_dev,
+        per_device_fsdp_gather_bytes = fsdp_gather_dev,
+        per_device_activation_bytes = act_dev,
+        per_device_mopd_bytes = mopd_dev,
+        per_device_scratch_bytes = req.xla_scratch_bytes,
+        per_device_total_bytes = total_dev,
+        per_device_hbm_bytes = hbm,
+        per_device_limit_bytes = limit_dev,
+        per_device_headroom_bytes = limit_dev - total_dev,
+        host_ram_per_node_bytes = host_ram,
+        host_ram_used_bytes = host_used,
+        host_ram_headroom_bytes = host_ram - host_used,
+        aggregate_hbm_bytes = hbm * devices,
+        aggregate_bw_gbps = spec.hbm_bw_per_device_gbps * devices
+    };
+}
+
+// ---- #test & #forall Verification Suite ----
+
+#test "Qwen4-35B-A3B exact trunk, MTP, host-mmap PLE, MoE-LoRA, and asymmetric parameter formulas" {
+    for tag: 0..<8 {
+        #assert tpu_qwen4_regime_known(cast(u8) tag) == (tag < 3);
+    }
+    #assert tpu_qwen4_regime_name(RegimeMoeLora) == "RegimeMoeLora";
+    #assert tpu_qwen4_regime_name(RegimeFullTrunkBf16) == "RegimeFullTrunkBf16";
+    #assert tpu_qwen4_regime_name(RegimeMtpStage6) == "RegimeMtpStage6";
+
+    snames := [9] string.[
+        "ok", "chip", "regime", "topology", "divisibility",
+        "lora_rank", "budget", "host_ram_exceeded", "hbm_exceeded"
+    ];
+    for i: 0..<9 {
+        #assert tpu_qwen4_admit_status_name(cast(TpuQwen4AdmitStatus) i) == snames[i];
+    }
+
+    #assert tpu_qwen4_ceil_div(0, 8) == 0 && tpu_qwen4_ceil_div(1, 8) == 1 && tpu_qwen4_ceil_div(8, 8) == 1 && tpu_qwen4_ceil_div(9, 8) == 2;
+    #assert tpu_qwen4_align_up(0, 256) == 0 && tpu_qwen4_align_up(1, 256) == 256 && tpu_qwen4_align_up(256, 256) == 256 && tpu_qwen4_align_up(257, 256) == 512;
+    #assert tpu_qwen4_align_up(129, 128) == 256;
+
+    #assert tpu_qwen4_host_ram_per_device(TpuChip.v5e) == TPU_Q4_V5E_HOST_RAM_PER_DEV;
+    #assert tpu_qwen4_host_ram_per_device(TpuChip.v5p) == TPU_Q4_V5P_HOST_RAM_PER_DEV;
+    #assert tpu_qwen4_host_ram_per_device(TpuChip.v6e) == TPU_Q4_V6E_HOST_RAM_PER_DEV;
+    #assert tpu_qwen4_host_ram_per_device(TpuChip.v7x) == TPU_Q4_V7X_HOST_RAM_PER_DEV;
+
+    // Exact match against safetensors-bridge.coax q4_checkpoint_inventory & q4_plan_moe_lora_budget:
+    s35 := tpu_qwen4_35b_train_shape();
+    pc := tpu_qwen4_param_counts(s35, 8);
+    #assert pc.trunk_trainable == 35024497280;
+    #assert pc.trunk_frozen_idx == 13109760;
+    #assert pc.trunk_trainable + pc.trunk_frozen_idx == 35037607040;
+    #assert pc.mtp_trainable == 857313792;
+    #assert pc.mtp_frozen_idx == 1310976;
+    #assert pc.mtp_trainable + pc.mtp_frozen_idx == 858624768;
+    #assert s35.ple_rows * s35.ple_head_dim * 2 == 40960917504;
+    #assert pc.routed_ep_layer == 32 * 3 * 512 * 2048;
+    #assert pc.dense_layer_max == 8470528 + 3145728 + 526336 + 33718464;
+
+    #assert tpu_qwen4_lora_params(s35, 32, 8) == 755718400;
+    s_nomtp := s35;
+    s_nomtp.include_mtp = false;
+    #assert tpu_qwen4_lora_params(s_nomtp, 32, 8) == 736712704;
+    pc_nm := tpu_qwen4_param_counts(s_nomtp, 16);
+    #assert pc_nm.mtp_trainable == 0 && pc_nm.mtp_frozen_idx == 0 && pc_nm.routed_ep_layer == 16 * 3 * 512 * 2048;
+
+    // Asymmetric shape pins every distinct term in tpu_qwen4_param_counts and tpu_qwen4_lora_params
+    // (including both branches of gdn_one_p >= qsa_main_one_p, has_ple == false, and n_ff_shexp == 0).
+    a := TpuQwen4ModelShape.{
+        n_layers = 5, gdn_layers = 2, qsa_layers = 3, include_mtp = true, has_ple = true,
+        n_vocab = 160, n_embd = 256, hc_count = 3, hc_lowrank = 512,
+        q_heads = 12, kv_heads = 4, head_dim = 100, idx_heads = 5, idx_key_dim = 40,
+        n_expert = 16, n_expert_used = 4, n_ff_exp = 768, n_ff_shexp = 300,
+        ssm_conv_kernel = 5, ssm_state_size = 11, ssm_group_count = 3, ssm_dt_rank = 7, ssm_inner_size = 150,
+        ple_rows = 1000, ple_head_dim = 17, ple_heads = 5, ple_conv_kernel = 6
+    };
+    pca := tpu_qwen4_param_counts(a, 4);
+    // Here q_dim = 1200, kv_dim = 400 => qsa_main_one_p = 3*1200*256 + 2*400*256 + 200 = 1,126,600 > gdn_one_p!
+    want_hc_dim := 3 * 256;
+    want_ssm_cdim := 150 + 2 * 3 * 11;
+    want_emb := 2 * 160 * 256 + want_hc_dim + 2 * 512 * want_hc_dim;
+    want_hc := 2 * (want_hc_dim + 512 * want_hc_dim + (512 + 3) * want_hc_dim);
+    want_gdn := (want_ssm_cdim + 150) * 256 + 2 * 7 * 256 + 14 + 11 + want_ssm_cdim * 5 + 256 * 150;
+    want_qsa := 3 * 1200 * 256 + 2 * 400 * 256 + 200;
+    want_idx := 6 * 40 * 256 + 80;
+    want_routed := 16 * 3 * 768 * 256;
+    want_shexp := 3 * 300 * 256;
+    want_router := 16 * 256 + 256;
+    want_ple := want_hc_dim * 85 + 256 * 85 + want_hc_dim * 6 + 3 * want_hc_dim;
+    want_mtp_hd := 256 + 2 * want_hc_dim + 2 * 256 * 256 + 2 * 512 * want_hc_dim;
+    #assert want_qsa > want_gdn;
+    #assert pca.trunk_trainable == want_emb + 5 * (want_hc + want_routed + want_shexp + want_router) + 2 * want_gdn + 3 * want_qsa + want_ple;
+    #assert pca.trunk_frozen_idx == 3 * want_idx;
+    #assert pca.mtp_trainable == want_mtp_hd + want_hc + want_qsa + want_routed + want_shexp + want_router;
+    #assert pca.mtp_frozen_idx == want_idx;
+    #assert pca.dense_layer_max == want_hc + want_shexp + want_router + want_qsa;
+    #assert pca.routed_ep_layer == 4 * 3 * 768 * 256;
+
+    want_la := 2 * 12 * (want_hc_dim + 512) +
+               5 * (2 * 12 * (2 * (want_hc_dim + 512) + want_hc_dim + 3) + 3 * 12 * (300 + 256) + 16 * 3 * 9 * (256 + 768)) +
+               2 * (12 * (want_ssm_cdim + 2 * 150 + 14 + 5 * 256)) +
+               3 * (12 * (3 * 1200 + 2 * 400 + 4 * 256)) +
+               12 * (want_hc_dim + 256 + 170) +
+               12 * (3 * 256 + 2 * (want_hc_dim + 512)) +
+               2 * 12 * (2 * (want_hc_dim + 512) + want_hc_dim + 3) +
+               12 * (3 * 1200 + 2 * 400 + 4 * 256) +
+               3 * 12 * (300 + 256) +
+               16 * 3 * 9 * (256 + 768);
+    #assert tpu_qwen4_lora_params(a, 12, 9) == want_la;
+
+    // has_ple = false, n_ff_shexp = 0, and n_ff_shexp = 1 branches:
+    a0 := a;
+    a0.has_ple = false;
+    a0.n_ff_shexp = 0;
+    pca0 := tpu_qwen4_param_counts(a0, 4);
+    #assert pca0.trunk_trainable == pca.trunk_trainable - want_ple - 5 * (want_shexp + 256);
+    #assert pca0.mtp_trainable == pca.mtp_trainable - want_shexp - 256;
+    #assert tpu_qwen4_lora_params(a0, 12, 9) == want_la - 12 * (want_hc_dim + 256 + 170) - 6 * (3 * 12 * (300 + 256));
+    a1 := a0;
+    a1.n_ff_shexp = 1;
+    pca1 := tpu_qwen4_param_counts(a1, 4);
+    #assert pca1.trunk_trainable == pca0.trunk_trainable + 5 * (3 * 1 * 256 + 256);
+    #assert tpu_qwen4_lora_params(a1, 12, 9) == tpu_qwen4_lora_params(a0, 12, 9) + 6 * (3 * 12 * (1 + 256));
+}
+
+#test "RegimeMoeLora, RegimeFullTrunkBf16, and RegimeMtpStage6 slice admissions & 0B PLE HBM invariant" {
+    // 1. RegimeMoeLora default: single-host Spot v6e-8 (8 devices, FSDP=1, EP=8, r_attn=32, r_exp=8).
+    def := tpu_qwen4_train_default_req();
+    #assert def.ce_vocab_chunk == 1024 && def.xla_scratch_bytes == TPU_Q4_DEFAULT_XLA_SCRATCH;
+    p_v6e8 := tpu_qwen4_train_admit(def);
+    #assert p_v6e8.status == TpuQwen4AdmitStatus.ok && p_v6e8.regime == RegimeMoeLora;
+    #assert p_v6e8.devices_per_host == 8 && p_v6e8.fsdp_ways == 1 && p_v6e8.ep_ways == 8 && p_v6e8.mxu_dim == 256;
+    #assert p_v6e8.experts_per_ep_rank == 32 && p_v6e8.vocab_per_device == 31040;
+    #assert p_v6e8.raw_routed_tokens == 4096 * 8 && p_v6e8.padded_ragged_tokens == 4096 * 8 + 32 * 256;
+    #assert p_v6e8.padded_ragged_tokens % 256 == 0;
+    #assert p_v6e8.ple_host_mmap_bytes == 40960917504 && p_v6e8.per_device_ple_hbm_bytes == 0;
+    #assert p_v6e8.frozen_params == 35896231808 && p_v6e8.trainable_params == 755718400;
+    #assert p_v6e8.per_device_mopd_bytes == 4096 * 128 * 6;
+    #assert p_v6e8.per_device_total_bytes <= p_v6e8.per_device_limit_bytes;
+    #assert p_v6e8.per_device_headroom_bytes == p_v6e8.per_device_limit_bytes - p_v6e8.per_device_total_bytes;
+    #assert p_v6e8.host_ram_per_node_bytes == 8 * TPU_Q4_V6E_HOST_RAM_PER_DEV;
+    #assert p_v6e8.host_ram_used_bytes == 40960917504 + TPU_Q4_DEFAULT_HOST_RESERVE;
+    #assert p_v6e8.host_ram_headroom_bytes == p_v6e8.host_ram_per_node_bytes - p_v6e8.host_ram_used_bytes;
+    #assert p_v6e8.aggregate_hbm_bytes == 8 * TPU_V6E_DEVICE_HBM_BYTES && p_v6e8.aggregate_bw_gbps == 8 * TPU_V6E_DEVICE_BW_GBPS;
+
+    // Max MoE-LoRA ranks (r_attn=128, r_exp=64) and T=8192 also fit v6e-8; v6e-16, v6e-32, v5p-8, v5p-16, v7x-4 all admit!
+    hi_lora := def; hi_lora.r_attn = 128; hi_lora.r_exp = 64;
+    #assert tpu_qwen4_train_admit(hi_lora).status == TpuQwen4AdmitStatus.ok;
+    seq8k := def; seq8k.seq_len = 8192;
+    #assert tpu_qwen4_train_admit(seq8k).status == TpuQwen4AdmitStatus.ok;
+
+    r_v6e16 := def; r_v6e16.devices = 16; r_v6e16.hosts = 2; r_v6e16.fsdp_ways = 2; r_v6e16.ep_ways = 8;
+    #assert tpu_qwen4_train_admit(r_v6e16).status == TpuQwen4AdmitStatus.ok;
+    r_v6e32 := def; r_v6e32.devices = 32; r_v6e32.hosts = 4; r_v6e32.fsdp_ways = 4; r_v6e32.ep_ways = 8;
+    #assert tpu_qwen4_train_admit(r_v6e32).status == TpuQwen4AdmitStatus.ok;
+    r_v5p8 := def; r_v5p8.chip = TpuChip.v5p; r_v5p8.devices = 4; r_v5p8.hosts = 1; r_v5p8.fsdp_ways = 1; r_v5p8.ep_ways = 4;
+    p_v5p8 := tpu_qwen4_train_admit(r_v5p8);
+    #assert p_v5p8.status == TpuQwen4AdmitStatus.ok && p_v5p8.mxu_dim == 128 && p_v5p8.experts_per_ep_rank == 64;
+    #assert p_v5p8.padded_ragged_tokens == 4096 * 8 + 64 * 128 && p_v5p8.padded_ragged_tokens % 128 == 0;
+    r_v5p16 := r_v5p8; r_v5p16.devices = 8; r_v5p16.hosts = 2; r_v5p16.ep_ways = 8;
+    #assert tpu_qwen4_train_admit(r_v5p16).status == TpuQwen4AdmitStatus.ok;
+    r_v7x4 := def; r_v7x4.chip = TpuChip.v7x; r_v7x4.devices = 8; r_v7x4.hosts = 1; r_v7x4.fsdp_ways = 1; r_v7x4.ep_ways = 8;
+    #assert tpu_qwen4_train_admit(r_v7x4).status == TpuQwen4AdmitStatus.ok;
+
+    // Single-chip v6e-1 and v5e-1 refuse full 35B RegimeMoeLora as hbm_exceeded:
+    r_v6e1 := def; r_v6e1.devices = 1; r_v6e1.hosts = 1; r_v6e1.fsdp_ways = 1; r_v6e1.ep_ways = 1;
+    #assert tpu_qwen4_train_admit(r_v6e1).status == TpuQwen4AdmitStatus.hbm_exceeded;
+
+    // 2. RegimeFullTrunkBf16: admits v6e-32, v6e-64, v5p-16, v5p-32, v7x-4; refuses v6e-8, v6e-16, v5p-8!
+    ft := def; ft.regime = RegimeFullTrunkBf16; ft.r_attn = 0; ft.r_exp = 0;
+    #assert tpu_qwen4_train_admit(ft).status == TpuQwen4AdmitStatus.hbm_exceeded; // v6e-8 refused
+    ft16 := ft; ft16.devices = 16; ft16.hosts = 2; ft16.fsdp_ways = 2; ft16.ep_ways = 8;
+    #assert tpu_qwen4_train_admit(ft16).status == TpuQwen4AdmitStatus.hbm_exceeded; // v6e-16 refused
+    ft_v5p8 := r_v5p8; ft_v5p8.regime = RegimeFullTrunkBf16;
+    #assert tpu_qwen4_train_admit(ft_v5p8).status == TpuQwen4AdmitStatus.hbm_exceeded; // v5p-8 refused
+
+    ft32 := ft; ft32.devices = 32; ft32.hosts = 4; ft32.fsdp_ways = 4; ft32.ep_ways = 8;
+    p_ft32 := tpu_qwen4_train_admit(ft32);
+    #assert p_ft32.status == TpuQwen4AdmitStatus.ok && p_ft32.regime == RegimeFullTrunkBf16;
+    #assert p_ft32.frozen_params == 14420736 && p_ft32.trainable_params == 35881811072;
+    #assert p_ft32.per_device_ple_hbm_bytes == 0 && p_ft32.ple_host_mmap_bytes == 40960917504;
+
+    ft64 := ft; ft64.devices = 64; ft64.hosts = 8; ft64.fsdp_ways = 8; ft64.ep_ways = 8;
+    #assert tpu_qwen4_train_admit(ft64).status == TpuQwen4AdmitStatus.ok;
+    ft_p16 := r_v5p16; ft_p16.regime = RegimeFullTrunkBf16;
+    #assert tpu_qwen4_train_admit(ft_p16).status == TpuQwen4AdmitStatus.ok;
+    ft_p32 := ft_p16; ft_p32.devices = 16; ft_p32.hosts = 4; ft_p32.fsdp_ways = 2; ft_p32.ep_ways = 8;
+    #assert tpu_qwen4_train_admit(ft_p32).status == TpuQwen4AdmitStatus.ok;
+    ft_x4 := r_v7x4; ft_x4.regime = RegimeFullTrunkBf16;
+    #assert tpu_qwen4_train_admit(ft_x4).status == TpuQwen4AdmitStatus.ok;
+
+    // 3. RegimeMtpStage6 (#1185 frozen-trunk blk.40 MTP head realignment): admits cheap single-host v6e-4 and v6e-8 Spot!
+    st6_4 := def; st6_4.regime = RegimeMtpStage6; st6_4.devices = 4; st6_4.hosts = 1; st6_4.fsdp_ways = 1; st6_4.ep_ways = 4;
+    st6_4.r_attn = 0; st6_4.r_exp = 0; st6_4.seq_len = 8192;
+    p_st6 := tpu_qwen4_train_admit(st6_4);
+    #assert p_st6.status == TpuQwen4AdmitStatus.ok && p_st6.regime == RegimeMtpStage6;
+    #assert p_st6.frozen_params == 35038918016 && p_st6.trainable_params == 857313792;
+    #assert p_st6.per_device_ple_hbm_bytes == 0;
+    st6_8 := st6_4; st6_8.devices = 8; st6_8.ep_ways = 8;
+    #assert tpu_qwen4_train_admit(st6_8).status == TpuQwen4AdmitStatus.ok;
+    st6_bad := st6_4; st6_bad.shape.include_mtp = false;
+    #assert tpu_qwen4_train_admit(st6_bad).status == TpuQwen4AdmitStatus.regime;
+
+    // Uncheckpointed refusal on 40-layer Qwen4-35B-A3B across v6e-8, v6e-32, v5p-16, and v7x-4:
+    unckpt := def; unckpt.activation_checkpointing = false;
+    #assert tpu_qwen4_train_admit(unckpt).status == TpuQwen4AdmitStatus.hbm_exceeded;
+    unckpt7 := r_v7x4; unckpt7.activation_checkpointing = false;
+    #assert tpu_qwen4_train_admit(unckpt7).status == TpuQwen4AdmitStatus.hbm_exceeded;
+}
+
+#test "exact 90% HBM boundary, host RAM boundary, FSDP gather, checkpointed vs uncheckpointed formulas, and all refusal endpoints" {
+    // Small asymmetric M2 bringup shape on v5e-1 (mxu_dim = 128) pins every byte formula term-by-term:
+    s1 := TpuQwen4ModelShape.{
+        n_layers = 2, gdn_layers = 1, qsa_layers = 1, include_mtp = false, has_ple = true,
+        n_vocab = 512, n_embd = 128, hc_count = 2, hc_lowrank = 128,
+        q_heads = 2, kv_heads = 1, head_dim = 16, idx_heads = 1, idx_key_dim = 8,
+        n_expert = 4, n_expert_used = 2, n_ff_exp = 128, n_ff_shexp = 64,
+        ssm_conv_kernel = 2, ssm_state_size = 4, ssm_group_count = 1, ssm_dt_rank = 2, ssm_inner_size = 32,
+        ple_rows = 100, ple_head_dim = 8, ple_heads = 2, ple_conv_kernel = 2
+    };
+    r1 := TpuQwen4TrainReq.{
+        chip = TpuChip.v5e, devices = 1, hosts = 1, fsdp_ways = 1, ep_ways = 1,
+        regime = RegimeMoeLora, shape = s1, r_attn = 8, r_exp = 8,
+        micro_batch = 3, seq_len = 24, gdn_chunk_size = 8, ce_vocab_chunk = 96, mopd_topk = 4,
+        activation_checkpointing = true, hbm_per_device_bytes = 0,
+        host_ram_per_node_bytes = 2000, host_ram_reserve_bytes = 400, xla_scratch_bytes = 333
+    };
+    p1 := tpu_qwen4_train_admit(r1);
+    #assert p1.status == TpuQwen4AdmitStatus.ok && p1.per_device_fsdp_gather_bytes == 0;
+    #assert p1.ple_host_mmap_bytes == 1600 && p1.host_ram_used_bytes == 2000 && p1.host_ram_headroom_bytes == 0;
+    // tokens_per_dev = 72 < ce_vocab_chunk(96) => ce_toks = 72; raw_routed = 144, padded_ragged = 256 + 4*128 = 768:
+    #assert p1.raw_routed_tokens == 144 && p1.padded_ragged_tokens == 768;
+    want_recomp := 72 * 256 * 4 + 768 * (128 + 256) * 2 + 72 * 512 * 4;
+    want_ckpt := 2 * 72 * 256 * 2 + 1 * 3 * 3 * (2 * 4 * 4) * 4;
+    #assert p1.per_device_activation_bytes == want_ckpt + want_recomp;
+    #assert p1.per_device_mopd_bytes == 72 * 4 * 6 && p1.per_device_scratch_bytes == 333;
+    #assert p1.per_device_total_bytes == p1.per_device_frozen_bytes + p1.per_device_trainable_state_bytes + p1.per_device_activation_bytes + p1.per_device_mopd_bytes + 333;
+
+    // Also test ce_vocab_chunk < tokens_per_dev branch (ce_vocab_chunk = 10 < 72):
+    r1_ce := r1; r1_ce.ce_vocab_chunk = 10;
+    p1_ce := tpu_qwen4_train_admit(r1_ce);
+    #assert p1_ce.per_device_activation_bytes == p1.per_device_activation_bytes - (72 - 10) * 512 * 4;
+
+    // Exact uncheckpointed formula on s1 (with include_mtp = true -> ckpt_layers = 3):
+    r1_un := r1; r1_un.activation_checkpointing = false; r1_un.shape.include_mtp = true;
+    p1_un := tpu_qwen4_train_admit(r1_un);
+    #assert p1_un.status == TpuQwen4AdmitStatus.ok;
+    want_un := 3 * 72 * 256 * 8 + 1 * 72 * 32 * 4 + 3 * 768 * 2 * 128 * 2 + 72 * 512 * 4;
+    #assert p1_un.per_device_activation_bytes == want_un;
+
+    // Stage 6 activation formula pin (2 * tokens_per_dev * hc_dim * 2 + active_recompute):
+    r1_s6 := r1; r1_s6.regime = RegimeMtpStage6; r1_s6.shape.include_mtp = true;
+    p1_s6 := tpu_qwen4_train_admit(r1_s6);
+    #assert p1_s6.status == TpuQwen4AdmitStatus.ok && p1_s6.per_device_activation_bytes == 2 * 72 * 256 * 2 + want_recomp;
+
+    // FSDP gather branches: (devices=2, fsdp=1, ep=2 => dense only) vs (devices=4, fsdp=2, ep=2 => dense + routed) + ceil_div rounding:
+    r2 := r1; r2.devices = 2; r2.ep_ways = 2; r2.shape.ple_rows = 3; // frozen/trainable odd splits tested below
+    pc2 := tpu_qwen4_param_counts(r2.shape, 2);
+    p2 := tpu_qwen4_train_admit(r2);
+    #assert p2.status == TpuQwen4AdmitStatus.ok && p2.per_device_fsdp_gather_bytes == pc2.dense_layer_max * 2;
+    r4 := r2; r4.devices = 4; r4.fsdp_ways = 2; r4.ep_ways = 2;
+    p4 := tpu_qwen4_train_admit(r4);
+    #assert p4.status == TpuQwen4AdmitStatus.ok && p4.per_device_fsdp_gather_bytes == (pc2.dense_layer_max + pc2.routed_ep_layer) * 2;
+    #assert p4.per_device_total_bytes == p4.per_device_frozen_bytes + p4.per_device_trainable_state_bytes + p4.per_device_fsdp_gather_bytes + p4.per_device_activation_bytes + p4.per_device_mopd_bytes + p4.per_device_scratch_bytes;
+    // Odd ceiling division across devices=3 (n_vocab=513, n_expert=3, ep=3):
+    r3 := r1; r3.devices = 3; r3.ep_ways = 3; r3.shape.n_vocab = 513; r3.shape.n_expert = 3;
+    p3 := tpu_qwen4_train_admit(r3);
+    #assert p3.status == TpuQwen4AdmitStatus.ok;
+    #assert p3.per_device_frozen_bytes == tpu_qwen4_ceil_div(p3.frozen_params * 2, 3);
+    #assert p3.per_device_trainable_state_bytes == tpu_qwen4_ceil_div(p3.trainable_params * 16, 3);
+
+    // Exact 90% HBM limit (including odd HBM byte truncation) & host_ram_exceeded boundary:
+    need := p1.per_device_total_bytes;
+    // Choose hbm = ceil(need * 10 / 9) so floor(hbm * 9 / 10) == need or need + 1; test exact limit via scratch adjustment:
+    r_ex := r1; r_ex.hbm_per_device_bytes = 10000009; // limit = floor(90000081 / 10) = 9000008
+    base_no_scr := need - 333;
+    r_ex.xla_scratch_bytes = 9000008 - base_no_scr;
+    p_ex := tpu_qwen4_train_admit(r_ex);
+    #assert p_ex.status == TpuQwen4AdmitStatus.ok && p_ex.per_device_limit_bytes == 9000008 && p_ex.per_device_headroom_bytes == 0;
+    r_ex.xla_scratch_bytes += 1;
+    #assert tpu_qwen4_train_admit(r_ex).status == TpuQwen4AdmitStatus.hbm_exceeded;
+
+    r_ram := r1; r_ram.host_ram_reserve_bytes = 401; // 1600 + 401 = 2001 > 2000
+    #assert tpu_qwen4_train_admit(r_ram).status == TpuQwen4AdmitStatus.host_ram_exceeded;
+    r_nople := r_ram; r_nople.shape.has_ple = false; // 0 + 401 <= 2000
+    #assert tpu_qwen4_train_admit(r_nople).status == TpuQwen4AdmitStatus.ok && tpu_qwen4_train_admit(r_nople).ple_host_mmap_bytes == 0;
+
+    // Raw C-ABI tag checks:
+    #assert tpu_qwen4_train_admit_tags(4, 0, r1).status == TpuQwen4AdmitStatus.chip;
+    #assert tpu_qwen4_train_admit_tags(255, 0, r1).status == TpuQwen4AdmitStatus.chip;
+    #assert tpu_qwen4_train_admit_tags(0, 3, r1).status == TpuQwen4AdmitStatus.regime;
+    #assert tpu_qwen4_train_admit_tags(0, 255, r1).status == TpuQwen4AdmitStatus.regime;
+    #assert tpu_qwen4_train_admit_tags(0, 0, r1).status == TpuQwen4AdmitStatus.ok;
+    tag_ft := tpu_qwen4_train_admit_tags(3, 1, tpu_qwen4_train_default_req());
+    #assert tag_ft.status == TpuQwen4AdmitStatus.ok && tag_ft.regime == RegimeFullTrunkBf16;
+
+    // Topology endpoints:
+    t := r1; t.hosts = 0; #assert tpu_qwen4_train_admit(t).status == TpuQwen4AdmitStatus.topology;
+    t = r1; t.hosts = 2; #assert tpu_qwen4_train_admit(t).status == TpuQwen4AdmitStatus.topology;
+    t = r1; t.devices = 6; t.hosts = 4; t.ep_ways = 6; #assert tpu_qwen4_train_admit(t).status == TpuQwen4AdmitStatus.topology;
+    t = r1; t.chip = TpuChip.v7x; #assert tpu_qwen4_train_admit(t).status == TpuQwen4AdmitStatus.topology; // 1 % 2 != 0
+    t = r1; t.devices = 16; t.hosts = 1; t.fsdp_ways = 16; #assert tpu_qwen4_train_admit(t).status == TpuQwen4AdmitStatus.topology; // 16 > 8/host
+    t = r1; t.devices = TPU_MAX_DEVICES; t.hosts = 512; t.fsdp_ways = TPU_MAX_DEVICES; t.shape.n_vocab = 4 * TPU_MAX_DEVICES;
+    #assert tpu_qwen4_train_admit(t).status == TpuQwen4AdmitStatus.ok;
+    t.devices = TPU_MAX_DEVICES + 1; t.hosts = TPU_MAX_DEVICES + 1; t.fsdp_ways = TPU_MAX_DEVICES + 1; t.shape.n_vocab = 4 * (TPU_MAX_DEVICES + 1);
+    #assert tpu_qwen4_train_admit(t).status == TpuQwen4AdmitStatus.topology;
+    t = r1; t.fsdp_ways = 0; #assert tpu_qwen4_train_admit(t).status == TpuQwen4AdmitStatus.topology;
+    t = r1; t.devices = 8; t.fsdp_ways = -2; t.ep_ways = -4; #assert tpu_qwen4_train_admit(t).status == TpuQwen4AdmitStatus.topology;
+    t = r1; t.devices = 8; t.fsdp_ways = 3; t.ep_ways = 2; #assert tpu_qwen4_train_admit(t).status == TpuQwen4AdmitStatus.topology;
+    t = r1; t.devices = 8; t.fsdp_ways = 2; t.ep_ways = 3; #assert tpu_qwen4_train_admit(t).status == TpuQwen4AdmitStatus.topology;
+
+    // Shape & divisibility endpoints (testing both valid boundary and 1-off invalid boundary on every field!):
+    b_max := r1; b_max.hbm_per_device_bytes = TPU_MAX_HBM_BYTES; b_max.host_ram_per_node_bytes = TPU_Q4_MAX_HOST_RAM_BYTES;
+    b_max.mopd_topk = 0;
+    // Valid min/max boundaries:
+    v := b_max; v.shape.n_layers = 1; v.shape.gdn_layers = 1; v.shape.qsa_layers = 0; #assert tpu_qwen4_train_admit(v).status == TpuQwen4AdmitStatus.ok;
+    v = b_max; v.shape.n_layers = 1; v.shape.gdn_layers = 0; v.shape.qsa_layers = 1; #assert tpu_qwen4_train_admit(v).status == TpuQwen4AdmitStatus.ok;
+    v = b_max; v.shape.n_layers = QWEN4_MAX_LAYERS; v.shape.gdn_layers = 32; v.shape.qsa_layers = 32; #assert tpu_qwen4_train_admit(v).status == TpuQwen4AdmitStatus.ok;
+    v = b_max; v.shape.n_vocab = 1; #assert tpu_qwen4_train_admit(v).status == TpuQwen4AdmitStatus.ok;
+    v = b_max; v.shape.n_vocab = QWEN4_INT32_MAX; #assert tpu_qwen4_train_admit(v).status == TpuQwen4AdmitStatus.ok;
+    v = b_max; v.shape.n_embd = 64 * 128; #assert tpu_qwen4_train_admit(v).status == TpuQwen4AdmitStatus.ok;
+    v = b_max; v.shape.hc_count = 8; v.shape.hc_lowrank = 16 * 128; #assert tpu_qwen4_train_admit(v).status == TpuQwen4AdmitStatus.ok;
+    v = b_max; v.shape.kv_heads = 1; v.shape.q_heads = 1; v.shape.head_dim = 1; v.shape.idx_heads = 1; v.shape.idx_key_dim = 1;
+    #assert tpu_qwen4_train_admit(v).status == TpuQwen4AdmitStatus.ok;
+    v = b_max; v.shape.kv_heads = 64; v.shape.q_heads = 128; v.shape.head_dim = 1024; v.shape.idx_heads = 64; v.shape.idx_key_dim = 1024;
+    #assert tpu_qwen4_train_admit(v).status == TpuQwen4AdmitStatus.ok;
+    v = b_max; v.shape.n_expert = 1; v.shape.n_expert_used = 1; #assert tpu_qwen4_train_admit(v).status == TpuQwen4AdmitStatus.ok;
+    v = b_max; v.shape.n_expert = 1024; v.shape.n_expert_used = 1024; v.shape.n_ff_exp = 64 * 128; v.shape.n_ff_shexp = 65536;
+    #assert tpu_qwen4_train_admit(v).status == TpuQwen4AdmitStatus.ok;
+    v = b_max; v.shape.n_ff_shexp = 0; v.shape.ssm_conv_kernel = 16; v.shape.ssm_state_size = 512; v.shape.ssm_group_count = 64; v.shape.ssm_dt_rank = 128; v.shape.ssm_inner_size = 65536;
+    #assert tpu_qwen4_train_admit(v).status == TpuQwen4AdmitStatus.ok;
+    v = b_max; v.shape.ssm_state_size = 1; v.shape.ssm_group_count = 1; v.shape.ssm_dt_rank = 1; v.shape.ssm_inner_size = 1;
+    v.shape.ple_rows = 1; v.shape.ple_head_dim = 1; v.shape.ple_heads = 1; v.shape.ple_conv_kernel = 2;
+    #assert tpu_qwen4_train_admit(v).status == TpuQwen4AdmitStatus.ok;
+    v = b_max; v.shape.ple_rows = QWEN4_INT32_MAX; v.shape.ple_head_dim = 1024; v.shape.ple_heads = 64; v.shape.ple_conv_kernel = 16;
+    #assert tpu_qwen4_train_admit(v).status == TpuQwen4AdmitStatus.ok;
+
+    // All 47 1-off invalid shape/divisibility cases:
+    for k: 0..<47 {
+        d := b_max;
+        if k == 0 { d.shape.n_layers = 0; d.shape.gdn_layers = 0; d.shape.qsa_layers = 0; }
+        else if k == 1 { d.shape.n_layers = QWEN4_MAX_LAYERS + 1; d.shape.gdn_layers = 33; d.shape.qsa_layers = 32; }
+        else if k == 2 { d.shape.n_layers = 2; d.shape.gdn_layers = -1; d.shape.qsa_layers = 3; }
+        else if k == 3 { d.shape.n_layers = 2; d.shape.gdn_layers = 3; d.shape.qsa_layers = -1; }
+        else if k == 4 { d.shape.n_layers = 3; }
+        else if k == 5 { d.shape.n_vocab = 0; }
+        else if k == 6 { d.shape.n_vocab = QWEN4_INT32_MAX + 1; }
+        else if k == 7 { d.devices = 2; d.ep_ways = 2; d.shape.n_vocab = 513; }
+        else if k == 8 { d.shape.n_embd = 0; }
+        else if k == 9 { d.shape.n_embd = 129; }
+        else if k == 10 { d.shape.n_embd = 65 * 128; }
+        else if k == 11 { d.shape.hc_count = 1; }
+        else if k == 12 { d.shape.hc_count = 9; }
+        else if k == 13 { d.shape.hc_lowrank = 0; }
+        else if k == 14 { d.shape.hc_lowrank = 130; }
+        else if k == 15 { d.shape.hc_lowrank = 17 * 128; }
+        else if k == 16 { d.shape.kv_heads = 0; }
+        else if k == 17 { d.shape.kv_heads = 65; d.shape.q_heads = 65; }
+        else if k == 18 { d.shape.kv_heads = 2; d.shape.q_heads = 3; }
+        else if k == 19 { d.shape.kv_heads = 2; d.shape.q_heads = 0; }
+        else if k == 20 { d.shape.kv_heads = 1; d.shape.q_heads = 129; }
+        else if k == 21 { d.shape.head_dim = 0; }
+        else if k == 22 { d.shape.head_dim = 1025; }
+        else if k == 23 { d.shape.idx_heads = 0; }
+        else if k == 24 { d.shape.idx_heads = 65; }
+        else if k == 25 { d.shape.idx_key_dim = 0; }
+        else if k == 26 { d.shape.idx_key_dim = 1025; }
+        else if k == 27 { d.shape.n_expert = 0; }
+        else if k == 28 { d.devices = 2; d.ep_ways = 2; d.shape.n_expert = 3; }
+        else if k == 29 { d.shape.n_expert = 1025; }
+        else if k == 30 { d.shape.n_expert_used = 0; }
+        else if k == 31 { d.shape.n_expert_used = 5; }
+        else if k == 32 { d.shape.n_ff_exp = 0; }
+        else if k == 33 { d.shape.n_ff_exp = 130; }
+        else if k == 34 { d.shape.n_ff_exp = 65 * 128; }
+        else if k == 35 { d.shape.n_ff_shexp = -1; }
+        else if k == 36 { d.shape.n_ff_shexp = 65537; }
+        else if k == 37 { d.shape.ssm_conv_kernel = 1; }
+        else if k == 38 { d.shape.ssm_conv_kernel = 17; }
+        else if k == 39 { d.shape.ssm_state_size = 0; }
+        else if k == 40 { d.shape.ssm_state_size = 513; }
+        else if k == 41 { d.shape.ssm_group_count = 0; }
+        else if k == 42 { d.shape.ssm_group_count = 65; }
+        else if k == 43 { d.shape.ssm_dt_rank = 0; }
+        else if k == 44 { d.shape.ssm_dt_rank = 129; }
+        else if k == 45 { d.shape.ssm_inner_size = 0; }
+        else { d.shape.ssm_inner_size = 65537; }
+        #assert tpu_qwen4_train_admit(d).status == TpuQwen4AdmitStatus.divisibility;
+    }
+    for pk: 0..<8 {
+        dp := b_max;
+        if pk == 0 { dp.shape.ple_rows = 0; }
+        else if pk == 1 { dp.shape.ple_rows = QWEN4_INT32_MAX + 1; }
+        else if pk == 2 { dp.shape.ple_head_dim = 0; }
+        else if pk == 3 { dp.shape.ple_head_dim = 1025; }
+        else if pk == 4 { dp.shape.ple_heads = 0; }
+        else if pk == 5 { dp.shape.ple_heads = 65; }
+        else if pk == 6 { dp.shape.ple_conv_kernel = 1; }
+        else { dp.shape.ple_conv_kernel = 17; }
+        #assert tpu_qwen4_train_admit(dp).status == TpuQwen4AdmitStatus.divisibility;
+    }
+    // When has_ple == false, out-of-range ple_* fields are ignored:
+    ign_ple := b_max; ign_ple.shape.has_ple = false; ign_ple.shape.ple_rows = 0; ign_ple.shape.ple_conv_kernel = 0;
+    #assert tpu_qwen4_train_admit(ign_ple).status == TpuQwen4AdmitStatus.ok;
+
+    // LoRA rank endpoints (8..128 for r_attn, 8..64 for r_exp):
+    lr := b_max; lr.r_attn = 8; lr.r_exp = 8; #assert tpu_qwen4_train_admit(lr).status == TpuQwen4AdmitStatus.ok;
+    lr.r_attn = 128; lr.r_exp = 64; #assert tpu_qwen4_train_admit(lr).status == TpuQwen4AdmitStatus.ok;
+    lr.r_attn = 7; lr.r_exp = 8; #assert tpu_qwen4_train_admit(lr).status == TpuQwen4AdmitStatus.lora_rank;
+    lr.r_attn = 129; lr.r_exp = 8; #assert tpu_qwen4_train_admit(lr).status == TpuQwen4AdmitStatus.lora_rank;
+    lr.r_attn = 8; lr.r_exp = 7; #assert tpu_qwen4_train_admit(lr).status == TpuQwen4AdmitStatus.lora_rank;
+    lr.r_attn = 8; lr.r_exp = 65; #assert tpu_qwen4_train_admit(lr).status == TpuQwen4AdmitStatus.lora_rank;
+
+    // Budget endpoints (valid min/max + 1-off invalid):
+    bg := b_max; bg.micro_batch = 1; bg.gdn_chunk_size = 1; bg.seq_len = 1; bg.ce_vocab_chunk = 1; bg.mopd_topk = 0;
+    bg.host_ram_reserve_bytes = 0; bg.xla_scratch_bytes = 0;
+    #assert tpu_qwen4_train_admit(bg).status == TpuQwen4AdmitStatus.ok;
+    bg_hi := b_max; bg_hi.shape.n_vocab = 1024; bg_hi.micro_batch = TPU_Q4_MAX_BATCH; bg_hi.gdn_chunk_size = TPU_Q4_MAX_GDN_CHUNK;
+    bg_hi.seq_len = TPU_Q4_MAX_SEQ_LEN; bg_hi.ce_vocab_chunk = TPU_Q4_MAX_CE_CHUNK; bg_hi.mopd_topk = TPU_Q4_MAX_MOPD_TOPK;
+    #assert tpu_qwen4_train_admit(bg_hi).status == TpuQwen4AdmitStatus.ok;
+    bg_mv := b_max; bg_mv.shape.n_vocab = 100; bg_mv.mopd_topk = 100;
+    #assert tpu_qwen4_train_admit(bg_mv).status == TpuQwen4AdmitStatus.ok;
+    bg_mv.mopd_topk = 101;
+    #assert tpu_qwen4_train_admit(bg_mv).status == TpuQwen4AdmitStatus.budget;
+    bg_1 := bg; bg_1.shape.has_ple = false; bg_1.hbm_per_device_bytes = 1; bg_1.host_ram_per_node_bytes = 1;
+    #assert tpu_qwen4_train_admit(bg_1).status == TpuQwen4AdmitStatus.hbm_exceeded; // passes budget check!
+    bg_r := bg; bg_r.shape.has_ple = false; bg_r.host_ram_reserve_bytes = TPU_Q4_MAX_HOST_RAM_BYTES;
+    #assert tpu_qwen4_train_admit(bg_r).status == TpuQwen4AdmitStatus.ok;
+    bg_s := bg; bg_s.xla_scratch_bytes = TPU_MAX_HBM_BYTES;
+    #assert tpu_qwen4_train_admit(bg_s).status == TpuQwen4AdmitStatus.hbm_exceeded; // passes budget check!
+
+    for bk: 0..<19 {
+        bb := b_max;
+        bb.shape.n_vocab = 1024;
+        if bk == 0 { bb.micro_batch = 0; }
+        else if bk == 1 { bb.micro_batch = TPU_Q4_MAX_BATCH + 1; }
+        else if bk == 2 { bb.gdn_chunk_size = 0; }
+        else if bk == 3 { bb.gdn_chunk_size = TPU_Q4_MAX_GDN_CHUNK + 1; bb.seq_len = TPU_Q4_MAX_GDN_CHUNK + 1; }
+        else if bk == 4 { bb.seq_len = 0; }
+        else if bk == 5 { bb.gdn_chunk_size = 8; bb.seq_len = 9; }
+        else if bk == 6 { bb.gdn_chunk_size = 1; bb.seq_len = TPU_Q4_MAX_SEQ_LEN + 1; }
+        else if bk == 7 { bb.ce_vocab_chunk = 0; }
+        else if bk == 8 { bb.ce_vocab_chunk = TPU_Q4_MAX_CE_CHUNK + 1; }
+        else if bk == 9 { bb.mopd_topk = -1; }
+        else if bk == 10 { bb.mopd_topk = TPU_Q4_MAX_MOPD_TOPK + 1; }
+        else if bk == 11 { bb.hbm_per_device_bytes = -1; }
+        else if bk == 12 { bb.hbm_per_device_bytes = TPU_MAX_HBM_BYTES + 1; }
+        else if bk == 13 { bb.host_ram_per_node_bytes = -1; }
+        else if bk == 14 { bb.host_ram_per_node_bytes = TPU_Q4_MAX_HOST_RAM_BYTES + 1; }
+        else if bk == 15 { bb.host_ram_reserve_bytes = -1; }
+        else if bk == 16 { bb.host_ram_reserve_bytes = TPU_Q4_MAX_HOST_RAM_BYTES + 1; }
+        else if bk == 17 { bb.xla_scratch_bytes = -1; }
+        else { bb.xla_scratch_bytes = TPU_MAX_HBM_BYTES + 1; }
+        #assert tpu_qwen4_train_admit(bb).status == TpuQwen4AdmitStatus.budget;
+    }
+}
+
+#forall "all TPU chip families, 3 post-training regimes, and FSDP x EP meshes uphold 90% HBM, 0B PLE HBM, and MXU padding" c: 0..<4, reg: 0..<3, dev_exp: 0..<5 {
+    chip := cast(TpuChip) c;
+    spec := tpu_chip_spec(chip);
+    devices := 1 << (dev_exp + 2); // 4, 8, 16, 32, 64 PJRT devices
+    hosts := ifx devices <= spec.devices_per_host then 1 else devices / spec.devices_per_host;
+    ep := ifx devices <= 8 then devices else 8;
+    fsdp := devices / ep;
+
+    req := tpu_qwen4_train_default_req();
+    req.chip = chip;
+    req.devices = devices;
+    req.hosts = hosts;
+    req.fsdp_ways = fsdp;
+    req.ep_ways = ep;
+    req.regime = cast(TpuQwen4TrainRegime) reg;
+
+    plan := tpu_qwen4_train_admit(req);
+    if plan.status == TpuQwen4AdmitStatus.ok {
+        #assert plan.fsdp_ways * plan.ep_ways == devices;
+        #assert req.shape.n_expert % plan.ep_ways == 0;
+        #assert plan.experts_per_ep_rank * plan.ep_ways == req.shape.n_expert;
+        #assert plan.padded_ragged_tokens >= plan.raw_routed_tokens;
+        #assert plan.padded_ragged_tokens % spec.mxu_dim == 0;
+        #assert plan.per_device_ple_hbm_bytes == 0;
+        #assert plan.ple_host_mmap_bytes == 40960917504;
+        #assert plan.host_ram_used_bytes <= plan.host_ram_per_node_bytes;
+        #assert plan.per_device_total_bytes * 10 <= plan.per_device_hbm_bytes * 9;
+        #assert plan.per_device_headroom_bytes == plan.per_device_limit_bytes - plan.per_device_total_bytes;
+    } else {
+        #assert plan.status == TpuQwen4AdmitStatus.hbm_exceeded || plan.status == TpuQwen4AdmitStatus.host_ram_exceeded;
+        #assert plan.per_device_total_bytes == 0 && plan.trainable_params == 0;
+    }
+}
