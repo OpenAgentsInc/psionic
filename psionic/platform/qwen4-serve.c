@@ -2239,7 +2239,8 @@ static int plan_xml_skip_tokens(const Qwen4StreamParser *sp,
     if (!jnodes) return 0;
 
     coax_t_Q4ParseState cst = {
-        sp->phase, sp->cursor, sp->content_base, sp->emitted_calls, sp->incomplete != 0
+        sp->phase, sp->cursor, sp->content_base, sp->emitted_calls,
+        sp->incomplete != 0, sp->no_tools != 0
     };
     coax_v_t_Q4ParseState vst = { &cst, 1 };
     coax_string c_acc = { sp->acc ? sp->acc : "", (int64_t)sp->acc_len };
@@ -2641,7 +2642,9 @@ static void handle_inference(ServerState *sv, int fd,
     }
 
     Qwen4StreamParser sp;
-    qwen4_stream_parser_init(&sp, qwen4_parse_mode_for_effort(pp.effort_code), tools_buf.data, tools_buf.len);
+    int disable_tool_parse = (!has_tools || tc_mode == Q4_TC_NONE_MODE) ? 1 : 0;
+    int parse_mode = qwen4_parse_mode_for_effort(pp.effort_code) + (disable_tool_parse ? QWEN4_PARSE_NO_TOOLS : 0);
+    qwen4_stream_parser_init(&sp, parse_mode, tools_buf.data, tools_buf.len);
     const Qwen4Tokenizer *tok = qwen4_session_tokenizer(sv->sess);
 
     int32_t nl_id = -1;
@@ -2654,7 +2657,7 @@ static void handle_inference(ServerState *sv, int fd,
     }
 
     int think_budget = (int)qwen4_think_budget((int64_t)pp.effort_code, (int64_t)max_tok, has_tools != 0);
-    int suppress_tool_call = (tc_mode == Q4_TC_NONE_MODE) ? 1 : 0;
+    int suppress_tool_call = (has_tools && tc_mode == Q4_TC_NONE_MODE) ? 1 : 0;
 
     if (stream) {
         if (to_prefill > 0) {
@@ -3527,7 +3530,8 @@ static int run_qual_turn(ServerState *sv,
     }
 
     Qwen4StreamParser sp;
-    qwen4_stream_parser_init(&sp, qwen4_parse_mode_for_effort(pp.effort_code), tools_json, tlen);
+    int eval_parse_mode = qwen4_parse_mode_for_effort(pp.effort_code) + ((tools_json && tlen > 0) ? 0 : QWEN4_PARSE_NO_TOOLS);
+    qwen4_stream_parser_init(&sp, eval_parse_mode, tools_json, tlen);
     const Qwen4Tokenizer *tok = qwen4_session_tokenizer(sv->sess);
 
     Qwen4SampleParams sp_cfg;
@@ -3938,6 +3942,7 @@ static void dispatch_client_conn(ServerState *sv, int cfd) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
     int rc = pthread_create(&th, &attr, client_worker_entry, t);
     pthread_attr_destroy(&attr);
     if (rc != 0) {

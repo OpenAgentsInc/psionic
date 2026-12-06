@@ -63,6 +63,7 @@ typedef struct {
     int64_t content_base;
     int64_t emitted_calls;
     _Bool   incomplete;
+    _Bool   no_tools;
 } qwen4_coax_parse_state;
 
 typedef struct {
@@ -1960,6 +1961,7 @@ int qwen4_stream_parser_init(Qwen4StreamParser *sp, int parse_mode,
     sp->content_base = st.content_base;
     sp->emitted_calls = st.emitted_calls;
     sp->incomplete = st.incomplete ? 1 : 0;
+    sp->no_tools = st.no_tools ? 1 : 0;
     qwen4_utf8_decoder_init(&sp->utf8);
 
     if (tools_json && tools_len > 0) {
@@ -2009,6 +2011,7 @@ static int qwen4_sp_step(Qwen4StreamParser *sp, int is_final,
     saved.content_base = sp->content_base;
     saved.emitted_calls = sp->emitted_calls;
     saved.incomplete = sp->incomplete != 0;
+    saved.no_tools = sp->no_tools != 0;
 
     size_t need_jnodes = (sp->tools_len + sp->acc_len) / 2u + 256u;
     size_t call_cap = 16u;
@@ -2048,6 +2051,7 @@ static int qwen4_sp_step(Qwen4StreamParser *sp, int is_final,
             sp->content_base = st.content_base;
             sp->emitted_calls = st.emitted_calls;
             sp->incomplete = st.incomplete ? 1 : 0;
+            sp->no_tools = st.no_tools ? 1 : 0;
 
             size_t nc = (size_t)step.new_calls;
             if (nc > 0) {

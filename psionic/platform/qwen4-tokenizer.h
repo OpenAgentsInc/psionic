@@ -67,6 +67,7 @@ extern "C" {
 #define QWEN4_PARSE_ADAPTIVE        0 /* <think> was prefilled in generation prompt */
 #define QWEN4_PARSE_OFF             1 /* <think></think> was prefilled in generation prompt */
 #define QWEN4_PARSE_RAW             2 /* unprefilled assistant body (decides whether <think> starts) */
+#define QWEN4_PARSE_NO_TOOLS        4 /* flag: keep literal <tool_call> in content (no tool extraction) */
 
 /* Return codes (0 = success, negative = error). */
 #define QWEN4_OK                    0
@@ -148,6 +149,7 @@ typedef struct {
     int64_t          content_base;
     int64_t          emitted_calls;
     int              incomplete;
+    int              no_tools;
     Qwen4Utf8Decoder utf8;
     char            *acc;
     size_t           acc_len;

@@ -1005,6 +1005,43 @@ int main(void) {
         CHECK(strstr(http_body_ptr(&resp), "\"name\":\"write_file\"") != NULL);
         CHECK(strstr(http_body_ptr(&resp), "\\\"path\\\": \\\"a.txt\\\"") != NULL);
         buf_free(&resp);
+
+        /* 5f: >8 KiB (20 KiB) echoed assistant tool_calls[].function.arguments succeeds (HTTP 200)! */
+        q4_atomic_store_int(&sess->gen_mode, MOCK_GEN_STATIC_STOP);
+        {
+            Buf big_req = {0};
+            buf_adds(&big_req,
+                     "{\"messages\":[{\"role\":\"user\",\"content\":\"write file\"},"
+                     "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_big_1\","
+                     "\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"filePath\\\":\\\"big.c\\\",\\\"content\\\":\\\"");
+            for (int k = 0; k < 20000; k++) {
+                char ch = (char)('a' + (k % 26));
+                buf_add(&big_req, &ch, 1);
+            }
+            buf_adds(&big_req,
+                     "\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_big_1\",\"content\":\"ok\"},"
+                     "{\"role\":\"user\",\"content\":\"next step\"}],\"reasoning_effort\":\"none\",\"max_tokens\":8}");
+            CHECK(http_raw_request(port, "POST", "/v1/chat/completions", NULL, big_req.data, &st, &resp) == 0);
+            buf_free(&big_req);
+            fprintf(stderr, "[p0b] 0.4d 20KiB echoed tool arguments HTTP status=%d\n", st);
+            CHECK(st == 200);
+            CHECK(strstr(http_body_ptr(&resp), "\"content\":\"OK\"") != NULL);
+            buf_free(&resp);
+        }
+
+        /* 5g: Tool-free request preserves literal <tool_call> token in content instead of entering phase=3! */
+        q4_atomic_store_int(&sess->gen_mode, MOCK_GEN_PREFER_TOOL_OPEN);
+        {
+            const char *req_lit_tc =
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"Emit literal tag\"}],"
+                "\"reasoning_effort\":\"none\",\"max_tokens\":2}";
+            CHECK(http_raw_request(port, "POST", "/v1/chat/completions", NULL, req_lit_tc, &st, &resp) == 0);
+            fprintf(stderr, "[p0b] 0.4e tool-free literal <tool_call> response: %s\n", http_body_ptr(&resp));
+            CHECK(st == 200);
+            CHECK(strstr(http_body_ptr(&resp), "\"tool_calls\"") == NULL);
+            CHECK(strstr(http_body_ptr(&resp), "\"content\":\"<tool_call><tool_call>\"") != NULL);
+            buf_free(&resp);
+        }
     }
 
     /* ---------------------------------------------------------------------

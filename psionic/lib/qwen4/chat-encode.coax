@@ -33,7 +33,6 @@ Q4_ROLE_TOOL      :: 3;
 
 Q4_MAX_MSGS     :: 256;
 Q4_MAX_CALL_IDS :: 64;
-Q4_MAX_ARG_STR  :: 8192;
 Q4_MAX_KEY_STR  :: 256;
 
 Q4Seg :: struct {
@@ -399,22 +398,28 @@ q4_w_arg_pairs :: (w: [] Q4Writer, d: Jv, args_node: int, scratch_nodes: [] JvNo
   ak := jv_kind(d, args_node);
   if ak <= JV_NULL || w[0].err != Q4_OK { return; }
   if ak == JV_STRING {
-    abuf: [Q4_MAX_ARG_STR] u8;
-    alen := jv_str(d, args_node, abuf[..]);
-    if alen == -1 { w[0].err = Q4_ERR_CAP; return; }
-    trimmed := q4_trim_range(abuf[..], 0, alen, true, true);
-    if trimmed.len == 0 { return; }
-    ad: [1] Jv;
-    if !jv_parse(ad[..], cast(string) abuf[trimmed.off..<trimmed.off + trimmed.len], scratch_nodes) {
-      w[0].err = Q4_ERR_ARGS;
-      return;
+    raw := jv_raw(d, args_node);
+    if w[0].bytes.count - w[0].nbyte < raw.count { w[0].err = Q4_ERR_CAP; return; }
+    saved_bytes := w[0].bytes;
+    split := saved_bytes.count - raw.count;
+    abuf := saved_bytes[split..<saved_bytes.count];
+    w[0].bytes = saved_bytes[0..<split];
+    alen := jv_unescape(raw, abuf);
+    trimmed := q4_trim_range(abuf, 0, alen, true, true);
+    if trimmed.len > 0 {
+      ad: [1] Jv;
+      if !jv_parse(ad[..], cast(string) abuf[trimmed.off..<trimmed.off + trimmed.len], scratch_nodes) {
+        w[0].err = Q4_ERR_ARGS;
+      } else {
+        rk := jv_kind(ad[0], 0);
+        if rk != JV_OBJECT && rk != JV_ARRAY {
+          w[0].err = Q4_ERR_ARGS;
+        } else {
+          q4_w_arg_pairs(w, ad[0], 0, scratch_nodes[ad[0].count..<scratch_nodes.count]);
+        }
+      }
     }
-    rk := jv_kind(ad[0], 0);
-    if rk != JV_OBJECT && rk != JV_ARRAY {
-      w[0].err = Q4_ERR_ARGS;
-      return;
-    }
-    q4_w_arg_pairs(w, ad[0], 0, scratch_nodes[ad[0].count..<scratch_nodes.count]);
+    w[0].bytes = saved_bytes;
     return;
   }
   if ak == JV_OBJECT {
@@ -1243,17 +1248,46 @@ q4_chat_encode_json :: (
   jo_end(ko[..]); jo_end(ko[..]); jo_end(ko[..]); jo_end(ko[..]); jo_end(ko[..]);
   #assert q4_chat_encode_json(jo_text(ko[..]), "", false, -1, "", 1, jnodes[..], segs[..], bytes[..], ns[..], nb[..], eff[..]) == Q4_ERR_CAP;
 
-  ajson: [9000] u8;
+  // Arbitrary >8 KiB tool-call arguments string succeeds when caller out_bytes fits output + tail scratch,
+  // refuses at exact split boundary, and restores w[0].bytes for trailing </function>\n</tool_call><|im_end|>\n.
+  ajson: [18000] u8;
   ao: [1] Jo;
   jo_start(ao[..], ajson[..]);
   jo_arr(ao[..]); jo_obj(ao[..]); jo_key(ao[..], "role"); jo_str(ao[..], "assistant"); jo_key(ao[..], "tool_calls");
-  jo_arr(ao[..]); jo_obj(ao[..]); jo_key(ao[..], "name"); jo_str(ko[..], "f");
-  // Reset ao cleanly
-  jo_start(ao[..], ajson[..]);
-  jo_arr(ao[..]); jo_obj(ao[..]); jo_key(ao[..], "role"); jo_str(ao[..], "assistant"); jo_key(ao[..], "tool_calls");
-  jo_arr(ao[..]); jo_obj(ao[..]); jo_key(ao[..], "name"); jo_str(ao[..], "f"); jo_key(ao[..], "arguments");
-  longa: [8193] u8; for i: 0..<8193 { longa[i] = ' '; }
-  jo_str(ao[..], cast(string) longa[..]);
+  jo_arr(ao[..]); jo_obj(ao[..]); jo_key(ao[..], "name"); jo_str(ao[..], "write"); jo_key(ao[..], "arguments");
+  inner_buf: [16500] u8;
+  io: [1] Jo;
+  jo_start(io[..], inner_buf[..]);
+  jo_obj(io[..]); jo_key(io[..], "body");
+  longa: [16000] u8; for i: 0..<16000 { longa[i] = 'a'; }
+  jo_str(io[..], cast(string) longa[..]);
+  jo_end(io[..]);
+  raw_arg_len := jo_text(io[..]).count;
+  jo_str(ao[..], jo_text(io[..]));
   jo_end(ao[..]); jo_end(ao[..]); jo_end(ao[..]); jo_end(ao[..]);
-  #assert q4_chat_encode_json(jo_text(ao[..]), "", false, -1, "", 1, jnodes[..], segs[..], bytes[..], ns[..], nb[..], eff[..]) == Q4_ERR_CAP;
+  big_out: [36000] u8;
+  #assert q4_chat_encode_json(jo_text(ao[..]), "", false, -1, "", 1, jnodes[..], segs[..], big_out[..], ns[..], nb[..], eff[..]) == Q4_OK;
+  #assert nb[0] > 16000;
+
+  // Exact scratch boundary on 50-space (> 35-byte post-call suffix) JSON string argument:
+  // pre_ws_n bytes written before q4_w_arg_pairs; raw.count == 50 > post_n (35).
+  ws50 := "[{\"role\":\"assistant\",\"tool_calls\":[{\"name\":\"f\",\"arguments\":\"                                                  \"}]}]";
+  #assert q4_chat_encode_json(ws50, "", false, -1, "off", 1, jnodes[..], segs[..], bytes[..], ns[..], nb[..], eff[..]) == Q4_OK;
+  full_ws50 := nb[0];
+  pre_ws_n := full_ws50 - 35;
+  // At pre_ws_n + 50: w[0].bytes.count - w[0].nbyte == 50 == raw.count -> Q4_OK (kills '<' -> '<=')
+  #assert q4_chat_encode_json(ws50, "", false, -1, "off", 1, jnodes[..], segs[..], bytes[0..<pre_ws_n + 50], ns[..], nb[..], eff[..]) == Q4_OK;
+  // At pre_ws_n + 49: 49 < 50 -> Q4_ERR_CAP even though 49 >= 35 post-call bytes (kills '-' -> '+' and assignment removal!)
+  #assert q4_chat_encode_json(ws50, "", false, -1, "off", 1, jnodes[..], segs[..], bytes[0..<pre_ws_n + 49], ns[..], nb[..], eff[..]) == Q4_ERR_CAP;
+
+  // Inner write vs tail-scratch split boundary: raw.count == 50 ("{\"k\":1}" + 41 spaces), inner output == 29 bytes ("<parameter=k>\n1\n</parameter>\n").
+  // Need pre_ws_n + 29 + 50 = pre_ws_n + 79 during inner write (even though final output is only pre_ws_n + 29 + 35 = pre_ws_n + 64!).
+  // At pre_ws_n + 78, w[0].bytes = saved_bytes[0..<split] catches inner overflow -> Q4_ERR_CAP (kills w[0].bytes = saved_bytes[0..<split] removal!).
+  kv50 := "[{\"role\":\"assistant\",\"tool_calls\":[{\"name\":\"f\",\"arguments\":\"{\\\"k\\\":1}                                         \"}]}]";
+  #assert q4_chat_encode_json(kv50, "", false, -1, "off", 1, jnodes[..], segs[..], bytes[0..<pre_ws_n + 78], ns[..], nb[..], eff[..]) == Q4_ERR_CAP;
+  #assert q4_chat_encode_json(kv50, "", false, -1, "off", 1, jnodes[..], segs[..], bytes[0..<pre_ws_n + 79], ns[..], nb[..], eff[..]) == Q4_OK;
+  // And when post-call suffix (35 bytes) exceeds raw.count (4 bytes), full_ws4 succeeds ONLY because w[0].bytes = saved_bytes was restored!
+  ws4 := "[{\"role\":\"assistant\",\"tool_calls\":[{\"name\":\"f\",\"arguments\":\"    \"}]}]";
+  #assert q4_chat_encode_json(ws4, "", false, -1, "off", 1, jnodes[..], segs[..], bytes[0..<pre_ws_n + 35], ns[..], nb[..], eff[..]) == Q4_OK;
+  #assert raw_arg_len > 16000;
 }
