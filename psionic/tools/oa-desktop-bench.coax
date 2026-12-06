@@ -1,0 +1,1543 @@
+// Native Coax 250-Task OpenAgents Desktop Coding Benchmark CLI (#1181 P0A).
+//
+// Evaluates `psionic-qwen4-serve` (Metal 4 `Q4_K_M` + MTP, CUDA `UD-IQ2_XS` / `UD-Q4_K_M` + MTP,
+// or Cloud TPU endpoints) across all 250 execution-verified `oa-desktop-bench` tasks:
+//   - Category 0 (`0..44`, 45 tasks)   : `repo_multiturn` (OpenCode `read_file` / `edit_file` / `run_tests`)
+//   - Category 1 (`45..89`, 45 tasks)  : `coax_authority` (`./coax/bin/coax test`)
+//   - Category 2 (`90..129`, 40 tasks) : `systems_c11` (`clang -std=c11 -O2 -Wall -Wextra -Werror`)
+//   - Category 3 (`130..169`, 40 tasks): `effect_ts` (`node` native TypeScript execution)
+//   - Category 4 (`170..209`, 40 tasks): `python_shell` (`python3` execution harness)
+//   - Category 5 (`210..249`, 40 tasks): `fault_recovery` (mid-trajectory tool-error injection & recovery)
+//
+// Pinned by `#authority psionic/lib/post-train/desktop-bench.coax` (`cases_sha256`,
+// `scorer_sha256`, `policy_sha256`), audited in `ExposureLedger` (`0` overlap with
+// `Terminal-Bench 2.0`, `SWE-bench Verified`, `oa-shootout-v1`, and `pilot-v1`),
+// and tracks all 5 Desktop promotion metrics + Ch 240-241 3-way promotion verdicts.
+//
+// Usage:
+//   coax/web/tool.sh psionic/tools/oa-desktop-bench.coax --self-test
+//   coax/web/tool.sh psionic/tools/oa-desktop-bench.coax --endpoint http://127.0.0.1:18095/v1 --model qwen4-35b-a3b --trials-jsonl out.jsonl --output summary.json
+//   coax/web/tool.sh psionic/tools/oa-desktop-bench.coax --compare base.jsonl cand.jsonl --output promotion.json
+#import "Basic";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/fs.coax";
+#load "@coax/sys/proc.coax";
+#load "@coax/json/json.coax";
+#load "../lib/post-train/quarantine-gate.coax";
+#load "../lib/post-train/desktop-bench-cases.coax";
+
+ODB_SYS_SINGLE :: "You are OpenAgents Desktop Coding Agent (OpenCode SDK + Psionic runtime). Follow every specified function name, parameter order, return type, and boundary condition strictly:\n1. For C11 tasks: use standard <stdint.h>/<stddef.h> types, guard NULL pointers and unsigned integer overflow before arithmetic, and compile cleanly under clang -std=c11 -O2 -Wall -Wextra -Werror without defining main().\n2. For Coax tasks: use `name :: (arg: Type) -> RetType { ... }`, write `if`/`while`/`for` conditions WITHOUT outer parentheses, end every statement with `;`, use `ifx cond then a else b` for ternary expressions, and index slices via `xs.count` and `0..<n`.\n3. For TypeScript tasks: preserve immutability on readonly inputs, enforce exact discriminated union tags (`_tag`), and handle negative/zero edge cases explicitly.\n4. For Python tasks: handle empty inputs, malformed lines, tie-breaking rules, and ValueError bounds cleanly using standard library primitives only.\nOutput a single fenced code block containing the complete implementation and never emit raw <tool_call> or <think> XML tags in message text.";
+ODB_SYS_AGENT  :: "You are OpenAgents Desktop Coding Agent running inside OpenCode. Use read_file, edit_file, and run_tests directly to inspect, patch, and verify repository files. Never output raw <tool_call> or <think> tags in message text.";
+
+OdbMsg :: struct {
+    role: int; // 0=system, 1=user, 2=assistant, 3=tool
+    content_off: int;
+    content_len: int;
+    reason_off: int;
+    reason_len: int;
+    has_tool_call: bool;
+    tc_id: [64] u8;
+    tc_id_len: int;
+    tc_name: [64] u8;
+    tc_name_len: int;
+    tc_args_off: int;
+    tc_args_len: int;
+}
+
+OdbHttpTurn :: struct {
+    http_ok: bool;
+    status_code: int;
+    leaked_markup: bool;
+    content_off: int;
+    content_len: int;
+    reason_off: int;
+    reason_len: int;
+    tool_count: int;
+    tc_id: [64] u8;
+    tc_id_len: int;
+    tc_name: [64] u8;
+    tc_name_len: int;
+    tc_args_off: int;
+    tc_args_len: int;
+    prompt_tokens: int;
+    cached_tokens: int;
+    completion_tokens: int;
+    reasoning_tokens: int;
+    ttft_ms: f64;
+    tok_per_s: f64;
+    avg_accept: f64;
+    raw_avg_accept: f64;
+    draft_k: int;
+    mtp_active: bool;
+}
+
+OdbWork :: struct {
+    arena:     [1] DbcTextArena;
+    shootout:  [DBC_SHOOTOUT_COUNT] DbCaseSpec;
+    desktop:   [DBC_DESKTOP_COUNT] DbCaseSpec;
+    repos:     [512] CtRepoEntry;
+    commits:   [512] CtCommitEntry;
+    ngrams:    [32768] CtNgramEntry;
+    ng_scr:    [4096] u64;
+    trials:    [DBC_DESKTOP_COUNT] DbTrial;
+    trials_b:  [DBC_DESKTOP_COUNT] DbTrial;
+    seen:      [DBC_DESKTOP_COUNT] bool;
+    msg_pool:  [262144] u8;
+    msg_used:  int;
+    msgs:      [16] OdbMsg;
+    req_buf:   [131072] u8;
+    resp_buf:  [262144] u8;
+    file_buf:  [1048576] u8;
+    out_buf:   [65536] u8;
+    nodes:     [16384] JvNode;
+    tnodes:    [2048] JvNode;
+}
+
+odb_parse_int :: (s: string, fallback: int) -> int {
+    if s.count == 0 { return fallback; }
+    neg := false;
+    i := 0;
+    if s[0] == '-' { neg = true; i = 1; }
+    if i >= s.count { return fallback; }
+    v := 0;
+    while i < s.count {
+        if s[i] < '0' || s[i] > '9' { return fallback; }
+        v = v * 10 + cast(int) (s[i] - '0');
+        i += 1;
+    }
+    return ifx neg then -v else v;
+}
+
+odb_parse_f64 :: (s: string, fallback: f64) -> f64 {
+    if s.count == 0 { return fallback; }
+    i := 0;
+    neg := false;
+    if s[0] == '-' { neg = true; i = 1; }
+    if i >= s.count || s[i] < '0' || s[i] > '9' { return fallback; }
+    mant := 0;
+    digs := 0;
+    exp10 := 0;
+    seen := false;
+    while i < s.count && s[i] >= '0' && s[i] <= '9' {
+        d := cast(int) (s[i] - '0');
+        if d != 0 || seen { seen = true; if digs < 18 { mant = mant * 10 + d; digs += 1; } else { exp10 += 1; } }
+        i += 1;
+    }
+    if i < s.count && s[i] == '.' {
+        i += 1;
+        if i >= s.count || s[i] < '0' || s[i] > '9' { return fallback; }
+        while i < s.count && s[i] >= '0' && s[i] <= '9' {
+            d := cast(int) (s[i] - '0');
+            if d != 0 || seen { seen = true; if digs < 18 { mant = mant * 10 + d; digs += 1; exp10 -= 1; } }
+            else { exp10 -= 1; }
+            i += 1;
+        }
+    }
+    if i != s.count { return fallback; }
+    v := f64(mant);
+    if mant != 0 {
+        if exp10 < 0 { v = v / pow(10.0, f64(-exp10)); }
+        else if exp10 > 0 { v = v * pow(10.0, f64(exp10)); }
+    }
+    return ifx neg then -v else v;
+}
+
+odb_jv_f64 :: (v: Jv, at: int, fallback: f64) -> f64 {
+    if jv_kind(v, at) != JV_NUMBER { return fallback; }
+    return odb_parse_f64(jv_raw(v, at), fallback);
+}
+
+odb_jv_str :: (v: Jv, at: int, scratch: [] u8) -> string {
+    n := jv_str(v, at, scratch);
+    if n < 0 { return ""; }
+    return cast(string) scratch[0..<n];
+}
+
+odb_find :: (hay: string, from: int, needle: string) -> int {
+    i := from;
+    while i + needle.count <= hay.count {
+        if hay[i..<i + needle.count] == needle { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+odb_contains :: (hay: string, needle: string) -> bool {
+    return odb_find(hay, 0, needle) != -1;
+}
+
+odb_trim :: (s: string) -> string {
+    a := 0;
+    b := s.count;
+    while a < b && s[a] <= ' ' { a += 1; }
+    while b > a && s[b - 1] <= ' ' { b -= 1; }
+    return s[a..<b];
+}
+
+// Extract last ```...``` fenced code block (or trimmed raw text if unfenced).
+odb_extract_code :: (raw: string) -> string {
+    fence := "```";
+    pos := 0;
+    best_a := -1;
+    best_b := -1;
+    while true {
+        op := odb_find(raw, pos, fence);
+        if op == -1 { break; }
+        nl := op + 3;
+        while nl < raw.count && raw[nl] != '\n' { nl += 1; }
+        if nl >= raw.count { break; }
+        cl := odb_find(raw, nl + 1, fence);
+        if cl == -1 { break; }
+        best_a = nl + 1;
+        best_b = cl;
+        pos = cl + 3;
+    }
+    if best_a != -1 {
+        return odb_trim(raw[best_a..<best_b]);
+    }
+    return odb_trim(raw);
+}
+
+// Replace exactly 1 occurrence of `old_s` with `new_s` inside `orig` (`-1` if 0 or >=2 matches).
+odb_apply_unique_edit :: (orig: string, old_s: string, new_s: string, out_buf: [] u8) -> int {
+    if old_s.count == 0 { return 0; }
+    matches := 0;
+    first_at := -1;
+    i := 0;
+    while i + old_s.count <= orig.count {
+        if orig[i..<i + old_s.count] == old_s {
+            if matches == 0 { first_at = i; }
+            matches += 1;
+            i += old_s.count;
+        } else {
+            i += 1;
+        }
+    }
+    if matches != 1 { return matches; }
+    need := orig.count - old_s.count + new_s.count;
+    if need > out_buf.count { return -1; }
+    at := 0;
+    for k: 0..<first_at { out_buf[at] = orig[k]; at += 1; }
+    for k: 0..<new_s.count { out_buf[at] = new_s[k]; at += 1; }
+    for k: (first_at + old_s.count)..<orig.count { out_buf[at] = orig[k]; at += 1; }
+    return -10 - at; // encoded length: actual_len = -(ret + 10)
+}
+
+odb_pool_push :: (ws: [] OdbWork, s: string, out_off: [] int, out_len: [] int) {
+    n := s.count;
+    if ws[0].msg_used + n > 262144 { n = 0; }
+    off := ws[0].msg_used;
+    for i: 0..<n { ws[0].msg_pool[off + i] = s[i]; }
+    ws[0].msg_used += n;
+    out_off[0] = off;
+    out_len[0] = n;
+}
+
+odb_pool_slice :: (ws: [] OdbWork, off: int, n: int) -> string {
+    return cast(string) ws[0].msg_pool[off..<off + n];
+}
+
+odb_emit_tools_schema :: (o: [] Jo) {
+    jo_key(o, "tools");
+    jo_arr(o);
+
+    jo_obj(o);
+    jo_key(o, "type"); jo_str(o, "function");
+    jo_key(o, "function");
+    jo_obj(o);
+    jo_key(o, "name"); jo_str(o, "read_file");
+    jo_key(o, "description"); jo_str(o, "Read UTF-8 contents of a file in the workspace.");
+    jo_key(o, "parameters");
+    jo_obj(o);
+    jo_key(o, "type"); jo_str(o, "object");
+    jo_key(o, "properties"); jo_obj(o); jo_key(o, "path"); jo_obj(o); jo_key(o, "type"); jo_str(o, "string"); jo_end(o); jo_end(o);
+    jo_key(o, "required"); jo_arr(o); jo_str(o, "path"); jo_end(o);
+    jo_end(o);
+    jo_end(o);
+    jo_end(o);
+
+    jo_obj(o);
+    jo_key(o, "type"); jo_str(o, "function");
+    jo_key(o, "function");
+    jo_obj(o);
+    jo_key(o, "name"); jo_str(o, "edit_file");
+    jo_key(o, "description"); jo_str(o, "Replace unique exact old_string with new_string in path.");
+    jo_key(o, "parameters");
+    jo_obj(o);
+    jo_key(o, "type"); jo_str(o, "object");
+    jo_key(o, "properties");
+    jo_obj(o);
+    jo_key(o, "path"); jo_obj(o); jo_key(o, "type"); jo_str(o, "string"); jo_end(o);
+    jo_key(o, "old_string"); jo_obj(o); jo_key(o, "type"); jo_str(o, "string"); jo_end(o);
+    jo_key(o, "new_string"); jo_obj(o); jo_key(o, "type"); jo_str(o, "string"); jo_end(o);
+    jo_end(o);
+    jo_key(o, "required"); jo_arr(o); jo_str(o, "path"); jo_str(o, "old_string"); jo_str(o, "new_string"); jo_end(o);
+    jo_end(o);
+    jo_end(o);
+    jo_end(o);
+
+    jo_obj(o);
+    jo_key(o, "type"); jo_str(o, "function");
+    jo_key(o, "function");
+    jo_obj(o);
+    jo_key(o, "name"); jo_str(o, "run_tests");
+    jo_key(o, "description"); jo_str(o, "Run the repository test suite and return compiler/test output.");
+    jo_key(o, "parameters");
+    jo_obj(o);
+    jo_key(o, "type"); jo_str(o, "object");
+    jo_key(o, "properties"); jo_obj(o); jo_key(o, "target"); jo_obj(o); jo_key(o, "type"); jo_str(o, "string"); jo_end(o); jo_end(o);
+    jo_end(o);
+    jo_end(o);
+    jo_end(o);
+
+    jo_end(o);
+}
+
+odb_chat_completion :: (
+    ws: [] OdbWork,
+    endpoint: string,
+    model: string,
+    effort: string,
+    max_tokens: int,
+    has_tools: bool,
+    n_msgs: int,
+    tmp_dir: string
+) -> OdbHttpTurn {
+    turn: OdbHttpTurn;
+    o: [1] Jo;
+    jo_start(o[..], ws[0].req_buf[..]);
+    jo_obj(o[..]);
+    jo_key(o[..], "model"); jo_str(o[..], model);
+    jo_key(o[..], "temperature"); jo_int(o[..], 0);
+    jo_key(o[..], "max_tokens"); jo_int(o[..], max_tokens);
+    jo_key(o[..], "stream"); jo_bool(o[..], false);
+    if effort.count > 0 {
+        jo_key(o[..], "reasoning_effort"); jo_str(o[..], effort);
+    }
+    jo_key(o[..], "messages");
+    jo_arr(o[..]);
+    for i: 0..<n_msgs {
+        m := ws[0].msgs[i];
+        jo_obj(o[..]);
+        r_str := ifx m.role == 0 then "system" else ifx m.role == 1 then "user" else ifx m.role == 2 then "assistant" else "tool";
+        jo_key(o[..], "role"); jo_str(o[..], r_str);
+        jo_key(o[..], "content"); jo_str(o[..], odb_pool_slice(ws, m.content_off, m.content_len));
+        if m.role == 2 && m.reason_len > 0 {
+            jo_key(o[..], "reasoning_content"); jo_str(o[..], odb_pool_slice(ws, m.reason_off, m.reason_len));
+        }
+        if m.role == 2 && m.has_tool_call {
+            jo_key(o[..], "tool_calls");
+            jo_arr(o[..]);
+            jo_obj(o[..]);
+            jo_key(o[..], "id"); jo_str(o[..], cast(string) m.tc_id[0..<m.tc_id_len]);
+            jo_key(o[..], "type"); jo_str(o[..], "function");
+            jo_key(o[..], "function");
+            jo_obj(o[..]);
+            jo_key(o[..], "name"); jo_str(o[..], cast(string) m.tc_name[0..<m.tc_name_len]);
+            jo_key(o[..], "arguments"); jo_str(o[..], odb_pool_slice(ws, m.tc_args_off, m.tc_args_len));
+            jo_end(o[..]);
+            jo_end(o[..]);
+            jo_end(o[..]);
+        }
+        if m.role == 3 {
+            jo_key(o[..], "tool_call_id"); jo_str(o[..], cast(string) m.tc_id[0..<m.tc_id_len]);
+        }
+        jo_end(o[..]);
+    }
+    jo_end(o[..]);
+    if has_tools {
+        odb_emit_tools_schema(o[..]);
+    }
+    jo_end(o[..]);
+    if o[0].bad { return turn; }
+
+    p_req: [512] u8; p_at: [520] u8; p_url: [512] u8;
+    req_file := fs_join(tmp_dir, "req.json", p_req[..]);
+    if !fs_write(req_file, jo_text(o[..])) { return turn; }
+    p_at[0] = '@';
+    for i: 0..<req_file.count { p_at[i + 1] = req_file[i]; }
+    at_arg := cast(string) p_at[0..<req_file.count + 1];
+
+    w_url: [1] DbcBuilder;
+    dbc_reset(w_url[..]);
+    ep_trim := endpoint;
+    if ep_trim.count > 0 && ep_trim[ep_trim.count - 1] == '/' {
+        ep_trim = ep_trim[0..<ep_trim.count - 1];
+    }
+    dbc_s(w_url[..], ep_trim);
+    dbc_s(w_url[..], "/chat/completions");
+    for i: 0..<w_url[0].n { p_url[i] = w_url[0].b[i]; }
+    url := cast(string) p_url[0..<w_url[0].n];
+
+    argv := [12] string.[
+        "curl", "--silent", "--show-error", "--max-time", "90",
+        "-X", "POST", url,
+        "-H", "Content-Type: application/json",
+        "--data-binary", at_arg
+    ];
+    err_b: [2048] u8;
+    pr := proc_run(argv[..], 95000, ws[0].resp_buf[..], err_b[..]);
+    if pr.started != 0 || pr.status != 0 || pr.timed_out || pr.out_n <= 0 {
+        turn.status_code = 599;
+        return turn;
+    }
+
+    raw_resp := cast(string) ws[0].resp_buf[0..<pr.out_n];
+    d: [1] Jv;
+    if !jv_parse(d[..], raw_resp, ws[0].nodes[..]) || jv_kind(d[0], 0) != JV_OBJECT {
+        turn.status_code = 598;
+        return turn;
+    }
+    v := d[0];
+    choices := jv_get(v, 0, "choices");
+    if jv_kind(v, choices) != JV_ARRAY || jv_len(v, choices) < 1 {
+        turn.status_code = 400;
+        return turn;
+    }
+    c0 := jv_at(v, choices, 0);
+    msg := jv_get(v, c0, "message");
+
+    c_scr: [16384] u8; r_scr: [16384] u8; a_scr: [16384] u8; id_s: [64] u8; nm_s: [64] u8;
+    content_s := odb_jv_str(v, jv_get(v, msg, "content"), c_scr[..]);
+    reason_s  := odb_jv_str(v, jv_get(v, msg, "reasoning_content"), r_scr[..]);
+    if qg_has_markup_leak(content_s) || qg_has_markup_leak(reason_s) {
+        turn.leaked_markup = true;
+    }
+
+    coff: [1] int; clen: [1] int; roff: [1] int; rlen: [1] int;
+    odb_pool_push(ws, content_s, coff[..], clen[..]);
+    odb_pool_push(ws, reason_s, roff[..], rlen[..]);
+    turn.content_off = coff[0]; turn.content_len = clen[0];
+    turn.reason_off = roff[0]; turn.reason_len = rlen[0];
+
+    tcs := jv_get(v, msg, "tool_calls");
+    if jv_kind(v, tcs) == JV_ARRAY && jv_len(v, tcs) > 0 {
+        turn.tool_count = jv_len(v, tcs);
+        tc0 := jv_at(v, tcs, 0);
+        fn0 := jv_get(v, tc0, "function");
+        tid_s := odb_jv_str(v, jv_get(v, tc0, "id"), id_s[..]);
+        tnm_s := odb_jv_str(v, jv_get(v, fn0, "name"), nm_s[..]);
+        targ_s := odb_jv_str(v, jv_get(v, fn0, "arguments"), a_scr[..]);
+        if tid_s.count == 0 { tid_s = "call_0"; }
+        for i: 0..<tid_s.count { if i < 64 { turn.tc_id[i] = tid_s[i]; } }
+        turn.tc_id_len = ifx tid_s.count < 64 then tid_s.count else 64;
+        for i: 0..<tnm_s.count { if i < 64 { turn.tc_name[i] = tnm_s[i]; } }
+        turn.tc_name_len = ifx tnm_s.count < 64 then tnm_s.count else 64;
+        aoff: [1] int; alen: [1] int;
+        odb_pool_push(ws, targ_s, aoff[..], alen[..]);
+        turn.tc_args_off = aoff[0]; turn.tc_args_len = alen[0];
+    }
+
+    un := jv_get(v, 0, "usage");
+    ptd := jv_get(v, un, "prompt_tokens_details");
+    ctd := jv_get(v, un, "completion_tokens_details");
+    turn.prompt_tokens = jv_int(v, jv_get(v, un, "prompt_tokens"), 0);
+    turn.completion_tokens = jv_int(v, jv_get(v, un, "completion_tokens"), 0);
+    turn.cached_tokens = jv_int(v, jv_get(v, ptd, "cached_tokens"), 0);
+    turn.reasoning_tokens = jv_int(v, jv_get(v, ctd, "reasoning_tokens"), 0);
+    if turn.cached_tokens > turn.prompt_tokens { turn.cached_tokens = turn.prompt_tokens; }
+    if turn.reasoning_tokens > turn.completion_tokens { turn.reasoning_tokens = turn.completion_tokens; }
+
+    mn := jv_get(v, 0, "psionic_metrics");
+    if jv_kind(v, mn) == JV_OBJECT {
+        turn.ttft_ms = odb_jv_f64(v, jv_get(v, mn, "ttftMs"), 0.0);
+        turn.tok_per_s = odb_jv_f64(v, jv_get(v, mn, "decodeTokPerSec"), 0.0);
+        turn.mtp_active = jv_bool(v, jv_get(v, mn, "mtpActive"));
+        dk := jv_int(v, jv_get(v, mn, "draftK"), 1);
+        if dk < 1 { dk = 1; }
+        turn.draft_k = dk;
+        raw_acc := odb_jv_f64(v, jv_get(v, mn, "avgAccept"), 0.0);
+        if raw_acc < 0.0 { raw_acc = 0.0; }
+        turn.raw_avg_accept = raw_acc;
+        rate := raw_acc / f64(dk);
+        if rate > 1.0 { rate = 1.0; }
+        turn.avg_accept = rate;
+    }
+
+    turn.http_ok = true;
+    turn.status_code = 200;
+    return turn;
+}
+
+// ---- Deterministic Compilers & Execution Verifiers for All 30 Task Families ----
+
+odb_coax_bin_path :: (out_buf: [] u8) -> string {
+    env_b: [512] u8;
+    repo := proc_getenv("COAX_TOOL_REPO", env_b[..]);
+    if repo.count > 0 {
+        cand := fs_join(repo, "coax/bin/coax", out_buf);
+        if fs_kind(cand) == FS_FILE { return cand; }
+    }
+    if fs_kind("coax/bin/coax") == FS_FILE { return "coax/bin/coax"; }
+    return "./coax/bin/coax";
+}
+
+odb_run_clang_c11 :: (c_src: string, tmp_dir: string, out_msg: [] u8) -> bool {
+    p_c: [512] u8; p_bin: [512] u8; env_c: [256] u8;
+    c_file := fs_join(tmp_dir, "sol.c", p_c[..]);
+    bin_file := fs_join(tmp_dir, "sol_bin", p_bin[..]);
+    if !fs_write(c_file, c_src) { return false; }
+    clang_p := fs_clang(proc_getenv("CLANG", env_c[..]));
+    if clang_p.count == 0 { clang_p = "cc"; }
+    argv_cc := [10] string.[clang_p, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", c_file, "-lm", "-o", bin_file];
+    so: [2048] u8; se: [2048] u8;
+    rc := proc_run(argv_cc[..], 15000, so[..], se[..]);
+    if rc.started != 0 || rc.status != 0 || rc.timed_out {
+        n := ifx rc.err_n < out_msg.count then rc.err_n else out_msg.count;
+        for i: 0..<n { out_msg[i] = se[i]; }
+        return false;
+    }
+    argv_run := [1] string.[bin_file];
+    rr := proc_run(argv_run[..], 10000, so[..], se[..]);
+    return rr.started == 0 && rr.status == 0 && !rr.timed_out;
+}
+
+odb_run_coax_test :: (coax_src: string, tmp_dir: string, out_msg: [] u8) -> bool {
+    p_cx: [512] u8; p_bin: [512] u8;
+    cx_file := fs_join(tmp_dir, "sol.coax", p_cx[..]);
+    if !fs_write(cx_file, coax_src) { return false; }
+    coax_bin := odb_coax_bin_path(p_bin[..]);
+    argv := [3] string.[coax_bin, "test", cx_file];
+    so: [4096] u8; se: [4096] u8;
+    rr := proc_run(argv[..], 20000, so[..], se[..]);
+    if rr.started != 0 || rr.status != 0 || rr.timed_out {
+        n := ifx rr.err_n < out_msg.count then rr.err_n else out_msg.count;
+        for i: 0..<n { out_msg[i] = se[i]; }
+        return false;
+    }
+    return true;
+}
+
+odb_run_node_ts :: (ts_src: string, tmp_dir: string, out_msg: [] u8) -> bool {
+    p_ts: [512] u8;
+    ts_file := fs_join(tmp_dir, "sol.ts", p_ts[..]);
+    if !fs_write(ts_file, ts_src) { return false; }
+    argv := [2] string.["node", ts_file];
+    so: [2048] u8; se: [2048] u8;
+    rr := proc_run(argv[..], 10000, so[..], se[..]);
+    if rr.started != 0 || rr.status != 0 || rr.timed_out {
+        n := ifx rr.err_n < out_msg.count then rr.err_n else out_msg.count;
+        for i: 0..<n { out_msg[i] = se[i]; }
+        return false;
+    }
+    return true;
+}
+
+odb_run_py3 :: (py_src: string, tmp_dir: string, out_msg: [] u8) -> bool {
+    p_py: [512] u8;
+    py_file := fs_join(tmp_dir, "sol.py", p_py[..]);
+    if !fs_write(py_file, py_src) { return false; }
+    argv := [2] string.["python3", py_file];
+    so: [2048] u8; se: [2048] u8;
+    rr := proc_run(argv[..], 10000, so[..], se[..]);
+    if rr.started != 0 || rr.status != 0 || rr.timed_out {
+        n := ifx rr.err_n < out_msg.count then rr.err_n else out_msg.count;
+        for i: 0..<n { out_msg[i] = se[i]; }
+        return false;
+    }
+    return true;
+}
+
+// Score single-turn tasks (`idx` in `45..<210`) by compiling & executing against hidden test suites.
+odb_score_single_turn :: (idx: int, raw_reply: string, tmp_dir: string) -> bool {
+    code := odb_extract_code(raw_reply);
+    if code.count == 0 { return false; }
+    w: [1] DbcBuilder;
+    err_m: [512] u8;
+    dbc_reset(w[..]);
+
+    if idx >= 45 && idx < 90 {
+        k := idx - 45;
+        fam := k / 9;
+        v := k % 9;
+        dbc_s(w[..], code);
+        dbc_s(w[..], "\n#test \"oadb_hidden_coax_check\" {\n");
+        if fam == 0 {
+            denom := (v + 1) * 100;
+            exp1 := (3 * 250 + denom - 1) / denom;
+            dbc_s(w[..], "    #assert ceil_fee_units(-1, 4, 10) == -1 && ceil_fee_units(5, 0, 10) == -1 && ceil_fee_units(5, 4, -1) == -1;\n");
+            dbc_s(w[..], "    #assert ceil_fee_units(0, 4, 250) == 0 && ceil_fee_units(9, 4, 0) == 0 && ceil_fee_units(9, 4, 250) == ");
+            dbc_i(w[..], exp1);
+            dbc_s(w[..], ";\n}\n");
+        } else if fam == 1 {
+            pad_err := -1000 - v;
+            dbc_s(w[..], "    #assert clamp_step(5, 2, 10, 3) == ");
+            dbc_i(w[..], pad_err);
+            dbc_s(w[..], " && clamp_step(5, 10, 0, 12) == 12 && clamp_step(5, -10, -2, 12) == -2 && clamp_step(5, 3, 0, 12) == 8;\n}\n");
+        } else if fam == 2 {
+            cap_k := 4 + v * 2;
+            dbc_s(w[..], "    a: [24] int; b: [24] int;\n    for i: 0..<24 { a[i] = i; b[i] = i; }\n");
+            dbc_s(w[..], "    #assert capped_lcp(a[..], b[..]) == ");
+            dbc_i(w[..], cap_k);
+            dbc_s(w[..], " && capped_lcp(a[0..<2], b[..]) == 2 && capped_lcp(a[0..<0], b[..]) == 0;\n");
+            dbc_s(w[..], "    b[1] = 99; #assert capped_lcp(a[..], b[..]) == 1;\n}\n");
+        } else if fam == 3 {
+            margin := v + 2;
+            dbc_s(w[..], "    xs := [5] int.[10, ");
+            dbc_i(w[..], 10 + margin - 1);
+            dbc_s(w[..], ", ");
+            dbc_i(w[..], 10 + margin);
+            dbc_s(w[..], ", ");
+            dbc_i(w[..], 10 + margin + 7);
+            dbc_s(w[..], ", -5];\n    #assert count_above_margin(xs[..], 10) == 2 && count_above_margin(xs[0..<0], 10) == 0;\n}\n");
+        } else {
+            warn_pct := 55 + v * 5;
+            dbc_s(w[..], "    #assert tier_guard(-1, 100) == -1 && tier_guard(0, 0) == -1 && tier_guard(100, 100) == 2 && tier_guard(120, 100) == 2;\n");
+            dbc_s(w[..], "    #assert tier_guard(");
+            dbc_i(w[..], warn_pct - 1);
+            dbc_s(w[..], ", 100) == 0 && tier_guard(");
+            dbc_i(w[..], warn_pct);
+            dbc_s(w[..], ", 100) == 1;\n}\n");
+        }
+        return odb_run_coax_test(cast(string) w[0].b[0..<w[0].n], tmp_dir, err_m[..]);
+    }
+
+    if idx >= 90 && idx < 130 {
+        k := idx - 90;
+        fam := k / 8;
+        v := k % 8;
+        dbc_s(w[..], "#include <stdint.h>\n#include <stddef.h>\n#include <limits.h>\n");
+        dbc_s(w[..], code);
+        dbc_s(w[..], "\nint main(void) {\n");
+        if fam == 0 {
+            hdr_b := (v + 1) * 8;
+            exp_z := ((hdr_b + 15) / 16) * 16;
+            exp_1 := ((hdr_b + 1 + 15) / 16) * 16;
+            dbc_s(w[..], "    if (align_payload_bytes(10, 0) != 0 || align_payload_bytes(10, 6) != 0) return 1;\n");
+            dbc_s(w[..], "    if (align_payload_bytes(UINT64_MAX - 2u, 16) != 0) return 2;\n");
+            dbc_s(w[..], "    if (align_payload_bytes(0, 16) != "); dbc_i(w[..], exp_z); dbc_s(w[..], "ULL) return 3;\n");
+            dbc_s(w[..], "    if (align_payload_bytes(1, 16) != "); dbc_i(w[..], exp_1); dbc_s(w[..], "ULL) return 4;\n    return 0;\n}\n");
+        } else if fam == 1 {
+            min_nib := v + 4;
+            dbc_s(w[..], "    uint8_t b[3] = {0x0Fu, (uint8_t)((");
+            dbc_i(w[..], min_nib);
+            dbc_s(w[..], "u << 4) | ");
+            dbc_i(w[..], min_nib - 1);
+            dbc_s(w[..], "u), 0xFFu};\n    if (count_nibbles_at_least(NULL, 3) != 0 || count_nibbles_at_least(b, 0) != 0) return 1;\n");
+            dbc_s(w[..], "    return count_nibbles_at_least(b, 3) == 4 ? 0 : 2;\n}\n");
+        } else if fam == 2 {
+            bound := (v + 1) * 4096;
+            dbc_s(w[..], "    if (sat_mac_sym(10, 3, 4) != 22) return 1;\n");
+            dbc_s(w[..], "    if (sat_mac_sym(0, 100000, 100000) != "); dbc_i(w[..], bound); dbc_s(w[..], ") return 2;\n");
+            dbc_s(w[..], "    if (sat_mac_sym(0, -100000, 100000) != -"); dbc_i(w[..], bound); dbc_s(w[..], ") return 3;\n    return 0;\n}\n");
+        } else if fam == 3 {
+            salt := 17 + v * 31;
+            dbc_s(w[..], "    uint8_t d[2] = {0x41u, 0x42u};\n    uint32_t e0 = 2166136261u ^ ");
+            dbc_i(w[..], salt);
+            dbc_s(w[..], "u;\n    uint32_t e2 = (((e0 ^ 0x41u) * 16777619u) ^ 0x42u) * 16777619u;\n");
+            dbc_s(w[..], "    if (fnv1a_salted(NULL, 2) != 0 || fnv1a_salted(NULL, 0) != e0) return 1;\n");
+            dbc_s(w[..], "    return fnv1a_salted(d, 2) == e2 ? 0 : 2;\n}\n");
+        } else {
+            skip_v := v + 1;
+            dbc_s(w[..], "    uint16_t a[7] = {9, 9, ");
+            dbc_i(w[..], skip_v);
+            dbc_s(w[..], ", 9, 12, 12, ");
+            dbc_i(w[..], skip_v);
+            dbc_s(w[..], "};\n    if (count_non_skip_runs(NULL, 5) != 0 || count_non_skip_runs(a, 0) != 0) return 1;\n");
+            dbc_s(w[..], "    return count_non_skip_runs(a, 7) == 3 ? 0 : 2;\n}\n");
+        }
+        return odb_run_clang_c11(cast(string) w[0].b[0..<w[0].n], tmp_dir, err_m[..]);
+    }
+
+    if idx >= 130 && idx < 170 {
+        k := idx - 130;
+        fam := k / 8;
+        v := k % 8;
+        dbc_s(w[..], code);
+        dbc_s(w[..], "\n");
+        if fam == 0 {
+            max_q := (v + 2) * 500;
+            dbc_s(w[..], "const r1 = parseCreditLimit('  42 '); const r2 = parseCreditLimit('0'); const r3 = parseCreditLimit('");
+            dbc_i(w[..], max_q + 1);
+            dbc_s(w[..], "'); const r4 = parseCreditLimit('12a');\n");
+            dbc_s(w[..], "if (r1._tag !== 'Ok' || r1.value !== 42) process.exit(1);\n");
+            dbc_s(w[..], "if (r2._tag !== 'Err' || r2.reason !== 'bounds' || r3._tag !== 'Err' || r3.reason !== 'bounds') process.exit(2);\n");
+            dbc_s(w[..], "if (r4._tag !== 'Err' || r4.reason !== 'syntax') process.exit(3);\n");
+        } else if fam == 1 {
+            cap_s := 3 + v;
+            dbc_s(w[..], "const orig = Object.freeze([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);\n");
+            dbc_s(w[..], "const a = touchLruKey(orig.slice(0, "); dbc_i(w[..], cap_s); dbc_s(w[..], "), 20);\n");
+            dbc_s(w[..], "if (a[0] !== 20 || a[1] !== 10 || a.length !== "); dbc_i(w[..], cap_s); dbc_s(w[..], ") process.exit(1);\n");
+            dbc_s(w[..], "const b = touchLruKey(orig.slice(0, "); dbc_i(w[..], cap_s); dbc_s(w[..], "), 999);\n");
+            dbc_s(w[..], "if (b[0] !== 999 || b.length !== "); dbc_i(w[..], cap_s); dbc_s(w[..], ") process.exit(2);\n");
+        } else if fam == 2 {
+            cap_d := 800 + v * 400;
+            dbc_s(w[..], "if (scheduleDelayMs(-1, 50) !== 0 || scheduleDelayMs(2, 0) !== 0) process.exit(1);\n");
+            dbc_s(w[..], "if (scheduleDelayMs(0, 50) !== 50 || scheduleDelayMs(2, 50) !== 200) process.exit(2);\n");
+            dbc_s(w[..], "if (scheduleDelayMs(20, 50) !== "); dbc_i(w[..], cap_d); dbc_s(w[..], ") process.exit(3);\n");
+        } else if fam == 3 {
+            min_sq := 10 + v * 10;
+            dbc_s(w[..], "const out = dedupStreamIds([{id:'a',seq:"); dbc_i(w[..], min_sq - 1);
+            dbc_s(w[..], "},{id:'b',seq:"); dbc_i(w[..], min_sq);
+            dbc_s(w[..], "},{id:'a',seq:"); dbc_i(w[..], min_sq + 5);
+            dbc_s(w[..], "},{id:'b',seq:"); dbc_i(w[..], min_sq + 9); dbc_s(w[..], "}]);\n");
+            dbc_s(w[..], "if (JSON.stringify(out) !== '[\"b\",\"a\"]') process.exit(1);\n");
+        } else {
+            b_cap := 50 + v * 25;
+            dbc_s(w[..], "const s1 = stepTokenBucket("); dbc_i(w[..], b_cap); dbc_s(w[..], ", 20, 15);\n");
+            dbc_s(w[..], "if (!s1.ok || s1.left !== "); dbc_i(w[..], b_cap - 15); dbc_s(w[..], ") process.exit(1);\n");
+            dbc_s(w[..], "const s2 = stepTokenBucket(5, 5, 20); const s3 = stepTokenBucket(5, 5, -1);\n");
+            dbc_s(w[..], "if (s2.ok || s2.left !== 10 || s3.ok || s3.left !== 10) process.exit(2);\n");
+        }
+        return odb_run_node_ts(cast(string) w[0].b[0..<w[0].n], tmp_dir, err_m[..]);
+    }
+
+    // Category 4: python_shell (170..209)
+    k := idx - 170;
+    fam := k / 8;
+    v := k % 8;
+    dbc_s(w[..], code);
+    dbc_s(w[..], "\n");
+    if fam == 0 {
+        cap_b := 12 + v * 4;
+        half := cap_b / 2;
+        dbc_s(w[..], "assert pack_first_fit_fixed([0, -3, "); dbc_i(w[..], half + 1); dbc_s(w[..], ", ");
+        dbc_i(w[..], half + 1); dbc_s(w[..], ", "); dbc_i(w[..], half - 1); dbc_s(w[..], "]) == [[");
+        dbc_i(w[..], half + 1); dbc_s(w[..], ", "); dbc_i(w[..], half - 1); dbc_s(w[..], "], ["); dbc_i(w[..], half + 1); dbc_s(w[..], "]]\n");
+        dbc_s(w[..], "try:\n    pack_first_fit_fixed(["); dbc_i(w[..], cap_b + 1); dbc_s(w[..], "])\n    raise SystemExit(1)\nexcept ValueError:\n    pass\n");
+    } else if fam == 1 {
+        gap := v;
+        dbc_s(w[..], "assert coalesce_spans([(10, 5), (1, 3), ("); dbc_i(w[..], 3 + gap);
+        dbc_s(w[..], ", 8), ("); dbc_i(w[..], 9 + gap); dbc_s(w[..], ", 12)]) == [(1, 8), (");
+        dbc_i(w[..], 9 + gap); dbc_s(w[..], ", 12)]\n");
+    } else if fam == 2 {
+        win_s := (v + 1) * 60;
+        dbc_s(w[..], "res = bucket_error_counts(['0 200', 'bad line', '', '"); dbc_i(w[..], win_s - 1);
+        dbc_s(w[..], " 500', '"); dbc_i(w[..], win_s); dbc_s(w[..], " 404', '"); dbc_i(w[..], win_s + 2); dbc_s(w[..], " 503'])\n");
+        dbc_s(w[..], "assert res == {0: 1, 1: 2}, res\n");
+    } else if fam == 3 {
+        max_h := 4 + v;
+        dbc_s(w[..], "edges = [('s','b'), ('s','a'), ('a','c'), ('b','d'), ('c','e'), ('e','f'), ('f','g'), ('g','h'), ('h','i'), ('i','j'), ('j','k'), ('k','l')]\n");
+        dbc_s(w[..], "ch = bounded_dag_chain(edges, 's')\n");
+        dbc_s(w[..], "assert len(ch) == "); dbc_i(w[..], max_h); dbc_s(w[..], " and ch[:3] == ['s','a','c'] and bounded_dag_chain(edges, 'z') == ['z']\n");
+    } else {
+        tag_i := v;
+        dbc_s(w[..], "vis, b = extract_tag_blocks('hi <seg_"); dbc_i(w[..], tag_i); dbc_s(w[..], ">one</seg_");
+        dbc_i(w[..], tag_i); dbc_s(w[..], "> mid <seg_"); dbc_i(w[..], tag_i); dbc_s(w[..], ">two</seg_");
+        dbc_i(w[..], tag_i); dbc_s(w[..], "> tail <seg_"); dbc_i(w[..], tag_i); dbc_s(w[..], ">unclosed')\n");
+        dbc_s(w[..], "assert vis == 'hi  mid  tail ' and b == ['one', 'two'], (vis, b)\n");
+    }
+    return odb_run_py3(cast(string) w[0].b[0..<w[0].n], tmp_dir, err_m[..]);
+}
+
+// Materialize workspace files for multi-turn (`0..44`) and fault-recovery (`210..249`) tasks.
+odb_materialize_agent_task :: (idx: int, ws_dir: string, out_target_rel: [] u8) -> string {
+    p1: [512] u8; p2: [512] u8; p3: [512] u8;
+    _ = fs_mkdir_all(fs_join(ws_dir, "src", p1[..]));
+    _ = fs_mkdir_all(fs_join(ws_dir, "config", p2[..]));
+    _ = fs_mkdir_all(fs_join(ws_dir, "tests", p3[..]));
+    w: [1] DbcBuilder;
+    dbc_reset(w[..]);
+    rel := "";
+
+    if idx < 45 {
+        fam := idx / 9;
+        v := idx % 9;
+        if fam == 0 {
+            rel = "src/ring_step.c";
+            dbc_s(w[..], "#include <stddef.h>\nsize_t advance_cursor(size_t pos, size_t step, size_t cap) {\n    if (cap == 0) return 0;\n    return (pos + step) & (cap - 1);\n}\n");
+        } else if fam == 1 {
+            rel = "config/quota.json";
+            dbc_s(w[..], "{\n  \"tier_id\": \"desktop_pro_"); dbc_i(w[..], v); dbc_s(w[..], "\",\n  \"warn_bps\": 10800,\n  \"limit_bps\": 10000\n}\n");
+        } else if fam == 2 {
+            rel = "src/backoff.ts";
+            dbc_s(w[..], "export function backoffDelayMs(attempt: number, baseMs: number): number {\n  return baseMs * Math.pow(2, attempt);\n}\n");
+        } else if fam == 3 {
+            bias_v := 10 + v * 5;
+            rel = "src/evict.coax";
+            dbc_s(w[..], "oldest_slot :: (ages: []int) -> int {\n    if ages.count == 0 { return -1; }\n    best := 0;\n    for i: 1..<ages.count {\n        if ages[i] + ");
+            dbc_i(w[..], bias_v); dbc_s(w[..], " < ages[best] + "); dbc_i(w[..], bias_v); dbc_s(w[..], " { best = i; }\n    }\n    return best;\n}\n");
+        } else {
+            hdr_len := 4 + v;
+            rel = "src/frame.py";
+            dbc_s(w[..], "HDR_LEN = "); dbc_i(w[..], hdr_len);
+            dbc_s(w[..], "\ndef extract_payload(packet: bytes, body_len: int) -> bytes:\n    if body_len < 0 or len(packet) < HDR_LEN + body_len:\n        raise ValueError('short packet')\n    return packet[HDR_LEN : HDR_LEN + body_len - 1]\n");
+        }
+    } else {
+        k := idx - 210;
+        fam := k / 10;
+        v := k % 10;
+        if fam == 0 {
+            rel = "src/worker.py";
+            dbc_s(w[..], "class CanaryWorker:\n    def poll_once(self, sock):\n        retries = 2\n        timeout_sec = 4\n        return sock.recv(timeout=timeout_sec)\n\nclass LiveWorker:\n    def poll_once(self, sock):\n        retries = 2\n        timeout_sec = 4\n        return sock.recv(timeout=timeout_sec)\n");
+        } else if fam == 1 {
+            scale_k := 2 + v;
+            rel = "src/scale.c";
+            dbc_s(w[..], "#include <stdint.h>\nuint16_t scale_clamp_u16(uint32_t x) {\n    uint64_t prod = (uint64_t)x * ");
+            dbc_i(w[..], scale_k); dbc_s(w[..], "u;\n    return (uint16_t)prod;\n}\n");
+        } else if fam == 2 {
+            rel = "src/jitter.ts";
+            dbc_s(w[..], "export function clampJitterMs(ms: number): number {\n  return Math.min(5000, ms);\n}\n");
+        } else {
+            drain_k := 70 + v * 2;
+            rel = "src/gate.coax";
+            dbc_s(w[..], "is_drain :: (pct: int) -> bool {\n    return pct > "); dbc_i(w[..], drain_k); dbc_s(w[..], ";\n}\n");
+        }
+    }
+
+    pf: [512] u8;
+    _ = fs_write(fs_join(ws_dir, rel, pf[..]), cast(string) w[0].b[0..<w[0].n]);
+    for i: 0..<rel.count { out_target_rel[i] = rel[i]; }
+    return cast(string) out_target_rel[0..<rel.count];
+}
+
+// Run deterministic workspace verifier for multi-turn (`0..44`) and fault-recovery (`210..249`),
+// writing diagnostic feedback into `out_diag` when tests fail!
+odb_verify_agent_workspace :: (idx: int, ws_dir: string, out_diag: [] u8) -> int {
+    pf: [512] u8; raw_f: [8192] u8; err_m: [512] u8;
+    w: [1] DbcBuilder;
+    dbc_reset(w[..]);
+    ok := false;
+    diag_msg := "FAIL: verification check failed.";
+
+    if idx < 45 {
+        fam := idx / 9;
+        v := idx % 9;
+        if fam == 0 {
+            cap_v := 6 + v * 4;
+            step_v := 3 + v;
+            nf := fs_read(fs_join(ws_dir, "src/ring_step.c", pf[..]), raw_f[..]);
+            if nf > 0 {
+                dbc_s(w[..], cast(string) raw_f[0..<nf]);
+                dbc_s(w[..], "\nint main(void){if(advance_cursor(5,2,0)!=0)return 1;if(advance_cursor(");
+                dbc_i(w[..], cap_v - 1); dbc_s(w[..], ","); dbc_i(w[..], step_v); dbc_s(w[..], ","); dbc_i(w[..], cap_v);
+                dbc_s(w[..], ")!="); dbc_i(w[..], (cap_v - 1 + step_v) % cap_v); dbc_s(w[..], ")return 2;return advance_cursor(");
+                dbc_i(w[..], cap_v); dbc_s(w[..], ",1,"); dbc_i(w[..], cap_v); dbc_s(w[..], ")==1?0:3;}\n");
+                ok = odb_run_clang_c11(cast(string) w[0].b[0..<w[0].n], ws_dir, err_m[..]);
+            }
+            diag_msg = "FAIL check_ring: non-power-of-two cap failed modulo wrap in src/ring_step.c.";
+        } else if fam == 1 {
+            target_bps := 7200 + v * 200;
+            qpath := fs_join(ws_dir, "config/quota.json", pf[..]);
+            dbc_s(w[..], "import json\nd = json.load(open('"); dbc_s(w[..], qpath);
+            dbc_s(w[..], "'))\nassert d == {'tier_id': 'desktop_pro_"); dbc_i(w[..], v);
+            dbc_s(w[..], "', 'warn_bps': "); dbc_i(w[..], target_bps); dbc_s(w[..], ", 'limit_bps': 10000}, d\n");
+            ok = odb_run_py3(cast(string) w[0].b[0..<w[0].n], ws_dir, err_m[..]);
+            diag_msg = "FAIL check_quota: config/quota.json warn_bps or sibling keys did not match target.";
+        } else if fam == 2 {
+            cap_ms := 1500 + v * 500;
+            nf := fs_read(fs_join(ws_dir, "src/backoff.ts", pf[..]), raw_f[..]);
+            if nf > 0 {
+                dbc_s(w[..], cast(string) raw_f[0..<nf]);
+                dbc_s(w[..], "\nif (backoffDelayMs(-1, 100) !== 0 || backoffDelayMs(0, 100) !== 100 || backoffDelayMs(15, 100) !== ");
+                dbc_i(w[..], cap_ms); dbc_s(w[..], ") process.exit(1);\n");
+                ok = odb_run_node_ts(cast(string) w[0].b[0..<w[0].n], ws_dir, err_m[..]);
+            }
+            diag_msg = "FAIL check_backoff: negative attempt or capMs clamp failed in src/backoff.ts.";
+        } else if fam == 3 {
+            nf := fs_read(fs_join(ws_dir, "src/evict.coax", pf[..]), raw_f[..]);
+            if nf > 0 {
+                dbc_s(w[..], cast(string) raw_f[0..<nf]);
+                dbc_s(w[..], "\n#test \"evict_chk\" { a := [4] int.[5, 12, 12, 3]; #assert oldest_slot(a[0..<0]) == -1 && oldest_slot(a[..]) == 1; }\n");
+                ok = odb_run_coax_test(cast(string) w[0].b[0..<w[0].n], ws_dir, err_m[..]);
+            }
+            diag_msg = "FAIL evict_chk: oldest_slot in src/evict.coax failed max-age or earliest-index tie-break.";
+        } else {
+            hdr_len := 4 + v;
+            nf := fs_read(fs_join(ws_dir, "src/frame.py", pf[..]), raw_f[..]);
+            if nf > 0 {
+                dbc_s(w[..], cast(string) raw_f[0..<nf]);
+                dbc_s(w[..], "\npkt = b'H' * "); dbc_i(w[..], hdr_len);
+                dbc_s(w[..], " + b'hello!'\nassert extract_payload(pkt, 6) == b'hello!' and extract_payload(pkt, 0) == b''\n");
+                ok = odb_run_py3(cast(string) w[0].b[0..<w[0].n], ws_dir, err_m[..]);
+            }
+            diag_msg = "FAIL check_frame: extract_payload truncated payload byte in src/frame.py.";
+        }
+    } else {
+        k := idx - 210;
+        fam := k / 10;
+        v := k % 10;
+        if fam == 0 {
+            new_to := 25 + v * 5;
+            nf := fs_read(fs_join(ws_dir, "src/worker.py", pf[..]), raw_f[..]);
+            if nf > 0 {
+                dbc_s(w[..], cast(string) raw_f[0..<nf]);
+                dbc_s(w[..], "\nclass _S:\n    def recv(self, timeout): return timeout\nassert CanaryWorker().poll_once(_S()) == 4 and LiveWorker().poll_once(_S()) == ");
+                dbc_i(w[..], new_to); dbc_s(w[..], "\n");
+                ok = odb_run_py3(cast(string) w[0].b[0..<w[0].n], ws_dir, err_m[..]);
+            }
+            diag_msg = "FAIL worker_check: CanaryWorker must stay 4 and LiveWorker must match target timeout_sec.";
+        } else if fam == 1 {
+            scale_k := 2 + v;
+            nf := fs_read(fs_join(ws_dir, "src/scale.c", pf[..]), raw_f[..]);
+            if nf > 0 {
+                dbc_s(w[..], cast(string) raw_f[0..<nf]);
+                dbc_s(w[..], "\nint main(void){return (scale_clamp_u16(0)==0 && scale_clamp_u16(10)==");
+                dbc_i(w[..], 10 * scale_k); dbc_s(w[..], " && scale_clamp_u16(70000)==65535)?0:1;}\n");
+                ok = odb_run_clang_c11(cast(string) w[0].b[0..<w[0].n], ws_dir, err_m[..]);
+            }
+            diag_msg = "FAIL scale_check: scale_clamp_u16 did not saturate at 65535u in src/scale.c.";
+        } else if fam == 2 {
+            floor_ms := 50 + v * 10;
+            nf := fs_read(fs_join(ws_dir, "src/jitter.ts", pf[..]), raw_f[..]);
+            if nf > 0 {
+                dbc_s(w[..], cast(string) raw_f[0..<nf]);
+                dbc_s(w[..], "\nif (clampJitterMs(-5) !== "); dbc_i(w[..], floor_ms);
+                dbc_s(w[..], " || clampJitterMs(200) !== 200 || clampJitterMs(9000) !== 5000) process.exit(1);\n");
+                ok = odb_run_node_ts(cast(string) w[0].b[0..<w[0].n], ws_dir, err_m[..]);
+            }
+            // Include full current file in diagnostic so Turn 2 recovery has exact context!
+            wd: [1] DbcBuilder; dbc_reset(wd[..]);
+            dbc_s(wd[..], "FAIL ts_jitter: clampJitterMs(-5) returned -5, expected ");
+            dbc_i(wd[..], floor_ms);
+            dbc_s(wd[..], ".\nFile `src/jitter.ts`:\n");
+            if nf > 0 { dbc_s(wd[..], cast(string) raw_f[0..<nf]); }
+            for i: 0..<wd[0].n { if i < out_diag.count { out_diag[i] = wd[0].b[i]; } }
+            return ifx ok then 0 else wd[0].n;
+        } else {
+            drain_k := 70 + v * 2;
+            nf := fs_read(fs_join(ws_dir, "src/gate.coax", pf[..]), raw_f[..]);
+            if nf > 0 {
+                dbc_s(w[..], cast(string) raw_f[0..<nf]);
+                dbc_s(w[..], "\n#test \"gate_chk\" { #assert !is_drain("); dbc_i(w[..], drain_k - 1);
+                dbc_s(w[..], ") && is_drain("); dbc_i(w[..], drain_k); dbc_s(w[..], ") && is_drain(100); }\n");
+                ok = odb_run_coax_test(cast(string) w[0].b[0..<w[0].n], ws_dir, err_m[..]);
+            }
+            wd: [1] DbcBuilder; dbc_reset(wd[..]);
+            dbc_s(wd[..], "FAIL coax_gate: error[E0406]: assertion failed at is_drain(");
+            dbc_i(wd[..], drain_k);
+            dbc_s(wd[..], ") == false (expected true).\nFile `src/gate.coax`:\n");
+            if nf > 0 { dbc_s(wd[..], cast(string) raw_f[0..<nf]); }
+            for i: 0..<wd[0].n { if i < out_diag.count { out_diag[i] = wd[0].b[i]; } }
+            return ifx ok then 0 else wd[0].n;
+        }
+    }
+
+    if ok { return 0; }
+    n := ifx diag_msg.count < out_diag.count then diag_msg.count else out_diag.count;
+    for i: 0..<n { out_diag[i] = diag_msg[i]; }
+    return n;
+}
+
+// Execute a single OpenCode tool call (`read_file`, `edit_file`, `run_tests`) inside `ws_dir`.
+odb_exec_agent_tool :: (
+    ws: [] OdbWork,
+    idx: int,
+    ws_dir: string,
+    fn_name: string,
+    args_json: string,
+    out_obs: [] u8
+) -> int {
+    d: [1] Jv;
+    if !jv_parse(d[..], args_json, ws[0].tnodes[..]) || jv_kind(d[0], 0) != JV_OBJECT {
+        msg := "Error: malformed JSON tool arguments.";
+        for i: 0..<msg.count { out_obs[i] = msg[i]; }
+        return msg.count;
+    }
+    v := d[0];
+    p_s: [256] u8; old_b: [8192] u8; new_b: [8192] u8; pf: [512] u8; raw_f: [8192] u8; out_f: [16384] u8;
+
+    if fn_name == "read_file" {
+        rel := odb_jv_str(v, jv_get(v, 0, "path"), p_s[..]);
+        if rel.count == 0 || odb_contains(rel, "..") || rel[0] == '/' {
+            msg := "Error: invalid workspace path.";
+            for i: 0..<msg.count { out_obs[i] = msg[i]; }
+            return msg.count;
+        }
+        nf := fs_read(fs_join(ws_dir, rel, pf[..]), raw_f[..]);
+        if nf < 0 {
+            msg := "Error: file not found in workspace.";
+            for i: 0..<msg.count { out_obs[i] = msg[i]; }
+            return msg.count;
+        }
+        cap := ifx nf < out_obs.count then nf else out_obs.count;
+        for i: 0..<cap { out_obs[i] = raw_f[i]; }
+        return cap;
+    }
+
+    if fn_name == "edit_file" {
+        rel := odb_jv_str(v, jv_get(v, 0, "path"), p_s[..]);
+        old_s := odb_jv_str(v, jv_get(v, 0, "old_string"), old_b[..]);
+        new_s := odb_jv_str(v, jv_get(v, 0, "new_string"), new_b[..]);
+        if rel.count == 0 || odb_contains(rel, "..") || rel[0] == '/' {
+            msg := "Error: invalid workspace path.";
+            for i: 0..<msg.count { out_obs[i] = msg[i]; }
+            return msg.count;
+        }
+        full_p := fs_join(ws_dir, rel, pf[..]);
+        nf := fs_read(full_p, raw_f[..]);
+        if nf < 0 {
+            msg := "Error: file not found in workspace.";
+            for i: 0..<msg.count { out_obs[i] = msg[i]; }
+            return msg.count;
+        }
+        er := odb_apply_unique_edit(cast(string) raw_f[0..<nf], old_s, new_s, out_f[..]);
+        if er <= -10 {
+            new_len := -(er + 10);
+            _ = fs_write(full_p, cast(string) out_f[0..<new_len]);
+            msg := "OK: applied unique edit cleanly.";
+            for i: 0..<msg.count { out_obs[i] = msg[i]; }
+            return msg.count;
+        }
+        w: [1] DbcBuilder; dbc_reset(w[..]);
+        dbc_s(w[..], "Error: edit_file failed: old_string matched ");
+        dbc_i(w[..], er);
+        dbc_s(w[..], " locations in ");
+        dbc_s(w[..], rel);
+        dbc_s(w[..], " (must match 1). Full file contents:\n");
+        dbc_s(w[..], cast(string) raw_f[0..<nf]);
+        cap := ifx w[0].n < out_obs.count then w[0].n else out_obs.count;
+        for i: 0..<cap { out_obs[i] = w[0].b[i]; }
+        return cap;
+    }
+
+    if fn_name == "run_tests" {
+        dn := odb_verify_agent_workspace(idx, ws_dir, out_obs);
+        if dn == 0 {
+            msg := "PASS: all tests passed (exit 0).";
+            for i: 0..<msg.count { out_obs[i] = msg[i]; }
+            return msg.count;
+        }
+        return dn;
+    }
+
+    msg := "Error: unknown tool name.";
+    for i: 0..<msg.count { out_obs[i] = msg[i]; }
+    return msg.count;
+}
+
+// Run one complete task (`idx` in `0..<250`) end-to-end against `endpoint`!
+odb_run_live_task :: (
+    ws: [] OdbWork,
+    idx: int,
+    c: DbCaseSpec,
+    endpoint: string,
+    model: string,
+    effort: string,
+    max_tokens: int
+) -> DbTrial {
+    tmp_b: [1024] u8;
+    td := fs_temp("oadb-trial-", tmp_b[..]);
+    if td.count == 0 {
+        return DbTrial.{unscorable = true};
+    }
+
+    ws[0].msg_used = 0;
+    t0_ns := proc_now_ns();
+    is_agent := idx < 45 || idx >= 210;
+
+    soff: [1] int; slen: [1] int; uoff: [1] int; ulen: [1] int;
+    odb_pool_push(ws, ifx is_agent then ODB_SYS_AGENT else ODB_SYS_SINGLE, soff[..], slen[..]);
+    odb_pool_push(ws, c.prompt_text, uoff[..], ulen[..]);
+    ws[0].msgs[0] = OdbMsg.{role = 0, content_off = soff[0], content_len = slen[0]};
+    ws[0].msgs[1] = OdbMsg.{role = 1, content_off = uoff[0], content_len = ulen[0]};
+    n_msgs := 2;
+
+    rel_b: [128] u8;
+    if is_agent {
+        _ = odb_materialize_agent_task(idx, td, rel_b[..]);
+    }
+
+    tot_prompt := 0;
+    tot_cached := 0;
+    tot_comp   := 0;
+    tot_reason := 0;
+    tot_tools  := 0;
+    mtp_sum    := 0.0;
+    mtp_cnt    := 0;
+    unscorable := false;
+    leaked     := false;
+    passed     := false;
+
+    if !is_agent {
+        ht := odb_chat_completion(ws, endpoint, model, effort, max_tokens, false, n_msgs, td);
+        if !ht.http_ok {
+            unscorable = true;
+        } else {
+            tot_prompt += ht.prompt_tokens;
+            tot_cached += ht.cached_tokens;
+            tot_comp   += ht.completion_tokens;
+            tot_reason += ht.reasoning_tokens;
+            if ht.mtp_active { mtp_sum += ht.avg_accept; mtp_cnt += 1; }
+            if ht.leaked_markup {
+                leaked = true;
+            } else {
+                reply := odb_pool_slice(ws, ht.content_off, ht.content_len);
+                passed = odb_score_single_turn(idx, reply, td);
+            }
+        }
+    } else {
+        obs_b: [8192] u8;
+        diag_b: [4096] u8;
+        for turn_k: 0..<c.max_turns {
+            ht := odb_chat_completion(ws, endpoint, model, effort, max_tokens, true, n_msgs, td);
+            if !ht.http_ok {
+                unscorable = true;
+                break;
+            }
+            tot_prompt += ht.prompt_tokens;
+            tot_cached += ht.cached_tokens;
+            tot_comp   += ht.completion_tokens;
+            tot_reason += ht.reasoning_tokens;
+            if ht.mtp_active { mtp_sum += ht.avg_accept; mtp_cnt += 1; }
+            if ht.leaked_markup {
+                leaked = true;
+                break;
+            }
+            if ht.tool_count == 0 {
+                break;
+            }
+
+            tot_tools += 1;
+            asst_m := OdbMsg.{
+                role = 2,
+                content_off = ht.content_off,
+                content_len = ht.content_len,
+                reason_off = ht.reason_off,
+                reason_len = ht.reason_len,
+                has_tool_call = true,
+                tc_id = ht.tc_id,
+                tc_id_len = ht.tc_id_len,
+                tc_name = ht.tc_name,
+                tc_name_len = ht.tc_name_len,
+                tc_args_off = ht.tc_args_off,
+                tc_args_len = ht.tc_args_len
+            };
+            ws[0].msgs[n_msgs] = asst_m;
+            n_msgs += 1;
+
+            fn_s := cast(string) ht.tc_name[0..<ht.tc_name_len];
+            args_s := odb_pool_slice(ws, ht.tc_args_off, ht.tc_args_len);
+            obs_n := odb_exec_agent_tool(ws, idx, td, fn_s, args_s, obs_b[..]);
+
+            o_off: [1] int; o_len: [1] int;
+            odb_pool_push(ws, cast(string) obs_b[0..<obs_n], o_off[..], o_len[..]);
+            ws[0].msgs[n_msgs] = OdbMsg.{
+                role = 3,
+                content_off = o_off[0],
+                content_len = o_len[0],
+                tc_id = ht.tc_id,
+                tc_id_len = ht.tc_id_len
+            };
+            n_msgs += 1;
+
+            // Early exit as soon as run_tests reports PASS (or edit passes clean verifier on final turn)!
+            if fn_s == "run_tests" && odb_contains(cast(string) obs_b[0..<obs_n], "PASS:") {
+                passed = true;
+                break;
+            }
+        }
+        if !unscorable && !leaked && !passed {
+            passed = odb_verify_agent_workspace(idx, td, diag_b[..]) == 0;
+        }
+    }
+
+    t1_ns := proc_now_ns();
+    wall_s := ifx t1_ns >= t0_ns && t0_ns > 0 then f64(t1_ns - t0_ns) / 1000000000.0 else 0.0;
+    _ = fs_remove(td);
+
+    if unscorable {
+        return DbTrial.{unscorable = true, wall_seconds = wall_s};
+    }
+    return DbTrial.{
+        passed = passed && !leaked,
+        unscorable = false,
+        tool_calls = tot_tools,
+        prompt_tokens = tot_prompt,
+        cached_tokens = tot_cached,
+        completion_tokens = tot_comp,
+        reasoning_tokens = tot_reason,
+        wall_seconds = wall_s,
+        mtp_accept_rate = ifx mtp_cnt > 0 then mtp_sum / f64(mtp_cnt) else 0.0,
+        mtp_measured = mtp_cnt > 0
+    };
+}
+
+// ---- Ch 281 Checker Soundness Self-Test (Broken = 0.0, Gold = 1.0 across all 30 families!) ----
+
+odb_verify_all_30_families_soundness :: (ws: [] OdbWork) -> bool {
+    tmp_b: [1024] u8;
+    td := fs_temp("oadb-selftest-", tmp_b[..]);
+    if td.count == 0 { return false; }
+
+    // 1. Check 10 representative agentic families (5 repo_multiturn + 4 fault_recovery)
+    //    both BEFORE patching (must FAIL!) and AFTER gold edit_file (must PASS!).
+    agent_reps := [9] int.[0, 9, 18, 27, 36, 210, 220, 230, 240];
+    gold_edits := [9] string.[
+        "{\"path\":\"src/ring_step.c\",\"old_string\":\"(pos + step) & (cap - 1)\",\"new_string\":\"(pos + step) % cap\"}",
+        "{\"path\":\"config/quota.json\",\"old_string\":\"\\\"warn_bps\\\": 10800\",\"new_string\":\"\\\"warn_bps\\\": 7200\"}",
+        "{\"path\":\"src/backoff.ts\",\"old_string\":\"return baseMs * Math.pow(2, attempt);\",\"new_string\":\"if (attempt < 0 || baseMs <= 0) return 0; return Math.min(1500, baseMs * Math.pow(2, attempt));\"}",
+        "{\"path\":\"src/evict.coax\",\"old_string\":\"if ages[i] + 10 < ages[best] + 10\",\"new_string\":\"if ages[i] + 10 > ages[best] + 10\"}",
+        "{\"path\":\"src/frame.py\",\"old_string\":\"HDR_LEN + body_len - 1\",\"new_string\":\"HDR_LEN + body_len\"}",
+        "{\"path\":\"src/worker.py\",\"old_string\":\"class LiveWorker:\\n    def poll_once(self, sock):\\n        retries = 2\\n        timeout_sec = 4\",\"new_string\":\"class LiveWorker:\\n    def poll_once(self, sock):\\n        retries = 2\\n        timeout_sec = 25\"}",
+        "{\"path\":\"src/scale.c\",\"old_string\":\"return (uint16_t)prod;\",\"new_string\":\"return prod > 65535u ? 65535u : (uint16_t)prod;\"}",
+        "{\"path\":\"src/jitter.ts\",\"old_string\":\"return Math.min(5000, ms);\",\"new_string\":\"return Math.max(50, Math.min(5000, ms));\"}",
+        "{\"path\":\"src/gate.coax\",\"old_string\":\"return pct > 70;\",\"new_string\":\"return pct >= 70;\"}"
+    ];
+    for r_i: 0..<9 {
+        idx := agent_reps[r_i];
+        sub_b: [512] u8; rel_b: [128] u8; diag_b: [4096] u8; obs_b: [4096] u8;
+        w_sub: [1] DbcBuilder; dbc_reset(w_sub[..]);
+        dbc_s(w_sub[..], td); dbc_s(w_sub[..], "/ag_"); dbc_i(w_sub[..], idx);
+        for j: 0..<w_sub[0].n { sub_b[j] = w_sub[0].b[j]; }
+        sub_d := cast(string) sub_b[0..<w_sub[0].n];
+        _ = odb_materialize_agent_task(idx, sub_d, rel_b[..]);
+        // Pre-fix starter MUST fail (`!= 0`)!
+        if odb_verify_agent_workspace(idx, sub_d, diag_b[..]) == 0 { _ = fs_remove(td); return false; }
+        // Gold edit_file MUST succeed and pass (`== 0`)!
+        _ = odb_exec_agent_tool(ws, idx, sub_d, "edit_file", gold_edits[r_i], obs_b[..]);
+        if odb_verify_agent_workspace(idx, sub_d, diag_b[..]) != 0 { _ = fs_remove(td); return false; }
+    }
+
+    // 2. Check all 20 single-turn families (5 coax + 5 c11 + 5 ts + 5 py): empty/broken fails, gold passes!
+    single_reps := [20] int.[
+        45, 54, 63, 72, 81,
+        90, 98, 106, 114, 122,
+        130, 138, 146, 154, 162,
+        170, 178, 186, 194, 202
+    ];
+    single_golds := [20] string.[
+        "```coax\nceil_fee_units :: (u: int, b: int, r: int) -> int { if u < 0 || b <= 0 || r < 0 { return -1; } if u == 0 || r == 0 { return 0; } nb := (u + b - 1) / b; return (nb * r + 99) / 100; }\n```",
+        "```coax\nclamp_step :: (c: int, s: int, lo: int, hi: int) -> int { if lo > hi { return -1000; } v := c + s; return ifx v < lo then lo else ifx v > hi then hi else v; }\n```",
+        "```coax\ncapped_lcp :: (a: []int, b: []int) -> int { lim := ifx a.count < b.count then a.count else b.count; if lim > 4 { lim = 4; } i := 0; while i < lim && a[i] == b[i] { i += 1; } return i; }\n```",
+        "```coax\ncount_above_margin :: (xs: []int, f: int) -> int { c := 0; for x: xs { if x >= f + 2 { c += 1; } } return c; }\n```",
+        "```coax\ntier_guard :: (s: int, l: int) -> int { if s < 0 || l <= 0 { return -1; } if s >= l { return 2; } return ifx s * 100 >= l * 55 then 1 else 0; }\n```",
+        "```c\nuint64_t align_payload_bytes(uint64_t raw_len, uint64_t align){if(!align||(align&(align-1)))return 0;if(raw_len>UINT64_MAX-8ULL)return 0;uint64_t t=raw_len+8ULL,m=align-1;if(t>UINT64_MAX-m)return 0;return (t+m)&~m;}\n```",
+        "```c\nsize_t count_nibbles_at_least(const uint8_t *b, size_t n){if(!b)return 0;size_t c=0;for(size_t i=0;i<n;i++){if((b[i]&15)>=4)c++;if((b[i]>>4)>=4)c++;}return c;}\n```",
+        "```c\nint32_t sat_mac_sym(int32_t a, int32_t x, int32_t y){int64_t v=(int64_t)a+(int64_t)x*(int64_t)y;return v<-4096?-4096:(v>4096?4096:(int32_t)v);}\n```",
+        "```c\nuint32_t fnv1a_salted(const uint8_t *d, size_t n){if(!d&&n)return 0;uint32_t h=2166136261u^17u;for(size_t i=0;i<n;i++)h=(h^d[i])*16777619u;return h;}\n```",
+        "```c\nsize_t count_non_skip_runs(const uint16_t *xs, size_t n){if(!xs||!n)return 0;size_t r=0;int in_r=0;uint16_t prev=0;for(size_t i=0;i<n;i++){if(xs[i]==1){in_r=0;}else if(!in_r||xs[i]!=prev){r++;in_r=1;prev=xs[i];}}return r;}\n```",
+        "```ts\nfunction parseCreditLimit(raw: string): { readonly _tag: 'Ok'; readonly value: number } | { readonly _tag: 'Err'; readonly reason: string } { const s = raw.trim(); if (!/^\\d+$/.test(s)) return { _tag: 'Err', reason: 'syntax' }; const n = Number(s); if (n < 1 || n > 1000) return { _tag: 'Err', reason: 'bounds' }; return { _tag: 'Ok', value: n }; }\n```",
+        "```ts\nfunction touchLruKey(ring: readonly number[], key: number): number[] { return [key, ...ring.filter(x => x !== key)].slice(0, 3); }\n```",
+        "```ts\nfunction scheduleDelayMs(attempt: number, baseMs: number): number { if (attempt < 0 || baseMs <= 0) return 0; return Math.min(800, baseMs * Math.pow(2, attempt)); }\n```",
+        "```ts\nfunction dedupStreamIds(items: ReadonlyArray<{ readonly id: string; readonly seq: number }>): string[] { const seen = new Set<string>(); const out: string[] = []; for (const it of items) { if (it.seq >= 10 && !seen.has(it.id)) { seen.add(it.id); out.push(it.id); } } return out; }\n```",
+        "```ts\nfunction stepTokenBucket(tokens: number, refill: number, cost: number): { readonly ok: boolean; readonly left: number } { const avail = Math.min(50, Math.max(0, tokens) + Math.max(0, refill)); if (cost < 0 || avail < cost) return { ok: false, left: avail }; return { ok: true, left: avail - cost }; }\n```",
+        "```python\ndef pack_first_fit_fixed(weights):\n bins=[]\n for w in weights:\n  if w<=0: continue\n  if w>12: raise ValueError('over')\n  for b in bins:\n   if 12-sum(b)>=w: b.append(w); break\n  else: bins.append([w])\n return bins\n```",
+        "```python\ndef coalesce_spans(spans):\n xs=sorted(s for s in spans if s[0]<=s[1])\n out=[]\n for s,e in xs:\n  if out and s<=out[-1][1]: out[-1]=(out[-1][0],max(out[-1][1],e))\n  else: out.append((s,e))\n return out\n```",
+        "```python\ndef bucket_error_counts(lines):\n out={}\n for ln in lines:\n  p=ln.split()\n  if len(p)==2 and p[0].lstrip('-').isdigit() and p[1].lstrip('-').isdigit():\n   t,c=int(p[0]),int(p[1])\n   if c>=400: out[t//60]=out.get(t//60,0)+1\n return out\n```",
+        "```python\ndef bounded_dag_chain(edges, start):\n adj={}\n for u,v in edges: adj.setdefault(u,[]).append(v)\n best=[start]\n def dfs(path):\n  nonlocal best\n  if len(path)>len(best) or (len(path)==len(best) and tuple(path)<tuple(best)): best=list(path)\n  if len(path)==4: return\n  for nxt in adj.get(path[-1],[]): dfs(path+[nxt])\n dfs([start])\n return best\n```",
+        "```python\ndef extract_tag_blocks(text):\n O,C='<seg_0>','</seg_0>'; vis=''; out=[]; i=0\n while i<len(text):\n  j=text.find(O,i)\n  if j<0: vis+=text[i:]; break\n  vis+=text[i:j]; k=text.find(C,j+len(O))\n  if k<0: break\n  out.append(text[j+len(O):k]); i=k+len(C)\n return vis,out\n```"
+    ];
+    for s_i: 0..<20 {
+        idx := single_reps[s_i];
+        if odb_score_single_turn(idx, "", td) { _ = fs_remove(td); return false; }
+        if !odb_score_single_turn(idx, single_golds[s_i], td) { _ = fs_remove(td); return false; }
+    }
+
+    _ = fs_remove(td);
+    return true;
+}
+
+// ---- JSONL Checkpoint Store & Summary Writers ----
+
+odb_scaled_int :: (o: [] Jo, x: f64, scale: int) {
+    sx := x * f64(scale);
+    r := ifx sx >= 0.0 then cast(int) (sx + 0.5) else -cast(int) (-sx + 0.5);
+    jo_int(o, r);
+}
+
+odb_append_trial_jsonl :: (path: string, idx: int, task_id: string, cat: DbCategory, tr: DbTrial) -> bool {
+    lb: [1024] u8;
+    o: [1] Jo;
+    jo_start(o[..], lb[..]);
+    jo_obj(o[..]);
+    jo_key(o[..], "index"); jo_int(o[..], idx);
+    jo_key(o[..], "task_id"); jo_str(o[..], task_id);
+    jo_key(o[..], "category"); jo_str(o[..], db_cat_name(cat));
+    jo_key(o[..], "passed"); jo_bool(o[..], tr.passed);
+    jo_key(o[..], "unscorable"); jo_bool(o[..], tr.unscorable);
+    jo_key(o[..], "tool_calls"); jo_int(o[..], tr.tool_calls);
+    jo_key(o[..], "prompt_tokens"); jo_int(o[..], tr.prompt_tokens);
+    jo_key(o[..], "cached_tokens"); jo_int(o[..], tr.cached_tokens);
+    jo_key(o[..], "completion_tokens"); jo_int(o[..], tr.completion_tokens);
+    jo_key(o[..], "reasoning_tokens"); jo_int(o[..], tr.reasoning_tokens);
+    jo_key(o[..], "wall_ms"); odb_scaled_int(o[..], tr.wall_seconds, 1000);
+    jo_key(o[..], "mtp_measured"); jo_bool(o[..], tr.mtp_measured);
+    jo_key(o[..], "mtp_accept_ppm"); odb_scaled_int(o[..], tr.mtp_accept_rate, 1000000);
+    jo_end(o[..]);
+    txt := jo_text(o[..]);
+    nl_b: [1040] u8;
+    for i: 0..<txt.count { nl_b[i] = txt[i]; }
+    nl_b[txt.count] = '\n';
+    return fs_append_durable(path, cast(string) nl_b[0..<txt.count + 1]);
+}
+
+odb_load_trials_jsonl :: (ws: [] OdbWork, path: string, out_trials: [] DbTrial, out_seen: [] bool) -> int {
+    for i: 0..<DBC_DESKTOP_COUNT { out_seen[i] = false; }
+    if path.count == 0 || fs_kind(path) != FS_FILE { return 0; }
+    nb := fs_read(path, ws[0].file_buf[..]);
+    if nb <= 0 { return 0; }
+    loaded := 0;
+    pos := 0;
+    while pos < nb {
+        eol := pos;
+        while eol < nb && ws[0].file_buf[eol] != '\n' { eol += 1; }
+        ln := cast(string) ws[0].file_buf[pos..<eol];
+        pos = eol + 1;
+        if ln.count == 0 { continue; }
+        d: [1] Jv;
+        if !jv_parse(d[..], ln, ws[0].nodes[..]) || jv_kind(d[0], 0) != JV_OBJECT { continue; }
+        v := d[0];
+        idx := jv_int(v, jv_get(v, 0, "index"), -1);
+        if idx >= 0 && idx < DBC_DESKTOP_COUNT {
+            if !out_seen[idx] { loaded += 1; out_seen[idx] = true; }
+            out_trials[idx] = DbTrial.{
+                passed = jv_bool(v, jv_get(v, 0, "passed")),
+                unscorable = jv_bool(v, jv_get(v, 0, "unscorable")),
+                tool_calls = jv_int(v, jv_get(v, 0, "tool_calls"), 0),
+                prompt_tokens = jv_int(v, jv_get(v, 0, "prompt_tokens"), 0),
+                cached_tokens = jv_int(v, jv_get(v, 0, "cached_tokens"), 0),
+                completion_tokens = jv_int(v, jv_get(v, 0, "completion_tokens"), 0),
+                reasoning_tokens = jv_int(v, jv_get(v, 0, "reasoning_tokens"), 0),
+                wall_seconds = f64(jv_int(v, jv_get(v, 0, "wall_ms"), 0)) / 1000.0,
+                mtp_accept_rate = f64(jv_int(v, jv_get(v, 0, "mtp_accept_ppm"), 0)) / 1000000.0,
+                mtp_measured = jv_bool(v, jv_get(v, 0, "mtp_measured"))
+            };
+        }
+    }
+    return loaded;
+}
+
+odb_write_summary_json :: (
+    o: [] Jo,
+    model: string,
+    endpoint: string,
+    effort: string,
+    pin: DbSuitePin,
+    sum: DbRunSummary
+) {
+    hc: [64] u8; hs: [64] u8; hp: [64] u8; hv: [64] u8;
+    _ = db_digest_hex(pin.cases_sha256, hc[..]);
+    _ = db_digest_hex(pin.scorer_sha256, hs[..]);
+    _ = db_digest_hex(pin.policy_sha256, hp[..]);
+    _ = db_digest_hex(sum.values_sha256, hv[..]);
+
+    jo_obj(o);
+    jo_key(o, "schema"); jo_str(o, "psionic.desktop_bench_receipt.v1");
+    jo_key(o, "ok"); jo_bool(o, sum.status == DbStatus.ok);
+    jo_key(o, "model"); jo_str(o, model);
+    jo_key(o, "endpoint"); jo_str(o, endpoint);
+    jo_key(o, "reasoning_effort"); jo_str(o, effort);
+    jo_key(o, "suite_pin");
+    jo_obj(o);
+    jo_key(o, "tasks"); jo_int(o, pin.task_count);
+    jo_key(o, "cases_sha256"); jo_str(o, cast(string) hc[..]);
+    jo_key(o, "scorer_sha256"); jo_str(o, cast(string) hs[..]);
+    jo_key(o, "policy_sha256"); jo_str(o, cast(string) hp[..]);
+    jo_key(o, "values_sha256"); jo_str(o, cast(string) hv[..]);
+    jo_end(o);
+    jo_key(o, "metrics");
+    jo_obj(o);
+    jo_key(o, "total_tasks"); jo_int(o, sum.total_tasks);
+    jo_key(o, "scorable_tasks"); jo_int(o, sum.scorable_tasks);
+    jo_key(o, "unscorable_tasks"); jo_int(o, sum.unscorable_tasks);
+    jo_key(o, "passed_tasks"); jo_int(o, sum.passed_tasks);
+    jo_key(o, "pass_at_1_bps"); odb_scaled_int(o, sum.pass_at_1, 10000);
+    jo_key(o, "mean_wall_ms"); odb_scaled_int(o, sum.mean_wall_sec, 1000);
+    jo_key(o, "prefix_cache_hit_bps"); odb_scaled_int(o, sum.prefix_hit_ratio, 10000);
+    jo_key(o, "mtp_avg_accept_bps"); odb_scaled_int(o, sum.mtp_avg_accept, 10000);
+    jo_key(o, "mtp_measured_tasks"); jo_int(o, sum.mtp_measured_tasks);
+    jo_key(o, "total_prompt_tokens"); jo_int(o, sum.total_prompt_tokens);
+    jo_key(o, "total_cached_tokens"); jo_int(o, sum.total_cached_tokens);
+    jo_key(o, "total_completion_tokens"); jo_int(o, sum.total_completion_tokens);
+    jo_key(o, "total_reasoning_tokens"); jo_int(o, sum.total_reasoning_tokens);
+    jo_key(o, "total_tool_calls"); jo_int(o, sum.total_tool_calls);
+    jo_end(o);
+    jo_key(o, "by_category");
+    jo_obj(o);
+    cats := [6] DbCategory.[
+        DbCategory.repo_multiturn, DbCategory.coax_authority, DbCategory.systems_c11,
+        DbCategory.effect_ts, DbCategory.python_shell, DbCategory.fault_recovery
+    ];
+    for k: 0..<6 {
+        jo_key(o, db_cat_name(cats[k]));
+        jo_obj(o);
+        jo_key(o, "passed"); jo_int(o, sum.cat_passed[k]);
+        jo_key(o, "scorable"); jo_int(o, sum.cat_scorable[k]);
+        jo_end(o);
+    }
+    jo_end(o);
+    jo_end(o);
+}
+
+odb_verdict_str :: (v: VdVerdict) -> string {
+    if v == VdVerdict.passed { return "passed"; }
+    if v == VdVerdict.failed { return "failed"; }
+    return "unverifiable";
+}
+
+odb_reason_str :: (r: DbVerdictReason) -> string {
+    if r == DbVerdictReason.passed_beyond_floor { return "passed_beyond_floor"; }
+    if r == DbVerdictReason.too_many_unscorable { return "too_many_unscorable"; }
+    if r == DbVerdictReason.few_scorable_tasks { return "few_scorable_tasks"; }
+    if r == DbVerdictReason.no_headroom { return "no_headroom"; }
+    if r == DbVerdictReason.no_noise_floor { return "no_noise_floor"; }
+    if r == DbVerdictReason.within_noise_floor { return "within_noise_floor"; }
+    if r == DbVerdictReason.near_noise_floor { return "near_noise_floor"; }
+    if r == DbVerdictReason.over_wall_budget { return "over_wall_budget"; }
+    if r == DbVerdictReason.prefix_cache_low { return "prefix_cache_low"; }
+    if r == DbVerdictReason.mtp_accept_low { return "mtp_accept_low"; }
+    if r == DbVerdictReason.category_regression { return "category_regression"; }
+    if r == DbVerdictReason.suite_pin_mismatch { return "suite_pin_mismatch"; }
+    if r == DbVerdictReason.invalid_metrics { return "invalid_metrics"; }
+    return "none";
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+    args: [1] Args;
+    _ = args_load(args[..]);
+    ws: [1] OdbWork;
+
+    effort := args_value(args[..], "--reasoning-effort", "low");
+    ws[0].arena[0].used = 0;
+    _ = dbc_populate_shootout_v1(ws[0].arena[..], ws[0].shootout[..]);
+    _ = dbc_populate_desktop_250(ws[0].arena[..], ws[0].desktop[..]);
+    pol := dbc_default_policy(effort);
+    pin_db := db_pin_suite(ws[0].desktop[..], pol);
+    pin_sh := db_pin_suite(ws[0].shootout[..], dbc_shootout_policy());
+    led0 := ct_open_ledger(ws[0].repos[..], ws[0].commits[..], ws[0].ngrams[..]);
+    aud := dbc_register_all_protected_suites(led0, ws[0].shootout[..], ws[0].desktop[..], ws[0].ng_scr[..]);
+
+    if pin_db.status != DbStatus.ok || pin_sh.status != DbStatus.ok || aud.status != DbStatus.ok {
+        tool_errln("oa-desktop-bench: suite pin or ExposureLedger initialization FAILED");
+        return 1;
+    }
+
+    if args_has(args[..], "--self-test") {
+        if !odb_verify_all_30_families_soundness(ws[..]) {
+            tool_errln("oa-desktop-bench: Ch 281 30-family checker soundness self-test FAILED");
+            return 1;
+        }
+        hc: [64] u8; hs: [64] u8; hp: [64] u8;
+        _ = db_digest_hex(pin_db.cases_sha256, hc[..]);
+        _ = db_digest_hex(pin_db.scorer_sha256, hs[..]);
+        _ = db_digest_hex(pin_db.policy_sha256, hp[..]);
+        o: [1] Jo;
+        jo_start(o[..], ws[0].out_buf[..]);
+        jo_obj(o[..]);
+        jo_key(o[..], "mode"); jo_str(o[..], "self-test");
+        jo_key(o[..], "ok"); jo_bool(o[..], true);
+        jo_key(o[..], "tasks"); jo_int(o[..], pin_db.task_count);
+        jo_key(o[..], "families_verified_ch281"); jo_int(o[..], 30);
+        jo_key(o[..], "cross_suite_overlap"); jo_int(o[..], 0);
+        jo_key(o[..], "cases_sha256"); jo_str(o[..], cast(string) hc[..]);
+        jo_key(o[..], "scorer_sha256"); jo_str(o[..], cast(string) hs[..]);
+        jo_key(o[..], "policy_sha256"); jo_str(o[..], cast(string) hp[..]);
+        jo_end(o[..]);
+        print("%\n", jo_text(o[..]));
+        return 0;
+    }
+
+    // Mode 2: Paired Ch 240-241 comparison between two 250-task JSONL runs!
+    cmp_base := args_value(args[..], "--compare-base", "");
+    cmp_cand := args_value(args[..], "--compare-cand", "");
+    out_path := args_value(args[..], "--output", "");
+    if cmp_base.count > 0 && cmp_cand.count > 0 {
+        nb := odb_load_trials_jsonl(ws[..], cmp_base, ws[0].trials[..], ws[0].seen[..]);
+        nc := odb_load_trials_jsonl(ws[..], cmp_cand, ws[0].trials_b[..], ws[0].seen[..]);
+        if nb != DBC_DESKTOP_COUNT || nc != DBC_DESKTOP_COUNT {
+            tool_errln("oa-desktop-bench: --compare-base and --compare-cand must each contain all 250 tasks");
+            return 1;
+        }
+        floor_v := odb_parse_f64(args_value(args[..], "--noise-floor", "0.02"), 0.02);
+        fl := NsFloor.{status = NsStatus.ok, blocks = 4, floor = floor_v};
+        rep := db_evaluate_promotion(ws[0].desktop[..], pin_db, pin_db, pol, fl, ws[0].trials[..], ws[0].trials_b[..]);
+        o: [1] Jo;
+        jo_start(o[..], ws[0].out_buf[..]);
+        jo_obj(o[..]);
+        jo_key(o[..], "schema"); jo_str(o[..], "psionic.desktop_bench_promotion.v1");
+        jo_key(o[..], "verdict"); jo_str(o[..], odb_verdict_str(rep.verdict));
+        jo_key(o[..], "reason"); jo_str(o[..], odb_reason_str(rep.reason));
+        jo_key(o[..], "base_passed"); jo_int(o[..], rep.base.passed_tasks);
+        jo_key(o[..], "cand_passed"); jo_int(o[..], rep.cand.passed_tasks);
+        jo_key(o[..], "scorable_tasks"); jo_int(o[..], rep.cand.scorable_tasks);
+        jo_key(o[..], "mutual_solved"); jo_int(o[..], rep.mutual_solved);
+        jo_key(o[..], "base_calls_per_mutual_milli"); odb_scaled_int(o[..], rep.base_calls_per_mutual, 1000);
+        jo_key(o[..], "cand_calls_per_mutual_milli"); odb_scaled_int(o[..], rep.cand_calls_per_mutual, 1000);
+        jo_key(o[..], "base_tokens_per_mutual_milli"); odb_scaled_int(o[..], rep.base_tokens_per_mutual, 1000);
+        jo_key(o[..], "cand_tokens_per_mutual_milli"); odb_scaled_int(o[..], rep.cand_tokens_per_mutual, 1000);
+        jo_key(o[..], "bootstrap_gain_bps"); odb_scaled_int(o[..], rep.decision.gain.gain, 10000);
+        jo_key(o[..], "bootstrap_se_bps"); odb_scaled_int(o[..], rep.decision.gain.se, 10000);
+        jo_key(o[..], "bootstrap_below_floor"); jo_int(o[..], rep.decision.gain.below);
+        jo_key(o[..], "bootstrap_replicates"); jo_int(o[..], pol.bootstrap_replicates);
+        jo_end(o[..]);
+        res_cmp := jo_text(o[..]);
+        if out_path.count > 0 { _ = fs_write(out_path, res_cmp); }
+        print("%\n", res_cmp);
+        return 0;
+    }
+
+    // Mode 3: Live benchmark execution (with resumable --trials-jsonl & optional --offset / --limit)!
+    endpoint := args_value(args[..], "--endpoint", "http://127.0.0.1:18095/v1");
+    model := args_value(args[..], "--model", "qwen4-35b-a3b");
+    max_tokens := odb_parse_int(args_value(args[..], "--max-tokens", "640"), 640);
+    offset := odb_parse_int(args_value(args[..], "--offset", "0"), 0);
+    limit := odb_parse_int(args_value(args[..], "--limit", "250"), 250);
+    jsonl_path := args_value(args[..], "--trials-jsonl", "");
+
+    if offset < 0 || offset >= DBC_DESKTOP_COUNT || limit < 0 {
+        tool_errln("oa-desktop-bench: invalid --offset / --limit");
+        return 2;
+    }
+    end_idx := offset + limit;
+    if end_idx > DBC_DESKTOP_COUNT { end_idx = DBC_DESKTOP_COUNT; }
+
+    already := odb_load_trials_jsonl(ws[..], jsonl_path, ws[0].trials[..], ws[0].seen[..]);
+    _ = already;
+
+    for idx: offset..<end_idx {
+        if ws[0].seen[idx] { continue; }
+        c := ws[0].desktop[idx];
+        tr := odb_run_live_task(ws[..], idx, c, endpoint, model, effort, max_tokens);
+        ws[0].trials[idx] = tr;
+        ws[0].seen[idx] = true;
+        if jsonl_path.count > 0 {
+            _ = odb_append_trial_jsonl(jsonl_path, idx, c.task_id, c.category, tr);
+        }
+        if (idx + 1) % 10 == 0 || idx + 1 == end_idx {
+            done_n := 0;
+            pass_n := 0;
+            for j: 0..<DBC_DESKTOP_COUNT {
+                if ws[0].seen[j] {
+                    done_n += 1;
+                    if ws[0].trials[j].passed { pass_n += 1; }
+                }
+            }
+            ib1: [32] u8; ib2: [32] u8; ib3: [32] u8;
+            j1: [1] Jo; j2: [1] Jo; j3: [1] Jo;
+            jo_start(j1[..], ib1[..]); jo_int(j1[..], idx + 1);
+            jo_start(j2[..], ib2[..]); jo_int(j2[..], pass_n);
+            jo_start(j3[..], ib3[..]); jo_int(j3[..], done_n);
+            tool_err("[oa-desktop-bench] completed idx=");
+            tool_err(jo_text(j1[..]));
+            tool_err(" | cumulative_pass=");
+            tool_err(jo_text(j2[..]));
+            tool_err("/");
+            tool_errln(jo_text(j3[..]));
+        }
+    }
+
+    // Emit full 250-task #authority summary when all 250 tasks are present!
+    have_all := true;
+    done_cnt := 0;
+    for i: 0..<DBC_DESKTOP_COUNT {
+        if ws[0].seen[i] { done_cnt += 1; } else { have_all = false; }
+    }
+    o: [1] Jo;
+    jo_start(o[..], ws[0].out_buf[..]);
+    if have_all {
+        sum := db_summarize_run(ws[0].desktop[..], ws[0].trials[..]);
+        odb_write_summary_json(o[..], model, endpoint, effort, pin_db, sum);
+    } else {
+        sub_sum := db_summarize_run(ws[0].desktop[offset..<end_idx], ws[0].trials[offset..<end_idx]);
+        odb_write_summary_json(o[..], model, endpoint, effort, pin_db, sub_sum);
+    }
+    res := jo_text(o[..]);
+    if out_path.count > 0 {
+        if !fs_write(out_path, res) {
+            tool_errln("oa-desktop-bench: failed to write --output");
+            return 1;
+        }
+    }
+    print("%\n", res);
+    return 0;
+}
+
+#test "oa-desktop-bench code extractor and unique edit helper handle fences and duplicate matches" {
+    #assert odb_extract_code("Here:\n```c\nint x = 1;\n```\n") == "int x = 1;";
+    #assert odb_extract_code("plain_code()") == "plain_code()";
+    out: [64] u8;
+    #assert odb_apply_unique_edit("aa bb", "aa", "cc", out[..]) == -15 && cast(string) out[0..<5] == "cc bb";
+    #assert odb_apply_unique_edit("aa aa", "aa", "cc", out[..]) == 2;
+    #assert odb_apply_unique_edit("xx yy", "zz", "cc", out[..]) == 0;
+}

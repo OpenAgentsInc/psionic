@@ -1,0 +1,633 @@
+// Canonical 250-task `oa-desktop-bench` + 12-task `oa-shootout-v1` case &
+// ExposureLedger registry generator (Issues #1181 P0A & #1183 P1).
+//
+// Shared by:
+//   - psionic/tools/oa-desktop-bench.coax (3-digest pinning, gold checker soundness, & live GPU runner)
+//   - psionic/tools/oa-dataset-audit.coax (5-suite ExposureLedger decontamination audit on pilot-v1)
+#load "desktop-bench.coax";
+
+DBC_DESKTOP_COUNT  :: 250;
+DBC_SHOOTOUT_COUNT :: 12;
+
+DbcTextArena :: struct {
+    buf: [524288] u8;
+    used: int;
+}
+
+DbcBuilder :: struct {
+    b: [4096] u8;
+    n: int;
+}
+
+dbc_reset :: (w: [] DbcBuilder) { w[0].n = 0; }
+dbc_s :: (w: [] DbcBuilder, s: string) {
+    for c: s {
+        #assert w[0].n < 4096;
+        w[0].b[w[0].n] = c;
+        w[0].n += 1;
+    }
+}
+dbc_i :: (w: [] DbcBuilder, v: int) {
+    if v < 0 {
+        dbc_s(w, "-");
+        dbc_i(w, -v);
+        return;
+    }
+    tmp: [24] u8;
+    k := 0;
+    x := v;
+    while true {
+        tmp[k] = cast(u8) ('0' + (x % 10));
+        k += 1;
+        x /= 10;
+        if x == 0 { break; }
+    }
+    for i: 0..<k {
+        #assert w[0].n < 4096;
+        w[0].b[w[0].n] = tmp[k - 1 - i];
+        w[0].n += 1;
+    }
+}
+dbc_pad3 :: (w: [] DbcBuilder, v: int) {
+    if v < 100 { dbc_s(w, "0"); }
+    if v < 10 { dbc_s(w, "0"); }
+    dbc_i(w, v);
+}
+dbc_intern :: (arena: [] DbcTextArena, w: [] DbcBuilder) -> string {
+    n := w[0].n;
+    #assert arena[0].used + n <= 524288;
+    off := arena[0].used;
+    for i: 0..<n {
+        arena[0].buf[off + i] = w[0].b[i];
+    }
+    arena[0].used += n;
+    return cast(string) arena[0].buf[off..<off + n];
+}
+
+dbc_sha40 :: (arena: [] DbcTextArena, tag: string, idx: int) -> string {
+    w: [1] DbcBuilder;
+    dbc_reset(w[..]);
+    dbc_s(w[..], tag);
+    dbc_s(w[..], ":");
+    dbc_i(w[..], idx);
+    st: [SHA_STATE_BYTES] u8;
+    d: [32] u8;
+    hx: [64] u8;
+    _ = sha256_init(st[..]);
+    _ = sha256_update_checked(st[..], w[0].b[0..<w[0].n], false);
+    _ = sha256_final_checked(st[..], d[..], false);
+    _ = db_digest_hex(d, hx[..]);
+    dbc_reset(w[..]);
+    dbc_s(w[..], cast(string) hx[0..<40]);
+    return dbc_intern(arena, w[..]);
+}
+
+dbc_default_policy :: (effort: string) -> DbPolicy {
+    return DbPolicy.{
+        min_tasks = 200,
+        bootstrap_replicates = 1000,
+        bootstrap_seed = 20261181,
+        min_prefix_hit_ratio = 0.45,
+        min_mtp_accept = 0.65,
+        max_wall_sec_per_task = 45.0,
+        max_unscorable_frac = 0.05,
+        category_drop_cap = 0.08,
+        effort_tag = effort
+    };
+}
+
+dbc_shootout_policy :: () -> DbPolicy {
+    return DbPolicy.{
+        min_tasks = 10,
+        bootstrap_replicates = 1000,
+        bootstrap_seed = 20261181,
+        min_prefix_hit_ratio = 0.0,
+        min_mtp_accept = 0.0,
+        max_wall_sec_per_task = 120.0,
+        max_unscorable_frac = 0.10,
+        category_drop_cap = 0.20,
+        effort_tag = "high"
+    };
+}
+
+// Populate the 12 canonical `oa-shootout-v1` cases (`psionic/tests/oa_shootout_v1.py`)
+// for Ch 239 3-digest pinning and Ch 247 ExposureLedger decontamination.
+dbc_populate_shootout_v1 :: (arena: [] DbcTextArena, out_cases: [] DbCaseSpec) -> int {
+    #assert out_cases.count >= DBC_SHOOTOUT_COUNT;
+    ids := [12] string.[
+        "c11_bf16_rne", "c11_mxfp4_dot", "c11_ring_window",
+        "py_atif_coalesce", "py_stream_xml_tool", "py_doc_binpack",
+        "coax_spend_guard", "coax_prefix_lru", "coax_schulman_kl",
+        "tool_disambiguate_edit", "tool_compiler_fix", "tool_read_then_patch"
+    ];
+    cats := [12] DbCategory.[
+        DbCategory.systems_c11, DbCategory.systems_c11, DbCategory.systems_c11,
+        DbCategory.python_shell, DbCategory.python_shell, DbCategory.python_shell,
+        DbCategory.coax_authority, DbCategory.coax_authority, DbCategory.coax_authority,
+        DbCategory.fault_recovery, DbCategory.repo_multiturn, DbCategory.repo_multiturn
+    ];
+    turns := [12] int.[1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2];
+    repos := [12] string.[
+        "oa-shootout-v1/c11-bf16-rne", "oa-shootout-v1/c11-mxfp4-dot", "oa-shootout-v1/c11-ring-window",
+        "oa-shootout-v1/py-atif-coalesce", "oa-shootout-v1/py-stream-xml-tool", "oa-shootout-v1/py-doc-binpack",
+        "oa-shootout-v1/coax-spend-guard", "oa-shootout-v1/coax-prefix-lru", "oa-shootout-v1/coax-schulman-kl",
+        "oa-shootout-v1/tool-disambiguate-edit", "oa-shootout-v1/tool-compiler-fix", "oa-shootout-v1/tool-read-then-patch"
+    ];
+    prompts := [12] string.[
+        "Write pure C11 function uint16_t f32_to_bf16_rne(float x) bitcast via memcpy preserve sign of +-0.0f and +-Inf quiet NaN round-to-nearest-even",
+        "Write pure C11 function float mxfp4_dot_f32(const uint8_t *packed_fp4, const uint8_t *scales_ue8m0, const float *x, size_t n) E2M1 nibble accumulate in double",
+        "Write pure C11 function size_t ring_causal_slots(size_t pos, size_t win, size_t cap, size_t *out_slots) write t % cap in ascending order",
+        "Write Python function coalesce_atif_calls(calls: list[dict]) -> list[list[str]] maintain open chains strict prefix of prompt_tokens",
+        "Write Python class StreamToolExtractor with feed and flush stream text outside <tool_call>...</tool_call> immediately without leaking partial tags",
+        "Write Python function best_fit_pack(docs: list[list[int]], cap: int, pad_id: int = 0) -> list[dict] smallest remaining capacity state_reset loss_mask",
+        "Write standalone Coax module defining SpendState SpendEval and eval_spend(chips: int, rate_cents: int, elapsed_secs: int, budget_cents: int) -> SpendEval",
+        "Write standalone Coax module defining common_prefix_len(a: []u32, b: []u32) -> int and lru_victim_slot(last_used: []int) -> int",
+        "Write standalone Coax module defining schulman_kl_k3(logp_new: f64, logp_ref: f64, max_abs_diff: f64) -> f64 clamp exp(dc) - 1.0 - dc",
+        "Update timeout_s = 5 to timeout_s = 30 in src/client.py using edit_file disambiguating StagingClient and ProdClient",
+        "Run the test suite target psionic/kv_ring using run_tests first before fixing ring_slot pos & cap in src/kv_ring.c",
+        "Read psionic/config/spend.json first with read_file and fix drain_pct 105 to 85 while preserving all other keys"
+    ];
+    scorers := [12] string.[
+        "c11_harness:C1_HARNESS", "c11_harness:C2_HARNESS", "c11_harness:C3_HARNESS",
+        "py_assert:PY1_TEST", "py_assert:PY2_TEST", "py_assert:PY3_TEST",
+        "coax_test:COAX1_CHECKS", "coax_test:COAX2_CHECKS", "coax_test:COAX3_CHECKS",
+        "agentic_2turn:CLIENT_PY_CANON", "agentic_2turn:KV_RING_C_CANON", "agentic_2turn:SPEND_JSON_CANON"
+    ];
+
+    for i: 0..<DBC_SHOOTOUT_COUNT {
+        out_cases[i] = DbCaseSpec.{
+            task_id = ids[i],
+            category = cats[i],
+            max_turns = turns[i],
+            repo_slug = repos[i],
+            commit_sha = dbc_sha40(arena, "psionic.oa_shootout_v1.commit", i),
+            prompt_text = prompts[i],
+            fixture_spec = ids[i],
+            scorer_id = "oa_shootout_v1_exec",
+            scorer_spec = scorers[i]
+        };
+    }
+    return DBC_SHOOTOUT_COUNT;
+}
+
+// Build one of the 250 deterministic `oa-desktop-bench` cases (`idx` in `0..<250`):
+//   -   0.. 44 (45): repo_multiturn  (5 families x 9 variants, max_turns = 3)
+//   -  45.. 89 (45): coax_authority  (5 families x 9 variants, max_turns = 1)
+//   -  90..129 (40): systems_c11     (5 families x 8 variants, max_turns = 1)
+//   - 130..169 (40): effect_ts       (5 families x 8 variants, max_turns = 1)
+//   - 170..209 (40): python_shell    (5 families x 8 variants, max_turns = 1)
+//   - 210..249 (40): fault_recovery  (4 families x 10 variants, max_turns = 3)
+dbc_make_desktop_case :: (arena: [] DbcTextArena, idx: int) -> DbCaseSpec {
+    w: [1] DbcBuilder;
+
+    dbc_reset(w[..]);
+    dbc_s(w[..], "oadb_");
+    dbc_pad3(w[..], idx);
+    tid := dbc_intern(arena, w[..]);
+
+    dbc_reset(w[..]);
+    dbc_s(w[..], "oa-desktop-bench/case-");
+    dbc_pad3(w[..], idx);
+    slug := dbc_intern(arena, w[..]);
+
+    sha := dbc_sha40(arena, "psionic.oa_desktop_bench.commit.v1", idx);
+
+    cat := DbCategory.repo_multiturn;
+    turns := 1;
+    prompt := "";
+    fx := "";
+    sc_id := "";
+    sc_spec := "";
+
+    if idx < 45 {
+        // ---- Category 0: repo_multiturn (0..44) ----
+        cat = DbCategory.repo_multiturn;
+        turns = 3;
+        fam := idx / 9;
+        v := idx % 9;
+        sc_id = "multiturn_workspace_exec";
+        if fam == 0 {
+            cap_v := 6 + v * 4;
+            step_v := 3 + v;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Workspace repository `desk_ring_");
+            dbc_i(w[..], v);
+            dbc_s(w[..], "` has `src/ring_step.c` and `tests/check_ring.c`. Inspect `src/ring_step.c` with `read_file`, fix `advance_cursor(size_t pos, size_t step, size_t cap)` so non-power-of-two capacity ");
+            dbc_i(w[..], cap_v);
+            dbc_s(w[..], " with step ");
+            dbc_i(w[..], step_v);
+            dbc_s(w[..], " wraps modulo `cap` (returning `0` when `cap == 0`), apply `edit_file`, and verify with `run_tests`.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "repo_c11_ring:"); dbc_i(w[..], cap_v); dbc_s(w[..], ":"); dbc_i(w[..], step_v);
+            fx = dbc_intern(arena, w[..]);
+            sc_spec = fx;
+        } else if fam == 1 {
+            target_bps := 7200 + v * 200;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Workspace repository `desk_quota_");
+            dbc_i(w[..], v);
+            dbc_s(w[..], "` stores credit thresholds in `config/quota.json` validated by `tests/check_quota.py`. Read `config/quota.json` via `read_file`, update `warn_bps` to ");
+            dbc_i(w[..], target_bps);
+            dbc_s(w[..], " while keeping `limit_bps` and `tier_id` intact via `edit_file`, and verify with `run_tests`.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "repo_json_quota:"); dbc_i(w[..], target_bps); dbc_s(w[..], ":"); dbc_i(w[..], v);
+            fx = dbc_intern(arena, w[..]);
+            sc_spec = fx;
+        } else if fam == 2 {
+            cap_ms := 1500 + v * 500;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Workspace repository `desk_sched_");
+            dbc_i(w[..], v);
+            dbc_s(w[..], "` implements `backoffDelayMs(attempt: number, baseMs: number): number` in `src/backoff.ts` with cap ");
+            dbc_i(w[..], cap_ms);
+            dbc_s(w[..], " ms. Read `src/backoff.ts` via `read_file`, fix the uncapped exponential formula so negative attempts return `0` and delays clamp at `");
+            dbc_i(w[..], cap_ms);
+            dbc_s(w[..], "`, edit with `edit_file`, and run `run_tests`.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "repo_ts_backoff:"); dbc_i(w[..], cap_ms);
+            fx = dbc_intern(arena, w[..]);
+            sc_spec = fx;
+        } else if fam == 3 {
+            bias_v := 10 + v * 5;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Workspace repository `desk_coax_slot_");
+            dbc_i(w[..], v);
+            dbc_s(w[..], "` contains `src/evict.coax` defining `oldest_slot :: (ages: []int) -> int` (returning `-1` on empty slice, else lowest index with maximum `ages[i] + ");
+            dbc_i(w[..], bias_v);
+            dbc_s(w[..], "`). Read `src/evict.coax` with `read_file`, fix the inverted comparison and tie-break via `edit_file`, and verify with `run_tests`.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "repo_coax_evict:"); dbc_i(w[..], bias_v);
+            fx = dbc_intern(arena, w[..]);
+            sc_spec = fx;
+        } else {
+            hdr_len := 4 + v;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Workspace repository `desk_frame_");
+            dbc_i(w[..], v);
+            dbc_s(w[..], "` parses fixed ");
+            dbc_i(w[..], hdr_len);
+            dbc_s(w[..], "-byte ASCII headers in `src/frame.py`. Read `src/frame.py` with `read_file`, fix the payload slice off-by-one bug in `extract_payload(packet: bytes, body_len: int) -> bytes` via `edit_file`, and run `run_tests`.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "repo_py_frame:"); dbc_i(w[..], hdr_len);
+            fx = dbc_intern(arena, w[..]);
+            sc_spec = fx;
+        }
+    } else if idx < 90 {
+        // ---- Category 1: coax_authority (45..89) ----
+        cat = DbCategory.coax_authority;
+        turns = 1;
+        k := idx - 45;
+        fam := k / 9;
+        v := k % 9;
+        sc_id = "coax_test_exec";
+        coax_hint := "Coax syntax rules: `fn :: (a: int) -> int { ... }`, `if cond { ... }` (no parens around `if`/`while`/`for` cond), `res := ifx c then x else y;`, slice `xs: []int` (`xs.count`), `for i: 0..<xs.count { ... }`. Return one ```coax code block only.";
+        if fam == 0 {
+            denom := (v + 1) * 100;
+            dbc_reset(w[..]);
+            dbc_s(w[..], coax_hint);
+            dbc_s(w[..], "\nWrite Coax procedure `ceil_fee_units :: (units: int, blk: int, rate: int) -> int`. If `units < 0 || blk <= 0 || rate < 0` return `-1`. If `units == 0 || rate == 0` return `0`. Otherwise let `nb = (units + blk - 1) / blk` and return `(nb * rate + ");
+            dbc_i(w[..], denom - 1);
+            dbc_s(w[..], ") / ");
+            dbc_i(w[..], denom);
+            dbc_s(w[..], "`.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "coax_fee:"); dbc_i(w[..], denom);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        } else if fam == 1 {
+            pad_err := -1000 - v;
+            dbc_reset(w[..]);
+            dbc_s(w[..], coax_hint);
+            dbc_s(w[..], "\nWrite Coax procedure `clamp_step :: (cur: int, step: int, lo: int, hi: int) -> int`. If `lo > hi` return `");
+            dbc_i(w[..], pad_err);
+            dbc_s(w[..], "`. Otherwise clamp `cur + step` into `[lo, hi]` and return it.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "coax_clamp:"); dbc_i(w[..], pad_err);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        } else if fam == 2 {
+            cap_k := 4 + v * 2;
+            dbc_reset(w[..]);
+            dbc_s(w[..], coax_hint);
+            dbc_s(w[..], "\nWrite Coax procedure `capped_lcp :: (a: []int, b: []int) -> int` returning the length of the longest common prefix of `a` and `b`, capped at maximum value `");
+            dbc_i(w[..], cap_k);
+            dbc_s(w[..], "`.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "coax_lcp:"); dbc_i(w[..], cap_k);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        } else if fam == 3 {
+            margin := v + 2;
+            dbc_reset(w[..]);
+            dbc_s(w[..], coax_hint);
+            dbc_s(w[..], "\nWrite Coax procedure `count_above_margin :: (xs: []int, floor_val: int) -> int` returning how many elements `xs[i]` satisfy `xs[i] >= floor_val + ");
+            dbc_i(w[..], margin);
+            dbc_s(w[..], "`.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "coax_margin:"); dbc_i(w[..], margin);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        } else {
+            warn_pct := 55 + v * 5;
+            dbc_reset(w[..]);
+            dbc_s(w[..], coax_hint);
+            dbc_s(w[..], "\nWrite Coax procedure `tier_guard :: (spent: int, limit: int) -> int`. If `spent < 0 || limit <= 0` return `-1`. If `spent >= limit` return `2`. Else if `spent * 100 >= limit * ");
+            dbc_i(w[..], warn_pct);
+            dbc_s(w[..], "` return `1`. Else return `0`.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "coax_guard:"); dbc_i(w[..], warn_pct);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        }
+    } else if idx < 130 {
+        // ---- Category 2: systems_c11 (90..129) ----
+        cat = DbCategory.systems_c11;
+        turns = 1;
+        k := idx - 90;
+        fam := k / 8;
+        v := k % 8;
+        sc_id = "clang_c11_werror";
+        if fam == 0 {
+            hdr_bytes := (v + 1) * 8;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Write pure C11 function `uint64_t align_payload_bytes(uint64_t raw_len, uint64_t align)` (`<stdint.h>`, no `main()`). If `align == 0 || (align & (align - 1)) != 0` return `0`. Let `total = raw_len + ");
+            dbc_i(w[..], hdr_bytes);
+            dbc_s(w[..], "ULL` (return `0` on `uint64_t` overflow in addition or rounding up) and return `total` rounded up to a multiple of `align` in one ```c block.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "c11_align:"); dbc_i(w[..], hdr_bytes);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        } else if fam == 1 {
+            min_nib := v + 4;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Write pure C11 function `size_t count_nibbles_at_least(const uint8_t *buf, size_t n_bytes)` (`<stdint.h>`, `<stddef.h>`, no `main()`). If `buf == NULL` return `0`. Count how many 4-bit nibbles (both `buf[i] & 0x0F` and `buf[i] >> 4` across `0 <= i < n_bytes`) have unsigned value `>= ");
+            dbc_i(w[..], min_nib);
+            dbc_s(w[..], "`. Return one ```c block.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "c11_nib:"); dbc_i(w[..], min_nib);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        } else if fam == 2 {
+            bound := (v + 1) * 4096;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Write pure C11 function `int32_t sat_mac_sym(int32_t acc, int32_t x, int32_t y)` (`<stdint.h>`, no `main()`). Compute exact 64-bit `int64_t v = (int64_t)acc + (int64_t)x * (int64_t)y` and clamp `v` to `[-");
+            dbc_i(w[..], bound);
+            dbc_s(w[..], ", ");
+            dbc_i(w[..], bound);
+            dbc_s(w[..], "]`. Return one ```c block.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "c11_sat:"); dbc_i(w[..], bound);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        } else if fam == 3 {
+            salt := 17 + v * 31;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Write pure C11 function `uint32_t fnv1a_salted(const uint8_t *data, size_t len)` (`<stdint.h>`, `<stddef.h>`, no `main()`). Initialize `uint32_t h = 2166136261u ^ ");
+            dbc_i(w[..], salt);
+            dbc_s(w[..], "u`. If `data == NULL && len > 0` return `0`. For each byte `i` in `0..len-1`, update `h = (h ^ data[i]) * 16777619u` and return `h` in one ```c block.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "c11_fnv:"); dbc_i(w[..], salt);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        } else {
+            skip_v := v + 1;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Write pure C11 function `size_t count_non_skip_runs(const uint16_t *xs, size_t n)` (`<stdint.h>`, `<stddef.h>`, no `main()`). If `xs == NULL || n == 0` return `0`. Ignore elements equal to `");
+            dbc_i(w[..], skip_v);
+            dbc_s(w[..], "` (which also break runs!) and return the number of contiguous equal-value runs among remaining elements in `xs[0..n-1]` in one ```c block.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "c11_runs:"); dbc_i(w[..], skip_v);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        }
+    } else if idx < 170 {
+        // ---- Category 3: effect_ts (130..169) ----
+        cat = DbCategory.effect_ts;
+        turns = 1;
+        k := idx - 130;
+        fam := k / 8;
+        v := k % 8;
+        sc_id = "node24_ts_exec";
+        if fam == 0 {
+            max_q := (v + 2) * 500;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Write TypeScript function `export function parseCreditLimit(raw: string): { readonly _tag: \"Ok\"; readonly value: number } | { readonly _tag: \"Err\"; readonly reason: string }`. Trim `raw`; if it is not a base-10 integer string `/^\\d+$/`, return `Err(\"syntax\")`; parse integer `n`, and if `n < 1 || n > ");
+            dbc_i(w[..], max_q);
+            dbc_s(w[..], "` return `Err(\"bounds\")`; else return `Ok(n)`. Return one ```ts block (no `export` keyword needed if standalone, or standard `function parseCreditLimit`).");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "ts_parse:"); dbc_i(w[..], max_q);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        } else if fam == 1 {
+            cap_slots := 3 + v;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Write TypeScript function `function touchLruKey(ring: readonly number[], key: number): number[]` maintaining an MRU-first array of maximum capacity `");
+            dbc_i(w[..], cap_slots);
+            dbc_s(w[..], "` without mutating `ring`: remove any existing occurrence of `key`, place `key` at index `0`, and slice to at most `");
+            dbc_i(w[..], cap_slots);
+            dbc_s(w[..], "` items. Return one ```ts block.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "ts_lru:"); dbc_i(w[..], cap_slots);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        } else if fam == 2 {
+            cap_delay := 800 + v * 400;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Write TypeScript function `function scheduleDelayMs(attempt: number, baseMs: number): number`. If `attempt < 0 || baseMs <= 0` return `0`; otherwise return `Math.min(");
+            dbc_i(w[..], cap_delay);
+            dbc_s(w[..], ", baseMs * Math.pow(2, attempt))`. Return one ```ts block.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "ts_sched:"); dbc_i(w[..], cap_delay);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        } else if fam == 3 {
+            min_seq := 10 + v * 10;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Write TypeScript function `function dedupStreamIds(items: ReadonlyArray<{ readonly id: string; readonly seq: number }>): string[]` returning unique `id`s in first-seen order among items with `item.seq >= ");
+            dbc_i(w[..], min_seq);
+            dbc_s(w[..], "`. Return one ```ts block.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "ts_dedup:"); dbc_i(w[..], min_seq);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        } else {
+            burst_cap := 50 + v * 25;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Write TypeScript function `function stepTokenBucket(tokens: number, refill: number, cost: number): { readonly ok: boolean; readonly left: number }` with bucket capacity `");
+            dbc_i(w[..], burst_cap);
+            dbc_s(w[..], "`: compute `avail = Math.min(");
+            dbc_i(w[..], burst_cap);
+            dbc_s(w[..], ", Math.max(0, tokens) + Math.max(0, refill))`; if `cost < 0` return `{ ok: false, left: avail }`; if `avail >= cost` return `{ ok: true, left: avail - cost }`, else `{ ok: false, left: avail }`. Return one ```ts block.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "ts_bucket:"); dbc_i(w[..], burst_cap);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        }
+    } else if idx < 210 {
+        // ---- Category 4: python_shell (170..209) ----
+        cat = DbCategory.python_shell;
+        turns = 1;
+        k := idx - 170;
+        fam := k / 8;
+        v := k % 8;
+        sc_id = "python3_exec";
+        if fam == 0 {
+            cap_b := 12 + v * 4;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Write Python function `pack_first_fit_fixed(weights: list[int]) -> list[list[int]]` using bin capacity `");
+            dbc_i(w[..], cap_b);
+            dbc_s(w[..], "`. Ignore `w <= 0`; raise `ValueError` if any `w > ");
+            dbc_i(w[..], cap_b);
+            dbc_s(w[..], "`; place each weight into the earliest open bin with remaining capacity `>= w`, or open a new bin. Return one ```python block.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "py_ff:"); dbc_i(w[..], cap_b);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        } else if fam == 1 {
+            gap := v;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Write Python function `coalesce_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]` that ignores `s > e`, sorts `[s, e]` intervals, and merges any next interval `[ns, ne]` when `ns <= cur_e + ");
+            dbc_i(w[..], gap);
+            dbc_s(w[..], "`. Return one ```python block.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "py_span:"); dbc_i(w[..], gap);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        } else if fam == 2 {
+            win_s := (v + 1) * 60;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Write Python function `bucket_error_counts(lines: list[str]) -> dict[int, int]` where each valid line is `\"<ts_int> <status_int>\"`. Ignore blank/malformed lines; count entries with `status >= 400` grouped by bucket key `ts // ");
+            dbc_i(w[..], win_s);
+            dbc_s(w[..], "` (omit zero-count buckets). Return one ```python block.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "py_log:"); dbc_i(w[..], win_s);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        } else if fam == 3 {
+            max_hops := 4 + v;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Write Python function `bounded_dag_chain(edges: list[tuple[str, str]], start: str) -> list[str]` for a DAG, returning the node list `[start, ...]` of maximum length (capped at `");
+            dbc_i(w[..], max_hops);
+            dbc_s(w[..], "` nodes total; tie-break by lexicographically smallest path tuple). Return `[start]` if `start` has no outgoing edges (or if `max_hops == 1`). Return one ```python block.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "py_dag:"); dbc_i(w[..], max_hops);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        } else {
+            tag_idx := v;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Write Python function `extract_tag_blocks(text: str) -> tuple[str, list[str]]` for delimiter tags `<seg_");
+            dbc_i(w[..], tag_idx);
+            dbc_s(w[..], ">` and `</seg_");
+            dbc_i(w[..], tag_idx);
+            dbc_s(w[..], ">`: strip every closed `<seg_");
+            dbc_i(w[..], tag_idx);
+            dbc_s(w[..], ">BODY</seg_");
+            dbc_i(w[..], tag_idx);
+            dbc_s(w[..], ">` span from `text` in left-to-right order (dropping any trailing unclosed `<seg_");
+            dbc_i(w[..], tag_idx);
+            dbc_s(w[..], ">...` suffix from visible text without adding a payload) and return `(visible_text, bodies)`. Return one ```python block.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "py_tag:"); dbc_i(w[..], tag_idx);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        }
+    } else {
+        // ---- Category 5: fault_recovery (210..249) ----
+        cat = DbCategory.fault_recovery;
+        turns = 3;
+        k := idx - 210;
+        fam := k / 10;
+        v := k % 10;
+        sc_id = "fault_recovery_exec";
+        if fam == 0 {
+            new_to := 25 + v * 5;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Use `edit_file` immediately on `src/worker.py` to change `timeout_sec = 4` to `timeout_sec = ");
+            dbc_i(w[..], new_to);
+            dbc_s(w[..], "` in:\n```python\n    def poll_once(self, sock):\n        retries = 2\n        timeout_sec = 4\n        return sock.recv(timeout=timeout_sec)\n```\nIf `edit_file` reports an ambiguous match, disambiguate so ONLY `LiveWorker` is updated to `");
+            dbc_i(w[..], new_to);
+            dbc_s(w[..], "` while `CanaryWorker` stays `4`.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "fault_py_dup:"); dbc_i(w[..], new_to);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        } else if fam == 1 {
+            scale_k := 2 + v;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Patch `src/scale.c` with `edit_file` so `scale_clamp_u16(uint32_t x)` multiplies `x` by `");
+            dbc_i(w[..], scale_k);
+            dbc_s(w[..], "u` and saturates at `65535u` (currently snippet `return (uint16_t)(x * ");
+            dbc_i(w[..], scale_k);
+            dbc_s(w[..], "u);` truncates!). If `old_string` fails on stale context, call `read_file` on `src/scale.c` and apply the exact `edit_file`.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "fault_c11_stale:"); dbc_i(w[..], scale_k);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        } else if fam == 2 {
+            floor_ms := 50 + v * 10;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Run `run_tests` first on target `ts_jitter_");
+            dbc_i(w[..], v);
+            dbc_s(w[..], "` to inspect the failing edge-case diagnostic in `src/jitter.ts`, then patch `src/jitter.ts` with `edit_file` so `clampJitterMs(ms: number): number` enforces minimum floor `");
+            dbc_i(w[..], floor_ms);
+            dbc_s(w[..], "` and ceiling `5000`.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "fault_ts_diag:"); dbc_i(w[..], floor_ms); dbc_s(w[..], ":"); dbc_i(w[..], v);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        } else {
+            drain_k := 70 + v * 2;
+            dbc_reset(w[..]);
+            dbc_s(w[..], "Run `run_tests` first on target `coax_gate_");
+            dbc_i(w[..], v);
+            dbc_s(w[..], "` to see the failing `#assert` in `src/gate.coax`, then patch `src/gate.coax` with `edit_file` so `is_drain :: (pct: int) -> bool` returns `true` iff `pct >= ");
+            dbc_i(w[..], drain_k);
+            dbc_s(w[..], "`.");
+            prompt = dbc_intern(arena, w[..]);
+            dbc_reset(w[..]); dbc_s(w[..], "fault_coax_diag:"); dbc_i(w[..], drain_k); dbc_s(w[..], ":"); dbc_i(w[..], v);
+            fx = dbc_intern(arena, w[..]); sc_spec = fx;
+        }
+    }
+
+    return DbCaseSpec.{
+        task_id = tid,
+        category = cat,
+        max_turns = turns,
+        repo_slug = slug,
+        commit_sha = sha,
+        prompt_text = prompt,
+        fixture_spec = fx,
+        scorer_id = sc_id,
+        scorer_spec = sc_spec
+    };
+}
+
+dbc_populate_desktop_250 :: (arena: [] DbcTextArena, out_cases: [] DbCaseSpec) -> int {
+    #assert out_cases.count >= DBC_DESKTOP_COUNT;
+    for i: 0..<DBC_DESKTOP_COUNT {
+        out_cases[i] = dbc_make_desktop_case(arena, i);
+    }
+    return DBC_DESKTOP_COUNT;
+}
+
+// Register Terminal-Bench 2.0, SWE-bench Verified, oa-shootout-v1 (12), and
+// oa-desktop-bench (250) into a single ExposureLedger and prove 0 cross-suite overlap!
+dbc_register_all_protected_suites :: (
+    led_in: ExposureLedger,
+    shootout_cases: [] const DbCaseSpec,
+    desktop_cases: [] const DbCaseSpec,
+    scratch_ng: [] u64
+) -> DbLedgerAudit {
+    led := led_in;
+
+    // 1. Terminal-Bench 2.0 repos, canonical commit, & baseline task prompts.
+    tb_repos := [2] string.["Laude-Institute/Terminal-Bench", "Laude-Institute/Terminal-Bench-2"];
+    for r: tb_repos {
+        rr := ct_register_repo(led, CtSuite.TerminalBench2_0, r);
+        if rr.status != CtRegStatus.ok { return DbLedgerAudit.{status = DbStatus.ledger_capacity, ledger = led}; }
+        led = rr.ledger;
+    }
+    rc_tb := ct_register_commit(led, CtSuite.TerminalBench2_0, "69671fbaac6d67a7ef0dfec016cc38a64ef7a77c");
+    if rc_tb.status != CtRegStatus.ok { return DbLedgerAudit.{status = DbStatus.ledger_capacity, ledger = led}; }
+    led = rc_tb.ledger;
+
+    // 2. SWE-bench Verified canonical benchmark repo + 12 standard upstream Python repos.
+    swe_repos := [13] string.[
+        "princeton-nlp/SWE-bench",
+        "astropy/astropy", "django/django", "matplotlib/matplotlib",
+        "mwaskom/seaborn", "pallets/flask", "psf/requests",
+        "pydata/xarray", "pylint-dev/pylint", "pytest-dev/pytest",
+        "scikit-learn/scikit-learn", "sphinx-doc/sphinx", "sympy/sympy"
+    ];
+    for r: swe_repos {
+        rs := ct_register_repo(led, CtSuite.SweBenchVerified, r);
+        if rs.status != CtRegStatus.ok { return DbLedgerAudit.{status = DbStatus.ledger_capacity, ledger = led}; }
+        led = rs.ledger;
+    }
+
+    // 3. Audit & register `oa-shootout-v1` (12 tasks) -> must have 0 overlap with TB2 & SWE-bench!
+    aud_sh := db_register_and_audit_suite(led, CtSuite.OaShootoutV1, shootout_cases, scratch_ng);
+    if aud_sh.status != DbStatus.ok { return aud_sh; }
+    led = aud_sh.ledger;
+
+    // 4. Audit & register `oa-desktop-bench` (250 tasks) -> must have 0 overlap with TB2, SWE-bench, & oa-shootout-v1!
+    return db_register_and_audit_suite(led, CtSuite.OaDesktopBench, desktop_cases, scratch_ng);
+}

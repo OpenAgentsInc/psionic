@@ -1,0 +1,1115 @@
+// Three-digest Desktop coding benchmark authority, 5-suite ExposureLedger
+// registration, and Ch 240-241 bootstrap promotion gate (Issue #1181 P0A).
+//
+// Pins any coding evaluation suite (up to 512 tasks, including oa-desktop-bench's
+// 250 tasks and oa-shootout-v1's 12 tasks) by three independent SHA-256 digests:
+//   1. cases_sha256  : canonical task IDs, categories, turn caps, repos, commits, prompts, fixtures
+//   2. scorer_sha256 : canonical per-task deterministic scorer IDs & execution specs
+//   3. policy_sha256 : Ch 240-241 bootstrap, latency, prefix-cache, and MTP thresholds
+// Tracks all 5 Desktop promotion metrics with strict unscorable dead-sandbox separation.
+//
+// Checks:
+//   ./coax/bin/coax test --pkg coax=coax/lib psionic/lib/post-train/desktop-bench.coax
+//   ./coax/bin/coax mutate --pkg coax=coax/lib psionic/lib/post-train/desktop-bench.coax --changed origin/main
+#load "@coax/crypto/sha256.coax";
+#load "../verdict.coax";
+#load "contaminate.coax";
+#authority;
+
+DB_MAX_TASKS     :: 512;
+DB_CATEGORIES    :: 6;
+DB_ID_MAX        :: 96;
+DB_PROMPT_MAX    :: 8192;
+DB_SPEC_MAX      :: 8192;
+DB_MAX_TURNS_CAP :: 32;
+
+// Zero values fail closed (invalid_input / unverifiable / none).
+DbStatus :: enum u8 {
+    invalid_input;
+    ok;
+    duplicate_task;
+    suite_mismatch;
+    ledger_capacity;
+    contamination;
+}
+
+DbCategory :: enum u8 {
+    repo_multiturn;
+    coax_authority;
+    systems_c11;
+    effect_ts;
+    python_shell;
+    fault_recovery;
+}
+
+DbVerdictReason :: enum u8 {
+    none;
+    passed_beyond_floor;
+    too_many_unscorable;
+    few_scorable_tasks;
+    no_headroom;
+    no_noise_floor;
+    within_noise_floor;
+    near_noise_floor;
+    over_wall_budget;
+    prefix_cache_low;
+    mtp_accept_low;
+    category_regression;
+    suite_pin_mismatch;
+    invalid_metrics;
+}
+
+DbCaseSpec :: struct {
+    task_id: string;
+    category: DbCategory;
+    max_turns: int;
+    repo_slug: string;
+    commit_sha: string;
+    prompt_text: string;
+    fixture_spec: string;
+    scorer_id: string;
+    scorer_spec: string;
+}
+
+DbPolicy :: struct {
+    min_tasks: int;
+    bootstrap_replicates: int;
+    bootstrap_seed: u64;
+    min_prefix_hit_ratio: f64;
+    min_mtp_accept: f64;
+    max_wall_sec_per_task: f64;
+    max_unscorable_frac: f64;
+    category_drop_cap: f64;
+    effort_tag: string;
+}
+
+DbSuitePin :: struct {
+    status: DbStatus;
+    task_count: int;
+    cases_sha256: [32] u8;
+    scorer_sha256: [32] u8;
+    policy_sha256: [32] u8;
+}
+
+DbLedgerAudit :: struct {
+    status: DbStatus;
+    ledger: ExposureLedger;
+    matched_suite: CtSuite;
+    conflict_index: int;
+    registered_cases: int;
+}
+
+DbTrial :: struct {
+    passed: bool;
+    unscorable: bool;
+    tool_calls: int;
+    prompt_tokens: int;
+    cached_tokens: int;
+    completion_tokens: int;
+    reasoning_tokens: int;
+    wall_seconds: f64;
+    mtp_accept_rate: f64;
+    mtp_measured: bool;
+}
+
+DbRunSummary :: struct {
+    status: DbStatus;
+    total_tasks: int;
+    scorable_tasks: int;
+    unscorable_tasks: int;
+    passed_tasks: int;
+    pass_at_1: f64;
+    mean_wall_sec: f64;
+    prefix_hit_ratio: f64;
+    mtp_avg_accept: f64;
+    mtp_measured_tasks: int;
+    total_prompt_tokens: int;
+    total_cached_tokens: int;
+    total_completion_tokens: int;
+    total_reasoning_tokens: int;
+    total_tool_calls: int;
+    cat_scorable: [DB_CATEGORIES] int;
+    cat_passed: [DB_CATEGORIES] int;
+    values_sha256: [32] u8;
+}
+
+DbPromotionReport :: struct {
+    status: DbStatus;
+    verdict: VdVerdict;
+    reason: DbVerdictReason;
+    base: DbRunSummary;
+    cand: DbRunSummary;
+    mutual_solved: int;
+    base_calls_per_mutual: f64;
+    cand_calls_per_mutual: f64;
+    base_tokens_per_mutual: f64;
+    cand_tokens_per_mutual: f64;
+    worst_cat_drop: f64;
+    decision: VdDecision;
+}
+
+db_cat_index :: (cat: DbCategory) -> int #export_c #effects(all) {
+    return cast(int) cat;
+}
+
+db_cat_name :: (cat: DbCategory) -> string #export_c #effects(all) {
+    if cat == DbCategory.repo_multiturn { return "repo_multiturn"; }
+    if cat == DbCategory.coax_authority { return "coax_authority"; }
+    if cat == DbCategory.systems_c11 { return "systems_c11"; }
+    if cat == DbCategory.effect_ts { return "effect_ts"; }
+    if cat == DbCategory.python_shell { return "python_shell"; }
+    return "fault_recovery";
+}
+
+db_text_bounded :: (s: string, lo: int, hi: int) -> bool #effects(all) {
+    if s.count < lo || s.count > hi { return false; }
+    for c: s {
+        if c == 0 { return false; }
+    }
+    return true;
+}
+
+db_digest_same :: (a: [32] u8, b: [32] u8) -> bool #export_c #effects(all) {
+    for i: 0..<32 {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+db_digest_hex :: (d: [32] u8, out_hex: [] u8) -> bool #export_c #effects(all) {
+    if out_hex.count < 64 { return false; }
+    digits := "0123456789abcdef";
+    for i: 0..<32 {
+        out_hex[2 * i] = digits[cast(int) (d[i] >> 4)];
+        out_hex[2 * i + 1] = digits[cast(int) (d[i] & 15)];
+    }
+    return true;
+}
+
+db_sha_u64 :: (st: [] u8, x: u64) #effects(all) {
+    b: [8] u8;
+    for i: 0..<8 {
+        b[i] = cast(u8) ((x >> (i * 8)) & 255);
+    }
+    rc := sha256_update_checked(st, b[..], false);
+    #assert rc == SHA_OK;
+}
+
+db_sha_str :: (st: [] u8, s: string) #effects(all) {
+    db_sha_u64(st, cast(u64) s.count);
+    chunk: [64] u8;
+    at := 0;
+    while at < s.count {
+        take := ifx s.count - at < 64 then s.count - at else 64; // mutant: equivalent (when s.count - at == 64 both branches yield 64)
+        for i: 0..<take { chunk[i] = s[at + i]; }
+        rc := sha256_update_checked(st, chunk[0..<take], false);
+        #assert rc == SHA_OK;
+        at += take;
+    }
+}
+
+db_case_valid :: (c: DbCaseSpec) -> bool #export_c #effects(all) {
+    if !db_text_bounded(c.task_id, 1, DB_ID_MAX) { return false; }
+    if c.max_turns < 1 || c.max_turns > DB_MAX_TURNS_CAP { return false; }
+    slug_buf: [CT_MAX_SLUG] u8;
+    if ct_normalize_repo_slug(c.repo_slug, slug_buf[..]) == -1 { return false; }
+    sha_buf: [CT_MAX_SHA_HEX] u8;
+    if ct_normalize_commit_sha(c.commit_sha, sha_buf[..]) == -1 { return false; }
+    if !db_text_bounded(c.prompt_text, 1, DB_PROMPT_MAX) { return false; }
+    if !db_text_bounded(c.fixture_spec, 0, DB_SPEC_MAX) { return false; }
+    if !db_text_bounded(c.scorer_id, 1, DB_ID_MAX) { return false; }
+    if !db_text_bounded(c.scorer_spec, 1, DB_SPEC_MAX) { return false; }
+    return true;
+}
+
+db_policy_valid :: (p: DbPolicy) -> bool #export_c #effects(all) {
+    if p.min_tasks < VD_MIN_TASKS || p.min_tasks > DB_MAX_TASKS { return false; }
+    if p.bootstrap_replicates < VD_CLEAR || p.bootstrap_replicates > NS_REPLICATES_MAX { return false; }
+    if !tb_in(p.min_prefix_hit_ratio, 0.0, 1.0) { return false; }
+    if !tb_in(p.min_mtp_accept, 0.0, 1.0) { return false; }
+    if !tb_in(p.max_wall_sec_per_task, 0.001, NS_BIG) { return false; }
+    if !tb_in(p.max_unscorable_frac, 0.0, 1.0) { return false; }
+    if !tb_in(p.category_drop_cap, 0.0, 1.0) { return false; }
+    if !db_text_bounded(p.effort_tag, 1, DB_ID_MAX) { return false; }
+    return true;
+}
+
+// Compute Ch 239 three-digest pin (cases_sha256, scorer_sha256, policy_sha256)
+// over caller-supplied coding cases and evaluation policy.
+db_pin_suite :: (cases: [] const DbCaseSpec, policy: DbPolicy) -> DbSuitePin #export_c #effects(all) {
+    n := cases.count;
+    if n < 1 || n > DB_MAX_TASKS || !db_policy_valid(policy) {
+        return DbSuitePin.{status = DbStatus.invalid_input};
+    }
+    for i: 0..<n {
+        if !db_case_valid(cases[i]) {
+            return DbSuitePin.{status = DbStatus.invalid_input};
+        }
+        for prev: 0..<i {
+            if cases[prev].task_id == cases[i].task_id {
+                return DbSuitePin.{status = DbStatus.duplicate_task};
+            }
+        }
+    }
+
+    pin := DbSuitePin.{status = DbStatus.ok, task_count = n};
+    st_cases: [SHA_STATE_BYTES] u8;
+    st_scorer: [SHA_STATE_BYTES] u8;
+    st_policy: [SHA_STATE_BYTES] u8;
+    rc1 := sha256_init(st_cases[..]);
+    #assert rc1 == SHA_OK;
+    rc2 := sha256_init(st_scorer[..]);
+    #assert rc2 == SHA_OK;
+    rc3 := sha256_init(st_policy[..]);
+    #assert rc3 == SHA_OK;
+
+    db_sha_str(st_cases[..], "psionic.desktop_bench.cases.v1");
+    db_sha_u64(st_cases[..], cast(u64) n);
+    for i: 0..<n {
+        c := cases[i];
+        db_sha_str(st_cases[..], c.task_id);
+        db_sha_u64(st_cases[..], cast(u64) db_cat_index(c.category));
+        db_sha_u64(st_cases[..], cast(u64) c.max_turns);
+        db_sha_str(st_cases[..], c.repo_slug);
+        db_sha_str(st_cases[..], c.commit_sha);
+        db_sha_str(st_cases[..], c.prompt_text);
+        db_sha_str(st_cases[..], c.fixture_spec);
+    }
+
+    db_sha_str(st_scorer[..], "psionic.desktop_bench.scorer.v1");
+    db_sha_u64(st_scorer[..], cast(u64) n);
+    for i: 0..<n {
+        c := cases[i];
+        db_sha_str(st_scorer[..], c.task_id);
+        db_sha_str(st_scorer[..], c.scorer_id);
+        db_sha_str(st_scorer[..], c.scorer_spec);
+    }
+
+    db_sha_str(st_policy[..], "psionic.desktop_bench.policy.v1");
+    db_sha_u64(st_policy[..], cast(u64) policy.min_tasks);
+    db_sha_u64(st_policy[..], cast(u64) policy.bootstrap_replicates);
+    db_sha_u64(st_policy[..], policy.bootstrap_seed);
+    db_sha_u64(st_policy[..], f64_bits(policy.min_prefix_hit_ratio));
+    db_sha_u64(st_policy[..], f64_bits(policy.min_mtp_accept));
+    db_sha_u64(st_policy[..], f64_bits(policy.max_wall_sec_per_task));
+    db_sha_u64(st_policy[..], f64_bits(policy.max_unscorable_frac));
+    db_sha_u64(st_policy[..], f64_bits(policy.category_drop_cap));
+    db_sha_str(st_policy[..], policy.effort_tag);
+
+    f1 := sha256_final_checked(st_cases[..], pin.cases_sha256[..], false);
+    #assert f1 == SHA_OK;
+    f2 := sha256_final_checked(st_scorer[..], pin.scorer_sha256[..], false);
+    #assert f2 == SHA_OK;
+    f3 := sha256_final_checked(st_policy[..], pin.policy_sha256[..], false);
+    #assert f3 == SHA_OK;
+    return pin;
+}
+
+db_compare_pins :: (a: DbSuitePin, b: DbSuitePin) -> DbStatus #export_c #effects(all) {
+    if a.status != DbStatus.ok || b.status != DbStatus.ok {
+        return DbStatus.invalid_input;
+    }
+    if a.task_count != b.task_count ||
+       !db_digest_same(a.cases_sha256, b.cases_sha256) ||
+       !db_digest_same(a.scorer_sha256, b.scorer_sha256) ||
+       !db_digest_same(a.policy_sha256, b.policy_sha256) {
+        return DbStatus.suite_mismatch;
+    }
+    return DbStatus.ok;
+}
+
+// Audit every case against all previously registered suites in ExposureLedger
+// (refusing any cross-suite repo, commit, or 13-gram overlap), then register
+// all cases atomically under `suite`.
+db_register_and_audit_suite :: (
+    led: ExposureLedger,
+    suite: CtSuite,
+    cases: [] const DbCaseSpec,
+    scratch_ngrams: [] u64
+) -> DbLedgerAudit #export_c #effects(all) {
+    n := cases.count;
+    if n < 1 || n > DB_MAX_TASKS || !ct_ledger_valid(led) {
+        return DbLedgerAudit.{status = DbStatus.invalid_input, ledger = led, conflict_index = -1};
+    }
+    empty_anc: [1] string;
+    for i: 0..<n {
+        if !db_case_valid(cases[i]) {
+            return DbLedgerAudit.{status = DbStatus.invalid_input, ledger = led, conflict_index = i};
+        }
+        for prev: 0..<i {
+            if cases[prev].task_id == cases[i].task_id {
+                return DbLedgerAudit.{status = DbStatus.duplicate_task, ledger = led, conflict_index = i};
+            }
+        }
+        chk := ct_check_candidate(led, cases[i].repo_slug, cases[i].commit_sha, empty_anc[0..<0], cases[i].prompt_text);
+        if chk.verdict != CtVerdict.Clean {
+            return DbLedgerAudit.{
+                status = DbStatus.contamination,
+                ledger = led,
+                matched_suite = chk.matched_suite,
+                conflict_index = i
+            };
+        }
+    }
+
+    cur := led;
+    for i: 0..<n {
+        r_repo := ct_register_repo(cur, suite, cases[i].repo_slug);
+        if r_repo.status != CtRegStatus.ok {
+            return DbLedgerAudit.{status = DbStatus.ledger_capacity, ledger = led, conflict_index = i};
+        }
+        cur = r_repo.ledger;
+
+        r_cmt := ct_register_commit(cur, suite, cases[i].commit_sha);
+        if r_cmt.status != CtRegStatus.ok {
+            return DbLedgerAudit.{status = DbStatus.ledger_capacity, ledger = led, conflict_index = i};
+        }
+        cur = r_cmt.ledger;
+
+        r_ng := ct_register_ngrams(cur, suite, cases[i].prompt_text, scratch_ngrams);
+        if r_ng.status != CtRegStatus.ok {
+            return DbLedgerAudit.{status = DbStatus.ledger_capacity, ledger = led, conflict_index = i};
+        }
+        cur = r_ng.ledger;
+    }
+
+    return DbLedgerAudit.{
+        status = DbStatus.ok,
+        ledger = cur,
+        conflict_index = -1,
+        registered_cases = n
+    };
+}
+
+db_trial_valid :: (t: DbTrial) -> bool #export_c #effects(all) {
+    if t.tool_calls < 0 || t.prompt_tokens < 0 || t.cached_tokens < 0 || t.cached_tokens > t.prompt_tokens {
+        return false;
+    }
+    if t.completion_tokens < 0 || t.reasoning_tokens < 0 || t.reasoning_tokens > t.completion_tokens {
+        return false;
+    }
+    if !tb_in(t.wall_seconds, 0.0, NS_BIG) { return false; }
+    if t.mtp_measured {
+        if !tb_in(t.mtp_accept_rate, 0.0, 1.0) { return false; }
+    } else if t.mtp_accept_rate != 0.0 {
+        return false;
+    }
+    return true;
+}
+
+// Aggregate all 5 Desktop metrics over a suite run, strictly separating
+// unscorable dead-sandbox episodes from scorable pass/fail outcomes.
+db_summarize_run :: (cases: [] const DbCaseSpec, trials: [] const DbTrial) -> DbRunSummary #export_c #effects(all) {
+    n := cases.count;
+    if n < 1 || n > DB_MAX_TASKS || trials.count != n {
+        return DbRunSummary.{status = DbStatus.invalid_input};
+    }
+    sum := DbRunSummary.{status = DbStatus.ok, total_tasks = n};
+    wall_acc: PsionicAccumulator;
+    mtp_acc: PsionicAccumulator;
+    st_vals: [SHA_STATE_BYTES] u8;
+    rc := sha256_init(st_vals[..]);
+    #assert rc == SHA_OK;
+    db_sha_str(st_vals[..], "psionic.desktop_bench.values.v1");
+    db_sha_u64(st_vals[..], cast(u64) n);
+
+    for i: 0..<n {
+        if !db_case_valid(cases[i]) || !db_trial_valid(trials[i]) {
+            return DbRunSummary.{status = DbStatus.invalid_input};
+        }
+        tr := trials[i];
+        ci := db_cat_index(cases[i].category);
+        code: u64 = ifx tr.unscorable then cast(u64) 2 else ifx tr.passed then cast(u64) 1 else cast(u64) 0;
+        db_sha_u64(st_vals[..], code);
+        db_sha_u64(st_vals[..], f64_bits(tr.wall_seconds));
+        db_sha_u64(st_vals[..], cast(u64) tr.prompt_tokens);
+        db_sha_u64(st_vals[..], cast(u64) tr.cached_tokens);
+        db_sha_u64(st_vals[..], cast(u64) tr.completion_tokens);
+        db_sha_u64(st_vals[..], f64_bits(tr.mtp_accept_rate));
+
+        if tr.unscorable {
+            sum.unscorable_tasks += 1;
+        } else {
+            sum.scorable_tasks += 1;
+            sum.cat_scorable[ci] += 1;
+            if tr.passed {
+                sum.passed_tasks += 1;
+                sum.cat_passed[ci] += 1;
+            }
+            wall_acc = psionic_ops_accumulate(wall_acc, tr.wall_seconds);
+            sum.total_prompt_tokens += tr.prompt_tokens;
+            sum.total_cached_tokens += tr.cached_tokens;
+            sum.total_completion_tokens += tr.completion_tokens;
+            sum.total_reasoning_tokens += tr.reasoning_tokens;
+            sum.total_tool_calls += tr.tool_calls;
+            if tr.mtp_measured {
+                sum.mtp_measured_tasks += 1;
+                mtp_acc = psionic_ops_accumulate(mtp_acc, tr.mtp_accept_rate);
+            }
+        }
+    }
+
+    if sum.scorable_tasks > 0 { // mutant: equivalent (when scorable_tasks == 0, passed_tasks == 0 and wall_acc == 0)
+        sum.pass_at_1 = f64(sum.passed_tasks) / f64(sum.scorable_tasks);
+        sum.mean_wall_sec = psionic_ops_total(wall_acc) / f64(sum.scorable_tasks);
+    }
+    if sum.total_prompt_tokens > 0 { // mutant: equivalent (when total_prompt_tokens == 0, total_cached_tokens == 0)
+        sum.prefix_hit_ratio = f64(sum.total_cached_tokens) / f64(sum.total_prompt_tokens);
+    }
+    if sum.mtp_measured_tasks > 0 { // mutant: equivalent (when mtp_measured_tasks == 0, mtp_acc == 0)
+        sum.mtp_avg_accept = psionic_ops_total(mtp_acc) / f64(sum.mtp_measured_tasks);
+    }
+    fv := sha256_final_checked(st_vals[..], sum.values_sha256[..], false);
+    #assert fv == SHA_OK;
+    return sum;
+}
+
+// Compute Ch 240 block noise floor over repeated baseline pass/fail matrices
+// (`scores` is run-major `runs * task_count` over partition 0).
+db_noise_floor_from_runs :: (scores: [] f64, task_count: int, runs: int, block_size: int) -> NsFloor #export_c #effects(all) {
+    if task_count < 1 || task_count > DB_MAX_TASKS {
+        return NsFloor.{status = NsStatus.shape};
+    }
+    part: [DB_MAX_TASKS] int;
+    return ns_floor(scores, part[0..<task_count], 0, runs, block_size);
+}
+
+// Evaluate candidate vs baseline over pinned suite digests using Ch 240-241
+// bootstrap noise floor, mutually-solved efficiency, and Desktop runtime gates.
+db_evaluate_promotion :: (
+    cases: [] const DbCaseSpec,
+    base_pin: DbSuitePin,
+    cand_pin: DbSuitePin,
+    policy: DbPolicy,
+    noise_floor: NsFloor,
+    base_trials: [] const DbTrial,
+    cand_trials: [] const DbTrial
+) -> DbPromotionReport #export_c #effects(all) {
+    pin_cmp := db_compare_pins(base_pin, cand_pin);
+    if pin_cmp == DbStatus.suite_mismatch {
+        return DbPromotionReport.{
+            status = DbStatus.suite_mismatch,
+            verdict = VdVerdict.unverifiable,
+            reason = DbVerdictReason.suite_pin_mismatch
+        };
+    }
+    if pin_cmp != DbStatus.ok || !db_policy_valid(policy) || cases.count != base_pin.task_count {
+        return DbPromotionReport.{
+            status = DbStatus.invalid_input,
+            verdict = VdVerdict.unverifiable,
+            reason = DbVerdictReason.invalid_metrics
+        };
+    }
+
+    bsum := db_summarize_run(cases, base_trials);
+    csum := db_summarize_run(cases, cand_trials);
+    if bsum.status != DbStatus.ok || csum.status != DbStatus.ok {
+        return DbPromotionReport.{
+            status = DbStatus.invalid_input,
+            verdict = VdVerdict.unverifiable,
+            reason = DbVerdictReason.invalid_metrics
+        };
+    }
+
+    rep := DbPromotionReport.{
+        status = DbStatus.ok,
+        verdict = VdVerdict.unverifiable,
+        reason = DbVerdictReason.none,
+        base = bsum,
+        cand = csum
+    };
+
+    n := cases.count;
+    a_scores: [DB_MAX_TASKS] f64;
+    b_scores: [DB_MAX_TASKS] f64;
+    task_ids: [DB_MAX_TASKS] int;
+    part_ids: [DB_MAX_TASKS] int;
+    joint := 0;
+    any_unscorable := 0;
+    b_mut_calls := 0;
+    c_mut_calls := 0;
+    b_mut_toks := 0;
+    c_mut_toks := 0;
+
+    for i: 0..<n {
+        bt := base_trials[i];
+        ct := cand_trials[i];
+        if bt.unscorable || ct.unscorable {
+            any_unscorable += 1;
+        } else {
+            a_scores[joint] = ifx bt.passed then 1.0 else 0.0;
+            b_scores[joint] = ifx ct.passed then 1.0 else 0.0;
+            task_ids[joint] = joint;
+            joint += 1;
+            if bt.passed && ct.passed {
+                rep.mutual_solved += 1;
+                b_mut_calls += bt.tool_calls;
+                c_mut_calls += ct.tool_calls;
+                b_mut_toks += bt.completion_tokens;
+                c_mut_toks += ct.completion_tokens;
+            }
+        }
+    }
+
+    if rep.mutual_solved > 0 { // mutant: equivalent (when mutual_solved == 0, all mut sums are 0)
+        mf := f64(rep.mutual_solved);
+        rep.base_calls_per_mutual = f64(b_mut_calls) / mf;
+        rep.cand_calls_per_mutual = f64(c_mut_calls) / mf;
+        rep.base_tokens_per_mutual = f64(b_mut_toks) / mf;
+        rep.cand_tokens_per_mutual = f64(c_mut_toks) / mf;
+    }
+
+    if f64(any_unscorable) > policy.max_unscorable_frac * f64(n) {
+        rep.reason = DbVerdictReason.too_many_unscorable;
+        return rep;
+    }
+    if joint < policy.min_tasks {
+        rep.reason = DbVerdictReason.few_scorable_tasks;
+        return rep;
+    }
+
+    worst_drop := 0.0;
+    for c: 0..<DB_CATEGORIES {
+        if bsum.cat_scorable[c] > 0 && csum.cat_scorable[c] > 0 { // mutant: equivalent (when either is 0, drop is undefined)
+            b_rate := f64(bsum.cat_passed[c]) / f64(bsum.cat_scorable[c]);
+            c_rate := f64(csum.cat_passed[c]) / f64(csum.cat_scorable[c]);
+            drop := b_rate - c_rate;
+            if drop > worst_drop { worst_drop = drop; } // mutant: equivalent (equal drop leaves worst_drop unchanged)
+        }
+    }
+    rep.worst_cat_drop = worst_drop;
+
+    if worst_drop > policy.category_drop_cap {
+        rep.verdict = VdVerdict.failed;
+        rep.reason = DbVerdictReason.category_regression;
+        return rep;
+    }
+    if csum.mean_wall_sec > policy.max_wall_sec_per_task {
+        rep.verdict = VdVerdict.failed;
+        rep.reason = DbVerdictReason.over_wall_budget;
+        return rep;
+    }
+    if csum.prefix_hit_ratio < policy.min_prefix_hit_ratio {
+        rep.verdict = VdVerdict.failed;
+        rep.reason = DbVerdictReason.prefix_cache_low;
+        return rep;
+    }
+    if policy.min_mtp_accept > 0.0 {
+        if csum.mtp_measured_tasks == 0 {
+            rep.reason = DbVerdictReason.invalid_metrics;
+            return rep;
+        }
+        if csum.mtp_avg_accept < policy.min_mtp_accept {
+            rep.verdict = VdVerdict.failed;
+            rep.reason = DbVerdictReason.mtp_accept_low;
+            return rep;
+        }
+    }
+
+    dec := vd_decision(
+        a_scores[0..<joint],
+        b_scores[0..<joint],
+        task_ids[0..<joint],
+        part_ids[0..<joint],
+        0,
+        noise_floor,
+        1.0,
+        policy.bootstrap_seed,
+        policy.bootstrap_replicates
+    );
+    rep.decision = dec;
+    if dec.status != VdStatus.ok {
+        rep.status = DbStatus.invalid_input;
+        rep.reason = DbVerdictReason.invalid_metrics;
+        return rep;
+    }
+    if dec.result.verdict == VdVerdict.passed {
+        rep.verdict = VdVerdict.passed;
+        rep.reason = DbVerdictReason.passed_beyond_floor;
+        return rep;
+    }
+    if dec.result.verdict == VdVerdict.failed {
+        rep.verdict = VdVerdict.failed;
+        rep.reason = DbVerdictReason.within_noise_floor;
+        return rep;
+    }
+    if dec.result.reason == VdReason.no_headroom {
+        rep.reason = DbVerdictReason.no_headroom;
+    } else if dec.result.reason == VdReason.no_floor {
+        rep.reason = DbVerdictReason.no_noise_floor;
+    } else {
+        rep.reason = DbVerdictReason.near_noise_floor;
+    }
+    return rep;
+}
+
+// ---- Exhaustive #authority Checks ----
+
+#test "three digests match independent Python hashlib vectors, isolate fields, and enforce exact bounds" {
+    cats := [6] DbCategory.[
+        DbCategory.repo_multiturn, DbCategory.coax_authority, DbCategory.systems_c11,
+        DbCategory.effect_ts, DbCategory.python_shell, DbCategory.fault_recovery
+    ];
+    names := [6] string.[
+        "repo_multiturn", "coax_authority", "systems_c11",
+        "effect_ts", "python_shell", "fault_recovery"
+    ];
+    for k: 0..<6 {
+        #assert db_cat_index(cats[k]) == k && db_cat_name(cats[k]) == names[k];
+    }
+
+    cases: [2] DbCaseSpec;
+    cases[0] = DbCaseSpec.{
+        task_id = "db_case_00",
+        category = DbCategory.repo_multiturn,
+        max_turns = 2,
+        repo_slug = "oa-bench/repo-alpha",
+        commit_sha = "1000001abcdef0",
+        prompt_text = "Implement deterministic ring cursor wraparound check for desktop alpha module zero",
+        fixture_spec = "fixture-v1",
+        scorer_id = "exec_exit_zero",
+        scorer_spec = "run_check --strict"
+    };
+    cases[1] = DbCaseSpec.{
+        task_id = "db_case_01",
+        category = DbCategory.coax_authority,
+        max_turns = 2,
+        repo_slug = "oa-bench/repo-bravo",
+        commit_sha = "1000002abcdef0",
+        prompt_text = "Verify authority mutation invariant across quantized block header parser bravo one",
+        fixture_spec = "fixture-v1",
+        scorer_id = "exec_exit_zero",
+        scorer_spec = "run_check --strict"
+    };
+    pol := DbPolicy.{
+        min_tasks = 10,
+        bootstrap_replicates = 200,
+        bootstrap_seed = 1181,
+        min_prefix_hit_ratio = 0.80,
+        min_mtp_accept = 0.70,
+        max_wall_sec_per_task = 30.0,
+        max_unscorable_frac = 0.15,
+        category_drop_cap = 0.10,
+        effort_tag = "low"
+    };
+
+    p0 := db_pin_suite(cases[..], pol);
+    #assert p0.status == DbStatus.ok && p0.task_count == 2 && db_compare_pins(p0, p0) == DbStatus.ok;
+
+    hex_c: [64] u8; hex_s: [64] u8; hex_p: [64] u8; short_hex: [63] u8;
+    #assert db_digest_hex(p0.cases_sha256, hex_c[..]) && !db_digest_hex(p0.cases_sha256, short_hex[..]);
+    #assert db_digest_hex(p0.scorer_sha256, hex_s[..]) && db_digest_hex(p0.policy_sha256, hex_p[..]);
+    #assert cast(string) hex_c[..] == "1a26aeaad5dda4bf0804a4565369f7d820e70fe358feeb2faedf4556e532ce05";
+    #assert cast(string) hex_s[..] == "3c50e8162b38c06fd45f70aa14085f9e65a2fc40658750cddfc0ea8dcbea8f69";
+    #assert cast(string) hex_p[..] == "cbfb2134bcc63e6ecd3ca4d8dd7df1148175287f488b394b7458c05bf31ce5c2";
+
+    // db_digest_same checks byte 0 and byte 31 independently.
+    d_a := p0.cases_sha256;
+    d_b := p0.cases_sha256;
+    #assert db_digest_same(d_a, d_b);
+    d_b[0] ^= 1;
+    #assert !db_digest_same(d_a, d_b);
+    d_b = d_a;
+    d_b[31] ^= 1;
+    #assert !db_digest_same(d_a, d_b);
+
+    // Mutating case fields moves ONLY cases_sha256; mutating scorer moves ONLY scorer_sha256.
+    c_mod := cases;
+    c_mod[0].prompt_text = "Different prompt text that changes only cases digest";
+    pc1 := db_pin_suite(c_mod[..], pol);
+    #assert !db_digest_same(pc1.cases_sha256, p0.cases_sha256) && db_digest_same(pc1.scorer_sha256, p0.scorer_sha256) && db_digest_same(pc1.policy_sha256, p0.policy_sha256);
+
+    s_mod := cases;
+    s_mod[0].scorer_spec = "run_check --strict --mutate";
+    ps1 := db_pin_suite(s_mod[..], pol);
+    #assert db_digest_same(ps1.cases_sha256, p0.cases_sha256) && !db_digest_same(ps1.scorer_sha256, p0.scorer_sha256) && db_digest_same(ps1.policy_sha256, p0.policy_sha256);
+
+    p_mod := pol;
+    p_mod.bootstrap_seed = 9999;
+    pp1 := db_pin_suite(cases[..], p_mod);
+    #assert db_digest_same(pp1.cases_sha256, p0.cases_sha256) && db_digest_same(pp1.scorer_sha256, p0.scorer_sha256) && !db_digest_same(pp1.policy_sha256, p0.policy_sha256);
+
+    // Duplicate task IDs & invalid shapes refused fail-closed.
+    dup := cases;
+    dup[1].task_id = dup[0].task_id;
+    #assert db_pin_suite(dup[..], pol).status == DbStatus.duplicate_task;
+    #assert db_pin_suite(cases[0..<0], pol).status == DbStatus.invalid_input;
+
+    // Exact inclusive and one-past string/integer bounds on DbCaseSpec and DbPolicy.
+    long_b: [8200] u8;
+    for i: 0..<8200 { long_b[i] = 'a'; }
+    ok_c := cases[0];
+    ok_c.task_id = cast(string) long_b[0..<1];
+    ok_c.max_turns = 1;
+    ok_c.prompt_text = cast(string) long_b[0..<1];
+    ok_c.fixture_spec = "";
+    ok_c.scorer_id = cast(string) long_b[0..<1];
+    ok_c.scorer_spec = cast(string) long_b[0..<1];
+    #assert db_case_valid(ok_c);
+
+    ok_c.task_id = cast(string) long_b[0..<96];
+    ok_c.max_turns = 32;
+    ok_c.prompt_text = cast(string) long_b[0..<8192];
+    ok_c.fixture_spec = cast(string) long_b[0..<8192];
+    ok_c.scorer_id = cast(string) long_b[0..<96];
+    ok_c.scorer_spec = cast(string) long_b[0..<8192];
+    #assert db_case_valid(ok_c);
+
+    bad_c := ok_c; bad_c.task_id = ""; #assert !db_case_valid(bad_c);
+    bad_c = ok_c; bad_c.task_id = cast(string) long_b[0..<97]; #assert !db_case_valid(bad_c);
+    bad_c = ok_c; bad_c.max_turns = 0; #assert !db_case_valid(bad_c);
+    bad_c = ok_c; bad_c.max_turns = 33; #assert !db_case_valid(bad_c);
+    bad_c = ok_c; bad_c.repo_slug = "invalid_slug"; #assert !db_case_valid(bad_c);
+    bad_c = ok_c; bad_c.commit_sha = "12345"; #assert !db_case_valid(bad_c);
+    bad_c = ok_c; bad_c.prompt_text = ""; #assert !db_case_valid(bad_c);
+    bad_c = ok_c; bad_c.prompt_text = cast(string) long_b[0..<8193]; #assert !db_case_valid(bad_c);
+    bad_c = ok_c; bad_c.fixture_spec = cast(string) long_b[0..<8193]; #assert !db_case_valid(bad_c);
+    bad_c = ok_c; bad_c.scorer_id = ""; #assert !db_case_valid(bad_c);
+    bad_c = ok_c; bad_c.scorer_id = cast(string) long_b[0..<97]; #assert !db_case_valid(bad_c);
+    bad_c = ok_c; bad_c.scorer_spec = ""; #assert !db_case_valid(bad_c);
+    bad_c = ok_c; bad_c.scorer_spec = cast(string) long_b[0..<8193]; #assert !db_case_valid(bad_c);
+    nul_id := [3] u8.['a', 0, 'b'];
+    bad_c = ok_c; bad_c.task_id = cast(string) nul_id[..]; #assert !db_case_valid(bad_c);
+
+    ok_p := pol;
+    ok_p.min_tasks = 10; ok_p.bootstrap_replicates = 40; ok_p.effort_tag = "a";
+    #assert db_policy_valid(ok_p);
+    ok_p.min_tasks = 512; ok_p.bootstrap_replicates = 10000; ok_p.effort_tag = cast(string) long_b[0..<96];
+    #assert db_policy_valid(ok_p);
+
+    bad_p := pol; bad_p.min_tasks = 9; #assert !db_policy_valid(bad_p);
+    bad_p = pol; bad_p.min_tasks = 513; #assert !db_policy_valid(bad_p);
+    bad_p = pol; bad_p.bootstrap_replicates = 39; #assert !db_policy_valid(bad_p);
+    bad_p = pol; bad_p.bootstrap_replicates = 10001; #assert !db_policy_valid(bad_p);
+    bad_p = pol; bad_p.min_prefix_hit_ratio = -0.01; #assert !db_policy_valid(bad_p);
+    bad_p = pol; bad_p.min_prefix_hit_ratio = 1.01; #assert !db_policy_valid(bad_p);
+    bad_p = pol; bad_p.min_mtp_accept = -0.01; #assert !db_policy_valid(bad_p);
+    bad_p = pol; bad_p.max_wall_sec_per_task = 0.0009; #assert !db_policy_valid(bad_p);
+    bad_p = pol; bad_p.max_unscorable_frac = -0.1; #assert !db_policy_valid(bad_p);
+    bad_p = pol; bad_p.category_drop_cap = 1.5; #assert !db_policy_valid(bad_p);
+    bad_p = pol; bad_p.effort_tag = ""; #assert !db_policy_valid(bad_p);
+    bad_p = pol; bad_p.effort_tag = cast(string) long_b[0..<97]; #assert !db_policy_valid(bad_p);
+
+    // 512 vs 513 suite capacity bounds across db_pin_suite.
+    many_c: [513] DbCaseSpec;
+    id_pool: [513][8] u8;
+    for i: 0..<513 {
+        id_pool[i][0] = 't';
+        id_pool[i][1] = cast(u8) ('0' + (i / 100));
+        id_pool[i][2] = cast(u8) ('0' + ((i / 10) % 10));
+        id_pool[i][3] = cast(u8) ('0' + (i % 10));
+        many_c[i] = cases[0];
+        many_c[i].task_id = cast(string) id_pool[i][0..<4];
+    }
+    #assert db_pin_suite(many_c[0..<512], pol).status == DbStatus.ok;
+    #assert db_pin_suite(many_c[..], pol).status == DbStatus.invalid_input;
+
+    bad_pin := DbSuitePin.{status = DbStatus.invalid_input};
+    #assert db_compare_pins(bad_pin, p0) == DbStatus.invalid_input && db_compare_pins(p0, bad_pin) == DbStatus.invalid_input;
+    #assert db_compare_pins(p0, pc1) == DbStatus.suite_mismatch && db_compare_pins(p0, ps1) == DbStatus.suite_mismatch && db_compare_pins(p0, pp1) == DbStatus.suite_mismatch;
+    cnt_diff := p0; cnt_diff.task_count = 3;
+    #assert db_compare_pins(p0, cnt_diff) == DbStatus.suite_mismatch;
+    inval_arr := [2] DbCaseSpec.[bad_c, cases[1]];
+    #assert db_pin_suite(inval_arr[..], pol).status == DbStatus.invalid_input;
+    #assert db_pin_suite(cases[0..<1], pol).status == DbStatus.ok;
+}
+
+#test "ExposureLedger suite registration proves 0 cross-suite overlap and catches repo, commit, and 13-gram leaks" {
+    repos: [16] CtRepoEntry;
+    commits: [16] CtCommitEntry;
+    ngrams: [64] CtNgramEntry;
+    scratch: [32] u64;
+
+    led := ct_open_ledger(repos[..], commits[..], ngrams[..]);
+    led = ct_register_repo(led, CtSuite.TerminalBench2_0, "Laude-Institute/Terminal-Bench").ledger;
+    led = ct_register_commit(led, CtSuite.SweBenchVerified, "69671fbaac6d67a7ef0dfec016cc38a64ef7a77c").ledger;
+    led = ct_register_ngrams(led, CtSuite.OaShootoutV1,
+        "Write pure C11 function uint16_t f32_to_bf16_rne float x preserving nan payload bits cleanly",
+        scratch[..]).ledger;
+    base_ng := led.ngram_count;
+
+    cases: [2] DbCaseSpec;
+    cases[0] = DbCaseSpec.{
+        task_id = "db_case_00", category = DbCategory.repo_multiturn, max_turns = 2,
+        repo_slug = "oa-bench/repo-alpha", commit_sha = "1000001abcdef0",
+        prompt_text = "Implement deterministic ring cursor wraparound check for desktop alpha module zero one two three four",
+        fixture_spec = "f1", scorer_id = "s1", scorer_spec = "cmd1"
+    };
+    cases[1] = DbCaseSpec.{
+        task_id = "db_case_01", category = DbCategory.coax_authority, max_turns = 2,
+        repo_slug = "oa-bench/repo-bravo", commit_sha = "1000002abcdef0",
+        prompt_text = "Verify authority mutation invariant across quantized block header parser bravo one two three four five",
+        fixture_spec = "f2", scorer_id = "s1", scorer_spec = "cmd2"
+    };
+
+    // Single-case registration (n = 1) and 2-case registration both advance ngram_count.
+    reg1 := db_register_and_audit_suite(led, CtSuite.OaDesktopBench, cases[0..<1], scratch[..]);
+    #assert reg1.status == DbStatus.ok && reg1.registered_cases == 1 && reg1.ledger.ngram_count > base_ng;
+
+    reg := db_register_and_audit_suite(led, CtSuite.OaDesktopBench, cases[..], scratch[..]);
+    #assert reg.status == DbStatus.ok && reg.registered_cases == 2 && reg.conflict_index == -1;
+    #assert reg.ledger.repo_count == 3 && reg.ledger.commit_count == 3 && reg.ledger.ngram_count > reg1.ledger.ngram_count;
+
+    // Duplicate task ID at (0, 1) detected with conflict_index == 1.
+    dup := cases;
+    dup[1].task_id = dup[0].task_id;
+    r_dup := db_register_and_audit_suite(led, CtSuite.OaDesktopBench, dup[..], scratch[..]);
+    #assert r_dup.status == DbStatus.duplicate_task && r_dup.conflict_index == 1;
+
+    // Re-registering against updated ledger catches RepoOverlap at index 0.
+    again := db_register_and_audit_suite(reg.ledger, CtSuite.OaDesktopBench, cases[..], scratch[..]);
+    #assert again.status == DbStatus.contamination && again.matched_suite == CtSuite.OaDesktopBench && again.conflict_index == 0;
+
+    // Cross-suite Terminal-Bench repo, SWE-bench commit, and oa-shootout-v1 13-gram leaks refused.
+    tb_leak := cases;
+    tb_leak[1].repo_slug = "https://github.com/laude-institute/terminal-bench.git";
+    r_tb := db_register_and_audit_suite(led, CtSuite.OaDesktopBench, tb_leak[..], scratch[..]);
+    #assert r_tb.status == DbStatus.contamination && r_tb.matched_suite == CtSuite.TerminalBench2_0 && r_tb.conflict_index == 1;
+
+    sw_leak := cases;
+    sw_leak[0].commit_sha = "69671fbaac6d";
+    r_sw := db_register_and_audit_suite(led, CtSuite.OaDesktopBench, sw_leak[..], scratch[..]);
+    #assert r_sw.status == DbStatus.contamination && r_sw.matched_suite == CtSuite.SweBenchVerified && r_sw.conflict_index == 0;
+
+    ng_leak := cases;
+    ng_leak[1].prompt_text = "Write pure C11 function uint16_t f32_to_bf16_rne float x preserving nan payload bits cleanly in c";
+    r_ng := db_register_and_audit_suite(led, CtSuite.OaDesktopBench, ng_leak[..], scratch[..]);
+    #assert r_ng.status == DbStatus.contamination && r_ng.matched_suite == CtSuite.OaShootoutV1 && r_ng.conflict_index == 1;
+
+    // Capacity & invalid input checks (n=0, n=513, conflict_index == -1).
+    empty_r := db_register_and_audit_suite(led, CtSuite.OaDesktopBench, cases[0..<0], scratch[..]);
+    #assert empty_r.status == DbStatus.invalid_input && empty_r.conflict_index == -1;
+
+    many_r: [1024] CtRepoEntry;
+    many_cm: [1024] CtCommitEntry;
+    many_ng: [2048] CtNgramEntry;
+    big_led := ct_open_ledger(many_r[..], many_cm[..], many_ng[..]);
+    many_c: [513] DbCaseSpec;
+    id_pool: [513][8] u8;
+    for i: 0..<513 {
+        id_pool[i][0] = 'c';
+        id_pool[i][1] = cast(u8) ('0' + (i / 100));
+        id_pool[i][2] = cast(u8) ('0' + ((i / 10) % 10));
+        id_pool[i][3] = cast(u8) ('0' + (i % 10));
+        many_c[i] = cases[0];
+        many_c[i].task_id = cast(string) id_pool[i][0..<4];
+        many_c[i].prompt_text = "short clean prompt";
+    }
+    #assert db_register_and_audit_suite(big_led, CtSuite.OaDesktopBench, many_c[0..<512], scratch[..]).status == DbStatus.ok;
+    #assert db_register_and_audit_suite(big_led, CtSuite.OaDesktopBench, many_c[..], scratch[..]).status == DbStatus.invalid_input;
+
+    tiny_repos: [1] CtRepoEntry;
+    tiny_led := ct_open_ledger(tiny_repos[..], commits[..], ngrams[..]);
+    #assert db_register_and_audit_suite(tiny_led, CtSuite.OaDesktopBench, cases[..], scratch[..]).status == DbStatus.ledger_capacity;
+}
+
+#test "5-metric aggregation, values_sha256 oracle, unscorable separation, and Ch 240-241 promotion verdicts" {
+    cats := [6] DbCategory.[
+        DbCategory.repo_multiturn, DbCategory.coax_authority, DbCategory.systems_c11,
+        DbCategory.effect_ts, DbCategory.python_shell, DbCategory.fault_recovery
+    ];
+    ids := [12] string.[
+        "db_c00", "db_c01", "db_c02", "db_c03", "db_c04", "db_c05",
+        "db_c06", "db_c07", "db_c08", "db_c09", "db_c10", "db_c11"
+    ];
+    cases: [12] DbCaseSpec;
+    base_tr: [12] DbTrial;
+    cand_tr: [12] DbTrial;
+    for i: 0..<12 {
+        cases[i] = DbCaseSpec.{
+            task_id = ids[i],
+            category = cats[i % 6],
+            max_turns = 2,
+            repo_slug = "oa-bench/suite",
+            commit_sha = "abcdef1234567",
+            prompt_text = "short prompt",
+            fixture_spec = "fx",
+            scorer_id = "sc",
+            scorer_spec = "cmd"
+        };
+        base_tr[i] = DbTrial.{
+            passed = i < 4,
+            unscorable = i == 11,
+            tool_calls = 4,
+            prompt_tokens = 1000,
+            cached_tokens = 900,
+            completion_tokens = 200,
+            reasoning_tokens = 120,
+            wall_seconds = 3.0,
+            mtp_accept_rate = 0.76,
+            mtp_measured = true
+        };
+        cand_tr[i] = DbTrial.{
+            passed = i < 10,
+            unscorable = i == 11,
+            tool_calls = 3,
+            prompt_tokens = 1000,
+            cached_tokens = 920,
+            completion_tokens = 150,
+            reasoning_tokens = 90,
+            wall_seconds = 2.5,
+            mtp_accept_rate = 0.78,
+            mtp_measured = true
+        };
+    }
+
+    // Independent Python hashlib oracle check on values_sha256 across [pass, fail, unscorable].
+    v_tr := [3] DbTrial.[
+        DbTrial.{passed = true, unscorable = false, tool_calls = 1, prompt_tokens = 100, cached_tokens = 80, completion_tokens = 50, reasoning_tokens = 20, wall_seconds = 2.5, mtp_accept_rate = 0.75, mtp_measured = true},
+        DbTrial.{passed = false, unscorable = false, tool_calls = 2, prompt_tokens = 200, cached_tokens = 150, completion_tokens = 90, reasoning_tokens = 40, wall_seconds = 3.5, mtp_accept_rate = 0.85, mtp_measured = true},
+        DbTrial.{passed = false, unscorable = true, tool_calls = 0, prompt_tokens = 0, cached_tokens = 0, completion_tokens = 0, reasoning_tokens = 0, wall_seconds = 1.0, mtp_accept_rate = 0.0, mtp_measured = false}
+    ];
+    v_sum := db_summarize_run(cases[0..<3], v_tr[..]);
+    v_hex: [64] u8;
+    #assert v_sum.status == DbStatus.ok && db_digest_hex(v_sum.values_sha256, v_hex[..]);
+    #assert cast(string) v_hex[..] == "4da5f541498a7e30214f87ccb7a102259e97defb8cd7238815cf63d3af6517dc";
+    #assert v_sum.scorable_tasks == 2 && v_sum.unscorable_tasks == 1 && v_sum.passed_tasks == 1 && v_sum.pass_at_1 == 0.5;
+    #assert v_sum.total_completion_tokens == 140 && v_sum.total_reasoning_tokens == 60 && v_sum.total_tool_calls == 3;
+    #assert v_sum.cat_scorable[0] == 1 && v_sum.cat_passed[0] == 1 && v_sum.cat_scorable[1] == 1 && v_sum.cat_passed[1] == 0;
+
+    // 1-task summary & all-unscorable summary bounds.
+    one_sum := db_summarize_run(cases[0..<1], v_tr[0..<1]);
+    #assert one_sum.status == DbStatus.ok && one_sum.total_tasks == 1;
+    unsc_sum := db_summarize_run(cases[2..<3], v_tr[2..<3]);
+    #assert unsc_sum.status == DbStatus.ok && unsc_sum.scorable_tasks == 0 && unsc_sum.pass_at_1 == 0.0;
+    #assert db_summarize_run(cases[0..<0], v_tr[0..<0]).status == DbStatus.invalid_input;
+    #assert db_summarize_run(cases[0..<2], v_tr[..]).status == DbStatus.invalid_input;
+    bad_case_arr := [1] DbCaseSpec.[DbCaseSpec.{task_id = ""}];
+    #assert db_summarize_run(bad_case_arr[..], v_tr[0..<1]).status == DbStatus.invalid_input;
+    bad_trial_arr := [1] DbTrial.[DbTrial.{tool_calls = -1}];
+    #assert db_summarize_run(cases[0..<1], bad_trial_arr[..]).status == DbStatus.invalid_input;
+
+    many_c: [513] DbCaseSpec;
+    many_t: [513] DbTrial;
+    for i: 0..<513 { many_c[i] = cases[0]; many_t[i] = v_tr[0]; }
+    #assert db_summarize_run(many_c[0..<512], many_t[0..<512]).status == DbStatus.ok;
+    #assert db_summarize_run(many_c[..], many_t[..]).status == DbStatus.invalid_input;
+
+    // db_trial_valid exact inclusive & invalid bounds.
+    z_tr := DbTrial.{passed = false, unscorable = false, tool_calls = 0, prompt_tokens = 0, cached_tokens = 0, completion_tokens = 0, reasoning_tokens = 0, wall_seconds = 0.0, mtp_accept_rate = 0.0, mtp_measured = true};
+    #assert db_trial_valid(z_tr);
+    eq_tr := z_tr; eq_tr.prompt_tokens = 10; eq_tr.cached_tokens = 10; eq_tr.completion_tokens = 5; eq_tr.reasoning_tokens = 5; eq_tr.mtp_accept_rate = 1.0;
+    #assert db_trial_valid(eq_tr);
+    bt := z_tr; bt.tool_calls = -1; #assert !db_trial_valid(bt);
+    bt = z_tr; bt.prompt_tokens = -1; #assert !db_trial_valid(bt);
+    bt = eq_tr; bt.cached_tokens = -1; #assert !db_trial_valid(bt);
+    bt = eq_tr; bt.cached_tokens = 11; #assert !db_trial_valid(bt);
+    bt = z_tr; bt.completion_tokens = -1; #assert !db_trial_valid(bt);
+    bt = eq_tr; bt.reasoning_tokens = -1; #assert !db_trial_valid(bt);
+    bt = eq_tr; bt.reasoning_tokens = 6; #assert !db_trial_valid(bt);
+    bt = z_tr; bt.wall_seconds = -0.1; #assert !db_trial_valid(bt);
+    bt = z_tr; bt.mtp_accept_rate = 1.1; #assert !db_trial_valid(bt);
+    bt = z_tr; bt.mtp_measured = false; bt.mtp_accept_rate = 0.5; #assert !db_trial_valid(bt);
+
+    pol := DbPolicy.{
+        min_tasks = 10,
+        bootstrap_replicates = 200,
+        bootstrap_seed = 1181,
+        min_prefix_hit_ratio = 0.80,
+        min_mtp_accept = 0.70,
+        max_wall_sec_per_task = 30.0,
+        max_unscorable_frac = 0.25,
+        category_drop_cap = 0.50,
+        effort_tag = "low"
+    };
+    pin := db_pin_suite(cases[..], pol);
+    #assert pin.status == DbStatus.ok;
+
+    // Noise floor bounds (0, 1, 12, 512, 513).
+    run_scores: [48] f64;
+    for r: 0..<4 {
+        for i: 0..<12 { run_scores[r * 12 + i] = ifx i < 4 then 1.0 else 0.0; }
+    }
+    run_scores[12 + 4] = 1.0;
+    fl := db_noise_floor_from_runs(run_scores[..], 12, 4, 1);
+    #assert fl.status == NsStatus.ok && fl.blocks == 4 && fl.floor > 0.0 && fl.floor < 0.25;
+    #assert db_noise_floor_from_runs(run_scores[..], 0, 4, 1).status == NsStatus.shape;
+    #assert db_noise_floor_from_runs(run_scores[0..<4], 1, 4, 1).status == NsStatus.ok;
+    big_sc: [1026] f64;
+    #assert db_noise_floor_from_runs(big_sc[0..<1024], 512, 2, 1).status == NsStatus.ok;
+    #assert db_noise_floor_from_runs(big_sc[..], 513, 2, 1).status == NsStatus.shape;
+
+    rep := db_evaluate_promotion(cases[..], pin, pin, pol, fl, base_tr[..], cand_tr[..]);
+    #assert rep.status == DbStatus.ok && rep.verdict == VdVerdict.passed && rep.reason == DbVerdictReason.passed_beyond_floor;
+    #assert rep.decision.gain.tasks == 11 && rep.worst_cat_drop == 0.0;
+    #assert rep.mutual_solved == 4 && rep.base_calls_per_mutual == 4.0 && rep.cand_calls_per_mutual == 3.0;
+    #assert rep.base_tokens_per_mutual == 200.0 && rep.cand_tokens_per_mutual == 150.0;
+
+    // Equal candidate -> VdVerdict.failed (within_noise_floor); missing floor -> no_noise_floor; saturated -> no_headroom; partial -> near_noise_floor.
+    same_rep := db_evaluate_promotion(cases[..], pin, pin, pol, fl, base_tr[..], base_tr[..]);
+    #assert same_rep.verdict == VdVerdict.failed && same_rep.reason == DbVerdictReason.within_noise_floor;
+
+    no_fl: NsFloor;
+    #assert db_evaluate_promotion(cases[..], pin, pin, pol, no_fl, base_tr[..], cand_tr[..]).reason == DbVerdictReason.no_noise_floor;
+
+    neg_fl := fl; neg_fl.floor = -0.5;
+    neg_rep := db_evaluate_promotion(cases[..], pin, pin, pol, neg_fl, base_tr[..], cand_tr[..]);
+    #assert neg_rep.status == DbStatus.invalid_input && neg_rep.reason == DbVerdictReason.invalid_metrics;
+
+    sat_tr := cand_tr;
+    for i: 0..<11 { sat_tr[i].passed = true; }
+    #assert db_evaluate_promotion(cases[..], pin, pin, pol, fl, sat_tr[..], sat_tr[..]).reason == DbVerdictReason.no_headroom;
+
+    near_tr := base_tr; near_tr[4].passed = true; near_tr[5].passed = true;
+    #assert db_evaluate_promotion(cases[..], pin, pin, pol, fl, base_tr[..], near_tr[..]).reason == DbVerdictReason.near_noise_floor;
+
+    // Input validation branches in db_evaluate_promotion.
+    bad_pin := DbSuitePin.{status = DbStatus.invalid_input};
+    #assert db_evaluate_promotion(cases[..], bad_pin, pin, pol, fl, base_tr[..], cand_tr[..]).status == DbStatus.invalid_input;
+    bad_pol := pol; bad_pol.min_tasks = 2;
+    #assert db_evaluate_promotion(cases[..], pin, pin, bad_pol, fl, base_tr[..], cand_tr[..]).status == DbStatus.invalid_input;
+    #assert db_evaluate_promotion(cases[0..<10], pin, pin, pol, fl, base_tr[0..<10], cand_tr[0..<10]).status == DbStatus.invalid_input;
+    other_pin := db_pin_suite(cases[0..<10], pol);
+    #assert db_evaluate_promotion(cases[..], pin, other_pin, pol, fl, base_tr[..], cand_tr[..]).reason == DbVerdictReason.suite_pin_mismatch;
+    #assert db_evaluate_promotion(cases[..], pin, pin, pol, fl, base_tr[0..<10], cand_tr[..]).status == DbStatus.invalid_input;
+    #assert db_evaluate_promotion(cases[..], pin, pin, pol, fl, base_tr[..], cand_tr[0..<10]).status == DbStatus.invalid_input;
+
+    // Exact boundary tests on unscorable ceiling (3/12 == 0.25 ok -> few_scorable_tasks at 9 < 10; 4/12 > 0.25 -> too_many_unscorable).
+    u3 := cand_tr; u3[0].unscorable = true; u3[1].unscorable = true; // 3 unscorable -> joint == 9 < min_tasks(10)
+    u3_rep := db_evaluate_promotion(cases[..], pin, pin, pol, fl, base_tr[..], u3[..]);
+    #assert u3_rep.verdict == VdVerdict.unverifiable && u3_rep.reason == DbVerdictReason.few_scorable_tasks;
+
+    u2 := cand_tr; u2[0].unscorable = true; // 2 unscorable -> joint == 10 == min_tasks(10) -> passes!
+    #assert db_evaluate_promotion(cases[..], pin, pin, pol, fl, base_tr[..], u2[..]).verdict == VdVerdict.passed;
+
+    u4 := u3; u4[2].unscorable = true; // 4 unscorable > 0.25 * 12 -> too_many_unscorable!
+    #assert db_evaluate_promotion(cases[..], pin, pin, pol, fl, base_tr[..], u4[..]).reason == DbVerdictReason.too_many_unscorable;
+
+    // Category drop exact boundary (0.50 allowed; > 0.50 rejected; 2 tasks per category distinguishes / vs *).
+    b2 := base_tr;
+    b2[0].passed = true; b2[6].passed = true; // cat 0 base = 2/2 = 1.0
+    c_eq := cand_tr;
+    c_eq[0].passed = true; c_eq[6].passed = false; // cat 0 cand = 1/2 = 0.5 -> drop == 0.50 == cap
+    eq_cat_rep := db_evaluate_promotion(cases[..], pin, pin, pol, fl, b2[..], c_eq[..]);
+    #assert eq_cat_rep.worst_cat_drop == 0.50 && eq_cat_rep.reason != DbVerdictReason.category_regression;
+
+    c_drop := c_eq; c_drop[0].passed = false; // cat 0 cand = 0/2 = 0.0 -> drop == 1.0 > 0.50
+    drop_rep := db_evaluate_promotion(cases[..], pin, pin, pol, fl, b2[..], c_drop[..]);
+    #assert drop_rep.verdict == VdVerdict.failed && drop_rep.reason == DbVerdictReason.category_regression && drop_rep.worst_cat_drop == 1.0;
+
+    // Wall-clock, prefix-cache, and MTP exact equality vs failure boundaries.
+    w_eq := cand_tr; for i: 0..<11 { w_eq[i].wall_seconds = 30.0; }
+    #assert db_evaluate_promotion(cases[..], pin, pin, pol, fl, base_tr[..], w_eq[..]).verdict == VdVerdict.passed;
+    w_bad := cand_tr; for i: 0..<11 { w_bad[i].wall_seconds = 30.1; }
+    w_rep := db_evaluate_promotion(cases[..], pin, pin, pol, fl, base_tr[..], w_bad[..]);
+    #assert w_rep.verdict == VdVerdict.failed && w_rep.reason == DbVerdictReason.over_wall_budget;
+
+    p_eq := cand_tr; for i: 0..<11 { p_eq[i].cached_tokens = 800; }
+    #assert db_evaluate_promotion(cases[..], pin, pin, pol, fl, base_tr[..], p_eq[..]).verdict == VdVerdict.passed;
+    p_bad := cand_tr; for i: 0..<11 { p_bad[i].cached_tokens = 799; }
+    p_rep := db_evaluate_promotion(cases[..], pin, pin, pol, fl, base_tr[..], p_bad[..]);
+    #assert p_rep.verdict == VdVerdict.failed && p_rep.reason == DbVerdictReason.prefix_cache_low;
+
+    m_eq := cand_tr; for i: 0..<11 { m_eq[i].mtp_accept_rate = 0.70; }
+    #assert db_evaluate_promotion(cases[..], pin, pin, pol, fl, base_tr[..], m_eq[..]).verdict == VdVerdict.passed;
+    m_bad := cand_tr; for i: 0..<11 { m_bad[i].mtp_accept_rate = 0.699; }
+    m_rep := db_evaluate_promotion(cases[..], pin, pin, pol, fl, base_tr[..], m_bad[..]);
+    #assert m_rep.verdict == VdVerdict.failed && m_rep.reason == DbVerdictReason.mtp_accept_low;
+
+    nomtp_tr := cand_tr;
+    for i: 0..<11 { nomtp_tr[i].mtp_measured = false; nomtp_tr[i].mtp_accept_rate = 0.0; }
+    #assert db_evaluate_promotion(cases[..], pin, pin, pol, fl, base_tr[..], nomtp_tr[..]).reason == DbVerdictReason.invalid_metrics;
+    pol_nomtp := pol; pol_nomtp.min_mtp_accept = 0.0;
+    pin_nomtp := db_pin_suite(cases[..], pol_nomtp);
+    #assert db_evaluate_promotion(cases[..], pin_nomtp, pin_nomtp, pol_nomtp, fl, base_tr[..], nomtp_tr[..]).verdict == VdVerdict.passed;
+}

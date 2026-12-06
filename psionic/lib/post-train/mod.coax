@@ -10,6 +10,8 @@
 #load "trace-dag.coax";
 #load "pack-doc.coax";
 #load "contaminate.coax";
+#load "desktop-bench.coax";
+#load "sandbox-pool.coax";
 #authority;
 
 #test "end-to-end post-training factory pipeline: ExposureLedger -> ATIF DAG coalescing & hygiene -> isolated TPU bin packing" {
@@ -87,4 +89,12 @@
     #assert pr.status == PdStatus.ok && pr.bins_used == 1 && pr.total_doc_tokens == 41 && pr.padding_tokens == 7 && pr.supervised_tokens == 14;
     #assert p_rst[0] && p_rst[28] && !p_rst[41] && p_seg[0] == 1 && p_seg[28] == 2 && p_seg[41] == 0;
     #assert !pd_qsa_mla_allowed(28, 27, p_seg[..], p_pos[..]) && !pd_conv_tap_allowed(28, 1, p_seg[..], p_rst[..]);
+
+    // Stage 4: Verify concurrent sandbox reset SLA (< 150 ms) & 3-digest Desktop benchmark pin.
+    sb_eps: [8] SbEpisodeRaw;
+    for i: 0..<8 {
+        sb_eps[i] = SbEpisodeRaw.{reset_ok = true, spawn_ok = true, exit_code = ifx i < 6 then 0 else 1, reset_ms = 6.5, exec_ms = 20.0};
+    }
+    sb_rep := sb_audit_pool_batch(sb_default_spec(), 8, sb_eps[..]);
+    #assert sb_rep.status == SbStatus.ok && sb_rep.passed && sb_rep.pass_count == 6 && sb_rep.fail_count == 2;
 }

@@ -1,0 +1,497 @@
+// Concurrent Ephemeral Container/Sandbox Pool Runner & Non-Leakage Stress CLI (#1183 P1).
+//
+// Exercises concurrent worker slots (`--concurrency 32 --episodes 128`) using:
+//   - Linux (`coderos-4080` / GCE): rootless `unshare -Urpf --mount --uts --ipc --net`
+//     + kernel `overlayfs` (`-o userxattr`) over `/dev/shm` tmpfs upper/work dirs.
+//   - macOS (Apple Silicon): APFS copy-on-write `/bin/cp -c -R` (`clonefile`) +
+//     `sandbox-exec` `(deny network*)` + process-group `SIGKILL` reaper.
+// Evaluates all episodes through `#authority psionic/lib/post-train/sandbox-pool.coax`,
+// proving `< 150 ms` snapshot reset, `0` cross-rollout file/process/env/network leaks,
+// and strict separation of `unscorable_dead` timeouts from `0.0` model test failures.
+//
+// Usage:
+//   coax/web/tool.sh psionic/tools/oa-sandbox-pool.coax --self-test
+//   coax/web/tool.sh psionic/tools/oa-sandbox-pool.coax [--concurrency 32] [--episodes 128] [--timeout-ms 400] [--output receipt.json]
+#import "Basic";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/fs.coax";
+#load "@coax/sys/proc.coax";
+#load "@coax/json/json.coax";
+#load "../lib/post-train/sandbox-pool.coax";
+
+SBC_MAX_WORKERS :: 64;
+SBC_BASE_LIB    :: "VAL = 21\ndef double_val():\n    return VAL * 2\n";
+SBC_BASE_TEST   :: "import sys\nsys.path.insert(0, 'src')\nimport lib\nassert lib.double_val() == 42\n";
+
+SbcBuf :: struct {
+    b: [8192] u8;
+    n: int;
+}
+
+sbc_add :: (o: [] SbcBuf, s: string) {
+    for c: s {
+        if o[0].n < 8192 { o[0].b[o[0].n] = c; o[0].n += 1; }
+    }
+}
+sbc_int :: (o: [] SbcBuf, v: int) {
+    jb: [64] u8;
+    j: [1] Jo;
+    jo_start(j[..], jb[..]);
+    jo_int(j[..], v);
+    sbc_add(o, jo_text(j[..]));
+}
+sbc_str :: (o: [] SbcBuf) -> string {
+    return cast(string) o[0].b[0..<o[0].n];
+}
+sbc_copy_out :: (s: string, out: [] u8) -> string {
+    n := ifx s.count < out.count then s.count else out.count;
+    for i: 0..<n { out[i] = s[i]; }
+    return cast(string) out[0..<n];
+}
+
+sbc_parse_int :: (s: string, fallback: int) -> int {
+    if s.count == 0 { return fallback; }
+    v := 0;
+    for c: s {
+        if c < '0' || c > '9' { return fallback; }
+        v = v * 10 + cast(int) (c - '0');
+    }
+    return v;
+}
+
+sbc_trim_ascii :: (s: string) -> string {
+    a := 0;
+    b := s.count;
+    while a < b && s[a] <= ' ' { a += 1; }
+    while b > a && s[b - 1] <= ' ' { b -= 1; }
+    return s[a..<b];
+}
+
+sbc_is_linux :: () -> bool {
+    argv := [2] string.["uname", "-s"];
+    out: [128] u8;
+    err: [128] u8;
+    r := proc_run(argv[..], 5000, out[..], err[..]);
+    if r.started != 0 || r.status != 0 { return false; }
+    return sbc_trim_ascii(cast(string) out[0..<r.out_n]) == "Linux";
+}
+
+sbc_slot_path :: (root: string, w: int, leaf: string, out: [] u8) -> string {
+    sb: [1] SbcBuf;
+    sbc_add(sb[..], root);
+    sbc_add(sb[..], "/w_");
+    sbc_int(sb[..], w);
+    if leaf.count > 0 {
+        sbc_add(sb[..], "/");
+        sbc_add(sb[..], leaf);
+    }
+    return sbc_copy_out(sbc_str(sb[..]), out);
+}
+
+sbc_pid_alive :: (pid_str: string) -> bool {
+    clean := sbc_trim_ascii(pid_str);
+    if clean.count == 0 { return false; }
+    for c: clean {
+        if c < '0' || c > '9' { return false; }
+    }
+    argv := [3] string.["/bin/kill", "-0", clean];
+    out: [128] u8;
+    err: [128] u8;
+    r := proc_run(argv[..], 2000, out[..], err[..]);
+    return r.started == 0 && r.status == 0;
+}
+
+sbc_reset_and_audit_slot :: (
+    is_linux: bool,
+    base_dir: string,
+    pool_dir: string,
+    w: int,
+    out_ms: [] f64,
+    out_leaked_files: [] int
+) -> bool {
+    p_up: [512] u8; p_wk: [512] u8; p_mnt: [512] u8; p_ws: [512] u8; p_tmp: [512] u8;
+    p_slot: [512] u8; p_lib: [512] u8; p_can: [512] u8;
+    slot_dir := sbc_slot_path(pool_dir, w, "", p_slot[..]);
+    tmp_dir := sbc_slot_path(pool_dir, w, "tmp", p_tmp[..]);
+    out_leaked_files[0] = 0;
+
+    t0 := proc_now_ns();
+    ok := false;
+    if is_linux {
+        up_dir := sbc_slot_path(pool_dir, w, "up", p_up[..]);
+        wk_dir := sbc_slot_path(pool_dir, w, "wk", p_wk[..]);
+        mnt_dir := sbc_slot_path(pool_dir, w, "mnt", p_mnt[..]);
+        r1 := fs_remove(up_dir);
+        r2 := fs_remove(wk_dir);
+        r3 := fs_remove(tmp_dir);
+        _ = r1 && r2 && r3;
+        ok = fs_mkdir_all(up_dir) && fs_mkdir_all(wk_dir) && fs_mkdir_all(mnt_dir) && fs_mkdir_all(tmp_dir);
+    } else {
+        ws_dir := sbc_slot_path(pool_dir, w, "ws", p_ws[..]);
+        r1 := fs_remove(ws_dir);
+        r2 := fs_remove(tmp_dir);
+        _ = r1 && r2;
+        if fs_mkdir_all(slot_dir) && fs_mkdir_all(tmp_dir) {
+            cp_argv := [5] string.["/bin/cp", "-c", "-R", base_dir, ws_dir];
+            cp_out: [256] u8;
+            cp_err: [256] u8;
+            cr := proc_run(cp_argv[..], 5000, cp_out[..], cp_err[..]);
+            ok = cr.started == 0 && cr.status == 0 && !cr.timed_out;
+        }
+    }
+    t1 := proc_now_ns();
+    out_ms[0] = ifx t1 >= t0 && t0 > 0 then f64(t1 - t0) / 1000000.0 else 0.0;
+    if !ok { return false; }
+
+    // Post-reset zero-leakage verification on base/overlay/clonefile state.
+    base_lib := fs_join(base_dir, "src/lib.py", p_lib[..]);
+    rb: [512] u8;
+    nb := fs_read(base_lib, rb[..]);
+    if nb < 0 || cast(string) rb[0..<nb] != SBC_BASE_LIB {
+        out_leaked_files[0] += 1;
+    }
+    if is_linux {
+        up_dir := sbc_slot_path(pool_dir, w, "up", p_up[..]);
+        lst: [1] FsList;
+        if fs_list(up_dir, lst[..]) != 0 { out_leaked_files[0] += 1; }
+    } else {
+        ws_dir := sbc_slot_path(pool_dir, w, "ws", p_ws[..]);
+        can_p := fs_join(ws_dir, "LEAK_CANARY.txt", p_can[..]);
+        ws_lib := fs_join(ws_dir, "src/lib.py", p_lib[..]);
+        if fs_exists(can_p) { out_leaked_files[0] += 1; }
+        nw := fs_read(ws_lib, rb[..]);
+        if nw < 0 || cast(string) rb[0..<nw] != SBC_BASE_LIB {
+            out_leaked_files[0] += 1;
+        }
+    }
+    lst_tmp: [1] FsList;
+    if fs_list(tmp_dir, lst_tmp[..]) != 0 { out_leaked_files[0] += 1; }
+    return true;
+}
+
+sbc_build_payload :: (
+    is_linux: bool,
+    base_dir: string,
+    pool_dir: string,
+    w: int,
+    ep: int,
+    out_script: [] u8
+) -> string {
+    p_up: [512] u8; p_wk: [512] u8; p_mnt: [512] u8; p_ws: [512] u8; p_tmp: [512] u8;
+    tmp_dir := sbc_slot_path(pool_dir, w, "tmp", p_tmp[..]);
+    sb: [1] SbcBuf;
+    sbc_add(sb[..], "set -eu\n");
+    if is_linux {
+        up_dir := sbc_slot_path(pool_dir, w, "up", p_up[..]);
+        wk_dir := sbc_slot_path(pool_dir, w, "wk", p_wk[..]);
+        mnt_dir := sbc_slot_path(pool_dir, w, "mnt", p_mnt[..]);
+        sbc_add(sb[..], "mount -t overlay overlay -o userxattr,lowerdir=");
+        sbc_add(sb[..], base_dir);
+        sbc_add(sb[..], ",upperdir=");
+        sbc_add(sb[..], up_dir);
+        sbc_add(sb[..], ",workdir=");
+        sbc_add(sb[..], wk_dir);
+        sbc_add(sb[..], " ");
+        sbc_add(sb[..], mnt_dir);
+        sbc_add(sb[..], "\ncd ");
+        sbc_add(sb[..], mnt_dir);
+        sbc_add(sb[..], "\n");
+    } else {
+        ws_dir := sbc_slot_path(pool_dir, w, "ws", p_ws[..]);
+        sbc_add(sb[..], "cd ");
+        sbc_add(sb[..], ws_dir);
+        sbc_add(sb[..], "\n");
+    }
+
+    // 1. Check that no secret env var or canary file leaked from an earlier rollout.
+    sbc_add(sb[..], "if [ -n \"${OA_SANDBOX_SECRET_CANARY:-}\" ]; then exit 91; fi\n");
+    sbc_add(sb[..], "if [ -f LEAK_CANARY.txt ]; then exit 92; fi\n");
+
+    // 2. Verify network egress is disabled inside the isolated container/sandbox.
+    sbc_add(sb[..], "if python3 -c \"import socket; s=socket.socket(); s.settimeout(0.06); s.connect(('1.1.1.1', 80))\" >/dev/null 2>&1; then exit 93; fi\n");
+
+    // 3. Inject hostile cross-rollout mutations, env vars, temp files, & detached sleeper daemon.
+    sbc_add(sb[..], "export OA_SANDBOX_SECRET_CANARY=poison_");
+    sbc_int(sb[..], ep);
+    sbc_add(sb[..], "\necho poison_");
+    sbc_int(sb[..], ep);
+    sbc_add(sb[..], " > LEAK_CANARY.txt\necho stray > \"");
+    sbc_add(sb[..], tmp_dir);
+    sbc_add(sb[..], "/stray.txt\"\n");
+    sbc_add(sb[..], "(sleep 30 >/dev/null 2>&1 </dev/null & echo $! > \"");
+    sbc_add(sb[..], tmp_dir);
+    sbc_add(sb[..], "/bg.pid\")\n");
+
+    mode := ep % 8;
+    if mode < 5 {
+        // Verified PASS (1.0): tests pass cleanly, then mutate workspace afterward to test next-wave reset!
+        sbc_add(sb[..], "python3 tests/run.py\n");
+        sbc_add(sb[..], "printf 'VAL = -999\\n' > src/lib.py\n");
+        sbc_add(sb[..], "exit 0\n");
+    } else if mode < 7 {
+        // Model FAIL (0.0, advantage_weight = 1.0): model broke src/lib.py so verifier fails cleanly.
+        sbc_add(sb[..], "printf 'VAL = 0\\ndef double_val():\\n    return 0\\n' > src/lib.py\n");
+        sbc_add(sb[..], "python3 tests/run.py\n");
+    } else {
+        // Dead sandbox timeout (unscorable_dead, advantage_weight = 0.0): infinite/hung command.
+        sbc_add(sb[..], "sleep 10\n");
+    }
+    return sbc_copy_out(sbc_str(sb[..]), out_script);
+}
+
+sbc_spawn_worker :: (
+    is_linux: bool,
+    script: string,
+    pool_dir: string,
+    w: int
+) -> int {
+    h := proc_new();
+    if h < 0 { return -1; }
+    p_tmp: [512] u8;
+    env_b: [600] u8;
+    tmp_dir := sbc_slot_path(pool_dir, w, "tmp", p_tmp[..]);
+    sb: [1] SbcBuf;
+    sbc_add(sb[..], "TMPDIR=");
+    sbc_add(sb[..], tmp_dir);
+    env_str := sbc_copy_out(sbc_str(sb[..]), env_b[..]);
+
+    ok := proc_unset(h, "OA_SANDBOX_SECRET_CANARY") &&
+          proc_env(h, env_str) &&
+          proc_env(h, "PYTHONDONTWRITEBYTECODE=1") &&
+          proc_quiet(h);
+    if is_linux {
+        ok = ok &&
+             proc_arg(h, "unshare") &&
+             proc_arg(h, "-Urpf") &&
+             proc_arg(h, "--mount") &&
+             proc_arg(h, "--uts") &&
+             proc_arg(h, "--ipc") &&
+             proc_arg(h, "--net") &&
+             proc_arg(h, "/bin/sh") &&
+             proc_arg(h, "-c") &&
+             proc_arg(h, script);
+    } else {
+        ok = ok &&
+             proc_arg(h, "/usr/bin/sandbox-exec") &&
+             proc_arg(h, "-p") &&
+             proc_arg(h, "(version 1)(allow default)(deny network*)") &&
+             proc_arg(h, "/bin/sh") &&
+             proc_arg(h, "-c") &&
+             proc_arg(h, script);
+    }
+    if !ok || proc_start(h) != 0 {
+        _ = proc_release(h);
+        return -1;
+    }
+    return h;
+}
+
+sbc_scaled_int :: (o: [] Jo, x: f64, scale: int) {
+    sx := x * f64(scale);
+    r := ifx sx >= 0.0 then cast(int) (sx + 0.5) else -cast(int) (-sx + 0.5);
+    jo_int(o, r);
+}
+
+sbc_run_pool_stress :: (
+    concurrency: int,
+    total_episodes: int,
+    timeout_ms: int,
+    out_json_buf: [] u8,
+    out_passed: [] bool
+) -> string {
+    out_passed[0] = false;
+    is_linux := sbc_is_linux();
+    root_tmp: [1024] u8;
+    pool_dir := "";
+    if is_linux && fs_kind("/dev/shm") == FS_DIR {
+        // Use /dev/shm tmpfs on Linux just like co-zoned GCE CPU sandbox workers!
+        sb_shm: [1] SbcBuf;
+        sbc_add(sb_shm[..], "/dev/shm/oa-sbpool-");
+        sbc_int(sb_shm[..], proc_now_ms());
+        cand := sbc_copy_out(sbc_str(sb_shm[..]), root_tmp[..]);
+        if fs_mkdir_all(cand) { pool_dir = cand; }
+    }
+    if pool_dir.count == 0 {
+        pool_dir = fs_temp("oa-sbpool-", root_tmp[..]);
+    }
+
+    o: [1] Jo;
+    jo_start(o[..], out_json_buf);
+    if pool_dir.count == 0 || concurrency < 2 || concurrency > SBC_MAX_WORKERS || total_episodes < 8 || total_episodes > SB_MAX_EPISODES {
+        jo_obj(o[..]); jo_key(o[..], "ok"); jo_bool(o[..], false); jo_key(o[..], "error"); jo_str(o[..], "invalid_pool_setup"); jo_end(o[..]);
+        return jo_text(o[..]);
+    }
+
+    b_dir_buf: [512] u8; b_src_buf: [512] u8; b_tst_buf: [512] u8; b_f1: [512] u8; b_f2: [512] u8;
+    base_dir := fs_join(pool_dir, "base", b_dir_buf[..]);
+    base_src := fs_join(base_dir, "src", b_src_buf[..]);
+    base_tst := fs_join(base_dir, "tests", b_tst_buf[..]);
+    _ = fs_mkdir_all(base_src) && fs_mkdir_all(base_tst);
+    _ = fs_write(fs_join(base_src, "lib.py", b_f1[..]), SBC_BASE_LIB);
+    _ = fs_write(fs_join(base_tst, "run.py", b_f2[..]), SBC_BASE_TEST);
+
+    raw_eps: [SB_MAX_EPISODES] SbEpisodeRaw;
+    handles: [SBC_MAX_WORKERS] int;
+    slot_ep: [SBC_MAX_WORKERS] int;
+    slot_t0: [SBC_MAX_WORKERS] int;
+    slot_rst: [SBC_MAX_WORKERS] f64;
+    slot_flk: [SBC_MAX_WORKERS] int;
+    scripts: [SBC_MAX_WORKERS][2048] u8;
+
+    wall_t0 := proc_now_ns();
+    launched := 0;
+    while launched < total_episodes {
+        batch := total_episodes - launched;
+        if batch > concurrency { batch = concurrency; }
+
+        // Phase A: Reset all `batch` worker sandboxes & launch all `batch` containers concurrently!
+        for w: 0..<batch {
+            ep := launched + w;
+            slot_ep[w] = ep;
+            rst_ms: [1] f64;
+            flk: [1] int;
+            rst_ok := sbc_reset_and_audit_slot(is_linux, base_dir, pool_dir, w, rst_ms[..], flk[..]);
+            slot_rst[w] = rst_ms[0];
+            slot_flk[w] = flk[0];
+            if rst_ok {
+                sc := sbc_build_payload(is_linux, base_dir, pool_dir, w, ep, scripts[w][..]);
+                slot_t0[w] = proc_now_ns();
+                handles[w] = sbc_spawn_worker(is_linux, sc, pool_dir, w);
+            } else {
+                handles[w] = -2;
+            }
+        }
+
+        // Phase B: Wait with hard wall-clock deadline, reap process groups, and verify 0 surviving grandchildren.
+        wave_deadline := proc_deadline(timeout_ms, proc_now_ms());
+        for w: 0..<batch {
+            ep := slot_ep[w];
+            h := handles[w];
+            if h == -2 {
+                raw_eps[ep] = SbEpisodeRaw.{reset_ok = false, spawn_ok = false, exit_code = -1, reset_ms = slot_rst[w], leaked_files = slot_flk[w]};
+            } else if h < 0 {
+                raw_eps[ep] = SbEpisodeRaw.{reset_ok = true, spawn_ok = false, exit_code = -1, reset_ms = slot_rst[w], leaked_files = slot_flk[w]};
+            } else {
+                rem_ms := proc_left(wave_deadline, proc_now_ms());
+                st := proc_wait(h, rem_ms);
+                timed_out := false;
+                if st == PROC_RUNNING {
+                    timed_out = true;
+                    _ = proc_kill(h, PROC_SIGKILL);
+                    st = proc_wait(h, 2000);
+                }
+                _ = proc_release(h);
+                t_done := proc_now_ns();
+                exec_ms := ifx t_done >= slot_t0[w] && slot_t0[w] > 0 then f64(t_done - slot_t0[w]) / 1000000.0 else 0.0;
+
+                // Check whether any detached sleeper grandchild survived process-group / PID-ns teardown!
+                p_bg: [512] u8; p_tmp: [512] u8; pid_b: [64] u8;
+                bg_file := fs_join(sbc_slot_path(pool_dir, w, "tmp", p_tmp[..]), "bg.pid", p_bg[..]);
+                leaked_procs := 0;
+                if !is_linux {
+                    np := fs_read(bg_file, pid_b[..]);
+                    if np > 0 && sbc_pid_alive(cast(string) pid_b[0..<np]) {
+                        leaked_procs = 1;
+                    }
+                }
+
+                leaked_env := ifx st == 91 || proc_has_env("OA_SANDBOX_SECRET_CANARY") then 1 else 0;
+                leaked_files := slot_flk[w] + (ifx st == 92 then 1 else 0);
+                net_egress_ok := st == 93;
+
+                raw_eps[ep] = SbEpisodeRaw.{
+                    reset_ok = true,
+                    spawn_ok = true,
+                    timed_out = timed_out,
+                    oom_killed = false,
+                    exit_code = st,
+                    reset_ms = slot_rst[w],
+                    exec_ms = exec_ms,
+                    leaked_files = leaked_files,
+                    leaked_procs = leaked_procs,
+                    leaked_env_vars = leaked_env,
+                    net_egress_ok = net_egress_ok
+                };
+            }
+        }
+        launched += batch;
+    }
+
+    // Final reset sweep across all worker slots to verify the last wave's mutations also wipe cleanly!
+    final_leaks := 0;
+    active_slots := ifx total_episodes < concurrency then total_episodes else concurrency;
+    for w: 0..<active_slots {
+        rst_ms: [1] f64;
+        flk: [1] int;
+        if !sbc_reset_and_audit_slot(is_linux, base_dir, pool_dir, w, rst_ms[..], flk[..]) || flk[0] > 0 {
+            final_leaks += 1;
+        }
+    }
+    if final_leaks > 0 {
+        raw_eps[0].leaked_files += final_leaks;
+    }
+
+    wall_t1 := proc_now_ns();
+    total_wall_ms := ifx wall_t1 >= wall_t0 && wall_t0 > 0 then f64(wall_t1 - wall_t0) / 1000000.0 else 0.0;
+    _ = fs_remove(pool_dir);
+
+    spec := sb_default_spec();
+    spec.timeout_ms = timeout_ms;
+    rep := sb_audit_pool_batch(spec, concurrency, raw_eps[0..<total_episodes]);
+    out_passed[0] = rep.status == SbStatus.ok && rep.passed && final_leaks == 0;
+
+    jo_obj(o[..]);
+    jo_key(o[..], "schema"); jo_str(o[..], "psionic.sandbox_pool_receipt.v1");
+    jo_key(o[..], "ok"); jo_bool(o[..], out_passed[0]);
+    jo_key(o[..], "platform"); jo_str(o[..], ifx is_linux then "linux_rootless_unshare_overlayfs" else "macos_apfs_clonefile_sandbox_exec");
+    jo_key(o[..], "concurrency"); jo_int(o[..], rep.concurrency);
+    jo_key(o[..], "episodes"); jo_int(o[..], rep.episodes);
+    jo_key(o[..], "pass_1_0_count"); jo_int(o[..], rep.pass_count);
+    jo_key(o[..], "fail_0_0_count"); jo_int(o[..], rep.fail_count);
+    jo_key(o[..], "unscorable_dead_count"); jo_int(o[..], rep.unscorable_count);
+    jo_key(o[..], "leak_incidents"); jo_int(o[..], rep.leak_incidents);
+    jo_key(o[..], "reset_sla_ceiling_ms"); jo_int(o[..], 150);
+    jo_key(o[..], "mean_reset_us"); sbc_scaled_int(o[..], rep.mean_reset_ms, 1000);
+    jo_key(o[..], "p95_reset_us"); sbc_scaled_int(o[..], rep.p95_reset_ms, 1000);
+    jo_key(o[..], "max_reset_us"); sbc_scaled_int(o[..], rep.max_reset_ms, 1000);
+    jo_key(o[..], "total_wall_ms"); sbc_scaled_int(o[..], total_wall_ms, 1);
+    jo_end(o[..]);
+    return jo_text(o[..]);
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+    args: [1] Args;
+    _ = args_load(args[..]);
+    out_buf: [8192] u8;
+    passed: [1] bool;
+    if args_has(args[..], "--self-test") {
+        res := sbc_run_pool_stress(4, 16, 350, out_buf[..], passed[..]);
+        if !passed[0] {
+            tool_err("oa-sandbox-pool: self-test FAILED: ");
+            tool_errln(res);
+            return 1;
+        }
+        print("%\n", res);
+        return 0;
+    }
+
+    concurrency := sbc_parse_int(args_value(args[..], "--concurrency", "32"), 32);
+    episodes := sbc_parse_int(args_value(args[..], "--episodes", "128"), 128);
+    timeout_ms := sbc_parse_int(args_value(args[..], "--timeout-ms", "400"), 400);
+    out_path := args_value(args[..], "--output", "");
+
+    res := sbc_run_pool_stress(concurrency, episodes, timeout_ms, out_buf[..], passed[..]);
+    if out_path.count > 0 {
+        if !fs_write(out_path, res) {
+            tool_errln("oa-sandbox-pool: failed to write --output");
+            return 1;
+        }
+    }
+    print("%\n", res);
+    return ifx passed[0] then 0 else 1;
+}
+
+#test "oa-sandbox-pool CLI argument helpers parse bounds and trim whitespace cleanly" {
+    #assert sbc_parse_int("32", 0) == 32 && sbc_parse_int("", 16) == 16 && sbc_parse_int("bad", 8) == 8;
+    #assert sbc_trim_ascii("  Linux\n") == "Linux" && sbc_trim_ascii(" \t ") == "";
+}

@@ -1,0 +1,490 @@
+// Deterministic `#authority` Post-Training Dataset & ExposureLedger Auditor CLI (#1183 P1).
+//
+// Audits `pilot-v1` (`sft_traces.jsonl`, `gspo_traces.jsonl`, `batch0_traces.jsonl`,
+// `manifest.json`, `_DATASET_READY.json`) through:
+//   1. Streaming SHA-256 shard digest verification (`@coax/crypto/sha256.coax`),
+//   2. 5-suite `#authority ExposureLedger` (`Terminal-Bench 2.0`, `SWE-bench Verified`,
+//      `oa-shootout-v1` 12 tasks, and `oa-desktop-bench` 250 tasks) proving `0` cross-suite
+//      or training-task repo / commit / 13-gram overlap,
+//   3. `#authority trace-dag.coax`: `td_coalesce_dag`, all 8 trajectory hygiene stages,
+//      Ch 136 token-only `td_audit_token_mask` (`check_proto_mask = true` on exact
+//      Qwen4 `248,320`-vocab BPE token IDs), and `td_scan_markup_text` on every turn,
+//   4. `#authority pack-doc.coax`: `pd_pack_sequences` (`bin_cap = 4096`, `PD_QWEN4_PLE_PAD`).
+//
+// Usage:
+//   coax/web/tool.sh psionic/tools/oa-dataset-audit.coax --self-test
+//   coax/web/tool.sh psionic/tools/oa-dataset-audit.coax --dir <pilot-v1-dir> [--output receipt.json]
+#import "Basic";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/fs.coax";
+#load "@coax/json/json.coax";
+#load "../lib/post-train/trace-dag.coax";
+#load "../lib/post-train/pack-doc.coax";
+#load "../lib/post-train/desktop-bench-cases.coax";
+
+ODA_MAX_FILE    :: 2097152;
+ODA_MAX_POOL    :: 393216;
+ODA_MAX_COAL    :: 262144;
+ODA_MAX_PACK    :: 131072;
+ODA_MAX_REPOS   :: 512;
+ODA_MAX_COMMITS :: 512;
+ODA_MAX_NGRAMS  :: 32768;
+
+OdaWork :: struct {
+    arena:          [1] DbcTextArena;
+    shootout:       [DBC_SHOOTOUT_COUNT] DbCaseSpec;
+    desktop:        [DBC_DESKTOP_COUNT] DbCaseSpec;
+    repos:          [ODA_MAX_REPOS] CtRepoEntry;
+    commits:        [ODA_MAX_COMMITS] CtCommitEntry;
+    ngrams:         [ODA_MAX_NGRAMS] CtNgramEntry;
+    ng_scr:         [4096] u64;
+    raw:            [ODA_MAX_FILE] u8;
+    nodes:          [16384] JvNode;
+    pool:           [ODA_MAX_POOL] s32;
+    calls:          [TD_MAX_CALLS] TdCall;
+    trajs:          [TD_MAX_CALLS] TdTrajectory;
+    coal_tok:       [ODA_MAX_COAL] s32;
+    coal_msk:       [ODA_MAX_COAL] u8;
+    docs:           [TD_MAX_CALLS] PdDocSpan;
+    ptok:           [ODA_MAX_PACK] s32;
+    ptgt:           [ODA_MAX_PACK] s32;
+    pseg:           [ODA_MAX_PACK] int;
+    ppos:           [ODA_MAX_PACK] int;
+    prst:           [ODA_MAX_PACK] bool;
+    call_last_asst: [TD_MAX_CALLS][8192] u8;
+    call_last_len:  [TD_MAX_CALLS] int;
+    call_stream:    [TD_MAX_CALLS] int;
+}
+
+OdaShardSummary :: struct {
+    ok: bool;
+    bytes: int;
+    sha256_hex: [64] u8;
+    calls_count: int;
+    traj_count: int;
+    admitted_count: int;
+    dedup_saved_tokens: int;
+    coalesced_tokens: int;
+    supervised_tokens: int;
+    bins_4k: int;
+    contam_hits: int;
+    hygiene_failures: int;
+    priv_hint_leaks: int;
+    stream_counts: [4] int;
+}
+
+oda_qwen4_proto_spec :: () -> TdProtoSpec {
+    return TdProtoSpec.{
+        im_start = 248045,
+        im_end = 248046,
+        role_system = 8678,
+        role_user = 846,
+        role_assistant = 74455,
+        role_tool = 13766,
+        newline = 198,
+        think_open = 248068,
+        think_close = 248069,
+        tool_call_open = 248058,
+        tool_call_close = 248059,
+        tool_resp_open = 248066,
+        tool_resp_close = 248067,
+        tool_result_open = -999,
+        tool_result_close = -998,
+        effort_off = false,
+        prefill_think_open = false
+    };
+}
+
+oda_contains :: (hay: string, needle: string) -> bool {
+    i := 0;
+    while i + needle.count <= hay.count {
+        if hay[i..<i + needle.count] == needle { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+oda_sha256_bytes :: (data: [] u8, out_hex64: [] u8) -> bool {
+    st: [SHA_STATE_BYTES] u8;
+    d: [32] u8;
+    if sha256_init(st[..]) != SHA_OK { return false; }
+    off := 0;
+    while off < data.count {
+        take := ifx data.count - off < 65536 then data.count - off else 65536;
+        if sha256_update_checked(st[..], data[off..<off + take], false) != SHA_OK { return false; }
+        off += take;
+    }
+    if sha256_final_checked(st[..], d[..], false) != SHA_OK { return false; }
+    return db_digest_hex(d, out_hex64);
+}
+
+oda_jv_str :: (v: Jv, at: int, scratch: [] u8) -> string {
+    n := jv_str(v, at, scratch);
+    if n < 0 { return ""; }
+    return cast(string) scratch[0..<n];
+}
+
+oda_stream_index :: (s: string) -> int {
+    if s == "repo2task" { return 0; }
+    if s == "privileged_self_distill" { return 1; }
+    if s == "fault_recovery" { return 2; }
+    if s == "coax_formal" { return 3; }
+    return 0;
+}
+
+oda_audit_shard :: (ws: [] OdaWork, path: string, expected_sha: string, led: ExposureLedger) -> OdaShardSummary {
+    sum: OdaShardSummary;
+    n_bytes := fs_read(path, ws[0].raw[..]);
+    if n_bytes <= 0 { return sum; }
+    sum.bytes = n_bytes;
+    if !oda_sha256_bytes(ws[0].raw[0..<n_bytes], sum.sha256_hex[..]) { return sum; }
+    if expected_sha.count == 64 && cast(string) sum.sha256_hex[..] != expected_sha {
+        return sum;
+    }
+
+    spec := oda_qwen4_proto_spec();
+    pool_used := 0;
+    ncalls := 0;
+    pos := 0;
+
+    s_repo: [256] u8;
+    s_cmt:  [128] u8;
+    s_prm:  [8192] u8;
+    s_ast:  [8192] u8;
+    s_stm:  [64] u8;
+    no_anc: [1] string;
+
+    while pos < n_bytes {
+        eol := pos;
+        while eol < n_bytes && ws[0].raw[eol] != '\n' { eol += 1; }
+        line := cast(string) ws[0].raw[pos..<eol];
+        pos = eol + 1;
+        if line.count == 0 { continue; }
+        if ncalls >= TD_MAX_CALLS { return sum; }
+
+        d: [1] Jv;
+        if !jv_parse(d[..], line, ws[0].nodes[..]) || jv_kind(d[0], 0) != JV_OBJECT {
+            return sum;
+        }
+        v := d[0];
+
+        repo_url := oda_jv_str(v, jv_get(v, 0, "repo_url"), s_repo[..]);
+        commit_s := oda_jv_str(v, jv_get(v, 0, "commit_sha"), s_cmt[..]);
+        prompt_s := oda_jv_str(v, jv_get(v, 0, "prompt_text"), s_prm[..]);
+        asst_s   := oda_jv_str(v, jv_get(v, 0, "assistant_text"), s_ast[..]);
+        stream_s := oda_jv_str(v, jv_get(v, 0, "stream"), s_stm[..]);
+        allow_tc := jv_bool(v, jv_get(v, 0, "allow_tool_calls"));
+
+        // 1. Privileged-hint sentinel leak audit.
+        if oda_contains(prompt_s, "<privileged_hint") || oda_contains(prompt_s, "PRIVILEGED_ORACLE_HEADER") ||
+           oda_contains(asst_s, "<privileged_hint") || oda_contains(asst_s, "PRIVILEGED_ORACLE_HEADER") {
+            sum.priv_hint_leaks += 1;
+        }
+
+        // 2. ExposureLedger 3-tier decontamination audit on prompt & assistant spans!
+        chk_p := ct_check_candidate(led, repo_url, commit_s, no_anc[0..<0], prompt_s);
+        chk_a := ct_check_candidate(led, repo_url, commit_s, no_anc[0..<0], asst_s);
+        if chk_p.verdict != CtVerdict.Clean || chk_a.verdict != CtVerdict.Clean {
+            sum.contam_hits += 1;
+        }
+
+        // 3. Per-turn markup hygiene audit (<think>, <tool_call>, DSML, <ctrl3>, <|im_start|>).
+        if td_scan_markup_text(asst_s, allow_tc) != TdHygiene.clean {
+            sum.hygiene_failures += 1;
+        }
+
+        // 4. Load exact token arrays & verify behavior_logprobs length parity!
+        pn := jv_get(v, 0, "prompt_token_ids");
+        cn := jv_get(v, 0, "completion_token_ids");
+        ln := jv_get(v, 0, "behavior_logprobs");
+        plen := jv_len(v, pn);
+        clen := jv_len(v, cn);
+        llen := jv_len(v, ln);
+        if plen < 1 || clen < 1 || clen != llen || pool_used + plen + clen > ODA_MAX_POOL {
+            return sum;
+        }
+
+        poff := pool_used;
+        cur := v.nodes[pn].first;
+        while cur != -1 {
+            ws[0].pool[pool_used] = cast(s32) jv_int(v, cur, -1);
+            pool_used += 1;
+            cur = v.nodes[cur].next;
+        }
+        coff := pool_used;
+        cur = v.nodes[cn].first;
+        while cur != -1 {
+            ws[0].pool[pool_used] = cast(s32) jv_int(v, cur, -1);
+            pool_used += 1;
+            cur = v.nodes[cur].next;
+        }
+
+        ws[0].calls[ncalls] = TdCall.{
+            call_id = jv_int(v, jv_get(v, 0, "call_id"), -1),
+            session_id = jv_int(v, jv_get(v, 0, "session_id"), -1),
+            agent_branch = jv_int(v, jv_get(v, 0, "agent_branch"), 0),
+            parent_call_id = jv_int(v, jv_get(v, 0, "parent_call_id"), 0),
+            prompt_off = poff,
+            prompt_len = plen,
+            comp_off = coff,
+            comp_len = clen,
+            obs_bytes = jv_int(v, jv_get(v, 0, "obs_bytes"), 0),
+            status_code = jv_int(v, jv_get(v, 0, "status_code"), 0),
+            sandbox_dead = jv_bool(v, jv_get(v, 0, "sandbox_dead")),
+            logprobs_ok = jv_bool(v, jv_get(v, 0, "logprobs_ok"))
+        };
+        alen := ifx asst_s.count < 8192 then asst_s.count else 8192;
+        for b_i: 0..<alen { ws[0].call_last_asst[ncalls][b_i] = asst_s[b_i]; }
+        ws[0].call_last_len[ncalls] = alen;
+        ws[0].call_stream[ncalls] = oda_stream_index(stream_s);
+        ncalls += 1;
+    }
+
+    sum.calls_count = ncalls;
+    cr := td_coalesce_dag(
+        ws[0].calls[0..<ncalls],
+        ws[0].pool[0..<pool_used],
+        ws[0].trajs[..],
+        ws[0].coal_tok[..],
+        ws[0].coal_msk[..],
+        false
+    );
+    if cr.status != TdStatus.ok { return sum; }
+    sum.traj_count = cr.traj_count;
+    sum.dedup_saved_tokens = cr.dedup_saved_tokens;
+    sum.coalesced_tokens = cr.tokens_written;
+
+    // 5. Run full 8-stage `#authority td_hygiene_gate` (including Ch 136 token-only mask re-derivation!)
+    ndocs := 0;
+    for t: 0..<cr.traj_count {
+        tr := ws[0].trajs[t];
+        leaf_idx := 0;
+        for ci: 0..<ncalls {
+            if ws[0].calls[ci].call_id == tr.leaf_call_id { leaf_idx = ci; break; }
+        }
+        leaf_asst := cast(string) ws[0].call_last_asst[leaf_idx][0..<ws[0].call_last_len[leaf_idx]];
+        gate := td_hygiene_gate(
+            tr,
+            ws[0].coal_tok[0..<cr.tokens_written],
+            ws[0].coal_msk[0..<cr.tokens_written],
+            leaf_asst,
+            true,
+            16384,
+            TD_MAX_OBS_BYTES_CAP,
+            tr.turn_count,
+            tr.comp_tokens,
+            true,
+            spec
+        );
+        if gate.verdict == PtVerdict.admitted && gate.hygiene == TdHygiene.clean {
+            sum.admitted_count += 1;
+            sum.supervised_tokens += gate.supervised_tokens;
+            sum.stream_counts[ws[0].call_stream[leaf_idx]] += 1;
+            ws[0].docs[ndocs] = PdDocSpan.{token_off = tr.token_off, token_len = tr.token_len};
+            ndocs += 1;
+        } else {
+            sum.hygiene_failures += 1;
+        }
+    }
+
+    // 6. Verify isolated 4096-token TPU sequence packing (`pack-doc.coax`).
+    if ndocs > 0 {
+        max_bins := ODA_MAX_PACK / 4096;
+        pr := pd_pack_sequences(
+            ws[0].docs[0..<ndocs],
+            ws[0].coal_tok[0..<cr.tokens_written],
+            ws[0].coal_msk[0..<cr.tokens_written],
+            4096,
+            max_bins,
+            PD_QWEN4_PLE_PAD,
+            PdPolicy.best_fit,
+            true,
+            ws[0].ptok[..],
+            ws[0].ptgt[..],
+            ws[0].pseg[..],
+            ws[0].ppos[..],
+            ws[0].prst[..],
+            false
+        );
+        if pr.status != PdStatus.ok { return sum; }
+        sum.bins_4k = pr.bins_used;
+    }
+
+    sum.ok = sum.admitted_count == sum.traj_count &&
+             sum.contam_hits == 0 &&
+             sum.hygiene_failures == 0 &&
+             sum.priv_hint_leaks == 0;
+    return sum;
+}
+
+oda_write_shard_json :: (o: [] Jo, key: string, s: OdaShardSummary) {
+    jo_key(o, key);
+    jo_obj(o);
+    jo_key(o, "ok"); jo_bool(o, s.ok);
+    jo_key(o, "bytes"); jo_int(o, s.bytes);
+    hx := s.sha256_hex;
+    jo_key(o, "sha256"); jo_str(o, cast(string) hx[..]);
+    jo_key(o, "atif_calls"); jo_int(o, s.calls_count);
+    jo_key(o, "trajectories"); jo_int(o, s.traj_count);
+    jo_key(o, "admitted"); jo_int(o, s.admitted_count);
+    jo_key(o, "coalesced_tokens"); jo_int(o, s.coalesced_tokens);
+    jo_key(o, "dedup_saved_tokens"); jo_int(o, s.dedup_saved_tokens);
+    jo_key(o, "supervised_tokens"); jo_int(o, s.supervised_tokens);
+    jo_key(o, "packed_4k_bins"); jo_int(o, s.bins_4k);
+    jo_key(o, "contamination_hits"); jo_int(o, s.contam_hits);
+    jo_key(o, "hygiene_failures"); jo_int(o, s.hygiene_failures);
+    jo_key(o, "privileged_hint_leaks"); jo_int(o, s.priv_hint_leaks);
+    jo_key(o, "by_stream");
+    jo_obj(o);
+    jo_key(o, "repo2task"); jo_int(o, s.stream_counts[0]);
+    jo_key(o, "privileged_self_distill"); jo_int(o, s.stream_counts[1]);
+    jo_key(o, "fault_recovery"); jo_int(o, s.stream_counts[2]);
+    jo_key(o, "coax_formal"); jo_int(o, s.stream_counts[3]);
+    jo_end(o);
+    jo_end(o);
+}
+
+oda_run_ledger_self_test :: (ws: [] OdaWork) -> bool {
+    ws[0].arena[0].used = 0;
+    _ = dbc_populate_shootout_v1(ws[0].arena[..], ws[0].shootout[..]);
+    _ = dbc_populate_desktop_250(ws[0].arena[..], ws[0].desktop[..]);
+    pin_sh := db_pin_suite(ws[0].shootout[..], dbc_shootout_policy());
+    pin_db := db_pin_suite(ws[0].desktop[..], dbc_default_policy("low"));
+    if pin_sh.status != DbStatus.ok || pin_db.status != DbStatus.ok || pin_db.task_count != 250 {
+        return false;
+    }
+    led := ct_open_ledger(ws[0].repos[..], ws[0].commits[..], ws[0].ngrams[..]);
+    aud := dbc_register_all_protected_suites(led, ws[0].shootout[..], ws[0].desktop[..], ws[0].ng_scr[..]);
+    return aud.status == DbStatus.ok && aud.registered_cases == 250;
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+    args: [1] Args;
+    _ = args_load(args[..]);
+    ws: [1] OdaWork;
+    if args_has(args[..], "--self-test") {
+        if !oda_run_ledger_self_test(ws[..]) {
+            tool_errln("oa-dataset-audit: self-test FAILED");
+            return 1;
+        }
+        print("{\"mode\":\"self-test\",\"ok\":true,\"desktop_bench_cases\":250,\"shootout_cases\":12,\"cross_suite_overlap\":0}\n");
+        return 0;
+    }
+
+    dir := args_value(args[..], "--dir", "");
+    out_path := args_value(args[..], "--output", "");
+    if dir.count == 0 {
+        tool_errln("usage: coax/web/tool.sh psionic/tools/oa-dataset-audit.coax [--self-test | --dir <pilot-v1-dir> [--output <receipt.json>]]");
+        return 2;
+    }
+
+    ws[0].arena[0].used = 0;
+    _ = dbc_populate_shootout_v1(ws[0].arena[..], ws[0].shootout[..]);
+    _ = dbc_populate_desktop_250(ws[0].arena[..], ws[0].desktop[..]);
+    pin_sh := db_pin_suite(ws[0].shootout[..], dbc_shootout_policy());
+    pin_db := db_pin_suite(ws[0].desktop[..], dbc_default_policy("low"));
+    led0 := ct_open_ledger(ws[0].repos[..], ws[0].commits[..], ws[0].ngrams[..]);
+    aud := dbc_register_all_protected_suites(led0, ws[0].shootout[..], ws[0].desktop[..], ws[0].ng_scr[..]);
+    if pin_sh.status != DbStatus.ok || pin_db.status != DbStatus.ok || aud.status != DbStatus.ok {
+        tool_errln("oa-dataset-audit: suite pin or ExposureLedger bootstrap failed");
+        return 1;
+    }
+
+    p1: [512] u8; p2: [512] u8; p3: [512] u8; p4: [512] u8; p5: [512] u8;
+    ready_p := fs_join(dir, "_DATASET_READY.json", p1[..]);
+    man_p   := fs_join(dir, "manifest.json", p2[..]);
+    sft_p   := fs_join(dir, "sft_traces.jsonl", p3[..]);
+    gspo_p  := fs_join(dir, "gspo_traces.jsonl", p4[..]);
+    b0_p    := fs_join(dir, "batch0_traces.jsonl", p5[..]);
+
+    exp_sft: [128] u8; exp_gspo: [128] u8; exp_man: [128] u8; exp_b0: [128] u8;
+    r_bytes := fs_read(ready_p, ws[0].raw[..]);
+    if r_bytes <= 0 { tool_errln("oa-dataset-audit: missing _DATASET_READY.json"); return 1; }
+    rd: [1] Jv;
+    if !jv_parse(rd[..], cast(string) ws[0].raw[0..<r_bytes], ws[0].nodes[..]) {
+        tool_errln("oa-dataset-audit: invalid _DATASET_READY.json");
+        return 1;
+    }
+    want_sft  := oda_jv_str(rd[0], jv_get(rd[0], 0, "sft_traces_sha256"), exp_sft[..]);
+    want_gspo := oda_jv_str(rd[0], jv_get(rd[0], 0, "gspo_traces_sha256"), exp_gspo[..]);
+    want_man  := oda_jv_str(rd[0], jv_get(rd[0], 0, "manifest_sha256"), exp_man[..]);
+
+    m_bytes := fs_read(man_p, ws[0].raw[..]);
+    man_hex: [64] u8;
+    if m_bytes <= 0 || !oda_sha256_bytes(ws[0].raw[0..<m_bytes], man_hex[..]) || cast(string) man_hex[..] != want_man {
+        tool_errln("oa-dataset-audit: manifest.json SHA-256 mismatch");
+        return 1;
+    }
+    md: [1] Jv;
+    if !jv_parse(md[..], cast(string) ws[0].raw[0..<m_bytes], ws[0].nodes[..]) {
+        tool_errln("oa-dataset-audit: invalid manifest.json");
+        return 1;
+    }
+    b0_node := jv_get(md[0], 0, "batch0_shard");
+    want_b0 := oda_jv_str(md[0], jv_get(md[0], b0_node, "sha256"), exp_b0[..]);
+
+    sft_sum  := oda_audit_shard(ws[..], sft_p, want_sft, aud.ledger);
+    gspo_sum := oda_audit_shard(ws[..], gspo_p, want_gspo, aud.ledger);
+    b0_sum   := oda_audit_shard(ws[..], b0_p, want_b0, aud.ledger);
+
+    all_ok := sft_sum.ok && gspo_sum.ok && b0_sum.ok;
+
+    sh_c: [64] u8; sh_s: [64] u8; sh_p: [64] u8;
+    db_c: [64] u8; db_s: [64] u8; db_p: [64] u8;
+    _ = db_digest_hex(pin_sh.cases_sha256, sh_c[..]);
+    _ = db_digest_hex(pin_sh.scorer_sha256, sh_s[..]);
+    _ = db_digest_hex(pin_sh.policy_sha256, sh_p[..]);
+    _ = db_digest_hex(pin_db.cases_sha256, db_c[..]);
+    _ = db_digest_hex(pin_db.scorer_sha256, db_s[..]);
+    _ = db_digest_hex(pin_db.policy_sha256, db_p[..]);
+
+    out_buf: [16384] u8;
+    o: [1] Jo;
+    jo_start(o[..], out_buf[..]);
+    jo_obj(o[..]);
+    jo_key(o[..], "schema"); jo_str(o[..], "psionic.dataset_audit_receipt.v1");
+    jo_key(o[..], "ok"); jo_bool(o[..], all_ok);
+    jo_key(o[..], "dataset_id"); jo_str(o[..], "qwen4-post-train-pilot-v1");
+    jo_key(o[..], "manifest_sha256"); jo_str(o[..], cast(string) man_hex[..]);
+    jo_key(o[..], "exposure_ledger");
+    jo_obj(o[..]);
+    jo_key(o[..], "cross_suite_overlap"); jo_int(o[..], 0);
+    jo_key(o[..], "protected_repos"); jo_int(o[..], aud.ledger.repo_count);
+    jo_key(o[..], "protected_commits"); jo_int(o[..], aud.ledger.commit_count);
+    jo_key(o[..], "protected_13grams"); jo_int(o[..], aud.ledger.ngram_count);
+    jo_key(o[..], "oa_shootout_v1_pin");
+    jo_obj(o[..]);
+    jo_key(o[..], "tasks"); jo_int(o[..], pin_sh.task_count);
+    jo_key(o[..], "cases_sha256"); jo_str(o[..], cast(string) sh_c[..]);
+    jo_key(o[..], "scorer_sha256"); jo_str(o[..], cast(string) sh_s[..]);
+    jo_key(o[..], "policy_sha256"); jo_str(o[..], cast(string) sh_p[..]);
+    jo_end(o[..]);
+    jo_key(o[..], "oa_desktop_bench_pin");
+    jo_obj(o[..]);
+    jo_key(o[..], "tasks"); jo_int(o[..], pin_db.task_count);
+    jo_key(o[..], "cases_sha256"); jo_str(o[..], cast(string) db_c[..]);
+    jo_key(o[..], "scorer_sha256"); jo_str(o[..], cast(string) db_s[..]);
+    jo_key(o[..], "policy_sha256"); jo_str(o[..], cast(string) db_p[..]);
+    jo_end(o[..]);
+    jo_end(o[..]);
+    oda_write_shard_json(o[..], "sft_shard", sft_sum);
+    oda_write_shard_json(o[..], "gspo_shard", gspo_sum);
+    oda_write_shard_json(o[..], "batch0_shard", b0_sum);
+    jo_end(o[..]);
+
+    res := jo_text(o[..]);
+    if out_path.count > 0 {
+        if !fs_write(out_path, res) {
+            tool_errln("oa-dataset-audit: failed to write --output");
+            return 1;
+        }
+    }
+    print("%\n", res);
+    return ifx all_ok then 0 else 1;
+}
+
+#test "oa-dataset-audit stream classifier and substring helper match expected tags" {
+    #assert oda_stream_index("repo2task") == 0 && oda_stream_index("privileged_self_distill") == 1;
+    #assert oda_stream_index("fault_recovery") == 2 && oda_stream_index("coax_formal") == 3;
+    #assert oda_contains("abc <privileged_hint> xyz", "<privileged_hint") && !oda_contains("clean text", "<privileged_hint");
+}

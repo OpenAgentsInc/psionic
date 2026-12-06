@@ -2403,3 +2403,30 @@ checkpoints lacking `chat_template` (`OlmicroShipStatus.base_model_chat_refused`
     `638.7 s` in `92c20ee3`; `HBM live = 8.75 / 15.75 GiB`), **`5 / 5` (`100%`)**
     `oa_shootout_v1.py` greedy parity tasks `PASS` at **`44.82–45.10 tok/s`** (`+14.3%`
     over `39.38 tok/s`), Spot slice deleted immediately (`Listed 0 items.`).
+
+## Three-Digest `oa-desktop-bench` (`250` Tasks), Concurrent Ephemeral Sandbox Pool, & 5-Suite `ExposureLedger` Audit (`psionic#1181`, `psionic#1183`)
+
+- **Three-digest Desktop coding benchmark authority (`psionic/lib/post-train/desktop-bench.coax`, `psionic/tools/oa-desktop-bench.coax`, `#authority`, 0 surviving mutants)**:
+  `db_pin_suite` pins up to `512` coding cases (including `oa-desktop-bench`'s `250`
+  tasks across `repo_multiturn`, `coax_authority`, `systems_c11`, `effect_ts`,
+  `python_shell`, and `fault_recovery`, plus `oa-shootout-v1`'s `12` tasks) by three
+  domain-separated SHA-256 digests `(cases_sha256, scorer_sha256, policy_sha256)`
+  matched against independent Python `hashlib` vectors. `db_summarize_run` and
+  `db_evaluate_promotion` separate `unscorable` dead-sandbox episodes from `0.0` model
+  failures, compute mutually-solved tool-call and token efficiency, enforce per-category
+  drop, wall-clock, prefix-cache, and `blk.40` MTP `avgAccept / draftK` floors, and
+  delegate statistical promotion to Ch 240–241 (`ns_floor`, `vd_decision`).
+- **Concurrent container/sandbox reset SLA & unscorable separation (`psionic/lib/post-train/sandbox-pool.coax`, `psionic/tools/oa-sandbox-pool.coax`, `#authority`, 0 surviving mutants)**:
+  `sb_classify_episode` maps timeouts (`PROC_RUNNING`), `SIGKILL` (`137`), OOM, spawn/reset
+  failures, and isolation faults strictly to `SbOutcome.unscorable_dead` (`advantage_weight = 0.0`,
+  never `fail_0_0`), while `sb_audit_pool_batch` enforces `< 150.0 ms` max reset latency
+  and `0` file/process/env/network egress leaks (`0.395 ms` max across `32` concurrent
+  Linux rootless `unshare + overlayfs` workers; `16.37 ms` max across `32` concurrent
+  macOS APFS `clonefile + sandbox-exec` workers).
+- **Five-suite `ExposureLedger` & `pilot-v1` dataset auditor (`psionic/tools/oa-dataset-audit.coax`)**:
+  `dbc_register_all_protected_suites` registers `Terminal-Bench 2.0`, `SWE-bench Verified`,
+  `oa-shootout-v1` (`12`), and `oa-desktop-bench` (`250`) into a single `ExposureLedger`
+  (`277` repos, `263` commits, `3,741` rolling 64-bit Karp-Rabin 13-grams, `0` cross-suite
+  overlap) and verifies all `pilot-v1` shards (`38/38` SFT, `53/53` GSPO, `8/8` batch0)
+  through `td_coalesce_dag`, Ch 136 token-only `td_audit_token_mask` (`check_proto_mask = true`),
+  and `pd_pack_sequences` (`0` benchmark leaks, `0` hygiene or `<privileged_hint>` leaks).
