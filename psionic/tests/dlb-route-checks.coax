@@ -1,0 +1,316 @@
+// IR5 (#1197) standalone Ch 192 parity oracle & multi-region simulation suite.
+// Verifies dlb_salted_blocks + dlb_ad_hit_tokens against serve-saved.coax's
+// sw_advertise / sw_accept / sw_claim via #forall, and prints exact Proof 1
+// (20-buyer / 10-Pylon herd elimination) and Proof 2 (2-region + 4-tier
+// heterogeneous coding session) metrics.
+#import "Basic";
+#load "../lib/serve-saved.coax";
+#load "../lib/fleet/dlb-route.coax";
+
+DLBX_ID :: "qwen4-35b-a3b@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+dlbx_mix31 :: (v:int)->int {
+    x:=(v%2147483646)+1;
+    x=(x*48271)%2147483647;
+    x=x^(x>>15);
+    x=((x%2147483646)+1)*69621%2147483647;
+    return x^(x>>13);
+}
+
+dlbx_entropy64 :: (seed:int,step:int)->u64 {
+    lo:=dlbx_mix31(seed*104729 + step*7919 + 17);
+    hi:=dlbx_mix31(seed*130003 + step*65537 + 911);
+    return (cast(u64)hi<<32)|cast(u64)lo;
+}
+
+DlbHerdMetrics :: struct {
+    mf_peer0_count:int;
+    mf_max_load:int;
+    mf_refusals:int;
+    dlb_max_load:int;
+    dlb_min_load:int;
+    dlb_active_peers:int;
+    dlb_refusals:int;
+}
+
+dlbx_run_herd :: (seed:int)->DlbHerdMetrics {
+    mf_peers:[10]MfPeer;
+    dlb_peers:[10]DlbPeer;
+    for j:0..<10 {
+        mf_peers[j]=MfPeer.{present=true,generation=1,observed=1000,valid_until=1300,status=0,free=5,identity=DLBX_ID};
+        dlb_peers[j]=DlbPeer.{
+            present=true,has_slope=true,generation=1,observed=1000,valid_until=1300,status=0,free=5,total=5,
+            hw_family=DLB_HW_GPU,memory_gb=96,prefill_queue_toks=0,prefill_tok_per_s=16000,
+            decode_tok_per_s=80,marginal_itl_us=12500,tau_us=2000,identity=DLBX_ID
+        };
+    }
+    req:=DlbRequest.{now=1050,prompt_tokens=4096,output_tokens_est=256,identity=DLBX_ID};
+    mf_offered:[10]int;
+    dlb_loads:[10]int;
+    out:=DlbHerdMetrics.{dlb_min_load=20};
+    for buyer:0..<20 {
+        m_idx:=mf_choose(mf_peers[..],1050,DLBX_ID);
+        if m_idx==0 {out.mf_peer0_count+=1;}
+        if mf_offered[m_idx]>=5 {out.mf_refusals+=1;}
+        mf_offered[m_idx]+=1;
+
+        ent:=dlbx_entropy64(seed,buyer);
+        c:=dlb_choose(dlb_peers[..],req,ent);
+        if dlb_loads[c.index]>=5 {out.dlb_refusals+=1;}
+        dlb_loads[c.index]+=1;
+    }
+    for j:0..<10 {
+        if mf_offered[j]>out.mf_max_load {out.mf_max_load=mf_offered[j];}
+        if dlb_loads[j]>out.dlb_max_load {out.dlb_max_load=dlb_loads[j];}
+        if dlb_loads[j]<out.dlb_min_load {out.dlb_min_load=dlb_loads[j];}
+        if dlb_loads[j]>0 {out.dlb_active_peers+=1;}
+    }
+    return out;
+}
+
+DlbRegionPolicy :: enum u8 {mf;blind_least;dlb;}
+
+DlbRegionSim :: struct {
+    requests:int;
+    prefix_hits:int;
+    reusable_turns:int;
+    reusable_hits:int;
+    hit_rate_pct:int;
+    reusable_hit_pct:int;
+    mean_latency_us:int;
+    p95_latency_us:int;
+    central_routed:int;
+    east_routed:int;
+}
+
+dlbx_lru_has :: (cache:[4]int,sess:int)->bool {
+    for k:0..<4 {if cache[k]==sess {return true;}}
+    return false;
+}
+
+dlbx_lru_touch :: (cache:[]int,stamp:[]int,sess:int,tick:int) {
+    for k:0..<4 {
+        if cache[k]==sess {stamp[k]=tick;return;}
+    }
+    victim:=0;
+    for k:1..<4 {if stamp[k]<stamp[victim] {victim=k;}}
+    cache[victim]=sess;
+    stamp[victim]=tick;
+}
+
+dlbx_blind_least_pick :: (peers:[]DlbPeer,req:DlbRequest)->int {
+    cold_req:=req;
+    cold_req.session_id=0;
+    cold_req.ad_block_count=0;
+    best:=-1;best_cost:=0;
+    for j:0..<peers.count {
+        p:=peers[j];p.sticky_session=0;p.ad=DlbAd.{};
+        s:=dlb_score(p,cold_req);
+        if s.eligible && (best<0 || s.cost_us<best_cost) {
+            best=j;best_cost=s.cost_us;
+        }
+    }
+    return best;
+}
+
+dlbx_sim_two_region :: (pol:DlbRegionPolicy)->DlbRegionSim {
+    peers:[4]DlbPeer;
+    mf_view:[4]MfPeer;
+    prefill_until:[4]int;
+    slot_until:[4][6]int;
+    cache:[4][4]int;
+    stamp:[4][4]int;
+
+    for j:0..<4 {
+        is_tpu:=j>=2;
+        peers[j]=DlbPeer.{
+            present=true,has_slope=true,generation=1,observed=0,valid_until=300,status=0,free=6,total=6,
+            hw_family=ifx is_tpu then DLB_HW_TPU else DLB_HW_GPU,
+            memory_gb=ifx is_tpu then 512 else 96,
+            geo_bit=ifx is_tpu then DLB_GEO_US_EAST else DLB_GEO_US_CENTRAL,
+            prefill_tok_per_s=ifx is_tpu then 48000 else 6000,
+            decode_tok_per_s=ifx is_tpu then 190 else 55,
+            marginal_itl_us=ifx is_tpu then 5270 else 18000,
+            tau_us=ifx is_tpu then 17500 else 1000,
+            identity=DLBX_ID
+        };
+        for s:0..<4 {
+            if j==2 {cache[j][s]=s+1;stamp[j][s]=1;}
+            else if j==3 {cache[j][s]=s+5;stamp[j][s]=1;}
+            else {cache[j][s]=-1;stamp[j][s]=0;}
+        }
+        mf_view[j]=MfPeer.{present=true,generation=1,observed=0,valid_until=300,status=0,free=6,identity=DLBX_ID};
+    }
+
+    session_owner:[9]int;
+    for s:1..<9 {session_owner[s]=ifx s<=4 then 2 else 3;}
+
+    lats:[160]int;
+    total_lat:=0;
+    res:DlbRegionSim;
+    res.requests=160;
+
+    for idx:0..<160 {
+        turn:=idx/8;
+        sess:=(idx%8)+1;
+        arrive_us:=turn*1200000 + (idx%8)*45000;
+
+        for j:0..<4 {
+            is_tpu:=j>=2;
+            base_itl:=ifx is_tpu then 5270 else 18000;
+            slope_itl:=ifx is_tpu then 950 else 2800;
+            active_slots:=0;
+            for sl:0..<6 {if slot_until[j][sl]>arrive_us {active_slots+=1;}}
+            peers[j].free=ifx active_slots>=6 then 1 else 6-active_slots;
+            peers[j].marginal_itl_us=base_itl + active_slots*slope_itl;
+            rem_pf:=ifx prefill_until[j]>arrive_us then prefill_until[j]-arrive_us else 0;
+            peers[j].prefill_queue_toks=(rem_pf*peers[j].prefill_tok_per_s)/1000000;
+            peers[j].sticky_session=ifx session_owner[sess]==j then sess else 0;
+        }
+
+        req:=DlbRequest.{
+            now=arrive_us/1000000,
+            prompt_tokens=32768,
+            prefix_tokens=31130,
+            output_tokens_est=128,
+            beta_us=25000,
+            session_id=sess,
+            identity=DLBX_ID
+        };
+
+        chosen:=0;
+        if pol==DlbRegionPolicy.mf {
+            chosen=mf_choose(mf_view[..],req.now,DLBX_ID);
+        } else if pol==DlbRegionPolicy.blind_least {
+            chosen=dlbx_blind_least_pick(peers[..],req);
+        } else {
+            chosen=dlb_choose(peers[..],req,dlbx_entropy64(1197,idx)).index;
+        }
+
+        if chosen<2 {res.central_routed+=1;} else {res.east_routed+=1;}
+
+        warm:=dlbx_lru_has(cache[chosen],sess);
+        if warm {res.prefix_hits+=1;}
+        if turn>0 {
+            res.reusable_turns+=1;
+            if warm {res.reusable_hits+=1;}
+        }
+        dlbx_lru_touch(cache[chosen][..],stamp[chosen][..],sess,idx+10);
+        session_owner[sess]=chosen;
+
+        best_sl:=0;
+        for sl:1..<6 {if slot_until[chosen][sl]<slot_until[chosen][best_sl] {best_sl=sl;}}
+        slot_ready:=ifx slot_until[chosen][best_sl]>arrive_us then slot_until[chosen][best_sl] else arrive_us;
+        pf_start:=ifx prefill_until[chosen]>slot_ready then prefill_until[chosen] else slot_ready;
+
+        uncached:=ifx warm then (32768-31130) else 32768;
+        prefill_us:=(uncached*1000000+peers[chosen].prefill_tok_per_s-1)/peers[chosen].prefill_tok_per_s;
+        pf_done:=pf_start+prefill_us;
+        prefill_until[chosen]=pf_done;
+
+        decode_us:=128*peers[chosen].marginal_itl_us;
+        finish_us:=pf_done+decode_us;
+        slot_until[chosen][best_sl]=finish_us;
+
+        e2e_us:=(finish_us-arrive_us) + 2*peers[chosen].tau_us;
+        lats[idx]=e2e_us;
+        total_lat+=e2e_us;
+    }
+
+    res.hit_rate_pct=(res.prefix_hits*100)/res.requests;
+    res.reusable_hit_pct=(res.reusable_hits*100)/res.reusable_turns;
+    res.mean_latency_us=total_lat/res.requests;
+
+    rank:=(95*160+99)/100;
+    for i:0..<160 {
+        v:=lats[i];below:=0;atmost:=0;
+        for j:0..<160 {if lats[j]<v {below+=1;}if lats[j]<=v {atmost+=1;}}
+        if below<rank && rank<=atmost {res.p95_latency_us=v;}
+    }
+    return res;
+}
+
+#forall "dlb_salted_blocks and dlb_ad_hit_tokens match Ch 192 sw_advertise and sw_claim on random meshes" seed:0..<60 #steps 200000000 {
+    x:=swx_random(seed);
+    p:=x.mesh.pages.page;
+    for k:0..<x.mesh.peers {
+        if !x.view.held[k] {continue;}
+        swa:=x.view.ad[k];
+        want_blocks:=sw_claim(x.view,x.mesh,k,x.tok[..],x.req.prompt,x.now);
+        hashes:[16]int;
+        nb:=dlb_salted_blocks(x.tok[..],x.req.prompt,p,x.mesh.salt,hashes[..]);
+        #assert nb==(x.req.prompt-1)/p;
+        if nb==0 {
+            #assert want_blocks==0;
+            continue;
+        }
+        // Convert SwAd (nanosecond simulation clock) into DlbAd (1..300 s window) when alive & non-empty
+        alive:=x.now<swa.issued+swa.ttl && swa.n>=1;
+        if !alive {
+            #assert want_blocks==0;
+            continue;
+        }
+        ad:=DlbAd.{present=true,epoch=swa.epoch,issued_s=100,ttl_s=300,count=swa.n};
+        for j:0..<swa.n {ad.hashes[j]=swa.entry[j];}
+        // Use prefix_tokens = nb * p so full match also reports exact block tokens nb * p
+        req:=DlbRequest.{
+            now=150,
+            prompt_tokens=x.req.prompt,
+            prefix_tokens=nb*p,
+            output_tokens_est=4,
+            identity=DLBX_ID,
+            ad_epoch=x.mesh.epoch,
+            ad_block_tokens=p,
+            ad_block_count=nb,
+            ad_hashes=hashes
+        };
+        got_toks:=dlb_ad_hit_tokens(ad,req);
+        #assert got_toks==want_blocks*p;
+    }
+}
+
+#test "1,000-request / 20-peer continuous P2C balances homogeneous load tightly vs [0, 1000] herd" {
+    peers:[20]DlbPeer;
+    mf_peers:[20]MfPeer;
+    loads:[20]int;
+    mf_loads:[20]int;
+    for j:0..<20 {
+        peers[j]=DlbPeer.{
+            present=true,has_slope=true,generation=1,observed=1000,valid_until=1300,status=0,free=64,total=64,
+            hw_family=DLB_HW_TPU,memory_gb=512,prefill_tok_per_s=64000,decode_tok_per_s=190,
+            marginal_itl_us=5270,tau_us=2000,identity=DLBX_ID
+        };
+        mf_peers[j]=MfPeer.{present=true,generation=1,observed=1000,valid_until=1300,status=0,free=64,identity=DLBX_ID};
+    }
+    req:=DlbRequest.{now=1050,prompt_tokens=2048,output_tokens_est=128,identity=DLBX_ID};
+    for r:0..<1000 {
+        // Stale 300 s beacon on mf_choose sends all 1,000 requests to index 0!
+        mi:=mf_choose(mf_peers[..],1050,DLBX_ID);
+        mf_loads[mi]+=1;
+        // Live P2C gradient cost across 20 peers:
+        di:=dlb_choose(peers[..],req,dlbx_entropy64(2026,r)).index;
+        loads[di]+=1;
+        peers[di].prefill_queue_toks+=2048;
+    }
+    lo:=loads[0];hi:=loads[0];
+    for j:1..<20 {
+        if loads[j]<lo {lo=loads[j];}
+        if loads[j]>hi {hi=loads[j];}
+    }
+    #assert mf_loads[0]==1000 && lo>=45 && hi<=55;
+}
+
+main :: () {
+    h:=dlbx_run_herd(1197);
+    s_mf:=dlbx_sim_two_region(DlbRegionPolicy.mf);
+    s_blind:=dlbx_sim_two_region(DlbRegionPolicy.blind_least);
+    s_dlb:=dlbx_sim_two_region(DlbRegionPolicy.dlb);
+    print("herd_20_buyers_10_pylons: mf_peer0=%/20 mf_refusals=% dlb_max_load=% dlb_min_load=% dlb_active_peers=%/10 dlb_refusals=%\n",
+        h.mf_peer0_count,h.mf_refusals,h.dlb_max_load,h.dlb_min_load,h.dlb_active_peers,h.dlb_refusals);
+    print("two_region_mf_choose:     hit_rate=% pct reusable_hit=% pct mean_lat_us=% p95_lat_us=% central=% east=%\n",
+        s_mf.hit_rate_pct,s_mf.reusable_hit_pct,s_mf.mean_latency_us,s_mf.p95_latency_us,s_mf.central_routed,s_mf.east_routed);
+    print("two_region_blind_least:   hit_rate=% pct reusable_hit=% pct mean_lat_us=% p95_lat_us=% central=% east=%\n",
+        s_blind.hit_rate_pct,s_blind.reusable_hit_pct,s_blind.mean_latency_us,s_blind.p95_latency_us,s_blind.central_routed,s_blind.east_routed);
+    print("two_region_dlb_choose:    hit_rate=% pct reusable_hit=% pct mean_lat_us=% p95_lat_us=% central=% east=%\n",
+        s_dlb.hit_rate_pct,s_dlb.reusable_hit_pct,s_dlb.mean_latency_us,s_dlb.p95_latency_us,s_dlb.central_routed,s_dlb.east_routed);
+}

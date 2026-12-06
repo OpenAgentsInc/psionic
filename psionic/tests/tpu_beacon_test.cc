@@ -103,6 +103,31 @@ static int test_all_chip_families_and_pb_read(void) {
         CHECK(rd.free == 3 && rd.total == 4, "pb_read slots mismatch");
         CHECK(rd.memory_gb == c.expect_mem_gb, "pb_read memory_gb mismatch");
         CHECK(rd.status == COAX_PbStatus_online, "pb_read status mismatch");
+        CHECK(!rd.spend_blocked && !rd.has_decode_tok_per_s, "v1 baseline should omit slope fields");
+
+        /* Also verify IR5 optional JCS slope & queue telemetry round-trip via pb_read */
+        TpuPylonTelemetryCfg scfg = cfg;
+        scfg.has_slope = true;
+        scfg.decode_tok_per_s = 190;
+        scfg.marginal_itl_us = 5271;
+        scfg.prefill_queue_toks = 1024;
+        scfg.prefill_tok_per_s = 64000;
+        std::string sc, sd, sh;
+        coax_t_TpuBeaconResult sres;
+        CHECK(tpu_pylon_build_beacon(scfg, 1791383600, sc, sd, sh, sres), "slope TPU beacon build failed");
+        char stags[512];
+        snprintf(stags, sizeof(stags),
+                 "[[\"d\",\"%s\"],[\"t\",\"oa:pylon-beacon:v1\"],[\"x\",\"%s\"],[\"expiration\",\"%lld\"]]",
+                 scfg.pylon.c_str(), sd.c_str(), (long long)(1791383600 + scfg.ttl_secs));
+        coax_string ss_tags = { stags, (int64_t)strlen(stags) };
+        coax_string ss_body = { sc.data(), (int64_t)sc.size() };
+        coax_string ss_dig  = { sd.data(), (int64_t)sd.size() };
+        coax_t_PbRead srd = pb_read(30200, s_prov, ss_tags, ss_body, ss_dig);
+        CHECK(srd.code == COAX_PbCode_ok && !srd.spend_blocked, "slope pb_read failed");
+        CHECK(srd.has_decode_tok_per_s && srd.decode_tok_per_s == 190, "decode_tok_per_s mismatch");
+        CHECK(srd.has_marginal_itl_us && srd.marginal_itl_us == 5271, "marginal_itl_us mismatch");
+        CHECK(srd.has_prefill_queue_toks && srd.prefill_queue_toks == 1024, "prefill_queue_toks mismatch");
+        CHECK(srd.has_prefill_tok_per_s && srd.prefill_tok_per_s == 64000, "prefill_tok_per_s mismatch");
     }
     return 0;
 }

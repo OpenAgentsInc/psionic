@@ -62,6 +62,7 @@ TpuBeaconConfig :: struct {
     chip_hourly_cents:int;
     elapsed_secs:int;
     budget_cents:int;
+    slope:PbSlope;
 }
 
 TpuBeaconResult :: struct {
@@ -275,6 +276,36 @@ tpu_test_beacon_cfg :: ()->TpuBeaconConfig #effects(all) {
         pb_d[0..<nd],1,1791380000,1791400000,300,4,1,600,3600,150000,out[..]
     );
     #assert rb.code==TpuBeaconCode.ok && rb.written>0 && rb.status==PbStatus.online && rb.free_slots==3;
+
+    // Optional JCS slope & queue telemetry in TPU meta preserves JCS lexicographical order and pb_read v1 compatibility
+    cfg_sl:=base;
+    cfg_sl.slope=PbSlope.{present=true,decode_tok_per_s=190,marginal_itl_us=5271,prefill_queue_toks=2048,prefill_tok_per_s=64000};
+    r_sl:=tpu_beacon_content(cfg_sl,out[..]);
+    #assert r_sl.code==TpuBeaconCode.ok && r_sl.written>0;
+    body_sl:=cast(string)out[0..<r_sl.written];
+    #assert pb_find(body_sl,"\"chips\":4,\"decode_tok_per_s\":190,\"devices\":8,\"dspark\":true,\"ep\":8,\"hbm_gib\":768,\"marginal_itl_us\":5271,\"max_ctx\":20480,\"prefill_queue_toks\":2048,\"prefill_tok_per_s\":64000,\"spend_state\":\"ok\"");
+    tags_sl:[512]u8;
+    tn_sl:=json_raw(tags_sl[..],0,"[[\"d\",\"ergo-v7x-4\"],[\"t\",\"oa:pylon-beacon:v1\"],[\"x\",\"");
+    tn_sl=json_raw(tags_sl[..],tn_sl,PB_X);
+    tn_sl=json_raw(tags_sl[..],tn_sl,"\"],[\"expiration\",\"1791400300\"]]");
+    rd_sl:=pb_read(PB_KIND,TPU_TEST_PROVIDER,cast(string)tags_sl[0..<tn_sl],body_sl,PB_X);
+    #assert rd_sl.code==PbCode.ok && !rd_sl.spend_blocked && rd_sl.has_decode_tok_per_s && rd_sl.decode_tok_per_s==190;
+    #assert rd_sl.has_marginal_itl_us && rd_sl.marginal_itl_us==5271 && rd_sl.has_prefill_queue_toks && rd_sl.prefill_queue_toks==2048 && rd_sl.has_prefill_tok_per_s && rd_sl.prefill_tok_per_s==64000;
+
+    // Invalid slope telemetry when present is refused cleanly
+    bad_sl:=cfg_sl;bad_sl.slope.decode_tok_per_s=0;#assert tpu_beacon_content(bad_sl,out[..]).code==TpuBeaconCode.beacon;
+    bad_sl=cfg_sl;bad_sl.slope.marginal_itl_us=0;#assert tpu_beacon_content(bad_sl,out[..]).code==TpuBeaconCode.beacon;
+    bad_sl=cfg_sl;bad_sl.slope.prefill_queue_toks=-1;#assert tpu_beacon_content(bad_sl,out[..]).code==TpuBeaconCode.beacon;
+    bad_sl=cfg_sl;bad_sl.slope.prefill_tok_per_s=0;#assert tpu_beacon_content(bad_sl,out[..]).code==TpuBeaconCode.beacon;
+
+    // Raw C-export slope builder matches typed builder
+    rbs:=tpu_beacon_build_slope_raw(
+        cast(u8)TpuChip.v7x,8,1,8,8,20480,true,
+        pb_p[0..<np],pb_s[0..<ns],pb_l[0..<nl],
+        pb_d[0..<nd],1,1791380000,1791400000,300,4,1,600,3600,150000,
+        true,190,5271,2048,64000,out[..]
+    );
+    #assert rbs.code==TpuBeaconCode.ok && rbs.written>0 && pb_find(cast(string)out[0..<rbs.written],"\"marginal_itl_us\":5271");
 }
 
 #forall "spend guard utilization is monotonic across elapsed hours" hrs:0..<12 {
@@ -370,6 +401,10 @@ tpu_beacon_content :: (cfg:TpuBeaconConfig,out:[]u8)->TpuBeaconResult #effects(a
         res.code=TpuBeaconCode.beacon;
         return res;
     }
+    if cfg.slope.present && !pb_slope_ok(cfg.slope) {
+        res.code=TpuBeaconCode.beacon;
+        return res;
+    }
 
     hbm_gib:=(cfg.devices*spec.hbm_per_device_bytes)/(1024*1024*1024);
     mem_gb:=pb_memory_gb(hbm_gib);
@@ -379,13 +414,17 @@ tpu_beacon_content :: (cfg:TpuBeaconConfig,out:[]u8)->TpuBeaconResult #effects(a
     free_slots:=ifx sp.state==TpuSpendState.ok then cfg.total_slots-cfg.busy_slots else 0;
 
     // JCS-ordered meta object (keys strictly alphabetical).
-    meta_buf:[512]u8;
+    meta_buf:[768]u8;
     mn:=json_raw(meta_buf[..],0,"{\"backend\":\"psionic-tpu-zero-python\",\"budget_usd_cents\":");
     mn=json_write_int(meta_buf[..],mn,cfg.budget_cents);
     mn=json_raw(meta_buf[..],mn,",\"chip\":\"");
     mn=json_raw(meta_buf[..],mn,tpu_chip_name(chip));
     mn=json_raw(meta_buf[..],mn,"\",\"chips\":");
     mn=json_write_int(meta_buf[..],mn,chips);
+    if cfg.slope.present {
+        mn=json_raw(meta_buf[..],mn,",\"decode_tok_per_s\":");
+        mn=json_write_int(meta_buf[..],mn,cfg.slope.decode_tok_per_s);
+    }
     mn=json_raw(meta_buf[..],mn,",\"devices\":");
     mn=json_write_int(meta_buf[..],mn,cfg.devices);
     mn=json_raw(meta_buf[..],mn,",\"dspark\":");
@@ -394,8 +433,18 @@ tpu_beacon_content :: (cfg:TpuBeaconConfig,out:[]u8)->TpuBeaconResult #effects(a
     mn=json_write_int(meta_buf[..],mn,cfg.ep_ways);
     mn=json_raw(meta_buf[..],mn,",\"hbm_gib\":");
     mn=json_write_int(meta_buf[..],mn,hbm_gib);
+    if cfg.slope.present {
+        mn=json_raw(meta_buf[..],mn,",\"marginal_itl_us\":");
+        mn=json_write_int(meta_buf[..],mn,cfg.slope.marginal_itl_us);
+    }
     mn=json_raw(meta_buf[..],mn,",\"max_ctx\":");
     mn=json_write_int(meta_buf[..],mn,cfg.max_seq);
+    if cfg.slope.present {
+        mn=json_raw(meta_buf[..],mn,",\"prefill_queue_toks\":");
+        mn=json_write_int(meta_buf[..],mn,cfg.slope.prefill_queue_toks);
+        mn=json_raw(meta_buf[..],mn,",\"prefill_tok_per_s\":");
+        mn=json_write_int(meta_buf[..],mn,cfg.slope.prefill_tok_per_s);
+    }
     mn=json_raw(meta_buf[..],mn,",\"spend_state\":\"");
     mn=json_raw(meta_buf[..],mn,tpu_spend_state_name(sp.state));
     mn=json_raw(meta_buf[..],mn,"\",\"spend_usd_cents\":");
@@ -472,6 +521,66 @@ tpu_beacon_content :: (cfg:TpuBeaconConfig,out:[]u8)->TpuBeaconResult #effects(a
     res.hbm_gib=hbm_gib;
     res.free_slots=free_slots;
     return res;
+}
+
+tpu_beacon_build_slope_raw :: (
+    chip_tag:u8,
+    devices:int,
+    hosts:int,
+    tp_ways:int,
+    ep_ways:int,
+    max_seq:int,
+    dspark:bool,
+    provider:[]u8,
+    pylon:[]u8,
+    label:[]u8,
+    model_digest:[]u8,
+    generation:int,
+    since:int,
+    observed_at:int,
+    ttl:int,
+    total_slots:int,
+    busy_slots:int,
+    chip_hourly_cents:int,
+    elapsed_secs:int,
+    budget_cents:int,
+    has_slope:bool,
+    decode_tok_per_s:int,
+    marginal_itl_us:int,
+    prefill_queue_toks:int,
+    prefill_tok_per_s:int,
+    out:[]u8
+)->TpuBeaconResult #export_c #effects(all) {
+    cfg:=TpuBeaconConfig.{
+        chip_tag=chip_tag,
+        devices=devices,
+        hosts=hosts,
+        tp_ways=tp_ways,
+        ep_ways=ep_ways,
+        max_seq=max_seq,
+        dspark=dspark,
+        provider=cast(string)provider,
+        pylon=cast(string)pylon,
+        label=cast(string)label,
+        model_digest=cast(string)model_digest,
+        generation=generation,
+        since=since,
+        observed_at=observed_at,
+        ttl=ttl,
+        total_slots=total_slots,
+        busy_slots=busy_slots,
+        chip_hourly_cents=chip_hourly_cents,
+        elapsed_secs=elapsed_secs,
+        budget_cents=budget_cents,
+        slope=PbSlope.{
+            present=has_slope,
+            decode_tok_per_s=decode_tok_per_s,
+            marginal_itl_us=marginal_itl_us,
+            prefill_queue_toks=prefill_queue_toks,
+            prefill_tok_per_s=prefill_tok_per_s
+        }
+    };
+    return tpu_beacon_content(cfg,out);
 }
 
 tpu_beacon_build_raw :: (

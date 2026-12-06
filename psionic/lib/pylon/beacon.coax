@@ -11,12 +11,13 @@
 #authority;
 
 PbStatus :: enum u8 {online;draining;offline;}
-PbCode :: enum u8 {ok;kind;tags;marker;digest;json;version;field;provider;slug;label;status;times;expiration;class;slots;services;lanes;identity;settlement;pools;auth;}
+PbCode :: enum u8 {ok;kind;tags;marker;digest;json;version;field;provider;slug;label;status;times;expiration;class;slots;services;lanes;identity;settlement;pools;auth;meta;}
 PbClass :: struct {family:string;tier:string;memory_gb:int;}
 PbService :: struct {capability:string;model:string;lanes:[]string;offering:string;price:int=-1;}
-PbBeacon :: struct {provider:string;pylon:string;label:string;status:PbStatus;generation:int;since:int;observed_at:int;valid_until:int;hardware:PbClass;total:int;free:int;services:[]PbService;settlement:[]string;pools:[]string;meta:string;}
+PbSlope :: struct {present:bool;decode_tok_per_s:int;marginal_itl_us:int;prefill_queue_toks:int;prefill_tok_per_s:int;}
+PbBeacon :: struct {provider:string;pylon:string;label:string;status:PbStatus;generation:int;since:int;observed_at:int;valid_until:int;hardware:PbClass;total:int;free:int;services:[]PbService;settlement:[]string;pools:[]string;meta:string;slope:PbSlope;}
 PbAuth :: struct {owner:string;signature:string;}
-PbRead :: struct {code:PbCode;status:PbStatus;generation:int;since:int;observed_at:int;valid_until:int;total:int;free:int;services:int;decision:bool;executor:bool;validator:bool;training:bool;identity:string;pylon:string;family:string;tier:string;memory_gb:int;auth:bool;owner:string;auth_signature:string;}
+PbRead :: struct {code:PbCode;status:PbStatus;generation:int;since:int;observed_at:int;valid_until:int;total:int;free:int;services:int;decision:bool;executor:bool;validator:bool;training:bool;identity:string;pylon:string;family:string;tier:string;memory_gb:int;auth:bool;owner:string;auth_signature:string;spend_blocked:bool;has_decode_tok_per_s:bool;decode_tok_per_s:int;has_marginal_itl_us:bool;marginal_itl_us:int;has_prefill_queue_toks:bool;prefill_queue_toks:int;has_prefill_tok_per_s:bool;prefill_tok_per_s:int;}
 PbFresh :: enum u8 {fresh;future;stale;rollback;not_newer;}
 PbShow :: enum u8 {online;draining;offline;unknown;}
 PbHeld :: struct {present:bool;generation:int;observed_at:int;}
@@ -38,6 +39,9 @@ PB_SLUG :: 64;
 PB_SPACING :: 10;      // a relay may refuse a beacon sooner than this after the last
 PB_REFRESH_MIN :: 60;
 PB_REFRESH_MAX :: 240;
+PB_MAX_QUEUE_TOKS :: 16777216;
+PB_MAX_RATE_TOK_S :: 10000000;
+PB_MAX_ITL_US :: 600000000;
 
 // ---- fixtures: the chapter-24 Elephant pylon
 PB_KEY :: "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
@@ -373,15 +377,33 @@ pb_memory_gb :: (gb:int)->int #effects(all) {
 pb_memory_ok :: (gb:int)->bool #effects(all) {return pb_memory_gb(gb)==gb;}
 
 // ---- the writer
+pb_slope_ok :: (s:PbSlope)->bool #export_c #effects(all) {
+    return s.present && s.decode_tok_per_s>=1 && s.decode_tok_per_s<=PB_MAX_RATE_TOK_S
+        && s.marginal_itl_us>=1 && s.marginal_itl_us<=PB_MAX_ITL_US
+        && s.prefill_queue_toks>=0 && s.prefill_queue_toks<=PB_MAX_QUEUE_TOKS
+        && s.prefill_tok_per_s>=1 && s.prefill_tok_per_s<=PB_MAX_RATE_TOK_S;
+}
+pb_slope_meta :: (s:PbSlope,out:[]u8)->int #export_c #effects(all) {
+    if !pb_slope_ok(s) {return -1;}
+    n:=json_raw(out,0,"{\"decode_tok_per_s\":");n=json_write_int(out,n,s.decode_tok_per_s);
+    n=json_raw(out,n,",\"marginal_itl_us\":");n=json_write_int(out,n,s.marginal_itl_us);
+    n=json_raw(out,n,",\"prefill_queue_toks\":");n=json_write_int(out,n,s.prefill_queue_toks);
+    n=json_raw(out,n,",\"prefill_tok_per_s\":");n=json_write_int(out,n,s.prefill_tok_per_s);
+    return json_raw(out,n,"}");
+}
 pb_strings :: (out:[]u8,at:int,values:[]string)->int #effects(all) {
     n:=json_raw(out,at,"[");for i:0..<values.count {if i>0 {n=json_raw(out,n,",");}n=json_write_string(out,n,values[i]);}return json_raw(out,n,"]");
 }
-// The content, keys in JCS order. meta is the caller's JCS object or empty.
+// The content, keys in JCS order. meta is the caller's JCS object, b.slope, or empty.
 pb_content :: (b:PbBeacon,out:[]u8)->int #effects(all) {
     n:=json_raw(out,0,"{\"class\":{\"family\":");n=json_write_string(out,n,b.hardware.family);n=json_raw(out,n,",\"memory_gb\":");n=json_write_int(out,n,b.hardware.memory_gb);
     n=json_raw(out,n,",\"tier\":");n=json_write_string(out,n,b.hardware.tier);n=json_raw(out,n,"},\"generation\":");n=json_write_int(out,n,b.generation);
     n=json_raw(out,n,",\"label\":");n=json_write_string(out,n,b.label);
-    if b.meta.count!=0 {n=json_raw(out,n,",\"meta\":");n=json_raw(out,n,b.meta);}
+    if b.slope.present {
+        if b.meta.count!=0 {return -1;}
+        sb:[160]u8;sn:=pb_slope_meta(b.slope,sb[..]);if sn==-1 {return -1;}
+        n=json_raw(out,n,",\"meta\":");n=json_raw(out,n,cast(string)sb[0..<sn]);
+    } else if b.meta.count!=0 {n=json_raw(out,n,",\"meta\":");n=json_raw(out,n,b.meta);}
     n=json_raw(out,n,",\"observed_at\":");n=json_write_int(out,n,b.observed_at);n=json_raw(out,n,",\"pools\":");n=pb_strings(out,n,b.pools);
     n=json_raw(out,n,",\"provider\":");n=json_write_string(out,n,b.provider);n=json_raw(out,n,",\"pylon\":");n=json_write_string(out,n,b.pylon);
     n=json_raw(out,n,",\"requires\":[],\"services\":[");
@@ -501,6 +523,41 @@ pb_list :: (j:[]Json,t:int,most:int,slugs:bool)->bool #effects(all) {
     }
     return slugs || count>0;
 }
+pb_meta :: (j:[]Json,r:[]PbRead)->PbCode #effects(all) {
+    seen:=0;
+    while true {
+        t:=json_next(j);if t==JSON_OBJECT_END {break;}
+        if t!=JSON_STRING {return PbCode.json;}
+        key:=json_text(j);t=json_next(j);
+        if json_is(key,"decode_tok_per_s") {
+            v:=pb_uint(j,t);
+            if (seen&1)!=0 || v.value<1 || v.value>PB_MAX_RATE_TOK_S {return PbCode.meta;}
+            seen|=1;r[0].has_decode_tok_per_s=true;r[0].decode_tok_per_s=v.value;
+        } else if json_is(key,"marginal_itl_us") {
+            v:=pb_uint(j,t);
+            if (seen&2)!=0 || v.value<1 || v.value>PB_MAX_ITL_US {return PbCode.meta;}
+            seen|=2;r[0].has_marginal_itl_us=true;r[0].marginal_itl_us=v.value;
+        } else if json_is(key,"prefill_queue_toks") {
+            v:=pb_uint(j,t);
+            if (seen&4)!=0 || !v.ok || v.value>PB_MAX_QUEUE_TOKS {return PbCode.meta;}
+            seen|=4;r[0].has_prefill_queue_toks=true;r[0].prefill_queue_toks=v.value;
+        } else if json_is(key,"prefill_tok_per_s") {
+            v:=pb_uint(j,t);
+            if (seen&8)!=0 || v.value<1 || v.value>PB_MAX_RATE_TOK_S {return PbCode.meta;}
+            seen|=8;r[0].has_prefill_tok_per_s=true;r[0].prefill_tok_per_s=v.value;
+        } else if json_is(key,"spend_state") {
+            if (seen&16)!=0 || t!=JSON_STRING {return PbCode.meta;}
+            val:=json_text(j);
+            ok_st:=json_is(val,"ok");
+            dr_st:=json_is(val,"drain") || json_is(val,"stop");
+            if !ok_st && !dr_st {return PbCode.meta;}
+            r[0].spend_blocked=dr_st;seen|=16;
+        } else if pt_raw(j,t)=="" {
+            return PbCode.json;
+        }
+    }
+    return PbCode.ok;
+}
 pb_body :: (content:string,signer:string,r:[]PbRead)->PbCode #effects(all) {
     j:[1]Json;json_start(j[..],content);if json_next(j[..])!=JSON_OBJECT {return PbCode.json;}
     seen:=0;
@@ -536,7 +593,7 @@ pb_body :: (content:string,signer:string,r:[]PbRead)->PbCode #effects(all) {
         }
         else if f==14 {if !pb_list(j[..],t,PB_SETTLEMENTS,false) {return PbCode.settlement;}}
         else if f==15 {if !pb_list(j[..],t,PB_POOLS,true) {return PbCode.pools;}}
-        else {if t!=JSON_OBJECT || !json_skip(j[..]) {return PbCode.json;}}
+        else {if t!=JSON_OBJECT {return PbCode.json;}mc:=pb_meta(j[..],r);if mc!=PbCode.ok {return mc;}}
     }
     if json_next(j[..])!=JSON_END {return PbCode.json;}
     if (seen&16383)!=16383 {return PbCode.field;}
@@ -648,4 +705,108 @@ pb_valid_until :: (observed_at:int,ttl:int)->int #export_c #effects(all) {
     u3:=pb_case(u[..],"\"lanes\":[\"cj-decision\"],\"model\":\"elephant-1@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"","\"lanes\":[\"cj-training\"],\"model\":\"wasm-exec-unpinned\"");
     #assert pb_read(30200,PB_KEY,pb_tags_for(tags[..],u3,"1791400300",""),u3,PB_X).code==PbCode.identity;
     _ = bad_ex; _ = bad_ex2;
+}
+
+#test "optional JCS slope and queue telemetry in meta preserves v1 compatibility and bounds" {
+    lanes:[1]string;services:[1]PbService;settlement:[1]string;
+    b:=pb_fixture(lanes[..],services[..],settlement[..]);
+    out:[2048]u8;tags:[512]u8;
+
+    // Absent meta preserves 100% v1 reader fields (no slope flags, spend_blocked == false)
+    t0:=pb_tags_for(tags[..],PB_CONTENT,"1791400300","");
+    r0:=pb_read(30200,PB_KEY,t0,PB_CONTENT,PB_X);
+    #assert r0.code==PbCode.ok && !r0.spend_blocked;
+    #assert !r0.has_decode_tok_per_s && r0.decode_tok_per_s==0;
+    #assert !r0.has_marginal_itl_us && r0.marginal_itl_us==0;
+    #assert !r0.has_prefill_queue_toks && r0.prefill_queue_toks==0;
+    #assert !r0.has_prefill_tok_per_s && r0.prefill_tok_per_s==0;
+
+    // JCS writer for PbSlope emits exact alphabetical keys and round-trips through pb_read
+    s:=PbSlope.{present=true,decode_tok_per_s=190,marginal_itl_us=5271,prefill_queue_toks=0,prefill_tok_per_s=64000};
+    mb:[160]u8;mn:=pb_slope_meta(s,mb[..]);
+    #assert cast(string)mb[0..<mn]=="{\"decode_tok_per_s\":190,\"marginal_itl_us\":5271,\"prefill_queue_toks\":0,\"prefill_tok_per_s\":64000}";
+    #assert pb_slope_meta(s,mb[0..<40])==-1 && !pb_slope_ok(PbSlope.{present=false,decode_tok_per_s=1,marginal_itl_us=1,prefill_queue_toks=0,prefill_tok_per_s=1});
+
+    b.slope=s;
+    cn:=pb_content(b,out[..]);#assert cn>0;
+    body:=cast(string)out[0..<cn];
+    #assert pb_find(body,"\"label\":\"Studio GPU\",\"meta\":{\"decode_tok_per_s\":190,\"marginal_itl_us\":5271,\"prefill_queue_toks\":0,\"prefill_tok_per_s\":64000},\"observed_at\":");
+    ts:=pb_tags_for(tags[..],body,"1791400300","");
+    rs:=pb_read(30200,PB_KEY,ts,body,PB_X);
+    #assert rs.code==PbCode.ok && !rs.spend_blocked;
+    #assert rs.has_decode_tok_per_s && rs.decode_tok_per_s==190;
+    #assert rs.has_marginal_itl_us && rs.marginal_itl_us==5271;
+    #assert rs.has_prefill_queue_toks && rs.prefill_queue_toks==0;
+    #assert rs.has_prefill_tok_per_s && rs.prefill_tok_per_s==64000;
+
+    // Exact lower and upper scalar boundaries on PbSlope and pb_read
+    s_min:=PbSlope.{present=true,decode_tok_per_s=1,marginal_itl_us=1,prefill_queue_toks=0,prefill_tok_per_s=1};
+    #assert pb_slope_ok(s_min);
+    b.slope=s_min;cn=pb_content(b,out[..]);body=cast(string)out[0..<cn];
+    rmin:=pb_read(30200,PB_KEY,pb_tags_for(tags[..],body,"1791400300",""),body,PB_X);
+    #assert rmin.code==PbCode.ok && rmin.decode_tok_per_s==1 && rmin.marginal_itl_us==1 && rmin.prefill_queue_toks==0 && rmin.prefill_tok_per_s==1;
+    s_max:=PbSlope.{present=true,decode_tok_per_s=PB_MAX_RATE_TOK_S,marginal_itl_us=PB_MAX_ITL_US,prefill_queue_toks=PB_MAX_QUEUE_TOKS,prefill_tok_per_s=PB_MAX_RATE_TOK_S};
+    #assert pb_slope_ok(s_max);
+    b.slope=s_max;cn=pb_content(b,out[..]);body=cast(string)out[0..<cn];
+    rmax:=pb_read(30200,PB_KEY,pb_tags_for(tags[..],body,"1791400300",""),body,PB_X);
+    #assert rmax.code==PbCode.ok && rmax.decode_tok_per_s==PB_MAX_RATE_TOK_S && rmax.marginal_itl_us==PB_MAX_ITL_US && rmax.prefill_queue_toks==PB_MAX_QUEUE_TOKS && rmax.prefill_tok_per_s==PB_MAX_RATE_TOK_S;
+
+    // Dual meta + slope refused, invalid slope refused in pb_content
+    b_both:=b;b_both.meta="{\"x\":1}";#assert pb_content(b_both,out[..])==-1;
+    for k:0..<8 {
+        bad:=s_min;
+        if k==0 {bad.decode_tok_per_s=0;}
+        if k==1 {bad.decode_tok_per_s=PB_MAX_RATE_TOK_S+1;}
+        if k==2 {bad.marginal_itl_us=0;}
+        if k==3 {bad.marginal_itl_us=PB_MAX_ITL_US+1;}
+        if k==4 {bad.prefill_queue_toks=-1;}
+        if k==5 {bad.prefill_queue_toks=PB_MAX_QUEUE_TOKS+1;}
+        if k==6 {bad.prefill_tok_per_s=0;}
+        if k==7 {bad.prefill_tok_per_s=PB_MAX_RATE_TOK_S+1;}
+        #assert !pb_slope_ok(bad) && pb_slope_meta(bad,mb[..])==-1;
+        bb:=b;bb.slope=bad;#assert pb_content(bb,out[..])==-1;
+    }
+
+    // Spend state and nested unknown extension fields in meta (both forward and reverse key orders to prove independent bitmasks)
+    c:[2048]u8;
+    m_ok:=pb_case(c[..],"\"requires\":[]","\"requires\":[],\"meta\":{\"decode_tok_per_s\":50,\"extra_arr\":[1,2],\"extra_obj\":{\"a\":true},\"spend_state\":\"ok\"}");
+    rok:=pb_read(30200,PB_KEY,pb_tags_for(tags[..],m_ok,"1791400300",""),m_ok,PB_X);
+    #assert rok.code==PbCode.ok && !rok.spend_blocked && rok.has_decode_tok_per_s && rok.decode_tok_per_s==50;
+    m_rev:=pb_case(c[..],"\"requires\":[]","\"requires\":[],\"meta\":{\"spend_state\":\"ok\",\"prefill_tok_per_s\":200,\"prefill_queue_toks\":8,\"marginal_itl_us\":5000,\"decode_tok_per_s\":40}");
+    rrev:=pb_read(30200,PB_KEY,pb_tags_for(tags[..],m_rev,"1791400300",""),m_rev,PB_X);
+    #assert rrev.code==PbCode.ok && !rrev.spend_blocked && rrev.decode_tok_per_s==40 && rrev.marginal_itl_us==5000 && rrev.prefill_queue_toks==8 && rrev.prefill_tok_per_s==200;
+    m_dr:=pb_case(c[..],"\"requires\":[]","\"requires\":[],\"meta\":{\"spend_state\":\"drain\"}");
+    #assert pb_read(30200,PB_KEY,pb_tags_for(tags[..],m_dr,"1791400300",""),m_dr,PB_X).spend_blocked;
+    m_st:=pb_case(c[..],"\"requires\":[]","\"requires\":[],\"meta\":{\"spend_state\":\"stop\"}");
+    #assert pb_read(30200,PB_KEY,pb_tags_for(tags[..],m_st,"1791400300",""),m_st,PB_X).spend_blocked;
+
+    // Out-of-bounds, wrong types, duplicates, and malformed JSON inside meta
+    bad_metas:=[15]string.[
+        "\"meta\":{\"decode_tok_per_s\":0}",
+        "\"meta\":{\"decode_tok_per_s\":10000001}",
+        "\"meta\":{\"decode_tok_per_s\":1,\"decode_tok_per_s\":2}",
+        "\"meta\":{\"marginal_itl_us\":0}",
+        "\"meta\":{\"marginal_itl_us\":600000001}",
+        "\"meta\":{\"marginal_itl_us\":1,\"marginal_itl_us\":2}",
+        "\"meta\":{\"prefill_queue_toks\":-1}",
+        "\"meta\":{\"prefill_queue_toks\":\"0\"}",
+        "\"meta\":{\"prefill_queue_toks\":16777217}",
+        "\"meta\":{\"prefill_queue_toks\":0,\"prefill_queue_toks\":1}",
+        "\"meta\":{\"prefill_tok_per_s\":0}",
+        "\"meta\":{\"prefill_tok_per_s\":10000001}",
+        "\"meta\":{\"prefill_tok_per_s\":1,\"prefill_tok_per_s\":2}",
+        "\"meta\":{\"spend_state\":\"bad\"}",
+        "\"meta\":{\"spend_state\":1}"
+    ];
+    for bm:bad_metas {
+        full_m:[160]u8;fn:=json_raw(full_m[..],0,"\"requires\":[],");fn=json_raw(full_m[..],fn,bm);
+        #assert pb_code(pb_case(c[..],"\"requires\":[]",cast(string)full_m[0..<fn]))==PbCode.meta;
+    }
+    dup_sp:=pb_case(c[..],"\"requires\":[]","\"requires\":[],\"meta\":{\"spend_state\":\"ok\",\"spend_state\":\"ok\"}");
+    #assert pb_code(dup_sp)==PbCode.meta;
+    #assert pb_code(pb_case(c[..],"\"requires\":[]","\"requires\":[],\"meta\":7"))==PbCode.json;
+    #assert pb_code(pb_case(c[..],"\"requires\":[]","\"requires\":[],\"meta\":{1:2}"))==PbCode.json;
+    #assert pb_code(pb_case(c[..],"\"requires\":[]","\"requires\":[],\"meta\":{\"x\":}"))==PbCode.json;
+    #assert pb_code(pb_case(c[..],"\"requires\":[]","\"requires\":[],\"meta\":{\"x\":[1,]}"))==PbCode.json;
+    #assert pb_code(pb_case(c[..],"\"requires\":[]","\"requires\":[],\"meta\":{\"x\":{\"k\":}}"))==PbCode.json;
 }

@@ -2014,6 +2014,29 @@ C owns socket/lifecycle effects only; Coax owns the protocol and routing.
 Check scope and actual commands: `docs/verification/psionic-ch20-2026-10-30.md`;
 the host has its separate Mac/Linux sanitizer record.
 
+## Global Pylon DLB routing eliminates beacon herds and preserves prefix locality
+
+`psionic/lib/pylon/beacon.coax` and `psionic/lib/tpu/beacon.coax` (`#authority`)
+admit and emit optional JCS-ordered slope and queue telemetry inside NIP-PYLON
+`kind:30200` `meta` (`decode_tok_per_s`, `marginal_itl_us`, `prefill_queue_toks`,
+`prefill_tok_per_s`, and `spend_state`) while preserving full `pb_read` v1
+compatibility when absent; out-of-range, non-integer, or duplicate telemetry
+fields fail closed with `PbCode.meta`.
+
+`psionic/lib/fleet/dlb-route.coax` (`#authority`, zero allocation) scores
+eligible online, spend-admitted, ZDR/trust/geo/price-compliant Pylons by exact
+integer-microsecond Google DLB gradient cost plus network RTT and rolling strike
+penalties (`ceil((q_j + (P - hit_ij)) * 10^6 / R_prefill_j) + L_est * marginal_itl_j + 2 * tau_ij + Penalty_err_j`),
+crediting `hit_ij` from sticky session affinity or valid Chapter 192 salted
+block advertisements. Homogeneous pools draw two distinct peers from verified
+entropy (`DlbMode.p2c`); heterogeneous pools sample fixed-point Boltzmann
+weights (`DlbMode.softmax`) with a nonzero health-recovery probe floor, while
+`psionic/lib/fleet/runtime.coax` and `psionic/platform/fleet-host.c` retain
+`mf_fallback` exact-identity loopback fallback.
+Check: `./coax/bin/coax mutate psionic/lib/fleet/dlb-route.coax`,
+`./coax/bin/coax test psionic/tests/dlb-route-checks.coax`, and
+`psionic/check.sh --only mesh`.
+
 ## AdamW steps are admitted whole over a binary64 master copy
 
 `psionic/lib/optim/adamw.coax` (`cpu-adamw-v1`) keeps parameters and both

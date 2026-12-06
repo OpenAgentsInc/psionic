@@ -3,6 +3,7 @@
 // socket effects, argv, clocks and lifecycle only. Test/demo keys only.
 #import "Basic";
 #load "policy.coax";
+#load "dlb-route.coax";
 #load "discovery.coax";
 #load "service.coax";
 #load "../mesh/hooks.coax";
@@ -18,6 +19,7 @@ fh_argc :: ()->int #foreign #effects(all);
 fh_arg_len :: (i:int)->int #foreign #effects(all);
 fh_arg_byte :: (i:int,k:int)->int #foreign #effects(all);
 fh_now_s :: ()->int #foreign #effects(all);
+fh_now_us :: ()->int #foreign #effects(all);
 fh_stop :: ()->int #foreign #effects(all);
 fh_status :: (code:int)->int #foreign #effects(all);
 fh_listen :: (port:int)->int #foreign #effects(all);
@@ -35,7 +37,7 @@ FmRow :: struct {known:bool;provider:[64]u8;slug:[64]u8;slug_n:int;}
 Fm :: struct {
     quiet:bool;cfg:[1]FmConfig;key:[32]u8;me:[64]u8;signer:[1]NostrSignWork;ecdh:[1]EcdhScratch;
     conn:[1]RelayConn;r:[1]Relay;n42:[1]Nip42;gen:int;opened:int;next_connect:int;subscribed:bool;discovery_eose:bool;
-    peers:[32]MfPeer;rows:[32]FmRow;count:int;
+    peers:[32]MfPeer;dlb:[32]DlbPeer;rows:[32]FmRow;count:int;
     waiting:bool;active:int=-1;active_generation:int;request:[64]u8;request_n:int;attempt:int;deadline:int;started:int;
     jid:[64]u8;ack:int;answer:int;response:[FM_BUFFER]u8;response_n:int;
     storage:[1]SvTestPools;admitted:SvRequest;
@@ -127,7 +129,32 @@ fm_offer :: (f:[]Fm,e:NostrEvent,provider:string,tags:string,content:string) {
     if slot<0 {if f[0].count==MF_PEERS {return;}slot=f[0].count;f[0].count+=1;for i:0..<64 {f[0].rows[slot].provider[i]=provider[i];}for i:0..<b.pylon.count {f[0].rows[slot].slug[i]=b.pylon[i];}f[0].rows[slot].slug_n=b.pylon.count;f[0].rows[slot].known=true;}
     // A newer valid unsupported/paid/model-mismatched beacon becomes a
     // tombstone for the old route, preserving the held generation.
-    f[0].peers[slot]=MfPeer.{present=accepted,tried=f[0].peers[slot].tried,generation=b.generation,observed=b.observed_at,valid_until=b.valid_until,status=cast(int)b.status,free=b.free,identity=ifx accepted then f[0].cfg[0].identity else ""};
+    id_str:=ifx accepted then f[0].cfg[0].identity else "";
+    f[0].peers[slot]=MfPeer.{present=accepted,tried=f[0].peers[slot].tried,generation=b.generation,observed=b.observed_at,valid_until=b.valid_until,status=cast(int)b.status,free=b.free,identity=id_str};
+    has_slope:=b.has_decode_tok_per_s && b.has_marginal_itl_us && b.has_prefill_queue_toks && b.has_prefill_tok_per_s;
+    f[0].dlb[slot]=DlbPeer.{
+        present=accepted,
+        tried=f[0].dlb[slot].tried,
+        spend_blocked=b.spend_blocked,
+        has_slope=has_slope,
+        generation=b.generation,
+        observed=b.observed_at,
+        valid_until=b.valid_until,
+        status=cast(int)b.status,
+        free=b.free,
+        total=b.total,
+        hw_family=dlb_hw_family(b.family),
+        memory_gb=b.memory_gb,
+        price_msat=0,
+        prefill_queue_toks=b.prefill_queue_toks,
+        prefill_tok_per_s=b.prefill_tok_per_s,
+        decode_tok_per_s=b.decode_tok_per_s,
+        marginal_itl_us=b.marginal_itl_us,
+        tau_us=f[0].dlb[slot].tau_us,
+        strikes=f[0].dlb[slot].strikes,
+        identity=id_str,
+        profile=f[0].cfg[0].backend_profile
+    };
 }
 fm_answer_event :: (f:[]Fm,e:NostrEvent,provider:string,tags:string,content:string) {
     if !f[0].waiting || f[0].answer!=0 {return;}index:=f[0].active;row:=f[0].rows[index];
@@ -194,6 +221,26 @@ fm_poll :: (f:[]Fm,wait:int,text_allowed:bool,byte_limit:int)->int {
     return result;
 }
 fm_pump :: (f:[]Fm,wait:int) {ignored:=fm_poll(f,wait,true,RC_MSG_MAX);}
+fm_dlb_req :: (f:[]Fm,body_bytes:int,now_s:int)->DlbRequest {
+    p_toks:=ifx body_bytes>4 then body_bytes/4 else 1;
+    if p_toks>DLB_MAX_TOKENS {p_toks=DLB_MAX_TOKENS;}
+    return DlbRequest.{
+        now=now_s,
+        prompt_tokens=p_toks,
+        output_tokens_est=32,
+        max_price_msat=0,
+        identity=f[0].cfg[0].identity,
+        approved_profile=f[0].cfg[0].backend_profile
+    };
+}
+fm_draw_u64 :: (ok:[]bool)->u64 {
+    eb:[8]u8;
+    if !rc_draw(8,eb[..]) {ok[0]=false;return 0;}
+    ok[0]=true;
+    v:u64=0;
+    for i:0..<8 {v=(v<<8)|cast(u64)eb[i];}
+    return v;
+}
 // A route is warm only after this connection's authenticated history ended
 // and all presently buffered/ready text was drained, including withdrawals
 // queued immediately after EOSE. A partial frame is never an empty input.
@@ -205,7 +252,7 @@ fm_discover :: (f:[]Fm,discovery_end:int,end:int,seeking:bool)->bool {
         if result!=RC_NONE {return false;}
         empty:=f[0].conn[0].used==0 && !f[0].conn[0].rd[0].open;
         now:=cxsock_now_ms();ready:=md_ready(f[0].conn[0].h>=0,f[0].r[0].auth==RA_OK,f[0].subscribed,f[0].discovery_eose,empty);
-        eligible:=mf_choose(f[0].peers[0..<f[0].count],fh_now_s(),f[0].cfg[0].identity)>=0;
+        eligible:=dlb_choose(f[0].dlb[0..<f[0].count],fm_dlb_req(f,256,fh_now_s()),0).index>=0;
         if md_done(ready,eligible,seeking,now>=discovery_end) {return true;}
         if now>=discovery_end {return false;}
         wait:=discovery_end-now;if wait>20 {wait=20;}if wait>end-now {wait=end-now;}
@@ -241,14 +288,15 @@ fm_local :: (f:[]Fm,body:string,budget:int,out:[]u8)->MfResult {
 fm_dispatch :: (f:[]Fm,body:string,out:[]u8)->int {
     f[0].remote_completed=false;c:=f[0].cfg[0];begin:=cxsock_now_ms();end:=begin+c.timeout;discover_end:=begin+c.discover;
     if discover_end>end {discover_end=end;}
-    for i:0..<f[0].count {f[0].peers[i].tried=false;}
+    for i:0..<f[0].count {f[0].peers[i].tried=false;f[0].dlb[i].tried=false;}
     nonce:[16]u8;request:[32]u8;if !rc_draw(16,nonce[..]) {return sv_refusal(out,SvCode.internal);}id:=fm_hex(nonce[..],request[..]);for i:0..<id.count {f[0].request[i]=id[i];}f[0].request_n=id.count;
     attempt:=0;
     while cxsock_now_ms()<end && fh_stop()==0 {
         if !fm_discover(f,discover_end,end,true) {break;}
-        index:=mf_choose(f[0].peers[0..<f[0].count],fh_now_s(),c.identity);if index<0 {break;}
+        e_ok:[1]bool;ent:=fm_draw_u64(e_ok[..]);if !e_ok[0] {return sv_refusal(out,SvCode.internal);}
+        index:=dlb_choose(f[0].dlb[0..<f[0].count],fm_dlb_req(f,body.count,fh_now_s()),ent).index;if index<0 {break;}
         reserve:=ifx c.fallback_port>0 then 1000 else 0;left:=end-cxsock_now_ms()-reserve;if left<=0 {break;}
-        budget:=ifx left<c.attempt then left else c.attempt;until:=cxsock_now_ms()+budget;attempt+=1;f[0].peers[index].tried=true;
+        budget:=ifx left<c.attempt then left else c.attempt;until:=cxsock_now_ms()+budget;attempt+=1;f[0].peers[index].tried=true;f[0].dlb[index].tried=true;
         f[0].active=index;f[0].active_generation=f[0].peers[index].generation;f[0].started=fh_now_s();f[0].deadline=fh_now_s()+(budget+999)/1000;f[0].attempt=attempt;f[0].ack=0;f[0].answer=0;
         plain:[FM_BUFFER]u8;n:=mf_job(body,cast(string)f[0].request[0..<f[0].request_n],attempt,f[0].deadline,plain[..]);if n<0 {return sv_refusal(out,SvCode.internal);}
         row:=f[0].rows[index];provider:=cast(string)row.provider[..];payload:[FM_BUFFER]u8;m:=fm_seal(f,provider,cast(string)plain[0..<n],payload[..]);if m<0 {continue;}
@@ -262,12 +310,20 @@ fm_dispatch :: (f:[]Fm,body:string,out:[]u8)->int {
         // Sealing/signing can take time. Re-observe pending withdrawals and
         // re-admit the selected generation immediately before publication.
         if !fm_discover(f,discover_end,end,false) {break;}
-        selected:=f[0].peers[index];selected.tried=false;one:=[1]MfPeer.[selected];
-        if !md_budget(0,0,cxsock_now_ms(),until) || selected.generation!=f[0].active_generation || mf_choose(one[..],fh_now_s(),c.identity)!=0 {continue;}
-        f[0].waiting=true;
+        selected:=f[0].dlb[index];selected.tried=false;
+        if !md_budget(0,0,cxsock_now_ms(),until) || selected.generation!=f[0].active_generation || !dlb_score(selected,fm_dlb_req(f,body.count,fh_now_s())).eligible {continue;}
+        f[0].waiting=true;send_us:=fh_now_us();
         if !relay_conn_send(f[0].conn[..],cast(string)frame[0..<k]) {fm_drop(f);}else {while (f[0].answer==0 || f[0].ack==0) && f[0].answer>=0 && f[0].ack>=0 && cxsock_now_ms()<until && fh_stop()==0 {fm_pump(f,20);}}
         f[0].waiting=false;
-        if f[0].answer==1 && f[0].ack==1 && cxsock_now_ms()<=until && cxsock_now_ms()<=end {f[0].remote_completed=true;f[0].finished=fh_now_s();f[0].record_pending=c.mesh_checker.count>0 && fh_stop()==0;if !f[0].quiet {print("fleet: remote answer from % (% ms)\n",provider,cxsock_now_ms()-begin);}return sv_response(out,200,cast(string)f[0].response[0..<f[0].response_n]);}
+        if f[0].answer==1 && f[0].ack==1 && cxsock_now_ms()<=until && cxsock_now_ms()<=end {
+            done_us:=fh_now_us();
+            if send_us>=0 && done_us>=send_us {obs_tau:=(done_us-send_us)/2;if obs_tau<=DLB_MAX_TAU_US {f[0].dlb[index].tau_us=obs_tau;}}
+            f[0].dlb[index].strikes=0;
+            f[0].remote_completed=true;f[0].finished=fh_now_s();f[0].record_pending=c.mesh_checker.count>0 && fh_stop()==0;
+            if !f[0].quiet {print("fleet: remote answer from % (% ms)\n",provider,cxsock_now_ms()-begin);}
+            return sv_response(out,200,cast(string)f[0].response[0..<f[0].response_n]);
+        }
+        if f[0].dlb[index].strikes<DLB_MAX_STRIKES {f[0].dlb[index].strikes+=1;}
     }
     if fh_stop()!=0 {return sv_refusal(out,SvCode.busy);}
     left:=end-cxsock_now_ms();

@@ -105,6 +105,11 @@ int64_t fh_arg_byte(int64_t i, int64_t k) {
   return (unsigned char)fh_argv[i][k];
 }
 int64_t fh_now_s(void) { return (int64_t)time(NULL); }
+int64_t fh_now_us(void) {
+  struct timespec t;
+  if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) return -3;
+  return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
 int64_t fh_stop(void) { return fh_stopping ? 1 : 0; }
 int64_t fh_status(int64_t code) { fh_exit_status = (int)(code & 255); return 0; }
 int64_t fh_listen(int64_t port) {
@@ -196,6 +201,24 @@ static int fh_platform_args(int argc, char **argv) {
   argv[out] = NULL;
   return out;
 }
+
+#ifdef PSIONIC_FLEET_DLB_HEADER
+#include "dlb-route.h"
+/* Thin zero-policy C host bridge over Coax #authority dlb_choose, dlb_score,
+   and mf_fallback. All admission, Google DLB gradient scoring, Power-of-Two
+   Choices, Boltzmann cost falloff, and local fallback policy execute in Coax. */
+coax_t_DlbChoice fh_dlb_choose(coax_t_DlbPeer *peers, int64_t count,
+                               coax_t_DlbRequest req, uint64_t entropy) {
+  coax_v_t_DlbPeer view = { peers, count };
+  return dlb_choose(view, req, entropy);
+}
+coax_t_DlbScore fh_dlb_score(coax_t_DlbPeer peer, coax_t_DlbRequest req) {
+  return dlb_score(peer, req);
+}
+bool fh_local_fallback(bool configured, bool exact_identity, int64_t left_ms) {
+  return mf_fallback(configured, exact_identity, left_ms);
+}
+#endif
 
 int main(int argc, char **argv) {
   argc = fh_platform_args(argc, argv);

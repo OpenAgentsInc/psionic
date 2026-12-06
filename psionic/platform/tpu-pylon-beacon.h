@@ -35,6 +35,12 @@ struct TpuPylonTelemetryCfg {
     int64_t chip_hourly_cents = 0;
     int64_t budget_cents = 0;
     int64_t elapsed_offset_secs = 0;
+
+    bool has_slope = false;
+    int64_t decode_tok_per_s = 0;
+    int64_t marginal_itl_us = 0;
+    int64_t prefill_queue_toks = 0;
+    int64_t prefill_tok_per_s = 0;
 };
 
 static inline coax_v_u8 tpu_pylon_u8_view(const std::string &s) {
@@ -116,7 +122,7 @@ static inline bool tpu_pylon_build_beacon(
     coax_v_u8 out_v = { content_buf, (int64_t)sizeof(content_buf) };
     int64_t elapsed = tpu_pylon_elapsed_secs(cfg, now_unix);
 
-    out_res = tpu_beacon_build_raw(
+    out_res = tpu_beacon_build_slope_raw(
         cfg.chip_tag,
         cfg.devices,
         cfg.hosts,
@@ -137,6 +143,11 @@ static inline bool tpu_pylon_build_beacon(
         cfg.chip_hourly_cents,
         elapsed,
         cfg.budget_cents,
+        cfg.has_slope,
+        cfg.decode_tok_per_s,
+        cfg.marginal_itl_us,
+        cfg.prefill_queue_toks,
+        cfg.prefill_tok_per_s,
         out_v
     );
 
