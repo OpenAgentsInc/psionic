@@ -47,13 +47,14 @@ RrStatus :: enum u8 {ok;config;order;events;}
 RrRefusal :: enum u8 {none;shape;client;full;cold;}
 // affinity: the smallest predicted finish, counting cached blocks. least:
 // the same prediction, blind to the cache. round: the next replica in turn
-// with room.
-RrPolicy :: enum u8 {affinity;least;round;}
+// with room. sticky_spill: prefix-matching replica below sat_threshold_us,
+// spilling over by power-of-two-choices once saturated.
+RrPolicy :: enum u8 {affinity;least;round;sticky_spill;}
 RrPhase :: enum u8 {off;starting;ready;}
 // replicas: running at the start. depth: most requests waiting at one
 // replica. share: most requests one client may have queued or running.
 // events: the most event times a simulation may take.
-RrConfig :: struct {policy:RrPolicy;replicas:int;depth:int;clients:int;share:int;pages:PgConfig;events:int;}
+RrConfig :: struct {policy:RrPolicy;replicas:int;depth:int;clients:int;share:int;pages:PgConfig;events:int;sat_threshold_us:int;warmup_window_us:int;}
 RrRequest :: struct {client:int;arrive:int;prompt:int;output:int;}
 // One replica: its queue (request numbers, oldest first), the predicted
 // cost of what waits there, the request it is serving and when that ends,
@@ -211,6 +212,13 @@ RrReport :: struct {served:int;refused:int;hit:int;blocks:int;first:BnStats;late
     b:=q;b[0].client=-1;b[1].client=2;y:=rr_sim(cfg,sc,b[..],tok[..]);
     #assert y.status==RrStatus.ok && y.refused[1]==2 && y.fate[0].replica== -1 && y.fate[1].start== -1;
     x=s;x.on=false;x.floor=-1;#assert rr_sim(cfg,x,q[..],tok[..]).status==RrStatus.ok;
+    // Saturation threshold and warm-up window bounds.
+    c=cfg;c.warmup_window_us=-1;#assert rr_sim(c,sc,q[..],tok[..]).status==RrStatus.config;
+    c=cfg;c.warmup_window_us=0;#assert rr_sim(c,sc,q[..],tok[..]).status==RrStatus.ok;
+    c=cfg;c.sat_threshold_us=-1;#assert rr_sim(c,sc,q[..],tok[..]).status==RrStatus.config;
+    c=cfg;c.sat_threshold_us=0;#assert rr_sim(c,sc,q[..],tok[..]).status==RrStatus.ok;
+    c=cfg;c.policy=RrPolicy.sticky_spill;c.sat_threshold_us=0;#assert rr_sim(c,sc,q[..],tok[..]).status==RrStatus.config;
+    c.sat_threshold_us=1;#assert rr_sim(c,sc,q[..],tok[..]).status==RrStatus.ok;
 }
 // book:begin check-scale
 #test "the hand-worked autoscaler ticks" {
@@ -264,7 +272,7 @@ RrReport :: struct {served:int;refused:int;hit:int;blocks:int;first:BnStats;late
     #assert rr_refusal_name(RrRefusal.client)=="client over its share" && rr_refusal_name(RrRefusal.full)=="every queue full" && rr_refusal_name(RrRefusal.cold)=="no replica running or starting";
     #assert rr_why_name(RrWhy.steady)=="steady" && rr_why_name(RrWhy.floor)=="floor" && rr_why_name(RrWhy.load)=="load";
     #assert rr_why_name(RrWhy.cold)=="cold" && rr_why_name(RrWhy.budget)=="budget" && rr_why_name(RrWhy.delay)=="delay";
-    #assert rr_policy_name(RrPolicy.affinity)=="prefix affinity" && rr_policy_name(RrPolicy.least)=="least work" && rr_policy_name(RrPolicy.round)=="round robin";
+    #assert rr_policy_name(RrPolicy.affinity)=="prefix affinity" && rr_policy_name(RrPolicy.least)=="least work" && rr_policy_name(RrPolicy.round)=="round robin" && rr_policy_name(RrPolicy.sticky_spill)=="sticky spill";
     #assert rr_status_name(RrStatus.ok)=="ok" && rr_status_name(RrStatus.config)=="configuration or traffic out of bounds";
     #assert rr_status_name(RrStatus.order)=="arrivals out of order" && rr_status_name(RrStatus.events)=="event limit reached";
 }
@@ -369,6 +377,142 @@ RrReport :: struct {served:int;refused:int;hit:int;blocks:int;first:BnStats;late
 // book:end check-frozen
 
 // Independent checks (psionic/tests/serve-route-checks.coax).
+#test "sticky_spill routes to unsaturated prefix replica, spills by power-of-two choices, and honors warmup_window_us" {
+    f:=rrx_hand();cfg:=rrx_hand_config();tok:=rrx_hand_tok();
+    cfg.policy=RrPolicy.sticky_spill;cfg.sat_threshold_us=10000;
+    r:=RrRequest.{client=0,prompt=13,output=2};
+    // Replica 0 (2 cached blocks, wait 0 < 10,000) wins sticky while Replica 1 (3 cached blocks, wait 10,000) is saturated!
+    p:=rr_route(f[..],cfg,r,tok[..],0,rrx_held(0),2);
+    #assert p.refusal==RrRefusal.none && p.replica==0 && p.cached==2 && p.est==41421 && p.turn==2;
+    // Replica 0 (2 cached blocks, est=41,421) beats unsaturated Replica 1 when Replica 1 has fewer cached blocks (1 block, est=47,258):
+    // kills `sticky<0` -> `<=0` / `<1` mutations!
+    f1_less:=rrx_hand();mem_s:[1728]f64;
+    f1_less[1]=RrReplica.{phase=RrPhase.ready,running=-1,st=rr_cache(rr_store(cfg.pages),mem_s[..],tok[..],4,1).st};
+    p=rr_route(f1_less[..],cfg,r,tok[..],0,rrx_held(0),0);
+    #assert p.replica==0 && p.cached==2 && p.est==41421;
+    // Equal `est` tie between unsaturated prefix-matching Replicas 1 and 2 keeps lowest index 1 (`<` vs `<=`):
+    ftie:=[3]RrReplica.[
+        RrReplica.{phase=RrPhase.ready,running=-1,st=rr_store(cfg.pages)},
+        RrReplica.{phase=RrPhase.ready,running=-1,st=rr_cache(rr_store(cfg.pages),mem_s[..],tok[..],8,1).st},
+        RrReplica.{phase=RrPhase.ready,running=-1,st=rr_cache(rr_store(cfg.pages),mem_s[..],tok[..],8,1).st}];
+    p=rr_route(ftie[..],cfg,r,tok[..],0,rrx_held(0),0);
+    #assert p.replica==1 && p.cached==2 && p.est==41421;
+    // Raise sat_threshold_us to 5,001 with f[1].work = 5,000: Replica 1's 40,584 beats Replica 0's 41,421!
+    cfg.sat_threshold_us=5001;f[1].work=5000;
+    p=rr_route(f[..],cfg,r,tok[..],0,rrx_held(0),2);
+    #assert p.replica==1 && p.cached==3 && p.est==40584 && p.turn==2;
+    // Lower sat_threshold_us to 5,000 and make Replica 0 saturated too (work=5,000): both prefix replicas saturated,
+    // only unsaturated sibling Replica 2 is in unsat pool (nu=1) -> spills to idle Replica 2 and advances turn!
+    cfg.sat_threshold_us=5000;f[0].work=5000;
+    p=rr_route(f[..],cfg,r,tok[..],0,rrx_held(0),0);
+    #assert p.replica==2 && p.cached==0 && p.est==53095 && p.turn==1;
+    // When ALL replicas are saturated (nu=0), P2C samples across all candidates cand[0..<n] including cand[0]=0:
+    f_all_sat:=[3]RrReplica.[
+        RrReplica.{phase=RrPhase.ready,running=-1,work=5000,st=rr_store(cfg.pages)},
+        RrReplica.{phase=RrPhase.ready,running=-1,work=9000,st=rr_store(cfg.pages)},
+        RrReplica.{phase=RrPhase.ready,running=-1,work=9000,st=rr_store(cfg.pages)}];
+    p=rr_route(f_all_sat[..],cfg,r,tok[..],0,rrx_held(0),0);
+    #assert p.replica==0 && p.cached==0 && p.est==58095 && p.turn==1;
+    f[2].work=5000;
+    p=rr_route(f[..],cfg,r,tok[..],0,rrx_held(0),0);
+    #assert p.replica==1 && p.cached==3 && p.est==40584 && p.turn==1;
+    // Exact tie on P2C keeps primary sample `a`: make all 3 empty & idle -> turn=2 picks a=2 (not b=0)!
+    e3:=[3]RrReplica.[
+        RrReplica.{phase=RrPhase.ready,running=-1,st=rr_store(cfg.pages)},
+        RrReplica.{phase=RrPhase.ready,running=-1,st=rr_store(cfg.pages)},
+        RrReplica.{phase=RrPhase.ready,running=-1,st=rr_store(cfg.pages)}];
+    p=rr_route(e3[..],cfg,r,tok[..],0,rrx_held(0),2);
+    #assert p.replica==2 && p.cached==0 && p.est==53095 && p.turn==0;
+    // Single available candidate n=1 on spill returns cand[0] and advances turn!
+    e3[0].nq=2;e3[2].nq=2;
+    p=rr_route(e3[..],cfg,r,tok[..],0,rrx_held(0),2);
+    #assert p.replica==1 && p.turn==0;
+    // Sub-pool m=3 unsaturated out of 6 replicas at turn=4 (turn >= m):
+    // a = 4%3 = 1, turn/m = 1, b = (1 + 1 + 1)%3 = 0 -> replica 0 (lowest est) beats replica 1 and replica 2!
+    cfg6:=cfg;cfg6.replicas=6;
+    f6:=[6]RrReplica.[
+        RrReplica.{phase=RrPhase.ready,running=-1,work=100,st=rr_store(cfg6.pages)},
+        RrReplica.{phase=RrPhase.ready,running=-1,work=3000,st=rr_store(cfg6.pages)},
+        RrReplica.{phase=RrPhase.ready,running=-1,work=2000,st=rr_store(cfg6.pages)},
+        RrReplica.{phase=RrPhase.ready,running=-1,work=9000,st=rr_store(cfg6.pages)},
+        RrReplica.{phase=RrPhase.ready,running=-1,work=9000,st=rr_store(cfg6.pages)},
+        RrReplica.{phase=RrPhase.ready,running=-1,work=9000,st=rr_store(cfg6.pages)}];
+    p=rr_route(f6[..],cfg6,r,tok[..],0,rrx_held(0),4);
+    #assert p.replica==0 && p.turn==5;
+
+    // Warm-up concurrency cap (`warmup_window_us`): applies ONLY to RrPhase.ready replicas within warmup_window_us,
+    // NOT to RrPhase.starting replicas queuing ahead of ready_at!
+    wcfg:=rrx_hand_config();wcfg.warmup_window_us=500;
+    ws:=[2]RrReplica.[
+        RrReplica.{phase=RrPhase.starting,ready_at=1000,running=-1,nq=1,work=500,st=rr_store(wcfg.pages)},
+        RrReplica.{phase=RrPhase.off,running=-1,st=rr_store(wcfg.pages)}];
+    #assert rr_route(ws[..],wcfg,r,tok[..],0,rrx_held(0),0).replica==0;
+    wf:=[2]RrReplica.[
+        RrReplica.{phase=RrPhase.ready,ready_at=1000,running=-1,st=rr_store(wcfg.pages)},
+        RrReplica.{phase=RrPhase.off,running=-1,st=rr_store(wcfg.pages)}];
+    // Idle warming replica accepts 1 request at now=1499 (< 1500)
+    #assert rr_route(wf[..],wcfg,r,tok[..],1499,rrx_held(0),0).replica==0;
+    // With running=0 or nq=1 (< depth=2), warming replica refuses at now=1499, then accepts at exact boundary now=1500!
+    wf[0].running=0;wf[0].busy_until=2000;
+    #assert rr_route(wf[..],wcfg,r,tok[..],1499,rrx_held(0),0).refusal==RrRefusal.full;
+    #assert rr_route(wf[..],wcfg,r,tok[..],1500,rrx_held(0),0).replica==0;
+    wf[0].running=-1;wf[0].nq=1;wf[0].work=500;
+    #assert rr_route(wf[..],wcfg,r,tok[..],1499,rrx_held(0),0).refusal==RrRefusal.full;
+    #assert rr_route(wf[..],wcfg,r,tok[..],1500,rrx_held(0),0).replica==0;
+
+    // Initial replicas in rr_sim start already warm (ready_at = -warmup_window_us), while scaled-up cold replicas are capped!
+    sc:=RrScaler.{on=true,floor=1,budget=2,target=1,band=20,down=3,cold_us=10000,tick_us=10000};
+    scfg:=rrx_sim_config();scfg.replicas=1;scfg.depth=4;scfg.warmup_window_us=100000;
+    // Two simultaneous arrivals at t=0 on initial replica 0 both succeed (replica 0 is pre-warmed at t=0!)
+    sq:=[5]RrRequest.[
+        RrRequest.{arrive=0,prompt=8,output=4},
+        RrRequest.{arrive=0,prompt=8,output=4},
+        RrRequest.{arrive=20000,prompt=8,output=2},
+        RrRequest.{arrive=20000,prompt=8,output=2},
+        RrRequest.{arrive=20000,prompt=8,output=2}];
+    stok:[160]int;
+    sim:=rr_sim(scfg,sc,sq[..],stok[..]);
+    // At t=10,000 scaler starts replica 1 (ready_at=20,000); at t=20,000 replica 1 takes ONLY 1 request during warm-up!
+    #assert sim.status==RrStatus.ok && sim.refused[3]==0 && sim.fate[0].replica==0 && sim.fate[1].replica==0;
+    r1_cnt:=0;
+    for i:2..<5 {if sim.fate[i].replica==1 {r1_cnt+=1;}}
+    #assert r1_cnt==1;
+}
+#test "bursty shared-prefix agent traffic: sticky_spill + P2C strictly lowers P95 TTFT vs pure affinity and pure least" #steps 80000000 {
+    req:[133]RrRequest;tok:[4256]int;off:RrScaler;
+    for fam:0..<3 {
+        req[fam]=RrRequest.{client=fam,arrive=fam*100000,prompt=32,output=1};
+        for p:0..<32 {tok[fam*32+p]=ifx p<24 then (fam+1)*100+p else 50000+fam*32+p;}
+    }
+    for w:0..<65 {
+        fam:=w%3;t0:=400000+w*120000;
+        for sub:0..<2 {
+            i:=3+w*2+sub;
+            req[i]=RrRequest.{client=(w+sub)%4,arrive=t0+sub*1000,prompt=32,output=1};
+            for p:0..<32 {tok[i*32+p]=ifx p<24 then (fam+1)*100+p else 60000+i*32+p;}
+        }
+    }
+    base:=RrConfig.{policy=RrPolicy.affinity,replicas=6,depth=8,clients=4,share=16,events=RR_EVENTS};
+    base.pages=PgConfig.{page=4,dim=1};base.pages.cap[0]=16;
+    c_aff:=base;
+    c_lst:=base;c_lst.policy=RrPolicy.least;
+    c_stk:=base;c_stk.policy=RrPolicy.sticky_spill;c_stk.sat_threshold_us=15000;
+
+    s_aff:=rr_sim(c_aff,off,req[..],tok[..]);
+    s_lst:=rr_sim(c_lst,off,req[..],tok[..]);
+    s_stk:=rr_sim(c_stk,off,req[..],tok[..]);
+    #assert s_aff.status==RrStatus.ok && s_lst.status==RrStatus.ok && s_stk.status==RrStatus.ok;
+
+    r_aff:=rr_report(s_aff,req[..]);
+    r_lst:=rr_report(s_lst,req[..]);
+    r_stk:=rr_report(s_stk,req[..]);
+    #assert r_aff.refused==0 && r_lst.refused==0 && r_stk.refused==0;
+    // Pure affinity serializes 2-way agent bursts on single prefix owners (P95 TTFT = 55,012 us);
+    // pure least misses prefix caches across the 6-replica pool (P95 TTFT = 63,027 us);
+    // sticky_spill + P2C warms a second replica on the first burst and serves all subsequent bursts cached at P95 TTFT = 28,006 us!
+    #assert r_stk.first.p[2]==28006 && r_aff.first.p[2]>=55000 && r_lst.first.p[2]==63027;
+    #assert r_stk.first.p[2]<r_aff.first.p[2] && r_stk.first.p[2]<r_lst.first.p[2];
+}
 #forall "the router picks the brute-force best replica" seed:0..<200 #steps 400000000 {
     w:=rrx_fleet(seed);
     for pol:0..<3 {
@@ -376,6 +520,57 @@ RrReport :: struct {served:int;refused:int;hit:int;blocks:int;first:BnStats;late
         p:=rr_route(w.rep[..],c,w.req,w.tok[..],w.now,w.held,w.turn);b:=rrx_best(w.rep[..],c,w.req,w.tok[..],w.now,w.held,w.turn);
         #assert p.refusal==b.refusal && p.replica==b.replica && p.cached==b.cached && p.est==b.est && p.turn==b.turn;
     }
+}
+#forall "sticky_spill and warmup_window_us match the brute-force oracle" seed:0..<200 #steps 400000000 {
+    w:=rrx_fleet(seed);
+    c:=w.cfg;c.policy=RrPolicy.sticky_spill;c.sat_threshold_us=1+(seed%7)*5000;
+    if seed%3==1 {c.warmup_window_us=25000;}
+    p:=rr_route(w.rep[..],c,w.req,w.tok[..],w.now,w.held,w.turn);
+    b:=RrPick.{refusal=RrRefusal.shape,replica=-1,turn=w.turn};
+    ok:=w.req.client>=0 && w.req.client<c.clients && w.req.prompt>=1 && w.req.prompt<=32 && w.req.output>=1 && w.req.output<=64;
+    if ok {
+        if w.held[w.req.client]>=c.share {b.refusal=RrRefusal.client;}
+        else {
+            live:=0;for k:0..<w.rep.count {if w.rep[k].phase!=RrPhase.off {live+=1;}}
+            if live==0 {b.refusal=RrRefusal.cold;}
+            else {
+                b.refusal=RrRefusal.full;
+                cand:[8]int;unsat:[8]int;cached:[8]int;est:[8]int;n:=0;nu:=0;sticky:=-1;
+                for k:0..<w.rep.count {
+                    x:=w.rep[k];
+                    warm_cap:=x.phase==RrPhase.ready && w.now<x.ready_at+c.warmup_window_us && (x.running>=0 || x.nq>0);
+                    if x.phase==RrPhase.off || x.nq>=c.depth || warm_cap {continue;}
+                    wt:=x.work;
+                    if x.phase==RrPhase.starting {wt=wt+x.ready_at-w.now;}
+                    if x.running>=0 {wt=wt+x.busy_until-w.now;}
+                    cached[k]=pgx_brute_match(c.pages,x.st.node[..],0,w.tok[..],w.req.prompt);
+                    rows:=w.req.prompt-cached[k]*c.pages.page;
+                    est[k]=wt+(17792472+(rows-1)*1459182+(w.req.output-1)*17792472)/1000;
+                    cand[n]=k;n+=1;
+                    if wt<c.sat_threshold_us {
+                        unsat[nu]=k;nu+=1;
+                        if cached[k]>0 && (sticky<0 || est[k]<est[sticky]) {sticky=k;}
+                    }
+                }
+                if n>0 {
+                    if sticky>=0 {b=RrPick.{replica=sticky,cached=cached[sticky],est=est[sticky],turn=w.turn};}
+                    else {
+                        pool:=ifx nu>0 then unsat[0..<nu] else cand[0..<n];
+                        m:=pool.count;
+                        if m==1 {k:=pool[0];b=RrPick.{replica=k,cached=cached[k],est=est[k],turn=(w.turn+1)%w.rep.count};}
+                        else {
+                            i0:=w.turn%m;
+                            i1:=(i0+1+(w.turn/m+w.req.client)%(m-1))%m;
+                            ka:=pool[i0];kb:=pool[i1];
+                            kw:=ifx est[kb]<est[ka] then kb else ka;
+                            b=RrPick.{replica=kw,cached=cached[kw],est=est[kw],turn=(w.turn+1)%w.rep.count};
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #assert p.refusal==b.refusal && p.replica==b.replica && p.cached==b.cached && p.est==b.est && p.turn==b.turn;
 }
 #forall "the autoscaler stays within floor and budget, and never undoes itself at the same load" seed:0..<2000 #steps 20000000 {
     s:=rrx_scaler();h:=pgx_next(seed+77);
@@ -425,7 +620,9 @@ rr_wait :: (rep:[]RrReplica,k:int,now:int)->int #effects(all) {
 // Refuse a request outside the bounds or over its client's share (held: each
 // client's requests queued or running); otherwise take the replica, running or
 // starting with room in its queue, with the smallest predicted finish, the
-// lowest number on a tie. Round robin takes the first with room from turn.
+// lowest number on a tie. Round robin takes the first with room from turn;
+// sticky_spill keeps a prefix-matching replica below sat_threshold_us and
+// spills over by power-of-two-choices once saturated.
 rr_route :: (rep:[]RrReplica,cfg:RrConfig,r:RrRequest,tok:[]int,now:int,held:[8]int,turn:int)->RrPick #effects(all) {
     pick:=RrPick.{refusal=RrRefusal.shape,replica=-1,turn=turn};
     if r.client<0 || r.client>=cfg.clients || r.prompt<1 || r.prompt>PG_PROMPT || r.output<1 || r.output>RR_OUTPUT {return pick;}
@@ -433,10 +630,12 @@ rr_route :: (rep:[]RrReplica,cfg:RrConfig,r:RrRequest,tok:[]int,now:int,held:[8]
     if held[r.client]>=cfg.share {return pick;}
     pick.refusal=RrRefusal.cold;
     for k:0..<rep.count {if rep[k].phase!=RrPhase.off {pick.refusal=RrRefusal.full;}}
+    if pick.refusal==RrRefusal.cold {return pick;}
+    if cfg.policy==RrPolicy.sticky_spill {return rr_route_sticky_spill(rep,cfg,r,tok,now,turn);}
     for j:0..<rep.count {
         k:=j;
         if cfg.policy==RrPolicy.round {k=(turn+j)%rep.count;}
-        if rep[k].phase==RrPhase.off || rep[k].nq>=cfg.depth {continue;}
+        if !rr_room(rep[k],cfg,now) {continue;}
         c:=0;
         if cfg.policy==RrPolicy.affinity {c=pg_match(rep[k].st,0,tok,r.prompt).n;}
         e:=rr_wait(rep,k,now)+rr_cost(r.prompt,r.output,c*cfg.pages.page);
@@ -446,6 +645,36 @@ rr_route :: (rep:[]RrReplica,cfg:RrConfig,r:RrRequest,tok:[]int,now:int,held:[8]
     return pick;
 }
 // book:end route
+rr_room :: (x:RrReplica,cfg:RrConfig,now:int)->bool #effects(all) {
+    if x.phase==RrPhase.off || x.nq>=cfg.depth {return false;}
+    if x.phase==RrPhase.ready && now<x.ready_at+cfg.warmup_window_us && (x.running>=0 || x.nq>0) {return false;}
+    return true;
+}
+rr_route_sticky_spill :: (rep:[]RrReplica,cfg:RrConfig,r:RrRequest,tok:[]int,now:int,turn:int)->RrPick #effects(all) {
+    pick:=RrPick.{refusal=RrRefusal.full,replica=-1,turn=turn};
+    cand:[8]int;unsat:[8]int;cached:[8]int;est:[8]int;n:=0;nu:=0;sticky:=-1;
+    for k:0..<rep.count {
+        if !rr_room(rep[k],cfg,now) {continue;}
+        c:=pg_match(rep[k].st,0,tok,r.prompt).n;
+        w:=rr_wait(rep[..],k,now);
+        e:=w+rr_cost(r.prompt,r.output,c*cfg.pages.page);
+        cand[n]=k;cached[k]=c;est[k]=e;n+=1;
+        if w<cfg.sat_threshold_us {
+            unsat[nu]=k;nu+=1;
+            if c>0 && (sticky<0 || e<est[sticky]) {sticky=k;}
+        }
+    }
+    if n==0 {return pick;}
+    if sticky>=0 {return RrPick.{replica=sticky,cached=cached[sticky],est=est[sticky],turn=turn};}
+    pool:=ifx nu>0 then unsat[0..<nu] else cand[0..<n];
+    m:=pool.count;
+    if m==1 {k:=pool[0];return RrPick.{replica=k,cached=cached[k],est=est[k],turn=(turn+1)%rep.count};}
+    a:=turn%m;
+    b:=(a+1+(turn/m+r.client)%(m-1))%m;
+    ka:=pool[a];kb:=pool[b];
+    kw:=ifx est[kb]<est[ka] then kb else ka;
+    return RrPick.{replica=kw,cached=cached[kw],est=est[kw],turn=(turn+1)%rep.count};
+}
 
 // book:begin cache
 // An empty trie and free frames, as chapter 176 starts them.
@@ -505,7 +734,9 @@ rr_scale :: (c:RrScaler,o:RrLoad)->RrScale #effects(all) {
 rr_config_ok :: (c:RrConfig)->bool #effects(all) {
     g:=c.pages;
     if c.replicas<1 || c.replicas>RR_REPLICAS || c.depth<1 || c.depth>RR_DEPTH || c.clients<1 || c.clients>RR_CLIENTS || c.share<1 {return false;}
-    if c.events<1 || c.events>RR_EVENTS || g.page>PG_PAGE || g.dim<1 || g.dim>PG_DIM || g.hybrid {return false;}
+    if c.events<1 || c.events>RR_EVENTS || c.warmup_window_us<0 || c.sat_threshold_us<0 {return false;}
+    if c.policy==RrPolicy.sticky_spill && c.sat_threshold_us<1 {return false;}
+    if g.page>PG_PAGE || g.dim<1 || g.dim>PG_DIM || g.hybrid {return false;}
     // The device tier only, and room for a whole prompt of 32 positions.
     return g.cap[0]*g.page>=PG_PROMPT && g.cap[0]<=PG_TIER && g.cap[1]==0 && g.cap[2]==0;
 }
@@ -534,7 +765,7 @@ rr_sim :: (cfg:RrConfig,sc:RrScaler,reqs:[]RrRequest,tok:[]int)->RrSim #effects(
     if s.status!=RrStatus.ok {return s;}
     rep:[8]RrReplica;
     for k:0..<RR_REPLICAS {
-        rep[k]=RrReplica.{running=-1,st=rr_store(cfg.pages)};
+        rep[k]=RrReplica.{ready_at=-cfg.warmup_window_us,running=-1,st=rr_store(cfg.pages)};
         if k<cfg.replicas {rep[k].phase=RrPhase.ready;}
     }
     s.n=reqs.count;s.peak=cfg.replicas;
@@ -683,7 +914,7 @@ rr_refusal_name :: (r:RrRefusal)->string #effects(all) {
     return names[cast(int)r];
 }
 rr_why_name :: (w:RrWhy)->string #effects(all) {names:=[6]string.["steady","floor","load","cold","budget","delay"];return names[cast(int)w];}
-rr_policy_name :: (p:RrPolicy)->string #effects(all) {names:=[3]string.["prefix affinity","least work","round robin"];return names[cast(int)p];}
+rr_policy_name :: (p:RrPolicy)->string #effects(all) {names:=[4]string.["prefix affinity","least work","round robin","sticky spill"];return names[cast(int)p];}
 rr_status_name :: (s:RrStatus)->string #effects(all) {
     names:=[4]string.["ok","configuration or traffic out of bounds","arrivals out of order","event limit reached"];
     return names[cast(int)s];

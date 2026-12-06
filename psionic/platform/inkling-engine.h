@@ -12,6 +12,7 @@
 #define PSIONIC_INKLING_ENGINE_H
 #include <stddef.h>
 #include <stdint.h>
+#include "l3-cache.h"
 
 typedef struct InkSession InkSession;
 
@@ -100,6 +101,18 @@ void ink_prefix_save(InkSession *s, const int32_t *tokens, int n_tokens, int sav
 int  ink_prefix_restore(InkSession *s, const int32_t *tokens, int n_tokens);
 void ink_session_set_cache_policy(InkSession *s, uint64_t req_salt_id, int64_t now_ms, int64_t ttl_ms, int zdr_mode);
 int  ink_prefix_sweep_expired(InkSession *s, int64_t now_ms);
+void     ink_session_set_l3_active(InkSession *s, int l3_active);
+uint64_t ink_session_l3_quant_profile(const InkSession *s);
+int      ink_l3_commit_session(InkSession *s, PsionicL3Store *store,
+                               const uint8_t model_sha32[32], uint64_t salt_id,
+                               const uint8_t enc_key32[32], int cache_prompt,
+                               const int32_t *tokens, int n_tokens,
+                               int prev_ckpt_tokens, int is_sys_prefix, int has_logits);
+int      ink_l3_restore_session(InkSession *s, PsionicL3Store *store,
+                                const uint8_t model_sha32[32], uint64_t salt_id,
+                                const uint8_t enc_key32[32], int cache_prompt,
+                                const int32_t *req_tokens, int req_n_tokens,
+                                int *out_restored_tokens);
 /* Optional predicted-output token buffer (Cursor Instant Apply / OpenAI Predicted Outputs) for
    zero-cost exact speculative drafting during file rewrites. Pass tokens=NULL or n_tokens=0 to clear. */
 void ink_set_prediction(InkSession *s, const int32_t *tokens, int n_tokens);

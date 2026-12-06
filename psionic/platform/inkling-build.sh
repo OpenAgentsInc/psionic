@@ -69,6 +69,7 @@ cflags=(-mmacosx-version-min=14.0 -O2 -ffp-contract=off -fno-fast-math -Wall -We
 pids=()
 /usr/bin/clang -fobjc-arc -mmacosx-version-min=14.0 -O2 -I"$here" -c "$here/metal-host.m" -o "$out/obj/metal-host.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/inkling-gguf.c" -o "$out/obj/inkling-gguf.o" & pids+=($!)
+/usr/bin/clang -std=c11 "${cflags[@]}" -Werror -c "$here/l3-cache.c" -o "$out/obj/l3-cache.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/inkling-metal.c" -o "$out/obj/inkling-metal.o" & pids+=($!)
 /usr/bin/clang -std=c11 -mmacosx-version-min=14.0 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/json-schema.c" -o "$out/obj/json-schema.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/inkling-serve.c" -o "$out/obj/inkling-serve.o" & pids+=($!)
@@ -77,11 +78,11 @@ for p in "${pids[@]}"; do wait "$p"; done
 
 pids=()
 /usr/bin/clang -mmacosx-version-min=14.0 -O2 \
-  "$out/obj/metal-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-metal.o" "$out/obj/json-schema.o" "$out/obj/inkling-serve.o" \
+  "$out/obj/metal-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-metal.o" "$out/obj/json-schema.o" "$out/obj/l3-cache.o" "$out/obj/inkling-serve.o" \
   -framework Metal -framework Foundation -lm -lpthread -o "$out/psionic-inkling-serve" & pids+=($!)
 /usr/bin/clang -mmacosx-version-min=14.0 -O2 \
-  "$out/obj/metal-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-metal.o" "$out/obj/inkling-cli.o" \
-  -framework Metal -framework Foundation -lm -o "$out/psionic-inkling-cli" & pids+=($!)
+  "$out/obj/metal-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-metal.o" "$out/obj/json-schema.o" "$out/obj/l3-cache.o" "$out/obj/inkling-cli.o" \
+  -framework Metal -framework Foundation -lm -lpthread -o "$out/psionic-inkling-cli" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 echo "built $out/psionic-inkling-serve, $out/psionic-inkling-cli, and $out/inkling-kernels.metal"

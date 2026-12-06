@@ -2430,3 +2430,50 @@ checkpoints lacking `chat_template` (`OlmicroShipStatus.base_model_chat_refused`
   overlap) and verifies all `pilot-v1` shards (`38/38` SFT, `53/53` GSPO, `8/8` batch0)
   through `td_coalesce_dag`, Ch 136 token-only `td_audit_token_mask` (`check_proto_mask = true`),
   and `pd_pack_sequences` (`0` benchmark leaks, `0` hygiene or `<privileged_hint>` leaks).
+
+## Skip-DRAM (`L1 <-> L3`) Chunked NVMe/GCS Hybrid State Cache, SSD `P/E` Endurance Guard, & Sticky-Until-Saturated Routing (`psionic#1196`, IR4)
+
+- **Chained `2,048`-token block planner & SSD `P/E` endurance guard (`psionic/lib/l3-cache.coax`, `#authority`, 0 surviving mutants)**:
+  `l3_hash_block` / `l3_hash_chain` compute chained salted SHA-256 block digests
+  `block_id[k] = SHA256(model_weights_sha256 || quant_profile || tenant_salt || block_id[k-1] || tokens[k*2048 ..< (k+1)*2048])`
+  so identical prefixes deduplicate safely within a tenant while isolating cross-tenant,
+  cross-model, and cross-quantization states. `l3_admit_write` and the 432-byte
+  SHA-256-authenticated 24-hour rolling ring (`PSL3RNG1`, `l3_ring_pack` / `l3_ring_unpack` /
+  `l3_ring_record_write`) enforce `--l3-max-gib` (`8 GiB` Desktop, `64 GiB` Pylon) with LRU
+  block eviction (`l3_pick_lru_victim`) and `--l3-max-write-gib-per-day` (`32 GiB/day`
+  Desktop, `0` = unbounded cloud `tmpfs`/GCS), refusing writes on `--zdr`, `cache_prompt: false`,
+  newly stepped tokens `< 2,048` (except shared system/tool prefixes `>= 512` written once),
+  or rolling-24h `P/E` cap exhaustion. `l3_pick_sidecar_prune` retains the system-prompt
+  sidecar plus the `2` most recent turn sidecars per conversation, automatically pruning
+  superseded intermediate recurrent snapshots without rewriting append-only `.l3b` blocks.
+  Mutation audit: `508 mutants, 500 killed, 0 survived, 8 marked equivalent`.
+- **Skip-DRAM `L1 <-> L3` (`cap[1] = 0`) streaming runtime (`psionic/platform/l3-cache.{h,c}`, `psionic/platform/deepseek-l3-state.h`)**:
+  Streams `.l3b` `2,048`-token blocks and `.l3s` recurrent/window boundary sidecars directly
+  between `L1` GPU/TPU buffers and `L3` NVMe/`tmpfs`/remote `gs://` (`tpu-gcs-peer.c` parallel
+  HTTP `Range:`) with zero host DRAM `L2` cache pool (`cap[1] = 0`) and full `IR1` `PSQ4ENC2`
+  4,096-byte streaming XChaCha20-Poly1305 AEAD support (wiping partial `L1` spans to zero on
+  any tag mismatch). Wired via `--l3-cache-dir`, `--l3-max-gib`, and `--l3-max-write-gib-per-day`
+  across `qwen4-serve`, `inkling-serve`, `deepseek-tpu-serve`, and `ergo-tpu-serve`.
+- **Sticky-until-saturated + power-of-two spillover & warm-up routing (`psionic/lib/serve-route.coax`, `#authority`, 0 surviving mutants)**:
+  `RrPolicy.sticky_spill` routes requests to the longest-prefix-matching replica while its
+  predicted queue delay `< sat_threshold_us` and spills saturated shared-prefix bursts onto
+  unsaturated sibling replicas via deterministic power-of-two-choices (`P2C`). `warmup_window_us`
+  caps newly joined `RrPhase.ready` replicas (`ready_age_us < warmup_window_us`) at `inflight < 1`
+  until warmed. Under 133-request bursty 2-way parallel subagent shared-prefix traffic across
+  `6` replicas, `sticky_spill` + `P2C` achieves **`P95 TTFT = 28,006 us`** vs `>= 55,000 us`
+  for pure `affinity` and `63,027 us` for pure `least`. Mutation audit (`--changed origin/main`):
+  `368 mutants, 368 killed, 0 survived`.
+- **32K+ Kill + Cold-Restart `< 1.2 s` Bit-Exactness Receipts (`psionic/tests/ir4_l3_cache_test.cc`, `psionic/tests/ir4_live_metal_32k_gate.py`)**:
+  - `psionic-qwen4-serve` (`Qwen4-35B-A3B-Q4_K_M` + MTP `K=2` on Apple M5 Max): `32,945`
+    cached tokens (`16 × 2,048` blocks + GDN-30/QSA-11/PLE/MTP sidecar) restored after `kill -9`
+    + cold restart in **`125.922 ms`** (`< 1,200 ms`), `248,320` full-vocab `float32` logits
+    bit-exact (`memcmp == 0`, `cosine == 1.00000000`, `max_abs_diff == 0.0`).
+  - `psionic-inkling-serve` (`Inkling-2-Mini-IQ4_NL` + DSpark on Apple M5 Max): `32,418`
+    cached tokens (`15 × 2,048` blocks + SWA-512/DSpark sidecar) restored after `kill -9` +
+    cold restart in **`160.107 ms`** (`< 1,200 ms`), `201,024` full-vocab `float32` logits
+    bit-exact (`memcmp == 0`, `cosine == 1.00000000`, `max_abs_diff == 0.0`).
+  - `deepseek-tpu-serve` (`Ds41L3StateEngine` `[2,8,14,20]` `FP4` `288 B/row` + `68 B/row`
+    Indexer + `128`-window `FP8` + `comp_carry` + `EgHistory` + `DSpark` under `-Wall -Wextra -Werror -fsanitize=address,undefined`):
+    `32,768` cached tokens (`16 × 2,048` blocks) restored cold in **`221.10 ms`** (local NVMe)
+    and **`614.17 ms`** (stateless HTTP `Range:` DPA pull), `129,280` logits bit-exact
+    (`memcmp == 0`, `cosine == 1.00000000`, `max_abs_diff == 0.0`).

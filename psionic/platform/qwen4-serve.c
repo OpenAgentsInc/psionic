@@ -802,6 +802,8 @@ typedef struct {
     uint64_t              ws_drafter_salt_id;
     int64_t               ws_drafter_expires_ms;
     const char           *exec_modules_dir;
+    PsionicL3Store       *l3_store;
+    uint8_t               l3_model_sha32[32];
 } ServerState;
 
 /* ---- Disk-Persisted Mmap Prefix Snapshot (.q4p) Helpers ---- */
@@ -891,6 +893,39 @@ Q4_WEAK_HOOK int qwen4_prefix_load_mmap(Qwen4Session *s, const char *path, int32
     return -1;
 }
 #endif /* QWEN4_CUSTOM_CACHE_HOOKS */
+
+#ifndef QWEN4_CUSTOM_L3_HOOKS
+Q4_WEAK_HOOK void qwen4_session_set_l3_skip_dram(Qwen4Session *s, int skip_dram_kv) {
+    (void)s;
+    (void)skip_dram_kv;
+}
+
+Q4_WEAK_HOOK uint64_t qwen4_session_l3_quant_profile(const Qwen4Session *s) {
+    (void)s;
+    return 0ULL;
+}
+
+Q4_WEAK_HOOK int qwen4_l3_commit_session(Qwen4Session *s, PsionicL3Store *store,
+                                         const uint8_t model_sha32[32], uint64_t salt_id,
+                                         const uint8_t enc_key32[32], int cache_prompt,
+                                         const int32_t *tokens, int n_tokens,
+                                         int prev_ckpt_tokens, int is_sys_prefix) {
+    (void)s; (void)store; (void)model_sha32; (void)salt_id; (void)enc_key32;
+    (void)cache_prompt; (void)tokens; (void)n_tokens; (void)prev_ckpt_tokens; (void)is_sys_prefix;
+    return -1;
+}
+
+Q4_WEAK_HOOK int qwen4_l3_restore_session(Qwen4Session *s, PsionicL3Store *store,
+                                          const uint8_t model_sha32[32], uint64_t salt_id,
+                                          const uint8_t enc_key32[32], int cache_prompt,
+                                          const int32_t *req_tokens, int req_n_tokens,
+                                          int *out_restored_tokens) {
+    (void)s; (void)store; (void)model_sha32; (void)salt_id; (void)enc_key32;
+    (void)cache_prompt; (void)req_tokens; (void)req_n_tokens;
+    if (out_restored_tokens) *out_restored_tokens = 0;
+    return -1;
+}
+#endif /* QWEN4_CUSTOM_L3_HOOKS */
 
 static uint64_t compute_tenant_snap_key_hash(const ServerState *sv, uint64_t salt_id,
                                              const int32_t *tokens, int n_tokens) {
@@ -2039,10 +2074,14 @@ static void handle_health(ServerState *sv, int fd) {
     buf_add_json_str(&b, bn, strlen(bn));
     buf_adds(&b, ",\"model\":");
     buf_add_json_str(&b, sv->model_id, strlen(sv->model_id));
+    PsionicL3Stats l3s;
+    psionic_l3_get_stats(sv->l3_store, &l3s);
     buf_addf(&b, ",\"engine_busy\":%s,\"prefix_slots\":%d,\"mtp_ready\":%s,\"vision_ready\":%s,"
                  "\"max_ctx\":%d,\"allocated_mb\":%" PRId64 ",\"ple_mmap_mb\":%" PRId64
                  ",\"aborted_requests\":%" PRId64 ",\"workspace_files\":%d,\"workspace_tokens\":%d"
-                 ",\"zdr\":%s,\"cache_ttl_sec\":%d,\"disk_cache_encrypted\":%s}",
+                 ",\"zdr\":%s,\"cache_ttl_sec\":%d,\"disk_cache_encrypted\":%s"
+                 ",\"l3_enabled\":%s,\"l3_hits_tokens\":%" PRIu64 ",\"l3_blocks_written\":%" PRIu64
+                 ",\"l3_blocks_deduped\":%" PRIu64 ",\"l3_last_restore_ms\":%.3f,\"l3_last_restored_tokens\":%d}",
              busy ? "true" : "false",
              sv->prefix_slots,
              sv->mtp_ready ? "true" : "false",
@@ -2055,7 +2094,13 @@ static void handle_health(ServerState *sv, int fd) {
              wtoks,
              sv->zdr_mode ? "true" : "false",
              sv->cache_ttl_sec,
-             sv->encrypt_disk_cache ? "true" : "false");
+             sv->encrypt_disk_cache ? "true" : "false",
+             sv->l3_store ? "true" : "false",
+             (uint64_t)l3s.hits_tokens,
+             (uint64_t)l3s.blocks_written,
+             (uint64_t)l3s.blocks_deduped,
+             l3s.last_restore_ms,
+             l3s.last_restored_tokens);
     send_json_resp(fd, 200, "OK", b.data, b.len);
     buf_free(&b);
 }
@@ -3072,6 +3117,21 @@ static void handle_inference(ServerState *sv, int fd,
     int cached_toks = 0;
     if (imgs.count == 0 && cache_prompt) {
         cached_toks = qwen4_prefix_restore(sv->sess, pp.ids, pp.n_ids);
+        if (cached_toks == 0 && sv->l3_store) {
+            int l3_restored = 0;
+            if (qwen4_l3_restore_session(sv->sess, sv->l3_store, sv->l3_model_sha32,
+                                         req_tc.salt_id, sv->encrypt_disk_cache ? req_tc.enc_key : NULL,
+                                         cache_prompt, pp.ids, pp.n_ids, &l3_restored) == PSIONIC_L3_OK &&
+                l3_restored > 0) {
+                cached_toks = l3_restored;
+                qwen4_ws_drafter_ingest_session(&sv->ws_drafter, pp.ids, cached_toks);
+                PsionicL3Stats l3s;
+                psionic_l3_get_stats(sv->l3_store, &l3s);
+                fprintf(stderr, "[psionic-qwen4-serve] L3 skip-DRAM restored %d/%d tokens in %.2f ms\n",
+                        cached_toks, pp.n_ids, l3s.last_restore_ms);
+                fflush(stderr);
+            }
+        }
         if (cached_toks == 0 && !sv->zdr_mode && sv->prefix_cache_dir[0]) {
             char disk_cand[640];
             uint64_t th_full = compute_tenant_snap_key_hash(sv, req_tc.salt_id, pp.ids, pp.n_ids);
@@ -3094,6 +3154,12 @@ static void handle_inference(ServerState *sv, int fd,
         /* Snapshot resident >0 session into LRU cache before cache_prompt:false wipes GPU KV! */
         qwen4_prefix_preserve_resident(sv->sess);
         qwen4_session_reset(sv->sess);
+        if (imgs.count == 0 && sv->l3_store && !cache_prompt) {
+            int dummy_rest = 0;
+            (void)qwen4_l3_restore_session(sv->sess, sv->l3_store, sv->l3_model_sha32,
+                                           req_tc.salt_id, sv->encrypt_disk_cache ? req_tc.enc_key : NULL,
+                                           0, pp.ids, pp.n_ids, &dummy_rest);
+        }
     }
 
     int to_prefill = (imgs.count > 0) ? pp.n_ids : (pp.n_ids - cached_toks);
@@ -3142,6 +3208,15 @@ static void handle_inference(ServerState *sv, int fd,
                 if (pf_rc == 0) {
                     qwen4_prefix_save(sv->sess, pp.ids, sys_len);
                     (void)persist_prefix_snapshot_for_tenant(sv, &req_tc, pp.ids, sys_len);
+                    if (sv->l3_store && sys_len >= PSIONIC_L3_SYS_MIN_TOKENS) {
+                        int prev_l3 = psionic_l3_query_committed_prefix(
+                            sv->l3_store, sv->l3_model_sha32, qwen4_session_l3_quant_profile(sv->sess),
+                            req_tc.salt_id, sv->encrypt_disk_cache ? req_tc.enc_key : NULL,
+                            pp.ids, sys_len, NULL);
+                        (void)qwen4_l3_commit_session(sv->sess, sv->l3_store, sv->l3_model_sha32,
+                                                      req_tc.salt_id, sv->encrypt_disk_cache ? req_tc.enc_key : NULL,
+                                                      cache_prompt, pp.ids, sys_len, prev_l3, 1);
+                    }
                     pf_rc = qwen4_prefill(sv->sess, pp.ids + sys_len, pp.n_ids - sys_len, 1);
                 }
             } else {
@@ -3207,6 +3282,20 @@ static void handle_inference(ServerState *sv, int fd,
 
     if (imgs.count == 0) {
         qwen4_ws_drafter_ingest_session(&sv->ws_drafter, pp.ids, pp.n_ids);
+    }
+    if (!sv->zdr_mode) {
+        const char *dump_lg_path = getenv("PSIONIC_TEST_DUMP_LOGITS_PATH");
+        if (dump_lg_path && dump_lg_path[0]) {
+            const float *lg = qwen4_logits(sv->sess);
+            int vsz = qwen4_session_vocab_size(sv->sess);
+            if (lg && vsz > 0) {
+                FILE *lfp = psionic_fopen_0600_write(dump_lg_path);
+                if (lfp) {
+                    (void)fwrite(lg, sizeof(float), (size_t)vsz, lfp);
+                    fclose(lfp);
+                }
+            }
+        }
     }
 
     Qwen4StreamParser sp;
@@ -3657,6 +3746,17 @@ static void handle_inference(ServerState *sv, int fd,
                                 int base = qwen4_prefix_restore(sv->sess, canon_full, pp.n_ids);
                                 if (qwen4_prefill(sv->sess, canon_full + base, canon_total - base, 1) == 0) {
                                     qwen4_prefix_save(sv->sess, canon_full, canon_total);
+                                    if (sv->l3_store) {
+                                        int prev_l3 = psionic_l3_query_committed_prefix(
+                                            sv->l3_store, sv->l3_model_sha32, qwen4_session_l3_quant_profile(sv->sess),
+                                            req_tc.salt_id, sv->encrypt_disk_cache ? req_tc.enc_key : NULL,
+                                            canon_full, canon_total, NULL);
+                                        if (cached_toks > prev_l3) prev_l3 = cached_toks;
+                                        (void)qwen4_l3_commit_session(
+                                            sv->sess, sv->l3_store, sv->l3_model_sha32,
+                                            req_tc.salt_id, sv->encrypt_disk_cache ? req_tc.enc_key : NULL,
+                                            cache_prompt, canon_full, canon_total, prev_l3, 0);
+                                    }
                                     qwen4_ws_drafter_ingest_session(&sv->ws_drafter, canon_full, canon_total);
                                     saved_canon = 1;
                                 }
@@ -3674,10 +3774,26 @@ static void handle_inference(ServerState *sv, int fd,
             if (cache_prompt && (stepped_pos > pp.n_ids || stepped_pos > cached_toks)) {
                 qwen4_prefix_save(sv->sess, stepped_ids, stepped_pos);
             }
+            if (sv->l3_store && stepped_pos > 0) {
+                int prev_l3 = psionic_l3_query_committed_prefix(
+                    sv->l3_store, sv->l3_model_sha32, qwen4_session_l3_quant_profile(sv->sess),
+                    req_tc.salt_id, sv->encrypt_disk_cache ? req_tc.enc_key : NULL,
+                    stepped_ids, stepped_pos, NULL);
+                if (cached_toks > prev_l3) prev_l3 = cached_toks;
+                (void)qwen4_l3_commit_session(
+                    sv->sess, sv->l3_store, sv->l3_model_sha32,
+                    req_tc.salt_id, sv->encrypt_disk_cache ? req_tc.enc_key : NULL,
+                    cache_prompt, stepped_ids, stepped_pos, prev_l3, 0);
+            }
             if (stepped_pos > pp.n_ids) {
                 qwen4_ws_drafter_ingest_session(&sv->ws_drafter, stepped_ids, stepped_pos);
             }
         }
+    } else if (sv->l3_store && !client_aborted) {
+        (void)qwen4_l3_commit_session(
+            sv->sess, sv->l3_store, sv->l3_model_sha32,
+            req_tc.salt_id, sv->encrypt_disk_cache ? req_tc.enc_key : NULL,
+            cache_prompt, pp.ids, pp.n_ids, cached_toks, 0);
     }
     if (!cache_prompt) {
         qwen4_session_reset(sv->sess);
@@ -4731,6 +4847,10 @@ static void q4_server_destroy_state(ServerState *sv) {
     sv->baseline_logits = NULL;
     free(sv->chat_template_override_src);
     sv->chat_template_override_src = NULL;
+    if (sv->l3_store) {
+        psionic_l3_close(sv->l3_store);
+        sv->l3_store = NULL;
+    }
     qwen4_ws_drafter_clear_session_secure(&sv->ws_drafter);
     qwen4_ws_drafter_free(&sv->ws_drafter);
     psionic_secure_zero(sv->cache_master_key, sizeof(sv->cache_master_key));
@@ -4857,6 +4977,9 @@ int main(int argc, char **argv) {
     const char *prefix_snapshot_save = NULL;
     const char *prefix_snapshot_load = NULL;
     const char *exec_modules_dir = NULL;
+    const char *l3_cache_dir = getenv("PSIONIC_L3_CACHE_DIR");
+    int64_t l3_max_gib = 0;
+    int64_t l3_max_write_gib_day = -1;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_path = argv[++i];
@@ -4889,6 +5012,9 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--prefix-snapshot-save") == 0 && i + 1 < argc) prefix_snapshot_save = argv[++i];
         else if (strcmp(argv[i], "--prefix-snapshot-load") == 0 && i + 1 < argc) prefix_snapshot_load = argv[++i];
         else if (strcmp(argv[i], "--exec-modules-dir") == 0 && i + 1 < argc) exec_modules_dir = argv[++i];
+        else if (strcmp(argv[i], "--l3-cache-dir") == 0 && i + 1 < argc) l3_cache_dir = argv[++i];
+        else if (strcmp(argv[i], "--l3-max-gib") == 0 && i + 1 < argc) l3_max_gib = strtoll(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--l3-max-write-gib-per-day") == 0 && i + 1 < argc) l3_max_write_gib_day = strtoll(argv[++i], NULL, 10);
         else {
             fprintf(stderr, "Usage: %s --model <path.gguf> [--kernels <qwen4-kernels.{metal,ptxb,cu}>] [--mtp <mtp.gguf>] "
                             "[--mmproj <mmproj.gguf>] [--lora <adapter.{gguf,safetensors}>] [--chat-template-file <path.jinja>] "
@@ -4897,6 +5023,7 @@ int main(int argc, char **argv) {
                             "[--encrypt-disk-cache] [--cache-master-key-file <path>] "
                             "[--ctx-size N] [--draft-k 2] [--prefix-slots 4] [--reject-when-busy] [--capture-jsonl <dir>] "
                             "[--no-mtp] [--no-qsa] [--prefix-cache-dir <dir>] [--auto-prefix-cache] "
+                            "[--l3-cache-dir <dir>] [--l3-max-gib <N>] [--l3-max-write-gib-per-day <N>] "
                             "[--prefix-snapshot-save <path>] [--prefix-snapshot-load <path>] [--probe-hw]\n", argv[0]);
             return 2;
         }
@@ -5179,6 +5306,33 @@ int main(int argc, char **argv) {
         sha256_hex_bytes(gg->shards[0].map, (size_t)gg->shards[0].data_offset, sv.weights_sha256);
     } else {
         sha256_hex_bytes(model_path, strlen(model_path), sv.weights_sha256);
+    }
+    psionic_l3_model_sha256_from_str(sv.weights_sha256, sv.l3_model_sha32);
+    if (l3_cache_dir && l3_cache_dir[0]) {
+        PsionicL3Config l3_cfg;
+        memset(&l3_cfg, 0, sizeof(l3_cfg));
+        l3_cfg.cache_dir               = l3_cache_dir;
+        l3_cfg.requested_max_gib       = l3_max_gib;
+        l3_cfg.requested_write_gib_day = l3_max_write_gib_day;
+        l3_cfg.is_pylon                = 0;
+        l3_cfg.is_cloud_ephemeral      = 0;
+        l3_cfg.zdr_mode                = sv.zdr_mode;
+        l3_cfg.encrypt_disk_cache      = sv.encrypt_disk_cache;
+        l3_cfg.cache_ttl_sec           = sv.cache_ttl_sec;
+        if (psionic_l3_open(&l3_cfg, &sv.l3_store, err, sizeof(err)) != 0) {
+            fprintf(stderr, "psionic-qwen4-serve: %s\n", err[0] ? err : "failed to open --l3-cache-dir");
+            free(tpl_override_buf);
+            q4_server_destroy_state(&sv);
+            qwen4_session_close(sess);
+#ifdef _WIN32
+            WSACleanup();
+#endif
+            return 1;
+        }
+        if (!cache_master_key_file || !cache_master_key_file[0]) {
+            (void)psionic_l3_sync_default_salt_key(sv.l3_store, sv.cache_master_key);
+        }
+        qwen4_session_set_l3_skip_dram(sv.sess, 1);
     }
 
     sv.chat_template_override = chat_tpl_path;

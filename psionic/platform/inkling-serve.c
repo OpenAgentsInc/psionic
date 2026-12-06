@@ -34,6 +34,39 @@ INK_WEAK_HOOK int ink_prefix_sweep_expired(InkSession *s, int64_t now_ms) {
 }
 #endif /* INKLING_CUSTOM_CACHE_HOOKS */
 
+#ifndef INKLING_CUSTOM_L3_HOOKS
+INK_WEAK_HOOK void ink_session_set_l3_active(InkSession *s, int l3_active) {
+    (void)s; (void)l3_active;
+}
+
+INK_WEAK_HOOK uint64_t ink_session_l3_quant_profile(const InkSession *s) {
+    (void)s;
+    return 0ULL;
+}
+
+INK_WEAK_HOOK int ink_l3_commit_session(InkSession *s, PsionicL3Store *store,
+                                        const uint8_t model_sha32[32], uint64_t salt_id,
+                                        const uint8_t enc_key32[32], int cache_prompt,
+                                        const int32_t *tokens, int n_tokens,
+                                        int prev_ckpt_tokens, int is_sys_prefix, int has_logits) {
+    (void)s; (void)store; (void)model_sha32; (void)salt_id; (void)enc_key32;
+    (void)cache_prompt; (void)tokens; (void)n_tokens; (void)prev_ckpt_tokens;
+    (void)is_sys_prefix; (void)has_logits;
+    return -1;
+}
+
+INK_WEAK_HOOK int ink_l3_restore_session(InkSession *s, PsionicL3Store *store,
+                                         const uint8_t model_sha32[32], uint64_t salt_id,
+                                         const uint8_t enc_key32[32], int cache_prompt,
+                                         const int32_t *req_tokens, int req_n_tokens,
+                                         int *out_restored_tokens) {
+    (void)s; (void)store; (void)model_sha32; (void)salt_id; (void)enc_key32;
+    (void)cache_prompt; (void)req_tokens; (void)req_n_tokens;
+    if (out_restored_tokens) *out_restored_tokens = 0;
+    return -1;
+}
+#endif /* INKLING_CUSTOM_L3_HOOKS */
+
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -1826,7 +1859,10 @@ typedef struct {
     int             allow_docker_host;
     int             zdr_mode;
     int             cache_ttl_sec;
+    int             encrypt_disk_cache;
     uint8_t         cache_master_key[32];
+    PsionicL3Store *l3_store;
+    uint8_t         l3_model_sha32[32];
     size_t          max_body_bytes;
     /* Prometheus /metrics counters (protected by state_mu) */
     uint64_t        m_prompt_tokens;
@@ -3204,7 +3240,6 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
     int64_t ttl_ms = (sv->cache_ttl_sec > 0) ? ((int64_t)sv->cache_ttl_sec * 1000LL) : 0LL;
     ink_session_set_cache_policy(sv->sess, req_tc.salt_id, now_epoch_ms, ttl_ms, sv->zdr_mode);
     (void)ink_prefix_sweep_expired(sv->sess, now_epoch_ms);
-    psionic_secure_zero(&req_tc, sizeof(req_tc));
 
     int max_ctx = ink_max_ctx(sv->sess);
     int32_t *toks = (int32_t *)malloc((size_t)(max_ctx + 1) * sizeof(int32_t));
@@ -3213,6 +3248,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
         send_http_json(fd, 500, "Internal Server Error", origin, e, strlen(e));
         ink_mutex_unlock(&sv->sess_mu);
         ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
+        psionic_secure_zero(&req_tc, sizeof(req_tc));
         buf_free(&prompt); free(js_sc); req_free(&r);
         return 0;
     }
@@ -3222,6 +3258,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
         send_http_json_ex(fd, 400, "Bad Request", origin, e, strlen(e), keep_alive);
         ink_mutex_unlock(&sv->sess_mu);
         ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
+        psionic_secure_zero(&req_tc, sizeof(req_tc));
         free(toks); buf_free(&prompt); free(js_sc); req_free(&r);
         return keep_alive;
     }
@@ -3233,6 +3270,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
         send_http_json_ex(fd, 400, "Bad Request", origin, ebuf, strlen(ebuf), keep_alive);
         ink_mutex_unlock(&sv->sess_mu);
         ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
+        psionic_secure_zero(&req_tc, sizeof(req_tc));
         free(toks); buf_free(&prompt); free(js_sc); req_free(&r);
         return keep_alive;
     }
@@ -3255,6 +3293,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
         if (send_sse_headers_ex(fd, origin, sse_chunked) != 0) {
             ink_mutex_unlock(&sv->sess_mu);
             ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
+            psionic_secure_zero(&req_tc, sizeof(req_tc));
             free(toks); buf_free(&prompt); free(js_sc); req_free(&r);
             return 0;
         }
@@ -3266,8 +3305,28 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
     int client_gone = 0;
     if (r.cache_prompt) {
         cached = ink_prefix_restore(sv->sess, toks, n_prompt);
+        if (cached == 0 && sv->l3_store) {
+            int l3_restored = 0;
+            if (ink_l3_restore_session(sv->sess, sv->l3_store, sv->l3_model_sha32,
+                                       req_tc.salt_id, sv->encrypt_disk_cache ? req_tc.enc_key : NULL,
+                                       1, toks, n_prompt, &l3_restored) == PSIONIC_L3_OK &&
+                l3_restored > 0) {
+                cached = l3_restored;
+                PsionicL3Stats l3s;
+                psionic_l3_get_stats(sv->l3_store, &l3s);
+                fprintf(stderr, "[psionic-inkling-serve] L3 skip-DRAM restored %d/%d tokens in %.2f ms\n",
+                        cached, n_prompt, l3s.last_restore_ms);
+                fflush(stderr);
+            }
+        }
     } else {
         ink_reset(sv->sess);
+        if (sv->l3_store) {
+            int dummy_rest = 0;
+            (void)ink_l3_restore_session(sv->sess, sv->l3_store, sv->l3_model_sha32,
+                                         req_tc.salt_id, sv->encrypt_disk_cache ? req_tc.enc_key : NULL,
+                                         0, toks, n_prompt, &dummy_rest);
+        }
     }
     /* Pin SWA-backed checkpoints at (1) tool_declare end (shared across all tasks even with
      * different repo AGENTS.md/cwd) and (2) first <|message_user|> (shared across compaction
@@ -3318,6 +3377,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
             }
             ink_mutex_unlock(&sv->sess_mu);
             ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
+            psionic_secure_zero(&req_tc, sizeof(req_tc));
             free(toks); buf_free(&prompt); free(js_sc); req_free(&r);
             return 0;
         }
@@ -3335,6 +3395,15 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
         if (r.cache_prompt && !g_stop && i < n_prompt) {
             if ((tool_end > 0 && i == tool_end) || (sys_end > 0 && i == sys_end)) {
                 ink_prefix_save(sv->sess, toks, i, 2);
+                if (sv->l3_store && i >= PSIONIC_L3_SYS_MIN_TOKENS) {
+                    int prev_l3 = psionic_l3_query_committed_prefix(
+                        sv->l3_store, sv->l3_model_sha32, ink_session_l3_quant_profile(sv->sess),
+                        req_tc.salt_id, sv->encrypt_disk_cache ? req_tc.enc_key : NULL,
+                        toks, i, NULL);
+                    (void)ink_l3_commit_session(sv->sess, sv->l3_store, sv->l3_model_sha32,
+                                                req_tc.salt_id, sv->encrypt_disk_cache ? req_tc.enc_key : NULL,
+                                                r.cache_prompt, toks, i, prev_l3, 1, 0);
+                }
                 last_ckpt = i;
             } else if (i == pre_end) {
                 ink_prefix_save(sv->sess, toks, i, 3);
@@ -3363,6 +3432,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
             }
             ink_mutex_unlock(&sv->sess_mu);
             ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
+            psionic_secure_zero(&req_tc, sizeof(req_tc));
             free(toks); buf_free(&prompt); free(js_sc); req_free(&r);
             return 0;
         }
@@ -3390,11 +3460,26 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
         fflush(stderr);
         ink_mutex_unlock(&sv->sess_mu);
         ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
+        psionic_secure_zero(&req_tc, sizeof(req_tc));
         free(toks); buf_free(&prompt); free(js_sc); req_free(&r);
         return 0;
     }
     if (r.cache_prompt && !g_stop && cached < n_prompt) {
         ink_prefix_save(sv->sess, toks, n_prompt, 1);
+    }
+    if (!sv->zdr_mode) {
+        const char *dump_lg_path = getenv("PSIONIC_TEST_DUMP_LOGITS_PATH");
+        if (dump_lg_path && dump_lg_path[0]) {
+            const float *lg = ink_logits(sv->sess);
+            int vsz = ink_vocab_size(sv->sess);
+            if (lg && vsz > 0) {
+                FILE *lfp = psionic_fopen_0600_write(dump_lg_path);
+                if (lfp) {
+                    (void)fwrite(lg, sizeof(float), (size_t)vsz, lfp);
+                    fclose(lfp);
+                }
+            }
+        }
     }
     double t_prefill = now_sec() - t0;
     fprintf(stderr, "[psionic-inkling-serve] req#%d prefill=%d cached=%d new=%d in %.3fs\n",
@@ -3967,7 +4052,33 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
     ink_set_prediction(sv->sess, NULL, 0);
     if (r.cache_prompt && !g_stop && !client_gone && !out_loop_broken && !stop_hit && n_all > n_prompt && n_all == ink_pos(sv->sess)) {
         ink_prefix_save(sv->sess, all_toks, n_all, 3);
+        if (sv->l3_store) {
+            int prev_l3 = psionic_l3_query_committed_prefix(
+                sv->l3_store, sv->l3_model_sha32, ink_session_l3_quant_profile(sv->sess),
+                req_tc.salt_id, sv->encrypt_disk_cache ? req_tc.enc_key : NULL,
+                all_toks, n_all, NULL);
+            if (cached > prev_l3) prev_l3 = cached;
+            (void)ink_l3_commit_session(
+                sv->sess, sv->l3_store, sv->l3_model_sha32,
+                req_tc.salt_id, sv->encrypt_disk_cache ? req_tc.enc_key : NULL,
+                r.cache_prompt, all_toks, n_all, prev_l3, 0, 0);
+        }
+    } else if (sv->l3_store && !g_stop && !client_gone) {
+        int commit_len = (n_all == ink_pos(sv->sess)) ? n_all : n_prompt;
+        if (commit_len == ink_pos(sv->sess) || !r.cache_prompt || sv->zdr_mode) {
+            int prev_l3 = psionic_l3_query_committed_prefix(
+                sv->l3_store, sv->l3_model_sha32, ink_session_l3_quant_profile(sv->sess),
+                req_tc.salt_id, sv->encrypt_disk_cache ? req_tc.enc_key : NULL,
+                all_toks, commit_len, NULL);
+            if (cached > prev_l3) prev_l3 = cached;
+            (void)ink_l3_commit_session(
+                sv->sess, sv->l3_store, sv->l3_model_sha32,
+                req_tc.salt_id, sv->encrypt_disk_cache ? req_tc.enc_key : NULL,
+                r.cache_prompt, all_toks, commit_len, prev_l3, 0,
+                (commit_len == n_prompt) ? 1 : 0);
+        }
     }
+    psionic_secure_zero(&req_tc, sizeof(req_tc));
     free(all_toks);
 
     if (client_gone) {
@@ -4625,12 +4736,25 @@ static void conn_thread(void *arg) {
             ink_mutex_lock(&sv->state_mu);
             int busy = sv->in_flight > 0;
             ink_mutex_unlock(&sv->state_mu);
+            PsionicL3Stats l3s;
+            psionic_l3_get_stats(sv->l3_store, &l3s);
             Buf ok = {0};
-            char head[352];
+            char head[512];
             snprintf(head, sizeof head,
-                     "{\"status\":\"ok\",\"engine\":\"%s\",\"ctx\":%d,\"lora\":%s,\"busy\":%s,\"zdr\":%s,\"cache_ttl_sec\":%d,\"telemetry_clients\":%d,\"model\":\"",
+                     "{\"status\":\"ok\",\"engine\":\"%s\",\"ctx\":%d,\"lora\":%s,\"busy\":%s,\"zdr\":%s,"
+                     "\"cache_ttl_sec\":%d,\"disk_cache_encrypted\":%s,\"l3_enabled\":%s,"
+                     "\"l3_hits_tokens\":%llu,\"l3_blocks_written\":%llu,\"l3_blocks_deduped\":%llu,"
+                     "\"l3_last_restore_ms\":%.3f,\"l3_last_restored_tokens\":%d,"
+                     "\"telemetry_clients\":%d,\"model\":\"",
                      sv->engine, sv->max_ctx, sv->has_lora ? "true" : "false", busy ? "true" : "false",
                      sv->zdr_mode ? "true" : "false", sv->cache_ttl_sec,
+                     sv->encrypt_disk_cache ? "true" : "false",
+                     sv->l3_store ? "true" : "false",
+                     (unsigned long long)l3s.hits_tokens,
+                     (unsigned long long)l3s.blocks_written,
+                     (unsigned long long)l3s.blocks_deduped,
+                     l3s.last_restore_ms,
+                     l3s.last_restored_tokens,
                      ink_atomic_load(&sv->telemetry_clients));
             buf_adds(&ok, head);
             if (sv->model_name && sv->model_name[0]) buf_add_json_escaped(&ok, sv->model_name, strlen(sv->model_name));
@@ -4787,6 +4911,10 @@ int main(int argc, char **argv) {
     int allow_docker_host = 0;
     int zdr_mode = 0;
     int cache_ttl_sec = 0;
+    int encrypt_disk_cache = 0;
+    const char *l3_cache_dir = getenv("PSIONIC_L3_CACHE_DIR");
+    int64_t l3_max_gib = 0;
+    int64_t l3_max_write_gib_day = -1;
     int max_body_mb = 4;
     int probe_hw = 0;
 
@@ -4804,7 +4932,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--allow-docker-host")) allow_docker_host = 1;
         else if (!strcmp(argv[i], "--zdr")) zdr_mode = 1;
         else if (!strcmp(argv[i], "--cache-ttl-sec") && i + 1 < argc) cache_ttl_sec = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--encrypt-disk-cache")) encrypt_disk_cache = 1;
         else if (!strcmp(argv[i], "--cache-master-key-file") && i + 1 < argc) cache_master_key_file = argv[++i];
+        else if (!strcmp(argv[i], "--l3-cache-dir") && i + 1 < argc) l3_cache_dir = argv[++i];
+        else if (!strcmp(argv[i], "--l3-max-gib") && i + 1 < argc) l3_max_gib = strtoll(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "--l3-max-write-gib-per-day") && i + 1 < argc) l3_max_write_gib_day = strtoll(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--max-body-mb") && i + 1 < argc) max_body_mb = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--probe-hw")) probe_hw = 1;
     }
@@ -4849,6 +4981,7 @@ int main(int argc, char **argv) {
     sv.allow_origin = allow_origin;
     sv.allow_docker_host = allow_docker_host;
     sv.zdr_mode = zdr_mode;
+    sv.encrypt_disk_cache = encrypt_disk_cache;
     sv.cache_ttl_sec = (cache_ttl_sec > 0) ? cache_ttl_sec : (zdr_mode ? PSIONIC_DEFAULT_ZDR_TTL_S : 0);
     {
         char kerr[256] = {0};
@@ -4882,6 +5015,34 @@ int main(int argc, char **argv) {
     {
         int64_t init_ttl_ms = (sv.cache_ttl_sec > 0) ? ((int64_t)sv.cache_ttl_sec * 1000LL) : 0LL;
         ink_session_set_cache_policy(sv.sess, 0, (int64_t)(now_sec() * 1000.0), init_ttl_ms, sv.zdr_mode);
+        psionic_l3_model_sha256_from_str(gguf, sv.l3_model_sha32);
+        if (l3_cache_dir && l3_cache_dir[0]) {
+            PsionicL3Config l3_cfg;
+            memset(&l3_cfg, 0, sizeof l3_cfg);
+            l3_cfg.cache_dir               = l3_cache_dir;
+            l3_cfg.requested_max_gib       = l3_max_gib;
+            l3_cfg.requested_write_gib_day = l3_max_write_gib_day;
+            l3_cfg.is_pylon                = 0;
+            l3_cfg.is_cloud_ephemeral      = 0;
+            l3_cfg.zdr_mode                = sv.zdr_mode;
+            l3_cfg.encrypt_disk_cache      = sv.encrypt_disk_cache;
+            l3_cfg.cache_ttl_sec           = sv.cache_ttl_sec;
+            if (psionic_l3_open(&l3_cfg, &sv.l3_store, err, sizeof err) != 0) {
+                fprintf(stderr, "[psionic-inkling-serve] %s\n", err[0] ? err : "failed to open --l3-cache-dir");
+                vocab_table_free(&sv);
+                ink_close(sv.sess);
+                ink_cond_destroy(&sv.telem_cv);
+                ink_mutex_destroy(&sv.telem_mu);
+                ink_mutex_destroy(&sv.sess_mu);
+                ink_mutex_destroy(&sv.state_mu);
+                psionic_secure_zero(sv.cache_master_key, sizeof sv.cache_master_key);
+                return 1;
+            }
+            if (!cache_master_key_file || !cache_master_key_file[0]) {
+                (void)psionic_l3_sync_default_salt_key(sv.l3_store, sv.cache_master_key);
+            }
+            ink_session_set_l3_active(sv.sess, 1);
+        }
     }
     sv.tok_user        = ink_find_token(sv.sess, "<|message_user|>");
     sv.tok_model       = ink_find_token(sv.sess, "<|message_model|>");
@@ -4991,6 +5152,10 @@ int main(int argc, char **argv) {
     ink_mutex_unlock(&sv.telem_mu);
     /* Wait for any in-flight inference thread (already winding down because g_stop=1) before freeing the engine. */
     ink_mutex_lock(&sv.sess_mu);
+    if (sv.l3_store) {
+        psionic_l3_close(sv.l3_store);
+        sv.l3_store = NULL;
+    }
     vocab_table_free(&sv);
     ink_close(sv.sess);
     sv.sess = NULL;

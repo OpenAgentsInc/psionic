@@ -10,6 +10,7 @@
 #include "psionic-serve-security.h"
 #include "tpu-deepseek-loader.h"
 #include "tpu-gcs-peer.h"
+#include "deepseek-l3-state.h"
 #define tpu_sha256_hex tpu_ds41_sha256_hex
 #include "tpu-pylon-beacon.h"
 #include "deepseek-v41-serve.h"
@@ -485,7 +486,11 @@ struct Ds41CliCfg {
     std::string allow_origin;
     bool zdr_mode = false;
     int cache_ttl_sec = 0;
+    bool encrypt_disk_cache = false;
     std::string cache_master_key_file;
+    std::string l3_cache_dir;
+    int64_t l3_max_gib = 0;
+    int64_t l3_max_write_gib_day = -1;
     int max_requests = 0; /* > 0 exits cleanly after N HTTP requests */
 
     int n_layers = 40;
@@ -570,6 +575,11 @@ struct Ds41TpuEngine {
     bool kv_initialized = false;
     bool pt_opened = false;
     uint32_t step_counter = 0;
+    uint8_t cache_master_key[32] = {0};
+    uint8_t l3_model_sha32[32] = {0};
+    PsionicTpuL3RemoteCtx l3_remote_ctx;
+    PsionicL3Store *l3_store = nullptr;
+    Ds41L3StateEngine l3_state;
 };
 
 static coax_t_TpuChip detect_chip_kind(const char *device_kind) {
@@ -613,6 +623,11 @@ static void destroy_ds41_engine(Ds41TpuEngine &eng) {
     if (eng.exec_moe)      { (void)pt_executable_destroy(eng.exec_moe);      eng.exec_moe = nullptr; }
     if (eng.exec_fp8)      { (void)pt_executable_destroy(eng.exec_fp8);      eng.exec_fp8 = nullptr; }
     if (eng.exec_hc)       { (void)pt_executable_destroy(eng.exec_hc);       eng.exec_hc = nullptr; }
+    if (eng.l3_store) {
+        psionic_l3_close(eng.l3_store);
+        eng.l3_store = nullptr;
+    }
+    psionic_secure_zero(eng.cache_master_key, sizeof(eng.cache_master_key));
     if (eng.pt_opened) {
         (void)pt_close();
         eng.pt_opened = false;
@@ -1327,6 +1342,50 @@ static PtStatus init_ds41_engine(Ds41TpuEngine &eng, const Ds41CliCfg &cfg) {
         return st;
     }
     eng.kv_initialized = true;
+
+    {
+        char kerr[256] = {0};
+        const char *mkf = !eng.cfg.cache_master_key_file.empty()
+                              ? eng.cfg.cache_master_key_file.c_str()
+                              : getenv("PSIONIC_CACHE_MASTER_KEY_FILE");
+        if (psionic_load_or_gen_master_key(mkf, eng.cache_master_key, kerr, sizeof(kerr)) != 0) {
+            fprintf(stderr, "[psionic-deepseek-tpu] %s\n", kerr[0] ? kerr : "master key load failed");
+            return PT_ARGUMENT;
+        }
+    }
+    const char *mref = !eng.cfg.pylon_model_digest.empty() ? eng.cfg.pylon_model_digest.c_str()
+                                                           : (!eng.cfg.model_dir.empty() ? eng.cfg.model_dir.c_str() : "deepseek-v4.1-flash-1017");
+    psionic_l3_model_sha256_from_str(mref, eng.l3_model_sha32);
+    if (!eng.cfg.l3_cache_dir.empty()) {
+        bool is_rem = pt_gcs_is_remote_uri(eng.cfg.l3_cache_dir.c_str());
+        if (is_rem) {
+            eng.l3_remote_ctx.base_uri = eng.cfg.l3_cache_dir;
+            eng.l3_remote_ctx.io_threads = eng.cfg.io_threads > 0 ? eng.cfg.io_threads : 8;
+        }
+        PsionicL3Config l3c;
+        memset(&l3c, 0, sizeof(l3c));
+        l3c.cache_dir               = eng.cfg.l3_cache_dir.c_str();
+        l3c.requested_max_gib       = eng.cfg.l3_max_gib;
+        l3c.requested_write_gib_day = eng.cfg.l3_max_write_gib_day;
+        l3c.is_pylon                = 1;
+        l3c.is_cloud_ephemeral      = 1;
+        l3c.zdr_mode                = eng.cfg.zdr_mode ? 1 : 0;
+        l3c.encrypt_disk_cache      = eng.cfg.encrypt_disk_cache ? 1 : 0;
+        l3c.cache_ttl_sec           = eng.cfg.cache_ttl_sec;
+        l3c.remote_ops              = eng.l3_remote_ctx.make_ops();
+        char l3err[256] = {0};
+        if (psionic_l3_open(&l3c, &eng.l3_store, l3err, sizeof(l3err)) != 0) {
+            fprintf(stderr, "[psionic-deepseek-tpu] %s\n", l3err[0] ? l3err : "l3_open failed");
+            return PT_ARGUMENT;
+        }
+        const char *mkf = !eng.cfg.cache_master_key_file.empty()
+                              ? eng.cfg.cache_master_key_file.c_str()
+                              : getenv("PSIONIC_CACHE_MASTER_KEY_FILE");
+        if (!mkf || !mkf[0]) {
+            (void)psionic_l3_sync_default_salt_key(eng.l3_store, eng.cache_master_key);
+        }
+        eng.l3_state.init((int)eng.gcfg.max_seq, (int)eng.gcfg.max_comp_seq, false);
+    }
     return PT_OK;
 }
 
@@ -1387,6 +1446,7 @@ struct Ds41CoordCmd {
     int32_t is_thinking;
     int32_t n_stops;
     int32_t stops_bytes;
+    int32_t cached_prefix;
 };
 
 struct Ds41GenResult {
@@ -1394,6 +1454,7 @@ struct Ds41GenResult {
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
     double decode_tok_s = 0.0;
+    int cached_prefix = 0;
     bool stopped_eos = false;
     std::string finish_reason = "length";
 };
@@ -1660,7 +1721,7 @@ static PtStatus run_real_backbone_call(
 
 static PtStatus generate_real_sequence(
     Ds41TpuEngine &eng, uint64_t req_seq_id, const std::vector<int32_t> &prompt_ids,
-    int max_new, bool stop_on_eos, DsV41StreamState *sse,
+    int cached_prefix, int max_new, bool stop_on_eos, DsV41StreamState *sse,
     Ds41GenResult &out_res, std::vector<Ds41TeacherTop128Record> *out_teacher
 ) {
     out_res = Ds41GenResult();
@@ -1668,8 +1729,12 @@ static PtStatus generate_real_sequence(
     int n_prompt = (int)prompt_ids.size();
     if (n_prompt >= eng.gcfg.max_seq) return PT_ARGUMENT;
 
-    PtStatus st = pt_deepseek_tpu_reset_kv_caches(&eng.weights);
-    if (st != PT_OK) return st;
+    int start_pos = (cached_prefix > 0 && cached_prefix < n_prompt) ? cached_prefix : 0;
+    out_res.cached_prefix = start_pos;
+    if (start_pos == 0) {
+        PtStatus st0 = pt_deepseek_tpu_reset_kv_caches(&eng.weights);
+        if (st0 != PT_OK) return st0;
+    }
 
     std::vector<int32_t> all_toks = prompt_ids;
     const size_t pair_u16 = 2u * 24u * 256u;
@@ -1678,10 +1743,11 @@ static PtStatus generate_real_sequence(
     double t_pf0 = now_ms();
     std::vector<uint16_t> pf_eng((size_t)n_prompt * pair_u16, 0);
     int32_t zero_stop = 0;
-    st = gather_distributed_engram(eng, req_seq_id, ++sub_id, all_toks, 0, n_prompt, zero_stop, pf_eng.data());
+    PtStatus st = gather_distributed_engram(eng, req_seq_id, ++sub_id, all_toks, start_pos, n_prompt - start_pos,
+                                            zero_stop, &pf_eng[(size_t)start_pos * pair_u16]);
     if (st != PT_OK) return st;
 
-    int pos = 0;
+    int pos = start_pos;
     int32_t next_tok = 0;
     Ds41TeacherTop128Record last_trec;
     bool want_trec = (out_teacher != nullptr && eng.cfg.node_id == 0);
@@ -1778,11 +1844,19 @@ static int run_worker_loop(Ds41TpuEngine &eng) {
         if (!ds41_broadcast_cmd(eng, cmd, prompt_ids, stops)) return 1;
         if (cmd.cmd_type == DS41_CMD_EXIT) return 0;
         if (cmd.cmd_type == DS41_CMD_GEN) {
+            if (cmd.cached_prefix > 0 && eng.l3_store) {
+                int worker_rest = 0;
+                if (eng.l3_state.restore_l3(eng.l3_store, eng.l3_model_sha32, 0ULL, nullptr, 1,
+                                            prompt_ids.data(), cmd.cached_prefix, &worker_rest) == PSIONIC_L3_OK &&
+                    worker_rest == cmd.cached_prefix) {
+                    (void)eng.l3_state.upload_to_pjrt(eng.weights);
+                }
+            }
             DsV41StreamState worker_sse;
             worker_sse.init(-1, false, "worker", 0, "deepseek-v4.1-flash-1017", cmd.is_thinking != 0, stops);
             Ds41GenResult res;
             PtStatus st = generate_real_sequence(
-                eng, eng.coord_seq, prompt_ids, cmd.max_new,
+                eng, eng.coord_seq, prompt_ids, cmd.cached_prefix, cmd.max_new,
                 cmd.stop_on_eos != 0, &worker_sse, res, nullptr);
             if (st != PT_OK) {
                 fprintf(stderr, "[psionic-deepseek-tpu] worker %d generation failed (%d): %s\n",
@@ -1828,7 +1902,7 @@ static void ds41_on_sig(int) { g_ds41_sig_stop = 1; }
 
 static void ds41_send_workers_exit(Ds41TpuEngine &eng) {
     if (eng.real_weights && eng.cfg.num_nodes > 1 && eng.cfg.node_id == 0) {
-        Ds41CoordCmd exit_cmd = { DS41_CMD_EXIT, 0, 0, 0, 0, 0, 0 };
+        Ds41CoordCmd exit_cmd = { DS41_CMD_EXIT, 0, 0, 0, 0, 0, 0, 0 };
         std::vector<int32_t> empty_ids;
         std::vector<std::string> empty_stops;
         (void)ds41_broadcast_cmd(eng, exit_cmd, empty_ids, empty_stops);
@@ -1931,7 +2005,9 @@ static int run_http_server(Ds41TpuEngine &eng) {
             bool pylon_ready = !bcfg.provider.empty() && !bcfg.model_digest.empty() && allow;
             int eff_ttl_sec = (eng.cfg.cache_ttl_sec > 0) ? eng.cfg.cache_ttl_sec
                                                           : (eng.cfg.zdr_mode ? PSIONIC_DEFAULT_ZDR_TTL_S : 0);
-            char j[1152];
+            PsionicL3Stats l3s;
+            psionic_l3_get_stats(eng.l3_store, &l3s);
+            char j[1536];
             snprintf(j, sizeof(j),
                      "{\"ok\":%s,\"model\":\"deepseek-v4.1-flash-1017\","
                      "\"backend\":\"psionic-tpu-zero-python\",\"device\":\"%s\","
@@ -1939,6 +2015,8 @@ static int run_http_server(Ds41TpuEngine &eng) {
                      "\"tp\":%lld,\"ep\":%lld,\"routed_experts\":%lld,\"experts_per_replica\":%lld,"
                      "\"dspark\":%s,\"dspark_block_size\":%lld,\"teacher_topk\":%lld,"
                      "\"zdr\":%s,\"cache_ttl_sec\":%d,"
+                     "\"l3_enabled\":%s,\"l3_hits_tokens\":%llu,\"l3_blocks_written\":%llu,"
+                     "\"l3_last_restore_ms\":%.3f,\"l3_last_restored_tokens\":%d,"
                      "\"spend_state\":\"%s\",\"spend_usd_cents\":%lld,\"budget_usd_cents\":%lld,"
                      "\"pylon_ready\":%s}",
                      allow ? "true" : "false",
@@ -1955,6 +2033,11 @@ static int run_http_server(Ds41TpuEngine &eng) {
                      (long long)eng.gcfg.teacher_topk,
                      eng.cfg.zdr_mode ? "true" : "false",
                      eff_ttl_sec,
+                     eng.l3_store ? "true" : "false",
+                     (unsigned long long)l3s.hits_tokens,
+                     (unsigned long long)l3s.blocks_written,
+                     l3s.last_restore_ms,
+                     l3s.last_restored_tokens,
                      tpu_pylon_spend_state_str(sev.state),
                      (long long)sev.spent_cents,
                      (long long)bcfg.budget_cents,
@@ -2117,9 +2200,33 @@ static int run_http_server(Ds41TpuEngine &eng) {
                     }
                 }
 
+                bool cache_prompt = true;
+                if (const DsJsonVal *cpv = root.get("cache_prompt")) {
+                    if (cpv->type == DSJ_BOOL) cache_prompt = cpv->bval;
+                }
+                PsionicTenantCtx req_tc;
+                memset(&req_tc, 0, sizeof(req_tc));
+                (void)psionic_derive_tenant_from_http(
+                    eng.cache_master_key, hreq.raw_headers.data(), hreq.raw_headers.size(), "", &req_tc);
+
+                int l3_cached_prefix = 0;
+                if (eng.l3_store && !prompt_ids.empty()) {
+                    int max_rest = (int)prompt_ids.size() - 1;
+                    if (max_rest > 0 &&
+                        eng.l3_state.restore_l3(eng.l3_store, eng.l3_model_sha32, req_tc.salt_id,
+                                                eng.cfg.encrypt_disk_cache ? req_tc.enc_key : nullptr,
+                                                cache_prompt ? 1 : 0, prompt_ids.data(), max_rest,
+                                                &l3_cached_prefix) == PSIONIC_L3_OK &&
+                        l3_cached_prefix > 0) {
+                        if ((l3_cached_prefix % 2) != 0) l3_cached_prefix = 0;
+                        else if (eng.l3_state.upload_to_pjrt(eng.weights) != PT_OK) l3_cached_prefix = 0;
+                    }
+                }
+
                 Ds41CoordCmd cmd = { DS41_CMD_GEN, max_toks, 1, (int32_t)prompt_ids.size(),
-                                     (tm == "thinking") ? 1 : 0, 0, 0 };
+                                     (tm == "thinking") ? 1 : 0, 0, 0, l3_cached_prefix };
                 if (!ds41_broadcast_cmd(eng, cmd, prompt_ids, stops)) {
+                    psionic_secure_zero(&req_tc, sizeof(req_tc));
                     ds_http_send_json(cfd, 500, "Internal Server Error",
                                       "{\"error\":{\"message\":\"Coordinator broadcast failed\"}}");
                     close(cfd);
@@ -2139,9 +2246,10 @@ static int run_http_server(Ds41TpuEngine &eng) {
                 std::vector<Ds41TeacherTop128Record> teacher_recs;
                 Ds41GenResult res;
                 PtStatus gst = generate_real_sequence(
-                    eng, eng.coord_seq, prompt_ids, max_toks, true, &sse, res,
+                    eng, eng.coord_seq, prompt_ids, l3_cached_prefix, max_toks, true, &sse, res,
                     eng.cfg.dump_top128_path.empty() ? nullptr : &teacher_recs);
                 if (gst != PT_OK) {
+                    psionic_secure_zero(&req_tc, sizeof(req_tc));
                     if (!is_stream) {
                         ds_http_send_json(cfd, 500, "Internal Server Error",
                                           "{\"error\":{\"message\":\"TPU generation failed\"}}");
@@ -2149,6 +2257,19 @@ static int run_http_server(Ds41TpuEngine &eng) {
                     close(cfd);
                     continue;
                 }
+
+                if (eng.l3_store && eng.cfg.num_nodes == 1) {
+                    std::vector<int32_t> full_toks = prompt_ids;
+                    full_toks.insert(full_toks.end(), res.tokens.begin(), res.tokens.end());
+                    int commit_pos = ((int)full_toks.size()) & ~1;
+                    if (commit_pos > 0 && eng.l3_state.download_from_pjrt(eng.weights, full_toks, commit_pos) == PT_OK) {
+                        (void)eng.l3_state.commit_l3(
+                            eng.l3_store, eng.l3_model_sha32, req_tc.salt_id,
+                            eng.cfg.encrypt_disk_cache ? req_tc.enc_key : nullptr,
+                            cache_prompt ? 1 : 0, l3_cached_prefix, 0);
+                    }
+                }
+                psionic_secure_zero(&req_tc, sizeof(req_tc));
 
                 if (!eng.cfg.zdr_mode && !eng.cfg.dump_top128_path.empty()) {
                     (void)append_teacher_records(eng.cfg.dump_top128_path, teacher_recs, first_dump);
@@ -2159,7 +2280,7 @@ static int run_http_server(Ds41TpuEngine &eng) {
                     (!res.stopped_eos && !sse.hit_eos && !sse.hit_stop_seq && sse.all_tools.empty())
                     ? "length" : nullptr;
                 std::string fin_json = sse.finish(
-                    fin_override, (int)prompt_ids.size(), 0,
+                    fin_override, (int)prompt_ids.size(), res.cached_prefix,
                     res.prefill_ms, res.decode_ms, res.decode_tok_s, 1.0);
                 if (!is_stream) {
                     ds_http_send_json(cfd, 200, "OK", fin_json);
@@ -2447,7 +2568,11 @@ int main(int argc, char **argv) {
         else if (a == "--port" && need(1)) cfg.serve_port = atoi(argv[++i]);
         else if (a == "--zdr") { cfg.zdr_mode = true; cfg.use_cache = false; }
         else if (a == "--cache-ttl-sec" && need(1)) cfg.cache_ttl_sec = atoi(argv[++i]);
+        else if (a == "--encrypt-disk-cache") cfg.encrypt_disk_cache = true;
         else if (a == "--cache-master-key-file" && need(1)) cfg.cache_master_key_file = argv[++i];
+        else if (a == "--l3-cache-dir" && need(1)) cfg.l3_cache_dir = argv[++i];
+        else if (a == "--l3-max-gib" && need(1)) cfg.l3_max_gib = strtoll(argv[++i], nullptr, 10);
+        else if (a == "--l3-max-write-gib-per-day" && need(1)) cfg.l3_max_write_gib_day = strtoll(argv[++i], nullptr, 10);
         else if (a == "--max-requests" && need(1)) cfg.max_requests = atoi(argv[++i]);
         else if (a == "--prompt" && need(1)) cfg.prompt = argv[++i];
         else if (a == "--dump-top128-logits" && need(1)) cfg.dump_top128_path = argv[++i];
@@ -2510,7 +2635,7 @@ int main(int argc, char **argv) {
             std::vector<int32_t> pids(rids.begin(), rids.end());
             std::vector<std::string> empty_stops;
             Ds41CoordCmd cmd = { DS41_CMD_GEN, cfg.max_new, cfg.do_bench ? 0 : 1,
-                                 (int32_t)pids.size(), (cfg.thinking_mode == "thinking") ? 1 : 0, 0, 0 };
+                                 (int32_t)pids.size(), (cfg.thinking_mode == "thinking") ? 1 : 0, 0, 0, 0 };
             if (!ds41_broadcast_cmd(eng, cmd, pids, empty_stops)) {
                 rc = 1;
             } else {
@@ -2518,7 +2643,7 @@ int main(int argc, char **argv) {
                 Ds41GenResult res;
                 DsV41StreamState sse;
                 sse.init(-1, false, "cli", (long)time(nullptr), "deepseek-v4.1-flash-1017", cfg.thinking_mode == "thinking");
-                if (generate_real_sequence(eng, eng.coord_seq, pids, cfg.max_new, !cfg.do_bench, &sse, res,
+                if (generate_real_sequence(eng, eng.coord_seq, pids, 0, cfg.max_new, !cfg.do_bench, &sse, res,
                                            cfg.dump_top128_path.empty() ? nullptr : &recs) != PT_OK) {
                     rc = 1;
                 } else {

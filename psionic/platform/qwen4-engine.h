@@ -8,6 +8,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "l3-cache.h"
 #include <stdlib.h>
 #include <string.h>
 #include "qwen4-gguf.h"
@@ -486,5 +487,17 @@ int  qwen4_prefix_sweep_expired(Qwen4Session *s, int64_t now_ms);
 int  qwen4_prefix_save_file(Qwen4Session *s, const int32_t *tokens, int n_tokens, const char *path);
 int  qwen4_prefix_load_bytes(Qwen4Session *s, const uint8_t *data, size_t len, int32_t **out_tokens, int *out_n_tokens);
 int  qwen4_prefix_load_mmap(Qwen4Session *s, const char *path, int32_t **out_tokens, int *out_n_tokens);
+void     qwen4_session_set_l3_skip_dram(Qwen4Session *s, int skip_dram_kv);
+uint64_t qwen4_session_l3_quant_profile(const Qwen4Session *s);
+int      qwen4_l3_commit_session(Qwen4Session *s, PsionicL3Store *store,
+                                 const uint8_t model_sha32[32], uint64_t salt_id,
+                                 const uint8_t enc_key32[32], int cache_prompt,
+                                 const int32_t *tokens, int n_tokens,
+                                 int prev_ckpt_tokens, int is_sys_prefix);
+int      qwen4_l3_restore_session(Qwen4Session *s, PsionicL3Store *store,
+                                  const uint8_t model_sha32[32], uint64_t salt_id,
+                                  const uint8_t enc_key32[32], int cache_prompt,
+                                  const int32_t *req_tokens, int req_n_tokens,
+                                  int *out_restored_tokens);
 
 #endif /* PSIONIC_QWEN4_ENGINE_H */

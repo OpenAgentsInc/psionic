@@ -77,6 +77,7 @@ cat > "$bundle_src" <<EOF
 #load "$repo/psionic/lib/gguf-inspect.coax";
 #load "$repo/psionic/lib/http-guard.coax";
 #load "$repo/psionic/lib/cache-security.coax";
+#load "$repo/psionic/lib/l3-cache.coax";
 EOF
 
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
@@ -104,6 +105,7 @@ pids=()
 /usr/bin/clang -fobjc-arc -mmacosx-version-min=14.0 -O2 -Wall -Wextra -I"$here" -c "$here/metal-host.m" -o "$out/obj/metal-host.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-gguf.c" -o "$out/obj/qwen4-gguf.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-tokenizer.c" -o "$out/obj/qwen4-tokenizer.o" & pids+=($!)
+/usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/l3-cache.c" -o "$out/obj/l3-cache.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-metal.c" -o "$out/obj/qwen4-metal.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-serve.c" -o "$out/obj/qwen4-serve.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-cli.c" -o "$out/obj/qwen4-cli.o" & pids+=($!)
@@ -118,6 +120,7 @@ common_objs=(
   "$out/obj/qwen4-gguf.o"
   "$out/obj/qwen4-tokenizer.o"
   "$out/obj/qwen4-coax-bundle.o"
+  "$out/obj/l3-cache.o"
   "$out/obj/qwen4-metal.o"
 )
 if [[ ${#extra_objs[@]} -gt 0 ]]; then

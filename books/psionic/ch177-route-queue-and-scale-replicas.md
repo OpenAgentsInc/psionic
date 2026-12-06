@@ -43,13 +43,14 @@ serving and when that ends, and its own prefix trie and frames
 RrRefusal :: enum u8 {none;shape;client;full;cold;}
 // affinity: the smallest predicted finish, counting cached blocks. least:
 // the same prediction, blind to the cache. round: the next replica in turn
-// with room.
-RrPolicy :: enum u8 {affinity;least;round;}
+// with room. sticky_spill: prefix-matching replica below sat_threshold_us,
+// spilling over by power-of-two-choices once saturated.
+RrPolicy :: enum u8 {affinity;least;round;sticky_spill;}
 RrPhase :: enum u8 {off;starting;ready;}
 // replicas: running at the start. depth: most requests waiting at one
 // replica. share: most requests one client may have queued or running.
 // events: the most event times a simulation may take.
-RrConfig :: struct {policy:RrPolicy;replicas:int;depth:int;clients:int;share:int;pages:PgConfig;events:int;}
+RrConfig :: struct {policy:RrPolicy;replicas:int;depth:int;clients:int;share:int;pages:PgConfig;events:int;sat_threshold_us:int;warmup_window_us:int;}
 RrRequest :: struct {client:int;arrive:int;prompt:int;output:int;}
 // One replica: its queue (request numbers, oldest first), the predicted
 // cost of what waits there, the request it is serving and when that ends,
@@ -136,7 +137,9 @@ turn.
 // Refuse a request outside the bounds or over its client's share (held: each
 // client's requests queued or running); otherwise take the replica, running or
 // starting with room in its queue, with the smallest predicted finish, the
-// lowest number on a tie. Round robin takes the first with room from turn.
+// lowest number on a tie. Round robin takes the first with room from turn;
+// sticky_spill keeps a prefix-matching replica below sat_threshold_us and
+// spills over by power-of-two-choices once saturated.
 rr_route :: (rep:[]RrReplica,cfg:RrConfig,r:RrRequest,tok:[]int,now:int,held:[8]int,turn:int)->RrPick #effects(all) {
     pick:=RrPick.{refusal=RrRefusal.shape,replica=-1,turn=turn};
     if r.client<0 || r.client>=cfg.clients || r.prompt<1 || r.prompt>PG_PROMPT || r.output<1 || r.output>RR_OUTPUT {return pick;}
@@ -144,10 +147,12 @@ rr_route :: (rep:[]RrReplica,cfg:RrConfig,r:RrRequest,tok:[]int,now:int,held:[8]
     if held[r.client]>=cfg.share {return pick;}
     pick.refusal=RrRefusal.cold;
     for k:0..<rep.count {if rep[k].phase!=RrPhase.off {pick.refusal=RrRefusal.full;}}
+    if pick.refusal==RrRefusal.cold {return pick;}
+    if cfg.policy==RrPolicy.sticky_spill {return rr_route_sticky_spill(rep,cfg,r,tok,now,turn);}
     for j:0..<rep.count {
         k:=j;
         if cfg.policy==RrPolicy.round {k=(turn+j)%rep.count;}
-        if rep[k].phase==RrPhase.off || rep[k].nq>=cfg.depth {continue;}
+        if !rr_room(rep[k],cfg,now) {continue;}
         c:=0;
         if cfg.policy==RrPolicy.affinity {c=pg_match(rep[k].st,0,tok,r.prompt).n;}
         e:=rr_wait(rep,k,now)+rr_cost(r.prompt,r.output,c*cfg.pages.page);
@@ -460,7 +465,7 @@ rr_sim :: (cfg:RrConfig,sc:RrScaler,reqs:[]RrRequest,tok:[]int)->RrSim #effects(
     if s.status!=RrStatus.ok {return s;}
     rep:[8]RrReplica;
     for k:0..<RR_REPLICAS {
-        rep[k]=RrReplica.{running=-1,st=rr_store(cfg.pages)};
+        rep[k]=RrReplica.{ready_at=-cfg.warmup_window_us,running=-1,st=rr_store(cfg.pages)};
         if k<cfg.replicas {rep[k].phase=RrPhase.ready;}
     }
     s.n=reqs.count;s.peak=cfg.replicas;

@@ -826,6 +826,7 @@ struct Qwen4Session {
     int64_t           cur_now_ms;
     int64_t           cache_ttl_ms;
     int               zdr_mode;
+    int               l3_skip_dram_kv;
 
     /* Optional chunk-by-chunk prefill progress callback */
     Qwen4PrefillProgressFn prefill_progress_cb;
@@ -5863,7 +5864,7 @@ void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
         next_sn.has_logits = 1;
     }
 
-    if (plan.save_kv_backup && n_tokens <= QWEN4_SNAP_KV_MAX) {
+    if (!s->l3_skip_dram_kv && plan.save_kv_backup && n_tokens <= QWEN4_SNAP_KV_MAX) {
         const size_t tok_u16 = 2u * q4_kv_head_u16(s->kv_mode);
         const size_t kp_esz = s->kpool_fp16 ? sizeof(uint16_t) : sizeof(float);
         size_t kv_elems = (size_t)s->n_qsa_all * (size_t)n_tokens * tok_u16;
@@ -6247,6 +6248,369 @@ int qwen4_prefix_load_mmap(Qwen4Session *s, const char *path, int32_t **out_toke
     int rc = qwen4_prefix_load_bytes(s, map, fsize, out_tokens, out_n_tokens);
     munmap((void *)map, fsize);
     return rc;
+}
+
+/* ---- Skip-DRAM (L1 <-> L3, cap[1] = 0) 2,048-token Block + Boundary Sidecar Streaming ---- */
+
+void qwen4_session_set_l3_skip_dram(Qwen4Session *s, int skip_dram_kv) {
+    if (!s) return;
+    s->l3_skip_dram_kv = skip_dram_kv ? 1 : 0;
+}
+
+uint64_t qwen4_session_l3_quant_profile(const Qwen4Session *s) {
+    if (!s) return 0ULL;
+    uint64_t p = 0x51344C3300000000ULL; /* "Q4L3" */
+    p |= (uint64_t)(s->kv_mode & 0xFF);
+    p |= ((uint64_t)(s->gdn_bf16 ? 1 : 0)) << 8;
+    p |= ((uint64_t)(s->kpool_fp16 ? 1 : 0)) << 9;
+    p |= ((uint64_t)(s->mtp_ready ? 1 : 0)) << 10;
+    p |= ((uint64_t)(s->disable_qsa ? 1 : 0)) << 11;
+    p |= ((uint64_t)(s->n_gdn & 0xFF)) << 16;
+    p |= ((uint64_t)(s->n_qsa_trunk & 0xFF)) << 24;
+    return p;
+}
+
+typedef struct {
+    uint8_t  magic[8];
+    uint32_t version;
+    uint32_t flags;
+    int32_t  n_tokens;
+    int32_t  n_blocks;
+    int32_t  mrope_pos;
+    int32_t  mtp_pos;
+    int32_t  mtp_mrope_pos;
+    int32_t  ple_prev0;
+    int32_t  ple_prev1;
+    int32_t  n_gdn;
+    int32_t  n_qsa_trunk;
+    int32_t  n_qsa_all;
+    int32_t  n_vocab;
+    float    qsa_tail_k[16][4][128];
+    uint32_t qsa_tail_pos[16][4][3];
+} Q4L3SidecarHdr;
+
+static void q4_l3_block_bounds(const Qwen4Session *s, int qi, int block_idx,
+                               int *out_row0, int *out_nrows, int *out_kp0, int *out_nkp) {
+    if (qi < s->n_qsa_trunk) {
+        *out_row0  = block_idx * PSIONIC_L3_BLOCK_TOKENS;
+        *out_nrows = PSIONIC_L3_BLOCK_TOKENS;
+        *out_kp0   = block_idx * (PSIONIC_L3_BLOCK_TOKENS / 4);
+        *out_nkp   = PSIONIC_L3_BLOCK_TOKENS / 4;
+    } else {
+        /* At s->pos == (k+1)*2048, s->mtp_pos == (k+1)*2048 - 1, so pooled 4-row blocks
+           are materialized through (k+1)*512 - 1 (row (k+1)*2048 - 4). */
+        if (block_idx == 0) {
+            *out_row0  = 0;
+            *out_nrows = PSIONIC_L3_BLOCK_TOKENS - 4;
+            *out_kp0   = 0;
+            *out_nkp   = (PSIONIC_L3_BLOCK_TOKENS / 4) - 1;
+        } else {
+            *out_row0  = block_idx * PSIONIC_L3_BLOCK_TOKENS - 4;
+            *out_nrows = PSIONIC_L3_BLOCK_TOKENS;
+            *out_kp0   = block_idx * (PSIONIC_L3_BLOCK_TOKENS / 4) - 1;
+            *out_nkp   = PSIONIC_L3_BLOCK_TOKENS / 4;
+        }
+    }
+}
+
+static int q4_l3_gather_block_cb(void *engine_ctx,
+                                 int block_idx,
+                                 PsionicL3ConstSpan *out_spans,
+                                 size_t max_spans,
+                                 size_t *out_n_spans,
+                                 size_t *out_block_bytes) {
+    const Qwen4Session *s = (const Qwen4Session *)engine_ctx;
+    if (!s || block_idx < 0) return -1;
+    const size_t tok_bytes    = 2u * q4_kv_head_u16(s->kv_mode) * sizeof(uint16_t);
+    const size_t kp_blk_bytes = 128u * (s->kpool_fp16 ? sizeof(uint16_t) : sizeof(float));
+
+    size_t idx = 0;
+    size_t total = 0;
+    for (int qi = 0; qi < s->n_qsa_all; qi++) {
+        if (idx + 3u > max_spans) return -1;
+        int row0 = 0, nrows = 0, kp0 = 0, nkp = 0;
+        q4_l3_block_bounds(s, qi, block_idx, &row0, &nrows, &kp0, &nkp);
+        size_t kv_b = (size_t)nrows * tok_bytes;
+        size_t kp_b = (size_t)nkp * kp_blk_bytes;
+        out_spans[idx++] = (PsionicL3ConstSpan){
+            (const uint8_t *)pm_contents(s->qsa[qi].k_cache_bf16) + (size_t)row0 * tok_bytes, kv_b
+        };
+        out_spans[idx++] = (PsionicL3ConstSpan){
+            (const uint8_t *)pm_contents(s->qsa[qi].v_cache_bf16) + (size_t)row0 * tok_bytes, kv_b
+        };
+        out_spans[idx++] = (PsionicL3ConstSpan){
+            (const uint8_t *)pm_contents(s->qsa[qi].k_pool_f32) + (size_t)kp0 * kp_blk_bytes, kp_b
+        };
+        total += 2u * kv_b + kp_b;
+    }
+    *out_n_spans = idx;
+    *out_block_bytes = total;
+    return 0;
+}
+
+static int q4_l3_prepare_block_cb(void *engine_ctx,
+                                  int block_idx,
+                                  int total_restored_tokens,
+                                  PsionicL3MutSpan *out_spans,
+                                  size_t max_spans,
+                                  size_t *out_n_spans) {
+    Qwen4Session *s = (Qwen4Session *)engine_ctx;
+    if (!s || block_idx < 0 || total_restored_tokens <= 0 || total_restored_tokens > s->max_ctx) return -1;
+    if (block_idx == 0 && ensure_kv_capacity(s, total_restored_tokens) != 0) return -1;
+
+    const size_t tok_bytes    = 2u * q4_kv_head_u16(s->kv_mode) * sizeof(uint16_t);
+    const size_t kp_blk_bytes = 128u * (s->kpool_fp16 ? sizeof(uint16_t) : sizeof(float));
+
+    size_t idx = 0;
+    for (int qi = 0; qi < s->n_qsa_all; qi++) {
+        if (idx + 3u > max_spans) return -1;
+        int row0 = 0, nrows = 0, kp0 = 0, nkp = 0;
+        q4_l3_block_bounds(s, qi, block_idx, &row0, &nrows, &kp0, &nkp);
+        size_t kv_b = (size_t)nrows * tok_bytes;
+        size_t kp_b = (size_t)nkp * kp_blk_bytes;
+        out_spans[idx++] = (PsionicL3MutSpan){
+            (uint8_t *)pm_contents(s->qsa[qi].k_cache_bf16) + (size_t)row0 * tok_bytes, kv_b
+        };
+        out_spans[idx++] = (PsionicL3MutSpan){
+            (uint8_t *)pm_contents(s->qsa[qi].v_cache_bf16) + (size_t)row0 * tok_bytes, kv_b
+        };
+        out_spans[idx++] = (PsionicL3MutSpan){
+            (uint8_t *)pm_contents(s->qsa[qi].k_pool_f32) + (size_t)kp0 * kp_blk_bytes, kp_b
+        };
+    }
+    *out_n_spans = idx;
+    return 0;
+}
+
+static int q4_l3_apply_sidecar_cb(void *engine_ctx,
+                                  const int32_t *tokens,
+                                  int n_tokens,
+                                  int n_blocks,
+                                  int has_logits,
+                                  const uint8_t *sidecar_buf,
+                                  size_t sidecar_len) {
+    Qwen4Session *s = (Qwen4Session *)engine_ctx;
+    if (!s || !tokens || n_tokens <= 0 || n_tokens > s->max_ctx || !sidecar_buf || sidecar_len < sizeof(Q4L3SidecarHdr)) {
+        return -1;
+    }
+    if (ensure_kv_capacity(s, n_tokens) != 0) return -1;
+
+    Q4L3SidecarHdr shdr;
+    memcpy(&shdr, sidecar_buf, sizeof(shdr));
+    const size_t V = (size_t)s->gguf.hp.n_vocab;
+    int gdn_bf16_snap = (shdr.flags & 1u) ? 1 : 0;
+    int mtp_snap      = (shdr.flags & 2u) ? 1 : 0;
+    int has_lg_snap   = (shdr.flags & 4u) ? 1 : 0;
+    int kv_mode_snap  = (int)((shdr.flags >> 4) & 3u);
+    int kp_fp16_snap  = (shdr.flags & 64u) ? 1 : 0;
+
+    if (memcmp(shdr.magic, "Q4L3SID1", 8) != 0 || shdr.version != 1u ||
+        shdr.n_tokens != n_tokens || shdr.n_blocks != n_blocks ||
+        shdr.n_gdn != s->n_gdn || shdr.n_qsa_trunk != s->n_qsa_trunk ||
+        shdr.n_qsa_all != s->n_qsa_all || shdr.n_qsa_all > 16 ||
+        shdr.n_vocab != (int32_t)V ||
+        gdn_bf16_snap != s->gdn_bf16 || kv_mode_snap != s->kv_mode ||
+        kp_fp16_snap != s->kpool_fp16 || (s->mtp_ready && !mtp_snap)) {
+        return -1;
+    }
+
+    const size_t ssm_bytes    = (size_t)s->n_gdn * 32u * 128u * 128u * (s->gdn_bf16 ? sizeof(uint16_t) : sizeof(float));
+    const size_t conv_bytes   = (size_t)s->n_gdn * 8192u * 3u * sizeof(float);
+    const size_t ple_bytes    = 8192u * 9u * sizeof(float);
+    const size_t tok_bytes    = 2u * q4_kv_head_u16(s->kv_mode) * sizeof(uint16_t);
+    const size_t kp_blk_bytes = 128u * (s->kpool_fp16 ? sizeof(uint16_t) : sizeof(float));
+
+    size_t cur = sizeof(shdr);
+    if (cur + ssm_bytes + conv_bytes + ple_bytes > sidecar_len) return -1;
+    memcpy(pm_contents(s->gdn_ssm_buf),  sidecar_buf + cur, ssm_bytes);  cur += ssm_bytes;
+    memcpy(pm_contents(s->gdn_conv_buf), sidecar_buf + cur, conv_bytes); cur += conv_bytes;
+    memcpy(pm_contents(s->ple_conv_buf), sidecar_buf + cur, ple_bytes);  cur += ple_bytes;
+
+    for (int qi = 0; qi < s->n_qsa_all; qi++) {
+        int qpos = (qi < s->n_qsa_trunk) ? n_tokens : shdr.mtp_pos;
+        if (qpos < 0) qpos = 0;
+        int base_pos = qpos & ~3;
+        float    *kr = (float *)pm_contents(s->qsa[qi].k_raw_ring);
+        uint32_t *pr = (uint32_t *)pm_contents(s->qsa[qi].pos_ring);
+        for (int m = 0; m < 4; m++) {
+            int rs = (base_pos + m) & 4095;
+            memcpy(kr + (size_t)rs * 128u, shdr.qsa_tail_k[qi][m], 128u * sizeof(float));
+            memcpy(pr + (size_t)rs * 3u,   shdr.qsa_tail_pos[qi][m], 3u * sizeof(uint32_t));
+        }
+        int blk_rows = (qi < s->n_qsa_trunk)
+            ? (n_blocks * PSIONIC_L3_BLOCK_TOKENS)
+            : ((n_blocks == 0) ? 0 : (n_blocks * PSIONIC_L3_BLOCK_TOKENS - 4));
+        int blk_kp = (qi < s->n_qsa_trunk)
+            ? (n_blocks * (PSIONIC_L3_BLOCK_TOKENS / 4))
+            : ((n_blocks == 0) ? 0 : (n_blocks * (PSIONIC_L3_BLOCK_TOKENS / 4) - 1));
+        int tail_rows = (qpos > blk_rows) ? (qpos - blk_rows) : 0;
+        int tail_kp   = ((qpos / 4) > blk_kp) ? ((qpos / 4) - blk_kp) : 0;
+
+        if (tail_rows > 0) {
+            size_t kv_b = (size_t)tail_rows * tok_bytes;
+            if (cur + 2u * kv_b > sidecar_len) return -1;
+            memcpy((uint8_t *)pm_contents(s->qsa[qi].k_cache_bf16) + (size_t)blk_rows * tok_bytes, sidecar_buf + cur, kv_b);
+            cur += kv_b;
+            memcpy((uint8_t *)pm_contents(s->qsa[qi].v_cache_bf16) + (size_t)blk_rows * tok_bytes, sidecar_buf + cur, kv_b);
+            cur += kv_b;
+        }
+        if (tail_kp > 0) {
+            size_t kp_b = (size_t)tail_kp * kp_blk_bytes;
+            if (cur + kp_b > sidecar_len) return -1;
+            memcpy((uint8_t *)pm_contents(s->qsa[qi].k_pool_f32) + (size_t)blk_kp * kp_blk_bytes, sidecar_buf + cur, kp_b);
+            cur += kp_b;
+        }
+    }
+
+    if (mtp_snap) {
+        if (cur + 8192u * sizeof(float) > sidecar_len) return -1;
+        if (s->mtp_ready) memcpy(pm_contents(s->mtp_h_nextn), sidecar_buf + cur, 8192u * sizeof(float));
+        cur += 8192u * sizeof(float);
+    }
+    if (has_lg_snap) {
+        if (cur + V * sizeof(float) > sidecar_len) return -1;
+        memcpy(pm_contents(s->logits_buf), sidecar_buf + cur, V * sizeof(float));
+        cur += V * sizeof(float);
+    }
+    if (cur != sidecar_len) return -1;
+
+    (void)record_live_tokens(s, 0, tokens, n_tokens);
+    s->pos = n_tokens;
+    s->live_salt_id = s->cur_salt_id;
+    s->mrope_pos = shdr.mrope_pos;
+    s->mtp_pos = shdr.mtp_pos;
+    s->mtp_mrope_pos = shdr.mtp_mrope_pos;
+    s->ple_prev[0] = shdr.ple_prev0;
+    s->ple_prev[1] = shdr.ple_prev1;
+    s->mtp_pend_a = 0;
+    s->gdn_pend_fold_a = 0;
+    s->qsa_repool_nb = 0;
+    s->logits_valid_at = (has_logits && has_lg_snap) ? n_tokens : -1;
+    s->topk_valid_at = -1;
+    qwen4_prefix_save(s, tokens, n_tokens);
+    return 0;
+}
+
+int qwen4_l3_commit_session(Qwen4Session *s, PsionicL3Store *store,
+                            const uint8_t model_sha32[32], uint64_t salt_id,
+                            const uint8_t enc_key32[32], int cache_prompt,
+                            const int32_t *tokens, int n_tokens,
+                            int prev_ckpt_tokens, int is_sys_prefix) {
+    if (!s || !store || !model_sha32) return PSIONIC_L3_REFUSE_SHAPE;
+    if (!cache_prompt || s->zdr_mode) {
+        return psionic_l3_commit(store, model_sha32, qwen4_session_l3_quant_profile(s),
+                                 salt_id, enc_key32, cache_prompt, tokens, n_tokens,
+                                 prev_ckpt_tokens, is_sys_prefix, 0, 0,
+                                 NULL, NULL, NULL, 0);
+    }
+    if (!tokens || n_tokens <= 0 || n_tokens != s->pos || n_tokens > s->max_ctx || s->n_qsa_all > 16) {
+        return PSIONIC_L3_REFUSE_SHAPE;
+    }
+    if (flush_mtp_pending(s) != 0) return PSIONIC_L3_ERR_IO;
+    if (flush_gdn_lazy_fold(s) != 0) return PSIONIC_L3_ERR_IO;
+
+    const int n_blocks = n_tokens / PSIONIC_L3_BLOCK_TOKENS;
+    const int has_lg   = (s->logits_valid_at == n_tokens) ? 1 : 0;
+    const size_t V     = (size_t)s->gguf.hp.n_vocab;
+
+    Q4L3SidecarHdr shdr;
+    memset(&shdr, 0, sizeof(shdr));
+    memcpy(shdr.magic, "Q4L3SID1", 8);
+    shdr.version       = 1u;
+    shdr.flags         = (s->gdn_bf16 ? 1u : 0u) | (s->mtp_ready ? 2u : 0u) |
+                         (has_lg ? 4u : 0u) | (s->disable_qsa ? 8u : 0u) |
+                         (((uint32_t)(s->kv_mode & 3)) << 4) | (s->kpool_fp16 ? 64u : 0u);
+    shdr.n_tokens      = n_tokens;
+    shdr.n_blocks      = n_blocks;
+    shdr.mrope_pos     = s->mrope_pos;
+    shdr.mtp_pos       = s->mtp_pos;
+    shdr.mtp_mrope_pos = s->mtp_mrope_pos;
+    shdr.ple_prev0     = s->ple_prev[0];
+    shdr.ple_prev1     = s->ple_prev[1];
+    shdr.n_gdn         = s->n_gdn;
+    shdr.n_qsa_trunk   = s->n_qsa_trunk;
+    shdr.n_qsa_all     = s->n_qsa_all;
+    shdr.n_vocab       = (int32_t)V;
+
+    for (int qi = 0; qi < s->n_qsa_all; qi++) {
+        int qpos = (qi < s->n_qsa_trunk) ? n_tokens : s->mtp_pos;
+        if (qpos < 0) qpos = 0;
+        int base_pos = qpos & ~3;
+        const float    *kr = (const float *)pm_contents(s->qsa[qi].k_raw_ring);
+        const uint32_t *pr = (const uint32_t *)pm_contents(s->qsa[qi].pos_ring);
+        for (int m = 0; m < 4; m++) {
+            int rs = (base_pos + m) & 4095;
+            memcpy(shdr.qsa_tail_k[qi][m],   kr + (size_t)rs * 128u, 128u * sizeof(float));
+            memcpy(shdr.qsa_tail_pos[qi][m], pr + (size_t)rs * 3u,   3u * sizeof(uint32_t));
+        }
+    }
+
+    const size_t ssm_bytes    = (size_t)s->n_gdn * 32u * 128u * 128u * (s->gdn_bf16 ? sizeof(uint16_t) : sizeof(float));
+    const size_t conv_bytes   = (size_t)s->n_gdn * 8192u * 3u * sizeof(float);
+    const size_t ple_bytes    = 8192u * 9u * sizeof(float);
+    const size_t tok_bytes    = 2u * q4_kv_head_u16(s->kv_mode) * sizeof(uint16_t);
+    const size_t kp_blk_bytes = 128u * (s->kpool_fp16 ? sizeof(uint16_t) : sizeof(float));
+
+    PsionicL3ConstSpan ssp[64];
+    size_t n_ssp = 0;
+    ssp[n_ssp++] = (PsionicL3ConstSpan){ &shdr, sizeof(shdr) };
+    ssp[n_ssp++] = (PsionicL3ConstSpan){ pm_contents(s->gdn_ssm_buf),  ssm_bytes };
+    ssp[n_ssp++] = (PsionicL3ConstSpan){ pm_contents(s->gdn_conv_buf), conv_bytes };
+    ssp[n_ssp++] = (PsionicL3ConstSpan){ pm_contents(s->ple_conv_buf), ple_bytes };
+
+    for (int qi = 0; qi < s->n_qsa_all; qi++) {
+        int qpos = (qi < s->n_qsa_trunk) ? n_tokens : s->mtp_pos;
+        if (qpos < 0) qpos = 0;
+        int blk_rows = (qi < s->n_qsa_trunk)
+            ? (n_blocks * PSIONIC_L3_BLOCK_TOKENS)
+            : ((n_blocks == 0) ? 0 : (n_blocks * PSIONIC_L3_BLOCK_TOKENS - 4));
+        int blk_kp = (qi < s->n_qsa_trunk)
+            ? (n_blocks * (PSIONIC_L3_BLOCK_TOKENS / 4))
+            : ((n_blocks == 0) ? 0 : (n_blocks * (PSIONIC_L3_BLOCK_TOKENS / 4) - 1));
+        int tail_rows = (qpos > blk_rows) ? (qpos - blk_rows) : 0;
+        int tail_kp   = ((qpos / 4) > blk_kp) ? ((qpos / 4) - blk_kp) : 0;
+        if (tail_rows > 0) {
+            size_t kv_b = (size_t)tail_rows * tok_bytes;
+            ssp[n_ssp++] = (PsionicL3ConstSpan){
+                (const uint8_t *)pm_contents(s->qsa[qi].k_cache_bf16) + (size_t)blk_rows * tok_bytes, kv_b
+            };
+            ssp[n_ssp++] = (PsionicL3ConstSpan){
+                (const uint8_t *)pm_contents(s->qsa[qi].v_cache_bf16) + (size_t)blk_rows * tok_bytes, kv_b
+            };
+        }
+        if (tail_kp > 0) {
+            size_t kp_b = (size_t)tail_kp * kp_blk_bytes;
+            ssp[n_ssp++] = (PsionicL3ConstSpan){
+                (const uint8_t *)pm_contents(s->qsa[qi].k_pool_f32) + (size_t)blk_kp * kp_blk_bytes, kp_b
+            };
+        }
+    }
+    if (s->mtp_ready) {
+        ssp[n_ssp++] = (PsionicL3ConstSpan){ pm_contents(s->mtp_h_nextn), 8192u * sizeof(float) };
+    }
+    if (has_lg) {
+        ssp[n_ssp++] = (PsionicL3ConstSpan){ pm_contents(s->logits_buf), V * sizeof(float) };
+    }
+
+    return psionic_l3_commit(store, model_sha32, qwen4_session_l3_quant_profile(s),
+                             salt_id, enc_key32, cache_prompt, tokens, n_tokens,
+                             prev_ckpt_tokens, is_sys_prefix, has_lg, 0,
+                             q4_l3_gather_block_cb, s, ssp, n_ssp);
+}
+
+int qwen4_l3_restore_session(Qwen4Session *s, PsionicL3Store *store,
+                             const uint8_t model_sha32[32], uint64_t salt_id,
+                             const uint8_t enc_key32[32], int cache_prompt,
+                             const int32_t *req_tokens, int req_n_tokens,
+                             int *out_restored_tokens) {
+    if (out_restored_tokens) *out_restored_tokens = 0;
+    if (!s || !store || !model_sha32 || !req_tokens || !out_restored_tokens) {
+        return PSIONIC_L3_REFUSE_SHAPE;
+    }
+    return psionic_l3_restore(store, model_sha32, qwen4_session_l3_quant_profile(s),
+                              salt_id, enc_key32, cache_prompt, req_tokens, req_n_tokens, 0,
+                              q4_l3_prepare_block_cb, NULL, q4_l3_apply_sidecar_cb,
+                              s, out_restored_tokens);
 }
 
 /* ---- Prefill & Single-Step Decode ---- */

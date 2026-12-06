@@ -21,6 +21,8 @@
 #load "@coax/crypto/sha256.coax";
 #load "../http-guard.coax";
 #load "../cache-security.coax";
+#load "../l3-cache.coax";
+#load "../deepseek/cache.coax";
 
 // ---- Exact DeepSeek-V4.1-Flash-1017 Architectural Constants ----
 

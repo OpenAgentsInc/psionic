@@ -238,13 +238,13 @@ else
 fi
 
 "$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/json-schema.c" -o "$out/obj/json-schema.o"
-for unit in cuda-host inkling-gguf inkling-cuda inkling-serve inkling-cli; do
+for unit in cuda-host inkling-gguf l3-cache inkling-cuda inkling-serve inkling-cli; do
   "$cc" "${cflags[@]}" -c "$here/$unit.c" -o "$out/obj/$unit.o"
 done
 
-"$cc" "$out/obj/cuda-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-cuda.o" "$out/obj/json-schema.o" "$out/obj/inkling-serve.o" \
+"$cc" "$out/obj/cuda-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-cuda.o" "$out/obj/json-schema.o" "$out/obj/l3-cache.o" "$out/obj/inkling-serve.o" \
   ${LDFLAGS:-} "${libs[@]}" -o "$out/psionic-inkling-serve$exe"
-"$cc" "$out/obj/cuda-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-cuda.o" "$out/obj/inkling-cli.o" \
+"$cc" "$out/obj/cuda-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-cuda.o" "$out/obj/json-schema.o" "$out/obj/l3-cache.o" "$out/obj/inkling-cli.o" \
   ${LDFLAGS:-} "${libs[@]}" -o "$out/psionic-inkling-cli$exe"
 
 if [ "$ptx_bundle" != "0" ]; then

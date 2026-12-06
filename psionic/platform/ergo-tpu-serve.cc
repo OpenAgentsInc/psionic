@@ -8,6 +8,7 @@
 #include "tpu-host.h"
 #include "tpu-ergo-loader.h"
 #include "tpu-gcs-peer.h"
+#include "l3-cache.h"
 #include "tpu-coax.h"
 #include "psionic-serve-security.h"
 #include "tpu-pylon-beacon.h"
@@ -256,7 +257,11 @@ struct CliConfig {
     std::string allow_origin;
     bool zdr_mode = false;
     int cache_ttl_sec = 0;
+    bool encrypt_disk_cache = false;
     std::string cache_master_key_file;
+    std::string l3_cache_dir;
+    int64_t l3_max_gib = 0;
+    int64_t l3_max_write_gib_day = -1;
     bool do_bench = false;
     bool do_parity = false;
     bool do_bench_long = false;
@@ -313,6 +318,8 @@ struct TpuErgoEngine {
     std::vector<int32_t> kv_tokens;
     int dspark_kv_len = 0;
     int kv_high_water = 0;
+    PsionicL3Store *l3_store = nullptr;
+    uint8_t l3_model_sha32[32] = {0};
 
     /* Multi-host command sequence counter */
     uint64_t coord_seq = 0;
@@ -1717,10 +1724,35 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
         if (st != PT_OK) return st;
     }
 
+    const char *mref = !eng.cfg.pylon_model_digest.empty() ? eng.cfg.pylon_model_digest.c_str()
+                                                           : (!eng.cfg.model_dir.empty() ? eng.cfg.model_dir.c_str() : "ergo-1.1t");
+    psionic_l3_model_sha256_from_str(mref, eng.l3_model_sha32);
+    if (!eng.cfg.l3_cache_dir.empty()) {
+        PsionicL3Config l3c;
+        memset(&l3c, 0, sizeof(l3c));
+        l3c.cache_dir               = eng.cfg.l3_cache_dir.c_str();
+        l3c.requested_max_gib       = eng.cfg.l3_max_gib;
+        l3c.requested_write_gib_day = eng.cfg.l3_max_write_gib_day;
+        l3c.is_pylon                = 1;
+        l3c.is_cloud_ephemeral      = 1;
+        l3c.zdr_mode                = eng.cfg.zdr_mode ? 1 : 0;
+        l3c.encrypt_disk_cache      = eng.cfg.encrypt_disk_cache ? 1 : 0;
+        l3c.cache_ttl_sec           = eng.cfg.cache_ttl_sec;
+        char l3err[256] = {0};
+        if (psionic_l3_open(&l3c, &eng.l3_store, l3err, sizeof(l3err)) != 0) {
+            fprintf(stderr, "[psionic-ergo-tpu] %s\n", l3err[0] ? l3err : "l3_open failed");
+            return PT_ARGUMENT;
+        }
+    }
+
     return PT_OK;
 }
 
 static void destroy_engine(TpuErgoEngine &eng) {
+    if (eng.l3_store) {
+        psionic_l3_close(eng.l3_store);
+        eng.l3_store = nullptr;
+    }
     pt_replicated_destroy(&eng.ctx_buf_8);
     pt_dspark_model_destroy(&eng.dspark);
     pt_ergo_model_destroy(&eng.ergo);
@@ -1969,6 +2001,9 @@ static int run_http_server(TpuErgoEngine &eng) {
             close(srv);
             return 1;
         }
+        if ((!mkf || !mkf[0]) && eng.l3_store) {
+            (void)psionic_l3_sync_default_salt_key(eng.l3_store, cache_master_key);
+        }
     }
     int eff_ttl_sec = (eng.cfg.cache_ttl_sec > 0) ? eng.cfg.cache_ttl_sec
                                                   : (eng.cfg.zdr_mode ? PSIONIC_DEFAULT_ZDR_TTL_S : 0);
@@ -2043,13 +2078,17 @@ static int run_http_server(TpuErgoEngine &eng) {
             coax_t_TpuSpendEval sev = tpu_pylon_eval_spend(bcfg, now_u);
             int64_t n_chips = tpu_pylon_chips_for_cfg(bcfg);
             bool pylon_ready = !bcfg.provider.empty() && !bcfg.model_digest.empty() && tpu_pylon_allows_inference(sev);
-            char j[1152];
+            PsionicL3Stats l3s;
+            psionic_l3_get_stats(eng.l3_store, &l3s);
+            char j[1536];
             snprintf(j, sizeof(j),
                      "{\"ok\":%s,\"model\":\"ergo-1.1t\",\"backend\":\"psionic-tpu-zero-python\","
                      "\"device\":\"%s\",\"chip\":\"%s\",\"devices\":%lld,\"chips\":%lld,"
                      "\"tp\":%d,\"ep\":%d,\"tree_nodes\":%d,\"nodes\":%d,\"dspark\":%s,"
                      "\"mxfp4_mode\":\"%s\",\"max_ctx\":%d,\"prefill_chunk\":%d,"
                      "\"zdr\":%s,\"cache_ttl_sec\":%d,"
+                     "\"l3_enabled\":%s,\"l3_hits_tokens\":%llu,\"l3_blocks_written\":%llu,"
+                     "\"l3_last_restore_ms\":%.3f,\"l3_last_restored_tokens\":%d,"
                      "\"spend_state\":\"%s\",\"spend_usd_cents\":%lld,\"budget_usd_cents\":%lld,"
                      "\"pylon_ready\":%s}",
                      tpu_pylon_allows_inference(sev) ? "true" : "false",
@@ -2064,6 +2103,11 @@ static int run_http_server(TpuErgoEngine &eng) {
                          : (eng.cfg.mxfp4_mode == COAX_TpuMxfp4Mode_mosaic ? "mosaic" : "stablehlo"))),
                      eng.cfg.max_seq, eng.cfg.prefill_chunk,
                      eng.cfg.zdr_mode ? "true" : "false", eff_ttl_sec,
+                     eng.l3_store ? "true" : "false",
+                     (unsigned long long)l3s.hits_tokens,
+                     (unsigned long long)l3s.blocks_written,
+                     l3s.last_restore_ms,
+                     l3s.last_restored_tokens,
                      tpu_pylon_spend_state_str(sev.state),
                      (long long)sev.spent_cents, (long long)bcfg.budget_cents,
                      pylon_ready ? "true" : "false");
@@ -2415,7 +2459,11 @@ int main(int argc, char **argv) {
         else if (a == "--port" && need(1)) cfg.serve_port = atoi(argv[++i]);
         else if (a == "--zdr") { cfg.zdr_mode = true; cfg.use_cache = false; }
         else if (a == "--cache-ttl-sec" && need(1)) cfg.cache_ttl_sec = atoi(argv[++i]);
+        else if (a == "--encrypt-disk-cache") cfg.encrypt_disk_cache = true;
         else if (a == "--cache-master-key-file" && need(1)) cfg.cache_master_key_file = argv[++i];
+        else if (a == "--l3-cache-dir" && need(1)) cfg.l3_cache_dir = argv[++i];
+        else if (a == "--l3-max-gib" && need(1)) cfg.l3_max_gib = strtoll(argv[++i], NULL, 10);
+        else if (a == "--l3-max-write-gib-per-day" && need(1)) cfg.l3_max_write_gib_day = strtoll(argv[++i], NULL, 10);
         else if (a == "--pylon-provider" && need(1)) cfg.pylon_provider = argv[++i];
         else if (a == "--pylon-slug" && need(1)) cfg.pylon_slug = argv[++i];
         else if (a == "--pylon-label" && need(1)) cfg.pylon_label = argv[++i];

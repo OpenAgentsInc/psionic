@@ -1,0 +1,848 @@
+// Skip-DRAM (L1 <-> L3) Chunked NVMe/GCS Hybrid State Cache & SSD P/E Endurance
+// Authority Planner (Issue #1196 / IR4).
+//
+// Owns:
+//   1. Chained salted SHA-256 2,048-token block identity:
+//        block_id[k] = SHA256(model_weights_sha256 || quant_profile || tenant_salt ||
+//                             block_id[k-1] || tokens[k*2048 ..< (k+1)*2048])
+//   2. SSD P/E write-endurance & capacity admission:
+//        --l3-max-gib (default 8 GiB Desktop, 64 GiB Pylon)
+//        --l3-max-write-gib-per-day (default 32 GiB/day Desktop, 0 = unbounded cloud)
+//        refuses --zdr, cache_prompt=false, stepped < 2,048 (except first >= 512 system
+//        prefix), single-object > max_bytes, and rolling-24h P/E budget exhaustion.
+//   3. Authenticated 24-bucket rolling-24h persistent ring header ("PSL3RNG1" + SHA-256).
+//   4. LRU block eviction and conversation recurrent-sidecar pruning (retaining system
+//      checkpoint + 2 most recent turn checkpoints per conversation).
+//   5. Longest-prefix L3 restore selection across committed block chains & sidecars.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/l3-cache.coax --pkg coax=coax/lib
+//   ./coax/bin/coax mutate psionic/lib/l3-cache.coax --pkg coax=coax/lib --root-only
+#load "@coax/crypto/sha256.coax";
+#authority;
+
+L3_BLOCK_TOKENS              :: 2048;
+L3_SYS_MIN_TOKENS            :: 512;
+L3_ID_BYTES                  :: 32;
+L3_MAX_TURN_SIDECARS         :: 2;
+L3_MAX_CHAIN_BLOCKS          :: 64;
+
+L3_GIB                       :: 1073741824;
+L3_DEFAULT_DESKTOP_MAX_GIB   :: 8;
+L3_DEFAULT_PYLON_MAX_GIB     :: 64;
+L3_DEFAULT_DESKTOP_WRITE_GIB :: 32;
+L3_DEFAULT_CLOUD_WRITE_GIB   :: 0;
+L3_MAX_GIB_BOUND             :: 65536;
+
+L3_PE_BUCKETS                :: 24;
+L3_BUCKET_SECS               :: 3600;
+L3_RING_VERSION              :: 1;
+L3_RING_PAYLOAD_BYTES        :: 400;
+L3_RING_HDR_BYTES            :: 432;
+L3_EMPTY_U64                 :: (cast(u64) 4294967295 << 32) | cast(u64) 4294967295;
+
+L3_OK                        :: 0;
+L3_REFUSE_SHAPE              :: 1;
+L3_REFUSE_ZDR                :: 2;
+L3_REFUSE_NO_CACHE_PROMPT    :: 3;
+L3_REFUSE_STEP_BELOW_STRIDE  :: 4;
+L3_REFUSE_CAPACITY           :: 5;
+L3_REFUSE_PE_ENDURANCE       :: 6;
+
+l3_s32_to_u32_bits :: (v: s32) -> u32 #effects(all) {
+  iv := cast(int) v;
+  if iv < 0 {
+    return cast(u32)(4294967296 + iv);
+  }
+  return cast(u32) iv;
+}
+
+l3_put_u32_le :: (dst: [] u8, off: int, v: u32) #effects(all) {
+  for i: 0..<4 {
+    dst[off + i] = cast(u8)((v >> cast(u32)(i * 8)) & 255);
+  }
+}
+
+l3_put_u64_le :: (dst: [] u8, off: int, v: u64) #effects(all) {
+  for i: 0..<8 {
+    dst[off + i] = cast(u8)((v >> cast(u64)(i * 8)) & 255);
+  }
+}
+
+l3_get_u64_le :: (src: [] const u8, off: int) -> u64 #effects(all) {
+  acc: u64 = 0;
+  for i: 0..<8 {
+    acc |= (cast(u64) src[off + i]) << cast(u64)(i * 8);
+  }
+  return acc;
+}
+
+l3_block_count :: (n_tokens: int) -> int #export_c #effects(all) {
+  if n_tokens <= 0 { return 0; } // mutant: equivalent (0 / 2048 == 0 when n_tokens == 0)
+  return n_tokens / L3_BLOCK_TOKENS;
+}
+
+l3_effective_max_bytes :: (requested_gib: int, is_pylon: bool) -> int #export_c #effects(all) {
+  if requested_gib < 0 || requested_gib > L3_MAX_GIB_BOUND { return -1; }
+  gib := requested_gib;
+  if gib == 0 {
+    gib = ifx is_pylon then L3_DEFAULT_PYLON_MAX_GIB else L3_DEFAULT_DESKTOP_MAX_GIB;
+  }
+  return gib * L3_GIB;
+}
+
+// requested_gib_per_day:
+//   -1 => platform default (32 GiB/day on Desktop SSD, 0 = unbounded on cloud tmpfs/GCS)
+//    0 => explicit unbounded (0)
+//   >0 => N * GiB/day
+l3_effective_daily_write_cap :: (requested_gib_per_day: int, is_cloud_ephemeral: bool) -> int #export_c #effects(all) {
+  if requested_gib_per_day < -1 || requested_gib_per_day > L3_MAX_GIB_BOUND { return -1; }
+  if requested_gib_per_day == -1 {
+    gib := ifx is_cloud_ephemeral then L3_DEFAULT_CLOUD_WRITE_GIB else L3_DEFAULT_DESKTOP_WRITE_GIB;
+    return gib * L3_GIB;
+  }
+  return requested_gib_per_day * L3_GIB;
+}
+
+l3_hash_span :: (
+  model_sha256: [] const u8,
+  quant_profile: u64,
+  tenant_salt: u64,
+  prev_block_id: [] const u8,
+  tokens: [] const s32,
+  out_id: [] u8
+) -> bool #export_c #effects(all) {
+  if model_sha256.count != L3_ID_BYTES || prev_block_id.count != L3_ID_BYTES ||
+     out_id.count != L3_ID_BYTES || tokens.count < 1 || tokens.count > L3_BLOCK_TOKENS {
+    return false;
+  }
+  st: [SHA_STATE_BYTES] u8;
+  rc := sha256_init(st[..]);
+
+  head: [80] u8;
+  for i: 0..<32 { head[i] = model_sha256[i]; }
+  l3_put_u64_le(head[..], 32, quant_profile);
+  l3_put_u64_le(head[..], 40, tenant_salt);
+  for i: 0..<32 { head[48 + i] = prev_block_id[i]; }
+  rc |= sha256_update_checked(st[..], head[..], false);
+
+  tbuf: [256] u8;
+  at := 0;
+  while at < tokens.count {
+    batch := tokens.count - at;
+    if batch > 64 { batch = 64; } // mutant: equivalent (batch == 64 yields 64 in both branches)
+    for j: 0..<batch {
+      l3_put_u32_le(tbuf[..], j * 4, l3_s32_to_u32_bits(tokens[at + j]));
+    }
+    rc |= sha256_update_checked(st[..], tbuf[0 ..< batch * 4], false);
+    at += batch;
+  }
+
+  sum: [32] u8;
+  rc |= sha256_final_checked(st[..], sum[..], false);
+  for i: 0..<32 { out_id[i] = sum[i]; }
+  return rc == SHA_OK; // mutant: equivalent (fixed-bound stack buffers always satisfy sha256_*_checked)
+}
+
+l3_hash_block :: (
+  model_sha256: [] const u8,
+  quant_profile: u64,
+  tenant_salt: u64,
+  prev_block_id: [] const u8,
+  tokens: [] const s32,
+  out_id: [] u8
+) -> bool #export_c #effects(all) {
+  if tokens.count != L3_BLOCK_TOKENS { return false; }
+  return l3_hash_span(model_sha256, quant_profile, tenant_salt, prev_block_id, tokens, out_id);
+}
+
+l3_hash_chain :: (
+  model_sha256: [] const u8,
+  quant_profile: u64,
+  tenant_salt: u64,
+  tokens: [] const s32,
+  n_blocks: int,
+  out_ids: [] u8
+) -> int #export_c #effects(all) {
+  if model_sha256.count != L3_ID_BYTES || n_blocks < 0 || n_blocks > L3_MAX_CHAIN_BLOCKS ||
+     tokens.count < n_blocks * L3_BLOCK_TOKENS || out_ids.count != n_blocks * L3_ID_BYTES {
+    return -1;
+  }
+  prev: [32] u8;
+  for k: 0..<n_blocks {
+    cur: [32] u8;
+    off_t := k * L3_BLOCK_TOKENS;
+    ok := l3_hash_block(
+      model_sha256,
+      quant_profile,
+      tenant_salt,
+      prev[..],
+      tokens[off_t ..< off_t + L3_BLOCK_TOKENS],
+      cur[..]
+    );
+    if !ok { return -1; } // mutant: equivalent (validated 32B slices and 2048-token sub-slices always succeed)
+    base := k * L3_ID_BYTES;
+    for i: 0..<32 {
+      out_ids[base + i] = cur[i];
+      prev[i] = cur[i];
+    }
+  }
+  return n_blocks;
+}
+
+l3_admit_read :: (
+  zdr: bool,
+  cache_prompt: bool,
+  n_tokens: int
+) -> int #export_c #effects(all) {
+  if n_tokens <= 0 { return L3_REFUSE_SHAPE; }
+  if zdr { return L3_REFUSE_ZDR; }
+  if !cache_prompt { return L3_REFUSE_NO_CACHE_PROMPT; }
+  return L3_OK;
+}
+
+l3_admit_write :: (
+  zdr: bool,
+  cache_prompt: bool,
+  total_tokens: int,
+  prev_ckpt_tokens: int,
+  is_sys_prefix: bool,
+  sys_already_saved: bool,
+  write_bytes: int,
+  max_cache_bytes: int,
+  daily_cap_bytes: int,
+  rolling_24h_bytes: int
+) -> int #export_c #effects(all) {
+  if total_tokens <= 0 || prev_ckpt_tokens < 0 || prev_ckpt_tokens > total_tokens ||
+     write_bytes < 0 || max_cache_bytes <= 0 || daily_cap_bytes < 0 || rolling_24h_bytes < 0 {
+    return L3_REFUSE_SHAPE;
+  }
+  if zdr { return L3_REFUSE_ZDR; }
+  if !cache_prompt { return L3_REFUSE_NO_CACHE_PROMPT; }
+
+  stepped := total_tokens - prev_ckpt_tokens;
+  sys_once := is_sys_prefix && !sys_already_saved && prev_ckpt_tokens == 0 && total_tokens >= L3_SYS_MIN_TOKENS;
+  if stepped < L3_BLOCK_TOKENS && !sys_once {
+    return L3_REFUSE_STEP_BELOW_STRIDE;
+  }
+  if write_bytes > max_cache_bytes {
+    return L3_REFUSE_CAPACITY;
+  }
+  if daily_cap_bytes > 0 && rolling_24h_bytes + write_bytes > daily_cap_bytes {
+    return L3_REFUSE_PE_ENDURANCE;
+  }
+  return L3_OK;
+}
+
+l3_ring_rolling_bytes :: (
+  hours: [] const int,
+  bytes: [] const int,
+  now_sec: int
+) -> int #export_c #effects(all) {
+  if hours.count != L3_PE_BUCKETS || bytes.count != L3_PE_BUCKETS || now_sec < 0 {
+    return -1;
+  }
+  cur_hr := now_sec / L3_BUCKET_SECS;
+  sum := 0;
+  for i: 0..<L3_PE_BUCKETS {
+    h := hours[i];
+    b := bytes[i];
+    if b < 0 { return -1; }
+    if h >= 0 && h <= cur_hr && cur_hr - h < L3_PE_BUCKETS {
+      sum += b;
+    }
+  }
+  return sum;
+}
+
+l3_ring_record_write :: (
+  hours: [] int,
+  bytes: [] int,
+  now_sec: int,
+  write_bytes: int
+) -> bool #export_c #effects(all) {
+  if hours.count != L3_PE_BUCKETS || bytes.count != L3_PE_BUCKETS || now_sec < 0 || write_bytes < 0 {
+    return false;
+  }
+  cur_hr := now_sec / L3_BUCKET_SECS;
+  slot := cur_hr % L3_PE_BUCKETS;
+  if hours[slot] == cur_hr {
+    if bytes[slot] < 0 { return false; }
+    bytes[slot] += write_bytes;
+  } else {
+    hours[slot] = cur_hr;
+    bytes[slot] = write_bytes;
+  }
+  return true;
+}
+
+l3_ring_pack :: (
+  hours: [] const int,
+  bytes: [] const int,
+  out_hdr: [] u8
+) -> bool #export_c #effects(all) {
+  if hours.count != L3_PE_BUCKETS || bytes.count != L3_PE_BUCKETS || out_hdr.count != L3_RING_HDR_BYTES {
+    return false;
+  }
+  for i: 0..<L3_PE_BUCKETS {
+    if hours[i] < -1 || bytes[i] < 0 { return false; }
+  }
+  buf: [400] u8;
+  magic := "PSL3RNG1";
+  for i: 0..<8 { buf[i] = magic[i]; }
+  l3_put_u64_le(buf[..], 8, cast(u64) L3_RING_VERSION);
+  for i: 0..<L3_PE_BUCKETS {
+    off := 16 + i * 16;
+    hu := ifx hours[i] < 0 then L3_EMPTY_U64 else cast(u64) hours[i];
+    l3_put_u64_le(buf[..], off,     hu);
+    l3_put_u64_le(buf[..], off + 8, cast(u64) bytes[i]);
+  }
+  st: [SHA_STATE_BYTES] u8;
+  rc := sha256_init(st[..]);
+  rc |= sha256_update_checked(st[..], buf[0..<200], false);
+  rc |= sha256_update_checked(st[..], buf[200..<400], false);
+  sum: [32] u8;
+  rc |= sha256_final_checked(st[..], sum[..], false);
+  for i: 0..<400 { out_hdr[i] = buf[i]; }
+  for i: 0..<32  { out_hdr[400 + i] = sum[i]; }
+  return rc == SHA_OK; // mutant: equivalent (fixed stack spans always pass sha256_*_checked)
+}
+
+l3_ring_unpack :: (
+  hdr: [] const u8,
+  out_hours: [] int,
+  out_bytes: [] int
+) -> bool #export_c #effects(all) {
+  if hdr.count != L3_RING_HDR_BYTES || out_hours.count != L3_PE_BUCKETS || out_bytes.count != L3_PE_BUCKETS {
+    return false;
+  }
+  magic := "PSL3RNG1";
+  for i: 0..<8 {
+    if hdr[i] != magic[i] { return false; }
+  }
+  if l3_get_u64_le(hdr, 8) != cast(u64) L3_RING_VERSION {
+    return false;
+  }
+  p0: [200] u8;
+  p1: [200] u8;
+  for i: 0..<200 { p0[i] = hdr[i]; p1[i] = hdr[200 + i]; }
+  st: [SHA_STATE_BYTES] u8;
+  rc := sha256_init(st[..]);
+  rc |= sha256_update_checked(st[..], p0[..], false);
+  rc |= sha256_update_checked(st[..], p1[..], false);
+  sum: [32] u8;
+  rc |= sha256_final_checked(st[..], sum[..], false);
+  if rc != SHA_OK { return false; } // mutant: equivalent (fixed stack spans always pass sha256_*_checked)
+  for i: 0..<32 {
+    if sum[i] != hdr[400 + i] { return false; }
+  }
+
+  tmp_h: [24] int;
+  tmp_b: [24] int;
+  for i: 0..<L3_PE_BUCKETS {
+    off := 16 + i * 16;
+    hu := l3_get_u64_le(hdr, off);
+    bu := l3_get_u64_le(hdr, off + 8);
+    // Only -1 (0xFFFFFFFFFFFFFFFF) or non-negative signed 62-bit integers are valid
+    h_neg1 := hu == L3_EMPTY_U64;
+    if (!h_neg1 && (hu >> 62) != 0) || (bu >> 62) != 0 {
+      return false;
+    }
+    tmp_h[i] = ifx h_neg1 then -1 else cast(int) hu;
+    tmp_b[i] = cast(int) bu;
+  }
+  for i: 0..<L3_PE_BUCKETS {
+    out_hours[i] = tmp_h[i];
+    out_bytes[i] = tmp_b[i];
+  }
+  return true;
+}
+
+l3_pick_lru_victim :: (
+  valid: [] const bool,
+  pinned: [] const bool,
+  size_bytes: [] const int,
+  last_used_ms: [] const int,
+  current_bytes: int,
+  need_bytes: int,
+  max_bytes: int
+) -> int #export_c #effects(all) {
+  n := valid.count;
+  if pinned.count != n || size_bytes.count != n || last_used_ms.count != n ||
+     current_bytes < 0 || need_bytes < 0 || max_bytes <= 0 || need_bytes > max_bytes { // mutant: equivalent (current_bytes == 0 with need_bytes <= max_bytes always satisfies current_bytes + need_bytes <= max_bytes below, returning -1 in both cases)
+    return -1;
+  }
+  if current_bytes + need_bytes <= max_bytes {
+    return -1;
+  }
+  victim := -1;
+  for i: 0..<n {
+    if valid[i] && !pinned[i] && size_bytes[i] > 0 {
+      if victim == -1 || last_used_ms[i] < last_used_ms[victim] {
+        victim = i;
+      }
+    }
+  }
+  return victim;
+}
+
+// Retains the system-prompt sidecar (is_system == true) plus at most L3_MAX_TURN_SIDECARS (2)
+// most recent turn sidecars per (conv_tag, salt_id). Returns index of oldest superseded turn
+// sidecar to prune, or -1 when <= 2 turn sidecars exist.
+l3_pick_sidecar_prune :: (
+  valid: [] const bool,
+  is_system: [] const bool,
+  conv_tag: [] const u64,
+  salt_id: [] const u64,
+  seq_order: [] const int,
+  target_conv_tag: u64,
+  target_salt_id: u64
+) -> int #export_c #effects(all) {
+  n := valid.count;
+  if is_system.count != n || conv_tag.count != n || salt_id.count != n || seq_order.count != n {
+    return -1;
+  }
+  turn_cnt := 0;
+  oldest := -1;
+  for i: 0..<n {
+    if valid[i] && !is_system[i] && conv_tag[i] == target_conv_tag && salt_id[i] == target_salt_id {
+      turn_cnt += 1;
+      if oldest == -1 || seq_order[i] < seq_order[oldest] {
+        oldest = i;
+      }
+    }
+  }
+  if turn_cnt <= L3_MAX_TURN_SIDECARS {
+    return -1;
+  }
+  return oldest;
+}
+
+l3_plan_restore :: (
+  valid: [] const bool,
+  blocks_present: [] const bool,
+  has_logits: [] const bool,
+  pos: [] const int,
+  common_prefix: [] const int,
+  seq_order: [] const int,
+  req_tokens: int
+) -> int #export_c #effects(all) {
+  n := valid.count;
+  if blocks_present.count != n || has_logits.count != n || pos.count != n ||
+     common_prefix.count != n || seq_order.count != n || req_tokens <= 0 { // mutant: equivalent (req_tokens == 0 makes pos[i] > 0 && pos[i] <= req_tokens unsatisfiable below, returning -1 in both cases)
+    return -1;
+  }
+  best := -1;
+  for i: 0..<n {
+    usable_len := pos[i] < req_tokens || has_logits[i];
+    if valid[i] && blocks_present[i] && pos[i] > 0 && pos[i] <= req_tokens &&
+       common_prefix[i] == pos[i] && usable_len {
+      if best == -1 || pos[i] > pos[best] || (pos[i] == pos[best] && seq_order[i] > seq_order[best]) {
+        best = i;
+      }
+    }
+  }
+  return best;
+}
+
+// ---------------------------------------------------------------------------
+// #test and #forall authority checks
+// ---------------------------------------------------------------------------
+
+#test "block count and effective capacity/endurance budgets enforce defaults, 0=unbounded, and bounds" {
+  #assert l3_block_count(-5) == 0 && l3_block_count(0) == 0 && l3_block_count(2047) == 0;
+  #assert l3_block_count(2048) == 1 && l3_block_count(4095) == 1 && l3_block_count(4096) == 2;
+  #assert l3_block_count(30720) == 15 && l3_block_count(32768) == 16;
+
+  #assert l3_effective_max_bytes(-1, false) == -1;
+  #assert l3_effective_max_bytes(65537, false) == -1;
+  #assert l3_effective_max_bytes(65536, false) == 65536 * L3_GIB;
+  #assert l3_effective_max_bytes(0, false) == 8 * L3_GIB;
+  #assert l3_effective_max_bytes(0, true) == 64 * L3_GIB;
+  #assert l3_effective_max_bytes(1, false) == 1 * L3_GIB;
+  #assert l3_effective_max_bytes(16, true) == 16 * L3_GIB;
+
+  #assert l3_effective_daily_write_cap(-2, false) == -1;
+  #assert l3_effective_daily_write_cap(65537, true) == -1;
+  #assert l3_effective_daily_write_cap(65536, false) == 65536 * L3_GIB;
+  #assert l3_effective_daily_write_cap(-1, false) == 32 * L3_GIB;
+  #assert l3_effective_daily_write_cap(-1, true) == 0;
+  #assert l3_effective_daily_write_cap(0, false) == 0;
+  #assert l3_effective_daily_write_cap(0, true) == 0;
+  #assert l3_effective_daily_write_cap(12, false) == 12 * L3_GIB;
+}
+
+#test "chained salted SHA-256 block identity matches independent SHA-256 oracle and isolates every input field" {
+  m0: [32] u8;
+  for i: 0..<32 { m0[i] = cast(u8)(i + 1); }
+  p0: [32] u8;
+  for i: 0..<32 { p0[i] = cast(u8)(0xA0 + i); }
+
+  toks: [4096] s32;
+  for i: 0..<4096 { toks[i] = cast(s32)(1000 + i * 3); }
+  toks[0] = -1; // exercises negative s32 high bits (0xFFFFFFFF)
+  toks[1] = 0;  // exercises exact 0 boundary in l3_s32_to_u32_bits
+  toks[2047] = 0x12345678;
+
+  got0: [32] u8;
+  #assert l3_hash_block(m0[..], 0x0102030405060708, 0x1122334455667788, p0[..], toks[0..<2048], got0[..]);
+
+  // Independent direct SHA-256 oracle over exact 8272-byte concatenation:
+  // model_sha256[32] || quant_profile_le64[8] || tenant_salt_le64[8] || prev_id[32] || tokens_le32[8192]
+  raw: [8272] u8;
+  for i: 0..<32 { raw[i] = m0[i]; }
+  qp: u64 = 0x0102030405060708;
+  ts: u64 = 0x1122334455667788;
+  for b: 0..<8 {
+    raw[32 + b] = cast(u8)((qp >> cast(u64)(b * 8)) & 255);
+    raw[40 + b] = cast(u8)((ts >> cast(u64)(b * 8)) & 255);
+  }
+  for i: 0..<32 { raw[48 + i] = p0[i]; }
+  for t: 0..<2048 {
+    tv := l3_s32_to_u32_bits(toks[t]);
+    raw[80 + t * 4 + 0] = cast(u8)(tv & 255);
+    raw[80 + t * 4 + 1] = cast(u8)((tv >> 8) & 255);
+    raw[80 + t * 4 + 2] = cast(u8)((tv >> 16) & 255);
+    raw[80 + t * 4 + 3] = cast(u8)((tv >> 24) & 255);
+  }
+  st: [SHA_STATE_BYTES] u8;
+  #assert sha256_init(st[..]) == SHA_OK;
+  k := 0;
+  while k < 8272 {
+    n := ifx 8272 - k > 512 then 512 else 8272 - k;
+    #assert sha256_update_checked(st[..], raw[k ..< k + n], false) == SHA_OK;
+    k += n;
+  }
+  want0: [32] u8;
+  #assert sha256_final_checked(st[..], want0[..], false) == SHA_OK;
+  for i: 0..<32 { #assert got0[i] == want0[i]; }
+
+  // Flipping byte 0 or byte 31 of model_sha256, quant_profile, tenant_salt, prev_id, or token[0]/token[2047] changes digest
+  alt: [32] u8;
+  m_b0 := m0; m_b0[0] ^= 1;
+  m_b31 := m0; m_b31[31] ^= 1;
+  p_b0 := p0; p_b0[0] ^= 1;
+  p_b31 := p0; p_b31[31] ^= 1;
+  #assert l3_hash_block(m_b0[..], qp, ts, p0[..], toks[0..<2048], alt[..]) && alt[0] != got0[0] || alt[1] != got0[1];
+  #assert l3_hash_block(m_b31[..], qp, ts, p0[..], toks[0..<2048], alt[..]) && (alt[0] != got0[0] || alt[1] != got0[1]);
+  #assert l3_hash_block(m0[..], qp ^ 1, ts, p0[..], toks[0..<2048], alt[..]) && (alt[0] != got0[0] || alt[1] != got0[1]);
+  #assert l3_hash_block(m0[..], qp, ts ^ 1, p0[..], toks[0..<2048], alt[..]) && (alt[0] != got0[0] || alt[1] != got0[1]);
+  #assert l3_hash_block(m0[..], qp, ts, p_b0[..], toks[0..<2048], alt[..]) && (alt[0] != got0[0] || alt[1] != got0[1]);
+  #assert l3_hash_block(m0[..], qp, ts, p_b31[..], toks[0..<2048], alt[..]) && (alt[0] != got0[0] || alt[1] != got0[1]);
+  toks[0] ^= 1;
+  #assert l3_hash_block(m0[..], qp, ts, p0[..], toks[0..<2048], alt[..]) && (alt[0] != got0[0] || alt[1] != got0[1]);
+  toks[0] ^= 1;
+  toks[2047] ^= 1;
+  #assert l3_hash_block(m0[..], qp, ts, p0[..], toks[0..<2048], alt[..]) && (alt[0] != got0[0] || alt[1] != got0[1]);
+  toks[2047] ^= 1;
+
+  // Span hashing covers 1 token, 64, 65, and 2048 tokens; refuses 0, 2049, and bad buffer sizes
+  s1: [32] u8; s65: [32] u8;
+  #assert l3_hash_span(m0[..], qp, ts, p0[..], toks[0..<1], s1[..]);
+  #assert l3_hash_span(m0[..], qp, ts, p0[..], toks[0..<65], s65[..]);
+  #assert s1[0] != s65[0] || s1[1] != s65[1];
+  #assert !l3_hash_span(m0[..], qp, ts, p0[..], toks[0..<0], s1[..]);
+  #assert !l3_hash_span(m0[..], qp, ts, p0[..], toks[0..<2049], s1[..]);
+  big33: [33] u8;
+  #assert !l3_hash_span(m0[0..<31], qp, ts, p0[..], toks[0..<1], s1[..]);
+  #assert !l3_hash_span(big33[..], qp, ts, p0[..], toks[0..<1], s1[..]);
+  #assert !l3_hash_span(m0[..], qp, ts, p0[0..<31], toks[0..<1], s1[..]);
+  #assert !l3_hash_span(m0[..], qp, ts, big33[..], toks[0..<1], s1[..]);
+  #assert !l3_hash_span(m0[..], qp, ts, p0[..], toks[0..<1], s1[0..<31]);
+  #assert !l3_hash_span(m0[..], qp, ts, p0[..], toks[0..<1], big33[..]);
+  #assert !l3_hash_block(m0[..], qp, ts, p0[..], toks[0..<2047], s1[..]);
+  #assert !l3_hash_block(m0[..], qp, ts, p0[..], toks[0..<2049], s1[..]);
+
+  // Chained 2-block hash matches step-by-step zero32 -> block0 -> block1
+  chain: [64] u8;
+  z32: [32] u8;
+  b0: [32] u8;
+  b1: [32] u8;
+  #assert l3_hash_block(m0[..], qp, ts, z32[..], toks[0..<2048], b0[..]);
+  #assert l3_hash_block(m0[..], qp, ts, b0[..], toks[2048..<4096], b1[..]);
+  #assert l3_hash_chain(m0[..], qp, ts, toks[..], 2, chain[..]) == 2;
+  for i: 0..<32 {
+    #assert chain[i] == b0[i];
+    #assert chain[32 + i] == b1[i];
+  }
+  #assert l3_hash_chain(m0[..], qp, ts, toks[..], 0, chain[0..<0]) == 0;
+  #assert l3_hash_chain(m0[0..<31], qp, ts, toks[..], 0, chain[0..<0]) == -1;
+  #assert l3_hash_chain(big33[..], qp, ts, toks[..], 0, chain[0..<0]) == -1;
+  #assert l3_hash_chain(m0[..], qp, ts, toks[..], -1, chain[0..<0]) == -1;
+  max_toks: [133120] s32;
+  max_chain: [2080] u8;
+  #assert l3_hash_chain(m0[..], qp, ts, max_toks[0..<131072], 64, max_chain[0..<2048]) == 64;
+  #assert l3_hash_chain(m0[..], qp, ts, max_toks[..], 65, max_chain[..]) == -1;
+  #assert l3_hash_chain(m0[..], qp, ts, toks[0..<4095], 2, chain[..]) == -1;
+  #assert l3_hash_chain(m0[..], qp, ts, toks[..], 2, chain[0..<63]) == -1;
+  big65: [65] u8;
+  #assert l3_hash_chain(m0[..], qp, ts, toks[..], 2, big65[..]) == -1;
+}
+
+#test "read and write admission enforce ZDR, cache_prompt, 2048 stride, >=512 system once, capacity, and P/E daily cap" {
+  // Read admission
+  #assert l3_admit_read(false, true, 0) == L3_REFUSE_SHAPE;
+  #assert l3_admit_read(false, true, -1) == L3_REFUSE_SHAPE;
+  #assert l3_admit_read(true, true, 1) == L3_REFUSE_ZDR;
+  #assert l3_admit_read(false, false, 1) == L3_REFUSE_NO_CACHE_PROMPT;
+  #assert l3_admit_read(false, true, 1) == L3_OK;
+
+  // Shape guards on write admission
+  #assert l3_admit_write(false, true, 0, 0, false, false, 100, 1000, 0, 0) == L3_REFUSE_SHAPE;
+  #assert l3_admit_write(false, true, 2048, -1, false, false, 100, 1000, 0, 0) == L3_REFUSE_SHAPE;
+  #assert l3_admit_write(false, true, 2048, 2049, false, false, 100, 1000, 0, 0) == L3_REFUSE_SHAPE;
+  #assert l3_admit_write(false, true, 2048, 0, false, false, -1, 1000, 0, 0) == L3_REFUSE_SHAPE;
+  #assert l3_admit_write(false, true, 2048, 0, false, false, 100, 0, 0, 0) == L3_REFUSE_SHAPE;
+  #assert l3_admit_write(false, true, 2048, 0, false, false, 100, 1000, -1, 0) == L3_REFUSE_SHAPE;
+  #assert l3_admit_write(false, true, 2048, 0, false, false, 100, 1000, 0, -1) == L3_REFUSE_SHAPE;
+
+  // ZDR & cache_prompt=false take priority
+  #assert l3_admit_write(true, true, 4096, 0, false, false, 100, 1000, 0, 0) == L3_REFUSE_ZDR;
+  #assert l3_admit_write(false, false, 4096, 0, false, false, 100, 1000, 0, 0) == L3_REFUSE_NO_CACHE_PROMPT;
+
+  // Step stride: 1, 2047 refused (with STEP_BELOW_STRIDE, not SHAPE!), 2048 admitted
+  #assert l3_admit_write(false, true, 1, 0, false, false, 0, 1000, 0, 0) == L3_REFUSE_STEP_BELOW_STRIDE;
+  #assert l3_admit_write(false, true, 2047, 0, false, false, 0, 1000, 0, 0) == L3_REFUSE_STEP_BELOW_STRIDE;
+  #assert l3_admit_write(false, true, 2048, 0, false, false, 0, 1000, 0, 0) == L3_OK;
+  #assert l3_admit_write(false, true, 3047, 1000, false, false, 100, 1000, 0, 0) == L3_REFUSE_STEP_BELOW_STRIDE;
+  #assert l3_admit_write(false, true, 3048, 1000, false, false, 100, 1000, 0, 0) == L3_OK;
+  #assert l3_admit_write(false, true, 2048, 2048, false, false, 100, 1000, 0, 0) == L3_REFUSE_STEP_BELOW_STRIDE;
+
+  // System+tool prefix >= 512 written once at prev_ckpt=0
+  #assert l3_admit_write(false, true, 511, 0, true, false, 100, 1000, 0, 0) == L3_REFUSE_STEP_BELOW_STRIDE;
+  #assert l3_admit_write(false, true, 512, 0, true, false, 100, 1000, 0, 0) == L3_OK;
+  #assert l3_admit_write(false, true, 512, 0, true, true, 100, 1000, 0, 0) == L3_REFUSE_STEP_BELOW_STRIDE;
+  #assert l3_admit_write(false, true, 600, 1, true, false, 100, 1000, 0, 0) == L3_REFUSE_STEP_BELOW_STRIDE;
+
+  // Capacity boundary: write_bytes == max_cache_bytes passes; +1 refuses
+  #assert l3_admit_write(false, true, 2048, 0, false, false, 1000, 1000, 0, 0) == L3_OK;
+  #assert l3_admit_write(false, true, 2048, 0, false, false, 1001, 1000, 0, 0) == L3_REFUSE_CAPACITY;
+  #assert l3_admit_write(false, true, 2048, 0, false, false, 1, 1, 0, 0) == L3_OK;
+
+  // P/E daily endurance cap: daily_cap_bytes == 0 is unbounded; exact match passes; +1 refuses
+  #assert l3_admit_write(false, true, 2048, 0, false, false, 500, 1000, 0, 999999) == L3_OK;
+  #assert l3_admit_write(false, true, 2048, 0, false, false, 300, 1000, 1000, 700) == L3_OK;
+  #assert l3_admit_write(false, true, 2048, 0, false, false, 301, 1000, 1000, 700) == L3_REFUSE_PE_ENDURANCE;
+  #assert l3_admit_write(false, true, 2048, 0, false, false, 1, 1000, 1, 0) == L3_OK;
+  #assert l3_admit_write(false, true, 2048, 0, false, false, 1, 1000, 1, 1) == L3_REFUSE_PE_ENDURANCE;
+}
+
+#test "rolling 24h P/E ring records hourly buckets, expires >=24h buckets, and authenticates persistent headers" {
+  hrs: [24] int;
+  bts: [24] int;
+  for i: 0..<24 { hrs[i] = -1; bts[i] = 0; }
+
+  #assert l3_ring_rolling_bytes(hrs[..], bts[..], 0) == 0;
+  #assert l3_ring_rolling_bytes(hrs[..], bts[..], -1) == -1;
+  #assert l3_ring_rolling_bytes(hrs[0..<23], bts[..], 0) == -1;
+  #assert l3_ring_rolling_bytes(hrs[..], bts[0..<23], 0) == -1;
+  big25: [25] int;
+  #assert l3_ring_rolling_bytes(big25[..], bts[..], 0) == -1;
+  #assert l3_ring_rolling_bytes(hrs[..], big25[..], 0) == -1;
+
+  // Record writes at hour 0 (t=0, t=3599) and hour 23 (t=23*3600)
+  #assert !l3_ring_record_write(hrs[0..<23], bts[..], 0, 10);
+  #assert !l3_ring_record_write(hrs[..], bts[0..<23], 0, 10);
+  #assert !l3_ring_record_write(big25[..], bts[..], 0, 10);
+  #assert !l3_ring_record_write(hrs[..], big25[..], 0, 10);
+  #assert !l3_ring_record_write(hrs[..], bts[..], -1, 10);
+  #assert !l3_ring_record_write(hrs[..], bts[..], 0, -1);
+
+  #assert l3_ring_record_write(hrs[..], bts[..], 0, 0);
+  #assert hrs[0] == 0 && bts[0] == 0;
+  #assert l3_ring_record_write(hrs[..], bts[..], 0, 100);
+  #assert l3_ring_record_write(hrs[..], bts[..], 3599, 50);
+  #assert hrs[0] == 0 && bts[0] == 150;
+  bts[0] = -1;
+  #assert !l3_ring_record_write(hrs[..], bts[..], 100, 10);
+  bts[0] = 150;
+  #assert l3_ring_record_write(hrs[..], bts[..], 23 * 3600, 200);
+  #assert hrs[23] == 23 && bts[23] == 200;
+
+  // Pack / unpack round-trip while hrs[0] == 0 (exact zero hour!)
+  hdr0: [432] u8;
+  oh0: [24] int;
+  ob0: [24] int;
+  #assert l3_ring_pack(hrs[..], bts[..], hdr0[..]);
+  #assert l3_ring_unpack(hdr0[..], oh0[..], ob0[..]) && oh0[0] == 0 && ob0[0] == 150;
+
+  // At cur_hr = 23 (23 - 0 == 23 < 24), both hour 0 and hour 23 count!
+  #assert l3_ring_rolling_bytes(hrs[..], bts[..], 23 * 3600 + 3599) == 350;
+  // At cur_hr = 24 (24 - 0 == 24), hour 0 expires, leaving only hour 23 (200)!
+  #assert l3_ring_rolling_bytes(hrs[..], bts[..], 24 * 3600) == 200;
+  // Future timestamp (clock skew: h > cur_hr) is ignored safely; negative bytes fails closed
+  #assert l3_ring_rolling_bytes(hrs[..], bts[..], 10 * 3600) == 150;
+  bts[1] = -1;
+  #assert l3_ring_rolling_bytes(hrs[..], bts[..], 24 * 3600) == -1;
+  bts[1] = 0;
+
+  //Overwrite wrapped slot 0 at cur_hr = 24 (replaces hour 0 with hour 24!)
+  #assert l3_ring_record_write(hrs[..], bts[..], 24 * 3600, 77);
+  #assert hrs[0] == 24 && bts[0] == 77;
+  #assert l3_ring_rolling_bytes(hrs[..], bts[..], 24 * 3600) == 277;
+
+  // Pack / unpack round-trip + tamper detection
+  hdr: [432] u8;
+  #assert l3_ring_pack(hrs[..], bts[..], hdr[..]);
+  oh: [24] int;
+  ob: [24] int;
+  #assert l3_ring_unpack(hdr[..], oh[..], ob[..]);
+  for i: 0..<24 {
+    #assert oh[i] == hrs[i] && ob[i] == bts[i];
+  }
+
+  for pos: [6] int.[0, 7, 8, 16, 400, 431] {
+    bad := hdr;
+    bad[pos] ^= 1;
+    #assert !l3_ring_unpack(bad[..], oh[..], ob[..]);
+  }
+  // Forged SHA-256 with wrong magic / wrong version / invalid negative hour (-2) / huge u64 refused!
+  forged := hdr;
+  forged[0] = 88;
+  st: [SHA_STATE_BYTES] u8;
+  #assert sha256_init(st[..]) == SHA_OK;
+  #assert sha256_update_checked(st[..], forged[0..<200], false) == SHA_OK;
+  #assert sha256_update_checked(st[..], forged[200..<400], false) == SHA_OK;
+  #assert sha256_final_checked(st[..], forged[400..<432], false) == SHA_OK;
+  #assert !l3_ring_unpack(forged[..], oh[..], ob[..]);
+
+  forged = hdr;
+  l3_put_u64_le(forged[..], 8, 2);
+  #assert sha256_init(st[..]) == SHA_OK;
+  #assert sha256_update_checked(st[..], forged[0..<200], false) == SHA_OK;
+  #assert sha256_update_checked(st[..], forged[200..<400], false) == SHA_OK;
+  #assert sha256_final_checked(st[..], forged[400..<432], false) == SHA_OK;
+  #assert !l3_ring_unpack(forged[..], oh[..], ob[..]);
+
+  forged = hdr;
+  l3_put_u64_le(forged[..], 16, (cast(u64) 1 << 62)); // > 62-bit positive bound
+  #assert sha256_init(st[..]) == SHA_OK;
+  #assert sha256_update_checked(st[..], forged[0..<200], false) == SHA_OK;
+  #assert sha256_update_checked(st[..], forged[200..<400], false) == SHA_OK;
+  #assert sha256_final_checked(st[..], forged[400..<432], false) == SHA_OK;
+  #assert !l3_ring_unpack(forged[..], oh[..], ob[..]);
+
+  forged = hdr;
+  l3_put_u64_le(forged[..], 24, (cast(u64) 1 << 62)); // bytes > 62-bit bound
+  #assert sha256_init(st[..]) == SHA_OK;
+  #assert sha256_update_checked(st[..], forged[0..<200], false) == SHA_OK;
+  #assert sha256_update_checked(st[..], forged[200..<400], false) == SHA_OK;
+  #assert sha256_final_checked(st[..], forged[400..<432], false) == SHA_OK;
+  #assert !l3_ring_unpack(forged[..], oh[..], ob[..]);
+
+  // Pack bounds
+  big433: [433] u8;
+  #assert !l3_ring_pack(hrs[0..<23], bts[..], hdr[..]);
+  #assert !l3_ring_pack(big25[..], bts[..], hdr[..]);
+  #assert !l3_ring_pack(hrs[..], bts[0..<23], hdr[..]);
+  #assert !l3_ring_pack(hrs[..], big25[..], hdr[..]);
+  #assert !l3_ring_pack(hrs[..], bts[..], hdr[0..<431]);
+  #assert !l3_ring_pack(hrs[..], bts[..], big433[..]);
+  hrs[0] = -2;
+  #assert !l3_ring_pack(hrs[..], bts[..], hdr[..]);
+  hrs[0] = 24;
+  bts[0] = -1;
+  #assert !l3_ring_pack(hrs[..], bts[..], hdr[..]);
+  bts[0] = 77;
+
+  #assert !l3_ring_unpack(hdr[0..<431], oh[..], ob[..]);
+  #assert !l3_ring_unpack(big433[..], oh[..], ob[..]);
+  #assert !l3_ring_unpack(hdr[..], oh[0..<23], ob[..]);
+  #assert !l3_ring_unpack(hdr[..], big25[..], ob[..]);
+  #assert !l3_ring_unpack(hdr[..], oh[..], ob[0..<23]);
+  #assert !l3_ring_unpack(hdr[..], oh[..], big25[..]);
+}
+
+#test "LRU eviction, 2-turn sidecar pruning, and longest-prefix restore enforce exact invariants" {
+  // LRU victim selection
+  val := [4] bool.[true, true, true, false];
+  pin := [4] bool.[true, false, false, false];
+  sz  := [4] int.[100, 200, 300, 400];
+  lu  := [4] int.[1, 20, 10, 0];
+
+  // Fits without eviction (current + need == max) -> -1
+  #assert l3_pick_lru_victim(val[..], pin[..], sz[..], lu[..], 600, 400, 1000) == -1;
+  // Needs 1 more byte -> skips pinned[0] (lu=1) and invalid[3] (lu=0), picks index 2 (lu=10 < lu[1]=20)
+  #assert l3_pick_lru_victim(val[..], pin[..], sz[..], lu[..], 600, 401, 1000) == 2;
+  // Tie-breaks by earliest index
+  lu[2] = 20;
+  #assert l3_pick_lru_victim(val[..], pin[..], sz[..], lu[..], 600, 401, 1000) == 1;
+  // Zero-byte entry skipped; unpinned slot 0 with sz=1 and lu=1 wins at index 0
+  sz[1] = 0;
+  #assert l3_pick_lru_victim(val[..], pin[..], sz[..], lu[..], 600, 401, 1000) == 2;
+  pin[0] = false; sz[0] = 1; lu[0] = 1;
+  #assert l3_pick_lru_victim(val[..], pin[..], sz[..], lu[..], 1001, 0, 1000) == 0;
+  #assert l3_pick_lru_victim(val[..], pin[..], sz[..], lu[..], 1, 1, 1) == 0;
+  #assert l3_pick_lru_victim(val[..], pin[..], sz[..], lu[..], 1, 1000, 1000) == 0;
+  #assert l3_pick_lru_victim(val[..], pin[..], sz[..], lu[..], 1, 0, 0) == -1;
+  // Shape / bounds refusals
+  #assert l3_pick_lru_victim(val[0..<3], pin[..], sz[..], lu[..], 600, 401, 1000) == -1;
+  #assert l3_pick_lru_victim(val[..], pin[0..<3], sz[..], lu[..], 600, 401, 1000) == -1;
+  #assert l3_pick_lru_victim(val[..], pin[..], sz[0..<3], lu[..], 600, 401, 1000) == -1;
+  #assert l3_pick_lru_victim(val[..], pin[..], sz[..], lu[0..<3], 600, 401, 1000) == -1;
+  #assert l3_pick_lru_victim(val[..], pin[..], sz[..], lu[..], -1, 10, 1000) == -1;
+  #assert l3_pick_lru_victim(val[..], pin[..], sz[..], lu[..], 0, -1, 1000) == -1;
+  #assert l3_pick_lru_victim(val[..], pin[..], sz[..], lu[..], 0, 10, 0) == -1;
+  #assert l3_pick_lru_victim(val[..], pin[..], sz[..], lu[..], 0, 1001, 1000) == -1;
+
+  // Sidecar pruning: system checkpoint + 2 most recent turn checkpoints per (conv_tag, salt_id)
+  sv   := [6] bool.[true, true, true, true, true, false];
+  ssys := [6] bool.[true, false, false, false, false, false];
+  ctag := [6] u64.[77, 77, 77, 88, 77, 77];
+  csid := [6] u64.[11, 11, 11, 11, 22, 11];
+  sord := [6] int.[1,  10, 20, 2,  3,  0];
+
+  // Currently (77, 11) has 1 system (idx 0) + 2 turns (idx 1, idx 2) -> <= 2 turns, returns -1!
+  #assert l3_pick_sidecar_prune(sv[..], ssys[..], ctag[..], csid[..], sord[..], 77, 11) == -1;
+  // Activate 3rd turn for (77, 11) at idx 5 with seq_order = 30 -> prunes idx 1 (seq=10), NOT system idx 0 (seq=1)!
+  sv[5] = true;
+  sord[5] = 30;
+  #assert l3_pick_sidecar_prune(sv[..], ssys[..], ctag[..], csid[..], sord[..], 77, 11) == 1;
+  // Tie on seq_order keeps first index as oldest; index 0 pruned when non-system
+  sord[1] = 20;
+  #assert l3_pick_sidecar_prune(sv[..], ssys[..], ctag[..], csid[..], sord[..], 77, 11) == 1;
+  ssys[0] = false;
+  #assert l3_pick_sidecar_prune(sv[..], ssys[..], ctag[..], csid[..], sord[..], 77, 11) == 0;
+  ssys[0] = true;
+  // Other conversation (88, 11) and other tenant (77, 22) have <= 2 turns -> -1
+  #assert l3_pick_sidecar_prune(sv[..], ssys[..], ctag[..], csid[..], sord[..], 88, 11) == -1;
+  #assert l3_pick_sidecar_prune(sv[..], ssys[..], ctag[..], csid[..], sord[..], 77, 22) == -1;
+  #assert l3_pick_sidecar_prune(sv[0..<5], ssys[..], ctag[..], csid[..], sord[..], 77, 11) == -1;
+  #assert l3_pick_sidecar_prune(sv[..], ssys[0..<5], ctag[..], csid[..], sord[..], 77, 11) == -1;
+  #assert l3_pick_sidecar_prune(sv[..], ssys[..], ctag[0..<5], csid[..], sord[..], 77, 11) == -1;
+  #assert l3_pick_sidecar_prune(sv[..], ssys[..], ctag[..], csid[0..<5], sord[..], 77, 11) == -1;
+  #assert l3_pick_sidecar_prune(sv[..], ssys[..], ctag[..], csid[..], sord[0..<5], 77, 11) == -1;
+
+  // Restore planner
+  rv := [5] bool.[true, true, true, true, false];
+  rb := [5] bool.[true, true, false, true, true];
+  rl := [5] bool.[false, false, true, true, true];
+  rp := [5] int.[2048, 30720, 32000, 30720, 32768];
+  rc := [5] int.[2048, 30720, 32000, 30720, 32768];
+  rs := [5] int.[1, 5, 9, 8, 10];
+
+  // For req_tokens = 32100: idx 2 lacks blocks_present, idx 4 invalid; idx 3 ties idx 1 at 30720 and wins on seq_order=8 > 5!
+  #assert l3_plan_restore(rv[..], rb[..], rl[..], rp[..], rc[..], rs[..], 32100) == 3;
+  // Equal seq_order keeps earlier index (idx 1)
+  rs[3] = 5;
+  #assert l3_plan_restore(rv[..], rb[..], rl[..], rp[..], rc[..], rs[..], 32100) == 1;
+  // Exact req_tokens == 30720 requires has_logits == true -> idx 1 has rl=false, so idx 3 (rl=true) wins!
+  #assert l3_plan_restore(rv[..], rb[..], rl[..], rp[..], rc[..], rs[..], 30720) == 3;
+  rl[3] = false;
+  #assert l3_plan_restore(rv[..], rb[..], rl[..], rp[..], rc[..], rs[..], 30720) == 0;
+  // Partial common_prefix < pos is rejected; pos == 0 is rejected
+  rc[0] = 2047;
+  #assert l3_plan_restore(rv[..], rb[..], rl[..], rp[..], rc[..], rs[..], 30720) == -1;
+  rc[0] = 0; rp[0] = 0; rl[0] = true;
+  #assert l3_plan_restore(rv[..], rb[..], rl[..], rp[..], rc[..], rs[..], 100) == -1;
+  rc[0] = 1; rp[0] = 1; rl[0] = true;
+  #assert l3_plan_restore(rv[..], rb[..], rl[..], rp[..], rc[..], rs[..], 1) == 0;
+
+  #assert l3_plan_restore(rv[..], rb[..], rl[..], rp[..], rc[..], rs[..], 0) == -1;
+  #assert l3_plan_restore(rv[0..<4], rb[..], rl[..], rp[..], rc[..], rs[..], 100) == -1;
+  #assert l3_plan_restore(rv[..], rb[0..<4], rl[..], rp[..], rc[..], rs[..], 100) == -1;
+  #assert l3_plan_restore(rv[..], rb[..], rl[0..<4], rp[..], rc[..], rs[..], 100) == -1;
+  #assert l3_plan_restore(rv[..], rb[..], rl[..], rp[0..<4], rc[..], rs[..], 100) == -1;
+  #assert l3_plan_restore(rv[..], rb[..], rl[..], rp[..], rc[0..<4], rs[..], 100) == -1;
+  #assert l3_plan_restore(rv[..], rb[..], rl[..], rp[..], rc[..], rs[0..<4], 100) == -1;
+}

@@ -424,6 +424,7 @@ else
 #load "$repo/psionic/lib/gguf-inspect.coax";
 #load "$repo/psionic/lib/http-guard.coax";
 #load "$repo/psionic/lib/cache-security.coax";
+#load "$repo/psionic/lib/l3-cache.coax";
 EOF
 
   "$coax" c "$bundle_src" "${coax_pkg[@]}" --release --library --header "$out/obj/qwen4-coax-bundle.h" > "$out/obj/qwen4-coax-bundle.c"
@@ -482,8 +483,8 @@ fi
 
 "$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/qwen4-coax-bundle.c" -o "$out/obj/qwen4-coax-bundle.o"
 
-core_objs=("$out/obj/cuda-host.o" "$out/obj/qwen4-gguf.o" "$out/obj/qwen4-tokenizer.o" "$out/obj/qwen4-vision.o" "$out/obj/qwen4-coax-bundle.o" "$out/obj/qwen4-cuda.o")
-for unit in cuda-host qwen4-gguf qwen4-tokenizer qwen4-vision qwen4-cuda; do
+core_objs=("$out/obj/cuda-host.o" "$out/obj/qwen4-gguf.o" "$out/obj/qwen4-tokenizer.o" "$out/obj/qwen4-vision.o" "$out/obj/qwen4-coax-bundle.o" "$out/obj/l3-cache.o" "$out/obj/qwen4-cuda.o")
+for unit in cuda-host qwen4-gguf qwen4-tokenizer qwen4-vision l3-cache qwen4-cuda; do
   "$cc" "${cflags[@]}" -c "$here/$unit.c" -o "$out/obj/$unit.o"
 done
 

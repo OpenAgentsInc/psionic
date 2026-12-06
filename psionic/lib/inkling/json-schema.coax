@@ -18,6 +18,7 @@
 #load "@coax/json/json.coax";
 #load "../http-guard.coax";
 #load "../cache-security.coax";
+#load "../l3-cache.coax";
 
 JS_KIND_ANY     :: 0;
 JS_KIND_OBJECT  :: 1;

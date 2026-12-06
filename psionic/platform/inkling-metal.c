@@ -1003,6 +1003,7 @@ struct InkSession {
     int64_t  cur_now_ms;
     int64_t  cache_ttl_ms;
     int      zdr_mode;
+    int      l3_active;
     struct {
         int valid;
         int pos;
@@ -4973,7 +4974,7 @@ static void *ink_disk_worker(void *arg) {
 }
 
 static void ink_disk_cache_save(InkSession *s, const int32_t *tokens, int n_tokens, int has_lg, const float *lg_src) {
-    if (!s || s->zdr_mode) return;
+    if (!s || s->zdr_mode || s->l3_active) return;
     const char *noc = getenv("INK_NO_DISK_CACHE");
     if ((noc && noc[0] != '0' && noc[0] != '\0') || n_tokens < 1024 || n_tokens > s->max_ctx) return;
     char dir[512];
@@ -5125,7 +5126,7 @@ static void ink_disk_cache_save(InkSession *s, const int32_t *tokens, int n_toke
 }
 
 static int ink_disk_cache_restore(InkSession *s, const int32_t *tokens, int n_tokens) {
-    if (!s || s->zdr_mode) return 0;
+    if (!s || s->zdr_mode || s->l3_active) return 0;
     const char *noc = getenv("INK_NO_DISK_CACHE");
     if ((noc && noc[0] != '0' && noc[0] != '\0') || n_tokens < 1024) return 0;
     char dir[512];
@@ -5286,6 +5287,401 @@ void ink_session_set_cache_policy(InkSession *s, uint64_t req_salt_id, int64_t n
     s->cache_ttl_ms = (ttl_ms > 0) ? ttl_ms : 0;
     s->zdr_mode     = zdr_mode ? 1 : 0;
     if (s->pos == 0) s->live_salt_id = req_salt_id;
+}
+
+/* ---- Skip-DRAM (L1 <-> L3, cap[1] = 0) 2,048-token Full-Attn KV Blocks + SWA/Conv Sidecar ---- */
+
+void ink_session_set_l3_active(InkSession *s, int l3_active) {
+    if (!s) return;
+    s->l3_active = l3_active ? 1 : 0;
+}
+
+uint64_t ink_session_l3_quant_profile(const InkSession *s) {
+    if (!s) return 0ULL;
+    return s->model_fp ^ ((uint64_t)(s->kv_q8 ? 1 : 0) << 56) ^ 0x494E4B4C33000000ULL;
+}
+
+typedef struct {
+    char     magic[8];
+    uint32_t version;
+    uint32_t flags;
+    uint64_t model_fp;
+    int32_t  n_tokens;
+    int32_t  n_blocks;
+    int32_t  kv_q8;
+    int32_t  kv_row_u16;
+    int32_t  n_slots;
+    int32_t  full_slots;
+    int32_t  swa_slots;
+    int32_t  swa_win;
+    int32_t  conv_all_elems;
+    int32_t  has_logits;
+    int32_t  n_vocab;
+    int32_t  has_dspark;
+    int32_t  dspark_swa_win;
+    int32_t  pad0;
+} InkL3SidecarHdr;
+
+static int ink_l3_gather_block_cb(void *engine_ctx,
+                                  int block_idx,
+                                  PsionicL3ConstSpan *out_spans,
+                                  size_t max_spans,
+                                  size_t *out_n_spans,
+                                  size_t *out_block_bytes) {
+    const InkSession *s = (const InkSession *)engine_ctx;
+    if (!s || block_idx < 0) return -1;
+    const InkHParams *hp = &s->gguf.hp;
+    const size_t kv_row_bytes = (size_t)s->kv_row_u16 * sizeof(uint16_t);
+    const size_t blk_bytes    = (size_t)PSIONIC_L3_BLOCK_TOKENS * kv_row_bytes;
+    const size_t blk_off      = (size_t)block_idx * blk_bytes;
+
+    size_t idx = 0;
+    size_t total = 0;
+    for (int il = 0; il < s->n_slots; il++) {
+        int ip = (il < hp->n_phys) ? il : hp->loop_start + (il - hp->n_phys) % (hp->loop_end - hp->loop_start);
+        if (hp->is_swa[ip]) continue;
+        if (idx + 2u > max_spans) return -1;
+        out_spans[idx++] = (PsionicL3ConstSpan){ (const uint8_t *)pm_contents(s->kv_k[il]) + blk_off, blk_bytes };
+        out_spans[idx++] = (PsionicL3ConstSpan){ (const uint8_t *)pm_contents(s->kv_v[il]) + blk_off, blk_bytes };
+        total += 2u * blk_bytes;
+    }
+    *out_n_spans = idx;
+    *out_block_bytes = total;
+    return 0;
+}
+
+static int ink_l3_prepare_block_cb(void *engine_ctx,
+                                   int block_idx,
+                                   int total_restored_tokens,
+                                   PsionicL3MutSpan *out_spans,
+                                   size_t max_spans,
+                                   size_t *out_n_spans) {
+    InkSession *s = (InkSession *)engine_ctx;
+    if (!s || block_idx < 0 || total_restored_tokens <= 0 || total_restored_tokens > s->max_ctx) return -1;
+    if (block_idx == 0) {
+        ink_cancel_inflight(s);
+        s->conv_pending_n = 0;
+        s->spec_head = 0;
+        s->spec_tail = 0;
+        s->spec_active_idx = -1;
+    }
+    const InkHParams *hp = &s->gguf.hp;
+    const size_t kv_row_bytes = (size_t)s->kv_row_u16 * sizeof(uint16_t);
+    const size_t blk_bytes    = (size_t)PSIONIC_L3_BLOCK_TOKENS * kv_row_bytes;
+    const size_t blk_off      = (size_t)block_idx * blk_bytes;
+
+    size_t idx = 0;
+    for (int il = 0; il < s->n_slots; il++) {
+        int ip = (il < hp->n_phys) ? il : hp->loop_start + (il - hp->n_phys) % (hp->loop_end - hp->loop_start);
+        if (hp->is_swa[ip]) continue;
+        if (idx + 2u > max_spans) return -1;
+        out_spans[idx++] = (PsionicL3MutSpan){ (uint8_t *)pm_contents(s->kv_k[il]) + blk_off, blk_bytes };
+        out_spans[idx++] = (PsionicL3MutSpan){ (uint8_t *)pm_contents(s->kv_v[il]) + blk_off, blk_bytes };
+    }
+    *out_n_spans = idx;
+    return 0;
+}
+
+static int ink_l3_apply_sidecar_cb(void *engine_ctx,
+                                   const int32_t *tokens,
+                                   int n_tokens,
+                                   int n_blocks,
+                                   int has_logits,
+                                   const uint8_t *sidecar_buf,
+                                   size_t sidecar_len) {
+    InkSession *s = (InkSession *)engine_ctx;
+    if (!s || !tokens || n_tokens <= 0 || n_tokens > s->max_ctx ||
+        !sidecar_buf || sidecar_len < sizeof(InkL3SidecarHdr)) {
+        return -1;
+    }
+    if (n_blocks == 0) {
+        ink_cancel_inflight(s);
+        s->conv_pending_n = 0;
+        s->spec_head = 0;
+        s->spec_tail = 0;
+        s->spec_active_idx = -1;
+    }
+
+    InkL3SidecarHdr shdr;
+    memcpy(&shdr, sidecar_buf, sizeof(shdr));
+    const InkHParams *hp = &s->gguf.hp;
+    if (memcmp(shdr.magic, "INKL3SD1", 8) != 0 || shdr.version != 1u ||
+        shdr.model_fp != s->model_fp || shdr.n_tokens != n_tokens ||
+        shdr.n_blocks != n_blocks || shdr.kv_q8 != s->kv_q8 ||
+        shdr.kv_row_u16 != (int32_t)s->kv_row_u16 || shdr.n_slots != s->n_slots ||
+        shdr.conv_all_elems != (int32_t)s->conv_all_elems ||
+        shdr.n_vocab != (int32_t)hp->n_vocab ||
+        shdr.swa_win < 0 || shdr.swa_win > n_tokens) {
+        return -1;
+    }
+
+    size_t cur = sizeof(shdr);
+    size_t conv_b = (size_t)s->conv_all_elems * sizeof(float);
+    if (cur + conv_b > sidecar_len) return -1;
+    memcpy(pm_contents(s->conv_all), sidecar_buf + cur, conv_b);
+    cur += conv_b;
+
+    const size_t kv_row = (size_t)s->kv_row_u16;
+    const size_t kv_row_bytes = kv_row * sizeof(uint16_t);
+    const int blk_rows = n_blocks * PSIONIC_L3_BLOCK_TOKENS;
+    const int tail_rows = n_tokens - blk_rows;
+    const int win = shdr.swa_win;
+    const int p0  = n_tokens - win;
+
+    for (int il = 0; il < s->n_slots; il++) {
+        int ip = (il < hp->n_phys) ? il : hp->loop_start + (il - hp->n_phys) % (hp->loop_end - hp->loop_start);
+        uint16_t *kk = (uint16_t *)pm_contents(s->kv_k[il]);
+        uint16_t *kv = (uint16_t *)pm_contents(s->kv_v[il]);
+        if (!hp->is_swa[ip]) {
+            if (tail_rows > 0) {
+                size_t tb = (size_t)tail_rows * kv_row_bytes;
+                if (cur + 2u * tb > sidecar_len) return -1;
+                memcpy(kk + (size_t)blk_rows * kv_row, sidecar_buf + cur, tb); cur += tb;
+                memcpy(kv + (size_t)blk_rows * kv_row, sidecar_buf + cur, tb); cur += tb;
+            }
+        } else if (win > 0) {
+            int cap = s->kv_cap[il];
+            int r0 = p0 % cap;
+            int first = (r0 + win <= cap) ? win : (cap - r0);
+            int second = win - first;
+            size_t b1 = (size_t)first * kv_row_bytes;
+            size_t b2 = (size_t)second * kv_row_bytes;
+            if (cur + 2u * (b1 + b2) > sidecar_len) return -1;
+            memcpy(kk + (size_t)r0 * kv_row, sidecar_buf + cur, b1); cur += b1;
+            if (b2 > 0) { memcpy(kk, sidecar_buf + cur, b2); cur += b2; }
+            memcpy(kv + (size_t)r0 * kv_row, sidecar_buf + cur, b1); cur += b1;
+            if (b2 > 0) { memcpy(kv, sidecar_buf + cur, b2); cur += b2; }
+        }
+    }
+
+    if (shdr.has_logits) {
+        size_t lb = (size_t)hp->n_vocab * sizeof(float);
+        if (cur + lb > sidecar_len) return -1;
+        memcpy(pm_contents(s->logits_buf[0]), sidecar_buf + cur, lb);
+        cur += lb;
+    }
+
+    int ds_restored = 0;
+    int ds_p0 = 0;
+    if (shdr.has_dspark) {
+        int ds_win = shdr.dspark_swa_win;
+        ds_p0 = n_tokens - ds_win;
+        size_t taps_b = (size_t)4 * 2304 * sizeof(float);
+        if (cur + taps_b > sidecar_len) return -1;
+        if (s->dspark.ready) memcpy(pm_contents(s->dspark.last_taps), sidecar_buf + cur, taps_b);
+        cur += taps_b;
+        for (int li = 0; li < 3; li++) {
+            int is_ds_swa = (li != 1);
+            if (!is_ds_swa) {
+                size_t nb = (size_t)n_tokens * 1024u * sizeof(uint16_t);
+                if (cur + 2u * nb > sidecar_len) return -1;
+                if (s->dspark.ready) {
+                    memcpy(pm_contents(s->dspark.layers[li].kv_k), sidecar_buf + cur, nb);
+                    memcpy(pm_contents(s->dspark.layers[li].kv_v), sidecar_buf + cur + nb, nb);
+                }
+                cur += 2u * nb;
+            } else if (ds_win > 0) {
+                size_t wb = (size_t)ds_win * 1024u * sizeof(uint16_t);
+                if (cur + 2u * wb > sidecar_len) return -1;
+                if (s->dspark.ready) {
+                    DsparkLayer *L = &s->dspark.layers[li];
+                    int cap = L->kv_cap;
+                    int r0 = ds_p0 % cap;
+                    int first = (r0 + ds_win <= cap) ? ds_win : (cap - r0);
+                    int second = ds_win - first;
+                    size_t b1 = (size_t)first * 1024u * sizeof(uint16_t);
+                    size_t b2 = (size_t)second * 1024u * sizeof(uint16_t);
+                    uint16_t *kk = (uint16_t *)pm_contents(L->kv_k);
+                    uint16_t *kv = (uint16_t *)pm_contents(L->kv_v);
+                    memcpy(kk + (size_t)r0 * 1024u, sidecar_buf + cur, b1);
+                    if (b2 > 0) memcpy(kk, sidecar_buf + cur + b1, b2);
+                    memcpy(kv + (size_t)r0 * 1024u, sidecar_buf + cur + wb, b1);
+                    if (b2 > 0) memcpy(kv, sidecar_buf + cur + wb + b1, b2);
+                }
+                cur += 2u * wb;
+            }
+        }
+        if (s->dspark.ready) ds_restored = 1;
+    }
+    if (cur != sidecar_len) return -1;
+
+    if (s->live_tokens && n_tokens <= s->max_ctx) {
+        memcpy(s->live_tokens, tokens, (size_t)n_tokens * sizeof(int32_t));
+        s->live_len = n_tokens;
+    }
+    if (s->tok_hist && n_tokens <= s->max_ctx) {
+        memcpy(s->tok_hist, tokens, (size_t)n_tokens * sizeof(int32_t));
+        s->tok_hist_len = n_tokens;
+    }
+    s->swa_valid_from = p0;
+    s->max_pos_written = n_tokens;
+    s->active_out_slot = 0;
+    s->argmax_valid = 0;
+    s->has_prev_argmax = 0;
+    s->greedy_streak = 0;
+    s->pos = n_tokens;
+    s->live_salt_id = s->cur_salt_id;
+    s->dspark.pos = ds_restored ? n_tokens : 0;
+    s->dspark_live_len = ds_restored ? n_tokens : 0;
+    s->dspark_swa_valid_from = ds_restored ? ds_p0 : 0;
+    for (int i = 0; i < INK_MAX_SNAPS; i++) s->snaps[i].valid = 0;
+    s->dspark.pending_got = 0;
+    s->dspark.pending_nb = 0;
+    s->dspark.skip_countdown = 0;
+    s->dspark.req_disabled = 0;
+    s->dspark.req_rounds = 0;
+    s->dspark.skip_mult = 1;
+    s->dspark.consec_unprof = 0;
+    s->dspark.util_ema = 1.15f;
+    s->dspark.ema_net_speedup = 1.15f;
+    s->sampled_mode = 0;
+    s->pen_active = 0;
+    s->spec_round_open = 0;
+    ink_prefix_save(s, tokens, n_tokens, (has_logits && shdr.has_logits) ? 1 : 3);
+    return 0;
+}
+
+int ink_l3_commit_session(InkSession *s, PsionicL3Store *store,
+                          const uint8_t model_sha32[32], uint64_t salt_id,
+                          const uint8_t enc_key32[32], int cache_prompt,
+                          const int32_t *tokens, int n_tokens,
+                          int prev_ckpt_tokens, int is_sys_prefix, int has_logits) {
+    if (!s || !store || !model_sha32) return PSIONIC_L3_REFUSE_SHAPE;
+    if (!cache_prompt || s->zdr_mode) {
+        return psionic_l3_commit(store, model_sha32, ink_session_l3_quant_profile(s),
+                                 salt_id, enc_key32, cache_prompt, tokens, n_tokens,
+                                 prev_ckpt_tokens, is_sys_prefix, 0, 0,
+                                 NULL, NULL, NULL, 0);
+    }
+    if (!tokens || n_tokens <= 0 || n_tokens != s->pos || n_tokens > s->max_ctx) {
+        return PSIONIC_L3_REFUSE_SHAPE;
+    }
+
+    ink_cancel_inflight(s);
+    if (s->conv_pending_n > 0 || (s->dspark.ready && s->dspark.pending_got > 0)) {
+        PmBatch batch = NULL;
+        if (pm_begin_concurrent(&batch) == PM_OK) {
+            int ok = 1;
+            if (s->conv_pending_n > 0 && ink_enqueue_conv_commit(s, batch) != 0) ok = 0;
+            if (ok && s->dspark.ready && s->dspark.pending_got > 0 && ink_dspark_flush_pending(s, batch) != 0) ok = 0;
+            if (ok) pm_wait(batch, NULL);
+            else pm_abort(batch);
+        }
+        s->conv_pending_n = 0;
+        s->dspark.pending_got = 0;
+        s->dspark.pending_nb = 0;
+    }
+
+    const InkHParams *hp = &s->gguf.hp;
+    const int n_blocks   = n_tokens / PSIONIC_L3_BLOCK_TOKENS;
+    const int blk_rows   = n_blocks * PSIONIC_L3_BLOCK_TOKENS;
+    const int tail_rows  = n_tokens - blk_rows;
+    const int win        = (hp->swa > 0) ? (n_tokens < (int)hp->swa ? n_tokens : (int)hp->swa) : 0;
+    const int p0         = n_tokens - win;
+    const int save_ds    = (s->dspark.ready && s->dspark.pos == n_tokens) ? 1 : 0;
+    const int ds_win     = save_ds ? (n_tokens < 1024 ? n_tokens : 1024) : 0;
+    const int eff_lg     = has_logits ? 1 : 0;
+
+    InkL3SidecarHdr shdr;
+    memset(&shdr, 0, sizeof(shdr));
+    memcpy(shdr.magic, "INKL3SD1", 8);
+    shdr.version        = 1u;
+    shdr.model_fp       = s->model_fp;
+    shdr.n_tokens       = n_tokens;
+    shdr.n_blocks       = n_blocks;
+    shdr.kv_q8          = s->kv_q8;
+    shdr.kv_row_u16     = (int32_t)s->kv_row_u16;
+    shdr.n_slots        = s->n_slots;
+    shdr.full_slots     = s->budget.full_slots;
+    shdr.swa_slots      = s->budget.swa_slots;
+    shdr.swa_win        = win;
+    shdr.conv_all_elems = (int32_t)s->conv_all_elems;
+    shdr.has_logits     = eff_lg;
+    shdr.n_vocab        = (int32_t)hp->n_vocab;
+    shdr.has_dspark     = save_ds;
+    shdr.dspark_swa_win = ds_win;
+
+    PsionicL3ConstSpan ssp[320];
+    size_t n_ssp = 0;
+    ssp[n_ssp++] = (PsionicL3ConstSpan){ &shdr, sizeof(shdr) };
+    ssp[n_ssp++] = (PsionicL3ConstSpan){ pm_contents(s->conv_all), (size_t)s->conv_all_elems * sizeof(float) };
+
+    const size_t kv_row = (size_t)s->kv_row_u16;
+    const size_t kv_row_bytes = kv_row * sizeof(uint16_t);
+    for (int il = 0; il < s->n_slots; il++) {
+        int ip = (il < hp->n_phys) ? il : hp->loop_start + (il - hp->n_phys) % (hp->loop_end - hp->loop_start);
+        const uint16_t *kk = (const uint16_t *)pm_contents(s->kv_k[il]);
+        const uint16_t *kv = (const uint16_t *)pm_contents(s->kv_v[il]);
+        if (!hp->is_swa[ip]) {
+            if (tail_rows > 0) {
+                size_t tb = (size_t)tail_rows * kv_row_bytes;
+                ssp[n_ssp++] = (PsionicL3ConstSpan){ kk + (size_t)blk_rows * kv_row, tb };
+                ssp[n_ssp++] = (PsionicL3ConstSpan){ kv + (size_t)blk_rows * kv_row, tb };
+            }
+        } else if (win > 0) {
+            int cap = s->kv_cap[il];
+            int r0 = p0 % cap;
+            int first = (r0 + win <= cap) ? win : (cap - r0);
+            int second = win - first;
+            size_t b1 = (size_t)first * kv_row_bytes;
+            size_t b2 = (size_t)second * kv_row_bytes;
+            ssp[n_ssp++] = (PsionicL3ConstSpan){ kk + (size_t)r0 * kv_row, b1 };
+            if (b2 > 0) ssp[n_ssp++] = (PsionicL3ConstSpan){ kk, b2 };
+            ssp[n_ssp++] = (PsionicL3ConstSpan){ kv + (size_t)r0 * kv_row, b1 };
+            if (b2 > 0) ssp[n_ssp++] = (PsionicL3ConstSpan){ kv, b2 };
+        }
+    }
+
+    if (eff_lg) {
+        ssp[n_ssp++] = (PsionicL3ConstSpan){
+            pm_contents(s->logits_buf[s->active_out_slot]), (size_t)hp->n_vocab * sizeof(float)
+        };
+    }
+    if (save_ds) {
+        ssp[n_ssp++] = (PsionicL3ConstSpan){ pm_contents(s->dspark.last_taps), (size_t)4 * 2304 * sizeof(float) };
+        int ds_p0 = n_tokens - ds_win;
+        for (int li = 0; li < 3; li++) {
+            const DsparkLayer *L = &s->dspark.layers[li];
+            const uint16_t *kk = (const uint16_t *)pm_contents(L->kv_k);
+            const uint16_t *kv = (const uint16_t *)pm_contents(L->kv_v);
+            if (!L->is_swa) {
+                size_t nb = (size_t)n_tokens * 1024u * sizeof(uint16_t);
+                ssp[n_ssp++] = (PsionicL3ConstSpan){ kk, nb };
+                ssp[n_ssp++] = (PsionicL3ConstSpan){ kv, nb };
+            } else if (ds_win > 0) {
+                int cap = L->kv_cap;
+                int r0 = ds_p0 % cap;
+                int first = (r0 + ds_win <= cap) ? ds_win : (cap - r0);
+                int second = ds_win - first;
+                size_t b1 = (size_t)first * 1024u * sizeof(uint16_t);
+                size_t b2 = (size_t)second * 1024u * sizeof(uint16_t);
+                ssp[n_ssp++] = (PsionicL3ConstSpan){ kk + (size_t)r0 * 1024u, b1 };
+                if (b2 > 0) ssp[n_ssp++] = (PsionicL3ConstSpan){ kk, b2 };
+                ssp[n_ssp++] = (PsionicL3ConstSpan){ kv + (size_t)r0 * 1024u, b1 };
+                if (b2 > 0) ssp[n_ssp++] = (PsionicL3ConstSpan){ kv, b2 };
+            }
+        }
+    }
+
+    return psionic_l3_commit(store, model_sha32, ink_session_l3_quant_profile(s),
+                             salt_id, enc_key32, cache_prompt, tokens, n_tokens,
+                             prev_ckpt_tokens, is_sys_prefix, eff_lg, 0,
+                             ink_l3_gather_block_cb, s, ssp, n_ssp);
+}
+
+int ink_l3_restore_session(InkSession *s, PsionicL3Store *store,
+                           const uint8_t model_sha32[32], uint64_t salt_id,
+                           const uint8_t enc_key32[32], int cache_prompt,
+                           const int32_t *req_tokens, int req_n_tokens,
+                           int *out_restored_tokens) {
+    if (out_restored_tokens) *out_restored_tokens = 0;
+    if (!s || !store || !model_sha32 || !req_tokens || !out_restored_tokens) {
+        return PSIONIC_L3_REFUSE_SHAPE;
+    }
+    return psionic_l3_restore(store, model_sha32, ink_session_l3_quant_profile(s),
+                              salt_id, enc_key32, cache_prompt, req_tokens, req_n_tokens, 0,
+                              ink_l3_prepare_block_cb, NULL, ink_l3_apply_sidecar_cb,
+                              s, out_restored_tokens);
 }
 
 int ink_prefix_sweep_expired(InkSession *s, int64_t now_ms) {
