@@ -25,23 +25,18 @@ def normalize_repo_slug(raw: str) -> str | None:
         idx = s.find("://")
         rest = s[idx + 3 :] if idx > 0 else ""
         slash = rest.find("/")
-        if idx == 0 or slash <= 0:
-            return None
+        if idx == 0 or slash <= 0: return None
         s = rest[slash + 1 :]
     else:
         k = next((i for i, ch in enumerate(s) if ch in ":/"), len(s))
         if k < len(s) and s[k] == ":":
-            if k == 0:
-                return None
+            if k == 0: return None
             s = s[k + 1 :]
     s = s.rstrip("/")
-    if len(s) >= 4 and s[-4:].lower() == ".git":
-        s = s[:-4]
-    if not (3 <= len(s) <= CT_MAX_SLUG) or s.count("/") != 1:
-        return None
+    if len(s) >= 4 and s[-4:].lower() == ".git": s = s[:-4]
+    if not (3 <= len(s) <= CT_MAX_SLUG) or s.count("/") != 1: return None
     owner, repo = s.split("/")
-    if not owner or not repo or owner in (".", "..") or repo in (".", ".."):
-        return None
+    if not owner or not repo or owner in (".", "..") or repo in (".", ".."): return None
     lo = s.lower()
     return lo if all(ch in SLUG_CHARS or ch == "/" for ch in lo) else None
 
@@ -164,15 +159,39 @@ def infer_repo_slug(repo_dir: Path, explicit: str | None) -> str:
 
 def infer_test_cmd(test_files: list[str], impl_files: list[str], coax_bin: str) -> str:
     for tf in test_files:
-        if tf.endswith(".py"):
-            return f"python3 {tf}"
-        if tf.endswith(".sh"):
-            return f"bash {tf}"
-        if tf.endswith(".coax"):
-            return f"{coax_bin} test {tf}"
-    if coax_impl := [f for f in impl_files if f.endswith(".coax")]:
-        return f"{coax_bin} test {coax_impl[0]}"
+        if tf.endswith(".py"): return f"python3 {tf}"
+        if tf.endswith(".sh"): return f"bash {tf}"
+        if tf.endswith(".coax"): return f"{coax_bin} test {tf}"
+    if coax_impl := [f for f in impl_files if f.endswith(".coax")]: return f"{coax_bin} test {coax_impl[0]}"
     return "cargo test --quiet" if any(f.endswith(".rs") for f in test_files + impl_files) else "python3 -m unittest discover"
+
+def _git_show(repo_dir: Path, sha: str, rel: str) -> str | None:
+    p = subprocess.run(["git", "-C", str(repo_dir), "show", f"{sha}:{rel}"], capture_output=True, text=True)
+    return p.stdout if p.returncode == 0 else None
+
+def _add_coax_loads(repo_dir: Path, sha: str, rel: str, out: dict[str, str]) -> bool:
+    for m in re.finditer(r'#load\s+"([^"]+)"', out[rel]):
+        dep = m.group(1)
+        if dep.startswith("@"): continue
+        drel = os.path.normpath(os.path.join(os.path.dirname(rel), dep))
+        if drel not in out:
+            if (src := _git_show(repo_dir, sha, drel)) is None: return False
+            out[drel] = src
+            if not _add_coax_loads(repo_dir, sha, drel, out): return False
+    return True
+
+def _build_inline_coax_sandbox(repo_dir: Path, psha: str, sha: str, cf: str, coax_bin: str) -> tuple[dict[str, str], str, str] | None:
+    s0, s1 = _git_show(repo_dir, psha, cf), _git_show(repo_dir, sha, cf)
+    if not s0 or not s1 or len(s1.splitlines()) > 3500: return None
+    m0, m1 = re.search(r"^(?:#test\b|#forall\b)", s0, re.M), re.search(r"^(?:#test\b|#forall\b)", s1, re.M)
+    if not m0 or not m1 or s0[:m0.start()] == s1[:m1.start()]: return None
+    sb: dict[str, str] = {cf: s0[:m0.start()] + s1[m1.start():]}
+    if not _add_coax_loads(repo_dir, psha, cf, sb): return None
+    coax_abs = str(Path(coax_bin).resolve()) if Path(coax_bin).exists() else coax_bin
+    clib = Path(coax_abs).resolve().parents[1] / "lib"
+    pkg = f" --pkg coax={clib}" if clib.is_dir() else ""
+    patch = "".join(difflib.unified_diff(sb[cf].splitlines(True), s1.splitlines(True), fromfile=f"a/{cf}", tofile=f"b/{cf}"))
+    return sb, patch, f"{coax_abs} test{pkg} {cf}"
 
 
 def mine_git_tasks(
@@ -215,32 +234,35 @@ def mine_git_tasks(
         paths = [f for _, _, f in fstats]
         test_files = [f for f in paths if TEST_RE.search(f)]
         impl_files = [f for f in paths if f not in test_files and f.endswith(CODE_EXTS)]
-        if impl_files and not test_files and (coax_cands := [f for f in impl_files if f.endswith(".coax")]):
-            chk = subprocess.run(["git", "-C", str(repo_dir), "show", "--format=", sha, "--", *coax_cands], capture_output=True, text=True)
-            if "#test" in chk.stdout or "#forall" in chk.stdout:
-                test_files = list(coax_cands)
+        sb_override: tuple[dict[str, str], str, str] | None = None
+        for cf in (f for f in impl_files if f.endswith(".coax")):
+            if cand_sb := _build_inline_coax_sandbox(repo_dir, parent_sha, sha, cf, coax_bin):
+                impl_files, test_files, sb_override = [cf], [cf], cand_sb
+                break
         if not impl_files or not test_files:
             stats["skipped_no_test_pair"] += 1
             continue
-        gold_patch = subprocess.run(["git", "-C", str(repo_dir), "diff", parent_sha, sha, "--", *paths],
-                                    capture_output=True, text=True, check=True).stdout
+        gold_patch = sb_override[1] if sb_override else subprocess.run(
+            ["git", "-C", str(repo_dir), "diff", parent_sha, sha, "--", *paths], capture_output=True, text=True, check=True).stdout
         if not (1 <= len(gold_patch.splitlines()) <= max_diff_lines * 3):
             stats["skipped_diff_bounds"] += 1
             continue
         desc = "\n".join([subject.strip(), *[ln for ln in hdr_lines[1:] if ln.strip() and not TRAILER_RE.match(ln)]]).strip()
-        test_cmd = infer_test_cmd(test_files, impl_files, coax_bin)
+        test_cmd = sb_override[2] if sb_override else infer_test_cmd(test_files, impl_files, coax_bin)
         prompt = f"Repository: {repo_slug} (base commit {parent_sha[:12]})\nTask: {desc}\nTarget implementation files: {', '.join(impl_files)}\nVerification command: `{test_cmd}`"
         verdict, _ = ledger.check_candidate(repo_slug, sha, [parent_sha], f"{prompt}\n{gold_patch}")
         if verdict != "Clean":
             stats[{"RepoOverlap": "dropped_repo", "CommitOverlap": "dropped_commit"}.get(verdict, "dropped_ngram")] += 1
             continue
-        tasks.append({
+        rec: dict[str, Any] = {
             "schema": "psionic.repo2task.v1", "stream": "repo2task", "task_id": f"r2t-{repo_slug.replace('/', '-')}-{sha[:10]}",
             "repo_slug": repo_slug, "repo_url": f"https://github.com/{repo_slug}", "repo_dir": str(repo_dir.resolve()),
             "license": license_id, "parent_sha": parent_sha, "fix_sha": sha, "problem_prompt": prompt,
             "privileged_gold_patch": gold_patch, "target_files": impl_files, "test_files": test_files,
             "test_cmd": test_cmd, "diff_lines": tot_changed,
-        })
+        }
+        if sb_override: rec["sandbox_files"] = sb_override[0]
+        tasks.append(rec)
         stats["admitted"] += 1
     return tasks, stats
 
@@ -255,6 +277,27 @@ COAX_FORMAL_SPECS: tuple[tuple[str, str, str, str, str], ...] = (
     ("plan_retry", "Fix `#authority` retry backoff scheduler `plan_retry` in `spec/plan_retry.coax` so exhausted attempts (`attempt >= max_attempts`) refuse cleanly and `delay_ms = base_ms * (attempt + 1)` kills all mutants.",
      '#authority;\nBackoffPlan :: struct { delay_ms: int; ok: bool; }\nplan_retry :: (attempt: int, max_attempts: int, base_ms: int) -> BackoffPlan #effects(all) {\n    if attempt < 0 || max_attempts < 1 || base_ms < 1 || attempt >= max_attempts {\n        return BackoffPlan.{delay_ms = -1, ok = false};\n    }\n    return BackoffPlan.{delay_ms = base_ms * (attempt + 1), ok = true};\n}\n#test "plan_retry linear schedule and ceiling" {\n    b0 := plan_retry(-1, 3, 10);\n    #assert !b0.ok && b0.delay_ms == -1;\n    b1 := plan_retry(0, 0, 10);\n    #assert !b1.ok && b1.delay_ms == -1;\n    b2 := plan_retry(0, 1, 0);\n    #assert !b2.ok && b2.delay_ms == -1;\n    r_min := plan_retry(0, 1, 1);\n    #assert r_min.ok && r_min.delay_ms == 1;\n    r0 := plan_retry(0, 1, 10);\n    #assert r0.ok && r0.delay_ms == 10;\n    r1 := plan_retry(2, 3, 7);\n    #assert r1.ok && r1.delay_ms == 21;\n    r3 := plan_retry(3, 3, 7);\n    #assert !r3.ok && r3.delay_ms == -1;\n}\n',
      "attempt >= max_attempts", "attempt > max_attempts"),
+    ("ring_next", "Fix `#authority` circular buffer index `ring_next` in `spec/ring_next.coax` so `cap < 1 || idx < 0 || idx >= cap` returns `-1` and wraparound at `idx + 1 == cap` returns `0` with 0 surviving mutants.",
+     '#authority;\nring_next :: (idx: int, cap: int) -> int #effects(all) {\n    if cap < 1 || idx < 0 || idx >= cap { return -1; }\n    if idx + 1 == cap { return 0; }\n    return idx + 1;\n}\n#test "ring_next boundaries" {\n    #assert ring_next(0, 0) == -1 && ring_next(-1, 4) == -1 && ring_next(4, 4) == -1;\n    #assert ring_next(0, 1) == 0 && ring_next(0, 4) == 1 && ring_next(2, 4) == 3 && ring_next(3, 4) == 0;\n}\n',
+     "idx >= cap", "idx > cap"),
+    ("quorum_ok", "Fix `#authority` BFT quorum check `quorum_ok` in `spec/quorum_ok.coax` so `yes * 3 > total * 2` requires strict two-thirds supermajority (`total >= 1`, `0 <= yes <= total`) with 0 surviving mutants.",
+     '#authority;\nQuorumRes :: enum u8 { invalid; reject; commit; }\nquorum_ok :: (yes: int, total: int) -> QuorumRes #effects(all) {\n    if total < 1 || yes < 0 || yes > total { return QuorumRes.invalid; }\n    if yes * 3 > total * 2 { return QuorumRes.commit; }\n    return QuorumRes.reject;\n}\n#test "quorum_ok supermajority" {\n    #assert quorum_ok(0, 0) == QuorumRes.invalid && quorum_ok(-1, 3) == QuorumRes.invalid && quorum_ok(4, 3) == QuorumRes.invalid;\n    #assert quorum_ok(0, 1) == QuorumRes.reject && quorum_ok(1, 1) == QuorumRes.commit;\n    #assert quorum_ok(2, 3) == QuorumRes.reject && quorum_ok(3, 4) == QuorumRes.commit && quorum_ok(4, 6) == QuorumRes.reject && quorum_ok(5, 7) == QuorumRes.commit;\n}\n',
+     "yes * 3 > total * 2", "yes * 3 >= total * 2"),
+    ("align_ceil", "Fix `#authority` upward alignment `align_ceil` in `spec/align_ceil.coax` so `size < 0 || gran < 1` returns `-1` and non-zero remainder adds `gran - rem` cleanly with 0 surviving mutants.",
+     '#authority;\nalign_ceil :: (size: int, gran: int) -> int #effects(all) {\n    if size < 0 || gran < 1 { return -1; }\n    rem := size % gran;\n    if rem == 0 { return size; }\n    return size + (gran - rem);\n}\n#test "align_ceil exact" {\n    #assert align_ceil(-1, 8) == -1 && align_ceil(0, 0) == -1;\n    #assert align_ceil(0, 1) == 0 && align_ceil(0, 8) == 0 && align_ceil(8, 8) == 8;\n    #assert align_ceil(1, 8) == 8 && align_ceil(7, 8) == 8 && align_ceil(9, 8) == 16;\n}\n',
+     "size + (gran - rem)", "size + rem"),
+    ("ema_gate", "Fix `#authority` loss-spike gate `loss_spike_gate` in `spec/ema_gate.coax` so `cur_milli > ref_milli + margin_milli` triggers `SpikeAction.rollback` (`ref_milli >= 1`, `margin_milli >= 0`) with 0 surviving mutants.",
+     '#authority;\nSpikeAction :: enum u8 { invalid; step_ok; rollback; }\nloss_spike_gate :: (cur_milli: int, ref_milli: int, margin_milli: int) -> SpikeAction #effects(all) {\n    if cur_milli < 0 || ref_milli < 1 || margin_milli < 0 { return SpikeAction.invalid; }\n    if cur_milli > ref_milli + margin_milli { return SpikeAction.rollback; }\n    return SpikeAction.step_ok;\n}\n#test "loss_spike_gate boundaries" {\n    #assert loss_spike_gate(-1, 10, 5) == SpikeAction.invalid && loss_spike_gate(0, 0, 5) == SpikeAction.invalid && loss_spike_gate(10, 10, -1) == SpikeAction.invalid;\n    #assert loss_spike_gate(0, 1, 0) == SpikeAction.step_ok && loss_spike_gate(15, 10, 5) == SpikeAction.step_ok && loss_spike_gate(16, 10, 5) == SpikeAction.rollback;\n}\n',
+     "cur_milli > ref_milli + margin_milli", "cur_milli >= ref_milli + margin_milli"),
+    ("slot_evict", "Fix `#authority` 2-slot LRU picker `pick_older_slot` in `spec/slot_evict.coax` so negative timestamps return `-1` and ties (`ts0 <= ts1`) deterministically evict slot `0` with 0 surviving mutants.",
+     '#authority;\npick_older_slot :: (ts0: int, ts1: int) -> int #effects(all) {\n    if ts0 < 0 || ts1 < 0 { return -1; }\n    if ts0 <= ts1 { return 0; }\n    return 1;\n}\n#test "pick_older_slot tie break" {\n    #assert pick_older_slot(-1, 0) == -1 && pick_older_slot(0, -1) == -1;\n    #assert pick_older_slot(0, 0) == 0 && pick_older_slot(5, 5) == 0 && pick_older_slot(4, 5) == 0 && pick_older_slot(6, 5) == 1;\n}\n',
+     "if ts0 <= ts1", "if ts0 < ts1"),
+    ("window_span", "Fix `#authority` causal sliding-window span `causal_span` in `spec/window_span.coax` so `pos < 0 || win < 1` returns `ok=false` and `pos + 1 > win` sets `truncated=true` with 0 surviving mutants.",
+     '#authority;\nWinSpan :: struct { len: int; truncated: bool; ok: bool; }\ncausal_span :: (pos: int, win: int) -> WinSpan #effects(all) {\n    if pos < 0 || win < 1 { return WinSpan.{len = 0, truncated = false, ok = false}; }\n    n := pos + 1;\n    if n > win { return WinSpan.{len = win, truncated = true, ok = true}; }\n    return WinSpan.{len = n, truncated = false, ok = true};\n}\n#test "causal_span exact" {\n    b0 := causal_span(-1, 4); b1 := causal_span(0, 0);\n    #assert !b0.ok && !b0.truncated && b0.len == 0 && !b1.ok;\n    s0 := causal_span(0, 1); s3 := causal_span(3, 4); s4 := causal_span(4, 4);\n    #assert s0.ok && !s0.truncated && s0.len == 1 && s3.ok && !s3.truncated && s3.len == 4 && s4.ok && s4.truncated && s4.len == 4;\n}\n',
+     "n := pos + 1;", "n := pos;"),
+    ("lag_gate", "Fix `#authority` async GSPO staleness gate `admit_lag` in `spec/lag_gate.coax` so `cur_ver < tok_ver || tau < 0` returns `LagState.invalid` and `cur_ver - tok_ver > tau` returns `LagState.stale` with 0 surviving mutants.",
+     '#authority;\nLagState :: enum u8 { invalid; fresh; stale; }\nadmit_lag :: (cur_ver: int, tok_ver: int, tau: int) -> LagState #effects(all) {\n    if cur_ver < tok_ver || tau < 0 { return LagState.invalid; }\n    if cur_ver - tok_ver > tau { return LagState.stale; }\n    return LagState.fresh;\n}\n#test "admit_lag exact" {\n    #assert admit_lag(2, 3, 1) == LagState.invalid && admit_lag(3, 3, -1) == LagState.invalid;\n    #assert admit_lag(3, 3, 0) == LagState.fresh && admit_lag(5, 3, 2) == LagState.fresh && admit_lag(6, 3, 2) == LagState.stale;\n}\n',
+     "cur_ver - tok_ver > tau", "cur_ver - tok_ver >= tau"),
 )
 
 

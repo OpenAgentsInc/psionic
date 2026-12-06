@@ -1042,6 +1042,28 @@ int main(void) {
             CHECK(strstr(http_body_ptr(&resp), "\"content\":\"<tool_call><tool_call>\"") != NULL);
             buf_free(&resp);
         }
+
+        /* 5h: 30-turn (>300 segments, exceeding initial seg_cap=256) multi-turn tool history grows seg_cap on Q4_ERR_CAP (8)! */
+        q4_atomic_store_int(&sess->gen_mode, MOCK_GEN_STATIC_STOP);
+        {
+            Buf deep_req = {0};
+            buf_adds(&deep_req, "{\"messages\":[{\"role\":\"user\",\"content\":\"build project\"}");
+            for (int t = 0; t < 30; t++) {
+                buf_addf(&deep_req,
+                         ",{\"role\":\"assistant\",\"reasoning_content\":\"step %d\",\"content\":\"\","
+                         "\"tool_calls\":[{\"id\":\"c_%d\",\"type\":\"function\","
+                         "\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]}"
+                         ",{\"role\":\"tool\",\"tool_call_id\":\"c_%d\",\"content\":\"ok %d\"}",
+                         t, t, t, t);
+            }
+            buf_adds(&deep_req, "],\"reasoning_effort\":\"high\",\"max_tokens\":8}");
+            CHECK(http_raw_request(port, "POST", "/v1/chat/completions", NULL, deep_req.data, &st, &resp) == 0);
+            buf_free(&deep_req);
+            fprintf(stderr, "[p0b] 0.4f 30-turn (>300 segs) HTTP status=%d body=%s\n", st, http_body_ptr(&resp));
+            CHECK(st == 200);
+            CHECK(strstr(http_body_ptr(&resp), "\"reasoning_content\":\"OK\"") != NULL);
+            buf_free(&resp);
+        }
     }
 
     /* ---------------------------------------------------------------------

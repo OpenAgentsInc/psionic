@@ -29,13 +29,10 @@ INFRA_UNSCORABLE_EXCEPTIONS = frozenset({
 
 
 def find_bin(explicit: str | None, candidates: tuple[str, ...]) -> str | None:
-    if explicit:
-        return shutil.which(explicit) or (explicit if Path(explicit).is_file() else None)
+    if explicit: return shutil.which(explicit) or (explicit if Path(explicit).is_file() else None)
     for cand in candidates:
-        if "/" in cand and Path(cand).is_file() and os.access(cand, os.X_OK):
-            return cand
-        if found := shutil.which(cand):
-            return found
+        if "/" in cand and Path(cand).is_file() and os.access(cand, os.X_OK): return cand
+        if found := shutil.which(cand): return found
     return None
 
 
@@ -49,32 +46,18 @@ def resolve_urls(endpoint: str, container_host: str) -> tuple[str, str, str | No
     return host_url, host_url, parsed.hostname
 
 
-def build_opencode_config(
-    container_base_url: str, model_id: str, reasoning_effort: str, session_id: str, capture_jsonl: str | None = None
-) -> dict[str, Any]:
+def build_opencode_config(container_base_url: str, model_id: str, reasoning_effort: str, session_id: str, capture_jsonl: str | None = None) -> dict[str, Any]:
     clean_model = model_id.split("/", 1)[-1]
-    headers = {
-        "X-OpenCode-Session-Id": session_id, "X-Psionic-Job-Session": session_id,
-        "X-Psionic-Reasoning-Effort": reasoning_effort,
-    }
+    headers = {"X-OpenCode-Session-Id": session_id, "X-Psionic-Job-Session": session_id, "X-Psionic-Reasoning-Effort": reasoning_effort}
     if capture_jsonl:
-        headers["X-Psionic-Capture-Session"] = session_id
-        headers["X-Psionic-Capture-Target"] = Path(capture_jsonl).name
+        headers.update({"X-Psionic-Capture-Session": session_id, "X-Psionic-Capture-Target": Path(capture_jsonl).name})
     eff = {"reasoningEffort": reasoning_effort, "reasoning_effort": reasoning_effort}
     base_eff = {"reasoningEffort": "auto", "reasoning_effort": "auto"} if reasoning_effort != "off" else dict(eff)
-    prov = {
-        "npm": "@ai-sdk/openai-compatible", "name": "Psionic OpenAI Server",
-        "options": {"baseURL": container_base_url, "apiKey": "{env:OPENAI_API_KEY}", "headers": headers},
-        "models": {clean_model: {
-            "name": clean_model, "tool_call": True, "reasoning": True,
-            "limit": {"context": 65536, "output": 16384},
-            "options": base_eff, "variants": {reasoning_effort: dict(eff)},
-        }},
-    }
-    return {
-        "$schema": "https://opencode.ai/config.json", "model": f"psionic/{clean_model}",
-        "lsp": False, "autoupdate": False, "share": "disabled", "provider": {"psionic": prov},
-    }
+    prov = {"npm": "@ai-sdk/openai-compatible", "name": "Psionic OpenAI Server",
+            "options": {"baseURL": container_base_url, "apiKey": "{env:OPENAI_API_KEY}", "headers": headers},
+            "models": {clean_model: {"name": clean_model, "tool_call": True, "reasoning": True,
+                                     "limit": {"context": 65536, "output": 16384}, "options": base_eff, "variants": {reasoning_effort: dict(eff)}}}}
+    return {"$schema": "https://opencode.ai/config.json", "model": f"psionic/{clean_model}", "lsp": False, "autoupdate": False, "share": "disabled", "provider": {"psionic": prov}}
 
 
 def build_harbor_cmd(
@@ -85,38 +68,31 @@ def build_harbor_cmd(
 ) -> list[str]:
     clean_model = model_id.split("/", 1)[-1]
     selector = f"psionic/{clean_model}" if harness == "opencode" else clean_model
-    cmd = [
-        harbor_bin, "run", "-y", "-a", harness, "-m", selector, "--base-url", container_base_url,
-        "--api-format", "openai_chat_completions", "-n", str(jobs), "-o", jobs_dir, "--job-name", job_name,
-    ]
-    cmd.extend(["-p", task_path] if task_path else ["-d", dataset])
-    if allow_host:
-        cmd.extend(["--allow-agent-host", allow_host])
-    if reasoning_effort:
-        cmd.extend(["--effort", reasoning_effort])
-    if agent_timeout_multiplier is not None:
-        cmd.extend(["--agent-timeout-multiplier", str(agent_timeout_multiplier)])
+    cmd = [harbor_bin, "run", "-y", "-a", harness, "-m", selector, "--base-url", container_base_url,
+           "--api-format", "openai_chat_completions", "-n", str(jobs), "-o", jobs_dir, "--job-name", job_name,
+           *(["-p", task_path] if task_path else ["-d", dataset])]
+    if allow_host: cmd.extend(["--allow-agent-host", allow_host])
+    if reasoning_effort: cmd.extend(["--effort", reasoning_effort])
+    if agent_timeout_multiplier is not None: cmd.extend(["--agent-timeout-multiplier", str(agent_timeout_multiplier)])
     if harness == "opencode":
         overlay = {k: opencode_cfg[k] for k in ("provider", "lsp", "autoupdate", "share") if k in opencode_cfg}
         cmd.extend(["--ak", f"opencode_config={json.dumps(overlay, separators=(',', ':'))}"])
     for tf in task_filters:
         cmd.extend(x for p in tf.split(",") if p.strip() for x in ("-i", p.strip()))
-    if limit is not None and limit > 0:
-        cmd.extend(["-l", str(limit)])
-    if dry_run_print_config:
-        cmd.append("--print-config")
+    if limit is not None and limit > 0: cmd.extend(["-l", str(limit)])
+    if dry_run_print_config: cmd.append("--print-config")
     return cmd
 
 
+def _iso_epoch_ms(raw: Any) -> int | None:
+    if not raw: return None
+    try: return int(dt.datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp() * 1000)
+    except ValueError: return None
+
 def _iso_seconds(span: dict[str, Any] | None) -> float:
-    if not isinstance(span, dict) or not span.get("started_at") or not span.get("finished_at"):
-        return 0.0
-    try:
-        t0 = dt.datetime.fromisoformat(str(span["started_at"]).replace("Z", "+00:00"))
-        t1 = dt.datetime.fromisoformat(str(span["finished_at"]).replace("Z", "+00:00"))
-        return max(0.0, (t1 - t0).total_seconds())
-    except ValueError:
-        return 0.0
+    if not isinstance(span, dict): return 0.0
+    t0, t1 = _iso_epoch_ms(span.get("started_at")), _iso_epoch_ms(span.get("finished_at"))
+    return max(0.0, (t1 - t0) / 1000.0) if (t0 is not None and t1 is not None) else 0.0
 
 
 def _infer_category(task_name: str) -> int:
@@ -131,22 +107,20 @@ def _resolve_capture_path(capture_jsonl: str | None) -> Path | None:
     return (p / "traces.jsonl") if p.is_dir() else (p if p.is_file() else None)
 
 
-def _load_capture_turns(capture_jsonl: str | None) -> tuple[dict[str, int], dict[str, dict[str, int]], int]:
-    by_session: dict[str, int] = {}
-    stats_by_sid: dict[str, dict[str, int]] = {}
-    raw_by_sid: dict[str, list[dict[str, Any]]] = {}
-    total = 0
+def _load_capture_turns(capture_jsonl: str | None, cutoff_ms_by_sid: dict[str, int] | None = None) -> tuple[dict[str, int], dict[str, dict[str, int]], int]:
+    by_session, stats_by_sid, raw_by_sid, total = {}, {}, {}, 0
     cap_file = _resolve_capture_path(capture_jsonl)
     if cap_file and cap_file.is_file():
         for line in cap_file.read_text(encoding="utf-8").splitlines():
             if line.strip():
                 rec = json.loads(line)
                 total += 1
-                if rec.get("aborted") is True:
-                    continue
                 sid = str(rec.get("session_id") or rec.get("x_opencode_session_id") or "")
-                if sid:
-                    raw_by_sid.setdefault(sid, []).append(rec)
+                cut = (cutoff_ms_by_sid or {}).get(sid)
+                ts_ms = rec.get("timestamp_ms")
+                if rec.get("aborted") is True or (cut is not None and isinstance(ts_ms, (int, float)) and ts_ms > cut + 500):
+                    continue
+                if sid: raw_by_sid.setdefault(sid, []).append(rec)
     for sid, recs in raw_by_sid.items():
         has_non_off = any(r.get("reasoning_effort") not in (None, "off") for r in recs)
         has_tools_prompt = any(int(r.get("prompt_tokens") or 0) >= 4096 for r in recs)
@@ -182,7 +156,14 @@ def parse_harbor_job(
         if isinstance(tr, dict) and tr.get("trial_name"):
             trials_by_name.setdefault(str(tr["trial_name"]), tr)
 
-    cap_by_sid, cap_stats_by_sid, cap_total = _load_capture_turns(capture_jsonl)
+    cutoffs: dict[str, int] = {}
+    for trial_name, tr in trials_by_name.items():
+        tp = job_dir / trial_name / "agent" / "trajectory.json"
+        ae = tr.get("agent_execution") if isinstance(tr.get("agent_execution"), dict) else {}
+        if tp.is_file() and (fms := _iso_epoch_ms(ae.get("finished_at"))) is not None:
+            tsid = str(json.loads(tp.read_text(encoding="utf-8")).get("session_id") or session_id)
+            cutoffs[tsid] = fms
+    cap_by_sid, cap_stats_by_sid, cap_total = _load_capture_turns(capture_jsonl, cutoffs)
     base_map = {t["task_name"]: t for t in (baseline_receipt or {}).get("tasks", []) if "task_name" in t}
     tasks_out: list[dict[str, Any]] = []
     passed = failed = unscorable = atif_found = atif_mismatches = 0
@@ -281,10 +262,14 @@ def run_self_test(harbor_arg: str | None) -> int:
 
     with tempfile.TemporaryDirectory(prefix="oa-harbor-selftest-") as tmp:
         root, job_dir, cap_path = Path(tmp), Path(tmp) / "job-01", Path(tmp) / "capture.jsonl"
-        cap_path.write_text('{"session_id":"sid-pass"}\n{"session_id":"sid-pass"}\n', encoding="utf-8")
+        cap_path.write_text(
+            '{"session_id":"sid-pass","timestamp_ms":1796457605000}\n'
+            '{"session_id":"sid-pass","timestamp_ms":1796457611000}\n'
+            '{"session_id":"sid-pass","timestamp_ms":1796457620000}\n', encoding="utf-8")
         trials = [
             {"trial_name": "git-bisect__01", "task_name": "git-bisect", "reward_valid": True,
-             "started_at": "2026-12-05T08:00:00Z", "finished_at": "2026-12-05T08:00:12Z",
+             "started_at": "2026-12-05T08:00:00Z", "finished_at": "2026-12-05T08:00:25Z",
+             "agent_execution": {"started_at": "2026-12-05T08:00:00Z", "finished_at": "2026-12-05T08:00:12Z"},
              "verifier_result": {"rewards": {"reward": 1.0}}, "agent_result": {"n_input_tokens": 2048, "n_cache_tokens": 1920}},
             {"trial_name": "python-fix__01", "task_name": "python-fix", "reward_valid": True,
              "started_at": "2026-12-05T08:00:00Z", "finished_at": "2026-12-05T08:00:20Z", "verifier_result": {"rewards": {"reward": 0.0}}},
@@ -351,10 +336,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.add_argument(*flags, **kw)
     args = ap.parse_args(argv)
 
-    if args.self_test:
-        return run_self_test(args.harbor_bin)
-    if args.check_env:
-        return run_check_env(args.harbor_bin, args.opencode_bin)
+    if args.self_test: return run_self_test(args.harbor_bin)
+    if args.check_env: return run_check_env(args.harbor_bin, args.opencode_bin)
 
     sid = args.session_id or f"oa-oc-{uuid.uuid4().hex[:12]}"
     base_rec = json.loads(Path(args.baseline_receipt).read_text(encoding="utf-8")) if args.baseline_receipt else None
@@ -382,11 +365,8 @@ def main(argv: list[str] | None = None) -> int:
         receipt.update({"host_base_url": host_url, "container_base_url": container_url, "model": model_id})
 
     text = json.dumps(receipt, indent=2)
-    if args.receipt_out:
-        Path(args.receipt_out).write_text(text + "\n", encoding="utf-8")
+    if args.receipt_out: Path(args.receipt_out).write_text(text + "\n", encoding="utf-8")
     print(text)
     return 0
 
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+if __name__ == "__main__": raise SystemExit(main())

@@ -5,7 +5,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 COAX_BIN = str(ROOT / "coax/bin/coax")
-LEAK_TAGS = ("<tool_call>", "</tool_call>", "<ctrl3>", "<ctrl4>", "<think>", "</think>", "<ctrl1>", "<ctrl2>")
+CTRL_LEAK_TAGS = ("<ctrl3>", "<ctrl4>", "<think>", "</think>", "<ctrl1>", "<ctrl2>")
+TOOL_LEAK_TAGS = ("<tool_call>", "</tool_call>")
 
 COAX_MINI_SPEC = """Coax Mini-Spec (strict Jai-like static language; NO Python/Rust/C syntax):
 - Constants / functions: `MAX_N :: 64;` and `fn_name :: (x: int, y: f64) -> int { ... }`
@@ -35,25 +36,19 @@ def extract_code(text: str) -> str:
     blocks = re.findall(r"```(?:[a-zA-Z0-9_+-]*)\n(.*?)```", text, flags=re.DOTALL)
     return blocks[-1].strip() if blocks else text.strip()
 
-def check_no_leaks(content: str) -> tuple[bool, str]:
-    for tag in LEAK_TAGS:
-        if tag in (content or ""):
-            return False, f"leaked markup {tag!r} in content"
+def check_no_leaks(content: str, *, has_tools: bool = True) -> tuple[bool, str]:
+    for tag in CTRL_LEAK_TAGS + (TOOL_LEAK_TAGS if has_tools else ()):
+        if tag in (content or ""): return False, f"leaked markup {tag!r} in content"
     return True, "ok"
 
 def sse_chat(endpoint: str, model: str, messages: list, max_tokens: int = 3072, tools: list | None = None, reasoning_effort: str = "") -> dict:
     url = endpoint.rstrip("/") + "/chat/completions"
     body = {"model": model, "messages": messages, "temperature": 0.0, "max_tokens": max_tokens, "stream": True}
-    if tools is not None:
-        body["tools"] = tools
-    if reasoning_effort:
-        body["reasoning_effort"] = reasoning_effort
+    if tools is not None: body["tools"] = tools
+    if reasoning_effort: body["reasoning_effort"] = reasoning_effort
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
-    t0 = time.perf_counter()
-    ttft_ms = None
-    content_parts, reason_parts = [], []
-    tc_map, usage, psionic_metrics, finish_reason = {}, {}, {}, None
-    chunk_events = 0
+    t0, ttft_ms, chunk_events = time.perf_counter(), None, 0
+    content_parts, reason_parts, tc_map, usage, psionic_metrics, finish_reason = [], [], {}, {}, {}, None
     with urllib.request.urlopen(req, timeout=300) as resp:
         for raw_line in resp:
             line = raw_line.decode("utf-8", errors="replace").strip()
@@ -311,8 +306,9 @@ def run_self_test() -> int:
         "coax_schulman_kl": "schulman_kl_k3 :: (ln: f64, lr: f64, m: f64) -> f64 {\n if m <= 0.0 { return -1.0; }\n d := lr - ln; dc := ifx d < -m then -m else ifx d > m then m else d;\n v := (exp(dc) - 1.0) - dc; return ifx v < 0.0 then 0.0 else v;\n}\n#test \"k\" { #assert schulman_kl_k3(-1.0, -1.0, 5.0) == 0.0; }",
     }
     for tid, _, _, fn in SINGLE_TURN_TASKS:
+        lok, lmsg = check_no_leaks(refs[tid], has_tools=False)
         ok, detail = fn(refs[tid])
-        assert ok, f"self-test failed on {tid}: {detail}"
+        assert lok and ok, f"self-test failed on {tid}: {lmsg if not lok else detail}"
     t2_mocks = [
         ("edit_file", {"path": "src/client.py", "old_string": "class ProdClient:\n    def fetch_item(self, client, key):\n        retries = 3\n        timeout_s = 5", "new_string": "class ProdClient:\n    def fetch_item(self, client, key):\n        retries = 3\n        timeout_s = 30"}),
         ("edit_file", {"path": "src/kv_ring.c", "old_string": "return pos & cap;", "new_string": "return pos % cap;"}),
@@ -339,7 +335,7 @@ def main() -> int:
     for tid, cat, prompt, verifier in SINGLE_TURN_TASKS:
         if args.only and args.only not in tid: continue
         r = sse_chat(args.endpoint, args.model, [sys_msg, {"role": "user", "content": prompt}], max_tokens=args.max_tokens, reasoning_effort=args.reasoning_effort)
-        leak_ok, leak_msg = check_no_leaks(r["content"])
+        leak_ok, leak_msg = check_no_leaks(r["content"], has_tools=False)
         ver_ok, detail = verifier(r["content"]) if leak_ok else (False, leak_msg)
         rec = {"task_id": tid, "category": cat, "passed": bool(leak_ok and ver_ok), "detail": detail, "ttft_ms": r["ttft_ms"], "tok_s": r["tok_s"],
                "total_ms": r["total_ms"], "prompt_tokens": r["prompt_tokens"], "completion_tokens": r["completion_tokens"],
@@ -378,5 +374,4 @@ def main() -> int:
     print(f"SUMMARY {args.model}: {summary['passed']}/{summary['total']} passed | {summary['by_category']} | mean_tok/s={summary['mean_tok_s']} -> {args.out}")
     return 0
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+if __name__ == "__main__": raise SystemExit(main())

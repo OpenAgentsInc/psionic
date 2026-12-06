@@ -119,12 +119,14 @@ extern int64_t q4_parse_step(
 /* Coax error constants from chat-encode.coax & tool-parse.coax. */
 enum {
     Q4C_OK           = 0,
-    Q4C_ERR_JSON     = 1,
-    Q4C_ERR_THINKING = 2,
+    Q4C_ERR_EFFORT   = 1,
+    Q4C_ERR_CONFLICT = 2,
     Q4C_ERR_ROLE     = 3,
-    Q4C_ERR_CONTENT  = 4,
-    Q4C_ERR_TOOL     = 5,
-    Q4C_ERR_CAP      = 6
+    Q4C_ERR_JSON     = 4,
+    Q4C_ERR_PART     = 5,
+    Q4C_ERR_TOOL     = 6,
+    Q4C_ERR_ARGS     = 7,
+    Q4C_ERR_CAP      = 8
 };
 
 enum {
@@ -1718,19 +1720,21 @@ int qwen4_normalize_thinking_controls(int enable_thinking, const char *reasoning
 
 static int qwen4_map_chat_err(int64_t code, char *err, size_t err_cap) {
     switch (code) {
-        case Q4C_ERR_JSON:
-            qwen4_set_err(err, err_cap, "invalid messages or tools JSON");
-            return QWEN4_ERR_JSON;
-        case Q4C_ERR_THINKING:
+        case Q4C_ERR_EFFORT:
+        case Q4C_ERR_CONFLICT:
             qwen4_set_err(err, err_cap, "incompatible enable_thinking and reasoning_effort");
             return QWEN4_ERR_THINKING;
         case Q4C_ERR_ROLE:
             qwen4_set_err(err, err_cap, "unsupported message role");
             return QWEN4_ERR_ROLE;
-        case Q4C_ERR_CONTENT:
+        case Q4C_ERR_JSON:
+            qwen4_set_err(err, err_cap, "invalid messages or tools JSON");
+            return QWEN4_ERR_JSON;
+        case Q4C_ERR_PART:
             qwen4_set_err(err, err_cap, "unsupported multimodal content part type");
             return QWEN4_ERR_CONTENT;
         case Q4C_ERR_TOOL:
+        case Q4C_ERR_ARGS:
             qwen4_set_err(err, err_cap, "unsupported tool specification");
             return QWEN4_ERR_TOOL;
         default:
