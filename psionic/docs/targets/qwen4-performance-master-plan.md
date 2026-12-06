@@ -567,3 +567,63 @@ All proposed work strictly preserves the three core invariants: **100% Coax-gene
   3. **Chunkwise-Parallel WY Gated DeltaNet (`chunk = 64`) + Double-Buffered `cp.async` Tensor Core Prefill (`2.5×–5×` Additional Prefill Speedup):**
      - Implement the `#authority`-verified `chunk = 64` WY parallel Gated DeltaNet representation (`psionic/lib/qwen4/deltanet.coax` + `matmul2d`/`mma.sync` kernels), replacing `512` serial recurrent steps/chunk with `8` matrix-parallel chunks.
      - Add 2-stage shared-memory double-buffering + `64×64` warp-tiled `mma.sync` (and load-time / scratch `BF16` tile unpack for active `IQ2` experts when `B >= 256`) to lift RTX 4080 prefill from `11%` to `55%+` Tensor Core utilization (`5,800–8,200 tok/s`).
+
+---
+
+## Part VIII — Comparative Deep-Dive of `satellitedown/qwengine` (`1,193 tok/s` RTX 5090) & Phase 9 Frontier Integration Plan
+
+Static source audit of `https://github.com/satellitedown/qwengine` (`cinference` + `ingine` lineage, Apache-2.0) explains its `1,145–1,449 tok/s` single-stream numbers on an **NVIDIA RTX 5090 (`sm_120a` Blackwell, `32 GB` GDDR7, `1,792 GB/s` DRAM BW, `96 MB` L2, `170` SMs)** and isolates the exact architectural mechanisms we should bring into Psionic's Coax CUDA & Metal 4 engines.
+
+### 8.1 Roofline Normalization: Hardware Bandwidth vs. Speculative Architecture
+
+| Metric / Configuration | `qwengine` on RTX 5090 (`1,792 GB/s`, `32 GB`) | Hardware-Normalized Equivalent on RTX 4080 (`717 GB/s`) | Hardware-Normalized Equivalent on Apple M5 Max (`614 GB/s`) | Key Physical Insight |
+| :--- | ---: | ---: | ---: | :--- |
+| **`T=1` Plain Decode (`--spec none`)** | **`395.8–402.4 tok/s`** (`3.08 ms`, `~2.45 GB` `FP8`+`NVFP4` = `55%` BW) | `~160 tok/s` (`~225 tok/s` @ `1.58 GB` `UD-IQ2_XS`) | `~137 tok/s` (`~169 tok/s` @ `2.02 GB` `UD-IQ4_XS`) | Matches our Phase 6–7 `T=1` targets; no magic beyond `55–75%` coalesced BW + low launch overhead. |
+| **`blk.40` MTP (`--spec mtp`, `k <= 3`)** | **`624.8–765.8 tok/s`** (`1.55×–1.93×`) | `~250–306 tok/s` (`~350–435 tok/s` @ `UD-IQ2_XS`) | `~214–262 tok/s` (`~330 tok/s` w/ Top-2 tree) | Matches our Phase 8 captured-graph + `mr4`/`M8` MTP target (`1.8×–2.0×`). |
+| **DFlash2 (`B=8` Parallel 5L Block-Diffusion) + `(8,4,2)` Lookup** | **`1,144.6–1,448.7 tok/s`** (**`2.89×–3.66×` over `T=1`!** `5.57–8.00 tok/round` in `4.54 ms`) | **`~460–580 tok/s`** (`~650–800 tok/s` @ `UD-IQ2_XS`!) | **`~395–500 tok/s`** (`~460–560 tok/s` @ `UD-IQ4_XS`!) | **The real step-change:** `7` drafts in **1 parallel `B=8` dense pass** (`4.57–5.43` accepted/round vs `~1.6` for `blk.40` MTP), using `0.44 GiB` *less* VRAM! |
+
+---
+
+### 8.2 High-Leverage `qwengine` Techniques Directly Upgradeable into Phases 6–8 (Metal 4 & CUDA `sm_89..sm_120`)
+
+1. **`OutGrWrite` & `OutGrMix` Register-Preloaded Producer/Consumer HC Epilogues (`linear_output.cuh`, `gr.cu`):**
+   - Instead of launching standalone `hc_combine` or `hc_mix` kernels, `qwengine` fuses **both** into the surrounding GEMVs with **pre-mainloop latency hiding**:
+     - **`OutGrWrite` (fused into `ssm_out`, `attn_output`, and `moe_down`):** Before the GEMV K-loop begins, each warp preloads `inj[t, 0..3]` (`float4`) and the `4` residual stream values `X[t, 0..3, row]` into registers; at the end of the K-loop, it writes `X[t, s, row] = fma(inj[t, s], v, X[t, s, row])` directly (`0` `hc_combine` launches!).
+     - **`OutGrMix` (fused into `hc_up`):** Preloads `Xn[t, 0..3, d]` before the `hc_up` K-loop and emits `mix[t, d] = bf16(0.25 * sum_s sigmoid(v[4d+s]) * Xn[t, s, d])` (+ optional `Q8_1` sublayer input quant) directly (`0` `hc_mix` launches!).
+   - *Action for Phase 7:* Adopt `OutGrWrite` + `OutGrMix` preload epilogues in both `kernels.coax` and `kernels-cuda.coax` — cleaner, race-free, and eliminates `162` launches/token without cross-CTA atomics.
+
+2. **Zero-Histogram In-Kernel Warp-Ballot `T = 1..8` MoE Deduplication (`moe_decode.cu`):**
+   - For `M = 1..8`, `M * TOPK <= 64` expert assignments fit in **two 32-lane warp registers (`lo`, `hi`)**!
+   - In `moe_up`, launching `grid(tiles, M * 8)`, every warp computes a 64-bit `slot_mask(e, lo, hi)` via `__ballot_sync` (CUDA) / `simd_ballot` (Metal) in ~10 cycles; if `ctz64(mask) != slot`, the duplicate CTA **exits immediately before touching DRAM**! The winning CTA loads the expert's weight tile **once** and dots against all matching tokens (`popcount(mask)`) in registers / `mma.sync` / `matmul2d`.
+   - In `moe_down_combine`, `warp 0` compacts all `U <= M * 8` unique experts + 64-bit token-slot bitmasks into `__shared__` / `threadgroup` memory in `< 25` cycles (`0` `moe_hist` / `moe_scan` / `moe_place` launches needed for `T = 1..8`!), streams `4` unique experts in parallel, adds `y_shared`, and applies `OutGrWrite` in one single kernel!
+
+3. **Intra-Layer `aux_stream` Graph DAG + Concurrent `bg_stream` State Fold + Dual-Bank Whole-Round Graphs (`forward.cpp`, `step_graph.cpp`):**
+   - Fork an `aux_stream` via `cudaEventRecord` / `cudaStreamWaitEvent` (captured natively inside CUDA Graphs, and mirrored on Metal 4 via non-overlapping pass buffer barriers) at **3 intra-layer fork points**:
+     1. **GDN:** Run `ssm_ba` + gating on `aux_stream` parallel to `attn_qkv_gate` + `conv1d`.
+     2. **QSA:** Run `indexer_qk` + `indexer_score_topk` on `aux_stream` parallel to `attn_qkv` + `qk_norm_rope_kv_append`.
+     3. **MoE:** Run `shexp_gu` + `shexp_dn` on `aux_stream` parallel to `moe_route` + `moe_up`, joining right before `moe_down_combine` adds `y_shared`.
+   - Capture the **entire speculative round** (`MappedHostBuffer` H2D → 40L trunk → `lm_head` → verify/accept → **fork `bg_stream` (`sms - 42` CTAs) for `gdn_fold` + `ple_fold` overlapped with drafting** → join → D2H) into **dual pre-warmed graph banks** (`greedy` and `sampled`).
+
+4. **Explicit L2 Eviction Partitioning (`evict_first` Streamed Weights + `evict_last` L2-Resident Draft Head) & `PDL` Pre-Wait Prefetch (`l2.cuh`, `pdl.cuh`):**
+   - `OpenAgentsInc/coax` (`a189817`) now provides `cu_ldg_cs_u32x4` (`evict_first` / streaming) and `cu_ldg_last_u32x4` (`evict_last`)!
+   - Stream all `1.6–2.5 GB` trunk & MoE weights with `cu_ldg_cs_u32x4` so they never evict activations, KV/GDN state, or the **`32K–40.9K` `Q4S4` draft head (`35–45 MiB`)**, which stays **100% resident inside RTX 4080's `64 MB` L2 (`cu_ldg_last_u32x4`) and M5 Max's SLC** (`~5–7 TB/s` instead of DRAM!).
+   - On Hopper/Blackwell (`sm_90+`), emit PTX `griddepcontrol.launch_dependents` / `griddepcontrol.wait` (`cudaLaunchAttributeProgrammaticStreamSerialization = 1`) so immutable weight and `30 MiB` GDN state loads issue *before* the producer kernel finishes.
+
+5. **`6`-Shuffle Pairwise GDN Warp Reduction (`recurrent.cuh`) & Hadamard-Rotated Tensor-Core QSA (`attention.cu`):**
+   - Replace `4 × 5 = 20` warp shuffles in GDN state-row dot products with `qwengine`'s commutative pairwise tree (`2` shuffles at offset `16`, `1` at `8`, `1` each at `4, 2, 1` = **`6` shuffles total**, bit-exact!).
+   - On QSA decode (`T = 1..8`), unpack `32`-key chunks of Hadamard-rotated `kv_q8` / `k8v4` into shared/threadgroup `FP16` tiles and contract `8` query heads per KV head via `cu_mma_f16` / `matmul2d` instead of scalar lane loops.
+
+---
+
+### 8.3 Phase 9 — Beyond-MTP Frontier: Native DFlash2 Parallel Block-Diffusion Drafter, Online LMS Speculation Controller & Blackwell `NVFP4` (`sm_120`)
+
+- **Target Gain:** M5 Max Speculative **`420–540 tok/s`**; RTX 4080 Speculative **`650–820 tok/s`**; RTX 5090 (`sm_120` `NVFP4`) **`1,200–1,500+ tok/s`**.
+- **Exact Scope:**
+  1. **Native Coax DFlash2 5-Layer Block-Diffusion Drafter (`psionic/lib/qwen4/dflash.coax` + Metal 4 & CUDA Backends):**
+     - Support optional `--dflash-dir` / companion GGUF (`5` dense layers, `H = 2048`, `I = 6144`, `16` Q / `2` KV heads `head_dim = 128`, `sliding_window = 2048` = `10 MiB` KV ring, dynamic 2-tap `G = 128` grouped convs, `block_size = 8` proposing **`7` draft tokens in 1 parallel `B = 8` Tensor Core / `matmul2d` pass**).
+     - Tap `attn_gr` `mix` `[T, 2048]` at trunk layers `[20, 24, 28, 32, 36]`, project via `fc` (`[2048, 10240]`), score against the L2/SLC-resident `32K` draft head **plus a dynamic `512`-token per-sequence prompt/workspace supplement** (`dflash_score_supplement` scoring out-of-32K code identifiers directly from `w_output`), and run the `#authority`-verified `rank = 256` top-16 bilinear candidate selector (`predecessor_codebook` / `successor_codebook`) for both greedy and exact lossless speculative sampling (`--mtp-parity-test` `exact_match=PASS`).
+  2. **`#authority` Online LMS Cost-Model `SpeculationController` + Multi-Window `(8, 4, 2)` Confidence Bypass (`mtp.coax`):**
+     - Track online EMAs of base verify latency $D$, marginal per-token cost $\gamma$ (via `0.4%`-throughput-capped $\pm 1$-width exploration probes every `32–128` rounds), per-position conditional acceptance $a_1 \dots a_7$, and per-window `(8, 4, 2)` N-gram lookup hit probability — selecting optimal `(source, k)` each step and **skipping GPU drafting completely** when N-gram/workspace lookup confidence $\ge 0.96$.
+  3. **Blackwell `sm_120` Native `NVFP4` (`cvt.rn.bf16x2.e2m1x2` + `cvt.rn.f16x2.e4m3x2`) & Direct Safetensors Loader in Coax/Psionic:**
+     - Add `cu_cvt_bf16x2_e2m1x4` and `cu_cvt_f16x2_e4m3x2` to `coax/lib/compute/mma.coax` (`sm_120` `.ptxb` slice, portable software LUT fallback on `sm_75..sm_90`) and wire Psionic's safetensors loader (`#1184`) to run `Integral-Inference/Qwen4-35B-A3B-NVFP4` natively on 32 GB+ Blackwell GPUs with zero NVRTC and full OpenAgents Desktop integration (`.q4p` disk prefix mmap, `mmproj` vision, and `#authority` XML tool-call token skipping).
+
