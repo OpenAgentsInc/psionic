@@ -361,6 +361,8 @@ else
 #load "$repo/psionic/lib/qwen4/memory-budget.coax";
 #load "$repo/psionic/lib/qwen4/qualify.coax";
 #load "$repo/psionic/lib/gguf-inspect.coax";
+#load "$repo/psionic/lib/http-guard.coax";
+#load "$repo/psionic/lib/cache-security.coax";
 EOF
 
   "$coax" c "$bundle_src" "${coax_pkg[@]}" --release --library --header "$out/obj/qwen4-coax-bundle.h" > "$out/obj/qwen4-coax-bundle.c"

@@ -16,6 +16,7 @@
 #include "qwen4-engine.h"
 #include "cuda-host.h"
 #include "qwen4-coax-bundle.h"
+#include "psionic-serve-security.h"
 
 #include <float.h>
 #include <math.h>
@@ -480,6 +481,13 @@ typedef struct {
     size_t    kv_backup_bytes;
     int       has_logits;
     float    *logits;
+    uint64_t  salt_id;
+    int64_t   expires_at_ms;
+    size_t    gdn_bytes_alloc;
+    size_t    conv_bytes_alloc;
+    size_t    ple_bytes_alloc;
+    size_t    mtp_bytes_alloc;
+    size_t    logits_bytes_alloc;
 } Q4PrefixSnap;
 
 typedef struct {
@@ -751,6 +759,11 @@ struct Qwen4Session {
     /* Prefix cache snapshots */
     int               active_snaps;
     uint64_t          snap_clock;
+    uint64_t          cur_salt_id;
+    uint64_t          live_salt_id;
+    int64_t           cur_now_ms;
+    int64_t           cache_ttl_ms;
+    int               zdr_mode;
     Q4PrefixSnap      snaps[Q4_MAX_SNAPS];
 
     /* Optional chunk-by-chunk prefill progress callback */
@@ -1980,8 +1993,20 @@ static void q4_destroy_decode_graph(Qwen4Session *s) {
     q4_destroy_mtp_graphs(s);
 }
 
-static void q4_free_snap(Q4PrefixSnap *sn) {
+static void q4_free_snap_ex(Q4PrefixSnap *sn, int zeroize) {
     if (!sn) return;
+    if (sn->tokens && sn->pos > 0) {
+        psionic_secure_zero(sn->tokens, (size_t)sn->pos * sizeof(int32_t));
+    }
+    if (zeroize) {
+        if (sn->gdn_state && sn->gdn_bytes_alloc) psionic_secure_zero(sn->gdn_state, sn->gdn_bytes_alloc);
+        if (sn->gdn_conv_hist && sn->conv_bytes_alloc) psionic_secure_zero(sn->gdn_conv_hist, sn->conv_bytes_alloc);
+        if (sn->ple_conv_hist && sn->ple_bytes_alloc) psionic_secure_zero(sn->ple_conv_hist, sn->ple_bytes_alloc);
+        if (sn->mtp_h_nextn && sn->mtp_bytes_alloc) psionic_secure_zero(sn->mtp_h_nextn, sn->mtp_bytes_alloc);
+        if (sn->cell_pos3d && sn->pos > 0) psionic_secure_zero(sn->cell_pos3d, (size_t)sn->pos * 3ULL * sizeof(int32_t));
+        if (sn->kv_backup && sn->kv_backup_bytes) psionic_secure_zero(sn->kv_backup, sn->kv_backup_bytes);
+        if (sn->logits && sn->logits_bytes_alloc) psionic_secure_zero(sn->logits, sn->logits_bytes_alloc);
+    }
     free(sn->tokens);
     free(sn->gdn_state);
     free(sn->gdn_conv_hist);
@@ -1990,7 +2015,11 @@ static void q4_free_snap(Q4PrefixSnap *sn) {
     free(sn->cell_pos3d);
     free(sn->kv_backup);
     free(sn->logits);
-    memset(sn, 0, sizeof *sn);
+    psionic_secure_zero(sn, sizeof *sn);
+}
+
+static void q4_free_snap(Q4PrefixSnap *sn) {
+    q4_free_snap_ex(sn, 1);
 }
 
 typedef struct Q4SharedGpuWeights {
@@ -2308,7 +2337,11 @@ void qwen4_session_reset(Qwen4Session *s) {
     s->suffix_cooldown = 0;
     s->capture_debug_qsa = 0;
     s->trunk_has_tree = 0;
+    if (s->zdr_mode && s->live_tokens && s->live_len > 0) {
+        psionic_secure_zero(s->live_tokens, (size_t)s->live_len * sizeof(int32_t));
+    }
     s->live_len = 0;
+    s->live_salt_id = s->cur_salt_id;
     s->logits_valid = 0;
     s->logits_synced = 0;
     s->logits_slot = 0;
@@ -5983,6 +6016,38 @@ int qwen4_prefix_slot_count(const Qwen4Session *s) {
     return (s->active_snaps > 0 && s->active_snaps <= Q4_MAX_SNAPS) ? s->active_snaps : 4;
 }
 
+void qwen4_session_set_cache_policy(Qwen4Session *s, uint64_t req_salt_id, int64_t now_ms, int64_t ttl_ms, int zdr_mode) {
+    if (!s) return;
+    s->cur_salt_id  = req_salt_id;
+    s->cur_now_ms   = now_ms;
+    s->cache_ttl_ms = (ttl_ms > 0) ? ttl_ms : 0;
+    s->zdr_mode     = zdr_mode ? 1 : 0;
+    if (s->pos == 0) s->live_salt_id = req_salt_id;
+}
+
+int qwen4_prefix_sweep_expired(Qwen4Session *s, int64_t now_ms) {
+    if (!s) return 0;
+    int64_t eff_now = (now_ms > 0) ? now_ms : s->cur_now_ms;
+    if (eff_now <= 0) return 0;
+    const int n_slots = qwen4_prefix_slot_count(s);
+    int swept = 0;
+    for (int i = 0; i < n_slots; i++) {
+        Q4PrefixSnap *sn = &s->snaps[i];
+        if (!sn->valid) continue;
+        coax_t_Q4PrefixSlot m;
+        memset(&m, 0, sizeof(m));
+        m.valid = 1;
+        m.pos = (int64_t)sn->pos;
+        m.salt_id = sn->salt_id;
+        m.expires_at_ms = sn->expires_at_ms;
+        if (q4_slot_expired(m, eff_now)) {
+            q4_free_snap_ex(sn, 1);
+            swept++;
+        }
+    }
+    return swept;
+}
+
 static void q4_build_prefix_slot_views(const Qwen4Session *s,
                                        const int32_t *req_tokens, int req_len,
                                        coax_t_Q4PrefixSlot out_slots[Q4_MAX_SNAPS]) {
@@ -6001,8 +6066,11 @@ static void q4_build_prefix_slot_views(const Qwen4Session *s,
             m.has_logits = sn->has_logits ? 1 : 0;
             m.has_kv_backup = sn->has_kv_backup ? 1 : 0;
             m.kv_live = (s->live_tokens && s->live_len >= sn->pos &&
+                         s->live_salt_id == sn->salt_id &&
                          q4_common_prefix_len(live_rv, sn_rv) == (int64_t)sn->pos) ? 1 : 0;
             m.common_prefix = req_tokens ? q4_common_prefix_len(sn_rv, req_rv) : 0;
+            m.salt_id = sn->salt_id;
+            m.expires_at_ms = sn->expires_at_ms;
         }
         out_slots[i] = m;
     }
@@ -6010,6 +6078,7 @@ static void q4_build_prefix_slot_views(const Qwen4Session *s,
 
 void qwen4_prefix_preserve_resident(Qwen4Session *s) {
     if (!s || s->pos <= 0 || !s->live_tokens || s->live_len < s->pos || s->pos > Q4_SNAP_KV_MAX_TOK) return;
+    (void)qwen4_prefix_sweep_expired(s, s->cur_now_ms);
     const int n_slots = qwen4_prefix_slot_count(s);
     coax_t_Q4PrefixSlot slots[Q4_MAX_SNAPS];
     _Bool live_matches[Q4_MAX_SNAPS];
@@ -6019,8 +6088,12 @@ void qwen4_prefix_preserve_resident(Qwen4Session *s) {
     }
     const coax_rv_t_Q4PrefixSlot slots_rv = { slots, (int64_t)n_slots };
     const coax_rv_bool matches_rv = { live_matches, (int64_t)n_slots };
-    if (q4_resident_needs_backup(slots_rv, (int64_t)n_slots, (int64_t)s->pos, matches_rv)) {
+    if (q4_resident_needs_backup_salted(slots_rv, (int64_t)n_slots, (int64_t)s->pos,
+                                        s->live_salt_id, s->cur_now_ms, matches_rv)) {
+        uint64_t saved_req_salt = s->cur_salt_id;
+        s->cur_salt_id = s->live_salt_id;
         qwen4_prefix_save(s, s->live_tokens, s->pos);
+        s->cur_salt_id = saved_req_salt;
     }
 }
 
@@ -6028,13 +6101,16 @@ void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
     if (!s || !tokens || n_tokens <= 0 || n_tokens != s->pos || n_tokens > s->max_ctx) return;
     if (s->gdn_rank1_pending_a > 0 && q4_flush_gdn_rank1(s) != 0) return;
     if (q4_flush_mtp_pending(s) != 0) return;
+    (void)qwen4_prefix_sweep_expired(s, s->cur_now_ms);
     const Qwen4GGUFHParams *hp = &s->gguf.hp;
 
     const int n_slots = qwen4_prefix_slot_count(s);
     coax_t_Q4PrefixSlot slots[Q4_MAX_SNAPS];
     q4_build_prefix_slot_views(s, tokens, n_tokens, slots);
     const coax_rv_t_Q4PrefixSlot slots_rv = { slots, (int64_t)n_slots };
-    coax_t_Q4PrefixSavePlan plan = q4_prefix_plan_save(slots_rv, (int64_t)n_slots, (int64_t)n_tokens, (int64_t)s->max_ctx);
+    coax_t_Q4PrefixSavePlan plan = q4_prefix_plan_save_salted(
+        slots_rv, (int64_t)n_slots, (int64_t)n_tokens, (int64_t)s->max_ctx,
+        s->cur_salt_id, s->cur_now_ms);
     if (plan.action == 0 || plan.slot < 0 || plan.slot >= n_slots) return;
     int slot = (int)plan.slot;
 
@@ -6059,9 +6135,15 @@ void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
         next_sn.logits = (float *)malloc((size_t)hp->n_vocab * sizeof(float));
     }
 
+    next_sn.gdn_bytes_alloc    = gdn_st_elems * gdn_elem_b;
+    next_sn.conv_bytes_alloc   = gdn_ch_elems * sizeof(float);
+    next_sn.ple_bytes_alloc    = ple_ch_elems * sizeof(float);
+    next_sn.mtp_bytes_alloc    = (size_t)hp->hc_dim * sizeof(float);
+    next_sn.logits_bytes_alloc = next_sn.logits ? ((size_t)hp->n_vocab * sizeof(float)) : 0;
+
     if (!next_sn.tokens || (gdn_st_elems && !next_sn.gdn_state) ||
         (gdn_ch_elems && !next_sn.gdn_conv_hist) || !next_sn.mtp_h_nextn || !next_sn.cell_pos3d) {
-        q4_free_snap(&next_sn);
+        q4_free_snap_ex(&next_sn, s->zdr_mode);
         return;
     }
 
@@ -6112,21 +6194,25 @@ void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
         }
     }
     if (rc == PC_OK) rc = pc_sync_stream(s->stream);
-    if (rc != PC_OK) { q4_free_snap(&next_sn); return; }
+    if (rc != PC_OK) { q4_free_snap_ex(&next_sn, s->zdr_mode); return; }
 
     next_sn.pos           = n_tokens;
     next_sn.mrope_pos     = s->mrope_pos;
     next_sn.mtp_pos       = s->mtp_pos;
     next_sn.mtp_mrope_pos = s->mtp_mrope_pos;
     next_sn.last_used     = ++s->snap_clock;
+    next_sn.salt_id       = s->cur_salt_id;
+    next_sn.expires_at_ms = (s->cache_ttl_ms > 0 && s->cur_now_ms > 0) ? (s->cur_now_ms + s->cache_ttl_ms) : 0;
     next_sn.valid         = 1;
+    s->live_salt_id       = s->cur_salt_id;
 
-    q4_free_snap(&s->snaps[slot]);
+    q4_free_snap_ex(&s->snaps[slot], s->zdr_mode);
     s->snaps[slot] = next_sn;
 }
 
 int qwen4_prefix_restore(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
     if (!s) return 0;
+    (void)qwen4_prefix_sweep_expired(s, s->cur_now_ms);
     if (!tokens || n_tokens <= 0) {
         qwen4_prefix_preserve_resident(s);
         qwen4_session_reset(s);
@@ -6138,7 +6224,9 @@ int qwen4_prefix_restore(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
     coax_t_Q4PrefixSlot slots[Q4_MAX_SNAPS];
     q4_build_prefix_slot_views(s, tokens, n_tokens, slots);
     const coax_rv_t_Q4PrefixSlot slots_rv = { slots, (int64_t)n_slots };
-    coax_t_Q4PrefixRestorePlan plan = q4_prefix_plan_restore(slots_rv, (int64_t)n_slots, (int64_t)n_tokens, 1);
+    coax_t_Q4PrefixRestorePlan plan = q4_prefix_plan_restore_salted(
+        slots_rv, (int64_t)n_slots, (int64_t)n_tokens, 1,
+        s->cur_salt_id, s->cur_now_ms);
 
     if (!plan.hit || plan.slot < 0 || plan.slot >= n_slots) {
         if (plan.preserve_resident) qwen4_prefix_preserve_resident(s);
@@ -6218,6 +6306,7 @@ int qwen4_prefix_restore(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
     s->pend_moe_comb.active = 0;
     s->x_q8_ready_buf      = 0;
     s->suffix_cooldown     = 0;
+    s->live_salt_id        = sn->salt_id;
     sn->last_used          = ++s->snap_clock;
 
     if (sp == n_tokens && sn->has_logits && sn->logits) {
@@ -6317,7 +6406,7 @@ int qwen4_prefix_save_file(Qwen4Session *s, const int32_t *tokens, int n_tokens,
     int pid_num = (int)getpid();
 #endif
     snprintf(tmp_path, sizeof tmp_path, "%s.tmp.%d", path, pid_num);
-    FILE *fp = fopen(tmp_path, "wb");
+    FILE *fp = psionic_fopen_0600_write(tmp_path);
     if (!fp) goto cleanup_mem;
 
     Q4CudaPrefixFileHdr hdr;
@@ -6378,6 +6467,9 @@ int qwen4_prefix_save_file(Qwen4Session *s, const int32_t *tokens, int n_tokens,
         remove(tmp_path);
         goto cleanup_mem;
     }
+#ifndef _WIN32
+    (void)chmod(path, 0600);
+#endif
     ok = 0;
 
 cleanup_mem:
@@ -6385,32 +6477,10 @@ cleanup_mem:
     return ok;
 }
 
-int qwen4_prefix_load_mmap(Qwen4Session *s, const char *path, int32_t **out_tokens, int *out_n_tokens) {
+int qwen4_prefix_load_bytes(Qwen4Session *s, const uint8_t *base, size_t fsz, int32_t **out_tokens, int *out_n_tokens) {
     if (out_tokens) *out_tokens = NULL;
     if (out_n_tokens) *out_n_tokens = 0;
-    if (!s || !path || !path[0]) return -1;
-
-    uint8_t *base = NULL;
-    size_t   fsz  = 0;
-    int      is_mmap = 0;
-#ifndef _WIN32
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
-    struct stat st_buf;
-    if (fstat(fd, &st_buf) != 0 || st_buf.st_size < (off_t)sizeof(Q4CudaPrefixFileHdr)) {
-        close(fd);
-        return -1;
-    }
-    fsz = (size_t)st_buf.st_size;
-    void *mp = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (mp == MAP_FAILED) return -1;
-    base = (uint8_t *)mp;
-    is_mmap = 1;
-#else
-    base = q4_read_file_bytes(path, &fsz);
-    if (!base || fsz < sizeof(Q4CudaPrefixFileHdr)) { free(base); return -1; }
-#endif
+    if (!s || !base || fsz < sizeof(Q4CudaPrefixFileHdr)) return -1;
 
     int ret = -1;
     Q4CudaPrefixFileHdr hdr;
@@ -6420,7 +6490,7 @@ int qwen4_prefix_load_mmap(Qwen4Session *s, const char *path, int32_t **out_toke
         hdr.n_tokens <= 0 || hdr.n_tokens > s->max_ctx ||
         hdr.n_recr != s->n_recr_trunk || hdr.n_vocab != (int32_t)hp->n_vocab ||
         hdr.n_attn_all < s->n_attn_trunk) {
-        goto done_load;
+        return -1;
     }
 
     int sp = hdr.n_tokens;
@@ -6517,6 +6587,7 @@ int qwen4_prefix_load_mmap(Qwen4Session *s, const char *path, int32_t **out_toke
         s->live_len = sp;
     }
     s->pos                  = sp;
+    s->live_salt_id         = s->cur_salt_id;
     s->mrope_pos            = hdr.mrope_pos;
     s->mtp_pos              = (s->mtp_loaded && hdr.n_attn_all > s->n_attn_trunk) ? hdr.mtp_pos : 0;
     s->mtp_mrope_pos        = (s->mtp_loaded && hdr.n_attn_all > s->n_attn_trunk) ? hdr.mtp_mrope_pos : 0;
@@ -6547,16 +6618,41 @@ int qwen4_prefix_load_mmap(Qwen4Session *s, const char *path, int32_t **out_toke
         }
     }
     if (out_n_tokens) *out_n_tokens = sp;
+    qwen4_prefix_save(s, p_toks, sp);
     ret = 0;
 
 done_load:
-#ifndef _WIN32
-    if (is_mmap && base) munmap(base, fsz);
-#else
-    (void)is_mmap;
-    free(base);
-#endif
     return ret;
+}
+
+int qwen4_prefix_load_mmap(Qwen4Session *s, const char *path, int32_t **out_tokens, int *out_n_tokens) {
+    if (out_tokens) *out_tokens = NULL;
+    if (out_n_tokens) *out_n_tokens = 0;
+    if (!s || !path || !path[0]) return -1;
+
+#ifndef _WIN32
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st_buf;
+    if (fstat(fd, &st_buf) != 0 || st_buf.st_size < (off_t)sizeof(Q4CudaPrefixFileHdr)) {
+        close(fd);
+        return -1;
+    }
+    size_t fsz = (size_t)st_buf.st_size;
+    void *mp = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mp == MAP_FAILED) return -1;
+    int ret = qwen4_prefix_load_bytes(s, (const uint8_t *)mp, fsz, out_tokens, out_n_tokens);
+    munmap(mp, fsz);
+    return ret;
+#else
+    size_t fsz = 0;
+    uint8_t *base = q4_read_file_bytes(path, &fsz);
+    if (!base || fsz < sizeof(Q4CudaPrefixFileHdr)) { free(base); return -1; }
+    int ret = qwen4_prefix_load_bytes(s, base, fsz, out_tokens, out_n_tokens);
+    free(base);
+    return ret;
+#endif
 }
 
 /* ---- Prefill, Multimodal Prefill, Step, & MTP Self-Speculative Step ---- */

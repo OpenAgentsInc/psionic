@@ -1112,10 +1112,20 @@ struct HttpRequest {
     std::string method;
     std::string path;
     std::string body;
+    std::string raw_headers;
 };
 
+static inline std::string &ergo_tls_cors_origin() {
+    static thread_local std::string c;
+    return c;
+}
+
+static inline void ergo_set_cors_origin(const char *orig) {
+    ergo_tls_cors_origin() = orig ? orig : "";
+}
+
 static bool http_read_request(int fd, HttpRequest &req) {
-    req.method.clear(); req.path.clear(); req.body.clear();
+    req.method.clear(); req.path.clear(); req.body.clear(); req.raw_headers.clear();
     std::string raw;
     char tmp[8192];
     size_t hdr_end = std::string::npos;
@@ -1162,6 +1172,7 @@ static bool http_read_request(int fd, HttpRequest &req) {
     }
 
     size_t body_start = hdr_end + 4;
+    req.raw_headers = raw.substr(0, body_start);
     if (content_len > 64 * 1024 * 1024) return false;
     if (expect_100 && raw.size() <= body_start && content_len > 0) {
         static const char cont[] = "HTTP/1.1 100 Continue\r\n\r\n";
@@ -1185,27 +1196,43 @@ static bool http_read_request(int fd, HttpRequest &req) {
 }
 
 static void http_send_json(int fd, int status, const char *status_text, const std::string &body) {
-    char hdr[512];
+    const std::string &orig = ergo_tls_cors_origin();
+    char cors_hdr[384];
+    if (!orig.empty()) {
+        snprintf(cors_hdr, sizeof(cors_hdr), "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n", orig.c_str());
+    } else {
+        snprintf(cors_hdr, sizeof(cors_hdr), "Vary: Origin\r\n");
+    }
+    char hdr[768];
     int n = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: application/json\r\n"
         "Content-Length: %zu\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
+        "%s"
         "Connection: close\r\n\r\n",
-        status, status_text, body.size());
-    http_send_all(fd, hdr, (size_t)n);
+        status, status_text, body.size(), cors_hdr);
+    if (n > 0) http_send_all(fd, hdr, (size_t)n);
     http_send_str(fd, body);
 }
 
 static bool http_begin_sse(int fd) {
-    static const char hdr[] =
+    const std::string &orig = ergo_tls_cors_origin();
+    char cors_hdr[384];
+    if (!orig.empty()) {
+        snprintf(cors_hdr, sizeof(cors_hdr), "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n", orig.c_str());
+    } else {
+        snprintf(cors_hdr, sizeof(cors_hdr), "Vary: Origin\r\n");
+    }
+    char hdr[768];
+    int n = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream; charset=utf-8\r\n"
         "Cache-Control: no-cache\r\n"
         "X-Accel-Buffering: no\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Connection: close\r\n\r\n";
-    return http_send_all(fd, hdr, sizeof(hdr) - 1);
+        "%s"
+        "Connection: close\r\n\r\n",
+        cors_hdr);
+    return (n > 0) ? http_send_all(fd, hdr, (size_t)n) : false;
 }
 
 /* ---- Streaming Ergo Response Parser (reasoning / tool_calls / content) --- */

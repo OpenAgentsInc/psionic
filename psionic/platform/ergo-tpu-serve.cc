@@ -8,6 +8,7 @@
 #include "tpu-host.h"
 #include "tpu-ergo-loader.h"
 #include "tpu-coax.h"
+#include "psionic-serve-security.h"
 #include "tpu-pylon-beacon.h"
 #include "ergo-serve.h"
 
@@ -245,10 +246,15 @@ struct CliConfig {
     int64_t chip_hourly_cents = 0;
     int64_t elapsed_offset_secs = 0;
 
-    /* Actions */
+    /* Actions & Security Policy */
     bool do_serve = false;
     std::string serve_host = "127.0.0.1";
     int serve_port = 8091;
+    std::string allow_host;
+    std::string allow_origin;
+    bool zdr_mode = false;
+    int cache_ttl_sec = 0;
+    std::string cache_master_key_file;
     bool do_bench = false;
     bool do_parity = false;
     bool do_bench_long = false;
@@ -1951,6 +1957,22 @@ static int run_http_server(TpuErgoEngine &eng) {
             eng.has_dspark ? "true" : "false", eng.cfg.max_seq);
     fflush(stderr);
 
+    uint8_t cache_master_key[32];
+    {
+        char kerr[256] = {0};
+        const char *mkf = !eng.cfg.cache_master_key_file.empty() ? eng.cfg.cache_master_key_file.c_str()
+                                                                 : getenv("PSIONIC_CACHE_MASTER_KEY_FILE");
+        if (psionic_load_or_gen_master_key(mkf, cache_master_key, kerr, sizeof(kerr)) != 0) {
+            fprintf(stderr, "[psionic-ergo-tpu] %s\n", kerr[0] ? kerr : "master key load failed");
+            close(srv);
+            return 1;
+        }
+    }
+    int eff_ttl_sec = (eng.cfg.cache_ttl_sec > 0) ? eng.cfg.cache_ttl_sec
+                                                  : (eng.cfg.zdr_mode ? PSIONIC_DEFAULT_ZDR_TTL_S : 0);
+    uint64_t live_kv_salt_id = 0;
+    int64_t live_kv_expires_ms = 0;
+
     unsigned long req_seq = 0;
     while (!g_stop_server) {
         int cfd = accept(srv, NULL, NULL);
@@ -1962,17 +1984,36 @@ static int run_http_server(TpuErgoEngine &eng) {
         int nodelay = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
+        ergo_set_cors_origin("");
         HttpRequest hreq;
         if (!http_read_request(cfd, hreq)) { close(cfd); continue; }
 
+        char cors_orig[256] = {0};
+        int guard_rc = psionic_check_raw_http_guard(
+            hreq.raw_headers.data(), hreq.raw_headers.size(),
+            eng.cfg.serve_host.c_str(), eng.cfg.allow_host.c_str(), eng.cfg.allow_origin.c_str(),
+            cors_orig, sizeof(cors_orig));
+        if (guard_rc < 0) {
+            http_send_json(cfd, 403, "Forbidden",
+                           guard_rc == -1 ? "{\"error\":{\"message\":\"forbidden Host header\",\"type\":\"permission_error\"}}"
+                                          : "{\"error\":{\"message\":\"forbidden Origin header\",\"type\":\"permission_error\"}}");
+            close(cfd);
+            continue;
+        }
+        ergo_set_cors_origin(cors_orig);
+
         if (hreq.method == "OPTIONS") {
-            static const char cors[] =
+            char cors_hdr[384];
+            psionic_format_cors_headers(cors_orig, cors_hdr, sizeof(cors_hdr));
+            char resp[768];
+            int rn = snprintf(resp, sizeof(resp),
                 "HTTP/1.1 204 No Content\r\n"
-                "Access-Control-Allow-Origin: *\r\n"
+                "%s"
                 "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                "Access-Control-Allow-Headers: Content-Type, Authorization, X-OpenAgents-Client\r\n"
-                "Connection: close\r\n\r\n";
-            http_send_all(cfd, cors, sizeof(cors) - 1);
+                "Access-Control-Allow-Headers: Content-Type, Authorization, X-Psionic-Cache-Salt, X-OpenAgents-Client\r\n"
+                "Connection: close\r\n\r\n",
+                cors_hdr);
+            if (rn > 0) http_send_all(cfd, resp, (size_t)rn);
             close(cfd);
             continue;
         }
@@ -2000,12 +2041,13 @@ static int run_http_server(TpuErgoEngine &eng) {
             coax_t_TpuSpendEval sev = tpu_pylon_eval_spend(bcfg, now_u);
             int64_t n_chips = tpu_pylon_chips_for_cfg(bcfg);
             bool pylon_ready = !bcfg.provider.empty() && !bcfg.model_digest.empty() && tpu_pylon_allows_inference(sev);
-            char j[1024];
+            char j[1152];
             snprintf(j, sizeof(j),
                      "{\"ok\":%s,\"model\":\"ergo-1.1t\",\"backend\":\"psionic-tpu-zero-python\","
                      "\"device\":\"%s\",\"chip\":\"%s\",\"devices\":%lld,\"chips\":%lld,"
                      "\"tp\":%d,\"ep\":%d,\"tree_nodes\":%d,\"nodes\":%d,\"dspark\":%s,"
                      "\"mxfp4_mode\":\"%s\",\"max_ctx\":%d,\"prefill_chunk\":%d,"
+                     "\"zdr\":%s,\"cache_ttl_sec\":%d,"
                      "\"spend_state\":\"%s\",\"spend_usd_cents\":%lld,\"budget_usd_cents\":%lld,"
                      "\"pylon_ready\":%s}",
                      tpu_pylon_allows_inference(sev) ? "true" : "false",
@@ -2019,6 +2061,7 @@ static int run_http_server(TpuErgoEngine &eng) {
                          : (eng.cfg.mxfp4_mode == COAX_TpuMxfp4Mode_fused ? "fused"
                          : (eng.cfg.mxfp4_mode == COAX_TpuMxfp4Mode_mosaic ? "mosaic" : "stablehlo"))),
                      eng.cfg.max_seq, eng.cfg.prefill_chunk,
+                     eng.cfg.zdr_mode ? "true" : "false", eff_ttl_sec,
                      tpu_pylon_spend_state_str(sev.state),
                      (long long)sev.spent_cents, (long long)bcfg.budget_cents,
                      pylon_ready ? "true" : "false");
@@ -2143,6 +2186,27 @@ static int run_http_server(TpuErgoEngine &eng) {
                 if (req_max < 1) req_max = 1;
             }
 
+            const char *body_salt = nullptr;
+            if (const EjVal *csv = root.get("cache_salt")) {
+                if (csv->type == EJ_STR && !csv->sval.empty()) body_salt = csv->sval.c_str();
+            }
+            PsionicTenantCtx req_tc;
+            (void)psionic_derive_tenant_from_http(
+                cache_master_key, hreq.raw_headers.data(), hreq.raw_headers.size(), body_salt, &req_tc);
+            int64_t req_now_ms = (int64_t)time(NULL) * 1000LL;
+            if ((live_kv_expires_ms > 0 && req_now_ms >= live_kv_expires_ms) ||
+                live_kv_salt_id != req_tc.salt_id) {
+                if (!eng.kv_tokens.empty()) {
+                    psionic_secure_zero(eng.kv_tokens.data(), eng.kv_tokens.size() * sizeof(int32_t));
+                    eng.kv_tokens.clear();
+                }
+                eng.dspark_kv_len = 0;
+                eng.kv_high_water = 0;
+            }
+            live_kv_salt_id = req_tc.salt_id;
+            live_kv_expires_ms = (eff_ttl_sec > 0) ? (req_now_ms + (int64_t)eff_ttl_sec * 1000LL) : 0;
+            psionic_secure_zero(&req_tc, sizeof(req_tc));
+
             int cached = 0;
             int max_match = n_prompt - 1;
             if (eng.has_dspark && max_match > eng.dspark_kv_len) max_match = eng.dspark_kv_len;
@@ -2199,6 +2263,7 @@ static int run_http_server(TpuErgoEngine &eng) {
         std::vector<int32_t> empty;
         (void)coord_broadcast_cmd(eng, exit_cmd, empty);
     }
+    psionic_secure_zero(cache_master_key, sizeof(cache_master_key));
     close(srv);
     return 0;
 }
@@ -2312,7 +2377,12 @@ int main(int argc, char **argv) {
         else if (a == "--coord-port" && need(1)) cfg.coord_port = atoi(argv[++i]);
         else if (a == "--serve") cfg.do_serve = true;
         else if (a == "--host" && need(1)) cfg.serve_host = argv[++i];
+        else if (a == "--allow-host" && need(1)) cfg.allow_host = argv[++i];
+        else if (a == "--allow-origin" && need(1)) cfg.allow_origin = argv[++i];
         else if (a == "--port" && need(1)) cfg.serve_port = atoi(argv[++i]);
+        else if (a == "--zdr") { cfg.zdr_mode = true; cfg.use_cache = false; }
+        else if (a == "--cache-ttl-sec" && need(1)) cfg.cache_ttl_sec = atoi(argv[++i]);
+        else if (a == "--cache-master-key-file" && need(1)) cfg.cache_master_key_file = argv[++i];
         else if (a == "--pylon-provider" && need(1)) cfg.pylon_provider = argv[++i];
         else if (a == "--pylon-slug" && need(1)) cfg.pylon_slug = argv[++i];
         else if (a == "--pylon-label" && need(1)) cfg.pylon_label = argv[++i];

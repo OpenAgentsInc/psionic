@@ -15,6 +15,24 @@
 
 #include "inkling-engine.h"
 #include "json-schema.h"
+#include "psionic-serve-security.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#define INK_WEAK_HOOK __attribute__((weak))
+#else
+#define INK_WEAK_HOOK
+#endif
+
+#ifndef INKLING_CUSTOM_CACHE_HOOKS
+INK_WEAK_HOOK void ink_session_set_cache_policy(InkSession *s, uint64_t req_salt_id, int64_t now_ms, int64_t ttl_ms, int zdr_mode) {
+    (void)s; (void)req_salt_id; (void)now_ms; (void)ttl_ms; (void)zdr_mode;
+}
+
+INK_WEAK_HOOK int ink_prefix_sweep_expired(InkSession *s, int64_t now_ms) {
+    (void)s; (void)now_ms;
+    return 0;
+}
+#endif /* INKLING_CUSTOM_CACHE_HOOKS */
 
 #include <ctype.h>
 #include <errno.h>
@@ -482,71 +500,16 @@ static int send_all(int fd, const char *buf, size_t len) {
     return 0;
 }
 
-/* Strict loopback Host & Origin validation (DNS rebinding + browser CSRF defense). */
-static int http_port_valid(const char *p) {
-    if (!*p) return 0;
-    for (const char *q = p; *q; q++) {
-        if (*q < '0' || *q > '9') return 0;
-    }
-    return 1;
-}
-
-static int http_loopback_host(const char *h) {
-    if (!h || !h[0]) return 1;
-    if (h[0] == '[') {
-        if (strncmp(h, "[::1]", 5) != 0) return 0;
-        return h[5] == '\0' || (h[5] == ':' && http_port_valid(h + 6));
-    }
-    const char *colon = strchr(h, ':');
-    size_t hlen = colon ? (size_t)(colon - h) : strlen(h);
-    if (colon && !http_port_valid(colon + 1)) return 0;
-    if (hlen == 9 && strncasecmp(h, "localhost", 9) == 0) return 1;
-    if (hlen == 9 && strncmp(h, "127.0.0.1", 9) == 0) return 1;
-    return 0;
-}
-
-static int http_origin_ok(const char *origin) {
-    if (!origin || !origin[0]) return 1;
-    for (const char *q = origin; *q; q++) {
-        if ((unsigned char)*q < 0x20 || *q == 0x7f) return 0;
-    }
-    const char *rest = NULL;
-    if (strncasecmp(origin, "http://", 7) == 0) rest = origin + 7;
-    else if (strncasecmp(origin, "https://", 8) == 0) rest = origin + 8;
-    else if (strncasecmp(origin, "openagents://", 13) == 0) return 1;
-    else if (strncasecmp(origin, "app://", 6) == 0) return 1;
-    else if (strncasecmp(origin, "tauri://", 8) == 0) return 1;
-    else return 0;
-    if (!rest[0]) return 0;
-    char host[128];
-    size_t n = 0;
-    while (rest[n] && rest[n] != '/' && n + 1 < sizeof host) {
-        host[n] = rest[n];
-        n++;
-    }
-    if (rest[n] && rest[n] != '/') return 0;
-    host[n] = '\0';
-    return http_loopback_host(host);
-}
-
-static int http_host_matches_ip(const char *h, const char *ip) {
-    if (!h || !h[0] || !ip || !ip[0]) return 0;
-    const char *colon = strchr(h, ':');
-    size_t hlen = colon ? (size_t)(colon - h) : strlen(h);
-    if (colon && !http_port_valid(colon + 1)) return 0;
-    return hlen == strlen(ip) && strncasecmp(h, ip, hlen) == 0;
-}
-
-static int http_docker_host(const char *h, const char *bind_host) {
-    if (!h || !h[0]) return 0;
-    const char *colon = strchr(h, ':');
-    size_t hlen = colon ? (size_t)(colon - h) : strlen(h);
-    if (colon && !http_port_valid(colon + 1)) return 0;
-    if (hlen == 20 && strncasecmp(h, "host.docker.internal", 20) == 0) return 1;
-    if (hlen == 23 && strncasecmp(h, "gateway.docker.internal", 23) == 0) return 1;
-    if (bind_host && bind_host[0] && strcmp(bind_host, "0.0.0.0") != 0 &&
-        http_host_matches_ip(h, bind_host)) return 1;
-    return 0;
+/* Strict loopback Host & Origin validation delegated to #authority http-guard.coax. */
+static int http_guard_admit(const char *host, int has_host,
+                            const char *origin, int has_origin,
+                            const char *bind_host,
+                            const char *allow_host,
+                            const char *allow_origin,
+                            char *out_cors_origin, size_t out_cors_cap) {
+    return psionic_check_host_and_origin(host, has_host, origin, has_origin,
+                                         bind_host, allow_host, allow_origin,
+                                         out_cors_origin, out_cors_cap);
 }
 
 static int send_http_text_ex(int fd, int status, const char *reason, const char *content_type, const char *origin, const char *body, size_t body_len, int keep_alive) {
@@ -883,6 +846,7 @@ typedef struct {
     int      add_special_tokens;    /* default 1 (used by /tokenize) */
     Buf      raw_prompt;            /* optional "prompt" string (used by /tokenize) */
     int      has_raw_prompt;
+    Buf      cache_salt;            /* optional "cache_salt" string for per-tenant isolation */
 } Req;
 
 static void tc_free(ToolCall *tc) {
@@ -925,6 +889,10 @@ static void req_free(Req *r) {
     buf_free(&r->tool_choice_name);
     for (int i = 0; i < 4; i++) buf_free(&r->stops[i]);
     buf_free(&r->raw_prompt);
+    if (r->cache_salt.data && r->cache_salt.len > 0) {
+        psionic_secure_zero(r->cache_salt.data, r->cache_salt.len);
+    }
+    buf_free(&r->cache_salt);
 }
 
 static ChatMsg *req_add_msg(Req *r) {
@@ -1669,6 +1637,9 @@ static int parse_request_json(const char *body, size_t body_len, Req *r) {
             } else {
                 j_skip(&j);
             }
+        } else if (!strcmp(ks, "cache_salt")) {
+            r->cache_salt.len = 0;
+            j_string(&j, &r->cache_salt);
         } else {
             j_skip(&j);
         }
@@ -1850,7 +1821,12 @@ typedef struct {
     const char     *model_name;
     const char     *lora_name;
     const char     *bind_host;
+    const char     *allow_host;
+    const char     *allow_origin;
     int             allow_docker_host;
+    int             zdr_mode;
+    int             cache_ttl_sec;
+    uint8_t         cache_master_key[32];
     size_t          max_body_bytes;
     /* Prometheus /metrics counters (protected by state_mu) */
     uint64_t        m_prompt_tokens;
@@ -3142,7 +3118,9 @@ static int spec_lookup_draft(const int32_t *all_toks, int n_all, int32_t cur_tok
     return 0;
 }
 
-static int handle_inference(Server *sv, int fd, int is_responses, const char *origin, const char *body, size_t body_len, int keep_alive, int want_chunked_sse) {
+static int handle_inference(Server *sv, int fd, int is_responses, const char *origin,
+                            const char *auth_hdr, const char *salt_hdr,
+                            const char *body, size_t body_len, int keep_alive, int want_chunked_sse) {
     Req r;
     if (parse_request_json(body, body_len, &r) != 0) {
         const char *e = "{\"error\":{\"message\":\"invalid JSON request\",\"type\":\"invalid_request_error\"}}";
@@ -3199,6 +3177,11 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
         buf_adds(&prompt, "<|message_model|><|content_text|>");
     }
 
+    PsionicTenantCtx req_tc;
+    const char *eff_salt = (salt_hdr && salt_hdr[0]) ? salt_hdr
+                         : ((r.cache_salt.data && r.cache_salt.len > 0) ? r.cache_salt.data : "");
+    (void)psionic_derive_tenant_from_parts(sv->cache_master_key, auth_hdr ? auth_hdr : "", eff_salt, &req_tc);
+
     ink_mutex_lock(&sv->state_mu);
     sv->in_flight++;
     sv->last_active = now_sec();
@@ -3212,9 +3195,16 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
     if (sock_disconnected(fd)) {
         ink_mutex_unlock(&sv->sess_mu);
         ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
+        psionic_secure_zero(&req_tc, sizeof(req_tc));
         buf_free(&prompt); free(js_sc); req_free(&r);
         return 0;
     }
+
+    int64_t now_epoch_ms = (int64_t)(now_sec() * 1000.0);
+    int64_t ttl_ms = (sv->cache_ttl_sec > 0) ? ((int64_t)sv->cache_ttl_sec * 1000LL) : 0LL;
+    ink_session_set_cache_policy(sv->sess, req_tc.salt_id, now_epoch_ms, ttl_ms, sv->zdr_mode);
+    (void)ink_prefix_sweep_expired(sv->sess, now_epoch_ms);
+    psionic_secure_zero(&req_tc, sizeof(req_tc));
 
     int max_ctx = ink_max_ctx(sv->sess);
     int32_t *toks = (int32_t *)malloc((size_t)(max_ctx + 1) * sizeof(int32_t));
@@ -3545,7 +3535,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
     int last_telem_pos = -1, last_telem_has_ds = 0, last_telem_ds_acc = -1;
 
     for (int i = 0; i < max_gen && !g_stop && !client_gone; i++) {
-        if ((i & 15) == 15 && sock_disconnected(fd)) {
+        if (sock_disconnected(fd)) {
             client_gone = 1;
             break;
         }
@@ -4450,7 +4440,9 @@ static void copy_trimmed_hdr(const char *val, const char *eol, char *dst, size_t
 }
 
 static int read_http_request(int fd, size_t max_body_bytes, char *method, size_t mcap, char *path, size_t pcap,
-                             char *query, size_t qcap, char *host, size_t hcap, char *origin, size_t ocap,
+                             char *query, size_t qcap, char *host, size_t hcap, int *out_has_host,
+                             char *origin, size_t ocap, int *out_has_origin,
+                             char *auth_hdr, size_t acap, char *salt_hdr, size_t scap,
                              Buf *body, int *want_keepalive, int *want_chunked_sse) {
     Buf raw = {0};
     char tmp[8192];
@@ -4462,7 +4454,11 @@ static int read_http_request(int fd, size_t max_body_bytes, char *method, size_t
     size_t max_total = max_body_bytes > 0 ? max_body_bytes : (4 * 1024 * 1024);
     if (query && qcap) query[0] = '\0';
     if (host && hcap) host[0] = '\0';
+    if (out_has_host) *out_has_host = 0;
     if (origin && ocap) origin[0] = '\0';
+    if (out_has_origin) *out_has_origin = 0;
+    if (auth_hdr && acap) auth_hdr[0] = '\0';
+    if (salt_hdr && scap) salt_hdr[0] = '\0';
     if (want_keepalive) *want_keepalive = 0;
     if (want_chunked_sse) *want_chunked_sse = 0;
 
@@ -4482,7 +4478,7 @@ static int read_http_request(int fd, size_t max_body_bytes, char *method, size_t
                     const char *hv = strstr(raw.data, "HTTP/1.0");
                     if (hv && hv < eol0) ka = 0;
                 }
-                /* Parse Content-Length, Expect, Host, Origin, Connection, and X-Psionic-Chunked-SSE case-insensitively */
+                /* Parse Content-Length, Expect, Host, Origin, Authorization, X-Psionic-Cache-Salt, Connection, and X-Psionic-Chunked-SSE */
                 int expect_100 = 0;
                 const char *line = raw.data;
                 while (line < p) {
@@ -4491,9 +4487,15 @@ static int read_http_request(int fd, size_t max_body_bytes, char *method, size_t
                     if ((size_t)(eol - line) > 15 && strncasecmp(line, "Content-Length:", 15) == 0) {
                         content_len = (size_t)strtoull(line + 15, NULL, 10);
                     } else if ((size_t)(eol - line) >= 5 && strncasecmp(line, "Host:", 5) == 0) {
+                        if (out_has_host) *out_has_host = 1;
                         if (host && hcap) copy_trimmed_hdr(line + 5, eol, host, hcap);
                     } else if ((size_t)(eol - line) >= 7 && strncasecmp(line, "Origin:", 7) == 0) {
+                        if (out_has_origin) *out_has_origin = 1;
                         if (origin && ocap) copy_trimmed_hdr(line + 7, eol, origin, ocap);
+                    } else if ((size_t)(eol - line) >= 14 && strncasecmp(line, "Authorization:", 14) == 0) {
+                        if (auth_hdr && acap) copy_trimmed_hdr(line + 14, eol, auth_hdr, acap);
+                    } else if ((size_t)(eol - line) >= 21 && strncasecmp(line, "X-Psionic-Cache-Salt:", 21) == 0) {
+                        if (salt_hdr && scap) copy_trimmed_hdr(line + 21, eol, salt_hdr, scap);
                     } else if ((size_t)(eol - line) >= 11 && strncasecmp(line, "Connection:", 11) == 0) {
                         char cv[64];
                         copy_trimmed_hdr(line + 11, eol, cv, sizeof cv);
@@ -4569,38 +4571,52 @@ static void conn_thread(void *arg) {
             if (sock_poll_read(cfd, 15000) <= 0) break;
         }
         char method[16] = {0}, path[256] = {0}, query[256] = {0}, host[256] = {0}, origin[256] = {0};
+        char auth_hdr[1024] = {0}, salt_hdr[512] = {0}, cors_origin[256] = {0};
+        int has_host = 0, has_origin = 0;
         Buf body = {0};
         int ka = 0;
         int csse = 0;
         if (read_http_request(cfd, sv->max_body_bytes, method, sizeof method, path, sizeof path,
-                              query, sizeof query, host, sizeof host, origin, sizeof origin, &body, &ka, &csse) != 0) {
+                              query, sizeof query, host, sizeof host, &has_host,
+                              origin, sizeof origin, &has_origin,
+                              auth_hdr, sizeof auth_hdr, salt_hdr, sizeof salt_hdr,
+                              &body, &ka, &csse) != 0) {
+            psionic_secure_zero(auth_hdr, sizeof auth_hdr);
+            psionic_secure_zero(salt_hdr, sizeof salt_hdr);
             buf_free(&body);
             break;
         }
         int keep = ka;
-        int host_ok = http_loopback_host(host) || (sv->allow_docker_host && http_docker_host(host, sv->bind_host));
-        if (!host_ok || !http_origin_ok(origin)) {
-            const char *fb = "{\"error\":{\"message\":\"forbidden host or origin\",\"type\":\"permission_error\"}}";
+        int guard_rc = http_guard_admit(host, has_host, origin, has_origin,
+                                        sv->bind_host ? sv->bind_host : "127.0.0.1",
+                                        sv->allow_host ? sv->allow_host : "",
+                                        sv->allow_origin ? sv->allow_origin : "",
+                                        cors_origin, sizeof cors_origin);
+        if (guard_rc < 0) {
+            const char *fb = (guard_rc == -1)
+                ? "{\"error\":{\"message\":\"forbidden Host header\",\"type\":\"permission_error\"}}"
+                : "{\"error\":{\"message\":\"forbidden Origin header\",\"type\":\"permission_error\"}}";
             send_http_json(cfd, 403, "Forbidden", NULL, fb, strlen(fb));
             keep = 0;
         } else if (!strcmp(method, "OPTIONS")) {
             char cors[768];
             int n;
             const char *ch = ka ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
-            if (origin[0]) {
+            if (cors_origin[0]) {
                 n = snprintf(cors, sizeof cors,
                              "HTTP/1.1 204 No Content\r\n"
                              "Access-Control-Allow-Origin: %s\r\n"
                              "Vary: Origin\r\n"
                              "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                             "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                             "Access-Control-Allow-Headers: Content-Type, Authorization, X-Psionic-Cache-Salt\r\n"
                              "%s\r\n",
-                             origin, ch);
+                             cors_origin, ch);
             } else {
                 n = snprintf(cors, sizeof cors,
                              "HTTP/1.1 204 No Content\r\n"
+                             "Vary: Origin\r\n"
                              "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                             "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                             "Access-Control-Allow-Headers: Content-Type, Authorization, X-Psionic-Cache-Salt\r\n"
                              "%s\r\n",
                              ch);
             }
@@ -4610,17 +4626,18 @@ static void conn_thread(void *arg) {
             int busy = sv->in_flight > 0;
             ink_mutex_unlock(&sv->state_mu);
             Buf ok = {0};
-            char head[288];
+            char head[352];
             snprintf(head, sizeof head,
-                     "{\"status\":\"ok\",\"engine\":\"%s\",\"ctx\":%d,\"lora\":%s,\"busy\":%s,\"telemetry_clients\":%d,\"model\":\"",
+                     "{\"status\":\"ok\",\"engine\":\"%s\",\"ctx\":%d,\"lora\":%s,\"busy\":%s,\"zdr\":%s,\"cache_ttl_sec\":%d,\"telemetry_clients\":%d,\"model\":\"",
                      sv->engine, sv->max_ctx, sv->has_lora ? "true" : "false", busy ? "true" : "false",
+                     sv->zdr_mode ? "true" : "false", sv->cache_ttl_sec,
                      ink_atomic_load(&sv->telemetry_clients));
             buf_adds(&ok, head);
             if (sv->model_name && sv->model_name[0]) buf_add_json_escaped(&ok, sv->model_name, strlen(sv->model_name));
             buf_adds(&ok, "\",\"lora_file\":\"");
             if (sv->lora_name && sv->lora_name[0]) buf_add_json_escaped(&ok, sv->lora_name, strlen(sv->lora_name));
             buf_adds(&ok, "\"}");
-            if (!ok.data || send_http_json_ex(cfd, 200, "OK", origin, ok.data, ok.len, ka) != 0) keep = 0;
+            if (!ok.data || send_http_json_ex(cfd, 200, "OK", cors_origin, ok.data, ok.len, ka) != 0) keep = 0;
             buf_free(&ok);
         } else if (!strcmp(method, "GET") && !strcmp(path, "/v1/models")) {
             const char *mid = (sv->model_id && sv->model_id[0]) ? sv->model_id : "inkling-2-mini";
@@ -4632,24 +4649,26 @@ static void conn_thread(void *arg) {
                      "\",\"object\":\"model\",\"owned_by\":\"%s\",\"max_model_len\":%d}]}",
                      sv->engine, sv->max_ctx);
             buf_adds(&ms, tail);
-            if (!ms.data || send_http_json_ex(cfd, 200, "OK", origin, ms.data, ms.len, ka) != 0) keep = 0;
+            if (!ms.data || send_http_json_ex(cfd, 200, "OK", cors_origin, ms.data, ms.len, ka) != 0) keep = 0;
             buf_free(&ms);
         } else if (!strcmp(method, "GET") && !strcmp(path, "/v1/telemetry/stream")) {
-            keep = handle_telemetry_stream(sv, cfd, query, origin);
+            keep = handle_telemetry_stream(sv, cfd, query, cors_origin);
         } else if (!strcmp(method, "GET") && !strcmp(path, "/metrics")) {
-            keep = handle_metrics(sv, cfd, origin, ka);
+            keep = handle_metrics(sv, cfd, cors_origin, ka);
         } else if (!strcmp(method, "POST") && !strcmp(path, "/tokenize")) {
-            keep = handle_tokenize(sv, cfd, origin, body.data ? body.data : "", body.len, ka);
+            keep = handle_tokenize(sv, cfd, cors_origin, body.data ? body.data : "", body.len, ka);
         } else if (!strcmp(method, "POST") && !strcmp(path, "/detokenize")) {
-            keep = handle_detokenize(sv, cfd, origin, body.data ? body.data : "", body.len, ka);
+            keep = handle_detokenize(sv, cfd, cors_origin, body.data ? body.data : "", body.len, ka);
         } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/chat/completions")) {
-            keep = handle_inference(sv, cfd, 0, origin, body.data ? body.data : "", body.len, ka, csse);
+            keep = handle_inference(sv, cfd, 0, cors_origin, auth_hdr, salt_hdr, body.data ? body.data : "", body.len, ka, csse);
         } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/responses")) {
-            keep = handle_inference(sv, cfd, 1, origin, body.data ? body.data : "", body.len, ka, csse);
+            keep = handle_inference(sv, cfd, 1, cors_origin, auth_hdr, salt_hdr, body.data ? body.data : "", body.len, ka, csse);
         } else {
             const char *nf = "{\"error\":{\"message\":\"not found\"}}";
-            if (send_http_json_ex(cfd, 404, "Not Found", origin, nf, strlen(nf), ka) != 0) keep = 0;
+            if (send_http_json_ex(cfd, 404, "Not Found", cors_origin, nf, strlen(nf), ka) != 0) keep = 0;
         }
+        psionic_secure_zero(auth_hdr, sizeof auth_hdr);
+        psionic_secure_zero(salt_hdr, sizeof salt_hdr);
         buf_free(&body);
         if (!keep) break;
     }
@@ -4658,7 +4677,7 @@ static void conn_thread(void *arg) {
 
 /* The kernel source to use when --kernels is not given: the engine's file
    beside this executable, where the desktop bundles put it. */
-static const char *default_kernels(const char *argv0, char *out, size_t cap) {
+PSIONIC_SEC_UNUSED static const char *default_kernels(const char *argv0, char *out, size_t cap) {
     char exe[4096] = "";
 #ifdef _WIN32
     DWORD n = GetModuleFileNameA(NULL, exe, (DWORD)sizeof exe - 1);
@@ -4707,7 +4726,7 @@ static const char *default_kernels(const char *argv0, char *out, size_t cap) {
     return out;
 }
 
-static int run_probe_hw(void) {
+PSIONIC_SEC_UNUSED static int run_probe_hw(void) {
     InkHwProbe p;
     (void)ink_probe_hw(&p);
     Buf b = {0};
@@ -4744,7 +4763,7 @@ static int run_probe_hw(void) {
     return 0;
 }
 
-static const char *path_basename(const char *p) {
+PSIONIC_SEC_UNUSED static const char *path_basename(const char *p) {
     if (!p) return "";
     const char *s = strrchr(p, '/');
     const char *b = strrchr(p, '\\');
@@ -4752,16 +4771,22 @@ static const char *path_basename(const char *p) {
     return s ? s + 1 : p;
 }
 
+#ifndef INKLING_SERVE_NO_MAIN
 int main(int argc, char **argv) {
     const char *gguf = NULL;
     const char *metal = NULL;
     const char *lora = getenv("INK_LORA");
     const char *model_id = getenv("INK_MODEL_ID");
     const char *host = "127.0.0.1";
+    const char *allow_host = NULL;
+    const char *allow_origin = NULL;
+    const char *cache_master_key_file = getenv("PSIONIC_CACHE_MASTER_KEY_FILE");
     int port = 18794;
     int max_ctx = 32768;
     int idle_exit_s = 0;
     int allow_docker_host = 0;
+    int zdr_mode = 0;
+    int cache_ttl_sec = 0;
     int max_body_mb = 4;
     int probe_hw = 0;
 
@@ -4771,10 +4796,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--lora") && i + 1 < argc) lora = argv[++i];
         else if (!strcmp(argv[i], "--model-id") && i + 1 < argc) model_id = argv[++i];
         else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
+        else if (!strcmp(argv[i], "--allow-host") && i + 1 < argc) allow_host = argv[++i];
+        else if (!strcmp(argv[i], "--allow-origin") && i + 1 < argc) allow_origin = argv[++i];
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if ((!strcmp(argv[i], "--ctx") || !strcmp(argv[i], "--ctx-size")) && i + 1 < argc) max_ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--idle-exit-s") && i + 1 < argc) idle_exit_s = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--allow-docker-host")) allow_docker_host = 1;
+        else if (!strcmp(argv[i], "--zdr")) zdr_mode = 1;
+        else if (!strcmp(argv[i], "--cache-ttl-sec") && i + 1 < argc) cache_ttl_sec = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--cache-master-key-file") && i + 1 < argc) cache_master_key_file = argv[++i];
         else if (!strcmp(argv[i], "--max-body-mb") && i + 1 < argc) max_body_mb = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--probe-hw")) probe_hw = 1;
     }
@@ -4815,7 +4845,18 @@ int main(int argc, char **argv) {
     sv.model_name = path_basename(gguf);
     sv.lora_name = sv.has_lora ? path_basename(lora) : "";
     sv.bind_host = host;
+    sv.allow_host = allow_host;
+    sv.allow_origin = allow_origin;
     sv.allow_docker_host = allow_docker_host;
+    sv.zdr_mode = zdr_mode;
+    sv.cache_ttl_sec = (cache_ttl_sec > 0) ? cache_ttl_sec : (zdr_mode ? PSIONIC_DEFAULT_ZDR_TTL_S : 0);
+    {
+        char kerr[256] = {0};
+        if (psionic_load_or_gen_master_key(cache_master_key_file, sv.cache_master_key, kerr, sizeof kerr) != 0) {
+            fprintf(stderr, "[psionic-inkling-serve] %s\n", kerr[0] ? kerr : "master key load failed");
+            return 1;
+        }
+    }
     sv.max_body_bytes = (size_t)max_body_mb * 1024 * 1024;
     sv.rng = (uint64_t)time(NULL) ^ 0x9E3779B97F4A7C15ULL;
     char err[512];
@@ -4838,6 +4879,10 @@ int main(int argc, char **argv) {
     }
     sv.engine          = ink_backend_name(sv.sess);
     sv.max_ctx         = ink_max_ctx(sv.sess);
+    {
+        int64_t init_ttl_ms = (sv.cache_ttl_sec > 0) ? ((int64_t)sv.cache_ttl_sec * 1000LL) : 0LL;
+        ink_session_set_cache_policy(sv.sess, 0, (int64_t)(now_sec() * 1000.0), init_ttl_ms, sv.zdr_mode);
+    }
     sv.tok_user        = ink_find_token(sv.sess, "<|message_user|>");
     sv.tok_model       = ink_find_token(sv.sess, "<|message_model|>");
     sv.tok_thinking    = ink_find_token(sv.sess, "<|content_thinking|>");
@@ -4954,5 +4999,7 @@ int main(int argc, char **argv) {
     ink_mutex_destroy(&sv.telem_mu);
     ink_mutex_destroy(&sv.sess_mu);
     ink_mutex_destroy(&sv.state_mu);
+    psionic_secure_zero(sv.cache_master_key, sizeof sv.cache_master_key);
     return 0;
 }
+#endif /* INKLING_SERVE_NO_MAIN */

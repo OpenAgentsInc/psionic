@@ -2288,3 +2288,48 @@ checkpoints lacking `chat_template` (`OlmicroShipStatus.base_model_chat_refused`
   (32-lane-aligned low-rank delta overlay restoring bit-exact `cosine == 1.000000`
   trunk logits on `unload` in `< 250 ms`), and deterministic `seed=7, temp=0`
   `--qualify-json` / `POST /v1/qualify` (`P1–P6` within a `90 s` monotonic budget).
+
+## Server Security Hardening, Salted Prefix Isolation, `--zdr`, & `PSQ4ENC2` Encrypted Snapshots (`psionic#1193`)
+
+- **Loopback `Host`/`Origin` admission & wildcard-free CORS (`psionic/lib/http-guard.coax`, `#authority`, 0 surviving mutants)**:
+  `hg_host_ok` and `hg_origin_ok` enforce strict RFC 9110 `Host` and CORS `Origin`
+  checks across `qwen4-serve.c`, `inkling-serve.c`, `ergo-tpu-serve.cc`
+  (`ergo-serve.h`), and `deepseek-tpu-serve.cc` (`deepseek-v41-serve.h`). When bound
+  to loopback, non-loopback `Host` headers (`Host: evil.example`) and untrusted or
+  sandboxed `Origin` headers (`Origin: https://evil.example`, `Origin: null`) fail
+  closed with `HTTP 403 Forbidden` before touching `sess_mu` or prefix caches.
+  Wildcard `Access-Control-Allow-Origin: *` is forbidden; responses echo only the
+  exact `#authority`-admitted `Origin` alongside `Vary: Origin` (with explicit
+  comma-separated `--allow-host` and `--allow-origin` allowlists for named tunnels).
+- **Per-tenant salted prefix isolation (`psionic/lib/cache-security.coax`, `psionic/lib/qwen4/prefix-lru.coax`, `psionic/lib/serve-pages.coax`, `#authority`, 0 surviving mutants)**:
+  `cs_derive_tenant` derives distinct domain-separated HKDF-SHA256 tenant keys
+  (`salt_id: u64` + 32-byte `enc_key`) from a 32-byte server master key plus any
+  combination of `X-Psionic-Cache-Salt`, `Authorization: Bearer ...` (SHA-256-condensed
+  in full when `> 240` bytes so long JWTs differing only in signature suffix never
+  collide), and request-JSON `"cache_salt"`. `Q4PrefixSlot` (`q4_prefix_match_salted` /
+  `q4_prefix_choose_slot_salted`), `SpPageTable` (`sp_match_salted`), Qwen4 `.q4p`
+  disk cache filenames, and Inkling RAM + `.inkp` prompt caches isolate all prefix
+  reuse strictly within equal `salt_id`: cross-tenant requests with identical token
+  prefixes always observe `cached_tokens == 0` and cannot coalesce into, restore, or
+  evict another tenant's snapshot.
+- **`PSQ4ENC2` v2 authenticated `.q4p` encryption & `0700`/`0600` filesystem modes**:
+  Persistent `.q4p` (`qwen4-serve.c`) and `.inkp` (`inkling-metal.c`) cache directories
+  enforce `0700` permissions and `0600` atomic temp-file permissions (`open(..., O_CREAT|O_EXCL, 0600)`
+  + `fchmod`). Under `--encrypt-disk-cache` or `--cache-master-key-file <path>`,
+  `cs_seal_header` / `cs_seal_chunk` and `cs_open_header` / `cs_open_chunk` wrap `.q4p`
+  snapshots in `PSQ4ENC2` (`48`-byte authenticated header + `4,096`-byte streaming
+  `XChaCha20-Poly1305` chunks with fresh 24-byte OS CSPRNG base nonces, counter-XOR
+  per-chunk nonces, and final-chunk flag `0x80` against truncation), restoring cold KV +
+  GDN state bit-identically (`cosine == 1.00000000`) while failing closed atomically on
+  wrong tenant key, wrong master key, plaintext v1 downgrade, or 1-bit tamper.
+- **`--zdr` Zero-Data-Retention mode, bounded RAM TTL, & `< 50 ms` disconnect cancellation**:
+  `--zdr` hard-disables all `.q4p`, `.inkp`, XLA compile-cache, teacher-logit, and
+  JSONL capture disk reads/writes (`0` files touched), refuses `--capture-jsonl` /
+  `--dump-top128-logits` at startup, enforces `--cache-ttl-sec` (default `3600 s` under
+  `--zdr`), and zeroizes (`psionic_secure_zero`) evicted or expired RAM KV/GDN buffers.
+  `inkling-serve.c` polls `sock_disconnected(fd)` on every decode step in both streaming
+  and non-streaming modes, releasing `sess_mu` in `< 50 ms` on client disconnect.
+- **Checks**: `./coax/bin/coax mutate` (`0` surviving mutants across `http-guard.coax`,
+  `cache-security.coax`, `prefix-lru.coax`, `serve-pages.coax`), plus ASan/UBSan suites
+  `psionic/tests/ir1_qwen4_security_test.c`, `psionic/tests/ir1_inkling_security_test.c`,
+  and `psionic/tests/ir1_tpu_security_test.cc`.

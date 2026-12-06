@@ -16,6 +16,8 @@
 // Checks:
 //   coax/bin/coax test psionic/lib/inkling/json-schema.coax
 #load "@coax/json/json.coax";
+#load "../http-guard.coax";
+#load "../cache-security.coax";
 
 JS_KIND_ANY     :: 0;
 JS_KIND_OBJECT  :: 1;

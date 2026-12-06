@@ -173,6 +173,37 @@ PgState :: struct {status:PgStatus;cfg:PgConfig;cb:CbState;st:PgStore;model:[16]
     #assert pg_status_name(PgStatus.ok)=="ok" && pg_status_name(PgStatus.pages)=="page configuration out of bounds";
     #assert pg_status_name(PgStatus.long)=="a request outside the page table, prompt or model bounds" && pg_status_name(PgStatus.batch)=="refused by the scheduler";
 }
+#test "salted trie roots reduce to unsalted at salt=0 and isolate distinct tenants even on identical tokens" {
+    #assert pg_salted_model(0,0)==0 && pg_salted_model(7,0)==7 && pg_salted_model(15,0)==15;
+    #assert pg_salted_model(0,1)==1024 && pg_salted_model(3,2)==2051;
+    #assert pg_salted_model(-1,1)== -1 && pg_salted_model(16,1)== -1 && pg_salted_model(0,-1)== -1 && pg_salted_model(0,1048576)== -1;
+    #assert pg_salted_model(15,1048575)==15+1048575*1024;
+
+    cfg:=PgConfig.{page=2,dim=2};cfg.cap[0]=8;
+    st:PgStore;st.cfg=cfg;st.pool=pg_pool(cfg);
+    for n:0..<PG_NODES {st.node[n].frame=-1;}
+    for b:0..<3 {st.pool=pg_alloc(st.pool,0);st.table[0].page[b]=st.pool.got;}
+    st.table[0].n=3;
+    tok:=[8]int.[10,20,30,40,50,60,0,0];
+
+    // Salt 0 matches unsalted pg_commit / pg_match bit for bit
+    st0:=pg_commit_salted(pg_commit_salted(st,0,0,0,0,tok[..],1),0,1,0,0,tok[..],1);
+    ref:=pg_commit(pg_commit(st,0,0,0,tok[..],1),0,1,0,tok[..],1);
+    #assert pg_match_salted(st0,0,0,tok[..],5).n==2 && pg_match(st0,0,tok[..],5).n==2;
+    #assert st0.node[0].hash==ref.node[0].hash && st0.node[1].hash==ref.node[1].hash;
+
+    // Tenant salt 77 commits two blocks; tenant salt 77 hits 2 blocks, while salt 0, salt 78, and model 1 hit 0!
+    sa:=pg_commit_salted(pg_commit_salted(st,0,0,0,77,tok[..],2),0,1,0,77,tok[..],2);
+    #assert pg_match_salted(sa,0,77,tok[..],5).n==2;
+    #assert pg_match_salted(sa,0,0,tok[..],5).n==0;
+    #assert pg_match_salted(sa,0,78,tok[..],5).n==0;
+    #assert pg_match_salted(sa,1,77,tok[..],5).n==0;
+    #assert pg_match_salted(sa,0,-1,tok[..],5).n==0 && pg_match_salted(sa,-1,77,tok[..],5).n==0;
+
+    // Out-of-bounds model or salt on commit is a no-op
+    #assert pg_commit_salted(sa,0,0,-1,77,tok[..],9).node[0].stamp==2;
+    #assert pg_commit_salted(sa,0,0,0,-1,tok[..],9).node[0].stamp==2;
+}
 
 // Independent checks on random small workloads (psionic/tests/serve-pages-checks.coax).
 #forall "shared tables, forks and copies on write equal private copies" seed:0..<100 #steps 100000000 {
@@ -509,4 +540,29 @@ pg_run :: (cfg:PgConfig,batch:CbConfig,reqs:[]CbRequest,model:[]int,tok:[]int,me
 pg_status_name :: (s:PgStatus)->string #effects(all) {
     names:=[4]string.["ok","page configuration out of bounds","a request outside the page table, prompt or model bounds","refused by the scheduler"];
     return names[cast(int)s];
+}
+
+// Per-tenant salted prefix root & trie helpers (Issue #1193 / IR1).
+// Maps (model in 0..<PG_REQUESTS, salt in 0..<PG_SALT_MAX) injectively into a distinct
+// root domain sm = model + salt * PG_SALT_STRIDE, delegating directly to chapter 176's
+// verified pg_match and pg_commit without duplicating trie logic.
+PG_SALT_STRIDE :: 1024;
+PG_SALT_MAX    :: 1048576;
+
+pg_salted_model :: (model:int,salt:int)->int #export_c #effects(all) {
+    if model<0 || model>=PG_REQUESTS || salt<0 || salt>=PG_SALT_MAX {return -1;}
+    return model+salt*PG_SALT_STRIDE;
+}
+
+pg_match_salted :: (from:PgStore,model:int,salt:int,tok:[]int,prompt:int)->PgPath #export_c #effects(all) {
+    sm:=pg_salted_model(model,salt);
+    r:PgPath;
+    if sm<0 {return r;}
+    return pg_match(from,sm,tok,prompt);
+}
+
+pg_commit_salted :: (from:PgStore,i:int,k:int,model:int,salt:int,tok:[]int,step:int)->PgStore #export_c #effects(all) {
+    sm:=pg_salted_model(model,salt);
+    if sm<0 {return from;}
+    return pg_commit(from,i,k,sm,tok,step);
 }

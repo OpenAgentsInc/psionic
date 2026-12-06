@@ -75,6 +75,8 @@ cat > "$bundle_src" <<EOF
 #load "$repo/psionic/lib/qwen4/memory-budget.coax";
 #load "$repo/psionic/lib/qwen4/qualify.coax";
 #load "$repo/psionic/lib/gguf-inspect.coax";
+#load "$repo/psionic/lib/http-guard.coax";
+#load "$repo/psionic/lib/cache-security.coax";
 EOF
 
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"

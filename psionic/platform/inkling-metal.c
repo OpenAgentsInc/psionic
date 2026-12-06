@@ -998,12 +998,19 @@ struct InkSession {
     float   *spec_old_conv; /* [conv_all_elems] f32 */
     /* Exact cross-request KV + shortconv prefix snapshots (LRU + pinned SWA-backed checkpoints). */
     uint64_t snap_clock;
+    uint64_t cur_salt_id;
+    uint64_t live_salt_id;
+    int64_t  cur_now_ms;
+    int64_t  cache_ttl_ms;
+    int      zdr_mode;
     struct {
         int valid;
         int pos;
         int has_logits;
         int pinned;
         uint64_t last_used;
+        uint64_t salt_id;
+        int64_t  expires_at_ms;
         int32_t *tokens;
         float   *conv_state;
         float   *logits;
@@ -4601,6 +4608,46 @@ static void ink_cancel_inflight(InkSession *s) {
     }
 }
 
+static void ink_secure_zero_mem(void *ptr, size_t len) {
+    if (!ptr || len == 0) return;
+    volatile uint8_t *vp = (volatile uint8_t *)ptr;
+    for (size_t i = 0; i < len; i++) vp[i] = 0u;
+}
+
+static void ink_zeroize_snap_slot(InkSession *s, int i) {
+    if (!s || i < 0 || i >= INK_MAX_SNAPS) return;
+    const InkHParams *hp = &s->gguf.hp;
+    if (s->snaps[i].tokens && s->max_ctx > 0) {
+        ink_secure_zero_mem(s->snaps[i].tokens, (size_t)s->max_ctx * sizeof(int32_t));
+    }
+    if (s->zdr_mode) {
+        if (s->snaps[i].conv_state && s->conv_all_elems > 0) {
+            ink_secure_zero_mem(s->snaps[i].conv_state, (size_t)s->conv_all_elems * sizeof(float));
+        }
+        if (s->snaps[i].logits && hp->n_vocab > 0) {
+            ink_secure_zero_mem(s->snaps[i].logits, (size_t)hp->n_vocab * sizeof(float));
+        }
+        if (s->snaps[i].swa_kv && s->budget.swa_slots > 0 && hp->swa > 0 && s->kv_row_u16 > 0) {
+            size_t swa_b = (size_t)s->budget.swa_slots * (size_t)hp->swa * (size_t)s->kv_row_u16 * 2u * sizeof(uint16_t);
+            ink_secure_zero_mem(s->snaps[i].swa_kv, swa_b);
+        }
+        if (s->snaps[i].dspark_last_taps) {
+            ink_secure_zero_mem(s->snaps[i].dspark_last_taps, 4u * 2304u * sizeof(float));
+        }
+        if (s->snaps[i].dspark_swa_kv) {
+            ink_secure_zero_mem(s->snaps[i].dspark_swa_kv, (size_t)2 * 2 * 1024 * 1024 * sizeof(uint16_t));
+        }
+    }
+    s->snaps[i].valid = 0;
+    s->snaps[i].pinned = 0;
+    s->snaps[i].pos = 0;
+    s->snaps[i].has_logits = 0;
+    s->snaps[i].swa_win = 0;
+    s->snaps[i].dspark_swa_win = 0;
+    s->snaps[i].salt_id = 0;
+    s->snaps[i].expires_at_ms = 0;
+}
+
 void ink_close(InkSession *s) {
     if (!s) return;
     ink_cancel_inflight(s);
@@ -4614,6 +4661,9 @@ void ink_close(InkSession *s) {
         pthread_cond_destroy(&s->disk_cv);
         s->disk_thr_started = 0;
     }
+    if (s->zdr_mode && s->live_tokens && s->live_len > 0) {
+        ink_secure_zero_mem(s->live_tokens, (size_t)s->live_len * sizeof(int32_t));
+    }
     free(s->live_tokens);
     free(s->spec_old_conv);
     free(s->pred_toks);
@@ -4621,6 +4671,7 @@ void ink_close(InkSession *s) {
     pm_free(s->verify_logits);
     pm_free(s->spec_hist);
     for (int i = 0; i < INK_MAX_SNAPS; i++) {
+        ink_zeroize_snap_slot(s, i);
         free(s->snaps[i].tokens);
         free(s->snaps[i].conv_state);
         free(s->snaps[i].logits);
@@ -4714,6 +4765,10 @@ static void ink_flush_spec(InkSession *s) {
 void ink_reset(InkSession *s) {
     if (!s) return;
     ink_cancel_inflight(s);
+    if (s->zdr_mode && s->live_tokens && s->live_len > 0) {
+        ink_secure_zero_mem(s->live_tokens, (size_t)s->live_len * sizeof(int32_t));
+    }
+    s->live_salt_id = s->cur_salt_id;
     s->conv_pending_n = 0;
     s->spec_head = 0;
     s->spec_tail = 0;
@@ -4816,7 +4871,8 @@ static int ink_disk_cache_dir(char *out, size_t cap) {
     if (snprintf(d2, sizeof d2, "%s/.openagents/cache", home) >= (int)sizeof d2) return 1;
     if (snprintf(d3, sizeof d3, "%s/.openagents/cache/psionic", home) >= (int)sizeof d3) return 1;
     if (snprintf(out, cap, "%s/.openagents/cache/psionic/prompts", home) >= (int)cap) return 1;
-    mkdir(d1, 0755); mkdir(d2, 0755); mkdir(d3, 0755); mkdir(out, 0755);
+    mkdir(d1, 0700); mkdir(d2, 0700); mkdir(d3, 0700); mkdir(out, 0700);
+    (void)chmod(out, 0700);
     return 0;
 }
 
@@ -4897,13 +4953,15 @@ static void *ink_disk_worker(void *arg) {
         if (payload) {
             struct stat st;
             if (stat(final_path, &st) != 0) {
-                int fd = open(tmp_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+                int fd = open(tmp_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
                 if (fd >= 0) {
+                    (void)fchmod(fd, 0600);
                     int fail = ink_write_all(fd, payload, payload_bytes);
                     close(fd);
                     if (fail || rename(tmp_path, final_path) != 0) {
                         unlink(tmp_path);
                     } else {
+                        (void)chmod(final_path, 0600);
                         ink_disk_cache_prune(dir, 8);
                     }
                 }
@@ -4915,11 +4973,12 @@ static void *ink_disk_worker(void *arg) {
 }
 
 static void ink_disk_cache_save(InkSession *s, const int32_t *tokens, int n_tokens, int has_lg, const float *lg_src) {
+    if (!s || s->zdr_mode) return;
     const char *noc = getenv("INK_NO_DISK_CACHE");
     if ((noc && noc[0] != '0' && noc[0] != '\0') || n_tokens < 1024 || n_tokens > s->max_ctx) return;
     char dir[512];
     if (ink_disk_cache_dir(dir, sizeof dir) != 0) return;
-    uint64_t th = ink_fnv1a_tokens(tokens, n_tokens);
+    uint64_t th = ink_fnv1a_tokens(tokens, n_tokens) ^ s->cur_salt_id;
     char final_path[640], tmp_path[680];
     if (snprintf(final_path, sizeof final_path, "%s/%016llx_%016llx_%d.inkp",
                  dir, (unsigned long long)s->model_fp, (unsigned long long)th, n_tokens) >= (int)sizeof final_path) return;
@@ -5066,6 +5125,7 @@ static void ink_disk_cache_save(InkSession *s, const int32_t *tokens, int n_toke
 }
 
 static int ink_disk_cache_restore(InkSession *s, const int32_t *tokens, int n_tokens) {
+    if (!s || s->zdr_mode) return 0;
     const char *noc = getenv("INK_NO_DISK_CACHE");
     if ((noc && noc[0] != '0' && noc[0] != '\0') || n_tokens < 1024) return 0;
     char dir[512];
@@ -5102,7 +5162,7 @@ static int ink_disk_cache_restore(InkSession *s, const int32_t *tokens, int n_to
             hdr.swa_win >= 0 && hdr.swa_win <= hdr.n_tokens &&
             (!hdr.has_dspark || (hdr.dspark_swa_win >= 0 && hdr.dspark_swa_win <= 1024 && hdr.dspark_swa_win <= hdr.n_tokens)) &&
             (hdr.n_tokens < n_tokens || hdr.has_logits)) {
-            uint64_t want_h = ink_fnv1a_tokens(tokens, hdr.n_tokens);
+            uint64_t want_h = ink_fnv1a_tokens(tokens, hdr.n_tokens) ^ s->cur_salt_id;
             if (hdr.tok_hash == want_h) {
                 int32_t *ftoks = (int32_t *)malloc((size_t)hdr.n_tokens * sizeof(int32_t));
                 if (ftoks) {
@@ -5199,6 +5259,7 @@ static int ink_disk_cache_restore(InkSession *s, const int32_t *tokens, int n_to
     s->has_prev_argmax = 0;
     s->greedy_streak = 0;
     s->pos = best_sp;
+    s->live_salt_id = s->cur_salt_id;
     s->dspark.pos = ds_restored ? best_sp : 0;
     s->dspark_live_len = ds_restored ? best_sp : 0;
     s->dspark_swa_valid_from = ds_restored ? ds_p0 : 0;
@@ -5218,8 +5279,32 @@ static int ink_disk_cache_restore(InkSession *s, const int32_t *tokens, int n_to
     return best_sp;
 }
 
+void ink_session_set_cache_policy(InkSession *s, uint64_t req_salt_id, int64_t now_ms, int64_t ttl_ms, int zdr_mode) {
+    if (!s) return;
+    s->cur_salt_id  = req_salt_id;
+    s->cur_now_ms   = now_ms;
+    s->cache_ttl_ms = (ttl_ms > 0) ? ttl_ms : 0;
+    s->zdr_mode     = zdr_mode ? 1 : 0;
+    if (s->pos == 0) s->live_salt_id = req_salt_id;
+}
+
+int ink_prefix_sweep_expired(InkSession *s, int64_t now_ms) {
+    if (!s) return 0;
+    int64_t eff_now = (now_ms > 0) ? now_ms : s->cur_now_ms;
+    if (eff_now <= 0) return 0;
+    int swept = 0;
+    for (int i = 0; i < INK_MAX_SNAPS; i++) {
+        if (s->snaps[i].valid && s->snaps[i].expires_at_ms > 0 && eff_now >= s->snaps[i].expires_at_ms) {
+            ink_zeroize_snap_slot(s, i);
+            swept++;
+        }
+    }
+    return swept;
+}
+
 void ink_prefix_save(InkSession *s, const int32_t *tokens, int n_tokens, int save_logits) {
     if (!s || !tokens || n_tokens <= 0 || n_tokens != s->pos || n_tokens > s->max_ctx) return;
+    (void)ink_prefix_sweep_expired(s, s->cur_now_ms);
     ink_cancel_inflight(s);
     int saved_spec_idx = s->spec_active_idx;
     if (s->conv_pending_n > 0 || (s->dspark.ready && s->dspark.pending_got > 0)) {
@@ -5240,10 +5325,11 @@ void ink_prefix_save(InkSession *s, const int32_t *tokens, int n_tokens, int sav
     int is_pinned = (save_logits == 2);
     int has_lg = (save_logits == 1);
 
-    /* Choose slot: reuse matching pos, else free slot, else LRU non-pinned (or LRU pinned if is_pinned). */
+    /* Choose slot: reuse matching (salt_id, pos, pinned), else free slot, else LRU non-pinned (or LRU pinned if is_pinned). */
     int slot = -1;
     for (int i = 0; i < INK_MAX_SNAPS; i++) {
-        if (s->snaps[i].valid && s->snaps[i].pos == n_tokens && s->snaps[i].pinned == is_pinned) {
+        if (s->snaps[i].valid && s->snaps[i].salt_id == s->cur_salt_id &&
+            s->snaps[i].pos == n_tokens && s->snaps[i].pinned == is_pinned) {
             slot = i;
             break;
         }
@@ -5259,6 +5345,9 @@ void ink_prefix_save(InkSession *s, const int32_t *tokens, int n_tokens, int sav
             if (slot < 0 || s->snaps[i].last_used < s->snaps[slot].last_used) slot = i;
         }
         if (slot < 0) slot = 0;
+    }
+    if (s->snaps[slot].valid && (s->zdr_mode || s->snaps[slot].salt_id != s->cur_salt_id)) {
+        ink_zeroize_snap_slot(s, slot);
     }
 
     if (!s->snaps[slot].tokens) {
@@ -5364,14 +5453,19 @@ void ink_prefix_save(InkSession *s, const int32_t *tokens, int n_tokens, int sav
     s->snaps[slot].has_logits = has_lg ? 1 : 0;
     s->snaps[slot].pinned = is_pinned ? 1 : 0;
     s->snaps[slot].last_used = ++s->snap_clock;
+    s->snaps[slot].salt_id = s->cur_salt_id;
+    s->snaps[slot].expires_at_ms = (s->cache_ttl_ms > 0 && s->cur_now_ms > 0) ? (s->cur_now_ms + s->cache_ttl_ms) : 0;
     s->snaps[slot].valid = 1;
-    if (save_logits != 0 && (is_pinned || n_tokens >= 1024)) {
+    s->live_salt_id = s->cur_salt_id;
+    if (!s->zdr_mode && save_logits != 0 && (is_pinned || n_tokens >= 1024)) {
         ink_disk_cache_save(s, tokens, n_tokens, has_lg, has_lg ? s->snaps[slot].logits : NULL);
     }
 }
 
 int ink_prefix_restore(InkSession *s, const int32_t *tokens, int n_tokens) {
-    if (!s || !tokens || n_tokens <= 0) { ink_reset(s); return 0; }
+    if (!s) return 0;
+    (void)ink_prefix_sweep_expired(s, s->cur_now_ms);
+    if (!tokens || n_tokens <= 0) { ink_reset(s); return 0; }
     ink_cancel_inflight(s);
     s->conv_pending_n = 0;
     s->spec_head = 0;
@@ -5384,6 +5478,8 @@ int ink_prefix_restore(InkSession *s, const int32_t *tokens, int n_tokens) {
     int best_need_swa = 0;
     for (int i = 0; i < INK_MAX_SNAPS; i++) {
         if (!s->snaps[i].valid) continue;
+        if (s->snaps[i].salt_id != s->cur_salt_id || s->live_salt_id != s->cur_salt_id) continue;
+        if (s->snaps[i].expires_at_ms > 0 && s->cur_now_ms >= s->snaps[i].expires_at_ms) continue;
         int sp = s->snaps[i].pos;
         if (sp <= 0 || sp > n_tokens) continue;
         if (sp == n_tokens && !s->snaps[i].has_logits) continue;

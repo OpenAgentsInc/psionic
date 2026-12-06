@@ -536,6 +536,8 @@ struct InkSession {
         int has_dspark;
         int pinned;
         uint64_t last_used;
+        uint64_t salt_id;
+        int64_t  expires_at_ms;
         int32_t *tokens;
         float   *conv_state;
         float   *logits;
@@ -545,6 +547,11 @@ struct InkSession {
         uint8_t *dspark_swa_kv;
         int      dspark_swa_win;
     } snaps[INK_MAX_SNAPS];
+    uint64_t cur_salt_id;
+    uint64_t live_salt_id;
+    int64_t  cur_now_ms;
+    int64_t  cache_ttl_ms;
+    int      zdr_mode;
     double total_gpu_seconds;
     int total_steps;
     int profile;
@@ -3633,13 +3640,50 @@ static inline void ink_mark_written_cuda(InkSession *s, int p_end) {
     }
 }
 
+static void ink_cuda_secure_zero(void *ptr, size_t len) {
+    if (!ptr || len == 0) return;
+    volatile uint8_t *vp = (volatile uint8_t *)ptr;
+    for (size_t i = 0; i < len; i++) vp[i] = 0u;
+}
+
+static void ink_cuda_zeroize_snap_slot(InkSession *s, int i) {
+    if (!s || i < 0 || i >= INK_MAX_SNAPS) return;
+    const InkHParams *hp = &s->gguf.hp;
+    if (s->snaps[i].tokens && s->max_ctx > 0) {
+        ink_cuda_secure_zero(s->snaps[i].tokens, (size_t)s->max_ctx * sizeof(int32_t));
+    }
+    if (s->zdr_mode) {
+        if (s->snaps[i].conv_state && s->conv_all_elems > 0) {
+            ink_cuda_secure_zero(s->snaps[i].conv_state, (size_t)s->conv_all_elems * sizeof(float));
+        }
+        if (s->snaps[i].logits && hp->n_vocab > 0) {
+            ink_cuda_secure_zero(s->snaps[i].logits, (size_t)hp->n_vocab * sizeof(float));
+        }
+        if (s->snaps[i].dspark_last_taps) {
+            ink_cuda_secure_zero(s->snaps[i].dspark_last_taps, 4u * 2304u * sizeof(float));
+        }
+    }
+    s->snaps[i].valid = 0;
+    s->snaps[i].pinned = 0;
+    s->snaps[i].pos = 0;
+    s->snaps[i].has_logits = 0;
+    s->snaps[i].swa_win = 0;
+    s->snaps[i].dspark_swa_win = 0;
+    s->snaps[i].salt_id = 0;
+    s->snaps[i].expires_at_ms = 0;
+}
+
 void ink_reset(InkSession *s) {
     if (!s) return;
     if (s->conv_all && s->conv_all_elems > 0) {
         pc_fill(s->conv_all, 0, s->conv_all_elems, s->stream);
     }
+    if (s->zdr_mode && s->live_tokens && s->live_len > 0) {
+        ink_cuda_secure_zero(s->live_tokens, (size_t)s->live_len * sizeof(int32_t));
+    }
     s->pos = 0;
     s->live_len = 0;
+    s->live_salt_id = s->cur_salt_id;
     s->max_pos_written = 0;
     s->swa_valid_from = 0;
     s->dspark_live_len = 0;
@@ -3692,18 +3736,43 @@ void ink_set_prediction(InkSession *s, const int32_t *tokens, int n_tokens) {
     s->pred_len = n_tokens;
 }
 
+void ink_session_set_cache_policy(InkSession *s, uint64_t req_salt_id, int64_t now_ms, int64_t ttl_ms, int zdr_mode) {
+    if (!s) return;
+    s->cur_salt_id  = req_salt_id;
+    s->cur_now_ms   = now_ms;
+    s->cache_ttl_ms = (ttl_ms > 0) ? ttl_ms : 0;
+    s->zdr_mode     = zdr_mode ? 1 : 0;
+    if (s->pos == 0) s->live_salt_id = req_salt_id;
+}
+
+int ink_prefix_sweep_expired(InkSession *s, int64_t now_ms) {
+    if (!s) return 0;
+    int64_t eff_now = (now_ms > 0) ? now_ms : s->cur_now_ms;
+    if (eff_now <= 0) return 0;
+    int swept = 0;
+    for (int i = 0; i < INK_MAX_SNAPS; i++) {
+        if (s->snaps[i].valid && s->snaps[i].expires_at_ms > 0 && eff_now >= s->snaps[i].expires_at_ms) {
+            ink_cuda_zeroize_snap_slot(s, i);
+            swept++;
+        }
+    }
+    return swept;
+}
+
 void ink_prefix_save(InkSession *s, const int32_t *tokens, int n_tokens, int save_logits) {
     if (!s || !tokens || n_tokens <= 0 || n_tokens != s->pos || n_tokens > s->max_ctx) return;
+    (void)ink_prefix_sweep_expired(s, s->cur_now_ms);
     if (ink_flush_spec(s) != 0) return;
     if (s->dspark.ready && s->dspark.pending_got > 0) ink_dspark_flush_pending(s);
     const InkHParams *hp = &s->gguf.hp;
     int is_pinned = (save_logits == 2);
     int has_lg = (save_logits == 1);
 
-    /* Choose slot: reuse matching (pos, pinned), else free slot, else LRU non-pinned (or LRU pinned if is_pinned). */
+    /* Choose slot: reuse matching (salt_id, pos, pinned), else free slot, else LRU non-pinned (or LRU pinned if is_pinned). */
     int slot = -1;
     for (int i = 0; i < INK_MAX_SNAPS; i++) {
-        if (s->snaps[i].valid && s->snaps[i].pos == n_tokens && s->snaps[i].pinned == is_pinned) {
+        if (s->snaps[i].valid && s->snaps[i].salt_id == s->cur_salt_id &&
+            s->snaps[i].pos == n_tokens && s->snaps[i].pinned == is_pinned) {
             slot = i;
             break;
         }
@@ -3719,6 +3788,9 @@ void ink_prefix_save(InkSession *s, const int32_t *tokens, int n_tokens, int sav
             if (slot < 0 || s->snaps[i].last_used < s->snaps[slot].last_used) slot = i;
         }
         if (slot < 0) slot = 0;
+    }
+    if (s->snaps[slot].valid && (s->zdr_mode || s->snaps[slot].salt_id != s->cur_salt_id)) {
+        ink_cuda_zeroize_snap_slot(s, slot);
     }
 
     if (!s->snaps[slot].tokens) {
@@ -3823,16 +3895,23 @@ void ink_prefix_save(InkSession *s, const int32_t *tokens, int n_tokens, int sav
     s->snaps[slot].has_dspark = save_ds;
     s->snaps[slot].pinned = is_pinned ? 1 : 0;
     s->snaps[slot].last_used = ++s->snap_clock;
+    s->snaps[slot].salt_id = s->cur_salt_id;
+    s->snaps[slot].expires_at_ms = (s->cache_ttl_ms > 0 && s->cur_now_ms > 0) ? (s->cur_now_ms + s->cache_ttl_ms) : 0;
     s->snaps[slot].valid = 1;
+    s->live_salt_id = s->cur_salt_id;
 }
 
 int ink_prefix_restore(InkSession *s, const int32_t *tokens, int n_tokens) {
-    if (!s || !tokens || n_tokens <= 0) { ink_reset(s); return 0; }
+    if (!s) return 0;
+    (void)ink_prefix_sweep_expired(s, s->cur_now_ms);
+    if (!tokens || n_tokens <= 0) { ink_reset(s); return 0; }
     const InkHParams *hp = &s->gguf.hp;
     int best = -1;
     int best_need_swa = 0;
     for (int i = 0; i < INK_MAX_SNAPS; i++) {
         if (!s->snaps[i].valid) continue;
+        if (s->snaps[i].salt_id != s->cur_salt_id || s->live_salt_id != s->cur_salt_id) continue;
+        if (s->snaps[i].expires_at_ms > 0 && s->cur_now_ms >= s->snaps[i].expires_at_ms) continue;
         int sp = s->snaps[i].pos;
         if (sp <= 0 || sp > n_tokens) continue;
         if (sp == n_tokens && !s->snaps[i].has_logits) continue;

@@ -7,6 +7,7 @@
 
 #include "tpu-host.h"
 #include "tpu-coax.h"
+#include "psionic-serve-security.h"
 #include "tpu-deepseek-loader.h"
 #define tpu_sha256_hex tpu_ds41_sha256_hex
 #include "tpu-pylon-beacon.h"
@@ -349,6 +350,7 @@ struct HttpReq {
     std::string method;
     std::string path;
     std::string body;
+    std::string raw_headers;
 };
 
 static bool write_all_fd(int fd, const void *buf, size_t len) {
@@ -409,6 +411,7 @@ static bool read_http_request(int fd, HttpReq &req) {
     if (content_len > (16u << 20)) return false;
 
     size_t body_start = hdr_end + 4;
+    req.raw_headers = raw.substr(0, body_start);
     while (raw.size() < body_start + content_len) {
         ssize_t n = recv(fd, chunk, sizeof(chunk), 0);
         if (n < 0) {
@@ -423,13 +426,17 @@ static bool read_http_request(int fd, HttpReq &req) {
 }
 
 static void http_send_json(int fd, int status, const char *reason, const std::string &json) {
-    char hdr[512];
+    const std::string &orig = ds_tls_cors_origin();
+    char cors_hdr[384];
+    psionic_format_cors_headers(orig.c_str(), cors_hdr, sizeof(cors_hdr));
+    char hdr[768];
     int n = snprintf(hdr, sizeof(hdr),
                      "HTTP/1.1 %d %s\r\n"
                      "Content-Type: application/json; charset=utf-8\r\n"
+                     "%s"
                      "Content-Length: %zu\r\n"
                      "Connection: close\r\n\r\n",
-                     status, reason, json.size());
+                     status, reason, cors_hdr, json.size());
     if (n > 0) {
         (void)write_all_fd(fd, hdr, (size_t)n);
         (void)write_all_fd(fd, json.data(), json.size());
@@ -437,12 +444,18 @@ static void http_send_json(int fd, int status, const char *reason, const std::st
 }
 
 static bool http_begin_sse(int fd) {
-    const char *hdr =
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: text/event-stream; charset=utf-8\r\n"
-        "Cache-Control: no-cache\r\n"
-        "Connection: close\r\n\r\n";
-    return write_all_fd(fd, hdr, strlen(hdr));
+    const std::string &orig = ds_tls_cors_origin();
+    char cors_hdr[384];
+    psionic_format_cors_headers(orig.c_str(), cors_hdr, sizeof(cors_hdr));
+    char hdr[768];
+    int n = snprintf(hdr, sizeof(hdr),
+                     "HTTP/1.1 200 OK\r\n"
+                     "Content-Type: text/event-stream; charset=utf-8\r\n"
+                     "Cache-Control: no-cache\r\n"
+                     "%s"
+                     "Connection: close\r\n\r\n",
+                     cors_hdr);
+    return (n > 0) ? write_all_fd(fd, hdr, (size_t)n) : false;
 }
 
 static bool http_send_sse_data(int fd, const std::string &payload) {
@@ -465,6 +478,11 @@ struct Ds41CliCfg {
     std::string prompt;
     std::string serve_host = "127.0.0.1";
     int serve_port = 8092;
+    std::string allow_host;
+    std::string allow_origin;
+    bool zdr_mode = false;
+    int cache_ttl_sec = 0;
+    std::string cache_master_key_file;
     int max_requests = 0; /* > 0 exits cleanly after N HTTP requests */
 
     int n_layers = 40;
@@ -1643,13 +1661,37 @@ static int run_http_server(Ds41TpuEngine &eng) {
         int nodelay = 1;
         (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
+        ds_set_cors_origin("");
         HttpReq hreq;
         if (!read_http_request(cfd, hreq)) {
             close(cfd);
             continue;
         }
+        char cors_orig[256] = {0};
+        int guard_rc = psionic_check_raw_http_guard(
+            hreq.raw_headers.data(), hreq.raw_headers.size(),
+            eng.cfg.serve_host.c_str(), eng.cfg.allow_host.c_str(), eng.cfg.allow_origin.c_str(),
+            cors_orig, sizeof(cors_orig));
+        if (guard_rc < 0) {
+            ds_http_send_json(cfd, 403, "Forbidden",
+                guard_rc == -1 ? "{\"error\":{\"message\":\"forbidden Host header\",\"type\":\"permission_error\"}}"
+                               : "{\"error\":{\"message\":\"forbidden Origin header\",\"type\":\"permission_error\"}}");
+            close(cfd);
+            continue;
+        }
+        ds_set_cors_origin(cors_orig);
         if (hreq.method == "OPTIONS") {
-            ds_http_send_json(cfd, 204, "No Content", "");
+            char cors_hdr[384];
+            psionic_format_cors_headers(cors_orig, cors_hdr, sizeof(cors_hdr));
+            char resp[768];
+            int rn = snprintf(resp, sizeof(resp),
+                              "HTTP/1.1 204 No Content\r\n"
+                              "%s"
+                              "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                              "Access-Control-Allow-Headers: Content-Type, Authorization, X-Psionic-Cache-Salt\r\n"
+                              "Connection: close\r\n\r\n",
+                              cors_hdr);
+            if (rn > 0) (void)write_all_fd(cfd, resp, (size_t)rn);
             close(cfd);
             continue;
         }
@@ -1662,13 +1704,16 @@ static int run_http_server(Ds41TpuEngine &eng) {
             int64_t n_chips = tpu_pylon_chips_for_cfg(bcfg);
             bool allow = tpu_pylon_allows_inference(sev);
             bool pylon_ready = !bcfg.provider.empty() && !bcfg.model_digest.empty() && allow;
-            char j[1024];
+            int eff_ttl_sec = (eng.cfg.cache_ttl_sec > 0) ? eng.cfg.cache_ttl_sec
+                                                          : (eng.cfg.zdr_mode ? PSIONIC_DEFAULT_ZDR_TTL_S : 0);
+            char j[1152];
             snprintf(j, sizeof(j),
                      "{\"ok\":%s,\"model\":\"deepseek-v4.1-flash-1017\","
                      "\"backend\":\"psionic-tpu-zero-python\",\"device\":\"%s\","
                      "\"chip\":\"%s\",\"devices\":%lld,\"chips\":%lld,"
                      "\"tp\":%lld,\"ep\":%lld,\"routed_experts\":%lld,\"experts_per_replica\":%lld,"
                      "\"dspark\":%s,\"dspark_block_size\":%lld,\"teacher_topk\":%lld,"
+                     "\"zdr\":%s,\"cache_ttl_sec\":%d,"
                      "\"spend_state\":\"%s\",\"spend_usd_cents\":%lld,\"budget_usd_cents\":%lld,"
                      "\"pylon_ready\":%s}",
                      allow ? "true" : "false",
@@ -1683,6 +1728,8 @@ static int run_http_server(Ds41TpuEngine &eng) {
                      eng.cfg.enable_dspark ? "true" : "false",
                      (long long)eng.gcfg.dspark_block,
                      (long long)eng.gcfg.teacher_topk,
+                     eng.cfg.zdr_mode ? "true" : "false",
+                     eff_ttl_sec,
                      tpu_pylon_spend_state_str(sev.state),
                      (long long)sev.spent_cents,
                      (long long)bcfg.budget_cents,
@@ -1847,7 +1894,7 @@ static int run_http_server(Ds41TpuEngine &eng) {
                     continue;
                 }
 
-                if (!eng.cfg.dump_top128_path.empty()) {
+                if (!eng.cfg.zdr_mode && !eng.cfg.dump_top128_path.empty()) {
                     (void)append_teacher_records(eng.cfg.dump_top128_path, teacher_recs, first_dump);
                     first_dump = false;
                 }
@@ -2136,7 +2183,12 @@ int main(int argc, char **argv) {
         else if (a == "--bench") cfg.do_bench = true;
         else if (a == "--serve") cfg.do_serve = true;
         else if (a == "--host" && need(1)) cfg.serve_host = argv[++i];
+        else if (a == "--allow-host" && need(1)) cfg.allow_host = argv[++i];
+        else if (a == "--allow-origin" && need(1)) cfg.allow_origin = argv[++i];
         else if (a == "--port" && need(1)) cfg.serve_port = atoi(argv[++i]);
+        else if (a == "--zdr") { cfg.zdr_mode = true; cfg.use_cache = false; }
+        else if (a == "--cache-ttl-sec" && need(1)) cfg.cache_ttl_sec = atoi(argv[++i]);
+        else if (a == "--cache-master-key-file" && need(1)) cfg.cache_master_key_file = argv[++i];
         else if (a == "--max-requests" && need(1)) cfg.max_requests = atoi(argv[++i]);
         else if (a == "--prompt" && need(1)) cfg.prompt = argv[++i];
         else if (a == "--dump-top128-logits" && need(1)) cfg.dump_top128_path = argv[++i];
@@ -2159,6 +2211,11 @@ int main(int argc, char **argv) {
             print_usage(argv[0]);
             return 2;
         }
+    }
+
+    if (cfg.zdr_mode && !cfg.dump_top128_path.empty()) {
+        fprintf(stderr, "psionic-deepseek-tpu: --dump-top128-logits is forbidden when --zdr is enabled\n");
+        return 2;
     }
 
     if (!cfg.synthetic_smoke && !cfg.do_bench && !cfg.do_serve && cfg.prompt.empty()) {

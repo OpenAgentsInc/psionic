@@ -26,6 +26,8 @@ Q4PrefixSlot :: struct {
   has_kv_backup: bool;
   kv_live: bool;
   common_prefix: int;
+  salt_id: u64;
+  expires_at_ms: int;
 }
 
 Q4PrefixSavePlan :: struct {
@@ -56,28 +58,47 @@ q4_common_prefix_len :: (a: [] const s32, b: [] const s32) -> int #export_c #eff
   return lim;
 }
 
-q4_resident_needs_backup :: (
+q4_slot_expired :: (s: Q4PrefixSlot, now_ms: int) -> bool #export_c #effects(all) {
+  return s.expires_at_ms > 0 && now_ms >= s.expires_at_ms;
+}
+
+q4_resident_needs_backup_salted :: (
   slots: [] const Q4PrefixSlot,
   active_slots: int,
   live_pos: int,
+  live_salt_id: u64,
+  now_ms: int,
   live_matches: [] const bool
 ) -> bool #export_c #effects(all) {
   lim := ifx active_slots < slots.count then active_slots else slots.count; // mutant: equivalent (equal yields active_slots)
   if live_matches.count < lim { lim = live_matches.count; } // mutant: equivalent (equal is a no-op)
   if live_pos <= 0 || live_pos > Q4_SNAP_KV_MAX_TOKENS || lim <= 0 { return false; }
   for i: 0..<lim {
-    if slots[i].valid && slots[i].pos == live_pos && slots[i].has_kv_backup && live_matches[i] {
+    s := slots[i];
+    if s.valid && !q4_slot_expired(s, now_ms) && s.salt_id == live_salt_id &&
+       s.pos == live_pos && s.has_kv_backup && live_matches[i] {
       return false;
     }
   }
   return true;
 }
 
-q4_prefix_plan_save :: (
+q4_resident_needs_backup :: (
+  slots: [] const Q4PrefixSlot,
+  active_slots: int,
+  live_pos: int,
+  live_matches: [] const bool
+) -> bool #export_c #effects(all) {
+  return q4_resident_needs_backup_salted(slots, active_slots, live_pos, 0, 0, live_matches);
+}
+
+q4_prefix_plan_save_salted :: (
   slots: [] const Q4PrefixSlot,
   active_slots: int,
   n_tokens: int,
-  max_ctx: int
+  max_ctx: int,
+  req_salt_id: u64,
+  now_ms: int
 ) -> Q4PrefixSavePlan #export_c #effects(all) {
   lim := ifx active_slots < slots.count then active_slots else slots.count; // mutant: equivalent (equal yields active_slots)
   if lim > Q4_LRU_MAX_SLOTS { lim = Q4_LRU_MAX_SLOTS; } // mutant: equivalent (equal is a no-op)
@@ -87,7 +108,9 @@ q4_prefix_plan_save :: (
   want_kv := n_tokens <= Q4_SNAP_KV_MAX_TOKENS;
 
   for i: 0..<lim {
-    if slots[i].valid && slots[i].pos == n_tokens && slots[i].common_prefix == n_tokens {
+    s := slots[i];
+    if s.valid && !q4_slot_expired(s, now_ms) && s.salt_id == req_salt_id &&
+       s.pos == n_tokens && s.common_prefix == n_tokens {
       return Q4PrefixSavePlan.{action = Q4_LRU_ACT_EXACT, slot = i, save_kv_backup = want_kv};
     }
   }
@@ -95,7 +118,8 @@ q4_prefix_plan_save :: (
   coal := -1;
   for i: 0..<lim {
     s := slots[i];
-    if s.valid && s.pos > 0 && s.pos < n_tokens && s.common_prefix == s.pos { // mutant: equivalent (s.pos == n_tokens with s.valid && s.common_prefix == s.pos already returned Q4_LRU_ACT_EXACT above)
+    if s.valid && !q4_slot_expired(s, now_ms) && s.salt_id == req_salt_id &&
+       s.pos > 0 && s.pos < n_tokens && s.common_prefix == s.pos { // mutant: equivalent (s.pos == n_tokens with matching valid/unexpired/salt/common_prefix already returned Q4_LRU_ACT_EXACT above)
       if coal == -1 || s.pos > slots[coal].pos || (s.pos == slots[coal].pos && s.last_used > slots[coal].last_used) {
         coal = i;
       }
@@ -111,6 +135,18 @@ q4_prefix_plan_save :: (
     }
   }
 
+  exp_victim := -1;
+  for i: 0..<lim {
+    if q4_slot_expired(slots[i], now_ms) {
+      if exp_victim == -1 || slots[i].last_used < slots[exp_victim].last_used {
+        exp_victim = i;
+      }
+    }
+  }
+  if exp_victim != -1 {
+    return Q4PrefixSavePlan.{action = Q4_LRU_ACT_EVICT_LRU, slot = exp_victim, save_kv_backup = want_kv};
+  }
+
   lru := 0;
   for i: 1..<lim {
     if slots[i].last_used < slots[lru].last_used {
@@ -120,11 +156,22 @@ q4_prefix_plan_save :: (
   return Q4PrefixSavePlan.{action = Q4_LRU_ACT_EVICT_LRU, slot = lru, save_kv_backup = want_kv};
 }
 
-q4_prefix_plan_restore :: (
+q4_prefix_plan_save :: (
+  slots: [] const Q4PrefixSlot,
+  active_slots: int,
+  n_tokens: int,
+  max_ctx: int
+) -> Q4PrefixSavePlan #export_c #effects(all) {
+  return q4_prefix_plan_save_salted(slots, active_slots, n_tokens, max_ctx, 0, 0);
+}
+
+q4_prefix_plan_restore_salted :: (
   slots: [] const Q4PrefixSlot,
   active_slots: int,
   req_tokens: int,
-  min_prefix_match: int
+  min_prefix_match: int,
+  req_salt_id: u64,
+  now_ms: int
 ) -> Q4PrefixRestorePlan #export_c #effects(all) {
   min_m := ifx min_prefix_match > 1 then min_prefix_match else 1; // mutant: equivalent (min_prefix_match == 1 yields 1 in both branches)
   lim := ifx active_slots < slots.count then active_slots else slots.count; // mutant: equivalent (equal yields active_slots)
@@ -136,7 +183,8 @@ q4_prefix_plan_restore :: (
       s := slots[i];
       usable_kv := s.kv_live || s.has_kv_backup;
       usable_len := s.pos < req_tokens || s.has_logits;
-      if s.valid && s.pos >= min_m && s.pos <= req_tokens && s.common_prefix == s.pos && usable_kv && usable_len {
+      if s.valid && !q4_slot_expired(s, now_ms) && s.salt_id == req_salt_id &&
+         s.pos >= min_m && s.pos <= req_tokens && s.common_prefix == s.pos && usable_kv && usable_len {
         if best == -1 || s.pos > slots[best].pos || (s.pos == slots[best].pos && s.last_used > slots[best].last_used) {
           best = i;
         }
@@ -155,6 +203,15 @@ q4_prefix_plan_restore :: (
     need_kv_upload = !kv_live,
     preserve_resident = !kv_live
   };
+}
+
+q4_prefix_plan_restore :: (
+  slots: [] const Q4PrefixSlot,
+  active_slots: int,
+  req_tokens: int,
+  min_prefix_match: int
+) -> Q4PrefixRestorePlan #export_c #effects(all) {
+  return q4_prefix_plan_restore_salted(slots, active_slots, req_tokens, min_prefix_match, 0, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -365,4 +422,66 @@ q4_prefix_plan_restore :: (
   slots[0].kv_live = false;
   r2 := q4_prefix_plan_restore(slots[..], 4, 12200, 1);
   #assert r2.hit && r2.slot == 0 && r2.cached_tokens == 12000 + ext && r2.need_kv_upload;
+}
+
+#test "per-tenant salt_id and TTL expiry strictly isolate slots and prioritize expired-slot eviction" {
+  // Expiration boundary checks (now_ms <= 0, expires_at_ms <= 0, now == expires - 1 vs == expires)
+  s_no_ttl := Q4PrefixSlot.{valid = true, pos = 100, expires_at_ms = 0};
+  s_neg_ttl := Q4PrefixSlot.{valid = true, pos = 100, expires_at_ms = -1};
+  s_ttl := Q4PrefixSlot.{valid = true, pos = 100, expires_at_ms = 5000};
+  #assert !q4_slot_expired(s_no_ttl, 9999);
+  #assert !q4_slot_expired(s_neg_ttl, 9999);
+  #assert !q4_slot_expired(s_ttl, 0);
+  #assert !q4_slot_expired(s_ttl, -1);
+  #assert !q4_slot_expired(s_ttl, 4999);
+  #assert q4_slot_expired(s_ttl, 5000);
+  #assert q4_slot_expired(s_ttl, 5001);
+  s_min_ttl := Q4PrefixSlot.{valid = true, pos = 100, has_logits = true, has_kv_backup = true, common_prefix = 100, expires_at_ms = 1};
+  #assert q4_slot_expired(s_min_ttl, 1);
+  // Unsalted wrappers pass now_ms = 0, so expires_at_ms = 1 is NOT treated as expired
+  one_s := [1] Q4PrefixSlot.[s_min_ttl];
+  one_m := [1] bool.[true];
+  #assert !q4_resident_needs_backup(one_s[..], 1, 100, one_m[..]);
+  #assert q4_prefix_plan_save(one_s[..], 1, 100, 4096).action == Q4_LRU_ACT_EXACT;
+  #assert q4_prefix_plan_restore(one_s[..], 1, 100, 1).hit;
+
+  slots: [4] Q4PrefixSlot;
+  slots[0] = Q4PrefixSlot.{valid = true, pos = 4096, last_used = 100, has_logits = true, has_kv_backup = true, kv_live = true, common_prefix = 4096, salt_id = 111, expires_at_ms = 5000};
+  slots[1] = Q4PrefixSlot.{valid = true, pos = 4096, last_used = 90,  has_logits = true, has_kv_backup = true, kv_live = false, common_prefix = 4096, salt_id = 222, expires_at_ms = 2000};
+  slots[2] = Q4PrefixSlot.{valid = true, pos = 4096, last_used = 80,  has_logits = true, has_kv_backup = true, kv_live = false, common_prefix = 4096, salt_id = 333, expires_at_ms = 2000};
+  slots[3] = Q4PrefixSlot.{valid = true, pos = 200,  last_used = 5,   has_logits = true, has_kv_backup = true, kv_live = false, common_prefix = 0,    salt_id = 444, expires_at_ms = 9000};
+  m_all := [4] bool.[true, true, true, true];
+
+  // Same tenant before TTL hits; different tenant misses; same tenant at/after TTL misses!
+  #assert q4_prefix_plan_restore_salted(slots[..], 4, 4096, 1, 111, 4999).hit;
+  #assert q4_prefix_plan_restore_salted(slots[..], 4, 4096, 1, 111, 4999).slot == 0;
+  #assert !q4_prefix_plan_restore_salted(slots[..], 4, 4096, 1, 999, 4999).hit;
+  #assert !q4_prefix_plan_restore_salted(slots[..], 4, 4096, 1, 111, 5000).hit;
+
+  // Resident backup guard respects salt_id and TTL expiry
+  #assert !q4_resident_needs_backup_salted(slots[..], 4, 4096, 111, 4999, m_all[..]);
+  #assert q4_resident_needs_backup_salted(slots[..], 4, 4096, 999, 4999, m_all[..]);
+  #assert q4_resident_needs_backup_salted(slots[..], 4, 4096, 111, 5000, m_all[..]);
+
+  // Save: Tenant 999 cannot EXACT-match or COALESCE into Tenant 111's identical prefix!
+  // Furthermore, at now_ms = 3000, slots 1 and 2 are expired (expires=2000 <= 3000) while slot 3
+  // has lower last_used=5 (expires=9000): expired slots are evicted BEFORE live slot 3, picking
+  // oldest expired slot (slot 2 last_used=80 < slot 1 last_used=90)!
+  ps_exact_ok := q4_prefix_plan_save_salted(slots[..], 4, 4096, 8192, 111, 3000);
+  #assert ps_exact_ok.action == Q4_LRU_ACT_EXACT && ps_exact_ok.slot == 0;
+  ps_coal_ok := q4_prefix_plan_save_salted(slots[..], 4, 4200, 8192, 111, 3000);
+  #assert ps_coal_ok.action == Q4_LRU_ACT_COALESCE && ps_coal_ok.slot == 0;
+
+  ps_cross_ex := q4_prefix_plan_save_salted(slots[..], 4, 4096, 8192, 999, 3000);
+  #assert ps_cross_ex.action == Q4_LRU_ACT_EVICT_LRU && ps_cross_ex.slot == 2;
+  ps_cross_coal := q4_prefix_plan_save_salted(slots[..], 4, 4200, 8192, 999, 3000);
+  #assert ps_cross_coal.action == Q4_LRU_ACT_EVICT_LRU && ps_cross_coal.slot == 2;
+
+  // Equal last_used among expired slots keeps earlier expired slot (slot 1 over slot 2), and slot 0 when expired
+  slots[2].last_used = 90;
+  #assert q4_prefix_plan_save_salted(slots[..], 4, 4200, 8192, 999, 3000).slot == 1;
+  slots[0].expires_at_ms = 2000;
+  slots[0].last_used = 70;
+  #assert q4_prefix_plan_save_salted(slots[..], 4, 4200, 8192, 111, 3000).action == Q4_LRU_ACT_EVICT_LRU;
+  #assert q4_prefix_plan_save_salted(slots[..], 4, 4200, 8192, 111, 3000).slot == 0;
 }

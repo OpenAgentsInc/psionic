@@ -322,6 +322,17 @@ static inline void qwen4_ws_drafter_clear_workspace(Qwen4WorkspaceDrafter *d) {
     qwen4_ws_drafter_rebuild_all(d);
 }
 
+static inline void qwen4_ws_drafter_clear_session_secure(Qwen4WorkspaceDrafter *d) {
+    if (!d || !d->tab4) return;
+    if (d->session_tokens && d->session_len > 0) {
+        volatile uint8_t *vp = (volatile uint8_t *)d->session_tokens;
+        size_t nb = (size_t)d->session_len * sizeof(int32_t);
+        for (size_t i = 0; i < nb; i++) vp[i] = 0u;
+    }
+    d->session_len = 0;
+    qwen4_ws_drafter_rebuild_all(d);
+}
+
 static inline void qwen4_ws_drafter_ingest_workspace_tokens(Qwen4WorkspaceDrafter *d,
                                                             const int32_t *tokens, int n_tokens) {
     if (!d || !d->ws_tokens || !tokens || n_tokens <= 0) return;
@@ -470,7 +481,10 @@ static inline int qwen4_ws_drafter_propose(const Qwen4WorkspaceDrafter *d,
    Backends may provide strong definitions; qwen4-serve provides weak default fallbacks so
    unmodified qwen4-metal.c / qwen4-cuda.c link cleanly across macOS, Linux, and Windows. */
 void qwen4_session_set_ws_drafter(Qwen4Session *s, const Qwen4WorkspaceDrafter *d);
+void qwen4_session_set_cache_policy(Qwen4Session *s, uint64_t req_salt_id, int64_t now_ms, int64_t ttl_ms, int zdr_mode);
+int  qwen4_prefix_sweep_expired(Qwen4Session *s, int64_t now_ms);
 int  qwen4_prefix_save_file(Qwen4Session *s, const int32_t *tokens, int n_tokens, const char *path);
+int  qwen4_prefix_load_bytes(Qwen4Session *s, const uint8_t *data, size_t len, int32_t **out_tokens, int *out_n_tokens);
 int  qwen4_prefix_load_mmap(Qwen4Session *s, const char *path, int32_t **out_tokens, int *out_n_tokens);
 
 #endif /* PSIONIC_QWEN4_ENGINE_H */

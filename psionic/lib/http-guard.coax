@@ -1,0 +1,274 @@
+// Authority HTTP loopback Host & Origin admission policy (Issue #1193 / IR1).
+// Blocks DNS-rebinding attacks on Host headers and cross-origin browser CSRF
+// via Origin headers across Psionic's local & Pylon HTTP/SSE servers.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/http-guard.coax
+//   ./coax/bin/coax mutate psionic/lib/http-guard.coax --changed origin/main
+#authority;
+
+HG_MAX_PORT :: 65535;
+
+#test "port parser admits canonical 1..65535 and refuses empty, leading zero, non-digits, and >65535" {
+  #assert hg_port_ok("1");
+  #assert hg_port_ok("80");
+  #assert hg_port_ok("8091");
+  #assert hg_port_ok("65535");
+  #assert !hg_port_ok("");
+  #assert !hg_port_ok("0");
+  #assert !hg_port_ok("080");
+  #assert !hg_port_ok("65536");
+  #assert !hg_port_ok("9999999999999999999999999");
+  #assert !hg_port_ok("80a");
+  #assert !hg_port_ok("/80");
+  #assert !hg_port_ok(":80");
+  #assert !hg_port_ok(" 80");
+}
+
+#test "ASCII helpers check control bytes and case-insensitive equality/prefixes" {
+  #assert hg_clean_ascii("");
+  #assert hg_clean_ascii("localhost:8091");
+  #assert hg_clean_ascii("~");
+  #assert !hg_clean_ascii("local host");
+  #assert !hg_clean_ascii("local\thost");
+  #assert !hg_clean_ascii("local\r\nhost");
+  del_buf := [1] u8.[127];
+  hi_buf  := [1] u8.[128];
+  bang_buf := [1] u8.[33];
+  #assert hg_clean_ascii(cast(string) bang_buf[..]);
+  #assert !hg_clean_ascii(cast(string) del_buf[..]);
+  #assert !hg_clean_ascii(cast(string) hi_buf[..]);
+
+  #assert hg_lower(64) == 64 && hg_lower(65) == 97 && hg_lower(90) == 122 && hg_lower(91) == 91;
+  #assert hg_eq_ci("LocalHost", "localhost");
+  #assert hg_eq_ci("AZaz09.-", "azaz09.-");
+  #assert !hg_eq_ci("xocalhost", "localhost");
+  #assert !hg_eq_ci("localhost", "localhosts");
+  #assert !hg_eq_ci("localhos@", "localhost");
+  #assert !hg_eq_ci("[::1]", "{::1}");
+
+  #assert hg_starts_ci("HTTPS://localhost", "https://");
+  #assert !hg_starts_ci("xttps://localhost", "https://");
+  #assert !hg_starts_ci("http://", "https://");
+  #assert !hg_starts_ci("ht", "http://");
+}
+
+#test "Host header guard admits loopback, Docker bridge, and explicit bind/allow hosts while refusing DNS rebinding" {
+  #assert hg_host_ok("", "127.0.0.1", "");
+  #assert hg_host_ok("localhost", "127.0.0.1", "");
+  #assert hg_host_ok("LOCALHOST:8091", "127.0.0.1", "");
+  #assert hg_host_ok("127.0.0.1", "127.0.0.1", "");
+  #assert hg_host_ok("127.0.0.1:65535", "127.0.0.1", "");
+  #assert hg_host_ok("[::1]", "127.0.0.1", "");
+  #assert hg_host_ok("[::1]:8091", "127.0.0.1", "");
+  #assert hg_host_ok("host.docker.internal:8091", "127.0.0.1", "");
+  #assert hg_host_ok("GATEWAY.DOCKER.INTERNAL", "127.0.0.1", "");
+
+  // Explicit non-wildcard bind_host and allow_host (including single-char & bracketed IPv6)
+  #assert hg_host_ok("10.0.4.12:8092", "10.0.4.12", "");
+  #assert hg_host_ok("pylon.example.com:443", "0.0.0.0", "pylon.example.com");
+  #assert hg_host_ok("[fd00::1]:8092", "fd00::1", "");
+  #assert hg_host_ok("[fd00::2]:8092", "0.0.0.0", "fd00::2");
+  #assert hg_host_ok("[fd00::3]:8092", "0.0.0.0", "[fd00::3]");
+  #assert hg_host_ok("[a]:8092", "0.0.0.0", "a");
+  #assert hg_host_ok("[\\a]:8092", "0.0.0.0", "\\a");
+  #assert !hg_host_ok("axb:8092", "x", "x");
+  #assert !hg_host_ok("[[a]:8092", "0.0.0.0", "[a]");
+  #assert !hg_host_ok("[::1", "0.0.0.0", "[::");
+  #assert !hg_host_ok("[]a]", "0.0.0.0", "[]a]");
+
+  // Wildcard bind hosts must NOT become allowed Host headers
+  #assert !hg_host_ok("0.0.0.0:8091", "0.0.0.0", "");
+  #assert !hg_host_ok("[::]:8091", "::", "");
+  #assert !hg_host_ok("[::]:8091", "[::]", "");
+  #assert !hg_host_ok("::", "::", "");
+
+  // DNS rebinding, malformed ports, control chars, and bracket tricks refused
+  #assert !hg_host_ok("evil.example", "127.0.0.1", "");
+  #assert !hg_host_ok("evil.example:8091", "127.0.0.1", "");
+  #assert !hg_host_ok("127.0.0.1.evil.example", "127.0.0.1", "");
+  #assert !hg_host_ok("localhost.evil.example:8091", "127.0.0.1", "");
+  #assert !hg_host_ok("localhost:", "127.0.0.1", "");
+  #assert !hg_host_ok("localhost:0", "127.0.0.1", "");
+  #assert !hg_host_ok("localhost:65536", "127.0.0.1", "");
+  #assert !hg_host_ok("localhost:80:80", "127.0.0.1", "");
+  #assert !hg_host_ok(":8091", ":8091", ":8091");
+  #assert !hg_host_ok("a:8091", "127.0.0.1", "");
+  #assert hg_host_ok("a:8091", "0.0.0.0", "a");
+  #assert !hg_host_ok("[::1", "127.0.0.1", "");
+  #assert !hg_host_ok("[", "127.0.0.1", "[");
+  #assert !hg_host_ok("[]", "127.0.0.1", "[]");
+  #assert !hg_host_ok("[]", "127.0.0.1", "");
+  #assert !hg_host_ok("[::1]evil", "127.0.0.1", "");
+  #assert !hg_host_ok("[::1]:", "127.0.0.1", "");
+  #assert !hg_host_ok("[::1]:70000", "127.0.0.1", "");
+  #assert !hg_host_ok("[::2]:8091", "127.0.0.1", "");
+  #assert !hg_host_ok("localhost:8091 ", "127.0.0.1", "");
+}
+
+#test "Origin header guard admits empty, loopback HTTP/S, Desktop schemes, and explicit allow_origin while refusing web CSRF and null" {
+  #assert hg_origin_ok("", "");
+  #assert hg_origin_ok("http://localhost", "");
+  #assert hg_origin_ok("http://LOCALHOST:3000", "");
+  #assert hg_origin_ok("https://127.0.0.1:5173", "");
+  #assert hg_origin_ok("http://[::1]:8080", "");
+  #assert hg_origin_ok("https://[::1]", "");
+  #assert hg_origin_ok("openagents://a", "");
+  #assert hg_origin_ok("app://.", "");
+  #assert hg_origin_ok("tauri://a", "");
+  #assert hg_origin_ok("file://", "");
+  #assert hg_origin_ok("FILE:///Users/dev/index.html", "");
+
+  // Explicit allow_origin exact match
+  #assert hg_origin_ok("https://console.openagents.com", "https://console.openagents.com");
+  #assert !hg_origin_ok("https://console.openagents.com", "https://other.openagents.com");
+
+  // Refusals: remote origins, 1-char junk, sandboxed null, trailing slash/path/userinfo, empty schemes, bad chars
+  #assert !hg_origin_ok("x", "");
+  #assert !hg_origin_ok("null", "");
+  #assert !hg_origin_ok("NULL", "");
+  #assert !hg_origin_ok("https://evil.example", "");
+  #assert !hg_origin_ok("http://evil.example:8091", "");
+  #assert !hg_origin_ok("http://a", "");
+  #assert !hg_origin_ok("http://host.docker.internal:8091", "");
+  #assert !hg_origin_ok("http://localhost/path", "");
+  #assert !hg_origin_ok("http://localhost?q=1", "");
+  #assert !hg_origin_ok("http://localhost#frag", "");
+  #assert !hg_origin_ok("http://localhost@evil.example", "");
+  #assert !hg_origin_ok("http://localhost\\evil.example", "");
+  #assert !hg_origin_ok("http://", "");
+  #assert !hg_origin_ok("https://", "");
+  #assert !hg_origin_ok("openagents://", "");
+  #assert !hg_origin_ok("app://", "");
+  #assert !hg_origin_ok("tauri://", "");
+  #assert !hg_origin_ok("file:/", "");
+  #assert !hg_origin_ok("http://localhost:0", "");
+  #assert !hg_origin_ok("http://localhost:65536", "");
+  #assert !hg_origin_ok("http://localhost :3000", "");
+  #assert !hg_origin_ok("http://localhost\r\nX-Injected: 1", "");
+}
+
+hg_lower :: (b: u8) -> u8 #effects(all) {
+  if b >= 65 && b <= 90 { return b + 32; }
+  return b;
+}
+
+hg_clean_ascii :: (s: string) -> bool #effects(all) {
+  for i: 0..<s.count {
+    b := s[i];
+    if b <= 32 || b >= 127 { return false; }
+  }
+  return true;
+}
+
+hg_eq_ci :: (a: string, b: string) -> bool #effects(all) {
+  if a.count != b.count { return false; }
+  for i: 0..<a.count {
+    if hg_lower(a[i]) != hg_lower(b[i]) { return false; }
+  }
+  return true;
+}
+
+hg_starts_ci :: (s: string, prefix: string) -> bool #effects(all) {
+  if s.count < prefix.count { return false; }
+  for i: 0..<prefix.count {
+    if hg_lower(s[i]) != hg_lower(prefix[i]) { return false; }
+  }
+  return true;
+}
+
+hg_port_ok :: (s: string) -> bool #export_c #effects(all) {
+  if s.count <= 0 || s[0] == 48 { return false; } // empty or leading '0' refused
+  acc := 0;
+  for i: 0..<s.count {
+    b := s[i];
+    if b < 48 || b > 57 { return false; }
+    acc = acc * 10 + cast(int)(b - 48);
+    if acc > HG_MAX_PORT { return false; }
+  }
+  return true;
+}
+
+hg_is_wildcard_bind :: (b: string) -> bool #effects(all) {
+  return b.count == 0 || b == "0.0.0.0" || b == "::" || hg_eq_ci(b, "[::]");
+}
+
+hg_match_custom_host :: (host_core: string, bracketed: bool, custom: string) -> bool #effects(all) {
+  if hg_is_wildcard_bind(custom) { return false; }
+  if hg_eq_ci(host_core, custom) { return true; }
+  if bracketed && custom[0] != 91 {
+    return hg_eq_ci(host_core[1 ..< host_core.count - 1], custom);
+  }
+  return false;
+}
+
+hg_split_host_port :: (h: string, allow_docker: bool, bind_host: string, allow_host: string) -> bool #effects(all) {
+  if h.count == 0 || !hg_clean_ascii(h) { return false; }
+  if h[0] == 91 { // '['
+    close_idx := 1;
+    for i: 1..<h.count {
+      if h[i] == 93 { // ']'
+        close_idx = i;
+        break;
+      }
+    }
+    if close_idx == 1 { return false; }
+    core := h[0 ..< close_idx + 1];
+    if close_idx + 1 < h.count {
+      if h[close_idx + 1] != 58 { return false; } // ':'
+      if !hg_port_ok(h[close_idx + 2 ..< h.count]) { return false; }
+    }
+    if core == "[::1]" { return true; }
+    if hg_match_custom_host(core, true, bind_host) { return true; }
+    if hg_match_custom_host(core, true, allow_host) { return true; }
+    return false;
+  }
+
+  colon := -1;
+  for i: 0..<h.count {
+    if h[i] == 58 { // ':'
+      colon = i;
+      break;
+    }
+  }
+  core := h;
+  if colon >= 0 {
+    if colon == 0 { return false; }
+    if !hg_port_ok(h[colon + 1 ..< h.count]) { return false; }
+    core = h[0 ..< colon];
+  }
+  if core == "127.0.0.1" || hg_eq_ci(core, "localhost") { return true; }
+  if allow_docker && (hg_eq_ci(core, "host.docker.internal") || hg_eq_ci(core, "gateway.docker.internal")) {
+    return true;
+  }
+  if hg_match_custom_host(core, false, bind_host) { return true; }
+  if hg_match_custom_host(core, false, allow_host) { return true; }
+  return false;
+}
+
+hg_host_ok :: (host_hdr: string, bind_host: string, allow_host: string) -> bool #export_c #effects(all) {
+  if host_hdr.count == 0 { return true; }
+  return hg_split_host_port(host_hdr, true, bind_host, allow_host);
+}
+
+hg_origin_ok :: (origin_hdr: string, allow_origin: string) -> bool #export_c #effects(all) {
+  if origin_hdr.count == 0 { return true; }
+  if !hg_clean_ascii(origin_hdr) { return false; }
+  if origin_hdr == allow_origin { return true; }
+  if hg_eq_ci(origin_hdr, "null") { return false; }
+
+  if hg_starts_ci(origin_hdr, "openagents://") { return origin_hdr.count > 13; }
+  if hg_starts_ci(origin_hdr, "app://") { return origin_hdr.count > 6; }
+  if hg_starts_ci(origin_hdr, "tauri://") { return origin_hdr.count > 8; }
+  if hg_starts_ci(origin_hdr, "file://") { return true; }
+
+  rest := "";
+  if hg_starts_ci(origin_hdr, "http://") {
+    rest = origin_hdr[7 ..< origin_hdr.count];
+  } else if hg_starts_ci(origin_hdr, "https://") {
+    rest = origin_hdr[8 ..< origin_hdr.count];
+  } else {
+    return false;
+  }
+  return hg_split_host_port(rest, false, "", "");
+}
