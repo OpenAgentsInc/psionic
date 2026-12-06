@@ -53,29 +53,40 @@ def build_opencode_config(
     container_base_url: str, model_id: str, reasoning_effort: str, session_id: str, capture_jsonl: str | None = None
 ) -> dict[str, Any]:
     clean_model = model_id.split("/", 1)[-1]
-    headers = {"X-OpenCode-Session-Id": session_id, "X-Psionic-Reasoning-Effort": reasoning_effort}
+    headers = {
+        "X-OpenCode-Session-Id": session_id, "X-Psionic-Job-Session": session_id,
+        "X-Psionic-Reasoning-Effort": reasoning_effort,
+    }
     if capture_jsonl:
         headers["X-Psionic-Capture-Session"] = session_id
         headers["X-Psionic-Capture-Target"] = Path(capture_jsonl).name
     eff = {"reasoningEffort": reasoning_effort, "reasoning_effort": reasoning_effort}
+    base_eff = {"reasoningEffort": "auto", "reasoning_effort": "auto"} if reasoning_effort != "off" else dict(eff)
     prov = {
         "npm": "@ai-sdk/openai-compatible", "name": "Psionic OpenAI Server",
         "options": {"baseURL": container_base_url, "apiKey": "{env:OPENAI_API_KEY}", "headers": headers},
-        "models": {clean_model: {"name": clean_model, "options": dict(eff), "variants": {reasoning_effort: dict(eff)}}},
+        "models": {clean_model: {
+            "name": clean_model, "tool_call": True, "reasoning": True,
+            "limit": {"context": 65536, "output": 16384},
+            "options": base_eff, "variants": {reasoning_effort: dict(eff)},
+        }},
     }
-    return {"$schema": "https://opencode.ai/config.json", "model": f"psionic/{clean_model}", "provider": {"psionic": prov}}
+    return {
+        "$schema": "https://opencode.ai/config.json", "model": f"psionic/{clean_model}",
+        "lsp": False, "autoupdate": False, "share": "disabled", "provider": {"psionic": prov},
+    }
 
 
 def build_harbor_cmd(
     harbor_bin: str, *, dataset: str, task_path: str | None, harness: str, model_id: str,
     container_base_url: str, allow_host: str | None, opencode_cfg: dict[str, Any], reasoning_effort: str,
     jobs: int, task_filters: list[str], limit: int | None, jobs_dir: str, job_name: str,
-    dry_run_print_config: bool = False,
+    agent_timeout_multiplier: float | None = None, dry_run_print_config: bool = False,
 ) -> list[str]:
     clean_model = model_id.split("/", 1)[-1]
     selector = f"psionic/{clean_model}" if harness == "opencode" else clean_model
     cmd = [
-        harbor_bin, "run", "-a", harness, "-m", selector, "--base-url", container_base_url,
+        harbor_bin, "run", "-y", "-a", harness, "-m", selector, "--base-url", container_base_url,
         "--api-format", "openai_chat_completions", "-n", str(jobs), "-o", jobs_dir, "--job-name", job_name,
     ]
     cmd.extend(["-p", task_path] if task_path else ["-d", dataset])
@@ -83,8 +94,11 @@ def build_harbor_cmd(
         cmd.extend(["--allow-agent-host", allow_host])
     if reasoning_effort:
         cmd.extend(["--effort", reasoning_effort])
+    if agent_timeout_multiplier is not None:
+        cmd.extend(["--agent-timeout-multiplier", str(agent_timeout_multiplier)])
     if harness == "opencode":
-        cmd.extend(["--ak", f"opencode_config={json.dumps({'provider': opencode_cfg['provider']}, separators=(',', ':'))}"])
+        overlay = {k: opencode_cfg[k] for k in ("provider", "lsp", "autoupdate", "share") if k in opencode_cfg}
+        cmd.extend(["--ak", f"opencode_config={json.dumps(overlay, separators=(',', ':'))}"])
     for tf in task_filters:
         cmd.extend(x for p in tf.split(",") if p.strip() for x in ("-i", p.strip()))
     if limit is not None and limit > 0:
@@ -110,18 +124,47 @@ def _infer_category(task_name: str) -> int:
     return next((i for i, tag in enumerate(CATEGORY_BUCKETS[:-1]) if tag in low), len(CATEGORY_BUCKETS) - 1)
 
 
-def _load_capture_turns(capture_jsonl: str | None) -> tuple[dict[str, int], int]:
+def _resolve_capture_path(capture_jsonl: str | None) -> Path | None:
+    if not capture_jsonl:
+        return None
+    p = Path(capture_jsonl)
+    return (p / "traces.jsonl") if p.is_dir() else (p if p.is_file() else None)
+
+
+def _load_capture_turns(capture_jsonl: str | None) -> tuple[dict[str, int], dict[str, dict[str, int]], int]:
     by_session: dict[str, int] = {}
+    stats_by_sid: dict[str, dict[str, int]] = {}
+    raw_by_sid: dict[str, list[dict[str, Any]]] = {}
     total = 0
-    if capture_jsonl and Path(capture_jsonl).is_file():
-        for line in Path(capture_jsonl).read_text(encoding="utf-8").splitlines():
+    cap_file = _resolve_capture_path(capture_jsonl)
+    if cap_file and cap_file.is_file():
+        for line in cap_file.read_text(encoding="utf-8").splitlines():
             if line.strip():
                 rec = json.loads(line)
-                sid = str(rec.get("session_id") or rec.get("x_opencode_session_id") or "")
                 total += 1
+                if rec.get("aborted") is True:
+                    continue
+                sid = str(rec.get("session_id") or rec.get("x_opencode_session_id") or "")
                 if sid:
-                    by_session[sid] = by_session.get(sid, 0) + 1
-    return by_session, total
+                    raw_by_sid.setdefault(sid, []).append(rec)
+    for sid, recs in raw_by_sid.items():
+        has_non_off = any(r.get("reasoning_effort") not in (None, "off") for r in recs)
+        has_tools_prompt = any(int(r.get("prompt_tokens") or 0) >= 4096 for r in recs)
+        agent_recs = [
+            r for r in recs
+            if not (r.get("schema") == "psionic.training_trace.v1" and (
+                (has_non_off and r.get("reasoning_effort") == "off") or
+                (not has_non_off and has_tools_prompt and int(r.get("prompt_tokens") or 0) < 3072)
+            ))
+        ]
+        by_session[sid] = len(agent_recs)
+        stats_by_sid[sid] = {
+            "prompt_tokens": sum(int(r.get("prompt_tokens") or 0) for r in agent_recs),
+            "cached_tokens": sum(int(r.get("cached_tokens") or 0) for r in agent_recs),
+            "completion_tokens": sum(int(r.get("completion_tokens") or 0) for r in agent_recs),
+            "think_tokens": sum(int(r.get("think_tokens") or 0) for r in agent_recs),
+        }
+    return by_session, stats_by_sid, total
 
 
 def parse_harbor_job(
@@ -139,7 +182,7 @@ def parse_harbor_job(
         if isinstance(tr, dict) and tr.get("trial_name"):
             trials_by_name.setdefault(str(tr["trial_name"]), tr)
 
-    cap_by_sid, cap_total = _load_capture_turns(capture_jsonl)
+    cap_by_sid, cap_stats_by_sid, cap_total = _load_capture_turns(capture_jsonl)
     base_map = {t["task_name"]: t for t in (baseline_receipt or {}).get("tasks", []) if "task_name" in t}
     tasks_out: list[dict[str, Any]] = []
     passed = failed = unscorable = atif_found = atif_mismatches = 0
@@ -183,15 +226,19 @@ def parse_harbor_job(
         dur = dur if dur > 0.0 else (agent_sec + ver_sec)
         durations.append(dur)
         ar = tr.get("agent_result") if isinstance(tr.get("agent_result"), dict) else {}
+        cs = cap_stats_by_sid.get(trial_sid, {})
+        in_tok = cs.get("prompt_tokens") or ar.get("n_input_tokens") or 0
+        ca_tok = cs.get("cached_tokens") or ar.get("n_cache_tokens") or 0
+        out_tok = cs.get("completion_tokens") or ar.get("n_output_tokens") or 0
         passed += int(status == "passed")
         failed += int(status == "failed")
         unscorable += int(status == "unscorable")
         tasks_out.append({
-            "task_name": task_name, "trial_name": trial_name, "category": _infer_category(task_name), "status": status,
+            "task_name": task_name, "trial_name": trial_name, "session_id": trial_sid, "category": _infer_category(task_name), "status": status,
             "reward": reward_val, "cand_pass": status == "passed", "unscorable": status == "unscorable",
             "unscorable_reason": unscorable_reason, "duration_sec": round(dur, 4), "agent_exec_sec": round(agent_sec, 4),
             "verifier_sec": round(ver_sec, 4), "atif_agent_steps": atif_steps, "captured_turns": cap_turns,
-            "input_tokens": ar.get("n_input_tokens") or 0, "cached_tokens": ar.get("n_cache_tokens") or 0, "output_tokens": ar.get("n_output_tokens") or 0,
+            "input_tokens": in_tok, "cached_tokens": ca_tok, "output_tokens": out_tok, "think_tokens": cs.get("think_tokens", 0),
         })
 
     scorable, total, sd = passed + failed, passed + failed + unscorable, sorted(durations)
@@ -285,6 +332,7 @@ def main(argv: list[str] | None = None) -> int:
         (("--jobs",), {"type": int, "default": 2, "help": "Concurrent Harbor trials (-n)"}),
         (("--task-filter",), {"action": "append", "default": [], "help": "Task glob filter (-i)"}),
         (("--limit",), {"type": int, "default": None, "help": "Maximum tasks (-l)"}),
+        (("--agent-timeout-multiplier",), {"type": float, "default": None, "help": "Harbor agent timeout multiplier"}),
         (("--reasoning-effort",), {"default": "high", "choices": ("off", "low", "medium", "high", "xhigh")}),
         (("--session-id",), {"default": None, "help": "Explicit X-OpenCode-Session-Id header"}),
         (("--capture-jsonl",), {"default": None, "help": "Psionic --capture-jsonl trace file"}),
@@ -327,6 +375,7 @@ def main(argv: list[str] | None = None) -> int:
                 container_base_url=container_url, allow_host=allow_host, opencode_cfg=oc_cfg,
                 reasoning_effort=args.reasoning_effort, jobs=args.jobs, task_filters=args.task_filter,
                 limit=args.limit, jobs_dir=args.jobs_dir, job_name=job_name,
+                agent_timeout_multiplier=args.agent_timeout_multiplier,
             )
             subprocess.run(cmd, env={**os.environ, "OPENAI_API_KEY": os.environ.get("OPENAI_API_KEY", "psionic-local"), "OPENCODE_CONFIG": str(cfg_file)}, check=False)
         receipt = parse_harbor_job(Path(args.jobs_dir) / job_name, session_id=sid, capture_jsonl=args.capture_jsonl, strict_atif_parity=args.strict_atif_parity, baseline_receipt=base_rec)

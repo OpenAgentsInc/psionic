@@ -86,3 +86,44 @@ Every task in [`oa_shootout_v1.py`](../../tests/oa_shootout_v1.py) is graded by 
 2. **Targeted Execution-Verified Rejection-Sampling Teachers (`Stream 3` / Coax, Formal Specs, & Low-Level Quantization Kernels):**
    - **`Amazon-FMR/Ergo 1.1T` (`v6e-64` Spot, `$4.31` / 12 tasks):** Best zero-shot Coax generator (**`3/3` = `100%` on `coax_formal` at `189.73 tok/s`**). Use strictly as an **execution-filtered `.coax` & patch generator** (`./coax/bin/coax test` + `coax mutate`), then re-synthesize concise native `<think>` traces via `Qwen4` privileged self-distillation.
    - **`deepseek-ai/DeepSeek-V4.1-Flash-1017` (MIT, `v5litepod-64` Spot at `$23.04/hr`, `$3.52` / 12 tasks):** Permissive **MIT** backup teacher for execution-filtered C11/Python/Coax code curation (`100%` pass rate when `reasoning_effort` bounds `<think>` below `max_tokens`, solving `c11_mxfp4_dot` where `Ergo` truncated); always pass explicit `reasoning_effort: "medium"` (or `max_tokens >= 8192`) when harvesting trajectories, and never train `Qwen4` on raw DSML `<｜DSML｜ parameter>` tool syntax.
+
+---
+
+## 6. `HEAD` (`107846c4`) Re-Test: `#1178` Wave 2B Metal Acceleration + `#1182` (`P0B`) `<think>` Budget Closer
+
+Re-evaluated [`oa_shootout_v1.py`](../../tests/oa_shootout_v1.py) (`--reasoning-effort high` and `--reasoning-effort medium`, `max_tokens = 3072`, `stream = true`, `temperature = 0.0`) against `HEAD` `psionic-qwen4-serve` booted with `--ctx-size 65536 --mtp mtp-Qwen4-35B-A3B-Q4_K_M.gguf --capture-jsonl` (`23,218 MiB` unified GPU via `kv_q8` + `30` GDN recurrent layers, `13,428 MiB` host-`mmap` PLE, `4` × `32K` LRU prefix-cache slots, `MTP K=2`):
+
+| Metric | Pre-Wave-2B `Qwen4` (`32K` BF16 KV, implicit effort) | `HEAD` `Qwen4` (`65K` `kv_q8`, `--reasoning-effort high`) | `HEAD` `Qwen4` (`65K` `kv_q8`, `--reasoning-effort medium`) | `HEAD` Union (`high ∪ medium`) |
+| --- | --- | --- | --- | --- |
+| **Overall `pass@1` (`temp=0.0`)** | `10 / 12` (`83.3%`) | `6 / 12` (`50.0%`) | **`9 / 12` (`75.0%`)** | **`10 / 12` (`83.3%`; `11 / 12` w/ `32K` BF16)** |
+| **Cat 1: `c11_systems`** | `3 / 3` (`100%`) | `2 / 3` (`66.7%`) | **`3 / 3` (`100%`)** | **`3 / 3` (`100%`)** |
+| **Cat 2: `tool_agentic`** | `3 / 3` (`100%`) | **`3 / 3` (`100%`)** | `2 / 3` (`66.7%`) | **`3 / 3` (`100%`)** |
+| **Cat 3: `algos_py`** | `2 / 3` (`66.7%`) | `1 / 3` (`33.3%`) | `2 / 3` (`66.7%`) | `2 / 3` (`66.7%`) |
+| **Cat 4: `coax_formal`** | `2 / 3` (`66.7%`) | `0 / 3` (`0%`) | **`2 / 3` (`66.7%`, solves `coax_spend_guard`!)** | `2 / 3` (`66.7%`; **`3 / 3`** across `BF16 ∪ P0B`) |
+| **Median Turn-1 TTFT** | `738.64 ms` | **`459.01 ms`** (`1.61×` faster) | **`426.50 ms`** (**`1.73×` faster**) | — |
+| **Turn-2 Cached TTFT (`tool_agentic`)** | `663.9–851.5 ms` | **`198.7–224.4 ms`** (**`3.5×` faster**) | **`192.1–205.7 ms`** (**`3.6×` faster**) | — |
+| **Mean Decode Throughput** | `48.17 tok/s` (`60.23` peak) | **`57.46 tok/s`** (`+19.3%`, `66.41` peak) | **`79.53 tok/s`** (`68.91` C11 peak; `298.65` XML-skip burst) | — |
+| **Total Reasoning / Completion Tokens** | `10,977 / 16,457` (`66.7%`) | `14,142 / 19,643` (`72.0%`) | **`8,309 / 14,750` (`56.3%`, `0` length truncations)** | — |
+| **Markup Leakage** | `0 / 15` (`0%`) | **`0 / 15` (`0%`)** | **`0 / 14` (`0%`)** | **`0%`** |
+
+### Per-Task `HEAD` (`Wave 2B + P0B`) Breakdown
+
+| Task ID | Pre-Wave-2B (`32K`) | `HEAD` `effort=high` (`think_budget=3005`) | `HEAD` `effort=medium` (`think_budget=1024`) | Key `Wave 2B + P0B` Observation |
+| --- | --- | --- | --- | --- |
+| `c11_bf16_rne` | **PASS** (`912.9 ms` / `60.23`) | **PASS** (`472.9 ms` / `66.11` / `969` rtok) | **PASS** (`426.5 ms` / `63.19` / `1,025` rtok) | `P0B` closed `</think>` at `1,025` tok on `medium`; `1.93×`–`2.14×` faster TTFT |
+| `c11_mxfp4_dot` | **PASS** (`599.5 ms` / `59.33`) | **FAIL** (`321.8 ms` / `66.41` / `1,756` rtok) | **PASS** (`293.5 ms` / **`68.91`** / `658` rtok) | Peak `68.91 tok/s` single-stream C11 decode (`+16.1%`) |
+| `c11_ring_window` | **PASS** (`457.3 ms` / `60.20`) | **PASS** (`288.1 ms` / `63.04` / `707` rtok) | **PASS** (`252.9 ms` / `68.82` / `342` rtok) | `252.9 ms` TTFT (`1.81×` faster) & `68.82 tok/s` |
+| `py_atif_coalesce` | **PASS** (`570.3 ms` / `55.26`) | **PASS** (`300.8 ms` / `61.21` / `787` rtok) | **PASS** (`276.2 ms` / `62.51` / `1,025` rtok) | `P0B` capped `<think>` at `1,025` tok and emitted passing Python |
+| `py_stream_xml_tool` | **FAIL** (`3,073` rtok `length`) | **FAIL** (`3,006` rtok -> `64`-tok cap) | **FAIL** (`1,025` rtok, `stop`, `_OPEN = "`) | **Both `high` and `medium` closed `</think>` deterministically!** Under `medium` (`2,045` post-think budget), Qwen4 emitted `StreamToolExtractor`, exposing `Qwen4StreamParser` intercepting literal `<tool_call>` token inside `_OPEN = "<tool_call>"` when `tools` is unset |
+| `py_doc_binpack` | **PASS** (`738.6 ms` / `44.82`) | **FAIL** (`375.2 ms` / `51.22` / `1,389` rtok) | **PASS** (`340.9 ms` / `59.01` / `888` rtok) | `+31.7%` faster decode (`44.82` -> `59.01 tok/s`) |
+| `coax_spend_guard` | **FAIL** (`E0406`) | **FAIL** (`2,265` rtok `length`) | **PASS** (`606.5 ms` / `51.02` / `1,025` rtok) | **New `P0B` solve!** Capping `<think>` at `1,025` tok left `1,967 - 1,025 = 942` tok for Coax + `6/6` passing `#test` suites |
+| `coax_prefix_lru` | **PASS** (`1,739.3 ms` / `43.63`) | **FAIL** (`E0366` temp slice) | **FAIL** (`E0201` `e: [1]int.[0]` syntax) | `3.36×`–`4.02×` faster TTFT (`1,739 ms` -> `432.7 ms`) |
+| `coax_schulman_kl` | **PASS** (`2,139.8 ms` / `41.51`) | **FAIL** (`2,370` rtok `length`) | **PASS** (`554.8 ms` / `50.08` / `1,025` rtok) | `3.86×` faster TTFT (`2,140 ms` -> `554.8 ms`) + `P0B` `1,025`-tok cap |
+| `tool_disambiguate_edit` | **PASS** (`1,457`→`851 ms`) | **PASS** (`472.6`→**`224.4 ms`** / `56.80`) | **FAIL** (matched 2 locs T1) | `3.80×` faster cached Turn-2 TTFT (`483` tok KV hit) |
+| `tool_compiler_fix` | **PASS** (`331`→`753 ms`) | **PASS** (`459.0`→**`203.1 ms`** / `56.22`) | **PASS** (`465.4`→`205.7 ms` / `54.92`) | `3.71×` faster cached Turn-2 TTFT (`415` tok KV hit) |
+| `tool_read_then_patch` | **PASS** (`260`→`663 ms`) | **PASS** (`348.3`→**`198.7 ms`** / `60.02`) | **PASS** (`738.5`→`192.1 ms` / **`298.65`**) | `3.34×` faster cached Turn-2 TTFT + `#1177` XML scaffolding skip |
+
+### Key Takeaways from the `Wave 2B + P0B` Re-Test
+1. **`qwen4_think_budget` (`#1182` `P0B`) requires pairing `effort` with `max_tokens`:** Under `max_tokens = 3,072`, `effort = "high"` (`cap = 4,096`) clamps `think_budget` to `avail = max_tokens - 64 - 3 = 3,005`, leaving only `64` post-`</think>` tokens for non-tool code generation. Selecting `effort = "medium"` (`cap = 1,024`) when `max_tokens <= 4,096` — or setting `max_tokens >= 16,384` when `effort = "high"` (now enforced in [`oa-harbor-opencode.py`](../../tools/oa-harbor-opencode.py) via `limit.output = 16384`) — eliminates `finish_reason = "length"` truncations (`0 / 12` on `medium`) and unlocks **`coax_spend_guard` (`PASS`)**.
+2. **`py_stream_xml_tool` Root Cause Isolated Beyond `<think>` Length:** Once `P0B` closed `</think>` at `1,025` tokens, `Qwen4` emitted `StreamToolExtractor` and stopped cleanly (`finish_reason = "stop"`), revealing that `Qwen4StreamParser` transitions into `phase = 3` (`<tool_call>`) on token `248058` even when `tools` is absent (`tools_len == 0`), stripping `<tool_call>` out of the Python string literal `_OPEN = "<tool_call>"`. Treating `tools_len == 0` identically to `suppress_tool_call` in `qwen4-serve.c` will preserve literal `<tool_call>` text in non-tool code-generation prompts.
+3. **Live Agentic Harnesses (`Terminal-Bench 2.0`):** See [`terminal-bench-baseline.md`](terminal-bench-baseline.md) for the live Docker + Harbor + OpenCode `Terminal-Bench 2.0` baseline receipt exercising `65K` context, `MTP K=2`, and `32K` LRU prefix caching (`~90–99%` multi-turn `cached_tokens` hit rates).

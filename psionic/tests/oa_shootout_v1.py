@@ -41,11 +41,13 @@ def check_no_leaks(content: str) -> tuple[bool, str]:
             return False, f"leaked markup {tag!r} in content"
     return True, "ok"
 
-def sse_chat(endpoint: str, model: str, messages: list, max_tokens: int = 3072, tools: list | None = None) -> dict:
+def sse_chat(endpoint: str, model: str, messages: list, max_tokens: int = 3072, tools: list | None = None, reasoning_effort: str = "") -> dict:
     url = endpoint.rstrip("/") + "/chat/completions"
     body = {"model": model, "messages": messages, "temperature": 0.0, "max_tokens": max_tokens, "stream": True}
     if tools is not None:
         body["tools"] = tools
+    if reasoning_effort:
+        body["reasoning_effort"] = reasoning_effort
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
     t0 = time.perf_counter()
     ttft_ms = None
@@ -328,6 +330,7 @@ def main() -> int:
     ap.add_argument("--model", default="qwen4-35b-a3b")
     ap.add_argument("--out", default="/tmp/shootout_out.json")
     ap.add_argument("--max-tokens", type=int, default=3072)
+    ap.add_argument("--reasoning-effort", default="", choices=("", "off", "low", "medium", "high", "xhigh", "auto"))
     ap.add_argument("--only", default="")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
@@ -335,7 +338,7 @@ def main() -> int:
     results, sys_msg = [], {"role": "system", "content": "You are a precise systems software engineer. Follow signatures and constraints strictly."}
     for tid, cat, prompt, verifier in SINGLE_TURN_TASKS:
         if args.only and args.only not in tid: continue
-        r = sse_chat(args.endpoint, args.model, [sys_msg, {"role": "user", "content": prompt}], max_tokens=args.max_tokens)
+        r = sse_chat(args.endpoint, args.model, [sys_msg, {"role": "user", "content": prompt}], max_tokens=args.max_tokens, reasoning_effort=args.reasoning_effort)
         leak_ok, leak_msg = check_no_leaks(r["content"])
         ver_ok, detail = verifier(r["content"]) if leak_ok else (False, leak_msg)
         rec = {"task_id": tid, "category": cat, "passed": bool(leak_ok and ver_ok), "detail": detail, "ttft_ms": r["ttft_ms"], "tok_s": r["tok_s"],
@@ -346,24 +349,26 @@ def main() -> int:
     for tid, user_p, v_turn1, v_turn2 in AGENTIC_TASKS:
         if args.only and args.only not in tid: continue
         msgs = [{"role": "system", "content": "You are a coding agent. Use the provided tools directly without emitting raw XML tags in text."}, {"role": "user", "content": user_p}]
-        t1 = sse_chat(args.endpoint, args.model, msgs, max_tokens=args.max_tokens, tools=TOOLS_SCHEMA)
+        t1 = sse_chat(args.endpoint, args.model, msgs, max_tokens=args.max_tokens, tools=TOOLS_SCHEMA, reasoning_effort=args.reasoning_effort)
         n1, a1, m1 = parse_single_tool(t1)
         ok1, tool_feedback = v_turn1(n1, a1) if n1 else (False, m1)
         passed, detail = False, f"turn1_fail: {tool_feedback if not ok1 else m1}"
-        t2 = {"ttft_ms": 0.0, "tok_s": 0.0, "total_ms": 0.0, "prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "finish_reason": None}
+        t2 = {"ttft_ms": 0.0, "tok_s": 0.0, "total_ms": 0.0, "prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "finish_reason": None, "cached_tokens": 0}
         if ok1:
             asst = {"role": "assistant", "content": t1["content"] or "", "tool_calls": t1["tool_calls"], **({"reasoning_content": t1["reasoning_content"]} if t1["reasoning_content"] else {})}
             msgs.extend([asst, {"role": "tool", "tool_call_id": t1["tool_calls"][0]["id"], "content": tool_feedback}])
-            t2 = sse_chat(args.endpoint, args.model, msgs, max_tokens=args.max_tokens, tools=TOOLS_SCHEMA)
+            t2 = sse_chat(args.endpoint, args.model, msgs, max_tokens=args.max_tokens, tools=TOOLS_SCHEMA, reasoning_effort=args.reasoning_effort)
             n2, a2, m2 = parse_single_tool(t2)
             passed, detail = v_turn2(n2, a2) if n2 else (False, f"turn2_parse_fail: {m2}")
         rec = {"task_id": tid, "category": "tool_agentic", "passed": bool(passed), "detail": detail, "ttft_ms": round(t1["ttft_ms"], 2), "turn2_ttft_ms": round(t2["ttft_ms"], 2),
                "tok_s": round((t1["tok_s"] + t2["tok_s"]) / (2.0 if ok1 and t2["tok_s"] > 0 else 1.0), 2), "total_ms": round(t1["total_ms"] + t2["total_ms"], 2),
                "prompt_tokens": t1["prompt_tokens"] + t2["prompt_tokens"], "completion_tokens": t1["completion_tokens"] + t2["completion_tokens"],
-               "reasoning_tokens": t1["reasoning_tokens"] + t2["reasoning_tokens"], "finish_reason": f"{t1['finish_reason']}->{t2['finish_reason']}"}
+               "reasoning_tokens": t1["reasoning_tokens"] + t2["reasoning_tokens"], "cached_tokens": t1["cached_tokens"] + t2.get("cached_tokens", 0),
+               "finish_reason": f"{t1['finish_reason']}->{t2['finish_reason']}"}
         results.append(rec)
         print(f"[{tid}] {'PASS' if passed else 'FAIL'} | t1_ttft={rec['ttft_ms']}ms t2_ttft={rec['turn2_ttft_ms']}ms tok/s={rec['tok_s']} reason_tok={rec['reasoning_tokens']} | {detail}", flush=True)
-    summary = {"model": args.model, "endpoint": args.endpoint, "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    summary = {"model": args.model, "endpoint": args.endpoint, "reasoning_effort": args.reasoning_effort or None,
+               "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                "passed": sum(1 for r in results if r["passed"]), "total": len(results),
                "by_category": {c: f"{sum(1 for r in results if r['category']==c and r['passed'])}/{sum(1 for r in results if r['category']==c)}" for c in ("c11_systems", "tool_agentic", "algos_py", "coax_formal")},
                "median_ttft_ms": round(sorted([r["ttft_ms"] for r in results])[len(results)//2], 2) if results else 0.0,
