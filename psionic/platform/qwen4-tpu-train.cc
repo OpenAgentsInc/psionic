@@ -6,6 +6,15 @@
 
 #include "tpu-host.h"
 #include "tpu-qwen4-loader.h"
+#if defined(__has_include)
+#  if __has_include("qwen4-train-coax.h")
+#    include "qwen4-train-coax.h"
+#  else
+#    include "tpu-coax.h"
+#  endif
+#else
+#  include "qwen4-train-coax.h"
+#endif
 #include "tpu-pylon-beacon.h"
 
 #include <ctype.h>
@@ -30,6 +39,11 @@ enum Qwen4TrainMode {
     Q4_TRAIN_MOPD       = 1,
     Q4_TRAIN_GSPO       = 2,
     Q4_TRAIN_MTP_STAGE6 = 3
+};
+
+enum Qwen4GraphTier {
+    Q4_GRAPH_MICRO         = 0,
+    Q4_GRAPH_WHOLE_PROGRAM = 1
 };
 
 /* Exact 768 B/tok sparse top-128 teacher logit record (matches deepseek-tpu-serve.cc). */
@@ -87,6 +101,32 @@ struct Qwen4TrainCliConfig {
     coax_t_GmDistillMode mopd_distill_mode = COAX_GmDistillMode_reverse_kl;
     double mopd_jsd_beta = 0.5;
 
+    /* #authority tpu_qwen4_train_admit + whole-program qwen4-train-graph controls */
+    uint8_t regime_tag = (uint8_t)COAX_TpuQwen4TrainRegime_moe_lora;
+    bool has_explicit_regime = false;
+    int32_t chip_override = -1;
+    int64_t devices_override = 0;
+    int64_t hosts_override = 0;
+    int64_t fsdp_ways = 0;
+    int64_t ep_ways = 0;
+    int64_t micro_batch = 1;
+    int64_t gdn_chunk_size = 0;
+    int64_t ce_vocab_chunk = 1024;
+    int64_t mopd_topk = -1;
+    bool activation_checkpointing = true;
+    int64_t hbm_per_device_override = 0;
+    int64_t host_ram_per_node_override = 0;
+    bool skip_admit = false;
+
+    Qwen4GraphTier graph_tier = Q4_GRAPH_MICRO;
+    bool keep_routing = false;
+    std::string exec_cache_dir;
+    bool enable_exec_cache = true;
+
+    /* Explicit thinking-length / overlong-<think> reward shaping */
+    int64_t max_think_budget = 4096;
+    double overlong_think_penalty = 0.50;
+
     std::vector<std::string> protected_repos;
     std::vector<std::string> protected_commits;
     std::vector<std::string> protected_ngrams;
@@ -125,6 +165,20 @@ struct Qwen4TrainSummary {
     int64_t contaminated_dropped = 0;
     int64_t packed_bins = 0;
     int64_t routing_checked = 0;
+    bool admit_checked = false;
+    coax_t_TpuQwen4AdmitStatus admit_status = COAX_TpuQwen4AdmitStatus_ok;
+    coax_t_TpuQwen4TrainPlan admit_plan = {};
+    Qwen4GraphTier graph_tier = Q4_GRAPH_MICRO;
+    int64_t whole_program_mlir_bytes = 0;
+    int64_t whole_program_param_count = 0;
+    std::string whole_program_module;
+    bool exec_cache_hit = false;
+    std::string exec_cache_path;
+    int64_t overlong_think_trajs = 0;
+    int64_t max_observed_think_tokens = 0;
+    std::vector<int64_t> traj_think_tokens;
+    std::vector<double> traj_shaped_rewards;
+    std::vector<double> traj_advantages;
     std::vector<double> step_losses;
     std::string base_sha256;
     std::string lora_sha256;
@@ -174,6 +228,94 @@ static coax_t_TpuChip q4t_detect_chip(const char *kind) {
     if (strstr(kind, "v5p")) return COAX_TpuChip_v5p;
     if (strstr(kind, "v5e") || strstr(kind, "v5lite")) return COAX_TpuChip_v5e;
     return COAX_TpuChip_v7x;
+}
+
+static const char *q4t_admit_status_cstr(coax_t_TpuQwen4AdmitStatus st) {
+    switch (st) {
+        case COAX_TpuQwen4AdmitStatus_ok:                return "ok";
+        case COAX_TpuQwen4AdmitStatus_chip:              return "chip";
+        case COAX_TpuQwen4AdmitStatus_regime:            return "regime";
+        case COAX_TpuQwen4AdmitStatus_topology:          return "topology";
+        case COAX_TpuQwen4AdmitStatus_divisibility:      return "divisibility";
+        case COAX_TpuQwen4AdmitStatus_lora_rank:         return "lora_rank";
+        case COAX_TpuQwen4AdmitStatus_budget:            return "budget";
+        case COAX_TpuQwen4AdmitStatus_host_ram_exceeded: return "host_ram_exceeded";
+        case COAX_TpuQwen4AdmitStatus_hbm_exceeded:      return "hbm_exceeded";
+        default:                                         return "unknown";
+    }
+}
+
+static int64_t q4t_gcd_i64(int64_t a, int64_t b) {
+    if (a < 0) a = -a;
+    if (b < 0) b = -b;
+    while (b != 0) {
+        int64_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return a > 0 ? a : 1;
+}
+
+static void q4t_resolve_mesh_ways(const Qwen4TrainCliConfig &cli, int64_t devices,
+                                  int64_t n_expert, int64_t &out_fsdp, int64_t &out_ep) {
+    if (cli.fsdp_ways > 0 && cli.ep_ways > 0) {
+        out_fsdp = cli.fsdp_ways;
+        out_ep   = cli.ep_ways;
+        return;
+    }
+    if (cli.fsdp_ways > 0) {
+        out_fsdp = cli.fsdp_ways;
+        out_ep   = (devices > 0 && (devices % cli.fsdp_ways) == 0) ? (devices / cli.fsdp_ways) : 0;
+        return;
+    }
+    if (cli.ep_ways > 0) {
+        out_ep   = cli.ep_ways;
+        out_fsdp = (devices > 0 && (devices % cli.ep_ways) == 0) ? (devices / cli.ep_ways) : 0;
+        return;
+    }
+    int64_t ep = (devices > 0 && n_expert > 0) ? q4t_gcd_i64(devices, n_expert) : 1;
+    if (ep > 8 && (devices % 8) == 0 && (n_expert % 8) == 0) ep = 8;
+    out_ep   = (ep > 0) ? ep : 1;
+    out_fsdp = (devices > 0) ? (devices / out_ep) : 1;
+}
+
+static coax_t_TpuQwen4ModelShape q4t_cfg_to_train_shape(const PtQwen4Config &mcfg) {
+    coax_t_TpuQwen4ModelShape s;
+    memset(&s, 0, sizeof(s));
+    int64_t gdn = 0;
+    for (int64_t l = 0; l < mcfg.n_layer && l < PT_QWEN4_MAX_LAYERS; l++) {
+        if (mcfg.is_recurrent[l]) gdn++;
+    }
+    s.n_layers        = mcfg.n_layer;
+    s.gdn_layers      = gdn;
+    s.qsa_layers      = mcfg.n_layer - gdn;
+    s.include_mtp     = (mcfg.n_layer_nextn > 0);
+    s.has_ple         = (mcfg.n_ple > 0);
+    s.n_vocab         = mcfg.n_vocab;
+    s.n_embd          = mcfg.n_embd;
+    s.hc_count        = mcfg.hc_count;
+    s.hc_lowrank      = mcfg.hc_lowrank;
+    s.q_heads         = mcfg.n_head;
+    s.kv_heads        = mcfg.n_head_kv;
+    s.head_dim        = mcfg.key_length;
+    s.idx_heads       = mcfg.indexer_head_count;
+    s.idx_key_dim     = mcfg.indexer_key_length;
+    s.n_expert        = mcfg.n_expert;
+    s.n_expert_used   = mcfg.n_expert_used;
+    s.n_ff_exp        = mcfg.n_ff_exp;
+    s.n_ff_shexp      = mcfg.n_ff_shexp;
+    s.ssm_conv_kernel = mcfg.ssm_conv_kernel;
+    s.ssm_state_size  = mcfg.ssm_state_size;
+    s.ssm_group_count = mcfg.ssm_group_count;
+    s.ssm_dt_rank     = mcfg.ssm_dt_rank;
+    s.ssm_inner_size  = mcfg.ssm_inner_size;
+    s.ple_rows        = mcfg.ple_rows;
+    s.ple_head_dim    = mcfg.ple_head_dim;
+    s.ple_heads       = (mcfg.n_ple > 0)
+                        ? qwen4_ple_head_count(mcfg.ple_ngram_size, mcfg.ple_heads_per_ngram)
+                        : 0;
+    s.ple_conv_kernel = mcfg.ple_conv_kernel;
+    return s;
 }
 
 /* ---- Self-Contained PJRT Donated-AdamW StableHLO Emitters ---------------- */
@@ -490,6 +632,7 @@ struct Q4ParsedCall {
     int64_t rollout_vocab_top_k = -1;
     int64_t expected_atif_turns = -1;
     int64_t expected_atif_comp_tokens = -1;
+    int64_t think_tokens = -1;
     bool allow_tool_calls = true;
     std::string repo = "OpenAgentsInc/psionic";
     std::string commit = "aeca6aea0000";
@@ -563,6 +706,7 @@ static bool q4_parse_atif_line(const std::string &line, size_t idx_1based, Q4Par
         else if (k == "rollout_vocab_top_k") { if (!q4j_i64(c, out.rollout_vocab_top_k)) return false; }
         else if (k == "expected_atif_turns") { if (!q4j_i64(c, out.expected_atif_turns)) return false; }
         else if (k == "expected_atif_comp_tokens") { if (!q4j_i64(c, out.expected_atif_comp_tokens)) return false; }
+        else if (k == "think_tokens") { if (!q4j_i64(c, out.think_tokens)) return false; }
         else if (k == "allow_tool_calls") { if (!q4j_bool(c, out.allow_tool_calls)) return false; }
         else if (k == "repo") { if (!q4j_str(c, out.repo)) return false; }
         else if (k == "commit") { if (!q4j_str(c, out.commit)) return false; }
@@ -747,6 +891,7 @@ static bool q4_build_packed_dataset(
 
     std::vector<coax_t_GmRollout> rollouts((size_t)cr.traj_count);
     std::vector<size_t> leaf_idx_for_traj((size_t)cr.traj_count, 0);
+    std::vector<int64_t> traj_think_toks((size_t)cr.traj_count, 0);
 
     for (int64_t t = 0; t < cr.traj_count; t++) {
         const coax_t_TdTrajectory &tr = trajs[(size_t)t];
@@ -766,6 +911,39 @@ static bool q4_build_packed_dataset(
             cli.check_atif_proto_mask, pspec
         );
 
+        /* Measure <think>...</think> token length via explicit JSON, Coax token scan, or text span. */
+        int64_t think_n = lc.think_tokens;
+        if (think_n < 0) {
+            coax_rv_s32 tr_tok_rv = { coal_toks.data() + tr.token_off, tr.token_len };
+            coax_rv_u8  tr_msk_rv = { coal_mask.data() + tr.token_off, tr.token_len };
+            coax_t_Q4ThinkScanResult tsc = q4_count_think_tokens(
+                tr_tok_rv, tr_msk_rv, pspec.think_open, pspec.think_close, pspec.prefill_think_open
+            );
+            if (tsc.status == COAX_TdStatus_ok && tsc.found_delimiters) {
+                think_n = tsc.think_tokens;
+            } else {
+                size_t tp0 = lc.assistant_text.find("<think>");
+                if (tp0 != std::string::npos) {
+                    size_t body0 = tp0 + 7u;
+                    size_t tp1 = lc.assistant_text.find("</think>", body0);
+                    size_t body_len = (tp1 != std::string::npos)
+                        ? (tp1 - body0)
+                        : (lc.assistant_text.size() - body0);
+                    think_n = (int64_t)((body_len + 3u) / 4u);
+                } else {
+                    think_n = 0;
+                }
+            }
+        }
+        traj_think_toks[(size_t)t] = think_n;
+        if (think_n > sum.max_observed_think_tokens) {
+            sum.max_observed_think_tokens = think_n;
+        }
+        if (gr.verdict != COAX_PtVerdict_unscorable &&
+            cli.max_think_budget > 0 && think_n > cli.max_think_budget) {
+            sum.overlong_think_trajs++;
+        }
+
         coax_t_GmRollout ro;
         memset(&ro, 0, sizeof(ro));
         ro.verified_pass = lc.verified_pass;
@@ -779,6 +957,7 @@ static bool q4_build_packed_dataset(
         else if (gr.verdict == COAX_PtVerdict_unscorable) sum.unscorable_trajs++;
         else sum.rejected_trajs++;
     }
+    sum.traj_think_tokens = traj_think_toks;
 
     std::vector<double> traj_adv((size_t)cr.traj_count, 1.0);
     if (cli.mode == Q4_TRAIN_GSPO && cr.traj_count >= 2) {
@@ -788,13 +967,26 @@ static bool q4_build_packed_dataset(
         bool *gact_raw = (bool *)calloc(gsz, sizeof(bool));
         if (!gact_raw) return false;
         coax_rv_t_GmRollout r_rv = { rollouts.data(), (int64_t)gsz };
+        coax_rv_s64 th_rv = { traj_think_toks.data(), (int64_t)gsz };
         coax_v_f64 rew_v = { grewards.data(), (int64_t)gsz };
         coax_v_f64 adv_v = { gadv.data(), (int64_t)gsz };
         coax_v_bool act_v = { gact_raw, (int64_t)gsz };
-        coax_t_GmGroupResult gres = gm_group_advantages(r_rv, 0.10, 0.25, false, 1.0e-8, rew_v, adv_v, act_v);
+        coax_t_GmGroupResult gres = q4_shape_overlong_think_advantages(
+            r_rv, th_rv, cli.max_think_budget, cli.overlong_think_penalty,
+            0.10, 0.25, false, 1.0e-8, rew_v, adv_v, act_v
+        );
+        if (gres.status == COAX_GmStatus_shape || gres.status == COAX_GmStatus_capacity) {
+            free(gact_raw);
+            sum.error = "q4_shape_overlong_think_advantages refused invalid think shaping config";
+            return false;
+        }
+        sum.traj_shaped_rewards = grewards;
         if (gres.status == COAX_GmStatus_ok && gres.group_active) {
             for (size_t i = 0; i < gsz; i++) traj_adv[i] = gadv[i];
+        } else {
+            for (size_t i = 0; i < gsz; i++) traj_adv[i] = 0.0;
         }
+        sum.traj_advantages = traj_adv;
         free(gact_raw);
     }
 
@@ -1068,16 +1260,25 @@ struct Q4BaseViews {
 };
 
 static bool q4_bind_base_views(const PtQwen4Index &idx, Q4BaseViews &out) {
-    const PtQwen4TensorEntry *te = pt_qwen4_index_find(
-        &idx, idx.cfg.vlm_hf_prefix ? "model.language_model.embed_tokens.weight"
-                                    : "model.embed_tokens.weight",
-        &out.tok_emb_ptr);
+    const char *primary_emb = idx.cfg.vlm_hf_prefix
+        ? "model.language_model.embed_tokens.weight"
+        : "model.embed_tokens.weight";
+    const char *alt_emb = idx.cfg.vlm_hf_prefix
+        ? "model.embed_tokens.weight"
+        : "model.language_model.embed_tokens.weight";
+    const PtQwen4TensorEntry *te = pt_qwen4_index_find(&idx, primary_emb, &out.tok_emb_ptr);
+    if (!te || !out.tok_emb_ptr) {
+        te = pt_qwen4_index_find(&idx, alt_emb, &out.tok_emb_ptr);
+    }
     if (!te || !out.tok_emb_ptr) return false;
     out.tok_emb_dt = te->st_dtype;
 
     const PtQwen4TensorEntry *lh = pt_qwen4_index_find(&idx, "lm_head.weight", &out.lm_head_ptr);
     if (!lh) {
         lh = pt_qwen4_index_find(&idx, "model.language_model.lm_head.weight", &out.lm_head_ptr);
+    }
+    if (!lh) {
+        lh = pt_qwen4_index_find(&idx, "model.lm_head.weight", &out.lm_head_ptr);
     }
     if (lh && out.lm_head_ptr) {
         out.lm_head_dt = lh->st_dtype;
@@ -1650,16 +1851,235 @@ static bool q4_compute_step_loss_and_grads(
     return true;
 }
 
+/* ---- Whole-Program StableHLO Emission + Disk .pjrt Executable Cache ------ */
+
+static bool q4t_mkdir_p(const std::string &dir) {
+    if (dir.empty()) return false;
+    std::string cur;
+    cur.reserve(dir.size());
+    for (size_t i = 0; i < dir.size(); i++) {
+        char ch = dir[i];
+        cur.push_back(ch);
+        if ((ch == '/' && i > 0) || i + 1 == dir.size()) {
+            if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool q4t_emit_whole_program_mlir(
+    const Qwen4TrainCliConfig &cli,
+    const PtQwen4Config &mcfg,
+    uint8_t chip_tag,
+    int64_t fsdp_ways,
+    int64_t ep_ways,
+    std::vector<char> &out_mlir,
+    coax_t_TpuQwen4GraphDims &out_dims,
+    std::string &out_module_name,
+    std::string &err
+) {
+    coax_t_TpuQwen4TrainGraphCfg gcfg = tpu_qwen4_default_graph_cfg();
+    gcfg.chip            = (coax_t_TpuChip)chip_tag;
+    gcfg.fsdp_ways       = fsdp_ways;
+    gcfg.ep_ways         = ep_ways;
+    gcfg.batch           = cli.micro_batch;
+    gcfg.seq_len         = cli.seq_cap;
+    gcfg.n_layers        = mcfg.n_layer;
+    gcfg.ple_layer       = (mcfg.n_ple > 0 && mcfg.ple_layer >= 0 && mcfg.ple_layer < mcfg.n_layer)
+                           ? mcfg.ple_layer : 0;
+    gcfg.n_vocab         = mcfg.n_vocab;
+    gcfg.n_embd          = mcfg.n_embd;
+    gcfg.hc_count        = mcfg.hc_count;
+    gcfg.hc_lowrank      = mcfg.hc_lowrank;
+    gcfg.q_heads         = mcfg.n_head;
+    gcfg.kv_heads        = mcfg.n_head_kv;
+    gcfg.head_dim        = mcfg.key_length;
+    gcfg.n_expert        = mcfg.n_expert;
+    gcfg.top_k           = mcfg.n_expert_used;
+    gcfg.n_ff_exp        = mcfg.n_ff_exp;
+    gcfg.n_ff_shexp      = mcfg.n_ff_shexp;
+    gcfg.ssm_conv_kernel = mcfg.ssm_conv_kernel;
+    gcfg.ssm_state_size  = mcfg.ssm_state_size;
+    gcfg.ssm_group_count = mcfg.ssm_group_count;
+    gcfg.ssm_dt_rank     = mcfg.ssm_dt_rank;
+    gcfg.ssm_inner_size  = mcfg.ssm_inner_size;
+
+    int64_t ple_heads = (mcfg.n_ple > 0)
+                        ? qwen4_ple_head_count(mcfg.ple_ngram_size, mcfg.ple_heads_per_ngram) : 0;
+    gcfg.ple_dim         = (ple_heads > 0 && mcfg.ple_head_dim > 0)
+                           ? (ple_heads * mcfg.ple_head_dim) : 2048;
+    gcfg.ple_conv_kernel = (mcfg.ple_conv_kernel >= 2) ? mcfg.ple_conv_kernel : 4;
+    gcfg.ple_ngram_size  = (mcfg.ple_ngram_size >= 2) ? mcfg.ple_ngram_size : 3;
+
+    int64_t qsa_blk = 4;
+    for (int64_t l = 0; l < mcfg.n_layer && l < PT_QWEN4_MAX_LAYERS; l++) {
+        if (!mcfg.is_recurrent[l] && mcfg.compress_ratios[l] > 0) {
+            qsa_blk = mcfg.compress_ratios[l];
+            break;
+        }
+    }
+    gcfg.qsa_block_size = qsa_blk;
+    gcfg.qsa_sel_blocks = (mcfg.indexer_top_k > 0)
+                          ? std::max<int64_t>(1, mcfg.indexer_top_k / qsa_blk) : 512;
+    gcfg.gdn_chunk_size = (cli.gdn_chunk_size > 0) ? cli.gdn_chunk_size : q4t_gcd_i64(cli.seq_cap, 64);
+    int64_t ntok = gcfg.batch * gcfg.seq_len;
+    gcfg.ce_vocab_chunk = (ntok > cli.ce_vocab_chunk && (ntok % cli.ce_vocab_chunk) != 0)
+                          ? q4t_gcd_i64(ntok, cli.ce_vocab_chunk) : cli.ce_vocab_chunk;
+    gcfg.r_attn         = cli.lora_r_attn;
+    gcfg.r_exp          = cli.lora_r_exp;
+    int64_t reps = std::max<int64_t>(1, fsdp_ways * ep_ways);
+    int64_t def_mopd = (cli.mode == Q4_TRAIN_MOPD)
+                       ? std::min<int64_t>(128, std::max<int64_t>(0, mcfg.n_vocab / reps)) : 0;
+    gcfg.mopd_topk      = (cli.mopd_topk >= 0) ? cli.mopd_topk : def_mopd;
+    gcfg.keep_routing   = (cli.mode == Q4_TRAIN_GSPO) || cli.keep_routing;
+    gcfg.donate_state   = true;
+
+    if (!tpu_qwen4_graph_cfg_valid(gcfg)) {
+        err = "tpu_qwen4_graph_cfg_valid rejected whole-program StableHLO configuration";
+        return false;
+    }
+    out_dims = tpu_qwen4_graph_dims_c(gcfg);
+
+    size_t cap = 131072u;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        std::vector<uint8_t> raw(cap, 0u);
+        coax_v_u8 out_v = { raw.data(), (int64_t)raw.size() };
+        coax_t_TpuEmitResult res;
+        if (cli.mode == Q4_TRAIN_GSPO) {
+            res = tpu_qwen4_emit_gspo_step_module(out_v, gcfg);
+            out_module_name = "psionic_qwen4_gspo_step";
+        } else if (cli.mode == Q4_TRAIN_MTP_STAGE6) {
+            res = tpu_qwen4_emit_mtp_stage6_step_module(out_v, gcfg);
+            out_module_name = "psionic_qwen4_mtp_stage6_step";
+        } else {
+            res = tpu_qwen4_emit_sft_mopd_step_module(out_v, gcfg);
+            out_module_name = "psionic_qwen4_sft_mopd_step";
+        }
+        if (res.status == COAX_TpuEmitStatus_ok && res.written > 0) {
+            out_mlir.assign((size_t)res.written + 1u, '\0');
+            memcpy(out_mlir.data(), raw.data(), (size_t)res.written);
+            return true;
+        }
+        if (res.status != COAX_TpuEmitStatus_capacity) {
+            err = "whole-program StableHLO emitter failed (status=" +
+                  std::to_string((unsigned)res.status) + ")";
+            return false;
+        }
+        cap *= 2u;
+    }
+    err = "whole-program StableHLO emitter exceeded buffer capacity";
+    return false;
+}
+
+static PtStatus q4t_compile_or_load_cached_pjrt(
+    const char *tag,
+    const char *mlir,
+    size_t mlir_len,
+    int num_replicas,
+    const PtDeviceInfo &dev_info,
+    const std::string &cache_dir,
+    bool enable_cache,
+    PtExecutable *out_exec,
+    bool &out_cache_hit,
+    std::string &out_cache_path
+) {
+    out_cache_hit = false;
+    out_cache_path.clear();
+    double comp_sec = 0.0;
+
+    if (enable_cache && !cache_dir.empty()) {
+        std::string key_material = std::string(tag) + "\n" + dev_info.device_kind + "\n" +
+                                   dev_info.platform_version + "\nreplicas=" +
+                                   std::to_string(num_replicas) + "\n";
+        key_material.append(mlir, mlir_len);
+        uint8_t hex64[64] = { 0 };
+        coax_v_u8 km_v = { (uint8_t *)const_cast<char *>(key_material.data()),
+                           (int64_t)key_material.size() };
+        coax_v_u8 hx_v = { hex64, 64 };
+        if (tpu_sha256_hex(km_v, hx_v)) {
+            out_cache_path = cache_dir + "/" + tag + "_" +
+                             std::string((const char *)hex64, 16) + ".pjrt";
+            FILE *fp = fopen(out_cache_path.c_str(), "rb");
+            if (fp) {
+                if (fseek(fp, 0, SEEK_END) == 0) {
+                    long fsz = ftell(fp);
+                    if (fsz > 0 && fseek(fp, 0, SEEK_SET) == 0) {
+                        std::vector<uint8_t> cached((size_t)fsz);
+                        if (fread(cached.data(), 1, (size_t)fsz, fp) == (size_t)fsz) {
+                            fclose(fp);
+                            if (pt_executable_deserialize_and_load(
+                                    cached.data(), cached.size(), out_exec, &comp_sec) == PT_OK &&
+                                *out_exec != nullptr) {
+                                out_cache_hit = true;
+                                return PT_OK;
+                            }
+                        } else {
+                            fclose(fp);
+                        }
+                    } else {
+                        fclose(fp);
+                    }
+                } else {
+                    fclose(fp);
+                }
+            }
+        }
+    }
+
+    PtStatus st = pt_compile_mlir_pmap(mlir, mlir_len, num_replicas, out_exec, &comp_sec);
+    if (st != PT_OK) return st;
+
+    uint8_t *ser_bytes = nullptr;
+    size_t ser_len = 0;
+    if (pt_executable_serialize(*out_exec, &ser_bytes, &ser_len) == PT_OK && ser_bytes && ser_len > 0) {
+        if (enable_cache && !out_cache_path.empty() && q4t_mkdir_p(cache_dir)) {
+            std::string tmp_path = out_cache_path + ".tmp." + std::to_string((long long)getpid());
+            FILE *wf = fopen(tmp_path.c_str(), "wb");
+            if (wf) {
+                size_t wr = fwrite(ser_bytes, 1, ser_len, wf);
+                int fc = fclose(wf);
+                if (wr == ser_len && fc == 0) {
+                    (void)rename(tmp_path.c_str(), out_cache_path.c_str());
+                } else {
+                    (void)unlink(tmp_path.c_str());
+                }
+            }
+        } else {
+            PtExecutable exec_deser = nullptr;
+            (void)pt_executable_deserialize_and_load(ser_bytes, ser_len, &exec_deser, &comp_sec);
+            if (exec_deser) (void)pt_executable_destroy(exec_deser);
+        }
+        free(ser_bytes);
+    }
+    return PT_OK;
+}
+
 /* ---- End-to-End PJRT Donated-AdamW Trainer + Spot Preemption Runtime ----- */
 
 PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &sum) {
     sum = Qwen4TrainSummary();
+    sum.graph_tier = cli.graph_tier;
     qwen4_tpu_install_signal_handlers();
 
     if (cli.model_dir.empty() || cli.traces_jsonl.empty()) {
         sum.status = PT_ARGUMENT;
         sum.exit_code = (int)PT_ARGUMENT;
         sum.error = "--model-dir and --traces-jsonl are required";
+        return sum.status;
+    }
+    if (cli.steps < 0) {
+        sum.status = PT_ARGUMENT;
+        sum.exit_code = (int)PT_ARGUMENT;
+        sum.error = "--steps must be >= 0";
+        return sum.status;
+    }
+    if (cli.max_think_budget < 0 || !gm_f64_finite(cli.overlong_think_penalty) ||
+        cli.overlong_think_penalty < 0.0 || cli.overlong_think_penalty > 2.0) {
+        sum.status = PT_ARGUMENT;
+        sum.exit_code = (int)PT_ARGUMENT;
+        sum.error = "invalid --max-think-budget or --overlong-think-penalty (must be in [0.0, 2.0])";
         return sum.status;
     }
 
@@ -1685,7 +2105,8 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
 
     PtQwen4Index idx;
     char err_buf[512];
-    st = pt_qwen4_index_open(cli.model_dir.c_str(), &mcfg, true, &idx, err_buf, sizeof(err_buf));
+    const bool pack_host_experts = (mcfg.n_embd <= 512);
+    st = pt_qwen4_index_open(cli.model_dir.c_str(), &mcfg, pack_host_experts, &idx, err_buf, sizeof(err_buf));
     if (st != PT_OK) {
         sum.status = st;
         sum.exit_code = (int)st;
@@ -1719,21 +2140,119 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
         return sum.status;
     }
 
-    PtQwen4LoraSet lora;
-    bool mtp_only = (cli.mode == Q4_TRAIN_MTP_STAGE6);
-    st = pt_qwen4_lora_init(
-        &idx.cfg, cli.lora_r_attn, cli.lora_alpha_attn,
-        cli.lora_r_exp, cli.lora_alpha_exp,
-        cli.include_routed_3d, cli.include_mtp || mtp_only, mtp_only,
-        cli.init_seed, &lora, err_buf, sizeof(err_buf)
-    );
-    if (st != PT_OK) {
-        sum.status = st;
-        sum.exit_code = (int)st;
-        sum.error = std::string("pt_qwen4_lora_init: ") + err_buf;
+    /* Live PJRT_Device_MemoryStats + #authority tpu_qwen4_train_admit gate */
+    uint8_t chip_tag = (cli.chip_override >= 0)
+                       ? (uint8_t)cli.chip_override
+                       : (uint8_t)q4t_detect_chip(dev_info.device_kind);
+    int64_t global_devs = (dev_info.num_devices > 0)
+                          ? (int64_t)dev_info.num_devices : (int64_t)exec_devs;
+    int64_t admit_devs = (cli.devices_override > 0) ? cli.devices_override : global_devs;
+    int64_t admit_hosts = (cli.hosts_override > 0)
+                          ? cli.hosts_override
+                          : std::max<int64_t>(1, (admit_devs + (int64_t)exec_devs - 1) / (int64_t)exec_devs);
+    int64_t fsdp_ways = 0, ep_ways = 0;
+    q4t_resolve_mesh_ways(cli, admit_devs, idx.cfg.n_expert, fsdp_ways, ep_ways);
+    uint8_t regime_tag = (!cli.has_explicit_regime && cli.mode == Q4_TRAIN_MTP_STAGE6)
+                         ? (uint8_t)COAX_TpuQwen4TrainRegime_mtp_stage6
+                         : cli.regime_tag;
+
+    if (!cli.skip_admit) {
+        PtMemoryStats live_ms;
+        memset(&live_ms, 0, sizeof(live_ms));
+        (void)pt_device_memory_stats_full(0, &live_ms);
+        int64_t live_hbm = 0;
+        if (cli.hbm_per_device_override > 0) {
+            live_hbm = cli.hbm_per_device_override;
+        } else if (live_ms.available && live_ms.bytes_limit_is_set && live_ms.bytes_limit > 0) {
+            live_hbm = live_ms.bytes_limit;
+        } else if (dev_info.hbm_allocatable_bytes > 0) {
+            live_hbm = dev_info.hbm_allocatable_bytes;
+        }
+
+        coax_t_TpuQwen4TrainReq req = tpu_qwen4_train_default_req();
+        req.chip                     = (coax_t_TpuChip)chip_tag;
+        req.devices                  = admit_devs;
+        req.hosts                    = admit_hosts;
+        req.fsdp_ways                = fsdp_ways;
+        req.ep_ways                  = ep_ways;
+        req.regime                   = (coax_t_TpuQwen4TrainRegime)regime_tag;
+        req.shape                    = q4t_cfg_to_train_shape(idx.cfg);
+        req.r_attn                   = cli.lora_r_attn;
+        req.r_exp                    = cli.lora_r_exp;
+        req.micro_batch              = cli.micro_batch;
+        req.seq_len                  = cli.seq_cap;
+        req.gdn_chunk_size           = (cli.gdn_chunk_size > 0)
+                                       ? cli.gdn_chunk_size : q4t_gcd_i64(cli.seq_cap, 64);
+        req.ce_vocab_chunk           = cli.ce_vocab_chunk;
+        int64_t v_per_dev            = (admit_devs > 0) ? (idx.cfg.n_vocab / admit_devs) : 128;
+        req.mopd_topk                = (cli.mopd_topk >= 0)
+                                       ? cli.mopd_topk
+                                       : ((cli.mode == Q4_TRAIN_MOPD)
+                                          ? std::min<int64_t>(128, std::max<int64_t>(0, v_per_dev))
+                                          : 0);
+        req.activation_checkpointing = cli.activation_checkpointing;
+        req.hbm_per_device_bytes     = live_hbm;
+        req.host_ram_per_node_bytes  = cli.host_ram_per_node_override;
+
+        coax_t_TpuQwen4TrainPlan plan = tpu_qwen4_train_admit_tags(chip_tag, regime_tag, req);
+        sum.admit_checked = true;
+        sum.admit_status  = plan.status;
+        sum.admit_plan    = plan;
+        if (plan.status != COAX_TpuQwen4AdmitStatus_ok) {
+            sum.status = PT_ARGUMENT;
+            sum.exit_code = (int)PT_ARGUMENT;
+            sum.error = std::string("tpu_qwen4_train_admit refused config: ") +
+                        q4t_admit_status_cstr(plan.status);
+            pt_qwen4_index_close(&idx);
+            (void)pt_close();
+            return sum.status;
+        }
+    }
+
+    Q4PackedDataset ds;
+    if (!q4_build_packed_dataset(cli, idx.cfg, ds, sum)) {
+        sum.status = PT_ARGUMENT;
+        sum.exit_code = (int)PT_ARGUMENT;
         pt_qwen4_index_close(&idx);
         (void)pt_close();
-        return st;
+        return sum.status;
+    }
+
+    std::vector<std::vector<Qwen4TeacherTop128Record>> teachers(cli.teacher_top128_paths.size());
+    for (size_t i = 0; i < cli.teacher_top128_paths.size(); i++) {
+        if (!q4_load_teacher_top128_file(cli.teacher_top128_paths[i], teachers[i], sum.error)) {
+            sum.status = PT_ARGUMENT;
+            sum.exit_code = (int)PT_ARGUMENT;
+            pt_qwen4_index_close(&idx);
+            (void)pt_close();
+            return sum.status;
+        }
+    }
+
+    const bool need_step_lora = (cli.steps > 0) || cli.resume ||
+                                !cli.checkpoint_dir.empty() ||
+                                !cli.export_gguf_lora.empty() ||
+                                (cli.graph_tier == Q4_GRAPH_MICRO);
+    PtQwen4LoraSet lora;
+    memset(&lora, 0, sizeof(lora));
+    bool has_lora = false;
+    bool mtp_only = (cli.mode == Q4_TRAIN_MTP_STAGE6);
+    if (need_step_lora) {
+        st = pt_qwen4_lora_init(
+            &idx.cfg, cli.lora_r_attn, cli.lora_alpha_attn,
+            cli.lora_r_exp, cli.lora_alpha_exp,
+            cli.include_routed_3d, cli.include_mtp || mtp_only, mtp_only,
+            cli.init_seed, &lora, err_buf, sizeof(err_buf)
+        );
+        if (st != PT_OK) {
+            sum.status = st;
+            sum.exit_code = (int)st;
+            sum.error = std::string("pt_qwen4_lora_init: ") + err_buf;
+            pt_qwen4_index_close(&idx);
+            (void)pt_close();
+            return st;
+        }
+        has_lora = true;
     }
 
     int64_t start_step = 0;
@@ -1749,7 +2268,7 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
             sum.status = st;
             sum.exit_code = (int)st;
             sum.error = std::string("pt_qwen4_load_lora_safetensors: ") + err_buf;
-            pt_qwen4_lora_free(&lora);
+            if (has_lora) pt_qwen4_lora_free(&lora);
             pt_qwen4_index_close(&idx);
             (void)pt_close();
             return st;
@@ -1758,7 +2277,7 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
             sum.status = PT_ARGUMENT;
             sum.exit_code = (int)PT_ARGUMENT;
             sum.error = "checkpoint base_sha256 mismatch against base model";
-            pt_qwen4_lora_free(&lora);
+            if (has_lora) pt_qwen4_lora_free(&lora);
             pt_qwen4_index_close(&idx);
             (void)pt_close();
             return sum.status;
@@ -1773,65 +2292,79 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
     sum.completed_steps = start_step;
     sum.model_version = cur_version;
 
-    Q4PackedDataset ds;
-    if (!q4_build_packed_dataset(cli, idx.cfg, ds, sum)) {
-        sum.status = PT_ARGUMENT;
-        sum.exit_code = (int)PT_ARGUMENT;
-        pt_qwen4_lora_free(&lora);
-        pt_qwen4_index_close(&idx);
-        (void)pt_close();
-        return sum.status;
+    /* Compile StableHLO programs (+ optional .pjrt disk cache):
+       - whole-program tier: emits tpu_qwen4_emit_{sft_mopd,gspo,mtp_stage6}_step_module
+         from qwen4-train-graph.coax, compiles via pt_compile_mlir_pmap, and caches .pjrt.
+       - micro tier: emits donated-AdamW step module.
+       - When running optimizer steps, also compiles cross-device ICI grad all_reduce +
+         donated in-place [theta | m | v] state transition kernels. */
+    std::string cache_dir = cli.exec_cache_dir;
+    if (cache_dir.empty() && !cli.checkpoint_dir.empty()) {
+        cache_dir = cli.checkpoint_dir + "/pjrt_cache";
     }
 
-    std::vector<std::vector<Qwen4TeacherTop128Record>> teachers(cli.teacher_top128_paths.size());
-    for (size_t i = 0; i < cli.teacher_top128_paths.size(); i++) {
-        if (!q4_load_teacher_top128_file(cli.teacher_top128_paths[i], teachers[i], sum.error)) {
-            sum.status = PT_ARGUMENT;
-            sum.exit_code = (int)PT_ARGUMENT;
-            pt_qwen4_lora_free(&lora);
-            pt_qwen4_index_close(&idx);
-            (void)pt_close();
-            return sum.status;
-        }
-    }
-
-    /* Compile StableHLO programs:
-       1. Full multi-arg donated-AdamW program (verifies XLA aliasing + serialize/deserialize).
-       2. Cross-device ICI gradient all_reduce + all_gather kernel.
-       3. Donated in-place [theta | m | v] state transition kernel. */
-    const size_t P = lora.total_params;
+    const size_t P = has_lora ? lora.total_params : 1u;
     const size_t state_elems = 3u * P;
     const size_t ici_shard_n = (P + exec_devs - 1u) / exec_devs;
     const size_t ici_full_n  = ici_shard_n * exec_devs;
 
-    std::vector<char> mlir_buf(16384, '\0');
-    PtQwen4MlirEmitterFn emit_fn = cli.custom_mlir_fn ? cli.custom_mlir_fn : qwen4_emit_donated_adamw_full_mlir;
-    size_t full_len = emit_fn(mlir_buf.data(), mlir_buf.size(), (int64_t)exec_devs, P, cli.custom_mlir_ctx);
-    PtExecutable exec_full = nullptr, exec_deser = nullptr, exec_ici = nullptr, exec_apply = nullptr;
+    PtExecutable exec_full = nullptr, exec_ici = nullptr, exec_apply = nullptr;
     double comp_sec = 0.0;
 
-    st = pt_compile_mlir_pmap(mlir_buf.data(), full_len, (int)exec_devs, &exec_full, &comp_sec);
-    if (st == PT_OK) {
+    if (cli.graph_tier == Q4_GRAPH_WHOLE_PROGRAM && cli.custom_mlir_fn == nullptr) {
+        std::vector<char> wp_mlir;
+        coax_t_TpuQwen4GraphDims wp_dims;
+        memset(&wp_dims, 0, sizeof(wp_dims));
+        if (!q4t_emit_whole_program_mlir(cli, idx.cfg, chip_tag, fsdp_ways, ep_ways,
+                                         wp_mlir, wp_dims, sum.whole_program_module, sum.error)) {
+            sum.status = PT_ARGUMENT;
+            sum.exit_code = (int)PT_ARGUMENT;
+            if (has_lora) pt_qwen4_lora_free(&lora);
+            pt_qwen4_index_close(&idx);
+            (void)pt_close();
+            return sum.status;
+        }
+        size_t wp_len = wp_mlir.empty() ? 0u : (wp_mlir.size() - 1u);
+        sum.whole_program_mlir_bytes = (int64_t)wp_len;
+        int wp_reps = (int)std::min<int64_t>(std::max<int64_t>(1, wp_dims.num_replicas),
+                                             (int64_t)exec_devs);
+        st = q4t_compile_or_load_cached_pjrt(
+            sum.whole_program_module.c_str(), wp_mlir.data(), wp_len, wp_reps,
+            dev_info, cache_dir, cli.enable_exec_cache,
+            &exec_full, sum.exec_cache_hit, sum.exec_cache_path
+        );
+    } else {
+        std::vector<char> mlir_buf(16384, '\0');
+        PtQwen4MlirEmitterFn emit_fn = cli.custom_mlir_fn
+                                       ? cli.custom_mlir_fn : qwen4_emit_donated_adamw_full_mlir;
+        size_t full_len = emit_fn(mlir_buf.data(), mlir_buf.size(), (int64_t)exec_devs, P,
+                                  cli.custom_mlir_ctx);
+        st = q4t_compile_or_load_cached_pjrt(
+            "qwen4_rslora_donated_adamw_step", mlir_buf.data(), full_len, (int)exec_devs,
+            dev_info, cache_dir, cli.enable_exec_cache && (cli.custom_mlir_fn == nullptr),
+            &exec_full, sum.exec_cache_hit, sum.exec_cache_path
+        );
+    }
+
+    if (st == PT_OK && exec_full) {
         PtCompiledMemoryStats cms;
         if (pt_executable_get_compiled_memory_stats(exec_full, &cms) == PT_OK) {
             sum.compiled_alias_bytes = cms.alias_bytes;
         }
-        uint8_t *ser_bytes = nullptr;
-        size_t ser_len = 0;
-        if (pt_executable_serialize(exec_full, &ser_bytes, &ser_len) == PT_OK && ser_bytes) {
-            (void)pt_executable_deserialize_and_load(ser_bytes, ser_len, &exec_deser, &comp_sec);
-            free(ser_bytes);
-            if (exec_deser) (void)pt_executable_destroy(exec_deser);
+        size_t pcnt = 0;
+        if (pt_executable_get_parameter_layouts(exec_full, nullptr, 0, &pcnt) == PT_OK) {
+            sum.whole_program_param_count = (int64_t)pcnt;
         }
     }
 
-    size_t ici_len = qwen4_emit_ici_grad_reduce_mlir(mlir_buf.data(), mlir_buf.size(), exec_devs, ici_shard_n);
-    if (st == PT_OK) {
-        st = pt_compile_mlir_pmap(mlir_buf.data(), ici_len, (int)exec_devs, &exec_ici, &comp_sec);
-    }
-    size_t app_len = qwen4_emit_donated_state_apply_mlir(mlir_buf.data(), mlir_buf.size(), state_elems);
-    if (st == PT_OK) {
-        st = pt_compile_mlir_pmap(mlir_buf.data(), app_len, (int)exec_devs, &exec_apply, &comp_sec);
+    if (st == PT_OK && has_lora) {
+        std::vector<char> k_mlir(16384, '\0');
+        size_t ici_len = qwen4_emit_ici_grad_reduce_mlir(k_mlir.data(), k_mlir.size(), exec_devs, ici_shard_n);
+        st = pt_compile_mlir_pmap(k_mlir.data(), ici_len, (int)exec_devs, &exec_ici, &comp_sec);
+        if (st == PT_OK) {
+            size_t app_len = qwen4_emit_donated_state_apply_mlir(k_mlir.data(), k_mlir.size(), state_elems);
+            st = pt_compile_mlir_pmap(k_mlir.data(), app_len, (int)exec_devs, &exec_apply, &comp_sec);
+        }
     }
     if (st != PT_OK) {
         sum.status = st;
@@ -1840,32 +2373,34 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
         if (exec_full) (void)pt_executable_destroy(exec_full);
         if (exec_ici) (void)pt_executable_destroy(exec_ici);
         if (exec_apply) (void)pt_executable_destroy(exec_apply);
-        pt_qwen4_lora_free(&lora);
+        if (has_lora) pt_qwen4_lora_free(&lora);
         pt_qwen4_index_close(&idx);
         (void)pt_close();
         return st;
     }
 
     /* Upload contiguous FP32 [theta | adam_m | adam_v] to TPU HBM for in-place donation. */
-    std::vector<float> host_state(state_elems, 0.0f);
-    memcpy(&host_state[0],      lora.theta_f32,  P * sizeof(float));
-    memcpy(&host_state[P],      lora.adam_m_f32, P * sizeof(float));
-    memcpy(&host_state[2u * P], lora.adam_v_f32, P * sizeof(float));
-
+    std::vector<float> host_state;
     int64_t state_dims[1] = { (int64_t)state_elems };
     PtReplicatedBuffer tpu_opt_state = { 0, nullptr };
-    st = pt_upload_replicated(exec_devs, host_state.data(), PJRT_Buffer_Type_F32, state_dims, 1, &tpu_opt_state);
-    if (st != PT_OK) {
-        sum.status = st;
-        sum.exit_code = (int)st;
-        sum.error = std::string("pt_upload_replicated(opt_state) failed: ") + pt_log();
-        (void)pt_executable_destroy(exec_apply);
-        (void)pt_executable_destroy(exec_ici);
-        (void)pt_executable_destroy(exec_full);
-        pt_qwen4_lora_free(&lora);
-        pt_qwen4_index_close(&idx);
-        (void)pt_close();
-        return st;
+    if (has_lora) {
+        host_state.assign(state_elems, 0.0f);
+        memcpy(&host_state[0],      lora.theta_f32,  P * sizeof(float));
+        memcpy(&host_state[P],      lora.adam_m_f32, P * sizeof(float));
+        memcpy(&host_state[2u * P], lora.adam_v_f32, P * sizeof(float));
+        st = pt_upload_replicated(exec_devs, host_state.data(), PJRT_Buffer_Type_F32, state_dims, 1, &tpu_opt_state);
+        if (st != PT_OK) {
+            sum.status = st;
+            sum.exit_code = (int)st;
+            sum.error = std::string("pt_upload_replicated(opt_state) failed: ") + pt_log();
+            if (exec_apply) (void)pt_executable_destroy(exec_apply);
+            if (exec_ici) (void)pt_executable_destroy(exec_ici);
+            if (exec_full) (void)pt_executable_destroy(exec_full);
+            pt_qwen4_lora_free(&lora);
+            pt_qwen4_index_close(&idx);
+            (void)pt_close();
+            return st;
+        }
     }
 
     int64_t hbm_limit = 0;
@@ -2050,14 +2585,14 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
     (void)pt_device_memory_stats(0, &sum.hbm_bytes_final, &hbm_limit);
     sum.hbm_leak_bytes = sum.hbm_bytes_final - sum.hbm_bytes_step0;
 
-    if (st == PT_OK && !cli.checkpoint_dir.empty() && last_saved_step != sum.completed_steps &&
-        sum.completed_steps > start_step) {
+    if (st == PT_OK && has_lora && !cli.checkpoint_dir.empty() &&
+        last_saved_step != sum.completed_steps && sum.completed_steps > start_step) {
         st = save_ckpt_now(sum.completed_steps, last_loss);
         if (st != PT_OK) sum.error = std::string("final checkpoint save failed: ") + err_buf;
     }
 
     char lora_hex[65] = { 0 };
-    if (pt_qwen4_lora_sha256(&lora, lora_hex) == PT_OK) {
+    if (has_lora && pt_qwen4_lora_sha256(&lora, lora_hex) == PT_OK) {
         sum.lora_sha256 = lora_hex;
     }
 
@@ -2071,7 +2606,7 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
     coax_t_TpuBeaconResult bres;
     (void)tpu_pylon_build_beacon(bcfg, end_unix, sum.beacon_json, sum.beacon_digest, http_json, bres);
 
-    if (st == PT_OK && !cli.export_gguf_lora.empty()) {
+    if (st == PT_OK && has_lora && !cli.export_gguf_lora.empty()) {
         PtQwen4CheckpointMeta gmeta;
         memset(&gmeta, 0, sizeof(gmeta));
         gmeta.step = sum.completed_steps;
@@ -2088,10 +2623,10 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
     }
 
     (void)pt_replicated_destroy(&tpu_opt_state);
-    (void)pt_executable_destroy(exec_apply);
-    (void)pt_executable_destroy(exec_ici);
-    (void)pt_executable_destroy(exec_full);
-    pt_qwen4_lora_free(&lora);
+    if (exec_apply) (void)pt_executable_destroy(exec_apply);
+    if (exec_ici) (void)pt_executable_destroy(exec_ici);
+    if (exec_full) (void)pt_executable_destroy(exec_full);
+    if (has_lora) pt_qwen4_lora_free(&lora);
     pt_qwen4_index_close(&idx);
     (void)pt_close();
 
@@ -2104,6 +2639,20 @@ static void qwen4_tpu_train_usage(FILE *fp) {
     fprintf(fp,
         "usage: psionic-qwen4-tpu-train [options]\n"
         "  --mode sft|mopd|gspo|mtp-stage6   Training stage/objective (default: sft)\n"
+        "  --regime moe-lora|full-bf16|mtp-stage6 #authority HBM/DDR5 admission regime\n"
+        "  --graph-tier whole-program|micro  StableHLO compilation tier (default: micro)\n"
+        "  --fsdp-ways <N>                   FSDP replica ways (default: auto)\n"
+        "  --ep-ways <N>                     MoE expert-parallel ways (default: auto)\n"
+        "  --chip auto|v5e|v5p|v6e|v7x       Cloud TPU generation override (default: auto)\n"
+        "  --devices <N>                     Global PJRT device count override\n"
+        "  --hosts <N>                       Host count override\n"
+        "  --hbm-per-device-bytes <N>        Override live PJRT HBM limit per device\n"
+        "  --skip-admit                      Bypass tpu_qwen4_train_admit (mock tiny tests)\n"
+        "  --cache-dir <dir>                 Disk directory for serialized .pjrt cache\n"
+        "  --no-cache                        Disable .pjrt executable disk caching\n"
+        "  --max-think-budget <N>            Max unpenalized <think> tokens (default: 4096)\n"
+        "  --overlong-think-penalty <float>  Soft-margin penalty for overlong <think> (0.50)\n"
+        "  --keep-routing                    Replay rollout MoE expert routing (R3)\n"
         "  --model-dir <dir>                 HF Qwen4-35B-A3B safetensors directory\n"
         "  --traces-jsonl <file.jsonl>       #1182 ATIF v1.6 capture JSONL traces\n"
         "  --teacher-top128 <file.bin>       768 B/tok sparse logits (repeatable for MOPD)\n"
@@ -2117,6 +2666,8 @@ static void qwen4_tpu_train_usage(FILE *fp) {
         "  --save-every <N>                  Periodic checkpoint interval (default: 0)\n"
         "  --seq-cap <N>                     Packed sequence bin length (default: 64)\n"
         "  --lora-r <N>                      rsLoRA rank r (default: 8)\n"
+        "  --lora-r-attn <N>                 Trunk/attention rsLoRA rank override\n"
+        "  --lora-r-exp <N>                  Routed MoE expert rsLoRA rank override\n"
         "  --lora-alpha <float>              rsLoRA alpha (default: 16.0)\n"
         "  --lr <float>                      AdamW learning rate (default: 0.05)\n"
         "  --max-staleness-tau <N>           Async GSPO max version lag tau (default: 3)\n"
@@ -2148,6 +2699,69 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             else if (strcmp(v, "gspo") == 0) cli.mode = Q4_TRAIN_GSPO;
             else if (strcmp(v, "mtp-stage6") == 0) cli.mode = Q4_TRAIN_MTP_STAGE6;
             else { fprintf(stderr, "unknown --mode: %s\n", v); return false; }
+        } else if (strcmp(a, "--regime") == 0) {
+            const char *v = need_val(a);
+            if (!v) return false;
+            cli.has_explicit_regime = true;
+            if (strcmp(v, "moe-lora") == 0) {
+                cli.regime_tag = (uint8_t)COAX_TpuQwen4TrainRegime_moe_lora;
+            } else if (strcmp(v, "full-bf16") == 0 || strcmp(v, "full-trunk-bf16") == 0) {
+                cli.regime_tag = (uint8_t)COAX_TpuQwen4TrainRegime_full_trunk_bf16;
+            } else if (strcmp(v, "mtp-stage6") == 0) {
+                cli.regime_tag = (uint8_t)COAX_TpuQwen4TrainRegime_mtp_stage6;
+            } else {
+                fprintf(stderr, "unknown --regime: %s\n", v);
+                return false;
+            }
+        } else if (strcmp(a, "--graph-tier") == 0) {
+            const char *v = need_val(a);
+            if (!v) return false;
+            if (strcmp(v, "whole-program") == 0) cli.graph_tier = Q4_GRAPH_WHOLE_PROGRAM;
+            else if (strcmp(v, "micro") == 0) cli.graph_tier = Q4_GRAPH_MICRO;
+            else { fprintf(stderr, "unknown --graph-tier: %s\n", v); return false; }
+        } else if (strcmp(a, "--chip") == 0) {
+            const char *v = need_val(a);
+            if (!v) return false;
+            if (strcmp(v, "auto") == 0) cli.chip_override = -1;
+            else if (strcmp(v, "v5e") == 0) cli.chip_override = (int32_t)COAX_TpuChip_v5e;
+            else if (strcmp(v, "v5p") == 0) cli.chip_override = (int32_t)COAX_TpuChip_v5p;
+            else if (strcmp(v, "v6e") == 0) cli.chip_override = (int32_t)COAX_TpuChip_v6e;
+            else if (strcmp(v, "v7x") == 0) cli.chip_override = (int32_t)COAX_TpuChip_v7x;
+            else { fprintf(stderr, "unknown --chip: %s\n", v); return false; }
+        } else if (strcmp(a, "--devices") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.devices_override = atoll(v);
+        } else if (strcmp(a, "--hosts") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.hosts_override = atoll(v);
+        } else if (strcmp(a, "--fsdp-ways") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.fsdp_ways = atoll(v);
+        } else if (strcmp(a, "--ep-ways") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.ep_ways = atoll(v);
+        } else if (strcmp(a, "--micro-batch") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.micro_batch = atoll(v);
+        } else if (strcmp(a, "--gdn-chunk-size") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.gdn_chunk_size = atoll(v);
+        } else if (strcmp(a, "--ce-vocab-chunk") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.ce_vocab_chunk = atoll(v);
+        } else if (strcmp(a, "--mopd-topk") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.mopd_topk = atoll(v);
+        } else if (strcmp(a, "--no-activation-checkpointing") == 0) {
+            cli.activation_checkpointing = false;
+        } else if (strcmp(a, "--hbm-per-device-bytes") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.hbm_per_device_override = atoll(v);
+        } else if (strcmp(a, "--host-ram-per-node-bytes") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.host_ram_per_node_override = atoll(v);
+        } else if (strcmp(a, "--skip-admit") == 0) {
+            cli.skip_admit = true;
+        } else if (strcmp(a, "--keep-routing") == 0) {
+            cli.keep_routing = true;
+        } else if (strcmp(a, "--cache-dir") == 0 || strcmp(a, "--exec-cache-dir") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.exec_cache_dir = v;
+        } else if (strcmp(a, "--no-cache") == 0) {
+            cli.enable_exec_cache = false;
+        } else if (strcmp(a, "--max-think-budget") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.max_think_budget = atoll(v);
+        } else if (strcmp(a, "--overlong-think-penalty") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.overlong_think_penalty = atof(v);
         } else if (strcmp(a, "--model-dir") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.model_dir = v;
         } else if (strcmp(a, "--traces-jsonl") == 0) {
@@ -2182,6 +2796,14 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             const char *v = need_val(a); if (!v) return false;
             cli.lora_r_attn = (int32_t)atoi(v);
             cli.lora_r_exp  = (int32_t)atoi(v);
+        } else if (strcmp(a, "--lora-r-attn") == 0) {
+            const char *v = need_val(a); if (!v) return false;
+            cli.lora_r_attn = (int32_t)atoi(v);
+        } else if (strcmp(a, "--lora-r-exp") == 0) {
+            const char *v = need_val(a); if (!v) return false;
+            cli.lora_r_exp  = (int32_t)atoi(v);
+        } else if (strcmp(a, "--no-mtp") == 0) {
+            cli.include_mtp = false;
         } else if (strcmp(a, "--lora-alpha") == 0) {
             const char *v = need_val(a); if (!v) return false;
             cli.lora_alpha_attn = atof(v);
@@ -2216,13 +2838,14 @@ int qwen4_tpu_train_cli_main(int argc, char **argv) {
     Qwen4TrainSummary sum;
     PtStatus st = qwen4_tpu_train_run(cli, sum);
     if (st != PT_OK) {
-        fprintf(stderr, "{\"ok\":false,\"status\":%d,\"error\":\"%s\"}\n",
-                (int)st, sum.error.c_str());
+        fprintf(stderr, "{\"ok\":false,\"status\":%d,\"admit_status\":\"%s\",\"error\":\"%s\"}\n",
+                (int)st, q4t_admit_status_cstr(sum.admit_status), sum.error.c_str());
         return sum.exit_code ? sum.exit_code : 1;
     }
     double final_loss = sum.step_losses.empty() ? 0.0 : sum.step_losses.back();
     printf("{\"ok\":true,\"steps\":%lld,\"model_version\":%lld,\"preempted\":%s,"
            "\"budget_stopped\":%s,\"final_loss\":%.8f,\"hbm_leak_bytes\":%lld,"
+           "\"graph_tier\":\"%s\",\"exec_cache_hit\":%s,\"overlong_think_trajs\":%lld,"
            "\"base_sha256\":\"%s\",\"lora_sha256\":\"%s\",\"beacon_digest\":\"%s\"}\n",
            (long long)sum.completed_steps,
            (long long)sum.model_version,
@@ -2230,6 +2853,9 @@ int qwen4_tpu_train_cli_main(int argc, char **argv) {
            sum.budget_stopped ? "true" : "false",
            final_loss,
            (long long)sum.hbm_leak_bytes,
+           sum.graph_tier == Q4_GRAPH_WHOLE_PROGRAM ? "whole-program" : "micro",
+           sum.exec_cache_hit ? "true" : "false",
+           (long long)sum.overlong_think_trajs,
            sum.base_sha256.c_str(),
            sum.lora_sha256.c_str(),
            sum.beacon_digest.c_str());

@@ -389,6 +389,20 @@ static bool q4_js_u64(Q4JsonScan *sc, uint64_t *out) {
     return true;
 }
 
+/* Upstream HF model.safetensors.index.json serializes metadata.total_size as an
+   exact float literal with ".0" (e.g. 113646523896.0 on Qwen/Qwen4-35B-A3B).
+   Accept integer literals or exact ".0+" suffixes while rejecting fractional bytes. */
+static bool q4_js_exact_bytes_u64(Q4JsonScan *sc, uint64_t *out) {
+    if (!q4_js_u64(sc, out)) return false;
+    if (sc->p < sc->n && sc->s[sc->p] == '.') {
+        sc->p++;
+        if (sc->p >= sc->n || sc->s[sc->p] != '0') return false;
+        while (sc->p < sc->n && sc->s[sc->p] == '0') sc->p++;
+        if (sc->p < sc->n && sc->s[sc->p] >= '1' && sc->s[sc->p] <= '9') return false;
+    }
+    return true;
+}
+
 static bool q4_js_skip(Q4JsonScan *sc, int depth) {
     if (depth > 64) return false;
     q4_js_ws(sc);
@@ -506,9 +520,22 @@ static void q4_close_shard_map(PtQwen4ShardMap *sm) {
     sm->fd = -1;
 }
 
-static bool q4_is_vision_or_aux_name(const char *name, PtQwen4StDtype dt) {
-    if (strncmp(name, "model.visual.", 13) == 0 || strncmp(name, "visual.", 7) == 0) return true;
+static bool q4_is_vision_or_aux_name(const char *name, PtQwen4StDtype dt, const PtQwen4Config *cfg) {
+    if (strncmp(name, "model.visual.", 13) == 0 ||
+        strncmp(name, "visual.", 7) == 0 ||
+        strncmp(name, "model.vision_tower.", 19) == 0 ||
+        strncmp(name, "vision_tower.", 13) == 0 ||
+        strncmp(name, "model.multi_modal_projector.", 28) == 0 ||
+        strncmp(name, "multi_modal_projector.", 22) == 0 ||
+        strncmp(name, "base_model.model.model.visual.", 30) == 0 ||
+        strncmp(name, "base_model.model.visual.", 24) == 0) {
+        return true;
+    }
     if (dt == PT_Q4_ST_I64 && strstr(name, ".ple.") != NULL) return true;
+    if (cfg && cfg->n_layer_nextn == 0 &&
+        (strncmp(name, "mtp.", 4) == 0 || strncmp(name, "model.mtp.", 10) == 0)) {
+        return true;
+    }
     return false;
 }
 
@@ -606,7 +633,7 @@ static bool q4_parse_shard_tensors(PtQwen4Index *idx, int shard_idx, coax_t_Qwen
             if (sc.p >= sc.n || sc.s[sc.p] != '{') return false;
             sc.p++;
             char dt_str[16] = {0};
-            int64_t shape[4] = {1, 1, 1, 1};
+            int64_t shape[PT_QWEN4_MAX_DIMS] = {1, 1, 1, 1, 1, 1, 1, 1};
             int ndims = 0;
             uint64_t off0 = 0, off1 = 0;
             bool got_offs = false;
@@ -629,7 +656,7 @@ static bool q4_parse_shard_tensors(PtQwen4Index *idx, int shard_idx, coax_t_Qwen
                     else {
                         while (sc.p < sc.n) {
                             uint64_t dv = 0;
-                            if (ndims >= 4 || !q4_js_u64(&sc, &dv) || dv == 0 || dv > (uint64_t)INT64_MAX) {
+                            if (ndims >= PT_QWEN4_MAX_DIMS || !q4_js_u64(&sc, &dv) || dv == 0 || dv > (uint64_t)INT64_MAX) {
                                 q4_err(err, err_cap, "invalid shape on '%s'", tname);
                                 return false;
                             }
@@ -692,13 +719,13 @@ static bool q4_parse_shard_tensors(PtQwen4Index *idx, int shard_idx, coax_t_Qwen
             te->shard_index = shard_idx;
             te->st_dtype = sdt;
             te->ndims = ndims;
-            for (int d = 0; d < 4; d++) te->shape[d] = shape[d];
+            for (int d = 0; d < PT_QWEN4_MAX_DIMS; d++) te->shape[d] = shape[d];
             te->data_offset_start = off0;
             te->data_offset_end = off1;
             te->num_bytes = nbytes;
             idx->observed_total_bytes += nbytes;
 
-            if (q4_is_vision_or_aux_name(tname, sdt)) {
+            if (q4_is_vision_or_aux_name(tname, sdt, &idx->cfg)) {
                 te->is_vision_or_aux = true;
                 idx->vision_aux_bytes += nbytes;
                 idx->num_tensors++;
@@ -802,37 +829,83 @@ static bool q4_parse_shard_tensors(PtQwen4Index *idx, int shard_idx, coax_t_Qwen
                     hd.layer >= 0 && hd.layer < PT_QWEN4_MAX_LAYERS &&
                     (hd.kind == COAX_Q4TensorKind_moe_gate_exps ||
                      hd.kind == COAX_Q4TensorKind_moe_up_exps ||
+                     hd.kind == COAX_Q4TensorKind_moe_gate_up_exps ||
                      hd.kind == COAX_Q4TensorKind_moe_down_exps)) {
-                    float **slot3d = (hd.kind == COAX_Q4TensorKind_moe_gate_exps) ? &idx->moe_gate_tpu_3d[hd.layer]
-                                   : (hd.kind == COAX_Q4TensorKind_moe_up_exps)   ? &idx->moe_up_tpu_3d[hd.layer]
-                                                                                  : &idx->moe_down_tpu_3d[hd.layer];
                     int64_t n_exp = idx->cfg.n_expert;
-                    int64_t r_out = hd.per_expert ? shape[0] : shape[1];
-                    int64_t c_in  = hd.per_expert ? shape[1] : shape[2];
-                    size_t stride = (size_t)(r_out * c_in);
-                    size_t tot3d = (size_t)n_exp * stride;
-                    if (!*slot3d) {
-                        *slot3d = (float *)calloc(tot3d, sizeof(float));
-                        if (!*slot3d) return false;
-                    }
-                    float *tmp2d = (float *)malloc(stride * sizeof(float));
-                    if (!tmp2d) return false;
-                    coax_v_f32 v3d = { *slot3d, (int64_t)tot3d };
-                    int64_t e_begin = hd.per_expert ? hd.expert_idx : 0;
-                    int64_t e_end   = hd.per_expert ? (hd.expert_idx + 1) : n_exp;
-                    for (int64_t e = e_begin; e < e_end; e++) {
-                        const uint8_t *esrc = raw_ptr + (hd.per_expert ? 0u : ((size_t)e * stride * eb));
-                        if (!q4_decode_elems_to_f32(esrc, sdt, stride, tmp2d)) { free(tmp2d); return false; }
-                        coax_rv_f32 v2d = { tmp2d, (int64_t)stride };
-                        if (q4_moe_pack_expert_tpu(n_exp, r_out, c_in, e, v2d, v3d) != COAX_Q4BridgeStatus_ok) {
-                            free(tmp2d);
-                            q4_err(err, err_cap, "q4_moe_pack_expert_tpu failed on '%s' expert %lld",
-                                   tname, (long long)e);
-                            return false;
+                    if (hd.kind == COAX_Q4TensorKind_moe_gate_up_exps) {
+                        if (hd.per_expert || (shape[1] % 2) != 0) return false;
+                        int64_t r_out = shape[1] / 2;
+                        int64_t c_in  = shape[2];
+                        size_t stride = (size_t)(r_out * c_in);
+                        size_t tot3d  = (size_t)n_exp * stride;
+                        if (!idx->moe_gate_tpu_3d[hd.layer]) {
+                            idx->moe_gate_tpu_3d[hd.layer] = (float *)calloc(tot3d, sizeof(float));
+                            if (!idx->moe_gate_tpu_3d[hd.layer]) return false;
                         }
+                        if (!idx->moe_up_tpu_3d[hd.layer]) {
+                            idx->moe_up_tpu_3d[hd.layer] = (float *)calloc(tot3d, sizeof(float));
+                            if (!idx->moe_up_tpu_3d[hd.layer]) return false;
+                        }
+                        float *tmp2d = (float *)malloc(stride * sizeof(float));
+                        if (!tmp2d) return false;
+                        coax_v_f32 vg3d = { idx->moe_gate_tpu_3d[hd.layer], (int64_t)tot3d };
+                        coax_v_f32 vu3d = { idx->moe_up_tpu_3d[hd.layer],   (int64_t)tot3d };
+                        for (int64_t e = 0; e < n_exp; e++) {
+                            const uint8_t *egate = raw_ptr + ((size_t)e * 2u * stride) * eb;
+                            const uint8_t *eup   = egate + stride * eb;
+                            if (!q4_decode_elems_to_f32(egate, sdt, stride, tmp2d)) { free(tmp2d); return false; }
+                            coax_rv_f32 v2d_g = { tmp2d, (int64_t)stride };
+                            if (q4_moe_pack_expert_tpu(n_exp, r_out, c_in, e, v2d_g, vg3d) != COAX_Q4BridgeStatus_ok) {
+                                free(tmp2d);
+                                q4_err(err, err_cap, "q4_moe_pack_expert_tpu(gate) failed on '%s' expert %lld",
+                                       tname, (long long)e);
+                                return false;
+                            }
+                            if (!q4_decode_elems_to_f32(eup, sdt, stride, tmp2d)) { free(tmp2d); return false; }
+                            coax_rv_f32 v2d_u = { tmp2d, (int64_t)stride };
+                            if (q4_moe_pack_expert_tpu(n_exp, r_out, c_in, e, v2d_u, vu3d) != COAX_Q4BridgeStatus_ok) {
+                                free(tmp2d);
+                                q4_err(err, err_cap, "q4_moe_pack_expert_tpu(up) failed on '%s' expert %lld",
+                                       tname, (long long)e);
+                                return false;
+                            }
+                        }
+                        free(tmp2d);
+                    } else {
+                        float **slot3d = (hd.kind == COAX_Q4TensorKind_moe_gate_exps) ? &idx->moe_gate_tpu_3d[hd.layer]
+                                       : (hd.kind == COAX_Q4TensorKind_moe_up_exps)   ? &idx->moe_up_tpu_3d[hd.layer]
+                                                                                      : &idx->moe_down_tpu_3d[hd.layer];
+                        int64_t r_out = hd.per_expert ? shape[0] : shape[1];
+                        int64_t c_in  = hd.per_expert ? shape[1] : shape[2];
+                        size_t stride = (size_t)(r_out * c_in);
+                        size_t tot3d = (size_t)n_exp * stride;
+                        if (!*slot3d) {
+                            *slot3d = (float *)calloc(tot3d, sizeof(float));
+                            if (!*slot3d) return false;
+                        }
+                        float *tmp2d = (float *)malloc(stride * sizeof(float));
+                        if (!tmp2d) return false;
+                        coax_v_f32 v3d = { *slot3d, (int64_t)tot3d };
+                        int64_t e_begin = hd.per_expert ? hd.expert_idx : 0;
+                        int64_t e_end   = hd.per_expert ? (hd.expert_idx + 1) : n_exp;
+                        for (int64_t e = e_begin; e < e_end; e++) {
+                            const uint8_t *esrc = raw_ptr + (hd.per_expert ? 0u : ((size_t)e * stride * eb));
+                            if (!q4_decode_elems_to_f32(esrc, sdt, stride, tmp2d)) { free(tmp2d); return false; }
+                            coax_rv_f32 v2d = { tmp2d, (int64_t)stride };
+                            if (q4_moe_pack_expert_tpu(n_exp, r_out, c_in, e, v2d, v3d) != COAX_Q4BridgeStatus_ok) {
+                                free(tmp2d);
+                                q4_err(err, err_cap, "q4_moe_pack_expert_tpu failed on '%s' expert %lld",
+                                       tname, (long long)e);
+                                return false;
+                            }
+                        }
+                        free(tmp2d);
                     }
-                    free(tmp2d);
-                    idx->has_packed_moe[hd.layer] = true;
+                    idx->has_packed_moe[hd.layer] = (
+                        idx->moe_gate_tpu_3d[hd.layer] != NULL &&
+                        idx->moe_up_tpu_3d[hd.layer] != NULL &&
+                        idx->moe_down_tpu_3d[hd.layer] != NULL
+                    );
                 }
                 idx->num_tensors++;
             }
@@ -920,7 +993,7 @@ PtStatus pt_qwen4_index_open(const char *model_dir,
                     if (sc.p >= sc.n || sc.s[sc.p] != ':') { free(ibuf); pt_qwen4_index_close(out_idx); return PT_ARGUMENT; }
                     sc.p++;
                     if (strcmp(mk, "total_size") == 0) {
-                        if (!q4_js_u64(&sc, &out_idx->declared_total_bytes)) {
+                        if (!q4_js_exact_bytes_u64(&sc, &out_idx->declared_total_bytes)) {
                             free(ibuf); pt_qwen4_index_close(out_idx); return PT_ARGUMENT;
                         }
                     } else if (!q4_js_skip(&sc, 2)) {
@@ -986,8 +1059,10 @@ PtStatus pt_qwen4_index_open(const char *model_dir,
     }
 
     /* Compute deterministic base_sha256 over shard header JSONs + tensor byte sizes. */
-    size_t dig_cap = 256;
-    for (size_t s = 0; s < out_idx->num_shards; s++) dig_cap += out_idx->shards[s].header_len + 64u;
+    size_t dig_cap = 512;
+    for (size_t s = 0; s < out_idx->num_shards; s++) {
+        dig_cap += out_idx->shards[s].header_len + strlen(out_idx->shards[s].filename) + 32u;
+    }
     char *dig_buf = (char *)malloc(dig_cap);
     if (!dig_buf) { pt_qwen4_index_close(out_idx); return PT_MEMORY; }
     size_t dp = 0;

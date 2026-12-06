@@ -18,6 +18,7 @@ extern "C" {
 #endif
 
 #define PT_QWEN4_MAX_LAYERS     64
+#define PT_QWEN4_MAX_DIMS       8
 #define PT_QWEN4_MAX_PLE_NGRAM  4
 #define PT_QWEN4_MAX_PLE_HEADS  32
 #define PT_QWEN4_MAX_PLE_SHARDS 256
@@ -121,7 +122,7 @@ typedef struct {
     bool           tpu_transpose_2d;
     bool           is_vision_or_aux;
     int            ndims;
-    int64_t        shape[4];
+    int64_t        shape[PT_QWEN4_MAX_DIMS];
     uint64_t       data_offset_start;
     uint64_t       data_offset_end;
     uint64_t       num_bytes;

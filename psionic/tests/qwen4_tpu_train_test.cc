@@ -333,7 +333,7 @@ static void write_synthetic_qwen4_checkpoint(const std::string &dir, const PtQwe
 }
 
 static void test_suite1_safetensors_and_host_ple(const std::string &root) {
-    printf("[1/4] Verifying 8-group Qwen4 safetensors bridge + A_log->ssm_a + 3D MoE pack + 128-shard Host-PLE gather...\n");
+    printf("[1/6] Verifying 8-group Qwen4 safetensors bridge + A_log->ssm_a + 3D MoE pack + 128-shard Host-PLE gather...\n");
 
     /* Verify canonical 35B-A3B defaults: 128 shards * [1250028, 128] BF16 = 40.96 GB DDR5, PAD=248044. */
     PtQwen4Config cfg35;
@@ -516,6 +516,7 @@ static Qwen4TrainCliConfig make_base_cli(const std::string &mdir, const std::str
     cli.max_staleness_tau = 16;
     cli.lr = 0.025;
     cli.weight_decay = 0.001;
+    cli.skip_admit = true; /* Suites 2-4 use compact n_embd=16 for exact CPU VJP verification */
     return cli;
 }
 
@@ -540,7 +541,7 @@ static void assert_strict_descent_and_zero_leak(const Qwen4TrainSummary &s, cons
 }
 
 static void test_suite2_modes_and_zero_hbm_leak(const std::string &root) {
-    printf("[2/4] Verifying ATIF -> trace-dag -> pack-doc -> SFT / MOPD / GSPO / Stage-6 MTP 8-step PJRT runs...\n");
+    printf("[2/6] Verifying ATIF -> trace-dag -> pack-doc -> SFT / MOPD / GSPO / Stage-6 MTP 8-step PJRT runs...\n");
     std::string mdir = root + "/model_v64";
     std::string jpath = root + "/traces.jsonl";
     std::string t1 = root + "/teacher_swe.bin";
@@ -592,7 +593,7 @@ static void test_suite2_modes_and_zero_hbm_leak(const std::string &root) {
 }
 
 static void test_suite3_spot_preemption_resume_and_spend_guard(const std::string &root) {
-    printf("[3/4] Verifying SIGTERM Spot preemption mid-run save & bit-identical step-8 resume...\n");
+    printf("[3/6] Verifying SIGTERM Spot preemption mid-run save & bit-identical step-8 resume...\n");
     std::string mdir = root + "/model_v64";
     std::string jpath = root + "/traces.jsonl";
     std::string ckpt_ref = root + "/ckpt_continuous";
@@ -743,7 +744,7 @@ static bool inspect_gguf_lora_kv(
 }
 
 static void test_suite4_gguf_v3_lora_export_and_roundtrip(const std::string &root) {
-    printf("[4/4] Verifying GGUF v3 --lora adapter export (qwen4exp, rsLoRA alpha*sqrt(r)) & round-trip...\n");
+    printf("[4/6] Verifying GGUF v3 --lora adapter export (qwen4exp, rsLoRA alpha*sqrt(r)) & round-trip...\n");
     std::string mdir = root + "/model_v64";
     std::string jpath = root + "/traces.jsonl";
     std::string gguf_f32  = root + "/qwen4-rslora-f32.gguf";
@@ -825,6 +826,577 @@ static void test_suite4_gguf_v3_lora_export_and_roundtrip(const std::string &roo
     pt_qwen4_lora_free(&rt_bf16);
 }
 
+struct SparseStDesc {
+    std::string name;
+    std::string dtype;
+    std::vector<int64_t> shape;
+    uint64_t nbytes;
+};
+
+static SparseStDesc make_sparse_desc(
+    const std::string &name,
+    const std::string &dtype,
+    const std::vector<int64_t> &shape
+) {
+    SparseStDesc d;
+    d.name = name;
+    d.dtype = dtype;
+    d.shape = shape;
+    uint64_t elems = 1;
+    for (size_t i = 0; i < shape.size(); i++) elems *= (uint64_t)shape[i];
+    uint64_t eb = (dtype == "I64") ? 8ULL : ((dtype == "F32") ? 4ULL : 2ULL);
+    d.nbytes = elems * eb;
+    return d;
+}
+
+static uint64_t write_sparse_safetensors_shard(
+    const std::string &path,
+    const std::vector<SparseStDesc> &descs
+) {
+    std::string hdr = "{";
+    uint64_t off = 0;
+    for (size_t i = 0; i < descs.size(); i++) {
+        if (i > 0) hdr += ",";
+        hdr += "\"" + descs[i].name + "\":{\"dtype\":\"" + descs[i].dtype + "\",\"shape\":[";
+        for (size_t k = 0; k < descs[i].shape.size(); k++) {
+            if (k > 0) hdr += ",";
+            hdr += std::to_string((long long)descs[i].shape[k]);
+        }
+        uint64_t end = off + descs[i].nbytes;
+        hdr += "],\"data_offsets\":[" + std::to_string((unsigned long long)off) + "," +
+               std::to_string((unsigned long long)end) + "]}";
+        off = end;
+    }
+    hdr += "}";
+    while ((hdr.size() % 8u) != 0u) hdr.push_back(' ');
+
+    int fd = open(path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    CHECK(fd >= 0, "open sparse shard %s failed", path.c_str());
+    uint64_t hlen = (uint64_t)hdr.size();
+    uint8_t le8[8];
+    for (int b = 0; b < 8; b++) le8[b] = (uint8_t)((hlen >> (8 * b)) & 0xffu);
+    CHECK(write(fd, le8, 8) == 8, "write header len");
+    CHECK(write(fd, hdr.data(), hdr.size()) == (ssize_t)hdr.size(), "write header");
+    CHECK(ftruncate(fd, (off_t)(8ULL + hlen + off)) == 0, "ftruncate sparse shard");
+    close(fd);
+    return off;
+}
+
+static StTensorSpec make_i64_spec(const std::string &name, const std::vector<int64_t> &vals) {
+    StTensorSpec sp;
+    sp.name = name;
+    sp.dtype = "I64";
+    sp.shape = { (int64_t)vals.size() };
+    sp.raw.resize(vals.size() * sizeof(int64_t));
+    if (!vals.empty()) memcpy(sp.raw.data(), vals.data(), sp.raw.size());
+    return sp;
+}
+
+static void write_sparse_33shard_real_35b_index(const std::string &dir) {
+    (void)mkdir(dir.c_str(), 0755);
+    PtQwen4Config cfg35;
+    pt_qwen4_35b_a3b_config(&cfg35, true);
+    coax_t_Qwen4Hparams hp = test_cfg_to_hp(cfg35);
+
+    std::vector<SparseStDesc> shards[33];
+    auto add_kind = [&](int sidx, coax_t_Q4TensorKind kind, int64_t layer,
+                        int64_t ple_shards = 0, int64_t shard_idx = 0) {
+        int64_t ps = (ple_shards > 0) ? ple_shards : 1;
+        coax_t_Q4HfTensorDesc d = q4_make_hf_desc(
+            hp, kind, layer, COAX_Q4HfPrefix_vlm_language_model,
+            COAX_Q4PrecisionProfile_bf16_canonical, false, 0, ps, shard_idx, 0, false
+        );
+        CHECK(d.status == COAX_Q4BridgeStatus_ok, "35B hf_desc kind=%u layer=%lld",
+              (unsigned)kind, (long long)layer);
+        uint8_t nbuf[256];
+        coax_v_u8 nv = { nbuf, 255 };
+        int64_t nl = q4_format_hf_name(hp, d, nv);
+        CHECK(nl > 0, "35B format_hf_name");
+        std::vector<int64_t> sh;
+        for (int64_t i = 0; i < d.ndims; i++) sh.push_back(d.dims.e[i]);
+        shards[sidx].push_back(make_sparse_desc(std::string((const char *)nbuf, (size_t)nl), "BF16", sh));
+    };
+
+    /* Root language_model + untied lm_head + 5D/2D model.visual.* multimodal tower */
+    add_kind(0, COAX_Q4TensorKind_tok_embd,       -1);
+    add_kind(0, COAX_Q4TensorKind_output_hc_norm, -1);
+    add_kind(0, COAX_Q4TensorKind_output_hc_down, -1);
+    add_kind(0, COAX_Q4TensorKind_output_hc_up,   -1);
+    shards[0].push_back(make_sparse_desc("model.visual.patch_embed.proj.weight", "BF16", {1152, 3, 2, 16, 16}));
+    shards[0].push_back(make_sparse_desc("model.visual.pos_embed.weight", "BF16", {2304, 1152}));
+    shards[0].push_back(make_sparse_desc("model.visual.blocks.0.attn.qkv.weight", "BF16", {3456, 1152}));
+    shards[0].push_back(make_sparse_desc("model.visual.merger.linear_fc1.weight", "BF16", {4608, 4608}));
+    add_kind(32, COAX_Q4TensorKind_lm_head, -1);
+
+    /* 40 trunk layers + blk.40 mtp.* using exact upstream fused gate_up_proj + index_qk_proj */
+    for (int64_t l = 0; l < 41; l++) {
+        int sidx = (l < 40) ? (1 + (int)((l * 19) / 40)) : 32;
+        add_kind(sidx, COAX_Q4TensorKind_hc_attn_norm, l);
+        add_kind(sidx, COAX_Q4TensorKind_hc_attn_down, l);
+        add_kind(sidx, COAX_Q4TensorKind_hc_attn_up,   l);
+        add_kind(sidx, COAX_Q4TensorKind_hc_ffn_norm,  l);
+        add_kind(sidx, COAX_Q4TensorKind_hc_ffn_down,  l);
+        add_kind(sidx, COAX_Q4TensorKind_hc_ffn_up,    l);
+        if (cfg35.is_recurrent[l]) {
+            add_kind(sidx, COAX_Q4TensorKind_gdn_a_log,      l);
+            add_kind(sidx, COAX_Q4TensorKind_gdn_dt_bias,    l);
+            add_kind(sidx, COAX_Q4TensorKind_gdn_wqkv_gate,  l);
+            add_kind(sidx, COAX_Q4TensorKind_gdn_beta_alpha, l);
+            add_kind(sidx, COAX_Q4TensorKind_gdn_conv1d,     l);
+            add_kind(sidx, COAX_Q4TensorKind_gdn_norm,       l);
+            add_kind(sidx, COAX_Q4TensorKind_gdn_out,        l);
+        } else {
+            add_kind(sidx, COAX_Q4TensorKind_qsa_wq,          l);
+            add_kind(sidx, COAX_Q4TensorKind_qsa_wk,          l);
+            add_kind(sidx, COAX_Q4TensorKind_qsa_wv,          l);
+            add_kind(sidx, COAX_Q4TensorKind_qsa_wo,          l);
+            add_kind(sidx, COAX_Q4TensorKind_qsa_q_norm,      l);
+            add_kind(sidx, COAX_Q4TensorKind_qsa_k_norm,      l);
+            add_kind(sidx, COAX_Q4TensorKind_qsa_idx_qk_proj, l);
+            add_kind(sidx, COAX_Q4TensorKind_qsa_idx_q_norm,  l);
+            add_kind(sidx, COAX_Q4TensorKind_qsa_idx_k_norm,  l);
+        }
+        add_kind(sidx, COAX_Q4TensorKind_moe_router_gate,    l);
+        add_kind(sidx, COAX_Q4TensorKind_moe_gate_up_exps,   l);
+        add_kind(sidx, COAX_Q4TensorKind_moe_down_exps,      l);
+        add_kind(sidx, COAX_Q4TensorKind_moe_shexp_gate_inp, l);
+        add_kind(sidx, COAX_Q4TensorKind_moe_gate_shexp,     l);
+        add_kind(sidx, COAX_Q4TensorKind_moe_up_shexp,       l);
+        add_kind(sidx, COAX_Q4TensorKind_moe_down_shexp,     l);
+    }
+    /* MTP head norms/projections (mtp.fc_embedding, mtp.fc_hidden, mtp.hyper_connection_mixer.*) */
+    add_kind(32, COAX_Q4TensorKind_nextn_enorm,        40);
+    add_kind(32, COAX_Q4TensorKind_nextn_hnorm,        40);
+    add_kind(32, COAX_Q4TensorKind_nextn_fc_embedding, 40);
+    add_kind(32, COAX_Q4TensorKind_nextn_fc_hidden,    40);
+    add_kind(32, COAX_Q4TensorKind_nextn_hc_head_norm, 40);
+    add_kind(32, COAX_Q4TensorKind_nextn_hc_head_down, 40);
+    add_kind(32, COAX_Q4TensorKind_nextn_hc_head_up,   40);
+
+    /* Layer 1 PLE dense projections + 128 BF16 shards + 3 upstream I64 PLE metadata buffers */
+    add_kind(20, COAX_Q4TensorKind_ple_key,        1);
+    add_kind(20, COAX_Q4TensorKind_ple_value,      1);
+    add_kind(20, COAX_Q4TensorKind_ple_conv1d,     1);
+    add_kind(20, COAX_Q4TensorKind_ple_norm_key,   1);
+    add_kind(20, COAX_Q4TensorKind_ple_norm_query, 1);
+    add_kind(20, COAX_Q4TensorKind_ple_norm_conv,  1);
+    shards[20].push_back(make_sparse_desc(
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.layer_multipliers", "I64", {3}));
+    shards[20].push_back(make_sparse_desc(
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.ngram_heads_offsets", "I64", {16}));
+    shards[20].push_back(make_sparse_desc(
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.ngram_heads_vocab_sizes", "I64", {16}));
+    for (int64_t s = 0; s < 128; s++) {
+        int sidx = 20 + (int)((s * 12) / 128);
+        add_kind(sidx, COAX_Q4TensorKind_ple_token_embd, 1, 128, s);
+    }
+
+    uint64_t total_bytes = 0;
+    std::string wmap;
+    for (int i = 0; i < 33; i++) {
+        char fname[64];
+        snprintf(fname, sizeof(fname), "model-%05d-of-00033.safetensors", i + 1);
+        total_bytes += write_sparse_safetensors_shard(dir + "/" + fname, shards[i]);
+        for (size_t k = 0; k < shards[i].size(); k++) {
+            if (!wmap.empty()) wmap += ",";
+            wmap += "\"" + shards[i][k].name + "\":\"" + std::string(fname) + "\"";
+        }
+    }
+    /* Match upstream Qwen/Qwen4-35B-A3B (849378c8) float total_size format (<N>.0)! */
+    std::string idx_json = "{\"metadata\":{\"total_size\":" +
+                           std::to_string((unsigned long long)total_bytes) +
+                           ".0},\"weight_map\":{" + wmap + "}}\n";
+    FILE *fp = fopen((dir + "/model.safetensors.index.json").c_str(), "wb");
+    CHECK(fp != nullptr, "write 35B index.json");
+    CHECK(fwrite(idx_json.data(), 1, idx_json.size(), fp) == idx_json.size(), "fwrite 35B index.json");
+    fclose(fp);
+}
+
+static void test_suite5_real_upstream_33shard_qwen4_index(const std::string &root) {
+    printf("[5/6] Verifying real upstream Qwen/Qwen4-35B-A3B (849378c8) 33-shard index, 5D vision skip, I64 PLE, & fused gate_up_proj...\n");
+
+    /* 5a. Dense scaled 33-shard checkpoint with fused mlp.experts.gate_up_proj, 5D visual, I64 PLE, & .0 total_size */
+    std::string dir_scaled = root + "/model_upstream_33s_scaled";
+    (void)mkdir(dir_scaled.c_str(), 0755);
+    PtQwen4Config cfg = make_synthetic_qwen4_cfg(true, 64);
+    coax_t_Qwen4Hparams hp = test_cfg_to_hp(cfg);
+    std::vector<StTensorSpec> svec[33];
+
+    push_hf_kind(svec[0], hp, COAX_Q4TensorKind_tok_embd,       -1, false, 0, 0, 0, 501, 0.2f);
+    push_hf_kind(svec[0], hp, COAX_Q4TensorKind_output_hc_norm, -1, false, 0, 0, 0, 502, 0.05f, 1.0f);
+    push_hf_kind(svec[0], hp, COAX_Q4TensorKind_output_hc_down, -1, false, 0, 0, 0, 503);
+    push_hf_kind(svec[0], hp, COAX_Q4TensorKind_output_hc_up,   -1, false, 0, 0, 0, 504);
+    svec[0].push_back(make_tensor_spec("model.visual.patch_embed.proj.weight", "BF16", {16, 3, 2, 4, 4}, 505));
+    svec[0].push_back(make_tensor_spec("model.visual.blocks.0.attn.qkv.weight", "BF16", {48, 16}, 506));
+    svec[0].push_back(make_tensor_spec("model.visual.merger.linear_fc1.weight", "BF16", {32, 32}, 507));
+    push_hf_kind(svec[32], hp, COAX_Q4TensorKind_lm_head, -1, false, 0, 0, 0, 508, 0.2f);
+
+    for (int64_t l = 0; l < 5; l++) {
+        int si = 1 + (int)l;
+        push_hf_kind(svec[si], hp, COAX_Q4TensorKind_hc_attn_norm,     l, false, 0, 0, 0, 600 + (uint64_t)l, 0.02f, 1.0f);
+        push_hf_kind(svec[si], hp, COAX_Q4TensorKind_hc_attn_down,     l, false, 0, 0, 0, 610 + (uint64_t)l);
+        push_hf_kind(svec[si], hp, COAX_Q4TensorKind_hc_attn_up,       l, false, 0, 0, 0, 620 + (uint64_t)l);
+        push_hf_kind(svec[si], hp, COAX_Q4TensorKind_moe_router_gate,  l, false, 0, 0, 0, 630 + (uint64_t)l);
+        push_hf_kind(svec[si], hp, COAX_Q4TensorKind_moe_gate_up_exps, l, false, 0, 0, 0, 640 + (uint64_t)l);
+        push_hf_kind(svec[si], hp, COAX_Q4TensorKind_moe_down_exps,    l, false, 0, 0, 0, 650 + (uint64_t)l);
+        if (cfg.is_recurrent[l]) {
+            push_hf_kind(svec[si], hp, COAX_Q4TensorKind_gdn_a_log, l, false, 0, 0, 0, 660 + (uint64_t)l, 0.2f, 1.0f);
+        } else {
+            push_hf_kind(svec[si], hp, COAX_Q4TensorKind_qsa_wq,          l, false, 0, 0, 0, 670 + (uint64_t)l);
+            push_hf_kind(svec[si], hp, COAX_Q4TensorKind_qsa_idx_qk_proj, l, false, 0, 0, 0, 680 + (uint64_t)l);
+        }
+    }
+    push_hf_kind(svec[31], hp, COAX_Q4TensorKind_nextn_fc_embedding, 4, false, 0, 0, 0, 700);
+    push_hf_kind(svec[31], hp, COAX_Q4TensorKind_nextn_fc_hidden,    4, false, 0, 0, 0, 701);
+    svec[6].push_back(make_i64_spec(
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.layer_multipliers", {11, 13, 17}));
+    svec[6].push_back(make_i64_spec(
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.ngram_heads_offsets", {0, 256, 512, 768}));
+    svec[6].push_back(make_i64_spec(
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.ngram_heads_vocab_sizes", {251, 251, 251, 251}));
+    for (int64_t s = 0; s < 128; s++) {
+        int si = 6 + (int)(s % 25);
+        push_hf_kind(svec[si], hp, COAX_Q4TensorKind_ple_token_embd, 1, false, 0, 128, s, 800 + (uint64_t)s, 0.4f);
+    }
+
+    uint64_t scaled_bytes = 0;
+    std::string wmap;
+    for (int i = 0; i < 33; i++) {
+        char fname[64];
+        snprintf(fname, sizeof(fname), "model-%05d-of-00033.safetensors", i + 1);
+        write_safetensors_shard(dir_scaled + "/" + fname, svec[i]);
+        for (size_t k = 0; k < svec[i].size(); k++) {
+            scaled_bytes += (uint64_t)svec[i][k].raw.size();
+            if (!wmap.empty()) wmap += ",";
+            wmap += "\"" + svec[i][k].name + "\":\"" + std::string(fname) + "\"";
+        }
+    }
+    std::string idx_json = "{\"metadata\":{\"total_size\":" + std::to_string((unsigned long long)scaled_bytes) +
+                           ".0},\"weight_map\":{" + wmap + "}}\n";
+    FILE *ifp = fopen((dir_scaled + "/model.safetensors.index.json").c_str(), "wb");
+    CHECK(ifp != nullptr && fwrite(idx_json.data(), 1, idx_json.size(), ifp) == idx_json.size(), "write scaled 33s");
+    fclose(ifp);
+
+    PtQwen4Index idx33;
+    char err[512];
+    CHECK(pt_qwen4_index_open(dir_scaled.c_str(), &cfg, true, &idx33, err, sizeof(err)) == PT_OK, "idx33: %s", err);
+    CHECK(idx33.num_shards == 33 && idx33.declared_total_bytes == scaled_bytes, "33 shards & .0 total_size");
+    CHECK(idx33.tpu_ple_hbm_bytes == 0 && idx33.vision_aux_bytes > 0, "5D visual + I64 PLE skipped cleanly");
+    for (int64_t l = 0; l < 5; l++) {
+        CHECK(idx33.has_packed_moe[l] && idx33.moe_gate_tpu_3d[l] && idx33.moe_up_tpu_3d[l] && idx33.moe_down_tpu_3d[l],
+              "fused gate_up_proj 3D TPU split missing on layer %lld", (long long)l);
+    }
+    pt_qwen4_index_close(&idx33);
+
+    /* Verify --no-mtp (n_layer_nextn == 0) cleanly skips mtp.* tensors rather than failing bad_layer! */
+    PtQwen4Config cfg_nomtp = make_synthetic_qwen4_cfg(false, 64);
+    CHECK(pt_qwen4_index_open(dir_scaled.c_str(), &cfg_nomtp, true, &idx33, err, sizeof(err)) == PT_OK,
+          "idx33 no-mtp: %s", err);
+    CHECK(idx33.group_tensor_counts[COAX_Q4ParamGroup_nextn_mtp] == 0, "mtp.* must be skipped when n_layer_nextn=0");
+    pt_qwen4_index_close(&idx33);
+
+    /* 5b. Full 33-shard Qwen/Qwen4-35B-A3B (849378c8) sparse safetensors index (40.96 GB PLE, 5D visual, mtp.*) */
+    std::string dir35 = root + "/model_real_35b_33s";
+    write_sparse_33shard_real_35b_index(dir35);
+    PtQwen4Config cfg35;
+    pt_qwen4_35b_a3b_config(&cfg35, true);
+    PtQwen4Index idx35;
+    CHECK(pt_qwen4_index_open(dir35.c_str(), &cfg35, false, &idx35, err, sizeof(err)) == PT_OK, "idx35: %s", err);
+    CHECK(idx35.num_shards == 33 && idx35.tpu_ple_hbm_bytes == 0, "35B 33 shards, 0 PLE HBM");
+    CHECK(idx35.ple_mmap_bytes == 40960917504ULL && idx35.vision_aux_bytes > 0, "40.96 GB PLE + visual skip");
+    PtQwen4PleHost ple35;
+    CHECK(pt_qwen4_ple_bind_host(&idx35, &ple35, err, sizeof(err)) == PT_OK && ple35.tpu_hbm_bytes == 0, "ple35 bind");
+    pt_qwen4_index_close(&idx35);
+    printf("  [Upstream-33Shard] 33 shards, .0 float total_size, 5D visual skip, I64 PLE, fused gate_up_proj OK!\n");
+}
+
+static PtQwen4Config make_mxu128_v6e_cfg(void) {
+    PtQwen4Config c;
+    memset(&c, 0, sizeof(c));
+    c.n_layer = 2;
+    c.n_layer_nextn = 0;
+    c.context_length = 1024;
+    c.n_embd = 128;
+    c.n_vocab = 1024;
+    c.n_head = 4;
+    c.n_head_kv = 2;
+    c.key_length = 32;
+    c.value_length = 32;
+    c.rope_dim = 16;
+    c.rope_sections[0] = 2; c.rope_sections[1] = 2; c.rope_sections[2] = 2; c.rope_sections[3] = 2;
+    c.n_expert = 8;
+    c.n_expert_used = 2;
+    c.n_ff_exp = 128;
+    c.n_ff_shexp = 128;
+    c.ssm_conv_kernel = 4;
+    c.ssm_state_size = 16;
+    c.ssm_group_count = 2;
+    c.ssm_dt_rank = 8;
+    c.ssm_inner_size = 128;
+    c.hc_count = 2;
+    c.hc_lowrank = 128;
+    c.indexer_head_count = 2;
+    c.indexer_key_length = 16;
+    c.indexer_top_k = 8;
+    c.full_attention_interval = 2;
+    c.is_recurrent[0] = true;  c.compress_ratios[0] = 0;
+    c.is_recurrent[1] = false; c.compress_ratios[1] = 4;
+    c.n_ple = 0;
+    c.ple_eos_token_id = 1022;
+    c.ple_image_token_id = 1023;
+    c.vlm_hf_prefix = false; /* Also exercises text-only model.* HF prefix! */
+    return c;
+}
+
+static void write_mxu128_text_checkpoint(const std::string &dir, const PtQwen4Config &cfg) {
+    (void)mkdir(dir.c_str(), 0755);
+    coax_t_Qwen4Hparams hp = test_cfg_to_hp(cfg);
+    std::vector<StTensorSpec> s1;
+    auto push_text = [&](coax_t_Q4TensorKind kind, int64_t layer, uint64_t seed, float sc = 0.05f, float bi = 0.0f) {
+        coax_t_Q4HfTensorDesc d = q4_make_hf_desc(
+            hp, kind, layer, COAX_Q4HfPrefix_text_causal_lm,
+            COAX_Q4PrecisionProfile_bf16_canonical, false, 0, 1, 0, 0, false
+        );
+        CHECK(d.status == COAX_Q4BridgeStatus_ok, "mxu128 hf_desc kind=%u", (unsigned)kind);
+        uint8_t nbuf[256];
+        coax_v_u8 nv = { nbuf, 255 };
+        int64_t nl = q4_format_hf_name(hp, d, nv);
+        CHECK(nl > 0, "mxu128 format_hf_name");
+        std::vector<int64_t> sh;
+        for (int64_t i = 0; i < d.ndims; i++) sh.push_back(d.dims.e[i]);
+        std::string dt = (d.dtype == COAX_Q4Dtype_f32) ? "F32" : "BF16";
+        s1.push_back(make_tensor_spec(std::string((const char *)nbuf, (size_t)nl), dt, sh, seed, sc, bi));
+    };
+    push_text(COAX_Q4TensorKind_tok_embd,    -1, 901, 0.15f);
+    push_text(COAX_Q4TensorKind_lm_head,     -1, 902, 0.15f);
+    push_text(COAX_Q4TensorKind_output_norm, -1, 903, 0.02f, 1.0f);
+    for (int64_t l = 0; l < cfg.n_layer; l++) {
+        push_text(COAX_Q4TensorKind_hc_attn_norm,     l, 910 + (uint64_t)l, 0.02f, 1.0f);
+        push_text(COAX_Q4TensorKind_hc_attn_down,     l, 920 + (uint64_t)l);
+        push_text(COAX_Q4TensorKind_hc_attn_up,       l, 930 + (uint64_t)l);
+        push_text(COAX_Q4TensorKind_moe_router_gate,  l, 940 + (uint64_t)l);
+        push_text(COAX_Q4TensorKind_moe_gate_up_exps, l, 950 + (uint64_t)l);
+        push_text(COAX_Q4TensorKind_moe_down_exps,    l, 960 + (uint64_t)l);
+        push_text(COAX_Q4TensorKind_moe_gate_shexp,   l, 970 + (uint64_t)l);
+        push_text(COAX_Q4TensorKind_moe_up_shexp,     l, 975 + (uint64_t)l);
+        push_text(COAX_Q4TensorKind_moe_down_shexp,   l, 980 + (uint64_t)l);
+        if (cfg.is_recurrent[l]) {
+            push_text(COAX_Q4TensorKind_gdn_a_log, l, 985 + (uint64_t)l, 0.2f, 1.0f);
+            push_text(COAX_Q4TensorKind_gdn_wqkv,  l, 990 + (uint64_t)l);
+            push_text(COAX_Q4TensorKind_gdn_out,   l, 995 + (uint64_t)l);
+        } else {
+            push_text(COAX_Q4TensorKind_qsa_wq, l, 1000 + (uint64_t)l);
+            push_text(COAX_Q4TensorKind_qsa_wk, l, 1005 + (uint64_t)l);
+            push_text(COAX_Q4TensorKind_qsa_wv, l, 1010 + (uint64_t)l);
+            push_text(COAX_Q4TensorKind_qsa_wo, l, 1015 + (uint64_t)l);
+        }
+    }
+    write_safetensors_shard(dir + "/model.safetensors", s1);
+}
+
+static void write_think_shaping_atif_jsonl(const std::string &path, bool use_real_qwen4_delims) {
+    /* Two passing rollouts for the same prompt (both verified_pass=true, tool_calls_used=1):
+       Rollout 0: concise <think> (2 think tokens <= budget=4) -> must get positive advantage!
+       Rollout 1: overlong <think> (10 think tokens > budget=4) -> must get penalized (< 0)! */
+    std::string line1, line2;
+    if (use_real_qwen4_delims) {
+        line1 = "{\"call_id\":1,\"session_id\":\"th_01\",\"agent_branch\":0,\"parent_call_id\":0,"
+                "\"repo\":\"OpenAgentsInc/psionic\",\"commit\":\"aeca6aea0001\","
+                "\"prompt_text\":\"fix loader\",\"assistant_text\":\"<think>short</think>ok\","
+                "\"prompt_token_ids\":[10,11,12,13],"
+                "\"completion_token_ids\":[248068,21,22,248069,23,24],"
+                "\"verified_pass\":true,\"tool_calls_used\":1,\"target_tool_budget\":8,\"rollout_top_p\":1.0}\n";
+        line2 = "{\"call_id\":2,\"session_id\":\"th_01\",\"agent_branch\":1,\"parent_call_id\":0,"
+                "\"repo\":\"OpenAgentsInc/psionic\",\"commit\":\"aeca6aea0001\","
+                "\"prompt_text\":\"fix loader\",\"assistant_text\":\"<think>rambling</think>ok\","
+                "\"prompt_token_ids\":[10,11,12,13],"
+                "\"completion_token_ids\":[248068,31,32,33,34,35,36,37,38,39,40,248069,41],"
+                "\"verified_pass\":true,\"tool_calls_used\":1,\"target_tool_budget\":8,\"rollout_top_p\":1.0}\n";
+    } else {
+        line1 = "{\"call_id\":1,\"session_id\":\"th_02\",\"agent_branch\":0,\"parent_call_id\":0,"
+                "\"repo\":\"OpenAgentsInc/psionic\",\"commit\":\"aeca6aea0001\","
+                "\"prompt_text\":\"fix loader\",\"assistant_text\":\"<think>ab</think>ok\","
+                "\"prompt_token_ids\":[10,11,12,13],\"completion_token_ids\":[21,22,23,24],"
+                "\"think_tokens\":2,\"behavior_logprobs\":[-6.9,-6.9,-6.9,-6.9],"
+                "\"verified_pass\":true,\"tool_calls_used\":1,\"target_tool_budget\":8,\"rollout_top_p\":1.0}\n";
+        line2 = "{\"call_id\":2,\"session_id\":\"th_02\",\"agent_branch\":1,\"parent_call_id\":0,"
+                "\"repo\":\"OpenAgentsInc/psionic\",\"commit\":\"aeca6aea0001\","
+                "\"prompt_text\":\"fix loader\",\"assistant_text\":\"<think>rambling</think>ok\","
+                "\"prompt_token_ids\":[10,11,12,13],\"completion_token_ids\":[31,32,33,34],"
+                "\"think_tokens\":10,\"behavior_logprobs\":[-6.9,-6.9,-6.9,-6.9],"
+                "\"verified_pass\":true,\"tool_calls_used\":1,\"target_tool_budget\":8,\"rollout_top_p\":1.0}\n";
+    }
+    std::string all = line1 + line2;
+    FILE *fp = fopen(path.c_str(), "wb");
+    CHECK(fp != nullptr && fwrite(all.data(), 1, all.size(), fp) == all.size(), "write think jsonl");
+    fclose(fp);
+}
+
+static void test_suite6_admit_whole_program_cache_and_think_shaping(const std::string &root) {
+    printf("[6/6] Verifying #authority tpu_qwen4_train_admit, --graph-tier whole-program (3 modules + .pjrt cache), & overlong-<think> shaping...\n");
+    std::string dir35 = root + "/model_real_35b_33s";
+    std::string j_35b = root + "/traces_35b_think.jsonl";
+    std::string t_bin = root + "/teacher_swe.bin";
+    std::string cdir  = root + "/pjrt_cache_35b";
+    write_think_shaping_atif_jsonl(j_35b, true);
+
+    /* 6a. #authority tpu_qwen4_train_admit live refusals (skip_admit == false) */
+    {
+        Qwen4TrainCliConfig bad_div = make_base_cli(root + "/model_v64", root + "/traces.jsonl");
+        bad_div.skip_admit = false;
+        bad_div.steps = 0;
+        Qwen4TrainSummary s;
+        CHECK(qwen4_tpu_train_run(bad_div, s) == PT_ARGUMENT, "expected non-MXU divisibility refusal");
+        CHECK(s.admit_checked && s.admit_status == COAX_TpuQwen4AdmitStatus_divisibility, "divisibility status");
+
+        Qwen4TrainCliConfig base35;
+        base35.model_dir = dir35;
+        base35.traces_jsonl = j_35b;
+        base35.steps = 0;
+        base35.seq_cap = 64;
+
+        Qwen4TrainCliConfig bad_topo = base35;
+        bad_topo.fsdp_ways = 3;
+        bad_topo.ep_ways = 3;
+        CHECK(qwen4_tpu_train_run(bad_topo, s) == PT_ARGUMENT &&
+              s.admit_status == COAX_TpuQwen4AdmitStatus_topology, "topology refusal");
+
+        Qwen4TrainCliConfig bad_rank = base35;
+        bad_rank.lora_r_attn = 4; /* < TPU_Q4_R_ATTN_MIN (8) */
+        CHECK(qwen4_tpu_train_run(bad_rank, s) == PT_ARGUMENT &&
+              s.admit_status == COAX_TpuQwen4AdmitStatus_lora_rank, "lora_rank refusal");
+
+        Qwen4TrainCliConfig bad_reg = base35;
+        bad_reg.include_mtp = false;
+        bad_reg.has_explicit_regime = true;
+        bad_reg.regime_tag = (uint8_t)COAX_TpuQwen4TrainRegime_mtp_stage6;
+        CHECK(qwen4_tpu_train_run(bad_reg, s) == PT_ARGUMENT &&
+              s.admit_status == COAX_TpuQwen4AdmitStatus_regime, "mtp regime without mtp refusal");
+
+        Qwen4TrainCliConfig bad_hbm = base35;
+        bad_hbm.has_explicit_regime = true;
+        bad_hbm.regime_tag = (uint8_t)COAX_TpuQwen4TrainRegime_full_trunk_bf16;
+        bad_hbm.chip_override = (int32_t)COAX_TpuChip_v6e;
+        bad_hbm.hbm_per_device_override = 34359738368LL; /* 32 GiB v6e-8 cannot fit 35B full-bf16! */
+        CHECK(qwen4_tpu_train_run(bad_hbm, s) == PT_ARGUMENT &&
+              s.admit_status == COAX_TpuQwen4AdmitStatus_hbm_exceeded, "35B full-bf16 on 32 GiB v6e refusal");
+    }
+
+    /* 6b. --graph-tier whole-program on 40-layer Qwen4-35B-A3B: emit, PJRT compile, & disk-cache all 3 modules! */
+    auto verify_35b_wp_module = [&](Qwen4TrainMode mode, const char *expected_mod) -> Qwen4TrainSummary {
+        Qwen4TrainCliConfig cli;
+        cli.mode = mode;
+        cli.model_dir = dir35;
+        cli.traces_jsonl = j_35b;
+        cli.graph_tier = Q4_GRAPH_WHOLE_PROGRAM;
+        cli.exec_cache_dir = cdir;
+        cli.steps = 0;
+        cli.seq_cap = 64;
+        cli.max_think_budget = 4;
+        cli.overlong_think_penalty = 0.50;
+        if (mode == Q4_TRAIN_MOPD) cli.teacher_top128_paths = { t_bin };
+
+        Qwen4TrainSummary s1, s2;
+        CHECK(qwen4_tpu_train_run(cli, s1) == PT_OK, "%s miss: %s", expected_mod, s1.error.c_str());
+        struct stat st_p;
+        CHECK(s1.admit_checked && s1.admit_status == COAX_TpuQwen4AdmitStatus_ok, "%s admit ok", expected_mod);
+        CHECK(s1.admit_plan.per_device_ple_hbm_bytes == 0, "%s 0 B PLE HBM", expected_mod);
+        CHECK(s1.whole_program_module == expected_mod && s1.whole_program_mlir_bytes > 10000, "%s mlir", expected_mod);
+        CHECK(s1.compiled_alias_bytes > 0 && s1.whole_program_param_count >= 14, "%s alias/params", expected_mod);
+        CHECK(!s1.exec_cache_hit && stat(s1.exec_cache_path.c_str(), &st_p) == 0 && st_p.st_size > 0, "%s .pjrt saved", expected_mod);
+        CHECK(s1.hbm_leak_bytes == 0, "%s leak1=%lld", expected_mod, (long long)s1.hbm_leak_bytes);
+
+        CHECK(qwen4_tpu_train_run(cli, s2) == PT_OK, "%s hit: %s", expected_mod, s2.error.c_str());
+        CHECK(s2.exec_cache_hit && s2.compiled_alias_bytes == s1.compiled_alias_bytes && s2.hbm_leak_bytes == 0,
+              "%s .pjrt cache hit failed", expected_mod);
+        return s1;
+    };
+
+    Qwen4TrainSummary s_mopd = verify_35b_wp_module(Q4_TRAIN_MOPD,       "psionic_qwen4_sft_mopd_step");
+    Qwen4TrainSummary s_gspo = verify_35b_wp_module(Q4_TRAIN_GSPO,       "psionic_qwen4_gspo_step");
+    Qwen4TrainSummary s_mtp  = verify_35b_wp_module(Q4_TRAIN_MTP_STAGE6, "psionic_qwen4_mtp_stage6_step");
+    CHECK(s_mtp.admit_plan.regime == COAX_TpuQwen4TrainRegime_mtp_stage6, "auto mtp-stage6 regime");
+
+    /* Verify exact Qwen4 <think>=248068 / </think>=248069 scan & overlong-<think> advantage shaping! */
+    CHECK(s_gspo.traj_think_tokens.size() == 2u &&
+          s_gspo.traj_think_tokens[0] == 2 && s_gspo.traj_think_tokens[1] == 10, "think token counts");
+    CHECK(s_gspo.overlong_think_trajs == 1 && s_gspo.max_observed_think_tokens == 10, "overlong traj count");
+    CHECK(s_gspo.traj_shaped_rewards.size() == 2u &&
+          s_gspo.traj_shaped_rewards[0] > s_gspo.traj_shaped_rewards[1], "concise reward > overlong reward");
+    CHECK(s_gspo.traj_advantages.size() == 2u &&
+          s_gspo.traj_advantages[0] > 0.0 && s_gspo.traj_advantages[1] < 0.0, "concise adv > 0 > overlong adv");
+
+    /* Counterfactual: with overlong_think_penalty == 0.0, identical passing rollouts have 0 variance! */
+    {
+        Qwen4TrainCliConfig cli_nopen;
+        cli_nopen.mode = Q4_TRAIN_GSPO;
+        cli_nopen.model_dir = dir35;
+        cli_nopen.traces_jsonl = j_35b;
+        cli_nopen.graph_tier = Q4_GRAPH_WHOLE_PROGRAM;
+        cli_nopen.exec_cache_dir = cdir;
+        cli_nopen.steps = 0;
+        cli_nopen.seq_cap = 64;
+        cli_nopen.max_think_budget = 4;
+        cli_nopen.overlong_think_penalty = 0.0;
+        Qwen4TrainSummary sn;
+        CHECK(qwen4_tpu_train_run(cli_nopen, sn) == PT_OK && sn.exec_cache_hit, "nopen run");
+        CHECK(sn.traj_advantages.size() == 2u && sn.traj_advantages[0] == 0.0 && sn.traj_advantages[1] == 0.0,
+              "expected zero-variance skip without overlong-<think> penalty");
+    }
+    rm_rf(dir35); /* Free sparse 35B directory immediately */
+
+    /* 6c. Multi-step MXU-aligned v6e whole-program GSPO execution + CLI parser verification */
+    std::string dir_mxu = root + "/model_mxu128_text";
+    std::string j_mxu   = root + "/traces_mxu_think.jsonl";
+    PtQwen4Config cfg_mxu = make_mxu128_v6e_cfg();
+    write_mxu128_text_checkpoint(dir_mxu, cfg_mxu);
+    write_think_shaping_atif_jsonl(j_mxu, false);
+
+    Qwen4TrainCliConfig cli_mxu;
+    cli_mxu.mode = Q4_TRAIN_GSPO;
+    cli_mxu.model_dir = dir_mxu;
+    cli_mxu.traces_jsonl = j_mxu;
+    cli_mxu.model_cfg = cfg_mxu;
+    cli_mxu.has_custom_model_cfg = true;
+    cli_mxu.chip_override = (int32_t)COAX_TpuChip_v6e;
+    cli_mxu.graph_tier = Q4_GRAPH_WHOLE_PROGRAM;
+    cli_mxu.exec_cache_dir = root + "/pjrt_cache_mxu";
+    cli_mxu.steps = 2;
+    cli_mxu.seq_cap = 16;
+    cli_mxu.lr = 0.002;
+    cli_mxu.max_think_budget = 4;
+    cli_mxu.overlong_think_penalty = 0.50;
+    /* Trillium v6e has 256x256 MXU -> refuses n_embd=128; v5e has 128x128 MXU -> admits & trains! */
+    Qwen4TrainSummary smxu_v6e;
+    CHECK(qwen4_tpu_train_run(cli_mxu, smxu_v6e) == PT_ARGUMENT &&
+          smxu_v6e.admit_status == COAX_TpuQwen4AdmitStatus_divisibility, "v6e 256-MXU refuses n_embd=128");
+    cli_mxu.chip_override = (int32_t)COAX_TpuChip_v5e;
+    Qwen4TrainSummary smxu;
+    CHECK(qwen4_tpu_train_run(cli_mxu, smxu) == PT_OK, "mxu128 wp gspo: %s", smxu.error.c_str());
+    CHECK(smxu.admit_checked && smxu.admit_status == COAX_TpuQwen4AdmitStatus_ok &&
+          smxu.completed_steps == 2 && smxu.hbm_leak_bytes == 0, "mxu128 wp 2 steps 0 leak");
+
+    Qwen4TrainCliConfig pcli;
+    bool phelp = false;
+    const char *argv_new[] = {
+        "psionic-qwen4-tpu-train", "--mode", "gspo", "--regime", "moe-lora",
+        "--graph-tier", "whole-program", "--chip", "v7x", "--fsdp-ways", "1", "--ep-ways", "8",
+        "--cache-dir", cdir.c_str(), "--max-think-budget", "2048", "--overlong-think-penalty", "0.75",
+        "--keep-routing", "--model-dir", dir_mxu.c_str(), "--traces-jsonl", j_mxu.c_str()
+    };
+    CHECK(qwen4_tpu_train_parse_cli((int)(sizeof(argv_new) / sizeof(argv_new[0])),
+                                    (char **)argv_new, pcli, phelp) && !phelp, "new CLI flags parse");
+    CHECK(pcli.graph_tier == Q4_GRAPH_WHOLE_PROGRAM && pcli.fsdp_ways == 1 && pcli.ep_ways == 8 &&
+          pcli.max_think_budget == 2048 && fabs(pcli.overlong_think_penalty - 0.75) < 1e-12 &&
+          pcli.keep_routing, "new CLI field values");
+
+    printf("  [Whole-Program+Admit+Think] SFT/MOPD=%lld B, GSPO=%lld B, MTP=%lld B | cache hit=true | adv=(+%.3f, %.3f) | leak=0 B\n",
+           (long long)s_mopd.whole_program_mlir_bytes,
+           (long long)s_gspo.whole_program_mlir_bytes,
+           (long long)s_mtp.whole_program_mlir_bytes,
+           s_gspo.traj_advantages[0], s_gspo.traj_advantages[1]);
+}
+
 int main(void) {
     std::string root = "/tmp/psionic_qwen4_tpu_train_" + std::to_string((long long)getpid());
     rm_rf(root);
@@ -834,8 +1406,10 @@ int main(void) {
     test_suite2_modes_and_zero_hbm_leak(root);
     test_suite3_spot_preemption_resume_and_spend_guard(root);
     test_suite4_gguf_v3_lora_export_and_roundtrip(root);
+    test_suite5_real_upstream_33shard_qwen4_index(root);
+    test_suite6_admit_whole_program_cache_and_think_shaping(root);
 
     rm_rf(root);
-    printf("PASS: qwen4_tpu_train_test (all 4 suites green, 0 B HBM leak, bit-identical Spot resume)\n");
+    printf("PASS: qwen4_tpu_train_test (all 6 suites green, 0 B HBM leak, bit-identical Spot resume)\n");
     return 0;
 }

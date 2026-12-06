@@ -9,12 +9,16 @@
 //   - post-train/mod.coax     : ATIF trace-dag, pack-doc isolation, & ExposureLedger
 //   - post-train/gspo-mopd.coax: Dr.GRPO/GSPO + TIS + OPSM + Keep Routing (R3) + MOPD KL
 //   - tpu/beacon.coax         : Cloud TPU HBM admission, NIP-PYLON v1 beacon, & spend-guard
+//   - tpu/qwen4-train-admit   : #authority FSDP x EP post-training HBM & host-DDR5 planner
+//   - tpu/qwen4-train-graph   : Whole-program StableHLO emitters (SFT+MOPD, GSPO, MTP-Stage6)
 //   - gguf-inspect.coax       : Zero-tensor GGUF v3 header & adapter extent admission
 #load "../lib/qwen4/safetensors-bridge.coax";
 #load "../lib/qwen4/ple.coax";
 #load "../lib/post-train/mod.coax";
 #load "../lib/post-train/gspo-mopd.coax";
 #load "../lib/tpu/beacon.coax";
+#load "../lib/tpu/qwen4-train-admit.coax";
+#load "../lib/tpu/qwen4-train-graph.coax";
 #load "../lib/gguf-inspect.coax";
 
 #test "qwen4-train-coax exports canonical SHA-256 hex, Qwen4-35B-A3B hparams, and ATIF proto spec" {
@@ -100,4 +104,310 @@ q4_default_atif_proto_spec :: (effort_off: bool, prefill_think_open: bool) -> Td
         effort_off = effort_off,
         prefill_think_open = prefill_think_open
     };
+}
+
+Q4_MAX_OVERLONG_PENALTY :: 2.0;
+
+Q4ThinkScanResult :: struct {
+    status: TdStatus;
+    found_delimiters: bool;
+    think_tokens: int;
+}
+
+// Export derived whole-program graph dimensions (num_replicas, LoRA buffer sizes, ragged padding).
+tpu_qwen4_graph_dims_c :: (cfg: TpuQwen4TrainGraphCfg) -> TpuQwen4GraphDims #export_c #effects(all) {
+    return tpu_qwen4_graph_dims(cfg);
+}
+
+// Count supervised assistant `<think>...</think>` interior tokens across all assistant turns
+// (`mask[t] == 1`) of a coalesced trajectory, supporting both explicit `<think>` (`think_open`)
+// and prompt-prefilled `<think>` (`prefill_think_open == true` with leading completion tokens
+// closed by `think_close`).
+q4_count_think_tokens :: (
+    tokens: [] const s32,
+    mask: [] const u8,
+    think_open: s32,
+    think_close: s32,
+    prefill_think_open: bool
+) -> Q4ThinkScanResult #export_c #effects(all) {
+    n := tokens.count;
+    if n < 1 { return Q4ThinkScanResult.{status = TdStatus.shape}; }
+    if mask.count < n { return Q4ThinkScanResult.{status = TdStatus.capacity}; }
+
+    for i: 0..<n {
+        if mask[i] > 1 { return Q4ThinkScanResult.{status = TdStatus.shape}; }
+    }
+
+    found := false;
+    total_think := 0;
+    pos := 0;
+    while pos < n {
+        if mask[pos] == 0 {
+            pos += 1;
+            continue;
+        }
+        span_end := pos;
+        while span_end < n && mask[span_end] == 1 {
+            span_end += 1;
+        }
+
+        cur := pos;
+        first_open := -1;
+        first_close := -1;
+        for k: pos..<span_end {
+            if tokens[k] == think_open && first_open == -1 { first_open = k; }
+            if tokens[k] == think_close && first_close == -1 { first_close = k; }
+        }
+
+        if first_open == -1 && prefill_think_open && first_close != -1 {
+            found = true;
+            total_think += first_close - pos;
+            cur = first_close + 1;
+        }
+
+        while cur < span_end {
+            if tokens[cur] == think_open {
+                found = true;
+                close_at := -1;
+                for m: (cur + 1)..<span_end {
+                    if tokens[m] == think_close {
+                        close_at = m;
+                        break;
+                    }
+                }
+                if close_at != -1 {
+                    total_think += close_at - cur - 1;
+                    cur = close_at + 1;
+                } else {
+                    total_think += span_end - cur - 1;
+                    cur = span_end;
+                }
+            } else {
+                cur += 1;
+            }
+        }
+        pos = span_end;
+    }
+
+    return Q4ThinkScanResult.{
+        status = TdStatus.ok,
+        found_delimiters = found,
+        think_tokens = total_think
+    };
+}
+
+// Overlong-`<think>` group reward & Dr.GRPO/GSPO advantage shaper:
+//   - Delegates base correctness + tool-efficiency scoring & unscorable exclusion to
+//     #authority `gm_group_advantages`.
+//   - When `max_think_budget > 0` and `overlong_think_penalty > 0.0`, subtracts bounded
+//     soft-margin penalty `overlong_think_penalty * min(1.0, (think_tokens[i] - B) / B)`
+//     from every scorable rollout with `think_tokens[i] > B`, then recomputes group mean,
+//     variance, DAPO zero-variance skip, and advantages so concise passing trajectories
+//     receive strictly higher advantage than rambling `<think>` trajectories.
+q4_shape_overlong_think_advantages :: (
+    rollouts: [] const GmRollout,
+    think_tokens: [] const int,
+    max_think_budget: int,
+    overlong_think_penalty: f64,
+    eff_bonus_cap: f64,
+    partial_weight: f64,
+    dr_grpo_unscaled: bool,
+    std_eps: f64,
+    out_rewards: [] f64,
+    out_advantages: [] f64,
+    out_active: [] bool
+) -> GmGroupResult #export_c #effects(all) {
+    g := rollouts.count;
+    if max_think_budget < 0 ||
+       !gm_f64_finite(overlong_think_penalty) ||
+       overlong_think_penalty < 0.0 ||
+       overlong_think_penalty > Q4_MAX_OVERLONG_PENALTY {
+        return GmGroupResult.{status = GmStatus.shape};
+    }
+    if think_tokens.count < g {
+        return GmGroupResult.{status = GmStatus.capacity};
+    }
+    for i: 0..<g {
+        if think_tokens[i] < 0 {
+            return GmGroupResult.{status = GmStatus.shape};
+        }
+    }
+
+    base := gm_group_advantages(
+        rollouts, eff_bonus_cap, partial_weight, dr_grpo_unscaled, std_eps,
+        out_rewards, out_advantages, out_active
+    );
+    if base.status == GmStatus.shape ||
+       base.status == GmStatus.capacity ||
+       base.status == GmStatus.all_unscorable ||
+       max_think_budget == 0 ||
+       overlong_think_penalty == 0.0 {
+        return base;
+    }
+
+    valid_count := 0;
+    unscorable_count := 0;
+    sum_r: f64 = 0.0;
+    first_r: f64 = 0.0;
+    has_diff := false;
+
+    for i: 0..<g {
+        if rollouts[i].verdict == PtVerdict.unscorable {
+            out_rewards[i] = 0.0;
+            unscorable_count += 1;
+        } else {
+            r_val := out_rewards[i];
+            if think_tokens[i] > max_think_budget {
+                excess := think_tokens[i] - max_think_budget;
+                frac := f64(excess) / f64(max_think_budget);
+                if frac > 1.0 { frac = 1.0; }
+                r_val -= overlong_think_penalty * frac;
+                out_rewards[i] = r_val;
+            }
+            if valid_count == 0 {
+                first_r = r_val;
+            } else if r_val != first_r {
+                has_diff = true;
+            }
+            sum_r += r_val;
+            valid_count += 1;
+        }
+    }
+
+    if !has_diff {
+        for i: 0..<g {
+            out_advantages[i] = 0.0;
+            out_active[i] = false;
+        }
+        return GmGroupResult.{
+            status = GmStatus.zero_variance_skipped,
+            group_active = false,
+            valid_count = valid_count,
+            unscorable_count = unscorable_count,
+            mean_reward = first_r,
+            std_reward = 0.0
+        };
+    }
+
+    mean_r := sum_r / f64(valid_count);
+    var_sum: f64 = 0.0;
+    for i: 0..<g {
+        if rollouts[i].verdict != PtVerdict.unscorable {
+            d := out_rewards[i] - mean_r;
+            var_sum += d * d;
+        }
+    }
+    var_r := var_sum / f64(valid_count);
+    std_out := ifx dr_grpo_unscaled then sqrt(var_r) else sqrt(var_r + std_eps);
+
+    for i: 0..<g {
+        if rollouts[i].verdict != PtVerdict.unscorable {
+            diff := out_rewards[i] - mean_r;
+            out_advantages[i] = ifx dr_grpo_unscaled then diff else diff / std_out;
+            out_active[i] = true;
+        } else {
+            out_advantages[i] = 0.0;
+            out_active[i] = false;
+        }
+    }
+
+    return GmGroupResult.{
+        status = GmStatus.ok,
+        group_active = true,
+        valid_count = valid_count,
+        unscorable_count = unscorable_count,
+        mean_reward = mean_r,
+        std_reward = std_out
+    };
+}
+
+#test "qwen4-train-coax bundles qwen4-train-admit, 3 whole-program StableHLO emitters, and overlong-think shaping" {
+    req := tpu_qwen4_train_default_req();
+    plan := tpu_qwen4_train_admit(req);
+    #assert plan.status == TpuQwen4AdmitStatus.ok && plan.per_device_ple_hbm_bytes == 0;
+
+    bad_ft := req;
+    bad_ft.regime = RegimeFullTrunkBf16;
+    #assert tpu_qwen4_train_admit(bad_ft).status == TpuQwen4AdmitStatus.hbm_exceeded;
+
+    gcfg := tpu_qwen4_default_graph_cfg();
+    #assert tpu_qwen4_graph_cfg_valid(gcfg);
+    gd := tpu_qwen4_graph_dims_c(gcfg);
+    #assert gd.num_replicas == 8 && gd.mxu_dim == 256 && gd.dense_lora_elems > 0 && gd.moe_lora_loc_elems > 0;
+
+    mlir: [65536] u8;
+    e_sft := tpu_qwen4_emit_sft_mopd_step_module(mlir[..], gcfg);
+    #assert e_sft.status == TpuEmitStatus.ok && e_sft.written > 1024;
+    #assert q4_starts_with(cast(string) mlir[0..<e_sft.written], "module @psionic_qwen4_sft_mopd_step");
+
+    e_gspo := tpu_qwen4_emit_gspo_step_module(mlir[..], gcfg);
+    #assert e_gspo.status == TpuEmitStatus.ok && e_gspo.written > 1024;
+    #assert q4_starts_with(cast(string) mlir[0..<e_gspo.written], "module @psionic_qwen4_gspo_step");
+
+    e_mtp := tpu_qwen4_emit_mtp_stage6_step_module(mlir[..], gcfg);
+    #assert e_mtp.status == TpuEmitStatus.ok && e_mtp.written > 1024;
+    #assert q4_starts_with(cast(string) mlir[0..<e_mtp.written], "module @psionic_qwen4_mtp_stage6_step");
+
+    // Verify <think> token counting across explicit, prefilled, and multi-turn assistant spans:
+    toks := [12] s32.[10, 11, 248068, 50, 51, 52, 248069, 60, 99, 248068, 70, 248069];
+    msk  := [12] u8.[0,  0,  1,      1,  1,  1,  1,      1,  0,  1,      1,  1];
+    sc1 := q4_count_think_tokens(toks[..], msk[..], 248068, 248069, true);
+    #assert sc1.status == TdStatus.ok && sc1.found_delimiters && sc1.think_tokens == 4;
+
+    pref_toks := [6] s32.[10, 41, 42, 248069, 80, 81];
+    pref_msk  := [6] u8.[0,  1,  1,  1,      1,  1];
+    sc2 := q4_count_think_tokens(pref_toks[..], pref_msk[..], 248068, 248069, true);
+    #assert sc2.status == TdStatus.ok && sc2.found_delimiters && sc2.think_tokens == 2;
+
+    // Verify overlong-<think> penalty breaks equal-pass ties in favor of concise <think>:
+    ros := [3] GmRollout.[
+        GmRollout.{verified_pass = true, partial_test_score = 1.0, tool_calls_used = 2, target_tool_budget = 8, verdict = PtVerdict.admitted},
+        GmRollout.{verified_pass = true, partial_test_score = 1.0, tool_calls_used = 2, target_tool_budget = 8, verdict = PtVerdict.admitted},
+        GmRollout.{verified_pass = false, partial_test_score = 0.0, tool_calls_used = 4, target_tool_budget = 8, verdict = PtVerdict.unscorable}
+    ];
+    th_lens := [3] int.[128, 384, 900];
+    rew: [3] f64;
+    adv: [3] f64;
+    act: [3] bool;
+
+    // Without budget (0), two identical passes skip with zero variance:
+    r0 := q4_shape_overlong_think_advantages(ros[..], th_lens[..], 0, 0.5, 0.10, 0.25, false, 1.0e-8, rew[..], adv[..], act[..]);
+    #assert r0.status == GmStatus.zero_variance_skipped && !r0.group_active;
+
+    // With max_think_budget = 256, rollout 0 (128 <= 256) gets +adv and rollout 1 (384 > 256, 50% excess) gets -adv:
+    r1 := q4_shape_overlong_think_advantages(ros[..], th_lens[..], 256, 0.5, 0.10, 0.25, false, 1.0e-8, rew[..], adv[..], act[..]);
+    #assert r1.status == GmStatus.ok && r1.group_active && r1.valid_count == 2 && r1.unscorable_count == 1;
+    #assert abs(rew[0] - rew[1] - 0.25) < 1.0e-12;
+    #assert adv[0] > 0.0 && adv[1] < 0.0 && adv[2] == 0.0 && act[0] && act[1] && !act[2];
+
+    // Shape refusals:
+    #assert q4_shape_overlong_think_advantages(ros[..], th_lens[..], -1, 0.5, 0.10, 0.25, false, 1.0e-8, rew[..], adv[..], act[..]).status == GmStatus.shape;
+    #assert q4_shape_overlong_think_advantages(ros[..], th_lens[..], 256, -0.1, 0.10, 0.25, false, 1.0e-8, rew[..], adv[..], act[..]).status == GmStatus.shape;
+    #assert q4_shape_overlong_think_advantages(ros[..], th_lens[..], 256, 2.5, 0.10, 0.25, false, 1.0e-8, rew[..], adv[..], act[..]).status == GmStatus.shape;
+}
+
+#forall "overlong-<think> shaping is monotonic in excess think length and zero-sum across active group" l0:0..<5,l1:0..<5 {
+    lens := [5] int.[64, 256, 320, 512, 1024];
+    ros := [2] GmRollout.[
+        GmRollout.{verified_pass = true, partial_test_score = 1.0, tool_calls_used = 2, target_tool_budget = 8, verdict = PtVerdict.admitted},
+        GmRollout.{verified_pass = true, partial_test_score = 1.0, tool_calls_used = 2, target_tool_budget = 8, verdict = PtVerdict.admitted}
+    ];
+    tl := [2] int.[lens[l0], lens[l1]];
+    rew: [2] f64;
+    adv: [2] f64;
+    act: [2] bool;
+    res := q4_shape_overlong_think_advantages(ros[..], tl[..], 256, 0.5, 0.10, 0.25, false, 1.0e-8, rew[..], adv[..], act[..]);
+    if lens[l0] <= 256 && lens[l1] <= 256 {
+        #assert res.status == GmStatus.zero_variance_skipped && rew[0] == rew[1];
+    } else if lens[l0] >= 512 && lens[l1] >= 512 {
+        #assert res.status == GmStatus.zero_variance_skipped && rew[0] == rew[1];
+    } else if l0 < l1 {
+        #assert res.status == GmStatus.ok && rew[0] > rew[1] && adv[0] > 0.0 && adv[1] < 0.0;
+        #assert abs(adv[0] + adv[1]) < 1.0e-12;
+    } else if l0 > l1 {
+        #assert res.status == GmStatus.ok && rew[0] < rew[1] && adv[0] < 0.0 && adv[1] > 0.0;
+        #assert abs(adv[0] + adv[1]) < 1.0e-12;
+    } else {
+        #assert res.status == GmStatus.zero_variance_skipped;
+    }
 }
