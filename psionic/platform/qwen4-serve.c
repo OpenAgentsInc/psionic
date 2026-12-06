@@ -111,6 +111,7 @@ static int64_t wall_epoch_ms(void) {
 }
 #else
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -800,6 +801,7 @@ typedef struct {
     uint8_t               cache_master_key[32];
     uint64_t              ws_drafter_salt_id;
     int64_t               ws_drafter_expires_ms;
+    const char           *exec_modules_dir;
 } ServerState;
 
 /* ---- Disk-Persisted Mmap Prefix Snapshot (.q4p) Helpers ---- */
@@ -2406,6 +2408,351 @@ static int is_ascii_ws_only(const char *s, size_t n) {
     return 1;
 }
 
+/* ---- Agent Q Seam-2 Native Class-E `<exec_call>` In-Slot Weight Evaluator (#14379) ---- */
+
+#define Q4_EV_EXACT_BOUND 1125899906842624.0 /* 2^50 exact IEEE-754 integer bound */
+
+static int q4_classe_numeric_id(const char *name) {
+    if (strcmp(name, "oa-exec-diff-verify") == 0)        return 1;
+    if (strcmp(name, "oa-exec-json-schema") == 0)        return 2;
+    if (strcmp(name, "oa-exec-dep-sched") == 0)          return 3;
+    if (strcmp(name, "oa-exec-arith-budget") == 0)       return 4;
+    if (strcmp(name, "oa-exec-patch-rebase") == 0)       return 5;
+    if (strcmp(name, "oa-exec-glob-match") == 0)         return 6;
+    if (strcmp(name, "oa-exec-semver-solve") == 0)       return 7;
+    if (strcmp(name, "oa-exec-wire-bounds") == 0)        return 8;
+    if (strcmp(name, "oa-exec-regex-nfa") == 0)          return 9;
+    if (strcmp(name, "oa-exec-conf-lint") == 0)          return 10;
+    if (strcmp(name, "oa-exec-edit-anchor") == 0)        return 11;
+    if (strcmp(name, "oa-exec-schema-diff-linked") == 0) return 12;
+    if (strcmp(name, "oa-exec-wire-patch-linked") == 0)  return 13;
+    return 0;
+}
+
+static void q4_classe_ch234_digest(int mod_id, const int64_t *inp, int n_inp,
+                                   const int64_t *outp, int n_out, char out_hex[65]) {
+    Q4Sha256 st;
+    q4_sha256_init(&st);
+    uint8_t w[4];
+    #define Q4_HASH_WORD(v) do { \
+        uint32_t _u = (uint32_t)((int64_t)(v) & 0xffffffffLL); \
+        w[0] = (uint8_t)(_u & 0xffu); w[1] = (uint8_t)((_u >> 8) & 0xffu); \
+        w[2] = (uint8_t)((_u >> 16) & 0xffu); w[3] = (uint8_t)((_u >> 24) & 0xffu); \
+        q4_sha256_update(&st, w, 4u); \
+    } while (0)
+    Q4_HASH_WORD(mod_id);
+    Q4_HASH_WORD(n_inp);
+    for (int i = 0; i < n_inp; i++) Q4_HASH_WORD(inp[i]);
+    Q4_HASH_WORD(n_out);
+    for (int i = 0; i < n_out; i++) Q4_HASH_WORD(outp[i]);
+    #undef Q4_HASH_WORD
+    q4_sha256_final_hex(&st, out_hex);
+}
+
+static int q4_json_find_str_field(const char *json, const char *key, char *out, size_t cap) {
+    char pat[128];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return -1;
+    p += strlen(pat);
+    while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ':')) p++;
+    if (*p != '"') return -1;
+    p++;
+    size_t k = 0;
+    while (*p && *p != '"' && k + 1u < cap) {
+        if (*p == '\\' && p[1]) p++;
+        out[k++] = *p++;
+    }
+    out[k] = '\0';
+    return (*p == '"') ? 0 : -1;
+}
+
+static int q4_st_tensor_slice(const char *hdr, const uint8_t *data_base, size_t data_len,
+                              const char *tname, const double **out_ptr, int *out_rows, int *out_cols) {
+    char pat[128];
+    snprintf(pat, sizeof(pat), "\"%s\"", tname);
+    const char *p = strstr(hdr, pat);
+    if (!p) return -1;
+    const char *sh = strstr(p, "\"shape\"");
+    const char *of = strstr(p, "\"data_offsets\"");
+    if (!sh || !of) return -1;
+    const char *sb = strchr(sh, '[');
+    const char *ob = strchr(of, '[');
+    if (!sb || !ob) return -1;
+    long r = strtol(sb + 1, (char **)&sb, 10);
+    long c = 1;
+    while (*sb == ' ' || *sb == ',') sb++;
+    if (*sb >= '0' && *sb <= '9') c = strtol(sb, NULL, 10);
+    char *oe = NULL;
+    unsigned long long s_off = strtoull(ob + 1, &oe, 10);
+    if (!oe) return -1;
+    while (*oe == ' ' || *oe == ',') oe++;
+    unsigned long long e_off = strtoull(oe, NULL, 10);
+    if (e_off < s_off || e_off > data_len || ((e_off - s_off) % 8ULL) != 0ULL) return -1;
+    if ((unsigned long long)(r * c) * 8ULL != (e_off - s_off)) return -1;
+    *out_ptr = (const double *)(const void *)(data_base + (size_t)s_off);
+    *out_rows = (int)r;
+    *out_cols = (int)c;
+    return 0;
+}
+
+/* Evaluates an `exec-vm-v1` `F64` safetensors module from `modules_dir/<subdir>/{manifest.json,weights.safetensors}`:
+   Returns: 1 = executed (`out_vals` populated), -2 = weight tamper / corrupt artifact, -3 = arity mismatch, 0 = module not on disk. */
+static int q4_classe_eval_safetensors_dir(const char *modules_dir, const char *mod_name,
+                                          const int64_t *inp, int n_inp,
+                                          int64_t out_vals[3], int *io_n_out) {
+#ifdef _WIN32
+    (void)modules_dir; (void)mod_name; (void)inp; (void)n_inp; (void)out_vals; (void)io_n_out;
+    return 0;
+#else
+    if (!modules_dir || !modules_dir[0]) return 0;
+    DIR *dp = opendir(modules_dir);
+    if (!dp) return 0;
+    struct dirent *de;
+    int status = 0;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char mf_path[1024], wt_path[1024];
+        snprintf(mf_path, sizeof(mf_path), "%s/%s/manifest.json", modules_dir, de->d_name);
+        FILE *mf = fopen(mf_path, "rb");
+        if (!mf) continue;
+        char mf_buf[4096];
+        size_t mfn = fread(mf_buf, 1, sizeof(mf_buf) - 1u, mf);
+        fclose(mf);
+        mf_buf[mfn] = '\0';
+        char found_name[128] = {0}, expected_hex[128] = {0};
+        if (q4_json_find_str_field(mf_buf, "name", found_name, sizeof(found_name)) != 0) continue;
+        if (strcmp(found_name, mod_name) != 0) continue;
+        (void)q4_json_find_str_field(mf_buf, "weight_digest", expected_hex, sizeof(expected_hex));
+
+        snprintf(wt_path, sizeof(wt_path), "%s/%s/weights.safetensors", modules_dir, de->d_name);
+        FILE *wf = fopen(wt_path, "rb");
+        if (!wf) { status = -2; break; }
+        fseek(wf, 0, SEEK_END);
+        long wsz = ftell(wf);
+        fseek(wf, 0, SEEK_SET);
+        if (wsz < 24 || wsz > 16 * 1024 * 1024) { fclose(wf); status = -2; break; }
+        uint8_t *raw = (uint8_t *)malloc((size_t)wsz);
+        if (!raw || fread(raw, 1, (size_t)wsz, wf) != (size_t)wsz) {
+            free(raw); fclose(wf); status = -2; break;
+        }
+        fclose(wf);
+
+        char actual_hex[65];
+        sha256_hex_bytes(raw, (size_t)wsz, actual_hex);
+        if (!expected_hex[0] || strcasecmp(actual_hex, expected_hex) != 0) {
+            free(raw); status = -2; break; /* 1-bit tamper fails closed! */
+        }
+
+        uint64_t hdr_len = 0;
+        for (int b = 0; b < 8; b++) hdr_len |= ((uint64_t)raw[b]) << (b * 8);
+        if (hdr_len == 0 || 8ULL + hdr_len > (uint64_t)wsz) { free(raw); status = -2; break; }
+        char *hdr = (char *)malloc((size_t)hdr_len + 1u);
+        if (!hdr) { free(raw); status = -2; break; }
+        memcpy(hdr, raw + 8, (size_t)hdr_len);
+        hdr[hdr_len] = '\0';
+
+        char s_width[32] = {0}, s_layers[32] = {0}, s_in[32] = {0}, s_out[32] = {0};
+        if (q4_json_find_str_field(hdr, "width", s_width, sizeof(s_width)) != 0 ||
+            q4_json_find_str_field(hdr, "layers", s_layers, sizeof(s_layers)) != 0 ||
+            q4_json_find_str_field(hdr, "inputs", s_in, sizeof(s_in)) != 0 ||
+            q4_json_find_str_field(hdr, "outputs", s_out, sizeof(s_out)) != 0) {
+            free(hdr); free(raw); status = -2; break;
+        }
+        int D = atoi(s_width), L = atoi(s_layers), req_in = atoi(s_in), req_out = atoi(s_out);
+        if (D <= 0 || D > 1024 || L < 0 || L > 64 || req_out <= 0 || req_out > 3) {
+            free(hdr); free(raw); status = -2; break;
+        }
+        *io_n_out = req_out;
+        if (n_inp != req_in) {
+            for (int o = 0; o < req_out; o++) out_vals[o] = 0;
+            free(hdr); free(raw); status = -3; break;
+        }
+
+        const uint8_t *data_base = raw + 8u + (size_t)hdr_len;
+        size_t data_len = (size_t)wsz - (8u + (size_t)hdr_len);
+        double x[1024];
+        double stage[1024];
+        for (int i = 0; i < D; i++) x[i] = 0.0;
+        x[0] = 1.0;
+        for (int k = 0; k < req_in; k++) x[1 + k] = (double)inp[k];
+
+        int layer_err = 0;
+        for (int l = 0; l < L; l++) {
+            char ku[64], kg[64], kd[64];
+            snprintf(ku, sizeof(ku), "L%d.ffn.W_up", l);
+            snprintf(kg, sizeof(kg), "L%d.ffn.W_gate", l);
+            snprintf(kd, sizeof(kd), "L%d.ffn.W_down", l);
+            const double *w_up = NULL, *w_gate = NULL, *w_down = NULL;
+            int u_r = 0, u_c = 0, g_r = 0, g_c = 0, d_r = 0, d_c = 0;
+            if (q4_st_tensor_slice(hdr, data_base, data_len, ku, &w_up, &u_r, &u_c) != 0 ||
+                q4_st_tensor_slice(hdr, data_base, data_len, kg, &w_gate, &g_r, &g_c) != 0 ||
+                q4_st_tensor_slice(hdr, data_base, data_len, kd, &w_down, &d_r, &d_c) != 0 ||
+                u_c != D || g_r != u_r || g_c != D || d_r != D || d_c != u_r) {
+                layer_err = 1; break;
+            }
+            for (int i = 0; i < D; i++) stage[i] = 0.0;
+            for (int u = 0; u < u_r; u++) {
+                double val = 0.0, gate = 0.0;
+                for (int j = 0; j < D; j++) {
+                    val  += w_up[u * D + j] * x[j];
+                    gate += w_gate[u * D + j] * x[j];
+                }
+                double h = val * (gate > 0.0 ? gate : 0.0);
+                if (!isfinite(h) || fabs(h) > Q4_EV_EXACT_BOUND) { layer_err = 2; break; }
+                for (int i = 0; i < D; i++) {
+                    stage[i] += w_down[i * u_r + u] * h;
+                }
+            }
+            if (layer_err) break;
+            for (int i = 0; i < D; i++) {
+                x[i] += stage[i];
+                if (!isfinite(x[i]) || fabs(x[i]) > Q4_EV_EXACT_BOUND) { layer_err = 2; break; }
+            }
+            if (layer_err) break;
+        }
+        const double *w_out = NULL;
+        int o_r = 0, o_c = 0;
+        if (!layer_err && q4_st_tensor_slice(hdr, data_base, data_len, "readout.W_out", &w_out, &o_r, &o_c) == 0 &&
+            o_r == req_out && o_c == D) {
+            for (int o = 0; o < req_out; o++) {
+                double s = 0.0;
+                for (int j = 0; j < D; j++) s += w_out[o * D + j] * x[j];
+                out_vals[o] = (int64_t)llround(s);
+            }
+            status = 1;
+        } else {
+            status = -2;
+        }
+        free(hdr);
+        free(raw);
+        break;
+    }
+    closedir(dp);
+    return status;
+#endif
+}
+
+/* Intercepts trailing `<exec_call module="NAME">[...]</exec_call>` (`<= 4096` bytes) in `full_content`
+   and formats `\n<exec_return ...>` or `\n<exec_refuse .../>` into `out_xml`. Returns length > 0 on match. */
+static size_t q4_classe_intercept_trailing(const ServerState *sv, const char *content, size_t content_len,
+                                           size_t *io_handled_end, char *out_xml, size_t out_cap) {
+    const char *close_tag = "</exec_call>";
+    const size_t close_len = 12u;
+    if (!content || content_len < 28u || content_len <= *io_handled_end) return 0;
+    if (memcmp(content + content_len - close_len, close_tag, close_len) != 0) return 0;
+
+    size_t search_from = (content_len > 4096u) ? (content_len - 4096u) : 0u;
+    if (search_from < *io_handled_end) search_from = *io_handled_end;
+    const char *open_pos = NULL;
+    for (size_t i = search_from; i + 18u <= content_len - close_len; i++) {
+        if (memcmp(content + i, "<exec_call", 10u) == 0) open_pos = content + i;
+    }
+    if (!open_pos) return 0;
+    *io_handled_end = content_len;
+
+    const char *end_pos = content + content_len - close_len;
+    const char *gt = (const char *)memchr(open_pos, '>', (size_t)(end_pos - open_pos));
+    if (!gt) return 0;
+
+    char mod_name[96] = {0};
+    const char *mp = strstr(open_pos, "module=\"");
+    if (!mp || mp > gt) return 0;
+    mp += 8;
+    size_t mn = 0;
+    while (mp < gt && *mp != '"' && mn + 1u < sizeof(mod_name)) mod_name[mn++] = *mp++;
+    mod_name[mn] = '\0';
+    int mod_id = q4_classe_numeric_id(mod_name);
+
+    const char *body = gt + 1;
+    while (body < end_pos && (*body == ' ' || *body == '\t' || *body == '\r' || *body == '\n')) body++;
+    const char *body_end = end_pos;
+    while (body_end > body && (body_end[-1] == ' ' || body_end[-1] == '\t' || body_end[-1] == '\r' || body_end[-1] == '\n')) body_end--;
+
+    int64_t args[16];
+    int n_args = 0;
+    int parse_ok = (body < body_end && *body == '[' && body_end[-1] == ']');
+    int out_of_range = 0;
+    if (parse_ok) {
+        const char *p = body + 1;
+        const char *lim = body_end - 1;
+        while (p < lim && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+        while (p < lim) {
+            if (n_args >= 16) { parse_ok = 0; break; }
+            errno = 0;
+            char *next = NULL;
+            long long v = strtoll(p, &next, 10);
+            if (next == p || errno == ERANGE) { parse_ok = 0; break; }
+            if (fabs((double)v) > Q4_EV_EXACT_BOUND) out_of_range = 1;
+            args[n_args++] = (int64_t)v;
+            p = next;
+            while (p < lim && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+            if (p < lim) {
+                if (*p != ',') { parse_ok = 0; break; }
+                p++;
+                while (p < lim && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+                if (p == lim) { parse_ok = 0; break; }
+            }
+        }
+    }
+
+    char digest[65];
+    int64_t zero3[3] = {0, 0, 0};
+    if (!parse_ok) {
+        q4_classe_ch234_digest(mod_id, NULL, 0, NULL, 0, digest);
+        int n = snprintf(out_xml, out_cap, "\n<exec_refuse module=\"%s\" code=\"malformed_exec_args\" receipt=\"sha256:%.16s\"/>", mod_name, digest);
+        return (n > 0 && (size_t)n < out_cap) ? (size_t)n : 0u;
+    }
+    if (mod_id == 0) {
+        q4_classe_ch234_digest(0, args, n_args, NULL, 0, digest);
+        int n = snprintf(out_xml, out_cap, "\n<exec_refuse module=\"%s\" code=\"unknown_module\" receipt=\"sha256:%.16s\"/>", mod_name, digest);
+        return (n > 0 && (size_t)n < out_cap) ? (size_t)n : 0u;
+    }
+    if (out_of_range) {
+        q4_classe_ch234_digest(mod_id, args, n_args, zero3, 3, digest);
+        int n = snprintf(out_xml, out_cap, "\n<exec_refuse module=\"%s\" code=\"arg_out_of_range\" receipt=\"sha256:%.16s\"/>", mod_name, digest);
+        return (n > 0 && (size_t)n < out_cap) ? (size_t)n : 0u;
+    }
+
+    char default_dir[1024] = {0};
+    const char *mdir = (sv && sv->exec_modules_dir && sv->exec_modules_dir[0])
+                           ? sv->exec_modules_dir
+                           : getenv("OPENAGENTS_MODULES_DIR");
+    if (!mdir || !mdir[0]) {
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            snprintf(default_dir, sizeof(default_dir), "%s/.openagents/modules", home);
+            mdir = default_dir;
+        }
+    }
+
+    int64_t outs[3] = {0, 0, 0};
+    int n_out = 3;
+    int rc = q4_classe_eval_safetensors_dir(mdir, mod_name, args, n_args, outs, &n_out);
+    if (rc == -2) {
+        q4_classe_ch234_digest(mod_id, args, n_args, zero3, 3, digest);
+        int n = snprintf(out_xml, out_cap, "\n<exec_refuse module=\"%s\" code=\"weight_digest_mismatch\" receipt=\"sha256:%.16s\"/>", mod_name, digest);
+        return (n > 0 && (size_t)n < out_cap) ? (size_t)n : 0u;
+    }
+    if (rc == -3) {
+        q4_classe_ch234_digest(mod_id, args, n_args, zero3, n_out, digest);
+        int n = snprintf(out_xml, out_cap, "\n<exec_refuse module=\"%s\" code=\"arity_mismatch\" receipt=\"sha256:%.16s\"/>", mod_name, digest);
+        return (n > 0 && (size_t)n < out_cap) ? (size_t)n : 0u;
+    }
+    if (rc != 1) {
+        q4_classe_ch234_digest(mod_id, args, n_args, zero3, 3, digest);
+        int n = snprintf(out_xml, out_cap, "\n<exec_refuse module=\"%s\" code=\"module_not_installed\" receipt=\"sha256:%.16s\"/>", mod_name, digest);
+        return (n > 0 && (size_t)n < out_cap) ? (size_t)n : 0u;
+    }
+
+    q4_classe_ch234_digest(mod_id, args, n_args, outs, n_out, digest);
+    const char *ok_str = (outs[0] == 1) ? "true" : "false";
+    int n = snprintf(out_xml, out_cap,
+                     "\n<exec_return module=\"%s\" ok=\"%s\" receipt=\"sha256:%.16s\">[%" PRId64 ",%" PRId64 ",%" PRId64 "]</exec_return>",
+                     mod_name, ok_str, digest, outs[0], outs[1], outs[2]);
+    return (n > 0 && (size_t)n < out_cap) ? (size_t)n : 0u;
+}
+
 /* Computes BPE-canonical deterministic XML scaffolding tokens to inject after `gen_ids[0..n_gen-1]`.
    Guarantees 100% token-for-token identity with `chat-encode.coax` on Turn 2 (`Snapshot B`). */
 static int plan_xml_skip_tokens(const Qwen4StreamParser *sp,
@@ -2944,6 +3291,7 @@ static void handle_inference(ServerState *sv, int fd,
     int think_close_forced = 0;
     int tool_choice_satisfied = (tc_mode != Q4_TC_REQUIRED_MODE && tc_mode != Q4_TC_NAMED_MODE);
     int saw_post_think_nl = 0;
+    size_t exec_handled_end = 0;
 
     while (!client_aborted && n_gen < max_tok) {
         if (q4_sock_disconnected(fd)) {
@@ -3036,6 +3384,56 @@ static void handle_inference(ServerState *sv, int fd,
         }
         if (n_gen >= max_tok) break;
         if (q4_sock_disconnected(fd)) { client_aborted = 1; break; }
+
+        /* Agent Q Seam-2 Native In-Slot Class-E `<exec_call>` Interception (#14379):
+           When assistant text closes `</exec_call>`, evaluate the digest-verified `exec-vm-v1`
+           `binary64` safetensors core in `< 50 us` and prefill `<exec_return receipt="sha256:...">`
+           directly into the active `GDN + QSA` slot (`0` HTTP round-trips, `0` KV/GDN re-prefills). */
+        if (!cur_is_forced && sp.phase == 2 && full_content.len >= 28u && full_content.len > exec_handled_end) {
+            char exec_ret_xml[512];
+            size_t ret_xml_len = q4_classe_intercept_trailing(sv, full_content.data, full_content.len,
+                                                              &exec_handled_end, exec_ret_xml, sizeof(exec_ret_xml));
+            if (ret_xml_len > 0) {
+                int32_t ret_ids[256];
+                size_t n_ret_ids = 0;
+                if (qwen4_tokenize_segment(tok, exec_ret_xml, ret_xml_len, 0, ret_ids, 256, &n_ret_ids) == QWEN4_OK &&
+                    n_ret_ids > 0 && (int)(n_gen + (int)n_ret_ids) <= max_tok &&
+                    qwen4_session_pos(sv->sess) + 1 + (int)n_ret_ids + 2 <= sess_max_ctx) {
+                    int32_t ebatch[257];
+                    ebatch[0] = cur_tok;
+                    int ebatch_n = 1;
+                    for (size_t rk = 0; rk < n_ret_ids; rk++) {
+                        ebatch[ebatch_n++] = ret_ids[rk];
+                        gen_ids[n_gen] = ret_ids[rk];
+                        if (gen_lps) { gen_lps[n_gen] = 0.0f; gen_has_lp[n_gen] = 1; }
+                        n_gen++;
+                        Qwen4ParseDelta dr = {0};
+                        qwen4_stream_parser_push_token(&sp, tok, ret_ids[rk], &dr, err, sizeof(err));
+                        record_parsed_delta(&dr, (int)sp.phase, seq, tool_idx, &reasoning_toks,
+                                            &full_reason, &full_content, &full_tools);
+                        if (stream) {
+                            int er = is_responses ? emit_resp_sse_delta(fd, req_id, &dr, &tool_idx)
+                                                  : emit_chat_sse_delta(fd, req_id, sv->model_id, created, &dr, &tool_idx);
+                            if (er < 0) { client_aborted = 1; break; }
+                        }
+                    }
+                    exec_handled_end = full_content.len;
+                    if (client_aborted) break;
+                    if (qwen4_prefill(sv->sess, ebatch, ebatch_n, 1) != 0) break;
+                    if (stepped_ids && (size_t)(n_stepped + ebatch_n) <= step_cap) {
+                        memcpy(stepped_ids + n_stepped, ebatch, (size_t)ebatch_n * sizeof(int32_t));
+                        n_stepped += ebatch_n;
+                    }
+                    if (n_gen >= max_tok) break;
+                    sp_cfg.recent_tokens = gen_ids;
+                    sp_cfg.n_recent_tokens = n_gen;
+                    cur_tok = sample_filtered_token(sv->sess, &sp_cfg, active_rng, suppress_tool_call);
+                    cur_lp = (gen_lps != NULL) ? compute_sampled_logprob(sv->sess, cur_tok) : 0.0f;
+                    cur_has_lp = (gen_lps != NULL) ? 1 : 0;
+                    continue;
+                }
+            }
+        }
 
         if (forced_head < forced_len) {
             if (qwen4_step(sv->sess, cur_tok, 0) != 0) break;
@@ -4458,6 +4856,7 @@ int main(int argc, char **argv) {
     const char *prefix_cache_dir = NULL;
     const char *prefix_snapshot_save = NULL;
     const char *prefix_snapshot_load = NULL;
+    const char *exec_modules_dir = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_path = argv[++i];
@@ -4489,6 +4888,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--auto-prefix-cache") == 0) auto_prefix_cache = 1;
         else if (strcmp(argv[i], "--prefix-snapshot-save") == 0 && i + 1 < argc) prefix_snapshot_save = argv[++i];
         else if (strcmp(argv[i], "--prefix-snapshot-load") == 0 && i + 1 < argc) prefix_snapshot_load = argv[++i];
+        else if (strcmp(argv[i], "--exec-modules-dir") == 0 && i + 1 < argc) exec_modules_dir = argv[++i];
         else {
             fprintf(stderr, "Usage: %s --model <path.gguf> [--kernels <qwen4-kernels.{metal,ptxb,cu}>] [--mtp <mtp.gguf>] "
                             "[--mmproj <mmproj.gguf>] [--lora <adapter.{gguf,safetensors}>] [--chat-template-file <path.jinja>] "
@@ -4703,6 +5103,7 @@ int main(int argc, char **argv) {
     }
     sv.prefix_snapshot_save = prefix_snapshot_save;
     sv.prefix_snapshot_load = prefix_snapshot_load;
+    sv.exec_modules_dir = exec_modules_dir;
 
     if (!zdr_mode) {
         if (prefix_cache_dir && prefix_cache_dir[0]) {

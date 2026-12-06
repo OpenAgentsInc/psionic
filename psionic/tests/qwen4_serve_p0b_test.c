@@ -40,7 +40,8 @@ enum {
     MOCK_GEN_SLOW_STREAM = 1,
     MOCK_GEN_ENDLESS_THINK_THEN_TOOL = 2,
     MOCK_GEN_PREFER_TOOL_OPEN = 3,
-    MOCK_GEN_POST_THINK_TEXT_UNLESS_FORCED = 4
+    MOCK_GEN_POST_THINK_TEXT_UNLESS_FORCED = 4,
+    MOCK_GEN_EXEC_CALL_SEAM2 = 5
 };
 
 struct Qwen4Session {
@@ -247,6 +248,40 @@ static void mock_compute_logits(Qwen4Session *s) {
             } else {
                 want = 'N';
             }
+        }
+    } else if (mode == MOCK_GEN_EXEC_CALL_SEAM2) {
+        /* Emits `<exec_call module="oa-exec-conf-lint">[14,14,6,6,0,0]</exec_call>` after </think>\n;
+           once `qwen4-serve.c` prefills `<exec_return ...>` or `<exec_refuse .../>` into `s->live_tokens`
+           with 0 extra HTTP turns, emits ` DONE` + `<|im_end|>`. */
+        if (s->pos >= 1 && s->live_tokens[s->pos - 1] == QWEN4_TOK_THINK_OPEN) {
+            want = QWEN4_TOK_THINK_CLOSE;
+        } else if (s->pos >= 1 && s->live_tokens[s->pos - 1] == QWEN4_TOK_THINK_CLOSE) {
+            want = '\n';
+        } else if (tail_matches_ascii(s, " DONE")) {
+            want = QWEN4_TOK_IM_END;
+        } else if (tail_matches_ascii(s, "</exec_return>") || tail_matches_ascii(s, "/>")) {
+            want = ' ';
+        } else if (tail_matches_ascii(s, " ") && (s->pos >= 3 && (s->live_tokens[s->pos - 2] == '>')) ) {
+            want = 'D';
+        } else if (tail_matches_ascii(s, " D")) {
+            want = 'O';
+        } else if (tail_matches_ascii(s, " DO")) {
+            want = 'N';
+        } else if (tail_matches_ascii(s, " DON")) {
+            want = 'E';
+        } else {
+            const char *span = "<exec_call module=\"oa-exec-conf-lint\">[14,14,6,6,0,0]</exec_call>";
+            size_t slen = strlen(span);
+            int start_idx = -1;
+            for (int p = s->pos - 1; p >= 1; p--) {
+                if (s->live_tokens[p - 1] == QWEN4_TOK_THINK_CLOSE && s->live_tokens[p] == '\n') {
+                    start_idx = p + 1;
+                    break;
+                }
+            }
+            int rel = (start_idx >= 0) ? (s->pos - start_idx) : 0;
+            if (rel >= 0 && (size_t)rel < slen) want = (unsigned char)span[rel];
+            else want = QWEN4_TOK_IM_END;
         }
     }
 
@@ -1152,6 +1187,87 @@ int main(void) {
         fprintf(stderr, "[p0b] 0.5 verified %d atomic JSONL TrainingTrace lines in %s\n", line_cnt, trace_file);
         CHECK(line_cnt >= 8);
         free(tbuf);
+    }
+
+    /* ---------------------------------------------------------------------
+     * 7. Agent Q Seam-2 Native In-Slot `<exec_call>` Class-E Execution + 1-Bit Tamper Refusal
+     * --------------------------------------------------------------------- */
+    {
+        char mod_root[600], mod_sub[640], mf_file[700], wt_file[700];
+        snprintf(mod_root, sizeof(mod_root), "%s/mods", tmp_dir);
+        snprintf(mod_sub, sizeof(mod_sub), "%s/m10", mod_root);
+        CHECK(q4_mkdir_p(mod_sub) == 0);
+
+        /* Construct a minimal exact `exec-vm-v1` F64 `oa-exec-conf-lint` safetensors artifact
+           (D=8, L=0, inputs=6, outputs=3: readout checks `ob - cb == 0` -> out=[1, ob-cb, ok-ck] at [14,14,6,6,0,0]) */
+        const char *st_hdr =
+            "{\"__metadata__\":{\"dtype\":\"F64\",\"format\":\"exec-vm-v1\",\"inputs\":\"6\",\"layers\":\"0\",\"outputs\":\"3\",\"width\":\"8\"},"
+            "\"readout.W_out\":{\"data_offsets\":[0,192],\"dtype\":\"F64\",\"shape\":[3,8]}}";
+        uint64_t hlen = (uint64_t)strlen(st_hdr);
+        double w_out[24];
+        memset(w_out, 0, sizeof(w_out));
+        /* Row 0: 1.0 * x[0] (bias=1) -> 1; Row 1: x[1] - x[2] (ob - cb); Row 2: x[3] - x[4] (ok - ck) */
+        w_out[0 * 8 + 0] = 1.0;
+        w_out[1 * 8 + 1] = 1.0; w_out[1 * 8 + 2] = -1.0;
+        w_out[2 * 8 + 3] = 1.0; w_out[2 * 8 + 4] = -1.0;
+
+        size_t st_total = 8u + (size_t)hlen + sizeof(w_out);
+        uint8_t *st_bytes = (uint8_t *)malloc(st_total);
+        CHECK(st_bytes != NULL);
+        for (int b = 0; b < 8; b++) st_bytes[b] = (uint8_t)((hlen >> (b * 8)) & 0xffu);
+        memcpy(st_bytes + 8u, st_hdr, (size_t)hlen);
+        memcpy(st_bytes + 8u + (size_t)hlen, w_out, sizeof(w_out));
+
+        char wt_sha[65];
+        sha256_hex_bytes(st_bytes, st_total, wt_sha);
+
+        snprintf(wt_file, sizeof(wt_file), "%s/weights.safetensors", mod_sub);
+        FILE *wf = fopen(wt_file, "wb");
+        CHECK(wf != NULL);
+        CHECK(fwrite(st_bytes, 1, st_total, wf) == st_total);
+        fclose(wf);
+
+        snprintf(mf_file, sizeof(mf_file), "%s/manifest.json", mod_sub);
+        FILE *mf = fopen(mf_file, "wb");
+        CHECK(mf != NULL);
+        fprintf(mf, "{\"name\":\"oa-exec-conf-lint\",\"weight_digest\":\"%s\"}\n", wt_sha);
+        fclose(mf);
+
+        sv.exec_modules_dir = mod_root;
+        q4_atomic_store_int(&sess->gen_mode, MOCK_GEN_EXEC_CALL_SEAM2);
+
+        int st = 0;
+        Buf resp = {0};
+        const char *exec_req =
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"Verify config lint\"}],"
+            "\"reasoning_effort\":\"low\",\"max_tokens\":256}";
+        CHECK(http_raw_request(port, "POST", "/v1/chat/completions", NULL, exec_req, &st, &resp) == 0);
+        fprintf(stderr, "[p0b] Seam-2 exec_call response: %s\n", http_body_ptr(&resp));
+        CHECK(st == 200);
+        CHECK(strstr(http_body_ptr(&resp), "<exec_return module=\\\"oa-exec-conf-lint\\\" ok=\\\"true\\\" receipt=\\\"sha256:") != NULL);
+        CHECK(strstr(http_body_ptr(&resp), "[1,0,0]</exec_return> DONE") != NULL);
+        buf_free(&resp);
+
+        /* Flip 1 bit in weights.safetensors -> MUST fail closed with weight_digest_mismatch! */
+        st_bytes[st_total - 1u] ^= 0x01u;
+        wf = fopen(wt_file, "wb");
+        CHECK(wf != NULL);
+        CHECK(fwrite(st_bytes, 1, st_total, wf) == st_total);
+        fclose(wf);
+
+        CHECK(http_raw_request(port, "POST", "/v1/chat/completions", NULL, exec_req, &st, &resp) == 0);
+        fprintf(stderr, "[p0b] Seam-2 tampered response: %s\n", http_body_ptr(&resp));
+        CHECK(st == 200);
+        CHECK(strstr(http_body_ptr(&resp), "<exec_refuse module=\\\"oa-exec-conf-lint\\\" code=\\\"weight_digest_mismatch\\\"") != NULL);
+        CHECK(strstr(http_body_ptr(&resp), "/> DONE") != NULL);
+        buf_free(&resp);
+
+        sv.exec_modules_dir = NULL;
+        free(st_bytes);
+        unlink(wt_file);
+        unlink(mf_file);
+        rmdir(mod_sub);
+        rmdir(mod_root);
     }
 
     /* Cleanly stop server thread and tear down */
