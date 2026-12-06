@@ -31,6 +31,7 @@ extern "C" {
 #define QWEN4_GGML_IQ2_S   22u
 #define QWEN4_GGML_IQ4_XS  23u
 #define QWEN4_GGML_BF16    30u
+#define QWEN4_GGML_Q4_S4   31u
 
 #define QWEN4_TYPE_Q4_K    QWEN4_GGML_Q4_K
 
@@ -330,6 +331,7 @@ typedef struct {
     const char *const *shard_paths;   /* Optional explicit ordered shard paths (overrides auto-discovery) */
     int                n_shard_paths;
     int                header_only;   /* 1 = allow truncated header dumps without full payload bytes */
+    int                repack_lm_head;/* 0 = default auto, 1 = include output.weight, -1 = exclude */
 } Qwen4OpenOpts;
 
 typedef struct {
@@ -423,6 +425,8 @@ uint64_t        qwen4_type_tensor_bytes(uint32_t type, uint32_t ndims, const uin
 const uint32_t *qwen4_type_grid_table(size_t *out_u32_count);
 const int8_t   *qwen4_type_iq4nl_table(void);
 int             qwen4_dequant_row_f32(uint32_t type, const uint8_t *src, float *dst, int64_t n);
+int             qwen4_dequant_q4s4_row_f32(const uint8_t *strip_base, int dr, float *dst, int64_t cols);
+void            qwen4_pack_4rows_q4k_to_q4s4(const uint8_t *const q4k_rows[4], uint8_t *dst_4rows, uint64_t cols);
 int             qwen4_quantize_row_q4_K(const float *src, uint8_t *dst, int64_t n);
 
 static inline int quantize_row_q4_K(const float *src, void *dst, int64_t n) {

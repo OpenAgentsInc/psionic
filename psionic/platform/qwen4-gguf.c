@@ -236,7 +236,8 @@ int qwen4_type_block_elems(uint32_t type) {
         case QWEN4_GGML_IQ3_XXS:
         case QWEN4_GGML_IQ3_S:
         case QWEN4_GGML_IQ2_S:
-        case QWEN4_GGML_IQ4_XS:  return 256;
+        case QWEN4_GGML_IQ4_XS:
+        case QWEN4_GGML_Q4_S4:   return 256;
         default:                 return 0;
     }
 }
@@ -263,6 +264,7 @@ int qwen4_type_block_bytes(uint32_t type) {
         case QWEN4_GGML_IQ3_S:   return 110;
         case QWEN4_GGML_IQ2_S:   return 82;
         case QWEN4_GGML_IQ4_XS:  return 136;
+        case QWEN4_GGML_Q4_S4:   return 148;
         default:                 return 0;
     }
 }
@@ -293,6 +295,7 @@ const char *qwen4_type_name(uint32_t type) {
         case QWEN4_GGML_IQ2_S:   return "IQ2_S";
         case QWEN4_GGML_IQ4_XS:  return "IQ4_XS";
         case QWEN4_GGML_BF16:    return "BF16";
+        case QWEN4_GGML_Q4_S4:   return "Q4_S4";
         default:                 return "UNKNOWN";
     }
 }
@@ -310,6 +313,16 @@ uint64_t qwen4_type_tensor_bytes(uint32_t type, uint32_t ndims, const uint64_t d
     if (!dims || ndims < 1 || ndims > 4) return 0;
     uint64_t row_b = qwen4_type_row_bytes(type, dims[0]);
     if (row_b == 0) return 0;
+    if (type == QWEN4_GGML_Q4_S4 && ndims >= 2) {
+        uint64_t pad_rows = ((dims[1] + 3ULL) / 4ULL) * 4ULL;
+        if (pad_rows == 0 || row_b > UINT64_MAX / pad_rows) return 0;
+        uint64_t total = row_b * pad_rows;
+        for (uint32_t d = 2; d < ndims; d++) {
+            if (dims[d] == 0 || total > UINT64_MAX / dims[d]) return 0;
+            total *= dims[d];
+        }
+        return total;
+    }
     uint64_t total = row_b;
     for (uint32_t d = 1; d < ndims; d++) {
         if (dims[d] == 0 || total > UINT64_MAX / dims[d]) return 0;
@@ -1319,6 +1332,8 @@ int qwen4_dequant_row_f32(uint32_t type, const uint8_t *src, float *dst, int64_t
                 }
             }
             return 0;
+        case QWEN4_GGML_Q4_S4:
+            return qwen4_dequant_q4s4_row_f32(src, 0, dst, n);
         default:
             return 1;
     }
@@ -2929,15 +2944,15 @@ static Qwen4AdmitCode admit_hparams_and_shards(Qwen4GGUF *g, const Qwen4ParseMet
     return QWEN4_ADMIT_OK;
 }
 
-/* ---- Automatic 16 GB 2D Trunk Q4_K Repack & Zero-Copy Mmap Disk Cache ---- */
+/* ---- Automatic 16 GB 2D Trunk Planar Q4S4 ("Q4R2" v2) Repack & Zero-Copy Mmap Disk Cache ---- */
 
-#define QWEN4_REPACK_MAGIC          0x50523451u /* "Q4RP" little-endian */
-#define QWEN4_REPACK_VERSION        1u
+#define QWEN4_REPACK_MAGIC          0x32523451u /* "Q4R2" little-endian */
+#define QWEN4_REPACK_VERSION        2u
 #define QWEN4_REPACK_ALIGN          64ULL
 #define QWEN4_REPACK_PAGE_ALIGN     16384ULL
 #define QWEN4_REPACK_CHUNK_ROWS     128u
 
-/* 64-byte aligned file header ("Q4RP" v1) */
+/* 64-byte aligned file header ("Q4R2" v2) */
 typedef struct {
     uint8_t  magic[4];
     uint32_t version;
@@ -3014,6 +3029,79 @@ static uint64_t fnv1a_mix_u64(uint64_t h, uint64_t v) {
     return fnv1a_mix(h, b, sizeof(b));
 }
 
+void qwen4_pack_4rows_q4k_to_q4s4(const uint8_t *const q4k_rows[4], uint8_t *dst_4rows, uint64_t cols) {
+    uint64_t steps = cols / 256ULL;
+    for (uint64_t st = 0; st < steps; st++) {
+        uint8_t *tile = dst_4rows + (size_t)st * 592u;
+        uint8_t  sc[4][8];
+        uint8_t  mn[4][8];
+        uint16_t d16[4];
+        uint16_t dm16[4];
+        for (int dr = 0; dr < 4; dr++) {
+            const uint8_t *b = q4k_rows[dr] + (size_t)st * 144u;
+            d16[dr]  = rd_le16(b + 0);
+            dm16[dr] = rd_le16(b + 2);
+            const uint8_t *sc12  = b + 4;
+            const uint8_t *qs128 = b + 16;
+            for (int is = 0; is < 4; is++) {
+                sc[dr][is] = sc12[is] & 63u;
+                mn[dr][is] = sc12[is + 4] & 63u;
+            }
+            for (int is = 4; is < 8; is++) {
+                sc[dr][is] = (uint8_t)((sc12[is + 4] & 15u) | ((sc12[is - 4] >> 6) << 4));
+                mn[dr][is] = (uint8_t)((sc12[is + 4] >> 4)  | ((sc12[is]     >> 6) << 4));
+            }
+            for (int lane = 0; lane < 32; lane++) {
+                int is   = lane >> 2;
+                int sub4 = lane & 3;
+                uint32_t sh = (uint32_t)((is & 1) * 4);
+                const uint8_t *qp = qs128 + (size_t)(is >> 1) * 32u + (size_t)sub4 * 8u;
+                uint32_t lo = (rd_le32(qp + 0) >> sh) & 0x0f0f0f0fu;
+                uint32_t hi = (rd_le32(qp + 4) >> sh) & 0x0f0f0f0fu;
+                wr_le32(tile + (size_t)(lane * 4 + dr) * 4u, lo | (hi << 4));
+            }
+        }
+        for (int is = 0; is < 8; is++) {
+            wr_le32(tile + (size_t)(128 + is) * 4u,
+                    (uint32_t)sc[0][is] | ((uint32_t)sc[1][is] << 8) |
+                    ((uint32_t)sc[2][is] << 16) | ((uint32_t)sc[3][is] << 24));
+            wr_le32(tile + (size_t)(136 + is) * 4u,
+                    (uint32_t)mn[0][is] | ((uint32_t)mn[1][is] << 8) |
+                    ((uint32_t)mn[2][is] << 16) | ((uint32_t)mn[3][is] << 24));
+        }
+        for (int dr = 0; dr < 4; dr++) {
+            wr_le32(tile + (size_t)(144 + dr) * 4u, (uint32_t)d16[dr] | ((uint32_t)dm16[dr] << 16));
+        }
+    }
+}
+
+int qwen4_dequant_q4s4_row_f32(const uint8_t *strip_base, int dr, float *dst, int64_t cols) {
+    if (!strip_base || !dst || dr < 0 || dr > 3 || cols < 0 || (cols % 256) != 0) return 1;
+    int64_t steps = cols / 256;
+    for (int64_t st = 0; st < steps; st++) {
+        const uint8_t *tile = strip_base + (size_t)st * 592u;
+        uint32_t dmw  = rd_le32(tile + (size_t)(144 + dr) * 4u);
+        float    d    = qwen4_fp16_to_f32((uint16_t)(dmw & 0xffffu));
+        float    dmin = qwen4_fp16_to_f32((uint16_t)(dmw >> 16));
+        for (int is = 0; is < 8; is++) {
+            uint32_t sc = (rd_le32(tile + (size_t)(128 + is) * 4u) >> (dr * 8)) & 0xffu;
+            uint32_t mn = (rd_le32(tile + (size_t)(136 + is) * 4u) >> (dr * 8)) & 0xffu;
+            float dl = d * (float)sc;
+            float ml = dmin * (float)mn;
+            for (int sub4 = 0; sub4 < 4; sub4++) {
+                int lane = is * 4 + sub4;
+                uint32_t qw = rd_le32(tile + (size_t)(lane * 4 + dr) * 4u);
+                float *y = dst + st * 256 + is * 32 + sub4 * 8;
+                for (int b = 0; b < 4; b++) {
+                    y[b]     = dl * (float)((qw >> (b * 8))     & 0x0fu) - ml;
+                    y[b + 4] = dl * (float)((qw >> (b * 8 + 4)) & 0x0fu) - ml;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 static int qwen4_is_sub4b_expert_type(uint32_t t) {
     return t == QWEN4_GGML_IQ2_XXS ||
            t == QWEN4_GGML_IQ2_XS  ||
@@ -3035,10 +3123,11 @@ static void qwen4_repack_add_cand(Qwen4RepackCand *cands, int *n_cands, int cap,
                                   Qwen4Tensor *t, const char *name, int is_mtp) {
     if (!t || !t->present || !t->data || t->host_lazy || *n_cands >= cap) return;
     if (t->ndims != 2 || t->dims[0] < 256ULL || (t->dims[0] % 256ULL) != 0 || t->dims[1] < 1ULL) return;
-    if (!qwen4_is_oversized_trunk_type(t->type)) return;
+    int is_q4k = (t->type == QWEN4_GGML_Q4_K);
+    if (!is_q4k && !qwen4_is_oversized_trunk_type(t->type)) return;
 
-    uint64_t new_bytes = qwen4_type_tensor_bytes(QWEN4_GGML_Q4_K, 2, t->dims);
-    if (new_bytes == 0 || new_bytes >= t->nbytes) return;
+    uint64_t new_bytes = qwen4_type_tensor_bytes(QWEN4_GGML_Q4_S4, 2, t->dims);
+    if (new_bytes == 0 || (!is_q4k && new_bytes >= t->nbytes)) return;
 
     Qwen4RepackCand *c = &cands[(*n_cands)++];
     memset(c, 0, sizeof(*c));
@@ -3204,7 +3293,7 @@ static int qwen4_try_map_repack_cache(const char *cache_path,
 
         if (name_h != cands[i].name_hash ||
             orig_type != cands[i].orig_type ||
-            new_type != QWEN4_GGML_Q4_K ||
+            new_type != QWEN4_GGML_Q4_S4 ||
             rows != cands[i].rows ||
             cols != cands[i].cols ||
             offset != cands[i].dst_offset ||
@@ -3263,16 +3352,20 @@ typedef struct {
 
 static void *qwen4_repack_worker(void *arg) {
     Qwen4RepackShared *sh = (Qwen4RepackShared *)arg;
-    float   *row_f32 = (float *)malloc((size_t)sh->max_cols * sizeof(float));
-    uint8_t *q4_buf  = (uint8_t *)malloc(sh->max_chunk_dst_bytes);
-    if (!row_f32 || !q4_buf) {
+    size_t max_q4k_rb = (size_t)(sh->max_cols / 256ULL) * 144u;
+    float   *row_f32  = (float *)malloc((size_t)sh->max_cols * sizeof(float));
+    uint8_t *q4k_tmp  = (uint8_t *)calloc(5u, max_q4k_rb ? max_q4k_rb : 144u);
+    uint8_t *q4_buf   = (uint8_t *)malloc(sh->max_chunk_dst_bytes);
+    if (!row_f32 || !q4k_tmp || !q4_buf) {
         free(row_f32);
+        free(q4k_tmp);
         free(q4_buf);
         pthread_mutex_lock(&sh->mu);
         sh->failed = 1;
         pthread_mutex_unlock(&sh->mu);
         return NULL;
     }
+    const uint8_t *zero_q4k = q4k_tmp + 4u * max_q4k_rb;
 
     for (;;) {
         pthread_mutex_lock(&sh->mu);
@@ -3285,23 +3378,42 @@ static void *qwen4_repack_worker(void *arg) {
 
         const Qwen4RepackChunk *ck = &sh->chunks[idx];
         const Qwen4RepackCand  *c  = &sh->cands[ck->cand_idx];
-        uint64_t src_rb = qwen4_type_row_bytes(c->orig_type, c->cols);
-        uint64_t dst_rb = (c->cols / 256ULL) * 144ULL;
+        uint64_t src_rb  = qwen4_type_row_bytes(c->orig_type, c->cols);
+        uint64_t q4k_rb  = (c->cols / 256ULL) * 144ULL;
+        uint64_t dst_rb  = (c->cols / 256ULL) * 148ULL;
+        uint32_t pad_cnt = ((ck->row_count + 3u) / 4u) * 4u;
         const uint8_t *src_base = c->t->data + (uint64_t)ck->row_start * src_rb;
 
         int local_err = 0;
-        for (uint32_t r = 0; r < ck->row_count; r++) {
-            if (qwen4_dequant_row_f32(c->orig_type, src_base + (uint64_t)r * src_rb,
-                                      row_f32, (int64_t)c->cols) != 0 ||
-                qwen4_quantize_row_q4_K(row_f32, q4_buf + (size_t)r * (size_t)dst_rb,
-                                        (int64_t)c->cols) != 0) {
-                local_err = 1;
-                break;
+        for (uint32_t r = 0; r < pad_cnt && !local_err; r += 4u) {
+            const uint8_t *ptrs[4];
+            if (c->orig_type == QWEN4_GGML_Q4_K) {
+                for (uint32_t dr = 0; dr < 4u; dr++) {
+                    ptrs[dr] = (r + dr < ck->row_count) ? (src_base + (uint64_t)(r + dr) * src_rb) : zero_q4k;
+                }
+            } else {
+                for (uint32_t dr = 0; dr < 4u; dr++) {
+                    if (r + dr < ck->row_count) {
+                        uint8_t *trow = q4k_tmp + (size_t)dr * (size_t)q4k_rb;
+                        if (qwen4_dequant_row_f32(c->orig_type, src_base + (uint64_t)(r + dr) * src_rb,
+                                                  row_f32, (int64_t)c->cols) != 0 ||
+                            qwen4_quantize_row_q4_K(row_f32, trow, (int64_t)c->cols) != 0) {
+                            local_err = 1;
+                            break;
+                        }
+                        ptrs[dr] = trow;
+                    } else {
+                        ptrs[dr] = zero_q4k;
+                    }
+                }
+            }
+            if (!local_err) {
+                qwen4_pack_4rows_q4k_to_q4s4(ptrs, q4_buf + (size_t)r * (size_t)dst_rb, c->cols);
             }
         }
         if (!local_err) {
             uint64_t dst_off = c->dst_offset + (uint64_t)ck->row_start * dst_rb;
-            size_t   dst_len = (size_t)ck->row_count * (size_t)dst_rb;
+            size_t   dst_len = (size_t)pad_cnt * (size_t)dst_rb;
             if (qwen4_pwrite_all(sh->fd, q4_buf, dst_len, dst_off) != 0) {
                 local_err = 1;
             }
@@ -3325,6 +3437,7 @@ static void *qwen4_repack_worker(void *arg) {
     }
 
     free(row_f32);
+    free(q4k_tmp);
     free(q4_buf);
     return NULL;
 }
@@ -3365,7 +3478,7 @@ static int qwen4_build_repack_cache_file(const char *cache_path,
         uint8_t *ep = hdr_buf + 64u + (size_t)i * 64u;
         wr_le64(ep + 0,  cands[i].name_hash);
         wr_le32(ep + 8,  cands[i].orig_type);
-        wr_le32(ep + 12, QWEN4_GGML_Q4_K);
+        wr_le32(ep + 12, QWEN4_GGML_Q4_S4);
         wr_le64(ep + 16, cands[i].rows);
         wr_le64(ep + 24, cands[i].cols);
         wr_le64(ep + 32, cands[i].dst_offset);
@@ -3382,12 +3495,15 @@ static int qwen4_build_repack_cache_file(const char *cache_path,
     for (int i = 0; i < n_cands; i++) {
         if (cands[i].cols > max_cols) max_cols = cands[i].cols;
     }
+    size_t   max_q4k_rb = (size_t)(max_cols / 256ULL) * 144u;
     float   *row_f32 = (float *)malloc((size_t)max_cols * sizeof(float));
-    uint8_t *row_q4  = (uint8_t *)malloc((size_t)(max_cols / 256ULL) * 144u);
+    uint8_t *q4k_tmp = (uint8_t *)calloc(5u, max_q4k_rb ? max_q4k_rb : 144u);
+    uint8_t *row_s4  = (uint8_t *)malloc((size_t)(max_cols / 256ULL) * 592u);
     uint8_t  zeros[4096];
     memset(zeros, 0, sizeof(zeros));
 
-    int ok = (row_f32 != NULL && row_q4 != NULL);
+    int ok = (row_f32 != NULL && q4k_tmp != NULL && row_s4 != NULL);
+    const uint8_t *zero_q4k = q4k_tmp ? (q4k_tmp + 4u * max_q4k_rb) : NULL;
     if (ok && fwrite(hdr_buf, 1, hdr_table_bytes, fp) != hdr_table_bytes) ok = 0;
     free(hdr_buf);
 
@@ -3405,17 +3521,36 @@ static int qwen4_build_repack_cache_file(const char *cache_path,
             cur_pos += pad;
         }
         if (!ok) break;
-        uint64_t src_rb = qwen4_type_row_bytes(c->orig_type, c->cols);
-        uint64_t dst_rb = (c->cols / 256ULL) * 144ULL;
-        for (uint64_t r = 0; r < c->rows; r++) {
-            if (qwen4_dequant_row_f32(c->orig_type, c->t->data + r * src_rb, row_f32, (int64_t)c->cols) != 0 ||
-                qwen4_quantize_row_q4_K(row_f32, row_q4, (int64_t)c->cols) != 0 ||
-                fwrite(row_q4, 1, (size_t)dst_rb, fp) != (size_t)dst_rb) {
+        uint64_t src_rb  = qwen4_type_row_bytes(c->orig_type, c->cols);
+        uint64_t q4k_rb  = (c->cols / 256ULL) * 144ULL;
+        uint64_t tile_rb = (c->cols / 256ULL) * 592ULL;
+        for (uint64_t r = 0; r < c->rows; r += 4ULL) {
+            const uint8_t *ptrs[4];
+            for (uint64_t dr = 0; dr < 4ULL; dr++) {
+                if (r + dr < c->rows) {
+                    if (c->orig_type == QWEN4_GGML_Q4_K) {
+                        ptrs[dr] = c->t->data + (r + dr) * src_rb;
+                    } else {
+                        uint8_t *trow = q4k_tmp + (size_t)dr * (size_t)q4k_rb;
+                        if (qwen4_dequant_row_f32(c->orig_type, c->t->data + (r + dr) * src_rb, row_f32, (int64_t)c->cols) != 0 ||
+                            qwen4_quantize_row_q4_K(row_f32, trow, (int64_t)c->cols) != 0) {
+                            ok = 0;
+                            break;
+                        }
+                        ptrs[dr] = trow;
+                    }
+                    done_src += src_rb;
+                } else {
+                    ptrs[dr] = zero_q4k;
+                }
+            }
+            if (!ok) break;
+            qwen4_pack_4rows_q4k_to_q4s4(ptrs, row_s4, c->cols);
+            if (fwrite(row_s4, 1, (size_t)tile_rb, fp) != (size_t)tile_rb) {
                 ok = 0;
                 break;
             }
-            cur_pos += dst_rb;
-            done_src += src_rb;
+            cur_pos += tile_rb;
             while (next_ms <= 3 && done_src * 4ULL >= total_src_bytes * (uint64_t)next_ms) {
                 qwen4_emit_repack_progress(next_ms * 25, done_src, total_src_bytes);
                 next_ms++;
@@ -3429,7 +3564,8 @@ static int qwen4_build_repack_cache_file(const char *cache_path,
         cur_pos += pad;
     }
     free(row_f32);
-    free(row_q4);
+    free(q4k_tmp);
+    free(row_s4);
     if (ok && fflush(fp) != 0) ok = 0;
     if (ok && _commit(_fileno(fp)) != 0) ok = 0;
     if (fclose(fp) != 0) ok = 0;
@@ -3456,13 +3592,14 @@ static int qwen4_build_repack_cache_file(const char *cache_path,
 
     size_t n_chunks = 0;
     uint64_t max_cols = 256;
-    size_t max_chunk_dst = 144;
+    size_t max_chunk_dst = 592;
     for (int i = 0; i < n_cands; i++) {
         uint64_t rows = cands[i].rows;
         n_chunks += (size_t)((rows + QWEN4_REPACK_CHUNK_ROWS - 1ULL) / QWEN4_REPACK_CHUNK_ROWS);
         if (cands[i].cols > max_cols) max_cols = cands[i].cols;
         uint32_t rc = (rows < QWEN4_REPACK_CHUNK_ROWS) ? (uint32_t)rows : QWEN4_REPACK_CHUNK_ROWS;
-        size_t cb = (size_t)rc * (size_t)((cands[i].cols / 256ULL) * 144ULL);
+        uint32_t rc_pad = ((rc + 3u) / 4u) * 4u;
+        size_t cb = (size_t)rc_pad * (size_t)((cands[i].cols / 256ULL) * 148ULL);
         if (cb > max_chunk_dst) max_chunk_dst = cb;
     }
 
@@ -3550,7 +3687,7 @@ static int qwen4_build_repack_cache_file(const char *cache_path,
 #endif
 }
 
-static void qwen4_maybe_repack_trunk(Qwen4GGUF *g) {
+static void qwen4_maybe_repack_trunk(Qwen4GGUF *g, int repack_lm_head_opt) {
     if (!g || g->header_only) return;
 
     const char *no_env = getenv("QWEN4_NO_TRUNK_REPACK");
@@ -3559,8 +3696,17 @@ static void qwen4_maybe_repack_trunk(Qwen4GGUF *g) {
     const char *force_env = getenv("QWEN4_FORCE_TRUNK_REPACK");
     int force = (force_env && strcmp(force_env, "1") == 0);
 
+#ifdef __APPLE__
+    if (!force) return;
+#endif
+
     const char *lm_env = getenv("QWEN4_REPACK_LM_HEAD");
-    int include_lm_head = (lm_env && strcmp(lm_env, "1") == 0);
+    int include_lm_head = 1;
+    if (lm_env && lm_env[0]) {
+        include_lm_head = (strcmp(lm_env, "0") != 0) ? 1 : 0;
+    } else if (repack_lm_head_opt != 0) {
+        include_lm_head = (repack_lm_head_opt > 0) ? 1 : 0;
+    }
 
     if (!force) {
         int has_sub4b_experts = 0;
@@ -3619,6 +3765,11 @@ static void qwen4_maybe_repack_trunk(Qwen4GGUF *g) {
         snprintf(nm, sizeof(nm), "blk.%d.ffn_down_shexp.weight", il);
         qwen4_repack_add_cand(cands, &n_cands, cap, &L->ffn_down_shexp, nm, is_mtp);
 
+        if (is_mtp && L->nextn.eh_proj.present) {
+            snprintf(nm, sizeof(nm), "blk.%d.nextn.eh_proj.weight", il);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->nextn.eh_proj, nm, is_mtp);
+        }
+
         if (g->hp.n_expert == 0) {
             snprintf(nm, sizeof(nm), "blk.%d.ffn_gate.weight", il);
             qwen4_repack_add_cand(cands, &n_cands, cap, &L->ffn_gate, nm, is_mtp);
@@ -3649,7 +3800,7 @@ static void qwen4_maybe_repack_trunk(Qwen4GGUF *g) {
     uint64_t total_file_bytes = (cur_off + QWEN4_REPACK_PAGE_ALIGN - 1ULL) & ~(QWEN4_REPACK_PAGE_ALIGN - 1ULL);
 
     uint64_t key_hash = 14695981039346656037ULL;
-    key_hash = fnv1a_mix(key_hash, "Q4RP_CACHE_V1", 13);
+    key_hash = fnv1a_mix(key_hash, "Q4R2_CACHE_V2", 13);
     key_hash = fnv1a_mix_u64(key_hash, QWEN4_REPACK_VERSION);
     key_hash = fnv1a_mix_u64(key_hash, (uint64_t)(include_lm_head ? 1u : 0u));
     key_hash = fnv1a_mix_u64(key_hash, (uint64_t)g->n_shards);
@@ -3660,7 +3811,7 @@ static void qwen4_maybe_repack_trunk(Qwen4GGUF *g) {
     for (int i = 0; i < n_cands; i++) {
         key_hash = fnv1a_mix(key_hash, cands[i].name, strlen(cands[i].name) + 1u);
         key_hash = fnv1a_mix_u64(key_hash, cands[i].orig_type);
-        key_hash = fnv1a_mix_u64(key_hash, QWEN4_GGML_Q4_K);
+        key_hash = fnv1a_mix_u64(key_hash, QWEN4_GGML_Q4_S4);
         key_hash = fnv1a_mix_u64(key_hash, cands[i].rows);
         key_hash = fnv1a_mix_u64(key_hash, cands[i].cols);
         key_hash = fnv1a_mix_u64(key_hash, (uint64_t)(uint32_t)cands[i].t->shard_idx);
@@ -3714,8 +3865,8 @@ static void qwen4_maybe_repack_trunk(Qwen4GGUF *g) {
 
     for (int i = 0; i < n_cands; i++) {
         Qwen4Tensor *t = cands[i].t;
-        uint64_t saved = cands[i].orig_bytes - cands[i].new_bytes;
-        t->type       = QWEN4_GGML_Q4_K;
+        int64_t delta = (int64_t)cands[i].orig_bytes - (int64_t)cands[i].new_bytes;
+        t->type       = QWEN4_GGML_Q4_S4;
         t->nbytes     = cands[i].new_bytes;
         t->data       = rmap.base + cands[i].dst_offset;
         t->offset     = cands[i].dst_offset;
@@ -3724,12 +3875,22 @@ static void qwen4_maybe_repack_trunk(Qwen4GGUF *g) {
             t->shard_idx = repack_shard_idx;
         }
         if (cands[i].is_mtp) {
-            if (g->mtp_gpu_bytes >= saved) g->mtp_gpu_bytes -= saved;
+            if (delta >= 0) {
+                uint64_t sv = (uint64_t)delta;
+                if (g->mtp_gpu_bytes >= sv) g->mtp_gpu_bytes -= sv;
+            } else {
+                g->mtp_gpu_bytes += (uint64_t)(-delta);
+            }
         } else {
-            if (g->trunk_gpu_bytes >= saved) g->trunk_gpu_bytes -= saved;
+            if (delta >= 0) {
+                uint64_t sv = (uint64_t)delta;
+                if (g->trunk_gpu_bytes >= sv) g->trunk_gpu_bytes -= sv;
+            } else {
+                g->trunk_gpu_bytes += (uint64_t)(-delta);
+            }
         }
         g->repacked_tensors++;
-        g->repacked_saved_bytes += saved;
+        if (delta > 0) g->repacked_saved_bytes += (uint64_t)delta;
     }
 
     free(cands);
@@ -3937,7 +4098,7 @@ int qwen4_gguf_open_ex(const Qwen4OpenOpts *opts, Qwen4GGUF *g, char *err, size_
     }
 
     if (!g->header_only) {
-        qwen4_maybe_repack_trunk(g);
+        qwen4_maybe_repack_trunk(g, opts->repack_lm_head);
     }
 
     g->gpu_resident_weights_bytes = g->trunk_gpu_bytes + g->mtp_gpu_bytes + g->mmproj_gpu_bytes;

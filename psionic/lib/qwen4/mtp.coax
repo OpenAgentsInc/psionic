@@ -162,6 +162,118 @@ Qwen4MtpTreeVerifyResult :: struct {
     accept_probs:[8]f64;
 }
 
+Q4_LOOKUP_WINDOWS :: [3]int.[8, 4, 2];
+Q4_LOOKUP_MAX_DRAFT :: 7;
+Q4_LOOKUP_MIN_CAP :: 16;
+Q4_LOOKUP_MAX_CAP :: 524288;
+Q4_LOOKUP_MATCH_FLOOR :: 8;
+Q4_LOOKUP_MATCH_LIMIT :: 128;
+Q4_LOOKUP_DECAY :: 0.9;
+Q4_LOOKUP_PRIOR_HITS :: 1.0;
+Q4_LOOKUP_PRIOR_MISSES :: 3.0;
+Q4_LOOKUP_MIN_PROB :: 0.01;
+Q4_LOOKUP_MAX_PROB :: 0.97;
+Q4_LOOKUP_CONFIDENT :: 0.96;
+
+Q4_SPEC_MAX_WIDTH :: 8;
+Q4_SPEC_MAX_MTP_DRAFTS :: 3;
+Q4_SPEC_MAX_MODEL_DRAFTS :: 7;
+Q4_SPEC_MAX_LOOKUP_DRAFTS :: 7;
+Q4_SPEC_MTP_INIT_ACCEPT :: [7]f64.[0.70, 0.65, 0.65, 0.60, 0.55, 0.50, 0.45];
+Q4_SPEC_DFLASH_INIT_ACCEPT :: [7]f64.[0.85, 0.80, 0.78, 0.75, 0.72, 0.70, 0.68];
+Q4_SPEC_START_WEIGHT :: 10.0;
+Q4_SPEC_MAX_WEIGHT :: 50.0;
+Q4_SPEC_MIN_WEIGHT :: 5.0;
+Q4_SPEC_WEIGHT_DECAY :: 0.99;
+Q4_SPEC_LOOKUP_INIT_ACCEPT :: 0.80;
+Q4_SPEC_LOOKUP_ALPHA :: 0.05;
+Q4_SPEC_INIT_BASE_SECONDS :: 0.0035;
+Q4_SPEC_INIT_TOKEN_SHARE :: 0.06;
+Q4_SPEC_BASE_ALPHA :: 0.20;
+Q4_SPEC_CPU_TOKEN_ALPHA :: 0.05;
+Q4_SPEC_TOKEN_SHARE_RATE :: 0.08;
+Q4_SPEC_CPU_DELAY_RATE :: 0.03;
+Q4_SPEC_MIN_TOKEN_SHARE :: 0.01;
+Q4_SPEC_MAX_TOKEN_SHARE :: 0.50;
+Q4_SPEC_MAX_CPU_DELAY :: 1.50;
+Q4_SPEC_PROBE_INTERVAL :: 32;
+Q4_SPEC_MAX_PROBE_INTERVAL :: 128;
+Q4_SPEC_PROBE_BUDGET :: 0.004;
+Q4_SPEC_TIE_REL_EPS :: 1e-9;
+
+Q4PromptLookupState :: struct {
+    indexed:int;
+    indexed_last:s32;
+    proposal_window:int;
+    proposal_match:int;
+    proposal_len:int;
+    sizes:[3]int;
+    hits:[3]f64;
+    misses:[3]f64;
+    proposal:[8]s32;
+}
+
+Q4PromptLookupProposal :: struct {
+    status:Qwen4MtpStatus;
+    count:int;
+    window:int;
+    match_len:int;
+    prob:f64;
+    log_prob:f32;
+    confident:bool;
+}
+
+Q4SpecMode :: enum u8 {
+    auto_mode;
+    mtp;
+    dflash;
+    lookup;
+    none;
+}
+
+Q4SpecSource :: enum u8 {
+    none;
+    mtp;
+    lookup;
+}
+
+Q4SpecDecision :: struct {
+    status:Qwen4MtpStatus;
+    source:Q4SpecSource;
+    k:int;
+    width:int;
+    expected_tps:f64;
+    probe:bool;
+}
+
+Q4SpecSourceStats :: struct {
+    decisions:u64;
+    rounds:u64;
+    drafts_offered:u64;
+    drafts_accepted:u64;
+}
+
+Q4SpecController :: struct {
+    mode:Q4SpecMode;
+    max_mtp:int;
+    max_lookup:int;
+    base_seconds:f64;
+    token_share:f64;
+    cpu_delay:f64;
+    cpu_token_seconds:f64;
+    recent_width:f64;
+    recent_cpu:f64;
+    measured_any:bool;
+    measured:[8]u64;
+    mtp_accept:[7]f64;
+    mtp_weight:[7]f64;
+    lookup_accept:[3]f64;
+    stats:[3]Q4SpecSourceStats;
+    since_probe:int;
+    probe_wider:bool;
+    probes:u64;
+}
+
 #test "blk.40.nextn input fusion (q4_mtp_eh_fuse) matches exact qwen4exp.cpp graph_mtp per-stream math and refuses invalid inputs" {
     // Canonical Qwen4-35B-A3B blk.40.nextn tensor byte footprints match ggml-org MTP Q4_K_M header:
     hp:=qwen4_hparams_35b_a3b();
@@ -1375,6 +1487,614 @@ Qwen4MtpTreeVerifyResult :: struct {
     }
 }
 
+#test "multi-window (8, 4, 2) PromptLookup priority, collision guard, match confidence bypass, periodic continuation, and 0.9 decay" {
+    // Window hash parity and bounds refusals:
+    htoks:=[4]s32.[10,-1,2024,7];
+    #assert q4_prompt_lookup_window_hash(htoks[..],-1,2)==0;
+    #assert q4_prompt_lookup_window_hash(htoks[..],0,0)==0;
+    #assert q4_prompt_lookup_window_hash(htoks[..],1,4)==0;
+    href:u64=0x9e3779b97f4a7c15^2;
+    href=href^10;href=mul_wrap(href,0xff51afd7ed558ccd);href=href^(href>>32);
+    href=href^0xffffffff;href=mul_wrap(href,0xff51afd7ed558ccd);href=href^(href>>32);
+    #assert q4_prompt_lookup_window_hash(htoks[..],0,2)==href;
+    #assert q4_prompt_lookup_window_hash(htoks[..],0,1)!=0;
+    #assert q4_prompt_lookup_window_hash(htoks[..],2,2)!=0;
+
+    st:[1]Q4PromptLookupState;
+    st[0].indexed=4;st[0].indexed_last=77;st[0].sizes=[3]int.[3,3,3];
+    st[0].hits=[3]f64.[5.0,5.0,5.0];st[0].misses=[3]f64.[2.0,2.0,2.0];
+    keys:[48]u64;
+    ends:[48]u32;
+    out:[7]s32;
+    for i:0..<48 {keys[i]=99;ends[i]=77;}
+
+    // Init & propose shape/capacity boundaries (cap in [16, 524288], power of 2):
+    #assert q4_prompt_lookup_init(st[..],8,keys[..],ends[..])==Qwen4MtpStatus.shape;
+    #assert q4_prompt_lookup_init(st[..],15,keys[..],ends[..])==Qwen4MtpStatus.shape;
+    #assert q4_prompt_lookup_init(st[..],17,keys[..],ends[..])==Qwen4MtpStatus.shape;
+    #assert q4_prompt_lookup_init(st[..],24,keys[..],ends[..])==Qwen4MtpStatus.shape;
+    #assert q4_prompt_lookup_init(st[..],32,keys[..],ends[..])==Qwen4MtpStatus.capacity;
+    #assert q4_prompt_lookup_init(st[..],Q4_LOOKUP_MAX_CAP,keys[..],ends[..])==Qwen4MtpStatus.capacity;
+    #assert q4_prompt_lookup_init(st[..],Q4_LOOKUP_MAX_CAP*2,keys[..],ends[..])==Qwen4MtpStatus.shape;
+    #assert q4_prompt_lookup_init(st[0..<0],16,keys[..],ends[..])==Qwen4MtpStatus.capacity;
+    #assert q4_prompt_lookup_init(st[..],16,keys[0..<47],ends[..])==Qwen4MtpStatus.capacity;
+    #assert q4_prompt_lookup_init(st[..],16,keys[..],ends[0..<47])==Qwen4MtpStatus.capacity;
+    #assert q4_prompt_lookup_init(st[..],16,keys[..],ends[..])==Qwen4MtpStatus.ok;
+    #assert st[0].proposal_window==-1 && st[0].indexed==0 && st[0].indexed_last==0 && st[0].sizes[0]==0 && st[0].hits[0]==0.0;
+    #assert keys[0]==0 && keys[47]==0 && ends[0]==0 && ends[47]==0;
+
+    ctx_short:=[1]s32.[42];
+    #assert q4_prompt_lookup_propose(st[..],ctx_short[..],-1,16,keys[..],ends[..],out[..]).status==Qwen4MtpStatus.shape;
+    #assert q4_prompt_lookup_propose(st[..],ctx_short[..],8,16,keys[..],ends[..],out[..]).status==Qwen4MtpStatus.shape;
+    #assert q4_prompt_lookup_propose(st[..],ctx_short[..],3,8,keys[..],ends[..],out[..]).status==Qwen4MtpStatus.shape;
+    #assert q4_prompt_lookup_propose(st[..],ctx_short[..],3,Q4_LOOKUP_MAX_CAP,keys[..],ends[..],out[..]).status==Qwen4MtpStatus.capacity;
+    #assert q4_prompt_lookup_propose(st[..],ctx_short[..],3,Q4_LOOKUP_MAX_CAP*2,keys[..],ends[..],out[..]).status==Qwen4MtpStatus.shape;
+    #assert q4_prompt_lookup_propose(st[0..<0],ctx_short[..],3,16,keys[..],ends[..],out[..]).status==Qwen4MtpStatus.capacity;
+    #assert q4_prompt_lookup_propose(st[..],ctx_short[..],3,16,keys[0..<47],ends[..],out[..]).status==Qwen4MtpStatus.capacity;
+    #assert q4_prompt_lookup_propose(st[..],ctx_short[..],3,16,keys[..],ends[0..<47],out[..]).status==Qwen4MtpStatus.capacity;
+    #assert q4_prompt_lookup_propose(st[..],ctx_short[..],3,16,keys[..],ends[..],out[0..<2]).status==Qwen4MtpStatus.capacity;
+
+    st_bad:=st;
+    st_bad[0].indexed=-1;
+    #assert q4_prompt_lookup_propose(st_bad[..],ctx_short[..],1,16,keys[..],ends[..],out[..]).status==Qwen4MtpStatus.shape;
+    for w:0..<3 {
+        st_bad=st;st_bad[0].sizes[w]=-1;
+        #assert q4_prompt_lookup_propose(st_bad[..],ctx_short[..],1,16,keys[..],ends[..],out[..]).status==Qwen4MtpStatus.shape;
+        st_bad=st;st_bad[0].sizes[w]=9;
+        #assert q4_prompt_lookup_propose(st_bad[..],ctx_short[..],1,16,keys[..],ends[..],out[..]).status==Qwen4MtpStatus.shape;
+        st_bad=st;st_bad[0].sizes[w]=8;
+        #assert q4_prompt_lookup_propose(st_bad[..],ctx_short[..],1,16,keys[..],ends[..],out[..]).status==Qwen4MtpStatus.ok;
+    }
+
+    // Length < 2 and max_k == 0 return ok with count == 0; length == 2 indexes pos 0:
+    p_e0:=q4_prompt_lookup_propose(st[..],ctx_short[0..<0],3,16,keys[..],ends[..],out[..]);
+    #assert p_e0.status==Qwen4MtpStatus.ok && p_e0.count==0;
+    p_e1:=q4_prompt_lookup_propose(st[..],ctx_short[..],3,16,keys[..],ends[..],out[..]);
+    #assert p_e1.status==Qwen4MtpStatus.ok && p_e1.count==0;
+    ctx2:=[5]s32.[10,20,99,10,20];
+    p_k0:=q4_prompt_lookup_propose(st[..],ctx2[..],0,16,keys[..],ends[..],out[0..<0]);
+    #assert p_k0.status==Qwen4MtpStatus.ok && p_k0.count==0;
+    ctx_len2:=[2]s32.[10,20];
+    p_l2:=q4_prompt_lookup_propose(st[..],ctx_len2[..],1,16,keys[..],ends[..],out[..]);
+    #assert p_l2.status==Qwen4MtpStatus.ok && p_l2.count==0 && st[0].indexed==1 && st[0].indexed_last==10;
+    // Prefix mismatch at indexed == 1 clears hits/misses/indexed:
+    st[0].hits[2]=3.0;st[0].misses[2]=1.0;
+    ctx_mismatch1:=[3]s32.[11,20,30];
+    #assert q4_prompt_lookup_propose(st[..],ctx_mismatch1[..],1,16,keys[..],ends[..],out[..]).count==0;
+    #assert abs(st[0].hits[2])<1e-12 && abs(st[0].misses[2])<1e-12 && st[0].indexed==2;
+    // Length == 3 exact boundary (wlen + 1 == 3, pos + 1 == 2, end_pos + 1 == 2) & non-match clears proposal_* fields:
+    #assert q4_prompt_lookup_init(st[..],16,keys[..],ends[..])==Qwen4MtpStatus.ok;
+    #assert q4_lookup_table_find(0,16,keys[..],ends[..],42)==0;
+    ctx_len3:=[3]s32.[7,7,7];
+    p_l3:=q4_prompt_lookup_propose(st[..],ctx_len3[..],1,16,keys[..],ends[..],out[..]);
+    #assert p_l3.count==1 && p_l3.window==2 && p_l3.match_len==2 && out[0]==7 && st[0].sizes[1]==0;
+    ctx_nomatch:=[4]s32.[7,7,7,8];
+    p_nm:=q4_prompt_lookup_propose(st[..],ctx_nomatch[..],1,16,keys[..],ends[..],out[..]);
+    #assert p_nm.count==0 && st[0].sizes[1]==0 && st[0].proposal_len==0 && st[0].proposal_window==-1 && st[0].proposal_match==0;
+    // Backward match reaching end_pos (match_len == end_pos -> +1):
+    #assert q4_prompt_lookup_init(st[..],16,keys[..],ends[..])==Qwen4MtpStatus.ok;
+    ctx_b3:=[7]s32.[9,10,20,99,9,10,20];
+    pb3:=q4_prompt_lookup_propose(st[..],ctx_b3[..],1,16,keys[..],ends[..],out[..]);
+    #assert pb3.count==1 && pb3.window==2 && pb3.match_len==3 && st[0].proposal_match==3 && out[0]==99;
+
+    // Window priority (8 > 4 > 2) and latest-occurrence overwrite (cap = 64 so all 24 positions stay resident):
+    // Seq: [1,2,3,4,5,6,7,8, 33,  5,6,7,8, 55,  7,8, 77,  1,2,3,4,5,6,7,8]
+    // Suffix-8 [1..8] matches -> 33; suffix-4 [5..8] matches later -> 55; suffix-2 [7,8] matches latest -> 77!
+    keys64:[192]u64;
+    ends64:[192]u32;
+    #assert q4_prompt_lookup_init(st[..],64,keys64[..],ends64[..])==Qwen4MtpStatus.ok;
+    ctx_prio:=[25]s32.[
+        1,2,3,4,5,6,7,8, 33,
+        5,6,7,8, 55,
+        7,8, 77,
+        1,2,3,4,5,6,7,8
+    ];
+    p8:=q4_prompt_lookup_propose(st[..],ctx_prio[..],3,64,keys64[..],ends64[..],out[..]);
+    #assert p8.status==Qwen4MtpStatus.ok && p8.count==3 && p8.window==8 && p8.match_len==8;
+    #assert out[0]==33 && out[1]==5 && out[2]==6;
+    #assert abs(p8.prob-0.25)<1e-12 && abs(f64(p8.log_prob)-log(0.25))<1e-6 && !p8.confident;
+
+    // Replace context[17]=900 so 8-gram breaks, falling through to 4-gram [5,6,7,8] -> 55 (incremental prefix reset at pos 17):
+    ctx_prio[17]=900;
+    p4:=q4_prompt_lookup_propose(st[..],ctx_prio[..],2,64,keys64[..],ends64[..],out[..]);
+    #assert p4.status==Qwen4MtpStatus.ok && p4.count==2 && p4.window==4 && p4.match_len==4;
+    #assert out[0]==55 && out[1]==7;
+
+    // Replace context[21]=901 so 4-gram breaks, falling through to latest 2-gram [7,8] -> 77 (not 33 or 55!):
+    ctx_prio[21]=901;
+    p2:=q4_prompt_lookup_propose(st[..],ctx_prio[..],2,64,keys64[..],ends64[..],out[..]);
+    #assert p2.status==Qwen4MtpStatus.ok && p2.count==2 && p2.window==2 && p2.match_len==2;
+    #assert out[0]==77 && out[1]==900;
+
+    // Exact token-equality collision guard (m == 0 mismatch and m > 0 mismatch) & corrupted end1 bounds guard:
+    #assert q4_prompt_lookup_init(st[..],16,keys[..],ends[..])==Qwen4MtpStatus.ok;
+    ctx_col:=[9]s32.[10,11,12,13, 88, 20,21,12,13];
+    p_init:=q4_prompt_lookup_propose(st[..],ctx_col[0..<8],1,16,keys[..],ends[..],out[..]);
+    #assert p_init.status==Qwen4MtpStatus.ok;
+    // m == 0 mismatch on 2-gram ([20,13] vs [12,13]):
+    ctx_col0:=[6]s32.[12,13,55,99,20,13];
+    #assert q4_prompt_lookup_init(st[..],16,keys[..],ends[..])==Qwen4MtpStatus.ok;
+    #assert q4_prompt_lookup_propose(st[..],ctx_col0[0..<5],1,16,keys[..],ends[..],out[..]).status==Qwen4MtpStatus.ok;
+    h_fake2:=q4_prompt_lookup_window_hash(ctx_col0[..],4,2);
+    sl2:=32+int(h_fake2&15);
+    keys[sl2]=h_fake2;ends[sl2]=2;st[0].sizes[2]=1;
+    #assert q4_prompt_lookup_propose(st[..],ctx_col0[..],1,16,keys[..],ends[..],out[..]).count==0;
+    // 4-gram collision fallthrough to 2-gram:
+    #assert q4_prompt_lookup_init(st[..],16,keys[..],ends[..])==Qwen4MtpStatus.ok;
+    #assert q4_prompt_lookup_propose(st[..],ctx_col[0..<8],1,16,keys[..],ends[..],out[..]).status==Qwen4MtpStatus.ok;
+    h_fake4:=q4_prompt_lookup_window_hash(ctx_col[..],5,4);
+    sl4:=16+int(h_fake4&15);
+    keys[sl4]=h_fake4;ends[sl4]=4;st[0].sizes[1]=1;
+    p_col:=q4_prompt_lookup_propose(st[..],ctx_col[..],1,16,keys[..],ends[..],out[..]);
+    #assert p_col.window==2 && out[0]==88;
+    // Out-of-bounds end1 (too small end_pos+1 < wlen, or end_pos >= idx_end) is safely ignored:
+    ends[sl4]=3;
+    #assert q4_prompt_lookup_propose(st[..],ctx_col[..],1,16,keys[..],ends[..],out[..]).window==2;
+    ends[sl4]=9;
+    #assert q4_prompt_lookup_propose(st[..],ctx_col[..],1,16,keys[..],ends[..],out[..]).window==2;
+
+    // Periodic continuation (period = 3: [5, 1, 2, 3, 1, 2] -> [3, 1, 2, 3, 1, 2, 3]) & 1-token truncation reset:
+    #assert q4_prompt_lookup_init(st[..],16,keys[..],ends[..])==Qwen4MtpStatus.ok;
+    ctx_per:=[6]s32.[5,1,2,3,1,2];
+    pper:=q4_prompt_lookup_propose(st[..],ctx_per[..],7,16,keys[..],ends[..],out[..]);
+    #assert pper.count==7 && pper.window==2;
+    want_per:=[7]s32.[3,1,2,3,1,2,3];
+    for j:0..<7 {#assert out[j]==want_per[j];}
+    #assert q4_prompt_lookup_observe(st[..],want_per[..])==Qwen4MtpStatus.ok && st[0].hits[2]>0.0;
+    // Truncating by 1 token (length == indexed == 5) resets table & hits cleanly without self-matching period 0:
+    ptrunc:=q4_prompt_lookup_propose(st[..],ctx_per[0..<5],3,16,keys[..],ends[..],out[..]);
+    #assert ptrunc.status==Qwen4MtpStatus.ok && ptrunc.count==0 && st[0].indexed==4 && abs(st[0].hits[2])<1e-12;
+
+    // Full 8-way collision cluster in cap=16 (half=8), step==7 probe, in-place key update, and 9th-key table reset:
+    coll_x:[9]s32;
+    found_c:=0;
+    cand_x:s32=100;
+    while found_c<9 {
+        pair:=[2]s32.[777,cand_x];
+        if (q4_prompt_lookup_window_hash(pair[..],0,2)&15)==0 {
+            coll_x[found_c]=cand_x;
+            found_c+=1;
+        }
+        cand_x+=1;
+    }
+    #assert q4_prompt_lookup_init(st[..],16,keys[..],ends[..])==Qwen4MtpStatus.ok;
+    keys[31]=12345;ends[31]=9;
+    for c:0..<8 {
+        pair_c:=[2]s32.[777,coll_x[c]];
+        hc:=q4_prompt_lookup_window_hash(pair_c[..],0,2);
+        q4_lookup_table_insert(st[..],2,16,keys[..],ends[..],hc,cast(u32)c);
+    }
+    #assert st[0].sizes[2]==8;
+    // end_pos == 0 stores e == 1 (non-empty!) and step == 7 finds 8th colliding key:
+    pair0:=[2]s32.[777,coll_x[0]];
+    h0:=q4_prompt_lookup_window_hash(pair0[..],0,2);
+    #assert q4_lookup_table_find(2,16,keys[..],ends[..],h0)==1;
+    pair7:=[2]s32.[777,coll_x[7]];
+    h7:=q4_prompt_lookup_window_hash(pair7[..],0,2);
+    #assert q4_lookup_table_find(2,16,keys[..],ends[..],h7)==8;
+    q4_lookup_table_insert(st[..],2,16,keys[..],ends[..],h7,25);
+    #assert st[0].sizes[2]==8 && q4_lookup_table_find(2,16,keys[..],ends[..],h7)==26;
+    // Dummy key placed at slot 8 proves find stops at half == 8 (not cap << 1):
+    pair8:=[2]s32.[777,coll_x[8]];
+    h8:=q4_prompt_lookup_window_hash(pair8[..],0,2);
+    keys[32+8]=h8;ends[32+8]=99;
+    #assert q4_lookup_table_find(2,16,keys[..],ends[..],h8)==0;
+    keys[32+8]=0;ends[32+8]=0;
+    // 9th distinct key hitting empty slot (slot 9) when sizes[2] == half clears w=2 without touching w=1 (slot 31):
+    q4_lookup_table_insert(st[..],2,16,keys[..],ends[..],9,40);
+    #assert st[0].sizes[2]==1 && keys[31]==12345 && ends[31]==9 && keys[32]==0 && ends[32]==0 && keys[32+9]==9 && ends[32+9]==41;
+    // Refill 8 colliding keys at slots 0..7, then insert 9th colliding key h8 at slot 0:
+    #assert q4_prompt_lookup_init(st[..],16,keys[..],ends[..])==Qwen4MtpStatus.ok;
+    keys[31]=54321;ends[31]=7;
+    for c:0..<8 {
+        pair_c:=[2]s32.[777,coll_x[c]];
+        hc:=q4_prompt_lookup_window_hash(pair_c[..],0,2);
+        q4_lookup_table_insert(st[..],2,16,keys[..],ends[..],hc,cast(u32)(10+c));
+    }
+    q4_lookup_table_insert(st[..],2,16,keys[..],ends[..],h8,30);
+    #assert st[0].sizes[2]==1 && keys[31]==54321 && ends[31]==7 && keys[32]==h8 && ends[32]==31 && keys[33]==0 && ends[33]==0;
+
+    // Backward match extension: match=80 gives immediate round-1 confidence (73/76 >= 0.96); match=140 caps at 128 & prob 0.97:
+    big_keys:[1536]u64;
+    big_ends:[1536]u32;
+    #assert q4_prompt_lookup_init(st[..],512,big_keys[..],big_ends[..])==Qwen4MtpStatus.ok;
+    long_ctx:[285]s32;
+    for i:0..<140 {long_ctx[i]=s32(1000+i);}
+    long_ctx[140]=4242;
+    for i:0..<80 {long_ctx[141+i]=s32(1060+i);}
+    p80:=q4_prompt_lookup_propose(st[..],long_ctx[0..<221],4,512,big_keys[..],big_ends[..],out[..]);
+    #assert p80.count==4 && p80.window==8 && p80.match_len==80 && p80.confident && out[0]==4242;
+    #assert abs(p80.prob-(73.0/76.0))<1e-12;
+
+    #assert q4_prompt_lookup_init(st[..],512,big_keys[..],big_ends[..])==Qwen4MtpStatus.ok;
+    for i:0..<140 {long_ctx[141+i]=s32(1000+i);}
+    p128:=q4_prompt_lookup_propose(st[..],long_ctx[0..<281],4,512,big_keys[..],big_ends[..],out[..]);
+    #assert p128.match_len==128 && abs(p128.prob-0.97)<1e-12 && p128.confident;
+
+    // Observe validation, 0.9 decay, full hit vs partial miss, and 0.01 probability floor:
+    #assert q4_prompt_lookup_observe(st[0..<0],out[0..<2])==Qwen4MtpStatus.capacity;
+    st_obs:=st;st_obs[0].proposal_window=-2;
+    #assert q4_prompt_lookup_observe(st_obs[..],out[0..<2])==Qwen4MtpStatus.shape;
+    st_obs=st;st_obs[0].proposal_window=3;
+    #assert q4_prompt_lookup_observe(st_obs[..],out[0..<2])==Qwen4MtpStatus.shape;
+    st_obs=st;st_obs[0].proposal_len=-1;
+    #assert q4_prompt_lookup_observe(st_obs[..],out[0..<2])==Qwen4MtpStatus.shape;
+    st_obs=st;st_obs[0].proposal_len=8;
+    #assert q4_prompt_lookup_observe(st_obs[..],out[0..<2])==Qwen4MtpStatus.shape;
+    st_obs=st;st_obs[0].proposal_window=0;st_obs[0].proposal_len=7;
+    #assert q4_prompt_lookup_observe(st_obs[..],out[0..<0])==Qwen4MtpStatus.ok;
+
+    #assert q4_prompt_lookup_init(st[..],16,keys[..],ends[..])==Qwen4MtpStatus.ok;
+    #assert q4_prompt_lookup_observe(st[..],out[0..<2])==Qwen4MtpStatus.ok;
+    // Zero-hit miss (h == 0) records hits = 0.0, misses = 1.0:
+    pm0:=q4_prompt_lookup_propose(st[..],ctx2[..],2,16,keys[..],ends[..],out[..]);
+    #assert pm0.count==2 && out[0]==99;
+    comm_miss0:=[2]s32.[-1,-2];
+    #assert q4_prompt_lookup_observe(st[..],comm_miss0[..])==Qwen4MtpStatus.ok;
+    #assert abs(st[0].hits[2]-0.0)<1e-12 && abs(st[0].misses[2]-1.0)<1e-12;
+
+    #assert q4_prompt_lookup_init(st[..],16,keys[..],ends[..])==Qwen4MtpStatus.ok;
+    pm:=q4_prompt_lookup_propose(st[..],ctx2[..],2,16,keys[..],ends[..],out[..]);
+    #assert pm.count==2 && out[0]==99 && out[1]==10;
+    comm_hit:=[2]s32.[99,10];
+    #assert q4_prompt_lookup_observe(st[..],comm_hit[..])==Qwen4MtpStatus.ok;
+    #assert st[0].proposal_window==-1 && st[0].proposal_len==0;
+    #assert abs(st[0].hits[2]-2.0)<1e-12 && abs(st[0].misses[2]-0.0)<1e-12;
+    // Second round with 1 hit + 1 miss decays prior hits by 0.9 -> 0.9*2 + 1 = 2.8, misses -> 1.0:
+    ctx2_ext:=[7]s32.[10,20,99,10,20,10,20];
+    pm2:=q4_prompt_lookup_propose(st[..],ctx2_ext[..],2,16,keys[..],ends[..],out[..]);
+    #assert pm2.count==2;
+    comm_part:=[3]s32.[out[0],-999,0];
+    #assert q4_prompt_lookup_observe(st[..],comm_part[..])==Qwen4MtpStatus.ok;
+    #assert abs(st[0].hits[2]-2.8)<1e-12 && abs(st[0].misses[2]-1.0)<1e-12;
+    // Non-zero hits AND misses verify (hits + 1) / (hits + misses + 4) = (4 + 1) / (4 + 2 + 4) = 0.5:
+    st[0].hits[2]=4.0;st[0].misses[2]=2.0;
+    pm_hm:=q4_prompt_lookup_propose(st[..],ctx2_ext[..],1,16,keys[..],ends[..],out[..]);
+    #assert abs(pm_hm.prob-0.5)<1e-12 && !pm_hm.confident;
+    // Exact confident boundary prob == 0.96 ((71 + 1) / (71 + 0 + 4) = 72/75 = 0.96):
+    st[0].hits[2]=71.0;st[0].misses[2]=0.0;
+    pm_c96:=q4_prompt_lookup_propose(st[..],ctx2_ext[..],1,16,keys[..],ends[..],out[..]);
+    #assert abs(pm_c96.prob-0.96)<1e-15 && pm_c96.confident;
+
+    // Extreme misses clamp to Q4_LOOKUP_MIN_PROB = 0.01:
+    st[0].hits[2]=0.0;st[0].misses[2]=500.0;
+    pm_lo:=q4_prompt_lookup_propose(st[..],ctx2_ext[..],1,16,keys[..],ends[..],out[..]);
+    #assert abs(pm_lo.prob-0.01)<1e-12 && !pm_lo.confident;
+}
+
+#forall "PromptLookup proposals always match an earlier suffix occurrence with periodic continuation and bounded Bayesian confidence" seed:0..<25, max_k:1..<8 {
+    st:[1]Q4PromptLookupState;
+    keys:[96]u64;
+    ends:[96]u32;
+    out:[7]s32;
+    #assert q4_prompt_lookup_init(st[..],32,keys[..],ends[..])==Qwen4MtpStatus.ok;
+    seq:[20]s32;
+    for i:0..<20 {
+        seq[i]=s32(((i*5+seed)%4)+1);
+    }
+    prop:=q4_prompt_lookup_propose(st[..],seq[..],max_k,32,keys[..],ends[..],out[..]);
+    #assert prop.status==Qwen4MtpStatus.ok;
+    if prop.count>0 {
+        #assert prop.count==max_k;
+        #assert prop.window==8 || prop.window==4 || prop.window==2;
+        #assert prop.match_len>=prop.window && prop.match_len<=Q4_LOOKUP_MATCH_LIMIT;
+        #assert prop.prob>=Q4_LOOKUP_MIN_PROB && prop.prob<=Q4_LOOKUP_MAX_PROB;
+        #assert prop.confident==(prop.prob>=Q4_LOOKUP_CONFIDENT);
+    }
+}
+
+#test "online LMS SpeculationController latency calibration, conditional MTP & window EMAs, DFlash mode, and 0.4%-budgeted exploration probes" {
+    inf64:=1e300;inf64=inf64*1e100;
+    ninf64:=-inf64;
+    nan64:=inf64-inf64;
+    inf32:=1e38f32;inf32=inf32*100.0f32;
+    nan32:=inf32-inf32;
+
+    ctrl:[1]Q4SpecController;
+    #assert q4_spec_ctrl_init(ctrl[0..<0],Q4SpecMode.auto_mode,3,7)==Qwen4MtpStatus.capacity;
+    #assert q4_spec_ctrl_decide(ctrl[0..<0],3,7,0.8f32,8).status==Qwen4MtpStatus.capacity;
+    #assert q4_spec_ctrl_record_step(ctrl[0..<0],1,0.004,0.0)==Qwen4MtpStatus.capacity;
+    #assert q4_spec_ctrl_record_mtp(ctrl[0..<0],3,2)==Qwen4MtpStatus.capacity;
+    #assert q4_spec_ctrl_record_lookup(ctrl[0..<0],8,3,2)==Qwen4MtpStatus.capacity;
+    #assert q4_spec_ctrl_record_plain(ctrl[0..<0])==Qwen4MtpStatus.capacity;
+
+    // Clamping max_mtp & max_lookup, MTP vs DFlash priors (boundary max_mtp == 3 vs 4):
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,-2,99)==Qwen4MtpStatus.ok;
+    #assert ctrl[0].max_mtp==0 && ctrl[0].max_lookup==7 && abs(ctrl[0].mtp_accept[0]-0.70)<1e-12;
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,8,-3)==Qwen4MtpStatus.ok;
+    #assert ctrl[0].max_mtp==7 && ctrl[0].max_lookup==0 && abs(ctrl[0].mtp_accept[0]-0.85)<1e-12;
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,4,7)==Qwen4MtpStatus.ok;
+    #assert ctrl[0].max_mtp==4 && abs(ctrl[0].mtp_accept[0]-0.85)<1e-12;
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.dflash,2,7)==Qwen4MtpStatus.ok;
+    #assert ctrl[0].max_mtp==2 && abs(ctrl[0].mtp_accept[0]-0.85)<1e-12 && abs(ctrl[0].mtp_accept[6]-0.68)<1e-12;
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,3,7)==Qwen4MtpStatus.ok;
+    #assert ctrl[0].max_mtp==3 && abs(ctrl[0].mtp_accept[0]-0.70)<1e-12 && abs(ctrl[0].mtp_weight[0]-10.0)<1e-12;
+    #assert abs(q4_spec_ctrl_tokens_per_round(ctrl[0])-0.0)<1e-12;
+
+    // Step latency clamping T in [1, 8] and expected_tps source clamping:
+    ctrl[0].base_seconds=0.01;ctrl[0].token_share=0.10;ctrl[0].cpu_delay=0.50;ctrl[0].cpu_token_seconds=0.002;
+    // L(T) = 0.01*(1 + 0.1*T) + 0.5*0.002*T = 0.01 + 0.002*T
+    #assert abs(q4_spec_ctrl_step_latency(ctrl[0],0)-0.012)<1e-12;
+    #assert abs(q4_spec_ctrl_step_latency(ctrl[0],1)-0.012)<1e-12;
+    #assert abs(q4_spec_ctrl_step_latency(ctrl[0],4)-0.018)<1e-12;
+    #assert abs(q4_spec_ctrl_step_latency(ctrl[0],99)-0.026)<1e-12;
+    #assert abs(q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.none,5,0.9f32,8)-(1.0/0.012))<1e-9;
+    #assert abs(q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.mtp,-1,0.0f32,0)-(1.0/0.012))<1e-9;
+    #assert abs(q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.lookup,-1,0.5f32,8)-(1.0/0.012))<1e-9;
+    #assert abs(q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.lookup,9,0.5f32,8)-q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.lookup,7,0.5f32,8))<1e-9;
+    // MTP expected tokens at k=2: 1 + 0.70 + 0.70*0.65 = 2.155 over L(3)=0.016:
+    #assert abs(q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.mtp,2,0.0f32,0)-(2.155/0.016))<1e-9;
+    #assert abs(q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.mtp,9,0.0f32,0)-q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.mtp,3,0.0f32,0))<1e-9;
+
+    // Lookup probability fallback: valid (0, 1] overrides EMA; <=0, >1, NaN use window EMA (8/4/2) or min(EMA) for unknown window:
+    ctrl[0].lookup_accept=[3]f64.[0.90,0.75,0.60];
+    #assert abs(q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.lookup,1,0.5f32,8)-(1.5/0.014))<1e-9;
+    #assert abs(q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.lookup,1,1.0f32,8)-(2.0/0.014))<1e-9;
+    #assert abs(q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.lookup,1,0.0f32,8)-(1.90/0.014))<1e-9;
+    #assert abs(q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.lookup,1,-0.2f32,4)-(1.75/0.014))<1e-9;
+    #assert abs(q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.lookup,1,1.2f32,2)-(1.60/0.014))<1e-9;
+    ctrl[0].lookup_accept=[3]f64.[0.82,0.55,0.70];
+    #assert abs(q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.lookup,1,nan32,0)-(1.55/0.014))<1e-9;
+    ctrl[0].lookup_accept=[3]f64.[0.40,0.75,0.70];
+    #assert abs(q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.lookup,1,nan32,0)-(1.40/0.014))<1e-9;
+
+    // LMS record_step validation, step-1 calibration, floor_gpu, and multi-width LMS updates:
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,3,7)==Qwen4MtpStatus.ok;
+    #assert q4_spec_ctrl_record_step(ctrl[..],0,0.004,0.0)==Qwen4MtpStatus.shape;
+    #assert q4_spec_ctrl_record_step(ctrl[..],9,0.004,0.0)==Qwen4MtpStatus.shape;
+    #assert q4_spec_ctrl_record_step(ctrl[..],1,0.0,0.0)==Qwen4MtpStatus.number;
+    #assert q4_spec_ctrl_record_step(ctrl[..],1,-0.01,0.0)==Qwen4MtpStatus.number;
+    #assert q4_spec_ctrl_record_step(ctrl[..],1,nan64,0.0)==Qwen4MtpStatus.number;
+    #assert q4_spec_ctrl_record_step(ctrl[..],1,inf64,0.0)==Qwen4MtpStatus.number;
+    #assert q4_spec_ctrl_record_step(ctrl[..],1,ninf64,0.0)==Qwen4MtpStatus.number;
+
+    // Step-1 with non-positive/NaN/Inf cpu_seconds sanitizes cpu_s to 0.0:
+    #assert q4_spec_ctrl_record_step(ctrl[..],2,0.0112,-1.0)==Qwen4MtpStatus.ok;
+    #assert ctrl[0].measured_any && ctrl[0].measured[1]==1 && abs(ctrl[0].cpu_token_seconds)<1e-12;
+    #assert abs(ctrl[0].base_seconds-(0.0112/1.12))<1e-12 && abs(ctrl[0].recent_width-2.0)<1e-12;
+    // Same-width step (|dt| < 0.5) keeps token_share unchanged while updating base_seconds & cpu_delay:
+    ts_before:=ctrl[0].token_share;
+    #assert q4_spec_ctrl_record_step(ctrl[..],2,0.0150,0.004)==Qwen4MtpStatus.ok;
+    #assert abs(ctrl[0].token_share-ts_before)<1e-12 && ctrl[0].cpu_delay>0.0 && ctrl[0].cpu_token_seconds>0.0;
+    // Wider step (|dt| >= 0.5) updates token_share; extreme timings clamp token_share in [0.01, 0.50], cpu_delay in [0.0, 1.50], base >= 1e-6:
+    #assert q4_spec_ctrl_record_step(ctrl[..],8,0.0300,inf64)==Qwen4MtpStatus.ok;
+    #assert ctrl[0].token_share>ts_before && ctrl[0].measured[7]==1;
+    for r:0..<30 {
+        #assert q4_spec_ctrl_record_step(ctrl[..],1,0.010,0.0)==Qwen4MtpStatus.ok;
+        #assert q4_spec_ctrl_record_step(ctrl[..],8,0.080,0.050)==Qwen4MtpStatus.ok;
+    }
+    #assert ctrl[0].token_share<=Q4_SPEC_MAX_TOKEN_SHARE && ctrl[0].cpu_delay<=Q4_SPEC_MAX_CPU_DELAY;
+    for r:0..<40 {
+        #assert q4_spec_ctrl_record_step(ctrl[..],1,0.020,0.020)==Qwen4MtpStatus.ok;
+        #assert q4_spec_ctrl_record_step(ctrl[..],8,0.010,0.0)==Qwen4MtpStatus.ok;
+    }
+    #assert ctrl[0].token_share>=Q4_SPEC_MIN_TOKEN_SHARE && ctrl[0].cpu_delay>=0.0;
+    #assert q4_spec_ctrl_record_step(ctrl[..],1,1e-9,nan64)==Qwen4MtpStatus.ok && ctrl[0].base_seconds>=1e-6;
+    // Exact analytical step-1 & step-2 LMS equation checks (including |dt| == 0.5 boundary):
+    ctrl_ex:[1]Q4SpecController;
+    #assert q4_spec_ctrl_init(ctrl_ex[..],Q4SpecMode.auto_mode,3,7)==Qwen4MtpStatus.ok;
+    ctrl_ex[0].cpu_delay=0.50;ctrl_ex[0].token_share=0.10;
+    #assert q4_spec_ctrl_record_step(ctrl_ex[..],2,0.020,0.006)==Qwen4MtpStatus.ok;
+    // net_gpu = 0.020 - 0.5*0.006 = 0.017; base = 0.017 / 1.2; cpu_tok = 0.003; recent_w = 2.0; recent_c = 0.006:
+    b1:=0.017/1.2;
+    #assert abs(ctrl_ex[0].base_seconds-b1)<1e-15;
+    #assert abs(ctrl_ex[0].cpu_token_seconds-0.003)<1e-15;
+    #assert abs(ctrl_ex[0].recent_width-2.0)<1e-15 && abs(ctrl_ex[0].recent_cpu-0.006)<1e-15;
+    // Step 2 at T=5, seconds=0.035, cpu_s=0.015 (dt=3.0 so dt*dt=9 != dt+dt=6, dc=0.009):
+    pred2:=b1*(1.0+0.10*5.0)+0.50*0.015;
+    err2:=0.035-pred2;
+    dc2:=0.015-0.006;
+    dt2:=5.0-2.0;
+    cf2:=0.05*b1;
+    want_cd2:=0.50+0.03*err2*dc2/(dc2*dc2+cf2*cf2);
+    want_ts2:=0.10+0.08*err2*dt2/(b1*(dt2*dt2+0.25));
+    want_b2:=b1+0.20*err2/(1.0+want_ts2*5.0);
+    want_ct2:=0.003+0.05*(0.003-0.003);
+    want_rw2:=2.0+0.20*(5.0-2.0);
+    want_rc2:=0.006+0.20*(0.015-0.006);
+    #assert q4_spec_ctrl_record_step(ctrl_ex[..],5,0.035,0.015)==Qwen4MtpStatus.ok;
+    #assert abs(ctrl_ex[0].cpu_delay-want_cd2)<1e-15;
+    #assert abs(ctrl_ex[0].token_share-want_ts2)<1e-15;
+    #assert abs(ctrl_ex[0].base_seconds-want_b2)<1e-15;
+    #assert abs(ctrl_ex[0].cpu_token_seconds-want_ct2)<1e-15;
+    #assert abs(ctrl_ex[0].recent_width-want_rw2)<1e-15;
+    #assert abs(ctrl_ex[0].recent_cpu-want_rc2)<1e-15;
+    // Exact |dt| == 0.5 boundary updates token_share:
+    ctrl_dt:=ctrl_ex;ctrl_dt[0].recent_width=3.5;
+    ts_pre_dt:=ctrl_dt[0].token_share;
+    #assert q4_spec_ctrl_record_step(ctrl_dt[..],4,0.050,0.016)==Qwen4MtpStatus.ok;
+    #assert ctrl_dt[0].token_share>ts_pre_dt;
+    // Step-1 0.1*seconds floor when cpu_delay * cpu_s > 0.9 * seconds:
+    ctrl_fl:=ctrl;ctrl_fl[0].measured_any=false;ctrl_fl[0].cpu_delay=1.5;ctrl_fl[0].token_share=0.06;
+    #assert q4_spec_ctrl_record_step(ctrl_fl[..],1,0.010,0.010)==Qwen4MtpStatus.ok;
+    #assert abs(ctrl_fl[0].base_seconds-(0.001/1.06))<1e-12;
+
+    // MTP & Lookup outcome recording, boundary offered=1..7,accepted=0, weight saturation [5, 50], and tokens_per_round:
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,3,7)==Qwen4MtpStatus.ok;
+    #assert q4_spec_ctrl_record_mtp(ctrl[..],0,0)==Qwen4MtpStatus.shape;
+    #assert q4_spec_ctrl_record_mtp(ctrl[..],8,0)==Qwen4MtpStatus.shape;
+    #assert q4_spec_ctrl_record_mtp(ctrl[..],2,-1)==Qwen4MtpStatus.shape;
+    #assert q4_spec_ctrl_record_mtp(ctrl[..],2,3)==Qwen4MtpStatus.shape;
+    #assert q4_spec_ctrl_record_mtp(ctrl[..],7,0)==Qwen4MtpStatus.ok;
+    #assert ctrl[0].stats[1].rounds==1 && ctrl[0].stats[1].drafts_offered==7 && ctrl[0].stats[1].drafts_accepted==0;
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,3,7)==Qwen4MtpStatus.ok;
+    #assert q4_spec_ctrl_record_plain(ctrl[..])==Qwen4MtpStatus.ok;
+    #assert abs(q4_spec_ctrl_tokens_per_round(ctrl[0])-1.0)<1e-12;
+    // Offer 2, accept 1 -> observes i=0 (hit=1, w=11) & i=1 (hit=0, w=11), ages i=2:
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,3,7)==Qwen4MtpStatus.ok;
+    #assert q4_spec_ctrl_record_mtp(ctrl[..],2,1)==Qwen4MtpStatus.ok;
+    #assert ctrl[0].stats[1].drafts_accepted==1;
+    #assert abs(ctrl[0].mtp_weight[0]-11.0)<1e-12 && abs(ctrl[0].mtp_weight[1]-11.0)<1e-12 && abs(ctrl[0].mtp_weight[2]-9.9)<1e-12;
+    #assert abs(ctrl[0].mtp_accept[0]-(0.70+(1.0-0.70)/11.0))<1e-12;
+    #assert abs(ctrl[0].mtp_accept[1]-(0.65+(0.0-0.65)/11.0))<1e-12;
+    for r:0..<90 {#assert q4_spec_ctrl_record_mtp(ctrl[..],1,1)==Qwen4MtpStatus.ok;}
+    #assert abs(ctrl[0].mtp_weight[0]-50.0)<1e-12 && abs(ctrl[0].mtp_weight[2]-5.0)<1e-12;
+    #assert q4_spec_ctrl_record_plain(ctrl[..])==Qwen4MtpStatus.ok;
+    #assert ctrl[0].stats[0].rounds==1 && abs(ctrl[0].mtp_weight[0]-49.5)<1e-12;
+
+    #assert q4_spec_ctrl_record_lookup(ctrl[..],8,0,0)==Qwen4MtpStatus.shape;
+    #assert q4_spec_ctrl_record_lookup(ctrl[..],8,8,0)==Qwen4MtpStatus.shape;
+    #assert q4_spec_ctrl_record_lookup(ctrl[..],8,2,-1)==Qwen4MtpStatus.shape;
+    #assert q4_spec_ctrl_record_lookup(ctrl[..],8,2,3)==Qwen4MtpStatus.shape;
+    #assert q4_spec_ctrl_record_lookup(ctrl[..],8,1,0)==Qwen4MtpStatus.ok;
+    #assert q4_spec_ctrl_record_lookup(ctrl[..],8,7,0)==Qwen4MtpStatus.ok;
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,3,7)==Qwen4MtpStatus.ok;
+    #assert q4_spec_ctrl_record_lookup(ctrl[..],8,3,1)==Qwen4MtpStatus.ok;
+    // Observed 2 positions on window 8: hit (0.8 + 0.05*0.2 = 0.81) then miss (0.81 - 0.05*0.81 = 0.7695):
+    #assert abs(ctrl[0].lookup_accept[0]-0.7695)<1e-12;
+    #assert q4_spec_ctrl_record_lookup(ctrl[..],6,2,2)==Qwen4MtpStatus.ok;
+    #assert ctrl[0].stats[2].rounds==2 && ctrl[0].stats[2].drafts_offered==5 && ctrl[0].stats[2].drafts_accepted==3;
+    // Exact tokens_per_round: 2 rounds, 3 accepted -> (2 + 3) / 2 = 2.5:
+    #assert abs(q4_spec_ctrl_tokens_per_round(ctrl[0])-2.5)<1e-12;
+
+    // Pinned modes, DFlash full-block mode, tie-breaking, and exploration probes:
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.none,3,7)==Qwen4MtpStatus.ok;
+    dn:=q4_spec_ctrl_decide(ctrl[..],3,7,0.97f32,8);
+    #assert dn.source==Q4SpecSource.none && dn.k==0 && dn.width==1 && !dn.probe && ctrl[0].stats[0].decisions==1 && ctrl[0].since_probe==0;
+
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.mtp,3,7)==Qwen4MtpStatus.ok;
+    dm:=q4_spec_ctrl_decide(ctrl[..],2,7,0.97f32,8);
+    #assert dm.source==Q4SpecSource.mtp && dm.k==2 && dm.width==3 && ctrl[0].stats[1].decisions==1;
+
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.lookup,3,7)==Qwen4MtpStatus.ok;
+    dl:=q4_spec_ctrl_decide(ctrl[..],3,4,0.96f32,8);
+    #assert dl.source==Q4SpecSource.lookup && dl.k==4 && dl.width==5 && ctrl[0].stats[2].decisions==1;
+
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.dflash,7,7)==Qwen4MtpStatus.ok;
+    dd0:=q4_spec_ctrl_decide(ctrl[..],0,7,0.97f32,8);
+    #assert dd0.source==Q4SpecSource.none && dd0.k==0 && dd0.width==1 && ctrl[0].stats[0].decisions==1;
+    dd1:=q4_spec_ctrl_decide(ctrl[..],1,7,0.97f32,8);
+    #assert dd1.source==Q4SpecSource.mtp && dd1.k==1 && dd1.width==2 && ctrl[0].stats[1].decisions==1;
+    dd7:=q4_spec_ctrl_decide(ctrl[..],7,7,0.97f32,8);
+    #assert dd7.source==Q4SpecSource.mtp && dd7.k==7 && dd7.width==8 && !dd7.probe && ctrl[0].stats[1].decisions==2;
+
+    // Auto mode with max_mtp = 4 (dflash_mode == true): evaluates ONLY k == kmtp (skipping k=1..3 even if k=1 would win), and skips MTP when kmtp == 0:
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,4,7)==Qwen4MtpStatus.ok;
+    ctrl[0].base_seconds=1.0;ctrl[0].token_share=0.50;
+    ctrl[0].mtp_accept=[7]f64.[0.95,0.01,0.01,0.01,0.01,0.01,0.01];
+    da_skip:=q4_spec_ctrl_decide(ctrl[..],4,0,0.0f32,0);
+    #assert da_skip.source==Q4SpecSource.none && da_skip.k==0;
+    da_zmtp:=q4_spec_ctrl_decide(ctrl[..],0,2,0.90f32,8);
+    #assert da_zmtp.source==Q4SpecSource.lookup && da_zmtp.k==2;
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,7,7)==Qwen4MtpStatus.ok;
+    for r:0..<40 {
+        da:=q4_spec_ctrl_decide(ctrl[..],7,4,0.97f32,8);
+        #assert !da.probe && (da.source==Q4SpecSource.mtp && da.k==7 || da.source==Q4SpecSource.lookup);
+    }
+
+    // Exact Q4_SPEC_TIE_REL_EPS (1e-9) boundary for BOTH MTP and Lookup, equal-T tie-break, and smaller-T tie-break:
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,3,7)==Qwen4MtpStatus.ok;
+    ctrl[0].base_seconds=1.0;ctrl[0].token_share=0.0;
+    ctrl[0].mtp_accept=[7]f64.[Q4_SPEC_TIE_REL_EPS,0.0,0.0,0.0,0.0,0.0,0.0];
+    ctrl[0].lookup_accept=[3]f64.[Q4_SPEC_TIE_REL_EPS,Q4_SPEC_TIE_REL_EPS,Q4_SPEC_TIE_REL_EPS];
+    dtie_eps:=q4_spec_ctrl_decide(ctrl[..],1,1,0.0f32,8);
+    #assert dtie_eps.source==Q4SpecSource.none && dtie_eps.k==0;
+    ctrl[0].mtp_accept=[7]f64.[0.75,0.75,0.75,0.75,0.75,0.75,0.75];
+    dtie:=q4_spec_ctrl_decide(ctrl[..],2,2,0.75f32,8);
+    #assert dtie.source==Q4SpecSource.mtp && dtie.k==2;
+    ctrl[0].base_seconds=1.0;ctrl[0].token_share=0.50;
+    ctrl[0].mtp_accept=[7]f64.[0.50,0.75,0.01,0.01,0.01,0.01,0.01];
+    dtie_t:=q4_spec_ctrl_decide(ctrl[..],2,0,0.0f32,0);
+    #assert dtie_t.source==Q4SpecSource.mtp && dtie_t.k==1;
+
+    // Exact exploration probe mechanics:
+    // 1) kmtp=0, klook=0 never increments since_probe; kmtp=0, klook=1 increments since_probe:
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,3,7)==Qwen4MtpStatus.ok;
+    #assert q4_spec_ctrl_decide(ctrl[..],0,0,0.0f32,0).k==0 && ctrl[0].since_probe==0;
+    #assert q4_spec_ctrl_decide(ctrl[..],0,1,0.90f32,8).k==1 && ctrl[0].since_probe==1;
+    // 2) avail=1, best_k=1 has wider=0 & narrower=0 -> pk=0 (never probes even past max_iv=128):
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,3,7)==Qwen4MtpStatus.ok;
+    for step_i:0..<130 {
+        d1:=q4_spec_ctrl_decide(ctrl[..],1,0,0.0f32,0);
+        #assert !d1.probe && d1.k==1;
+    }
+    #assert ctrl[0].probes==0;
+    // 3) best_k=2, avail=3 with tiny loss (< 32 * 0.004) fires at exact step 32 (pk=1), step 64 (pk=3), step 96 (pk=1):
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,3,7)==Qwen4MtpStatus.ok;
+    ctrl[0].base_seconds=1.0;ctrl[0].token_share=0.25;
+    ctrl[0].mtp_accept=[7]f64.[0.60,0.50,0.21,0.01,0.01,0.01,0.01];
+    for step_i:1..<97 {
+        dp:=q4_spec_ctrl_decide(ctrl[..],3,0,0.0f32,0);
+        if step_i==32 {
+            want_pv1:=q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.mtp,1,0.0f32,0);
+            #assert dp.probe && dp.source==Q4SpecSource.mtp && dp.k==1 && abs(dp.expected_tps-want_pv1)<1e-12 && ctrl[0].since_probe==0 && ctrl[0].probe_wider;
+        } else if step_i==64 {
+            want_pv3:=q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.mtp,3,0.0f32,0);
+            #assert dp.probe && dp.source==Q4SpecSource.mtp && dp.k==3 && abs(dp.expected_tps-want_pv3)<1e-12 && ctrl[0].since_probe==0 && !ctrl[0].probe_wider;
+        } else if step_i==96 {
+            #assert dp.probe && dp.k==1;
+        } else {
+            #assert !dp.probe && dp.k==2;
+        }
+    }
+    #assert ctrl[0].probes==3;
+    // When probe_wider == true at best_k == avail == 3 (wider == 0, narrower == 2), falls back to narrower == 2:
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,3,7)==Qwen4MtpStatus.ok;
+    ctrl[0].probe_wider=true;
+    for step_i:1..<33 {
+        dpw:=q4_spec_ctrl_decide(ctrl[..],3,0,0.0f32,0);
+        if step_i==32 {#assert dpw.probe && dpw.k==2;}
+    }
+    // 4) Intermediate interval in (32, 128) governed by exact lost_rounds / 0.004 formula:
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,3,7)==Qwen4MtpStatus.ok;
+    ctrl[0].base_seconds=2.0;ctrl[0].token_share=0.50;
+    ctrl[0].mtp_accept=[7]f64.[1.0,0.0,0.0,0.0,0.0,0.0,0.0];
+    for step_i:1..<64 {
+        dpi:=q4_spec_ctrl_decide(ctrl[..],2,0,0.0f32,0);
+        if step_i==63 {
+            #assert dpi.probe && dpi.source==Q4SpecSource.mtp && dpi.k==2 && abs(dpi.expected_tps-0.40)<1e-12;
+        } else {
+            #assert !dpi.probe && dpi.k==1;
+        }
+    }
+    // 5) Plain-decode best (wider == 1, narrower == 0, probe_wider == true, raw_iv > 128 -> interval == exact 128.0) fires ONLY at exact step 128:
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,3,7)==Qwen4MtpStatus.ok;
+    ctrl[0].token_share=0.50;ctrl[0].cpu_delay=1.0;ctrl[0].cpu_token_seconds=0.01;ctrl[0].probe_wider=true;
+    ctrl[0].mtp_accept=[7]f64.[0.01,0.01,0.01,0.01,0.01,0.01,0.01];
+    for step_i:1..<130 {
+        dp_m:=q4_spec_ctrl_decide(ctrl[..],1,0,0.0f32,0);
+        if step_i==128 {
+            #assert dp_m.probe && dp_m.source==Q4SpecSource.mtp && dp_m.k==1;
+        } else {
+            #assert !dp_m.probe && dp_m.k==0;
+        }
+    }
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,3,7)==Qwen4MtpStatus.ok;
+    ctrl[0].token_share=0.50;ctrl[0].cpu_delay=1.0;ctrl[0].cpu_token_seconds=0.01;
+    for step_i:1..<130 {
+        dp0:=q4_spec_ctrl_decide(ctrl[..],0,1,0.02f32,8);
+        if step_i==128 {
+            #assert dp0.probe && dp0.source==Q4SpecSource.lookup && dp0.k==1;
+        } else {
+            #assert !dp0.probe && dp0.k==0;
+        }
+    }
+}
+
+#forall "SpeculationController decide maximizes expected committed tokens per second on non-probe rounds and preserves LMS bounds" mtp_av:0..<4, look_av:0..<5, p_step:1..<5 {
+    ctrl:[1]Q4SpecController;
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,3,7)==Qwen4MtpStatus.ok;
+    #assert q4_spec_ctrl_record_step(ctrl[..],1+mtp_av,0.004+0.0005*f64(p_step),0.0002*f64(mtp_av))==Qwen4MtpStatus.ok;
+    #assert q4_spec_ctrl_record_step(ctrl[..],1+look_av,0.004+0.0007*f64(look_av),0.0)==Qwen4MtpStatus.ok;
+    #assert ctrl[0].token_share>=Q4_SPEC_MIN_TOKEN_SHARE && ctrl[0].token_share<=Q4_SPEC_MAX_TOKEN_SHARE;
+    #assert ctrl[0].cpu_delay>=0.0 && ctrl[0].cpu_delay<=Q4_SPEC_MAX_CPU_DELAY;
+    #assert ctrl[0].base_seconds>=1e-6;
+
+    lp:=0.22f32*f32(p_step);
+    dec:=q4_spec_ctrl_decide(ctrl[..],mtp_av,look_av,lp,8);
+    #assert dec.status==Qwen4MtpStatus.ok && dec.width==1+dec.k && !dec.probe;
+    v_none:=q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.none,0,lp,8);
+    #assert v_none<=dec.expected_tps*(1.0+2e-9);
+    for k:1..<mtp_av+1 {
+        vm:=q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.mtp,k,lp,8);
+        #assert vm<=dec.expected_tps*(1.0+2e-9);
+    }
+    for k:1..<look_av+1 {
+        vl:=q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.lookup,k,lp,8);
+        #assert vl<=dec.expected_tps*(1.0+2e-9);
+    }
+}
+
 q4_f32_finite :: (x:f32)->bool #effects(all) {
     return ((f32_bits(x)>>23)&255)<255;
 }
@@ -2334,4 +3054,580 @@ mtp_verify_tree_lossless :: (
     res.needs_kv_compact=res.accepted_slots[a]!=a;
     res.committed_tokens[a]=res.next_tok;
     return res;
+}
+
+q4_clamp_int :: (x:int,lo:int,hi:int)->int #effects(all) {
+    if x<lo {return lo;} // mutant: equivalent (x == lo returns lo in both branches)
+    if x>hi {return hi;} // mutant: equivalent (x == hi returns hi in both branches)
+    return x;
+}
+
+q4_clamp_f64 :: (x:f64,lo:f64,hi:f64)->f64 #effects(all) {
+    if x<lo {return lo;} // mutant: equivalent (x == lo returns lo in both branches)
+    if x>hi {return hi;} // mutant: equivalent (x == hi returns hi in both branches)
+    return x;
+}
+
+q4_lookup_cap_valid :: (cap:int)->bool #effects(all) {
+    s:=Q4_LOOKUP_MIN_CAP;
+    for k:0..<16 {
+        if cap==s {return true;}
+        s=s*2;
+    }
+    return false;
+}
+
+q4_prompt_lookup_window_hash :: (tokens:[]s32,start:int,length:int)->u64 #export_c #effects(all) {
+    if start<0 || length<1 || start+length>tokens.count {
+        return 0;
+    }
+    hash:u64=0x9e3779b97f4a7c15^cast(u64)length;
+    for i:0..<length {
+        hash=hash^cast(u64)(cast,trunc(u32)tokens[start+i]);
+        hash=mul_wrap(hash,0xff51afd7ed558ccd);
+        hash=hash^(hash>>32);
+    }
+    return hash;
+}
+
+q4_lookup_clear_all :: (state:[]Q4PromptLookupState,cap:int,keys:[]u64,ends:[]u32) #effects(all) {
+    total:=3*cap;
+    for i:0..<total {
+        keys[i]=0;
+        ends[i]=0;
+    }
+    state[0]=Q4PromptLookupState.{proposal_window=-1};
+}
+
+q4_lookup_table_insert :: (
+    state:[]Q4PromptLookupState,
+    w:int,
+    cap:int,
+    keys:[]u64,
+    ends:[]u32,
+    key:u64,
+    end_pos:u32
+) #effects(all) {
+    base:=w*cap;
+    mask:=cap-1;
+    half:=cap>>1;
+    slot:=int(key&cast(u64)mask);
+    for step:0..<half {
+        idx:=base+slot;
+        if ends[idx]==0 {
+            if state[0].sizes[w]<half {
+                keys[idx]=key;
+                ends[idx]=end_pos+1;
+                state[0].sizes[w]+=1;
+                return;
+            }
+            break;
+        }
+        if keys[idx]==key {
+            ends[idx]=end_pos+1;
+            return;
+        }
+        slot=(slot+1)&mask;
+    }
+    for i:0..<cap {
+        keys[base+i]=0;
+        ends[base+i]=0;
+    }
+    ins:=base+int(key&cast(u64)mask);
+    keys[ins]=key;
+    ends[ins]=end_pos+1;
+    state[0].sizes[w]=1;
+}
+
+q4_lookup_table_find :: (w:int,cap:int,keys:[]u64,ends:[]u32,key:u64)->u32 #effects(all) {
+    base:=w*cap;
+    mask:=cap-1;
+    half:=cap>>1;
+    slot:=int(key&cast(u64)mask);
+    for step:0..<half {
+        idx:=base+slot;
+        e:=ends[idx];
+        if e==0 {return 0;}
+        if keys[idx]==key {return e;}
+        slot=(slot+1)&mask;
+    }
+    return 0;
+}
+
+q4_prompt_lookup_init :: (
+    state:[]Q4PromptLookupState,
+    cap:int,
+    keys:[]u64,
+    ends:[]u32
+)->Qwen4MtpStatus #export_c #effects(all) {
+    if !q4_lookup_cap_valid(cap) {
+        return Qwen4MtpStatus.shape;
+    }
+    total:=3*cap;
+    if state.count<1 || keys.count<total || ends.count<total {
+        return Qwen4MtpStatus.capacity;
+    }
+    q4_lookup_clear_all(state,cap,keys,ends);
+    return Qwen4MtpStatus.ok;
+}
+
+q4_prompt_lookup_propose :: (
+    state:[]Q4PromptLookupState,
+    context:[]s32,
+    max_k:int,
+    cap:int,
+    keys:[]u64,
+    ends:[]u32,
+    out:[]s32
+)->Q4PromptLookupProposal #export_c #effects(all) {
+    if !q4_lookup_cap_valid(cap) || max_k<0 || max_k>Q4_LOOKUP_MAX_DRAFT {
+        return Q4PromptLookupProposal.{status=Qwen4MtpStatus.shape};
+    }
+    total:=3*cap;
+    if state.count<1 || keys.count<total || ends.count<total || out.count<max_k {
+        return Q4PromptLookupProposal.{status=Qwen4MtpStatus.capacity};
+    }
+    if state[0].indexed<0 {
+        return Q4PromptLookupProposal.{status=Qwen4MtpStatus.shape};
+    }
+    for w:0..<3 {
+        if state[0].sizes[w]<0 || state[0].sizes[w]>(cap>>1) {
+            return Q4PromptLookupProposal.{status=Qwen4MtpStatus.shape};
+        }
+    }
+    state[0].proposal_len=0;
+    state[0].proposal_window=-1;
+    state[0].proposal_match=0;
+
+    length:=context.count;
+    if state[0].indexed>0 && (state[0].indexed>=length || context[state[0].indexed-1]!=state[0].indexed_last) {
+        q4_lookup_clear_all(state,cap,keys,ends);
+    }
+    if length<2 || max_k==0 {
+        return Q4PromptLookupProposal.{status=Qwen4MtpStatus.ok};
+    }
+
+    idx_end:=length-1;
+    for pos:state[0].indexed..<idx_end {
+        for w:0..<3 {
+            wlen:=Q4_LOOKUP_WINDOWS[w];
+            if pos+1>=wlen {
+                h:=q4_prompt_lookup_window_hash(context,pos+1-wlen,wlen);
+                q4_lookup_table_insert(state,w,cap,keys,ends,h,cast(u32)pos);
+            }
+        }
+    }
+    state[0].indexed=idx_end;
+    state[0].indexed_last=context[idx_end-1];
+
+    for w:0..<3 {
+        wlen:=Q4_LOOKUP_WINDOWS[w];
+        if idx_end>=wlen {
+            suffix_off:=length-wlen;
+            h:=q4_prompt_lookup_window_hash(context,suffix_off,wlen);
+            end1:=q4_lookup_table_find(w,cap,keys,ends,h);
+            if int(end1)>=wlen && int(end1)<=idx_end {
+                end_pos:=int(end1)-1;
+                cand_off:=end_pos+1-wlen;
+                eq:=true;
+                for m:0..<wlen {
+                    if context[suffix_off+m]!=context[cand_off+m] {
+                        eq=false;
+                        break;
+                    }
+                }
+                if eq {
+                    match_len:=wlen;
+                    while match_len<Q4_LOOKUP_MATCH_LIMIT && match_len<=end_pos &&
+                          context[end_pos-match_len]==context[idx_end-match_len] {
+                        match_len+=1;
+                    }
+                    period:=idx_end-end_pos;
+                    for j:0..<max_k {
+                        src:=end_pos+1+j;
+                        tok:=ifx src<length then context[src] else out[j-period];
+                        out[j]=tok;
+                        state[0].proposal[j]=tok;
+                    }
+                    state[0].proposal_len=max_k;
+                    state[0].proposal_window=w;
+                    state[0].proposal_match=match_len;
+                    matched:=f64(ifx match_len>Q4_LOOKUP_MATCH_FLOOR then match_len-Q4_LOOKUP_MATCH_FLOOR else 0); // mutant: equivalent (match_len == Q4_LOOKUP_MATCH_FLOOR yields 0 in both branches)
+                    hits:=state[0].hits[w];
+                    misses:=state[0].misses[w];
+                    raw_p:=(hits+Q4_LOOKUP_PRIOR_HITS+matched)/
+                           (hits+misses+Q4_LOOKUP_PRIOR_HITS+Q4_LOOKUP_PRIOR_MISSES+matched);
+                    prob:=q4_clamp_f64(raw_p,Q4_LOOKUP_MIN_PROB,Q4_LOOKUP_MAX_PROB);
+                    return Q4PromptLookupProposal.{
+                        status=Qwen4MtpStatus.ok,
+                        count=max_k,
+                        window=wlen,
+                        match_len=match_len,
+                        prob=prob,
+                        log_prob=f32(log(prob)),
+                        confident=prob>=Q4_LOOKUP_CONFIDENT
+                    };
+                }
+            }
+        }
+    }
+    return Q4PromptLookupProposal.{status=Qwen4MtpStatus.ok};
+}
+
+q4_prompt_lookup_observe :: (
+    state:[]Q4PromptLookupState,
+    committed:[]s32
+)->Qwen4MtpStatus #export_c #effects(all) {
+    if state.count<1 {
+        return Qwen4MtpStatus.capacity;
+    }
+    w:=state[0].proposal_window;
+    plen:=state[0].proposal_len;
+    if w<-1 || w>=3 || plen<0 || plen>Q4_LOOKUP_MAX_DRAFT {
+        return Qwen4MtpStatus.shape;
+    }
+    if w==-1 {
+        return Qwen4MtpStatus.ok;
+    }
+    limit:=ifx plen<committed.count then plen else committed.count; // mutant: equivalent (plen == committed.count yields plen in both branches)
+    h:=0;
+    while h<limit && state[0].proposal[h]==committed[h] {
+        h+=1;
+    }
+    state[0].hits[w]=Q4_LOOKUP_DECAY*state[0].hits[w]+f64(h);
+    state[0].misses[w]=Q4_LOOKUP_DECAY*state[0].misses[w]+(ifx h<limit then 1.0 else 0.0);
+    state[0].proposal_window=-1;
+    state[0].proposal_len=0;
+    return Qwen4MtpStatus.ok;
+}
+
+q4_spec_window_index :: (window:int)->int #effects(all) {
+    for i:0..<3 {
+        if Q4_LOOKUP_WINDOWS[i]==window {return i;}
+    }
+    return -1;
+}
+
+q4_spec_lookup_acceptance :: (ctrl:Q4SpecController,window:int)->f64 #effects(all) {
+    idx:=q4_spec_window_index(window);
+    if idx>=0 {return ctrl.lookup_accept[idx];}
+    best:=ctrl.lookup_accept[0];
+    for i:1..<3 {
+        if ctrl.lookup_accept[i]<best {best=ctrl.lookup_accept[i];} // mutant: equivalent (equal element leaves best unchanged)
+    }
+    return best;
+}
+
+q4_spec_lookup_prob :: (ctrl:Q4SpecController,token_prob:f32,window:int)->f64 #effects(all) {
+    if token_prob>0.0f32 && token_prob<=1.0f32 {
+        return f64(token_prob);
+    }
+    return q4_spec_lookup_acceptance(ctrl,window);
+}
+
+q4_spec_expected_tokens :: (ctrl:Q4SpecController,source:Q4SpecSource,k:int,lookup_p:f64)->f64 #effects(all) {
+    tokens:=1.0;
+    run:=1.0;
+    if source==Q4SpecSource.mtp {
+        for i:0..<k {
+            run*=ctrl.mtp_accept[i];
+            tokens+=run;
+        }
+    } else if source==Q4SpecSource.lookup {
+        for i:0..<k {
+            run*=lookup_p;
+            tokens+=run;
+        }
+    }
+    return tokens;
+}
+
+q4_spec_ctrl_step_latency :: (ctrl:Q4SpecController,verify_tokens:int)->f64 #export_c #effects(all) {
+    t:=f64(q4_clamp_int(verify_tokens,1,Q4_SPEC_MAX_WIDTH));
+    return ctrl.base_seconds*(1.0+ctrl.token_share*t)+ctrl.cpu_delay*ctrl.cpu_token_seconds*t;
+}
+
+q4_spec_value_at :: (ctrl:Q4SpecController,source:Q4SpecSource,k:int,lookup_p:f64)->f64 #effects(all) {
+    return q4_spec_expected_tokens(ctrl,source,k,lookup_p)/q4_spec_ctrl_step_latency(ctrl,1+k);
+}
+
+q4_spec_ctrl_expected_tps :: (
+    ctrl:Q4SpecController,
+    source:Q4SpecSource,
+    k:int,
+    lookup_token_prob:f32,
+    lookup_window:int
+)->f64 #export_c #effects(all) {
+    eff_k:=0;
+    if source==Q4SpecSource.mtp {
+        eff_k=q4_clamp_int(k,0,ctrl.max_mtp);
+    } else if source==Q4SpecSource.lookup {
+        eff_k=q4_clamp_int(k,0,Q4_SPEC_MAX_LOOKUP_DRAFTS);
+    }
+    p:=q4_spec_lookup_prob(ctrl,lookup_token_prob,lookup_window);
+    return q4_spec_value_at(ctrl,source,eff_k,p);
+}
+
+q4_spec_ctrl_init :: (
+    ctrl:[]Q4SpecController,
+    mode:Q4SpecMode,
+    max_mtp:int,
+    max_lookup:int
+)->Qwen4MtpStatus #export_c #effects(all) {
+    if ctrl.count<1 {
+        return Qwen4MtpStatus.capacity;
+    }
+    m_mtp:=q4_clamp_int(max_mtp,0,Q4_SPEC_MAX_MODEL_DRAFTS);
+    m_look:=q4_clamp_int(max_lookup,0,Q4_SPEC_MAX_LOOKUP_DRAFTS);
+    c:=Q4SpecController.{
+        mode=mode,
+        max_mtp=m_mtp,
+        max_lookup=m_look,
+        base_seconds=Q4_SPEC_INIT_BASE_SECONDS,
+        token_share=Q4_SPEC_INIT_TOKEN_SHARE,
+        recent_width=1.0
+    };
+    use_dflash:=mode==Q4SpecMode.dflash || m_mtp>Q4_SPEC_MAX_MTP_DRAFTS;
+    for i:0..<Q4_SPEC_MAX_MODEL_DRAFTS {
+        c.mtp_accept[i]=ifx use_dflash then Q4_SPEC_DFLASH_INIT_ACCEPT[i] else Q4_SPEC_MTP_INIT_ACCEPT[i];
+        c.mtp_weight[i]=Q4_SPEC_START_WEIGHT;
+    }
+    for i:0..<3 {
+        c.lookup_accept[i]=Q4_SPEC_LOOKUP_INIT_ACCEPT;
+    }
+    ctrl[0]=c;
+    return Qwen4MtpStatus.ok;
+}
+
+q4_spec_ctrl_decide :: (
+    ctrl:[]Q4SpecController,
+    mtp_drafts_available:int,
+    lookup_drafts_available:int,
+    lookup_token_prob:f32,
+    lookup_window:int
+)->Q4SpecDecision #export_c #effects(all) {
+    if ctrl.count<1 {
+        return Q4SpecDecision.{status=Qwen4MtpStatus.capacity};
+    }
+    mode:=ctrl[0].mode;
+    use_mtp:=mode==Q4SpecMode.auto_mode || mode==Q4SpecMode.mtp || mode==Q4SpecMode.dflash;
+    use_lookup:=mode==Q4SpecMode.auto_mode || mode==Q4SpecMode.lookup;
+    kmtp:=ifx use_mtp then q4_clamp_int(mtp_drafts_available,0,ctrl[0].max_mtp) else 0;
+    klook:=ifx use_lookup then q4_clamp_int(lookup_drafts_available,0,ctrl[0].max_lookup) else 0;
+    p:=q4_spec_lookup_prob(ctrl[0],lookup_token_prob,lookup_window);
+
+    if mode==Q4SpecMode.dflash {
+        src:=ifx kmtp>0 then Q4SpecSource.mtp else Q4SpecSource.none;
+        tps:=q4_spec_value_at(ctrl[0],src,kmtp,p);
+        ctrl[0].stats[int(src)].decisions+=1;
+        return Q4SpecDecision.{
+            status=Qwen4MtpStatus.ok,
+            source=src,
+            k=kmtp,
+            width=1+kmtp,
+            expected_tps=tps,
+            probe=false
+        };
+    }
+
+    best_src:=Q4SpecSource.none;
+    best_k:=0;
+    best_tps:=1.0/q4_spec_ctrl_step_latency(ctrl[0],1);
+    dflash_mode:=ctrl[0].max_mtp>Q4_SPEC_MAX_MTP_DRAFTS;
+    k_lim:=ifx kmtp>klook then kmtp else klook; // mutant: equivalent (kmtp == klook yields kmtp in both branches)
+    k:=1;
+    while k<=k_lim {
+        if k<=kmtp && (!dflash_mode || k==kmtp) {
+            v:=q4_spec_value_at(ctrl[0],Q4SpecSource.mtp,k,p);
+            if v>best_tps*(1.0+Q4_SPEC_TIE_REL_EPS) {
+                best_src=Q4SpecSource.mtp;
+                best_k=k;
+                best_tps=v;
+            }
+        }
+        if k<=klook {
+            v:=q4_spec_value_at(ctrl[0],Q4SpecSource.lookup,k,p);
+            if v>best_tps*(1.0+Q4_SPEC_TIE_REL_EPS) {
+                best_src=Q4SpecSource.lookup;
+                best_k=k;
+                best_tps=v;
+            }
+        }
+        k+=1;
+    }
+
+    is_probe:=false;
+    if !dflash_mode && (kmtp>0 || klook>0) {
+        ctrl[0].since_probe+=1;
+        if ctrl[0].since_probe>=Q4_SPEC_PROBE_INTERVAL {
+            psrc:=ifx best_src!=Q4SpecSource.none then best_src else (ifx kmtp>0 then Q4SpecSource.mtp else Q4SpecSource.lookup);
+            avail:=ifx psrc==Q4SpecSource.mtp then kmtp else klook;
+            wider:=ifx best_k+1<=avail then best_k+1 else 0;
+            narrower:=ifx best_k>=2 then best_k-1 else 0;
+            pk:=ifx ctrl[0].probe_wider then (ifx wider>0 then wider else narrower) else (ifx narrower>0 then narrower else wider);
+            if pk>0 {
+                pv:=q4_spec_value_at(ctrl[0],psrc,pk,p);
+                diff:=ifx best_tps>pv then best_tps-pv else 0.0; // mutant: equivalent (best_tps == pv yields 0.0 in both branches)
+                lost_rounds:=diff*q4_spec_ctrl_step_latency(ctrl[0],1+pk)/(best_tps*q4_spec_ctrl_step_latency(ctrl[0],1+best_k));
+                raw_iv:=lost_rounds/Q4_SPEC_PROBE_BUDGET;
+                max_iv:=f64(Q4_SPEC_MAX_PROBE_INTERVAL);
+                interval:=ifx raw_iv<max_iv then raw_iv else max_iv; // mutant: equivalent (raw_iv == max_iv yields max_iv in both branches)
+                if f64(ctrl[0].since_probe)>=interval {
+                    ctrl[0].probe_wider=pk<best_k; // mutant: equivalent (pk is best_k + 1 or best_k - 1, never equal to best_k)
+                    best_src=psrc;
+                    best_k=pk;
+                    best_tps=pv;
+                    is_probe=true;
+                    ctrl[0].since_probe=0;
+                    ctrl[0].probes+=1;
+                }
+            }
+        }
+    }
+
+    ctrl[0].stats[int(best_src)].decisions+=1;
+    return Q4SpecDecision.{
+        status=Qwen4MtpStatus.ok,
+        source=best_src,
+        k=best_k,
+        width=1+best_k,
+        expected_tps=best_tps,
+        probe=is_probe
+    };
+}
+
+q4_spec_ctrl_record_step :: (
+    ctrl:[]Q4SpecController,
+    verify_tokens:int,
+    seconds:f64,
+    cpu_seconds:f64
+)->Qwen4MtpStatus #export_c #effects(all) {
+    if ctrl.count<1 {
+        return Qwen4MtpStatus.capacity;
+    }
+    if verify_tokens<1 || verify_tokens>Q4_SPEC_MAX_WIDTH {
+        return Qwen4MtpStatus.shape;
+    }
+    if !q4_f64_finite(seconds) || seconds<=0.0 {
+        return Qwen4MtpStatus.number;
+    }
+    cpu_s:=ifx q4_f64_finite(cpu_seconds) && cpu_seconds>0.0 then cpu_seconds else 0.0; // mutant: equivalent (cpu_seconds == 0.0 yields 0.0 in both branches)
+    ctrl[0].measured[verify_tokens-1]+=1;
+    t:=f64(verify_tokens);
+    if !ctrl[0].measured_any {
+        net_gpu:=seconds-ctrl[0].cpu_delay*cpu_s;
+        floor_gpu:=0.1*seconds;
+        numer:=ifx net_gpu>floor_gpu then net_gpu else floor_gpu; // mutant: equivalent (net_gpu == floor_gpu yields floor_gpu in both branches)
+        ctrl[0].base_seconds=numer/(1.0+ctrl[0].token_share*t);
+        ctrl[0].cpu_token_seconds=cpu_s/t;
+        ctrl[0].recent_width=t;
+        ctrl[0].recent_cpu=cpu_s;
+        ctrl[0].measured_any=true;
+        return Qwen4MtpStatus.ok;
+    }
+    pred:=ctrl[0].base_seconds*(1.0+ctrl[0].token_share*t)+ctrl[0].cpu_delay*cpu_s;
+    err:=seconds-pred;
+    dc:=cpu_s-ctrl[0].recent_cpu;
+    dt:=t-ctrl[0].recent_width;
+    c_floor:=0.05*ctrl[0].base_seconds;
+    ctrl[0].cpu_delay=q4_clamp_f64(
+        ctrl[0].cpu_delay+Q4_SPEC_CPU_DELAY_RATE*err*dc/(dc*dc+c_floor*c_floor),
+        0.0,
+        Q4_SPEC_MAX_CPU_DELAY
+    );
+    if abs(dt)>=0.5 {
+        ctrl[0].token_share=q4_clamp_f64(
+            ctrl[0].token_share+Q4_SPEC_TOKEN_SHARE_RATE*err*dt/(ctrl[0].base_seconds*(dt*dt+0.25)),
+            Q4_SPEC_MIN_TOKEN_SHARE,
+            Q4_SPEC_MAX_TOKEN_SHARE
+        );
+    }
+    raw_base:=ctrl[0].base_seconds+Q4_SPEC_BASE_ALPHA*err/(1.0+ctrl[0].token_share*t);
+    ctrl[0].base_seconds=ifx raw_base>1e-6 then raw_base else 1e-6; // mutant: equivalent (raw_base == 1e-6 yields 1e-6 in both branches)
+    ctrl[0].cpu_token_seconds+=Q4_SPEC_CPU_TOKEN_ALPHA*(cpu_s/t-ctrl[0].cpu_token_seconds);
+    ctrl[0].recent_width+=Q4_SPEC_BASE_ALPHA*(t-ctrl[0].recent_width);
+    ctrl[0].recent_cpu+=Q4_SPEC_BASE_ALPHA*(cpu_s-ctrl[0].recent_cpu);
+    return Qwen4MtpStatus.ok;
+}
+
+q4_spec_age_mtp :: (ctrl:[]Q4SpecController,start_idx:int) #effects(all) {
+    for i:start_idx..<ctrl[0].max_mtp {
+        decayed:=ctrl[0].mtp_weight[i]*Q4_SPEC_WEIGHT_DECAY;
+        ctrl[0].mtp_weight[i]=ifx decayed>Q4_SPEC_MIN_WEIGHT then decayed else Q4_SPEC_MIN_WEIGHT; // mutant: equivalent (decayed == Q4_SPEC_MIN_WEIGHT yields Q4_SPEC_MIN_WEIGHT in both branches)
+    }
+}
+
+q4_spec_ctrl_record_mtp :: (
+    ctrl:[]Q4SpecController,
+    offered:int,
+    accepted:int
+)->Qwen4MtpStatus #export_c #effects(all) {
+    if ctrl.count<1 {
+        return Qwen4MtpStatus.capacity;
+    }
+    if offered<1 || offered>Q4_SPEC_MAX_MODEL_DRAFTS || accepted<0 || accepted>offered {
+        return Qwen4MtpStatus.shape;
+    }
+    obs1:=ifx offered<accepted+1 then offered else accepted+1; // mutant: equivalent (offered == accepted + 1 yields offered in both branches)
+    observed:=ifx obs1<ctrl[0].max_mtp then obs1 else ctrl[0].max_mtp; // mutant: equivalent (obs1 == max_mtp yields max_mtp in both branches)
+    for i:0..<observed {
+        w_next:=ctrl[0].mtp_weight[i]+1.0;
+        w:=ifx w_next<Q4_SPEC_MAX_WEIGHT then w_next else Q4_SPEC_MAX_WEIGHT; // mutant: equivalent (w_next == Q4_SPEC_MAX_WEIGHT yields Q4_SPEC_MAX_WEIGHT in both branches)
+        ctrl[0].mtp_weight[i]=w;
+        hit:=ifx i<accepted then 1.0 else 0.0;
+        ctrl[0].mtp_accept[i]+=(hit-ctrl[0].mtp_accept[i])/w;
+    }
+    q4_spec_age_mtp(ctrl,offered);
+    ctrl[0].stats[int(Q4SpecSource.mtp)].rounds+=1;
+    ctrl[0].stats[int(Q4SpecSource.mtp)].drafts_offered+=cast(u64)offered;
+    ctrl[0].stats[int(Q4SpecSource.mtp)].drafts_accepted+=cast(u64)accepted;
+    return Qwen4MtpStatus.ok;
+}
+
+q4_spec_ctrl_record_lookup :: (
+    ctrl:[]Q4SpecController,
+    window:int,
+    offered:int,
+    accepted:int
+)->Qwen4MtpStatus #export_c #effects(all) {
+    if ctrl.count<1 {
+        return Qwen4MtpStatus.capacity;
+    }
+    if offered<1 || offered>Q4_SPEC_MAX_LOOKUP_DRAFTS || accepted<0 || accepted>offered {
+        return Qwen4MtpStatus.shape;
+    }
+    w:=q4_spec_window_index(window);
+    if w>=0 {
+        obs:=ifx offered<accepted+1 then offered else accepted+1; // mutant: equivalent (offered == accepted + 1 yields offered in both branches)
+        a:=ctrl[0].lookup_accept[w];
+        for i:0..<obs {
+            hit:=ifx i<accepted then 1.0 else 0.0;
+            a+=Q4_SPEC_LOOKUP_ALPHA*(hit-a);
+        }
+        ctrl[0].lookup_accept[w]=a;
+    }
+    ctrl[0].stats[int(Q4SpecSource.lookup)].rounds+=1;
+    ctrl[0].stats[int(Q4SpecSource.lookup)].drafts_offered+=cast(u64)offered;
+    ctrl[0].stats[int(Q4SpecSource.lookup)].drafts_accepted+=cast(u64)accepted;
+    return Qwen4MtpStatus.ok;
+}
+
+q4_spec_ctrl_record_plain :: (ctrl:[]Q4SpecController)->Qwen4MtpStatus #export_c #effects(all) {
+    if ctrl.count<1 {
+        return Qwen4MtpStatus.capacity;
+    }
+    q4_spec_age_mtp(ctrl,0);
+    ctrl[0].stats[int(Q4SpecSource.none)].rounds+=1;
+    return Qwen4MtpStatus.ok;
+}
+
+q4_spec_ctrl_tokens_per_round :: (ctrl:Q4SpecController)->f64 #export_c #effects(all) {
+    rounds:u64=0;
+    tokens:u64=0;
+    for s:0..<3 {
+        r:=ctrl.stats[s].rounds;
+        rounds+=r;
+        tokens+=r+ctrl.stats[s].drafts_accepted;
+    }
+    return ifx rounds>0 then f64(tokens)/f64(rounds) else 0.0;
 }

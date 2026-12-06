@@ -152,58 +152,119 @@ import re, sys
 src_path, dst_path = sys.argv[1], sys.argv[2]
 with open(src_path, "r", encoding="utf-8") as f:
     lines = f.readlines()
+lb64 = {
+    "q4_dp4a_q4s4_1", "q4_dp4a_q4s4_gr_write", "q4_dp4a_q4s4_dvocab_1",
+}
+lb64_8 = {
+    "q4_qsa_qkv_q4s4",
+}
 lb128 = {
-    "q4_proj_bf16_u32", "q4_quantize_q8_1", "q4_dp4a_q8s", "q4_hc_up_mix_dp4a",
+    "q4_proj_bf16_u32", "q4_quantize_q8_1", "q4_dp4a_q8s",
     "q4_dp4a_q8_0", "q4_dp4a_q6_k", "q4_dp4a_q5_k", "q4_dp4a_q4_k", "q4_dp4a_q4_0",
-    "q4_dp4a_iq4_xs", "q4_dp4a_iq4_nl", "q4_shexp_gu_q8_0_dp4a", "q4_shexp_gu_q4_dp4a",
-    "q4_moe_gu_iq2_xs_dp4a", "q4_moe_gu_iq2_s_dp4a", "q4_moe_gu_iq3_xxs_dp4a",
-    "q4_moe_gu_q4_dp4a", "q4_moe_dn_iq2_s_dp4a", "q4_moe_dn_iq3_xxs_dp4a",
-    "q4_moe_dn_iq2_xs_dp4a", "q4_moe_dn_q4_dp4a", "q4_gdn_rmsnorm_gate_q8",
-    "q4_qsa_score_blocks_nb16",
+    "q4_dp4a_iq4_xs", "q4_dp4a_iq4_nl", "q4_gdn_rmsnorm_gate_q8",
+    "q4_qsa_score_blocks_nb16", "q4_hc_up_mix_t_128", "q4_gdn_wy_apply64", "q4_gdn_scan_warp4",
 }
 lb128_6 = {
-    "q4_mma_bf16_q8s", "q4_mma_bf16_u32",
+    "q4_dp4a_q4s4", "q4_mma_bf16_u32",
 }
 lb128_4 = {
-    "q4_mma_bf16_q4k", "q4_mma_bf16_q6k", "q4_mma_bf16_q8_0",
-    "q4_mma_bf16_any",
-    "q4_moe_gu_mma", "q4_moe_dn_mma",
+    "q4_mma_bf16_q4k", "q4_mma_bf16_q6k", "q4_mma_bf16_q8_0", "q4_mma_bf16_q8s",
+    "q4_mma_bf16_q4s4", "q4_mma_bf16_any", "q4_dp4a_q4s4_mr8",
+}
+lb128_2 = {
+    "q4_moe_gu_mma", "q4_moe_dn_mma", "q4_gdn_wy_prep64", "q4_gdn_wy_apply64_mma",
 }
 lb256 = {
+    "q4_shexp_gu_q8_0_dp4a",
+    "q4_moe_dn_iq2_s_dp4a", "q4_moe_dn_iq3_xxs_dp4a", "q4_moe_dn_iq2_xs_dp4a", "q4_moe_dn_q4_dp4a",
     "q4_hc_combine_norm_q8", "q4_moe_hc_combine_norm",
+    "q4_hc_combine_norm_down_q8s", "q4_moe_hc_combine_norm_down_q8s", "q4_hc_up_mix_256",
+    "q4_moe_hc_combine_ring",
+    "q4_moe_route_fast",
+    "q4_moe_dn_combine_1_iq2_s", "q4_moe_dn_combine_1_iq3_xxs",
     "q4_gdn_apply_rank1", "q4_argmax_conf_s2_stop",
     "q4_moe_route_batch", "q4_moe_hist", "q4_moe_scan", "q4_moe_place",
     "q4_attn_prep_qkv", "q4_attn_sk_reduce", "q4_qsa_union4",
 }
+lb256_3 = set()
 lb256_2 = {
-    "q4_gdn_step_t",
+    "q4_gdn_step_t", "q4_shexp_gu_q4_dp4a",
+    "q4_moe_gu_q4_dp4a",
+    "q4_moe_dn_combine_iq2_s", "q4_moe_dn_combine_iq3_xxs", "q4_moe_router_q8s",
 }
 lb256_1 = {
-    "q4_qsa_flash_tile4",
+    "q4_qsa_flash_tile4", "q4_gdn_fused_1",
+}
+lb512_2 = {
+    "q4_moe_gu_iq2_xs_dp4a", "q4_moe_gu_1_iq2_s_dp4a", "q4_hc_up_mix_t_dp4a", "q4_hc_norm_q8_512",
+    "q4_quantize_q8_2048",
+}
+lb512_1 = {
+    "q4_shexp_gu_q4s4_dp4a", "q4_moe_gu_iq2_s_dp4a", "q4_moe_gu_iq3_xxs_dp4a",
+}
+lb1024_1 = {
+    "q4_hc_up_mix_dp4a", "q4_hc_up_mix_t_1",
 }
 re_fn = re.compile(r'^extern "C" __global__ void (\w+)\(')
-out = ["#include <stdint.h>\n"]
+out = [
+    "#include <stdint.h>\n",
+    "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000\n",
+    "#define COAX_DEV_INLINE __forceinline__\n",
+    "#else\n",
+    "#define COAX_DEV_INLINE inline\n",
+    "#endif\n",
+    "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)\n",
+    "#define OA_LB(N, M) __launch_bounds__(N, M)\n",
+    "#else\n",
+    "#define OA_LB(N, M) __launch_bounds__(N, 1)\n",
+    "#endif\n",
+]
+in_wy_prep = False
 for ln in lines:
     if (ln.startswith("typedef signed char int8_t;")
         or ln.startswith("typedef unsigned char uint8_t;")
         or ln.startswith("#define INT64_")
         or ln.startswith("#define UINT64_")):
         continue
+    if ln.startswith("#define COAX_DEV static __device__ inline"):
+        ln = "#define COAX_DEV static __device__ COAX_DEV_INLINE\n"
+    elif ln.startswith("static __device__ ") and "COAX_DEV_INLINE" not in ln:
+        ln = ln.replace("static __device__ ", "static __device__ COAX_DEV_INLINE ", 1)
+    if "coax_k_q4_gdn_wy_prep64" in ln and ln.rstrip().endswith("{"):
+        in_wy_prep = True
+    elif in_wy_prep and ln.startswith("}"):
+        in_wy_prep = False
+    elif in_wy_prep and ln.lstrip().startswith("for ("):
+        out.append("#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900\n#pragma unroll 1\n#endif\n")
     m = re_fn.match(ln)
     if m:
         nm = m.group(1)
-        if nm in lb128:
-            ln = ln.replace("__global__ void ", "__global__ __launch_bounds__(128, 8) void ", 1)
+        if nm in lb64:
+            ln = ln.replace("__global__ void ", "__global__ OA_LB(64, 16) void ", 1)
+        elif nm in lb64_8:
+            ln = ln.replace("__global__ void ", "__global__ OA_LB(64, 8) void ", 1)
+        elif nm in lb128:
+            ln = ln.replace("__global__ void ", "__global__ OA_LB(128, 8) void ", 1)
         elif nm in lb128_6:
-            ln = ln.replace("__global__ void ", "__global__ __launch_bounds__(128, 6) void ", 1)
+            ln = ln.replace("__global__ void ", "__global__ OA_LB(128, 6) void ", 1)
         elif nm in lb128_4:
-            ln = ln.replace("__global__ void ", "__global__ __launch_bounds__(128, 3) void ", 1)
+            ln = ln.replace("__global__ void ", "__global__ OA_LB(128, 4) void ", 1)
+        elif nm in lb128_2:
+            ln = ln.replace("__global__ void ", "__global__ OA_LB(128, 2) void ", 1)
         elif nm in lb256:
-            ln = ln.replace("__global__ void ", "__global__ __launch_bounds__(256, 4) void ", 1)
+            ln = ln.replace("__global__ void ", "__global__ OA_LB(256, 4) void ", 1)
+        elif nm in lb256_3:
+            ln = ln.replace("__global__ void ", "__global__ OA_LB(256, 3) void ", 1)
         elif nm in lb256_2:
-            ln = ln.replace("__global__ void ", "__global__ __launch_bounds__(256, 2) void ", 1)
+            ln = ln.replace("__global__ void ", "__global__ OA_LB(256, 2) void ", 1)
         elif nm in lb256_1:
             ln = ln.replace("__global__ void ", "__global__ __launch_bounds__(256, 1) void ", 1)
+        elif nm in lb512_2:
+            ln = ln.replace("__global__ void ", "__global__ OA_LB(512, 2) void ", 1)
+        elif nm in lb512_1:
+            ln = ln.replace("__global__ void ", "__global__ __launch_bounds__(512, 1) void ", 1)
+        elif nm in lb1024_1:
+            ln = ln.replace("__global__ void ", "__global__ __launch_bounds__(1024, 1) void ", 1)
     if "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" in ln:
         out.append("#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800\n")
         out.append(ln)
