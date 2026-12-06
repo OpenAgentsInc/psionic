@@ -7,6 +7,7 @@
 
 #include "tpu-host.h"
 #include "tpu-ergo-loader.h"
+#include "tpu-gcs-peer.h"
 #include "tpu-coax.h"
 #include "psionic-serve-security.h"
 #include "tpu-pylon-beacon.h"
@@ -20,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -2066,6 +2068,37 @@ static int run_http_server(TpuErgoEngine &eng) {
                      (long long)sev.spent_cents, (long long)bcfg.budget_cents,
                      pylon_ready ? "true" : "false");
             http_send_json(cfd, 200, "OK", j);
+            close(cfd);
+            continue;
+        }
+
+        if (hreq.method == "GET" && hreq.path.compare(0, 16, "/v1/swarm/shard/") == 0) {
+            std::string sname = hreq.path.substr(16);
+            if (sname.empty() || sname.find("..") != std::string::npos || sname.find('/') != std::string::npos ||
+                sname.size() < 13 || sname.compare(sname.size() - 12, 12, ".safetensors") != 0 ||
+                eng.cfg.model_dir.empty() || pt_gcs_is_remote_uri(eng.cfg.model_dir.c_str())) {
+                http_send_json(cfd, 404, "Not Found", "{\"error\":{\"message\":\"Shard not available locally\"}}");
+                close(cfd);
+                continue;
+            }
+            std::string spath = eng.cfg.model_dir + "/" + sname;
+            int sfd = open(spath.c_str(), O_RDONLY);
+            struct stat sst;
+            if (sfd < 0 || fstat(sfd, &sst) != 0 || sst.st_size <= 0) {
+                if (sfd >= 0) close(sfd);
+                http_send_json(cfd, 404, "Not Found", "{\"error\":{\"message\":\"Shard file not found\"}}");
+                close(cfd);
+                continue;
+            }
+            void *smap = mmap(nullptr, (size_t)sst.st_size, PROT_READ, MAP_PRIVATE, sfd, 0);
+            close(sfd);
+            if (smap == MAP_FAILED) {
+                http_send_json(cfd, 500, "Internal Server Error", "{\"error\":{\"message\":\"Shard mmap failed\"}}");
+                close(cfd);
+                continue;
+            }
+            (void)pt_peer_seed_serve_http_range(cfd, hreq.raw_headers.c_str(), (const uint8_t *)smap, (size_t)sst.st_size);
+            munmap(smap, (size_t)sst.st_size);
             close(cfd);
             continue;
         }

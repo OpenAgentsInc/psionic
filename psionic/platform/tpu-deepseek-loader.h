@@ -133,6 +133,12 @@ typedef struct {
     const uint8_t *ue8m0_scale[2];   /* mmap pointer to layers.{l0,l1}.engram.embed.scale  [rows, 8] */
     const uint32_t *token_map;       /* optional [vocab] raw->compressed token ID table (NULL => identity) */
     uint32_t *owned_token_map;       /* internal copy when copied via pt_deepseek_engram_set_token_map */
+    /* IR2 (#1194) multi-host disjoint prime-bucket Range sharding (0 B TPU HBM, summed via engram_ici_sum): */
+    bool sharded_mode[2];            /* true when slot is distributed across hosts via bucket_mask[slot] */
+    uint32_t bucket_mask[2];         /* bit b (0..23) set iff this host owns prime bucket b of slot */
+    const uint8_t *bucket_f8[2][24]; /* [slot][b] -> [primes[slot][b], 256] F8_E4M3 rows (NULL if unowned) */
+    const uint8_t *bucket_sc[2][24]; /* [slot][b] -> [primes[slot][b], 8]   UE8M0 scales (NULL if unowned) */
+    uint8_t *owned_bucket_allocs[4]; /* heap allocations owned by this handle (freed in pt_deepseek_engram_close) */
 } PtDeepseekEngramHost;
 
 /* Populate pinned DeepSeek-V4.1-Flash-1017 architecture defaults. */
@@ -227,6 +233,21 @@ PtStatus pt_deepseek_engram_open_single_shard(const char *shard_path,
 /* Close a standalone PtDeepseekShardMap opened via pt_deepseek_engram_open_single_shard. */
 void pt_deepseek_shard_close(PtDeepseekShardMap *shard);
 
+/* Stream only the owned prime buckets `bucket_mask` (bits 0..23) of Engram `slot` (0 or 1)
+   from local file or remote `gs://`/`http(s)://` URI directly into compact RAM (zero disk,
+   0 B TPU HBM). When `out_proj_bytes` != NULL, also Range-fetches the compact ~150 MiB
+   `engram.{q_weight,k_weight,wkv.weight,wkv.scale}` tail into `*out_proj_shard` for HBM upload! */
+PtStatus pt_deepseek_engram_stream_bucket_subset(const char *shard_uri_or_path,
+                                                 const char *bearer_token,
+                                                 const PtDeepseekLoaderConfig *cfg,
+                                                 int slot,
+                                                 uint32_t bucket_mask,
+                                                 int io_threads,
+                                                 const uint32_t *optional_token_map,
+                                                 PtDeepseekEngramHost *out_eng,
+                                                 PtDeepseekShardMap *out_proj_shard,
+                                                 char *err_buf, size_t err_cap);
+
 /* ---- Streaming Hybrid TPxEP PJRT Weight Uploader (`@main` 57-Arg Signature) ---- */
 
 enum {
@@ -290,6 +311,30 @@ enum {
     PT_DS41_DECODE_NUM_ARGS    = 57
 };
 
+/* Pluggable ICI collective transport for IR2 (#1194) distributed shard broadcast & expert all_to_all.
+   When NULL and num_nodes > 1, pt_deepseek_tpu_stream_load compiles and executes the Coax
+   StableHLO modules emitted via `mlir_emit_ops` directly on TPU ICI via PJRT! */
+typedef struct {
+    void *ctx;
+    PtStatus (*sum_replicated_i32)(void *ctx, const int32_t *host_contrib_words,
+                                   int32_t *out_summed_words, size_t n_words,
+                                   int32_t local_err, int32_t *out_global_err);
+    PtStatus (*all_to_all_i32)(void *ctx, const int32_t *const *send_per_local_dev,
+                               int32_t *const *recv_per_local_dev, size_t elems_per_peer,
+                               const int32_t local_ctrl[2], int32_t out_global_ctrl[2]);
+} PtDeepseekIciOps;
+
+typedef struct {
+    size_t (*emit_ici_bcast)(uint8_t *out, size_t cap, int num_replicas, int chunk_u32);
+    size_t (*emit_ici_all_to_all)(uint8_t *out, size_t cap, int num_replicas, int elems_per_peer);
+    PtStatus (*plan_shards)(int n_hosts, int local_devs_per_host, int tp_ways, int ep_ways,
+                            const int64_t *shard_bytes, const uint8_t *shard_roles,
+                            const int64_t *seed_host_bytes, size_t n_shards,
+                            int64_t *out_owner_host, int64_t *out_host_bytes);
+    const int64_t *device_ids; /* optional physical topology device_ids for pmap_ordered */
+    size_t num_device_ids;
+} PtDeepseekDistCoaxOps;
+
 typedef struct {
     int tp_ways;                      /* e.g. 4 or 8 */
     int ep_ways;                      /* <= 1 => pure TP; > 1 => hybrid TPxEP (e.g. 32 or 64) */
@@ -303,6 +348,17 @@ typedef struct {
     size_t num_param_layouts;
     const char *eng_proj_shard_path;  /* optional compact safetensors holding engram.{wkv,q_weight,k_weight} */
     bool bf16_dense;                  /* true => lossless CPU F8+UE8M0 -> BF16 upload for dense/shared matmuls */
+    /* IR2 (#1194) disjoint multi-host GCS shard partitioning + TPU ICI collective distribution: */
+    int node_id;                      /* 0..num_nodes-1 */
+    int num_nodes;                    /* <= 1 => single-host; > 1 => distributed disjoint shard load */
+    int io_threads;                   /* parallel HTTP/HTTPS Range threads per host (0 => default 32) */
+    size_t ici_pkt_words;             /* i32 words per peer in all_to_all (0 => default 4,194,304 = 16 MiB) */
+    const char *bearer_token;         /* optional OAuth2 token for gs:// URIs (NULL => auto-fetch) */
+    const int64_t *seed_host_bytes;   /* optional [num_nodes] pre-assigned Engram bytes for LPT balancing */
+    bool has_preloaded_eng_proj;      /* true on all hosts when preloaded_eng_proj holds Engram proj tails */
+    const PtDeepseekShardMap *preloaded_eng_proj[2]; /* optional in-memory Engram proj tails on owner nodes */
+    const PtDeepseekDistCoaxOps *coax_ops; /* Coax #authority shard-plan + StableHLO ICI emitters */
+    const PtDeepseekIciOps *ici_ops;  /* optional custom/test ICI transport (NULL => real PJRT ICI) */
 } PtDeepseekTpuLoadOptions;
 
 typedef struct {

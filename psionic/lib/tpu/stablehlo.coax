@@ -227,6 +227,46 @@ tpu_test_balanced :: (text:string)->bool #effects(all) {
     #assert tpu_shlo_emit_mxfp4_unpack_module(buf[..],32,30).status==TpuEmitStatus.shape;
 }
 
+#test "ICI weight broadcast and expert all_to_all modules emit valid deterministic StableHLO MLIR" {
+    buf:[8192]u8;
+    rb:=tpu_emit_ici_shard_bcast(buf[..],64,65536);
+    #assert rb.status==TpuEmitStatus.ok && rb.written>400;
+    btxt:=cast(string)buf[0..<rb.written];
+    #assert tpu_test_balanced(btxt);
+    #assert tpu_test_contains(btxt,"module @psionic_ici_shard_bcast attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 64 : i32}");
+    #assert tpu_test_contains(btxt,"func.func @main(%chunk_in: tensor<65536xi32>, %is_sender: tensor<i32>, %err_in: tensor<1xi32>) -> (tensor<65536xi32>, tensor<1xi32>)");
+    #assert tpu_test_contains(btxt,"stablehlo.select");
+    #assert tpu_test_contains(btxt,"stablehlo.all_reduce");
+    #assert tpu_test_contains(btxt,"stablehlo.maximum");
+    #assert !tpu_test_contains(btxt,"channel_handle");
+
+    rb1:=tpu_emit_ici_shard_bcast(buf[..],1,1024);
+    #assert rb1.status==TpuEmitStatus.ok;
+    btxt1:=cast(string)buf[0..<rb1.written];
+    #assert tpu_test_balanced(btxt1) && !tpu_test_contains(btxt1,"stablehlo.all_reduce");
+    #assert tpu_emit_ici_shard_bcast(buf[0..<64],64,65536).status==TpuEmitStatus.capacity;
+    #assert tpu_emit_ici_shard_bcast(buf[..],0,65536).status==TpuEmitStatus.shape;
+    #assert tpu_emit_ici_shard_bcast(buf[..],64,0).status==TpuEmitStatus.shape;
+
+    ra:=tpu_emit_ici_expert_all_to_all(buf[..],64,4096);
+    #assert ra.status==TpuEmitStatus.ok && ra.written>300;
+    atxt:=cast(string)buf[0..<ra.written];
+    #assert tpu_test_balanced(atxt);
+    #assert tpu_test_contains(atxt,"module @psionic_ici_expert_a2a attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 64 : i32}");
+    #assert tpu_test_contains(atxt,"\"stablehlo.all_to_all\"(%pack_in)");
+    #assert tpu_test_contains(atxt,"split_count = 64 : i64");
+    #assert tpu_test_contains(atxt,"tensor<64x4096xi32>");
+    #assert tpu_test_contains(atxt,"tensor<2xi32>");
+
+    ra1:=tpu_emit_ici_expert_all_to_all(buf[..],1,4096);
+    #assert ra1.status==TpuEmitStatus.ok;
+    atxt1:=cast(string)buf[0..<ra1.written];
+    #assert tpu_test_balanced(atxt1) && !tpu_test_contains(atxt1,"stablehlo.all_to_all");
+    #assert tpu_emit_ici_expert_all_to_all(buf[0..<64],64,4096).status==TpuEmitStatus.capacity;
+    #assert tpu_emit_ici_expert_all_to_all(buf[..],513,4096).status==TpuEmitStatus.shape;
+    #assert tpu_emit_ici_expert_all_to_all(buf[..],64,0).status==TpuEmitStatus.shape;
+}
+
 // Precompute ErgoResidualGate constants at weight-load time so XLA lowers the
 // gate to a single fused VPU FMA: out = branch_gate * branch + residual_gate * residual.
 tpu_precompute_residual_gate :: (weight:[]f32,branch_gate:[]f32,residual_gate:[]f32)->bool #export_c #effects(all) {
@@ -1306,6 +1346,102 @@ tpu_shlo_emit_smoke_add_module :: (out:[]u8,n:int)->TpuEmitResult #export_c #eff
     tpu_w_str(out,w[..],") -> ");tpu_w_tensor1(out,w[..],n,"f32");tpu_w_str(out,w[..]," {\n");
     tpu_w_str(out,w[..],"    %0 = stablehlo.add %arg0, %arg1 : ");tpu_w_tensor1(out,w[..],n,"f32");tpu_w_str(out,w[..],"\n");
     tpu_w_str(out,w[..],"    return %0 : ");tpu_w_tensor1(out,w[..],n,"f32");tpu_w_str(out,w[..],"\n");
+    tpu_w_str(out,w[..],"  }\n}\n");
+    if w[0].overflow {return TpuEmitResult.{status=TpuEmitStatus.capacity};}
+    return TpuEmitResult.{status=TpuEmitStatus.ok,written=w[0].pos};
+}
+
+// Reusable parameterized StableHLO ICI weight-chunk broadcast with atomic error all-reduce (IR2 / #1194):
+//   - Only the single replica with `%is_sender == 1` contributes `%chunk_in`; all other `num_replicas - 1`
+//     replicas select zero in HBM (requiring zero per-step H2D PCIe uploads on non-sender chips!).
+//   - Any corrupt/truncated/SHA-256-mismatched shard sets `%err_in[0] > 0`, propagating atomically to all
+//     replicas via `stablehlo.all_reduce(..., maximum)` so zero silent bad weights ever publish.
+tpu_emit_ici_shard_bcast :: (out:[]u8,num_replicas:int,chunk_u32:int)->TpuEmitResult #export_c #effects(all) {
+    if num_replicas<1 || num_replicas>512 || chunk_u32<1 || chunk_u32>134217728 {
+        return TpuEmitResult.{status=TpuEmitStatus.shape};
+    }
+    w:[1]TpuMlirWriter;
+    tpu_w_module_open(out,w[..],"psionic_ici_shard_bcast",num_replicas);
+    tpu_w_str(out,w[..],"  func.func @main(%chunk_in: ");tpu_w_tensor1(out,w[..],chunk_u32,"i32");
+    tpu_w_str(out,w[..],", %is_sender: tensor<i32>, %err_in: tensor<1xi32>) -> (");
+    tpu_w_tensor1(out,w[..],chunk_u32,"i32");tpu_w_str(out,w[..],", tensor<1xi32>) {\n");
+
+    tpu_w_str(out,w[..],"    %z = stablehlo.constant dense<0> : ");tpu_w_tensor1(out,w[..],chunk_u32,"i32");tpu_w_str(out,w[..],"\n");
+    tpu_w_str(out,w[..],"    %c1 = stablehlo.constant dense<1> : tensor<i32>\n");
+    tpu_w_str(out,w[..],"    %pred = stablehlo.compare EQ, %is_sender, %c1 : (tensor<i32>, tensor<i32>) -> tensor<i1>\n");
+    tpu_w_str(out,w[..],"    %pred_b = stablehlo.broadcast_in_dim %pred, dims = [] : (tensor<i1>) -> ");
+    tpu_w_tensor1(out,w[..],chunk_u32,"i1");tpu_w_str(out,w[..],"\n");
+    tpu_w_str(out,w[..],"    %masked = stablehlo.select %pred_b, %chunk_in, %z : (");
+    tpu_w_tensor1(out,w[..],chunk_u32,"i1");tpu_w_str(out,w[..],", ");
+    tpu_w_tensor1(out,w[..],chunk_u32,"i32");tpu_w_str(out,w[..],", ");
+    tpu_w_tensor1(out,w[..],chunk_u32,"i32");tpu_w_str(out,w[..],") -> ");
+    tpu_w_tensor1(out,w[..],chunk_u32,"i32");tpu_w_str(out,w[..],"\n");
+
+    if num_replicas>1 {
+        tpu_w_str(out,w[..],"    %bcast = \"stablehlo.all_reduce\"(%masked) ({\n");
+        tpu_w_str(out,w[..],"    ^bb0(%lhs: tensor<i32>, %rhs: tensor<i32>):\n");
+        tpu_w_str(out,w[..],"      %sum = stablehlo.add %lhs, %rhs : tensor<i32>\n");
+        tpu_w_str(out,w[..],"      stablehlo.return %sum : tensor<i32>\n");
+        tpu_w_str(out,w[..],"    }) {");
+        tpu_w_replica_groups(out,w[..],num_replicas);
+        tpu_w_str(out,w[..],"} : (");tpu_w_tensor1(out,w[..],chunk_u32,"i32");tpu_w_str(out,w[..],") -> ");
+        tpu_w_tensor1(out,w[..],chunk_u32,"i32");tpu_w_str(out,w[..],"\n");
+
+        tpu_w_str(out,w[..],"    %err_out = \"stablehlo.all_reduce\"(%err_in) ({\n");
+        tpu_w_str(out,w[..],"    ^bb0(%el: tensor<i32>, %er: tensor<i32>):\n");
+        tpu_w_str(out,w[..],"      %emx = stablehlo.maximum %el, %er : tensor<i32>\n");
+        tpu_w_str(out,w[..],"      stablehlo.return %emx : tensor<i32>\n");
+        tpu_w_str(out,w[..],"    }) {");
+        tpu_w_replica_groups(out,w[..],num_replicas);
+        tpu_w_str(out,w[..],"} : (tensor<1xi32>) -> tensor<1xi32>\n");
+
+        tpu_w_str(out,w[..],"    return %bcast, %err_out : ");
+        tpu_w_tensor1(out,w[..],chunk_u32,"i32");tpu_w_str(out,w[..],", tensor<1xi32>\n");
+    } else {
+        tpu_w_str(out,w[..],"    return %masked, %err_in : ");
+        tpu_w_tensor1(out,w[..],chunk_u32,"i32");tpu_w_str(out,w[..],", tensor<1xi32>\n");
+    }
+    tpu_w_str(out,w[..],"  }\n}\n");
+    if w[0].overflow {return TpuEmitResult.{status=TpuEmitStatus.capacity};}
+    return TpuEmitResult.{status=TpuEmitStatus.ok,written=w[0].pos};
+}
+
+// Reusable parameterized StableHLO ICI expert-slice all_to_all router (IR2 / #1194):
+//   - Exchanges `tensor<num_replicas x elems_per_peer x i32>` across all `num_replicas` chips
+//     so each replica `src_r` holding layer `l` sends each destination `dst_r` ONLY its owned
+//     `E_loc` routed experts (`1/num_replicas`th of the shard!), paired with an atomic error all-reduce.
+tpu_emit_ici_expert_all_to_all :: (out:[]u8,num_replicas:int,elems_per_peer:int)->TpuEmitResult #export_c #effects(all) {
+    if num_replicas<1 || num_replicas>512 || elems_per_peer<1 || elems_per_peer>67108864 {
+        return TpuEmitResult.{status=TpuEmitStatus.shape};
+    }
+    w:[1]TpuMlirWriter;
+    tpu_w_module_open(out,w[..],"psionic_ici_expert_a2a",num_replicas);
+    tpu_w_str(out,w[..],"  func.func @main(%pack_in: ");tpu_w_tensor2(out,w[..],num_replicas,elems_per_peer,"i32");
+    tpu_w_str(out,w[..],", %ctrl_in: tensor<2xi32>) -> (");
+    tpu_w_tensor2(out,w[..],num_replicas,elems_per_peer,"i32");tpu_w_str(out,w[..],", tensor<2xi32>) {\n");
+
+    if num_replicas>1 {
+        tpu_w_str(out,w[..],"    %pack_out = \"stablehlo.all_to_all\"(%pack_in) {concat_dimension = 0 : i64, ");
+        tpu_w_replica_groups(out,w[..],num_replicas);
+        tpu_w_str(out,w[..],", split_count = ");tpu_w_int(out,w[..],num_replicas);
+        tpu_w_str(out,w[..]," : i64, split_dimension = 0 : i64} : (");
+        tpu_w_tensor2(out,w[..],num_replicas,elems_per_peer,"i32");tpu_w_str(out,w[..],") -> ");
+        tpu_w_tensor2(out,w[..],num_replicas,elems_per_peer,"i32");tpu_w_str(out,w[..],"\n");
+
+        tpu_w_str(out,w[..],"    %ctrl_out = \"stablehlo.all_reduce\"(%ctrl_in) ({\n");
+        tpu_w_str(out,w[..],"    ^bb0(%el: tensor<i32>, %er: tensor<i32>):\n");
+        tpu_w_str(out,w[..],"      %emx = stablehlo.maximum %el, %er : tensor<i32>\n");
+        tpu_w_str(out,w[..],"      stablehlo.return %emx : tensor<i32>\n");
+        tpu_w_str(out,w[..],"    }) {");
+        tpu_w_replica_groups(out,w[..],num_replicas);
+        tpu_w_str(out,w[..],"} : (tensor<2xi32>) -> tensor<2xi32>\n");
+
+        tpu_w_str(out,w[..],"    return %pack_out, %ctrl_out : ");
+        tpu_w_tensor2(out,w[..],num_replicas,elems_per_peer,"i32");tpu_w_str(out,w[..],", tensor<2xi32>\n");
+    } else {
+        tpu_w_str(out,w[..],"    return %pack_in, %ctrl_in : ");
+        tpu_w_tensor2(out,w[..],1,elems_per_peer,"i32");tpu_w_str(out,w[..],", tensor<2xi32>\n");
+    }
     tpu_w_str(out,w[..],"  }\n}\n");
     if w[0].overflow {return TpuEmitResult.{status=TpuEmitStatus.capacity};}
     return TpuEmitResult.{status=TpuEmitStatus.ok,written=w[0].pos};

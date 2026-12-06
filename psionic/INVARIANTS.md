@@ -2333,3 +2333,50 @@ checkpoints lacking `chat_template` (`OlmicroShipStatus.base_model_chat_refused`
   `cache-security.coax`, `prefix-lru.coax`, `serve-pages.coax`), plus ASan/UBSan suites
   `psionic/tests/ir1_qwen4_security_test.c`, `psionic/tests/ir1_inkling_security_test.c`,
   and `psionic/tests/ir1_tpu_security_test.cc`.
+
+## Zero-Python Peer Weight Streaming: Disjoint Multi-Host GCS Partitioning, TPU ICI Exchange, & BEP 52 Swarm Cold-Start (`psionic#1194`, IR2)
+
+- **Disjoint multi-host shard & Engram bucket planner (`psionic/lib/tpu/shard-plan.coax`, `#authority`, 0 surviving mutants)**:
+  `sp_plan_shards` (`LPT` greedy balance seeded by optional per-host Engram DRAM load)
+  assigns every `SpShardRole.backbone` `.safetensors` shard to **at most one host**
+  (`owner_host in 0 .. n_hosts - 1`) while assigning `-1` (`0` bytes read) to
+  `SpShardRole.skip` shards (Vision `00001`, MTP `00044..00046`). `sp_plan_engram_buckets`
+  partitions each `101.54 GB`, `24`-prime-bucket Host Engram table across up to `24`
+  hosts (`3` prime buckets = `11.80 GiB` DRAM per host on `16`-host `v5litepod-64`,
+  `0 B` TPU HBM), summed across all hosts via the existing `engram_ici_sum` ICI
+  `all_reduce`. `sp_slice_1d` and `sp_expert_owner` define canonical `(tp_rank, ep_rank)`
+  tensor slices across arbitrary PJRT snake-torus `replica_map` orderings.
+- **BEP 52 `btmh` Range scheduler & corrupt-peer quarantine (`psionic/lib/ops/peer-seed.coax`, `#authority`, 0 surviving mutants)**:
+  Reuses `@coax/bittorrent/merkle.coax` (`bt_piece_layer_hashes`, `bt_verify_piece`) to
+  verify every downloaded HTTP `Range:` chunk on the fly against a Pylon-signed BEP 52
+  `pieces_root` (`16 KiB` SHA-256 leaves) before any bytes enter host staging or PJRT
+  upload. Corrupt or truncated peers are bitwise-quarantined (`ps_quarantine_peer`),
+  retried cleanly from remaining unquarantined peers or GCS origin, and fail closed
+  with zeroed output if no verified source succeeds (`GET /v1/swarm/shard/<name>` in
+  `tpu-gcs-peer.c`, `deepseek-tpu-serve.cc`, and `ergo-tpu-serve.cc`).
+- **Two-phase StableHLO ICI weight exchange & atomic fail-closed abort (`psionic/lib/tpu/stablehlo.coax`, `psionic/platform/tpu-deepseek-loader.c`)**:
+  `tpu_emit_ici_shard_bcast` (`%is_sender` zero-mask + `stablehlo.all_reduce` sum +
+  `stablehlo.maximum` error all-reduce) broadcasts replicated dense/router/norm/Engram-proj
+  slabs across all replicas, and `tpu_emit_ici_expert_all_to_all` (`stablehlo.all_to_all`
+  + `tensor<2xi32>` `[err_code, has_more]` max all-reduce) routes 16-byte self-describing
+  `DsDistRecHdr` TP/EP slices across all `64` replicas with parallel per-device PCIe
+  transfers (`DsPjrtIciCtx` is destroyed before final weight upload so steady-state HBM
+  overhead is **`0 B`**). Any truncated, missing, or corrupt shard on any host propagates
+  `global_err > 0` in one ICI collective so all hosts abort atomically without hanging.
+- **Zero-Python POSIX/OpenSSL 3 multi-VIP GCS `Range:` client (`psionic/platform/tpu-gcs-peer.c`)**:
+  Fetches GCE metadata OAuth2 tokens directly over HTTP and fans parallel TLS 1.3 `Range:`
+  streams across up to `16` resolved `storage.googleapis.com` VIPs while preserving Linux
+  `tcp_moderate_rcvbuf` (`6 MiB`/stream) auto-tuning (`SO_RCVBUF` override restricted to
+  macOS `#ifdef __APPLE__`).
+- **Parity & Live `v5litepod-64` Receipt (`psionic/tests/ir2_dist_loader_parity_test.cc`)**:
+  - `0` differing bytes across all `96,085` tensors / `48` shards / `54` TPU HBM slots ×
+    `64` replicas (`3,456 / 3,456` buffers) under `-Wall -Wextra -Werror -fsanitize=address,undefined`
+    for both `bf16_dense = 0` and `bf16_dense = 1`.
+  - Live `16`-host / `64`-chip Spot `v5litepod-64` (`us-east1-b`, PJRT `v0.119`) cold
+    `deepseek-ai/DeepSeek-V4.1-Flash-1017` (`510.31 GB`, `48` shards) directly from
+    `gs://openagentsgemini-psionic-ergo-us/deepseek-v41-flash-1017`: **`cold_load_to_ready_s = 39.77 s`**
+    (`55.87 s` total from cold process start including `2.54 s` `decode_b1` + `7.99 s`
+    `prefill_c32` XLA compilation to HTTP `200` `/health`, down **`16.06×`** from
+    `638.7 s` in `92c20ee3`; `HBM live = 8.75 / 15.75 GiB`), **`5 / 5` (`100%`)**
+    `oa_shootout_v1.py` greedy parity tasks `PASS` at **`44.82–45.10 tok/s`** (`+14.3%`
+    over `39.38 tok/s`), Spot slice deleted immediately (`Listed 0 items.`).

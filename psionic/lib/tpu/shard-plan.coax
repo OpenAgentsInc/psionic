@@ -1,0 +1,801 @@
+// Authority multi-host shard partitioner, sharded Host-Engram bucket planner,
+// and (tp_rank, ep_rank) tensor-slice locator for zero-Python Cloud TPU weight
+// streaming (Issue #1194 / IR2).
+//
+// Guarantees proved by #test and #forall + 0-survivor mutation:
+//   1. Every needed safetensors shard (and every Engram prime-bucket range) is
+//      read from GCS by at most / exactly 1 host (0 <= owner < n_hosts), with
+//      exact byte conservation across hosts and atomic output publication.
+//   2. Under LPT (Largest-Processing-Time) byte balancing, whole-Engram owner
+//      nodes (Nodes 0 & 1) are automatically bypassed by backbone shards until
+//      Nodes 2..n_hosts-1 catch up, or balanced evenly across all n_hosts when
+//      24-bucket range-sharded Engram is active.
+//   3. Every tensor element across replicated, vocab-sharded, TP-row, TP-col,
+//      and EP-expert layouts maps to its exact (tp_rank, ep_rank) destination
+//      slice with disjoint coverage and exact byte conservation.
+#authority;
+
+SP_MAX_HOSTS :: 64;
+SP_MAX_LOCAL_DEVS :: 8;
+SP_MAX_SHARDS :: 128;
+SP_MAX_ENGRAM_BUCKETS :: 24;
+SP_MAX_SHARD_BYTES :: 1099511627776; // 1 TiB per shard ceiling
+SP_MAX_DIM0 :: 1073741824;           // 2^30 rows (covers 384M Engram rows)
+SP_MAX_DIM1 :: 1048576;              // 2^20 cols
+
+SpPlanStatus :: enum u8 {
+    ok;
+    topology;
+    shard_count;
+    shard_bytes;
+    role;
+    bounds;
+    capacity;
+}
+
+SpShardRole :: enum u8 {
+    skip;
+    backbone;
+    engram0;
+    engram1;
+}
+
+SpSliceKind :: enum u8 {
+    replicated;
+    vocab_rep;
+    tp_row;
+    tp_col;
+    ep_expert;
+}
+
+SpTensorSlice :: struct {
+    status:SpPlanStatus;
+    active:bool;
+    tp_rank:int;
+    ep_rank:int;
+    local_expert:int;
+    row_off:int;
+    row_count:int;
+    col_byte_off:int;
+    col_byte_len:int;
+    row_stride_bytes:int;
+    slice_bytes:int;
+}
+
+// ---- Checks First (#test & #forall) ----
+
+#test "topology admission validates host, local_devs, TP, and EP invariants" {
+    // v5litepod-64 / v6e-64: 16 hosts * 4 chips = 64 chips, TP=4, EP=64
+    #assert sp_admit_topology(16,4,4,64)==SpPlanStatus.ok;
+    // Ergo v6e-64: 16 hosts * 4 chips = 64 chips, TP=16, EP=64
+    #assert sp_admit_topology(16,4,16,64)==SpPlanStatus.ok;
+    // Single-host v6e-8 / v5e-4 pure TP: 1 host * 8 chips, TP=8, EP=1, plus EP=2
+    #assert sp_admit_topology(1,8,8,1)==SpPlanStatus.ok;
+    #assert sp_admit_topology(1,2,1,2)==SpPlanStatus.ok;
+    #assert sp_admit_topology(1,4,4,2)==SpPlanStatus.topology;
+    #assert sp_admit_topology(1,1,1,1)==SpPlanStatus.ok;
+    #assert sp_admit_topology(64,8,8,512)==SpPlanStatus.ok;
+
+    // Boundary refusals
+    #assert sp_admit_topology(0,4,4,4)==SpPlanStatus.topology;
+    #assert sp_admit_topology(65,4,4,260)==SpPlanStatus.topology;
+    #assert sp_admit_topology(16,0,4,64)==SpPlanStatus.topology;
+    #assert sp_admit_topology(16,9,4,144)==SpPlanStatus.topology;
+    #assert sp_admit_topology(16,4,0,64)==SpPlanStatus.topology;
+    #assert sp_admit_topology(16,4,4,0)==SpPlanStatus.topology;
+    // Replica mismatch (16 * 4 = 64 != 32)
+    #assert sp_admit_topology(16,4,4,32)==SpPlanStatus.topology;
+    #assert sp_admit_topology(2,4,4,1)==SpPlanStatus.topology;
+    // ep_ways > 1 not divisible by tp_ways (64 % 6 != 0) or ep_ways < tp_ways
+    #assert sp_admit_topology(16,4,6,64)==SpPlanStatus.topology;
+    #assert sp_admit_topology(2,4,8,8)==SpPlanStatus.ok;
+    #assert sp_admit_topology(1,4,8,4)==SpPlanStatus.topology;
+}
+
+#test "DeepSeek-V4.1 48-shard plan on 16-host v5litepod-64 overlaps Nodes 0/1 Engram with Nodes 2..15 backbone" {
+    bytes:[48]int;
+    roles:[48]u8;
+    // 00001: vision (skipped)
+    bytes[0]=970533624; roles[0]=cast(u8)SpShardRole.skip;
+    // 00002: embed (1.32 GB)
+    bytes[1]=1323858272; roles[1]=cast(u8)SpShardRole.backbone;
+    // 00003..00042: 40 MoE layers (~7.39 GB each)
+    for i:2..<42 {
+        bytes[i]=7389761368;
+        roles[i]=cast(u8)SpShardRole.backbone;
+    }
+    // 00043: norm + head (1.32 GB)
+    bytes[42]=1323837624; roles[42]=cast(u8)SpShardRole.backbone;
+    // 00044..00046: mtp 0..2 (skipped under --no-dspark)
+    for i:43..<46 {
+        bytes[i]=2652728736;
+        roles[i]=cast(u8)SpShardRole.skip;
+    }
+    // 00047 & 00048: Engram (~101.5 GB each on Node 0 & Node 1)
+    bytes[46]=101535150936; roles[46]=cast(u8)SpShardRole.engram0;
+    bytes[47]=101537926640; roles[47]=cast(u8)SpShardRole.engram1;
+
+    owners:[48]int;
+    host_b:[16]int;
+    seed_z:[16]int;
+    st:=sp_plan_shards(16,4,4,64,bytes[..],roles[..],seed_z[..],owners[..],host_b[..]);
+    #assert st==SpPlanStatus.ok;
+
+    // Skipped shards have owner -1; Engram shards pinned to Node 0 and Node 1
+    #assert owners[0]==-1 && owners[43]==-1 && owners[44]==-1 && owners[45]==-1;
+    #assert owners[46]==0 && owners[47]==1;
+
+    // Because Nodes 0 & 1 already hold 101.5 GB Engram (> 21.3 GB avg on Nodes 2..15),
+    // LPT assigns ZERO backbone shards to Node 0 or Node 1!
+    #assert host_b[0]==bytes[46] && host_b[1]==bytes[47];
+    want_total:=bytes[46]+bytes[47];
+    for s:0..<46 {
+        if roles[s]==cast(u8)SpShardRole.backbone {
+            #assert owners[s]>=2 && owners[s]<16;
+            want_total+=bytes[s];
+        }
+    }
+    got_total:=0;
+    for h:0..<16 {
+        got_total+=host_b[h];
+        if h>=2 {
+            // 40 * 7.39 GB / 14 -> max 3 layer shards = ~22.17 GB per host on Nodes 2..15!
+            #assert host_b[h]>=14779522736 && host_b[h]<=23500000000;
+        }
+    }
+    #assert got_total==want_total;
+}
+
+#test "16-host range-sharded Engram + 42-shard backbone balances all 501.3 GB within ~35 GB/host" {
+    // 24 prime buckets per Engram layer (~16M rows each * 264 B/row)
+    brows0:[24]int;
+    brows1:[24]int;
+    for b:0..<24 {
+        brows0[b]=16000007+b*20;
+        brows1[b]=16000457+b*20;
+    }
+    eown0:[24]int;
+    eown1:[24]int;
+    eng_load:[16]int;
+    #assert sp_plan_engram_buckets(16,0,brows0[..],264,eown0[..],eng_load[..])==SpPlanStatus.ok;
+    #assert sp_plan_engram_buckets(16,1,brows1[..],264,eown1[..],eng_load[..])==SpPlanStatus.ok;
+
+    // Slot 0 uses hosts 0..7 (3 buckets each); Slot 1 uses hosts 8..15 (3 buckets each)!
+    cnt_h:[16]int;
+    for b:0..<24 {
+        #assert eown0[b]>=0 && eown0[b]<8;
+        #assert eown1[b]>=8 && eown1[b]<16;
+        cnt_h[eown0[b]]+=1;
+        cnt_h[eown1[b]]+=1;
+    }
+    for h:0..<16 {
+        #assert cnt_h[h]==3;
+        #assert eng_load[h]>12600000000 && eng_load[h]<12750000000;
+    }
+
+    // Feed eng_load as seed_host_bytes into sp_plan_shards for the 42 backbone shards:
+    bytes:[42]int;
+    roles:[42]u8;
+    bytes[0]=1323858272; roles[0]=cast(u8)SpShardRole.backbone;
+    for i:1..<41 { bytes[i]=7389761368; roles[i]=cast(u8)SpShardRole.backbone; }
+    bytes[41]=1323837624; roles[41]=cast(u8)SpShardRole.backbone;
+
+    owners:[42]int;
+    total_load:[16]int;
+    #assert sp_plan_shards(16,4,4,64,bytes[..],roles[..],eng_load[..],owners[..],total_load[..])==SpPlanStatus.ok;
+
+    sum_all:=0;
+    want_all:=0;
+    for h:0..<16 { want_all+=eng_load[h]; }
+    for s:0..<42 {
+        #assert owners[s]>=0 && owners[s]<16;
+        want_all+=bytes[s];
+    }
+    for h:0..<16 {
+        sum_all+=total_load[h];
+        // Every single one of the 16 hosts reads <= 35.5 GB total (vs 409 GB before = 11.5x-13x reduction!)
+        #assert total_load[h]>27000000000 && total_load[h]<35500000000;
+    }
+    #assert sum_all==want_all;
+}
+
+#test "sp_plan_shards and sp_plan_engram_buckets refuse invalid inputs without mutating outputs" {
+    bytes:=[3]int.[1024,2048,4096];
+    roles:=[3]u8.[1,2,3];
+    seed:=[2]int.[0,0];
+    owners:=[3]int.[77,88,99];
+    loads:=[2]int.[11,22];
+
+    // Single-host Engram 0 + Engram 1 both map cleanly to host 0 when n_hosts == 1
+    o1:[3]int; l1:[1]int; s1:[1]int;
+    #assert sp_plan_shards(1,4,4,1,bytes[..],roles[..],s1[..],o1[..],l1[..])==SpPlanStatus.ok;
+    #assert o1[0]==0 && o1[1]==0 && o1[2]==0 && l1[0]==7168;
+
+    // Refusals preserve owners and loads untouched
+    #assert sp_plan_shards(0,4,4,1,bytes[..],roles[..],seed[..],owners[..],loads[..])==SpPlanStatus.topology;
+    #assert sp_plan_shards(2,4,4,8,bytes[0..<0],roles[..],seed[..],owners[..],loads[..])==SpPlanStatus.shard_count;
+    big_o:[129]int; big_b:[129]int; big_r:[129]u8;
+    for i:0..<129 { big_b[i]=64; big_r[i]=1; }
+    #assert sp_plan_shards(2,4,4,8,big_b[..],big_r[..],seed[..],big_o[..],loads[..])==SpPlanStatus.shard_count;
+
+    #assert sp_plan_shards(2,4,4,8,bytes[..],roles[0..<2],seed[..],owners[..],loads[..])==SpPlanStatus.capacity;
+    #assert sp_plan_shards(2,4,4,8,bytes[..],roles[..],seed[0..<1],owners[..],loads[..])==SpPlanStatus.capacity;
+    #assert sp_plan_shards(2,4,4,8,bytes[..],roles[..],seed[..],owners[0..<2],loads[..])==SpPlanStatus.capacity;
+    #assert sp_plan_shards(2,4,4,8,bytes[..],roles[..],seed[..],owners[..],loads[0..<1])==SpPlanStatus.capacity;
+
+    bad_role:=[3]u8.[1,4,1];
+    #assert sp_plan_shards(2,4,4,8,bytes[..],bad_role[..],seed[..],owners[..],loads[..])==SpPlanStatus.role;
+    zero_b:=[3]int.[1024,0,4096];
+    #assert sp_plan_shards(2,4,4,8,zero_b[..],roles[..],seed[..],owners[..],loads[..])==SpPlanStatus.shard_bytes;
+    neg_skip_b:=[3]int.[-1,2048,4096];
+    skip_r:=[3]u8.[0,2,3];
+    #assert sp_plan_shards(2,4,4,8,neg_skip_b[..],skip_r[..],seed[..],owners[..],loads[..])==SpPlanStatus.shard_bytes;
+    huge_b:=[3]int.[SP_MAX_SHARD_BYTES+1,2048,4096];
+    #assert sp_plan_shards(2,4,4,8,huge_b[..],roles[..],seed[..],owners[..],loads[..])==SpPlanStatus.shard_bytes;
+    neg_seed:=[2]int.[-5,0];
+    #assert sp_plan_shards(2,4,4,8,bytes[..],roles[..],neg_seed[..],owners[..],loads[..])==SpPlanStatus.shard_bytes;
+    huge_seed:=[2]int.[SP_MAX_SHARD_BYTES*8+1,0];
+    #assert sp_plan_shards(2,4,4,8,bytes[..],roles[..],huge_seed[..],owners[..],loads[..])==SpPlanStatus.shard_bytes;
+
+    #assert owners[0]==77 && owners[1]==88 && owners[2]==99;
+    #assert loads[0]==11 && loads[1]==22;
+
+    // Exact boundary acceptance at SP_MAX_SHARD_BYTES, max_seed, n_shards==SP_MAX_SHARDS, and 2-host engram1
+    max_sd:=SP_MAX_SHARD_BYTES*8;
+    edge_seed:=[2]int.[max_sd,0];
+    edge_b:=[3]int.[0,SP_MAX_SHARD_BYTES,512];
+    edge_r:=[3]u8.[0,1,3];
+    eo:[3]int; el:[2]int;
+    #assert sp_plan_shards(2,4,4,8,edge_b[..],edge_r[..],edge_seed[..],eo[..],el[..])==SpPlanStatus.ok;
+    #assert eo[0]==-1 && eo[1]==1 && eo[2]==1 && el[0]==max_sd && el[1]==SP_MAX_SHARD_BYTES+512;
+
+    s128_b:[128]int; s128_r:[128]u8; s128_o:[128]int;
+    s128_r[0]=0; s128_b[0]=0;
+    for i:1..<128 { s128_b[i]=1; s128_r[i]=1; }
+    #assert sp_plan_shards(2,4,4,8,s128_b[..],s128_r[..],seed[..],s128_o[..],el[..])==SpPlanStatus.ok;
+    #assert s128_o[0]==-1 && s128_o[1]==0 && el[0]==64 && el[1]==63;
+
+    // Engram bucket refusals & exact boundary acceptances (n_hosts=1,2,3,4,64; nb=1,24; row_bytes=1,4096; rows=1,SP_MAX_DIM0)
+    br4:=[4]int.[100,200,300,400];
+    bo4:=[4]int.[9,9,9,9];
+    bl3:=[3]int.[5,6,7];
+    #assert sp_plan_engram_buckets(0,0,br4[..],264,bo4[..],bl3[..])==SpPlanStatus.topology;
+    #assert sp_plan_engram_buckets(65,0,br4[..],264,bo4[..],bl3[..])==SpPlanStatus.topology;
+    #assert sp_plan_engram_buckets(3,-1,br4[..],264,bo4[..],bl3[..])==SpPlanStatus.role;
+    #assert sp_plan_engram_buckets(3,2,br4[..],264,bo4[..],bl3[..])==SpPlanStatus.role;
+    #assert sp_plan_engram_buckets(3,0,br4[0..<0],264,bo4[..],bl3[..])==SpPlanStatus.shard_count;
+    br25:[25]int; bo25:[25]int;
+    for i:0..<25 { br25[i]=10; }
+    #assert sp_plan_engram_buckets(3,0,br25[..],264,bo25[..],bl3[..])==SpPlanStatus.shard_count;
+    #assert sp_plan_engram_buckets(3,0,br4[..],0,bo4[..],bl3[..])==SpPlanStatus.shard_bytes;
+    #assert sp_plan_engram_buckets(3,0,br4[..],4097,bo4[..],bl3[..])==SpPlanStatus.shard_bytes;
+    #assert sp_plan_engram_buckets(3,0,br4[..],264,bo4[0..<3],bl3[..])==SpPlanStatus.capacity;
+    #assert sp_plan_engram_buckets(3,0,br4[..],264,bo4[..],bl3[0..<2])==SpPlanStatus.capacity;
+    bad_br:=[4]int.[100,0,300,400];
+    #assert sp_plan_engram_buckets(3,0,bad_br[..],264,bo4[..],bl3[..])==SpPlanStatus.shard_bytes;
+    huge_br:=[4]int.[SP_MAX_DIM0+1,100,100,100];
+    #assert sp_plan_engram_buckets(3,0,huge_br[..],264,bo4[..],bl3[..])==SpPlanStatus.shard_bytes;
+    neg_bl:=[3]int.[-1,0,0];
+    #assert sp_plan_engram_buckets(3,0,br4[..],264,bo4[..],neg_bl[..])==SpPlanStatus.shard_bytes;
+    huge_bl:=[3]int.[max_sd+1,0,0];
+    #assert sp_plan_engram_buckets(3,0,br4[..],264,bo4[..],huge_bl[..])==SpPlanStatus.shard_bytes;
+    #assert bo4[0]==9 && bl3[0]==5;
+
+    // 1-host, 2-host, 3-host, 4-host, and 64-host valid engram bucket plans + exact 1 / max boundaries
+    bl1:=[1]int.[max_sd];
+    br1:=[1]int.[1];
+    bo1:[1]int;
+    #assert sp_plan_engram_buckets(1,0,br1[..],1,bo1[..],bl1[..])==SpPlanStatus.ok;
+    #assert bo1[0]==0 && bl1[0]==max_sd+1;
+    br_max:=[1]int.[SP_MAX_DIM0];
+    bl1[0]=0;
+    #assert sp_plan_engram_buckets(1,1,br_max[..],4096,bo1[..],bl1[..])==SpPlanStatus.ok;
+    #assert bo1[0]==0 && bl1[0]==SP_MAX_DIM0*4096;
+
+    bl2:[2]int;
+    #assert sp_plan_engram_buckets(2,0,br4[..],10,bo4[..],bl2[..])==SpPlanStatus.ok;
+    #assert bo4[0]==0 && bo4[3]==0 && bl2[0]==10000 && bl2[1]==0;
+    bl2_s1:[2]int;
+    #assert sp_plan_engram_buckets(2,1,br4[..],10,bo4[..],bl2_s1[..])==SpPlanStatus.ok;
+    #assert bo4[0]==1 && bo4[3]==1 && bl2_s1[0]==0 && bl2_s1[1]==10000;
+
+    bl3_ok:[3]int;
+    #assert sp_plan_engram_buckets(3,0,br4[..],10,bo4[..],bl3_ok[..])==SpPlanStatus.ok;
+    #assert bo4[0]==0 && bl3_ok[0]==10000 && bl3_ok[1]==0 && bl3_ok[2]==0;
+    bl3_s1:[3]int;
+    #assert sp_plan_engram_buckets(3,1,br4[..],10,bo4[..],bl3_s1[..])==SpPlanStatus.ok;
+    #assert bo4[0]==1 && bl3_s1[0]==0 && bl3_s1[1]==10000 && bl3_s1[2]==0;
+
+    // 4-host exercises half=2 ([0,2) for slot 0 and [2,4) for slot 1) + 1-byte buckets!
+    bl4:[4]int;
+    #assert sp_plan_engram_buckets(4,0,br4[..],10,bo4[..],bl4[..])==SpPlanStatus.ok;
+    #assert bl4[0]==5000 && bl4[1]==5000 && bl4[2]==0 && bl4[3]==0;
+    bl4_s1:[4]int;
+    br4_unit:=[4]int.[1,1,1,1];
+    #assert sp_plan_engram_buckets(4,1,br4_unit[..],1,bo4[..],bl4_s1[..])==SpPlanStatus.ok;
+    #assert bo4[0]==2 && bo4[1]==3 && bo4[2]==2 && bo4[3]==3 && bl4_s1[0]==0 && bl4_s1[1]==0 && bl4_s1[2]==2 && bl4_s1[3]==2;
+
+    bl64:[64]int;
+    bl64[0]=9000; bl64[1]=5000; bl64[2]=1000;
+    #assert sp_plan_engram_buckets(64,0,br1[..],10,bo1[..],bl64[..])==SpPlanStatus.ok;
+    #assert bo1[0]==3 && bl64[3]==10;
+}
+
+#forall "every needed shard byte is assigned to exactly 1 host with exact byte conservation" host_idx:0..<6, shard_cnt:1..<13, pattern:0..<5 {
+    hosts_tab:=[6]int.[1,2,4,8,16,32];
+    nh:=hosts_tab[host_idx];
+    tp:=4;
+    ep:=nh*4;
+    sbytes:[12]int;
+    sroles:[12]u8;
+    seed:[32]int;
+    want_sum:=0;
+    for h:0..<nh {
+        seed[h]=(h*pattern*1024);
+        want_sum+=seed[h];
+    }
+    for s:0..<shard_cnt {
+        r_code:=(s+pattern)%5;
+        if r_code==0 {
+            sroles[s]=cast(u8)SpShardRole.skip;
+            sbytes[s]=0;
+        } else if r_code==1 && s==1 {
+            sroles[s]=cast(u8)SpShardRole.engram0;
+            sbytes[s]=50000+s*100;
+            want_sum+=sbytes[s];
+        } else if r_code==2 && s==2 {
+            sroles[s]=cast(u8)SpShardRole.engram1;
+            sbytes[s]=60000+s*100;
+            want_sum+=sbytes[s];
+        } else {
+            sroles[s]=cast(u8)SpShardRole.backbone;
+            sbytes[s]=1024+((s*7+pattern*13)%19)*512;
+            want_sum+=sbytes[s];
+        }
+    }
+    owners:[12]int;
+    hloads:[32]int;
+    st:=sp_plan_shards(nh,4,tp,ep,sbytes[0..<shard_cnt],sroles[0..<shard_cnt],seed[0..<nh],owners[0..<shard_cnt],hloads[0..<nh]);
+    #assert st==SpPlanStatus.ok;
+
+    // Verify each needed shard is read by EXACTLY 1 host, and skipped shards by 0 hosts:
+    recomputed:[32]int;
+    for h:0..<nh { recomputed[h]=seed[h]; }
+    for s:0..<shard_cnt {
+        matches:=0;
+        for h:0..<nh {
+            if owners[s]==h {
+                matches+=1;
+                recomputed[h]+=sbytes[s];
+            }
+        }
+        if sroles[s]==cast(u8)SpShardRole.skip {
+            #assert matches==0 && owners[s]==-1;
+        } else {
+            #assert matches==1 && owners[s]>=0 && owners[s]<nh;
+        }
+    }
+    got_sum:=0;
+    for h:0..<nh {
+        #assert hloads[h]==recomputed[h];
+        got_sum+=hloads[h];
+    }
+    #assert got_sum==want_sum;
+}
+
+#forall "every tensor byte across vocab, TP-row, TP-col, and EP-expert lands on its exact (tp_rank, ep_rank) slice" topo_i:0..<4, kind_i:0..<5, exp_i:0..<8 {
+    // Topologies: (tp=1,ep=1), (tp=4,ep=1), (tp=2,ep=8), (tp=4,ep=16)
+    tps:=[4]int.[1,4,2,4];
+    eps:=[4]int.[1,1,8,16];
+    tp:=tps[topo_i];
+    ep:=eps[topo_i];
+    reps:=ifx ep>1 then ep else tp;
+    dim0:=64;
+    dim1:=32;
+    elem_b:=2;
+    n_exp:=16;
+    e_id:=(exp_i*2)+1; // 1,3,5,7,9,11,13,15 < 16
+
+    full_bytes:=dim0*dim1*elem_b;
+    active_count:=0;
+    sum_slice_bytes:=0;
+
+    for r:0..<reps {
+        sl:=sp_tensor_slice(r,tp,ep,cast(u8)kind_i,dim0,dim1,elem_b,n_exp,e_id);
+        #assert sl.status==SpPlanStatus.ok;
+        #assert sl.tp_rank==r%tp;
+        #assert sl.ep_rank==(ifx ep>1 then r else 0);
+
+        if kind_i==cast(int)SpSliceKind.replicated {
+            #assert sl.active && sl.local_expert==0 && sl.row_off==0 && sl.row_count==dim0;
+            #assert sl.col_byte_off==0 && sl.col_byte_len==dim1*elem_b && sl.row_stride_bytes==dim1*elem_b && sl.slice_bytes==full_bytes;
+            active_count+=1;
+            sum_slice_bytes+=sl.slice_bytes;
+        } else if kind_i==cast(int)SpSliceKind.vocab_rep {
+            rows_per:=dim0/reps;
+            #assert sl.active && sl.local_expert==0 && sl.row_off==r*rows_per && sl.row_count==rows_per;
+            #assert sl.col_byte_off==0 && sl.col_byte_len==dim1*elem_b && sl.row_stride_bytes==dim1*elem_b;
+            active_count+=1;
+            sum_slice_bytes+=sl.slice_bytes;
+        } else if kind_i==cast(int)SpSliceKind.tp_row {
+            rows_per:=dim0/tp;
+            #assert sl.active && sl.local_expert==0 && sl.row_off==(r%tp)*rows_per && sl.row_count==rows_per;
+            #assert sl.col_byte_off==0 && sl.col_byte_len==dim1*elem_b && sl.row_stride_bytes==dim1*elem_b;
+            if r<tp { sum_slice_bytes+=sl.slice_bytes; }
+            active_count+=1;
+        } else if kind_i==cast(int)SpSliceKind.tp_col {
+            cols_per:=(dim1/tp)*elem_b;
+            #assert sl.active && sl.local_expert==0 && sl.row_off==0 && sl.row_count==dim0;
+            #assert sl.col_byte_off==(r%tp)*cols_per && sl.col_byte_len==cols_per;
+            #assert sl.row_stride_bytes==dim1*elem_b;
+            if r<tp { sum_slice_bytes+=sl.slice_bytes; }
+            active_count+=1;
+        } else {
+            // SP_SLICE_EP_EXPERT
+            if ep>1 {
+                e_per:=n_exp/ep;
+                want_owner:=e_id/e_per;
+                want_loc:=e_id%e_per;
+                if r==want_owner {
+                    #assert sl.active && sl.local_expert==want_loc && sl.row_off==0 && sl.row_count==dim0;
+                    #assert sl.col_byte_off==0 && sl.col_byte_len==dim1*elem_b && sl.slice_bytes==full_bytes;
+                    active_count+=1;
+                    sum_slice_bytes+=sl.slice_bytes;
+                } else {
+                    #assert !sl.active && sl.local_expert==want_loc && sl.row_off==0 && sl.row_count==0;
+                    #assert sl.col_byte_off==0 && sl.col_byte_len==0 && sl.slice_bytes==0;
+                }
+            } else {
+                // Pure TP mode: expert is row-sharded across tp_ways on every replica!
+                rows_per:=dim0/tp;
+                #assert sl.active && sl.local_expert==e_id && sl.row_off==(r%tp)*rows_per && sl.row_count==rows_per;
+                #assert sl.col_byte_off==0 && sl.col_byte_len==dim1*elem_b;
+                if r<tp { sum_slice_bytes+=sl.slice_bytes; }
+                active_count+=1;
+            }
+        }
+    }
+
+    if kind_i==cast(int)SpSliceKind.replicated {
+        #assert active_count==reps && sum_slice_bytes==reps*full_bytes;
+    } else if kind_i==cast(int)SpSliceKind.vocab_rep {
+        #assert active_count==reps && sum_slice_bytes==full_bytes;
+    } else if kind_i==cast(int)SpSliceKind.ep_expert && ep>1 {
+        // Under EP > 1, each expert lands on EXACTLY 1 replica across the entire pod!
+        #assert active_count==1 && sum_slice_bytes==full_bytes;
+    } else {
+        #assert active_count==reps && sum_slice_bytes==full_bytes;
+    }
+}
+
+#test "sp_tensor_slice boundary and divisibility refusals" {
+    #assert sp_tensor_slice(-1,4,64,0,64,32,2,384,0).status==SpPlanStatus.bounds;
+    #assert sp_tensor_slice(64,4,64,0,64,32,2,384,0).status==SpPlanStatus.bounds;
+    #assert sp_tensor_slice(0,0,64,0,64,32,2,384,0).status==SpPlanStatus.topology;
+    #assert sp_tensor_slice(0,4,0,0,64,32,2,384,0).status==SpPlanStatus.topology;
+    #assert sp_tensor_slice(0,6,64,0,64,32,2,384,0).status==SpPlanStatus.topology;
+    #assert sp_tensor_slice(0,8,4,0,64,32,2,384,0).status==SpPlanStatus.topology;
+    #assert sp_tensor_slice(0,4,64,5,64,32,2,384,0).status==SpPlanStatus.role;
+    #assert sp_tensor_slice(0,4,64,0,0,32,2,384,0).status==SpPlanStatus.bounds;
+    #assert sp_tensor_slice(0,4,64,0,SP_MAX_DIM0+1,32,2,384,0).status==SpPlanStatus.bounds;
+    #assert sp_tensor_slice(0,4,64,0,64,0,2,384,0).status==SpPlanStatus.bounds;
+    #assert sp_tensor_slice(0,4,64,0,64,SP_MAX_DIM1+1,2,384,0).status==SpPlanStatus.bounds;
+    #assert sp_tensor_slice(0,4,64,0,64,32,0,384,0).status==SpPlanStatus.bounds;
+    #assert sp_tensor_slice(0,4,64,0,64,32,17,384,0).status==SpPlanStatus.bounds;
+    #assert sp_tensor_slice(0,4,64,0,SP_MAX_DIM0,SP_MAX_DIM1,16,384,0).status==SpPlanStatus.ok;
+    // Exact lower boundaries (dim0=1, dim1=1, elem_bytes=1, num_experts=1, expert_id=0, ep_ways=2)
+    s_min:=sp_tensor_slice(0,1,1,4,1,1,1,1,0);
+    #assert s_min.status==SpPlanStatus.ok && s_min.active && s_min.ep_rank==0 && s_min.slice_bytes==1;
+    s_ep2:=sp_tensor_slice(1,1,2,4,1,1,1,2,1);
+    #assert s_ep2.status==SpPlanStatus.ok && s_ep2.active && s_ep2.ep_rank==1 && s_ep2.local_expert==0 && s_ep2.slice_bytes==1;
+    #assert sp_tensor_slice(0,2,2,0,2,2,1,2,0).status==SpPlanStatus.ok;
+    #assert sp_tensor_slice(0,3,2,0,2,2,1,2,0).status==SpPlanStatus.topology;
+
+    // Indivisible shapes refuse cleanly
+    #assert sp_tensor_slice(0,4,64,1,65,32,2,384,0).status==SpPlanStatus.bounds; // vocab_rep: 65 % 64 != 0
+    #assert sp_tensor_slice(0,4,64,2,62,32,2,384,0).status==SpPlanStatus.bounds; // tp_row: 62 % 4 != 0
+    #assert sp_tensor_slice(0,4,64,3,64,30,2,384,0).status==SpPlanStatus.bounds; // tp_col: 30 % 4 != 0
+    #assert sp_tensor_slice(0,4,64,4,64,32,2,380,0).status==SpPlanStatus.bounds; // ep_expert: 380 % 64 != 0
+    #assert sp_tensor_slice(0,4,64,4,64,32,2,384,-1).status==SpPlanStatus.bounds;
+    #assert sp_tensor_slice(0,4,64,4,64,32,2,384,384).status==SpPlanStatus.bounds;
+    #assert sp_tensor_slice(0,4,1,4,62,32,2,384,0).status==SpPlanStatus.bounds;  // pure TP ep_expert: 62 % 4 != 0
+    #assert sp_tensor_slice(0,4,1,4,64,32,2,0,0).status==SpPlanStatus.bounds;
+}
+
+// ---- Implementation ----
+
+sp_admit_topology :: (n_hosts:int,local_devs_per_host:int,tp_ways:int,ep_ways:int)->SpPlanStatus #export_c #effects(all) {
+    if n_hosts<1 || n_hosts>SP_MAX_HOSTS {return SpPlanStatus.topology;}
+    if local_devs_per_host<1 || local_devs_per_host>SP_MAX_LOCAL_DEVS {return SpPlanStatus.topology;}
+    if tp_ways<1 || ep_ways<1 {return SpPlanStatus.topology;}
+    total_devs:=n_hosts*local_devs_per_host;
+    reps:=ifx ep_ways>1 then ep_ways else tp_ways;
+    if reps!=total_devs {return SpPlanStatus.topology;}
+    if ep_ways>1 && (ep_ways<tp_ways || ep_ways%tp_ways!=0) {return SpPlanStatus.topology;} // mutant: equivalent // ep_ways>0 && tp_ways>0: if ep_ways<tp_ways then ep_ways%tp_ways==ep_ways!=0
+    return SpPlanStatus.ok;
+}
+
+sp_plan_shards :: (
+    n_hosts:int,
+    local_devs_per_host:int,
+    tp_ways:int,
+    ep_ways:int,
+    shard_bytes:[]const int,
+    shard_roles:[]const u8,
+    seed_host_bytes:[]const int,
+    out_owner_host:[]int,
+    out_host_bytes:[]int
+)->SpPlanStatus #export_c #effects(all) {
+    ts:=sp_admit_topology(n_hosts,local_devs_per_host,tp_ways,ep_ways);
+    if ts!=SpPlanStatus.ok {return ts;}
+    n_shards:=shard_bytes.count;
+    if n_shards<1 || n_shards>SP_MAX_SHARDS {return SpPlanStatus.shard_count;}
+    if shard_roles.count<n_shards || seed_host_bytes.count<n_hosts || out_owner_host.count<n_shards || out_host_bytes.count<n_hosts {
+        return SpPlanStatus.capacity;
+    }
+
+    loads:[SP_MAX_HOSTS]int;
+    max_seed:=SP_MAX_SHARD_BYTES*8;
+    for h:0..<n_hosts {
+        sb:=seed_host_bytes[h];
+        if sb<0 || sb>max_seed {return SpPlanStatus.shard_bytes;}
+        loads[h]=sb;
+    }
+
+    owners:[SP_MAX_SHARDS]int;
+    assigned:[SP_MAX_SHARDS]bool;
+    backbone_rem:=0;
+    for s:0..<n_shards {
+        r:=shard_roles[s];
+        b:=shard_bytes[s];
+        if r>cast(u8)SpShardRole.engram1 {return SpPlanStatus.role;}
+        if b<0 || b>SP_MAX_SHARD_BYTES {return SpPlanStatus.shard_bytes;}
+        if r==cast(u8)SpShardRole.skip {
+            owners[s]=-1;
+            assigned[s]=true;
+        } else {
+            if b==0 {return SpPlanStatus.shard_bytes;}
+            if r==cast(u8)SpShardRole.engram0 {
+                loads[0]+=b;
+                assigned[s]=true;
+            } else if r==cast(u8)SpShardRole.engram1 {
+                dst:=ifx n_hosts>1 then 1 else 0;
+                owners[s]=dst;
+                loads[dst]+=b;
+                assigned[s]=true;
+            } else {
+                backbone_rem+=1;
+            }
+        }
+    }
+
+    // Deterministic Largest-Processing-Time (LPT) greedy assignment over backbone shards:
+    for step:0..<backbone_rem {
+        best_s:=0; // mutant: equivalent // overwritten on first unassigned s because shard_bytes[s] >= 1 > 0
+        best_b:=0;
+        for s:0..<n_shards {
+            if !assigned[s] && shard_bytes[s]>best_b { // mutant: equivalent // ties keep lowest shard index s deterministically
+                best_s=s;
+                best_b=shard_bytes[s];
+            }
+        }
+        best_h:=0;
+        min_load:=loads[0];
+        for h:1..<n_hosts {
+            if loads[h]<min_load { // mutant: equivalent // ties keep lowest host index h deterministically
+                best_h=h;
+                min_load=loads[h];
+            }
+        }
+        owners[best_s]=best_h;
+        loads[best_h]+=best_b;
+        assigned[best_s]=true;
+    }
+
+    for s:0..<n_shards {out_owner_host[s]=owners[s];}
+    for h:0..<n_hosts {out_host_bytes[h]=loads[h];}
+    return SpPlanStatus.ok;
+}
+
+sp_plan_engram_buckets :: (
+    n_hosts:int,
+    slot:int,
+    bucket_rows:[]const int,
+    row_bytes:int,
+    out_owner_host:[]int,
+    inout_host_bytes:[]int
+)->SpPlanStatus #export_c #effects(all) {
+    if n_hosts<1 || n_hosts>SP_MAX_HOSTS {return SpPlanStatus.topology;}
+    if slot<0 || slot>1 {return SpPlanStatus.role;}
+    nb:=bucket_rows.count;
+    if nb<1 || nb>SP_MAX_ENGRAM_BUCKETS {return SpPlanStatus.shard_count;}
+    if row_bytes<1 || row_bytes>4096 {return SpPlanStatus.shard_bytes;}
+    if out_owner_host.count<nb || inout_host_bytes.count<n_hosts {return SpPlanStatus.capacity;}
+
+    loads:[SP_MAX_HOSTS]int;
+    max_seed:=SP_MAX_SHARD_BYTES*8;
+    for h:0..<n_hosts {
+        v:=inout_host_bytes[h];
+        if v<0 || v>max_seed {return SpPlanStatus.shard_bytes;}
+        loads[h]=v;
+    }
+
+    b_bytes:[SP_MAX_ENGRAM_BUCKETS]int;
+    done:[SP_MAX_ENGRAM_BUCKETS]bool;
+    owners:[SP_MAX_ENGRAM_BUCKETS]int;
+    for b:0..<nb {
+        rows:=bucket_rows[b];
+        if rows<1 || rows>SP_MAX_DIM0 {return SpPlanStatus.shard_bytes;}
+        b_bytes[b]=rows*row_bytes;
+    }
+
+    // Host pool for this Engram slot:
+    //   n_hosts == 1   -> [0, 1)
+    //   n_hosts in 2..3 -> slot 0: [0, 1), slot 1: [1, 2)
+    //   n_hosts >= 4   -> slot 0: [0, n_hosts/2), slot 1: [n_hosts/2, n_hosts)
+    h_lo:=0;
+    h_hi:=1;
+    if n_hosts>=4 {
+        half:=n_hosts/2;
+        if slot==1 {h_lo=half;}
+        h_hi=ifx slot==0 then half else n_hosts;
+    } else if n_hosts>=2 && slot==1 {
+        h_lo=1;
+    }
+
+    for step:0..<nb {
+        best_b:=0; // mutant: equivalent // overwritten on first undone b because b_bytes[b] >= 1 > 0
+        best_sz:=0;
+        for b:0..<nb {
+            if !done[b] && b_bytes[b]>best_sz { // mutant: equivalent // equal bucket byte sizes break ties by lowest bucket index
+                best_b=b;
+                best_sz=b_bytes[b];
+            }
+        }
+        best_h:=h_lo;
+        min_l:=loads[h_lo];
+        for h:h_lo+1..<h_hi {
+            if loads[h]<min_l { // mutant: equivalent // equal host loads break ties by lowest host index
+                best_h=h;
+                min_l=loads[h];
+            }
+        }
+        owners[best_b]=best_h;
+        loads[best_h]+=best_sz;
+        done[best_b]=true;
+    }
+
+    for b:0..<nb {out_owner_host[b]=owners[b];}
+    for h:0..<n_hosts {inout_host_bytes[h]=loads[h];}
+    return SpPlanStatus.ok;
+}
+
+sp_tensor_slice :: (
+    replica_id:int,
+    tp_ways:int,
+    ep_ways:int,
+    slice_kind:u8,
+    dim0:int,
+    dim1:int,
+    elem_bytes:int,
+    num_experts:int,
+    expert_id:int
+)->SpTensorSlice #export_c #effects(all) {
+    if tp_ways<1 || ep_ways<1 {return SpTensorSlice.{status=SpPlanStatus.topology};}
+    if ep_ways>1 && ep_ways%tp_ways!=0 {return SpTensorSlice.{status=SpPlanStatus.topology};}
+    reps:=ifx ep_ways>1 then ep_ways else tp_ways;
+    if replica_id<0 || replica_id>=reps {return SpTensorSlice.{status=SpPlanStatus.bounds};}
+    if slice_kind>cast(u8)SpSliceKind.ep_expert {return SpTensorSlice.{status=SpPlanStatus.role};}
+    if dim0<1 || dim0>SP_MAX_DIM0 || dim1<1 || dim1>SP_MAX_DIM1 || elem_bytes<1 || elem_bytes>16 {
+        return SpTensorSlice.{status=SpPlanStatus.bounds};
+    }
+
+    tp_r:=replica_id%tp_ways;
+    ep_r:=ifx ep_ways>1 then replica_id else 0;
+    full_row_b:=dim1*elem_bytes;
+
+    if slice_kind==cast(u8)SpSliceKind.replicated {
+        return SpTensorSlice.{
+            status=SpPlanStatus.ok,
+            active=true,
+            tp_rank=tp_r,
+            ep_rank=ep_r,
+            row_count=dim0,
+            col_byte_len=full_row_b,
+            row_stride_bytes=full_row_b,
+            slice_bytes=dim0*full_row_b
+        };
+    }
+    if slice_kind==cast(u8)SpSliceKind.vocab_rep {
+        if dim0%reps!=0 {return SpTensorSlice.{status=SpPlanStatus.bounds};}
+        r_cnt:=dim0/reps;
+        return SpTensorSlice.{
+            status=SpPlanStatus.ok,
+            active=true,
+            tp_rank=tp_r,
+            ep_rank=ep_r,
+            row_off=replica_id*r_cnt,
+            row_count=r_cnt,
+            col_byte_len=full_row_b,
+            row_stride_bytes=full_row_b,
+            slice_bytes=r_cnt*full_row_b
+        };
+    }
+    if slice_kind==cast(u8)SpSliceKind.tp_row {
+        if dim0%tp_ways!=0 {return SpTensorSlice.{status=SpPlanStatus.bounds};}
+        r_cnt:=dim0/tp_ways;
+        return SpTensorSlice.{
+            status=SpPlanStatus.ok,
+            active=true,
+            tp_rank=tp_r,
+            ep_rank=ep_r,
+            row_off=tp_r*r_cnt,
+            row_count=r_cnt,
+            col_byte_len=full_row_b,
+            row_stride_bytes=full_row_b,
+            slice_bytes=r_cnt*full_row_b
+        };
+    }
+    if slice_kind==cast(u8)SpSliceKind.tp_col {
+        if dim1%tp_ways!=0 {return SpTensorSlice.{status=SpPlanStatus.bounds};}
+        c_bytes:=(dim1/tp_ways)*elem_bytes;
+        return SpTensorSlice.{
+            status=SpPlanStatus.ok,
+            active=true,
+            tp_rank=tp_r,
+            ep_rank=ep_r,
+            row_count=dim0,
+            col_byte_off=tp_r*c_bytes,
+            col_byte_len=c_bytes,
+            row_stride_bytes=full_row_b,
+            slice_bytes=dim0*c_bytes
+        };
+    }
+
+    // SpSliceKind.ep_expert
+    if num_experts<1 || expert_id<0 || expert_id>=num_experts {
+        return SpTensorSlice.{status=SpPlanStatus.bounds};
+    }
+    if ep_ways>1 {
+        if num_experts%ep_ways!=0 {return SpTensorSlice.{status=SpPlanStatus.bounds};}
+        e_per:=num_experts/ep_ways;
+        owner:=expert_id/e_per;
+        loc_e:=expert_id%e_per;
+        if ep_r!=owner {
+            return SpTensorSlice.{
+                status=SpPlanStatus.ok,
+                active=false,
+                tp_rank=tp_r,
+                ep_rank=ep_r,
+                local_expert=loc_e,
+                row_stride_bytes=full_row_b
+            };
+        }
+        return SpTensorSlice.{
+            status=SpPlanStatus.ok,
+            active=true,
+            tp_rank=tp_r,
+            ep_rank=ep_r,
+            local_expert=loc_e,
+            row_count=dim0,
+            col_byte_len=full_row_b,
+            row_stride_bytes=full_row_b,
+            slice_bytes=dim0*full_row_b
+        };
+    }
+
+    // Pure TP fallback when ep_ways == 1: row-sharded across tp_ways
+    if dim0%tp_ways!=0 {return SpTensorSlice.{status=SpPlanStatus.bounds};}
+    r_cnt:=dim0/tp_ways;
+    return SpTensorSlice.{
+        status=SpPlanStatus.ok,
+        active=true,
+        tp_rank=tp_r,
+        local_expert=expert_id,
+        row_off=tp_r*r_cnt,
+        row_count=r_cnt,
+        col_byte_len=full_row_b,
+        row_stride_bytes=full_row_b,
+        slice_bytes=r_cnt*full_row_b
+    };
+}

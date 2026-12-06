@@ -4,6 +4,8 @@
 // x-digest helper into a single generated tpu-coax.h header + object file.
 #load "ergo-ep.coax";
 #load "beacon.coax";
+#load "shard-plan.coax";
+#load "../ops/peer-seed.coax";
 #load "@coax/crypto/sha256.coax";
 #load "../http-guard.coax";
 #load "../cache-security.coax";

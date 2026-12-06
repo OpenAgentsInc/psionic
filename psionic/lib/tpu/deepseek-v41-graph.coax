@@ -16,6 +16,8 @@
 //     plus 3-layer dspark_block_size = 5 DSpark drafter/verifier module.
 #load "stablehlo.coax";
 #load "beacon.coax";
+#load "shard-plan.coax";
+#load "../ops/peer-seed.coax";
 #load "@coax/crypto/sha256.coax";
 #load "../http-guard.coax";
 #load "../cache-security.coax";

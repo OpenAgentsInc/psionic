@@ -9,6 +9,7 @@
 #include "tpu-coax.h"
 #include "psionic-serve-security.h"
 #include "tpu-deepseek-loader.h"
+#include "tpu-gcs-peer.h"
 #define tpu_sha256_hex tpu_ds41_sha256_hex
 #include "tpu-pylon-beacon.h"
 #include "deepseek-v41-serve.h"
@@ -20,12 +21,14 @@
 #include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -499,6 +502,8 @@ struct Ds41CliCfg {
     bool host_order = true;
     bool bf16_dense = true;
     bool engram_ici_sum = true;
+    int sharded_engram = -1; /* -1 => auto (enabled when num_nodes>=2 & remote or multi-host); 0/1 override */
+    int io_threads = 64;
     bool skip_admit = false;
 
     bool synthetic_smoke = false;
@@ -554,6 +559,7 @@ struct Ds41TpuEngine {
     PtDeepseekShardMap eng_shard[2];
     PtDeepseekEngramHost eng_host[2];
     bool has_eng_slot[2] = {false, false};
+    bool sharded_engram = false;
     int eng_owner_node[2] = {0, 0};
     DsV41Tokenizer tok;
     bool has_tokenizer = false;
@@ -615,6 +621,58 @@ static void destroy_ds41_engine(Ds41TpuEngine &eng) {
 
 static coax_string coax_cstr(const char *s) {
     return coax_string{ s, s ? (int64_t)strlen(s) : 0 };
+}
+
+static size_t ds41_emit_ici_bcast_cb(uint8_t *out, size_t cap, int num_replicas, int chunk_u32) {
+    coax_v_u8 v = { out, (int64_t)cap };
+    coax_t_TpuEmitResult r = tpu_emit_ici_shard_bcast(v, (int64_t)num_replicas, (int64_t)chunk_u32);
+    return (r.status == COAX_TpuEmitStatus_ok) ? (size_t)r.written : 0u;
+}
+
+static size_t ds41_emit_ici_a2a_cb(uint8_t *out, size_t cap, int num_replicas, int elems_per_peer) {
+    coax_v_u8 v = { out, (int64_t)cap };
+    coax_t_TpuEmitResult r = tpu_emit_ici_expert_all_to_all(v, (int64_t)num_replicas, (int64_t)elems_per_peer);
+    return (r.status == COAX_TpuEmitStatus_ok) ? (size_t)r.written : 0u;
+}
+
+static PtStatus ds41_plan_shards_cb(int n_hosts, int local_devs_per_host, int tp_ways, int ep_ways,
+                                    const int64_t *shard_bytes, const uint8_t *shard_roles,
+                                    const int64_t *seed_host_bytes, size_t n_shards,
+                                    int64_t *out_owner_host, int64_t *out_host_bytes) {
+    coax_rv_s64 sb = { shard_bytes, (int64_t)n_shards };
+    coax_rv_u8  sr = { shard_roles, (int64_t)n_shards };
+    coax_rv_s64 seed = { seed_host_bytes, seed_host_bytes ? (int64_t)n_hosts : 0 };
+    coax_v_s64  ow = { out_owner_host, (int64_t)n_shards };
+    coax_v_s64  hb = { out_host_bytes, (int64_t)n_hosts };
+    coax_t_SpPlanStatus st = sp_plan_shards(
+        (int64_t)n_hosts, (int64_t)local_devs_per_host, (int64_t)tp_ways, (int64_t)ep_ways,
+        sb, sr, seed, ow, hb);
+    return (st == COAX_SpPlanStatus_ok) ? PT_OK : PT_ARGUMENT;
+}
+
+struct Ds41EngramBgTask {
+    const char *uri;
+    const char *bearer;
+    const PtDeepseekLoaderConfig *cfg;
+    int slot;
+    uint32_t bucket_mask;
+    int io_threads;
+    const uint32_t *token_map;
+    PtDeepseekEngramHost *out_eng;
+    PtStatus status;
+    double elapsed_s;
+    char err[512];
+};
+
+static void *ds41_engram_bg_main(void *varg) {
+    Ds41EngramBgTask *t = (Ds41EngramBgTask *)varg;
+    double t0 = now_ms();
+    t->err[0] = '\0';
+    t->status = pt_deepseek_engram_stream_bucket_subset(
+        t->uri, t->bearer, t->cfg, t->slot, t->bucket_mask, t->io_threads,
+        t->token_map, t->out_eng, nullptr, t->err, sizeof(t->err));
+    t->elapsed_s = (now_ms() - t0) * 1e-3;
+    return nullptr;
 }
 
 static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
@@ -747,7 +805,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
         fflush(stderr);
     }
 
-    {
+    if (!pt_gcs_is_remote_uri(eng.cfg.model_dir.c_str())) {
         FILE *ef = fopen((eng.cfg.model_dir + "/.ep_ways.tmp").c_str(), "w");
         if (ef) { fprintf(ef, "%lld\n", (long long)eng.gcfg.ep_ways); fclose(ef);
                   (void)rename((eng.cfg.model_dir + "/.ep_ways.tmp").c_str(), (eng.cfg.model_dir + "/.ep_ways").c_str()); }
@@ -794,6 +852,141 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
     pt_deepseek_v41_default_config(&lcfg);
     lcfg.n_layers = eng.gcfg.n_layers;
 
+    const double t_load_wall0 = now_ms();
+    char err_buf[512] = {0};
+    char gcs_tok[2048] = {0};
+    const char *bearer_ptr = nullptr;
+    if (strncmp(eng.cfg.model_dir.c_str(), "gs://", 5) == 0 ||
+        strncmp(eng.cfg.engram_shard47_path.c_str(), "gs://", 5) == 0 ||
+        strncmp(eng.cfg.engram_shard48_path.c_str(), "gs://", 5) == 0) {
+        if (pt_gcs_fetch_access_token(gcs_tok, sizeof(gcs_tok), err_buf, sizeof(err_buf)) != PT_OK) {
+            fprintf(stderr, "[psionic-deepseek-tpu] node %d GCS token fetch failed: %s\n",
+                    eng.cfg.node_id, err_buf);
+            return PT_ARGUMENT;
+        }
+        bearer_ptr = gcs_tok;
+    }
+
+    /* 1. Load compressed Engram token_map BEFORE starting concurrent Engram bucket streaming */
+    {
+        std::string map_path = !eng.cfg.engram_map_path.empty()
+            ? eng.cfg.engram_map_path
+            : (eng.cfg.model_dir + "/engram-map.u32");
+        if (pt_gcs_is_remote_uri(map_path.c_str())) {
+            uint8_t *mbuf = nullptr;
+            size_t mlen = 0;
+            if (pt_gcs_fetch_object_alloc(map_path.c_str(), bearer_ptr, 4, &mbuf, &mlen, err_buf, sizeof(err_buf)) == PT_OK &&
+                mbuf && mlen == (size_t)lcfg.vocab * sizeof(uint32_t)) {
+                eng.token_map = (uint32_t *)mbuf;
+            } else {
+                free(mbuf);
+                if (!eng.cfg.engram_map_path.empty()) {
+                    fprintf(stderr, "[psionic-deepseek-tpu] node %d remote token_map load failed: %s\n", eng.cfg.node_id, err_buf);
+                    return PT_ARGUMENT;
+                }
+            }
+        }
+        if (!eng.token_map) {
+            const char *fallbacks[4] = {
+                map_path.c_str(),
+                "/tmp/ds41_build/engram-map.u32",
+                "/tmp/engram-map.u32",
+                "psionic/fixtures/deepseek/engram-map.u32"
+            };
+            const char *chosen = nullptr;
+            for (int fi = 0; fi < 4; fi++) {
+                if (!pt_gcs_is_remote_uri(fallbacks[fi]) && access(fallbacks[fi], R_OK) == 0) {
+                    chosen = fallbacks[fi];
+                    break;
+                }
+            }
+            if (chosen || (!eng.cfg.engram_map_path.empty() && !pt_gcs_is_remote_uri(eng.cfg.engram_map_path.c_str()))) {
+                st = pt_deepseek_load_token_map_file(chosen ? chosen : eng.cfg.engram_map_path.c_str(),
+                                                     (size_t)lcfg.vocab, &eng.token_map, err_buf, sizeof(err_buf));
+                if (st != PT_OK) {
+                    fprintf(stderr, "[psionic-deepseek-tpu] node %d token_map load failed: %s\n", eng.cfg.node_id, err_buf);
+                    return st;
+                }
+            }
+        }
+        if (lcfg.engram_compressed_vocab > 0 && lcfg.engram_compressed_vocab < lcfg.vocab && !eng.token_map) {
+            fprintf(stderr, "[psionic-deepseek-tpu] node %d missing required Engram token_map (%s)\n",
+                    eng.cfg.node_id, map_path.c_str());
+            return PT_ARGUMENT;
+        }
+    }
+
+    const std::string s47 = !eng.cfg.engram_shard47_path.empty()
+        ? eng.cfg.engram_shard47_path : (eng.cfg.model_dir + "/model-00047-of-00048.safetensors");
+    const std::string s48 = !eng.cfg.engram_shard48_path.empty()
+        ? eng.cfg.engram_shard48_path : (eng.cfg.model_dir + "/model-00048-of-00048.safetensors");
+
+    const bool remote_eng = pt_gcs_is_remote_uri(s47.c_str()) || pt_gcs_is_remote_uri(s48.c_str());
+    const bool want_sharded_eng = (eng.cfg.sharded_engram > 0) ||
+        (eng.cfg.sharded_engram < 0 && eng.cfg.num_nodes >= 2 && eng.gcfg.engram_ici_sum && remote_eng);
+
+    int64_t eng_host_load[64] = {0};
+    uint32_t my_eng_mask[2] = {0, 0};
+    pthread_t eng_threads[2];
+    bool eng_thread_started[2] = {false, false};
+    Ds41EngramBgTask eng_tasks[2];
+    memset(eng_tasks, 0, sizeof(eng_tasks));
+
+    if (want_sharded_eng && eng.cfg.num_nodes >= 1) {
+        eng.sharded_engram = true;
+        int64_t primes[2][24], offsets[2][24], erows[2];
+        st = pt_deepseek_engram_derive_layout(&lcfg, primes, offsets, erows);
+        if (st != PT_OK) return st;
+
+        for (int slot = 0; slot < 2; slot++) {
+            int req_layer = (slot == 0) ? 1 : 14;
+            if (eng.gcfg.n_layers <= req_layer) continue;
+            int64_t b_owners[24] = {0};
+            coax_rv_s64 br_v = { primes[slot], 24 };
+            coax_v_s64  bo_v = { b_owners, 24 };
+            coax_v_s64  hl_v = { eng_host_load, (int64_t)eng.cfg.num_nodes };
+            if (sp_plan_engram_buckets((int64_t)eng.cfg.num_nodes, (int64_t)slot,
+                                       br_v, 264, bo_v, hl_v) != COAX_SpPlanStatus_ok) {
+                fprintf(stderr, "[psionic-deepseek-tpu] sp_plan_engram_buckets failed on slot %d\n", slot);
+                return PT_ARGUMENT;
+            }
+            for (int b = 0; b < 24; b++) {
+                if (b_owners[b] == (int64_t)eng.cfg.node_id) {
+                    my_eng_mask[slot] |= (1u << b);
+                }
+            }
+            if (my_eng_mask[slot] != 0u) {
+                memset(&eng.eng_shard[slot], 0, sizeof(eng.eng_shard[slot]));
+                eng.eng_shard[slot].fd = -1;
+                memset(&eng.eng_host[slot], 0, sizeof(eng.eng_host[slot]));
+                eng_tasks[slot].uri = (slot == 0) ? s47.c_str() : s48.c_str();
+                eng_tasks[slot].bearer = bearer_ptr;
+                eng_tasks[slot].cfg = &lcfg;
+                eng_tasks[slot].slot = slot;
+                eng_tasks[slot].bucket_mask = my_eng_mask[slot];
+                eng_tasks[slot].io_threads = std::max(4, eng.cfg.io_threads / 3);
+                eng_tasks[slot].token_map = eng.token_map;
+                eng_tasks[slot].out_eng = &eng.eng_host[slot];
+                if (pthread_create(&eng_threads[slot], nullptr, ds41_engram_bg_main, &eng_tasks[slot]) != 0) {
+                    for (int k = 0; k < slot; k++) {
+                        if (eng_thread_started[k]) (void)pthread_join(eng_threads[k], nullptr);
+                    }
+                    return PT_DEVICE;
+                }
+                eng_thread_started[slot] = true;
+            }
+        }
+    }
+
+    /* 2. Disjoint multi-host backbone shard streaming + TPU ICI weight distribution */
+    PtDeepseekDistCoaxOps coax_ops;
+    memset(&coax_ops, 0, sizeof(coax_ops));
+    coax_ops.emit_ici_bcast = ds41_emit_ici_bcast_cb;
+    coax_ops.emit_ici_all_to_all = ds41_emit_ici_a2a_cb;
+    coax_ops.plan_shards = ds41_plan_shards_cb;
+    coax_ops.device_ids = topo_ptr;
+    coax_ops.num_device_ids = topo_n;
+
     PtDeepseekTpuLoadOptions lopts;
     memset(&lopts, 0, sizeof(lopts));
     lopts.tp_ways = (int)eng.gcfg.tp_ways;
@@ -808,9 +1001,36 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
     lopts.num_param_layouts = n_lay;
     lopts.eng_proj_shard_path = eng.cfg.eng_proj_shard_path.empty() ? nullptr : eng.cfg.eng_proj_shard_path.c_str();
     lopts.bf16_dense = eng.gcfg.bf16_dense;
+    lopts.node_id = eng.cfg.node_id;
+    lopts.num_nodes = eng.cfg.num_nodes;
+    lopts.io_threads = (eng_thread_started[0] || eng_thread_started[1])
+                           ? std::max(12, (eng.cfg.io_threads * 3) / 4)
+                           : eng.cfg.io_threads;
+    lopts.bearer_token = bearer_ptr;
+    lopts.seed_host_bytes = eng.sharded_engram ? eng_host_load : nullptr;
+    lopts.coax_ops = &coax_ops;
 
-    char err_buf[512] = {0};
     st = pt_deepseek_tpu_stream_load(eng.cfg.model_dir.c_str(), &lcfg, &lopts, &eng.weights, err_buf, sizeof(err_buf));
+
+    /* Join concurrent Host Engram bucket reader threads before checking status */
+    for (int slot = 0; slot < 2; slot++) {
+        if (eng_thread_started[slot]) {
+            (void)pthread_join(eng_threads[slot], nullptr);
+            if (eng_tasks[slot].status == PT_OK) {
+                eng.has_eng_slot[slot] = true;
+                fprintf(stderr,
+                        "[psionic-deepseek-tpu] node %d streamed Host Engram slot %d mask=0x%06x (%.2f GiB, 0 B TPU HBM) in %.2fs\n",
+                        eng.cfg.node_id, slot, my_eng_mask[slot],
+                        (double)eng_host_load[eng.cfg.node_id] / (1024.0 * 1024.0 * 1024.0),
+                        eng_tasks[slot].elapsed_s);
+                fflush(stderr);
+            } else if (st == PT_OK) {
+                st = eng_tasks[slot].status;
+                snprintf(err_buf, sizeof(err_buf), "Engram slot %d stream failed: %s", slot, eng_tasks[slot].err);
+            }
+        }
+    }
+
     if (st != PT_OK) {
         fprintf(stderr, "[psionic-deepseek-tpu] node %d stream_load failed (%d): %s\n",
                 eng.cfg.node_id, (int)st, err_buf);
@@ -825,7 +1045,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             eng.weights.load_seconds, (double)hbm_used / (1024.0 * 1024.0 * 1024.0),
             (double)hbm_lim / (1024.0 * 1024.0 * 1024.0));
     fflush(stderr);
-    {
+    if (!pt_gcs_is_remote_uri(eng.cfg.model_dir.c_str())) {
         std::string uf_tmp = eng.cfg.model_dir + "/.hbm_uploaded.tmp";
         std::string uf_dst = eng.cfg.model_dir + "/.hbm_uploaded";
         FILE *uf = fopen(uf_tmp.c_str(), "w");
@@ -836,62 +1056,65 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
         }
     }
 
-    std::string map_path = !eng.cfg.engram_map_path.empty()
-        ? eng.cfg.engram_map_path
-        : (eng.cfg.model_dir + "/engram-map.u32");
-    if (eng.cfg.engram_map_path.empty() && access(map_path.c_str(), R_OK) != 0 &&
-        access("/tmp/ds41_build/engram-map.u32", R_OK) == 0) {
-        map_path = "/tmp/ds41_build/engram-map.u32";
-    }
-    if (access(map_path.c_str(), R_OK) == 0 || !eng.cfg.engram_map_path.empty()) {
-        st = pt_deepseek_load_token_map_file(map_path.c_str(), (size_t)lcfg.vocab, &eng.token_map, err_buf, sizeof(err_buf));
-        if (st != PT_OK) {
-            fprintf(stderr, "[psionic-deepseek-tpu] node %d token_map load failed: %s\n", eng.cfg.node_id, err_buf);
-            return st;
+    if (!eng.sharded_engram) {
+        eng.eng_owner_node[0] = 0;
+        eng.eng_owner_node[1] = (eng.cfg.num_nodes > 1) ? 1 : 0;
+        for (int slot = 0; slot < 2; slot++) {
+            int req_layer = (slot == 0) ? 1 : 14;
+            if (eng.gcfg.n_layers <= req_layer || eng.cfg.node_id != eng.eng_owner_node[slot]) continue;
+            const std::string &spath = (slot == 0) ? s47 : s48;
+            memset(&eng.eng_shard[slot], 0, sizeof(eng.eng_shard[slot]));
+            memset(&eng.eng_host[slot], 0, sizeof(eng.eng_host[slot]));
+            if (pt_gcs_is_remote_uri(spath.c_str())) {
+                st = pt_deepseek_engram_stream_bucket_subset(
+                    spath.c_str(), bearer_ptr, &lcfg, slot, 0x00FFFFFFu, eng.cfg.io_threads,
+                    eng.token_map, &eng.eng_host[slot], nullptr, err_buf, sizeof(err_buf));
+                eng.eng_shard[slot].fd = -1;
+            } else {
+                st = pt_deepseek_engram_open_single_shard(
+                    spath.c_str(), &lcfg, slot, eng.token_map,
+                    &eng.eng_shard[slot], &eng.eng_host[slot], err_buf, sizeof(err_buf));
+            }
+            if (st != PT_OK) {
+                fprintf(stderr, "[psionic-deepseek-tpu] node %d open Engram slot %d (%s) failed: %s\n",
+                        eng.cfg.node_id, slot, spath.c_str(), err_buf);
+                return st;
+            }
+            eng.has_eng_slot[slot] = true;
+            fprintf(stderr, "[psionic-deepseek-tpu] node %d bound Host Engram slot %d (layer %d, %.2f GiB, 0 B TPU HBM)\n",
+                    eng.cfg.node_id, slot, req_layer,
+                    (double)eng.eng_shard[slot].file_size / (1024.0 * 1024.0 * 1024.0));
+            fflush(stderr);
         }
-    }
-    if (lcfg.engram_compressed_vocab > 0 && lcfg.engram_compressed_vocab < lcfg.vocab && !eng.token_map) {
-        fprintf(stderr, "[psionic-deepseek-tpu] node %d missing required Engram token_map (%s)\n",
-                eng.cfg.node_id, map_path.c_str());
-        return PT_ARGUMENT;
-    }
-
-    eng.eng_owner_node[0] = 0;
-    eng.eng_owner_node[1] = (eng.cfg.num_nodes > 1) ? 1 : 0;
-    const std::string s47 = !eng.cfg.engram_shard47_path.empty()
-        ? eng.cfg.engram_shard47_path : (eng.cfg.model_dir + "/model-00047-of-00048.safetensors");
-    const std::string s48 = !eng.cfg.engram_shard48_path.empty()
-        ? eng.cfg.engram_shard48_path : (eng.cfg.model_dir + "/model-00048-of-00048.safetensors");
-
-    for (int slot = 0; slot < 2; slot++) {
-        int req_layer = (slot == 0) ? 1 : 14;
-        if (eng.gcfg.n_layers <= req_layer || eng.cfg.node_id != eng.eng_owner_node[slot]) continue;
-        const std::string &spath = (slot == 0) ? s47 : s48;
-        memset(&eng.eng_shard[slot], 0, sizeof(eng.eng_shard[slot]));
-        memset(&eng.eng_host[slot], 0, sizeof(eng.eng_host[slot]));
-        st = pt_deepseek_engram_open_single_shard(
-            spath.c_str(), &lcfg, slot, eng.token_map,
-            &eng.eng_shard[slot], &eng.eng_host[slot], err_buf, sizeof(err_buf));
-        if (st != PT_OK) {
-            fprintf(stderr, "[psionic-deepseek-tpu] node %d open Engram slot %d (%s) failed: %s\n",
-                    eng.cfg.node_id, slot, spath.c_str(), err_buf);
-            return st;
-        }
-        eng.has_eng_slot[slot] = true;
-        fprintf(stderr, "[psionic-deepseek-tpu] node %d mmap'd Host Engram slot %d (layer %d, %.2f GiB, 0 B TPU HBM)\n",
-                eng.cfg.node_id, slot, req_layer,
-                (double)eng.eng_shard[slot].file_size / (1024.0 * 1024.0 * 1024.0));
-        fflush(stderr);
     }
 
     {
         std::string tok_path = !eng.cfg.tokenizer_path.empty()
             ? eng.cfg.tokenizer_path : (eng.cfg.model_dir + "/tokenizer.json");
-        if (eng.cfg.tokenizer_path.empty() && access(tok_path.c_str(), R_OK) != 0 &&
-            access("/tmp/ds41_build/tokenizer.json", R_OK) == 0) {
+        std::string tmp_tok_file;
+        if (pt_gcs_is_remote_uri(tok_path.c_str())) {
+            uint8_t *tbuf = nullptr;
+            size_t tlen = 0;
+            if (pt_gcs_fetch_object_alloc(tok_path.c_str(), bearer_ptr, 4, &tbuf, &tlen, err_buf, sizeof(err_buf)) != PT_OK || !tbuf) {
+                free(tbuf);
+                fprintf(stderr, "[psionic-deepseek-tpu] node %d remote tokenizer fetch failed: %s\n",
+                        eng.cfg.node_id, err_buf);
+                return PT_ARGUMENT;
+            }
+            char tp[128];
+            snprintf(tp, sizeof(tp), "/tmp/ds41_tok_%d_%ld.json", eng.cfg.node_id, (long)getpid());
+            tmp_tok_file = tp;
+            bool wok = write_file_atomic(tmp_tok_file, tbuf, tlen);
+            free(tbuf);
+            if (!wok) return PT_DEVICE;
+            tok_path = tmp_tok_file;
+        } else if (eng.cfg.tokenizer_path.empty() && access(tok_path.c_str(), R_OK) != 0 &&
+                   access("/tmp/ds41_build/tokenizer.json", R_OK) == 0) {
             tok_path = "/tmp/ds41_build/tokenizer.json";
         }
-        if (!eng.tok.load(tok_path.c_str())) {
+        bool tok_ok = eng.tok.load(tok_path.c_str());
+        if (!tmp_tok_file.empty()) (void)unlink(tmp_tok_file.c_str());
+        if (!tok_ok) {
             fprintf(stderr, "[psionic-deepseek-tpu] node %d failed loading tokenizer from %s\n",
                     eng.cfg.node_id, tok_path.c_str());
             return PT_ARGUMENT;
@@ -919,7 +1142,8 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
             }
             int32_t all_go = 1;
             if (pt_coord_put("ds41_all_ready", &all_go, sizeof(all_go)) != PT_OK) return PT_DEVICE;
-            fprintf(stderr, "[psionic-deepseek-tpu] all %d nodes ready!\n", eng.cfg.num_nodes);
+            fprintf(stderr, "[psionic-deepseek-tpu] all %d nodes ready! (cold_load_to_ready_s=%.2fs)\n",
+                    eng.cfg.num_nodes, (now_ms() - t_load_wall0) * 1e-3);
             fflush(stderr);
         } else {
             void *val = nullptr;
@@ -1267,7 +1491,8 @@ static PtStatus gather_distributed_engram(
     for (int s = 0; s < 2; s++) {
         int req_layer = (s == 0) ? 1 : 14;
         if (eng.gcfg.n_layers <= req_layer) continue;
-        if (eng.cfg.node_id == eng.eng_owner_node[s] && !(s == 0 && stop_flag_inout != 0)) {
+        bool own_s = eng.sharded_engram ? eng.has_eng_slot[s] : (eng.cfg.node_id == eng.eng_owner_node[s]);
+        if (own_s && !(s == 0 && stop_flag_inout != 0)) {
             if (!eng.has_eng_slot[s]) return PT_ARGUMENT;
             if (!built_ng) { build_ngram_b4_range(all_toks, start_pos, count, ng_b4); built_ng = true; }
             PtStatus gst = pt_deepseek_engram_gather_all_orders_host(
@@ -1751,6 +1976,37 @@ static int run_http_server(Ds41TpuEngine &eng) {
             continue;
         }
 
+        if (hreq.method == "GET" && hreq.path.compare(0, 16, "/v1/swarm/shard/") == 0) {
+            std::string sname = hreq.path.substr(16);
+            if (sname.empty() || sname.find("..") != std::string::npos || sname.find('/') != std::string::npos ||
+                sname.size() < 13 || sname.compare(sname.size() - 12, 12, ".safetensors") != 0 ||
+                eng.cfg.model_dir.empty() || pt_gcs_is_remote_uri(eng.cfg.model_dir.c_str())) {
+                http_send_json(cfd, 404, "Not Found", "{\"error\":{\"message\":\"Shard not available locally\"}}");
+                close(cfd);
+                continue;
+            }
+            std::string spath = eng.cfg.model_dir + "/" + sname;
+            int sfd = open(spath.c_str(), O_RDONLY);
+            struct stat sst;
+            if (sfd < 0 || fstat(sfd, &sst) != 0 || sst.st_size <= 0) {
+                if (sfd >= 0) close(sfd);
+                http_send_json(cfd, 404, "Not Found", "{\"error\":{\"message\":\"Shard file not found\"}}");
+                close(cfd);
+                continue;
+            }
+            void *smap = mmap(nullptr, (size_t)sst.st_size, PROT_READ, MAP_PRIVATE, sfd, 0);
+            close(sfd);
+            if (smap == MAP_FAILED) {
+                http_send_json(cfd, 500, "Internal Server Error", "{\"error\":{\"message\":\"Shard mmap failed\"}}");
+                close(cfd);
+                continue;
+            }
+            (void)pt_peer_seed_serve_http_range(cfd, hreq.raw_headers.c_str(), (const uint8_t *)smap, (size_t)sst.st_size);
+            munmap(smap, (size_t)sst.st_size);
+            close(cfd);
+            continue;
+        }
+
         if (hreq.method == "GET" && hreq.path == "/v1/pylon/beacon") {
             int64_t now_u = (int64_t)time(nullptr);
             TpuPylonTelemetryCfg bcfg = make_pylon_cfg(eng, (int64_t)req_seq, 0);
@@ -2166,6 +2422,9 @@ int main(int argc, char **argv) {
         else if (a == "--bf16-dense") cfg.bf16_dense = true;
         else if (a == "--no-engram-ici-sum") cfg.engram_ici_sum = false;
         else if (a == "--engram-ici-sum") cfg.engram_ici_sum = true;
+        else if (a == "--sharded-engram") cfg.sharded_engram = 1;
+        else if (a == "--no-sharded-engram") cfg.sharded_engram = 0;
+        else if (a == "--io-threads" && need(1)) cfg.io_threads = atoi(argv[++i]);
         else if (a == "--cache-dir" && need(1)) cfg.cache_dir = argv[++i];
         else if (a == "--no-cache") cfg.use_cache = false;
         else if (a == "--tp" && need(1)) cfg.tp_ways = atoi(argv[++i]);
