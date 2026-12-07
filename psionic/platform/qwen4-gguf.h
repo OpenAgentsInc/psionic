@@ -491,20 +491,24 @@ int qwen4_gguf_inspect_file(const char *path, Qwen4GgufInspect *out);
    for direct F32 execution on existing Metal/CUDA matvec & MMA kernels without mutating base weights. */
 typedef struct {
     char     target_name[128];    /* Canonical GGUF weight name, e.g. "output.weight" or "blk.3.attn_q.weight" */
+    int      ndims;               /* 2 for dense/trunk/shared, 3 for stacked 3D routed MoE experts */
+    int      n_experts;           /* 1 for 2D, 256 (hp.n_expert) for 3D routed MoE experts */
     int      in_dim;              /* cols */
     int      out_dim;             /* rows */
     int      rank;                /* raw rank r >= 1 */
     int      rank_pad;            /* ((r + 31) / 32) * 32 */
-    float   *a_pad;               /* [rank_pad * in_dim] F32 row-major */
-    float   *b_pad;               /* [out_dim * rank_pad] F32 row-major, pre-scaled by user_scale * (alpha / r) */
+    float   *a_pad;               /* [n_experts * rank_pad * in_dim] F32 row-major */
+    float   *b_pad;               /* [n_experts * out_dim * rank_pad] F32 row-major, pre-scaled by user_scale * (alpha / r) */
 } Qwen4LoraPair;
 
 typedef struct {
     char           path[1024];
     float          alpha;
+    float          alpha_exp;
     float          user_scale;
     Qwen4LoraPair *pairs;
     int            n_pairs;
+    int            skipped_mtp_pairs;
     int            max_rank_pad;
     uint64_t       total_gpu_bytes;
 } Qwen4LoraAdapter;

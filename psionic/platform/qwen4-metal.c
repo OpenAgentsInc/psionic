@@ -374,6 +374,8 @@ enum {
     K_REPACK_Q6K_Q4S4,
     K_P16_Q6S4_Q8,
     K_MOE_DN_Q6S4_Q8,
+    K_MOE_LORA_A,
+    K_MOE_LORA_B,
     K_COUNT
 };
 
@@ -534,7 +536,9 @@ static const char *const g_kernel_names[K_COUNT] = {
     "q4k_qsa_prep_bf16",
     "q4k_repack_q6k_q4s4",
     "q4k_proj16_q6s4_q8",
-    "q4k_moe_dn_q6s4_q8"
+    "q4k_moe_dn_q6s4_q8",
+    "q4k_moe_lora_a",
+    "q4k_moe_lora_b"
 };
 
 typedef struct {
@@ -1562,8 +1566,13 @@ static int fill_f32_vec(Qwen4Session *s, const Qwen4Tensor *t, size_t *cursor, Q
 
 typedef struct {
     const Q4GpuWeight *target;
-    Q4GpuWeight        w_a; /* [r_pad, cols] F32 */
-    Q4GpuWeight        w_b; /* [rows, r_pad] F32 pre-scaled */
+    Q4GpuWeight        w_a; /* [r_pad, cols] (2D) or [n_experts, r_pad, cols] (3D) F32 */
+    Q4GpuWeight        w_b; /* [rows, r_pad] (2D) or [n_experts, rows, r_pad] (3D) F32 pre-scaled */
+    int                ndims;
+    int                n_experts;
+    int                in_dim;
+    int                out_dim;
+    int                rank_pad;
 } Q4MetalLoraBind;
 
 static PmStatus q4_launch(Qwen4Session *s, PmBatch b, PmKernel k,
@@ -1892,7 +1901,7 @@ static PmStatus encode_linear(Qwen4Session *s, PmBatch b, const Q4GpuWeight *w,
 
     const Q4MetalLoraBind *binds = (const Q4MetalLoraBind *)s->lora_binds;
     for (int i = 0; i < s->n_lora_binds; i++) {
-        if (binds[i].target == w) {
+        if (binds[i].target == w && binds[i].ndims == 2) {
             s->lora_in_dispatch = 1;
             pm_barrier(b);
             st = encode_linear_raw(s, b, &binds[i].w_a, x_buf, x_off, s->lora_r_buf, 0, n_tok, 0);
@@ -2059,7 +2068,7 @@ static PmStatus encode_hc_mix(Qwen4Session *s, PmBatch b, int n_tok,
         pm_barrier(b);
     }
 
-    int fast_q8s_pair = (n_tok <= 8 && lowrank == 256 && hc == 4 &&
+    int fast_q8s_pair = (s->n_lora_binds == 0 && n_tok <= 8 && lowrank == 256 && hc == 4 &&
                          w_dn_q8 && w_dn_q8->present && w_dn_q8->type == QWEN4_INTERNAL_Q8S &&
                          !(has_inject && (!w_down_inject || !w_down_inject->present)) &&
                          w_up && w_up->present && w_up->type == QWEN4_INTERNAL_Q8S);
@@ -2810,6 +2819,51 @@ static PmStatus encode_ple_subblock(Qwen4Session *s, PmBatch b, const Q4LayerGpu
     return PM_OK;
 }
 
+static const Q4MetalLoraBind *find_metal_moe_lora_bind(const Qwen4Session *s, const Q4GpuWeight *w) {
+    if (!s || s->n_lora_binds <= 0 || !s->lora_binds || !s->lora_r_buf || !w || !w->present) return NULL;
+    const Q4MetalLoraBind *binds = (const Q4MetalLoraBind *)s->lora_binds;
+    for (int i = 0; i < s->n_lora_binds; i++) {
+        if (binds[i].target == w && binds[i].ndims == 3) return &binds[i];
+    }
+    return NULL;
+}
+
+static PmStatus encode_moe_lora_3d(Qwen4Session *s, PmBatch b, const Q4MetalLoraBind *bd,
+                                   int total_slots, int use_gather_tok, int use_scatter_slot,
+                                   PmBuffer x_buf, int64_t x_cnt,
+                                   PmBuffer y_buf, int64_t y_cnt) {
+    if (!bd || total_slots <= 0) return PM_OK;
+    int64_t r_cnt = (int64_t)total_slots * (int64_t)bd->rank_pad;
+    int64_t r_tiles = (bd->rank_pad + 3) / 4;
+    pm_barrier(b);
+    PmArg a_la[10] = {
+        arg_i(total_slots), arg_i(bd->rank_pad), arg_i(bd->in_dim), arg_i(use_gather_tok),
+        arg_v32(s->route_ids, 0, total_slots),
+        arg_v32(s->scatter_slot, 0, total_slots),
+        arg_v32(s->gather_tok, 0, total_slots),
+        arg_v32(bd->w_a.buf, bd->w_a.byte_off, bd->w_a.nbytes / 4),
+        arg_v32(x_buf, 0, x_cnt),
+        arg_v32(s->lora_r_buf, 0, r_cnt)
+    };
+    PmStatus st = pm_launch(b, s->kernels[K_MOE_LORA_A], (int64_t)total_slots * r_tiles, 128, 128, a_la, 10);
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+
+    int64_t o_tiles = (bd->out_dim + 127) / 128;
+    PmArg a_lb[9] = {
+        arg_i(total_slots), arg_i(bd->out_dim), arg_i(bd->rank_pad), arg_i(use_scatter_slot),
+        arg_v32(s->route_ids, 0, total_slots),
+        arg_v32(s->scatter_slot, 0, total_slots),
+        arg_v32(bd->w_b.buf, bd->w_b.byte_off, bd->w_b.nbytes / 4),
+        arg_v32(s->lora_r_buf, 0, r_cnt),
+        arg_v32(y_buf, 0, y_cnt)
+    };
+    st = pm_launch(b, s->kernels[K_MOE_LORA_B], (int64_t)total_slots * o_tiles, 128, 128, a_lb, 9);
+    if (st != PM_OK) return st;
+    pm_barrier(b);
+    return PM_OK;
+}
+
 static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L, int il, int n_tok,
                                  PmBuffer res_hc_buf, int64_t res_hc_off,
                                  const Q4F32Vec *opt_next_norm, int norm_last_only,
@@ -2824,6 +2878,10 @@ static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     const int total_slots = n_tok * n_used;
     const int sh_tot = n_tok * n_ff_sh;
     PmStatus st;
+    const Q4MetalLoraBind *b_gate = find_metal_moe_lora_bind(s, &L->ffn_gate_exps);
+    const Q4MetalLoraBind *b_up   = find_metal_moe_lora_bind(s, &L->ffn_up_exps);
+    const Q4MetalLoraBind *b_down = find_metal_moe_lora_bind(s, &L->ffn_down_exps);
+    const int has_moe_lora = (b_gate != NULL || b_up != NULL || b_down != NULL);
 
     s->shexp_q8_ntok = 0;
     int use_merged_rt = (s->n_lora_binds == 0 && n_tok <= 8 && L->ffn_gate_inp_merged.present &&
@@ -3163,7 +3221,7 @@ static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
         }
         if (st != PM_OK) return st;
         pm_barrier(b);
-    } else if (n_tok <= 8 && n_used == 8) {
+    } else if (!has_moe_lora && n_tok <= 8 && n_used == 8) {
         /* Fallback universal <=8 path for exotic quantizations */
         PmArg a_rp[16] = {
             arg_i(n_tok), arg_i(dim), arg_i(n_used), arg_i(n_ff_exp), arg_i(dim), arg_f(scale),
@@ -3360,6 +3418,19 @@ static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
             pm_barrier(b);
 
             int64_t hid_elems = (int64_t)total_slots * n_ff_exp;
+            if (b_gate) {
+                st = encode_moe_lora_3d(s, b, b_gate, total_slots, 1, 0,
+                                        s->cur_x_buf, (int64_t)n_tok * dim,
+                                        s->moe_gate_grp, hid_elems);
+                if (st != PM_OK) return st;
+            }
+            if (b_up) {
+                st = encode_moe_lora_3d(s, b, b_up, total_slots, 1, 0,
+                                        s->cur_x_buf, (int64_t)n_tok * dim,
+                                        s->moe_swiglu_grp, hid_elems);
+                if (st != PM_OK) return st;
+            }
+
             PmArg a_swb[4] = {
                 arg_i((int)hid_elems),
                 arg_v32(s->moe_gate_grp, 0, hid_elems),
@@ -3369,6 +3440,17 @@ static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
             st = pm_launch(b, s->kernels[K_MOE_SWIGLU_BF16], (hid_elems + 1023) / 1024, 256, 256, a_swb, 4);
             if (st != PM_OK) return st;
             pm_barrier(b);
+            if (b_down) {
+                PmArg a_swf[4] = {
+                    arg_i((int)hid_elems),
+                    arg_v32(s->moe_gate_grp, 0, hid_elems),
+                    arg_v32(s->moe_swiglu_grp, 0, hid_elems),
+                    arg_v32(s->moe_swiglu_grp, 0, hid_elems)
+                };
+                st = pm_launch(b, s->kernels[K_SWIGLU], (hid_elems + 255) / 256, 256, 256, a_swf, 4);
+                if (st != PM_OK) return st;
+                pm_barrier(b);
+            }
 
             PmArg a_md[8] = {
                 arg_i(dim), arg_i(n_ff_exp),
@@ -3384,6 +3466,13 @@ static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
             st = pm_launch_indirect(b, s->kernels[k_d], max_dn_mm, s->indirect_buf, ind_dn, moe_lanes, a_md, 8);
             if (st != PM_OK) return st;
             pm_barrier(b);
+
+            if (b_down) {
+                st = encode_moe_lora_3d(s, b, b_down, total_slots, 0, 0,
+                                        s->moe_swiglu_grp, hid_elems,
+                                        s->moe_slot_out, (int64_t)total_slots * dim);
+                if (st != PM_OK) return st;
+            }
 
             if ((opt_next_norm || copy_h_mode != 0) && dim == 2048 && hc == 4) {
                 const int do_norm = (opt_next_norm && opt_next_norm->present) ? 1 : 0;
@@ -3455,9 +3544,15 @@ static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
         st = pm_launch_indirect(b, s->kernels[K_MOE_MMA], max_gu_mma, s->indirect_buf, 24, 128, a_mg, 13);
         if (st != PM_OK) return st;
         pm_barrier(b);
+        if (b_gate) {
+            st = encode_moe_lora_3d(s, b, b_gate, total_slots, 1, 0,
+                                    s->cur_x_buf, (int64_t)n_tok * dim,
+                                    s->moe_gate_grp, (int64_t)total_slots * n_ff_exp);
+            if (st != PM_OK) return st;
+        }
 
         PmArg a_mu[13] = {
-            arg_i(1), arg_i(L->ffn_up_exps.type), arg_i(n_ff_exp), arg_i(dim),
+            arg_i(b_up ? 0 : 1), arg_i(L->ffn_up_exps.type), arg_i(n_ff_exp), arg_i(dim),
             arg_v32(s->mma_tiles, 0, 1024),
             arg_v32(s->exp_cnt, 0, 256),
             arg_v32(s->exp_off, 0, 256),
@@ -3471,6 +3566,22 @@ static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
         st = pm_launch_indirect(b, s->kernels[K_MOE_MMA], max_gu_mma, s->indirect_buf, 24, 128, a_mu, 13);
         if (st != PM_OK) return st;
         pm_barrier(b);
+        if (b_up) {
+            int64_t hid_elems = (int64_t)total_slots * n_ff_exp;
+            st = encode_moe_lora_3d(s, b, b_up, total_slots, 1, 0,
+                                    s->cur_x_buf, (int64_t)n_tok * dim,
+                                    s->moe_swiglu_grp, hid_elems);
+            if (st != PM_OK) return st;
+            PmArg a_swf[4] = {
+                arg_i((int)hid_elems),
+                arg_v32(s->moe_gate_grp, 0, hid_elems),
+                arg_v32(s->moe_swiglu_grp, 0, hid_elems),
+                arg_v32(s->moe_swiglu_grp, 0, hid_elems)
+            };
+            st = pm_launch(b, s->kernels[K_SWIGLU], (hid_elems + 255) / 256, 256, 256, a_swf, 4);
+            if (st != PM_OK) return st;
+            pm_barrier(b);
+        }
 
         int max_dn_mma = max_mma_tiles * ((dim + 31) / 32);
         PmArg a_md[13] = {
@@ -3488,6 +3599,12 @@ static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
         st = pm_launch_indirect(b, s->kernels[K_MOE_MMA], max_dn_mma, s->indirect_buf, 36, 128, a_md, 13);
         if (st != PM_OK) return st;
         pm_barrier(b);
+        if (b_down) {
+            st = encode_moe_lora_3d(s, b, b_down, total_slots, 0, 1,
+                                    s->moe_swiglu_grp, (int64_t)total_slots * n_ff_exp,
+                                    s->moe_slot_out, (int64_t)total_slots * dim);
+            if (st != PM_OK) return st;
+        }
     }
 
     /* Wave M5: Fused MoE combine + HC stream injection + optional h_copy + next sublayer's HC RMSNorm! */
@@ -8375,6 +8492,9 @@ static const Q4GpuWeight *resolve_metal_lora_target(const Qwen4Session *s, const
     else if (strcmp(rest, "ple_key.weight") == 0)             return &L->ple_key;
     else if (strcmp(rest, "ple_value.weight") == 0)           return &L->ple_value;
     else if (strcmp(rest, "ffn_gate_inp.weight") == 0)        return L->ffn_gate_inp_bf16.present ? &L->ffn_gate_inp_bf16 : &L->ffn_gate_inp;
+    else if (strcmp(rest, "ffn_gate_exps.weight") == 0)       return &L->ffn_gate_exps;
+    else if (strcmp(rest, "ffn_up_exps.weight") == 0)         return &L->ffn_up_exps;
+    else if (strcmp(rest, "ffn_down_exps.weight") == 0)       return &L->ffn_down_exps;
     else if (strcmp(rest, "ffn_gate_shexp.weight") == 0)      return &L->ffn_gate_shexp;
     else if (strcmp(rest, "ffn_up_shexp.weight") == 0)        return &L->ffn_up_shexp;
     else if (strcmp(rest, "ffn_down_shexp.weight") == 0)      return &L->ffn_down_shexp;
@@ -8424,23 +8544,31 @@ int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *
 
     size_t total_w_bytes = 0;
     for (int i = 0; i < ad.n_pairs; i++) {
-        const Q4GpuWeight *tgt = resolve_metal_lora_target(s, ad.pairs[i].target_name);
-        if (!tgt || !tgt->present || tgt->cols != ad.pairs[i].in_dim || tgt->rows != ad.pairs[i].out_dim) {
+        const Qwen4LoraPair *p = &ad.pairs[i];
+        const Q4GpuWeight *tgt = resolve_metal_lora_target(s, p->target_name);
+        if (!tgt || !tgt->present || tgt->cols != p->in_dim || tgt->rows != p->out_dim ||
+            (p->ndims == 3 && p->n_experts != (int)s->gguf.hp.n_expert)) {
             free(binds);
             qwen4_lora_free(&ad);
             if (err && err_bytes > 0) {
                 snprintf(err, err_bytes, "LoRA target '%s' could not bind to active Metal weight",
-                         ad.pairs[i].target_name);
+                         p->target_name);
             }
             return -1;
         }
         binds[i].target = tgt;
-        size_t ab = ((size_t)ad.pairs[i].rank_pad * (size_t)ad.pairs[i].in_dim * sizeof(float) + 255u) & ~(size_t)255u;
-        size_t bb = ((size_t)ad.pairs[i].out_dim * (size_t)ad.pairs[i].rank_pad * sizeof(float) + 255u) & ~(size_t)255u;
+        binds[i].ndims = p->ndims;
+        binds[i].n_experts = p->n_experts;
+        binds[i].in_dim = p->in_dim;
+        binds[i].out_dim = p->out_dim;
+        binds[i].rank_pad = p->rank_pad;
+        size_t n_exp = (p->ndims == 3) ? (size_t)p->n_experts : 1u;
+        size_t ab = (n_exp * (size_t)p->rank_pad * (size_t)p->in_dim * sizeof(float) + 255u) & ~(size_t)255u;
+        size_t bb = (n_exp * (size_t)p->out_dim * (size_t)p->rank_pad * sizeof(float) + 255u) & ~(size_t)255u;
         total_w_bytes += ab + bb;
     }
 
-    size_t r_scr_bytes = (size_t)(QWEN4_PREFILL_CHUNK * 4) * (size_t)ad.max_rank_pad * sizeof(float);
+    size_t r_scr_bytes = (size_t)(QWEN4_PREFILL_CHUNK * 8) * (size_t)ad.max_rank_pad * sizeof(float);
     PmBuffer w_buf = NULL, r_buf = NULL;
     if (pm_alloc(total_w_bytes, &w_buf) != PM_OK || pm_alloc(r_scr_bytes, &r_buf) != PM_OK) {
         if (w_buf) pm_free(w_buf);
@@ -8455,8 +8583,9 @@ int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *
     size_t cur = 0;
     for (int i = 0; i < ad.n_pairs; i++) {
         const Qwen4LoraPair *p = &ad.pairs[i];
-        size_t a_raw = (size_t)p->rank_pad * (size_t)p->in_dim * sizeof(float);
-        size_t b_raw = (size_t)p->out_dim * (size_t)p->rank_pad * sizeof(float);
+        size_t n_exp = (p->ndims == 3) ? (size_t)p->n_experts : 1u;
+        size_t a_raw = n_exp * (size_t)p->rank_pad * (size_t)p->in_dim * sizeof(float);
+        size_t b_raw = n_exp * (size_t)p->out_dim * (size_t)p->rank_pad * sizeof(float);
         size_t a_al = (a_raw + 255u) & ~(size_t)255u;
         size_t b_al = (b_raw + 255u) & ~(size_t)255u;
 
@@ -8465,7 +8594,7 @@ int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *
         binds[i].w_a.byte_off = (int64_t)cur;
         binds[i].w_a.nbytes = (int64_t)a_raw;
         binds[i].w_a.type = QWEN4_GGML_F32;
-        binds[i].w_a.rows = p->rank_pad;
+        binds[i].w_a.rows = (int)((int64_t)n_exp * p->rank_pad);
         binds[i].w_a.cols = p->in_dim;
         binds[i].w_a.present = 1;
         cur += a_al;
@@ -8475,7 +8604,7 @@ int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *
         binds[i].w_b.byte_off = (int64_t)cur;
         binds[i].w_b.nbytes = (int64_t)b_raw;
         binds[i].w_b.type = QWEN4_GGML_F32;
-        binds[i].w_b.rows = p->out_dim;
+        binds[i].w_b.rows = (int)((int64_t)n_exp * p->out_dim);
         binds[i].w_b.cols = p->rank_pad;
         binds[i].w_b.present = 1;
         cur += b_al;

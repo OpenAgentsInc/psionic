@@ -2320,6 +2320,159 @@ q4_swiglu_mul :: (item:int,total:int,gate_in:[]f32,up_in:[]f32,out_buf:[]f32) #e
     }
 }
 
+// 3D Routed MoE LoRA A projection: r_out[ts * rank_pad + r] = dot(w_a[exp_id, r, :], x_in[src_row, :])
+// Launch groups = total_slots * rank_pad, threads = 32.
+q4_moe_lora_a :: (item:int,total_slots:int,n_used:int,rank_pad:int,in_dim:int,use_tok_x:int,exp_ids:[]s32,w_a:[]f32,x_in:[]f32,r_out:[]f32) #export_c #effects(all) {
+    part:[32]f32 = ---;
+    ts:=item/rank_pad;
+    r:=item%rank_pad;
+    if ts<total_slots {
+        exp_id:=cast(int)exp_ids[ts];
+        src_row:=ifx use_tok_x!=0 then (ts/n_used) else ts;
+        w_base:=(exp_id*rank_pad+r)*in_dim;
+        x_base:=src_row*in_dim;
+        steps:=(in_dim+31)/32;
+        for thread:0..<Q4_T32 {
+            acc:f32=0.0f32;
+            for k:0..<steps {
+                c:=k*32+thread;
+                if c<in_dim {
+                    acc+=w_a[w_base+c]*x_in[x_base+c];
+                }
+            }
+            part[thread]=acc;
+        }
+        for thread:0..<Q4_T32 {
+            if thread<1 {
+                s:f32=0.0f32;
+                for l:0..<32 {s+=part[l];}
+                r_out[item]=s;
+            }
+        }
+    }
+}
+
+// 3D Routed MoE LoRA B slot projection into `[total_slots, out_stride]` at `out_col_off` (`add_mode == 0` overwrites, `1` accumulates).
+// Launch items = total_slots * out_dim (`g_q4_kthreads == 0`).
+q4_moe_lora_b :: (item:int,total_slots:int,out_dim:int,rank_pad:int,out_stride:int,out_col_off:int,add_mode:int,exp_ids:[]s32,w_b:[]f32,r_in:[]f32,y_out:[]f32) #export_c #effects(all) {
+    tot:=total_slots*out_dim;
+    if item<tot {
+        ts:=item/out_dim;
+        o:=item%out_dim;
+        exp_id:=cast(int)exp_ids[ts];
+        w_base:=(exp_id*out_dim+o)*rank_pad;
+        r_base:=ts*rank_pad;
+        acc:f32=0.0f32;
+        for r:0..<rank_pad {
+            acc+=w_b[w_base+r]*r_in[r_base+r];
+        }
+        dst:=ts*out_stride+out_col_off+o;
+        if add_mode!=0 {
+            y_out[dst]+=acc;
+        } else {
+            y_out[dst]=acc;
+        }
+    }
+}
+
+// 3D Routed MoE LoRA B weighted down-projection accumulate: `moe_out[tok * out_dim + o] += sum_slot wt[ts] * (w_b[exp_id, o, :] @ r_in[ts, :])`.
+// Launch items = n_tokens * out_dim (`g_q4_kthreads == 0`).
+q4_moe_lora_b_down :: (item:int,n_tokens:int,n_used:int,out_dim:int,rank_pad:int,exp_ids:[]s32,exp_wts:[]f32,w_b:[]f32,r_in:[]f32,moe_out:[]f32) #export_c #effects(all) {
+    tot:=n_tokens*out_dim;
+    if item<tot {
+        tok:=item/out_dim;
+        o:=item%out_dim;
+        acc:f32=0.0f32;
+        for slot:0..<n_used {
+            ts:=tok*n_used+slot;
+            wt:=exp_wts[ts];
+            exp_id:=cast(int)exp_ids[ts];
+            w_base:=(exp_id*out_dim+o)*rank_pad;
+            r_base:=ts*rank_pad;
+            s:f32=0.0f32;
+            for r:0..<rank_pad {
+                s+=w_b[w_base+r]*r_in[r_base+r];
+            }
+            acc+=wt*s;
+        }
+        moe_out[item]+=acc;
+    }
+}
+
+// Active-expert SwiGLU with additive pre-activation `[gate_lora, up_lora]` (`[total_slots, 2 * n_ff_exp]`).
+// Launch groups = n_tokens * n_used * ceil(n_ff_exp / 16), threads = 128.
+q4_moe_up_gate_lora :: (item:int,n_used:int,n_embd:int,n_ff_exp:int,merged_gu:int,gate_qtype:int,gate_row_bytes:int,up_qtype:int,up_row_bytes:int,gate_exps:[]u16,up_exps:[]u16,grids:[]u32,exp_ids:[]s32,x:[]f32,gu_lora:[]f32,hidden_out:[]f32) #export_c #effects(all) {
+    part_g:[512]f32 = ---;
+    part_u:[512]f32 = ---;
+    rtiles:=(n_ff_exp+15)/16;
+    r_tile:=item%rtiles;
+    ts:=item/rtiles;
+    tok:=ts/n_used;
+    exp_id:=cast(int)exp_ids[ts];
+    row0:=r_tile*16;
+    nc8:=n_embd/8;
+    xb_tok:=tok*n_embd;
+    exp_rows_g:=ifx merged_gu!=0 then 2*n_ff_exp else n_ff_exp;
+    r_lim:=ifx n_ff_exp>0 then 4 else 0;
+    p_lim:=ifx n_ff_exp>0 then 2 else 0;
+
+    for thread:0..<Q4_T128 {
+        lane:=thread%32;
+        simd:=thread/32;
+        base_r:=row0+simd*4;
+        g0:f32=0.0f32;g1:f32=0.0f32;g2:f32=0.0f32;g3:f32=0.0f32;
+        u0:f32=0.0f32;u1:f32=0.0f32;u2:f32=0.0f32;u3:f32=0.0f32;
+        vals:[8]f32;
+        for step:0..<(nc8+31)/32 {
+            c8:=step*32+lane;
+            if c8<nc8 {
+                xb:=xb_tok+c8*8;
+                x0:=x[xb+0];x1:=x[xb+1];x2:=x[xb+2];x3:=x[xb+3];
+                x4:=x[xb+4];x5:=x[xb+5];x6:=x[xb+6];x7:=x[xb+7];
+                for r:0..<r_lim {
+                    rr:=base_r+r;
+                    if rr<n_ff_exp {
+                        for pass:0..<p_lim {
+                            qt:=ifx pass==0 || merged_gu!=0 then gate_qtype else up_qtype;
+                            boff:=ifx pass==0 then (exp_id*exp_rows_g+rr)*gate_row_bytes else (ifx merged_gu!=0 then (exp_id*exp_rows_g+n_ff_exp+rr)*gate_row_bytes else (exp_id*n_ff_exp+rr)*up_row_bytes);
+                            w_sel:=ifx pass==0 || merged_gu!=0 then gate_exps else up_exps;
+                            q4_dequant_chunk8(qt,w_sel,boff,c8,grids,vals[..]);
+                            s:=vals[0]*x0+vals[1]*x1+vals[2]*x2+vals[3]*x3+vals[4]*x4+vals[5]*x5+vals[6]*x6+vals[7]*x7;
+                            if pass==0 {
+                                if r==0 {g0+=s;} else if r==1 {g1+=s;} else if r==2 {g2+=s;} else {g3+=s;}
+                            } else {
+                                if r==0 {u0+=s;} else if r==1 {u1+=s;} else if r==2 {u2+=s;} else {u3+=s;}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        part_g[thread*4+0]=g0;part_g[thread*4+1]=g1;part_g[thread*4+2]=g2;part_g[thread*4+3]=g3;
+        part_u[thread*4+0]=u0;part_u[thread*4+1]=u1;part_u[thread*4+2]=u2;part_u[thread*4+3]=u3;
+    }
+    for thread:0..<Q4_T128 {
+        if thread<16 {
+            rr:=row0+thread;
+            if rr<n_ff_exp {
+                simd:=thread/4;
+                rl:=thread%4;
+                sg:f32=0.0f32;
+                su:f32=0.0f32;
+                for l:0..<32 {
+                    idx:=(simd*32+l)*4+rl;
+                    sg+=part_g[idx];
+                    su+=part_u[idx];
+                }
+                gub:=ts*2*n_ff_exp;
+                sg+=gu_lora[gub+rr];
+                su+=gu_lora[gub+n_ff_exp+rr];
+                hidden_out[ts*n_ff_exp+rr]=q4_silu(sg)*su;
+            }
+        }
+    }
+}
+
 // =========================================================================
 // 8. MTP (`blk.40.nextn`) Fusion, Buffer Copy, & Fast Greedy Argmax
 // =========================================================================
@@ -10881,6 +11034,44 @@ q4_qsa_flash_tile4 :: (item:int,n_tokens:int,past_len:int,dense:int,union_stride
     #assert p1_got>p2_got && abs(p1_got/p2_got-exp(1.0f32))<0.001f32;
 }
 
+#test "3D routed MoE LoRA CUDA kernels q4_moe_lora_a/b/b_down exact parity" {
+    eids:[4]s32 = [4]s32.[2, 0, 1, 2];
+    ewts:[4]f32 = [4]f32.[0.7f32, 0.3f32, 0.6f32, 0.4f32];
+    wa:[480]f32 = ---;
+    wb:[144]f32 = ---;
+    for i:0..<480 {wa[i]=0.05f32*f32((i%13)-6);}
+    for i:0..<144 {wb[i]=0.04f32*f32((i%11)-5);}
+    xt:[80]f32 = ---;
+    for i:0..<80 {xt[i]=0.1f32*f32((i%9)-4);}
+    rb:[16]f32 = ---;
+    gu:[96]f32 = ---;
+    yout:[24]f32 = ---;
+    for i:0..<96 {gu[i]=0.0f32;}
+    for i:0..<24 {yout[i]=0.5f32;}
+
+    for idx_it:0..<16 {q4_moe_lora_a(idx_it,4,2,4,40,1,eids[..],wa[..],xt[..],rb[..]);}
+    for idx_it:0..<48 {q4_moe_lora_b(idx_it,4,12,4,24,12,0,eids[..],wb[..],rb[..],gu[..]);}
+    for idx_it:0..<24 {q4_moe_lora_b_down(idx_it,2,2,12,4,eids[..],ewts[..],wb[..],rb[..],yout[..]);}
+
+    for tok:0..<2 {
+        for o:0..<12 {
+            ref_dn:f32=0.5f32;
+            for sl:0..<2 {
+                ts:=tok*2+sl;
+                ex:=cast(int)eids[ts];
+                sd:f32=0.0f32;
+                for r:0..<4 {
+                    ar:f32=0.0f32;
+                    for c:0..<40 {ar+=wa[(ex*4+r)*40+c]*xt[tok*40+c];}
+                    sd+=wb[(ex*12+o)*4+r]*ar;
+                }
+                #assert abs(gu[ts*24+12+o]-sd)<0.00001f32;
+                ref_dn+=ewts[ts]*sd;
+            }
+            #assert abs(yout[tok*12+o]-ref_dn)<0.00001f32;
+        }
+    }
+}
 
 // =========================================================================
 // 14. Phase 7: Mega-HC Collapse (`0` 4-CTA Stalls, `256`-CTA `hc_up_mix`),

@@ -487,11 +487,15 @@ static void add_t2(SynTensor *arr, size_t *n, const char *name, uint64_t d0, uin
     t->ndims = 2; t->dims[0] = d0; t->dims[1] = d1; t->type = type; t->payload = p;
 }
 
-static void add_t3(SynTensor *arr, size_t *n, const char *name, uint64_t d0, uint64_t d1, uint64_t d2, uint32_t type) {
+static void add_t3p(SynTensor *arr, size_t *n, const char *name, uint64_t d0, uint64_t d1, uint64_t d2, uint32_t type, const void *p) {
     SynTensor *t = &arr[(*n)++];
     memset(t, 0, sizeof *t);
     snprintf(t->name, sizeof t->name, "%s", name);
-    t->ndims = 3; t->dims[0] = d0; t->dims[1] = d1; t->dims[2] = d2; t->type = type;
+    t->ndims = 3; t->dims[0] = d0; t->dims[1] = d1; t->dims[2] = d2; t->type = type; t->payload = p;
+}
+
+static void add_t3(SynTensor *arr, size_t *n, const char *name, uint64_t d0, uint64_t d1, uint64_t d2, uint32_t type) {
+    add_t3p(arr, n, name, d0, d1, d2, type, NULL);
 }
 
 /* Miniature Qwen4 dimensions: n_embd=256 (multiple of 256 so every K-quant is valid!),
@@ -1363,6 +1367,161 @@ static int test_real_headers_and_models(const char *headers_dir, const char *mod
     return 0;
 }
 
+/* ---- Test 5: GGUF v3 MoE-LoRA split->fused 2D fusion, 3D routed MoE, & optional MTP skip ---- */
+
+static int test_lora_split_fusion_and_3d_moe(const char *tmpdir) {
+    char base_path[1024], lora_path[1024], err[512];
+    snprintf(base_path, sizeof base_path, "%s/fused_base.gguf", tmpdir);
+    snprintf(lora_path, sizeof lora_path, "%s/moe_lora_v3.gguf", tmpdir);
+
+    /* Build a fused-tensor 4-layer Qwen4 GGUF (hc_attn_down_inject, attn_qkv_gate, ssm_beta_alpha, 3D ffn_*_exps) */
+    SynModelCfg cfg = default_syn_cfg();
+    cfg.use_split_tensors = 0;
+    ByteBuf bkv;
+    uint64_t bnkv = 0;
+    SynTensor *bt = (SynTensor *)calloc(256, sizeof(SynTensor));
+    CHECK(bt != NULL);
+    size_t bnt = build_syn_model(&cfg, &bkv, &bnkv, bt, NULL, NULL, 0);
+    CHECK(write_gguf_file(base_path, 3, bnkv, &bkv, bt, bnt, 0) == 0);
+    bb_free(&bkv);
+    free(bt);
+
+    Qwen4GGUF base;
+    CHECK(qwen4_gguf_open(base_path, &base, err, sizeof err) == QWEN4_ADMIT_OK);
+    CHECK(base.layers[0].hc_attn_down_inject.present && !base.layers[0].hc_attn_down.present);
+    CHECK(base.layers[0].attn_qkv_gate.present && !base.layers[0].attn_qkv.present);
+    CHECK(base.layers[0].ssm_beta_alpha.present && !base.layers[0].ssm_beta.present);
+    CHECK(base.layers[0].ffn_gate_exps.present && base.layers[0].ffn_gate_exps.ndims == 3);
+
+    /* Build GGUF v3 adapter matching pt_qwen4_export_lora_gguf:
+       - split blk.0.hc_attn_down (1024->64, r=4) + blk.0.hc_attn_inject (1024->4, r=4) -> fused 1024->68 (r=8)
+       - split blk.0.ssm_beta (256->4, r=4) + blk.0.ssm_alpha (256->4, r=4) -> fused 256->8 (r=8)
+       - 3D routed blk.0.ffn_gate_exps (256->256x4, r_exp=2) with psionic.lora.alpha_exp = 8.0
+       - companion MTP blk.4.attn_q (256->512, r=4) cleanly skipped since base has n_layer_all == 4 */
+    const int r_attn = 4, r_exp = 2, n_exp = 4;
+    const float alpha_attn = 16.0f, alpha_exp = 8.0f, user_scale = 0.5f;
+    float hc_dn_a[4 * 1024], hc_dn_b[64 * 4], hc_in_a[4 * 1024], hc_in_b[4 * 4];
+    float ba_b_a[4 * 256], ba_b_b[4 * 4], ba_a_a[4 * 256], ba_a_b[4 * 4];
+    float exp_a[4 * 2 * 256], exp_b[4 * 256 * 2];
+    float mtp_a[4 * 256], mtp_b[512 * 4];
+
+    for (size_t i = 0; i < sizeof(hc_dn_a) / 4; i++) hc_dn_a[i] = 0.01f * (float)((int)(i % 13) - 6);
+    for (size_t i = 0; i < sizeof(hc_dn_b) / 4; i++) hc_dn_b[i] = 0.02f * (float)((int)(i % 11) - 5);
+    for (size_t i = 0; i < sizeof(hc_in_a) / 4; i++) hc_in_a[i] = 0.03f * (float)((int)(i % 7) - 3);
+    for (size_t i = 0; i < sizeof(hc_in_b) / 4; i++) hc_in_b[i] = 0.04f * (float)((int)(i % 5) - 2);
+    for (size_t i = 0; i < sizeof(ba_b_a) / 4; i++)  ba_b_a[i]  = 0.05f * (float)((int)(i % 9) - 4);
+    for (size_t i = 0; i < sizeof(ba_b_b) / 4; i++)  ba_b_b[i]  = 0.06f * (float)((int)(i % 7) - 3);
+    for (size_t i = 0; i < sizeof(ba_a_a) / 4; i++)  ba_a_a[i]  = -0.02f * (float)((int)(i % 11) - 5);
+    for (size_t i = 0; i < sizeof(ba_a_b) / 4; i++)  ba_a_b[i]  = 0.07f * (float)((int)(i % 5) - 2);
+    for (size_t i = 0; i < sizeof(exp_a) / 4; i++)   exp_a[i]   = 0.015f * (float)((int)(i % 17) - 8);
+    for (size_t i = 0; i < sizeof(exp_b) / 4; i++)   exp_b[i]   = 0.025f * (float)((int)(i % 13) - 6);
+    for (size_t i = 0; i < sizeof(mtp_a) / 4; i++)   mtp_a[i]   = 0.01f;
+    for (size_t i = 0; i < sizeof(mtp_b) / 4; i++)   mtp_b[i]   = 0.01f;
+
+    ByteBuf lkv;
+    bb_init(&lkv);
+    uint64_t lnkv = 0;
+    kv_str(&lkv, "general.architecture", "qwen4exp"); lnkv++;
+    kv_str(&lkv, "general.type", "adapter"); lnkv++;
+    kv_str(&lkv, "adapter.type", "lora"); lnkv++;
+    kv_f32(&lkv, "adapter.lora.alpha", alpha_attn); lnkv++;
+    kv_f32(&lkv, "psionic.lora.alpha_exp", alpha_exp); lnkv++;
+    kv_u32(&lkv, "general.alignment", 32); lnkv++;
+
+    SynTensor lt[16];
+    size_t lnt = 0;
+    add_t2(lt, &lnt, "blk.0.hc_attn_down.weight.lora_a",   1024, r_attn, QWEN4_GGML_F32, hc_dn_a);
+    add_t2(lt, &lnt, "blk.0.hc_attn_down.weight.lora_b",   r_attn, 64,   QWEN4_GGML_F32, hc_dn_b);
+    add_t2(lt, &lnt, "blk.0.hc_attn_inject.weight.lora_a", 1024, r_attn, QWEN4_GGML_F32, hc_in_a);
+    add_t2(lt, &lnt, "blk.0.hc_attn_inject.weight.lora_b", r_attn, 4,    QWEN4_GGML_F32, hc_in_b);
+    add_t2(lt, &lnt, "blk.0.ssm_beta.weight.lora_a",       256,  r_attn, QWEN4_GGML_F32, ba_b_a);
+    add_t2(lt, &lnt, "blk.0.ssm_beta.weight.lora_b",       r_attn, 4,    QWEN4_GGML_F32, ba_b_b);
+    add_t2(lt, &lnt, "blk.0.ssm_alpha.weight.lora_a",      256,  r_attn, QWEN4_GGML_F32, ba_a_a);
+    add_t2(lt, &lnt, "blk.0.ssm_alpha.weight.lora_b",      r_attn, 4,    QWEN4_GGML_F32, ba_a_b);
+    add_t3p(lt, &lnt, "blk.0.ffn_gate_exps.weight.lora_a", 256,  r_exp, n_exp, QWEN4_GGML_F32, exp_a);
+    add_t3p(lt, &lnt, "blk.0.ffn_gate_exps.weight.lora_b", r_exp, 256,  n_exp, QWEN4_GGML_F32, exp_b);
+    add_t2(lt, &lnt, "blk.4.attn_q.weight.lora_a",         256,  r_attn, QWEN4_GGML_F32, mtp_a);
+    add_t2(lt, &lnt, "blk.4.attn_q.weight.lora_b",         r_attn, 512,  QWEN4_GGML_F32, mtp_b);
+    CHECK(write_gguf_file(lora_path, 3, lnkv, &lkv, lt, lnt, 0) == 0);
+    bb_free(&lkv);
+
+    Qwen4LoraAdapter ad;
+    CHECK(qwen4_lora_load_file(lora_path, user_scale, &base, &ad, err, sizeof err) == 0);
+    CHECK(ad.n_pairs == 3 && ad.skipped_mtp_pairs == 1);
+    CHECK_NEAR(ad.alpha, alpha_attn, 1e-6);
+    CHECK_NEAR(ad.alpha_exp, alpha_exp, 1e-6);
+
+    /* Verify fused blk.0.hc_attn_down_inject.weight produces exact [y_down; y_inject] for arbitrary x! */
+    const Qwen4LoraPair *p_hc = NULL, *p_ba = NULL, *p_ex = NULL;
+    for (int i = 0; i < ad.n_pairs; i++) {
+        if (!strcmp(ad.pairs[i].target_name, "blk.0.hc_attn_down_inject.weight")) p_hc = &ad.pairs[i];
+        else if (!strcmp(ad.pairs[i].target_name, "blk.0.ssm_beta_alpha.weight")) p_ba = &ad.pairs[i];
+        else if (!strcmp(ad.pairs[i].target_name, "blk.0.ffn_gate_exps.weight"))  p_ex = &ad.pairs[i];
+    }
+    CHECK(p_hc && p_hc->ndims == 2 && p_hc->n_experts == 1 && p_hc->in_dim == 1024 && p_hc->out_dim == 68 && p_hc->rank == 8 && p_hc->rank_pad == 32);
+    CHECK(p_ba && p_ba->ndims == 2 && p_ba->n_experts == 1 && p_ba->in_dim == 256  && p_ba->out_dim == 8  && p_ba->rank == 8 && p_ba->rank_pad == 32);
+    CHECK(p_ex && p_ex->ndims == 3 && p_ex->n_experts == 4 && p_ex->in_dim == 256  && p_ex->out_dim == 256 && p_ex->rank == 2 && p_ex->rank_pad == 8);
+
+    float x_hc[1024];
+    for (int j = 0; j < 1024; j++) x_hc[j] = 0.05f * (float)((j % 19) - 9);
+    float u_f[32] = {0};
+    for (int r = 0; r < 32; r++) {
+        float acc = 0.0f;
+        for (int j = 0; j < 1024; j++) acc += p_hc->a_pad[r * 1024 + j] * x_hc[j];
+        u_f[r] = acc;
+    }
+    const float sc_attn = user_scale * (alpha_attn / (float)r_attn);
+    for (int o = 0; o < 68; o++) {
+        float got = 0.0f;
+        for (int r = 0; r < 32; r++) got += p_hc->b_pad[o * 32 + r] * u_f[r];
+        float want = 0.0f;
+        if (o < 64) {
+            for (int r = 0; r < 4; r++) {
+                float u = 0.0f;
+                for (int j = 0; j < 1024; j++) u += hc_dn_a[r * 1024 + j] * x_hc[j];
+                want += (sc_attn * hc_dn_b[o * 4 + r]) * u;
+            }
+        } else {
+            int oi = o - 64;
+            for (int r = 0; r < 4; r++) {
+                float u = 0.0f;
+                for (int j = 0; j < 1024; j++) u += hc_in_a[r * 1024 + j] * x_hc[j];
+                want += (sc_attn * hc_in_b[oi * 4 + r]) * u;
+            }
+        }
+        CHECK_NEAR(got, want, 1e-5);
+    }
+
+    /* Verify 3D routed MoE expert slice e=2 matches user_scale * (alpha_exp / r_exp) * B_2 @ (A_2 @ x)! */
+    const float sc_exp = user_scale * (alpha_exp / (float)r_exp);
+    for (int ex = 0; ex < 4; ex++) {
+        int rp = p_ex->rank_pad;
+        float u_e[32] = {0};
+        const float *ae_pad = p_ex->a_pad + (size_t)ex * (size_t)rp * 256u;
+        const float *be_pad = p_ex->b_pad + (size_t)ex * 256u * (size_t)rp;
+        for (int r = 0; r < rp; r++) {
+            float acc = 0.0f;
+            for (int j = 0; j < 256; j++) acc += ae_pad[r * 256 + j] * x_hc[j];
+            u_e[r] = acc;
+        }
+        for (int o = 0; o < 256; o++) {
+            float got = 0.0f;
+            for (int r = 0; r < rp; r++) got += be_pad[o * rp + r] * u_e[r];
+            float want = 0.0f;
+            for (int r = 0; r < r_exp; r++) {
+                float u = 0.0f;
+                for (int j = 0; j < 256; j++) u += exp_a[(ex * r_exp + r) * 256 + j] * x_hc[j];
+                want += (sc_exp * exp_b[(ex * 256 + o) * r_exp + r]) * u;
+            }
+            CHECK_NEAR(got, want, 1e-5);
+        }
+    }
+
+    qwen4_lora_free(&ad);
+    qwen4_gguf_close(&base);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *headers_dir = getenv("QWEN4_REAL_HEADERS_DIR");
     const char *models_dir = getenv("QWEN4_REAL_MODELS_DIR");
@@ -1379,6 +1538,7 @@ int main(int argc, char **argv) {
     if (rc == 0) rc = test_dequant_all_formats();
     if (rc == 0) rc = test_synthetic_ple_and_splits(tmpdir);
     if (rc == 0) rc = test_refusals(tmpdir);
+    if (rc == 0) rc = test_lora_split_fusion_and_3d_moe(tmpdir);
     if (rc == 0 && headers_dir && headers_dir[0]) {
         rc = test_real_headers_and_models(headers_dir, models_dir);
     }

@@ -238,7 +238,7 @@ def test_suite4_qwen4_tpu_train_ingestion(tmp: Path, sft_jsonl: Path, gspo_jsonl
         'int main(int argc, char **argv) {\n  std::string mdir = std::string(argv[1]);\n  PtQwen4Config cfg = make_synthetic_qwen4_cfg(true, 256);\n'
         '  struct stat st; if (stat((mdir + "/model.safetensors.index.json").c_str(), &st) != 0) write_synthetic_qwen4_checkpoint(mdir, cfg);\n'
         '  Qwen4TrainCliConfig cli; bool help = false;\n  if (!qwen4_tpu_train_parse_cli(argc - 1, argv + 1, cli, help)) return 2;\n'
-        '  cli.model_dir = mdir; cli.model_cfg = cfg; cli.has_custom_model_cfg = true; cli.seq_cap = 4096;\n'
+        '  cli.model_dir = mdir; cli.model_cfg = cfg; cli.has_custom_model_cfg = true; cli.seq_cap = 4096; cli.skip_admit = true;\n'
         '  cli.protected_commits.push_back("badcafe999"); cli.protected_ngrams.push_back("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu");\n'
         '  Qwen4TrainSummary s; PtStatus rc = qwen4_tpu_train_run(cli, s);\n'
         '  printf("{\\"rc\\":%d,\\"admitted\\":%lld,\\"rejected\\":%lld,\\"contam\\":%lld,\\"hbm_leak\\":%lld,\\"losses\\":[", (int)rc, (long long)s.admitted_trajs, (long long)s.rejected_trajs, (long long)s.contaminated_dropped, (long long)s.hbm_leak_bytes);\n'

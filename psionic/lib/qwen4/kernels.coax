@@ -11655,6 +11655,128 @@ q4k_gdn_rec_fast :: (
     }
 }
 
+// 3D Routed MoE LoRA A projection: r_out[g * rank_pad + r] = dot(w_a[exp_id, r, :], x_in[src_row, :])
+// Launch items = total_slots * ((rank_pad + 3) / 4), lanes = 128, block = 128.
+q4k_moe_lora_a :: (
+    item:int, total_slots:int, rank_pad:int, in_dim:int, use_gather_tok:int,
+    route_ids:[]u32, scatter_slot:[]u32, gather_tok:[]u32,
+    w_a:[]f32, x_in:[]f32, r_out:[]f32
+) #export_c #effects(all) {
+    part:[128]f32 = ---;
+    r_tiles := (rank_pad + 3) >> 2;
+    g := item / r_tiles;
+    r0 := (item % r_tiles) * 4;
+    if g < total_slots {
+        slot := cast(int)scatter_slot[g];
+        exp_id := cast(int)route_ids[slot];
+        src_row := ifx use_gather_tok != 0 then cast(int)gather_tok[g] else g;
+        x_base := src_row * in_dim;
+        steps := (in_dim + 31) >> 5;
+        for thread:0..<Q4_NT128 {
+            sg := thread >> 5;
+            lane := thread & 31;
+            r := r0 + sg;
+            acc:f32 = 0.0f32;
+            if r < rank_pad {
+                w_base := (exp_id * rank_pad + r) * in_dim;
+                for k:0..<steps {
+                    c := k * 32 + lane;
+                    if c < in_dim {
+                        acc += w_a[w_base + c] * x_in[x_base + c];
+                    }
+                }
+            }
+            part[thread] = acc;
+        }
+        for thread:0..<Q4_NT128 {
+            if thread < 4 {
+                r := r0 + thread;
+                if r < rank_pad {
+                    s:f32 = 0.0f32;
+                    for l:0..<32 {
+                        s += part[thread * 32 + l];
+                    }
+                    r_out[g * rank_pad + r] = s;
+                }
+            }
+        }
+    }
+}
+
+// 3D Routed MoE LoRA B projection: y_inout[dst_row * out_dim + o] += dot(w_b[exp_id, o, :], r_in[g, :])
+// Launch items = total_slots * ((out_dim + 127) / 128), lanes = 128, block = 128.
+q4k_moe_lora_b :: (
+    item:int, total_slots:int, out_dim:int, rank_pad:int, use_scatter_slot:int,
+    route_ids:[]u32, scatter_slot:[]u32,
+    w_b:[]f32, r_in:[]f32, y_inout:[]f32
+) #export_c #effects(all) {
+    o_tiles := (out_dim + 127) >> 7;
+    g := item / o_tiles;
+    o0 := (item % o_tiles) * 128;
+    if g < total_slots {
+        slot := cast(int)scatter_slot[g];
+        exp_id := cast(int)route_ids[slot];
+        dst_row := ifx use_scatter_slot != 0 then slot else g;
+        r_base := g * rank_pad;
+        for thread:0..<Q4_NT128 {
+            o := o0 + thread;
+            if o < out_dim {
+                w_base := (exp_id * out_dim + o) * rank_pad;
+                acc:f32 = 0.0f32;
+                for r:0..<rank_pad {
+                    acc += w_b[w_base + r] * r_in[r_base + r];
+                }
+                y_inout[dst_row * out_dim + o] += acc;
+            }
+        }
+    }
+}
+
+#test "3D routed MoE LoRA kernels q4k_moe_lora_a and q4k_moe_lora_b exact parity" {
+    // 2 tokens, n_used = 2 -> total_slots = 4, 3 experts, in_dim = 40, out_dim = 18, rank_pad = 4
+    route_ids:[4]u32 = [4]u32.[2, 0, 1, 2];
+    // Grouped order: exp 0 (slot 1, tok 0), exp 1 (slot 2, tok 1), exp 2 (slot 0 tok 0, slot 3 tok 1)
+    scatter_slot:[4]u32 = [4]u32.[1, 2, 0, 3];
+    gather_tok:[4]u32 = [4]u32.[0, 1, 0, 1];
+
+    w_a:[480]f32 = ---;
+    w_b:[216]f32 = ---;
+    for i:0..<480 { w_a[i] = 0.05f32 * f32((i % 13) - 6); }
+    for i:0..<216 { w_b[i] = 0.03f32 * f32((i % 11) - 5); }
+
+    x_tok:[80]f32 = ---;
+    for i:0..<80 { x_tok[i] = 0.1f32 * f32((i % 9) - 4); }
+
+    r_buf:[16]f32 = ---;
+    y_grp:[72]f32 = ---;
+    y_sct:[72]f32 = ---;
+    for i:0..<72 { y_grp[i] = 1.25f32; y_sct[i] = -0.75f32; }
+
+    for idx_it:0..<4 {
+        q4k_moe_lora_a(idx_it, 4, 4, 40, 1, route_ids[..], scatter_slot[..], gather_tok[..], w_a[..], x_tok[..], r_buf[..]);
+        q4k_moe_lora_b(idx_it, 4, 18, 4, 0, route_ids[..], scatter_slot[..], w_b[..], r_buf[..], y_grp[..]);
+        q4k_moe_lora_b(idx_it, 4, 18, 4, 1, route_ids[..], scatter_slot[..], w_b[..], r_buf[..], y_sct[..]);
+    }
+
+    for g:0..<4 {
+        sl := cast(int)scatter_slot[g];
+        tk := cast(int)gather_tok[g];
+        ex := cast(int)route_ids[sl];
+        for o:0..<18 {
+            ref_add:f32 = 0.0f32;
+            for r:0..<4 {
+                ar:f32 = 0.0f32;
+                for c:0..<40 {
+                    ar += w_a[(ex * 4 + r) * 40 + c] * x_tok[tk * 40 + c];
+                }
+                ref_add += w_b[(ex * 18 + o) * 4 + r] * ar;
+            }
+            #assert abs(y_grp[g * 18 + o] - (1.25f32 + ref_add)) < 0.00001f32;
+            #assert abs(y_sct[sl * 18 + o] - (-0.75f32 + ref_add)) < 0.00001f32;
+        }
+    }
+}
+
 // ---- Phase 6B: Planar Q4S4 (`37 x uint4` = `148 x u32`) + Register `Q8_1` + `am_dot_s8x4` Roofline Kernels ----
 
 q4_udiv :: (a:int, b:int) -> int #effects(all) {

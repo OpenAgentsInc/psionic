@@ -5665,6 +5665,10 @@ static const Qwen4Tensor *find_base_linear_tensor(const Qwen4GGUF *g, const char
     else if (strcmp(rest, "ffn_gate_shexp.weight") == 0)      t = &L->ffn_gate_shexp;
     else if (strcmp(rest, "ffn_up_shexp.weight") == 0)        t = &L->ffn_up_shexp;
     else if (strcmp(rest, "ffn_down_shexp.weight") == 0)      t = &L->ffn_down_shexp;
+    else if (strcmp(rest, "ffn_gate_up_exps.weight") == 0)    t = &L->ffn_gate_up_exps;
+    else if (strcmp(rest, "ffn_gate_exps.weight") == 0)       t = &L->ffn_gate_exps;
+    else if (strcmp(rest, "ffn_up_exps.weight") == 0)         t = &L->ffn_up_exps;
+    else if (strcmp(rest, "ffn_down_exps.weight") == 0)       t = &L->ffn_down_exps;
     else if (strcmp(rest, "ffn_gate.weight") == 0)            t = &L->ffn_gate;
     else if (strcmp(rest, "ffn_up.weight") == 0)              t = &L->ffn_up;
     else if (strcmp(rest, "ffn_down.weight") == 0)            t = &L->ffn_down;
@@ -5672,7 +5676,7 @@ static const Qwen4Tensor *find_base_linear_tensor(const Qwen4GGUF *g, const char
     else if (strcmp(rest, "nextn.hc_head_down.weight") == 0)  t = &L->nextn.hc_head_down;
     else if (strcmp(rest, "nextn.hc_head_up.weight") == 0)    t = &L->nextn.hc_head_up;
 
-    return (t && t->present && t->ndims == 2) ? t : NULL;
+    return (t && t->present && (t->ndims == 2 || t->ndims == 3)) ? t : NULL;
 }
 
 typedef struct {
@@ -5681,18 +5685,28 @@ typedef struct {
     int            has_b;
     const uint8_t *a_ptr;
     uint32_t       a_type;
+    int            a_ndims;
+    int            a_n_experts;
     int            a_in_dim;
     int            a_rank;
     const uint8_t *b_ptr;
     uint32_t       b_type;
+    int            b_ndims;
+    int            b_n_experts;
     int            b_rank;
     int            b_out_dim;
 } RawLoraEntry;
 
-static int find_or_add_lora_entry(RawLoraEntry **arr, int *cnt, int *cap, const char *target) {
-    for (int i = 0; i < *cnt; i++) {
-        if (strcmp((*arr)[i].target, target) == 0) return i;
+static int find_lora_entry_index(const RawLoraEntry *arr, int cnt, const char *target) {
+    for (int i = 0; i < cnt; i++) {
+        if (strcmp(arr[i].target, target) == 0) return i;
     }
+    return -1;
+}
+
+static int find_or_add_lora_entry(RawLoraEntry **arr, int *cnt, int *cap, const char *target) {
+    int existing = find_lora_entry_index(*arr, *cnt, target);
+    if (existing >= 0) return existing;
     if (*cnt >= *cap) {
         int ncap = (*cap == 0) ? 32 : (*cap * 2);
         RawLoraEntry *p = (RawLoraEntry *)realloc(*arr, (size_t)ncap * sizeof(RawLoraEntry));
@@ -5704,6 +5718,75 @@ static int find_or_add_lora_entry(RawLoraEntry **arr, int *cnt, int *cap, const 
     int idx = (*cnt)++;
     snprintf((*arr)[idx].target, sizeof((*arr)[idx].target), "%s", target);
     return idx;
+}
+
+static int resolve_split_to_fused_lora(const Qwen4GGUF *g, const char *target,
+                                       char *out_fused, size_t fused_cap,
+                                       char *out_partner, size_t partner_cap,
+                                       int *out_slot, int *out_rows0, int *out_rows1) {
+    if (!g || !target || strncmp(target, "blk.", 4) != 0) return -1;
+    int il = -1;
+    const char *rest = NULL;
+    if (parse_block_index(target + 4, &il, &rest) != 0 || il < 0 || il >= g->hp.n_layer_all) return -1;
+
+    const Qwen4GGUFHParams *hp = &g->hp;
+    const char *fused_suf = NULL;
+    const char *part_suf = NULL;
+    int slot = 0, r0 = 0, r1 = 0;
+
+    if (strcmp(rest, "hc_attn_down.weight") == 0) {
+        fused_suf = "hc_attn_down_inject.weight"; part_suf = "hc_attn_inject.weight";
+        slot = 0; r0 = (int)hp->hc_lowrank; r1 = (int)hp->hc_count;
+    } else if (strcmp(rest, "hc_attn_inject.weight") == 0) {
+        fused_suf = "hc_attn_down_inject.weight"; part_suf = "hc_attn_down.weight";
+        slot = 1; r0 = (int)hp->hc_lowrank; r1 = (int)hp->hc_count;
+    } else if (strcmp(rest, "hc_ffn_down.weight") == 0) {
+        fused_suf = "hc_ffn_down_inject.weight"; part_suf = "hc_ffn_inject.weight";
+        slot = 0; r0 = (int)hp->hc_lowrank; r1 = (int)hp->hc_count;
+    } else if (strcmp(rest, "hc_ffn_inject.weight") == 0) {
+        fused_suf = "hc_ffn_down_inject.weight"; part_suf = "hc_ffn_down.weight";
+        slot = 1; r0 = (int)hp->hc_lowrank; r1 = (int)hp->hc_count;
+    } else if (il < hp->n_layer && hp->is_recurrent[il] && strcmp(rest, "attn_qkv.weight") == 0) {
+        int conv_dim = (int)(hp->ssm_inner_size + 2 * hp->ssm_group_count * hp->ssm_state_size);
+        fused_suf = "attn_qkv_gate.weight"; part_suf = "attn_gate.weight";
+        slot = 0; r0 = conv_dim; r1 = (int)hp->ssm_inner_size;
+    } else if (il < hp->n_layer && hp->is_recurrent[il] && strcmp(rest, "attn_gate.weight") == 0) {
+        int conv_dim = (int)(hp->ssm_inner_size + 2 * hp->ssm_group_count * hp->ssm_state_size);
+        fused_suf = "attn_qkv_gate.weight"; part_suf = "attn_qkv.weight";
+        slot = 1; r0 = conv_dim; r1 = (int)hp->ssm_inner_size;
+    } else if (strcmp(rest, "ssm_beta.weight") == 0) {
+        fused_suf = "ssm_beta_alpha.weight"; part_suf = "ssm_alpha.weight";
+        slot = 0; r0 = (int)hp->ssm_dt_rank; r1 = (int)hp->ssm_dt_rank;
+    } else if (strcmp(rest, "ssm_alpha.weight") == 0) {
+        fused_suf = "ssm_beta_alpha.weight"; part_suf = "ssm_beta.weight";
+        slot = 1; r0 = (int)hp->ssm_dt_rank; r1 = (int)hp->ssm_dt_rank;
+    } else if (strcmp(rest, "ffn_gate_exps.weight") == 0) {
+        int ff = (int)(hp->n_ff_exp_arr[il] > 0 ? hp->n_ff_exp_arr[il] : hp->n_ff_exp);
+        fused_suf = "ffn_gate_up_exps.weight"; part_suf = "ffn_up_exps.weight";
+        slot = 0; r0 = ff; r1 = ff;
+    } else if (strcmp(rest, "ffn_up_exps.weight") == 0) {
+        int ff = (int)(hp->n_ff_exp_arr[il] > 0 ? hp->n_ff_exp_arr[il] : hp->n_ff_exp);
+        fused_suf = "ffn_gate_up_exps.weight"; part_suf = "ffn_gate_exps.weight";
+        slot = 1; r0 = ff; r1 = ff;
+    } else {
+        return -1;
+    }
+
+    snprintf(out_fused, fused_cap, "blk.%d.%s", il, fused_suf);
+    snprintf(out_partner, partner_cap, "blk.%d.%s", il, part_suf);
+    if (!find_base_linear_tensor(g, out_fused)) return -1;
+    *out_slot = slot;
+    *out_rows0 = r0;
+    *out_rows1 = r1;
+    return 0;
+}
+
+static int is_optional_unbound_mtp_lora(const Qwen4GGUF *g, const char *target) {
+    if (!g || !target || strncmp(target, "blk.", 4) != 0) return 0;
+    int il = -1;
+    const char *rest = NULL;
+    if (parse_block_index(target + 4, &il, &rest) != 0) return 0;
+    return (il == g->hp.n_layer && g->hp.n_layer_all == g->hp.n_layer) ? 1 : 0;
 }
 
 static int normalize_safetensors_lora_key(const char *key, char *out_target, size_t cap, char *out_side) {
@@ -5730,9 +5813,18 @@ static int normalize_safetensors_lora_key(const char *key, char *out_target, siz
     const char *p = pfx;
     if (strncmp(p, "base_model.model.", 17) == 0) p += 17;
     if (strncmp(p, "model.", 6) == 0) p += 6;
+    if (strncmp(p, "language_model.", 15) == 0) p += 15;
 
     if (strcmp(p, "lm_head") == 0 || strcmp(p, "output") == 0 || strcmp(p, "output.weight") == 0) {
         snprintf(out_target, cap, "output.weight");
+        return 0;
+    }
+    if (strcmp(p, "output_hc.pre_proj_down") == 0 || strcmp(p, "output_hc_down") == 0 || strcmp(p, "output_hc_down.weight") == 0) {
+        snprintf(out_target, cap, "output_hc_down.weight");
+        return 0;
+    }
+    if (strcmp(p, "output_hc.pre_proj_up") == 0 || strcmp(p, "output_hc_up") == 0 || strcmp(p, "output_hc_up.weight") == 0) {
+        snprintf(out_target, cap, "output_hc_up.weight");
         return 0;
     }
     if (strncmp(p, "blk.", 4) == 0) {
@@ -5749,13 +5841,29 @@ static int normalize_safetensors_lora_key(const char *key, char *out_target, siz
         else if (strcmp(rest, "self_attn.k_proj") == 0)              mapped = "attn_k.weight";
         else if (strcmp(rest, "self_attn.v_proj") == 0)              mapped = "attn_v.weight";
         else if (strcmp(rest, "self_attn.o_proj") == 0)              mapped = "attn_output.weight";
+        else if (strcmp(rest, "self_attn.indexer.q_proj") == 0)      mapped = "indexer.q_proj.weight";
+        else if (strcmp(rest, "self_attn.indexer.k_proj") == 0)      mapped = "indexer.k_proj.weight";
         else if (strcmp(rest, "linear_attn.in_proj_qkvz") == 0)      mapped = "attn_qkv_gate.weight";
         else if (strcmp(rest, "linear_attn.in_proj_qkv") == 0)       mapped = "attn_qkv.weight";
         else if (strcmp(rest, "linear_attn.in_proj_z") == 0)         mapped = "attn_gate.weight";
+        else if (strcmp(rest, "linear_attn.in_proj_ba") == 0)        mapped = "ssm_beta_alpha.weight";
+        else if (strcmp(rest, "linear_attn.in_proj_b") == 0)         mapped = "ssm_beta.weight";
+        else if (strcmp(rest, "linear_attn.in_proj_a") == 0)         mapped = "ssm_alpha.weight";
         else if (strcmp(rest, "linear_attn.out_proj") == 0)          mapped = "ssm_out.weight";
+        else if (strcmp(rest, "input_hc.pre_proj_down") == 0)        mapped = "hc_attn_down.weight";
+        else if (strcmp(rest, "input_hc.pre_proj_up") == 0)          mapped = "hc_attn_up.weight";
+        else if (strcmp(rest, "input_hc.post_proj") == 0)            mapped = "hc_attn_inject.weight";
+        else if (strcmp(rest, "post_attention_hc.pre_proj_down") == 0) mapped = "hc_ffn_down.weight";
+        else if (strcmp(rest, "post_attention_hc.pre_proj_up") == 0) mapped = "hc_ffn_up.weight";
+        else if (strcmp(rest, "post_attention_hc.post_proj") == 0)   mapped = "hc_ffn_inject.weight";
+        else if (strcmp(rest, "ple.key_proj") == 0)                  mapped = "ple_key.weight";
+        else if (strcmp(rest, "ple.value_proj") == 0)                mapped = "ple_value.weight";
         else if (strcmp(rest, "mlp.shared_expert.gate_proj") == 0)   mapped = "ffn_gate_shexp.weight";
         else if (strcmp(rest, "mlp.shared_expert.up_proj") == 0)     mapped = "ffn_up_shexp.weight";
         else if (strcmp(rest, "mlp.shared_expert.down_proj") == 0)   mapped = "ffn_down_shexp.weight";
+        else if (strcmp(rest, "mlp.experts.gate_proj") == 0)         mapped = "ffn_gate_exps.weight";
+        else if (strcmp(rest, "mlp.experts.up_proj") == 0)           mapped = "ffn_up_exps.weight";
+        else if (strcmp(rest, "mlp.experts.down_proj") == 0)         mapped = "ffn_down_exps.weight";
         else if (strcmp(rest, "mlp.gate_proj") == 0)                 mapped = "ffn_gate.weight";
         else if (strcmp(rest, "mlp.up_proj") == 0)                   mapped = "ffn_up.weight";
         else if (strcmp(rest, "mlp.down_proj") == 0)                 mapped = "ffn_down.weight";
@@ -5919,9 +6027,12 @@ static int parse_safetensors_lora(const uint8_t *map, size_t file_size,
                 set_err(err, err_bytes, "unsupported Safetensors LoRA dtype '%s' on %s", dtype_s, tkey);
                 return -1;
             }
-            if (nd != 2 || !has_offs || off1 < off0 || off1 > (uint64_t)data_avail ||
-                (uint64_t)shape[0] * (uint64_t)shape[1] * elem_b != (off1 - off0)) {
-                set_err(err, err_bytes, "invalid Safetensors 2D shape or byte extent on %s", tkey);
+            uint64_t expected_elems = (nd == 3)
+                ? ((uint64_t)shape[0] * (uint64_t)shape[1] * (uint64_t)shape[2])
+                : ((uint64_t)shape[0] * (uint64_t)shape[1]);
+            if ((nd != 2 && nd != 3) || !has_offs || off1 < off0 || off1 > (uint64_t)data_avail ||
+                expected_elems * elem_b != (off1 - off0)) {
+                set_err(err, err_bytes, "invalid Safetensors 2D/3D shape or byte extent on %s", tkey);
                 return -1;
             }
 
@@ -5936,14 +6047,18 @@ static int parse_safetensors_lora(const uint8_t *map, size_t file_size,
                 (*entries)[idx].has_a = 1;
                 (*entries)[idx].a_ptr = data_base + (size_t)off0;
                 (*entries)[idx].a_type = gtype;
-                (*entries)[idx].a_rank = (int)shape[0];
-                (*entries)[idx].a_in_dim = (int)shape[1];
+                (*entries)[idx].a_ndims = nd;
+                (*entries)[idx].a_n_experts = (nd == 3) ? (int)shape[0] : 1;
+                (*entries)[idx].a_rank = (int)shape[nd == 3 ? 1 : 0];
+                (*entries)[idx].a_in_dim = (int)shape[nd == 3 ? 2 : 1];
             } else {
                 (*entries)[idx].has_b = 1;
                 (*entries)[idx].b_ptr = data_base + (size_t)off0;
                 (*entries)[idx].b_type = gtype;
-                (*entries)[idx].b_out_dim = (int)shape[0];
-                (*entries)[idx].b_rank = (int)shape[1];
+                (*entries)[idx].b_ndims = nd;
+                (*entries)[idx].b_n_experts = (nd == 3) ? (int)shape[0] : 1;
+                (*entries)[idx].b_out_dim = (int)shape[nd == 3 ? 1 : 0];
+                (*entries)[idx].b_rank = (int)shape[nd == 3 ? 2 : 1];
             }
         }
         p = st_skip_ws(p, end);
@@ -5952,7 +6067,8 @@ static int parse_safetensors_lora(const uint8_t *map, size_t file_size,
     return 0;
 }
 
-static int parse_gguf_lora(const uint8_t *map, size_t file_size, float *out_alpha,
+static int parse_gguf_lora(const uint8_t *map, size_t file_size,
+                           float *out_alpha, float *out_alpha_exp,
                            RawLoraEntry **entries, int *n_entries, int *cap_entries,
                            char *err, size_t err_bytes) {
     GgufReader r = { map, map + file_size };
@@ -5982,6 +6098,11 @@ static int parse_gguf_lora(const uint8_t *map, size_t file_size, float *out_alph
                 set_err(err, err_bytes, "invalid adapter.lora.alpha");
                 return -1;
             }
+        } else if (key_eq(k, kl, "psionic.lora.alpha_exp")) {
+            if (gr_scalar_f32(&r, vt, out_alpha_exp)) {
+                set_err(err, err_bytes, "invalid psionic.lora.alpha_exp");
+                return -1;
+            }
         } else {
             if (gr_skip_val(&r, vt)) {
                 set_err(err, err_bytes, "corrupt KV entry in GGUF LoRA");
@@ -6005,14 +6126,14 @@ static int parse_gguf_lora(const uint8_t *map, size_t file_size, float *out_alph
         const char *nm = NULL;
         uint64_t nl = 0;
         if (gr_str_view(&r, &nm, &nl) || nl == 0 || nl >= sizeof(descs[i].name) ||
-            gr_u32(&r, &descs[i].ndims) || descs[i].ndims != 2) {
+            gr_u32(&r, &descs[i].ndims) || (descs[i].ndims != 2 && descs[i].ndims != 3)) {
             free(descs);
-            set_err(err, err_bytes, "LoRA tensor must have valid name and 2D shape");
+            set_err(err, err_bytes, "LoRA tensor must have valid name and 2D/3D shape");
             return -1;
         }
         memcpy(descs[i].name, nm, (size_t)nl);
         descs[i].name[nl] = '\0';
-        for (uint32_t d = 0; d < 2; d++) {
+        for (uint32_t d = 0; d < descs[i].ndims; d++) {
             if (gr_u64(&r, &descs[i].dims[d]) || descs[i].dims[d] == 0 || descs[i].dims[d] > (1ULL << 24)) {
                 free(descs);
                 set_err(err, err_bytes, "invalid LoRA tensor dimension on %s", descs[i].name);
@@ -6035,8 +6156,13 @@ static int parse_gguf_lora(const uint8_t *map, size_t file_size, float *out_alph
     }
 
     for (uint64_t i = 0; i < n_tensors; i++) {
-        uint64_t d4[4] = { descs[i].dims[0], descs[i].dims[1], 1, 1 };
-        uint64_t nb = qwen4_type_tensor_bytes(descs[i].type, 2, d4);
+        uint64_t d4[4] = {
+            descs[i].dims[0],
+            descs[i].dims[1],
+            (descs[i].ndims >= 3) ? descs[i].dims[2] : 1ULL,
+            1ULL
+        };
+        uint64_t nb = qwen4_type_tensor_bytes(descs[i].type, descs[i].ndims, d4);
         if (nb == 0 || descs[i].rel_off > (uint64_t)(file_size - data_off) ||
             nb > (uint64_t)(file_size - data_off) - descs[i].rel_off) {
             free(descs);
@@ -6060,16 +6186,21 @@ static int parse_gguf_lora(const uint8_t *map, size_t file_size, float *out_alph
         int idx = find_or_add_lora_entry(entries, n_entries, cap_entries, target);
         if (idx < 0) { free(descs); set_err(err, err_bytes, "out of memory"); return -1; }
         const uint8_t *ptr = map + data_off + (size_t)descs[i].rel_off;
+        int n_exp = (descs[i].ndims == 3) ? (int)descs[i].dims[2] : 1;
         if (is_a) {
             (*entries)[idx].has_a = 1;
             (*entries)[idx].a_ptr = ptr;
             (*entries)[idx].a_type = descs[i].type;
+            (*entries)[idx].a_ndims = (int)descs[i].ndims;
+            (*entries)[idx].a_n_experts = n_exp;
             (*entries)[idx].a_in_dim = (int)descs[i].dims[0];
             (*entries)[idx].a_rank = (int)descs[i].dims[1];
         } else {
             (*entries)[idx].has_b = 1;
             (*entries)[idx].b_ptr = ptr;
             (*entries)[idx].b_type = descs[i].type;
+            (*entries)[idx].b_ndims = (int)descs[i].ndims;
+            (*entries)[idx].b_n_experts = n_exp;
             (*entries)[idx].b_rank = (int)descs[i].dims[0];
             (*entries)[idx].b_out_dim = (int)descs[i].dims[1];
         }
@@ -6088,6 +6219,94 @@ void qwen4_lora_free(Qwen4LoraAdapter *a) {
         free(a->pairs);
     }
     memset(a, 0, sizeof(*a));
+}
+
+static int validate_raw_lora_entry(const RawLoraEntry *e, char *err, size_t err_bytes) {
+    if (!e->has_a || !e->has_b) {
+        set_err(err, err_bytes, "incomplete LoRA pair for '%s' (missing %s)",
+                e->target, !e->has_a ? "lora_a" : "lora_b");
+        return -1;
+    }
+    if (e->a_ndims != e->b_ndims || (e->a_ndims != 2 && e->a_ndims != 3) ||
+        e->a_n_experts != e->b_n_experts || e->a_n_experts < 1) {
+        set_err(err, err_bytes, "LoRA ndims/expert mismatch on '%s'", e->target);
+        return -1;
+    }
+    if (e->a_rank != e->b_rank || e->a_rank < 1 || e->a_rank > 1024) {
+        set_err(err, err_bytes, "LoRA rank mismatch or out-of-range on '%s' (a_rank=%d, b_rank=%d)",
+                e->target, e->a_rank, e->b_rank);
+        return -1;
+    }
+    return 0;
+}
+
+static int dequant_lora_slice_into_padded(const RawLoraEntry *e,
+                                          float user_scale,
+                                          float alpha_val,
+                                          int exp_in,
+                                          int n_exp,
+                                          int r_pad,
+                                          int rank_off,
+                                          int out_off,
+                                          int total_out,
+                                          float *a_pad,
+                                          float *b_pad,
+                                          float **io_row_tmp,
+                                          size_t *io_row_tmp_cap,
+                                          char *err,
+                                          size_t err_bytes) {
+    const int r = e->a_rank;
+    const int part_out = e->b_out_dim;
+    uint64_t a_row_bytes = qwen4_type_row_bytes(e->a_type, (uint64_t)exp_in);
+    uint64_t b_row_bytes = qwen4_type_row_bytes(e->b_type, (uint64_t)r);
+    if (a_row_bytes == 0 || b_row_bytes == 0) {
+        set_err(err, err_bytes, "unsupported LoRA quantization row layout on '%s'", e->target);
+        return -1;
+    }
+    if ((size_t)r > *io_row_tmp_cap) {
+        float *np = (float *)realloc(*io_row_tmp, (size_t)r * sizeof(float));
+        if (!np) { set_err(err, err_bytes, "out of memory"); return -1; }
+        *io_row_tmp = np;
+        *io_row_tmp_cap = (size_t)r;
+    }
+    float *row_tmp = *io_row_tmp;
+    float eff_scale = user_scale * ((alpha_val > 0.0f) ? (alpha_val / (float)r) : 1.0f);
+
+    for (int ex = 0; ex < n_exp; ex++) {
+        float *a_ex = a_pad + (size_t)ex * (size_t)r_pad * (size_t)exp_in;
+        float *b_ex = b_pad + (size_t)ex * (size_t)total_out * (size_t)r_pad;
+        for (int ri = 0; ri < r; ri++) {
+            float *arow = a_ex + (size_t)(rank_off + ri) * (size_t)exp_in;
+            uint64_t src_row = (uint64_t)ex * (uint64_t)r + (uint64_t)ri;
+            if (qwen4_dequant_row_f32(e->a_type, e->a_ptr + src_row * a_row_bytes, arow, exp_in) != 0) {
+                set_err(err, err_bytes, "failed to dequantize LoRA A row on '%s'", e->target);
+                return -1;
+            }
+            for (int c = 0; c < exp_in; c++) {
+                if (!isfinite(arow[c])) {
+                    set_err(err, err_bytes, "non-finite weight in LoRA A on '%s'", e->target);
+                    return -1;
+                }
+            }
+        }
+        for (int oi = 0; oi < part_out; oi++) {
+            uint64_t src_row = (uint64_t)ex * (uint64_t)part_out + (uint64_t)oi;
+            if (qwen4_dequant_row_f32(e->b_type, e->b_ptr + src_row * b_row_bytes, row_tmp, r) != 0) {
+                set_err(err, err_bytes, "failed to dequantize LoRA B row on '%s'", e->target);
+                return -1;
+            }
+            float *brow = b_ex + (size_t)(out_off + oi) * (size_t)r_pad + (size_t)rank_off;
+            for (int ri = 0; ri < r; ri++) {
+                float v = row_tmp[ri] * eff_scale;
+                if (!isfinite(v)) {
+                    set_err(err, err_bytes, "non-finite weight in LoRA B on '%s'", e->target);
+                    return -1;
+                }
+                brow[ri] = v;
+            }
+        }
+    }
+    return 0;
 }
 
 int qwen4_lora_load_file(const char *path,
@@ -6122,11 +6341,11 @@ int qwen4_lora_load_file(const char *path,
 
     RawLoraEntry *entries = NULL;
     int n_entries = 0, cap_entries = 0;
-    float alpha = 0.0f;
+    float alpha = 0.0f, alpha_exp = 0.0f;
     int prc = 0;
 
     if (rd_le32(map) == QWEN4_GGUF_MAGIC) {
-        prc = parse_gguf_lora(map, file_size, &alpha, &entries, &n_entries, &cap_entries, err, err_bytes);
+        prc = parse_gguf_lora(map, file_size, &alpha, &alpha_exp, &entries, &n_entries, &cap_entries, err, err_bytes);
     } else {
         prc = parse_safetensors_lora(map, file_size, &entries, &n_entries, &cap_entries, err, err_bytes);
     }
@@ -6138,116 +6357,173 @@ int qwen4_lora_load_file(const char *path,
     }
 
     out->alpha = alpha;
+    out->alpha_exp = (alpha_exp > 0.0f) ? alpha_exp : alpha;
     out->pairs = (Qwen4LoraPair *)calloc((size_t)n_entries, sizeof(Qwen4LoraPair));
-    if (!out->pairs) {
+    uint8_t *consumed = (uint8_t *)calloc((size_t)n_entries, sizeof(uint8_t));
+    if (!out->pairs || !consumed) {
+        free(consumed);
         free(entries);
         qwen4_unmap_file(map, map_size);
         set_err(err, err_bytes, "out of memory allocating LoRA pairs");
         return -1;
     }
-    out->n_pairs = n_entries;
 
     float *row_tmp = NULL;
     size_t row_tmp_cap = 0;
+    int out_idx = 0;
 
     for (int i = 0; i < n_entries; i++) {
+        if (consumed[i]) continue;
         const RawLoraEntry *e = &entries[i];
-        if (!e->has_a || !e->has_b) {
-            set_err(err, err_bytes, "incomplete LoRA pair for '%s' (missing %s)",
-                    e->target, !e->has_a ? "lora_a" : "lora_b");
-            goto fail;
+        if (validate_raw_lora_entry(e, err, err_bytes) != 0) goto fail;
+
+        if (is_optional_unbound_mtp_lora(base_gguf, e->target)) {
+            consumed[i] = 1;
+            out->skipped_mtp_pairs++;
+            continue;
         }
-        if (e->a_rank != e->b_rank || e->a_rank < 1 || e->a_rank > 1024) {
-            set_err(err, err_bytes, "LoRA rank mismatch or out-of-range on '%s' (a_rank=%d, b_rank=%d)",
-                    e->target, e->a_rank, e->b_rank);
-            goto fail;
-        }
+
         const Qwen4Tensor *base_t = find_base_linear_tensor(base_gguf, e->target);
-        if (!base_t) {
-            set_err(err, err_bytes, "LoRA target '%s' [in=%d, out=%d] does not exist in loaded %s trunk",
-                    e->target, e->a_in_dim, e->b_out_dim, base_gguf->hp.name[0] ? base_gguf->hp.name : "qwen4exp");
-            goto fail;
-        }
-        int exp_in = (int)base_t->dims[0];
-        int exp_out = (int)base_t->dims[1];
-        if (e->a_in_dim != exp_in || e->b_out_dim != exp_out) {
-            set_err(err, err_bytes, "LoRA dimension mismatch on '%s': adapter [%d -> %d] vs model [%d -> %d]",
-                    e->target, e->a_in_dim, e->b_out_dim, exp_in, exp_out);
-            goto fail;
-        }
-
-        int r = e->a_rank;
-        int r_pad = ((r + 31) / 32) * 32;
-        Qwen4LoraPair *dst = &out->pairs[i];
-        snprintf(dst->target_name, sizeof(dst->target_name), "%s", e->target);
-        dst->in_dim = exp_in;
-        dst->out_dim = exp_out;
-        dst->rank = r;
-        dst->rank_pad = r_pad;
-        if (r_pad > out->max_rank_pad) out->max_rank_pad = r_pad;
-
-        size_t a_elems = (size_t)r_pad * (size_t)exp_in;
-        size_t b_elems = (size_t)exp_out * (size_t)r_pad;
-        dst->a_pad = (float *)calloc(a_elems, sizeof(float));
-        dst->b_pad = (float *)calloc(b_elems, sizeof(float));
-        if (!dst->a_pad || !dst->b_pad) {
-            set_err(err, err_bytes, "out of memory allocating padded LoRA matrices");
-            goto fail;
-        }
-
-        uint64_t a_row_bytes = qwen4_type_row_bytes(e->a_type, (uint64_t)exp_in);
-        uint64_t b_row_bytes = qwen4_type_row_bytes(e->b_type, (uint64_t)r);
-        if (a_row_bytes == 0 || b_row_bytes == 0) {
-            set_err(err, err_bytes, "unsupported LoRA quantization row layout on '%s'", e->target);
-            goto fail;
-        }
-
-        for (int ri = 0; ri < r; ri++) {
-            float *arow = dst->a_pad + (size_t)ri * (size_t)exp_in;
-            if (qwen4_dequant_row_f32(e->a_type, e->a_ptr + (uint64_t)ri * a_row_bytes, arow, exp_in) != 0) {
-                set_err(err, err_bytes, "failed to dequantize LoRA A row on '%s'", e->target);
+        if (base_t) {
+            consumed[i] = 1;
+            int exp_in = (int)base_t->dims[0];
+            int exp_out = (int)base_t->dims[1];
+            int exp_ne = (base_t->ndims == 3) ? (int)base_t->dims[2] : 1;
+            if ((int)base_t->ndims != e->a_ndims || e->a_in_dim != exp_in ||
+                e->b_out_dim != exp_out || e->a_n_experts != exp_ne) {
+                set_err(err, err_bytes, "LoRA dimension mismatch on '%s': adapter [%d -> %d x %d] vs model [%d -> %d x %d]",
+                        e->target, e->a_in_dim, e->b_out_dim, e->a_n_experts, exp_in, exp_out, exp_ne);
                 goto fail;
             }
-            for (int c = 0; c < exp_in; c++) {
-                if (!isfinite(arow[c])) {
-                    set_err(err, err_bytes, "non-finite weight in LoRA A on '%s'", e->target);
-                    goto fail;
-                }
-            }
-        }
 
-        if ((size_t)r > row_tmp_cap) {
-            float *np = (float *)realloc(row_tmp, (size_t)r * sizeof(float));
-            if (!np) { set_err(err, err_bytes, "out of memory"); goto fail; }
-            row_tmp = np;
-            row_tmp_cap = (size_t)r;
-        }
-        float eff_scale = user_scale * ((alpha > 0.0f) ? (alpha / (float)r) : 1.0f);
-        for (int oi = 0; oi < exp_out; oi++) {
-            if (qwen4_dequant_row_f32(e->b_type, e->b_ptr + (uint64_t)oi * b_row_bytes, row_tmp, r) != 0) {
-                set_err(err, err_bytes, "failed to dequantize LoRA B row on '%s'", e->target);
+            int r = e->a_rank;
+            int r_pad = (e->a_ndims == 3) ? (((r + 7) / 8) * 8) : (((r + 31) / 32) * 32);
+            Qwen4LoraPair *dst = &out->pairs[out_idx++];
+            snprintf(dst->target_name, sizeof(dst->target_name), "%s", e->target);
+            dst->ndims = e->a_ndims;
+            dst->n_experts = exp_ne;
+            dst->in_dim = exp_in;
+            dst->out_dim = exp_out;
+            dst->rank = r;
+            dst->rank_pad = r_pad;
+            if (r_pad > out->max_rank_pad) out->max_rank_pad = r_pad;
+
+            size_t a_elems = (size_t)exp_ne * (size_t)r_pad * (size_t)exp_in;
+            size_t b_elems = (size_t)exp_ne * (size_t)exp_out * (size_t)r_pad;
+            dst->a_pad = (float *)calloc(a_elems, sizeof(float));
+            dst->b_pad = (float *)calloc(b_elems, sizeof(float));
+            if (!dst->a_pad || !dst->b_pad) {
+                set_err(err, err_bytes, "out of memory allocating padded LoRA matrices");
                 goto fail;
             }
-            float *brow = dst->b_pad + (size_t)oi * (size_t)r_pad;
-            for (int ri = 0; ri < r; ri++) {
-                float v = row_tmp[ri] * eff_scale;
-                if (!isfinite(v)) {
-                    set_err(err, err_bytes, "non-finite weight in LoRA B on '%s'", e->target);
-                    goto fail;
-                }
-                brow[ri] = v;
+
+            float pair_alpha = (e->a_ndims == 3) ? out->alpha_exp : out->alpha;
+            if (dequant_lora_slice_into_padded(e, user_scale, pair_alpha, exp_in, exp_ne, r_pad,
+                                               0, 0, exp_out, dst->a_pad, dst->b_pad,
+                                               &row_tmp, &row_tmp_cap, err, err_bytes) != 0) {
+                goto fail;
             }
+            out->total_gpu_bytes += (uint64_t)(a_elems + b_elems) * sizeof(float);
+            continue;
         }
 
-        out->total_gpu_bytes += (uint64_t)(a_elems + b_elems) * sizeof(float);
+        /* Lossless block-diagonal fusion for split LoRA targets onto fused base GGUF tensors */
+        char fused_name[128] = {0}, partner_name[128] = {0};
+        int slot = 0, rows0 = 0, rows1 = 0;
+        if (resolve_split_to_fused_lora(base_gguf, e->target, fused_name, sizeof(fused_name),
+                                        partner_name, sizeof(partner_name), &slot, &rows0, &rows1) == 0) {
+            const Qwen4Tensor *fused_t = find_base_linear_tensor(base_gguf, fused_name);
+            int partner_idx = find_lora_entry_index(entries, n_entries, partner_name);
+            const RawLoraEntry *e_part = (partner_idx >= 0 && !consumed[partner_idx]) ? &entries[partner_idx] : NULL;
+            if (e_part && validate_raw_lora_entry(e_part, err, err_bytes) != 0) goto fail;
+
+            consumed[i] = 1;
+            if (e_part) consumed[partner_idx] = 1;
+
+            const RawLoraEntry *e0 = (slot == 0) ? e : e_part;
+            const RawLoraEntry *e1 = (slot == 0) ? e_part : e;
+            int exp_in = (int)fused_t->dims[0];
+            int exp_out = (int)fused_t->dims[1];
+            int exp_ne = (fused_t->ndims == 3) ? (int)fused_t->dims[2] : 1;
+
+            if (rows0 + rows1 != exp_out) {
+                set_err(err, err_bytes, "fused LoRA target '%s' row split (%d + %d) != %d",
+                        fused_name, rows0, rows1, exp_out);
+                goto fail;
+            }
+            if (e0 && (e0->a_ndims != (int)fused_t->ndims || e0->a_in_dim != exp_in ||
+                       e0->b_out_dim != rows0 || e0->a_n_experts != exp_ne)) {
+                set_err(err, err_bytes, "LoRA split-0 '%s' mismatch vs fused '%s'", e0->target, fused_name);
+                goto fail;
+            }
+            if (e1 && (e1->a_ndims != (int)fused_t->ndims || e1->a_in_dim != exp_in ||
+                       e1->b_out_dim != rows1 || e1->a_n_experts != exp_ne)) {
+                set_err(err, err_bytes, "LoRA split-1 '%s' mismatch vs fused '%s'", e1->target, fused_name);
+                goto fail;
+            }
+
+            int r0 = e0 ? e0->a_rank : 0;
+            int r1 = e1 ? e1->a_rank : 0;
+            int r_tot = r0 + r1;
+            if (r_tot < 1 || r_tot > 2048) {
+                set_err(err, err_bytes, "fused LoRA rank %d out of range on '%s'", r_tot, fused_name);
+                goto fail;
+            }
+            int r_pad = ((int)fused_t->ndims == 3) ? (((r_tot + 7) / 8) * 8) : (((r_tot + 31) / 32) * 32);
+            Qwen4LoraPair *dst = &out->pairs[out_idx++];
+            snprintf(dst->target_name, sizeof(dst->target_name), "%s", fused_name);
+            dst->ndims = (int)fused_t->ndims;
+            dst->n_experts = exp_ne;
+            dst->in_dim = exp_in;
+            dst->out_dim = exp_out;
+            dst->rank = r_tot;
+            dst->rank_pad = r_pad;
+            if (r_pad > out->max_rank_pad) out->max_rank_pad = r_pad;
+
+            size_t a_elems = (size_t)exp_ne * (size_t)r_pad * (size_t)exp_in;
+            size_t b_elems = (size_t)exp_ne * (size_t)exp_out * (size_t)r_pad;
+            dst->a_pad = (float *)calloc(a_elems, sizeof(float));
+            dst->b_pad = (float *)calloc(b_elems, sizeof(float));
+            if (!dst->a_pad || !dst->b_pad) {
+                set_err(err, err_bytes, "out of memory allocating fused LoRA matrices");
+                goto fail;
+            }
+
+            float pair_alpha = (dst->ndims == 3) ? out->alpha_exp : out->alpha;
+            if (e0 && dequant_lora_slice_into_padded(e0, user_scale, pair_alpha, exp_in, exp_ne, r_pad,
+                                                     0, 0, exp_out, dst->a_pad, dst->b_pad,
+                                                     &row_tmp, &row_tmp_cap, err, err_bytes) != 0) {
+                goto fail;
+            }
+            if (e1 && dequant_lora_slice_into_padded(e1, user_scale, pair_alpha, exp_in, exp_ne, r_pad,
+                                                     r0, rows0, exp_out, dst->a_pad, dst->b_pad,
+                                                     &row_tmp, &row_tmp_cap, err, err_bytes) != 0) {
+                goto fail;
+            }
+            out->total_gpu_bytes += (uint64_t)(a_elems + b_elems) * sizeof(float);
+            continue;
+        }
+
+        set_err(err, err_bytes, "LoRA target '%s' [in=%d, out=%d] does not exist in loaded %s trunk",
+                e->target, e->a_in_dim, e->b_out_dim, base_gguf->hp.name[0] ? base_gguf->hp.name : "qwen4exp");
+        goto fail;
     }
 
+    out->n_pairs = out_idx;
+    if (out->n_pairs == 0) {
+        set_err(err, err_bytes, "LoRA adapter matched zero active tensors in loaded %s trunk",
+                base_gguf->hp.name[0] ? base_gguf->hp.name : "qwen4exp");
+        goto fail;
+    }
+
+    free(consumed);
     free(row_tmp);
     free(entries);
     qwen4_unmap_file(map, map_size);
     return 0;
 
 fail:
+    free(consumed);
     free(row_tmp);
     free(entries);
     qwen4_unmap_file(map, map_size);
