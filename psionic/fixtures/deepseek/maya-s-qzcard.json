@@ -1,0 +1,31 @@
+{
+  "schema": "psionic.deepseek.qzcard.v1",
+  "checkpoint_repo": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "checkpoint_revision": "08c8657f",
+  "source_shards": [
+    "model-00002-of-00048.safetensors",
+    "model-00003-of-00048.safetensors",
+    "model-00043-of-00048.safetensors"
+  ],
+  "evaluated_layer": 0,
+  "evaluated_routed_experts": 12,
+  "evaluated_routed_weights": 424673280,
+  "trunk_qtype": "Q8_0_BF16_F32",
+  "routed_qtype_evaluated": "IQ2_XS_W1W3_IQ3_S_W2_IMATRIX",
+  "profile": "maya_s",
+  "is_lossy": true,
+  "namespace_tag": "workstation-lossy-maya-s",
+  "calib_streams": 24,
+  "eval_items": 24,
+  "eval_disjoint": true,
+  "mean_kl": 0.03519743,
+  "p99_kl": 0.14945909,
+  "top1_agreement": 0.91666667,
+  "near_tie_regret": 0.00046209,
+  "mean_route_weight_l1": 0.00047656,
+  "shootout_pass_delta": 0.0,
+  "max_mean_kl_bound": 0.12,
+  "artifact_bytes": 202547200,
+  "artifact_sha256": "b1e036b65910ffbf0c1f913b5a4bcdee8e346cd1e9b5e38fe2abc4906e3c6ef8",
+  "receipt_sig_sha256": "c1a55317b4360678a3fa9ee953dd913a607a9c7740e55d96905633cc84d2deb4"
+}

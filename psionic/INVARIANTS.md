@@ -1,6 +1,43 @@
 # Invariants — psionic/INVARIANTS.md
 
-> Scope: Psionic ML, tensors, kernels, models, serving, Pylon, robotics, ASR (87 invariants). Indexed from root [INVARIANTS.md](../INVARIANTS.md).
+> Scope: Psionic ML, tensors, kernels, models, serving, Pylon, robotics, ASR (88 invariants). Indexed from root [INVARIANTS.md](../INVARIANTS.md).
+
+## DeepSeek-V4.1 Maya-S workstation quantization, S > 2,414 prompt skip, and Metal 4 / CUDA .ptxb serving enforce >= 8-bit trunk, signed QzCard admission, and 0-ULP skip parity
+
+`psionic/lib/deepseek/quant-recipe.coax` (`#authority`) enforces the Ch 101
+`Maya-S`, `IQ2_XS`, `IQ3_XXS`, and `Exact FP4/FP8` format, hardware-floor,
+importance-weighted `imatrix` / `IQ2_XS` quantization, signed `QzCard`, and
+`S > 2,414` prompt-skip contracts on top of `recipe.coax` and `flash-plan.coax`:
+1. **Trunk `>= 8-bit` invariant:** All 40 layers of MLA projections, KV
+   compressors, 32-head sparse indexers, F32 Sinkhorn-20 HC mixes (`hc_attn_*`,
+   `hc_ffn_*`), BF16/F32 routers, shared experts, norms, and the `129,280`
+   `embed.weight` / `head.weight` matrices remain `>= 8-bit` (`FP8+UE8M0`,
+   `Q8_0`, `BF16`, `F32`); sub-8-bit (`IQ2_*` / `IQ3_*`) quantization is restricted
+   exclusively to routed MoE experts, and any `< 16 GB` GPU (`< 16,000,000,000 B`)
+   is refused with `DqStatus.gpu_under_16gb`.
+2. **Signed `QzCard` & namespace isolation:** Lossy workstation artifacts
+   (`maya_s`, `maya_iq2_xs`, `maya_iq3_xxs`) require `>= 16` calibration streams,
+   a strictly disjoint held-out evaluation split, `mean_kl <= 0.12` vs exact
+   `FP4/FP8`, Ch 91 near-tie router regret validation, a valid SHA-256 receipt
+   signature, and the `"workstation-lossy-maya-s"` namespace tag (`dq_qzcard_admit`
+   refuses `"exact-qualification"` with `DqStatus.namespace_violation`).
+3. **Exact `S > 2,414` prompt-skip (`2,414 = 19 * 127 + 1`):** Because
+   `compress_ratios[20..39] == 1` and `kv_source == 20`, skipping layers `21..39`
+   on prefix positions `< S - 2,414` preserves the exact causal attention cone of
+   the final prompt token (`S - 1`) and every subsequent decode token (`>= S`),
+   producing **0-ULP bit-identical** prefill and decode logits to full-prefix
+   prefill on both Metal 4 and `.ptxb` CUDA (`SM89`, `STACK: 0, LOCAL: 0`).
+4. **Pure-Coax GPU runtime & unified SSE server:** `psionic/lib/deepseek/{gpu-kernels-common,metal-kernels,cuda-kernels}.coax`
+   emit all 21 Metal 4 and CUDA kernels from Coax (`zero` hand-written `.metal`
+   or `.cu`), paired with `psionic/platform/deepseek-{engine.h,gpu-core.h,metal.c,cuda.c,serve.cc}`
+   and `psionic/tools/deepseek-maya-quantize.c` (sharing `deepseek-v41-serve.h`'s
+   `129,280` BPE + `<｜DSML｜ calls>` OpenAI tool-call parser, 4-slot GPU
+   `DsSnapshot` LRU prefix cache, and `< 50 ms` `poll(POLLHUP)` disconnect abort).
+
+Check: `./coax/bin/coax test psionic/lib/deepseek/quant-recipe.coax --library`,
+`./coax/bin/coax mutate psionic/lib/deepseek/quant-recipe.coax --root-only`
+(zero surviving mutants), and `psionic/tests/check_deepseek_ds5.sh` (strict
+`-Wall -Wextra -Werror` + ASan/UBSan).
 
 ## Post-quantum executor releases, settlement verdicts, mesh witnesses, and GPU SHA-256 kernels refuse classical downgrade and fault mismatch
 

@@ -1,0 +1,87 @@
+// Unified Coax C library bundle for DeepSeek-V4.1 DS5 Metal 4, CUDA .ptxb,
+// Maya-S real-shard quantizer, and #authority CPU-vs-GPU parity harness.
+#run_steps 1000000;
+#load "quant-recipe.coax";
+#load "hot-swap.coax";
+#load "sparse-chunk.coax";
+#load "hyper.coax";
+#load "expert.coax";
+#load "engram-rows.coax";
+
+// Packs KQ_IQ2XXS_GRID, KQ_IQ2XS_GRID, KQ_IQ2S_GRID, KQ_IQ3XXS_GRID,
+// KQ_IQ3S_GRID, and KQ_KSIGNS into the 4,384-word u32 GPU constant table.
+ds_coax_fill_iq_grids :: (out:[]u32)->int #export_c #effects(all) {
+    if out.count < 4384 { return -1; }
+    for i:0..<256 {
+        u := KQ_IQ2XXS_GRID[i];
+        out[0 + 2*i]     = cast(u32)(u & 0xffffffff);
+        out[0 + 2*i + 1] = cast(u32)(u >> 32);
+    }
+    for i:0..<512 {
+        u := KQ_IQ2XS_GRID[i];
+        out[512 + 2*i]     = cast(u32)(u & 0xffffffff);
+        out[512 + 2*i + 1] = cast(u32)(u >> 32);
+    }
+    for i:0..<1024 {
+        u := KQ_IQ2S_GRID[i];
+        out[1536 + 2*i]     = cast(u32)(u & 0xffffffff);
+        out[1536 + 2*i + 1] = cast(u32)(u >> 32);
+    }
+    for i:0..<256 {
+        out[3584 + i] = KQ_IQ3XXS_GRID[i];
+    }
+    for i:0..<512 {
+        out[3840 + i] = KQ_IQ3S_GRID[i];
+    }
+    for i:0..<32 {
+        b0 := cast(u32)KQ_KSIGNS[4*i];
+        b1 := cast(u32)KQ_KSIGNS[4*i + 1];
+        b2 := cast(u32)KQ_KSIGNS[4*i + 2];
+        b3 := cast(u32)KQ_KSIGNS[4*i + 3];
+        out[4352 + i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    return 0;
+}
+
+// Populates [max_seq * rope_dim] pure-window and compressed-YaRN [cos, sin] tables via #authority da_coeff.
+ds_coax_build_rope_tables :: (max_seq:int, rope_dim:int, win_out:[]f32, comp_out:[]f32)->int #export_c #effects(all) {
+    if max_seq < 1 || max_seq > 1048576 || !da_rope_width(rope_dim) { return -1; }
+    need := max_seq * rope_dim;
+    if win_out.count < need || comp_out.count < need { return -2; }
+    stage:[64]f32;
+    for pos:0..<max_seq {
+        rw := da_coeff(false, rope_dim, pos, win_out[pos*rope_dim ..< (pos+1)*rope_dim], stage[0..<rope_dim], false);
+        if rw.status != DkStatus.ok { return -3; }
+        rc := da_coeff(true, rope_dim, pos, comp_out[pos*rope_dim ..< (pos+1)*rope_dim], stage[0..<rope_dim], false);
+        if rc.status != DkStatus.ok { return -4; }
+    }
+    return 0;
+}
+
+// Computes the 24 deterministic Engram rolling-XOR prime-bucket row indices
+// (8 bigrams + 8 trigrams + 8 4-grams, matching engram-hash.coax eg_hash)
+// for a 4-token lookback window [t0, t1, t2, t3] on Engram slot `slot_pair` (0 or 1),
+// scaled modulo `total_rows` when `total_rows < EG_ROWS[slot_pair]` (or exact `EG_OFFSETS + rolling % EG_PRIMES` when full).
+ds_coax_engram_rows24 :: (
+    t0:int, t1:int, t2:int, t3:int, slot_pair:int, total_rows:int, out_rows:[]s32
+)->int #export_c #effects(all) {
+    if slot_pair < 0 || slot_pair > 1 || total_rows < 24 || out_rows.count < 24 { return -1; }
+    look := [4]int.[t0, t1, t2, t3];
+    full_rows := EG_ROWS[slot_pair];
+    sub_bucket := total_rows / 24;
+    rolling := cast(u64)look[0] * EG_MULT[slot_pair * 4];
+    for back:1..<4 {
+        rolling ^= cast(u64)look[back] * EG_MULT[slot_pair * 4 + back];
+        for head:0..<8 {
+            h_idx := (back - 1) * 8 + head;
+            gi := slot_pair * 24 + h_idx;
+            p := cast(u64)EG_PRIMES[gi];
+            if total_rows == full_rows {
+                out_rows[h_idx] = cast(s32)(cast(int)(rolling % p) + EG_OFFSETS[gi]);
+            } else {
+                out_rows[h_idx] = cast(s32)(h_idx * sub_bucket + cast(int)((rolling % p) % cast(u64)sub_bucket));
+            }
+        }
+    }
+    return 0;
+}

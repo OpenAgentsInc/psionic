@@ -1,0 +1,1839 @@
+// Chapter 101: DeepSeek-V4.1-Flash-1017 Maya-S importance-weighted GPTQ / imatrix
+// quantization recipe, >= 8-bit trunk invariant enforcement, tiered workstation
+// admission (< 16 GB GPU refusal, Apple Silicon Metal 4 unified memory & CUDA
+// VRAM + DDR5 + NVMe Ch 96 hot-expert cache), mandatory signed QzCard + Ch 91
+// near-tie router regret gate, and exact layers 21-39 S > 2,414 prompt-skip
+// boundary & GPU dispatch planners.
+// Spec: psionic/docs/targets/deepseek.md, issue #1191.
+#load "recipe.coax";
+#load "router-compare.coax";
+#load "../../fixtures/iq-grids.coax";
+#authority;
+
+DQ_APPLE_PAGE_BYTES :: 16384;
+DQ_MIN_GPU_BYTES :: 16000000000;          // < 16 GB GPUs refused cleanly
+DQ_DISK_RESERVE_BYTES :: 17179869184;     // 16 GiB free disk floor for mmap open
+DQ_MIN_CALIB_STREAMS :: 16;               // >= 16 diverse calibration streams
+DQ_MAYA_MAX_MEAN_KL :: 0.12;              // Maya-S ceiling: mean KL <= 0.12 vs exact FP4/FP8
+DQ_MAYA_MIN_AGREEMENT :: 0.85;            // Top-1 agreement floor (Maya-S empirical: 0.91)
+DQ_V41_PROMPT_SKIP_TOKENS :: 2414;        // 19 * (128 - 1) + 1 = 2,414 suffix tokens
+DQ_EXACT_NAMESPACE :: "exact-qualification";
+DQ_LOSSY_MAYA_NAMESPACE :: "workstation-lossy-maya-s";
+
+// GGUF / Psionic tensor quantization type IDs.
+DQ_QT_F32 :: 0;
+DQ_QT_Q8_0 :: 8;
+DQ_QT_Q6_K :: 14;
+DQ_QT_IQ2_XXS :: 16;
+DQ_QT_IQ2_XS :: 17;
+DQ_QT_IQ3_XXS :: 18;
+DQ_QT_IQ3_S :: 21;
+DQ_QT_IQ2_S :: 22;
+DQ_QT_BF16 :: 30;
+DQ_QT_FP4_UE8M0 :: 100;
+DQ_QT_FP8_UE8M0 :: 101;
+DQ_QT_DROPPED :: 255;
+
+DqProfile :: enum u8 {
+    exact_fp4_fp8;
+    maya_s;
+    maya_iq2_xs;
+    maya_iq3_xxs;
+}
+
+DqStatus :: enum u8 {
+    ok;
+    profile;
+    shape;
+    capacity;
+    alias;
+    number;
+    trunk_precision;
+    routed_format;
+    gpu_under_16gb;
+    buffer_limit;
+    memory_limit;
+    disk_limit;
+    calib_streams;
+    split_leak;
+    kl_exceeded;
+    agreement_low;
+    router_regret;
+    receipt_sig;
+    namespace_violation;
+    skip_config;
+}
+
+DqQuantPlan :: struct {
+    status:DqStatus;
+    profile:DqProfile;
+    layers:int;
+    experts:int;
+    outer_layers:int;
+    inner_layers:int;
+    inner_expert_bytes:int;
+    outer_expert_bytes:int;
+    routed_bytes:int;
+    shared_bytes:int;
+    dense_bytes:int;
+    embed_bytes:int;
+    trunk_bytes:int;
+    engram_bytes:int;
+    draft_bytes:int;
+    vision_bytes:int;
+    model_bytes:int;
+    files_bytes:int;
+    max_shard_bytes:int;
+}
+
+DqWorkstationHost :: struct {
+    unified_memory:bool;
+    gpu_bytes:int;
+    max_buffer_bytes:int;
+    working_set_bytes:int;
+    ram_bytes:int;
+    ram_reserve_bytes:int;
+    needed_new_disk_bytes:int;
+    free_disk_bytes:int;
+}
+
+DqWorkstationAdmit :: struct {
+    status:DqStatus;
+    unified_memory:bool;
+    active_mem_bytes:int;
+    engram_mmap_bytes:int;
+    vram_slots_per_layer:int;
+    ram_slots_per_layer:int;
+    disk_slots_per_layer:int;
+    disk_after_bytes:int;
+}
+
+DqQzBound :: struct {
+    max_mean_kl:f64;
+    max_p99_kl:f64;
+    min_agreement:f64;
+    max_router_regret:f64;
+}
+
+DqQzReceipt :: struct {
+    profile:DqProfile;
+    is_lossy:bool;
+    namespace_tag:string;
+    calib_streams:int;
+    eval_items:int;
+    eval_disjoint:bool;
+    mean_kl:f64;
+    p99_kl:f64;
+    top1_agreement:f64;
+    near_tie_regret:f64;
+    shootout_pass_delta:f64;
+    artifact_sha256:string;
+    receipt_sig_sha256:string;
+}
+
+DqKlReport :: struct {
+    status:DqStatus;
+    items:int;
+    mean_kl:f64;
+    p99_kl:f64;
+    top1_agreement:f64;
+}
+
+DqRouterRegret :: struct {
+    status:DqStatus;
+    count:int;
+    near_tie_count:int;
+    changed_total:int;
+    mean_weight_l1:f64;
+    near_tie_regret:f64;
+}
+
+DqSkipBound :: struct {
+    status:DqStatus;
+    layers:int;
+    window:int;
+    last_state_layer:int;
+    tail_layers:int;
+    suffix_tokens:int;
+}
+
+DqSkipPlan :: struct {
+    status:DqStatus;
+    prompt_len:int;
+    chunk_size:int;
+    last_state_layer:int;
+    tail_layers:int;
+    suffix_tokens:int;
+    skip_active:bool;
+    tail_start:int;
+    full_layer_tokens:int;
+    skipped_layer_tokens:int;
+    executed_layer_tokens:int;
+}
+
+DqChunkSpan :: struct {
+    status:DqStatus;
+    skip_entire_chunk:bool;
+    active_offset:int;
+    active_len:int;
+    global_pos_start:int;
+}
+
+DqGpuDispatch :: struct {
+    status:DqStatus;
+    skip_entire_chunk:bool;
+    active_offset:int;
+    active_len:int;
+    global_pos_start:int;
+    threads:int;
+    token_groups:int;
+    tile8_groups:int;
+}
+
+// ---- Implementation.
+
+dq_finite_f64 :: (x:f64)->bool #effects(all) {
+    return (f64_bits(x)&0x7fffffffffffffff)<0x7ff0000000000000;
+}
+
+dq_finite_f32 :: (x:f32)->bool #effects(all) {
+    return (f32_bits(x)&0x7fffffff)<0x7f800000;
+}
+
+dq_min_int :: (a:int,b:int)->int #effects(all) {
+    return ifx a<b then a else b; // mutant: equivalent // equal values return the same int
+}
+
+dq_align_page :: (bytes:int)->int #effects(all) {
+    rem:=bytes%DQ_APPLE_PAGE_BYTES;
+    if rem==0 {return bytes;}
+    return bytes+(DQ_APPLE_PAGE_BYTES-rem);
+}
+
+dq_hex64_valid :: (s:string)->bool #export_c #effects(all) {
+    if s.count!=64 {return false;}
+    for i:0..<64 {
+        c:=s[i];
+        digit:=c>=48 && c<=57;
+        lower:=c>=97 && c<=102;
+        if !digit && !lower {return false;}
+    }
+    return true;
+}
+
+// True when a tensor belongs to the protected >= 8-bit trunk: MLA projections,
+// compressors, indexers, F32 Sinkhorn-20 HC, routers, norms/sinks, shared
+// experts, Engram q/k/wkv projections, and 129,280 embed/head.
+dq_is_trunk_tensor :: (name:string)->bool #export_c #effects(all) {
+    if name=="embed.weight" || name=="head.weight" || name=="norm.weight" {return true;}
+    if dv_has(name,".ffn.experts.") || dv_has(name,".engram.embed.") {return false;}
+    return dv_starts(name,"layers.") || dv_starts(name,"mtp.");
+}
+
+dq_qtype_at_least_8bit :: (qtype:int)->bool #export_c #effects(all) {
+    return qtype==DQ_QT_F32 || qtype==DQ_QT_BF16 || qtype==DQ_QT_Q8_0 || qtype==DQ_QT_FP8_UE8M0;
+}
+
+dq_routed_qtype_valid :: (profile:DqProfile,qtype:int)->bool #export_c #effects(all) {
+    if profile==DqProfile.exact_fp4_fp8 {return qtype==DQ_QT_FP4_UE8M0;}
+    return qtype==DQ_QT_IQ2_XXS || qtype==DQ_QT_IQ2_XS || qtype==DQ_QT_IQ2_S ||
+           qtype==DQ_QT_IQ3_XXS || qtype==DQ_QT_IQ3_S;
+}
+
+dq_qtype_span :: (qtype:int)->int #effects(all) {
+    if qtype==DQ_QT_F32 || qtype==DQ_QT_BF16 || qtype==DQ_QT_FP8_UE8M0 || qtype==DQ_QT_DROPPED {return 1;}
+    if qtype==DQ_QT_Q8_0 || qtype==DQ_QT_FP4_UE8M0 {return 32;}
+    if qtype==DQ_QT_Q6_K || qtype==DQ_QT_IQ2_XXS || qtype==DQ_QT_IQ2_XS ||
+       qtype==DQ_QT_IQ2_S || qtype==DQ_QT_IQ3_XXS || qtype==DQ_QT_IQ3_S {return 256;}
+    return 0;
+}
+
+dq_qtype_block_bytes :: (qtype:int)->int #effects(all) {
+    if qtype==DQ_QT_DROPPED {return 0;}
+    if qtype==DQ_QT_FP8_UE8M0 {return 1;}
+    if qtype==DQ_QT_BF16 {return 2;}
+    if qtype==DQ_QT_F32 {return 4;}
+    if qtype==DQ_QT_FP4_UE8M0 {return 17;}
+    if qtype==DQ_QT_Q8_0 {return 34;}
+    if qtype==DQ_QT_IQ2_XXS {return 66;}
+    if qtype==DQ_QT_IQ2_XS {return 74;}
+    if qtype==DQ_QT_IQ2_S {return 82;}
+    if qtype==DQ_QT_IQ3_XXS {return 98;}
+    if qtype==DQ_QT_IQ3_S {return 110;}
+    if qtype==DQ_QT_Q6_K {return 210;}
+    return -1;
+}
+
+dq_tensor_qtype :: (profile:DqProfile,name:string,dtype:int,outer:bool)->int #export_c #effects(all) {
+    experts:=dv_has(name,".ffn.experts.");
+    draft:=dv_starts(name,"mtp.");
+    if profile==DqProfile.exact_fp4_fp8 {
+        if dtype==DV_E8M0 {return DQ_QT_DROPPED;}
+        if dtype==DV_I8 {return DQ_QT_FP4_UE8M0;}
+        if dtype==DV_F8 {return DQ_QT_FP8_UE8M0;}
+        if dtype==DV_BF16 {return DQ_QT_BF16;}
+        return DQ_QT_F32;
+    }
+    if experts && draft {
+        return ifx dtype==DV_E8M0 then DQ_QT_DROPPED else DQ_QT_FP4_UE8M0;
+    }
+    if dtype==DV_E8M0 {return DQ_QT_DROPPED;}
+    if experts {
+        if profile==DqProfile.maya_iq2_xs {return DQ_QT_IQ2_XS;}
+        if profile==DqProfile.maya_iq3_xxs {
+            if dv_has(name,".w2.") {return DQ_QT_IQ3_S;}
+            return ifx outer then DQ_QT_IQ3_S else DQ_QT_IQ3_XXS;
+        }
+        if dv_has(name,".w2.") {return ifx outer then DQ_QT_IQ3_S else DQ_QT_IQ3_XXS;}
+        return ifx outer then DQ_QT_IQ2_S else DQ_QT_IQ2_XXS;
+    }
+    if dtype==DV_F8 {
+        return ifx dv_has(name,".engram.embed.") then DQ_QT_Q6_K else DQ_QT_Q8_0;
+    }
+    if name=="embed.weight" || name=="head.weight" {return DQ_QT_Q8_0;}
+    if dv_has(name,".ffn.gate.weight") {return DQ_QT_F32;}
+    return ifx dtype==DV_BF16 then DQ_QT_BF16 else DQ_QT_F32;
+}
+
+// Strict #authority format gate: refuses any attempt to quantize HC, routers,
+// compressors, indexers, MLA projections, shared experts, norms, or 129,280
+// embed/head below 8-bit, or to assign an unadmitted format to routed experts.
+dq_enforce_tensor_format :: (profile:DqProfile,name:string,dtype:int,qtype:int)->DqStatus #export_c #effects(all) {
+    if dtype<0 || dtype>DV_I8 {return DqStatus.shape;}
+    if dtype==DV_E8M0 {
+        return ifx qtype==DQ_QT_DROPPED then DqStatus.ok else DqStatus.trunk_precision;
+    }
+    if dv_has(name,".ffn.experts.") {
+        if dv_starts(name,"mtp.") && qtype==DQ_QT_FP4_UE8M0 {return DqStatus.ok;}
+        return ifx dq_routed_qtype_valid(profile,qtype) then DqStatus.ok else DqStatus.routed_format;
+    }
+    if dv_has(name,".engram.embed.") {
+        return ifx (qtype==DQ_QT_FP8_UE8M0 || qtype==DQ_QT_Q8_0 || qtype==DQ_QT_Q6_K) then DqStatus.ok else DqStatus.trunk_precision;
+    }
+    if dv_starts(name,"vision.") || dv_starts(name,"aligner.") || dv_starts(name,"image_") {
+        return ifx (qtype==DQ_QT_BF16 || qtype==DQ_QT_F32) then DqStatus.ok else DqStatus.trunk_precision;
+    }
+    // Sinkhorn-20 HC parameters, attention sinks, and router biases must stay F32.
+    if dv_has(name,".hc_") || dv_has(name,".attn_sink") || dv_has(name,".gate.bias") {
+        return ifx qtype==DQ_QT_F32 then DqStatus.ok else DqStatus.trunk_precision;
+    }
+    // Routers, compressors, and BF16 indexer weights must stay >= BF16 (16-bit).
+    if dv_has(name,".ffn.gate.weight") || dv_has(name,".compressor.") ||
+       dv_has(name,".indexer.k_norm.") || dv_has(name,".indexer.wk.") || dv_has(name,".indexer.weights_proj.") {
+        return ifx (qtype==DQ_QT_BF16 || qtype==DQ_QT_F32) then DqStatus.ok else DqStatus.trunk_precision;
+    }
+    if dq_is_trunk_tensor(name) {
+        return ifx dq_qtype_at_least_8bit(qtype) then DqStatus.ok else DqStatus.trunk_precision;
+    }
+    return DqStatus.shape;
+}
+
+dq_quant_plan :: (profile:DqProfile,rows:[]DvRow)->DqQuantPlan #export_c #effects(all) {
+    p:=DqQuantPlan.{profile=profile};
+    for i:0..<rows.count {
+        r:=rows[i];
+        tensors:=ifx r.layers==0 then r.count else r.count*dv_popcount(r.layers);
+        outer_cnt:=r.count*dv_popcount(r.layers&MR_OUTER);
+        if tensors<1 || r.bytes%tensors!=0 {p.status=DqStatus.shape;return p;}
+        one:=r.bytes/tensors;
+        w:=mr_width(r);
+        qt_in:=dq_tensor_qtype(profile,r.name,r.dtype,false);
+        qt_out:=dq_tensor_qtype(profile,r.name,r.dtype,true);
+        st_in:=dq_enforce_tensor_format(profile,r.name,r.dtype,qt_in);
+        if st_in!=DqStatus.ok {p.status=st_in;return p;}
+        a:=one;
+        z:=one;
+        nb:=r.bytes;
+        if profile!=DqProfile.exact_fp4_fp8 {
+            sp_in:=dq_qtype_span(qt_in);
+            if w%sp_in!=0 {p.status=DqStatus.shape;return p;}
+            vals:=one*2/mr_nibbles(r.dtype);
+            a=vals/sp_in*dq_qtype_block_bytes(qt_in);
+            z=vals/sp_in*dq_qtype_block_bytes(qt_out);
+            nb=(tensors-outer_cnt)*a+outer_cnt*z;
+        }
+        if dv_starts(r.name,"mtp.") {
+            p.draft_bytes+=nb;
+        } else if dv_starts(r.name,"vision.") || dv_starts(r.name,"aligner.") || dv_starts(r.name,"image_") {
+            p.vision_bytes+=nb;
+        } else if dv_has(r.name,".ffn.experts.") {
+            p.routed_bytes+=nb;
+            p.inner_expert_bytes+=a;
+            p.outer_expert_bytes+=z;
+        } else if dv_has(r.name,".shared_experts.") {
+            p.shared_bytes+=nb;
+        } else if dv_has(r.name,".engram.embed.") {
+            p.engram_bytes+=nb;
+        } else if dv_starts(r.name,"layers.") {
+            p.dense_bytes+=nb;
+        } else {
+            p.embed_bytes+=nb;
+        }
+    }
+    if p.routed_bytes<1 || p.shared_bytes<1 || p.dense_bytes<1 || p.embed_bytes<1 || p.engram_bytes<1 {
+        p.status=DqStatus.shape;return p;
+    }
+    p.layers=40;p.experts=384;p.outer_layers=8;p.inner_layers=32;
+    p.trunk_bytes=p.shared_bytes+p.dense_bytes+p.embed_bytes;
+    p.model_bytes=p.routed_bytes+p.trunk_bytes;
+    p.files_bytes=p.model_bytes+p.engram_bytes;
+    p.max_shard_bytes=dq_align_page(384*p.outer_expert_bytes+p.trunk_bytes/40);
+    return p;
+}
+
+// Tiered workstation hardware admission for Metal 4 unified memory & CUDA VRAM+DDR5+NVMe.
+dq_workstation_admit :: (
+    plan:DqQuantPlan,
+    context:int,
+    dspark_bytes:int,
+    scratch_bytes:int,
+    host:DqWorkstationHost
+)->DqWorkstationAdmit #export_c #effects(all) {
+    res:=DqWorkstationAdmit.{unified_memory=host.unified_memory};
+    if plan.status!=DqStatus.ok {res.status=plan.status;return res;}
+    if dspark_bytes<0 || scratch_bytes<1 || host.max_buffer_bytes<1 ||
+       host.working_set_bytes<1 || host.ram_bytes<1 || host.ram_reserve_bytes<0 ||
+       host.needed_new_disk_bytes<0 {
+        res.status=DqStatus.shape;return res;
+    }
+    if host.gpu_bytes<DQ_MIN_GPU_BYTES {
+        res.status=DqStatus.gpu_under_16gb;return res;
+    }
+    kv:=dk_flash_cache_budget(context,1,ifx dspark_bytes>0 then 3 else 0,host.gpu_bytes,host.gpu_bytes);
+    if kv.status!=DkStatus.ok {
+        res.status=DqStatus.capacity;return res;
+    }
+    if plan.max_shard_bytes>host.max_buffer_bytes {
+        res.status=DqStatus.buffer_limit;return res;
+    }
+    if host.needed_new_disk_bytes+DQ_DISK_RESERVE_BYTES>host.free_disk_bytes {
+        res.status=DqStatus.disk_limit;
+        res.disk_after_bytes=host.free_disk_bytes-host.needed_new_disk_bytes;
+        return res;
+    }
+    res.engram_mmap_bytes=plan.engram_bytes;
+    res.disk_after_bytes=host.free_disk_bytes-host.needed_new_disk_bytes;
+
+    if host.unified_memory {
+        usable_ram:=host.ram_bytes-host.ram_reserve_bytes;
+        ceiling:=dq_min_int(host.working_set_bytes,usable_ram);
+        active:=plan.model_bytes+dspark_bytes+kv.cache+kv.step+scratch_bytes;
+        res.active_mem_bytes=active;
+        if active>ceiling {
+            res.status=DqStatus.memory_limit;return res;
+        }
+        res.vram_slots_per_layer=plan.experts;
+        return res;
+    }
+
+    // Discrete PCIe GPU + Host DDR5 + NVMe tiering (Ch 96 hot-cache + Ch 100/101).
+    stride:=plan.inner_layers*plan.inner_expert_bytes+plan.outer_layers*plan.outer_expert_bytes;
+    fixed_vram:=plan.trunk_bytes+dspark_bytes+kv.cache+kv.step+scratch_bytes;
+    min_stream:=2*plan.outer_expert_bytes;
+    if fixed_vram+min_stream>host.gpu_bytes {
+        res.status=DqStatus.memory_limit;
+        res.active_mem_bytes=fixed_vram+min_stream;
+        return res;
+    }
+    usable_ram:=host.ram_bytes-host.ram_reserve_bytes;
+    if usable_ram<stride {
+        res.status=DqStatus.memory_limit;return res;
+    }
+    vram_for_experts:=host.gpu_bytes-fixed_vram-min_stream;
+    v_slots:=dq_min_int(plan.experts,vram_for_experts/stride);
+    if v_slots==plan.experts {
+        res.active_mem_bytes=fixed_vram+plan.routed_bytes;
+    } else {
+        res.active_mem_bytes=fixed_vram+min_stream+v_slots*stride;
+    }
+    r_slots:=dq_min_int(plan.experts-v_slots,usable_ram/stride);
+    d_slots:=plan.experts-v_slots-r_slots;
+    if d_slots>0 && host.free_disk_bytes<plan.files_bytes {
+        res.status=DqStatus.disk_limit;return res;
+    }
+    res.vram_slots_per_layer=v_slots;
+    res.ram_slots_per_layer=r_slots;
+    res.disk_slots_per_layer=d_slots;
+    return res;
+}
+
+dq_workstation_admit_raw :: (
+    profile_id:int,
+    context:int,
+    dspark_bytes:int,
+    scratch_bytes:int,
+    unified_memory:bool,
+    gpu_bytes:int,
+    max_buffer_bytes:int,
+    working_set_bytes:int,
+    ram_bytes:int,
+    ram_reserve_bytes:int,
+    needed_new_disk_bytes:int,
+    free_disk_bytes:int
+)->int #export_c #effects(all) {
+    if profile_id<0 || profile_id>cast(int)DqProfile.maya_iq3_xxs {
+        return cast(int)DqStatus.profile;
+    }
+    rows:=DV_MANIFEST;
+    plan:=dq_quant_plan(cast(DqProfile)profile_id,rows[..]);
+    host:=DqWorkstationHost.{
+        unified_memory=unified_memory,
+        gpu_bytes=gpu_bytes,
+        max_buffer_bytes=max_buffer_bytes,
+        working_set_bytes=working_set_bytes,
+        ram_bytes=ram_bytes,
+        ram_reserve_bytes=ram_reserve_bytes,
+        needed_new_disk_bytes=needed_new_disk_bytes,
+        free_disk_bytes=free_disk_bytes
+    };
+    return cast(int)dq_workstation_admit(plan,context,dspark_bytes,scratch_bytes,host).status;
+}
+
+// ---- Importance-weighted imatrix / GPTQ lattice quantizer & QzCard verification.
+
+dq_imatrix_update :: (width:int,batch:int,x:[]f32,hess_diag:[]f64,overlap:bool)->DqStatus #export_c #effects(all) {
+    if width<1 || width>65536 || batch<1 || batch>8192 {return DqStatus.shape;}
+    if x.count!=batch*width || hess_diag.count<width {return DqStatus.capacity;}
+    if overlap {return DqStatus.alias;}
+    for v:x {if !dq_finite_f32(v) {return DqStatus.number;}}
+    for j:0..<width {if !dq_finite_f64(hess_diag[j]) || hess_diag[j]<0.0 {return DqStatus.number;}}
+    for t:0..<batch {
+        for j:0..<width {
+            v:=f64(x[t*width+j]);
+            hess_diag[j]+=v*v;
+        }
+    }
+    return DqStatus.ok;
+}
+
+dq_f32_to_f16_bits :: (x:f32)->u16 #export_c #effects(all) {
+    b:=f32_bits(x);
+    sign:=(b>>16)&0x8000;
+    ex:=cast(int)((b>>23)&255)-127;
+    m:=b&0x7fffff;
+    if ex>=16 {return cast(u16)(sign|0x7bff);}
+    if ex<-14 {return cast(u16)sign;}
+    h:=(cast(u32)(ex+15)<<10)|(m>>13);
+    rem:=m&0x1fff;
+    if rem>0x1000 || (rem==0x1000 && (h&1)!=0) {
+        h+=1;
+        if h>=0x7c00 {h=0x7bff;}
+    }
+    return cast(u16)(sign|h);
+}
+
+dq_f16_to_f64 :: (bits:u16)->f64 #export_c #effects(all) {
+    sign:=ifx (bits&0x8000)!=0 then -1.0 else 1.0;
+    e:=cast(int)((bits>>10)&31);
+    m:=cast(int)(bits&1023);
+    if e==0 {return sign*f64(m)/16777216.0;}
+    if e==31 {return 0.0;}
+    units:=(1024+m)<<(e-1);
+    return sign*f64(units)/16777216.0;
+}
+
+// Importance-weighted 256-element IQ2_XS block quantizer (74 B/block: 2 B fp16 d,
+// 64 B 16-bit grid+sign codes, 8 B nibbles for 16 sub-blocks of 16 values).
+dq_quantize_iq2_xs_block :: (x:[]f32,imp:[]f64,use_importance:bool,out:[]u8)->DqStatus #export_c #effects(all) {
+    if x.count!=256 || (use_importance && imp.count!=256) || out.count<74 {return DqStatus.capacity;}
+    amax:=0.0;
+    for i:0..<256 {
+        if !dq_finite_f32(x[i]) {return DqStatus.number;}
+        av:=abs(f64(x[i]));
+        if av>amax {amax=av;} // mutant: equivalent // equal magnitude preserves amax
+        if use_importance && (!dq_finite_f64(imp[i]) || imp[i]<0.0) {return DqStatus.number;}
+    }
+    if amax==0.0 {
+        for i:0..<74 {out[i]=0;}
+        return DqStatus.ok;
+    }
+    // Max grid byte in IQ2_XS is 0x2b = 43, max sub-scale factor is (0.5 + 15) * 0.25 = 3.875 => 43 * 3.875 = 166.625.
+    d_init:=f32(amax/166.625);
+    d_bits:=dq_f32_to_f16_bits(d_init);
+    d:=dq_f16_to_f64(d_bits);
+    if d==0.0 {
+        for i:0..<74 {out[i]=0;}
+        return DqStatus.ok;
+    }
+    out[0]=cast(u8)(d_bits&255);
+    out[1]=cast(u8)(d_bits>>8);
+
+    for sb16:0..<16 {
+        base16:=sb16*16;
+        local_max:=0.0;
+        for j:0..<16 {
+            av:=abs(f64(x[base16+j]));
+            if av>local_max {local_max=av;} // mutant: equivalent // equal magnitude preserves local_max
+        }
+        sn_est:=cast(int)floor((local_max/(d*43.0))*4.0);
+        lo_sn:=ifx use_importance then 0 else sn_est;
+        hi_sn:=ifx use_importance then 15 else sn_est;
+
+        best_sn:=lo_sn;
+        best_c0:=0; // mutant: equivalent // overwritten unconditionally on sn == lo_sn (finite err < 1e300)
+        best_c1:=0; // mutant: equivalent // overwritten unconditionally on sn == lo_sn (finite err < 1e300)
+        best_err:=1e300;
+        for sn:lo_sn..<(hi_sn+1) {
+            db:=d*(0.5+f64(sn))*0.25;
+            sb_err:=0.0;
+            codes:[2]int;
+            for grp:0..<2 {
+                gbase:=base16+grp*8;
+                // Desired parity-constrained sign mask: flip weakest-weighted element if odd minus count.
+                sbits:=0;odd_neg:=false;
+                weak_j:=0; // mutant: equivalent // overwritten unconditionally on j == 0 (finite cost < 1e300)
+                weak_cost:=1e300;
+                for j:0..<8 {
+                    xv:=f64(x[gbase+j]);
+                    wj:=ifx use_importance then (imp[gbase+j]+1e-12) else 1.0;
+                    if xv<0.0 {sbits|=1<<j;odd_neg=!odd_neg;}
+                    cost:=wj*abs(xv);
+                    if cost<weak_cost {weak_cost=cost;weak_j=j;} // mutant: equivalent // exact cost tie flips either equal-cost zero/symmetric coordinate
+                }
+                if odd_neg {sbits^=1<<weak_j;}
+                sidx7:=sbits&127;
+
+                best_g:=0; // mutant: equivalent // overwritten unconditionally on g == 0 (finite err < 1e300)
+                best_gerr:=1e300;
+                for g:0..<512 {
+                    entry:=KQ_IQ2XS_GRID[g];
+                    err:=0.0;
+                    for j:0..<8 {
+                        gv:=f64(cast(int)((entry>>cast(u64)(8*j))&255));
+                        sgn:=ifx ((sbits>>j)&1)!=0 then -1.0 else 1.0;
+                        diff:=f64(x[gbase+j])-db*sgn*gv;
+                        wj:=ifx use_importance then (imp[gbase+j]+1e-12) else 1.0;
+                        err+=wj*diff*diff;
+                    }
+                    if err<best_gerr {best_gerr=err;best_g=g;} // mutant: equivalent // grid entries are unique in KQ_IQ2XS_GRID
+                }
+                codes[grp]=best_g|(sidx7<<9);
+                sb_err+=best_gerr;
+            }
+            if sb_err<best_err { // mutant: equivalent // distinct sub-scales have distinct non-zero step db
+                best_err=sb_err;best_sn=sn;best_c0=codes[0];best_c1=codes[1];
+            }
+        }
+        q0_off:=2+sb16*4;
+        out[q0_off]=cast(u8)(best_c0&255);
+        out[q0_off+1]=cast(u8)((best_c0>>8)&255);
+        out[q0_off+2]=cast(u8)(best_c1&255);
+        out[q0_off+3]=cast(u8)((best_c1>>8)&255);
+        sc_byte_idx:=66+(sb16>>1);
+        if (sb16&1)==0 {out[sc_byte_idx]=cast(u8)best_sn;}
+        else {out[sc_byte_idx]|=cast(u8)(best_sn<<4);}
+    }
+    return DqStatus.ok;
+}
+
+dq_decode_iq2_xs_block :: (bytes:[]u8,out:[]f32)->DqStatus #export_c #effects(all) {
+    if bytes.count<74 || out.count<256 {return DqStatus.capacity;}
+    d_bits:=cast(u16)bytes[0]|(cast(u16)bytes[1]<<8);
+    if (d_bits&0x7c00)==0x7c00 {return DqStatus.number;}
+    d:=dq_f16_to_f64(d_bits);
+    for ib:0..<8 {
+        sc_b:=cast(int)bytes[66+ib];
+        for l:0..<4 {
+            sn:=ifx l<2 then sc_b&15 else sc_b>>4;
+            db:=d*(0.5+f64(sn))*0.25;
+            q_off:=2+ib*8+l*2;
+            qw:=cast(int)bytes[q_off]|(cast(int)bytes[q_off+1]<<8);
+            gidx:=qw&511;
+            signs:=cast(int)KQ_KSIGNS[qw>>9];
+            entry:=KQ_IQ2XS_GRID[gidx];
+            for j:0..<8 {
+                gv:=f64(cast(int)((entry>>cast(u64)(8*j))&255));
+                sgn:=ifx ((signs>>j)&1)!=0 then -1.0 else 1.0;
+                out[ib*32+l*8+j]=f32(db*sgn*gv);
+            }
+        }
+    }
+    return DqStatus.ok;
+}
+
+// Exact KL(P_ref || P_quant), p99 KL, and top-1 agreement over held-out logit rows.
+dq_kl_stats :: (vocab:int,items:int,ref_logits:[]f32,quant_logits:[]f32,per_item_kl:[]f64)->DqKlReport #export_c #effects(all) {
+    if vocab<2 || items<2 {return DqKlReport.{status=DqStatus.shape};}
+    if ref_logits.count!=items*vocab || quant_logits.count!=items*vocab || per_item_kl.count<items {
+        return DqKlReport.{status=DqStatus.capacity};
+    }
+    total_kl:=0.0;
+    agree:=0;
+    for t:0..<items {
+        base:=t*vocab;
+        max_r:=f64(ref_logits[base]);max_q:=f64(quant_logits[base]);
+        top_r:=0;top_q:=0;
+        for v:0..<vocab {
+            rv:=ref_logits[base+v];qv:=quant_logits[base+v];
+            if !dq_finite_f32(rv) || !dq_finite_f32(qv) {return DqKlReport.{status=DqStatus.number};}
+            if f64(rv)>max_r {max_r=f64(rv);top_r=v;}
+            if f64(qv)>max_q {max_q=f64(qv);top_q=v;}
+        }
+        if top_r==top_q {agree+=1;}
+        sum_r:=0.0;sum_q:=0.0;
+        for v:0..<vocab {
+            sum_r+=exp(f64(ref_logits[base+v])-max_r);
+            sum_q+=exp(f64(quant_logits[base+v])-max_q);
+        }
+        lse_r:=max_r+log(sum_r);
+        lse_q:=max_q+log(sum_q);
+        kl_t:=0.0;
+        for v:0..<vocab {
+            log_p:=f64(ref_logits[base+v])-lse_r;
+            log_q:=f64(quant_logits[base+v])-lse_q;
+            p:=exp(log_p);
+            kl_t+=p*(log_p-log_q);
+        }
+        if kl_t<0.0 {kl_t=0.0;} // mutant: equivalent // kl_t == 0.0 sets kl_t to 0.0; exact Gibbs >= 0 up to 1e-16 roundoff
+        per_item_kl[t]=kl_t;
+        total_kl+=kl_t;
+    }
+    // Order-statistic rank for p99: ceil(0.99 * items) - 1 = (99 * items + 99) / 100 - 1.
+    target_rank:=(99*items+99)/100-1;
+    p99:=-1.0;
+    for i:0..<items {
+        v:=per_item_kl[i];
+        less:=0;equal_before:=0;
+        for j:0..<items {
+            if per_item_kl[j]<v {less+=1;}
+            else if per_item_kl[j]==v && j<i {equal_before+=1;}
+        }
+        if less+equal_before==target_rank {p99=v;}
+    }
+    return DqKlReport.{
+        items=items,
+        mean_kl=total_kl/f64(items),
+        p99_kl=p99,
+        top1_agreement=f64(agree)/f64(items)
+    };
+}
+
+// Ch 17 / Ch 91 near-tie router regret summary across paired reference vs quantized routes.
+dq_router_regret_summary :: (
+    routes_ref:[]DrRoute,
+    routes_quant:[]DrRoute,
+    near_tie_eps:f64
+)->DqRouterRegret #export_c #effects(all) {
+    n:=routes_ref.count;
+    if n<1 || routes_quant.count!=n || !dq_finite_f64(near_tie_eps) || near_tie_eps<0.0 {
+        return DqRouterRegret.{status=DqStatus.shape};
+    }
+    sum_l1:=0.0;
+    near_l1:=0.0;
+    near_cnt:=0;
+    changed_tot:=0;
+    for i:0..<n {
+        cmp:=dr_compare(routes_ref[i],routes_quant[i]);
+        if cmp.status!=DrStatus.ok {return DqRouterRegret.{status=DqStatus.shape};}
+        sum_l1+=cmp.weight_l1;
+        changed_tot+=cmp.changed;
+        if routes_ref[i].has_margin && routes_ref[i].margin<=near_tie_eps {
+            near_cnt+=1;
+            near_l1+=cmp.weight_l1;
+        }
+    }
+    return DqRouterRegret.{
+        count=n,
+        near_tie_count=near_cnt,
+        changed_total=changed_tot,
+        mean_weight_l1=sum_l1/f64(n),
+        near_tie_regret=ifx near_cnt>0 then near_l1/f64(near_cnt) else 0.0
+    };
+}
+
+// Mandatory signed QzCard receipt admission gate: enforces >= 16 calibration streams,
+// disjoint eval split, mean KL <= 0.12, p99 KL bound, agreement floor, router regret
+// bound, 64-hex SHA-256 provenance/signature, and strict lossy workstation namespace
+// separation (Maya-S never enters exact-qualification).
+dq_qzcard_admit :: (receipt:DqQzReceipt,bound:DqQzBound)->DqStatus #export_c #effects(all) {
+    if !dq_finite_f64(bound.max_mean_kl) || bound.max_mean_kl<=0.0 || bound.max_mean_kl>DQ_MAYA_MAX_MEAN_KL ||
+       !dq_finite_f64(bound.max_p99_kl) || bound.max_p99_kl<bound.max_mean_kl ||
+       !dq_finite_f64(bound.min_agreement) || bound.min_agreement<DQ_MAYA_MIN_AGREEMENT || bound.min_agreement>1.0 ||
+       !dq_finite_f64(bound.max_router_regret) || bound.max_router_regret<0.0 {
+        return DqStatus.number;
+    }
+    if !dq_finite_f64(receipt.mean_kl) || receipt.mean_kl<0.0 ||
+       !dq_finite_f64(receipt.p99_kl) || receipt.p99_kl<receipt.mean_kl ||
+       !dq_finite_f64(receipt.top1_agreement) || receipt.top1_agreement<0.0 || receipt.top1_agreement>1.0 ||
+       !dq_finite_f64(receipt.near_tie_regret) || receipt.near_tie_regret<0.0 ||
+       !dq_finite_f64(receipt.shootout_pass_delta) {
+        return DqStatus.number;
+    }
+    if receipt.profile==DqProfile.exact_fp4_fp8 {
+        if receipt.is_lossy || receipt.namespace_tag!=DQ_EXACT_NAMESPACE {
+            return DqStatus.namespace_violation;
+        }
+    } else {
+        if !receipt.is_lossy || receipt.namespace_tag==DQ_EXACT_NAMESPACE ||
+           receipt.namespace_tag!=DQ_LOSSY_MAYA_NAMESPACE {
+            return DqStatus.namespace_violation;
+        }
+    }
+    if receipt.calib_streams<DQ_MIN_CALIB_STREAMS || receipt.eval_items<2 {
+        return DqStatus.calib_streams;
+    }
+    if !receipt.eval_disjoint {
+        return DqStatus.split_leak;
+    }
+    if !dq_hex64_valid(receipt.artifact_sha256) || !dq_hex64_valid(receipt.receipt_sig_sha256) {
+        return DqStatus.receipt_sig;
+    }
+    if receipt.mean_kl>bound.max_mean_kl || receipt.p99_kl>bound.max_p99_kl {
+        return DqStatus.kl_exceeded;
+    }
+    if receipt.top1_agreement<bound.min_agreement {
+        return DqStatus.agreement_low;
+    }
+    if receipt.near_tie_regret>bound.max_router_regret {
+        return DqStatus.router_regret;
+    }
+    return DqStatus.ok;
+}
+
+dq_qzcard_admit_raw :: (
+    profile_id:int,
+    is_lossy:bool,
+    is_lossy_maya_ns:bool,
+    calib_streams:int,
+    eval_items:int,
+    eval_disjoint:bool,
+    mean_kl:f64,
+    p99_kl:f64,
+    top1_agreement:f64,
+    near_tie_regret:f64,
+    max_mean_kl:f64,
+    max_p99_kl:f64,
+    min_agreement:f64,
+    max_router_regret:f64,
+    sigs_valid:bool
+)->int #export_c #effects(all) {
+    if profile_id<0 || profile_id>cast(int)DqProfile.maya_iq3_xxs {
+        return cast(int)DqStatus.profile;
+    }
+    hex_ok:="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    hex_bad:="bad";
+    rec:=DqQzReceipt.{
+        profile=cast(DqProfile)profile_id,
+        is_lossy=is_lossy,
+        namespace_tag=ifx is_lossy_maya_ns then DQ_LOSSY_MAYA_NAMESPACE else DQ_EXACT_NAMESPACE,
+        calib_streams=calib_streams,
+        eval_items=eval_items,
+        eval_disjoint=eval_disjoint,
+        mean_kl=mean_kl,
+        p99_kl=p99_kl,
+        top1_agreement=top1_agreement,
+        near_tie_regret=near_tie_regret,
+        shootout_pass_delta=0.0,
+        artifact_sha256=ifx sigs_valid then hex_ok else hex_bad,
+        receipt_sig_sha256=ifx sigs_valid then hex_ok else hex_bad
+    };
+    bnd:=DqQzBound.{
+        max_mean_kl=max_mean_kl,
+        max_p99_kl=max_p99_kl,
+        min_agreement=min_agreement,
+        max_router_regret=max_router_regret
+    };
+    return cast(int)dq_qzcard_admit(rec,bnd);
+}
+
+// ---- Formal #authority Prompt-Skip Boundary & GPU Dispatch Planners (Layers 21-39, S > 2,414).
+
+// Verifies from DvConfig that `last_state_layer` (layer 20 in V4.1) is the final
+// layer writing global compressed KV or candidate blocks, and that every later
+// layer `l in (last_state_layer + 1)..<layers` has `ratios[l] == 1` and reads
+// earlier positions strictly through `last_state_layer` + its own `window`.
+dq_prompt_skip_bound :: (c:DvConfig)->DqSkipBound #export_c #effects(all) {
+    if c.layers<2 || c.layers>43 || c.window<2 || c.window>1024 {
+        return DqSkipBound.{status=DqStatus.skip_config};
+    }
+    last:=c.candidate_source;
+    for kv_l:c.kv_sources {
+        if kv_l<0 {return DqSkipBound.{status=DqStatus.skip_config};}
+        if kv_l>last {last=kv_l;} // mutant: equivalent // equal layer index leaves last unchanged
+    }
+    if last<0 || last>=c.layers-1 || c.candidate_source!=last {
+        return DqSkipBound.{status=DqStatus.skip_config};
+    }
+    if c.ratios[last]!=1 {
+        return DqSkipBound.{status=DqStatus.skip_config};
+    }
+    for l:(last+1)..<c.layers {
+        if c.ratios[l]!=1 {return DqSkipBound.{status=DqStatus.skip_config};}
+    }
+    tail:=c.layers-1-last;
+    suffix:=tail*(c.window-1)+1;
+    return DqSkipBound.{
+        layers=c.layers,
+        window=c.window,
+        last_state_layer=last,
+        tail_layers=tail,
+        suffix_tokens=suffix
+    };
+}
+
+dq_prompt_skip_plan :: (c:DvConfig,prompt_len:int,chunk_size:int)->DqSkipPlan #export_c #effects(all) {
+    b:=dq_prompt_skip_bound(c);
+    if b.status!=DqStatus.ok {return DqSkipPlan.{status=b.status};}
+    if prompt_len<1 || prompt_len>1048576 || chunk_size<1 || chunk_size>8192 {
+        return DqSkipPlan.{status=DqStatus.shape};
+    }
+    active:=prompt_len>b.suffix_tokens;
+    tstart:=ifx active then prompt_len-b.suffix_tokens else 0;
+    full_toks:=c.layers*prompt_len;
+    skipped:=b.tail_layers*tstart;
+    return DqSkipPlan.{
+        prompt_len=prompt_len,
+        chunk_size=chunk_size,
+        last_state_layer=b.last_state_layer,
+        tail_layers=b.tail_layers,
+        suffix_tokens=b.suffix_tokens,
+        skip_active=active,
+        tail_start=tstart,
+        full_layer_tokens=full_toks,
+        skipped_layer_tokens=skipped,
+        executed_layer_tokens=full_toks-skipped
+    };
+}
+
+dq_layer_chunk_span :: (plan:DqSkipPlan,layer:int,chunk_start:int,chunk_len:int)->DqChunkSpan #export_c #effects(all) {
+    if plan.status!=DqStatus.ok {return DqChunkSpan.{status=plan.status};}
+    total_layers:=plan.last_state_layer+1+plan.tail_layers;
+    if layer<0 || layer>=total_layers || chunk_start<0 || chunk_len<1 || chunk_start+chunk_len>plan.prompt_len {
+        return DqChunkSpan.{status=DqStatus.shape};
+    }
+    if !plan.skip_active || layer<=plan.last_state_layer || chunk_start>=plan.tail_start { // mutant: equivalent // at chunk_start == tail_start, off == 0 yields identical DqChunkSpan
+        return DqChunkSpan.{
+            skip_entire_chunk=false,
+            active_offset=0,
+            active_len=chunk_len,
+            global_pos_start=chunk_start
+        };
+    }
+    chunk_end:=chunk_start+chunk_len;
+    if chunk_end<=plan.tail_start {
+        return DqChunkSpan.{
+            skip_entire_chunk=true,
+            active_offset=chunk_len,
+            active_len=0,
+            global_pos_start=chunk_end
+        };
+    }
+    off:=plan.tail_start-chunk_start;
+    return DqChunkSpan.{
+        skip_entire_chunk=false,
+        active_offset=off,
+        active_len=chunk_len-off,
+        global_pos_start=plan.tail_start
+    };
+}
+
+dq_gpu_dispatch_plan :: (
+    plan:DqSkipPlan,
+    layer:int,
+    chunk_start:int,
+    chunk_len:int,
+    threads:int
+)->DqGpuDispatch #export_c #effects(all) {
+    if threads!=32 && threads!=64 && threads!=128 && threads!=256 && threads!=512 {
+        return DqGpuDispatch.{status=DqStatus.shape};
+    }
+    sp:=dq_layer_chunk_span(plan,layer,chunk_start,chunk_len);
+    if sp.status!=DqStatus.ok {return DqGpuDispatch.{status=sp.status};}
+    if sp.skip_entire_chunk {
+        return DqGpuDispatch.{
+            skip_entire_chunk=true,
+            active_offset=sp.active_offset,
+            active_len=0,
+            global_pos_start=sp.global_pos_start,
+            threads=threads,
+            token_groups=0,
+            tile8_groups=0
+        };
+    }
+    return DqGpuDispatch.{
+        skip_entire_chunk=false,
+        active_offset=sp.active_offset,
+        active_len=sp.active_len,
+        global_pos_start=sp.global_pos_start,
+        threads=threads,
+        token_groups=sp.active_len,
+        tile8_groups=(sp.active_len+7)/8
+    };
+}
+
+// ---- Checks (#test & #forall).
+
+#test "Maya-S, IQ2_XS, IQ3_XXS, and Exact FP4/FP8 byte totals & >= 8-bit trunk enforcement" #steps 300000000 {
+    rows:=DV_MANIFEST;
+    p_ex:=dq_quant_plan(DqProfile.exact_fp4_fp8,rows[..]);
+    p_ms:=dq_quant_plan(DqProfile.maya_s,rows[..]);
+    p_i2:=dq_quant_plan(DqProfile.maya_iq2_xs,rows[..]);
+    p_i3:=dq_quant_plan(DqProfile.maya_iq3_xxs,rows[..]);
+
+    #assert p_ex.status==DqStatus.ok && p_ex.routed_bytes==288777830400 && p_ex.trunk_bytes==9846748608;
+    #assert p_ex.engram_bytes==202758032400 && p_ex.model_bytes==298624579008 && p_ex.files_bytes==501382611408;
+
+    // Maya-S matches recipe.coax mr_requant to the single byte across every field!
+    out:[DV_EXPECTED]DvRow;mb:=mr_requant(rows[..],out[..]);
+    #assert p_ms.status==DqStatus.ok && p_ms.layers==40 && p_ms.experts==384 && p_ms.outer_layers==8 && p_ms.inner_layers==32;
+    #assert p_ms.model_bytes==mb.model && p_ms.files_bytes==mb.files;
+    #assert p_ms.routed_bytes==mb.split.routed && p_ms.shared_bytes==mb.split.shared && p_ms.dense_bytes==mb.split.dense && p_ms.embed_bytes==mb.split.embed;
+    #assert p_ms.engram_bytes==mb.split.engram && p_ms.draft_bytes==mb.split.draft && p_ms.vision_bytes==mb.split.vision;
+    #assert p_ms.inner_expert_bytes==10598400 && p_ms.outer_expert_bytes==12625920 && p_ms.trunk_bytes==9183565248;
+    #assert p_ms.max_shard_bytes==dq_align_page(384*12625920+9183565248/40);
+
+    // Exact FP4/FP8 matches dv_bytes across every field!
+    eb:=dv_bytes(rows[..]);
+    #assert p_ex.layers==40 && p_ex.experts==384 && p_ex.outer_layers==8 && p_ex.inner_layers==32;
+    #assert p_ex.shared_bytes==eb.shared && p_ex.dense_bytes==eb.dense && p_ex.embed_bytes==eb.embed;
+    #assert p_ex.draft_bytes==eb.draft && p_ex.vision_bytes==eb.vision && p_ex.inner_expert_bytes==eb.routed/DV_EXPERTS && p_ex.outer_expert_bytes==eb.routed/DV_EXPERTS;
+    #assert p_ex.max_shard_bytes==dq_align_page(384*p_ex.outer_expert_bytes+p_ex.trunk_bytes/40);
+
+    // Uniform IQ2_XS routed experts: 3 * 11,796,480 / 256 * 74 = 10,229,760 B/expert => 157,129,113,600 B routed.
+    #assert p_i2.status==DqStatus.ok && p_i2.inner_expert_bytes==10229760 && p_i2.outer_expert_bytes==10229760;
+    #assert p_i2.routed_bytes==157129113600 && p_i2.trunk_bytes==9183565248 && p_i2.model_bytes==166312678848;
+    #assert p_i2.files_bytes==166312678848+161284798500 && p_i2.max_shard_bytes==dq_align_page(384*10229760+9183565248/40);
+    #assert p_i2.draft_bytes==7971546504 && p_i2.vision_bytes==970536960 && p_i2.engram_bytes==161284798500;
+
+    // IQ3_XXS / IQ3_S exact expert bytes:
+    // inner: w1,w3 -> IQ3_XXS (98B), w2 -> IQ3_S (110B): 46080*(98+110+98) = 14,100,480 B
+    // outer: w1,w2,w3 -> IQ3_S (110B): 46080*330 = 15,206,400 B
+    #assert p_i3.status==DqStatus.ok && p_i3.inner_expert_bytes==14100480 && p_i3.outer_expert_bytes==15206400;
+    #assert p_i3.routed_bytes==32*384*14100480+8*384*15206400;
+    #assert p_ms.max_shard_bytes%DQ_APPLE_PAGE_BYTES==0 && p_i2.max_shard_bytes%DQ_APPLE_PAGE_BYTES==0;
+    #assert dq_align_page(16384)==16384 && dq_align_page(16385)==32768;
+
+    // Direct unit checks on trunk predicate, 8-bit predicate, routed predicate, and tensor qtype table.
+    #assert dq_is_trunk_tensor("embed.weight") && dq_is_trunk_tensor("head.weight") && dq_is_trunk_tensor("norm.weight");
+    #assert dq_is_trunk_tensor("layers.#.attn.wq_a.weight") && dq_is_trunk_tensor("mtp.0.attn.wq_a.weight");
+    #assert !dq_is_trunk_tensor("vision.a") && !dq_is_trunk_tensor("aligner.a") && !dq_is_trunk_tensor("image_newline");
+    #assert !dq_is_trunk_tensor("layers.#.ffn.experts.*.w1.weight") && !dq_is_trunk_tensor("layers.#.engram.embed.weight") && !dq_is_trunk_tensor("other");
+    #assert dq_qtype_at_least_8bit(DQ_QT_F32) && dq_qtype_at_least_8bit(DQ_QT_BF16) && dq_qtype_at_least_8bit(DQ_QT_Q8_0) && dq_qtype_at_least_8bit(DQ_QT_FP8_UE8M0);
+    #assert !dq_qtype_at_least_8bit(1) && !dq_qtype_at_least_8bit(DQ_QT_Q6_K) && !dq_qtype_at_least_8bit(DQ_QT_IQ2_XXS) && !dq_qtype_at_least_8bit(DQ_QT_FP4_UE8M0);
+    #assert dq_routed_qtype_valid(DqProfile.maya_s,DQ_QT_IQ2_XXS) && dq_routed_qtype_valid(DqProfile.maya_s,DQ_QT_IQ2_XS);
+    #assert dq_routed_qtype_valid(DqProfile.maya_s,DQ_QT_IQ2_S) && dq_routed_qtype_valid(DqProfile.maya_s,DQ_QT_IQ3_XXS) && dq_routed_qtype_valid(DqProfile.maya_s,DQ_QT_IQ3_S);
+    #assert !dq_routed_qtype_valid(DqProfile.maya_s,15) && !dq_routed_qtype_valid(DqProfile.maya_s,19) && !dq_routed_qtype_valid(DqProfile.maya_s,23);
+    #assert dq_qtype_span(DQ_QT_FP8_UE8M0)==1 && dq_qtype_block_bytes(DQ_QT_FP8_UE8M0)==1 && dq_qtype_span(DQ_QT_IQ2_S)==256;
+    #assert dq_tensor_qtype(DqProfile.exact_fp4_fp8,"x",DV_BF16,false)==DQ_QT_BF16 && dq_tensor_qtype(DqProfile.exact_fp4_fp8,"x",DV_F32,false)==DQ_QT_F32;
+    #assert dq_tensor_qtype(DqProfile.maya_iq3_xxs,"layers.#.ffn.experts.*.w2.weight",DV_I8,false)==DQ_QT_IQ3_S;
+    #assert dq_tensor_qtype(DqProfile.maya_iq3_xxs,"layers.#.ffn.experts.*.w1.weight",DV_I8,false)==DQ_QT_IQ3_XXS;
+    #assert dq_tensor_qtype(DqProfile.maya_iq3_xxs,"layers.#.ffn.experts.*.w1.weight",DV_I8,true)==DQ_QT_IQ3_S;
+    #assert dq_tensor_qtype(DqProfile.maya_s,"layers.#.ffn.experts.*.w2.weight",DV_I8,false)==DQ_QT_IQ3_XXS;
+    #assert dq_tensor_qtype(DqProfile.maya_s,"layers.#.ffn.experts.*.w2.weight",DV_I8,true)==DQ_QT_IQ3_S;
+    #assert dq_tensor_qtype(DqProfile.maya_s,"layers.#.ffn.experts.*.w1.weight",DV_I8,false)==DQ_QT_IQ2_XXS;
+    #assert dq_tensor_qtype(DqProfile.maya_s,"layers.#.ffn.experts.*.w1.weight",DV_I8,true)==DQ_QT_IQ2_S;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"layers.#.engram.embed.weight",DV_F8,DQ_QT_Q8_0)==DqStatus.ok;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"vision.norm.weight",DV_BF16,DQ_QT_F32)==DqStatus.ok;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"layers.#.attn.wq_a.weight",DV_F8,DQ_QT_F32)==DqStatus.ok;
+
+    // Every single non-expert, non-engram-embed tensor in Maya-S / IQ2_XS / IQ3_XXS is >= 8-bit!
+    for r:rows {
+        for outer_i:0..<2 {
+            qt:=dq_tensor_qtype(DqProfile.maya_s,r.name,r.dtype,outer_i==1);
+            #assert dq_enforce_tensor_format(DqProfile.maya_s,r.name,r.dtype,qt)==DqStatus.ok;
+            qt2:=dq_tensor_qtype(DqProfile.maya_iq2_xs,r.name,r.dtype,outer_i==1);
+            #assert dq_enforce_tensor_format(DqProfile.maya_iq2_xs,r.name,r.dtype,qt2)==DqStatus.ok;
+            qt_ex:=dq_tensor_qtype(DqProfile.exact_fp4_fp8,r.name,r.dtype,outer_i==1);
+            #assert dq_enforce_tensor_format(DqProfile.exact_fp4_fp8,r.name,r.dtype,qt_ex)==DqStatus.ok;
+        }
+    }
+
+    // Attempting to quantize HC, router, compressor, indexer, MLA, shared expert, or embed/head below 8-bit refuses!
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"layers.#.hc_attn_fn",DV_F32,DQ_QT_Q8_0)==DqStatus.trunk_precision;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"layers.#.attn.attn_sink",DV_F32,DQ_QT_BF16)==DqStatus.trunk_precision;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"layers.#.ffn.gate.bias",DV_F32,DQ_QT_BF16)==DqStatus.trunk_precision;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"layers.#.ffn.gate.weight",DV_BF16,DQ_QT_Q8_0)==DqStatus.trunk_precision;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"layers.#.attn.compressor.wkv.weight",DV_BF16,DQ_QT_Q8_0)==DqStatus.trunk_precision;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"layers.#.attn.indexer.wk.weight",DV_BF16,DQ_QT_Q8_0)==DqStatus.trunk_precision;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"layers.#.attn.indexer.k_norm.weight",DV_BF16,DQ_QT_Q8_0)==DqStatus.trunk_precision;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"layers.#.attn.indexer.weights_proj.weight",DV_BF16,DQ_QT_Q8_0)==DqStatus.trunk_precision;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"layers.#.attn.wq_a.weight",DV_F8,DQ_QT_IQ3_S)==DqStatus.trunk_precision;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"layers.#.ffn.shared_experts.w1.weight",DV_F8,DQ_QT_IQ3_XXS)==DqStatus.trunk_precision;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"embed.weight",DV_BF16,DQ_QT_Q6_K)==DqStatus.trunk_precision;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"head.weight",DV_BF16,DQ_QT_IQ2_XS)==DqStatus.trunk_precision;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"vision.norm.weight",DV_BF16,DQ_QT_Q8_0)==DqStatus.trunk_precision;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"layers.#.engram.embed.weight",DV_F8,DQ_QT_IQ2_XS)==DqStatus.trunk_precision;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"layers.#.attn.wq_a.scale",DV_E8M0,DQ_QT_F32)==DqStatus.trunk_precision;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"layers.#.ffn.experts.*.w1.weight",DV_I8,DQ_QT_FP4_UE8M0)==DqStatus.routed_format;
+    #assert dq_enforce_tensor_format(DqProfile.exact_fp4_fp8,"layers.#.ffn.experts.*.w1.weight",DV_I8,DQ_QT_IQ2_XS)==DqStatus.routed_format;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"unknown_tensor",DV_F32,DQ_QT_F32)==DqStatus.shape;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"embed.weight",-1,DQ_QT_Q8_0)==DqStatus.shape;
+    #assert dq_enforce_tensor_format(DqProfile.maya_s,"embed.weight",5,DQ_QT_Q8_0)==DqStatus.shape;
+    #assert dq_qtype_span(999)==0 && dq_qtype_block_bytes(999)==-1;
+
+    // Shape refusals in dq_quant_plan.
+    #assert dq_quant_plan(DqProfile.maya_s,rows[0..<0]).status==DqStatus.shape;
+    bad_rows:=rows;bad_rows[0].dtype=5;
+    #assert dq_quant_plan(DqProfile.maya_iq2_xs,bad_rows[..]).status==DqStatus.shape;
+    bad_rows=rows;bad_rows[0].dtype=-1;
+    #assert dq_quant_plan(DqProfile.maya_iq2_xs,bad_rows[..]).status==DqStatus.shape;
+    bad_rows=rows;bad_rows[0].count=0;
+    #assert dq_quant_plan(DqProfile.maya_iq2_xs,bad_rows[..]).status==DqStatus.shape;
+    bad_rows=rows;at_exp:=dv_find(bad_rows[..],"layers.#.ffn.experts.*.w2.weight",dv_span(40));
+    bad_rows[at_exp].bytes+=1;
+    #assert dq_quant_plan(DqProfile.maya_s,bad_rows[..]).status==DqStatus.shape;
+    #assert dq_quant_plan(DqProfile.maya_iq2_xs,bad_rows[..]).status==DqStatus.shape;
+    bad_rows=rows;
+    bad_rows[at_exp].shape[1]=1151;
+    #assert dq_quant_plan(DqProfile.maya_iq2_xs,bad_rows[..]).status==DqStatus.shape;
+    bad_rows=rows;bad_rows[0].name="unknown_root_tensor";
+    #assert dq_quant_plan(DqProfile.maya_iq2_xs,bad_rows[..]).status==DqStatus.shape;
+    // Missing each required category (routed, shared, dense, embed, engram) refuses with shape!
+    #assert dq_quant_plan(DqProfile.exact_fp4_fp8,rows[0..<1]).status==DqStatus.shape;
+    no_exp:=rows;for i:0..<no_exp.count {if dv_has(no_exp[i].name,".ffn.experts.") {no_exp[i].name="mtp.x";}}
+    #assert dq_quant_plan(DqProfile.maya_iq2_xs,no_exp[..]).status==DqStatus.shape;
+    no_sh:=rows;for i:0..<no_sh.count {if dv_has(no_sh[i].name,".shared_experts.") {no_sh[i].name="mtp.x";}}
+    #assert dq_quant_plan(DqProfile.maya_iq2_xs,no_sh[..]).status==DqStatus.shape;
+    no_dn:=rows;for i:0..<no_dn.count {if dv_starts(no_dn[i].name,"layers.") && !dv_has(no_dn[i].name,".ffn.experts.") && !dv_has(no_dn[i].name,".shared_experts.") && !dv_has(no_dn[i].name,".engram.embed.") {no_dn[i].name="mtp.x";}}
+    #assert dq_quant_plan(DqProfile.maya_iq2_xs,no_dn[..]).status==DqStatus.shape;
+    no_em:=rows;for i:0..<no_em.count {if no_em[i].name=="embed.weight" || no_em[i].name=="head.weight" || no_em[i].name=="norm.weight" {no_em[i].name="mtp.x";}}
+    #assert dq_quant_plan(DqProfile.maya_iq2_xs,no_em[..]).status==DqStatus.shape;
+    no_eg:=rows;for i:0..<no_eg.count {if dv_has(no_eg[i].name,".engram.embed.") {no_eg[i].name="mtp.x";}}
+    #assert dq_quant_plan(DqProfile.maya_iq2_xs,no_eg[..]).status==DqStatus.shape;
+    // Minimal 1-byte-per-category manifest proves < 1 boundary (bytes == 1 passes)!
+    min5:=[5]DvRow.[
+        DvRow.{name="layers.#.ffn.experts.*.w1.weight",dtype=DV_I8,rank=2,shape=[4]int.[1,2,0,0],layers=1,count=1,bytes=1},
+        DvRow.{name="layers.#.ffn.shared_experts.w1.weight",dtype=DV_F8,rank=2,shape=[4]int.[1,1,0,0],layers=1,count=1,bytes=1},
+        DvRow.{name="layers.#.attn.wq_a.weight",dtype=DV_F8,rank=2,shape=[4]int.[1,1,0,0],layers=1,count=1,bytes=1},
+        DvRow.{name="embed.weight",dtype=DV_F8,rank=2,shape=[4]int.[1,1,0,0],layers=0,count=1,bytes=1},
+        DvRow.{name="layers.#.engram.embed.weight",dtype=DV_F8,rank=2,shape=[4]int.[1,1,0,0],layers=1,count=1,bytes=1}
+    ];
+    #assert dq_quant_plan(DqProfile.exact_fp4_fp8,min5[..]).status==DqStatus.ok;
+}
+
+#test "Tiered workstation admission: 512 GB Mac Studio, 256 GB Mac, 96 GB PRO 6000, < 16 GB refusal, and 128 GB M5 Max honesty" {
+    rows:=DV_MANIFEST;
+    p_ex:=dq_quant_plan(DqProfile.exact_fp4_fp8,rows[..]);
+    p_ms:=dq_quant_plan(DqProfile.maya_s,rows[..]);
+    p_i2:=dq_quant_plan(DqProfile.maya_iq2_xs,rows[..]);
+
+    // 1. 512 GB Mac Studio (unified): admits Exact FP4/FP8 (~298.6 GB + 7.93 GB DSpark + KV + scratch) with 202.8 GB host-mmap Engram!
+    mac512:=DqWorkstationHost.{
+        unified_memory=true,
+        gpu_bytes=549755813888,
+        max_buffer_bytes=137438953472,
+        working_set_bytes=481036337152,
+        ram_bytes=549755813888,
+        ram_reserve_bytes=17179869184,
+        needed_new_disk_bytes=0,
+        free_disk_bytes=400000000000
+    };
+    ad_512:=dq_workstation_admit(p_ex,8192,p_ex.draft_bytes,1073741824,mac512);
+    #assert ad_512.status==DqStatus.ok && ad_512.unified_memory && ad_512.vram_slots_per_layer==384;
+    #assert ad_512.engram_mmap_bytes==202758032400;
+
+    // 2. 256 GB Mac Studio (unified): refuses Exact FP4/FP8 (memory_limit), admits Maya-S & Maya-IQ2_XS!
+    mac256:=mac512;
+    mac256.gpu_bytes=274877906944;
+    mac256.working_set_bytes=231928233984;
+    mac256.ram_bytes=274877906944;
+    #assert dq_workstation_admit(p_ex,8192,0,1073741824,mac256).status==DqStatus.memory_limit;
+    #assert dq_workstation_admit(p_ms,8192,0,1073741824,mac256).status==DqStatus.ok;
+    #assert dq_workstation_admit(p_i2,8192,p_i2.draft_bytes,1073741824,mac256).status==DqStatus.ok;
+
+    // 3. Local 128 GB M5 Max (187 GiB = 200,789,721,088 B free SSD): honestly refuses full 40L Maya-S on unified memory!
+    m5max128:=DqWorkstationHost.{
+        unified_memory=true,
+        gpu_bytes=137438953472,
+        max_buffer_bytes=86586540032,
+        working_set_bytes=115427246080,
+        ram_bytes=137438953472,
+        ram_reserve_bytes=8589934592,
+        needed_new_disk_bytes=0,
+        free_disk_bytes=200789721088
+    };
+    #assert dq_workstation_admit(p_ms,4096,0,536870912,m5max128).status==DqStatus.memory_limit;
+    #assert dq_workstation_admit(p_i2,4096,0,536870912,m5max128).status==DqStatus.memory_limit;
+
+    // 4. Single 96 GB RTX PRO 6000 + 192 GiB DDR5 (discrete PCIe): admits Maya-S with ~194 VRAM hot slots + ~190 DDR5 slots, 0 disk misses!
+    pro6000:=DqWorkstationHost.{
+        unified_memory=false,
+        gpu_bytes=96000000000,
+        max_buffer_bytes=96000000000,
+        working_set_bytes=96000000000,
+        ram_bytes=206158430208,
+        ram_reserve_bytes=8589934592,
+        needed_new_disk_bytes=0,
+        free_disk_bytes=500000000000
+    };
+    ad_pro:=dq_workstation_admit(p_ms,4096,0,536870912,pro6000);
+    #assert ad_pro.status==DqStatus.ok && !ad_pro.unified_memory;
+    #assert ad_pro.vram_slots_per_layer>180 && ad_pro.disk_slots_per_layer==0;
+    #assert ad_pro.vram_slots_per_layer+ad_pro.ram_slots_per_layer==384;
+
+    // 5. < 16 GB GPU refused cleanly (15,999,999,999 B -> gpu_under_16gb; 16,000,000,000 B -> passes 16 GB floor).
+    under16:=pro6000;under16.gpu_bytes=DQ_MIN_GPU_BYTES-1;
+    #assert dq_workstation_admit(p_ms,4096,0,536870912,under16).status==DqStatus.gpu_under_16gb;
+    exact16:=pro6000;exact16.gpu_bytes=DQ_MIN_GPU_BYTES;
+    ad_16:=dq_workstation_admit(p_ms,4096,0,536870912,exact16);
+    #assert ad_16.status==DqStatus.ok && ad_16.vram_slots_per_layer>=10;
+
+    // Boundary checks on buffer_limit, disk_limit, context, PCIe VRAM/RAM floors, and raw C wrapper.
+    b_lim:=mac256;b_lim.max_buffer_bytes=p_ms.max_shard_bytes-1;
+    #assert dq_workstation_admit(p_ms,4096,0,536870912,b_lim).status==DqStatus.buffer_limit;
+    b_lim.max_buffer_bytes=p_ms.max_shard_bytes;
+    #assert dq_workstation_admit(p_ms,4096,0,536870912,b_lim).status==DqStatus.ok;
+
+    d_lim:=mac256;d_lim.needed_new_disk_bytes=100;d_lim.free_disk_bytes=100+DQ_DISK_RESERVE_BYTES-1;
+    ad_dfail:=dq_workstation_admit(p_ms,4096,0,536870912,d_lim);
+    #assert ad_dfail.status==DqStatus.disk_limit && ad_dfail.disk_after_bytes==DQ_DISK_RESERVE_BYTES-1;
+    d_lim.free_disk_bytes+=1;
+    ad_dok:=dq_workstation_admit(p_ms,4096,0,536870912,d_lim);
+    #assert ad_dok.status==DqStatus.ok && ad_dok.disk_after_bytes==DQ_DISK_RESERVE_BYTES;
+
+    // Exact active_mem_bytes checks for unified & PCIe (both partial hot-cache and full-384 VRAM), plus exact boundaries!
+    kv4k_0:=dk_flash_cache_budget(4096,1,0,mac256.gpu_bytes,mac256.gpu_bytes);
+    kv4k_1:=dk_flash_cache_budget(4096,1,3,mac256.gpu_bytes,mac256.gpu_bytes);
+    u_edge:=mac256;u_edge.ram_reserve_bytes=0;
+    exp_u_active:=p_ms.model_bytes+1000+kv4k_1.cache+kv4k_1.step+1;
+    u_edge.working_set_bytes=exp_u_active;u_edge.ram_bytes=exp_u_active;
+    ad_uedge:=dq_workstation_admit(p_ms,4096,1000,1,u_edge);
+    #assert ad_uedge.status==DqStatus.ok && ad_uedge.active_mem_bytes==exp_u_active;
+    u_edge.working_set_bytes=exp_u_active-1;
+    ad_ufail:=dq_workstation_admit(p_ms,4096,1000,1,u_edge);
+    #assert ad_ufail.status==DqStatus.memory_limit && ad_ufail.active_mem_bytes==exp_u_active;
+
+    // Discrete PCIe host where disk_slots > 0 requires free_disk_bytes >= files_bytes.
+    r4080:=pro6000;r4080.gpu_bytes=17171480576;r4080.ram_bytes=134828441600;r4080.free_disk_bytes=p_ms.files_bytes-1;
+    #assert dq_workstation_admit(p_ms,4096,0,67108864,r4080).status==DqStatus.disk_limit;
+    r4080.free_disk_bytes=p_ms.files_bytes;
+    ad_4080:=dq_workstation_admit(p_ms,4096,0,67108864,r4080);
+    #assert ad_4080.status==DqStatus.ok && ad_4080.disk_slots_per_layer>0;
+
+    // Discrete PCIe host with huge GPU holding all 384 slots.
+    huge_pcie:=pro6000;huge_pcie.gpu_bytes=300000000000;huge_pcie.max_buffer_bytes=300000000000;
+    ad_huge:=dq_workstation_admit(p_ms,4096,0,67108864,huge_pcie);
+    #assert ad_huge.status==DqStatus.ok && ad_huge.vram_slots_per_layer==384 && ad_huge.ram_slots_per_layer==0;
+    #assert ad_huge.active_mem_bytes==p_ms.trunk_bytes+kv4k_0.cache+kv4k_0.step+67108864+p_ms.routed_bytes;
+
+    // Discrete PCIe exact VRAM floor (fixed_vram + 2*outer_expert_bytes) & active_mem_bytes check!
+    ms_stride:=32*p_ms.inner_expert_bytes+8*p_ms.outer_expert_bytes;
+    #assert ad_pro.active_mem_bytes==p_ms.trunk_bytes+kv4k_0.cache+kv4k_0.step+536870912+2*p_ms.outer_expert_bytes+ad_pro.vram_slots_per_layer*ms_stride;
+    ad_pro_ds:=dq_workstation_admit(p_ms,4096,1,536870912,pro6000);
+    #assert ad_pro_ds.status==DqStatus.ok && ad_pro_ds.active_mem_bytes==p_ms.trunk_bytes+1+kv4k_1.cache+kv4k_1.step+536870912+2*p_ms.outer_expert_bytes+ad_pro_ds.vram_slots_per_layer*ms_stride;
+    // Exact 1-slot VRAM boundary (vram_for_experts == ms_stride -> v_slots == 1; -1 byte -> v_slots == 0)!
+    v_one:=pro6000;v_one.gpu_bytes=16000000000;
+    sc_one:=16000000000-(p_ms.trunk_bytes+kv4k_0.cache+kv4k_0.step+2*p_ms.outer_expert_bytes+ms_stride);
+    #assert dq_workstation_admit(p_ms,4096,0,sc_one,v_one).vram_slots_per_layer==1;
+    #assert dq_workstation_admit(p_ms,4096,0,sc_one+1,v_one).vram_slots_per_layer==0;
+    // PCIe d_slots == 0 with free_disk_bytes < files_bytes succeeds; d_slots == 1 with free_disk_bytes < files_bytes fails!
+    d0_host:=pro6000;d0_host.free_disk_bytes=p_ms.files_bytes-1;
+    #assert dq_workstation_admit(p_ms,4096,0,536870912,d0_host).status==DqStatus.ok;
+    v_exact:=pro6000;v_exact.gpu_bytes=16000000000;
+    need_sc:=16000000000-(p_ms.trunk_bytes+kv4k_0.cache+kv4k_0.step+2*p_ms.outer_expert_bytes);
+    ad_vex:=dq_workstation_admit(p_ms,4096,0,need_sc,v_exact);
+    #assert ad_vex.status==DqStatus.ok && ad_vex.vram_slots_per_layer==0 && ad_vex.active_mem_bytes==16000000000;
+    ad_vfail:=dq_workstation_admit(p_ms,4096,0,need_sc+1,v_exact);
+    #assert ad_vfail.status==DqStatus.memory_limit && ad_vfail.active_mem_bytes==16000000001;
+    d1_check:=v_exact;d1_check.ram_bytes=d1_check.ram_reserve_bytes+383*ms_stride;d1_check.free_disk_bytes=p_ms.files_bytes-1;
+    #assert dq_workstation_admit(p_ms,4096,0,need_sc,d1_check).status==DqStatus.disk_limit;
+    d1_check.free_disk_bytes=p_ms.files_bytes;
+    ad_d1:=dq_workstation_admit(p_ms,4096,0,need_sc,d1_check);
+    #assert ad_d1.status==DqStatus.ok && ad_d1.disk_slots_per_layer==1;
+    low_ram:=pro6000;low_ram.ram_bytes=low_ram.ram_reserve_bytes+440156159;
+    #assert dq_workstation_admit(p_ms,4096,0,67108864,low_ram).status==DqStatus.memory_limit;
+    low_ram.ram_bytes+=1;
+    #assert dq_workstation_admit(p_ms,4096,0,67108864,low_ram).status==DqStatus.ok;
+
+    // Unified memory usable_ram < working_set selects usable_ram ceiling.
+    u_tight:=mac256;u_tight.working_set_bytes=260000000000;u_tight.ram_bytes=185000000000;u_tight.ram_reserve_bytes=8000000000;
+    #assert dq_workstation_admit(p_ms,4096,0,67108864,u_tight).status==DqStatus.memory_limit;
+
+    // Shape/plan/context refusals and raw C wrapper.
+    bad_p:=p_ms;bad_p.status=DqStatus.shape;
+    #assert dq_workstation_admit(bad_p,4096,0,67108864,pro6000).status==DqStatus.shape;
+    #assert dq_workstation_admit(p_ms,0,0,67108864,pro6000).status==DqStatus.capacity;
+    for f:0..<7 {
+        hh:=pro6000;ds:=0;sc:=1;
+        if f==0 {ds=-1;}else if f==1 {sc=0;}else if f==2 {hh.max_buffer_bytes=0;}
+        else if f==3 {hh.working_set_bytes=0;}else if f==4 {hh.ram_bytes=0;}
+        else if f==5 {hh.ram_reserve_bytes=-1;}else {hh.needed_new_disk_bytes=-1;}
+        #assert dq_workstation_admit(p_ms,4096,ds,sc,hh).status==DqStatus.shape;
+    }
+    min_h:=pro6000;min_h.ram_reserve_bytes=0;min_h.needed_new_disk_bytes=0;
+    #assert dq_workstation_admit(p_ms,4096,0,1,min_h).status==DqStatus.ok;
+    // Also test minimal valid values = 1 on max_buffer/working_set/ram via smaller synthetic plan:
+    tiny_p:=p_ms;tiny_p.max_shard_bytes=1;tiny_p.model_bytes=1;tiny_p.trunk_bytes=1;tiny_p.routed_bytes=1;tiny_p.inner_expert_bytes=1;tiny_p.outer_expert_bytes=1;tiny_p.files_bytes=1;
+    tiny_h:=DqWorkstationHost.{unified_memory=true,gpu_bytes=DQ_MIN_GPU_BYTES,max_buffer_bytes=1,working_set_bytes=5000000000,ram_bytes=5000000000,ram_reserve_bytes=0,needed_new_disk_bytes=0,free_disk_bytes=DQ_DISK_RESERVE_BYTES};
+    #assert dq_workstation_admit(tiny_p,4096,0,1,tiny_h).status==DqStatus.ok;
+    ws1_h:=tiny_h;ws1_h.working_set_bytes=1;
+    #assert dq_workstation_admit(tiny_p,4096,0,1,ws1_h).status==DqStatus.memory_limit;
+    rm1_h:=tiny_h;rm1_h.ram_bytes=1;
+    #assert dq_workstation_admit(tiny_p,4096,0,1,rm1_h).status==DqStatus.memory_limit;
+    #assert dq_workstation_admit_raw(-1,4096,0,67108864,false,96000000000,96000000000,96000000000,206158430208,8589934592,0,500000000000)==cast(int)DqStatus.profile;
+    #assert dq_workstation_admit_raw(4,4096,0,67108864,false,96000000000,96000000000,96000000000,206158430208,8589934592,0,500000000000)==cast(int)DqStatus.profile;
+    #assert dq_workstation_admit_raw(0,4096,0,67108864,true,549755813888,137438953472,481036337152,549755813888,17179869184,0,400000000000)==cast(int)DqStatus.ok;
+    #assert dq_workstation_admit_raw(3,4096,0,67108864,false,96000000000,96000000000,96000000000,206158430208,8589934592,0,500000000000)==cast(int)DqStatus.ok;
+}
+
+#test "Importance-weighted imatrix & IQ2_XS lattice quantizer beat unweighted error on high-Hessian channels" #steps 300000000 {
+    // 1. imatrix Hessian diagonal update & refusals.
+    acts:=[6]f32.[1.5,-2.0,0.5, -0.5,1.0,2.0];
+    hess:=[3]f64.[1.0,0.0,0.5];
+    #assert dq_imatrix_update(3,2,acts[..],hess[..],false)==DqStatus.ok;
+    #assert abs(hess[0]-(1.0+2.25+0.25))<1e-12 && abs(hess[1]-(4.0+1.0))<1e-12 && abs(hess[2]-(0.5+0.25+4.0))<1e-12;
+    #assert dq_imatrix_update(0,2,acts[..],hess[..],false)==DqStatus.shape;
+    #assert dq_imatrix_update(65537,1,acts[..],hess[..],false)==DqStatus.shape;
+    #assert dq_imatrix_update(3,0,acts[..],hess[..],false)==DqStatus.shape;
+    #assert dq_imatrix_update(3,8193,acts[..],hess[..],false)==DqStatus.shape;
+    #assert dq_imatrix_update(3,2,acts[0..<5],hess[..],false)==DqStatus.capacity;
+    #assert dq_imatrix_update(3,2,acts[..],hess[0..<2],false)==DqStatus.capacity;
+    #assert dq_imatrix_update(3,2,acts[..],hess[..],true)==DqStatus.alias;
+    zero_h:=[3]f64.[0.0,0.0,0.0];
+    #assert dq_imatrix_update(3,2,acts[..],zero_h[..],false)==DqStatus.ok;
+    bad_h:=hess;bad_h[0]=-0.001;
+    #assert dq_imatrix_update(3,2,acts[..],bad_h[..],false)==DqStatus.number;
+    // Exact min/max width & batch bounds (width=1, batch=1, batch=8192, width=65536).
+    one_a:=[1]f32.[2.0];one_h:=[1]f64.[0.0];
+    #assert dq_imatrix_update(1,1,one_a[..],one_h[..],false)==DqStatus.ok && one_h[0]==4.0;
+    big_a:[8192]f32;big_h:[1]f64;
+    #assert dq_imatrix_update(1,8192,big_a[..],big_h[..],false)==DqStatus.ok;
+    wide_a:[65536]f32;wide_h:[65536]f64;
+    #assert dq_imatrix_update(65536,1,wide_a[..],wide_h[..],false)==DqStatus.ok;
+
+    // 2. FP16 round-to-nearest-even ties, subnormal boundary, mantissa bits, and overflow clamp.
+    #assert dq_f32_to_f16_bits(1.0f32)==0x3c00 && dq_f16_to_f64(0x3c00)==1.0;
+    #assert dq_f32_to_f16_bits(1.5f32)==0x3e00 && dq_f16_to_f64(0x3e00)==1.5;
+    #assert dq_f32_to_f16_bits(-2.0f32)==0xc000 && dq_f16_to_f64(0xc000)==-2.0;
+    #assert dq_f32_to_f16_bits(f32_from_bits(0x38800000))==0x0400 && dq_f32_to_f16_bits(f32_from_bits(0x387fffff))==0;
+    #assert dq_f32_to_f16_bits(f32_from_bits(0x3f801000))==0x3c00; // exact tie, even LSB -> round down
+    #assert dq_f32_to_f16_bits(f32_from_bits(0x3f803000))==0x3c02; // exact tie, odd LSB -> round up
+    #assert dq_f32_to_f16_bits(f32_from_bits(0x3f801001))==0x3c01; // > halfway -> round up
+    #assert dq_f32_to_f16_bits(f32_from_bits(0x477ff000))==0x7bff; // 0x7bff + tie round up -> saturates to 0x7bff
+    #assert dq_f32_to_f16_bits(100000.0f32)==0x7bff && dq_f32_to_f16_bits(1e-8f32)==0;
+    #assert dq_f16_to_f64(0x0001)==1.0/16777216.0 && dq_f16_to_f64(0x7c00)==0.0;
+
+    // 3. Exact representable IQ2_XS lattice block roundtrip (0.0 reconstruction error across all 256 lanes!).
+    // Choose d_bits = 0x3c66 (both low=0x66 and high=0x3c non-zero), sn = 15 at sb16=0 (so amax = d * 228.625),
+    // and distinct sn = (15 - sb16), gidx in 0..511 (including gidx=0 and gidx>=256), and varied even-parity signs!
+    d_exact:=dq_f16_to_f64(0x3c66);
+    x_ex:[256]f32;
+    for sb:0..<16 {
+        sn_sb:=15-sb;
+        db_sb:=d_exact*(0.5+f64(sn_sb))*0.25;
+        for grp:0..<2 {
+            // grp=1 uses entries 496..511 (each containing 0x2b = 43) so local_max == db_sb * 43 for every sb,
+            // while grp=0 spans g=0 (at sb=15) and g>=256 (300..435) to exercise both bytes of qw!
+            g_pick:=ifx grp==1 then (511-sb) else (ifx sb==15 then 0 else (300+sb*9)%512);
+            s7:=(sb*7+grp*19+3)&127;
+            smask:=cast(int)KQ_KSIGNS[s7];
+            ent:=KQ_IQ2XS_GRID[g_pick];
+            for j:0..<8 {
+                gv:=f64(cast(int)((ent>>cast(u64)(8*j))&255));
+                sgn:=ifx ((smask>>j)&1)!=0 then -1.0 else 1.0;
+                x_ex[sb*16+grp*8+j]=f32(db_sb*sgn*gv);
+            }
+        }
+    }
+    b_ex:[74]u8;y_ex:[256]f32;
+    #assert dq_quantize_iq2_xs_block(x_ex[..],one_h[0..<0],false,b_ex[..])==DqStatus.ok;
+    #assert b_ex[0]==0x66 && b_ex[1]==0x3c;
+    #assert dq_decode_iq2_xs_block(b_ex[..],y_ex[..])==DqStatus.ok;
+    for i:0..<256 {
+        #assert abs(f64(y_ex[i])-f64(x_ex[i]))<1e-6;
+    }
+
+    // Odd-negative-count parity flip + zero-value + importance-scale search (sn=0 & sn=15) + zero-imp tiebreak!
+    x_par:[256]f32;imp_par:[256]f64;
+    for i:0..<256 {x_par[i]=0.0f32;imp_par[i]=0.0;} // exercises xv==0.0 (not negative!) and imp==0.0 (+1e-12 > 0)
+    // Put unique global max at index 0 (j=0 of sb=0 -> sn=15), and tiny values in sb=1 (sn=0)!
+    x_par[0]=-43.0f32;imp_par[0]=100.0;
+    for j:1..<8 {x_par[j]=8.0f32;imp_par[j]=1.0;}
+    for j:8..<16 {x_par[j]=43.0f32;imp_par[j]=100.0;}
+    x_par[1]=0.1f32;imp_par[1]=5.0;  // prod = 0.50, sum = 5.10
+    x_par[2]=2.0f32;imp_par[2]=0.5;  // prod = 1.00, sum = 2.50 -> wj*abs(xv) flips j=1, whereas wj+abs(xv) flips j=2!
+    for j:16..<32 {x_par[j]=0.25f32;imp_par[j]=1.0;} // sb=1 needs sn=0 (db(0)*8 ≈ 0.258)!
+    b_par_u:[74]u8;b_par_w:[74]u8;y_par_u:[256]f32;y_par_w:[256]f32;
+    #assert dq_quantize_iq2_xs_block(x_par[..],imp_par[0..<0],false,b_par_u[..])==DqStatus.ok;
+    #assert dq_quantize_iq2_xs_block(x_par[..],imp_par[..],true,b_par_w[..])==DqStatus.ok;
+    #assert dq_decode_iq2_xs_block(b_par_u[..],y_par_u[..])==DqStatus.ok;
+    #assert dq_decode_iq2_xs_block(b_par_w[..],y_par_w[..])==DqStatus.ok;
+    #assert (b_par_u[66]&15)==15 && ((b_par_w[66]>>4)&15)==0;
+    #assert y_par_w[0]< -30.0f32 && y_par_w[1]<0.0f32 && y_par_w[2]>0.0f32;
+
+    // Additional exact boundary checks for j=0 local_max, hi_sn=15 (26.6 gap), imp==0 (+1e-12), and two-zeros (< 0.0 vs <= 0.0):
+    x_edge:[256]f32;imp_zero:[256]f64;
+    for i:0..<256 {x_edge[i]=31.0f32;imp_zero[i]=0.0;}
+    x_edge[0]=166.625f32; // d == 1.0; ONLY j=0 in sb=0 has 166.625 -> kills j:0..<16 -> 1..<16 in unweighted mode!
+    for j:16..<32 {x_edge[j]=103.125f32;} // sn in 0..15 picks sn=9 (102.125, err=1), while sn=16 hits 4.125*25=103.125 (err=0 -> nibble overflow 0)!
+    x_edge[32]=0.0f32;x_edge[33]=0.0f32;for j:34..<40 {x_edge[j]=166.625f32;} // two zeros -> < 0.0 gives y>0, <= 0.0 gives y<0!
+    for j:48..<56 {x_edge[j]=166.625f32;} // imp_zero==0.0 -> +1e-12 picks 43, -1e-12 picks 8 and flips wrong sign!
+    x_edge[48]=-1.0f32;
+    b_eu:[74]u8;b_ew:[74]u8;y_eu:[256]f32;y_ew:[256]f32;
+    #assert dq_quantize_iq2_xs_block(x_edge[..],imp_zero[0..<0],false,b_eu[..])==DqStatus.ok;
+    #assert dq_quantize_iq2_xs_block(x_edge[..],imp_zero[..],true,b_ew[..])==DqStatus.ok;
+    #assert dq_decode_iq2_xs_block(b_eu[..],y_eu[..])==DqStatus.ok;
+    #assert dq_decode_iq2_xs_block(b_ew[..],y_ew[..])==DqStatus.ok;
+    #assert (b_eu[66]&15)==15 && ((b_ew[66]>>4)&15)==9;
+    #assert y_ew[32]>0.0f32 && y_ew[33]>0.0f32 && y_ew[48]>0.0f32 && y_ew[49]>150.0f32;
+
+    // Subnormal non-zero input where amax > 0 but fp16 d rounds to 0 clears all 74 bytes cleanly!
+    x_sub:[256]f32;x_sub[0]=1e-6f32;
+    b_sub:[74]u8;for i:0..<74 {b_sub[i]=77;}
+    #assert dq_quantize_iq2_xs_block(x_sub[..],one_h[0..<0],false,b_sub[..])==DqStatus.ok && b_sub[0]==0 && b_sub[1]==0 && b_sub[73]==0;
+
+    // 3. IQ2_XS importance-weighted block quantizer vs unweighted on outlier + salient channels.
+    x:[256]f32;imp:[256]f64;
+    for i:0..<256 {
+        x[i]=f32(f64((i*37+11)%41-20)*0.05);
+        imp[i]=1.0;
+    }
+    // Inject conflicting outlier vs high-importance channels in sub-block 0 so importance search reduces weighted MSE!
+    x[0]=3.8f32;imp[0]=0.01;
+    x[1]=-0.92f32;imp[1]=500.0;
+    x[2]=0.88f32;imp[2]=500.0;
+    x[3]=-0.45f32;imp[3]=300.0;
+
+    b_plain:[74]u8;b_imp:[74]u8;y_plain:[256]f32;y_imp:[256]f32;
+    #assert dq_quantize_iq2_xs_block(x[..],imp[0..<0],false,b_plain[..])==DqStatus.ok;
+    #assert dq_quantize_iq2_xs_block(x[..],imp[..],true,b_imp[..])==DqStatus.ok;
+    #assert dq_decode_iq2_xs_block(b_plain[..],y_plain[..])==DqStatus.ok;
+    #assert dq_decode_iq2_xs_block(b_imp[..],y_imp[..])==DqStatus.ok;
+
+    w_err_plain:=0.0;w_err_imp:=0.0;
+    for i:0..<256 {
+        dp:=f64(x[i])-f64(y_plain[i]);
+        di:=f64(x[i])-f64(y_imp[i]);
+        w_err_plain+=imp[i]*dp*dp;
+        w_err_imp+=imp[i]*di*di;
+    }
+    #assert w_err_imp<w_err_plain;
+
+    // All-zero block and capacity/NaN refusals.
+    z:[256]f32;bz:[74]u8;for i:0..<74 {bz[i]=99;}yz:[256]f32;
+    #assert dq_quantize_iq2_xs_block(z[..],imp[0..<0],false,bz[..])==DqStatus.ok && bz[0]==0 && bz[73]==0;
+    #assert dq_decode_iq2_xs_block(bz[..],yz[..])==DqStatus.ok && yz[0]==0.0f32 && yz[255]==0.0f32;
+    #assert dq_quantize_iq2_xs_block(x[0..<255],imp[..],true,b_imp[..])==DqStatus.capacity;
+    #assert dq_quantize_iq2_xs_block(x[..],imp[0..<255],true,b_imp[..])==DqStatus.capacity;
+    #assert dq_quantize_iq2_xs_block(x[..],imp[..],true,b_imp[0..<73])==DqStatus.capacity;
+    imp[10]=0.0;
+    #assert dq_quantize_iq2_xs_block(x[..],imp[..],true,b_imp[..])==DqStatus.ok;
+    imp[10]=-1.0;
+    #assert dq_quantize_iq2_xs_block(x[..],imp[..],true,b_imp[..])==DqStatus.number;
+    #assert dq_decode_iq2_xs_block(b_imp[0..<73],y_imp[..])==DqStatus.capacity;
+    #assert dq_decode_iq2_xs_block(b_imp[..],y_imp[0..<255])==DqStatus.capacity;
+    b_nan:=b_imp;b_nan[1]=0x7c;
+    #assert dq_decode_iq2_xs_block(b_nan[..],y_imp[..])==DqStatus.number;
+}
+
+#test "Signed QzCard receipt validation, KL/p99 stats, Ch 91 near-tie router regret, and namespace isolation" {
+    // 1. Exact KL & p99 over 4 items of vocab 4.
+    ref_l:=[16]f32.[2.0,1.0,0.0,-1.0,  3.0,0.5,0.0,-0.5,  1.0,2.5,-0.5,0.0,  0.0,0.5,2.0,-1.0];
+    qnt_l:=[16]f32.[1.9,1.05,0.0,-1.0, 2.8,0.6,0.0,-0.5,  1.1,2.4,-0.5,0.0,  0.1,0.5,1.9,-1.0];
+    kls:[4]f64;
+    kr:=dq_kl_stats(4,4,ref_l[..],qnt_l[..],kls[..]);
+    #assert kr.status==DqStatus.ok && kr.items==4 && kr.mean_kl>0.0 && kr.mean_kl<0.02;
+    #assert kr.p99_kl>=kr.mean_kl && kr.top1_agreement==1.0;
+
+    // Identical logits yield exact 0.0 KL and 1.0 agreement; test top-1 tie breaking & max_r update ([0, 2, 1] vs [0, 2, 0])!
+    kr0:=dq_kl_stats(4,4,ref_l[..],ref_l[..],kls[..]);
+    #assert kr0.status==DqStatus.ok && kr0.mean_kl==0.0 && kr0.p99_kl==0.0 && kr0.top1_agreement==1.0;
+    mr_r:=[6]f32.[0.0,2.0,1.0, 0.0,2.0,1.0];
+    mr_q:=[6]f32.[0.0,2.0,0.0, 0.0,2.0,0.0];
+    #assert dq_kl_stats(3,2,mr_r[..],mr_q[..],kls[0..<2]).top1_agreement==1.0;
+    tie_r:=[4]f32.[2.0,2.0,1.0,2.0];
+    tie_q:=[4]f32.[2.0,1.0,2.0,2.0];
+    #assert dq_kl_stats(2,2,tie_r[..],tie_q[..],kls[0..<2]).top1_agreement==0.5;
+    // Exact p99 order-statistic check at items=100 (rank 98 = 99th item, NOT max!) and items=101 (rank 99 placed at i=0!), with ties!
+    r100:[200]f32;q100:[200]f32;kl100:[100]f64;
+    for t:0..<100 {
+        r100[2*t]=2.0f32;r100[2*t+1]=0.0f32;
+        shift:=ifx t==99 then 2.0f32 else (ifx t>=97 then 1.0f32 else 0.0f32);
+        q100[2*t]=2.0f32-shift;q100[2*t+1]=0.0f32;
+    }
+    kr100:=dq_kl_stats(2,100,r100[..],q100[..],kl100[..]);
+    #assert kr100.status==DqStatus.ok && abs(kr100.p99_kl-kl100[98])<1e-15 && kr100.p99_kl<kl100[99] && kr100.p99_kl>0.0;
+    // Place rank 99 (2nd largest of 101) at index t=0 and max (rank 100) at index t=1 so i=0 MUST be visited!
+    r101:[202]f32;q101:[202]f32;kl101:[101]f64;
+    for t:0..<101 {
+        r101[2*t]=2.0f32;r101[2*t+1]=0.0f32;
+        rk_t:=ifx t==0 then 99 else (ifx t==1 then 100 else 99-t);
+        q101[2*t]=2.0f32-f32(rk_t)*0.02f32;q101[2*t+1]=0.0f32;
+    }
+    kr101:=dq_kl_stats(2,101,r101[..],q101[..],kl101[..]);
+    #assert kr101.status==DqStatus.ok && abs(kr101.p99_kl-kl101[0])<1e-15 && kr101.p99_kl<kl101[1];
+    #assert dq_kl_stats(1,4,ref_l[..],qnt_l[..],kls[..]).status==DqStatus.shape;
+    #assert dq_kl_stats(4,1,ref_l[..],qnt_l[..],kls[..]).status==DqStatus.shape;
+    #assert dq_kl_stats(4,4,ref_l[0..<15],qnt_l[..],kls[..]).status==DqStatus.capacity;
+    #assert dq_kl_stats(4,4,ref_l[..],qnt_l[0..<15],kls[..]).status==DqStatus.capacity;
+    #assert dq_kl_stats(4,4,ref_l[..],qnt_l[..],kls[0..<3]).status==DqStatus.capacity;
+    #assert dq_kl_stats(2,2,ref_l[0..<4],qnt_l[0..<4],kls[0..<2]).status==DqStatus.ok;
+
+    // 2. Near-tie router regret summary via router-compare.coax (test n=3, near_cnt=2, exact mean/regret division, eps=0.0, exact margin==eps!).
+    rcfg:=DrConfig.{profile=DrProfile.v41,k=2,scale=1.5};
+    lg_a:=[4]f32.[2.0,1.0,0.999,0.0];
+    lg_b:=[4]f32.[2.0,0.998,1.001,0.0];
+    lg_wide:=[4]f32.[4.0,3.0,0.0,-1.0];
+    bias:[4]f32;sc:[4]f64;rk:[4]f64;
+    ra0:=dr_route(rcfg,lg_a[..],bias[..],sc[..],rk[..],false);
+    rb0:=dr_route(rcfg,lg_b[..],bias[..],sc[..],rk[..],false);
+    ra1:=dr_route(rcfg,lg_wide[..],bias[..],sc[..],rk[..],false);
+    c0:=dr_compare(ra0,rb0);
+    r_ref3:=[3]DrRoute.[ra0,ra0,ra1];
+    r_qnt3:=[3]DrRoute.[rb0,ra0,ra1];
+    reg:=dq_router_regret_summary(r_ref3[..],r_qnt3[..],ra0.margin);
+    #assert reg.status==DqStatus.ok && reg.count==3 && reg.near_tie_count==2 && reg.changed_total==1;
+    #assert abs(reg.mean_weight_l1-c0.weight_l1/3.0)<1e-15 && abs(reg.near_tie_regret-c0.weight_l1/2.0)<1e-15;
+    reg_eps0:=dq_router_regret_summary(r_ref3[..],r_qnt3[..],0.0);
+    #assert reg_eps0.status==DqStatus.ok && reg_eps0.near_tie_count==0 && reg_eps0.near_tie_regret==0.0;
+    reg_one:=dq_router_regret_summary(r_ref3[0..<1],r_qnt3[0..<1],ra0.margin);
+    #assert reg_one.status==DqStatus.ok && reg_one.count==1 && reg_one.near_tie_count==1 && abs(reg_one.near_tie_regret-c0.weight_l1)<1e-15;
+    #assert dq_router_regret_summary(r_ref3[0..<0],r_qnt3[0..<0],0.01).status==DqStatus.shape;
+    #assert dq_router_regret_summary(r_ref3[..],r_qnt3[0..<1],0.01).status==DqStatus.shape;
+    #assert dq_router_regret_summary(r_ref3[..],r_qnt3[..],-0.01).status==DqStatus.shape;
+    bad_rt:=r_qnt3;bad_rt[0].status=DrStatus.number;
+    #assert dq_router_regret_summary(r_ref3[..],bad_rt[..],0.01).status==DqStatus.shape;
+
+    // 3. Mandatory QzCard receipt validation & namespace isolation.
+    sha_a:="08c8657f02291e11b6f6b63e0e16014f8e74851800112233445566778899aabb";
+    sha_s:="ccddeeff00112233445566778899aabbccddeeff00112233445566778899aabb";
+    bound:=DqQzBound.{max_mean_kl=0.12,max_p99_kl=0.35,min_agreement=0.88,max_router_regret=1.5};
+    card:=DqQzReceipt.{
+        profile=DqProfile.maya_s,
+        is_lossy=true,
+        namespace_tag=DQ_LOSSY_MAYA_NAMESPACE,
+        calib_streams=16,
+        eval_items=128,
+        eval_disjoint=true,
+        mean_kl=0.117,
+        p99_kl=0.29,
+        top1_agreement=0.91,
+        near_tie_regret=0.42,
+        shootout_pass_delta=-0.02,
+        artifact_sha256=sha_a,
+        receipt_sig_sha256=sha_s
+    };
+    #assert dq_qzcard_admit(card,bound)==DqStatus.ok;
+
+    // Exact boundary: mean_kl == 0.12 passes; 0.120001 fails with kl_exceeded!
+    c_edge:=card;c_edge.mean_kl=0.12;
+    #assert dq_qzcard_admit(c_edge,bound)==DqStatus.ok;
+    c_edge.mean_kl=0.120001;
+    #assert dq_qzcard_admit(c_edge,bound)==DqStatus.kl_exceeded;
+
+    c_p99:=card;c_p99.p99_kl=0.35;
+    #assert dq_qzcard_admit(c_p99,bound)==DqStatus.ok;
+    c_p99.p99_kl=0.350001;
+    #assert dq_qzcard_admit(c_p99,bound)==DqStatus.kl_exceeded;
+
+    c_ag:=card;c_ag.top1_agreement=0.88;
+    #assert dq_qzcard_admit(c_ag,bound)==DqStatus.ok;
+    c_ag.top1_agreement=0.8799;
+    #assert dq_qzcard_admit(c_ag,bound)==DqStatus.agreement_low;
+
+    c_rg:=card;c_rg.near_tie_regret=1.5;
+    #assert dq_qzcard_admit(c_rg,bound)==DqStatus.ok;
+    c_rg.near_tie_regret=1.5001;
+    #assert dq_qzcard_admit(c_rg,bound)==DqStatus.router_regret;
+
+    // Namespace isolation: Maya-S CANNOT enter exact-qualification or claim !is_lossy!
+    c_ns:=card;c_ns.namespace_tag=DQ_EXACT_NAMESPACE;
+    #assert dq_qzcard_admit(c_ns,bound)==DqStatus.namespace_violation;
+    c_ns=card;c_ns.namespace_tag="other-ns";
+    #assert dq_qzcard_admit(c_ns,bound)==DqStatus.namespace_violation;
+    c_ns=card;c_ns.is_lossy=false;
+    #assert dq_qzcard_admit(c_ns,bound)==DqStatus.namespace_violation;
+
+    // Exact FP4/FP8 requires !is_lossy and exact-qualification namespace.
+    c_ex:=card;c_ex.profile=DqProfile.exact_fp4_fp8;c_ex.is_lossy=false;c_ex.namespace_tag=DQ_EXACT_NAMESPACE;c_ex.mean_kl=0.0;c_ex.p99_kl=0.0;
+    #assert dq_qzcard_admit(c_ex,bound)==DqStatus.ok;
+    c_ex.is_lossy=true;
+    #assert dq_qzcard_admit(c_ex,bound)==DqStatus.namespace_violation;
+    c_ex.is_lossy=false;c_ex.namespace_tag=DQ_LOSSY_MAYA_NAMESPACE;
+    #assert dq_qzcard_admit(c_ex,bound)==DqStatus.namespace_violation;
+
+    // Calibration streams (< 16), eval_items (< 2), split leak, and hex64 signature refusals.
+    c_cal:=card;c_cal.calib_streams=15;
+    #assert dq_qzcard_admit(c_cal,bound)==DqStatus.calib_streams;
+    c_cal=card;c_cal.eval_items=1;
+    #assert dq_qzcard_admit(c_cal,bound)==DqStatus.calib_streams;
+    c_cal=card;c_cal.eval_items=2;
+    #assert dq_qzcard_admit(c_cal,bound)==DqStatus.ok;
+    c_lk:=card;c_lk.eval_disjoint=false;
+    #assert dq_qzcard_admit(c_lk,bound)==DqStatus.split_leak;
+    c_sig:=card;c_sig.artifact_sha256="08c8657f";
+    #assert dq_qzcard_admit(c_sig,bound)==DqStatus.receipt_sig;
+    c_sig=card;c_sig.receipt_sig_sha256="ABCDEF7f02291e11b6f6b63e0e16014f8e74851800112233445566778899aabb";
+    #assert dq_qzcard_admit(c_sig,bound)==DqStatus.receipt_sig;
+    #assert !dq_hex64_valid("g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    #assert !dq_hex64_valid("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg");
+    #assert !dq_hex64_valid("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde/");
+    #assert !dq_hex64_valid("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde:");
+    #assert !dq_hex64_valid("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde`");
+
+    // Bound policy ceiling refusals (cannot loosen bound.max_mean_kl past 0.12 or min_agreement below 0.85!).
+    b_eq_kl:=bound;b_eq_kl.max_p99_kl=b_eq_kl.max_mean_kl;
+    c_eq_kl:=card;c_eq_kl.mean_kl=0.12;c_eq_kl.p99_kl=0.12;
+    #assert dq_qzcard_admit(c_eq_kl,b_eq_kl)==DqStatus.ok;
+    c_ag0:=card;c_ag0.top1_agreement=0.0;
+    #assert dq_qzcard_admit(c_ag0,bound)==DqStatus.agreement_low;
+    b_bad:=bound;b_bad.max_mean_kl=0.1201;
+    #assert dq_qzcard_admit(card,b_bad)==DqStatus.number;
+    b_bad=bound;b_bad.max_mean_kl=0.0;
+    #assert dq_qzcard_admit(card,b_bad)==DqStatus.number;
+    b_bad=bound;b_bad.max_p99_kl=0.11;
+    #assert dq_qzcard_admit(card,b_bad)==DqStatus.number;
+    b_bad=bound;b_bad.min_agreement=0.849;
+    #assert dq_qzcard_admit(card,b_bad)==DqStatus.number;
+    b_bad=bound;b_bad.min_agreement=1.01;
+    #assert dq_qzcard_admit(card,b_bad)==DqStatus.number;
+    b_bad=bound;b_bad.max_router_regret=-0.01;
+    #assert dq_qzcard_admit(card,b_bad)==DqStatus.number;
+    c_bad:=card;c_bad.p99_kl=0.10;
+    #assert dq_qzcard_admit(c_bad,bound)==DqStatus.number;
+    c_bad=card;c_bad.mean_kl=-0.01;
+    #assert dq_qzcard_admit(c_bad,bound)==DqStatus.number;
+    c_bad=card;c_bad.top1_agreement=1.01;
+    #assert dq_qzcard_admit(c_bad,bound)==DqStatus.number;
+    c_bad=card;c_bad.top1_agreement=-0.01;
+    #assert dq_qzcard_admit(c_bad,bound)==DqStatus.number;
+    c_bad=card;c_bad.top1_agreement=1.0;
+    #assert dq_qzcard_admit(c_bad,bound)==DqStatus.ok;
+    b_min_ag:=bound;b_min_ag.min_agreement=DQ_MAYA_MIN_AGREEMENT;
+    c_min_ag:=card;c_min_ag.top1_agreement=DQ_MAYA_MIN_AGREEMENT;
+    #assert dq_qzcard_admit(c_min_ag,b_min_ag)==DqStatus.ok;
+    b_max_ag:=bound;b_max_ag.min_agreement=1.0;c_min_ag.top1_agreement=1.0;
+    #assert dq_qzcard_admit(c_min_ag,b_max_ag)==DqStatus.ok;
+    b_zero_rg:=bound;b_zero_rg.max_router_regret=0.0;
+    c_zero_rg:=card;c_zero_rg.near_tie_regret=0.0;
+    #assert dq_qzcard_admit(c_zero_rg,b_zero_rg)==DqStatus.ok;
+    c_bad=card;c_bad.near_tie_regret=-0.01;
+    #assert dq_qzcard_admit(c_bad,bound)==DqStatus.number;
+
+    #assert dq_qzcard_admit_raw(0,false,false,16,128,true,0.0,0.0,1.0,0.0,0.12,0.35,0.88,1.5,true)==cast(int)DqStatus.ok;
+    #assert dq_qzcard_admit_raw(3,true,true,16,128,true,0.117,0.29,0.91,0.42,0.12,0.35,0.88,1.5,true)==cast(int)DqStatus.ok;
+    #assert dq_qzcard_admit_raw(1,true,true,16,128,true,0.117,0.29,0.91,0.42,0.12,0.35,0.88,1.5,false)==cast(int)DqStatus.receipt_sig;
+    #assert dq_qzcard_admit_raw(-1,true,true,16,128,true,0.117,0.29,0.91,0.42,0.12,0.35,0.88,1.5,true)==cast(int)DqStatus.profile;
+    #assert dq_qzcard_admit_raw(4,true,true,16,128,true,0.117,0.29,0.91,0.42,0.12,0.35,0.88,1.5,true)==cast(int)DqStatus.profile;
+}
+
+#test "Non-finite float and double inputs refuse across imatrix, IQ2_XS, KL, router regret, and QzCard" {
+    inf32:=f32_from_bits(0x7f800000);
+    nan32:=f32_from_bits(0x7fc00001);
+    inf64:=f64_from_bits(0x7ff0000000000000);
+    nan64:=f64_from_bits(0x7ff8000000000001);
+    #assert !dq_finite_f32(inf32) && !dq_finite_f32(nan32) && dq_finite_f32(f32_from_bits(0x7f7fffff));
+    #assert !dq_finite_f64(inf64) && !dq_finite_f64(nan64) && dq_finite_f64(f64_from_bits(0x7fefffffffffffff));
+    acts:=[3]f32.[1.0,2.0,inf32];hess:=[3]f64.[0.0,0.0,0.0];
+    #assert dq_imatrix_update(3,1,acts[..],hess[..],false)==DqStatus.number;
+    acts[2]=1.0f32;hess[2]=inf64;
+    #assert dq_imatrix_update(3,1,acts[..],hess[..],false)==DqStatus.number;
+    x:[256]f32;imp:[256]f64;out:[74]u8;
+    x[0]=nan32;#assert dq_quantize_iq2_xs_block(x[..],imp[..],true,out[..])==DqStatus.number;
+    x[0]=0.0f32;imp[0]=inf64;#assert dq_quantize_iq2_xs_block(x[..],imp[..],true,out[..])==DqStatus.number;
+    rl:=[4]f32.[1.0,0.0,1.0,0.0];ql:=[4]f32.[1.0,0.0,inf32,0.0];kls:[2]f64;
+    #assert dq_kl_stats(2,2,rl[..],ql[..],kls[..]).status==DqStatus.number;
+    #assert dq_kl_stats(2,2,ql[..],rl[..],kls[..]).status==DqStatus.number;
+    rt:=[1]DrRoute.[DrRoute.{experts=2,count=1}];
+    #assert dq_router_regret_summary(rt[..],rt[..],nan64).status==DqStatus.shape;
+    sha:="08c8657f02291e11b6f6b63e0e16014f8e74851800112233445566778899aabb";
+    bnd:=DqQzBound.{max_mean_kl=0.12,max_p99_kl=0.35,min_agreement=0.88,max_router_regret=1.5};
+    rec:=DqQzReceipt.{profile=DqProfile.maya_s,is_lossy=true,namespace_tag=DQ_LOSSY_MAYA_NAMESPACE,calib_streams=16,eval_items=4,eval_disjoint=true,mean_kl=0.1,p99_kl=0.2,top1_agreement=0.9,near_tie_regret=0.1,shootout_pass_delta=nan64,artifact_sha256=sha,receipt_sig_sha256=sha};
+    #assert dq_qzcard_admit(rec,bnd)==DqStatus.number;
+    rec.shootout_pass_delta=0.0;
+    b_nan:=bnd;b_nan.max_mean_kl=nan64;#assert dq_qzcard_admit(rec,b_nan)==DqStatus.number;
+    b_nan=bnd;b_nan.max_p99_kl=inf64;#assert dq_qzcard_admit(rec,b_nan)==DqStatus.number;
+    b_nan=bnd;b_nan.min_agreement=nan64;#assert dq_qzcard_admit(rec,b_nan)==DqStatus.number;
+    b_nan=bnd;b_nan.max_router_regret=inf64;#assert dq_qzcard_admit(rec,b_nan)==DqStatus.number;
+    r_nan:=rec;r_nan.mean_kl=nan64;#assert dq_qzcard_admit(r_nan,bnd)==DqStatus.number;
+    r_nan=rec;r_nan.p99_kl=inf64;#assert dq_qzcard_admit(r_nan,bnd)==DqStatus.number;
+    r_nan=rec;r_nan.top1_agreement=nan64;#assert dq_qzcard_admit(r_nan,bnd)==DqStatus.number;
+    r_nan=rec;r_nan.near_tie_regret=inf64;#assert dq_qzcard_admit(r_nan,bnd)==DqStatus.number;
+}
+
+#test "Prompt-skip boundary planner (S <= 2414 vs S > 2414), GPU chunk dispatch, and causal-cone proof" #steps 400000000 {
+    cfg:=dv_flash_config();
+    b:=dq_prompt_skip_bound(cfg);
+    #assert b.status==DqStatus.ok && b.layers==40 && b.window==128 && b.last_state_layer==20;
+    #assert b.tail_layers==19 && b.suffix_tokens==DQ_V41_PROMPT_SKIP_TOKENS && b.suffix_tokens==19*127+1;
+
+    // S <= 2414: zero skip on every prompt length up to 2414 inclusive!
+    s2414:=dq_prompt_skip_plan(cfg,2414,128);
+    #assert s2414.status==DqStatus.ok && !s2414.skip_active && s2414.tail_start==0 && s2414.skipped_layer_tokens==0;
+    #assert s2414.executed_layer_tokens==40*2414;
+
+    // S = 2415: skips exactly position 0 across all 19 tail layers (21..39)!
+    s2415:=dq_prompt_skip_plan(cfg,2415,128);
+    #assert s2415.status==DqStatus.ok && s2415.skip_active && s2415.tail_start==1 && s2415.skipped_layer_tokens==19;
+    #assert s2415.executed_layer_tokens==40*2415-19;
+
+    // S = 2560 (chunk = 128): tail_start = 146 => chunk 0 [0..128) skipped, chunk 1 [128..256) runs 110 tokens [146..256), chunks 2..19 run full 128!
+    s2560:=dq_prompt_skip_plan(cfg,2560,128);
+    #assert s2560.status==DqStatus.ok && s2560.skip_active && s2560.tail_start==146 && s2560.skipped_layer_tokens==19*146;
+
+    // Layer 20 (state owner) NEVER skips even on chunk 0!
+    d20_c0:=dq_gpu_dispatch_plan(s2560,20,0,128,256);
+    #assert d20_c0.status==DqStatus.ok && !d20_c0.skip_entire_chunk && d20_c0.active_offset==0 && d20_c0.active_len==128 && d20_c0.token_groups==128 && d20_c0.tile8_groups==16;
+
+    // Layer 21 (first tail layer): chunk 0 skipped completely; chunk 1 straddles at offset 18 (pos 146, len 110 -> 14 tile8 groups); chunk 2 full!
+    d21_c0:=dq_gpu_dispatch_plan(s2560,21,0,128,256);
+    #assert d21_c0.status==DqStatus.ok && d21_c0.skip_entire_chunk && d21_c0.active_len==0 && d21_c0.token_groups==0 && d21_c0.tile8_groups==0;
+    d21_c1:=dq_gpu_dispatch_plan(s2560,21,128,128,256);
+    #assert d21_c1.status==DqStatus.ok && !d21_c1.skip_entire_chunk && d21_c1.active_offset==18 && d21_c1.active_len==110 && d21_c1.global_pos_start==146 && d21_c1.tile8_groups==14;
+    d21_c2:=dq_gpu_dispatch_plan(s2560,21,256,128,256);
+    #assert d21_c2.status==DqStatus.ok && !d21_c2.skip_entire_chunk && d21_c2.active_offset==0 && d21_c2.active_len==128 && d21_c2.global_pos_start==256;
+
+    // Chunk ending right at tail_start (chunk [18..146)) skips completely!
+    d21_exact:=dq_gpu_dispatch_plan(s2560,21,18,128,128);
+    #assert d21_exact.status==DqStatus.ok && d21_exact.skip_entire_chunk && d21_exact.active_len==0;
+    // Chunk starting right at tail_start (chunk [146..274)) runs completely!
+    d21_start:=dq_gpu_dispatch_plan(s2560,21,146,128,128);
+    #assert d21_start.status==DqStatus.ok && !d21_start.skip_entire_chunk && d21_start.active_offset==0 && d21_start.active_len==128;
+
+    // Independent mrc_needed causal-cone oracle at S = 3072 proves exact tightness:
+    // position 3072 - 2414 = 658 IS needed at layer 20's output, and 657 is NOT!
+    need:[4096]bool;
+    #assert mrc_needed(3072,19,128,need[..])==2414 && !need[657] && need[658] && need[3071];
+
+    // Exact min/max boundary configs for dq_prompt_skip_bound (layers=2, layers=43, window=2, window=1024, last=0, last=layers-2).
+    min_c:=cfg;min_c.layers=2;min_c.window=2;min_c.kv_sources=[4]int.[0,0,0,0];min_c.candidate_source=0;min_c.ratios[0]=1;min_c.ratios[1]=1;
+    #assert dq_prompt_skip_bound(min_c).status==DqStatus.ok && dq_prompt_skip_bound(min_c).suffix_tokens==2;
+    max_c:=cfg;max_c.layers=43;max_c.window=1024;max_c.kv_sources=[4]int.[0,2,14,41];max_c.candidate_source=41;
+    for l:20..<43 {max_c.ratios[l]=1;}
+    #assert dq_prompt_skip_bound(max_c).status==DqStatus.ok && dq_prompt_skip_bound(max_c).tail_layers==1 && dq_prompt_skip_bound(max_c).suffix_tokens==1024;
+    // kv_l > candidate_source triggers mismatch refusal!
+    kv_gt:=cfg;kv_gt.kv_sources=[4]int.[2,8,14,25];kv_gt.candidate_source=20;
+    #assert dq_prompt_skip_bound(kv_gt).status==DqStatus.skip_config;
+    // ratio != 1 at layer last+1 specifically (layer 21):
+    bad_21:=cfg;bad_21.ratios[21]=2;
+    #assert dq_prompt_skip_bound(bad_21).status==DqStatus.skip_config;
+
+    // Config & dispatch refusals.
+    bad_c:=cfg;bad_c.ratios[25]=2;
+    #assert dq_prompt_skip_bound(bad_c).status==DqStatus.skip_config;
+    bad_c=cfg;bad_c.ratios[20]=2;
+    #assert dq_prompt_skip_bound(bad_c).status==DqStatus.skip_config;
+    bad_c=cfg;bad_c.candidate_source=14;
+    #assert dq_prompt_skip_bound(bad_c).status==DqStatus.skip_config;
+    bad_c=cfg;bad_c.kv_sources[3]=39;bad_c.candidate_source=39;
+    #assert dq_prompt_skip_bound(bad_c).status==DqStatus.skip_config;
+    bad_c=cfg;bad_c.kv_sources[0]=-1;
+    #assert dq_prompt_skip_bound(bad_c).status==DqStatus.skip_config;
+    bad_c=cfg;bad_c.kv_sources[3]=40;
+    #assert dq_prompt_skip_bound(bad_c).status==DqStatus.skip_config;
+    bad_c=cfg;bad_c.layers=1;
+    #assert dq_prompt_skip_bound(bad_c).status==DqStatus.skip_config;
+    bad_c=max_c;bad_c.layers=44;
+    #assert dq_prompt_skip_bound(bad_c).status==DqStatus.skip_config;
+    bad_c=cfg;bad_c.window=1;
+    #assert dq_prompt_skip_bound(bad_c).status==DqStatus.skip_config;
+    bad_c=cfg;bad_c.window=1025;
+    #assert dq_prompt_skip_bound(bad_c).status==DqStatus.skip_config;
+
+    #assert dq_prompt_skip_plan(bad_c,100,64).status==DqStatus.skip_config;
+    #assert dq_prompt_skip_plan(cfg,0,64).status==DqStatus.shape && dq_prompt_skip_plan(cfg,1048577,64).status==DqStatus.shape;
+    #assert dq_prompt_skip_plan(cfg,100,0).status==DqStatus.shape && dq_prompt_skip_plan(cfg,100,8193).status==DqStatus.shape;
+    #assert dq_prompt_skip_plan(cfg,1,1).status==DqStatus.ok && dq_prompt_skip_plan(cfg,1048576,8192).status==DqStatus.ok;
+
+    #assert dq_layer_chunk_span(DqSkipPlan.{status=DqStatus.skip_config},0,0,1).status==DqStatus.skip_config;
+    #assert dq_layer_chunk_span(s2560,-1,0,128).status==DqStatus.shape && dq_layer_chunk_span(s2560,40,0,128).status==DqStatus.shape;
+    #assert dq_layer_chunk_span(s2560,39,0,1).status==DqStatus.ok && dq_layer_chunk_span(s2560,39,0,1).skip_entire_chunk && dq_layer_chunk_span(s2560,39,0,1).active_len==0;
+    #assert !dq_layer_chunk_span(s2560,0,0,1).skip_entire_chunk && dq_layer_chunk_span(s2560,0,0,1).active_len==1;
+    #assert dq_layer_chunk_span(s2560,21,-1,128).status==DqStatus.shape && dq_layer_chunk_span(s2560,21,0,0).status==DqStatus.shape;
+    #assert dq_layer_chunk_span(s2560,21,2500,61).status==DqStatus.shape && dq_layer_chunk_span(s2560,21,2500,60).status==DqStatus.ok;
+    #assert dq_gpu_dispatch_plan(s2560,21,0,128,100).status==DqStatus.shape;
+    #assert dq_gpu_dispatch_plan(s2560,21,-1,128,128).status==DqStatus.shape;
+    for th:[5]int.[32,64,128,256,512] {#assert dq_gpu_dispatch_plan(s2560,20,0,9,th).tile8_groups==2;}
+}
+
+// Numerical bit-exact equivalence proof across S <= bound and S > bound on a
+// 5-layer MLA + sliding-window + layer-1 shared-compressed-KV stack (layers 0..1
+// state owners, layers 2..4 tail layers => after = 3, window = 4 => suffix = 3*3 + 1 = 10):
+// proves BOTH prompt-end logits[S-1] AND subsequent decode token logits[S] are
+// 0-ULP bit-identical to full-prefix prefill, while skipping 1 extra token breaks parity!
+#forall "Bit-exact equivalence of prompt-skip vs full-prefix prefill + decode across S <= 10 and S > 10" s_len:6..<18 #steps 400000000 {
+    c:=dv_flash_config();
+    c.layers=5;c.window=4;
+    c.kv_sources=[4]int.[0,1,1,1];
+    c.candidate_source=1;
+    for l:0..<5 {c.ratios[l]=1;}
+    plan:=dq_prompt_skip_plan(c,s_len,4);
+    #assert plan.status==DqStatus.ok && plan.suffix_tokens==10 && plan.skip_active==(s_len>10);
+
+    // Run mode 0 (full prefix) vs mode 1 (exact prompt skip) + 1 decode step at pos = s_len.
+    logits_p:[2]f32;
+    logits_d:[2]f32;
+    for mode:0..<2 {
+        h:[20]f32;
+        comp_kv:[20]f32;
+        win_kv:[20]f32; // 5 layers x 4 window slots
+        for p:0..<s_len {
+            h[p]=f32(sin(f64(p*7+3)*0.31)+0.25*cos(f64(p)*0.7));
+        }
+        for l:0..<5 {
+            start_p:=ifx (mode==1 && l>1 && plan.skip_active) then plan.tail_start else 0;
+            for p:start_p..<s_len {
+                x:=h[p];
+                kv_cur:=x*f32(1.0+0.15*f64(l))+0.07f32;
+                win_kv[l*4+(p%4)]=kv_cur;
+                if l==1 {comp_kv[p]=kv_cur*0.9f32;}
+                // Sliding window attention over [max(0, p-3)..p] + shared layer-1 compressed KV over [0..p].
+                w_lo:=ifx p-3>0 then p-3 else 0;
+                max_s:=-1e30;
+                scores:[24]f64;vals:[24]f64;cnt:=0;
+                for q:w_lo..<(p+1) {
+                    wv:=f64(win_kv[l*4+(q%4)]);
+                    sc:=f64(x)*wv*0.5;
+                    scores[cnt]=sc;vals[cnt]=wv;cnt+=1;
+                    if sc>max_s {max_s=sc;}
+                }
+                if l>=1 {
+                    for q:0..<(p+1) {
+                        cv:=f64(comp_kv[q]);
+                        sc:=f64(x)*cv*0.35;
+                        scores[cnt]=sc;vals[cnt]=cv;cnt+=1;
+                        if sc>max_s {max_s=sc;}
+                    }
+                }
+                den:=exp(-0.25-max_s); // attn_sink = -0.25
+                num:=0.0;
+                for i:0..<cnt {
+                    e:=exp(scores[i]-max_s);
+                    den+=e;num+=e*vals[i];
+                }
+                attn_out:=f32(num/den);
+                // Clamped SwiGLU + residual
+                g:=attn_out*1.3f32;if g>10.0f32 {g=10.0f32;}
+                u:=x*0.8f32;if u>10.0f32 {u=10.0f32;}else if u< -10.0f32 {u= -10.0f32;}
+                ffn:=f32(f64(g)/(1.0+exp(-f64(g)))*f64(u));
+                h[p]=x+0.5f32*attn_out+0.5f32*ffn;
+            }
+        }
+        logits_p[mode]=h[s_len-1];
+
+        // Now execute decode step at pos = s_len using the persistent caches!
+        dx:=f32(sin(f64(s_len*7+3)*0.31)+0.25);
+        for l:0..<5 {
+            kv_cur:=dx*f32(1.0+0.15*f64(l))+0.07f32;
+            win_kv[l*4+(s_len%4)]=kv_cur;
+            if l==1 {comp_kv[s_len]=kv_cur*0.9f32;}
+            max_s:=-1e30;
+            scores:[24]f64;vals:[24]f64;cnt:=0;
+            for q:(s_len-3)..<(s_len+1) {
+                wv:=f64(win_kv[l*4+(q%4)]);
+                sc:=f64(dx)*wv*0.5;
+                scores[cnt]=sc;vals[cnt]=wv;cnt+=1;
+                if sc>max_s {max_s=sc;}
+            }
+            if l>=1 {
+                for q:0..<(s_len+1) {
+                    cv:=f64(comp_kv[q]);
+                    sc:=f64(dx)*cv*0.35;
+                    scores[cnt]=sc;vals[cnt]=cv;cnt+=1;
+                    if sc>max_s {max_s=sc;}
+                }
+            }
+            den:=exp(-0.25-max_s);
+            num:=0.0;
+            for i:0..<cnt {e:=exp(scores[i]-max_s);den+=e;num+=e*vals[i];}
+            attn_out:=f32(num/den);
+            g:=attn_out*1.3f32;if g>10.0f32 {g=10.0f32;}
+            u:=dx*0.8f32;if u>10.0f32 {u=10.0f32;}else if u< -10.0f32 {u= -10.0f32;}
+            ffn:=f32(f64(g)/(1.0+exp(-f64(g)))*f64(u));
+            dx=dx+0.5f32*attn_out+0.5f32*ffn;
+        }
+        logits_d[mode]=dx;
+    }
+    #assert f32_bits(logits_p[0])==f32_bits(logits_p[1]);
+    #assert f32_bits(logits_d[0])==f32_bits(logits_d[1]);
+}

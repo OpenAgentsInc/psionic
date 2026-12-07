@@ -1,0 +1,7 @@
+// deepseek-cuda-v1: 100% Coax-generated NVIDIA CUDA (.ptxb) compute kernels
+// for DeepSeek-V4.1-Flash-1017 (Exact FP4/FP8 & Maya-S IQ2/IQ3 + Q8_0 trunk +
+// host-mmap Engram + Ch 96 hot-expert cache + S > 2,414 layers 21-39 prompt skip).
+// Lowered via `./coax/bin/coax cuda psionic/lib/deepseek/cuda-kernels.coax --pkg coax=coax/lib --release`
+// and dispatched via `psionic/platform/cuda-host.c` + `psionic/platform/deepseek-cuda.c`.
+#load "@coax/compute/mma.coax";
+#load "gpu-kernels-common.coax";

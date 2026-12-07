@@ -1,0 +1,7 @@
+// deepseek-metal-v1: 100% Coax-generated Apple Silicon Metal 4 compute kernels
+// for DeepSeek-V4.1-Flash-1017 (Exact FP4/FP8 & Maya-S IQ2/IQ3 + Q8_0 trunk +
+// host-mmap Engram + Ch 96 hot-expert cache + S > 2,414 layers 21-39 prompt skip).
+// Lowered via `./coax/bin/coax metal-compute psionic/lib/deepseek/metal-kernels.coax --pkg coax=coax/lib --release`
+// and dispatched via `psionic/platform/metal-host.m` + `psionic/platform/deepseek-metal.c`.
+#load "@coax/compute/apple.coax";
+#load "gpu-kernels-common.coax";
