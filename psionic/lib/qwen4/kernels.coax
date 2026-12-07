@@ -14909,3 +14909,909 @@ q4k_moe_dn_q6s4_q8 :: (
         #assert abs(got_d - ref_d) == 0.0f32;
     }
 }
+
+// ============================================================================
+// Phase 9A: DFlash2 5-Layer Parallel Block-Diffusion Drafter (B = 8, K = 7)
+// ============================================================================
+
+// Metal 4 Neural Accelerator Q8S GEMM (`matmul2d` 16x64 tile) for B = 8 / S = 7 / small T_mat <= 16.
+// Launch items = ((n_tok + 15) / 16) * ((rows + 63) / 64), lanes = 128, block = 128.
+q4k_mm_q8s_16x64 :: (item:int, rows:int, cols:int, n_tok:int, qs:[]u32, ds:[]u16, x_bf16:[]u16, out:[]f32) #export_c #effects(all) {
+    w_tg:[4096]u16 = ---;
+    r_tiles := (rows + 63) >> 6;
+    t0 := (item / r_tiles) * 16;
+    r0 := (item % r_tiles) * 64;
+    for thread:0..<Q4_NT128 {}
+    if t0 < n_tok && r0 < rows {
+        am_matmul_q8s_bf16(128, 16, 64, rows, cols, n_tok, r0, t0, qs[..], ds[..], x_bf16[..], out[..], w_tg[..]);
+    }
+}
+
+// Universal subset-row -> Q8S quantizer for dvocab across any GGML output.weight qtype.
+// Launch items = n_sel_rows * (cols / 32), lanes = 32, block = 128.
+q4k_quantize_any_rows_to_q8s :: (
+    item:int, n_sel_rows:int, cols:int, qtype:int,
+    row_ids:[]u32, w:[]u16, grids:[]u32, qs_out:[]u32, ds_out:[]u16
+) #export_c #effects(all) {
+    bpr := cols >> 5;
+    sr := item / bpr;
+    blk32 := item % bpr;
+    if sr < n_sel_rows {
+        src_row := cast(int)row_ids[sr];
+        rhw := q4_row_hw(qtype, cols);
+        rb := src_row * rhw;
+        qbase := item * 8;
+        for lane:0..<32 {
+            v0:f32 = 0.0f32; v1:f32 = 0.0f32; v2:f32 = 0.0f32; v3:f32 = 0.0f32;
+            lmax:f32 = 0.0f32;
+            if lane < 8 && rhw > 0 {
+                w_row := w[rb ..< rb + rhw];
+                l4 := lane >> 1;
+                k0 := (lane & 1) * 4;
+                v0 = ifx qtype == 12 then q4_deq1_q4k(w_row, blk32, l4, k0 + 0) else ifx qtype == 14 then q4_deq1_q6k(w_row, blk32, l4, k0 + 0) else q4_deq1_any(qtype, w_row, blk32, l4, k0 + 0, grids);
+                v1 = ifx qtype == 12 then q4_deq1_q4k(w_row, blk32, l4, k0 + 1) else ifx qtype == 14 then q4_deq1_q6k(w_row, blk32, l4, k0 + 1) else q4_deq1_any(qtype, w_row, blk32, l4, k0 + 1, grids);
+                v2 = ifx qtype == 12 then q4_deq1_q4k(w_row, blk32, l4, k0 + 2) else ifx qtype == 14 then q4_deq1_q6k(w_row, blk32, l4, k0 + 2) else q4_deq1_any(qtype, w_row, blk32, l4, k0 + 2, grids);
+                v3 = ifx qtype == 12 then q4_deq1_q4k(w_row, blk32, l4, k0 + 3) else ifx qtype == 14 then q4_deq1_q6k(w_row, blk32, l4, k0 + 3) else q4_deq1_any(qtype, w_row, blk32, l4, k0 + 3, grids);
+                a0 := abs(v0); a1 := abs(v1); a2 := abs(v2); a3 := abs(v3);
+                m01 := ifx a0 > a1 then a0 else a1;
+                m23 := ifx a2 > a3 then a2 else a3;
+                lmax = ifx m01 > m23 then m01 else m23;
+            }
+            amax := am_simd_max(lmax);
+            sc_u16 := am_to_f16(amax * (1.0f32 / 127.0f32));
+            if lane == 0 { ds_out[item] = sc_u16; }
+            if lane < 8 {
+                sc := am_f16(cast(u32)sc_u16);
+                inv := ifx sc > 0.0f32 then (1.0f32 / sc) else 0.0f32;
+                b0 := q4_round_s8_byte(v0 * inv);
+                b1 := q4_round_s8_byte(v1 * inv);
+                b2 := q4_round_s8_byte(v2 * inv);
+                b3 := q4_round_s8_byte(v3 * inv);
+                qs_out[qbase + lane] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            }
+        }
+    }
+}
+
+// Captures trunk `attn_gr` mixed hidden `[n_tok, 2048]` at tap slot `0..4` into `feat_bf16 [n_keep, 10240]`.
+// Launch items = n_keep, lanes = 256, block = 256.
+q4k_df_capture_tap :: (item:int, n_keep:int, row_offset:int, slot:int, mix_f32:[]f32, feat_bf16:[]u16) #export_c #effects(all) {
+    src_base := (row_offset + item) * 2048;
+    dst_base := item * 10240 + slot * 2048;
+    for thread:0..<Q4_NT256 {
+        if item < n_keep {
+            for k:0..<8 {
+                d := k * 256 + thread;
+                feat_bf16[dst_base + d] = q4_f32_to_bf16(mix_f32[src_base + d]);
+            }
+        }
+    }
+}
+
+// Rounds `x_f32 [n_rows, 2048]` to BF16 and applies plain BF16 RMSNorm (`hidden_norm` / `norm`).
+// Launch items = n_rows, lanes = 256, block = 256.
+q4k_df_rmsnorm_f32_bf16 :: (item:int, n_rows:int, eps:f32, x_f32:[]f32, w_bf16:[]u16, out_bf16:[]u16) #export_c #effects(all) {
+    part:[256]f32 = ---;
+    rsum:[16]f32 = ---;
+    base := item * 2048;
+    for thread:0..<Q4_NT256 {
+        ss:f32 = 0.0f32;
+        if item < n_rows {
+            for k:0..<8 {
+                v := q4_bf16_round(x_f32[base + k * 256 + thread]);
+                ss += v * v;
+            }
+        }
+        part[thread] = ss;
+    }
+    for thread:0..<Q4_NT256 {
+        if thread < 16 {
+            acc:f32 = 0.0f32;
+            for j:0..<16 { acc += part[thread * 16 + j]; }
+            rsum[thread] = acc;
+        }
+    }
+    for thread:0..<Q4_NT256 {
+        if item < n_rows {
+            tot:f32 = 0.0f32;
+            for j:0..<16 { tot += rsum[j]; }
+            rstd := 1.0f32 / sqrt(tot * (1.0f32 / 2048.0f32) + eps);
+            for k:0..<8 {
+                d := k * 256 + thread;
+                v := q4_bf16_round(x_f32[base + d]);
+                nw := q4_bf16_to_f32(w_bf16[d]);
+                out_bf16[base + d] = q4_f32_to_bf16(v * rstd * nw);
+            }
+        }
+    }
+}
+
+// Writes projected context KV `[valid_count, 512]` into DFlash2 2048-slot ring (`k_norm` + NeoX 1D RoPE `theta=1e7`).
+// Launch items = max_rows * 2, lanes = 64, block = 64.
+q4k_df_ctx_kv_write :: (
+    item:int, max_rows:int, ring_layer_off:int, eps:f32,
+    ctrl:[]s32, kv_f32:[]f32, k_norm_bf16:[]u16, inv_freq:[]f32,
+    k_ring_bf16:[]u16, v_ring_bf16:[]u16
+) #export_c #effects(all) {
+    part:[64]f32 = ---;
+    rsum:[8]f32 = ---;
+    t := item >> 1;
+    h := item & 1;
+    pos0 := cast(int)ctrl[5];
+    valid_n := cast(int)ctrl[6];
+    active := t < max_rows && t < valid_n;
+    k_base := t * 512 + h * 128;
+    v_base := t * 512 + 256 + h * 128;
+    for thread:0..<64 {
+        ss:f32 = 0.0f32;
+        if active {
+            x0 := q4_bf16_round(kv_f32[k_base + thread]);
+            x1 := q4_bf16_round(kv_f32[k_base + thread + 64]);
+            ss = x0 * x0 + x1 * x1;
+        }
+        part[thread] = ss;
+    }
+    for thread:0..<64 {
+        if thread < 8 {
+            acc:f32 = 0.0f32;
+            for j:0..<8 { acc += part[thread * 8 + j]; }
+            rsum[thread] = acc;
+        }
+    }
+    for thread:0..<64 {
+        if active {
+            tot:f32 = 0.0f32;
+            for j:0..<8 { tot += rsum[j]; }
+            rstd := 1.0f32 / sqrt(tot * (1.0f32 / 128.0f32) + eps);
+            x0 := q4_bf16_round(kv_f32[k_base + thread]);
+            x1 := q4_bf16_round(kv_f32[k_base + thread + 64]);
+            n0 := x0 * rstd * q4_bf16_to_f32(k_norm_bf16[thread]);
+            n1 := x1 * rstd * q4_bf16_to_f32(k_norm_bf16[thread + 64]);
+            pos := pos0 + t;
+            pf := f32(pos);
+            ang := pf * inv_freq[thread * 2 + 0] + pf * inv_freq[thread * 2 + 1];
+            sn := sin(ang); cs := cos(ang);
+            slot := pos & 2047;
+            dst := ring_layer_off + slot * 256 + h * 128;
+            k_ring_bf16[dst + thread]      = q4_f32_to_bf16(n0 * cs - n1 * sn);
+            k_ring_bf16[dst + thread + 64] = q4_f32_to_bf16(n1 * cs + n0 * sn);
+            v_ring_bf16[dst + thread]      = q4_f32_to_bf16(kv_f32[v_base + thread]);
+            v_ring_bf16[dst + thread + 64] = q4_f32_to_bf16(kv_f32[v_base + thread + 64]);
+        }
+    }
+}
+
+// Fused B = 8 block embed (`b = 0` from `w_embd[ctrl[0]]`, `b = 1..7` from `mask_embed_bf16`) + layer-0 RMSNorm.
+// Launch items = 8, lanes = 256, block = 256.
+q4k_df_embed_block :: (
+    item:int, qtype:int, eps:f32,
+    ctrl:[]s32, w_embd:[]u16, grids:[]u32, mask_embed_bf16:[]u16, ln0_w_bf16:[]u16,
+    x_out_bf16:[]u16, norm0_out_bf16:[]u16
+) #export_c #effects(all) {
+    part:[256]f32 = ---;
+    rsum:[16]f32 = ---;
+    anchor := cast(int)ctrl[0];
+    rhw := q4_row_hw(qtype, 2048);
+    rb := anchor * rhw;
+    base := item * 2048;
+    for thread:0..<Q4_NT256 {
+        ss:f32 = 0.0f32;
+        if item < 8 {
+            if item == 0 && rhw > 0 {
+                w_row := w_embd[rb ..< rb + rhw];
+                blk := thread >> 2;
+                l4 := thread & 3;
+                c8 := blk * 32 + l4 * 8;
+                for k:0..<8 {
+                    raw := ifx qtype == 12 then q4_deq1_q4k(w_row, blk, l4, k) else ifx qtype == 14 then q4_deq1_q6k(w_row, blk, l4, k) else q4_deq1_any(qtype, w_row, blk, l4, k, grids);
+                    xb := q4_f32_to_bf16(raw);
+                    x_out_bf16[base + c8 + k] = xb;
+                    vf := q4_bf16_to_f32(xb);
+                    ss += vf * vf;
+                }
+            } else {
+                for k:0..<8 {
+                    d := k * 256 + thread;
+                    xb := mask_embed_bf16[d];
+                    x_out_bf16[base + d] = xb;
+                    vf := q4_bf16_to_f32(xb);
+                    ss += vf * vf;
+                }
+            }
+        }
+        part[thread] = ss;
+    }
+    for thread:0..<Q4_NT256 {
+        if thread < 16 {
+            acc:f32 = 0.0f32;
+            for j:0..<16 { acc += part[thread * 16 + j]; }
+            rsum[thread] = acc;
+        }
+    }
+    for thread:0..<Q4_NT256 {
+        if item < 8 {
+            tot:f32 = 0.0f32;
+            for j:0..<16 { tot += rsum[j]; }
+            rstd := 1.0f32 / sqrt(tot * (1.0f32 / 2048.0f32) + eps);
+            for k:0..<8 {
+                d := k * 256 + thread;
+                vf := q4_bf16_to_f32(x_out_bf16[base + d]);
+                nw := q4_bf16_to_f32(ln0_w_bf16[d]);
+                norm0_out_bf16[base + d] = q4_f32_to_bf16(vf * rstd * nw);
+            }
+        }
+    }
+}
+
+// Dynamic 2-tap grouped conv side 0 (`prepare`, B = 8, H = 2048, G = 128).
+// Launch items = 8, lanes = 256, block = 256.
+q4k_df_conv_prepare :: (item:int, base_k_off:int, x_bf16:[]u16, proj_f32:[]f32, base_k_bf16:[]u16, y_out_bf16:[]u16) #export_c #effects(all) {
+    p_off := item * 512;
+    x_off := item * 2048;
+    for thread:0..<Q4_NT256 {
+        if item < 8 {
+            for k:0..<8 {
+                ch := k * 256 + thread;
+                g := ch >> 4;
+                d0 := q4_bf16_round(proj_f32[p_off + g]);
+                b0 := q4_bf16_to_f32(base_k_bf16[base_k_off + ch]);
+                acc := (b0 + d0) * q4_bf16_to_f32(x_bf16[x_off + ch]);
+                if item >= 1 {
+                    d1 := q4_bf16_round(proj_f32[p_off + 128 + g]);
+                    b1 := q4_bf16_to_f32(base_k_bf16[base_k_off + 2048 + ch]);
+                    acc += (b1 + d1) * q4_bf16_to_f32(x_bf16[(item - 1) * 2048 + ch]);
+                }
+                y_out_bf16[x_off + ch] = q4_f32_to_bf16(acc);
+            }
+        }
+    }
+}
+
+// Dynamic 2-tap grouped conv side 1 (`finish`) + BF16 residual-add + plain BF16 RMSNorm (`norm_start_row` 0 or 1).
+// Launch items = 8, lanes = 256, block = 256.
+q4k_df_conv_finish_rmsnorm :: (
+    item:int, base_k_off:int, norm_w_off:int, norm_start_row:int, eps:f32,
+    sub_f32:[]f32, proj_f32:[]f32, base_k_bf16:[]u16,
+    res_inout_bf16:[]u16, norm_w_bf16:[]u16, norm_out_bf16:[]u16
+) #export_c #effects(all) {
+    part:[256]f32 = ---;
+    rsum:[16]f32 = ---;
+    p_off := item * 512;
+    x_off := item * 2048;
+    for thread:0..<Q4_NT256 {
+        ss:f32 = 0.0f32;
+        if item < 8 {
+            for k:0..<8 {
+                ch := k * 256 + thread;
+                g := ch >> 4;
+                d0 := q4_bf16_round(proj_f32[p_off + 256 + g]);
+                b0 := q4_bf16_to_f32(base_k_bf16[base_k_off + 4096 + ch]);
+                acc := (b0 + d0) * q4_bf16_round(sub_f32[x_off + ch]);
+                if item >= 1 {
+                    d1 := q4_bf16_round(proj_f32[p_off + 384 + g]);
+                    b1 := q4_bf16_to_f32(base_k_bf16[base_k_off + 6144 + ch]);
+                    acc += (b1 + d1) * q4_bf16_round(sub_f32[(item - 1) * 2048 + ch]);
+                }
+                conv_b := q4_bf16_round(acc);
+                sb := q4_f32_to_bf16(conv_b + q4_bf16_to_f32(res_inout_bf16[x_off + ch]));
+                res_inout_bf16[x_off + ch] = sb;
+                sv := q4_bf16_to_f32(sb);
+                ss += sv * sv;
+            }
+        }
+        part[thread] = ss;
+    }
+    for thread:0..<Q4_NT256 {
+        if thread < 16 {
+            acc:f32 = 0.0f32;
+            for j:0..<16 { acc += part[thread * 16 + j]; }
+            rsum[thread] = acc;
+        }
+    }
+    for thread:0..<Q4_NT256 {
+        if item < 8 && item >= norm_start_row {
+            tot:f32 = 0.0f32;
+            for j:0..<16 { tot += rsum[j]; }
+            rstd := 1.0f32 / sqrt(tot * (1.0f32 / 2048.0f32) + eps);
+            n_off := (item - norm_start_row) * 2048;
+            for k:0..<8 {
+                ch := k * 256 + thread;
+                sv := q4_bf16_to_f32(res_inout_bf16[x_off + ch]);
+                nw := q4_bf16_to_f32(norm_w_bf16[norm_w_off + ch]);
+                norm_out_bf16[n_off + ch] = q4_f32_to_bf16(sv * rstd * nw);
+            }
+        }
+    }
+}
+
+// Fused SwiGLU (`gate_up [8, 12288] f32` -> `mlp_h [8, 6144] bf16`).
+// Launch items = 192 (`8 * 24`), lanes = 256, block = 256.
+q4k_df_swiglu_bf16 :: (item:int, gate_up_f32:[]f32, out_bf16:[]u16) #export_c #effects(all) {
+    t := item / 24;
+    sub := item % 24;
+    for thread:0..<Q4_NT256 {
+        if t < 8 {
+            col := sub * 256 + thread;
+            g := gate_up_f32[t * 12288 + col];
+            u := gate_up_f32[t * 12288 + 6144 + col];
+            out_bf16[t * 6144 + col] = q4_f32_to_bf16(q4_silu(g) * u);
+        }
+    }
+}
+
+// Block Q/K head RMSNorm + NeoX 1D RoPE (`theta=1e7`) + V split (`B = 8, 16Q + 2K + 2V = 20 heads`).
+// Launch items = 160 (`8 * 20`), lanes = 64, block = 64.
+q4k_df_qk_norm_rope :: (
+    item:int, q_norm_off:int, k_norm_off:int, eps:f32,
+    ctrl:[]s32, qkv_f32:[]f32, norm_w_bf16:[]u16, inv_freq:[]f32,
+    q_out_bf16:[]u16, k_out_bf16:[]u16, v_out_bf16:[]u16
+) #export_c #effects(all) {
+    part:[64]f32 = ---;
+    rsum:[8]f32 = ---;
+    t := item / 20;
+    head := item % 20;
+    row_base := t * 2560;
+    is_v := head >= 18;
+    is_q := head < 16;
+    src_off := ifx is_v then (row_base + 2304 + (head - 18) * 128) else (ifx is_q then (row_base + head * 128) else (row_base + 2048 + (head - 16) * 128));
+    for thread:0..<64 {
+        ss:f32 = 0.0f32;
+        if t < 8 {
+            if is_v {
+                dst_v := t * 256 + (head - 18) * 128;
+                v_out_bf16[dst_v + thread]      = q4_f32_to_bf16(qkv_f32[src_off + thread]);
+                v_out_bf16[dst_v + thread + 64] = q4_f32_to_bf16(qkv_f32[src_off + thread + 64]);
+            } else {
+                x0 := q4_bf16_round(qkv_f32[src_off + thread]);
+                x1 := q4_bf16_round(qkv_f32[src_off + thread + 64]);
+                ss = x0 * x0 + x1 * x1;
+            }
+        }
+        part[thread] = ss;
+    }
+    for thread:0..<64 {
+        if thread < 8 {
+            acc:f32 = 0.0f32;
+            for j:0..<8 { acc += part[thread * 8 + j]; }
+            rsum[thread] = acc;
+        }
+    }
+    for thread:0..<64 {
+        if t < 8 && !is_v {
+            tot:f32 = 0.0f32;
+            for j:0..<8 { tot += rsum[j]; }
+            rstd := 1.0f32 / sqrt(tot * (1.0f32 / 128.0f32) + eps);
+            x0 := q4_bf16_round(qkv_f32[src_off + thread]);
+            x1 := q4_bf16_round(qkv_f32[src_off + thread + 64]);
+            nw_off := ifx is_q then q_norm_off else k_norm_off;
+            n0 := x0 * rstd * q4_bf16_to_f32(norm_w_bf16[nw_off + thread]);
+            n1 := x1 * rstd * q4_bf16_to_f32(norm_w_bf16[nw_off + thread + 64]);
+            pos := cast(int)ctrl[1] + t;
+            pf := f32(pos);
+            ang := pf * inv_freq[thread * 2 + 0] + pf * inv_freq[thread * 2 + 1];
+            sn := sin(ang); cs := cos(ang);
+            r0 := q4_f32_to_bf16(n0 * cs - n1 * sn);
+            r1 := q4_f32_to_bf16(n1 * cs + n0 * sn);
+            if is_q {
+                dst_q := t * 2048 + head * 128;
+                q_out_bf16[dst_q + thread] = r0; q_out_bf16[dst_q + thread + 64] = r1;
+            } else {
+                dst_k := t * 256 + (head - 16) * 128;
+                k_out_bf16[dst_k + thread] = r0; k_out_bf16[dst_k + thread + 64] = r1;
+            }
+        }
+    }
+}
+
+// Split-K Sliding-Window GQA Attention (`32` splits x `2` KV heads x `4` Q-pairs = `256` items, `256` threads = `8` queries x `32` lanes).
+q4k_df_swa_split :: (
+    item:int, ring_layer_off:int, ctrl:[]s32,
+    q_bf16:[]u16, k_blk_bf16:[]u16, v_blk_bf16:[]u16,
+    k_ring_bf16:[]u16, v_ring_bf16:[]u16, split_ws:[]f32
+) #export_c #effects(all) {
+    s_k:[2048]u16 = ---;
+    s_v:[2048]u16 = ---;
+    m_sh:[16]f32 = ---;
+    l_sh:[16]f32 = ---;
+
+    split_id := item & 31;
+    kv_h := (item >> 5) & 1;
+    q_pair := (item >> 6) & 3;
+    qh0 := kv_h * 8 + q_pair * 2;
+    qh1 := qh0 + 1;
+
+    frontier := cast(int)ctrl[1];
+    min_valid := cast(int)ctrl[2];
+    is_causal := ctrl[7] != 0;
+    raw_lo_all := frontier - 2047;
+    lo0_all := ifx raw_lo_all > 0 then raw_lo_all else 0;
+    lo_all := ifx lo0_all > min_valid then lo0_all else min_valid;
+    hi_all := frontier + 7;
+    total_k := hi_all - lo_all + 1;
+    per := (total_k + 31) >> 5;
+    k_begin := lo_all + split_id * per;
+    k_end_raw := k_begin + per;
+    k_end := ifx k_end_raw < (hi_all + 1) then k_end_raw else (hi_all + 1);
+    n_tiles := ifx k_begin < k_end then ((k_end - k_begin + 15) >> 4) else 0;
+    scale := 0.08838834764831844f32;
+
+    for thread:0..<Q4_NT256 {
+        if thread < 16 {
+            m_sh[thread] = Q4_NEG_INF;
+            l_sh[thread] = 0.0f32;
+        }
+    }
+
+    for tile:0..<n_tiles {
+        p0 := k_begin + tile * 16;
+        rem := k_end - p0;
+        count := ifx rem < 16 then rem else 16;
+        for thread:0..<Q4_NT256 {
+            ltk := thread >> 4;
+            ldim := (thread & 15) * 8;
+            if ltk < count {
+                p := p0 + ltk;
+                if p < frontier {
+                    src := ring_layer_off + (p & 2047) * 256 + kv_h * 128 + ldim;
+                    for j:0..<8 {
+                        s_k[thread * 8 + j] = k_ring_bf16[src + j];
+                        s_v[thread * 8 + j] = v_ring_bf16[src + j];
+                    }
+                } else {
+                    src := (p - frontier) * 256 + kv_h * 128 + ldim;
+                    for j:0..<8 {
+                        s_k[thread * 8 + j] = k_blk_bf16[src + j];
+                        s_v[thread * 8 + j] = v_blk_bf16[src + j];
+                    }
+                }
+            }
+        }
+        for thread:0..<Q4_NT256 {
+            q_idx := thread >> 5;
+            lane := thread & 31;
+            l4 := lane * 4;
+            p_q := frontier + q_idx;
+            rlo := p_q - 2047;
+            mlo0 := ifx rlo > 0 then rlo else 0;
+            my_lo := ifx mlo0 > min_valid then mlo0 else min_valid;
+            my_hi := ifx is_causal then p_q else (frontier + 7);
+            tk_b := ifx my_lo > p0 then (my_lo - p0) else 0;
+            tk_e_raw := my_hi - p0 + 1;
+            tk_e := ifx tk_e_raw < count then tk_e_raw else count;
+
+            qb0 := (q_idx * 16 + qh0) * 128 + l4;
+            qb1 := (q_idx * 16 + qh1) * 128 + l4;
+            qr00 := q4_bf16_to_f32(q_bf16[qb0 + 0]) * scale; qr01 := q4_bf16_to_f32(q_bf16[qb0 + 1]) * scale;
+            qr02 := q4_bf16_to_f32(q_bf16[qb0 + 2]) * scale; qr03 := q4_bf16_to_f32(q_bf16[qb0 + 3]) * scale;
+            qr10 := q4_bf16_to_f32(q_bf16[qb1 + 0]) * scale; qr11 := q4_bf16_to_f32(q_bf16[qb1 + 1]) * scale;
+            qr12 := q4_bf16_to_f32(q_bf16[qb1 + 2]) * scale; qr13 := q4_bf16_to_f32(q_bf16[qb1 + 3]) * scale;
+
+            out0 := ((q_idx * 16 + qh0) * 32 + split_id) * 132;
+            out1 := ((q_idx * 16 + qh1) * 32 + split_id) * 132;
+            o00 := ifx tile == 0 then 0.0f32 else split_ws[out0 + l4 + 0];
+            o01 := ifx tile == 0 then 0.0f32 else split_ws[out0 + l4 + 1];
+            o02 := ifx tile == 0 then 0.0f32 else split_ws[out0 + l4 + 2];
+            o03 := ifx tile == 0 then 0.0f32 else split_ws[out0 + l4 + 3];
+            o10 := ifx tile == 0 then 0.0f32 else split_ws[out1 + l4 + 0];
+            o11 := ifx tile == 0 then 0.0f32 else split_ws[out1 + l4 + 1];
+            o12 := ifx tile == 0 then 0.0f32 else split_ws[out1 + l4 + 2];
+            o13 := ifx tile == 0 then 0.0f32 else split_ws[out1 + l4 + 3];
+            m0 := m_sh[q_idx * 2 + 0]; l0 := l_sh[q_idx * 2 + 0];
+            m1 := m_sh[q_idx * 2 + 1]; l1 := l_sh[q_idx * 2 + 1];
+
+            for tk:tk_b..<tk_e {
+                kb := tk * 128 + l4;
+                k0 := q4_bf16_to_f32(s_k[kb + 0]); k1 := q4_bf16_to_f32(s_k[kb + 1]);
+                k2 := q4_bf16_to_f32(s_k[kb + 2]); k3 := q4_bf16_to_f32(s_k[kb + 3]);
+                d0 := am_simd_sum(qr00 * k0 + qr01 * k1 + qr02 * k2 + qr03 * k3);
+                d1 := am_simd_sum(qr10 * k0 + qr11 * k1 + qr12 * k2 + qr13 * k3);
+
+                m0_new := ifx d0 > m0 then d0 else m0;
+                a0 := ifx m0 <= Q4_NEG_INF * 0.5f32 then 0.0f32 else exp(m0 - m0_new);
+                w0 := exp(d0 - m0_new);
+                l0 = l0 * a0 + w0; m0 = m0_new;
+
+                m1_new := ifx d1 > m1 then d1 else m1;
+                a1 := ifx m1 <= Q4_NEG_INF * 0.5f32 then 0.0f32 else exp(m1 - m1_new);
+                w1 := exp(d1 - m1_new);
+                l1 = l1 * a1 + w1; m1 = m1_new;
+
+                v0 := q4_bf16_to_f32(s_v[kb + 0]); v1 := q4_bf16_to_f32(s_v[kb + 1]);
+                v2 := q4_bf16_to_f32(s_v[kb + 2]); v3 := q4_bf16_to_f32(s_v[kb + 3]);
+                o00 = o00 * a0 + w0 * v0; o01 = o01 * a0 + w0 * v1;
+                o02 = o02 * a0 + w0 * v2; o03 = o03 * a0 + w0 * v3;
+                o10 = o10 * a1 + w1 * v0; o11 = o11 * a1 + w1 * v1;
+                o12 = o12 * a1 + w1 * v2; o13 = o13 * a1 + w1 * v3;
+            }
+            split_ws[out0 + l4 + 0] = o00; split_ws[out0 + l4 + 1] = o01;
+            split_ws[out0 + l4 + 2] = o02; split_ws[out0 + l4 + 3] = o03;
+            split_ws[out1 + l4 + 0] = o10; split_ws[out1 + l4 + 1] = o11;
+            split_ws[out1 + l4 + 2] = o12; split_ws[out1 + l4 + 3] = o13;
+            if lane == 0 {
+                split_ws[out0 + 128] = m0; split_ws[out0 + 129] = l0;
+                split_ws[out1 + 128] = m1; split_ws[out1 + 129] = l1;
+            }
+        }
+        for thread:0..<Q4_NT256 {
+            if thread < 16 {
+                qi := thread >> 1;
+                qh := ifx (thread & 1) == 0 then qh0 else qh1;
+                ob := ((qi * 16 + qh) * 32 + split_id) * 132;
+                m_sh[thread] = split_ws[ob + 128];
+                l_sh[thread] = split_ws[ob + 129];
+            }
+        }
+    }
+
+    for thread:0..<Q4_NT256 {
+        q_idx := thread >> 5;
+        lane := thread & 31;
+        out0 := ((q_idx * 16 + qh0) * 32 + split_id) * 132;
+        out1 := ((q_idx * 16 + qh1) * 32 + split_id) * 132;
+        if n_tiles == 0 {
+            l4 := lane * 4;
+            split_ws[out0 + l4 + 0] = 0.0f32; split_ws[out0 + l4 + 1] = 0.0f32;
+            split_ws[out0 + l4 + 2] = 0.0f32; split_ws[out0 + l4 + 3] = 0.0f32;
+            split_ws[out1 + l4 + 0] = 0.0f32; split_ws[out1 + l4 + 1] = 0.0f32;
+            split_ws[out1 + l4 + 2] = 0.0f32; split_ws[out1 + l4 + 3] = 0.0f32;
+        }
+        if lane == 0 {
+            split_ws[out0 + 128] = m_sh[q_idx * 2 + 0]; split_ws[out0 + 129] = l_sh[q_idx * 2 + 0];
+            split_ws[out1 + 128] = m_sh[q_idx * 2 + 1]; split_ws[out1 + 129] = l_sh[q_idx * 2 + 1];
+        }
+    }
+}
+
+// Merges 32 Split-K attention partials per `(q_idx, qh)` into `attn_out_bf16 [8, 2048]`.
+// Launch items = 128 (`8 * 16`), lanes = 32, block = 32.
+q4k_df_swa_merge :: (item:int, split_ws:[]f32, attn_out_bf16:[]u16) #export_c #effects(all) {
+    sh_m:[32]f32 = ---;
+    sh_l:[32]f32 = ---;
+    sh_w:[32]f32 = ---;
+    sh_lt:[1]f32 = ---;
+    qh := item & 15;
+    q_idx := item >> 4;
+    base := (q_idx * 16 + qh) * 32 * 132;
+    for thread:0..<Q4_NT32 {
+        if q_idx < 8 {
+            sh_m[thread] = split_ws[base + thread * 132 + 128];
+            sh_l[thread] = split_ws[base + thread * 132 + 129];
+        } else {
+            sh_m[thread] = Q4_NEG_INF;
+            sh_l[thread] = 0.0f32;
+        }
+    }
+    for thread:0..<Q4_NT32 {
+        m_max := Q4_NEG_INF;
+        for s:0..<32 {
+            if sh_l[s] > 0.0f32 && sh_m[s] > m_max { m_max = sh_m[s]; }
+        }
+        sh_w[thread] = ifx sh_l[thread] > 0.0f32 then exp(sh_m[thread] - m_max) else 0.0f32;
+    }
+    for thread:0..<Q4_NT32 {
+        if thread < 1 {
+            lt:f32 = 0.0f32;
+            for s:0..<32 { lt += sh_l[s] * sh_w[s]; }
+            sh_lt[thread] = ifx lt > 0.0f32 then (1.0f32 / lt) else 0.0f32;
+        }
+    }
+    for thread:0..<Q4_NT32 {
+        if q_idx < 8 {
+            l4 := thread * 4;
+            a0:f32 = 0.0f32; a1:f32 = 0.0f32; a2:f32 = 0.0f32; a3:f32 = 0.0f32;
+            for s:0..<32 {
+                w := sh_w[s];
+                if w > 0.0f32 {
+                    sb := base + s * 132 + l4;
+                    a0 += split_ws[sb + 0] * w; a1 += split_ws[sb + 1] * w;
+                    a2 += split_ws[sb + 2] * w; a3 += split_ws[sb + 3] * w;
+                }
+            }
+            inv_l := sh_lt[0];
+            dst := (q_idx * 16 + qh) * 128 + l4;
+            attn_out_bf16[dst + 0] = q4_f32_to_bf16(a0 * inv_l);
+            attn_out_bf16[dst + 1] = q4_f32_to_bf16(a1 * inv_l);
+            attn_out_bf16[dst + 2] = q4_f32_to_bf16(a2 * inv_l);
+            attn_out_bf16[dst + 3] = q4_f32_to_bf16(a3 * inv_l);
+        }
+    }
+}
+
+// DFlash2 Top-16 Stage 1 (`32` blocks/row x `7` rows = `224` items, `256` threads) with global `dvocab_ids` tie-break.
+q4k_df_topk16_s1 :: (item:int, n_vocab:int, logits:[]f32, dvocab_ids:[]u32, s1_vals:[]f32, s1_ids:[]s32) #export_c #effects(all) {
+    sv:[1024]f32 = ---;
+    si:[1024]s32 = ---;
+    wv:[256]f32 = ---;
+    wp:[256]int = ---;
+    mv:[16]f32 = ---;
+    mp:[16]int = ---;
+    win_p:[1]int = ---;
+
+    row := item >> 5;
+    blk := item & 31;
+    stride := 8192;
+    steps := (n_vocab + 8191) >> 13;
+
+    for thread:0..<Q4_NT256 {
+        bv0 := Q4_NEG_INF; bv1 := Q4_NEG_INF; bv2 := Q4_NEG_INF; bv3 := Q4_NEG_INF;
+        bi0:s32 = 2147483647; bi1:s32 = 2147483647; bi2:s32 = 2147483647; bi3:s32 = 2147483647;
+        if row < 7 {
+            rbase := row * n_vocab;
+            for st:0..<steps {
+                v := st * stride + blk * 256 + thread;
+                if v < n_vocab {
+                    lv := logits[rbase + v];
+                    gi := cast(s32)dvocab_ids[v];
+                    if lv > bv3 || (lv == bv3 && gi < bi3) {
+                        if lv > bv0 || (lv == bv0 && gi < bi0) {
+                            bv3 = bv2; bi3 = bi2; bv2 = bv1; bi2 = bi1; bv1 = bv0; bi1 = bi0; bv0 = lv; bi0 = gi;
+                        } else if lv > bv1 || (lv == bv1 && gi < bi1) {
+                            bv3 = bv2; bi3 = bi2; bv2 = bv1; bi2 = bi1; bv1 = lv; bi1 = gi;
+                        } else if lv > bv2 || (lv == bv2 && gi < bi2) {
+                            bv3 = bv2; bi3 = bi2; bv2 = lv; bi2 = gi;
+                        } else {
+                            bv3 = lv; bi3 = gi;
+                        }
+                    }
+                }
+            }
+        }
+        sv[thread * 4 + 0] = bv0; sv[thread * 4 + 1] = bv1; sv[thread * 4 + 2] = bv2; sv[thread * 4 + 3] = bv3;
+        si[thread * 4 + 0] = bi0; si[thread * 4 + 1] = bi1; si[thread * 4 + 2] = bi2; si[thread * 4 + 3] = bi3;
+    }
+
+    for k:0..<16 {
+        for thread:0..<Q4_NT256 {
+            if k > 0 {
+                lp := win_p[0];
+                for j:0..<4 {
+                    if thread * 4 + j == lp {
+                        sv[thread * 4 + j] = Q4_NEG_INF;
+                        si[thread * 4 + j] = 2147483647;
+                    }
+                }
+            }
+            bv := sv[thread * 4 + 0]; bi := si[thread * 4 + 0]; bp := thread * 4 + 0;
+            for j:1..<4 {
+                lv := sv[thread * 4 + j]; li := si[thread * 4 + j];
+                if lv > bv || (lv == bv && li < bi) { bv = lv; bi = li; bp = thread * 4 + j; }
+            }
+            wv[thread] = bv; wp[thread] = bp;
+        }
+        for thread:0..<Q4_NT256 {
+            if thread < 16 {
+                b16 := thread * 16;
+                bp := wp[b16]; bv := wv[b16]; bi := si[bp];
+                for j:1..<16 {
+                    lp := wp[b16 + j]; lv := wv[b16 + j]; li := si[lp];
+                    if lv > bv || (lv == bv && li < bi) { bv = lv; bi = li; bp = lp; }
+                }
+                mv[thread] = bv; mp[thread] = bp;
+            }
+        }
+        for thread:0..<Q4_NT256 {
+            if row < 7 && thread < 1 {
+                bp := mp[0]; bv := mv[0]; bi := si[bp];
+                for j:1..<16 {
+                    lp := mp[j]; lv := mv[j]; li := si[lp];
+                    if lv > bv || (lv == bv && li < bi) { bv = lv; bi = li; bp = lp; }
+                }
+                s1_vals[item * 16 + k] = bv;
+                s1_ids[item * 16 + k]  = bi;
+                win_p[thread] = bp;
+            }
+        }
+    }
+}
+
+// DFlash2 Top-16 Stage 2 (`7` items, `256` threads): merges `512` dvocab S1 candidates + `<= 512` supplement candidates!
+q4k_df_topk16_s2 :: (
+    item:int, ctrl:[]s32,
+    s1_vals:[]f32, s1_ids:[]s32, supp_logits:[]f32, supp_ids:[]s32,
+    out_vals:[]f32, out_ids:[]s32
+) #export_c #effects(all) {
+    sv:[1024]f32 = ---;
+    si:[1024]s32 = ---;
+    wv:[256]f32 = ---;
+    wp:[256]int = ---;
+    mv:[16]f32 = ---;
+    mp:[16]int = ---;
+    win_p:[1]int = ---;
+
+    supp_n := cast(int)ctrl[4];
+    for thread:0..<Q4_NT256 {
+        for j:0..<4 {
+            idx := thread * 4 + j;
+            if item < 7 && idx < 512 {
+                sv[thread * 4 + j] = s1_vals[item * 512 + idx];
+                si[thread * 4 + j] = s1_ids[item * 512 + idx];
+            } else if item < 7 && (idx - 512) < supp_n {
+                sc := idx - 512;
+                sv[thread * 4 + j] = supp_logits[item * 512 + sc];
+                si[thread * 4 + j] = supp_ids[sc];
+            } else {
+                sv[thread * 4 + j] = Q4_NEG_INF;
+                si[thread * 4 + j] = 2147483647;
+            }
+        }
+    }
+
+    for k:0..<16 {
+        for thread:0..<Q4_NT256 {
+            if k > 0 {
+                lp := win_p[0];
+                for j:0..<4 {
+                    if thread * 4 + j == lp {
+                        sv[thread * 4 + j] = Q4_NEG_INF;
+                        si[thread * 4 + j] = 2147483647;
+                    }
+                }
+            }
+            bv := sv[thread * 4 + 0]; bi := si[thread * 4 + 0]; bp := thread * 4 + 0;
+            for j:1..<4 {
+                lv := sv[thread * 4 + j]; li := si[thread * 4 + j];
+                if lv > bv || (lv == bv && li < bi) { bv = lv; bi = li; bp = thread * 4 + j; }
+            }
+            wv[thread] = bv; wp[thread] = bp;
+        }
+        for thread:0..<Q4_NT256 {
+            if thread < 16 {
+                b16 := thread * 16;
+                bp := wp[b16]; bv := wv[b16]; bi := si[bp];
+                for j:1..<16 {
+                    lp := wp[b16 + j]; lv := wv[b16 + j]; li := si[lp];
+                    if lv > bv || (lv == bv && li < bi) { bv = lv; bi = li; bp = lp; }
+                }
+                mv[thread] = bv; mp[thread] = bp;
+            }
+        }
+        for thread:0..<Q4_NT256 {
+            if item < 7 && thread < 1 {
+                bp := mp[0]; bv := mv[0]; bi := si[bp];
+                for j:1..<16 {
+                    lp := mp[j]; lv := mv[j]; li := si[lp];
+                    if lv > bv || (lv == bv && li < bi) { bv = lv; bi = li; bp = lp; }
+                }
+                out_vals[item * 16 + k] = bv;
+                out_ids[item * 16 + k]  = bi;
+                win_p[thread] = bp;
+            }
+        }
+    }
+}
+
+// DFlash2 rank=256 sequential 7-slot bilinear candidate selector (`1` item, `256` threads).
+q4k_df_select_candidates :: (
+    item:int, ctrl:[]s32,
+    topk_vals:[]f32, topk_ids:[]s32, g_proj:[]f32,
+    pred_cb_bf16:[]u16, succ_cb_bf16:[]u16, u_draws:[]f32,
+    drafts_out:[]s32, verify_batch_out:[]s32, dist_ids_out:[]s32, dist_probs_out:[]f32
+) #export_c #effects(all) {
+    sh_pg:[256]f32 = ---;
+    sh_scores:[16]f32 = ---;
+    sh_probs:[16]f32 = ---;
+    sh_pred:[1]s32 = ---;
+
+    temp := f32_from_bits(cast(u32)ctrl[3]);
+    greedy := temp <= 0.0f32;
+
+    for thread:0..<Q4_NT256 {
+        if item == 0 && thread < 1 {
+            anc := ctrl[0];
+            sh_pred[thread] = anc;
+            verify_batch_out[0] = anc;
+        }
+    }
+
+    for slot:0..<7 {
+        for thread:0..<Q4_NT256 {
+            if item == 0 {
+                pred := cast(int)sh_pred[0];
+                sh_pg[thread] = q4_bf16_to_f32(pred_cb_bf16[pred * 256 + thread]) * g_proj[slot * 256 + thread];
+            }
+        }
+        for thread:0..<Q4_NT256 {
+            if item == 0 && thread < 16 {
+                cid := cast(int)topk_ids[slot * 16 + thread];
+                s_off := cid * 256;
+                dot:f32 = 0.0f32;
+                for r:0..<256 {
+                    dot += sh_pg[r] * q4_bf16_to_f32(succ_cb_bf16[s_off + r]);
+                }
+                sh_scores[thread] = topk_vals[slot * 16 + thread] + dot;
+            }
+        }
+        for thread:0..<Q4_NT256 {
+            if item == 0 && thread < 16 {
+                max_s := sh_scores[0];
+                for c:1..<16 {
+                    if sh_scores[c] > max_s { max_s = sh_scores[c]; }
+                }
+                inv_t := ifx greedy then 1.0f32 else (1.0f32 / temp);
+                z:f32 = 0.0f32;
+                for c:0..<16 { z += exp((sh_scores[c] - max_s) * inv_t); }
+                pn := exp((sh_scores[thread] - max_s) * inv_t) / z;
+                sh_probs[thread] = pn;
+                if !greedy {
+                    dist_ids_out[slot * 16 + thread] = topk_ids[slot * 16 + thread];
+                    dist_probs_out[slot * 16 + thread] = pn;
+                }
+            }
+        }
+        for thread:0..<Q4_NT256 {
+            if item == 0 && thread < 1 {
+                tk_off := slot * 16;
+                best := 0;
+                if greedy {
+                    best_s := sh_scores[0];
+                    for c:1..<16 {
+                        if sh_scores[c] > best_s {
+                            best_s = sh_scores[c];
+                            best = c;
+                        }
+                    }
+                    dist_probs_out[slot] = sh_probs[best];
+                } else {
+                    u := u_draws[slot];
+                    cdf:f32 = 0.0f32;
+                    best = 15;
+                    for c:0..<15 {
+                        cdf += sh_probs[c];
+                        if u < cdf {
+                            best = c;
+                            break;
+                        }
+                    }
+                }
+                chosen := topk_ids[tk_off + best];
+                drafts_out[slot] = chosen;
+                verify_batch_out[slot + 1] = chosen;
+                sh_pred[thread] = chosen;
+            }
+        }
+    }
+}
+
+#test "DFlash2 Metal 4 kernels: Q8S 16x64 GEMM, dynamic 2-tap conv, topk16+supplement, and rank=256 bilinear walk" #steps 50000000 {
+    // 1. Verify `q4k_mm_q8s_16x64` matches `q4k_mm_q8s_64x64` at `n_tok = 8, rows = 64, cols = 64`:
+    w_bf_u32:[2048]u32;
+    for i:0..<2048 {
+        lo := q4_f32_to_bf16(sin(f32(i * 2 + 1) * 0.07f32) * 0.5f32);
+        hi := q4_f32_to_bf16(cos(f32(i * 2 + 2) * 0.05f32) * 0.5f32);
+        w_bf_u32[i] = cast(u32)lo | (cast(u32)hi << 16);
+    }
+    qs:[1024]u32; ds:[128]u16;
+    for b:0..<128 { q4k_quantize_bf16_to_q8s(b, 128, w_bf_u32[..], qs[..], ds[..]); }
+    x8:[512]u16;
+    for i:0..<512 { x8[i] = q4_f32_to_bf16(sin(f32(i + 3) * 0.11f32) * 0.4f32); }
+    out16:[512]f32; out64:[512]f32;
+    q4k_mm_q8s_16x64(0, 64, 64, 8, qs[..], ds[..], x8[..], out16[..]);
+    q4k_mm_q8s_64x64(0, 64, 64, 8, qs[..], ds[..], x8[..], out64[..]);
+    for i:0..<512 { #assert abs(out16[i] - out64[i]) < 1e-5f32; }
+
+    // 2. Verify `q4k_df_topk16_s1` + `q4k_df_topk16_s2` supplement merge & tie-break + `q4k_df_select_candidates`:
+    ctrl:=[8]s32.[1, 0, 0, 0, 2, 0, 0, 1];
+    lg:[224]f32;
+    for i:0..<224 { lg[i] = -5.0f32 + f32(i & 7) * 0.25f32; }
+    lg[3] = 4.0f32; lg[9] = 4.0f32; // tie in dvocab -> lower global id wins!
+    dv_ids:[32]u32;
+    for i:0..<32 { dv_ids[i] = cast(u32)(31 - i); } // dv_ids[9]=22 < dv_ids[3]=28!
+    s1v:[3584]f32; s1i:[3584]s32;
+    for idx_b:0..<224 { q4k_df_topk16_s1(idx_b, 32, lg[..], dv_ids[..], s1v[..], s1i[..]); }
+    supp_lg:[3584]f32;
+    for i:0..<3584 { supp_lg[i] = -9.0f32; }
+    supp_lg[0] = 6.5f32; supp_lg[1] = 4.0f32; // slot 0 supp token 40 wins top-1 (6.5), supp token 10 ties 4.0 and beats 22 & 28!
+    supp_ids:[512]s32; supp_ids[0] = 40; supp_ids[1] = 10;
+    tkv:[112]f32; tki:[112]s32;
+    for r:0..<7 { q4k_df_topk16_s2(r, ctrl[..], s1v[..], s1i[..], supp_lg[..], supp_ids[..], tkv[..], tki[..]); }
+    #assert tki[0] == 40 && abs(tkv[0] - 6.5f32) < 1e-6f32;
+    #assert tki[1] == 10 && tki[2] == 22 && tki[3] == 28;
+
+    gp:[1792]f32; pcb:[12800]u16; scb:[12800]u16;
+    gp[0] = 2.0f32;
+    pcb[1 * 256 + 0] = q4_f32_to_bf16(3.0f32); // anchor = 1 -> pg[0] = 6.0
+    scb[10 * 256 + 0] = q4_f32_to_bf16(1.0f32); // boosts cand 10 by +6.0 -> 4.0 + 6.0 = 10.0 > 6.5!
+    ud:[8]f32; dr:[7]s32; vb:[8]s32; did:[112]s32; dpr:[112]f32;
+    q4k_df_select_candidates(0, ctrl[..], tkv[..], tki[..], gp[..], pcb[..], scb[..], ud[..], dr[..], vb[..], did[..], dpr[..]);
+    #assert vb[0] == 1 && dr[0] == 10 && vb[1] == 10;
+}

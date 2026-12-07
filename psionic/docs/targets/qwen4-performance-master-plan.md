@@ -627,3 +627,35 @@ Static source audit of `https://github.com/satellitedown/qwengine` (`cinference`
   3. **Blackwell `sm_120` Native `NVFP4` (`cvt.rn.bf16x2.e2m1x2` + `cvt.rn.f16x2.e4m3x2`) & Direct Safetensors Loader in Coax/Psionic:**
      - Add `cu_cvt_bf16x2_e2m1x4` and `cu_cvt_f16x2_e4m3x2` to `coax/lib/compute/mma.coax` (`sm_120` `.ptxb` slice, portable software LUT fallback on `sm_75..sm_90`) and wire Psionic's safetensors loader (`#1184`) to run `Integral-Inference/Qwen4-35B-A3B-NVFP4` natively on 32 GB+ Blackwell GPUs with zero NVRTC and full OpenAgents Desktop integration (`.q4p` disk prefix mmap, `mmproj` vision, and `#authority` XML tool-call token skipping).
 
+---
+
+### 8.4 Measured Phase 9A Receipts — Native Coax `DFlash2` (`B=8`) + `(8, 4, 2)` `PromptLookup` (2026-12-07)
+
+- **`#authority` Specification & Mutation Gate (`0` Surviving Mutants):**
+  - `psionic/lib/qwen4/dflash.coax` (`RadixArk/Qwen4-35B-A3B-Dflash2` config admission, `[19, 23, 27, 31, 35] -> [20, 24, 28, 32, 36]` trunk `attn_gr` mix taps, `2048`-slot KV ring & SWA mask invariants, dynamic 2-tap `G = 128` grouped conv oracle, `512`-token `DfSupplement` tracker, `rank = 256` bilinear `top-16` candidate walk, and lossless greedy + stochastic rejection-sampling verifier): **`12/12` checks pass; `1,270` mutants, `1,240` killed, `0` survived (`30` marked equivalent)**.
+  - `psionic/lib/qwen4/mtp.coax` (`(8, 4, 2)` `PromptLookup` `>= 0.96` GPU-draft bypass + `Q4SpecMode.dflash` `K = 7`): **`21/21` checks pass; `85` changed mutants, `82` killed, `0` survived (`3` marked equivalent)**.
+- **100% Coax-Generated Metal 4 & Multi-Arch CUDA `.ptxb` Kernels (`0` Spills, `0` Hand-Written `.metal`/`.cu`):**
+  - Added 15 `q4_df_*` Metal 4 (`matmul2d` `B=8` `Q8S`, Split-K SWA, `top-16` + `512`-token `w_output` supplement + `rank=256` bilinear selector) and 15 `q4_df_*` CUDA `.ptxb` kernels (`64x8` `cu_mma_f16` `Q8S` & `Q4S4`, `PcGraph` `dflash_draft_graph` + `dflash_ctx_graphs[1..8]`, zero-Python `qwen4-dflash.{h,c}` safetensors loader, and `10 MiB` `.q4p` / `Q4PrefixSnap` KV ring save/restore).
+  - Multi-arch `qwen4-kernels-cuda.ptxb` (`sm_75, ptx:sm_75, sm_80, sm_86, sm_89, sm_90, sm_120`, `64.1–90.6 ms` cold load, zero NVRTC): `cuobjdump -res-usage` confirms **`STACK:0 LOCAL:0` (`0` bytes stack frame, `0` bytes spill stores, `0` bytes spill loads) across 100% of kernels**.
+
+#### 1. Lossless Parity (`--mtp-parity-test --n-predict 128`) & Prefix Cache (`--prefix-cache-test`)
+
+| Hardware & Checkpoint | `T=1` Base | `DFlash2` `K=2` | `DFlash2` `K=4` | `DFlash2` `K=7` (`B=8`) | `--prefix-cache-test` (`2,793 -> 2,817` toks) |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **Apple M5 Max (`128 GB`, Metal 4)**<br>`Qwen4-35B-A3B-Q4_K_M` + `dflash2` | `80.81 tok/s` | `73.10 tok/s`<br>`avgAccept = 1.633`<br>**`exact_match = PASS`** | `77.77 tok/s`<br>`avgAccept = 2.970`<br>**`exact_match = PASS`** | `58.31 tok/s`<br>**`avgAccept = 3.367`**<br>**`exact_match = PASS`** | `warm = 82.3 ms` vs `cold = 1,919.0 ms` (**`23.32x`**)<br>**`cosine = 1.00000000`**, `max_abs_diff = 0` |
+| **NVIDIA RTX 4080 (`16 GB`, CUDA `.ptxb` `sm_89`)**<br>`Qwen4-35B-A3B-UD-IQ2_XS` + `dflash2` | `148.08 tok/s` | `180.80 tok/s` (`1.22x`)<br>`avgAccept = 1.723`<br>**`exact_match = PASS`** | **`204.70 tok/s` (`1.38x`)**<br>`avgAccept = 2.879`<br>**`exact_match = PASS`** | `184.44 tok/s` (`1.25x`)<br>**`avgAccept = 3.607`**<br>**`exact_match = PASS`** | `warm = 101.1 ms` vs `cold = 1,268.7 ms` (**`12.55x`**)<br>**`cosine = 1.00000000`**, `max_abs_diff = 0` |
+
+#### 2. End-to-End Speed, Acceptance & GPU Memory (`T=1` vs `blk.40` MTP vs `DFlash2 + (8, 4, 2) Lookup`)
+
+| Hardware & Checkpoint | Mode | Coding (`--mtp-parity-test` / `--bench-suite`) | Code-Edit Refactor (`212` prompt -> `256` gen, `--temp 0`) | Reasoning / Prose (`--bench-suite`) | GPU / VRAM Footprint |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **Apple M5 Max**<br>`Q4_K_M` (`ctx=4096`) | `T=1` (`--draft-k 0`) | `72.29–80.81 tok/s` | `76.61 tok/s` | `72.29 tok/s` | `22,548 MiB` |
+| **Apple M5 Max**<br>`Q4_K_M` (`ctx=4096`) | `blk.40` MTP (`K=2`) | `65.50 tok/s` (`avgAccept = 1.286`) | `87.51 tok/s` (`1.14x`, `avgAccept = 1.723`) | `55.68 tok/s` (`avgAccept = 0.857`) | `23,317 MiB` |
+| **Apple M5 Max**<br>`Q4_K_M` (`ctx=4096`) | **`DFlash2 + (8,4,2) Lookup`** | `77.77 tok/s` (`K=4`, `avgAccept = 2.970`) / `71.70 tok/s` (`K=3`, `avgAccept = 1.977`) / `55.11 tok/s` (`K=7`, **`avgAccept = 3.094`**) | **`92.30 tok/s` (`1.20x`, `avgAccept = 5.692`)** | `48.74 tok/s` (`K=3`, `avgAccept = 0.955`) | **`23,261 MiB`** (`-56 MiB` vs `blk.40` MTP) |
+| **NVIDIA RTX 4080**<br>`UD-IQ2_XS` (`ctx=16384`) | `T=1` (`--draft-k 0`) | `148.08–157.47 tok/s` | `157.98 tok/s` | `157.47 tok/s` | `13,425 MiB` |
+| **NVIDIA RTX 4080**<br>`UD-IQ2_XS` (`ctx=16384`) | `blk.40` MTP (`K=4`) | `163.67 tok/s` (`avgAccept = 1.000`) | `224.61 tok/s` (`1.42x`, `avgAccept = 3.048`) | `156.89 tok/s` (`avgAccept = 0.753`) | `13,965 MiB` |
+| **NVIDIA RTX 4080**<br>`UD-IQ2_XS` (`ctx=16384`) | **`DFlash2 + (8,4,2) Lookup`** | **`204.70 tok/s` (`K=4` parity, `1.38x`, `avgAccept = 2.879`)** / `184.44 tok/s` (`K=7` parity, **`avgAccept = 3.607`**) / `150.71 tok/s` (`K=4` suite, `avgAccept = 1.844`) | **`238.93 tok/s` (`1.51x`, `avgAccept = 5.119`)** | `108.62 tok/s` (`K=4`, `avgAccept = 1.063`) | **`14,064 MiB`** (`+99 MiB` net; skipping `blk.40` saves `~540 MiB`) |
+
+- **Key Bottleneck Analysis for Phase 9B:** `DFlash2` raises draft acceptance **`1.84x–2.41x` on open-ended coding (`3.09–3.61` accepted drafts/round)** and **`5.12–5.69` accepted drafts/round on code editing** while fitting comfortably in `16 GB` VRAM (`14.06 GiB` at `16K` ctx by skipping `blk.40`). Whole-round `tok/s` on `4.5`-bit `Q4_K_M` (M5 Max) and `UD-IQ2_XS` (RTX 4080) is now bounded by **`T = 8` MoE expert verification fanout** (`~48–54` unique experts = `3.5–3.9 GB`/round on `Q4_K_M`), making §8.2's warp-ballot `T = 1..8` MoE deduplication + `OutGrWrite`/`OutGrMix` fused epilogues the direct multiplier to unlock the full `2.5x–3.5x` `DFlash2` ceiling.
+
+

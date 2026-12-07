@@ -200,6 +200,8 @@ Q4_SPEC_PROBE_INTERVAL :: 32;
 Q4_SPEC_MAX_PROBE_INTERVAL :: 128;
 Q4_SPEC_PROBE_BUDGET :: 0.004;
 Q4_SPEC_TIE_REL_EPS :: 1e-9;
+Q4_SPEC_DRAFT_ALPHA :: 0.20;
+Q4_SPEC_MAX_DRAFT_SECONDS :: 1.0;
 
 Q4PromptLookupState :: struct {
     indexed:int;
@@ -244,6 +246,7 @@ Q4SpecDecision :: struct {
     width:int;
     expected_tps:f64;
     probe:bool;
+    bypass_gpu_draft:bool;
 }
 
 Q4SpecSourceStats :: struct {
@@ -272,6 +275,8 @@ Q4SpecController :: struct {
     since_probe:int;
     probe_wider:bool;
     probes:u64;
+    draft_seconds:f64;
+    lookup_bypass_rounds:u64;
 }
 
 #test "blk.40.nextn input fusion (q4_mtp_eh_fuse) matches exact qwen4exp.cpp graph_mtp per-stream math and refuses invalid inputs" {
@@ -2071,6 +2076,113 @@ Q4SpecController :: struct {
     }
 }
 
+#test "DFlash2 draft-latency EMA and (8,4,2) PromptLookup >= 0.96 pre-draft GPU bypass invariants" {
+    inf64:=1e300;inf64=inf64*1e100;
+    ninf64:=-inf64;
+    nan64:=inf64-inf64;
+
+    ctrl:[1]Q4SpecController;
+    #assert q4_spec_ctrl_record_draft(ctrl[0..<0],0.001)==Qwen4MtpStatus.capacity;
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,7,7)==Qwen4MtpStatus.ok;
+    #assert q4_spec_ctrl_record_draft(ctrl[..],0.0)==Qwen4MtpStatus.number;
+    #assert q4_spec_ctrl_record_draft(ctrl[..],-0.001)==Qwen4MtpStatus.number;
+    #assert q4_spec_ctrl_record_draft(ctrl[..],nan64)==Qwen4MtpStatus.number;
+    #assert q4_spec_ctrl_record_draft(ctrl[..],inf64)==Qwen4MtpStatus.number;
+    #assert q4_spec_ctrl_record_draft(ctrl[..],ninf64)==Qwen4MtpStatus.number;
+
+    // First sample initializes draft_seconds directly (including from negative sanitized state), second applies 0.20 EMA, >1.0s clamps:
+    ctrl[0].draft_seconds=-0.5;
+    ctrl[0].base_seconds=0.01;ctrl[0].token_share=0.10;
+    // Negative draft_seconds is ignored in q4_spec_value_at:
+    #assert abs(q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.mtp,1,0.0f32,0)-(1.85/0.012))<1e-12;
+    #assert q4_spec_ctrl_record_draft(ctrl[..],0.001)==Qwen4MtpStatus.ok;
+    #assert abs(ctrl[0].draft_seconds-0.001)<1e-15;
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,7,7)==Qwen4MtpStatus.ok;
+    #assert q4_spec_ctrl_record_draft(ctrl[..],0.001)==Qwen4MtpStatus.ok && abs(ctrl[0].draft_seconds-0.001)<1e-15;
+    #assert q4_spec_ctrl_record_draft(ctrl[..],0.006)==Qwen4MtpStatus.ok && abs(ctrl[0].draft_seconds-0.002)<1e-15;
+    #assert q4_spec_ctrl_record_draft(ctrl[..],5.0)==Qwen4MtpStatus.ok && abs(ctrl[0].draft_seconds-(0.002+0.20*(1.0-0.002)))<1e-15;
+
+    // Draft latency charges ONLY MTP/DFlash k > 0, never k == 0 or PromptLookup:
+    ctrl[0].base_seconds=0.01;ctrl[0].token_share=0.10;ctrl[0].cpu_delay=0.0;ctrl[0].draft_seconds=0.004;
+    // At k=0: L(1)=0.011 (no extra); at MTP k=1: L(2)+0.004 = 0.012+0.004 = 0.016; at Lookup k=1 (p=0.90): L(2) = 0.012 (no extra!):
+    #assert abs(q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.mtp,0,0.0f32,0)-(1.0/0.011))<1e-12;
+    #assert abs(q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.mtp,1,0.0f32,0)-(1.85/0.016))<1e-12;
+    #assert abs(q4_spec_ctrl_expected_tps(ctrl[0],Q4SpecSource.lookup,1,0.875f32,8)-(1.875/0.012))<1e-12;
+    // High DFlash draft_seconds causes auto_mode (K=7) to prefer moderately confident Lookup (p=0.88) or T=1 over expensive GPU draft:
+    ctrl[0].draft_seconds=0.050;
+    d_cost:=q4_spec_ctrl_decide(ctrl[..],7,4,0.88f32,8);
+    #assert d_cost.source==Q4SpecSource.lookup && d_cost.k==4;
+
+    // Pre-draft (8, 4, 2) PromptLookup >= 0.96 bypass:
+    prop_ok:=Q4PromptLookupProposal.{status=Qwen4MtpStatus.ok,count=7,window=8,match_len=80,prob=Q4_LOOKUP_CONFIDENT,log_prob=-0.04f32,confident=true};
+    #assert q4_spec_ctrl_try_lookup_bypass(ctrl[0..<0],prop_ok,7).status==Qwen4MtpStatus.capacity;
+    prop_err:=prop_ok;prop_err.status=Qwen4MtpStatus.shape;
+    #assert q4_spec_ctrl_try_lookup_bypass(ctrl[..],prop_err,7).status==Qwen4MtpStatus.shape;
+
+    // Mode none & mode mtp never bypass:
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.none,7,7)==Qwen4MtpStatus.ok;
+    bn:=q4_spec_ctrl_try_lookup_bypass(ctrl[..],prop_ok,7);
+    #assert bn.status==Qwen4MtpStatus.ok && !bn.bypass_gpu_draft && bn.source==Q4SpecSource.none && bn.k==0 && bn.width==1;
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.mtp,3,7)==Qwen4MtpStatus.ok;
+    bm:=q4_spec_ctrl_try_lookup_bypass(ctrl[..],prop_ok,7);
+    #assert bm.status==Qwen4MtpStatus.ok && !bm.bypass_gpu_draft && bm.width==1;
+
+    // Auto & DFlash modes bypass at exact prob == 0.96, clamp min(available_k, prop.count, max_lookup), and refuse < 0.96 / !confident / NaN / klook<=0:
+    for m_idx:0..<2 {
+        m:=ifx m_idx==0 then Q4SpecMode.auto_mode else Q4SpecMode.dflash;
+        #assert q4_spec_ctrl_init(ctrl[..],m,7,5)==Qwen4MtpStatus.ok;
+        b96:=q4_spec_ctrl_try_lookup_bypass(ctrl[..],prop_ok,7);
+        #assert b96.status==Qwen4MtpStatus.ok && b96.bypass_gpu_draft && b96.source==Q4SpecSource.lookup && b96.k==5 && b96.width==6 && !b96.probe;
+        #assert ctrl[0].lookup_bypass_rounds==1 && ctrl[0].stats[2].decisions==1;
+        b_av:=q4_spec_ctrl_try_lookup_bypass(ctrl[..],prop_ok,3);
+        #assert b_av.bypass_gpu_draft && b_av.k==3 && b_av.width==4 && ctrl[0].lookup_bypass_rounds==2;
+        p_cnt2:=prop_ok;p_cnt2.count=2;
+        b_cnt:=q4_spec_ctrl_try_lookup_bypass(ctrl[..],p_cnt2,7);
+        #assert b_cnt.bypass_gpu_draft && b_cnt.k==2 && b_cnt.width==3;
+
+        // Refusal gates in auto/dflash:
+        #assert !q4_spec_ctrl_try_lookup_bypass(ctrl[..],prop_ok,0).bypass_gpu_draft;
+        #assert !q4_spec_ctrl_try_lookup_bypass(ctrl[..],prop_ok,-1).bypass_gpu_draft;
+        p_nc:=prop_ok;p_nc.confident=false;p_nc.prob=0.97;
+        #assert !q4_spec_ctrl_try_lookup_bypass(ctrl[..],p_nc,7).bypass_gpu_draft;
+        p_lo:=prop_ok;p_lo.prob=0.959999;
+        r_lo:=q4_spec_ctrl_try_lookup_bypass(ctrl[..],p_lo,7);
+        #assert !r_lo.bypass_gpu_draft && r_lo.width==1;
+        b1:=q4_spec_ctrl_try_lookup_bypass(ctrl[..],prop_ok,1);
+        #assert b1.bypass_gpu_draft && b1.k==1 && b1.width==2;
+        p_nan:=prop_ok;p_nan.prob=nan64;
+        #assert !q4_spec_ctrl_try_lookup_bypass(ctrl[..],p_nan,7).bypass_gpu_draft;
+        p_inf:=prop_ok;p_inf.prob=inf64;
+        #assert !q4_spec_ctrl_try_lookup_bypass(ctrl[..],p_inf,7).bypass_gpu_draft;
+    }
+
+    // In auto_mode, if pathological latency makes T=1 faster even at p=0.96, does NOT bypass:
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,7,7)==Qwen4MtpStatus.ok;
+    ctrl[0].base_seconds=0.001;ctrl[0].cpu_delay=1.5;ctrl[0].cpu_token_seconds=1.0;
+    b_slow:=q4_spec_ctrl_try_lookup_bypass(ctrl[..],prop_ok,7);
+    #assert b_slow.status==Qwen4MtpStatus.ok && !b_slow.bypass_gpu_draft && b_slow.width==1 && ctrl[0].lookup_bypass_rounds==0;
+
+    // Pinned Q4SpecMode.lookup ALWAYS sets bypass_gpu_draft=true (even when klook==0, !confident, prob=0/1/>1/NaN, or tie-break):
+    #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.lookup,7,7)==Qwen4MtpStatus.ok;
+    ctrl[0].base_seconds=1.0;ctrl[0].token_share=0.10;ctrl[0].lookup_accept=[3]f64.[0.90,0.75,0.60];
+    p_zero:=Q4PromptLookupProposal.{status=Qwen4MtpStatus.ok,count=0,window=4};
+    bz:=q4_spec_ctrl_try_lookup_bypass(ctrl[..],p_zero,7);
+    #assert bz.bypass_gpu_draft && bz.source==Q4SpecSource.none && bz.k==0 && bz.width==1 && abs(bz.expected_tps-(1.0/1.1))<1e-12 && ctrl[0].stats[0].decisions==1;
+    p_fb:=Q4PromptLookupProposal.{status=Qwen4MtpStatus.ok,count=1,window=4,prob=0.0};
+    bfb:=q4_spec_ctrl_try_lookup_bypass(ctrl[..],p_fb,1);
+    #assert bfb.bypass_gpu_draft && bfb.source==Q4SpecSource.lookup && bfb.k==1 && abs(bfb.expected_tps-(1.75/1.2))<1e-12;
+    p_gt1:=p_fb;p_gt1.prob=1.5;
+    #assert abs(q4_spec_ctrl_try_lookup_bypass(ctrl[..],p_gt1,1).expected_tps-(1.75/1.2))<1e-12;
+    p_nan_l:=p_fb;p_nan_l.prob=nan64;
+    #assert abs(q4_spec_ctrl_try_lookup_bypass(ctrl[..],p_nan_l,1).expected_tps-(1.75/1.2))<1e-12;
+    p_one:=p_fb;p_one.prob=1.0;
+    #assert abs(q4_spec_ctrl_try_lookup_bypass(ctrl[..],p_one,1).expected_tps-(2.0/1.2))<1e-12;
+    // Exact Q4_SPEC_TIE_REL_EPS boundary in try_lookup_bypass:
+    ctrl[0].token_share=0.0;ctrl[0].lookup_accept=[3]f64.[Q4_SPEC_TIE_REL_EPS,Q4_SPEC_TIE_REL_EPS,Q4_SPEC_TIE_REL_EPS];
+    btie:=q4_spec_ctrl_try_lookup_bypass(ctrl[..],p_fb,1);
+    #assert btie.bypass_gpu_draft && btie.source==Q4SpecSource.none && btie.k==0;
+}
+
 #forall "SpeculationController decide maximizes expected committed tokens per second on non-probe rounds and preserves LMS bounds" mtp_av:0..<4, look_av:0..<5, p_step:1..<5 {
     ctrl:[1]Q4SpecController;
     #assert q4_spec_ctrl_init(ctrl[..],Q4SpecMode.auto_mode,3,7)==Qwen4MtpStatus.ok;
@@ -3348,7 +3460,8 @@ q4_spec_ctrl_step_latency :: (ctrl:Q4SpecController,verify_tokens:int)->f64 #exp
 }
 
 q4_spec_value_at :: (ctrl:Q4SpecController,source:Q4SpecSource,k:int,lookup_p:f64)->f64 #effects(all) {
-    return q4_spec_expected_tokens(ctrl,source,k,lookup_p)/q4_spec_ctrl_step_latency(ctrl,1+k);
+    extra:=ifx source==Q4SpecSource.mtp && k>0 && ctrl.draft_seconds>0.0 then ctrl.draft_seconds else 0.0; // mutant: equivalent (ctrl.draft_seconds == 0.0 yields 0.0 in both branches)
+    return q4_spec_expected_tokens(ctrl,source,k,lookup_p)/(q4_spec_ctrl_step_latency(ctrl,1+k)+extra);
 }
 
 q4_spec_ctrl_expected_tps :: (
@@ -3619,6 +3732,77 @@ q4_spec_ctrl_record_plain :: (ctrl:[]Q4SpecController)->Qwen4MtpStatus #export_c
     q4_spec_age_mtp(ctrl,0);
     ctrl[0].stats[int(Q4SpecSource.none)].rounds+=1;
     return Qwen4MtpStatus.ok;
+}
+
+q4_spec_ctrl_record_draft :: (
+    ctrl:[]Q4SpecController,
+    draft_seconds:f64
+)->Qwen4MtpStatus #export_c #effects(all) {
+    if ctrl.count<1 {
+        return Qwen4MtpStatus.capacity;
+    }
+    if !q4_f64_finite(draft_seconds) || draft_seconds<=0.0 {
+        return Qwen4MtpStatus.number;
+    }
+    d:=ifx draft_seconds<Q4_SPEC_MAX_DRAFT_SECONDS then draft_seconds else Q4_SPEC_MAX_DRAFT_SECONDS; // mutant: equivalent (draft_seconds == Q4_SPEC_MAX_DRAFT_SECONDS yields Q4_SPEC_MAX_DRAFT_SECONDS in both branches)
+    if ctrl[0].draft_seconds<=0.0 {
+        ctrl[0].draft_seconds=d;
+    } else {
+        ctrl[0].draft_seconds+=Q4_SPEC_DRAFT_ALPHA*(d-ctrl[0].draft_seconds);
+    }
+    return Qwen4MtpStatus.ok;
+}
+
+q4_spec_ctrl_try_lookup_bypass :: (
+    ctrl:[]Q4SpecController,
+    prop:Q4PromptLookupProposal,
+    available_k:int
+)->Q4SpecDecision #export_c #effects(all) {
+    if ctrl.count<1 {
+        return Q4SpecDecision.{status=Qwen4MtpStatus.capacity};
+    }
+    if prop.status!=Qwen4MtpStatus.ok {
+        return Q4SpecDecision.{status=prop.status};
+    }
+    mode:=ctrl[0].mode;
+    if mode==Q4SpecMode.none || mode==Q4SpecMode.mtp {
+        return Q4SpecDecision.{status=Qwen4MtpStatus.ok,width=1};
+    }
+    cap_k:=ifx available_k<prop.count then available_k else prop.count; // mutant: equivalent (available_k == prop.count yields prop.count in both branches)
+    klook:=q4_clamp_int(cap_k,0,ctrl[0].max_lookup);
+    if mode!=Q4SpecMode.lookup {
+        if !prop.confident || !q4_f64_finite(prop.prob) || prop.prob<Q4_LOOKUP_CONFIDENT {
+            return Q4SpecDecision.{status=Qwen4MtpStatus.ok,width=1};
+        }
+    }
+    p:=ifx q4_f64_finite(prop.prob) && prop.prob>0.0 && prop.prob<=1.0
+       then prop.prob
+       else q4_spec_lookup_acceptance(ctrl[0],prop.window);
+    best_src:=Q4SpecSource.none;
+    best_k:=0;
+    best_tps:=1.0/q4_spec_ctrl_step_latency(ctrl[0],1);
+    for k:1..<klook+1 {
+        v:=q4_spec_value_at(ctrl[0],Q4SpecSource.lookup,k,p);
+        if v>best_tps*(1.0+Q4_SPEC_TIE_REL_EPS) {
+            best_src=Q4SpecSource.lookup;
+            best_k=k;
+            best_tps=v;
+        }
+    }
+    if mode!=Q4SpecMode.lookup && best_src!=Q4SpecSource.lookup {
+        return Q4SpecDecision.{status=Qwen4MtpStatus.ok,width=1};
+    }
+    ctrl[0].lookup_bypass_rounds+=1;
+    ctrl[0].stats[int(best_src)].decisions+=1;
+    return Q4SpecDecision.{
+        status=Qwen4MtpStatus.ok,
+        source=best_src,
+        k=best_k,
+        width=1+best_k,
+        expected_tps=best_tps,
+        probe=false,
+        bypass_gpu_draft=true
+    };
 }
 
 q4_spec_ctrl_tokens_per_round :: (ctrl:Q4SpecController)->f64 #export_c #effects(all) {

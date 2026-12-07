@@ -70,6 +70,7 @@ cat > "$bundle_src" <<EOF
 #load "$repo/psionic/lib/qwen4/tool-parse.coax";
 #load "$repo/psionic/lib/qwen4/qsa.coax";
 #load "$repo/psionic/lib/qwen4/mtp.coax";
+#load "$repo/psionic/lib/qwen4/dflash.coax";
 #load "$repo/psionic/lib/qwen4/vision.coax";
 #load "$repo/psionic/lib/qwen4/hw-policy.coax";
 #load "$repo/psionic/lib/qwen4/memory-budget.coax";
@@ -113,6 +114,10 @@ pids=()
 if [[ -f "$here/qwen4-vision.c" ]]; then
   /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-vision.c" -o "$out/obj/qwen4-vision.o" & pids+=($!)
   extra_objs+=("$out/obj/qwen4-vision.o")
+fi
+if [[ -f "$here/qwen4-dflash.c" ]]; then
+  /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-dflash.c" -o "$out/obj/qwen4-dflash.o" & pids+=($!)
+  extra_objs+=("$out/obj/qwen4-dflash.o")
 fi
 for p in "${pids[@]}"; do wait "$p"; done
 

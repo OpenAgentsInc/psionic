@@ -14,6 +14,7 @@
 #include "qwen4-gguf.h"
 #include "qwen4-tokenizer.h"
 #include "qwen4-vision.h"
+#include "qwen4-dflash.h"
 
 typedef struct Qwen4Session Qwen4Session;
 
@@ -23,9 +24,11 @@ typedef struct {
     const char *mtp_path;         /* Optional companion mtp-*.gguf (NULL/empty to use embedded blk.40 or disable) */
     const char *mmproj_path;      /* Optional companion mmproj-*.gguf (NULL/empty for text-only) */
     int         max_ctx;          /* Max context tokens (e.g. 32768, 65536, 262144; <=0 -> auto) */
-    int         draft_k;          /* MTP draft steps K (0 disables MTP, 1..4 enables when MTP block loaded) */
+    int         draft_k;          /* MTP/DFlash2 draft steps K (0 disables, 1..4 MTP, 1..7 DFlash2) */
     int         disable_qsa;      /* 0 = enable QSA sparse indexer (default), 1 = force dense GQA */
     int         prefix_slots;     /* LRU prefix snapshot slots (<=0 -> default 4, clamped to 1..8) */
+    const char *dflash_dir;       /* Optional DFlash2 safetensors directory (NULL -> auto <model_dir>/dflash2) */
+    int         no_dflash;        /* 1 = disable DFlash2 auto-discovery / fall back to blk.40 MTP */
 } Qwen4SessionOpts;
 
 typedef struct {
@@ -57,6 +60,7 @@ typedef struct {
     int64_t max_context_len;
     int     mtp_loaded;
     int     mmproj_loaded;
+    int     dflash_loaded;
 } Qwen4EngineBudget;
 
 #define QWEN4_HW_MAX_DEVICES 16
@@ -136,6 +140,7 @@ int                      qwen4_session_pos(const Qwen4Session *s);
 int                      qwen4_session_max_ctx(const Qwen4Session *s);
 int                      qwen4_session_vocab_size(const Qwen4Session *s);
 int                      qwen4_session_mtp_ready(const Qwen4Session *s);
+int                      qwen4_session_dflash_ready(const Qwen4Session *s);
 int                      qwen4_session_vision_ready(const Qwen4Session *s);
 
 /* Prefix cache snapshot/restore across ALL stateful Qwen4 subsystems:

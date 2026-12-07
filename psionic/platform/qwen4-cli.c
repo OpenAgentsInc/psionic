@@ -414,10 +414,13 @@ static int run_passkey_test(const char *model_path, const char *kernel_path, int
 }
 
 /* Gate 3: Multi-turn hybrid prefix cache (>2K shared prefix, >95% hit, exact 0 diff vs cold prefill!) */
-static int run_prefix_cache_test(const char *model_path, const char *kernel_path) {
+static int run_prefix_cache_test(const char *model_path, const char *kernel_path,
+                                 const char *dflash_dir, int no_dflash) {
     Qwen4SessionOpts opts = {0};
     opts.gguf_path = model_path;
     opts.kernel_path = kernel_path;
+    opts.dflash_dir = dflash_dir;
+    opts.no_dflash = no_dflash;
     opts.max_ctx = 8192;
 
     char err[512] = {0};
@@ -514,14 +517,17 @@ static int run_prefix_cache_test(const char *model_path, const char *kernel_path
 
 /* Gate 4: MTP bit-exact greedy invariance & speedup across K = 1..3 vs --no-mtp */
 static int run_mtp_parity_test(const char *model_path, const char *mtp_path, const char *kernel_path,
+                               const char *dflash_dir, int no_dflash,
                                const char *lora_path, float lora_scale, int n_gen) {
     if (n_gen < 128) n_gen = 128;
     Qwen4SessionOpts opts = {0};
     opts.gguf_path = model_path;
     opts.mtp_path = mtp_path;
     opts.kernel_path = kernel_path;
+    opts.dflash_dir = dflash_dir;
+    opts.no_dflash = no_dflash;
     opts.max_ctx = 4096;
-    opts.draft_k = 2;
+    opts.draft_k = 7;
 
     char err[512] = {0};
     Qwen4Session *s = NULL;
@@ -575,9 +581,12 @@ static int run_mtp_parity_test(const char *model_path, const char *mtp_path, con
     printf("[MTP-BASE] prompt_toks=%d gen_toks=%d decode_ms=%.1f tok_per_sec=%.2f\n",
            n_p, base_cnt, tb1 - tb0, base_tps);
 
-    /* 2. MTP greedy runs for K = 1, 2, 3, 4 */
+    /* 2. MTP / DFlash2 greedy runs across K = 1..4 (MTP) or K = 1, 2, 4, 7 (DFlash2) */
+    const int is_df = qwen4_session_dflash_ready(s);
+    const int k_list[4] = { 1, 2, is_df ? 4 : 3, is_df ? 7 : 4 };
     int all_ok = 1;
-    for (int K = 1; K <= 4; K++) {
+    for (int ki = 0; ki < 4; ki++) {
+        const int K = k_list[ki];
         qwen4_session_reset(s);
         if (qwen4_prefill(s, p_ids, n_p, 1) != 0) return 1;
         int m_cnt = 0;
@@ -587,7 +596,7 @@ static int run_mtp_parity_test(const char *model_path, const char *mtp_path, con
         int verify_calls = 0, drafted_tot = 0, accepted_tot = 0, partial_rollbacks = 0, zero_rollbacks = 0;
         double tm0 = now_ms();
         while (m_cnt < base_cnt && !qwen4_tokenizer_is_stop(tok, m_cur)) {
-            int32_t acc_ids[4] = {0};
+            int32_t acc_ids[16] = {0};
             int32_t bonus = 0;
             int a = qwen4_step_mtp(s, m_cur, K, &sp, NULL, acc_ids, &bonus);
             if (a < 0) { fprintf(stderr, "qwen4_step_mtp failed: %s\n", qwen4_session_error(s)); return 1; }
@@ -635,14 +644,17 @@ static int run_mtp_parity_test(const char *model_path, const char *mtp_path, con
 
 /* Unified Phase 0/1 JSON benchmark gate (--bench-suite <out.json>) */
 static int run_bench_suite(const char *model_path, const char *mtp_path, const char *kernel_path,
+                           const char *dflash_dir, int no_dflash,
                            const char *lora_path, float lora_scale,
                            int max_ctx, int draft_k, int no_mtp, int disable_qsa,
                            const char *out_json_path) {
-    int eff_k = no_mtp ? 0 : (draft_k > 0 ? draft_k : (mtp_path ? 2 : 0));
+    int eff_k = no_mtp ? 0 : (draft_k > 0 ? draft_k : (dflash_dir ? 7 : (mtp_path ? 2 : 0)));
     Qwen4SessionOpts opts = {0};
     opts.gguf_path = model_path;
     opts.kernel_path = kernel_path;
     opts.mtp_path = no_mtp ? NULL : mtp_path;
+    opts.dflash_dir = no_mtp ? NULL : dflash_dir;
+    opts.no_dflash = no_mtp ? 1 : no_dflash;
     opts.max_ctx = max_ctx > 0 ? max_ctx : 4096;
     opts.draft_k = eff_k;
     opts.disable_qsa = disable_qsa;
@@ -1110,6 +1122,7 @@ int main(int argc, char **argv) {
     const char *kernel_path = NULL;
 #endif
     const char *mtp_path = NULL;
+    const char *dflash_dir = NULL;
     const char *mmproj_path = NULL;
     const char *lora_path = NULL;
     const char *lora_ref_path = NULL;
@@ -1120,7 +1133,9 @@ int main(int argc, char **argv) {
     int max_ctx = 0;
     int n_predict = 64;
     int draft_k = 0;
+    int draft_k_set = 0;
     int no_mtp = 0;
+    int no_dflash = 0;
     int disable_qsa = 0;
     int raw_mode = 0;
     int enable_thinking = 0;
@@ -1147,6 +1162,8 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--kernels") == 0 && i + 1 < argc) kernel_path = argv[++i];
         else if (strcmp(a, "--mtp") == 0 && i + 1 < argc) mtp_path = argv[++i];
         else if (strcmp(a, "--no-mtp") == 0) no_mtp = 1;
+        else if (strcmp(a, "--dflash-dir") == 0 && i + 1 < argc) dflash_dir = argv[++i];
+        else if (strcmp(a, "--no-dflash") == 0) no_dflash = 1;
         else if (strcmp(a, "--mmproj") == 0 && i + 1 < argc) mmproj_path = argv[++i];
         else if (strcmp(a, "--lora") == 0 && i + 1 < argc) lora_path = argv[++i];
         else if (strcmp(a, "--lora-ref") == 0 && i + 1 < argc) lora_ref_path = argv[++i];
@@ -1155,7 +1172,7 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
         else if (strcmp(a, "--ctx-size") == 0 && i + 1 < argc) max_ctx = atoi(argv[++i]);
         else if (strcmp(a, "--n-predict") == 0 && i + 1 < argc) n_predict = atoi(argv[++i]);
-        else if (strcmp(a, "--draft-k") == 0 && i + 1 < argc) draft_k = atoi(argv[++i]);
+        else if (strcmp(a, "--draft-k") == 0 && i + 1 < argc) { draft_k = atoi(argv[++i]); draft_k_set = 1; }
         else if (strcmp(a, "--no-qsa") == 0) disable_qsa = 1;
         else if (strcmp(a, "--raw") == 0) raw_mode = 1;
         else if (strcmp(a, "--enable-thinking") == 0) enable_thinking = 1;
@@ -1225,20 +1242,25 @@ int main(int argc, char **argv) {
 
     if (do_qsa_parity)   return run_qsa_parity_test(model_path, kernel_path, max_ctx);
     if (passkey_ctx > 0) return run_passkey_test(model_path, kernel_path, passkey_ctx);
-    if (do_prefix_test)  return run_prefix_cache_test(model_path, kernel_path);
-    if (do_mtp_test)     return run_mtp_parity_test(model_path, mtp_path, kernel_path, lora_path, lora_scale, n_predict);
-    if (do_bench_suite)  return run_bench_suite(model_path, mtp_path, kernel_path, lora_path, lora_scale,
+    if (do_prefix_test)  return run_prefix_cache_test(model_path, kernel_path, dflash_dir, no_dflash);
+    if (do_mtp_test)     return run_mtp_parity_test(model_path, mtp_path, kernel_path, dflash_dir, no_dflash, lora_path, lora_scale, n_predict);
+    char resolved_df[1024] = {0};
+    int auto_df = (!no_mtp && qwen4_dflash_resolve_dir(model_path, dflash_dir, no_dflash || (mtp_path && mtp_path[0]), resolved_df, sizeof(resolved_df)));
+    if (no_mtp) { mtp_path = NULL; dflash_dir = NULL; no_dflash = 1; draft_k = 0; }
+    else if (!draft_k_set && auto_df) draft_k = 7;
+    else if (!draft_k_set && mtp_path) draft_k = 2;
+
+    if (do_bench_suite)  return run_bench_suite(model_path, mtp_path, kernel_path, dflash_dir, no_dflash, lora_path, lora_scale,
                                                 max_ctx, draft_k, no_mtp, disable_qsa, bench_suite_out);
     if (do_qz_eval)      return run_qz_eval(model_path, kernel_path, lora_path, lora_ref_path, lora_scale,
                                             max_ctx, disable_qsa, qz_eval_out);
-
-    if (no_mtp) { mtp_path = NULL; draft_k = 0; }
-    else if (mtp_path && draft_k == 0) draft_k = 2;
 
     Qwen4SessionOpts opts = {0};
     opts.gguf_path = model_path;
     opts.kernel_path = kernel_path;
     opts.mtp_path = mtp_path;
+    opts.dflash_dir = dflash_dir;
+    opts.no_dflash = no_dflash;
     opts.mmproj_path = mmproj_path;
     opts.max_ctx = max_ctx;
     opts.draft_k = draft_k;
@@ -1388,7 +1410,7 @@ int main(int argc, char **argv) {
         if (emitted >= n_predict) break;
 
         if (draft_k > 0 && qwen4_session_mtp_ready(s)) {
-            int32_t acc_toks[4] = {0};
+            int32_t acc_toks[16] = {0};
             int32_t bonus = 0;
             int a = qwen4_step_mtp(s, cur_tok, draft_k, &sp, &seed, acc_toks, &bonus);
             if (a < 0) { fprintf(stderr, "\nqwen4_step_mtp error: %s\n", qwen4_session_error(s)); break; }

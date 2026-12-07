@@ -1,0 +1,1452 @@
+// Authority DFlash2 5-layer parallel block-diffusion speculative drafter (`B = 8`,
+// `K = 7` mask slots) for Qwen4-35B-A3B (`RadixArk/Qwen4-35B-A3B-Dflash2`):
+//   1. Canonical config & shape admission (`H=2048, L=5, I=6144, Q=16, KV=2,
+//      head_dim=128, sliding_window=2048, block_size=8, target_layer_ids=[19,23,27,31,35]
+//      -> trunk attn_gr mix taps at [20,24,28,32,36], mask_token_id=248077,
+//      conv_kernel_size=2, conv_group_size=16, selector_rank=256, selector_top_k=16`),
+//   2. `2048`-slot sliding-window KV ring indexing & causal/bidirectional block
+//      attention visibility invariants,
+//   3. Dynamic 2-tap grouped convolution (`base_kernel [2,2,2048]` +
+//      `kernel_projection [512,2048]`) + BF16 residual-add + plain RMSNorm reference oracle,
+//   4. Per-sequence `512`-token out-of-draft-vocab identifier supplement tracker (`DfSupplement`),
+//   5. `rank = 256` bilinear `top-16` candidate-selector walk (`hidden_projection`,
+//      `predecessor_codebook`, `successor_codebook`) + exact lossless greedy &
+//      speculative rejection-sampling acceptance oracle.
+#load "types.coax";
+#authority;
+
+Q4_DFLASH_HIDDEN :: 2048;
+Q4_DFLASH_LAYERS :: 5;
+Q4_DFLASH_NUM_TAPS :: 5;
+Q4_DFLASH_INTERMEDIATE :: 6144;
+Q4_DFLASH_Q_HEADS :: 16;
+Q4_DFLASH_KV_HEADS :: 2;
+Q4_DFLASH_HEAD_DIM :: 128;
+Q4_DFLASH_KV_DIM :: 256;
+Q4_DFLASH_QKV_ROWS :: 2560;
+Q4_DFLASH_FC_COLS :: 10240;
+Q4_DFLASH_SLIDING_WINDOW :: 2048;
+Q4_DFLASH_RING_CAP :: 2048;
+Q4_DFLASH_MAX_RING_CAP :: 65536;
+Q4_DFLASH_BLOCK_SIZE :: 8;
+Q4_DFLASH_DRAFT_SLOTS :: 7;
+Q4_DFLASH_MASK_TOKEN_ID :: 248077;
+Q4_DFLASH_CONV_TAPS :: 2;
+Q4_DFLASH_CONV_GROUP_SIZE :: 16;
+Q4_DFLASH_CONV_GROUPS :: 128;
+Q4_DFLASH_CONV_PROJ_ROWS :: 512;
+Q4_DFLASH_SELECTOR_RANK :: 256;
+Q4_DFLASH_SELECTOR_TOPK :: 16;
+Q4_DFLASH_MAX_SUPPLEMENT :: 512;
+Q4_DFLASH_MAX_DIM :: 8192;
+Q4_DFLASH_ROPE_THETA :: 10000000.0;
+Q4_DFLASH_TARGET_LAYERS :: [5]s32.[19, 23, 27, 31, 35];
+Q4_DFLASH_TAP_LAYERS :: [5]s32.[20, 24, 28, 32, 36];
+
+Q4DFlashStatus :: enum u8 {
+    ok;
+    shape;
+    capacity;
+    number;
+    token_range;
+    tap_layers;
+    rope;
+}
+
+Q4DFlashConfig :: struct {
+    hidden_size:int;
+    num_layers:int;
+    intermediate_size:int;
+    num_q_heads:int;
+    num_kv_heads:int;
+    head_dim:int;
+    sliding_window:int;
+    ring_capacity:int;
+    block_size:int;
+    mask_token_id:int;
+    conv_kernel_size:int;
+    conv_group_size:int;
+    selector_rank:int;
+    selector_top_k:int;
+    rms_norm_eps:f32;
+    rope_theta:f64;
+    rope_neox_style:bool;
+    is_causal:bool;
+    target_layer_ids:[5]s32;
+}
+
+Q4DFlashSwaSpan :: struct {
+    status:Q4DFlashStatus;
+    p_q:int;
+    lo_pos:int;
+    hi_pos:int;
+    ctx_count:int;
+    blk_count:int;
+}
+
+DfSupplement :: struct {
+    count:int;
+    write_pos:int;
+    epoch:u32;
+    dirty:bool;
+    ids:[512]s32;
+}
+
+Q4DFlashSelectResult :: struct {
+    status:Q4DFlashStatus;
+    count:int;
+    drafts:[7]s32;
+    chosen_idx:[7]s32;
+}
+
+Q4DFlashAcceptResult :: struct {
+    status:Q4DFlashStatus;
+    accepted_count:int;
+    committed_count:int;
+    bonus_token:int;
+    used_residual_fallback:bool;
+    committed_tokens:[8]s32;
+    accept_probs:[7]f64;
+}
+
+#test "DFlash2 canonical Qwen4-35B-A3B config admission and trunk tap layer mapping [19,23,27,31,35] -> [20,24,28,32,36]" {
+    inf32:=1e38f32;inf32=inf32*100.0f32;
+    nan32:=inf32-inf32;
+    inf64:=1e308;inf64=inf64*100.0;
+    nan64:=inf64-inf64;
+
+    cfg:=q4_dflash_config_35b_a3b();
+    #assert cfg.hidden_size==2048 && cfg.num_layers==5 && cfg.intermediate_size==6144;
+    #assert cfg.num_q_heads==16 && cfg.num_kv_heads==2 && cfg.head_dim==128;
+    #assert cfg.sliding_window==2048 && cfg.ring_capacity==2048 && cfg.block_size==8;
+    #assert cfg.mask_token_id==248077 && cfg.conv_kernel_size==2 && cfg.conv_group_size==16;
+    #assert cfg.selector_rank==256 && cfg.selector_top_k==16;
+    #assert cfg.rms_norm_eps==1e-6f32 && cfg.rope_theta==10000000.0 && cfg.rope_neox_style && cfg.is_causal;
+    #assert q4_dflash_admit_config(cfg,40,248320)==Q4DFlashStatus.ok;
+
+    // Exact tap-slot mapping: trunk attn_gr mix is tapped at target_layer_ids[s] + 1 = [20, 24, 28, 32, 36]:
+    for il:0..<40 {
+        slot:=q4_dflash_tap_slot_for_layer(cfg,il);
+        if il==20 {#assert slot==0;}
+        else if il==24 {#assert slot==1;}
+        else if il==28 {#assert slot==2;}
+        else if il==32 {#assert slot==3;}
+        else if il==36 {#assert slot==4;}
+        else {#assert slot==-1;}
+    }
+    #assert q4_dflash_tap_slot_for_layer(cfg,-1)==-1;
+
+    // Boundary acceptances: sliding_window=1, ring_capacity=2, ring_capacity=65536, mask_token_id=0 and 248319, target_layer_ids=[0,1,2,3,38], rope_theta +/- 1.0:
+    c_min:=cfg;
+    c_min.sliding_window=1;c_min.ring_capacity=2;c_min.mask_token_id=0;
+    c_min.target_layer_ids=[5]s32.[0,1,2,3,38];
+    c_min.rope_theta=Q4_DFLASH_ROPE_THETA-1.0;
+    #assert q4_dflash_admit_config(c_min,40,248320)==Q4DFlashStatus.ok;
+    c_max:=cfg;
+    c_max.sliding_window=65536;c_max.ring_capacity=65536;c_max.mask_token_id=248319;
+    c_max.rope_theta=Q4_DFLASH_ROPE_THETA+1.0;
+    c_max.is_causal=false;
+    #assert q4_dflash_admit_config(c_max,40,248320)==Q4DFlashStatus.ok;
+    c_min6:=c_min;c_min6.target_layer_ids=[5]s32.[0,1,2,3,4];
+    #assert q4_dflash_admit_config(c_min6,6,1)==Q4DFlashStatus.ok;
+    c_neg:=cfg;c_neg.target_layer_ids=[5]s32.[-2,-1,27,31,35];
+    #assert q4_dflash_tap_slot_for_layer(c_neg,-1)==-1 && q4_dflash_tap_slot_for_layer(c_neg,0)==1;
+
+    // Shape / range / tap / RoPE refusals:
+    bad:=cfg;bad.hidden_size=2047;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.shape;
+    bad=cfg;bad.num_layers=4;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.shape;
+    bad=cfg;bad.intermediate_size=6143;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.shape;
+    bad=cfg;bad.num_q_heads=15;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.shape;
+    bad=cfg;bad.num_kv_heads=4;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.shape;
+    bad=cfg;bad.head_dim=64;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.shape;
+    bad=cfg;bad.block_size=7;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.shape;
+    bad=cfg;bad.conv_kernel_size=3;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.shape;
+    bad=cfg;bad.conv_group_size=8;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.shape;
+    bad=cfg;bad.selector_rank=128;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.shape;
+    bad=cfg;bad.selector_top_k=8;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.shape;
+    bad=cfg;bad.ring_capacity=1;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.shape;
+    bad=cfg;bad.ring_capacity=3000;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.shape;
+    bad=cfg;bad.ring_capacity=131072;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.shape;
+    bad=cfg;bad.sliding_window=0;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.shape;
+    bad=cfg;bad.sliding_window=2049;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.shape;
+    #assert q4_dflash_admit_config(cfg,5,248320)==Q4DFlashStatus.shape;
+    #assert q4_dflash_admit_config(cfg,40,0)==Q4DFlashStatus.shape;
+
+    bad=cfg;bad.mask_token_id=-1;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.token_range;
+    bad=cfg;bad.mask_token_id=248320;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.token_range;
+
+    bad=cfg;bad.rms_norm_eps=0.0f32;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.number;
+    bad=cfg;bad.rms_norm_eps=-1e-6f32;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.number;
+    bad=cfg;bad.rms_norm_eps=inf32;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.number;
+    bad=cfg;bad.rms_norm_eps=nan32;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.number;
+
+    bad=cfg;bad.rope_neox_style=false;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.rope;
+    bad=cfg;bad.rope_theta=Q4_DFLASH_ROPE_THETA+1.5;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.rope;
+    bad=cfg;bad.rope_theta=Q4_DFLASH_ROPE_THETA-1.5;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.rope;
+    bad=cfg;bad.rope_theta=inf64;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.rope;
+    bad=cfg;bad.rope_theta=nan64;#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.rope;
+
+    bad=cfg;bad.target_layer_ids=[5]s32.[-1,23,27,31,35];#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.tap_layers;
+    bad=cfg;bad.target_layer_ids=[5]s32.[19,19,27,31,35];#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.tap_layers;
+    bad=cfg;bad.target_layer_ids=[5]s32.[19,25,24,31,35];#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.tap_layers;
+    bad=cfg;bad.target_layer_ids=[5]s32.[19,23,27,31,39];#assert q4_dflash_admit_config(bad,40,248320)==Q4DFlashStatus.tap_layers;
+}
+
+#test "2048-slot KV ring indexing and sliding-window causal/bidirectional attention span invariants" {
+    #assert q4_dflash_ring_slot(0,2048)==0;
+    #assert q4_dflash_ring_slot(2047,2048)==2047;
+    #assert q4_dflash_ring_slot(2048,2048)==0;
+    #assert q4_dflash_ring_slot(4101,2048)==5;
+    #assert q4_dflash_ring_slot(-1,2048)==-1;
+    #assert q4_dflash_ring_slot(0,1)==-1;
+    #assert q4_dflash_ring_slot(0,2049)==-1;
+    #assert q4_dflash_ring_slot(0,65537)==-1;
+    #assert q4_dflash_ring_slot(0,131072)==-1;
+    #assert q4_dflash_ring_slot(3,65536)==3;
+
+    // Frontier = 3000, min_valid = 0, q_idx = 3 -> p_q = 3003, window = 2048 -> [956, 3003], ctx = 2044 (956..2999), blk = 4 (3000..3003):
+    sp:=q4_dflash_swa_span(3000,0,3,8,2048,true);
+    #assert sp.status==Q4DFlashStatus.ok && sp.p_q==3003 && sp.lo_pos==956 && sp.hi_pos==3003 && sp.ctx_count==2044 && sp.blk_count==4;
+    #assert !q4_dflash_key_visible(3000,0,3,955,8,2048,true);
+    #assert q4_dflash_key_visible(3000,0,3,956,8,2048,true);
+    #assert q4_dflash_key_visible(3000,0,3,3003,8,2048,true);
+    #assert !q4_dflash_key_visible(3000,0,3,3004,8,2048,true);
+
+    // Bidirectional within block (is_causal = false): hi_pos = frontier + B - 1 = 3007, blk_count = 8:
+    sp_bi:=q4_dflash_swa_span(3000,0,3,8,2048,false);
+    #assert sp_bi.status==Q4DFlashStatus.ok && sp_bi.lo_pos==956 && sp_bi.hi_pos==3007 && sp_bi.ctx_count==2044 && sp_bi.blk_count==8;
+    #assert q4_dflash_key_visible(3000,0,3,3007,8,2048,false);
+    #assert !q4_dflash_key_visible(3000,0,3,3008,8,2048,false);
+
+    // Partial prefix restore (`min_valid_pos = 2500 > 956`): clamps lo_pos to 2500 -> ctx_count = 500:
+    sp_mv:=q4_dflash_swa_span(3000,2500,3,8,2048,true);
+    #assert sp_mv.status==Q4DFlashStatus.ok && sp_mv.lo_pos==2500 && sp_mv.ctx_count==500 && sp_mv.blk_count==4;
+    #assert !q4_dflash_key_visible(3000,2500,3,2499,8,2048,true);
+    #assert q4_dflash_key_visible(3000,2500,3,2500,8,2048,true);
+
+    // Tiny window (`sliding_window = 3` at q_idx = 5, frontier = 10 -> p_q = 15, lo_pos = 13 > frontier = 10 -> ctx_count = 0, blk_count = 3):
+    sp_tiny:=q4_dflash_swa_span(10,0,5,8,3,true);
+    #assert sp_tiny.status==Q4DFlashStatus.ok && sp_tiny.lo_pos==13 && sp_tiny.hi_pos==15 && sp_tiny.ctx_count==0 && sp_tiny.blk_count==3;
+
+    // Frontier = 0 (`min_valid_pos = 0, q_idx = 0`), plus block_size=1 & block_size=16 boundaries:
+    sp0:=q4_dflash_swa_span(0,0,0,8,2048,true);
+    #assert sp0.status==Q4DFlashStatus.ok && sp0.lo_pos==0 && sp0.hi_pos==0 && sp0.ctx_count==0 && sp0.blk_count==1;
+    #assert q4_dflash_swa_span(2,0,0,1,2048,true).status==Q4DFlashStatus.ok;
+    #assert q4_dflash_swa_span(2,0,15,16,2048,true).status==Q4DFlashStatus.ok;
+
+    // Invalid parameters refused:
+    #assert q4_dflash_swa_span(-1,0,0,8,2048,true).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_swa_span(10,-1,0,8,2048,true).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_swa_span(10,11,0,8,2048,true).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_swa_span(10,0,-1,8,2048,true).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_swa_span(10,0,8,8,2048,true).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_swa_span(10,0,0,0,2048,true).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_swa_span(10,0,0,17,2048,true).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_swa_span(10,0,0,8,0,true).status==Q4DFlashStatus.shape;
+    #assert !q4_dflash_key_visible(-1,0,0,0,8,2048,true);
+}
+
+#forall "DFlash2 SWA span count equals exact sum of visible context and block keys" frontier:0..<6, q_idx:0..<4, win:1..<6 {
+    sp:=q4_dflash_swa_span(frontier,0,q_idx,4,win,true);
+    #assert sp.status==Q4DFlashStatus.ok;
+    vis_ctx:=0;
+    vis_blk:=0;
+    for k:0..<frontier+4 {
+        if q4_dflash_key_visible(frontier,0,q_idx,k,4,win,true) {
+            if k<frontier {vis_ctx+=1;} else {vis_blk+=1;}
+        }
+    }
+    #assert vis_ctx==sp.ctx_count && vis_blk==sp.blk_count;
+    #assert sp.ctx_count+sp.blk_count==sp.hi_pos-sp.lo_pos+1;
+}
+
+#test "Dynamic 2-tap grouped conv prepare and fused finish+add+RMSNorm match exact BF16 reference math" {
+    inf32:=1e38f32;inf32=inf32*100.0f32;
+    nan32:=inf32-inf32;
+
+    // Test BF16 RNE tie-to-even rounding (+0, tie even vs odd, NaN canonicalization):
+    #assert q4_df_f32_to_bf16(0.0f32)==0 && q4_df_bf16_to_f32(0x3f80)==1.0f32;
+    // 1.0f32 = 0x3f800000; +0x00008000 (tie with even LSB 0) rounds to 0x3f80; 0x3f818000 (tie with odd LSB 1) rounds to 0x3f82:
+    #assert q4_df_f32_to_bf16(f32_from_bits(0x3f808000))==0x3f80;
+    #assert q4_df_f32_to_bf16(f32_from_bits(0x3f818000))==0x3f82;
+    #assert q4_df_f32_to_bf16(inf32)==0x7f80;
+    #assert q4_df_f32_to_bf16(f32_from_bits(0x7f800001))==0x7fc0;
+    #assert q4_df_f32_to_bf16(nan32)==0x7fc0;
+
+    // B=3, hidden=4, group_size=2 -> G=2 groups, proj stride = 4*G = 8, base_kernel = [4, 4] = 16:
+    x:[12]u16;
+    xs:=[12]f32.[
+        1.0f32, 2.0f32, -1.0f32, 0.5f32,
+        2.0f32,-0.5f32,  1.5f32,-2.0f32,
+       -1.0f32, 1.0f32,  0.5f32, 3.0f32
+    ];
+    for i:0..<12 {x[i]=q4_df_f32_to_bf16(xs[i]);}
+
+    proj:[24]u16;
+    ps:=[24]f32.[
+        // t=0: side0 tap0 [g0,g1], side0 tap1 [g0,g1], side1 tap0 [g0,g1], side1 tap1 [g0,g1]
+        0.5f32,-0.25f32,  9.0f32,9.0f32,   0.25f32, 0.5f32,  7.0f32,7.0f32,
+        // t=1:
+       -0.5f32, 0.75f32,  0.25f32,-0.5f32, 1.0f32, -0.25f32, 0.5f32,0.25f32,
+        // t=2:
+        0.0f32, 0.5f32,  -0.25f32, 0.25f32,-0.5f32, 0.75f32,-0.25f32,0.5f32
+    ];
+    for i:0..<24 {proj[i]=q4_df_f32_to_bf16(ps[i]);}
+
+    bk:[16]u16;
+    bs:=[16]f32.[
+        1.0f32, 0.5f32,-0.5f32, 2.0f32, // side 0 tap 0
+        0.5f32,-1.0f32, 1.5f32, 0.25f32,// side 0 tap 1
+        0.75f32,-0.5f32,1.0f32,-0.25f32,// side 1 tap 0
+       -0.25f32,0.5f32,-0.5f32, 1.0f32  // side 1 tap 1
+    ];
+    for i:0..<16 {bk[i]=q4_df_f32_to_bf16(bs[i]);}
+
+    y:[12]u16;
+    #assert q4_dflash_conv_prepare_ref(3,4,2,x[..],proj[..],bk[..],y[..])==Q4DFlashStatus.ok;
+    // t=0 (no tap 1! 9.0 is ignored!):
+    // ch0 (g0): (1.0 + 0.5) * 1.0 = 1.5; ch1 (g0): (0.5 + 0.5) * 2.0 = 2.0
+    // ch2 (g1): (-0.5 - 0.25) * -1.0 = 0.75; ch3 (g1): (2.0 - 0.25) * 0.5 = 0.875
+    #assert q4_df_bf16_to_f32(y[0])==1.5f32 && q4_df_bf16_to_f32(y[1])==2.0f32;
+    #assert q4_df_bf16_to_f32(y[2])==0.75f32 && q4_df_bf16_to_f32(y[3])==0.875f32;
+    // t=1 (includes tap 1 against x[0]):
+    // ch0 (g0): (1.0 - 0.5)*2.0 + (0.5 + 0.25)*1.0 = 1.75
+    // ch1 (g0): (0.5 - 0.5)*(-0.5) + (-1.0 + 0.25)*2.0 = -1.5
+    // ch2 (g1): (-0.5 + 0.75)*1.5 + (1.5 - 0.5)*(-1.0) = 0.375 - 1.0 = -0.625
+    // ch3 (g1): (2.0 + 0.75)*(-2.0) + (0.25 - 0.5)*0.5 = -5.5 - 0.125 = -5.625
+    #assert q4_df_bf16_to_f32(y[4])==1.75f32 && q4_df_bf16_to_f32(y[5])==-1.5f32;
+    #assert q4_df_bf16_to_f32(y[6])==-0.625f32 && q4_df_bf16_to_f32(y[7])==-5.625f32;
+
+    // Test finish_add_rmsnorm with norm_start_row = 1 (last-layer mask slice [1..2] -> 2 output rows!):
+    res:[12]u16;
+    for i:0..<12 {res[i]=q4_df_f32_to_bf16(0.5f32*f32(i-4));}
+    nw:=[4]u16.[q4_df_f32_to_bf16(2.0f32),q4_df_f32_to_bf16(-1.0f32),q4_df_f32_to_bf16(0.5f32),q4_df_f32_to_bf16(1.5f32)];
+    nout:[8]u16;
+    for i:0..<8 {nout[i]=0x1234;}
+    #assert q4_dflash_conv_finish_rmsnorm_ref(3,4,2,1,0.25f32,x[..],proj[..],bk[..],res[..],nw[..],nout[..])==Q4DFlashStatus.ok;
+    // Row t=0 updated in `res[0..3]`:
+    // conv_side1(t=0): ch0=(0.75+0.25)*1.0=1.0, res0=-2.0 -> -1.0; ch1=(-0.5+0.25)*2.0=-0.5, res1=-1.5 -> -2.0
+    #assert q4_df_bf16_to_f32(res[0])==-1.0f32 && q4_df_bf16_to_f32(res[1])==-2.0f32;
+    // Row t=1 (`nout[0..3]`):
+    // conv_side1(t=1):
+    // ch0 (g0): (0.75+1.0)*2.0 + (-0.25+0.5)*1.0 = 3.5 + 0.25 = 3.75; + res[4](0.0) = 3.75
+    // ch1 (g0): (-0.5+1.0)*(-0.5) + (0.5+0.5)*2.0 = -0.25 + 2.0 = 1.75; + res[5](0.5) = 2.25
+    // ch2 (g1): (1.0-0.25)*1.5 + (-0.5+0.25)*(-1.0) = 1.125 + 0.25 = 1.375; + res[6](1.0) = 2.375
+    // ch3 (g1): (-0.25-0.25)*(-2.0) + (1.0+0.25)*0.5 = 1.0 + 0.625 = 1.625; + res[7](1.5) = 3.125
+    #assert q4_df_bf16_to_f32(res[4])==3.75f32 && q4_df_bf16_to_f32(res[5])==2.25f32;
+    #assert q4_df_bf16_to_f32(res[6])==2.375f32 && q4_df_bf16_to_f32(res[7])==3.125f32;
+    ss1:=(3.75f32*3.75f32+2.25f32*2.25f32+2.375f32*2.375f32+3.125f32*3.125f32)*0.25f32;
+    rstd1:=1.0f32/sqrt(ss1+0.25f32);
+    #assert nout[0]==q4_df_f32_to_bf16(3.75f32*rstd1*2.0f32);
+    #assert nout[1]==q4_df_f32_to_bf16(2.25f32*rstd1*(-1.0f32));
+    #assert nout[2]==q4_df_f32_to_bf16(2.375f32*rstd1*0.5f32);
+    #assert nout[3]==q4_df_f32_to_bf16(3.125f32*rstd1*1.5f32);
+
+    // norm_start_row == batch (skip norm output completely), norm_start_row == 0, groups=3 (2*groups != 2+groups), batch=1..16, hidden=1..8192, group_size=1:
+    nout_empty:=[1]u16.[0x7777];
+    #assert q4_dflash_conv_finish_rmsnorm_ref(1,2,1,1,1e-6f32,x[..],proj[..],bk[..],res[..],nw[..],nout_empty[..])==Q4DFlashStatus.ok;
+    #assert nout_empty[0]==0x7777;
+    #assert q4_dflash_conv_prepare_ref(1,1,1,x[..],proj[..],bk[..],y[..])==Q4DFlashStatus.ok;
+    #assert q4_dflash_conv_prepare_ref(16,1,1,x[..],proj[..],bk[..],y[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_conv_prepare_ref(1,8192,1,x[..],proj[..],bk[..],y[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_conv_finish_rmsnorm_ref(1,1,1,0,1e-6f32,x[..],proj[..],bk[..],res[..],nw[..],nout[..])==Q4DFlashStatus.ok;
+    #assert q4_dflash_conv_finish_rmsnorm_ref(16,1,1,0,1e-6f32,x[..],proj[..],bk[..],res[..],nw[..],nout[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_conv_finish_rmsnorm_ref(1,8192,1,0,1e-6f32,x[..],proj[..],bk[..],res[..],nw[..],nout[..])==Q4DFlashStatus.capacity;
+    x6:=[6]u16.[0x3f80,0,0,0,0,0];
+    p6:[12]u16;p6[6]=0x4000; // 2*groups = 6 has 2.0; 2+groups = 5 has 0.0!
+    bk6:[24]u16;res6:[6]u16;nw6:=[6]u16.[0x3f80,0x3f80,0x3f80,0x3f80,0x3f80,0x3f80];nout6:[6]u16;
+    #assert q4_dflash_conv_finish_rmsnorm_ref(1,6,2,0,1e-6f32,x6[..],p6[..],bk6[..],res6[..],nw6[..],nout6[..])==Q4DFlashStatus.ok;
+    #assert q4_df_bf16_to_f32(res6[0])==2.0f32;
+
+    // Refusals on conv_prepare and conv_finish_rmsnorm:
+    #assert q4_dflash_conv_prepare_ref(0,4,2,x[..],proj[..],bk[..],y[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_conv_prepare_ref(17,4,2,x[..],proj[..],bk[..],y[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_conv_prepare_ref(3,0,2,x[..],proj[..],bk[..],y[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_conv_prepare_ref(3,8193,1,x[..],proj[..],bk[..],y[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_conv_prepare_ref(3,4,0,x[..],proj[..],bk[..],y[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_conv_prepare_ref(3,4,3,x[..],proj[..],bk[..],y[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_conv_prepare_ref(3,4,2,x[0..<11],proj[..],bk[..],y[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_conv_prepare_ref(3,4,2,x[..],proj[0..<23],bk[..],y[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_conv_prepare_ref(3,4,2,x[..],proj[..],bk[0..<15],y[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_conv_prepare_ref(3,4,2,x[..],proj[..],bk[..],y[0..<11])==Q4DFlashStatus.capacity;
+
+    #assert q4_dflash_conv_finish_rmsnorm_ref(0,4,2,0,1e-6f32,x[..],proj[..],bk[..],res[..],nw[..],nout[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_conv_finish_rmsnorm_ref(17,4,2,0,1e-6f32,x[..],proj[..],bk[..],res[..],nw[..],nout[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_conv_finish_rmsnorm_ref(3,0,2,0,1e-6f32,x[..],proj[..],bk[..],res[..],nw[..],nout[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_conv_finish_rmsnorm_ref(3,8193,1,0,1e-6f32,x[..],proj[..],bk[..],res[..],nw[..],nout[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_conv_finish_rmsnorm_ref(3,4,0,0,1e-6f32,x[..],proj[..],bk[..],res[..],nw[..],nout[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_conv_finish_rmsnorm_ref(3,4,3,0,1e-6f32,x[..],proj[..],bk[..],res[..],nw[..],nout[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_conv_finish_rmsnorm_ref(3,4,2,-1,1e-6f32,x[..],proj[..],bk[..],res[..],nw[..],nout[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_conv_finish_rmsnorm_ref(3,4,2,4,1e-6f32,x[..],proj[..],bk[..],res[..],nw[..],nout[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_conv_finish_rmsnorm_ref(3,4,2,1,0.0f32,x[..],proj[..],bk[..],res[..],nw[..],nout[..])==Q4DFlashStatus.number;
+    #assert q4_dflash_conv_finish_rmsnorm_ref(3,4,2,1,inf32,x[..],proj[..],bk[..],res[..],nw[..],nout[..])==Q4DFlashStatus.number;
+    #assert q4_dflash_conv_finish_rmsnorm_ref(3,4,2,1,1e-6f32,x[0..<11],proj[..],bk[..],res[..],nw[..],nout[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_conv_finish_rmsnorm_ref(3,4,2,1,1e-6f32,x[..],proj[0..<23],bk[..],res[..],nw[..],nout[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_conv_finish_rmsnorm_ref(3,4,2,1,1e-6f32,x[..],proj[..],bk[0..<15],res[..],nw[..],nout[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_conv_finish_rmsnorm_ref(3,4,2,1,1e-6f32,x[..],proj[..],bk[..],res[0..<11],nw[..],nout[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_conv_finish_rmsnorm_ref(3,4,2,1,1e-6f32,x[..],proj[..],bk[..],res[..],nw[0..<3],nout[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_conv_finish_rmsnorm_ref(3,4,2,1,1e-6f32,x[..],proj[..],bk[..],res[..],nw[..],nout[0..<7])==Q4DFlashStatus.capacity;
+}
+
+#test "DfSupplement 512-token out-of-draft-vocab tracker handles deduplication, FIFO ring eviction, and epoch wrap" {
+    supp:[1]DfSupplement;
+    in_dv:[16]u8;
+    stamp:[16]u32;
+    in_dv[0]=1;in_dv[1]=1;in_dv[2]=1; // tokens 0,1,2 are in draft vocab; 3..15 are out-of-draft-vocab!
+
+    #assert q4_dflash_supp_reset(supp[..],16,stamp[..])==Q4DFlashStatus.ok;
+    #assert supp[0].count==0 && supp[0].write_pos==0 && supp[0].epoch==1 && supp[0].dirty;
+
+    supp[0].dirty=false;
+    toks1:=[8]s32.[-1, 16, 0, 2, 5, 5, 7, 9];
+    #assert q4_dflash_supp_note_tokens(supp[..],16,3,in_dv[..],stamp[..],toks1[..])==Q4DFlashStatus.ok;
+    #assert supp[0].count==3 && supp[0].write_pos==0 && supp[0].dirty;
+    #assert supp[0].ids[0]==5 && supp[0].ids[1]==7 && supp[0].ids[2]==9;
+
+    // Re-noting already present tokens leaves dirty == false and ring untouched:
+    supp[0].dirty=false;
+    toks_dup:=[3]s32.[5,7,9];
+    #assert q4_dflash_supp_note_tokens(supp[..],16,3,in_dv[..],stamp[..],toks_dup[..])==Q4DFlashStatus.ok;
+    #assert !supp[0].dirty && supp[0].count==3 && supp[0].write_pos==0;
+
+    // FIFO ring eviction at max_supp = 3: noting [11, 13] evicts 5 then 7, write_pos -> 2; then 5 can be re-inserted evicting 9 (write_pos -> 0):
+    toks_ev:=[3]s32.[11,13,5];
+    #assert q4_dflash_supp_note_tokens(supp[..],16,3,in_dv[..],stamp[..],toks_ev[..])==Q4DFlashStatus.ok;
+    #assert supp[0].count==3 && supp[0].write_pos==0;
+    #assert supp[0].ids[0]==11 && supp[0].ids[1]==13 && supp[0].ids[2]==5;
+    #assert stamp[7]==0 && stamp[9]==0 && stamp[11]==1 && stamp[13]==1 && stamp[5]==1;
+
+    // Epoch wrap `0xffffffff -> 1` clears stale stamps (including v=0!) and resets write_pos cleanly:
+    supp[0].epoch=0xffffffff;
+    supp[0].write_pos=2;
+    stamp[0]=1;stamp[4]=1;
+    #assert q4_dflash_supp_reset(supp[..],16,stamp[..])==Q4DFlashStatus.ok;
+    #assert supp[0].epoch==1 && supp[0].write_pos==0 && stamp[0]==0 && stamp[4]==0 && supp[0].count==0;
+    // Boundary vocab_size=1, max_supp=1 & 512, and tok=0 insertion when in_dvocab[0]==0:
+    st1:=[1]u32.[9];dv1:=[1]u8.[0];t0:=[1]s32.[0];
+    #assert q4_dflash_supp_reset(supp[..],1,st1[..])==Q4DFlashStatus.ok;
+    #assert q4_dflash_supp_note_tokens(supp[..],1,1,dv1[..],st1[..],t0[..])==Q4DFlashStatus.ok && supp[0].count==1 && supp[0].ids[0]==0;
+    #assert q4_dflash_supp_reset(supp[..],1,st1[..])==Q4DFlashStatus.ok;
+    #assert q4_dflash_supp_note_tokens(supp[..],1,512,dv1[..],st1[..],t0[..])==Q4DFlashStatus.ok && supp[0].count==1;
+
+    // Refusals:
+    #assert q4_dflash_supp_reset(supp[0..<0],16,stamp[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_supp_reset(supp[..],0,stamp[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_supp_reset(supp[..],17,stamp[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_supp_note_tokens(supp[0..<0],16,3,in_dv[..],stamp[..],toks_dup[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_supp_note_tokens(supp[..],0,3,in_dv[..],stamp[..],toks_dup[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_supp_note_tokens(supp[..],16,0,in_dv[..],stamp[..],toks_dup[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_supp_note_tokens(supp[..],16,513,in_dv[..],stamp[..],toks_dup[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_supp_note_tokens(supp[..],16,3,in_dv[0..<15],stamp[..],toks_dup[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_supp_note_tokens(supp[..],16,3,in_dv[..],stamp[0..<15],toks_dup[..])==Q4DFlashStatus.capacity;
+    supp_bad:=supp;supp_bad[0].epoch=0;
+    #assert q4_dflash_supp_note_tokens(supp_bad[..],16,3,in_dv[..],stamp[..],toks_dup[..])==Q4DFlashStatus.shape;
+    supp_bad=supp;supp_bad[0].count=4;
+    #assert q4_dflash_supp_note_tokens(supp_bad[..],16,3,in_dv[..],stamp[..],toks_dup[..])==Q4DFlashStatus.shape;
+    supp_bad=supp;supp_bad[0].write_pos=3;
+    #assert q4_dflash_supp_note_tokens(supp_bad[..],16,3,in_dv[..],stamp[..],toks_dup[..])==Q4DFlashStatus.shape;
+}
+
+#test "rank=256 bilinear top-16 candidate selector walk and lossless greedy + stochastic acceptance oracle" {
+    inf32:=1e38f32;inf32=inf32*100.0f32;
+    nan32:=inf32-inf32;
+    inf64:=1e308;inf64=inf64*100.0;
+    nan64:=inf64-inf64;
+
+    // 2 slots, rank=2, top_k=3, vocab=5, anchor=0:
+    // Slot 0 candidates: ids=[1, 2, 3], topk_vals=[1.0, 0.5, 0.5]
+    // pred_cb[0]=[2.0, 1.0], g_proj[0]=[1.0, -1.0] -> p_g=[2.0, -1.0]
+    // succ_cb[1]=[0.0, 1.0] -> dot=-1.0 -> score=0.0
+    // succ_cb[2]=[1.5, 0.5] -> dot=2.5  -> score=3.0 (WIN! chosen=2 -> becomes slot 1's pred!)
+    // succ_cb[3]=[1.5, 0.5] -> dot=2.5  -> score=3.0 (tie with c=1 keeps lower c=1 -> id=2!)
+    // Slot 1 candidates: ids=[3, 4, 1], topk_vals=[0.0, 0.25, 0.5]
+    // pred_cb[2]=[-1.0, 2.0], g_proj[1]=[0.5, 1.0] -> p_g=[-0.5, 2.0]
+    // succ_cb[3]=[2.0, 0.5] -> dot=0.0  -> score=0.0
+    // succ_cb[4]=[-2.0, 1.0] -> dot=3.0 -> score=3.25 (WIN! chosen=4; note if pred had stayed 0, p_g=[1,1], succ[3]=2.5 > succ[4]=-1 -> proves pred chain!)
+    topk_vals:=[6]f32.[1.0f32,0.5f32,0.5f32, 0.0f32,0.25f32,0.5f32];
+    topk_ids:=[6]s32.[1,2,3, 3,4,1];
+    g_proj:=[4]f32.[1.0f32,-1.0f32, 0.5f32,1.0f32];
+    pred_f:=[10]f32.[2.0f32,1.0f32, 0.0f32,0.0f32, -1.0f32,2.0f32, 0.0f32,0.0f32, 0.0f32,0.0f32];
+    succ_f:=[10]f32.[0.0f32,0.0f32, 0.0f32,1.0f32, 1.5f32,0.5f32, 1.5f32,0.5f32, -2.0f32,1.0f32];
+    pred_cb:[10]u16;succ_cb:[10]u16;
+    for i:0..<10 {pred_cb[i]=q4_df_f32_to_bf16(pred_f[i]);succ_cb[i]=q4_df_f32_to_bf16(succ_f[i]);}
+    u_zero:=[2]f64.[0.0,0.0];
+    d_ids:[6]s32;d_probs:[6]f32;
+
+    sel_g:=q4_dflash_select_candidates(2,2,3,5,0,0.0f32,topk_vals[..],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[..],u_zero[..],d_ids[..],d_probs[..]);
+    #assert sel_g.status==Q4DFlashStatus.ok && sel_g.count==2;
+    #assert sel_g.drafts[0]==2 && sel_g.chosen_idx[0]==1;
+    #assert sel_g.drafts[1]==4 && sel_g.chosen_idx[1]==1;
+
+    // Sampled mode (`temperature = 2.0f32`): populates normalized `dist_ids` + `dist_probs` and draws via `u_draws`:
+    u_hi:=[2]f64.[0.999,0.0];
+    sel_s:=q4_dflash_select_candidates(2,2,3,5,0,2.0f32,topk_vals[..],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[..],u_hi[..],d_ids[..],d_probs[..]);
+    #assert sel_s.status==Q4DFlashStatus.ok && sel_s.chosen_idx[0]==2 && sel_s.drafts[0]==3 && sel_s.chosen_idx[1]==0;
+    #assert d_ids[0]==1 && d_ids[1]==2 && d_ids[2]==3;
+    // Slot 0 scores = [0.0, 3.0, 3.0], max_s = 3.0, T = 2.0 -> exp([-1.5, 0.0, 0.0]):
+    w_p0:=exp(-1.5f32)/(exp(-1.5f32)+2.0f32);
+    #assert abs(d_probs[0]-w_p0)<1e-6f32 && abs((d_probs[0]+d_probs[1]+d_probs[2])-1.0f32)<1e-6f32;
+    #assert abs((d_probs[3]+d_probs[4]+d_probs[5])-1.0f32)<1e-6f32;
+    // Exact cdf boundary u == d_probs[0] picks c=1 (not c=0 and not fallback c=2!):
+    u_bd:=[2]f64.[f64(d_probs[0]),0.0];
+    sel_bd:=q4_dflash_select_candidates(2,2,3,5,0,2.0f32,topk_vals[..],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[..],u_bd[..],d_ids[..],d_probs[..]);
+    #assert sel_bd.chosen_idx[0]==1 && sel_bd.drafts[0]==2;
+
+    // Single-slot c=0 winner (both greedy & sampled max_s at c=0) + pred*g_proj multiplication + 1/7/256/16 boundaries:
+    tv1:=[2]f32.[5.0f32,0.0f32];ti1:=[2]s32.[0,1];gp1:=[2]f32.[4.0f32,0.0f32];
+    pcb1:=[4]u16.[q4_df_f32_to_bf16(2.0f32),q4_df_f32_to_bf16(3.0f32),0,0];
+    scb1:=[4]u16.[0,q4_df_f32_to_bf16(10.0f32),0,q4_df_f32_to_bf16(10.0f32)]; // if * -> +, pg[1]=3 -> dot=30; with *, pg[1]=0 -> dot=0!
+    u1z:=[1]f64.[0.0];di1_o:[2]s32;dp1_o:[2]f32;
+    sg0:=q4_dflash_select_candidates(1,2,2,2,0,0.0f32,tv1[..],ti1[..],gp1[..],pcb1[..],scb1[..],u1z[..],di1_o[..],dp1_o[..]);
+    #assert sg0.status==Q4DFlashStatus.ok && sg0.chosen_idx[0]==0 && sg0.drafts[0]==0;
+    ss0:=q4_dflash_select_candidates(1,2,2,2,0,2.0f32,tv1[..],ti1[..],gp1[..],pcb1[..],scb1[..],u1z[..],di1_o[..],dp1_o[..]);
+    #assert ss0.status==Q4DFlashStatus.ok && ss0.chosen_idx[0]==0 && abs(dp1_o[0]-(1.0f32/(1.0f32+exp(-2.5f32))))<1e-6f32;
+    // Large-magnitude logits [200, 0] and [0, 200] verify overflow-free max_s shift at c=0 and c=1:
+    tv_hi0:=[2]f32.[200.0f32,0.0f32];tv_hi1:=[2]f32.[0.0f32,200.0f32];z_cb:=[4]u16.[0,0,0,0];
+    #assert q4_dflash_select_candidates(1,2,2,2,0,1.0f32,tv_hi0[..],ti1[..],gp1[..],z_cb[..],z_cb[..],u1z[..],di1_o[..],dp1_o[..]).status==Q4DFlashStatus.ok && dp1_o[0]==1.0f32;
+    #assert q4_dflash_select_candidates(1,2,2,2,0,1.0f32,tv_hi1[..],ti1[..],gp1[..],z_cb[..],z_cb[..],u1z[..],di1_o[..],dp1_o[..]).status==Q4DFlashStatus.ok && dp1_o[1]==1.0f32;
+    #assert q4_dflash_select_candidates(1,1,1,1,0,0.0f32,tv1[..],ti1[..],gp1[..],pcb1[..],scb1[..],u1z[..],di1_o[..],dp1_o[..]).status==Q4DFlashStatus.ok;
+    #assert q4_dflash_select_candidates(7,1,1,1,0,0.0f32,tv1[..],ti1[..],gp1[..],pcb1[..],scb1[..],u1z[..],di1_o[..],dp1_o[..]).status==Q4DFlashStatus.capacity;
+    #assert q4_dflash_select_candidates(1,256,1,1,0,0.0f32,tv1[..],ti1[..],gp1[..],pcb1[..],scb1[..],u1z[..],di1_o[..],dp1_o[..]).status==Q4DFlashStatus.capacity;
+    #assert q4_dflash_select_candidates(1,1,16,1,0,0.0f32,tv1[..],ti1[..],gp1[..],pcb1[..],scb1[..],u1z[..],di1_o[..],dp1_o[..]).status==Q4DFlashStatus.capacity;
+    gp8:[8]f32;tv3:=[3]f32.[0.0f32,0.0f32,0.0f32];ti3:=[3]s32.[0,0,0];
+    #assert q4_dflash_select_candidates(3,3,1,1,0,0.0f32,tv3[..],ti3[..],gp8[..],pcb1[..],scb1[..],u1z[..],di1_o[..],dp1_o[..]).status==Q4DFlashStatus.capacity;
+
+    // Selector refusals:
+    #assert q4_dflash_select_candidates(0,2,3,5,0,0.0f32,topk_vals[..],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[..],u_zero[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_select_candidates(8,2,3,5,0,0.0f32,topk_vals[..],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[..],u_zero[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_select_candidates(2,0,3,5,0,0.0f32,topk_vals[..],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[..],u_zero[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_select_candidates(2,257,3,5,0,0.0f32,topk_vals[..],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[..],u_zero[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_select_candidates(2,2,0,5,0,0.0f32,topk_vals[..],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[..],u_zero[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_select_candidates(2,2,17,5,0,0.0f32,topk_vals[..],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[..],u_zero[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_select_candidates(2,2,3,0,0,0.0f32,topk_vals[..],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[..],u_zero[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_select_candidates(2,2,3,5,-1,0.0f32,topk_vals[..],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[..],u_zero[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.token_range;
+    #assert q4_dflash_select_candidates(2,2,3,5,5,0.0f32,topk_vals[..],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[..],u_zero[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.token_range;
+    #assert q4_dflash_select_candidates(2,2,3,5,0,nan32,topk_vals[..],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[..],u_zero[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.number;
+    #assert q4_dflash_select_candidates(2,2,3,5,0,0.0f32,topk_vals[0..<5],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[..],u_zero[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.capacity;
+    #assert q4_dflash_select_candidates(2,2,3,5,0,0.0f32,topk_vals[..],topk_ids[0..<5],g_proj[..],pred_cb[..],succ_cb[..],u_zero[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.capacity;
+    #assert q4_dflash_select_candidates(2,2,3,5,0,0.0f32,topk_vals[..],topk_ids[..],g_proj[0..<3],pred_cb[..],succ_cb[..],u_zero[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.capacity;
+    #assert q4_dflash_select_candidates(2,2,3,5,0,0.0f32,topk_vals[..],topk_ids[..],g_proj[..],pred_cb[0..<9],succ_cb[..],u_zero[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.capacity;
+    #assert q4_dflash_select_candidates(2,2,3,5,0,0.0f32,topk_vals[..],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[0..<9],u_zero[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.capacity;
+    #assert q4_dflash_select_candidates(2,2,3,5,0,1.0f32,topk_vals[..],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[..],u_zero[0..<1],d_ids[..],d_probs[..]).status==Q4DFlashStatus.capacity;
+    #assert q4_dflash_select_candidates(2,2,3,5,0,1.0f32,topk_vals[..],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[..],u_zero[..],d_ids[0..<5],d_probs[..]).status==Q4DFlashStatus.capacity;
+    #assert q4_dflash_select_candidates(2,2,3,5,0,1.0f32,topk_vals[..],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[..],u_zero[..],d_ids[..],d_probs[0..<5]).status==Q4DFlashStatus.capacity;
+    bad_ids:=topk_ids;bad_ids[5]=5;
+    #assert q4_dflash_select_candidates(2,2,3,5,0,0.0f32,topk_vals[..],bad_ids[..],g_proj[..],pred_cb[..],succ_cb[..],u_zero[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.token_range;
+    bad_ids=topk_ids;bad_ids[0]=-1;
+    #assert q4_dflash_select_candidates(2,2,3,5,0,0.0f32,topk_vals[..],bad_ids[..],g_proj[..],pred_cb[..],succ_cb[..],u_zero[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.token_range;
+    bad_vals:=topk_vals;bad_vals[0]=inf32;
+    #assert q4_dflash_select_candidates(2,2,3,5,0,0.0f32,bad_vals[..],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[..],u_zero[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.number;
+    bad_g:=g_proj;bad_g[0]=nan32;
+    #assert q4_dflash_select_candidates(2,2,3,5,0,0.0f32,topk_vals[..],topk_ids[..],bad_g[..],pred_cb[..],succ_cb[..],u_zero[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.number;
+    bad_u:=[2]f64.[0.5,1.0];
+    #assert q4_dflash_select_candidates(2,2,3,5,0,1.0f32,topk_vals[..],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[..],bad_u[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.number;
+    bad_u=[2]f64.[-0.1,0.5];
+    #assert q4_dflash_select_candidates(2,2,3,5,0,1.0f32,topk_vals[..],topk_ids[..],g_proj[..],pred_cb[..],succ_cb[..],bad_u[..],d_ids[..],d_probs[..]).status==Q4DFlashStatus.number;
+
+    // Greedy verify (K=7 full block, partial accept & full accept):
+    dr7:=[7]s32.[10,20,30,40,50,60,70];
+    tg_all:=[8]s32.[10,20,30,40,50,60,70,99];
+    vg_all:=q4_dflash_verify_greedy(7,100,dr7[..],tg_all[..]);
+    #assert vg_all.status==Q4DFlashStatus.ok && vg_all.accepted_count==7 && vg_all.committed_count==8 && vg_all.bonus_token==99;
+    #assert vg_all.committed_tokens[6]==70 && vg_all.committed_tokens[7]==99 && vg_all.accept_probs[0]==1.0 && vg_all.accept_probs[6]==1.0;
+    d1z:=[1]s32.[0];t1z:=[2]s32.[0,0];
+    #assert q4_dflash_verify_greedy(1,1,d1z[..],t1z[..]).status==Q4DFlashStatus.ok;
+
+    tg_mid:=[8]s32.[10,20,30,41,50,60,70,99];
+    vg_mid:=q4_dflash_verify_greedy(7,100,dr7[..],tg_mid[..]);
+    #assert vg_mid.status==Q4DFlashStatus.ok && vg_mid.accepted_count==3 && vg_mid.committed_count==4 && vg_mid.bonus_token==41;
+    #assert vg_mid.committed_tokens[0]==10 && vg_mid.committed_tokens[2]==30 && vg_mid.committed_tokens[3]==41;
+
+    #assert q4_dflash_verify_greedy(0,100,dr7[..],tg_all[..]).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_verify_greedy(8,100,dr7[..],tg_all[..]).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_verify_greedy(7,0,dr7[..],tg_all[..]).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_verify_greedy(7,100,dr7[0..<6],tg_all[..]).status==Q4DFlashStatus.capacity;
+    #assert q4_dflash_verify_greedy(7,100,dr7[..],tg_all[0..<7]).status==Q4DFlashStatus.capacity;
+    dr_bad:=dr7;dr_bad[6]=100;
+    #assert q4_dflash_verify_greedy(7,100,dr_bad[..],tg_all[..]).status==Q4DFlashStatus.token_range;
+    dr_bad=dr7;dr_bad[0]=-1;
+    #assert q4_dflash_verify_greedy(7,100,dr_bad[..],tg_all[..]).status==Q4DFlashStatus.token_range;
+    tg_bad:=tg_all;tg_bad[0]=-1;
+    #assert q4_dflash_verify_greedy(7,100,dr7[..],tg_bad[..]).status==Q4DFlashStatus.token_range;
+    tg_bad=tg_all;tg_bad[7]=100;
+    #assert q4_dflash_verify_greedy(7,100,dr7[..],tg_bad[..]).status==Q4DFlashStatus.token_range;
+
+    // Stochastic verify: test accept, residual rejection, identical p==q fallback, and one-hot lookup mode:
+    dr2:=[2]s32.[1,2];
+    di2:=[4]s32.[1,2, 2,0];
+    dp2:=[4]f32.[0.75f32,0.25f32, 0.5f32,0.5f32];
+    pt3:=[12]f32.[
+        0.125f32,0.375f32,0.25f32,0.25f32, // slot 0: p(1)=0.375, q(1)=0.75 -> ap=0.5 exact!
+        0.25f32,0.125f32,0.5f32,0.125f32,  // slot 1: p(2)=0.5, q(2)=0.5 -> ap=1.0 exact!
+        0.125f32,0.25f32,0.125f32,0.5f32   // dyadic bonus row: 0.0->0, 0.125->1, 0.375->2, 0.5->3
+    ];
+    ua_pass:=[2]f64.[0.49,0.99];
+    vs_all:=q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp2[..],pt3[..],ua_pass[..],0.5,1e-12);
+    #assert vs_all.status==Q4DFlashStatus.ok && vs_all.accepted_count==2 && vs_all.committed_count==3 && vs_all.bonus_token==3;
+    #assert vs_all.committed_tokens[0]==1 && vs_all.committed_tokens[1]==2 && vs_all.committed_tokens[2]==3;
+    #assert abs(vs_all.accept_probs[0]-0.5)<1e-6 && abs(vs_all.accept_probs[1]-1.0)<1e-6;
+    // Bonus CDF boundary on dyadic row 2 [0.125, 0.25, 0.125, 0.5]: u_sample=0.0->0, 0.125->1, 0.375->2:
+    #assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp2[..],pt3[..],ua_pass[..],0.0,1e-12).bonus_token==0;
+    #assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp2[..],pt3[..],ua_pass[..],0.125,1e-12).bonus_token==1;
+    #assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp2[..],pt3[..],ua_pass[..],0.375,1e-12).bonus_token==2;
+
+    // Unnormalized dist_probs ([1.5, 0.5, 1.0, 0.0]) AND unnormalized p_target (row sum = 2.0):
+    dp2_u:=[4]f32.[1.5f32,0.5f32, 1.0f32,0.0f32];
+    pt3_u:=[12]f32.[0.25f32,0.75f32,0.5f32,0.5f32, 0.5f32,0.25f32,1.0f32,0.25f32, 0.25f32,0.5f32,0.25f32,1.0f32];
+    ua_part:=[2]f64.[0.49,0.50]; // slot 1: p(2)=0.5, q(2)=1.0 -> ap=0.50 -> u=0.50 rejects! Residual [0.25, 0.125, 0.0, 0.125] sum=0.5:
+    vs_p0:=q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp2_u[..],pt3_u[..],ua_part[..],0.49,1e-12);
+    #assert vs_p0.status==Q4DFlashStatus.ok && vs_p0.accepted_count==1 && vs_p0.committed_count==2;
+    #assert vs_p0.committed_tokens[0]==1 && vs_p0.committed_tokens[1]==0 && vs_p0.bonus_token==0;
+    // Exact residual CDF boundary target == acc == 0.25 at u_sample = 0.50 picks token 1:
+    vs_pb:=q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp2_u[..],pt3[..],ua_part[..],0.50,1e-12);
+    #assert vs_pb.bonus_token==1 && vs_pb.committed_tokens[1]==1;
+
+    // Reject at slot 0 (`u_accept[0] = 0.50 >= ap = 0.50`): residual max(0, p - q) = [0.125, 0.0, 0.0, 0.25], sum=0.375 -> u_sample=0.6 picks token 3:
+    ua_rej:=[2]f64.[0.50,0.0];
+    vs_rej:=q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp2[..],pt3[..],ua_rej[..],0.6,1e-12);
+    #assert vs_rej.status==Q4DFlashStatus.ok && vs_rej.accepted_count==0 && vs_rej.committed_count==1 && vs_rej.bonus_token==3 && vs_rej.committed_tokens[0]==3 && !vs_rej.used_residual_fallback;
+
+    // Identical p == q fallback at slot 1 (tests r_off + v, u_sample == 0.0 -> 0, exact boundary u_sample == 0.25 -> 1):
+    dr_fb2:=[2]s32.[0,1];
+    di_fb2:=[4]s32.[0,1, 0,1];
+    dp_fb2:=[4]f32.[0.5f32,0.5f32, 0.25f32,0.75f32];
+    pt_fb2:=[9]f32.[0.5f32,0.5f32,0.0f32, 0.25f32,0.75f32,0.0f32, 1.0f32,0.0f32,0.0f32];
+    ua_fb2:=[2]f64.[0.0,0.99];
+    fb_lo:=q4_dflash_verify_stochastic(2,2,3,dr_fb2[..],true,di_fb2[..],dp_fb2[..],pt_fb2[..],ua_fb2[..],0.0,0.8);
+    #assert fb_lo.status==Q4DFlashStatus.ok && fb_lo.accepted_count==1 && fb_lo.used_residual_fallback && fb_lo.bonus_token==0;
+    fb_bd:=q4_dflash_verify_stochastic(2,2,3,dr_fb2[..],true,di_fb2[..],dp_fb2[..],pt_fb2[..],ua_fb2[..],0.25,0.8);
+    #assert fb_bd.bonus_token==1;
+    fb_hi:=q4_dflash_verify_stochastic(1,2,3,dr_fb2[0..<1],true,di_fb2[0..<2],dp_fb2[0..<2],pt_fb2[..],ua_fb2[1..<2],0.75,0.8);
+    #assert fb_hi.accepted_count==0 && fb_hi.used_residual_fallback && fb_hi.bonus_token==1;
+
+    // One-hot mode (`has_selector_dist = false`, e.g. PromptLookup): q(draft)=1.0, so ap = p(draft):
+    vs_oh:=q4_dflash_verify_stochastic(2,0,4,dr2[..],false,di2[0..<0],dp2[0..<0],pt3[..],ua_rej[..],0.1,1e-12);
+    #assert vs_oh.status==Q4DFlashStatus.ok && vs_oh.accepted_count==0 && abs(vs_oh.accept_probs[0]-0.375)<1e-6 && vs_oh.bonus_token==0;
+
+    // Stochastic boundary & refusal coverage:
+    p1v:=[2]f32.[1.0f32,1.0f32];i1v:=[1]s32.[0];q1v:=[1]f32.[1.0f32];u1v:=[1]f64.[0.0];
+    #assert q4_dflash_verify_stochastic(1,1,1,i1v[..],true,i1v[..],q1v[..],p1v[..],u1v[..],0.0,1e-12).status==Q4DFlashStatus.ok;
+    #assert q4_dflash_verify_stochastic(7,1,1,i1v[..],true,i1v[..],q1v[..],p1v[..],u1v[..],0.0,1e-12).status==Q4DFlashStatus.capacity;
+    #assert q4_dflash_verify_stochastic(1,16,1,i1v[..],true,i1v[..],q1v[..],p1v[..],u1v[..],0.0,1e-12).status==Q4DFlashStatus.capacity;
+    #assert q4_dflash_verify_stochastic(0,2,4,dr2[..],true,di2[..],dp2[..],pt3[..],ua_pass[..],0.5,1e-12).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_verify_stochastic(8,2,4,dr2[..],true,di2[..],dp2[..],pt3[..],ua_pass[..],0.5,1e-12).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_verify_stochastic(2,0,4,dr2[..],true,di2[..],dp2[..],pt3[..],ua_pass[..],0.5,1e-12).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_verify_stochastic(2,17,4,dr2[..],true,di2[..],dp2[..],pt3[..],ua_pass[..],0.5,1e-12).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_verify_stochastic(2,2,0,dr2[..],true,di2[..],dp2[..],pt3[..],ua_pass[..],0.5,1e-12).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_verify_stochastic(2,2,4,dr2[0..<1],true,di2[..],dp2[..],pt3[..],ua_pass[..],0.5,1e-12).status==Q4DFlashStatus.capacity;
+    #assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[0..<3],dp2[..],pt3[..],ua_pass[..],0.5,1e-12).status==Q4DFlashStatus.capacity;
+    #assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp2[0..<3],pt3[..],ua_pass[..],0.5,1e-12).status==Q4DFlashStatus.capacity;
+    #assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp2[..],pt3[0..<11],ua_pass[..],0.5,1e-12).status==Q4DFlashStatus.capacity;
+    #assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp2[..],pt3[..],ua_pass[0..<1],0.5,1e-12).status==Q4DFlashStatus.capacity;
+    #assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp2[..],pt3[..],ua_pass[..],1.0,1e-12).status==Q4DFlashStatus.number;
+    #assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp2[..],pt3[..],ua_pass[..],-0.1,1e-12).status==Q4DFlashStatus.number;
+    #assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp2[..],pt3[..],ua_pass[..],0.5,0.0).status==Q4DFlashStatus.number;
+    #assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp2[..],pt3[..],ua_pass[..],0.5,nan64).status==Q4DFlashStatus.number;
+    dr_s:=dr2;dr_s[0]=-1;#assert q4_dflash_verify_stochastic(2,2,4,dr_s[..],true,di2[..],dp2[..],pt3[..],ua_pass[..],0.5,1e-12).status==Q4DFlashStatus.token_range;
+    dr_s=dr2;dr_s[0]=4;#assert q4_dflash_verify_stochastic(2,2,4,dr_s[..],true,di2[..],dp2[..],pt3[..],ua_pass[..],0.5,1e-12).status==Q4DFlashStatus.token_range;
+    dr_s=dr2;dr_s[0]=3;#assert q4_dflash_verify_stochastic(2,2,4,dr_s[..],true,di2[..],dp2[..],pt3[..],ua_pass[..],0.5,1e-12).status==Q4DFlashStatus.number; // !found_d
+    ua_b:=ua_pass;ua_b[0]=nan64;#assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp2[..],pt3[..],ua_b[..],0.5,1e-12).status==Q4DFlashStatus.number;
+    ua_b=ua_pass;ua_b[0]=-0.1;#assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp2[..],pt3[..],ua_b[..],0.5,1e-12).status==Q4DFlashStatus.number;
+    ua_b=ua_pass;ua_b[0]=1.0;#assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp2[..],pt3[..],ua_b[..],0.5,1e-12).status==Q4DFlashStatus.number;
+    di_b:=di2;di_b[0]=-1;#assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di_b[..],dp2[..],pt3[..],ua_pass[..],0.5,1e-12).status==Q4DFlashStatus.token_range;
+    di_b=di2;di_b[0]=4;#assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di_b[..],dp2[..],pt3[..],ua_pass[..],0.5,1e-12).status==Q4DFlashStatus.token_range;
+    dp_b:=dp2;dp_b[0]=nan32;#assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp_b[..],pt3[..],ua_pass[..],0.5,1e-12).status==Q4DFlashStatus.number;
+    dp_b=dp2;dp_b[0]=-0.1f32;#assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp_b[..],pt3[..],ua_pass[..],0.5,1e-12).status==Q4DFlashStatus.number;
+    dp_b=dp2;dp_b[0]=0.0f32;dp_b[1]=0.0f32;#assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp_b[..],pt3[..],ua_pass[..],0.5,1e-12).status==Q4DFlashStatus.number;
+    pt_b:=pt3;pt_b[0]=nan32;#assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp2[..],pt_b[..],ua_pass[..],0.5,1e-12).status==Q4DFlashStatus.number;
+    pt_b=pt3;pt_b[0]=-0.1f32;#assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp2[..],pt_b[..],ua_pass[..],0.5,1e-12).status==Q4DFlashStatus.number;
+    pt_b=pt3;for v:0..<4 {pt_b[v]=0.0f32;}
+    #assert q4_dflash_verify_stochastic(2,2,4,dr2[..],true,di2[..],dp2[..],pt_b[..],ua_pass[..],0.5,1e-12).status==Q4DFlashStatus.number;
+}
+
+#forall "DFlash2 sparse top-K speculative rejection sampling exactly reproduces target distribution p_0" p0_idx:1..<4, q0_idx:1..<4 {
+    // 3-token vocabulary where selector top-2 holds tokens {0, 1} and token 2 is outside top-2 (q(2) == 0):
+    p0:=0.15*f64(p0_idx);
+    p1:=0.20*f64(4-p0_idx);
+    p2:=1.0-p0-p1;
+    q0:=0.20*f64(q0_idx);
+    q1:=1.0-q0;
+
+    di:=[2]s32.[0,1];
+    dp:=[2]f32.[f32(q0),f32(q1)];
+    pt:=[6]f32.[f32(p0),f32(p1),f32(p2), 0.5f32,0.3f32,0.2f32];
+
+    // Marginal probability of emitting token v in {0, 1, 2} at step 0 across draft draw d in {0, 1} with weight q_d:
+    // Accept probability for draft d is min(1, p_d / q_d); rejection residual is proportional to max(0, p_v - q_v):
+    acc0:=ifx p0/q0<1.0 then p0/q0 else 1.0;
+    acc1:=ifx p1/q1<1.0 then p1/q1 else 1.0;
+    rej_mass:=(1.0-acc0)*q0+(1.0-acc1)*q1;
+
+    r0:=ifx f64(pt[0])-f64(dp[0])>0.0 then f64(pt[0])-f64(dp[0]) else 0.0;
+    r1:=ifx f64(pt[1])-f64(dp[1])>0.0 then f64(pt[1])-f64(dp[1]) else 0.0;
+    r2:=f64(pt[2]);
+    r_sum:=r0+r1+r2;
+
+    // Verify q4_dflash_verify_stochastic acceptance probabilities match acc0 & acc1:
+    d_zero:=[1]s32.[0];d_one:=[1]s32.[1];u_mid:=[1]f64.[0.5];
+    v0:=q4_dflash_verify_stochastic(1,2,3,d_zero[..],true,di[..],dp[..],pt[..],u_mid[..],0.5,1e-12);
+    v1:=q4_dflash_verify_stochastic(1,2,3,d_one[..],true,di[..],dp[..],pt[..],u_mid[..],0.5,1e-12);
+    #assert v0.status==Q4DFlashStatus.ok && v1.status==Q4DFlashStatus.ok;
+    #assert abs(v0.accept_probs[0]-acc0)<1e-6 && abs(v1.accept_probs[0]-acc1)<1e-6;
+
+    emit0:=q0*acc0+(ifx r_sum>0.0 then rej_mass*(r0/r_sum) else 0.0);
+    emit1:=q1*acc1+(ifx r_sum>0.0 then rej_mass*(r1/r_sum) else 0.0);
+    emit2:=ifx r_sum>0.0 then rej_mass*(r2/r_sum) else 0.0;
+    #assert abs(emit0-f64(pt[0]))<1e-6 && abs(emit1-f64(pt[1]))<1e-6 && abs(emit2-f64(pt[2]))<1e-6;
+}
+
+q4_df_f32_finite :: (x:f32)->bool #effects(all) {
+    return ((f32_bits(x)>>23)&255)<255;
+}
+
+q4_df_f64_finite :: (x:f64)->bool #effects(all) {
+    return ((f64_bits(x)>>52)&2047)<2047;
+}
+
+q4_df_pow2_valid :: (cap:int)->bool #effects(all) {
+    if cap<2 || cap>Q4_DFLASH_MAX_RING_CAP {return false;} // mutant: equivalent (at cap == 65537, (cap & (cap - 1)) != 0 also returns false)
+    return (cap&(cap-1))==0; // mutant: equivalent (for cap >= 2: odd cap has LSB 1 in both cap and cap-2; even cap=2m gives 2*(m&(m-1)))
+}
+
+q4_df_f32_to_bf16 :: (x:f32)->u16 #export_c #effects(all) {
+    bits:=f32_bits(x);
+    if (bits&0x7fffffff)>0x7f800000 {return 0x7fc0;}
+    round_bias:u32=0x7fff+((bits>>16)&1);
+    return cast,trunc(u16)(add_wrap(bits,round_bias)>>16);
+}
+
+q4_df_bf16_to_f32 :: (h:u16)->f32 #export_c #effects(all) {
+    return f32_from_bits(cast(u32)h<<16);
+}
+
+q4_dflash_config_35b_a3b :: ()->Q4DFlashConfig #export_c #effects(all) {
+    return Q4DFlashConfig.{
+        hidden_size=Q4_DFLASH_HIDDEN,
+        num_layers=Q4_DFLASH_LAYERS,
+        intermediate_size=Q4_DFLASH_INTERMEDIATE,
+        num_q_heads=Q4_DFLASH_Q_HEADS,
+        num_kv_heads=Q4_DFLASH_KV_HEADS,
+        head_dim=Q4_DFLASH_HEAD_DIM,
+        sliding_window=Q4_DFLASH_SLIDING_WINDOW,
+        ring_capacity=Q4_DFLASH_RING_CAP,
+        block_size=Q4_DFLASH_BLOCK_SIZE,
+        mask_token_id=Q4_DFLASH_MASK_TOKEN_ID,
+        conv_kernel_size=Q4_DFLASH_CONV_TAPS,
+        conv_group_size=Q4_DFLASH_CONV_GROUP_SIZE,
+        selector_rank=Q4_DFLASH_SELECTOR_RANK,
+        selector_top_k=Q4_DFLASH_SELECTOR_TOPK,
+        rms_norm_eps=1e-6f32,
+        rope_theta=Q4_DFLASH_ROPE_THETA,
+        rope_neox_style=true,
+        is_causal=true,
+        target_layer_ids=Q4_DFLASH_TARGET_LAYERS
+    };
+}
+
+q4_dflash_admit_config :: (
+    cfg:Q4DFlashConfig,
+    trunk_layers:int,
+    vocab_size:int
+)->Q4DFlashStatus #export_c #effects(all) {
+    if cfg.hidden_size!=Q4_DFLASH_HIDDEN ||
+       cfg.num_layers!=Q4_DFLASH_LAYERS ||
+       cfg.intermediate_size!=Q4_DFLASH_INTERMEDIATE ||
+       cfg.num_q_heads!=Q4_DFLASH_Q_HEADS ||
+       cfg.num_kv_heads!=Q4_DFLASH_KV_HEADS ||
+       cfg.head_dim!=Q4_DFLASH_HEAD_DIM ||
+       cfg.block_size!=Q4_DFLASH_BLOCK_SIZE ||
+       cfg.conv_kernel_size!=Q4_DFLASH_CONV_TAPS ||
+       cfg.conv_group_size!=Q4_DFLASH_CONV_GROUP_SIZE ||
+       cfg.selector_rank!=Q4_DFLASH_SELECTOR_RANK ||
+       cfg.selector_top_k!=Q4_DFLASH_SELECTOR_TOPK ||
+       trunk_layers<=Q4_DFLASH_NUM_TAPS ||
+       vocab_size<1 ||
+       !q4_df_pow2_valid(cfg.ring_capacity) ||
+       cfg.sliding_window<1 ||
+       cfg.sliding_window>cfg.ring_capacity {
+        return Q4DFlashStatus.shape;
+    }
+    if cfg.mask_token_id<0 || cfg.mask_token_id>=vocab_size {
+        return Q4DFlashStatus.token_range;
+    }
+    if !q4_df_f32_finite(cfg.rms_norm_eps) || cfg.rms_norm_eps<=0.0f32 {
+        return Q4DFlashStatus.number;
+    }
+    if !cfg.rope_neox_style || !q4_df_f64_finite(cfg.rope_theta) ||
+       abs(cfg.rope_theta-Q4_DFLASH_ROPE_THETA)>1.0 {
+        return Q4DFlashStatus.rope;
+    }
+    for i:0..<Q4_DFLASH_NUM_TAPS {
+        tid:=int(cfg.target_layer_ids[i]);
+        if tid<0 || tid+1>=trunk_layers {
+            return Q4DFlashStatus.tap_layers;
+        }
+        if i>0 && tid<=int(cfg.target_layer_ids[i-1]) {
+            return Q4DFlashStatus.tap_layers;
+        }
+    }
+    return Q4DFlashStatus.ok;
+}
+
+q4_dflash_tap_slot_for_layer :: (cfg:Q4DFlashConfig,trunk_layer:int)->int #export_c #effects(all) {
+    if trunk_layer<0 {return -1;}
+    for s:0..<Q4_DFLASH_NUM_TAPS {
+        if int(cfg.target_layer_ids[s])+1==trunk_layer {
+            return s;
+        }
+    }
+    return -1;
+}
+
+q4_dflash_ring_slot :: (pos:int,ring_cap:int)->int #export_c #effects(all) {
+    if pos<0 || !q4_df_pow2_valid(ring_cap) {
+        return -1;
+    }
+    return pos&(ring_cap-1);
+}
+
+q4_dflash_swa_span :: (
+    frontier:int,
+    min_valid_pos:int,
+    q_idx:int,
+    block_size:int,
+    sliding_window:int,
+    is_causal:bool
+)->Q4DFlashSwaSpan #export_c #effects(all) {
+    if frontier<0 || min_valid_pos<0 || min_valid_pos>frontier ||
+       block_size<1 || block_size>16 || q_idx<0 || q_idx>=block_size || sliding_window<1 {
+        return Q4DFlashSwaSpan.{status=Q4DFlashStatus.shape};
+    }
+    p_q:=frontier+q_idx;
+    raw_lo:=p_q-(sliding_window-1);
+    lo0:=ifx raw_lo>0 then raw_lo else 0; // mutant: equivalent (raw_lo == 0 yields 0 in both branches)
+    lo_pos:=ifx lo0>min_valid_pos then lo0 else min_valid_pos; // mutant: equivalent (lo0 == min_valid_pos yields min_valid_pos in both branches)
+    hi_pos:=ifx is_causal then p_q else frontier+block_size-1;
+    ctx_count:=ifx lo_pos<frontier then frontier-lo_pos else 0; // mutant: equivalent (lo_pos == frontier yields 0 in both branches)
+    blk_lo:=ifx lo_pos>frontier then lo_pos else frontier; // mutant: equivalent (lo_pos == frontier yields frontier in both branches)
+    blk_count:=hi_pos-blk_lo+1;
+    return Q4DFlashSwaSpan.{
+        status=Q4DFlashStatus.ok,
+        p_q=p_q,
+        lo_pos=lo_pos,
+        hi_pos=hi_pos,
+        ctx_count=ctx_count,
+        blk_count=blk_count
+    };
+}
+
+q4_dflash_key_visible :: (
+    frontier:int,
+    min_valid_pos:int,
+    q_idx:int,
+    key_pos:int,
+    block_size:int,
+    sliding_window:int,
+    is_causal:bool
+)->bool #export_c #effects(all) {
+    sp:=q4_dflash_swa_span(frontier,min_valid_pos,q_idx,block_size,sliding_window,is_causal);
+    if sp.status!=Q4DFlashStatus.ok {return false;}
+    return key_pos>=sp.lo_pos && key_pos<=sp.hi_pos;
+}
+
+q4_dflash_conv_prepare_ref :: (
+    batch:int,
+    hidden:int,
+    group_size:int,
+    x_bf16:[]u16,
+    proj_bf16:[]u16,
+    base_kernel_bf16:[]u16,
+    y_out_bf16:[]u16
+)->Q4DFlashStatus #export_c #effects(all) {
+    if batch<1 || batch>16 || hidden<1 || hidden>Q4_DFLASH_MAX_DIM ||
+       group_size<1 || hidden%group_size!=0 {
+        return Q4DFlashStatus.shape;
+    }
+    groups:=hidden/group_size;
+    proj_stride:=4*groups;
+    need_x:=batch*hidden;
+    need_p:=batch*proj_stride;
+    need_b:=4*hidden;
+    if x_bf16.count<need_x || proj_bf16.count<need_p ||
+       base_kernel_bf16.count<need_b || y_out_bf16.count<need_x {
+        return Q4DFlashStatus.capacity;
+    }
+    for t:0..<batch {
+        p_off:=t*proj_stride;
+        x_off:=t*hidden;
+        for ch:0..<hidden {
+            g:=ch/group_size;
+            d0:=q4_df_bf16_to_f32(proj_bf16[p_off+g]);
+            b0:=q4_df_bf16_to_f32(base_kernel_bf16[ch]);
+            acc:=(b0+d0)*q4_df_bf16_to_f32(x_bf16[x_off+ch]);
+            if t>=1 {
+                d1:=q4_df_bf16_to_f32(proj_bf16[p_off+groups+g]);
+                b1:=q4_df_bf16_to_f32(base_kernel_bf16[hidden+ch]);
+                acc+=(b1+d1)*q4_df_bf16_to_f32(x_bf16[(t-1)*hidden+ch]);
+            }
+            y_out_bf16[x_off+ch]=q4_df_f32_to_bf16(acc);
+        }
+    }
+    return Q4DFlashStatus.ok;
+}
+
+q4_dflash_conv_finish_rmsnorm_ref :: (
+    batch:int,
+    hidden:int,
+    group_size:int,
+    norm_start_row:int,
+    eps:f32,
+    sub_out_bf16:[]u16,
+    proj_bf16:[]u16,
+    base_kernel_bf16:[]u16,
+    residual_inout_bf16:[]u16,
+    norm_w_bf16:[]u16,
+    norm_out_bf16:[]u16
+)->Q4DFlashStatus #export_c #effects(all) {
+    if batch<1 || batch>16 || hidden<1 || hidden>Q4_DFLASH_MAX_DIM ||
+       group_size<1 || hidden%group_size!=0 ||
+       norm_start_row<0 || norm_start_row>batch {
+        return Q4DFlashStatus.shape;
+    }
+    if !q4_df_f32_finite(eps) || eps<=0.0f32 {
+        return Q4DFlashStatus.number;
+    }
+    groups:=hidden/group_size;
+    proj_stride:=4*groups;
+    need_x:=batch*hidden;
+    need_p:=batch*proj_stride;
+    need_b:=4*hidden;
+    need_norm:=(batch-norm_start_row)*hidden;
+    if sub_out_bf16.count<need_x || proj_bf16.count<need_p ||
+       base_kernel_bf16.count<need_b || residual_inout_bf16.count<need_x ||
+       norm_w_bf16.count<hidden || norm_out_bf16.count<need_norm {
+        return Q4DFlashStatus.capacity;
+    }
+    inv_h:=1.0f32/f32(hidden);
+    for t:0..<batch {
+        p_off:=t*proj_stride;
+        x_off:=t*hidden;
+        ss:f32=0.0f32;
+        for ch:0..<hidden {
+            g:=ch/group_size;
+            d0:=q4_df_bf16_to_f32(proj_bf16[p_off+2*groups+g]);
+            b0:=q4_df_bf16_to_f32(base_kernel_bf16[2*hidden+ch]);
+            acc:=(b0+d0)*q4_df_bf16_to_f32(sub_out_bf16[x_off+ch]);
+            if t>=1 {
+                d1:=q4_df_bf16_to_f32(proj_bf16[p_off+3*groups+g]);
+                b1:=q4_df_bf16_to_f32(base_kernel_bf16[3*hidden+ch]);
+                acc+=(b1+d1)*q4_df_bf16_to_f32(sub_out_bf16[(t-1)*hidden+ch]);
+            }
+            conv_bf16:=q4_df_bf16_to_f32(q4_df_f32_to_bf16(acc));
+            sum:=conv_bf16+q4_df_bf16_to_f32(residual_inout_bf16[x_off+ch]);
+            sb:=q4_df_f32_to_bf16(sum);
+            residual_inout_bf16[x_off+ch]=sb;
+            sv:=q4_df_bf16_to_f32(sb);
+            ss+=sv*sv;
+        }
+        if t>=norm_start_row {
+            rstd:=1.0f32/sqrt(ss*inv_h+eps);
+            n_off:=(t-norm_start_row)*hidden;
+            for ch:0..<hidden {
+                sv:=q4_df_bf16_to_f32(residual_inout_bf16[x_off+ch]);
+                nw:=q4_df_bf16_to_f32(norm_w_bf16[ch]);
+                norm_out_bf16[n_off+ch]=q4_df_f32_to_bf16(sv*rstd*nw);
+            }
+        }
+    }
+    return Q4DFlashStatus.ok;
+}
+
+q4_dflash_supp_reset :: (
+    supp:[]DfSupplement,
+    vocab_size:int,
+    stamp:[]u32
+)->Q4DFlashStatus #export_c #effects(all) {
+    if vocab_size<1 {
+        return Q4DFlashStatus.shape;
+    }
+    if supp.count<1 || stamp.count<vocab_size {
+        return Q4DFlashStatus.capacity;
+    }
+    next_ep:u32=add_wrap(supp[0].epoch,1);
+    if next_ep==0 {
+        for v:0..<vocab_size {
+            stamp[v]=0;
+        }
+        next_ep=1;
+    }
+    supp[0].count=0;
+    supp[0].write_pos=0;
+    supp[0].epoch=next_ep;
+    supp[0].dirty=true;
+    return Q4DFlashStatus.ok;
+}
+
+q4_dflash_supp_note_tokens :: (
+    supp:[]DfSupplement,
+    vocab_size:int,
+    max_supp:int,
+    in_dvocab:[]u8,
+    stamp:[]u32,
+    tokens:[]s32
+)->Q4DFlashStatus #export_c #effects(all) {
+    if vocab_size<1 || max_supp<1 || max_supp>Q4_DFLASH_MAX_SUPPLEMENT {
+        return Q4DFlashStatus.shape;
+    }
+    if supp.count<1 || in_dvocab.count<vocab_size || stamp.count<vocab_size {
+        return Q4DFlashStatus.capacity;
+    }
+    if supp[0].epoch==0 || supp[0].count<0 || supp[0].count>max_supp ||
+       supp[0].write_pos<0 || supp[0].write_pos>=max_supp {
+        return Q4DFlashStatus.shape;
+    }
+    ep:=supp[0].epoch;
+    for i:0..<tokens.count {
+        tok:=int(tokens[i]);
+        if tok>=0 && tok<vocab_size && in_dvocab[tok]==0 && stamp[tok]!=ep {
+            if supp[0].count<max_supp {
+                supp[0].ids[supp[0].count]=cast(s32)tok;
+                supp[0].count+=1;
+            } else {
+                wp:=supp[0].write_pos;
+                old_tok:=int(supp[0].ids[wp]);
+                if old_tok>=0 && old_tok<vocab_size { // mutant: equivalent (all stored ids lie in [0, vocab_size))
+                    stamp[old_tok]=0;
+                }
+                supp[0].ids[wp]=cast(s32)tok;
+                supp[0].write_pos=(wp+1)%max_supp;
+            }
+            stamp[tok]=ep;
+            supp[0].dirty=true;
+        }
+    }
+    return Q4DFlashStatus.ok;
+}
+
+q4_dflash_select_candidates :: (
+    slots:int,
+    rank:int,
+    top_k:int,
+    vocab_size:int,
+    anchor_tok:int,
+    temperature:f32,
+    topk_vals:[]f32,
+    topk_ids:[]s32,
+    g_proj:[]f32,
+    pred_cb_bf16:[]u16,
+    succ_cb_bf16:[]u16,
+    u_draws:[]f64,
+    dist_ids_out:[]s32,
+    dist_probs_out:[]f32
+)->Q4DFlashSelectResult #export_c #effects(all) {
+    if slots<1 || slots>Q4_DFLASH_DRAFT_SLOTS ||
+       rank<1 || rank>Q4_DFLASH_SELECTOR_RANK ||
+       top_k<1 || top_k>Q4_DFLASH_SELECTOR_TOPK ||
+       vocab_size<1 {
+        return Q4DFlashSelectResult.{status=Q4DFlashStatus.shape};
+    }
+    if anchor_tok<0 || anchor_tok>=vocab_size {
+        return Q4DFlashSelectResult.{status=Q4DFlashStatus.token_range};
+    }
+    if !q4_df_f32_finite(temperature) {
+        return Q4DFlashSelectResult.{status=Q4DFlashStatus.number};
+    }
+    greedy:=temperature<=0.0f32;
+    need_tk:=slots*top_k;
+    need_g:=slots*rank;
+    need_cb:=vocab_size*rank;
+    if topk_vals.count<need_tk || topk_ids.count<need_tk ||
+       g_proj.count<need_g || pred_cb_bf16.count<need_cb || succ_cb_bf16.count<need_cb {
+        return Q4DFlashSelectResult.{status=Q4DFlashStatus.capacity};
+    }
+    if !greedy && (u_draws.count<slots || dist_ids_out.count<need_tk || dist_probs_out.count<need_tk) {
+        return Q4DFlashSelectResult.{status=Q4DFlashStatus.capacity};
+    }
+    for j:0..<need_tk {
+        cid:=int(topk_ids[j]);
+        if cid<0 || cid>=vocab_size {
+            return Q4DFlashSelectResult.{status=Q4DFlashStatus.token_range};
+        }
+        if !q4_df_f32_finite(topk_vals[j]) {
+            return Q4DFlashSelectResult.{status=Q4DFlashStatus.number};
+        }
+    }
+    for j:0..<need_g {
+        if !q4_df_f32_finite(g_proj[j]) {
+            return Q4DFlashSelectResult.{status=Q4DFlashStatus.number};
+        }
+    }
+    if !greedy {
+        for i:0..<slots {
+            if !q4_df_f64_finite(u_draws[i]) || u_draws[i]<0.0 || u_draws[i]>=1.0 {
+                return Q4DFlashSelectResult.{status=Q4DFlashStatus.number};
+            }
+        }
+    }
+
+    res:=Q4DFlashSelectResult.{status=Q4DFlashStatus.ok,count=slots};
+    pred:=anchor_tok;
+    pg:[256]f32;
+    scores:[16]f32;
+    probs:[16]f32;
+
+    for i:0..<slots {
+        tk_off:=i*top_k;
+        g_off:=i*rank;
+        p_off:=pred*rank;
+        for r:0..<rank {
+            pg[r]=q4_df_bf16_to_f32(pred_cb_bf16[p_off+r])*g_proj[g_off+r];
+        }
+        for c:0..<top_k {
+            cid:=int(topk_ids[tk_off+c]);
+            s_off:=cid*rank;
+            dot:f32=0.0f32;
+            for r:0..<rank {
+                dot+=pg[r]*q4_df_bf16_to_f32(succ_cb_bf16[s_off+r]);
+            }
+            scores[c]=topk_vals[tk_off+c]+dot;
+        }
+        best:=0;
+        if greedy {
+            best_s:=scores[0];
+            for c:1..<top_k {
+                if scores[c]>best_s {
+                    best_s=scores[c];
+                    best=c;
+                }
+            }
+        } else {
+            max_s:=scores[0];
+            for c:1..<top_k {
+                if scores[c]>max_s {max_s=scores[c];} // mutant: equivalent (equal max_s leaves max_s unchanged)
+            }
+            inv_t:=1.0f32/temperature;
+            z:f32=0.0f32;
+            for c:0..<top_k {
+                p:=exp((scores[c]-max_s)*inv_t);
+                probs[c]=p;
+                z+=p;
+            }
+            inv_z:=1.0f32/z;
+            for c:0..<top_k {
+                pn:=probs[c]*inv_z;
+                probs[c]=pn;
+                dist_ids_out[tk_off+c]=topk_ids[tk_off+c];
+                dist_probs_out[tk_off+c]=pn;
+            }
+            u:=u_draws[i];
+            cdf:=0.0;
+            best=top_k-1;
+            for c:0..<top_k-1 { // mutant: equivalent (if reached at c == top_k - 1, cdf == 1.0 > u picks top_k - 1)
+                cdf+=f64(probs[c]);
+                if u<cdf {
+                    best=c;
+                    break;
+                }
+            }
+        }
+        chosen:=topk_ids[tk_off+best];
+        res.chosen_idx[i]=cast(s32)best;
+        res.drafts[i]=chosen;
+        pred=int(chosen);
+    }
+    return res;
+}
+
+q4_dflash_verify_greedy :: (
+    slots:int,
+    vocab_size:int,
+    drafts:[]s32,
+    target_argmax:[]s32
+)->Q4DFlashAcceptResult #export_c #effects(all) {
+    if slots<1 || slots>Q4_DFLASH_DRAFT_SLOTS || vocab_size<1 {
+        return Q4DFlashAcceptResult.{status=Q4DFlashStatus.shape};
+    }
+    if drafts.count<slots || target_argmax.count<slots+1 {
+        return Q4DFlashAcceptResult.{status=Q4DFlashStatus.capacity};
+    }
+    for i:0..<slots {
+        d:=int(drafts[i]);
+        if d<0 || d>=vocab_size {
+            return Q4DFlashAcceptResult.{status=Q4DFlashStatus.token_range};
+        }
+    }
+    for i:0..<slots+1 {
+        t:=int(target_argmax[i]);
+        if t<0 || t>=vocab_size {
+            return Q4DFlashAcceptResult.{status=Q4DFlashStatus.token_range};
+        }
+    }
+    res:=Q4DFlashAcceptResult.{status=Q4DFlashStatus.ok};
+    a:=0;
+    for i:0..<slots {
+        if drafts[i]==target_argmax[i] {
+            res.committed_tokens[i]=drafts[i];
+            res.accept_probs[i]=1.0;
+            a+=1;
+        } else {
+            break;
+        }
+    }
+    bonus:=target_argmax[a];
+    res.accepted_count=a;
+    res.committed_count=a+1;
+    res.bonus_token=int(bonus);
+    res.committed_tokens[a]=bonus;
+    return res;
+}
+
+q4_df_sparse_prob :: (
+    has_selector_dist:bool,
+    top_k:int,
+    slot:int,
+    draft_tok:int,
+    dist_ids:[]s32,
+    dist_probs:[]f32,
+    inv_q_sum:f64,
+    tok:int
+)->f64 #effects(all) {
+    if !has_selector_dist {
+        return ifx tok==draft_tok then 1.0 else 0.0;
+    }
+    base:=slot*top_k;
+    acc:=0.0;
+    for c:0..<top_k {
+        if int(dist_ids[base+c])==tok {
+            acc+=f64(dist_probs[base+c])*inv_q_sum;
+        }
+    }
+    return acc;
+}
+
+q4_dflash_verify_stochastic :: (
+    slots:int,
+    top_k:int,
+    vocab_size:int,
+    drafts:[]s32,
+    has_selector_dist:bool,
+    dist_ids:[]s32,
+    dist_probs:[]f32,
+    p_target:[]f32,
+    u_accept:[]f64,
+    u_sample:f64,
+    eps:f64
+)->Q4DFlashAcceptResult #export_c #effects(all) {
+    if slots<1 || slots>Q4_DFLASH_DRAFT_SLOTS || vocab_size<1 {
+        return Q4DFlashAcceptResult.{status=Q4DFlashStatus.shape};
+    }
+    if has_selector_dist && (top_k<1 || top_k>Q4_DFLASH_SELECTOR_TOPK) {
+        return Q4DFlashAcceptResult.{status=Q4DFlashStatus.shape};
+    }
+    need_tk:=ifx has_selector_dist then slots*top_k else 0;
+    need_pt:=(slots+1)*vocab_size;
+    if drafts.count<slots || p_target.count<need_pt || u_accept.count<slots ||
+       dist_ids.count<need_tk || dist_probs.count<need_tk {
+        return Q4DFlashAcceptResult.{status=Q4DFlashStatus.capacity};
+    }
+    if !q4_df_f64_finite(eps) || eps<=0.0 ||
+       !q4_df_f64_finite(u_sample) || u_sample<0.0 || u_sample>=1.0 {
+        return Q4DFlashAcceptResult.{status=Q4DFlashStatus.number};
+    }
+    inv_q_sums:[7]f64;
+    for i:0..<slots {
+        d:=int(drafts[i]);
+        if d<0 || d>=vocab_size {
+            return Q4DFlashAcceptResult.{status=Q4DFlashStatus.token_range};
+        }
+        if !q4_df_f64_finite(u_accept[i]) || u_accept[i]<0.0 || u_accept[i]>=1.0 {
+            return Q4DFlashAcceptResult.{status=Q4DFlashStatus.number};
+        }
+        if has_selector_dist {
+            base:=i*top_k;
+            q_sum:=0.0;
+            found_d:=false;
+            for c:0..<top_k {
+                cid:=int(dist_ids[base+c]);
+                if cid<0 || cid>=vocab_size {
+                    return Q4DFlashAcceptResult.{status=Q4DFlashStatus.token_range};
+                }
+                qv:=dist_probs[base+c];
+                if !q4_df_f32_finite(qv) || qv<0.0f32 {
+                    return Q4DFlashAcceptResult.{status=Q4DFlashStatus.number};
+                }
+                if cid==d {found_d=true;}
+                q_sum+=f64(qv);
+            }
+            if !found_d || q_sum<=0.0 {
+                return Q4DFlashAcceptResult.{status=Q4DFlashStatus.number};
+            }
+            inv_q_sums[i]=1.0/q_sum;
+        }
+    }
+    t_inv_sums:[8]f64;
+    for row:0..<slots+1 {
+        r_off:=row*vocab_size;
+        r_sum:=0.0;
+        for v:0..<vocab_size {
+            pv:=p_target[r_off+v];
+            if !q4_df_f32_finite(pv) || pv<0.0f32 {
+                return Q4DFlashAcceptResult.{status=Q4DFlashStatus.number};
+            }
+            r_sum+=f64(pv);
+        }
+        if r_sum<=0.0 {
+            return Q4DFlashAcceptResult.{status=Q4DFlashStatus.number};
+        }
+        t_inv_sums[row]=1.0/r_sum;
+    }
+
+    res:=Q4DFlashAcceptResult.{status=Q4DFlashStatus.ok};
+    a:=0;
+    for i:0..<slots {
+        d:=int(drafts[i]);
+        pt_d:=f64(p_target[i*vocab_size+d])*t_inv_sums[i];
+        qd_d:=q4_df_sparse_prob(has_selector_dist,top_k,i,d,dist_ids,dist_probs,inv_q_sums[i],d);
+        denom:=ifx qd_d>eps then qd_d else eps; // mutant: equivalent (qd_d == eps yields eps in both branches)
+        ratio:=pt_d/denom;
+        ap:=ifx ratio<1.0 then ratio else 1.0; // mutant: equivalent (ratio == 1.0 yields 1.0 in both branches)
+        res.accept_probs[i]=ap;
+        if u_accept[i]<ap {
+            res.committed_tokens[i]=drafts[i];
+            a+=1;
+        } else {
+            r_off:=i*vocab_size;
+            inv_t:=t_inv_sums[i];
+            res_sum:=0.0;
+            for v:0..<vocab_size {
+                pv:=f64(p_target[r_off+v])*inv_t;
+                qv:=q4_df_sparse_prob(has_selector_dist,top_k,i,d,dist_ids,dist_probs,inv_q_sums[i],v);
+                diff:=pv-qv;
+                if diff>0.0 {res_sum+=diff;} // mutant: equivalent (diff == 0.0 adds 0.0 to res_sum)
+            }
+            chosen:=vocab_size-1;
+            if res_sum>0.0 {
+                target:=u_sample*res_sum;
+                acc:=0.0;
+                for v:0..<vocab_size-1 { // mutant: equivalent (at v == vocab_size - 1, acc == res_sum > target picks vocab_size - 1)
+                    pv:=f64(p_target[r_off+v])*inv_t;
+                    qv:=q4_df_sparse_prob(has_selector_dist,top_k,i,d,dist_ids,dist_probs,inv_q_sums[i],v);
+                    diff:=pv-qv;
+                    if diff>0.0 { // mutant: equivalent (diff == 0.0 adds 0.0 to acc and cannot cross target < acc)
+                        acc+=diff;
+                        if target<acc {
+                            chosen=v;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                res.used_residual_fallback=true;
+                acc:=0.0;
+                for v:0..<vocab_size-1 { // mutant: equivalent (at v == vocab_size - 1, acc == 1.0 > u_sample picks vocab_size - 1)
+                    pv:=f64(p_target[r_off+v])*inv_t;
+                    if pv>0.0 { // mutant: equivalent (pv == 0.0 adds 0.0 to acc)
+                        acc+=pv;
+                        if u_sample<acc {
+                            chosen=v;
+                            break;
+                        }
+                    }
+                }
+            }
+            res.accepted_count=a;
+            res.committed_count=a+1;
+            res.bonus_token=chosen;
+            res.committed_tokens[a]=cast(s32)chosen;
+            return res;
+        }
+    }
+
+    b_off:=slots*vocab_size;
+    inv_b:=t_inv_sums[slots];
+    bonus:=vocab_size-1;
+    acc_b:=0.0;
+    for v:0..<vocab_size-1 { // mutant: equivalent (at v == vocab_size - 1, acc_b == 1.0 > u_sample picks vocab_size - 1)
+        pv:=f64(p_target[b_off+v])*inv_b;
+        if pv>0.0 { // mutant: equivalent (pv == 0.0 adds 0.0 to acc_b)
+            acc_b+=pv;
+            if u_sample<acc_b {
+                bonus=v;
+                break;
+            }
+        }
+    }
+    res.accepted_count=slots;
+    res.committed_count=slots+1;
+    res.bonus_token=bonus;
+    res.committed_tokens[slots]=cast(s32)bonus;
+    return res;
+}
+
+// Throughput-maximizing greedy prefix length `1 <= k_eff <= min(k_max, 7)` under marginal trunk verify cost `gamma > 0`:
+// maximizes `(1 + sum_{j=0..<k} prod_{m=0..j} clamp(slot_conf[m], 0, 1)) / (1 + k * gamma)`.
+q4_dflash_marginal_k :: (k_max:int,slot_conf:[]f32,gamma:f64) -> int #export_c #effects(all) {
+    if k_max<=0 {return 0;}
+    lim:=ifx k_max>7 then 7 else k_max; // mutant: equivalent (at k_max == 7 both branches yield 7)
+    if lim==1 || slot_conf.count<lim || !(gamma>0.0) {return lim;}
+    p0:=f64(slot_conf[0]);
+    if !(p0>0.0) {return 1;} // mutant: equivalent (at p0 == 0.0, p_surv == 0 so j == 1 rate < best_rate for gamma > 0 and returns 1)
+    if p0>1.0 {p0=1.0;} // mutant: equivalent (at p0 == 1.0 assigning 1.0 is identity)
+    p_surv:=p0;
+    expected:=1.0+p0;
+    best_rate:=expected/(1.0+gamma);
+    best_k:=1;
+    for j:1..<lim {
+        pj:=f64(slot_conf[j]);
+        if !(pj>0.0) {break;} // mutant: equivalent (at pj == 0.0, p_surv == 0 so rate < best_rate for gamma > 0 and breaks)
+        if pj>1.0 {pj=1.0;} // mutant: equivalent (at pj == 1.0 assigning 1.0 is identity)
+        p_surv*=pj;
+        expected+=p_surv;
+        rate:=expected/(1.0+f64(j+1)*gamma);
+        if rate>=best_rate {
+            best_rate=rate;
+            best_k=j+1;
+        } else {
+            break;
+        }
+    }
+    return best_k;
+}
+
+#test "DFlash2 marginal confidence stopping (q4_dflash_marginal_k)" {
+    inf32:=1e38f32;inf32=inf32*100.0f32;
+    nan32:=inf32-inf32;
+    hi8:=[8]f32.[0.95f32,0.92f32,0.90f32,0.88f32,0.85f32,0.82f32,0.80f32,0.99f32];
+    // High confidence + gamma=0.10 -> full block K=7 (and k_max=8 clamps to 7):
+    #assert q4_dflash_marginal_k(7,hi8[0..<7],0.10)==7;
+    #assert q4_dflash_marginal_k(8,hi8[..],0.10)==7;
+    // Prose tail drop [0.80, 0.50, 0.20, 0.90, -0.50, ...] stops at k=2 under gamma=0.20, returns 7 when gamma==0.0:
+    prose:=[7]f32.[0.80f32,0.50f32,0.20f32,0.90f32,-0.50f32,0.90f32,0.90f32];
+    #assert q4_dflash_marginal_k(7,prose[..],0.20)==2;
+    #assert q4_dflash_marginal_k(7,prose[..],0.0)==7;
+    #assert q4_dflash_marginal_k(2,prose[..],0.20)==2;
+    // Exact tie rate == best_rate advances best_k; rising best_rate rejects step 3:
+    tie2:=[2]f32.[1.0f32,1.0f32];
+    #assert q4_dflash_marginal_k(2,tie2[..],1.0)==2;
+    rise3:=[3]f32.[0.5f32,0.9f32,0.6f32];
+    #assert q4_dflash_marginal_k(3,rise3[..],0.2)==2;
+    // Clamp > 1.0 on slot 0 and slot j, and stop on <= 0.0 or NaN:
+    cl0:=[2]f32.[10.0f32,0.4f32];
+    #assert q4_dflash_marginal_k(2,cl0[..],0.5)==1;
+    clj:=[3]f32.[1.0f32,10.0f32,0.4f32];
+    #assert q4_dflash_marginal_k(3,clj[..],0.5)==2;
+    over_neg0:=[2]f32.[-0.1f32,1.0f32];
+    #assert q4_dflash_marginal_k(2,over_neg0[..],0.2)==1;
+    over_z0:=[2]f32.[0.0f32,1.0f32];
+    #assert q4_dflash_marginal_k(2,over_z0[..],0.2)==1;
+    over_z1:=[3]f32.[1.0f32,0.0f32,1.0f32];
+    #assert q4_dflash_marginal_k(3,over_z1[..],0.2)==1;
+    over_n1:=[3]f32.[1.0f32,-0.1f32,1.0f32];
+    #assert q4_dflash_marginal_k(3,over_n1[..],0.2)==1;
+    over_nan0:=[2]f32.[nan32,1.0f32];
+    #assert q4_dflash_marginal_k(2,over_nan0[..],0.2)==1;
+    over_nan1:=[2]f32.[0.9f32,nan32];
+    #assert q4_dflash_marginal_k(2,over_nan1[..],0.2)==1;
+    // Boundary / refusal cases:
+    #assert q4_dflash_marginal_k(0,hi8[..],0.2)==0;
+    #assert q4_dflash_marginal_k(-3,hi8[..],0.2)==0;
+    #assert q4_dflash_marginal_k(1,hi8[..],0.2)==1;
+    #assert q4_dflash_marginal_k(4,hi8[0..<3],0.2)==4;
+    #assert q4_dflash_marginal_k(4,hi8[..],-0.5)==4;
+}

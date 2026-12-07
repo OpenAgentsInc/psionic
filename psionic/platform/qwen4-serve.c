@@ -3225,8 +3225,9 @@ static void handle_inference(ServerState *sv, int fd,
     sp_cfg.frequency_penalty = (float)js_get_num(body, end, "frequency_penalty", 0.0);
 
     int draft_k = (int)js_get_num(body, end, "draft_k", (double)sv->default_draft_k);
+    int max_dk = qwen4_session_dflash_ready(sv->sess) ? 7 : 6;
     if (draft_k < 0) draft_k = 0;
-    if (draft_k > 4) draft_k = 4;
+    if (draft_k > max_dk) draft_k = max_dk;
 
     const char *seed_v0 = NULL, *seed_v1 = NULL;
     int has_seed = (js_obj_get(body, end, "seed", &seed_v0, &seed_v1) &&
@@ -3945,7 +3946,7 @@ static void handle_inference(ServerState *sv, int fd,
         }
 
         if (step_mtp_ok) {
-            int32_t acc[8];
+            int32_t acc[16];
             int32_t bonus = 0;
             int na = qwen4_step_mtp(sv->sess, cur_tok, draft_k, &sp_cfg, active_rng, acc, &bonus);
             if (na < 0) break;
@@ -4668,7 +4669,7 @@ static int run_qual_turn(ServerState *sv,
         if (n_gen >= max_tok) break;
 
         if (use_mtp) {
-            int32_t acc[8];
+            int32_t acc[16];
             int32_t bonus = 0;
             int na = qwen4_step_mtp(sv->sess, cur_tok, draft_k, &sp_cfg, &rng, acc, &bonus);
             if (na < 0) break;
@@ -5318,6 +5319,7 @@ int main(int argc, char **argv) {
     const char *kernel_path = NULL;
 #endif
     const char *mtp_path = NULL;
+    const char *dflash_dir = NULL;
     const char *mmproj_path = NULL;
     const char *lora_path = NULL;
     const char *chat_tpl_path = NULL;
@@ -5329,6 +5331,9 @@ int main(int argc, char **argv) {
     int port = 8091;
     int max_ctx = 0;
     int draft_k = 2;
+    int draft_k_set = 0;
+    int no_mtp = 0;
+    int no_dflash = 0;
     int disable_qsa = 0;
     int prefix_slots = 4;
     int reject_when_busy = 0;
@@ -5353,7 +5358,9 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_path = argv[++i];
         else if (strcmp(argv[i], "--kernels") == 0 && i + 1 < argc) kernel_path = argv[++i];
         else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) mtp_path = argv[++i];
-        else if (strcmp(argv[i], "--no-mtp") == 0) { mtp_path = NULL; draft_k = 0; }
+        else if (strcmp(argv[i], "--no-mtp") == 0) { mtp_path = NULL; dflash_dir = NULL; no_mtp = 1; no_dflash = 1; draft_k = 0; }
+        else if (strcmp(argv[i], "--dflash-dir") == 0 && i + 1 < argc) dflash_dir = argv[++i];
+        else if (strcmp(argv[i], "--no-dflash") == 0) no_dflash = 1;
         else if (strcmp(argv[i], "--mmproj") == 0 && i + 1 < argc) mmproj_path = argv[++i];
         else if (strcmp(argv[i], "--lora") == 0 && i + 1 < argc) lora_path = argv[++i];
         else if (strcmp(argv[i], "--chat-template-file") == 0 && i + 1 < argc) chat_tpl_path = argv[++i];
@@ -5365,7 +5372,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--allow-origin") == 0 && i + 1 < argc) allow_origin = argv[++i];
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--ctx-size") == 0 && i + 1 < argc) max_ctx = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--draft-k") == 0 && i + 1 < argc) draft_k = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--draft-k") == 0 && i + 1 < argc) { draft_k = atoi(argv[++i]); draft_k_set = 1; }
         else if (strcmp(argv[i], "--prefix-slots") == 0 && i + 1 < argc) prefix_slots = atoi(argv[++i]);
         else if (strcmp(argv[i], "--reject-when-busy") == 0) reject_when_busy = 1;
         else if (strcmp(argv[i], "--capture-jsonl") == 0 && i + 1 < argc) capture_dir = argv[++i];
@@ -5564,11 +5571,19 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_sigint);
 #endif
 
+    char resolved_df[1024] = {0};
+    if (!no_mtp && !draft_k_set &&
+        qwen4_dflash_resolve_dir(model_path, dflash_dir, no_dflash || (mtp_path && mtp_path[0]), resolved_df, sizeof(resolved_df))) {
+        draft_k = 7;
+    }
+
     Qwen4SessionOpts opts;
     memset(&opts, 0, sizeof(opts));
     opts.gguf_path = model_path;
     opts.kernel_path = kernel_path;
     opts.mtp_path = mtp_path;
+    opts.dflash_dir = dflash_dir;
+    opts.no_dflash = no_dflash;
     opts.mmproj_path = mmproj_path;
     opts.max_ctx = max_ctx;
     opts.draft_k = draft_k;

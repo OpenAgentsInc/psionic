@@ -152,8 +152,12 @@ import re, sys
 src_path, dst_path = sys.argv[1], sys.argv[2]
 with open(src_path, "r", encoding="utf-8") as f:
     lines = f.readlines()
+lb32 = {
+    "q4_df_swa_merge",
+}
 lb64 = {
     "q4_dp4a_q4s4_1", "q4_dp4a_q4s4_gr_write", "q4_dp4a_q4s4_dvocab_1",
+    "q4_df_ctx_kv_write", "q4_df_qk_norm_rope",
 }
 lb64_8 = {
     "q4_qsa_qkv_q4s4",
@@ -170,6 +174,7 @@ lb128_6 = {
 lb128_4 = {
     "q4_mma_bf16_q4k", "q4_mma_bf16_q6k", "q4_mma_bf16_q8_0", "q4_mma_bf16_q8s",
     "q4_mma_bf16_q4s4", "q4_mma_bf16_any", "q4_dp4a_q4s4_mr8",
+    "q4_df_mma_q8s_b8", "q4_df_mma_q4s4_b8",
 }
 lb128_2 = {
     "q4_moe_gu_mma", "q4_moe_dn_mma", "q4_gdn_wy_prep64", "q4_gdn_wy_apply64_mma",
@@ -185,15 +190,19 @@ lb256 = {
     "q4_gdn_apply_rank1", "q4_argmax_conf_s2_stop",
     "q4_moe_route_batch", "q4_moe_hist", "q4_moe_scan", "q4_moe_place",
     "q4_attn_prep_qkv", "q4_attn_sk_reduce", "q4_qsa_union4",
+    "q4_df_capture_tap", "q4_df_rmsnorm_f32_bf16", "q4_df_embed_block",
+    "q4_df_conv_prepare", "q4_df_conv_finish_rmsnorm", "q4_df_swiglu_bf16",
+    "q4_df_topk16_s1", "q4_df_topk16_s2",
 }
 lb256_3 = set()
 lb256_2 = {
     "q4_gdn_step_t", "q4_shexp_gu_q4_dp4a",
     "q4_moe_gu_q4_dp4a",
     "q4_moe_dn_combine_iq2_s", "q4_moe_dn_combine_iq3_xxs", "q4_moe_router_q8s",
+    "q4_df_swa_split",
 }
 lb256_1 = {
-    "q4_qsa_flash_tile4", "q4_gdn_fused_1",
+    "q4_qsa_flash_tile4", "q4_gdn_fused_1", "q4_df_select_candidates",
 }
 lb512_2 = {
     "q4_moe_gu_iq2_xs_dp4a", "q4_moe_gu_1_iq2_s_dp4a", "q4_hc_up_mix_t_dp4a", "q4_hc_norm_q8_512",
@@ -239,7 +248,9 @@ for ln in lines:
     m = re_fn.match(ln)
     if m:
         nm = m.group(1)
-        if nm in lb64:
+        if nm in lb32:
+            ln = ln.replace("__global__ void ", "__global__ OA_LB(32, 16) void ", 1)
+        elif nm in lb64:
             ln = ln.replace("__global__ void ", "__global__ OA_LB(64, 16) void ", 1)
         elif nm in lb64_8:
             ln = ln.replace("__global__ void ", "__global__ OA_LB(64, 8) void ", 1)
@@ -417,6 +428,7 @@ else
 #load "$repo/psionic/lib/qwen4/tool-parse.coax";
 #load "$repo/psionic/lib/qwen4/qsa.coax";
 #load "$repo/psionic/lib/qwen4/mtp.coax";
+#load "$repo/psionic/lib/qwen4/dflash.coax";
 #load "$repo/psionic/lib/qwen4/vision.coax";
 #load "$repo/psionic/lib/qwen4/hw-policy.coax";
 #load "$repo/psionic/lib/qwen4/memory-budget.coax";
@@ -488,6 +500,10 @@ core_objs=("$out/obj/cuda-host.o" "$out/obj/qwen4-gguf.o" "$out/obj/qwen4-tokeni
 for unit in cuda-host qwen4-gguf qwen4-tokenizer qwen4-vision l3-cache qwen4-cuda; do
   "$cc" "${cflags[@]}" -c "$here/$unit.c" -o "$out/obj/$unit.o"
 done
+if [[ -f "$here/qwen4-dflash.c" ]]; then
+  "$cc" "${cflags[@]}" -c "$here/qwen4-dflash.c" -o "$out/obj/qwen4-dflash.o"
+  core_objs+=("$out/obj/qwen4-dflash.o")
+fi
 
 built_bins=()
 if [[ -f "$here/qwen4-serve.c" ]]; then
