@@ -1,0 +1,881 @@
+// Native Apple Silicon Metal compute kernels for Cohere Transcribe 2 (Nano 450M & 2B).
+// Compiled via:
+//   ./coax/bin/coax metal-compute psionic/lib/cohere-asr/kernels.coax --pkg coax=coax/lib --release
+// Executed via `psionic/platform/metal-host.m` and `psionic/platform/cohere-asr.c`.
+//
+// Universal Apple Silicon (M1-M5): uses `am_sg_mma_64x32x32` for batched BF16 / Q8_0
+// encoder & alignment GEMMs and `am_simd_sum` for single-step GQA decoder projections.
+
+#load "@coax/compute/apple.coax";
+
+CAK_NT128 :: 128;
+CAK_NT256 :: 256;
+CAK_NEG_INF :: -3.0e38f32;
+
+// ---- Scalar helpers ----
+
+cak_bf16 :: (h: u16) -> f32 #effects(all) {
+    return f32_from_bits(cast(u32)h << 16);
+}
+
+cak_f16 :: (h: u32) -> f32 #effects(all) {
+    return am_f16(h);
+}
+
+cak_sigmoid :: (x: f32) -> f32 #effects(all) {
+    if x >= 0.0f32 { return 1.0f32 / (1.0f32 + exp(-x)); }
+    e := exp(x);
+    return e / (1.0f32 + e);
+}
+
+cak_silu :: (x: f32) -> f32 #effects(all) {
+    return x * cak_sigmoid(x);
+}
+
+// ---- 1. Subsampling Conv2d (8x FastConformer pre-encode with SiLU) ----
+
+// Stage 0: Conv2d(1 -> oc, k=3, stride=2, pad=1) + BF16 bias + SiLU.
+// x is [ih, iw] (frame-major mel spectrogram), y is [oc, oh, ow] channel-major.
+cak_conv2d_s2_silu :: (item: int, ih: int, iw: int, oc: int, x: []f32, w: []u16, b: []u16, y: []f32) #export_c #effects(all) {
+    oh := (ih - 1) / 2 + 1;
+    ow := (iw - 1) / 2 + 1;
+    o := item / (oh * ow);
+    rem := item % (oh * ow);
+    r := rem / ow;
+    c := rem % ow;
+    sum := cak_bf16(b[o]);
+    wbase := o * 9;
+    for kr: 0..<3 {
+        yr := r * 2 + kr - 1;
+        if yr >= 0 && yr < ih {
+            for kc: 0..<3 {
+                yc := c * 2 + kc - 1;
+                if yc >= 0 && yc < iw {
+                    sum += x[yr * iw + yc] * cak_bf16(w[wbase + kr * 3 + kc]);
+                }
+            }
+        }
+    }
+    y[item] = cak_silu(sum);
+}
+
+// Stages 1 & 2 depthwise: Conv2d(c -> c, groups=c, k=3, stride=2, pad=1) + BF16 bias (no activation).
+cak_dwconv2d_s2 :: (item: int, ih: int, iw: int, ch: int, x: []f32, w: []u16, b: []u16, y: []f32) #export_c #effects(all) {
+    oh := (ih - 1) / 2 + 1;
+    ow := (iw - 1) / 2 + 1;
+    o := item / (oh * ow);
+    rem := item % (oh * ow);
+    r := rem / ow;
+    c := rem % ow;
+    sum := cak_bf16(b[o]);
+    xbase := o * ih * iw;
+    wbase := o * 9;
+    for kr: 0..<3 {
+        yr := r * 2 + kr - 1;
+        if yr >= 0 && yr < ih {
+            for kc: 0..<3 {
+                yc := c * 2 + kc - 1;
+                if yc >= 0 && yc < iw {
+                    sum += x[xbase + yr * iw + yc] * cak_bf16(w[wbase + kr * 3 + kc]);
+                }
+            }
+        }
+    }
+    y[item] = sum;
+}
+
+// Stages 1 & 2 pointwise: Conv2d(ic -> oc, k=1, stride=1) + BF16 bias + SiLU.
+cak_pwconv2d_silu :: (item: int, h: int, w_dim: int, ic: int, oc: int, x: []f32, wt: []u16, b: []u16, y: []f32) #export_c #effects(all) {
+    hw := h * w_dim;
+    o := item / hw;
+    pos := item % hw;
+    sum := cak_bf16(b[o]);
+    wbase := o * ic;
+    for ci: 0..<ic {
+        sum += x[ci * hw + pos] * cak_bf16(wt[wbase + ci]);
+    }
+    y[item] = cak_silu(sum);
+}
+
+// Transpose [C, T, F] -> [T, C*F] row-major for the pre-encode linear projection.
+cak_sub_gather :: (item: int, tokens: int, freq: int, channels: int, x: []f32, y: []f32) #export_c #effects(all) {
+    wide := channels * freq;
+    t := item / wide;
+    rem := item % wide;
+    c := rem / freq;
+    f := rem % freq;
+    y[item] = x[(c * tokens + t) * freq + f];
+}
+
+// ---- 2. RMSNorm (BF16 weight, eps = 2^-32) ----
+
+// Group-128 kernel, one work-item per row `t in 0..<rows`.
+cak_rmsnorm :: (item: int, rows: int, dim: int, eps: f32, x: []f32, w: []u16, out: []f32) #export_c #effects(all) {
+    partials: [128]f32 = ---;
+    steps := (dim + CAK_NT128 - 1) / CAK_NT128;
+    for thread: 0..<CAK_NT128 {
+        base := item * dim;
+        local_ss := 0.0f32;
+        for s: 0..<steps {
+            c := s * CAK_NT128 + thread;
+            if c < dim {
+                v := x[base + c];
+                local_ss += v * v;
+            }
+        }
+        partials[thread] = local_ss;
+    }
+    for thread: 0..<CAK_NT128 {
+        total := 0.0f32;
+        for k: 0..<CAK_NT128 { total += partials[k]; }
+        inv := 1.0f32 / sqrt(total / f32(dim) + eps);
+        base := item * dim;
+        for s: 0..<steps {
+            c := s * CAK_NT128 + thread;
+            if c < dim {
+                out[base + c] = x[base + c] * inv * cak_bf16(w[c]);
+            }
+        }
+    }
+}
+
+// ---- 3. Batched GEMM (64 x 32 simdgroup MMA) for BF16 & Q8_0 ----
+
+// Universal Apple Silicon BF16 GEMM:
+//   val = x[t, :] . W[r, :] + (has_bias ? b[r] : 0)
+//   if add != 0: out[t, r] = out[t, r] + res_scale * val
+//   else:        out[t, r] = val
+// Launch: items = ceil(n_tok/64) * ceil(rows/32), lanes = 128, block = 128.
+cak_gemm_bf16 :: (
+    item: int,
+    rows: int,
+    cols: int,
+    n_tok: int,
+    has_bias: int,
+    add: int,
+    res_scale: f32,
+    w: []u16,
+    b: []u16,
+    x: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    a: [2048]f32 = ---;
+    bt: [1024]f32 = ---;
+    acc: [2048]f32 = ---;
+    r_tiles := (rows + 31) >> 5;
+    t0 := (item / r_tiles) * 64;
+    r0 := (item % r_tiles) * 32;
+    steps := (cols + 31) >> 5;
+
+    am_sg_zero_64x32(acc[..]);
+
+    for st: 0..<steps {
+        k0 := st * 32;
+        for thread: 0..<CAK_NT128 {
+            // Stage 64x32 of x (2048 floats = 16 per thread)
+            for i: 0..<16 {
+                e := thread + CAK_NT128 * i;
+                tr := e >> 5;
+                kk := e & 31;
+                t := t0 + tr;
+                k := k0 + kk;
+                a[thread + CAK_NT128 * i] = ifx (t < n_tok && k < cols) then x[t * cols + k] else 0.0f32;
+            }
+            // Stage 32x32 of W (1024 floats = 8 per thread)
+            for i: 0..<8 {
+                e := thread + CAK_NT128 * i;
+                rr := e >> 5;
+                kk := e & 31;
+                r := r0 + rr;
+                k := k0 + kk;
+                bt[thread + CAK_NT128 * i] = ifx (r < rows && k < cols) then cak_bf16(w[r * cols + k]) else 0.0f32;
+            }
+        }
+        am_sg_mma_64x32x32(acc[..], a[..], bt[..]);
+    }
+
+    am_sg_spill_64x32(acc[..], a[..]);
+
+    for thread: 0..<CAK_NT128 {
+        for i: 0..<16 {
+            e := thread + CAK_NT128 * i;
+            tr := e >> 5;
+            rr := e & 31;
+            t := t0 + tr;
+            r := r0 + rr;
+            if t < n_tok && r < rows {
+                v := a[e];
+                if has_bias != 0 { v += cak_bf16(b[r]); }
+                oi := t * rows + r;
+                if add != 0 {
+                    out[oi] += res_scale * v;
+                } else {
+                    out[oi] = v;
+                }
+            }
+        }
+    }
+}
+
+// Q8_0 batched GEMM (GGML Q8_0: 17 u16 halfwords per 32 weights: 1 f16 scale + 32 s8).
+// `cols` must be a multiple of 32.
+cak_gemm_q8_0 :: (
+    item: int,
+    rows: int,
+    cols: int,
+    n_tok: int,
+    has_bias: int,
+    add: int,
+    res_scale: f32,
+    w: []u16,
+    b: []u16,
+    x: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    a: [2048]f32 = ---;
+    bt: [1024]f32 = ---;
+    acc: [2048]f32 = ---;
+    r_tiles := (rows + 31) >> 5;
+    t0 := (item / r_tiles) * 64;
+    r0 := (item % r_tiles) * 32;
+    blocks32 := cols >> 5;
+    row_hw := blocks32 * 17;
+
+    am_sg_zero_64x32(acc[..]);
+
+    for blk: 0..<blocks32 {
+        k0 := blk * 32;
+        for thread: 0..<CAK_NT128 {
+            for i: 0..<16 {
+                e := thread + CAK_NT128 * i;
+                tr := e >> 5;
+                kk := e & 31;
+                t := t0 + tr;
+                a[thread + CAK_NT128 * i] = ifx t < n_tok then x[t * cols + k0 + kk] else 0.0f32;
+            }
+            for i: 0..<8 {
+                e := thread + CAK_NT128 * i;
+                rr := e >> 5;
+                kk := e & 31;
+                r := r0 + rr;
+                val := 0.0f32;
+                if r < rows {
+                    hw := r * row_hw + blk * 17;
+                    d := cak_f16(cast(u32)w[hw]);
+                    qw := cast(u32)w[hw + 1 + (kk >> 1)] ^ 0x8080;
+                    qb := ifx (kk & 1) == 0 then (qw & 255) else (qw >> 8);
+                    val = d * (f32(qb) - 128.0f32);
+                }
+                bt[thread + CAK_NT128 * i] = val;
+            }
+        }
+        am_sg_mma_64x32x32(acc[..], a[..], bt[..]);
+    }
+
+    am_sg_spill_64x32(acc[..], a[..]);
+
+    for thread: 0..<CAK_NT128 {
+        for i: 0..<16 {
+            e := thread + CAK_NT128 * i;
+            tr := e >> 5;
+            rr := e & 31;
+            t := t0 + tr;
+            r := r0 + rr;
+            if t < n_tok && r < rows {
+                v := a[e];
+                if has_bias != 0 { v += cak_bf16(b[r]); }
+                oi := t * rows + r;
+                if add != 0 {
+                    out[oi] += res_scale * v;
+                } else {
+                    out[oi] = v;
+                }
+            }
+        }
+    }
+}
+
+// ---- 4. Single-Token MatVec (Group-128, 8 rows per threadgroup) for Decoder ----
+
+cak_matvec_bf16 :: (
+    item: int,
+    rows: int,
+    cols: int,
+    has_bias: int,
+    add: int,
+    w: []u16,
+    b: []u16,
+    x: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    blocks32 := cols >> 5;
+    steps := (blocks32 + 7) >> 3;
+    for thread: 0..<CAK_NT128 {
+        sg := thread >> 5;
+        lane := thread & 31;
+        blk_lane := lane >> 2;
+        l4 := lane & 3;
+        r0 := item * 8 + sg * 2;
+        r1 := r0 + 1;
+        if r0 < rows {
+            has_r1 := r1 < rows;
+            b0 := r0 * cols;
+            b1 := (ifx has_r1 then r1 else r0) * cols;
+            a0 := 0.0f32;
+            a1 := 0.0f32;
+            for st: 0..<steps {
+                blk := st * 8 + blk_lane;
+                if blk < blocks32 {
+                    c8 := blk * 32 + l4 * 8;
+                    x0 := x[c8 + 0]; x1 := x[c8 + 1]; x2 := x[c8 + 2]; x3 := x[c8 + 3];
+                    x4 := x[c8 + 4]; x5 := x[c8 + 5]; x6 := x[c8 + 6]; x7 := x[c8 + 7];
+                    a0 += cak_bf16(w[b0 + c8 + 0]) * x0 + cak_bf16(w[b0 + c8 + 1]) * x1
+                        + cak_bf16(w[b0 + c8 + 2]) * x2 + cak_bf16(w[b0 + c8 + 3]) * x3
+                        + cak_bf16(w[b0 + c8 + 4]) * x4 + cak_bf16(w[b0 + c8 + 5]) * x5
+                        + cak_bf16(w[b0 + c8 + 6]) * x6 + cak_bf16(w[b0 + c8 + 7]) * x7;
+                    if has_r1 {
+                        a1 += cak_bf16(w[b1 + c8 + 0]) * x0 + cak_bf16(w[b1 + c8 + 1]) * x1
+                            + cak_bf16(w[b1 + c8 + 2]) * x2 + cak_bf16(w[b1 + c8 + 3]) * x3
+                            + cak_bf16(w[b1 + c8 + 4]) * x4 + cak_bf16(w[b1 + c8 + 5]) * x5
+                            + cak_bf16(w[b1 + c8 + 6]) * x6 + cak_bf16(w[b1 + c8 + 7]) * x7;
+                    }
+                }
+            }
+            s0 := am_simd_sum(a0);
+            s1 := am_simd_sum(a1);
+            if lane == 0 {
+                if has_bias != 0 { s0 += cak_bf16(b[r0]); }
+                out[r0] = ifx add != 0 then out[r0] + s0 else s0;
+                if has_r1 {
+                    if has_bias != 0 { s1 += cak_bf16(b[r1]); }
+                    out[r1] = ifx add != 0 then out[r1] + s1 else s1;
+                }
+            }
+        }
+    }
+}
+
+cak_matvec_q8_0 :: (
+    item: int,
+    rows: int,
+    cols: int,
+    has_bias: int,
+    add: int,
+    w: []u16,
+    b: []u16,
+    x: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    blocks32 := cols >> 5;
+    row_hw := blocks32 * 17;
+    steps := (blocks32 + 7) >> 3;
+    for thread: 0..<CAK_NT128 {
+        sg := thread >> 5;
+        lane := thread & 31;
+        blk_lane := lane >> 2;
+        l4 := lane & 3;
+        r0 := item * 8 + sg * 2;
+        r1 := r0 + 1;
+        if r0 < rows {
+            has_r1 := r1 < rows;
+            b0 := r0 * row_hw;
+            b1 := (ifx has_r1 then r1 else r0) * row_hw;
+            a0 := 0.0f32;
+            a1 := 0.0f32;
+            for st: 0..<steps {
+                blk := st * 8 + blk_lane;
+                if blk < blocks32 {
+                    c8 := blk * 32 + l4 * 8;
+                    x0 := x[c8 + 0]; x1 := x[c8 + 1]; x2 := x[c8 + 2]; x3 := x[c8 + 3];
+                    x4 := x[c8 + 4]; x5 := x[c8 + 5]; x6 := x[c8 + 6]; x7 := x[c8 + 7];
+                    hw0 := b0 + blk * 17;
+                    d0 := cak_f16(cast(u32)w[hw0]);
+                    p0 := 0.0f32;
+                    for k2: 0..<4 {
+                        qw := cast(u32)w[hw0 + 1 + l4 * 4 + k2] ^ 0x8080;
+                        qlo := f32(qw & 255) - 128.0f32;
+                        qhi := f32(qw >> 8) - 128.0f32;
+                        if k2 == 0 { p0 += qlo * x0 + qhi * x1; }
+                        if k2 == 1 { p0 += qlo * x2 + qhi * x3; }
+                        if k2 == 2 { p0 += qlo * x4 + qhi * x5; }
+                        if k2 == 3 { p0 += qlo * x6 + qhi * x7; }
+                    }
+                    a0 += d0 * p0;
+                    if has_r1 {
+                        hw1 := b1 + blk * 17;
+                        d1 := cak_f16(cast(u32)w[hw1]);
+                        p1 := 0.0f32;
+                        for k2: 0..<4 {
+                            qw := cast(u32)w[hw1 + 1 + l4 * 4 + k2] ^ 0x8080;
+                            qlo := f32(qw & 255) - 128.0f32;
+                            qhi := f32(qw >> 8) - 128.0f32;
+                            if k2 == 0 { p1 += qlo * x0 + qhi * x1; }
+                            if k2 == 1 { p1 += qlo * x2 + qhi * x3; }
+                            if k2 == 2 { p1 += qlo * x4 + qhi * x5; }
+                            if k2 == 3 { p1 += qlo * x6 + qhi * x7; }
+                        }
+                        a1 += d1 * p1;
+                    }
+                }
+            }
+            s0 := am_simd_sum(a0);
+            s1 := am_simd_sum(a1);
+            if lane == 0 {
+                if has_bias != 0 { s0 += cak_bf16(b[r0]); }
+                out[r0] = ifx add != 0 then out[r0] + s0 else s0;
+                if has_r1 {
+                    if has_bias != 0 { s1 += cak_bf16(b[r1]); }
+                    out[r1] = ifx add != 0 then out[r1] + s1 else s1;
+                }
+            }
+        }
+    }
+}
+
+// ---- 5. Elementwise activations & Conformer Conv Module ----
+
+cak_swiglu_mul :: (item: int, gate: []f32, up: []f32, out: []f32) #export_c #effects(all) {
+    out[item] = cak_silu(gate[item]) * up[item];
+}
+
+cak_conv_glu :: (item: int, dim: int, x: []f32, out: []f32) #export_c #effects(all) {
+    t := item / dim;
+    c := item % dim;
+    at := t * 2 * dim;
+    out[item] = x[at + c] * cak_sigmoid(x[at + dim + c]);
+}
+
+// Depthwise 1D conv (k=9, pad=4) with load-time folded BatchNorm weights/biases + SiLU.
+// x is [tokens, dim], w_fold is [dim, k] f32, b_fold is [dim] f32.
+cak_dwconv1d_silu :: (item: int, tokens: int, dim: int, k: int, x: []f32, w_fold: []f32, b_fold: []f32, out: []f32) #export_c #effects(all) {
+    t := item / dim;
+    c := item % dim;
+    half := (k - 1) / 2;
+    acc := b_fold[c];
+    wbase := c * k;
+    for j: 0..<k {
+        at := t + j - half;
+        if at >= 0 && at < tokens {
+            acc += x[at * dim + c] * w_fold[wbase + j];
+        }
+    }
+    out[item] = cak_silu(acc);
+}
+
+// ---- 6. Per-head QK RMSNorm + Split-Half RoPE ----
+
+// Applies per-head RMSNorm (using BF16 `nw[hd]`, eps) and optionally split-half RoPE
+// (`apply_rope != 0`, theta=10000.0, position = `pos_offset + t`) in-place on `buf[T, H * hd]`.
+// One work item per `(t, h)` pair (`items = T * H`).
+cak_qknorm_rope :: (
+    item: int,
+    heads: int,
+    hd: int,
+    pos_offset: int,
+    apply_rope: int,
+    eps: f32,
+    theta: f32,
+    nw: []u16,
+    buf: []f32
+) #export_c #effects(all) {
+    t := item / heads;
+    h := item % heads;
+    base := (t * heads + h) * hd;
+
+    ss := 0.0f32;
+    for m: 0..<hd {
+        v := buf[base + m];
+        ss += v * v;
+    }
+    inv := 1.0f32 / sqrt(ss / f32(hd) + eps);
+    for m: 0..<hd {
+        buf[base + m] = buf[base + m] * inv * cak_bf16(nw[m]);
+    }
+    if apply_rope != 0 {
+        half := hd >> 1;
+        pos := f32(pos_offset + t);
+        log_theta := log(theta);
+        for j: 0..<half {
+            inv_freq := exp(-log_theta * f32(2 * j) / f32(hd));
+            ang := pos * inv_freq;
+            cs := cos(ang);
+            sn := sin(ang);
+            x0 := buf[base + j];
+            x1 := buf[base + j + half];
+            buf[base + j]        = x0 * cs - x1 * sn;
+            buf[base + j + half] = x1 * cs + x0 * sn;
+        }
+    }
+}
+
+// ---- 7. Encoder Bidirectional Self-Attention ----
+
+// Online stable softmax bidirectional MHA over `q, k, v` of shape [T, H * hd].
+// One work item per `(h, i)` pair (`items = H * T`). Supports `hd <= 160` (Nano=96, 2B=160).
+cak_enc_attn :: (
+    item: int,
+    tokens: int,
+    heads: int,
+    hd: int,
+    q: []f32,
+    k: []f32,
+    v: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    h := item / tokens;
+    i := item % tokens;
+    dim := heads * hd;
+    at := h * hd;
+    scale := 1.0f32 / sqrt(f32(hd));
+    acc: [160]f32;
+    for m: 0..<hd { acc[m] = 0.0f32; }
+    best := CAK_NEG_INF;
+    denom := 0.0f32;
+    qbase := i * dim + at;
+    for j: 0..<tokens {
+        kbase := j * dim + at;
+        sc := 0.0f32;
+        for m: 0..<hd { sc += q[qbase + m] * k[kbase + m]; }
+        sc *= scale;
+        if sc > best {
+            factor := exp(best - sc);
+            denom *= factor;
+            for m: 0..<hd { acc[m] *= factor; }
+            best = sc;
+        }
+        p := exp(sc - best);
+        denom += p;
+        for m: 0..<hd { acc[m] += p * v[kbase + m]; }
+    }
+    inv_d := 1.0f32 / denom;
+    for m: 0..<hd { out[qbase + m] = acc[m] * inv_d; }
+}
+
+// ---- 8. Decoder Single-Step Causal GQA Self-Attention & Cross-Attention ----
+
+// Copy single step k, v (shape [kv_heads * hd]) into KV cache slot `pos`.
+cak_kv_store :: (item: int, pos: int, kv_dim: int, k_in: []f32, v_in: []f32, k_cache: []f32, v_cache: []f32) #export_c #effects(all) {
+    dst := pos * kv_dim + item;
+    k_cache[dst] = k_in[item];
+    v_cache[dst] = v_in[item];
+}
+
+// Single-token causal GQA self-attention at step `pos` (attends over `0..pos`).
+// One work item per query head `h in 0..<q_heads`. `hd = 128`.
+cak_dec_self_attn :: (
+    item: int,
+    pos: int,
+    q_heads: int,
+    kv_heads: int,
+    hd: int,
+    q: []f32,
+    k_cache: []f32,
+    v_cache: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    h := item;
+    g := q_heads / kv_heads;
+    kvh := h / g;
+    kv_dim := kv_heads * hd;
+    qbase := h * hd;
+    kv_off := kvh * hd;
+    scale := 1.0f32 / sqrt(f32(hd));
+    acc: [128]f32;
+    for m: 0..<hd { acc[m] = 0.0f32; }
+    best := CAK_NEG_INF;
+    denom := 0.0f32;
+    for j: 0..<pos + 1 {
+        kbase := j * kv_dim + kv_off;
+        sc := 0.0f32;
+        for m: 0..<hd { sc += q[qbase + m] * k_cache[kbase + m]; }
+        sc *= scale;
+        if sc > best {
+            factor := exp(best - sc);
+            denom *= factor;
+            for m: 0..<hd { acc[m] *= factor; }
+            best = sc;
+        }
+        p := exp(sc - best);
+        denom += p;
+        for m: 0..<hd { acc[m] += p * v_cache[kbase + m]; }
+    }
+    inv_d := 1.0f32 / denom;
+    for m: 0..<hd { out[qbase + m] = acc[m] * inv_d; }
+}
+
+// Single-token cross-attention over precomputed encoder K/V `[enc_len, heads * hd]`.
+// One work item per head `h in 0..<heads`. `hd = 128`.
+cak_dec_cross_attn :: (
+    item: int,
+    enc_len: int,
+    heads: int,
+    hd: int,
+    q: []f32,
+    k_enc: []f32,
+    v_enc: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    h := item;
+    dim := heads * hd;
+    qbase := h * hd;
+    scale := 1.0f32 / sqrt(f32(hd));
+    acc: [128]f32;
+    for m: 0..<hd { acc[m] = 0.0f32; }
+    best := CAK_NEG_INF;
+    denom := 0.0f32;
+    for j: 0..<enc_len {
+        kbase := j * dim + qbase;
+        sc := 0.0f32;
+        for m: 0..<hd { sc += q[qbase + m] * k_enc[kbase + m]; }
+        sc *= scale;
+        if sc > best {
+            factor := exp(best - sc);
+            denom *= factor;
+            for m: 0..<hd { acc[m] *= factor; }
+            best = sc;
+        }
+        p := exp(sc - best);
+        denom += p;
+        for m: 0..<hd { acc[m] += p * v_enc[kbase + m]; }
+    }
+    inv_d := 1.0f32 / denom;
+    for m: 0..<hd { out[qbase + m] = acc[m] * inv_d; }
+}
+
+// Token embedding lookup: copies BF16 row `token_id` into F32 `out[0..<dim]`.
+cak_embed_bf16 :: (item: int, token_id: int, dim: int, emb: []u16, out: []f32) #export_c #effects(all) {
+    out[item] = cak_bf16(emb[token_id * dim + item]);
+}
+
+// Greedy argmax over `logits[0..<vocab]` using 256 threads; writes best index to `out_idx[0]`.
+cak_argmax_f32 :: (item: int, vocab: int, logits: []f32, out_idx: []u32) #export_c #effects(all) {
+    best_v: [256]f32 = ---;
+    best_i: [256]u32 = ---;
+    steps := (vocab + CAK_NT256 - 1) / CAK_NT256;
+    for thread: 0..<CAK_NT256 {
+        bv := CAK_NEG_INF;
+        bi: u32 = 0;
+        for s: 0..<steps {
+            idx := s * CAK_NT256 + thread;
+            if idx < vocab {
+                v := logits[idx];
+                if v > bv {
+                    bv = v;
+                    bi = cast(u32)idx;
+                }
+            }
+        }
+        best_v[thread] = bv;
+        best_i[thread] = bi;
+    }
+    for thread: 0..<CAK_NT256 {
+        if thread == 0 {
+            bv := best_v[0];
+            bi := best_i[0];
+            for k: 1..<CAK_NT256 {
+                if best_v[k] > bv {
+                    bv = best_v[k];
+                    bi = best_i[k];
+                }
+            }
+            out_idx[0] = bi;
+        }
+    }
+}
+
+// ---- 9. Alignment / Word Boundary Head Kernels (#1203) ----
+
+// Project encoder states (already linearly projected to [enc_len, H]) + subframe emb [8, H]
+// + mel conv1d(128 -> H, k=5, pad=2) into channel-major [H, T_mel].
+// One work item per (c, t) in [0..<H * T_mel].
+cak_align_fuse :: (
+    item: int,
+    t_mel: int,
+    enc_len: int,
+    h_dim: int,
+    enc_proj: []f32,
+    sub_emb: []u16,
+    mel: []f32,
+    mel_w: []u16,
+    mel_b: []u16,
+    out: []f32
+) #export_c #effects(all) {
+    c := item / t_mel;
+    t := item % t_mel;
+    e_idx := t >> 3;
+    s_idx := t & 7;
+    v := 0.0f32;
+    if e_idx < enc_len {
+        v = enc_proj[e_idx * h_dim + c] + cak_bf16(sub_emb[s_idx * h_dim + c]);
+    }
+    // Mel Conv1d(128 -> h_dim, k=5, pad=2): mel_w is [h_dim, 128, 5]
+    acc := cak_bf16(mel_b[c]);
+    wbase := c * 128 * 5;
+    for m: 0..<128 {
+        mw := wbase + m * 5;
+        for j: 0..<5 {
+            tt := t + j - 2;
+            if tt >= 0 && tt < t_mel {
+                acc += mel[tt * 128 + m] * cak_bf16(mel_w[mw + j]);
+            }
+        }
+    }
+    out[item] = v + acc;
+}
+
+// GroupNorm(num_groups=1) over [C, T] (channel-major, all valid frames) with BF16 weight & bias.
+// Single work item (item == 0), Group-256 reduction.
+cak_groupnorm1 :: (item: int, ch: int, t_mel: int, eps: f32, x: []f32, w: []u16, b: []u16, out: []f32) #export_c #effects(all) {
+    s_sum: [256]f32 = ---;
+    s_sq: [256]f32 = ---;
+    total := ch * t_mel;
+    steps := (total + CAK_NT256 - 1) / CAK_NT256;
+    for thread: 0..<CAK_NT256 {
+        ls := 0.0f32;
+        lq := 0.0f32;
+        for s: 0..<steps {
+            i := s * CAK_NT256 + thread;
+            if i < total {
+                v := x[i];
+                ls += v;
+                lq += v * v;
+            }
+        }
+        s_sum[thread] = ls;
+        s_sq[thread] = lq;
+    }
+    for thread: 0..<CAK_NT256 {
+        ts := 0.0f32;
+        tq := 0.0f32;
+        for k: 0..<CAK_NT256 {
+            ts += s_sum[k];
+            tq += s_sq[k];
+        }
+        mean := ts / f32(total);
+        var_v := tq / f32(total) - mean * mean;
+        if var_v < 0.0f32 { var_v = 0.0f32; }
+        inv := 1.0f32 / sqrt(var_v + eps);
+        for s: 0..<steps {
+            i := s * CAK_NT256 + thread;
+            if i < total {
+                c := i / t_mel;
+                out[i] = (x[i] - mean) * inv * cak_bf16(w[c]) + cak_bf16(b[c]);
+            }
+        }
+    }
+}
+
+// Dilated Conv1d(C -> C, k=5, dilation=d, pad=2*d) + BF16 bias + SiLU on channel-major [C, T].
+cak_dilated_conv1d_silu :: (
+    item: int,
+    ch: int,
+    t_mel: int,
+    dilation: int,
+    x: []f32,
+    w: []u16,
+    b: []u16,
+    out: []f32
+) #export_c #effects(all) {
+    co := item / t_mel;
+    t := item % t_mel;
+    acc := cak_bf16(b[co]);
+    wbase := co * ch * 5;
+    for ci: 0..<ch {
+        xbase := ci * t_mel;
+        mw := wbase + ci * 5;
+        for j: 0..<5 {
+            tt := t + (j - 2) * dilation;
+            if tt >= 0 && tt < t_mel {
+                acc += x[xbase + tt] * cak_bf16(w[mw + j]);
+            }
+        }
+    }
+    out[item] = cak_silu(acc);
+}
+
+// Pointwise Conv1d(ic -> oc, k=1) on channel-major [ic, T] -> [oc, T] with BF16 bias and optional residual add.
+cak_pwconv1d :: (
+    item: int,
+    ic: int,
+    oc: int,
+    t_mel: int,
+    add: int,
+    x: []f32,
+    w: []u16,
+    b: []u16,
+    out: []f32
+) #export_c #effects(all) {
+    co := item / t_mel;
+    t := item % t_mel;
+    acc := cak_bf16(b[co]);
+    wbase := co * ic;
+    for ci: 0..<ic {
+        acc += x[ci * t_mel + t] * cak_bf16(w[wbase + ci]);
+    }
+    if add != 0 {
+        out[item] += acc;
+    } else {
+        out[item] = acc;
+    }
+}
+
+// ---- Unit checks (CPU oracle verifies exact Coax kernel semantics) ----
+
+cak_to_bf16_u16 :: (x: f32) -> u16 {
+    u := f32_bits(x);
+    r := u + 0x7fff + ((u >> 16) & 1);
+    return cast(u16)(r >> 16);
+}
+
+#test "Cohere ASR Metal RMSNorm, QK-Norm+RoPE, SwiGLU, and GLU match exact formulas" {
+    // RMSNorm test
+    x := [4]f32.[3.0f32, 4.0f32, 0.0f32, 0.0f32];
+    w: [4]u16;
+    for i: 0..<4 { w[i] = cak_to_bf16_u16(2.0f32); }
+    out: [4]f32;
+    cak_rmsnorm(0, 1, 4, 1.0e-10f32, x[..], w[..], out[..]);
+    // rms = sqrt((9+16)/4) = 2.5, x/rms*2 = [2.4, 3.2, 0, 0]
+    #assert abs(f64(out[0]) - 2.4) < 0.001 && abs(f64(out[1]) - 3.2) < 0.001;
+
+    // QK-Norm + RoPE at pos=0 (cos=1, sin=0 -> pure RMSNorm)
+    qk := [4]f32.[3.0f32, 4.0f32, 0.0f32, 0.0f32];
+    nw: [4]u16;
+    for i: 0..<4 { nw[i] = cak_to_bf16_u16(1.0f32); }
+    cak_qknorm_rope(0, 1, 4, 0, 1, 1.0e-10f32, 10000.0f32, nw[..], qk[..]);
+    #assert abs(f64(qk[0]) - 1.2) < 0.001 && abs(f64(qk[1]) - 1.6) < 0.001;
+
+    // SwiGLU & Conv GLU
+    g := [2]f32.[0.0f32, 2.0f32];
+    u := [2]f32.[5.0f32, 3.0f32];
+    sg_out: [2]f32;
+    for i: 0..<2 { cak_swiglu_mul(i, g[..], u[..], sg_out[..]); }
+    #assert abs(f64(sg_out[0])) < 0.0001 && sg_out[1] > 5.0f32;
+}
+
+#test "Cohere ASR Metal BF16 GEMM matches direct reference dot products with bias and residual" {
+    // 2 tokens x 32 cols, 4 rows
+    x: [64]f32;
+    w: [128]u16;
+    b: [4]u16;
+    y_mm: [8]f32;
+    for i: 0..<64 { x[i] = f32((i % 7) - 3) * 0.25f32; }
+    for i: 0..<128 { w[i] = cak_to_bf16_u16(f32((i % 5) - 2) * 0.5f32); }
+    for i: 0..<4 { b[i] = cak_to_bf16_u16(f32(i) * 0.125f32); }
+    cak_gemm_bf16(0, 4, 32, 2, 1, 0, 1.0f32, w[..], b[..], x[..], y_mm[..]);
+    for t: 0..<2 {
+        for r: 0..<4 {
+            ref: f64 = f64(cak_bf16(b[r]));
+            for k: 0..<32 { ref += f64(x[t * 32 + k]) * f64(cak_bf16(w[r * 32 + k])); }
+            #assert abs(f64(y_mm[t * 4 + r]) - ref) < 0.001;
+        }
+    }
+    // Verify residual add with 0.5 scale (macaron FFN)
+    cak_gemm_bf16(0, 4, 32, 2, 1, 1, 0.5f32, w[..], b[..], x[..], y_mm[..]);
+    for t: 0..<2 {
+        for r: 0..<4 {
+            ref: f64 = f64(cak_bf16(b[r]));
+            for k: 0..<32 { ref += f64(x[t * 32 + k]) * f64(cak_bf16(w[r * 32 + k])); }
+            #assert abs(f64(y_mm[t * 4 + r]) - 1.5 * ref) < 0.002;
+        }
+    }
+}

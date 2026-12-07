@@ -1,0 +1,288 @@
+// Pure-Coax CTC forced alignment and word-boundary refinement DP for Cohere Transcribe 2.
+//
+// Exact port of:
+// - `torchaudio.functional.forced_align` + `merge_tokens` (Viterbi path over log-probs)
+// - `CohereAsrV2Processor._place_word_boundaries` (dynamic programming over 10 ms boundary scores)
+
+COA_ALIGN_NEG_INF :: -1.0e30;
+
+// Viterbi CTC forced alignment of `targets[0..<L]` over `log_probs[T, V]` (row-major).
+// Note: `log_probs` may be pre-compactly indexed or full vocab; here `stride` is the vocab width.
+// Writes 0-based `[out_start[i], out_end[i])` frame spans for each target `i in 0..<L`.
+// Returns 0 on success, -1 if infeasible (too few frames or invalid args).
+coa_ctc_forced_align :: (
+    log_probs: []f32,
+    t_frames: int,
+    vocab_stride: int,
+    targets: []int,
+    blank_id: int,
+    out_start: []int,
+    out_end: []int,
+    scratch_dp: []f64,
+    scratch_bp: []u8
+) -> int #export_c #effects(all) {
+    L := targets.count;
+    if L <= 0 || t_frames <= 0 || vocab_stride <= 0 { return -1; }
+    if out_start.count < L || out_end.count < L { return -1; }
+    if blank_id < 0 || blank_id >= vocab_stride { return -1; }
+
+    repeats := 0;
+    for i: 0..<L {
+        if targets[i] < 0 || targets[i] >= vocab_stride { return -1; }
+        if i + 1 < L && targets[i] == targets[i + 1] { repeats += 1; }
+    }
+    if t_frames < L + repeats { return -1; }
+
+    // Extended CTC state sequence S = 2*L + 1:
+    // even index 2*k -> blank_id
+    // odd index 2*k + 1 -> targets[k]
+    S := 2 * L + 1;
+    if scratch_dp.count < 2 * S || scratch_bp.count < t_frames * S { return -1; }
+
+    // t = 0: only state 0 (blank) and state 1 (targets[0]) are reachable
+    for s: 0..<S {
+        scratch_dp[s] = COA_ALIGN_NEG_INF;
+        scratch_bp[s] = 0;
+    }
+    scratch_dp[0] = f64(log_probs[blank_id]);
+    scratch_dp[1] = f64(log_probs[targets[0]]);
+
+    // Forward Viterbi pass
+    for t: 1..<t_frames {
+        prev_off := ((t - 1) & 1) * S;
+        curr_off := (t & 1) * S;
+        lp_off := t * vocab_stride;
+        bp_off := t * S;
+
+        for s: 0..<S {
+            tok := ifx (s & 1) == 0 then blank_id else targets[s >> 1];
+            emit := f64(log_probs[lp_off + tok]);
+
+            best := scratch_dp[prev_off + s];
+            best_from: u8 = 0; // stay at s
+
+            if s > 0 {
+                cand1 := scratch_dp[prev_off + s - 1];
+                if cand1 > best {
+                    best = cand1;
+                    best_from = 1; // from s - 1
+                }
+            }
+            if (s & 1) == 1 && s >= 3 {
+                // Skip blank from s - 2 if targets[s>>1] != targets[(s>>1) - 1]
+                cur_lbl := targets[s >> 1];
+                prev_lbl := targets[(s >> 1) - 1];
+                if cur_lbl != prev_lbl {
+                    cand2 := scratch_dp[prev_off + s - 2];
+                    if cand2 > best {
+                        best = cand2;
+                        best_from = 2; // from s - 2
+                    }
+                }
+            }
+            if best > COA_ALIGN_NEG_INF * 0.5 {
+                scratch_dp[curr_off + s] = best + emit;
+            } else {
+                scratch_dp[curr_off + s] = COA_ALIGN_NEG_INF;
+            }
+            scratch_bp[bp_off + s] = best_from;
+        }
+    }
+
+    last_off := ((t_frames - 1) & 1) * S;
+    state := S - 1;
+    if scratch_dp[last_off + S - 2] > scratch_dp[last_off + S - 1] {
+        state = S - 2;
+    }
+    if scratch_dp[last_off + state] <= COA_ALIGN_NEG_INF * 0.5 {
+        return -1;
+    }
+
+    for i: 0..<L {
+        out_start[i] = t_frames;
+        out_end[i] = 0;
+    }
+
+    // Backtrack from t = t_frames - 1 down to 0
+    t := t_frames - 1;
+    while t >= 0 {
+        if (state & 1) == 1 {
+            lbl_idx := state >> 1;
+            if t < out_start[lbl_idx] { out_start[lbl_idx] = t; }
+            if t + 1 > out_end[lbl_idx] { out_end[lbl_idx] = t + 1; }
+        }
+        if t > 0 {
+            step := cast(int)scratch_bp[t * S + state];
+            state -= step;
+        }
+        t -= 1;
+    }
+
+    for i: 0..<L {
+        if out_start[i] >= out_end[i] { return -1; }
+    }
+    return 0;
+}
+
+// Dynamic program matching `CohereAsrV2Processor._place_word_boundaries`:
+// Places `start_1 < end_1 <= start_2 < end_2 <= ...` at 10 ms spectrogram frames,
+// each word at least `min_dur` frames long, each boundary within `window` frames of its anchor,
+// maximizing sum(boundary_score - penalty * |pos - anchor|).
+// `scratch_vals` needs >= 2 * num_pos, `scratch_bp` needs >= 2 * num_words * num_pos.
+// Returns 0 on success, -1 if infeasible.
+coa_floor_int :: (x: f64) -> int {
+    i := cast(int)x;
+    if f64(i) > x { return i - 1; }
+    return i;
+}
+
+coa_ceil_int :: (x: f64) -> int {
+    i := cast(int)x;
+    if f64(i) < x { return i + 1; }
+    return i;
+}
+
+coa_place_word_boundaries :: (
+    start_scores: []f64,
+    end_scores: []f64,
+    num_pos: int,
+    anchor_starts: []f64,
+    anchor_ends: []f64,
+    num_words: int,
+    window: f64,
+    penalty: f64,
+    min_dur: int,
+    out_starts: []int,
+    out_ends: []int,
+    scratch_prev_best: []f64,
+    scratch_prev_idx: []int,
+    scratch_bp: []int
+) -> int #export_c #effects(all) {
+    if num_words == 0 { return 0; }
+    if num_words < 0 || num_pos <= 0 { return -1; }
+    if start_scores.count < num_pos || end_scores.count < num_pos { return -1; }
+    if anchor_starts.count < num_words || anchor_ends.count < num_words { return -1; }
+    if out_starts.count < num_words || out_ends.count < num_words { return -1; }
+    num_b := 2 * num_words;
+    if scratch_prev_best.count < 2 * num_pos || scratch_prev_idx.count < num_pos || scratch_bp.count < num_b * num_pos {
+        return -1;
+    }
+
+    unreach := -1.0e18;
+    prev_low := 0;
+    prev_high := -1;
+
+    for b: 0..<num_b {
+        is_end := (b & 1) == 1;
+        anchor := ifx is_end then anchor_ends[b >> 1] else anchor_starts[b >> 1];
+        low := coa_floor_int(anchor - window);
+        high := coa_ceil_int(anchor + window);
+        if low < 0 { low = 0; }
+        if high >= num_pos { high = num_pos - 1; }
+        if low > high { return -1; }
+
+        cur_off := (b & 1) * num_pos;
+        best_any := unreach;
+        for p: low..<high + 1 {
+            raw := ifx is_end then end_scores[p] else start_scores[p];
+            sc := raw - penalty * abs(f64(p) - anchor);
+            if b == 0 {
+                scratch_prev_best[cur_off + p] = sc;
+                scratch_bp[b * num_pos + p] = 0;
+                if sc > best_any { best_any = sc; }
+            } else {
+                gap := ifx is_end then min_dur else 0;
+                latest := p - gap;
+                if latest > prev_high { latest = prev_high; }
+                if latest < prev_low {
+                    scratch_prev_best[cur_off + p] = unreach;
+                    scratch_bp[b * num_pos + p] = 0;
+                } else {
+                    pb := scratch_prev_best[((b - 1) & 1) * num_pos + latest];
+                    if pb > unreach * 0.5 {
+                        v := sc + pb;
+                        scratch_prev_best[cur_off + p] = v;
+                        scratch_bp[b * num_pos + p] = scratch_prev_idx[latest];
+                        if v > best_any { best_any = v; }
+                    } else {
+                        scratch_prev_best[cur_off + p] = unreach;
+                        scratch_bp[b * num_pos + p] = 0;
+                    }
+                }
+            }
+        }
+        if best_any < unreach * 0.5 { return -1; }
+
+        // Build running prefix max and latest argmax in [low..high]
+        run_max := unreach;
+        run_idx := low;
+        for p: low..<high + 1 {
+            v := scratch_prev_best[cur_off + p];
+            if v >= run_max {
+                run_max = v;
+                run_idx = p;
+            }
+            scratch_prev_best[cur_off + p] = run_max;
+            scratch_prev_idx[p] = run_idx;
+        }
+        prev_low = low;
+        prev_high = high;
+    }
+
+    // Best final boundary position is scratch_prev_idx[prev_high]
+    pos := scratch_prev_idx[prev_high];
+    b := num_b - 1;
+    while b >= 0 {
+        if (b & 1) == 1 {
+            out_ends[b >> 1] = pos;
+        } else {
+            out_starts[b >> 1] = pos;
+        }
+        if b > 0 {
+            pos = scratch_bp[b * num_pos + pos];
+        }
+        b -= 1;
+    }
+    return 0;
+}
+
+#test "CTC forced alignment finds exact frame spans including repeated labels" {
+    // 6 frames, vocab=4 (blank=3), targets=[1, 1, 2] (requires a blank between the two 1s)
+    lp: [24]f32;
+    for i: 0..<24 { lp[i] = -10.0f32; }
+    // Frame 0: tok 1, Frame 1: blank 3, Frame 2: tok 1, Frame 3: tok 1, Frame 4: tok 2, Frame 5: blank 3
+    lp[0*4 + 1] = -0.1f32;
+    lp[1*4 + 3] = -0.1f32;
+    lp[2*4 + 1] = -0.1f32;
+    lp[3*4 + 1] = -0.1f32;
+    lp[4*4 + 2] = -0.1f32;
+    lp[5*4 + 3] = -0.1f32;
+
+    targets := [3]int.[1, 1, 2];
+    st: [3]int;
+    en: [3]int;
+    dp: [64]f64;
+    bp: [256]u8;
+    #assert coa_ctc_forced_align(lp[..], 6, 4, targets[..], 3, st[..], en[..], dp[..], bp[..]) == 0;
+    #assert st[0] == 0 && en[0] == 1;
+    #assert st[1] == 2 && en[1] == 4;
+    #assert st[2] == 4 && en[2] == 5;
+}
+
+#test "Word boundary DP snaps boundaries to high-scoring peaks respecting min duration and order" {
+    ss: [40]f64;
+    es: [40]f64;
+    for i: 0..<40 { ss[i] = -5.0; es[i] = -5.0; }
+    // Word 0 true span [5, 14], Word 1 true span [16, 28]
+    ss[5] = -0.05; es[14] = -0.05;
+    ss[16] = -0.05; es[28] = -0.05;
+    as_arr := [2]f64.[4.0, 17.0];
+    ae_arr := [2]f64.[13.0, 27.0];
+    os: [2]int;
+    oe: [2]int;
+    pb: [80]f64;
+    pi: [40]int;
+    bp: [160]int;
+    #assert coa_place_word_boundaries(ss[..], es[..], 40, as_arr[..], ae_arr[..], 2, 10.0, 0.05, 6, os[..], oe[..], pb[..], pi[..], bp[..]) == 0;
+    #assert os[0] == 5 && oe[0] == 14 && os[1] == 16 && oe[1] == 28;
+}

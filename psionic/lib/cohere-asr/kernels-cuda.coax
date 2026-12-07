@@ -1,0 +1,857 @@
+// Native NVIDIA CUDA compute kernels for Cohere Transcribe 2 (Nano 450M & 2B).
+// Compiled via:
+//   ./coax/bin/coax cuda psionic/lib/cohere-asr/kernels-cuda.coax --pkg coax=coax/lib --release
+// Executed via `psionic/platform/cuda-host.c` and `psionic/platform/cohere-asr.c`.
+//
+// Matches the exact kernel names and launch ABI of `kernels.coax` (Metal), plus
+// E4M3FN FP8 weight support using Cohere's shipped `fp8_scales.safetensors`.
+
+#load "@coax/compute/mma.coax";
+
+CAK_NT128 :: 128;
+CAK_NT256 :: 256;
+CAK_NEG_INF :: -3.0e38f32;
+
+// ---- Scalar helpers ----
+
+cak_bf16 :: (h: u16) -> f32 #effects(all) {
+    return f32_from_bits(cast(u32)h << 16);
+}
+
+cak_f16 :: (h: u32) -> f32 #effects(all) {
+    return cu_f16_to_f32(h);
+}
+
+// Decode IEEE FP8 E4M3FN (1 sign, 4 exp bias 7, 3 mantissa; 0x7f/0xff = NaN -> 0) to f32.
+cak_e4m3fn :: (b: u32) -> f32 #effects(all) {
+    sign := ifx (b & 0x80) != 0 then -1.0f32 else 1.0f32;
+    ex := cast(int)((b >> 3) & 15);
+    man := cast(int)(b & 7);
+    if ex == 15 && man == 7 { return 0.0f32; }
+    if ex == 0 {
+        return sign * f32(man) * 0.001953125f32; // 2^-9
+    }
+    v := (1.0f32 + f32(man) * 0.125f32);
+    shift := ex - 7;
+    if shift >= 0 {
+        for _: 0..<shift { v *= 2.0f32; }
+    } else {
+        for _: 0..<-shift { v *= 0.5f32; }
+    }
+    return sign * v;
+}
+
+cak_warp_sum :: (v: f32) -> f32 #effects(all) {
+    s := v;
+    s += cu_shfl_xor_f32(s, 16);
+    s += cu_shfl_xor_f32(s, 8);
+    s += cu_shfl_xor_f32(s, 4);
+    s += cu_shfl_xor_f32(s, 2);
+    s += cu_shfl_xor_f32(s, 1);
+    return s;
+}
+
+cak_sigmoid :: (x: f32) -> f32 #effects(all) {
+    if x >= 0.0f32 { return 1.0f32 / (1.0f32 + exp(-x)); }
+    e := exp(x);
+    return e / (1.0f32 + e);
+}
+
+cak_silu :: (x: f32) -> f32 #effects(all) {
+    return x * cak_sigmoid(x);
+}
+
+// ---- 1. Subsampling Conv2d (8x FastConformer pre-encode with SiLU) ----
+
+cak_conv2d_s2_silu :: (item: int, ih: int, iw: int, oc: int, x: []f32, w: []u16, b: []u16, y: []f32) #export_c #effects(all) {
+    oh := (ih - 1) / 2 + 1;
+    ow := (iw - 1) / 2 + 1;
+    o := item / (oh * ow);
+    rem := item % (oh * ow);
+    r := rem / ow;
+    c := rem % ow;
+    sum := cak_bf16(b[o]);
+    wbase := o * 9;
+    for kr: 0..<3 {
+        yr := r * 2 + kr - 1;
+        if yr >= 0 && yr < ih {
+            for kc: 0..<3 {
+                yc := c * 2 + kc - 1;
+                if yc >= 0 && yc < iw {
+                    sum += x[yr * iw + yc] * cak_bf16(w[wbase + kr * 3 + kc]);
+                }
+            }
+        }
+    }
+    y[item] = cak_silu(sum);
+}
+
+cak_dwconv2d_s2 :: (item: int, ih: int, iw: int, ch: int, x: []f32, w: []u16, b: []u16, y: []f32) #export_c #effects(all) {
+    oh := (ih - 1) / 2 + 1;
+    ow := (iw - 1) / 2 + 1;
+    o := item / (oh * ow);
+    rem := item % (oh * ow);
+    r := rem / ow;
+    c := rem % ow;
+    sum := cak_bf16(b[o]);
+    xbase := o * ih * iw;
+    wbase := o * 9;
+    for kr: 0..<3 {
+        yr := r * 2 + kr - 1;
+        if yr >= 0 && yr < ih {
+            for kc: 0..<3 {
+                yc := c * 2 + kc - 1;
+                if yc >= 0 && yc < iw {
+                    sum += x[xbase + yr * iw + yc] * cak_bf16(w[wbase + kr * 3 + kc]);
+                }
+            }
+        }
+    }
+    y[item] = sum;
+}
+
+cak_pwconv2d_silu :: (item: int, h: int, w_dim: int, ic: int, oc: int, x: []f32, wt: []u16, b: []u16, y: []f32) #export_c #effects(all) {
+    hw := h * w_dim;
+    o := item / hw;
+    pos := item % hw;
+    sum := cak_bf16(b[o]);
+    wbase := o * ic;
+    for ci: 0..<ic {
+        sum += x[ci * hw + pos] * cak_bf16(wt[wbase + ci]);
+    }
+    y[item] = cak_silu(sum);
+}
+
+cak_sub_gather :: (item: int, tokens: int, freq: int, channels: int, x: []f32, y: []f32) #export_c #effects(all) {
+    wide := channels * freq;
+    t := item / wide;
+    rem := item % wide;
+    c := rem / freq;
+    f := rem % freq;
+    y[item] = x[(c * tokens + t) * freq + f];
+}
+
+// ---- 2. RMSNorm ----
+
+cak_rmsnorm :: (item: int, rows: int, dim: int, eps: f32, x: []f32, w: []u16, out: []f32) #export_c #effects(all) {
+    partials: [128]f32 = ---;
+    steps := (dim + CAK_NT128 - 1) / CAK_NT128;
+    for thread: 0..<CAK_NT128 {
+        base := item * dim;
+        local_ss := 0.0f32;
+        for s: 0..<steps {
+            c := s * CAK_NT128 + thread;
+            if c < dim {
+                v := x[base + c];
+                local_ss += v * v;
+            }
+        }
+        partials[thread] = local_ss;
+    }
+    for thread: 0..<CAK_NT128 {
+        total := 0.0f32;
+        for k: 0..<CAK_NT128 { total += partials[k]; }
+        inv := 1.0f32 / sqrt(total / f32(dim) + eps);
+        base := item * dim;
+        for s: 0..<steps {
+            c := s * CAK_NT128 + thread;
+            if c < dim {
+                out[base + c] = x[base + c] * inv * cak_bf16(w[c]);
+            }
+        }
+    }
+}
+
+// ---- 3. Batched SIMT GEMM (64 x 32 tiles, 128 threads) for BF16, Q8_0, and FP8 ----
+
+cak_gemm_bf16 :: (
+    item: int,
+    rows: int,
+    cols: int,
+    n_tok: int,
+    has_bias: int,
+    add: int,
+    res_scale: f32,
+    w: []u16,
+    b: []u16,
+    x: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    xs: [2048]f32 = ---;
+    ws: [1024]f32 = ---;
+    acc: [2048]f32 = ---;
+    r_tiles := (rows + 31) >> 5;
+    t0 := (item / r_tiles) * 64;
+    r0 := (item % r_tiles) * 32;
+    steps := (cols + 31) >> 5;
+
+    for thread: 0..<CAK_NT128 {
+        for i: 0..<16 { acc[thread * 16 + i] = 0.0f32; }
+    }
+    for st: 0..<steps {
+        k0 := st * 32;
+        for thread: 0..<CAK_NT128 {
+            for i: 0..<16 {
+                e := thread + CAK_NT128 * i;
+                tr := e >> 5;
+                kk := e & 31;
+                t := t0 + tr;
+                k := k0 + kk;
+                xs[thread + CAK_NT128 * i] = ifx (t < n_tok && k < cols) then x[t * cols + k] else 0.0f32;
+            }
+            for i: 0..<8 {
+                e := thread + CAK_NT128 * i;
+                rr := e >> 5;
+                kk := e & 31;
+                r := r0 + rr;
+                k := k0 + kk;
+                ws[thread + CAK_NT128 * i] = ifx (r < rows && k < cols) then cak_bf16(w[r * cols + k]) else 0.0f32;
+            }
+        }
+        for thread: 0..<CAK_NT128 {
+            // 128 threads cover 64 rows x 32 cols = 2048 outputs -> 16 outputs per thread (2 rows x 8 cols)
+            lane := thread & 31;
+            warp := thread >> 5;
+            for k: 0..<32 {
+                x0 := xs[lane * 32 + k];
+                x1 := xs[(lane + 32) * 32 + k];
+                for j: 0..<8 {
+                    wv := ws[(warp * 8 + j) * 32 + k];
+                    acc[thread * 16 + j]     += x0 * wv;
+                    acc[thread * 16 + 8 + j] += x1 * wv;
+                }
+            }
+        }
+    }
+    for thread: 0..<CAK_NT128 {
+        lane := thread & 31;
+        warp := thread >> 5;
+        for half: 0..<2 {
+            t := t0 + lane + 32 * half;
+            if t < n_tok {
+                for j: 0..<8 {
+                    r := r0 + warp * 8 + j;
+                    if r < rows {
+                        v := acc[thread * 16 + 8 * half + j];
+                        if has_bias != 0 { v += cak_bf16(b[r]); }
+                        oi := t * rows + r;
+                        if add != 0 {
+                            out[oi] += res_scale * v;
+                        } else {
+                            out[oi] = v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+cak_gemm_q8_0 :: (
+    item: int,
+    rows: int,
+    cols: int,
+    n_tok: int,
+    has_bias: int,
+    add: int,
+    res_scale: f32,
+    w: []u16,
+    b: []u16,
+    x: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    xs: [2048]f32 = ---;
+    ws: [1024]f32 = ---;
+    acc: [2048]f32 = ---;
+    r_tiles := (rows + 31) >> 5;
+    t0 := (item / r_tiles) * 64;
+    r0 := (item % r_tiles) * 32;
+    blocks32 := cols >> 5;
+    row_hw := blocks32 * 17;
+
+    for thread: 0..<CAK_NT128 {
+        for i: 0..<16 { acc[thread * 16 + i] = 0.0f32; }
+    }
+    for blk: 0..<blocks32 {
+        k0 := blk * 32;
+        for thread: 0..<CAK_NT128 {
+            for i: 0..<16 {
+                e := thread + CAK_NT128 * i;
+                tr := e >> 5;
+                kk := e & 31;
+                t := t0 + tr;
+                xs[thread + CAK_NT128 * i] = ifx t < n_tok then x[t * cols + k0 + kk] else 0.0f32;
+            }
+            for i: 0..<8 {
+                e := thread + CAK_NT128 * i;
+                rr := e >> 5;
+                kk := e & 31;
+                r := r0 + rr;
+                val := 0.0f32;
+                if r < rows {
+                    hw := r * row_hw + blk * 17;
+                    d := cak_f16(cast(u32)w[hw]);
+                    qw := cast(u32)w[hw + 1 + (kk >> 1)] ^ 0x8080;
+                    qb := ifx (kk & 1) == 0 then (qw & 255) else (qw >> 8);
+                    val = d * (f32(qb) - 128.0f32);
+                }
+                ws[thread + CAK_NT128 * i] = val;
+            }
+        }
+        for thread: 0..<CAK_NT128 {
+            lane := thread & 31;
+            warp := thread >> 5;
+            for k: 0..<32 {
+                x0 := xs[lane * 32 + k];
+                x1 := xs[(lane + 32) * 32 + k];
+                for j: 0..<8 {
+                    wv := ws[(warp * 8 + j) * 32 + k];
+                    acc[thread * 16 + j]     += x0 * wv;
+                    acc[thread * 16 + 8 + j] += x1 * wv;
+                }
+            }
+        }
+    }
+    for thread: 0..<CAK_NT128 {
+        lane := thread & 31;
+        warp := thread >> 5;
+        for half: 0..<2 {
+            t := t0 + lane + 32 * half;
+            if t < n_tok {
+                for j: 0..<8 {
+                    r := r0 + warp * 8 + j;
+                    if r < rows {
+                        v := acc[thread * 16 + 8 * half + j];
+                        if has_bias != 0 { v += cak_bf16(b[r]); }
+                        oi := t * rows + r;
+                        if add != 0 {
+                            out[oi] += res_scale * v;
+                        } else {
+                            out[oi] = v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// E4M3FN FP8 batched GEMM using per-tensor scale from `fp8_scales.safetensors`.
+// `w_fp8` stores packed E4M3FN bytes in `[]u16` (2 weights per u16, `cols` even).
+cak_gemm_fp8 :: (
+    item: int,
+    rows: int,
+    cols: int,
+    n_tok: int,
+    has_bias: int,
+    add: int,
+    res_scale: f32,
+    w_scale: f32,
+    w_fp8: []u16,
+    b: []u16,
+    x: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    xs: [2048]f32 = ---;
+    ws: [1024]f32 = ---;
+    acc: [2048]f32 = ---;
+    r_tiles := (rows + 31) >> 5;
+    t0 := (item / r_tiles) * 64;
+    r0 := (item % r_tiles) * 32;
+    steps := (cols + 31) >> 5;
+
+    for thread: 0..<CAK_NT128 {
+        for i: 0..<16 { acc[thread * 16 + i] = 0.0f32; }
+    }
+    for st: 0..<steps {
+        k0 := st * 32;
+        for thread: 0..<CAK_NT128 {
+            for i: 0..<16 {
+                e := thread + CAK_NT128 * i;
+                tr := e >> 5;
+                kk := e & 31;
+                t := t0 + tr;
+                k := k0 + kk;
+                xs[thread + CAK_NT128 * i] = ifx (t < n_tok && k < cols) then x[t * cols + k] else 0.0f32;
+            }
+            for i: 0..<8 {
+                e := thread + CAK_NT128 * i;
+                rr := e >> 5;
+                kk := e & 31;
+                r := r0 + rr;
+                k := k0 + kk;
+                val := 0.0f32;
+                if r < rows && k < cols {
+                    byte_idx := r * cols + k;
+                    wd := cast(u32)w_fp8[byte_idx >> 1];
+                    fb := ifx (byte_idx & 1) == 0 then (wd & 255) else (wd >> 8);
+                    val = cak_e4m3fn(fb) * w_scale;
+                }
+                ws[thread + CAK_NT128 * i] = val;
+            }
+        }
+        for thread: 0..<CAK_NT128 {
+            lane := thread & 31;
+            warp := thread >> 5;
+            for k: 0..<32 {
+                x0 := xs[lane * 32 + k];
+                x1 := xs[(lane + 32) * 32 + k];
+                for j: 0..<8 {
+                    wv := ws[(warp * 8 + j) * 32 + k];
+                    acc[thread * 16 + j]     += x0 * wv;
+                    acc[thread * 16 + 8 + j] += x1 * wv;
+                }
+            }
+        }
+    }
+    for thread: 0..<CAK_NT128 {
+        lane := thread & 31;
+        warp := thread >> 5;
+        for half: 0..<2 {
+            t := t0 + lane + 32 * half;
+            if t < n_tok {
+                for j: 0..<8 {
+                    r := r0 + warp * 8 + j;
+                    if r < rows {
+                        v := acc[thread * 16 + 8 * half + j];
+                        if has_bias != 0 { v += cak_bf16(b[r]); }
+                        oi := t * rows + r;
+                        if add != 0 {
+                            out[oi] += res_scale * v;
+                        } else {
+                            out[oi] = v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- 4. Single-Token MatVec (Group-128, warp shuffle) ----
+
+cak_matvec_bf16 :: (
+    item: int,
+    rows: int,
+    cols: int,
+    has_bias: int,
+    add: int,
+    w: []u16,
+    b: []u16,
+    x: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    blocks32 := cols >> 5;
+    steps := (blocks32 + 7) >> 3;
+    for thread: 0..<CAK_NT128 {
+        sg := thread >> 5;
+        lane := thread & 31;
+        blk_lane := lane >> 2;
+        l4 := lane & 3;
+        r0 := item * 8 + sg * 2;
+        r1 := r0 + 1;
+        if r0 < rows {
+            has_r1 := r1 < rows;
+            b0 := r0 * cols;
+            b1 := (ifx has_r1 then r1 else r0) * cols;
+            a0 := 0.0f32;
+            a1 := 0.0f32;
+            for st: 0..<steps {
+                blk := st * 8 + blk_lane;
+                if blk < blocks32 {
+                    c8 := blk * 32 + l4 * 8;
+                    for k: 0..<8 {
+                        xv := x[c8 + k];
+                        a0 += cak_bf16(w[b0 + c8 + k]) * xv;
+                        if has_r1 { a1 += cak_bf16(w[b1 + c8 + k]) * xv; }
+                    }
+                }
+            }
+            s0 := cak_warp_sum(a0);
+            s1 := cak_warp_sum(a1);
+            if lane == 0 {
+                if has_bias != 0 { s0 += cak_bf16(b[r0]); }
+                out[r0] = ifx add != 0 then out[r0] + s0 else s0;
+                if has_r1 {
+                    if has_bias != 0 { s1 += cak_bf16(b[r1]); }
+                    out[r1] = ifx add != 0 then out[r1] + s1 else s1;
+                }
+            }
+        }
+    }
+}
+
+cak_matvec_q8_0 :: (
+    item: int,
+    rows: int,
+    cols: int,
+    has_bias: int,
+    add: int,
+    w: []u16,
+    b: []u16,
+    x: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    blocks32 := cols >> 5;
+    row_hw := blocks32 * 17;
+    steps := (blocks32 + 7) >> 3;
+    for thread: 0..<CAK_NT128 {
+        sg := thread >> 5;
+        lane := thread & 31;
+        blk_lane := lane >> 2;
+        l4 := lane & 3;
+        r0 := item * 8 + sg * 2;
+        r1 := r0 + 1;
+        if r0 < rows {
+            has_r1 := r1 < rows;
+            b0 := r0 * row_hw;
+            b1 := (ifx has_r1 then r1 else r0) * row_hw;
+            a0 := 0.0f32;
+            a1 := 0.0f32;
+            for st: 0..<steps {
+                blk := st * 8 + blk_lane;
+                if blk < blocks32 {
+                    c8 := blk * 32 + l4 * 8;
+                    hw0 := b0 + blk * 17;
+                    d0 := cak_f16(cast(u32)w[hw0]);
+                    p0 := 0.0f32;
+                    for k2: 0..<4 {
+                        qw := cast(u32)w[hw0 + 1 + l4 * 4 + k2] ^ 0x8080;
+                        p0 += (f32(qw & 255) - 128.0f32) * x[c8 + k2 * 2]
+                            + (f32(qw >> 8) - 128.0f32) * x[c8 + k2 * 2 + 1];
+                    }
+                    a0 += d0 * p0;
+                    if has_r1 {
+                        hw1 := b1 + blk * 17;
+                        d1 := cak_f16(cast(u32)w[hw1]);
+                        p1 := 0.0f32;
+                        for k2: 0..<4 {
+                            qw := cast(u32)w[hw1 + 1 + l4 * 4 + k2] ^ 0x8080;
+                            p1 += (f32(qw & 255) - 128.0f32) * x[c8 + k2 * 2]
+                                + (f32(qw >> 8) - 128.0f32) * x[c8 + k2 * 2 + 1];
+                        }
+                        a1 += d1 * p1;
+                    }
+                }
+            }
+            s0 := cak_warp_sum(a0);
+            s1 := cak_warp_sum(a1);
+            if lane == 0 {
+                if has_bias != 0 { s0 += cak_bf16(b[r0]); }
+                out[r0] = ifx add != 0 then out[r0] + s0 else s0;
+                if has_r1 {
+                    if has_bias != 0 { s1 += cak_bf16(b[r1]); }
+                    out[r1] = ifx add != 0 then out[r1] + s1 else s1;
+                }
+            }
+        }
+    }
+}
+
+// ---- 5. Remaining kernels (shared logic with Metal) ----
+
+cak_swiglu_mul :: (item: int, gate: []f32, up: []f32, out: []f32) #export_c #effects(all) {
+    out[item] = cak_silu(gate[item]) * up[item];
+}
+
+cak_conv_glu :: (item: int, dim: int, x: []f32, out: []f32) #export_c #effects(all) {
+    t := item / dim;
+    c := item % dim;
+    at := t * 2 * dim;
+    out[item] = x[at + c] * cak_sigmoid(x[at + dim + c]);
+}
+
+cak_dwconv1d_silu :: (item: int, tokens: int, dim: int, k: int, x: []f32, w_fold: []f32, b_fold: []f32, out: []f32) #export_c #effects(all) {
+    t := item / dim;
+    c := item % dim;
+    half := (k - 1) / 2;
+    acc := b_fold[c];
+    wbase := c * k;
+    for j: 0..<k {
+        at := t + j - half;
+        if at >= 0 && at < tokens {
+            acc += x[at * dim + c] * w_fold[wbase + j];
+        }
+    }
+    out[item] = cak_silu(acc);
+}
+
+cak_qknorm_rope :: (
+    item: int,
+    heads: int,
+    hd: int,
+    pos_offset: int,
+    apply_rope: int,
+    eps: f32,
+    theta: f32,
+    nw: []u16,
+    buf: []f32
+) #export_c #effects(all) {
+    t := item / heads;
+    h := item % heads;
+    base := (t * heads + h) * hd;
+    ss := 0.0f32;
+    for m: 0..<hd {
+        v := buf[base + m];
+        ss += v * v;
+    }
+    inv := 1.0f32 / sqrt(ss / f32(hd) + eps);
+    for m: 0..<hd {
+        buf[base + m] = buf[base + m] * inv * cak_bf16(nw[m]);
+    }
+    if apply_rope != 0 {
+        half := hd >> 1;
+        pos := f32(pos_offset + t);
+        log_theta := log(theta);
+        for j: 0..<half {
+            inv_freq := exp(-log_theta * f32(2 * j) / f32(hd));
+            ang := pos * inv_freq;
+            cs := cos(ang);
+            sn := sin(ang);
+            x0 := buf[base + j];
+            x1 := buf[base + j + half];
+            buf[base + j]        = x0 * cs - x1 * sn;
+            buf[base + j + half] = x1 * cs + x0 * sn;
+        }
+    }
+}
+
+cak_enc_attn :: (item: int, tokens: int, heads: int, hd: int, q: []f32, k: []f32, v: []f32, out: []f32) #export_c #effects(all) {
+    h := item / tokens;
+    i := item % tokens;
+    dim := heads * hd;
+    at := h * hd;
+    scale := 1.0f32 / sqrt(f32(hd));
+    acc: [160]f32;
+    for m: 0..<hd { acc[m] = 0.0f32; }
+    best := CAK_NEG_INF;
+    denom := 0.0f32;
+    qbase := i * dim + at;
+    for j: 0..<tokens {
+        kbase := j * dim + at;
+        sc := 0.0f32;
+        for m: 0..<hd { sc += q[qbase + m] * k[kbase + m]; }
+        sc *= scale;
+        if sc > best {
+            factor := exp(best - sc);
+            denom *= factor;
+            for m: 0..<hd { acc[m] *= factor; }
+            best = sc;
+        }
+        p := exp(sc - best);
+        denom += p;
+        for m: 0..<hd { acc[m] += p * v[kbase + m]; }
+    }
+    inv_d := 1.0f32 / denom;
+    for m: 0..<hd { out[qbase + m] = acc[m] * inv_d; }
+}
+
+cak_kv_store :: (item: int, pos: int, kv_dim: int, k_in: []f32, v_in: []f32, k_cache: []f32, v_cache: []f32) #export_c #effects(all) {
+    dst := pos * kv_dim + item;
+    k_cache[dst] = k_in[item];
+    v_cache[dst] = v_in[item];
+}
+
+cak_dec_self_attn :: (item: int, pos: int, q_heads: int, kv_heads: int, hd: int, q: []f32, k_cache: []f32, v_cache: []f32, out: []f32) #export_c #effects(all) {
+    h := item;
+    g := q_heads / kv_heads;
+    kvh := h / g;
+    kv_dim := kv_heads * hd;
+    qbase := h * hd;
+    kv_off := kvh * hd;
+    scale := 1.0f32 / sqrt(f32(hd));
+    acc: [128]f32;
+    for m: 0..<hd { acc[m] = 0.0f32; }
+    best := CAK_NEG_INF;
+    denom := 0.0f32;
+    for j: 0..<pos + 1 {
+        kbase := j * kv_dim + kv_off;
+        sc := 0.0f32;
+        for m: 0..<hd { sc += q[qbase + m] * k_cache[kbase + m]; }
+        sc *= scale;
+        if sc > best {
+            factor := exp(best - sc);
+            denom *= factor;
+            for m: 0..<hd { acc[m] *= factor; }
+            best = sc;
+        }
+        p := exp(sc - best);
+        denom += p;
+        for m: 0..<hd { acc[m] += p * v_cache[kbase + m]; }
+    }
+    inv_d := 1.0f32 / denom;
+    for m: 0..<hd { out[qbase + m] = acc[m] * inv_d; }
+}
+
+cak_dec_cross_attn :: (item: int, enc_len: int, heads: int, hd: int, q: []f32, k_enc: []f32, v_enc: []f32, out: []f32) #export_c #effects(all) {
+    h := item;
+    dim := heads * hd;
+    qbase := h * hd;
+    scale := 1.0f32 / sqrt(f32(hd));
+    acc: [128]f32;
+    for m: 0..<hd { acc[m] = 0.0f32; }
+    best := CAK_NEG_INF;
+    denom := 0.0f32;
+    for j: 0..<enc_len {
+        kbase := j * dim + qbase;
+        sc := 0.0f32;
+        for m: 0..<hd { sc += q[qbase + m] * k_enc[kbase + m]; }
+        sc *= scale;
+        if sc > best {
+            factor := exp(best - sc);
+            denom *= factor;
+            for m: 0..<hd { acc[m] *= factor; }
+            best = sc;
+        }
+        p := exp(sc - best);
+        denom += p;
+        for m: 0..<hd { acc[m] += p * v_enc[kbase + m]; }
+    }
+    inv_d := 1.0f32 / denom;
+    for m: 0..<hd { out[qbase + m] = acc[m] * inv_d; }
+}
+
+cak_embed_bf16 :: (item: int, token_id: int, dim: int, emb: []u16, out: []f32) #export_c #effects(all) {
+    out[item] = cak_bf16(emb[token_id * dim + item]);
+}
+
+cak_argmax_f32 :: (item: int, vocab: int, logits: []f32, out_idx: []u32) #export_c #effects(all) {
+    best_v: [256]f32 = ---;
+    best_i: [256]u32 = ---;
+    steps := (vocab + CAK_NT256 - 1) / CAK_NT256;
+    for thread: 0..<CAK_NT256 {
+        bv := CAK_NEG_INF;
+        bi: u32 = 0;
+        for s: 0..<steps {
+            idx := s * CAK_NT256 + thread;
+            if idx < vocab {
+                v := logits[idx];
+                if v > bv {
+                    bv = v;
+                    bi = cast(u32)idx;
+                }
+            }
+        }
+        best_v[thread] = bv;
+        best_i[thread] = bi;
+    }
+    for thread: 0..<CAK_NT256 {
+        if thread == 0 {
+            bv := best_v[0];
+            bi := best_i[0];
+            for k: 1..<CAK_NT256 {
+                if best_v[k] > bv {
+                    bv = best_v[k];
+                    bi = best_i[k];
+                }
+            }
+            out_idx[0] = bi;
+        }
+    }
+}
+
+cak_align_fuse :: (item: int, t_mel: int, enc_len: int, h_dim: int, enc_proj: []f32, sub_emb: []u16, mel: []f32, mel_w: []u16, mel_b: []u16, out: []f32) #export_c #effects(all) {
+    c := item / t_mel;
+    t := item % t_mel;
+    e_idx := t >> 3;
+    s_idx := t & 7;
+    v := 0.0f32;
+    if e_idx < enc_len {
+        v = enc_proj[e_idx * h_dim + c] + cak_bf16(sub_emb[s_idx * h_dim + c]);
+    }
+    acc := cak_bf16(mel_b[c]);
+    wbase := c * 128 * 5;
+    for m: 0..<128 {
+        mw := wbase + m * 5;
+        for j: 0..<5 {
+            tt := t + j - 2;
+            if tt >= 0 && tt < t_mel {
+                acc += mel[tt * 128 + m] * cak_bf16(mel_w[mw + j]);
+            }
+        }
+    }
+    out[item] = v + acc;
+}
+
+cak_groupnorm1 :: (item: int, ch: int, t_mel: int, eps: f32, x: []f32, w: []u16, b: []u16, out: []f32) #export_c #effects(all) {
+    s_sum: [256]f32 = ---;
+    s_sq: [256]f32 = ---;
+    total := ch * t_mel;
+    steps := (total + CAK_NT256 - 1) / CAK_NT256;
+    for thread: 0..<CAK_NT256 {
+        ls := 0.0f32;
+        lq := 0.0f32;
+        for s: 0..<steps {
+            i := s * CAK_NT256 + thread;
+            if i < total {
+                v := x[i];
+                ls += v;
+                lq += v * v;
+            }
+        }
+        s_sum[thread] = ls;
+        s_sq[thread] = lq;
+    }
+    for thread: 0..<CAK_NT256 {
+        ts := 0.0f32;
+        tq := 0.0f32;
+        for k: 0..<CAK_NT256 {
+            ts += s_sum[k];
+            tq += s_sq[k];
+        }
+        mean := ts / f32(total);
+        var_v := tq / f32(total) - mean * mean;
+        if var_v < 0.0f32 { var_v = 0.0f32; }
+        inv := 1.0f32 / sqrt(var_v + eps);
+        for s: 0..<steps {
+            i := s * CAK_NT256 + thread;
+            if i < total {
+                c := i / t_mel;
+                out[i] = (x[i] - mean) * inv * cak_bf16(w[c]) + cak_bf16(b[c]);
+            }
+        }
+    }
+}
+
+cak_dilated_conv1d_silu :: (item: int, ch: int, t_mel: int, dilation: int, x: []f32, w: []u16, b: []u16, out: []f32) #export_c #effects(all) {
+    co := item / t_mel;
+    t := item % t_mel;
+    acc := cak_bf16(b[co]);
+    wbase := co * ch * 5;
+    for ci: 0..<ch {
+        xbase := ci * t_mel;
+        mw := wbase + ci * 5;
+        for j: 0..<5 {
+            tt := t + (j - 2) * dilation;
+            if tt >= 0 && tt < t_mel {
+                acc += x[xbase + tt] * cak_bf16(w[mw + j]);
+            }
+        }
+    }
+    out[item] = cak_silu(acc);
+}
+
+cak_pwconv1d :: (item: int, ic: int, oc: int, t_mel: int, add: int, x: []f32, w: []u16, b: []u16, out: []f32) #export_c #effects(all) {
+    co := item / t_mel;
+    t := item % t_mel;
+    acc := cak_bf16(b[co]);
+    wbase := co * ic;
+    for ci: 0..<ic {
+        acc += x[ci * t_mel + t] * cak_bf16(w[wbase + ci]);
+    }
+    if add != 0 {
+        out[item] += acc;
+    } else {
+        out[item] = acc;
+    }
+}
+
+#test "Cohere ASR CUDA E4M3FN FP8 decoding matches IEEE FP8 table" {
+    #assert cak_e4m3fn(0x00) == 0.0f32;
+    #assert cak_e4m3fn(0x38) == 1.0f32;  // exp=7, man=0 -> 1.0
+    #assert cak_e4m3fn(0xb8) == -1.0f32;
+    #assert cak_e4m3fn(0x40) == 2.0f32;  // exp=8, man=0 -> 2.0
+    #assert cak_e4m3fn(0x3c) == 1.5f32;  // exp=7, man=4 -> 1.5
+    #assert cak_e4m3fn(0x7e) == 448.0f32; // max normal E4M3FN
+    #assert cak_e4m3fn(0x7f) == 0.0f32;  // NaN guarded
+}

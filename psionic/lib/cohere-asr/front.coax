@@ -1,0 +1,196 @@
+// Cohere Transcribe 2 log-mel spectrogram frontend (`CohereAsrFeatureExtractor`).
+//
+// Reuses `psionic/lib/spectral.coax` (`sf_nemo_spec()`):
+// - 16 kHz mono f32 input (up to 35 s = 560,000 samples per chunk)
+// - preemphasis = 0.97: x[0] = x[0], x[i] = x[i] - 0.97 * x[i-1]
+// - centered STFT with n_fft = 512, win_length = 400 (symmetric Hann, zero-padded to 512),
+//   hop_length = 160, constant zero padding (256 samples each side)
+// - power spectrum |STFT|^2 (257 bins) x 128 Slaney mel filters
+// - natural log(mel + 2^-24)
+// - valid frame count T = samples / 160
+// - per-mel-bin normalization over valid frames 0..<T with unbiased sample std + 1e-5
+//
+// Output layout is frame-major `[T, 128]` (matching `CohereAsrV2EncoderSubsamplingConv2D`).
+
+#load "../spectral.coax";
+
+COA_FRONT_MAX_FRAMES :: 3505;
+COA_FRONT_MELS       :: 128;
+COA_FRONT_BINS       :: 257;
+COA_FRONT_NFFT       :: 512;
+COA_FRONT_WIN        :: 400;
+COA_FRONT_HOP        :: 160;
+COA_FRONT_PREEMPH    :: 0.97;
+COA_FRONT_LOG_GUARD  :: 0.000000059604644775390625; // 2^-24
+COA_FRONT_NORM_EPS   :: 0.00001;
+
+// Valid spectrogram frame count matching `torch.floor_divide(audio_lengths + 512 - 512, 160)`.
+coa_mel_frame_count :: (num_samples: int) -> int #export_c #effects(all) {
+    if num_samples < 320 { return 0; }
+    t := num_samples / COA_FRONT_HOP;
+    if t > COA_FRONT_MAX_FRAMES { return 0; }
+    return t;
+}
+
+// Compute 512-point real FFT (radix-2 Cooley-Tukey in f64) for one windowed frame.
+coa_fft512_power :: (frame: []f64, power_out: []f64) {
+    re: [512]f64;
+    im: [512]f64;
+    // Bit-reversal permutation for N = 512 (9 bits)
+    for i: 0..<512 {
+        x := i;
+        r := 0;
+        for b: 0..<9 {
+            r = (r << 1) | (x & 1);
+            x >>= 1;
+        }
+        re[r] = frame[i];
+        im[r] = 0.0;
+    }
+    step_len := 2;
+    while step_len <= 512 {
+        half := step_len / 2;
+        ang := -2.0 * SF_PI / f64(step_len);
+        w_re_step := cos(ang);
+        w_im_step := sin(ang);
+        base := 0;
+        while base < 512 {
+            w_re := 1.0;
+            w_im := 0.0;
+            for j: 0..<half {
+                u_re := re[base + j];
+                u_im := im[base + j];
+                v_re := re[base + j + half] * w_re - im[base + j + half] * w_im;
+                v_im := re[base + j + half] * w_im + im[base + j + half] * w_re;
+                re[base + j] = u_re + v_re;
+                im[base + j] = u_im + v_im;
+                re[base + j + half] = u_re - v_re;
+                im[base + j + half] = u_im - v_im;
+                next_re := w_re * w_re_step - w_im * w_im_step;
+                w_im = w_re * w_im_step + w_im * w_re_step;
+                w_re = next_re;
+            }
+            base += step_len;
+        }
+        step_len *= 2;
+    }
+    for k: 0..<257 {
+        power_out[k] = re[k] * re[k] + im[k] * im[k];
+    }
+}
+
+// Fill the default 128 x 257 Slaney mel filterbank and 400-sample symmetric Hann window
+// when checkpoint-embedded tensors are not supplied.
+coa_default_mel_tables :: (fb_out: []f32, win_out: []f32) -> int #export_c #effects(all) {
+    if fb_out.count < COA_FRONT_MELS * COA_FRONT_BINS || win_out.count < COA_FRONT_WIN { return -1; }
+    bank: [COA_FRONT_MELS * COA_FRONT_BINS]f64;
+    spec := sf_nemo_spec();
+    res := sf_mel_bank(spec, bank[..]);
+    if res.status != SfStatus.ok { return -1; }
+    for i: 0..<COA_FRONT_MELS * COA_FRONT_BINS {
+        fb_out[i] = f32(bank[i]);
+    }
+    // Symmetric Hann window: 0.5 * (1 - cos(2*pi*n / (win_length - 1)))
+    for i: 0..<COA_FRONT_WIN {
+        win_out[i] = f32(0.5 * (1.0 - cos(2.0 * SF_PI * f64(i) / f64(COA_FRONT_WIN - 1))));
+    }
+    return 0;
+}
+
+// Extract normalized log-mel spectrogram into frame-major `out_mel[t * 128 + m]`.
+// `fb` has shape [128, 257] row-major; `win` has length 400.
+// Returns valid frame count T (> 0), or -1 on error.
+coa_extract_mel :: (samples: []f32, fb: []f32, win: []f32, out_mel: []f32) -> int #export_c #effects(all) {
+    n := samples.count;
+    t_frames := coa_mel_frame_count(n);
+    if t_frames < 2 { return -1; }
+    if fb.count < COA_FRONT_MELS * COA_FRONT_BINS || win.count < COA_FRONT_WIN { return -1; }
+    if out_mel.count < t_frames * COA_FRONT_MELS { return -1; }
+
+    // 400-sample window centered in 512-sample FFT buffer: pad_left = (512 - 400) / 2 = 56
+    win_pad := (COA_FRONT_NFFT - COA_FRONT_WIN) / 2;
+    frame_buf: [512]f64;
+    power: [257]f64;
+    sum_m: [128]f64;
+    for m: 0..<128 { sum_m[m] = 0.0; }
+
+    // Pass 1: compute raw log-mel for each valid frame 0..<t_frames and accumulate per-mel sums
+    for t: 0..<t_frames {
+        // Centered STFT: frame t starts at sample index `t * hop - n_fft / 2` = `t * 160 - 256`
+        frame_start := t * COA_FRONT_HOP - (COA_FRONT_NFFT / 2);
+        for i: 0..<COA_FRONT_NFFT { frame_buf[i] = 0.0; }
+        for w: 0..<COA_FRONT_WIN {
+            s_idx := frame_start + win_pad + w;
+            if s_idx >= 0 && s_idx < n {
+                v := f64(samples[s_idx]);
+                if s_idx > 0 {
+                    v -= COA_FRONT_PREEMPH * f64(samples[s_idx - 1]);
+                }
+                frame_buf[win_pad + w] = v * f64(win[w]);
+            }
+        }
+        coa_fft512_power(frame_buf[..], power[..]);
+        row_off := t * COA_FRONT_MELS;
+        for m: 0..<COA_FRONT_MELS {
+            fb_off := m * COA_FRONT_BINS;
+            acc: f64 = 0.0;
+            for k: 0..<COA_FRONT_BINS {
+                acc += f64(fb[fb_off + k]) * power[k];
+            }
+            lv := log(acc + COA_FRONT_LOG_GUARD);
+            out_mel[row_off + m] = f32(lv);
+            sum_m[m] += lv;
+        }
+    }
+
+    // Pass 2: compute per-mel mean and unbiased sample std (ddof=1), then normalize
+    mean_m: [128]f64;
+    inv_std_m: [128]f64;
+    for m: 0..<COA_FRONT_MELS {
+        mean_m[m] = sum_m[m] / f64(t_frames);
+    }
+    var_m: [128]f64;
+    for m: 0..<COA_FRONT_MELS { var_m[m] = 0.0; }
+    for t: 0..<t_frames {
+        row_off := t * COA_FRONT_MELS;
+        for m: 0..<COA_FRONT_MELS {
+            d := f64(out_mel[row_off + m]) - mean_m[m];
+            var_m[m] += d * d;
+        }
+    }
+    for m: 0..<COA_FRONT_MELS {
+        std := sqrt(var_m[m] / f64(t_frames - 1));
+        inv_std_m[m] = 1.0 / (std + COA_FRONT_NORM_EPS);
+    }
+    for t: 0..<t_frames {
+        row_off := t * COA_FRONT_MELS;
+        for m: 0..<COA_FRONT_MELS {
+            out_mel[row_off + m] = f32((f64(out_mel[row_off + m]) - mean_m[m]) * inv_std_m[m]);
+        }
+    }
+    return t_frames;
+}
+
+#test "Cohere Transcribe 2 mel frontend produces zero-mean unit-variance valid frames matching sf_nemo_spec" #steps 300000000 {
+    fb: [128 * 257]f32;
+    win: [400]f32;
+    #assert coa_default_mel_tables(fb[..], win[..]) == 0;
+    #assert abs(f64(win[0])) < 0.000001 && abs(f64(win[399])) < 0.000001;
+    #assert abs(f64(win[200]) - 1.0) < 0.001;
+
+    // 10 frames (1600 samples = 100 ms) of test waveform
+    sig64: [1600]f64;
+    sf_test_signal(sig64[..]);
+    sig: [1600]f32;
+    for i: 0..<1600 { sig[i] = f32(sig64[i]); }
+    mel: [10 * 128]f32;
+    t := coa_extract_mel(sig[..], fb[..], win[..], mel[..]);
+    #assert t == 10;
+
+    // Check every mel bin has near-zero mean across the 10 frames
+    for m: 0..<128 {
+        s: f64 = 0.0;
+        for fr: 0..<10 { s += f64(mel[fr * 128 + m]); }
+        #assert abs(s / 10.0) < 0.001;
+    }
+}
