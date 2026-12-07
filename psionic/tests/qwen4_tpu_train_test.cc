@@ -1397,6 +1397,252 @@ static void test_suite6_admit_whole_program_cache_and_think_shaping(const std::s
            s_gspo.traj_advantages[0], s_gspo.traj_advantages[1]);
 }
 
+static void test_suite7_mopd_consolidation_stage6_freeze_serve_lora_and_imatrix(const std::string &root) {
+    printf("[7/7] Verifying 3-specialist MOPD consolidation, Stage-6 0-bit trunk freeze, 2D --lora fusion, & imatrix GGUF...\n");
+    std::string mdir  = root + "/model_v64";
+    std::string jpath = root + "/traces.jsonl";
+
+    std::string ck1 = root + "/ckpt_sp1", ck2 = root + "/ckpt_sp2", ck3 = root + "/ckpt_sp3";
+    std::string tp1 = root + "/sp1_top128.bin", tp2 = root + "/sp2_top128.bin", tp3 = root + "/sp3_top128.bin";
+
+    auto train_spec = [&](Qwen4TrainMode mode, double lr, uint64_t seed,
+                          const std::string &ck, const std::string &tp) {
+        qwen4_tpu_reset_preempt_signal();
+        Qwen4TrainCliConfig c = make_base_cli(mdir, jpath);
+        c.mode = mode;
+        c.steps = 2;
+        c.lr = lr;
+        c.init_seed = seed;
+        c.checkpoint_dir = ck;
+        c.dump_top128_path = tp;
+        Qwen4TrainSummary s;
+        CHECK(qwen4_tpu_train_run(c, s) == PT_OK, "spec train failed: %s", s.error.c_str());
+        struct stat st;
+        CHECK(stat(tp.c_str(), &st) == 0 && st.st_size >= (off_t)(32u * sizeof(Qwen4TeacherTop128Record)),
+              "expected --dump-top128 output %s", tp.c_str());
+    };
+    train_spec(Q4_TRAIN_SFT,  0.020, 101ULL, ck1, tp1);
+    train_spec(Q4_TRAIN_GSPO, 0.015, 202ULL, ck2, tp2);
+    train_spec(Q4_TRAIN_SFT,  0.025, 303ULL, ck3, tp3);
+
+    /* 7a. Consolidate 3 specialists with weights (0.30, 0.30, 0.28; 0.12 base zero-delta) at steps=0
+       to verify bit-exact convex combination, then run 3 steps of multi-teacher MOPD! */
+    std::string ck_init = root + "/ckpt_mopd_init";
+    {
+        Qwen4TrainCliConfig c0 = make_base_cli(mdir, jpath);
+        c0.mode = Q4_TRAIN_MOPD;
+        c0.steps = 0;
+        c0.consolidate_ckpts = { ck1, ck2, ck3 };
+        c0.consolidate_weights = { 0.30, 0.30, 0.28 };
+        c0.teacher_top128_paths = { tp1, tp2, tp3 };
+        c0.teacher_weights = { 0.35, 0.30, 0.35 };
+        c0.checkpoint_dir = ck_init;
+        Qwen4TrainSummary s0;
+        CHECK(qwen4_tpu_train_run(c0, s0) == PT_OK, "consolidate steps=0: %s", s0.error.c_str());
+    }
+
+    char err[256];
+    PtQwen4LoraSet l1, l2, l3, l_init;
+    PtQwen4Config cfg = make_synthetic_qwen4_cfg(true, 64);
+    CHECK(pt_qwen4_lora_init(&cfg, 8, 16.0, 8, 16.0, true, true, false, 1, &l1, err, sizeof(err)) == PT_OK, "l1");
+    CHECK(pt_qwen4_lora_init(&cfg, 8, 16.0, 8, 16.0, true, true, false, 1, &l2, err, sizeof(err)) == PT_OK, "l2");
+    CHECK(pt_qwen4_lora_init(&cfg, 8, 16.0, 8, 16.0, true, true, false, 1, &l3, err, sizeof(err)) == PT_OK, "l3");
+    CHECK(pt_qwen4_lora_init(&cfg, 8, 16.0, 8, 16.0, true, true, false, 1, &l_init, err, sizeof(err)) == PT_OK, "li");
+    CHECK(pt_qwen4_load_lora_safetensors(ck1.c_str(), &l1, nullptr, err, sizeof(err)) == PT_OK, "load1");
+    CHECK(pt_qwen4_load_lora_safetensors(ck2.c_str(), &l2, nullptr, err, sizeof(err)) == PT_OK, "load2");
+    CHECK(pt_qwen4_load_lora_safetensors(ck3.c_str(), &l3, nullptr, err, sizeof(err)) == PT_OK, "load3");
+    CHECK(pt_qwen4_load_lora_safetensors(ck_init.c_str(), &l_init, nullptr, err, sizeof(err)) == PT_OK, "load_init");
+    for (size_t i = 0; i < l_init.total_params; i++) {
+        float exp_v = (float)(0.30 * (double)l1.theta_f32[i] +
+                              0.30 * (double)l2.theta_f32[i] +
+                              0.28 * (double)l3.theta_f32[i]);
+        CHECK(fabsf(l_init.theta_f32[i] - exp_v) <= 1.0e-7f, "consolidated weight mismatch at %zu", i);
+    }
+
+    std::string ck_mopd = root + "/ckpt_mopd";
+    {
+        Qwen4TrainCliConfig cm = make_base_cli(mdir, jpath);
+        cm.mode = Q4_TRAIN_MOPD;
+        cm.steps = 3;
+        cm.lr = 0.015;
+        cm.consolidate_ckpts = { ck1, ck2, ck3 };
+        cm.consolidate_weights = { 0.30, 0.30, 0.28 };
+        cm.teacher_top128_paths = { tp1, tp2, tp3 };
+        cm.teacher_weights = { 0.35, 0.30, 0.35 };
+        cm.checkpoint_dir = ck_mopd;
+        Qwen4TrainSummary sm;
+        CHECK(qwen4_tpu_train_run(cm, sm) == PT_OK, "mopd 3 steps: %s", sm.error.c_str());
+        CHECK(sm.step_losses.size() == 3u && sm.step_losses[2] < sm.step_losses[0], "mopd loss descent");
+    }
+
+    /* 7b. Stage-6 frozen-trunk MTP realignment + 2D --export-serve-lora + --export-imatrix + --receipt-json!
+       Note: imatrix requires >= 64 calibration tokens, so write 4 valid sessions with unique call_ids. */
+    std::string j_long = root + "/traces_imatrix.jsonl";
+    {
+        FILE *out = fopen(j_long.c_str(), "wb");
+        CHECK(out != nullptr, "open %s", j_long.c_str());
+        for (int s = 1; s <= 4; s++) {
+            fprintf(out,
+                    "{\"call_id\":%d,\"session_id\":\"s6_ses_%d\",\"agent_branch\":0,\"parent_call_id\":0,"
+                    "\"repo\":\"OpenAgentsInc/psionic\",\"commit\":\"aeca6aea0001\","
+                    "\"prompt_text\":\"align mtp head %d\",\"assistant_text\":\"<think>ok</think>patch\","
+                    "\"prompt_token_ids\":[3,4,5,6,7,8,9,10,11,12],"
+                    "\"completion_token_ids\":[13,14,15,16,17,18,19,20,21,22],"
+                    "\"verified_pass\":true,\"tool_calls_used\":1,\"target_tool_budget\":8,"
+                    "\"model_version\":0,\"rollout_top_p\":1.0}\n",
+                    s, s, s);
+        }
+        fclose(out);
+    }
+
+    std::string ck_s6      = root + "/ckpt_stage6";
+    std::string serve_gguf = root + "/qwen4-serve-lora-f32.gguf";
+    std::string imat_gguf  = root + "/qwen4-imatrix.gguf";
+    std::string rcpt_json  = root + "/stage6_receipt.json";
+    Qwen4TrainSummary ss6;
+    {
+        Qwen4TrainCliConfig cs6 = make_base_cli(mdir, j_long);
+        cs6.mode = Q4_TRAIN_MTP_STAGE6;
+        cs6.steps = 4;
+        cs6.lr = 0.020;
+        cs6.init_lora_ckpt = ck_mopd;
+        cs6.checkpoint_dir = ck_s6;
+        cs6.export_serve_lora = serve_gguf;
+        cs6.export_bf16 = false;
+        cs6.export_imatrix = imat_gguf;
+        cs6.receipt_json = rcpt_json;
+        CHECK(qwen4_tpu_train_run(cs6, ss6) == PT_OK, "stage6 run: %s", ss6.error.c_str());
+        for (size_t i = 1; i < ss6.step_losses.size(); i++) {
+            CHECK(ss6.step_losses[i] < ss6.step_losses[i - 1], "stage6 descent step %zu", i + 1);
+        }
+        CHECK(ss6.serve_lora_sha256.size() == 64u && ss6.imatrix_sha256.size() == 64u &&
+              ss6.imatrix_tokens >= 64, "expected serve_lora + imatrix sha256s");
+    }
+
+    /* Assert 0-bit trunk invariance across all layers 0..n_layer-1 and strict update on layer n_layer! */
+    PtQwen4LoraSet l_mopd, l_s6;
+    CHECK(pt_qwen4_lora_init(&cfg, 8, 16.0, 8, 16.0, true, true, false, 1, &l_mopd, err, sizeof(err)) == PT_OK, "lm");
+    CHECK(pt_qwen4_lora_init(&cfg, 8, 16.0, 8, 16.0, true, true, false, 1, &l_s6, err, sizeof(err)) == PT_OK, "ls6");
+    CHECK(pt_qwen4_load_lora_safetensors(ck_mopd.c_str(), &l_mopd, nullptr, err, sizeof(err)) == PT_OK, "load_mopd");
+    CHECK(pt_qwen4_load_lora_safetensors(ck_s6.c_str(), &l_s6, nullptr, err, sizeof(err)) == PT_OK, "load_s6");
+    float max_mtp_diff = 0.0f;
+    for (size_t p = 0; p < l_s6.num_pairs; p++) {
+        const PtQwen4LoraPairDesc &pd = l_s6.pairs[p];
+        size_t tot = pd.a_elems + pd.b_elems;
+        if (pd.layer < cfg.n_layer) {
+            CHECK(memcmp(l_mopd.theta_f32 + pd.offset_a, l_s6.theta_f32 + pd.offset_a, tot * sizeof(float)) == 0,
+                  "Stage 6 mutated frozen trunk pair %s (layer=%d)!", pd.hf_name_a, (int)pd.layer);
+        } else {
+            for (size_t k = 0; k < tot; k++) {
+                float d = fabsf(l_mopd.theta_f32[pd.offset_a + k] - l_s6.theta_f32[pd.offset_a + k]);
+                if (d > max_mtp_diff) max_mtp_diff = d;
+            }
+        }
+    }
+    CHECK(max_mtp_diff > 1.0e-4f, "Stage 6 did not update MTP head (max_mtp_diff=%g)", max_mtp_diff);
+
+    /* 7c. Verify 2D --export-serve-lora mathematical equivalence on fused blk.0.attn_qkv_gate.weight! */
+    {
+        FILE *fp = fopen(serve_gguf.c_str(), "rb");
+        CHECK(fp != nullptr, "open serve_gguf");
+        fseek(fp, 0, SEEK_END);
+        size_t fsz = (size_t)ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        std::vector<uint8_t> buf(fsz);
+        CHECK(fread(buf.data(), 1, fsz, fp) == fsz, "fread serve_gguf");
+        fclose(fp);
+
+        auto rd32 = [&](size_t p) -> uint32_t { uint32_t v = 0; memcpy(&v, &buf[p], 4); return v; };
+        auto rd64 = [&](size_t p) -> uint64_t { uint64_t v = 0; memcpy(&v, &buf[p], 8); return v; };
+        uint64_t n_ten = rd64(8), n_kv = rd64(16);
+        size_t p = 24;
+        float file_alpha = 0.0f;
+        for (uint64_t i = 0; i < n_kv; i++) {
+            uint64_t kl = rd64(p); p += 8;
+            std::string k((const char *)&buf[p], (size_t)kl); p += (size_t)kl;
+            uint32_t vt = rd32(p); p += 4;
+            if (vt == 8) { uint64_t sl = rd64(p); p += 8 + (size_t)sl; }
+            else if (vt == 6) { float fv = 0; memcpy(&fv, &buf[p], 4); p += 4; if (k == "adapter.lora.alpha") file_alpha = fv; }
+            else if (vt == 4 || vt == 5) p += 4;
+            else if (vt == 10 || vt == 11 || vt == 12) p += 8;
+            else CHECK(false, "unexpected kv vtype %u", vt);
+        }
+        struct TenDesc { std::string name; uint64_t d0, d1, off; };
+        std::vector<TenDesc> tds;
+        for (uint64_t i = 0; i < n_ten; i++) {
+            uint64_t nl = rd64(p); p += 8;
+            std::string nm((const char *)&buf[p], (size_t)nl); p += (size_t)nl;
+            uint32_t nd = rd32(p); p += 4;
+            CHECK(nd == 2u, "all serve LoRA tensors must be 2D (%s has nd=%u)", nm.c_str(), nd);
+            uint64_t d0 = rd64(p); p += 8;
+            uint64_t d1 = rd64(p); p += 8;
+            uint32_t gt = rd32(p); p += 4;
+            CHECK(gt == 0u, "expected F32 ggml_type");
+            uint64_t ro = rd64(p); p += 8;
+            tds.push_back({ nm, d0, d1, ro });
+        }
+        size_t data_off = (p + 31u) & ~31u;
+        auto find_td = [&](const std::string &nm) -> const TenDesc * {
+            for (size_t i = 0; i < tds.size(); i++) if (tds[i].name == nm) return &tds[i];
+            return nullptr;
+        };
+        CHECK(find_td("blk.0.hc_attn_down_inject.weight.lora_a") != nullptr, "missing hc_attn_down_inject");
+        CHECK(find_td("blk.0.ssm_beta_alpha.weight.lora_a") != nullptr, "missing ssm_beta_alpha");
+        CHECK(find_td("blk.4.nextn.eh_proj.weight.lora_a") != nullptr, "missing blk.4.nextn.eh_proj");
+        const TenDesc *qa = find_td("blk.0.attn_qkv_gate.weight.lora_a");
+        const TenDesc *qb = find_td("blk.0.attn_qkv_gate.weight.lora_b");
+        CHECK(qa != nullptr && qb != nullptr, "missing blk.0.attn_qkv_gate");
+
+        const PtQwen4LoraPairDesc *p_qkv = nullptr, *p_z = nullptr;
+        for (size_t i = 0; i < l_s6.num_pairs; i++) {
+            if (l_s6.pairs[i].layer == 0 && l_s6.pairs[i].kind == COAX_Q4TensorKind_gdn_wqkv) p_qkv = &l_s6.pairs[i];
+            if (l_s6.pairs[i].layer == 0 && l_s6.pairs[i].kind == COAX_Q4TensorKind_gdn_wz)   p_z   = &l_s6.pairs[i];
+        }
+        CHECK(p_qkv && p_z, "split gdn_wqkv/gdn_wz pairs");
+        const size_t in_d = (size_t)qa->d0, r_f = (size_t)qa->d1, out_d = (size_t)qb->d1;
+        CHECK(r_f == 16u && in_d == 16u && out_d == (size_t)(p_qkv->hf_b_dims[0] + p_z->hf_b_dims[0]), "fused dims");
+
+        const float *Af = (const float *)(buf.data() + data_off + (size_t)qa->off);
+        const float *Bf = (const float *)(buf.data() + data_off + (size_t)qb->off);
+        std::vector<float> x(in_d);
+        for (size_t j = 0; j < in_d; j++) x[j] = 0.13f * (float)((int)j - 7);
+
+        /* Runtime formula in qwen4_lora_load_file: eff_scale = file_alpha / r_f */
+        float eff_scale = file_alpha / (float)r_f;
+        std::vector<float> uf(r_f, 0.0f), yf(out_d, 0.0f), yref(out_d, 0.0f);
+        for (size_t r = 0; r < r_f; r++) {
+            for (size_t j = 0; j < in_d; j++) uf[r] += Af[r * in_d + j] * x[j];
+        }
+        for (size_t o = 0; o < out_d; o++) {
+            for (size_t r = 0; r < r_f; r++) yf[o] += eff_scale * Bf[o * r_f + r] * uf[r];
+        }
+        /* Split ground-truth: s1 * B1 * A1 * x stacked above s2 * B2 * A2 * x */
+        auto apply_split = [&](const PtQwen4LoraPairDesc *pd, float *ydst) {
+            size_t r = (size_t)pd->rank, rows = (size_t)pd->hf_b_dims[0];
+            const float *A = l_s6.theta_f32 + pd->offset_a;
+            const float *B = l_s6.theta_f32 + pd->offset_b;
+            std::vector<float> u(r, 0.0f);
+            for (size_t ri = 0; ri < r; ri++)
+                for (size_t j = 0; j < in_d; j++) u[ri] += A[ri * in_d + j] * x[j];
+            for (size_t o = 0; o < rows; o++)
+                for (size_t ri = 0; ri < r; ri++) ydst[o] += (float)pd->rslora_scale * B[o * r + ri] * u[ri];
+        };
+        apply_split(p_qkv, yref.data());
+        apply_split(p_z,   yref.data() + p_qkv->hf_b_dims[0]);
+        float max_f_err = 0.0f;
+        for (size_t o = 0; o < out_d; o++) {
+            float e = fabsf(yf[o] - yref[o]);
+            if (e > max_f_err) max_f_err = e;
+        }
+        CHECK(max_f_err < 1.0e-6f, "fused 2D serve LoRA mismatch: max_err=%g", max_f_err);
+        printf("  [P3-Consolidate+Stage6+ServeLoRA+Imatrix] 0-bit trunk freeze OK | MTP delta=%.5f | fused err=%.2e | imatrix=%lld tok\n",
+               max_mtp_diff, max_f_err, (long long)ss6.imatrix_tokens);
+    }
+
+    pt_qwen4_lora_free(&l1); pt_qwen4_lora_free(&l2); pt_qwen4_lora_free(&l3);
+    pt_qwen4_lora_free(&l_init); pt_qwen4_lora_free(&l_mopd); pt_qwen4_lora_free(&l_s6);
+}
+
 int main(void) {
     std::string root = "/tmp/psionic_qwen4_tpu_train_" + std::to_string((long long)getpid());
     rm_rf(root);
@@ -1408,8 +1654,9 @@ int main(void) {
     test_suite4_gguf_v3_lora_export_and_roundtrip(root);
     test_suite5_real_upstream_33shard_qwen4_index(root);
     test_suite6_admit_whole_program_cache_and_think_shaping(root);
+    test_suite7_mopd_consolidation_stage6_freeze_serve_lora_and_imatrix(root);
 
     rm_rf(root);
-    printf("PASS: qwen4_tpu_train_test (all 6 suites green, 0 B HBM leak, bit-identical Spot resume)\n");
+    printf("PASS: qwen4_tpu_train_test (all 7 suites green, 0 B HBM leak, bit-identical Spot resume)\n");
     return 0;
 }

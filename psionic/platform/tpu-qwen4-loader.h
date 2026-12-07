@@ -314,6 +314,40 @@ PtStatus pt_qwen4_load_lora_gguf(const char *gguf_path,
                                  char *err_buf,
                                  size_t err_cap);
 
+/* Consolidate 3 specialist MoE-LoRA sets with base-anchor shrinkage via #authority ds_consolidate_lora_weights. */
+PtStatus pt_qwen4_consolidate_loras(const PtQwen4LoraSet *spec0,
+                                    const PtQwen4LoraSet *spec1,
+                                    const PtQwen4LoraSet *spec2,
+                                    const double mix3[3],
+                                    PtQwen4LoraSet *out_lora,
+                                    char *err_buf,
+                                    size_t err_cap);
+
+/* Export 2D block-diagonally fused GGUF v3 --lora sidecar compatible with psionic-qwen4-serve --lora
+   (fuses hc_*_down+inject -> hc_*_down_inject, gdn_wqkv+wz -> attn_qkv_gate, gdn_beta+alpha -> ssm_beta_alpha
+   via #authority ds_plan_fused_gguf_lora with exact rsLoRA B prescaling). */
+PtStatus pt_qwen4_export_serve_lora_gguf(const char *out_gguf_path,
+                                         const PtQwen4LoraSet *lora,
+                                         const char *adapter_name,
+                                         const PtQwen4CheckpointMeta *meta,
+                                         bool export_bf16,
+                                         bool include_mtp,
+                                         char out_sha256_hex65[65],
+                                         char *err_buf,
+                                         size_t err_cap);
+
+/* Export GGUF v3 imatrix per-channel E[x^2] calibration importance artifact. */
+PtStatus pt_qwen4_export_imatrix_gguf(const char *out_gguf_path,
+                                      const char *base_sha256,
+                                      int64_t n_tokens,
+                                      size_t n_entries,
+                                      const char *const *tensor_names,
+                                      const int64_t *channel_counts,
+                                      const float *const *importance_vecs,
+                                      char out_sha256_hex65[65],
+                                      char *err_buf,
+                                      size_t err_cap);
+
 #ifdef __cplusplus
 }
 #endif

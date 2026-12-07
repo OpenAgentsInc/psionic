@@ -12,6 +12,7 @@
 #load "contaminate.coax";
 #load "desktop-bench.coax";
 #load "sandbox-pool.coax";
+#load "distill.coax";
 #authority;
 
 #test "end-to-end post-training factory pipeline: ExposureLedger -> ATIF DAG coalescing & hygiene -> isolated TPU bin packing" {
@@ -97,4 +98,11 @@
     }
     sb_rep := sb_audit_pool_batch(sb_default_spec(), 8, sb_eps[..]);
     #assert sb_rep.status == SbStatus.ok && sb_rep.passed && sb_rep.pass_count == 6 && sb_rep.fail_count == 2;
+
+    // Stage 5 & 6: Plan 3-specialist + 12% base replay MOPD mixture, Stage 6 MTP gate, & tiered export.
+    mp := ds_validate_batch_replay(30, 28, 30, 12);
+    #assert mp.status == DsStatus.ok && abs(mp.base_replay_ratio - 0.12) < 1.0e-12;
+    s6 := ds_evaluate_stage6_mtp(DsStage6Config.{trunk_frozen = true, lm_head_frozen = true, mtp_trainable = true, steps = 1000, distill_topk = 128, draft_k = 2}, 1.56, 1.4, 13.5, 12.0, true);
+    #assert s6.status == DsStatus.ok && s6.passed && s6.per_token_accept_rate >= 0.72;
+    #assert ds_plan_export_tier(QgTier.ud_iq2_xs, true, s6.passed).status == DsStatus.ok;
 }

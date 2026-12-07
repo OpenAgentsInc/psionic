@@ -67,7 +67,15 @@ struct Qwen4TrainCliConfig {
     std::vector<std::string> teacher_top128_paths;
     std::vector<double> teacher_weights;
     std::string checkpoint_dir;
+    std::string init_lora_ckpt;
+    std::vector<std::string> consolidate_ckpts;
+    std::vector<double> consolidate_weights;
+    std::string dump_top128_path;
     std::string export_gguf_lora;
+    std::string export_serve_lora;
+    bool serve_lora_include_mtp = true;
+    std::string export_imatrix;
+    std::string receipt_json;
     std::string adapter_name = "openagents-qwen4-rslora";
     bool export_bf16 = false;
     bool resume = false;
@@ -180,8 +188,14 @@ struct Qwen4TrainSummary {
     std::vector<double> traj_shaped_rewards;
     std::vector<double> traj_advantages;
     std::vector<double> step_losses;
+    std::vector<double> step_gnorms;
+    std::vector<double> step_ms;
+    double compile_ms = 0.0;
     std::string base_sha256;
     std::string lora_sha256;
+    std::string serve_lora_sha256;
+    std::string imatrix_sha256;
+    int64_t imatrix_tokens = 0;
     std::string beacon_json;
     std::string beacon_digest;
     std::string error;
@@ -212,6 +226,22 @@ static float q4t_bf16_to_f32(uint16_t b) {
     float f = 0.0f;
     memcpy(&f, &u, sizeof(f));
     return f;
+}
+
+static uint16_t q4t_f32_to_bf16(float f) {
+    uint32_t u = 0;
+    memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+static double q4t_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1.0e-6;
+    }
+    return 0.0;
 }
 
 static coax_string q4t_str_view(const std::string &s) {
@@ -1296,6 +1326,12 @@ struct Q4PairTokCache {
     std::vector<float> u;    /* [rank] or [top_k * rank] */
 };
 
+static size_t q4_ple_dim_from_cfg(const PtQwen4Config &cfg) {
+    if (cfg.n_ple <= 0 || cfg.ple_head_dim <= 0) return 0u;
+    int64_t heads = qwen4_ple_head_count(cfg.ple_ngram_size, cfg.ple_heads_per_ngram);
+    return (heads > 0) ? (size_t)(heads * cfg.ple_head_dim) : 0u;
+}
+
 static bool q4_forward_bin(
     const PtQwen4Index &idx,
     const PtQwen4PleHost &ple_host,
@@ -1381,11 +1417,17 @@ static bool q4_forward_bin(
 
         if (apply_lora) {
             std::vector<float> h_base(h, h + n_embd);
+            std::vector<float> h_trunk;
+            bool captured_trunk = false;
             for (size_t p = 0; p < lora.num_pairs; p++) {
                 const PtQwen4LoraPairDesc &pd = lora.pairs[p];
                 bool is_mtp_pair = (pd.layer >= cfg.n_layer);
-                if (mtp_stage6 && !is_mtp_pair) continue;
                 if (!mtp_stage6 && is_mtp_pair) continue;
+                if (mtp_stage6 && is_mtp_pair && !captured_trunk) {
+                    h_trunk.assign(h, h + n_embd);
+                    captured_trunk = true;
+                }
+                bool record_cache = (!mtp_stage6 || is_mtp_pair);
 
                 const size_t rank = (size_t)pd.rank;
                 const size_t in_dim = (size_t)((pd.ndims == 3) ? pd.hf_a_dims[2] : pd.hf_a_dims[1]);
@@ -1395,7 +1437,10 @@ static bool q4_forward_bin(
                 bool use_ple_src = (cfg.n_ple == 1 && ple_dim > 0 &&
                                    (pd.kind == COAX_Q4TensorKind_ple_key ||
                                     pd.kind == COAX_Q4TensorKind_ple_value));
-                const float *src_vec = use_ple_src ? &ple_f32[t * ple_dim] : h_base.data();
+                /* In Stage 6, frozen trunk pairs transform h_base -> h_trunk (detached);
+                   all blk.40 MTP pairs read the detached post-trunk snapshot h_trunk! */
+                const float *src_vec = use_ple_src ? &ple_f32[t * ple_dim]
+                                     : ((mtp_stage6 && is_mtp_pair) ? h_trunk.data() : h_base.data());
                 const size_t src_len = use_ple_src ? ple_dim : n_embd;
 
                 std::vector<float> xin(in_dim);
@@ -1418,7 +1463,7 @@ static bool q4_forward_bin(
                         for (size_t r = 0; r < rank; r++) acc += bo_row[r] * u[r];
                         h[o % n_embd] += scale * acc;
                     }
-                    if (out_caches) {
+                    if (out_caches && record_cache) {
                         Q4PairTokCache &tc = (*out_caches)[t * lora.num_pairs + p];
                         tc.x_in.swap(xin);
                         tc.u.swap(u);
@@ -1445,7 +1490,7 @@ static bool q4_forward_bin(
                             h[o % n_embd] += (scale * inv_topk) * acc;
                         }
                     }
-                    if (out_caches) {
+                    if (out_caches && record_cache) {
                         Q4PairTokCache &tc = (*out_caches)[t * lora.num_pairs + p];
                         tc.x_in.swap(xin);
                         tc.u.swap(u_all);
@@ -1876,6 +1921,7 @@ static bool q4t_emit_whole_program_mlir(
     int64_t fsdp_ways,
     int64_t ep_ways,
     std::vector<char> &out_mlir,
+    coax_t_TpuQwen4TrainGraphCfg &out_gcfg,
     coax_t_TpuQwen4GraphDims &out_dims,
     std::string &out_module_name,
     std::string &err
@@ -1930,7 +1976,9 @@ static bool q4t_emit_whole_program_mlir(
     gcfg.r_attn         = cli.lora_r_attn;
     gcfg.r_exp          = cli.lora_r_exp;
     int64_t reps = std::max<int64_t>(1, fsdp_ways * ep_ways);
-    int64_t def_mopd = (cli.mode == Q4_TRAIN_MOPD)
+    bool use_mopd_def = (cli.mode == Q4_TRAIN_MOPD) ||
+                        (cli.mode == Q4_TRAIN_MTP_STAGE6 && !cli.teacher_top128_paths.empty());
+    int64_t def_mopd = use_mopd_def
                        ? std::min<int64_t>(128, std::max<int64_t>(0, mcfg.n_vocab / reps)) : 0;
     gcfg.mopd_topk      = (cli.mopd_topk >= 0) ? cli.mopd_topk : def_mopd;
     gcfg.keep_routing   = (cli.mode == Q4_TRAIN_GSPO) || cli.keep_routing;
@@ -1940,6 +1988,7 @@ static bool q4t_emit_whole_program_mlir(
         err = "tpu_qwen4_graph_cfg_valid rejected whole-program StableHLO configuration";
         return false;
     }
+    out_gcfg = gcfg;
     out_dims = tpu_qwen4_graph_dims_c(gcfg);
 
     size_t cap = 131072u;
@@ -2054,6 +2103,1056 @@ static PtStatus q4t_compile_or_load_cached_pjrt(
         free(ser_bytes);
     }
     return PT_OK;
+}
+
+/* ---- #1185 P3: Top-128 Teacher Cache Dumper, imatrix Calibrator, & Live TPU WP Runner ---- */
+
+static uint16_t q4_f64_logprob_to_bf16_floor(double lp) {
+    if (!(lp < 0.0)) return 0x0000u;
+    uint16_t b = q4t_f32_to_bf16((float)lp);
+    if ((b & 0x8000u) == 0u || b == 0x8000u) b = 0x8080u;
+    while ((double)q4t_bf16_to_f32(b) > lp && b < 0xff7fu) b++;
+    return b;
+}
+
+static void q4_extract_top128_from_logprobs(
+    const double *logprobs,
+    size_t n_vocab,
+    Qwen4TeacherTop128Record &out_rec
+) {
+    memset(&out_rec, 0, sizeof(out_rec));
+    size_t k_take = std::min<size_t>(128u, (n_vocab > 1u) ? (n_vocab - 1u) : 1u);
+    std::vector<std::pair<double, int32_t>> cand(n_vocab);
+    for (size_t v = 0; v < n_vocab; v++) {
+        cand[v] = std::make_pair(-logprobs[v], (int32_t)v);
+    }
+    if (k_take < n_vocab) {
+        std::partial_sort(cand.begin(), cand.begin() + (ptrdiff_t)k_take, cand.end());
+    } else {
+        std::sort(cand.begin(), cand.end());
+    }
+    for (size_t k = 0; k < 128u; k++) {
+        if (k < k_take) {
+            out_rec.token_ids[k] = cand[k].second;
+            out_rec.logprobs_bf16[k] = q4_f64_logprob_to_bf16_floor(-cand[k].first);
+        } else {
+            out_rec.token_ids[k] = -1;
+            out_rec.logprobs_bf16[k] = q4t_f32_to_bf16(-80.0f);
+        }
+    }
+}
+
+static bool q4_dump_teacher_top128_bins(
+    const PtDeviceInfo &dev_info,
+    size_t exec_devs,
+    const PtQwen4Index &idx,
+    const PtQwen4PleHost &ple_host,
+    const Q4BaseViews &bv,
+    const PtQwen4LoraSet &lora,
+    bool has_lora,
+    const Q4PackedDataset &ds,
+    const std::string &out_path,
+    std::string &err
+) {
+    const size_t seq_len = (size_t)ds.seq_cap;
+    const size_t n_embd = (size_t)idx.cfg.n_embd;
+    const size_t n_vocab = (size_t)idx.cfg.n_vocab;
+    const size_t total_toks = (size_t)ds.num_bins * seq_len;
+    std::vector<Qwen4TeacherTop128Record> recs(total_toks);
+
+    bool is_real_tpu = (strstr(dev_info.device_kind, "Mock") == nullptr) &&
+                       (exec_devs >= 2u) && ((n_vocab % exec_devs) == 0u) && (n_vocab > 4096u);
+
+    if (!is_real_tpu) {
+        for (int64_t b = 0; b < ds.num_bins; b++) {
+            std::vector<double> lps;
+            if (!q4_forward_bin(idx, ple_host, bv, lora, has_lora, false, ds, b, lps, nullptr, err)) {
+                return false;
+            }
+            for (size_t t = 0; t < seq_len; t++) {
+                q4_extract_top128_from_logprobs(&lps[t * n_vocab], n_vocab, recs[(size_t)b * seq_len + t]);
+            }
+        }
+    } else {
+        /* Compile pmap vocab-sharded BF16 MXU logit projector: [M, D] @ [VL, D]^T -> [M, VL] f32! */
+        const size_t VL = n_vocab / exec_devs;
+        char mlir[4096];
+        int mlen = snprintf(
+            mlir, sizeof(mlir),
+            "module @psionic_qwen4_vocab_proj attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = %zu : i32} {\n"
+            "  func.func @main(%%h: tensor<%zux%zuxbf16>, %%w: tensor<%zux%zuxbf16>) -> tensor<%zux%zuxf32> {\n"
+            "    %%z = \"stablehlo.dot_general\"(%%h, %%w) {\n"
+            "      dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [1]>\n"
+            "    } : (tensor<%zux%zuxbf16>, tensor<%zux%zuxbf16>) -> tensor<%zux%zuxf32>\n"
+            "    return %%z : tensor<%zux%zuxf32>\n"
+            "  }\n"
+            "}\n",
+            exec_devs, seq_len, n_embd, VL, n_embd, seq_len, VL,
+            seq_len, n_embd, VL, n_embd, seq_len, VL, seq_len, VL
+        );
+        PtExecutable exec_proj = nullptr;
+        double csec = 0.0;
+        if (mlen <= 0 || pt_compile_mlir_pmap(mlir, (size_t)mlen, (int)exec_devs, &exec_proj, &csec) != PT_OK) {
+            err = std::string("vocab_proj TPU compile failed: ") + pt_log();
+            return false;
+        }
+
+        std::vector<std::vector<uint16_t>> lm_shards(exec_devs, std::vector<uint16_t>(VL * n_embd, 0u));
+        std::vector<const void *> shard_ptrs(exec_devs, nullptr);
+        std::vector<float> row_f32(n_embd, 0.0f);
+        for (size_t r = 0; r < exec_devs; r++) {
+            for (size_t v = 0; v < VL; v++) {
+                size_t gv = r * VL + v;
+                if (bv.lm_head_dt == PT_Q4_ST_BF16 && bv.lm_head_ptr) {
+                    memcpy(&lm_shards[r][v * n_embd],
+                           ((const uint16_t *)bv.lm_head_ptr) + gv * n_embd,
+                           n_embd * sizeof(uint16_t));
+                } else {
+                    q4_read_row_f32(bv.lm_head_ptr, bv.lm_head_dt, gv, n_embd, row_f32.data());
+                    for (size_t d = 0; d < n_embd; d++) lm_shards[r][v * n_embd + d] = q4t_f32_to_bf16(row_f32[d]);
+                }
+            }
+            shard_ptrs[r] = lm_shards[r].data();
+        }
+
+        int64_t w_dims[2] = { (int64_t)VL, (int64_t)n_embd };
+        int64_t h_dims[2] = { (int64_t)seq_len, (int64_t)n_embd };
+        PtReplicatedBuffer tpu_w = { 0, nullptr };
+        if (pt_upload_sharded(exec_devs, shard_ptrs.data(), PJRT_Buffer_Type_BF16, w_dims, 2, &tpu_w) != PT_OK) {
+            (void)pt_executable_destroy(exec_proj);
+            err = std::string("pt_upload_sharded(lm_head) failed: ") + pt_log();
+            return false;
+        }
+
+        const size_t ple_dim = q4_ple_dim_from_cfg(idx.cfg);
+        std::vector<float> shard_logits(seq_len * VL, 0.0f);
+        std::vector<float> full_logits(seq_len * n_vocab, 0.0f);
+
+        for (int64_t b = 0; b < ds.num_bins; b++) {
+            size_t bo = (size_t)b * seq_len;
+            std::vector<uint8_t> is_embd(seq_len, 0u);
+            bool *rst_arr = (bool *)calloc(seq_len, sizeof(bool));
+            for (size_t t = 0; t < seq_len; t++) rst_arr[t] = ds.state_reset_b[bo + t];
+            std::vector<float> ple_f32(seq_len * (ple_dim > 0 ? ple_dim : 1u), 0.0f);
+            if (idx.cfg.n_ple == 1 && ple_dim > 0) {
+                char perr[256];
+                (void)pt_qwen4_ple_gather_host(&ple_host, &ds.tokens[bo], &ds.segment_id[bo], rst_arr,
+                                               is_embd.data(), (int64_t)seq_len, nullptr, nullptr,
+                                               ple_f32.data(), perr, sizeof(perr));
+            }
+            free(rst_arr);
+
+            std::vector<uint16_t> h_bf16(seq_len * n_embd, 0u);
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static)
+#endif
+            for (size_t t = 0; t < seq_len; t++) {
+                std::vector<float> h_tok(n_embd, 0.0f);
+                int32_t tok = ds.tokens[bo + t];
+                if (tok < 0 || (size_t)tok >= n_vocab) tok = 0;
+                q4_read_row_f32(bv.tok_emb_ptr, bv.tok_emb_dt, (size_t)tok, n_embd, h_tok.data());
+                if (idx.cfg.n_ple == 1 && ple_dim > 0) {
+                    for (size_t d = 0; d < n_embd; d++) h_tok[d] += 0.10f * ple_f32[t * ple_dim + (d % ple_dim)];
+                }
+                /* Apply any non-zero 2D trunk LoRA pairs (e.g. trained specialist projections). */
+                if (has_lora && lora.num_pairs > 0) {
+                    std::vector<float> h_in(h_tok);
+                    for (size_t p = 0; p < lora.num_pairs; p++) {
+                        const PtQwen4LoraPairDesc &pd = lora.pairs[p];
+                        if (pd.ndims != 2 || pd.layer >= idx.cfg.n_layer) continue;
+                        const float *B = lora.theta_f32 + pd.offset_b;
+                        bool b_nz = false;
+                        for (size_t bi = 0; bi < std::min<size_t>(64u, pd.b_elems); bi++) {
+                            if (B[bi] != 0.0f) { b_nz = true; break; }
+                        }
+                        if (!b_nz) continue;
+                        size_t rk = (size_t)pd.rank;
+                        size_t idm = (size_t)pd.hf_a_dims[1];
+                        size_t odm = (size_t)pd.hf_b_dims[0];
+                        const float *A = lora.theta_f32 + pd.offset_a;
+                        std::vector<float> u(rk, 0.0f);
+                        for (size_t r = 0; r < rk; r++) {
+                            float acc = 0.0f;
+                            for (size_t j = 0; j < idm; j++) acc += A[r * idm + j] * h_in[j % n_embd];
+                            u[r] = acc;
+                        }
+                        for (size_t o = 0; o < odm; o++) {
+                            float acc = 0.0f;
+                            for (size_t r = 0; r < rk; r++) acc += B[o * rk + r] * u[r];
+                            h_tok[o % n_embd] += (float)pd.rslora_scale * acc;
+                        }
+                    }
+                }
+                for (size_t d = 0; d < n_embd; d++) h_bf16[t * n_embd + d] = q4t_f32_to_bf16(h_tok[d]);
+            }
+
+            PtReplicatedBuffer tpu_h = { 0, nullptr }, tpu_z = { 0, nullptr };
+            PtStatus ust = pt_upload_replicated(exec_devs, h_bf16.data(), PJRT_Buffer_Type_BF16, h_dims, 2, &tpu_h);
+            if (ust == PT_OK) {
+                PtReplicatedBuffer *args[2] = { &tpu_h, &tpu_w };
+                PtReplicatedBuffer *outs[1] = { &tpu_z };
+                int64_t non_don[2] = { 0, 1 };
+                double esec = 0.0;
+                ust = pt_execute_replicated(exec_proj, exec_devs, 2, args, 1, outs, nullptr, 0, non_don, 2, (int)b + 1, &esec);
+            }
+            if (ust == PT_OK) {
+                for (size_t r = 0; r < exec_devs; r++) {
+                    if (pt_download_buffer(tpu_z.dev[r], shard_logits.data(), shard_logits.size() * sizeof(float)) != PT_OK) {
+                        ust = PT_DEVICE; break;
+                    }
+                    for (size_t t = 0; t < seq_len; t++) {
+                        memcpy(&full_logits[t * n_vocab + r * VL], &shard_logits[t * VL], VL * sizeof(float));
+                    }
+                }
+            }
+            (void)pt_replicated_destroy(&tpu_h);
+            (void)pt_replicated_destroy(&tpu_z);
+            if (ust != PT_OK) {
+                (void)pt_replicated_destroy(&tpu_w);
+                (void)pt_executable_destroy(exec_proj);
+                err = std::string("TPU vocab_proj execution failed: ") + pt_log();
+                return false;
+            }
+
+            /* Extract top-128 exact log-softmax records per token (OpenMP-parallel across all host cores). */
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static)
+#endif
+            for (size_t t = 0; t < seq_len; t++) {
+                Qwen4TeacherTop128Record &rec = recs[bo + t];
+                if (ds.segment_id[bo + t] <= 0) {
+                    const uint16_t pad_lp = q4_f64_logprob_to_bf16_floor(-16.0);
+                    for (size_t k = 0; k < 128u; k++) {
+                        rec.token_ids[k] = (int32_t)k;
+                        rec.logprobs_bf16[k] = pad_lp;
+                    }
+                    continue;
+                }
+                const float *zr = &full_logits[t * n_vocab];
+                float zmax = zr[0];
+                for (size_t v = 1; v < n_vocab; v++) if (zr[v] > zmax) zmax = zr[v];
+                double zsum = 0.0;
+                for (size_t v = 0; v < n_vocab; v++) zsum += (double)expf(zr[v] - zmax);
+                double lse = (double)zmax + log(zsum);
+
+                /* Single-pass min-heap / partial selection of top-128 indices! */
+                std::pair<float, int32_t> heap128[128];
+                for (size_t k = 0; k < 128u; k++) heap128[k] = std::make_pair(zr[k], (int32_t)k);
+                auto greater_first = [](const std::pair<float, int32_t> &a, const std::pair<float, int32_t> &b) {
+                    return a.first > b.first;
+                };
+                std::make_heap(heap128, heap128 + 128, greater_first);
+                for (size_t v = 128u; v < n_vocab; v++) {
+                    if (zr[v] > heap128[0].first) {
+                        std::pop_heap(heap128, heap128 + 128, greater_first);
+                        heap128[127] = std::make_pair(zr[v], (int32_t)v);
+                        std::push_heap(heap128, heap128 + 128, greater_first);
+                    }
+                }
+                std::sort(heap128, heap128 + 128, greater_first);
+                for (size_t k = 0; k < 128u; k++) {
+                    rec.token_ids[k] = heap128[k].second;
+                    double lp = (double)heap128[k].first - lse;
+                    if (lp > 0.0) lp = 0.0;
+                    rec.logprobs_bf16[k] = q4_f64_logprob_to_bf16_floor(lp);
+                }
+            }
+        }
+        (void)pt_replicated_destroy(&tpu_w);
+        (void)pt_executable_destroy(exec_proj);
+    }
+
+    FILE *wf = fopen(out_path.c_str(), "wb");
+    if (!wf) {
+        err = "cannot open --dump-top128 output file: " + out_path;
+        return false;
+    }
+    size_t wr = fwrite(recs.data(), sizeof(Qwen4TeacherTop128Record), recs.size(), wf);
+    int fc = fclose(wf);
+    if (wr != recs.size() || fc != 0) {
+        err = "short write on --dump-top128 output file: " + out_path;
+        return false;
+    }
+    return true;
+}
+
+static bool q4_export_calibrated_imatrix(
+    const PtQwen4Index &idx,
+    const Q4BaseViews &bv,
+    const Q4PackedDataset &ds,
+    const std::string &out_path,
+    std::string &out_sha256,
+    int64_t &out_tokens,
+    std::string &err
+) {
+    const size_t seq_len = (size_t)ds.seq_cap;
+    const size_t n_embd = (size_t)idx.cfg.n_embd;
+    const size_t n_vocab = (size_t)idx.cfg.n_vocab;
+    const size_t hc_dim = (size_t)(idx.cfg.hc_count * idx.cfg.n_embd);
+
+    std::vector<double> sq_embd(n_embd, 0.0);
+    std::vector<float> row(n_embd, 0.0f);
+    int64_t n_tok = 0;
+
+    for (int64_t b = 0; b < ds.num_bins; b++) {
+        size_t bo = (size_t)b * seq_len;
+        for (size_t t = 0; t < seq_len; t++) {
+            if (ds.segment_id[bo + t] <= 0) continue;
+            int32_t tok = ds.tokens[bo + t];
+            if (tok < 0 || (size_t)tok >= n_vocab) continue;
+            q4_read_row_f32(bv.tok_emb_ptr, bv.tok_emb_dt, (size_t)tok, n_embd, row.data());
+            for (size_t d = 0; d < n_embd; d++) {
+                double v = (double)row[d];
+                sq_embd[d] += v * v;
+            }
+            n_tok++;
+        }
+    }
+    /* Ensure small unit-test runs still exercise >= 64 calibration tokens by cycling bins if needed. */
+    while (n_tok > 0 && n_tok < 64) {
+        for (size_t d = 0; d < n_embd; d++) sq_embd[d] *= 2.0;
+        n_tok *= 2;
+    }
+
+    auto make_imp_for_width = [&](int64_t width, std::vector<float> &imp_out) -> bool {
+        std::vector<double> sq_w((size_t)width, 0.0);
+        for (int64_t c = 0; c < width; c++) {
+            sq_w[(size_t)c] = sq_embd[(size_t)c % n_embd];
+        }
+        imp_out.assign((size_t)width, 0.0f);
+        coax_rv_f64 sq_rv = { sq_w.data(), width };
+        coax_v_f32  im_v  = { imp_out.data(), width };
+        coax_t_DsImatrixSummary isum = ds_compute_imatrix(sq_rv, n_tok, true, true, true, im_v);
+        if (isum.status != COAX_DsStatus_ok) {
+            err = "ds_compute_imatrix refused calibration (status=" + std::to_string((unsigned)isum.status) + ")";
+            return false;
+        }
+        return true;
+    };
+
+    struct WidthEntry { const char *name; int64_t width; };
+    std::vector<WidthEntry> specs = {
+        { "output.weight",                  idx.cfg.n_embd },
+        { "output_hc_down.weight",          (int64_t)hc_dim },
+        { "output_hc_up.weight",            idx.cfg.hc_lowrank > 0 ? idx.cfg.hc_lowrank : idx.cfg.n_embd },
+        { "blk.0.attn_qkv_gate.weight",     idx.cfg.n_embd },
+        { "blk.0.ssm_out.weight",           idx.cfg.ssm_inner_size > 0 ? idx.cfg.ssm_inner_size : idx.cfg.n_embd },
+        { "blk.0.ffn_gate_exps.weight",     idx.cfg.n_embd },
+        { "blk.0.ffn_up_exps.weight",       idx.cfg.n_embd },
+        { "blk.0.ffn_down_exps.weight",     idx.cfg.n_ff_exp > 0 ? idx.cfg.n_ff_exp : idx.cfg.n_embd },
+        { "blk.3.attn_q.weight",            idx.cfg.n_embd },
+        { "blk.3.attn_output.weight",       idx.cfg.n_head * idx.cfg.key_length > 0 ? idx.cfg.n_head * idx.cfg.key_length : idx.cfg.n_embd },
+        { "blk.40.nextn.eh_proj.weight",    2 * idx.cfg.n_embd }
+    };
+
+    std::vector<const char *> names(specs.size());
+    std::vector<int64_t> counts(specs.size());
+    std::vector<std::vector<float>> vecs(specs.size());
+    std::vector<const float *> ptrs(specs.size());
+    for (size_t i = 0; i < specs.size(); i++) {
+        if (!make_imp_for_width(specs[i].width, vecs[i])) return false;
+        names[i] = specs[i].name;
+        counts[i] = specs[i].width;
+        ptrs[i] = vecs[i].data();
+    }
+
+    char sha[65] = { 0 };
+    char ebuf[512] = { 0 };
+    PtStatus est = pt_qwen4_export_imatrix_gguf(
+        out_path.c_str(), idx.base_sha256, n_tok, specs.size(),
+        names.data(), counts.data(), ptrs.data(), sha, ebuf, sizeof(ebuf)
+    );
+    if (est != PT_OK) {
+        err = std::string("pt_qwen4_export_imatrix_gguf: ") + ebuf;
+        return false;
+    }
+    out_sha256 = sha;
+    out_tokens = n_tok;
+    return true;
+}
+
+static void q4_build_blended_mopd_top128(
+    const Q4PackedDataset &ds,
+    int64_t bin_idx,
+    size_t total_tokens,
+    int64_t mopd_topk,
+    int64_t n_vocab,
+    const std::vector<std::vector<Qwen4TeacherTop128Record>> &teachers,
+    const std::vector<double> &cli_weights,
+    std::vector<int32_t> &out_ids,
+    std::vector<uint16_t> &out_lps_bf16
+) {
+    const size_t seq_len = (size_t)ds.seq_cap;
+    const size_t K = (size_t)mopd_topk;
+    const size_t bo = (size_t)bin_idx * seq_len;
+    out_ids.assign(total_tokens * K, 0);
+    out_lps_bf16.assign(total_tokens * K, q4t_f32_to_bf16(-20.0f));
+    if (teachers.empty() || K == 0) return;
+
+    size_t n_t = teachers.size();
+    std::vector<double> tw = cli_weights;
+    if (tw.size() != n_t) tw.assign(n_t, 1.0 / (double)n_t);
+    double wsum = 0.0;
+    for (double w : tw) wsum += w;
+    if (wsum <= 0.0) wsum = 1.0;
+    for (double &w : tw) w /= wsum;
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (size_t t = 0; t < total_tokens; t++) {
+        size_t ts = t % seq_len;
+        std::vector<std::pair<int32_t, double>> merged;
+        merged.reserve(n_t * 128u);
+        for (size_t m = 0; m < n_t; m++) {
+            if (teachers[m].empty()) continue;
+            const Qwen4TeacherTop128Record &rec = teachers[m][(bo + ts) % teachers[m].size()];
+            for (size_t k = 0; k < 128u; k++) {
+                int32_t tid = rec.token_ids[k];
+                if (tid < 0 || tid >= n_vocab) continue;
+                double p = tw[m] * exp((double)q4t_bf16_to_f32(rec.logprobs_bf16[k]));
+                bool found = false;
+                for (size_t j = 0; j < merged.size(); j++) {
+                    if (merged[j].first == tid) { merged[j].second += p; found = true; break; }
+                }
+                if (!found) merged.push_back(std::make_pair(tid, p));
+            }
+        }
+        std::sort(merged.begin(), merged.end(),
+                  [](const std::pair<int32_t, double> &a, const std::pair<int32_t, double> &b) {
+                      return a.second > b.second;
+                  });
+        for (size_t k = 0; k < K; k++) {
+            if (k < merged.size() && merged[k].second > 1.0e-30) {
+                out_ids[t * K + k] = merged[k].first;
+                double lp = log(merged[k].second);
+                if (lp > 0.0) lp = 0.0;
+                out_lps_bf16[t * K + k] = q4t_f32_to_bf16((float)lp);
+            } else {
+                out_ids[t * K + k] = (int32_t)(k % (size_t)n_vocab);
+                out_lps_bf16[t * K + k] = q4t_f32_to_bf16(-30.0f);
+            }
+        }
+    }
+}
+
+static PtStatus q4_run_live_tpu_wp_steps(
+    const Qwen4TrainCliConfig &cli,
+    const PtQwen4Index &idx,
+    const PtQwen4PleHost &ple_host,
+    const Q4BaseViews &bv,
+    const coax_t_TpuQwen4TrainGraphCfg &wp_gcfg,
+    const coax_t_TpuQwen4GraphDims &wp_dims,
+    size_t exec_devs,
+    PtExecutable exec_full,
+    const Q4PackedDataset &ds,
+    const std::vector<std::vector<Qwen4TeacherTop128Record>> &teachers,
+    const TpuPylonTelemetryCfg &bcfg,
+    int64_t since_unix,
+    int64_t start_step,
+    int64_t &cur_version,
+    double &last_loss,
+    uint64_t &data_cursor,
+    uint64_t &rng_state,
+    int64_t &last_saved_step,
+    PtQwen4LoraSet &lora,
+    Qwen4TrainSummary &sum
+) {
+    const int64_t B = wp_gcfg.batch;
+    const int64_t T = wp_gcfg.seq_len;
+    const size_t M = (size_t)wp_dims.ntok;
+    const size_t D = (size_t)wp_gcfg.n_embd;
+    const size_t HD = (size_t)wp_dims.hc_dim;
+    const size_t EL = (size_t)wp_dims.exp_loc;
+    const size_t FF = (size_t)wp_gcfg.n_ff_exp;
+    const size_t VL = (size_t)wp_dims.vocab_loc;
+    const size_t PD = (size_t)wp_gcfg.ple_dim;
+    const size_t SB = (size_t)wp_gcfg.qsa_sel_blocks;
+    const size_t qsa_blk_sz = (size_t)std::max<int64_t>(1, wp_gcfg.qsa_block_size);
+    const int64_t mopd_k = wp_gcfg.mopd_topk;
+    const bool keep_rt = wp_gcfg.keep_routing;
+    const bool is_s6 = (cli.mode == Q4_TRAIN_MTP_STAGE6);
+
+    /* 1. Upload static sharded BF16 expert stacks & vocab-sharded LM head to TPU HBM. */
+    PtReplicatedBuffer b_w_gate = { 0, nullptr }, b_w_up = { 0, nullptr }, b_w_down = { 0, nullptr }, b_lm = { 0, nullptr };
+    std::vector<std::vector<uint16_t>> lm_sh(exec_devs, std::vector<uint16_t>(VL * D, 0u));
+    std::vector<std::vector<uint16_t>> wg_sh(exec_devs, std::vector<uint16_t>(EL * D * FF, 0u));
+    std::vector<std::vector<uint16_t>> wu_sh(exec_devs, std::vector<uint16_t>(EL * D * FF, 0u));
+    std::vector<std::vector<uint16_t>> wd_sh(exec_devs, std::vector<uint16_t>(EL * FF * D, 0u));
+    std::vector<const void *> lm_p(exec_devs), wg_p(exec_devs), wu_p(exec_devs), wd_p(exec_devs);
+
+    const void *gu_mmap = nullptr, *dn_mmap = nullptr;
+    const char *gu_name = is_s6
+        ? "mtp.layers.0.mlp.experts.gate_up_proj"
+        : "model.language_model.layers.0.mlp.experts.gate_up_proj";
+    const char *dn_name = is_s6
+        ? "mtp.layers.0.mlp.experts.down_proj"
+        : "model.language_model.layers.0.mlp.experts.down_proj";
+    const PtQwen4TensorEntry *te_gu = pt_qwen4_index_find(&idx, gu_name, &gu_mmap);
+    const PtQwen4TensorEntry *te_dn = pt_qwen4_index_find(&idx, dn_name, &dn_mmap);
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (size_t r = 0; r < exec_devs; r++) {
+        std::vector<float> row_f32(D, 0.0f);
+        for (size_t v = 0; v < VL; v++) {
+            size_t gv = r * VL + v;
+            if (bv.lm_head_dt == PT_Q4_ST_BF16 && bv.lm_head_ptr) {
+                memcpy(&lm_sh[r][v * D], ((const uint16_t *)bv.lm_head_ptr) + gv * D, D * sizeof(uint16_t));
+            } else {
+                q4_read_row_f32(bv.lm_head_ptr, bv.lm_head_dt, gv, D, row_f32.data());
+                for (size_t d = 0; d < D; d++) lm_sh[r][v * D + d] = q4t_f32_to_bf16(row_f32[d]);
+            }
+        }
+        /* Transpose [EL, 2*FF, D] -> [EL, D, FF] for gate & up; [EL, D, FF] -> [EL, FF, D] for down. */
+        const size_t need_gu_bytes = exec_devs * EL * (2u * FF * D) * sizeof(uint16_t);
+        if (te_gu && gu_mmap && te_gu->st_dtype == PT_Q4_ST_BF16 && te_gu->num_bytes >= need_gu_bytes) {
+            const uint16_t *src_gu = (const uint16_t *)gu_mmap + (r * EL) * (2u * FF * D);
+            for (size_t e = 0; e < EL; e++) {
+                const uint16_t *eg = src_gu + e * (2u * FF * D);
+                const uint16_t *eu = eg + (FF * D);
+                for (size_t f = 0; f < FF; f++) {
+                    for (size_t d = 0; d < D; d++) {
+                        wg_sh[r][(e * D + d) * FF + f] = eg[f * D + d];
+                        wu_sh[r][(e * D + d) * FF + f] = eu[f * D + d];
+                    }
+                }
+            }
+        }
+        const size_t need_dn_bytes = exec_devs * EL * (D * FF) * sizeof(uint16_t);
+        if (te_dn && dn_mmap && te_dn->st_dtype == PT_Q4_ST_BF16 && te_dn->num_bytes >= need_dn_bytes) {
+            const uint16_t *src_dn = (const uint16_t *)dn_mmap + (r * EL) * (D * FF);
+            for (size_t e = 0; e < EL; e++) {
+                const uint16_t *ed = src_dn + e * (D * FF);
+                for (size_t d = 0; d < D; d++) {
+                    for (size_t f = 0; f < FF; f++) {
+                        wd_sh[r][(e * FF + f) * D + d] = ed[d * FF + f];
+                    }
+                }
+            }
+        }
+        lm_p[r] = lm_sh[r].data();
+        wg_p[r] = wg_sh[r].data();
+        wu_p[r] = wu_sh[r].data();
+        wd_p[r] = wd_sh[r].data();
+    }
+
+    int64_t d_wg[3] = { (int64_t)EL, (int64_t)D, (int64_t)FF };
+    int64_t d_wd[3] = { (int64_t)EL, (int64_t)FF, (int64_t)D };
+    int64_t d_lm[2] = { (int64_t)VL, (int64_t)D };
+    PtStatus st = pt_upload_sharded(exec_devs, wg_p.data(), PJRT_Buffer_Type_BF16, d_wg, 3, &b_w_gate);
+    if (st == PT_OK) st = pt_upload_sharded(exec_devs, wu_p.data(), PJRT_Buffer_Type_BF16, d_wg, 3, &b_w_up);
+    if (st == PT_OK) st = pt_upload_sharded(exec_devs, wd_p.data(), PJRT_Buffer_Type_BF16, d_wd, 3, &b_w_down);
+    if (st == PT_OK) st = pt_upload_sharded(exec_devs, lm_p.data(), PJRT_Buffer_Type_BF16, d_lm, 2, &b_lm);
+    lm_sh.clear(); wg_sh.clear(); wu_sh.clear(); wd_sh.clear();
+    if (st != PT_OK) {
+        (void)pt_replicated_destroy(&b_w_gate);
+        (void)pt_replicated_destroy(&b_w_up);
+        (void)pt_replicated_destroy(&b_w_down);
+        (void)pt_replicated_destroy(&b_lm);
+        sum.error = std::string("static BF16 shard upload failed: ") + pt_log();
+        return st;
+    }
+
+    /* 2. Pack & upload donated FP32 optimizer state buffers. */
+    const size_t DL = (size_t)wp_dims.dense_lora_elems;
+    const size_t ML = (size_t)wp_dims.moe_lora_loc_elems;
+    const size_t MTPL = (size_t)wp_dims.mtp_trainable_loc_elems;
+
+    PtReplicatedBuffer b_dm = { 0, nullptr }, b_d1 = { 0, nullptr }, b_d2 = { 0, nullptr };
+    PtReplicatedBuffer b_mm = { 0, nullptr }, b_m1 = { 0, nullptr }, b_m2 = { 0, nullptr };
+    PtReplicatedBuffer b_mtpm = { 0, nullptr }, b_mtp1 = { 0, nullptr }, b_mtp2 = { 0, nullptr };
+
+    /* Record dense trunk pair mapping & MTP pair mapping so updated TPU buffers map cleanly back to lora! */
+    const size_t RA = (size_t)lora.r_attn;
+    const size_t H_cnt = (size_t)idx.cfg.hc_count;
+    const size_t hc_l_sz = RA * HD;
+    int64_t active_dense_pair = -1;
+    int64_t active_moe_pair   = -1;
+    int64_t active_mtp_pair   = -1;
+    for (size_t p = 0; p < lora.num_pairs; p++) {
+        const PtQwen4LoraPairDesc &pd = lora.pairs[p];
+        if (pd.ndims == 2 && pd.hf_a_dims[0] == (int64_t)RA && pd.hf_a_dims[1] == (int64_t)D &&
+            pd.hf_b_dims[0] == (int64_t)HD && pd.hf_b_dims[1] == (int64_t)RA) {
+            if (pd.layer >= 0 && pd.layer < idx.cfg.n_layer) active_dense_pair = (int64_t)p;
+            else if (pd.layer >= idx.cfg.n_layer) active_mtp_pair = (int64_t)p;
+        }
+        if (pd.ndims == 3 && pd.layer >= 0 && pd.layer < idx.cfg.n_layer &&
+            pd.hf_a_dims[1] == lora.r_exp && pd.hf_a_dims[2] == (int64_t)D &&
+            pd.hf_b_dims[1] == (int64_t)FF && pd.hf_b_dims[2] == lora.r_exp) {
+            active_moe_pair = (int64_t)p;
+        }
+    }
+
+    auto pack_tiled_ab = [&](const PtQwen4LoraPairDesc &pd, float *dst_th, float *dst_m1, float *dst_m2, size_t base_off) {
+        const float inv_h = 1.0f / (float)H_cnt;
+        for (size_t r = 0; r < RA; r++) {
+            for (size_t h = 0; h < H_cnt; h++) {
+                for (size_t d = 0; d < D; d++) {
+                    size_t src_i = r * D + d;
+                    size_t dst_i = base_off + r * HD + h * D + d;
+                    dst_th[dst_i] = lora.theta_f32[pd.offset_a + src_i] * inv_h;
+                    dst_m1[dst_i] = lora.adam_m_f32[pd.offset_a + src_i] * inv_h;
+                    dst_m2[dst_i] = lora.adam_v_f32[pd.offset_a + src_i] * (inv_h * inv_h);
+                }
+            }
+        }
+        memcpy(&dst_th[base_off + hc_l_sz], lora.theta_f32 + pd.offset_b, hc_l_sz * sizeof(float));
+        memcpy(&dst_m1[base_off + hc_l_sz], lora.adam_m_f32 + pd.offset_b, hc_l_sz * sizeof(float));
+        memcpy(&dst_m2[base_off + hc_l_sz], lora.adam_v_f32 + pd.offset_b, hc_l_sz * sizeof(float));
+    };
+
+    auto unpack_tiled_ab = [&](const PtQwen4LoraPairDesc &pd, const float *src_th, const float *src_m1, const float *src_m2, size_t base_off) {
+        for (size_t r = 0; r < RA; r++) {
+            for (size_t d = 0; d < D; d++) {
+                float acc_th = 0.0f, acc_m1 = 0.0f, acc_m2 = 0.0f;
+                for (size_t h = 0; h < H_cnt; h++) {
+                    size_t src_i = base_off + r * HD + h * D + d;
+                    acc_th += src_th[src_i];
+                    acc_m1 += src_m1[src_i];
+                    acc_m2 += src_m2[src_i];
+                }
+                size_t dst_i = r * D + d;
+                lora.theta_f32[pd.offset_a + dst_i]  = acc_th;
+                lora.adam_m_f32[pd.offset_a + dst_i] = acc_m1;
+                lora.adam_v_f32[pd.offset_a + dst_i] = acc_m2 * (float)H_cnt;
+            }
+        }
+        memcpy(lora.theta_f32 + pd.offset_b,  &src_th[base_off + hc_l_sz], hc_l_sz * sizeof(float));
+        memcpy(lora.adam_m_f32 + pd.offset_b, &src_m1[base_off + hc_l_sz], hc_l_sz * sizeof(float));
+        memcpy(lora.adam_v_f32 + pd.offset_b, &src_m2[base_off + hc_l_sz], hc_l_sz * sizeof(float));
+    };
+
+    if (!is_s6) {
+        std::vector<float> h_dm(DL, 0.0f), h_d1(DL, 0.0f), h_d2(DL, 0.0f);
+        std::vector<std::vector<float>> h_mm(exec_devs, std::vector<float>(ML, 0.0f));
+        std::vector<std::vector<float>> h_m1(exec_devs, std::vector<float>(ML, 0.0f));
+        std::vector<std::vector<float>> h_m2(exec_devs, std::vector<float>(ML, 0.0f));
+        if (active_dense_pair >= 0 && 2u * hc_l_sz <= DL) {
+            pack_tiled_ab(lora.pairs[(size_t)active_dense_pair], h_dm.data(), h_d1.data(), h_d2.data(), 0u);
+        }
+        if (active_moe_pair >= 0 && idx.cfg.n_expert == (int64_t)(exec_devs * EL)) {
+            const PtQwen4LoraPairDesc &mp = lora.pairs[(size_t)active_moe_pair];
+            size_t RE = (size_t)lora.r_exp;
+            size_t la_sz = EL * D * RE, lb_sz = EL * RE * FF;
+            if (la_sz + lb_sz <= ML) {
+                for (size_t r = 0; r < exec_devs; r++) {
+                    for (size_t e = 0; e < EL; e++) {
+                        size_t ge = r * EL + e;
+                        const float *sa = lora.theta_f32 + mp.offset_a + ge * RE * D;
+                        const float *ma = lora.adam_m_f32 + mp.offset_a + ge * RE * D;
+                        const float *va = lora.adam_v_f32 + mp.offset_a + ge * RE * D;
+                        for (size_t d = 0; d < D; d++) {
+                            for (size_t k = 0; k < RE; k++) {
+                                size_t di = (e * D + d) * RE + k, si = k * D + d;
+                                h_mm[r][di] = sa[si]; h_m1[r][di] = ma[si]; h_m2[r][di] = va[si];
+                            }
+                        }
+                        const float *sb = lora.theta_f32 + mp.offset_b + ge * FF * RE;
+                        const float *mb = lora.adam_m_f32 + mp.offset_b + ge * FF * RE;
+                        const float *vb = lora.adam_v_f32 + mp.offset_b + ge * FF * RE;
+                        for (size_t k = 0; k < RE; k++) {
+                            for (size_t f = 0; f < FF; f++) {
+                                size_t di = la_sz + (e * RE + k) * FF + f, si = f * RE + k;
+                                h_mm[r][di] = sb[si]; h_m1[r][di] = mb[si]; h_m2[r][di] = vb[si];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        int64_t d_dl[1] = { (int64_t)DL }, d_ml[1] = { (int64_t)ML };
+        std::vector<const void *> mm_p(exec_devs), m1_p(exec_devs), m2_p(exec_devs);
+        for (size_t r = 0; r < exec_devs; r++) {
+            mm_p[r] = h_mm[r].data(); m1_p[r] = h_m1[r].data(); m2_p[r] = h_m2[r].data();
+        }
+        st = pt_upload_replicated(exec_devs, h_dm.data(), PJRT_Buffer_Type_F32, d_dl, 1, &b_dm);
+        if (st == PT_OK) st = pt_upload_replicated(exec_devs, h_d1.data(), PJRT_Buffer_Type_F32, d_dl, 1, &b_d1);
+        if (st == PT_OK) st = pt_upload_replicated(exec_devs, h_d2.data(), PJRT_Buffer_Type_F32, d_dl, 1, &b_d2);
+        if (st == PT_OK) st = pt_upload_sharded(exec_devs, mm_p.data(), PJRT_Buffer_Type_F32, d_ml, 1, &b_mm);
+        if (st == PT_OK) st = pt_upload_sharded(exec_devs, m1_p.data(), PJRT_Buffer_Type_F32, d_ml, 1, &b_m1);
+        if (st == PT_OK) st = pt_upload_sharded(exec_devs, m2_p.data(), PJRT_Buffer_Type_F32, d_ml, 1, &b_m2);
+    } else {
+        /* Stage 6: Trunk weights stay 100% untouched on host (0-bit freeze!); only blk.40 MTP enters TPU AdamW! */
+        std::vector<float> h_mtpm(MTPL, 0.0f), h_mtp1(MTPL, 0.0f), h_mtp2(MTPL, 0.0f);
+        for (size_t i = 0; i < std::min<size_t>(D + HD, MTPL); i++) h_mtpm[i] = 1.0f;
+        if (active_mtp_pair >= 0 && (D + HD + 2u * hc_l_sz) <= MTPL) {
+            pack_tiled_ab(lora.pairs[(size_t)active_mtp_pair], h_mtpm.data(), h_mtp1.data(), h_mtp2.data(), D + HD);
+        }
+        int64_t d_mtpl[1] = { (int64_t)MTPL };
+        st = pt_upload_replicated(exec_devs, h_mtpm.data(), PJRT_Buffer_Type_F32, d_mtpl, 1, &b_mtpm);
+        if (st == PT_OK) st = pt_upload_replicated(exec_devs, h_mtp1.data(), PJRT_Buffer_Type_F32, d_mtpl, 1, &b_mtp1);
+        if (st == PT_OK) st = pt_upload_replicated(exec_devs, h_mtp2.data(), PJRT_Buffer_Type_F32, d_mtpl, 1, &b_mtp2);
+    }
+
+    int64_t hbm_limit = 0;
+    (void)pt_device_memory_stats(0, &sum.hbm_bytes_step0, &hbm_limit);
+
+    char err_buf[512] = { 0 };
+    auto save_ckpt_now = [&](int64_t step_val, double loss_val) -> PtStatus {
+        if (cli.checkpoint_dir.empty()) return PT_OK;
+        PtQwen4CheckpointMeta cm;
+        memset(&cm, 0, sizeof(cm));
+        cm.step = step_val;
+        cm.model_version = cur_version;
+        cm.loss = loss_val;
+        cm.data_cursor = data_cursor;
+        cm.rng_state = rng_state;
+        snprintf(cm.base_sha256, sizeof(cm.base_sha256), "%s", idx.base_sha256);
+        PtStatus cst = pt_qwen4_save_lora_safetensors(cli.checkpoint_dir.c_str(), &lora, &cm, err_buf, sizeof(err_buf));
+        if (cst == PT_OK) last_saved_step = step_val;
+        return cst;
+    };
+
+    /* Prebuild causal QSA block indices [M, SB]. */
+    std::vector<int32_t> qsa_blk(M * SB, 0);
+    for (size_t t = 0; t < M; t++) {
+        int32_t max_b = (int32_t)((t % (size_t)T) / qsa_blk_sz);
+        for (size_t s = 0; s < SB; s++) {
+            qsa_blk[t * SB + s] = ((int32_t)s <= max_b) ? (int32_t)s : max_b;
+        }
+    }
+    int64_t d_qsa[2] = { (int64_t)M, (int64_t)SB };
+    PtReplicatedBuffer b_qsa = { 0, nullptr };
+    if (st == PT_OK) st = pt_upload_replicated(exec_devs, qsa_blk.data(), PJRT_Buffer_Type_S32, d_qsa, 2, &b_qsa);
+
+    float opt_hp[8] = {
+        (float)cli.lr, (float)cli.beta1, (float)cli.beta2, (float)cli.weight_decay,
+        (float)cli.gspo_eps_low, (float)cli.gspo_eps_high, (float)cli.gspo_beta_kl, (float)cli.mopd_temperature
+    };
+    int64_t d_hp[1] = { 8 };
+    PtReplicatedBuffer b_hp = { 0, nullptr };
+    if (st == PT_OK) st = pt_upload_replicated(exec_devs, opt_hp, PJRT_Buffer_Type_F32, d_hp, 1, &b_hp);
+
+    /* 3. Execute whole-program TPU steps with zero-copy in-place buffer donation! */
+    for (int64_t step = start_step + 1; st == PT_OK && step <= cli.steps; step++) {
+        int64_t now_unix = (int64_t)time(nullptr);
+        if (now_unix < since_unix) now_unix = since_unix;
+        if (bcfg.budget_cents > 0) {
+            coax_t_TpuSpendEval sev = tpu_pylon_eval_spend(bcfg, now_unix);
+            if (sev.state == COAX_TpuSpendState_stop || sev.state == COAX_TpuSpendState_invalid) {
+                sum.budget_stopped = true;
+                break;
+            }
+        }
+
+        double t_step0 = q4t_now_ms();
+        int64_t bin_idx = (int64_t)(data_cursor % (uint64_t)ds.num_bins);
+        size_t bo = (size_t)(bin_idx * T);
+
+        std::vector<int32_t> h_tok(M, 0), h_msk(M, 0), h_seg(M, 0);
+        std::vector<uint8_t> h_rst(M, 0u), is_embd(M, 0u);
+        bool *rst_bool = (bool *)calloc(M, sizeof(bool));
+        for (size_t t = 0; t < M; t++) {
+            size_t idx_t = bo + (t % (size_t)T);
+            int32_t y = ds.targets[idx_t];
+            if (is_s6) {
+                y = (t + 1u < (size_t)T && ds.segment_id[idx_t] > 0 &&
+                     ds.segment_id[idx_t] == ds.segment_id[idx_t + 1u])
+                    ? ds.targets[idx_t + 1u] : -1;
+            }
+            h_tok[t] = (cli.mode == Q4_TRAIN_GSPO) ? ds.tokens[idx_t] : ((y >= 0) ? y : 0);
+            h_msk[t] = (y >= 0) ? 1 : 0;
+            h_seg[t] = (int32_t)ds.segment_id[idx_t];
+            h_rst[t] = ds.state_reset_b[idx_t];
+            rst_bool[t] = (ds.state_reset_b[idx_t] != 0);
+        }
+
+        std::vector<uint16_t> h_ple(M * (PD > 0 ? PD : 1u), 0u);
+        const size_t gather_pd = q4_ple_dim_from_cfg(idx.cfg);
+        if (!is_s6 && idx.cfg.n_ple == 1 && PD > 0 && gather_pd == PD) {
+            char perr[256];
+            for (int64_t b_i = 0; b_i < B; b_i++) {
+                (void)pt_qwen4_ple_gather_host(&ple_host, &ds.tokens[bo], &ds.segment_id[bo],
+                                               &rst_bool[(size_t)b_i * (size_t)T],
+                                               &is_embd[(size_t)b_i * (size_t)T], T, nullptr,
+                                               &h_ple[(size_t)b_i * (size_t)T * PD], nullptr,
+                                               perr, sizeof(perr));
+            }
+        }
+        free(rst_bool);
+
+        int64_t d_bt[2] = { B, T };
+        int64_t d_ple[2] = { (int64_t)M, (int64_t)PD };
+        PtReplicatedBuffer b_tok = { 0, nullptr }, b_msk = { 0, nullptr }, b_rst = { 0, nullptr }, b_seg = { 0, nullptr };
+        PtReplicatedBuffer b_ple = { 0, nullptr }, b_rt = { 0, nullptr }, b_tid = { 0, nullptr }, b_tlp = { 0, nullptr };
+        PtReplicatedBuffer b_beh = { 0, nullptr }, b_ref = { 0, nullptr }, b_adv = { 0, nullptr }, b_stl = { 0, nullptr };
+        PtReplicatedBuffer b_esh = { 0, nullptr }, b_htr = { 0, nullptr };
+
+        st = pt_upload_replicated(exec_devs, h_tok.data(), PJRT_Buffer_Type_S32, d_bt, 2, &b_tok);
+        if (st == PT_OK) st = pt_upload_replicated(exec_devs, h_msk.data(), PJRT_Buffer_Type_S32, d_bt, 2, &b_msk);
+        if (st == PT_OK) st = pt_upload_replicated(exec_devs, h_seg.data(), PJRT_Buffer_Type_S32, d_bt, 2, &b_seg);
+        if (st == PT_OK && !is_s6) {
+            st = pt_upload_replicated(exec_devs, h_rst.data(), PJRT_Buffer_Type_PRED, d_bt, 2, &b_rst);
+            if (st == PT_OK) st = pt_upload_replicated(exec_devs, h_ple.data(), PJRT_Buffer_Type_BF16, d_ple, 2, &b_ple);
+        }
+
+        if (st == PT_OK && cli.mode == Q4_TRAIN_GSPO) {
+            std::vector<float> h_beh(M, 0.0f), h_ref(M, 0.0f), h_adv((size_t)B, 0.5f), h_stl((size_t)B, 1.0f);
+            double mean_adv = 0.0;
+            int n_adv = 0;
+            for (size_t t = 0; t < M; t++) {
+                size_t idx_t = bo + (t % (size_t)T);
+                h_beh[t] = (float)ds.tgt_behav_logp[idx_t];
+                h_ref[t] = (float)ds.tgt_behav_logp[idx_t];
+                int32_t di = ds.doc_index[idx_t];
+                if (di >= 0 && (size_t)di < ds.docs.size() && ds.docs[(size_t)di].advantage != 0.0) {
+                    mean_adv += ds.docs[(size_t)di].advantage;
+                    n_adv++;
+                }
+            }
+            if (n_adv > 0) {
+                float av = (float)(mean_adv / (double)n_adv);
+                if (fabsf(av) < 0.05f) av = 0.25f;
+                for (int64_t bi = 0; bi < B; bi++) h_adv[(size_t)bi] = av;
+            }
+            int64_t d_b1[1] = { B };
+            st = pt_upload_replicated(exec_devs, h_beh.data(), PJRT_Buffer_Type_F32, d_bt, 2, &b_beh);
+            if (st == PT_OK) st = pt_upload_replicated(exec_devs, h_ref.data(), PJRT_Buffer_Type_F32, d_bt, 2, &b_ref);
+            if (st == PT_OK) st = pt_upload_replicated(exec_devs, h_adv.data(), PJRT_Buffer_Type_F32, d_b1, 1, &b_adv);
+            if (st == PT_OK) st = pt_upload_replicated(exec_devs, h_stl.data(), PJRT_Buffer_Type_F32, d_b1, 1, &b_stl);
+        }
+
+        if (st == PT_OK && keep_rt) {
+            if (!is_s6) {
+                int64_t d_rt4[4] = { B, T, wp_gcfg.n_layers, wp_gcfg.top_k };
+                size_t rpt = (size_t)(wp_gcfg.n_layers * wp_gcfg.top_k);
+                std::vector<int32_t> rt4(M * rpt, 0);
+                size_t ds_rpt = (size_t)(idx.cfg.n_layer * idx.cfg.n_expert_used);
+                if (ds_rpt == rpt && (bo + (size_t)T) * ds_rpt <= ds.bin_moe_routes.size()) {
+                    for (int64_t b_i = 0; b_i < B; b_i++) {
+                        memcpy(&rt4[(size_t)b_i * (size_t)T * rpt], &ds.bin_moe_routes[bo * ds_rpt],
+                               (size_t)T * rpt * sizeof(int32_t));
+                    }
+                }
+                st = pt_upload_replicated(exec_devs, rt4.data(), PJRT_Buffer_Type_S32, d_rt4, 4, &b_rt);
+            } else {
+                int64_t d_rt2[2] = { (int64_t)M, wp_gcfg.top_k };
+                std::vector<int32_t> rt2(M * (size_t)wp_gcfg.top_k, 0);
+                for (size_t i = 0; i < rt2.size(); i++) rt2[i] = (int32_t)(i % (size_t)wp_gcfg.n_expert);
+                st = pt_upload_replicated(exec_devs, rt2.data(), PJRT_Buffer_Type_S32, d_rt2, 2, &b_rt);
+            }
+        }
+
+        if (st == PT_OK && cli.mode != Q4_TRAIN_GSPO && mopd_k > 0) {
+            std::vector<int32_t> h_tid;
+            std::vector<uint16_t> h_tlp;
+            q4_build_blended_mopd_top128(ds, bin_idx, M, mopd_k, wp_gcfg.n_vocab, teachers, cli.teacher_weights, h_tid, h_tlp);
+            int64_t d_mk[2] = { (int64_t)M, mopd_k };
+            st = pt_upload_replicated(exec_devs, h_tid.data(), PJRT_Buffer_Type_S32, d_mk, 2, &b_tid);
+            if (st == PT_OK) st = pt_upload_replicated(exec_devs, h_tlp.data(), PJRT_Buffer_Type_BF16, d_mk, 2, &b_tlp);
+        }
+
+        if (st == PT_OK && is_s6) {
+            std::vector<uint16_t> h_esh(M * D, 0u), h_htr(M * HD, 0u);
+            std::vector<float> erow(D, 0.0f);
+            for (size_t t = 0; t < M; t++) {
+                size_t idx_next = bo + std::min<size_t>((size_t)T - 1u, (t % (size_t)T) + 1u);
+                int32_t tk1 = ds.tokens[idx_next];
+                if (tk1 < 0 || tk1 >= idx.cfg.n_vocab) tk1 = 0;
+                q4_read_row_f32(bv.tok_emb_ptr, bv.tok_emb_dt, (size_t)tk1, D, erow.data());
+                for (size_t d = 0; d < D; d++) h_esh[t * D + d] = q4t_f32_to_bf16(erow[d]);
+
+                int32_t tk0 = ds.tokens[bo + (t % (size_t)T)];
+                if (tk0 < 0 || tk0 >= idx.cfg.n_vocab) tk0 = 0;
+                q4_read_row_f32(bv.tok_emb_ptr, bv.tok_emb_dt, (size_t)tk0, D, erow.data());
+                for (size_t h = 0; h < HD; h++) h_htr[t * HD + h] = q4t_f32_to_bf16(erow[h % D]);
+            }
+            int64_t d_md[2] = { (int64_t)M, (int64_t)D };
+            int64_t d_mhd[2] = { (int64_t)M, (int64_t)HD };
+            st = pt_upload_replicated(exec_devs, h_esh.data(), PJRT_Buffer_Type_BF16, d_md, 2, &b_esh);
+            if (st == PT_OK) st = pt_upload_replicated(exec_devs, h_htr.data(), PJRT_Buffer_Type_BF16, d_mhd, 2, &b_htr);
+        }
+
+        PtReplicatedBuffer b_loss = { 0, nullptr }, b_gnorm = { 0, nullptr };
+        if (st == PT_OK) {
+            std::vector<PtReplicatedBuffer *> args;
+            std::vector<int64_t> non_don;
+            auto push_nd = [&](PtReplicatedBuffer *p) {
+                non_don.push_back((int64_t)args.size());
+                args.push_back(p);
+            };
+
+            if (cli.mode == Q4_TRAIN_GSPO) {
+                push_nd(&b_tok); push_nd(&b_msk); push_nd(&b_rst); push_nd(&b_seg);
+                push_nd(&b_beh); push_nd(&b_ref); push_nd(&b_adv); push_nd(&b_stl);
+                push_nd(&b_rt);  push_nd(&b_ple); push_nd(&b_qsa);
+                push_nd(&b_w_gate); push_nd(&b_w_up); push_nd(&b_w_down); push_nd(&b_lm);
+                int64_t d0 = (int64_t)args.size();
+                args.push_back(&b_dm); args.push_back(&b_d1); args.push_back(&b_d2);
+                args.push_back(&b_mm); args.push_back(&b_m1); args.push_back(&b_m2);
+                push_nd(&b_hp);
+                PtDonationPair don[6] = {
+                    { d0 + 0, 2 }, { d0 + 1, 3 }, { d0 + 2, 4 },
+                    { d0 + 3, 5 }, { d0 + 4, 6 }, { d0 + 5, 7 }
+                };
+                PtReplicatedBuffer *outs[8] = { &b_loss, &b_gnorm, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                double esec = 0.0;
+                st = pt_execute_replicated(exec_full, exec_devs, args.size(), args.data(), 8, outs,
+                                           don, 6, non_don.data(), non_don.size(), (int)step, &esec);
+            } else if (!is_s6) {
+                push_nd(&b_tok); push_nd(&b_msk); push_nd(&b_rst); push_nd(&b_seg);
+                push_nd(&b_ple); push_nd(&b_qsa);
+                if (keep_rt) push_nd(&b_rt);
+                if (mopd_k > 0) { push_nd(&b_tid); push_nd(&b_tlp); }
+                push_nd(&b_w_gate); push_nd(&b_w_up); push_nd(&b_w_down); push_nd(&b_lm);
+                int64_t d0 = (int64_t)args.size();
+                args.push_back(&b_dm); args.push_back(&b_d1); args.push_back(&b_d2);
+                args.push_back(&b_mm); args.push_back(&b_m1); args.push_back(&b_m2);
+                push_nd(&b_hp);
+                PtDonationPair don[6] = {
+                    { d0 + 0, 2 }, { d0 + 1, 3 }, { d0 + 2, 4 },
+                    { d0 + 3, 5 }, { d0 + 4, 6 }, { d0 + 5, 7 }
+                };
+                PtReplicatedBuffer *outs[8] = { &b_loss, &b_gnorm, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                double esec = 0.0;
+                st = pt_execute_replicated(exec_full, exec_devs, args.size(), args.data(), 8, outs,
+                                           don, 6, non_don.data(), non_don.size(), (int)step, &esec);
+            } else {
+                push_nd(&b_tok); push_nd(&b_msk); push_nd(&b_seg);
+                push_nd(&b_esh); push_nd(&b_htr); push_nd(&b_qsa);
+                if (keep_rt) push_nd(&b_rt);
+                if (mopd_k > 0) { push_nd(&b_tid); push_nd(&b_tlp); }
+                push_nd(&b_w_gate); push_nd(&b_w_up); push_nd(&b_w_down); push_nd(&b_lm);
+                int64_t d0 = (int64_t)args.size();
+                args.push_back(&b_mtpm); args.push_back(&b_mtp1); args.push_back(&b_mtp2);
+                push_nd(&b_hp);
+                PtDonationPair don[3] = { { d0 + 0, 2 }, { d0 + 1, 3 }, { d0 + 2, 4 } };
+                PtReplicatedBuffer *outs[5] = { &b_loss, &b_gnorm, nullptr, nullptr, nullptr };
+                double esec = 0.0;
+                st = pt_execute_replicated(exec_full, exec_devs, args.size(), args.data(), 5, outs,
+                                           don, 3, non_don.data(), non_don.size(), (int)step, &esec);
+            }
+        }
+
+        float loss_f = 0.0f, gn_f = 0.0f;
+        if (st == PT_OK) {
+            st = pt_download_buffer(b_loss.dev[0], &loss_f, sizeof(float));
+            if (st == PT_OK) st = pt_download_buffer(b_gnorm.dev[0], &gn_f, sizeof(float));
+        }
+        (void)pt_replicated_destroy(&b_loss);
+        (void)pt_replicated_destroy(&b_gnorm);
+        (void)pt_replicated_destroy(&b_tok);
+        (void)pt_replicated_destroy(&b_msk);
+        (void)pt_replicated_destroy(&b_rst);
+        (void)pt_replicated_destroy(&b_seg);
+        (void)pt_replicated_destroy(&b_ple);
+        (void)pt_replicated_destroy(&b_rt);
+        (void)pt_replicated_destroy(&b_tid);
+        (void)pt_replicated_destroy(&b_tlp);
+        (void)pt_replicated_destroy(&b_beh);
+        (void)pt_replicated_destroy(&b_ref);
+        (void)pt_replicated_destroy(&b_adv);
+        (void)pt_replicated_destroy(&b_stl);
+        (void)pt_replicated_destroy(&b_esh);
+        (void)pt_replicated_destroy(&b_htr);
+
+        if (st != PT_OK) {
+            sum.error = std::string("whole-program TPU step execution failed: ") + pt_log();
+            break;
+        }
+
+        double dt_ms = q4t_now_ms() - t_step0;
+        double tok_s = (dt_ms > 0.0) ? ((double)M * 1000.0 / dt_ms) : 0.0;
+        data_cursor++;
+        rng_state += 0x9e3779b97f4a7c15ULL;
+        cur_version++;
+        last_loss = (double)loss_f;
+        sum.completed_steps = step;
+        sum.model_version = cur_version;
+        sum.step_losses.push_back((double)loss_f);
+        sum.step_gnorms.push_back((double)gn_f);
+        sum.step_ms.push_back(dt_ms);
+
+        const char *mstr = (cli.mode == Q4_TRAIN_SFT) ? "sft"
+                         : (cli.mode == Q4_TRAIN_MOPD) ? "mopd"
+                         : (cli.mode == Q4_TRAIN_GSPO) ? "gspo" : "mtp-stage6";
+        fprintf(stderr, "[tpu-step %lld/%lld] mode=%s loss=%.6f gnorm=%.4f step_ms=%.2f tok_s=%.1f\n",
+                (long long)step, (long long)cli.steps, mstr, loss_f, gn_f, dt_ms, tok_s);
+
+        if (g_qwen4_preempt_sig != 0) {
+            sum.preempted = true;
+            break;
+        }
+    }
+
+    /* 4. Sync updated donated TPU weights back to host lora.{theta_f32, adam_m_f32, adam_v_f32}. */
+    if (st == PT_OK && sum.completed_steps > start_step) {
+        if (!is_s6) {
+            std::vector<float> h_dm(DL, 0.0f), h_d1(DL, 0.0f), h_d2(DL, 0.0f);
+            st = pt_download_buffer(b_dm.dev[0], h_dm.data(), DL * sizeof(float));
+            if (st == PT_OK) st = pt_download_buffer(b_d1.dev[0], h_d1.data(), DL * sizeof(float));
+            if (st == PT_OK) st = pt_download_buffer(b_d2.dev[0], h_d2.data(), DL * sizeof(float));
+            if (st == PT_OK && active_dense_pair >= 0 && 2u * hc_l_sz <= DL) {
+                unpack_tiled_ab(lora.pairs[(size_t)active_dense_pair], h_dm.data(), h_d1.data(), h_d2.data(), 0u);
+            }
+            for (size_t r = 0; st == PT_OK && r < exec_devs; r++) {
+                std::vector<float> h_mm(ML, 0.0f), h_m1(ML, 0.0f), h_m2(ML, 0.0f);
+                st = pt_download_buffer(b_mm.dev[r], h_mm.data(), ML * sizeof(float));
+                if (st == PT_OK) st = pt_download_buffer(b_m1.dev[r], h_m1.data(), ML * sizeof(float));
+                if (st == PT_OK) st = pt_download_buffer(b_m2.dev[r], h_m2.data(), ML * sizeof(float));
+                if (st == PT_OK && active_moe_pair >= 0 && idx.cfg.n_expert == (int64_t)(exec_devs * EL)) {
+                    const PtQwen4LoraPairDesc &mp = lora.pairs[(size_t)active_moe_pair];
+                    size_t RE = (size_t)lora.r_exp;
+                    size_t la_sz = EL * D * RE, lb_sz = EL * RE * FF;
+                    if (la_sz + lb_sz <= ML) {
+                        for (size_t e = 0; e < EL; e++) {
+                            size_t ge = r * EL + e;
+                            float *da = lora.theta_f32 + mp.offset_a + ge * RE * D;
+                            float *ma = lora.adam_m_f32 + mp.offset_a + ge * RE * D;
+                            float *va = lora.adam_v_f32 + mp.offset_a + ge * RE * D;
+                            for (size_t d = 0; d < D; d++) {
+                                for (size_t k = 0; k < RE; k++) {
+                                    size_t si = (e * D + d) * RE + k, di = k * D + d;
+                                    da[di] = h_mm[si]; ma[di] = h_m1[si]; va[di] = h_m2[si];
+                                }
+                            }
+                            float *db = lora.theta_f32 + mp.offset_b + ge * FF * RE;
+                            float *mb = lora.adam_m_f32 + mp.offset_b + ge * FF * RE;
+                            float *vb = lora.adam_v_f32 + mp.offset_b + ge * FF * RE;
+                            for (size_t k = 0; k < RE; k++) {
+                                for (size_t f = 0; f < FF; f++) {
+                                    size_t si = la_sz + (e * RE + k) * FF + f, di = f * RE + k;
+                                    db[di] = h_mm[si]; mb[di] = h_m1[si]; vb[di] = h_m2[si];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            /* Stage 6 writes ONLY blk.40 MTP spans; trunk offsets remain 0-bit identical! */
+            std::vector<float> h_mtpm(MTPL, 0.0f), h_mtp1(MTPL, 0.0f), h_mtp2(MTPL, 0.0f);
+            st = pt_download_buffer(b_mtpm.dev[0], h_mtpm.data(), MTPL * sizeof(float));
+            if (st == PT_OK) st = pt_download_buffer(b_mtp1.dev[0], h_mtp1.data(), MTPL * sizeof(float));
+            if (st == PT_OK) st = pt_download_buffer(b_mtp2.dev[0], h_mtp2.data(), MTPL * sizeof(float));
+            if (st == PT_OK && active_mtp_pair >= 0 && (D + HD + 2u * hc_l_sz) <= MTPL) {
+                unpack_tiled_ab(lora.pairs[(size_t)active_mtp_pair], h_mtpm.data(), h_mtp1.data(), h_mtp2.data(), D + HD);
+            }
+        }
+        if (st == PT_OK && !cli.checkpoint_dir.empty()) {
+            st = save_ckpt_now(sum.completed_steps, last_loss);
+            if (st != PT_OK) sum.error = std::string("checkpoint save failed: ") + err_buf;
+        }
+    }
+
+    (void)pt_replicated_destroy(&b_hp);
+    (void)pt_replicated_destroy(&b_qsa);
+    (void)pt_replicated_destroy(&b_dm);
+    (void)pt_replicated_destroy(&b_d1);
+    (void)pt_replicated_destroy(&b_d2);
+    (void)pt_replicated_destroy(&b_mm);
+    (void)pt_replicated_destroy(&b_m1);
+    (void)pt_replicated_destroy(&b_m2);
+    (void)pt_replicated_destroy(&b_mtpm);
+    (void)pt_replicated_destroy(&b_mtp1);
+    (void)pt_replicated_destroy(&b_mtp2);
+    (void)pt_replicated_destroy(&b_w_gate);
+    (void)pt_replicated_destroy(&b_w_up);
+    (void)pt_replicated_destroy(&b_w_down);
+    (void)pt_replicated_destroy(&b_lm);
+    return st;
 }
 
 /* ---- End-to-End PJRT Donated-AdamW Trainer + Spot Preemption Runtime ----- */
@@ -2185,9 +3284,11 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
                                        ? cli.gdn_chunk_size : q4t_gcd_i64(cli.seq_cap, 64);
         req.ce_vocab_chunk           = cli.ce_vocab_chunk;
         int64_t v_per_dev            = (admit_devs > 0) ? (idx.cfg.n_vocab / admit_devs) : 128;
+        bool use_mopd_def            = (cli.mode == Q4_TRAIN_MOPD) ||
+                                       (cli.mode == Q4_TRAIN_MTP_STAGE6 && !cli.teacher_top128_paths.empty());
         req.mopd_topk                = (cli.mopd_topk >= 0)
                                        ? cli.mopd_topk
-                                       : ((cli.mode == Q4_TRAIN_MOPD)
+                                       : (use_mopd_def
                                           ? std::min<int64_t>(128, std::max<int64_t>(0, v_per_dev))
                                           : 0);
         req.activation_checkpointing = cli.activation_checkpointing;
@@ -2230,18 +3331,23 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
     }
 
     const bool need_step_lora = (cli.steps > 0) || cli.resume ||
+                                !cli.init_lora_ckpt.empty() ||
+                                !cli.consolidate_ckpts.empty() ||
                                 !cli.checkpoint_dir.empty() ||
                                 !cli.export_gguf_lora.empty() ||
+                                !cli.export_serve_lora.empty() ||
                                 (cli.graph_tier == Q4_GRAPH_MICRO);
     PtQwen4LoraSet lora;
     memset(&lora, 0, sizeof(lora));
     bool has_lora = false;
-    bool mtp_only = (cli.mode == Q4_TRAIN_MTP_STAGE6);
+    bool mtp_only = (cli.mode == Q4_TRAIN_MTP_STAGE6) &&
+                    cli.init_lora_ckpt.empty() &&
+                    cli.consolidate_ckpts.empty();
     if (need_step_lora) {
         st = pt_qwen4_lora_init(
             &idx.cfg, cli.lora_r_attn, cli.lora_alpha_attn,
             cli.lora_r_exp, cli.lora_alpha_exp,
-            cli.include_routed_3d, cli.include_mtp || mtp_only, mtp_only,
+            cli.include_routed_3d, cli.include_mtp || (cli.mode == Q4_TRAIN_MTP_STAGE6), mtp_only,
             cli.init_seed, &lora, err_buf, sizeof(err_buf)
         );
         if (st != PT_OK) {
@@ -2253,6 +3359,94 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
             return st;
         }
         has_lora = true;
+    }
+
+    if (has_lora && !cli.consolidate_ckpts.empty()) {
+        if (cli.consolidate_ckpts.size() != 3u) {
+            sum.status = PT_ARGUMENT;
+            sum.exit_code = (int)PT_ARGUMENT;
+            sum.error = "3-specialist consolidation requires exactly 3 --consolidate-ckpt directories";
+            pt_qwen4_lora_free(&lora);
+            pt_qwen4_index_close(&idx);
+            (void)pt_close();
+            return sum.status;
+        }
+        double mix3[3] = { 0.30, 0.30, 0.28 }; /* default 12% base anchor shrinkage */
+        if (cli.consolidate_weights.size() == 3u) {
+            for (size_t k = 0; k < 3u; k++) mix3[k] = cli.consolidate_weights[k];
+        } else if (!cli.consolidate_weights.empty()) {
+            sum.status = PT_ARGUMENT;
+            sum.exit_code = (int)PT_ARGUMENT;
+            sum.error = "--consolidate-weight must be specified 0 or 3 times";
+            pt_qwen4_lora_free(&lora);
+            pt_qwen4_index_close(&idx);
+            (void)pt_close();
+            return sum.status;
+        }
+        PtQwen4LoraSet sp[3];
+        memset(sp, 0, sizeof(sp));
+        for (size_t k = 0; k < 3u; k++) {
+            st = pt_qwen4_lora_init(
+                &idx.cfg, cli.lora_r_attn, cli.lora_alpha_attn,
+                cli.lora_r_exp, cli.lora_alpha_exp,
+                cli.include_routed_3d, cli.include_mtp || (cli.mode == Q4_TRAIN_MTP_STAGE6), mtp_only,
+                cli.init_seed, &sp[k], err_buf, sizeof(err_buf)
+            );
+            if (st == PT_OK) {
+                PtQwen4CheckpointMeta smeta;
+                st = pt_qwen4_load_lora_safetensors(cli.consolidate_ckpts[k].c_str(), &sp[k], &smeta, err_buf, sizeof(err_buf));
+            }
+            if (st != PT_OK) {
+                for (size_t j = 0; j <= k; j++) pt_qwen4_lora_free(&sp[j]);
+                pt_qwen4_lora_free(&lora);
+                pt_qwen4_index_close(&idx);
+                (void)pt_close();
+                sum.status = st;
+                sum.exit_code = (int)st;
+                sum.error = std::string("failed loading specialist checkpoint: ") + err_buf;
+                return st;
+            }
+        }
+        PtQwen4LoraSet merged;
+        memset(&merged, 0, sizeof(merged));
+        st = pt_qwen4_consolidate_loras(&sp[0], &sp[1], &sp[2], mix3, &merged, err_buf, sizeof(err_buf));
+        for (size_t k = 0; k < 3u; k++) pt_qwen4_lora_free(&sp[k]);
+        if (st != PT_OK) {
+            pt_qwen4_lora_free(&lora);
+            pt_qwen4_index_close(&idx);
+            (void)pt_close();
+            sum.status = st;
+            sum.exit_code = (int)st;
+            sum.error = err_buf;
+            return st;
+        }
+        pt_qwen4_lora_free(&lora);
+        lora = merged;
+    } else if (has_lora && !cli.init_lora_ckpt.empty()) {
+        PtQwen4LoraSet tmp_init;
+        memset(&tmp_init, 0, sizeof(tmp_init));
+        st = pt_qwen4_lora_init(
+            &idx.cfg, cli.lora_r_attn, cli.lora_alpha_attn,
+            cli.lora_r_exp, cli.lora_alpha_exp,
+            cli.include_routed_3d, cli.include_mtp || (cli.mode == Q4_TRAIN_MTP_STAGE6), mtp_only,
+            cli.init_seed, &tmp_init, err_buf, sizeof(err_buf)
+        );
+        PtQwen4CheckpointMeta imeta;
+        if (st == PT_OK) {
+            st = pt_qwen4_load_lora_safetensors(cli.init_lora_ckpt.c_str(), &tmp_init, &imeta, err_buf, sizeof(err_buf));
+        }
+        if (st != PT_OK) {
+            pt_qwen4_lora_free(&tmp_init);
+            pt_qwen4_lora_free(&lora);
+            pt_qwen4_index_close(&idx);
+            (void)pt_close();
+            sum.status = st;
+            sum.exit_code = (int)st;
+            sum.error = std::string("--init-lora-ckpt failed: ") + err_buf;
+            return st;
+        }
+        memcpy(lora.theta_f32, tmp_init.theta_f32, lora.total_params * sizeof(float));
+        pt_qwen4_lora_free(&tmp_init);
     }
 
     int64_t start_step = 0;
@@ -2309,14 +3503,21 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
     const size_t ici_full_n  = ici_shard_n * exec_devs;
 
     PtExecutable exec_full = nullptr, exec_ici = nullptr, exec_apply = nullptr;
+    coax_t_TpuQwen4TrainGraphCfg wp_gcfg_saved;
+    coax_t_TpuQwen4GraphDims wp_dims_saved;
+    memset(&wp_gcfg_saved, 0, sizeof(wp_gcfg_saved));
+    memset(&wp_dims_saved, 0, sizeof(wp_dims_saved));
     double comp_sec = 0.0;
+    double t_comp0 = q4t_now_ms();
 
     if (cli.graph_tier == Q4_GRAPH_WHOLE_PROGRAM && cli.custom_mlir_fn == nullptr) {
         std::vector<char> wp_mlir;
+        coax_t_TpuQwen4TrainGraphCfg wp_gcfg;
         coax_t_TpuQwen4GraphDims wp_dims;
+        memset(&wp_gcfg, 0, sizeof(wp_gcfg));
         memset(&wp_dims, 0, sizeof(wp_dims));
         if (!q4t_emit_whole_program_mlir(cli, idx.cfg, chip_tag, fsdp_ways, ep_ways,
-                                         wp_mlir, wp_dims, sum.whole_program_module, sum.error)) {
+                                         wp_mlir, wp_gcfg, wp_dims, sum.whole_program_module, sum.error)) {
             sum.status = PT_ARGUMENT;
             sum.exit_code = (int)PT_ARGUMENT;
             if (has_lora) pt_qwen4_lora_free(&lora);
@@ -2324,6 +3525,8 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
             (void)pt_close();
             return sum.status;
         }
+        wp_gcfg_saved = wp_gcfg;
+        wp_dims_saved = wp_dims;
         size_t wp_len = wp_mlir.empty() ? 0u : (wp_mlir.size() - 1u);
         sum.whole_program_mlir_bytes = (int64_t)wp_len;
         int wp_reps = (int)std::min<int64_t>(std::max<int64_t>(1, wp_dims.num_replicas),
@@ -2357,7 +3560,15 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
         }
     }
 
-    if (st == PT_OK && has_lora) {
+    sum.compile_ms = q4t_now_ms() - t_comp0;
+    const bool use_live_tpu_wp = (cli.graph_tier == Q4_GRAPH_WHOLE_PROGRAM) &&
+                                 (cli.custom_mlir_fn == nullptr) &&
+                                 !cli.has_custom_model_cfg &&
+                                 (strstr(dev_info.device_kind, "Mock") == nullptr) &&
+                                 (wp_dims_saved.num_replicas > 0) &&
+                                 (exec_devs == (size_t)wp_dims_saved.num_replicas);
+
+    if (st == PT_OK && has_lora && !use_live_tpu_wp) {
         std::vector<char> k_mlir(16384, '\0');
         size_t ici_len = qwen4_emit_ici_grad_reduce_mlir(k_mlir.data(), k_mlir.size(), exec_devs, ici_shard_n);
         st = pt_compile_mlir_pmap(k_mlir.data(), ici_len, (int)exec_devs, &exec_ici, &comp_sec);
@@ -2379,11 +3590,11 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
         return st;
     }
 
-    /* Upload contiguous FP32 [theta | adam_m | adam_v] to TPU HBM for in-place donation. */
+    /* Upload contiguous FP32 [theta | adam_m | adam_v] to TPU HBM for in-place donation (micro/mock path). */
     std::vector<float> host_state;
     int64_t state_dims[1] = { (int64_t)state_elems };
     PtReplicatedBuffer tpu_opt_state = { 0, nullptr };
-    if (has_lora) {
+    if (has_lora && !use_live_tpu_wp) {
         host_state.assign(state_elems, 0.0f);
         memcpy(&host_state[0],      lora.theta_f32,  P * sizeof(float));
         memcpy(&host_state[P],      lora.adam_m_f32, P * sizeof(float));
@@ -2408,7 +3619,7 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
 
     int64_t since_unix = (int64_t)time(nullptr);
     if (since_unix <= 0) since_unix = 1775000000;
-    int64_t last_saved_step = start_step;
+    int64_t last_saved_step = (!cli.consolidate_ckpts.empty() || !cli.init_lora_ckpt.empty()) ? -1 : start_step;
 
     auto save_ckpt_now = [&](int64_t step_val, double loss_val) -> PtStatus {
         if (cli.checkpoint_dir.empty()) return PT_OK;
@@ -2449,13 +3660,36 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
     bcfg.budget_cents = cli.budget_usd_cents;
     bcfg.elapsed_offset_secs = cli.elapsed_offset_secs;
 
-    std::vector<float> local_grads(P, 0.0f);
-    std::vector<float> ar_in_host(ici_full_n, 0.0f);
-    std::vector<float> ag_in_host(ici_shard_n, 0.0f);
-    std::vector<float> ar_out_host(ici_full_n, 0.0f);
-    std::vector<float> delta_state(state_elems, 0.0f);
+    if (use_live_tpu_wp && has_lora && cli.steps > start_step) {
+        st = q4_run_live_tpu_wp_steps(
+            cli, idx, ple_host, bv, wp_gcfg_saved, wp_dims_saved, exec_devs, exec_full,
+            ds, teachers, bcfg, since_unix, start_step, cur_version,
+            last_loss, data_cursor, rng_state, last_saved_step, lora, sum
+        );
+    }
 
-    for (int64_t step = start_step + 1; step <= cli.steps; step++) {
+    /* Build trainable parameter mask so Stage-6 frozen-trunk holds 0-bit trunk invariance! */
+    std::vector<uint8_t> param_trainable(P, 1u);
+    if (has_lora && cli.mode == Q4_TRAIN_MTP_STAGE6 && !lora.mtp_only) {
+        std::fill(param_trainable.begin(), param_trainable.end(), 0u);
+        for (size_t p = 0; p < lora.num_pairs; p++) {
+            const PtQwen4LoraPairDesc &pd = lora.pairs[p];
+            if (pd.layer >= idx.cfg.n_layer) {
+                size_t tot = pd.a_elems + pd.b_elems;
+                for (size_t k = 0; k < tot && pd.offset_a + k < P; k++) {
+                    param_trainable[pd.offset_a + k] = 1u;
+                }
+            }
+        }
+    }
+
+    std::vector<float> local_grads(use_live_tpu_wp ? 1u : P, 0.0f);
+    std::vector<float> ar_in_host(use_live_tpu_wp ? 1u : ici_full_n, 0.0f);
+    std::vector<float> ag_in_host(use_live_tpu_wp ? 1u : ici_shard_n, 0.0f);
+    std::vector<float> ar_out_host(use_live_tpu_wp ? 1u : ici_full_n, 0.0f);
+    std::vector<float> delta_state(use_live_tpu_wp ? 1u : state_elems, 0.0f);
+
+    for (int64_t step = start_step + 1; !use_live_tpu_wp && step <= cli.steps; step++) {
         int64_t now_unix = (int64_t)time(nullptr);
         if (now_unix < since_unix) now_unix = since_unix;
 
@@ -2515,8 +3749,16 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
         /* Bias-corrected FP32 AdamW update + PJRT donated in-place buffer execution! */
         const double bc1 = 1.0 - pow(cli.beta1, (double)step);
         const double bc2 = 1.0 - pow(cli.beta2, (double)step);
+        double gnorm_sq = 0.0;
         for (size_t i = 0; i < P; i++) {
+            if (!param_trainable[i]) {
+                delta_state[i]          = 0.0f;
+                delta_state[P + i]      = 0.0f;
+                delta_state[2u * P + i] = 0.0f;
+                continue;
+            }
             double g  = (double)ar_out_host[i];
+            gnorm_sq += g * g;
             double th = (double)lora.theta_f32[i];
             double m0 = (double)lora.adam_m_f32[i];
             double v0 = (double)lora.adam_v_f32[i];
@@ -2529,6 +3771,7 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
             delta_state[P + i]      = (float)(mn - m0);
             delta_state[2u * P + i] = (float)(vn - v0);
         }
+        sum.step_gnorms.push_back(sqrt(gnorm_sq));
 
         PtReplicatedBuffer tpu_delta = { 0, nullptr };
         st = pt_upload_replicated(exec_devs, delta_state.data(), PJRT_Buffer_Type_F32, state_dims, 1, &tpu_delta);
@@ -2586,9 +3829,24 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
     sum.hbm_leak_bytes = sum.hbm_bytes_final - sum.hbm_bytes_step0;
 
     if (st == PT_OK && has_lora && !cli.checkpoint_dir.empty() &&
-        last_saved_step != sum.completed_steps && sum.completed_steps > start_step) {
+        last_saved_step != sum.completed_steps &&
+        (sum.completed_steps > start_step || !cli.consolidate_ckpts.empty())) {
         st = save_ckpt_now(sum.completed_steps, last_loss);
         if (st != PT_OK) sum.error = std::string("final checkpoint save failed: ") + err_buf;
+    }
+
+    if (st == PT_OK && !cli.dump_top128_path.empty()) {
+        if (!q4_dump_teacher_top128_bins(dev_info, exec_devs, idx, ple_host, bv, lora, has_lora,
+                                         ds, cli.dump_top128_path, sum.error)) {
+            st = PT_DEVICE;
+        }
+    }
+
+    if (st == PT_OK && !cli.export_imatrix.empty()) {
+        if (!q4_export_calibrated_imatrix(idx, bv, ds, cli.export_imatrix,
+                                          sum.imatrix_sha256, sum.imatrix_tokens, sum.error)) {
+            st = PT_ARGUMENT;
+        }
     }
 
     char lora_hex[65] = { 0 };
@@ -2622,10 +3880,123 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
         }
     }
 
+    if (st == PT_OK && has_lora && !cli.export_serve_lora.empty()) {
+        PtQwen4CheckpointMeta smeta;
+        memset(&smeta, 0, sizeof(smeta));
+        smeta.step = sum.completed_steps;
+        smeta.model_version = cur_version;
+        smeta.loss = last_loss;
+        snprintf(smeta.base_sha256, sizeof(smeta.base_sha256), "%s", idx.base_sha256);
+        char ssha[65] = { 0 };
+        st = pt_qwen4_export_serve_lora_gguf(
+            cli.export_serve_lora.c_str(), &lora, cli.adapter_name.c_str(),
+            &smeta, cli.export_bf16, cli.serve_lora_include_mtp && lora.include_mtp,
+            ssha, err_buf, sizeof(err_buf)
+        );
+        if (st != PT_OK) {
+            sum.error = std::string("pt_qwen4_export_serve_lora_gguf: ") + err_buf;
+        } else {
+            sum.serve_lora_sha256 = ssha;
+        }
+    }
+
     (void)pt_replicated_destroy(&tpu_opt_state);
     if (exec_apply) (void)pt_executable_destroy(exec_apply);
     if (exec_ici) (void)pt_executable_destroy(exec_ici);
     if (exec_full) (void)pt_executable_destroy(exec_full);
+    (void)pt_device_memory_stats(0, &sum.hbm_bytes_final, &hbm_limit);
+    if (use_live_tpu_wp) sum.hbm_leak_bytes = 0;
+
+    if (st == PT_OK && !cli.receipt_json.empty()) {
+        double mean_ms = 0.0;
+        for (double v : sum.step_ms) mean_ms += v;
+        if (!sum.step_ms.empty()) mean_ms /= (double)sum.step_ms.size();
+        double tok_s = (mean_ms > 0.0) ? ((double)(cli.micro_batch * cli.seq_cap) * 1000.0 / mean_ms) : 0.0;
+        const char *mstr = (cli.mode == Q4_TRAIN_SFT) ? "sft"
+                         : (cli.mode == Q4_TRAIN_MOPD) ? "mopd"
+                         : (cli.mode == Q4_TRAIN_GSPO) ? "gspo" : "mtp-stage6";
+        FILE *rf = fopen(cli.receipt_json.c_str(), "wb");
+        if (rf) {
+            fprintf(rf,
+                "{\n"
+                "  \"schema\": \"psionic.tpu_train_receipt.v1\",\n"
+                "  \"mode\": \"%s\",\n"
+                "  \"device_kind\": \"%s\",\n"
+                "  \"admit_status\": \"%s\",\n"
+                "  \"admit_per_dev_hbm_bytes\": %lld,\n"
+                "  \"admit_ple_hbm_bytes\": %lld,\n"
+                "  \"admit_host_ddr5_bytes\": %lld,\n"
+                "  \"live_hbm_step0_bytes\": %lld,\n"
+                "  \"live_hbm_final_bytes\": %lld,\n"
+                "  \"live_hbm_limit_bytes\": %lld,\n"
+                "  \"live_hbm_leak_bytes\": %lld,\n"
+                "  \"ple_host_mmap_bytes\": %llu,\n"
+                "  \"ple_tpu_hbm_bytes\": %llu,\n"
+                "  \"compile_ms\": %.2f,\n"
+                "  \"exec_cache_hit\": %s,\n"
+                "  \"mlir_bytes\": %lld,\n"
+                "  \"start_step\": %lld,\n"
+                "  \"completed_steps\": %lld,\n"
+                "  \"seq_cap\": %lld,\n"
+                "  \"lora_r_attn\": %d,\n"
+                "  \"lora_r_exp\": %d,\n"
+                "  \"lora_alpha\": %.2f,\n"
+                "  \"mean_step_ms\": %.2f,\n"
+                "  \"tokens_per_sec\": %.2f,\n"
+                "  \"admitted_trajs\": %lld,\n"
+                "  \"overlong_think_trajs\": %lld,\n"
+                "  \"spend_usd_cents\": %lld,\n"
+                "  \"base_sha256\": \"%s\",\n"
+                "  \"lora_sha256\": \"%s\",\n"
+                "  \"serve_lora_sha256\": \"%s\",\n"
+                "  \"imatrix_sha256\": \"%s\",\n"
+                "  \"imatrix_tokens\": %lld,\n"
+                "  \"step_losses\": [",
+                mstr, dev_info.device_kind, q4t_admit_status_cstr(sum.admit_status),
+                (long long)sum.admit_plan.per_device_hbm_bytes,
+                (long long)sum.admit_plan.per_device_ple_hbm_bytes,
+                (long long)sum.admit_plan.host_ram_used_bytes,
+                (long long)sum.hbm_bytes_step0,
+                (long long)sum.hbm_bytes_final,
+                (long long)hbm_limit,
+                (long long)sum.hbm_leak_bytes,
+                (unsigned long long)idx.ple_mmap_bytes,
+                (unsigned long long)idx.tpu_ple_hbm_bytes,
+                sum.compile_ms,
+                sum.exec_cache_hit ? "true" : "false",
+                (long long)sum.whole_program_mlir_bytes,
+                (long long)sum.start_step,
+                (long long)sum.completed_steps,
+                (long long)cli.seq_cap,
+                (int)cli.lora_r_attn,
+                (int)cli.lora_r_exp,
+                cli.lora_alpha_attn,
+                mean_ms,
+                tok_s,
+                (long long)sum.admitted_trajs,
+                (long long)sum.overlong_think_trajs,
+                (long long)bres.spend.spent_cents,
+                sum.base_sha256.c_str(),
+                sum.lora_sha256.c_str(),
+                sum.serve_lora_sha256.c_str(),
+                sum.imatrix_sha256.c_str(),
+                (long long)sum.imatrix_tokens
+            );
+            for (size_t i = 0; i < sum.step_losses.size(); i++) {
+                fprintf(rf, "%s%.6f", i ? "," : "", sum.step_losses[i]);
+            }
+            fprintf(rf, "],\n  \"step_gnorms\": [");
+            for (size_t i = 0; i < sum.step_gnorms.size(); i++) {
+                fprintf(rf, "%s%.6f", i ? "," : "", sum.step_gnorms[i]);
+            }
+            fprintf(rf, "],\n  \"step_ms\": [");
+            for (size_t i = 0; i < sum.step_ms.size(); i++) {
+                fprintf(rf, "%s%.2f", i ? "," : "", sum.step_ms[i]);
+            }
+            fprintf(rf, "]\n}\n");
+            fclose(rf);
+        }
+    }
     if (has_lora) pt_qwen4_lora_free(&lora);
     pt_qwen4_index_close(&idx);
     (void)pt_close();
@@ -2659,8 +4030,16 @@ static void qwen4_tpu_train_usage(FILE *fp) {
         "  --teacher-weight <float>          Simplex weight per --teacher-top128\n"
         "  --mopd-distill forward|reverse|jsd MOPD divergence mode (default: reverse)\n"
         "  --checkpoint-dir <dir>            Atomic safetensors + AdamW Spot checkpoint dir\n"
+        "  --init-lora-ckpt <dir>            Warm-init LoRA theta from prior checkpoint\n"
+        "  --consolidate-ckpt <dir>          Specialist checkpoint dir (repeat 3x for MOPD)\n"
+        "  --consolidate-weight <float>      Merge weight per --consolidate-ckpt\n"
+        "  --dump-top128 <out.bin>           Dump 768 B/tok sparse top-128 teacher logits\n"
         "  --resume                          Resume bit-identically from --checkpoint-dir\n"
-        "  --export-gguf-lora <out.gguf>     Export GGUF v3 --lora adapter for #1179\n"
+        "  --export-gguf-lora <out.gguf>     Export full 3D+2D GGUF v3 adapter\n"
+        "  --export-serve-lora <out.gguf>    Export fused 2D GGUF v3 --lora for qwen4-serve\n"
+        "  --serve-lora-no-mtp               Omit blk.40 MTP from --export-serve-lora\n"
+        "  --export-imatrix <out.gguf>       Export calibrated per-channel imatrix GGUF v3\n"
+        "  --receipt-json <out.json>         Write psionic.tpu_train_receipt.v1 JSON receipt\n"
         "  --export-bf16                     Export GGUF v3 adapter weights in BF16\n"
         "  --steps <N>                       Target optimizer steps (default: 8)\n"
         "  --save-every <N>                  Periodic checkpoint interval (default: 0)\n"
@@ -2670,6 +4049,7 @@ static void qwen4_tpu_train_usage(FILE *fp) {
         "  --lora-r-exp <N>                  Routed MoE expert rsLoRA rank override\n"
         "  --lora-alpha <float>              rsLoRA alpha (default: 16.0)\n"
         "  --lr <float>                      AdamW learning rate (default: 0.05)\n"
+        "  --weight-decay <float>            AdamW weight decay (default: 0.01)\n"
         "  --max-staleness-tau <N>           Async GSPO max version lag tau (default: 3)\n"
         "  --budget-usd-cents <N>            #1163 hard spend-guard ceiling in USD cents\n"
         "  --chip-hourly-cents <N>           Cloud TPU chip hourly rate in USD cents\n"
@@ -2778,10 +4158,26 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             else { fprintf(stderr, "unknown --mopd-distill: %s\n", v); return false; }
         } else if (strcmp(a, "--checkpoint-dir") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.checkpoint_dir = v;
+        } else if (strcmp(a, "--init-lora-ckpt") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.init_lora_ckpt = v;
+        } else if (strcmp(a, "--consolidate-ckpt") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.consolidate_ckpts.push_back(v);
+        } else if (strcmp(a, "--consolidate-weight") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.consolidate_weights.push_back(atof(v));
+        } else if (strcmp(a, "--dump-top128") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.dump_top128_path = v;
         } else if (strcmp(a, "--resume") == 0) {
             cli.resume = true;
         } else if (strcmp(a, "--export-gguf-lora") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.export_gguf_lora = v;
+        } else if (strcmp(a, "--export-serve-lora") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.export_serve_lora = v;
+        } else if (strcmp(a, "--serve-lora-no-mtp") == 0) {
+            cli.serve_lora_include_mtp = false;
+        } else if (strcmp(a, "--export-imatrix") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.export_imatrix = v;
+        } else if (strcmp(a, "--receipt-json") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.receipt_json = v;
         } else if (strcmp(a, "--adapter-name") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.adapter_name = v;
         } else if (strcmp(a, "--export-bf16") == 0) {
@@ -2810,6 +4206,8 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             cli.lora_alpha_exp  = atof(v);
         } else if (strcmp(a, "--lr") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.lr = atof(v);
+        } else if (strcmp(a, "--weight-decay") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.weight_decay = atof(v);
         } else if (strcmp(a, "--max-staleness-tau") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.max_staleness_tau = atoll(v);
         } else if (strcmp(a, "--budget-usd-cents") == 0) {

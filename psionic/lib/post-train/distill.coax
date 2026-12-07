@@ -1,0 +1,909 @@
+// 3-Specialist MOPD Consolidation, Stage 6 blk.40.nextn MTP Realignment Gate,
+// Fused GGUF v3 --lora Sidecar Planner, & imatrix Tiered Export Authority
+// (Issue #1185 P3, Milestone M5, Ch 240/241/274/284).
+//
+// Coordinates:
+//   1. Domain routing & 4-way teacher mixture planning across Specialist 1
+//      (SWE patching & <=4-turn fault recovery), Specialist 2 (Terminal/DevOps
+//      RLVR), Specialist 3 (Coax #authority & Effect-TS/Systems), and original
+//      Qwen4-35B-A3B base replay (10-15% general/math/long-context QSA/IMRoPE).
+//   2. Multi-teacher sparse top-128 KL consolidation & FP32 MoE-LoRA parameter
+//      space merging with base-anchor shrinkage, plus unified student vs
+//      individual specialist non-regression & <=0.5% general/vision drift gate.
+//   3. Stage 6 frozen-trunk blk.40.nextn MTP realignment admission & draft_k=2
+//      coding acceptance (>= 0.72, speedup > 1.0, exact_match) gate, plus
+//      lossless block-diagonal rank-sum fusion for 2D GGUF --lora targets.
+//   4. Per-channel E[x^2] activation importance-matrix (imatrix) calibration
+//      across SWE + Coax + general/multimodal traces & tiered Desktop GGUF v3
+//      export planning (UD-IQ2_XS, Q4_K_M, Q6_K/Q8_0, MoE-LoRA).
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/post-train/distill.coax
+//   ./coax/bin/coax mutate psionic/lib/post-train/distill.coax --changed origin/main
+#load "gspo-mopd.coax";
+#load "quarantine-gate.coax";
+#authority;
+
+DS_NUM_SPECIALISTS    :: 3;
+DS_NUM_TEACHERS       :: 4;
+DS_MIN_BASE_REPLAY    :: 0.10;
+DS_MAX_BASE_REPLAY    :: 0.15;
+DS_MAX_CROSS_BLEED    :: 0.20;
+DS_MAX_GENERAL_DRIFT  :: 0.005;
+DS_MAX_NOISE_FLOOR    :: 0.25;
+DS_STAGE6_MIN_STEPS   :: 1;
+DS_STAGE6_MAX_STEPS   :: 100000;
+DS_STAGE6_MAX_DRAFT_K :: 6;
+DS_LORA_MIN_RANK      :: 8;
+DS_LORA_MAX_RANK      :: 128;
+DS_MAX_GGUF_ALPHA     :: 4096.0;
+DS_IMATRIX_MIN_TOKENS :: 64;
+DS_IMATRIX_MAX_DIM    :: 65536;
+DS_IMATRIX_FLOOR      :: 1.0e-6;
+DS_QSA_DENSE_BUDGET   :: 2048;
+
+// GGML tensor type codes matching gguf-inspect.coax / qwen4-gguf.h.
+DS_GGML_Q4_0   :: 2;
+DS_GGML_Q5_0   :: 6;
+DS_GGML_Q8_0   :: 8;
+DS_GGML_Q4_K_M :: 12;
+DS_GGML_Q6_K   :: 14;
+DS_GGML_IQ2_XS :: 17;
+DS_GGML_IQ4_NL :: 20;
+DS_GGML_BF16   :: 30;
+
+DsStatus :: enum u8 {
+    ok;
+    shape;
+    capacity;
+    bad_domain;
+    replay_out_of_bounds;
+    invalid_weights;
+    specialist_regression;
+    general_drift_exceeded;
+    stage6_not_frozen;
+    stage6_gate_failed;
+    imatrix_insufficient_tokens;
+    imatrix_domain_missing;
+    tier_requires_imatrix;
+}
+
+DsDomain :: enum u8 {
+    invalid;
+    swe_fault_recovery;
+    terminal_devops;
+    coax_systems;
+    general_math;
+    long_context_qsa;
+    multimodal_imrope;
+}
+
+DsMixturePlan :: struct {
+    status: DsStatus;
+    weights: [4] f64;
+    base_replay_ratio: f64;
+    primary_teacher: int;
+    distill_mode: GmDistillMode;
+}
+
+DsConsolidationAudit :: struct {
+    status: DsStatus;
+    passed: bool;
+    worst_specialist_gap: f64;
+    general_drift: f64;
+    vision_drift: f64;
+}
+
+DsStage6Config :: struct {
+    trunk_frozen: bool;
+    lm_head_frozen: bool;
+    mtp_trainable: bool;
+    steps: int;
+    distill_topk: int;
+    draft_k: int;
+}
+
+DsStage6Report :: struct {
+    status: DsStatus;
+    gate_reason: QgReason;
+    passed: bool;
+    per_token_accept_rate: f64;
+    expected_tokens_per_step: f64;
+    speedup: f64;
+}
+
+DsFusedLoraPlan :: struct {
+    status: DsStatus;
+    fused_rank: int;
+    out_rows: int;
+    in_cols: int;
+    b_prescale_first: f64;
+    b_prescale_second: f64;
+}
+
+DsImatrixSummary :: struct {
+    status: DsStatus;
+    tokens_accumulated: int;
+    channels: int;
+    mean_ex2: f64;
+    max_ex2: f64;
+    min_importance: f64;
+    max_importance: f64;
+}
+
+DsExportPlan :: struct {
+    status: DsStatus;
+    tier: QgTier;
+    trunk_ggml_type: int;
+    mtp_ggml_type: int;
+    ple_ggml_type: int;
+    requires_imatrix: bool;
+    includes_mtp_sidecar: bool;
+    is_hot_swap_lora: bool;
+}
+
+ds_f32_finite :: (x: f32) -> bool #export_c #effects(all) {
+    return ((f32_bits(x) >> 23) & 0xff) != 0xff;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Domain Classification, 4-Teacher MOPD Mixture, & Student Non-Regression
+// ---------------------------------------------------------------------------
+
+ds_classify_prompt_domain :: (
+    is_multimodal: bool,
+    seq_tokens: int,
+    is_coax_or_systems: bool,
+    is_terminal_cli: bool,
+    is_swe_repo: bool
+) -> DsDomain #export_c #effects(all) {
+    if seq_tokens < 1 { return DsDomain.invalid; }
+    if is_multimodal { return DsDomain.multimodal_imrope; }
+    if is_coax_or_systems { return DsDomain.coax_systems; }
+    if is_terminal_cli { return DsDomain.terminal_devops; }
+    if is_swe_repo { return DsDomain.swe_fault_recovery; }
+    if seq_tokens > DS_QSA_DENSE_BUDGET { return DsDomain.long_context_qsa; }
+    return DsDomain.general_math;
+}
+
+ds_plan_domain_teachers :: (
+    domain: DsDomain,
+    replay_anchor: f64,
+    cross_bleed: f64
+) -> DsMixturePlan #export_c #effects(all) {
+    if domain == DsDomain.invalid {
+        return DsMixturePlan.{status = DsStatus.bad_domain};
+    }
+    if !gm_f64_finite(replay_anchor) || !gm_f64_finite(cross_bleed) ||
+       cross_bleed < 0.0 || cross_bleed > DS_MAX_CROSS_BLEED {
+        return DsMixturePlan.{status = DsStatus.shape};
+    }
+    if replay_anchor < DS_MIN_BASE_REPLAY || replay_anchor > DS_MAX_BASE_REPLAY {
+        return DsMixturePlan.{status = DsStatus.replay_out_of_bounds};
+    }
+
+    if domain == DsDomain.general_math ||
+       domain == DsDomain.long_context_qsa ||
+       domain == DsDomain.multimodal_imrope {
+        return DsMixturePlan.{
+            status = DsStatus.ok,
+            weights = [4] f64.[0.0, 0.0, 0.0, 1.0],
+            base_replay_ratio = 1.0,
+            primary_teacher = 3,
+            distill_mode = GmDistillMode.forward_kl
+        };
+    }
+
+    prim := 0;
+    if domain == DsDomain.terminal_devops { prim = 1; }
+    else if domain == DsDomain.coax_systems { prim = 2; }
+
+    w_prim := 1.0 - replay_anchor - 2.0 * cross_bleed;
+    out_w := [4] f64.[cross_bleed, cross_bleed, cross_bleed, replay_anchor];
+    out_w[prim] = w_prim;
+
+    return DsMixturePlan.{
+        status = DsStatus.ok,
+        weights = out_w,
+        base_replay_ratio = replay_anchor,
+        primary_teacher = prim,
+        distill_mode = GmDistillMode.reverse_kl
+    };
+}
+
+ds_validate_batch_replay :: (
+    swe_count: int,
+    term_count: int,
+    coax_count: int,
+    replay_count: int
+) -> DsMixturePlan #export_c #effects(all) {
+    if swe_count < 1 || term_count < 1 || coax_count < 1 || replay_count < 1 {
+        return DsMixturePlan.{status = DsStatus.shape};
+    }
+    total := swe_count + term_count + coax_count + replay_count;
+    tf := f64(total);
+    ratio := f64(replay_count) / tf;
+    if ratio < DS_MIN_BASE_REPLAY || ratio > DS_MAX_BASE_REPLAY {
+        return DsMixturePlan.{
+            status = DsStatus.replay_out_of_bounds,
+            base_replay_ratio = ratio
+        };
+    }
+    w := [4] f64.[
+        f64(swe_count) / tf,
+        f64(term_count) / tf,
+        f64(coax_count) / tf,
+        ratio
+    ];
+    best := 0;
+    if term_count > swe_count && term_count >= coax_count { best = 1; }
+    else if coax_count > swe_count { best = 2; }
+
+    return DsMixturePlan.{
+        status = DsStatus.ok,
+        weights = w,
+        base_replay_ratio = ratio,
+        primary_teacher = best,
+        distill_mode = GmDistillMode.reverse_kl
+    };
+}
+
+// Merge 3 specialist FP32 MoE-LoRA parameter vectors with optional base-model
+// shrinkage (1 - (w0 + w1 + w2) >= 0 implicitly anchors toward Delta_W == 0).
+ds_consolidate_lora_weights :: (
+    t0: [] const f32,
+    t1: [] const f32,
+    t2: [] const f32,
+    mix: [] const f64,
+    out: [] f32
+) -> DsStatus #export_c #effects(all) {
+    n := t0.count;
+    if n < 1 || t1.count != n || t2.count != n || mix.count != DS_NUM_SPECIALISTS {
+        return DsStatus.shape;
+    }
+    if out.count < n {
+        return DsStatus.capacity;
+    }
+    w0 := mix[0];
+    w1 := mix[1];
+    w2 := mix[2];
+    if !gm_f64_finite(w0) || !gm_f64_finite(w1) || !gm_f64_finite(w2) {
+        return DsStatus.shape;
+    }
+    w_sum := w0 + w1 + w2;
+    if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 || w_sum <= 0.0 || w_sum > 1.0 + GM_PROB_SUM_TOL {
+        return DsStatus.invalid_weights;
+    }
+    for i: 0..<n {
+        if !ds_f32_finite(t0[i]) || !ds_f32_finite(t1[i]) || !ds_f32_finite(t2[i]) {
+            return DsStatus.shape;
+        }
+    }
+    for i: 0..<n {
+        acc := w0 * f64(t0[i]) + w1 * f64(t1[i]) + w2 * f64(t2[i]);
+        out[i] = f32(acc);
+    }
+    return DsStatus.ok;
+}
+
+ds_audit_student_vs_specialists :: (
+    spec_scores: [] const f64,
+    student_scores: [] const f64,
+    domain_noise_floor: f64,
+    base_general: f64,
+    student_general: f64,
+    base_vision: f64,
+    student_vision: f64
+) -> DsConsolidationAudit #export_c #effects(all) {
+    if spec_scores.count != DS_NUM_SPECIALISTS ||
+       student_scores.count < DS_NUM_SPECIALISTS ||
+       !gm_f64_finite(domain_noise_floor) ||
+       domain_noise_floor < 0.0 || domain_noise_floor > DS_MAX_NOISE_FLOOR ||
+       !gm_f64_finite(base_general) || base_general < 0.0 || base_general > 1.0 ||
+       !gm_f64_finite(student_general) || student_general < 0.0 || student_general > 1.0 ||
+       !gm_f64_finite(base_vision) || base_vision < 0.0 || base_vision > 1.0 ||
+       !gm_f64_finite(student_vision) || student_vision < 0.0 || student_vision > 1.0 {
+        return DsConsolidationAudit.{status = DsStatus.shape};
+    }
+
+    worst_gap := 0.0;
+    for i: 0..<DS_NUM_SPECIALISTS {
+        sp := spec_scores[i];
+        st := student_scores[i];
+        if !gm_f64_finite(sp) || sp < 0.0 || sp > 1.0 ||
+           !gm_f64_finite(st) || st < 0.0 || st > 1.0 {
+            return DsConsolidationAudit.{status = DsStatus.shape};
+        }
+        gap := sp - st;
+        if gap > worst_gap { worst_gap = gap; } // mutant: equivalent (when gap == worst_gap assignment is a no-op)
+    }
+
+    gen_drift := ifx base_general > student_general then base_general - student_general else 0.0; // mutant: equivalent (continuous at base_general == student_general -> 0.0)
+    vis_drift := ifx base_vision > student_vision then base_vision - student_vision else 0.0;     // mutant: equivalent (continuous at base_vision == student_vision -> 0.0)
+
+    if worst_gap > domain_noise_floor {
+        return DsConsolidationAudit.{
+            status = DsStatus.specialist_regression,
+            passed = false,
+            worst_specialist_gap = worst_gap,
+            general_drift = gen_drift,
+            vision_drift = vis_drift
+        };
+    }
+    if gen_drift > DS_MAX_GENERAL_DRIFT || vis_drift > DS_MAX_GENERAL_DRIFT {
+        return DsConsolidationAudit.{
+            status = DsStatus.general_drift_exceeded,
+            passed = false,
+            worst_specialist_gap = worst_gap,
+            general_drift = gen_drift,
+            vision_drift = vis_drift
+        };
+    }
+
+    return DsConsolidationAudit.{
+        status = DsStatus.ok,
+        passed = true,
+        worst_specialist_gap = worst_gap,
+        general_drift = gen_drift,
+        vision_drift = vis_drift
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 2. Stage 6 Frozen-Trunk blk.40.nextn MTP Gate & Fused 2D GGUF LoRA Planner
+// ---------------------------------------------------------------------------
+
+ds_evaluate_stage6_mtp :: (
+    cfg: DsStage6Config,
+    accepted_drafts_per_step: f64,
+    draft_ms: f64,
+    verify_ms: f64,
+    target_ms: f64,
+    parity_exact_match: bool
+) -> DsStage6Report #export_c #effects(all) {
+    if cfg.steps < DS_STAGE6_MIN_STEPS || cfg.steps > DS_STAGE6_MAX_STEPS ||
+       cfg.distill_topk < 1 || cfg.distill_topk > GM_MOPD_MAX_K ||
+       cfg.draft_k < 1 || cfg.draft_k > DS_STAGE6_MAX_DRAFT_K ||
+       !gm_f64_finite(accepted_drafts_per_step) ||
+       accepted_drafts_per_step < 0.0 || accepted_drafts_per_step > f64(cfg.draft_k) {
+        return DsStage6Report.{status = DsStatus.shape};
+    }
+    if !cfg.trunk_frozen || !cfg.lm_head_frozen || !cfg.mtp_trainable {
+        return DsStage6Report.{status = DsStatus.stage6_not_frozen};
+    }
+
+    rate := accepted_drafts_per_step / f64(cfg.draft_k);
+    sp := qg_mtp_speedup(cfg.draft_k, draft_ms, verify_ms, target_ms, rate);
+    if sp < 0.0 { // mutant: equivalent (qg_mtp_speedup returns -1.0 on invalid inputs and strictly > 0.0 on valid inputs, never 0.0)
+        return DsStage6Report.{status = DsStatus.shape};
+    }
+
+    g2 := qg_check_gate2(QgMtpInput.{
+        mtp_accept_rate = rate,
+        mtp_speedup = sp,
+        parity_exact_match = parity_exact_match
+    });
+    exp_toks := 1.0 + accepted_drafts_per_step;
+    if g2 != QgReason.all_gates_passed {
+        return DsStage6Report.{
+            status = DsStatus.stage6_gate_failed,
+            gate_reason = g2,
+            passed = false,
+            per_token_accept_rate = rate,
+            expected_tokens_per_step = exp_toks,
+            speedup = sp
+        };
+    }
+
+    return DsStage6Report.{
+        status = DsStatus.ok,
+        gate_reason = QgReason.all_gates_passed,
+        passed = true,
+        per_token_accept_rate = rate,
+        expected_tokens_per_step = exp_toks,
+        speedup = sp
+    };
+}
+
+// Plan lossless block-diagonal fusion of two split canonical LoRA projections
+// sharing input x [in_cols] (e.g. hc_*_down + hc_*_inject -> hc_*_down_inject,
+// gdn_wqkv + gdn_wz -> attn_qkv_gate, gdn_beta + gdn_alpha -> ssm_beta_alpha)
+// into a single 2D GGUF v3 --lora pair, compensating B for file-global
+// `adapter.lora.alpha / (r1 + r2)` runtime scaling in qwen4_lora_load_file.
+ds_plan_fused_gguf_lora :: (
+    r1: int,
+    rows1: int,
+    scale1: f64,
+    r2: int,
+    rows2: int,
+    scale2: f64,
+    in_cols: int,
+    file_gguf_alpha: f64
+) -> DsFusedLoraPlan #export_c #effects(all) {
+    if r1 < DS_LORA_MIN_RANK || r1 > DS_LORA_MAX_RANK ||
+       r2 < DS_LORA_MIN_RANK || r2 > DS_LORA_MAX_RANK ||
+       rows1 < 1 || rows2 < 1 || in_cols < 1 ||
+       !gm_f64_finite(scale1) || scale1 <= 0.0 || scale1 > DS_MAX_GGUF_ALPHA ||
+       !gm_f64_finite(scale2) || scale2 <= 0.0 || scale2 > DS_MAX_GGUF_ALPHA ||
+       !gm_f64_finite(file_gguf_alpha) || file_gguf_alpha <= 0.0 || file_gguf_alpha > DS_MAX_GGUF_ALPHA {
+        return DsFusedLoraPlan.{status = DsStatus.shape};
+    }
+    r_out := r1 + r2;
+    rf := f64(r_out);
+    return DsFusedLoraPlan.{
+        status = DsStatus.ok,
+        fused_rank = r_out,
+        out_rows = rows1 + rows2,
+        in_cols = in_cols,
+        b_prescale_first = (scale1 * rf) / file_gguf_alpha,
+        b_prescale_second = (scale2 * rf) / file_gguf_alpha
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 3. Per-Channel E[x^2] imatrix Calibration & Tiered GGUF v3 Export Planner
+// ---------------------------------------------------------------------------
+
+ds_compute_imatrix :: (
+    acts_sq_sum: [] const f64,
+    n_tokens: int,
+    has_swe: bool,
+    has_coax: bool,
+    has_general_mm: bool,
+    out_importance: [] f32
+) -> DsImatrixSummary #export_c #effects(all) {
+    ch := acts_sq_sum.count;
+    if ch < 1 || ch > DS_IMATRIX_MAX_DIM {
+        return DsImatrixSummary.{status = DsStatus.shape};
+    }
+    if out_importance.count < ch {
+        return DsImatrixSummary.{status = DsStatus.capacity};
+    }
+    if !has_swe || !has_coax || !has_general_mm {
+        return DsImatrixSummary.{status = DsStatus.imatrix_domain_missing};
+    }
+    if n_tokens < DS_IMATRIX_MIN_TOKENS {
+        return DsImatrixSummary.{status = DsStatus.imatrix_insufficient_tokens};
+    }
+
+    inv_n := 1.0 / f64(n_tokens);
+    sum_ex2 := 0.0;
+    max_ex2 := 0.0;
+    for c: 0..<ch {
+        sq := acts_sq_sum[c];
+        if !gm_f64_finite(sq) || sq < 0.0 {
+            return DsImatrixSummary.{status = DsStatus.shape};
+        }
+        ex2 := sq * inv_n;
+        sum_ex2 += ex2;
+        if ex2 > max_ex2 { max_ex2 = ex2; } // mutant: equivalent (when ex2 == max_ex2 assignment is a no-op)
+    }
+
+    mean_ex2 := sum_ex2 / f64(ch);
+    denom := ifx mean_ex2 > DS_IMATRIX_FLOOR then mean_ex2 else DS_IMATRIX_FLOOR; // mutant: equivalent (continuous at mean_ex2 == DS_IMATRIX_FLOOR)
+    min_imp := 0.0;
+    max_imp := 0.0;
+    for c: 0..<ch {
+        ex2 := acts_sq_sum[c] * inv_n;
+        imp := ex2 / denom;
+        if imp < DS_IMATRIX_FLOOR { imp = DS_IMATRIX_FLOOR; } // mutant: equivalent (continuous at imp == DS_IMATRIX_FLOOR)
+        out_importance[c] = f32(imp);
+        val := f64(out_importance[c]);
+        if c == 0 || val < min_imp { min_imp = val; } // mutant: equivalent (when val == min_imp assignment is a no-op)
+        if c == 0 || val > max_imp { max_imp = val; } // mutant: equivalent (c == 0 sets max_imp = val >= DS_IMATRIX_FLOOR > 0.0, and val == max_imp is a no-op)
+    }
+
+    return DsImatrixSummary.{
+        status = DsStatus.ok,
+        tokens_accumulated = n_tokens,
+        channels = ch,
+        mean_ex2 = mean_ex2,
+        max_ex2 = max_ex2,
+        min_importance = min_imp,
+        max_importance = max_imp
+    };
+}
+
+ds_plan_export_tier :: (
+    tier: QgTier,
+    imatrix_ready: bool,
+    stage6_mtp_ready: bool
+) -> DsExportPlan #export_c #effects(all) {
+    if tier == QgTier.invalid {
+        return DsExportPlan.{status = DsStatus.shape};
+    }
+    if !stage6_mtp_ready {
+        return DsExportPlan.{status = DsStatus.stage6_gate_failed, tier = tier};
+    }
+    if tier == QgTier.ud_iq2_xs {
+        if !imatrix_ready {
+            return DsExportPlan.{status = DsStatus.tier_requires_imatrix, tier = tier};
+        }
+        return DsExportPlan.{
+            status = DsStatus.ok,
+            tier = tier,
+            trunk_ggml_type = DS_GGML_IQ2_XS,
+            mtp_ggml_type = DS_GGML_Q4_0,
+            ple_ggml_type = DS_GGML_IQ4_NL,
+            requires_imatrix = true,
+            includes_mtp_sidecar = true,
+            is_hot_swap_lora = false
+        };
+    }
+    if tier == QgTier.q4_k_m {
+        return DsExportPlan.{
+            status = DsStatus.ok,
+            tier = tier,
+            trunk_ggml_type = DS_GGML_Q4_K_M,
+            mtp_ggml_type = DS_GGML_Q4_K_M,
+            ple_ggml_type = DS_GGML_Q5_0,
+            requires_imatrix = false,
+            includes_mtp_sidecar = true,
+            is_hot_swap_lora = false
+        };
+    }
+    if tier == QgTier.q6_k {
+        return DsExportPlan.{
+            status = DsStatus.ok,
+            tier = tier,
+            trunk_ggml_type = DS_GGML_Q6_K,
+            mtp_ggml_type = DS_GGML_Q8_0,
+            ple_ggml_type = DS_GGML_Q5_0,
+            requires_imatrix = false,
+            includes_mtp_sidecar = true,
+            is_hot_swap_lora = false
+        };
+    }
+    if tier == QgTier.q8_0 {
+        return DsExportPlan.{
+            status = DsStatus.ok,
+            tier = tier,
+            trunk_ggml_type = DS_GGML_Q8_0,
+            mtp_ggml_type = DS_GGML_Q8_0,
+            ple_ggml_type = DS_GGML_Q5_0,
+            requires_imatrix = false,
+            includes_mtp_sidecar = true,
+            is_hot_swap_lora = false
+        };
+    }
+    return DsExportPlan.{
+        status = DsStatus.ok,
+        tier = tier,
+        trunk_ggml_type = DS_GGML_BF16,
+        mtp_ggml_type = DS_GGML_BF16,
+        ple_ggml_type = 0,
+        requires_imatrix = false,
+        includes_mtp_sidecar = true,
+        is_hot_swap_lora = true
+    };
+}
+
+// ---------------------------------------------------------------------------
+// #test and #forall authority proofs
+// ---------------------------------------------------------------------------
+
+#test "domain routing, 10-15% base replay window, and multi-teacher MOPD sparse-KL integration" {
+    nan := 0.0 / 0.0;
+    inf := 1.0e308 * 10.0;
+
+    #assert ds_classify_prompt_domain(true, 0, false, false, false) == DsDomain.invalid;
+    #assert ds_classify_prompt_domain(false, -1, true, true, true) == DsDomain.invalid;
+    #assert ds_classify_prompt_domain(true, 1, true, true, true) == DsDomain.multimodal_imrope;
+    #assert ds_classify_prompt_domain(false, 4096, true, true, true) == DsDomain.coax_systems;
+    #assert ds_classify_prompt_domain(false, 4096, false, true, true) == DsDomain.terminal_devops;
+    #assert ds_classify_prompt_domain(false, 4096, false, false, true) == DsDomain.swe_fault_recovery;
+    #assert ds_classify_prompt_domain(false, 2048, false, false, false) == DsDomain.general_math;
+    #assert ds_classify_prompt_domain(false, 2049, false, false, false) == DsDomain.long_context_qsa;
+
+    // Exact [0.10, 0.15] replay anchor boundaries and [0.0, 0.20] cross_bleed boundaries.
+    p_swe := ds_plan_domain_teachers(DsDomain.swe_fault_recovery, 0.10, 0.05);
+    #assert p_swe.status == DsStatus.ok && p_swe.primary_teacher == 0 && p_swe.distill_mode == GmDistillMode.reverse_kl;
+    #assert abs(p_swe.weights[0] - 0.80) < 1.0e-12 && abs(p_swe.weights[1] - 0.05) < 1.0e-12;
+    #assert abs(p_swe.weights[2] - 0.05) < 1.0e-12 && abs(p_swe.weights[3] - 0.10) < 1.0e-12 && abs(p_swe.base_replay_ratio - 0.10) < 1.0e-12;
+
+    p_term := ds_plan_domain_teachers(DsDomain.terminal_devops, 0.15, 0.0);
+    #assert p_term.status == DsStatus.ok && p_term.primary_teacher == 1 && abs(p_term.weights[1] - 0.85) < 1.0e-12 && p_term.weights[0] == 0.0 && p_term.weights[2] == 0.0 && abs(p_term.weights[3] - 0.15) < 1.0e-12;
+
+    p_coax := ds_plan_domain_teachers(DsDomain.coax_systems, 0.12, 0.20);
+    #assert p_coax.status == DsStatus.ok && p_coax.primary_teacher == 2 && abs(p_coax.weights[2] - 0.48) < 1.0e-12 && abs(p_coax.weights[0] - 0.20) < 1.0e-12 && abs(p_coax.weights[1] - 0.20) < 1.0e-12;
+
+    p_gen := ds_plan_domain_teachers(DsDomain.general_math, 0.12, 0.05);
+    p_qsa := ds_plan_domain_teachers(DsDomain.long_context_qsa, 0.12, 0.05);
+    p_mm  := ds_plan_domain_teachers(DsDomain.multimodal_imrope, 0.12, 0.05);
+    #assert p_gen.status == DsStatus.ok && p_gen.primary_teacher == 3 && p_gen.distill_mode == GmDistillMode.forward_kl && p_gen.weights[3] == 1.0 && p_gen.base_replay_ratio == 1.0;
+    #assert p_qsa.status == DsStatus.ok && p_qsa.primary_teacher == 3 && p_qsa.distill_mode == GmDistillMode.forward_kl && p_qsa.weights[3] == 1.0;
+    #assert p_mm.status == DsStatus.ok && p_mm.primary_teacher == 3 && p_mm.distill_mode == GmDistillMode.forward_kl && p_mm.weights[3] == 1.0;
+
+    // Feed planned weights directly into gm_mopd_combine_teachers to prove exact simplex compatibility!
+    losses := [4] f64.[0.20, 0.40, 0.60, 0.10];
+    comb := gm_mopd_combine_teachers(losses[..], p_swe.weights[..]);
+    #assert comb.status == GmStatus.ok && abs(comb.loss - (0.80 * 0.20 + 0.05 * 0.40 + 0.05 * 0.60 + 0.10 * 0.10)) < 1.0e-12;
+
+    #assert ds_plan_domain_teachers(DsDomain.invalid, 0.12, 0.05).status == DsStatus.bad_domain;
+    #assert ds_plan_domain_teachers(DsDomain.swe_fault_recovery, 0.0999, 0.05).status == DsStatus.replay_out_of_bounds;
+    #assert ds_plan_domain_teachers(DsDomain.swe_fault_recovery, 0.1501, 0.05).status == DsStatus.replay_out_of_bounds;
+    #assert ds_plan_domain_teachers(DsDomain.swe_fault_recovery, nan, 0.05).status == DsStatus.shape;
+    #assert ds_plan_domain_teachers(DsDomain.swe_fault_recovery, 0.12, -0.001).status == DsStatus.shape;
+    #assert ds_plan_domain_teachers(DsDomain.swe_fault_recovery, 0.12, 0.2001).status == DsStatus.shape;
+    #assert ds_plan_domain_teachers(DsDomain.swe_fault_recovery, 0.12, inf).status == DsStatus.shape;
+
+    // Batch replay count validator: exact 10/100 == 0.10 and 15/100 == 0.15 boundaries + primary_teacher ties.
+    b_lo := ds_validate_batch_replay(30, 30, 30, 10);
+    #assert b_lo.status == DsStatus.ok && abs(b_lo.base_replay_ratio - 0.10) < 1.0e-12 && b_lo.primary_teacher == 0;
+    b_hi := ds_validate_batch_replay(25, 35, 25, 15);
+    #assert b_hi.status == DsStatus.ok && abs(b_hi.base_replay_ratio - 0.15) < 1.0e-12 && b_hi.primary_teacher == 1;
+    b_tie12 := ds_validate_batch_replay(20, 34, 34, 12);
+    #assert b_tie12.status == DsStatus.ok && b_tie12.primary_teacher == 1;
+    b_c := ds_validate_batch_replay(25, 25, 38, 12);
+    #assert b_c.status == DsStatus.ok && b_c.primary_teacher == 2 && abs(b_c.weights[0] - 0.25) < 1.0e-12 && abs(b_c.weights[1] - 0.25) < 1.0e-12 && abs(b_c.weights[2] - 0.38) < 1.0e-12;
+    b_tie02 := ds_validate_batch_replay(34, 20, 34, 12);
+    #assert b_tie02.status == DsStatus.ok && b_tie02.primary_teacher == 0;
+    b_min1 := ds_validate_batch_replay(1, 3, 5, 1);
+    #assert b_min1.status == DsStatus.ok && b_min1.primary_teacher == 2 && abs(b_min1.weights[0] - 0.10) < 1.0e-12 && abs(b_min1.weights[1] - 0.30) < 1.0e-12;
+    #assert ds_validate_batch_replay(4, 1, 4, 1).status == DsStatus.ok;
+    #assert ds_validate_batch_replay(4, 4, 1, 1).status == DsStatus.ok;
+    #assert ds_validate_batch_replay(31, 30, 30, 9).status == DsStatus.replay_out_of_bounds;
+    #assert ds_validate_batch_replay(28, 28, 28, 16).status == DsStatus.replay_out_of_bounds;
+    #assert ds_validate_batch_replay(0, 30, 30, 10).status == DsStatus.shape;
+    #assert ds_validate_batch_replay(30, 0, 30, 10).status == DsStatus.shape;
+    #assert ds_validate_batch_replay(30, 30, 0, 10).status == DsStatus.shape;
+    #assert ds_validate_batch_replay(30, 30, 30, 0).status == DsStatus.shape;
+}
+
+#test "MoE-LoRA parameter consolidation, finite checks, and student vs specialist + <=0.5% drift audit" {
+    nan := 0.0 / 0.0;
+    inf := 1.0e308 * 10.0;
+    nan32 := f32(nan);
+    inf32 := f32(inf);
+    big32 := f32_from_bits(0x7f7fffff); // max finite f32 (exponent 0xfe, bit 22 == 1 -> kills >> 23 -> >> 22!)
+    #assert ds_f32_finite(0.0f32) && ds_f32_finite(-0.0f32) && ds_f32_finite(big32) && ds_f32_finite(-big32);
+    #assert !ds_f32_finite(nan32) && !ds_f32_finite(inf32) && !ds_f32_finite(-inf32);
+
+    t0 := [3] f32.[1.0f32, -2.0f32, 4.0f32];
+    t1 := [3] f32.[2.0f32,  4.0f32, 0.0f32];
+    t2 := [3] f32.[3.0f32,  1.0f32, -2.0f32];
+    mix := [3] f64.[0.30, 0.30, 0.25]; // w_sum = 0.85 <= 1.0 (15% base anchor toward 0)
+    out: [4] f32;
+    #assert ds_consolidate_lora_weights(t0[..], t1[..], t2[..], mix[..], out[..]) == DsStatus.ok;
+    // out[0] = 0.3 + 0.6 + 0.75 = 1.65; out[1] = -0.6 + 1.2 + 0.25 = 0.85; out[2] = 1.2 + 0.0 - 0.5 = 0.70
+    #assert abs(f64(out[0]) - 1.65) < 1.0e-6 && abs(f64(out[1]) - 0.85) < 1.0e-6 && abs(f64(out[2]) - 0.70) < 1.0e-6;
+
+    mix1 := [3] f64.[0.0, 1.0, 0.0];
+    #assert ds_consolidate_lora_weights(t0[..], t1[..], t2[..], mix1[..], out[0..<3]) == DsStatus.ok && out[0] == 2.0f32;
+    mix_tol := [3] f64.[0.5, 0.0, 0.5 + GM_PROB_SUM_TOL];
+    #assert ds_consolidate_lora_weights(t0[0..<1], t1[0..<1], t2[0..<1], mix_tol[..], out[0..<1]) == DsStatus.ok;
+    #assert ds_consolidate_lora_weights(t0[0..<0], t1[0..<0], t2[0..<0], mix[..], out[..]) == DsStatus.shape;
+    #assert ds_consolidate_lora_weights(t0[..], t1[0..<2], t2[..], mix[..], out[..]) == DsStatus.shape;
+    #assert ds_consolidate_lora_weights(t0[..], t1[..], t2[0..<2], mix[..], out[..]) == DsStatus.shape;
+    mix4 := [4] f64.[0.2, 0.2, 0.2, 0.2];
+    #assert ds_consolidate_lora_weights(t0[..], t1[..], t2[..], mix4[..], out[..]) == DsStatus.shape;
+    #assert ds_consolidate_lora_weights(t0[..], t1[..], t2[..], mix[..], out[0..<2]) == DsStatus.capacity;
+    m_b0 := [3] f64.[nan, 0.2, 0.2];
+    m_b1 := [3] f64.[0.2, inf, 0.2];
+    m_b2 := [3] f64.[0.2, 0.2, nan];
+    m_z  := [3] f64.[0.0, 0.0, 0.0];
+    m_n0 := [3] f64.[-0.01, 0.5, 0.5];
+    m_n1 := [3] f64.[0.5, -0.01, 0.5];
+    m_n2 := [3] f64.[0.5, 0.5, -0.01];
+    m_hi := [3] f64.[0.4, 0.4, 0.21];
+    #assert ds_consolidate_lora_weights(t0[..], t1[..], t2[..], m_b0[..], out[..]) == DsStatus.shape;
+    #assert ds_consolidate_lora_weights(t0[..], t1[..], t2[..], m_b1[..], out[..]) == DsStatus.shape;
+    #assert ds_consolidate_lora_weights(t0[..], t1[..], t2[..], m_b2[..], out[..]) == DsStatus.shape;
+    #assert ds_consolidate_lora_weights(t0[..], t1[..], t2[..], m_z[..], out[..]) == DsStatus.invalid_weights;
+    #assert ds_consolidate_lora_weights(t0[..], t1[..], t2[..], m_n0[..], out[..]) == DsStatus.invalid_weights;
+    #assert ds_consolidate_lora_weights(t0[..], t1[..], t2[..], m_n1[..], out[..]) == DsStatus.invalid_weights;
+    #assert ds_consolidate_lora_weights(t0[..], t1[..], t2[..], m_n2[..], out[..]) == DsStatus.invalid_weights;
+    #assert ds_consolidate_lora_weights(t0[..], t1[..], t2[..], m_hi[..], out[..]) == DsStatus.invalid_weights;
+    bad_f := [3] f32.[nan32, 1.0f32, 0.0f32];
+    #assert ds_consolidate_lora_weights(bad_f[..], t1[..], t2[..], mix[..], out[..]) == DsStatus.shape;
+    #assert ds_consolidate_lora_weights(t0[..], bad_f[..], t2[..], mix[..], out[..]) == DsStatus.shape;
+    #assert ds_consolidate_lora_weights(t0[..], t1[..], bad_f[..], mix[..], out[..]) == DsStatus.shape;
+
+    sp_ext := [3] f64.[0.0, 1.0, 0.5];
+    st_ext := [3] f64.[0.0, 1.0, 0.5];
+    #assert ds_audit_student_vs_specialists(sp_ext[..], st_ext[..], 0.0, 0.0, 0.0, 1.0, 1.0).status == DsStatus.ok;
+    #assert ds_audit_student_vs_specialists(sp_ext[..], st_ext[..], 0.0, 1.0, 1.0, 0.0, 0.0).status == DsStatus.ok;
+
+    // Unified student vs specialists + <=0.5% drift boundaries (using exact binary64 equality on 1/64 and 0.005 - 0.0!):
+    sp := [3] f64.[0.875, 0.625, 0.75];
+    st := [3] f64.[0.880, 0.609375, 0.76]; // specialist 1 gap == 0.015625 (exact 1/64 == domain_noise_floor!)
+    aud := ds_audit_student_vs_specialists(sp[..], st[..], 0.015625, 0.005, 0.0, 0.005, 0.0);
+    #assert aud.status == DsStatus.ok && aud.passed && aud.worst_specialist_gap == 0.015625;
+    #assert aud.general_drift == 0.005 && aud.vision_drift == 0.005;
+
+    // Student beats base on general & vision -> drift clamped to 0.0; exact boundary 0.0 noise floor when student >= all specs!
+    st_eq := [3] f64.[0.875, 0.625, 0.75];
+    st_lo := [3] f64.[0.625, 0.625, 0.75];
+    aud_beat := ds_audit_student_vs_specialists(sp[..], st_eq[..], 0.0, 0.90, 0.92, 0.88, 0.90);
+    #assert aud_beat.status == DsStatus.ok && aud_beat.passed && aud_beat.worst_specialist_gap == 0.0 && aud_beat.general_drift == 0.0 && aud_beat.vision_drift == 0.0;
+    aud_nf_hi := ds_audit_student_vs_specialists(sp[..], st_lo[..], 0.25, 0.90, 0.90, 0.88, 0.88);
+    #assert aud_nf_hi.status == DsStatus.ok && aud_nf_hi.passed;
+
+    aud_reg := ds_audit_student_vs_specialists(sp[..], st[..], 0.0156, 0.90, 0.90, 0.88, 0.88);
+    #assert aud_reg.status == DsStatus.specialist_regression && !aud_reg.passed;
+    aud_gdr := ds_audit_student_vs_specialists(sp[..], st[..], 0.03, 0.900, 0.8949, 0.88, 0.88);
+    #assert aud_gdr.status == DsStatus.general_drift_exceeded && !aud_gdr.passed;
+    aud_vdr := ds_audit_student_vs_specialists(sp[..], st[..], 0.03, 0.900, 0.900, 0.880, 0.8749);
+    #assert aud_vdr.status == DsStatus.general_drift_exceeded && !aud_vdr.passed;
+
+    #assert ds_audit_student_vs_specialists(sp[0..<2], st[..], 0.02, 0.9, 0.9, 0.9, 0.9).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp[..], st[0..<2], 0.02, 0.9, 0.9, 0.9, 0.9).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp[..], st[..], -0.001, 0.9, 0.9, 0.9, 0.9).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp[..], st[..], 0.2501, 0.9, 0.9, 0.9, 0.9).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp[..], st[..], nan, 0.9, 0.9, 0.9, 0.9).status == DsStatus.shape;
+    sp_neg := [3] f64.[-0.01, 0.5, 0.5];
+    sp_hi  := [3] f64.[1.01, 0.5, 0.5];
+    sp_nan := [3] f64.[nan, 0.5, 0.5];
+    st_neg := [3] f64.[0.8, -0.01, 0.8];
+    st_hi  := [3] f64.[0.8, 1.01, 0.8];
+    st_nan := [3] f64.[0.8, nan, 0.8];
+    #assert ds_audit_student_vs_specialists(sp_neg[..], st[..], 0.02, 0.9, 0.9, 0.9, 0.9).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp_hi[..], st[..], 0.02, 0.9, 0.9, 0.9, 0.9).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp_nan[..], st[..], 0.02, 0.9, 0.9, 0.9, 0.9).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp[..], st_neg[..], 0.02, 0.9, 0.9, 0.9, 0.9).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp[..], st_hi[..], 0.02, 0.9, 0.9, 0.9, 0.9).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp[..], st_nan[..], 0.02, 0.9, 0.9, 0.9, 0.9).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp[..], st[..], 0.02, -0.01, 0.9, 0.9, 0.9).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp[..], st[..], 0.02, 1.01, 0.9, 0.9, 0.9).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp[..], st[..], 0.02, nan, 0.9, 0.9, 0.9).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp[..], st[..], 0.02, 0.9, -0.01, 0.9, 0.9).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp[..], st[..], 0.02, 0.9, 1.01, 0.9, 0.9).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp[..], st[..], 0.02, 0.9, nan, 0.9, 0.9).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp[..], st[..], 0.02, 0.9, 0.9, -0.01, 0.9).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp[..], st[..], 0.02, 0.9, 0.9, 1.01, 0.9).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp[..], st[..], 0.02, 0.9, 0.9, nan, 0.9).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp[..], st[..], 0.02, 0.9, 0.9, 0.9, -0.01).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp[..], st[..], 0.02, 0.9, 0.9, 0.9, 1.01).status == DsStatus.shape;
+    #assert ds_audit_student_vs_specialists(sp[..], st[..], 0.02, 0.9, 0.9, 0.9, nan).status == DsStatus.shape;
+}
+
+#test "Stage 6 blk.40.nextn MTP realignment gate, 2D fused GGUF LoRA prescale, imatrix E[x^2], and tiered export" {
+    nan := 0.0 / 0.0;
+    s6 := DsStage6Config.{
+        trunk_frozen = true,
+        lm_head_frozen = true,
+        mtp_trainable = true,
+        steps = 1000,
+        distill_topk = 128,
+        draft_k = 2
+    };
+    // At draft_k == 2, accepted_drafts_per_step == 1.44 -> exact per_token_accept_rate == 0.72!
+    ok_s6 := ds_evaluate_stage6_mtp(s6, 1.44, 1.5, 14.0, 12.0, true);
+    #assert ok_s6.status == DsStatus.ok && ok_s6.passed && ok_s6.gate_reason == QgReason.all_gates_passed;
+    #assert abs(ok_s6.per_token_accept_rate - 0.72) < 1.0e-12 && abs(ok_s6.expected_tokens_per_step - 2.44) < 1.0e-12 && ok_s6.speedup > 1.0;
+
+    // Boundary values for steps (1, 100000), topk (1, 128), draft_k (1, 6), accepted == draft_k.
+    s6_min := DsStage6Config.{trunk_frozen = true, lm_head_frozen = true, mtp_trainable = true, steps = 1, distill_topk = 1, draft_k = 1};
+    #assert ds_evaluate_stage6_mtp(s6_min, 1.0, 1.0, 8.0, 10.0, true).status == DsStatus.ok;
+    s6_max := DsStage6Config.{trunk_frozen = true, lm_head_frozen = true, mtp_trainable = true, steps = 100000, distill_topk = 128, draft_k = 6};
+    #assert ds_evaluate_stage6_mtp(s6_max, 6.0, 1.0, 12.0, 10.0, true).status == DsStatus.ok;
+
+    // Frozen-trunk / frozen-LM-head / trainable-MTP enforcement & Gate 2 failures.
+    bad_s6 := s6; bad_s6.trunk_frozen = false;
+    #assert ds_evaluate_stage6_mtp(bad_s6, 1.60, 1.5, 14.0, 12.0, true).status == DsStatus.stage6_not_frozen;
+    bad_s6 = s6; bad_s6.lm_head_frozen = false;
+    #assert ds_evaluate_stage6_mtp(bad_s6, 1.60, 1.5, 14.0, 12.0, true).status == DsStatus.stage6_not_frozen;
+    bad_s6 = s6; bad_s6.mtp_trainable = false;
+    #assert ds_evaluate_stage6_mtp(bad_s6, 1.60, 1.5, 14.0, 12.0, true).status == DsStatus.stage6_not_frozen;
+
+    low_acc := ds_evaluate_stage6_mtp(s6, 1.438, 1.5, 14.0, 12.0, true);
+    #assert low_acc.status == DsStatus.stage6_gate_failed && !low_acc.passed && low_acc.gate_reason == QgReason.gate2_mtp_accept_low;
+    zero_acc := ds_evaluate_stage6_mtp(s6, 0.0, 1.5, 14.0, 12.0, true);
+    #assert zero_acc.status == DsStatus.stage6_gate_failed && zero_acc.gate_reason == QgReason.gate2_mtp_accept_low;
+    bad_par := ds_evaluate_stage6_mtp(s6, 1.60, 1.5, 14.0, 12.0, false);
+    #assert bad_par.status == DsStatus.stage6_gate_failed && bad_par.gate_reason == QgReason.gate2_mtp_parity_failed;
+    slow_sp := ds_evaluate_stage6_mtp(s6, 1.60, 10.0, 20.0, 5.0, true);
+    #assert slow_sp.status == DsStatus.stage6_gate_failed && slow_sp.gate_reason == QgReason.gate2_mtp_no_speedup;
+
+    bad_s6 = s6; bad_s6.steps = 0; #assert ds_evaluate_stage6_mtp(bad_s6, 1.5, 1.5, 14.0, 12.0, true).status == DsStatus.shape;
+    bad_s6 = s6; bad_s6.steps = 100001; #assert ds_evaluate_stage6_mtp(bad_s6, 1.5, 1.5, 14.0, 12.0, true).status == DsStatus.shape;
+    bad_s6 = s6; bad_s6.distill_topk = 0; #assert ds_evaluate_stage6_mtp(bad_s6, 1.5, 1.5, 14.0, 12.0, true).status == DsStatus.shape;
+    bad_s6 = s6; bad_s6.distill_topk = 129; #assert ds_evaluate_stage6_mtp(bad_s6, 1.5, 14.0, 12.0, 12.0, true).status == DsStatus.shape;
+    bad_s6 = s6; bad_s6.draft_k = 0; #assert ds_evaluate_stage6_mtp(bad_s6, 0.0, 1.5, 14.0, 12.0, true).status == DsStatus.shape;
+    bad_s6 = s6; bad_s6.draft_k = 7; #assert ds_evaluate_stage6_mtp(bad_s6, 5.0, 1.5, 14.0, 12.0, true).status == DsStatus.shape;
+    #assert ds_evaluate_stage6_mtp(s6, -0.01, 1.5, 14.0, 12.0, true).status == DsStatus.shape;
+    #assert ds_evaluate_stage6_mtp(s6, 2.01, 1.5, 14.0, 12.0, true).status == DsStatus.shape;
+    #assert ds_evaluate_stage6_mtp(s6, nan, 1.5, 14.0, 12.0, true).status == DsStatus.shape;
+    #assert ds_evaluate_stage6_mtp(s6, 1.6, 0.0, 14.0, 12.0, true).status == DsStatus.shape;
+
+    // Fused GGUF LoRA planner: verify exact runtime scale recovery (b_prescale * (file_alpha / r_out) == scale)!
+    gg_alpha := 16.0 * sqrt(32.0);
+    sc_attn := 16.0 / sqrt(32.0);
+    fp := ds_plan_fused_gguf_lora(32, 8192, sc_attn, 32, 4096, sc_attn, 2048, gg_alpha);
+    #assert fp.status == DsStatus.ok && fp.fused_rank == 64 && fp.out_rows == 12288 && fp.in_cols == 2048;
+    #assert abs(fp.b_prescale_first - 2.0) < 1.0e-12 && abs(fp.b_prescale_second - 2.0) < 1.0e-12;
+    #assert abs(fp.b_prescale_first * (gg_alpha / f64(fp.fused_rank)) - sc_attn) < 1.0e-12;
+
+    fp_edge := ds_plan_fused_gguf_lora(8, 1, 0.5, 128, 1, 4096.0, 1, 4096.0);
+    #assert fp_edge.status == DsStatus.ok && fp_edge.fused_rank == 136 && fp_edge.out_rows == 2 && fp_edge.in_cols == 1;
+    fp_edge2 := ds_plan_fused_gguf_lora(128, 1, 4096.0, 8, 1, 0.5, 1, 4096.0);
+    #assert fp_edge2.status == DsStatus.ok && fp_edge2.fused_rank == 136;
+    #assert ds_plan_fused_gguf_lora(7, 256, 1.0, 8, 4, 1.0, 8192, 32.0).status == DsStatus.shape;
+    #assert ds_plan_fused_gguf_lora(129, 256, 1.0, 8, 4, 1.0, 8192, 32.0).status == DsStatus.shape;
+    #assert ds_plan_fused_gguf_lora(8, 256, 1.0, 7, 4, 1.0, 8192, 32.0).status == DsStatus.shape;
+    #assert ds_plan_fused_gguf_lora(8, 256, 1.0, 129, 4, 1.0, 8192, 32.0).status == DsStatus.shape;
+    #assert ds_plan_fused_gguf_lora(8, 0, 1.0, 8, 4, 1.0, 8192, 32.0).status == DsStatus.shape;
+    #assert ds_plan_fused_gguf_lora(8, 256, 1.0, 8, 0, 1.0, 8192, 32.0).status == DsStatus.shape;
+    #assert ds_plan_fused_gguf_lora(8, 256, 1.0, 8, 4, 1.0, 0, 32.0).status == DsStatus.shape;
+    #assert ds_plan_fused_gguf_lora(8, 256, 0.0, 8, 4, 1.0, 8192, 32.0).status == DsStatus.shape;
+    #assert ds_plan_fused_gguf_lora(8, 256, 4096.1, 8, 4, 1.0, 8192, 32.0).status == DsStatus.shape;
+    #assert ds_plan_fused_gguf_lora(8, 256, nan, 8, 4, 1.0, 8192, 32.0).status == DsStatus.shape;
+    #assert ds_plan_fused_gguf_lora(8, 256, 1.0, 8, 4, 0.0, 8192, 32.0).status == DsStatus.shape;
+    #assert ds_plan_fused_gguf_lora(8, 256, 1.0, 8, 4, 4096.1, 8192, 32.0).status == DsStatus.shape;
+    #assert ds_plan_fused_gguf_lora(8, 256, 1.0, 8, 4, nan, 8192, 32.0).status == DsStatus.shape;
+    #assert ds_plan_fused_gguf_lora(8, 256, 1.0, 8, 4, 1.0, 8192, 0.0).status == DsStatus.shape;
+    #assert ds_plan_fused_gguf_lora(8, 256, 1.0, 8, 4, 1.0, 8192, 4096.1).status == DsStatus.shape;
+    #assert ds_plan_fused_gguf_lora(8, 256, 1.0, 8, 4, 1.0, 8192, nan).status == DsStatus.shape;
+
+    // imatrix E[x^2] calibration: 64 tokens across 4 channels -> ex2 = [2.0, 6.0, 0.0, 4.0], mean = 3.0 -> imp = [2/3, 2.0, 1e-6, 4/3]!
+    sq := [4] f64.[128.0, 384.0, 0.0, 256.0];
+    imp: [4] f32;
+    im := ds_compute_imatrix(sq[..], 64, true, true, true, imp[..]);
+    #assert im.status == DsStatus.ok && im.tokens_accumulated == 64 && im.channels == 4;
+    #assert abs(im.mean_ex2 - 3.0) < 1.0e-12 && abs(im.max_ex2 - 6.0) < 1.0e-12;
+    #assert abs(f64(imp[0]) - (2.0 / 3.0)) < 1.0e-6 && abs(f64(imp[1]) - 2.0) < 1.0e-6;
+    #assert abs(f64(imp[2]) - 1.0e-6) < 1.0e-10 && abs(f64(imp[3]) - (4.0 / 3.0)) < 1.0e-6;
+    #assert abs(im.min_importance - 1.0e-6) < 1.0e-10 && abs(im.max_importance - 2.0) < 1.0e-6;
+
+    // All-zero activations stay finite via DS_IMATRIX_FLOOR!
+    z4 := [4] f64.[0.0, 0.0, 0.0, 0.0];
+    im_z := ds_compute_imatrix(z4[..], 64, true, true, true, imp[..]);
+    #assert im_z.status == DsStatus.ok && im_z.mean_ex2 == 0.0 && abs(f64(imp[0]) - 1.0e-6) < 1.0e-10;
+
+    // Single-channel (ch == 1, min_imp == 1.0) and max-channel (ch == 65536 vs 65537) boundaries!
+    im_1 := ds_compute_imatrix(sq[0..<1], 64, true, true, true, imp[0..<1]);
+    #assert im_1.status == DsStatus.ok && im_1.channels == 1 && abs(im_1.min_importance - 1.0) < 1.0e-6 && abs(im_1.max_importance - 1.0) < 1.0e-6;
+    sq_max: [65537] f64;
+    imp_max: [65536] f32;
+    #assert ds_compute_imatrix(sq_max[0..<65536], 64, true, true, true, imp_max[..]).status == DsStatus.ok;
+    #assert ds_compute_imatrix(sq_max[..], 64, true, true, true, imp_max[..]).status == DsStatus.shape;
+
+    #assert ds_compute_imatrix(sq[0..<0], 64, true, true, true, imp[..]).status == DsStatus.shape;
+    #assert ds_compute_imatrix(sq[..], 64, true, true, true, imp[0..<3]).status == DsStatus.capacity;
+    #assert ds_compute_imatrix(sq[..], 63, true, true, true, imp[..]).status == DsStatus.imatrix_insufficient_tokens;
+    #assert ds_compute_imatrix(sq[..], 64, false, true, true, imp[..]).status == DsStatus.imatrix_domain_missing;
+    #assert ds_compute_imatrix(sq[..], 64, true, false, true, imp[..]).status == DsStatus.imatrix_domain_missing;
+    #assert ds_compute_imatrix(sq[..], 64, true, true, false, imp[..]).status == DsStatus.imatrix_domain_missing;
+    sq_neg := [4] f64.[1.0, -0.001, 1.0, 1.0];
+    sq_nan := [4] f64.[1.0, nan, 1.0, 1.0];
+    #assert ds_compute_imatrix(sq_neg[..], 64, true, true, true, imp[..]).status == DsStatus.shape;
+    #assert ds_compute_imatrix(sq_nan[..], 64, true, true, true, imp[..]).status == DsStatus.shape;
+
+    // Tiered Desktop GGUF v3 export planner:
+    #assert ds_plan_export_tier(QgTier.invalid, true, true).status == DsStatus.shape;
+    #assert ds_plan_export_tier(QgTier.q4_k_m, true, false).status == DsStatus.stage6_gate_failed;
+    #assert ds_plan_export_tier(QgTier.ud_iq2_xs, false, true).status == DsStatus.tier_requires_imatrix;
+
+    e_iq2 := ds_plan_export_tier(QgTier.ud_iq2_xs, true, true);
+    #assert e_iq2.status == DsStatus.ok && e_iq2.trunk_ggml_type == DS_GGML_IQ2_XS && e_iq2.mtp_ggml_type == DS_GGML_Q4_0 && e_iq2.ple_ggml_type == DS_GGML_IQ4_NL && e_iq2.requires_imatrix && e_iq2.includes_mtp_sidecar && !e_iq2.is_hot_swap_lora;
+
+    e_q4 := ds_plan_export_tier(QgTier.q4_k_m, false, true);
+    #assert e_q4.status == DsStatus.ok && e_q4.trunk_ggml_type == DS_GGML_Q4_K_M && e_q4.mtp_ggml_type == DS_GGML_Q4_K_M && e_q4.ple_ggml_type == DS_GGML_Q5_0 && !e_q4.requires_imatrix && e_q4.includes_mtp_sidecar && !e_q4.is_hot_swap_lora;
+
+    e_q6 := ds_plan_export_tier(QgTier.q6_k, false, true);
+    #assert e_q6.status == DsStatus.ok && e_q6.trunk_ggml_type == DS_GGML_Q6_K && e_q6.mtp_ggml_type == DS_GGML_Q8_0 && e_q6.ple_ggml_type == DS_GGML_Q5_0 && !e_q6.requires_imatrix && e_q6.includes_mtp_sidecar && !e_q6.is_hot_swap_lora;
+
+    e_q8 := ds_plan_export_tier(QgTier.q8_0, false, true);
+    #assert e_q8.status == DsStatus.ok && e_q8.trunk_ggml_type == DS_GGML_Q8_0 && e_q8.mtp_ggml_type == DS_GGML_Q8_0 && e_q8.ple_ggml_type == DS_GGML_Q5_0 && !e_q8.requires_imatrix && e_q8.includes_mtp_sidecar && !e_q8.is_hot_swap_lora;
+
+    e_lora := ds_plan_export_tier(QgTier.moe_lora, false, true);
+    #assert e_lora.status == DsStatus.ok && e_lora.trunk_ggml_type == DS_GGML_BF16 && e_lora.mtp_ggml_type == DS_GGML_BF16 && e_lora.ple_ggml_type == 0 && !e_lora.requires_imatrix && e_lora.is_hot_swap_lora && e_lora.includes_mtp_sidecar;
+}
+
+#forall "4-teacher MOPD domain plans always form an exact probability simplex with non-negative weights" dom_idx: 0..<6, rep_slot: 0..<3, bleed_slot: 0..<3 {
+    doms := [6] DsDomain.[
+        DsDomain.swe_fault_recovery, DsDomain.terminal_devops, DsDomain.coax_systems,
+        DsDomain.general_math, DsDomain.long_context_qsa, DsDomain.multimodal_imrope
+    ];
+    reps := [3] f64.[0.10, 0.125, 0.15];
+    bleeds := [3] f64.[0.0, 0.05, 0.20];
+    pl := ds_plan_domain_teachers(doms[dom_idx], reps[rep_slot], bleeds[bleed_slot]);
+    #assert pl.status == DsStatus.ok;
+    sum_w := 0.0;
+    for i: 0..<4 {
+        #assert pl.weights[i] >= 0.0 && pl.weights[i] <= 1.0;
+        sum_w += pl.weights[i];
+    }
+    #assert abs(sum_w - 1.0) < 1.0e-12;
+    #assert pl.weights[pl.primary_teacher] >= 0.45 - 1.0e-12;
+}

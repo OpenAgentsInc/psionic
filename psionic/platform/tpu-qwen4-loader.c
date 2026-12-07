@@ -2299,3 +2299,433 @@ PtStatus pt_qwen4_load_lora_gguf(const char *gguf_path,
     munmap((void *)map, fsize);
     return PT_OK;
 }
+
+/* ---- #1185 P3: 3-Specialist MoE-LoRA Consolidation, Serve --lora GGUF, & imatrix ---- */
+
+PtStatus pt_qwen4_consolidate_loras(const PtQwen4LoraSet *spec0,
+                                    const PtQwen4LoraSet *spec1,
+                                    const PtQwen4LoraSet *spec2,
+                                    const double mix3[3],
+                                    PtQwen4LoraSet *out_lora,
+                                    char *err_buf,
+                                    size_t err_cap) {
+    if (!spec0 || !spec1 || !spec2 || !mix3 || !out_lora ||
+        !spec0->theta_f32 || !spec1->theta_f32 || !spec2->theta_f32 ||
+        spec0->total_params == 0 ||
+        spec1->total_params != spec0->total_params ||
+        spec2->total_params != spec0->total_params ||
+        spec1->num_pairs != spec0->num_pairs ||
+        spec2->num_pairs != spec0->num_pairs) {
+        q4_err(err_buf, err_cap, "incompatible specialist MoE-LoRA checkpoints in pt_qwen4_consolidate_loras");
+        return PT_ARGUMENT;
+    }
+
+    PtStatus ist = pt_qwen4_lora_init(
+        &spec0->cfg, spec0->r_attn, spec0->alpha_attn,
+        spec0->r_exp, spec0->alpha_exp,
+        spec0->include_routed_3d, spec0->include_mtp, spec0->mtp_only,
+        1ULL, out_lora, err_buf, err_cap
+    );
+    if (ist != PT_OK) return ist;
+    if (out_lora->total_params != spec0->total_params) {
+        pt_qwen4_lora_free(out_lora);
+        q4_err(err_buf, err_cap, "consolidated LoRA parameter count mismatch");
+        return PT_ARGUMENT;
+    }
+
+    coax_rv_f32 v0 = { spec0->theta_f32, (int64_t)spec0->total_params };
+    coax_rv_f32 v1 = { spec1->theta_f32, (int64_t)spec1->total_params };
+    coax_rv_f32 v2 = { spec2->theta_f32, (int64_t)spec2->total_params };
+    coax_rv_f64 vm = { mix3, 3 };
+    coax_v_f32  vo = { out_lora->theta_f32, (int64_t)out_lora->total_params };
+
+    coax_t_DsStatus dst = ds_consolidate_lora_weights(v0, v1, v2, vm, vo);
+    if (dst != COAX_DsStatus_ok) {
+        pt_qwen4_lora_free(out_lora);
+        q4_err(err_buf, err_cap, "ds_consolidate_lora_weights refused mixture (status=%u)", (unsigned)dst);
+        return PT_ARGUMENT;
+    }
+    return PT_OK;
+}
+
+typedef struct {
+    char     name_a[PT_QWEN4_NAME_CAP];
+    char     name_b[PT_QWEN4_NAME_CAP];
+    int64_t  in_cols;
+    int64_t  out_rows;
+    int64_t  rank;
+    float   *a_f32;
+    float   *b_f32;
+} Q4ServeLoraEmitPair;
+
+static void q4_free_serve_emit_pairs(Q4ServeLoraEmitPair *arr, size_t n) {
+    if (!arr) return;
+    for (size_t i = 0; i < n; i++) {
+        free(arr[i].a_f32);
+        free(arr[i].b_f32);
+    }
+    free(arr);
+}
+
+static const PtQwen4LoraPairDesc *q4_find_lora_pair(const PtQwen4LoraSet *lora,
+                                                    uint8_t kind,
+                                                    int32_t layer) {
+    for (size_t i = 0; i < lora->num_pairs; i++) {
+        if (lora->pairs[i].kind == kind && lora->pairs[i].layer == layer) {
+            return &lora->pairs[i];
+        }
+    }
+    return NULL;
+}
+
+static bool q4_is_fused_split_member(uint8_t kind) {
+    return kind == COAX_Q4TensorKind_hc_attn_down ||
+           kind == COAX_Q4TensorKind_hc_attn_inject ||
+           kind == COAX_Q4TensorKind_hc_ffn_down ||
+           kind == COAX_Q4TensorKind_hc_ffn_inject ||
+           kind == COAX_Q4TensorKind_gdn_wqkv ||
+           kind == COAX_Q4TensorKind_gdn_wz ||
+           kind == COAX_Q4TensorKind_gdn_beta ||
+           kind == COAX_Q4TensorKind_gdn_alpha;
+}
+
+PtStatus pt_qwen4_export_serve_lora_gguf(const char *out_gguf_path,
+                                         const PtQwen4LoraSet *lora,
+                                         const char *adapter_name,
+                                         const PtQwen4CheckpointMeta *meta,
+                                         bool export_bf16,
+                                         bool include_mtp,
+                                         char out_sha256_hex65[65],
+                                         char *err_buf,
+                                         size_t err_cap) {
+    if (!out_gguf_path || !lora || !lora->theta_f32 || lora->num_pairs == 0 ||
+        lora->gguf_alpha_attn <= 0.0) {
+        q4_err(err_buf, err_cap, "invalid arguments to pt_qwen4_export_serve_lora_gguf");
+        return PT_ARGUMENT;
+    }
+    if (out_sha256_hex65) out_sha256_hex65[0] = '\0';
+
+    size_t cap = lora->num_pairs;
+    Q4ServeLoraEmitPair *emits = (Q4ServeLoraEmitPair *)calloc(cap, sizeof(Q4ServeLoraEmitPair));
+    if (!emits) return PT_MEMORY;
+    size_t n_emits = 0;
+    const double file_alpha = lora->gguf_alpha_attn;
+
+    for (size_t i = 0; i < lora->num_pairs; i++) {
+        const PtQwen4LoraPairDesc *pd = &lora->pairs[i];
+        if (pd->ndims != 2) continue; /* 3D routed MoE lives in full trunk / TPU adapter */
+        if (!include_mtp && pd->layer >= lora->cfg.n_layer) continue;
+
+        /* Skip second half of split pairs; emitted when visiting first half. */
+        if (pd->kind == COAX_Q4TensorKind_hc_attn_inject ||
+            pd->kind == COAX_Q4TensorKind_hc_ffn_inject ||
+            pd->kind == COAX_Q4TensorKind_gdn_wz ||
+            pd->kind == COAX_Q4TensorKind_gdn_alpha) {
+            continue;
+        }
+
+        if (q4_is_fused_split_member(pd->kind)) {
+            uint8_t second_kind = 0;
+            const char *fused_suffix = NULL;
+            if (pd->kind == COAX_Q4TensorKind_hc_attn_down) {
+                second_kind = COAX_Q4TensorKind_hc_attn_inject;
+                fused_suffix = "hc_attn_down_inject.weight";
+            } else if (pd->kind == COAX_Q4TensorKind_hc_ffn_down) {
+                second_kind = COAX_Q4TensorKind_hc_ffn_inject;
+                fused_suffix = "hc_ffn_down_inject.weight";
+            } else if (pd->kind == COAX_Q4TensorKind_gdn_wqkv) {
+                second_kind = COAX_Q4TensorKind_gdn_wz;
+                fused_suffix = "attn_qkv_gate.weight";
+            } else {
+                second_kind = COAX_Q4TensorKind_gdn_alpha;
+                fused_suffix = "ssm_beta_alpha.weight";
+            }
+            const PtQwen4LoraPairDesc *pd2 = q4_find_lora_pair(lora, second_kind, pd->layer);
+            if (!pd2 || pd2->ndims != 2 || pd->hf_a_dims[1] != pd2->hf_a_dims[1]) {
+                q4_free_serve_emit_pairs(emits, n_emits);
+                q4_err(err_buf, err_cap, "missing matching split LoRA partner for layer %d", (int)pd->layer);
+                return PT_ARGUMENT;
+            }
+            coax_t_DsFusedLoraPlan fp = ds_plan_fused_gguf_lora(
+                pd->rank, pd->hf_b_dims[0], pd->rslora_scale,
+                pd2->rank, pd2->hf_b_dims[0], pd2->rslora_scale,
+                pd->hf_a_dims[1], file_alpha
+            );
+            if (fp.status != COAX_DsStatus_ok) {
+                q4_free_serve_emit_pairs(emits, n_emits);
+                q4_err(err_buf, err_cap, "ds_plan_fused_gguf_lora refused layer %d", (int)pd->layer);
+                return PT_ARGUMENT;
+            }
+
+            Q4ServeLoraEmitPair *dst = &emits[n_emits];
+            snprintf(dst->name_a, sizeof(dst->name_a), "blk.%d.%s.lora_a", (int)pd->layer, fused_suffix);
+            snprintf(dst->name_b, sizeof(dst->name_b), "blk.%d.%s.lora_b", (int)pd->layer, fused_suffix);
+            dst->in_cols = fp.in_cols;
+            dst->out_rows = fp.out_rows;
+            dst->rank = fp.fused_rank;
+
+            size_t a_tot = (size_t)dst->rank * (size_t)dst->in_cols;
+            size_t b_tot = (size_t)dst->out_rows * (size_t)dst->rank;
+            dst->a_f32 = (float *)calloc(a_tot, sizeof(float));
+            dst->b_f32 = (float *)calloc(b_tot, sizeof(float));
+            if (!dst->a_f32 || !dst->b_f32) {
+                q4_free_serve_emit_pairs(emits, n_emits + 1u);
+                return PT_MEMORY;
+            }
+
+            /* A_fused = [A1; A2] */
+            memcpy(dst->a_f32, lora->theta_f32 + pd->offset_a, pd->a_elems * sizeof(float));
+            memcpy(dst->a_f32 + pd->a_elems, lora->theta_f32 + pd2->offset_a, pd2->a_elems * sizeof(float));
+
+            /* B_fused = diag(prescale1 * B1, prescale2 * B2) */
+            const int64_t r1 = pd->rank, r2 = pd2->rank, r_out = fp.fused_rank;
+            const int64_t rows1 = pd->hf_b_dims[0], rows2 = pd2->hf_b_dims[0];
+            const float *b1 = lora->theta_f32 + pd->offset_b;
+            const float *b2 = lora->theta_f32 + pd2->offset_b;
+            for (int64_t o = 0; o < rows1; o++) {
+                float *row_dst = dst->b_f32 + (size_t)(o * r_out);
+                const float *row_src = b1 + (size_t)(o * r1);
+                for (int64_t r = 0; r < r1; r++) {
+                    row_dst[r] = (float)((double)row_src[r] * fp.b_prescale_first);
+                }
+            }
+            for (int64_t o = 0; o < rows2; o++) {
+                float *row_dst = dst->b_f32 + (size_t)((rows1 + o) * r_out + r1);
+                const float *row_src = b2 + (size_t)(o * r2);
+                for (int64_t r = 0; r < r2; r++) {
+                    row_dst[r] = (float)((double)row_src[r] * fp.b_prescale_second);
+                }
+            }
+            n_emits++;
+        } else {
+            Q4ServeLoraEmitPair *dst = &emits[n_emits];
+            snprintf(dst->name_a, sizeof(dst->name_a), "%s", pd->gguf_name_a);
+            snprintf(dst->name_b, sizeof(dst->name_b), "%s", pd->gguf_name_b);
+            dst->in_cols = pd->hf_a_dims[1];
+            dst->out_rows = pd->hf_b_dims[0];
+            dst->rank = pd->rank;
+            dst->a_f32 = (float *)calloc(pd->a_elems, sizeof(float));
+            dst->b_f32 = (float *)calloc(pd->b_elems, sizeof(float));
+            if (!dst->a_f32 || !dst->b_f32) {
+                q4_free_serve_emit_pairs(emits, n_emits + 1u);
+                return PT_MEMORY;
+            }
+            memcpy(dst->a_f32, lora->theta_f32 + pd->offset_a, pd->a_elems * sizeof(float));
+            double b_pre = (pd->rslora_scale * (double)pd->rank) / file_alpha;
+            const float *b_src = lora->theta_f32 + pd->offset_b;
+            for (size_t k = 0; k < pd->b_elems; k++) {
+                dst->b_f32[k] = (float)((double)b_src[k] * b_pre);
+            }
+            n_emits++;
+        }
+    }
+
+    if (n_emits == 0) {
+        q4_free_serve_emit_pairs(emits, n_emits);
+        q4_err(err_buf, err_cap, "zero 2D serve LoRA pairs found for GGUF export");
+        return PT_ARGUMENT;
+    }
+
+    uint64_t n_tensors = (uint64_t)n_emits * 2ULL;
+    uint64_t n_kv = 13ULL;
+    uint32_t ggml_type = export_bf16 ? 30u : 0u;
+    size_t elem_b = export_bf16 ? 2u : 4u;
+
+    if (gi_admit_header(Q4_GGUF_MAGIC, Q4_GGUF_VERSION, (int64_t)n_tensors, (int64_t)n_kv) !=
+        COAX_GgufInspectStatus_ok) {
+        q4_free_serve_emit_pairs(emits, n_emits);
+        q4_err(err_buf, err_cap, "gi_admit_header refused serve LoRA GGUF");
+        return PT_ARGUMENT;
+    }
+
+    Q4ByteBuf bb = { NULL, 0, 0 };
+    const char *nm = (adapter_name && adapter_name[0]) ? adapter_name : "openagents-qwen4-mopd-lora";
+    const char *base_sha = (meta && meta->base_sha256[0])
+        ? meta->base_sha256
+        : "0000000000000000000000000000000000000000000000000000000000000000";
+    uint64_t step_v = (meta && meta->step >= 0) ? (uint64_t)meta->step : 0ULL;
+    uint64_t mver_v = (meta && meta->model_version >= 0) ? (uint64_t)meta->model_version : 0ULL;
+
+    bool ok = q4_bb_u32(&bb, Q4_GGUF_MAGIC) &&
+              q4_bb_u32(&bb, Q4_GGUF_VERSION) &&
+              q4_bb_u64(&bb, n_tensors) &&
+              q4_bb_u64(&bb, n_kv) &&
+              q4_bb_kv_str(&bb, "general.architecture", "qwen4exp") &&
+              q4_bb_kv_str(&bb, "general.type", "adapter") &&
+              q4_bb_kv_str(&bb, "general.name", nm) &&
+              q4_bb_kv_u32(&bb, "general.alignment", Q4_GGUF_ALIGNMENT) &&
+              q4_bb_kv_str(&bb, "adapter.type", "lora") &&
+              q4_bb_kv_f32(&bb, "adapter.lora.alpha", (float)file_alpha) &&
+              q4_bb_kv_f32(&bb, "psionic.lora.alpha_exp", (float)lora->gguf_alpha_exp) &&
+              q4_bb_kv_u32(&bb, "psionic.lora.r_attn", (uint32_t)lora->r_attn) &&
+              q4_bb_kv_u32(&bb, "psionic.lora.r_exp", (uint32_t)lora->r_exp) &&
+              q4_bb_kv_f32(&bb, "psionic.lora.raw_alpha_attn", (float)lora->alpha_attn) &&
+              q4_bb_kv_str(&bb, "psionic.base_sha256", base_sha) &&
+              q4_bb_kv_u64(&bb, "psionic.step", step_v) &&
+              q4_bb_kv_u64(&bb, "psionic.model_version", mver_v);
+    if (!ok) { free(bb.buf); q4_free_serve_emit_pairs(emits, n_emits); return PT_MEMORY; }
+
+    uint64_t rel_off = 0;
+    for (size_t p = 0; p < n_emits; p++) {
+        const Q4ServeLoraEmitPair *ep = &emits[p];
+        int64_t dims_ab[2][2] = {
+            { ep->in_cols, ep->rank },
+            { ep->rank, ep->out_rows }
+        };
+        const char *names_ab[2] = { ep->name_a, ep->name_b };
+        for (int side = 0; side < 2; side++) {
+            size_t elems = (size_t)dims_ab[side][0] * (size_t)dims_ab[side][1];
+            coax_a4_s64 d4 = {{ dims_ab[side][0], dims_ab[side][1], 1, 1 }};
+            int64_t tb = gi_tensor_bytes((int64_t)ggml_type, 2, d4);
+            if (tb <= 0 || (size_t)tb != elems * elem_b) {
+                free(bb.buf); q4_free_serve_emit_pairs(emits, n_emits);
+                q4_err(err_buf, err_cap, "gi_tensor_bytes mismatch on '%s'", names_ab[side]);
+                return PT_ARGUMENT;
+            }
+            if (!q4_bb_str(&bb, names_ab[side]) || !q4_bb_u32(&bb, 2u) ||
+                !q4_bb_u64(&bb, (uint64_t)dims_ab[side][0]) ||
+                !q4_bb_u64(&bb, (uint64_t)dims_ab[side][1]) ||
+                !q4_bb_u32(&bb, ggml_type) || !q4_bb_u64(&bb, rel_off)) {
+                free(bb.buf); q4_free_serve_emit_pairs(emits, n_emits);
+                return PT_MEMORY;
+            }
+            int64_t next_off = gi_align_offset((int64_t)(rel_off + (uint64_t)tb), Q4_GGUF_ALIGNMENT);
+            if (next_off < 0) { free(bb.buf); q4_free_serve_emit_pairs(emits, n_emits); return PT_ARGUMENT; }
+            rel_off = (uint64_t)next_off;
+        }
+    }
+
+    if (!q4_bb_pad_align(&bb, Q4_GGUF_ALIGNMENT)) {
+        free(bb.buf); q4_free_serve_emit_pairs(emits, n_emits); return PT_MEMORY;
+    }
+    size_t data_offset = bb.len;
+
+    for (size_t p = 0; p < n_emits; p++) {
+        const Q4ServeLoraEmitPair *ep = &emits[p];
+        const float *ptrs_ab[2] = { ep->a_f32, ep->b_f32 };
+        size_t elems_ab[2] = {
+            (size_t)ep->rank * (size_t)ep->in_cols,
+            (size_t)ep->out_rows * (size_t)ep->rank
+        };
+        for (int side = 0; side < 2; side++) {
+            size_t elems = elems_ab[side];
+            size_t rel_here = bb.len - data_offset;
+            if (!export_bf16) {
+                if (!q4_bb_append(&bb, ptrs_ab[side], elems * sizeof(float))) {
+                    free(bb.buf); q4_free_serve_emit_pairs(emits, n_emits); return PT_MEMORY;
+                }
+            } else {
+                uint16_t *bf = (uint16_t *)malloc(elems * sizeof(uint16_t));
+                if (!bf) { free(bb.buf); q4_free_serve_emit_pairs(emits, n_emits); return PT_MEMORY; }
+                for (size_t k = 0; k < elems; k++) bf[k] = q4_f32_to_bf16_rne(ptrs_ab[side][k]);
+                bool ap = q4_bb_append(&bb, bf, elems * sizeof(uint16_t));
+                free(bf);
+                if (!ap) { free(bb.buf); q4_free_serve_emit_pairs(emits, n_emits); return PT_MEMORY; }
+            }
+            if (!q4_bb_pad_align(&bb, Q4_GGUF_ALIGNMENT)) {
+                free(bb.buf); q4_free_serve_emit_pairs(emits, n_emits); return PT_MEMORY;
+            }
+            if (gi_admit_tensor_extent((int64_t)data_offset, (int64_t)rel_here,
+                                       (int64_t)(elems * elem_b), (int64_t)bb.len,
+                                       Q4_GGUF_ALIGNMENT) != COAX_GgufInspectStatus_ok) {
+                free(bb.buf); q4_free_serve_emit_pairs(emits, n_emits);
+                q4_err(err_buf, err_cap, "gi_admit_tensor_extent failed during serve LoRA GGUF export");
+                return PT_ARGUMENT;
+            }
+        }
+    }
+
+    q4_free_serve_emit_pairs(emits, n_emits);
+    if (out_sha256_hex65) {
+        (void)q4_sha256_bytes_hex(bb.buf, bb.len, out_sha256_hex65);
+    }
+    bool wr_ok = q4_write_atomic_file(out_gguf_path, bb.buf, bb.len, err_buf, err_cap);
+    free(bb.buf);
+    return wr_ok ? PT_OK : PT_ARGUMENT;
+}
+
+PtStatus pt_qwen4_export_imatrix_gguf(const char *out_gguf_path,
+                                      const char *base_sha256,
+                                      int64_t n_tokens,
+                                      size_t n_entries,
+                                      const char *const *tensor_names,
+                                      const int64_t *channel_counts,
+                                      const float *const *importance_vecs,
+                                      char out_sha256_hex65[65],
+                                      char *err_buf,
+                                      size_t err_cap) {
+    if (!out_gguf_path || n_tokens < 64 || n_entries == 0 ||
+        !tensor_names || !channel_counts || !importance_vecs) {
+        q4_err(err_buf, err_cap, "invalid arguments to pt_qwen4_export_imatrix_gguf");
+        return PT_ARGUMENT;
+    }
+    if (out_sha256_hex65) out_sha256_hex65[0] = '\0';
+
+    uint64_t n_kv = 6ULL;
+    if (gi_admit_header(Q4_GGUF_MAGIC, Q4_GGUF_VERSION, (int64_t)n_entries, (int64_t)n_kv) !=
+        COAX_GgufInspectStatus_ok) {
+        q4_err(err_buf, err_cap, "gi_admit_header refused imatrix GGUF");
+        return PT_ARGUMENT;
+    }
+
+    Q4ByteBuf bb = { NULL, 0, 0 };
+    const char *bsha = (base_sha256 && base_sha256[0])
+        ? base_sha256
+        : "0000000000000000000000000000000000000000000000000000000000000000";
+    bool ok = q4_bb_u32(&bb, Q4_GGUF_MAGIC) &&
+              q4_bb_u32(&bb, Q4_GGUF_VERSION) &&
+              q4_bb_u64(&bb, (uint64_t)n_entries) &&
+              q4_bb_u64(&bb, n_kv) &&
+              q4_bb_kv_str(&bb, "general.architecture", "qwen4exp") &&
+              q4_bb_kv_str(&bb, "general.type", "imatrix") &&
+              q4_bb_kv_str(&bb, "general.name", "openagents-qwen4-imatrix") &&
+              q4_bb_kv_u32(&bb, "general.alignment", Q4_GGUF_ALIGNMENT) &&
+              q4_bb_kv_str(&bb, "psionic.base_sha256", bsha) &&
+              q4_bb_kv_u64(&bb, "imatrix.chunk_count", (uint64_t)n_tokens);
+    if (!ok) { free(bb.buf); return PT_MEMORY; }
+
+    uint64_t rel_off = 0;
+    for (size_t i = 0; i < n_entries; i++) {
+        int64_t ch = channel_counts[i];
+        if (!tensor_names[i] || ch < 1 || !importance_vecs[i]) {
+            free(bb.buf); return PT_ARGUMENT;
+        }
+        coax_a4_s64 d4 = {{ ch, 1, 1, 1 }};
+        int64_t tb = gi_tensor_bytes(0, 1, d4); /* F32 == 0 */
+        if (tb <= 0 || (size_t)tb != (size_t)ch * sizeof(float)) {
+            free(bb.buf); return PT_ARGUMENT;
+        }
+        if (!q4_bb_str(&bb, tensor_names[i]) || !q4_bb_u32(&bb, 1u) ||
+            !q4_bb_u64(&bb, (uint64_t)ch) || !q4_bb_u32(&bb, 0u) ||
+            !q4_bb_u64(&bb, rel_off)) {
+            free(bb.buf); return PT_MEMORY;
+        }
+        int64_t next_off = gi_align_offset((int64_t)(rel_off + (uint64_t)tb), Q4_GGUF_ALIGNMENT);
+        if (next_off < 0) { free(bb.buf); return PT_ARGUMENT; }
+        rel_off = (uint64_t)next_off;
+    }
+
+    if (!q4_bb_pad_align(&bb, Q4_GGUF_ALIGNMENT)) { free(bb.buf); return PT_MEMORY; }
+    size_t data_offset = bb.len;
+
+    for (size_t i = 0; i < n_entries; i++) {
+        size_t nb = (size_t)channel_counts[i] * sizeof(float);
+        size_t rel_here = bb.len - data_offset;
+        if (!q4_bb_append(&bb, importance_vecs[i], nb) ||
+            !q4_bb_pad_align(&bb, Q4_GGUF_ALIGNMENT)) {
+            free(bb.buf); return PT_MEMORY;
+        }
+        if (gi_admit_tensor_extent((int64_t)data_offset, (int64_t)rel_here,
+                                   (int64_t)nb, (int64_t)bb.len,
+                                   Q4_GGUF_ALIGNMENT) != COAX_GgufInspectStatus_ok) {
+            free(bb.buf); return PT_ARGUMENT;
+        }
+    }
+
+    if (out_sha256_hex65) {
+        (void)q4_sha256_bytes_hex(bb.buf, bb.len, out_sha256_hex65);
+    }
+    bool wr_ok = q4_write_atomic_file(out_gguf_path, bb.buf, bb.len, err_buf, err_cap);
+    free(bb.buf);
+    return wr_ok ? PT_OK : PT_ARGUMENT;
+}

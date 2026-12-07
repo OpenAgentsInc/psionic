@@ -513,7 +513,8 @@ static int run_prefix_cache_test(const char *model_path, const char *kernel_path
 }
 
 /* Gate 4: MTP bit-exact greedy invariance & speedup across K = 1..3 vs --no-mtp */
-static int run_mtp_parity_test(const char *model_path, const char *mtp_path, const char *kernel_path, int n_gen) {
+static int run_mtp_parity_test(const char *model_path, const char *mtp_path, const char *kernel_path,
+                               const char *lora_path, float lora_scale, int n_gen) {
     if (n_gen < 128) n_gen = 128;
     Qwen4SessionOpts opts = {0};
     opts.gguf_path = model_path;
@@ -527,6 +528,13 @@ static int run_mtp_parity_test(const char *model_path, const char *mtp_path, con
     if (qwen4_session_open(&opts, &s, err, sizeof(err)) != 0) {
         fprintf(stderr, "mtp-parity open failed: %s\n", err);
         return 1;
+    }
+    if (lora_path && lora_path[0]) {
+        if (qwen4_session_load_lora(s, lora_path, NULL, lora_scale, err, sizeof(err)) != 0) {
+            fprintf(stderr, "mtp-parity load --lora failed: %s\n", err);
+            qwen4_session_close(s);
+            return 1;
+        }
     }
     if (!qwen4_session_mtp_ready(s)) {
         fprintf(stderr, "MTP head not loaded (pass --mtp <mtp-Qwen4-*.gguf>)\n");
@@ -627,6 +635,7 @@ static int run_mtp_parity_test(const char *model_path, const char *mtp_path, con
 
 /* Unified Phase 0/1 JSON benchmark gate (--bench-suite <out.json>) */
 static int run_bench_suite(const char *model_path, const char *mtp_path, const char *kernel_path,
+                           const char *lora_path, float lora_scale,
                            int max_ctx, int draft_k, int no_mtp, int disable_qsa,
                            const char *out_json_path) {
     int eff_k = no_mtp ? 0 : (draft_k > 0 ? draft_k : (mtp_path ? 2 : 0));
@@ -648,6 +657,13 @@ static int run_bench_suite(const char *model_path, const char *mtp_path, const c
     if (qwen4_session_open(&opts, &s, err, sizeof(err)) != 0) {
         fprintf(stderr, "bench-suite open failed: %s\n", err);
         return 1;
+    }
+    if (lora_path && lora_path[0]) {
+        if (qwen4_session_load_lora(s, lora_path, NULL, lora_scale, err, sizeof(err)) != 0) {
+            fprintf(stderr, "bench-suite load --lora failed: %s\n", err);
+            qwen4_session_close(s);
+            return 1;
+        }
     }
     double load_ms = now_ms() - t_open0;
     const Qwen4Tokenizer *tok = qwen4_session_tokenizer(s);
@@ -852,6 +868,240 @@ static int run_bench_suite(const char *model_path, const char *mtp_path, const c
     return 0;
 }
 
+static const char *const k_qz_eval_prompts[64] = {
+    /* 0..15: SWE / C11 / Systems */
+    "Write a C11 function `uint64_t fnv1a_64(const uint8_t *buf, size_t len)` returning the 64-bit FNV-1a digest.",
+    "Write a C11 function `size_t utf8_codepoint_count(const uint8_t *s, size_t n)` validating multi-byte sequences.",
+    "Write a C11 function `bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t *out)` without __uint128_t.",
+    "Write a C11 ring buffer push helper `bool rb_push(uint32_t *buf, size_t cap, size_t *head, size_t *len, uint32_t v)`.",
+    "In a multi-file C repository, `clang -Werror` reports signed/unsigned comparison at `idx < n`. Explain the minimal safe fix.",
+    "Write a C11 function `int cmp_semver(uint32_t maj_a, uint32_t min_a, uint32_t pat_a, uint32_t maj_b, uint32_t min_b, uint32_t pat_b)`.",
+    "Write a C11 function `uint32_t next_pow2_u32(uint32_t x)` returning 1 for 0 and saturating at 0x80000000u.",
+    "Write a C11 binary search `ssize_t lower_bound_i64(const int64_t *a, size_t n, int64_t target)`.",
+    "Write a C11 helper `size_t hex_encode_lower(const uint8_t *src, size_t n, char *dst, size_t dst_cap)`.",
+    "Write a C11 alignment helper `size_t align_up_sz(size_t x, size_t align)` guarding overflow.",
+    "Explain why `realloc(ptr, new_sz)` assigned directly back to `ptr` leaks memory on allocation failure.",
+    "Write a C11 function `uint16_t read_be16(const uint8_t *p)` without unaligned pointer casts.",
+    "Write a C11 bitset helper `void bitset_set(uint64_t *words, size_t bit_idx)`.",
+    "Write a C11 function `size_t trim_ascii_ws(const char *s, size_t n, size_t *out_start)`.",
+    "Write a C11 constant-time byte comparison `int ct_memeq(const uint8_t *a, const uint8_t *b, size_t n)`.",
+    "Write a C11 helper `double ewma_step(double prev, double sample, double alpha)` clamping alpha to [0, 1].",
+    /* 16..31: Terminal / DevOps / CLI / Git */
+    "Give a single POSIX `find` command listing regular `.log` files larger than 10 MiB under `/var/log` without descending into symlinks.",
+    "How do you recover a commit dropped by `git reset --hard` using `git reflog` onto a new branch `rescue`?",
+    "Give an `openssl req` one-liner generating a self-signed SAN certificate for `localhost` and `127.0.0.1` valid for 365 days.",
+    "Write an `awk` command summing the 4th whitespace-delimited column of `/tmp/metrics.txt` while skipping `#` comment lines.",
+    "How do you test an Nginx configuration syntax before reloading the daemon without dropping active connections?",
+    "Give a `git bisect run` workflow command that tests commits with `pytest -q tests/test_parser.py`.",
+    "Write a portable `sed` or `python3 -c` one-liner replacing CRLF line endings with LF in-place on `script.sh`.",
+    "How do you inspect which local process holds TCP port `18095` on Linux and macOS?",
+    "Give a `tar` command creating a deterministic gzipped archive excluding `.git` and macOS extended attributes.",
+    "How do you configure a systemd service unit to restart on non-zero exit with a 2-second backoff?",
+    "Write a bash snippet using `trap` to guarantee a temporary directory created by `mktemp -d` is removed on `EXIT INT TERM`.",
+    "How do you verify the SHA-256 digest of `artifact.gguf` against `SHA256SUMS.txt` on both GNU coreutils and macOS?",
+    "Give a `curl` command sending a JSON POST to `http://127.0.0.1:8093/v1/health` with a 5-second connect and max-time cap.",
+    "How do you stage only lines matching a single hunk in `git` non-interactively using a unified diff patch?",
+    "Write a `jq` filter extracting `.id` from array elements in `items.json` where `.status == \"ready\"`.",
+    "How do you limit `journalctl` output to the last 200 lines of unit `pylon.service` in UTC?",
+    /* 32..47: Coax / Effect-TS / GPU Kernels */
+    "Write a Coax `#authority` function `clamp_bps :: (x: int) -> int` clamping `x` into `[0, 10000]`.",
+    "In Coax, write `safe_ratio :: (num: f64, den: f64) -> f64` returning `0.0` when `den <= 0.0` using `ifx`.",
+    "Write a Coax struct `Span :: struct { start: int; len: int; }` and predicate `span_valid :: (s: Span, cap: int) -> bool`.",
+    "In TypeScript with discriminated unions, write `mapOk<A, B, E>(r: Result<A, E>, f: (a: A) => B): Result<B, E>`.",
+    "Write a pure TypeScript function `chunkArray<T>(xs: readonly T[], size: number): T[][]` handling `size <= 0`.",
+    "In Coax, write `sum_positive :: (xs: [] int) -> int` iterating `0..<xs.count` without outer parentheses on `if` or `for`.",
+    "Explain why GPU RMSNorm kernels accumulate `sum(x_i^2)` in `FP32` even when weights and activations are stored in `BF16`.",
+    "In TypeScript, write a deterministic exponential backoff calculator `backoffMs(attempt: number, baseMs: number, capMs: number): number`.",
+    "Write a Coax predicate `is_hex64 :: (s: string) -> bool` verifying a lowercase 64-character SHA-256 hex digest.",
+    "Explain how `chlo.ragged_dot` routes variable-sized expert token buckets without dense `[E, M, D]` zero padding.",
+    "In TypeScript, implement an immutable `LruMap` lookup helper updating recency order cleanly.",
+    "Write a Coax function `lerp_f64 :: (a: f64, b: f64, t: f64) -> f64` clamping `t` to `[0.0, 1.0]`.",
+    "Explain why multi-token prediction (`blk.40.nextn`) speculative decoding with exact target verification is mathematically lossless at `T=0`.",
+    "In Coax, explain why `#authority` modules require zero surviving mutants under `coax mutate --changed`.",
+    "Write a TypeScript helper `parsePort(raw: string): number | null` accepting integers in `[1, 65535]` with no trailing junk.",
+    "Explain why linear recurrent Gated DeltaNet states must stay in `FP32` across chunk boundaries during `BPTT`.",
+    /* 48..63: General / Math / Science / Reasoning Replay */
+    "Compute the exact derivative of `f(x) = ln(1 + exp(x))` and simplify its limit as `x -> -infinity`.",
+    "A fair coin is tossed 6 times. What is the exact probability of observing at least 5 heads?",
+    "Solve the linear system `2x + 3y = 13` and `5x - y = 7` for `(x, y)`.",
+    "State Bayes' theorem for events `A` and `B` with `P(B) > 0` in one concise paragraph.",
+    "What is the sum of the first 50 positive odd integers? Show the closed-form identity.",
+    "Explain why the square root of 2 is irrational using a short parity proof.",
+    "Compute the eigenvalues of the 2x2 matrix `[[4, 1], [2, 3]]`.",
+    "Explain the difference between phase velocity and group velocity in wave propagation.",
+    "Why does ice float on liquid water near 0 degrees Celsius in terms of hydrogen-bond crystal geometry?",
+    "If a triangle has side lengths 7, 24, and 25, prove whether it is a right triangle and compute its area.",
+    "Summarize how TCP three-way handshake establishes synchronized initial sequence numbers.",
+    "Compute the closed-form sum of the geometric series `sum_{k=0}^{n} r^k` for `r != 1`.",
+    "Explain why quicksort has `O(n log n)` expected comparisons under random pivot selection.",
+    "Convert 225 degrees into exact radians as a simplified fraction of pi.",
+    "What is the Shannon entropy in bits of a discrete distribution `(0.5, 0.25, 0.125, 0.125)`?",
+    "Explain the role of the Jacobian determinant when changing variables in a double integral."
+};
+
+static int run_qz_eval(const char *model_path, const char *kernel_path,
+                       const char *lora_path, const char *lora_ref_path, float lora_scale,
+                       int max_ctx, int disable_qsa, const char *out_json_path) {
+    if (!lora_path || !lora_path[0]) {
+        fprintf(stderr, "--qz-eval requires --lora <cand_lora.gguf>\n");
+        return 2;
+    }
+    Qwen4SessionOpts opts = {0};
+    opts.gguf_path = model_path;
+    opts.kernel_path = kernel_path;
+    opts.mtp_path = NULL;
+    opts.max_ctx = max_ctx > 0 ? max_ctx : 2048;
+    opts.draft_k = 0;
+    opts.disable_qsa = disable_qsa;
+
+    char err[512] = {0};
+    Qwen4Session *s = NULL;
+    if (qwen4_session_open(&opts, &s, err, sizeof(err)) != 0) {
+        fprintf(stderr, "qz-eval open failed: %s\n", err);
+        return 1;
+    }
+    const Qwen4Tokenizer *tok = qwen4_session_tokenizer(s);
+    const size_t n_vocab = (size_t)qwen4_session_vocab_size(s);
+    const size_t n_items = 64u;
+
+    float *ref_lp = (float *)malloc(n_items * n_vocab * sizeof(float));
+    int32_t *ref_top1 = (int32_t *)calloc(n_items, sizeof(int32_t));
+    if (!ref_lp || !ref_top1) {
+        free(ref_lp); free(ref_top1);
+        qwen4_session_close(s);
+        return 1;
+    }
+
+    if (lora_ref_path && lora_ref_path[0]) {
+        if (qwen4_session_load_lora(s, lora_ref_path, NULL, lora_scale, err, sizeof(err)) != 0) {
+            fprintf(stderr, "qz-eval load --lora-ref failed: %s\n", err);
+            free(ref_lp); free(ref_top1);
+            qwen4_session_close(s);
+            return 1;
+        }
+    }
+
+    for (size_t i = 0; i < n_items; i++) {
+        int32_t *pids = NULL;
+        int n_p = 0;
+        if (encode_prompt_tokens(tok, k_qz_eval_prompts[i], 0, 0, &pids, &n_p) != 0) {
+            free(pids); free(ref_lp); free(ref_top1);
+            qwen4_session_close(s);
+            return 1;
+        }
+        qwen4_session_reset(s);
+        if (qwen4_prefill(s, pids, n_p, 1) != 0) {
+            fprintf(stderr, "qz-eval ref prefill failed at %zu: %s\n", i, qwen4_session_error(s));
+            free(pids); free(ref_lp); free(ref_top1);
+            qwen4_session_close(s);
+            return 1;
+        }
+        free(pids);
+        const float *z = qwen4_logits(s);
+        float zmax = z[0];
+        size_t argm = 0;
+        for (size_t v = 1; v < n_vocab; v++) {
+            if (z[v] > zmax) { zmax = z[v]; argm = v; }
+        }
+        double zsum = 0.0;
+        for (size_t v = 0; v < n_vocab; v++) zsum += exp((double)z[v] - (double)zmax);
+        double lse = (double)zmax + log(zsum);
+        float *dst = ref_lp + i * n_vocab;
+        for (size_t v = 0; v < n_vocab; v++) dst[v] = (float)((double)z[v] - lse);
+        ref_top1[i] = (int32_t)argm;
+    }
+
+    qwen4_session_unload_lora(s);
+    if (qwen4_session_load_lora(s, lora_path, NULL, lora_scale, err, sizeof(err)) != 0) {
+        fprintf(stderr, "qz-eval load --lora failed: %s\n", err);
+        free(ref_lp); free(ref_top1);
+        qwen4_session_close(s);
+        return 1;
+    }
+
+    double kl_sum_all = 0.0, kl_sum_gen = 0.0, kl_max_all = 0.0;
+    int top1_eq_all = 0, top1_eq_gen = 0;
+    for (size_t i = 0; i < n_items; i++) {
+        int32_t *pids = NULL;
+        int n_p = 0;
+        if (encode_prompt_tokens(tok, k_qz_eval_prompts[i], 0, 0, &pids, &n_p) != 0) {
+            free(pids); free(ref_lp); free(ref_top1);
+            qwen4_session_close(s);
+            return 1;
+        }
+        qwen4_session_reset(s);
+        if (qwen4_prefill(s, pids, n_p, 1) != 0) {
+            fprintf(stderr, "qz-eval cand prefill failed at %zu: %s\n", i, qwen4_session_error(s));
+            free(pids); free(ref_lp); free(ref_top1);
+            qwen4_session_close(s);
+            return 1;
+        }
+        free(pids);
+        const float *z = qwen4_logits(s);
+        float zmax = z[0];
+        size_t argm = 0;
+        for (size_t v = 1; v < n_vocab; v++) {
+            if (z[v] > zmax) { zmax = z[v]; argm = v; }
+        }
+        double zsum = 0.0;
+        for (size_t v = 0; v < n_vocab; v++) zsum += exp((double)z[v] - (double)zmax);
+        double lse = (double)zmax + log(zsum);
+        const float *rlp = ref_lp + i * n_vocab;
+        double kl_i = 0.0;
+        for (size_t v = 0; v < n_vocab; v++) {
+            double lp_p = (double)rlp[v];
+            if (lp_p < -40.0) continue;
+            double p = exp(lp_p);
+            double lp_q = (double)z[v] - lse;
+            kl_i += p * (lp_p - lp_q);
+        }
+        if (kl_i < 0.0) kl_i = 0.0;
+        kl_sum_all += kl_i;
+        if (kl_i > kl_max_all) kl_max_all = kl_i;
+        if ((int32_t)argm == ref_top1[i]) top1_eq_all++;
+        if (i >= 48u) {
+            kl_sum_gen += kl_i;
+            if ((int32_t)argm == ref_top1[i]) top1_eq_gen++;
+        }
+    }
+
+    free(ref_lp);
+    free(ref_top1);
+    qwen4_session_close(s);
+
+    double kl_mean_all = kl_sum_all / (double)n_items;
+    double top1_all = (double)top1_eq_all / (double)n_items;
+    double kl_mean_gen = kl_sum_gen / 16.0;
+    double top1_gen = (double)top1_eq_gen / 16.0;
+
+    char jbuf[2048];
+    int jlen = snprintf(jbuf, sizeof(jbuf),
+        "{\n"
+        "  \"schema\": \"psionic.qz_eval.v1\",\n"
+        "  \"reference\": \"%s\",\n"
+        "  \"eval_items\": %zu,\n"
+        "  \"kl_nats\": %.8f,\n"
+        "  \"kl_max_nats\": %.8f,\n"
+        "  \"top1_agreement\": %.6f,\n"
+        "  \"top1_matches\": %d,\n"
+        "  \"general_items\": 16,\n"
+        "  \"general_kl_nats\": %.8f,\n"
+        "  \"general_top1_agreement\": %.6f\n"
+        "}\n",
+        (lora_ref_path && lora_ref_path[0]) ? "f32_master_lora" : "stock_base",
+        n_items, kl_mean_all, kl_max_all, top1_all, top1_eq_all,
+        kl_mean_gen, top1_gen);
+
+    if (out_json_path && out_json_path[0] && strcmp(out_json_path, "-") != 0) {
+        FILE *of = fopen(out_json_path, "wb");
+        if (!of) return 1;
+        if (jlen > 0) fwrite(jbuf, 1, (size_t)jlen, of);
+        fclose(of);
+    }
+    if (jlen > 0) fwrite(jbuf, 1, (size_t)jlen, stdout);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *model_path = NULL;
 #ifdef __APPLE__
@@ -861,6 +1111,9 @@ int main(int argc, char **argv) {
 #endif
     const char *mtp_path = NULL;
     const char *mmproj_path = NULL;
+    const char *lora_path = NULL;
+    const char *lora_ref_path = NULL;
+    float lora_scale = 1.0f;
     const char *image_path = NULL;
     const char *prompt = "Hello! Reply in one short sentence.";
     const char *dump_logits_path = NULL;
@@ -885,6 +1138,8 @@ int main(int argc, char **argv) {
     int do_mtp_test = 0;
     int do_bench_suite = 0;
     const char *bench_suite_out = NULL;
+    int do_qz_eval = 0;
+    const char *qz_eval_out = NULL;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -893,6 +1148,9 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--mtp") == 0 && i + 1 < argc) mtp_path = argv[++i];
         else if (strcmp(a, "--no-mtp") == 0) no_mtp = 1;
         else if (strcmp(a, "--mmproj") == 0 && i + 1 < argc) mmproj_path = argv[++i];
+        else if (strcmp(a, "--lora") == 0 && i + 1 < argc) lora_path = argv[++i];
+        else if (strcmp(a, "--lora-ref") == 0 && i + 1 < argc) lora_ref_path = argv[++i];
+        else if (strcmp(a, "--lora-scale") == 0 && i + 1 < argc) lora_scale = (float)atof(argv[++i]);
         else if (strcmp(a, "--image") == 0 && i + 1 < argc) image_path = argv[++i];
         else if (strcmp(a, "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
         else if (strcmp(a, "--ctx-size") == 0 && i + 1 < argc) max_ctx = atoi(argv[++i]);
@@ -918,6 +1176,12 @@ int main(int argc, char **argv) {
             do_bench_suite = 1;
             if (i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0) {
                 bench_suite_out = argv[++i];
+            }
+        }
+        else if (strcmp(a, "--qz-eval") == 0) {
+            do_qz_eval = 1;
+            if (i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0) {
+                qz_eval_out = argv[++i];
             }
         }
         else {
@@ -962,9 +1226,11 @@ int main(int argc, char **argv) {
     if (do_qsa_parity)   return run_qsa_parity_test(model_path, kernel_path, max_ctx);
     if (passkey_ctx > 0) return run_passkey_test(model_path, kernel_path, passkey_ctx);
     if (do_prefix_test)  return run_prefix_cache_test(model_path, kernel_path);
-    if (do_mtp_test)     return run_mtp_parity_test(model_path, mtp_path, kernel_path, n_predict);
-    if (do_bench_suite)  return run_bench_suite(model_path, mtp_path, kernel_path, max_ctx,
-                                                draft_k, no_mtp, disable_qsa, bench_suite_out);
+    if (do_mtp_test)     return run_mtp_parity_test(model_path, mtp_path, kernel_path, lora_path, lora_scale, n_predict);
+    if (do_bench_suite)  return run_bench_suite(model_path, mtp_path, kernel_path, lora_path, lora_scale,
+                                                max_ctx, draft_k, no_mtp, disable_qsa, bench_suite_out);
+    if (do_qz_eval)      return run_qz_eval(model_path, kernel_path, lora_path, lora_ref_path, lora_scale,
+                                            max_ctx, disable_qsa, qz_eval_out);
 
     if (no_mtp) { mtp_path = NULL; draft_k = 0; }
     else if (mtp_path && draft_k == 0) draft_k = 2;
@@ -984,6 +1250,13 @@ int main(int argc, char **argv) {
     if (qwen4_session_open(&opts, &s, err, sizeof(err)) != 0) {
         fprintf(stderr, "qwen4_session_open failed: %s\n", err);
         return 1;
+    }
+    if (lora_path && lora_path[0]) {
+        if (qwen4_session_load_lora(s, lora_path, NULL, lora_scale, err, sizeof(err)) != 0) {
+            fprintf(stderr, "qwen4_session_load_lora failed: %s\n", err);
+            qwen4_session_close(s);
+            return 1;
+        }
     }
     double t_open1 = now_ms();
 
