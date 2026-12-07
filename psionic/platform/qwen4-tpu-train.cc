@@ -2675,10 +2675,11 @@ static PtStatus q4_run_live_tpu_wp_steps(
         const PtQwen4LoraPairDesc &pd = lora.pairs[p];
         if (pd.ndims == 2 && pd.hf_a_dims[0] == (int64_t)RA && pd.hf_a_dims[1] == (int64_t)D &&
             pd.hf_b_dims[0] == (int64_t)HD && pd.hf_b_dims[1] == (int64_t)RA) {
-            if (pd.layer >= 0 && pd.layer < idx.cfg.n_layer) active_dense_pair = (int64_t)p;
-            else if (pd.layer >= idx.cfg.n_layer) active_mtp_pair = (int64_t)p;
+            if (pd.layer == 0 && active_dense_pair < 0) active_dense_pair = (int64_t)p;
+            else if (pd.layer >= idx.cfg.n_layer && active_mtp_pair < 0) active_mtp_pair = (int64_t)p;
         }
-        if (pd.ndims == 3 && pd.layer >= 0 && pd.layer < idx.cfg.n_layer &&
+        if (pd.ndims == 3 && pd.layer == 0 && active_moe_pair < 0 &&
+            pd.kind == COAX_Q4TensorKind_moe_gate_exps &&
             pd.hf_a_dims[1] == lora.r_exp && pd.hf_a_dims[2] == (int64_t)D &&
             pd.hf_b_dims[1] == (int64_t)FF && pd.hf_b_dims[2] == lora.r_exp) {
             active_moe_pair = (int64_t)p;
@@ -2687,6 +2688,7 @@ static PtStatus q4_run_live_tpu_wp_steps(
 
     auto pack_tiled_ab = [&](const PtQwen4LoraPairDesc &pd, float *dst_th, float *dst_m1, float *dst_m2, size_t base_off) {
         const float inv_h = 1.0f / (float)H_cnt;
+        const float sc_b  = (pd.rslora_scale > 0.0) ? (float)pd.rslora_scale : 1.0f;
         for (size_t r = 0; r < RA; r++) {
             for (size_t h = 0; h < H_cnt; h++) {
                 for (size_t d = 0; d < D; d++) {
@@ -2698,12 +2700,15 @@ static PtStatus q4_run_live_tpu_wp_steps(
                 }
             }
         }
-        memcpy(&dst_th[base_off + hc_l_sz], lora.theta_f32 + pd.offset_b, hc_l_sz * sizeof(float));
-        memcpy(&dst_m1[base_off + hc_l_sz], lora.adam_m_f32 + pd.offset_b, hc_l_sz * sizeof(float));
-        memcpy(&dst_m2[base_off + hc_l_sz], lora.adam_v_f32 + pd.offset_b, hc_l_sz * sizeof(float));
+        for (size_t k = 0; k < hc_l_sz; k++) {
+            dst_th[base_off + hc_l_sz + k] = lora.theta_f32[pd.offset_b + k] * sc_b;
+            dst_m1[base_off + hc_l_sz + k] = lora.adam_m_f32[pd.offset_b + k] * sc_b;
+            dst_m2[base_off + hc_l_sz + k] = lora.adam_v_f32[pd.offset_b + k] * (sc_b * sc_b);
+        }
     };
 
     auto unpack_tiled_ab = [&](const PtQwen4LoraPairDesc &pd, const float *src_th, const float *src_m1, const float *src_m2, size_t base_off) {
+        const float inv_sc_b = (pd.rslora_scale > 0.0) ? (float)(1.0 / pd.rslora_scale) : 1.0f;
         for (size_t r = 0; r < RA; r++) {
             for (size_t d = 0; d < D; d++) {
                 float acc_th = 0.0f, acc_m1 = 0.0f, acc_m2 = 0.0f;
@@ -2719,9 +2724,11 @@ static PtStatus q4_run_live_tpu_wp_steps(
                 lora.adam_v_f32[pd.offset_a + dst_i] = acc_m2 * (float)H_cnt;
             }
         }
-        memcpy(lora.theta_f32 + pd.offset_b,  &src_th[base_off + hc_l_sz], hc_l_sz * sizeof(float));
-        memcpy(lora.adam_m_f32 + pd.offset_b, &src_m1[base_off + hc_l_sz], hc_l_sz * sizeof(float));
-        memcpy(lora.adam_v_f32 + pd.offset_b, &src_m2[base_off + hc_l_sz], hc_l_sz * sizeof(float));
+        for (size_t k = 0; k < hc_l_sz; k++) {
+            lora.theta_f32[pd.offset_b + k]  = src_th[base_off + hc_l_sz + k] * inv_sc_b;
+            lora.adam_m_f32[pd.offset_b + k] = src_m1[base_off + hc_l_sz + k] * inv_sc_b;
+            lora.adam_v_f32[pd.offset_b + k] = src_m2[base_off + hc_l_sz + k] * (inv_sc_b * inv_sc_b);
+        }
     };
 
     if (!is_s6) {
@@ -2734,6 +2741,7 @@ static PtStatus q4_run_live_tpu_wp_steps(
         }
         if (active_moe_pair >= 0 && idx.cfg.n_expert == (int64_t)(exec_devs * EL)) {
             const PtQwen4LoraPairDesc &mp = lora.pairs[(size_t)active_moe_pair];
+            const float sc_e = (mp.rslora_scale > 0.0) ? (float)mp.rslora_scale : 1.0f;
             size_t RE = (size_t)lora.r_exp;
             size_t la_sz = EL * D * RE, lb_sz = EL * RE * FF;
             if (la_sz + lb_sz <= ML) {
@@ -2755,7 +2763,9 @@ static PtStatus q4_run_live_tpu_wp_steps(
                         for (size_t k = 0; k < RE; k++) {
                             for (size_t f = 0; f < FF; f++) {
                                 size_t di = la_sz + (e * RE + k) * FF + f, si = f * RE + k;
-                                h_mm[r][di] = sb[si]; h_m1[r][di] = mb[si]; h_m2[r][di] = vb[si];
+                                h_mm[r][di] = sb[si] * sc_e;
+                                h_m1[r][di] = mb[si] * sc_e;
+                                h_m2[r][di] = vb[si] * (sc_e * sc_e);
                             }
                         }
                     }
@@ -3094,6 +3104,7 @@ static PtStatus q4_run_live_tpu_wp_steps(
                 if (st == PT_OK) st = pt_download_buffer(b_m2.dev[r], h_m2.data(), ML * sizeof(float));
                 if (st == PT_OK && active_moe_pair >= 0 && idx.cfg.n_expert == (int64_t)(exec_devs * EL)) {
                     const PtQwen4LoraPairDesc &mp = lora.pairs[(size_t)active_moe_pair];
+                    const float inv_sc_e = (mp.rslora_scale > 0.0) ? (float)(1.0 / mp.rslora_scale) : 1.0f;
                     size_t RE = (size_t)lora.r_exp;
                     size_t la_sz = EL * D * RE, lb_sz = EL * RE * FF;
                     if (la_sz + lb_sz <= ML) {
@@ -3114,7 +3125,9 @@ static PtStatus q4_run_live_tpu_wp_steps(
                             for (size_t k = 0; k < RE; k++) {
                                 for (size_t f = 0; f < FF; f++) {
                                     size_t si = la_sz + (e * RE + k) * FF + f, di = f * RE + k;
-                                    db[di] = h_mm[si]; mb[di] = h_m1[si]; vb[di] = h_m2[si];
+                                    db[di] = h_mm[si] * inv_sc_e;
+                                    mb[di] = h_m1[si] * inv_sc_e;
+                                    vb[di] = h_m2[si] * (inv_sc_e * inv_sc_e);
                                 }
                             }
                         }

@@ -1122,7 +1122,7 @@ static int test_refusals(const char *tmpdir) {
     {
         char path[1024], err[256];
         snprintf(path, sizeof path, "%s/refuse_14.gguf", tmpdir);
-        Qwen4OpenOpts opts = { path, NULL, 0, 1 };
+        Qwen4OpenOpts opts = { path, NULL, 0, 1, 0 };
         Qwen4GGUF g;
         CHECK(qwen4_gguf_open_ex(&opts, &g, err, sizeof err) == QWEN4_ADMIT_OK);
         int32_t r0 = 0;
@@ -1235,7 +1235,7 @@ static int test_real_headers_and_models(const char *headers_dir, const char *mod
 
     /* 1. ggml-org Qwen4-35B-A3B-Q4_K_M header + real Q6_K row dequantization */
     Qwen4GGUF q4;
-    Qwen4OpenOpts opts_q4 = { q4km_path, NULL, 0, 1 };
+    Qwen4OpenOpts opts_q4 = { q4km_path, NULL, 0, 1, 0 };
     CHECK(qwen4_gguf_open_ex(&opts_q4, &q4, err, sizeof err) == QWEN4_ADMIT_OK);
     CHECK(q4.n_shards == 1 && q4.total_tensors == 882);
     CHECK(q4.hp.n_layer == 40 && q4.hp.n_layer_nextn == 0 && q4.hp.n_layer_all == 40);
@@ -1304,7 +1304,7 @@ static int test_real_headers_and_models(const char *headers_dir, const char *mod
 
     /* 2. Unsloth 2-shard UD-IQ2_XS headers + real IQ4_NL PLE row gather from shard 2 prefix */
     const char *shards[2] = { s1_path, s2_path };
-    Qwen4OpenOpts opts_ud = { NULL, shards, 2, 1 };
+    Qwen4OpenOpts opts_ud = { NULL, shards, 2, 1, 0 };
     Qwen4GGUF ud;
     CHECK(qwen4_gguf_open_ex(&opts_ud, &ud, err, sizeof err) == QWEN4_ADMIT_OK);
     CHECK(ud.n_shards == 2 && ud.total_tensors == 912);

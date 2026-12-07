@@ -6,7 +6,7 @@ Execution-verified end-to-end agentic evaluation of local **`Qwen/Qwen4-35B-A3B`
 - **Commit (`HEAD`):** `dc62b4ae` + `Q4C_ERR_CAP = 8` sync (removing `8 KiB` `Q4_MAX_ARG_STR` & `32 KiB` `Q4P_MAX_BODY` stack caps, preserving tool-free `<tool_call>` literals via `QWEN4_PARSE_NO_TOOLS`, and syncing `Q4C_ERR_*` in `qwen4-tokenizer.c` so `seg_cap = 256` grows dynamically past step 18; initial `107846c4` baseline preserved for comparison)
 - **Dataset:** `terminal-bench@2.0` (`laude-institute/terminal-bench-2.git @ 69671fbaac6d67a7ef0dfec016cc38a64ef7a77c`, deterministic 10-task cross-category baseline slice)
 - **Orchestrator:** [`psionic/tools/oa-harbor-opencode.py`](../../tools/oa-harbor-opencode.py) (`--jobs 1 --reasoning-effort high --agent-timeout-multiplier 0.3 --strict-atif-parity`)
-- **Related Docs:** [Post-Training Overview](README.md) · [Shootout Results (`oa_shootout_v1`)](shootout-results.md) · [Desktop-Bench 250 Baseline](desktop-bench-baseline.md) · [`#1183` Sandbox & `pilot-v1` Audit](pilot-v1-audit-and-sandbox-receipt.md) · [Desktop Coding Agent Plan](desktop-coding-agent-plan.md) · [Agentic Harnesses & Scale](agentic-harnesses-and-scale.md)
+- **Related Docs:** [Post-Training Overview](README.md) · [Shootout Results (`oa_shootout_v1`)](shootout-results.md) · [Desktop-Bench 250 Baseline](desktop-bench-baseline.md) · [`#1183` Sandbox & `pilot-v1` Audit](pilot-v1-audit-and-sandbox-receipt.md) · [Live TPU `v6e-8` `MoE-LoRA` Run & Gates `1..5` Verdict (`v1`)](tpu-moe-lora-run-v1.md) · [Desktop Coding Agent Plan](desktop-coding-agent-plan.md) · [Agentic Harnesses & Scale](agentic-harnesses-and-scale.md)
 
 ---
 
