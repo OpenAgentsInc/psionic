@@ -1624,13 +1624,15 @@ static bool q4_build_f32_safetensors_blob(
     return true;
 }
 
-PtStatus pt_qwen4_save_lora_safetensors(const char *ckpt_dir,
-                                        const PtQwen4LoraSet *lora,
-                                        const PtQwen4CheckpointMeta *meta,
-                                        char *err_buf,
-                                        size_t err_cap) {
-    if (!ckpt_dir || !lora || !meta || !lora->theta_f32 || !lora->adam_m_f32 || !lora->adam_v_f32) {
-        q4_err(err_buf, err_cap, "invalid arguments to pt_qwen4_save_lora_safetensors");
+PtStatus pt_qwen4_save_lora_safetensors_ex(const char *ckpt_dir,
+                                           const PtQwen4LoraSet *lora,
+                                           const PtQwen4CheckpointMeta *meta,
+                                           bool save_optimizer,
+                                           char *err_buf,
+                                           size_t err_cap) {
+    if (!ckpt_dir || !lora || !meta || !lora->theta_f32 ||
+        (save_optimizer && (!lora->adam_m_f32 || !lora->adam_v_f32))) {
+        q4_err(err_buf, err_cap, "invalid arguments to pt_qwen4_save_lora_safetensors_ex");
         return PT_ARGUMENT;
     }
     if (q4_mkdir_p(ckpt_dir) != 0) {
@@ -1677,31 +1679,35 @@ PtStatus pt_qwen4_save_lora_safetensors(const char *ckpt_dir,
     free(adap_blob);
     if (!w1) return PT_ARGUMENT;
 
-    /* 2. Write optimizer_adamw.safetensors with flat FP32 theta + AdamW m + AdamW v. */
-    const char *opt_names[3] = { "theta", "adam_m", "adam_v" };
-    int opt_nd[3] = { 1, 1, 1 };
-    int64_t opt_sh[3][4] = {
-        { (int64_t)lora->total_params, 1, 1, 1 },
-        { (int64_t)lora->total_params, 1, 1, 1 },
-        { (int64_t)lora->total_params, 1, 1, 1 }
-    };
-    const float *opt_ptrs[3] = { lora->theta_f32, lora->adam_m_f32, lora->adam_v_f32 };
-    size_t opt_ec[3] = { lora->total_params, lora->total_params, lora->total_params };
-    uint8_t *opt_blob = NULL;
-    size_t opt_len = 0;
-    if (!q4_build_f32_safetensors_blob(3, opt_names, opt_nd, opt_sh, opt_ptrs, opt_ec, &opt_blob, &opt_len)) {
-        return PT_MEMORY;
-    }
+    /* 2. Optionally write optimizer_adamw.safetensors (skipped on --no-save-optimizer). */
     char opt_sha[65] = {0};
-    if (!q4_sha256_bytes_hex(opt_blob, opt_len, opt_sha)) {
-        free(opt_blob);
-        return PT_DEVICE;
-    }
     char opt_path[1088];
     snprintf(opt_path, sizeof(opt_path), "%s/optimizer_adamw.safetensors", ckpt_dir);
-    bool w2 = q4_write_atomic_file(opt_path, opt_blob, opt_len, err_buf, err_cap);
-    free(opt_blob);
-    if (!w2) return PT_ARGUMENT;
+    if (save_optimizer) {
+        const char *opt_names[3] = { "theta", "adam_m", "adam_v" };
+        int opt_nd[3] = { 1, 1, 1 };
+        int64_t opt_sh[3][4] = {
+            { (int64_t)lora->total_params, 1, 1, 1 },
+            { (int64_t)lora->total_params, 1, 1, 1 },
+            { (int64_t)lora->total_params, 1, 1, 1 }
+        };
+        const float *opt_ptrs[3] = { lora->theta_f32, lora->adam_m_f32, lora->adam_v_f32 };
+        size_t opt_ec[3] = { lora->total_params, lora->total_params, lora->total_params };
+        uint8_t *opt_blob = NULL;
+        size_t opt_len = 0;
+        if (!q4_build_f32_safetensors_blob(3, opt_names, opt_nd, opt_sh, opt_ptrs, opt_ec, &opt_blob, &opt_len)) {
+            return PT_MEMORY;
+        }
+        if (!q4_sha256_bytes_hex(opt_blob, opt_len, opt_sha)) {
+            free(opt_blob);
+            return PT_DEVICE;
+        }
+        bool w2 = q4_write_atomic_file(opt_path, opt_blob, opt_len, err_buf, err_cap);
+        free(opt_blob);
+        if (!w2) return PT_ARGUMENT;
+    } else {
+        (void)unlink(opt_path);
+    }
 
     char lora_sha[65] = {0};
     if (pt_qwen4_lora_sha256(lora, lora_sha) != PT_OK) return PT_DEVICE;
@@ -1726,6 +1732,7 @@ PtStatus pt_qwen4_save_lora_safetensors(const char *ckpt_dir,
         "  \"alpha_attn\": %.17g,\n"
         "  \"r_exp\": %d,\n"
         "  \"alpha_exp\": %.17g,\n"
+        "  \"has_optimizer\": %s,\n"
         "  \"base_sha256\": \"%s\",\n"
         "  \"lora_sha256\": \"%s\",\n"
         "  \"opt_sha256\": \"%s\"\n"
@@ -1741,6 +1748,7 @@ PtStatus pt_qwen4_save_lora_safetensors(const char *ckpt_dir,
         lora->alpha_attn,
         (int)lora->r_exp,
         lora->alpha_exp,
+        save_optimizer ? "true" : "false",
         meta->base_sha256[0] ? meta->base_sha256 : "0000000000000000000000000000000000000000000000000000000000000000",
         lora_sha,
         opt_sha
@@ -1750,6 +1758,14 @@ PtStatus pt_qwen4_save_lora_safetensors(const char *ckpt_dir,
     snprintf(man_path, sizeof(man_path), "%s/manifest.json", ckpt_dir);
     if (!q4_write_atomic_file(man_path, man_json, (size_t)mlen, err_buf, err_cap)) return PT_ARGUMENT;
     return PT_OK;
+}
+
+PtStatus pt_qwen4_save_lora_safetensors(const char *ckpt_dir,
+                                        const PtQwen4LoraSet *lora,
+                                        const PtQwen4CheckpointMeta *meta,
+                                        char *err_buf,
+                                        size_t err_cap) {
+    return pt_qwen4_save_lora_safetensors_ex(ckpt_dir, lora, meta, true, err_buf, err_cap);
 }
 
 static bool q4_extract_st_span(const PtQwen4ShardMap *sm, const char *key_name,
@@ -1772,15 +1788,11 @@ static bool q4_extract_st_span(const PtQwen4ShardMap *sm, const char *key_name,
     return true;
 }
 
-PtStatus pt_qwen4_load_lora_safetensors(const char *ckpt_dir,
-                                        PtQwen4LoraSet *inout_lora,
-                                        PtQwen4CheckpointMeta *out_meta,
-                                        char *err_buf,
-                                        size_t err_cap) {
-    if (!ckpt_dir || !inout_lora || !inout_lora->theta_f32 || inout_lora->total_params == 0) {
-        q4_err(err_buf, err_cap, "invalid arguments to pt_qwen4_load_lora_safetensors");
-        return PT_ARGUMENT;
-    }
+static PtStatus q4_parse_checkpoint_manifest(const char *ckpt_dir,
+                                             size_t expected_params,
+                                             PtQwen4CheckpointMeta *out_meta,
+                                             char *err_buf,
+                                             size_t err_cap) {
     char man_path[1088];
     snprintf(man_path, sizeof(man_path), "%s/manifest.json", ckpt_dir);
     FILE *mfp = fopen(man_path, "rb");
@@ -1795,6 +1807,8 @@ PtStatus pt_qwen4_load_lora_safetensors(const char *ckpt_dir,
 
     PtQwen4CheckpointMeta meta;
     memset(&meta, 0, sizeof(meta));
+    meta.has_optimizer = true; /* legacy manifests without has_optimizer saved optimizer_adamw.safetensors */
+    bool saw_has_opt = false;
     uint64_t total_params_man = 0;
     char loss_hex[32] = {0};
 
@@ -1827,6 +1841,15 @@ PtStatus pt_qwen4_load_lora_safetensors(const char *ckpt_dir,
             sc.p = (size_t)(ep - sc.s);
         } else if (strcmp(k, "loss_f64_hex") == 0) {
             if (!q4_js_str(&sc, loss_hex, sizeof(loss_hex))) return PT_ARGUMENT;
+        } else if (strcmp(k, "has_optimizer") == 0) {
+            saw_has_opt = true;
+            if (sc.p + 4u <= sc.n && memcmp(sc.s + sc.p, "true", 4u) == 0) {
+                meta.has_optimizer = true; sc.p += 4u;
+            } else if (sc.p + 5u <= sc.n && memcmp(sc.s + sc.p, "false", 5u) == 0) {
+                meta.has_optimizer = false; sc.p += 5u;
+            } else {
+                return PT_ARGUMENT;
+            }
         } else if (strcmp(k, "base_sha256") == 0) {
             if (!q4_js_str(&sc, meta.base_sha256, sizeof(meta.base_sha256))) return PT_ARGUMENT;
         } else if (strcmp(k, "lora_sha256") == 0) {
@@ -1839,13 +1862,38 @@ PtStatus pt_qwen4_load_lora_safetensors(const char *ckpt_dir,
         q4_js_ws(&sc);
         if (sc.p < sc.n && sc.s[sc.p] == ',') sc.p++;
     }
+    if (!saw_has_opt && meta.opt_sha256[0] == '\0') {
+        meta.has_optimizer = false;
+    }
     if (strlen(loss_hex) == 16u) {
         uint64_t lb = (uint64_t)strtoull(loss_hex, NULL, 16);
         memcpy(&meta.loss, &lb, sizeof(meta.loss));
     }
-    if (total_params_man != inout_lora->total_params) {
+    if (total_params_man != expected_params) {
         q4_err(err_buf, err_cap, "checkpoint total_params=%llu != expected %zu",
-               (unsigned long long)total_params_man, inout_lora->total_params);
+               (unsigned long long)total_params_man, expected_params);
+        return PT_ARGUMENT;
+    }
+    *out_meta = meta;
+    return PT_OK;
+}
+
+PtStatus pt_qwen4_load_lora_safetensors(const char *ckpt_dir,
+                                        PtQwen4LoraSet *inout_lora,
+                                        PtQwen4CheckpointMeta *out_meta,
+                                        char *err_buf,
+                                        size_t err_cap) {
+    if (!ckpt_dir || !inout_lora || !inout_lora->theta_f32 || inout_lora->total_params == 0) {
+        q4_err(err_buf, err_cap, "invalid arguments to pt_qwen4_load_lora_safetensors");
+        return PT_ARGUMENT;
+    }
+    PtQwen4CheckpointMeta meta;
+    PtStatus mst = q4_parse_checkpoint_manifest(ckpt_dir, inout_lora->total_params, &meta, err_buf, err_cap);
+    if (mst != PT_OK) return mst;
+    if (!meta.has_optimizer) {
+        q4_err(err_buf, err_cap,
+               "checkpoint in %s was saved with --no-save-optimizer; optimizer_adamw.safetensors required for --resume",
+               ckpt_dir);
         return PT_ARGUMENT;
     }
 
@@ -1882,6 +1930,45 @@ PtStatus pt_qwen4_load_lora_safetensors(const char *ckpt_dir,
     memcpy(inout_lora->adam_m_f32, p_m,  vec_bytes);
     memcpy(inout_lora->adam_v_f32, p_v,  vec_bytes);
     q4_close_shard_map(&opt_sm);
+    if (out_meta) *out_meta = meta;
+    return PT_OK;
+}
+
+PtStatus pt_qwen4_load_lora_weights_only(const char *ckpt_dir,
+                                         PtQwen4LoraSet *inout_lora,
+                                         PtQwen4CheckpointMeta *out_meta,
+                                         char *err_buf,
+                                         size_t err_cap) {
+    if (!ckpt_dir || !inout_lora || !inout_lora->theta_f32 || inout_lora->total_params == 0) {
+        q4_err(err_buf, err_cap, "invalid arguments to pt_qwen4_load_lora_weights_only");
+        return PT_ARGUMENT;
+    }
+    PtQwen4CheckpointMeta meta;
+    PtStatus mst = q4_parse_checkpoint_manifest(ckpt_dir, inout_lora->total_params, &meta, err_buf, err_cap);
+    if (mst != PT_OK) return mst;
+
+    PtQwen4ShardMap adap_sm;
+    if (!q4_open_shard_map(&adap_sm, ckpt_dir, "adapter_model.safetensors", err_buf, err_cap)) {
+        return PT_ARGUMENT;
+    }
+    size_t vec_bytes = inout_lora->total_params * sizeof(float);
+    if (adap_sm.data_size != vec_bytes) {
+        q4_close_shard_map(&adap_sm);
+        q4_err(err_buf, err_cap, "adapter_model.safetensors payload size=%zu != expected %zu",
+               adap_sm.data_size, vec_bytes);
+        return PT_ARGUMENT;
+    }
+    char got_lora_sha[65] = {0};
+    if (!q4_sha256_bytes_hex(adap_sm.data_base, vec_bytes, got_lora_sha) ||
+        (meta.lora_sha256[0] && strcmp(got_lora_sha, meta.lora_sha256) != 0)) {
+        q4_close_shard_map(&adap_sm);
+        q4_err(err_buf, err_cap, "lora_sha256 mismatch in adapter_model.safetensors (%s)", ckpt_dir);
+        return PT_ARGUMENT;
+    }
+    memcpy(inout_lora->theta_f32, adap_sm.data_base, vec_bytes);
+    if (inout_lora->adam_m_f32) memset(inout_lora->adam_m_f32, 0, vec_bytes);
+    if (inout_lora->adam_v_f32) memset(inout_lora->adam_v_f32, 0, vec_bytes);
+    q4_close_shard_map(&adap_sm);
     if (out_meta) *out_meta = meta;
     return PT_OK;
 }
@@ -2524,6 +2611,34 @@ PtStatus pt_qwen4_export_serve_lora_gguf(const char *out_gguf_path,
         q4_free_serve_emit_pairs(emits, n_emits);
         q4_err(err_buf, err_cap, "zero 2D serve LoRA pairs found for GGUF export");
         return PT_ARGUMENT;
+    }
+
+    /* Prune identically-zero lora_b pairs when at least one pair is trained (0-bit mathematical
+       identity y + 0*(A*x) == y, cutting 2D serve GGUF VRAM footprint from ~980 MiB to < 10 MiB
+       for 16 GB RTX 4080 live hot-swapping). */
+    size_t nz_emits = 0;
+    for (size_t p = 0; p < n_emits; p++) {
+        size_t nb = (size_t)emits[p].out_rows * (size_t)emits[p].rank;
+        for (size_t k = 0; k < nb; k++) {
+            if (emits[p].b_f32[k] != 0.0f) { nz_emits++; break; }
+        }
+    }
+    if (nz_emits > 0 && nz_emits < n_emits) {
+        size_t w_idx = 0;
+        for (size_t p = 0; p < n_emits; p++) {
+            size_t nb = (size_t)emits[p].out_rows * (size_t)emits[p].rank;
+            bool has_nz = false;
+            for (size_t k = 0; k < nb; k++) {
+                if (emits[p].b_f32[k] != 0.0f) { has_nz = true; break; }
+            }
+            if (has_nz) {
+                emits[w_idx++] = emits[p];
+            } else {
+                free(emits[p].a_f32);
+                free(emits[p].b_f32);
+            }
+        }
+        n_emits = w_idx;
     }
 
     uint64_t n_tensors = (uint64_t)n_emits * 2ULL;

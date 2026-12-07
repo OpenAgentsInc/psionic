@@ -11013,11 +11013,38 @@ int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *
     size_t total_w_bytes = 0;
     int has_3d_moe = 0;
     size_t max_moe_ff = 0;
+    int n_nonzero = 0;
+    int *keep_pair = (int *)calloc((size_t)ad.n_pairs, sizeof(int));
+    if (!keep_pair) {
+        free(binds);
+        qwen4_lora_free(&ad);
+        if (err && err_bytes > 0) snprintf(err, err_bytes, "out of memory allocating LoRA filter");
+        return -1;
+    }
+    for (int i = 0; i < ad.n_pairs; i++) {
+        const Qwen4LoraPair *p = &ad.pairs[i];
+        size_t n_exp = (p->ndims == 3) ? (size_t)p->n_experts : 1u;
+        size_t b_cnt = n_exp * (size_t)p->out_dim * (size_t)p->rank_pad;
+        int nz = 0;
+        for (size_t k = 0; k < b_cnt; k++) {
+            if (p->b_pad[k] != 0.0f) { nz = 1; break; }
+        }
+        keep_pair[i] = nz;
+        if (nz) n_nonzero++;
+    }
+    if (n_nonzero == 0 && ad.n_pairs > 0) {
+        /* Preserve 1 sentinel zero-B binding so active_lora_id stays observable on zero-B parity tests */
+        keep_pair[0] = 1;
+        n_nonzero = 1;
+    }
+
+    int out_idx = 0;
     for (int i = 0; i < ad.n_pairs; i++) {
         const Qwen4LoraPair *p = &ad.pairs[i];
         const Q4GpuTensor *tgt = resolve_cuda_lora_target(s, p->target_name);
         if (!tgt || !tgt->present || tgt->cols != p->in_dim || tgt->rows != p->out_dim ||
             (p->ndims == 3 && tgt->depth != p->n_experts)) {
+            free(keep_pair);
             free(binds);
             qwen4_lora_free(&ad);
             if (err && err_bytes > 0) {
@@ -11026,12 +11053,13 @@ int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *
             }
             return -1;
         }
-        binds[i].target = tgt;
-        binds[i].ndims = p->ndims;
-        binds[i].n_experts = p->n_experts;
-        binds[i].in_dim = p->in_dim;
-        binds[i].out_dim = p->out_dim;
-        binds[i].rank_pad = p->rank_pad;
+        if (!keep_pair[i]) continue;
+        binds[out_idx].target = tgt;
+        binds[out_idx].ndims = p->ndims;
+        binds[out_idx].n_experts = p->n_experts;
+        binds[out_idx].in_dim = p->in_dim;
+        binds[out_idx].out_dim = p->out_dim;
+        binds[out_idx].rank_pad = p->rank_pad;
         size_t n_exp = (p->ndims == 3) ? (size_t)p->n_experts : 1u;
         if (p->ndims == 3) {
             has_3d_moe = 1;
@@ -11041,6 +11069,7 @@ int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *
         size_t ab = (n_exp * (size_t)p->rank_pad * (size_t)p->in_dim * sizeof(float) + 255u) & ~(size_t)255u;
         size_t bb = (n_exp * (size_t)p->out_dim * (size_t)p->rank_pad * sizeof(float) + 255u) & ~(size_t)255u;
         total_w_bytes += ab + bb;
+        out_idx++;
     }
 
     size_t r_scr_bytes = (size_t)(Q4_MAX_BATCH * 8) * 256u * sizeof(float);
@@ -11051,6 +11080,7 @@ int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *
     if (pc_alloc(total_w_bytes, &d_w) != PC_OK || pc_alloc(r_scr_bytes, &d_r) != PC_OK) {
         if (d_w) pc_free(d_w);
         if (d_r) pc_free(d_r);
+        free(keep_pair);
         free(binds);
         qwen4_lora_free(&ad);
         if (err && err_bytes > 0) snprintf(err, err_bytes, "CUDA buffer allocation failed for LoRA adapter");
@@ -11058,7 +11088,9 @@ int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *
     }
 
     size_t cur = 0;
+    int up_idx = 0;
     for (int i = 0; i < ad.n_pairs; i++) {
+        if (!keep_pair[i]) continue;
         const Qwen4LoraPair *p = &ad.pairs[i];
         size_t n_exp = (p->ndims == 3) ? (size_t)p->n_experts : 1u;
         size_t a_raw = n_exp * (size_t)p->rank_pad * (size_t)p->in_dim * sizeof(float);
@@ -11067,39 +11099,41 @@ int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *
         size_t b_al = (b_raw + 255u) & ~(size_t)255u;
 
         if (pc_upload(d_w + cur, p->a_pad, a_raw, s->stream) != PC_OK) {
-            pc_free(d_w); pc_free(d_r); free(binds); qwen4_lora_free(&ad);
+            pc_free(d_w); pc_free(d_r); free(keep_pair); free(binds); qwen4_lora_free(&ad);
             if (err && err_bytes > 0) snprintf(err, err_bytes, "CUDA upload failed for LoRA A");
             return -1;
         }
-        binds[i].w_a.dev = d_w + cur;
-        binds[i].w_a.nbytes = a_raw;
-        binds[i].w_a.u16_count = (int64_t)(a_raw / 2u);
-        binds[i].w_a.qtype = QWEN4_GGML_F32;
-        binds[i].w_a.cols = p->in_dim;
-        binds[i].w_a.rows = (int64_t)n_exp * p->rank_pad;
-        binds[i].w_a.depth = 1;
-        binds[i].w_a.row_bytes = (int64_t)p->in_dim * 4;
-        binds[i].w_a.present = 1;
-        binds[i].w_a.aliased = 1;
+        binds[up_idx].w_a.dev = d_w + cur;
+        binds[up_idx].w_a.nbytes = a_raw;
+        binds[up_idx].w_a.u16_count = (int64_t)(a_raw / 2u);
+        binds[up_idx].w_a.qtype = QWEN4_GGML_F32;
+        binds[up_idx].w_a.cols = p->in_dim;
+        binds[up_idx].w_a.rows = (int64_t)n_exp * p->rank_pad;
+        binds[up_idx].w_a.depth = 1;
+        binds[up_idx].w_a.row_bytes = (int64_t)p->in_dim * 4;
+        binds[up_idx].w_a.present = 1;
+        binds[up_idx].w_a.aliased = 1;
         cur += a_al;
 
         if (pc_upload(d_w + cur, p->b_pad, b_raw, s->stream) != PC_OK) {
-            pc_free(d_w); pc_free(d_r); free(binds); qwen4_lora_free(&ad);
+            pc_free(d_w); pc_free(d_r); free(keep_pair); free(binds); qwen4_lora_free(&ad);
             if (err && err_bytes > 0) snprintf(err, err_bytes, "CUDA upload failed for LoRA B");
             return -1;
         }
-        binds[i].w_b.dev = d_w + cur;
-        binds[i].w_b.nbytes = b_raw;
-        binds[i].w_b.u16_count = (int64_t)(b_raw / 2u);
-        binds[i].w_b.qtype = QWEN4_GGML_F32;
-        binds[i].w_b.cols = p->rank_pad;
-        binds[i].w_b.rows = (int64_t)n_exp * p->out_dim;
-        binds[i].w_b.depth = 1;
-        binds[i].w_b.row_bytes = (int64_t)p->rank_pad * 4;
-        binds[i].w_b.present = 1;
-        binds[i].w_b.aliased = 1;
+        binds[up_idx].w_b.dev = d_w + cur;
+        binds[up_idx].w_b.nbytes = b_raw;
+        binds[up_idx].w_b.u16_count = (int64_t)(b_raw / 2u);
+        binds[up_idx].w_b.qtype = QWEN4_GGML_F32;
+        binds[up_idx].w_b.cols = p->rank_pad;
+        binds[up_idx].w_b.rows = (int64_t)n_exp * p->out_dim;
+        binds[up_idx].w_b.depth = 1;
+        binds[up_idx].w_b.row_bytes = (int64_t)p->rank_pad * 4;
+        binds[up_idx].w_b.present = 1;
+        binds[up_idx].w_b.aliased = 1;
         cur += b_al;
+        up_idx++;
     }
+    free(keep_pair);
     (void)pc_sync_stream(s->stream);
 
     qwen4_session_unload_lora(s);
@@ -11109,7 +11143,7 @@ int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *
     s->lora_gpu_bytes = (uint64_t)(total_w_bytes + r_scr_bytes);
     s->allocated_gpu_bytes += s->lora_gpu_bytes;
     s->lora_binds = binds;
-    s->n_lora_binds = ad.n_pairs;
+    s->n_lora_binds = out_idx;
     s->active_lora_scale = scale;
     snprintf(s->active_lora_path, sizeof(s->active_lora_path), "%s", lora_path);
     if (lora_id && lora_id[0]) {

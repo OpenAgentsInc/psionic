@@ -259,6 +259,17 @@ static int load_nvrtc(void) {
     return 1;
 }
 
+#ifdef _MSC_VER
+static __declspec(thread) CUcontext pc_tls_ctx;
+#else
+static __thread CUcontext pc_tls_ctx;
+#endif
+static void pc_ensure_ctx(void) {
+    if (g.ready && g.context && pc_tls_ctx != g.context) {
+        if (g.cuCtxSetCurrent(g.context) == 0) pc_tls_ctx = g.context;
+    }
+}
+
 PcStatus pc_open(PcDeviceInfo *info) {
     if (!g.ready) {
         if (!load_cuda()) return PC_ABSENT;
@@ -268,6 +279,7 @@ PcStatus pc_open(PcDeviceInfo *info) {
         if (check(g.cuDeviceGet(&g.device, 0), "cuDeviceGet")) return PC_DRIVER;
         if (check(g.cuDevicePrimaryCtxRetain(&g.context, g.device), "cuDevicePrimaryCtxRetain")) return PC_DRIVER;
         if (check(g.cuCtxSetCurrent(g.context), "cuCtxSetCurrent")) return PC_DRIVER;
+        pc_tls_ctx = g.context;
         /* 75 and 76: compute capability major and minor. */
         if (check(g.cuDeviceGetAttribute(&g.major, 75, g.device), "cuDeviceGetAttribute")) return PC_DRIVER;
         if (check(g.cuDeviceGetAttribute(&g.minor, 76, g.device), "cuDeviceGetAttribute")) return PC_DRIVER;
@@ -280,6 +292,7 @@ PcStatus pc_open(PcDeviceInfo *info) {
         g.prof_seq = 1;
         g.ready = 1;
     } else if (check(g.cuCtxSetCurrent(g.context), "cuCtxSetCurrent")) return PC_DRIVER;
+    else pc_tls_ctx = g.context;
     if (info) {
         memset(info, 0, sizeof *info);
         info->major = g.major;
@@ -296,6 +309,7 @@ PcStatus pc_open(PcDeviceInfo *info) {
 
 PcStatus pc_memory(size_t *free_bytes, size_t *total_bytes) {
     if (!g.ready) return PC_ABSENT;
+    pc_ensure_ctx();
     return check(g.cuMemGetInfo(free_bytes, total_bytes), "cuMemGetInfo");
 }
 
@@ -403,8 +417,6 @@ static void pc_cache_write(const char *path, const char *ptx, size_t ptx_size) {
     if (rename(tmp, path) != 0) remove(tmp);
 #endif
 }
-
-static void pc_ensure_ctx(void);
 
 static uint16_t pc_rd_u16_le(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
@@ -824,6 +836,7 @@ static const char *pc_lookup_kname(PcKernel kernel) {
 
 PcStatus pc_kernel(PcModule module, const char *name, PcKernel *kernel) {
     if (!g.ready) return PC_ABSENT;
+    pc_ensure_ctx();
     PcStatus st = check(g.cuModuleGetFunction(kernel, module, name), name);
     if (st == PC_OK && kernel && *kernel && name) {
         int slot = -1;
@@ -838,34 +851,71 @@ PcStatus pc_kernel(PcModule module, const char *name, PcKernel *kernel) {
     }
     return st;
 }
-PcStatus pc_unload(PcModule module) { return g.ready ? check(g.cuModuleUnload(module), "cuModuleUnload") : PC_ABSENT; }
+PcStatus pc_unload(PcModule module) {
+    if (!g.ready) return PC_ABSENT;
+    pc_ensure_ctx();
+    return check(g.cuModuleUnload(module), "cuModuleUnload");
+}
 
 PcStatus pc_alloc(size_t bytes, PcBuffer *buffer) {
     if (!g.ready) return PC_ABSENT;
     if (!bytes || !buffer) return PC_ARGUMENT;
+    pc_ensure_ctx();
     return check(g.cuMemAlloc(buffer, bytes), "cuMemAlloc") ? PC_MEMORY : PC_OK;
 }
-PcStatus pc_free(PcBuffer buffer) { return g.ready ? check(g.cuMemFree(buffer), "cuMemFree") : PC_ABSENT; }
+PcStatus pc_free(PcBuffer buffer) {
+    if (!g.ready) return PC_ABSENT;
+    pc_ensure_ctx();
+    return check(g.cuMemFree(buffer), "cuMemFree");
+}
 PcStatus pc_host_alloc(size_t bytes, void **pinned) {
     if (!g.ready) return PC_ABSENT;
+    pc_ensure_ctx();
     return check(g.cuMemAllocHost(pinned, bytes), "cuMemAllocHost") ? PC_MEMORY : PC_OK;
 }
-PcStatus pc_host_free(void *pinned) { return g.ready ? check(g.cuMemFreeHost(pinned), "cuMemFreeHost") : PC_ABSENT; }
+PcStatus pc_host_free(void *pinned) {
+    if (!g.ready) return PC_ABSENT;
+    pc_ensure_ctx();
+    return check(g.cuMemFreeHost(pinned), "cuMemFreeHost");
+}
 PcStatus pc_upload(PcBuffer dst, const void *src, size_t bytes, PcStream stream) {
-    return g.ready ? check(g.cuMemcpyHtoDAsync(dst, src, bytes, stream), "cuMemcpyHtoDAsync") : PC_ABSENT;
+    if (!g.ready) return PC_ABSENT;
+    pc_ensure_ctx();
+    return check(g.cuMemcpyHtoDAsync(dst, src, bytes, stream), "cuMemcpyHtoDAsync");
 }
 PcStatus pc_download(void *dst, PcBuffer src, size_t bytes, PcStream stream) {
-    return g.ready ? check(g.cuMemcpyDtoHAsync(dst, src, bytes, stream), "cuMemcpyDtoHAsync") : PC_ABSENT;
+    if (!g.ready) return PC_ABSENT;
+    pc_ensure_ctx();
+    return check(g.cuMemcpyDtoHAsync(dst, src, bytes, stream), "cuMemcpyDtoHAsync");
 }
 PcStatus pc_fill(PcBuffer dst, uint32_t value, size_t words, PcStream stream) {
-    return g.ready ? check(g.cuMemsetD32Async(dst, value, words, stream), "cuMemsetD32Async") : PC_ABSENT;
+    if (!g.ready) return PC_ABSENT;
+    pc_ensure_ctx();
+    return check(g.cuMemsetD32Async(dst, value, words, stream), "cuMemsetD32Async");
 }
-PcStatus pc_stream(PcStream *stream) { return g.ready ? check(g.cuStreamCreate(stream, 1), "cuStreamCreate") : PC_ABSENT; }
-PcStatus pc_event(PcEvent *event) { return g.ready ? check(g.cuEventCreate(event, 0), "cuEventCreate") : PC_ABSENT; }
-PcStatus pc_record(PcEvent event, PcStream stream) { return g.ready ? check(g.cuEventRecord(event, stream), "cuEventRecord") : PC_ABSENT; }
-PcStatus pc_wait(PcStream stream, PcEvent event) { return g.ready ? check(g.cuStreamWaitEvent(stream, event, 0), "cuStreamWaitEvent") : PC_ABSENT; }
+PcStatus pc_stream(PcStream *stream) {
+    if (!g.ready) return PC_ABSENT;
+    pc_ensure_ctx();
+    return check(g.cuStreamCreate(stream, 1), "cuStreamCreate");
+}
+PcStatus pc_event(PcEvent *event) {
+    if (!g.ready) return PC_ABSENT;
+    pc_ensure_ctx();
+    return check(g.cuEventCreate(event, 0), "cuEventCreate");
+}
+PcStatus pc_record(PcEvent event, PcStream stream) {
+    if (!g.ready) return PC_ABSENT;
+    pc_ensure_ctx();
+    return check(g.cuEventRecord(event, stream), "cuEventRecord");
+}
+PcStatus pc_wait(PcStream stream, PcEvent event) {
+    if (!g.ready) return PC_ABSENT;
+    pc_ensure_ctx();
+    return check(g.cuStreamWaitEvent(stream, event, 0), "cuStreamWaitEvent");
+}
 PcStatus pc_event_seconds(PcEvent start, PcEvent end, double *seconds) {
     if (!g.ready) return PC_ABSENT;
+    pc_ensure_ctx();
     float ms = 0;
     PcStatus s = check(g.cuEventElapsedTime(&ms, start, end), "cuEventElapsedTime");
     if (seconds) *seconds = ms / 1000.0;
@@ -959,6 +1009,7 @@ uint64_t pc_waits(void) { return host_waits; }
 PcStatus pc_sync_stream(PcStream stream) {
     host_waits++;
     if (!g.ready) return PC_ABSENT;
+    pc_ensure_ctx();
     PcStatus st = check(g.cuStreamSynchronize(stream), "cuStreamSynchronize");
     if (st == PC_OK && g.prof_mode > 0) pc_prof_flush();
     return st;
@@ -966,6 +1017,7 @@ PcStatus pc_sync_stream(PcStream stream) {
 PcStatus pc_sync(void) {
     host_waits++;
     if (!g.ready) return PC_ABSENT;
+    pc_ensure_ctx();
     PcStatus st = check(g.cuCtxSynchronize(), "cuCtxSynchronize");
     if (st == PC_OK && g.prof_mode > 0) pc_prof_flush();
     return st;
@@ -990,6 +1042,7 @@ static PcStatus pack(int64_t items,const PcArg *args,int count,PcSlot *slot,void
 
 static PcStatus launch(PcKernel kernel, int64_t items, int64_t threads, int block, const PcArg *args, int count, PcStream stream) {
     if (!g.ready) return PC_ABSENT;
+    pc_ensure_ctx();
     if (!kernel || items < 0 || block < 1 || block > 1024 || count < 0 || count > 30 || (count && !args)) return PC_ARGUMENT;
     if (items == 0) return PC_OK;
     int64_t blocks = (threads + block - 1) / block;
@@ -1043,17 +1096,6 @@ PcStatus pc_launch_groups(PcKernel kernel, int64_t groups, int threads, const Pc
 }
 double pc_seconds(void) { return pc_now(); }
 
-#ifdef _MSC_VER
-static __declspec(thread) CUcontext pc_tls_ctx;
-#else
-static __thread CUcontext pc_tls_ctx;
-#endif
-static void pc_ensure_ctx(void) {
-    if (g.ready && g.context && pc_tls_ctx != g.context) {
-        if (g.cuCtxSetCurrent(g.context) == 0) pc_tls_ctx = g.context;
-    }
-}
-
 /* Parameter values are copied by the driver before these calls return. */
 PcStatus pc_program_create(size_t capacity,PcProgram *out){
     if(!g.ready)return PC_ABSENT;
@@ -1101,8 +1143,16 @@ PcStatus pc_program_free(PcProgram graph){
 }
 
 
-PcStatus pc_destroy_stream(PcStream stream) { return g.ready ? check(g.cuStreamDestroy(stream), "cuStreamDestroy") : PC_ABSENT; }
-PcStatus pc_destroy_event(PcEvent event) { return g.ready ? check(g.cuEventDestroy(event), "cuEventDestroy") : PC_ABSENT; }
+PcStatus pc_destroy_stream(PcStream stream) {
+    if (!g.ready) return PC_ABSENT;
+    pc_ensure_ctx();
+    return check(g.cuStreamDestroy(stream), "cuStreamDestroy");
+}
+PcStatus pc_destroy_event(PcEvent event) {
+    if (!g.ready) return PC_ABSENT;
+    pc_ensure_ctx();
+    return check(g.cuEventDestroy(event), "cuEventDestroy");
+}
 
 /* Record the work issued to `stream` (and to streams that join it through
    events) without running it, then replay the recording as one launch. */

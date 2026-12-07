@@ -79,6 +79,7 @@ struct Qwen4TrainCliConfig {
     std::string adapter_name = "openagents-qwen4-rslora";
     bool export_bf16 = false;
     bool resume = false;
+    bool save_optimizer = true;
 
     PtQwen4Config model_cfg;
     bool has_custom_model_cfg = false;
@@ -2810,7 +2811,8 @@ static PtStatus q4_run_live_tpu_wp_steps(
         cm.data_cursor = data_cursor;
         cm.rng_state = rng_state;
         snprintf(cm.base_sha256, sizeof(cm.base_sha256), "%s", idx.base_sha256);
-        PtStatus cst = pt_qwen4_save_lora_safetensors(cli.checkpoint_dir.c_str(), &lora, &cm, err_buf, sizeof(err_buf));
+        PtStatus cst = pt_qwen4_save_lora_safetensors_ex(
+            cli.checkpoint_dir.c_str(), &lora, &cm, cli.save_optimizer, err_buf, sizeof(err_buf));
         if (cst == PT_OK) last_saved_step = step_val;
         return cst;
     };
@@ -3407,7 +3409,7 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
             );
             if (st == PT_OK) {
                 PtQwen4CheckpointMeta smeta;
-                st = pt_qwen4_load_lora_safetensors(cli.consolidate_ckpts[k].c_str(), &sp[k], &smeta, err_buf, sizeof(err_buf));
+                st = pt_qwen4_load_lora_weights_only(cli.consolidate_ckpts[k].c_str(), &sp[k], &smeta, err_buf, sizeof(err_buf));
             }
             if (st != PT_OK) {
                 for (size_t j = 0; j <= k; j++) pt_qwen4_lora_free(&sp[j]);
@@ -3446,7 +3448,7 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
         );
         PtQwen4CheckpointMeta imeta;
         if (st == PT_OK) {
-            st = pt_qwen4_load_lora_safetensors(cli.init_lora_ckpt.c_str(), &tmp_init, &imeta, err_buf, sizeof(err_buf));
+            st = pt_qwen4_load_lora_weights_only(cli.init_lora_ckpt.c_str(), &tmp_init, &imeta, err_buf, sizeof(err_buf));
         }
         if (st != PT_OK) {
             pt_qwen4_lora_free(&tmp_init);
@@ -3644,7 +3646,8 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
         cm.data_cursor = data_cursor;
         cm.rng_state = rng_state;
         snprintf(cm.base_sha256, sizeof(cm.base_sha256), "%s", idx.base_sha256);
-        PtStatus cst = pt_qwen4_save_lora_safetensors(cli.checkpoint_dir.c_str(), &lora, &cm, err_buf, sizeof(err_buf));
+        PtStatus cst = pt_qwen4_save_lora_safetensors_ex(
+            cli.checkpoint_dir.c_str(), &lora, &cm, cli.save_optimizer, err_buf, sizeof(err_buf));
         if (cst == PT_OK) last_saved_step = step_val;
         return cst;
     };
@@ -4043,6 +4046,7 @@ static void qwen4_tpu_train_usage(FILE *fp) {
         "  --teacher-weight <float>          Simplex weight per --teacher-top128\n"
         "  --mopd-distill forward|reverse|jsd MOPD divergence mode (default: reverse)\n"
         "  --checkpoint-dir <dir>            Atomic safetensors + AdamW Spot checkpoint dir\n"
+        "  --no-save-optimizer               Skip writing 8.5 GB optimizer_adamw.safetensors\n"
         "  --init-lora-ckpt <dir>            Warm-init LoRA theta from prior checkpoint\n"
         "  --consolidate-ckpt <dir>          Specialist checkpoint dir (repeat 3x for MOPD)\n"
         "  --consolidate-weight <float>      Merge weight per --consolidate-ckpt\n"
@@ -4171,6 +4175,8 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             else { fprintf(stderr, "unknown --mopd-distill: %s\n", v); return false; }
         } else if (strcmp(a, "--checkpoint-dir") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.checkpoint_dir = v;
+        } else if (strcmp(a, "--no-save-optimizer") == 0) {
+            cli.save_optimizer = false;
         } else if (strcmp(a, "--init-lora-ckpt") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.init_lora_ckpt = v;
         } else if (strcmp(a, "--consolidate-ckpt") == 0) {

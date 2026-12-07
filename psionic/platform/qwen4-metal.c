@@ -1689,7 +1689,17 @@ typedef struct {
     int                in_dim;
     int                out_dim;
     int                rank_pad;
+    int                is_zero;
 } Q4MetalLoraBind;
+
+static int has_active_metal_2d_lora(const Qwen4Session *s, const Q4GpuWeight *w) {
+    if (!s || s->n_lora_binds <= 0 || !s->lora_binds || !w || !w->present) return 0;
+    const Q4MetalLoraBind *binds = (const Q4MetalLoraBind *)s->lora_binds;
+    for (int i = 0; i < s->n_lora_binds; i++) {
+        if (binds[i].target == w && binds[i].ndims == 2 && !binds[i].is_zero) return 1;
+    }
+    return 0;
+}
 
 static PmStatus q4_launch(Qwen4Session *s, PmBatch b, PmKernel k,
                           int64_t items, int64_t lanes, int64_t block,
@@ -1736,7 +1746,7 @@ static PmStatus encode_linear_raw(Qwen4Session *s, PmBatch b, const Q4GpuWeight 
     const int64_t y_cnt = (int64_t)n_tok * (int64_t)rows;
     const int has_q4s4 = (w->q4s4_buf != NULL && (w->q4s4_byte_off & 15) == 0 && (cols & 255) == 0);
     const int has_q6s4 = (w->q6s4_buf != NULL && (w->q6s4_byte_off & 15) == 0 && (cols & 255) == 0);
-    const int has_q8s4 = (s->n_lora_binds == 0 && w->q8s4_buf != NULL && (w->q8s4_byte_off & 15) == 0 && (cols & 255) == 0);
+    const int has_q8s4 = ((!has_active_metal_2d_lora(s, w) || w->buf == NULL) && w->q8s4_buf != NULL && (w->q8s4_byte_off & 15) == 0 && (cols & 255) == 0);
 
     if (w->type == QWEN4_INTERNAL_Q8S && add == 0) {
         if (n_tok <= 8) {
@@ -2017,7 +2027,7 @@ static PmStatus encode_linear(Qwen4Session *s, PmBatch b, const Q4GpuWeight *w,
 
     const Q4MetalLoraBind *binds = (const Q4MetalLoraBind *)s->lora_binds;
     for (int i = 0; i < s->n_lora_binds; i++) {
-        if (binds[i].target == w && binds[i].ndims == 2) {
+        if (binds[i].target == w && binds[i].ndims == 2 && !binds[i].is_zero) {
             s->lora_in_dispatch = 1;
             pm_barrier(b);
             st = encode_linear_raw(s, b, &binds[i].w_a, x_buf, x_off, s->lora_r_buf, 0, n_tok, 0);
@@ -2060,7 +2070,10 @@ static PmStatus encode_hc_mix(Qwen4Session *s, PmBatch b, int n_tok,
     int in_stride = lowrank;
     int split_inj = 0;
     const Q4GpuWeight *w_dn_q8 = (has_inject && w_down_inject && w_down_inject->present) ? w_down_inject : w_down;
-    int fast_q8s4 = (s->n_lora_binds == 0 && n_tok <= 8 && dim == 2048 && lowrank == 256 && hc == 4 &&
+    const int hc_no_lora = (!has_active_metal_2d_lora(s, w_dn_q8) &&
+                            !has_active_metal_2d_lora(s, w_inject) &&
+                            !has_active_metal_2d_lora(s, w_up));
+    int fast_q8s4 = (hc_no_lora && n_tok <= 8 && dim == 2048 && lowrank == 256 && hc == 4 &&
                      w_dn_q8 && w_dn_q8->present && w_dn_q8->q8s4_buf != NULL && (w_dn_q8->q8s4_byte_off & 15) == 0 &&
                      !(has_inject && (!w_down_inject || !w_down_inject->present)) &&
                      w_up && w_up->present && w_up->q8s4_buf != NULL && (w_up->q8s4_byte_off & 15) == 0);
@@ -2184,7 +2197,7 @@ static PmStatus encode_hc_mix(Qwen4Session *s, PmBatch b, int n_tok,
         pm_barrier(b);
     }
 
-    int fast_q8s_pair = (s->n_lora_binds == 0 && n_tok <= 8 && lowrank == 256 && hc == 4 &&
+    int fast_q8s_pair = (hc_no_lora && n_tok <= 8 && lowrank == 256 && hc == 4 &&
                          w_dn_q8 && w_dn_q8->present && w_dn_q8->type == QWEN4_INTERNAL_Q8S &&
                          !(has_inject && (!w_down_inject || !w_down_inject->present)) &&
                          w_up && w_up->present && w_up->type == QWEN4_INTERNAL_Q8S);
@@ -2238,7 +2251,7 @@ static PmStatus encode_hc_mix(Qwen4Session *s, PmBatch b, int n_tok,
     }
     pm_barrier(b);
 
-    if (s->n_lora_binds == 0 && n_tok <= 8 && lowrank == 256 && hc == 4 && w_up && w_up->present) {
+    if (!has_active_metal_2d_lora(s, w_up) && n_tok <= 8 && lowrank == 256 && hc == 4 && w_up && w_up->present) {
         if (w_up->type == QWEN4_INTERNAL_Q8S) {
             const int emit_q8 = (mixed_out == s->cur_x_buf && mixed_off == 0) ? 1 : 0;
             const int64_t q8_blks = (int64_t)n_tok * (dim / 32);
@@ -2373,8 +2386,12 @@ static PmStatus encode_qsa_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     const float eps = hp->rms_eps;
     PmStatus st;
 
-    const int use_qk_merged = (s->n_lora_binds == 0 && L->attn_qk_merged.present) ? 1 : 0;
-    const int use_ikq_merged = (s->n_lora_binds == 0 && L->indexer_kq_merged.present) ? 1 : 0;
+    const int use_qk_merged = (!has_active_metal_2d_lora(s, &L->attn_q) &&
+                               !has_active_metal_2d_lora(s, &L->attn_k) &&
+                               L->attn_qk_merged.present) ? 1 : 0;
+    const int use_ikq_merged = (!has_active_metal_2d_lora(s, &L->indexer_k_proj) &&
+                                !has_active_metal_2d_lora(s, &L->indexer_q_proj) &&
+                                L->indexer_kq_merged.present) ? 1 : 0;
     const int qg_stride = use_qk_merged ? (n_head * 512 + n_head_kv * 256) : (n_head * 512);
     const int ikq_stride = use_ikq_merged ? 640 : 512;
 
@@ -2578,7 +2595,8 @@ static PmStatus encode_qsa_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
         if (emit_q8) s->attn_q8_ntok = n_tok;
     }
 
-    if (s->n_lora_binds == 0 && n_tok <= 8 && hp->n_embd == 2048 && hp->hc_count == 4 &&
+    if (!has_active_metal_2d_lora(s, &L->attn_output) &&
+        n_tok <= 8 && hp->n_embd == 2048 && hp->hc_count == 4 &&
         s->hc_q8s4_buf != NULL && L->hc_ffn_norm.present &&
         ((L->attn_output.q4s4_buf != NULL && (L->attn_output.q4s4_byte_off & 15) == 0) ||
          (L->attn_output.q6s4_buf != NULL && (L->attn_output.q6s4_byte_off & 15) == 0))) {
@@ -2736,7 +2754,8 @@ static PmStatus encode_gdn_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
         pm_barrier(b);
         if (emit_q8) s->gdn_q8_ntok = n_tok;
 
-        if (s->n_lora_binds == 0 && n_tok <= 8 && s->gguf.hp.n_embd == 2048 && s->gguf.hp.hc_count == 4 &&
+        if (!has_active_metal_2d_lora(s, &L->ssm_out) &&
+            n_tok <= 8 && s->gguf.hp.n_embd == 2048 && s->gguf.hp.hc_count == 4 &&
             s->hc_q8s4_buf != NULL && L->hc_ffn_norm.present &&
             ((L->ssm_out.q4s4_buf != NULL && (L->ssm_out.q4s4_byte_off & 15) == 0) ||
              (L->ssm_out.q6s4_buf != NULL && (L->ssm_out.q6s4_byte_off & 15) == 0))) {
@@ -2940,7 +2959,7 @@ static const Q4MetalLoraBind *find_metal_moe_lora_bind(const Qwen4Session *s, co
     if (!s || s->n_lora_binds <= 0 || !s->lora_binds || !s->lora_r_buf || !w || !w->present) return NULL;
     const Q4MetalLoraBind *binds = (const Q4MetalLoraBind *)s->lora_binds;
     for (int i = 0; i < s->n_lora_binds; i++) {
-        if (binds[i].target == w && binds[i].ndims == 3) return &binds[i];
+        if (binds[i].target == w && binds[i].ndims == 3 && !binds[i].is_zero) return &binds[i];
     }
     return NULL;
 }
@@ -3043,7 +3062,8 @@ static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     int gu_rt = moe_gu_q4s4 ? ((n_ff_exp + 31) / 32) : ((n_ff_exp + 7) / 8);
     int dn_rt = (dim + 15) / 16;
     int fuse_dn_comb_1 = (n_tok == 1 && fast_moe_ok && moe_gu_q4s4 && (moe_dn_q4s4 || moe_dn_q6s4) &&
-                          s->n_lora_binds == 0 && n_used == 8 && dim == 2048 && hc == 4 && s->hc_q8s4_buf != NULL);
+                          !has_moe_lora && !has_active_metal_2d_lora(s, &L->ffn_down_shexp) &&
+                          n_used == 8 && dim == 2048 && hc == 4 && s->hc_q8s4_buf != NULL);
     int fuse_route_gu_1 = (n_tok == 1 && fast_moe_ok && moe_gu_q4s4);
 
     if ((shexp_q4s4 || (fast_moe_ok && moe_gu_q4s4) || w_rt->q8s4_buf != NULL) && s->cur_x_q8_ntok != n_tok) {
@@ -3352,7 +3372,8 @@ static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
         if (st != PM_OK) return st;
         pm_barrier(b);
     } else if (!has_moe_lora && n_tok <= 8 && n_used == 8 &&
-               L->ffn_gate_exps.buf != NULL && L->ffn_up_exps.buf != NULL && L->ffn_down_exps.buf != NULL) {
+               L->ffn_gate_exps.buf != NULL && L->ffn_up_exps.buf != NULL &&
+               L->ffn_down_exps.buf != NULL && s->grids_buf != NULL) {
         /* Fallback universal <=8 path for exotic quantizations */
         PmArg a_rp[16] = {
             arg_i(n_tok), arg_i(dim), arg_i(n_used), arg_i(n_ff_exp), arg_i(dim), arg_f(scale),
@@ -3741,7 +3762,7 @@ static PmStatus encode_moe_layer(Qwen4Session *s, PmBatch b, const Q4LayerGpu *L
     }
 
     /* Wave M5: Fused MoE combine + HC stream injection + optional h_copy + next sublayer's HC RMSNorm! */
-    if (s->n_lora_binds == 0 && n_tok <= 8 && n_used == 8 && dim == 2048 && hc == 4 && s->hc_q8s4_buf != NULL) {
+    if (!has_moe_lora && n_tok <= 8 && n_used == 8 && dim == 2048 && hc == 4 && s->hc_q8s4_buf != NULL) {
         const int do_norm = (opt_next_norm && opt_next_norm->present) ? 1 : 0;
         const int cb_flags = do_norm | ((norm_last_only ? 1 : 0) << 1) | ((copy_h_mode & 3) << 2);
         const int64_t hc_dim = (int64_t)dim * hc;
@@ -3969,7 +3990,8 @@ static int run_mtp_chunk(Qwen4Session *s, const int32_t *tokens, const Qwen4Mrop
     const int dim = (int)hp->n_embd;
     const int hc = (int)hp->hc_count;
     const int hc_dim = dim * hc;
-    const int dv = (use_dvocab_head && s->mtp_dvocab_ready && s->w_mtp_dvocab.present && s->n_lora_binds == 0) ? 1 : 0;
+    const int dv = (use_dvocab_head && s->mtp_dvocab_ready && s->w_mtp_dvocab.present &&
+                    !has_active_metal_2d_lora(s, &s->w_output)) ? 1 : 0;
     s->cur_x_bf16_ntok = 0;
     s->cur_x_q8_ntok = 0;
     s->attn_q8_ntok = 0;
@@ -4802,7 +4824,10 @@ static int run_trunk_chunk(Qwen4Session *s,
         for (int il = (int)hp->n_layer - 1; il >= 0; il--) {
             if (s->layers[il].qsa_slot == s->n_qsa_trunk - 1) { last_qsa_il = il; break; }
         }
-        int ikq_m = (last_qsa_il >= 0 && s->n_lora_binds == 0 && s->layers[last_qsa_il].indexer_kq_merged.present) ? 1 : 0;
+        int ikq_m = (last_qsa_il >= 0 &&
+                     !has_active_metal_2d_lora(s, &s->layers[last_qsa_il].indexer_k_proj) &&
+                     !has_active_metal_2d_lora(s, &s->layers[last_qsa_il].indexer_q_proj) &&
+                     s->layers[last_qsa_il].indexer_kq_merged.present) ? 1 : 0;
         size_t q_off = ikq_m ? ((size_t)(n_tok - 1) * 640u + 128u) : ((size_t)(n_tok - 1) * 512u);
         memcpy(s->qsa[s->n_qsa_trunk - 1].last_q_raw,
                (const float *)pm_contents(s->idx_q_raw) + q_off,
@@ -8339,7 +8364,8 @@ static int run_mtp_chained_gpu(Qwen4Session *s, int32_t current_token, int K_max
     const int hc = (int)hp->hc_count;
     const int hc_dim = dim * hc;
     const int P = s->pos;
-    const int dv = (use_dv && s->mtp_dvocab_ready && s->w_mtp_dvocab.present && s->n_lora_binds == 0) ? 1 : 0;
+    const int dv = (use_dv && s->mtp_dvocab_ready && s->w_mtp_dvocab.present &&
+                    !has_active_metal_2d_lora(s, &s->w_output)) ? 1 : 0;
     const int v_len = dv ? QWEN4_DVOCAB_SIZE : (int)hp->n_vocab;
     const Q4GpuWeight *w_head = dv ? &s->w_mtp_dvocab : &s->w_output;
 
@@ -8893,7 +8919,12 @@ int qwen4_step_mtp(Qwen4Session *s,
 
         int use_dv = should_use_dvocab_head(s, current_token);
         const Q4LayerGpu *Lm = &s->layers[s->gguf.hp.n_layer];
-        const int can_chain_gpu = (greedy && !has_pen && s->n_lora_binds == 0 &&
+        const int mtp_has_moe_lora = (find_metal_moe_lora_bind(s, &Lm->ffn_gate_exps) != NULL ||
+                                      find_metal_moe_lora_bind(s, &Lm->ffn_up_exps) != NULL ||
+                                      find_metal_moe_lora_bind(s, &Lm->ffn_down_exps) != NULL);
+        const int can_chain_gpu = (greedy && !has_pen && !mtp_has_moe_lora &&
+                                   !has_active_metal_2d_lora(s, &Lm->ffn_gate_inp) &&
+                                   !has_active_metal_2d_lora(s, &Lm->ffn_gate_inp_bf16) &&
                                    Lm->ffn_gate_inp_merged.present &&
                                    Lm->ffn_gate_exps.type == QWEN4_GGML_Q4_K &&
                                    Lm->ffn_up_exps.type == QWEN4_GGML_Q4_K &&
@@ -9668,6 +9699,12 @@ int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *
         binds[i].w_a.present = 1;
         cur += a_al;
 
+        size_t b_elems = n_exp * (size_t)p->out_dim * (size_t)p->rank_pad;
+        int b_all_zero = 1;
+        for (size_t bi = 0; bi < b_elems; bi++) {
+            if (p->b_pad[bi] != 0.0f) { b_all_zero = 0; break; }
+        }
+        binds[i].is_zero = b_all_zero;
         memcpy(base + cur, p->b_pad, b_raw);
         binds[i].w_b.buf = w_buf;
         binds[i].w_b.byte_off = (int64_t)cur;

@@ -236,6 +236,7 @@ typedef struct {
     char     base_sha256[65];
     char     lora_sha256[65];
     char     opt_sha256[65];
+    bool     has_optimizer;
 } PtQwen4CheckpointMeta;
 
 void pt_qwen4_35b_a3b_config(PtQwen4Config *cfg, bool enable_mtp);
@@ -293,11 +294,24 @@ PtStatus pt_qwen4_save_lora_safetensors(const char *ckpt_dir,
                                         char *err_buf,
                                         size_t err_cap);
 
+PtStatus pt_qwen4_save_lora_safetensors_ex(const char *ckpt_dir,
+                                           const PtQwen4LoraSet *lora,
+                                           const PtQwen4CheckpointMeta *meta,
+                                           bool save_optimizer,
+                                           char *err_buf,
+                                           size_t err_cap);
+
 PtStatus pt_qwen4_load_lora_safetensors(const char *ckpt_dir,
                                         PtQwen4LoraSet *inout_lora,
                                         PtQwen4CheckpointMeta *out_meta,
                                         char *err_buf,
                                         size_t err_cap);
+
+PtStatus pt_qwen4_load_lora_weights_only(const char *ckpt_dir,
+                                         PtQwen4LoraSet *inout_lora,
+                                         PtQwen4CheckpointMeta *out_meta,
+                                         char *err_buf,
+                                         size_t err_cap);
 
 PtStatus pt_qwen4_export_lora_gguf(const char *out_gguf_path,
                                    const PtQwen4LoraSet *lora,

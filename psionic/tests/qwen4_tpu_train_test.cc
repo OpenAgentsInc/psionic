@@ -1414,12 +1414,26 @@ static void test_suite7_mopd_consolidation_stage6_freeze_serve_lora_and_imatrix(
         c.lr = lr;
         c.init_seed = seed;
         c.checkpoint_dir = ck;
+        c.save_optimizer = false; /* Exercise fast --no-save-optimizer specialist path! */
         c.dump_top128_path = tp;
         Qwen4TrainSummary s;
         CHECK(qwen4_tpu_train_run(c, s) == PT_OK, "spec train failed: %s", s.error.c_str());
-        struct stat st;
+        struct stat st, st_opt, st_adp;
         CHECK(stat(tp.c_str(), &st) == 0 && st.st_size >= (off_t)(32u * sizeof(Qwen4TeacherTop128Record)),
               "expected --dump-top128 output %s", tp.c_str());
+        CHECK(stat((ck + "/adapter_model.safetensors").c_str(), &st_adp) == 0 && st_adp.st_size > 0,
+              "expected adapter_model.safetensors in %s", ck.c_str());
+        CHECK(stat((ck + "/optimizer_adamw.safetensors").c_str(), &st_opt) != 0,
+              "--no-save-optimizer must skip writing optimizer_adamw.safetensors in %s", ck.c_str());
+
+        /* Attempting --resume on a --no-save-optimizer checkpoint must fail closed cleanly! */
+        Qwen4TrainCliConfig c_res = c;
+        c_res.steps = 3;
+        c_res.resume = true;
+        c_res.dump_top128_path.clear();
+        Qwen4TrainSummary s_res;
+        CHECK(qwen4_tpu_train_run(c_res, s_res) == PT_ARGUMENT,
+              "expected --resume to fail closed on --no-save-optimizer checkpoint");
     };
     train_spec(Q4_TRAIN_SFT,  0.020, 101ULL, ck1, tp1);
     train_spec(Q4_TRAIN_GSPO, 0.015, 202ULL, ck2, tp2);
@@ -1448,9 +1462,9 @@ static void test_suite7_mopd_consolidation_stage6_freeze_serve_lora_and_imatrix(
     CHECK(pt_qwen4_lora_init(&cfg, 8, 16.0, 8, 16.0, true, true, false, 1, &l2, err, sizeof(err)) == PT_OK, "l2");
     CHECK(pt_qwen4_lora_init(&cfg, 8, 16.0, 8, 16.0, true, true, false, 1, &l3, err, sizeof(err)) == PT_OK, "l3");
     CHECK(pt_qwen4_lora_init(&cfg, 8, 16.0, 8, 16.0, true, true, false, 1, &l_init, err, sizeof(err)) == PT_OK, "li");
-    CHECK(pt_qwen4_load_lora_safetensors(ck1.c_str(), &l1, nullptr, err, sizeof(err)) == PT_OK, "load1");
-    CHECK(pt_qwen4_load_lora_safetensors(ck2.c_str(), &l2, nullptr, err, sizeof(err)) == PT_OK, "load2");
-    CHECK(pt_qwen4_load_lora_safetensors(ck3.c_str(), &l3, nullptr, err, sizeof(err)) == PT_OK, "load3");
+    CHECK(pt_qwen4_load_lora_weights_only(ck1.c_str(), &l1, nullptr, err, sizeof(err)) == PT_OK, "load1: %s", err);
+    CHECK(pt_qwen4_load_lora_weights_only(ck2.c_str(), &l2, nullptr, err, sizeof(err)) == PT_OK, "load2: %s", err);
+    CHECK(pt_qwen4_load_lora_weights_only(ck3.c_str(), &l3, nullptr, err, sizeof(err)) == PT_OK, "load3: %s", err);
     CHECK(pt_qwen4_load_lora_safetensors(ck_init.c_str(), &l_init, nullptr, err, sizeof(err)) == PT_OK, "load_init");
     for (size_t i = 0; i < l_init.total_params; i++) {
         float exp_v = (float)(0.30 * (double)l1.theta_f32[i] +
@@ -1470,6 +1484,7 @@ static void test_suite7_mopd_consolidation_stage6_freeze_serve_lora_and_imatrix(
         cm.teacher_top128_paths = { tp1, tp2, tp3 };
         cm.teacher_weights = { 0.35, 0.30, 0.35 };
         cm.checkpoint_dir = ck_mopd;
+        cm.save_optimizer = false;
         Qwen4TrainSummary sm;
         CHECK(qwen4_tpu_train_run(cm, sm) == PT_OK, "mopd 3 steps: %s", sm.error.c_str());
         CHECK(sm.step_losses.size() == 3u && sm.step_losses[2] < sm.step_losses[0], "mopd loss descent");
@@ -1523,7 +1538,7 @@ static void test_suite7_mopd_consolidation_stage6_freeze_serve_lora_and_imatrix(
     PtQwen4LoraSet l_mopd, l_s6;
     CHECK(pt_qwen4_lora_init(&cfg, 8, 16.0, 8, 16.0, true, true, false, 1, &l_mopd, err, sizeof(err)) == PT_OK, "lm");
     CHECK(pt_qwen4_lora_init(&cfg, 8, 16.0, 8, 16.0, true, true, false, 1, &l_s6, err, sizeof(err)) == PT_OK, "ls6");
-    CHECK(pt_qwen4_load_lora_safetensors(ck_mopd.c_str(), &l_mopd, nullptr, err, sizeof(err)) == PT_OK, "load_mopd");
+    CHECK(pt_qwen4_load_lora_weights_only(ck_mopd.c_str(), &l_mopd, nullptr, err, sizeof(err)) == PT_OK, "load_mopd: %s", err);
     CHECK(pt_qwen4_load_lora_safetensors(ck_s6.c_str(), &l_s6, nullptr, err, sizeof(err)) == PT_OK, "load_s6");
     float max_mtp_diff = 0.0f;
     for (size_t p = 0; p < l_s6.num_pairs; p++) {
