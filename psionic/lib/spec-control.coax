@@ -1,0 +1,561 @@
+// Authority batch-size-aware online LMS SpeculationController (Issue #1195 / IR3).
+// Generalizes Chapter 102 (draft-length.coax) and Phase 9 (§8.3.2) across live
+// continuous-batching concurrency N in 1..32 and heterogeneous draft sources
+// (none, ngram_lookup, mtp, dspark, dflash2):
+//   - Tracks per-concurrency-bucket EMAs / NLMS estimates of base verify step
+//     time D(N) and marginal per-draft-token verify cost gamma(N).
+//   - Tracks per-source draft overhead T_draft and conditional acceptance EMAs
+//     a_1..a_K updated strictly on conditionally reached draft positions.
+//   - Selects (source, K*) maximizing expected accepted tokens per wall-clock ms:
+//       (1 + sum_{j=1}^K prod_{i=1}^j a_i) / (D(N) + K * gamma(N) + T_draft)
+//     automatically throttling model drafters to K* = 0 when high batch
+//     concurrency saturates MoE/MXU tiles while retaining zero-compute N-gram
+//     lookup whenever profitable.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/spec-control.coax --pkg coax=coax/lib
+//   ./coax/bin/coax mutate psionic/lib/spec-control.coax --pkg coax=coax/lib --root-only
+#authority;
+
+SC_MAX_K :: 8;
+SC_SOURCES :: 5;
+SC_BUCKETS :: 6;
+SC_MAX_CONCURRENCY :: 32;
+SC_MIN_BASE_MS :: 0.05;
+
+ScSource :: enum u8 {
+    none;
+    ngram_lookup;
+    mtp;
+    dspark;
+    dflash2;
+}
+
+ScStatus :: enum u8 {
+    ok;
+    config;
+    concurrency;
+    source;
+    draft_k;
+    timing;
+    probability;
+}
+
+ScConfig :: struct {
+    alpha:f64;
+    ngram_bypass_conf:f64;
+    enabled:[5]bool;
+    max_k:[5]int;
+    init_draft_ms:[5]f64;
+    init_accept:f64;
+    init_base_ms:[6]f64;
+    init_gamma_ms:[6]f64;
+}
+
+ScController :: struct {
+    status:ScStatus;
+    alpha:f64;
+    ngram_bypass_conf:f64;
+    enabled:[5]bool;
+    max_k:[5]int;
+    draft_ms:[5]f64;
+    accept:[40]f64;
+    base_ms:[6]f64;
+    gamma_ms:[6]f64;
+    obs:[6]int;
+}
+
+ScDecision :: struct {
+    status:ScStatus;
+    bucket:int;
+    source:ScSource;
+    k:int;
+    expected_tokens:f64;
+    step_cost_ms:f64;
+    tok_per_ms:f64;
+    batch_tok_per_ms:f64;
+}
+
+sc_test_config :: ()->ScConfig #effects(all) {
+    return ScConfig.{
+        alpha=0.25,
+        ngram_bypass_conf=0.96,
+        enabled=[5]bool.[true,true,true,true,true],
+        max_k=[5]int.[0,6,3,5,8],
+        init_draft_ms=[5]f64.[0.0,0.0,1.5,2.0,2.5],
+        init_accept=0.75,
+        init_base_ms=[6]f64.[10.0,11.0,13.0,17.0,26.0,44.0],
+        init_gamma_ms=[6]f64.[0.5,0.8,1.5,4.0,12.0,28.0]
+    };
+}
+
+#test "concurrency buckets map N in 1..32 and refuse out-of-range concurrency" {
+    #assert sc_bucket(0)== -1 && sc_bucket(-5)== -1 && sc_bucket(33)== -1;
+    #assert sc_bucket(1)==0 && sc_bucket(2)==1;
+    #assert sc_bucket(3)==2 && sc_bucket(4)==2;
+    #assert sc_bucket(5)==3 && sc_bucket(8)==3;
+    #assert sc_bucket(9)==4 && sc_bucket(16)==4;
+    #assert sc_bucket(17)==5 && sc_bucket(32)==5;
+    for tag:0..<8 {#assert sc_source_known(cast(u8)tag)==(tag<5);}
+}
+
+#test "expected tokens, step cost, and high-concurrency throttling keeping profitable ngram_lookup" {
+    tc0:=sc_test_config();
+    #assert tc0.enabled[0] && tc0.max_k[0]==0 && tc0.max_k[1]==6;
+    ctrl:=sc_init(tc0);
+    #assert ctrl.status==ScStatus.ok && ctrl.enabled[0] && ctrl.max_k[0]==0 && ctrl.draft_ms[0]==0.0;
+    a:=[4]f64.[0.75,0.5,0.5,0.25];
+    #assert sc_expected_tokens(a[..],0)==1.0;
+    #assert sc_expected_tokens(a[..],1)==1.75;
+    #assert sc_expected_tokens(a[..],2)==2.125;
+    #assert sc_expected_tokens(a[..],3)==2.3125;
+    #assert sc_step_cost_ms(10.0,1.5,2.0,0)==10.0;
+    #assert sc_step_cost_ms(10.0,1.5,2.0,3)==16.5;
+
+    // At N = 1 (bucket 0: D=10ms, gamma=0.5ms), with no N-gram match available (avail=0),
+    // dspark (max_k=5, T_draft=2.0ms, a_i=0.75) achieves 3.373046875 / 14.5 = 0.23262... tok/ms > dflash2 (0.23028):
+    d1:=sc_choose(ctrl,1,0,0.0);
+    #assert d1.status==ScStatus.ok && d1.bucket==0 && d1.source==ScSource.dspark && d1.k==5;
+    #assert d1.batch_tok_per_ms==d1.tok_per_ms;
+    // Lowering dflash2 draft overhead to 1.75ms makes dflash2 K=7 win (3.68450927734375 / 15.25 = 0.24160...):
+    df_fast:=ctrl;df_fast.draft_ms[4]=1.75;
+    d1_df:=sc_choose(df_fast,1,0,0.0);
+    #assert d1_df.source==ScSource.dflash2 && d1_df.k==7;
+
+    // At N = 12 (bucket 4: D=26ms, gamma=12ms => gamma/D = 0.4615 < a_1 = 0.75):
+    //   - Model drafters with high T_draft and K>=2 lose, while zero-compute ngram_lookup (T_draft=0)
+    //     at K=1 gives 1.75 / 38 = 0.04605 > 1 / 26 = 0.03846 -> ngram_lookup kept!
+    //   - With ngram_avail_k = 0, MTP (T_draft=1.5ms) at K=1 gives 1.75 / 39.5 = 0.04430 > 0.03846,
+    //     whereas at N = 24 (bucket 5: D=44ms, gamma=28ms => 1/44 = 0.022727, K=1 ngram = 1.75/72 = 0.024305,
+    //     K=1 mtp = 1.75/73.5 = 0.023809; and when gamma rises to 36ms, 1.75/80 = 0.021875 < 1/44 => K* = 0!).
+    d12_ng:=sc_choose(ctrl,12,4,0.80);
+    #assert d12_ng.status==ScStatus.ok && d12_ng.bucket==4 && d12_ng.source==ScSource.ngram_lookup && d12_ng.k==2;
+    #assert abs(d12_ng.batch_tok_per_ms-12.0*d12_ng.tok_per_ms)<=0.000000000001;
+
+    // Raise bucket 5 gamma to 34.0ms (so K=1 model drafter 1.75/(44+34+1.5)=0.02201 < 1/44=0.022727,
+    // while zero-compute ngram_lookup 1.75/(44+34)=0.022435 is ALSO < 1/44; at gamma=32.0ms:
+    // ngram K=1 = 1.75/76 = 0.023026 > 1/44 = 0.022727 while mtp K=1 = 1.75/77.5 = 0.02258 < 1/44!).
+    sat:=ctrl;
+    sat.gamma_ms[5]=32.0;
+    d_model_off:=sc_choose(sat,20,0,0.0);
+    #assert d_model_off.status==ScStatus.ok && d_model_off.source==ScSource.none && d_model_off.k==0 && d_model_off.expected_tokens==1.0 && d_model_off.step_cost_ms==44.0;
+    #assert abs(d_model_off.batch_tok_per_ms-20.0/44.0)<=0.000000000001;
+    d_ngram_on:=sc_choose(sat,20,3,0.5);
+    #assert d_ngram_on.status==ScStatus.ok && d_ngram_on.source==ScSource.ngram_lookup && d_ngram_on.k==1;
+
+    // Full saturation (gamma=35.0ms): even zero-compute ngram_lookup throttles cleanly to K* = 0.
+    sat.gamma_ms[5]=35.0;
+    d_all_off:=sc_choose(sat,20,3,0.99);
+    #assert d_all_off.status==ScStatus.ok && d_all_off.source==ScSource.none && d_all_off.k==0;
+}
+
+#test "high-confidence N-gram lookup bypasses model drafters when profitable" {
+    cfg:=sc_test_config();
+    cfg.init_accept=0.5;
+    ctrl:=sc_init(cfg);
+    // Give dflash2 higher historical acceptance (0.95) than ngram_lookup (0.50),
+    // while ngram_lookup still beats K=0 at N=1 (1.5 / 10.5 = 0.1428 > 1/10 = 0.10).
+    for i:0..<8 {ctrl.accept[4*SC_MAX_K+i]=0.95;}
+    low_conf:=sc_choose(ctrl,1,2,0.95);
+    #assert low_conf.source==ScSource.dflash2 && low_conf.k==8;
+    // At exact threshold ngram_conf == 0.96, zero-compute ngram_lookup bypasses model drafters!
+    hi_conf:=sc_choose(ctrl,1,2,0.96);
+    #assert hi_conf.source==ScSource.ngram_lookup && hi_conf.k==2;
+}
+
+#test "online NLMS timing fit and conditional acceptance updates on reached positions only" {
+    cfg:=sc_test_config();
+    cfg.alpha=0.5;
+    cfg.init_accept=0.5;
+    ctrl:=sc_init(cfg);
+
+    // 1. K=0 step at N=4 (bucket 2, init D=13, gamma=1.5) with verify_ms=17:
+    //    err = 4, step = 0.5 / 1 = 0.5 -> D' = 15.0, gamma' = 1.5 (unchanged), draft_ms[0] stays 0.0.
+    ctrl=sc_observe(ctrl,4,ScSource.none,0,0,17.0,2.0);
+    #assert ctrl.status==ScStatus.ok && ctrl.base_ms[2]==15.0 && ctrl.gamma_ms[2]==1.5 && ctrl.obs[2]==1 && ctrl.draft_ms[0]==0.0;
+
+    // 2. K=3 dspark step at N=4: pred = 15 + 3*1.5 = 19.5. Observe verify_ms=29.5, draft_ms=4.0, accepted_k=1:
+    //    err = 10.0, step = 0.5 / (1 + 9) = 0.05 -> D' = 15.5, gamma' = 1.5 + 0.05*3*10 = 3.0.
+    //    draft_ms[3] = 0.5*2.0 + 0.5*4.0 = 3.0.
+    //    accept[3, 0] (accepted): 0.5*0.5 + 0.5 = 0.75.
+    //    accept[3, 1] (reached & rejected): 0.5*0.5 = 0.25.
+    //    accept[3, 2] (NOT reached): stays 0.5!
+    ctrl=sc_observe_raw(ctrl,4,3,3,1,29.5,4.0);
+    #assert ctrl.status==ScStatus.ok && ctrl.obs[2]==2;
+    #assert abs(ctrl.base_ms[2]-15.5)<=0.000000000001 && abs(ctrl.gamma_ms[2]-3.0)<=0.000000000001;
+    #assert ctrl.draft_ms[3]==3.0;
+    #assert ctrl.accept[3*SC_MAX_K+0]==0.75 && ctrl.accept[3*SC_MAX_K+1]==0.25 && ctrl.accept[3*SC_MAX_K+2]==0.5;
+
+    // 3. ngram_lookup (si=1) observation updates accept[1, 0..1] without touching accept[0, 7]:
+    ctrl=sc_observe(ctrl,1,ScSource.ngram_lookup,3,1,11.5,0.25);
+    #assert ctrl.draft_ms[1]==0.125 && ctrl.accept[1*SC_MAX_K+0]==0.75 && ctrl.accept[1*SC_MAX_K+1]==0.25 && ctrl.accept[7]==0.0;
+
+    // 4. All K=2 drafts accepted: positions 0 and 1 both increase; position 2 untouched.
+    ctrl=sc_observe(ctrl,4,ScSource.dspark,2,2,21.5,3.0);
+    #assert ctrl.accept[3*SC_MAX_K+0]==0.875 && ctrl.accept[3*SC_MAX_K+1]==0.625 && ctrl.accept[3*SC_MAX_K+2]==0.5;
+
+    // 4. Clamping floors when noisy spike pushes D < SC_MIN_BASE_MS or gamma < 0.
+    c2:=sc_init(cfg);
+    c2.alpha=1.0;
+    c2.base_ms[0]=1.0;
+    c2.gamma_ms[0]=0.1;
+    c2=sc_observe(c2,1,ScSource.mtp,1,0,0.01,0.0);
+    #assert c2.status==ScStatus.ok && c2.gamma_ms[0]==0.0 && c2.base_ms[0]>0.0;
+    c3:=sc_init(cfg);
+    c3.alpha=1.0;
+    c3.base_ms[0]=0.1;
+    c3=sc_observe(c3,1,ScSource.none,0,0,0.01,0.0);
+    #assert c3.status==ScStatus.ok && c3.base_ms[0]==SC_MIN_BASE_MS;
+}
+
+#test "config, choose, and observe validation refusals are exhaustive" {
+    base:=sc_test_config();
+    zero:=0.0;
+    nan:=zero/zero;
+    inf:=1.0/zero;
+
+    x:=base;x.alpha=0.0;#assert sc_init(x).status==ScStatus.config;
+    x=base;x.alpha=1.0;#assert sc_init(x).status==ScStatus.ok;
+    x=base;x.alpha=1.01;#assert sc_init(x).status==ScStatus.config;
+    x=base;x.alpha=nan;#assert sc_init(x).status==ScStatus.config;
+
+    x=base;x.ngram_bypass_conf=0.0;#assert sc_init(x).status==ScStatus.config;
+    x=base;x.ngram_bypass_conf=1.0;#assert sc_init(x).status==ScStatus.ok;
+    x=base;x.ngram_bypass_conf=1.01;#assert sc_init(x).status==ScStatus.config;
+
+    x=base;x.init_accept=0.0;#assert sc_init(x).status==ScStatus.ok;
+    x=base;x.init_accept=1.0;#assert sc_init(x).status==ScStatus.ok;
+    x=base;x.init_accept=-0.01;#assert sc_init(x).status==ScStatus.probability;
+    x=base;x.init_accept=1.01;#assert sc_init(x).status==ScStatus.probability;
+    x=base;x.init_accept=nan;#assert sc_init(x).status==ScStatus.probability;
+
+    // Disabled source ignores max_k/draft_ms and sets them to 0 in controller.
+    x=base;x.enabled[2]=false;x.max_k[2]=0;x.init_draft_ms[2]=-5.0;
+    dis:=sc_init(x);
+    #assert dis.status==ScStatus.ok && !dis.enabled[2] && dis.max_k[2]==0 && dis.draft_ms[2]==0.0;
+
+    x=base;x.max_k[2]=0;#assert sc_init(x).status==ScStatus.draft_k;
+    x=base;x.max_k[2]=1;#assert sc_init(x).status==ScStatus.ok;
+    x=base;x.max_k[2]=SC_MAX_K;#assert sc_init(x).status==ScStatus.ok;
+    x=base;x.max_k[2]=SC_MAX_K+1;#assert sc_init(x).status==ScStatus.draft_k;
+
+    x=base;x.init_draft_ms[2]=-0.01;#assert sc_init(x).status==ScStatus.timing;
+    x=base;x.init_draft_ms[2]=inf;#assert sc_init(x).status==ScStatus.timing;
+    x=base;x.init_base_ms[3]=0.0;#assert sc_init(x).status==ScStatus.timing;
+    x=base;x.init_base_ms[3]=inf;#assert sc_init(x).status==ScStatus.timing;
+    x=base;x.init_gamma_ms[3]=0.0;#assert sc_init(x).status==ScStatus.ok;
+    x=base;x.init_gamma_ms[3]=-0.01;#assert sc_init(x).status==ScStatus.timing;
+    x=base;x.init_gamma_ms[3]=inf;#assert sc_init(x).status==ScStatus.timing;
+
+    ctrl:=sc_init(base);
+    bad_ctrl:=ctrl;bad_ctrl.status=ScStatus.config;
+    #assert sc_choose(bad_ctrl,1,0,0.0).status==ScStatus.config;
+    #assert sc_choose(ctrl,0,0,0.0).status==ScStatus.concurrency;
+    #assert sc_choose(ctrl,33,0,0.0).status==ScStatus.concurrency;
+    #assert sc_choose(ctrl,1,-1,0.0).status==ScStatus.draft_k;
+    #assert sc_choose(ctrl,1,SC_MAX_K+1,0.0).status==ScStatus.draft_k;
+    #assert sc_choose(ctrl,1,SC_MAX_K,0.0).status==ScStatus.ok;
+    #assert sc_choose(ctrl,1,0,-0.1).status==ScStatus.probability;
+    #assert sc_choose(ctrl,1,0,1.1).status==ScStatus.probability;
+
+    // Ties keep smaller K and earlier source (none at K=0 wins exact tie).
+    tie_cfg:=base;
+    tie_cfg.enabled=[5]bool.[true,true,false,false,false];
+    tie_cfg.max_k[1]=2;
+    tie_cfg.init_draft_ms[1]=0.0;
+    tie_cfg.init_accept=1.0;
+    tie_cfg.init_base_ms[0]=10.0;
+    tie_cfg.init_gamma_ms[0]=10.0; // E(1)=2, cost=20 -> 0.1 == 1/10!
+    tc:=sc_init(tie_cfg);
+    #assert sc_choose(tc,1,2,0.5).k==0 && sc_choose(tc,1,2,0.5).source==ScSource.none;
+
+    // Observe refusals.
+    #assert sc_observe(bad_ctrl,1,ScSource.none,0,0,10.0,0.0).status==ScStatus.config;
+    #assert sc_observe(ctrl,0,ScSource.none,0,0,10.0,0.0).status==ScStatus.concurrency;
+    #assert sc_observe_raw(ctrl,1,5,1,0,10.0,0.0).status==ScStatus.source;
+    #assert sc_observe(ctrl,1,ScSource.none,1,0,10.0,0.0).status==ScStatus.source;
+    #assert sc_observe(ctrl,1,ScSource.mtp,0,0,10.0,0.0).status==ScStatus.source;
+    #assert sc_observe(dis,1,ScSource.mtp,1,0,10.0,0.0).status==ScStatus.source;
+    #assert sc_observe(ctrl,1,ScSource.mtp,4,0,10.0,0.0).status==ScStatus.source; // max_k[2] == 3
+    #assert sc_observe(ctrl,1,ScSource.mtp,3,3,10.0,0.0).status==ScStatus.ok;
+    #assert sc_observe(ctrl,1,ScSource.dflash2,-1,0,10.0,0.0).status==ScStatus.draft_k;
+    #assert sc_observe(ctrl,1,ScSource.dflash2,9,0,10.0,0.0).status==ScStatus.draft_k;
+    #assert sc_observe(ctrl,1,ScSource.dflash2,8,8,10.0,0.0).status==ScStatus.ok;
+    #assert sc_observe(ctrl,1,ScSource.mtp,2,-1,10.0,0.0).status==ScStatus.draft_k;
+    #assert sc_observe(ctrl,1,ScSource.mtp,2,3,10.0,0.0).status==ScStatus.draft_k;
+    #assert sc_observe(ctrl,1,ScSource.none,0,0,0.0,0.0).status==ScStatus.timing;
+    #assert sc_observe(ctrl,1,ScSource.none,0,0,inf,0.0).status==ScStatus.timing;
+    #assert sc_observe(ctrl,1,ScSource.mtp,1,0,10.0,-0.01).status==ScStatus.timing;
+    #assert sc_observe(ctrl,1,ScSource.mtp,1,0,10.0,inf).status==ScStatus.timing;
+
+    #assert sc_source_name(ScSource.none)=="none" && sc_source_name(ScSource.ngram_lookup)=="ngram_lookup";
+    #assert sc_source_name(ScSource.mtp)=="mtp" && sc_source_name(ScSource.dspark)=="dspark" && sc_source_name(ScSource.dflash2)=="dflash2";
+    #assert sc_status_name(ScStatus.ok)=="ok" && sc_status_name(ScStatus.config)=="config" && sc_status_name(ScStatus.concurrency)=="concurrency";
+    #assert sc_status_name(ScStatus.source)=="source" && sc_status_name(ScStatus.draft_k)=="draft_k";
+    #assert sc_status_name(ScStatus.timing)=="timing" && sc_status_name(ScStatus.probability)=="probability";
+}
+
+#forall "sc_choose matches brute-force Pareto argmax across concurrencies, avail_k, and acceptances" seed:0..<80 {
+    cfg:=sc_test_config();
+    h:=(seed*1103515245+12345)%2147483648;
+    for b:0..<SC_BUCKETS {
+        h=(h*1103515245+12345)%2147483648;
+        cfg.init_base_ms[b]=cast(f64)(5+h%40);
+        h=(h*1103515245+12345)%2147483648;
+        cfg.init_gamma_ms[b]=cast(f64)(h%35);
+    }
+    ctrl:=sc_init(cfg);
+    for s:1..<SC_SOURCES {
+        for i:0..<SC_MAX_K {
+            h=(h*1103515245+12345)%2147483648;
+            ctrl.accept[s*SC_MAX_K+i]=cast(f64)(h%9)/8.0;
+        }
+    }
+    n:=1+seed%SC_MAX_CONCURRENCY;
+    avail:=seed%(SC_MAX_K+1);
+    d:=sc_choose(ctrl,n,avail,0.5);
+    #assert d.status==ScStatus.ok;
+
+    // Independent brute-force maximization over (s, k).
+    b:=sc_bucket(n);
+    best_s:=0;
+    best_k:=0;
+    best_r:=1.0/ctrl.base_ms[b];
+    for s:1..<SC_SOURCES {
+        if !ctrl.enabled[s] {continue;}
+        lim:=ctrl.max_k[s];
+        if s==1 && avail<lim {lim=avail;}
+        for k:1..<lim+1 {
+            e:=1.0;p:=1.0;
+            for i:0..<k {p*=ctrl.accept[s*SC_MAX_K+i];e+=p;}
+            c:=ctrl.base_ms[b]+cast(f64)k*ctrl.gamma_ms[b]+ctrl.draft_ms[s];
+            r:=e/c;
+            if r>best_r {best_r=r;best_s=s;best_k=k;}
+        }
+    }
+    #assert cast(int)d.source==best_s && d.k==best_k && abs(d.tok_per_ms-best_r)<=0.000000000001;
+}
+
+#forall "NLMS online estimator converges toward exact linear verify model D + K * gamma" slope_i:1..<6, base_i:8..<14 {
+    cfg:=sc_test_config();
+    cfg.alpha=0.5;
+    cfg.init_base_ms[0]=10.0;
+    cfg.init_gamma_ms[0]=1.0;
+    ctrl:=sc_init(cfg);
+    true_d:=cast(f64)base_i;
+    true_g:=cast(f64)slope_i;
+    for iter:0..<48 {
+        ctrl=sc_observe(ctrl,1,ScSource.none,0,0,true_d,0.0);
+        ctrl=sc_observe(ctrl,1,ScSource.dspark,4,2,true_d+4.0*true_g,2.0);
+    }
+    #assert abs(ctrl.base_ms[0]-true_d)<0.05 && abs(ctrl.gamma_ms[0]-true_g)<0.05;
+}
+
+sc_pos_time :: (c:f64)->bool #effects(all) {
+    return c-c==0.0 && c>0.0;
+}
+
+sc_nonneg_time :: (c:f64)->bool #effects(all) {
+    return c-c==0.0 && c>=0.0;
+}
+
+sc_prob :: (a:f64)->bool #effects(all) {
+    return a>=0.0 && a<=1.0;
+}
+
+sc_source_known :: (tag:u8)->bool #export_c #effects(all) {
+    return tag<SC_SOURCES;
+}
+
+sc_source_name :: (s:ScSource)->string #export_c #effects(all) {
+    names:=[5]string.["none","ngram_lookup","mtp","dspark","dflash2"];
+    return names[cast(int)s];
+}
+
+sc_status_name :: (s:ScStatus)->string #export_c #effects(all) {
+    names:=[7]string.["ok","config","concurrency","source","draft_k","timing","probability"];
+    return names[cast(int)s];
+}
+
+sc_bucket :: (concurrency:int)->int #export_c #effects(all) {
+    if concurrency<1 || concurrency>SC_MAX_CONCURRENCY {return -1;}
+    if concurrency==1 {return 0;}
+    if concurrency==2 {return 1;}
+    if concurrency<=4 {return 2;}
+    if concurrency<=8 {return 3;}
+    if concurrency<=16 {return 4;}
+    return 5;
+}
+
+sc_expected_tokens :: (accept:[] const f64,k:int)->f64 #export_c #effects(all) {
+    total:=1.0;
+    alive:=1.0;
+    for i:0..<k {
+        alive*=accept[i];
+        total+=alive;
+    }
+    return total;
+}
+
+sc_step_cost_ms :: (base_ms:f64,gamma_ms:f64,draft_ms:f64,k:int)->f64 #export_c #effects(all) {
+    if k<1 {return base_ms;}
+    return base_ms+cast(f64)k*gamma_ms+draft_ms;
+}
+
+sc_init :: (cfg:ScConfig)->ScController #export_c #effects(all) {
+    out:ScController;
+    if !(cfg.alpha>0.0 && cfg.alpha<=1.0) || !(cfg.ngram_bypass_conf>0.0 && cfg.ngram_bypass_conf<=1.0) {
+        out.status=ScStatus.config;
+        return out;
+    }
+    if !sc_prob(cfg.init_accept) {
+        out.status=ScStatus.probability;
+        return out;
+    }
+    out.alpha=cfg.alpha;
+    out.ngram_bypass_conf=cfg.ngram_bypass_conf;
+    out.enabled[0]=true;
+    for s:1..<SC_SOURCES {
+        if cfg.enabled[s] {
+            if cfg.max_k[s]<1 || cfg.max_k[s]>SC_MAX_K {
+                out.status=ScStatus.draft_k;
+                return out;
+            }
+            if !sc_nonneg_time(cfg.init_draft_ms[s]) {
+                out.status=ScStatus.timing;
+                return out;
+            }
+            out.enabled[s]=true;
+            out.max_k[s]=cfg.max_k[s];
+            out.draft_ms[s]=cfg.init_draft_ms[s];
+            for i:0..<SC_MAX_K {
+                out.accept[s*SC_MAX_K+i]=cfg.init_accept;
+            }
+        }
+    }
+    for b:0..<SC_BUCKETS {
+        if !sc_pos_time(cfg.init_base_ms[b]) || !sc_nonneg_time(cfg.init_gamma_ms[b]) {
+            out.status=ScStatus.timing;
+            return out;
+        }
+        out.base_ms[b]=cfg.init_base_ms[b];
+        out.gamma_ms[b]=cfg.init_gamma_ms[b];
+    }
+    return out;
+}
+
+sc_choose :: (ctrl:ScController,concurrency:int,ngram_avail_k:int,ngram_conf:f64)->ScDecision #export_c #effects(all) {
+    if ctrl.status!=ScStatus.ok {
+        return ScDecision.{status=ctrl.status};
+    }
+    b:=sc_bucket(concurrency);
+    if b<0 {
+        return ScDecision.{status=ScStatus.concurrency};
+    }
+    if ngram_avail_k<0 || ngram_avail_k>SC_MAX_K {
+        return ScDecision.{status=ScStatus.draft_k};
+    }
+    if !sc_prob(ngram_conf) {
+        return ScDecision.{status=ScStatus.probability};
+    }
+    base_cost:=ctrl.base_ms[b];
+    base_rate:=1.0/base_cost;
+    best:=ScDecision.{
+        status=ScStatus.ok,
+        bucket=b,
+        source=ScSource.none,
+        k=0,
+        expected_tokens=1.0,
+        step_cost_ms=base_cost,
+        tok_per_ms=base_rate,
+        batch_tok_per_ms=cast(f64)concurrency*base_rate
+    };
+    bypass:=ngram_conf>=ctrl.ngram_bypass_conf;
+    for s:1..<SC_SOURCES {
+        if !ctrl.enabled[s] {continue;}
+        if bypass && best.source==ScSource.ngram_lookup {break;}
+        lim:=ctrl.max_k[s];
+        if s==1 && ngram_avail_k<lim {lim=ngram_avail_k;} // mutant: equivalent (at ngram_avail_k == lim both branches keep lim unchanged)
+        off:=s*SC_MAX_K;
+        for k:1..<lim+1 {
+            e:=sc_expected_tokens(ctrl.accept[off..<off+lim],k);
+            c:=sc_step_cost_ms(base_cost,ctrl.gamma_ms[b],ctrl.draft_ms[s],k);
+            r:=e/c;
+            if r>best.tok_per_ms {
+                best=ScDecision.{
+                    status=ScStatus.ok,
+                    bucket=b,
+                    source=cast(ScSource)s,
+                    k=k,
+                    expected_tokens=e,
+                    step_cost_ms=c,
+                    tok_per_ms=r,
+                    batch_tok_per_ms=cast(f64)concurrency*r
+                };
+            }
+        }
+    }
+    return best;
+}
+
+sc_observe_raw :: (ctrl:ScController,concurrency:int,source_tag:u8,drafted_k:int,accepted_k:int,verify_ms:f64,draft_ms_meas:f64)->ScController #export_c #effects(all) {
+    if !sc_source_known(source_tag) {
+        out:=ctrl;
+        out.status=ScStatus.source;
+        return out;
+    }
+    return sc_observe(ctrl,concurrency,cast(ScSource)source_tag,drafted_k,accepted_k,verify_ms,draft_ms_meas);
+}
+
+sc_observe :: (ctrl:ScController,concurrency:int,source:ScSource,drafted_k:int,accepted_k:int,verify_ms:f64,draft_ms_meas:f64)->ScController #export_c #effects(all) {
+    out:=ctrl;
+    if ctrl.status!=ScStatus.ok {
+        return out;
+    }
+    b:=sc_bucket(concurrency);
+    if b<0 {
+        out.status=ScStatus.concurrency;
+        return out;
+    }
+    if drafted_k<0 || drafted_k>SC_MAX_K || accepted_k<0 || accepted_k>drafted_k {
+        out.status=ScStatus.draft_k;
+        return out;
+    }
+    if (source==ScSource.none)!=(drafted_k==0) {
+        out.status=ScStatus.source;
+        return out;
+    }
+    si:=cast(int)source;
+    if !ctrl.enabled[si] || drafted_k>ctrl.max_k[si] {
+        out.status=ScStatus.source;
+        return out;
+    }
+    if !sc_pos_time(verify_ms) || !sc_nonneg_time(draft_ms_meas) {
+        out.status=ScStatus.timing;
+        return out;
+    }
+
+    kf:=cast(f64)drafted_k;
+    err:=verify_ms-(out.base_ms[b]+kf*out.gamma_ms[b]);
+    step:=out.alpha/(1.0+kf*kf);
+    nb:=out.base_ms[b]+step*err;
+    if nb<SC_MIN_BASE_MS {nb=SC_MIN_BASE_MS;} // mutant: equivalent (at nb == SC_MIN_BASE_MS clamping assigns identical value)
+    ng:=out.gamma_ms[b]+step*kf*err;
+    if ng<0.0 {ng=0.0;} // mutant: equivalent (at ng == 0.0 clamping assigns identical value)
+    out.base_ms[b]=nb;
+    out.gamma_ms[b]=ng;
+    out.obs[b]+=1;
+
+    if si>0 {
+        w_keep:=1.0-out.alpha;
+        out.draft_ms[si]=w_keep*out.draft_ms[si]+out.alpha*draft_ms_meas;
+        off:=si*SC_MAX_K;
+        for i:0..<accepted_k {
+            out.accept[off+i]=w_keep*out.accept[off+i]+out.alpha;
+        }
+        if accepted_k<drafted_k {
+            out.accept[off+accepted_k]=w_keep*out.accept[off+accepted_k];
+        }
+    }
+    return out;
+}

@@ -16,6 +16,9 @@
 #include "inkling-engine.h"
 #include "json-schema.h"
 #include "psionic-serve-security.h"
+#ifdef INKLING_HAS_BATCH_SCHEDULER
+#include "batch-scheduler.h"
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define INK_WEAK_HOOK __attribute__((weak))
@@ -136,6 +139,21 @@ static int ink_spawn_detached(InkThreadFn fn, void *arg) {
     CloseHandle(h);
     return 0;
 }
+#ifdef INKLING_HAS_BATCH_SCHEDULER
+typedef HANDLE InkWorkerThread;
+static int ink_spawn_joinable(InkWorkerThread *out, InkThreadFn fn, void *arg) {
+    InkWinThread *t = (InkWinThread *)malloc(sizeof *t);
+    if (!t) return 1;
+    t->fn = fn; t->arg = arg;
+    HANDLE h = CreateThread(NULL, 2 * 1024 * 1024, ink_win_thread, t, 0, NULL);
+    if (!h) { free(t); return 1; }
+    *out = h;
+    return 0;
+}
+static void ink_join_thread(InkWorkerThread th) {
+    if (th) { WaitForSingleObject(th, INFINITE); CloseHandle(th); }
+}
+#endif
 /* A SOCKET is kept in an int: Windows hands out handles that fit in 32 bits.
    g_listen is taken with InterlockedExchange so the console handler and main
    close the listener exactly once between them. */
@@ -304,6 +322,24 @@ static int ink_spawn_detached(InkThreadFn fn, void *arg) {
     if (rc != 0) { free(t); return 1; }
     return 0;
 }
+#ifdef INKLING_HAS_BATCH_SCHEDULER
+typedef pthread_t InkWorkerThread;
+static int ink_spawn_joinable(InkWorkerThread *out, InkThreadFn fn, void *arg) {
+    InkPosixThread *t = (InkPosixThread *)malloc(sizeof *t);
+    if (!t) return 1;
+    t->fn = fn; t->arg = arg;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
+    int rc = pthread_create(out, &attr, ink_posix_thread, t);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) { free(t); return 1; }
+    return 0;
+}
+static void ink_join_thread(InkWorkerThread th) {
+    (void)pthread_join(th, NULL);
+}
+#endif
 static void on_sig(int sig) { (void)sig; g_stop = 1; }
 static int sock_start(void) { signal(SIGPIPE, SIG_IGN); return 0; }
 static void sock_close(int fd) { close(fd); }
@@ -1891,6 +1927,22 @@ typedef struct {
     uint32_t       *vocab_off;
     uint16_t       *vocab_len;
     uint8_t        *vocab_special;
+#ifdef INKLING_HAS_BATCH_SCHEDULER
+    int             max_slots;
+    int             slot_max_ctx;
+    InkSession     *slot_sessions[8];
+    int64_t         slot_req_ids[8];
+    PsBatchScheduler *batch_sched;
+    InkAtomicInt    stop_worker;
+    InkAtomicInt    last_spec_source;
+    InkAtomicInt    last_spec_k;
+    int32_t         tok_return;
+    int32_t         tok_endoftext;
+    int32_t         tok_call;
+    uint64_t        m_prefix_fork_count;
+    uint64_t        m_prefix_fork_saved_toks;
+    uint64_t        m_aborted_requests;
+#endif
 } Server;
 
 static void sv_record_itl(Server *sv, double dt_s) {
@@ -3154,6 +3206,592 @@ static int spec_lookup_draft(const int32_t *all_toks, int n_all, int32_t cur_tok
     return 0;
 }
 
+#ifdef INKLING_HAS_BATCH_SCHEDULER
+static int32_t ink_batch_sample_filtered(Server *sv, int64_t req_id, InkSession *sl, uintptr_t uflags) {
+    const float *lg = ink_logits(sl);
+    int vsz = ink_vocab_unpadded(sl);
+    if (vsz <= 0) vsz = ink_vocab_size(sl);
+    if (!lg || vsz <= 0) return sv->tok_eog >= 0 ? sv->tok_eog : 0;
+    int32_t tok_id = ps_batch_sample_logits(sv->batch_sched, req_id, lg, vsz);
+    int tools_forbidden = (uflags & 2u) ? 1 : 0;
+    int no_think = (uflags & 4u) ? 1 : 0;
+    if (no_think && sv->tok_thinking >= 0 && tok_id == sv->tok_thinking && sv->tok_text >= 0) {
+        tok_id = sv->tok_text;
+    }
+    if (tools_forbidden && sv->tok_text >= 0 &&
+        ((sv->tok_invoke_tool >= 0 && tok_id == sv->tok_invoke_tool) ||
+         (sv->tok_invoke_tool_text >= 0 && tok_id == sv->tok_invoke_tool_text))) {
+        tok_id = sv->tok_text;
+    }
+    return tok_id;
+}
+
+static void ink_batch_worker_step(Server *sv) {
+    ink_mutex_lock(&sv->sess_mu);
+    int64_t now_ms_val = (int64_t)(now_sec() * 1000.0);
+    int64_t ttl_ms = (sv->cache_ttl_sec > 0) ? ((int64_t)sv->cache_ttl_sec * 1000LL) : 0LL;
+
+    PsBatchForkPlan fplan;
+    while (ps_batch_plan_prefix_fork(sv->batch_sched, &fplan) && fplan.valid) {
+        ink_session_set_cache_policy(sv->sess, fplan.salt_id, now_ms_val, ttl_ms, sv->zdr_mode);
+        int base = ink_prefix_restore(sv->sess, fplan.shared_tokens, fplan.shared_len);
+        int frc = (base < fplan.shared_len)
+            ? ink_prefill(sv->sess, fplan.shared_tokens + base, fplan.shared_len - base, 0) : 0;
+        if (frc != 0) break;
+        ink_prefix_save(sv->sess, fplan.shared_tokens, fplan.shared_len, 1);
+        (void)ps_batch_advance_prefix(sv->batch_sched, fplan.lead_req_id, fplan.shared_len);
+        for (int fi = 0; fi < fplan.n_followers; fi++) {
+            (void)ps_batch_advance_prefix(sv->batch_sched, fplan.follower_req_ids[fi], fplan.shared_len);
+        }
+        ink_mutex_lock(&sv->state_mu);
+        sv->m_prefix_fork_count += 1;
+        sv->m_prefix_fork_saved_toks += (uint64_t)fplan.n_followers * (uint64_t)fplan.shared_len;
+        ink_mutex_unlock(&sv->state_mu);
+    }
+
+    PsBatchStepPlan plan;
+    int n_items = ps_batch_step(sv->batch_sched, &plan);
+    for (int a = 0; a < plan.n_aborted_slots; a++) {
+        int sl = plan.aborted_slots[a];
+        if (sl >= 0 && sl < sv->max_slots && sv->slot_sessions[sl]) {
+            ink_reset(sv->slot_sessions[sl]);
+            sv->slot_req_ids[sl] = 0;
+        }
+        ink_mutex_lock(&sv->state_mu);
+        sv->m_aborted_requests += 1;
+        ink_mutex_unlock(&sv->state_mu);
+    }
+    if (n_items <= 0) {
+        ink_mutex_unlock(&sv->sess_mu);
+        return;
+    }
+
+    PsBatchWorkItem *dec_items[8];
+    InkSession *dec_sess[8];
+    int32_t dec_toks[8];
+    int n_dec = 0;
+    for (int k = 0; k < n_items; k++) {
+        PsBatchWorkItem *it = &plan.items[k];
+        if (!it->is_decode) continue;
+        int sl = it->slot;
+        if (sl < 0 || sl >= sv->max_slots || !sv->slot_sessions[sl] || sv->slot_req_ids[sl] != it->req_id) {
+            ps_batch_fail_request(sv->batch_sched, it->req_id);
+            continue;
+        }
+        dec_items[n_dec] = it;
+        dec_sess[n_dec] = sv->slot_sessions[sl];
+        dec_toks[n_dec] = it->pending_tok;
+        n_dec++;
+    }
+
+    if (n_dec > 0) {
+        int32_t ng_drafts[PS_BATCH_SPEC_MAX_K];
+        double ng_conf = 0.0;
+        int ng_k = (n_dec == 1) ? ps_batch_propose_ngram(sv->batch_sched, dec_items[0]->req_id, 4, ng_drafts, &ng_conf) : 0;
+        PsSpecChoice sc = ps_batch_spec_choose(sv->batch_sched, n_dec, ng_k, ng_conf);
+        ink_atomic_store(&sv->last_spec_source, (int)sc.source);
+        ink_atomic_store(&sv->last_spec_k, sc.k);
+
+        double t_step0 = now_sec() * 1000.0;
+        int drc = ink_step_slots(dec_sess, dec_toks, n_dec);
+        double step_ms = (now_sec() * 1000.0) - t_step0;
+        ps_batch_spec_observe(sv->batch_sched, n_dec, PS_SPEC_NONE, 0, 0, step_ms, 0.0);
+
+        for (int j = 0; j < n_dec; j++) {
+            PsBatchWorkItem *it = dec_items[j];
+            if (drc != 0) {
+                ink_reset(dec_sess[j]);
+                sv->slot_req_ids[it->slot] = 0;
+                ps_batch_fail_request(sv->batch_sched, it->req_id);
+                continue;
+            }
+            int32_t tok_id = ink_batch_sample_filtered(sv, it->req_id, dec_sess[j], (uintptr_t)it->user_ctx);
+            bool finished = false;
+            (void)ps_batch_publish_token(sv->batch_sched, it->req_id, tok_id, false, &finished);
+            if (finished) {
+                ink_reset(dec_sess[j]);
+                sv->slot_req_ids[it->slot] = 0;
+            }
+        }
+    }
+
+    for (int k = 0; k < n_items; k++) {
+        PsBatchWorkItem *it = &plan.items[k];
+        if (it->is_decode) continue;
+        int sl = it->slot;
+        if (sl < 0 || sl >= sv->max_slots || !sv->slot_sessions[sl]) {
+            ps_batch_fail_request(sv->batch_sched, it->req_id);
+            continue;
+        }
+        InkSession *ss = sv->slot_sessions[sl];
+        uintptr_t uflags = (uintptr_t)it->user_ctx;
+        int cache_prompt = (uflags & 1u) ? 1 : 0;
+
+        if (sv->slot_req_ids[sl] != it->req_id) {
+            ink_reset(ss);
+            sv->slot_req_ids[sl] = it->req_id;
+            if (it->pos > 0) {
+                ink_session_set_cache_policy(sv->sess, it->salt_id, now_ms_val, ttl_ms, sv->zdr_mode);
+                int base = ink_prefix_restore(sv->sess, it->prompt_ptr, it->pos);
+                int frc = (base < it->pos) ? ink_prefill(sv->sess, it->prompt_ptr + base, it->pos - base, 0) : 0;
+                if (frc != 0 || ink_fork_state(ss, sv->sess) != 0) {
+                    ink_reset(ss);
+                    sv->slot_req_ids[sl] = 0;
+                    ps_batch_fail_request(sv->batch_sched, it->req_id);
+                    continue;
+                }
+            } else if (cache_prompt && it->count >= 64) {
+                ink_session_set_cache_policy(sv->sess, it->salt_id, now_ms_val, ttl_ms, sv->zdr_mode);
+                int rest = ink_prefix_restore(sv->sess, it->prompt_ptr, it->count - 1);
+                if (rest > 0 && ink_fork_state(ss, sv->sess) == 0) {
+                    ps_batch_set_cached_tokens(sv->batch_sched, it->req_id, rest);
+                }
+            }
+        }
+
+        int cur_pos = ink_pos(ss);
+        int end_pos = it->pos + it->count;
+        int prc = (cur_pos < end_pos)
+            ? ink_prefill(ss, it->prompt_ptr + cur_pos, end_pos - cur_pos, it->emit ? 1 : 0) : 0;
+        if (prc != 0) {
+            ink_reset(ss);
+            sv->slot_req_ids[sl] = 0;
+            ps_batch_fail_request(sv->batch_sched, it->req_id);
+            continue;
+        }
+        if (it->emit) {
+            if (cache_prompt && it->prompt_len >= 64) {
+                ink_session_set_cache_policy(sv->sess, it->salt_id, now_ms_val, ttl_ms, sv->zdr_mode);
+                if (ink_fork_state(sv->sess, ss) == 0) {
+                    ink_prefix_save(sv->sess, it->prompt_ptr, it->prompt_len, 1);
+                }
+            }
+            int32_t tok_id = ink_batch_sample_filtered(sv, it->req_id, ss, uflags);
+            bool finished = false;
+            (void)ps_batch_publish_token(sv->batch_sched, it->req_id, tok_id, false, &finished);
+            if (finished) {
+                ink_reset(ss);
+                sv->slot_req_ids[sl] = 0;
+            }
+        }
+    }
+
+    for (int r = 0; r < plan.n_retired_slots; r++) {
+        int sl = plan.retired_slots[r];
+        if (sl >= 0 && sl < sv->max_slots && sv->slot_sessions[sl] && sv->slot_req_ids[sl] != 0) {
+            ink_reset(sv->slot_sessions[sl]);
+            sv->slot_req_ids[sl] = 0;
+        }
+    }
+    ink_mutex_unlock(&sv->sess_mu);
+}
+
+static void ink_batch_worker_entry(void *arg) {
+    Server *sv = (Server *)arg;
+    while (!g_stop && !ink_atomic_load(&sv->stop_worker)) {
+        if (!ps_batch_worker_wait(sv->batch_sched, 25)) break;
+        ink_batch_worker_step(sv);
+    }
+}
+
+static void ink_emit_final_response(Server *sv, int fd, int is_responses, const char *origin,
+                                    const Req *r, int req_seq, int64_t created, const char *model,
+                                    int sse_chunked, int *keep_alive_io, int *client_gone_io,
+                                    int n_prompt, int n_gen, int cached, int n_reason,
+                                    const char *finish_reason, const Buf *full_text, const Buf *full_think,
+                                    const ToolCall *emitted_tcs, int n_emitted_tcs) {
+    if (*client_gone_io) return;
+    if (r->stream) {
+        if (is_responses) {
+            Buf done = {0};
+            char u[448];
+            long long lc = ink_hparams(sv->sess) ? (long long)ink_hparams(sv->sess)->loop_count : 3;
+            snprintf(u, sizeof u,
+                     "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp-psionic-%d\",\"status\":\"completed\",\"usage\":{\"input_tokens\":%d,\"output_tokens\":%d,\"total_tokens\":%d,\"input_tokens_details\":{\"cached_tokens\":%d},\"output_tokens_details\":{\"reasoning_tokens\":%d,\"thinking_budget_hits\":0,\"post_budget_thinking_tokens\":0},\"loop_count\":%lld}}}",
+                     req_seq, n_prompt, n_gen, n_prompt + n_gen, cached, n_reason, lc);
+            buf_adds(&done, u);
+            if (send_sse_event_ex(fd, sse_chunked, "response.completed", done.data, done.len) != 0) *client_gone_io = 1;
+            buf_free(&done);
+        } else {
+            Buf fin = {0}, usg = {0};
+            char head[256], utail[384];
+            snprintf(head, sizeof head,
+                     "{\"id\":\"chatcmpl-psionic\",\"object\":\"chat.completion.chunk\",\"created\":%lld,\"model\":\"",
+                     (long long)created);
+            buf_adds(&fin, head);
+            buf_add_json_escaped(&fin, model, strlen(model));
+            buf_adds(&fin, "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"");
+            buf_adds(&fin, finish_reason);
+            buf_adds(&fin, "\"}]}");
+            if (send_sse_event_ex(fd, sse_chunked, NULL, fin.data, fin.len) != 0) *client_gone_io = 1;
+            buf_free(&fin);
+
+            buf_adds(&usg, head);
+            buf_add_json_escaped(&usg, model, strlen(model));
+            snprintf(utail, sizeof utail,
+                     "\",\"choices\":[],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d},\"completion_tokens_details\":{\"reasoning_tokens\":%d,\"thinking_budget_hits\":0,\"post_budget_thinking_tokens\":0}}}",
+                     n_prompt, n_gen, n_prompt + n_gen, cached, n_reason);
+            buf_adds(&usg, utail);
+            if (!*client_gone_io && send_sse_event_ex(fd, sse_chunked, NULL, usg.data, usg.len) != 0) *client_gone_io = 1;
+            buf_free(&usg);
+            if (!*client_gone_io && send_sse_event_ex(fd, sse_chunked, NULL, "[DONE]", 6) != 0) *client_gone_io = 1;
+        }
+        if (!*client_gone_io && sse_chunked && send_all(fd, "0\r\n\r\n", 5) != 0) *client_gone_io = 1;
+    } else if (is_responses) {
+        Buf out = {0};
+        char head[256], utail[384];
+        snprintf(head, sizeof head, "{\"id\":\"resp-psionic-%d\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"", req_seq);
+        buf_adds(&out, head);
+        buf_add_json_escaped(&out, model, strlen(model));
+        buf_adds(&out, "\",\"output_text\":\"");
+        if (full_text->len) buf_add_json_escaped(&out, full_text->data, full_text->len);
+        buf_adds(&out, "\",\"output\":[");
+        int out_n = 0;
+        if (full_think->len) {
+            buf_adds(&out, "{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"");
+            buf_add_json_escaped(&out, full_think->data, full_think->len);
+            buf_adds(&out, "\"}]}");
+            out_n++;
+        }
+        if (full_text->len || n_emitted_tcs == 0) {
+            if (out_n++) buf_adds(&out, ",");
+            buf_adds(&out, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"");
+            if (full_text->len) buf_add_json_escaped(&out, full_text->data, full_text->len);
+            buf_adds(&out, "\"}]}");
+        }
+        for (int t = 0; t < n_emitted_tcs; t++) {
+            const ToolCall *tc = &emitted_tcs[t];
+            if (out_n++) buf_adds(&out, ",");
+            buf_adds(&out, "{\"type\":\"function_call\",\"id\":\"fc_");
+            if (tc->id.len) buf_add_json_escaped(&out, tc->id.data, tc->id.len);
+            buf_adds(&out, "\",\"call_id\":\"");
+            if (tc->id.len) buf_add_json_escaped(&out, tc->id.data, tc->id.len);
+            buf_adds(&out, "\",\"name\":\"");
+            if (tc->name.len) buf_add_json_escaped(&out, tc->name.data, tc->name.len);
+            buf_adds(&out, "\",\"arguments\":\"");
+            if (tc->args_json.len) buf_add_json_escaped(&out, tc->args_json.data, tc->args_json.len);
+            else buf_adds(&out, "{}");
+            buf_adds(&out, "\",\"status\":\"completed\"}");
+        }
+        long long lc = ink_hparams(sv->sess) ? (long long)ink_hparams(sv->sess)->loop_count : 3;
+        snprintf(utail, sizeof utail,
+                 "],\"usage\":{\"input_tokens\":%d,\"output_tokens\":%d,\"total_tokens\":%d,\"input_tokens_details\":{\"cached_tokens\":%d},\"output_tokens_details\":{\"reasoning_tokens\":%d,\"thinking_budget_hits\":0,\"post_budget_thinking_tokens\":0},\"loop_count\":%lld}}",
+                 n_prompt, n_gen, n_prompt + n_gen, cached, n_reason, lc);
+        buf_adds(&out, utail);
+        if (send_http_json_ex(fd, 200, "OK", origin, out.data, out.len, *keep_alive_io) != 0) *keep_alive_io = 0;
+        buf_free(&out);
+    } else {
+        Buf out = {0};
+        char head[256], utail[384];
+        snprintf(head, sizeof head, "{\"id\":\"chatcmpl-psionic\",\"object\":\"chat.completion\",\"created\":%lld,\"model\":\"", (long long)created);
+        buf_adds(&out, head);
+        buf_add_json_escaped(&out, model, strlen(model));
+        buf_adds(&out, "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"");
+        if (full_text->len) buf_add_json_escaped(&out, full_text->data, full_text->len);
+        buf_adds(&out, "\"");
+        if (full_think->len) {
+            buf_adds(&out, ",\"reasoning_content\":\"");
+            buf_add_json_escaped(&out, full_think->data, full_think->len);
+            buf_adds(&out, "\"");
+        }
+        if (n_emitted_tcs > 0) {
+            buf_adds(&out, ",\"tool_calls\":[");
+            for (int t = 0; t < n_emitted_tcs; t++) {
+                if (t > 0) buf_addc(&out, ',');
+                buf_adds(&out, "{\"id\":\"");
+                buf_add_json_escaped(&out, emitted_tcs[t].id.data, emitted_tcs[t].id.len);
+                buf_adds(&out, "\",\"type\":\"function\",\"function\":{\"name\":\"");
+                if (emitted_tcs[t].name.len) buf_add_json_escaped(&out, emitted_tcs[t].name.data, emitted_tcs[t].name.len);
+                buf_adds(&out, "\",\"arguments\":\"");
+                if (emitted_tcs[t].args_json.len) buf_add_json_escaped(&out, emitted_tcs[t].args_json.data, emitted_tcs[t].args_json.len);
+                else buf_adds(&out, "{}");
+                buf_adds(&out, "\"}}");
+            }
+            buf_addc(&out, ']');
+        }
+        buf_adds(&out, "},\"finish_reason\":\"");
+        buf_adds(&out, finish_reason);
+        snprintf(utail, sizeof utail,
+                 "\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d},\"completion_tokens_details\":{\"reasoning_tokens\":%d,\"thinking_budget_hits\":0,\"post_budget_thinking_tokens\":0}}}",
+                 n_prompt, n_gen, n_prompt + n_gen, cached, n_reason);
+        buf_adds(&out, utail);
+        if (send_http_json_ex(fd, 200, "OK", origin, out.data, out.len, *keep_alive_io) != 0) *keep_alive_io = 0;
+        buf_free(&out);
+    }
+}
+
+static void ink_add_stop_id(PsBatchRequest *breq, int32_t id) {
+    if (id < 0 || breq->num_stop_ids >= PS_BATCH_MAX_STOP_IDS) return;
+    for (int i = 0; i < breq->num_stop_ids; i++) if (breq->stop_ids[i] == id) return;
+    breq->stop_ids[breq->num_stop_ids++] = id;
+}
+
+static int handle_inference_batched_ink(Server *sv, int fd, int is_responses, const char *origin,
+                                        const Req *r, int no_think, int prefill_text_hdr,
+                                        const Buf *prompt, const PsionicTenantCtx *req_tc,
+                                        int keep_alive, int want_chunked_sse) {
+    int max_ctx = sv->slot_max_ctx > 0 ? sv->slot_max_ctx : sv->max_ctx;
+    int32_t *toks = (int32_t *)malloc((size_t)(max_ctx + 1) * sizeof(int32_t));
+    if (!toks) {
+        const char *e = "{\"error\":{\"message\":\"out of memory\"}}";
+        send_http_json(fd, 500, "Internal Server Error", origin, e, strlen(e));
+        return 0;
+    }
+    int n_prompt = ink_encode(sv->sess, prompt->data ? prompt->data : "", prompt->len, toks, max_ctx, 1);
+    if (n_prompt <= 0) {
+        const char *e = "{\"error\":{\"message\":\"empty prompt\",\"type\":\"invalid_request_error\"}}";
+        send_http_json_ex(fd, 400, "Bad Request", origin, e, strlen(e), keep_alive);
+        free(toks);
+        return keep_alive;
+    }
+    if (n_prompt >= max_ctx - 1) {
+        free(toks);
+        if (max_ctx < sv->max_ctx) return -2; /* Fall back to full-ctx single-slot session */
+        char ebuf[320];
+        snprintf(ebuf, sizeof ebuf,
+                 "{\"error\":{\"message\":\"This model's maximum context length is %d tokens. However, your messages exceeded the context length.\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}",
+                 max_ctx);
+        send_http_json_ex(fd, 400, "Bad Request", origin, ebuf, strlen(ebuf), keep_alive);
+        return keep_alive;
+    }
+
+    int max_gen = r->max_tokens;
+    int avail = max_ctx - n_prompt - 1;
+    if (avail < 1) avail = 1;
+    if (max_gen > avail) max_gen = avail;
+    int tools_forbidden = (r->tools_json.len == 0 || r->tool_choice_mode == 1) ? 1 : 0;
+
+    ink_mutex_lock(&sv->state_mu);
+    sv->in_flight++;
+    sv->running++;
+    int req_seq = ++sv->req_seq;
+    sv->last_active = now_sec();
+    ink_mutex_unlock(&sv->state_mu);
+
+    PsBatchRequest breq;
+    memset(&breq, 0, sizeof breq);
+    breq.client_id = (int)(req_tc->salt_id & 7u);
+    breq.client_fd = fd;
+    breq.prompt_tokens = toks;
+    breq.prompt_len = n_prompt;
+    breq.max_tokens = max_gen;
+    breq.temperature = r->temperature;
+    breq.top_p = r->top_p;
+    breq.top_k = r->top_k;
+    breq.repeat_penalty = 1.0f;
+    breq.presence_penalty = r->presence_penalty;
+    breq.seed = r->has_seed ? (r->seed ? r->seed : 0x9E3779B97F4A7C15ULL)
+                            : ((uint64_t)ps_batch_now_ns() ^ ((uint64_t)req_seq * 0x9E3779B97F4A7C15ULL));
+    breq.salt_id = req_tc->salt_id;
+    ink_add_stop_id(&breq, sv->tok_eog);
+    ink_add_stop_id(&breq, sv->tok_return);
+    ink_add_stop_id(&breq, sv->tok_endoftext);
+    ink_add_stop_id(&breq, sv->tok_call);
+    breq.user_ctx = (void *)(uintptr_t)((r->cache_prompt ? 1u : 0u) | (tools_forbidden ? 2u : 0u) | (no_think ? 4u : 0u));
+
+    PsBatchTicket *ticket = NULL;
+    if (ps_batch_submit(sv->batch_sched, &breq, &ticket) != 0 || !ticket) {
+        const char *e = "{\"error\":{\"message\":\"batch scheduler queue full\",\"type\":\"server_error\"}}";
+        send_http_json_ex(fd, 503, "Service Unavailable", origin, e, strlen(e), 0);
+        free(toks);
+        ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; ink_mutex_unlock(&sv->state_mu);
+        return 0;
+    }
+
+    int64_t created = (int64_t)time(NULL);
+    const char *def_model = (sv->model_id && sv->model_id[0]) ? sv->model_id : "inkling-2-mini";
+    const char *model = (r->model.data && r->model.len) ? r->model.data : def_model;
+    int sse_chunked = 0, client_gone = 0;
+    if (r->stream) {
+        if (keep_alive && want_chunked_sse) sse_chunked = 1;
+        else keep_alive = 0;
+        if (send_sse_headers_ex(fd, origin, sse_chunked) != 0) {
+            client_gone = 1;
+        } else if (!is_responses) {
+            Buf init = {0};
+            char head[256];
+            snprintf(head, sizeof head, "{\"id\":\"chatcmpl-psionic\",\"object\":\"chat.completion.chunk\",\"created\":%lld,\"model\":\"", (long long)created);
+            buf_adds(&init, head);
+            buf_add_json_escaped(&init, model, strlen(model));
+            buf_adds(&init, "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}");
+            if (send_sse_event_ex(fd, sse_chunked, NULL, init.data, init.len) != 0) client_gone = 1;
+            buf_free(&init);
+        }
+    }
+
+    int channel = (prefill_text_hdr || r->continue_final_message) ? 2 : 0;
+    int in_header = 0, n_gen = 0, n_reason = 0, cached = 0, exec_err = 0;
+    const char *finish_reason = "length";
+    Buf header_buf = {0}, tool_json = {0}, pending = {0}, full_text = {0}, full_think = {0};
+    StreamTc stc; memset(&stc, 0, sizeof stc);
+    ToolCall *emitted_tcs = NULL; int n_emitted_tcs = 0, cap_emitted_tcs = 0;
+    double td0 = 0.0, t_prev_tok = 0.0;
+
+    while (!client_gone && !g_stop) {
+        PsBatchEvent ev;
+        int wrc = ps_batch_wait_event(sv->batch_sched, ticket, &ev, 200);
+        if (wrc == 0) {
+            if (sock_disconnected(fd)) { ps_batch_cancel(sv->batch_sched, ticket); client_gone = 1; break; }
+            continue;
+        }
+        if (wrc < 0) { client_gone = 1; break; }
+        cached = ev.cached_tokens;
+        if (td0 == 0.0) { td0 = now_sec(); t_prev_tok = td0; }
+        if (ev.finish == PS_FINISH_ABORT) { client_gone = 1; break; }
+        if (ev.finish == PS_FINISH_ERROR) { exec_err = 1; break; }
+
+        int32_t tok = ev.token_id;
+        if (tok >= 0) {
+            n_gen++;
+            double t_now_tok = now_sec();
+            if (n_gen > 1) sv_record_itl(sv, t_now_tok - t_prev_tok);
+            t_prev_tok = t_now_tok;
+            if (tok == sv->tok_eog || ink_is_eog(sv->sess, tok)) { finish_reason = "stop"; break; }
+            if (tools_forbidden && full_text.len > 0 && channel == 0 && (in_header || tok == sv->tok_model)) {
+                ps_batch_cancel(sv->batch_sched, ticket);
+                finish_reason = "stop";
+                break;
+            }
+            if (tok == sv->tok_model || tok == sv->tok_end_msg) {
+                if ((channel == 3 || channel == 4) && tool_json.len > 0) {
+                    if (r->stream && !is_responses && channel == 3 && stc.active &&
+                        stream_tc_pump(&stc, &tool_json, &header_buf, fd, sse_chunked, created, model, n_emitted_tcs, req_seq, 1) != 0) {
+                        client_gone = 1; break;
+                    }
+                    if (n_emitted_tcs >= cap_emitted_tcs) {
+                        int nc = cap_emitted_tcs ? cap_emitted_tcs * 2 : 4;
+                        ToolCall *np = (ToolCall *)realloc(emitted_tcs, (size_t)nc * sizeof *np);
+                        if (np) { emitted_tcs = np; cap_emitted_tcs = nc; }
+                    }
+                    if (n_emitted_tcs < cap_emitted_tcs) {
+                        ToolCall *tc = &emitted_tcs[n_emitted_tcs];
+                        memset(tc, 0, sizeof *tc);
+                        char idbuf[64];
+                        snprintf(idbuf, sizeof idbuf, "call_psionic_%d_%d", req_seq, n_emitted_tcs);
+                        buf_adds(&tc->id, idbuf);
+                        if (channel == 4) parse_invoked_tool_text(tool_json.data, tool_json.len, &header_buf, &tc->name, &tc->args_json);
+                        else parse_invoked_tool_json(tool_json.data, tool_json.len, &header_buf, &tc->name, &tc->args_json);
+                        if (r->stream) {
+                            int erc = 0;
+                            if (is_responses) erc = emit_responses_tool_call(fd, sse_chunked, n_emitted_tcs, tc->id.data, tc->name.data ? tc->name.data : "", tc->name.len, tc->args_json.data ? tc->args_json.data : "{}", tc->args_json.len);
+                            else if (!stc.header_sent) erc = emit_chat_tool_call(fd, sse_chunked, created, model, n_emitted_tcs, tc->id.data, tc->name.data ? tc->name.data : "", tc->name.len, tc->args_json.data ? tc->args_json.data : "{}", tc->args_json.len);
+                            else if (!stc.args_is_obj) erc = emit_chat_tool_call_args_delta(fd, sse_chunked, created, model, n_emitted_tcs, tc->args_json.data ? tc->args_json.data : "{}", tc->args_json.len);
+                            if (erc != 0) { client_gone = 1; break; }
+                        }
+                        n_emitted_tcs++;
+                    }
+                    stream_tc_reset(&stc);
+                    tool_json.len = 0;
+                } else if (pending.len > 0 && (channel == 1 || channel == 2)) {
+                    if (channel == 1) buf_append(&full_think, pending.data, pending.len);
+                    else buf_append(&full_text, pending.data, pending.len);
+                    if (r->stream && (is_responses ? emit_responses_delta(fd, sse_chunked, channel == 1, pending.data, pending.len)
+                                                   : emit_chat_delta(fd, sse_chunked, created, model, channel == 1, pending.data, pending.len)) != 0) {
+                        client_gone = 1; break;
+                    }
+                    pending.len = 0;
+                }
+                channel = 0;
+                in_header = (tok == sv->tok_model) ? 1 : 0;
+                if (in_header) header_buf.len = 0;
+            } else if (tok == sv->tok_thinking) {
+                channel = 1; in_header = 0; pending.len = 0;
+            } else if (tok == sv->tok_text) {
+                channel = 2; in_header = 0; pending.len = 0;
+            } else if (sv->tok_invoke_tool >= 0 && tok == sv->tok_invoke_tool) {
+                channel = 3; in_header = 0; pending.len = 0; tool_json.len = 0;
+                stream_tc_reset(&stc); stc.active = (r->stream && !is_responses);
+            } else if (sv->tok_invoke_tool_text >= 0 && tok == sv->tok_invoke_tool_text) {
+                channel = 4; in_header = 0; pending.len = 0; tool_json.len = 0; stream_tc_reset(&stc);
+            } else if (tok < 200000) {
+                if (channel == 1) n_reason++;
+                char piece[512];
+                int plen = ink_decode_piece(sv->sess, tok, piece, sizeof piece);
+                if (plen > 0) {
+                    if (in_header) {
+                        buf_append(&header_buf, piece, (size_t)plen);
+                    } else if (channel == 3 || channel == 4) {
+                        buf_append(&tool_json, piece, (size_t)plen);
+                        if (r->stream && !is_responses && channel == 3 && stc.active &&
+                            stream_tc_pump(&stc, &tool_json, &header_buf, fd, sse_chunked, created, model, n_emitted_tcs, req_seq, 0) != 0) {
+                            client_gone = 1; break;
+                        }
+                    } else {
+                        if (channel == 0) channel = 2;
+                        buf_append(&pending, piece, (size_t)plen);
+                        if (channel == 2 && r->n_stops > 0) {
+                            int hit = 0;
+                            size_t hpos = find_stop_match(pending.data, pending.len, r, &hit);
+                            if (hit) {
+                                if (hpos > 0) {
+                                    buf_append(&full_text, pending.data, hpos);
+                                    if (r->stream && (is_responses ? emit_responses_delta(fd, sse_chunked, 0, pending.data, hpos)
+                                                                   : emit_chat_delta(fd, sse_chunked, created, model, 0, pending.data, hpos)) != 0) client_gone = 1;
+                                }
+                                pending.len = 0; finish_reason = "stop";
+                                ps_batch_cancel(sv->batch_sched, ticket);
+                                break;
+                            }
+                        } else {
+                            size_t ready = utf8_complete_prefix((const unsigned char *)pending.data, pending.len);
+                            if (ready > 0) {
+                                if (channel == 1) buf_append(&full_think, pending.data, ready);
+                                else buf_append(&full_text, pending.data, ready);
+                                if (r->stream && (is_responses ? emit_responses_delta(fd, sse_chunked, channel == 1, pending.data, ready)
+                                                               : emit_chat_delta(fd, sse_chunked, created, model, channel == 1, pending.data, ready)) != 0) {
+                                    client_gone = 1; break;
+                                }
+                                if (ready < pending.len) memmove(pending.data, pending.data + ready, pending.len - ready);
+                                pending.len -= ready;
+                            }
+                        }
+                    }
+                }
+            }
+            if (r->stream && sock_disconnected(fd)) { ps_batch_cancel(sv->batch_sched, ticket); client_gone = 1; break; }
+        }
+        if (ev.finish == PS_FINISH_STOP) { finish_reason = "stop"; break; }
+        if (ev.finish != PS_FINISH_NONE) break;
+    }
+
+    if (client_gone) ps_batch_cancel(sv->batch_sched, ticket);
+    ps_batch_ticket_release(sv->batch_sched, ticket);
+    free(toks);
+
+    if (!client_gone && !exec_err && pending.len > 0 && (channel == 1 || channel == 2)) {
+        if (channel == 1) buf_append(&full_think, pending.data, pending.len);
+        else buf_append(&full_text, pending.data, pending.len);
+        if (r->stream && (is_responses ? emit_responses_delta(fd, sse_chunked, channel == 1, pending.data, pending.len)
+                                       : emit_chat_delta(fd, sse_chunked, created, model, channel == 1, pending.data, pending.len)) != 0) client_gone = 1;
+    }
+    if (n_emitted_tcs > 0 && !strcmp(finish_reason, "stop")) finish_reason = "tool_calls";
+    if (exec_err && !client_gone && !r->stream) {
+        const char *e = "{\"error\":{\"message\":\"batched slot execution failed\"}}";
+        send_http_json(fd, 500, "Internal Server Error", origin, e, strlen(e));
+        keep_alive = 0;
+    } else if (!exec_err) {
+        ink_emit_final_response(sv, fd, is_responses, origin, r, req_seq, created, model,
+                                sse_chunked, &keep_alive, &client_gone,
+                                n_prompt, n_gen, cached, n_reason, finish_reason,
+                                &full_text, &full_think, emitted_tcs, n_emitted_tcs);
+    }
+
+    for (int t = 0; t < n_emitted_tcs; t++) tc_free(&emitted_tcs[t]);
+    free(emitted_tcs); stream_tc_reset(&stc);
+    buf_free(&header_buf); buf_free(&tool_json); buf_free(&pending); buf_free(&full_text); buf_free(&full_think);
+    ink_mutex_lock(&sv->state_mu);
+    sv->m_prompt_tokens += (uint64_t)n_prompt;
+    sv->m_generation_tokens += (uint64_t)n_gen;
+    if (r->cache_prompt) { sv->m_prefix_cache_queries += (uint64_t)n_prompt; sv->m_prefix_cache_hits += (uint64_t)cached; }
+    if (!client_gone && !exec_err) sv->m_request_success++;
+    sv->running--;
+    sv->in_flight--;
+    sv->last_active = now_sec();
+    ink_mutex_unlock(&sv->state_mu);
+    return (client_gone || exec_err || g_stop) ? 0 : keep_alive;
+}
+#endif /* INKLING_HAS_BATCH_SCHEDULER */
+
 static int handle_inference(Server *sv, int fd, int is_responses, const char *origin,
                             const char *auth_hdr, const char *salt_hdr,
                             const char *body, size_t body_len, int keep_alive, int want_chunked_sse) {
@@ -3217,6 +3855,21 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
     const char *eff_salt = (salt_hdr && salt_hdr[0]) ? salt_hdr
                          : ((r.cache_salt.data && r.cache_salt.len > 0) ? r.cache_salt.data : "");
     (void)psionic_derive_tenant_from_parts(sv->cache_master_key, auth_hdr ? auth_hdr : "", eff_salt, &req_tc);
+
+#ifdef INKLING_HAS_BATCH_SCHEDULER
+    if (sv->max_slots > 1 && sv->batch_sched && !use_js && !r.return_token_ids &&
+        r.prediction.len == 0 && fabsf(r.frequency_penalty) <= 1e-6f &&
+        (r.tool_choice_mode == 0 || r.tool_choice_mode == 1)) {
+        int brc = handle_inference_batched_ink(sv, fd, is_responses, origin, &r, no_think,
+                                               prefill_text_hdr, &prompt, &req_tc,
+                                               keep_alive, want_chunked_sse);
+        if (brc != -2) {
+            psionic_secure_zero(&req_tc, sizeof(req_tc));
+            buf_free(&prompt); free(js_sc); req_free(&r);
+            return brc;
+        }
+    }
+#endif
 
     ink_mutex_lock(&sv->state_mu);
     sv->in_flight++;
@@ -4536,6 +5189,29 @@ static int handle_metrics(Server *sv, int fd, const char *origin, int keep_alive
              mid, itl_sum,
              mid, ink_atomic_load(&sv->telemetry_clients));
     buf_adds(&out, line);
+#ifdef INKLING_HAS_BATCH_SCHEDULER
+    {
+        int m_slots = sv->max_slots > 0 ? sv->max_slots : 1;
+        uint64_t p_forks = 0, p_saved = 0, aborts = 0;
+        ink_mutex_lock(&sv->state_mu);
+        p_forks = sv->m_prefix_fork_count;
+        p_saved = sv->m_prefix_fork_saved_toks;
+        aborts = sv->m_aborted_requests;
+        ink_mutex_unlock(&sv->state_mu);
+        snprintf(line, sizeof line,
+                 "# TYPE psionic_max_slots gauge\n"
+                 "psionic_max_slots{model_name=\"%s\"} %d\n"
+                 "# TYPE psionic_prefix_fork_total counter\n"
+                 "psionic_prefix_fork_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_prefix_fork_saved_tokens_total counter\n"
+                 "psionic_prefix_fork_saved_tokens_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_aborted_requests_total counter\n"
+                 "psionic_aborted_requests_total{model_name=\"%s\"} %llu\n",
+                 mid, m_slots, mid, (unsigned long long)p_forks,
+                 mid, (unsigned long long)p_saved, mid, (unsigned long long)aborts);
+        buf_adds(&out, line);
+    }
+#endif
     if (!out.data || send_http_text_ex(fd, 200, "OK", "text/plain; version=0.0.4; charset=utf-8", origin, out.data, out.len, keep_alive) != 0) keep_alive = 0;
     buf_free(&out);
     return keep_alive;
@@ -4738,15 +5414,27 @@ static void conn_thread(void *arg) {
             ink_mutex_unlock(&sv->state_mu);
             PsionicL3Stats l3s;
             psionic_l3_get_stats(sv->l3_store, &l3s);
+            int h_max_slots = 1, h_act_slots = 0, h_spec_k = 0;
+            const char *h_spec_src = "none";
+#ifdef INKLING_HAS_BATCH_SCHEDULER
+            static const char *const k_ink_spec_names[5] = { "none", "ngram_lookup", "mtp", "dspark", "dflash2" };
+            h_max_slots = sv->max_slots > 0 ? sv->max_slots : 1;
+            if (sv->batch_sched) ps_batch_stats(sv->batch_sched, &h_act_slots, NULL, NULL);
+            int ssrc_i = ink_atomic_load(&sv->last_spec_source);
+            h_spec_src = (ssrc_i >= 0 && ssrc_i < 5) ? k_ink_spec_names[ssrc_i] : "none";
+            h_spec_k = ink_atomic_load(&sv->last_spec_k);
+#endif
             Buf ok = {0};
-            char head[512];
+            char head[640];
             snprintf(head, sizeof head,
-                     "{\"status\":\"ok\",\"engine\":\"%s\",\"ctx\":%d,\"lora\":%s,\"busy\":%s,\"zdr\":%s,"
+                     "{\"status\":\"ok\",\"engine\":\"%s\",\"ctx\":%d,\"max_slots\":%d,\"active_slots\":%d,"
+                     "\"spec_source\":\"%s\",\"spec_k\":%d,\"lora\":%s,\"busy\":%s,\"zdr\":%s,"
                      "\"cache_ttl_sec\":%d,\"disk_cache_encrypted\":%s,\"l3_enabled\":%s,"
                      "\"l3_hits_tokens\":%llu,\"l3_blocks_written\":%llu,\"l3_blocks_deduped\":%llu,"
                      "\"l3_last_restore_ms\":%.3f,\"l3_last_restored_tokens\":%d,"
                      "\"telemetry_clients\":%d,\"model\":\"",
-                     sv->engine, sv->max_ctx, sv->has_lora ? "true" : "false", busy ? "true" : "false",
+                     sv->engine, sv->max_ctx, h_max_slots, h_act_slots, h_spec_src, h_spec_k,
+                     sv->has_lora ? "true" : "false", busy ? "true" : "false",
                      sv->zdr_mode ? "true" : "false", sv->cache_ttl_sec,
                      sv->encrypt_disk_cache ? "true" : "false",
                      sv->l3_store ? "true" : "false",
@@ -4917,6 +5605,11 @@ int main(int argc, char **argv) {
     int64_t l3_max_write_gib_day = -1;
     int max_body_mb = 4;
     int probe_hw = 0;
+    int max_slots = 4;
+    {
+        const char *ms_env = getenv("PSIONIC_MAX_SLOTS");
+        if (ms_env && ms_env[0]) max_slots = atoi(ms_env);
+    }
 
     for (int i = 1; i < argc; i++) {
         if ((!strcmp(argv[i], "--model") || !strcmp(argv[i], "-m")) && i + 1 < argc) gguf = argv[++i];
@@ -4928,6 +5621,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--allow-origin") && i + 1 < argc) allow_origin = argv[++i];
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if ((!strcmp(argv[i], "--ctx") || !strcmp(argv[i], "--ctx-size")) && i + 1 < argc) max_ctx = atoi(argv[++i]);
+        else if ((!strcmp(argv[i], "--max-slots") || !strcmp(argv[i], "--max-batch")) && i + 1 < argc) max_slots = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--idle-exit-s") && i + 1 < argc) idle_exit_s = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--allow-docker-host")) allow_docker_host = 1;
         else if (!strcmp(argv[i], "--zdr")) zdr_mode = 1;
@@ -5053,6 +5747,56 @@ int main(int argc, char **argv) {
     sv.tok_tool_error  = ink_find_token(sv.sess, "<|content_tool_error|>");
     sv.tok_end_msg     = ink_find_token(sv.sess, "<|end_message|>");
     sv.tok_eog         = ink_eos_token(sv.sess);
+#ifdef INKLING_HAS_BATCH_SCHEDULER
+    if (max_slots < 1) max_slots = 1;
+    if (max_slots > 8) max_slots = 8;
+    sv.max_slots       = max_slots;
+    sv.tok_return      = ink_find_token(sv.sess, "<|return|>");
+    sv.tok_endoftext   = ink_find_token(sv.sess, "<|endoftext|>");
+    sv.tok_call        = ink_find_token(sv.sess, "<|call|>");
+    InkWorkerThread batch_worker_th = 0;
+    int batch_worker_started = 0;
+    if (sv.max_slots > 1) {
+        int slot_ctx = sv.max_ctx < 8192 ? sv.max_ctx : 8192;
+        sv.slot_max_ctx = slot_ctx;
+        int slots_ok = 1;
+        for (int s = 0; s < sv.max_slots; s++) {
+            if (ink_open_slot(sv.sess, slot_ctx, &sv.slot_sessions[s], err, sizeof err) != 0) {
+                fprintf(stderr, "[psionic-inkling-serve] ink_open_slot[%d] failed (%s); falling back to --max-slots 1\n", s, err);
+                slots_ok = 0;
+                break;
+            }
+        }
+        if (slots_ok) {
+            PsBatchConfig bcfg;
+            memset(&bcfg, 0, sizeof bcfg);
+            bcfg.max_slots = sv.max_slots;
+            bcfg.max_step_tokens = 512;
+            bcfg.prefill_chunk = 256;
+            bcfg.kv_budget_tokens = sv.max_slots * (slot_ctx + 128);
+            bcfg.state_overhead = 64;
+            bcfg.target_tpot_ns = 50000000LL;
+            bcfg.base_step_ns = 12000000LL;
+            bcfg.row_ns = 80000LL;
+            bcfg.enable_ngram = true;
+            if (ps_batch_create(&bcfg, &sv.batch_sched) != 0 || !sv.batch_sched ||
+                ink_spawn_joinable(&batch_worker_th, ink_batch_worker_entry, &sv) != 0) {
+                if (sv.batch_sched) { ps_batch_destroy(sv.batch_sched); sv.batch_sched = NULL; }
+                slots_ok = 0;
+            } else {
+                batch_worker_started = 1;
+            }
+        }
+        if (!slots_ok) {
+            for (int s = 0; s < sv.max_slots; s++) {
+                if (sv.slot_sessions[s]) { ink_close(sv.slot_sessions[s]); sv.slot_sessions[s] = NULL; }
+            }
+            sv.max_slots = 1;
+        }
+    }
+#else
+    (void)max_slots;
+#endif
     double load_s = now_sec() - t0;
     double warm_s = 0.0;
     const char *no_warm = getenv("INK_NO_WARMUP");
@@ -5143,6 +5887,12 @@ int main(int argc, char **argv) {
     }
 
     sock_close_listener(srv);
+#ifdef INKLING_HAS_BATCH_SCHEDULER
+    ink_atomic_store(&sv.stop_worker, 1);
+    if (sv.batch_sched) ps_batch_shutdown(sv.batch_sched);
+    if (batch_worker_started) ink_join_thread(batch_worker_th);
+    if (sv.batch_sched) { ps_batch_destroy(sv.batch_sched); sv.batch_sched = NULL; }
+#endif
     /* Wake any active telemetry subscribers and wait briefly for clean detach before destroying mutexes. */
     ink_mutex_lock(&sv.telem_mu);
     ink_cond_broadcast(&sv.telem_cv);
@@ -5152,6 +5902,11 @@ int main(int argc, char **argv) {
     ink_mutex_unlock(&sv.telem_mu);
     /* Wait for any in-flight inference thread (already winding down because g_stop=1) before freeing the engine. */
     ink_mutex_lock(&sv.sess_mu);
+#ifdef INKLING_HAS_BATCH_SCHEDULER
+    for (int s = 0; s < 8; s++) {
+        if (sv.slot_sessions[s]) { ink_close(sv.slot_sessions[s]); sv.slot_sessions[s] = NULL; }
+    }
+#endif
     if (sv.l3_store) {
         psionic_l3_close(sv.l3_store);
         sv.l3_store = NULL;

@@ -803,3 +803,144 @@ tpu_ds_admit :: (req:TpuDsAdmitRequest)->TpuDsAdmitPlan #export_c #effects(all) 
         }
     };
 }
+
+// ---- DPA x Wide EP (DEP) Multi-Slot Batch Admission (Issue #1195 / IR3) ----
+// Each host/sub-host attention TP group (tp_ways dividing devices_per_host -> 0 inter-host
+// attention sync) holds local_batch = ceil(batch_size / dpa_ways) independent request KV slots
+// (win_kv + comp_kv + idx_k + comp_carry) while all 384 routed experts shard pod-wide across ep_ways.
+
+TPU_DS_MAX_BATCH :: 32;
+TPU_DS_INDEX_DIM :: 128;
+TPU_DS_MAX_SEQ_CAP :: 1048576;
+
+TpuDsDepPlan :: struct {
+    admit:TpuDsAdmitPlan;
+    batch_size:int;
+    dpa_ways:int;
+    local_batch:int;
+    per_slot_kv_bytes:int;
+    intra_host_attn:bool;
+}
+
+tpu_ds_topology_v5e_64 :: ()->TpuTopology #export_c #effects(all) {
+    // v5litepod-64 = 64 v5e chips across 16 host VMs (4 chips/host: intra-host TP=4, DPA=16, Wide EP=64).
+    return TpuTopology.{chip=TpuChip.v5e,devices=64,hosts=16,mesh=TpuMesh.{tp_ways=4,pp_ways=1,dp_ways=16}};
+}
+
+tpu_ds_kv_slot_bytes :: (n_layers:int,sliding_window:int,max_comp_seq:int,head_dim:int,index_dim:int)->int #export_c #effects(all) {
+    if n_layers<4 || n_layers>256 ||
+       sliding_window<1 || sliding_window>TPU_DS_MAX_SEQ_CAP ||
+       max_comp_seq<1 || max_comp_seq>TPU_DS_MAX_SEQ_CAP ||
+       head_dim<1 || head_dim>16384 ||
+       index_dim<1 || index_dim>16384 {
+        return 0;
+    }
+    win_bytes:=n_layers*sliding_window*head_dim*2;
+    comp_bytes:=4*max_comp_seq*head_dim*2;
+    idx_bytes:=4*max_comp_seq*index_dim*2;
+    carry_bytes:=3*2*head_dim*4;
+    return win_bytes+comp_bytes+idx_bytes+carry_bytes;
+}
+
+tpu_ds_admit_dep :: (base_req:TpuDsAdmitRequest,batch_size:int,sliding_window:int,max_comp_seq:int,index_dim:int)->TpuDsDepPlan #export_c #effects(all) {
+    out:TpuDsDepPlan;
+    if batch_size<1 || batch_size>TPU_DS_MAX_BATCH {
+        out.admit.status=TpuDsAdmitStatus.budget;
+        return out;
+    }
+    slot_kv:=tpu_ds_kv_slot_bytes(base_req.shape.n_layers,sliding_window,max_comp_seq,base_req.shape.head_dim,index_dim);
+    if slot_kv==0 || base_req.shape.kv_heads<1 {
+        out.admit.status=TpuDsAdmitStatus.divisibility;
+        return out;
+    }
+    devices:=base_req.topology.devices;
+    hosts:=base_req.topology.hosts;
+    tp:=base_req.topology.mesh.tp_ways;
+    dpa:=base_req.topology.mesh.dp_ways;
+    if hosts<1 || hosts>devices || devices%hosts!=0 || tp<1 || dpa<1 || (devices/hosts)%tp!=0 {
+        out.admit.status=TpuDsAdmitStatus.topology;
+        return out;
+    }
+    b_local:=tpu_ds_ceil_div(batch_size,dpa);
+    req:=base_req;
+    if req.ep_ways==0 {req.ep_ways=tp*dpa;}
+    req.kv_budget_bytes=b_local*slot_kv*base_req.shape.kv_heads;
+    admit:=tpu_ds_admit(req);
+    out.admit=admit;
+    if admit.status!=TpuDsAdmitStatus.ok {return out;}
+    out.batch_size=batch_size;
+    out.dpa_ways=dpa;
+    out.local_batch=b_local;
+    out.per_slot_kv_bytes=slot_kv;
+    out.intra_host_attn=true;
+    return out;
+}
+
+#test "DPA x Wide EP (DEP) admits B = 1..32 on v6e-16, v5litepod-64, v6e-32, v6e-64, v5p-8, and v7x-4" {
+    // Exact per-slot KV byte count at L=40, W=128, C=2048, d=512, idim=128 matches tpu-deepseek-loader.c:
+    // 5,242,880 + 8,388,608 + 2,097,152 + 12,288 = 15,740,928 B.
+    s_kv:=tpu_ds_kv_slot_bytes(40,128,2048,512,128);
+    #assert s_kv==15740928;
+    #assert tpu_ds_kv_slot_bytes(4,1,1,1,1)==4*1*1*2+4*1*1*2+4*1*1*2+24;
+    #assert tpu_ds_kv_slot_bytes(256,TPU_DS_MAX_SEQ_CAP,TPU_DS_MAX_SEQ_CAP,16384,16384)>0;
+    #assert tpu_ds_kv_slot_bytes(3,128,2048,512,128)==0 && tpu_ds_kv_slot_bytes(257,128,2048,512,128)==0;
+    #assert tpu_ds_kv_slot_bytes(40,0,2048,512,128)==0 && tpu_ds_kv_slot_bytes(40,TPU_DS_MAX_SEQ_CAP+1,2048,512,128)==0;
+    #assert tpu_ds_kv_slot_bytes(40,128,0,512,128)==0 && tpu_ds_kv_slot_bytes(40,128,TPU_DS_MAX_SEQ_CAP+1,512,128)==0;
+    #assert tpu_ds_kv_slot_bytes(40,128,2048,0,128)==0 && tpu_ds_kv_slot_bytes(40,128,2048,16385,128)==0;
+    #assert tpu_ds_kv_slot_bytes(40,128,2048,512,0)==0 && tpu_ds_kv_slot_bytes(40,128,2048,512,16385)==0;
+
+    // 1. v6e-16 (2 hosts x 8 Trillium chips: TP=8 intra-host, DPA=2, Wide EP=16 via ep_ways=0 default!) at B=16 and B=32:
+    v6e_req:=tpu_ds_test_req(tpu_ds_topology_v6e_16(),0,TpuDsEngramMode.host_mmap_engram,0,TPU_DS_DSPARK_BYTES,true,2147483648);
+    p16:=tpu_ds_admit_dep(v6e_req,16,128,4096,128);
+    #assert p16.admit.status==TpuDsAdmitStatus.ok && p16.intra_host_attn && p16.batch_size==16 && p16.dpa_ways==2 && p16.local_batch==8;
+    #assert p16.admit.ep_ways==16 && p16.admit.experts_per_device==24 && p16.admit.budget.per_device_kv_bytes==8*p16.per_slot_kv_bytes;
+    p32:=tpu_ds_admit_dep(v6e_req,32,128,8192,128);
+    #assert p32.admit.status==TpuDsAdmitStatus.ok && p32.local_batch==16 && p32.admit.budget.per_device_kv_bytes==16*p32.per_slot_kv_bytes;
+
+    // 2. v5litepod-64 (16 hosts x 4 v5e chips: TP=4 intra-host, DPA=16, Wide EP=64 -> 6 experts/chip):
+    t64:=tpu_ds_topology_v5e_64();
+    #assert t64.chip==TpuChip.v5e && t64.devices==64 && t64.hosts==16 && t64.mesh.tp_ways==4 && t64.mesh.dp_ways==16;
+    v5e_req:=tpu_ds_test_req(t64,64,TpuDsEngramMode.device_sharded_engram,0,TPU_DS_DSPARK_BYTES,true,2147483648);
+    pv5:=tpu_ds_admit_dep(v5e_req,32,128,8192,128);
+    #assert pv5.admit.status==TpuDsAdmitStatus.ok && pv5.dpa_ways==16 && pv5.local_batch==2 && pv5.admit.experts_per_device==6;
+    #assert pv5.admit.budget.per_device_kv_bytes==2*pv5.per_slot_kv_bytes;
+
+    // 3. Single-device boundary + multi-KV-head scaling (kv_heads=2):
+    u1:=tpu_ds_test_req(tpu_topology_v6e_1(),1,TpuDsEngramMode.device_sharded_engram,0,0,false,0);
+    u1.hbm_per_device_bytes=TPU_MAX_HBM_BYTES;
+    u1.routed_weight_bytes=1024;u1.non_routed_weight_bytes=1024;u1.engram_weight_bytes=1024;
+    u1.shape.kv_heads=2;
+    pu1:=tpu_ds_admit_dep(u1,1,1,1,1);
+    #assert pu1.admit.status==TpuDsAdmitStatus.ok && pu1.admit.budget.per_device_kv_bytes==2*pu1.per_slot_kv_bytes;
+
+    // Refusals: batch bounds, inter-host TP (dph=4, tp=8 -> dph%tp != 0), invalid topology/kv_heads, HBM overflow.
+    #assert tpu_ds_admit_dep(v6e_req,0,128,2048,128).admit.status==TpuDsAdmitStatus.budget;
+    #assert tpu_ds_admit_dep(v6e_req,1,128,2048,128).admit.status==TpuDsAdmitStatus.ok;
+    #assert tpu_ds_admit_dep(v6e_req,33,128,2048,128).admit.status==TpuDsAdmitStatus.budget;
+    #assert tpu_ds_admit_dep(v6e_req,8,0,2048,128).admit.status==TpuDsAdmitStatus.divisibility;
+    bad_kvh:=v6e_req;bad_kvh.shape.kv_heads=0;#assert tpu_ds_admit_dep(bad_kvh,8,128,2048,128).admit.status==TpuDsAdmitStatus.divisibility;
+
+    inter_tp:=v6e_req;
+    inter_tp.topology=TpuTopology.{chip=TpuChip.v5e,devices=16,hosts=4,mesh=TpuMesh.{tp_ways=8,pp_ways=1,dp_ways=2}};
+    #assert tpu_ds_admit_dep(inter_tp,8,128,2048,128).admit.status==TpuDsAdmitStatus.topology;
+    bad_t:=v6e_req;bad_t.topology.hosts=0;#assert tpu_ds_admit_dep(bad_t,8,128,2048,128).admit.status==TpuDsAdmitStatus.topology;
+    bad_t=v6e_req;bad_t.topology.hosts=17;#assert tpu_ds_admit_dep(bad_t,8,128,2048,128).admit.status==TpuDsAdmitStatus.topology;
+    bad_t=v6e_req;bad_t.topology.hosts=3;#assert tpu_ds_admit_dep(bad_t,8,128,2048,128).admit.status==TpuDsAdmitStatus.topology;
+    bad_t=v6e_req;bad_t.topology.mesh.tp_ways=0;#assert tpu_ds_admit_dep(bad_t,8,128,2048,128).admit.status==TpuDsAdmitStatus.topology;
+    bad_t=v6e_req;bad_t.topology.mesh.dp_ways=0;#assert tpu_ds_admit_dep(bad_t,8,128,2048,128).admit.status==TpuDsAdmitStatus.topology;
+    over:=v6e_req;over.xla_scratch_bytes=20000000000;
+    po:=tpu_ds_admit_dep(over,16,128,2048,128);
+    #assert po.admit.status==TpuDsAdmitStatus.hbm_exceeded && !po.intra_host_attn && po.batch_size==0;
+}
+
+#forall "DEP admission across B in 1..32 on v6e-{16,32,64} and v5e-64 scales local_batch = ceil(B / dpa) within 90% HBM" sl_idx:0..<4, b:1..<33 {
+    topo:=ifx sl_idx==0 then tpu_ds_topology_v6e_16() else (ifx sl_idx==1 then tpu_ds_topology_v6e_32() else (ifx sl_idx==2 then tpu_ds_topology_v6e_64() else tpu_ds_topology_v5e_64()));
+    mode:=ifx sl_idx==3 then TpuDsEngramMode.device_sharded_engram else TpuDsEngramMode.host_mmap_engram;
+    req:=tpu_ds_test_req(topo,0,mode,0,TPU_DS_DSPARK_BYTES,true,2147483648);
+    p:=tpu_ds_admit_dep(req,b,128,4096,128);
+    #assert p.admit.status==TpuDsAdmitStatus.ok && p.intra_host_attn;
+    #assert p.dpa_ways==topo.mesh.dp_ways && p.admit.ep_ways==topo.devices;
+    #assert p.local_batch==(b+p.dpa_ways-1)/p.dpa_ways;
+    #assert p.admit.budget.per_device_kv_bytes==p.local_batch*p.per_slot_kv_bytes;
+    #assert p.admit.budget.per_device_total_bytes*10<=p.admit.budget.per_device_hbm_bytes*9;
+}

@@ -276,6 +276,47 @@ static int test_all_ds41_modules_across_tp8_and_ep64(void) {
             if (compile_and_check_exec(mlir, (int)reps, 48, true, nullptr) != 0) return 1;
         }
     }
+
+    /* 4. IR3 DPA x Wide EP (DEP) decode_step module + #authority tpu_ds_admit_dep */
+    {
+        coax_t_TpuDsAdmitRequest areq;
+        coax_default_t_TpuDsAdmitRequest(&areq);
+        areq.topology = tpu_ds_topology_v6e_16();
+        areq.ep_ways = 16;
+        areq.engram_mode = COAX_TpuDsEngramMode_host_mmap_engram;
+        areq.shape = tpu_ds_v41_shape();
+        areq.host_ram_reserve_bytes = 17179869184LL;
+        areq.routed_weight_bytes = 288777830400LL;
+        areq.non_routed_weight_bytes = 10817285568LL;
+        areq.engram_weight_bytes = 202758032400LL;
+        areq.dspark_bytes = 7932874632LL;
+        areq.dspark_sharded = true;
+        areq.xla_scratch_bytes = 2147483648LL;
+        coax_t_TpuDsDepPlan dep = tpu_ds_admit_dep(areq, 16, 128, 4096, 128);
+        CHECK(dep.admit.status == COAX_TpuDsAdmitStatus_ok && dep.intra_host_attn);
+        CHECK(dep.batch_size == 16 && dep.dpa_ways == 2 && dep.local_batch == 8);
+
+        coax_t_TpuDs41Config dcfg;
+        coax_default_t_TpuDs41Config(&dcfg);
+        dcfg.n_layers = 40;
+        dcfg.batch = 16;
+        dcfg.tp_ways = 8;
+        dcfg.dpa_ways = 2;
+        dcfg.ep_ways = 16;
+        dcfg.max_comp_seq = 4096;
+        dcfg.max_seq = 4096;
+        dcfg.donate_kv = true;
+        dcfg.bf16_dense = true;
+        dcfg.engram_ici_sum = true;
+        CHECK(tpu_ds41_config_valid(dcfg) && tpu_ds41_local_batch(dcfg) == 8);
+        coax_t_TpuEmitResult dr = tpu_ds41_emit_dep_decode_step_module(out_v, dcfg, lay4_s);
+        CHECK(dr.status == COAX_TpuEmitStatus_ok);
+        std::string dmlir((const char *)buf.data(), (size_t)dr.written);
+        CHECK(dmlir.find("module @psionic_ds41_dep_decode_step") != std::string::npos);
+        CHECK(dmlir.find("%pos_vec: tensor<16xi32>") != std::string::npos);
+        CHECK(dmlir.find("%win_kv: tensor<40x8x128x512xbf16> {tf.aliasing_output = 4 : i32}") != std::string::npos);
+        if (compile_and_check_exec(dmlir, 16, 57, true, nullptr) != 0) return 1;
+    }
     return 0;
 }
 

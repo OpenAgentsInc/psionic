@@ -417,8 +417,8 @@ if [ "$ptx_bundle" = "only" ]; then
 fi
 
 if [[ "$coax" == "skip" ]]; then
-  [[ -s "$out/obj/qwen4-coax-bundle.c" && -s "$out/obj/qwen4-coax-bundle.h" ]] || {
-    echo "qwen4-cuda-build.sh: COAX=skip requires pre-emitted $out/obj/qwen4-coax-bundle.{c,h}" >&2
+  [[ -s "$out/obj/qwen4-coax-bundle.c" && -s "$out/obj/qwen4-coax-bundle.h" && -s "$out/obj/batch-coax.c" && -s "$out/obj/batch-coax.h" ]] || {
+    echo "qwen4-cuda-build.sh: COAX=skip requires pre-emitted $out/obj/{qwen4-coax-bundle,batch-coax}.{c,h}" >&2
     exit 1
   }
 else
@@ -441,9 +441,10 @@ else
 EOF
 
   "$coax" c "$bundle_src" "${coax_pkg[@]}" --release --library --header "$out/obj/qwen4-coax-bundle.h" > "$out/obj/qwen4-coax-bundle.c"
+  "$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c"
 fi
 
-cflags=(-std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -DQWEN4_HAS_COAX_BUNDLE=1 -I"$here" -I"$out/obj")
+cflags=(-std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -DQWEN4_HAS_COAX_BUNDLE=1 -DQWEN4_HAS_BATCH_SCHEDULER=1 -I"$here" -I"$out/obj")
 if [ "$target" = windows ]; then
   cc="${CC:-x86_64-w64-mingw32-gcc}"
   exe=.exe
@@ -495,9 +496,10 @@ else
 fi
 
 "$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/qwen4-coax-bundle.c" -o "$out/obj/qwen4-coax-bundle.o"
+"$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/batch-coax.c" -o "$out/obj/batch-coax.o"
 
-core_objs=("$out/obj/cuda-host.o" "$out/obj/qwen4-gguf.o" "$out/obj/qwen4-tokenizer.o" "$out/obj/qwen4-vision.o" "$out/obj/qwen4-coax-bundle.o" "$out/obj/l3-cache.o" "$out/obj/qwen4-cuda.o")
-for unit in cuda-host qwen4-gguf qwen4-tokenizer qwen4-vision l3-cache qwen4-cuda; do
+core_objs=("$out/obj/cuda-host.o" "$out/obj/batch-coax.o" "$out/obj/batch-scheduler.o" "$out/obj/qwen4-gguf.o" "$out/obj/qwen4-tokenizer.o" "$out/obj/qwen4-vision.o" "$out/obj/qwen4-coax-bundle.o" "$out/obj/l3-cache.o" "$out/obj/qwen4-cuda.o")
+for unit in cuda-host batch-scheduler qwen4-gguf qwen4-tokenizer qwen4-vision l3-cache qwen4-cuda; do
   "$cc" "${cflags[@]}" -c "$here/$unit.c" -o "$out/obj/$unit.o"
 done
 if [[ -f "$here/qwen4-dflash.c" ]]; then

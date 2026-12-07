@@ -50,6 +50,7 @@ mkdir -p "$out/obj"
 pids=()
 "$coax" metal-compute "$repo/psionic/lib/inkling/kernels.coax" "${coax_pkg[@]}" --release > "$out/inkling-kernels.metal" & pids+=($!)
 "$coax" c "$repo/psionic/lib/inkling/json-schema.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/json-schema.h" > "$out/obj/json-schema.c" & pids+=($!)
+"$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 # Validate the emitted Metal kernel source at build time whenever the macOS Metal toolchain is installed,
@@ -72,13 +73,15 @@ pids=()
 /usr/bin/clang -std=c11 "${cflags[@]}" -Werror -c "$here/l3-cache.c" -o "$out/obj/l3-cache.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/inkling-metal.c" -o "$out/obj/inkling-metal.o" & pids+=($!)
 /usr/bin/clang -std=c11 -mmacosx-version-min=14.0 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/json-schema.c" -o "$out/obj/json-schema.o" & pids+=($!)
-/usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/inkling-serve.c" -o "$out/obj/inkling-serve.o" & pids+=($!)
+/usr/bin/clang -std=c11 -mmacosx-version-min=14.0 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/batch-coax.c" -o "$out/obj/batch-coax.o" & pids+=($!)
+/usr/bin/clang -std=c11 "${cflags[@]}" -Werror -c "$here/batch-scheduler.c" -o "$out/obj/batch-scheduler.o" & pids+=($!)
+/usr/bin/clang -std=c11 "${cflags[@]}" -DINKLING_HAS_BATCH_SCHEDULER=1 -c "$here/inkling-serve.c" -o "$out/obj/inkling-serve.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/inkling-cli.c" -o "$out/obj/inkling-cli.o" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 pids=()
 /usr/bin/clang -mmacosx-version-min=14.0 -O2 \
-  "$out/obj/metal-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-metal.o" "$out/obj/json-schema.o" "$out/obj/l3-cache.o" "$out/obj/inkling-serve.o" \
+  "$out/obj/metal-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-metal.o" "$out/obj/json-schema.o" "$out/obj/batch-coax.o" "$out/obj/batch-scheduler.o" "$out/obj/l3-cache.o" "$out/obj/inkling-serve.o" \
   -framework Metal -framework Foundation -lm -lpthread -o "$out/psionic-inkling-serve" & pids+=($!)
 /usr/bin/clang -mmacosx-version-min=14.0 -O2 \
   "$out/obj/metal-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-metal.o" "$out/obj/json-schema.o" "$out/obj/l3-cache.o" "$out/obj/inkling-cli.o" \

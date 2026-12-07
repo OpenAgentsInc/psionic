@@ -1043,6 +1043,7 @@ struct InkSession {
     /* Opt-in low-overhead tensor probe telemetry (0 overhead when telemetry_enabled == 0). */
     int telemetry_enabled;
     int telemetry_stride;
+    int is_slot_clone;
     int telemetry_has_sample;
     int telemetry_next_moe_slot;
     int telemetry_sample_seq;
@@ -4652,6 +4653,34 @@ static void ink_zeroize_snap_slot(InkSession *s, int i) {
 void ink_close(InkSession *s) {
     if (!s) return;
     ink_cancel_inflight(s);
+    if (s->is_slot_clone) {
+        if (s->zdr_mode && s->live_tokens && s->live_len > 0) {
+            ink_secure_zero_mem(s->live_tokens, (size_t)s->live_len * sizeof(int32_t));
+        }
+        free(s->live_tokens);
+        free(s->tok_hist);
+        free(s->pred_toks);
+        free(s->sess_hist);
+        for (int il = 0; il < INK_MAX_SLOTS; il++) {
+            pm_free(s->kv_k[il]);
+            pm_free(s->kv_v[il]);
+        }
+        pm_free(s->conv_all);
+        pm_free(s->conv_backup);
+        pm_free(s->conv_raw_log);
+        pm_free(s->logits_buf[0]);
+        pm_free(s->logits_buf[1]);
+        pm_free(s->hidden_out[0]);
+        pm_free(s->hidden_out[1]);
+        pm_free(s->argmax_out_buf[0]);
+        pm_free(s->argmax_out_buf[1]);
+        pm_free(s->topk_vals[0]);
+        pm_free(s->topk_vals[1]);
+        pm_free(s->topk_ids[0]);
+        pm_free(s->topk_ids[1]);
+        free(s);
+        return;
+    }
     if (s->disk_thr_started) {
         pthread_mutex_lock(&s->disk_mu);
         s->disk_stop = 1;
@@ -8489,6 +8518,655 @@ static int ink_verify_batch(InkSession *s, const int32_t *tokens, int nb) {
     return 0;
 }
 
+int ink_open_slot(InkSession *primary, int slot_max_ctx,
+                  InkSession **out_slot, char *err, size_t err_bytes) {
+    if (out_slot) *out_slot = NULL;
+    if (!primary || !out_slot) {
+        if (err && err_bytes) snprintf(err, err_bytes, "invalid primary InkSession for slot open");
+        return 1;
+    }
+    InkSession *sl = (InkSession *)calloc(1, sizeof(InkSession));
+    if (!sl) {
+        if (err && err_bytes) snprintf(err, err_bytes, "InkSession slot calloc failed");
+        return 1;
+    }
+    *sl = *primary;
+    sl->is_slot_clone = 1;
+    sl->disk_thr_started = 0;
+    sl->disk_q_head = sl->disk_q_tail = sl->disk_q_len = 0;
+    memset(sl->disk_q, 0, sizeof(sl->disk_q));
+    sl->can_verify_nb = 0;
+    sl->telemetry_enabled = 0;
+    sl->prep_batch = NULL;
+    sl->inflight_active = 0;
+    memset(&sl->dspark, 0, sizeof(sl->dspark));
+    memset(sl->snaps, 0, sizeof(sl->snaps));
+    sl->live_tokens = NULL;
+    sl->tok_hist = NULL;
+    sl->pred_toks = NULL;
+    sl->pred_len = sl->pred_cap = 0;
+    sl->sess_hist = NULL;
+    sl->sess_hist_len = sl->sess_hist_cap = 0;
+    sl->spec_old_conv = NULL;
+    memset(sl->kv_k, 0, sizeof(sl->kv_k));
+    memset(sl->kv_v, 0, sizeof(sl->kv_v));
+    sl->conv_all = NULL;
+    sl->conv_backup = NULL;
+    sl->conv_raw_log = NULL;
+    sl->logits_buf[0] = sl->logits_buf[1] = NULL;
+    sl->hidden_out[0] = sl->hidden_out[1] = NULL;
+    sl->argmax_out_buf[0] = sl->argmax_out_buf[1] = NULL;
+    sl->topk_vals[0] = sl->topk_vals[1] = NULL;
+    sl->topk_ids[0] = sl->topk_ids[1] = NULL;
+
+    const InkHParams *hp = &sl->gguf.hp;
+    int mctx = (slot_max_ctx > 0 && slot_max_ctx <= primary->max_ctx) ? slot_max_ctx : primary->max_ctx;
+    sl->max_ctx = mctx;
+    sl->swa_cap_min = mctx;
+    for (int il = 0; il < sl->n_slots; il++) {
+        int ip = (il < hp->n_phys) ? il : (int)(hp->loop_start + (il - hp->n_phys) % (hp->loop_end - hp->loop_start));
+        int cap = hp->is_swa[ip] ? (primary->kv_cap[il] < mctx ? primary->kv_cap[il] : mctx) : mctx;
+        sl->kv_cap[il] = cap;
+        if (hp->is_swa[ip] && cap < sl->swa_cap_min) sl->swa_cap_min = cap;
+    }
+
+    size_t nv = (size_t)hp->n_vocab;
+    size_t d = (size_t)hp->n_embd;
+    sl->live_tokens = (int32_t *)calloc((size_t)mctx + 16u, sizeof(int32_t));
+    sl->tok_hist = (int32_t *)calloc((size_t)mctx + 16u, sizeof(int32_t));
+    if (!sl->live_tokens || !sl->tok_hist ||
+        pm_alloc((size_t)sl->conv_all_elems * 4u, &sl->conv_all) != PM_OK ||
+        pm_alloc((size_t)sl->conv_all_elems * 4u, &sl->conv_backup) != PM_OK ||
+        pm_alloc((size_t)sl->n_slots * (size_t)sl->raw_slot_stride * 4u, &sl->conv_raw_log) != PM_OK ||
+        pm_alloc(nv * 4u, &sl->logits_buf[0]) != PM_OK ||
+        pm_alloc(nv * 4u, &sl->logits_buf[1]) != PM_OK ||
+        pm_alloc(d * 4u, &sl->hidden_out[0]) != PM_OK ||
+        pm_alloc(d * 4u, &sl->hidden_out[1]) != PM_OK ||
+        pm_alloc(16u, &sl->argmax_out_buf[0]) != PM_OK ||
+        pm_alloc(16u, &sl->argmax_out_buf[1]) != PM_OK ||
+        pm_alloc(64u * 4u, &sl->topk_vals[0]) != PM_OK ||
+        pm_alloc(64u * 4u, &sl->topk_vals[1]) != PM_OK ||
+        pm_alloc(64u * 4u, &sl->topk_ids[0]) != PM_OK ||
+        pm_alloc(64u * 4u, &sl->topk_ids[1]) != PM_OK) {
+        if (err && err_bytes) snprintf(err, err_bytes, "InkSession slot state alloc failed: %s", pm_log());
+        ink_close(sl);
+        return 1;
+    }
+    for (int il = 0; il < sl->n_slots; il++) {
+        size_t kv_bytes = (size_t)sl->kv_cap[il] * (size_t)sl->kv_row_u16 * sizeof(uint16_t);
+        if (pm_alloc(kv_bytes ? kv_bytes : 64u, &sl->kv_k[il]) != PM_OK ||
+            pm_alloc(kv_bytes ? kv_bytes : 64u, &sl->kv_v[il]) != PM_OK) {
+            if (err && err_bytes) snprintf(err, err_bytes, "InkSession slot KV alloc failed at il=%d: %s", il, pm_log());
+            ink_close(sl);
+            return 1;
+        }
+    }
+    pm_commit_residency();
+    ink_reset(sl);
+    *out_slot = sl;
+    return 0;
+}
+
+int ink_fork_state(InkSession *dst, const InkSession *src) {
+    if (!dst || !src || src->pos < 0 || src->pos > dst->max_ctx) return 1;
+    ink_flush_spec((InkSession *)src);
+    ink_cancel_inflight((InkSession *)src);
+    ink_reset(dst);
+    if (src->pos == 0) return 0;
+
+    const InkHParams *hp = &dst->gguf.hp;
+    memcpy(pm_contents(dst->conv_all), pm_contents(src->conv_all), (size_t)dst->conv_all_elems * sizeof(float));
+    size_t kv_row = (size_t)dst->kv_row_u16;
+    for (int il = 0; il < dst->n_slots; il++) {
+        int ip = (il < hp->n_phys) ? il : (int)(hp->loop_start + (il - hp->n_phys) % (hp->loop_end - hp->loop_start));
+        const uint16_t *sk = (const uint16_t *)pm_contents(src->kv_k[il]);
+        const uint16_t *sv = (const uint16_t *)pm_contents(src->kv_v[il]);
+        uint16_t *dk = (uint16_t *)pm_contents(dst->kv_k[il]);
+        uint16_t *dv = (uint16_t *)pm_contents(dst->kv_v[il]);
+        if (!hp->is_swa[ip]) {
+            size_t b = (size_t)src->pos * kv_row * sizeof(uint16_t);
+            memcpy(dk, sk, b);
+            memcpy(dv, sv, b);
+        } else {
+            int win = (src->pos < (int)hp->swa) ? src->pos : (int)hp->swa;
+            int p0 = src->pos - win;
+            for (int p = p0; p < src->pos; p++) {
+                memcpy(dk + (size_t)(p % dst->kv_cap[il]) * kv_row, sk + (size_t)(p % src->kv_cap[il]) * kv_row, kv_row * sizeof(uint16_t));
+                memcpy(dv + (size_t)(p % dst->kv_cap[il]) * kv_row, sv + (size_t)(p % src->kv_cap[il]) * kv_row, kv_row * sizeof(uint16_t));
+            }
+        }
+    }
+    if (src->live_tokens && dst->live_tokens && src->live_len >= src->pos) {
+        memcpy(dst->live_tokens, src->live_tokens, (size_t)src->pos * sizeof(int32_t));
+        dst->live_len = src->pos;
+    }
+    if (src->tok_hist && dst->tok_hist) {
+        int hl = src->tok_hist_len < src->pos ? src->tok_hist_len : src->pos;
+        if (hl > 0) memcpy(dst->tok_hist, src->tok_hist, (size_t)hl * sizeof(int32_t));
+        dst->tok_hist_len = hl;
+    }
+    dst->pos = src->pos;
+    dst->max_pos_written = src->pos;
+    dst->swa_valid_from = (dst->swa_cap_min > 0 && src->pos > dst->swa_cap_min) ? (src->pos - dst->swa_cap_min) : 0;
+    dst->live_salt_id = src->live_salt_id;
+    dst->cur_salt_id = src->cur_salt_id;
+    return 0;
+}
+
+static int dispatch_layer_slots_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_blocks,
+                                   int has_messages, InkSession **slots, const float *taus, int64_t nb) {
+    PmBatch batch = *bp;
+    const InkHParams *hp = &s->gguf.hp;
+    const InkLayerTensors *L = &s->gguf.layers[ip];
+    const FastLayer *FL = &s->fast_layers[ip];
+    int64_t d = hp->n_embd, n_head = hp->n_head, n_head_kv = hp->n_head_kv, hd = hp->head_dim;
+    int64_t n_q = n_head * hd, n_kv = n_head_kv * hd, n_rel = hp->rel_len;
+    int is_swa = hp->is_swa[ip], is_blk = (ip % hp->block_size == 0);
+    int64_t bd = nb * d;
+    int64_t msg_base = has_messages ? ((int64_t)(ip - hp->loop_start) * 4 * bd) : 0;
+
+    if (is_blk) {
+        if (*n_blocks >= INK_MAX_BLOCKS) { snprintf(s->error, sizeof s->error, "block count overflow"); return 1; }
+        CALL(s, batch, K_COPY, (bd + INK_NT - 1) / INK_NT, a_int(bd), a_f32v(s->cur, 0, bd),
+             a_f32v(s->blocks, (int64_t)(*n_blocks) * bd, bd));
+    }
+    int use_mma = (getenv("INK_NO_MMA32") == NULL);
+    int use_q8s_attn = (s->fast_buf && s->fast_is_q8s && FL->attn_qrgkv_s.qs.off >= 0);
+    int use_q4s_attn = (s->fast_buf && !s->fast_is_q8s && FL->attn_qrgkv_s.qs.off >= 0 && FL->attn_q_s.qs.off >= 0 && FL->attn_sink_s.qs.off >= 0);
+    PmBuffer q_in = s->inp_q, k_in = s->inp_k, v_in = s->inp_v;
+    int64_t qkv_n_parts = 0;
+    if (!has_messages) {
+        if (!L->attn_res_query.present) {
+            if (is_swa) {
+                CALL(s, batch, K_RMSNORM, nb, a_int(d), a_int(1), a_f32(hp->rms_eps),
+                     a_f32v(s->cur, 0, bd), a_tensor_f32(s, &L->attn_norm), a_f32v(s->inp_q, 0, bd));
+                k_in = s->inp_q; v_in = s->inp_q;
+            } else {
+                CALL(s, batch, K_RMSNORM, nb, a_int(d), a_int(1), a_f32(hp->rms_eps),
+                     a_f32v(s->cur, 0, bd), a_tensor_f32(s, &L->attn_q_inp_norm), a_f32v(s->inp_q, 0, bd));
+                CALL(s, batch, K_RMSNORM, nb, a_int(d), a_int(1), a_f32(hp->rms_eps),
+                     a_f32v(s->cur, 0, bd), a_tensor_f32(s, &L->attn_k_inp_norm), a_f32v(s->inp_k, 0, bd));
+                CALL(s, batch, K_RMSNORM, nb, a_int(d), a_int(1), a_f32(hp->rms_eps),
+                     a_f32v(s->cur, 0, bd), a_tensor_f32(s, &L->attn_v_inp_norm), a_f32v(s->inp_v, 0, bd));
+            }
+        } else if (is_swa) {
+            CALL(s, batch, K_MIX_RMSNORM_NB, nb, a_int(d), a_int(*n_blocks), a_int(nb), a_f32(hp->rms_eps),
+                 a_f32v(s->blocks, 0, INK_MAX_BLOCKS * bd), a_f32v(s->cur, 0, bd), a_tensor_f32(s, &L->attn_res_query),
+                 a_tensor_f32(s, &L->attn_norm), a_tensor_f32(s, &L->attn_norm), a_tensor_f32(s, &L->attn_norm),
+                 a_f32v(s->inp_q, 0, bd), a_f32v(s->inp_q, 0, bd), a_f32v(s->inp_q, 0, bd));
+            k_in = s->inp_q; v_in = s->inp_q;
+        } else {
+            CALL(s, batch, K_MIX_RMSNORM_NB, 3 * nb, a_int(d), a_int(*n_blocks), a_int(nb), a_f32(hp->rms_eps),
+                 a_f32v(s->blocks, 0, INK_MAX_BLOCKS * bd), a_f32v(s->cur, 0, bd), a_tensor_f32(s, &L->attn_res_query),
+                 a_tensor_f32(s, &L->attn_q_inp_norm), a_tensor_f32(s, &L->attn_k_inp_norm), a_tensor_f32(s, &L->attn_v_inp_norm),
+                 a_f32v(s->inp_q, 0, bd), a_f32v(s->inp_k, 0, bd), a_f32v(s->inp_v, 0, bd));
+        }
+        pm_barrier(batch);
+    } else {
+        int64_t rank = hp->gate_rank, citems = (d + 31) / 32;
+        qkv_n_parts = citems;
+        CALL(s, batch, K_MIX_CTRL_PREP_NB, 3 * nb, a_int(d), a_int(*n_blocks), a_int(nb), a_int(is_swa),
+             a_f32v(s->blocks, 0, INK_MAX_BLOCKS * bd), a_f32v(s->cur, 0, bd), a_tensor_f32(s, &L->attn_res_query),
+             a_f32v(s->messages, msg_base, 3 * bd), a_f32v(s->mix_out, 0, 3 * bd), a_f32v(s->ctrl_cat, 0, 6 * bd));
+        pm_barrier(batch);
+        if (FL->ctrl_down_qkv_s.qs.off >= 0) {
+            CALL(s, batch, s->fast_is_q8s ? K_DV_Q8S_SMALL_NB : K_DV_Q4S_SMALL_NB, 3 * rank, a_int(3 * rank), a_int(rank), a_int(2 * d), a_int(nb),
+                 a_int(0), a_f32(hp->rms_eps), a_fast_u32(s, &FL->ctrl_down_qkv_s.qs), a_fast_u16(s, &FL->ctrl_down_qkv_s.ds),
+                 a_f32v(s->ctrl_cat, 0, 6 * bd), a_f32v(s->dummy_f32, 0, 64), a_f32v(s->ctrl_gate, 0, 3 * nb * rank));
+        } else {
+            CALL(s, batch, K_DV_F16_SMALL_NB, 3 * rank, a_int(3 * rank), a_int(rank), a_int(2 * d), a_int(nb),
+                 a_fast_u16(s, &FL->ctrl_down_qkv_q4), a_f32v(s->ctrl_cat, 0, 6 * bd), a_f32v(s->ctrl_gate, 0, 3 * nb * rank));
+        }
+        pm_barrier(batch);
+        CALL(s, batch, K_CTRL_UP_APPLY_GF_RM_3_NB, 3 * citems, a_int(d), a_int(rank), a_int(nb),
+             a_fast_u32(s, &FL->ctrl_gf_rm_qkv), a_f32v(s->ctrl_gate, 0, 3 * nb * rank),
+             a_f32v(s->mix_out, 0, 3 * bd), a_f32v(s->messages, msg_base, 3 * bd),
+             is_swa ? a_tensor_f32(s, &L->attn_norm) : a_tensor_f32(s, &L->attn_q_inp_norm),
+             is_swa ? a_tensor_f32(s, &L->attn_norm) : a_tensor_f32(s, &L->attn_k_inp_norm),
+             is_swa ? a_tensor_f32(s, &L->attn_norm) : a_tensor_f32(s, &L->attn_v_inp_norm),
+             a_f32v(s->inp_q, 0, bd), a_f32v(s->inp_k, 0, bd), a_f32v(s->inp_v, 0, bd), a_f32v(s->rms_parts, 0, 8 * 3 * 128));
+        pm_barrier(batch);
+        if (!use_q8s_attn && (use_mma || !use_q4s_attn)) {
+            CALL(s, batch, K_SCALE_RMS_PARTS_NB, 3 * nb, a_int(d), a_int(nb), a_int(citems), a_f32(hp->rms_eps),
+                 a_f32v(s->rms_parts, 0, 8 * 3 * 128), a_f32v(s->inp_q, 0, bd), a_f32v(s->inp_k, 0, bd), a_f32v(s->inp_v, 0, bd));
+            pm_barrier(batch);
+            qkv_n_parts = 0;
+        }
+    }
+
+    int has_k_dyn = (!is_swa && L->attn_k_conv_proj.present);
+    int64_t dyn_sz = n_head_kv * hp->conv_len, n_dyn_use = has_k_dyn ? dyn_sz : 0;
+    if (use_q8s_attn || (use_q4s_attn && !use_mma)) {
+        int64_t tot_rows = n_q + n_head * n_rel + n_q + 2 * n_kv + n_head + 2 * n_dyn_use;
+        uint32_t sd0 = (uint32_t)n_q | ((uint32_t)(n_head * n_rel) << 16);
+        uint32_t sd1 = (uint32_t)n_kv | ((uint32_t)n_head << 16);
+        uint32_t sd2 = (uint32_t)n_dyn_use | ((uint32_t)qkv_n_parts << 16);
+        CALL(s, batch, use_q8s_attn ? K_DV_Q8S_QRGKV_SDYN_NB : K_DV_Q4S_QRGKV_SDYN_NB, (tot_rows + 3) / 4,
+             a_u32(sd0), a_u32(sd1), a_u32(sd2), a_int(d), a_int(nb), a_f32(hp->rms_eps),
+             a_fast_u32(s, &FL->attn_qrgkv_s.qs), a_fast_u16(s, &FL->attn_qrgkv_s.ds),
+             a_f32v(q_in, 0, bd), a_f32v(k_in, 0, bd), a_f32v(v_in, 0, bd), a_f32v(s->rms_parts, 0, 8 * 3 * 128),
+             a_f32v(s->q_buf, 0, nb * n_q), a_f32v(s->r_buf, 0, nb * n_head * n_rel), a_f32v(s->gate_buf, 0, nb * n_q),
+             a_f32v(s->k_raw, 0, nb * n_kv), a_f32v(s->v_raw, 0, nb * n_kv), a_f32v(s->sinks_buf, 0, nb * n_head),
+             has_k_dyn ? a_f32v(s->dyn_buf, 0, nb * 2 * dyn_sz) : a_f32v(s->dummy_f32, 0, 64));
+    } else if (use_q4s_attn) {
+        CALL(s, batch, K_DV_Q4S_MMA32_NB, (n_q + 31) / 32, a_int(n_q), a_int(d), a_int(nb), a_int(0), a_int(0), a_int(0), a_f32(0.0f),
+             a_fast_u32(s, &FL->attn_q_s.qs), a_fast_u16(s, &FL->attn_q_s.ds), a_f32v(q_in, 0, bd), a_f32v(s->q_buf, 0, nb * n_q));
+        CALL(s, batch, K_DV_Q4S_MMA32_NB, (n_head * n_rel + 31) / 32, a_int(n_head * n_rel), a_int(d), a_int(nb), a_int(0), a_int(0), a_int(0), a_f32(0.0f),
+             a_fast_u32(s, &FL->attn_rel_s.qs), a_fast_u16(s, &FL->attn_rel_s.ds), a_f32v(q_in, 0, bd), a_f32v(s->r_buf, 0, nb * n_head * n_rel));
+        CALL(s, batch, K_DV_Q4S_MMA32_NB, (n_q + 31) / 32, a_int(n_q), a_int(d), a_int(nb), a_int(0), a_int(0), a_int(0), a_f32(0.0f),
+             a_fast_u32(s, &FL->attn_gate_s.qs), a_fast_u16(s, &FL->attn_gate_s.ds), a_f32v(q_in, 0, bd), a_f32v(s->gate_buf, 0, nb * n_q));
+        CALL(s, batch, K_DV_Q4S_MMA32_NB, (n_kv + 31) / 32, a_int(n_kv), a_int(d), a_int(nb), a_int(0), a_int(0), a_int(0), a_f32(0.0f),
+             a_fast_u32(s, &FL->attn_k_s.qs), a_fast_u16(s, &FL->attn_k_s.ds), a_f32v(k_in, 0, bd), a_f32v(s->k_raw, 0, nb * n_kv));
+        CALL(s, batch, K_DV_Q4S_MMA32_NB, (n_kv + 31) / 32, a_int(n_kv), a_int(d), a_int(nb), a_int(0), a_int(0), a_int(0), a_f32(0.0f),
+             a_fast_u32(s, &FL->attn_v_s.qs), a_fast_u16(s, &FL->attn_v_s.ds), a_f32v(v_in, 0, bd), a_f32v(s->v_raw, 0, nb * n_kv));
+        CALL(s, batch, K_DV_Q4S_SMALL_NB, n_head, a_int(n_head), a_int(n_head), a_int(d), a_int(nb), a_int(0), a_f32(hp->rms_eps),
+             a_fast_u32(s, &FL->attn_sink_s.qs), a_fast_u16(s, &FL->attn_sink_s.ds), a_f32v(q_in, 0, bd), a_f32v(s->dummy_f32, 0, 64), a_f32v(s->sinks_buf, 0, nb * n_head));
+        if (has_k_dyn) {
+            CALL(s, batch, K_DV_Q4S_SMALL_NB, dyn_sz, a_int(dyn_sz), a_int(2 * dyn_sz), a_int(d), a_int(nb), a_int(0), a_f32(hp->rms_eps),
+                 a_fast_u32(s, &FL->attn_k_dyn_s.qs), a_fast_u16(s, &FL->attn_k_dyn_s.ds), a_f32v(k_in, 0, bd), a_f32v(s->dummy_f32, 0, 64), a_f32v(s->dyn_buf, 0, nb * 2 * dyn_sz));
+            CALL(s, batch, K_DV_Q4S_SMALL_NB, dyn_sz, a_int(dyn_sz), a_int(2 * dyn_sz), a_int(d), a_int(nb), a_int(0), a_f32(hp->rms_eps),
+                 a_fast_u32(s, &FL->attn_v_dyn_s.qs), a_fast_u16(s, &FL->attn_v_dyn_s.ds), a_f32v(v_in, 0, bd), a_f32v(s->dummy_f32, 0, 64), a_f32v(s->dyn_buf, dyn_sz, nb * 2 * dyn_sz));
+        }
+    } else {
+        CALL(s, batch, K_DV_Q8_MMA32_NB, (n_q + 31) / 32, a_int(n_q), a_int(d), a_int(nb), a_int(0), a_int(0), a_int(0), a_f32(0.0f),
+             a_tensor_u16(s, &L->attn_q), a_f32v(q_in, 0, bd), a_f32v(s->q_buf, 0, nb * n_q));
+        CALL(s, batch, K_DV_Q8_MMA32_NB, (n_head * n_rel + 31) / 32, a_int(n_head * n_rel), a_int(d), a_int(nb), a_int(0), a_int(0), a_int(0), a_f32(0.0f),
+             a_tensor_u16(s, &L->attn_rel), a_f32v(q_in, 0, bd), a_f32v(s->r_buf, 0, nb * n_head * n_rel));
+        CALL(s, batch, K_DV_Q8_MMA32_NB, (n_q + 31) / 32, a_int(n_q), a_int(d), a_int(nb), a_int(0), a_int(0), a_int(0), a_f32(0.0f),
+             a_tensor_u16(s, &L->attn_gate), a_f32v(q_in, 0, bd), a_f32v(s->gate_buf, 0, nb * n_q));
+        CALL(s, batch, K_DV_Q8_MMA32_NB, (n_kv + 31) / 32, a_int(n_kv), a_int(d), a_int(nb), a_int(0), a_int(0), a_int(0), a_f32(0.0f),
+             a_tensor_u16(s, &L->attn_k), a_f32v(k_in, 0, bd), a_f32v(s->k_raw, 0, nb * n_kv));
+        CALL(s, batch, K_DV_Q8_MMA32_NB, (n_kv + 31) / 32, a_int(n_kv), a_int(d), a_int(nb), a_int(0), a_int(0), a_int(0), a_f32(0.0f),
+             a_tensor_u16(s, &L->attn_v), a_f32v(v_in, 0, bd), a_f32v(s->v_raw, 0, nb * n_kv));
+        CALL(s, batch, K_DV_F16_SMALL_NB, n_head, a_int(n_head), a_int(n_head), a_int(d), a_int(nb),
+             a_fast_u16(s, &FL->attn_sink_proj), a_f32v(q_in, 0, bd), a_f32v(s->sinks_buf, 0, nb * n_head));
+        if (has_k_dyn) {
+            CALL(s, batch, K_DV_F16_SMALL_NB, dyn_sz, a_int(dyn_sz), a_int(2 * dyn_sz), a_int(d), a_int(nb),
+                 a_fast_u16(s, &FL->attn_k_conv_proj), a_f32v(k_in, 0, bd), a_f32v(s->dyn_buf, 0, nb * 2 * dyn_sz));
+            CALL(s, batch, K_DV_F16_SMALL_NB, dyn_sz, a_int(dyn_sz), a_int(2 * dyn_sz), a_int(d), a_int(nb),
+                 a_fast_u16(s, &FL->attn_v_conv_proj), a_f32v(v_in, 0, bd), a_f32v(s->dyn_buf, dyn_sz, nb * 2 * dyn_sz));
+        }
+    }
+    pm_barrier(batch);
+
+    uint32_t dims0 = (uint32_t)n_head | ((uint32_t)n_head_kv << 8) | ((uint32_t)hd << 16) | ((uint32_t)n_rel << 24);
+    uint32_t dims1 = (uint32_t)hp->rel_extent | ((uint32_t)(is_swa ? 1 : 0) << 16) | ((uint32_t)hp->swa << 17);
+    int64_t sc_off = 0;
+    int64_t slot_sc_off[8] = {0}, slot_splits[8] = {0};
+    for (int j = 0; j < nb; j++) {
+        InkSession *sj = slots[j];
+        int64_t kv_cap = sj->kv_cap[il];
+        int64_t slot_pos = is_swa ? (sj->pos % kv_cap) : sj->pos;
+        int64_t n_keys_j = (is_swa && sj->pos >= hp->swa) ? hp->swa : (sj->pos + 1);
+        int64_t n_sp = ink_choose_attn_splits(sj, n_keys_j, 1);
+        int64_t sp_elems = n_head * n_sp * 132;
+        if ((size_t)(sc_off + sp_elems) * sizeof(float) > s->attn_scores_bytes) {
+            pm_barrier(batch);
+            for (int r = 0; r < j; r++) {
+                if (slot_splits[r] > 1) {
+                    CALL(s, batch, K_ATTN_GQA3_REDUCE_NB, n_head, a_int(slot_splits[r]),
+                         a_f32v(s->attn_scores, slot_sc_off[r], n_head * slot_splits[r] * 132),
+                         a_f32v(s->gate_buf, (int64_t)r * n_q, n_q), a_f32v(s->attn_out, (int64_t)r * n_q, n_q));
+                    slot_splits[r] = 0;
+                }
+            }
+            pm_barrier(batch);
+            sc_off = 0;
+        }
+        slot_sc_off[j] = sc_off;
+        slot_splits[j] = n_sp;
+        sc_off += sp_elems;
+        uint32_t kv_info = (uint32_t)kv_cap
+                         | ((uint32_t)(L->attn_q_clip.present ? 1 : 0) << 16)
+                         | ((uint32_t)(L->attn_rel_clip.present ? 1 : 0) << 17)
+                         | ((uint32_t)(has_k_dyn ? 1 : 0) << 18)
+                         | ((uint32_t)(sj->kv_q8 ? 1 : 0) << 19)
+                         | ((uint32_t)n_sp << 20);
+        float q_tau = is_swa ? 1.0f : taus[j];
+        CALL(s, batch, K_KV_ATTN_GQA3_SPLIT, n_head_kv * n_sp,
+             a_u32(dims0), a_u32(dims1), a_u32(kv_info), a_int(sj->pos), a_int(slot_pos),
+             a_f32(hp->qk_clip), a_f32(hp->rel_clip), a_f32(q_tau), a_f32(hp->rms_eps),
+             a_f32v(s->k_raw, (int64_t)j * n_kv, n_kv), a_f32v(s->v_raw, (int64_t)j * n_kv, n_kv),
+             a_tensor_f32(s, &L->attn_k_conv), a_tensor_f32(s, &L->attn_v_conv),
+             has_k_dyn ? a_f32v(s->dyn_buf, (int64_t)j * 2 * dyn_sz, 2 * dyn_sz) : a_f32v(s->dummy_f32, 0, 64),
+             a_conv_k(sj, il), a_conv_v(sj, il),
+             a_f32v(s->q_buf, (int64_t)j * n_q, n_q),
+             L->attn_q_clip.present ? a_tensor_f32(s, &L->attn_q_clip) : a_f32v(s->dummy_f32, 0, 64),
+             a_f32v(s->r_buf, (int64_t)j * n_head * n_rel, n_head * n_rel),
+             L->attn_rel_clip.present ? a_tensor_f32(s, &L->attn_rel_clip) : a_f32v(s->dummy_f32, 0, 64),
+             a_tensor_f32(s, &L->attn_rel_bias),
+             a_f32v(s->sinks_buf, (int64_t)j * n_head, n_head),
+             a_f32v(s->gate_buf, (int64_t)j * n_q, n_q),
+             a_u16v(sj->kv_k[il], 0, kv_cap * sj->kv_row_u16),
+             a_u16v(sj->kv_v[il], 0, kv_cap * sj->kv_row_u16),
+             a_f32v(s->attn_scores, slot_sc_off[j], sp_elems),
+             a_f32v(s->attn_out, (int64_t)j * n_q, n_q));
+    }
+    pm_barrier(batch);
+    int did_red = 0;
+    for (int j = 0; j < nb; j++) {
+        if (slot_splits[j] > 1) {
+            CALL(s, batch, K_ATTN_GQA3_REDUCE_NB, n_head, a_int(slot_splits[j]),
+                 a_f32v(s->attn_scores, slot_sc_off[j], n_head * slot_splits[j] * 132),
+                 a_f32v(s->gate_buf, (int64_t)j * n_q, n_q), a_f32v(s->attn_out, (int64_t)j * n_q, n_q));
+            did_red = 1;
+        }
+    }
+    if (did_red) pm_barrier(batch);
+
+    int ablate_ip = (s->has_ablate && ip < 32 && s->ablate_has_layer[ip]);
+    if (s->fast_buf && s->fast_is_q8s && FL->attn_output_s.qs.off >= 0) {
+        CALL(s, batch, K_DV_Q8S_NB, (d + 3) / 4, a_int(d), a_int(n_q), a_int(nb), a_int(0), a_int(0), a_int(0), a_f32(0.0f),
+             a_fast_u32(s, &FL->attn_output_s.qs), a_fast_u16(s, &FL->attn_output_s.ds), a_f32v(s->attn_out, 0, nb * n_q), a_f32v(s->o_raw, 0, bd));
+    } else if (FL->attn_output_s.qs.off >= 0) {
+        CALL(s, batch, K_DV_Q4S_MMA32_NB, (d + 31) / 32, a_int(d), a_int(n_q), a_int(nb), a_int(0), a_int(0), a_int(0), a_f32(0.0f),
+             a_fast_u32(s, &FL->attn_output_s.qs), a_fast_u16(s, &FL->attn_output_s.ds), a_f32v(s->attn_out, 0, nb * n_q), a_f32v(s->o_raw, 0, bd));
+    } else {
+        CALL(s, batch, K_DV_Q8_MMA32_NB, (d + 31) / 32, a_int(d), a_int(n_q), a_int(nb), a_int(0), a_int(0), a_int(0), a_f32(0.0f),
+             a_tensor_u16(s, &L->attn_output), a_f32v(s->attn_out, 0, nb * n_q), a_f32v(s->o_raw, 0, bd));
+    }
+    pm_barrier(batch);
+    if (ablate_ip) {
+        for (int j = 0; j < nb; j++) {
+            CALL(s, batch, K_POST_CONV_ABLATE_RES_NB, 1, a_int(d), a_int(1), a_int(is_blk ? 0 : 1), a_int(1),
+                 a_f32v(s->o_raw, (int64_t)j * d, d), a_int((int64_t)(1 + ip) * d), a_ablate_dirs(s),
+                 a_tensor_f32(s, &L->attn_post_conv), a_conv_ao(slots[j], il),
+                 a_f32v(s->cur, (int64_t)j * d, d), a_raw_ao(slots[j], il), a_f32v(s->cur, (int64_t)j * d, d));
+        }
+    } else {
+        for (int j = 0; j < nb; j++) {
+            CALL(s, batch, K_POST_CONV_RES_NB, (d + 63) / 64, a_int(d), a_int(1), a_int(is_blk ? 0 : 1), a_int(1),
+                 a_f32v(s->o_raw, (int64_t)j * d, d), a_tensor_f32(s, &L->attn_post_conv),
+                 a_conv_ao(slots[j], il), a_f32v(s->cur, (int64_t)j * d, d), a_raw_ao(slots[j], il), a_f32v(s->cur, (int64_t)j * d, d));
+        }
+    }
+    if (is_blk) (*n_blocks)++;
+    pm_barrier(batch);
+
+    int64_t ffn_n_parts = 0;
+    if (!has_messages) {
+        CALL(s, batch, K_MIX_RMSNORM_NB, nb, a_int(d), a_int(*n_blocks), a_int(nb), a_f32(hp->rms_eps),
+             a_f32v(s->blocks, 0, INK_MAX_BLOCKS * bd), a_f32v(s->cur, 0, bd), a_tensor_f32(s, &L->ffn_res_query),
+             a_tensor_f32(s, &L->ffn_norm), a_tensor_f32(s, &L->ffn_norm), a_tensor_f32(s, &L->ffn_norm),
+             a_f32v(s->o_raw, 0, bd), a_f32v(s->o_raw, 0, bd), a_f32v(s->o_raw, 0, bd));
+        pm_barrier(batch);
+    } else {
+        int64_t rank = hp->gate_rank, citems = (d + 31) / 32;
+        ffn_n_parts = citems;
+        CALL(s, batch, K_MIX_CTRL_PREP_NB, nb, a_int(d), a_int(*n_blocks), a_int(nb), a_int(0),
+             a_f32v(s->blocks, 0, INK_MAX_BLOCKS * bd), a_f32v(s->cur, 0, bd), a_tensor_f32(s, &L->ffn_res_query),
+             a_f32v(s->messages, msg_base + 3 * bd, bd), a_f32v(s->mix_out, 0, bd), a_f32v(s->ctrl_cat, 0, 2 * bd));
+        pm_barrier(batch);
+        if (FL->ctrl_down3_s.qs.off >= 0) {
+            CALL(s, batch, s->fast_is_q8s ? K_DV_Q8S_SMALL_NB : K_DV_Q4S_SMALL_NB, rank, a_int(rank), a_int(rank), a_int(2 * d), a_int(nb),
+                 a_int(0), a_f32(hp->rms_eps), a_fast_u32(s, &FL->ctrl_down3_s.qs), a_fast_u16(s, &FL->ctrl_down3_s.ds),
+                 a_f32v(s->ctrl_cat, 0, 2 * bd), a_f32v(s->dummy_f32, 0, 64), a_f32v(s->ctrl_gate, 0, nb * rank));
+        } else {
+            CALL(s, batch, K_DV_F16_SMALL_NB, rank, a_int(rank), a_int(rank), a_int(2 * d), a_int(nb),
+                 a_fast_u16(s, &FL->ctrl_down[3]), a_f32v(s->ctrl_cat, 0, 2 * bd), a_f32v(s->ctrl_gate, 0, nb * rank));
+        }
+        pm_barrier(batch);
+        CALL(s, batch, K_CTRL_UP_APPLY_GF_RM_NB, citems, a_int(d), a_int(rank), a_int(nb),
+             a_fast_u32(s, &FL->ctrl_gf_rm3), a_f32v(s->ctrl_gate, 0, nb * rank),
+             a_f32v(s->mix_out, 0, bd), a_f32v(s->messages, msg_base + 3 * bd, bd),
+             a_tensor_f32(s, &L->ffn_norm), a_f32v(s->o_raw, 0, bd), a_f32v(s->rms_parts, 0, 8 * 3 * 128));
+        pm_barrier(batch);
+        if (FL->ffn_gate_inp_s.qs.off < 0 ||
+            (FL->moe_gu_q4s.qs.off < 0 && !(s->iq4s_buf && FL->moe_gu_iq4s.qs.off >= 0) && L->ffn_gate_up_exps.type != INK_GGML_IQ4_NL)) {
+            CALL(s, batch, K_SCALE_RMS_PARTS_NB, nb, a_int(d), a_int(nb), a_int(citems), a_f32(hp->rms_eps),
+                 a_f32v(s->rms_parts, 0, 8 * 3 * 128), a_f32v(s->o_raw, 0, bd), a_f32v(s->o_raw, 0, bd), a_f32v(s->o_raw, 0, bd));
+            pm_barrier(batch);
+            ffn_n_parts = 0;
+        }
+    }
+
+    int64_t n_ff = hp->n_ff_exp, gpe = (n_ff + 7) / 8;
+    if (FL->ffn_gate_inp_s.qs.off >= 0) {
+        CALL(s, batch, s->fast_is_q8s ? K_DV_Q8S_SMALL_NB : K_DV_Q4S_SMALL_NB, hp->n_expert, a_int(hp->n_expert), a_int(hp->n_expert), a_int(d), a_int(nb),
+             a_int(ffn_n_parts), a_f32(hp->rms_eps), a_fast_u32(s, &FL->ffn_gate_inp_s.qs), a_fast_u16(s, &FL->ffn_gate_inp_s.ds),
+             a_f32v(s->o_raw, 0, bd), a_f32v(s->rms_parts, 0, 8 * 3 * 128), a_f32v(s->router_logits, 0, nb * hp->n_expert));
+    } else {
+        CALL(s, batch, K_DV_F16_SMALL_NB, hp->n_expert, a_int(hp->n_expert), a_int(hp->n_expert), a_int(d), a_int(nb),
+             a_fast_u16(s, &FL->ffn_gate_inp), a_f32v(s->o_raw, 0, bd), a_f32v(s->router_logits, 0, nb * hp->n_expert));
+    }
+    pm_barrier(batch);
+    CALL(s, batch, K_MOE_PLAN_NB, 1, a_int(hp->n_expert), a_int(hp->n_expert_used), a_int(nb), a_int(gpe),
+         a_int(L->ffn_exp_probs_b.present ? 1 : 0), a_f32(hp->expert_weights_scale),
+         a_f32v(s->router_logits, 0, nb * hp->n_expert),
+         L->ffn_exp_probs_b.present ? a_tensor_f32(s, &L->ffn_exp_probs_b) : a_f32v(s->dummy_f32, 0, 64),
+         a_u32v(s->moe_ids, 0, nb * hp->n_expert_used), a_f32v(s->moe_wts, 0, nb * hp->n_expert_used),
+         a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64), a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4));
+    pm_barrier(batch);
+
+    int64_t max_u = nb * hp->n_expert_used, gu_max = max_u * gpe;
+    if (FL->moe_gu_q4s.qs.off >= 0) {
+        int k_gu = s->fast_is_q8s ? K_MOE_GU_Q8S_NB : K_MOE_GU_Q4S_NB;
+        PmArg ga[] = { a_int(n_ff), a_int(d), a_int(nb), a_int(hp->n_expert_used), a_f32(hp->situ_beta), a_f32(hp->situ_linear_beta),
+                       a_int(ffn_n_parts), a_f32(hp->rms_eps), a_fast_u32(s, &FL->moe_gu_q4s.qs), a_fast_u16(s, &FL->moe_gu_q4s.ds),
+                       a_f32v(s->o_raw, 0, bd), a_f32v(s->rms_parts, 0, 8 * 3 * 128), a_u32v(s->spec_u_eids, 0, 64),
+                       a_u32v(s->spec_u_mask, 0, 64), a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4), a_f32v(s->moe_hid, 0, max_u * n_ff) };
+        if (pm_launch_indirect(batch, s->kernels[k_gu], gu_max, s->spec_u_cnt, 4, 128, ga, 17) != PM_OK) return 1;
+    } else if (s->iq4s_buf && FL->moe_gu_iq4s.qs.off >= 0) {
+        PmArg ga[] = { a_int(n_ff), a_int(d), a_int(nb), a_int(hp->n_expert_used), a_f32(hp->situ_beta), a_f32(hp->situ_linear_beta),
+                       a_int(ffn_n_parts), a_f32(hp->rms_eps), a_iq4s_u32(s, &FL->moe_gu_iq4s.qs), a_iq4s_u16(s, &FL->moe_gu_iq4s.ds),
+                       a_f32v(s->o_raw, 0, bd), a_f32v(s->rms_parts, 0, 8 * 3 * 128), a_u32v(s->spec_u_eids, 0, 64),
+                       a_u32v(s->spec_u_mask, 0, 64), a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4), a_f32v(s->moe_hid, 0, max_u * n_ff) };
+        if (pm_launch_indirect(batch, s->kernels[K_MOE_GU_IQ4S_NB], gu_max, s->spec_u_cnt, 4, 128, ga, 17) != PM_OK) return 1;
+    } else if (L->ffn_gate_up_exps.type == INK_GGML_Q8_0) {
+        PmArg ga[] = { a_int(n_ff), a_int(d), a_int(nb), a_int(hp->n_expert_used), a_f32(hp->situ_beta), a_f32(hp->situ_linear_beta),
+                       a_tensor_u16(s, &L->ffn_gate_up_exps), a_f32v(s->o_raw, 0, bd), a_u32v(s->spec_u_eids, 0, 64),
+                       a_u32v(s->spec_u_mask, 0, 64), a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4), a_f32v(s->moe_hid, 0, max_u * n_ff) };
+        if (pm_launch_indirect(batch, s->kernels[K_MOE_GU_Q8_NB], gu_max, s->spec_u_cnt, 4, 128, ga, 13) != PM_OK) return 1;
+    } else if (L->ffn_gate_up_exps.type == INK_GGML_IQ4_NL) {
+        PmArg ga[] = { a_int(n_ff), a_int(d), a_int(nb), a_int(hp->n_expert_used), a_f32(hp->situ_beta), a_f32(hp->situ_linear_beta),
+                       a_int(ffn_n_parts), a_f32(hp->rms_eps), a_tensor_u16(s, &L->ffn_gate_up_exps),
+                       a_f32v(s->o_raw, 0, bd), a_f32v(s->rms_parts, 0, 8 * 3 * 128), a_u32v(s->spec_u_eids, 0, 64),
+                       a_u32v(s->spec_u_mask, 0, 64), a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4), a_f32v(s->moe_hid, 0, max_u * n_ff) };
+        if (pm_launch_indirect(batch, s->kernels[K_MOE_GU_IQ4_NB], gu_max, s->spec_u_cnt, 4, 128, ga, 16) != PM_OK) return 1;
+    } else {
+        CALL(s, batch, K_MOE_GU_GGML_NB, max_u * ((n_ff + 3) / 4), a_int(n_ff), a_int(d), a_int(nb), a_int(hp->n_expert_used),
+             a_int((int64_t)L->ffn_gate_up_exps.type), a_f32(hp->situ_beta), a_f32(hp->situ_linear_beta),
+             a_tensor_ggml_u16(s, &L->ffn_gate_up_exps), a_ggml_grids(s), a_f32v(s->o_raw, 0, bd),
+             a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64), a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4),
+             a_f32v(s->moe_hid, 0, max_u * n_ff));
+    }
+    pm_barrier(batch);
+
+    int64_t dn_gpe = (d + 15) / 16;
+    if (FL->moe_dn_q4s.qs.off >= 0 && !s->fast_is_q8s) {
+        PmArg da[] = { a_int(d), a_int(n_ff), a_int(nb), a_int(hp->n_expert_used), a_fast_u32(s, &FL->moe_dn_q4s.qs), a_fast_u16(s, &FL->moe_dn_q4s.ds),
+                       a_f32v(s->moe_hid, 0, max_u * n_ff), a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64),
+                       a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4), a_f32v(s->moe_slot_out, 0, max_u * d) };
+        if (call_k(s, batch, K_MOE_DOWN_P1_Q4S_NB, max_u * dn_gpe, 12, da) != 0) return 1;
+    } else if (FL->moe_dn_q4s.qs.off >= 0 && s->fast_is_q8s) {
+        CALL(s, batch, K_MOE_DOWN_P1_Q8S_NB, max_u * ((d + 3) / 4), a_int(d), a_int(n_ff), a_int(nb), a_int(hp->n_expert_used),
+             a_fast_u32(s, &FL->moe_dn_q4s.qs), a_fast_u16(s, &FL->moe_dn_q4s.ds), a_f32v(s->moe_hid, 0, max_u * n_ff),
+             a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64), a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4),
+             a_f32v(s->moe_slot_out, 0, max_u * d));
+    } else if (s->iq4s_buf && FL->moe_dn_iq4s.qs.off >= 0) {
+        PmArg da[] = { a_int(d), a_int(n_ff), a_int(nb), a_int(hp->n_expert_used), a_iq4s_u32(s, &FL->moe_dn_iq4s.qs), a_iq4s_u16(s, &FL->moe_dn_iq4s.ds),
+                       a_f32v(s->moe_hid, 0, max_u * n_ff), a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64),
+                       a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4), a_f32v(s->moe_slot_out, 0, max_u * d) };
+        if (call_k(s, batch, K_MOE_DOWN_P1_IQ4S_NB, max_u * dn_gpe, 12, da) != 0) return 1;
+    } else if (L->ffn_down_exps.type == INK_GGML_Q8_0) {
+        PmArg da[] = { a_int(d), a_int(n_ff), a_int(nb), a_int(hp->n_expert_used), a_tensor_u16(s, &L->ffn_down_exps),
+                       a_f32v(s->moe_hid, 0, max_u * n_ff), a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64),
+                       a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4), a_f32v(s->moe_slot_out, 0, max_u * d) };
+        if (call_k(s, batch, K_MOE_DOWN_P1_Q8_NB, max_u * dn_gpe, 11, da) != 0) return 1;
+    } else {
+        CALL(s, batch, K_MOE_DOWN_P1_GGML_NB, max_u * ((d + 3) / 4), a_int(d), a_int(n_ff), a_int(nb), a_int(hp->n_expert_used),
+             a_int((int64_t)L->ffn_down_exps.type), a_tensor_ggml_u16(s, &L->ffn_down_exps), a_ggml_grids(s),
+             a_f32v(s->moe_hid, 0, max_u * n_ff), a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64),
+             a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4), a_f32v(s->moe_slot_out, 0, max_u * d));
+    }
+    pm_barrier(batch);
+
+    if (ablate_ip) {
+        for (int j = 0; j < nb; j++) {
+            CALL(s, batch, K_MOE_SUM_ABLATE_CONV_NB, 1, a_int(d), a_int(1), a_int(hp->n_expert_used), a_int(1),
+                 a_f32v(s->moe_slot_out, (int64_t)j * hp->n_expert_used * d, hp->n_expert_used * d),
+                 a_f32v(s->moe_wts, (int64_t)j * hp->n_expert_used, hp->n_expert_used),
+                 a_int((int64_t)(1 + ip) * d), a_ablate_dirs(s),
+                 a_tensor_f32(s, &L->ffn_post_conv), a_conv_fo(slots[j], il),
+                 a_f32v(s->cur, (int64_t)j * d, d), a_raw_fo(slots[j], il), a_f32v(s->cur, (int64_t)j * d, d));
+        }
+    } else {
+        for (int j = 0; j < nb; j++) {
+            CALL(s, batch, K_MOE_DOWN_P2_NB, (d + 63) / 64, a_int(d), a_int(-(1 + j)), a_int(hp->n_expert_used), a_int(1),
+                 a_f32v(s->moe_slot_out, 0, max_u * d), a_f32v(s->moe_wts, 0, max_u),
+                 a_u32v(s->spec_u_mask, 0, 64), a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4),
+                 a_tensor_f32(s, &L->ffn_post_conv), a_conv_fo(slots[j], il),
+                 a_f32v(s->cur, 0, bd), a_raw_fo(slots[j], il), a_f32v(s->cur, 0, bd));
+        }
+    }
+    pm_barrier(batch);
+    return 0;
+}
+
+int ink_step_slots(InkSession **slots, const int32_t *tokens, int n_slots) {
+    if (!slots || !tokens || n_slots < 1 || n_slots > 8) return 1;
+    if (n_slots == 1) return ink_step(slots[0], tokens[0], 1);
+
+    InkSession *s = slots[0];
+    if (!s) return 1;
+    const InkHParams *hp = &s->gguf.hp;
+    int64_t d = hp->n_embd;
+    int64_t bd = (int64_t)n_slots * d;
+    int64_t nv = hp->n_vocab_unpadded > 0 ? hp->n_vocab_unpadded : hp->n_vocab;
+
+    uint32_t *tids = (uint32_t *)pm_contents(s->tok_ids_buf);
+    float *taus = (float *)pm_contents(s->tau_buf);
+    float host_taus[8];
+    for (int j = 0; j < n_slots; j++) {
+        InkSession *sj = slots[j];
+        if (!sj || sj->pos >= sj->max_ctx || tokens[j] < 0 || tokens[j] >= hp->n_vocab) return 1;
+        ink_flush_spec(sj);
+        ink_cancel_inflight(sj);
+        sj->spec_head = sj->spec_tail = 0;
+        sj->spec_active_idx = -1;
+        tids[j] = (uint32_t)tokens[j];
+        float ratio = (float)(sj->pos + 1) / (float)hp->log_scale_floor;
+        if (ratio < 1.0f) ratio = 1.0f;
+        host_taus[j] = 1.0f + hp->log_scale_alpha * logf(ratio);
+        taus[j] = host_taus[j];
+    }
+
+    PmBatch batch = NULL;
+    if (pm_begin_concurrent(&batch) != PM_OK) {
+        snprintf(s->error, sizeof s->error, "pm_begin_concurrent: %s", pm_log());
+        return 1;
+    }
+    if (s->gguf.tok_embd.type == INK_GGML_Q8_0 && !s->ablate_has_emb) {
+        CALL(s, batch, K_EMBED_Q8_BATCH, n_slots, a_int(d), a_u32v(s->tok_ids_buf, 0, n_slots),
+             a_tensor_u16(s, &s->gguf.tok_embd), a_tensor_f32(s, &s->gguf.tok_norm), a_f32(hp->rms_eps), a_f32v(s->cur, 0, bd));
+    } else {
+        CALL(s, batch, K_EMBED_GGML_BATCH, n_slots, a_int(d), a_int((int64_t)s->gguf.tok_embd.type),
+             a_u32v(s->tok_ids_buf, 0, n_slots), a_tensor_ggml_u16(s, &s->gguf.tok_embd), a_ggml_grids(s),
+             a_tensor_f32(s, &s->gguf.tok_norm), a_f32(hp->rms_eps), a_int(s->ablate_has_emb ? 1 : 0), a_ablate_dirs(s), a_f32v(s->cur, 0, bd));
+    }
+    pm_barrier(batch);
+
+    int n_blocks = 0, start = (int)hp->loop_start, end = (int)hp->loop_end, loop_len = end - start;
+    for (int il = 0; il < start; il++) {
+        if (dispatch_layer_slots_nb(s, &batch, il, il, &n_blocks, 0, slots, host_taus, n_slots) != 0) { if (batch) pm_abort(batch); return 1; }
+    }
+    CALL(s, batch, K_COPY, (bd + INK_NT - 1) / INK_NT, a_int(bd), a_f32v(s->cur, 0, bd), a_f32v(s->prelude, 0, bd));
+    int prelude_n_blocks = n_blocks;
+    if (prelude_n_blocks > 0) {
+        int64_t pn = (int64_t)prelude_n_blocks * bd;
+        CALL(s, batch, K_COPY, (pn + INK_NT - 1) / INK_NT, a_int(pn), a_f32v(s->blocks, 0, pn), a_f32v(s->prelude_blk, 0, pn));
+    }
+    pm_barrier(batch);
+
+    for (int pass = 0; pass < hp->loop_count; pass++) {
+        if (pass > 0) {
+            int src_off = prelude_n_blocks + 1;
+            int bank_n_blocks = n_blocks - src_off;
+            if (bank_n_blocks < 0) bank_n_blocks = 0;
+            if (bank_n_blocks > 0) {
+                int64_t bn = (int64_t)bank_n_blocks * bd;
+                CALL(s, batch, K_COPY, (bn + INK_NT - 1) / INK_NT, a_int(bn),
+                     a_f32v(s->blocks, (int64_t)src_off * bd, bn), a_f32v(s->bank_blk, 0, bn));
+            }
+            CALL(s, batch, K_COPY, (bd + INK_NT - 1) / INK_NT, a_int(bd), a_f32v(s->cur, 0, bd), a_f32v(s->bank_out, 0, bd));
+            pm_barrier(batch);
+            CALL(s, batch, K_COPY, (bd + INK_NT - 1) / INK_NT, a_int(bd), a_f32v(s->prelude, 0, bd), a_f32v(s->cur, 0, bd));
+            n_blocks = prelude_n_blocks;
+            if (prelude_n_blocks > 0) {
+                int64_t pn = (int64_t)prelude_n_blocks * bd;
+                CALL(s, batch, K_COPY, (pn + INK_NT - 1) / INK_NT, a_int(pn), a_f32v(s->prelude_blk, 0, pn), a_f32v(s->blocks, 0, pn));
+            }
+            for (int ip = start; ip < end; ip++) {
+                const InkLayerTensors *ML = &s->gguf.layers[ip];
+                CALL(s, batch, K_MIX_CTRL_PREP_NB, 4 * n_slots, a_int(d), a_int(bank_n_blocks), a_int(n_slots), a_int(0),
+                     a_f32v(s->bank_blk, 0, INK_MAX_BLOCKS * bd), a_f32v(s->bank_out, 0, bd), a_tensor_f32(s, &ML->loop_msg_query),
+                     a_f32v(s->mix_out, 0, 4 * bd), a_f32v(s->messages, (int64_t)(ip - start) * 4 * bd, 4 * bd),
+                     a_f32v(s->ctrl_cat, (int64_t)(ip - start) * 8 * bd, 8 * bd));
+            }
+            pm_barrier(batch);
+        }
+        for (int ip = start; ip < end; ip++) {
+            int il = (pass == 0) ? ip : (int)hp->n_phys + (pass - 1) * loop_len + (ip - start);
+            if (dispatch_layer_slots_nb(s, &batch, il, ip, &n_blocks, pass > 0 ? 1 : 0, slots, host_taus, n_slots) != 0) { if (batch) pm_abort(batch); return 1; }
+        }
+    }
+    for (int il = end; il < hp->n_phys; il++) {
+        if (dispatch_layer_slots_nb(s, &batch, il, il, &n_blocks, 0, slots, host_taus, n_slots) != 0) { if (batch) pm_abort(batch); return 1; }
+    }
+
+    CALL(s, batch, K_MIX_RMSNORM_NB, n_slots, a_int(d), a_int(n_blocks), a_int(n_slots), a_f32(hp->rms_eps),
+         a_f32v(s->blocks, 0, INK_MAX_BLOCKS * bd), a_f32v(s->cur, 0, bd), a_tensor_f32(s, &s->gguf.out_res_query),
+         a_tensor_f32(s, &s->gguf.out_norm), a_tensor_f32(s, &s->gguf.out_norm), a_tensor_f32(s, &s->gguf.out_norm),
+         a_f32v(s->spec_hidden, 0, bd), a_f32v(s->spec_hidden, 0, bd), a_f32v(s->spec_hidden, 0, bd));
+    pm_barrier(batch);
+
+    if (s->fast_output_s.qs.off >= 0 && s->fast_output_is_q4s && getenv("INK_NO_MMA32") == NULL) {
+        CALL(s, batch, K_DV_Q4S_MMA32_NB, (nv + 31) / 32, a_int(nv), a_int(d), a_int(n_slots), a_int(0), a_int(0), a_int(0), a_f32(hp->logit_softcap),
+             a_fast_u32(s, &s->fast_output_s.qs), a_fast_u16(s, &s->fast_output_s.ds), a_f32v(s->spec_hidden, 0, bd), a_f32v(s->spec_logits, 0, (int64_t)n_slots * nv));
+    } else if (s->fast_output_s.qs.off >= 0) {
+        CALL(s, batch, s->fast_output_is_q4s ? K_DV_Q4S_NB : K_DV_Q8S_NB, (nv + 3) / 4, a_int(nv), a_int(d), a_int(n_slots), a_int(0), a_int(0), a_int(0), a_f32(hp->logit_softcap),
+             a_fast_u32(s, &s->fast_output_s.qs), a_fast_u16(s, &s->fast_output_s.ds), a_f32v(s->spec_hidden, 0, bd), a_f32v(s->spec_logits, 0, (int64_t)n_slots * nv));
+    } else {
+        CALL(s, batch, K_DV_Q8_MMA32_NB, (nv + 31) / 32, a_int(nv), a_int(d), a_int(n_slots), a_int(0), a_int(0), a_int(0), a_f32(hp->logit_softcap),
+             a_tensor_u16(s, &s->gguf.output), a_f32v(s->spec_hidden, 0, bd), a_f32v(s->spec_logits, 0, (int64_t)n_slots * nv));
+    }
+    pm_barrier(batch);
+    for (int j = 0; j < n_slots; j++) {
+        CALL(s, batch, K_COPY, (nv + INK_NT - 1) / INK_NT, a_int(nv),
+             a_f32v(s->spec_logits, (int64_t)j * nv, nv), a_f32v(slots[j]->logits_buf[0], 0, nv));
+        CALL(s, batch, K_COPY, (d + INK_NT - 1) / INK_NT, a_int(d),
+             a_f32v(s->spec_hidden, (int64_t)j * d, d), a_f32v(slots[j]->hidden_out[0], 0, d));
+    }
+
+    double gpu_s = 0.0;
+    if (pm_wait(batch, &gpu_s) != PM_OK) {
+        snprintf(s->error, sizeof s->error, "pm_wait ink_step_slots: %s", pm_log());
+        return 1;
+    }
+    s->total_gpu_seconds += gpu_s;
+    for (int j = 0; j < n_slots; j++) {
+        InkSession *sj = slots[j];
+        if (sj->live_tokens && sj->pos < sj->max_ctx) {
+            sj->live_tokens[sj->pos] = tokens[j];
+            sj->live_len = sj->pos + 1;
+        }
+        if (sj->tok_hist && sj->pos < sj->max_ctx) {
+            sj->tok_hist[sj->pos] = tokens[j];
+            if (sj->pos + 1 > sj->tok_hist_len) sj->tok_hist_len = sj->pos + 1;
+        }
+        sj->pos += 1;
+        ink_mark_written(sj, sj->pos);
+        sj->total_steps += 1;
+        sj->active_out_slot = 0;
+        sj->hidden_is_prefill = 0;
+        sj->argmax_valid = 0;
+        sj->topk_valid = 0;
+        sj->has_prev_argmax = 0;
+        sj->greedy_streak = 0;
+    }
+    return 0;
+}
+
 void ink_set_prediction(InkSession *s, const int32_t *tokens, int n_tokens) {
     if (!s) return;
     if (!tokens || n_tokens <= 0) {
@@ -8772,7 +9450,7 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
     s->spec_tail = 0;
     s->spec_active_idx = -1;
 
-    int use_pipe = (pm_is_m4() && getenv("INK_PROFILE") == NULL && getenv("PM_PASS_PROF") == NULL);
+    int use_pipe = (!s->is_slot_clone && pm_is_m4() && getenv("INK_PROFILE") == NULL && getenv("PM_PASS_PROF") == NULL);
     int allow_chain = (use_pipe && getenv("INK_NO_CHAIN") == NULL);
     int allow_spec = (use_pipe && s->can_verify_nb && compute_logits && getenv("INK_NO_SPEC") == NULL);
 

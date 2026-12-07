@@ -159,6 +159,17 @@ void qwen4_set_prefill_progress_cb(Qwen4Session *s, Qwen4PrefillProgressFn cb, v
 int  qwen4_prefill(Qwen4Session *s, const int32_t *tokens, int n_tokens, int compute_last_logits);
 int  qwen4_step(Qwen4Session *s, int32_t token_id, int compute_logits);
 
+/* IR3 (#1195) multi-slot continuous batching (B = 1..8) over shared trunk weights:
+   - qwen4_session_open_slot allocates a lightweight per-slot state replica borrowing primary's
+     read-only GPU weights, kernels, GGUF/tokenizer, and single-worker execution scratchpad.
+   - qwen4_session_fork_state clones hybrid GDN/conv/PLE + QSA KV state from src -> dst for >=64-token prefix fork.
+   - qwen4_step_slots steps 1..8 active decode slots in a single 40-layer multi-token GPU pass
+     reading all dense, shared-expert, grouped-MoE, and LM-head weights once per iteration. */
+int  qwen4_session_open_slot(Qwen4Session *primary, int slot_max_ctx,
+                             Qwen4Session **out_slot, char *err, size_t err_bytes);
+int  qwen4_session_fork_state(Qwen4Session *dst, const Qwen4Session *src);
+int  qwen4_step_slots(Qwen4Session **slots, const int32_t *tokens, int n_slots);
+
 /* Multimodal prefill: tokens[i] carries token ID (e.g. 248056 <|image_pad|> for PLE stand-in hash!),
    opt_embd_override (if non-NULL and has_embd_mask[i] != 0) overrides tok_embd with [n_embd] float32 vision vector,
    and opt_mrope_pos (if non-NULL) supplies explicit 3D [t, h, w] M-RoPE coordinates per token! */
@@ -185,6 +196,7 @@ int  qwen4_step_mtp(Qwen4Session *s,
                     int32_t *out_bonus_token);
 
 const float *qwen4_logits(const Qwen4Session *s);
+int          qwen4_peek_argmax(const Qwen4Session *s, int32_t *out_tok);
 int32_t      qwen4_sample(const Qwen4Session *s, const Qwen4SampleParams *p, uint64_t *rng_state);
 
 /* Runtime inference-only low-rank LoRA overlay (attaches/detaches without reloading base GGUF). */

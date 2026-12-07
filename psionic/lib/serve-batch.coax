@@ -457,3 +457,545 @@ cb_status_name :: (s:CbStatus)->string #effects(all) {
     #assert cb_rank(x[..],50)==3 && cb_rank(x[..],95)==5 && cb_rank(x[..],100)==5 && cb_rank(x[..],20)==1 && cb_rank(x[..],21)==1 && cb_rank(x[..],40)==1 && cb_rank(x[..],41)==3;
     #assert cb_rank(x[..],1)==1 && cb_rank(x[..],0)==0 && cb_rank(x[0..<0],50)==0 && cb_rank(x[2..<3],1)==4;
 }
+
+// Live online multi-slot (1..32) iteration-level continuous batching (Issue #1195 / IR3):
+// extends Chapter 175's virtual-time fair scheduler for long-running C/C++ HTTP/SSE
+// servers with reusable pool entries, chunked prefill (256..512), decode TPOT envelope,
+// immediate POLLHUP / EOS slot & KV reclamation, speculative multi-token advance,
+// and shared-prefix (>= 64 tokens) batched suffix fork planning.
+CB_LIVE_SLOTS :: 32;
+CB_LIVE_POOL :: 64;
+CB_LIVE_MAX_KV :: 16777216;
+CB_PREFILL_CHUNK_MIN :: 256;
+CB_PREFILL_CHUNK_MAX :: 512;
+CB_FORK_MIN_PREFIX :: 64;
+
+CbSlotPhase :: enum u8 {free;queued;running;}
+
+CbLiveConfig :: struct {
+    max_slots:int;
+    max_step_tokens:int;
+    prefill_chunk:int;
+    kv_budget:int;
+    state_overhead:int;
+    clients:int;
+    weight:[8]int;
+    target_tpot_ns:int;
+    base_step_ns:int;
+    row_ns:int;
+}
+
+CbLiveWork :: struct {
+    slot:int;
+    pool_idx:int;
+    req_id:int;
+    pos:int;
+    count:int;
+    is_decode:bool;
+    emit:bool;
+}
+
+CbForkPlan :: struct {
+    status:CbStatus;
+    shared_len:int;
+    lead_pool_idx:int;
+    followers:[32]int;
+    n_followers:int;
+}
+
+CbLiveState :: struct {
+    status:CbStatus;
+    last_status:CbStatus;
+    last_req_id:int;
+    last_pool_idx:int;
+    cfg:CbLiveConfig;
+    step:int;
+    next_req_id:int;
+    next_seq:int;
+    vt:[8]int;
+    now:int;
+    queued:[8]int;
+    n_queued:int;
+    n_running:int;
+    kv_used:int;
+    phys_pool:[32]int;
+    run_order:[32]int;
+    phase:[64]CbSlotPhase;
+    req_id:[64]int;
+    seq:[64]int;
+    client:[64]int;
+    prompt_len:[64]int;
+    max_tokens:[64]int;
+    filled:[64]int;
+    emitted:[64]int;
+    slot_of:[64]int;
+    work:[32]CbLiveWork;
+    n_work:int;
+    step_tokens:int;
+    retired_req:[32]int;
+    retired_slot:[32]int;
+    n_retired:int;
+}
+
+cb_live_default_chunk :: (max_slots:int)->int #export_c #effects(all) {
+    if max_slots>=8 {return CB_PREFILL_CHUNK_MIN;}
+    return CB_PREFILL_CHUNK_MAX;
+}
+
+cb_live_common_prefix :: (a:[] const s32,b:[] const s32)->int #export_c #effects(all) {
+    lim:=cb_min(a.count-1,b.count-1);
+    n:=0;
+    while n<lim && a[n]==b[n] {n+=1;}
+    return n;
+}
+
+cb_live_need :: (cfg:CbLiveConfig,prompt_len:int,max_tokens:int)->int #effects(all) {
+    return prompt_len+max_tokens+cfg.state_overhead;
+}
+
+cb_live_init :: (cfg:CbLiveConfig)->CbLiveState #export_c #effects(all) {
+    s:CbLiveState;
+    s.cfg=cfg;
+    s.status=CbStatus.config;
+    if cfg.max_slots<1 || cfg.max_slots>CB_LIVE_SLOTS || cfg.max_step_tokens<cfg.max_slots || cfg.max_step_tokens>CB_TOKENS {return s;}
+    if cfg.prefill_chunk<1 || cfg.prefill_chunk>cfg.max_step_tokens {return s;}
+    if cfg.kv_budget>CB_LIVE_MAX_KV || cfg.state_overhead<0 || cfg.state_overhead>=cfg.kv_budget {return s;}
+    if cfg.clients<1 || cfg.clients>CB_CLIENTS {return s;}
+    for c:0..<cfg.clients {if cfg.weight[c]<1 || cfg.weight[c]>CB_WEIGHT {return s;}}
+    if cfg.target_tpot_ns<0 || cfg.base_step_ns<0 || cfg.row_ns<0 {return s;}
+    if cfg.target_tpot_ns>0 && (cfg.base_step_ns<1 || cfg.row_ns<1) {return s;}
+    for sl:0..<CB_LIVE_SLOTS {s.phys_pool[sl]= -1;}
+    for p:0..<CB_LIVE_POOL {s.slot_of[p]= -1;}
+    s.next_req_id=1;
+    s.status=CbStatus.ok;
+    return s;
+}
+
+cb_live_submit :: (from:CbLiveState,client:int,prompt_len:int,max_tokens:int)->CbLiveState #export_c #effects(all) {
+    s:=from;
+    s.last_req_id= -1;
+    s.last_pool_idx= -1;
+    if s.status!=CbStatus.ok {s.last_status=s.status;return s;}
+    if prompt_len<1 || max_tokens<1 {s.last_status=CbStatus.shape;return s;}
+    if client<0 || client>=s.cfg.clients {s.last_status=CbStatus.client;return s;}
+    if prompt_len>s.cfg.kv_budget-s.cfg.state_overhead-max_tokens {s.last_status=CbStatus.budget;return s;}
+    slot_p:= -1;
+    for p:0..<CB_LIVE_POOL {
+        if s.phase[p]==CbSlotPhase.free {slot_p=p;break;}
+    }
+    if slot_p<0 {s.last_status=CbStatus.order;return s;}
+    id:=s.next_req_id;s.next_req_id+=1;
+    sq:=s.next_seq;s.next_seq+=1;
+    s.phase[slot_p]=CbSlotPhase.queued;
+    s.req_id[slot_p]=id;
+    s.seq[slot_p]=sq;
+    s.client[slot_p]=client;
+    s.prompt_len[slot_p]=prompt_len;
+    s.max_tokens[slot_p]=max_tokens;
+    s.filled[slot_p]=0;
+    s.emitted[slot_p]=0;
+    s.vt[client]=cb_max(s.vt[client],s.now);
+    s.queued[client]+=1;
+    s.n_queued+=1;
+    s.last_status=CbStatus.ok;
+    s.last_req_id=id;
+    s.last_pool_idx=slot_p;
+    return s;
+}
+
+cb_live_find_pool :: (s:CbLiveState,req_id:int)->int #effects(all) {
+    if req_id<1 {return -1;}
+    for p:0..<CB_LIVE_POOL {
+        if s.phase[p]!=CbSlotPhase.free && s.req_id[p]==req_id {return p;}
+    }
+    return -1;
+}
+
+cb_live_release :: (from:CbLiveState,req_id:int)->CbLiveState #export_c #effects(all) {
+    s:=from;
+    if s.status!=CbStatus.ok {s.last_status=s.status;return s;}
+    p:=cb_live_find_pool(s,req_id);
+    if p<0 {s.last_status=CbStatus.order;return s;}
+    if s.phase[p]==CbSlotPhase.queued {
+        c:=s.client[p];
+        s.queued[c]-=1;
+        s.n_queued-=1;
+        s.phase[p]=CbSlotPhase.free;
+        s.last_status=CbStatus.ok;
+        return s;
+    }
+    sl:=s.slot_of[p];
+    s.kv_used-=cb_live_need(s.cfg,s.prompt_len[p],s.max_tokens[p]);
+    s.phys_pool[sl]= -1;
+    s.phase[p]=CbSlotPhase.free;
+    s.slot_of[p]= -1;
+    m:=0;
+    for k:0..<s.n_running {
+        if s.run_order[k]!=sl {s.run_order[m]=s.run_order[k];m+=1;}
+    }
+    s.n_running=m;
+    s.last_status=CbStatus.ok;
+    return s;
+}
+
+cb_live_advance_prefix :: (from:CbLiveState,req_id:int,prefix_tokens:int)->CbLiveState #export_c #effects(all) {
+    s:=from;
+    if s.status!=CbStatus.ok {s.last_status=s.status;return s;}
+    p:=cb_live_find_pool(s,req_id);
+    if p<0 {s.last_status=CbStatus.order;return s;}
+    if prefix_tokens<CB_FORK_MIN_PREFIX || s.filled[p]!=0 || prefix_tokens>=s.prompt_len[p] {
+        s.last_status=CbStatus.shape;
+        return s;
+    }
+    s.filled[p]=prefix_tokens;
+    s.last_status=CbStatus.ok;
+    return s;
+}
+
+cb_live_advance_decode :: (from:CbLiveState,req_id:int,extra_tokens:int)->CbLiveState #export_c #effects(all) {
+    s:=from;
+    if s.status!=CbStatus.ok {s.last_status=s.status;return s;}
+    p:=cb_live_find_pool(s,req_id);
+    if p<0 || s.phase[p]!=CbSlotPhase.running || s.filled[p]!=s.prompt_len[p] || extra_tokens<1 {
+        s.last_status=CbStatus.shape;
+        return s;
+    }
+    add:=cb_min(extra_tokens,s.max_tokens[p]-s.emitted[p]);
+    s.emitted[p]+=add;
+    if s.emitted[p]==s.max_tokens[p] {
+        return cb_live_release(s,req_id);
+    }
+    s.last_status=CbStatus.ok;
+    return s;
+}
+
+cb_live_plan_fork :: (s:CbLiveState,lead_pool:int,cand_shared:[] const int)->CbForkPlan #export_c #effects(all) {
+    plan:CbForkPlan;
+    if s.status!=CbStatus.ok {plan.status=s.status;return plan;}
+    if cand_shared.count!=CB_LIVE_POOL || lead_pool<0 || lead_pool>=CB_LIVE_POOL || s.phase[lead_pool]!=CbSlotPhase.queued {
+        plan.status=CbStatus.order;
+        return plan;
+    }
+    plan.lead_pool_idx=lead_pool;
+    free_slots:=s.cfg.max_slots-s.n_running;
+    if free_slots<2 {return plan;}
+    kv_cur:=s.kv_used+cb_live_need(s.cfg,s.prompt_len[lead_pool],s.max_tokens[lead_pool]);
+    for p:0..<CB_LIVE_POOL {
+        if p==lead_pool || s.phase[p]!=CbSlotPhase.queued {continue;}
+        sh:=cand_shared[p];
+        if sh<CB_FORK_MIN_PREFIX || sh>=s.prompt_len[lead_pool] || sh>=s.prompt_len[p] {continue;}
+        need:=cb_live_need(s.cfg,s.prompt_len[p],s.max_tokens[p]);
+        if kv_cur+need>s.cfg.kv_budget {continue;}
+        plan.followers[plan.n_followers]=p;
+        plan.shared_len=ifx plan.n_followers==0 then sh else cb_min(plan.shared_len,sh);
+        plan.n_followers+=1;
+        kv_cur+=need;
+        if plan.n_followers+1==free_slots {break;}
+    }
+    return plan;
+}
+
+cb_live_admit :: (from:CbLiveState)->CbLiveState #effects(all) {
+    s:=from;
+    while s.n_running<s.cfg.max_slots && s.n_queued>0 {
+        c:= -1;
+        for d:0..<s.cfg.clients {
+            if s.queued[d]>0 && (c<0 || s.vt[d]<s.vt[c]) {c=d;}
+        }
+        best_p:= -1;
+        for p:0..<CB_LIVE_POOL {
+            if s.phase[p]==CbSlotPhase.queued && s.client[p]==c && (best_p<0 || s.seq[p]<s.seq[best_p]) {best_p=p;} // mutant: equivalent (seq[p] is strictly unique across distinct pool entries)
+        }
+        need:=cb_live_need(s.cfg,s.prompt_len[best_p],s.max_tokens[best_p]);
+        if s.kv_used+need>s.cfg.kv_budget {return s;}
+        sl:=0;
+        while s.phys_pool[sl]>=0 {sl+=1;}
+        s.phase[best_p]=CbSlotPhase.running;
+        s.slot_of[best_p]=sl;
+        s.phys_pool[sl]=best_p;
+        s.run_order[s.n_running]=sl;
+        s.n_running+=1;
+        s.now=s.vt[c];
+        s.vt[c]+=need*CB_SCALE/s.cfg.weight[c];
+        s.queued[c]-=1;
+        s.n_queued-=1;
+        s.kv_used+=need;
+    }
+    return s;
+}
+
+cb_live_step :: (from:CbLiveState)->CbLiveState #export_c #effects(all) {
+    if from.status!=CbStatus.ok {return from;}
+    s:=cb_live_admit(from);
+    s.n_work=0;
+    s.n_retired=0;
+    s.step_tokens=0;
+    for k:0..<s.n_running {
+        sl:=s.run_order[k];
+        p:=s.phys_pool[sl];
+        if s.filled[p]==s.prompt_len[p] {
+            pos:=s.prompt_len[p]+s.emitted[p]-1;
+            s.work[s.n_work]=CbLiveWork.{slot=sl,pool_idx=p,req_id=s.req_id[p],pos=pos,count=1,is_decode=true,emit=true};
+            s.n_work+=1;
+            s.emitted[p]+=1;
+        }
+    }
+    n_dec:=s.n_work;
+    pf_budget:=s.cfg.max_step_tokens-n_dec;
+    if n_dec>0 && s.cfg.target_tpot_ns>0 {
+        cur_ns:=s.cfg.base_step_ns+(n_dec-1)*s.cfg.row_ns;
+        tpot_cap:=0;
+        if s.cfg.target_tpot_ns>cur_ns {tpot_cap=(s.cfg.target_tpot_ns-cur_ns)/s.cfg.row_ns;} // mutant: equivalent (at target_tpot_ns == cur_ns numerator is 0 so tpot_cap stays 0)
+        pf_budget=cb_min(pf_budget,tpot_cap);
+    }
+    for k:0..<s.n_running {
+        sl:=s.run_order[k];
+        p:=s.phys_pool[sl];
+        left:=s.prompt_len[p]-s.filled[p];
+        if left>0 && pf_budget>0 {
+            n:=cb_min(cb_min(left,s.cfg.prefill_chunk),pf_budget);
+            done_pf:=n==left;
+            s.work[s.n_work]=CbLiveWork.{slot=sl,pool_idx=p,req_id=s.req_id[p],pos=s.filled[p],count=n,is_decode=false,emit=done_pf};
+            s.n_work+=1;
+            s.filled[p]+=n;
+            pf_budget-=n;
+            if done_pf {s.emitted[p]=1;}
+        }
+    }
+    for k:0..<s.n_work {s.step_tokens+=s.work[k].count;}
+    m:=0;
+    for k:0..<s.n_running {
+        sl:=s.run_order[k];
+        p:=s.phys_pool[sl];
+        if s.emitted[p]==s.max_tokens[p] {
+            s.retired_req[s.n_retired]=s.req_id[p];
+            s.retired_slot[s.n_retired]=sl;
+            s.n_retired+=1;
+            s.kv_used-=cb_live_need(s.cfg,s.prompt_len[p],s.max_tokens[p]);
+            s.phys_pool[sl]= -1;
+            s.phase[p]=CbSlotPhase.free;
+            s.slot_of[p]= -1;
+        } else {
+            s.run_order[m]=sl;
+            m+=1;
+        }
+    }
+    s.n_running=m;
+    s.step+=1;
+    s.last_status=CbStatus.ok;
+    return s;
+}
+
+#test "cb_live_init, default chunk, submit refusals, and 32-slot pool wrap-around" {
+    #assert cb_live_default_chunk(1)==512 && cb_live_default_chunk(7)==512 && cb_live_default_chunk(8)==256 && cb_live_default_chunk(32)==256;
+    base:=CbLiveConfig.{max_slots=32,max_step_tokens=512,prefill_chunk=256,kv_budget=262144,state_overhead=4,clients=2,weight=[8]int.[1,2,0,0,0,0,0,0],
+        target_tpot_ns=50000000,base_step_ns=15000000,row_ns=1000000};
+    s:=cb_live_init(base);
+    #assert s.status==CbStatus.ok && s.next_req_id==1 && s.phys_pool[0]== -1 && s.phys_pool[31]== -1 && s.slot_of[0]== -1 && s.slot_of[63]== -1;
+
+    x:=base;x.max_slots=0;#assert cb_live_init(x).status==CbStatus.config;
+    x=base;x.max_slots=1;#assert cb_live_init(x).status==CbStatus.ok;
+    x=base;x.max_slots=33;#assert cb_live_init(x).status==CbStatus.config;
+    x=base;x.max_step_tokens=31;#assert cb_live_init(x).status==CbStatus.config;
+    x=base;x.max_step_tokens=32;x.prefill_chunk=32;#assert cb_live_init(x).status==CbStatus.ok;
+    x=base;x.max_step_tokens=4096;#assert cb_live_init(x).status==CbStatus.ok;
+    x=base;x.max_step_tokens=4097;#assert cb_live_init(x).status==CbStatus.config;
+    x=base;x.prefill_chunk=0;#assert cb_live_init(x).status==CbStatus.config;
+    x=base;x.prefill_chunk=1;#assert cb_live_init(x).status==CbStatus.ok;
+    x=base;x.prefill_chunk=513;#assert cb_live_init(x).status==CbStatus.config;
+    x=base;x.kv_budget=CB_LIVE_MAX_KV;#assert cb_live_init(x).status==CbStatus.ok;
+    x=base;x.kv_budget=CB_LIVE_MAX_KV+1;#assert cb_live_init(x).status==CbStatus.config;
+    x=base;x.state_overhead=-1;#assert cb_live_init(x).status==CbStatus.config;
+    x=base;x.state_overhead=0;#assert cb_live_init(x).status==CbStatus.ok;
+    x=base;x.kv_budget=5;x.state_overhead=4;#assert cb_live_init(x).status==CbStatus.ok;
+    x=base;x.kv_budget=5;x.state_overhead=5;#assert cb_live_init(x).status==CbStatus.config;
+    x=base;x.clients=0;#assert cb_live_init(x).status==CbStatus.config;
+    x=base;x.clients=8;for c:0..<8 {x.weight[c]=8;}#assert cb_live_init(x).status==CbStatus.ok;
+    x.clients=9;#assert cb_live_init(x).status==CbStatus.config;
+    x=base;x.weight[0]=0;#assert cb_live_init(x).status==CbStatus.config;
+    x=base;x.weight[1]=0;#assert cb_live_init(x).status==CbStatus.config;
+    x=base;x.weight[1]=9;#assert cb_live_init(x).status==CbStatus.config;
+    x=base;x.target_tpot_ns=-1;#assert cb_live_init(x).status==CbStatus.config;
+    x=base;x.target_tpot_ns=0;x.base_step_ns=0;x.row_ns=0;#assert cb_live_init(x).status==CbStatus.ok;
+    x=base;x.target_tpot_ns=0;x.base_step_ns=-1;#assert cb_live_init(x).status==CbStatus.config;
+    x=base;x.target_tpot_ns=0;x.row_ns=-1;#assert cb_live_init(x).status==CbStatus.config;
+    x=base;x.target_tpot_ns=1;x.base_step_ns=0;#assert cb_live_init(x).status==CbStatus.config;
+    x=base;x.target_tpot_ns=1;x.row_ns=0;#assert cb_live_init(x).status==CbStatus.config;
+    x=base;x.target_tpot_ns=1;x.base_step_ns=1;x.row_ns=1;#assert cb_live_init(x).status==CbStatus.ok;
+
+    bad_s:=cb_live_init(CbLiveConfig.{});
+    #assert cb_live_submit(bad_s,0,1,1).last_status==CbStatus.config;
+    #assert cb_live_release(bad_s,1).last_status==CbStatus.config;
+    #assert cb_live_advance_prefix(bad_s,1,64).last_status==CbStatus.config;
+    #assert cb_live_advance_decode(bad_s,1,1).last_status==CbStatus.config;
+    #assert cb_live_step(bad_s).status==CbStatus.config;
+
+    #assert cb_live_submit(s,0,0,1).last_status==CbStatus.shape && cb_live_submit(s,0,1,0).last_status==CbStatus.shape;
+    #assert cb_live_submit(s,-1,1,1).last_status==CbStatus.client && cb_live_submit(s,2,1,1).last_status==CbStatus.client;
+    tiny_kv:=base;tiny_kv.kv_budget=10;tiny_kv.state_overhead=2;
+    tk:=cb_live_init(tiny_kv);
+    #assert cb_live_submit(tk,0,4,4).last_status==CbStatus.ok && cb_live_submit(tk,0,4,5).last_status==CbStatus.budget;
+
+    // Fill all 64 pool entries, verify 65th gets order refusal, step & retire 32 at a time, then submit 40 more (>64 total lifetime requests!).
+    s.last_status=CbStatus.shape;
+    for i:0..<64 {s=cb_live_submit(s,i%2,1,1);#assert s.last_status==CbStatus.ok && s.last_req_id==i+1 && s.next_seq==i+1;}
+    s=cb_live_submit(s,0,1,1);#assert s.last_status==CbStatus.order && s.last_req_id== -1 && s.last_pool_idx== -1;
+    s=cb_live_step(s);
+    #assert s.last_status==CbStatus.ok && s.step==1 && s.n_work==32 && s.n_retired==32 && s.n_running==0 && s.n_queued==32;
+    #assert s.retired_req[0]==1 && s.retired_slot[0]==0 && s.retired_slot[1]==1 && s.slot_of[0]== -1 && s.slot_of[1]== -1;
+    // Virtual-time check: need = 1 + 1 + 4 = 6; weight[0]=1 -> charge 5040, weight[1]=2 -> charge 2520.
+    // Client 1 runs 2x per 1x of client 0 -> out of first 32 admissions: 11 of client 0 (vt=55440) and 21 of client 1 (vt=52920); kv_used during step was 32*6=192 -> 0 after retire.
+    #assert s.vt[0]==11*6*CB_SCALE && s.vt[1]==21*6*CB_SCALE/2 && s.kv_used==0;
+    s=cb_live_step(s);#assert s.step==2 && s.n_work==32 && s.n_retired==32 && s.n_running==0 && s.n_queued==0 && s.kv_used==0;
+    // Verify state_overhead contributes +4 to kv_used while running (prompt=2, max_tokens=2 -> need=8).
+    s=cb_live_submit(s,0,2,2);s=cb_live_step(s);#assert s.kv_used==8 && s.slot_of[0]==0;
+    s=cb_live_step(s);#assert s.kv_used==0 && s.slot_of[0]== -1;
+    for i:0..<40 {s=cb_live_submit(s,0,2,1);#assert s.last_status==CbStatus.ok;}
+    s=cb_live_step(s);#assert s.n_retired==32 && s.n_queued==8;
+    s=cb_live_step(s);#assert s.n_retired==8 && s.n_queued==0 && s.kv_used==0;
+}
+
+#test "TPOT decode interactivity envelope, POLLHUP release, speculative advance, and >=64 prefix fork" {
+    cfg:=CbLiveConfig.{max_slots=4,max_step_tokens=600,prefill_chunk=256,kv_budget=2048,state_overhead=0,clients=2,weight=[8]int.[1,1,0,0,0,0,0,0],
+        target_tpot_ns=30000000,base_step_ns=15000000,row_ns=100000};
+    s:=cb_live_init(cfg);
+
+    // Admit 2 decode streams (r1, r1b) -> n_dec=2 -> cur_ns = 15ms + 1*0.1ms = 15.1ms -> avail_ns = 14.9ms -> tpot_cap = 149!
+    s=cb_live_submit(s,0,10,6);r1:=s.last_req_id;
+    s=cb_live_submit(s,0,10,6);r1b:=s.last_req_id;
+    s=cb_live_step(s);#assert s.n_work==2 && !s.work[0].is_decode && s.work[0].count==10 && s.work[1].count==10;
+
+    s=cb_live_submit(s,1,400,2);r2:=s.last_req_id;
+    s=cb_live_step(s);
+    #assert s.n_work==3 && s.work[0].is_decode && s.work[0].req_id==r1 && s.work[1].is_decode && s.work[1].req_id==r1b;
+    #assert !s.work[2].is_decode && s.work[2].req_id==r2 && s.work[2].pos==0 && s.work[2].count==149 && !s.work[2].emit && s.step_tokens==151;
+
+    // Also verify n_dec == 1 TPOT cap (cur_ns = 15.0ms -> avail_ns = 15.0ms -> tpot_cap = 150 < 256):
+    one_dec:=cb_live_release(s,r1b);
+    one_dec=cb_live_step(one_dec);
+    #assert one_dec.n_work==2 && one_dec.work[1].count==150;
+    tight:=s;tight.cfg.target_tpot_ns=1;
+    tight=cb_live_step(tight);
+    #assert tight.n_work==2 && tight.step_tokens==2;
+    uncapped:=s;uncapped.cfg.target_tpot_ns=0;
+    uncapped=cb_live_step(uncapped);
+    #assert uncapped.n_work==3 && uncapped.work[2].count==251;
+
+    // Speculative bonus tokens on r1 (currently emitted=2 of 6): test extra_tokens=1 -> 3, +1 -> 4, then +3 -> clamps to 6 and retires slot 0!
+    #assert cb_live_advance_decode(s,0,1).last_status==CbStatus.shape;
+    #assert cb_live_advance_decode(s,r2,1).last_status==CbStatus.shape;
+    s=cb_live_advance_decode(s,r1,0);#assert s.last_status==CbStatus.shape;
+    s=cb_live_advance_decode(s,r1,1);#assert s.last_status==CbStatus.ok && s.n_running==3;
+    s=cb_live_advance_decode(s,r1,1);#assert s.last_status==CbStatus.ok && s.n_running==3;
+    s=cb_live_advance_decode(s,r1,3);#assert s.last_status==CbStatus.ok && s.n_running==2 && s.phys_pool[0]== -1 && s.slot_of[0]== -1;
+    #assert s.run_order[0]==1 && s.run_order[1]==2;
+
+    // Release middle/last running slot (r2 at slot 2, then r1b at slot 1) and queued slot r3, checking run_order, phase, slot_of, last_status!
+    s=cb_live_release(s,0);#assert s.last_status==CbStatus.order;
+    #assert cb_live_release(s,999).last_status==CbStatus.order;
+    s=cb_live_submit(s,0,20,2);r3:=s.last_req_id;p3_q:=s.last_pool_idx;
+    s.last_status=CbStatus.order;
+    s=cb_live_release(s,r3);#assert s.last_status==CbStatus.ok && s.phase[p3_q]==CbSlotPhase.free && s.n_queued==0 && s.queued[0]==0;
+    s.last_status=CbStatus.order;
+    s=cb_live_release(s,r2);#assert s.last_status==CbStatus.ok && s.n_running==1 && s.run_order[0]==1 && s.phase[2]==CbSlotPhase.free && s.slot_of[2]== -1;
+    s=cb_live_release(s,r1b);#assert s.last_status==CbStatus.ok && s.n_running==0 && s.kv_used==0 && s.phase[1]==CbSlotPhase.free && s.slot_of[1]== -1;
+
+    // Shared-prefix (>= 64 tokens) common-prefix & fork planner checks.
+    ta:[80]s32;tb:[80]s32;
+    for i:0..<80 {ta[i]=cast(s32)(100+i);tb[i]=cast(s32)(100+i);}
+    #assert cb_live_common_prefix(ta[0..<0],tb[..])==0 && cb_live_common_prefix(ta[0..<1],tb[..])==0 && cb_live_common_prefix(ta[..],tb[0..<1])==0;
+    #assert cb_live_common_prefix(ta[0..<2],tb[0..<3])==1 && cb_live_common_prefix(ta[0..<3],tb[0..<2])==1;
+    #assert cb_live_common_prefix(ta[..],tb[..])==79;
+    tb[64]=999;#assert cb_live_common_prefix(ta[..],tb[..])==64;
+    tb[63]=888;#assert cb_live_common_prefix(ta[..],tb[..])==63;
+    tb[0]=777;#assert cb_live_common_prefix(ta[..],tb[..])==0;
+
+    // Queue 5 requests; test fork with non-zero lead_pool (p1=1) and follower at p0=0!
+    s=cb_live_submit(s,0,100,10);p0:=s.last_pool_idx;id0:=s.last_req_id;
+    s=cb_live_submit(s,0,90,10);p1:=s.last_pool_idx;id1:=s.last_req_id;
+    s=cb_live_submit(s,1,80,10);p2:=s.last_pool_idx;id2:=s.last_req_id;
+    s=cb_live_submit(s,1,120,10);p3:=s.last_pool_idx;
+    s=cb_live_submit(s,1,110,10);
+    cand:[64]int;cand[p0]=70;cand[p1]=72;cand[p2]=64;cand[p3]=80;
+    #assert cb_live_plan_fork(cb_live_init(CbLiveConfig.{}),0,cand[..]).status==CbStatus.config;
+    #assert cb_live_plan_fork(s,0,cand[0..<63]).status==CbStatus.order;
+    #assert cb_live_plan_fork(s,-1,cand[..]).status==CbStatus.order && cb_live_plan_fork(s,64,cand[..]).status==CbStatus.order;
+    #assert cb_live_plan_fork(s,60,cand[..]).status==CbStatus.order;
+    fp_p1:=cb_live_plan_fork(s,p1,cand[..]);
+    #assert fp_p1.status==CbStatus.ok && fp_p1.lead_pool_idx==p1 && fp_p1.n_followers==3 && fp_p1.followers[0]==p0 && fp_p1.shared_len==64;
+
+    // Single-follower shared_len == 72 (kills n_followers==0 -> 1 and free_slots==2 vs 1):
+    two_free:=s;two_free.n_running=2;
+    fp_two:=cb_live_plan_fork(two_free,p0,cand[..]);
+    #assert fp_two.n_followers==1 && fp_two.followers[0]==p1 && fp_two.shared_len==72;
+    one_free:=s;one_free.n_running=3;
+    #assert cb_live_plan_fork(one_free,p0,cand[..]).n_followers==0;
+
+    // Fork refusals when <64 tokens, sh >= prompt_len, or KV budget (with non-zero kv_used!) exceeded.
+    cand2:[64]int;cand2[p1]=63;cand2[p2]=80;cand2[p3]=100;
+    #assert cb_live_plan_fork(s,p0,cand2[..]).n_followers==0;
+    low_kv:=s;low_kv.kv_used=50;low_kv.cfg.kv_budget=159; // 50 + lead(110) = 160 > 159 -> 0; at 160 lead fits, 0 followers; at 250 lead+p2 fits (1 follower); at 350 lead+p1+p2 fits (2 followers)!
+    #assert cb_live_plan_fork(low_kv,p0,cand[..]).n_followers==0;
+    low_kv.cfg.kv_budget=160;#assert cb_live_plan_fork(low_kv,p0,cand[..]).n_followers==0;
+    low_kv.cfg.kv_budget=250;#assert cb_live_plan_fork(low_kv,p0,cand[..]).n_followers==1;
+    low_kv.cfg.kv_budget=350;#assert cb_live_plan_fork(low_kv,p0,cand[..]).n_followers==2;
+
+    // Advance prefix on leader & followers and verify last_status transitions cleanly!
+    #assert cb_live_advance_prefix(s,999,64).last_status==CbStatus.order;
+    #assert cb_live_advance_prefix(s,id0,63).last_status==CbStatus.shape;
+    s=cb_live_advance_prefix(s,id0,100);#assert s.last_status==CbStatus.shape;
+    s=cb_live_advance_prefix(s,id0,64);#assert s.last_status==CbStatus.ok && s.filled[p0]==64;
+    #assert cb_live_advance_prefix(s,id0,64).last_status==CbStatus.shape;
+    s=cb_live_advance_prefix(s,id1,64);#assert s.last_status==CbStatus.ok;
+    s=cb_live_advance_prefix(s,id2,64);#assert s.last_status==CbStatus.ok;
+}
+
+#forall "live scheduler matches Chapter 175 offline cb_run token-for-token and preserves batch invariance" seed:0..<80 {
+    w:=cbx_work(seed);
+    off:=cb_run(w.cfg,w.req[0..<w.n]);
+    lcfg:=CbLiveConfig.{
+        max_slots=w.cfg.slots,
+        max_step_tokens=w.cfg.tokens,
+        prefill_chunk=w.cfg.tokens,
+        kv_budget=w.cfg.kv,
+        state_overhead=w.cfg.state,
+        clients=w.cfg.clients,
+        weight=w.cfg.weight
+    };
+    ls:=cb_live_init(lcfg);
+    req_map:[12]int;
+    cache:[1536]f64;out:[72]int;got:[12]int;
+    t:=0;
+    while t<off.step {
+        for i:0..<w.n {
+            if w.req[i].arrive==t {
+                ls=cb_live_submit(ls,w.req[i].client,w.req[i].prompt,w.req[i].output);
+                req_map[i]=ls.last_req_id;
+            }
+        }
+        ls=cb_live_step(ls);
+        #assert ls.n_running<=lcfg.max_slots && ls.kv_used<=lcfg.kv_budget && ls.step_tokens<=lcfg.max_step_tokens;
+        for k:0..<ls.n_work {
+            wk:=ls.work[k];
+            ri:= -1;
+            for i:0..<w.n {if req_map[i]==wk.req_id {ri=i;}}
+            r:=w.req[ri];
+            for p:wk.pos..<wk.pos+wk.count {
+                tok:=ifx p<r.prompt then cbx_prompt(seed,ri,p) else out[ri*6+p-r.prompt];
+                nxt:=cbx_row(cache[ri*128..<(ri+1)*128],p,tok);
+                if p==wk.pos+wk.count-1 && wk.emit {out[ri*6+got[ri]]=nxt;got[ri]+=1;}
+            }
+        }
+        t+=1;
+    }
+    #assert ls.n_running==0 && ls.n_queued==0 && ls.kv_used==0;
+    for i:0..<w.n {
+        if off.fate[i].status==CbStatus.ok {
+            alone:[6]int;cbx_alone(seed,i,w.req[i],alone[..]);
+            #assert got[i]==w.req[i].output;
+            for j:0..<w.req[i].output {#assert out[i*6+j]==alone[j];}
+        } else {
+            #assert req_map[i]== -1 && got[i]==0;
+        }
+    }
+}

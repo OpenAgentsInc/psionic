@@ -13,6 +13,9 @@
 #include "psionic-serve-security.h"
 #include "tpu-pylon-beacon.h"
 #include "ergo-serve.h"
+#include "batch-scheduler.h"
+
+#include <pthread.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -197,6 +200,8 @@ struct CliConfig {
     bool fp8_ep = false;
     int tp_ways = 0;
     int ep_ways = 0;
+    int dpa_ways = 0;     /* --dpa-ways 1..32 (0 => auto ep_ways / tp_ways) */
+    int max_slots = 1;    /* --max-slots / --max-batch 1..32 (1 => legacy B=1/multicycle) */
     int tree_nodes = 64;
     int tree_blocks = 1;
     int markov_shortlist = 0;
@@ -323,13 +328,29 @@ struct TpuErgoEngine {
 
     /* Multi-host command sequence counter */
     uint64_t coord_seq = 0;
+
+    /* IR3 continuous batching + SpeculationController */
+    PsBatchScheduler *batch_sched = nullptr;
+    pthread_t batch_worker_thr;
+    bool batch_worker_started = false;
+    pthread_mutex_t telem_mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t http_conn_mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t http_conn_cv = PTHREAD_COND_INITIALIZER;
+    int inflight_http_conns = 0;
+    int active_slots_live = 0;
+    uint64_t aborted_requests_total = 0;
+    uint64_t prefix_forks_total = 0;
+    PsSpecSource last_spec_source = PS_SPEC_NONE;
+    int last_spec_k = 0;
+    std::vector<int32_t> slot_toks[PS_BATCH_MAX_SLOTS];
 };
 
 /* ---- Multi-Host Command Broadcast over pt_coord_put / pt_coord_get ------- */
 
 enum CoordCmdType {
-    COORD_CMD_GEN = 1,
-    COORD_CMD_EXIT = 2
+    COORD_CMD_GEN        = 1,
+    COORD_CMD_EXIT       = 2,
+    COORD_CMD_BATCH_STEP = 3
 };
 
 struct CoordGenCmd {
@@ -1749,6 +1770,15 @@ static PtStatus init_engine(TpuErgoEngine &eng, const CliConfig &cfg) {
 }
 
 static void destroy_engine(TpuErgoEngine &eng) {
+    if (eng.batch_sched) {
+        ps_batch_shutdown(eng.batch_sched);
+        if (eng.batch_worker_started) {
+            (void)pthread_join(eng.batch_worker_thr, nullptr);
+            eng.batch_worker_started = false;
+        }
+        ps_batch_destroy(eng.batch_sched);
+        eng.batch_sched = nullptr;
+    }
     if (eng.l3_store) {
         psionic_l3_close(eng.l3_store);
         eng.l3_store = nullptr;
@@ -1937,6 +1967,197 @@ static int run_bench_suite(TpuErgoEngine &eng, bool send_exit) {
 static volatile sig_atomic_t g_stop_server = 0;
 static void on_sigint(int) { g_stop_server = 1; }
 
+static const char *ergo_spec_source_str(PsSpecSource src) {
+    switch (src) {
+        case PS_SPEC_NGRAM_LOOKUP: return "ngram_lookup";
+        case PS_SPEC_MTP:          return "mtp";
+        case PS_SPEC_DSPARK:       return "dspark";
+        case PS_SPEC_DFLASH2:      return "dflash2";
+        default:                   return "none";
+    }
+}
+
+static void *ergo_batch_worker_main(void *varg) {
+    TpuErgoEngine &eng = *(TpuErgoEngine *)varg;
+    const bool emit_taps = eng.has_dspark;
+    while (ps_batch_worker_wait(eng.batch_sched, 50)) {
+        PsBatchForkPlan fork;
+        if (ps_batch_plan_prefix_fork(eng.batch_sched, &fork) && fork.valid) {
+            (void)ps_batch_advance_prefix(eng.batch_sched, fork.lead_req_id, fork.shared_len);
+            ps_batch_set_cached_tokens(eng.batch_sched, fork.lead_req_id, 0);
+            for (int fi = 0; fi < fork.n_followers; fi++) {
+                (void)ps_batch_advance_prefix(eng.batch_sched, fork.follower_req_ids[fi], fork.shared_len);
+                ps_batch_set_cached_tokens(eng.batch_sched, fork.follower_req_ids[fi], fork.shared_len);
+            }
+            pthread_mutex_lock(&eng.telem_mu);
+            eng.prefix_forks_total += 1;
+            pthread_mutex_unlock(&eng.telem_mu);
+        }
+
+        PsBatchStepPlan plan;
+        int n_items = ps_batch_step(eng.batch_sched, &plan);
+        if (plan.n_aborted_slots > 0) {
+            for (int a = 0; a < plan.n_aborted_slots; a++) {
+                int sl = plan.aborted_slots[a];
+                if (sl >= 0 && sl < PS_BATCH_MAX_SLOTS) eng.slot_toks[sl].clear();
+            }
+            pthread_mutex_lock(&eng.telem_mu);
+            eng.aborted_requests_total += (uint64_t)plan.n_aborted_slots;
+            pthread_mutex_unlock(&eng.telem_mu);
+        }
+        if (n_items <= 0) {
+            pthread_mutex_lock(&eng.telem_mu);
+            eng.active_slots_live = 0;
+            pthread_mutex_unlock(&eng.telem_mu);
+            continue;
+        }
+
+        int32_t ng_drafts[PS_BATCH_SPEC_MAX_K];
+        double ng_conf = 0.0;
+        int ng_k = (n_items == 1 && plan.items[0].is_decode)
+            ? ps_batch_propose_ngram(eng.batch_sched, plan.items[0].req_id, 7, ng_drafts, &ng_conf)
+            : 0;
+        PsSpecChoice sc = ps_batch_spec_choose(eng.batch_sched, n_items, ng_k, ng_conf);
+        pthread_mutex_lock(&eng.telem_mu);
+        eng.active_slots_live = n_items;
+        eng.last_spec_source = sc.source;
+        eng.last_spec_k = sc.k;
+        pthread_mutex_unlock(&eng.telem_mu);
+
+        for (int i = 0; i < n_items; i++) {
+            const PsBatchWorkItem &it = plan.items[i];
+            double t0 = pt_seconds();
+            if (!it.is_decode) {
+                int p = it.pos;
+                int end = it.pos + it.count;
+                int32_t last_tok = 0;
+                PtStatus st = PT_OK;
+                while (p < end && st == PT_OK) {
+                    int rem = end - p;
+                    int step_b = 1;
+                    PtExecutable ex = eng.exec_b1;
+                    if (eng.exec_prefill && rem >= eng.cfg.prefill_chunk) {
+                        step_b = eng.cfg.prefill_chunk;
+                        ex = eng.exec_prefill;
+                    } else if (eng.exec_verify_b8 && rem >= 8) {
+                        step_b = 8;
+                        ex = eng.exec_verify_b8;
+                    }
+                    std::vector<int32_t> chunk_in(it.prompt_ptr + p, it.prompt_ptr + p + step_b);
+                    pthread_mutex_lock(&eng.http_conn_mu);
+    while (eng.inflight_http_conns > 0) {
+        pthread_cond_wait(&eng.http_conn_cv, &eng.http_conn_mu);
+    }
+    pthread_mutex_unlock(&eng.http_conn_mu);
+    if (eng.batch_sched) {
+        ps_batch_shutdown(eng.batch_sched);
+        if (eng.batch_worker_started) {
+            (void)pthread_join(eng.batch_worker_thr, nullptr);
+            eng.batch_worker_started = false;
+        }
+    }
+    if (eng.cfg.num_nodes > 1) {
+                        CoordGenCmd bcmd = { COORD_CMD_BATCH_STEP, step_b, p, 0, 0, 0, step_b };
+                        if (!coord_broadcast_cmd(eng, bcmd, chunk_in)) { st = PT_DEVICE; break; }
+                    }
+                    std::vector<int32_t> out_t((size_t)step_b, 0);
+                    st = run_target_step(eng, ex, step_b, chunk_in.data(), p, emit_taps, out_t.data(), nullptr);
+                    last_tok = out_t[(size_t)(step_b - 1)];
+                    p += step_b;
+                }
+                if (st != PT_OK) { ps_batch_fail_request(eng.batch_sched, it.req_id); continue; }
+                if (it.emit) {
+                    bool fin = false;
+                    (void)ps_batch_publish_token(eng.batch_sched, it.req_id, last_tok, false, &fin);
+                }
+            } else if (sc.source == PS_SPEC_NGRAM_LOOKUP && sc.k > 0 && n_items == 1 && eng.exec_verify_b8) {
+                int k_use = std::min(sc.k, 7);
+                std::vector<int32_t> vtoks(8, it.pending_tok);
+                for (int j = 0; j < k_use; j++) vtoks[(size_t)(j + 1)] = ng_drafts[j];
+                pthread_mutex_lock(&eng.http_conn_mu);
+    while (eng.inflight_http_conns > 0) {
+        pthread_cond_wait(&eng.http_conn_cv, &eng.http_conn_mu);
+    }
+    pthread_mutex_unlock(&eng.http_conn_mu);
+    if (eng.batch_sched) {
+        ps_batch_shutdown(eng.batch_sched);
+        if (eng.batch_worker_started) {
+            (void)pthread_join(eng.batch_worker_thr, nullptr);
+            eng.batch_worker_started = false;
+        }
+    }
+    if (eng.cfg.num_nodes > 1) {
+                    CoordGenCmd bcmd = { COORD_CMD_BATCH_STEP, 8, it.pos, 0, 0, 0, 8 };
+                    if (!coord_broadcast_cmd(eng, bcmd, vtoks)) { ps_batch_fail_request(eng.batch_sched, it.req_id); continue; }
+                }
+                int32_t ttoks[8] = {0};
+                PtStatus st = run_target_step(eng, eng.exec_verify_b8, 8, vtoks.data(), it.pos, emit_taps, ttoks, nullptr);
+                double step_ms = (pt_seconds() - t0) * 1000.0;
+                if (st != PT_OK) { ps_batch_fail_request(eng.batch_sched, it.req_id); continue; }
+                int acc = 0;
+                while (acc < k_use && ttoks[acc] == vtoks[(size_t)(acc + 1)]) acc++;
+                ps_batch_spec_observe(eng.batch_sched, n_items, PS_SPEC_NGRAM_LOOKUP, k_use, acc, step_ms, 0.0);
+                for (int j = 0; j <= acc; j++) {
+                    bool fin = false;
+                    (void)ps_batch_publish_token(eng.batch_sched, it.req_id, ttoks[j], j > 0, &fin);
+                    if (fin) break;
+                }
+            } else {
+                std::vector<int32_t> tin(1, it.pending_tok);
+                pthread_mutex_lock(&eng.http_conn_mu);
+    while (eng.inflight_http_conns > 0) {
+        pthread_cond_wait(&eng.http_conn_cv, &eng.http_conn_mu);
+    }
+    pthread_mutex_unlock(&eng.http_conn_mu);
+    if (eng.batch_sched) {
+        ps_batch_shutdown(eng.batch_sched);
+        if (eng.batch_worker_started) {
+            (void)pthread_join(eng.batch_worker_thr, nullptr);
+            eng.batch_worker_started = false;
+        }
+    }
+    if (eng.cfg.num_nodes > 1) {
+                    CoordGenCmd bcmd = { COORD_CMD_BATCH_STEP, 1, it.pos, 0, 0, 0, 1 };
+                    if (!coord_broadcast_cmd(eng, bcmd, tin)) { ps_batch_fail_request(eng.batch_sched, it.req_id); continue; }
+                }
+                int32_t next_tok = 0;
+                PtStatus st = run_target_step(eng, eng.exec_b1, 1, tin.data(), it.pos, emit_taps, &next_tok, nullptr);
+                double step_ms = (pt_seconds() - t0) * 1000.0;
+                ps_batch_spec_observe(eng.batch_sched, n_items, PS_SPEC_NONE, 0, 0, step_ms, 0.0);
+                if (st != PT_OK) { ps_batch_fail_request(eng.batch_sched, it.req_id); continue; }
+                bool fin = false;
+                (void)ps_batch_publish_token(eng.batch_sched, it.req_id, next_tok, false, &fin);
+            }
+        }
+    }
+    return nullptr;
+}
+
+static bool ergo_start_batch_scheduler(TpuErgoEngine &eng) {
+    if (eng.batch_sched || eng.cfg.max_slots <= 1) return true;
+    PsBatchConfig bcfg;
+    memset(&bcfg, 0, sizeof(bcfg));
+    bcfg.max_slots = std::min(eng.cfg.max_slots, PS_BATCH_MAX_SLOTS);
+    bcfg.max_step_tokens = std::max(bcfg.max_slots, eng.cfg.prefill_chunk * 2);
+    bcfg.prefill_chunk = std::max(1, eng.cfg.prefill_chunk);
+    bcfg.kv_budget_tokens = bcfg.max_slots * eng.cfg.max_seq;
+    bcfg.enable_ngram = true;
+    bcfg.enable_dspark = eng.has_dspark;
+    bcfg.max_k_ngram = 7;
+    bcfg.max_k_dspark = 7;
+    bcfg.draft_ms_dspark = 3.0;
+    bcfg.init_base_ms = 28.0;
+    bcfg.init_gamma_ms = 1.1;
+    if (ps_batch_create(&bcfg, &eng.batch_sched) != 0) return false;
+    if (pthread_create(&eng.batch_worker_thr, nullptr, ergo_batch_worker_main, &eng) != 0) {
+        ps_batch_destroy(eng.batch_sched);
+        eng.batch_sched = nullptr;
+        return false;
+    }
+    eng.batch_worker_started = true;
+    return true;
+}
+
 static int run_worker_loop(TpuErgoEngine &eng) {
     for (;;) {
         CoordGenCmd cmd;
@@ -1944,6 +2165,17 @@ static int run_worker_loop(TpuErgoEngine &eng) {
         std::vector<int32_t> pids;
         if (!coord_broadcast_cmd(eng, cmd, pids)) return 1;
         if (cmd.cmd_type == COORD_CMD_EXIT) return 0;
+        if (cmd.cmd_type == COORD_CMD_BATCH_STEP) {
+            int step_b = cmd.run_mode;
+            int pos = cmd.max_new;
+            PtExecutable ex = (step_b > 8 && eng.exec_prefill) ? eng.exec_prefill
+                            : ((step_b == 8 && eng.exec_verify_b8) ? eng.exec_verify_b8 : eng.exec_b1);
+            std::vector<int32_t> out_t((size_t)std::max(1, step_b), 0);
+            if (run_target_step(eng, ex, step_b, pids.data(), pos, eng.has_dspark, out_t.data(), nullptr) != PT_OK) {
+                return 1;
+            }
+            continue;
+        }
         GenResult res;
         PtStatus st = generate_sequence(eng, pids, cmd.cached_prefix, cmd.max_new,
                                         (RunMode)cmd.run_mode, cmd.stop_on_eos != 0,
@@ -1953,6 +2185,148 @@ static int run_worker_loop(TpuErgoEngine &eng) {
             return 1;
         }
     }
+}
+
+struct ErgoHttpBatchConn {
+    TpuErgoEngine *eng;
+    int cfd;
+    unsigned long req_seq;
+    HttpRequest hreq;
+    std::string cors_orig;
+    uint8_t master_key[32];
+};
+
+static void *ergo_http_batch_conn_main(void *varg) {
+    ErgoHttpBatchConn *ctx = (ErgoHttpBatchConn *)varg;
+    TpuErgoEngine &eng = *ctx->eng;
+    int cfd = ctx->cfd;
+    ergo_set_cors_origin(ctx->cors_orig.c_str());
+
+    auto finish_conn = [&]() {
+        psionic_secure_zero(ctx->master_key, sizeof(ctx->master_key));
+        close(cfd);
+        delete ctx;
+        pthread_mutex_lock(&eng.http_conn_mu);
+        eng.inflight_http_conns--;
+        if (eng.inflight_http_conns <= 0) pthread_cond_broadcast(&eng.http_conn_cv);
+        pthread_mutex_unlock(&eng.http_conn_mu);
+    };
+
+    EjParser jp{ctx->hreq.body.data(), ctx->hreq.body.size(), 0};
+    EjVal root;
+    if (!jp.parse_value(root) || root.type != EJ_OBJ) {
+        http_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}");
+        finish_conn(); return nullptr;
+    }
+    const EjVal *msgs = root.get("messages");
+    if (!msgs || msgs->type != EJ_ARR) {
+        http_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Missing messages array\"}}");
+        finish_conn(); return nullptr;
+    }
+    bool is_stream = false;
+    if (const EjVal *sv = root.get("stream")) is_stream = (sv->type == EJ_BOOL && sv->bval);
+    int req_max = 1024;
+    if (const EjVal *mv = root.get("max_completion_tokens")) {
+        if (mv->type == EJ_NUM && mv->nval >= 1.0) req_max = (int)mv->nval;
+    } else if (const EjVal *mv2 = root.get("max_tokens")) {
+        if (mv2->type == EJ_NUM && mv2->nval >= 1.0) req_max = (int)mv2->nval;
+    }
+    bool enable_thinking = true;
+    if (const EjVal *et = root.get("enable_thinking")) { if (et->type == EJ_BOOL) enable_thinking = et->bval; }
+    std::vector<std::string> stops;
+    if (const EjVal *stv = root.get("stop")) {
+        if (stv->type == EJ_STR && !stv->sval.empty()) stops.push_back(stv->sval);
+        else if (stv->type == EJ_ARR) {
+            for (const auto &s : stv->arr) if (s.type == EJ_STR && !s.sval.empty()) stops.push_back(s.sval);
+        }
+    }
+    std::vector<int32_t> prompt_ids;
+    if (eng.has_tokenizer) {
+        std::string prompt_str = ergo_format_chat(msgs, root.get("tools"), enable_thinking);
+        std::vector<int> enc;
+        enc.reserve(prompt_str.size() / 3 + 32);
+        eng.tok.encode(prompt_str, enc, false);
+        prompt_ids.assign(enc.begin(), enc.end());
+    } else {
+        prompt_ids = {2, 10, 11};
+    }
+    int n_prompt = (int)prompt_ids.size();
+    if (n_prompt <= 0 || n_prompt + 16 > eng.cfg.max_seq) {
+        http_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds max_ctx\"}}");
+        finish_conn(); return nullptr;
+    }
+    if (n_prompt + req_max + 9 > eng.cfg.max_seq) req_max = std::max(1, eng.cfg.max_seq - n_prompt - 9);
+
+    const char *body_salt = nullptr;
+    if (const EjVal *csv = root.get("cache_salt")) { if (csv->type == EJ_STR && !csv->sval.empty()) body_salt = csv->sval.c_str(); }
+    PsionicTenantCtx req_tc;
+    (void)psionic_derive_tenant_from_http(ctx->master_key, ctx->hreq.raw_headers.data(), ctx->hreq.raw_headers.size(), body_salt, &req_tc);
+
+    PsBatchRequest breq;
+    memset(&breq, 0, sizeof(breq));
+    breq.client_id = (int)(req_tc.salt_id & 7ULL);
+    breq.client_fd = cfd;
+    breq.prompt_tokens = prompt_ids.data();
+    breq.prompt_len = n_prompt;
+    breq.max_tokens = req_max;
+    breq.salt_id = req_tc.salt_id;
+    breq.num_stop_ids = 2;
+    breq.stop_ids[0] = ER_TOK_EOS;
+    breq.stop_ids[1] = ER_TOK_CTRL100;
+    psionic_secure_zero(&req_tc, sizeof(req_tc));
+
+    PsBatchTicket *ticket = nullptr;
+    if (ps_batch_submit(eng.batch_sched, &breq, &ticket) != 0 || !ticket) {
+        http_send_json(cfd, 503, "Service Unavailable", "{\"error\":{\"message\":\"Batch queue full\"}}");
+        finish_conn(); return nullptr;
+    }
+    char rid[64];
+    snprintf(rid, sizeof(rid), "chatcmpl-ergo-tpu-%lu", ctx->req_seq);
+    long created = (long)time(NULL);
+    ErgoStreamState sse;
+    sse.init(cfd, is_stream, rid, created, "ergo-1.1t", enable_thinking, stops);
+    if (is_stream) {
+        http_begin_sse(cfd);
+        sse.emit_initial_role();
+    }
+    double t0 = pt_seconds(), t_first = 0.0, ttft_ms = 0.0;
+    int cached_toks = 0, n_gen = 0;
+    bool aborted = false, exec_err = false, stopped = false;
+    for (;;) {
+        PsBatchEvent ev;
+        int wrc = ps_batch_wait_event(eng.batch_sched, ticket, &ev, 100);
+        if (wrc == 0) {
+            if (ps_batch_socket_disconnected(cfd)) { ps_batch_cancel(eng.batch_sched, ticket); aborted = true; break; }
+            continue;
+        }
+        if (wrc < 0) { exec_err = true; break; }
+        cached_toks = ev.cached_tokens;
+        if (ev.finish == PS_FINISH_ABORT) { aborted = true; break; }
+        if (ev.finish == PS_FINISH_ERROR) { exec_err = true; break; }
+        if (t_first == 0.0) { t_first = pt_seconds(); ttft_ms = (t_first - t0) * 1000.0; }
+        if (ev.token_id >= 0 && ev.token_id != ER_TOK_EOS && ev.token_id != ER_TOK_CTRL100) {
+            n_gen++;
+            if (sse.on_token(ev.token_id, eng.tok)) { ps_batch_cancel(eng.batch_sched, ticket); stopped = true; break; }
+            if (is_stream && ps_batch_socket_disconnected(cfd)) { ps_batch_cancel(eng.batch_sched, ticket); aborted = true; break; }
+        } else if (ev.token_id == ER_TOK_EOS || ev.token_id == ER_TOK_CTRL100) {
+            stopped = true;
+        }
+        if (ev.finish == PS_FINISH_STOP) { stopped = true; break; }
+        if (ev.finish != PS_FINISH_NONE) break;
+    }
+    ps_batch_ticket_release(eng.batch_sched, ticket);
+    if (!aborted) {
+        if (exec_err) {
+            if (!is_stream) http_send_json(cfd, 500, "Internal Server Error", "{\"error\":{\"message\":\"TPU execution error\"}}");
+        } else {
+            double dec_ms = (t_first > 0.0) ? std::max(0.001, (pt_seconds() - t_first) * 1000.0) : 0.0;
+            double tok_s = (n_gen > 1 && dec_ms > 0.0) ? ((double)(n_gen - 1) * 1000.0 / dec_ms) : 0.0;
+            const char *fin = (!sse.all_tools.empty() && stopped) ? "tool_calls" : (stopped ? "stop" : "length");
+            sse.finish(fin, n_prompt, cached_toks, ttft_ms, dec_ms, tok_s, 1.0);
+        }
+    }
+    finish_conn();
+    return nullptr;
 }
 
 static int run_http_server(TpuErgoEngine &eng) {
@@ -1985,10 +2359,16 @@ static int run_http_server(TpuErgoEngine &eng) {
     if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0) { perror("bind"); close(srv); return 1; }
     if (listen(srv, 16) < 0) { perror("listen"); close(srv); return 1; }
 
+    if (eng.cfg.max_slots > 1 && !ergo_start_batch_scheduler(eng)) {
+        fprintf(stderr, "[psionic-ergo-tpu] failed starting batch scheduler\n");
+        close(srv);
+        return 1;
+    }
+
     fprintf(stderr,
-            "[psionic-ergo-tpu] HTTP SSE server ready on http://%s:%d (model=ergo-1.1t, tp=%d, device=%s, dspark=%s, max_ctx=%d)\n",
-            eng.cfg.serve_host.c_str(), eng.cfg.serve_port, eng.cfg.tp_ways, eng.info.device_kind,
-            eng.has_dspark ? "true" : "false", eng.cfg.max_seq);
+            "[psionic-ergo-tpu] HTTP SSE server ready on http://%s:%d (model=ergo-1.1t, tp=%d, ep=%d, max_slots=%d, device=%s, dspark=%s, max_ctx=%d)\n",
+            eng.cfg.serve_host.c_str(), eng.cfg.serve_port, eng.cfg.tp_ways, eng.cfg.ep_ways, eng.cfg.max_slots,
+            eng.info.device_kind, eng.has_dspark ? "true" : "false", eng.cfg.max_seq);
     fflush(stderr);
 
     uint8_t cache_master_key[32];
@@ -2080,11 +2460,28 @@ static int run_http_server(TpuErgoEngine &eng) {
             bool pylon_ready = !bcfg.provider.empty() && !bcfg.model_digest.empty() && tpu_pylon_allows_inference(sev);
             PsionicL3Stats l3s;
             psionic_l3_get_stats(eng.l3_store, &l3s);
-            char j[1536];
+            int dpa_eff = (eng.cfg.dpa_ways > 0)
+                ? eng.cfg.dpa_ways
+                : ((eng.cfg.ep_ways > eng.cfg.tp_ways && eng.cfg.tp_ways > 0) ? (eng.cfg.ep_ways / eng.cfg.tp_ways) : 1);
+            int act_sl = 0, sp_k = 0;
+            uint64_t abrt_tot = 0, pfx_forks = 0;
+            PsSpecSource sp_src = PS_SPEC_NONE;
+            pthread_mutex_lock(&eng.telem_mu);
+            act_sl = eng.active_slots_live;
+            abrt_tot = eng.aborted_requests_total;
+            pfx_forks = eng.prefix_forks_total;
+            sp_src = eng.last_spec_source;
+            sp_k = eng.last_spec_k;
+            pthread_mutex_unlock(&eng.telem_mu);
+            char j[2048];
             snprintf(j, sizeof(j),
                      "{\"ok\":%s,\"model\":\"ergo-1.1t\",\"backend\":\"psionic-tpu-zero-python\","
                      "\"device\":\"%s\",\"chip\":\"%s\",\"devices\":%lld,\"chips\":%lld,"
-                     "\"tp\":%d,\"ep\":%d,\"tree_nodes\":%d,\"nodes\":%d,\"dspark\":%s,"
+                     "\"tp\":%d,\"dpa_ways\":%d,\"ep\":%d,"
+                     "\"max_slots\":%d,\"active_slots\":%d,"
+                     "\"spec_source\":\"%s\",\"spec_draft_k\":%d,"
+                     "\"aborted_requests\":%llu,\"prefix_forks\":%llu,"
+                     "\"tree_nodes\":%d,\"nodes\":%d,\"dspark\":%s,"
                      "\"mxfp4_mode\":\"%s\",\"max_ctx\":%d,\"prefill_chunk\":%d,"
                      "\"zdr\":%s,\"cache_ttl_sec\":%d,"
                      "\"l3_enabled\":%s,\"l3_hits_tokens\":%llu,\"l3_blocks_written\":%llu,"
@@ -2094,7 +2491,10 @@ static int run_http_server(TpuErgoEngine &eng) {
                      tpu_pylon_allows_inference(sev) ? "true" : "false",
                      eng.info.device_kind, tpu_pylon_chip_str(bcfg.chip_tag),
                      (long long)bcfg.devices, (long long)n_chips,
-                     eng.cfg.tp_ways, eng.cfg.ep_ways,
+                     eng.cfg.tp_ways, dpa_eff, eng.cfg.ep_ways,
+                     std::max(1, eng.cfg.max_slots), act_sl,
+                     ergo_spec_source_str(sp_src), sp_k,
+                     (unsigned long long)abrt_tot, (unsigned long long)pfx_forks,
                      eng.cfg.fp8_ep ? eng.cfg.tree_nodes : 8, eng.cfg.num_nodes,
                      eng.has_dspark ? "true" : "false",
                      eng.cfg.fp8_ep ? "fp8_ep"
@@ -2203,6 +2603,26 @@ static int run_http_server(TpuErgoEngine &eng) {
                     close(cfd);
                     continue;
                 }
+            }
+            if (eng.batch_sched) {
+                ErgoHttpBatchConn *bctx = new ErgoHttpBatchConn{ &eng, cfd, ++req_seq, hreq, std::string(cors_orig), {0} };
+                memcpy(bctx->master_key, cache_master_key, sizeof(cache_master_key));
+                pthread_mutex_lock(&eng.http_conn_mu);
+                eng.inflight_http_conns++;
+                pthread_mutex_unlock(&eng.http_conn_mu);
+                pthread_t cthr;
+                if (pthread_create(&cthr, nullptr, ergo_http_batch_conn_main, bctx) == 0) {
+                    (void)pthread_detach(cthr);
+                } else {
+                    pthread_mutex_lock(&eng.http_conn_mu);
+                    eng.inflight_http_conns--;
+                    pthread_mutex_unlock(&eng.http_conn_mu);
+                    psionic_secure_zero(bctx->master_key, sizeof(bctx->master_key));
+                    delete bctx;
+                    http_send_json(cfd, 503, "Service Unavailable", "{\"error\":{\"message\":\"Thread spawn failed\"}}");
+                    close(cfd);
+                }
+                continue;
             }
             EjParser jp{hreq.body.data(), hreq.body.size(), 0};
             EjVal root;
@@ -2333,6 +2753,18 @@ static int run_http_server(TpuErgoEngine &eng) {
         close(cfd);
     }
 
+    pthread_mutex_lock(&eng.http_conn_mu);
+    while (eng.inflight_http_conns > 0) {
+        pthread_cond_wait(&eng.http_conn_cv, &eng.http_conn_mu);
+    }
+    pthread_mutex_unlock(&eng.http_conn_mu);
+    if (eng.batch_sched) {
+        ps_batch_shutdown(eng.batch_sched);
+        if (eng.batch_worker_started) {
+            (void)pthread_join(eng.batch_worker_thr, nullptr);
+            eng.batch_worker_started = false;
+        }
+    }
     if (eng.cfg.num_nodes > 1) {
         CoordGenCmd exit_cmd;
         memset(&exit_cmd, 0, sizeof(exit_cmd));
@@ -2357,7 +2789,9 @@ static void print_usage(const char *argv0) {
             "  --mode multicycle|dspark|b1  Decode mode (default multicycle if --dspark-dir else b1)\n"
             "  --mxfp4-mode fp8_ep|fp4|fused|mosaic|stablehlo  MXFP4 matmul kernel (default fp4)\n"
             "  --tp <N>                   Attention TP ways (default auto: 8 on v7x, 16 on v5p/v6e in fp8_ep)\n"
+            "  --dpa-ways <N>             Data-Parallel Attention groups across hosts (default auto ep/tp)\n"
             "  --ep-ways <N>              Global EP replicas in fp8_ep mode (default global devices)\n"
+            "  --max-slots <1..32>        Multi-slot continuous batching slots (1 => legacy B=1/multicycle)\n"
             "  --tree-nodes 8|32|64|128|256  Dynamic beam speculative tree size in fp8_ep mode (default 64)\n"
             "  --tree-blocks 1..6         Speculative draft blocks (up to 6 for 256-node tree; default 1)\n"
             "  --markov-shortlist <S>     [experimental] Zero-collective Markov shortlist (0=exact full vocab, recommended)\n"
@@ -2410,7 +2844,11 @@ int main(int argc, char **argv) {
             else if (m == "stablehlo") { cfg.fp8_ep = false; cfg.mxfp4_mode = COAX_TpuMxfp4Mode_stablehlo; }
             else { fprintf(stderr, "unknown --mxfp4-mode: %s\n", m.c_str()); return 2; }
         } else if (a == "--tp" && need(1)) cfg.tp_ways = atoi(argv[++i]);
+        else if (a == "--dpa-ways" && need(1)) cfg.dpa_ways = std::max(1, std::min(32, atoi(argv[++i])));
         else if (a == "--ep-ways" && need(1)) cfg.ep_ways = atoi(argv[++i]);
+        else if ((a == "--max-slots" || a == "--max-batch") && need(1)) {
+            cfg.max_slots = std::max(1, std::min(32, atoi(argv[++i])));
+        }
         else if (a == "--tree-nodes" && need(1)) cfg.tree_nodes = atoi(argv[++i]);
         else if (a == "--tree-blocks" && need(1)) cfg.tree_blocks = atoi(argv[++i]);
         else if (a == "--markov-shortlist" && need(1)) cfg.markov_shortlist = atoi(argv[++i]);

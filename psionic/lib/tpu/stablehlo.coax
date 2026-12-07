@@ -389,6 +389,27 @@ tpu_w_replica_groups_tiled :: (out:[]u8,w:[]TpuMlirWriter,total_reps:int,grp_sz:
     tpu_w_str(out,w,"xi64>");
 }
 
+// Strided cross-DPA replica groups [[0, stride, ...], [1, stride + 1, ...], ...]
+// pairing corresponding TP lanes across dpa_ways = total_reps / stride hosts/groups.
+tpu_w_replica_groups_strided :: (out:[]u8,w:[]TpuMlirWriter,total_reps:int,stride:int) #effects(all) {
+    dpa:=total_reps/stride;
+    tpu_w_str(out,w,"replica_groups = dense<[");
+    for lane:0..<stride {
+        if lane>0 {tpu_w_str(out,w,", ");}
+        tpu_w_str(out,w,"[");
+        for d:0..<dpa {
+            if d>0 {tpu_w_str(out,w,", ");}
+            tpu_w_int(out,w,d*stride+lane);
+        }
+        tpu_w_str(out,w,"]");
+    }
+    tpu_w_str(out,w,"]> : tensor<");
+    tpu_w_int(out,w,stride);
+    tpu_w_str(out,w,"x");
+    tpu_w_int(out,w,dpa);
+    tpu_w_str(out,w,"xi64>");
+}
+
 tpu_w_module_open :: (out:[]u8,w:[]TpuMlirWriter,name:string,num_replicas:int) #effects(all) {
     tpu_w_str(out,w,"module @");
     tpu_w_str(out,w,name);
@@ -865,6 +886,27 @@ tpu_shlo_all_gather_grp :: (out:[]u8,w:[]TpuMlirWriter,src:string,b:int,local_n:
     tpu_w_str(out,w,"} : (");
     tpu_w_tensor2(out,w,b,local_n,"f32");tpu_w_str(out,w,") -> ");
     tpu_w_tensor2(out,w,b,local_n*grp_sz,"f32");tpu_w_str(out,w,"\n");
+    return id;
+}
+
+// Cross-DPA all_gather along dim 0 from [b_local, cols] -> [b_local * (total_reps / stride), cols] dt.
+tpu_shlo_all_gather_dim0_strided :: (out:[]u8,w:[]TpuMlirWriter,src:string,b_local:int,cols:int,dt:string,total_reps:int,stride:int)->int #effects(all) {
+    if total_reps<=stride {
+        id:=tpu_fresh(w);
+        tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,id);tpu_w_str(out,w," = stablehlo.reshape ");
+        tpu_w_str(out,w,src);tpu_w_str(out,w," : (");tpu_w_tensor2(out,w,b_local,cols,dt);
+        tpu_w_str(out,w,") -> ");tpu_w_tensor2(out,w,b_local,cols,dt);tpu_w_str(out,w,"\n");
+        return id;
+    }
+    dpa:=total_reps/stride;
+    id:=tpu_fresh(w);
+    tpu_w_str(out,w,"    ");tpu_w_ssa(out,w,id);tpu_w_str(out,w," = \"stablehlo.all_gather\"(");
+    tpu_w_str(out,w,src);
+    tpu_w_str(out,w,") {all_gather_dim = 0 : i64, ");
+    tpu_w_replica_groups_strided(out,w,total_reps,stride);
+    tpu_w_str(out,w,"} : (");
+    tpu_w_tensor2(out,w,b_local,cols,dt);tpu_w_str(out,w,") -> ");
+    tpu_w_tensor2(out,w,b_local*dpa,cols,dt);tpu_w_str(out,w,"\n");
     return id;
 }
 

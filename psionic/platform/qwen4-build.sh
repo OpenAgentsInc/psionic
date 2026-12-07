@@ -87,6 +87,7 @@ pids=()
 { printf '#pragma METAL fp contract(fast)\n'; "$coax" metal-compute "$repo/psionic/lib/qwen4/kernels.coax" "${coax_pkg[@]}" --release; } > "$out/qwen4-kernels.metal" & pids+=($!)
 "$coax" lib "$bundle_src" "${coax_pkg[@]}" --release -o "$out/obj/qwen4-coax-bundle.o" & pids+=($!)
 "$coax" header "$bundle_src" "${coax_pkg[@]}" > "$out/obj/qwen4-coax-bundle.h" & pids+=($!)
+"$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
@@ -100,11 +101,13 @@ if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
   fi
 fi
 
-cflags=(-mmacosx-version-min=14.0 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DQWEN4_HAS_COAX_BUNDLE=1 -I"$here" -I"$out/obj")
+cflags=(-mmacosx-version-min=14.0 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DQWEN4_HAS_COAX_BUNDLE=1 -DQWEN4_HAS_BATCH_SCHEDULER=1 -I"$here" -I"$out/obj")
 extra_objs=()
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 pids=()
 /usr/bin/clang -fobjc-arc -mmacosx-version-min=14.0 -O2 -Wall -Wextra -I"$here" -c "$here/metal-host.m" -o "$out/obj/metal-host.o" & pids+=($!)
+/usr/bin/clang -std=c11 -mmacosx-version-min=14.0 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/batch-coax.c" -o "$out/obj/batch-coax.o" & pids+=($!)
+/usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/batch-scheduler.c" -o "$out/obj/batch-scheduler.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-gguf.c" -o "$out/obj/qwen4-gguf.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-tokenizer.c" -o "$out/obj/qwen4-tokenizer.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/l3-cache.c" -o "$out/obj/l3-cache.o" & pids+=($!)
@@ -123,6 +126,8 @@ for p in "${pids[@]}"; do wait "$p"; done
 
 common_objs=(
   "$out/obj/metal-host.o"
+  "$out/obj/batch-coax.o"
+  "$out/obj/batch-scheduler.o"
   "$out/obj/qwen4-gguf.o"
   "$out/obj/qwen4-tokenizer.o"
   "$out/obj/qwen4-coax-bundle.o"

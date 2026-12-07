@@ -3758,11 +3758,13 @@ ink_moe_down_p2_nb :: (item:int,rows:int,nb:int,n_used:int,update_hist:int,slot_
     tg_ord:[64]u32;
     base:=item*64;
     nu:=cast(int)u_cnt[0];
+    t_lo:=ifx nb<0 then (-nb)-1 else 0;
+    t_hi:=ifx nb<0 then (-nb) else nb;
     for thread:0..<64 {
         tk:=thread/8;
         kw:=thread%8;
         found:u32=0;
-        if tk<nb && kw<n_used {
+        if tk>=t_lo && tk<t_hi && kw<n_used {
             tbit:=cast(u32)1<<cast(u32)tk;
             k:=0;
             for u:0..<nu {
@@ -3779,7 +3781,7 @@ ink_moe_down_p2_nb :: (item:int,rows:int,nb:int,n_used:int,update_hist:int,slot_
         if r<rows {
             u0:=hist[r*3];u1:=hist[r*3+1];u2:=hist[r*3+2];
             c0:=cw[r*4];c1:=cw[r*4+1];c2:=cw[r*4+2];c3:=cw[r*4+3];
-            for t:0..<nb {
+            for t:t_lo..<t_hi {
                 acc:f32=0.0f32;
                 tb:=t*n_used;
                 ob:=t*8;
@@ -3788,7 +3790,8 @@ ink_moe_down_p2_nb :: (item:int,rows:int,nb:int,n_used:int,update_hist:int,slot_
                     acc+=wts[tb+sl]*slot_out[(tb+sl)*rows+r];
                 }
                 tr:=t*rows+r;
-                raw_log[tr]=acc;
+                lr:=ifx nb<0 then r else tr;
+                raw_log[lr]=acc;
                 out[tr]=res[tr]+(acc+u0*c0+u1*c1+u2*c2+acc*c3)*0.4472135954999579f32;
                 u0=u1;u1=u2;u2=acc;
             }

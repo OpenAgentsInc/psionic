@@ -1,0 +1,10 @@
+// Unified C ABI bundle for psionic/platform/batch-scheduler.{h,c} (Issue #1195 / IR3):
+// exports #authority iteration-level multi-slot continuous batching (serve-batch.coax)
+// and batch-size-aware online LMS SpeculationController (spec-control.coax).
+#load "serve-batch.coax";
+#load "spec-control.coax";
+
+#test "batch-coax bundle links serve-batch and spec-control cleanly" {
+    #assert cb_live_default_chunk(4)==512 && cb_live_default_chunk(8)==256;
+    #assert sc_bucket(1)==0 && sc_bucket(16)==4 && sc_bucket(32)==5;
+}

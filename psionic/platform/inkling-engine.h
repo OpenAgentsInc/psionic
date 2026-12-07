@@ -118,6 +118,13 @@ int      ink_l3_restore_session(InkSession *s, PsionicL3Store *store,
 void ink_set_prediction(InkSession *s, const int32_t *tokens, int n_tokens);
 int  ink_step(InkSession *s, int32_t token_id, int compute_logits);
 int  ink_prefill(InkSession *s, const int32_t *tokens, int n_tokens, int compute_last_logits);
+/* Multi-slot continuous batching (IR3): open a lightweight slot clone sharing read-only weights &
+   compute scratch with `primary` while owning isolated KV cache, shortconv history, and output logits;
+   fork prefix state between sessions; and step `n_slots` (1..8) active slots in one shared-weight &
+   unique-expert-deduplicated GPU forward pass. */
+int  ink_open_slot(InkSession *primary, int slot_max_ctx, InkSession **out_slot, char *err, size_t err_bytes);
+int  ink_fork_state(InkSession *dst, const InkSession *src);
+int  ink_step_slots(InkSession **slots, const int32_t *tokens, int n_slots);
 /* Verify tokens[0..n_tokens-1] in one batched forward pass starting at current s->pos:
    tokens[0] is the already-sampled current token; tokens[1..n_tokens-1] are speculative drafts.
    Accepts drafts matching the target distribution (exact argmax when temperature <= 1e-6, or

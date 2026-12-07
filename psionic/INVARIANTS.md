@@ -2548,3 +2548,39 @@ checkpoints lacking `chat_template` (`OlmicroShipStatus.base_model_chat_refused`
   `retention_below_floor`), keeping `approx-proj-v1` unpromoted and quarantined (`419` mutants:
   `405` killed, `0` survived, `14` equivalent; receipt:
   `psionic/docs/post-training/ir6-escalation-and-projection-receipt.md`).
+
+## Multi-slot continuous batching, `DPA x Wide EP` TPU execution, & batch-aware online LMS `SpeculationController` (`IR3`, `psionic#1195`)
+
+- **Iteration-level continuous batching, chunked prefill, & shared-prefix group fork (`psionic/lib/serve-batch.coax`, `psionic/lib/batch-coax.coax`, `psionic/platform/batch-scheduler.{h,c}`, `#authority`, 0 surviving mutants)**:
+  `cb_live_open`, `cb_live_submit`, `cb_live_abort`, `cb_live_plan_prefix_fork`, and `cb_live_step`
+  schedule `1..32` resident decode/prefill slots with decode-first TPOT budgeting (`max_step_tokens` +
+  `target_tpot_ns`, chunked prefill `256..512` tokens), tenant virtual-time fair share (`vtime_q16`),
+  immediate `POLLHUP` socket-disconnect slot & KV reclamation (`retiring_head` ticket isolation in
+  `batch-scheduler.c`), and `>= 64`-token shared-prefix group fork (`cb_live_advance_prefix`).
+  Mutation audit (`--changed origin/main`): `432 mutants, 430 killed, 0 survived, 2 marked equivalent`;
+  `batch_scheduler_test.c` passes 16-client concurrent invariance, `POLLHUP`, and prefix-fork checks
+  under `-Wall -Wextra -Werror -fsanitize=address,undefined`.
+- **Batch-size-aware online LMS/EMA `SpeculationController` (`psionic/lib/spec-control.coax`, `#authority`, 0 surviving mutants)**:
+  `sc_open`, `sc_observe`, and `sc_choose` maintain per-concurrency-bucket (`N = 1..32`) EMAs of base
+  verify latency `D(N)`, marginal per-draft-token cost `gamma(N)`, and per-position conditional
+  acceptance `a_1..a_K` across `none`, `ngram_lookup`, `mtp`, `dspark`, and `dflash2`, selecting
+  `(source, K*)` maximizing `(1 + sum_{j=1}^K prod_{i=1}^j a_i) / (D(N) + K * gamma(N) + T_draft)` and
+  throttling model drafters `K* -> 0` (retaining zero-compute `ngram_lookup` when profitable) as active
+  batch `N` saturates tiles. Mutation audit (`--root-only`):
+  `222 mutants, 219 killed, 0 survived, 3 marked equivalent`.
+- **`DPA x Wide EP` (`DEP`) Cloud TPU admission & serving (`psionic/lib/tpu/deepseek-admit.coax`, `psionic/lib/tpu/deepseek-v41-graph.coax`, `psionic/platform/{deepseek,ergo}-tpu-serve.cc`, `#authority`, 0 surviving mutants)**:
+  `dsa_admit_hbm_dep` verifies `B = 1..32` `DPA x Wide EP` (`dpa_ways * tp_attn == ep_ways`,
+  `b_local = ceil(B / dpa_ways)` local KV/indexer/carry slots per `DPA` replica + pod-wide `EP` MoE
+  `all_to_all` / `all_reduce`) against per-chip HBM bounds (`109` changed mutants: `109 killed, 0 survived`);
+  `deepseek_v41_graph_test` and `psionic-{deepseek,ergo}-tpu-serve --max-slots 1..32` pass under ASan/UBSan.
+- **Local Metal 4 & CUDA (`sm_89`) multi-slot continuous batching receipts (`psionic-{qwen4,inkling}-serve --max-slots 1..8`)**:
+  - `psionic-qwen4-serve` (`Qwen4-35B-A3B-Q4_K_M` on Apple M5 Max Metal 4 + `sm_89` CUDA PTX):
+    ASan/UBSan `B = 1` vs `B = 4` vs `B = 8` fixed-order profile `4/4` (`100%`) and `8/8` (`100.0%`)
+    bit-exact, tiled `BF16` `matmul2d` `4/4` (`100%`) at `B = 4` and `255/256` (`99.61% >= 99.5%`)
+    single-step top-1 agreement at `B = 8`, `0` cross-slot canary bleed, `426` prefix-fork saved tokens,
+    clean `POLLHUP` slot reclaim; Release `-O2` aggregate decode throughput **`87.36 tok/s` (`B = 1`) ->
+    `128.28 tok/s` (`B = 4`, `1.47x`) -> `198.80–200.25 tok/s` (`B = 8`, `2.28x–2.33x >= 2.2x`)**.
+  - `psionic-inkling-serve` (`Inkling-2-Mini-IQ4_NL` on Apple M5 Max Metal 4 + `sm_89` CUDA PTX):
+    ASan/UBSan `B = 4` `4/4` (`100.0%`) and `B = 8` `8/8` (`100.0%`) bit-exact, `0` cross-slot bleed,
+    `147` prefix-fork saved tokens, clean `POLLHUP` slot reclaim; Release `-O2` aggregate decode
+    throughput `77.70 tok/s` (`B = 1`) -> `86.75 tok/s` (`B = 4`) -> `100.43 tok/s` (`B = 8`, `1.29x`).

@@ -11,6 +11,7 @@
 #load "../cache-security.coax";
 #load "../l3-cache.coax";
 #load "../serve-split.coax";
+#load "../spec-control.coax";
 
 #test "tpu_sha256_hex computes canonical lowercase SHA-256 hex digest" {
     hex:[64]u8;
