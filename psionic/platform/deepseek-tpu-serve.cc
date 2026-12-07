@@ -519,6 +519,8 @@ struct Ds41CliCfg {
     int node_id = 0;
     std::string coord_host = "127.0.0.1";
     int coord_port = 8476;
+    std::string pd_role = "colocated";
+    std::string prefill_peer;
 
     std::string pylon_provider;
     std::string pylon_slug = "deepseek-v41-tpu";
@@ -1172,7 +1174,11 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
 
 static PtStatus init_ds41_engine(Ds41TpuEngine &eng, const Ds41CliCfg &cfg) {
     eng.cfg = cfg;
-    eng.real_weights = (!cfg.model_dir.empty() && !cfg.synthetic_smoke);
+    if (eng.cfg.pd_role == "prefill_l20") {
+        eng.cfg.n_layers = 21;
+        eng.cfg.enable_dspark = false;
+    }
+    eng.real_weights = (!eng.cfg.model_dir.empty() && !eng.cfg.synthetic_smoke);
     eng.started_at_unix = (int64_t)time(nullptr);
     memset(&eng.info, 0, sizeof(eng.info));
     memset(&eng.decode_mem, 0, sizeof(eng.decode_mem));
@@ -2007,9 +2013,9 @@ static int run_http_server(Ds41TpuEngine &eng) {
                                                           : (eng.cfg.zdr_mode ? PSIONIC_DEFAULT_ZDR_TTL_S : 0);
             PsionicL3Stats l3s;
             psionic_l3_get_stats(eng.l3_store, &l3s);
-            char j[1536];
+            char j[1792];
             snprintf(j, sizeof(j),
-                     "{\"ok\":%s,\"model\":\"deepseek-v4.1-flash-1017\","
+                     "{\"ok\":%s,\"model\":\"deepseek-v4.1-flash-1017\",\"role\":\"%s\",\"n_layers\":%lld,"
                      "\"backend\":\"psionic-tpu-zero-python\",\"device\":\"%s\","
                      "\"chip\":\"%s\",\"devices\":%lld,\"chips\":%lld,"
                      "\"tp\":%lld,\"ep\":%lld,\"routed_experts\":%lld,\"experts_per_replica\":%lld,"
@@ -2020,6 +2026,8 @@ static int run_http_server(Ds41TpuEngine &eng) {
                      "\"spend_state\":\"%s\",\"spend_usd_cents\":%lld,\"budget_usd_cents\":%lld,"
                      "\"pylon_ready\":%s}",
                      allow ? "true" : "false",
+                     eng.cfg.pd_role.c_str(),
+                     (long long)eng.gcfg.n_layers,
                      eng.info.device_kind,
                      tpu_pylon_chip_str(bcfg.chip_tag),
                      (long long)bcfg.devices,
@@ -2101,7 +2109,44 @@ static int run_http_server(Ds41TpuEngine &eng) {
             continue;
         }
 
+        if (hreq.method == "POST" && hreq.path == "/v1/internal/prefill_l20") {
+            if (eng.cfg.pd_role == "decode") {
+                http_send_json(cfd, 400, "Bad Request",
+                               "{\"error\":{\"message\":\"role decode does not serve prefill_l20\"}}");
+                close(cfd);
+                continue;
+            }
+            int p_toks = MiniJson::get_int(hreq.body, "prompt_tokens", 4096);
+            coax_t_DgV2Geom vg = dg_v2_v41_geom();
+            coax_t_DgV2Layout vlay = dg_v2_layout(vg, (int64_t)p_toks);
+            if (!vlay.ok) {
+                http_send_json(cfd, 400, "Bad Request",
+                               "{\"error\":{\"message\":\"prompt_tokens below dg-split-v2 S-2414 threshold\"}}");
+                close(cfd);
+                continue;
+            }
+            coax_t_DgV2HbmPlan hp = dg_v2_hbm_plan(vg, 1059061760, 1059061760, 12800000000LL, 4500000000LL);
+            char pj[512];
+            snprintf(pj, sizeof(pj),
+                     "{\"profile\":\"dg-split-v2\",\"role\":\"%s\",\"n_layers\":%lld,"
+                     "\"prefix_cutoff\":%lld,\"suffix_tokens\":%lld,\"mla_frames\":%lld,"
+                     "\"wire_bytes\":%lld,\"hbm_saved_pct\":%lld}",
+                     eng.cfg.pd_role.c_str(), (long long)eng.gcfg.n_layers,
+                     (long long)vlay.prefix_cutoff, (long long)vlay.suffix_tokens,
+                     (long long)vlay.mla_frames, (long long)vlay.total_bytes,
+                     (long long)hp.saved_pct);
+            http_send_json(cfd, 200, "OK", pj);
+            close(cfd);
+            continue;
+        }
+
         if (hreq.method == "POST" && hreq.path == "/v1/chat/completions") {
+            if (eng.cfg.pd_role == "prefill_l20") {
+                http_send_json(cfd, 400, "Bad Request",
+                               "{\"error\":{\"message\":\"role prefill_l20 serves /v1/internal/prefill_l20 only\"}}");
+                close(cfd);
+                continue;
+            }
             int64_t now_u = (int64_t)time(nullptr);
             TpuPylonTelemetryCfg scfg = make_pylon_cfg(eng, (int64_t)req_seq, 1);
             coax_t_TpuSpendEval sev = tpu_pylon_eval_spend(scfg, now_u);
@@ -2514,6 +2559,7 @@ static void print_usage(const char *argv0) {
             "  --prompt <text> [--max-new N]  One-shot CLI generation\n"
             "  --dump-top128-logits <path>    Write 768 B/tok (128 x (i32 id + bf16 logprob)) teacher dump\n"
             "  --serve [--host H] [--port P] [--max-requests N]  Run OpenAI HTTP SSE server\n"
+            "  --role <colocated|prefill_l20|decode> [--prefill-peer H:P]  Asymmetric PD role (#1199)\n"
             "  --pylon-provider <hex64> --pylon-model-digest <hex64> [--pylon-slug S] [--pylon-label L]\n"
             "  --pylon-ttl <sec> --pylon-slots <N> --budget-usd-cents <C> --chip-hourly-cents <C>\n"
             "  --elapsed-offset-secs <sec>    Simulated elapsed runtime offset for spend-guard\n",
@@ -2580,6 +2626,14 @@ int main(int argc, char **argv) {
         else if (a == "--node-id" && need(1)) cfg.node_id = atoi(argv[++i]);
         else if (a == "--coord-host" && need(1)) cfg.coord_host = argv[++i];
         else if (a == "--coord-port" && need(1)) cfg.coord_port = atoi(argv[++i]);
+        else if (a == "--prefill-peer" && need(1)) cfg.prefill_peer = argv[++i];
+        else if (a == "--role" && need(1)) {
+            cfg.pd_role = argv[++i];
+            if (cfg.pd_role != "colocated" && cfg.pd_role != "prefill_l20" && cfg.pd_role != "decode") {
+                fprintf(stderr, "invalid --role '%s' (expected colocated, prefill_l20, or decode)\n", cfg.pd_role.c_str());
+                return 2;
+            }
+        }
         else if (a == "--pylon-provider" && need(1)) cfg.pylon_provider = argv[++i];
         else if (a == "--pylon-slug" && need(1)) cfg.pylon_slug = argv[++i];
         else if (a == "--pylon-label" && need(1)) cfg.pylon_label = argv[++i];

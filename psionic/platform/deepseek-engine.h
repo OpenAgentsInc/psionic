@@ -39,6 +39,12 @@ typedef enum {
     DS_ERR_IO = 7
 } DsStatus;
 
+typedef enum {
+    DS_ROLE_COLOCATED   = 0,
+    DS_ROLE_PREFILL_L20 = 1,
+    DS_ROLE_DECODE      = 2
+} DsRole;
+
 typedef struct {
     int layers;             /* 40 in DeepSeek-V4.1-Flash-1017 */
     int dim;                /* multiple of 256 (e.g. 4096 in V4.1, 256 in fast parity) */
@@ -70,6 +76,7 @@ typedef struct {
     int engram_qtype;                    /* DS_QT_Q6_K (210B/row) or DS_QT_FP8_UE8M0 (264B/row) */
 
     int vram_slots_per_layer;            /* Ch 96 hot-expert VRAM cache slots (0..n_experts) */
+    int role;                            /* DsRole: DS_ROLE_COLOCATED (0), DS_ROLE_PREFILL_L20 (1), DS_ROLE_DECODE (2) */
 } DsModelConfig;
 
 typedef struct {
@@ -161,11 +168,15 @@ typedef struct {
     uint64_t hot_cache_misses;
     int last_prompt_skip_active;
     int last_tail_start;
+    size_t gpu_weight_bytes;
+    size_t gpu_total_alloc_bytes;
 } DsEngineStats;
 
 void ds_default_v41_topology(DsModelConfig *cfg);
 size_t ds_quant_row_bytes(int qtype, int cols);
 void ds_fill_iq_grids_u32(uint32_t out_words[4384]);
+const char *ds_role_name(int role);
+int ds_parse_role(const char *s, int *out_role);
 
 /* Backend lifecycle & execution (implemented by deepseek-metal.c on macOS and deepseek-cuda.c on Linux/CUDA). */
 const char *ds_backend_name(void);
@@ -182,6 +193,8 @@ DsStatus ds_engine_open(
 void ds_engine_close(DsEngine *eng);
 DsStatus ds_engine_reset(DsEngine *eng);
 int ds_engine_seq_len(const DsEngine *eng);
+int ds_engine_role(const DsEngine *eng);
+void ds_engine_memory_bytes(const DsEngine *eng, size_t *out_weight_bytes, size_t *out_total_alloc_bytes);
 void ds_engine_stats(const DsEngine *eng, DsEngineStats *out_stats);
 
 /* Prefill `n_tokens` starting at current `seq_len`.
@@ -208,6 +221,34 @@ DsStatus ds_snapshot_create(const DsEngine *eng, DsSnapshot **out_snap);
 void ds_snapshot_free(DsSnapshot *snap);
 DsStatus ds_engine_save_snapshot(const DsEngine *eng, DsSnapshot *snap);
 DsStatus ds_engine_restore_snapshot(DsEngine *eng, const DsSnapshot *snap);
+
+/* Asymmetric L0..20 (`dg-split-v2`) prefix prefill pack & full-layer decode handoff (#1199). */
+size_t ds_engine_prefill_v2_wire_bytes(const DsEngine *eng, int n_tokens);
+
+DsStatus ds_engine_prefill_pack_v2(
+    DsEngine *eng,
+    const int32_t *token_ids,
+    int n_tokens,
+    int dspark_layers,
+    const uint64_t weights_sha256[4],
+    uint64_t salt_id,
+    uint64_t request_id,
+    uint8_t *out_wire,
+    size_t out_wire_cap,
+    size_t *out_wire_len
+);
+
+DsStatus ds_engine_receive_prefill_v2(
+    DsEngine *eng,
+    int dspark_layers,
+    const uint64_t weights_sha256[4],
+    uint64_t salt_id,
+    uint64_t request_id,
+    int expected_prompt_tokens,
+    const uint8_t *wire,
+    size_t wire_len,
+    float *out_last_logits
+);
 
 #ifdef __cplusplus
 }

@@ -19,6 +19,8 @@ typedef struct {
     PmKernel k_merkle_level;
     PmKernel k_batch_wots_verify;
     PmKernel k_batch_wots_pk;
+    PmKernel k_top128_leaves;
+    PmKernel k_sha256_merkle;
 
     PmBuffer b_pk_h;          /* 8 u32 */
     PmBuffer b_sk_seed;       /* 4 u32 */
@@ -37,6 +39,10 @@ typedef struct {
     PmBuffer b_batch_sigs;    /* PQH_MAX_BATCH * 140 u32 */
     PmBuffer b_batch_ep;      /* PQH_MAX_BATCH * 140 u32 */
     PmBuffer b_batch_pks;     /* PQH_MAX_BATCH * 4 u32 */
+
+    PmBuffer b_top128_ctx;    /* 8 u32 */
+    PmBuffer b_top128_recs;   /* PQH_MAX_BATCH * 192 u32 */
+    PmBuffer b_top128_nodes;  /* 511 * 8 u32 */
 } PqHashMetalCtx;
 
 PmStatus pq_hash_metal_open(PqHashMetalCtx *ctx, const char *metal_src, size_t metal_len, PmDeviceInfo *info_out);
@@ -64,6 +70,19 @@ PmStatus pq_hash_metal_verify_shrincs_batch(
     size_t ctx_len,
     const uint8_t *sigs659,
     int *valid_out,
+    double *gpu_seconds_out
+);
+
+/* Batch GPU FIPS 180-4 SHA-256 leaf + binary Merkle root commitment over `count` (1..PQH_MAX_BATCH)
+   768 B/tok top-128 Pylon logprob witness records (#1199). */
+PmStatus pq_hash_metal_commit_top128(
+    PqHashMetalCtx *ctx,
+    int count,
+    uint32_t base_pos,
+    const uint8_t job_ctx32[32],
+    const uint8_t *recs768,
+    uint8_t root_out32[32],
+    uint8_t *leaves_out32,
     double *gpu_seconds_out
 );
 

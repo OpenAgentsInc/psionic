@@ -78,6 +78,7 @@ cat > "$bundle_src" <<EOF
 #load "$repo/psionic/lib/http-guard.coax";
 #load "$repo/psionic/lib/cache-security.coax";
 #load "$repo/psionic/lib/l3-cache.coax";
+#load "$repo/psionic/lib/vision-cache.coax";
 EOF
 
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"

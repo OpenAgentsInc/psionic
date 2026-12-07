@@ -1,0 +1,4 @@
+// C export bundle for Issue #1199 Pylon top-128 substitution audit & GPU SHA-256 commitments.
+#load "../lib/mesh/pylon-audit.coax";
+#load "../lib/device/pq-sha256-plan.coax";
+#load "@coax/crypto/slh_dsa.coax";

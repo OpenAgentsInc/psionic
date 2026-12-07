@@ -123,7 +123,10 @@ typedef struct {
     float              *mm_0_b;        /* [4*d] */
     float              *mm_2_w;        /* [proj_dim, 4*d] */
     float              *mm_2_b;        /* [proj_dim] */
+    uint8_t             mmproj_sha256[32];
 } Qwen4VisionEncoder;
+
+typedef struct Qwen4VisionWorker Qwen4VisionWorker;
 
 const char *qwen4_vision_code_name(Qwen4VisionCode code);
 
@@ -270,6 +273,24 @@ int qwen4_vision_encode_image(const Qwen4VisionEncoder *enc,
                               Qwen4VisionGrid *out_grid,
                               char *err,
                               size_t err_bytes);
+
+/* Total hardware/CPU `qwen4_vision_encode_planar_f32` invocations across process lifetime. */
+uint64_t qwen4_vision_encode_count(void);
+
+/* Dedicated EPD (`Encoder -> Prefill -> Decode`) worker thread queue executing `mmproj`
+   patch encoding completely outside the LLM decode/prefill mutex (`sv->mu`, #1199). */
+Qwen4VisionWorker *qwen4_vision_worker_create(const Qwen4VisionEncoder *enc);
+void               qwen4_vision_worker_destroy(Qwen4VisionWorker *wk);
+int                qwen4_vision_worker_encode_rgb(Qwen4VisionWorker *wk,
+                                                  const uint8_t *rgb,
+                                                  int width,
+                                                  int height,
+                                                  int64_t min_pixels,
+                                                  int64_t max_pixels,
+                                                  float **out_embd,
+                                                  Qwen4VisionGrid *out_grid,
+                                                  char *err,
+                                                  size_t err_bytes);
 
 #ifdef __cplusplus
 }

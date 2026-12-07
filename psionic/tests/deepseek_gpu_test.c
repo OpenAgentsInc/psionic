@@ -919,6 +919,330 @@ static int test_40l_maya_s_hotcache_and_prompt_skip(const void *kimg, size_t kle
     return 0;
 }
 
+/* =========================================================================
+   4,096-Token Asymmetric L0-20 Prefill / L0-39 Decode Disaggregation Check (#1199):
+   - Exact V4.1 MLA geometry: layers=40, prefill_layers=21 (L0..20), win_cap=128,
+     head_dim=512, idx_dim=128 -> frame_bytes=356 (712 B/tok [14,20] + 356 B/tok [2,8]),
+     suffix_tokens=2414, S=4096 -> prefix_cutoff=1682, wire_bytes=3,233,040!
+   - Prefill worker (`DS_ROLE_PREFILL_L20`) holds ONLY L0..20 (L21..39, final_norm,
+     lm_head, and mtp.0..2 DSpark pointers are NULL -> >= 40% live GPU VRAM/HBM savings).
+   - Transfers via `ds_engine_prefill_pack_v2` (`dg_v2_pack`) -> `ds_engine_receive_prefill_v2`
+     (`dg_v2_receive`) to a 40-layer `DS_ROLE_DECODE` worker, and verifies 0-ULP bit-identical
+     prefill logits + 16 greedy decode tokens against full unskipped 40-layer `DS_ROLE_COLOCATED`!
+   ========================================================================= */
+static int argmax_f32(const float *x, int n) {
+    int best = 0, i;
+    float bv = x[0];
+    for (i = 1; i < n; i++) {
+        if (x[i] > bv) { bv = x[i]; best = i; }
+    }
+    return best;
+}
+
+static int test_4096_asymmetric_l20_pd_disaggregation(const void *kimg, size_t klen) {
+    DsModelConfig cfg_coloc, cfg_pref, cfg_dec;
+    DsModelWeights w_full, w_pref;
+    DsEngine *eng_coloc = NULL, *eng_pref = NULL, *eng_dec = NULL;
+    const int S = 4096;
+    const int DECODE_STEPS = 16;
+    int i, l, e, rc = 1;
+
+    ds_default_v41_topology(&cfg_coloc);
+    cfg_coloc.dim = 512;
+    cfg_coloc.q_heads = 4;
+    cfg_coloc.head_dim = 512;      /* Exact V4.1 512 MLA KV head_dim */
+    cfg_coloc.rope_dim = 64;
+    cfg_coloc.idx_heads = 4;
+    cfg_coloc.idx_dim = 128;       /* Exact V4.1 128 sparse-indexer head_dim */
+    cfg_coloc.win_cap = 128;       /* Exact V4.1 128 circular window -> suffix = 2,414 */
+    cfg_coloc.block_size = 64;
+    cfg_coloc.keep_blocks = 8;
+    cfg_coloc.topk = 128;
+    cfg_coloc.n_experts = 8;
+    cfg_coloc.top_k = 2;
+    cfg_coloc.inter = 512;
+    cfg_coloc.shared_inter = 512;
+    cfg_coloc.vocab = 4096;
+    cfg_coloc.max_seq = 4224;
+    cfg_coloc.max_chunk = 64;      /* Tests 26 prefix chunks + straddling 1682 + 38 suffix chunks */
+    cfg_coloc.engram_rows_total = 48;
+    cfg_coloc.engram_qtype = DS_QT_Q6_K;
+    cfg_coloc.vram_slots_per_layer = 2;
+    cfg_coloc.role = DS_ROLE_COLOCATED;
+
+    size_t q8_dim_rb = ds_quant_row_bytes(DS_QT_Q8_0, cfg_coloc.dim);
+    size_t max_rows  = (size_t)(5 * cfg_coloc.dim + 16);
+    size_t max_rb    = ds_quant_row_bytes(DS_QT_Q8_0, 6144);
+    float *tmp_f     = (float *)calloc((size_t)(cfg_coloc.vocab * cfg_coloc.dim), sizeof(float));
+    uint8_t *embed_q8 = (uint8_t *)calloc((size_t)cfg_coloc.vocab * q8_dim_rb, 1);
+    uint8_t *head_q8  = (uint8_t *)calloc((size_t)cfg_coloc.vocab * q8_dim_rb, 1);
+    uint8_t *trunk_q8 = (uint8_t *)calloc(max_rows * max_rb, 1);
+    uint16_t *norm_bf = (uint16_t *)calloc((size_t)cfg_coloc.dim, 2);
+    uint16_t *cnorm_bf = (uint16_t *)calloc((size_t)cfg_coloc.head_dim, 2);
+    uint16_t *knorm_bf = (uint16_t *)calloc((size_t)cfg_coloc.idx_dim, 2);
+    uint16_t *wk_bf   = (uint16_t *)calloc((size_t)(cfg_coloc.idx_dim * cfg_coloc.head_dim), 2);
+    uint16_t *eg_qk   = (uint16_t *)calloc((size_t)(4 * cfg_coloc.dim), 2);
+    float *hc_fn      = (float *)calloc(24u * 4u * (size_t)cfg_coloc.dim, sizeof(float));
+    float hc_scale[3] = { 0.04f, 0.04f, 0.04f };
+    float hc_base[24];
+    float sink[4]     = { -0.45f, -0.25f, -0.15f, -0.35f };
+    uint16_t *rgate   = (uint16_t *)calloc((size_t)(cfg_coloc.n_experts * cfg_coloc.dim), 2);
+    float rbias[8]    = { 0.01f, -0.01f, 0.02f, -0.02f, 0.0f, 0.015f, -0.005f, 0.008f };
+    size_t iq2_rb     = ds_quant_row_bytes(DS_QT_IQ2_XS, cfg_coloc.dim);
+    size_t w1_b       = (size_t)cfg_coloc.inter * iq2_rb;
+    size_t exp_st     = 3u * w1_b;
+    uint8_t *exp_iq2  = (uint8_t *)calloc((size_t)cfg_coloc.n_experts * exp_st, 1);
+    uint8_t *eg_q6k   = (uint8_t *)calloc((size_t)cfg_coloc.engram_rows_total * 210u, 1);
+    int32_t *prompt   = (int32_t *)malloc((size_t)S * sizeof(int32_t));
+    float *logits_coloc = (float *)malloc((size_t)cfg_coloc.vocab * sizeof(float));
+    float *logits_pd    = (float *)malloc((size_t)cfg_coloc.vocab * sizeof(float));
+    uint8_t *wire       = NULL;
+
+    for (i = 0; i < cfg_coloc.vocab * cfg_coloc.dim; i++) tmp_f[i] = 0.05f * sinf((float)(i * 13 + 3) * 0.027f);
+    pack_q8_0_matrix(tmp_f, cfg_coloc.vocab, cfg_coloc.dim, embed_q8);
+    for (i = 0; i < cfg_coloc.vocab * cfg_coloc.dim; i++) tmp_f[i] = 0.05f * cosf((float)(i * 17 + 5) * 0.023f);
+    pack_q8_0_matrix(tmp_f, cfg_coloc.vocab, cfg_coloc.dim, head_q8);
+
+    for (i = 0; i < 64 * 6144; i++) tmp_f[i] = 0.02f * sinf((float)(i * 7 + 1) * 0.019f);
+    pack_q8_0_matrix(tmp_f, 64, 6144, trunk_q8);
+    for (size_t r = 64; r < max_rows; r++) {
+        memcpy(trunk_q8 + r * max_rb, trunk_q8 + (r % 64u) * max_rb, max_rb);
+    }
+
+    for (i = 0; i < cfg_coloc.dim; i++) norm_bf[i] = f32_to_bf16(1.0f);
+    for (i = 0; i < cfg_coloc.head_dim; i++) cnorm_bf[i] = f32_to_bf16(1.0f);
+    for (i = 0; i < cfg_coloc.idx_dim; i++) knorm_bf[i] = f32_to_bf16(1.0f);
+    for (i = 0; i < cfg_coloc.idx_dim * cfg_coloc.head_dim; i++) wk_bf[i] = f32_to_bf16(0.03f * cosf((float)(i + 1) * 0.05f));
+    for (i = 0; i < 4 * cfg_coloc.dim; i++) eg_qk[i] = f32_to_bf16(0.25f);
+    for (i = 0; i < 24 * 4 * cfg_coloc.dim; i++) hc_fn[i] = 0.005f * sinf((float)(i * 3 + 1) * 0.013f);
+    for (i = 0; i < 24; i++) hc_base[i] = 0.02f * cosf((float)i * 0.3f);
+    for (i = 0; i < cfg_coloc.n_experts * cfg_coloc.dim; i++) rgate[i] = f32_to_bf16(0.06f * sinf((float)(i * 19 + 7) * 0.037f));
+
+    for (e = 0; e < cfg_coloc.n_experts; e++) {
+        float blk_x[256];
+        uint8_t blk_q[74];
+        for (i = 0; i < 256; i++) blk_x[i] = 0.03f * sinf((float)(e * 131 + i * 7 + 3) * 0.043f);
+        (void)dq_quantize_iq2_xs_block((coax_v_f32){ blk_x, 256 }, (coax_v_f64){ NULL, 0 }, 0, (coax_v_u8){ blk_q, 74 });
+        uint8_t *dst = exp_iq2 + (size_t)e * exp_st;
+        for (size_t off = 0; off + 74u <= exp_st; off += 74u) memcpy(dst + off, blk_q, 74u);
+    }
+
+    for (int r = 0; r < cfg_coloc.engram_rows_total; r++) {
+        uint8_t *p = eg_q6k + (size_t)r * 210u;
+        for (i = 0; i < 192; i++) p[i] = (uint8_t)((r * 7 + i * 3) & 63);
+        for (i = 0; i < 16; i++) p[192 + i] = 2;
+        uint16_t dh = f32_to_f16(0.015f);
+        p[208] = (uint8_t)(dh & 255u);
+        p[209] = (uint8_t)(dh >> 8);
+    }
+
+    memset(&w_full, 0, sizeof(w_full));
+    w_full.embed = (DsQuantMatrix){ DS_QT_Q8_0, embed_q8, (size_t)cfg_coloc.vocab * q8_dim_rb, NULL, 0 };
+    w_full.final_norm_bf16 = norm_bf;
+    w_full.lm_head = (DsQuantMatrix){ DS_QT_Q8_0, head_q8, (size_t)cfg_coloc.vocab * q8_dim_rb, NULL, 0 };
+
+    for (l = 0; l < cfg_coloc.layers; l++) {
+        DsLayerWeights *lw = &w_full.layers[l];
+        size_t l_off = (size_t)(l % 8) * max_rb;
+        size_t l_rem = (max_rows - (size_t)(l % 8)) * max_rb;
+        lw->hc_attn_fn = hc_fn; lw->hc_attn_scale = hc_scale; lw->hc_attn_base = hc_base;
+        lw->hc_ffn_fn  = hc_fn; lw->hc_ffn_scale  = hc_scale; lw->hc_ffn_base  = hc_base;
+        lw->has_engram = (l == 1 || l == 11 || l == 21 || l == 31) ? 1 : 0;
+        if (lw->has_engram) {
+            lw->host_engram_table = eg_q6k;
+            lw->host_engram_bytes = (size_t)cfg_coloc.engram_rows_total * 210u;
+            lw->engram_q_bf16 = eg_qk;
+            lw->engram_k_bf16 = eg_qk;
+            lw->engram_wkv = (DsQuantMatrix){ DS_QT_Q8_0, trunk_q8 + l_off, l_rem, NULL, 0 };
+        }
+        lw->attn_norm_bf16 = norm_bf;
+        lw->wq  = (DsQuantMatrix){ DS_QT_Q8_0, trunk_q8 + l_off, l_rem, NULL, 0 };
+        lw->wkv = (DsQuantMatrix){ DS_QT_Q8_0, trunk_q8 + l_off, l_rem, NULL, 0 };
+        lw->wo  = (DsQuantMatrix){ DS_QT_Q8_0, trunk_q8 + l_off, l_rem, NULL, 0 };
+        lw->attn_sink_f32 = sink;
+        lw->is_kv_owner = (l == 2 || l == 8 || l == 14 || l == 20) ? 1 : 0;
+        if (lw->is_kv_owner) {
+            lw->comp_wkv   = (DsQuantMatrix){ DS_QT_Q8_0, trunk_q8 + l_off, l_rem, NULL, 0 };
+            lw->comp_wgate = (DsQuantMatrix){ DS_QT_Q8_0, trunk_q8 + l_off + max_rb, l_rem - max_rb, NULL, 0 };
+            lw->comp_norm_bf16 = cnorm_bf;
+            lw->idx_wk_bf16 = wk_bf;
+            lw->idx_knorm_bf16 = knorm_bf;
+        }
+        lw->has_indexer = (cfg_coloc.ratios[l] > 0) ? 1 : 0;
+        if (lw->has_indexer) {
+            lw->idx_wq = (DsQuantMatrix){ DS_QT_Q8_0, trunk_q8 + l_off, l_rem, NULL, 0 };
+            lw->idx_ww = (DsQuantMatrix){ DS_QT_Q8_0, trunk_q8 + l_off, l_rem, NULL, 0 };
+        }
+        lw->ffn_norm_bf16 = norm_bf;
+        lw->shared_w1 = (DsQuantMatrix){ DS_QT_Q8_0, trunk_q8 + l_off, l_rem, NULL, 0 };
+        lw->shared_w3 = (DsQuantMatrix){ DS_QT_Q8_0, trunk_q8 + l_off, l_rem, NULL, 0 };
+        lw->shared_w2 = (DsQuantMatrix){ DS_QT_Q8_0, trunk_q8 + l_off, l_rem, NULL, 0 };
+        lw->has_moe = (l >= 1) ? 1 : 0;
+        if (lw->has_moe) {
+            lw->router_gate = (DsQuantMatrix){ DS_QT_BF16, rgate, (size_t)(cfg_coloc.n_experts * cfg_coloc.dim * 2), NULL, 0 };
+            lw->router_bias_f32 = rbias;
+            lw->qtype_routed_gu = DS_QT_IQ2_XS;
+            lw->qtype_routed_dn = DS_QT_IQ2_XS;
+            lw->expert_stride_bytes = exp_st;
+            lw->w3_byte_off = w1_b;
+            lw->w2_byte_off = 2u * w1_b;
+            lw->host_experts_w = exp_iq2;
+        }
+    }
+
+    /* Prefill worker weights: literally ZERO out L21..39, final_norm, and lm_head! */
+    memset(&w_pref, 0, sizeof(w_pref));
+    w_pref.embed = w_full.embed;
+    for (l = 0; l <= 20; l++) w_pref.layers[l] = w_full.layers[l];
+
+    cfg_pref = cfg_coloc;
+    cfg_pref.role = DS_ROLE_PREFILL_L20;
+    cfg_dec = cfg_coloc;
+    cfg_dec.role = DS_ROLE_DECODE;
+
+    if (ds_engine_open(&cfg_coloc, &w_full, kimg, klen, &eng_coloc) != DS_OK ||
+        ds_engine_open(&cfg_pref, &w_pref, kimg, klen, &eng_pref) != DS_OK ||
+        ds_engine_open(&cfg_dec, &w_full, kimg, klen, &eng_dec) != DS_OK) {
+        fprintf(stderr, "FAIL: open colocated/prefill_l20/decode engines: %s\n", ds_last_error());
+        goto done;
+    }
+
+    /* Verify >= 40% prefill worker GPU VRAM/HBM footprint reduction! */
+    {
+        size_t cw = 0, ct = 0, pw = 0, pt = 0;
+        ds_engine_memory_bytes(eng_coloc, &cw, &ct);
+        ds_engine_memory_bytes(eng_pref, &pw, &pt);
+        size_t saved_w = (cw > pw) ? (cw - pw) : 0u;
+        size_t saved_t = (ct > pt) ? (ct - pt) : 0u;
+        double pct_w = (cw > 0) ? (100.0 * (double)saved_w / (double)cw) : 0.0;
+        double pct_t = (ct > 0) ? (100.0 * (double)saved_t / (double)ct) : 0.0;
+        if (saved_w * 100u < cw * 40u || saved_t * 100u < ct * 40u) {
+            fprintf(stderr, "FAIL: prefill_l20 VRAM savings < 40%% (weights=%.2f%% [%zu vs %zu], total=%.2f%% [%zu vs %zu])\n",
+                    pct_w, pw, cw, pct_t, pt, ct);
+            goto done;
+        }
+        printf("  [PASS] prefill_l20 HBM/VRAM footprint: weights %.2f MiB vs %.2f MiB (-%.1f%% >= 40%%), total %.2f MiB vs %.2f MiB (-%.1f%% >= 40%%; 0 B L21-39 / lm_head / DSpark)!\n",
+               (double)pw / (1024.0 * 1024.0), (double)cw / (1024.0 * 1024.0), pct_w,
+               (double)pt / (1024.0 * 1024.0), (double)ct / (1024.0 * 1024.0), pct_t);
+    }
+
+    /* Verify role boundary refusals (`DS_ERR_ADMIT`). */
+    for (i = 0; i < S; i++) prompt[i] = (int32_t)((i * 37 + 19) % cfg_coloc.vocab);
+    if (ds_engine_prefill(eng_pref, prompt, S, 1, logits_pd) != DS_ERR_ADMIT ||
+        ds_engine_decode_step(eng_pref, 7, logits_pd) != DS_ERR_ADMIT) {
+        fprintf(stderr, "FAIL: expected DS_ERR_ADMIT when calling full prefill/decode on prefill_l20\n");
+        goto done;
+    }
+
+    /* 1. Ground-truth colocated 40-layer execution (unskipped dense 40L reference) + 16 greedy tokens! */
+    int32_t tok_coloc[16], tok_pd[16];
+    if (ds_engine_prefill(eng_coloc, prompt, S, 0, logits_coloc) != DS_OK) {
+        fprintf(stderr, "FAIL: colocated S=%d prefill: %s\n", S, ds_last_error());
+        goto done;
+    }
+    tok_coloc[0] = (int32_t)argmax_f32(logits_coloc, cfg_coloc.vocab);
+    for (int step = 1; step < DECODE_STEPS; step++) {
+        float lstep[4096];
+        if (ds_engine_decode_step(eng_coloc, tok_coloc[step - 1], lstep) != DS_OK) {
+            fprintf(stderr, "FAIL: colocated decode step %d: %s\n", step, ds_last_error());
+            goto done;
+        }
+        tok_coloc[step] = (int32_t)argmax_f32(lstep, cfg_coloc.vocab);
+    }
+
+    /* 2. Asymmetric L0-20 prefill up to S - 2414 = 1,682 on `eng_pref` -> `dg-split-v2` wire pack! */
+    {
+        const uint64_t w_sha[4] = {
+            0x9a1b2c3d4e5f6071ULL, 0x8293a4b5c6d7e8f9ULL,
+            0x1021324354657687ULL, 0xfedcba9876543210ULL
+        };
+        const uint64_t bad_sha[4] = {
+            0x9a1b2c3d4e5f6070ULL, 0x8293a4b5c6d7e8f9ULL,
+            0x1021324354657687ULL, 0xfedcba9876543210ULL
+        };
+        const uint64_t salt_id = 0x51a7beefcafef00dULL;
+        const uint64_t req_id  = 1199001ULL;
+        size_t need_wire = ds_engine_prefill_v2_wire_bytes(eng_pref, S);
+        size_t got_wire = 0;
+        /* Exact dg-split-v2 wire size at S=4096: 192 + 5046*356 + 8192 + 21*128*528 + 2414*4 = 3,233,680 B */
+        if (need_wire != 3233680u) {
+            fprintf(stderr, "FAIL: expected dg-split-v2 wire_bytes=3233680 at S=4096, got %zu\n", need_wire);
+            goto done;
+        }
+        wire = (uint8_t *)malloc(need_wire);
+        if (!wire) goto done;
+
+        if (ds_engine_prefill_pack_v2(eng_pref, prompt, S, 3, w_sha, salt_id, req_id,
+                                      wire, need_wire, &got_wire) != DS_OK ||
+            got_wire != need_wire) {
+            fprintf(stderr, "FAIL: ds_engine_prefill_pack_v2: %s\n", ds_last_error());
+            goto done;
+        }
+        if (ds_engine_seq_len(eng_pref) != 1682) {
+            fprintf(stderr, "FAIL: expected prefill_l20 cutoff seq_len=1682, got %d\n", ds_engine_seq_len(eng_pref));
+            goto done;
+        }
+
+        /* Security gates: wrong weights_sha256, wrong tenant salt, and 1-bit wire corruption refused! */
+        if (ds_engine_receive_prefill_v2(eng_dec, 3, bad_sha, salt_id, req_id, S, wire, got_wire, logits_pd) != DS_ERR_ADMIT ||
+            ds_engine_receive_prefill_v2(eng_dec, 3, w_sha, salt_id ^ 1ULL, req_id, S, wire, got_wire, logits_pd) != DS_ERR_ADMIT) {
+            fprintf(stderr, "FAIL: decode worker failed to refuse mismatched weights_sha256 or salt_id\n");
+            goto done;
+        }
+        wire[512] ^= 0x01u;
+        if (ds_engine_receive_prefill_v2(eng_dec, 3, w_sha, salt_id, req_id, S, wire, got_wire, logits_pd) != DS_ERR_ADMIT) {
+            fprintf(stderr, "FAIL: decode worker failed to refuse corrupted dg-split-v2 wire\n");
+            goto done;
+        }
+        wire[512] ^= 0x01u;
+
+        /* Valid handoff to 40-layer `eng_dec` + 2,414-token suffix prefill + 16 greedy decode steps! */
+        if (ds_engine_receive_prefill_v2(eng_dec, 3, w_sha, salt_id, req_id, S, wire, got_wire, logits_pd) != DS_OK) {
+            fprintf(stderr, "FAIL: ds_engine_receive_prefill_v2: %s\n", ds_last_error());
+            goto done;
+        }
+        if (memcmp(logits_coloc, logits_pd, (size_t)cfg_coloc.vocab * sizeof(float)) != 0) {
+            int bad_v = -1;
+            for (int v = 0; v < cfg_coloc.vocab; v++) {
+                if (f32_to_bits(logits_coloc[v]) != f32_to_bits(logits_pd[v])) { bad_v = v; break; }
+            }
+            fprintf(stderr, "FAIL: S=4096 PD prefill logits ULP mismatch at v=%d (coloc=%g vs pd=%g)\n",
+                    bad_v, logits_coloc[bad_v], logits_pd[bad_v]);
+            goto done;
+        }
+        tok_pd[0] = (int32_t)argmax_f32(logits_pd, cfg_coloc.vocab);
+        for (int step = 1; step < DECODE_STEPS; step++) {
+            float lstep_pd[4096];
+            if (ds_engine_decode_step(eng_dec, tok_pd[step - 1], lstep_pd) != DS_OK) {
+                fprintf(stderr, "FAIL: decode worker step %d: %s\n", step, ds_last_error());
+                goto done;
+            }
+            tok_pd[step] = (int32_t)argmax_f32(lstep_pd, cfg_coloc.vocab);
+        }
+        for (int step = 0; step < DECODE_STEPS; step++) {
+            if (tok_pd[step] != tok_coloc[step]) {
+                fprintf(stderr, "FAIL: greedy token mismatch at step %d: pd=%d vs coloc=%d\n",
+                        step, (int)tok_pd[step], (int)tok_coloc[step]);
+                goto done;
+            }
+        }
+        printf("  [PASS] S=4,096 asymmetric L0-20 PD handoff (cutoff=1,682, wire=%zu B, 5,046 MLA frames @ 356 B): prefill + %d greedy decode tokens 0-ULP BIT-IDENTICAL to 40L colocated!\n",
+               got_wire, DECODE_STEPS);
+    }
+    rc = 0;
+
+done:
+    ds_engine_close(eng_coloc);
+    ds_engine_close(eng_pref);
+    ds_engine_close(eng_dec);
+    free(wire);
+    free(logits_coloc); free(logits_pd); free(prompt);
+    free(tmp_f); free(embed_q8); free(head_q8); free(trunk_q8);
+    free(norm_bf); free(cnorm_bf); free(knorm_bf); free(wk_bf); free(eg_qk); free(hc_fn);
+    free(rgate); free(exp_iq2); free(eg_q6k);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     size_t klen = 0;
     void *kimg;
@@ -951,6 +1275,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (test_40l_maya_s_hotcache_and_prompt_skip(kimg, klen) != 0) {
+        free(kimg);
+        return 1;
+    }
+    if (test_4096_asymmetric_l20_pd_disaggregation(kimg, klen) != 0) {
         free(kimg);
         return 1;
     }

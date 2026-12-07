@@ -16,7 +16,7 @@ while [[ $# -gt 0 ]]; do
     *) request+=("$1"); shift;;
   esac
 done
-all=(selection opening witness binding receipt compare totals pool-wire pool-bundle pool-policy pool-input-policy)
+all=(selection opening witness binding receipt compare totals pool-wire pool-bundle pool-policy pool-input-policy pylon-audit)
 selected=()
 for unit in "${all[@]}"; do
   take=0

@@ -134,6 +134,27 @@ int main(int argc, char **argv) {
     }
     double cpu_batch_ms = wall_ms() - tb0;
 
+    /* 2b. Reference 768 B/tok top-128 Pylon witness streams (count = 1, 33, 64, 256) */
+    uint8_t top128_ctx32[32];
+    for (int i = 0; i < 32; i++) top128_ctx32[i] = (uint8_t)(0x42 + i * 11);
+    uint8_t *top128_recs = malloc(256u * 768u);
+    if (!top128_recs) return 2;
+    for (size_t i = 0; i < 256u * 768u; i++) top128_recs[i] = (uint8_t)((i * 37u + 19u) ^ (i >> 6));
+    const int top_counts[4] = {1, 33, 64, 256};
+    uint8_t cpu_top_roots[4][32];
+    for (int ti = 0; ti < 4; ti++) {
+        if (!pqp_top128_cpu_commit(
+                top_counts[ti],
+                (uint32_t)(100 + ti * 7),
+                (coax_v_u8){top128_ctx32, 32},
+                (coax_v_u8){top128_recs, (int64_t)top_counts[ti] * 768},
+                (coax_v_u8){cpu_top_roots[ti], 32})) {
+            fprintf(stderr, "CPU pqp_top128_cpu_commit failed at %d\n", ti);
+            free(top128_recs);
+            return 1;
+        }
+    }
+
     int failures = 0;
     int ran_any_gpu = 0;
 
@@ -168,7 +189,26 @@ int main(int argc, char **argv) {
             failures++;
         }
         free(tam);
-        printf("cuda (%s, sm_%d%d): SLH-DSA-128s bit-exact 7856/7856 B, SHRINCS batch %d PASS\n", cinfo.name, cinfo.major, cinfo.minor, BATCH_N);
+        for (int ti = 0; ti < 4; ti++) {
+            uint8_t gpu_root[32] = {0}, tam_root[32] = {0};
+            if (pq_hash_cuda_commit_top128(&cuda_ctx, top_counts[ti], (uint32_t)(100 + ti * 7),
+                                           top128_ctx32, top128_recs, gpu_root, NULL, &gpu_s) != PC_OK ||
+                memcmp(gpu_root, cpu_top_roots[ti], 32) != 0) {
+                fprintf(stderr, "cuda: top-128 SHA-256 commitment FAILED at count=%d\n", top_counts[ti]);
+                failures++;
+            }
+            if (ti == 2) {
+                top128_recs[31 * 768 + 513] ^= 1;
+                if (pq_hash_cuda_commit_top128(&cuda_ctx, top_counts[ti], (uint32_t)(100 + ti * 7),
+                                               top128_ctx32, top128_recs, tam_root, NULL, NULL) != PC_OK ||
+                    memcmp(tam_root, cpu_top_roots[ti], 32) == 0) {
+                    fprintf(stderr, "cuda: top-128 1-bit tamper check FAILED\n");
+                    failures++;
+                }
+                top128_recs[31 * 768 + 513] ^= 1;
+            }
+        }
+        printf("cuda (%s, sm_%d%d): SLH-DSA-128s bit-exact 7856/7856 B, SHRINCS batch %d + top-128 Merkle PASS\n", cinfo.name, cinfo.major, cinfo.minor, BATCH_N);
         pq_hash_cuda_close(&cuda_ctx);
     }
 
@@ -258,6 +298,30 @@ int main(int argc, char **argv) {
         }
         free(tam);
 
+        /* Top-128 sparse logprob witness GPU SHA-256 Merkle commitments (#1199) */
+        double top_gpu_us = 0.0;
+        for (int ti = 0; ti < 4; ti++) {
+            uint8_t gpu_root[32] = {0}, tam_root[32] = {0};
+            double gs = 0.0;
+            if (pq_hash_metal_commit_top128(&metal_ctx, top_counts[ti], (uint32_t)(100 + ti * 7),
+                                            top128_ctx32, top128_recs, gpu_root, NULL, &gs) != PM_OK ||
+                memcmp(gpu_root, cpu_top_roots[ti], 32) != 0) {
+                fprintf(stderr, "metal: top-128 SHA-256 commitment FAILED at count=%d\n", top_counts[ti]);
+                failures++;
+            }
+            if (ti == 2) {
+                top_gpu_us = gs * 1e6;
+                top128_recs[31 * 768 + 513] ^= 1;
+                if (pq_hash_metal_commit_top128(&metal_ctx, top_counts[ti], (uint32_t)(100 + ti * 7),
+                                                top128_ctx32, top128_recs, tam_root, NULL, NULL) != PM_OK ||
+                    memcmp(tam_root, cpu_top_roots[ti], 32) == 0) {
+                    fprintf(stderr, "metal: top-128 1-bit tamper check FAILED\n");
+                    failures++;
+                }
+                top128_recs[31 * 768 + 513] ^= 1;
+            }
+        }
+
         printf("metal (%s, apple_family=%d, metal4=%d):\n", minfo.name, minfo.apple_family, pm_is_m4());
         printf("  SLH-DSA-SHA2-128s sign (57,344 FORS leaves + 125,440 WOTS+ chains): bit-exact 7856/7856 B, fault-guard=PASS\n");
         printf("    CPU slh_sign_det:  %7.2f ms\n", cpu_slh_ms);
@@ -268,10 +332,13 @@ int main(int argc, char **argv) {
         printf("    Metal GPU kernel:  %7.2f ms mean, end-to-end %7.2f ms (%.1f us/sig)\n",
                b_gpu_sum_ms / BATCH_RUNS, b_wall_sum_ms / BATCH_RUNS, ((b_wall_sum_ms / BATCH_RUNS) * 1000.0) / BATCH_N);
 
+        printf("  Pylon Top-128 (768 B/tok) GPU SHA-256 Merkle commit (1, 33, 64, 256 toks): bit-exact=PASS (64 toks %.1f us)\n", top_gpu_us);
+
         pq_hash_metal_close(&metal_ctx);
     }
 #endif
 
+    free(top128_recs);
     free(ws);
     free(metal_src);
     free(cuda_src);

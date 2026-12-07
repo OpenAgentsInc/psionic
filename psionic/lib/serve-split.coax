@@ -14,6 +14,7 @@
 #authority;
 #load "serve-pages.coax";
 #load "bench.coax";
+#load "@coax/crypto/sha256-kernel.coax";
 #load "../tests/serve-split-checks.coax";  // the checks' stand-in prefill and decode, corruptions and traffic
 
 DG_PROFILE :: "dg-split-v1";
@@ -572,4 +573,779 @@ dg_refusal_name :: (r:DgRefusal)->string #effects(all) {
 dg_status_name :: (s:DgStatus)->string #effects(all) {
     names:=[4]string.["ok","configuration or traffic out of bounds","arrivals out of order","event limit reached"];
     return names[cast(int)s];
+}
+
+// ---- Profile dg-split-v2: Asymmetric L0-20 Prefill / L0-39+DSpark Decode Handoff & xPyD Placement (#1199) ----
+
+DG_V2_PROFILE :: "dg-split-v2";
+DG_V2_VERSION :: 2;
+DG_V2_MAGIC :: cast(u64)0x444753504c545632; // "DGSPLTV2"
+DG_V2_HEAD_WORDS :: 24;
+DG_V2_HEAD_BYTES :: 192;
+DG_V2_SIGN_BYTES :: 160;
+DG_V2_MAX_PROMPT :: 1048576;
+DG_V2_MAX_PLACE_PROMPT :: 65536;
+
+DgV2Refusal :: enum u8 {
+    none;
+    partial;
+    magic;
+    version;
+    weights;
+    tenant;
+    geometry;
+    request;
+    cutoff;
+    engram;
+    frames;
+    excess;
+    checksum;
+    room;
+}
+
+DgV2Regime :: enum u8 {
+    invalid;
+    colocated_short;
+    prefill_bound;
+    decode_bound;
+    balanced_xpyd;
+}
+
+DgV2Geom :: struct {
+    total_layers:int;
+    prefill_layers:int;
+    dspark_layers:int;
+    win_cap:int;
+    head_dim:int;
+    idx_dim:int;
+    vocab:int;
+}
+
+DgV2Layout :: struct {
+    ok:bool;
+    suffix_tokens:int;
+    prefix_cutoff:int;
+    frames_r2:int;
+    frames_r1:int;
+    mla_frames:int;
+    frame_bytes:int;
+    mla_bytes:int;
+    carry_bytes:int;
+    win_bytes:int;
+    suffix_bytes:int;
+    payload_bytes:int;
+    total_bytes:int;
+}
+
+DgV2HbmPlan :: struct {
+    ok:bool;
+    colocated_bytes:int;
+    prefill_l20_bytes:int;
+    saved_bytes:int;
+    saved_pct:int;
+    meets_40pct_gate:bool;
+}
+
+DgV2Expect :: struct {
+    weights_sha256:[4]u64;
+    salt_id:u64;
+    request_id:u64;
+    prompt_tokens:int;
+}
+
+DgV2Received :: struct {
+    refusal:DgV2Refusal;
+    prefix_cutoff:int;
+    suffix_tokens:int;
+    mla_frames:int;
+    bytes:int;
+}
+
+DgV2Place :: struct {
+    regime:DgV2Regime;
+    prefill:int;
+    decode:int;
+    prefill_ns:int;
+    decode_ns:int;
+    speedup_d:int;
+}
+
+dg_v2_v41_geom :: ()->DgV2Geom #export_c #effects(all) {
+    return DgV2Geom.{
+        total_layers=40,
+        prefill_layers=21,
+        dspark_layers=3,
+        win_cap=128,
+        head_dim=512,
+        idx_dim=128,
+        vocab=129280
+    };
+}
+
+dg_v2_geom_ok :: (g:DgV2Geom)->bool #export_c #effects(all) {
+    if g.total_layers<22 || g.total_layers>64 {return false;}
+    if g.prefill_layers<21 || g.prefill_layers>=g.total_layers {return false;}
+    if g.dspark_layers<0 || g.dspark_layers>8 {return false;}
+    if g.win_cap<2 || g.win_cap>1024 {return false;}
+    if g.head_dim%32!=0 {return false;}
+    hb:=g.head_dim/32;
+    if hb<1 || hb>16 {return false;}
+    if g.idx_dim%32!=0 {return false;}
+    ib:=g.idx_dim/32;
+    if ib<1 || ib>8 {return false;}
+    return g.vocab>=2 && g.vocab<=DG_V2_MAX_PROMPT;
+}
+
+dg_v2_suffix_tokens :: (g:DgV2Geom)->int #export_c #effects(all) {
+    return (g.total_layers-g.prefill_layers)*(g.win_cap-1)+1;
+}
+
+dg_v2_layout :: (g:DgV2Geom,prompt_tokens:int)->DgV2Layout #export_c #effects(all) {
+    if !dg_v2_geom_ok(g) {return DgV2Layout.{};}
+    suffix:=dg_v2_suffix_tokens(g);
+    if prompt_tokens<=suffix || prompt_tokens>DG_V2_MAX_PROMPT {return DgV2Layout.{};}
+    cutoff:=prompt_tokens-suffix;
+    f_r2:=cutoff/2;
+    f_r1:=cutoff;
+    mla_f:=2*f_r2+2*f_r1;
+    fb:=g.head_dim/2+g.head_dim/16+g.idx_dim/2+g.idx_dim/32;
+    mb:=mla_f*fb;
+    cb:=16*g.head_dim;
+    wb:=g.prefill_layers*g.win_cap*(g.head_dim+g.head_dim/32);
+    sb:=suffix*4;
+    pb:=mb+cb+wb+sb;
+    return DgV2Layout.{
+        ok=true,
+        suffix_tokens=suffix,
+        prefix_cutoff=cutoff,
+        frames_r2=f_r2,
+        frames_r1=f_r1,
+        mla_frames=mla_f,
+        frame_bytes=fb,
+        mla_bytes=mb,
+        carry_bytes=cb,
+        win_bytes=wb,
+        suffix_bytes=sb,
+        payload_bytes=pb,
+        total_bytes=DG_V2_HEAD_BYTES+pb
+    };
+}
+
+dg_v2_hbm_plan :: (
+    g:DgV2Geom,
+    embed_bytes:int,
+    head_bytes:int,
+    layer_bytes:int,
+    dspark_layer_bytes:int
+)->DgV2HbmPlan #export_c #effects(all) {
+    if !dg_v2_geom_ok(g) || embed_bytes<1 || head_bytes<1 || layer_bytes<1 || dspark_layer_bytes<0 {
+        return DgV2HbmPlan.{};
+    }
+    coloc:=embed_bytes+head_bytes+g.total_layers*layer_bytes+g.dspark_layers*dspark_layer_bytes;
+    pref:=embed_bytes+g.prefill_layers*layer_bytes;
+    saved:=coloc-pref;
+    pct:=saved*100/coloc;
+    return DgV2HbmPlan.{
+        ok=true,
+        colocated_bytes=coloc,
+        prefill_l20_bytes=pref,
+        saved_bytes=saved,
+        saved_pct=pct,
+        meets_40pct_gate=pct>=40
+    };
+}
+
+dg_v2_engram_ok :: (cutoff:int,vocab:int,eg0:int,eg1:int,eg2:int)->bool #effects(all) {
+    if eg0<0 || eg0>=vocab {return false;}
+    if cutoff==1 {return eg1== -1 && eg2== -1;}
+    if eg1<0 || eg1>=vocab {return false;}
+    if cutoff==2 {return eg2== -1;}
+    return eg2>=0 && eg2<vocab;
+}
+
+dg_v2_put_u64 :: (dst:[]u8,off:int,v:u64) #effects(all) {
+    for b:0..<8 {dst[off+b]=cast,trunc(u8)(v>>cast(u64)(8*b));}
+}
+
+dg_v2_get_u64 :: (src:[]u8,off:int)->u64 #effects(all) {
+    v:u64=0;
+    for b:0..<8 {v|=cast(u64)src[off+b]<<cast(u64)(8*b);}
+    return v;
+}
+
+dg_v2_put_s32 :: (dst:[]u8,off:int,val:s32) #effects(all) {
+    u:=cast,trunc(u32)val;
+    dst[off]=cast,trunc(u8)u;
+    dst[off+1]=cast,trunc(u8)(u>>8);
+    dst[off+2]=cast,trunc(u8)(u>>16);
+    dst[off+3]=cast,trunc(u8)(u>>24);
+}
+
+dg_v2_get_s32 :: (src:[]u8,off:int)->s32 #effects(all) {
+    u:=cast(u32)src[off]|(cast(u32)src[off+1]<<8)|(cast(u32)src[off+2]<<16)|(cast(u32)src[off+3]<<24);
+    return cast,trunc(s32)u;
+}
+
+dg_v2_integrity :: (hw:[]u64,wire:[]u8,total_bytes:int,out4:[]u64) #effects(all) {
+    dh:=S_hash(cast(string)wire[0..<DG_V2_SIGN_BYTES]);
+    dp:=S_hash(cast(string)wire[DG_V2_HEAD_BYTES..<total_bytes]);
+    comb:[64]u8;
+    for i:0..<8 {
+        wh:=dh.words[i];
+        wp:=dp.words[i];
+        comb[4*i]=cast,trunc(u8)(wh>>24);
+        comb[4*i+1]=cast,trunc(u8)(wh>>16);
+        comb[4*i+2]=cast,trunc(u8)(wh>>8);
+        comb[4*i+3]=cast,trunc(u8)wh;
+        comb[32+4*i]=cast,trunc(u8)(wp>>24);
+        comb[32+4*i+1]=cast,trunc(u8)(wp>>16);
+        comb[32+4*i+2]=cast,trunc(u8)(wp>>8);
+        comb[32+4*i+3]=cast,trunc(u8)wp;
+    }
+    dr:=S_hash(cast(string)comb[..]);
+    for k:0..<4 {
+        out4[k]=(cast(u64)dr.words[2*k]<<32)|cast(u64)dr.words[2*k+1];
+    }
+    out4[0]^=cast(u64)dg_sum(hw);
+}
+
+dg_v2_pack :: (
+    g:DgV2Geom,
+    expect:DgV2Expect,
+    eg0:int,
+    eg1:int,
+    eg2:int,
+    mla:[]u8,
+    carry:[]u8,
+    win:[]u8,
+    suffix_ids:[]s32,
+    out:[]u8
+)->int #export_c #effects(all) {
+    lay:=dg_v2_layout(g,expect.prompt_tokens);
+    if !lay.ok || !dg_v2_engram_ok(lay.prefix_cutoff,g.vocab,eg0,eg1,eg2) {return -1;}
+    if mla.count!=lay.mla_bytes || carry.count!=lay.carry_bytes || win.count!=lay.win_bytes ||
+       suffix_ids.count!=lay.suffix_tokens || out.count<lay.total_bytes {
+        return -1;
+    }
+    for k:0..<lay.suffix_tokens {
+        tid:=cast(int)suffix_ids[k];
+        if tid<0 || tid>=g.vocab {return -1;}
+    }
+    hw:[20]u64;
+    hw[0]=DG_V2_MAGIC;
+    hw[1]=cast(u64)DG_V2_VERSION;
+    hw[2]=expect.weights_sha256[0];
+    hw[3]=expect.weights_sha256[1];
+    hw[4]=expect.weights_sha256[2];
+    hw[5]=expect.weights_sha256[3];
+    hw[6]=expect.salt_id;
+    hw[7]=expect.request_id;
+    hw[8]=cast(u64)expect.prompt_tokens;
+    hw[9]=cast(u64)lay.prefix_cutoff;
+    hw[10]=cast(u64)g.total_layers;
+    hw[11]=cast(u64)g.prefill_layers;
+    hw[12]=cast(u64)g.win_cap;
+    hw[13]=cast(u64)g.head_dim;
+    hw[14]=cast(u64)g.idx_dim;
+    hw[15]=cast(u64)lay.mla_frames;
+    hw[16]=cast,trunc(u64)eg0;
+    hw[17]=cast,trunc(u64)eg1;
+    hw[18]=cast,trunc(u64)eg2;
+    hw[19]=cast(u64)lay.payload_bytes;
+    for k:0..<20 {dg_v2_put_u64(out,8*k,hw[k]);}
+
+    p:=DG_V2_HEAD_BYTES;
+    for i:0..<lay.mla_bytes {out[p+i]=mla[i];}
+    p+=lay.mla_bytes;
+    for i:0..<lay.carry_bytes {out[p+i]=carry[i];}
+    p+=lay.carry_bytes;
+    for i:0..<lay.win_bytes {out[p+i]=win[i];}
+    p+=lay.win_bytes;
+    for k:0..<lay.suffix_tokens {dg_v2_put_s32(out,p+4*k,suffix_ids[k]);}
+
+    sig4:[4]u64;
+    dg_v2_integrity(hw[..],out,lay.total_bytes,sig4[..]);
+    for k:0..<4 {dg_v2_put_u64(out,DG_V2_SIGN_BYTES+8*k,sig4[k]);}
+    return lay.total_bytes;
+}
+
+dg_v2_check :: (g:DgV2Geom,expect:DgV2Expect,wire:[]u8)->DgV2Refusal #export_c #effects(all) {
+    if !dg_v2_geom_ok(g) {return DgV2Refusal.geometry;}
+    if wire.count<DG_V2_HEAD_BYTES {return DgV2Refusal.partial;}
+    hw:[24]u64;
+    for k:0..<DG_V2_HEAD_WORDS {hw[k]=dg_v2_get_u64(wire,8*k);}
+    if hw[0]!=DG_V2_MAGIC {return DgV2Refusal.magic;}
+    if hw[1]!=cast(u64)DG_V2_VERSION {return DgV2Refusal.version;}
+    if hw[2]!=expect.weights_sha256[0] || hw[3]!=expect.weights_sha256[1] ||
+       hw[4]!=expect.weights_sha256[2] || hw[5]!=expect.weights_sha256[3] {
+        return DgV2Refusal.weights;
+    }
+    if hw[6]!=expect.salt_id {return DgV2Refusal.tenant;}
+    if hw[10]!=cast(u64)g.total_layers || hw[11]!=cast(u64)g.prefill_layers ||
+       hw[12]!=cast(u64)g.win_cap || hw[13]!=cast(u64)g.head_dim || hw[14]!=cast(u64)g.idx_dim {
+        return DgV2Refusal.geometry;
+    }
+    if hw[7]!=expect.request_id || hw[8]!=cast(u64)expect.prompt_tokens {
+        return DgV2Refusal.request;
+    }
+    lay:=dg_v2_layout(g,expect.prompt_tokens);
+    if !lay.ok || hw[9]!=cast(u64)lay.prefix_cutoff {
+        return DgV2Refusal.cutoff;
+    }
+    eg0:=cast(int)cast,trunc(s64)hw[16];
+    eg1:=cast(int)cast,trunc(s64)hw[17];
+    eg2:=cast(int)cast,trunc(s64)hw[18];
+    if !dg_v2_engram_ok(lay.prefix_cutoff,g.vocab,eg0,eg1,eg2) {
+        return DgV2Refusal.engram;
+    }
+    if hw[15]!=cast(u64)lay.mla_frames || hw[19]!=cast(u64)lay.payload_bytes {
+        return DgV2Refusal.frames;
+    }
+    cr:=dg_count(lay.total_bytes,wire.count);
+    if cr==DgRefusal.partial {return DgV2Refusal.partial;}
+    if cr==DgRefusal.excess {return DgV2Refusal.excess;}
+    sig4:[4]u64;
+    dg_v2_integrity(hw[0..<20],wire,lay.total_bytes,sig4[..]);
+    if hw[20]!=sig4[0] || hw[21]!=sig4[1] || hw[22]!=sig4[2] || hw[23]!=sig4[3] {
+        return DgV2Refusal.checksum;
+    }
+    s_off:=DG_V2_HEAD_BYTES+lay.mla_bytes+lay.carry_bytes+lay.win_bytes;
+    for k:0..<lay.suffix_tokens {
+        tid:=cast(int)dg_v2_get_s32(wire,s_off+4*k);
+        if tid<0 || tid>=g.vocab {return DgV2Refusal.request;}
+    }
+    return DgV2Refusal.none;
+}
+
+dg_v2_receive :: (
+    g:DgV2Geom,
+    expect:DgV2Expect,
+    wire:[]u8,
+    out_mla:[]u8,
+    out_carry:[]u8,
+    out_win:[]u8,
+    out_suffix:[]s32,
+    out_eg:[]s32
+)->DgV2Received #export_c #effects(all) {
+    rf:=dg_v2_check(g,expect,wire);
+    if rf!=DgV2Refusal.none {return DgV2Received.{refusal=rf};}
+    lay:=dg_v2_layout(g,expect.prompt_tokens);
+    if out_mla.count<lay.mla_bytes || out_carry.count<lay.carry_bytes ||
+       out_win.count<lay.win_bytes || out_suffix.count<lay.suffix_tokens || out_eg.count<3 {
+        return DgV2Received.{refusal=DgV2Refusal.room};
+    }
+    p:=DG_V2_HEAD_BYTES;
+    for i:0..<lay.mla_bytes {out_mla[i]=wire[p+i];}
+    p+=lay.mla_bytes;
+    for i:0..<lay.carry_bytes {out_carry[i]=wire[p+i];}
+    p+=lay.carry_bytes;
+    for i:0..<lay.win_bytes {out_win[i]=wire[p+i];}
+    p+=lay.win_bytes;
+    for k:0..<lay.suffix_tokens {out_suffix[k]=dg_v2_get_s32(wire,p+4*k);}
+    out_eg[0]=cast,trunc(s32)cast,trunc(s64)dg_v2_get_u64(wire,8*16);
+    out_eg[1]=cast,trunc(s32)cast,trunc(s64)dg_v2_get_u64(wire,8*17);
+    out_eg[2]=cast,trunc(s32)cast,trunc(s64)dg_v2_get_u64(wire,8*18);
+    return DgV2Received.{
+        refusal=DgV2Refusal.none,
+        prefix_cutoff=lay.prefix_cutoff,
+        suffix_tokens=lay.suffix_tokens,
+        mla_frames=lay.mla_frames,
+        bytes=lay.total_bytes
+    };
+}
+
+// Dynamic xPyD replica-ratio placement for asymmetric L0-20 prefill & L0-39+DSpark decode:
+// - Models L0-20 layer-scaled prefix prefill time on `[0 ..< prompt - suffix]` (`prefill_layers / total_layers`),
+// - Models L0-39 suffix prefill (`min(prompt, suffix)`) + Little's Law `1 / speedup_d` DSpark decode steps on decode workers,
+// - Keeps short-prompt-only traffic (`all prompts <= suffix`) co-located (`prefill = 0, decode = workers`),
+// - Splits `workers` into `(Np, Nd)` minimizing `max(prefill_ns / Np, decode_ns / Nd)` with ties toward fewer prefill workers.
+dg_v2_place :: (workers:int,slots:int,speedup_d:int,g:DgV2Geom,reqs:[]DgReq)->DgV2Place #export_c #effects(all) {
+    bad:DgV2Place;
+    if workers<2 || workers>DG_WORKERS || slots<1 || slots>DG_SLOTS || speedup_d<1 || speedup_d>8 ||
+       !dg_v2_geom_ok(g) || reqs.count<1 || reqs.count>DG_REQUESTS {
+        return bad;
+    }
+    for r:reqs {
+        if r.prompt<1 || r.prompt>DG_V2_MAX_PLACE_PROMPT || r.output<1 || r.output>DG_PLACE_OUTPUT {
+            return bad;
+        }
+    }
+    suffix:=dg_v2_suffix_tokens(g);
+    p_ns:=0;
+    suf_ns:=0;
+    dec_steps:=0;
+    for r:reqs {
+        pref_toks:=cb_max(0,r.prompt-suffix);
+        p_ns+=(cb_step_ns(pref_toks)*g.prefill_layers+g.total_layers-1)/g.total_layers;
+        suf_toks:=cb_min(r.prompt,suffix);
+        suf_ns+=cb_step_ns(suf_toks);
+        dec_steps+=(r.output+speedup_d-2)/speedup_d;
+    }
+    d_ns:=suf_ns+dec_steps*cb_step_ns(slots)/slots;
+    if p_ns==0 {
+        return DgV2Place.{
+            regime=DgV2Regime.colocated_short,
+            prefill=0,
+            decode=workers,
+            prefill_ns=0,
+            decode_ns=d_ns,
+            speedup_d=speedup_d
+        };
+    }
+    lo:=workers*p_ns/(p_ns+d_ns);
+    hi:=lo+1;
+    np:=lo;
+    if d_ns*lo<p_ns*(workers-hi) {np=hi;}
+    if d_ns==0 {np=workers-1;} // mutant: equivalent // d_ns >= suf_ns >= cb_step_ns(1) > 0 for all valid reqs
+    nd:=workers-np;
+    reg:=ifx np>nd then DgV2Regime.prefill_bound
+        else ifx nd>np then DgV2Regime.decode_bound
+        else DgV2Regime.balanced_xpyd;
+    return DgV2Place.{
+        regime=reg,
+        prefill=np,
+        decode=nd,
+        prefill_ns=p_ns,
+        decode_ns=d_ns,
+        speedup_d=speedup_d
+    };
+}
+
+#test "dg-split-v2 V4.1 geometry, S-2414 cutoff, ~1 KB/tok MLA layout, and >=40% HBM reduction" {
+    v41:=dg_v2_v41_geom();
+    #assert DG_V2_PROFILE=="dg-split-v2" && dg_v2_geom_ok(v41);
+    #assert v41.total_layers==40 && v41.prefill_layers==21 && v41.dspark_layers==3;
+    #assert v41.win_cap==128 && v41.head_dim==512 && v41.idx_dim==128 && v41.vocab==129280;
+    #assert dg_v2_suffix_tokens(v41)==2414;
+
+    // Boundary refusals on DgV2Geom
+    b:=v41;b.total_layers=21;#assert !dg_v2_geom_ok(b);
+    b=v41;b.total_layers=22;b.prefill_layers=21;#assert dg_v2_geom_ok(b);
+    b=v41;b.total_layers=64;#assert dg_v2_geom_ok(b);
+    b=v41;b.total_layers=65;#assert !dg_v2_geom_ok(b);
+    b=v41;b.prefill_layers=20;#assert !dg_v2_geom_ok(b);
+    b=v41;b.prefill_layers=39;#assert dg_v2_geom_ok(b);
+    b=v41;b.prefill_layers=40;#assert !dg_v2_geom_ok(b);
+    b=v41;b.dspark_layers= -1;#assert !dg_v2_geom_ok(b);
+    b=v41;b.dspark_layers=0;#assert dg_v2_geom_ok(b);
+    b=v41;b.dspark_layers=8;#assert dg_v2_geom_ok(b);
+    b=v41;b.dspark_layers=9;#assert !dg_v2_geom_ok(b);
+    b=v41;b.win_cap=1;#assert !dg_v2_geom_ok(b);
+    b=v41;b.win_cap=2;#assert dg_v2_geom_ok(b);
+    b=v41;b.win_cap=1024;#assert dg_v2_geom_ok(b);
+    b=v41;b.win_cap=1025;#assert !dg_v2_geom_ok(b);
+    b=v41;b.head_dim=0;#assert !dg_v2_geom_ok(b);
+    b=v41;b.head_dim=31;#assert !dg_v2_geom_ok(b);
+    b=v41;b.head_dim=32;#assert dg_v2_geom_ok(b);
+    b=v41;b.head_dim=63;#assert !dg_v2_geom_ok(b);
+    b=v41;b.head_dim=512;#assert dg_v2_geom_ok(b);
+    b=v41;b.head_dim=544;#assert !dg_v2_geom_ok(b);
+    b=v41;b.idx_dim=0;#assert !dg_v2_geom_ok(b);
+    b=v41;b.idx_dim=31;#assert !dg_v2_geom_ok(b);
+    b=v41;b.idx_dim=32;#assert dg_v2_geom_ok(b);
+    b=v41;b.idx_dim=63;#assert !dg_v2_geom_ok(b);
+    b=v41;b.idx_dim=256;#assert dg_v2_geom_ok(b);
+    b=v41;b.idx_dim=288;#assert !dg_v2_geom_ok(b);
+    b=v41;b.vocab=1;#assert !dg_v2_geom_ok(b);
+    b=v41;b.vocab=2;#assert dg_v2_geom_ok(b);
+    b=v41;b.vocab=1048576;#assert dg_v2_geom_ok(b);
+    b=v41;b.vocab=1048577;#assert !dg_v2_geom_ok(b);
+
+    // Layout at S = 4,096 -> prefix_cutoff = 1,682, frame_bytes = 356 (712 B/tok for [14,20] + 356 B/tok for [2,8])
+    #assert !dg_v2_layout(b,4096).ok;
+    #assert !dg_v2_layout(v41,2414).ok;
+    l2415:=dg_v2_layout(v41,2415);
+    #assert l2415.ok && l2415.prefix_cutoff==1 && l2415.frames_r2==0 && l2415.frames_r1==1 && l2415.mla_frames==2;
+    l4096:=dg_v2_layout(v41,4096);
+    #assert l4096.ok && l4096.suffix_tokens==2414 && l4096.prefix_cutoff==1682;
+    #assert l4096.frames_r2==841 && l4096.frames_r1==1682 && l4096.mla_frames==5046;
+    #assert l4096.frame_bytes==356 && l4096.mla_bytes==5046*356;
+    #assert l4096.carry_bytes==8192 && l4096.win_bytes==21*128*528 && l4096.suffix_bytes==2414*4;
+    #assert l4096.payload_bytes==l4096.mla_bytes+l4096.carry_bytes+l4096.win_bytes+l4096.suffix_bytes;
+    #assert l4096.total_bytes==192+l4096.payload_bytes;
+    #assert dg_v2_layout(v41,1048576).ok && !dg_v2_layout(v41,1048577).ok;
+
+    // HBM footprint reduction plan (>= 40% prefill worker HBM savings)
+    hp:=dg_v2_hbm_plan(v41,1059061760,1059061760,12800000000,4500000000);
+    #assert hp.ok && hp.saved_pct>=40 && hp.meets_40pct_gate;
+    #assert hp.colocated_bytes==1059061760+1059061760+40*12800000000+3*4500000000;
+    #assert hp.prefill_l20_bytes==1059061760+21*12800000000;
+    #assert hp.saved_bytes==hp.colocated_bytes-hp.prefill_l20_bytes;
+    // Exact 40% threshold boundary: colocated = 100, prefill = 60 -> saved = 40 (meets), prefill = 61 -> saved = 39 (fails)
+    g22:=DgV2Geom.{total_layers=35,prefill_layers=21,dspark_layers=0,win_cap=2,head_dim=32,idx_dim=32,vocab=16};
+    // embed=18, head=2, layer=2 -> coloc = 18+2+70 = 90? Wait: make coloc = 100: embed=18, head=12, total=35*2=70 -> coloc=100, pref=18+42=60 -> saved=40!
+    hp40:=dg_v2_hbm_plan(g22,18,12,2,0);
+    #assert hp40.ok && hp40.colocated_bytes==100 && hp40.prefill_l20_bytes==60 && hp40.saved_bytes==40 && hp40.saved_pct==40 && hp40.meets_40pct_gate;
+    hp39:=dg_v2_hbm_plan(g22,19,11,2,0);
+    #assert hp39.ok && hp39.colocated_bytes==100 && hp39.prefill_l20_bytes==61 && hp39.saved_bytes==39 && hp39.saved_pct==39 && !hp39.meets_40pct_gate;
+    g40_0:=DgV2Geom.{total_layers=40,prefill_layers=21,dspark_layers=0,win_cap=2,head_dim=32,idx_dim=32,vocab=16};
+    hp57:=dg_v2_hbm_plan(g40_0,1,20,2,0);
+    #assert hp57.ok && hp57.colocated_bytes==101 && hp57.saved_bytes==58 && hp57.saved_pct==57 && hp57.meets_40pct_gate;
+    hp399:=dg_v2_hbm_plan(g40_0,181,19,20,0);
+    #assert hp399.ok && hp399.colocated_bytes==1000 && hp399.saved_bytes==399 && hp399.saved_pct==39 && !hp399.meets_40pct_gate;
+    #assert !dg_v2_hbm_plan(b,10,10,10,0).ok;
+    #assert !dg_v2_hbm_plan(v41,0,10,10,0).ok && !dg_v2_hbm_plan(v41,10,0,10,0).ok;
+    #assert !dg_v2_hbm_plan(v41,10,10,0,0).ok && !dg_v2_hbm_plan(v41,10,10,10,-1).ok;
+    #assert dg_v2_hbm_plan(v41,1,1,1,0).ok;
+
+    sb4:[8]u8;
+    dg_v2_put_s32(sb4[..],2,0x12345678);
+    #assert sb4[0]==0 && sb4[1]==0 && sb4[2]==0x78 && sb4[3]==0x56 && sb4[4]==0x34 && sb4[5]==0x12 && sb4[6]==0;
+    #assert dg_v2_get_s32(sb4[..],2)==0x12345678;
+    dg_v2_put_s32(sb4[..],2,-0x12345678);
+    #assert dg_v2_get_s32(sb4[..],2)== -0x12345678;
+}
+
+#test "dg-split-v2 pack, receive, SHA-256 + dg_sum integrity, and every refusal path" {
+    // Compact geometry: total_layers=23, prefill_layers=21, win_cap=2 -> suffix = 2*1 + 1 = 3!
+    g:=DgV2Geom.{total_layers=23,prefill_layers=21,dspark_layers=1,win_cap=2,head_dim=32,idx_dim=32,vocab=64};
+    #assert dg_v2_suffix_tokens(g)==3;
+    ex:=DgV2Expect.{
+        weights_sha256=[4]u64.[0x0102030405060708,0x1112131415161718,0x2122232425262728,0x3132333435363738],
+        salt_id=0xfeedfacecafebeef,
+        request_id=424242,
+        prompt_tokens=7
+    };
+    lay:=dg_v2_layout(g,7);
+    // cutoff = 7 - 3 = 4 -> frames_r2 = 2, frames_r1 = 4, mla_frames = 12, frame_bytes = 16+2+16+1 = 35
+    #assert lay.ok && lay.prefix_cutoff==4 && lay.mla_frames==12 && lay.frame_bytes==35 && lay.mla_bytes==420;
+    #assert lay.carry_bytes==512 && lay.win_bytes==21*2*33 && lay.suffix_bytes==12;
+
+    mla:[420]u8;carry:[512]u8;win:[1386]u8;suf:=[3]s32.[15,0,63];
+    for i:0..<420 {mla[i]=cast,trunc(u8)(i*7+3);}
+    for i:0..<512 {carry[i]=cast,trunc(u8)(i*11+5);}
+    for i:0..<1386 {win[i]=cast,trunc(u8)(i*13+9);}
+
+    wire:[2600]u8;
+    n:=dg_v2_pack(g,ex,7,8,9,mla[..],carry[..],win[..],suf[..],wire[..]);
+    #assert n==lay.total_bytes && n==192+420+512+1386+12;
+    #assert dg_v2_get_u64(wire[..],160)==cast(u64)0x0234419ba7ea2bb1;
+    #assert dg_v2_get_u64(wire[..],168)==cast(u64)0x7c6eab59b14b2c98;
+    #assert dg_v2_get_u64(wire[..],176)==cast(u64)0xb2aed245e5e06a7e;
+    #assert dg_v2_get_u64(wire[..],184)==cast(u64)0xd4f6e8d5f469e4e3;
+    #assert dg_v2_check(g,ex,wire[0..<n])==DgV2Refusal.none;
+
+    // Exact buffer size accepted; 1 byte too small refused by pack
+    #assert dg_v2_pack(g,ex,7,8,9,mla[..],carry[..],win[..],suf[..],wire[0..<n-1])== -1;
+    #assert dg_v2_pack(g,ex,7,8,9,mla[..],carry[..],win[..],suf[..],wire[0..<n])==n;
+    #assert dg_v2_pack(g,ex,7,8,9,mla[0..<419],carry[..],win[..],suf[..],wire[..])== -1;
+    #assert dg_v2_pack(g,ex,7,8,9,mla[..],carry[0..<511],win[..],suf[..],wire[..])== -1;
+    #assert dg_v2_pack(g,ex,7,8,9,mla[..],carry[..],win[0..<1385],suf[..],wire[..])== -1;
+    #assert dg_v2_pack(g,ex,7,8,9,mla[..],carry[..],win[..],suf[0..<2],wire[..])== -1;
+    bad_s:=suf;bad_s[0]= -1;#assert dg_v2_pack(g,ex,7,8,9,mla[..],carry[..],win[..],bad_s[..],wire[..])== -1;
+    bad_s=suf;bad_s[1]= -1;#assert dg_v2_pack(g,ex,7,8,9,mla[..],carry[..],win[..],bad_s[..],wire[..])== -1;
+    bad_s=suf;bad_s[2]=64;#assert dg_v2_pack(g,ex,7,8,9,mla[..],carry[..],win[..],bad_s[..],wire[..])== -1;
+
+    // Engram history cutoff=1 and cutoff=2 and cutoff=3 boundaries
+    ex1:=ex;ex1.prompt_tokens=4;l1:=dg_v2_layout(g,4);
+    mla1:[70]u8;
+    #assert dg_v2_pack(g,ex1,0,-1,-1,mla1[..],carry[..],win[..],suf[..],wire[..])==l1.total_bytes;
+    #assert dg_v2_pack(g,ex1,63,-1,-1,mla1[..],carry[..],win[..],suf[..],wire[..])==l1.total_bytes;
+    #assert dg_v2_pack(g,ex1,-1,-1,-1,mla1[..],carry[..],win[..],suf[..],wire[..])== -1;
+    #assert dg_v2_pack(g,ex1,64,-1,-1,mla1[..],carry[..],win[..],suf[..],wire[..])== -1;
+    #assert dg_v2_pack(g,ex1,5,0,-1,mla1[..],carry[..],win[..],suf[..],wire[..])== -1;
+    #assert dg_v2_pack(g,ex1,5,-1,0,mla1[..],carry[..],win[..],suf[..],wire[..])== -1;
+
+    ex2:=ex;ex2.prompt_tokens=5;l2:=dg_v2_layout(g,5);
+    mla2:[210]u8;
+    #assert dg_v2_pack(g,ex2,5,0,-1,mla2[..],carry[..],win[..],suf[..],wire[..])==l2.total_bytes;
+    #assert dg_v2_pack(g,ex2,5,63,-1,mla2[..],carry[..],win[..],suf[..],wire[..])==l2.total_bytes;
+    #assert dg_v2_pack(g,ex2,5,-1,-1,mla2[..],carry[..],win[..],suf[..],wire[..])== -1;
+    #assert dg_v2_pack(g,ex2,5,64,-1,mla2[..],carry[..],win[..],suf[..],wire[..])== -1;
+    #assert dg_v2_pack(g,ex2,5,4,0,mla2[..],carry[..],win[..],suf[..],wire[..])== -1;
+
+    ex3:=ex;ex3.prompt_tokens=6;l3:=dg_v2_layout(g,6);
+    mla3:[280]u8;
+    #assert dg_v2_pack(g,ex3,5,4,0,mla3[..],carry[..],win[..],suf[..],wire[..])==l3.total_bytes;
+    #assert dg_v2_pack(g,ex3,5,4,63,mla3[..],carry[..],win[..],suf[..],wire[..])==l3.total_bytes;
+    #assert dg_v2_pack(g,ex3,5,4,-1,mla3[..],carry[..],win[..],suf[..],wire[..])== -1;
+    #assert dg_v2_pack(g,ex3,5,4,64,mla3[..],carry[..],win[..],suf[..],wire[..])== -1;
+
+    ex0:=ex;ex0.prompt_tokens=3;
+    #assert dg_v2_pack(g,ex0,5,-1,-1,mla1[..],carry[..],win[..],suf[..],wire[..])== -1;
+
+    // Re-pack valid cutoff=4 snapshot and verify bit-for-bit receive + room refusals
+    n=dg_v2_pack(g,ex,7,8,9,mla[..],carry[..],win[..],suf[..],wire[..]);
+    omla:[420]u8;ocarry:[512]u8;owin:[1386]u8;osuf:[3]s32;oeg:[3]s32;
+    rec:=dg_v2_receive(g,ex,wire[0..<n],omla[..],ocarry[..],owin[..],osuf[..],oeg[..]);
+    #assert rec.refusal==DgV2Refusal.none && rec.prefix_cutoff==4 && rec.suffix_tokens==3 && rec.mla_frames==12 && rec.bytes==n;
+    for i:0..<420 {#assert omla[i]==mla[i];}
+    for i:0..<512 {#assert ocarry[i]==carry[i];}
+    for i:0..<1386 {#assert owin[i]==win[i];}
+    #assert osuf[0]==15 && osuf[1]==0 && osuf[2]==63;
+    #assert oeg[0]==7 && oeg[1]==8 && oeg[2]==9;
+
+    #assert dg_v2_receive(g,ex,wire[0..<n],omla[0..<419],ocarry[..],owin[..],osuf[..],oeg[..]).refusal==DgV2Refusal.room;
+    #assert dg_v2_receive(g,ex,wire[0..<n],omla[..],ocarry[0..<511],owin[..],osuf[..],oeg[..]).refusal==DgV2Refusal.room;
+    #assert dg_v2_receive(g,ex,wire[0..<n],omla[..],ocarry[..],owin[0..<1385],osuf[..],oeg[..]).refusal==DgV2Refusal.room;
+    #assert dg_v2_receive(g,ex,wire[0..<n],omla[..],ocarry[..],owin[..],osuf[0..<2],oeg[..]).refusal==DgV2Refusal.room;
+    #assert dg_v2_receive(g,ex,wire[0..<n],omla[..],ocarry[..],owin[..],osuf[..],oeg[0..<2]).refusal==DgV2Refusal.room;
+
+    // Exercise every DgV2Refusal code independently (in-place flip+restore to keep traversal minimal)
+    bad_g:=g;bad_g.total_layers=10;
+    #assert dg_v2_check(bad_g,ex,wire[0..<n])==DgV2Refusal.geometry;
+    #assert dg_v2_check(g,ex,wire[0..<191])==DgV2Refusal.partial;
+    #assert dg_v2_check(g,ex,wire[0..<n-1])==DgV2Refusal.partial;
+    #assert dg_v2_check(g,ex,wire[0..<n+1])==DgV2Refusal.excess;
+
+    wire[0]^=1;
+    #assert dg_v2_check(g,ex,wire[0..<192])==DgV2Refusal.magic;
+    #assert dg_v2_check(g,ex,wire[0..<n])==DgV2Refusal.magic;
+    wire[0]^=1;
+
+    dg_v2_put_u64(wire[..],8,1);#assert dg_v2_check(g,ex,wire[0..<n])==DgV2Refusal.version;dg_v2_put_u64(wire[..],8,2);
+    for w_i:0..<4 {
+        ex_w:=ex;ex_w.weights_sha256[w_i]^=1;
+        #assert dg_v2_check(g,ex_w,wire[0..<n])==DgV2Refusal.weights;
+    }
+    ex_t:=ex;ex_t.salt_id^=1;#assert dg_v2_check(g,ex_t,wire[0..<n])==DgV2Refusal.tenant;
+    for gf:0..<5 {
+        saved_gf:=dg_v2_get_u64(wire[..],8*(10+gf));
+        dg_v2_put_u64(wire[..],8*(10+gf),999);
+        #assert dg_v2_check(g,ex,wire[0..<n])==DgV2Refusal.geometry;
+        dg_v2_put_u64(wire[..],8*(10+gf),saved_gf);
+    }
+    ex_r:=ex;ex_r.request_id+=1;#assert dg_v2_check(g,ex_r,wire[0..<n])==DgV2Refusal.request;
+    ex_p:=ex;ex_p.prompt_tokens=8;#assert dg_v2_check(g,ex_p,wire[0..<n])==DgV2Refusal.request;
+
+    // Cutoff mismatch, prompt<=suffix cutoff refusal, engram refusal (eg0, eg1, eg2), frames/payload mismatch
+    saved_w:=dg_v2_get_u64(wire[..],8*9);dg_v2_put_u64(wire[..],8*9,3);#assert dg_v2_check(g,ex,wire[0..<n])==DgV2Refusal.cutoff;dg_v2_put_u64(wire[..],8*9,saved_w);
+    saved_w=dg_v2_get_u64(wire[..],8*8);dg_v2_put_u64(wire[..],8*8,3);ex_s3:=ex;ex_s3.prompt_tokens=3;
+    #assert dg_v2_check(g,ex_s3,wire[0..<n])==DgV2Refusal.cutoff;dg_v2_put_u64(wire[..],8*8,saved_w);
+    for egi:16..<19 {
+        saved_w=dg_v2_get_u64(wire[..],8*egi);dg_v2_put_u64(wire[..],8*egi,64);
+        #assert dg_v2_check(g,ex,wire[0..<n])==DgV2Refusal.engram;dg_v2_put_u64(wire[..],8*egi,saved_w);
+    }
+    saved_w=dg_v2_get_u64(wire[..],8*15);dg_v2_put_u64(wire[..],8*15,11);#assert dg_v2_check(g,ex,wire[0..<n])==DgV2Refusal.frames;dg_v2_put_u64(wire[..],8*15,saved_w);
+    saved_w=dg_v2_get_u64(wire[..],8*19);dg_v2_put_u64(wire[..],8*19,99);#assert dg_v2_check(g,ex,wire[0..<n])==DgV2Refusal.frames;dg_v2_put_u64(wire[..],8*19,saved_w);
+
+    // 1-bit flip in each signature word and in payload -> checksum refusal
+    for sw:0..<4 {
+        wire[160+8*sw]^=1;
+        #assert dg_v2_check(g,ex,wire[0..<n])==DgV2Refusal.checksum;
+        wire[160+8*sw]^=1;
+    }
+    wire[250]^=0x80;
+    #assert dg_v2_receive(g,ex,wire[0..<n],omla[..],ocarry[..],owin[..],osuf[..],oeg[..]).refusal==DgV2Refusal.checksum;
+    wire[250]^=0x80;
+
+    // Re-signed header+payload with out-of-range suffix token at k=0 (-1) and k=1 (64) -> refused as request!
+    s_off:=192+lay.mla_bytes+lay.carry_bytes+lay.win_bytes;
+    for k_bad:0..<2 {
+        bad_tid:=ifx k_bad==0 then cast(s32)-1 else cast(s32)64;
+        orig_tid:=dg_v2_get_s32(wire[..],s_off+4*k_bad);
+        dg_v2_put_s32(wire[..],s_off+4*k_bad,bad_tid);
+        hw20:[20]u64;for k:0..<20 {hw20[k]=dg_v2_get_u64(wire[..],8*k);}
+        sig4:[4]u64;dg_v2_integrity(hw20[..],wire[..],n,sig4[..]);
+        orig_sig:[4]u64;for k:0..<4 {orig_sig[k]=dg_v2_get_u64(wire[..],160+8*k);dg_v2_put_u64(wire[..],160+8*k,sig4[k]);}
+        #assert dg_v2_check(g,ex,wire[0..<n])==DgV2Refusal.request;
+        dg_v2_put_s32(wire[..],s_off+4*k_bad,orig_tid);
+        for k:0..<4 {dg_v2_put_u64(wire[..],160+8*k,orig_sig[k]);}
+    }
+    #assert dg_v2_check(g,ex,wire[0..<n])==DgV2Refusal.none;
+}
+
+#test "dg-split-v2 xPyD placement regimes, Little's Law 1/d DSpark speedup, and bounds" {
+    v41:=dg_v2_v41_geom();
+    // Short traffic (all prompts <= 2,414, including prompt=1, output=1): stays colocated_short
+    one_q:=[1]DgReq.[DgReq.{prompt=1,output=1}];
+    p1:=dg_v2_place(4,16,1,v41,one_q[..]);
+    #assert p1.regime==DgV2Regime.colocated_short && p1.prefill==0 && p1.decode==4 && p1.prefill_ns==0 && p1.decode_ns==cb_step_ns(1);
+    short_q:=[2]DgReq.[DgReq.{prompt=2414,output=64},DgReq.{prompt=1024,output=64}];
+    ps:=dg_v2_place(4,16,4,v41,short_q[..]);
+    #assert ps.regime==DgV2Regime.colocated_short && ps.prefill==0 && ps.decode==4 && ps.prefill_ns==0 && ps.speedup_d==4;
+
+    // Hand-computed ceiling & Little's Law 1/d boundary checks:
+    // g23 (total=23, prefill=21, win=2 -> suffix=3), prompt=18 (pref_toks=15):
+    // cb_step_ns(15)*21 = 38221020*21 = 802641420 = 23*34897453 + 1 -> ceil = 34897454!
+    g23:=DgV2Geom.{total_layers=23,prefill_layers=21,dspark_layers=1,win_cap=2,head_dim=32,idx_dim=32,vocab=64};
+    hc6:=[1]DgReq.[DgReq.{prompt=18,output=6}];
+    ph6:=dg_v2_place(4,4,5,g23,hc6[..]);
+    #assert ph6.prefill_ns==34897454 && ph6.decode_ns==cb_step_ns(3)+cb_step_ns(4)/4;
+    hc7:=[1]DgReq.[DgReq.{prompt=18,output=7}];
+    ph7:=dg_v2_place(4,4,5,g23,hc7[..]);
+    #assert ph7.prefill_ns==34897454 && ph7.decode_ns==cb_step_ns(3)+2*cb_step_ns(4)/4;
+
+    // Exact tie: g42 (total=42, prefill=21, win=2 -> suffix=22), prompt=44 (pref=22, suf=22), output=1:
+    // decode_ns = 2 * prefill_ns -> on 4 workers, 1P3D ties 2P2D at load p_ns, tie goes to 1P3D!
+    g42:=DgV2Geom.{total_layers=42,prefill_layers=21,dspark_layers=0,win_cap=2,head_dim=32,idx_dim=32,vocab=64};
+    tie_q:=[1]DgReq.[DgReq.{prompt=44,output=1}];
+    ptie:=dg_v2_place(4,1,1,g42,tie_q[..]);
+    #assert ptie.decode_ns==2*ptie.prefill_ns && ptie.prefill==1 && ptie.decode==3 && ptie.regime==DgV2Regime.decode_bound;
+
+    // Long prompt prefill-heavy regime (S = 32,768 > 2,414, short output = 8, DSpark d = 4)
+    long_q:=[4]DgReq.[
+        DgReq.{prompt=32768,output=8},DgReq.{prompt=32768,output=8},
+        DgReq.{prompt=32768,output=8},DgReq.{prompt=32768,output=8}
+    ];
+    pl:=dg_v2_place(4,16,4,v41,long_q[..]);
+    #assert pl.regime==DgV2Regime.prefill_bound && pl.prefill==3 && pl.decode==1 && pl.prefill_ns>pl.decode_ns;
+
+    // Decode-heavy regime (S = 2,600, long output = 16,384): d=1 vs DSpark d=5 Little's Law speedup!
+    dec_q:=[2]DgReq.[DgReq.{prompt=2600,output=16384},DgReq.{prompt=2600,output=16384}];
+    pd1:=dg_v2_place(4,16,1,v41,dec_q[..]);
+    pd5:=dg_v2_place(4,16,5,v41,dec_q[..]);
+    #assert pd1.regime==DgV2Regime.decode_bound && pd1.prefill==1 && pd1.decode==3;
+    #assert pd5.decode_ns<pd1.decode_ns && pd5.speedup_d==5;
+
+    // Balanced 2P2D regime on 4 workers
+    bal_q:=[2]DgReq.[DgReq.{prompt=8000,output=256},DgReq.{prompt=8000,output=256}];
+    pb:=dg_v2_place(4,8,2,v41,bal_q[..]);
+    #assert pb.regime==DgV2Regime.balanced_xpyd && pb.prefill==2 && pb.decode==2;
+
+    // Bounds checks
+    #assert dg_v2_place(1,16,1,v41,long_q[..]).regime==DgV2Regime.invalid;
+    #assert dg_v2_place(8,16,1,v41,long_q[..]).prefill>0;
+    #assert dg_v2_place(9,16,1,v41,long_q[..]).regime==DgV2Regime.invalid;
+    #assert dg_v2_place(4,0,1,v41,long_q[..]).regime==DgV2Regime.invalid;
+    #assert dg_v2_place(4,17,1,v41,long_q[..]).regime==DgV2Regime.invalid;
+    #assert dg_v2_place(4,16,0,v41,long_q[..]).regime==DgV2Regime.invalid;
+    #assert dg_v2_place(4,16,8,v41,long_q[..]).prefill>0;
+    #assert dg_v2_place(4,16,9,v41,long_q[..]).regime==DgV2Regime.invalid;
+    bad_g:=v41;bad_g.total_layers=10;
+    #assert dg_v2_place(4,16,1,bad_g,long_q[..]).regime==DgV2Regime.invalid;
+    #assert dg_v2_place(4,16,1,v41,long_q[0..<0]).regime==DgV2Regime.invalid;
+    many:[65]DgReq;for i:0..<65 {many[i]=long_q[0];}
+    #assert dg_v2_place(4,16,1,v41,many[0..<64]).prefill>0 && dg_v2_place(4,16,1,v41,many[..]).regime==DgV2Regime.invalid;
+    rq:=long_q[0];
+    x:=[1]DgReq.[rq];x[0].prompt=0;#assert dg_v2_place(4,16,1,v41,x[..]).regime==DgV2Regime.invalid;
+    x=[1]DgReq.[rq];x[0].prompt=65536;#assert dg_v2_place(4,16,1,v41,x[..]).prefill>0;
+    x=[1]DgReq.[rq];x[0].prompt=65537;#assert dg_v2_place(4,16,1,v41,x[..]).regime==DgV2Regime.invalid;
+    x=[1]DgReq.[rq];x[0].output=0;#assert dg_v2_place(4,16,1,v41,x[..]).regime==DgV2Regime.invalid;
+    x=[1]DgReq.[rq];x[0].output=65536;#assert dg_v2_place(4,16,1,v41,x[..]).prefill>0;
+    x=[1]DgReq.[rq];x[0].output=65537;#assert dg_v2_place(4,16,1,v41,x[..]).regime==DgV2Regime.invalid;
+}
+
+#forall "dg-split-v2 placement equals brute-force min-max worker load across random traffic" seed:0..<120 #steps 40000000 {
+    g:=DgV2Geom.{total_layers=40,prefill_layers=21,dspark_layers=3,win_cap=128,head_dim=512,idx_dim=128,vocab=129280};
+    w0:=bn_bits(cast(u64)seed,0);
+    workers:=2+cast(int)(w0%7);
+    slots:=1+cast(int)((w0>>8)%16);
+    spd:=1+cast(int)((w0>>16)%8);
+    nreq:=1+cast(int)((w0>>24)%8);
+    reqs:[8]DgReq;
+    for i:0..<nreq {
+        wi:=bn_bits(cast(u64)seed,cast(u64)(i+1));
+        reqs[i]=DgReq.{
+            prompt=1+cast(int)(wi%16384),
+            output=1+cast(int)((wi>>16)%2048)
+        };
+    }
+    got:=dg_v2_place(workers,slots,spd,g,reqs[0..<nreq]);
+    if got.prefill_ns==0 {
+        #assert got.regime==DgV2Regime.colocated_short && got.prefill==0 && got.decode==workers;
+    } else {
+        best_p:=1;
+        for cand:2..<workers {
+            // Compare max(a/cand, b/(W-cand)) vs max(a/best_p, b/(W-best_p)) cleanly in f64 (values < 10^13 < 2^53)
+            cur_load:=f64(got.prefill_ns)/f64(cand);
+            cur_dec:=f64(got.decode_ns)/f64(workers-cand);
+            if cur_dec>cur_load {cur_load=cur_dec;}
+            best_load:=f64(got.prefill_ns)/f64(best_p);
+            best_dec:=f64(got.decode_ns)/f64(workers-best_p);
+            if best_dec>best_load {best_load=best_dec;}
+            if cur_load+1.0e-7<best_load {best_p=cand;}
+        }
+        #assert got.prefill==best_p && got.decode==workers-best_p;
+    }
 }

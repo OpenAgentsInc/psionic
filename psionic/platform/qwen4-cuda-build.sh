@@ -425,6 +425,7 @@ else
 #load "$repo/psionic/lib/http-guard.coax";
 #load "$repo/psionic/lib/cache-security.coax";
 #load "$repo/psionic/lib/l3-cache.coax";
+#load "$repo/psionic/lib/vision-cache.coax";
 EOF
 
   "$coax" c "$bundle_src" "${coax_pkg[@]}" --release --library --header "$out/obj/qwen4-coax-bundle.h" > "$out/obj/qwen4-coax-bundle.c"

@@ -33,9 +33,28 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
-#elif defined(_OPENMP)
+#else
+#ifndef _WIN32
+#include <pthread.h>
+#endif
+#if defined(_OPENMP)
 #include <omp.h>
 #endif
+#endif
+
+#if defined(QWEN4_HAS_COAX_BUNDLE)
+#include "qwen4-coax-bundle.h"
+#endif
+
+static volatile uint64_t g_q4v_encode_count = 0;
+
+uint64_t qwen4_vision_encode_count(void) {
+#if defined(_MSC_VER)
+    return g_q4v_encode_count;
+#else
+    return __atomic_load_n(&g_q4v_encode_count, __ATOMIC_RELAXED);
+#endif
+}
 
 #define Q4V_INT32_MAX      2147483647LL
 #define Q4V_MAX_MEM_BYTES  1125899906842624LL
@@ -2465,6 +2484,39 @@ int qwen4_vision_init(const Qwen4MMProj *mm,
 #ifdef __APPLE__
     enc->backend_ctx = q4v_metal_init(enc->weight_arena, enc->weight_arena_bytes);
 #endif
+    {
+#if defined(QWEN4_HAS_COAX_BUNDLE)
+        size_t head_b = enc->weight_arena_bytes < (4u * 1024u * 1024u) ? enc->weight_arena_bytes : (4u * 1024u * 1024u);
+        size_t tail_b = enc->weight_arena_bytes < (1024u * 1024u) ? enc->weight_arena_bytes : (1024u * 1024u);
+        const char *tail_p = ((const char *)enc->weight_arena) + (enc->weight_arena_bytes - tail_b);
+        coax_t_S_Digest d0 = S_hash((coax_string){ (const char *)&enc->hp, (int64_t)sizeof(enc->hp) });
+        coax_t_S_Digest d1 = S_hash((coax_string){ (const char *)enc->weight_arena, (int64_t)head_b });
+        coax_t_S_Digest d2 = S_hash((coax_string){ tail_p, (int64_t)tail_b });
+        uint32_t comb[24];
+        for (int k = 0; k < 8; k++) {
+            comb[k]      = d0.words.e[k];
+            comb[8 + k]  = d1.words.e[k];
+            comb[16 + k] = d2.words.e[k];
+        }
+        coax_t_S_Digest df = S_hash((coax_string){ (const char *)comb, (int64_t)sizeof(comb) });
+        for (int k = 0; k < 8; k++) {
+            uint32_t w = df.words.e[k];
+            enc->mmproj_sha256[4 * k + 0] = (uint8_t)(w >> 24);
+            enc->mmproj_sha256[4 * k + 1] = (uint8_t)(w >> 16);
+            enc->mmproj_sha256[4 * k + 2] = (uint8_t)(w >> 8);
+            enc->mmproj_sha256[4 * k + 3] = (uint8_t)w;
+        }
+#else
+        uint64_t h0 = 0x6a09e667f3bcc908ULL ^ (uint64_t)enc->weight_arena_bytes;
+        const uint8_t *ab = (const uint8_t *)enc->weight_arena;
+        size_t lim = enc->weight_arena_bytes < 65536u ? enc->weight_arena_bytes : 65536u;
+        for (size_t bi = 0; bi < lim; bi++) h0 = (h0 * 1099511628211ULL) ^ (uint64_t)ab[bi];
+        for (int k = 0; k < 4; k++) {
+            uint64_t wk = h0 + (uint64_t)k * 0x9e3779b97f4a7c15ULL;
+            memcpy(enc->mmproj_sha256 + k * 8, &wk, 8);
+        }
+#endif
+    }
     return QWEN4_VISION_OK;
 }
 
@@ -3510,6 +3562,11 @@ int qwen4_vision_encode_planar_f32(const Qwen4VisionEncoder *enc,
     }
 
     if (out_n_vis_tokens) *out_n_vis_tokens = total_vis_tokens;
+#if defined(_MSC_VER)
+    g_q4v_encode_count++;
+#else
+    __atomic_fetch_add(&g_q4v_encode_count, 1ULL, __ATOMIC_RELAXED);
+#endif
     return QWEN4_VISION_OK;
 }
 
@@ -3629,3 +3686,147 @@ int qwen4_vision_encode_image(const Qwen4VisionEncoder *enc,
     qwen4_image_free(&img);
     return rc;
 }
+
+/* ---- Dedicated EPD (`Encoder -> Prefill -> Decode`) Worker Queue (#1199) ---- */
+
+#ifndef _WIN32
+typedef struct Q4vEncodeJob {
+    struct Q4vEncodeJob *next;
+    const uint8_t       *rgb;
+    int                  width;
+    int                  height;
+    int64_t              min_pixels;
+    int64_t              max_pixels;
+    float              **out_embd;
+    Qwen4VisionGrid     *out_grid;
+    char                *err;
+    size_t               err_bytes;
+    int                  rc;
+    int                  done;
+    pthread_cond_t       done_cv;
+} Q4vEncodeJob;
+
+struct Qwen4VisionWorker {
+    const Qwen4VisionEncoder *enc;
+    pthread_t                 thread;
+    pthread_mutex_t           mu;
+    pthread_cond_t            cv;
+    Q4vEncodeJob             *head;
+    Q4vEncodeJob             *tail;
+    int                       stop;
+};
+
+static void *q4v_worker_loop(void *arg) {
+    Qwen4VisionWorker *wk = (Qwen4VisionWorker *)arg;
+    for (;;) {
+        pthread_mutex_lock(&wk->mu);
+        while (!wk->stop && !wk->head) {
+            pthread_cond_wait(&wk->cv, &wk->mu);
+        }
+        if (wk->stop && !wk->head) {
+            pthread_mutex_unlock(&wk->mu);
+            break;
+        }
+        Q4vEncodeJob *job = wk->head;
+        wk->head = job->next;
+        if (!wk->head) wk->tail = NULL;
+        pthread_mutex_unlock(&wk->mu);
+
+        int rc = qwen4_vision_encode_rgb(wk->enc, job->rgb, job->width, job->height,
+                                         job->min_pixels, job->max_pixels,
+                                         job->out_embd, job->out_grid,
+                                         job->err, job->err_bytes);
+
+        pthread_mutex_lock(&wk->mu);
+        job->rc = rc;
+        job->done = 1;
+        pthread_cond_signal(&job->done_cv);
+        pthread_mutex_unlock(&wk->mu);
+    }
+    return NULL;
+}
+
+Qwen4VisionWorker *qwen4_vision_worker_create(const Qwen4VisionEncoder *enc) {
+    if (!enc || !enc->weight_arena) return NULL;
+    Qwen4VisionWorker *wk = (Qwen4VisionWorker *)calloc(1, sizeof(*wk));
+    if (!wk) return NULL;
+    wk->enc = enc;
+    pthread_mutex_init(&wk->mu, NULL);
+    pthread_cond_init(&wk->cv, NULL);
+    if (pthread_create(&wk->thread, NULL, q4v_worker_loop, wk) != 0) {
+        pthread_cond_destroy(&wk->cv);
+        pthread_mutex_destroy(&wk->mu);
+        free(wk);
+        return NULL;
+    }
+    return wk;
+}
+
+void qwen4_vision_worker_destroy(Qwen4VisionWorker *wk) {
+    if (!wk) return;
+    pthread_mutex_lock(&wk->mu);
+    wk->stop = 1;
+    pthread_cond_broadcast(&wk->cv);
+    pthread_mutex_unlock(&wk->mu);
+    pthread_join(wk->thread, NULL);
+    pthread_cond_destroy(&wk->cv);
+    pthread_mutex_destroy(&wk->mu);
+    free(wk);
+}
+
+int qwen4_vision_worker_encode_rgb(Qwen4VisionWorker *wk,
+                                   const uint8_t *rgb,
+                                   int width,
+                                   int height,
+                                   int64_t min_pixels,
+                                   int64_t max_pixels,
+                                   float **out_embd,
+                                   Qwen4VisionGrid *out_grid,
+                                   char *err,
+                                   size_t err_bytes) {
+    if (!wk) {
+        return qwen4_vision_encode_rgb(NULL, rgb, width, height,
+                                       min_pixels, max_pixels, out_embd, out_grid, err, err_bytes);
+    }
+    Q4vEncodeJob job;
+    memset(&job, 0, sizeof(job));
+    job.rgb = rgb;
+    job.width = width;
+    job.height = height;
+    job.min_pixels = min_pixels;
+    job.max_pixels = max_pixels;
+    job.out_embd = out_embd;
+    job.out_grid = out_grid;
+    job.err = err;
+    job.err_bytes = err_bytes;
+    pthread_cond_init(&job.done_cv, NULL);
+
+    pthread_mutex_lock(&wk->mu);
+    if (wk->tail) wk->tail->next = &job;
+    else wk->head = &job;
+    wk->tail = &job;
+    pthread_cond_signal(&wk->cv);
+    while (!job.done) {
+        pthread_cond_wait(&job.done_cv, &wk->mu);
+    }
+    pthread_mutex_unlock(&wk->mu);
+
+    pthread_cond_destroy(&job.done_cv);
+    return job.rc;
+}
+#else
+struct Qwen4VisionWorker { const Qwen4VisionEncoder *enc; };
+Qwen4VisionWorker *qwen4_vision_worker_create(const Qwen4VisionEncoder *enc) {
+    if (!enc) return NULL;
+    Qwen4VisionWorker *wk = (Qwen4VisionWorker *)calloc(1, sizeof(*wk));
+    if (wk) wk->enc = enc;
+    return wk;
+}
+void qwen4_vision_worker_destroy(Qwen4VisionWorker *wk) { free(wk); }
+int qwen4_vision_worker_encode_rgb(Qwen4VisionWorker *wk, const uint8_t *rgb, int width, int height,
+                                   int64_t min_pixels, int64_t max_pixels, float **out_embd,
+                                   Qwen4VisionGrid *out_grid, char *err, size_t err_bytes) {
+    return qwen4_vision_encode_rgb(wk ? wk->enc : NULL, rgb, width, height,
+                                   min_pixels, max_pixels, out_embd, out_grid, err, err_bytes);
+}
+#endif

@@ -3,7 +3,7 @@
 // `pq-sha256-kernels.coax` (Metal 4 & CUDA).
 //
 // Differential-checked bit-for-bit against `slh_dsa-kernel.coax` and `shrincs.coax`.
-#load "pq-sha256-kernels.coax";
+#load "pq-top128-commit.coax";
 #load "@coax/crypto/shrincs.coax";
 #authority;
 
@@ -16,29 +16,6 @@ PQP_SLH_HT_HEIGHT :: 9;
 PQP_SLH_HT_LEAVES_PER_TREE :: 512;
 PQP_SLH_HT_TOTAL_LEAVES :: 3584;
 PQP_SLH_HT_TOTAL_CHAINS :: 125440;
-
-pqp_bytes_to_u32_be :: (src: [] u8, dst: [] u32, words: int) -> bool #export_c #effects(all) {
-  if words < 0 || src.count < 4 * words || dst.count < words { return false; }
-  for i: 0..<words {
-    p := 4 * i;
-    dst[i] = (cast(u32) src[p] << 24) | (cast(u32) src[p + 1] << 16) |
-             (cast(u32) src[p + 2] << 8) | cast(u32) src[p + 3];
-  }
-  return true;
-}
-
-pqp_u32_be_to_bytes :: (src: [] u32, dst: [] u8, words: int) -> bool #export_c #effects(all) {
-  if words < 0 || src.count < words || dst.count < 4 * words { return false; }
-  for i: 0..<words {
-    v := src[i];
-    p := 4 * i;
-    dst[p] = cast,trunc(u8) (v >> 24);
-    dst[p + 1] = cast,trunc(u8) (v >> 16);
-    dst[p + 2] = cast,trunc(u8) (v >> 8);
-    dst[p + 3] = cast,trunc(u8) v;
-  }
-  return true;
-}
 
 // Extract 4-word Merkle authentication siblings at height `level` (`0 ..< total_levels`)
 // across `num_trees` contiguous trees of `nodes_per_tree` 16-byte nodes each.

@@ -1,0 +1,228 @@
+// Host-side `#authority` planner and reference FIPS 180-4 SHA-256 Merkle
+// commitment verifier for Pylon 768 B/tok top-128 sparse logprob witnesses (#1199).
+//
+// Shared by `pq-sha256-plan.coax` (Metal 4 & CUDA GPU host launch wrappers)
+// and `psionic/lib/mesh/pylon-audit.coax` without pulling in SLH-DSA/SHRINCS.
+#load "pq-sha256-kernels.coax";
+#load "@coax/crypto/bytes.coax";
+#load "@coax/crypto/sha256-kernel.coax";
+#authority;
+
+PQP_TOP128_REC_BYTES :: 768;
+PQP_TOP128_REC_WORDS :: 192;
+PQP_TOP128_MAX_TOKENS :: 256;
+
+pqp_bytes_to_u32_be :: (src: [] u8, dst: [] u32, words: int) -> bool #export_c #effects(all) {
+  if words < 0 || src.count < 4 * words || dst.count < words { return false; }
+  for i: 0..<words {
+    p := 4 * i;
+    dst[i] = (cast(u32) src[p] << 24) | (cast(u32) src[p + 1] << 16) |
+             (cast(u32) src[p + 2] << 8) | cast(u32) src[p + 3];
+  }
+  return true;
+}
+
+pqp_u32_be_to_bytes :: (src: [] u32, dst: [] u8, words: int) -> bool #export_c #effects(all) {
+  if words < 0 || src.count < words || dst.count < 4 * words { return false; }
+  for i: 0..<words {
+    v := src[i];
+    p := 4 * i;
+    dst[p] = cast,trunc(u8) (v >> 24);
+    dst[p + 1] = cast,trunc(u8) (v >> 16);
+    dst[p + 2] = cast,trunc(u8) (v >> 8);
+    dst[p + 3] = cast,trunc(u8) v;
+  }
+  return true;
+}
+
+pqp_top128_tree_shape :: (count: int, out_pow2_height2: [] s32) -> bool #export_c #effects(all) {
+  if count < 1 || count > PQP_TOP128_MAX_TOKENS || out_pow2_height2.count < 2 { return false; }
+  pow2 := 1;
+  height := 0;
+  while pow2 < count {
+    pow2 = pow2 * 2;
+    height += 1;
+  }
+  out_pow2_height2[0] = cast(s32) pow2;
+  out_pow2_height2[1] = cast(s32) height;
+  return true;
+}
+
+pqp_top128_pad_leaf :: (job_ctx32: [] u8, leaf_idx: int, out_words8: [] u32, word_off: int) #effects(all) {
+  pad_msg: [37] u8;
+  pad_msg[0] = 0x50; pad_msg[1] = 0x59; pad_msg[2] = 0x50; pad_msg[3] = 0x44;
+  for k: 0..<32 { pad_msg[4 + k] = job_ctx32[k]; }
+  pad_msg[36] = cast,trunc(u8) leaf_idx;
+  dig := S_hash(cast(string) pad_msg[..]);
+  for k: 0..<8 { out_words8[word_off + k] = dig.words[k]; }
+}
+
+pqp_top128_commit_prepare :: (
+  count: int,
+  job_ctx32: [] u8,
+  recs768: [] u8,
+  out_job_ctx8: [] u32,
+  out_recs_be: [] u32,
+  out_pad_leaves8: [] u32,
+  out_pow2_height2: [] s32
+) -> bool #export_c #effects(all) {
+  if !pqp_top128_tree_shape(count, out_pow2_height2) { return false; }
+  pow2 := cast(int) out_pow2_height2[0];
+  if job_ctx32.count != 32 || recs768.count < count * PQP_TOP128_REC_BYTES ||
+     out_job_ctx8.count < 8 || out_recs_be.count < count * PQP_TOP128_REC_WORDS ||
+     out_pad_leaves8.count < pow2 * 8 {
+    return false;
+  }
+  #assert pqp_bytes_to_u32_be(job_ctx32, out_job_ctx8, 8);
+  #assert pqp_bytes_to_u32_be(recs768, out_recs_be, count * PQP_TOP128_REC_WORDS);
+  for i: count..<pow2 {
+    pqp_top128_pad_leaf(job_ctx32, i, out_pad_leaves8, 8 * i);
+  }
+  return true;
+}
+
+pqp_top128_cpu_commit :: (
+  count: int,
+  base_pos: u32,
+  job_ctx32: [] u8,
+  recs768: [] u8,
+  out_root32: [] u8
+) -> bool #export_c #effects(all) {
+  ph: [2] s32;
+  if !pqp_top128_tree_shape(count, ph[..]) { return false; }
+  if job_ctx32.count != 32 || recs768.count < count * PQP_TOP128_REC_BYTES || out_root32.count < 32 {
+    return false;
+  }
+  pow2 := cast(int) ph[0];
+  height := cast(int) ph[1];
+  nodes: [2048] u32;
+  for i: 0..<count {
+    msg: [804] u8;
+    for k: 0..<32 { msg[k] = job_ctx32[k]; }
+    pos := pqs_add2(base_pos, cast(u32) i);
+    msg[32] = cast,trunc(u8) (pos >> 24);
+    msg[33] = cast,trunc(u8) (pos >> 16);
+    msg[34] = cast,trunc(u8) (pos >> 8);
+    msg[35] = cast,trunc(u8) pos;
+    r_off := i * PQP_TOP128_REC_BYTES;
+    for k: 0..<PQP_TOP128_REC_BYTES { msg[36 + k] = recs768[r_off + k]; }
+    dig := S_hash(cast(string) msg[..]);
+    for k: 0..<8 { nodes[8 * i + k] = dig.words[k]; }
+  }
+  for i: count..<pow2 {
+    pqp_top128_pad_leaf(job_ctx32, i, nodes[..], 8 * i);
+  }
+  lvl := 1;
+  while lvl <= height {
+    pairs := pow2 >> cast(u32) lvl;
+    next_n: [1024] u32;
+    for p: 0..<pairs {
+      w19: [19] u32;
+      w19[0] = PQS_PYLON_MERKLE_TAG;
+      w19[1] = cast(u32) lvl;
+      w19[2] = cast(u32) p;
+      for k: 0..<16 { w19[3 + k] = nodes[16 * p + k]; }
+      m76: [76] u8;
+      #assert pqp_u32_be_to_bytes(w19[..], m76[..], 19);
+      dig := S_hash(cast(string) m76[..]);
+      for k: 0..<8 { next_n[8 * p + k] = dig.words[k]; }
+    }
+    for w: 0..<1024 { nodes[w] = next_n[w]; }
+    lvl += 1;
+  }
+  #assert pqp_u32_be_to_bytes(nodes[..], out_root32, 8);
+  return true;
+}
+
+#test "pq-sha256-plan: BE32 & top-128 witness commitment GPU-vs-S_hash parity & boundary refusals (#1199)" {
+  b16 := [16] u8.[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+  w4: [4] u32; b16_rt: [16] u8;
+  #assert !pqp_bytes_to_u32_be(b16[..], w4[..], -1) && !pqp_bytes_to_u32_be(b16[0..<15], w4[..], 4) && !pqp_bytes_to_u32_be(b16[..], w4[0..<3], 4);
+  #assert !pqp_u32_be_to_bytes(w4[..], b16_rt[..], -1) && !pqp_u32_be_to_bytes(w4[0..<3], b16_rt[..], 4) && !pqp_u32_be_to_bytes(w4[..], b16_rt[0..<15], 4);
+  #assert pqp_bytes_to_u32_be(b16[..], w4[..], 0) && pqp_u32_be_to_bytes(w4[..], b16_rt[..], 0);
+  #assert pqp_bytes_to_u32_be(b16[..], w4[..], 4) && w4[0] == 0x01020304 && w4[1] == 0x05060708 && w4[2] == 0x090a0b0c && w4[3] == 0x0d0e0f10;
+  #assert pqp_u32_be_to_bytes(w4[..], b16_rt[..], 4) && cb_ct_equal(b16[..], b16_rt[..]) == CB_MAX64;
+
+  ph2: [2] s32;
+  #assert !pqp_top128_tree_shape(0, ph2[..]) && !pqp_top128_tree_shape(257, ph2[..]) && !pqp_top128_tree_shape(1, ph2[0..<1]);
+  #assert pqp_top128_tree_shape(1, ph2[..]) && ph2[0] == 1 && ph2[1] == 0;
+  #assert pqp_top128_tree_shape(2, ph2[..]) && ph2[0] == 2 && ph2[1] == 1;
+  #assert pqp_top128_tree_shape(3, ph2[..]) && ph2[0] == 4 && ph2[1] == 2;
+  #assert pqp_top128_tree_shape(4, ph2[..]) && ph2[0] == 4 && ph2[1] == 2;
+  #assert pqp_top128_tree_shape(5, ph2[..]) && ph2[0] == 8 && ph2[1] == 3;
+  #assert pqp_top128_tree_shape(256, ph2[..]) && ph2[0] == 256 && ph2[1] == 8;
+
+  jctx33: [33] u8;
+  for i: 0..<32 { jctx33[i] = cast(u8) (0x11 + i * 7); }
+  recs5: [5 * 768] u8;
+  for i: 0..<recs5.count { recs5[i] = cast,trunc(u8) ((i * 29 + 13) ^ (i >> 5)); }
+
+  jc8: [8] u32;
+  rb960: [5 * 192] u32;
+  pad64: [8 * 8] u32;
+  root_cpu: [32] u8;
+  #assert !pqp_top128_commit_prepare(0, jctx33[0..<32], recs5[..], jc8[..], rb960[..], pad64[..], ph2[..]);
+  #assert !pqp_top128_commit_prepare(3, jctx33[0..<31], recs5[..], jc8[..], rb960[..], pad64[..], ph2[..]);
+  #assert !pqp_top128_commit_prepare(3, jctx33[..], recs5[..], jc8[..], rb960[..], pad64[..], ph2[..]);
+  #assert !pqp_top128_commit_prepare(3, jctx33[0..<32], recs5[0 ..< 3 * 768 - 1], jc8[..], rb960[..], pad64[..], ph2[..]);
+  #assert !pqp_top128_commit_prepare(3, jctx33[0..<32], recs5[..], jc8[0..<7], rb960[..], pad64[..], ph2[..]);
+  #assert !pqp_top128_commit_prepare(3, jctx33[0..<32], recs5[..], jc8[..], rb960[0 ..< 3 * 192 - 1], pad64[..], ph2[..]);
+  #assert !pqp_top128_commit_prepare(3, jctx33[0..<32], recs5[..], jc8[..], rb960[..], pad64[0..<31], ph2[..]);
+
+  #assert !pqp_top128_cpu_commit(0, 0, jctx33[0..<32], recs5[..], root_cpu[..]);
+  #assert !pqp_top128_cpu_commit(3, 0, jctx33[0..<31], recs5[..], root_cpu[..]);
+  #assert !pqp_top128_cpu_commit(3, 0, jctx33[..], recs5[..], root_cpu[..]);
+  #assert !pqp_top128_cpu_commit(3, 0, jctx33[0..<32], recs5[0 ..< 3 * 768 - 1], root_cpu[..]);
+  #assert !pqp_top128_cpu_commit(3, 0, jctx33[0..<32], recs5[..], root_cpu[0..<31]);
+
+  counts := [4] int.[1, 2, 3, 5];
+  bases := [4] u32.[0, 42, 0xffffffff, 0x12345678];
+  prev_root: [32] u8;
+  for tc: 0..<4 {
+    cnt := counts[tc];
+    bpos := bases[tc];
+    #assert pqp_top128_commit_prepare(cnt, jctx33[0..<32], recs5[..], jc8[..], rb960[..], pad64[..], ph2[..]);
+    pow2 := cast(int) ph2[0];
+    hgt := cast(int) ph2[1];
+    lvl0: [64] u32;
+    for i: cnt..<pow2 {
+      for k: 0..<8 { lvl0[8 * i + k] = pad64[8 * i + k]; }
+    }
+    for i: 0..<cnt {
+      pqs_top128_leaves(i, bpos, jc8[..], rb960[..], lvl0[..]);
+    }
+    cur_p := pow2;
+    for lv: 1 ..< hgt + 1 {
+      prs := cur_p / 2;
+      nxt: [32] u32;
+      for p: 0..<prs {
+        pqs_sha256_merkle_level(p, cast(u32) lv, lvl0[0 ..< cur_p * 8], nxt[..]);
+      }
+      for w: 0 ..< prs * 8 { lvl0[w] = nxt[w]; }
+      cur_p = prs;
+    }
+    root_gpu: [32] u8;
+    #assert pqp_u32_be_to_bytes(lvl0[0..<8], root_gpu[..], 8);
+    #assert pqp_top128_cpu_commit(cnt, bpos, jctx33[0..<32], recs5[..], root_cpu[..]);
+    #assert cb_ct_equal(root_gpu[..], root_cpu[..]) == CB_MAX64;
+    if tc > 0 { #assert cb_ct_equal(root_gpu[..], prev_root[..]) != CB_MAX64; }
+    prev_root = root_gpu;
+  }
+  #assert prev_root[0] == 236 && prev_root[1] == 20 && prev_root[2] == 47 && prev_root[3] == 204;
+  #assert prev_root[4] == 134 && prev_root[5] == 41 && prev_root[6] == 18 && prev_root[7] == 178;
+
+  recs129: [129 * 768] u8;
+  root129: [32] u8;
+  #assert pqp_top128_cpu_commit(129, 1, jctx33[0..<32], recs129[..], root129[..]);
+
+  r3: [32] u8; r3_pos: [32] u8; r3_ctx: [32] u8; r3_rec: [32] u8;
+  #assert pqp_top128_cpu_commit(3, 7, jctx33[0..<32], recs5[..], r3[..]);
+  #assert pqp_top128_cpu_commit(3, 8, jctx33[0..<32], recs5[..], r3_pos[..]);
+  #assert cb_ct_equal(r3[..], r3_pos[..]) != CB_MAX64;
+  jctx_alt := jctx33; jctx_alt[31] ^= 1;
+  #assert pqp_top128_cpu_commit(3, 7, jctx_alt[0..<32], recs5[..], r3_ctx[..]);
+  #assert cb_ct_equal(r3[..], r3_ctx[..]) != CB_MAX64;
+  recs_alt := recs5; recs_alt[3 * 768 - 1] ^= 1;
+  #assert pqp_top128_cpu_commit(3, 7, jctx33[0..<32], recs_alt[..], r3_rec[..]);
+  #assert cb_ct_equal(r3[..], r3_rec[..]) != CB_MAX64;
+}

@@ -14,6 +14,7 @@ PQS_ADRS_WOTS_PRF :: cast(u32) 5;
 PQS_ADRS_FORS_PRF :: cast(u32) 6;
 
 PQS_WOTS_LEN :: 35;
+PQS_PYLON_MERKLE_TAG :: cast(u32) 0x50594d4b;
 
 pqs_add2 :: (a: u32, b: u32) -> u32 #effects(all) {
   return cast,trunc(u32) (cast(u64) a + cast(u64) b);
@@ -383,6 +384,120 @@ pqs_batch_wots_pk_compress :: (
   pqs_thash_wots_pk_to4(batch_pk_h, 8 * item, layer, tree_hi, tree_lo, kp, endpoints, 140 * item, out_pks, 4 * item);
 }
 
+// Kernel 8: Data-parallel FIPS 180-4 SHA-256 leaf commitment over `768 B/tok` (`192 x u32`)
+// top-128 sparse logprob witness records (#1199):
+//   `leaf[item] = SHA256(job_ctx8(32 B) || (base_pos + item)_be32(4 B) || recs_be[192*item ..< 192*(item+1)](768 B))`
+// (`804` bytes = `6,432` bits = `13` 64-byte SHA-256 blocks, writing 8-word 256-bit digest).
+pqs_top128_leaves :: (
+  item: int,
+  base_pos: u32,
+  job_ctx8: [] u32,
+  recs_be: [] u32,
+  out_leaves8: [] u32
+) #export_c #effects(all) {
+  h0 := cast(u32) 0x6a09e667; h1 := cast(u32) 0xbb67ae85;
+  h2 := cast(u32) 0x3c6ef372; h3 := cast(u32) 0xa54ff53a;
+  h4 := cast(u32) 0x510e527f; h5 := cast(u32) 0x9b05688c;
+  h6 := cast(u32) 0x1f83d9ab; h7 := cast(u32) 0x5be0cd19;
+  r_base := 192 * item;
+  pos := pqs_add2(base_pos, cast(u32) item);
+
+  for b_idx: 0..<13 {
+    w: [16] u32;
+    if b_idx == 0 {
+      for k: 0..<8 { w[k] = job_ctx8[k]; }
+      w[8] = pos;
+      for k: 0..<7 { w[9 + k] = recs_be[r_base + k]; }
+    } else if b_idx < 12 {
+      off := r_base + 16 * b_idx - 9;
+      for k: 0..<16 { w[k] = recs_be[off + k]; }
+    } else {
+      off := r_base + 183;
+      for k: 0..<9 { w[k] = recs_be[off + k]; }
+      w[9] = 0x80000000;
+      w[15] = 6432;
+    }
+
+    a := h0; b := h1; c := h2; d := h3;
+    e := h4; f := h5; g := h6; z := h7;
+    for i: 0..<64 {
+      if i >= 16 {
+        w[i & 15] = pqs_sched_word(w[i & 15], w[(i - 15) & 15], w[(i - 7) & 15], w[(i - 2) & 15]);
+      }
+      t1 := pqs_round_t1(i, w[i & 15], e, f, g, z);
+      t2 := pqs_round_t2(a, b, c);
+      z = g; g = f; f = e; e = pqs_add2(d, t1);
+      d = c; c = b; b = a; a = pqs_add2(t1, t2);
+    }
+    h0 = pqs_add2(h0, a); h1 = pqs_add2(h1, b); h2 = pqs_add2(h2, c); h3 = pqs_add2(h3, d);
+    h4 = pqs_add2(h4, e); h5 = pqs_add2(h5, f); h6 = pqs_add2(h6, g); h7 = pqs_add2(h7, z);
+  }
+
+  out_off := 8 * item;
+  out_leaves8[out_off] = h0;
+  out_leaves8[out_off + 1] = h1;
+  out_leaves8[out_off + 2] = h2;
+  out_leaves8[out_off + 3] = h3;
+  out_leaves8[out_off + 4] = h4;
+  out_leaves8[out_off + 5] = h5;
+  out_leaves8[out_off + 6] = h6;
+  out_leaves8[out_off + 7] = h7;
+}
+
+// Kernel 9: Binary 256-bit SHA-256 Merkle tree level reduction across `pairs` sibling pairs (#1199):
+//   `parent[item] = SHA256("PYMK"_be32 || height_be32 || item_be32 || left32 || right32)`
+// (`76` bytes = `608` bits = `2` 64-byte SHA-256 blocks, writing 8-word 256-bit digest).
+pqs_sha256_merkle_level :: (
+  item: int,
+  height: u32,
+  in_nodes8: [] u32,
+  out_nodes8: [] u32
+) #export_c #effects(all) {
+  h0 := cast(u32) 0x6a09e667; h1 := cast(u32) 0xbb67ae85;
+  h2 := cast(u32) 0x3c6ef372; h3 := cast(u32) 0xa54ff53a;
+  h4 := cast(u32) 0x510e527f; h5 := cast(u32) 0x9b05688c;
+  h6 := cast(u32) 0x1f83d9ab; h7 := cast(u32) 0x5be0cd19;
+  in_off := 16 * item;
+
+  for b_idx: 0..<2 {
+    w: [16] u32;
+    if b_idx == 0 {
+      w[0] = PQS_PYLON_MERKLE_TAG;
+      w[1] = height;
+      w[2] = cast(u32) item;
+      for k: 0..<13 { w[3 + k] = in_nodes8[in_off + k]; }
+    } else {
+      for k: 0..<3 { w[k] = in_nodes8[in_off + 13 + k]; }
+      w[3] = 0x80000000;
+      w[15] = 608;
+    }
+
+    a := h0; b := h1; c := h2; d := h3;
+    e := h4; f := h5; g := h6; z := h7;
+    for i: 0..<64 {
+      if i >= 16 {
+        w[i & 15] = pqs_sched_word(w[i & 15], w[(i - 15) & 15], w[(i - 7) & 15], w[(i - 2) & 15]);
+      }
+      t1 := pqs_round_t1(i, w[i & 15], e, f, g, z);
+      t2 := pqs_round_t2(a, b, c);
+      z = g; g = f; f = e; e = pqs_add2(d, t1);
+      d = c; c = b; b = a; a = pqs_add2(t1, t2);
+    }
+    h0 = pqs_add2(h0, a); h1 = pqs_add2(h1, b); h2 = pqs_add2(h2, c); h3 = pqs_add2(h3, d);
+    h4 = pqs_add2(h4, e); h5 = pqs_add2(h5, f); h6 = pqs_add2(h6, g); h7 = pqs_add2(h7, z);
+  }
+
+  out_off := 8 * item;
+  out_nodes8[out_off] = h0;
+  out_nodes8[out_off + 1] = h1;
+  out_nodes8[out_off + 2] = h2;
+  out_nodes8[out_off + 3] = h3;
+  out_nodes8[out_off + 4] = h4;
+  out_nodes8[out_off + 5] = h5;
+  out_nodes8[out_off + 6] = h6;
+  out_nodes8[out_off + 7] = h7;
+}
+
 #test "pq-sha256-kernels: FIPS 180-4 & FIPS 205 SHA-256 KATs across F, H, T_35, FORS, WOTS+, Merkle & batch verify" {
   // 1. FIPS 180-4 "abc" at non-zero pkh_base & dst_base
   iv2 := [16] u32.[
@@ -479,4 +594,23 @@ pqs_batch_wots_pk_compress :: (
   m_out: [24] u32;
   pqs_merkle_level(5, 2, PQS_ADRS_TREE, 3, pk_h[..], m_desc[..], m_in[..], m_out[..]);
   #assert m_out[20] == 0xee58e724 && m_out[21] == 0x8dfa921b && m_out[22] == 0x8efb91ae && m_out[23] == 0x926d0b82;
+
+  // 7. Pylon 768 B/tok top-128 leaf commitment & 256-bit SHA-256 Merkle reduction KATs (#1199)
+  rec_buf: [576] u32;
+  for k: 0..<192 {
+    rec_buf[384 + k] = pqs_add2(cast,trunc(u32) (cast(u64) 0x9e3779b9 * cast(u64) (k + 1)), 0) ^ 0x5a5aa5a5;
+  }
+  top_leaves24: [24] u32;
+  pqs_top128_leaves(2, 100, pk_h[..], rec_buf[..], top_leaves24[..]);
+  #assert top_leaves24[16] == 0x2e8cd7c6 && top_leaves24[17] == 0xf0be09ed && top_leaves24[18] == 0x7db98dc9 && top_leaves24[19] == 0x391a5b53;
+  #assert top_leaves24[20] == 0x958ab88b && top_leaves24[21] == 0x8f6700a3 && top_leaves24[22] == 0x66f64a73 && top_leaves24[23] == 0xe624f9df;
+
+  mk_in64: [64] u32;
+  for k: 0..<16 {
+    mk_in64[48 + k] = pqs_add2(cast,trunc(u32) (cast(u64) 0x85ebca6b * cast(u64) (k + 3)), 0) ^ 0xc3c33c3c;
+  }
+  mk_out32: [32] u32;
+  pqs_sha256_merkle_level(3, 5, mk_in64[..], mk_out32[..]);
+  #assert mk_out32[24] == 0xa192abf8 && mk_out32[25] == 0xaba88b58 && mk_out32[26] == 0xd8586436 && mk_out32[27] == 0x4afeb31a;
+  #assert mk_out32[28] == 0x24333002 && mk_out32[29] == 0x1f32747a && mk_out32[30] == 0xe7d95d49 && mk_out32[31] == 0xb2655639;
 }

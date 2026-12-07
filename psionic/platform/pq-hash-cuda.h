@@ -22,6 +22,8 @@ typedef struct {
     PcKernel k_merkle_level;
     PcKernel k_batch_wots_verify;
     PcKernel k_batch_wots_pk;
+    PcKernel k_top128_leaves;
+    PcKernel k_sha256_merkle;
 
     PcBuffer d_pk_h;
     PcBuffer d_sk_seed;
@@ -40,6 +42,10 @@ typedef struct {
     PcBuffer d_batch_sigs;
     PcBuffer d_batch_ep;
     PcBuffer d_batch_pks;
+
+    PcBuffer d_top128_ctx;
+    PcBuffer d_top128_recs;
+    PcBuffer d_top128_nodes;
 } PqHashCudaCtx;
 
 PcStatus pq_hash_cuda_open(PqHashCudaCtx *ctx, const char *cuda_src, size_t cuda_len, PcDeviceInfo *info_out);
@@ -65,6 +71,17 @@ PcStatus pq_hash_cuda_verify_shrincs_batch(
     size_t ctx_len,
     const uint8_t *sigs659,
     int *valid_out,
+    double *gpu_seconds_out
+);
+
+PcStatus pq_hash_cuda_commit_top128(
+    PqHashCudaCtx *ctx,
+    int count,
+    uint32_t base_pos,
+    const uint8_t job_ctx32[32],
+    const uint8_t *recs768,
+    uint8_t root_out32[32],
+    uint8_t *leaves_out32,
     double *gpu_seconds_out
 );
 

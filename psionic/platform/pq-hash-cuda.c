@@ -14,6 +14,8 @@ enum {
     PQC_HT_LEAVES = 512,
     PQC_HT_TOTAL_NODES = 7161,
     PQC_HT_TOTAL_CHAINS = 125440,
+    PQC_TOP128_REC_WORDS = 192,
+    PQC_TOP128_TOTAL_NODES = 511,
     PQC_ADRS_TREE = 2,
     PQC_ADRS_FORS_TREE = 3
 };
@@ -46,6 +48,8 @@ PcStatus pq_hash_cuda_open(PqHashCudaCtx *ctx, const char *cuda_src, size_t cuda
         (st = pc_kernel(ctx->module, "pqs_merkle_level", &ctx->k_merkle_level)) != PC_OK ||
         (st = pc_kernel(ctx->module, "pqs_batch_wots_verify", &ctx->k_batch_wots_verify)) != PC_OK ||
         (st = pc_kernel(ctx->module, "pqs_batch_wots_pk_compress", &ctx->k_batch_wots_pk)) != PC_OK ||
+        (st = pc_kernel(ctx->module, "pqs_top128_leaves", &ctx->k_top128_leaves)) != PC_OK ||
+        (st = pc_kernel(ctx->module, "pqs_sha256_merkle_level", &ctx->k_sha256_merkle)) != PC_OK ||
         (st = pc_alloc(8 * 4, &ctx->d_pk_h)) != PC_OK ||
         (st = pc_alloc(4 * 4, &ctx->d_sk_seed)) != PC_OK ||
         (st = pc_alloc(14 * 4, &ctx->d_fors_idx)) != PC_OK ||
@@ -61,7 +65,10 @@ PcStatus pq_hash_cuda_open(PqHashCudaCtx *ctx, const char *cuda_src, size_t cuda
         (st = pc_alloc((size_t)PQH_CUDA_MAX_BATCH * 35 * 4, &ctx->d_batch_digits)) != PC_OK ||
         (st = pc_alloc((size_t)PQH_CUDA_MAX_BATCH * 140 * 4, &ctx->d_batch_sigs)) != PC_OK ||
         (st = pc_alloc((size_t)PQH_CUDA_MAX_BATCH * 140 * 4, &ctx->d_batch_ep)) != PC_OK ||
-        (st = pc_alloc((size_t)PQH_CUDA_MAX_BATCH * 4 * 4, &ctx->d_batch_pks)) != PC_OK) {
+        (st = pc_alloc((size_t)PQH_CUDA_MAX_BATCH * 4 * 4, &ctx->d_batch_pks)) != PC_OK ||
+        (st = pc_alloc(8 * 4, &ctx->d_top128_ctx)) != PC_OK ||
+        (st = pc_alloc((size_t)PQH_CUDA_MAX_BATCH * PQC_TOP128_REC_WORDS * 4, &ctx->d_top128_recs)) != PC_OK ||
+        (st = pc_alloc((size_t)PQC_TOP128_TOTAL_NODES * 8 * 4, &ctx->d_top128_nodes)) != PC_OK) {
         pq_hash_cuda_close(ctx);
         return st;
     }
@@ -78,7 +85,8 @@ void pq_hash_cuda_close(PqHashCudaCtx *ctx) {
         &ctx->d_pk_h, &ctx->d_sk_seed, &ctx->d_fors_idx, &ctx->d_fors_descs,
         &ctx->d_fors_secrets, &ctx->d_fors_nodes, &ctx->d_ht_lt, &ctx->d_ht_descs,
         &ctx->d_wots_ep, &ctx->d_ht_nodes, &ctx->d_batch_pk_h, &ctx->d_batch_adrs,
-        &ctx->d_batch_digits, &ctx->d_batch_sigs, &ctx->d_batch_ep, &ctx->d_batch_pks
+        &ctx->d_batch_digits, &ctx->d_batch_sigs, &ctx->d_batch_ep, &ctx->d_batch_pks,
+        &ctx->d_top128_ctx, &ctx->d_top128_recs, &ctx->d_top128_nodes
     };
     for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) {
         if (*bufs[i]) { pc_free(*bufs[i]); *bufs[i] = 0; }
@@ -353,5 +361,112 @@ PcStatus pq_hash_cuda_verify_shrincs_batch(
     free(ws);
     free(wots_pks);
     *valid_out = v ? 1 : 0;
+    return PC_OK;
+}
+
+PcStatus pq_hash_cuda_commit_top128(
+    PqHashCudaCtx *ctx,
+    int count,
+    uint32_t base_pos,
+    const uint8_t job_ctx32[32],
+    const uint8_t *recs768,
+    uint8_t root_out32[32],
+    uint8_t *leaves_out32,
+    double *gpu_seconds_out
+) {
+    if (!ctx || count < 1 || count > PQH_CUDA_MAX_BATCH || !job_ctx32 || !recs768 || !root_out32) {
+        return PC_ARGUMENT;
+    }
+    uint32_t jctx[8];
+    uint32_t *recs_be = malloc((size_t)count * PQC_TOP128_REC_WORDS * 4);
+    uint32_t *pad_leaves = malloc((size_t)PQH_CUDA_MAX_BATCH * 8 * 4);
+    if (!recs_be || !pad_leaves) {
+        free(recs_be);
+        free(pad_leaves);
+        return PC_MEMORY;
+    }
+    int32_t ph[2] = {0, 0};
+    if (!pqp_top128_commit_prepare(
+            count,
+            (coax_v_u8){(uint8_t *)(uintptr_t)job_ctx32, 32},
+            (coax_v_u8){(uint8_t *)(uintptr_t)recs768, (int64_t)count * 768},
+            (coax_v_u32){jctx, 8},
+            (coax_v_u32){recs_be, (int64_t)count * PQC_TOP128_REC_WORDS},
+            (coax_v_u32){pad_leaves, (int64_t)PQH_CUDA_MAX_BATCH * 8},
+            (coax_v_s32){ph, 2})) {
+        free(recs_be);
+        free(pad_leaves);
+        return PC_ARGUMENT;
+    }
+
+    int64_t pow2 = ph[0];
+    int height = (int)ph[1];
+    int64_t lvl_off[9];
+    int64_t cur_off = 0, cur_n = pow2;
+    for (int lvl = 0; lvl <= height; lvl++) {
+        lvl_off[lvl] = cur_off;
+        cur_off += cur_n * 8;
+        cur_n >>= 1;
+    }
+
+    PcStatus st = pc_upload(ctx->d_top128_ctx, jctx, sizeof(jctx), ctx->stream);
+    if (st == PC_OK) st = pc_upload(ctx->d_top128_recs, recs_be, (size_t)count * PQC_TOP128_REC_WORDS * 4, ctx->stream);
+    if (st == PC_OK && pow2 > count) {
+        st = pc_upload(ctx->d_top128_nodes + (uint64_t)(count * 8 * 4),
+                       pad_leaves + count * 8,
+                       (size_t)(pow2 - count) * 8 * 4,
+                       ctx->stream);
+    }
+    if (st == PC_OK) st = pc_record(ctx->ev_start, ctx->stream);
+
+    PcArg a_lf[4] = {
+        carg_u32(base_pos),
+        carg_v(ctx->d_top128_ctx, 0, 8),
+        carg_v(ctx->d_top128_recs, 0, (int64_t)count * PQC_TOP128_REC_WORDS),
+        carg_v(ctx->d_top128_nodes, 0, pow2 * 8)
+    };
+    int lf_blk = (count >= 64) ? 64 : 32;
+    if (st == PC_OK) st = pc_launch(ctx->k_top128_leaves, count, lf_blk, a_lf, 4, ctx->stream);
+
+    for (int lvl = 1; lvl <= height && st == PC_OK; lvl++) {
+        int64_t pairs = pow2 >> lvl;
+        PcArg a_mk[3] = {
+            carg_u32((uint32_t)lvl),
+            carg_v(ctx->d_top128_nodes, lvl_off[lvl - 1], pairs * 16),
+            carg_v(ctx->d_top128_nodes, lvl_off[lvl], pairs * 8)
+        };
+        int mk_blk = (pairs >= 64) ? 64 : 32;
+        st = pc_launch(ctx->k_sha256_merkle, pairs, mk_blk, a_mk, 3, ctx->stream);
+    }
+
+    uint32_t root_words[8] = {0};
+    uint32_t *leaf_words = leaves_out32 ? malloc((size_t)count * 8 * 4) : NULL;
+    if (leaves_out32 && !leaf_words) st = PC_MEMORY;
+    if (st == PC_OK) st = pc_record(ctx->ev_end, ctx->stream);
+    if (st == PC_OK) st = pc_download(root_words, ctx->d_top128_nodes + (uint64_t)(lvl_off[height] * 4), sizeof(root_words), ctx->stream);
+    if (st == PC_OK && leaf_words) st = pc_download(leaf_words, ctx->d_top128_nodes, (size_t)count * 8 * 4, ctx->stream);
+    if (st == PC_OK) st = pc_sync_stream(ctx->stream);
+
+    free(recs_be);
+    free(pad_leaves);
+    if (st != PC_OK) { free(leaf_words); return st; }
+
+    if (gpu_seconds_out) {
+        double gs = 0.0;
+        if (pc_event_seconds(ctx->ev_start, ctx->ev_end, &gs) == PC_OK) *gpu_seconds_out = gs;
+    }
+    if (!pqp_u32_be_to_bytes((coax_v_u32){root_words, 8}, (coax_v_u8){root_out32, 32}, 8)) {
+        free(leaf_words);
+        return PC_DRIVER;
+    }
+    if (leaves_out32) {
+        if (!pqp_u32_be_to_bytes((coax_v_u32){leaf_words, (int64_t)count * 8},
+                                 (coax_v_u8){leaves_out32, (int64_t)count * 32},
+                                 (int64_t)count * 8)) {
+            free(leaf_words);
+            return PC_DRIVER;
+        }
+    }
+    free(leaf_words);
     return PC_OK;
 }

@@ -211,8 +211,9 @@ struct DsSmokeArena {
     std::vector<float> router_bias;
     std::vector<uint8_t> experts_iq2;
     std::vector<uint8_t> engram_q6k;
+    uint64_t weights_sha256[4] = {0, 0, 0, 0};
 
-    void init(int vocab_sz) {
+    void init(int vocab_sz, int role = DS_ROLE_COLOCATED, int max_seq_arg = 4352) {
         ds_default_v41_topology(&cfg);
         cfg.dim = 256;
         cfg.q_heads = 4;
@@ -229,11 +230,12 @@ struct DsSmokeArena {
         cfg.inter = 256;
         cfg.shared_inter = 256;
         cfg.vocab = vocab_sz;
-        cfg.max_seq = 1024;
+        cfg.max_seq = max_seq_arg > 0 ? max_seq_arg : 4352;
         cfg.max_chunk = 128;
         cfg.engram_rows_total = 48;
         cfg.engram_qtype = DS_QT_Q6_K;
         cfg.vram_slots_per_layer = 6;
+        cfg.role = role;
 
         size_t row_q8_dim = ds_quant_row_bytes(DS_QT_Q8_0, cfg.dim);
         embed_q8.resize((size_t)cfg.vocab * row_q8_dim, 0);
@@ -363,6 +365,12 @@ struct DsSmokeArena {
                 lw.host_experts_w = experts_iq2.data();
             }
         }
+
+        coax_t_S_Digest wdig = S_hash((coax_string){ (const char *)embed_q8.data(),
+                                                     (int64_t)(embed_q8.size() < 4096u ? embed_q8.size() : 4096u) });
+        for (int k = 0; k < 4; k++) {
+            weights_sha256[k] = ((uint64_t)wdig.words.e[2 * k] << 32) | (uint64_t)wdig.words.e[2 * k + 1];
+        }
     }
 };
 
@@ -381,12 +389,140 @@ struct DsServerCtx {
     uint64_t lru_clock = 0;
     int step_hold_ms = 0;
     bool smoke_dsml = false;
+    int role = DS_ROLE_COLOCATED;
+    std::string prefill_peer;
+    uint64_t weights_sha256[4] = {0, 0, 0, 0};
+    uint64_t salt_id = 0;
 
     uint64_t completed_requests = 0;
     uint64_t aborted_requests = 0;
     uint64_t prefix_cache_hits = 0;
+    uint64_t pd_handoffs_ok = 0;
+    uint64_t pd_handoffs_refused = 0;
     double last_abort_ms = 0.0;
 };
+
+#define DS_PD_WIRE_REQ_MAGIC 0x505245464c323031ULL /* "PREFL201" */
+
+static bool ds_http_send_bytes(int fd, int code, const char *reason, const char *ctype, const void *buf, size_t len) {
+    char hdr[256];
+    int hn = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 %d %s\r\n"
+                      "Content-Type: %s\r\n"
+                      "Content-Length: %zu\r\n"
+                      "Connection: close\r\n\r\n",
+                      code, reason, ctype, len);
+    if (hn <= 0 || !ds_http_send_all(fd, hdr, (size_t)hn)) return false;
+    return len == 0 || ds_http_send_all(fd, (const char *)buf, len);
+}
+
+static void ds_handle_internal_prefill_l20(DsServerCtx &srv, int fd, const DsHttpRequest &req) {
+    if (srv.role == DS_ROLE_DECODE) {
+        srv.pd_handoffs_refused++;
+        ds_http_send_json(fd, 400, "Bad Request", "{\"error\":{\"message\":\"decode role does not serve prefill_l20\"}}");
+        return;
+    }
+    if (req.body.size() < 24u || ((req.body.size() - 24u) % 4u) != 0u) {
+        srv.pd_handoffs_refused++;
+        ds_http_send_json(fd, 400, "Bad Request", "{\"error\":{\"message\":\"invalid prefill_l20 binary body\"}}");
+        return;
+    }
+    uint64_t magic = 0, req_id = 0, salt_id = 0;
+    memcpy(&magic, req.body.data(), 8u);
+    memcpy(&req_id, req.body.data() + 8u, 8u);
+    memcpy(&salt_id, req.body.data() + 16u, 8u);
+    int n_tok = (int)((req.body.size() - 24u) / 4u);
+    if (magic != DS_PD_WIRE_REQ_MAGIC || n_tok < 1) {
+        srv.pd_handoffs_refused++;
+        ds_http_send_json(fd, 400, "Bad Request", "{\"error\":{\"message\":\"bad prefill_l20 header\"}}");
+        return;
+    }
+    std::vector<int32_t> toks((size_t)n_tok);
+    memcpy(toks.data(), req.body.data() + 24u, (size_t)n_tok * sizeof(int32_t));
+    size_t need = ds_engine_prefill_v2_wire_bytes(srv.eng, n_tok);
+    if (need == 0u) {
+        srv.pd_handoffs_refused++;
+        ds_http_send_json(fd, 400, "Bad Request", "{\"error\":{\"message\":\"prompt too short for asymmetric L0-20 split\"}}");
+        return;
+    }
+    std::vector<uint8_t> wire(need);
+    size_t got = 0;
+    DsStatus st = ds_engine_prefill_pack_v2(
+        srv.eng, toks.data(), n_tok, 3,
+        srv.weights_sha256, salt_id, req_id,
+        wire.data(), wire.size(), &got
+    );
+    if (st != DS_OK || got != need) {
+        srv.pd_handoffs_refused++;
+        ds_http_send_json(fd, 500, "Internal Server Error", "{\"error\":{\"message\":\"ds_engine_prefill_pack_v2 failed\"}}");
+        return;
+    }
+    srv.pd_handoffs_ok++;
+    (void)ds_http_send_bytes(fd, 200, "OK", "application/octet-stream", wire.data(), got);
+}
+
+static bool ds_call_prefill_peer(
+    const std::string &peer,
+    uint64_t req_id,
+    uint64_t salt_id,
+    const std::vector<int32_t> &toks,
+    std::vector<uint8_t> &out_wire
+) {
+    size_t colon = peer.rfind(':');
+    if (colon == std::string::npos) return false;
+    std::string phost = peer.substr(0, colon);
+    int pport = atoi(peer.c_str() + colon + 1);
+    if (pport <= 0 || pport > 65535) return false;
+
+    int sfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (sfd < 0) return false;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)pport);
+    if (inet_pton(AF_INET, phost.c_str(), &sa.sin_addr) != 1 ||
+        connect(sfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(sfd);
+        return false;
+    }
+
+    size_t body_len = 24u + toks.size() * sizeof(int32_t);
+    std::vector<uint8_t> body(body_len);
+    uint64_t magic = DS_PD_WIRE_REQ_MAGIC;
+    memcpy(body.data(), &magic, 8u);
+    memcpy(body.data() + 8u, &req_id, 8u);
+    memcpy(body.data() + 16u, &salt_id, 8u);
+    memcpy(body.data() + 24u, toks.data(), toks.size() * sizeof(int32_t));
+
+    char hdr[256];
+    int hn = snprintf(hdr, sizeof(hdr),
+                      "POST /v1/internal/prefill_l20 HTTP/1.1\r\n"
+                      "Host: %s\r\n"
+                      "Content-Type: application/octet-stream\r\n"
+                      "Content-Length: %zu\r\n"
+                      "Connection: close\r\n\r\n",
+                      peer.c_str(), body_len);
+    if (hn <= 0 || !ds_http_send_all(sfd, hdr, (size_t)hn) || !ds_http_send_all(sfd, (const char *)body.data(), body_len)) {
+        close(sfd);
+        return false;
+    }
+
+    std::string resp;
+    char buf[16384];
+    for (;;) {
+        ssize_t r = recv(sfd, buf, sizeof(buf), 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        resp.append(buf, (size_t)r);
+    }
+    close(sfd);
+
+    size_t hend = resp.find("\r\n\r\n");
+    if (hend == std::string::npos || resp.compare(0, 12, "HTTP/1.1 200") != 0) return false;
+    size_t pay_off = hend + 4u;
+    out_wire.assign((const uint8_t *)resp.data() + pay_off, (const uint8_t *)resp.data() + resp.size());
+    return !out_wire.empty();
+}
 
 static int ds_argmax_logits(const float *logits, int n) {
     int best = 0;
@@ -398,6 +534,11 @@ static int ds_argmax_logits(const float *logits, int n) {
 }
 
 static void ds_handle_chat_completions(DsServerCtx &srv, int fd, const DsHttpRequest &req) {
+    if (srv.role == DS_ROLE_PREFILL_L20) {
+        ds_http_send_json(fd, 400, "Bad Request",
+                          "{\"error\":{\"message\":\"role prefill_l20 only serves /v1/internal/prefill_l20\"}}");
+        return;
+    }
     DsJsonVal doc;
     if (!ds_parse_json_strict(req.body, doc) || doc.type != DSJ_OBJ) {
         ds_http_send_json(fd, 400, "Bad Request", "{\"error\":{\"message\":\"invalid JSON body\"}}");
@@ -474,6 +615,21 @@ static void ds_handle_chat_completions(DsServerCtx &srv, int fd, const DsHttpReq
         cached_tokens = (int)best_match;
         st = ds_engine_prefill(srv.eng, prompt_ids.data() + cached_tokens,
                                prompt_len - cached_tokens, 0, logits.data());
+    } else if (srv.role == DS_ROLE_DECODE && !srv.prefill_peer.empty() &&
+               ds_engine_prefill_v2_wire_bytes(srv.eng, prompt_len) > 0u) {
+        uint64_t pd_req_id = srv.completed_requests + srv.aborted_requests + srv.pd_handoffs_ok + 1ULL;
+        std::vector<uint8_t> wire_v2;
+        if (!ds_call_prefill_peer(srv.prefill_peer, pd_req_id, srv.salt_id, prompt_ids, wire_v2)) {
+            srv.pd_handoffs_refused++;
+            ds_http_send_json(fd, 502, "Bad Gateway", "{\"error\":{\"message\":\"prefill_l20 peer handoff failed\"}}");
+            return;
+        }
+        st = ds_engine_receive_prefill_v2(
+            srv.eng, 3, srv.weights_sha256, srv.salt_id, pd_req_id,
+            prompt_len, wire_v2.data(), wire_v2.size(), logits.data()
+        );
+        if (st == DS_OK) srv.pd_handoffs_ok++;
+        else srv.pd_handoffs_refused++;
     } else {
         st = ds_engine_reset(srv.eng);
         if (st == DS_OK) {
@@ -637,6 +793,10 @@ int main(int argc, char **argv) {
     bool smoke_dsml = false;
     bool check_admit_only = false;
     int admit_profile = 1; /* maya_s */
+    int role = DS_ROLE_COLOCATED;
+    int max_seq_arg = 4352;
+    uint64_t salt_id = 0;
+    const char *prefill_peer = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
@@ -646,6 +806,16 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--qzcard") == 0 && i + 1 < argc) qzcard_path = argv[++i];
         else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_dir = argv[++i];
         else if (strcmp(argv[i], "--step-hold-ms") == 0 && i + 1 < argc) step_hold_ms = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) max_seq_arg = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--tenant-salt") == 0 && i + 1 < argc) salt_id = strtoull(argv[++i], NULL, 0);
+        else if (strcmp(argv[i], "--prefill-peer") == 0 && i + 1 < argc) prefill_peer = argv[++i];
+        else if (strcmp(argv[i], "--role") == 0 && i + 1 < argc) {
+            const char *rs = argv[++i];
+            if (!ds_parse_role(rs, &role)) {
+                fprintf(stderr, "psionic-deepseek-serve: invalid --role '%s' (expected colocated, prefill_l20, or decode)\n", rs);
+                return 2;
+            }
+        }
         else if (strcmp(argv[i], "--smoke-gpu") == 0) smoke_gpu = true;
         else if (strcmp(argv[i], "--smoke-dsml") == 0) smoke_dsml = true;
         else if (strcmp(argv[i], "--check-host-admit") == 0) check_admit_only = true;
@@ -690,6 +860,9 @@ int main(int argc, char **argv) {
     DsServerCtx srv;
     srv.step_hold_ms = step_hold_ms;
     srv.smoke_dsml = smoke_dsml;
+    srv.role = role;
+    srv.salt_id = salt_id;
+    if (prefill_peer) srv.prefill_peer = prefill_peer;
 
     std::string tok_bytes;
     if (!ds_read_file_bytes(tok_path, tok_bytes) || !srv.tok.load_from_json_str(tok_bytes)) {
@@ -704,7 +877,8 @@ int main(int argc, char **argv) {
     }
 
     DsSmokeArena arena;
-    arena.init(srv.tok.vocab_size);
+    arena.init(srv.tok.vocab_size, role, max_seq_arg);
+    memcpy(srv.weights_sha256, arena.weights_sha256, sizeof(srv.weights_sha256));
     DsStatus ost = ds_engine_open(&arena.cfg, &arena.w, kern_bytes.data(), kern_bytes.size(), &srv.eng);
     if (ost != DS_OK) {
         fprintf(stderr, "psionic-deepseek-serve: ds_engine_open(%s) failed (%d): %s\n",
@@ -747,16 +921,20 @@ int main(int argc, char **argv) {
             if (req.method == "GET" && req.path == "/health") {
                 DsEngineStats est;
                 ds_engine_stats(srv.eng, &est);
-                char hbuf[512];
+                char hbuf[768];
                 snprintf(hbuf, sizeof(hbuf),
-                         "{\"status\":\"ok\",\"backend\":\"%s\",\"vocab\":%d,"
+                         "{\"status\":\"ok\",\"backend\":\"%s\",\"role\":\"%s\",\"vocab\":%d,"
+                         "\"gpu_weight_bytes\":%zu,\"gpu_total_alloc_bytes\":%zu,"
                          "\"completed_requests\":%llu,\"aborted_requests\":%llu,"
-                         "\"prefix_cache_hits\":%llu,\"last_abort_ms\":%.3f,"
-                         "\"hot_cache_hits\":%llu,\"hot_cache_misses\":%llu}",
-                         ds_backend_name(), srv.tok.vocab_size,
+                         "\"prefix_cache_hits\":%llu,\"pd_handoffs_ok\":%llu,\"pd_handoffs_refused\":%llu,"
+                         "\"last_abort_ms\":%.3f,\"hot_cache_hits\":%llu,\"hot_cache_misses\":%llu}",
+                         ds_backend_name(), ds_role_name(srv.role), srv.tok.vocab_size,
+                         est.gpu_weight_bytes, est.gpu_total_alloc_bytes,
                          (unsigned long long)srv.completed_requests,
                          (unsigned long long)srv.aborted_requests,
                          (unsigned long long)srv.prefix_cache_hits,
+                         (unsigned long long)srv.pd_handoffs_ok,
+                         (unsigned long long)srv.pd_handoffs_refused,
                          srv.last_abort_ms,
                          (unsigned long long)est.hot_cache_hits,
                          (unsigned long long)est.hot_cache_misses);
@@ -765,6 +943,8 @@ int main(int argc, char **argv) {
                 std::string mjson = "{\"object\":\"list\",\"data\":[{\"id\":\"" + srv.model_id +
                                     "\",\"object\":\"model\",\"owned_by\":\"openagents\"}]}";
                 ds_http_send_json(cfd, 200, "OK", mjson);
+            } else if (req.method == "POST" && req.path == "/v1/internal/prefill_l20") {
+                ds_handle_internal_prefill_l20(srv, cfd, req);
             } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
                 ds_handle_chat_completions(srv, cfd, req);
             } else if (req.method == "POST" && req.path == "/shutdown") {

@@ -7,6 +7,7 @@
 #load "hyper.coax";
 #load "expert.coax";
 #load "engram-rows.coax";
+#load "../serve-split.coax";
 
 // Packs KQ_IQ2XXS_GRID, KQ_IQ2XS_GRID, KQ_IQ2S_GRID, KQ_IQ3XXS_GRID,
 // KQ_IQ3S_GRID, and KQ_KSIGNS into the 4,384-word u32 GPU constant table.

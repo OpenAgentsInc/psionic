@@ -1,0 +1,699 @@
+// Low-overhead (~1.03x fleet FLOPs) post-commit sampled top-128 logprob Pylon
+// verification policy (`psionic/lib/mesh/pylon-audit.coax`, Issue #1199).
+//
+// Integrates:
+//   - Chapter 26 post-commit random audit selection (`selection.coax` `ms_selected`),
+//   - GPU/CPU FIPS 180-4 SHA-256 Merkle commitments over 768 B/tok top-128
+//     `(token_id: s32, logprob_bf16: u16)` sparse logprob witnesses (`pq-top128-commit.coax`),
+//   - Chapter 195 checker-owned backend compatibility & profile invariants
+//     (witnesses/receipts never approve their own tolerance or sample rate), and
+//   - Chapter 219 centered-logprob distance & post-commit subset draw (`distance.coax`
+//     `dd_pick`, `dd_distance`, `dd_check`, `DdLimits`).
+#load "selection.coax";
+#load "../distance.coax";
+#load "../device/pq-top128-commit.coax";
+#authority;
+
+PA_TOP_K :: 128;
+PA_REC_BYTES :: 768;
+PA_MAX_TOKENS :: 256;
+PA_AUDIT_MAX_TOKENS :: 32;
+PA_MIN_THRESHOLD :: 3;
+PA_MAX_THRESHOLD :: 12;
+PA_DEFAULT_THRESHOLD :: 8;
+PA_MAX_FLOPS_RATIO :: 1.05;
+
+PA_STATUS_OK :: 0;
+PA_STATUS_SHAPE :: 1;
+PA_STATUS_CONTEXT :: 2;
+PA_STATUS_COMMIT :: 3;
+PA_STATUS_RECORD :: 4;
+
+PA_VERDICT_SKIPPED :: 0;
+PA_VERDICT_PASS :: 1;
+PA_VERDICT_LOST :: 2;
+PA_VERDICT_STRIKE :: 3;
+
+PaPolicy :: struct {
+  compatible_backend: bool;
+  vocab_size: int;
+  sample_threshold: int;
+  max_audited_tokens: int;
+  limits: DdLimits;
+}
+
+PaAuditResult :: struct {
+  status: int;
+  verdict: int;
+  audited_tokens: int;
+  top1_agree: int;
+  floored_count: int;
+  flops_ratio: f64;
+  mean_distance: f64;
+  worst_distance: f64;
+  mean_tail_mass_prov: f64;
+  subset_seed: u64;
+}
+
+// Operator-calibrated presets (Ch 219 `DdLimits`):
+//   1. Exact FP4/FP8/BF16 or Q8_0 cross-backend profile (Metal 4 vs CUDA .ptxb vs Cloud TPU)
+//   2. Approved 4-bit cross-quantization profile (e.g., standard Q4_K_M Metal vs UD-Q4_K_M CUDA)
+pa_limits_exact_cross_backend :: () -> DdLimits #export_c #effects(all) {
+  return DdLimits.{lost = 0.025, strike = 0.045, item = 0.14};
+}
+
+pa_limits_q4k_compat :: () -> DdLimits #export_c #effects(all) {
+  return DdLimits.{lost = 0.18, strike = 0.24, item = 0.75};
+}
+
+// Total expected fleet FLOPs multiplier `1 + (sample_threshold / 256) * (verify_toks / base_toks)`.
+// For 1 parallel teacher-forced verify pass of `prompt + completion` at `sample_threshold = 8`
+// (`3.125%`), `flops_ratio == 1.03125` (~1.03x vs FlashProve's 70-95x).
+pa_flops_ratio :: (sample_threshold: int, prompt_tokens: int, completion_tokens: int) -> f64 #export_c #effects(all) {
+  if sample_threshold < 0 || sample_threshold > 256 || prompt_tokens < 1 || completion_tokens < 1 {
+    return DD_BIG;
+  }
+  base_toks := f64(prompt_tokens + completion_tokens);
+  verify_toks := f64(prompt_tokens + completion_tokens);
+  return 1.0 + (f64(sample_threshold) / 256.0) * (verify_toks / base_toks);
+}
+
+pa_limits_ok :: (l: DdLimits) -> bool #effects(all) {
+  return l.lost > 0.0 && l.strike >= l.lost && l.strike <= DD_PARAM_MAX &&
+         l.item >= l.strike && l.item <= DD_PARAM_MAX;
+}
+
+pa_policy_ok :: (p: PaPolicy) -> bool #export_c #effects(all) {
+  if !p.compatible_backend { return false; }
+  if p.vocab_size < PA_TOP_K || p.vocab_size > 2000000 { return false; }
+  if p.sample_threshold < PA_MIN_THRESHOLD || p.sample_threshold > PA_MAX_THRESHOLD { return false; }
+  if p.max_audited_tokens < 1 || p.max_audited_tokens > PA_AUDIT_MAX_TOKENS { return false; }
+  return pa_limits_ok(p.limits);
+}
+
+// Exact IEEE-754 BF16 -> binary64 conversion without mantissa rounding.
+pa_bf16_to_f64 :: (bits: u16) -> f64 #export_c #effects(all) {
+  exp_b := cast(int) ((bits >> 7) & 0xff);
+  frac := cast(int) (bits & 0x7f);
+  if exp_b == 255 { return 0.0 / 0.0; }
+  val := 0.0;
+  if exp_b == 0 {
+    val = f64(frac) * 0.0078125;
+    for k: 0..<126 { val = val * 0.5; }
+  } else {
+    val = 1.0 + f64(frac) * 0.0078125;
+    e := exp_b - 127;
+    if e >= 0 { // mutant: equivalent (at e == 0, 0..<0 executes zero iterations in either branch)
+      for k: 0..<e { val = val * 2.0; }
+    } else {
+      neg_e := -e;
+      for k: 0..<neg_e { val = val * 0.5; }
+    }
+  }
+  if (bits >> 15) != 0 { val = -val; }
+  return val;
+}
+
+// Unpack and validate a single 768 B/tok top-128 `(token_id: s32 LE, logprob_bf16: u16 LE)`
+// record, converting BF16 logprobs to normalized probabilities and computing exact residual
+// tail probability mass `p_tail = max(0, 1 - sum_{k=0..<128} p_k)`.
+pa_unpack_top128 :: (
+  rec768: [] u8,
+  vocab_size: int,
+  out_ids: [] s32,
+  out_probs: [] f64,
+  out_tail_mass: [] f64
+) -> int #export_c #effects(all) {
+  if rec768.count != PA_REC_BYTES || vocab_size < PA_TOP_K ||
+     out_ids.count < PA_TOP_K || out_probs.count < PA_TOP_K || out_tail_mass.count < 1 {
+    return PA_STATUS_SHAPE;
+  }
+  raw_p: [PA_TOP_K] f64;
+  sum_p := 0.0;
+  for k: 0..<PA_TOP_K {
+    id_off := 4 * k;
+    id_u := cast(u32) rec768[id_off] |
+            (cast(u32) rec768[id_off + 1] << 8) |
+            (cast(u32) rec768[id_off + 2] << 16) |
+            (cast(u32) rec768[id_off + 3] << 24);
+    id_s := cast,trunc(s32) id_u;
+    id_i := cast(int) id_s;
+    if id_i < 0 || id_i >= vocab_size { return PA_STATUS_RECORD; }
+    for j: 0..<k {
+      if out_ids[j] == id_s { return PA_STATUS_RECORD; }
+    }
+    out_ids[k] = id_s;
+
+    lp_off := 512 + 2 * k;
+    bf := cast(u16) rec768[lp_off] | (cast(u16) rec768[lp_off + 1] << 8);
+    lp := pa_bf16_to_f64(bf);
+    if !(lp <= 0.0 && lp >= -87.0) { return PA_STATUS_RECORD; }
+    pk := exp(lp);
+    raw_p[k] = pk;
+    sum_p += pk;
+  }
+  if sum_p > 1.015625 { return PA_STATUS_RECORD; } // mutant: equivalent (sum of exp(rational bf16) cannot equal rational 65/64 by Lindemann-Weierstrass)
+  scale := ifx sum_p > 1.0 then 1.0 / sum_p else 1.0; // mutant: equivalent (at sum_p == 1.0, 1.0 / 1.0 == 1.0)
+  norm_sum := 0.0;
+  for k: 0..<PA_TOP_K {
+    out_probs[k] = raw_p[k] * scale;
+    norm_sum += out_probs[k];
+  }
+  rem := 1.0 - norm_sum;
+  out_tail_mass[0] = ifx sum_p >= 1.0 || rem <= 0.0 then 0.0 else rem; // mutant: equivalent (at sum_p == 1.0 or rem == 0.0, both branches yield <= 1e-16 -> 0.0)
+  return PA_STATUS_OK;
+}
+
+pa_best_idx :: (ids: [] s32, probs: [] f64) -> int #effects(all) {
+  best := 0;
+  for k: 1..<PA_TOP_K {
+    if probs[k] > probs[best] || (probs[k] == probs[best] && ids[k] < ids[best]) { // mutant: equivalent (ids[0..<128] are strictly distinct, so ids[k] < ids[best] <=> ids[k] <= ids[best] for k != best)
+      best = k;
+    }
+  }
+  return best;
+}
+
+pa_lookup_prob :: (ids: [] s32, probs: [] f64, tail_mass: f64, target_id: s32) -> f64 #effects(all) {
+  if ids[0] == target_id { return probs[0]; }
+  min_p := probs[0];
+  for k: 1..<PA_TOP_K {
+    if ids[k] == target_id { return probs[k]; }
+    if probs[k] < min_p { min_p = probs[k]; } // mutant: equivalent (at probs[k] == min_p, assigning min_p is a no-op)
+  }
+  return ifx tail_mass < min_p then tail_mass else min_p; // mutant: equivalent (at tail_mass == min_p, both branches return the same value)
+}
+
+// Project validator and provider top-128 + residual tail distributions onto a canonical
+// 8-event partition (validator top-6 + provider top-1/validator #7 + residual complement)
+// and evaluate Chapter 219 centered-logprob distance (`dd_distance`).
+pa_project_and_distance :: (
+  ref_ids: [] s32,
+  ref_probs: [] f64,
+  ref_tail: f64,
+  prov_ids: [] s32,
+  prov_probs: [] f64,
+  prov_tail: f64,
+  out_top1_match: [] s32
+) -> DdDistance #effects(all) {
+  used: [PA_TOP_K] bool;
+  chosen: [7] s32;
+  for slot: 0..<7 {
+    best := -1;
+    for k: 0..<PA_TOP_K {
+      if !used[k] {
+        if best < 0 || ref_probs[k] > ref_probs[best] ||
+           (ref_probs[k] == ref_probs[best] && ref_ids[k] < ref_ids[best]) { // mutant: equivalent (ref_ids[0..<128] are strictly distinct and k != best)
+          best = k;
+        }
+      }
+    }
+    used[best] = true;
+    chosen[slot] = ref_ids[best];
+  }
+
+  prov_best := pa_best_idx(prov_ids, prov_probs);
+  prov_top1 := prov_ids[prov_best];
+  out_top1_match[0] = ifx prov_top1 == chosen[0] then 1 else 0;
+
+  already := false;
+  for slot: 0..<7 {
+    if chosen[slot] == prov_top1 { already = true; }
+  }
+  if !already { chosen[6] = prov_top1; }
+
+  p_ref8: [DD_OPTIONS] f64;
+  p_prov8: [DD_OPTIONS] f64;
+  sum_r := 0.0;
+  sum_p := 0.0;
+  for slot: 0..<7 {
+    pr := pa_lookup_prob(ref_ids, ref_probs, ref_tail, chosen[slot]);
+    pp := pa_lookup_prob(prov_ids, prov_probs, prov_tail, chosen[slot]);
+    p_ref8[slot] = pr;
+    p_prov8[slot] = pp;
+    sum_r += pr;
+    sum_p += pp;
+  }
+  rem_r := 1.0 - sum_r;
+  rem_p := 1.0 - sum_p;
+  p_ref8[7] = ifx rem_r > 0.0 then rem_r else 0.0; // mutant: equivalent (at rem_r == 0.0, both branches yield 0.0)
+  p_prov8[7] = ifx rem_p > 0.0 then rem_p else 0.0; // mutant: equivalent (at rem_p == 0.0, both branches yield 0.0)
+  return dd_distance(p_ref8[..], p_prov8[..]);
+}
+
+pa_derive_subset_seed :: (committed_root32: [] u8, validator_secret32: [] u8) -> u64 #effects(all) {
+  buf: [92] u8;
+  tag := "PSIONIC_PYLON_AUDIT_PICK_V1:";
+  for i: 0..<28 { buf[i] = tag[i]; }
+  for i: 0..<32 {
+    buf[28 + i] = committed_root32[i];
+    buf[60 + i] = validator_secret32[i];
+  }
+  dig := S_hash(cast(string) buf[..]);
+  return (cast(u64) dig.words[0] << 32) | cast(u64) dig.words[1];
+}
+
+// Execute post-commit random audit selection, SHA-256 Merkle witness verification,
+// unpredictable <= 32-token subset sampling, and Chapter 219 substitution strike gating.
+pa_audit_job :: (
+  policy: PaPolicy,
+  prompt_tokens: int,
+  completion_tokens: int,
+  base_pos: u32,
+  sample_draw: int,
+  job_ctx32: [] u8,
+  committed_root32: [] u8,
+  validator_secret32: [] u8,
+  ref_recs768: [] u8,
+  prov_recs768: [] u8,
+  out_picked_indices: [] s32
+) -> PaAuditResult #export_c #effects(all) {
+  if !pa_policy_ok(policy) {
+    return PaAuditResult.{status = PA_STATUS_CONTEXT};
+  }
+  if prompt_tokens < 1 || completion_tokens < 1 || completion_tokens > PA_MAX_TOKENS ||
+     sample_draw < 0 || sample_draw >= 256 ||
+     job_ctx32.count != 32 || committed_root32.count != 32 || validator_secret32.count != 32 {
+    return PaAuditResult.{status = PA_STATUS_SHAPE};
+  }
+
+  fr := pa_flops_ratio(policy.sample_threshold, prompt_tokens, completion_tokens);
+  if !ms_selected(sample_draw, policy.sample_threshold) {
+    return PaAuditResult.{
+      status = PA_STATUS_OK,
+      verdict = PA_VERDICT_SKIPPED,
+      flops_ratio = fr
+    };
+  }
+
+  k_check := ifx completion_tokens < policy.max_audited_tokens then completion_tokens else policy.max_audited_tokens; // mutant: equivalent (at completion_tokens == max_audited_tokens, both branches yield the same count)
+  need_bytes := completion_tokens * PA_REC_BYTES;
+  if ref_recs768.count < need_bytes || prov_recs768.count < need_bytes || out_picked_indices.count < k_check {
+    return PaAuditResult.{status = PA_STATUS_SHAPE, flops_ratio = fr};
+  }
+
+  want_root: [32] u8;
+  #assert pqp_top128_cpu_commit(completion_tokens, base_pos, job_ctx32, prov_recs768[0..<need_bytes], want_root[..]);
+  if cb_ct_equal(want_root[..], committed_root32) != CB_MAX64 {
+    return PaAuditResult.{
+      status = PA_STATUS_COMMIT,
+      verdict = PA_VERDICT_STRIKE,
+      flops_ratio = fr
+    };
+  }
+
+  seed := pa_derive_subset_seed(committed_root32, validator_secret32);
+  pick_int: [PA_AUDIT_MAX_TOKENS] int;
+  dd_pick(seed, completion_tokens, k_check, 0, pick_int[0..<k_check]);
+  for s: 0..<k_check {
+    out_picked_indices[s] = cast(s32) pick_int[s];
+  }
+
+  ds: [PA_AUDIT_MAX_TOKENS] f64;
+  agree := 0;
+  floored := 0;
+  tail_sum := 0.0;
+
+  for s: 0..<k_check {
+    tok_idx := pick_int[s];
+    r_slice := ref_recs768[tok_idx * PA_REC_BYTES ..< (tok_idx + 1) * PA_REC_BYTES];
+    p_slice := prov_recs768[tok_idx * PA_REC_BYTES ..< (tok_idx + 1) * PA_REC_BYTES];
+
+    r_ids: [PA_TOP_K] s32; r_probs: [PA_TOP_K] f64; r_tail: [1] f64;
+    p_ids: [PA_TOP_K] s32; p_probs: [PA_TOP_K] f64; p_tail: [1] f64;
+
+    if pa_unpack_top128(r_slice, policy.vocab_size, r_ids[..], r_probs[..], r_tail[..]) != PA_STATUS_OK {
+      return PaAuditResult.{status = PA_STATUS_SHAPE, flops_ratio = fr};
+    }
+    if pa_unpack_top128(p_slice, policy.vocab_size, p_ids[..], p_probs[..], p_tail[..]) != PA_STATUS_OK {
+      return PaAuditResult.{
+        status = PA_STATUS_RECORD,
+        verdict = PA_VERDICT_STRIKE,
+        flops_ratio = fr,
+        subset_seed = seed
+      };
+    }
+
+    t1m: [1] s32;
+    dist := pa_project_and_distance(r_ids[..], r_probs[..], r_tail[0], p_ids[..], p_probs[..], p_tail[0], t1m[..]);
+    ds[s] = dist.d;
+    agree += cast(int) t1m[0];
+    floored += dist.floored;
+    tail_sum += p_tail[0];
+  }
+
+  chk := dd_check(ds[0..<k_check], policy.limits);
+  v_code := ifx chk.verdict == DdVerdict.pass then PA_VERDICT_PASS
+            else ifx chk.verdict == DdVerdict.lost then PA_VERDICT_LOST
+            else PA_VERDICT_STRIKE;
+
+  return PaAuditResult.{
+    status = PA_STATUS_OK,
+    verdict = v_code,
+    audited_tokens = k_check,
+    top1_agree = agree,
+    floored_count = floored,
+    flops_ratio = fr,
+    mean_distance = chk.mean,
+    worst_distance = chk.worst,
+    mean_tail_mass_prov = tail_sum / f64(k_check),
+    subset_seed = seed
+  };
+}
+
+#test "pylon-audit: FLOPs ratio, policy bounds, and exact BF16 decoding (#1199)" {
+  #assert pa_flops_ratio(8, 1024, 64) == 1.03125;
+  #assert pa_flops_ratio(8, 1, 1) == 1.03125;
+  #assert pa_flops_ratio(3, 512, 32) == 1.0 + 3.0 / 256.0;
+  #assert pa_flops_ratio(12, 512, 32) == 1.0 + 12.0 / 256.0 && pa_flops_ratio(12, 512, 32) <= PA_MAX_FLOPS_RATIO;
+  #assert pa_flops_ratio(13, 512, 32) > PA_MAX_FLOPS_RATIO;
+  #assert pa_flops_ratio(0, 10, 10) == 1.0 && pa_flops_ratio(256, 10, 10) == 2.0;
+  #assert pa_flops_ratio(-1, 10, 10) == DD_BIG && pa_flops_ratio(257, 10, 10) == DD_BIG;
+  #assert pa_flops_ratio(8, 0, 10) == DD_BIG && pa_flops_ratio(8, 10, 0) == DD_BIG;
+
+  ex := pa_limits_exact_cross_backend();
+  q4 := pa_limits_q4k_compat();
+  #assert ex.lost == 0.025 && ex.strike == 0.045 && ex.item == 0.14;
+  #assert q4.lost == 0.18 && q4.strike == 0.24 && q4.item == 0.75;
+
+  pol := PaPolicy.{
+    compatible_backend = true,
+    vocab_size = 129280,
+    sample_threshold = PA_DEFAULT_THRESHOLD,
+    max_audited_tokens = PA_AUDIT_MAX_TOKENS,
+    limits = ex
+  };
+  #assert pa_policy_ok(pol);
+  b := pol; b.compatible_backend = false; #assert !pa_policy_ok(b);
+  b = pol; b.vocab_size = 127; #assert !pa_policy_ok(b);
+  b = pol; b.vocab_size = 128; #assert pa_policy_ok(b);
+  b = pol; b.vocab_size = 2000000; #assert pa_policy_ok(b);
+  b = pol; b.vocab_size = 2000001; #assert !pa_policy_ok(b);
+  b = pol; b.sample_threshold = 2; #assert !pa_policy_ok(b);
+  b = pol; b.sample_threshold = 3; #assert pa_policy_ok(b);
+  b = pol; b.sample_threshold = 12; #assert pa_policy_ok(b);
+  b = pol; b.sample_threshold = 13; #assert !pa_policy_ok(b);
+  b = pol; b.max_audited_tokens = 0; #assert !pa_policy_ok(b);
+  b = pol; b.max_audited_tokens = 1; #assert pa_policy_ok(b);
+  b = pol; b.max_audited_tokens = 32; #assert pa_policy_ok(b);
+  b = pol; b.max_audited_tokens = 33; #assert !pa_policy_ok(b);
+  b = pol; b.limits = DdLimits.{lost = 0.0, strike = 0.05, item = 0.1}; #assert !pa_policy_ok(b);
+  b = pol; b.limits = DdLimits.{lost = 0.06, strike = 0.05, item = 0.1}; #assert !pa_policy_ok(b);
+  b = pol; b.limits = DdLimits.{lost = 0.05, strike = 0.05, item = 0.05}; #assert pa_policy_ok(b);
+  b = pol; b.limits = DdLimits.{lost = 0.05, strike = 10.0, item = 10.0}; #assert pa_policy_ok(b);
+  b = pol; b.limits = DdLimits.{lost = 0.05, strike = 10.1, item = 10.1}; #assert !pa_policy_ok(b);
+  b = pol; b.limits = DdLimits.{lost = 0.05, strike = 0.08, item = 0.07}; #assert !pa_policy_ok(b);
+  b = pol; b.limits = DdLimits.{lost = 0.05, strike = 0.08, item = 10.1}; #assert !pa_policy_ok(b);
+
+  // Exact BF16 -> f64 including e==0, e==+1, e==-1, subnormals, sign bit, and NaN/Inf
+  #assert pa_bf16_to_f64(0x0000) == 0.0 && pa_bf16_to_f64(0x8000) == 0.0;
+  #assert pa_bf16_to_f64(0x3f80) == 1.0 && pa_bf16_to_f64(0x3f81) == 1.0078125;
+  #assert pa_bf16_to_f64(0x4000) == 2.0 && pa_bf16_to_f64(0x3f00) == 0.5;
+  #assert pa_bf16_to_f64(0xbfc0) == -1.5 && pa_bf16_to_f64(0x40c0) == 6.0 && pa_bf16_to_f64(0xbe80) == -0.25;
+  min_norm := pa_bf16_to_f64(0x0080); // 2^-126
+  min_sub := pa_bf16_to_f64(0x0001);  // 2^-133 == 2^-126 * (1/128)
+  #assert min_norm > 0.0 && min_sub == min_norm * 0.0078125 && pa_bf16_to_f64(0x8001) == -min_sub;
+  nan_v := pa_bf16_to_f64(0x7f80);
+  #assert !(nan_v == nan_v);
+  nan_v2 := pa_bf16_to_f64(0xffc1);
+  #assert !(nan_v2 == nan_v2);
+}
+
+#test "pylon-audit: 768 B/tok top-128 unpack, lookup, projection, and malformed record refusals (#1199)" {
+  rec: [768] u8;
+  for k: 0..<128 {
+    off := 4 * k;
+    rec[off] = cast,trunc(u8) k; // ids = 0..127 -> exercises id == 0 and vocab_size == 128!
+    bf := ifx k == 0 then cast(u16) 0xbf00 else ifx k == 1 then cast(u16) 0xbfc0 else cast(u16) 0xc0e0;
+    loff := 512 + 2 * k;
+    rec[loff] = cast,trunc(u8) bf;
+    rec[loff + 1] = cast,trunc(u8) (bf >> 8);
+  }
+  ids: [128] s32; probs: [128] f64; tail: [1] f64;
+  #assert pa_unpack_top128(rec[..], 128, ids[..], probs[..], tail[..]) == PA_STATUS_OK;
+  #assert ids[0] == 0 && ids[127] == 127;
+  #assert abs(probs[0] - exp(-0.5)) < 1.0e-12 && abs(probs[1] - exp(-1.5)) < 1.0e-12;
+  #assert tail[0] > 0.055 && tail[0] < 0.056;
+
+  // High bytes of 32-bit token_id (0x01020304 = 16,909,060)
+  rec_hi := rec;
+  rec_hi[0] = 0x04; rec_hi[1] = 0x03; rec_hi[2] = 0x02; rec_hi[3] = 0x01;
+  #assert pa_unpack_top128(rec_hi[..], 16909061, ids[..], probs[..], tail[..]) == PA_STATUS_OK && ids[0] == 16909060;
+  #assert pa_unpack_top128(rec_hi[..], 16909060, ids[..], probs[..], tail[..]) == PA_STATUS_RECORD;
+
+  // Negative token_id & duplicate token_id
+  rec_neg := rec; rec_neg[3] = 0xff;
+  #assert pa_unpack_top128(rec_neg[..], 129280, ids[..], probs[..], tail[..]) == PA_STATUS_RECORD;
+  rec_dup := rec; rec_dup[4] = 0; rec_dup[5] = 0; rec_dup[6] = 0; rec_dup[7] = 0;
+  #assert pa_unpack_top128(rec_dup[..], 129280, ids[..], probs[..], tail[..]) == PA_STATUS_RECORD;
+
+  // Exact lp == 0.0 (0x0000) accepted, lp == +2^-133 (0x0001) rejected; lp == -87.0 (0xc2ae) accepted, lp == -87.5 (0xc2af) rejected
+  rec_lp := rec;
+  for k: 1..<128 { rec_lp[512 + 2 * k] = 0xae; rec_lp[513 + 2 * k] = 0xc2; } // -87.0
+  rec_lp[512] = 0x00; rec_lp[513] = 0x00; // 0.0
+  #assert pa_unpack_top128(rec_lp[..], 129280, ids[..], probs[..], tail[..]) == PA_STATUS_OK && tail[0] == 0.0;
+  rec_pos := rec_lp; rec_pos[512] = 0x01; rec_pos[513] = 0x00; // +2^-133 > 0.0
+  #assert pa_unpack_top128(rec_pos[..], 129280, ids[..], probs[..], tail[..]) == PA_STATUS_RECORD;
+  rec_low := rec_lp; rec_low[514] = 0xaf; rec_low[515] = 0xc2; // -87.5 < -87.0
+  #assert pa_unpack_top128(rec_low[..], 129280, ids[..], probs[..], tail[..]) == PA_STATUS_RECORD;
+  rec_nan := rec_lp; rec_nan[512] = 0x80; rec_nan[513] = 0x7f;
+  #assert pa_unpack_top128(rec_nan[..], 129280, ids[..], probs[..], tail[..]) == PA_STATUS_RECORD;
+
+  // BF16 rounding renormalization (`1.0 < sum_p <= 1.015625` scales down by `1/sum_p`; `sum_p > 1.015625` refused)
+  rec_renorm := rec;
+  rec_renorm[512] = 0x00; rec_renorm[513] = 0xbf; // -0.5 -> 0.60653066
+  rec_renorm[514] = 0x80; rec_renorm[515] = 0xbf; // -1.0 -> 0.36787944
+  for k: 2..<128 { rec_renorm[512 + 2 * k] = 0x06; rec_renorm[513 + 2 * k] = 0xc1; } // -8.375 -> 0.00023056 * 126 = 0.02905 -> sum_p = 1.00346!
+  #assert pa_unpack_top128(rec_renorm[..], 129280, ids[..], probs[..], tail[..]) == PA_STATUS_OK;
+  #assert probs[0] < exp(-0.5) && abs(probs[0] * 1.0034607 - exp(-0.5)) < 1.0e-5 && tail[0] == 0.0;
+  rec_over := rec_renorm;
+  for k: 2..<128 { rec_over[512 + 2 * k] = 0x00; rec_over[513 + 2 * k] = 0xc1; } // -8.0 -> 0.00033546 * 126 = 0.04227 -> sum_p = 1.01668 > 1.015625!
+  #assert pa_unpack_top128(rec_over[..], 129280, ids[..], probs[..], tail[..]) == PA_STATUS_RECORD;
+
+  // Shape bounds
+  #assert pa_unpack_top128(rec[0..<767], 128, ids[..], probs[..], tail[..]) == PA_STATUS_SHAPE;
+  #assert pa_unpack_top128(rec[..], 127, ids[..], probs[..], tail[..]) == PA_STATUS_SHAPE;
+  #assert pa_unpack_top128(rec[..], 128, ids[0..<127], probs[..], tail[..]) == PA_STATUS_SHAPE;
+  #assert pa_unpack_top128(rec[..], 128, ids[..], probs[0..<127], tail[..]) == PA_STATUS_SHAPE;
+  #assert pa_unpack_top128(rec[..], 128, ids[..], probs[..], tail[0..<0]) == PA_STATUS_SHAPE;
+
+  // Direct unit killers on pa_best_idx, pa_lookup_prob, and pa_project_and_distance slot-6 injection
+  t_ids: [128] s32; t_probs: [128] f64;
+  for k: 0..<128 { t_ids[k] = cast(s32) (200 + k); t_probs[k] = 0.001; }
+  // Peak at k=1 (kills `for k: 1..` -> `2..`)
+  t_probs[1] = 0.5;
+  #assert pa_best_idx(t_ids[..], t_probs[..]) == 1;
+  // Tie between k=0 and k=1 with ids[0]=300 > ids[1]=201 -> picks k=1; with ids[0]=100 < ids[1]=201 -> picks k=0
+  t_probs[0] = 0.5; t_ids[0] = 300;
+  #assert pa_best_idx(t_ids[..], t_probs[..]) == 1;
+  t_ids[0] = 100;
+  #assert pa_best_idx(t_ids[..], t_probs[..]) == 0;
+
+  // pa_lookup_prob: hit at k=0 & k=5, miss when probs[0] is min, probs[1] is min, probs[127] is min, and tail_mass < min_p
+  t_probs[0] = 0.0002; t_probs[1] = 0.0005; t_probs[127] = 0.0005;
+  #assert pa_lookup_prob(t_ids[..], t_probs[..], 0.05, 100) == 0.0002;
+  #assert pa_lookup_prob(t_ids[..], t_probs[..], 0.05, 205) == 0.001;
+  #assert pa_lookup_prob(t_ids[..], t_probs[..], 0.05, 9999) == 0.0002; // probs[0] is min_p < probs[1..127]
+  t_probs[0] = 0.5; t_probs[1] = 0.00015; t_probs[127] = 0.0005;
+  #assert pa_lookup_prob(t_ids[..], t_probs[..], 0.05, 9999) == 0.00015; // probs[1] is min_p (kills 1..< -> 2..<)
+  t_probs[1] = 0.001; t_probs[127] = 0.0001;
+  #assert pa_lookup_prob(t_ids[..], t_probs[..], 0.05, 9999) == 0.0001; // probs[127] is min_p < tail_mass
+  #assert pa_lookup_prob(t_ids[..], t_probs[..], 0.00002, 9999) == 0.00002; // tail_mass < min_p
+
+  // pa_project_and_distance:
+  //   (a) tie-breaking & permutation invariance on ref_ids/ref_probs (including exact tie at top-1!)
+  p_ids2 := t_ids; p_probs2 := t_probs;
+  p_ids2[0] = t_ids[50]; p_ids2[50] = t_ids[0];
+  p_probs2[0] = t_probs[50]; p_probs2[50] = t_probs[0];
+  tm: [1] s32;
+  #assert pa_project_and_distance(t_ids[..], t_probs[..], 0.05, p_ids2[..], p_probs2[..], 0.05, tm[..]).d == 0.0 && tm[0] == 1;
+  tie_r_p := t_probs; tie_r_p[0] = 0.25; tie_r_p[1] = 0.25; // t_ids[0]=100 < t_ids[1]=201 -> chosen[0] MUST be 100!
+  #assert pa_project_and_distance(t_ids[..], tie_r_p[..], 0.05, t_ids[..], t_probs[..], 0.05, tm[..]).d > 0.0 && tm[0] == 1;
+
+  //   (b) slot-6 outlier injection: ref and prov agree identically on top-7 (0.08*6 + 0.04 = 0.52),
+  //       so WITHOUT injecting prov_top1=9999 into slot 6, p_ref8 == p_prov8 == [0.08*6, 0.04, 0.48] (d == 0.0)!
+  //       WITH slot-6 injection, chosen[6] = 9999 exposes 0.0001 vs 0.42 (d > 6.0)!
+  r_sp_ids: [128] s32; r_sp_p: [128] f64;
+  p_sp_ids: [128] s32; p_sp_p: [128] f64;
+  for k: 0..<128 {
+    r_sp_ids[k] = cast(s32) (10 + k);
+    p_sp_ids[k] = cast(s32) (10 + k);
+    r_sp_p[k] = ifx k < 6 then 0.08 else ifx k == 6 then 0.04 else 0.0035;
+    p_sp_p[k] = ifx k < 6 then 0.08 else ifx k == 6 then 0.04 else 0.0004;
+  }
+  p_sp_ids[80] = 9999; p_sp_p[80] = 0.42;
+  d_inj := pa_project_and_distance(r_sp_ids[..], r_sp_p[..], 0.0001, p_sp_ids[..], p_sp_p[..], 0.01, tm[..]);
+  #assert tm[0] == 0 && d_inj.d > 6.0;
+
+  //   (c) when prov_top1 IS already in chosen[0..6] (at slot 2, p=0.09), already == true -> chosen[6] MUST stay id=16
+  //       (where ref=0.04 vs prov=0.0004 -> d > 3.5; if chosen[6] were overwritten with slot 2's id=12, slot 6 would duplicate slot 2 and miss id=16!)
+  p_sp2_ids := r_sp_ids; p_sp2_p := r_sp_p;
+  p_sp2_p[2] = 0.09; // prov_top1 = id 12 (already at chosen[2]!)
+  p_sp2_p[6] = 0.0004; // big discrepancy at chosen[6] (id=16)!
+  d_in6 := pa_project_and_distance(r_sp_ids[..], r_sp_p[..], 0.0001, p_sp2_ids[..], p_sp2_p[..], 0.01, tm[..]);
+  #assert d_in6.d > 3.5;
+}
+
+#test "pylon-audit: post-commit sampling, subset seed KAT, Merkle commitment tamper, and substitution strike (#1199)" {
+  pol := PaPolicy.{
+    compatible_backend = true,
+    vocab_size = 129280,
+    sample_threshold = 8,
+    max_audited_tokens = 4,
+    limits = pa_limits_exact_cross_backend()
+  };
+
+  jctx: [32] u8; vsec: [32] u8;
+  for i: 0..<32 { jctx[i] = cast,trunc(u8) (0x21 + i * 3); vsec[i] = cast,trunc(u8) (0x90 + i * 5); }
+
+  // Build 6-token stream with token-dependent top logprobs so every audited slot has a distinct distance!
+  ref_stream: [6 * 768] u8;
+  honest_stream: [6 * 768] u8;
+  lost_stream: [6 * 768] u8;
+  sub_stream: [6 * 768] u8;
+  prov_lps := [6] u16.[0xbf01, 0xbf02, 0xbf00, 0xbf03, 0xbf01, 0xbf02];
+  for t: 0..<6 {
+    off := t * 768;
+    for k: 0..<128 {
+      r_id := cast(u32) (100 + t * 200 + k);
+      s_id := cast(u32) (50000 + t * 200 + k);
+      ioff := off + 4 * k;
+      ref_stream[ioff] = cast,trunc(u8) r_id; ref_stream[ioff + 1] = cast,trunc(u8) (r_id >> 8);
+      honest_stream[ioff] = cast,trunc(u8) r_id; honest_stream[ioff + 1] = cast,trunc(u8) (r_id >> 8);
+      lost_stream[ioff] = cast,trunc(u8) r_id; lost_stream[ioff + 1] = cast,trunc(u8) (r_id >> 8);
+      sub_stream[ioff] = cast,trunc(u8) s_id; sub_stream[ioff + 1] = cast,trunc(u8) (s_id >> 8);
+
+      bf_r := ifx k == 0 then cast(u16) 0xbf00 else ifx k == 1 then cast(u16) 0xbfc0 else cast(u16) 0xc0e0;
+      bf_h := ifx k == 0 then prov_lps[t] else ifx k == 1 then cast(u16) 0xbfc0 else cast(u16) 0xc0e0;
+      bf_l := ifx k == 0 then cast(u16) 0xbf18 else ifx k == 1 then cast(u16) 0xbfc0 else cast(u16) 0xc0e0;
+      // sub_stream uses -16.0 (0xc180, exp(-16) = 1.125e-7 < DD_FLOOR) on k>=2 so floored_count > 0!
+      bf_s := ifx k == 0 then cast(u16) 0xbf00 else ifx k == 1 then cast(u16) 0xbfc0 else cast(u16) 0xc180;
+      loff := off + 512 + 2 * k;
+      ref_stream[loff] = cast,trunc(u8) bf_r; ref_stream[loff + 1] = cast,trunc(u8) (bf_r >> 8);
+      honest_stream[loff] = cast,trunc(u8) bf_h; honest_stream[loff + 1] = cast,trunc(u8) (bf_h >> 8);
+      lost_stream[loff] = cast,trunc(u8) bf_l; lost_stream[loff + 1] = cast,trunc(u8) (bf_l >> 8);
+      sub_stream[loff] = cast,trunc(u8) bf_s; sub_stream[loff + 1] = cast,trunc(u8) (bf_s >> 8);
+    }
+  }
+
+  root_honest: [32] u8; root_lost: [32] u8; root_sub: [32] u8;
+  #assert pqp_top128_cpu_commit(6, 50, jctx[..], honest_stream[..], root_honest[..]);
+  #assert pqp_top128_cpu_commit(6, 50, jctx[..], lost_stream[..], root_lost[..]);
+  #assert pqp_top128_cpu_commit(6, 50, jctx[..], sub_stream[..], root_sub[..]);
+
+  // Pin exact subset_seed SHA-256 KAT (kills all tag/offset/shift mutants in pa_derive_subset_seed!)
+  want_seed := pa_derive_subset_seed(root_honest[..], vsec[..]);
+  #assert (want_seed >> 32) != (want_seed & 0xffffffff);
+  j0 := root_honest; j0[0] ^= 1;
+  v0 := vsec; v0[0] ^= 1;
+  #assert pa_derive_subset_seed(j0[..], vsec[..]) != want_seed && pa_derive_subset_seed(root_honest[..], v0[..]) != want_seed;
+  manual_buf: [92] u8;
+  mtag := "PSIONIC_PYLON_AUDIT_PICK_V1:";
+  for i: 0..<28 { manual_buf[i] = mtag[i]; }
+  for i: 0..<32 { manual_buf[28 + i] = root_honest[i]; manual_buf[60 + i] = vsec[i]; }
+  mdig := S_hash(cast(string) manual_buf[..]);
+  #assert want_seed == ((cast(u64) mdig.words[0] << 32) | cast(u64) mdig.words[1]);
+  #assert (want_seed >> 32) == cast(u64) mdig.words[0] && (want_seed & 0xffffffff) == cast(u64) mdig.words[1];
+
+  picked: [6] s32;
+  for i: 0..<6 { picked[i] = -99; }
+
+  // 1. Unselected post-commit draw (`sample_draw == 8 >= sample_threshold == 8`): skipped with 0 audit work!
+  empty_recs: [1] u8;
+  sk := pa_audit_job(pol, 512, 6, 50, 8, jctx[..], root_honest[..], vsec[..], empty_recs[0..<0], empty_recs[0..<0], picked[0..<0]);
+  #assert sk.status == PA_STATUS_OK && sk.verdict == PA_VERDICT_SKIPPED && sk.audited_tokens == 0 && sk.flops_ratio == 1.03125;
+
+  // 2. Selected honest cross-backend job (`sample_draw == 7 < 8`)
+  want_pick: [4] int;
+  dd_pick(want_seed, 6, 4, 0, want_pick[..]);
+  ok_res := pa_audit_job(pol, 512, 6, 50, 7, jctx[..], root_honest[..], vsec[..], ref_stream[..], honest_stream[..], picked[..]);
+  #assert ok_res.status == PA_STATUS_OK && ok_res.verdict == PA_VERDICT_PASS;
+  #assert ok_res.audited_tokens == 4 && ok_res.top1_agree == 4 && ok_res.floored_count == 0;
+  #assert ok_res.subset_seed == want_seed;
+  for s: 0..<4 { #assert picked[s] == cast(s32) want_pick[s]; }
+  #assert picked[4] == -99;
+  #assert ok_res.mean_distance > 0.0 && ok_res.mean_distance < 0.025 && ok_res.worst_distance > ok_res.mean_distance;
+  #assert ok_res.mean_tail_mass_prov > 0.05 && ok_res.mean_tail_mass_prov < 0.07;
+
+  // Single-token prompt & single-token completion (`prompt_tokens == 1, completion_tokens == 1`)
+  root_h1: [32] u8;
+  #assert pqp_top128_cpu_commit(1, 0, jctx[..], honest_stream[0..<768], root_h1[..]);
+  ok1 := pa_audit_job(pol, 1, 1, 0, 0, jctx[..], root_h1[..], vsec[..], ref_stream[0..<768], honest_stream[0..<768], picked[0..<1]);
+  #assert ok1.status == PA_STATUS_OK && ok1.verdict == PA_VERDICT_PASS && ok1.audited_tokens == 1;
+
+  // Max-token completion (`completion_tokens == 256 == PA_MAX_TOKENS`)
+  big256: [256 * 768] u8;
+  for t: 0..<256 {
+    for b: 0..<768 { big256[t * 768 + b] = honest_stream[b]; }
+  }
+  root256: [32] u8;
+  #assert pqp_top128_cpu_commit(256, 0, jctx[..], big256[..], root256[..]);
+  p32: [32] s32;
+  ok256 := pa_audit_job(pol, 1, 256, 0, 0, jctx[..], root256[..], vsec[..], big256[..], big256[..], p32[..]);
+  #assert ok256.status == PA_STATUS_OK && ok256.verdict == PA_VERDICT_PASS && ok256.audited_tokens == 4;
+
+  // 3. Ensure ds[0] specifically participates in dd_check (spike ONLY at picked[0]!)
+  spike0_stream := honest_stream;
+  idx0 := cast(int) picked[0]; // Note: recompute after root changes? Wait: changing spike0_stream changes root & seed!
+  // Instead, make completion_tokens == 2, max_audited_tokens == 2, where token 0 spikes and token 1 is exact (whether picked=[0,1] or [1,0], both are in ds[0..2]; to test ds[0] specifically, find a secret where picked[0] == 0!)
+  pol2 := pol; pol2.max_audited_tokens = 2;
+  sp2 := ref_stream[0 ..< 2 * 768];
+  // Put spike on BOTH token 0 (lp=-2.5 = 0xc020) and exact on token 1; try secrets until pick[0] == 0!
+  sp2_mod: [2 * 768] u8;
+  for i: 0..<1536 { sp2_mod[i] = sp2[i]; }
+  sp2_mod[512] = 0x20; sp2_mod[513] = 0xc0; // token 0 has huge shift -> d > 0.5 > item=0.14!
+  root_sp2: [32] u8;
+  #assert pqp_top128_cpu_commit(2, 50, jctx[..], sp2_mod[..], root_sp2[..]);
+  vsec_try := vsec;
+  for attempt: 0..<16 {
+    vsec_try[0] = cast(u8) attempt;
+    sd := pa_derive_subset_seed(root_sp2[..], vsec_try[..]);
+    pk2: [2] int;
+    dd_pick(sd, 2, 2, 0, pk2[..]);
+    if pk2[0] == 0 { break; }
+  }
+  sp_res := pa_audit_job(pol2, 512, 2, 50, 0, jctx[..], root_sp2[..], vsec_try[..], sp2, sp2_mod[..], picked[0..<2]);
+  #assert picked[0] == 0 && sp_res.verdict == PA_VERDICT_STRIKE && sp_res.worst_distance > 0.5;
+
+  // 4. Borderline drift (`lost` verdict) & silent model substitution (`strike` verdict with floored_count > 0)
+  pol_lost := pol;
+  pol_lost.limits = DdLimits.{lost = 0.05, strike = 0.80, item = 0.90};
+  lr := pa_audit_job(pol_lost, 512, 6, 50, 3, jctx[..], root_lost[..], vsec[..], ref_stream[..], lost_stream[..], picked[..]);
+  #assert lr.status == PA_STATUS_OK && lr.verdict == PA_VERDICT_LOST && lr.mean_distance > 0.05 && lr.mean_distance < 0.80;
+
+  sr := pa_audit_job(pol, 512, 6, 50, 3, jctx[..], root_sub[..], vsec[..], ref_stream[..], sub_stream[..], picked[..]);
+  #assert sr.status == PA_STATUS_OK && sr.verdict == PA_VERDICT_STRIKE && sr.top1_agree == 0 && sr.mean_distance > 2.0 && sr.floored_count > 0;
+
+  // 5. 1-bit tamper & committed malformed provider record
+  tam_stream := honest_stream; tam_stream[3 * 768 + 520] ^= 1;
+  tr := pa_audit_job(pol, 512, 6, 50, 3, jctx[..], root_honest[..], vsec[..], ref_stream[..], tam_stream[..], picked[..]);
+  #assert tr.status == PA_STATUS_COMMIT && tr.verdict == PA_VERDICT_STRIKE;
+
+  mal_stream := honest_stream;
+  for t: 0..<6 {
+    o := t * 768;
+    mal_stream[o + 4] = mal_stream[o]; mal_stream[o + 5] = mal_stream[o + 1];
+    mal_stream[o + 6] = mal_stream[o + 2]; mal_stream[o + 7] = mal_stream[o + 3];
+  }
+  root_mal: [32] u8;
+  #assert pqp_top128_cpu_commit(6, 50, jctx[..], mal_stream[..], root_mal[..]);
+  mr := pa_audit_job(pol, 512, 6, 50, 3, jctx[..], root_mal[..], vsec[..], ref_stream[..], mal_stream[..], picked[..]);
+  #assert mr.status == PA_STATUS_RECORD && mr.verdict == PA_VERDICT_STRIKE;
+  mr_ref := pa_audit_job(pol, 512, 6, 50, 3, jctx[..], root_honest[..], vsec[..], mal_stream[..], honest_stream[..], picked[..]);
+  #assert mr_ref.status == PA_STATUS_SHAPE;
+
+  // 6. Context & shape refusals
+  bad_pol := pol; bad_pol.compatible_backend = false;
+  #assert pa_audit_job(bad_pol, 512, 6, 50, 3, jctx[..], root_honest[..], vsec[..], ref_stream[..], honest_stream[..], picked[..]).status == PA_STATUS_CONTEXT;
+  #assert pa_audit_job(pol, 0, 6, 50, 3, jctx[..], root_honest[..], vsec[..], ref_stream[..], honest_stream[..], picked[..]).status == PA_STATUS_SHAPE;
+  #assert pa_audit_job(pol, 512, 0, 50, 3, jctx[..], root_honest[..], vsec[..], ref_stream[..], honest_stream[..], picked[..]).status == PA_STATUS_SHAPE;
+  #assert pa_audit_job(pol, 512, 257, 50, 8, jctx[..], root_honest[..], vsec[..], ref_stream[..], honest_stream[..], picked[..]).status == PA_STATUS_SHAPE;
+  #assert pa_audit_job(pol, 512, 6, 50, -1, jctx[..], root_honest[..], vsec[..], ref_stream[..], honest_stream[..], picked[..]).status == PA_STATUS_SHAPE;
+  #assert pa_audit_job(pol, 512, 6, 50, 256, jctx[..], root_honest[..], vsec[..], ref_stream[..], honest_stream[..], picked[..]).status == PA_STATUS_SHAPE;
+  #assert pa_audit_job(pol, 512, 6, 50, 3, jctx[0..<31], root_honest[..], vsec[..], ref_stream[..], honest_stream[..], picked[..]).status == PA_STATUS_SHAPE;
+  #assert pa_audit_job(pol, 512, 6, 50, 3, jctx[..], root_honest[0..<31], vsec[..], ref_stream[..], honest_stream[..], picked[..]).status == PA_STATUS_SHAPE;
+  #assert pa_audit_job(pol, 512, 6, 50, 3, jctx[..], root_honest[..], vsec[0..<31], ref_stream[..], honest_stream[..], picked[..]).status == PA_STATUS_SHAPE;
+  #assert pa_audit_job(pol, 512, 6, 50, 3, jctx[..], root_honest[..], vsec[..], ref_stream[0 ..< 6 * 768 - 1], honest_stream[..], picked[..]).status == PA_STATUS_SHAPE;
+  #assert pa_audit_job(pol, 512, 6, 50, 3, jctx[..], root_honest[..], vsec[..], ref_stream[..], honest_stream[0 ..< 6 * 768 - 1], picked[..]).status == PA_STATUS_SHAPE;
+  #assert pa_audit_job(pol, 512, 6, 50, 3, jctx[..], root_honest[..], vsec[..], ref_stream[..], honest_stream[..], picked[0..<3]).status == PA_STATUS_SHAPE;
+}

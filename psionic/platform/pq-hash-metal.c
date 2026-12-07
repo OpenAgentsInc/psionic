@@ -14,6 +14,8 @@ enum {
     PQH_HT_LEAVES = 512,
     PQH_HT_TOTAL_NODES = 7161,     /* 7 * (1024 - 1) */
     PQH_HT_TOTAL_CHAINS = 125440,  /* 7 * 512 * 35 */
+    PQH_TOP128_REC_WORDS = 192,    /* 768 B / 4 */
+    PQH_TOP128_TOTAL_NODES = 511,  /* 256 + 128 + ... + 1 */
     PQH_ADRS_TREE = 2,
     PQH_ADRS_FORS_TREE = 3
 };
@@ -36,17 +38,19 @@ PmStatus pq_hash_metal_open(PqHashMetalCtx *ctx, const char *metal_src, size_t m
     st = pm_compile(metal_src, metal_len, "pq-sha256-kernels", &ctx->module, &comp_s);
     if (st != PM_OK) return st;
 
-    const char *names[7] = {
+    const char *names[9] = {
         "pqs_fors_leaves",
         "pqs_fors_secrets",
         "pqs_wots_chains_sign",
         "pqs_wots_pk_compress",
         "pqs_merkle_level",
         "pqs_batch_wots_verify",
-        "pqs_batch_wots_pk_compress"
+        "pqs_batch_wots_pk_compress",
+        "pqs_top128_leaves",
+        "pqs_sha256_merkle_level"
     };
-    PmKernel ks[7] = {0};
-    st = pm_kernels_batch(ctx->module, names, 7, ks);
+    PmKernel ks[9] = {0};
+    st = pm_kernels_batch(ctx->module, names, 9, ks);
     if (st != PM_OK) { pq_hash_metal_close(ctx); return st; }
     ctx->k_fors_leaves = ks[0];
     ctx->k_fors_secrets = ks[1];
@@ -55,6 +59,8 @@ PmStatus pq_hash_metal_open(PqHashMetalCtx *ctx, const char *metal_src, size_t m
     ctx->k_merkle_level = ks[4];
     ctx->k_batch_wots_verify = ks[5];
     ctx->k_batch_wots_pk = ks[6];
+    ctx->k_top128_leaves = ks[7];
+    ctx->k_sha256_merkle = ks[8];
 
     if ((st = pm_alloc(8 * 4, &ctx->b_pk_h)) != PM_OK ||
         (st = pm_alloc(4 * 4, &ctx->b_sk_seed)) != PM_OK ||
@@ -71,7 +77,10 @@ PmStatus pq_hash_metal_open(PqHashMetalCtx *ctx, const char *metal_src, size_t m
         (st = pm_alloc((size_t)PQH_MAX_BATCH * 35 * 4, &ctx->b_batch_digits)) != PM_OK ||
         (st = pm_alloc((size_t)PQH_MAX_BATCH * 140 * 4, &ctx->b_batch_sigs)) != PM_OK ||
         (st = pm_alloc_unset((size_t)PQH_MAX_BATCH * 140 * 4, &ctx->b_batch_ep)) != PM_OK ||
-        (st = pm_alloc_unset((size_t)PQH_MAX_BATCH * 4 * 4, &ctx->b_batch_pks)) != PM_OK) {
+        (st = pm_alloc_unset((size_t)PQH_MAX_BATCH * 4 * 4, &ctx->b_batch_pks)) != PM_OK ||
+        (st = pm_alloc(8 * 4, &ctx->b_top128_ctx)) != PM_OK ||
+        (st = pm_alloc_unset((size_t)PQH_MAX_BATCH * PQH_TOP128_REC_WORDS * 4, &ctx->b_top128_recs)) != PM_OK ||
+        (st = pm_alloc_unset((size_t)PQH_TOP128_TOTAL_NODES * 8 * 4, &ctx->b_top128_nodes)) != PM_OK) {
         pq_hash_metal_close(ctx);
         return st;
     }
@@ -85,7 +94,8 @@ void pq_hash_metal_close(PqHashMetalCtx *ctx) {
         &ctx->b_pk_h, &ctx->b_sk_seed, &ctx->b_fors_idx, &ctx->b_fors_descs,
         &ctx->b_fors_secrets, &ctx->b_fors_nodes, &ctx->b_ht_lt, &ctx->b_ht_descs,
         &ctx->b_wots_ep, &ctx->b_ht_nodes, &ctx->b_batch_pk_h, &ctx->b_batch_adrs,
-        &ctx->b_batch_digits, &ctx->b_batch_sigs, &ctx->b_batch_ep, &ctx->b_batch_pks
+        &ctx->b_batch_digits, &ctx->b_batch_sigs, &ctx->b_batch_ep, &ctx->b_batch_pks,
+        &ctx->b_top128_ctx, &ctx->b_top128_recs, &ctx->b_top128_nodes
     };
     for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) {
         if (*bufs[i]) {
@@ -96,7 +106,8 @@ void pq_hash_metal_close(PqHashMetalCtx *ctx) {
     }
     PmKernel *ks[] = {
         &ctx->k_fors_leaves, &ctx->k_fors_secrets, &ctx->k_wots_chains,
-        &ctx->k_wots_pk, &ctx->k_merkle_level, &ctx->k_batch_wots_verify, &ctx->k_batch_wots_pk
+        &ctx->k_wots_pk, &ctx->k_merkle_level, &ctx->k_batch_wots_verify, &ctx->k_batch_wots_pk,
+        &ctx->k_top128_leaves, &ctx->k_sha256_merkle
     };
     for (size_t i = 0; i < sizeof(ks) / sizeof(ks[0]); i++) {
         if (*ks[i]) { pm_kernel_free(*ks[i]); *ks[i] = NULL; }
@@ -360,5 +371,87 @@ PmStatus pq_hash_metal_verify_shrincs_batch(
     );
     free(ws);
     *valid_out = v ? 1 : 0;
+    return PM_OK;
+}
+
+PmStatus pq_hash_metal_commit_top128(
+    PqHashMetalCtx *ctx,
+    int count,
+    uint32_t base_pos,
+    const uint8_t job_ctx32[32],
+    const uint8_t *recs768,
+    uint8_t root_out32[32],
+    uint8_t *leaves_out32,
+    double *gpu_seconds_out
+) {
+    if (!ctx || count < 1 || count > PQH_MAX_BATCH || !job_ctx32 || !recs768 || !root_out32) {
+        return PM_ARGUMENT;
+    }
+    uint32_t *jctx = (uint32_t *)pm_contents(ctx->b_top128_ctx);
+    uint32_t *recs_be = (uint32_t *)pm_contents(ctx->b_top128_recs);
+    uint32_t *nodes = (uint32_t *)pm_contents(ctx->b_top128_nodes);
+    int32_t ph[2] = {0, 0};
+
+    if (!pqp_top128_commit_prepare(
+            count,
+            (coax_v_u8){(uint8_t *)(uintptr_t)job_ctx32, 32},
+            (coax_v_u8){(uint8_t *)(uintptr_t)recs768, (int64_t)count * 768},
+            (coax_v_u32){jctx, 8},
+            (coax_v_u32){recs_be, (int64_t)count * PQH_TOP128_REC_WORDS},
+            (coax_v_u32){nodes, (int64_t)PQH_MAX_BATCH * 8},
+            (coax_v_s32){ph, 2})) {
+        return PM_ARGUMENT;
+    }
+
+    int64_t pow2 = ph[0];
+    int height = (int)ph[1];
+    int64_t lvl_off[9];
+    int64_t cur_off = 0, cur_n = pow2;
+    for (int lvl = 0; lvl <= height; lvl++) {
+        lvl_off[lvl] = cur_off;
+        cur_off += cur_n * 8;
+        cur_n >>= 1;
+    }
+
+    PmBatch batch = NULL;
+    PmStatus st = pm_begin(&batch);
+    if (st != PM_OK) return st;
+
+    PmArg a_lf[4] = {
+        arg_u32(base_pos),
+        arg_v(ctx->b_top128_ctx, 0, 8),
+        arg_v(ctx->b_top128_recs, 0, (int64_t)count * PQH_TOP128_REC_WORDS),
+        arg_v(ctx->b_top128_nodes, 0, pow2 * 8)
+    };
+    int lf_blk = (count >= 64) ? 64 : 32;
+    st = pm_launch(batch, ctx->k_top128_leaves, count, 1, lf_blk, a_lf, 4);
+
+    for (int lvl = 1; lvl <= height && st == PM_OK; lvl++) {
+        int64_t pairs = pow2 >> lvl;
+        PmArg a_mk[3] = {
+            arg_u32((uint32_t)lvl),
+            arg_v(ctx->b_top128_nodes, lvl_off[lvl - 1], pairs * 16),
+            arg_v(ctx->b_top128_nodes, lvl_off[lvl], pairs * 8)
+        };
+        int mk_blk = (pairs >= 64) ? 64 : 32;
+        st = pm_launch(batch, ctx->k_sha256_merkle, pairs, 1, mk_blk, a_mk, 3);
+    }
+    if (st != PM_OK) { pm_abort(batch); return st; }
+
+    double gpu_s = 0.0;
+    st = pm_wait(batch, &gpu_s);
+    if (gpu_seconds_out) *gpu_seconds_out = gpu_s;
+    if (st != PM_OK) return st;
+
+    if (!pqp_u32_be_to_bytes((coax_v_u32){nodes + lvl_off[height], 8}, (coax_v_u8){root_out32, 32}, 8)) {
+        return PM_CHECK;
+    }
+    if (leaves_out32) {
+        if (!pqp_u32_be_to_bytes((coax_v_u32){nodes, (int64_t)count * 8},
+                                 (coax_v_u8){leaves_out32, (int64_t)count * 32},
+                                 (int64_t)count * 8)) {
+            return PM_CHECK;
+        }
+    }
     return PM_OK;
 }

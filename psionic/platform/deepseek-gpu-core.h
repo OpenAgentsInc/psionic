@@ -152,6 +152,24 @@ void ds_default_v41_topology(DsModelConfig *cfg) {
     cfg->engram_rows_total = 0;
     cfg->engram_qtype = DS_QT_Q6_K;
     cfg->vram_slots_per_layer = 32;
+    cfg->role = DS_ROLE_COLOCATED;
+}
+
+const char *ds_role_name(int role) {
+    switch (role) {
+        case DS_ROLE_COLOCATED:   return "colocated";
+        case DS_ROLE_PREFILL_L20: return "prefill_l20";
+        case DS_ROLE_DECODE:      return "decode";
+        default:                  return "invalid";
+    }
+}
+
+int ds_parse_role(const char *s, int *out_role) {
+    if (!s || !out_role) return 0;
+    if (strcmp(s, "colocated") == 0)   { *out_role = DS_ROLE_COLOCATED;   return 1; }
+    if (strcmp(s, "prefill_l20") == 0) { *out_role = DS_ROLE_PREFILL_L20; return 1; }
+    if (strcmp(s, "decode") == 0)      { *out_role = DS_ROLE_DECODE;      return 1; }
+    return 0;
 }
 
 size_t ds_quant_row_bytes(int qtype, int cols) {
@@ -267,6 +285,9 @@ typedef struct {
 
 struct DsEngine {
     DsModelConfig cfg;
+    int active_layers;
+    size_t gpu_weight_bytes;
+    size_t gpu_total_alloc_bytes;
     DsGpuModule module;
     DsGpuKernel kernels[DSK_COUNT];
     DsGpuStream stream;
@@ -349,6 +370,15 @@ static int ds_matrix_needs_act_fp8(int qtype) {
     return qtype == DS_QT_FP8_UE8M0 || qtype == DS_QT_FP4_UE8M0;
 }
 
+static DsStatus ds_alloc_tracked(DsEngine *eng, size_t bytes, int is_weight, DsGpuBuf *out) {
+    DsStatus st = dsg_alloc(bytes, out);
+    if (st == DS_OK && eng) {
+        eng->gpu_total_alloc_bytes += bytes;
+        if (is_weight) eng->gpu_weight_bytes += bytes;
+    }
+    return st;
+}
+
 static DsStatus ds_upload_mat(
     DsEngine *eng, const DsQuantMatrix *src, int rows, int cols, int enforce_trunk_8bit, const char *label, DsGpuMat *dst
 ) {
@@ -366,7 +396,7 @@ static DsStatus ds_upload_mat(
         ds_set_err("invalid weight bytes for '%s' (got %zu, need %zu)", label, src->weight_bytes, expected_w);
         return DS_ERR_ARG;
     }
-    st = dsg_alloc(expected_w, &dst->w_buf);
+    st = ds_alloc_tracked(eng, expected_w, 1, &dst->w_buf);
     if (st != DS_OK) return st;
     st = dsg_upload(dst->w_buf, 0, src->weights, expected_w, eng->stream);
     if (st != DS_OK) return st;
@@ -380,7 +410,7 @@ static DsStatus ds_upload_mat(
             ds_set_err("missing UE8M0 scales for '%s' (got %zu, need %zu)", label, src->scale_bytes, need_sc);
             return DS_ERR_ARG;
         }
-        st = dsg_alloc(need_sc, &dst->sc_buf);
+        st = ds_alloc_tracked(eng, need_sc, 1, &dst->sc_buf);
         if (st != DS_OK) return st;
         st = dsg_upload(dst->sc_buf, 0, src->scales, need_sc, eng->stream);
         if (st != DS_OK) return st;
@@ -407,7 +437,7 @@ static DsStatus ds_upload_vec(DsEngine *eng, const void *src, size_t bytes, cons
         ds_set_err("null vector '%s'", label);
         return DS_ERR_ARG;
     }
-    st = dsg_alloc(bytes, out);
+    st = ds_alloc_tracked(eng, bytes, 1, out);
     if (st != DS_OK) return st;
     return dsg_upload(*out, 0, src, bytes, eng->stream);
 }
@@ -452,8 +482,8 @@ static DsStatus ds_launch_matvec(
 /* Re-seeds Ch 96 hot-expert residency and uploads initial resident slots to VRAM. */
 static DsStatus ds_seed_hot_cache(DsEngine *eng) {
     const DsModelConfig *c = &eng->cfg;
-    int64_t total_exp = (int64_t)c->layers * c->n_experts;
-    int64_t total_slots = (int64_t)c->layers * c->vram_slots_per_layer;
+    int64_t total_exp = (int64_t)eng->active_layers * c->n_experts;
+    int64_t total_slots = (int64_t)eng->active_layers * c->vram_slots_per_layer;
     coax_v_s64 v_prof = { eng->hot_init_profile, total_exp };
     coax_v_s64 v_heat = { eng->hot_heat, total_exp };
     coax_v_s64 v_slots = { eng->hot_slots, total_slots };
@@ -521,6 +551,8 @@ DsStatus ds_engine_reset(DsEngine *eng) {
     eng->last_tok[1] = -1;
     eng->last_tok[2] = -1;
     memset(&eng->stats, 0, sizeof(eng->stats));
+    eng->stats.gpu_weight_bytes = eng->gpu_weight_bytes;
+    eng->stats.gpu_total_alloc_bytes = eng->gpu_total_alloc_bytes;
 
     /* Initialize circular window_scales to valid UE8M0 = 127 (1.0f) and window_data to 0
        so straddling prompt-skip positions never encounter scale=255 NaN bytes. */
@@ -533,12 +565,12 @@ DsStatus ds_engine_reset(DsEngine *eng) {
         return DS_ERR_MEMORY;
     }
     memset(init_scales, 0, (size_t)c->win_cap * (size_t)c->head_dim);
-    for (l = 0; l < c->layers; l++) {
+    for (l = 0; l < eng->active_layers; l++) {
         st = dsg_upload(eng->layers[l].win_data, 0, init_scales, (size_t)c->win_cap * (size_t)c->head_dim, eng->stream);
         if (st != DS_OK) { free(init_scales); free(zeros_f); return st; }
     }
     memset(init_scales, 127, sc_bytes);
-    for (l = 0; l < c->layers; l++) {
+    for (l = 0; l < eng->active_layers; l++) {
         st = dsg_upload(eng->layers[l].win_scales, 0, init_scales, sc_bytes, eng->stream);
         if (st != DS_OK) { free(init_scales); free(zeros_f); return st; }
     }
@@ -555,6 +587,7 @@ DsStatus ds_engine_reset(DsEngine *eng) {
     if (st != DS_OK) return st;
     return dsg_sync(eng->stream);
 }
+
 
 DsStatus ds_engine_open(
     const DsModelConfig *cfg,
@@ -589,8 +622,14 @@ DsStatus ds_engine_open(
         cfg->inter < 32 || (cfg->inter % 32) != 0 ||
         cfg->shared_inter < 32 || (cfg->shared_inter % 32) != 0 ||
         cfg->vocab < 2 || cfg->max_seq < 4 || cfg->max_chunk < 1 ||
-        cfg->vram_slots_per_layer < 0 || cfg->vram_slots_per_layer > cfg->n_experts) {
-        ds_set_err("invalid DsModelConfig dimensions");
+        cfg->vram_slots_per_layer < 0 || cfg->vram_slots_per_layer > cfg->n_experts ||
+        (cfg->role != DS_ROLE_COLOCATED && cfg->role != DS_ROLE_PREFILL_L20 && cfg->role != DS_ROLE_DECODE)) {
+        ds_set_err("invalid DsModelConfig dimensions or role");
+        return DS_ERR_ARG;
+    }
+    if (cfg->role == DS_ROLE_PREFILL_L20 &&
+        (cfg->candidate_source < 20 || cfg->candidate_source + 1 >= cfg->layers)) {
+        ds_set_err("DS_ROLE_PREFILL_L20 requires candidate_source >= 20 and < layers - 1");
         return DS_ERR_ARG;
     }
 
@@ -607,6 +646,7 @@ DsStatus ds_engine_open(
     eng = (DsEngine *)calloc(1, sizeof(*eng));
     if (!eng) return DS_ERR_MEMORY;
     eng->cfg = *cfg;
+    eng->active_layers = (cfg->role == DS_ROLE_PREFILL_L20) ? (cfg->candidate_source + 1) : cfg->layers;
 
     st = dsg_stream_create(&eng->stream);
     if (st != DS_OK) { ds_engine_close(eng); return st; }
@@ -614,7 +654,7 @@ DsStatus ds_engine_open(
     st = dsg_compile(kernel_image, kernel_image_bytes, &eng->module, eng->kernels);
     if (st != DS_OK) { ds_engine_close(eng); return st; }
 
-    st = dsg_alloc(64, &eng->zero_buf);
+    st = ds_alloc_tracked(eng, 64, 0, &eng->zero_buf);
     if (st != DS_OK) { ds_engine_close(eng); return st; }
 
     ds_fill_iq_grids_u32(grids);
@@ -650,13 +690,15 @@ DsStatus ds_engine_open(
         if (st != DS_OK) { ds_engine_close(eng); return st; }
     }
 
-    /* Upload >= 8-bit embed, final_norm, and lm_head. */
+    /* Upload >= 8-bit embed; skip final_norm & lm_head on DS_ROLE_PREFILL_L20! */
     st = ds_upload_mat(eng, &weights->embed, cfg->vocab, cfg->dim, 1, "embed.weight", &eng->embed);
     if (st != DS_OK) { ds_engine_close(eng); return st; }
-    st = ds_upload_vec(eng, weights->final_norm_bf16, (size_t)cfg->dim * 2u, "norm.weight", &eng->final_norm);
-    if (st != DS_OK) { ds_engine_close(eng); return st; }
-    st = ds_upload_mat(eng, &weights->lm_head, cfg->vocab, cfg->dim, 1, "head.weight", &eng->lm_head);
-    if (st != DS_OK) { ds_engine_close(eng); return st; }
+    if (cfg->role != DS_ROLE_PREFILL_L20) {
+        st = ds_upload_vec(eng, weights->final_norm_bf16, (size_t)cfg->dim * 2u, "norm.weight", &eng->final_norm);
+        if (st != DS_OK) { ds_engine_close(eng); return st; }
+        st = ds_upload_mat(eng, &weights->lm_head, cfg->vocab, cfg->dim, 1, "head.weight", &eng->lm_head);
+        if (st != DS_OK) { ds_engine_close(eng); return st; }
+    }
 
     /* Allocate 4 shared compressed KV owners. */
     for (ow = 0; ow < DS_KV_OWNERS; ow++) {
@@ -666,19 +708,19 @@ DsStatus ds_engine_open(
         if (ccap < 1) ccap = 1;
         eng->kv_owners[ow].ratio = ratio;
         eng->kv_owners[ow].comp_cap = ccap;
-        if (dsg_alloc((size_t)cfg->head_dim * sizeof(float), &eng->kv_owners[ow].old_kv) != DS_OK ||
-            dsg_alloc((size_t)cfg->head_dim * sizeof(float), &eng->kv_owners[ow].old_gate) != DS_OK ||
-            dsg_alloc((size_t)ccap * (size_t)(cfg->head_dim / 2), &eng->kv_owners[ow].comp_data) != DS_OK ||
-            dsg_alloc((size_t)ccap * (size_t)(cfg->head_dim / 16), &eng->kv_owners[ow].comp_scales) != DS_OK ||
-            dsg_alloc((size_t)ccap * (size_t)(cfg->idx_dim / 2), &eng->kv_owners[ow].key_data) != DS_OK ||
-            dsg_alloc((size_t)ccap * (size_t)(cfg->idx_dim / 32), &eng->kv_owners[ow].key_scales) != DS_OK) {
+        if (ds_alloc_tracked(eng, (size_t)cfg->head_dim * sizeof(float), 0, &eng->kv_owners[ow].old_kv) != DS_OK ||
+            ds_alloc_tracked(eng, (size_t)cfg->head_dim * sizeof(float), 0, &eng->kv_owners[ow].old_gate) != DS_OK ||
+            ds_alloc_tracked(eng, (size_t)ccap * (size_t)(cfg->head_dim / 2), 0, &eng->kv_owners[ow].comp_data) != DS_OK ||
+            ds_alloc_tracked(eng, (size_t)ccap * (size_t)(cfg->head_dim / 16), 0, &eng->kv_owners[ow].comp_scales) != DS_OK ||
+            ds_alloc_tracked(eng, (size_t)ccap * (size_t)(cfg->idx_dim / 2), 0, &eng->kv_owners[ow].key_data) != DS_OK ||
+            ds_alloc_tracked(eng, (size_t)ccap * (size_t)(cfg->idx_dim / 32), 0, &eng->kv_owners[ow].key_scales) != DS_OK) {
             ds_engine_close(eng);
             return DS_ERR_MEMORY;
         }
     }
 
-    /* Upload per-layer trunk tensors and allocate window KV + Ch 96 VRAM hot-expert buffers. */
-    for (l = 0; l < cfg->layers; l++) {
+    /* Upload per-layer trunk tensors and allocate window KV + Ch 96 VRAM hot-expert buffers for active_layers. */
+    for (l = 0; l < eng->active_layers; l++) {
         const DsLayerWeights *lw = &weights->layers[l];
         DsGpuLayer *gl = &eng->layers[l];
         size_t hc_fn_bytes = 24u * 4u * (size_t)cfg->dim * sizeof(float);
@@ -794,13 +836,13 @@ DsStatus ds_engine_open(
             gl->host_experts_w = lw->host_experts_w;
             gl->host_experts_sc = lw->host_experts_sc;
             if (cfg->vram_slots_per_layer > 0) {
-                if (dsg_alloc((size_t)cfg->vram_slots_per_layer * lw->expert_stride_bytes, &gl->vram_experts_w) != DS_OK) {
+                if (ds_alloc_tracked(eng, (size_t)cfg->vram_slots_per_layer * lw->expert_stride_bytes, 1, &gl->vram_experts_w) != DS_OK) {
                     ds_engine_close(eng);
                     return DS_ERR_MEMORY;
                 }
                 gl->has_vram_w = 1;
                 if (lw->expert_scale_stride > 0) {
-                    if (dsg_alloc((size_t)cfg->vram_slots_per_layer * lw->expert_scale_stride, &gl->vram_experts_sc) != DS_OK) {
+                    if (ds_alloc_tracked(eng, (size_t)cfg->vram_slots_per_layer * lw->expert_scale_stride, 1, &gl->vram_experts_sc) != DS_OK) {
                         ds_engine_close(eng);
                         return DS_ERR_MEMORY;
                     }
@@ -814,8 +856,8 @@ DsStatus ds_engine_open(
             }
         }
 
-        if (dsg_alloc((size_t)cfg->win_cap * (size_t)cfg->head_dim, &gl->win_data) != DS_OK ||
-            dsg_alloc((size_t)cfg->win_cap * (size_t)(cfg->head_dim / 32), &gl->win_scales) != DS_OK) {
+        if (ds_alloc_tracked(eng, (size_t)cfg->win_cap * (size_t)cfg->head_dim, 0, &gl->win_data) != DS_OK ||
+            ds_alloc_tracked(eng, (size_t)cfg->win_cap * (size_t)(cfg->head_dim / 32), 0, &gl->win_scales) != DS_OK) {
             ds_engine_close(eng);
             return DS_ERR_MEMORY;
         }
@@ -840,7 +882,7 @@ DsStatus ds_engine_open(
         for (ow = 0; ow < DS_KV_OWNERS; ow++) {
             if ((size_t)eng->kv_owners[ow].comp_cap > max_comp) max_comp = (size_t)eng->kv_owners[ow].comp_cap;
         }
-        for (l = 0; l < cfg->layers; l++) {
+        for (l = 0; l < eng->active_layers; l++) {
             if (eng->layers[l].has_moe) {
                 if (eng->layers[l].expert_stride_bytes > max_exp_stride) max_exp_stride = eng->layers[l].expert_stride_bytes;
                 if (eng->layers[l].expert_scale_stride > max_exp_sc) max_exp_sc = eng->layers[l].expert_scale_stride;
@@ -854,54 +896,55 @@ DsStatus ds_engine_open(
         if (blocks_per_tok < 1u) blocks_per_tok = 1u;
         if (max_miss < 1u) max_miss = 1u;
 
-        if (dsg_alloc(mc * sizeof(int32_t), &eng->tok_ids_buf) != DS_OK ||
-            dsg_alloc(mc * 4u * dim * sizeof(float), &eng->x_hc_a) != DS_OK ||
-            dsg_alloc(mc * 4u * dim * sizeof(float), &eng->x_hc_b) != DS_OK ||
-            dsg_alloc(mc * 4u * sizeof(float), &eng->carry_a) != DS_OK ||
-            dsg_alloc(mc * 4u * sizeof(float), &eng->carry_b) != DS_OK ||
-            dsg_alloc(mc * dim * sizeof(float), &eng->sub_buf) != DS_OK ||
-            dsg_alloc(mc * 24u * sizeof(float), &eng->mix_buf) != DS_OK ||
-            dsg_alloc(mc * dim * sizeof(float), &eng->norm_buf) != DS_OK ||
-            dsg_alloc(act_q_elems * sizeof(float), &eng->act_q_buf) != DS_OK ||
-            dsg_alloc(mc * (size_t)cfg->q_heads * (size_t)cfg->head_dim * sizeof(float), &eng->q_in_buf) != DS_OK ||
-            dsg_alloc(mc * (size_t)cfg->head_dim * sizeof(float), &eng->kv_in_buf) != DS_OK ||
-            dsg_alloc(mc * (size_t)cfg->q_heads * (size_t)cfg->head_dim * sizeof(uint16_t), &eng->q_rot_buf) != DS_OK ||
-            dsg_alloc(mc * (size_t)cfg->head_dim, &eng->stage_data_buf) != DS_OK ||
-            dsg_alloc(mc * (size_t)(cfg->head_dim / 32), &eng->stage_scales_buf) != DS_OK ||
-            dsg_alloc(mc * (size_t)cfg->head_dim * sizeof(float), &eng->ckv_in_buf) != DS_OK ||
-            dsg_alloc(mc * (size_t)cfg->head_dim * sizeof(float), &eng->cgate_in_buf) != DS_OK ||
-            dsg_alloc(mc * (size_t)cfg->idx_heads * (size_t)cfg->idx_dim * sizeof(float), &eng->iq_buf) != DS_OK ||
-            dsg_alloc(mc * (size_t)cfg->idx_heads * sizeof(float), &eng->iw_buf) != DS_OK ||
-            dsg_alloc(mc * max_comp * sizeof(float), &eng->scores_buf) != DS_OK ||
-            dsg_alloc(mc * max_comp, &eng->cand_mask_buf) != DS_OK ||
-            dsg_alloc(mc * blocks_per_tok * sizeof(float), &eng->block_work_buf) != DS_OK ||
-            dsg_alloc(mc * 2048u * sizeof(int32_t), &eng->heap_work_buf) != DS_OK ||
-            dsg_alloc(mc * (size_t)cfg->topk * sizeof(int32_t), &eng->picks_buf) != DS_OK ||
-            dsg_alloc(mc * sizeof(int32_t), &eng->counts_buf) != DS_OK ||
-            dsg_alloc(mc * (size_t)cfg->q_heads * max_attend * sizeof(float), &eng->attn_scores_work_buf) != DS_OK ||
-            dsg_alloc(mc * (size_t)cfg->q_heads * (size_t)cfg->head_dim * sizeof(float), &eng->attn_out_buf) != DS_OK ||
-            dsg_alloc(mc * dim * sizeof(float), &eng->branch_buf) != DS_OK ||
-            dsg_alloc(mc * 24u * 264u, &eng->engram_pkt_buf) != DS_OK ||
-            dsg_alloc(mc * 6144u * sizeof(float), &eng->engram_rows_f32_buf) != DS_OK ||
-            dsg_alloc(mc * 5u * dim * sizeof(float), &eng->engram_kv_buf) != DS_OK ||
-            dsg_alloc(mc * (size_t)cfg->shared_inter * sizeof(float), &eng->shared_g_buf) != DS_OK ||
-            dsg_alloc(mc * (size_t)cfg->shared_inter * sizeof(float), &eng->shared_u_buf) != DS_OK ||
-            dsg_alloc(mc * (size_t)cfg->shared_inter * sizeof(float), &eng->shared_act_buf) != DS_OK ||
-            dsg_alloc(mc * dim * sizeof(float), &eng->shared_out_buf) != DS_OK ||
-            dsg_alloc(mc * (size_t)cfg->n_experts * sizeof(float), &eng->rlogits_buf) != DS_OK ||
-            dsg_alloc(mc * (size_t)cfg->n_experts, &eng->rused_buf) != DS_OK ||
-            dsg_alloc(max_disp * sizeof(int32_t), &eng->rids_buf) != DS_OK ||
-            dsg_alloc(max_disp * sizeof(float), &eng->rwts_buf) != DS_OK ||
-            dsg_alloc(max_disp * sizeof(int32_t), &eng->disp_tok_buf) != DS_OK ||
-            dsg_alloc(max_disp * sizeof(float), &eng->disp_wt_buf) != DS_OK ||
-            dsg_alloc(max_disp * sizeof(int32_t), &eng->disp_slot_buf) != DS_OK ||
-            dsg_alloc(max_disp * sizeof(int32_t), &eng->tok_map_buf) != DS_OK ||
-            dsg_alloc(max_miss * max_exp_stride, &eng->miss_w_buf) != DS_OK ||
-            dsg_alloc(max_miss * max_exp_sc, &eng->miss_sc_buf) != DS_OK ||
-            dsg_alloc(max_disp * (size_t)cfg->inter * sizeof(float), &eng->moe_act_buf) != DS_OK ||
-            dsg_alloc(max_disp * dim * sizeof(float), &eng->moe_part_buf) != DS_OK ||
-            dsg_alloc(dim * sizeof(float), &eng->readout_buf) != DS_OK ||
-            dsg_alloc((size_t)cfg->vocab * sizeof(float), &eng->logits_buf) != DS_OK) {
+        if (ds_alloc_tracked(eng, mc * sizeof(int32_t), 0, &eng->tok_ids_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * 4u * dim * sizeof(float), 0, &eng->x_hc_a) != DS_OK ||
+            ds_alloc_tracked(eng, mc * 4u * dim * sizeof(float), 0, &eng->x_hc_b) != DS_OK ||
+            ds_alloc_tracked(eng, mc * 4u * sizeof(float), 0, &eng->carry_a) != DS_OK ||
+            ds_alloc_tracked(eng, mc * 4u * sizeof(float), 0, &eng->carry_b) != DS_OK ||
+            ds_alloc_tracked(eng, mc * dim * sizeof(float), 0, &eng->sub_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * 24u * sizeof(float), 0, &eng->mix_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * dim * sizeof(float), 0, &eng->norm_buf) != DS_OK ||
+            ds_alloc_tracked(eng, act_q_elems * sizeof(float), 0, &eng->act_q_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * (size_t)cfg->q_heads * (size_t)cfg->head_dim * sizeof(float), 0, &eng->q_in_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * (size_t)cfg->head_dim * sizeof(float), 0, &eng->kv_in_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * (size_t)cfg->q_heads * (size_t)cfg->head_dim * sizeof(uint16_t), 0, &eng->q_rot_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * (size_t)cfg->head_dim, 0, &eng->stage_data_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * (size_t)(cfg->head_dim / 32), 0, &eng->stage_scales_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * (size_t)cfg->head_dim * sizeof(float), 0, &eng->ckv_in_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * (size_t)cfg->head_dim * sizeof(float), 0, &eng->cgate_in_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * (size_t)cfg->idx_heads * (size_t)cfg->idx_dim * sizeof(float), 0, &eng->iq_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * (size_t)cfg->idx_heads * sizeof(float), 0, &eng->iw_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * max_comp * sizeof(float), 0, &eng->scores_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * max_comp, 0, &eng->cand_mask_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * blocks_per_tok * sizeof(float), 0, &eng->block_work_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * 2048u * sizeof(int32_t), 0, &eng->heap_work_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * (size_t)cfg->topk * sizeof(int32_t), 0, &eng->picks_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * sizeof(int32_t), 0, &eng->counts_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * (size_t)cfg->q_heads * max_attend * sizeof(float), 0, &eng->attn_scores_work_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * (size_t)cfg->q_heads * (size_t)cfg->head_dim * sizeof(float), 0, &eng->attn_out_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * dim * sizeof(float), 0, &eng->branch_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * 24u * 264u, 0, &eng->engram_pkt_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * 6144u * sizeof(float), 0, &eng->engram_rows_f32_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * 5u * dim * sizeof(float), 0, &eng->engram_kv_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * (size_t)cfg->shared_inter * sizeof(float), 0, &eng->shared_g_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * (size_t)cfg->shared_inter * sizeof(float), 0, &eng->shared_u_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * (size_t)cfg->shared_inter * sizeof(float), 0, &eng->shared_act_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * dim * sizeof(float), 0, &eng->shared_out_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * (size_t)cfg->n_experts * sizeof(float), 0, &eng->rlogits_buf) != DS_OK ||
+            ds_alloc_tracked(eng, mc * (size_t)cfg->n_experts, 0, &eng->rused_buf) != DS_OK ||
+            ds_alloc_tracked(eng, max_disp * sizeof(int32_t), 0, &eng->rids_buf) != DS_OK ||
+            ds_alloc_tracked(eng, max_disp * sizeof(float), 0, &eng->rwts_buf) != DS_OK ||
+            ds_alloc_tracked(eng, max_disp * sizeof(int32_t), 0, &eng->disp_tok_buf) != DS_OK ||
+            ds_alloc_tracked(eng, max_disp * sizeof(float), 0, &eng->disp_wt_buf) != DS_OK ||
+            ds_alloc_tracked(eng, max_disp * sizeof(int32_t), 0, &eng->disp_slot_buf) != DS_OK ||
+            ds_alloc_tracked(eng, max_disp * sizeof(int32_t), 0, &eng->tok_map_buf) != DS_OK ||
+            ds_alloc_tracked(eng, max_miss * max_exp_stride, 0, &eng->miss_w_buf) != DS_OK ||
+            ds_alloc_tracked(eng, max_miss * max_exp_sc, 0, &eng->miss_sc_buf) != DS_OK ||
+            ds_alloc_tracked(eng, max_disp * (size_t)cfg->inter * sizeof(float), 0, &eng->moe_act_buf) != DS_OK ||
+            ds_alloc_tracked(eng, max_disp * dim * sizeof(float), 0, &eng->moe_part_buf) != DS_OK ||
+            (cfg->role != DS_ROLE_PREFILL_L20 &&
+             (ds_alloc_tracked(eng, dim * sizeof(float), 0, &eng->readout_buf) != DS_OK ||
+              ds_alloc_tracked(eng, (size_t)cfg->vocab * sizeof(float), 0, &eng->logits_buf) != DS_OK))) {
             ds_engine_close(eng);
             return DS_ERR_MEMORY;
         }
@@ -924,11 +967,11 @@ DsStatus ds_engine_open(
 
     /* Initialize Ch 96 #authority hot-cache arrays & initial heat profile. */
     {
-        int64_t total_exp = (int64_t)cfg->layers * cfg->n_experts;
-        int64_t total_slots = (int64_t)cfg->layers * cfg->vram_slots_per_layer;
+        int64_t total_exp = (int64_t)eng->active_layers * cfg->n_experts;
+        int64_t total_slots = (int64_t)eng->active_layers * cfg->vram_slots_per_layer;
         int64_t slot_alloc = total_slots > 0 ? total_slots : 1;
         int64_t work_alloc = total_exp > slot_alloc ? total_exp : slot_alloc;
-        eng->hot_cfg.layers = cfg->layers;
+        eng->hot_cfg.layers = eng->active_layers;
         eng->hot_cfg.experts = cfg->n_experts;
         eng->hot_cfg.slots = cfg->vram_slots_per_layer;
         eng->hot_cfg.stride = 1;
@@ -949,7 +992,7 @@ DsStatus ds_engine_open(
             ds_engine_close(eng);
             return DS_ERR_MEMORY;
         }
-        for (l = 0; l < cfg->layers; l++) {
+        for (l = 0; l < eng->active_layers; l++) {
             int e;
             const uint16_t *ih = weights->layers[l].initial_heat;
             for (e = 0; e < cfg->n_experts; e++) {
@@ -971,7 +1014,7 @@ void ds_engine_close(DsEngine *eng) {
     ds_free_mat(&eng->embed);
     dsg_free(eng->final_norm);
     ds_free_mat(&eng->lm_head);
-    for (l = 0; l < eng->cfg.layers; l++) {
+    for (l = 0; l < eng->active_layers; l++) {
         DsGpuLayer *gl = &eng->layers[l];
         dsg_free(gl->hc_attn_fn); dsg_free(gl->hc_attn_scale); dsg_free(gl->hc_attn_base);
         dsg_free(gl->hc_ffn_fn);  dsg_free(gl->hc_ffn_scale);  dsg_free(gl->hc_ffn_base);
@@ -1039,9 +1082,20 @@ int ds_engine_seq_len(const DsEngine *eng) {
     return eng ? eng->seq_len : 0;
 }
 
+int ds_engine_role(const DsEngine *eng) {
+    return eng ? eng->cfg.role : DS_ROLE_COLOCATED;
+}
+
+void ds_engine_memory_bytes(const DsEngine *eng, size_t *out_weight_bytes, size_t *out_total_alloc_bytes) {
+    if (out_weight_bytes) *out_weight_bytes = eng ? eng->gpu_weight_bytes : 0u;
+    if (out_total_alloc_bytes) *out_total_alloc_bytes = eng ? eng->gpu_total_alloc_bytes : 0u;
+}
+
 void ds_engine_stats(const DsEngine *eng, DsEngineStats *out_stats) {
     if (!eng || !out_stats) return;
     *out_stats = eng->stats;
+    out_stats->gpu_weight_bytes = eng->gpu_weight_bytes;
+    out_stats->gpu_total_alloc_bytes = eng->gpu_total_alloc_bytes;
 }
 
 /* Executes one layer `l` on `n_sub` active tokens starting at `pos_base` (`active_off` inside chunk). */
@@ -1681,6 +1735,7 @@ static DsStatus ds_readout_slot(
     return dsg_sync(eng->stream);
 }
 
+
 static void ds_advance_engram_history(DsEngine *eng, const int32_t *token_ids, int n_tokens) {
     int i;
     for (i = 0; i < n_tokens; i++) {
@@ -1707,6 +1762,10 @@ DsStatus ds_engine_prefill(
     DsStatus st;
 
     if (!eng || !token_ids || n_tokens < 1 || !out_last_logits) return DS_ERR_ARG;
+    if (eng->cfg.role == DS_ROLE_PREFILL_L20) {
+        ds_set_err("DS_ROLE_PREFILL_L20 holds L0..%d only; call ds_engine_prefill_pack_v2", eng->active_layers - 1);
+        return DS_ERR_ADMIT;
+    }
     cfg = &eng->cfg;
     if (eng->seq_len + n_tokens > cfg->max_seq) {
         ds_set_err("sequence length %d + %d exceeds max_seq %d", eng->seq_len, n_tokens, cfg->max_seq);
@@ -1813,6 +1872,10 @@ DsStatus ds_engine_decode_step(
     DsStatus st;
 
     if (!eng || !out_logits) return DS_ERR_ARG;
+    if (eng->cfg.role == DS_ROLE_PREFILL_L20) {
+        ds_set_err("DS_ROLE_PREFILL_L20 cannot execute full-layer decode_step");
+        return DS_ERR_ADMIT;
+    }
     cfg = &eng->cfg;
     if (eng->seq_len + 1 > cfg->max_seq || token_id < 0 || token_id >= cfg->vocab) {
         ds_set_err("decode step invalid seq_len=%d or token_id=%d", eng->seq_len, (int)token_id);
@@ -1940,8 +2003,8 @@ DsStatus ds_snapshot_create(const DsEngine *eng, DsSnapshot **out_snap) {
     }
     s = (DsSnapshot *)calloc(1, sizeof(*s));
     if (!s) return DS_ERR_MEMORY;
-    s->win_data_all   = (uint8_t *)malloc((size_t)c->layers * (size_t)c->win_cap * (size_t)c->head_dim);
-    s->win_scales_all = (uint8_t *)malloc((size_t)c->layers * (size_t)c->win_cap * (size_t)(c->head_dim / 32));
+    s->win_data_all   = (uint8_t *)malloc((size_t)eng->active_layers * (size_t)c->win_cap * (size_t)c->head_dim);
+    s->win_scales_all = (uint8_t *)malloc((size_t)eng->active_layers * (size_t)c->win_cap * (size_t)(c->head_dim / 32));
     s->old_kv_all     = (float *)malloc((size_t)DS_KV_OWNERS * (size_t)c->head_dim * sizeof(float));
     s->old_gate_all   = (float *)malloc((size_t)DS_KV_OWNERS * (size_t)c->head_dim * sizeof(float));
     s->comp_data_all  = (uint8_t *)malloc(comp_d_tot);
@@ -1979,7 +2042,7 @@ DsStatus ds_engine_save_snapshot(const DsEngine *eng, DsSnapshot *snap) {
     snap->last_tok[2] = eng->last_tok[2];
     wd_one = (size_t)c->win_cap * (size_t)c->head_dim;
     ws_one = (size_t)c->win_cap * (size_t)(c->head_dim / 32);
-    for (l = 0; l < c->layers; l++) {
+    for (l = 0; l < eng->active_layers; l++) {
         if (dsg_download(snap->win_data_all + (size_t)l * wd_one, eng->layers[l].win_data, 0, wd_one, eng->stream) != DS_OK ||
             dsg_download(snap->win_scales_all + (size_t)l * ws_one, eng->layers[l].win_scales, 0, ws_one, eng->stream) != DS_OK)
             return DS_ERR_DEVICE;
@@ -2008,6 +2071,7 @@ DsStatus ds_engine_save_snapshot(const DsEngine *eng, DsSnapshot *snap) {
     return dsg_sync(eng->stream);
 }
 
+
 DsStatus ds_engine_restore_snapshot(DsEngine *eng, const DsSnapshot *snap) {
     const DsModelConfig *c;
     size_t wd_one, ws_one;
@@ -2021,7 +2085,7 @@ DsStatus ds_engine_restore_snapshot(DsEngine *eng, const DsSnapshot *snap) {
     eng->last_tok[2] = snap->last_tok[2];
     wd_one = (size_t)c->win_cap * (size_t)c->head_dim;
     ws_one = (size_t)c->win_cap * (size_t)(c->head_dim / 32);
-    for (l = 0; l < c->layers; l++) {
+    for (l = 0; l < eng->active_layers; l++) {
         if (dsg_upload(eng->layers[l].win_data, 0, snap->win_data_all + (size_t)l * wd_one, wd_one, eng->stream) != DS_OK ||
             dsg_upload(eng->layers[l].win_scales, 0, snap->win_scales_all + (size_t)l * ws_one, ws_one, eng->stream) != DS_OK)
             return DS_ERR_DEVICE;
@@ -2048,6 +2112,342 @@ DsStatus ds_engine_restore_snapshot(DsEngine *eng, const DsSnapshot *snap) {
         ks_off += (size_t)eng->kv_owners[ow].comp_cap * (size_t)(c->idx_dim / 32);
     }
     return dsg_sync(eng->stream);
+}
+
+/* ---- Asymmetric L0..20 (`dg-split-v2`) Prefix Handoff Pack & Receive (#1199) ---- */
+
+static coax_t_DgV2Geom ds_make_v2_geom(const DsModelConfig *cfg, int dspark_layers) {
+    coax_t_DgV2Geom g;
+    memset(&g, 0, sizeof(g));
+    g.total_layers = cfg->layers;
+    g.prefill_layers = cfg->candidate_source + 1;
+    g.dspark_layers = dspark_layers;
+    g.win_cap = cfg->win_cap;
+    g.head_dim = cfg->head_dim;
+    g.idx_dim = cfg->idx_dim;
+    g.vocab = cfg->vocab;
+    return g;
+}
+
+size_t ds_engine_prefill_v2_wire_bytes(const DsEngine *eng, int n_tokens) {
+    coax_t_DgV2Layout lay;
+    if (!eng || n_tokens < 1) return 0u;
+    lay = dg_v2_layout(ds_make_v2_geom(&eng->cfg, 0), (int64_t)n_tokens);
+    return lay.ok ? (size_t)lay.total_bytes : 0u;
+}
+
+DsStatus ds_engine_prefill_pack_v2(
+    DsEngine *eng,
+    const int32_t *token_ids,
+    int n_tokens,
+    int dspark_layers,
+    const uint64_t weights_sha256[4],
+    uint64_t salt_id,
+    uint64_t request_id,
+    uint8_t *out_wire,
+    size_t out_wire_cap,
+    size_t *out_wire_len
+) {
+    const DsModelConfig *cfg;
+    coax_t_DgV2Geom g;
+    coax_t_DgV2Layout lay;
+    coax_t_DgV2Expect expect;
+    uint8_t *mla_buf = NULL, *carry_buf = NULL, *win_buf = NULL;
+    int pref_layers, cutoff, c_off_tok = 0, i, l, ow;
+    size_t m_off = 0, c_off = 0, w_off = 0, wd_one, ws_one;
+    int64_t packed;
+    DsStatus st;
+
+    if (out_wire_len) *out_wire_len = 0u;
+    if (!eng || !token_ids || !weights_sha256 || !out_wire || n_tokens < 1) return DS_ERR_ARG;
+    cfg = &eng->cfg;
+    if (cfg->role == DS_ROLE_DECODE) {
+        ds_set_err("DS_ROLE_DECODE worker does not emit prefill_l20 wire snapshots");
+        return DS_ERR_ADMIT;
+    }
+    if (n_tokens > cfg->max_seq) {
+        ds_set_err("prompt length %d exceeds max_seq %d", n_tokens, cfg->max_seq);
+        return DS_ERR_ARG;
+    }
+    for (i = 0; i < n_tokens; i++) {
+        if (token_ids[i] < 0 || token_ids[i] >= cfg->vocab) {
+            ds_set_err("token_id[%d]=%d out of vocab [0..%d)", i, (int)token_ids[i], cfg->vocab);
+            return DS_ERR_ARG;
+        }
+    }
+
+    g = ds_make_v2_geom(cfg, dspark_layers);
+    lay = dg_v2_layout(g, (int64_t)n_tokens);
+    if (!lay.ok) {
+        ds_set_err("dg_v2_layout refused prompt_tokens=%d (suffix_tokens=%lld)",
+                   n_tokens, (long long)dg_v2_suffix_tokens(g));
+        return DS_ERR_ADMIT;
+    }
+    if (out_wire_cap < (size_t)lay.total_bytes) {
+        ds_set_err("out_wire_cap %zu < required dg-split-v2 %lld bytes",
+                   out_wire_cap, (long long)lay.total_bytes);
+        return DS_ERR_ARG;
+    }
+
+    st = ds_engine_reset(eng);
+    if (st != DS_OK) return st;
+
+    pref_layers = (int)g.prefill_layers;
+    cutoff = (int)lay.prefix_cutoff;
+    while (c_off_tok < cutoff) {
+        int c_len = cutoff - c_off_tok;
+        int start_pos = eng->seq_len;
+        if (c_len > cfg->max_chunk) c_len = cfg->max_chunk;
+
+        st = dsg_upload(eng->tok_ids_buf, 0, token_ids + c_off_tok, (size_t)c_len * sizeof(int32_t), eng->stream);
+        if (st != DS_OK) return st;
+        {
+            DsGpuArg args[8];
+            args[0] = dsg_arg_int(c_len);
+            args[1] = dsg_arg_int(cfg->dim);
+            args[2] = dsg_arg_int(eng->embed.qtype);
+            args[3] = dsg_arg_view(eng->tok_ids_buf, 0, c_len);
+            args[4] = dsg_arg_view(eng->embed.w_buf, 0, eng->embed.w_u16_count);
+            args[5] = dsg_arg_view(eng->grids_buf, 0, 4384);
+            args[6] = dsg_arg_view(eng->x_hc_a, 0, (int64_t)c_len * 4 * cfg->dim);
+            args[7] = dsg_arg_view(eng->carry_a, 0, (int64_t)c_len * 4);
+            st = dsg_launch(eng->stream, eng->kernels[DSK_EMBED_HC_INIT], c_len,
+                            G_DSK_THREADS[DSK_EMBED_HC_INIT], args, 8);
+            if (st != DS_OK) return st;
+        }
+        for (l = 0; l < pref_layers; l++) {
+            st = ds_run_layer_span(
+                eng, l,
+                token_ids + c_off_tok,
+                start_pos,
+                token_ids,
+                0, c_len,
+                eng->x_hc_a, eng->carry_a,
+                eng->x_hc_b, eng->carry_b,
+                NULL, NULL
+            );
+            if (st != DS_OK) return st;
+        }
+        ds_advance_engram_history(eng, token_ids + c_off_tok, c_len);
+        c_off_tok += c_len;
+    }
+    eng->stats.prefill_tokens_total += (uint64_t)cutoff;
+    eng->stats.last_prompt_skip_active = 1;
+    eng->stats.last_tail_start = cutoff;
+    eng->stats.skipped_layer_tokens += (uint64_t)(cfg->layers - pref_layers) * (uint64_t)cutoff;
+
+    mla_buf = (uint8_t *)malloc(lay.mla_bytes > 0 ? (size_t)lay.mla_bytes : 1u);
+    carry_buf = (uint8_t *)malloc((size_t)lay.carry_bytes);
+    win_buf = (uint8_t *)malloc((size_t)lay.win_bytes);
+    if (!mla_buf || !carry_buf || !win_buf) {
+        free(mla_buf); free(carry_buf); free(win_buf);
+        return DS_ERR_MEMORY;
+    }
+
+    for (ow = 0; ow < DS_KV_OWNERS; ow++) {
+        size_t nf = (eng->kv_owners[ow].ratio == 2) ? (size_t)lay.frames_r2 : (size_t)lay.frames_r1;
+        size_t cd_b = nf * (size_t)(cfg->head_dim / 2);
+        size_t cs_b = nf * (size_t)(cfg->head_dim / 16);
+        size_t kd_b = nf * (size_t)(cfg->idx_dim / 2);
+        size_t ks_b = nf * (size_t)(cfg->idx_dim / 32);
+        if (nf > 0) {
+            if (dsg_download(mla_buf + m_off, eng->kv_owners[ow].comp_data, 0, cd_b, eng->stream) != DS_OK) goto dev_err;
+            m_off += cd_b;
+            if (dsg_download(mla_buf + m_off, eng->kv_owners[ow].comp_scales, 0, cs_b, eng->stream) != DS_OK) goto dev_err;
+            m_off += cs_b;
+            if (dsg_download(mla_buf + m_off, eng->kv_owners[ow].key_data, 0, kd_b, eng->stream) != DS_OK) goto dev_err;
+            m_off += kd_b;
+            if (dsg_download(mla_buf + m_off, eng->kv_owners[ow].key_scales, 0, ks_b, eng->stream) != DS_OK) goto dev_err;
+            m_off += ks_b;
+        }
+        if (eng->kv_owners[ow].ratio == 2) {
+            size_t vec_b = (size_t)cfg->head_dim * sizeof(float);
+            if (dsg_download(carry_buf + c_off, eng->kv_owners[ow].old_kv, 0, vec_b, eng->stream) != DS_OK) goto dev_err;
+            c_off += vec_b;
+            if (dsg_download(carry_buf + c_off, eng->kv_owners[ow].old_gate, 0, vec_b, eng->stream) != DS_OK) goto dev_err;
+            c_off += vec_b;
+        }
+    }
+
+    wd_one = (size_t)cfg->win_cap * (size_t)cfg->head_dim;
+    ws_one = (size_t)cfg->win_cap * (size_t)(cfg->head_dim / 32);
+    for (l = 0; l < pref_layers; l++) {
+        if (dsg_download(win_buf + w_off, eng->layers[l].win_data, 0, wd_one, eng->stream) != DS_OK) goto dev_err;
+        w_off += wd_one;
+        if (dsg_download(win_buf + w_off, eng->layers[l].win_scales, 0, ws_one, eng->stream) != DS_OK) goto dev_err;
+        w_off += ws_one;
+    }
+    if (dsg_sync(eng->stream) != DS_OK) goto dev_err;
+
+    memset(&expect, 0, sizeof(expect));
+    expect.weights_sha256.e[0] = weights_sha256[0];
+    expect.weights_sha256.e[1] = weights_sha256[1];
+    expect.weights_sha256.e[2] = weights_sha256[2];
+    expect.weights_sha256.e[3] = weights_sha256[3];
+    expect.salt_id = salt_id;
+    expect.request_id = request_id;
+    expect.prompt_tokens = (int64_t)n_tokens;
+
+    packed = dg_v2_pack(
+        g, expect,
+        (int64_t)eng->last_tok[0], (int64_t)eng->last_tok[1], (int64_t)eng->last_tok[2],
+        (coax_v_u8){ mla_buf, (int64_t)lay.mla_bytes },
+        (coax_v_u8){ carry_buf, (int64_t)lay.carry_bytes },
+        (coax_v_u8){ win_buf, (int64_t)lay.win_bytes },
+        (coax_v_s32){ (int32_t *)(uintptr_t)(token_ids + cutoff), (int64_t)lay.suffix_tokens },
+        (coax_v_u8){ out_wire, (int64_t)out_wire_cap }
+    );
+    free(mla_buf); free(carry_buf); free(win_buf);
+    if (packed < 0) {
+        ds_set_err("dg_v2_pack refused snapshot");
+        return DS_ERR_ADMIT;
+    }
+    if (out_wire_len) *out_wire_len = (size_t)packed;
+    return DS_OK;
+
+dev_err:
+    free(mla_buf); free(carry_buf); free(win_buf);
+    return DS_ERR_DEVICE;
+}
+
+DsStatus ds_engine_receive_prefill_v2(
+    DsEngine *eng,
+    int dspark_layers,
+    const uint64_t weights_sha256[4],
+    uint64_t salt_id,
+    uint64_t request_id,
+    int expected_prompt_tokens,
+    const uint8_t *wire,
+    size_t wire_len,
+    float *out_last_logits
+) {
+    const DsModelConfig *cfg;
+    coax_t_DgV2Geom g;
+    coax_t_DgV2Layout lay;
+    coax_t_DgV2Expect expect;
+    coax_t_DgV2Received rec;
+    uint8_t *mla_buf = NULL, *carry_buf = NULL, *win_buf = NULL;
+    int32_t *suffix_ids = NULL;
+    int32_t eg_ids[3] = { -1, -1, -1 };
+    int pref_layers, l, ow;
+    size_t m_off = 0, c_off = 0, w_off = 0, wd_one, ws_one;
+    DsStatus st;
+
+    if (!eng || !weights_sha256 || !wire || !out_last_logits || expected_prompt_tokens < 1) {
+        return DS_ERR_ARG;
+    }
+    cfg = &eng->cfg;
+    if (cfg->role == DS_ROLE_PREFILL_L20) {
+        ds_set_err("DS_ROLE_PREFILL_L20 worker cannot receive decode handoff");
+        return DS_ERR_ADMIT;
+    }
+    if (expected_prompt_tokens > cfg->max_seq) {
+        ds_set_err("expected_prompt_tokens %d exceeds max_seq %d", expected_prompt_tokens, cfg->max_seq);
+        return DS_ERR_ARG;
+    }
+
+    g = ds_make_v2_geom(cfg, dspark_layers);
+    memset(&expect, 0, sizeof(expect));
+    expect.weights_sha256.e[0] = weights_sha256[0];
+    expect.weights_sha256.e[1] = weights_sha256[1];
+    expect.weights_sha256.e[2] = weights_sha256[2];
+    expect.weights_sha256.e[3] = weights_sha256[3];
+    expect.salt_id = salt_id;
+    expect.request_id = request_id;
+    expect.prompt_tokens = (int64_t)expected_prompt_tokens;
+
+    /* Run #authority dg_v2_check first so invalid wire payloads fail before allocating or mutating state. */
+    {
+        coax_t_DgV2Refusal rf = dg_v2_check(g, expect, (coax_v_u8){ (uint8_t *)(uintptr_t)wire, (int64_t)wire_len });
+        if (rf != COAX_DgV2Refusal_none) {
+            ds_set_err("dg_v2_check refused wire payload (refusal=%u)", (unsigned)rf);
+            return DS_ERR_ADMIT;
+        }
+    }
+
+    lay = dg_v2_layout(g, (int64_t)expected_prompt_tokens);
+    mla_buf = (uint8_t *)malloc(lay.mla_bytes > 0 ? (size_t)lay.mla_bytes : 1u);
+    carry_buf = (uint8_t *)malloc((size_t)lay.carry_bytes);
+    win_buf = (uint8_t *)malloc((size_t)lay.win_bytes);
+    suffix_ids = (int32_t *)malloc((size_t)lay.suffix_tokens * sizeof(int32_t));
+    if (!mla_buf || !carry_buf || !win_buf || !suffix_ids) {
+        free(mla_buf); free(carry_buf); free(win_buf); free(suffix_ids);
+        return DS_ERR_MEMORY;
+    }
+
+    rec = dg_v2_receive(
+        g, expect,
+        (coax_v_u8){ (uint8_t *)(uintptr_t)wire, (int64_t)wire_len },
+        (coax_v_u8){ mla_buf, (int64_t)lay.mla_bytes },
+        (coax_v_u8){ carry_buf, (int64_t)lay.carry_bytes },
+        (coax_v_u8){ win_buf, (int64_t)lay.win_bytes },
+        (coax_v_s32){ suffix_ids, (int64_t)lay.suffix_tokens },
+        (coax_v_s32){ eg_ids, 3 }
+    );
+    if (rec.refusal != COAX_DgV2Refusal_none) {
+        free(mla_buf); free(carry_buf); free(win_buf); free(suffix_ids);
+        ds_set_err("dg_v2_receive refused wire payload (refusal=%u)", (unsigned)rec.refusal);
+        return DS_ERR_ADMIT;
+    }
+
+    /* Reset all 40 layers (setting L21..39 windows to clean data=0, scale=127 & seeding Ch 96 hot_slots). */
+    st = ds_engine_reset(eng);
+    if (st != DS_OK) {
+        free(mla_buf); free(carry_buf); free(win_buf); free(suffix_ids);
+        return st;
+    }
+
+    for (ow = 0; ow < DS_KV_OWNERS; ow++) {
+        size_t nf = (eng->kv_owners[ow].ratio == 2) ? (size_t)lay.frames_r2 : (size_t)lay.frames_r1;
+        size_t cd_b = nf * (size_t)(cfg->head_dim / 2);
+        size_t cs_b = nf * (size_t)(cfg->head_dim / 16);
+        size_t kd_b = nf * (size_t)(cfg->idx_dim / 2);
+        size_t ks_b = nf * (size_t)(cfg->idx_dim / 32);
+        if (nf > 0) {
+            if (dsg_upload(eng->kv_owners[ow].comp_data, 0, mla_buf + m_off, cd_b, eng->stream) != DS_OK) goto up_err;
+            m_off += cd_b;
+            if (dsg_upload(eng->kv_owners[ow].comp_scales, 0, mla_buf + m_off, cs_b, eng->stream) != DS_OK) goto up_err;
+            m_off += cs_b;
+            if (dsg_upload(eng->kv_owners[ow].key_data, 0, mla_buf + m_off, kd_b, eng->stream) != DS_OK) goto up_err;
+            m_off += kd_b;
+            if (dsg_upload(eng->kv_owners[ow].key_scales, 0, mla_buf + m_off, ks_b, eng->stream) != DS_OK) goto up_err;
+            m_off += ks_b;
+        }
+        if (eng->kv_owners[ow].ratio == 2) {
+            size_t vec_b = (size_t)cfg->head_dim * sizeof(float);
+            if (dsg_upload(eng->kv_owners[ow].old_kv, 0, carry_buf + c_off, vec_b, eng->stream) != DS_OK) goto up_err;
+            c_off += vec_b;
+            if (dsg_upload(eng->kv_owners[ow].old_gate, 0, carry_buf + c_off, vec_b, eng->stream) != DS_OK) goto up_err;
+            c_off += vec_b;
+        }
+    }
+
+    pref_layers = (int)g.prefill_layers;
+    wd_one = (size_t)cfg->win_cap * (size_t)cfg->head_dim;
+    ws_one = (size_t)cfg->win_cap * (size_t)(cfg->head_dim / 32);
+    for (l = 0; l < pref_layers; l++) {
+        if (dsg_upload(eng->layers[l].win_data, 0, win_buf + w_off, wd_one, eng->stream) != DS_OK) goto up_err;
+        w_off += wd_one;
+        if (dsg_upload(eng->layers[l].win_scales, 0, win_buf + w_off, ws_one, eng->stream) != DS_OK) goto up_err;
+        w_off += ws_one;
+    }
+    if (dsg_sync(eng->stream) != DS_OK) goto up_err;
+
+    eng->seq_len = (int)rec.prefix_cutoff;
+    eng->last_tok[0] = (int)eg_ids[0];
+    eng->last_tok[1] = (int)eg_ids[1];
+    eng->last_tok[2] = (int)eg_ids[2];
+
+    free(mla_buf); free(carry_buf); free(win_buf);
+
+    /* Run all 40 layers across the 2,414 suffix tokens (`[prefix_cutoff ..< expected_prompt_tokens]`). */
+    st = ds_engine_prefill(eng, suffix_ids, (int)lay.suffix_tokens, 0, out_last_logits);
+    free(suffix_ids);
+    return st;
+
+up_err:
+    free(mla_buf); free(carry_buf); free(win_buf); free(suffix_ids);
+    return DS_ERR_DEVICE;
 }
 
 #endif /* PSIONIC_DEEPSEEK_GPU_CORE_H */

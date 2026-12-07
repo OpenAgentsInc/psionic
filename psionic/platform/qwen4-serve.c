@@ -804,6 +804,19 @@ typedef struct {
     const char           *exec_modules_dir;
     PsionicL3Store       *l3_store;
     uint8_t               l3_model_sha32[32];
+    Q4Mutex               vis_cache_mu;
+    Qwen4VisionWorker    *vision_worker;
+    int                   vision_cache_mb;
+    int64_t               vision_cache_max_bytes;
+    int64_t               vision_cache_used_bytes;
+    int64_t               vision_cache_tick;
+    coax_t_VcEntryMeta    vision_cache_meta[256];
+    float                *vision_cache_data[256];
+    Q4AtomicI64           vision_cache_hits;
+    Q4AtomicI64           vision_cache_misses;
+    Q4AtomicI64           prefill_queue_toks;
+    Q4AtomicInt           epd_encode_inflight;
+    Q4AtomicInt           sv_mu_held;
 } ServerState;
 
 /* ---- Disk-Persisted Mmap Prefix Snapshot (.q4p) Helpers ---- */
@@ -846,6 +859,33 @@ static void ensure_dir_recursive(const char *dir_path) {
 #define Q4_WEAK_HOOK __attribute__((weak))
 #else
 #define Q4_WEAK_HOOK
+#endif
+
+#ifdef QWEN4_SERVE_NO_MAIN
+Q4_WEAK_HOOK uint64_t qwen4_vision_encode_count(void) { return 0; }
+Q4_WEAK_HOOK Qwen4VisionWorker *qwen4_vision_worker_create(const Qwen4VisionEncoder *enc) { (void)enc; return NULL; }
+Q4_WEAK_HOOK void qwen4_vision_worker_destroy(Qwen4VisionWorker *wk) { (void)wk; }
+Q4_WEAK_HOOK void qwen4_image_free(Qwen4ImageRGB *img) { if (img) { free(img->rgb); img->rgb = NULL; } }
+Q4_WEAK_HOOK int qwen4_vision_load_image(const char *u, Qwen4ImageRGB *out, char *err, size_t cap) {
+    (void)u; (void)out; if (err && cap) err[0] = '\0'; return QWEN4_VISION_BAD_IMAGE;
+}
+Q4_WEAK_HOOK int qwen4_vision_smart_resize(int64_t h, int64_t w, int64_t nf, int64_t ps, int64_t tp, int64_t sm,
+                                           int64_t minp, int64_t maxp, Qwen4VisionGrid *out) {
+    (void)h; (void)w; (void)nf; (void)ps; (void)tp; (void)sm; (void)minp; (void)maxp; (void)out;
+    return QWEN4_VISION_BAD_DIMS;
+}
+Q4_WEAK_HOOK int qwen4_vision_encode_rgb(const Qwen4VisionEncoder *enc, const uint8_t *rgb, int w, int h,
+                                         int64_t minp, int64_t maxp, float **out_e, Qwen4VisionGrid *out_g,
+                                         char *err, size_t cap) {
+    (void)enc; (void)rgb; (void)w; (void)h; (void)minp; (void)maxp; (void)out_e; (void)out_g; (void)err; (void)cap;
+    return QWEN4_VISION_BAD_MMPROJ;
+}
+Q4_WEAK_HOOK int qwen4_vision_worker_encode_rgb(Qwen4VisionWorker *wk, const uint8_t *rgb, int w, int h,
+                                                int64_t minp, int64_t maxp, float **out_e, Qwen4VisionGrid *out_g,
+                                                char *err, size_t cap) {
+    (void)wk; (void)rgb; (void)w; (void)h; (void)minp; (void)maxp; (void)out_e; (void)out_g; (void)err; (void)cap;
+    return QWEN4_VISION_BAD_MMPROJ;
+}
 #endif
 
 #ifndef QWEN4_CUSTOM_CACHE_HOOKS
@@ -1617,14 +1657,184 @@ static int try_render_simple_override_template(const char *tpl,
     return 0;
 }
 
-static int build_prepared_prompt(Qwen4Session *s,
-                                 const char *opt_tpl_override,
-                                 const char *msgs_json, size_t msgs_len,
-                                 const char *tools_json, size_t tools_len,
-                                 const Qwen4ChatOptions *copts,
-                                 const ImageList *imgs,
-                                 PreparedPrompt *out,
-                                 char *err, size_t err_cap) {
+/* Decodes image pixels, computes decoded-pixel SHA-256 `img_key`, consults the bounded LRU
+   visual cache, and dispatches cache misses onto the dedicated EPD encoder worker queue
+   completely OUTSIDE `sv->mu` (#1199). */
+static int encode_or_lookup_vision_epd(ServerState *sv,
+                                       const Qwen4VisionEncoder *venc,
+                                       uint64_t salt_id,
+                                       int cache_prompt,
+                                       const char *url,
+                                       float **out_embd,
+                                       Qwen4VisionGrid *out_grid,
+                                       char *err, size_t err_cap) {
+    if (!sv || !venc->weight_arena) {
+        return qwen4_vision_encode_image(venc, url, 0, 0, out_embd, out_grid, err, err_cap);
+    }
+    Qwen4ImageRGB img;
+    memset(&img, 0, sizeof(img));
+    int rc = qwen4_vision_load_image(url, &img, err, err_cap);
+    if (rc != QWEN4_VISION_OK) return rc;
+
+    rc = qwen4_vision_smart_resize(img.height, img.width, 1,
+                                   venc->hp.patch_size, venc->temporal_patch_size, venc->hp.spatial_merge_size,
+                                   QWEN4_VIS_IMAGE_MIN_PIXELS, QWEN4_VIS_IMAGE_MAX_PIXELS, out_grid);
+    if (rc != QWEN4_VISION_OK) {
+        qwen4_image_free(&img);
+        snprintf(err, err_cap, "smart_resize refused %dx%d (%s)",
+                 img.width, img.height, qwen4_vision_code_name((Qwen4VisionCode)rc));
+        return rc;
+    }
+
+    int64_t est_vis = vc_estimate_visual_tokens(out_grid->grid_t, out_grid->grid_h, out_grid->grid_w,
+                                                venc->hp.spatial_merge_size);
+    if (est_vis < 1 || est_vis != out_grid->n_vis_tokens) {
+        qwen4_image_free(&img);
+        snprintf(err, err_cap, "vc_estimate_visual_tokens mismatch (%lld vs %lld)",
+                 (long long)est_vis, (long long)out_grid->n_vis_tokens);
+        return QWEN4_VISION_GRID_MISMATCH;
+    }
+
+    /* Expose accurate visual token load in IR5 `prefill_queue_toks` during EPD stage. */
+    q4_atomic_add_i64(&sv->prefill_queue_toks, est_vis);
+
+    uint8_t img_key[32];
+    size_t rgb_bytes = (size_t)img.width * (size_t)img.height * 3u;
+    coax_t_VcStatus kst = vc_compute_img_key(
+        (coax_v_u8){ (uint8_t *)(uintptr_t)venc->mmproj_sha256, 32 },
+        salt_id,
+        (int64_t)img.width, (int64_t)img.height,
+        out_grid->grid_t, out_grid->grid_h, out_grid->grid_w,
+        (coax_v_u8){ img.rgb, (int64_t)rgb_bytes },
+        (coax_v_u8){ img_key, 32 }
+    );
+    if (kst != COAX_VcStatus_ok) {
+        q4_atomic_add_i64(&sv->prefill_queue_toks, -est_vis);
+        qwen4_image_free(&img);
+        snprintf(err, err_cap, "vc_compute_img_key refused image dimensions %dx%d", img.width, img.height);
+        return QWEN4_VISION_BAD_DIMS;
+    }
+
+    int64_t proj_dim = venc->hp.projection_dim;
+    size_t embd_bytes = (size_t)est_vis * (size_t)proj_dim * sizeof(float);
+    int64_t now_epoch = wall_epoch_ms();
+    int64_t eff_ttl_ms = vc_effective_ttl_ms(sv->zdr_mode != 0, (int64_t)sv->cache_ttl_sec * 1000LL);
+    coax_t_VcConfig vcfg = { sv->vision_cache_max_bytes, sv->zdr_mode != 0, (int64_t)sv->cache_ttl_sec * 1000LL };
+
+    q4_mutex_lock(&sv->vis_cache_mu);
+    if (eff_ttl_ms > 0) {
+        int64_t rem_used = sv->vision_cache_used_bytes;
+        bool was_valid[256];
+        for (int s = 0; s < 256; s++) was_valid[s] = sv->vision_cache_meta[s].valid;
+        int64_t swept = vc_lru_sweep_expired(
+            (coax_v_t_VcEntryMeta){ sv->vision_cache_meta, 256 },
+            sv->vision_cache_used_bytes, now_epoch, eff_ttl_ms,
+            (coax_v_s64){ &rem_used, 1 }
+        );
+        if (swept > 0) {
+            sv->vision_cache_used_bytes = rem_used;
+            for (int s = 0; s < 256; s++) {
+                if (was_valid[s] && !sv->vision_cache_meta[s].valid && sv->vision_cache_data[s]) {
+                    if (sv->zdr_mode) psionic_secure_zero(sv->vision_cache_data[s], (size_t)sv->vision_cache_meta[s].byte_size);
+                    free(sv->vision_cache_data[s]);
+                    sv->vision_cache_data[s] = NULL;
+                }
+            }
+        }
+    }
+    coax_t_VcLookupResult lk = vc_lru_lookup(
+        vcfg, cache_prompt != 0,
+        (coax_v_t_VcEntryMeta){ sv->vision_cache_meta, 256 },
+        sv->vision_cache_tick, now_epoch,
+        (coax_v_u8){ img_key, 32 },
+        est_vis, proj_dim
+    );
+    if (lk.status == COAX_VcStatus_ok && lk.slot >= 0 && lk.slot < 256 && sv->vision_cache_data[lk.slot]) {
+        sv->vision_cache_tick = lk.next_tick;
+        float *dup_e = (float *)malloc(embd_bytes);
+        if (dup_e) memcpy(dup_e, sv->vision_cache_data[lk.slot], embd_bytes);
+        q4_mutex_unlock(&sv->vis_cache_mu);
+        q4_atomic_add_i64(&sv->prefill_queue_toks, -est_vis);
+        qwen4_image_free(&img);
+        if (!dup_e) return QWEN4_VISION_IO;
+        q4_atomic_add_i64(&sv->vision_cache_hits, 1);
+        *out_embd = dup_e;
+        return QWEN4_VISION_OK;
+    }
+    q4_mutex_unlock(&sv->vis_cache_mu);
+
+    if (cache_prompt && sv->vision_cache_max_bytes > 0) {
+        q4_atomic_add_i64(&sv->vision_cache_misses, 1);
+    }
+
+    /* Dispatch `mmproj` ViT+merger encoding onto the dedicated EPD worker queue OUTSIDE `sv->mu`! */
+    q4_atomic_add_int(&sv->epd_encode_inflight, 1);
+    if (sv->vision_worker) {
+        rc = qwen4_vision_worker_encode_rgb(sv->vision_worker, img.rgb, img.width, img.height,
+                                            0, 0, out_embd, out_grid, err, err_cap);
+    } else {
+        rc = qwen4_vision_encode_rgb(venc, img.rgb, img.width, img.height,
+                                     0, 0, out_embd, out_grid, err, err_cap);
+    }
+    q4_atomic_add_int(&sv->epd_encode_inflight, -1);
+    qwen4_image_free(&img);
+
+    if (rc != QWEN4_VISION_OK) {
+        q4_atomic_add_i64(&sv->prefill_queue_toks, -est_vis);
+        return rc;
+    }
+
+    if (cache_prompt && sv->vision_cache_max_bytes > 0 && *out_embd) {
+        int32_t evicted[256];
+        size_t prev_bytes[256];
+        int64_t ins_epoch = wall_epoch_ms();
+        q4_mutex_lock(&sv->vis_cache_mu);
+        for (int s = 0; s < 256; s++) prev_bytes[s] = (size_t)sv->vision_cache_meta[s].byte_size;
+        coax_t_VcInsertPlan pl = vc_lru_plan_insert(
+            vcfg, true,
+            (coax_v_t_VcEntryMeta){ sv->vision_cache_meta, 256 },
+            sv->vision_cache_used_bytes, sv->vision_cache_tick, ins_epoch,
+            (coax_v_u8){ img_key, 32 },
+            est_vis, proj_dim, (int64_t)embd_bytes,
+            (coax_v_s32){ evicted, 256 }
+        );
+        if (pl.status == COAX_VcStatus_ok && pl.slot >= 0 && pl.slot < 256) {
+            for (int64_t ek = 0; ek < pl.evicted_count; ek++) {
+                int es = (int)evicted[ek];
+                if (es >= 0 && es < 256 && sv->vision_cache_data[es]) {
+                    if (sv->zdr_mode && prev_bytes[es] > 0) psionic_secure_zero(sv->vision_cache_data[es], prev_bytes[es]);
+                    free(sv->vision_cache_data[es]);
+                    sv->vision_cache_data[es] = NULL;
+                }
+            }
+            float *cached_copy = (float *)malloc(embd_bytes);
+            if (cached_copy) {
+                memcpy(cached_copy, *out_embd, embd_bytes);
+                sv->vision_cache_data[pl.slot] = cached_copy;
+                sv->vision_cache_used_bytes = pl.next_used_bytes;
+                sv->vision_cache_tick = pl.next_tick;
+            } else {
+                sv->vision_cache_meta[pl.slot].valid = false;
+            }
+        }
+        q4_mutex_unlock(&sv->vis_cache_mu);
+    }
+
+    q4_atomic_add_i64(&sv->prefill_queue_toks, -est_vis);
+    return QWEN4_VISION_OK;
+}
+
+static int build_prepared_prompt_epd(ServerState *sv,
+                                     Qwen4Session *s,
+                                     uint64_t salt_id,
+                                     int cache_prompt,
+                                     const char *opt_tpl_override,
+                                     const char *msgs_json, size_t msgs_len,
+                                     const char *tools_json, size_t tools_len,
+                                     const Qwen4ChatOptions *copts,
+                                     const ImageList *imgs,
+                                     PreparedPrompt *out,
+                                     char *err, size_t err_cap) {
     memset(out, 0, sizeof(*out));
     const Qwen4Tokenizer *tok = qwen4_session_tokenizer(s);
 
@@ -1666,7 +1876,8 @@ static int build_prepared_prompt(Qwen4Session *s,
     size_t total_vis_toks = 0;
 
     for (int i = 0; i < imgs->count; i++) {
-        if (qwen4_vision_encode_image(venc, imgs->urls[i], 0, 0, &img_embds[i], &grids[i], err, err_cap) != QWEN4_VISION_OK) {
+        if (encode_or_lookup_vision_epd(sv, venc, salt_id, cache_prompt, imgs->urls[i],
+                                        &img_embds[i], &grids[i], err, err_cap) != QWEN4_VISION_OK) {
             for (int k = 0; k < i; k++) free(img_embds[k]);
             return -2;
         }
@@ -1767,6 +1978,19 @@ static int build_prepared_prompt(Qwen4Session *s,
     }
     free(pt); free(ph); free(pw);
     return 0;
+}
+
+static int build_prepared_prompt(Qwen4Session *s,
+                                 const char *opt_tpl_override,
+                                 const char *msgs_json, size_t msgs_len,
+                                 const char *tools_json, size_t tools_len,
+                                 const Qwen4ChatOptions *copts,
+                                 const ImageList *imgs,
+                                 PreparedPrompt *out,
+                                 char *err, size_t err_cap) {
+    return build_prepared_prompt_epd(NULL, s, 0, 0, opt_tpl_override,
+                                     msgs_json, msgs_len, tools_json, tools_len,
+                                     copts, imgs, out, err, err_cap);
 }
 
 /* ---- HTTP Header Extraction, Tool-Choice, & TrainingTrace Helpers ---- */
@@ -2079,16 +2303,36 @@ static void handle_health(ServerState *sv, int fd) {
     buf_add_json_str(&b, sv->model_id, strlen(sv->model_id));
     PsionicL3Stats l3s;
     psionic_l3_get_stats(sv->l3_store, &l3s);
-    buf_addf(&b, ",\"engine_busy\":%s,\"prefix_slots\":%d,\"mtp_ready\":%s,\"vision_ready\":%s,"
+    int64_t pf_q_toks = q4_atomic_load_i64(&sv->prefill_queue_toks);
+    int64_t vc_hits = q4_atomic_load_i64(&sv->vision_cache_hits);
+    int64_t vc_misses = q4_atomic_load_i64(&sv->vision_cache_misses);
+    int epd_act = q4_atomic_load_int(&sv->epd_encode_inflight);
+    int mu_held = q4_atomic_load_int(&sv->sv_mu_held);
+    q4_mutex_lock(&sv->vis_cache_mu);
+    int64_t vc_used = sv->vision_cache_used_bytes;
+    q4_mutex_unlock(&sv->vis_cache_mu);
+    buf_addf(&b, ",\"engine_busy\":%s,\"sv_mu_held\":%s,\"prefill_queue_toks\":%" PRId64
+                 ",\"prefix_slots\":%d,\"mtp_ready\":%s,\"vision_ready\":%s,"
+                 "\"vision_cache_mb\":%d,\"vision_cache_used_bytes\":%" PRId64
+                 ",\"vision_cache_hits\":%" PRId64 ",\"vision_cache_misses\":%" PRId64
+                 ",\"vision_encodes_total\":%" PRIu64 ",\"epd_encode_inflight\":%d,"
                  "\"max_ctx\":%d,\"allocated_mb\":%" PRId64 ",\"ple_mmap_mb\":%" PRId64
                  ",\"aborted_requests\":%" PRId64 ",\"workspace_files\":%d,\"workspace_tokens\":%d"
                  ",\"zdr\":%s,\"cache_ttl_sec\":%d,\"disk_cache_encrypted\":%s"
                  ",\"l3_enabled\":%s,\"l3_hits_tokens\":%" PRIu64 ",\"l3_blocks_written\":%" PRIu64
                  ",\"l3_blocks_deduped\":%" PRIu64 ",\"l3_last_restore_ms\":%.3f,\"l3_last_restored_tokens\":%d}",
              busy ? "true" : "false",
+             mu_held ? "true" : "false",
+             pf_q_toks,
              sv->prefix_slots,
              sv->mtp_ready ? "true" : "false",
              sv->vision_ready ? "true" : "false",
+             sv->vision_cache_mb,
+             vc_used,
+             vc_hits,
+             vc_misses,
+             (uint64_t)qwen4_vision_encode_count(),
+             epd_act,
              sv->max_ctx,
              alloc_mb,
              sv->ple_mmap_mb,
@@ -3078,34 +3322,12 @@ static void handle_inference(ServerState *sv, int fd,
         free(body_cache_salt);
     }
 
-    if (fail_fast) {
-        if (!q4_mutex_trylock(&sv->mu)) {
-            psionic_secure_zero(&req_tc, sizeof(req_tc));
-            free(anchor_effort); free(effort_str); buf_free(&msgs_buf); buf_free(&tools_buf); image_list_free(&imgs);
-            send_busy_503(fd);
-            return;
-        }
-    } else {
-        q4_mutex_lock(&sv->mu);
-        if (q4_sock_disconnected(fd)) {
-            q4_atomic_add_i64(&sv->aborted_requests, 1);
-            q4_mutex_unlock(&sv->mu);
-            psionic_secure_zero(&req_tc, sizeof(req_tc));
-            free(anchor_effort); free(effort_str); buf_free(&msgs_buf); buf_free(&tools_buf); image_list_free(&imgs);
-            return;
-        }
-    }
-    q4_atomic_store_int(&sv->engine_busy, 1);
-    apply_request_tenant_policy_locked(sv, &req_tc, wall_epoch_ms());
-
-    uint64_t seq = ++sv->req_seq;
-    int64_t created = (int64_t)time(NULL);
-    char req_id[64];
-    snprintf(req_id, sizeof(req_id), "%s-%" PRIu64, is_responses ? "resp" : "chatcmpl", seq);
-
+    /* EPD stage (#1199): decode images, compute `img_key` SHA-256, consult visual LRU cache,
+       dispatch cache misses onto `sv->vision_worker`, and tokenize chat segments OUTSIDE `sv->mu`! */
     PreparedPrompt pp;
-    int prep_rc = build_prepared_prompt(sv->sess, sv->chat_template_override_src, msgs_buf.data, msgs_buf.len,
-                                        tools_buf.data, tools_buf.len, &copts, &imgs, &pp, err, sizeof(err));
+    int prep_rc = build_prepared_prompt_epd(sv, sv->sess, req_tc.salt_id, cache_prompt,
+                                            sv->chat_template_override_src, msgs_buf.data, msgs_buf.len,
+                                            tools_buf.data, tools_buf.len, &copts, &imgs, &pp, err, sizeof(err));
     if (prep_rc == 0 && anchor_effort && anchor_effort[0] && imgs.count == 0 && cache_prompt &&
         !sv->chat_template_override_src && pp.effort_code != QWEN4_EFFORT_OFF) {
         Qwen4ChatOptions copts_anch = copts;
@@ -3124,8 +3346,6 @@ static void handle_inference(ServerState *sv, int fd,
             if (!err[0]) snprintf(err, sizeof(err), "invalid anchor_effort (must be low, medium, high, or xhigh)");
             prep_rc = -1;
         } else if (anch_eff != pp.effort_code && has_tools) {
-            /* Tool-continuation turns must preserve `<tool_response>\n<|im_start|>assistant\n<think>` adjacency
-               while retaining 100% of the anchored prefix cache and escalating `pp.effort_code` think_budget. */
             free(pp.ids);
             pp.ids = anch_ids;
             pp.n_ids = (int)n_anch;
@@ -3168,8 +3388,6 @@ static void handle_inference(ServerState *sv, int fd,
     free(effort_str);
     buf_free(&msgs_buf);
     if (prep_rc != 0) {
-        q4_atomic_store_int(&sv->engine_busy, 0);
-        q4_mutex_unlock(&sv->mu);
         psionic_secure_zero(&req_tc, sizeof(req_tc));
         buf_free(&tools_buf);
         image_list_free(&imgs);
@@ -3177,8 +3395,45 @@ static void handle_inference(ServerState *sv, int fd,
         return;
     }
 
+    int64_t queued_pf_toks = (int64_t)pp.n_ids;
+    q4_atomic_add_i64(&sv->prefill_queue_toks, queued_pf_toks);
+
+    if (fail_fast) {
+        if (!q4_mutex_trylock(&sv->mu)) {
+            q4_atomic_add_i64(&sv->prefill_queue_toks, -queued_pf_toks);
+            psionic_secure_zero(&req_tc, sizeof(req_tc));
+            prepared_prompt_free(&pp);
+            buf_free(&tools_buf);
+            image_list_free(&imgs);
+            send_busy_503(fd);
+            return;
+        }
+    } else {
+        q4_mutex_lock(&sv->mu);
+        if (q4_sock_disconnected(fd)) {
+            q4_atomic_add_i64(&sv->prefill_queue_toks, -queued_pf_toks);
+            q4_atomic_add_i64(&sv->aborted_requests, 1);
+            q4_mutex_unlock(&sv->mu);
+            psionic_secure_zero(&req_tc, sizeof(req_tc));
+            prepared_prompt_free(&pp);
+            buf_free(&tools_buf);
+            image_list_free(&imgs);
+            return;
+        }
+    }
+    q4_atomic_store_int(&sv->sv_mu_held, 1);
+    q4_atomic_store_int(&sv->engine_busy, 1);
+    apply_request_tenant_policy_locked(sv, &req_tc, wall_epoch_ms());
+
+    uint64_t seq = ++sv->req_seq;
+    int64_t created = (int64_t)time(NULL);
+    char req_id[64];
+    snprintf(req_id, sizeof(req_id), "%s-%" PRIu64, is_responses ? "resp" : "chatcmpl", seq);
+
     if (pp.n_ids + 4 >= qwen4_session_max_ctx(sv->sess)) {
+        q4_atomic_add_i64(&sv->prefill_queue_toks, -queued_pf_toks);
         q4_atomic_store_int(&sv->engine_busy, 0);
+        q4_atomic_store_int(&sv->sv_mu_held, 0);
         q4_mutex_unlock(&sv->mu);
         psionic_secure_zero(&req_tc, sizeof(req_tc));
         prepared_prompt_free(&pp);
@@ -3308,6 +3563,7 @@ static void handle_inference(ServerState *sv, int fd,
     if (to_prefill > 0) {
         qwen4_set_prefill_progress_cb(sv->sess, NULL, NULL);
     }
+    q4_atomic_add_i64(&sv->prefill_queue_toks, -queued_pf_toks);
     if (pf_rc == QWEN4_PREFILL_ABORTED || pf_ctx.aborted) {
         client_aborted = 1;
     }
@@ -3325,6 +3581,7 @@ static void handle_inference(ServerState *sv, int fd,
         q4_atomic_add_i64(&sv->aborted_requests, 1);
         q4_atomic_store_i64(&sv->allocated_mb, qwen4_allocated_bytes(sv->sess) / (1024LL * 1024LL));
         q4_atomic_store_int(&sv->engine_busy, 0);
+        q4_atomic_store_int(&sv->sv_mu_held, 0);
         q4_mutex_unlock(&sv->mu);
         write_capture_trace_line(sv, req_id, hdr, hdr_len, body, end, is_responses,
                                  pp.effort_code, tc_mode, "aborted", 1,
@@ -3340,6 +3597,7 @@ static void handle_inference(ServerState *sv, int fd,
         const char *se = qwen4_session_error(sv->sess);
         const char *msg = (se && se[0]) ? se : "prefill failed";
         q4_atomic_store_int(&sv->engine_busy, 0);
+        q4_atomic_store_int(&sv->sv_mu_held, 0);
         q4_mutex_unlock(&sv->mu);
         psionic_secure_zero(&req_tc, sizeof(req_tc));
         prepared_prompt_free(&pp);
@@ -3890,6 +4148,7 @@ static void handle_inference(ServerState *sv, int fd,
     }
     q4_atomic_store_i64(&sv->allocated_mb, qwen4_allocated_bytes(sv->sess) / (1024LL * 1024LL));
     q4_atomic_store_int(&sv->engine_busy, 0);
+    q4_atomic_store_int(&sv->sv_mu_held, 0);
     q4_mutex_unlock(&sv->mu);
 
     write_capture_trace_line(sv, req_id, hdr, hdr_len, body, end, is_responses,
@@ -4818,11 +5077,17 @@ static int q4_server_init_state(ServerState *sv, Qwen4Session *sess,
     memset(sv, 0, sizeof(*sv));
     q4_mutex_init(&sv->mu);
     q4_mutex_init(&sv->capture_mu);
+    q4_mutex_init(&sv->vis_cache_mu);
     sv->sess = sess;
     sv->model_id = model_id;
     sv->backend_name = qwen4_backend_name(sess);
     sv->mtp_ready = qwen4_session_mtp_ready(sess);
     sv->vision_ready = qwen4_session_vision_ready(sess);
+    sv->vision_cache_mb = 512;
+    sv->vision_cache_max_bytes = vc_budget_bytes_from_mb(512);
+    if (sv->vision_ready && qwen4_session_vision(sess)) {
+        sv->vision_worker = qwen4_vision_worker_create(qwen4_session_vision(sess));
+    }
     sv->max_ctx = qwen4_session_max_ctx(sess);
     sv->prefix_slots = qwen4_prefix_slot_count(sess);
     const Qwen4EngineBudget *bg = qwen4_session_budget(sess);
@@ -4844,7 +5109,10 @@ static int q4_server_init_state(ServerState *sv, Qwen4Session *sess,
     if (capture_dir && capture_dir[0]) {
         if (q4_mkdir_p(capture_dir) != 0) {
             snprintf(err, err_cap, "failed to create --capture-jsonl directory '%s'", capture_dir);
+            qwen4_vision_worker_destroy(sv->vision_worker);
+            sv->vision_worker = NULL;
             qwen4_ws_drafter_free(&sv->ws_drafter);
+            q4_mutex_destroy(&sv->vis_cache_mu);
             q4_mutex_destroy(&sv->capture_mu);
             q4_mutex_destroy(&sv->mu);
             return -1;
@@ -4858,7 +5126,10 @@ static int q4_server_init_state(ServerState *sv, Qwen4Session *sess,
 #endif
         if (sv->capture_fd < 0) {
             snprintf(err, err_cap, "failed to open trace file '%s'", trace_path);
+            qwen4_vision_worker_destroy(sv->vision_worker);
+            sv->vision_worker = NULL;
             qwen4_ws_drafter_free(&sv->ws_drafter);
+            q4_mutex_destroy(&sv->vis_cache_mu);
             q4_mutex_destroy(&sv->capture_mu);
             q4_mutex_destroy(&sv->mu);
             return -1;
@@ -4937,9 +5208,19 @@ static void q4_server_destroy_state(ServerState *sv) {
         psionic_l3_close(sv->l3_store);
         sv->l3_store = NULL;
     }
+    qwen4_vision_worker_destroy(sv->vision_worker);
+    sv->vision_worker = NULL;
+    for (int s = 0; s < 256; s++) {
+        if (sv->vision_cache_data[s]) {
+            if (sv->zdr_mode) psionic_secure_zero(sv->vision_cache_data[s], (size_t)sv->vision_cache_meta[s].byte_size);
+            free(sv->vision_cache_data[s]);
+            sv->vision_cache_data[s] = NULL;
+        }
+    }
     qwen4_ws_drafter_clear_session_secure(&sv->ws_drafter);
     qwen4_ws_drafter_free(&sv->ws_drafter);
     psionic_secure_zero(sv->cache_master_key, sizeof(sv->cache_master_key));
+    q4_mutex_destroy(&sv->vis_cache_mu);
     q4_mutex_destroy(&sv->capture_mu);
     q4_mutex_destroy(&sv->mu);
 }
@@ -5066,6 +5347,7 @@ int main(int argc, char **argv) {
     const char *l3_cache_dir = getenv("PSIONIC_L3_CACHE_DIR");
     int64_t l3_max_gib = 0;
     int64_t l3_max_write_gib_day = -1;
+    int vision_cache_mb = 512;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_path = argv[++i];
@@ -5101,9 +5383,10 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--l3-cache-dir") == 0 && i + 1 < argc) l3_cache_dir = argv[++i];
         else if (strcmp(argv[i], "--l3-max-gib") == 0 && i + 1 < argc) l3_max_gib = strtoll(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--l3-max-write-gib-per-day") == 0 && i + 1 < argc) l3_max_write_gib_day = strtoll(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--vision-cache-mb") == 0 && i + 1 < argc) vision_cache_mb = atoi(argv[++i]);
         else {
             fprintf(stderr, "Usage: %s --model <path.gguf> [--kernels <qwen4-kernels.{metal,ptxb,cu}>] [--mtp <mtp.gguf>] "
-                            "[--mmproj <mmproj.gguf>] [--lora <adapter.{gguf,safetensors}>] [--chat-template-file <path.jinja>] "
+                            "[--mmproj <mmproj.gguf>] [--vision-cache-mb <512>] [--lora <adapter.{gguf,safetensors}>] [--chat-template-file <path.jinja>] "
                             "[--qualify-json <out.json>] [--inspect-gguf <path.gguf>] [--host 127.0.0.1] [--port 8091] "
                             "[--allow-host <host>] [--allow-origin <origin>] [--zdr] [--cache-ttl-sec <N>] "
                             "[--encrypt-disk-cache] [--cache-master-key-file <path>] "
@@ -5117,6 +5400,11 @@ int main(int argc, char **argv) {
 
     if (zdr_mode && capture_dir && capture_dir[0]) {
         fprintf(stderr, "psionic-qwen4-serve: --capture-jsonl is forbidden when --zdr is enabled\n");
+        return 2;
+    }
+    int64_t vision_budget_bytes = vc_budget_bytes_from_mb((int64_t)vision_cache_mb);
+    if (vision_budget_bytes < 0) {
+        fprintf(stderr, "psionic-qwen4-serve: invalid --vision-cache-mb %d (must be 0..65536)\n", vision_cache_mb);
         return 2;
     }
 
@@ -5317,6 +5605,8 @@ int main(int argc, char **argv) {
     sv.prefix_snapshot_save = prefix_snapshot_save;
     sv.prefix_snapshot_load = prefix_snapshot_load;
     sv.exec_modules_dir = exec_modules_dir;
+    sv.vision_cache_mb = vision_cache_mb;
+    sv.vision_cache_max_bytes = vision_budget_bytes;
 
     if (!zdr_mode) {
         if (prefix_cache_dir && prefix_cache_dir[0]) {
