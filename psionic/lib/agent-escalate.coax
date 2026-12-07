@@ -1,0 +1,662 @@
+// Two-Stage Cache-Conscious Agentic Escalation Policy (Issue #1198 / IR6).
+//
+// Governs multi-turn coding-agent routing across OpenCode / Harbor / Inky over
+// local psionic-qwen4-serve and opted-in Cloud TPU specialist Pylons:
+//   - Stage 1 (Routine Exploration & Edits): local Qwen4-35B-A3B at
+//     reasoning_effort = "medium" (think_budget = 1024).
+//   - Stage 2 (In-Place Effort Escalation): on first compiler error (Coax E0xxx,
+//     clang -Werror), failing test, duplicate edit_file match, surviving mutant,
+//     or length truncation, escalate in-place on local Qwen4-35B-A3B to
+//     reasoning_effort = "high" with max_tokens >= 16384 while keeping the
+//     session header anchor_effort unchanged so 100% of the resident GDN + QSA
+//     prefix cache hits.
+//   - Stage 3 (Compaction / Specialist Pylon Handoff): after >= 2 consecutive
+//     verification failures on the same subtask, synthesize a self-contained
+//     < 2,048-token diagnostic brief (at_compaction_boundary = true) routed to
+//     an opted-in Cloud TPU Pylon (Ergo 1.1T @ high for .coax / #authority
+//     mutation tasks; DeepSeek-V4.1-Flash @ medium for C11 / numeric kernel
+//     tasks), and sanitize the specialist response before returning it into
+//     Qwen4's native JSON-quoted <tool_call> session.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/agent-escalate.coax --library
+//   ./coax/bin/coax mutate psionic/lib/agent-escalate.coax --library
+#load "route.coax";
+#authority;
+
+AE_STAGE1_THINK_BUDGET      :: 1024;
+AE_STAGE1_DEFAULT_MAX_TOK   :: 4096;
+AE_STAGE2_THINK_BUDGET      :: 4096;
+AE_STAGE2_MIN_MAX_TOK       :: 16384;
+AE_STAGE3_BRIEF_MAX_TOK     :: 2048;
+AE_STAGE3_DEFAULT_MAX_TOK   :: 8192;
+AE_CTX_MAX                  :: 262144;
+AE_FAIL_MAX                 :: 64;
+
+// Exact Q4_EFFORT_* codes matching psionic/lib/qwen4/chat-encode.coax.
+AE_Q4_EFFORT_OFF    :: 0;
+AE_Q4_EFFORT_LOW    :: 1;
+AE_Q4_EFFORT_HIGH   :: 2;
+AE_Q4_EFFORT_XHIGH  :: 3;
+AE_Q4_EFFORT_MEDIUM :: 4;
+
+AeStage :: enum u8 {
+    invalid;
+    stage1_local_medium;
+    stage2_local_high_inplace;
+    stage3_pylon_specialist;
+}
+
+AeModel :: enum u8 {
+    none;
+    qwen4_local;
+    ergo_pylon;
+    deepseek_v41_pylon;
+}
+
+AeSignal :: enum u8 {
+    none;
+    coax_error;
+    clang_error;
+    duplicate_edit_match;
+    mutant_survived;
+    test_failure;
+    length_truncation;
+}
+
+AeDomain :: enum u8 {
+    general;
+    coax_formal;
+    c11_numeric;
+}
+
+AeConfig :: struct {
+    pylon_ergo_opted_in:bool;
+    pylon_deepseek_opted_in:bool;
+    stage1_max_tokens:int;
+    stage2_max_tokens:int;
+    stage3_brief_max_tokens:int;
+    stage3_max_tokens:int;
+}
+
+AeTurnInput :: struct {
+    subtask_id:int;
+    prev_subtask_id:int;
+    prev_failures:int;
+    domain:AeDomain;
+    context_tokens:int;
+    resident_cached_tokens:int;
+    delta_turn_tokens:int;
+    anchor_effort_code:int;
+    last_finish_length:bool;
+}
+
+AeDecision :: struct {
+    ok:bool;
+    stage:AeStage;
+    model:AeModel;
+    signal:AeSignal;
+    consecutive_failures:int;
+    q4_effort_code:int;
+    anchor_effort_code:int;
+    in_place_effort_escalate:bool;
+    preserve_resident_prefix:bool;
+    at_compaction_boundary:bool;
+    think_budget:int;
+    max_tokens:int;
+    expected_cached_tokens:int;
+    expected_uncached_tokens:int;
+    route_action:int;
+}
+
+#test "signal detector identifies Coax E0xxx codes, clang -Werror, duplicate edit_file matches, mutants, tests, and length" {
+    #assert ae_detect_signal("all checks green",false)==AeSignal.none;
+    #assert ae_detect_signal("psionic/lib/route.coax:42:5: error[E0406]: assertion failed",false)==AeSignal.coax_error;
+    #assert ae_detect_signal("E0406",false)==AeSignal.coax_error;
+    #assert ae_detect_signal("E0000 at start",false)==AeSignal.coax_error;
+    #assert ae_detect_signal("tail E0999",false)==AeSignal.coax_error;
+    #assert ae_detect_signal(":E0406",false)==AeSignal.coax_error;
+    #assert ae_detect_signal("[E0406",false)==AeSignal.coax_error;
+    #assert ae_detect_signal("`E0406",false)==AeSignal.coax_error;
+    #assert ae_detect_signal("{E0406",false)==AeSignal.coax_error;
+    #assert ae_detect_signal("E0406:",false)==AeSignal.coax_error;
+    // Non-matching E0xxx lookalikes must not trigger coax_error.
+    #assert ae_detect_signal("E040",false)==AeSignal.none;
+    #assert ae_detect_signal("AE0406 identifier",false)==AeSignal.none;
+    #assert ae_detect_signal("ZE0406 identifier",false)==AeSignal.none;
+    #assert ae_detect_signal("aE0406 identifier",false)==AeSignal.none;
+    #assert ae_detect_signal("zE0406 identifier",false)==AeSignal.none;
+    #assert ae_detect_signal("_E0406 identifier",false)==AeSignal.none;
+    #assert ae_detect_signal("9E0406 identifier",false)==AeSignal.none;
+    #assert ae_detect_signal("E04067 five digits",false)==AeSignal.none;
+    #assert ae_detect_signal("E1406 wrong prefix",false)==AeSignal.none;
+    #assert ae_detect_signal("E040: non-digit",false)==AeSignal.none;
+    #assert ae_detect_signal("E040x non-digit",false)==AeSignal.none;
+    #assert ae_detect_signal("E04a6 non-digit",false)==AeSignal.none;
+    #assert ae_detect_signal("E0a06 non-digit",false)==AeSignal.none;
+
+    #assert ae_detect_signal("compile_err: sol.c:12:9: unused variable [-Werror,-Wunused-variable]",false)==AeSignal.clang_error;
+    #assert ae_detect_signal("src/kv_ring.c:4:12: error: incompatible types",false)==AeSignal.clang_error;
+    #assert ae_detect_signal("clang: fatal linker failure",false)==AeSignal.clang_error;
+
+    #assert ae_detect_signal("Error: edit_file failed: old_string matched 2 locations in src/client.py",false)==AeSignal.duplicate_edit_match;
+    #assert ae_detect_signal("old_string count=0 (must be 1)",false)==AeSignal.duplicate_edit_match;
+    #assert ae_detect_signal("found multiple occurrences of target",false)==AeSignal.duplicate_edit_match;
+
+    #assert ae_detect_signal("1 surviving mutant in route.coax",false)==AeSignal.mutant_survived;
+    #assert ae_detect_signal("psionic/lib/route.coax:80: mutant survived: 0 became 1",false)==AeSignal.mutant_survived;
+    #assert ae_detect_signal("MUTANT #14 SURVIVED",false)==AeSignal.mutant_survived;
+
+    #assert ae_detect_signal("FAIL psionic/kv_ring: expected 0",false)==AeSignal.test_failure;
+    #assert ae_detect_signal("AssertionError: coalesce mismatch",false)==AeSignal.test_failure;
+    #assert ae_detect_signal("Traceback (most recent call last):",false)==AeSignal.test_failure;
+
+    #assert ae_detect_signal("partial output",true)==AeSignal.length_truncation;
+}
+
+#test "domain classifier separates Coax/#authority, C11/Metal/CUDA numeric kernels, and general code" {
+    #assert ae_classify_domain("psionic/lib/route.coax","implement router")==AeDomain.coax_formal;
+    #assert ae_classify_domain("src/policy.txt","enforce #authority zero mutants")==AeDomain.coax_formal;
+    #assert ae_classify_domain("","Coax Mini-Spec task")==AeDomain.coax_formal;
+    #assert ae_classify_domain("","run coax mutate on changed files")==AeDomain.coax_formal;
+
+    #assert ae_classify_domain("psionic/platform/qwen4-metal.c","update prefill")==AeDomain.c11_numeric;
+    #assert ae_classify_domain("include/qwen4.h","header")==AeDomain.c11_numeric;
+    #assert ae_classify_domain("kernels/gemm.cu","cuda")==AeDomain.c11_numeric;
+    #assert ae_classify_domain("kernels/qsa.metal","metal")==AeDomain.c11_numeric;
+    #assert ae_classify_domain("","Write pure C11 function mxfp4_dot")==AeDomain.c11_numeric;
+    #assert ae_classify_domain("","dequantize MXFP4 blocks")==AeDomain.c11_numeric;
+    #assert ae_classify_domain("","round float32 to BF16 RNE")==AeDomain.c11_numeric;
+
+    #assert ae_classify_domain("src/client.py","update timeout_s")==AeDomain.general;
+    #assert !ae_has_suffix(".c","long.c") && ae_has_suffix("a.c",".c") && ae_has_suffix("ab","ab") && !ae_has_suffix("ab","cb");
+    #assert !ae_contains("ab","abc") && ae_contains("abc","") && ae_contains("","") && !ae_contains("","a");
+    #assert ae_contains("abc","c") && ae_contains("abc","abc") && !ae_contains("abc","d");
+    #assert ae_starts_at("abc",1,"bc") && !ae_starts_at("abc",2,"bc") && !ae_starts_at("ab",1,"bc");
+    #assert !ae_contains("ab","bcx") && !ae_contains("xab","abz");
+    #assert ae_find_from("abcdef",3,"def")==3 && ae_find_from("abcdef",4,"def")==-1;
+    #assert ae_find_from("abcdef",0,"abc")==0 && ae_find_from("abcdef",1,"abc")==-1 && ae_find_from("ab",1,"bc")==-1;
+    #assert ae_find_from("ab",0,"abz")==-1 && ae_find_from("xab",1,"abz")==-1;
+}
+
+#test "3-stage escalation preserves 100% resident prefix on Stage 2 and routes Stage 3 specialists cleanly" {
+    cfg:=ae_default_config(true,true);
+    #assert cfg.stage1_max_tokens==AE_STAGE1_DEFAULT_MAX_TOK && cfg.stage2_max_tokens==AE_STAGE2_MIN_MAX_TOK;
+    #assert cfg.stage3_brief_max_tokens==AE_STAGE3_BRIEF_MAX_TOK && cfg.stage3_max_tokens==AE_STAGE3_DEFAULT_MAX_TOK;
+    #assert ae_effort_label(AE_Q4_EFFORT_OFF)=="off" && ae_effort_label(AE_Q4_EFFORT_LOW)=="low";
+    #assert ae_effort_label(AE_Q4_EFFORT_MEDIUM)=="medium" && ae_effort_label(AE_Q4_EFFORT_HIGH)=="high" && ae_effort_label(AE_Q4_EFFORT_XHIGH)=="xhigh";
+
+    // Turn 1: Routine exploration on 32K warm session -> Stage 1 (Qwen4 @ medium, think_budget=1024).
+    inp:=AeTurnInput.{
+        subtask_id=1,prev_subtask_id=1,prev_failures=0,domain=AeDomain.general,
+        context_tokens=32768,resident_cached_tokens=32400,delta_turn_tokens=368,
+        anchor_effort_code=AE_Q4_EFFORT_MEDIUM,last_finish_length=false
+    };
+    d1:=ae_route_turn(cfg,inp,"read_file ok");
+    #assert d1.ok && d1.stage==AeStage.stage1_local_medium && d1.model==AeModel.qwen4_local && d1.signal==AeSignal.none;
+    #assert d1.consecutive_failures==0 && d1.q4_effort_code==AE_Q4_EFFORT_MEDIUM && d1.anchor_effort_code==AE_Q4_EFFORT_MEDIUM;
+    #assert !d1.in_place_effort_escalate && d1.preserve_resident_prefix && !d1.at_compaction_boundary;
+    #assert d1.think_budget==1024 && d1.max_tokens==4096;
+    #assert d1.expected_cached_tokens==32400 && d1.expected_uncached_tokens==368 && d1.route_action==0;
+
+    // Turn 2: First duplicate edit_file match -> Stage 2 in-place Qwen4 @ high (max_tokens=16384, 100% of 32,400 cached tokens retained!).
+    d2:=ae_route_turn(cfg,inp,"Error: edit_file failed: old_string matched 2 locations in src/client.py");
+    #assert d2.ok && d2.stage==AeStage.stage2_local_high_inplace && d2.model==AeModel.qwen4_local;
+    #assert d2.signal==AeSignal.duplicate_edit_match && d2.consecutive_failures==1;
+    #assert d2.q4_effort_code==AE_Q4_EFFORT_HIGH && d2.anchor_effort_code==AE_Q4_EFFORT_MEDIUM && d2.in_place_effort_escalate;
+    #assert d2.preserve_resident_prefix && !d2.at_compaction_boundary;
+    #assert d2.think_budget==4096 && d2.max_tokens==16384;
+    #assert d2.expected_cached_tokens==32400 && d2.expected_uncached_tokens==368 && d2.route_action==1;
+    // If anchor was already high, in_place_effort_escalate is false while still Stage 2.
+    inp_hi:=inp;inp_hi.anchor_effort_code=AE_Q4_EFFORT_HIGH;
+    #assert !ae_route_turn(cfg,inp_hi,"FAIL test").in_place_effort_escalate;
+
+    // Turn 3a: Second consecutive failure on Coax task -> Stage 3 Ergo 1.1T @ high with compacted brief (< 2,048 tok)!
+    inp2_coax:=inp;inp2_coax.prev_failures=1;inp2_coax.domain=AeDomain.coax_formal;
+    d3_ergo:=ae_route_turn(cfg,inp2_coax,"FAIL check");
+    #assert d3_ergo.ok && d3_ergo.stage==AeStage.stage3_pylon_specialist && d3_ergo.model==AeModel.ergo_pylon;
+    #assert d3_ergo.consecutive_failures==2 && d3_ergo.at_compaction_boundary && !d3_ergo.preserve_resident_prefix && !d3_ergo.in_place_effort_escalate;
+    #assert d3_ergo.q4_effort_code==AE_Q4_EFFORT_HIGH && d3_ergo.think_budget==4096 && d3_ergo.max_tokens==8192 && d3_ergo.route_action==4;
+    #assert d3_ergo.expected_cached_tokens==0 && d3_ergo.expected_uncached_tokens==2048;
+
+    // Turn 3b: Second consecutive failure on C11 numeric task (even on test_failure) OR general task with clang_error -> DeepSeek @ medium!
+    inp2_c11:=inp;inp2_c11.prev_failures=1;inp2_c11.domain=AeDomain.c11_numeric;
+    // Even under C11 domain, coax_error or mutant_survived routes to Ergo; under Coax domain, clang_error still routes to Ergo!
+    #assert ae_route_turn(cfg,inp2_c11,"error[E0366]: slice").model==AeModel.ergo_pylon;
+    #assert ae_route_turn(cfg,inp2_c11,"1 surviving mutant").model==AeModel.ergo_pylon;
+    #assert ae_route_turn(cfg,inp2_coax,"compile_err: link").model==AeModel.ergo_pylon;
+    d3_ds:=ae_route_turn(cfg,inp2_c11,"FAIL mxfp4");
+    #assert d3_ds.ok && d3_ds.stage==AeStage.stage3_pylon_specialist && d3_ds.model==AeModel.deepseek_v41_pylon;
+    #assert d3_ds.consecutive_failures==2 && d3_ds.at_compaction_boundary && !d3_ds.preserve_resident_prefix && !d3_ds.in_place_effort_escalate;
+    #assert d3_ds.q4_effort_code==AE_Q4_EFFORT_MEDIUM && d3_ds.think_budget==1024 && d3_ds.route_action==6;
+    #assert d3_ds.expected_cached_tokens==0 && d3_ds.expected_uncached_tokens==2048;
+    #assert ae_route_turn(cfg,inp2_c11,"FAIL mxfp4").model==AeModel.deepseek_v41_pylon;
+    inp2_gen:=inp;inp2_gen.prev_failures=1;inp2_gen.domain=AeDomain.general;
+    #assert ae_route_turn(cfg,inp2_gen,"compile_err: unused").model==AeModel.deepseek_v41_pylon;
+
+    // General domain + general test_failure: prefers Ergo if opted in, else DeepSeek if opted in, else local Stage 2!
+    #assert ae_route_turn(cfg,inp2_gen,"FAIL pytest").model==AeModel.ergo_pylon;
+    ds_only:=ae_default_config(false,true);
+    #assert ae_route_turn(ds_only,inp2_gen,"FAIL pytest").model==AeModel.deepseek_v41_pylon;
+
+    // Subtask change resets consecutive failure counter back to Stage 2 on a fresh failure, or Stage 1 on ok!
+    inp_new:=inp2_coax;inp_new.subtask_id=2;
+    #assert ae_route_turn(cfg,inp_new,"error[E0406]: assert").stage==AeStage.stage2_local_high_inplace;
+    #assert ae_route_turn(cfg,inp_new,"ok").stage==AeStage.stage1_local_medium;
+
+    // Opt-in privacy gating: when neither Pylon is opted in, >= 2 failures stay local on Qwen4 Stage 2!
+    local_only:=ae_default_config(false,false);
+    d_loc:=ae_route_turn(local_only,inp2_coax,"error[E0366]: slice");
+    #assert d_loc.ok && d_loc.stage==AeStage.stage2_local_high_inplace && d_loc.model==AeModel.qwen4_local && d_loc.consecutive_failures==2;
+    #assert ae_route_turn(local_only,inp2_c11,"compile_err: x").model==AeModel.qwen4_local;
+    #assert ae_route_turn(local_only,inp2_gen,"FAIL pytest").model==AeModel.qwen4_local;
+    // Single-Pylon opt-in fallback: Coax task with only DeepSeek opted in uses DeepSeek; C11 with only Ergo uses Ergo.
+    #assert ae_route_turn(ds_only,inp2_coax,"error[E0366]: slice").model==AeModel.deepseek_v41_pylon;
+    ergo_only:=ae_default_config(true,false);
+    #assert ae_route_turn(ergo_only,inp2_c11,"compile_err: x").model==AeModel.ergo_pylon;
+}
+
+#test "route_turn admission checks reject invalid configs and session token bounds" {
+    cfg:=ae_default_config(true,true);
+    inp:=AeTurnInput.{
+        subtask_id=0,prev_subtask_id=0,prev_failures=0,domain=AeDomain.general,
+        context_tokens=1024,resident_cached_tokens=512,delta_turn_tokens=512,
+        anchor_effort_code=AE_Q4_EFFORT_MEDIUM,last_finish_length=false
+    };
+    #assert ae_route_turn(cfg,inp,"ok").ok;
+
+    c:=cfg;c.stage1_max_tokens=255;#assert !ae_route_turn(c,inp,"ok").ok;
+    c=cfg;c.stage1_max_tokens=256;#assert ae_route_turn(c,inp,"ok").ok;
+    c=cfg;c.stage1_max_tokens=AE_CTX_MAX;#assert ae_route_turn(c,inp,"ok").ok;
+    c=cfg;c.stage1_max_tokens=AE_CTX_MAX+1;#assert !ae_route_turn(c,inp,"ok").ok;
+    c=cfg;c.stage2_max_tokens=16383;#assert !ae_route_turn(c,inp,"ok").ok;
+    c=cfg;c.stage2_max_tokens=AE_CTX_MAX;#assert ae_route_turn(c,inp,"ok").ok;
+    c=cfg;c.stage2_max_tokens=AE_CTX_MAX+1;#assert !ae_route_turn(c,inp,"ok").ok;
+    c=cfg;c.stage3_brief_max_tokens=64;#assert ae_route_turn(c,inp,"ok").ok;
+    c=cfg;c.stage3_brief_max_tokens=63;#assert !ae_route_turn(c,inp,"ok").ok;
+    c=cfg;c.stage3_brief_max_tokens=2049;#assert !ae_route_turn(c,inp,"ok").ok;
+    c=cfg;c.stage3_max_tokens=511;#assert !ae_route_turn(c,inp,"ok").ok;
+    c=cfg;c.stage3_max_tokens=512;#assert ae_route_turn(c,inp,"ok").ok;
+    c=cfg;c.stage3_max_tokens=AE_CTX_MAX;#assert ae_route_turn(c,inp,"ok").ok;
+    c=cfg;c.stage3_max_tokens=AE_CTX_MAX+1;#assert !ae_route_turn(c,inp,"ok").ok;
+
+    x:=inp;x.prev_failures=-1;#assert !ae_route_turn(cfg,x,"ok").ok;
+    x=inp;x.prev_failures=AE_FAIL_MAX;#assert ae_route_turn(cfg,x,"ok").ok;
+    x=inp;x.prev_failures=AE_FAIL_MAX+1;#assert !ae_route_turn(cfg,x,"ok").ok;
+    x=inp;x.context_tokens=1;x.delta_turn_tokens=1;x.resident_cached_tokens=0;
+    #assert ae_route_turn(cfg,x,"ok").ok;
+    x=inp;x.context_tokens=0;#assert !ae_route_turn(cfg,x,"ok").ok;
+    x=inp;x.context_tokens=AE_CTX_MAX;x.delta_turn_tokens=AE_CTX_MAX;x.resident_cached_tokens=0;
+    #assert ae_route_turn(cfg,x,"ok").ok;
+    x=inp;x.context_tokens=AE_CTX_MAX;x.delta_turn_tokens=512;x.resident_cached_tokens=AE_CTX_MAX-512;
+    #assert ae_route_turn(cfg,x,"ok").ok;
+    x.context_tokens=AE_CTX_MAX+1;#assert !ae_route_turn(cfg,x,"ok").ok;
+    x=inp;x.delta_turn_tokens=0;#assert !ae_route_turn(cfg,x,"ok").ok;
+    x=inp;x.delta_turn_tokens=1025;#assert !ae_route_turn(cfg,x,"ok").ok;
+    x=inp;x.resident_cached_tokens=-1;#assert !ae_route_turn(cfg,x,"ok").ok;
+    x=inp;x.resident_cached_tokens=513;#assert !ae_route_turn(cfg,x,"ok").ok;
+    x=inp;x.anchor_effort_code=-1;#assert !ae_route_turn(cfg,x,"ok").ok;
+    x=inp;x.anchor_effort_code=5;#assert !ae_route_turn(cfg,x,"ok").ok;
+    x=inp;x.anchor_effort_code=0;#assert ae_route_turn(cfg,x,"ok").ok;
+}
+
+#test "diagnostic brief builder enforces < 2,048-token cap and sanitizer strips <think> and DSML drift" {
+    #assert ae_estimate_tokens("")==0 && ae_estimate_tokens("a")==1 && ae_estimate_tokens("abc")==1 && ae_estimate_tokens("abcd")==2;
+
+    big_slice:[9000]u8;
+    for i:0..<9000 {big_slice[i]=cast(u8)('a'+(i%26));}
+    buf:[8192]u8;
+    n:=ae_build_diagnostic_brief(
+        "Fix E0366 slice mutability mismatch in common_prefix_len",
+        "psionic/lib/qwen4/prefix-lru.coax",
+        cast(string)big_slice[..],
+        "error[E0366]: a view needs an array variable",
+        2048,
+        buf[..]
+    );
+    #assert n>0 && n<2048*3;
+    brief:=cast(string)buf[0..<n];
+    #assert ae_estimate_tokens(brief)<2048;
+    #assert ae_contains(brief,"Path: psionic/lib/qwen4/prefix-lru.coax");
+    #assert ae_contains(brief,"error[E0366]");
+
+    // Exact full string check on compact diagnostic brief + exact byte_cap = (max_tokens - 1) * 3 boundary.
+    ne:=ae_build_diagnostic_brief("g","a.c","s","e",64,buf[..]);
+    #assert cast(string)buf[0..<ne]=="# Specialist Diagnostic Brief\nPath: a.c\nGoal: g\nDiagnostics:\ne\nTarget Slice:\ns";
+    n64:=ae_build_diagnostic_brief("fix","a.c",cast(string)big_slice[..],"compile_err: x",64,buf[..]);
+    #assert n64==189 && ae_estimate_tokens(cast(string)buf[0..<n64])==63;
+    #assert ae_build_diagnostic_brief("fix","a.c",cast(string)big_slice[..],"compile_err: x",64,buf[0..<189])==189;
+    #assert ae_build_diagnostic_brief("fix","a.c",cast(string)big_slice[..],"compile_err: x",64,buf[0..<128])==128;
+    #assert ae_build_diagnostic_brief("fix","a.c",cast(string)big_slice[..],"compile_err: x",64,buf[0..<127])==-1;
+    #assert ae_build_diagnostic_brief("fix","a.c","x","err",63,buf[..])==-1;
+    #assert ae_build_diagnostic_brief("fix","a.c","x","err",2049,buf[..])==-1;
+
+    // Sanitizer strips <think>...</think>, unclosed <think>, full-width/ASCII DSML tags, and raw <tool_call>/<ctrl>.
+    dirty:="<think>internal chain of thought</think>\nPatch:\n<｜DSML｜function_calls><｜DSML｜parameter name=\"old_string\">   bad_ws</｜DSML｜parameter>\n```c\nreturn pos % cap;\n```\n<tool_call>{\"x\":1}</tool_call><|DSML|end><ctrl4>";
+    sbuf:[1024]u8;
+    sn:=ae_sanitize_specialist_reply(dirty,sbuf[..]);
+    #assert sn>0;
+    clean:=cast(string)sbuf[0..<sn];
+    #assert !ae_contains(clean,"<think>") && !ae_contains(clean,"</think>");
+    #assert !ae_contains(clean,"DSML") && !ae_contains(clean,"<tool_call>") && !ae_contains(clean,"</tool_call>") && !ae_contains(clean,"<ctrl");
+    #assert ae_contains(clean,"return pos % cap;");
+
+    // Exact boundary cases on <think>, <tool_call>, and DSML/ctrl stripping.
+    t_nl:=ae_sanitize_specialist_reply("<think></think>\nOK",sbuf[..]);
+    #assert t_nl==2 && cast(string)sbuf[0..<t_nl]=="OK";
+    t_nonl:=ae_sanitize_specialist_reply("<think></think>OK",sbuf[..]);
+    #assert t_nonl==2 && cast(string)sbuf[0..<t_nonl]=="OK";
+    t_eof:=ae_sanitize_specialist_reply("<think></think>",sbuf[..]);
+    #assert t_eof==0;
+    tc_ok:=ae_sanitize_specialist_reply("A<tool_call></tool_call>B",sbuf[..]);
+    #assert tc_ok==2 && cast(string)sbuf[0..<tc_ok]=="AB";
+    tc_un:=ae_sanitize_specialist_reply("A<tool_call>unclosed",sbuf[..]);
+    #assert tc_un==1 && cast(string)sbuf[0..<tc_un]=="A";
+    ds_ok:=ae_sanitize_specialist_reply(">X<|DSML|>Y</|DSML|>Z<ctrl>",sbuf[..]);
+    #assert ds_ok==4 && cast(string)sbuf[0..<ds_ok]==">XYZ";
+    ds_un:=ae_sanitize_specialist_reply("X<|DSML|unclosed",sbuf[..]);
+    #assert ds_un==1 && cast(string)sbuf[0..<ds_un]=="X";
+
+    // Unclosed <think> drops trailing unfinished reasoning cleanly; short out_buf refuses with -1.
+    unclosed:="Keep header\n<think>unfinished runaway reasoning";
+    un:=ae_sanitize_specialist_reply(unclosed,sbuf[..]);
+    #assert un==12 && cast(string)sbuf[0..<un]=="Keep header\n";
+    #assert ae_sanitize_specialist_reply("hello world",sbuf[0..<5])==-1;
+}
+
+ae_default_config :: (ergo_opt_in:bool,deepseek_opt_in:bool)->AeConfig #export_c #effects(all) {
+    return AeConfig.{
+        pylon_ergo_opted_in=ergo_opt_in,
+        pylon_deepseek_opted_in=deepseek_opt_in,
+        stage1_max_tokens=AE_STAGE1_DEFAULT_MAX_TOK,
+        stage2_max_tokens=AE_STAGE2_MIN_MAX_TOK,
+        stage3_brief_max_tokens=AE_STAGE3_BRIEF_MAX_TOK,
+        stage3_max_tokens=AE_STAGE3_DEFAULT_MAX_TOK
+    };
+}
+
+ae_effort_label :: (code:int)->string #effects(all) {
+    if code==AE_Q4_EFFORT_OFF {return "off";}
+    if code==AE_Q4_EFFORT_LOW {return "low";}
+    if code==AE_Q4_EFFORT_MEDIUM {return "medium";}
+    if code==AE_Q4_EFFORT_HIGH {return "high";}
+    return "xhigh";
+}
+
+ae_starts_at :: (hay:string,at:int,needle:string)->bool #effects(all) {
+    if at+needle.count>hay.count {return false;}
+    for i:0..<needle.count {
+        if hay[at+i]!=needle[i] {return false;}
+    }
+    return true;
+}
+
+ae_contains :: (hay:string,needle:string)->bool #effects(all) {
+    if needle.count==0 {return true;}
+    return ae_find_from(hay,0,needle)!=-1;
+}
+
+ae_has_suffix :: (s:string,suf:string)->bool #effects(all) {
+    if suf.count>s.count {return false;}
+    return ae_starts_at(s,s.count-suf.count,suf);
+}
+
+ae_is_digit :: (c:u8)->bool #effects(all) {
+    return c>='0' && c<='9';
+}
+
+ae_is_alnum :: (c:u8)->bool #effects(all) {
+    return ae_is_digit(c) || (c>='A' && c<='Z') || (c>='a' && c<='z') || c=='_';
+}
+
+// Match standalone Coax diagnostic code E0ddd (e.g., E0201, E0366, E0406, E0941).
+ae_has_coax_code :: (s:string)->bool #effects(all) {
+    if s.count<5 {return false;}
+    lim:=s.count-4;
+    for i:0..<lim {
+        if s[i]=='E' && s[i+1]=='0' && ae_is_digit(s[i+2]) && ae_is_digit(s[i+3]) && ae_is_digit(s[i+4]) {
+            prev_ok:=i==0 || !ae_is_alnum(s[i-1]);
+            next_ok:=i+5==s.count || !ae_is_digit(s[i+5]);
+            if prev_ok && next_ok {return true;}
+        }
+    }
+    return false;
+}
+
+ae_detect_signal :: (tool_output:string,last_finish_length:bool)->AeSignal #export_c #effects(all) {
+    if ae_has_coax_code(tool_output) {return AeSignal.coax_error;}
+    if ae_contains(tool_output,"compile_err:") || ae_contains(tool_output,"clang:") || ae_contains(tool_output,"error:") {
+        return AeSignal.clang_error;
+    }
+    if ae_contains(tool_output,"matched 2 locations") || ae_contains(tool_output,"old_string count=") ||
+       ae_contains(tool_output,"multiple occurrences") || ae_contains(tool_output,"edit_file failed") {
+        return AeSignal.duplicate_edit_match;
+    }
+    if ae_contains(tool_output,"surviving mutant") || ae_contains(tool_output,"mutant survived") || ae_contains(tool_output,"SURVIVED") {
+        return AeSignal.mutant_survived;
+    }
+    if ae_contains(tool_output,"FAIL") || ae_contains(tool_output,"AssertionError") || ae_contains(tool_output,"Traceback ") {
+        return AeSignal.test_failure;
+    }
+    if last_finish_length {return AeSignal.length_truncation;}
+    return AeSignal.none;
+}
+
+ae_classify_domain :: (file_path:string,task_text:string)->AeDomain #export_c #effects(all) {
+    if ae_has_suffix(file_path,".coax") || ae_contains(task_text,"#authority") ||
+       ae_contains(task_text,"Coax Mini-Spec") || ae_contains(task_text,"coax mutate") {
+        return AeDomain.coax_formal;
+    }
+    if ae_has_suffix(file_path,".c") || ae_has_suffix(file_path,".h") ||
+       ae_has_suffix(file_path,".cu") || ae_has_suffix(file_path,".metal") ||
+       ae_contains(task_text,"pure C11") || ae_contains(task_text,"MXFP4") || ae_contains(task_text,"BF16") {
+        return AeDomain.c11_numeric;
+    }
+    return AeDomain.general;
+}
+
+ae_config_ok :: (cfg:AeConfig)->bool #effects(all) {
+    if cfg.stage1_max_tokens<256 || cfg.stage1_max_tokens>AE_CTX_MAX {return false;}
+    if cfg.stage2_max_tokens<AE_STAGE2_MIN_MAX_TOK || cfg.stage2_max_tokens>AE_CTX_MAX {return false;}
+    if cfg.stage3_brief_max_tokens<64 || cfg.stage3_brief_max_tokens>AE_STAGE3_BRIEF_MAX_TOK {return false;}
+    if cfg.stage3_max_tokens<512 || cfg.stage3_max_tokens>AE_CTX_MAX {return false;}
+    return true;
+}
+
+ae_input_ok :: (inp:AeTurnInput)->bool #effects(all) {
+    if inp.prev_failures<0 || inp.prev_failures>AE_FAIL_MAX {return false;}
+    if inp.context_tokens<1 || inp.context_tokens>AE_CTX_MAX {return false;}
+    if inp.delta_turn_tokens<1 || inp.delta_turn_tokens>inp.context_tokens {return false;}
+    prior:=inp.context_tokens-inp.delta_turn_tokens;
+    if inp.resident_cached_tokens<0 || inp.resident_cached_tokens>prior {return false;}
+    if inp.anchor_effort_code<AE_Q4_EFFORT_OFF || inp.anchor_effort_code>AE_Q4_EFFORT_MEDIUM {return false;}
+    return true;
+}
+
+ae_pick_specialist :: (cfg:AeConfig,domain:AeDomain,sig:AeSignal)->AeModel #effects(all) {
+    want_ergo:=domain==AeDomain.coax_formal || sig==AeSignal.coax_error || sig==AeSignal.mutant_survived;
+    if want_ergo {
+        if cfg.pylon_ergo_opted_in {return AeModel.ergo_pylon;}
+        if cfg.pylon_deepseek_opted_in {return AeModel.deepseek_v41_pylon;}
+        return AeModel.none;
+    }
+    if domain==AeDomain.c11_numeric || sig==AeSignal.clang_error {
+        if cfg.pylon_deepseek_opted_in {return AeModel.deepseek_v41_pylon;}
+        if cfg.pylon_ergo_opted_in {return AeModel.ergo_pylon;}
+        return AeModel.none;
+    }
+    if cfg.pylon_ergo_opted_in {return AeModel.ergo_pylon;}
+    if cfg.pylon_deepseek_opted_in {return AeModel.deepseek_v41_pylon;}
+    return AeModel.none;
+}
+
+ae_route_turn :: (cfg:AeConfig,inp:AeTurnInput,tool_output:string)->AeDecision #export_c #effects(all) {
+    if !ae_config_ok(cfg) || !ae_input_ok(inp) {return AeDecision.{};}
+    sig:=ae_detect_signal(tool_output,inp.last_finish_length);
+    base_fail:=ifx inp.subtask_id==inp.prev_subtask_id then inp.prev_failures else 0;
+    unc_local:=inp.context_tokens-inp.resident_cached_tokens;
+
+    if sig==AeSignal.none {
+        return AeDecision.{
+            ok=true,
+            stage=AeStage.stage1_local_medium,
+            model=AeModel.qwen4_local,
+            signal=AeSignal.none,
+            consecutive_failures=0,
+            q4_effort_code=AE_Q4_EFFORT_MEDIUM,
+            anchor_effort_code=inp.anchor_effort_code,
+            in_place_effort_escalate=false,
+            preserve_resident_prefix=true,
+            at_compaction_boundary=false,
+            think_budget=AE_STAGE1_THINK_BUDGET,
+            max_tokens=cfg.stage1_max_tokens,
+            expected_cached_tokens=inp.resident_cached_tokens,
+            expected_uncached_tokens=unc_local,
+            route_action=rt_action_pack(RtAction.{model_id=0,effort_tier=RtEffort.medium})
+        };
+    }
+
+    fails:=base_fail+1;
+    if fails>=2 {
+        sp:=ae_pick_specialist(cfg,inp.domain,sig);
+        if sp==AeModel.ergo_pylon {
+            return AeDecision.{
+                ok=true,
+                stage=AeStage.stage3_pylon_specialist,
+                model=AeModel.ergo_pylon,
+                signal=sig,
+                consecutive_failures=fails,
+                q4_effort_code=AE_Q4_EFFORT_HIGH,
+                anchor_effort_code=inp.anchor_effort_code,
+                in_place_effort_escalate=false,
+                preserve_resident_prefix=false,
+                at_compaction_boundary=true,
+                think_budget=AE_STAGE2_THINK_BUDGET,
+                max_tokens=cfg.stage3_max_tokens,
+                expected_cached_tokens=0,
+                expected_uncached_tokens=cfg.stage3_brief_max_tokens,
+                route_action=rt_action_pack(RtAction.{model_id=1,effort_tier=RtEffort.high})
+            };
+        }
+        if sp==AeModel.deepseek_v41_pylon {
+            return AeDecision.{
+                ok=true,
+                stage=AeStage.stage3_pylon_specialist,
+                model=AeModel.deepseek_v41_pylon,
+                signal=sig,
+                consecutive_failures=fails,
+                q4_effort_code=AE_Q4_EFFORT_MEDIUM,
+                anchor_effort_code=inp.anchor_effort_code,
+                in_place_effort_escalate=false,
+                preserve_resident_prefix=false,
+                at_compaction_boundary=true,
+                think_budget=AE_STAGE1_THINK_BUDGET,
+                max_tokens=cfg.stage3_max_tokens,
+                expected_cached_tokens=0,
+                expected_uncached_tokens=cfg.stage3_brief_max_tokens,
+                route_action=rt_action_pack(RtAction.{model_id=2,effort_tier=RtEffort.medium})
+            };
+        }
+    }
+
+    return AeDecision.{
+        ok=true,
+        stage=AeStage.stage2_local_high_inplace,
+        model=AeModel.qwen4_local,
+        signal=sig,
+        consecutive_failures=fails,
+        q4_effort_code=AE_Q4_EFFORT_HIGH,
+        anchor_effort_code=inp.anchor_effort_code,
+        in_place_effort_escalate=inp.anchor_effort_code!=AE_Q4_EFFORT_HIGH,
+        preserve_resident_prefix=true,
+        at_compaction_boundary=false,
+        think_budget=AE_STAGE2_THINK_BUDGET,
+        max_tokens=cfg.stage2_max_tokens,
+        expected_cached_tokens=inp.resident_cached_tokens,
+        expected_uncached_tokens=unc_local,
+        route_action=rt_action_pack(RtAction.{model_id=0,effort_tier=RtEffort.high})
+    };
+}
+
+// Conservative BPE token upper bound: ceil(bytes / 3) so brief < max_tokens holds strictly.
+ae_estimate_tokens :: (text:string)->int #export_c #effects(all) {
+    if text.count==0 {return 0;}
+    return (text.count+2)/3;
+}
+
+ae_append_clamped :: (dst:[]u8,pos:int,cap:int,src:string)->int #effects(all) {
+    rem:=cap-pos;
+    if rem<=0 {return pos;} // mutant: equivalent (rem == 0 copies 0 bytes below)
+    take:=ifx src.count<rem then src.count else rem; // mutant: equivalent (equal values yield rem)
+    for i:0..<take {dst[pos+i]=src[i];}
+    return pos+take;
+}
+
+ae_build_diagnostic_brief :: (
+    goal:string,
+    file_path:string,
+    file_slice:string,
+    stderr_text:string,
+    max_tokens:int,
+    out_buf:[]u8
+)->int #export_c #effects(all) {
+    if max_tokens<64 || max_tokens>AE_STAGE3_BRIEF_MAX_TOK {return -1;}
+    byte_cap:=(max_tokens-1)*3;
+    if out_buf.count<byte_cap { // mutant: equivalent (out_buf.count == byte_cap >= 189 assigns the same byte_cap)
+        if out_buf.count<128 {return -1;}
+        byte_cap=out_buf.count;
+    }
+    p:=0;
+    p=ae_append_clamped(out_buf,p,byte_cap,"# Specialist Diagnostic Brief\nPath: ");
+    p=ae_append_clamped(out_buf,p,byte_cap,file_path);
+    p=ae_append_clamped(out_buf,p,byte_cap,"\nGoal: ");
+    goal_cap:=ifx p+512<byte_cap then p+512 else byte_cap; // mutant: equivalent (equal yields byte_cap)
+    p=ae_append_clamped(out_buf,p,goal_cap,goal);
+    p=ae_append_clamped(out_buf,p,byte_cap,"\nDiagnostics:\n");
+    err_cap:=ifx p+1536<byte_cap then p+1536 else byte_cap; // mutant: equivalent (equal yields byte_cap)
+    p=ae_append_clamped(out_buf,p,err_cap,stderr_text);
+    p=ae_append_clamped(out_buf,p,byte_cap,"\nTarget Slice:\n");
+    p=ae_append_clamped(out_buf,p,byte_cap,file_slice);
+    return p;
+}
+
+ae_find_from :: (s:string,from:int,needle:string)->int #effects(all) {
+    for i:from..<s.count {
+        if ae_starts_at(s,i,needle) {return i;}
+    }
+    return -1;
+}
+
+// Strip <think>...</think>, full-width/ASCII DSML tags, <tool_call>...</tool_call>, and <ctrl*>
+// so specialist Pylon output returns into Qwen4 as clean verified code/analysis without DSML drift.
+ae_sanitize_specialist_reply :: (raw:string,out_buf:[]u8)->int #export_c #effects(all) {
+    i:=0;
+    w:=0;
+    while i<raw.count {
+        if ae_starts_at(raw,i,"<think>") {
+            end:=ae_find_from(raw,i+7,"</think>");
+            if end==-1 {break;}
+            i=end+8;
+            if i<raw.count && raw[i]=='\n' {i+=1;}
+            continue;
+        }
+        if ae_starts_at(raw,i,"<tool_call>") {
+            end:=ae_find_from(raw,i+11,"</tool_call>");
+            if end==-1 {break;}
+            i=end+12;
+            continue;
+        }
+        if ae_starts_at(raw,i,"<｜DSML｜") || ae_starts_at(raw,i,"</｜DSML｜") ||
+           ae_starts_at(raw,i,"<|DSML|") || ae_starts_at(raw,i,"</|DSML|") || ae_starts_at(raw,i,"<ctrl") {
+            end:=ae_find_from(raw,i+1,">"); // mutant: equivalent (matched tag prefix is >= 5 bytes so raw[i+1] is never '>')
+            if end==-1 {break;}
+            i=end+1;
+            continue;
+        }
+        if w>=out_buf.count {return -1;}
+        out_buf[w]=raw[i];
+        w+=1;
+        i+=1;
+    }
+    return w;
+}

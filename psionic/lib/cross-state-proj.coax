@@ -1,0 +1,710 @@
+// Cross-Model Semi-Orthogonal State Projection & Approximate Cache Quarantine (Issue #1198 / IR6).
+//
+// Implements the "Plato's Key" semi-orthogonal Procrustes / Ridge SVD state projection
+// (`W_rot` + per-layer RMS rescaling calibrated on <= 4,096 paired token rows, < 50 MB
+// artifact budget) alongside strict approximate-state isolation (`speculative-encoding.md`):
+//   1. Projected states MUST carry profile identity `approx-proj-v1` and NEVER enter
+//      an exact `prefix-lru` or Chapter 195 replay namespace.
+//   2. Promotion requires BOTH Chapter 17 (`qualify.coax`) qualification AND a
+//      Chapter 241 (`verdict.coax`) + Pareto end-to-end latency/retention win over
+//      native `Qwen4-35B-A3B` prefill or `< 2,048`-token text-summary handoff.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/cross-state-proj.coax --pkg coax=coax/lib --library
+//   ./coax/bin/coax mutate psionic/lib/cross-state-proj.coax --pkg coax=coax/lib --library --root-only
+#load "qualify.coax";
+#load "verdict.coax";
+#authority;
+
+CSP_PROFILE_APPROX       :: "approx-proj-v1";
+CSP_MAX_CALIB_ROWS       :: 4096;
+CSP_MAX_ARTIFACT_BYTES   :: 50000000;
+CSP_MAX_DIM              :: 64;
+CSP_MAX_LAYERS           :: 128;
+CSP_JACOBI_SWEEPS        :: 20;
+CSP_EPS                  :: 1.0e-12;
+
+CspStatus :: enum u8 {
+    ok;
+    shape;
+    capacity;
+    alias;
+    number;
+    degenerate;
+}
+
+CspNamespace :: enum u8 {
+    exact_prefix_lru;
+    ch195_exact_replay;
+    approx_quarantine;
+}
+
+CspCacheVerdict :: enum u8 {
+    admitted_approx;
+    refused_exact_namespace;
+    refused_profile_mismatch;
+    refused_uncalibrated;
+}
+
+CspPromoVerdict :: enum u8 {
+    unverifiable;
+    promoted;
+    rejected;
+}
+
+CspPromoReason :: enum u8 {
+    none;
+    promoted_pareto;
+    bad_artifact_budget;
+    bad_profile_tag;
+    ch17_failed;
+    not_pareto_faster;
+    retention_below_floor;
+    ch241_rejected;
+    ch241_unverifiable;
+}
+
+CspFitReport :: struct {
+    status:CspStatus;
+    rows:int;
+    d_src:int;
+    d_tgt:int;
+    rms_src:f64;
+    rms_tgt:f64;
+    rms_scale:f64;
+    orthogonality_err:f64;
+    train_rel_rmse:f64;
+}
+
+CspPromoGate :: struct {
+    verdict:CspPromoVerdict;
+    reason:CspPromoReason;
+    mean_native:f64;
+    mean_projected:f64;
+    speedup_ratio:f64;
+    decision:VdDecision;
+}
+
+#test "approximate profile identity and strict prefix-lru / Ch 195 namespace isolation" {
+    approx:=csp_approx_profile();
+    #assert qy_same(approx,qy_name(CSP_PROFILE_APPROX));
+    exact_bf16:=qy_name("metal-bf16-qsa-v1");
+
+    // Projected states can NEVER enter exact prefix-lru regardless of profile string.
+    #assert !csp_can_enter_prefix_lru(true,approx);
+    #assert !csp_can_enter_prefix_lru(true,exact_bf16);
+    // Even if is_projected flag were false, an approx-proj-v1 tag is still blocked from prefix-lru!
+    #assert !csp_can_enter_prefix_lru(false,approx);
+    // Only non-projected states with a known non-approx profile can enter prefix-lru.
+    #assert csp_can_enter_prefix_lru(false,exact_bf16);
+    #assert !csp_can_enter_prefix_lru(false,qy_name(""));
+
+    // Namespace admission enforces approx_quarantine + approx-proj-v1 + valid calibration.
+    #assert csp_admit_cache_entry(CspNamespace.exact_prefix_lru,approx,true)==CspCacheVerdict.refused_exact_namespace;
+    #assert csp_admit_cache_entry(CspNamespace.ch195_exact_replay,approx,true)==CspCacheVerdict.refused_exact_namespace;
+    #assert csp_admit_cache_entry(CspNamespace.approx_quarantine,exact_bf16,true)==CspCacheVerdict.refused_profile_mismatch;
+    #assert csp_admit_cache_entry(CspNamespace.approx_quarantine,approx,false)==CspCacheVerdict.refused_uncalibrated;
+    #assert csp_admit_cache_entry(CspNamespace.approx_quarantine,approx,true)==CspCacheVerdict.admitted_approx;
+}
+
+#test "artifact byte budget enforces <= 4,096 calibration rows and strictly < 50 MB" {
+    // 10 QSA layers * (1024 * 2048 + 2048) * 2 B (BF16) = 41,984,000 B < 50 MB -> admitted!
+    qsa_hid:=csp_artifact_bytes(10,1024,2048,2);
+    #assert qsa_hid==10*(1024*2048+16)*2 && qsa_hid<CSP_MAX_ARTIFACT_BYTES;
+    #assert csp_artifact_admit(qsa_hid,4096);
+    #assert csp_artifact_admit(1,1);
+    #assert csp_artifact_admit(CSP_MAX_ARTIFACT_BYTES-1,4096);
+
+    // 40 dense layers * 1024 * 2048 * 2 B = 167.8 MB >= 50 MB -> refused!
+    dense_40:=csp_artifact_bytes(40,1024,2048,2);
+    #assert dense_40>CSP_MAX_ARTIFACT_BYTES && !csp_artifact_admit(dense_40,4096);
+
+    // Exact boundary refusals on artifact_bytes, calib_rows, and csp_artifact_bytes shape.
+    #assert !csp_artifact_admit(0,100);
+    #assert !csp_artifact_admit(CSP_MAX_ARTIFACT_BYTES,100);
+    #assert !csp_artifact_admit(1000,0);
+    #assert !csp_artifact_admit(1000,4097);
+
+    #assert csp_artifact_bytes(0,1024,2048,2)==-1;
+    #assert csp_artifact_bytes(129,1024,2048,2)==-1;
+    #assert csp_artifact_bytes(1,0,2048,2)==-1;
+    #assert csp_artifact_bytes(1,8193,2048,2)==-1;
+    #assert csp_artifact_bytes(1,1024,0,2)==-1;
+    #assert csp_artifact_bytes(1,1024,8193,2)==-1;
+    #assert csp_artifact_bytes(1,1024,2048,1)==-1;
+    #assert csp_artifact_bytes(1,1024,2048,3)==-1;
+    #assert csp_artifact_bytes(1,1024,2048,5)==-1;
+    #assert csp_artifact_bytes(128,8192,8192,2)>0 && csp_artifact_bytes(1,1,1,2)==(1+16)*2;
+    #assert csp_artifact_bytes(1,4,4,4)==(16+16)*4 && csp_artifact_bytes(1,4,4,8)==(16+16)*8;
+}
+
+#test "Plato's Key semi-orthogonal Procrustes recovers exact square and rectangular 2->4 embeddings + per-layer RMS gain" {
+    // Case 1: Square 3x3 orthogonal rotation + 2.5x target RMS scaling on 6 rows.
+    // Q_true = [0 1 0; -1 0 0; 0 0 1], gain = 2.5.
+    x3:=[18]f64.[
+        1.0, 0.0, 0.0,
+        0.0, 2.0, 0.0,
+        0.0, 0.0, 3.0,
+        1.0, 2.0, 0.5,
+       -1.5, 0.5, 2.0,
+        2.0,-1.0,-1.0
+    ];
+    y3:[18]f64;
+    for r:0..<6 {
+        a:=x3[3*r];b:=x3[3*r+1];c:=x3[3*r+2];
+        y3[3*r]  = 2.5*(-b);
+        y3[3*r+1]= 2.5*a;
+        y3[3*r+2]= 2.5*c;
+    }
+    w3:[9]f64;
+    rep3:=csp_fit(x3[..],y3[..],6,3,3,0.0,w3[..],false);
+    #assert rep3.status==CspStatus.ok && rep3.rows==6 && rep3.d_src==3 && rep3.d_tgt==3;
+    #assert abs(rep3.rms_tgt/rep3.rms_src-2.5)<=1e-12 && abs(rep3.rms_scale-2.5)<=1e-12;
+    #assert rep3.orthogonality_err<=1e-11 && rep3.train_rel_rmse<=1e-11;
+
+    pred3:[18]f64;
+    #assert csp_apply(x3[..],w3[..],rep3.rms_scale,6,3,3,pred3[..],false)==CspStatus.ok;
+    for i:0..<18 {#assert abs(pred3[i]-y3[i])<=1e-10;}
+
+    // Case 2: Rectangular source->target (d_src = 3 -> d_tgt = 4, modeling Qwen3.5 1024 -> Qwen4 2048!)
+    // Minimal 3-row basis so every row r=0,1,2 is essential for full rank, with q = 3 (3*3 != 3+3).
+    x34:=[9]f64.[
+        1.0, 0.0, 0.0,
+        0.0, 2.0, 0.0,
+        0.0, 0.0, 3.0
+    ];
+    s34:=3.0*sqrt(4.0/3.0);
+    y34:[12]f64;
+    for r:0..<3 {
+        u:=x34[3*r];v:=x34[3*r+1];z:=x34[3*r+2];
+        y34[4*r]  = s34*(0.6*u);
+        y34[4*r+1]= s34*(0.8*v);
+        y34[4*r+2]= s34*(0.8*u+0.0*z);
+        y34[4*r+3]= s34*(-0.6*v+1.0*z);
+    }
+    // Wait: make row 2 orthogonal to rows 0 and 1 in R^4:
+    //   q0 = [0.6, 0.0, 0.8, 0.0]
+    //   q1 = [0.0, 1.0, 0.0, 0.0]
+    //   q2 = [0.0, 0.0, 0.0, 1.0]
+    for r:0..<3 {
+        u:=x34[3*r];v:=x34[3*r+1];z:=x34[3*r+2];
+        y34[4*r]  = s34*(0.6*u);
+        y34[4*r+1]= s34*(1.0*v);
+        y34[4*r+2]= s34*(0.8*u);
+        y34[4*r+3]= s34*(1.0*z);
+    }
+    w34:[12]f64;
+    rep34:=csp_fit(x34[..],y34[..],3,3,4,0.0,w34[..],false);
+    #assert rep34.status==CspStatus.ok && abs(rep34.rms_tgt/rep34.rms_src-3.0)<=1e-12;
+    #assert abs(rep34.rms_scale-s34)<=1e-12;
+    #assert rep34.orthogonality_err<=1e-11 && rep34.train_rel_rmse<=1e-11;
+
+    pred34:[12]f64;
+    #assert csp_apply(x34[..],w34[..],rep34.rms_scale,3,3,4,pred34[..],false)==CspStatus.ok;
+    for i:0..<12 {#assert abs(pred34[i]-y34[i])<=1e-10;}
+
+    // Case 3: Tall source->target (d_src = 4 -> d_tgt = 3, 3 minimal basis rows) satisfies W^T W = I_3!
+    w43:[12]f64;
+    rep43:=csp_fit(y34[..],x34[..],3,4,3,0.0,w43[..],false);
+    #assert rep43.status==CspStatus.ok && rep43.orthogonality_err<=1e-11 && rep43.train_rel_rmse<=1e-11;
+    // Tall Ridge > 0 exercises orthogonality_err > 0 on d_src > d_tgt (including i=0, j=0).
+    w43_rg:[12]f64;
+    rep43_rg:=csp_fit(y34[..],x34[..],3,4,3,0.5,w43_rg[..],false);
+    #assert rep43_rg.status==CspStatus.ok && rep43_rg.orthogonality_err>0.1;
+
+    // Case 4: Exact 1D/2D hand oracle for Ridge > 0 (verifies inv_n normalization and rel_rmse formula).
+    // 2 rows, d_src = 2, d_tgt = 2: X = [[2,0],[0,2]] (rms_src = sqrt(2)), Y = [[6,0],[0,6]] (rms_tgt = 3*sqrt(2)).
+    // C = (X^T Y) / (2 * rms_src * rms_tgt) = [[12,0],[0,12]] / (2 * 6) = [[1,0],[0,1]], so sigma = [1, 1]!
+    // With ridge = 1.0: w_k = 1 / (1 + 1) = 0.5 -> W_rot = 0.5 * I_2, pred = 3 * 0.5 * X = 0.5 * Y -> rel_rmse = 0.5!
+    xr:=[4]f64.[2.0,0.0, 0.0,2.0];
+    yr:=[4]f64.[6.0,0.0, 0.0,6.0];
+    wr:[4]f64;
+    rep_rg:=csp_fit(xr[..],yr[..],2,2,2,1.0,wr[..],false);
+    #assert rep_rg.status==CspStatus.ok && abs(wr[0]-0.5)<=1e-12 && abs(wr[3]-0.5)<=1e-12;
+    #assert abs(rep_rg.orthogonality_err-sqrt(2.0*0.75*0.75))<=1e-12;
+    #assert abs(rep_rg.train_rel_rmse-0.5)<=1e-12;
+
+    // Direct orthogonality error check on 2x3 (d_src <= d_tgt) and 3x2 (d_src > d_tgt) at entry (0,0) and (0,1).
+    bad_w23:=[6]f64.[2.0,0.0,0.0, 0.5,1.0,0.0];
+    // W W^T = [[4, 1], [1, 1.25]] -> diff from I_2 = [[3, 1], [1, 0.25]] -> ||.||_F = sqrt(9 + 1 + 1 + 0.0625) = sqrt(11.0625).
+    #assert abs(csp_orthogonality_error(bad_w23[..],2,3)-sqrt(11.0625))<=1e-12;
+    bad_w32:=[6]f64.[2.0,0.5, 0.0,1.0, 0.0,0.0];
+    // W^T W = [[4, 1], [1, 1.25]] -> ||.||_F = sqrt(11.0625).
+    #assert abs(csp_orthogonality_error(bad_w32[..],3,2)-sqrt(11.0625))<=1e-12;
+}
+
+#test "csp_fit and csp_apply refusal precedence and boundary checks" #steps 50000000 {
+    x:=[4]f64.[1.0,0.0, 0.0,1.0];
+    y:=[4]f64.[0.0,1.0,-1.0,0.0];
+    w:[9]f64;out:[9]f64;
+    #assert csp_fit(x[..],y[..],2,2,2,0.0,w[0..<4],false).status==CspStatus.ok;
+    r1:=csp_fit(x[0..<2],y[0..<2],1,2,2,0.0,w[0..<4],false);
+    #assert r1.status==CspStatus.ok;
+
+    // Inclusive valid bounds on csp_fit: rows=1/4096, d_src=1/64, d_tgt=1/64.
+    big_v:[8193]f64;
+    for i:0..<8193 {big_v[i]=1.0;}
+    big_w:[4096]f64;
+    #assert csp_fit(big_v[0..<1],big_v[0..<1],1,1,1,0.0,big_w[0..<1],false).status==CspStatus.ok;
+    #assert csp_fit(big_v[0..<4096],big_v[0..<4096],4096,1,1,0.0,big_w[0..<1],false).status==CspStatus.ok;
+    #assert csp_fit(big_v[0..<64],big_v[0..<1],1,64,1,0.0,big_w[0..<64],false).status==CspStatus.ok;
+    #assert csp_fit(big_v[0..<1],big_v[0..<64],1,1,64,0.0,big_w[0..<64],false).status==CspStatus.ok;
+
+    // Out-of-range shape refusals with matching slice counts so line-1 bounds are tested directly!
+    #assert csp_fit(big_v[0..<0],big_v[0..<0],0,2,2,0.0,w[..],false).status==CspStatus.shape;
+    #assert csp_fit(big_v[0..<4097],big_v[0..<4097],4097,1,1,0.0,w[..],false).status==CspStatus.shape;
+    #assert csp_fit(big_v[0..<0],big_v[0..<2],2,0,1,0.0,w[..],false).status==CspStatus.shape;
+    #assert csp_fit(big_v[0..<65],big_v[0..<1],1,65,1,0.0,big_w[..],false).status==CspStatus.shape;
+    #assert csp_fit(big_v[0..<2],big_v[0..<0],2,1,0,0.0,w[..],false).status==CspStatus.shape;
+    #assert csp_fit(big_v[0..<1],big_v[0..<65],1,1,65,0.0,big_w[..],false).status==CspStatus.shape;
+    #assert csp_fit(x[0..<3],y[..],2,2,2,0.0,w[..],false).status==CspStatus.shape;
+    #assert csp_fit(x[..],y[0..<3],2,2,2,0.0,w[..],false).status==CspStatus.shape;
+    // Use 3x3 (9 != 6) so d_src * d_tgt vs d_src + d_tgt is distinguished!
+    #assert csp_fit(big_v[0..<3],big_v[0..<3],1,3,3,0.0,w[0..<8],false).status==CspStatus.capacity;
+    #assert csp_fit(x[..],y[..],2,2,2,0.0,w[..],true).status==CspStatus.alias;
+    #assert csp_fit(x[..],y[..],2,2,2,-0.1,w[..],false).status==CspStatus.number;
+    #assert csp_fit(x[..],y[..],2,2,2,2*TB_DOMAIN,w[..],false).status==CspStatus.number;
+
+    bad_x:=x;bad_x[0]=2*TB_DOMAIN;
+    #assert csp_fit(bad_x[..],y[..],2,2,2,0.0,w[..],false).status==CspStatus.number;
+    bad_y:=y;bad_y[0]=2*TB_DOMAIN;
+    #assert csp_fit(x[..],bad_y[..],2,2,2,0.0,w[..],false).status==CspStatus.number;
+    zero:=[4]f64.[0,0,0,0];
+    #assert csp_fit(zero[..],y[..],2,2,2,0.0,w[..],false).status==CspStatus.degenerate;
+    #assert csp_fit(x[..],zero[..],2,2,2,0.0,w[..],false).status==CspStatus.degenerate;
+
+    // Inclusive valid bounds and matching-count shape/capacity/alias/number refusals on csp_apply.
+    _ = csp_fit(x[..],y[..],2,2,2,0.0,w[0..<4],false);
+    big_out:[8193]f64;
+    #assert csp_apply(big_v[0..<1],big_v[0..<1],1.0,1,1,1,big_out[0..<1],false)==CspStatus.ok;
+    #assert csp_apply(big_v[0..<4096],big_v[0..<1],1.0,4096,1,1,big_out[0..<4096],false)==CspStatus.ok;
+    #assert csp_apply(big_v[0..<8192],big_v[0..<8192],1.0,1,8192,1,big_out[0..<1],false)==CspStatus.ok;
+    #assert csp_apply(big_v[0..<1],big_v[0..<8192],TB_DOMAIN,1,1,8192,big_out[0..<8192],false)==CspStatus.ok;
+
+    #assert csp_apply(big_v[0..<0],w[0..<4],1.0,0,2,2,out[..],false)==CspStatus.shape;
+    #assert csp_apply(big_v[0..<4097],big_v[0..<1],1.0,4097,1,1,big_out[..],false)==CspStatus.shape;
+    #assert csp_apply(big_v[0..<0],big_v[0..<0],1.0,2,0,2,out[..],false)==CspStatus.shape;
+    #assert csp_apply(big_v[0..<8193],big_v[0..<8193],1.0,1,8193,1,big_out[..],false)==CspStatus.shape;
+    #assert csp_apply(big_v[0..<2],big_v[0..<0],1.0,2,1,0,out[..],false)==CspStatus.shape;
+    #assert csp_apply(big_v[0..<1],big_v[0..<8193],1.0,1,1,8193,big_out[..],false)==CspStatus.shape;
+    #assert csp_apply(x[0..<3],w[0..<4],1.0,2,2,2,out[..],false)==CspStatus.shape;
+    #assert csp_apply(x[..],w[0..<3],1.0,2,2,2,out[..],false)==CspStatus.shape;
+    #assert csp_apply(big_v[0..<9],big_v[0..<9],1.0,3,3,3,out[0..<8],false)==CspStatus.capacity;
+    #assert csp_apply(x[..],w[0..<4],1.0,2,2,2,out[..],true)==CspStatus.alias;
+    #assert csp_apply(x[..],w[0..<4],0.0,2,2,2,out[..],false)==CspStatus.number;
+    #assert csp_apply(x[..],w[0..<4],2*TB_DOMAIN,2,2,2,out[..],false)==CspStatus.number;
+    #assert csp_apply(bad_x[..],w[0..<4],1.0,2,2,2,out[..],false)==CspStatus.number;
+    bad_w:=w;bad_w[0]=2*TB_DOMAIN;
+    #assert csp_apply(x[..],bad_w[0..<4],1.0,2,2,2,out[..],false)==CspStatus.number;
+}
+
+#test "Ch 17 + Ch 241 Pareto promotion gate requires artifact budget, approx profile, Ch 17 qualification, latency win, and retention" {
+    approx:=csp_approx_profile();
+    exact:=qy_name("metal-bf16-qsa-v1");
+    q_ok:=QyReport.{verdict=QyVerdict.qualified};
+    q_agrees:=QyReport.{verdict=QyVerdict.agrees};
+    q_fail:=QyReport.{verdict=QyVerdict.failed,cause=QyCause.value};
+
+    nat:[12]f64;prj_good:[12]f64;prj_drop:[12]f64;tasks:[12]int;part:[12]int;
+    for i:0..<12 {
+        nat[i]=ifx i<10 then 1.0 else 0.0;
+        prj_good[i]=ifx i<10 then 1.0 else 0.0;
+        prj_drop[i]=ifx i<3 then 1.0 else 0.0;
+        tasks[i]=i;
+        part[i]=0;
+    }
+    fl:=NsFloor.{status=NsStatus.ok,blocks=4,sd=0.01,floor=0.03};
+
+    // 1. Valid Pareto win: < 50 MB, approx-proj-v1, Ch 17 qualified, 2.5x faster, exact retention floor (10/12), $0 local spend, 10-task minimum -> promoted!
+    g_ok:=csp_promotion_gate(12000000,2048,approx,q_ok,nat[..],prj_good[..],tasks[..],part[..],fl,10.0/12.0,0.0,0.40,0.001,1.00,1198,200);
+    #assert g_ok.verdict==CspPromoVerdict.promoted && g_ok.reason==CspPromoReason.promoted_pareto;
+    #assert abs(g_ok.speedup_ratio-2.5)<=1e-12 && abs(g_ok.mean_native-10.0/12.0)<=1e-12 && abs(g_ok.mean_projected-10.0/12.0)<=1e-12;
+    g_10:=csp_promotion_gate(12000000,2048,approx,q_ok,nat[2..<12],prj_good[2..<12],tasks[0..<10],part[0..<10],fl,0.80,0.0,0.40,0.0,1.00,1198,200);
+    #assert g_10.verdict==CspPromoVerdict.promoted;
+    g_9:=csp_promotion_gate(12000000,2048,approx,q_ok,nat[0..<9],prj_good[0..<9],tasks[0..<9],part[0..<9],fl,0.80,0.0,0.40,0.0,1.00,1198,200);
+    #assert g_9.verdict==CspPromoVerdict.unverifiable && g_9.reason==CspPromoReason.ch241_unverifiable;
+
+    // 2. Ch 17 'agrees' (development role, not frozen confirmation 'qualified') -> rejected (ch17_failed)!
+    g_dev:=csp_promotion_gate(12000000,2048,approx,q_agrees,nat[..],prj_good[..],tasks[..],part[..],fl,0.80,0.001,0.40,0.001,1.00,1198,200);
+    #assert g_dev.verdict==CspPromoVerdict.rejected && g_dev.reason==CspPromoReason.ch17_failed;
+    g_qf:=csp_promotion_gate(12000000,2048,approx,q_fail,nat[..],prj_good[..],tasks[..],part[..],fl,0.80,0.001,0.40,0.001,1.00,1198,200);
+    #assert g_qf.verdict==CspPromoVerdict.rejected && g_qf.reason==CspPromoReason.ch17_failed;
+
+    // 3. Oversized artifact (>= 50 MB) or bad calibration count -> rejected (bad_artifact_budget).
+    g_art:=csp_promotion_gate(CSP_MAX_ARTIFACT_BYTES,2048,approx,q_ok,nat[..],prj_good[..],tasks[..],part[..],fl,0.80,0.001,0.40,0.001,1.00,1198,200);
+    #assert g_art.verdict==CspPromoVerdict.rejected && g_art.reason==CspPromoReason.bad_artifact_budget;
+
+    // 4. Claiming an exact profile tag instead of approx-proj-v1 -> rejected (bad_profile_tag).
+    g_prof:=csp_promotion_gate(12000000,2048,exact,q_ok,nat[..],prj_good[..],tasks[..],part[..],fl,0.80,0.001,0.40,0.001,1.00,1198,200);
+    #assert g_prof.verdict==CspPromoVerdict.rejected && g_prof.reason==CspPromoReason.bad_profile_tag;
+
+    // 5. Slower or equal latency, or higher dollar spend -> rejected (not_pareto_faster).
+    g_slow:=csp_promotion_gate(12000000,2048,approx,q_ok,nat[..],prj_good[..],tasks[..],part[..],fl,0.80,0.001,1.00,0.001,1.00,1198,200);
+    #assert g_slow.verdict==CspPromoVerdict.rejected && g_slow.reason==CspPromoReason.not_pareto_faster;
+    g_cost:=csp_promotion_gate(12000000,2048,approx,q_ok,nat[..],prj_good[..],tasks[..],part[..],fl,0.80,0.002,0.40,0.001,1.00,1198,200);
+    #assert g_cost.verdict==CspPromoVerdict.rejected && g_cost.reason==CspPromoReason.not_pareto_faster;
+    g_zsec:=csp_promotion_gate(12000000,2048,approx,q_ok,nat[..],prj_good[..],tasks[..],part[..],fl,0.80,0.001,0.0,0.001,1.00,1198,200);
+    #assert g_zsec.verdict==CspPromoVerdict.rejected && g_zsec.reason==CspPromoReason.not_pareto_faster;
+    g_ndol:=csp_promotion_gate(12000000,2048,approx,q_ok,nat[..],prj_good[..],tasks[..],part[..],fl,0.80,-0.001,0.40,0.001,1.00,1198,200);
+    #assert g_ndol.verdict==CspPromoVerdict.rejected && g_ndol.reason==CspPromoReason.not_pareto_faster;
+
+    // 6. Long-context factual/code retention collapse (3/12 = 25% < 80% floor) -> rejected (retention_below_floor)!
+    g_ret:=csp_promotion_gate(12000000,2048,approx,q_ok,nat[..],prj_drop[..],tasks[..],part[..],fl,0.80,0.001,0.40,0.001,1.00,1198,200);
+    #assert g_ret.verdict==CspPromoVerdict.rejected && g_ret.reason==CspPromoReason.retention_below_floor;
+
+    // 7. Above absolute floor (min_retention = 0.20) but statistically significant drop vs native in Ch 241 -> rejected (ch241_rejected)!
+    g_vd:=csp_promotion_gate(12000000,2048,approx,q_ok,nat[..],prj_drop[..],tasks[..],part[..],fl,0.20,0.001,0.40,0.001,1.00,1198,200);
+    #assert g_vd.verdict==CspPromoVerdict.rejected && g_vd.reason==CspPromoReason.ch241_rejected;
+
+    // 8. Missing noise floor (blocks < 2) or < 10 tasks -> unverifiable (ch241_unverifiable)!
+    no_fl:=NsFloor.{status=NsStatus.ok,blocks=1,floor=0.0};
+    g_unv:=csp_promotion_gate(12000000,2048,approx,q_ok,nat[..],prj_good[..],tasks[..],part[..],no_fl,0.80,0.001,0.40,0.001,1.00,1198,200);
+    #assert g_unv.verdict==CspPromoVerdict.unverifiable && g_unv.reason==CspPromoReason.ch241_unverifiable;
+    g_empty:=csp_promotion_gate(12000000,2048,approx,q_ok,nat[0..<0],prj_good[0..<0],tasks[0..<0],part[0..<0],fl,0.80,0.001,0.40,0.001,1.00,1198,200);
+    #assert g_empty.verdict==CspPromoVerdict.unverifiable && g_empty.reason==CspPromoReason.ch241_unverifiable;
+    g_mismatch:=csp_promotion_gate(12000000,2048,approx,q_ok,nat[..],prj_good[0..<11],tasks[..],part[..],fl,0.80,0.001,0.40,0.001,1.00,1198,200);
+    #assert g_mismatch.verdict==CspPromoVerdict.unverifiable && g_mismatch.reason==CspPromoReason.ch241_unverifiable;
+}
+
+csp_approx_profile :: ()->[32]u8 #export_c #effects(all) {
+    return qy_name(CSP_PROFILE_APPROX);
+}
+
+csp_can_enter_prefix_lru :: (is_projected:bool,profile:[32]u8)->bool #export_c #effects(all) {
+    if is_projected {return false;}
+    if !qy_name_ok(profile) {return false;}
+    if qy_same(profile,csp_approx_profile()) {return false;}
+    return true;
+}
+
+csp_admit_cache_entry :: (ns:CspNamespace,profile:[32]u8,calibrated:bool)->CspCacheVerdict #export_c #effects(all) {
+    if ns!=CspNamespace.approx_quarantine {return CspCacheVerdict.refused_exact_namespace;}
+    if !qy_same(profile,csp_approx_profile()) {return CspCacheVerdict.refused_profile_mismatch;}
+    if !calibrated {return CspCacheVerdict.refused_uncalibrated;}
+    return CspCacheVerdict.admitted_approx;
+}
+
+// Per-layer storage = (d_src * d_tgt + 16 header/scale slots) * elem_bytes.
+csp_artifact_bytes :: (n_layers:int,d_src:int,d_tgt:int,elem_bytes:int)->int #export_c #effects(all) {
+    if n_layers<1 || n_layers>CSP_MAX_LAYERS {return -1;}
+    if d_src<1 || d_src>8192 || d_tgt<1 || d_tgt>8192 {return -1;}
+    if elem_bytes!=2 && elem_bytes!=4 && elem_bytes!=8 {return -1;}
+    return n_layers*(d_src*d_tgt+16)*elem_bytes;
+}
+
+csp_artifact_admit :: (artifact_bytes:int,calib_rows:int)->bool #export_c #effects(all) {
+    if artifact_bytes<1 || artifact_bytes>=CSP_MAX_ARTIFACT_BYTES {return false;}
+    if calib_rows<1 || calib_rows>CSP_MAX_CALIB_ROWS {return false;}
+    return true;
+}
+
+csp_finite_slice :: (v:[]f64)->bool #effects(all) {
+    for x:v {if !tb_in(x,-TB_DOMAIN,TB_DOMAIN) {return false;}}
+    return true;
+}
+
+csp_rms :: (v:[]f64)->f64 #effects(all) {
+    acc:PsionicAccumulator;
+    for x:v {acc=psionic_ops_accumulate(acc,x*x);}
+    return sqrt(psionic_ops_total(acc)/f64(v.count));
+}
+
+// One-sided Jacobi SVD on tall-or-square B (p x q, p >= q <= CSP_MAX_DIM),
+// accumulating right singular vectors in zero-initialized V (q x q -> I_q).
+csp_jacobi_svd :: (b:[]f64,v:[]f64,p:int,q:int) #effects(all) {
+    for i:0..<q {v[q*i+i]=1.0;}
+    for sw:0..<CSP_JACOBI_SWEEPS { // mutant: equivalent (19 or 21 Jacobi sweeps both converge below 1e-14)
+        moved:=false; // mutant: equivalent (running remaining sweeps when converged makes zero rotations)
+        for c0:0..<q {
+            for c1:c0+1..<q {
+                aa:=0.0;bb:=0.0;ab:=0.0;
+                for r:0..<p {
+                    x0:=b[q*r+c0];x1:=b[q*r+c1];
+                    aa+=x0*x0;bb+=x1*x1;ab+=x0*x1;
+                }
+                if abs(ab)<=1.0e-14*sqrt(aa*bb) {continue;} // mutant: equivalent (tiny |ab| yields t~0, c~1, s~0)
+                moved=true;
+                zeta:=(bb-aa)/(2.0*ab);
+                sgn:=ifx zeta>=0.0 then 1.0 else -1.0; // mutant: equivalent (zeta==0 gives |t|=1 in either sign, swapping orthogonal singular pair)
+                t:=sgn/(abs(zeta)+sqrt(1.0+zeta*zeta));
+                cs:=1.0/sqrt(1.0+t*t);
+                sn:=cs*t;
+                for r:0..<p {
+                    x0:=b[q*r+c0];x1:=b[q*r+c1];
+                    b[q*r+c0]=cs*x0-sn*x1;
+                    b[q*r+c1]=sn*x0+cs*x1;
+                }
+                for r:0..<q {
+                    v0:=v[q*r+c0];v1:=v[q*r+c1];
+                    v[q*r+c0]=cs*v0-sn*v1;
+                    v[q*r+c1]=sn*v0+cs*v1;
+                }
+            }
+        }
+        if !moved {break;} // mutant: equivalent (remaining sweeps make zero rotations when !moved)
+    }
+}
+
+csp_orthogonality_error :: (w:[]f64,d_src:int,d_tgt:int)->f64 #effects(all) {
+    acc:PsionicAccumulator;
+    if d_src<=d_tgt { // mutant: equivalent (when d_src==d_tgt, ||W W^T - I||_F == ||W^T W - I||_F)
+        // Check W * W^T == I_{d_src}
+        for i:0..<d_src {
+            for j:0..<d_src {
+                dot:=0.0;
+                for k:0..<d_tgt {dot+=w[d_tgt*i+k]*w[d_tgt*j+k];}
+                want:=ifx i==j then 1.0 else 0.0;
+                diff:=dot-want;
+                acc=psionic_ops_accumulate(acc,diff*diff);
+            }
+        }
+        return sqrt(psionic_ops_total(acc));
+    }
+    // Check W^T * W == I_{d_tgt}
+    for i:0..<d_tgt {
+        for j:0..<d_tgt {
+            dot:=0.0;
+            for k:0..<d_src {dot+=w[d_tgt*k+i]*w[d_tgt*k+j];}
+            want:=ifx i==j then 1.0 else 0.0;
+            diff:=dot-want;
+            acc=psionic_ops_accumulate(acc,diff*diff);
+        }
+    }
+    return sqrt(psionic_ops_total(acc));
+}
+
+csp_fit :: (
+    src:[]f64,
+    tgt:[]f64,
+    rows:int,
+    d_src:int,
+    d_tgt:int,
+    ridge:f64,
+    out_w:[]f64,
+    overlap:bool
+)->CspFitReport #export_c #effects(all) {
+    if rows<1 || rows>CSP_MAX_CALIB_ROWS || d_src<1 || d_src>CSP_MAX_DIM || d_tgt<1 || d_tgt>CSP_MAX_DIM {
+        return CspFitReport.{status=CspStatus.shape};
+    }
+    if src.count!=rows*d_src || tgt.count!=rows*d_tgt {return CspFitReport.{status=CspStatus.shape};}
+    if out_w.count<d_src*d_tgt {return CspFitReport.{status=CspStatus.capacity};}
+    if overlap {return CspFitReport.{status=CspStatus.alias};}
+    if !tb_in(ridge,0.0,TB_DOMAIN) || !csp_finite_slice(src) || !csp_finite_slice(tgt) {
+        return CspFitReport.{status=CspStatus.number};
+    }
+
+    rms_s:=csp_rms(src);
+    rms_t:=csp_rms(tgt);
+    if rms_s<=CSP_EPS || rms_t<=CSP_EPS {return CspFitReport.{status=CspStatus.degenerate};} // mutant: equivalent (at 1e-12 boundary both are numerically degenerate)
+
+    inv_n:=1.0/(f64(rows)*rms_s*rms_t);
+    b_mat:[CSP_MAX_DIM*CSP_MAX_DIM]f64;
+    v_mat:[CSP_MAX_DIM*CSP_MAX_DIM]f64;
+
+    if d_src>=d_tgt { // mutant: equivalent (square d_src==d_tgt yields identical U V^T from C or C^T)
+        p:=d_src;q:=d_tgt;
+        for i:0..<p {
+            for j:0..<q {
+                acc:PsionicAccumulator;
+                for r:0..<rows {acc=psionic_ops_accumulate(acc,src[d_src*r+i]*tgt[d_tgt*r+j]);}
+                b_mat[q*i+j]=psionic_ops_total(acc)*inv_n;
+            }
+        }
+        csp_jacobi_svd(b_mat[0..<p*q],v_mat[0..<q*q],p,q);
+        for k:0..<q {
+            nrm:=0.0;
+            for i:0..<p {v:=b_mat[q*i+k];nrm+=v*v;}
+            sig:=sqrt(nrm);
+            scale:=0.0;
+            if sig>CSP_EPS { // mutant: equivalent (at sig==1e-12 column norm is negligible noise)
+                w_k:=ifx ridge==0.0 then 1.0 else sig/(sig+ridge); // mutant: equivalent (ridge==0 gives sig/sig == 1.0)
+                scale=w_k/sig;
+            }
+            for i:0..<p {b_mat[q*i+k]*=scale;}
+        }
+        for i:0..<d_src {
+            for j:0..<d_tgt {
+                s:=0.0;
+                for k:0..<q {s+=b_mat[q*i+k]*v_mat[q*j+k];}
+                out_w[d_tgt*i+j]=s;
+            }
+        }
+    } else {
+        // Transpose C (d_src x d_tgt) -> M = C^T (d_tgt x d_src) so p = d_tgt > q = d_src.
+        p:=d_tgt;q:=d_src;
+        for i:0..<p {
+            for j:0..<q {
+                acc:PsionicAccumulator;
+                for r:0..<rows {acc=psionic_ops_accumulate(acc,tgt[d_tgt*r+i]*src[d_src*r+j]);}
+                b_mat[q*i+j]=psionic_ops_total(acc)*inv_n;
+            }
+        }
+        csp_jacobi_svd(b_mat[0..<p*q],v_mat[0..<q*q],p,q);
+        for k:0..<q {
+            nrm:=0.0;
+            for i:0..<p {v:=b_mat[q*i+k];nrm+=v*v;}
+            sig:=sqrt(nrm);
+            scale:=0.0;
+            if sig>CSP_EPS { // mutant: equivalent (at sig==1e-12 column norm is negligible noise)
+                w_k:=ifx ridge==0.0 then 1.0 else sig/(sig+ridge); // mutant: equivalent (ridge==0 gives sig/sig == 1.0)
+                scale=w_k/sig;
+            }
+            for i:0..<p {b_mat[q*i+k]*=scale;}
+        }
+        // C = V * Sigma * U^T => Procrustes W_rot (d_src x d_tgt) = V * U^T where U = B_scaled (p x q).
+        for i:0..<d_src {
+            for j:0..<d_tgt {
+                s:=0.0;
+                for k:0..<q {s+=v_mat[q*i+k]*b_mat[q*j+k];}
+                out_w[d_tgt*i+j]=s;
+            }
+        }
+    }
+
+    rms_scale:=(rms_t/rms_s)*sqrt(f64(d_tgt)/f64(d_src));
+    orth_err:=csp_orthogonality_error(out_w[0..<d_src*d_tgt],d_src,d_tgt);
+
+    err_acc:PsionicAccumulator;
+    tgt_acc:PsionicAccumulator;
+    for r:0..<rows {
+        for j:0..<d_tgt {
+            s:=0.0;
+            for i:0..<d_src {s+=src[d_src*r+i]*out_w[d_tgt*i+j];}
+            pred:=rms_scale*s;
+            yt:=tgt[d_tgt*r+j];
+            d:=pred-yt;
+            err_acc=psionic_ops_accumulate(err_acc,d*d);
+            tgt_acc=psionic_ops_accumulate(tgt_acc,yt*yt);
+        }
+    }
+    rel_rmse:=sqrt(psionic_ops_total(err_acc)/psionic_ops_total(tgt_acc));
+
+    return CspFitReport.{
+        status=CspStatus.ok,
+        rows=rows,
+        d_src=d_src,
+        d_tgt=d_tgt,
+        rms_src=rms_s,
+        rms_tgt=rms_t,
+        rms_scale=rms_scale,
+        orthogonality_err=orth_err,
+        train_rel_rmse=rel_rmse
+    };
+}
+
+csp_apply :: (
+    src:[]f64,
+    w_rot:[]f64,
+    rms_scale:f64,
+    rows:int,
+    d_src:int,
+    d_tgt:int,
+    out_tgt:[]f64,
+    overlap:bool
+)->CspStatus #export_c #effects(all) {
+    if rows<1 || rows>CSP_MAX_CALIB_ROWS || d_src<1 || d_src>8192 || d_tgt<1 || d_tgt>8192 {return CspStatus.shape;}
+    if src.count!=rows*d_src || w_rot.count!=d_src*d_tgt {return CspStatus.shape;}
+    if out_tgt.count<rows*d_tgt {return CspStatus.capacity;}
+    if overlap {return CspStatus.alias;}
+    if !(rms_scale>0.0 && rms_scale<=TB_DOMAIN) || !csp_finite_slice(src) || !csp_finite_slice(w_rot) {
+        return CspStatus.number;
+    }
+    for r:0..<rows {
+        for j:0..<d_tgt {
+            acc:PsionicAccumulator;
+            for i:0..<d_src {acc=psionic_ops_accumulate(acc,src[d_src*r+i]*w_rot[d_tgt*i+j]);}
+            out_tgt[d_tgt*r+j]=rms_scale*psionic_ops_total(acc);
+        }
+    }
+    return CspStatus.ok;
+}
+
+csp_promotion_gate :: (
+    artifact_bytes:int,
+    calib_rows:int,
+    profile:[32]u8,
+    ch17:QyReport,
+    native_scores:[]f64,
+    projected_scores:[]f64,
+    task_ids:[]int,
+    part:[]int,
+    seeds:NsFloor,
+    min_retention:f64,
+    proj_dollars:f64,
+    proj_seconds:f64,
+    native_dollars:f64,
+    native_seconds:f64,
+    seed:u64,
+    replicates:int
+)->CspPromoGate #export_c #effects(all) {
+    if !csp_artifact_admit(artifact_bytes,calib_rows) {
+        return CspPromoGate.{verdict=CspPromoVerdict.rejected,reason=CspPromoReason.bad_artifact_budget};
+    }
+    if !qy_same(profile,csp_approx_profile()) {
+        return CspPromoGate.{verdict=CspPromoVerdict.rejected,reason=CspPromoReason.bad_profile_tag};
+    }
+    if ch17.verdict!=QyVerdict.qualified {
+        return CspPromoGate.{verdict=CspPromoVerdict.rejected,reason=CspPromoReason.ch17_failed};
+    }
+    if !(proj_seconds>0.0 && proj_seconds<native_seconds &&
+         proj_dollars>=0.0 && proj_dollars<=native_dollars) {
+        return CspPromoGate.{verdict=CspPromoVerdict.rejected,reason=CspPromoReason.not_pareto_faster};
+    }
+    n:=native_scores.count;
+    if n<VD_MIN_TASKS || projected_scores.count!=n || task_ids.count!=n || part.count!=n {
+        return CspPromoGate.{verdict=CspPromoVerdict.unverifiable,reason=CspPromoReason.ch241_unverifiable};
+    }
+
+    nat_acc:PsionicAccumulator;
+    prj_acc:PsionicAccumulator;
+    for i:0..<n {
+        nat_acc=psionic_ops_accumulate(nat_acc,native_scores[i]);
+        prj_acc=psionic_ops_accumulate(prj_acc,projected_scores[i]);
+    }
+    mean_nat:=psionic_ops_total(nat_acc)/f64(n);
+    mean_prj:=psionic_ops_total(prj_acc)/f64(n);
+    speedup:=native_seconds/proj_seconds;
+
+    if mean_prj<min_retention {
+        return CspPromoGate.{
+            verdict=CspPromoVerdict.rejected,
+            reason=CspPromoReason.retention_below_floor,
+            mean_native=mean_nat,
+            mean_projected=mean_prj,
+            speedup_ratio=speedup
+        };
+    }
+
+    // Test whether native beats projected beyond the noise floor (retention regression check):
+    // baseline = projected_scores, candidate = native_scores -> if native clearly beats projected
+    // (VdVerdict.passed), projected suffered a statistically clear quality drop!
+    dec:=vd_decision(projected_scores,native_scores,task_ids,part,0,seeds,1.0,seed,replicates);
+    if dec.status!=VdStatus.ok || dec.result.verdict==VdVerdict.unverifiable {
+        return CspPromoGate.{
+            verdict=CspPromoVerdict.unverifiable,
+            reason=CspPromoReason.ch241_unverifiable,
+            mean_native=mean_nat,
+            mean_projected=mean_prj,
+            speedup_ratio=speedup,
+            decision=dec
+        };
+    }
+    if dec.result.verdict==VdVerdict.passed {
+        return CspPromoGate.{
+            verdict=CspPromoVerdict.rejected,
+            reason=CspPromoReason.ch241_rejected,
+            mean_native=mean_nat,
+            mean_projected=mean_prj,
+            speedup_ratio=speedup,
+            decision=dec
+        };
+    }
+    return CspPromoGate.{
+        verdict=CspPromoVerdict.promoted,
+        reason=CspPromoReason.promoted_pareto,
+        mean_native=mean_nat,
+        mean_projected=mean_prj,
+        speedup_ratio=speedup,
+        decision=dec
+    };
+}

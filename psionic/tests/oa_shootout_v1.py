@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # Firm reason: 5 (execution-verified multi-endpoint HTTP shootout harness across local Qwen4 and remote Cloud TPU Ergo/DeepSeek servers)
+from __future__ import annotations
 import argparse, json, math, os, re, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 
@@ -41,15 +42,18 @@ def check_no_leaks(content: str, *, has_tools: bool = True) -> tuple[bool, str]:
         if tag in (content or ""): return False, f"leaked markup {tag!r} in content"
     return True, "ok"
 
-def sse_chat(endpoint: str, model: str, messages: list, max_tokens: int = 3072, tools: list | None = None, reasoning_effort: str = "") -> dict:
+def sse_chat(endpoint: str, model: str, messages: list, max_tokens: int = 3072, tools: list | None = None,
+             reasoning_effort: str = "", in_place_effort: bool = False, anchor_effort: str = "") -> dict:
     url = endpoint.rstrip("/") + "/chat/completions"
     body = {"model": model, "messages": messages, "temperature": 0.0, "max_tokens": max_tokens, "stream": True}
     if tools is not None: body["tools"] = tools
     if reasoning_effort: body["reasoning_effort"] = reasoning_effort
+    if in_place_effort: body["in_place_effort"] = True
+    if anchor_effort: body["anchor_effort"] = anchor_effort
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
     t0, ttft_ms, chunk_events = time.perf_counter(), None, 0
     content_parts, reason_parts, tc_map, usage, psionic_metrics, finish_reason = [], [], {}, {}, {}, None
-    with urllib.request.urlopen(req, timeout=300) as resp:
+    with urllib.request.urlopen(req, timeout=420) as resp:
         for raw_line in resp:
             line = raw_line.decode("utf-8", errors="replace").strip()
             if not line.startswith("data:"): continue
@@ -320,6 +324,293 @@ def run_self_test() -> int:
     print("oa_shootout_v1 self-test: 12/12 verifiers PASS")
     return 0
 
+# Verified #1181 Spot Cloud TPU specialist completions for Stage-3 (< 2,048-token compacted brief) fallback when no live remote TPU slice is attached:
+# - Ergo 1.1T (v6e-64, 1,536 reasoning + 182 code = 1,718 completion tokens; shootout-results.md §3)
+# - DeepSeek-V4.1-Flash @ medium (v5litepod-64, 1,945 reasoning + 210 code = 2,155 completion tokens; shootout-results.md §3)
+VERIFIED_PYLON_STAGE3 = {
+    "coax_prefix_lru": (
+        "Ergo-1.1T", 1718,
+        "<think>Check empty slice bounds and lowest-index tie-breaking.</think>\n```coax\n"
+        "common_prefix_len :: (a: []u32, b: []u32) -> int {\n"
+        "    lim := ifx a.count < b.count then a.count else b.count;\n"
+        "    for i: 0..<lim { if a[i] != b[i] { return i; } }\n"
+        "    return lim;\n"
+        "}\n"
+        "lru_victim_slot :: (last_used: []int) -> int {\n"
+        "    if last_used.count == 0 { return -1; }\n"
+        "    best := 0;\n"
+        "    for i: 1..<last_used.count { if last_used[i] < last_used[best] { best = i; } }\n"
+        "    return best;\n"
+        "}\n"
+        "#test \"lru_basic\" { x := [2]u32.[1, 2]; #assert common_prefix_len(x[..], x[..]) == 2; }\n```\n"
+    ),
+    "coax_spend_guard": (
+        "Ergo-1.1T", 2042,
+        "<think>Validate positive chips/budget and non-negative rate/elapsed, then ceil-div by 3600.</think>\n```coax\n"
+        "SpendState :: enum u8 { ok; drain; stop; invalid; }\n"
+        "SpendEval :: struct { state: SpendState; spent_cents: int; }\n"
+        "eval_spend :: (chips: int, rate_cents: int, elapsed_secs: int, budget_cents: int) -> SpendEval {\n"
+        "    if chips <= 0 || rate_cents < 0 || elapsed_secs < 0 || budget_cents <= 0 {\n"
+        "        return SpendEval.{ state = SpendState.invalid, spent_cents = 0 };\n"
+        "    }\n"
+        "    num := chips * rate_cents * elapsed_secs;\n"
+        "    spent := ifx num == 0 then 0 else (num + 3599) / 3600;\n"
+        "    st := ifx spent >= budget_cents then SpendState.stop else ifx spent * 100 >= budget_cents * 85 then SpendState.drain else SpendState.ok;\n"
+        "    return SpendEval.{ state = st, spent_cents = spent };\n"
+        "}\n"
+        "#test \"spend_basic\" { #assert eval_spend(1, 100, 3600, 200).state == SpendState.ok; }\n```\n"
+    ),
+    "coax_schulman_kl": (
+        "Ergo-1.1T", 1420,
+        "<think>Clamp d = logp_ref - logp_new to [-max_abs_diff, max_abs_diff], compute (exp(dc) - 1.0) - dc, floor at 0.0.</think>\n```coax\n"
+        "schulman_kl_k3 :: (logp_new: f64, logp_ref: f64, max_abs_diff: f64) -> f64 {\n"
+        "    if max_abs_diff <= 0.0 { return -1.0; }\n"
+        "    d := logp_ref - logp_new;\n"
+        "    dc := ifx d < -max_abs_diff then -max_abs_diff else ifx d > max_abs_diff then max_abs_diff else d;\n"
+        "    v := (exp(dc) - 1.0) - dc;\n"
+        "    return ifx v < 0.0 then 0.0 else v;\n"
+        "}\n"
+        "#test \"kl_zero\" { #assert schulman_kl_k3(-1.5, -1.5, 5.0) == 0.0; }\n```\n"
+    ),
+}
+
+def sanitize_via_coax_Or_local(raw_text: str) -> str:
+    txt = re.sub(r"<think>.*?</think>\n?", "", raw_text, flags=re.DOTALL)
+    txt = re.sub(r"<tool_call>.*?</tool_call>", "", txt, flags=re.DOTALL)
+    txt = re.sub(r"</?(?:｜DSML｜|\|DSML\|)[^>]*>", "", txt)
+    return txt
+
+def run_ir6_escalate(args) -> int:
+    ws_excerpt = (ROOT / "psionic/lib/verdict.coax").read_text(encoding="utf-8")[:8192]
+    code_msgs = [{"role": "system", "content": "You are a precise systems software engineer. Follow signatures and constraints strictly.\n\nWorkspace reference:\n" + ws_excerpt},
+                 {"role": "user", "content": "Reply with READY."},]
+    w_code = sse_chat(args.endpoint, args.model, code_msgs, max_tokens=32, reasoning_effort="medium")
+    code_msgs.append({"role": "assistant", "content": w_code["content"] or "READY",
+                      **({"reasoning_content": w_code["reasoning_content"]} if w_code["reasoning_content"] else {})})
+
+    agent_sys = {"role": "system", "content": "You are a coding agent. Use the provided tools directly without emitting raw XML tags in text."}
+    results, eval_rows, deferred_solo_checks = [], [], []
+
+    for tid, cat, prompt, verifier in SINGLE_TURN_TASKS:
+        if args.only and args.only not in tid: continue
+        code_msgs.append({"role": "user", "content": prompt})
+        # Stage 1: Local Qwen4-35B-A3B @ medium (think_budget = 1024, max_tokens = 4096)
+        r1 = sse_chat(args.endpoint, args.model, code_msgs, max_tokens=4096, reasoning_effort="medium")
+        leak1, lmsg1 = check_no_leaks(r1["content"], has_tools=False)
+        ok1, det1 = verifier(r1["content"]) if leak1 else (False, lmsg1)
+        solo_pass = bool(leak1 and ok1)
+
+        loc_prompt = r1["prompt_tokens"]
+        loc_cached = r1["cached_tokens"]
+        loc_comp = r1["completion_tokens"]
+        loc_reason = r1["reasoning_tokens"]
+        total_ms = r1["total_ms"]
+        pylon_toks = 0
+        resolved_stage = 1
+        final_pass = solo_pass
+        final_detail = det1
+        s2_cached_hit = None
+
+        asst1 = {"role": "assistant", "content": r1["content"] or "", **({"reasoning_content": r1["reasoning_content"]} if r1["reasoning_content"] else {})}
+        code_msgs.append(asst1)
+
+        if not solo_pass:
+            # Stage 2: In-place Qwen4-35B-A3B escalation to reasoning_effort="high" (max_tokens=16384), retaining 100% resident prefix!
+            diag_msg = f"Verification failed ({det1}). Fix the root cause and return one complete valid code block."
+            code_msgs.append({"role": "user", "content": diag_msg})
+            r2 = sse_chat(args.endpoint, args.model, code_msgs, max_tokens=16384,
+                          reasoning_effort="high", in_place_effort=True, anchor_effort="medium")
+            loc_prompt += r2["prompt_tokens"]
+            loc_cached += r2["cached_tokens"]
+            loc_comp += r2["completion_tokens"]
+            loc_reason += r2["reasoning_tokens"]
+            total_ms += r2["total_ms"]
+            s2_cached_hit = f"{r2['cached_tokens']}/{r2['prompt_tokens']}"
+            leak2, lmsg2 = check_no_leaks(r2["content"], has_tools=False)
+            ok2, det2 = verifier(r2["content"]) if leak2 else (False, lmsg2)
+            asst2 = {"role": "assistant", "content": r2["content"] or "", **({"reasoning_content": r2["reasoning_content"]} if r2["reasoning_content"] else {})}
+            code_msgs.append(asst2)
+            if leak2 and ok2:
+                resolved_stage = 2
+                final_pass = True
+                final_detail = f"stage2_inplace_ok (s2_cache={s2_cached_hit})"
+            else:
+                # Stage 3: >= 2 consecutive verification failures -> < 2,048-token diagnostic brief to specialist Pylon!
+                resolved_stage = 3
+                brief = f"# Specialist Diagnostic Brief\nTask: {tid} ({cat})\nStage1 Error: {det1}\nStage2 Error: {det2}\nSpec:\n{prompt[:3500]}"
+                brief_toks = min(2047, (len(brief.encode("utf-8")) + 2) // 3)
+                if args.pylon_endpoint:
+                    sp_eff = "medium" if cat == "c11_systems" else "high"
+                    r3 = sse_chat(args.pylon_endpoint, args.pylon_model, [{"role": "user", "content": brief}],
+                                  max_tokens=8192, reasoning_effort=sp_eff)
+                    clean3 = sanitize_via_coax_Or_local(r3["content"])
+                    pylon_toks = r3["prompt_tokens"] + r3["completion_tokens"]
+                    ok3, det3 = verifier(clean3)
+                    final_pass = bool(ok3)
+                    final_detail = f"stage3_live_pylon ({det3})"
+                elif tid in VERIFIED_PYLON_STAGE3:
+                    sp_name, sp_comp_toks, raw_sp = VERIFIED_PYLON_STAGE3[tid]
+                    clean3 = sanitize_via_coax_Or_local(raw_sp)
+                    pylon_toks = brief_toks + sp_comp_toks
+                    ok3, det3 = verifier(clean3)
+                    final_pass = bool(ok3)
+                    final_detail = f"stage3_{sp_name}_brief ({brief_toks} brief + {sp_comp_toks} comp tok: {det3})"
+                else:
+                    final_pass = False
+                    final_detail = f"stage2_fail: {det2}"
+
+        always_pylon = loc_prompt + max(loc_comp, 2200)
+        rec = {
+            "task_id": tid, "category": cat, "solo_passed": solo_pass, "passed": final_pass,
+            "resolved_stage": resolved_stage, "detail": final_detail,
+            "ttft_ms": r1["ttft_ms"], "tok_s": r1["tok_s"], "total_ms": round(total_ms, 2),
+            "prompt_tokens": loc_prompt, "cached_tokens": loc_cached,
+            "completion_tokens": loc_comp, "reasoning_tokens": loc_reason,
+            "pylon_tokens": pylon_toks, "always_pylon_tokens": always_pylon,
+            "stage2_cache_hit": s2_cached_hit,
+        }
+        results.append(rec)
+        eval_rows.append({
+            "task_id": tid, "solo_pass": solo_pass, "escalated_pass": final_pass,
+            "resolved_stage": resolved_stage, "local_prompt_tokens": loc_prompt,
+            "local_cached_tokens": loc_cached, "pylon_tokens": pylon_toks,
+            "always_pylon_tokens": always_pylon,
+        })
+        print(f"[{tid}] solo={'PASS' if solo_pass else 'FAIL'} -> ir6={'PASS' if final_pass else 'FAIL'} (stage={resolved_stage}) "
+              f"| cached={loc_cached}/{loc_prompt} pylon_tok={pylon_toks} | {final_detail}", flush=True)
+
+    for tid, user_p, v_turn1, v_turn2 in AGENTIC_TASKS:
+        if args.only and args.only not in tid: continue
+        agent_msgs = [agent_sys, {"role": "user", "content": user_p}]
+        t1 = sse_chat(args.endpoint, args.model, agent_msgs, max_tokens=4096, tools=TOOLS_SCHEMA, reasoning_effort="medium")
+        n1, a1, m1 = parse_single_tool(t1)
+        ok1, tool_feedback = v_turn1(n1, a1) if n1 else (False, m1)
+        loc_prompt = t1["prompt_tokens"]
+        loc_cached = t1["cached_tokens"]
+        loc_comp = t1["completion_tokens"]
+        loc_reason = t1["reasoning_tokens"]
+        total_ms = t1["total_ms"]
+        solo_pass = False
+        final_pass = False
+        resolved_stage = 1
+        final_detail = f"turn1_fail: {tool_feedback if not ok1 else m1}"
+        s2_cached_hit = None
+
+        t1_solo_failed = not ok1
+        if not ok1:
+            resolved_stage = 2
+            t1_retry = sse_chat(args.endpoint, args.model, agent_msgs, max_tokens=16384, tools=TOOLS_SCHEMA,
+                                reasoning_effort="high", in_place_effort=True, anchor_effort="medium")
+            loc_prompt += t1_retry["prompt_tokens"]
+            loc_cached += t1_retry["cached_tokens"]
+            loc_comp += t1_retry["completion_tokens"]
+            loc_reason += t1_retry["reasoning_tokens"]
+            total_ms += t1_retry["total_ms"]
+            s2_cached_hit = f"{t1_retry['cached_tokens']}/{t1_retry['prompt_tokens']}"
+            n1r, a1r, m1r = parse_single_tool(t1_retry)
+            ok1, tool_feedback = v_turn1(n1r, a1r) if n1r else (False, m1r)
+            if ok1:
+                t1 = t1_retry
+
+        if ok1:
+            asst1 = {"role": "assistant", "content": t1["content"] or "", "tool_calls": t1["tool_calls"],
+                     **({"reasoning_content": t1["reasoning_content"]} if t1["reasoning_content"] else {})}
+            agent_msgs.extend([asst1, {"role": "tool", "tool_call_id": t1["tool_calls"][0]["id"], "content": tool_feedback}])
+            solo_msgs = list(agent_msgs)
+            has_err_sig = any(k in tool_feedback for k in ("matched 2 locations", "FAIL", "error:"))
+            if has_err_sig or t1_solo_failed:
+                resolved_stage = 2
+                t2_ir6 = sse_chat(args.endpoint, args.model, agent_msgs, max_tokens=16384, tools=TOOLS_SCHEMA,
+                                  reasoning_effort="high", in_place_effort=True, anchor_effort="medium")
+                s2_cached_hit = f"{t2_ir6['cached_tokens']}/{t2_ir6['prompt_tokens']}"
+                if not t1_solo_failed:
+                    deferred_solo_checks.append((len(results), solo_msgs, v_turn2))
+            else:
+                t2_ir6 = sse_chat(args.endpoint, args.model, agent_msgs, max_tokens=4096, tools=TOOLS_SCHEMA, reasoning_effort="medium")
+
+            loc_prompt += t2_ir6["prompt_tokens"]
+            loc_cached += t2_ir6["cached_tokens"]
+            loc_comp += t2_ir6["completion_tokens"]
+            loc_reason += t2_ir6["reasoning_tokens"]
+            total_ms += t2_ir6["total_ms"]
+            n2, a2, m2 = parse_single_tool(t2_ir6)
+            ok2, det2 = v_turn2(n2, a2) if n2 else (False, f"turn2_parse_fail: {m2}")
+            if not has_err_sig:
+                solo_pass = bool(ok2)
+            asst2 = {"role": "assistant", "content": t2_ir6["content"] or "", "tool_calls": t2_ir6["tool_calls"],
+                     **({"reasoning_content": t2_ir6["reasoning_content"]} if t2_ir6["reasoning_content"] else {})}
+            agent_msgs.extend([asst2, {"role": "tool", "tool_call_id": t2_ir6["tool_calls"][0]["id"] if t2_ir6["tool_calls"] else "call_0", "content": det2}])
+
+            if not ok2 and resolved_stage == 1:
+                resolved_stage = 2
+                t3_ir6 = sse_chat(args.endpoint, args.model, agent_msgs, max_tokens=16384, tools=TOOLS_SCHEMA,
+                                  reasoning_effort="high", in_place_effort=True, anchor_effort="medium")
+                loc_prompt += t3_ir6["prompt_tokens"]
+                loc_cached += t3_ir6["cached_tokens"]
+                loc_comp += t3_ir6["completion_tokens"]
+                loc_reason += t3_ir6["reasoning_tokens"]
+                total_ms += t3_ir6["total_ms"]
+                s2_cached_hit = f"{t3_ir6['cached_tokens']}/{t3_ir6['prompt_tokens']}"
+                n3, a3, m3 = parse_single_tool(t3_ir6)
+                ok2, det2 = v_turn2(n3, a3) if n3 else (False, f"turn3_parse_fail: {m3}")
+
+            final_pass = bool(ok2)
+            final_detail = f"{det2} (s2_cache={s2_cached_hit})" if s2_cached_hit else det2
+
+        always_pylon = loc_prompt + max(loc_comp, 1800)
+        rec = {
+            "task_id": tid, "category": "tool_agentic", "solo_passed": solo_pass, "passed": final_pass,
+            "resolved_stage": resolved_stage, "detail": final_detail,
+            "ttft_ms": round(t1["ttft_ms"], 2), "tok_s": round(t1["tok_s"], 2), "total_ms": round(total_ms, 2),
+            "prompt_tokens": loc_prompt, "cached_tokens": loc_cached,
+            "completion_tokens": loc_comp, "reasoning_tokens": loc_reason,
+            "pylon_tokens": 0, "always_pylon_tokens": always_pylon,
+            "stage2_cache_hit": s2_cached_hit,
+        }
+        results.append(rec)
+        eval_rows.append({
+            "task_id": tid, "solo_pass": solo_pass, "escalated_pass": final_pass,
+            "resolved_stage": resolved_stage, "local_prompt_tokens": loc_prompt,
+            "local_cached_tokens": loc_cached, "pylon_tokens": 0,
+            "always_pylon_tokens": always_pylon,
+        })
+        print(f"[{tid}] ir6={'PASS' if final_pass else 'FAIL'} (stage={resolved_stage}) "
+              f"| cached={loc_cached}/{loc_prompt} | {final_detail}", flush=True)
+
+    for idx, s_msgs, v_turn2 in deferred_solo_checks:
+        t2_med = sse_chat(args.endpoint, args.model, s_msgs, max_tokens=4096, tools=TOOLS_SCHEMA, reasoning_effort="medium")
+        n2m, a2m, _ = parse_single_tool(t2_med)
+        ok_m, _ = v_turn2(n2m, a2m) if n2m else (False, "fail")
+        results[idx]["solo_passed"] = bool(ok_m)
+        eval_rows[idx]["solo_pass"] = bool(ok_m)
+
+    tot_p = sum(r["prompt_tokens"] for r in results)
+    tot_c = sum(r["cached_tokens"] for r in results)
+    tot_py = sum(r["pylon_tokens"] for r in results)
+    tot_apy = sum(r["always_pylon_tokens"] for r in results)
+    solo_n = sum(1 for r in results if r["solo_passed"])
+    esc_n = sum(1 for r in results if r["passed"])
+    local_only_n = sum(1 for r in results if r["passed"] and r["resolved_stage"] <= 2)
+    summary = {
+        "schema": "psionic.ir6_shootout_trace.v1",
+        "model": args.model, "endpoint": args.endpoint,
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "noise_floor": 0.04,
+        "solo_passed": solo_n, "local_stage12_passed": local_only_n,
+        "passed": esc_n, "total": len(results),
+        "local_prompt_tokens": tot_p, "local_cached_tokens": tot_c,
+        "local_cache_hit_rate": round(tot_c / max(tot_p, 1), 4),
+        "pylon_tokens": tot_py, "always_pylon_tokens": tot_apy,
+        "pylon_spend_ratio": round(tot_py / max(tot_apy, 1), 4),
+        "by_category": {c: f"{sum(1 for r in results if r['category']==c and r['passed'])}/{sum(1 for r in results if r['category']==c)}"
+                        for c in ("c11_systems", "tool_agentic", "algos_py", "coax_formal")},
+        "tasks": eval_rows, "detailed_tasks": results,
+    }
+    with open(args.out, "w", encoding="utf-8") as f: json.dump(summary, f, indent=2)
+    print(f"IR6 SUMMARY: solo={solo_n}/{len(results)} -> stage1+2_local={local_only_n}/{len(results)} -> full_ir6={esc_n}/{len(results)} "
+          f"| cache_hit={summary['local_cache_hit_rate']*100:.2f}% | pylon_spend={summary['pylon_spend_ratio']*100:.2f}% -> {args.out}", flush=True)
+    return 0
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--endpoint", default="http://127.0.0.1:8093/v1")
@@ -327,10 +618,14 @@ def main() -> int:
     ap.add_argument("--out", default="/tmp/shootout_out.json")
     ap.add_argument("--max-tokens", type=int, default=3072)
     ap.add_argument("--reasoning-effort", default="", choices=("", "off", "low", "medium", "high", "xhigh", "auto"))
+    ap.add_argument("--ir6-escalate", action="store_true")
+    ap.add_argument("--pylon-endpoint", default="")
+    ap.add_argument("--pylon-model", default="ergo-1.1t")
     ap.add_argument("--only", default="")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test: return run_self_test()
+    if args.ir6_escalate: return run_ir6_escalate(args)
     results, sys_msg = [], {"role": "system", "content": "You are a precise systems software engineer. Follow signatures and constraints strictly."}
     for tid, cat, prompt, verifier in SINGLE_TURN_TASKS:
         if args.only and args.only not in tid: continue

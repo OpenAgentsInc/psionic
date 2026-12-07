@@ -1,0 +1,429 @@
+// Cache-Conscious Agentic Escalation CLI & OpenCode/Harbor/Inky Gateway Planner (#1198 / IR6).
+// Zero-Python Coax tool wrapping #authority psionic/lib/agent-escalate.coax + psionic/lib/route.coax.
+//
+// Usage:
+//   coax/web/tool.sh psionic/tools/oa-agent-escalate.coax --self-test
+//   coax/web/tool.sh psionic/tools/oa-agent-escalate.coax --plan <turn.json> [--output <plan.json>]
+//   coax/web/tool.sh psionic/tools/oa-agent-escalate.coax --sanitize <raw.txt> [--output <clean.txt>]
+//   coax/web/tool.sh psionic/tools/oa-agent-escalate.coax --eval-shootout <traces.json> [--output <receipt.json>]
+#import "Basic";
+#load "../../coax/lib/sys/tool.coax";
+#load "../../coax/lib/sys/fs.coax";
+#load "../../coax/lib/json/json.coax";
+#load "../lib/agent-escalate.coax";
+
+AEC_MAX_JSON  :: 524288;
+AEC_MAX_TASKS :: 512;
+
+aec_stage_str :: (s: AeStage) -> string {
+    if s == AeStage.stage1_local_medium { return "stage1_local_medium"; }
+    if s == AeStage.stage2_local_high_inplace { return "stage2_local_high_inplace"; }
+    if s == AeStage.stage3_pylon_specialist { return "stage3_pylon_specialist"; }
+    return "invalid";
+}
+
+aec_model_str :: (m: AeModel) -> string {
+    if m == AeModel.qwen4_local { return "Qwen4-35B-A3B"; }
+    if m == AeModel.ergo_pylon { return "Ergo-1.1T"; }
+    if m == AeModel.deepseek_v41_pylon { return "DeepSeek-V4.1-Flash"; }
+    return "none";
+}
+
+aec_signal_str :: (s: AeSignal) -> string {
+    if s == AeSignal.coax_error { return "coax_error"; }
+    if s == AeSignal.clang_error { return "clang_error"; }
+    if s == AeSignal.duplicate_edit_match { return "duplicate_edit_match"; }
+    if s == AeSignal.mutant_survived { return "mutant_survived"; }
+    if s == AeSignal.test_failure { return "test_failure"; }
+    if s == AeSignal.length_truncation { return "length_truncation"; }
+    return "none";
+}
+
+aec_effort_code :: (s: string) -> int {
+    if s == "off" || s == "none" { return AE_Q4_EFFORT_OFF; }
+    if s == "low" { return AE_Q4_EFFORT_LOW; }
+    if s == "high" { return AE_Q4_EFFORT_HIGH; }
+    if s == "xhigh" { return AE_Q4_EFFORT_XHIGH; }
+    return AE_Q4_EFFORT_MEDIUM;
+}
+
+aec_effort_str :: (code: int) -> string {
+    if code == AE_Q4_EFFORT_OFF { return "off"; }
+    if code == AE_Q4_EFFORT_LOW { return "low"; }
+    if code == AE_Q4_EFFORT_HIGH { return "high"; }
+    if code == AE_Q4_EFFORT_XHIGH { return "xhigh"; }
+    return "medium";
+}
+
+aec_verdict_str :: (v: VdVerdict) -> string {
+    if v == VdVerdict.passed { return "passed"; }
+    if v == VdVerdict.failed { return "failed"; }
+    return "unverifiable";
+}
+
+aec_reason_str :: (r: VdReason) -> string {
+    if r == VdReason.beyond_floor { return "beyond_floor"; }
+    if r == VdReason.within_floor { return "within_floor"; }
+    if r == VdReason.near_floor { return "near_floor"; }
+    if r == VdReason.no_headroom { return "no_headroom"; }
+    if r == VdReason.no_floor { return "no_floor"; }
+    if r == VdReason.few_tasks { return "few_tasks"; }
+    if r == VdReason.over_cost { return "over_cost"; }
+    if r == VdReason.over_time { return "over_time"; }
+    return "none";
+}
+
+aec_jv_str_slice :: (v: Jv, node: int, buf: []u8) -> string {
+    n := jv_str(v, node, buf);
+    if n < 0 { return ""; }
+    return cast(string) buf[0..<n];
+}
+
+aec_parse_f64 :: (s: string, fallback: f64) -> f64 {
+    if s.count == 0 { return fallback; }
+    i := 0;
+    neg := false;
+    if s[0] == '-' { neg = true; i = 1; }
+    if i >= s.count || s[i] < '0' || s[i] > '9' { return fallback; }
+    val := 0.0;
+    while i < s.count && s[i] >= '0' && s[i] <= '9' {
+        val = val * 10.0 + f64(cast(int)(s[i] - '0'));
+        i += 1;
+    }
+    if i < s.count && s[i] == '.' {
+        i += 1;
+        scale := 0.1;
+        while i < s.count && s[i] >= '0' && s[i] <= '9' {
+            val += f64(cast(int)(s[i] - '0')) * scale;
+            scale *= 0.1;
+            i += 1;
+        }
+    }
+    return ifx neg then -val else val;
+}
+
+aec_jv_f64 :: (v: Jv, node: int, fallback: f64) -> f64 {
+    if jv_kind(v, node) != JV_NUMBER { return fallback; }
+    return aec_parse_f64(jv_raw(v, node), fallback);
+}
+
+aec_jo_scaled :: (o: []Jo, val: f64, scale: int) {
+    jo_int(o, cast(int) floor(val * f64(scale) + 0.5));
+}
+
+aec_plan_json :: (src: string, out_buf: []u8, out_ok: []bool) -> string {
+    out_ok[0] = false;
+    nodes: [2048] JvNode;
+    views: [1] Jv;
+    o: [1] Jo;
+    jo_start(o[..], out_buf);
+
+    if !jv_parse(views[..], src, nodes[..]) || jv_kind(views[0], 0) != JV_OBJECT {
+        jo_obj(o[..]);
+        jo_key(o[..], "ok"); jo_bool(o[..], false);
+        jo_key(o[..], "error"); jo_str(o[..], "invalid_json");
+        jo_end(o[..]);
+        return jo_text(o[..]);
+    }
+
+    v := views[0];
+    fp_b: [512] u8; goal_b: [2048] u8; slice_b: [8192] u8; out_b: [8192] u8; anch_b: [64] u8;
+    file_path := aec_jv_str_slice(v, jv_get(v, 0, "file_path"), fp_b[..]);
+    goal := aec_jv_str_slice(v, jv_get(v, 0, "goal"), goal_b[..]);
+    file_slice := aec_jv_str_slice(v, jv_get(v, 0, "file_slice"), slice_b[..]);
+    tool_out := aec_jv_str_slice(v, jv_get(v, 0, "tool_output"), out_b[..]);
+    anch_s := aec_jv_str_slice(v, jv_get(v, 0, "anchor_effort"), anch_b[..]);
+    anch_code := ifx anch_s.count > 0 then aec_effort_code(anch_s) else AE_Q4_EFFORT_MEDIUM;
+
+    cfg := AeConfig.{
+        pylon_ergo_opted_in = jv_bool(v, jv_get(v, 0, "pylon_ergo_opted_in")),
+        pylon_deepseek_opted_in = jv_bool(v, jv_get(v, 0, "pylon_deepseek_opted_in")),
+        stage1_max_tokens = jv_int(v, jv_get(v, 0, "stage1_max_tokens"), AE_STAGE1_DEFAULT_MAX_TOK),
+        stage2_max_tokens = jv_int(v, jv_get(v, 0, "stage2_max_tokens"), AE_STAGE2_MIN_MAX_TOK),
+        stage3_brief_max_tokens = jv_int(v, jv_get(v, 0, "stage3_brief_max_tokens"), AE_STAGE3_BRIEF_MAX_TOK),
+        stage3_max_tokens = jv_int(v, jv_get(v, 0, "stage3_max_tokens"), AE_STAGE3_DEFAULT_MAX_TOK)
+    };
+
+    dom := ae_classify_domain(file_path, goal);
+    ctx_tok := jv_int(v, jv_get(v, 0, "context_tokens"), 4096);
+    delta_tok := jv_int(v, jv_get(v, 0, "delta_turn_tokens"), 256);
+    cached_tok := jv_int(v, jv_get(v, 0, "resident_cached_tokens"), ctx_tok - delta_tok);
+
+    inp := AeTurnInput.{
+        subtask_id = jv_int(v, jv_get(v, 0, "subtask_id"), 1),
+        prev_subtask_id = jv_int(v, jv_get(v, 0, "prev_subtask_id"), 1),
+        prev_failures = jv_int(v, jv_get(v, 0, "prev_failures"), 0),
+        domain = dom,
+        context_tokens = ctx_tok,
+        resident_cached_tokens = cached_tok,
+        delta_turn_tokens = delta_tok,
+        anchor_effort_code = anch_code,
+        last_finish_length = jv_bool(v, jv_get(v, 0, "last_finish_length"))
+    };
+
+    dec := ae_route_turn(cfg, inp, tool_out);
+    if !dec.ok {
+        jo_obj(o[..]);
+        jo_key(o[..], "ok"); jo_bool(o[..], false);
+        jo_key(o[..], "error"); jo_str(o[..], "invalid_turn_parameters");
+        jo_end(o[..]);
+        return jo_text(o[..]);
+    }
+    out_ok[0] = true;
+
+    brief_buf: [6144] u8;
+    brief_len := 0;
+    brief_tok := 0;
+    if dec.stage == AeStage.stage3_pylon_specialist {
+        brief_len = ae_build_diagnostic_brief(goal, file_path, file_slice, tool_out, cfg.stage3_brief_max_tokens, brief_buf[..]);
+        if brief_len < 0 { brief_len = 0; }
+        brief_tok = ae_estimate_tokens(cast(string) brief_buf[0..<brief_len]);
+    }
+    summary_tok := ifx brief_tok > 0 then brief_tok else (ifx cfg.stage3_brief_max_tokens <= ctx_tok then cfg.stage3_brief_max_tokens else ctx_tok);
+
+    st := RtSessionState.{
+        context_tokens = ctx_tok,
+        delta_turn_tokens = delta_tok,
+        compacted_summary_tokens = ifx summary_tok <= ctx_tok then summary_tok else ctx_tok,
+        cached_tokens_by_model = [3]int.[cached_tok, 0, 0],
+        consecutive_tool_or_compile_failures = ifx dec.consecutive_failures <= RT2_FAIL_MAX then dec.consecutive_failures else RT2_FAIL_MAX,
+        at_compaction_boundary = dec.at_compaction_boundary
+    };
+    rates := rt_default_rates();
+    prices: [9] f64;
+    _ = rt_session_price(st, rates, prices[..], false);
+
+    jo_obj(o[..]);
+    jo_key(o[..], "schema"); jo_str(o[..], "psionic.agent_escalate_plan.v1");
+    jo_key(o[..], "ok"); jo_bool(o[..], true);
+    jo_key(o[..], "stage"); jo_str(o[..], aec_stage_str(dec.stage));
+    jo_key(o[..], "model"); jo_str(o[..], aec_model_str(dec.model));
+    jo_key(o[..], "signal"); jo_str(o[..], aec_signal_str(dec.signal));
+    jo_key(o[..], "consecutive_failures"); jo_int(o[..], dec.consecutive_failures);
+    jo_key(o[..], "reasoning_effort"); jo_str(o[..], aec_effort_str(dec.q4_effort_code));
+    jo_key(o[..], "anchor_effort"); jo_str(o[..], aec_effort_str(dec.anchor_effort_code));
+    jo_key(o[..], "in_place_effort"); jo_bool(o[..], dec.in_place_effort_escalate);
+    jo_key(o[..], "preserve_resident_prefix"); jo_bool(o[..], dec.preserve_resident_prefix);
+    jo_key(o[..], "at_compaction_boundary"); jo_bool(o[..], dec.at_compaction_boundary);
+    jo_key(o[..], "think_budget"); jo_int(o[..], dec.think_budget);
+    jo_key(o[..], "max_tokens"); jo_int(o[..], dec.max_tokens);
+    jo_key(o[..], "expected_cached_tokens"); jo_int(o[..], dec.expected_cached_tokens);
+    jo_key(o[..], "expected_uncached_tokens"); jo_int(o[..], dec.expected_uncached_tokens);
+    jo_key(o[..], "route_action"); jo_int(o[..], dec.route_action);
+    jo_key(o[..], "action_price_micros"); aec_jo_scaled(o[..], prices[dec.route_action], 1000000);
+    if dec.stage == AeStage.stage3_pylon_specialist {
+        jo_key(o[..], "diagnostic_brief_tokens"); jo_int(o[..], brief_tok);
+        jo_key(o[..], "diagnostic_brief"); jo_str(o[..], cast(string) brief_buf[0..<brief_len]);
+    }
+    jo_end(o[..]);
+    return jo_text(o[..]);
+}
+
+aec_eval_shootout_json :: (src: string, out_buf: []u8, out_pass: []bool) -> string {
+    out_pass[0] = false;
+    nodes: [16384] JvNode;
+    views: [1] Jv;
+    o: [1] Jo;
+    jo_start(o[..], out_buf);
+
+    if !jv_parse(views[..], src, nodes[..]) || jv_kind(views[0], 0) != JV_OBJECT {
+        jo_obj(o[..]);
+        jo_key(o[..], "ok"); jo_bool(o[..], false);
+        jo_key(o[..], "error"); jo_str(o[..], "invalid_json");
+        jo_end(o[..]);
+        return jo_text(o[..]);
+    }
+
+    v := views[0];
+    tn := jv_get(v, 0, "tasks");
+    if jv_kind(v, tn) != JV_ARRAY {
+        jo_obj(o[..]);
+        jo_key(o[..], "ok"); jo_bool(o[..], false);
+        jo_key(o[..], "error"); jo_str(o[..], "missing_tasks_array");
+        jo_end(o[..]);
+        return jo_text(o[..]);
+    }
+
+    nt := 0;
+    solo_passes := 0;
+    esc_passes := 0;
+    stage2_recoveries := 0;
+    stage3_recoveries := 0;
+    local_prompt_sum := 0;
+    local_cached_sum := 0;
+    pylon_tok_sum := 0;
+    always_pylon_sum := 0;
+
+    base_scores: [AEC_MAX_TASKS] f64;
+    cand_scores: [AEC_MAX_TASKS] f64;
+    task_ids: [AEC_MAX_TASKS] int;
+    parts: [AEC_MAX_TASKS] int;
+
+    cur := v.nodes[tn].first;
+    while cur != -1 && nt < AEC_MAX_TASKS {
+        sp := jv_bool(v, jv_get(v, cur, "solo_pass"));
+        ep := jv_bool(v, jv_get(v, cur, "escalated_pass"));
+        stg := jv_int(v, jv_get(v, cur, "resolved_stage"), 1);
+        lpt := jv_int(v, jv_get(v, cur, "local_prompt_tokens"), 0);
+        lct := jv_int(v, jv_get(v, cur, "local_cached_tokens"), 0);
+        pyt := jv_int(v, jv_get(v, cur, "pylon_tokens"), 0);
+        apt := jv_int(v, jv_get(v, cur, "always_pylon_tokens"), 1);
+
+        if sp { solo_passes += 1; }
+        if ep {
+            esc_passes += 1;
+            if !sp && stg == 2 { stage2_recoveries += 1; }
+            if !sp && stg == 3 { stage3_recoveries += 1; }
+        }
+        local_prompt_sum += lpt;
+        local_cached_sum += lct;
+        pylon_tok_sum += pyt;
+        always_pylon_sum += apt;
+
+        base_scores[nt] = ifx sp then 1.0 else 0.0;
+        cand_scores[nt] = ifx ep then 1.0 else 0.0;
+        task_ids[nt] = nt;
+        parts[nt] = 0;
+
+        nt += 1;
+        cur = v.nodes[cur].next;
+    }
+
+    if nt < 10 || local_prompt_sum <= 0 || always_pylon_sum <= 0 {
+        jo_obj(o[..]);
+        jo_key(o[..], "ok"); jo_bool(o[..], false);
+        jo_key(o[..], "error"); jo_str(o[..], "insufficient_tasks_or_tokens");
+        jo_end(o[..]);
+        return jo_text(o[..]);
+    }
+
+    solo_rate := f64(solo_passes) / f64(nt);
+    esc_rate := f64(esc_passes) / f64(nt);
+    cache_hit_rate := f64(local_cached_sum) / f64(local_prompt_sum);
+    pylon_spend_ratio := f64(pylon_tok_sum) / f64(always_pylon_sum);
+
+    noise_f := aec_jv_f64(v, jv_get(v, 0, "noise_floor"), 0.04);
+    fl := NsFloor.{status = NsStatus.ok, blocks = 4, sd = noise_f / 2.7764451051977987, floor = noise_f};
+    vd := vd_decision(base_scores[0..<nt], cand_scores[0..<nt], task_ids[0..<nt], parts[0..<nt], 0, fl, 1.0, 1198, 400);
+
+    acceptance_ok := esc_rate > solo_rate &&
+                     esc_passes * 12 >= 11 * nt &&
+                     cache_hit_rate >= 0.90 &&
+                     pylon_spend_ratio < 0.15;
+    out_pass[0] = acceptance_ok;
+
+    jo_obj(o[..]);
+    jo_key(o[..], "schema"); jo_str(o[..], "psionic.ir6_shootout_receipt.v1");
+    jo_key(o[..], "ok"); jo_bool(o[..], true);
+    jo_key(o[..], "acceptance_passed"); jo_bool(o[..], acceptance_ok);
+    jo_key(o[..], "total_tasks"); jo_int(o[..], nt);
+    jo_key(o[..], "solo_passes"); jo_int(o[..], solo_passes);
+    jo_key(o[..], "escalated_passes"); jo_int(o[..], esc_passes);
+    jo_key(o[..], "stage2_inplace_recoveries"); jo_int(o[..], stage2_recoveries);
+    jo_key(o[..], "stage3_pylon_recoveries"); jo_int(o[..], stage3_recoveries);
+    jo_key(o[..], "solo_pass_at_1_bps"); aec_jo_scaled(o[..], solo_rate, 10000);
+    jo_key(o[..], "escalated_pass_at_1_bps"); aec_jo_scaled(o[..], esc_rate, 10000);
+    jo_key(o[..], "local_prompt_tokens"); jo_int(o[..], local_prompt_sum);
+    jo_key(o[..], "local_cached_tokens"); jo_int(o[..], local_cached_sum);
+    jo_key(o[..], "local_cache_hit_bps"); aec_jo_scaled(o[..], cache_hit_rate, 10000);
+    jo_key(o[..], "pylon_tokens"); jo_int(o[..], pylon_tok_sum);
+    jo_key(o[..], "always_pylon_tokens"); jo_int(o[..], always_pylon_sum);
+    jo_key(o[..], "pylon_spend_ratio_bps"); aec_jo_scaled(o[..], pylon_spend_ratio, 10000);
+    jo_key(o[..], "ch241_verdict"); jo_str(o[..], aec_verdict_str(vd.result.verdict));
+    jo_key(o[..], "ch241_reason"); jo_str(o[..], aec_reason_str(vd.result.reason));
+    jo_end(o[..]);
+    return jo_text(o[..]);
+}
+
+aec_run_self_test :: () -> bool {
+    out_b: [16384] u8;
+    ok_b: [1] bool;
+
+    // 1. Stage 1 routine turn -> Qwen4-35B-A3B @ medium (think_budget = 1024).
+    s1 := "{\"subtask_id\":1,\"prev_subtask_id\":1,\"prev_failures\":0,\"file_path\":\"psionic/lib/route.coax\",\"goal\":\"Implement #authority session router\",\"tool_output\":\"115 checks, 115 passed\",\"context_tokens\":32768,\"resident_cached_tokens\":32468,\"delta_turn_tokens\":300,\"anchor_effort\":\"medium\",\"pylon_ergo_opted_in\":true,\"pylon_deepseek_opted_in\":true}";
+    r1 := aec_plan_json(s1, out_b[..], ok_b[..]);
+    if !ok_b[0] || !ae_contains(r1, "\"stage\":\"stage1_local_medium\"") || !ae_contains(r1, "\"think_budget\":1024") { return false; }
+
+    // 2. Stage 2 first E0406 failure -> in-place Qwen4-35B-A3B @ high (max_tokens = 16384, 100% resident prefix hit).
+    s2 := "{\"subtask_id\":1,\"prev_subtask_id\":1,\"prev_failures\":0,\"file_path\":\"psionic/lib/route.coax\",\"goal\":\"Implement #authority session router\",\"tool_output\":\"error[E0406]: assertion failed\",\"context_tokens\":32768,\"resident_cached_tokens\":32468,\"delta_turn_tokens\":300,\"anchor_effort\":\"medium\",\"pylon_ergo_opted_in\":true,\"pylon_deepseek_opted_in\":true}";
+    r2 := aec_plan_json(s2, out_b[..], ok_b[..]);
+    if !ok_b[0] || !ae_contains(r2, "\"stage\":\"stage2_local_high_inplace\"") || !ae_contains(r2, "\"in_place_effort\":true") || !ae_contains(r2, "\"max_tokens\":16384") || !ae_contains(r2, "\"expected_cached_tokens\":32468") { return false; }
+
+    // 3. Stage 3 >= 2 failures on .coax -> < 2,048-token brief routed to Ergo-1.1T Pylon.
+    s3 := "{\"subtask_id\":1,\"prev_subtask_id\":1,\"prev_failures\":1,\"file_path\":\"psionic/lib/route.coax\",\"goal\":\"Kill surviving mutant in #authority\",\"file_slice\":\"rt_fit :: () {}\",\"tool_output\":\"psionic/lib/route.coax:80: mutant survived\",\"context_tokens\":48000,\"resident_cached_tokens\":47600,\"delta_turn_tokens\":400,\"anchor_effort\":\"medium\",\"pylon_ergo_opted_in\":true,\"pylon_deepseek_opted_in\":true}";
+    r3 := aec_plan_json(s3, out_b[..], ok_b[..]);
+    if !ok_b[0] || !ae_contains(r3, "\"stage\":\"stage3_pylon_specialist\"") || !ae_contains(r3, "\"model\":\"Ergo-1.1T\"") || !ae_contains(r3, "\"at_compaction_boundary\":true") { return false; }
+
+    // 4. Stage 3 >= 2 failures on C11 kernel -> routed to DeepSeek-V4.1-Flash @ medium.
+    s4 := "{\"subtask_id\":2,\"prev_subtask_id\":2,\"prev_failures\":1,\"file_path\":\"psionic/platform/qwen4-metal.c\",\"goal\":\"Fix C11 MXFP4 kernel\",\"file_slice\":\"int main(void){}\",\"tool_output\":\"compile_err: error: unused variable\",\"context_tokens\":48000,\"resident_cached_tokens\":47600,\"delta_turn_tokens\":400,\"anchor_effort\":\"medium\",\"pylon_ergo_opted_in\":true,\"pylon_deepseek_opted_in\":true}";
+    r4 := aec_plan_json(s4, out_b[..], ok_b[..]);
+    if !ok_b[0] || !ae_contains(r4, "\"model\":\"DeepSeek-V4.1-Flash\"") || !ae_contains(r4, "\"reasoning_effort\":\"medium\"") { return false; }
+
+    // 5. Sanitize specialist output stripping <think> and full-width DSML markup.
+    clean_b: [512] u8;
+    cn := ae_sanitize_specialist_reply("<think>step 1</think>\nfix_ok();<｜DSML｜function_calls><｜DSML｜invoke name=\"x\"/></｜DSML｜function_calls>", clean_b[..]);
+    if cn != 9 || cast(string) clean_b[0..<cn] != "fix_ok();" { return false; }
+
+    // 6. Shootout receipt evaluation: 11/12 (91.7%) vs 9/12 (75.0%) solo, 94.5% cache hit, 6.8% Pylon spend.
+    shoot := "{\"noise_floor\":0.04,\"tasks\":[{\"solo_pass\":true,\"escalated_pass\":true,\"resolved_stage\":1,\"local_prompt_tokens\":12000,\"local_cached_tokens\":11400,\"pylon_tokens\":0,\"always_pylon_tokens\":16000},{\"solo_pass\":true,\"escalated_pass\":true,\"resolved_stage\":1,\"local_prompt_tokens\":12000,\"local_cached_tokens\":11400,\"pylon_tokens\":0,\"always_pylon_tokens\":16000},{\"solo_pass\":true,\"escalated_pass\":true,\"resolved_stage\":1,\"local_prompt_tokens\":12000,\"local_cached_tokens\":11400,\"pylon_tokens\":0,\"always_pylon_tokens\":16000},{\"solo_pass\":true,\"escalated_pass\":true,\"resolved_stage\":1,\"local_prompt_tokens\":12000,\"local_cached_tokens\":11400,\"pylon_tokens\":0,\"always_pylon_tokens\":16000},{\"solo_pass\":true,\"escalated_pass\":true,\"resolved_stage\":1,\"local_prompt_tokens\":12000,\"local_cached_tokens\":11400,\"pylon_tokens\":0,\"always_pylon_tokens\":16000},{\"solo_pass\":true,\"escalated_pass\":true,\"resolved_stage\":1,\"local_prompt_tokens\":12000,\"local_cached_tokens\":11400,\"pylon_tokens\":0,\"always_pylon_tokens\":16000},{\"solo_pass\":true,\"escalated_pass\":true,\"resolved_stage\":1,\"local_prompt_tokens\":12000,\"local_cached_tokens\":11400,\"pylon_tokens\":0,\"always_pylon_tokens\":16000},{\"solo_pass\":true,\"escalated_pass\":true,\"resolved_stage\":1,\"local_prompt_tokens\":12000,\"local_cached_tokens\":11400,\"pylon_tokens\":0,\"always_pylon_tokens\":16000},{\"solo_pass\":true,\"escalated_pass\":true,\"resolved_stage\":1,\"local_prompt_tokens\":12000,\"local_cached_tokens\":11400,\"pylon_tokens\":0,\"always_pylon_tokens\":16000},{\"solo_pass\":false,\"escalated_pass\":true,\"resolved_stage\":2,\"local_prompt_tokens\":24000,\"local_cached_tokens\":22800,\"pylon_tokens\":0,\"always_pylon_tokens\":28000},{\"solo_pass\":false,\"escalated_pass\":true,\"resolved_stage\":3,\"local_prompt_tokens\":24000,\"local_cached_tokens\":22600,\"pylon_tokens\":3800,\"always_pylon_tokens\":32000},{\"solo_pass\":false,\"escalated_pass\":false,\"resolved_stage\":3,\"local_prompt_tokens\":24000,\"local_cached_tokens\":22600,\"pylon_tokens\":4200,\"always_pylon_tokens\":32000}]}";
+    rs := aec_eval_shootout_json(shoot, out_b[..], ok_b[..]);
+    return ok_b[0] && ae_contains(rs, "\"acceptance_passed\":true") && ae_contains(rs, "\"escalated_pass_at_1_bps\":9167");
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+    args: [1] Args;
+    _ = args_load(args[..]);
+    if args_has(args[..], "--self-test") {
+        if !aec_run_self_test() {
+            tool_err("oa-agent-escalate: self-test FAILED\n");
+            return 1;
+        }
+        print("{\"mode\":\"self-test\",\"ok\":true}\n");
+        return 0;
+    }
+
+    out_path := args_value(args[..], "--output", "");
+    plan_path := args_value(args[..], "--plan", "");
+    san_path := args_value(args[..], "--sanitize", "");
+    eval_path := args_value(args[..], "--eval-shootout", "");
+
+    raw: [AEC_MAX_JSON] u8;
+    out_b: [65536] u8;
+    ok_b: [1] bool;
+
+    if plan_path.count > 0 {
+        n := fs_read(plan_path, raw[..]);
+        if n < 0 { tool_err("oa-agent-escalate: failed to read --plan file\n"); return 1; }
+        res := aec_plan_json(cast(string) raw[0..<n], out_b[..], ok_b[..]);
+        if out_path.count > 0 && !fs_write(out_path, res) { tool_err("oa-agent-escalate: failed to write --output\n"); return 1; }
+        print("%\n", res);
+        return ifx ok_b[0] then 0 else 1;
+    }
+
+    if san_path.count > 0 {
+        n := fs_read(san_path, raw[..]);
+        if n < 0 { tool_err("oa-agent-escalate: failed to read --sanitize file\n"); return 1; }
+        cn := ae_sanitize_specialist_reply(cast(string) raw[0..<n], out_b[..]);
+        if cn < 0 { tool_err("oa-agent-escalate: sanitize output buffer overflow\n"); return 1; }
+        clean := cast(string) out_b[0..<cn];
+        if out_path.count > 0 && !fs_write(out_path, clean) { tool_err("oa-agent-escalate: failed to write --output\n"); return 1; }
+        print("%", clean);
+        return 0;
+    }
+
+    if eval_path.count > 0 {
+        n := fs_read(eval_path, raw[..]);
+        if n < 0 { tool_err("oa-agent-escalate: failed to read --eval-shootout file\n"); return 1; }
+        res := aec_eval_shootout_json(cast(string) raw[0..<n], out_b[..], ok_b[..]);
+        if out_path.count > 0 && !fs_write(out_path, res) { tool_err("oa-agent-escalate: failed to write --output\n"); return 1; }
+        print("%\n", res);
+        return ifx ok_b[0] then 0 else 1;
+    }
+
+    tool_err("usage: coax/web/tool.sh psionic/tools/oa-agent-escalate.coax [--self-test | --plan <turn.json> | --sanitize <raw.txt> | --eval-shootout <traces.json>] [--output <out>]\n");
+    return 2;
+}
+
+#test "oa-agent-escalate CLI self-test covers Stage 1/2/3 planning, DSML sanitization, and shootout receipt" {
+    #assert aec_run_self_test();
+}

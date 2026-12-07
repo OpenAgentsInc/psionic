@@ -629,7 +629,7 @@ static int write_all(int fd, const void *buf, size_t len) {
 static Q4_THREAD_LOCAL char g_tls_cors_origin[256];
 
 #define Q4_CORS_ALLOW_HEADERS \
-    "Content-Type, Authorization, X-Psionic-Cache-Salt, X-OpenAgents-Fail-Fast, X-Psionic-Wait, X-OpenCode-Session-Id, X-Psionic-Parent-Call-Id, X-Psionic-Turn-Index"
+    "Content-Type, Authorization, X-Psionic-Cache-Salt, X-OpenAgents-Fail-Fast, X-Psionic-Wait, X-OpenCode-Session-Id, X-Psionic-Parent-Call-Id, X-Psionic-Turn-Index, X-Psionic-Anchor-Effort"
 
 static int send_json_resp_ex(int fd, int status, const char *reason, const char *extra_hdrs,
                              const char *json, size_t json_len) {
@@ -1534,6 +1534,8 @@ static int convert_responses_request(const char *body, const char *body_end,
 typedef struct {
     int32_t       *ids;
     int            n_ids;
+    int32_t       *canon_ids;
+    int            n_canon_ids;
     uint8_t       *ov_mask;
     float         *ov_embd;
     Qwen4MropePos *mrope;
@@ -1544,6 +1546,7 @@ typedef struct {
 static void prepared_prompt_free(PreparedPrompt *pp) {
     if (!pp) return;
     free(pp->ids);
+    free(pp->canon_ids);
     free(pp->ov_mask);
     free(pp->ov_embd);
     free(pp->mrope);
@@ -3051,6 +3054,22 @@ static void handle_inference(ServerState *sv, int fd,
     }
     copts.reasoning_effort = effort_str;
 
+    /* IR6 (#1198): In-place reasoning_effort escalation preserving 100% of resident GDN+QSA prefix cache.
+       When `in_place_effort: true` or `anchor_effort` / `X-Psionic-Anchor-Effort` is set, the system
+       prompt header stays anchored at `anchor_effort` (default "medium") so tokens 0..N_prev match
+       resident LRU slots bit-for-bit, while `<|im_start|>system\nReasoning effort is set to <target>.<|im_end|>\n`
+       is spliced right before `<|im_start|>assistant\n<think>` and `pp.effort_code` drives `qwen4_think_budget`. */
+    int in_place_effort = (parse_tri_bool(body, end, "in_place_effort") == QWEN4_TRI_TRUE) ? 1 : 0;
+    char *anchor_effort = js_get_str_alloc(body, end, "anchor_effort");
+    if (!anchor_effort) {
+        char anch_hdr[64] = {0};
+        if (parse_http_header(hdr, hdr_len, "X-Psionic-Anchor-Effort", anch_hdr, sizeof(anch_hdr)) && anch_hdr[0]) {
+            anchor_effort = strdup(anch_hdr);
+        } else if (in_place_effort) {
+            anchor_effort = strdup("medium");
+        }
+    }
+
     char *body_cache_salt = js_get_str_alloc(body, end, "cache_salt");
     PsionicTenantCtx req_tc;
     (void)psionic_derive_tenant_from_http(sv->cache_master_key, hdr, hdr_len, body_cache_salt, &req_tc);
@@ -3062,7 +3081,7 @@ static void handle_inference(ServerState *sv, int fd,
     if (fail_fast) {
         if (!q4_mutex_trylock(&sv->mu)) {
             psionic_secure_zero(&req_tc, sizeof(req_tc));
-            free(effort_str); buf_free(&msgs_buf); buf_free(&tools_buf); image_list_free(&imgs);
+            free(anchor_effort); free(effort_str); buf_free(&msgs_buf); buf_free(&tools_buf); image_list_free(&imgs);
             send_busy_503(fd);
             return;
         }
@@ -3072,7 +3091,7 @@ static void handle_inference(ServerState *sv, int fd,
             q4_atomic_add_i64(&sv->aborted_requests, 1);
             q4_mutex_unlock(&sv->mu);
             psionic_secure_zero(&req_tc, sizeof(req_tc));
-            free(effort_str); buf_free(&msgs_buf); buf_free(&tools_buf); image_list_free(&imgs);
+            free(anchor_effort); free(effort_str); buf_free(&msgs_buf); buf_free(&tools_buf); image_list_free(&imgs);
             return;
         }
     }
@@ -3087,6 +3106,65 @@ static void handle_inference(ServerState *sv, int fd,
     PreparedPrompt pp;
     int prep_rc = build_prepared_prompt(sv->sess, sv->chat_template_override_src, msgs_buf.data, msgs_buf.len,
                                         tools_buf.data, tools_buf.len, &copts, &imgs, &pp, err, sizeof(err));
+    if (prep_rc == 0 && anchor_effort && anchor_effort[0] && imgs.count == 0 && cache_prompt &&
+        !sv->chat_template_override_src && pp.effort_code != QWEN4_EFFORT_OFF) {
+        Qwen4ChatOptions copts_anch = copts;
+        copts_anch.enable_thinking = QWEN4_TRI_NONE;
+        copts_anch.reasoning_effort = anchor_effort;
+        int32_t *anch_ids = NULL, *anch_lab = NULL;
+        size_t n_anch = 0;
+        int anch_eff = 0;
+        const Qwen4Tokenizer *atok = qwen4_session_tokenizer(sv->sess);
+        int arc = qwen4_encode_chat_tokens(atok, msgs_buf.data, msgs_buf.len, tools_buf.data, tools_buf.len,
+                                           &copts_anch, &anch_ids, &anch_lab, &n_anch, &anch_eff, err, sizeof(err));
+        free(anch_lab);
+        if (arc != QWEN4_OK || anch_eff == QWEN4_EFFORT_OFF) {
+            free(anch_ids);
+            prepared_prompt_free(&pp);
+            if (!err[0]) snprintf(err, sizeof(err), "invalid anchor_effort (must be low, medium, high, or xhigh)");
+            prep_rc = -1;
+        } else if (anch_eff != pp.effort_code && has_tools) {
+            /* Tool-continuation turns must preserve `<tool_response>\n<|im_start|>assistant\n<think>` adjacency
+               while retaining 100% of the anchored prefix cache and escalating `pp.effort_code` think_budget. */
+            free(pp.ids);
+            pp.ids = anch_ids;
+            pp.n_ids = (int)n_anch;
+            anch_ids = NULL;
+        } else if (anch_eff != pp.effort_code && n_anch > 4 &&
+                   anch_ids[n_anch - 1] == QWEN4_TOK_THINK_OPEN) {
+            size_t split = 0;
+            for (size_t sp_i = n_anch - 1; sp_i > 0; sp_i--) {
+                if (anch_ids[sp_i] == QWEN4_TOK_IM_START) { split = sp_i; break; }
+            }
+            char dir_txt[96];
+            snprintf(dir_txt, sizeof(dir_txt), "<|im_start|>system\nReasoning effort is set to %s.<|im_end|>\n",
+                     effort_code_label(pp.effort_code));
+            int32_t *dir_ids = NULL;
+            size_t n_dir = 0;
+            if (split > 0 &&
+                qwen4_tokenize_segment_alloc(atok, dir_txt, strlen(dir_txt), 1, &dir_ids, &n_dir) == QWEN4_OK &&
+                dir_ids && n_dir > 0) {
+                int32_t *spliced = (int32_t *)malloc((n_anch + n_dir) * sizeof(int32_t));
+                if (spliced) {
+                    size_t tail_n = n_anch - split;
+                    memcpy(spliced, anch_ids, split * sizeof(int32_t));
+                    memcpy(spliced + split, dir_ids, n_dir * sizeof(int32_t));
+                    memcpy(spliced + split + n_dir, anch_ids + split, tail_n * sizeof(int32_t));
+                    free(pp.ids);
+                    pp.ids = spliced;
+                    pp.n_ids = (int)(n_anch + n_dir);
+                    pp.canon_ids = anch_ids;
+                    pp.n_canon_ids = (int)n_anch;
+                    anch_ids = NULL;
+                }
+            }
+            free(dir_ids);
+            free(anch_ids);
+        } else {
+            free(anch_ids);
+        }
+    }
+    free(anchor_effort);
     free(effort_str);
     buf_free(&msgs_buf);
     if (prep_rc != 0) {
@@ -3694,7 +3772,7 @@ static void handle_inference(ServerState *sv, int fd,
                 (!has_nonws_content ||
                  (unsigned char)full_content.data[0] <= ' ' ||
                  (unsigned char)full_content.data[full_content.len - 1] <= ' '));
-            if (reason_has_outer_ws || content_has_trimmed_ws) {
+            if (reason_has_outer_ws || content_has_trimmed_ws || pp.canon_ids != NULL) {
                 Buf one_msg = {0};
                 buf_adds(&one_msg, "[{\"role\":\"assistant\",\"content\":");
                 if (has_nonws_content || tool_idx == 0) {
@@ -3723,27 +3801,35 @@ static void handle_inference(ServerState *sv, int fd,
                     one_ids && n_one > 6) {
                     /* Locate assistant turn `<|im_start|>assistant\n<think>` inside `one_ids` */
                     size_t body_off = 0;
-                    for (size_t k = 1; k + 3 < n_one; k++) {
-                        if (one_ids[k] == QWEN4_TOK_IM_START && one_ids[k + 3] == QWEN4_TOK_THINK_OPEN) {
-                            body_off = k + 4;
-                            if (pp.effort_code == 0 && body_off < n_one && one_ids[body_off] == QWEN4_TOK_THINK_CLOSE) {
-                                body_off++;
+                    for (size_t k = 1; k + 2 < n_one; k++) {
+                        if (one_ids[k] == QWEN4_TOK_IM_START) {
+                            for (size_t t = k + 1; t < n_one && t <= k + 16; t++) {
+                                if (one_ids[t] == QWEN4_TOK_IM_START || one_ids[t] == QWEN4_TOK_IM_END) break;
+                                if (one_ids[t] == QWEN4_TOK_THINK_OPEN) {
+                                    body_off = t + 1;
+                                    if (pp.effort_code == 0 && body_off < n_one && one_ids[body_off] == QWEN4_TOK_THINK_CLOSE) {
+                                        body_off++;
+                                    }
+                                    break;
+                                }
                             }
-                            break;
+                            if (body_off > 0) break;
                         }
                     }
                     /* Include up through `<|im_end|>` */
                     size_t end_off = n_one;
                     while (end_off > body_off && one_ids[end_off - 1] != QWEN4_TOK_IM_END) end_off--;
                     if (body_off > 0 && end_off > body_off) {
+                        const int32_t *base_ids = pp.canon_ids ? pp.canon_ids : pp.ids;
+                        int base_n = pp.canon_ids ? pp.n_canon_ids : pp.n_ids;
                         int suf_n = (int)(end_off - body_off);
-                        int canon_total = pp.n_ids + suf_n;
+                        int canon_total = base_n + suf_n;
                         if (canon_total + 4 < sess_max_ctx) {
                             int32_t *canon_full = (int32_t *)malloc((size_t)canon_total * sizeof(int32_t));
                             if (canon_full) {
-                                memcpy(canon_full, pp.ids, (size_t)pp.n_ids * sizeof(int32_t));
-                                memcpy(canon_full + pp.n_ids, one_ids + body_off, (size_t)suf_n * sizeof(int32_t));
-                                int base = qwen4_prefix_restore(sv->sess, canon_full, pp.n_ids);
+                                memcpy(canon_full, base_ids, (size_t)base_n * sizeof(int32_t));
+                                memcpy(canon_full + base_n, one_ids + body_off, (size_t)suf_n * sizeof(int32_t));
+                                int base = qwen4_prefix_restore(sv->sess, canon_full, base_n);
                                 if (qwen4_prefill(sv->sess, canon_full + base, canon_total - base, 1) == 0) {
                                     qwen4_prefix_save(sv->sess, canon_full, canon_total);
                                     if (sv->l3_store) {

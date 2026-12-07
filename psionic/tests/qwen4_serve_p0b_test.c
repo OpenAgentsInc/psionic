@@ -171,6 +171,7 @@ static void mock_compute_logits(Qwen4Session *s) {
     } else if (mode == MOCK_GEN_ENDLESS_THINK_THEN_TOOL) {
         int gen_think_close = -1;
         for (int p = s->pos - 1; p >= 0 && p >= s->pos - 300; p--) {
+            if (s->live_tokens[p] == QWEN4_TOK_THINK_OPEN) break;
             if (s->live_tokens[p] == QWEN4_TOK_THINK_CLOSE && p > 0 && s->live_tokens[p - 1] != QWEN4_TOK_THINK_OPEN) {
                 gen_think_close = p;
                 break;
@@ -1268,6 +1269,136 @@ int main(void) {
         unlink(mf_file);
         rmdir(mod_sub);
         rmdir(mod_root);
+    }
+
+    /* ---------------------------------------------------------------------
+     * 9. Test IR6 (#1198): In-place reasoning_effort escalation (medium -> high -> medium)
+     *    retains 100% of resident GDN + QSA prefix cache AND upgrades think_budget 1024 -> 4096!
+     * --------------------------------------------------------------------- */
+    {
+        q4_atomic_store_int(&sess->gen_mode, MOCK_GEN_ENDLESS_THINK_THEN_TOOL);
+        int st = 0;
+        Buf resp1 = {0}, resp2 = {0}, resp3 = {0};
+
+        /* Invalid anchor_effort ("off") must reject cleanly with HTTP 400 */
+        const char *bad_anch =
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"fix E0406\"}],"
+            "\"reasoning_effort\":\"high\",\"anchor_effort\":\"off\",\"max_tokens\":64}";
+        CHECK(http_raw_request(port, "POST", "/v1/chat/completions", NULL, bad_anch, &st, &resp1) == 0);
+        CHECK(st == 400);
+        buf_free(&resp1);
+
+        const char *tools_spec =
+            "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{"
+            "\"limit\":{\"type\":\"integer\"},\"follow\":{\"type\":\"boolean\"}}}}}]";
+
+        /* Turn 1: Stage-1 Qwen4 @ medium (think_budget = 1024) on a >2K-token coding prompt */
+        Buf hist = {0};
+        buf_adds(&hist, "{\"role\":\"user\",\"content\":\"IR6_STAGE1_CTX ");
+        for (int k = 0; k < 256; k++) buf_adds(&hist, "alpha beta gamma delta ");
+        buf_adds(&hist, "\"}");
+
+        Buf t1_req = {0};
+        buf_addf(&t1_req, "{\"messages\":[%s],\"tools\":%s,\"reasoning_effort\":\"medium\",\"max_tokens\":4096}",
+                 hist.data, tools_spec);
+        CHECK(http_raw_request(port, "POST", "/v1/chat/completions", NULL, t1_req.data, &st, &resp1) == 0);
+        CHECK(st == 200);
+        int turn1_saved = sess->snaps[sess->last_save_slot].pos;
+        CHECK(turn1_saved > 2000);
+        const char *rt1_s = strstr(http_body_ptr(&resp1), "\"reasoning_tokens\":");
+        CHECK(rt1_s != NULL && atoi(rt1_s + 19) == 1025);
+        const char *m1_0 = NULL, *m1_1 = NULL;
+        const char *ch1_0 = NULL, *ch1_1 = NULL;
+        const char *b1 = http_body_ptr(&resp1), *b1_end = resp1.data + resp1.len;
+        CHECK(js_obj_get(b1, b1_end, "choices", &ch1_0, &ch1_1));
+        const char *el1 = js_skip_ws(ch1_0 + 1, ch1_1);
+        const char *el1_end = js_skip_value(el1, ch1_1);
+        CHECK(js_obj_get(el1, el1_end, "message", &m1_0, &m1_1));
+        const char *id1 = strstr(m1_0, "\"id\":\"");
+        CHECK(id1 != NULL && id1 < m1_1);
+        id1 += 6;
+        const char *id1_e = strchr(id1, '"');
+        CHECK(id1_e != NULL && id1_e < m1_1);
+
+        /* Append Turn 1 assistant message + compiler-error tool result */
+        buf_adds(&hist, ",");
+        buf_add(&hist, m1_0, (size_t)(m1_1 - m1_0));
+        buf_adds(&hist, ",{\"role\":\"tool\",\"tool_call_id\":\"");
+        buf_add(&hist, id1, (size_t)(id1_e - id1));
+        buf_adds(&hist, "\",\"content\":\"psionic/lib/route.coax:42:5: error[E0406]: assertion failed\"}");
+        buf_free(&resp1);
+
+        /* Turn 2: Stage-2 in-place escalation to reasoning_effort="high" (in_place_effort=true, max_tokens=16384) */
+        Buf t2_req = {0};
+        buf_addf(&t2_req, "{\"messages\":[%s],\"tools\":%s,\"reasoning_effort\":\"high\",\"in_place_effort\":true,\"max_tokens\":16384}",
+                 hist.data, tools_spec);
+        CHECK(http_raw_request(port, "POST", "/v1/chat/completions", NULL, t2_req.data, &st, &resp2) == 0);
+        CHECK(st == 200);
+        const char *cd2 = strstr(http_body_ptr(&resp2), "\"cached_tokens\":");
+        const char *rt2_s = strstr(http_body_ptr(&resp2), "\"reasoning_tokens\":");
+        CHECK(cd2 != NULL && rt2_s != NULL);
+        int cached_t2 = atoi(cd2 + 16);
+        int rtok_t2 = atoi(rt2_s + 19);
+        fprintf(stderr, "[ir6] Turn 1 saved=%d (slot=%d) -> Turn 2 cached_tokens=%d, reasoning_tokens=%d\n",
+                turn1_saved, sess->last_save_slot, cached_t2, rtok_t2);
+        if (cached_t2 != turn1_saved) {
+            for (int si = 0; si < 4; si++) {
+                if (!sess->snaps[si].valid) continue;
+                int cp = 0;
+                while (cp < sess->snaps[si].pos && cp < sess->pos &&
+                       sess->snaps[si].tokens[cp] == sess->live_tokens[cp]) cp++;
+                fprintf(stderr, "[ir6-dbg] snap[%d] pos=%d cp=%d snap[cp]=%d live[cp]=%d\n",
+                        si, sess->snaps[si].pos, cp,
+                        cp < sess->snaps[si].pos ? sess->snaps[si].tokens[cp] : -1,
+                        cp < sess->pos ? sess->live_tokens[cp] : -1);
+            }
+        }
+        CHECK(cached_t2 == turn1_saved);
+        CHECK(rtok_t2 == 4097);
+        int turn2_saved = sess->snaps[sess->last_save_slot].pos;
+        CHECK(turn2_saved > turn1_saved);
+
+        const char *m2_0 = NULL, *m2_1 = NULL, *ch2_0 = NULL, *ch2_1 = NULL;
+        const char *b2 = http_body_ptr(&resp2), *b2_end = resp2.data + resp2.len;
+        CHECK(js_obj_get(b2, b2_end, "choices", &ch2_0, &ch2_1));
+        const char *el2 = js_skip_ws(ch2_0 + 1, ch2_1);
+        const char *el2_end = js_skip_value(el2, ch2_1);
+        CHECK(js_obj_get(el2, el2_end, "message", &m2_0, &m2_1));
+        const char *id2 = strstr(m2_0, "\"id\":\"");
+        CHECK(id2 != NULL && id2 < m2_1);
+        id2 += 6;
+        const char *id2_e = strchr(id2, '"');
+        CHECK(id2_e != NULL && id2_e < m2_1);
+
+        buf_adds(&hist, ",");
+        buf_add(&hist, m2_0, (size_t)(m2_1 - m2_0));
+        buf_adds(&hist, ",{\"role\":\"tool\",\"tool_call_id\":\"");
+        buf_add(&hist, id2, (size_t)(id2_e - id2));
+        buf_adds(&hist, "\",\"content\":\"115 checks, 115 passed, 0 failed\"}");
+        buf_free(&resp2);
+
+        /* Turn 3: Stage-1 return to reasoning_effort="medium" -> 100% Turn 1 + Turn 2 cache hit & budget back to 1024! */
+        Buf t3_req = {0};
+        buf_addf(&t3_req, "{\"messages\":[%s],\"tools\":%s,\"reasoning_effort\":\"medium\",\"max_tokens\":4096}",
+                 hist.data, tools_spec);
+        CHECK(http_raw_request(port, "POST", "/v1/chat/completions", NULL, t3_req.data, &st, &resp3) == 0);
+        CHECK(st == 200);
+        const char *cd3 = strstr(http_body_ptr(&resp3), "\"cached_tokens\":");
+        const char *rt3_s = strstr(http_body_ptr(&resp3), "\"reasoning_tokens\":");
+        CHECK(cd3 != NULL && rt3_s != NULL);
+        int cached_t3 = atoi(cd3 + 16);
+        int rtok_t3 = atoi(rt3_s + 19);
+        fprintf(stderr, "[ir6] Turn 2 saved=%d -> Turn 3 cached_tokens=%d (100%% hit), reasoning_tokens=%d (medium budget 1024)\n",
+                turn2_saved, cached_t3, rtok_t3);
+        CHECK(cached_t3 == turn2_saved);
+        CHECK(rtok_t3 == 1025);
+        buf_free(&resp3);
+
+        buf_free(&hist);
+        buf_free(&t1_req);
+        buf_free(&t2_req);
+        buf_free(&t3_req);
     }
 
     /* Cleanly stop server thread and tear down */

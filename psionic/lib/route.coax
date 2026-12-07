@@ -6,6 +6,8 @@
 // Profile cpu-f64-route-v1: binary64, chapter 4's compensated accumulator for
 // every sum, three models, 1 to 4,096 tasks of four features.
 #load "tabular.coax";
+#load "verdict.coax";
+#load "settings.coax";
 #authority;
 
 RtStatus :: enum u8 {ok;shape;capacity;alias;number;support;}
@@ -453,3 +455,905 @@ rt_estimate :: (target:[]int,actions:[]int,reward:[]f64,props:[]f64,model:[]f64,
         ips=psionic_ops_total(ips)/f64(n),dr=psionic_ops_total(dr)/f64(n)};
 }
 // book:end estimate
+
+// ---------------------------------------------------------------------------
+// Profile cpu-f64-session-route-v2 (Issue #1198 / IR6):
+// Cache-state-aware multi-turn model & reasoning_effort routing over
+// (model_id, effort_tier) actions, exact warm/cold/compaction prefix pricing,
+// doubly-robust (dr) off-policy evaluation, Chapter 243 coordinate threshold
+// search, and Chapter 241 bootstrap noise-floor promotion gating.
+// ---------------------------------------------------------------------------
+
+RT2_PROFILE  :: "cpu-f64-session-route-v2";
+RT2_MODELS   :: 3;
+RT2_EFFORTS  :: 3;
+RT2_ACTIONS  :: 9;
+RT2_CTX_MAX  :: 262144;
+RT2_FAIL_MAX :: 16;
+RT2_ROWS_MAX :: 1024;
+
+RtEffort :: enum u8 {medium;high;xhigh;}
+RtAction :: struct {model_id:int;effort_tier:RtEffort;}
+
+RtSessionState :: struct {
+    context_tokens:int;
+    delta_turn_tokens:int;
+    compacted_summary_tokens:int;
+    cached_tokens_by_model:[3]int;
+    consecutive_tool_or_compile_failures:int;
+    at_compaction_boundary:bool;
+}
+
+RtModelRates :: struct {
+    uncached_per_mtok:[3]f64;
+    cached_per_mtok:[3]f64;
+    output_per_mtok:[3]f64;
+    prefill_tok_per_s:[3]f64;
+    decode_tok_per_s:[3]f64;
+    rtt_seconds:[3]f64;
+    effort_tokens:[3]int;
+    per_second:f64;
+}
+
+RtThresholds :: struct {
+    high_failures:int;
+    compact_failures:int;
+    max_mid_switch_ctx:int;
+}
+
+RtTraceRow :: struct {
+    task_id:int;
+    state:RtSessionState;
+    is_coax_formal:bool;
+    logged_action:int;
+    logged_outcome:f64;
+    props:[9]f64;
+    qhat:[9]f64;
+}
+
+RtThresholdFit :: struct {
+    status:RtStatus;
+    thresholds:RtThresholds;
+    passes:int;
+    accepted:int;
+    baseline_dr:f64;
+    fitted_dr:f64;
+    decision:VdDecision;
+    gate:VdResult;
+}
+
+#forall "session v2 packs and unpacks all nine (model_id, effort_tier) actions bijectively" idx:0..<9 {
+    a:=rt_action_unpack(idx);
+    #assert a.model_id==idx/3 && cast(int)a.effort_tier==idx%3;
+    #assert rt_action_pack(a)==idx;
+}
+
+#test "session v2 action bounds and default rate card" {
+    #assert rt_action_pack(RtAction.{model_id=-1,effort_tier=RtEffort.medium})==-1;
+    #assert rt_action_pack(RtAction.{model_id=3,effort_tier=RtEffort.medium})==-1;
+    bad:=rt_action_unpack(-1);#assert bad.model_id==-1;
+    bad2:=rt_action_unpack(9);#assert bad2.model_id==-1;
+    r:=rt_default_rates();
+    #assert rt_rates_ok(r) && r.per_second==RT_PER_SECOND;
+    #assert r.uncached_per_mtok[0]==0 && r.uncached_per_mtok[1]==1.80 && r.uncached_per_mtok[2]==0.60;
+    #assert r.cached_per_mtok[0]==0 && r.cached_per_mtok[1]==0.18 && r.cached_per_mtok[2]==0.06;
+    #assert r.output_per_mtok[0]==0 && r.output_per_mtok[1]==7.20 && r.output_per_mtok[2]==2.40;
+    #assert r.prefill_tok_per_s[0]==4500.0 && r.prefill_tok_per_s[1]==12000.0 && r.prefill_tok_per_s[2]==4000.0;
+    #assert r.decode_tok_per_s[0]==65.0 && r.decode_tok_per_s[1]==189.73 && r.decode_tok_per_s[2]==44.92;
+    #assert r.rtt_seconds[0]==0.0 && r.rtt_seconds[1]==0.045 && r.rtt_seconds[2]==0.055;
+    #assert r.effort_tokens[0]==1200 && r.effort_tokens[1]==1650 && r.effort_tokens[2]==3200;
+    bad_s:=r;bad_s.effort_tokens[0]=0;#assert !rt_rates_ok(bad_s);
+
+    big:[36873]f64;
+    #assert rt_nines(big[0..<9])==1 && rt_nines(big[0..<18])==2 && rt_nines(big[0..<36864])==4096;
+    #assert rt_nines(big[0..<0])==-1 && rt_nines(big[0..<10])==-1 && rt_nines(big[..])==-1;
+
+    pr:=[18]f64.[0.5,0.25,0.25,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,1];
+    #assert rt_session_props_ok(pr[..]);
+    pr[17]=1.0000000000000002;#assert !rt_session_props_ok(pr[..]);
+    pr[9]=-0.0000000000000002;#assert !rt_session_props_ok(pr[..]);
+    pr[9]=0;pr[17]=0.9999999999999999;#assert !rt_session_props_ok(pr[..]);
+    pr[9]=1.5;pr[10]=-0.5;pr[17]=0;#assert !rt_session_props_ok(pr[..]);
+}
+
+#test "session v2 exact cache-miss pricing: in-place effort upgrade, mid-session model switch, and compaction handoff" {
+    r:=RtModelRates.{
+        uncached_per_mtok=[3]f64.[0.0,2.0,1.0],
+        cached_per_mtok=[3]f64.[0.0,0.2,0.1],
+        output_per_mtok=[3]f64.[0.0,8.0,4.0],
+        prefill_tok_per_s=[3]f64.[4000.0,8000.0,4000.0],
+        decode_tok_per_s=[3]f64.[80.0,200.0,50.0],
+        rtt_seconds=[3]f64.[0.0,0.05,0.08],
+        effort_tokens=[3]int.[1000,4000,8000],
+        per_second=0.02
+    };
+    // 64,000-token active Qwen4 coding session: 63,600 cached tokens, 400 new delta tokens.
+    st:=RtSessionState.{
+        context_tokens=64000,
+        delta_turn_tokens=400,
+        compacted_summary_tokens=1600,
+        cached_tokens_by_model=[3]int.[63600,0,0],
+        consecutive_tool_or_compile_failures=1,
+        at_compaction_boundary=false
+    };
+    #assert rt_uncached_tokens(st,0)==400 && rt_uncached_tokens(st,1)==64000 && rt_uncached_tokens(st,2)==64000;
+    // Cached count above prior prefix clamps to prior prefix so delta_turn_tokens are always prefilled.
+    over:=st;over.cached_tokens_by_model[0]=64000;
+    #assert rt_uncached_tokens(over,0)==400;
+    // Partial prefix hit charges exact uncached remainder.
+    part:=st;part.cached_tokens_by_model[1]=10000;
+    #assert rt_uncached_tokens(part,1)==54000;
+
+    p:[9]f64;
+    #assert rt_session_price(st,r,p[..],false)==RtStatus.ok;
+    // Qwen4 medium (action 0) & Qwen4 high (action 1): warm KV hit -> 400 uncached tokens (0.1 s prefill), $0 token fee, 0 RTT!
+    #assert abs(p[0]-0.02*(400.0/4000.0+1000.0/80.0))<=1e-15;
+    #assert abs(p[1]-0.02*(400.0/4000.0+4000.0/80.0))<=1e-15;
+    // Mid-session switch to Ergo high (action 4): cold 64,000-token prefill (8.0 s) + 0.05 s RTT + $0.128 prefill + $0.032 output!
+    want_ergo_mid:=(64000.0*2.0+0.0*0.2+4000.0*8.0)*1e-6+0.02*(0.05+64000.0/8000.0+4000.0/200.0);
+    #assert abs(p[4]-want_ergo_mid)<=1e-15;
+    // Mid-session switch to DeepSeek medium (action 6): cold 64,000-token prefill (16.0 s) + 0.08 s RTT + $0.064 prefill + $0.004 output!
+    want_ds_mid:=(64000.0*1.0+0.0*0.1+1000.0*4.0)*1e-6+0.02*(0.08+64000.0/4000.0+1000.0/50.0);
+    #assert abs(p[6]-want_ds_mid)<=1e-15;
+
+    // Compaction boundary (Devin Fusion / specialist brief): all models prefill exactly compacted_summary_tokens = 1,600 (0 cached)!
+    cb:=st;cb.at_compaction_boundary=true;
+    pc:[9]f64;
+    #assert rt_uncached_tokens(cb,0)==1600 && rt_uncached_tokens(cb,1)==1600 && rt_uncached_tokens(cb,2)==1600;
+    #assert rt_session_price(cb,r,pc[..],false)==RtStatus.ok;
+    want_q4_cb:=0.02*(1600.0/4000.0+1000.0/80.0);
+    want_ergo_cb:=(1600.0*2.0+4000.0*8.0)*1e-6+0.02*(0.05+1600.0/8000.0+4000.0/200.0);
+    #assert abs(pc[0]-want_q4_cb)<=1e-15 && abs(pc[4]-want_ergo_cb)<=1e-15;
+    #assert pc[4]<p[4] && pc[0]>p[0];
+
+    // Non-zero cached_per_mtok term is charged on warm cached tokens when !at_compaction_boundary.
+    rc:=r;rc.cached_per_mtok[0]=0.5;
+    #assert rt_session_price(st,rc,p[..],false)==RtStatus.ok;
+    #assert abs(p[0]-(63600.0*0.5*1e-6+0.02*(400.0/4000.0+1000.0/80.0)))<=1e-15;
+}
+
+#test "session v2 state and rate validation refusals" {
+    r:=rt_default_rates();
+    st:=RtSessionState.{context_tokens=4096,delta_turn_tokens=256,compacted_summary_tokens=512,cached_tokens_by_model=[3]int.[3840,0,0]};
+    p:[9]f64;
+    #assert rt_session_price(st,r,p[..],false)==RtStatus.ok;
+    #assert rt_session_price(st,r,p[0..<8],false)==RtStatus.capacity;
+    #assert rt_session_price(st,r,p[..],true)==RtStatus.alias;
+    #assert rt_uncached_tokens(st,-1)==-1 && rt_uncached_tokens(st,3)==-1;
+
+    // Boundary & out-of-range checks on RtSessionState.
+    s:=st;s.context_tokens=1;s.delta_turn_tokens=1;s.compacted_summary_tokens=1;s.cached_tokens_by_model=[3]int.[1,1,1];
+    s.consecutive_tool_or_compile_failures=RT2_FAIL_MAX;
+    #assert rt_session_price(s,r,p[..],false)==RtStatus.ok;
+    s.context_tokens=RT2_CTX_MAX;#assert rt_session_price(s,r,p[..],false)==RtStatus.ok;
+    s.context_tokens=0;#assert rt_session_price(s,r,p[..],false)==RtStatus.shape && rt_uncached_tokens(s,0)==-1;
+    s=st;s.context_tokens=RT2_CTX_MAX+1;#assert rt_session_price(s,r,p[..],false)==RtStatus.shape;
+    s=st;s.delta_turn_tokens=0;#assert rt_session_price(s,r,p[..],false)==RtStatus.shape;
+    s=st;s.delta_turn_tokens=4097;#assert rt_session_price(s,r,p[..],false)==RtStatus.shape;
+    s=st;s.compacted_summary_tokens=0;#assert rt_session_price(s,r,p[..],false)==RtStatus.shape;
+    s=st;s.compacted_summary_tokens=4097;#assert rt_session_price(s,r,p[..],false)==RtStatus.shape;
+    s=st;s.consecutive_tool_or_compile_failures=-1;#assert rt_session_price(s,r,p[..],false)==RtStatus.shape;
+    s=st;s.consecutive_tool_or_compile_failures=RT2_FAIL_MAX+1;#assert rt_session_price(s,r,p[..],false)==RtStatus.shape;
+    for m:0..<3 {
+        s=st;s.cached_tokens_by_model[m]=-1;#assert rt_session_price(s,r,p[..],false)==RtStatus.shape;
+        s=st;s.cached_tokens_by_model[m]=4097;#assert rt_session_price(s,r,p[..],false)==RtStatus.shape;
+    }
+
+    // Boundary & out-of-range checks on RtModelRates.
+    q:=r;q.per_second=0;#assert rt_session_price(st,q,p[..],false)==RtStatus.ok;
+    q.per_second=TB_DOMAIN;#assert rt_session_price(st,q,p[..],false)==RtStatus.ok;
+    q.per_second=-1e-9;#assert rt_session_price(st,q,p[..],false)==RtStatus.number;
+    q.per_second=2*TB_DOMAIN;#assert rt_session_price(st,q,p[..],false)==RtStatus.number;
+    for m:0..<3 {
+        q=r;q.uncached_per_mtok[m]=-0.1;#assert rt_session_price(st,q,p[..],false)==RtStatus.number;
+        q=r;q.uncached_per_mtok[m]=2*TB_DOMAIN;#assert rt_session_price(st,q,p[..],false)==RtStatus.number;
+        q=r;q.cached_per_mtok[m]=-0.1;#assert rt_session_price(st,q,p[..],false)==RtStatus.number;
+        q=r;q.output_per_mtok[m]=-0.1;#assert rt_session_price(st,q,p[..],false)==RtStatus.number;
+        q=r;q.rtt_seconds[m]=-0.1;#assert rt_session_price(st,q,p[..],false)==RtStatus.number;
+        q=r;q.prefill_tok_per_s[m]=0;#assert rt_session_price(st,q,p[..],false)==RtStatus.number;
+        q=r;q.prefill_tok_per_s[m]=TB_DOMAIN;#assert rt_session_price(st,q,p[..],false)==RtStatus.ok;
+        q=r;q.prefill_tok_per_s[m]=2*TB_DOMAIN;#assert rt_session_price(st,q,p[..],false)==RtStatus.number;
+        q=r;q.decode_tok_per_s[m]=0;#assert rt_session_price(st,q,p[..],false)==RtStatus.number;
+        q=r;q.decode_tok_per_s[m]=TB_DOMAIN;#assert rt_session_price(st,q,p[..],false)==RtStatus.ok;
+        q=r;q.decode_tok_per_s[m]=2*TB_DOMAIN;#assert rt_session_price(st,q,p[..],false)==RtStatus.number;
+    }
+    for e:0..<3 {
+        q=r;q.effort_tokens[e]=1;#assert rt_session_price(st,q,p[..],false)==RtStatus.ok;
+        q=r;q.effort_tokens[e]=RT2_CTX_MAX;#assert rt_session_price(st,q,p[..],false)==RtStatus.ok;
+        q=r;q.effort_tokens[e]=0;#assert rt_session_price(st,q,p[..],false)==RtStatus.shape;
+        q=r;q.effort_tokens[e]=RT2_CTX_MAX+1;#assert rt_session_price(st,q,p[..],false)==RtStatus.shape;
+    }
+}
+
+#test "session v2 9-action chooser and doubly-robust off-policy estimator" {
+    prob:=[18]f64.[
+        0.60,0.50,0.45, 0.20,0.20,0.20, 0.10,0.10,0.10,
+        0.20,0.30,0.40, 0.50,0.50,0.50, 0.10,0.10,0.90
+    ];
+    price:=[18]f64.[
+        0.20,0.00,0.00, 0.10,0.10,0.10, 0.10,0.10,0.10,
+        0.10,0.10,0.10, 0.10,0.10,0.10, 0.10,0.10,0.25
+    ];
+    act:[2]int;
+    #assert rt_session_choose(prob[..],price[..],act[..],false)==RtStatus.ok && act[0]==1 && act[1]==8;
+    tie_p:=[9]f64.[0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5];tie_q:=[9]f64.[0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1];tie_a:[1]int;
+    #assert rt_session_choose(tie_p[..],tie_q[..],tie_a[..],false)==RtStatus.ok && tie_a[0]==0;
+    v:=rt_session_value(act[..],prob[..],price[..]);
+    #assert v.status==RtStatus.ok && abs(v.value-(0.50+0.65)/2.0)<=1e-15;
+
+    #assert rt_session_choose(prob[0..<17],price[..],act[..],false)==RtStatus.shape;
+    #assert rt_session_choose(prob[..],price[0..<9],act[..],false)==RtStatus.shape;
+    #assert rt_session_choose(prob[0..<0],price[0..<0],act[..],false)==RtStatus.shape;
+    #assert rt_session_choose(prob[..],price[..],act[0..<1],false)==RtStatus.capacity;
+    #assert rt_session_choose(prob[..],price[..],act[..],true)==RtStatus.alias;
+    prob[0]=1.1;#assert rt_session_choose(prob[..],price[..],act[..],false)==RtStatus.number;
+    #assert rt_session_value(act[..],prob[..],price[..]).status==RtStatus.number;
+    prob[0]=0.60;price[17]=2*TB_DOMAIN;#assert rt_session_choose(prob[..],price[..],act[..],false)==RtStatus.number;
+    #assert rt_session_value(act[..],prob[..],price[..]).status==RtStatus.number;
+    price[17]=0.25;
+    act[0]=-1;#assert rt_session_value(act[..],prob[..],price[..]).status==RtStatus.shape;
+    act[0]=9;#assert rt_session_value(act[..],prob[..],price[..]).status==RtStatus.shape;
+    act[0]=1;#assert rt_session_value(act[0..<1],prob[..],price[..]).status==RtStatus.shape;
+    #assert rt_session_value(act[..],prob[..],price[0..<9]).status==RtStatus.shape;
+
+    tgt:=[2]int.[1,8];logged:=[2]int.[1,0];rew:=[2]f64.[0.90,0.40];
+    pr:=[18]f64.[
+        0.5,0.25,0.0, 0.0,0.0,0.0, 0.0,0.0,0.25,
+        0.5,0.25,0.0, 0.0,0.0,0.0, 0.0,0.0,0.25
+    ];
+    est:=rt_session_estimate(tgt[..],logged[..],rew[..],pr[..],prob[..],price[..]);
+    q0:=0.50-0.00;q1:=0.90-0.25;
+    #assert est.status==RtStatus.ok && est.matched==1 && est.naive==0.90;
+    #assert abs(est.direct-(q0+q1)/2.0)<=1e-15;
+    #assert abs(est.ips-(0.90/0.25)/2.0)<=1e-15;
+    #assert abs(est.dr-((q0+(0.90-q0)/0.25)+q1)/2.0)<=1e-15;
+
+    logged[1]=8;rew[1]=0.30;
+    est2:=rt_session_estimate(tgt[..],logged[..],rew[..],pr[..],prob[..],price[..]);
+    #assert est2.status==RtStatus.ok && est2.matched==2 && abs(est2.naive-0.60)<=1e-15;
+    #assert abs(est2.dr-((q0+(0.90-q0)/0.25)+(q1+(0.30-q1)/0.25))/2.0)<=1e-15;
+    logged[1]=0;rew[1]=0.40;
+
+    logged[0]=0;#assert rt_session_estimate(tgt[..],logged[..],rew[..],pr[..],prob[..],price[..]).status==RtStatus.support;
+    logged[0]=2;#assert rt_session_estimate(tgt[..],logged[..],rew[..],pr[..],prob[..],price[..]).status==RtStatus.shape;
+    logged[0]=1;logged[1]=8;tgt[0]=2;#assert rt_session_estimate(tgt[..],logged[..],rew[..],pr[..],prob[..],price[..]).status==RtStatus.support;
+    logged[1]=0;tgt[0]=1;tgt[1]=2;#assert rt_session_estimate(tgt[..],logged[..],rew[..],pr[..],prob[..],price[..]).status==RtStatus.support;
+    tgt[1]=8;logged[1]=2;#assert rt_session_estimate(tgt[..],logged[..],rew[..],pr[..],prob[..],price[..]).status==RtStatus.shape;
+    logged[1]=0;tgt[0]=9;#assert rt_session_estimate(tgt[..],logged[..],rew[..],pr[..],prob[..],price[..]).status==RtStatus.shape;
+    tgt[0]=-1;#assert rt_session_estimate(tgt[..],logged[..],rew[..],pr[..],prob[..],price[..]).status==RtStatus.shape;
+    tgt[0]=1;logged[0]=-1;#assert rt_session_estimate(tgt[..],logged[..],rew[..],pr[..],prob[..],price[..]).status==RtStatus.shape;
+    logged[0]=9;#assert rt_session_estimate(tgt[..],logged[..],rew[..],pr[..],prob[..],price[..]).status==RtStatus.shape;
+    logged[0]=1;
+    #assert rt_session_estimate(tgt[0..<1],logged[..],rew[..],pr[..],prob[..],price[..]).status==RtStatus.shape;
+    #assert rt_session_estimate(tgt[..],logged[0..<1],rew[..],pr[..],prob[..],price[..]).status==RtStatus.shape;
+    #assert rt_session_estimate(tgt[..],logged[..],rew[0..<1],pr[..],prob[..],price[..]).status==RtStatus.shape;
+    #assert rt_session_estimate(tgt[..],logged[..],rew[..],pr[0..<17],prob[..],price[..]).status==RtStatus.shape;
+    #assert rt_session_estimate(tgt[..],logged[..],rew[..],pr[..],prob[0..<9],price[..]).status==RtStatus.shape;
+    #assert rt_session_estimate(tgt[..],logged[..],rew[..],pr[..],prob[..],price[0..<9]).status==RtStatus.shape;
+    pr[0]=0.6;#assert rt_session_estimate(tgt[..],logged[..],rew[..],pr[..],prob[..],price[..]).status==RtStatus.number;
+    pr[0]=0.5;rew[0]=2*TB_DOMAIN;#assert rt_session_estimate(tgt[..],logged[..],rew[..],pr[..],prob[..],price[..]).status==RtStatus.number;
+    rew[0]=0.90;prob[0]=-0.1;#assert rt_session_estimate(tgt[..],logged[..],rew[..],pr[..],prob[..],price[..]).status==RtStatus.number;
+    prob[0]=0.60;price[0]=2*TB_DOMAIN;#assert rt_session_estimate(tgt[..],logged[..],rew[..],pr[..],prob[..],price[..]).status==RtStatus.number;
+}
+
+#test "session v2 threshold policy, coordinate DR fit, CV guard, and Ch 241 noise-floor gate" #steps 100000000 {
+    th:=RtThresholds.{high_failures=1,compact_failures=2,max_mid_switch_ctx=2048};
+    st0:=RtSessionState.{context_tokens=32768,delta_turn_tokens=300,compacted_summary_tokens=1500,cached_tokens_by_model=[3]int.[32468,0,0],consecutive_tool_or_compile_failures=0,at_compaction_boundary=false};
+    #assert rt_policy_action(th,st0,false)==0 && rt_policy_action(th,st0,true)==0;
+    st1:=st0;st1.consecutive_tool_or_compile_failures=1;
+    #assert rt_policy_action(th,st1,false)==1 && rt_policy_action(th,st1,true)==1;
+    st2:=st0;st2.consecutive_tool_or_compile_failures=2;
+    #assert rt_policy_action(th,st2,true)==1 && rt_policy_action(th,st2,false)==1;
+    st2c:=st2;st2c.at_compaction_boundary=true;
+    #assert rt_policy_action(th,st2c,true)==4 && rt_policy_action(th,st2c,false)==6;
+    st2s:=st2;st2s.context_tokens=2048;st2s.cached_tokens_by_model[0]=1748;
+    #assert rt_policy_action(th,st2s,true)==4 && rt_policy_action(th,st2s,false)==6;
+    st2m:=st2;st2m.context_tokens=2049;st2m.cached_tokens_by_model[0]=1749;
+    #assert rt_policy_action(th,st2m,true)==1 && rt_policy_action(th,st2m,false)==1;
+
+    // Direct candidate enumeration & tie-preservation checks on rt_th_candidates, rt_th_with, and rt_th_best.
+    cand_buf:[16]int;
+    crows:[4]RtPricedRow;
+    st_cb8k:=st2c;st_cb8k.context_tokens=8192;st_cb8k.cached_tokens_by_model[0]=7892;
+    st_f0_16k:=st0;st_f0_16k.context_tokens=16384;st_f0_16k.cached_tokens_by_model[0]=16084;
+    crows[0].row=RtTraceRow.{task_id=0,state=st2s,is_coax_formal=true,logged_action=8,logged_outcome=0.0,props=[9]f64.[0.3,0.2,0,0,0.3,0,0,0,0.2],qhat=[9]f64.[0.5,0.5,0,0,0.5,0,0,0,0]};
+    crows[1].row=RtTraceRow.{task_id=1,state=st2,is_coax_formal=true,logged_action=8,logged_outcome=0.0,props=[9]f64.[0.3,0.2,0,0,0.3,0,0,0,0.2],qhat=[9]f64.[0.5,0.5,0,0,0.5,0,0,0,0]};
+    crows[2].row=RtTraceRow.{task_id=2,state=st_cb8k,is_coax_formal=true,logged_action=8,logged_outcome=0.0,props=[9]f64.[0.3,0.2,0,0,0.3,0,0,0,0.2],qhat=[9]f64.[0.5,0.5,0,0,0.5,0,0,0,0]};
+    crows[3].row=RtTraceRow.{task_id=3,state=st_f0_16k,is_coax_formal=true,logged_action=8,logged_outcome=0.0,props=[9]f64.[0.3,0.2,0,0,0.3,0,0,0,0.2],qhat=[9]f64.[0.5,0.5,0,0,0.5,0,0,0,0]};
+    nc0:=rt_th_candidates(crows[..],RtThresholds.{high_failures=2,compact_failures=4,max_mid_switch_ctx=0},0,cand_buf[..]);
+    #assert nc0==4 && cand_buf[0]==1 && cand_buf[3]==4;
+    nc1:=rt_th_candidates(crows[..],RtThresholds.{high_failures=2,compact_failures=4,max_mid_switch_ctx=0},1,cand_buf[..]);
+    #assert nc1==16 && cand_buf[0]==2 && cand_buf[15]==17;
+    nc2:=rt_th_candidates(crows[..],RtThresholds.{high_failures=1,compact_failures=2,max_mid_switch_ctx=0},2,cand_buf[..]);
+    #assert nc2==3 && cand_buf[0]==0 && cand_buf[1]==2048 && cand_buf[2]==32768;
+    bth:=rt_th_best(crows[..],RtThresholds.{high_failures=1,compact_failures=3,max_mid_switch_ctx=0},1);
+    #assert bth.compact_failures==3;
+    w0:=rt_th_with(RtThresholds.{high_failures=1,compact_failures=2,max_mid_switch_ctx=10},0,3);
+    #assert w0.high_failures==3 && w0.compact_failures==3 && w0.max_mid_switch_ctx==10;
+
+    // Build 250 multi-turn coding tasks (500 decision rows) and fit thresholds via Ch 243 + Ch 225 DR + Ch 241 verdict gate.
+    rows:[500]RtTraceRow;
+    rates:=rt_default_rates();
+    pr_a:=[9]f64.[0.35,0.35,0.02, 0.02,0.10,0.02, 0.10,0.02,0.02];
+    pr_b:=[9]f64.[0.25,0.25,0.02, 0.02,0.20,0.02, 0.20,0.02,0.02];
+    for t:0..<250 {
+        base:=cast(u64)(32*t);
+        is_coax:=tb_bits(1198,base)%4==0;
+        ctx:=32768+cast(int)(tb_bits(1198,base+1)%32769);
+        delta:=256+cast(int)(tb_bits(1198,base+2)%257);
+        summary:=1280+cast(int)(tb_bits(1198,base+3)%513);
+        fail_a:=cast(int)(tb_bits(1198,base+4)%2);
+        st_a:=RtSessionState.{context_tokens=ctx,delta_turn_tokens=delta,compacted_summary_tokens=summary,cached_tokens_by_model=[3]int.[ctx-delta,0,0],consecutive_tool_or_compile_failures=fail_a,at_compaction_boundary=false};
+        q_a:=ifx fail_a==0 then [9]f64.[0.84,0.86,0.86, 0.85,0.88,0.88, 0.82,0.84,0.84] else [9]f64.[0.42,0.82,0.83, 0.78,0.86,0.86, 0.76,0.72,0.70];
+        ua:=tb_uniform(1198,base+5);act_a:=8;cum_a:=0.0;
+        for k:0..<9 {cum_a+=pr_a[k];if ua<cum_a {act_a=k;break;}}
+        out_a:=ifx tb_uniform(1198,base+6)<q_a[act_a] then 1.0 else 0.0;
+        rows[2*t]=RtTraceRow.{task_id=t,state=st_a,is_coax_formal=is_coax,logged_action=act_a,logged_outcome=out_a,props=pr_a,qhat=q_a};
+
+        mode_b:=cast(int)(tb_bits(1198,base+7)%4);
+        compact_b:=mode_b<2;
+        ctx_b:=ifx mode_b==2 then 1024+cast(int)(tb_bits(1198,base+11)%1025) else ctx;
+        delta_b:=ifx delta<ctx_b then delta else ctx_b/2;
+        sum_b:=ifx summary<=ctx_b then summary else ctx_b;
+        st_b:=RtSessionState.{context_tokens=ctx_b,delta_turn_tokens=delta_b,compacted_summary_tokens=sum_b,cached_tokens_by_model=[3]int.[ctx_b-delta_b,0,0],consecutive_tool_or_compile_failures=2+cast(int)(tb_bits(1198,base+8)%2),at_compaction_boundary=compact_b};
+        q_b:[9]f64;
+        if compact_b || ctx_b<=2048 {
+            q_b=ifx is_coax then [9]f64.[0.30,0.55,0.57, 0.80,0.94,0.94, 0.55,0.45,0.40] else [9]f64.[0.32,0.58,0.60, 0.72,0.75,0.75, 0.93,0.55,0.45];
+        } else {
+            q_b=[9]f64.[0.45,0.78,0.79, 0.0,0.0,0.0, 0.0,0.0,0.0];
+        }
+        ub:=tb_uniform(1198,base+9);act_b:=8;cum_b:=0.0;
+        for k:0..<9 {cum_b+=pr_b[k];if ub<cum_b {act_b=k;break;}}
+        out_b:=ifx tb_uniform(1198,base+10)<q_b[act_b] then 1.0 else 0.0;
+        rows[2*t+1]=RtTraceRow.{task_id=t,state=st_b,is_coax_formal=is_coax,logged_action=act_b,logged_outcome=out_b,props=pr_b,qhat=q_b};
+    }
+
+    start:=RtThresholds.{high_failures=4,compact_failures=6,max_mid_switch_ctx=65536};
+    fl:=NsFloor.{status=NsStatus.ok,blocks=4,sd=0.008,floor=0.022};
+    fit:=rt_fit_thresholds(rows[..],rates,start,5,true,4,fl,10.0,1.0,40.0,77,200);
+    #assert fit.status==RtStatus.ok && fit.passes>=2 && fit.accepted>=2;
+    #assert fit.fitted_dr>fit.baseline_dr+0.15;
+    #assert fit.thresholds.high_failures==1 && fit.thresholds.compact_failures==2;
+    #assert fit.decision.status==VdStatus.ok && vd_is(fit.decision.result,VdVerdict.passed,VdReason.beyond_floor);
+    #assert abs(fit.decision.gain.gain-(fit.fitted_dr-fit.baseline_dr))<=1e-12;
+    #assert vd_is(fit.gate,VdVerdict.passed,VdReason.beyond_floor);
+
+    // Single-pass limit (passes=1) executes pass 0 and stops cleanly.
+    fit_p1:=rt_fit_thresholds(rows[..],rates,start,5,false,1,fl,10.0,1.0,40.0,77,50);
+    #assert fit_p1.status==RtStatus.ok && fit_p1.passes==1 && fit_p1.accepted>=2;
+
+    // Zero-cost rate card for exact hand verification of CV fold math, tie breaking, and baseline_dr/fitted_dr means.
+    z_rates:=rates;z_rates.per_second=0;z_rates.uncached_per_mtok=[3]f64.[0,0,0];z_rates.cached_per_mtok=[3]f64.[0,0,0];z_rates.output_per_mtok=[3]f64.[0,0,0];
+
+    // 3-fold CV overfit guard (3 rows): Row 0 (ctx=100) gains +0.40 on switch, Rows 1,2 (ctx=200,300) lose -0.30;
+    // cv=false accepts T=100, while cv=true yields held_sum == cur_sum == 1.50 and rejects (also killing != -> == and > -> >=)!
+    ov:[3]RtTraceRow;
+    ov_st0:=RtSessionState.{context_tokens=100,delta_turn_tokens=10,compacted_summary_tokens=50,cached_tokens_by_model=[3]int.[90,0,0],consecutive_tool_or_compile_failures=2,at_compaction_boundary=false};
+    ov_st1:=ov_st0;ov_st1.context_tokens=200;ov_st1.cached_tokens_by_model[0]=190;
+    ov_st2:=ov_st0;ov_st2.context_tokens=300;ov_st2.cached_tokens_by_model[0]=290;
+    // logged_action=8 (outcome=0, qhat[8]=0) -> DR for any target t != 8 equals qhat[t] exactly!
+    ov[0]=RtTraceRow.{task_id=0,state=ov_st0,is_coax_formal=true,logged_action=8,logged_outcome=0.0,props=[9]f64.[0.2,0.2,0,0,0.2,0,0.2,0,0.2],qhat=[9]f64.[0.3,0.5,0,0,0.9,0,0,0,0]};
+    ov[1]=RtTraceRow.{task_id=1,state=ov_st1,is_coax_formal=true,logged_action=8,logged_outcome=0.0,props=[9]f64.[0.2,0.2,0,0,0.2,0,0.2,0,0.2],qhat=[9]f64.[0.6,0.5,0,0,0.2,0,0,0,0]};
+    ov[2]=RtTraceRow.{task_id=2,state=ov_st2,is_coax_formal=true,logged_action=8,logged_outcome=0.0,props=[9]f64.[0.2,0.2,0,0,0.2,0,0.2,0,0.2],qhat=[9]f64.[0.6,0.5,0,0,0.2,0,0,0,0]};
+    ov_th:=RtThresholds.{high_failures=1,compact_failures=2,max_mid_switch_ctx=0};
+    fit_nocv:=rt_fit_thresholds(ov[..],z_rates,ov_th,3,false,2,fl,10.0,1.0,40.0,77,20);
+    fit_cv:=rt_fit_thresholds(ov[..],z_rates,ov_th,3,true,2,fl,10.0,1.0,40.0,77,20);
+    // Exact baseline_dr = (0.3 + 0.6 + 0.6)/3 = 0.50; fit_nocv fitted_dr = (0.9 + 0.5 + 0.5)/3 = 1.9/3; fit_cv fitted_dr = 0.50.
+    #assert fit_nocv.status==RtStatus.ok && fit_nocv.accepted==1 && fit_nocv.thresholds.max_mid_switch_ctx==100;
+    #assert abs(fit_nocv.baseline_dr-0.50)<=1e-15 && abs(fit_nocv.fitted_dr-1.9/3.0)<=1e-15;
+    #assert fit_cv.status==RtStatus.ok && fit_cv.accepted==0 && fit_cv.thresholds.max_mid_switch_ctx==0;
+    #assert abs(fit_cv.baseline_dr-0.50)<=1e-15 && abs(fit_cv.fitted_dr-0.50)<=1e-15;
+    #assert vd_is(fit_cv.gate,VdVerdict.unverifiable,VdReason.few_tasks);
+    // Tie-preservation check: starting at compact_failures=3 where 3..17 all have identical DR keeps compact_failures==3 (not 17).
+    fit_tie:=rt_fit_thresholds(ov[..],z_rates,RtThresholds.{high_failures=1,compact_failures=3,max_mid_switch_ctx=0},3,false,2,fl,10.0,1.0,40.0,77,20);
+    #assert fit_tie.status==RtStatus.ok && fit_tie.passes==1 && fit_tie.accepted==0 && fit_tie.thresholds.compact_failures==3;
+
+    // 2-fold positive-CV marginal test (4 rows, failures=1): cur_sum=2.00, held_acc=2.40 > 2.00 only if BOTH folds and ALL 4 rows participate!
+    pcv:[4]RtTraceRow;
+    f1_st:=RtSessionState.{context_tokens=500,delta_turn_tokens=20,compacted_summary_tokens=100,cached_tokens_by_model=[3]int.[480,0,0],consecutive_tool_or_compile_failures=1,at_compaction_boundary=false};
+    pcv[0]=RtTraceRow.{task_id=0,state=f1_st,is_coax_formal=true,logged_action=8,logged_outcome=0.0,props=[9]f64.[0.2,0.2,0,0,0.2,0,0.2,0,0.2],qhat=[9]f64.[0.4,0.9,0,0,0.5,0,0,0,0]};
+    pcv[1]=RtTraceRow.{task_id=1,state=f1_st,is_coax_formal=true,logged_action=8,logged_outcome=0.0,props=[9]f64.[0.2,0.2,0,0,0.2,0,0.2,0,0.2],qhat=[9]f64.[0.4,0.9,0,0,0.5,0,0,0,0]};
+    pcv[2]=RtTraceRow.{task_id=2,state=f1_st,is_coax_formal=true,logged_action=8,logged_outcome=0.0,props=[9]f64.[0.2,0.2,0,0,0.2,0,0.2,0,0.2],qhat=[9]f64.[0.6,0.3,0,0,0.5,0,0,0,0]};
+    pcv[3]=RtTraceRow.{task_id=3,state=f1_st,is_coax_formal=true,logged_action=8,logged_outcome=0.0,props=[9]f64.[0.2,0.2,0,0,0.2,0,0.2,0,0.2],qhat=[9]f64.[0.6,0.3,0,0,0.5,0,0,0,0]};
+    fit_pcv:=rt_fit_thresholds(pcv[..],z_rates,RtThresholds.{high_failures=2,compact_failures=3,max_mid_switch_ctx=0},2,true,2,fl,10.0,1.0,40.0,77,20);
+    #assert fit_pcv.status==RtStatus.ok && fit_pcv.accepted==1 && fit_pcv.thresholds.high_failures==1;
+    #assert abs(fit_pcv.baseline_dr-0.50)<=1e-15 && abs(fit_pcv.fitted_dr-0.60)<=1e-15;
+
+    // Without a measured noise floor (blocks < 2), Ch 241 honestly returns unverifiable (no_floor).
+    no_fl:=NsFloor.{status=NsStatus.ok,blocks=1,floor=0.0};
+    fit_u:=rt_fit_thresholds(rows[..],rates,start,5,false,2,no_fl,10.0,1.0,40.0,77,100);
+    #assert fit_u.status==RtStatus.ok && vd_is(fit_u.gate,VdVerdict.unverifiable,VdReason.no_floor);
+
+    // Over cost limit and over latency limit block promotion via vd_evaluate.
+    fit_c:=rt_fit_thresholds(rows[..],rates,start,5,false,2,fl,10.0,0.000001,40.0,77,100);
+    #assert fit_c.status==RtStatus.ok && vd_is(fit_c.gate,VdVerdict.failed,VdReason.over_cost);
+    fit_t:=rt_fit_thresholds(rows[..],rates,start,5,false,2,fl,10.0,1.0,0.0001,77,100);
+    #assert fit_t.status==RtStatus.ok && vd_is(fit_t.gate,VdVerdict.failed,VdReason.over_time);
+}
+
+#test "session v2 DR row scorer and threshold fitter boundary and refusal checks" #steps 30000000 {
+    rates:=rt_default_rates();
+    z_rates:=rates;z_rates.per_second=0;z_rates.uncached_per_mtok=[3]f64.[0,0,0];z_rates.cached_per_mtok=[3]f64.[0,0,0];z_rates.output_per_mtok=[3]f64.[0,0,0];
+    bad_r:=rates;bad_r.decode_tok_per_s[0]=0;
+    bad_sh:=rates;bad_sh.effort_tokens[0]=0;
+
+    st:=RtSessionState.{context_tokens=4096,delta_turn_tokens=256,compacted_summary_tokens=1024,cached_tokens_by_model=[3]int.[3840,0,0],consecutive_tool_or_compile_failures=1,at_compaction_boundary=false};
+    rows:[2]RtTraceRow;
+    rows[0]=RtTraceRow.{task_id=0,state=st,is_coax_formal=true,logged_action=1,logged_outcome=1.0,props=[9]f64.[0.25,0.25,0,0,0.25,0,0.25,0,0],qhat=[9]f64.[0.4,0.6,0,0,0.8,0,0.7,0,0]};
+    rows[1]=RtTraceRow.{task_id=NS_TASKS_MAX-1,state=st,is_coax_formal=false,logged_action=8,logged_outcome=0.0,props=[9]f64.[0.25,0.25,0,0,0.25,0,0.15,0,0.10],qhat=[9]f64.[0.4,0.6,0,0,0.8,0,0.7,0,0.2]};
+
+    tgt:=[2]int.[1,1];dr:[2]f64;
+    #assert rt_dr_scores(rows[0..<1],z_rates,tgt[0..<1],dr[0..<1],false)==RtStatus.ok;
+    #assert rt_dr_scores(rows[..],z_rates,tgt[..],dr[..],false)==RtStatus.ok;
+    // Exact hand check on per-row DR: row 0 matched (0.6 + (1.0 - 0.6)/0.25 = 2.2), row 1 unmatched (0.6).
+    #assert abs(dr[0]-2.2)<=1e-15 && abs(dr[1]-0.6)<=1e-15;
+    row_p:[9]f64;_ = rt_session_price(st,rates,row_p[..],false);
+    #assert rt_dr_scores(rows[..],rates,tgt[..],dr[..],false)==RtStatus.ok;
+    #assert abs(dr[0]-(2.2-row_p[1]))<=1e-15 && abs(dr[1]-(0.6-row_p[1]))<=1e-15;
+
+    // Max row count boundary (1024 ok, 1025 shape).
+    big_rows:[1025]RtTraceRow;big_tgt:[1025]int;big_dr:[1025]f64;
+    for i:0..<1025 {big_rows[i]=rows[i%2];big_rows[i].task_id=i%16;big_tgt[i]=0;}
+    #assert rt_dr_scores(big_rows[0..<1024],rates,big_tgt[0..<1024],big_dr[0..<1024],false)==RtStatus.ok;
+    #assert rt_dr_scores(big_rows[..],rates,big_tgt[..],big_dr[..],false)==RtStatus.shape;
+
+    #assert rt_dr_scores(rows[0..<0],rates,tgt[0..<0],dr[..],false)==RtStatus.shape;
+    #assert rt_dr_scores(rows[..],bad_sh,tgt[..],dr[..],false)==RtStatus.shape;
+    #assert rt_dr_scores(rows[..],rates,tgt[0..<1],dr[..],false)==RtStatus.shape;
+    #assert rt_dr_scores(rows[..],rates,tgt[..],dr[0..<1],false)==RtStatus.capacity;
+    #assert rt_dr_scores(rows[..],rates,tgt[..],dr[..],true)==RtStatus.alias;
+    #assert rt_dr_scores(rows[..],bad_r,tgt[..],dr[..],false)==RtStatus.number;
+    tgt[0]=8;#assert rt_dr_scores(rows[..],rates,tgt[..],dr[..],false)==RtStatus.support;
+    tgt[0]=9;#assert rt_dr_scores(rows[..],rates,tgt[..],dr[..],false)==RtStatus.shape;
+    tgt[0]=-1;#assert rt_dr_scores(rows[..],rates,tgt[..],dr[..],false)==RtStatus.shape;
+    tgt[0]=1;
+
+    bad:=rows;bad[0].task_id=-1;#assert rt_dr_scores(bad[..],rates,tgt[..],dr[..],false)==RtStatus.shape;
+    bad=rows;bad[0].task_id=NS_TASKS_MAX;#assert rt_dr_scores(bad[..],rates,tgt[..],dr[..],false)==RtStatus.shape;
+    bad=rows;bad[0].logged_action=0;#assert rt_dr_scores(bad[..],rates,tgt[..],dr[..],false)==RtStatus.ok;
+    bad=rows;bad[0].logged_action=-1;#assert rt_dr_scores(bad[..],rates,tgt[..],dr[..],false)==RtStatus.shape;
+    bad=rows;bad[0].logged_action=9;#assert rt_dr_scores(bad[..],rates,tgt[..],dr[..],false)==RtStatus.shape;
+    bad=rows;bad[0].logged_action=2;#assert rt_dr_scores(bad[..],rates,tgt[..],dr[..],false)==RtStatus.shape;
+    bad=rows;bad[0].state.context_tokens=0;#assert rt_dr_scores(bad[..],rates,tgt[..],dr[..],false)==RtStatus.shape;
+    bad=rows;bad[0].logged_outcome=0.5;#assert rt_dr_scores(bad[..],rates,tgt[..],dr[..],false)==RtStatus.number;
+    bad=rows;bad[0].logged_outcome=-1.0;#assert rt_dr_scores(bad[..],rates,tgt[..],dr[..],false)==RtStatus.number;
+    bad=rows;bad[0].logged_outcome=2.0;#assert rt_dr_scores(bad[..],rates,tgt[..],dr[..],false)==RtStatus.number;
+    bad=rows;bad[0].props[0]=0.9;#assert rt_dr_scores(bad[..],rates,tgt[..],dr[..],false)==RtStatus.number;
+    bad=rows;bad[0].qhat[0]=1.5;#assert rt_dr_scores(bad[..],rates,tgt[..],dr[..],false)==RtStatus.number;
+
+    start:=RtThresholds.{high_failures=1,compact_failures=2,max_mid_switch_ctx=2048};
+    fl:=NsFloor.{status=NsStatus.ok,blocks=2,floor=0.01};
+    // Valid inclusive boundaries on thresholds, folds, passes, and replicates.
+    #assert rt_fit_thresholds(rows[..],rates,RtThresholds.{high_failures=16,compact_failures=17,max_mid_switch_ctx=0},2,false,1,fl,10.0,1.0,40.0,1,2).status==RtStatus.ok;
+    #assert rt_fit_thresholds(rows[..],rates,RtThresholds.{high_failures=2,compact_failures=2,max_mid_switch_ctx=RT2_CTX_MAX},2,false,16,fl,10.0,1.0,40.0,1,2).status==RtStatus.ok;
+    #assert rt_fit_thresholds(big_rows[0..<16],rates,start,16,true,1,fl,10.0,1.0,40.0,1,2).status==RtStatus.ok;
+    #assert rt_fit_thresholds(rows[..],rates,start,2,false,1,fl,10.0,1.0,40.0,1,NS_REPLICATES_MAX).status==RtStatus.ok;
+
+    // Support & parameter refusals on rt_fit_thresholds.
+    sup:=rows;sup[0].logged_action=1;sup[0].props[1]+=sup[0].props[0];sup[0].props[0]=0;
+    #assert rt_fit_thresholds(sup[..],rates,start,2,false,1,fl,10.0,1.0,40.0,1,10).status==RtStatus.support;
+    sup=rows;sup[0].logged_action=0;sup[0].props[0]+=sup[0].props[1];sup[0].props[1]=0;
+    #assert rt_fit_thresholds(sup[..],rates,start,2,false,1,fl,10.0,1.0,40.0,1,10).status==RtStatus.support;
+    sup=rows;sup[0].is_coax_formal=true;sup[0].logged_action=0;sup[0].props[0]+=sup[0].props[4];sup[0].props[4]=0;
+    #assert rt_fit_thresholds(sup[..],rates,start,2,false,1,fl,10.0,1.0,40.0,1,10).status==RtStatus.support;
+    sup=rows;sup[1].is_coax_formal=false;sup[1].logged_action=0;sup[1].props[0]+=sup[1].props[6];sup[1].props[6]=0;
+    #assert rt_fit_thresholds(sup[..],rates,start,2,false,1,fl,10.0,1.0,40.0,1,10).status==RtStatus.support;
+
+    #assert rt_fit_thresholds(rows[0..<0],rates,start,2,false,1,fl,10.0,1.0,40.0,1,10).status==RtStatus.shape;
+    #assert rt_fit_thresholds(rows[..],bad_sh,start,2,false,1,fl,10.0,1.0,40.0,1,10).status==RtStatus.shape;
+    #assert rt_fit_thresholds(rows[..],bad_r,start,2,false,1,fl,10.0,1.0,40.0,1,10).status==RtStatus.number;
+    #assert rt_fit_thresholds(rows[..],rates,RtThresholds.{high_failures=0,compact_failures=2,max_mid_switch_ctx=0},2,false,1,fl,10.0,1.0,40.0,1,10).status==RtStatus.shape;
+    #assert rt_fit_thresholds(rows[..],rates,RtThresholds.{high_failures=17,compact_failures=17,max_mid_switch_ctx=0},2,false,1,fl,10.0,1.0,40.0,1,10).status==RtStatus.shape;
+    #assert rt_fit_thresholds(rows[..],rates,RtThresholds.{high_failures=3,compact_failures=2,max_mid_switch_ctx=0},2,false,1,fl,10.0,1.0,40.0,1,10).status==RtStatus.shape;
+    #assert rt_fit_thresholds(rows[..],rates,RtThresholds.{high_failures=1,compact_failures=18,max_mid_switch_ctx=0},2,false,1,fl,10.0,1.0,40.0,1,10).status==RtStatus.shape;
+    #assert rt_fit_thresholds(rows[..],rates,RtThresholds.{high_failures=1,compact_failures=2,max_mid_switch_ctx=-1},2,false,1,fl,10.0,1.0,40.0,1,10).status==RtStatus.shape;
+    #assert rt_fit_thresholds(rows[..],rates,RtThresholds.{high_failures=1,compact_failures=2,max_mid_switch_ctx=RT2_CTX_MAX+1},2,false,1,fl,10.0,1.0,40.0,1,10).status==RtStatus.shape;
+    #assert rt_fit_thresholds(rows[..],rates,start,1,false,1,fl,10.0,1.0,40.0,1,10).status==RtStatus.shape;
+    #assert rt_fit_thresholds(rows[..],rates,start,17,false,1,fl,10.0,1.0,40.0,1,10).status==RtStatus.shape;
+    #assert rt_fit_thresholds(rows[..],rates,start,2,false,0,fl,10.0,1.0,40.0,1,10).status==RtStatus.shape;
+    #assert rt_fit_thresholds(rows[..],rates,start,2,false,17,fl,10.0,1.0,40.0,1,10).status==RtStatus.shape;
+    #assert rt_fit_thresholds(rows[..],rates,start,2,false,1,fl,10.0,1.0,40.0,1,1).status==RtStatus.shape;
+    #assert rt_fit_thresholds(rows[..],rates,start,2,false,1,fl,10.0,1.0,40.0,1,NS_REPLICATES_MAX+1).status==RtStatus.shape;
+    even:=rows;even[0].task_id=0;even[1].task_id=2;
+    #assert rt_fit_thresholds(even[..],rates,start,2,true,1,fl,10.0,1.0,40.0,1,10).status==RtStatus.shape;
+    odd:=rows;odd[0].task_id=1;odd[1].task_id=3;
+    #assert rt_fit_thresholds(odd[..],rates,start,2,true,1,fl,10.0,1.0,40.0,1,10).status==RtStatus.shape;
+}
+
+rt_in9 :: (k:int)->bool #effects(all) {return k>=0 && k<RT2_ACTIONS;}
+
+rt_action_pack :: (a:RtAction)->int #export_c #effects(all) {
+    if !rt_in3(a.model_id) {return -1;}
+    return RT2_EFFORTS*a.model_id+cast(int)a.effort_tier;
+}
+
+rt_action_unpack :: (idx:int)->RtAction #export_c #effects(all) {
+    if !rt_in9(idx) {return RtAction.{model_id=-1,effort_tier=RtEffort.medium};}
+    return RtAction.{model_id=idx/RT2_EFFORTS,effort_tier=cast(RtEffort)(idx%RT2_EFFORTS)};
+}
+
+rt_default_rates :: ()->RtModelRates #export_c #effects(all) {
+    return RtModelRates.{
+        uncached_per_mtok=[3]f64.[0.0,1.80,0.60],
+        cached_per_mtok=[3]f64.[0.0,0.18,0.06],
+        output_per_mtok=[3]f64.[0.0,7.20,2.40],
+        prefill_tok_per_s=[3]f64.[4500.0,12000.0,4000.0],
+        decode_tok_per_s=[3]f64.[65.0,189.73,44.92],
+        rtt_seconds=[3]f64.[0.0,0.045,0.055],
+        effort_tokens=[3]int.[1200,1650,3200],
+        per_second=RT_PER_SECOND
+    };
+}
+
+rt_state_ok :: (s:RtSessionState)->bool #effects(all) {
+    if s.context_tokens<1 || s.context_tokens>RT2_CTX_MAX {return false;}
+    if s.delta_turn_tokens<1 || s.delta_turn_tokens>s.context_tokens {return false;}
+    if s.compacted_summary_tokens<1 || s.compacted_summary_tokens>s.context_tokens {return false;}
+    if s.consecutive_tool_or_compile_failures<0 || s.consecutive_tool_or_compile_failures>RT2_FAIL_MAX {return false;}
+    for m:0..<RT2_MODELS {
+        if s.cached_tokens_by_model[m]<0 || s.cached_tokens_by_model[m]>s.context_tokens {return false;}
+    }
+    return true;
+}
+
+rt_rates_shape_ok :: (r:RtModelRates)->bool #effects(all) {
+    for e:0..<RT2_EFFORTS {
+        if r.effort_tokens[e]<1 || r.effort_tokens[e]>RT2_CTX_MAX {return false;}
+    }
+    return true;
+}
+
+rt_rates_ok :: (r:RtModelRates)->bool #effects(all) {
+    if !rt_rates_shape_ok(r) {return false;}
+    if !tb_in(r.per_second,0,TB_DOMAIN) {return false;}
+    for m:0..<RT2_MODELS {
+        if !tb_in(r.uncached_per_mtok[m],0,TB_DOMAIN) || !tb_in(r.cached_per_mtok[m],0,TB_DOMAIN) {return false;}
+        if !tb_in(r.output_per_mtok[m],0,TB_DOMAIN) || !tb_in(r.rtt_seconds[m],0,TB_DOMAIN) {return false;}
+        if !(r.prefill_tok_per_s[m]>0 && r.prefill_tok_per_s[m]<=TB_DOMAIN) {return false;}
+        if !(r.decode_tok_per_s[m]>0 && r.decode_tok_per_s[m]<=TB_DOMAIN) {return false;}
+    }
+    return true;
+}
+
+// Uncached prompt tokens charged for model_id on this turn:
+// - at_compaction_boundary: compacted_summary_tokens (fresh compact brief for every model).
+// - otherwise: context_tokens minus warm prefix capped at (context_tokens - delta_turn_tokens),
+//   which equals delta_turn_tokens on a warm same-model effort upgrade and context_tokens on a cold switch.
+rt_uncached_tokens :: (state:RtSessionState,model_id:int)->int #export_c #effects(all) {
+    if !rt_state_ok(state) || !rt_in3(model_id) {return -1;}
+    if state.at_compaction_boundary {return state.compacted_summary_tokens;}
+    prior:=state.context_tokens-state.delta_turn_tokens;
+    warm:=ifx state.cached_tokens_by_model[model_id]<prior then state.cached_tokens_by_model[model_id] else prior; // mutant: equivalent (equal values yield prior)
+    return state.context_tokens-warm;
+}
+
+rt_session_dollars_of :: (state:RtSessionState,rates:RtModelRates,model_id:int,effort_idx:int)->f64 #effects(all) {
+    unc:=rt_uncached_tokens(state,model_id);
+    cached:=ifx state.at_compaction_boundary then 0 else state.context_tokens-unc;
+    out_tok:=rates.effort_tokens[effort_idx];
+    a:PsionicAccumulator;
+    a=psionic_ops_accumulate(a,f64(unc)*rates.uncached_per_mtok[model_id]);
+    a=psionic_ops_accumulate(a,f64(cached)*rates.cached_per_mtok[model_id]);
+    a=psionic_ops_accumulate(a,f64(out_tok)*rates.output_per_mtok[model_id]);
+    return psionic_ops_total(a)*1.0e-6;
+}
+
+rt_session_seconds_of :: (state:RtSessionState,rates:RtModelRates,model_id:int,effort_idx:int)->f64 #effects(all) {
+    unc:=rt_uncached_tokens(state,model_id);
+    out_tok:=rates.effort_tokens[effort_idx];
+    a:PsionicAccumulator;
+    a=psionic_ops_accumulate(a,rates.rtt_seconds[model_id]);
+    a=psionic_ops_accumulate(a,f64(unc)/rates.prefill_tok_per_s[model_id]);
+    a=psionic_ops_accumulate(a,f64(out_tok)/rates.decode_tok_per_s[model_id]);
+    return psionic_ops_total(a);
+}
+
+rt_row_prices :: (state:RtSessionState,rates:RtModelRates,out:[]f64) #effects(all) {
+    for m:0..<RT2_MODELS {
+        for e:0..<RT2_EFFORTS {
+            d:=rt_session_dollars_of(state,rates,m,e);
+            s:=rt_session_seconds_of(state,rates,m,e);
+            out[RT2_EFFORTS*m+e]=d+rates.per_second*s;
+        }
+    }
+}
+
+rt_session_price :: (state:RtSessionState,rates:RtModelRates,out:[]f64,overlap:bool)->RtStatus #export_c #effects(all) {
+    if !rt_state_ok(state) || !rt_rates_shape_ok(rates) {return RtStatus.shape;}
+    if out.count<RT2_ACTIONS {return RtStatus.capacity;}
+    if overlap {return RtStatus.alias;}
+    if !rt_rates_ok(rates) {return RtStatus.number;}
+    rt_row_prices(state,rates,out);
+    return RtStatus.ok;
+}
+
+rt_nines :: (t:[]f64)->int #effects(all) {
+    if t.count%RT2_ACTIONS!=0 || t.count<RT2_ACTIONS || t.count/RT2_ACTIONS>RT_TASKS_MAX {return -1;}
+    return t.count/RT2_ACTIONS;
+}
+
+rt_session_props_ok :: (props:[]f64)->bool #effects(all) {
+    if !rt_unit(props) {return false;}
+    n:=props.count/RT2_ACTIONS;
+    for i:0..<n {
+        s:=0.0;
+        for k:0..<RT2_ACTIONS {s+=props[RT2_ACTIONS*i+k];}
+        if s!=1 {return false;}
+    }
+    return true;
+}
+
+rt_session_choose :: (prob:[]f64,price:[]f64,out:[]int,overlap:bool)->RtStatus #export_c #effects(all) {
+    n:=rt_nines(prob);
+    if n==-1 || price.count!=prob.count {return RtStatus.shape;}
+    if out.count<n {return RtStatus.capacity;}
+    if overlap {return RtStatus.alias;}
+    if !rt_unit(prob) || !rt_finite(price) {return RtStatus.number;}
+    for i:0..<n {
+        base:=RT2_ACTIONS*i;
+        best:=0;
+        best_u:=prob[base]-price[base];
+        for k:1..<RT2_ACTIONS {
+            u:=prob[base+k]-price[base+k];
+            if u>best_u {best=k;best_u=u;}
+        }
+        out[i]=best;
+    }
+    return RtStatus.ok;
+}
+
+rt_session_value :: (actions:[]int,prob:[]f64,price:[]f64)->RtValue #export_c #effects(all) {
+    n:=rt_nines(prob);
+    if price.count!=prob.count || actions.count!=n {return RtValue.{status=RtStatus.shape};}
+    for k:actions {if !rt_in9(k) {return RtValue.{status=RtStatus.shape};}}
+    if !rt_unit(prob) || !rt_finite(price) {return RtValue.{status=RtStatus.number};}
+    a:PsionicAccumulator;
+    for i:0..<n {k:=RT2_ACTIONS*i+actions[i];a=psionic_ops_accumulate(a,prob[k]-price[k]);}
+    return RtValue.{value=psionic_ops_total(a)/f64(n)};
+}
+
+rt_session_estimate :: (target:[]int,actions:[]int,reward:[]f64,props:[]f64,model:[]f64,price:[]f64)->RtEstimate #export_c #effects(all) {
+    n:=rt_nines(props);
+    if target.count!=n || actions.count!=n || reward.count!=n || model.count!=props.count || price.count!=props.count {return RtEstimate.{status=RtStatus.shape};}
+    for i:0..<n {if !rt_in9(target[i]) || !rt_in9(actions[i]) {return RtEstimate.{status=RtStatus.shape};}}
+    if !rt_session_props_ok(props) || !rt_finite(reward) || !rt_unit(model) || !rt_finite(price) {return RtEstimate.{status=RtStatus.number};}
+    for i:0..<n {if props[RT2_ACTIONS*i+actions[i]]==0 {return RtEstimate.{status=RtStatus.shape};}}
+    for i:0..<n {if props[RT2_ACTIONS*i+target[i]]==0 {return RtEstimate.{status=RtStatus.support};}}
+    matched:=0;naive:PsionicAccumulator;direct:PsionicAccumulator;ips:PsionicAccumulator;dr:PsionicAccumulator;
+    for i:0..<n {
+        t:=RT2_ACTIONS*i+target[i];q:=model[t]-price[t];
+        direct=psionic_ops_accumulate(direct,q);dr=psionic_ops_accumulate(dr,q);
+        if actions[i]!=target[i] {continue;}
+        matched+=1;naive=psionic_ops_accumulate(naive,reward[i]);
+        ips=psionic_ops_accumulate(ips,reward[i]/props[t]);
+        dr=psionic_ops_accumulate(dr,(reward[i]-q)/props[t]);
+    }
+    if matched==0 {return RtEstimate.{status=RtStatus.support};}
+    return RtEstimate.{matched=matched,naive=psionic_ops_total(naive)/f64(matched),direct=psionic_ops_total(direct)/f64(n),
+        ips=psionic_ops_total(ips)/f64(n),dr=psionic_ops_total(dr)/f64(n)};
+}
+
+rt_thresholds_ok :: (th:RtThresholds)->bool #effects(all) {
+    if th.high_failures<1 || th.high_failures>RT2_FAIL_MAX {return false;}
+    if th.compact_failures<th.high_failures || th.compact_failures>RT2_FAIL_MAX+1 {return false;}
+    if th.max_mid_switch_ctx<0 || th.max_mid_switch_ctx>RT2_CTX_MAX {return false;}
+    return true;
+}
+
+// Cache-conscious threshold policy over (model_id, effort_tier):
+// - failures >= compact_failures AND (at_compaction_boundary OR context_tokens <= max_mid_switch_ctx):
+//   specialist Pylon handoff: Ergo 1.1T @ high (action 4) for Coax/#authority, else DeepSeek-V4.1 @ medium (action 6).
+// - failures >= high_failures:
+//   in-place Qwen4-35B-A3B @ high (action 1), retaining 100% of resident GDN+QSA prefix cache.
+// - otherwise:
+//   local Qwen4-35B-A3B @ medium (action 0).
+rt_policy_action :: (th:RtThresholds,state:RtSessionState,is_coax_formal:bool)->int #export_c #effects(all) {
+    f:=state.consecutive_tool_or_compile_failures;
+    if f>=th.compact_failures && (state.at_compaction_boundary || state.context_tokens<=th.max_mid_switch_ctx) {
+        return ifx is_coax_formal then 4 else 6;
+    }
+    if f>=th.high_failures {return 1;}
+    return 0;
+}
+
+rt_trace_rows_ok :: (rows:[]RtTraceRow)->RtStatus #effects(all) {
+    if rows.count<1 || rows.count>RT2_ROWS_MAX {return RtStatus.shape;}
+    for row:rows {
+        if row.task_id<0 || row.task_id>=NS_TASKS_MAX || !rt_state_ok(row.state) || !rt_in9(row.logged_action) {return RtStatus.shape;}
+        if row.logged_outcome!=0 && row.logged_outcome!=1 {return RtStatus.number;}
+        pr:=row.props;qh:=row.qhat;
+        if !rt_session_props_ok(pr[..]) || !rt_unit(qh[..]) {return RtStatus.number;}
+        if row.props[row.logged_action]==0 {return RtStatus.shape;}
+    }
+    return RtStatus.ok;
+}
+
+RtPricedRow :: struct {
+    row:RtTraceRow;
+    prices:[9]f64;
+}
+
+rt_dr_item :: (row:RtTraceRow,prices:[9]f64,t:int)->f64 #effects(all) {
+    q:=row.qhat[t]-prices[t];
+    if row.logged_action!=t {return q;}
+    return q+(row.logged_outcome-row.qhat[t])/row.props[t];
+}
+
+// Per-row doubly-robust reward contributions so mean(out_dr) == rt_session_estimate.dr
+// and paired whole-task bootstrap in vd_decision measures policy gain against noise floor.
+rt_dr_scores :: (rows:[]RtTraceRow,rates:RtModelRates,target:[]int,out_dr:[]f64,overlap:bool)->RtStatus #export_c #effects(all) {
+    st:=rt_trace_rows_ok(rows);if st!=RtStatus.ok {return st;}
+    if !rt_rates_shape_ok(rates) || target.count!=rows.count {return RtStatus.shape;}
+    if out_dr.count<rows.count {return RtStatus.capacity;}
+    if overlap {return RtStatus.alias;}
+    if !rt_rates_ok(rates) {return RtStatus.number;}
+    for i:0..<rows.count {
+        t:=target[i];
+        if !rt_in9(t) {return RtStatus.shape;}
+        if rows[i].props[t]==0 {return RtStatus.support;}
+    }
+    prices:[9]f64;
+    for i:0..<rows.count {
+        rt_row_prices(rows[i].state,rates,prices[..]);
+        out_dr[i]=rt_dr_item(rows[i],prices,target[i]);
+    }
+    return RtStatus.ok;
+}
+
+rt_policy_dr_sum_priced :: (priced:[]RtPricedRow,th:RtThresholds)->f64 #effects(all) {
+    acc:PsionicAccumulator;
+    for i:0..<priced.count {
+        t:=rt_policy_action(th,priced[i].row.state,priced[i].row.is_coax_formal);
+        acc=psionic_ops_accumulate(acc,rt_dr_item(priced[i].row,priced[i].prices,t));
+    }
+    return psionic_ops_total(acc);
+}
+
+rt_th_with :: (th:RtThresholds,which:int,val:int)->RtThresholds #effects(all) {
+    r:=th;
+    if which==0 {r.high_failures=val;if r.compact_failures<val {r.compact_failures=val;}} // mutant: equivalent (equal assigns val to val)
+    if which==1 {r.compact_failures=val;}
+    if which==2 {r.max_mid_switch_ctx=val;}
+    return r;
+}
+
+rt_th_candidates :: (priced:[]RtPricedRow,th:RtThresholds,which:int,out:[]int)->int #effects(all) {
+    if which==0 {
+        n:=0;
+        for v:1..<th.compact_failures+1 {out[n]=v;n+=1;}
+        return n;
+    }
+    if which==1 {
+        n:=0;
+        for v:th.high_failures..<RT2_FAIL_MAX+2 {out[n]=v;n+=1;}
+        return n;
+    }
+    pts:[RT2_ROWS_MAX]f64;np:=0;
+    for i:0..<priced.count {
+        if !priced[i].row.state.at_compaction_boundary && priced[i].row.state.consecutive_tool_or_compile_failures>=th.compact_failures {
+            pts[np]=f64(priced[i].row.state.context_tokens);np+=1;
+        }
+    }
+    m:=st_distinct(pts[..],np);
+    out[0]=0;
+    for i:0..<m {out[i+1]=cast(int)pts[i];}
+    return m+1;
+}
+
+rt_th_best :: (priced:[]RtPricedRow,th:RtThresholds,which:int)->RtThresholds #effects(all) {
+    cands:[RT2_ROWS_MAX+4]int;
+    nc:=rt_th_candidates(priced,th,which,cands[..]);
+    best_th:=th;
+    best_sum:=rt_policy_dr_sum_priced(priced,th);
+    for c:cands[0..<nc] {
+        cand:=rt_th_with(th,which,c);
+        s:=rt_policy_dr_sum_priced(priced,cand);
+        if s>best_sum {best_sum=s;best_th=cand;}
+    }
+    return best_th;
+}
+
+// Coordinate search over (high_failures, compact_failures, max_mid_switch_ctx) maximizing
+// Chapter 225 doubly-robust (dr) value with optional Chapter 243 grouped CV, gated against
+// always-Qwen4@medium by Chapter 241 vd_decision + vd_evaluate.
+rt_fit_thresholds :: (
+    rows:[]RtTraceRow,
+    rates:RtModelRates,
+    start:RtThresholds,
+    folds:int,
+    cv:bool,
+    passes:int,
+    seeds:NsFloor,
+    ceiling:f64,
+    cost_limit:f64,
+    seconds_limit:f64,
+    seed:u64,
+    replicates:int
+)->RtThresholdFit #export_c #effects(all) {
+    st:=rt_trace_rows_ok(rows);if st!=RtStatus.ok {return RtThresholdFit.{status=st};}
+    if !rt_rates_shape_ok(rates) || !rt_thresholds_ok(start) {return RtThresholdFit.{status=RtStatus.shape};}
+    if folds<2 || folds>ST_FOLDS_MAX || passes<1 || passes>ST_PASSES_MAX {return RtThresholdFit.{status=RtStatus.shape};}
+    if replicates<2 || replicates>NS_REPLICATES_MAX {return RtThresholdFit.{status=RtStatus.shape};}
+    if !rt_rates_ok(rates) {return RtThresholdFit.{status=RtStatus.number};}
+    for row:rows {
+        if row.props[0]==0 || row.props[1]==0 {return RtThresholdFit.{status=RtStatus.support};}
+        sp:=ifx row.is_coax_formal then 4 else 6;
+        if row.props[sp]==0 {return RtThresholdFit.{status=RtStatus.support};}
+    }
+    if cv {
+        seen:[16]bool;
+        for row:rows {seen[row.task_id%folds]=true;}
+        for f:0..<folds {if !seen[f] {return RtThresholdFit.{status=RtStatus.shape};}}
+    }
+
+    n:=rows.count;
+    all_priced:[RT2_ROWS_MAX]RtPricedRow;
+    for i:0..<n {
+        all_priced[i].row=rows[i];
+        rt_row_prices(rows[i].state,rates,all_priced[i].prices[..]);
+    }
+
+    fit:=RtThresholdFit.{thresholds=start};
+    train_p:[RT2_ROWS_MAX]RtPricedRow;
+    held_p:[RT2_ROWS_MAX]RtPricedRow;
+    for p:0..<passes {
+        changed:=false;
+        fit.passes+=1;
+        for which:0..<3 { // mutant: equivalent (which>=3 is a no-op in rt_th_with so cand_sum==cur_sum)
+            cur_sum:=rt_policy_dr_sum_priced(all_priced[0..<n],fit.thresholds);
+            cand:=rt_th_best(all_priced[0..<n],fit.thresholds,which);
+            cand_sum:=rt_policy_dr_sum_priced(all_priced[0..<n],cand);
+            if cand_sum<=cur_sum {continue;}
+            accept:=true;
+            if cv {
+                held_acc:PsionicAccumulator;
+                for f:0..<folds {
+                    nt:=0;nh:=0;
+                    for i:0..<n {
+                        if rows[i].task_id%folds!=f {
+                            train_p[nt]=all_priced[i];
+                            nt+=1;
+                        } else {
+                            held_p[nh]=all_priced[i];
+                            nh+=1;
+                        }
+                    }
+                    fold_th:=rt_th_best(train_p[0..<nt],fit.thresholds,which);
+                    held_acc=psionic_ops_accumulate(held_acc,rt_policy_dr_sum_priced(held_p[0..<nh],fold_th));
+                }
+                accept=psionic_ops_total(held_acc)>cur_sum;
+            }
+            if accept {
+                fit.thresholds=cand;
+                fit.accepted+=1;
+                changed=true;
+            }
+        }
+        if !changed {break;}
+    }
+
+    base_dr:[RT2_ROWS_MAX]f64;cand_dr:[RT2_ROWS_MAX]f64;
+    tasks:[RT2_ROWS_MAX]int;part:[RT2_ROWS_MAX]int;
+    dollars_acc:PsionicAccumulator;secs_acc:PsionicAccumulator;
+    b_sum:PsionicAccumulator;c_sum:PsionicAccumulator;
+    for i:0..<n {
+        ca:=rt_policy_action(fit.thresholds,rows[i].state,rows[i].is_coax_formal);
+        tasks[i]=rows[i].task_id;
+        act:=rt_action_unpack(ca);
+        dollars_acc=psionic_ops_accumulate(dollars_acc,rt_session_dollars_of(rows[i].state,rates,act.model_id,cast(int)act.effort_tier));
+        secs_acc=psionic_ops_accumulate(secs_acc,rt_session_seconds_of(rows[i].state,rates,act.model_id,cast(int)act.effort_tier));
+        bd:=rt_dr_item(rows[i],all_priced[i].prices,0);
+        cd:=rt_dr_item(rows[i],all_priced[i].prices,ca);
+        base_dr[i]=bd;cand_dr[i]=cd;
+        b_sum=psionic_ops_accumulate(b_sum,bd);
+        c_sum=psionic_ops_accumulate(c_sum,cd);
+    }
+    fit.baseline_dr=psionic_ops_total(b_sum)/f64(n);
+    fit.fitted_dr=psionic_ops_total(c_sum)/f64(n);
+
+    fit.decision=vd_decision(base_dr[0..<n],cand_dr[0..<n],tasks[0..<n],part[0..<n],0,seeds,ceiling,seed,replicates);
+    mean_dollars:=psionic_ops_total(dollars_acc)/f64(n);
+    mean_secs:=psionic_ops_total(secs_acc)/f64(n);
+    fit.gate=vd_evaluate(fit.decision.result,mean_dollars,mean_secs,cost_limit,seconds_limit);
+    return fit;
+}

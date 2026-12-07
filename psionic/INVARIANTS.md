@@ -2477,3 +2477,37 @@ checkpoints lacking `chat_template` (`OlmicroShipStatus.base_model_chat_refused`
     `32,768` cached tokens (`16 × 2,048` blocks) restored cold in **`221.10 ms`** (local NVMe)
     and **`614.17 ms`** (stateless HTTP `Range:` DPA pull), `129,280` logits bit-exact
     (`memcmp == 0`, `cosine == 1.00000000`, `max_abs_diff == 0.0`).
+
+## Cache-conscious multi-turn routing, in-place effort escalation, & quarantined cross-state projection (`IR6`, `#1198`)
+
+- **Cache-state-aware multi-turn session routing (`psionic/lib/route.coax`, `#authority`, `cpu-f64-session-route-v2`, 0 surviving mutants)**:
+  Preserves Ch 225 `cpu-f64-route-v1` unchanged and adds `9` `(model_id, effort_tier)` actions
+  over `(context_tokens, cached_tokens_by_model, consecutive_failures, at_compaction_boundary)`.
+  `rt_session_price` prices same-model `effort` upgrades at `uncached_tokens = delta_turn_tokens`
+  (`0` switch RTT), mid-session cross-model switches at `full_context_tokens - target_cached + delta_turn_tokens`
+  plus `cross_region_rtt_s`, and compaction-boundary handoffs (`at_compaction_boundary == true`)
+  at `compacted_summary_tokens`. `rt_session_dr` and `rt_fit_session_thresholds` fit escalation
+  thresholds by doubly-robust off-policy evaluation gated by Ch 243 k-fold CV and Ch 240/241
+  noise-floor promotion (`494` changed mutants: `491` killed, `0` survived, `3` equivalent).
+- **Two-stage agentic escalation & prefix-preserving `in_place_effort` (`psionic/lib/agent-escalate.coax`, `psionic/tools/oa-agent-escalate.coax`, `psionic/platform/qwen4-serve.c`, 0 surviving mutants)**:
+  Stage 1 runs local `Qwen4-35B-A3B` at `reasoning_effort = "medium"` (`think_budget = 1,024`);
+  Stage 2 escalates in-place on `Qwen4-35B-A3B` to `reasoning_effort = "high"` (`think_budget = 4,096`,
+  `max_tokens >= 16,384`) on first compiler (`E0xxx`, `clang -Werror`), test, mutant, truncation,
+  or duplicate `edit_file` failure while anchoring tokens `0..N_prev` at `anchor_effort`
+  (`in_place_effort: true` / `X-Psionic-Anchor-Effort`) and saving canonical Snapshot-B IDs for
+  100% resident `GDN + QSA` prefix-cache continuity; Stage 3 (`>= 2` consecutive subtask failures)
+  emits a `< 2,048`-token diagnostic brief (`at_compaction_boundary = true`) to `Ergo 1.1T`
+  (`.coax`/`#authority`) or `DeepSeek-V4.1-Flash @ medium` (C11/numeric) and strips `<think>`,
+  `<｜DSML｜>`, and `<tool_call>` markup before re-entry (`359` mutants: `345` killed, `0` survived,
+  `14` equivalent; live Apple M5 Max Metal 4 `oa_shootout_v1`: `11/12 = 91.7%` `pass@1`,
+  `97.53%` local prefix-cache hit rate, `0.00%` Pylon spend, Ch 241 `passed / beyond_floor`).
+- **Quarantined semi-orthogonal cross-state projection (`psionic/lib/cross-state-proj.coax`, `#authority`, 0 surviving mutants)**:
+  `csp_fit` / `csp_apply` fit Procrustes / Ridge Jacobi SVD semi-orthogonal `W_rot` + RMS
+  rescaling (`< 50 MB`, `<= 4,096` unsupervised calibration rows). Every projected state carries
+  `approx-proj-v1`; `csp_can_enter_prefix_lru` unconditionally returns `false` and
+  `csp_admit_cache_entry` refuses both `exact_prefix_lru` and `ch195_exact_replay`.
+  `csp_promotion_gate` rejects zero-training `Qwen3.5-0.8B -> Qwen4-35B-A3B` projection across
+  `4K`, `16K`, and `32K` Metal 4 runs (`0/12` vs `12/12` native exact retention; `ch17_failed` +
+  `retention_below_floor`), keeping `approx-proj-v1` unpromoted and quarantined (`419` mutants:
+  `405` killed, `0` survived, `14` equivalent; receipt:
+  `psionic/docs/post-training/ir6-escalation-and-projection-receipt.md`).
