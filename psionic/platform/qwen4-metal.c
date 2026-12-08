@@ -203,6 +203,7 @@ typedef struct {
     void     *kpool_bak;     /* [n_qsa_all * (pos/4) * 128] (fp16 or fp32) */
     uint64_t  salt_id;
     int64_t   expires_at_ms;
+    int       request_tier;
     int       has_dflash_ring;
     int       dflash_pos;
     int       dflash_min_pos;
@@ -894,6 +895,8 @@ struct Qwen4Session {
     int64_t           cur_now_ms;
     int64_t           cache_ttl_ms;
     int               zdr_mode;
+    int               cur_request_tier;
+    int               local_kv_reserve_percent;
     int               l3_skip_dram_kv;
     int               is_slot_clone;
 
@@ -6512,10 +6515,65 @@ void qwen4_session_close(Qwen4Session *s) {
     free(s);
 }
 
+void ps_zero_slot_kv_and_act(Qwen4Session *s) {
+    if (!s) return;
+    /* 1. Overwrite all QSA KV & indexer buffers via Metal GPU blit zero fill */
+    for (int qi = 0; qi < s->n_qsa_all; qi++) {
+        if (s->qsa[qi].k_cache_bf16) (void)pm_zero_buffer(s->qsa[qi].k_cache_bf16, 0, 0);
+        if (s->qsa[qi].v_cache_bf16) (void)pm_zero_buffer(s->qsa[qi].v_cache_bf16, 0, 0);
+        if (s->qsa[qi].k_pool_f32)   (void)pm_zero_buffer(s->qsa[qi].k_pool_f32, 0, 0);
+        if (s->qsa[qi].k_raw_ring)   (void)pm_zero_buffer(s->qsa[qi].k_raw_ring, 0, 0);
+        if (s->qsa[qi].pos_ring)     (void)pm_zero_buffer(s->qsa[qi].pos_ring, 0, 0);
+        psionic_secure_zero(s->qsa[qi].last_q_raw, sizeof(s->qsa[qi].last_q_raw));
+        s->qsa[qi].has_last_q = 0;
+    }
+    /* 2. Overwrite all recurrent states (gdn_ssm, gdn_conv, ple_conv, mtp_h_nextn, rings) */
+    if (s->gdn_ssm_buf)      (void)pm_zero_buffer(s->gdn_ssm_buf, 0, 0);
+    if (s->gdn_conv_buf)     (void)pm_zero_buffer(s->gdn_conv_buf, 0, 0);
+    if (s->gdn_conv_alt)     (void)pm_zero_buffer(s->gdn_conv_alt, 0, 0);
+    if (s->ple_conv_buf)     (void)pm_zero_buffer(s->ple_conv_buf, 0, 0);
+    if (s->gdn_rank1_log[0]) (void)pm_zero_buffer(s->gdn_rank1_log[0], 0, 0);
+    if (s->gdn_rank1_log[1]) (void)pm_zero_buffer(s->gdn_rank1_log[1], 0, 0);
+    if (s->gdn_conv_ring)    (void)pm_zero_buffer(s->gdn_conv_ring, 0, 0);
+    if (s->ple_conv_ring)    (void)pm_zero_buffer(s->ple_conv_ring, 0, 0);
+    if (s->mtp_h_nextn)      (void)pm_zero_buffer(s->mtp_h_nextn, 0, 0);
+    if (s->trunk_h_batch)    (void)pm_zero_buffer(s->trunk_h_batch, 0, 0);
+    if (s->mtp_pend_h_buf)   (void)pm_zero_buffer(s->mtp_pend_h_buf, 0, 0);
+    /* 3. Overwrite slot scratch activation and output logit slabs */
+    if (s->toks_buf)      (void)pm_zero_buffer(s->toks_buf, 0, 0);
+    if (s->mrope_buf)     (void)pm_zero_buffer(s->mrope_buf, 0, 0);
+    if (s->tok_embd_buf)  (void)pm_zero_buffer(s->tok_embd_buf, 0, 0);
+    if (s->res_hc_buf)    (void)pm_zero_buffer(s->res_hc_buf, 0, 0);
+    if (s->hc_xn_buf)     (void)pm_zero_buffer(s->hc_xn_buf, 0, 0);
+    if (s->cur_x_buf)     (void)pm_zero_buffer(s->cur_x_buf, 0, 0);
+    if (s->block_out_buf) (void)pm_zero_buffer(s->block_out_buf, 0, 0);
+    if (s->qkv_gate_buf)  (void)pm_zero_buffer(s->qkv_gate_buf, 0, 0);
+    if (s->gdn_conv_out)  (void)pm_zero_buffer(s->gdn_conv_out, 0, 0);
+    if (s->attn_cur_buf)  (void)pm_zero_buffer(s->attn_cur_buf, 0, 0);
+    if (s->router_logits) (void)pm_zero_buffer(s->router_logits, 0, 0);
+    if (s->logits_buf)    (void)pm_zero_buffer(s->logits_buf, 0, 0);
+    if (s->verify_logits) (void)pm_zero_buffer(s->verify_logits, 0, 0);
+    if (s->topk_val)      (void)pm_zero_buffer(s->topk_val, 0, 0);
+    if (s->topk_idx)      (void)pm_zero_buffer(s->topk_idx, 0, 0);
+    /* 4. Volatile wipe host-side token/sampling buffers */
+    if (s->live_tokens && s->live_cap > 0) {
+        psionic_secure_zero(s->live_tokens, (size_t)s->live_cap * sizeof(int32_t));
+    }
+    if (s->sample_probs && s->gguf.hp.n_vocab > 0) {
+        psionic_secure_zero(s->sample_probs, (size_t)s->gguf.hp.n_vocab * sizeof(float));
+    }
+    s->logits_valid_at = -1;
+    s->topk_valid_at = -1;
+    s->batch_logits_ptr = NULL;
+    s->batch_logits_at = -1;
+}
+
 void qwen4_session_reset(Qwen4Session *s) {
     if (!s) return;
-    if (s->zdr_mode && s->live_tokens && s->live_len > 0) {
-        psionic_secure_zero(s->live_tokens, (size_t)s->live_len * sizeof(int32_t));
+    if (s->zdr_mode) {
+        ps_zero_slot_kv_and_act(s);
+    } else if (s->live_tokens && s->live_len > 0) {
+        /* non-ZDR fast reset keeps KV lazy; ZDR above wiped everything */
     }
     s->pos = 0;
     s->live_len = 0;
@@ -6690,6 +6748,16 @@ void qwen4_session_set_cache_policy(Qwen4Session *s, uint64_t req_salt_id, int64
     if (s->pos == 0) s->live_salt_id = req_salt_id;
 }
 
+void qwen4_session_set_request_tier(Qwen4Session *s, int request_tier, int local_kv_reserve_percent) {
+    if (!s) return;
+    if (request_tier < 0) request_tier = 0;
+    if (request_tier > 2) request_tier = 2;
+    if (local_kv_reserve_percent < 0) local_kv_reserve_percent = 0;
+    if (local_kv_reserve_percent > 90) local_kv_reserve_percent = 90;
+    s->cur_request_tier = request_tier;
+    s->local_kv_reserve_percent = local_kv_reserve_percent;
+}
+
 int qwen4_prefix_sweep_expired(Qwen4Session *s, int64_t now_ms) {
     if (!s) return 0;
     int64_t eff_now = (now_ms > 0) ? now_ms : s->cur_now_ms;
@@ -6736,6 +6804,7 @@ static void build_prefix_slot_views(const Qwen4Session *s,
             m.common_prefix = req_tokens ? q4_common_prefix_len(sn_rv, req_rv) : 0;
             m.salt_id = sn->salt_id;
             m.expires_at_ms = sn->expires_at_ms;
+            m.request_tier = (int64_t)sn->request_tier;
         }
         out_slots[i] = m;
     }
@@ -6773,9 +6842,10 @@ void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
     coax_t_Q4PrefixSlot slots[QWEN4_MAX_SNAPS];
     build_prefix_slot_views(s, tokens, n_tokens, slots);
     const coax_rv_t_Q4PrefixSlot slots_rv = { slots, (int64_t)n_slots };
-    coax_t_Q4PrefixSavePlan plan = q4_prefix_plan_save_salted(
+    int64_t reserve_slots = ((int64_t)n_slots * (int64_t)s->local_kv_reserve_percent) / 100;
+    coax_t_Q4PrefixSavePlan plan = q4_prefix_plan_save_tiered(
         slots_rv, (int64_t)n_slots, (int64_t)n_tokens, (int64_t)s->max_ctx,
-        s->cur_salt_id, s->cur_now_ms);
+        s->cur_salt_id, s->cur_now_ms, (int64_t)s->cur_request_tier, reserve_slots);
     if (plan.action == 0 || plan.slot < 0 || plan.slot >= n_slots) return;
     int slot = (int)plan.slot;
 
@@ -6888,6 +6958,7 @@ void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
     next_sn.last_used = ++s->snap_clock;
     next_sn.salt_id = s->cur_salt_id;
     next_sn.expires_at_ms = (s->cache_ttl_ms > 0 && s->cur_now_ms > 0) ? (s->cur_now_ms + s->cache_ttl_ms) : 0;
+    next_sn.request_tier = s->cur_request_tier;
     next_sn.valid = 1;
     s->live_salt_id = s->cur_salt_id;
 

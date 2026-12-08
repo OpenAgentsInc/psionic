@@ -2,9 +2,11 @@
 // exports #authority iteration-level multi-slot continuous batching (serve-batch.coax)
 // and batch-size-aware online LMS SpeculationController (spec-control.coax).
 #load "serve-batch.coax";
+#load "serve-pages.coax";
 #load "spec-control.coax";
 
-#test "batch-coax bundle links serve-batch and spec-control cleanly" {
+#test "batch-coax bundle links serve-batch, serve-pages, and spec-control cleanly" {
     #assert cb_live_default_chunk(4)==512 && cb_live_default_chunk(8)==256;
+    #assert pg_cap_peer_tier(PG_REQ_TIER_TRUSTED, PG_REQ_TIER_LOCAL)==PG_REQ_TIER_TRUSTED;
     #assert sc_bucket(1)==0 && sc_bucket(16)==4 && sc_bucket(32)==5;
 }

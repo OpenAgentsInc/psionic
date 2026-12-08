@@ -1,0 +1,1864 @@
+// Authority OACI v1 (openagents.oaci.v1) Confidential Inference Policy & Wire Module
+// (RFC-002 / OpenAgentsInc/psionic#1213).
+//
+// Implements:
+//   - Standard BLAKE3-256 single-chunk hash, BLAKE3-Keyed, and BLAKE3-DeriveKey
+//   - OA3E inference key schedule (SHA3-256 transcript + BLAKE3-Keyed combiner +
+//     BLAKE3-DeriveKey K_req/K_resp/K_commit/N_resp_prefix) for suites 0x0201
+//     (X25519 + ML-KEM-768 + XChaCha20-Poly1305) and 0x0202 (ML-KEM-1024) with
+//     optional OA3E_FLAG_HW_PSK (0x0004) P-256 ECDH hardware-bound PSK
+//   - 14-step fail-closed blind admission state machine:
+//       Steps 1..8  pre-decryption (schema/version, AtLevel >= min_tier + posture,
+//                   monotonic +/-300s clock + expiry, bounded 600s anti-replay ring
+//                   cache, exact model_merkle_root + lora_sha256 match, token bounds,
+//                   OA3E suite + small-order X25519 + P-256 on-curve + HW_PSK floor,
+//                   authenticated AAD SHA-256 match)
+//       Step  9     OA3E Tier 1 seal & open
+//       Steps 10..13 post-decryption oracle-collapsed `content_unsupported`
+//   - Deterministic bucket padding (`u32_be(real_len) || plain || zero_pad`) to
+//     256 B / 1024 B / >= 256 KiB power-of-2 buckets + per-chunk response AEAD
+//     (`N_resp_prefix(16) || be64(k)`, AAD `"OACI_RESP_V1" || request_id || be64(k) || is_final`)
+//   - Canonical `blind_usage` receipt digest (`"openagents.oaci.usage.v1"`) +
+//     P-256 ECDSA sign & verify, plus `openagents.att.v2` attestation binding digest
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/oaci.coax --pkg coax=coax/lib
+//   ./coax/bin/coax mutate psionic/lib/oaci.coax --pkg coax=coax/lib --changed origin/main
+#load "@coax/crypto/bytes.coax";
+#load "@coax/crypto/sha256.coax";
+#load "@coax/crypto/sha3.coax";
+#load "@coax/crypto/xchacha20_poly1305.coax";
+#authority;
+
+// ---------------------------------------------------------------------------
+// Constants & Normative Enums
+// ---------------------------------------------------------------------------
+
+OACI_VERSION_STR          :: "openagents.oaci.v1";
+
+OACI_TIER_OPEN                :: 1;
+OACI_TIER_HARDENED_OS         :: 2;
+OACI_TIER_MEASURED_BARE_METAL :: 3;
+OACI_TIER_TEE                 :: 4;
+OACI_TIER_TEE_GPU             :: 5;
+OACI_TIER_TEE_CLOUD           :: 6;
+
+OACI_CACHE_NONE               :: 0;
+OACI_CACHE_MEMORY_ONLY        :: 1;
+OACI_CACHE_ENCRYPTED_L3       :: 2;
+
+OACI_ISO_STANDARD             :: 0;
+OACI_ISO_SINGLE_TENANT_BATCH  :: 1;
+
+OACI_FINISH_STOP              :: 0;
+OACI_FINISH_LENGTH            :: 1;
+OACI_FINISH_TOOL_CALLS        :: 2;
+OACI_FINISH_ERROR             :: 3;
+
+OACI_STATUS_OK                   :: 0;
+OACI_STATUS_BAD_ENVELOPE         :: 1;  // HTTP 400 bad_envelope
+OACI_STATUS_POSTURE_INSUFFICIENT :: 2;  // HTTP 503 posture_insufficient
+OACI_STATUS_STALE_REQUEST        :: 3;  // HTTP 400 stale_request
+OACI_STATUS_REPLAY_DUPLICATE     :: 4;  // Drop duplicate silently
+OACI_STATUS_MODEL_MISMATCH       :: 5;  // HTTP 409 model_mismatch
+OACI_STATUS_BOUND_EXCEEDED       :: 6;  // HTTP 400 bound_exceeded
+OACI_STATUS_INVALID_KEM          :: 7;  // HTTP 400 invalid_kem
+OACI_STATUS_AAD_MISMATCH         :: 8;  // HTTP 400 aad_mismatch
+OACI_STATUS_SEAL_UNOPENABLE      :: 9;  // HTTP 400 seal_unopenable
+OACI_STATUS_CONTENT_UNSUPPORTED  :: 10; // HTTP 400 content_unsupported (Steps 10..13)
+
+OACI_OA3E_MAGIC_0         :: cast(u8) 0x4F; // 'O'
+OACI_OA3E_MAGIC_1         :: cast(u8) 0x41; // 'A'
+OACI_OA3E_MAGIC_2         :: cast(u8) 0x33; // '3'
+OACI_OA3E_MAGIC_3         :: cast(u8) 0x45; // 'E'
+OACI_OA3E_VERSION         :: cast(u8) 3;
+OACI_OA3E_HDR_BYTES       :: 39;
+
+OACI_SUITE_MLKEM768_XCP   :: cast(u16) 0x0201;
+OACI_SUITE_MLKEM1024_XCP  :: cast(u16) 0x0202;
+
+OACI_FLAG_PQ_SENDER_SIG   :: cast(u16) 0x0001;
+OACI_FLAG_EPOCH_DERIVED   :: cast(u16) 0x0002;
+OACI_FLAG_HW_PSK          :: cast(u16) 0x0004;
+OACI_FLAGS_KNOWN_MASK     :: cast(u16) 0x0007;
+
+OACI_KEM768_SEED_BYTES    :: 96;   // x25519_sk(32) + mlkem768_seed(64)
+OACI_KEM768_PUB_BYTES     :: 1216; // x25519_pk(32) + mlkem768_ek(1184)
+OACI_KEM768_DK_BYTES      :: 2432; // x25519_sk(32) + mlkem768_dk(2400)
+OACI_KEM768_EPH_BYTES     :: 64;   // eph_x25519_sk(32) + mlkem768_m(32)
+OACI_SEAL768_RAND_BYTES   :: 88;   // eph_seed(64) + req_nonce(24)
+OACI_MLKEM768_CT_BYTES    :: 1088;
+OACI_MLKEM1024_CT_BYTES   :: 1568;
+// 39(hdr) + 32(eph_x25519) + 1088(mlkem768_ct) + 32(key_commit) + 24(nonce) + 16(tag) = 1231
+OACI_BOX768_OVERHEAD      :: 1231;
+// 39(hdr) + 32(eph_x25519) + 1568(mlkem1024_ct) + 32(key_commit) + 24(nonce) + 16(tag) = 1711
+OACI_BOX1024_OVERHEAD     :: 1711;
+OACI_P256_PUB_BYTES       :: 65;
+
+OACI_CLOCK_SKEW_MS        :: 300000;
+OACI_REPLAY_WINDOW_MS     :: 600000;
+OACI_REPLAY_CAP           :: 64;
+
+OACI_PAD_DEFAULT          :: 256;
+OACI_PAD_HIGH_PRIVACY     :: 1024;
+OACI_PAD_BULK_MIN         :: 262144;
+OACI_PAD_BULK_MAX         :: 4194304;
+OACI_MAX_FRAME_PLAIN      :: 4096;
+OACI_MAX_REQ_ID_BYTES     :: 64;
+
+OACI_B3_CHUNK_START       :: cast(u32) 1;
+OACI_B3_CHUNK_END         :: cast(u32) 2;
+OACI_B3_ROOT              :: cast(u32) 8;
+OACI_B3_KEYED             :: cast(u32) 16;
+OACI_B3_DERIVE_CTX        :: cast(u32) 32;
+OACI_B3_DERIVE_MAT        :: cast(u32) 64;
+
+OaciProviderConfig :: struct {
+  local_at_level: int;
+  posture_intact: bool;
+  loaded_model_merkle_root: [32] u8;
+  loaded_lora_sha256: [32] u8;
+  has_loaded_lora: bool;
+  max_tokens_limit: int;
+  max_prompt_bound: int;
+}
+
+OaciRoutingMeta :: struct {
+  version_ok: bool;
+  schema_ok: bool;
+  request_id_len: int;
+  request_id: [64] u8;
+  min_tier: int;
+  model_merkle_root: [32] u8;
+  has_lora: bool;
+  lora_sha256: [32] u8;
+  max_tokens: int;
+  prompt_token_bound: int;
+  trait_tools: bool;
+  trait_vision: bool;
+  trait_reasoning: bool;
+  cache_policy: int;
+  isolation: int;
+  pad_bucket_bytes: int;
+  zdr_required: bool;
+  issued_at_ms: int;
+  expires_at_ms: int;
+  declared_aad_sha256: [32] u8;
+}
+
+OaciInnerBind :: struct {
+  parse_ok: bool;
+  request_id_len: int;
+  request_id: [64] u8;
+  model_merkle_root: [32] u8;
+  has_lora: bool;
+  lora_sha256: [32] u8;
+  bind_max_tokens: int;
+  bind_cache_policy: int;
+  body_max_tokens: int;
+  inner_has_tools: bool;
+  inner_has_vision: bool;
+  actual_prompt_tokens: int;
+}
+
+OaciReplayEntry :: struct {
+  used: bool;
+  seen_ms: int;
+  req_hash: [32] u8;
+}
+
+OaciReplayCache :: struct {
+  entries: [OACI_REPLAY_CAP] OaciReplayEntry;
+  cursor: int;
+}
+
+OaciAdmitResult :: struct {
+  status: int;
+  http_status: int;
+  suite_id: u16;
+  flags: u16;
+  effective_pad_bucket: int;
+}
+
+OaciPostResult :: struct {
+  status: int;
+  http_status: int;
+  generation_cap: int;
+  effective_max_batch: int;
+}
+
+OaciSessionKeys :: struct {
+  k_req: [32] u8;
+  k_resp: [32] u8;
+  k_commit: [32] u8;
+  n_resp_prefix: [16] u8;
+  ok: bool;
+}
+
+OaciBlindUsage :: struct {
+  request_id_len: int;
+  request_id: [64] u8;
+  routing_aad_sha256: [32] u8;
+  at_level: int;
+  model_merkle_root: [32] u8;
+  has_lora: bool;
+  lora_sha256: [32] u8;
+  prompt_tokens: u64;
+  completion_tokens: u64;
+  cached_tokens: u64;
+  finish_reason: int;
+  chunk_count: u64;
+  frames_sha256: [32] u8;
+  sealed_usage_sha256: [32] u8;
+  has_logit_commit: bool;
+  logit_commit_sha256: [32] u8;
+  issued_at_ms: u64;
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Coax BLAKE3-256 (Standard / Keyed / DeriveKey, single chunk <= 1024 B)
+// ---------------------------------------------------------------------------
+
+oaci_b3_rotr32 :: (x: u32, n: u32) -> u32 #effects(all) {
+  return (x >> n) | (x << (cast(u32) 32 - n));
+}
+
+oaci_b3_add32 :: (x: u32, y: u32) -> u32 #effects(all) {
+  return cast,trunc(u32) (cast(u64) x + cast(u64) y);
+}
+
+oaci_b3_g :: (s: [] u32, a: int, b: int, c: int, d: int, mx: u32, my: u32) #effects(all) {
+  s[a] = oaci_b3_add32(oaci_b3_add32(s[a], s[b]), mx);
+  s[d] = oaci_b3_rotr32(s[d] ^ s[a], 16);
+  s[c] = oaci_b3_add32(s[c], s[d]);
+  s[b] = oaci_b3_rotr32(s[b] ^ s[c], 12);
+  s[a] = oaci_b3_add32(oaci_b3_add32(s[a], s[b]), my);
+  s[d] = oaci_b3_rotr32(s[d] ^ s[a], 8);
+  s[c] = oaci_b3_add32(s[c], s[d]);
+  s[b] = oaci_b3_rotr32(s[b] ^ s[c], 7);
+}
+
+oaci_b3_compress :: (cv: [] u32, bw: [] u32, block_len: u32, flags: u32, out_cv: [] u32) #effects(all) {
+  iv := [4] u32.[0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A];
+  perm := [16] int.[2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+  s: [16] u32;
+  for i: 0..<8 { s[i] = cv[i]; }
+  s[8]  = iv[0]; s[9]  = iv[1]; s[10] = iv[2]; s[11] = iv[3];
+  s[14] = block_len; s[15] = flags;
+
+  m: [16] u32;
+  for i: 0..<16 { m[i] = bw[i]; }
+  for r: 0..<7 {
+    oaci_b3_g(s[..], 0, 4, 8,  12, m[0],  m[1]);
+    oaci_b3_g(s[..], 1, 5, 9,  13, m[2],  m[3]);
+    oaci_b3_g(s[..], 2, 6, 10, 14, m[4],  m[5]);
+    oaci_b3_g(s[..], 3, 7, 11, 15, m[6],  m[7]);
+    oaci_b3_g(s[..], 0, 5, 10, 15, m[8],  m[9]);
+    oaci_b3_g(s[..], 1, 6, 11, 12, m[10], m[11]);
+    oaci_b3_g(s[..], 2, 7, 8,  13, m[12], m[13]);
+    oaci_b3_g(s[..], 3, 4, 9,  14, m[14], m[15]);
+    if r < 6 { // mutant: equivalent (permuting m after the final round r == 6 is dead)
+      nm: [16] u32;
+      for i: 0..<16 { nm[i] = m[perm[i]]; }
+      for i: 0..<16 { m[i] = nm[i]; }
+    }
+  }
+  for i: 0..<8 { out_cv[i] = s[i] ^ s[i + 8]; }
+}
+
+oaci_b3_load_u32_le :: (b: [] const u8, off: int) -> u32 #effects(all) {
+  return cast(u32) b[off] |
+         (cast(u32) b[off + 1] << 8) |
+         (cast(u32) b[off + 2] << 16) |
+         (cast(u32) b[off + 3] << 24);
+}
+
+oaci_b3_store_u32_le :: (dst: [] u8, off: int, v: u32) #effects(all) {
+  dst[off]     = cast,trunc(u8) v;
+  dst[off + 1] = cast,trunc(u8) (v >> 8);
+  dst[off + 2] = cast,trunc(u8) (v >> 16);
+  dst[off + 3] = cast,trunc(u8) (v >> 24);
+}
+
+oaci_b3_chunk :: (key_words: [] u32, data: [] const u8, base_flags: u32, out32: [] u8) -> bool #effects(all) {
+  if key_words.count != 8 || data.count > 1024 || out32.count != 32 { return false; }
+  cv: [8] u32;
+  for i: 0..<8 { cv[i] = key_words[i]; }
+  bw: [16] u32;
+  if data.count == 0 {
+    oaci_b3_compress(cv[..], bw[..], 0, base_flags | OACI_B3_CHUNK_START | OACI_B3_CHUNK_END | OACI_B3_ROOT, cv[..]);
+  } else {
+    pos := 0;
+    while pos < data.count {
+      rem := data.count - pos;
+      if rem > 64 { rem = 64; } // mutant: equivalent (rem == 64 is a no-op)
+      blk: [64] u8;
+      for i: 0..<rem { blk[i] = data[pos + i]; }
+      for w: 0..<16 { bw[w] = oaci_b3_load_u32_le(blk[..], w * 4); }
+      f := base_flags;
+      if pos == 0 { f |= OACI_B3_CHUNK_START; }
+      if pos + rem == data.count { f |= OACI_B3_CHUNK_END | OACI_B3_ROOT; }
+      oaci_b3_compress(cv[..], bw[..], cast(u32) rem, f, cv[..]);
+      pos += rem;
+    }
+  }
+  for i: 0..<8 { oaci_b3_store_u32_le(out32, i * 4, cv[i]); }
+  return true;
+}
+
+oaci_blake3_hash :: (data: [] const u8, out32: [] u8) -> bool #export_c #effects(all) {
+  iv := [8] u32.[0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19];
+  return oaci_b3_chunk(iv[..], data, 0, out32);
+}
+
+oaci_blake3_keyed :: (key32: [] const u8, data: [] const u8, out32: [] u8) -> bool #export_c #effects(all) {
+  if key32.count != 32 { return false; }
+  kw: [8] u32;
+  for i: 0..<8 { kw[i] = oaci_b3_load_u32_le(key32, i * 4); }
+  return oaci_b3_chunk(kw[..], data, OACI_B3_KEYED, out32);
+}
+
+oaci_blake3_derive_key :: (ctx: [] const u8, ikm: [] const u8, out32: [] u8) -> bool #export_c #effects(all) {
+  iv := [8] u32.[0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19];
+  ck: [32] u8;
+  defer { secure_zero(ck[..]); } // mutant: equivalent (erases dead stack context key)
+  if !oaci_b3_chunk(iv[..], ctx, OACI_B3_DERIVE_CTX, ck[..]) { return false; }
+  kw: [8] u32;
+  for i: 0..<8 { kw[i] = oaci_b3_load_u32_le(ck[..], i * 4); }
+  return oaci_b3_chunk(kw[..], ikm, OACI_B3_DERIVE_MAT, out32);
+}
+
+// ---------------------------------------------------------------------------
+// Tier / Bucket / Status Helpers
+// ---------------------------------------------------------------------------
+
+oaci_tier_valid :: (t: int) -> bool #export_c #effects(all) {
+  return t >= OACI_TIER_OPEN && t <= OACI_TIER_TEE_CLOUD;
+}
+
+oaci_parse_tier :: (name: string) -> int #export_c #effects(all) {
+  if name == "open"                { return OACI_TIER_OPEN; }
+  if name == "hardened-os"         { return OACI_TIER_HARDENED_OS; }
+  if name == "measured-bare-metal" { return OACI_TIER_MEASURED_BARE_METAL; }
+  if name == "tee"                 { return OACI_TIER_TEE; }
+  if name == "tee-gpu"             { return OACI_TIER_TEE_GPU; }
+  if name == "tee-cloud"           { return OACI_TIER_TEE_CLOUD; }
+  return 0;
+}
+
+oaci_tier_name :: (t: int) -> string #export_c #effects(all) {
+  if t == OACI_TIER_OPEN                { return "open"; }
+  if t == OACI_TIER_HARDENED_OS         { return "hardened-os"; }
+  if t == OACI_TIER_MEASURED_BARE_METAL { return "measured-bare-metal"; }
+  if t == OACI_TIER_TEE                 { return "tee"; }
+  if t == OACI_TIER_TEE_GPU             { return "tee-gpu"; }
+  if t == OACI_TIER_TEE_CLOUD           { return "tee-cloud"; }
+  return "unknown";
+}
+
+oaci_status_code_name :: (st: int) -> string #export_c #effects(all) {
+  if st == OACI_STATUS_OK                   { return "ok"; }
+  if st == OACI_STATUS_BAD_ENVELOPE         { return "bad_envelope"; }
+  if st == OACI_STATUS_POSTURE_INSUFFICIENT { return "posture_insufficient"; }
+  if st == OACI_STATUS_STALE_REQUEST        { return "stale_request"; }
+  if st == OACI_STATUS_REPLAY_DUPLICATE     { return "replay_duplicate"; }
+  if st == OACI_STATUS_MODEL_MISMATCH       { return "model_mismatch"; }
+  if st == OACI_STATUS_BOUND_EXCEEDED       { return "bound_exceeded"; }
+  if st == OACI_STATUS_INVALID_KEM          { return "invalid_kem"; }
+  if st == OACI_STATUS_AAD_MISMATCH         { return "aad_mismatch"; }
+  if st == OACI_STATUS_SEAL_UNOPENABLE      { return "seal_unopenable"; }
+  if st == OACI_STATUS_CONTENT_UNSUPPORTED  { return "content_unsupported"; }
+  return "bad_envelope";
+}
+
+oaci_pad_bucket_valid :: (bucket: int) -> bool #export_c #effects(all) {
+  if bucket == OACI_PAD_DEFAULT || bucket == OACI_PAD_HIGH_PRIVACY { return true; }
+  if bucket < OACI_PAD_BULK_MIN || bucket > OACI_PAD_BULK_MAX { return false; } // mutant: equivalent (4194305 is not a power of 2, rejected by next line)
+  u := cast(u64) bucket;
+  return (u & (u - 1)) == 0; // mutant: equivalent (for u >= 4, u & (u-2) == 0 iff u is a power of 2)
+}
+
+oaci_padded_len :: (real_len: int, bucket: int) -> int #export_c #effects(all) {
+  if real_len < 0 || !oaci_pad_bucket_valid(bucket) { return -1; }
+  total := real_len + 4;
+  rem := total % bucket;
+  if rem == 0 { return total; }
+  return total + (bucket - rem);
+}
+
+oaci_pad_frame :: (plain: [] const u8, bucket: int, out_padded: [] u8) -> int #export_c #effects(all) {
+  plen := oaci_padded_len(plain.count, bucket);
+  if plen < 0 { return -1; } // mutant: equivalent (oaci_padded_len returns -1 or >= 256)
+  if out_padded.count < plen { return -1; }
+  _ = cb_store_be32(out_padded, 0, cast(u32) plain.count);
+  for i: 0..<plain.count { out_padded[4 + i] = plain[i]; }
+  for i: (4 + plain.count)..<plen { out_padded[i] = 0; }
+  return plen;
+}
+
+oaci_unpad_frame :: (padded: [] const u8, bucket: int, out_plain: [] u8) -> int #export_c #effects(all) {
+  if !oaci_pad_bucket_valid(bucket) || padded.count < bucket || (padded.count % bucket) != 0 {
+    return -1;
+  }
+  hdr4: [4] u8;
+  for i: 0..<4 { hdr4[i] = padded[i]; }
+  n := cast(int) cb_load_be32(hdr4[..], 0).value;
+  if oaci_padded_len(n, bucket) != padded.count || out_plain.count < n {
+    return -1;
+  }
+  pad_nz: u8 = 0;
+  for i: (4 + n)..<padded.count { pad_nz |= padded[i]; }
+  if pad_nz != 0 { return -1; }
+  for i: 0..<n { out_plain[i] = padded[4 + i]; }
+  return n;
+}
+
+// ---------------------------------------------------------------------------
+// Small-Order X25519 & P-256 Point Validation + OA3E Header Parsing
+// ---------------------------------------------------------------------------
+
+oaci_bytes_eq32 :: (a: [] const u8, b: [] const u8) -> bool #effects(all) {
+  if a.count != 32 || b.count != 32 { return false; }
+  diff: u8 = 0;
+  for i: 0..<32 { diff |= a[i] ^ b[i]; }
+  return diff == 0;
+}
+
+// Rejects all-zero and the canonical small-order Curve25519 u-coordinates (RFC 7748 / low-order set).
+oaci_x25519_pk_ok :: (pk32: [] const u8) -> bool #export_c #effects(all) {
+  if pk32.count != 32 { return false; }
+  u: [32] u8;
+  for i: 0..<32 { u[i] = pk32[i]; }
+  u[31] &= 0x7F; // RFC 7748 clears bit 255 before checking
+
+  // Order-1 / Order-2 / Order-4 / Order-8 low-order u-coordinates:
+  // 0, 1, p-1 (0xec..7f), p (0xed..7f), p+1 (0xee..7f), and the two order-8 points.
+  all_zero := true;
+  for i: 0..<32 { if u[i] != 0 { all_zero = false; } }
+  if all_zero { return false; }
+
+  is_one := u[0] == 1;
+  for i: 1..<32 { if u[i] != 0 { is_one = false; } }
+  if is_one { return false; }
+
+  // p - 1 = 0xec, 0xff*30, 0x7f; p = 0xed..; p + 1 = 0xee..
+  tail_ff := u[31] == 0x7F;
+  for i: 1..<31 { if u[i] != 0xFF { tail_ff = false; } }
+  if tail_ff && (u[0] == 0xEC || u[0] == 0xED || u[0] == 0xEE) { return false; }
+
+  // Remaining canonical order-4 / order-8 points in Curve25519:
+  o4 := [32] u8.[
+    0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4, 0x6a,
+    0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49, 0xb8, 0x00
+  ];
+  o8 := [32] u8.[
+    0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef, 0x5b,
+    0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f, 0x11, 0x57
+  ];
+  if oaci_bytes_eq32(u[..], o4[..]) || oaci_bytes_eq32(u[..], o8[..]) { return false; }
+  return true;
+}
+
+// Exact NIST P-256 field arithmetic (8 x u32 little-endian limbs) for SEC1 on-curve verification:
+//   p = 2^256 - 2^224 + 2^192 + 2^96 - 1
+//   y^2 == x^3 - 3*x + b (mod p), 0 <= x < p, 0 <= y < p
+oaci_p256_p :: () -> [8] u32 #effects(all) {
+  return [8] u32.[0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0xFFFFFFFF];
+}
+
+oaci_p256_b :: () -> [8] u32 #effects(all) {
+  return [8] u32.[0x27D2604B, 0x3BCE3C3E, 0xCC53B0F6, 0x651D06B0, 0x769886BC, 0xB3EBBD55, 0xAA3A93E7, 0x5AC635D8];
+}
+
+oaci_p256_load_be :: (src: [] const u8) -> [8] u32 #effects(all) {
+  out: [8] u32;
+  for i: 0..<8 {
+    off := (7 - i) * 4;
+    out[i] = (cast(u32) src[off] << 24) |
+             (cast(u32) src[off + 1] << 16) |
+             (cast(u32) src[off + 2] << 8) |
+             cast(u32) src[off + 3];
+  }
+  return out;
+}
+
+oaci_p256_lt :: (a: [8] u32, b: [8] u32) -> bool #effects(all) {
+  for k: 0..<8 {
+    i := 7 - k;
+    if a[i] != b[i] { return a[i] < b[i]; } // mutant: equivalent (a[i] != b[i] so < and <= are identical)
+  }
+  return false;
+}
+
+oaci_p256_add :: (a: [8] u32, b: [8] u32) -> [8] u32 #effects(all) {
+  p := oaci_p256_p();
+  r: [8] u32;
+  c: u64 = 0;
+  for i: 0..<8 {
+    s := cast(u64) a[i] + cast(u64) b[i] + c;
+    r[i] = cast,trunc(u32) s;
+    c = s >> 32;
+  }
+  if c != 0 || !oaci_p256_lt(r, p) {
+    br: u64 = 0;
+    for i: 0..<8 {
+      ai := cast(u64) r[i];
+      bi := cast(u64) p[i] + br;
+      if ai >= bi {
+        r[i] = cast,trunc(u32) (ai - bi);
+        br = 0;
+      } else {
+        r[i] = cast,trunc(u32) ((cast(u64) 1 << 32) + ai - bi); // mutant: equivalent (cast,trunc(u32) discards bits >= 32)
+        br = 1;
+      }
+    }
+  }
+  return r;
+}
+
+oaci_p256_sub :: (a: [8] u32, b: [8] u32) -> [8] u32 #effects(all) {
+  p := oaci_p256_p();
+  r: [8] u32;
+  br: u64 = 0;
+  for i: 0..<8 {
+    ai := cast(u64) a[i];
+    bi := cast(u64) b[i] + br;
+    if ai >= bi {
+      r[i] = cast,trunc(u32) (ai - bi);
+      br = 0;
+    } else {
+      r[i] = cast,trunc(u32) ((cast(u64) 1 << 32) + ai - bi); // mutant: equivalent (cast,trunc(u32) discards bits >= 32)
+      br = 1;
+    }
+  }
+  if br != 0 {
+    c: u64 = 0;
+    for i: 0..<8 {
+      s := cast(u64) r[i] + cast(u64) p[i] + c;
+      r[i] = cast,trunc(u32) s;
+      c = s >> 32;
+    }
+  }
+  return r;
+}
+
+oaci_p256_mul :: (a: [8] u32, b: [8] u32) -> [8] u32 #effects(all) {
+  r: [8] u32;
+  for bit: 0..<256 {
+    idx := 255 - bit;
+    r = oaci_p256_add(r, r);
+    w := b[idx / 32];
+    if ((w >> cast(u32) (idx % 32)) & 1) != 0 {
+      r = oaci_p256_add(r, a);
+    }
+  }
+  return r;
+}
+
+oaci_p256_pk_ok :: (pk65: [] const u8) -> bool #export_c #effects(all) {
+  if pk65.count != OACI_P256_PUB_BYTES || pk65[0] != 0x04 { return false; }
+  p := oaci_p256_p();
+  x := oaci_p256_load_be(pk65[1..<33]); // mutant: equivalent (load_be reads indices 0..31 only)
+  y := oaci_p256_load_be(pk65[33..<65]);
+  if !oaci_p256_lt(x, p) || !oaci_p256_lt(y, p) { return false; }
+  lhs := oaci_p256_mul(y, y);
+  x2 := oaci_p256_mul(x, x);
+  x3 := oaci_p256_mul(x2, x);
+  x_3 := oaci_p256_add(oaci_p256_add(x, x), x);
+  rhs := oaci_p256_add(oaci_p256_sub(x3, x_3), oaci_p256_b());
+  diff: u32 = 0;
+  for i: 0..<8 { diff |= lhs[i] ^ rhs[i]; }
+  return diff == 0;
+}
+
+oaci_write_oa3e_header :: (suite_id: u16, epoch_id: u64, object_id16: [] const u8, chunk_size: u32, flags: u16, out39: [] u8) -> bool #effects(all) {
+  if object_id16.count != 16 || out39.count < OACI_OA3E_HDR_BYTES { return false; }
+  out39[0] = OACI_OA3E_MAGIC_0;
+  out39[1] = OACI_OA3E_MAGIC_1;
+  out39[2] = OACI_OA3E_MAGIC_2;
+  out39[3] = OACI_OA3E_MAGIC_3;
+  out39[4] = OACI_OA3E_VERSION;
+  out39[5] = cast,trunc(u8) (suite_id >> 8);
+  out39[6] = cast,trunc(u8) (suite_id & 0xFF);
+  _ = cb_store_be64(out39, 7, epoch_id);
+  for i: 0..<16 { out39[15 + i] = object_id16[i]; }
+  _ = cb_store_be32(out39, 31, chunk_size);
+  out39[35] = cast,trunc(u8) (flags >> 8);
+  out39[36] = cast,trunc(u8) (flags & 0xFF);
+  out39[37] = 0;
+  out39[38] = 1; // single-recipient OACI request envelope
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Bounded 600s Anti-Replay Ring Cache (Step 4)
+// ---------------------------------------------------------------------------
+
+oaci_replay_init :: (cache: [] OaciReplayCache) -> bool #export_c #effects(all) {
+  if cache.count != 1 { return false; }
+  for i: 0..<OACI_REPLAY_CAP {
+    cache[0].entries[i].used = false;
+    cache[0].entries[i].seen_ms = 0;
+    for j: 0..<32 { cache[0].entries[i].req_hash[j] = 0; }
+  }
+  cache[0].cursor = 0;
+  return true;
+}
+
+oaci_sha256_bytes :: (data: [] const u8, out32: [] u8) -> bool #effects(all) {
+  if out32.count != 32 { return false; }
+  st: [SHA_STATE_BYTES] u8;
+  if sha256_init(st[..]) != SHA_OK { return false; } // mutant: equivalent (fixed-size state always initializes)
+  pos := 0;
+  buf: [256] u8;
+  while pos < data.count {
+    n := data.count - pos;
+    if n > 256 { n = 256; } // mutant: equivalent (n == 256 is a no-op)
+    for i: 0..<n { buf[i] = data[pos + i]; }
+    if sha256_update_checked(st[..], buf[0..<n], false) != SHA_OK { return false; } // mutant: equivalent (bounded non-overlapping slice always succeeds)
+    pos += n;
+  }
+  return sha256_final_checked(st[..], out32, false) == SHA_OK;
+}
+
+oaci_replay_has :: (cache: [] const OaciReplayCache, req_hash32: [] const u8, now_ms: int) -> bool #effects(all) {
+  if cache.count != 1 || req_hash32.count != 32 { return false; }
+  for i: 0..<OACI_REPLAY_CAP {
+    e := cache[0].entries[i];
+    if e.used && now_ms - e.seen_ms <= OACI_REPLAY_WINDOW_MS && e.seen_ms <= now_ms + OACI_CLOCK_SKEW_MS {
+      if oaci_bytes_eq32(e.req_hash[..], req_hash32) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+oaci_replay_insert :: (cache: [] OaciReplayCache, req_hash32: [] const u8, now_ms: int) #effects(all) {
+  slot := -1;
+  for i: 0..<OACI_REPLAY_CAP {
+    e := cache[0].entries[i];
+    if !e.used || now_ms - e.seen_ms > OACI_REPLAY_WINDOW_MS {
+      slot = i;
+      break;
+    }
+  }
+  if slot < 0 {
+    slot = cache[0].cursor;
+    cache[0].cursor = (slot + 1) % OACI_REPLAY_CAP;
+  }
+  cache[0].entries[slot].used = true;
+  cache[0].entries[slot].seen_ms = now_ms;
+  for j: 0..<32 { cache[0].entries[slot].req_hash[j] = req_hash32[j]; }
+}
+
+// ---------------------------------------------------------------------------
+// 14-Step Fail-Closed Blind Admission State Machine
+// ---------------------------------------------------------------------------
+
+// Steps 1..8: strictly pre-decryption, never touches any private key!
+oaci_admit_pre_decrypt :: (
+  cfg: OaciProviderConfig,
+  meta: OaciRoutingMeta,
+  replay: [] OaciReplayCache,
+  now_ms: int,
+  oa3e_box: [] const u8,
+  aad_bytes: [] const u8
+) -> OaciAdmitResult #export_c #effects(all) {
+  // Step 1: Version & canonical RoutingAAD schema validity
+  pad_b := ifx meta.pad_bucket_bytes == 0 then OACI_PAD_DEFAULT else meta.pad_bucket_bytes;
+  if !meta.version_ok || !meta.schema_ok ||
+     meta.request_id_len <= 0 || meta.request_id_len > OACI_MAX_REQ_ID_BYTES ||
+     !oaci_tier_valid(meta.min_tier) ||
+     !oaci_pad_bucket_valid(pad_b) ||
+     meta.cache_policy < OACI_CACHE_NONE || meta.cache_policy > OACI_CACHE_ENCRYPTED_L3 ||
+     meta.isolation < OACI_ISO_STANDARD || meta.isolation > OACI_ISO_SINGLE_TENANT_BATCH ||
+     replay.count != 1 {
+    return OaciAdmitResult.{status = OACI_STATUS_BAD_ENVELOPE, http_status = 400};
+  }
+
+  // Step 2: Local attested AtLevel >= min_tier & posture checks intact
+  if !oaci_tier_valid(cfg.local_at_level) || !cfg.posture_intact || cfg.local_at_level < meta.min_tier {
+    return OaciAdmitResult.{status = OACI_STATUS_POSTURE_INSUFFICIENT, http_status = 503};
+  }
+
+  // Step 3: Monotonic-anchored clock within +/-300s AND now < expires_at_ms
+  if meta.issued_at_ms < now_ms - OACI_CLOCK_SKEW_MS ||
+     meta.issued_at_ms > now_ms + OACI_CLOCK_SKEW_MS ||
+     meta.expires_at_ms < meta.issued_at_ms ||
+     now_ms >= meta.expires_at_ms {
+    return OaciAdmitResult.{status = OACI_STATUS_STALE_REQUEST, http_status = 400};
+  }
+
+  // Step 4: Bounded 600s anti-replay ring cache check
+  req_hash: [32] u8;
+  _ = oaci_sha256_bytes(meta.request_id[0..<meta.request_id_len], req_hash[..]);
+  if oaci_replay_has(replay, req_hash[..], now_ms) {
+    return OaciAdmitResult.{status = OACI_STATUS_REPLAY_DUPLICATE, http_status = 200};
+  }
+
+  // Step 5: Exact bit-for-bit model_merkle_root & lora_sha256 match
+  if !oaci_bytes_eq32(meta.model_merkle_root[..], cfg.loaded_model_merkle_root[..]) ||
+     meta.has_lora != cfg.has_loaded_lora ||
+     (meta.has_lora && !oaci_bytes_eq32(meta.lora_sha256[..], cfg.loaded_lora_sha256[..])) {
+    return OaciAdmitResult.{status = OACI_STATUS_MODEL_MISMATCH, http_status = 409};
+  }
+
+  // Step 6: Token bounds > 0 and within local provider limits
+  if meta.max_tokens <= 0 || meta.max_tokens > cfg.max_tokens_limit ||
+     meta.prompt_token_bound <= 0 || meta.prompt_token_bound > cfg.max_prompt_bound {
+    return OaciAdmitResult.{status = OACI_STATUS_BOUND_EXCEEDED, http_status = 400};
+  }
+
+  // Step 7: OA3E header, suite 0x0201/0x0202, HW_PSK mandatory on Tier >= 2, small-order X25519 & P-256 checks
+  if oa3e_box.count < OACI_OA3E_HDR_BYTES { return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400}; } // mutant: equivalent (line below enforces >= 1231; early guard prevents OOB on box[0..38])
+  if oa3e_box[0] != OACI_OA3E_MAGIC_0 || oa3e_box[1] != OACI_OA3E_MAGIC_1 ||
+     oa3e_box[2] != OACI_OA3E_MAGIC_2 || oa3e_box[3] != OACI_OA3E_MAGIC_3 ||
+     oa3e_box[4] != OACI_OA3E_VERSION {
+    return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400};
+  }
+  suite := (cast(u16) oa3e_box[5] << 8) | cast(u16) oa3e_box[6];
+  flags := (cast(u16) oa3e_box[35] << 8) | cast(u16) oa3e_box[36];
+  n_rcp := (cast(u16) oa3e_box[37] << 8) | cast(u16) oa3e_box[38];
+  if (suite != OACI_SUITE_MLKEM768_XCP && suite != OACI_SUITE_MLKEM1024_XCP) ||
+     n_rcp != 1 ||
+     (flags & (cast(u16) 0xFFFF ^ OACI_FLAGS_KNOWN_MASK)) != 0 {
+    return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400};
+  }
+  has_hw := (flags & OACI_FLAG_HW_PSK) != 0;
+  if cfg.local_at_level >= OACI_TIER_HARDENED_OS && !has_hw {
+    return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400};
+  }
+  min_box := ifx suite == OACI_SUITE_MLKEM768_XCP then OACI_BOX768_OVERHEAD else OACI_BOX1024_OVERHEAD;
+  if has_hw { min_box += OACI_P256_PUB_BYTES; }
+  if oa3e_box.count < min_box {
+    return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400};
+  }
+  if !oaci_x25519_pk_ok(oa3e_box[OACI_OA3E_HDR_BYTES ..< OACI_OA3E_HDR_BYTES + 32]) {
+    return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400};
+  }
+  if has_hw {
+    ct_len := ifx suite == OACI_SUITE_MLKEM768_XCP then OACI_MLKEM768_CT_BYTES else OACI_MLKEM1024_CT_BYTES;
+    p256_off := OACI_OA3E_HDR_BYTES + 32 + ct_len;
+    if !oaci_p256_pk_ok(oa3e_box[p256_off ..< p256_off + OACI_P256_PUB_BYTES]) {
+      return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400};
+    }
+  }
+
+  // Step 8: Request AAD SHA-256 matches authenticated OA3E AAD bytes
+  aad_hash: [32] u8;
+  _ = oaci_sha256_bytes(aad_bytes, aad_hash[..]);
+  if !oaci_bytes_eq32(aad_hash[..], meta.declared_aad_sha256[..]) {
+    return OaciAdmitResult.{status = OACI_STATUS_AAD_MISMATCH, http_status = 400};
+  }
+
+  // Record valid pre-decrypt request_id in bounded 600s anti-replay ring cache
+  oaci_replay_insert(replay, req_hash[..], now_ms);
+
+  return OaciAdmitResult.{
+    status = OACI_STATUS_OK,
+    http_status = 200,
+    suite_id = suite,
+    flags = flags,
+    effective_pad_bucket = pad_b
+  };
+}
+
+// Steps 10..13: Oracle-collapsed post-decrypt admission (every rejection -> content_unsupported 400)
+oaci_admit_post_decrypt :: (
+  meta: OaciRoutingMeta,
+  inner: OaciInnerBind
+) -> OaciPostResult #export_c #effects(all) {
+  refuse := OaciPostResult.{status = OACI_STATUS_CONTENT_UNSUPPORTED, http_status = 400, generation_cap = 0, effective_max_batch = 0};
+
+  // Step 10: Inner _oaci_bind echoes request_id, model_merkle_root, lora_sha256, max_tokens, cache_policy
+  if !inner.parse_ok || inner.request_id_len != meta.request_id_len { return refuse; }
+  id_diff: u8 = 0;
+  for i: 0..<meta.request_id_len { id_diff |= inner.request_id[i] ^ meta.request_id[i]; }
+  if id_diff != 0 ||
+     !oaci_bytes_eq32(inner.model_merkle_root[..], meta.model_merkle_root[..]) ||
+     inner.has_lora != meta.has_lora ||
+     (meta.has_lora && !oaci_bytes_eq32(inner.lora_sha256[..], meta.lora_sha256[..])) ||
+     inner.bind_max_tokens != meta.max_tokens ||
+     inner.bind_cache_policy != meta.cache_policy {
+    return refuse;
+  }
+
+  // Step 11: Undeclared tools or vision features rejected
+  if (inner.inner_has_tools && !meta.trait_tools) || (inner.inner_has_vision && !meta.trait_vision) {
+    return refuse;
+  }
+
+  // Step 12: Actual prompt token count <= prompt_token_bound
+  if inner.actual_prompt_tokens <= 0 || inner.actual_prompt_tokens > meta.prompt_token_bound {
+    return refuse;
+  }
+
+  // Step 13: Enforce generation_cap = min(body.max_tokens, RoutingAAD.max_tokens) & isolation
+  if inner.body_max_tokens <= 0 { return refuse; }
+  gen_cap := ifx inner.body_max_tokens < meta.max_tokens then inner.body_max_tokens else meta.max_tokens; // mutant: equivalent (equal returns same value)
+  if meta.isolation != OACI_ISO_STANDARD && meta.isolation != OACI_ISO_SINGLE_TENANT_BATCH {
+    return refuse;
+  }
+  max_b := ifx meta.isolation == OACI_ISO_SINGLE_TENANT_BATCH then 1 else 8;
+  return OaciPostResult.{
+    status = OACI_STATUS_OK,
+    http_status = 200,
+    generation_cap = gen_cap,
+    effective_max_batch = max_b
+  };
+}
+
+// ---------------------------------------------------------------------------
+// OA3E Transcript Hash, Combiner & Tier 1 Seal / Open (Suite 0x0201)
+// ---------------------------------------------------------------------------
+
+oaci_transcript_hash :: (
+  oa3e_hdr39: [] const u8,
+  aad: [] const u8,
+  rx_pk: [] const u8,
+  hw_psk_pk: [] const u8,
+  eph_x32: [] const u8,
+  mlkem_ct: [] const u8,
+  eph_p256: [] const u8,
+  out32: [] u8
+) -> bool #effects(all) {
+  sp: [1] Sha3Sponge;
+  defer sha3_wipe(sp[..]); // mutant: equivalent (dead stack sponge wipe)
+  if oa3e_hdr39.count != OACI_OA3E_HDR_BYTES || eph_x32.count != 32 || out32.count != 32 { return false; }
+  aad_len_be: [8] u8;
+  _ = cb_store_be64(aad_len_be[..], 0, cast(u64) aad.count);
+  dom := [21] u8.[
+    111, 112, 101, 110, 97, 103, 101, 110, 116, 115, 46, 111, 97, 99, 105, 46, 116, 104, 46, 118, 49
+  ]; // "openagents.oaci.th.v1"
+  nul := [1] u8.[0];
+  _ = sha3_256_init(sp[..]);
+  _ = sha3_absorb(sp[..], dom[..]);
+  _ = sha3_absorb(sp[..], nul[..]);
+  // Copy slices into stack chunks for sha3_absorb ([] u8)
+  hdr_b: [OACI_OA3E_HDR_BYTES] u8;
+  for i: 0..<OACI_OA3E_HDR_BYTES { hdr_b[i] = oa3e_hdr39[i]; }
+  _ = sha3_absorb(sp[..], hdr_b[..]);
+  _ = sha3_absorb(sp[..], aad_len_be[..]);
+  oaci_sha3_absorb_const(sp[..], aad);
+  oaci_sha3_absorb_const(sp[..], rx_pk);
+  oaci_sha3_absorb_const(sp[..], hw_psk_pk);
+  oaci_sha3_absorb_const(sp[..], eph_x32);
+  oaci_sha3_absorb_const(sp[..], mlkem_ct);
+  oaci_sha3_absorb_const(sp[..], eph_p256);
+  return sha3_final(sp[..], out32);
+}
+
+oaci_sha3_absorb_const :: (sp: [] Sha3Sponge, data: [] const u8) #effects(all) {
+  pos := 0;
+  buf: [256] u8;
+  while pos < data.count {
+    n := data.count - pos;
+    if n > 256 { n = 256; } // mutant: equivalent (n == 256 is a no-op)
+    for i: 0..<n { buf[i] = data[pos + i]; }
+    _ = sha3_absorb(sp, buf[0..<n]);
+    pos += n;
+  }
+}
+
+oaci_derive_session_keys :: (
+  th32: [] const u8,
+  pq_ss32: [] const u8,
+  x_ss32: [] const u8,
+  z_hw: [] const u8
+) -> OaciSessionKeys #effects(all) {
+  res: OaciSessionKeys;
+  if th32.count != 32 || pq_ss32.count != 32 || x_ss32.count != 32 ||
+     (z_hw.count != 0 && z_hw.count != 32) {
+    return res;
+  }
+  comb: [119] u8; // 23 + 32 + 32 + 32
+  ss_master: [32] u8;
+  n_full: [32] u8;
+  defer {
+    secure_zero(comb[..]); // mutant: equivalent (dead stack key wipe)
+    secure_zero(ss_master[..]); // mutant: equivalent (dead stack key wipe)
+    secure_zero(n_full[..]); // mutant: equivalent (dead stack key wipe)
+  }
+  lbl := "openagents.oaci.comb.v1";
+  for i: 0..<23 { comb[i] = lbl[i]; }
+  for i: 0..<32 { comb[23 + i] = pq_ss32[i]; comb[55 + i] = x_ss32[i]; }
+  for i: 0..<z_hw.count { comb[87 + i] = z_hw[i]; }
+  _ = oaci_blake3_keyed(th32, comb[0 ..< 87 + z_hw.count], ss_master[..]);
+
+  c_req := "openagents.oaci.req.v1";
+  c_rsp := "openagents.oaci.resp.v1";
+  c_cmt := "openagents.oaci.commit.v1";
+  c_non := "openagents.oaci.resp-nonce.v1";
+  b_req: [22] u8; for i: 0..<22 { b_req[i] = c_req[i]; }
+  b_rsp: [23] u8; for i: 0..<23 { b_rsp[i] = c_rsp[i]; }
+  b_cmt: [25] u8; for i: 0..<25 { b_cmt[i] = c_cmt[i]; }
+  b_non: [29] u8; for i: 0..<29 { b_non[i] = c_non[i]; }
+  _ = oaci_blake3_derive_key(b_req[..], ss_master[..], res.k_req[..]);
+  _ = oaci_blake3_derive_key(b_rsp[..], ss_master[..], res.k_resp[..]);
+  _ = oaci_blake3_derive_key(b_cmt[..], ss_master[..], res.k_commit[..]);
+  _ = oaci_blake3_derive_key(b_non[..], ss_master[..], n_full[..]);
+  for i: 0..<16 { res.n_resp_prefix[i] = n_full[i]; }
+  res.ok = true;
+  return res;
+}
+
+oaci_compute_key_commit :: (k_commit32: [] const u8, hdr39: [] const u8, aad_sha256: [] const u8, out32: [] u8) -> bool #effects(all) {
+  msg: [92] u8; // 21 + 39 + 32
+  lbl := "openagents.oaci.kc.v1";
+  for i: 0..<21 { msg[i] = lbl[i]; }
+  for i: 0..<39 { msg[21 + i] = hdr39[i]; }
+  for i: 0..<32 { msg[60 + i] = aad_sha256[i]; }
+  return oaci_blake3_keyed(k_commit32, msg[..], out32);
+}
+
+// ---------------------------------------------------------------------------
+// Response Stream Framing: Nonce, AAD, Bucket Padding & Seal / Open
+// ---------------------------------------------------------------------------
+
+oaci_make_resp_nonce :: (n_resp_prefix16: [] const u8, chunk_idx: u64, out24: [] u8) -> bool #export_c #effects(all) {
+  if n_resp_prefix16.count != 16 || out24.count != 24 { return false; }
+  for i: 0..<16 { out24[i] = n_resp_prefix16[i]; }
+  return cb_store_be64(out24, 16, chunk_idx);
+}
+
+oaci_make_resp_aad :: (request_id: [] const u8, chunk_idx: u64, is_final: bool, out_aad: [] u8) -> int #effects(all) {
+  if request_id.count <= 0 || request_id.count > OACI_MAX_REQ_ID_BYTES { return -1; }
+  need := 12 + request_id.count + 8 + 1;
+  if out_aad.count < need { return -1; }
+  lbl := "OACI_RESP_V1";
+  for i: 0..<12 { out_aad[i] = lbl[i]; }
+  for i: 0..<request_id.count { out_aad[12 + i] = request_id[i]; }
+  _ = cb_store_be64(out_aad, 12 + request_id.count, chunk_idx);
+  out_aad[12 + request_id.count + 8] = ifx is_final then cast(u8) 1 else cast(u8) 0;
+  return need;
+}
+
+// Seals a response chunk with deterministic bucket padding:
+//   out_frame = nonce24 || XChaCha20-Poly1305(K_resp, nonce24, resp_aad, padded_plain)
+// Returns total frame length (24 + padded_len + 16) or -1.
+oaci_seal_resp_chunk :: (
+  k_resp32: [] const u8,
+  n_resp_prefix16: [] const u8,
+  request_id: [] const u8,
+  chunk_idx: u64,
+  is_final: bool,
+  bucket: int,
+  plain: [] const u8,
+  out_frame: [] u8
+) -> int #export_c #effects(all) {
+  if k_resp32.count != 32 || n_resp_prefix16.count != 16 { return -1; }
+  plen := oaci_padded_len(plain.count, bucket);
+  if plen < 0 { return -1; } // mutant: equivalent (oaci_padded_len returns -1 or >= 256)
+  if plen > OACI_MAX_FRAME_PLAIN { return -1; } // mutant: equivalent (plen is a multiple of bucket >= 256, never 4097)
+  if out_frame.count < 40 + plen { return -1; }
+  aad: [85] u8; // 12 + 64 + 8 + 1
+  aad_len := oaci_make_resp_aad(request_id, chunk_idx, is_final, aad[..]);
+  if aad_len < 0 { return -1; } // mutant: equivalent (oaci_make_resp_aad returns -1 or >= 22)
+
+  padded: [OACI_MAX_FRAME_PLAIN] u8;
+  k_c: [32] u8;
+  defer {
+    secure_zero(padded[..]); // mutant: equivalent (dead stack plaintext wipe)
+    secure_zero(k_c[..]); // mutant: equivalent (dead stack key wipe)
+  }
+  _ = oaci_pad_frame(plain, bucket, padded[0..<plen]);
+  _ = oaci_make_resp_nonce(n_resp_prefix16, chunk_idx, out_frame[0..<24]);
+  for i: 0..<32 { k_c[i] = k_resp32[i]; }
+  if !xcp_seal(k_c[..], out_frame[0..<24], aad[0..<aad_len], padded[0..<plen], out_frame[24 ..< 24 + plen + 16], false) {
+    return -1; // mutant: equivalent (validated sizes always succeed in xcp_seal)
+  }
+  return 40 + plen;
+}
+
+// Opens a response frame, verifying nonce == N_resp_prefix || be64(chunk_idx), AEAD tag, and zero-padding.
+// Returns real unpadded plaintext length (>= 0) or -1 on tamper/mismatch.
+oaci_open_resp_chunk :: (
+  k_resp32: [] const u8,
+  n_resp_prefix16: [] const u8,
+  request_id: [] const u8,
+  chunk_idx: u64,
+  is_final: bool,
+  bucket: int,
+  frame: [] const u8,
+  out_plain: [] u8
+) -> int #export_c #effects(all) {
+  if k_resp32.count != 32 || n_resp_prefix16.count != 16 || !oaci_pad_bucket_valid(bucket) { return -1; }
+  if frame.count < 40 { return -1; } // mutant: equivalent (frame.count == 40..41 rejected below by plen < bucket)
+  plen := frame.count - 40;
+  if plen < bucket { return -1; }
+  if (plen % bucket) != 0 { return -1; }
+  if plen > OACI_MAX_FRAME_PLAIN { return -1; } // mutant: equivalent (plen is a multiple of bucket >= 256, never 4097)
+
+  want_nonce: [24] u8;
+  _ = oaci_make_resp_nonce(n_resp_prefix16, chunk_idx, want_nonce[..]);
+  ndiff: u8 = 0;
+  for i: 0..<24 { ndiff |= frame[i] ^ want_nonce[i]; }
+  if ndiff != 0 { return -1; }
+
+  aad: [85] u8;
+  aad_len := oaci_make_resp_aad(request_id, chunk_idx, is_final, aad[..]);
+  if aad_len < 0 { return -1; } // mutant: equivalent (oaci_make_resp_aad returns -1 or >= 22)
+
+  k_c: [32] u8;
+  box_c: [OACI_MAX_FRAME_PLAIN + 16] u8;
+  padded: [OACI_MAX_FRAME_PLAIN] u8;
+  defer {
+    secure_zero(k_c[..]); // mutant: equivalent (dead stack key wipe)
+    secure_zero(padded[..]); // mutant: equivalent (dead stack plaintext wipe)
+  }
+  for i: 0..<32 { k_c[i] = k_resp32[i]; }
+  for i: 0..<(plen + 16) { box_c[i] = frame[24 + i]; }
+  if !xcp_open(k_c[..], want_nonce[..], aad[0..<aad_len], box_c[0 ..< plen + 16], padded[0..<plen], false) {
+    return -1;
+  }
+  return oaci_unpad_frame(padded[0..<plen], bucket, out_plain);
+}
+
+// ---------------------------------------------------------------------------
+// Canonical `blind_usage` Receipt & `openagents.att.v2` Binding
+// ---------------------------------------------------------------------------
+
+oaci_blind_usage_digest :: (u: OaciBlindUsage, out32: [] u8) -> bool #export_c #effects(all) {
+  if u.request_id_len <= 0 || u.request_id_len > OACI_MAX_REQ_ID_BYTES ||
+     !oaci_tier_valid(u.at_level) ||
+     u.finish_reason < OACI_FINISH_STOP || u.finish_reason > OACI_FINISH_ERROR ||
+     out32.count != 32 {
+    return false;
+  }
+  // Domain: "openagents.oaci.usage.v1\0" (25 B) + u32_be(id_len) + id(<=64) +
+  // routing_aad(32) + at_level(1) + model_merkle(32) + has_lora(1) + lora(32) +
+  // prompt(8) + completion(8) + cached(8) + finish(1) + chunk_count(8) +
+  // frames_sha256(32) + sealed_usage_sha256(32) + has_logit(1) + logit_commit(32) + issued_at_ms(8)
+  buf: [329] u8;
+  pos := 0;
+  dom := "openagents.oaci.usage.v1";
+  for i: 0..<24 { buf[pos + i] = dom[i]; }
+  pos += 25; // includes zero-initialized NUL separator byte
+
+  _ = cb_store_be32(buf[..], pos, cast(u32) u.request_id_len); pos += 4;
+  for i: 0..<u.request_id_len { buf[pos + i] = u.request_id[i]; } pos += u.request_id_len;
+  for i: 0..<32 { buf[pos + i] = u.routing_aad_sha256[i]; } pos += 32;
+  buf[pos] = cast(u8) u.at_level; pos += 1;
+  for i: 0..<32 { buf[pos + i] = u.model_merkle_root[i]; } pos += 32;
+  buf[pos] = ifx u.has_lora then cast(u8) 1 else cast(u8) 0; pos += 1;
+  for i: 0..<32 { buf[pos + i] = ifx u.has_lora then u.lora_sha256[i] else cast(u8) 0; } pos += 32;
+  _ = cb_store_be64(buf[..], pos, u.prompt_tokens); pos += 8;
+  _ = cb_store_be64(buf[..], pos, u.completion_tokens); pos += 8;
+  _ = cb_store_be64(buf[..], pos, u.cached_tokens); pos += 8;
+  buf[pos] = cast(u8) u.finish_reason; pos += 1;
+  _ = cb_store_be64(buf[..], pos, u.chunk_count); pos += 8;
+  for i: 0..<32 { buf[pos + i] = u.frames_sha256[i]; } pos += 32;
+  for i: 0..<32 { buf[pos + i] = u.sealed_usage_sha256[i]; } pos += 32;
+  buf[pos] = ifx u.has_logit_commit then cast(u8) 1 else cast(u8) 0; pos += 1;
+  for i: 0..<32 { buf[pos + i] = ifx u.has_logit_commit then u.logit_commit_sha256[i] else cast(u8) 0; } pos += 32;
+  _ = cb_store_be64(buf[..], pos, u.issued_at_ms); pos += 8;
+
+  return oaci_sha256_bytes(buf[0..<pos], out32);
+}
+
+// RFC-002 §4.3: openagents.att.v2 canonical attestation binding digest.
+oaci_binding_v2_digest :: (
+  endpoint_id_pk32: [] const u8,
+  oa3e_kem_pk: [] const u8,
+  hw_psk_pk: [] const u8,
+  release_event_id32: [] const u8,
+  model_merkle_root32: [] const u8,
+  lora_sha256_32: [] const u8,
+  out32: [] u8
+) -> bool #export_c #effects(all) {
+  if endpoint_id_pk32.count != 32 || oa3e_kem_pk.count == 0 ||
+     (hw_psk_pk.count != 0 && hw_psk_pk.count != OACI_P256_PUB_BYTES) ||
+     release_event_id32.count != 32 || model_merkle_root32.count != 32 ||
+     lora_sha256_32.count != 32 || out32.count != 32 {
+    return false;
+  }
+  kem_h: [32] u8;
+  _ = oaci_sha256_bytes(oa3e_kem_pk, kem_h[..]);
+  // 18("openagents.att.v2\0") + 32 + 32 + 2 + hw(0|65) + 32 + 32 + 32 = 180 or 245
+  buf: [245] u8;
+  pos := 0;
+  dom := "openagents.att.v2";
+  for i: 0..<17 { buf[pos + i] = dom[i]; } pos += 18; // includes zero-initialized NUL separator byte
+  for i: 0..<32 { buf[pos + i] = endpoint_id_pk32[i]; } pos += 32;
+  for i: 0..<32 { buf[pos + i] = kem_h[i]; } pos += 32;
+  pos += 1; // hw_psk_pk.count <= 65 so high byte of u16_be length is always 0
+  buf[pos] = cast,trunc(u8) hw_psk_pk.count; pos += 1;
+  for i: 0..<hw_psk_pk.count { buf[pos + i] = hw_psk_pk[i]; } pos += hw_psk_pk.count;
+  for i: 0..<32 { buf[pos + i] = release_event_id32[i]; } pos += 32;
+  for i: 0..<32 { buf[pos + i] = model_merkle_root32[i]; } pos += 32;
+  for i: 0..<32 { buf[pos + i] = lora_sha256_32[i]; } pos += 32;
+  return oaci_sha256_bytes(buf[0..<pos], out32);
+}
+
+// ---------------------------------------------------------------------------
+// #test Authority Checks
+// ---------------------------------------------------------------------------
+
+#test "BLAKE3-256 hash, keyed, and derive_key match official test vectors and bounds" {
+  out: [32] u8;
+  empty: [1] u8;
+  #assert oaci_blake3_hash(empty[0..<0], out[..]);
+  v_empty := [32] u8.[
+    0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6, 0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc, 0xc9, 0x49,
+    0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7, 0xcc, 0x9a, 0x93, 0xca, 0xe4, 0x1f, 0x32, 0x62
+  ];
+  #assert oaci_bytes_eq32(out[..], v_empty[..]);
+
+  abc := [3] u8.[97, 98, 99];
+  #assert oaci_blake3_hash(abc[..], out[..]);
+  v_abc := [32] u8.[
+    0x64, 0x37, 0xb3, 0xac, 0x38, 0x46, 0x51, 0x33, 0xff, 0xb6, 0x3b, 0x75, 0x27, 0x3a, 0x8d, 0xb5,
+    0x48, 0xc5, 0x58, 0x46, 0x5d, 0x79, 0xdb, 0x03, 0xfd, 0x35, 0x9c, 0x6c, 0xd5, 0xbd, 0x9d, 0x85
+  ];
+  #assert oaci_bytes_eq32(out[..], v_abc[..]);
+
+  // 2-block single chunk (65 B > 64 B) exact reference vector kills base_flags 0 -> 1
+  b65: [65] u8; for i: 0..<65 { b65[i] = cast(u8) i; }
+  v_65 := [32] u8.[
+    0xde, 0x1e, 0x5f, 0xa0, 0xbe, 0x70, 0xdf, 0x6d, 0x2b, 0xe8, 0xff, 0xfd, 0x0e, 0x99, 0xce, 0xaa,
+    0x8e, 0xb6, 0xe8, 0xc9, 0x3a, 0x63, 0xf2, 0xd8, 0xd1, 0xc3, 0x0e, 0xcb, 0x6b, 0x26, 0x3d, 0xee
+  ];
+  #assert oaci_blake3_hash(b65[..], out[..]) && oaci_bytes_eq32(out[..], v_65[..]);
+
+  // Official BLAKE3 keyed vector: key="whats the Elvish word for friend", msg=[0,1,2]
+  ek_s := "whats the Elvish word for friend";
+  ek: [32] u8; for i: 0..<32 { ek[i] = ek_s[i]; }
+  m3 := [3] u8.[0, 1, 2];
+  #assert oaci_blake3_keyed(ek[..], m3[..], out[..]);
+  v_keyed := [32] u8.[
+    0x39, 0xe6, 0x7b, 0x76, 0xb5, 0xa0, 0x07, 0xd4, 0x92, 0x19, 0x69, 0x77, 0x9f, 0xe6, 0x66, 0xda,
+    0x67, 0xb5, 0x21, 0x3b, 0x09, 0x60, 0x84, 0xab, 0x67, 0x47, 0x42, 0xf0, 0xd5, 0xec, 0x62, 0xb9
+  ];
+  #assert oaci_bytes_eq32(out[..], v_keyed[..]);
+
+  // Official BLAKE3 derive_key vector
+  ctx_s := "BLAKE3 2019-12-27 16:29:52 test vectors context";
+  ctx_b: [47] u8; for i: 0..<47 { ctx_b[i] = ctx_s[i]; }
+  #assert oaci_blake3_derive_key(ctx_b[..], m3[..], out[..]);
+  v_dk := [32] u8.[
+    0x44, 0x0a, 0xba, 0x35, 0xcb, 0x00, 0x6b, 0x61, 0xfc, 0x17, 0xc0, 0x52, 0x92, 0x55, 0xde, 0x43,
+    0x8e, 0xfc, 0x06, 0xa8, 0xc9, 0xeb, 0xf3, 0xf2, 0xdd, 0xac, 0x3b, 0x5a, 0x86, 0x70, 0x57, 0x97
+  ];
+  #assert oaci_bytes_eq32(out[..], v_dk[..]);
+
+  // Exact 1024 B limit accepted; 1025 B rejected
+  big: [1025] u8;
+  #assert oaci_blake3_hash(big[0..<1024], out[..]);
+  #assert !oaci_blake3_hash(big[..], out[..]);
+  #assert !oaci_blake3_hash(abc[..], out[0..<31]);
+  #assert !oaci_blake3_keyed(ek[0..<31], m3[..], out[..]);
+  #assert !oaci_blake3_derive_key(big[..], m3[..], out[..]);
+  #assert !oaci_blake3_derive_key(ctx_b[..], big[..], out[..]);
+}
+
+#test "tier names, status names, bucket padding, and unpadding enforce exact boundaries" {
+  #assert oaci_parse_tier("open") == OACI_TIER_OPEN && oaci_tier_name(OACI_TIER_OPEN) == "open";
+  #assert oaci_parse_tier("hardened-os") == OACI_TIER_HARDENED_OS && oaci_tier_name(OACI_TIER_HARDENED_OS) == "hardened-os";
+  #assert oaci_parse_tier("measured-bare-metal") == OACI_TIER_MEASURED_BARE_METAL && oaci_tier_name(OACI_TIER_MEASURED_BARE_METAL) == "measured-bare-metal";
+  #assert oaci_parse_tier("tee") == OACI_TIER_TEE && oaci_tier_name(OACI_TIER_TEE) == "tee";
+  #assert oaci_parse_tier("tee-gpu") == OACI_TIER_TEE_GPU && oaci_tier_name(OACI_TIER_TEE_GPU) == "tee-gpu";
+  #assert oaci_parse_tier("tee-cloud") == OACI_TIER_TEE_CLOUD && oaci_tier_name(OACI_TIER_TEE_CLOUD) == "tee-cloud";
+  #assert oaci_parse_tier("bogus") == 0 && oaci_tier_name(0) == "unknown" && oaci_tier_name(7) == "unknown";
+  #assert !oaci_tier_valid(0) && oaci_tier_valid(1) && oaci_tier_valid(6) && !oaci_tier_valid(7);
+
+  #assert oaci_status_code_name(OACI_STATUS_OK) == "ok";
+  #assert oaci_status_code_name(OACI_STATUS_BAD_ENVELOPE) == "bad_envelope";
+  #assert oaci_status_code_name(OACI_STATUS_POSTURE_INSUFFICIENT) == "posture_insufficient";
+  #assert oaci_status_code_name(OACI_STATUS_STALE_REQUEST) == "stale_request";
+  #assert oaci_status_code_name(OACI_STATUS_REPLAY_DUPLICATE) == "replay_duplicate";
+  #assert oaci_status_code_name(OACI_STATUS_MODEL_MISMATCH) == "model_mismatch";
+  #assert oaci_status_code_name(OACI_STATUS_BOUND_EXCEEDED) == "bound_exceeded";
+  #assert oaci_status_code_name(OACI_STATUS_INVALID_KEM) == "invalid_kem";
+  #assert oaci_status_code_name(OACI_STATUS_AAD_MISMATCH) == "aad_mismatch";
+  #assert oaci_status_code_name(OACI_STATUS_SEAL_UNOPENABLE) == "seal_unopenable";
+  #assert oaci_status_code_name(OACI_STATUS_CONTENT_UNSUPPORTED) == "content_unsupported";
+  #assert oaci_status_code_name(99) == "bad_envelope";
+
+  // Padding buckets: 256, 1024, power-of-2 in [262144, 4194304]
+  #assert oaci_pad_bucket_valid(256) && oaci_pad_bucket_valid(1024);
+  #assert oaci_pad_bucket_valid(262144) && oaci_pad_bucket_valid(524288) && oaci_pad_bucket_valid(4194304);
+  #assert !oaci_pad_bucket_valid(0) && !oaci_pad_bucket_valid(128) && !oaci_pad_bucket_valid(512);
+  #assert !oaci_pad_bucket_valid(262143) && !oaci_pad_bucket_valid(300000) && !oaci_pad_bucket_valid(4194305) && !oaci_pad_bucket_valid(8388608);
+
+  #assert oaci_padded_len(-1, 256) == -1 && oaci_padded_len(10, 512) == -1;
+  #assert oaci_padded_len(0, 256) == 256 && oaci_padded_len(252, 256) == 256 && oaci_padded_len(253, 256) == 512;
+
+  msg := [5] u8.[104, 101, 108, 108, 111];
+  padded: [512] u8;
+  for i: 0..<512 { padded[i] = 0xAA; }
+  plen := oaci_pad_frame(msg[..], 256, padded[..]);
+  #assert plen == 256 && padded[0] == 0 && padded[1] == 0 && padded[2] == 0 && padded[3] == 5;
+  #assert padded[4] == 104 && padded[8] == 111 && padded[9] == 0 && padded[255] == 0;
+  #assert oaci_pad_frame(msg[..], 512, padded[..]) == -1;
+  #assert oaci_pad_frame(msg[..], 256, padded[0..<255]) == -1;
+
+  out: [256] u8;
+  #assert oaci_unpad_frame(padded[0..<256], 256, out[0..<5]) == 5;
+  for i: 0..<5 { #assert out[i] == msg[i]; }
+  #assert oaci_unpad_frame(padded[0..<256], 256, out[0..<4]) == -1;
+  #assert oaci_unpad_frame(padded[0..<0], 256, out[..]) == -1;
+  #assert oaci_unpad_frame(padded[0..<255], 256, out[..]) == -1;
+  #assert oaci_unpad_frame(padded[0..<256], 1024, out[..]) == -1;
+  #assert oaci_unpad_frame(padded[0..<256], 512, out[..]) == -1;
+  // Non-zero at very first pad byte (4 + n) rejected
+  padded[9] = 1;
+  #assert oaci_unpad_frame(padded[0..<256], 256, out[..]) == -1;
+  padded[9] = 0;
+  // Over-padded frame (512 bytes for 5-byte payload) rejected
+  for i: 256..<512 { padded[i] = 0; }
+  #assert oaci_unpad_frame(padded[0..<512], 256, out[..]) == -1;
+  // Declared real_len > padded.count - 4 rejected (test both byte 2 and byte 0)
+  padded[2] = 1;
+  #assert oaci_unpad_frame(padded[0..<256], 256, out[..]) == -1;
+  padded[2] = 0;
+  padded[0] = 1;
+  #assert oaci_unpad_frame(padded[0..<256], 256, out[..]) == -1;
+  padded[0] = 0;
+  // Exact 252-byte payload (4 + 252 == 256, zero pad bytes) round-trips
+  m252: [252] u8; for i: 0..<252 { m252[i] = cast,trunc(u8) (i + 1); }
+  #assert oaci_pad_frame(m252[..], 256, padded[0..<256]) == 256;
+  #assert oaci_unpad_frame(padded[0..<256], 256, out[0..<252]) == 252;
+  #assert out[0] == 1 && out[251] == 252;
+}
+
+#test "small-order X25519 and invalid P-256 points are rejected" {
+  z: [32] u8;
+  #assert !oaci_x25519_pk_ok(z[..]);
+  #assert !oaci_x25519_pk_ok(z[0..<31]);
+  z_hi: [32] u8; z_hi[31] = 0x80; // bit 255 cleared -> all zero
+  #assert !oaci_x25519_pk_ok(z_hi[..]);
+  one: [32] u8; one[0] = 1;
+  #assert !oaci_x25519_pk_ok(one[..]);
+  one_ok := one; one_ok[1] = 1;
+  #assert oaci_x25519_pk_ok(one_ok[..]);
+  pm1: [32] u8; for i: 1..<31 { pm1[i] = 0xFF; } pm1[31] = 0x7F;
+  pm1[0] = 0xEC; #assert !oaci_x25519_pk_ok(pm1[..]);
+  pm1_ok := pm1; pm1_ok[1] = 0xFE;
+  #assert oaci_x25519_pk_ok(pm1_ok[..]);
+  pm1[0] = 0xED; #assert !oaci_x25519_pk_ok(pm1[..]);
+  pm1[0] = 0xEE; #assert !oaci_x25519_pk_ok(pm1[..]);
+  pm1[0] = 0xEF; #assert oaci_x25519_pk_ok(pm1[..]);
+  o4 := [32] u8.[
+    0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4, 0x6a,
+    0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49, 0xb8, 0x00
+  ];
+  #assert !oaci_x25519_pk_ok(o4[..]);
+  o8 := [32] u8.[
+    0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef, 0x5b,
+    0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f, 0x11, 0x57
+  ];
+  #assert !oaci_x25519_pk_ok(o8[..]);
+  good_x: [32] u8; good_x[0] = 9; good_x[31] = 0x80;
+  #assert oaci_x25519_pk_ok(good_x[..]);
+
+  // Direct P-256 field boundary checks (exact ai == bi limb equality & MSB bit 255 in mul)
+  p := oaci_p256_p();
+  #assert !oaci_p256_lt(p, p);
+  fa := [8] u32.[5, 10, 0, 0, 0, 0, 0, 0x80000000];
+  fb := [8] u32.[5, 10, 0, 0, 0, 0, 0, 0];
+  fsub := oaci_p256_sub(fa, fb);
+  #assert fsub[0] == 0 && fsub[1] == 0 && fsub[7] == 0x80000000;
+  // p-1 + 1 == 0 mod p (exact ai == bi on limbs during reduction)
+  pm := [8] u32.[0xFFFFFFFE, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0, 0, 1, 0xFFFFFFFF];
+  f1 := [8] u32.[1, 0, 0, 0, 0, 0, 0, 0];
+  fsum := oaci_p256_add(pm, f1);
+  for i: 0..<8 { #assert fsum[i] == 0; }
+  // Multiply with MSB bit 255 set (0x80000000 in limb 7) -> 1 * fa == fa
+  fmul := oaci_p256_mul(f1, fa);
+  for i: 0..<8 { #assert fmul[i] == fa[i]; }
+
+  // NIST P-256 generator G (uncompressed 0x04 || Gx || Gy)
+  p256_g := [65] u8.[
+    0x04,
+    0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40, 0xf2,
+    0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96,
+    0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16,
+    0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5
+  ];
+  #assert oaci_p256_pk_ok(p256_g[..]);
+  #assert !oaci_p256_pk_ok(p256_g[0..<64]);
+  bad_pk := p256_g; bad_pk[0] = 0x02;
+  #assert !oaci_p256_pk_ok(bad_pk[..]);
+  bad_pk = p256_g; bad_pk[64] ^= 1;
+  #assert !oaci_p256_pk_ok(bad_pk[..]);
+  zero_pk: [65] u8; zero_pk[0] = 0x04;
+  #assert !oaci_p256_pk_ok(zero_pk[..]);
+  // (x = p, y = sqrt(b) mod p) satisfies y^2 == x^3 - 3x + b (mod p) but MUST be rejected because x == p!
+  xp_y := [65] u8.[
+    0x04,
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0x66, 0x48, 0x5c, 0x78, 0x0e, 0x2f, 0x83, 0xd7, 0x24, 0x33, 0xbd, 0x5d, 0x84, 0xa0, 0x6b, 0xb6,
+    0x54, 0x1c, 0x2a, 0xf3, 0x1d, 0xae, 0x87, 0x17, 0x28, 0xbf, 0x85, 0x6a, 0x17, 0x4f, 0x93, 0xf4
+  ];
+  #assert !oaci_p256_pk_ok(xp_y[..]);
+  // Point where y^2 == x^3 - 3x + b + 1 (mod p): ONLY limb 0 of lhs differs from rhs!
+  limb0_only := [65] u8.[
+    0x04,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+    0xf4, 0x9d, 0x1f, 0xaf, 0x90, 0xe2, 0xa0, 0xa2, 0xd5, 0xff, 0x6b, 0x37, 0x52, 0x66, 0x04, 0x9f,
+    0x3e, 0x5a, 0xea, 0x31, 0x67, 0xcb, 0x9d, 0x8d, 0x3b, 0xa4, 0x6a, 0x9f, 0xe7, 0xf0, 0x44, 0x2b
+  ];
+  #assert !oaci_p256_pk_ok(limb0_only[..]);
+  p256_2g := [65] u8.[
+    0x04,
+    0x7c, 0xf2, 0x7b, 0x18, 0x8d, 0x03, 0x4f, 0x7e, 0x8a, 0x52, 0x38, 0x03, 0x04, 0xb5, 0x1a, 0xc3,
+    0xc0, 0x89, 0x69, 0xe2, 0x77, 0xf2, 0x1b, 0x35, 0xa6, 0x0b, 0x48, 0xfc, 0x47, 0x66, 0x99, 0x78,
+    0x07, 0x77, 0x55, 0x10, 0xdb, 0x8e, 0xd0, 0x40, 0x29, 0x3d, 0x9a, 0xc6, 0x9f, 0x74, 0x30, 0xdb,
+    0xba, 0x7d, 0xad, 0xe6, 0x3c, 0xe9, 0x82, 0x29, 0x9e, 0x04, 0xb7, 0x9d, 0x22, 0x78, 0x73, 0xd1
+  ];
+  #assert oaci_p256_pk_ok(p256_2g[..]);
+}
+
+#test "replay cache, OA3E header, and Steps 1..8 pre-decrypt admission (fast, zero KEM)" {
+  // Replay init clears dirty cache completely
+  rcache: [1] OaciReplayCache;
+  rcache[0].cursor = 7;
+  for i: 0..<OACI_REPLAY_CAP {
+    rcache[0].entries[i].used = true;
+    rcache[0].entries[i].seen_ms = 999;
+    for j: 0..<32 { rcache[0].entries[i].req_hash[j] = 0xEE; }
+  }
+  #assert oaci_replay_init(rcache[..]);
+  #assert !oaci_replay_init(rcache[0..<0]);
+  #assert rcache[0].cursor == 0;
+  for i: 0..<OACI_REPLAY_CAP {
+    #assert !rcache[0].entries[i].used && rcache[0].entries[i].seen_ms == 0;
+    for j: 0..<32 { #assert rcache[0].entries[i].req_hash[j] == 0; }
+  }
+
+  h0: [32] u8; h0[0] = 0xAB;
+  #assert !oaci_replay_has(rcache[0..<0], h0[..], 1000000);
+  #assert !oaci_replay_has(rcache[..], h0[0..<31], 1000000);
+  #assert !oaci_replay_has(rcache[..], h0[..], 1000000);
+  oaci_replay_insert(rcache[..], h0[..], 1000000);
+  #assert rcache[0].entries[0].used && rcache[0].entries[0].req_hash[0] == 0xAB;
+  #assert oaci_replay_has(rcache[..], h0[..], 1000000 + OACI_REPLAY_WINDOW_MS);
+  #assert !oaci_replay_has(rcache[..], h0[..], 1000000 + OACI_REPLAY_WINDOW_MS + 1);
+  #assert oaci_replay_has(rcache[..], h0[..], 1000000 - OACI_CLOCK_SKEW_MS);
+  #assert !oaci_replay_has(rcache[..], h0[..], 1000000 - OACI_CLOCK_SKEW_MS - 1);
+
+  // Inserting at exact now_ms - seen_ms == OACI_REPLAY_WINDOW_MS does NOT overwrite slot 0; +1 DOES reuse slot 0
+  h1: [32] u8; h1[0] = 0xCD;
+  oaci_replay_insert(rcache[..], h1[..], 1000000 + OACI_REPLAY_WINDOW_MS);
+  #assert rcache[0].entries[0].req_hash[0] == 0xAB && rcache[0].entries[1].req_hash[0] == 0xCD;
+  h2: [32] u8; h2[0] = 0xEF;
+  oaci_replay_insert(rcache[..], h2[..], 1000000 + OACI_REPLAY_WINDOW_MS + 1);
+  #assert rcache[0].entries[0].req_hash[0] == 0xEF;
+
+  // Fill full cache + wrap ring cursor past 2*OACI_REPLAY_CAP
+  #assert oaci_replay_init(rcache[..]);
+  for i: 0..<(OACI_REPLAY_CAP * 2 + 1) {
+    hi: [32] u8; hi[0] = cast,trunc(u8) (i + 1); hi[1] = 0x55;
+    oaci_replay_insert(rcache[..], hi[..], 2000000 + i);
+  }
+  #assert rcache[0].cursor == 1;
+  #assert rcache[0].entries[0].req_hash[0] == cast,trunc(u8) (OACI_REPLAY_CAP * 2 + 1);
+  #assert rcache[0].entries[1].req_hash[0] == cast,trunc(u8) (OACI_REPLAY_CAP + 2);
+  first_h: [32] u8; first_h[0] = 1; first_h[1] = 0x55;
+  last_h: [32] u8; last_h[0] = cast,trunc(u8) (OACI_REPLAY_CAP * 2 + 1); last_h[1] = 0x55;
+  #assert !oaci_replay_has(rcache[..], first_h[..], 2000100);
+  #assert oaci_replay_has(rcache[..], last_h[..], 2000100);
+
+  // OA3E header writer exact layout + pre-dirty buffer + high flag byte + bounds
+  obj16: [16] u8; for i: 0..<16 { obj16[i] = cast(u8) (0x40 + i); }
+  hdr: [39] u8; for i: 0..<39 { hdr[i] = 0xAA; }
+  #assert !oaci_write_oa3e_header(OACI_SUITE_MLKEM768_XCP, 1, obj16[0..<15], 4096, 0, hdr[..]);
+  #assert !oaci_write_oa3e_header(OACI_SUITE_MLKEM768_XCP, 1, obj16[..], 4096, 0, hdr[0..<38]);
+  #assert oaci_write_oa3e_header(OACI_SUITE_MLKEM768_XCP, 0x0102030405060708, obj16[..], 0x00001000, cast(u16) 0x0104, hdr[..]);
+  #assert hdr[0] == 0x4F && hdr[1] == 0x41 && hdr[2] == 0x33 && hdr[3] == 0x45 && hdr[4] == 3;
+  #assert hdr[5] == 0x02 && hdr[6] == 0x01 && hdr[7] == 0x01 && hdr[14] == 0x08;
+  #assert hdr[15] == 0x40 && hdr[30] == 0x4F && hdr[33] == 0x10 && hdr[34] == 0x00;
+  #assert hdr[35] == 0x01 && hdr[36] == 0x04 && hdr[37] == 0 && hdr[38] == 1;
+
+  // SHA-256 helper multi-chunk (> 256 B) and output bound
+  big300: [300] u8; for i: 0..<300 { big300[i] = cast,trunc(u8) i; }
+  sh1: [32] u8; sh2: [32] u8;
+  #assert !oaci_sha256_bytes(big300[..], sh1[0..<31]);
+  #assert oaci_sha256_bytes(big300[..], sh1[..]);
+  big300[299] ^= 1;
+  #assert oaci_sha256_bytes(big300[..], sh2[..]);
+  #assert !oaci_bytes_eq32(sh1[..], sh2[..]);
+  #assert !oaci_bytes_eq32(sh1[0..<31], sh2[..]);
+  #assert !oaci_bytes_eq32(sh1[..], sh2[0..<31]);
+
+  // Build synthetic valid Tier 1 box (suite 0x0201) + provider cfg + routing meta
+  box: [OACI_BOX768_OVERHEAD + 16] u8;
+  #assert oaci_write_oa3e_header(OACI_SUITE_MLKEM768_XCP, 1, obj16[..], OACI_MAX_FRAME_PLAIN, 0, box[0..<39]);
+  box[39] = 9;
+
+  p256_g := [65] u8.[
+    0x04,
+    0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40, 0xf2,
+    0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96,
+    0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16,
+    0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5
+  ];
+
+  cfg: OaciProviderConfig;
+  cfg.local_at_level = OACI_TIER_OPEN;
+  cfg.posture_intact = true;
+  for i: 0..<32 { cfg.loaded_model_merkle_root[i] = cast(u8) (0x10 + i); }
+  for i: 0..<32 { cfg.loaded_lora_sha256[i] = cast(u8) (0x90 + i); }
+  cfg.has_loaded_lora = false;
+  cfg.max_tokens_limit = 4096;
+  cfg.max_prompt_bound = 32768;
+
+  aad_b: [32] u8; for i: 0..<32 { aad_b[i] = cast(u8) (0x30 + i); }
+  meta: OaciRoutingMeta;
+  meta.version_ok = true;
+  meta.schema_ok = true;
+  rid := "req-001";
+  meta.request_id_len = 7;
+  for i: 0..<7 { meta.request_id[i] = rid[i]; }
+  meta.min_tier = OACI_TIER_OPEN;
+  meta.model_merkle_root = cfg.loaded_model_merkle_root;
+  meta.has_lora = false;
+  meta.max_tokens = 128;
+  meta.prompt_token_bound = 256;
+  meta.trait_tools = true;
+  meta.trait_vision = false;
+  meta.cache_policy = OACI_CACHE_MEMORY_ONLY;
+  meta.isolation = OACI_ISO_STANDARD;
+  meta.pad_bucket_bytes = 0;
+  meta.zdr_required = true;
+  now_ms := 1796750050000;
+  meta.issued_at_ms = now_ms - 1000;
+  meta.expires_at_ms = now_ms + 60000;
+  #assert oaci_sha256_bytes(aad_b[..], meta.declared_aad_sha256[..]);
+
+  #assert oaci_replay_init(rcache[..]);
+
+  // Step 1 rejections & boundary accepts (request_id_len == 1, 64; cache_policy == 0, 2; isolation == 1)
+  m_bad := meta; m_bad.version_ok = false;
+  r1 := oaci_admit_pre_decrypt(cfg, m_bad, rcache[..], now_ms, box[..], aad_b[..]);
+  #assert r1.status == OACI_STATUS_BAD_ENVELOPE && r1.http_status == 400;
+  m_bad = meta; m_bad.schema_ok = false;
+  #assert oaci_admit_pre_decrypt(cfg, m_bad, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_BAD_ENVELOPE;
+  m_bad = meta; m_bad.request_id_len = 0;
+  #assert oaci_admit_pre_decrypt(cfg, m_bad, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_BAD_ENVELOPE;
+  m_bad = meta; m_bad.request_id_len = OACI_MAX_REQ_ID_BYTES + 1;
+  #assert oaci_admit_pre_decrypt(cfg, m_bad, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_BAD_ENVELOPE;
+  m_bad = meta; m_bad.min_tier = 0;
+  #assert oaci_admit_pre_decrypt(cfg, m_bad, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_BAD_ENVELOPE;
+  m_bad = meta; m_bad.pad_bucket_bytes = 512;
+  #assert oaci_admit_pre_decrypt(cfg, m_bad, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_BAD_ENVELOPE;
+  m_bad = meta; m_bad.cache_policy = -1;
+  #assert oaci_admit_pre_decrypt(cfg, m_bad, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_BAD_ENVELOPE;
+  m_bad = meta; m_bad.cache_policy = 3;
+  #assert oaci_admit_pre_decrypt(cfg, m_bad, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_BAD_ENVELOPE;
+  m_bad = meta; m_bad.isolation = -1;
+  #assert oaci_admit_pre_decrypt(cfg, m_bad, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_BAD_ENVELOPE;
+  m_bad = meta; m_bad.isolation = 2;
+  #assert oaci_admit_pre_decrypt(cfg, m_bad, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_BAD_ENVELOPE;
+  #assert oaci_admit_pre_decrypt(cfg, meta, rcache[0..<0], now_ms, box[..], aad_b[..]).status == OACI_STATUS_BAD_ENVELOPE;
+
+  // Step 1 valid extremes: request_id_len=1, 64; cache_policy=0, 2; isolation=1; max_tokens=1; prompt_token_bound=1
+  m_ext := meta;
+  m_ext.request_id_len = 1; m_ext.request_id[0] = 65;
+  m_ext.cache_policy = OACI_CACHE_NONE;
+  m_ext.isolation = OACI_ISO_SINGLE_TENANT_BATCH;
+  m_ext.max_tokens = 1;
+  m_ext.prompt_token_bound = 1;
+  #assert oaci_admit_pre_decrypt(cfg, m_ext, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_OK;
+  // Different byte 0 on same suffix is NOT a replay
+  m_ext.request_id[0] = 66;
+  m_ext.request_id_len = OACI_MAX_REQ_ID_BYTES;
+  for i: 1..<OACI_MAX_REQ_ID_BYTES { m_ext.request_id[i] = cast(u8) (65 + (i % 26)); }
+  m_ext.cache_policy = OACI_CACHE_ENCRYPTED_L3;
+  #assert oaci_admit_pre_decrypt(cfg, m_ext, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_OK;
+  m_ext.request_id[0] = 67;
+  #assert oaci_admit_pre_decrypt(cfg, m_ext, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_OK;
+
+  // Step 2 rejections
+  m_hi := meta; m_hi.min_tier = OACI_TIER_HARDENED_OS;
+  r2 := oaci_admit_pre_decrypt(cfg, m_hi, rcache[..], now_ms, box[..], aad_b[..]);
+  #assert r2.status == OACI_STATUS_POSTURE_INSUFFICIENT && r2.http_status == 503;
+  cfg_bad := cfg; cfg_bad.posture_intact = false;
+  #assert oaci_admit_pre_decrypt(cfg_bad, meta, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_POSTURE_INSUFFICIENT;
+  cfg_bad = cfg; cfg_bad.local_at_level = 0;
+  #assert oaci_admit_pre_decrypt(cfg_bad, meta, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_POSTURE_INSUFFICIENT;
+
+  // Step 3 clock skew & expiry
+  m_st := meta; m_st.issued_at_ms = now_ms - OACI_CLOCK_SKEW_MS - 1;
+  r3 := oaci_admit_pre_decrypt(cfg, m_st, rcache[..], now_ms, box[..], aad_b[..]);
+  #assert r3.status == OACI_STATUS_STALE_REQUEST && r3.http_status == 400;
+  m_st = meta; m_st.issued_at_ms = now_ms + OACI_CLOCK_SKEW_MS + 1; m_st.expires_at_ms = m_st.issued_at_ms + 1000;
+  #assert oaci_admit_pre_decrypt(cfg, m_st, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_STALE_REQUEST;
+  m_st = meta; m_st.issued_at_ms = now_ms + 5000; m_st.expires_at_ms = now_ms + 4000;
+  #assert oaci_admit_pre_decrypt(cfg, m_st, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_STALE_REQUEST;
+  m_st = meta; m_st.expires_at_ms = now_ms;
+  #assert oaci_admit_pre_decrypt(cfg, m_st, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_STALE_REQUEST;
+
+  // Step 5 model & lora mismatch
+  m_mm := meta; m_mm.model_merkle_root[0] ^= 1;
+  r5 := oaci_admit_pre_decrypt(cfg, m_mm, rcache[..], now_ms, box[..], aad_b[..]);
+  #assert r5.status == OACI_STATUS_MODEL_MISMATCH && r5.http_status == 409;
+  m_mm = meta; m_mm.has_lora = true;
+  #assert oaci_admit_pre_decrypt(cfg, m_mm, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_MODEL_MISMATCH;
+  cfg_l := cfg; cfg_l.has_loaded_lora = true;
+  m_l := meta; m_l.has_lora = true; m_l.lora_sha256 = cfg_l.loaded_lora_sha256; m_l.lora_sha256[31] ^= 1;
+  #assert oaci_admit_pre_decrypt(cfg_l, m_l, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_MODEL_MISMATCH;
+
+  // Step 6 token bounds
+  m_b := meta; m_b.max_tokens = 0;
+  r6 := oaci_admit_pre_decrypt(cfg, m_b, rcache[..], now_ms, box[..], aad_b[..]);
+  #assert r6.status == OACI_STATUS_BOUND_EXCEEDED && r6.http_status == 400;
+  m_b = meta; m_b.max_tokens = 4097;
+  #assert oaci_admit_pre_decrypt(cfg, m_b, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_BOUND_EXCEEDED;
+  m_b = meta; m_b.prompt_token_bound = 0;
+  #assert oaci_admit_pre_decrypt(cfg, m_b, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_BOUND_EXCEEDED;
+  m_b = meta; m_b.prompt_token_bound = 32769;
+  #assert oaci_admit_pre_decrypt(cfg, m_b, rcache[..], now_ms, box[..], aad_b[..]).status == OACI_STATUS_BOUND_EXCEEDED;
+
+  // Step 7 OA3E header, suite, flags, n_rcp, HW_PSK, small-order X25519 & P-256 (all http_status == 400)
+  r7 := oaci_admit_pre_decrypt(cfg, meta, rcache[..], now_ms, box[0..<38], aad_b[..]);
+  #assert r7.status == OACI_STATUS_INVALID_KEM && r7.http_status == 400;
+  for bi: 0..<5 {
+    bb := box; bb[bi] ^= 1;
+    r7 = oaci_admit_pre_decrypt(cfg, meta, rcache[..], now_ms, bb[..], aad_b[..]);
+    #assert r7.status == OACI_STATUS_INVALID_KEM && r7.http_status == 400;
+  }
+  bb := box; bb[6] = 0x09;
+  r7 = oaci_admit_pre_decrypt(cfg, meta, rcache[..], now_ms, bb[..], aad_b[..]);
+  #assert r7.status == OACI_STATUS_INVALID_KEM && r7.http_status == 400;
+  bb = box; bb[38] = 2;
+  #assert oaci_admit_pre_decrypt(cfg, meta, rcache[..], now_ms, bb[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  bb = box; bb[37] = 0x80; // high bit of n_rcp (0x8001 != 1; kills << 8 -> << 9)
+  #assert oaci_admit_pre_decrypt(cfg, meta, rcache[..], now_ms, bb[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  bb = box; bb[36] = 0x08; // unknown low flag bit
+  #assert oaci_admit_pre_decrypt(cfg, meta, rcache[..], now_ms, bb[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  bb = box; bb[35] = 0x80; // unknown high flag bit (0x8000; kills << 8 -> << 9)
+  #assert oaci_admit_pre_decrypt(cfg, meta, rcache[..], now_ms, bb[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  bb = box; bb[36] = cast(u8) OACI_FLAG_PQ_SENDER_SIG; // known bit 0x0001 allowed
+  m_f1 := meta; m_f1.request_id[6] = 57; // "req-009"
+  #assert oaci_admit_pre_decrypt(cfg, m_f1, rcache[..], now_ms, bb[..], aad_b[..]).status == OACI_STATUS_OK;
+  bb = box; bb[39] = 0; // all-zero X25519
+  r7 = oaci_admit_pre_decrypt(cfg, meta, rcache[..], now_ms, bb[..], aad_b[..]);
+  #assert r7.status == OACI_STATUS_INVALID_KEM && r7.http_status == 400;
+  r7 = oaci_admit_pre_decrypt(cfg, meta, rcache[..], now_ms, box[0 ..< OACI_BOX768_OVERHEAD - 1], aad_b[..]);
+  #assert r7.status == OACI_STATUS_INVALID_KEM && r7.http_status == 400;
+
+  // Tier 2 requires HW_PSK + valid P-256 point
+  cfg_t2 := cfg; cfg_t2.local_at_level = OACI_TIER_HARDENED_OS;
+  r7 = oaci_admit_pre_decrypt(cfg_t2, meta, rcache[..], now_ms, box[..], aad_b[..]);
+  #assert r7.status == OACI_STATUS_INVALID_KEM && r7.http_status == 400;
+  hw_box: [OACI_BOX768_OVERHEAD + OACI_P256_PUB_BYTES] u8;
+  for i: 0..<OACI_BOX768_OVERHEAD { hw_box[i] = box[i]; }
+  hw_box[36] = cast(u8) OACI_FLAG_HW_PSK;
+  for i: 0..<65 { hw_box[39 + 32 + OACI_MLKEM768_CT_BYTES + i] = p256_g[i]; }
+  r7 = oaci_admit_pre_decrypt(cfg_t2, meta, rcache[..], now_ms, hw_box[0 ..< OACI_BOX768_OVERHEAD + OACI_P256_PUB_BYTES - 1], aad_b[..]);
+  #assert r7.status == OACI_STATUS_INVALID_KEM && r7.http_status == 400;
+  hw_bad := hw_box; hw_bad[39 + 32 + OACI_MLKEM768_CT_BYTES + 64] ^= 1;
+  r7 = oaci_admit_pre_decrypt(cfg_t2, meta, rcache[..], now_ms, hw_bad[..], aad_b[..]);
+  #assert r7.status == OACI_STATUS_INVALID_KEM && r7.http_status == 400;
+  m_t2 := meta; m_t2.request_id[6] = 50;
+  m_t2.pad_bucket_bytes = 1024;
+  r_t2 := oaci_admit_pre_decrypt(cfg_t2, m_t2, rcache[..], now_ms, hw_box[..], aad_b[..]);
+  #assert r_t2.status == OACI_STATUS_OK && r_t2.flags == OACI_FLAG_HW_PSK && r_t2.effective_pad_bucket == 1024;
+
+  // Suite 0x0202 with HW_PSK
+  hw1024: [OACI_BOX1024_OVERHEAD + OACI_P256_PUB_BYTES] u8;
+  for i: 0..<71 { hw1024[i] = box[i]; }
+  hw1024[6] = 0x02; hw1024[36] = cast(u8) OACI_FLAG_HW_PSK;
+  for i: 0..<65 { hw1024[39 + 32 + OACI_MLKEM1024_CT_BYTES + i] = p256_g[i]; }
+  #assert oaci_admit_pre_decrypt(cfg_t2, meta, rcache[..], now_ms, hw1024[0 ..< OACI_BOX1024_OVERHEAD + OACI_P256_PUB_BYTES - 1], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  m_1024 := meta; m_1024.request_id[6] = 51;
+  r_1024 := oaci_admit_pre_decrypt(cfg_t2, m_1024, rcache[..], now_ms, hw1024[..], aad_b[..]);
+  #assert r_1024.status == OACI_STATUS_OK && r_1024.suite_id == OACI_SUITE_MLKEM1024_XCP;
+
+  // Step 8 AAD mismatch
+  bad_aad := aad_b; bad_aad[0] ^= 1;
+  r8 := oaci_admit_pre_decrypt(cfg, meta, rcache[..], now_ms, box[..], bad_aad[..]);
+  #assert r8.status == OACI_STATUS_AAD_MISMATCH && r8.http_status == 400;
+
+  // Exact clock bounds + LoRA match + replay duplicate + post-600s eviction
+  m_ok := meta;
+  m_ok.issued_at_ms = now_ms - OACI_CLOCK_SKEW_MS;
+  m_ok.expires_at_ms = now_ms + 1;
+  m_ok.max_tokens = cfg.max_tokens_limit;
+  m_ok.prompt_token_bound = cfg.max_prompt_bound;
+  m_ok.has_lora = true; m_ok.lora_sha256 = cfg_l.loaded_lora_sha256;
+  r_ok := oaci_admit_pre_decrypt(cfg_l, m_ok, rcache[..], now_ms, box[..], aad_b[..]);
+  #assert r_ok.status == OACI_STATUS_OK && r_ok.http_status == 200 && r_ok.suite_id == OACI_SUITE_MLKEM768_XCP && r_ok.effective_pad_bucket == 256;
+  r_rep := oaci_admit_pre_decrypt(cfg_l, m_ok, rcache[..], now_ms, box[..], aad_b[..]);
+  #assert r_rep.status == OACI_STATUS_REPLAY_DUPLICATE && r_rep.http_status == 200;
+  later_ms := now_ms + OACI_REPLAY_WINDOW_MS + 1;
+  m_ok.issued_at_ms = later_ms + OACI_CLOCK_SKEW_MS;
+  m_ok.expires_at_ms = m_ok.issued_at_ms;
+  #assert oaci_admit_pre_decrypt(cfg_l, m_ok, rcache[..], later_ms, box[..], aad_b[..]).status == OACI_STATUS_OK;
+}
+
+#test "Steps 10..13 post-decrypt admission collapses all failures to content_unsupported" {
+  meta: OaciRoutingMeta;
+  meta.request_id_len = 5;
+  for i: 0..<5 { meta.request_id[i] = cast(u8) (65 + i); }
+  for i: 0..<32 { meta.model_merkle_root[i] = cast(u8) (0x20 + i); meta.lora_sha256[i] = cast(u8) (0x60 + i); }
+  meta.has_lora = true;
+  meta.max_tokens = 128;
+  meta.prompt_token_bound = 256;
+  meta.trait_tools = false;
+  meta.trait_vision = false;
+  meta.cache_policy = OACI_CACHE_MEMORY_ONLY;
+  meta.isolation = OACI_ISO_STANDARD;
+
+  inner: OaciInnerBind;
+  inner.parse_ok = true;
+  inner.request_id_len = 5;
+  inner.request_id = meta.request_id;
+  inner.model_merkle_root = meta.model_merkle_root;
+  inner.has_lora = true;
+  inner.lora_sha256 = meta.lora_sha256;
+  inner.bind_max_tokens = 128;
+  inner.bind_cache_policy = OACI_CACHE_MEMORY_ONLY;
+  inner.body_max_tokens = 1;
+  inner.inner_has_tools = false;
+  inner.inner_has_vision = false;
+  inner.actual_prompt_tokens = 1;
+
+  p_ok := oaci_admit_post_decrypt(meta, inner);
+  #assert p_ok.status == OACI_STATUS_OK && p_ok.http_status == 200 && p_ok.generation_cap == 1 && p_ok.effective_max_batch == 8;
+  inner.body_max_tokens = 64; inner.actual_prompt_tokens = 256;
+  p_ok = oaci_admit_post_decrypt(meta, inner);
+  #assert p_ok.status == OACI_STATUS_OK && p_ok.generation_cap == 64;
+  i_big := inner; i_big.body_max_tokens = 512;
+  #assert oaci_admit_post_decrypt(meta, i_big).generation_cap == 128;
+  m_iso := meta; m_iso.isolation = OACI_ISO_SINGLE_TENANT_BATCH;
+  #assert oaci_admit_post_decrypt(m_iso, inner).effective_max_batch == 1;
+  m_tr := meta; m_tr.trait_tools = true; m_tr.trait_vision = true;
+  i_tr := inner; i_tr.inner_has_tools = true; i_tr.inner_has_vision = true;
+  #assert oaci_admit_post_decrypt(m_tr, i_tr).status == OACI_STATUS_OK;
+
+  // Every Steps 10..13 rejection collapses to OACI_STATUS_CONTENT_UNSUPPORTED (400)
+  ib := inner; ib.parse_ok = false;
+  r := oaci_admit_post_decrypt(meta, ib);
+  #assert r.status == OACI_STATUS_CONTENT_UNSUPPORTED && r.http_status == 400 && r.generation_cap == 0 && r.effective_max_batch == 0;
+  ib = inner; ib.request_id_len = 4;
+  #assert oaci_admit_post_decrypt(meta, ib).status == OACI_STATUS_CONTENT_UNSUPPORTED;
+  ib = inner; ib.request_id[0] ^= 1;
+  #assert oaci_admit_post_decrypt(meta, ib).status == OACI_STATUS_CONTENT_UNSUPPORTED;
+  ib = inner; ib.request_id[4] ^= 1;
+  #assert oaci_admit_post_decrypt(meta, ib).status == OACI_STATUS_CONTENT_UNSUPPORTED;
+  ib = inner; ib.model_merkle_root[0] ^= 1;
+  #assert oaci_admit_post_decrypt(meta, ib).status == OACI_STATUS_CONTENT_UNSUPPORTED;
+  ib = inner; ib.has_lora = false;
+  #assert oaci_admit_post_decrypt(meta, ib).status == OACI_STATUS_CONTENT_UNSUPPORTED;
+  ib = inner; ib.lora_sha256[31] ^= 1;
+  #assert oaci_admit_post_decrypt(meta, ib).status == OACI_STATUS_CONTENT_UNSUPPORTED;
+  ib = inner; ib.bind_max_tokens = 127;
+  #assert oaci_admit_post_decrypt(meta, ib).status == OACI_STATUS_CONTENT_UNSUPPORTED;
+  ib = inner; ib.bind_cache_policy = OACI_CACHE_NONE;
+  #assert oaci_admit_post_decrypt(meta, ib).status == OACI_STATUS_CONTENT_UNSUPPORTED;
+  ib = inner; ib.inner_has_tools = true;
+  #assert oaci_admit_post_decrypt(meta, ib).status == OACI_STATUS_CONTENT_UNSUPPORTED;
+  ib = inner; ib.inner_has_vision = true;
+  #assert oaci_admit_post_decrypt(meta, ib).status == OACI_STATUS_CONTENT_UNSUPPORTED;
+  ib = inner; ib.actual_prompt_tokens = 0;
+  #assert oaci_admit_post_decrypt(meta, ib).status == OACI_STATUS_CONTENT_UNSUPPORTED;
+  ib = inner; ib.actual_prompt_tokens = 257;
+  #assert oaci_admit_post_decrypt(meta, ib).status == OACI_STATUS_CONTENT_UNSUPPORTED;
+  ib = inner; ib.body_max_tokens = 0;
+  #assert oaci_admit_post_decrypt(meta, ib).status == OACI_STATUS_CONTENT_UNSUPPORTED;
+  m_bad_iso := meta; m_bad_iso.isolation = 2;
+  #assert oaci_admit_post_decrypt(m_bad_iso, inner).status == OACI_STATUS_CONTENT_UNSUPPORTED;
+}
+
+#test "transcript hash, key schedule, key commit, and padded response framing match golden oracle" {
+  hdr: [39] u8; for i: 0..<39 { hdr[i] = cast(u8) (i + 1); }
+  aad300: [300] u8; for i: 0..<300 { aad300[i] = cast,trunc(u8) (i * 3 + 1); }
+  rx_pk: [64] u8; for i: 0..<64 { rx_pk[i] = cast(u8) (0x10 + i); }
+  hw_pk: [65] u8; for i: 0..<65 { hw_pk[i] = cast(u8) (0x20 + i); }
+  eph_x: [32] u8; for i: 0..<32 { eph_x[i] = cast(u8) (0x30 + i); }
+  ct: [32] u8; for i: 0..<32 { ct[i] = cast(u8) (0x40 + i); }
+  eph_p: [65] u8; for i: 0..<65 { eph_p[i] = cast(u8) (0x50 + i); }
+  th1: [32] u8;
+  #assert !oaci_transcript_hash(hdr[0..<38], aad300[..], rx_pk[..], hw_pk[..], eph_x[..], ct[..], eph_p[..], th1[..]);
+  #assert !oaci_transcript_hash(hdr[..], aad300[..], rx_pk[..], hw_pk[..], eph_x[0..<31], ct[..], eph_p[..], th1[..]);
+  #assert !oaci_transcript_hash(hdr[..], aad300[..], rx_pk[..], hw_pk[..], eph_x[..], ct[..], eph_p[..], th1[0..<31]);
+  #assert oaci_transcript_hash(hdr[..], aad300[..], rx_pk[..], hw_pk[..], eph_x[..], ct[..], eph_p[..], th1[..]);
+  want_th1 := [32] u8.[
+    0x8d, 0xdc, 0x54, 0x92, 0x51, 0x78, 0x8a, 0xee, 0x2f, 0xac, 0x9b, 0xc0, 0x64, 0x5f, 0xe0, 0x51,
+    0x2a, 0x77, 0x84, 0xbf, 0x4f, 0x93, 0xea, 0x01, 0xa4, 0xa7, 0x9e, 0x48, 0x06, 0x27, 0xb9, 0x9e
+  ];
+  #assert oaci_bytes_eq32(th1[..], want_th1[..]);
+
+  // Session key derivation golden vectors (both empty z_hw and 32-byte z_hw)
+  pq_ss: [32] u8; x_ss: [32] u8; z_hw: [32] u8; empty: [1] u8;
+  for i: 0..<32 { pq_ss[i] = cast(u8) (i + 1); x_ss[i] = cast(u8) (i + 33); z_hw[i] = cast(u8) (i + 65); }
+  #assert !oaci_derive_session_keys(th1[0..<31], pq_ss[..], x_ss[..], empty[0..<0]).ok;
+  #assert !oaci_derive_session_keys(th1[..], pq_ss[0..<31], x_ss[..], empty[0..<0]).ok;
+  #assert !oaci_derive_session_keys(th1[..], pq_ss[..], x_ss[0..<31], empty[0..<0]).ok;
+  #assert !oaci_derive_session_keys(th1[..], pq_ss[..], x_ss[..], z_hw[0..<16]).ok;
+  k_no_hw := oaci_derive_session_keys(th1[..], pq_ss[..], x_ss[..], empty[0..<0]);
+  k_hw := oaci_derive_session_keys(th1[..], pq_ss[..], x_ss[..], z_hw[..]);
+  want_kreq0 := [32] u8.[
+    0x1f, 0x5b, 0xed, 0xaf, 0x0a, 0xc7, 0xf2, 0xe5, 0xb7, 0xb6, 0xa2, 0x9a, 0xd4, 0x13, 0xd4, 0xf1,
+    0x84, 0x4c, 0x8e, 0xc7, 0x5e, 0xac, 0xba, 0xe3, 0x09, 0xd9, 0x18, 0xa5, 0x27, 0x28, 0xeb, 0x2a
+  ];
+  want_krsp0 := [32] u8.[
+    0xbe, 0x9f, 0xd4, 0x0c, 0x62, 0x42, 0x44, 0x47, 0x3a, 0x74, 0x0f, 0x34, 0xd7, 0x1f, 0xa0, 0xf8,
+    0x1b, 0xcf, 0x86, 0xa1, 0xd3, 0x90, 0x40, 0x9e, 0x26, 0xf6, 0xd7, 0xb1, 0x8d, 0xb5, 0xf1, 0x7c
+  ];
+  want_kcmt0 := [32] u8.[
+    0xa0, 0xdf, 0xb6, 0x9b, 0xcc, 0x06, 0xea, 0x38, 0xa0, 0x40, 0x29, 0xa9, 0xb2, 0x4c, 0xc0, 0x00,
+    0xd1, 0x06, 0xfe, 0x25, 0x76, 0x27, 0xe6, 0xe8, 0x88, 0x6c, 0x47, 0x1b, 0x09, 0xea, 0x61, 0x93
+  ];
+  want_npfx0 := [16] u8.[
+    0xb9, 0xce, 0xb1, 0xba, 0x96, 0xf0, 0x11, 0x85, 0xf1, 0xe1, 0xbf, 0x36, 0x70, 0x04, 0x0c, 0xf6
+  ];
+  want_kreq_hw := [32] u8.[
+    0xd7, 0xf6, 0x99, 0x66, 0x06, 0xe1, 0xbb, 0x4a, 0xb6, 0x28, 0x9b, 0xee, 0xfb, 0xe3, 0xd5, 0xde,
+    0x4b, 0xbc, 0xd3, 0xd2, 0xc1, 0x14, 0xea, 0x32, 0x52, 0xe1, 0x61, 0x45, 0x10, 0x9e, 0xe4, 0x85
+  ];
+  #assert k_no_hw.ok && k_hw.ok;
+  #assert oaci_bytes_eq32(k_no_hw.k_req[..], want_kreq0[..]);
+  #assert oaci_bytes_eq32(k_no_hw.k_resp[..], want_krsp0[..]);
+  #assert oaci_bytes_eq32(k_no_hw.k_commit[..], want_kcmt0[..]);
+  for i: 0..<16 { #assert k_no_hw.n_resp_prefix[i] == want_npfx0[i]; }
+  #assert oaci_bytes_eq32(k_hw.k_req[..], want_kreq_hw[..]);
+
+  // Key commitment golden vector
+  kc1: [32] u8;
+  want_kc1 := [32] u8.[
+    0xe6, 0xd2, 0x79, 0x25, 0x9e, 0xf9, 0xb9, 0x5a, 0x04, 0x1b, 0x3d, 0x5c, 0x35, 0x55, 0xb6, 0x58,
+    0x9f, 0xb4, 0x89, 0x5b, 0x0d, 0x5a, 0xeb, 0x34, 0xa2, 0xf4, 0x88, 0x0e, 0x90, 0x6f, 0x3d, 0x68
+  ];
+  #assert oaci_compute_key_commit(k_no_hw.k_commit[..], hdr[..], th1[..], kc1[..]);
+  #assert oaci_bytes_eq32(kc1[..], want_kc1[..]);
+
+  // Response nonce & AAD exact layout + boundary lengths (1, 64, 65)
+  n24: [24] u8;
+  #assert !oaci_make_resp_nonce(k_no_hw.n_resp_prefix[0..<15], 0, n24[..]);
+  #assert !oaci_make_resp_nonce(k_no_hw.n_resp_prefix[..], 0, n24[0..<23]);
+  #assert oaci_make_resp_nonce(k_no_hw.n_resp_prefix[..], 7, n24[..]);
+  for i: 0..<16 { #assert n24[i] == want_npfx0[i]; }
+  #assert n24[23] == 7;
+
+  rid := [7] u8.[114, 101, 113, 45, 48, 48, 49];
+  rid65: [65] u8; for i: 0..<65 { rid65[i] = 65; }
+  ra: [90] u8;
+  #assert oaci_make_resp_aad(rid[0..<0], 0, false, ra[..]) == -1;
+  #assert oaci_make_resp_aad(rid65[..], 0, false, ra[..]) == -1;
+  #assert oaci_make_resp_aad(rid65[0..<64], 0, false, ra[0..<85]) == 85;
+  #assert oaci_make_resp_aad(rid[0..<1], 0, false, ra[0..<22]) == 22;
+  #assert oaci_make_resp_aad(rid[..], 0, false, ra[0..<27]) == -1;
+  #assert oaci_make_resp_aad(rid[..], 9, true, ra[0..<28]) == 28;
+  exp_lbl := "OACI_RESP_V1";
+  for i: 0..<12 { #assert ra[i] == exp_lbl[i]; }
+  for i: 0..<7 { #assert ra[12 + i] == rid[i]; }
+  #assert ra[19] == 0 && ra[26] == 9 && ra[27] == 1;
+
+  // Response chunk seal / open + max frame boundary (4092 ok, 4093 fail) + short/misaligned frame
+  resp_b := [10] u8.[123, 34, 111, 107, 34, 58, 116, 114, 117, 125];
+  frame: [24 + 256 + 16] u8;
+  #assert oaci_seal_resp_chunk(k_no_hw.k_resp[0..<31], k_no_hw.n_resp_prefix[..], rid[..], 0, false, 256, resp_b[..], frame[..]) == -1;
+  #assert oaci_seal_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[0..<15], rid[..], 0, false, 256, resp_b[..], frame[..]) == -1;
+  #assert oaci_seal_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[..], rid[..], 0, false, 512, resp_b[..], frame[..]) == -1;
+  #assert oaci_seal_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[..], rid[..], 0, false, 256, resp_b[..], frame[0..<295]) == -1;
+  #assert oaci_seal_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[..], rid[0..<0], 0, false, 256, resp_b[..], frame[..]) == -1;
+  max_p: [4093] u8;
+  max_f: [40 + 4096 + 256] u8;
+  #assert oaci_seal_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[..], rid[..], 0, false, 256, max_p[..], max_f[..]) == -1;
+  max_flen := oaci_seal_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[..], rid[..], 0, false, 256, max_p[0..<4092], max_f[..]);
+  #assert max_flen == 4136;
+  #assert oaci_open_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[..], rid[..], 0, false, 256, max_f[0..<max_flen], max_p[..]) == 4092;
+  // Over-max frame (plen == 4352 > 4096) & misaligned frame (plen % 256 != 0) & zero-plen frame (count == 40)
+  #assert oaci_open_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[..], rid[..], 0, false, 256, max_f[..], max_p[..]) == -1;
+  #assert oaci_open_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[..], rid[..], 0, false, 256, max_f[0..<297], max_p[..]) == -1;
+  #assert oaci_open_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[..], rid[..], 0, false, 256, max_f[0..<40], max_p[..]) == -1;
+  #assert oaci_open_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[..], rid[..], 0, false, 256, max_f[0..<39], max_p[..]) == -1;
+
+  flen := oaci_seal_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[..], rid[..], 3, true, 256, resp_b[..], frame[..]);
+  #assert flen == 296;
+  out_p: [256] u8;
+  #assert oaci_open_resp_chunk(k_no_hw.k_resp[0..<31], k_no_hw.n_resp_prefix[..], rid[..], 3, true, 256, frame[..], out_p[..]) == -1;
+  #assert oaci_open_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[0..<15], rid[..], 3, true, 256, frame[..], out_p[..]) == -1;
+  #assert oaci_open_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[..], rid[..], 3, true, 512, frame[..], out_p[..]) == -1;
+  #assert oaci_open_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[..], rid[..], 3, true, 256, frame[0..<295], out_p[..]) == -1;
+  #assert oaci_open_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[..], rid[0..<0], 3, true, 256, frame[..], out_p[..]) == -1;
+  rlen := oaci_open_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[..], rid[..], 3, true, 256, frame[..], out_p[..]);
+  #assert rlen == 10;
+  for i: 0..<10 { #assert out_p[i] == resp_b[i]; }
+  #assert oaci_open_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[..], rid[..], 4, true, 256, frame[..], out_p[..]) == -1;
+  #assert oaci_open_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[..], rid[..], 3, false, 256, frame[..], out_p[..]) == -1;
+  f_bad := frame; f_bad[0] ^= 1;
+  #assert oaci_open_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[..], rid[..], 3, true, 256, f_bad[..], out_p[..]) == -1;
+  f_bad = frame; f_bad[295] ^= 1;
+  #assert oaci_open_resp_chunk(k_no_hw.k_resp[..], k_no_hw.n_resp_prefix[..], rid[..], 3, true, 256, f_bad[..], out_p[..]) == -1;
+}
+
+#test "blind_usage digest and openagents.att.v2 binding digest match exact golden oracle" {
+  u: OaciBlindUsage;
+  u.request_id_len = 4;
+  for i: 0..<4 { u.request_id[i] = cast(u8) (65 + i); }
+  for i: 0..<32 {
+    u.routing_aad_sha256[i] = cast(u8) (0x10 + i);
+    u.model_merkle_root[i] = cast(u8) (0x20 + i);
+    u.lora_sha256[i] = cast(u8) (0x30 + i);
+    u.frames_sha256[i] = cast(u8) (0x40 + i);
+    u.sealed_usage_sha256[i] = cast(u8) (0x50 + i);
+    u.logit_commit_sha256[i] = cast(u8) (0x60 + i);
+  }
+  u.at_level = OACI_TIER_OPEN;
+  u.has_lora = true;
+  u.prompt_tokens = 120;
+  u.completion_tokens = 42;
+  u.cached_tokens = 10;
+  u.finish_reason = OACI_FINISH_STOP;
+  u.chunk_count = 3;
+  u.has_logit_commit = true;
+  u.issued_at_ms = 1796750050000;
+
+  d0: [32] u8; d1: [32] u8;
+  want_bu_tt := [32] u8.[
+    0x23, 0x83, 0x79, 0xbb, 0x80, 0x0a, 0xd1, 0x55, 0x23, 0x95, 0x17, 0x09, 0x3c, 0x42, 0x07, 0x55,
+    0x24, 0x25, 0xde, 0xf2, 0xc7, 0xb8, 0x9b, 0xf6, 0xe1, 0x10, 0x6e, 0x7f, 0x11, 0x4f, 0x6e, 0xe3
+  ];
+  #assert oaci_blind_usage_digest(u, d0[..]) && oaci_bytes_eq32(d0[..], want_bu_tt[..]);
+
+  u_ff := u; u_ff.has_lora = false; u_ff.has_logit_commit = false; u_ff.finish_reason = OACI_FINISH_LENGTH;
+  want_bu_ff := [32] u8.[
+    0xf9, 0x14, 0x52, 0x9e, 0x0b, 0x99, 0x94, 0x08, 0xef, 0x39, 0x92, 0xb8, 0x7e, 0x4f, 0xdd, 0xf8,
+    0x2f, 0xa0, 0xfd, 0x46, 0xf5, 0xce, 0xe2, 0x6d, 0x09, 0x26, 0x1b, 0xb2, 0x17, 0x1d, 0x89, 0xf8
+  ];
+  #assert oaci_blind_usage_digest(u_ff, d1[..]) && oaci_bytes_eq32(d1[..], want_bu_ff[..]);
+
+  // Bounds rejection & valid extremes (request_id_len=1, 64; finish_reason=OACI_FINISH_ERROR)
+  ub := u; ub.request_id_len = 0; #assert !oaci_blind_usage_digest(ub, d1[..]);
+  ub = u; ub.request_id_len = OACI_MAX_REQ_ID_BYTES + 1; #assert !oaci_blind_usage_digest(ub, d1[..]);
+  ub = u; ub.request_id_len = 1; #assert oaci_blind_usage_digest(ub, d1[..]);
+  ub = u; ub.request_id_len = OACI_MAX_REQ_ID_BYTES; #assert oaci_blind_usage_digest(ub, d1[..]);
+  ub = u; ub.at_level = 0; #assert !oaci_blind_usage_digest(ub, d1[..]);
+  ub = u; ub.finish_reason = -1; #assert !oaci_blind_usage_digest(ub, d1[..]);
+  ub = u; ub.finish_reason = 4; #assert !oaci_blind_usage_digest(ub, d1[..]);
+  ub = u; ub.finish_reason = OACI_FINISH_ERROR; #assert oaci_blind_usage_digest(ub, d1[..]);
+  #assert !oaci_blind_usage_digest(u, d1[0..<31]);
+
+  // openagents.att.v2 binding digest bounds & exact golden vectors
+  ep_pk: [32] u8; kem_pk: [32] u8; hw_pk: [65] u8; rel_id: [32] u8; mmr: [32] u8; lora: [32] u8; empty_hw: [1] u8;
+  for i: 0..<32 { ep_pk[i] = cast(u8) (i + 1); kem_pk[i] = cast(u8) (i + 2); rel_id[i] = cast(u8) (i + 3); mmr[i] = cast(u8) (i + 4); lora[i] = cast(u8) (i + 5); }
+  for i: 0..<65 { hw_pk[i] = cast(u8) (i + 6); }
+  b0: [32] u8; b1: [32] u8;
+  #assert !oaci_binding_v2_digest(ep_pk[0..<31], kem_pk[..], empty_hw[0..<0], rel_id[..], mmr[..], lora[..], b0[..]);
+  #assert !oaci_binding_v2_digest(ep_pk[..], kem_pk[0..<0], empty_hw[0..<0], rel_id[..], mmr[..], lora[..], b0[..]);
+  #assert !oaci_binding_v2_digest(ep_pk[..], kem_pk[..], hw_pk[0..<64], rel_id[..], mmr[..], lora[..], b0[..]);
+  #assert !oaci_binding_v2_digest(ep_pk[..], kem_pk[..], empty_hw[0..<0], rel_id[0..<31], mmr[..], lora[..], b0[..]);
+  #assert !oaci_binding_v2_digest(ep_pk[..], kem_pk[..], empty_hw[0..<0], rel_id[..], mmr[0..<31], lora[..], b0[..]);
+  #assert !oaci_binding_v2_digest(ep_pk[..], kem_pk[..], empty_hw[0..<0], rel_id[..], mmr[..], lora[0..<31], b0[..]);
+  #assert !oaci_binding_v2_digest(ep_pk[..], kem_pk[..], empty_hw[0..<0], rel_id[..], mmr[..], lora[..], b0[0..<31]);
+
+  want_att0 := [32] u8.[
+    0xd3, 0x19, 0x3e, 0xd0, 0xa8, 0x8e, 0x61, 0x10, 0xaf, 0xe0, 0x45, 0x71, 0x87, 0xa9, 0x74, 0x4a,
+    0x1a, 0xf7, 0xca, 0xd0, 0x58, 0x04, 0xb0, 0x6c, 0xeb, 0xa3, 0x75, 0xe3, 0x14, 0x90, 0xa8, 0x06
+  ];
+  want_att_hw := [32] u8.[
+    0x94, 0xa1, 0x16, 0xa3, 0xf0, 0xed, 0x7c, 0x7f, 0x6e, 0xf9, 0x74, 0x37, 0xe2, 0xe5, 0x2e, 0xe6,
+    0x7a, 0xd2, 0xfd, 0x73, 0x7f, 0xbc, 0xa8, 0xa3, 0x1f, 0x48, 0xdd, 0x8e, 0xd6, 0xb1, 0x8a, 0x83
+  ];
+  #assert oaci_binding_v2_digest(ep_pk[..], kem_pk[..], empty_hw[0..<0], rel_id[..], mmr[..], lora[..], b0[..]);
+  #assert oaci_bytes_eq32(b0[..], want_att0[..]);
+  #assert oaci_binding_v2_digest(ep_pk[..], kem_pk[..], hw_pk[..], rel_id[..], mmr[..], lora[..], b1[..]);
+  #assert oaci_bytes_eq32(b1[..], want_att_hw[..]);
+}

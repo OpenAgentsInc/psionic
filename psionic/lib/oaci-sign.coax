@@ -1,0 +1,83 @@
+// Authority OACI v1 `blind_usage` P-256 ECDSA Receipt Sign & Verify (`oaci-sign.coax`).
+//
+// Thin #authority signing/verification wrapper over `psionic/lib/oaci.coax` and
+// `@coax/crypto/p256_ecdsa.coax` for RFC-002 §5.3 canonical `blind_usage` receipts.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/oaci-sign.coax
+//   ./coax/bin/coax mutate psionic/lib/oaci-sign.coax --root-only --native
+#load "oaci.coax";
+#load "@coax/crypto/p256_ecdsa.coax";
+#authority;
+
+oaci_sign_blind_usage :: (u: OaciBlindUsage, signer_sk32: [] const u8, out_sig64: [] u8) -> bool #export_c #effects(all) {
+  if signer_sk32.count != 32 || out_sig64.count != 64 { return false; }
+  digest: [32] u8;
+  if !oaci_blind_usage_digest(u, digest[..]) { return false; }
+  sk_c: [32] u8;
+  defer { secure_zero(sk_c[..]); } // mutant: equivalent (dead stack key wipe)
+  for i: 0..<32 { sk_c[i] = signer_sk32[i]; }
+  return p256_sign(sk_c[..], digest[..], out_sig64);
+}
+
+oaci_verify_blind_usage :: (u: OaciBlindUsage, signer_pk65: [] const u8, sig64: [] const u8) -> bool #export_c #effects(all) {
+  if signer_pk65.count != 65 || sig64.count != 64 { return false; }
+  digest: [32] u8;
+  if !oaci_blind_usage_digest(u, digest[..]) { return false; }
+  pk_c: [65] u8;
+  sig_c: [64] u8;
+  for i: 0..<65 { pk_c[i] = signer_pk65[i]; }
+  for i: 0..<64 { sig_c[i] = sig64[i]; }
+  return p256_verify(digest[..], pk_c[..], sig_c[..], false);
+}
+
+#test "P-256 blind_usage sign and verify guards (fast)" {
+  sig_sk: [32] u8; sig_pk: [65] u8; sig64: [64] u8;
+  u: OaciBlindUsage;
+  u.request_id_len = 4; for i: 0..<4 { u.request_id[i] = cast(u8) (65 + i); }
+  u.at_level = OACI_TIER_OPEN; u.finish_reason = OACI_FINISH_STOP;
+  ub := u; ub.request_id_len = 0;
+  #assert !oaci_sign_blind_usage(u, sig_sk[0..<31], sig64[..]);
+  #assert !oaci_sign_blind_usage(u, sig_sk[..], sig64[0..<63]);
+  #assert !oaci_sign_blind_usage(ub, sig_sk[..], sig64[..]);
+  #assert !oaci_verify_blind_usage(u, sig_pk[0..<64], sig64[..]);
+  #assert !oaci_verify_blind_usage(u, sig_pk[..], sig64[0..<63]);
+  #assert !oaci_verify_blind_usage(ub, sig_pk[..], sig64[..]);
+}
+
+#test "P-256 blind_usage sign and verify round-trip and tamper rejection" #steps 500000000 #traversal 260000000 {
+  // sk = 2^248 + 1 (non-zero byte 0 -> kills 0..<32 becoming 1..<32)
+  sig_sk: [32] u8; sig_sk[0] = 1; sig_sk[31] = 1;
+  sig_pk := [65] u8.[
+    0x04,
+    0xd9, 0x4c, 0x7c, 0xe5, 0xcc, 0xe7, 0xbe, 0x0e, 0x5e, 0xff, 0x16, 0x35, 0xd2, 0x7e, 0x21, 0x43,
+    0xe6, 0xcb, 0x8d, 0xa6, 0xf6, 0x98, 0xda, 0x22, 0xed, 0x76, 0x1d, 0x27, 0xc1, 0x90, 0x1a, 0xe7,
+    0x4b, 0xe4, 0x08, 0x16, 0x39, 0x03, 0x69, 0x7d, 0x01, 0x05, 0xd9, 0x49, 0xdd, 0x30, 0x39, 0x3d,
+    0x09, 0x48, 0x21, 0xf1, 0xe2, 0x1c, 0x3e, 0x59, 0x85, 0xfa, 0xee, 0xeb, 0xa0, 0x65, 0xdc, 0xba
+  ];
+  u: OaciBlindUsage;
+  u.request_id_len = 4; for i: 0..<4 { u.request_id[i] = cast(u8) (65 + i); }
+  u.at_level = OACI_TIER_OPEN; u.finish_reason = OACI_FINISH_STOP;
+  u.prompt_tokens = 10; u.completion_tokens = 2; u.chunk_count = 1; u.issued_at_ms = 1000;
+  sig64: [64] u8;
+  #assert oaci_sign_blind_usage(u, sig_sk[..], sig64[..]);
+  #assert oaci_verify_blind_usage(u, sig_pk[..], sig64[..]);
+  // Verify sibling (r, n - s) also verifies under standard ES256 (low_s = false); one of s or n - s is high-S
+  p256_n := [32] u8.[
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51
+  ];
+  sig_sib := sig64;
+  borrow := 0;
+  for k: 0..<32 {
+    idx := 31 - k;
+    d := cast(int) p256_n[idx] - cast(int) sig64[32 + idx] - borrow;
+    if d < 0 { d += 256; borrow = 1; } else { borrow = 0; }
+    sig_sib[32 + idx] = cast,trunc(u8) d;
+  }
+  #assert oaci_verify_blind_usage(u, sig_pk[..], sig_sib[..]);
+  u2 := u; u2.completion_tokens = 3;
+  #assert !oaci_verify_blind_usage(u2, sig_pk[..], sig64[..]);
+  sig_bad := sig64; sig_bad[0] ^= 1;
+  #assert !oaci_verify_blind_usage(u, sig_pk[..], sig_bad[..]);
+}

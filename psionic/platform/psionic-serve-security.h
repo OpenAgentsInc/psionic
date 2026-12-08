@@ -382,9 +382,179 @@ PSIONIC_SEC_UNUSED static size_t psionic_pack_domain_part(const char *src, size_
 
 typedef struct {
     uint8_t  enc_key[32];
+    uint8_t  lookup_key[32];
     uint64_t salt_id;
     int      has_explicit_tenant;
+    int      request_tier;
+    int      private_flag;
 } PsionicTenantCtx;
+
+#define PSIONIC_REQ_TIER_MESH    0
+#define PSIONIC_REQ_TIER_TRUSTED 1
+#define PSIONIC_REQ_TIER_LOCAL   2
+
+PSIONIC_SEC_UNUSED static int psionic_strcasecmp_ascii(const char *a, const char *b) {
+    if (!a || !b) return (a == b) ? 0 : (a ? 1 : -1);
+    while (*a && *b) {
+        int ca = tolower((unsigned char)*a++);
+        int cb = tolower((unsigned char)*b++);
+        if (ca != cb) return ca - cb;
+    }
+    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
+
+PSIONIC_SEC_UNUSED static int psionic_parse_request_tier_str(const char *s, int fallback) {
+    if (!s || !s[0]) return fallback;
+    if (psionic_strcasecmp_ascii(s, "local") == 0) return PSIONIC_REQ_TIER_LOCAL;
+    if (psionic_strcasecmp_ascii(s, "trusted") == 0) return PSIONIC_REQ_TIER_TRUSTED;
+    if (psionic_strcasecmp_ascii(s, "mesh") == 0) return PSIONIC_REQ_TIER_MESH;
+    return fallback;
+}
+
+/* Monotone peer-tier capping: peers may lower via X-Mesh-Request-Tier, never raise above host_tier. */
+PSIONIC_SEC_UNUSED static int psionic_classify_request_tier(int host_tier, const char *hdr, size_t hdr_len) {
+    if (host_tier < PSIONIC_REQ_TIER_MESH) host_tier = PSIONIC_REQ_TIER_MESH;
+    if (host_tier > PSIONIC_REQ_TIER_LOCAL) host_tier = PSIONIC_REQ_TIER_LOCAL;
+    char tier_hdr[64];
+    tier_hdr[0] = '\0';
+    if (hdr && hdr_len > 0 &&
+        psionic_extract_http_header(hdr, hdr_len, "X-Mesh-Request-Tier", tier_hdr, sizeof(tier_hdr)) &&
+        tier_hdr[0]) {
+        int req_tier = psionic_parse_request_tier_str(tier_hdr, host_tier);
+        if (req_tier < host_tier) return req_tier;
+    }
+    return host_tier;
+}
+
+PSIONIC_SEC_UNUSED static int psionic_request_is_private(const char *hdr, size_t hdr_len, const char *model_str) {
+    char scope_hdr[64];
+    scope_hdr[0] = '\0';
+    if (hdr && hdr_len > 0 &&
+        psionic_extract_http_header(hdr, hdr_len, "X-Mesh-Scope", scope_hdr, sizeof(scope_hdr)) &&
+        psionic_strcasecmp_ascii(scope_hdr, "private") == 0) {
+        return 1;
+    }
+    if (model_str && model_str[0]) {
+        size_t n = strlen(model_str);
+        if ((n >= 8u && psionic_strcasecmp_ascii(model_str + n - 8u, "@private") == 0) ||
+            (n >= 10u && psionic_strcasecmp_ascii(model_str + n - 10u, "@incognito") == 0)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Derives host-assigned non-spoofable (membership_scope_id, request_tier, private_flag)
+   cache keys and salt_id via #authority cs_derive_scoped_tenant (#1213 / RFC-002 §7.1). */
+PSIONIC_SEC_UNUSED static int psionic_derive_scoped_tenant_from_http(const uint8_t master_key[32],
+                                                                     const char *hdr, size_t hdr_len,
+                                                                     const char *body_cache_salt,
+                                                                     const char *membership_scope_id,
+                                                                     int request_tier,
+                                                                     int private_flag,
+                                                                     PsionicTenantCtx *out) {
+    if (!master_key || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (request_tier < PSIONIC_REQ_TIER_MESH) request_tier = PSIONIC_REQ_TIER_MESH;
+    if (request_tier > PSIONIC_REQ_TIER_LOCAL) request_tier = PSIONIC_REQ_TIER_LOCAL;
+
+    char auth_hdr[2048];
+    char salt_hdr[1024];
+    auth_hdr[0] = '\0';
+    salt_hdr[0] = '\0';
+    if (hdr && hdr_len > 0) {
+        (void)psionic_extract_http_header(hdr, hdr_len, "Authorization", auth_hdr, sizeof(auth_hdr));
+        (void)psionic_extract_http_header(hdr, hdr_len, "X-Psionic-Cache-Salt", salt_hdr, sizeof(salt_hdr));
+    }
+    const char *eff_salt = salt_hdr[0] ? salt_hdr : (body_cache_salt ? body_cache_salt : "");
+    size_t alen = strlen(auth_hdr);
+    size_t slen = strlen(eff_salt);
+
+    uint8_t dom[256];
+    size_t dlen = 0u;
+    if (alen > 0u || slen > 0u) {
+        out->has_explicit_tenant = 1;
+        uint8_t pa[244], ps[244];
+        size_t na = psionic_pack_domain_part(auth_hdr, alen, pa);
+        size_t ns = psionic_pack_domain_part(eff_salt, slen, ps);
+        if (na > 120u) na = psionic_pack_domain_part(auth_hdr, alen, pa); /* <=65B if >240B, else <=240B */
+        if (na + ns + 1u <= sizeof(dom)) {
+            if (na > 0u) { memcpy(dom + dlen, pa, na); dlen += na; }
+            dom[dlen++] = '\n';
+            if (ns > 0u) { memcpy(dom + dlen, ps, ns); dlen += ns; }
+        } else {
+            /* Condense combined domain via SHA-256 hex (65 B) when auth + salt > 255 B */
+            char comb[512];
+            size_t cl = 0u;
+            if (na > 0u && cl + na < sizeof(comb)) { memcpy(comb + cl, pa, na); cl += na; }
+            if (cl + 1u < sizeof(comb)) comb[cl++] = '\n';
+            if (ns > 0u && cl + ns < sizeof(comb)) { memcpy(comb + cl, ps, ns); cl += ns; }
+            coax_string cs = { comb, (int64_t)cl };
+            coax_t_S_Digest dg = S_hash(cs);
+            static const char k_hex[] = "0123456789abcdef";
+            dom[0] = '#';
+            for (size_t i = 0; i < 8u; i++) {
+                uint32_t w = dg.words.e[i];
+                for (size_t b = 0; b < 4u; b++) {
+                    uint8_t bv = (uint8_t)(w >> (24u - b * 8u));
+                    dom[1u + (i * 4u + b) * 2u + 0u] = (uint8_t)k_hex[(bv >> 4) & 0x0Fu];
+                    dom[1u + (i * 4u + b) * 2u + 1u] = (uint8_t)k_hex[bv & 0x0Fu];
+                }
+            }
+            dlen = 65u;
+            psionic_secure_zero(comb, sizeof(comb));
+        }
+        psionic_secure_zero(pa, sizeof(pa));
+        psionic_secure_zero(ps, sizeof(ps));
+    }
+    psionic_secure_zero(auth_hdr, sizeof(auth_hdr));
+    psionic_secure_zero(salt_hdr, sizeof(salt_hdr));
+
+    const char *sc_str = (membership_scope_id && membership_scope_id[0]) ? membership_scope_id : "default";
+    size_t sc_len = strlen(sc_str);
+    if (sc_len > 128u) sc_len = 128u;
+
+    uint64_t sid_arr[1] = { 0 };
+    coax_rv_u8 c_mk  = { master_key, 32 };
+    coax_rv_u8 c_dom = { dom, (int64_t)dlen };
+    coax_rv_u8 c_sc  = { (const uint8_t *)sc_str, (int64_t)sc_len };
+    coax_v_u8  c_ek  = { out->enc_key, 32 };
+    coax_v_u8  c_lk  = { out->lookup_key, 32 };
+    coax_v_u64 c_sid = { sid_arr, 1 };
+    int ok = cs_derive_scoped_tenant(c_mk, c_dom, c_sc, (int64_t)request_tier,
+                                     private_flag ? 1 : 0, c_ek, c_lk, c_sid) ? 1 : 0;
+    psionic_secure_zero(dom, sizeof(dom));
+    if (!ok) {
+        psionic_secure_zero(out, sizeof(*out));
+        return -1;
+    }
+    out->salt_id = sid_arr[0];
+    out->request_tier = request_tier;
+    out->private_flag = private_flag ? 1 : 0;
+    return 0;
+}
+
+PSIONIC_SEC_UNUSED static int psionic_l3_filename_v3(const PsionicTenantCtx *tc,
+                                                     const char *membership_scope_id,
+                                                     const uint8_t chain_hash32[32],
+                                                     char out_name[40]) {
+    if (!tc || !chain_hash32 || !out_name) return -1;
+    const char *sc_str = (membership_scope_id && membership_scope_id[0]) ? membership_scope_id : "default";
+    size_t sc_len = strlen(sc_str);
+    if (sc_len > 128u) sc_len = 128u;
+    uint8_t hex32[32];
+    coax_rv_u8 c_lk = { tc->lookup_key, 32 };
+    coax_rv_u8 c_sc = { (const uint8_t *)sc_str, (int64_t)sc_len };
+    coax_rv_u8 c_ch = { chain_hash32, 32 };
+    coax_v_u8  c_hx = { hex32, 32 };
+    if (!cs_l3_filename_v3(c_lk, c_sc, (int64_t)tc->request_tier, tc->private_flag ? 1 : 0,
+                           tc->salt_id, c_ch, c_hx)) {
+        return -1;
+    }
+    memcpy(out_name, hex32, 32u);
+    memcpy(out_name + 32u, ".q4e3", 6u);
+    return 0;
+}
 
 PSIONIC_SEC_UNUSED static int psionic_derive_tenant_from_parts(const uint8_t master_key[32],
                                                                const char *auth_val,
@@ -722,5 +892,157 @@ PSIONIC_SEC_UNUSED static int psionic_file_has_enc_v2_magic(const char *path) {
     fclose(fp);
     return (n == 8 && memcmp(m, PSIONIC_ENC_V2_MAGIC, 8) == 0) ? 1 : 0;
 }
+
+#ifdef PSIONIC_HAS_OACI_COAX
+/* ---- OACI v1 (openagents.oaci.v1) Tier 1 Confidential Endpoint Host Context ---- */
+
+typedef struct {
+    int                        initialized;
+    coax_t_OaciProviderConfig  cfg;
+    coax_t_OaciReplayCache     replay;
+    uint8_t                    kem_pub[1216];
+    uint8_t                    kem_dk[2432];
+    uint8_t                    sig_sk[32];
+    uint8_t                    sig_pk[65];
+} PsionicOaciCtx;
+
+PSIONIC_SEC_UNUSED static void psionic_hex_encode_bytes(const uint8_t *src, size_t len, char *out) {
+    static const char k_hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; i++) {
+        out[i * 2u + 0u] = k_hex[(src[i] >> 4) & 0x0Fu];
+        out[i * 2u + 1u] = k_hex[src[i] & 0x0Fu];
+    }
+    out[len * 2u] = '\0';
+}
+
+PSIONIC_SEC_UNUSED static int psionic_hex_decode_exact(const char *hex, uint8_t *out, size_t out_len) {
+    if (!hex || !out) return -1;
+    if (strlen(hex) != out_len * 2u) return -1;
+    for (size_t i = 0; i < out_len; i++) {
+        int hi = psionic_hex_nibble(hex[i * 2u + 0u]);
+        int lo = psionic_hex_nibble(hex[i * 2u + 1u]);
+        if (hi < 0 || lo < 0) return -1;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return 0;
+}
+
+PSIONIC_SEC_UNUSED static size_t psionic_b64_encode_buf(const uint8_t *in, size_t len, char *out, size_t out_cap) {
+    static const char k_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t need = ((len + 2u) / 3u) * 4u;
+    if (!out || out_cap <= need) return 0u;
+    size_t w = 0u;
+    for (size_t i = 0; i < len; i += 3u) {
+        uint32_t v = (uint32_t)in[i] << 16;
+        if (i + 1u < len) v |= (uint32_t)in[i + 1u] << 8;
+        if (i + 2u < len) v |= (uint32_t)in[i + 2u];
+        out[w++] = k_b64[(v >> 18) & 63u];
+        out[w++] = k_b64[(v >> 12) & 63u];
+        out[w++] = (i + 1u < len) ? k_b64[(v >> 6) & 63u] : '=';
+        out[w++] = (i + 2u < len) ? k_b64[v & 63u] : '=';
+    }
+    out[w] = '\0';
+    return w;
+}
+
+PSIONIC_SEC_UNUSED static int psionic_b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+    if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 26);
+    if (c >= '0' && c <= '9') return (int)(c - '0' + 52);
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+PSIONIC_SEC_UNUSED static int psionic_b64_decode_buf(const char *b64, size_t b64_len,
+                                                     uint8_t *out, size_t out_cap, size_t *out_len) {
+    if (out_len) *out_len = 0u;
+    if (!b64 || !out || !out_len || (b64_len % 4u) != 0u) return -1;
+    size_t w = 0u;
+    for (size_t i = 0; i < b64_len; i += 4u) {
+        int v0 = psionic_b64_val((unsigned char)b64[i]);
+        int v1 = psionic_b64_val((unsigned char)b64[i + 1u]);
+        int p2 = (b64[i + 2u] == '=');
+        int p3 = (b64[i + 3u] == '=');
+        int v2 = p2 ? 0 : psionic_b64_val((unsigned char)b64[i + 2u]);
+        int v3 = p3 ? 0 : psionic_b64_val((unsigned char)b64[i + 3u]);
+        if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 || (p2 && !p3)) return -1;
+        if ((p2 || p3) && i + 4u != b64_len) return -1;
+        uint32_t tri = ((uint32_t)v0 << 18) | ((uint32_t)v1 << 12) | ((uint32_t)v2 << 6) | (uint32_t)v3;
+        if (w >= out_cap) return -1;
+        out[w++] = (uint8_t)((tri >> 16) & 0xFFu);
+        if (!p2) {
+            if (w >= out_cap) return -1;
+            out[w++] = (uint8_t)((tri >> 8) & 0xFFu);
+        }
+        if (!p3) {
+            if (w >= out_cap) return -1;
+            out[w++] = (uint8_t)(tri & 0xFFu);
+        }
+    }
+    *out_len = w;
+    return 0;
+}
+
+PSIONIC_SEC_UNUSED static int psionic_oaci_init(PsionicOaciCtx *ctx,
+                                                int local_at_level,
+                                                const uint8_t model_merkle_root[32],
+                                                const uint8_t *lora_sha256_opt,
+                                                int max_tokens_limit,
+                                                int max_prompt_bound) {
+    if (!ctx || !model_merkle_root) return -1;
+    memset(ctx, 0, sizeof(*ctx));
+
+    uint8_t kem_seed[96];
+    if (psionic_csprng_bytes(kem_seed, sizeof(kem_seed)) != 0) return -1;
+    coax_rv_u8 c_seed = { kem_seed, 96 };
+    coax_v_u8  c_pub  = { ctx->kem_pub, 1216 };
+    coax_v_u8  c_dk   = { ctx->kem_dk, 2432 };
+    int ok_kem = oaci_kem768_keygen(c_seed, c_pub, c_dk) ? 1 : 0;
+    psionic_secure_zero(kem_seed, sizeof(kem_seed));
+    if (!ok_kem) {
+        psionic_secure_zero(ctx, sizeof(*ctx));
+        return -1;
+    }
+
+    /* Generate P-256 signing keypair for blind_usage receipts */
+    int ok_sig = 0;
+    for (int attempt = 0; attempt < 8 && !ok_sig; attempt++) {
+        if (psionic_csprng_bytes(ctx->sig_sk, 32u) != 0) break;
+        coax_v_u8 c_sk = { ctx->sig_sk, 32 };
+        coax_v_u8 c_pk = { ctx->sig_pk, 65 };
+        if (p256_public_key(c_sk, c_pk)) ok_sig = 1;
+    }
+    if (!ok_sig) {
+        psionic_secure_zero(ctx, sizeof(*ctx));
+        return -1;
+    }
+
+    coax_v_t_OaciReplayCache c_rc = { &ctx->replay, 1 };
+    if (!oaci_replay_init(c_rc)) {
+        psionic_secure_zero(ctx, sizeof(*ctx));
+        return -1;
+    }
+
+    ctx->cfg.local_at_level = (int64_t)((local_at_level >= 1 && local_at_level <= 6) ? local_at_level : 1);
+    ctx->cfg.posture_intact = 1;
+    memcpy(ctx->cfg.loaded_model_merkle_root.e, model_merkle_root, 32u);
+    if (lora_sha256_opt) {
+        ctx->cfg.has_loaded_lora = 1;
+        memcpy(ctx->cfg.loaded_lora_sha256.e, lora_sha256_opt, 32u);
+    } else {
+        ctx->cfg.has_loaded_lora = 0;
+    }
+    ctx->cfg.max_tokens_limit = (int64_t)((max_tokens_limit > 0) ? max_tokens_limit : 4096);
+    ctx->cfg.max_prompt_bound = (int64_t)((max_prompt_bound > 0) ? max_prompt_bound : 32768);
+    ctx->initialized = 1;
+    return 0;
+}
+
+PSIONIC_SEC_UNUSED static void psionic_oaci_destroy(PsionicOaciCtx *ctx) {
+    if (!ctx) return;
+    psionic_secure_zero(ctx, sizeof(*ctx));
+}
+#endif /* PSIONIC_HAS_OACI_COAX */
 
 #endif /* PSIONIC_SERVE_SECURITY_H */

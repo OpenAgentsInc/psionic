@@ -141,6 +141,8 @@ _Bool    hg_host_ok(coax_string host_hdr, coax_string bind_host, coax_string all
 _Bool    hg_origin_ok(coax_string origin_hdr, coax_string allow_list);
 uint64_t cs_chunk_count_for(uint64_t plain_bytes);
 _Bool    cs_derive_tenant(coax_rv_u8 master_key, coax_rv_u8 domain, coax_v_u8 out_enc_key, coax_v_u64 out_salt_id);
+_Bool    cs_derive_scoped_tenant(coax_rv_u8 master_key, coax_rv_u8 domain, coax_rv_u8 membership_scope_id, int64_t request_tier, _Bool private_flag, coax_v_u8 out_enc_key, coax_v_u8 out_lookup_key, coax_v_u64 out_salt_id);
+_Bool    cs_l3_filename_v3(coax_rv_u8 lookup_key, coax_rv_u8 membership_scope_id, int64_t request_tier, _Bool private_flag, uint64_t salt_id, coax_rv_u8 chain_hash32, coax_v_u8 out_hex32);
 _Bool    cs_seal_header(coax_rv_u8 tenant_key, coax_rv_u8 base_nonce, uint64_t plain_bytes, uint64_t salt_id, coax_v_u8 out_hdr80);
 _Bool    cs_open_header(coax_rv_u8 tenant_key, uint64_t expected_salt_id, coax_rv_u8 hdr80, coax_v_u64 out_meta, coax_v_u8 out_base_nonce);
 _Bool    cs_seal_chunk(coax_rv_u8 tenant_key, coax_rv_u8 base_nonce, uint64_t plain_bytes, uint64_t chunk_count, uint64_t chunk_idx, coax_rv_u8 plain, coax_v_u8 out_box);
@@ -155,6 +157,9 @@ coax_t_S_Digest S_hash(coax_string input);
 }
 #endif
 
+#ifdef PSIONIC_HAS_OACI_COAX
+#undef PSIONIC_HAS_OACI_COAX
+#endif
 #include "psionic-serve-security.h"
 
 #define L3_BLK_MAGIC        "PSL3BLK1"

@@ -18,6 +18,10 @@ Q4_LRU_ACT_COALESCE   :: 2;
 Q4_LRU_ACT_EMPTY      :: 3;
 Q4_LRU_ACT_EVICT_LRU  :: 4;
 
+Q4_REQ_TIER_MESH      :: 0;
+Q4_REQ_TIER_TRUSTED   :: 1;
+Q4_REQ_TIER_LOCAL     :: 2;
+
 Q4PrefixSlot :: struct {
   valid: bool;
   pos: int;
@@ -28,6 +32,7 @@ Q4PrefixSlot :: struct {
   common_prefix: int;
   salt_id: u64;
   expires_at_ms: int;
+  request_tier: int;
 }
 
 Q4PrefixSavePlan :: struct {
@@ -92,17 +97,19 @@ q4_resident_needs_backup :: (
   return q4_resident_needs_backup_salted(slots, active_slots, live_pos, 0, 0, live_matches);
 }
 
-q4_prefix_plan_save_salted :: (
+q4_prefix_plan_save_tiered :: (
   slots: [] const Q4PrefixSlot,
   active_slots: int,
   n_tokens: int,
   max_ctx: int,
   req_salt_id: u64,
-  now_ms: int
+  now_ms: int,
+  req_tier: int,
+  local_reserve_slots: int
 ) -> Q4PrefixSavePlan #export_c #effects(all) {
   lim := ifx active_slots < slots.count then active_slots else slots.count; // mutant: equivalent (equal yields active_slots)
   if lim > Q4_LRU_MAX_SLOTS { lim = Q4_LRU_MAX_SLOTS; } // mutant: equivalent (equal is a no-op)
-  if n_tokens <= 0 || n_tokens > max_ctx || lim <= 0 {
+  if n_tokens <= 0 || n_tokens > max_ctx || lim <= 0 { // mutant: equivalent (when lim == 0, every 0..<lim loop runs 0 times and victim == -1 returns identical Q4_LRU_ACT_REFUSE)
     return Q4PrefixSavePlan.{action = Q4_LRU_ACT_REFUSE, slot = -1, save_kv_backup = false};
   }
   want_kv := n_tokens <= Q4_SNAP_KV_MAX_TOKENS;
@@ -147,13 +154,37 @@ q4_prefix_plan_save_salted :: (
     return Q4PrefixSavePlan.{action = Q4_LRU_ACT_EVICT_LRU, slot = exp_victim, save_kv_backup = want_kv};
   }
 
-  lru := 0;
-  for i: 1..<lim {
-    if slots[i].last_used < slots[lru].last_used {
-      lru = i;
+  // Count resident LOCAL slots so non-LOCAL callers cannot evict into local_reserve_slots.
+  local_cnt := 0;
+  for i: 0..<lim {
+    if slots[i].request_tier >= Q4_REQ_TIER_LOCAL { local_cnt += 1; }
+  }
+  protect_local := req_tier < Q4_REQ_TIER_LOCAL && local_cnt <= local_reserve_slots;
+
+  // Tier-ordered eviction: MESH (0) first, then TRUSTED (1), then LOCAL (2); LRU within tier.
+  victim := -1;
+  for i: 0..<lim {
+    if protect_local && slots[i].request_tier >= Q4_REQ_TIER_LOCAL { continue; }
+    if victim == -1 || slots[i].request_tier < slots[victim].request_tier ||
+       (slots[i].request_tier == slots[victim].request_tier && slots[i].last_used < slots[victim].last_used) {
+      victim = i;
     }
   }
-  return Q4PrefixSavePlan.{action = Q4_LRU_ACT_EVICT_LRU, slot = lru, save_kv_backup = want_kv};
+  if victim == -1 {
+    return Q4PrefixSavePlan.{action = Q4_LRU_ACT_REFUSE, slot = -1, save_kv_backup = false};
+  }
+  return Q4PrefixSavePlan.{action = Q4_LRU_ACT_EVICT_LRU, slot = victim, save_kv_backup = want_kv};
+}
+
+q4_prefix_plan_save_salted :: (
+  slots: [] const Q4PrefixSlot,
+  active_slots: int,
+  n_tokens: int,
+  max_ctx: int,
+  req_salt_id: u64,
+  now_ms: int
+) -> Q4PrefixSavePlan #export_c #effects(all) {
+  return q4_prefix_plan_save_tiered(slots, active_slots, n_tokens, max_ctx, req_salt_id, now_ms, Q4_REQ_TIER_LOCAL, 0); // mutant: equivalent (req_tier >= Q4_REQ_TIER_LOCAL disables local_reserve_slots protection so 2->3 and 0->1 produce identical behavior)
 }
 
 q4_prefix_plan_save :: (
@@ -484,4 +515,36 @@ q4_prefix_plan_restore :: (
   slots[0].last_used = 70;
   #assert q4_prefix_plan_save_salted(slots[..], 4, 4200, 8192, 111, 3000).action == Q4_LRU_ACT_EVICT_LRU;
   #assert q4_prefix_plan_save_salted(slots[..], 4, 4200, 8192, 111, 3000).slot == 0;
+}
+
+#test "tier-ordered LRU eviction evicts MESH then TRUSTED then LOCAL and protects local reserve slots" {
+  slots: [4] Q4PrefixSlot;
+  slots[0] = Q4PrefixSlot.{valid = true, pos = 100, last_used = 1,  salt_id = 10, request_tier = Q4_REQ_TIER_LOCAL};
+  slots[1] = Q4PrefixSlot.{valid = true, pos = 100, last_used = 50, salt_id = 20, request_tier = Q4_REQ_TIER_TRUSTED};
+  slots[2] = Q4PrefixSlot.{valid = true, pos = 100, last_used = 99, salt_id = 30, request_tier = Q4_REQ_TIER_MESH};
+  slots[3] = Q4PrefixSlot.{valid = true, pos = 100, last_used = 80, salt_id = 40, request_tier = Q4_REQ_TIER_MESH};
+
+  // MESH evicted first, oldest MESH (slot 3 last_used=80 < slot 2 last_used=99) even though LOCAL slot 0 has last_used=1
+  p1 := q4_prefix_plan_save_tiered(slots[..], 4, 200, 4096, 99, 0, Q4_REQ_TIER_MESH, 1);
+  #assert p1.action == Q4_LRU_ACT_EVICT_LRU && p1.slot == 3;
+
+  // Replace MESH slots with TRUSTED/LOCAL -> next victim is TRUSTED slot 1
+  slots[2].request_tier = Q4_REQ_TIER_TRUSTED;
+  slots[3].request_tier = Q4_REQ_TIER_LOCAL;
+  p2 := q4_prefix_plan_save_tiered(slots[..], 4, 200, 4096, 99, 0, Q4_REQ_TIER_MESH, 2);
+  #assert p2.action == Q4_LRU_ACT_EVICT_LRU && p2.slot == 1;
+
+  // All 4 slots LOCAL with local_reserve_slots == 4: MESH & TRUSTED are REFUSED; LOCAL can evict oldest LOCAL (slot 0)
+  slots[1].request_tier = Q4_REQ_TIER_LOCAL;
+  slots[2].request_tier = Q4_REQ_TIER_LOCAL;
+  p_ref_mesh := q4_prefix_plan_save_tiered(slots[..], 4, 200, 4096, 99, 0, Q4_REQ_TIER_MESH, 4);
+  #assert p_ref_mesh.action == Q4_LRU_ACT_REFUSE && p_ref_mesh.slot == -1 && !p_ref_mesh.save_kv_backup;
+  p_ref_tr := q4_prefix_plan_save_tiered(slots[..], 4, 200, 4096, 99, 0, Q4_REQ_TIER_TRUSTED, 4);
+  #assert p_ref_tr.action == Q4_LRU_ACT_REFUSE;
+  // When local_cnt (4) > local_reserve_slots (3), non-LOCAL MAY evict excess LOCAL slot 0
+  p_excess := q4_prefix_plan_save_tiered(slots[..], 4, 200, 4096, 99, 0, Q4_REQ_TIER_MESH, 3);
+  #assert p_excess.action == Q4_LRU_ACT_EVICT_LRU && p_excess.slot == 0;
+  // LOCAL caller can always evict oldest LOCAL slot even when local_reserve_slots == 4
+  p_loc := q4_prefix_plan_save_tiered(slots[..], 4, 200, 4096, 99, 0, Q4_REQ_TIER_LOCAL, 4);
+  #assert p_loc.action == Q4_LRU_ACT_EVICT_LRU && p_loc.slot == 0;
 }

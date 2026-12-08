@@ -482,6 +482,39 @@ void pm_mark_readonly(PmBuffer buffer) {
     }
 }
 
+PmStatus pm_zero_buffer(PmBuffer buffer, size_t offset, size_t bytes) {
+    if (!buffer) return PM_ARGUMENT;
+    PmBufImpl *bi = (PmBufImpl *)buffer;
+    if (offset > (size_t)bi->length) return PM_ARGUMENT;
+    size_t max_len = (size_t)bi->length - offset;
+    size_t len = (bytes == 0 || bytes > max_len) ? max_len : bytes;
+    if (len == 0) return PM_OK;
+    @autoreleasepool {
+        if (queue && bi->buf) {
+            id<MTLBuffer> b = (__bridge id<MTLBuffer>)bi->buf;
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            if (cb) {
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                if (blit) {
+                    [blit fillBuffer:b range:NSMakeRange((NSUInteger)offset, (NSUInteger)len) value:0];
+                    [blit endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if (cb.status == MTLCommandBufferStatusCompleted) {
+                        return PM_OK;
+                    }
+                }
+            }
+        }
+    }
+    if (bi->contents) {
+        volatile uint8_t *vp = (volatile uint8_t *)bi->contents + offset;
+        for (size_t i = 0; i < len; i++) vp[i] = 0u;
+        return PM_OK;
+    }
+    return PM_DEVICE;
+}
+
 PmStatus pm_free(PmBuffer buffer) {
     if (!buffer) return PM_OK;
     PmBufImpl *bi = (PmBufImpl *)buffer;

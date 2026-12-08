@@ -566,3 +566,206 @@ pg_commit_salted :: (from:PgStore,i:int,k:int,model:int,salt:int,tok:[]int,step:
     if sm<0 {return from;}
     return pg_commit(from,i,k,sm,tok,step);
 }
+
+// Owner-First Request Tiers, 16:1 Aging Bound, Local KV Reserve & Tier-Ordered Eviction (#1213).
+// Normative tier ranks: LOCAL (2) > TRUSTED (1) > MESH (0).
+PG_REQ_TIER_MESH       :: 0;
+PG_REQ_TIER_TRUSTED    :: 1;
+PG_REQ_TIER_LOCAL      :: 2;
+PG_TIER_AGING_INTERVAL :: 16;
+PG_RESERVE_MAX_PCT     :: 90;
+
+PgTierQueueItem :: struct {
+    valid: bool;
+    tier: int;
+    need_pages: int;
+    wait_higher_admits: int;
+    order: int;
+}
+
+pg_clamp_tier :: (tier:int)->int #export_c #effects(all) {
+    if tier<PG_REQ_TIER_MESH {return PG_REQ_TIER_MESH;} // mutant: equivalent (tier == 0 returns 0 in both branches)
+    if tier>PG_REQ_TIER_LOCAL {return PG_REQ_TIER_LOCAL;} // mutant: equivalent (tier == 2 returns 2 in both branches)
+    return tier;
+}
+
+// Monotone peer-tier capping: peers may lower via x-mesh-request-tier, never raise above host_tier.
+pg_cap_peer_tier :: (host_tier:int,requested_tier:int)->int #export_c #effects(all) {
+    h:=pg_clamp_tier(host_tier);
+    r:=pg_clamp_tier(requested_tier);
+    return ifx r<h then r else h; // mutant: equivalent (r == h returns equal value)
+}
+
+pg_clamp_reserve_pct :: (pct:int)->int #export_c #effects(all) {
+    if pct<0 {return 0;} // mutant: equivalent (pct == 0 returns 0 in both branches)
+    if pct>PG_RESERVE_MAX_PCT {return PG_RESERVE_MAX_PCT;} // mutant: equivalent (pct == 90 returns 90 in both branches)
+    return pct;
+}
+
+pg_local_reserve_pages :: (total_pages:int,reserve_pct:int)->int #export_c #effects(all) {
+    if total_pages<=0 {return 0;} // mutant: equivalent (total_pages == 0 gives (0*pct)/100 == 0)
+    return (total_pages*pg_clamp_reserve_pct(reserve_pct))/100;
+}
+
+// Non-local requests cannot allocate into reserved local pages.
+pg_tier_can_allocate :: (tier:int,need_pages:int,free_pages:int,total_pages:int,non_local_used:int,reserve_pct:int)->bool #export_c #effects(all) {
+    if need_pages<=0 || total_pages<=0 || free_pages<need_pages || non_local_used<0 {return false;}
+    if pg_clamp_tier(tier)==PG_REQ_TIER_LOCAL {return true;}
+    budget:=total_pages-pg_local_reserve_pages(total_pages,reserve_pct);
+    return non_local_used+need_pages<=budget;
+}
+
+// Every 16 higher-tier admissions promote a lower-tier waiter by +1 rank (capped at LOCAL).
+pg_tier_effective_rank :: (tier:int,wait_higher_admits:int)->int #export_c #effects(all) {
+    t:=pg_clamp_tier(tier);
+    if wait_higher_admits<PG_TIER_AGING_INTERVAL {return t;}
+    r:=t+wait_higher_admits/PG_TIER_AGING_INTERVAL;
+    if r>PG_REQ_TIER_LOCAL {return PG_REQ_TIER_LOCAL;} // mutant: equivalent (r == 2 returns 2 in both branches)
+    return r;
+}
+
+pg_tier_pick_next :: (items:[]const PgTierQueueItem,free_pages:int,total_pages:int,non_local_used:int,reserve_pct:int)->int #export_c #effects(all) {
+    best:=-1;
+    best_rank:=0; // mutant: equivalent (only read after best >= 0 is set on first candidate)
+    best_tier:=0; // mutant: equivalent (only read after best >= 0 is set on first candidate)
+    for i:0..<items.count {
+        cur:=items[i];
+        if !cur.valid {continue;}
+        if !pg_tier_can_allocate(cur.tier,cur.need_pages,free_pages,total_pages,non_local_used,reserve_pct) {continue;}
+        t:=pg_clamp_tier(cur.tier);
+        r:=pg_tier_effective_rank(t,cur.wait_higher_admits);
+        if best<0 || r>best_rank || (r==best_rank && t>best_tier) || (r==best_rank && t==best_tier && cur.order<items[best].order) {
+            best=i;
+            best_rank=r;
+            best_tier=t;
+        }
+    }
+    return best;
+}
+
+// Records admission of items[admitted_idx]; increments wait_higher_admits ONLY for strictly lower tiers
+// so waiting behind own tier never ages.
+pg_tier_record_admit :: (items:[]PgTierQueueItem,admitted_idx:int)->int #export_c #effects(all) {
+    if admitted_idx<0 || admitted_idx>=items.count || !items[admitted_idx].valid {return -1;}
+    adm_tier:=pg_clamp_tier(items[admitted_idx].tier);
+    items[admitted_idx].valid=false;
+    aged:=0;
+    for i:0..<items.count {
+        if items[i].valid && pg_clamp_tier(items[i].tier)<adm_tier {
+            items[i].wait_higher_admits+=1;
+            aged+=1;
+        }
+    }
+    return aged;
+}
+
+// Tier-ordered KV eviction: MESH (0) first, then TRUSTED (1), then LOCAL (2), LRU by stamp within tier.
+pg_tier_pick_evict_victim :: (valid:[]const bool,pinned:[]const bool,tier:[]const int,stamp:[]const int)->int #export_c #effects(all) {
+    n:=valid.count;
+    if n<=0 || pinned.count!=n || tier.count!=n || stamp.count!=n {return -1;} // mutant: equivalent (when n == 0, 0..<0 loop returns victim == -1)
+    victim:=-1;
+    victim_tier:=0; // mutant: equivalent (only read after victim >= 0 is set on first candidate)
+    for i:0..<n {
+        if !valid[i] || pinned[i] {continue;}
+        t:=pg_clamp_tier(tier[i]);
+        if victim<0 || t<victim_tier || (t==victim_tier && stamp[i]<stamp[victim]) {
+            victim=i;
+            victim_tier=t;
+        }
+    }
+    return victim;
+}
+
+#test "request tiers enforce monotone capping, local KV reserve, 16:1 aging bound, and tier-ordered eviction" {
+    #assert pg_clamp_tier(-1)==PG_REQ_TIER_MESH && pg_clamp_tier(0)==0 && pg_clamp_tier(1)==1 && pg_clamp_tier(2)==2 && pg_clamp_tier(3)==PG_REQ_TIER_LOCAL;
+    #assert pg_cap_peer_tier(PG_REQ_TIER_LOCAL,PG_REQ_TIER_MESH)==PG_REQ_TIER_MESH;
+    #assert pg_cap_peer_tier(PG_REQ_TIER_TRUSTED,PG_REQ_TIER_LOCAL)==PG_REQ_TIER_TRUSTED;
+    #assert pg_cap_peer_tier(PG_REQ_TIER_MESH,PG_REQ_TIER_LOCAL)==PG_REQ_TIER_MESH;
+    #assert pg_cap_peer_tier(PG_REQ_TIER_TRUSTED,PG_REQ_TIER_TRUSTED)==PG_REQ_TIER_TRUSTED;
+
+    #assert pg_clamp_reserve_pct(-5)==0 && pg_clamp_reserve_pct(0)==0 && pg_clamp_reserve_pct(1)==1 && pg_clamp_reserve_pct(90)==90 && pg_clamp_reserve_pct(91)==90;
+    #assert pg_local_reserve_pages(0,50)==0 && pg_local_reserve_pages(-1,50)==0 && pg_local_reserve_pages(2,50)==1 && pg_local_reserve_pages(100,90)==90;
+    #assert pg_local_reserve_pages(1,90)==0;
+
+    // 100 total pages, 30% local reserve -> non-local budget is 70 pages; also test 1-page boundaries
+    #assert pg_tier_can_allocate(PG_REQ_TIER_LOCAL,1,1,1,0,0);
+    #assert !pg_tier_can_allocate(PG_REQ_TIER_LOCAL,0,100,100,0,30);
+    #assert !pg_tier_can_allocate(PG_REQ_TIER_LOCAL,10,5,100,0,30);
+    #assert !pg_tier_can_allocate(PG_REQ_TIER_LOCAL,10,10,0,0,30);
+    #assert !pg_tier_can_allocate(PG_REQ_TIER_LOCAL,10,10,100,-1,30);
+    #assert pg_tier_can_allocate(PG_REQ_TIER_LOCAL,30,30,100,70,30);
+    #assert pg_tier_can_allocate(PG_REQ_TIER_TRUSTED,10,40,100,60,30);
+    #assert !pg_tier_can_allocate(PG_REQ_TIER_TRUSTED,11,40,100,60,30);
+    #assert !pg_tier_can_allocate(PG_REQ_TIER_MESH,1,30,100,70,30);
+
+    // 16:1 aging bound: 15 higher admits do not promote; 16 promotes by 1; 32 promotes by 2 (capped at LOCAL)
+    #assert pg_tier_effective_rank(PG_REQ_TIER_MESH,-16)==0 && pg_tier_effective_rank(PG_REQ_TIER_MESH,0)==0;
+    #assert pg_tier_effective_rank(PG_REQ_TIER_MESH,15)==0 && pg_tier_effective_rank(PG_REQ_TIER_MESH,16)==1;
+    #assert pg_tier_effective_rank(PG_REQ_TIER_MESH,31)==1 && pg_tier_effective_rank(PG_REQ_TIER_MESH,32)==2;
+    #assert pg_tier_effective_rank(PG_REQ_TIER_TRUSTED,32)==2 && pg_tier_effective_rank(PG_REQ_TIER_TRUSTED,16)==2;
+
+    // Priority order & aging in queue: LOCAL > TRUSTED > MESH, FIFO within tier
+    q:=[4]PgTierQueueItem.[
+        PgTierQueueItem.{valid=true,tier=PG_REQ_TIER_MESH,need_pages=10,wait_higher_admits=0,order=1},
+        PgTierQueueItem.{valid=true,tier=PG_REQ_TIER_TRUSTED,need_pages=10,wait_higher_admits=0,order=2},
+        PgTierQueueItem.{valid=true,tier=PG_REQ_TIER_LOCAL,need_pages=10,wait_higher_admits=0,order=3},
+        PgTierQueueItem.{valid=true,tier=PG_REQ_TIER_LOCAL,need_pages=10,wait_higher_admits=0,order=4}
+    ];
+    #assert pg_tier_pick_next(q[..],50,100,0,30)==2;
+    // Admitting LOCAL (idx 2) ages MESH and TRUSTED (2 items), NOT the other LOCAL (idx 3)!
+    #assert pg_tier_record_admit(q[..],2)==2 && !q[2].valid && q[0].wait_higher_admits==1 && q[1].wait_higher_admits==1 && q[3].wait_higher_admits==0;
+    #assert pg_tier_record_admit(q[..],2)== -1 && pg_tier_record_admit(q[..],-1)== -1 && pg_tier_record_admit(q[..],4)== -1;
+    // After 16 higher admits, TRUSTED reaches effective rank 2 (ties LOCAL by base tier LOCAL > TRUSTED)
+    q[1].wait_higher_admits=16;
+    #assert pg_tier_pick_next(q[..],50,100,0,30)==3;
+    // Remove remaining LOCAL; now aged MESH (32 admits -> rank 2) beats unaged TRUSTED (rank 1) when fitting outside reserve
+    q[3].valid=false;
+    q[1].wait_higher_admits=0;
+    q[0].wait_higher_admits=32;
+    #assert pg_tier_pick_next(q[..],50,100,0,30)==0;
+    // Even when aged to rank 2, MESH is still blocked from local reserve!
+    #assert pg_tier_pick_next(q[..],20,100,65,30)== -1;
+    // Admitting index 0 works (kills admitted_idx < 0 -> <= 0 / 0 -> 1)
+    #assert pg_tier_record_admit(q[..],0)==0 && !q[0].valid;
+    // Tie-break by lower order within equal rank & tier, equal order keeps earlier item, and lower rank with lower order does NOT beat higher rank
+    q2:=[3]PgTierQueueItem.[
+        PgTierQueueItem.{valid=true,tier=PG_REQ_TIER_TRUSTED,need_pages=5,wait_higher_admits=0,order=10},
+        PgTierQueueItem.{valid=true,tier=PG_REQ_TIER_TRUSTED,need_pages=5,wait_higher_admits=0,order=5},
+        PgTierQueueItem.{valid=true,tier=PG_REQ_TIER_TRUSTED,need_pages=5,wait_higher_admits=0,order=5}
+    ];
+    #assert pg_tier_pick_next(q2[..],20,100,0,30)==1;
+    q3:=[2]PgTierQueueItem.[
+        PgTierQueueItem.{valid=true,tier=PG_REQ_TIER_TRUSTED,need_pages=5,wait_higher_admits=16,order=10},
+        PgTierQueueItem.{valid=true,tier=PG_REQ_TIER_TRUSTED,need_pages=5,wait_higher_admits=0,order=1}
+    ];
+    #assert pg_tier_pick_next(q3[..],20,100,0,30)==0;
+
+    // Tier-ordered eviction: MESH -> TRUSTED -> LOCAL, skipping pinned/invalid, LRU within tier
+    v:=[4]bool.[true,true,true,true];
+    p:=[4]bool.[false,true,false,false];
+    tr:=[4]int.[PG_REQ_TIER_LOCAL,PG_REQ_TIER_MESH,PG_REQ_TIER_TRUSTED,PG_REQ_TIER_MESH];
+    st:=[4]int.[1,2,3,99];
+    // Slot 1 is MESH but pinned -> evicts unpinned MESH slot 3 even though LOCAL slot 0 has oldest stamp 1!
+    #assert pg_tier_pick_evict_victim(v[..],p[..],tr[..],st[..])==3;
+    // When MESH slot 0 is picked first, higher-tier TRUSTED/LOCAL with older stamp must NOT replace it!
+    v_ord:=[3]bool.[true,true,true]; p_ord:=[3]bool.[false,false,false];
+    tr_ord:=[3]int.[PG_REQ_TIER_MESH,PG_REQ_TIER_TRUSTED,PG_REQ_TIER_LOCAL];
+    st_ord:=[3]int.[100,5,1];
+    #assert pg_tier_pick_evict_victim(v_ord[..],p_ord[..],tr_ord[..],st_ord[..])==0;
+    // Equal tier & equal stamp keeps earlier slot (slot 0 over slot 1)
+    v_eq:=[2]bool.[true,true]; p_eq:=[2]bool.[false,false]; tr_eq:=[2]int.[1,1]; st_eq:=[2]int.[10,10];
+    #assert pg_tier_pick_evict_victim(v_eq[..],p_eq[..],tr_eq[..],st_eq[..])==0;
+    // Lower stamp in same tier wins
+    st_eq[0]=20;
+    #assert pg_tier_pick_evict_victim(v_eq[..],p_eq[..],tr_eq[..],st_eq[..])==1;
+    // Single-element slice works and all-pinned returns -1
+    v_one:=[1]bool.[true]; p_one:=[1]bool.[false]; tr_one:=[1]int.[0]; st_one:=[1]int.[5];
+    #assert pg_tier_pick_evict_victim(v_one[..],p_one[..],tr_one[..],st_one[..])==0;
+    p_one[0]=true;
+    #assert pg_tier_pick_evict_victim(v_one[..],p_one[..],tr_one[..],st_one[..])== -1;
+    // Mismatched or empty slices refuse
+    #assert pg_tier_pick_evict_victim(v[0..<0],p[0..<0],tr[0..<0],st[0..<0])== -1;
+    #assert pg_tier_pick_evict_victim(v[..],p[0..<3],tr[..],st[..])== -1;
+    #assert pg_tier_pick_evict_victim(v[..],p[..],tr[0..<3],st[..])== -1;
+    #assert pg_tier_pick_evict_victim(v[..],p[..],tr[..],st[0..<3])== -1;
+}

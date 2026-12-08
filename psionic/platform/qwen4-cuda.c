@@ -664,6 +664,7 @@ typedef struct {
     float    *logits;
     uint64_t  salt_id;
     int64_t   expires_at_ms;
+    int       request_tier;
     size_t    gdn_bytes_alloc;
     size_t    conv_bytes_alloc;
     size_t    ple_bytes_alloc;
@@ -978,6 +979,8 @@ struct Qwen4Session {
     int64_t           cur_now_ms;
     int64_t           cache_ttl_ms;
     int               zdr_mode;
+    int               cur_request_tier;
+    int               local_kv_reserve_percent;
     Q4PrefixSnap      snaps[Q4_MAX_SNAPS];
 
     /* Optional chunk-by-chunk prefill progress callback */
@@ -2847,8 +2850,69 @@ static void q4_df_reset_supplement(Qwen4Session *s) {
     for (int i = 0; i < QWEN4_DFLASH_MAX_SUPP; i++) s->dflash_supp_gpu_ids[i] = -1;
 }
 
+void ps_zero_slot_kv_and_act(Qwen4Session *s) {
+    if (!s) return;
+    const Qwen4GGUFHParams *hp = &s->gguf.hp;
+    const size_t kv_head_u16 = (s->kv_mode == 1) ? 136ULL : ((s->kv_mode == 2) ? 72ULL : (size_t)hp->head_dim);
+    const size_t kv_bytes = (size_t)(s->kv_cap + Q4_MAX_BATCH) * (size_t)hp->n_head_kv * kv_head_u16 * sizeof(uint16_t);
+    const size_t idx_raw_bytes = (size_t)(s->kv_cap + Q4_MAX_BATCH) * (size_t)hp->indexer_key_length * 2ULL;
+    const size_t idx_pool_bytes = (size_t)((s->kv_cap + Q4_MAX_BATCH) / 4 + 4) * (size_t)hp->indexer_key_length * 2ULL;
+    /* 1. Overwrite retired QSA KV & indexer slabs via cuMemsetD32Async (pc_fill) on decode stream */
+    for (int a = 0; a < s->n_attn_all; a++) {
+        if (s->d_kv_k[a] && kv_bytes >= 4ULL)             pc_fill(s->d_kv_k[a], 0, kv_bytes / 4ULL, s->stream);
+        if (s->d_kv_v[a] && kv_bytes >= 4ULL)             pc_fill(s->d_kv_v[a], 0, kv_bytes / 4ULL, s->stream);
+        if (s->d_idx_k_raw[a] && idx_raw_bytes >= 4ULL)   pc_fill(s->d_idx_k_raw[a], 0, idx_raw_bytes / 4ULL, s->stream);
+        if (s->d_idx_k_pool[a] && idx_pool_bytes >= 4ULL) pc_fill(s->d_idx_k_pool[a], 0, idx_pool_bytes / 4ULL, s->stream);
+    }
+    size_t pos3d_words = (size_t)(s->kv_cap + Q4_MAX_BATCH) * 3ULL;
+    if (s->d_cell_pos3d && pos3d_words)     pc_fill(s->d_cell_pos3d, 0, pos3d_words, s->stream);
+    if (s->d_mtp_cell_pos3d && pos3d_words) pc_fill(s->d_mtp_cell_pos3d, 0, pos3d_words, s->stream);
+    /* 2. Overwrite recurrent states (gdn_state, gdn_conv_hist, ple_conv_hist, mtp_h_nextn, rings) */
+    size_t gdn_st_elems = (size_t)s->n_recr_trunk * (size_t)hp->ssm_dt_rank *
+                          (size_t)hp->ssm_state_size * (size_t)hp->ssm_state_size;
+    size_t gdn_st_words = s->gdn_use_bf16 ? ((gdn_st_elems + 1ULL) / 2ULL) : gdn_st_elems;
+    size_t gdn_ch_words = (size_t)s->n_recr_trunk * 8192ULL * 3ULL;
+    size_t ple_ch_words = (size_t)hp->hc_dim * 9ULL;
+    if (s->d_gdn_state && gdn_st_words)          pc_fill(s->d_gdn_state, 0, gdn_st_words, s->stream);
+    if (s->d_gdn_conv_hist && gdn_ch_words)      pc_fill(s->d_gdn_conv_hist, 0, gdn_ch_words, s->stream);
+    if (s->d_ple_conv_hist && ple_ch_words)      pc_fill(s->d_ple_conv_hist, 0, ple_ch_words, s->stream);
+    if (s->d_mtp_h_nextn && hp->hc_dim > 0)      pc_fill(s->d_mtp_h_nextn, 0, (size_t)hp->hc_dim, s->stream);
+    if (s->d_ring_gdn_conv_hist && gdn_ch_words) pc_fill(s->d_ring_gdn_conv_hist, 0, (size_t)Q4_RING_SLOTS * gdn_ch_words, s->stream);
+    if (s->d_ring_ple_conv_hist && ple_ch_words) pc_fill(s->d_ring_ple_conv_hist, 0, (size_t)Q4_RING_SLOTS * ple_ch_words, s->stream);
+    if (s->d_ring_trunk_hc && hp->hc_dim > 0)    pc_fill(s->d_ring_trunk_hc, 0, (size_t)Q4_VERIFY_SLOTS * (size_t)hp->hc_dim, s->stream);
+    /* 3. Overwrite scratch activations & output logits */
+    size_t B = (size_t)((s->max_batch > 0) ? s->max_batch : Q4_MAX_BATCH);
+    if (s->d_tok_ids)     pc_fill(s->d_tok_ids, 0, B, s->stream);
+    if (s->d_inp_embd)    pc_fill(s->d_inp_embd, 0, B * (size_t)hp->n_embd, s->stream);
+    if (s->d_res_a)       pc_fill(s->d_res_a, 0, B * (size_t)hp->hc_dim, s->stream);
+    if (s->d_res_b)       pc_fill(s->d_res_b, 0, B * (size_t)hp->hc_dim, s->stream);
+    if (s->d_cur)         pc_fill(s->d_cur, 0, B * (size_t)hp->n_embd, s->stream);
+    if (s->d_sub_out)     pc_fill(s->d_sub_out, 0, B * (size_t)hp->n_embd, s->stream);
+    if (s->d_qkv_buf)     pc_fill(s->d_qkv_buf, 0, B * 12288ULL, s->stream);
+    if (s->d_conv_out)    pc_fill(s->d_conv_out, 0, B * 8192ULL, s->stream);
+    if (s->d_gdn_out)     pc_fill(s->d_gdn_out, 0, B * 4096ULL, s->stream);
+    if (s->d_attn_cur)    pc_fill(s->d_attn_cur, 0, B * 4096ULL, s->stream);
+    if (s->d_moe_logits)  pc_fill(s->d_moe_logits, 0, B * 264ULL, s->stream);
+    if (s->d_logits && hp->n_vocab > 0) {
+        pc_fill(s->d_logits, 0, (size_t)Q4_VERIFY_SLOTS * (size_t)hp->n_vocab, s->stream);
+    }
+    pc_sync_stream(s->stream);
+    /* 4. Volatile wipe host pinned logits and live tokens */
+    if (s->h_logits && hp->n_vocab > 0) {
+        psionic_secure_zero(s->h_logits, (size_t)Q4_VERIFY_SLOTS * (size_t)hp->n_vocab * sizeof(float));
+    }
+    if (s->live_tokens && s->max_ctx > 0) {
+        psionic_secure_zero(s->live_tokens, (size_t)s->max_ctx * sizeof(int32_t));
+    }
+    s->logits_valid = 0;
+    s->logits_synced = 0;
+}
+
 void qwen4_session_reset(Qwen4Session *s) {
     if (!s) return;
+    if (s->zdr_mode) {
+        ps_zero_slot_kv_and_act(s);
+    }
     const Qwen4GGUFHParams *hp = &s->gguf.hp;
     s->pos = 0;
     s->mrope_pos = 0;
@@ -7822,6 +7886,16 @@ void qwen4_session_set_cache_policy(Qwen4Session *s, uint64_t req_salt_id, int64
     if (s->pos == 0) s->live_salt_id = req_salt_id;
 }
 
+void qwen4_session_set_request_tier(Qwen4Session *s, int request_tier, int local_kv_reserve_percent) {
+    if (!s) return;
+    if (request_tier < 0) request_tier = 0;
+    if (request_tier > 2) request_tier = 2;
+    if (local_kv_reserve_percent < 0) local_kv_reserve_percent = 0;
+    if (local_kv_reserve_percent > 90) local_kv_reserve_percent = 90;
+    s->cur_request_tier = request_tier;
+    s->local_kv_reserve_percent = local_kv_reserve_percent;
+}
+
 int qwen4_prefix_sweep_expired(Qwen4Session *s, int64_t now_ms) {
     if (!s) return 0;
     int64_t eff_now = (now_ms > 0) ? now_ms : s->cur_now_ms;
@@ -7868,6 +7942,7 @@ static void q4_build_prefix_slot_views(const Qwen4Session *s,
             m.common_prefix = req_tokens ? q4_common_prefix_len(sn_rv, req_rv) : 0;
             m.salt_id = sn->salt_id;
             m.expires_at_ms = sn->expires_at_ms;
+            m.request_tier = (int64_t)sn->request_tier;
         }
         out_slots[i] = m;
     }
@@ -7905,9 +7980,10 @@ void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
     coax_t_Q4PrefixSlot slots[Q4_MAX_SNAPS];
     q4_build_prefix_slot_views(s, tokens, n_tokens, slots);
     const coax_rv_t_Q4PrefixSlot slots_rv = { slots, (int64_t)n_slots };
-    coax_t_Q4PrefixSavePlan plan = q4_prefix_plan_save_salted(
+    int64_t reserve_slots = ((int64_t)n_slots * (int64_t)s->local_kv_reserve_percent) / 100;
+    coax_t_Q4PrefixSavePlan plan = q4_prefix_plan_save_tiered(
         slots_rv, (int64_t)n_slots, (int64_t)n_tokens, (int64_t)s->max_ctx,
-        s->cur_salt_id, s->cur_now_ms);
+        s->cur_salt_id, s->cur_now_ms, (int64_t)s->cur_request_tier, reserve_slots);
     if (plan.action == 0 || plan.slot < 0 || plan.slot >= n_slots) return;
     int slot = (int)plan.slot;
 
@@ -8015,6 +8091,7 @@ void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
     next_sn.last_used     = ++s->snap_clock;
     next_sn.salt_id       = s->cur_salt_id;
     next_sn.expires_at_ms = (s->cache_ttl_ms > 0 && s->cur_now_ms > 0) ? (s->cur_now_ms + s->cache_ttl_ms) : 0;
+    next_sn.request_tier  = s->cur_request_tier;
     next_sn.valid         = 1;
     s->live_salt_id       = s->cur_salt_id;
 

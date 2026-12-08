@@ -1,0 +1,277 @@
+// Authority OACI v1 Tier 1 OA3E Hybrid KEM-768 Seal & Open (`oaci-kem.coax`).
+//
+// Thin #authority crypto-composition module over `psionic/lib/oaci.coax`,
+// `@coax/crypto/x25519.coax`, and `@coax/crypto/ml_kem.coax`:
+//   - `oaci_kem768_keygen`
+//   - `oaci_seal_request_tier1` (OA3E suite 0x0201: X25519 + ML-KEM-768 + BLAKE3-Keyed + XChaCha20-Poly1305)
+//   - `oaci_open_request_tier1` (Step 9 blind-admission unsealer into caller-owned plaintext buffer)
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/oaci-kem.coax
+//   ./coax/bin/coax mutate psionic/lib/oaci-kem.coax --root-only --native
+#load "oaci.coax";
+#load "@coax/crypto/x25519.coax";
+#load "@coax/crypto/ml_kem.coax";
+#authority;
+
+oaci_kem768_keygen :: (seed96: [] const u8, pub1216: [] u8, dk2432: [] u8) -> bool #export_c #effects(all) {
+  if seed96.count != OACI_KEM768_SEED_BYTES || pub1216.count != OACI_KEM768_PUB_BYTES || dk2432.count != OACI_KEM768_DK_BYTES {
+    return false;
+  }
+  s_copy: [96] u8;
+  defer { secure_zero(s_copy[..]); } // mutant: equivalent (dead stack key wipe)
+  for i: 0..<96 { s_copy[i] = seed96[i]; }
+  if !x25519_public_from_secret(s_copy[0..<32], pub1216[0..<32]) { return false; } // mutant: equivalent (valid 32-byte slice always succeeds)
+  for i: 0..<32 { dk2432[i] = s_copy[i]; } // mutant: equivalent (dk2432[32] is immediately overwritten by mlkem768_keygen_internal)
+  return mlkem768_keygen_internal(s_copy[32..<96], pub1216[32..<OACI_KEM768_PUB_BYTES], dk2432[32..<OACI_KEM768_DK_BYTES]);
+}
+
+oaci_tier1_box_header_ok :: (box: [] const u8) -> bool #effects(all) {
+  if box.count < OACI_BOX768_OVERHEAD || box.count > OACI_BOX768_OVERHEAD + OACI_MAX_FRAME_PLAIN {
+    return false;
+  }
+  if box[0] != OACI_OA3E_MAGIC_0 || box[1] != OACI_OA3E_MAGIC_1 ||
+     box[2] != OACI_OA3E_MAGIC_2 || box[3] != OACI_OA3E_MAGIC_3 ||
+     box[4] != OACI_OA3E_VERSION {
+    return false;
+  }
+  suite := (cast(u16) box[5] << 8) | cast(u16) box[6];
+  if suite != OACI_SUITE_MLKEM768_XCP || box[35] != 0 || (box[36] & cast(u8) OACI_FLAG_HW_PSK) != 0 {
+    return false;
+  }
+  return oaci_x25519_pk_ok(box[39..<71]);
+}
+
+// Seals a Tier 1 OACI v1 request payload under OA3E suite 0x0201 (X25519 + ML-KEM-768 + BLAKE3-Keyed + XChaCha20-Poly1305).
+// Returns total sealed box length (OACI_BOX768_OVERHEAD + plain.count) or -1 on error, and populates out_keys[0].
+oaci_seal_request_tier1 :: (
+  rx_pub1216: [] const u8,
+  epoch_id: u64,
+  object_id16: [] const u8,
+  aad_bytes: [] const u8,
+  plain: [] const u8,
+  rand88: [] const u8,
+  out_box: [] u8,
+  out_keys: [] OaciSessionKeys
+) -> int #export_c #effects(all) {
+  if rx_pub1216.count != OACI_KEM768_PUB_BYTES || object_id16.count != 16 ||
+     rand88.count != OACI_SEAL768_RAND_BYTES || plain.count > OACI_MAX_FRAME_PLAIN ||
+     out_box.count < OACI_BOX768_OVERHEAD + plain.count || out_keys.count != 1 {
+    return -1;
+  }
+  if !oaci_x25519_pk_ok(rx_pub1216[0..<32]) { return -1; }
+
+  pub_c: [OACI_KEM768_PUB_BYTES] u8;
+  for i: 0..<OACI_KEM768_PUB_BYTES { pub_c[i] = rx_pub1216[i]; }
+  r_c: [OACI_SEAL768_RAND_BYTES] u8;
+  x_ss: [32] u8;
+  pq_ss: [32] u8;
+  th: [32] u8;
+  aad_h: [32] u8;
+  defer {
+    secure_zero(r_c[..]); // mutant: equivalent (dead stack key wipe)
+    secure_zero(x_ss[..]); // mutant: equivalent (dead stack key wipe)
+    secure_zero(pq_ss[..]); // mutant: equivalent (dead stack key wipe)
+  }
+  for i: 0..<OACI_SEAL768_RAND_BYTES { r_c[i] = rand88[i]; }
+
+  _ = oaci_write_oa3e_header(OACI_SUITE_MLKEM768_XCP, epoch_id, object_id16, cast(u32) OACI_MAX_FRAME_PLAIN, 0, out_box[0..<39]); // mutant: equivalent (oaci_write_oa3e_header writes bytes 0..38; 0..<40 is identical)
+  if !x25519_public_from_secret(r_c[0..<32], out_box[39..<71]) { return -1; } // mutant: equivalent (valid 32-byte slice always succeeds)
+  if !x25519_ecdh(r_c[0..<32], pub_c[0..<32], x_ss[..]) { return -1; } // mutant: equivalent (pub_c[0..32] already passed oaci_x25519_pk_ok)
+  if !mlkem768_encaps_internal(pub_c[32..<OACI_KEM768_PUB_BYTES], r_c[32..<64], out_box[71..<1159], pq_ss[..]) { return -1; } // mutant: equivalent (writes 1088 bytes; out_box[1159] is overwritten by key_commit)
+
+  empty_b: [1] u8;
+  _ = oaci_transcript_hash(out_box[0..<39], aad_bytes, rx_pub1216, empty_b[0..<0], out_box[39..<71], out_box[71..<1159], empty_b[0..<0], th[..]);
+  keys := oaci_derive_session_keys(th[..], pq_ss[..], x_ss[..], empty_b[0..<0]);
+  if !keys.ok { return -1; } // mutant: equivalent (all key inputs are fixed 32-byte arrays)
+
+  _ = oaci_sha256_bytes(aad_bytes, aad_h[..]);
+  _ = oaci_compute_key_commit(keys.k_commit[..], out_box[0..<39], aad_h[..], out_box[1159..<1191]); // mutant: equivalent (reads hdr bytes 0..38 only)
+  for i: 0..<24 { out_box[1191 + i] = r_c[64 + i]; }
+
+  p_buf: [OACI_MAX_FRAME_PLAIN] u8;
+  defer { secure_zero(p_buf[..]); } // mutant: equivalent (dead stack plaintext wipe)
+  for i: 0..<plain.count { p_buf[i] = plain[i]; }
+  if !xcp_seal(keys.k_req[..], out_box[1191..<1215], aad_h[..], p_buf[0..<plain.count], out_box[1215 ..< 1215 + plain.count + 16], false) {
+    return -1; // mutant: equivalent (validated sizes always succeed in xcp_seal)
+  }
+  out_keys[0] = keys;
+  return OACI_BOX768_OVERHEAD + plain.count;
+}
+
+// Step 9: Opens a Tier 1 OACI v1 request envelope (suite 0x0201) into caller-owned out_plain buffer.
+// Returns plaintext length (>= 0) on success and populates out_keys[0], or -1 (`seal_unopenable`).
+oaci_open_request_tier1 :: (
+  rx_dk2432: [] const u8,
+  aad_bytes: [] const u8,
+  box: [] const u8,
+  out_plain: [] u8,
+  out_keys: [] OaciSessionKeys
+) -> int #export_c #effects(all) {
+  if rx_dk2432.count != OACI_KEM768_DK_BYTES || out_keys.count != 1 || !oaci_tier1_box_header_ok(box) {
+    return -1;
+  }
+  plain_len := box.count - OACI_BOX768_OVERHEAD;
+  if out_plain.count < plain_len { return -1; }
+
+  dk_c: [OACI_KEM768_DK_BYTES] u8;
+  rx_pub: [OACI_KEM768_PUB_BYTES] u8;
+  eph_x: [32] u8;
+  mlkem_ct: [MLKEM768_CT_BYTES] u8;
+  x_ss: [32] u8;
+  pq_ss: [32] u8;
+  th: [32] u8;
+  aad_h: [32] u8;
+  want_kc: [32] u8;
+  nonce24: [24] u8;
+  ct_buf: [OACI_MAX_FRAME_PLAIN + 16] u8;
+  defer {
+    secure_zero(dk_c[..]); // mutant: equivalent (dead stack key wipe)
+    secure_zero(x_ss[..]); // mutant: equivalent (dead stack key wipe)
+    secure_zero(pq_ss[..]); // mutant: equivalent (dead stack key wipe)
+  }
+  for i: 0..<OACI_KEM768_DK_BYTES { dk_c[i] = rx_dk2432[i]; }
+  if !x25519_public_from_secret(dk_c[0..<32], rx_pub[0..<32]) { return -1; } // mutant: equivalent (valid 32-byte slice always succeeds)
+  for i: 0..<MLKEM768_EK_BYTES { rx_pub[32 + i] = dk_c[32 + 1152 + i]; }
+  for i: 0..<32 { eph_x[i] = box[39 + i]; }
+  for i: 0..<MLKEM768_CT_BYTES { mlkem_ct[i] = box[71 + i]; }
+
+  if !x25519_ecdh(dk_c[0..<32], eph_x[..], x_ss[..]) { return -1; } // mutant: equivalent (eph_x already passed oaci_x25519_pk_ok)
+  if !mlkem768_decaps_internal(dk_c[32..<OACI_KEM768_DK_BYTES], mlkem_ct[..], pq_ss[..]) { return -1; } // mutant: equivalent (fixed valid dk/ct sizes always decapsulate)
+
+  empty_b: [1] u8;
+  _ = oaci_transcript_hash(box[0..<39], aad_bytes, rx_pub[..], empty_b[0..<0], eph_x[..], mlkem_ct[..], empty_b[0..<0], th[..]);
+  keys := oaci_derive_session_keys(th[..], pq_ss[..], x_ss[..], empty_b[0..<0]);
+  if !keys.ok { return -1; } // mutant: equivalent (all key inputs are fixed 32-byte arrays)
+
+  _ = oaci_sha256_bytes(aad_bytes, aad_h[..]);
+  _ = oaci_compute_key_commit(keys.k_commit[..], box[0..<39], aad_h[..], want_kc[..]); // mutant: equivalent (reads hdr bytes 0..38 only)
+  if !oaci_bytes_eq32(want_kc[..], box[1159..<1191]) { return -1; }
+
+  for i: 0..<24 { nonce24[i] = box[1191 + i]; }
+  for i: 0..<(plain_len + 16) { ct_buf[i] = box[1215 + i]; }
+  if !xcp_open(keys.k_req[..], nonce24[..], aad_h[..], ct_buf[0 ..< plain_len + 16], out_plain[0..<plain_len], false) {
+    return -1;
+  }
+  out_keys[0] = keys;
+  return plain_len;
+}
+
+#test "KEM-768 wrapper input guards and Tier 1 header check refuse bad lengths/headers (fast)" {
+  seed96: [96] u8;
+  pub: [OACI_KEM768_PUB_BYTES] u8;
+  dk: [OACI_KEM768_DK_BYTES] u8;
+  #assert !oaci_kem768_keygen(seed96[0..<95], pub[..], dk[..]);
+  #assert !oaci_kem768_keygen(seed96[..], pub[0..<1215], dk[..]);
+  #assert !oaci_kem768_keygen(seed96[..], pub[..], dk[0..<2431]);
+
+  obj16: [16] u8; rand88: [88] u8; aad_b: [12] u8; plain_b: [11] u8;
+  box: [OACI_BOX768_OVERHEAD + 11] u8;
+  cli_keys: [1] OaciSessionKeys;
+  pub[0] = 9;
+  #assert oaci_seal_request_tier1(pub[0..<1215], 1, obj16[..], aad_b[..], plain_b[..], rand88[..], box[..], cli_keys[..]) == -1;
+  #assert oaci_seal_request_tier1(pub[..], 1, obj16[0..<15], aad_b[..], plain_b[..], rand88[..], box[..], cli_keys[..]) == -1;
+  #assert oaci_seal_request_tier1(pub[..], 1, obj16[..], aad_b[..], plain_b[..], rand88[0..<87], box[..], cli_keys[..]) == -1;
+  #assert oaci_seal_request_tier1(pub[..], 1, obj16[..], aad_b[..], plain_b[..], rand88[..], box[0 ..< OACI_BOX768_OVERHEAD + 10], cli_keys[..]) == -1;
+  #assert oaci_seal_request_tier1(pub[..], 1, obj16[..], aad_b[..], plain_b[..], rand88[..], box[..], cli_keys[0..<0]) == -1;
+  big_plain: [OACI_MAX_FRAME_PLAIN + 1] u8;
+  big_box: [OACI_BOX768_OVERHEAD + OACI_MAX_FRAME_PLAIN + 1] u8;
+  #assert oaci_seal_request_tier1(pub[..], 1, obj16[..], aad_b[..], big_plain[..], rand88[..], big_box[..], cli_keys[..]) == -1;
+  bad_pub: [OACI_KEM768_PUB_BYTES] u8;
+  #assert oaci_seal_request_tier1(bad_pub[..], 1, obj16[..], aad_b[..], plain_b[..], rand88[..], box[..], cli_keys[..]) == -1;
+
+  // Direct tests on oaci_tier1_box_header_ok kill every magic/ver/suite/flag/X25519/length mutant in 0 ms
+  #assert oaci_write_oa3e_header(OACI_SUITE_MLKEM768_XCP, 1, obj16[..], OACI_MAX_FRAME_PLAIN, 0, box[0..<39]);
+  box[39] = 9;
+  #assert oaci_tier1_box_header_ok(box[..]);
+  #assert oaci_tier1_box_header_ok(box[0..<OACI_BOX768_OVERHEAD]);
+  #assert !oaci_tier1_box_header_ok(box[0 ..< OACI_BOX768_OVERHEAD - 1]);
+  #assert oaci_write_oa3e_header(OACI_SUITE_MLKEM768_XCP, 1, obj16[..], OACI_MAX_FRAME_PLAIN, 0, big_box[0..<39]);
+  big_box[39] = 9;
+  #assert oaci_tier1_box_header_ok(big_box[0 ..< OACI_BOX768_OVERHEAD + OACI_MAX_FRAME_PLAIN]);
+  #assert !oaci_tier1_box_header_ok(big_box[..]);
+  for bi: 0..<5 {
+    tb := box; tb[bi] ^= 1;
+    #assert !oaci_tier1_box_header_ok(tb[..]);
+  }
+  tb := box; tb[5] = 0x03; #assert !oaci_tier1_box_header_ok(tb[..]);
+  tb = box; tb[6] = 0x02; #assert !oaci_tier1_box_header_ok(tb[..]);
+  tb = box; tb[35] = 0x01; #assert !oaci_tier1_box_header_ok(tb[..]);
+  tb = box; tb[36] = cast(u8) OACI_FLAG_HW_PSK; #assert !oaci_tier1_box_header_ok(tb[..]);
+  tb = box; tb[36] = cast(u8) OACI_FLAG_PQ_SENDER_SIG; #assert oaci_tier1_box_header_ok(tb[..]); // kills 35->36 & 36->37
+  tb = box; tb[39] = 0; #assert !oaci_tier1_box_header_ok(tb[..]);
+
+  opened: [32] u8;
+  srv_keys: [1] OaciSessionKeys;
+  #assert oaci_open_request_tier1(dk[0..<2431], aad_b[..], box[..], opened[..], srv_keys[..]) == -1;
+  #assert oaci_open_request_tier1(dk[..], aad_b[..], box[0 ..< OACI_BOX768_OVERHEAD - 1], opened[..], srv_keys[..]) == -1;
+  #assert oaci_open_request_tier1(dk[..], aad_b[..], box[..], opened[..], srv_keys[0..<0]) == -1;
+  #assert oaci_open_request_tier1(dk[..], aad_b[..], box[..], opened[0..<10], srv_keys[..]) == -1;
+}
+
+#test "OA3E Tier 1 KEM-768 seal/open round-trip and tamper rejection" #steps 300000000 {
+  // Non-zero upper bits in seed96[0] & rand88[0] survive RFC 7748 clamping (& 0xF8), killing 0..<N -> 1..<N
+  seed96: [96] u8;
+  for i: 0..<96 { seed96[i] = cast,trunc(u8) (i * 13 + 0x58); }
+  pub: [OACI_KEM768_PUB_BYTES] u8;
+  dk: [OACI_KEM768_DK_BYTES] u8;
+  #assert oaci_kem768_keygen(seed96[..], pub[..], dk[..]);
+  #assert pub[0] != 0 && pub[32] != 0 && dk[0] == seed96[0];
+
+  obj16: [16] u8; for i: 0..<16 { obj16[i] = cast(u8) (0x40 + i); }
+  rand88: [88] u8; for i: 0..<88 { rand88[i] = cast,trunc(u8) (i * 29 + 0x58); }
+  aad_b := [12] u8.[123, 34, 118, 34, 58, 34, 118, 49, 34, 125, 32, 32];
+  plain_b := [11] u8.[104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100];
+
+  box: [OACI_BOX768_OVERHEAD + 11] u8;
+  cli_keys: [1] OaciSessionKeys;
+  blen := oaci_seal_request_tier1(pub[..], 1, obj16[..], aad_b[..], plain_b[..], rand88[..], box[..], cli_keys[..]);
+  #assert blen == OACI_BOX768_OVERHEAD + 11 && cli_keys[0].ok;
+  #assert box[0] == 0x4F && box[14] == 1 && box[15] == 0x40 && box[33] == 0x10 && box[34] == 0;
+  #assert box[1191] == rand88[64] && box[1214] == rand88[87];
+
+  // Changing rand88[0] (bits 3..7) changes ephemeral X25519 pubkey box[39..71]
+  rand88_alt := rand88; rand88_alt[0] ^= 0x08;
+  box_alt: [OACI_BOX768_OVERHEAD + 11] u8;
+  #assert oaci_seal_request_tier1(pub[..], 1, obj16[..], aad_b[..], plain_b[..], rand88_alt[..], box_alt[..], cli_keys[..]) == blen;
+  #assert !oaci_bytes_eq32(box[39..<71], box_alt[39..<71]);
+
+  opened: [32] u8;
+  srv_keys: [1] OaciSessionKeys;
+  olen := oaci_open_request_tier1(dk[..], aad_b[..], box[..], opened[0..<11], srv_keys[..]);
+  #assert olen == 11 && srv_keys[0].ok;
+  for i: 0..<11 { #assert opened[i] == plain_b[i]; }
+  // Re-seal with original rand88 to verify cli_keys == srv_keys
+  #assert oaci_seal_request_tier1(pub[..], 1, obj16[..], aad_b[..], plain_b[..], rand88[..], box[..], cli_keys[..]) == blen;
+  #assert oaci_bytes_eq32(cli_keys[0].k_resp[..], srv_keys[0].k_resp[..]);
+
+  // Tamper byte 0 of key_commit, nonce, ciphertext, ML-KEM ct, X25519 eph, AAD, and final tag
+  tb := box; tb[1159] ^= 1;
+  #assert oaci_open_request_tier1(dk[..], aad_b[..], tb[..], opened[..], srv_keys[..]) == -1;
+  tb = box; tb[1191] ^= 1;
+  #assert oaci_open_request_tier1(dk[..], aad_b[..], tb[..], opened[..], srv_keys[..]) == -1;
+  tb = box; tb[1215] ^= 1;
+  #assert oaci_open_request_tier1(dk[..], aad_b[..], tb[..], opened[..], srv_keys[..]) == -1;
+  tb = box; tb[71] ^= 1;
+  #assert oaci_open_request_tier1(dk[..], aad_b[..], tb[..], opened[..], srv_keys[..]) == -1;
+  tb = box; tb[39] ^= 1;
+  #assert oaci_open_request_tier1(dk[..], aad_b[..], tb[..], opened[..], srv_keys[..]) == -1;
+  tb = box; tb[blen - 1] ^= 1;
+  #assert oaci_open_request_tier1(dk[..], aad_b[..], tb[..], opened[..], srv_keys[..]) == -1;
+  bad_aad := aad_b; bad_aad[0] ^= 1;
+  #assert oaci_open_request_tier1(dk[..], bad_aad[..], box[..], opened[..], srv_keys[..]) == -1;
+  // Invalid ML-KEM-768 ek (12-bit coeff >= 3329) rejected by mlkem768_encaps_internal
+  bad_ek := pub; for i: 32..<OACI_KEM768_PUB_BYTES { bad_ek[i] = 0xFF; }
+  #assert oaci_seal_request_tier1(bad_ek[..], 1, obj16[..], aad_b[..], plain_b[..], rand88[..], box[..], cli_keys[..]) == -1;
+
+  // Exact 0-byte and exact 4096-byte plaintext round-trips (kills > -> >= on OACI_MAX_FRAME_PLAIN)
+  zbox: [OACI_BOX768_OVERHEAD] u8;
+  #assert oaci_seal_request_tier1(pub[..], 2, obj16[..], aad_b[..], plain_b[0..<0], rand88[..], zbox[..], cli_keys[..]) == OACI_BOX768_OVERHEAD;
+  #assert oaci_open_request_tier1(dk[..], aad_b[..], zbox[..], opened[0..<0], srv_keys[..]) == 0;
+  max_p: [OACI_MAX_FRAME_PLAIN] u8; max_p[0] = 0xA1; max_p[OACI_MAX_FRAME_PLAIN - 1] = 0xB2;
+  max_box: [OACI_BOX768_OVERHEAD + OACI_MAX_FRAME_PLAIN] u8;
+  max_out: [OACI_MAX_FRAME_PLAIN] u8;
+  #assert oaci_seal_request_tier1(pub[..], 3, obj16[..], aad_b[..], max_p[..], rand88[..], max_box[..], cli_keys[..]) == OACI_BOX768_OVERHEAD + OACI_MAX_FRAME_PLAIN;
+  #assert oaci_open_request_tier1(dk[..], aad_b[..], max_box[..], max_out[..], srv_keys[..]) == OACI_MAX_FRAME_PLAIN;
+  #assert max_out[0] == 0xA1 && max_out[OACI_MAX_FRAME_PLAIN - 1] == 0xB2;
+}

@@ -632,7 +632,7 @@ static int write_all(int fd, const void *buf, size_t len) {
 static Q4_THREAD_LOCAL char g_tls_cors_origin[256];
 
 #define Q4_CORS_ALLOW_HEADERS \
-    "Content-Type, Authorization, X-Psionic-Cache-Salt, X-OpenAgents-Fail-Fast, X-Psionic-Wait, X-OpenCode-Session-Id, X-Psionic-Parent-Call-Id, X-Psionic-Turn-Index, X-Psionic-Anchor-Effort"
+    "Content-Type, Authorization, X-Psionic-Cache-Salt, X-OpenAgents-Fail-Fast, X-Psionic-Wait, X-OpenCode-Session-Id, X-Psionic-Parent-Call-Id, X-Psionic-Turn-Index, X-Psionic-Anchor-Effort, X-Mesh-Request-Tier, X-Mesh-Scope"
 
 static int send_json_resp_ex(int fd, int status, const char *reason, const char *extra_hdrs,
                              const char *json, size_t json_len) {
@@ -802,6 +802,14 @@ typedef struct {
     int                   cache_ttl_sec;
     int                   encrypt_disk_cache;
     uint8_t               cache_master_key[32];
+    int                   host_request_tier;
+    int                   local_kv_reserve_percent;
+    int                   scoped_tier_isolation;
+    char                  membership_scope_id[129];
+    int                   confidential_mode;
+#ifdef PSIONIC_HAS_OACI_COAX
+    PsionicOaciCtx        oaci;
+#endif
     uint64_t              ws_drafter_salt_id;
     int64_t               ws_drafter_expires_ms;
     const char           *exec_modules_dir;
@@ -953,6 +961,18 @@ Q4_WEAK_HOOK int qwen4_prefix_load_mmap(Qwen4Session *s, const char *path, int32
 }
 #endif /* QWEN4_CUSTOM_CACHE_HOOKS */
 
+#ifndef QWEN4_CUSTOM_TIER_HOOKS
+Q4_WEAK_HOOK void qwen4_session_set_request_tier(Qwen4Session *s, int request_tier, int local_kv_reserve_percent) {
+    (void)s;
+    (void)request_tier;
+    (void)local_kv_reserve_percent;
+}
+
+Q4_WEAK_HOOK void ps_zero_slot_kv_and_act(Qwen4Session *s) {
+    if (s) qwen4_session_reset(s);
+}
+#endif /* QWEN4_CUSTOM_TIER_HOOKS */
+
 #ifndef QWEN4_CUSTOM_L3_HOOKS
 Q4_WEAK_HOOK void qwen4_session_set_l3_skip_dram(Qwen4Session *s, int skip_dram_kv) {
     (void)s;
@@ -996,6 +1016,7 @@ static void apply_request_tenant_policy_locked(ServerState *sv, const PsionicTen
     if (!sv || !tc) return;
     int64_t ttl_ms = (sv->cache_ttl_sec > 0) ? ((int64_t)sv->cache_ttl_sec * 1000LL) : 0LL;
     qwen4_session_set_cache_policy(sv->sess, tc->salt_id, req_now_ms, ttl_ms, sv->zdr_mode);
+    qwen4_session_set_request_tier(sv->sess, tc->request_tier, sv->local_kv_reserve_percent);
     (void)qwen4_prefix_sweep_expired(sv->sess, req_now_ms);
     if ((sv->ws_drafter_expires_ms > 0 && req_now_ms >= sv->ws_drafter_expires_ms) ||
         sv->ws_drafter_salt_id != tc->salt_id) {
@@ -3843,8 +3864,21 @@ static void handle_inference(ServerState *sv, int fd,
     }
 
     char *body_cache_salt = js_get_str_alloc(body, end, "cache_salt");
+    char *req_model_str = js_get_str_alloc(body, end, "model");
+    int req_tier = psionic_classify_request_tier(sv->host_request_tier, hdr, hdr_len);
+    int is_priv = psionic_request_is_private(hdr, hdr_len, req_model_str);
+    free(req_model_str);
+    char tier_hdr_chk[32] = {0};
+    int has_tier_hdr = (hdr && hdr_len > 0 && psionic_extract_http_header(hdr, hdr_len, "X-Mesh-Request-Tier", tier_hdr_chk, sizeof(tier_hdr_chk)));
     PsionicTenantCtx req_tc;
-    (void)psionic_derive_tenant_from_http(sv->cache_master_key, hdr, hdr_len, body_cache_salt, &req_tc);
+    if (sv->scoped_tier_isolation || is_priv || has_tier_hdr || req_tier != PSIONIC_REQ_TIER_LOCAL) {
+        (void)psionic_derive_scoped_tenant_from_http(sv->cache_master_key, hdr, hdr_len, body_cache_salt,
+                                                     sv->membership_scope_id, req_tier, is_priv, &req_tc);
+    } else {
+        (void)psionic_derive_tenant_from_http(sv->cache_master_key, hdr, hdr_len, body_cache_salt, &req_tc);
+        req_tc.request_tier = req_tier;
+        req_tc.private_flag = 0;
+    }
     if (body_cache_salt) {
         psionic_secure_zero(body_cache_salt, strlen(body_cache_salt));
         free(body_cache_salt);
@@ -4814,8 +4848,21 @@ static void handle_prefix_prewarm(ServerState *sv, int fd, const char *hdr, size
     int system_only = js_get_bool(body, end, "system_only", 0);
 
     char *body_cache_salt = js_get_str_alloc(body, end, "cache_salt");
+    char *req_model_str = js_get_str_alloc(body, end, "model");
+    int req_tier = psionic_classify_request_tier(sv->host_request_tier, hdr, hdr_len);
+    int is_priv = psionic_request_is_private(hdr, hdr_len, req_model_str);
+    free(req_model_str);
+    char tier_hdr_chk[32] = {0};
+    int has_tier_hdr = (hdr && hdr_len > 0 && psionic_extract_http_header(hdr, hdr_len, "X-Mesh-Request-Tier", tier_hdr_chk, sizeof(tier_hdr_chk)));
     PsionicTenantCtx req_tc;
-    (void)psionic_derive_tenant_from_http(sv->cache_master_key, hdr, hdr_len, body_cache_salt, &req_tc);
+    if (sv->scoped_tier_isolation || is_priv || has_tier_hdr || req_tier != PSIONIC_REQ_TIER_LOCAL) {
+        (void)psionic_derive_scoped_tenant_from_http(sv->cache_master_key, hdr, hdr_len, body_cache_salt,
+                                                     sv->membership_scope_id, req_tier, is_priv, &req_tc);
+    } else {
+        (void)psionic_derive_tenant_from_http(sv->cache_master_key, hdr, hdr_len, body_cache_salt, &req_tc);
+        req_tc.request_tier = req_tier;
+        req_tc.private_flag = 0;
+    }
     if (body_cache_salt) {
         psionic_secure_zero(body_cache_salt, strlen(body_cache_salt));
         free(body_cache_salt);
@@ -5442,6 +5489,519 @@ static void handle_qualify(ServerState *sv, int fd) {
     buf_free(&out);
 }
 
+#ifdef PSIONIC_HAS_OACI_COAX
+/* ---- OACI v1 Tier 1 Confidential Inference Endpoints (/v1/oaci/keys & /v1/oaci/chat/completions) ---- */
+
+static int oaci_parse_cache_policy(const char *s) {
+    if (!s || !s[0]) return 1; /* memory_only default */
+    if (strcmp(s, "none") == 0) return 0;
+    if (strcmp(s, "memory_only") == 0) return 1;
+    if (strcmp(s, "encrypted_l3") == 0) return 2;
+    return -1;
+}
+
+static int oaci_parse_isolation(const char *s) {
+    if (!s || !s[0]) return 0; /* standard default */
+    if (strcmp(s, "standard") == 0) return 0;
+    if (strcmp(s, "single_tenant_batch") == 0) return 1;
+    return -1;
+}
+
+static int oaci_sha256_raw(const uint8_t *data, size_t len, uint8_t out32[32]) {
+    coax_string cs = { (const char *)data, (int64_t)len };
+    coax_t_S_Digest dg = S_hash(cs);
+    if (dg.error != 0) return -1;
+    for (size_t i = 0; i < 8u; i++) {
+        uint32_t w = dg.words.e[i];
+        out32[i * 4u + 0u] = (uint8_t)(w >> 24);
+        out32[i * 4u + 1u] = (uint8_t)(w >> 16);
+        out32[i * 4u + 2u] = (uint8_t)(w >> 8);
+        out32[i * 4u + 3u] = (uint8_t)w;
+    }
+    return 0;
+}
+
+static void handle_oaci_keys(ServerState *sv, int fd) {
+    if (!sv->oaci.initialized) {
+        send_error_json(fd, 503, "Service Unavailable", "OACI confidential inference not enabled");
+        return;
+    }
+    char kem_b64[1800];
+    char sig_b64[128];
+    char mmr_hex[65];
+    char lora_hex[65];
+    psionic_b64_encode_buf(sv->oaci.kem_pub, sizeof(sv->oaci.kem_pub), kem_b64, sizeof(kem_b64));
+    psionic_b64_encode_buf(sv->oaci.sig_pk, sizeof(sv->oaci.sig_pk), sig_b64, sizeof(sig_b64));
+    psionic_hex_encode_bytes(sv->oaci.cfg.loaded_model_merkle_root.e, 32u, mmr_hex);
+    psionic_hex_encode_bytes(sv->oaci.cfg.loaded_lora_sha256.e, 32u, lora_hex);
+    coax_string tn = oaci_tier_name(sv->oaci.cfg.local_at_level);
+
+    Buf b = {0};
+    buf_adds(&b, "{\"v\":\"openagents.oaci.v1\",\"at_level\":");
+    buf_add_json_str(&b, tn.data, (size_t)tn.count);
+    buf_adds(&b, ",\"oa3e_kem_pk_b64\":");
+    buf_add_json_str(&b, kem_b64, strlen(kem_b64));
+    buf_adds(&b, ",\"receipt_sig_pk_b64\":");
+    buf_add_json_str(&b, sig_b64, strlen(sig_b64));
+    buf_adds(&b, ",\"model_merkle_root\":");
+    buf_add_json_str(&b, mmr_hex, 64u);
+    buf_adds(&b, ",\"lora_sha256\":");
+    if (sv->oaci.cfg.has_loaded_lora) {
+        buf_add_json_str(&b, lora_hex, 64u);
+    } else {
+        buf_adds(&b, "null");
+    }
+    buf_adds(&b, "}");
+    send_json_resp(fd, 200, "OK", b.data, b.len);
+    buf_free(&b);
+}
+
+static void send_oaci_refusal(int fd, int http_status, const char *code_str, const char *reason_str) {
+    const char *http_txt = (http_status == 503) ? "Service Unavailable" :
+                           (http_status == 409) ? "Conflict" :
+                           (http_status == 200) ? "OK" : "Bad Request";
+    Buf b = {0};
+    buf_adds(&b, "{\"v\":\"openagents.oaci.v1\",\"blind_refusal\":{\"code\":");
+    buf_add_json_str(&b, code_str ? code_str : "bad_envelope", code_str ? strlen(code_str) : 12u);
+    buf_adds(&b, ",\"reason\":");
+    buf_add_json_str(&b, reason_str ? reason_str : "rejected", reason_str ? strlen(reason_str) : 8u);
+    buf_adds(&b, "}}");
+    send_json_resp(fd, http_status, http_txt, b.data, b.len);
+    buf_free(&b);
+}
+
+static void handle_oaci_chat_completions(ServerState *sv, int fd, const char *body, size_t body_len) {
+    if (!sv->oaci.initialized) {
+        send_oaci_refusal(fd, 503, "posture_insufficient", "OACI endpoint not initialized");
+        return;
+    }
+    const char *end = body + body_len;
+    const char *aad0 = NULL, *aad1 = NULL;
+    if (!js_obj_get(body, end, "routing_aad", &aad0, &aad1) || !aad0 || aad1 <= aad0 || *aad0 != '{') {
+        send_oaci_refusal(fd, 400, "bad_envelope", "missing routing_aad object");
+        return;
+    }
+
+    /* Extract exact AAD bytes (either routing_aad_raw_b64 if supplied or raw routing_aad JSON slice) */
+    uint8_t *aad_bytes = NULL;
+    size_t aad_len = 0u;
+    char *aad_raw_b64 = js_get_str_alloc(body, end, "routing_aad_raw_b64");
+    if (aad_raw_b64 && aad_raw_b64[0]) {
+        size_t bl = strlen(aad_raw_b64);
+        aad_bytes = (uint8_t *)malloc(bl + 4u);
+        if (!aad_bytes || psionic_b64_decode_buf(aad_raw_b64, bl, aad_bytes, bl + 4u, &aad_len) != 0) {
+            free(aad_raw_b64);
+            free(aad_bytes);
+            send_oaci_refusal(fd, 400, "bad_envelope", "invalid routing_aad_raw_b64");
+            return;
+        }
+        free(aad_raw_b64);
+    } else {
+        free(aad_raw_b64);
+        aad_len = (size_t)(aad1 - aad0);
+        aad_bytes = (uint8_t *)malloc(aad_len + 1u);
+        if (!aad_bytes) {
+            send_oaci_refusal(fd, 503, "posture_insufficient", "oom");
+            return;
+        }
+        memcpy(aad_bytes, aad0, aad_len);
+    }
+
+    char *box_b64 = js_get_str_alloc(body, end, "oa3e_box_b64");
+    if (!box_b64 || !box_b64[0]) {
+        free(box_b64);
+        free(aad_bytes);
+        send_oaci_refusal(fd, 400, "bad_envelope", "missing oa3e_box_b64");
+        return;
+    }
+    size_t box_b64_len = strlen(box_b64);
+    uint8_t *box_bytes = (uint8_t *)malloc(box_b64_len + 4u);
+    size_t box_len = 0u;
+    if (!box_bytes || psionic_b64_decode_buf(box_b64, box_b64_len, box_bytes, box_b64_len + 4u, &box_len) != 0) {
+        free(box_b64);
+        free(box_bytes);
+        free(aad_bytes);
+        send_oaci_refusal(fd, 400, "bad_envelope", "invalid oa3e_box_b64");
+        return;
+    }
+    free(box_b64);
+
+    /* Populate OaciRoutingMeta from plaintext RoutingAAD (strictly BEFORE touching private keys) */
+    coax_t_OaciRoutingMeta meta;
+    memset(&meta, 0, sizeof(meta));
+    char *v_str = js_get_str_alloc(aad0, aad1, "v");
+    meta.version_ok = (v_str && strcmp(v_str, "openagents.oaci.v1") == 0) ? 1 : 0;
+    free(v_str);
+
+    char *req_id = js_get_str_alloc(aad0, aad1, "request_id");
+    if (req_id && req_id[0] && strlen(req_id) <= 64u) {
+        meta.request_id_len = (int64_t)strlen(req_id);
+        memcpy(meta.request_id.e, req_id, (size_t)meta.request_id_len);
+    }
+    free(req_id);
+
+    char *mt_str = js_get_str_alloc(aad0, aad1, "min_tier");
+    if (mt_str) {
+        coax_string cs_mt = { mt_str, (int64_t)strlen(mt_str) };
+        meta.min_tier = oaci_parse_tier(cs_mt);
+    }
+    free(mt_str);
+
+    int mmr_ok = 0;
+    char *mmr_str = js_get_str_alloc(aad0, aad1, "model_merkle_root");
+    if (mmr_str && psionic_hex_decode_exact(mmr_str, meta.model_merkle_root.e, 32u) == 0) mmr_ok = 1;
+    free(mmr_str);
+
+    int lora_ok = 1;
+    char *lora_str = js_get_str_alloc(aad0, aad1, "lora_sha256");
+    if (lora_str && lora_str[0]) {
+        meta.has_lora = 1;
+        if (psionic_hex_decode_exact(lora_str, meta.lora_sha256.e, 32u) != 0) lora_ok = 0;
+    }
+    free(lora_str);
+
+    meta.max_tokens = (int64_t)js_get_num(aad0, aad1, "max_tokens", 0.0);
+    meta.prompt_token_bound = (int64_t)js_get_num(aad0, aad1, "prompt_token_bound", 0.0);
+    const char *tr0 = NULL, *tr1 = NULL;
+    if (js_obj_get(aad0, aad1, "traits", &tr0, &tr1) && tr0 && tr1 > tr0 && *tr0 == '{') {
+        meta.trait_tools = js_get_bool(tr0, tr1, "tools", 0) ? 1 : 0;
+        meta.trait_vision = js_get_bool(tr0, tr1, "vision", 0) ? 1 : 0;
+        meta.trait_reasoning = js_get_bool(tr0, tr1, "reasoning", 0) ? 1 : 0;
+    }
+    char *cp_str = js_get_str_alloc(aad0, aad1, "cache_policy");
+    meta.cache_policy = oaci_parse_cache_policy(cp_str);
+    free(cp_str);
+
+    char *iso_str = js_get_str_alloc(aad0, aad1, "isolation");
+    meta.isolation = oaci_parse_isolation(iso_str);
+    free(iso_str);
+
+    meta.pad_bucket_bytes = (int64_t)js_get_num(aad0, aad1, "pad_bucket_bytes", 256.0);
+    meta.zdr_required = js_get_bool(aad0, aad1, "zdr_required", 1) ? 1 : 0;
+    meta.issued_at_ms = (int64_t)js_get_num(aad0, aad1, "issued_at_ms", 0.0);
+    meta.expires_at_ms = (int64_t)js_get_num(aad0, aad1, "expires_at_ms", 0.0);
+
+    /* Declared AAD SHA-256: from optional top-level `routing_aad_sha256` field, else SHA-256 of raw routing_aad slice */
+    char *decl_aad_hex = js_get_str_alloc(body, end, "routing_aad_sha256");
+    int aad_hex_ok = 1;
+    if (decl_aad_hex && decl_aad_hex[0]) {
+        if (psionic_hex_decode_exact(decl_aad_hex, meta.declared_aad_sha256.e, 32u) != 0) aad_hex_ok = 0;
+    } else {
+        if (oaci_sha256_raw(aad_bytes, aad_len, meta.declared_aad_sha256.e) != 0) aad_hex_ok = 0;
+    }
+    free(decl_aad_hex);
+
+    meta.schema_ok = (mmr_ok && lora_ok && aad_hex_ok) ? 1 : 0;
+
+    /* Steps 1..8: #authority pre-decryption admission under mutex (replay ring cache is shared) */
+    int64_t req_now_ms = wall_epoch_ms();
+    q4_mutex_lock(&sv->mu);
+    coax_v_t_OaciReplayCache c_rc = { &sv->oaci.replay, 1 };
+    coax_rv_u8 c_box = { box_bytes, (int64_t)box_len };
+    coax_rv_u8 c_aad = { aad_bytes, (int64_t)aad_len };
+    coax_t_OaciAdmitResult admit = oaci_admit_pre_decrypt(sv->oaci.cfg, meta, c_rc, req_now_ms, c_box, c_aad);
+    q4_mutex_unlock(&sv->mu);
+
+    if (admit.status != 0) {
+        coax_string cn = oaci_status_code_name(admit.status);
+        char cname[64];
+        size_t cl = (cn.count > 0 && (size_t)cn.count < sizeof(cname)) ? (size_t)cn.count : 0u;
+        if (cl > 0u) memcpy(cname, cn.data, cl);
+        cname[cl] = '\0';
+        free(box_bytes);
+        free(aad_bytes);
+        send_oaci_refusal(fd, (int)admit.http_status, cname, cname);
+        return;
+    }
+
+    /* Step 9: Decrypt OA3E envelope strictly into scoped plaintext arena (zeroized on EVERY exit!) */
+    uint8_t plain_arena[4096 + 1];
+    memset(plain_arena, 0, sizeof(plain_arena));
+    coax_t_OaciSessionKeys sess_keys;
+    memset(&sess_keys, 0, sizeof(sess_keys));
+    coax_rv_u8 c_dk = { sv->oaci.kem_dk, 2432 };
+    coax_v_u8  c_pl = { plain_arena, 4096 };
+    coax_v_t_OaciSessionKeys c_sk = { &sess_keys, 1 };
+    int64_t plain_len = oaci_open_request_tier1(c_dk, c_aad, c_box, c_pl, c_sk);
+    free(box_bytes);
+
+    if (plain_len < 0 || !sess_keys.ok) {
+        psionic_secure_zero(plain_arena, sizeof(plain_arena));
+        psionic_secure_zero(&sess_keys, sizeof(sess_keys));
+        free(aad_bytes);
+        send_oaci_refusal(fd, 400, "seal_unopenable", "seal_unopenable");
+        return;
+    }
+    plain_arena[plain_len] = '\0';
+
+    /* Steps 10..13: Parse decrypted request inside scoped arena & run #authority post-decrypt admission */
+    const char *p_beg = (const char *)plain_arena;
+    const char *p_end = p_beg + (size_t)plain_len;
+    coax_t_OaciInnerBind inner;
+    memset(&inner, 0, sizeof(inner));
+
+    const char *b0 = NULL, *b1 = NULL;
+    int bind_ok = 0;
+    if (js_obj_get(p_beg, p_end, "_oaci_bind", &b0, &b1) && b0 && b1 > b0 && *b0 == '{') {
+        bind_ok = 1;
+        char *bid = js_get_str_alloc(b0, b1, "request_id");
+        if (bid && strlen(bid) <= 64u) {
+            inner.request_id_len = (int64_t)strlen(bid);
+            memcpy(inner.request_id.e, bid, (size_t)inner.request_id_len);
+        } else {
+            bind_ok = 0;
+        }
+        free(bid);
+        char *bmmr = js_get_str_alloc(b0, b1, "model_merkle_root");
+        if (!bmmr || psionic_hex_decode_exact(bmmr, inner.model_merkle_root.e, 32u) != 0) bind_ok = 0;
+        free(bmmr);
+        char *blora = js_get_str_alloc(b0, b1, "lora_sha256");
+        if (blora && blora[0]) {
+            inner.has_lora = 1;
+            if (psionic_hex_decode_exact(blora, inner.lora_sha256.e, 32u) != 0) bind_ok = 0;
+        }
+        free(blora);
+        inner.bind_max_tokens = (int64_t)js_get_num(b0, b1, "max_tokens", -1.0);
+        char *bcp = js_get_str_alloc(b0, b1, "cache_policy");
+        inner.bind_cache_policy = oaci_parse_cache_policy(bcp);
+        free(bcp);
+    }
+
+    inner.body_max_tokens = (int64_t)js_get_num(p_beg, p_end, "max_tokens", (double)meta.max_tokens);
+    const char *t0 = NULL, *t1 = NULL;
+    if (js_obj_get(p_beg, p_end, "tools", &t0, &t1) && js_array_is_nonempty(t0, t1)) {
+        inner.inner_has_tools = 1;
+    }
+
+    Buf msgs_buf = {0}, tools_buf = {0};
+    ImageList imgs = {0};
+    char perr[256] = {0};
+    const char *m0 = NULL, *m1 = NULL;
+    int msgs_ok = 0;
+    if (js_obj_get(p_beg, p_end, "messages", &m0, &m1) &&
+        normalize_chat_messages(m0, m1, &msgs_buf, &imgs, perr, sizeof(perr)) == 0) {
+        msgs_ok = 1;
+    }
+    if (imgs.count > 0 || js_get_bool(p_beg, p_end, "has_vision", 0)) {
+        inner.inner_has_vision = 1;
+    }
+    if (t0 && t1 && js_array_is_nonempty(t0, t1)) {
+        buf_add(&tools_buf, t0, (size_t)(t1 - t0));
+    }
+
+    Qwen4ChatOptions copts = qwen4_chat_options_default();
+    copts.add_generation_prompt = 1;
+    PreparedPrompt pp;
+    memset(&pp, 0, sizeof(pp));
+    int prep_rc = -1;
+
+    q4_mutex_lock(&sv->mu);
+    q4_atomic_store_int(&sv->engine_busy, 1);
+
+    if (bind_ok && msgs_ok) {
+        prep_rc = build_prepared_prompt(sv->sess, sv->chat_template_override_src,
+                                        msgs_buf.data, msgs_buf.len,
+                                        tools_buf.data, tools_buf.len,
+                                        &copts, &imgs, &pp, perr, sizeof(perr));
+    }
+    inner.parse_ok = (bind_ok && msgs_ok && prep_rc == 0) ? 1 : 0;
+    inner.actual_prompt_tokens = (prep_rc == 0) ? (int64_t)pp.n_ids : 0;
+
+    coax_t_OaciPostResult post = oaci_admit_post_decrypt(meta, inner);
+    if (post.status != 0) {
+        /* Step 14 epilogue + Oracle-collapsed content_unsupported (HTTP 400) */
+        ps_zero_slot_kv_and_act(sv->sess);
+        q4_atomic_store_int(&sv->engine_busy, 0);
+        q4_mutex_unlock(&sv->mu);
+        if (pp.ids && pp.n_ids > 0) psionic_secure_zero(pp.ids, (size_t)pp.n_ids * sizeof(int32_t));
+        prepared_prompt_free(&pp);
+        if (msgs_buf.data && msgs_buf.len > 0) psionic_secure_zero(msgs_buf.data, msgs_buf.len);
+        buf_free(&msgs_buf);
+        buf_free(&tools_buf);
+        image_list_free(&imgs);
+        psionic_secure_zero(plain_arena, sizeof(plain_arena));
+        psionic_secure_zero(&sess_keys, sizeof(sess_keys));
+        free(aad_bytes);
+        send_oaci_refusal(fd, 400, "content_unsupported", "content_unsupported");
+        return;
+    }
+
+    /* Execute inference with isolated zeroized slot */
+    qwen4_session_reset(sv->sess);
+    int gen_cap = (int)post.generation_cap;
+    if (gen_cap > 256) gen_cap = 256;
+    int32_t *gen_ids = (int32_t *)calloc((size_t)(gen_cap > 0 ? gen_cap : 1), sizeof(int32_t));
+    int n_gen = 0;
+    int finish_code = 0; /* OACI_FINISH_STOP */
+    int inf_ok = 0;
+    if (gen_ids && qwen4_prefill(sv->sess, pp.ids, pp.n_ids, 1) == 0) {
+        inf_ok = 1;
+        Qwen4SampleParams sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.temperature = 0.0f;
+        sp.top_p = 1.0f;
+        uint64_t local_rng = sv->rng_state ^ 0x51A7C3E9ULL;
+        for (int g = 0; g < gen_cap; g++) {
+            int32_t tok = qwen4_sample(sv->sess, &sp, &local_rng);
+            if (tok == QWEN4_TOK_IM_END || tok == QWEN4_TOK_ENDOFTEXT || tok < 0) {
+                finish_code = 0;
+                break;
+            }
+            gen_ids[n_gen++] = tok;
+            if (g + 1 < gen_cap) {
+                if (qwen4_step(sv->sess, tok, 1) != 0) {
+                    finish_code = 3;
+                    break;
+                }
+            } else {
+                finish_code = 1; /* length */
+            }
+        }
+    }
+
+    Buf decoded_text = {0};
+    if (inf_ok && n_gen > 0) {
+        const Qwen4Tokenizer *tk = qwen4_session_tokenizer(sv->sess);
+        Qwen4Utf8Decoder udec;
+        qwen4_utf8_decoder_init(&udec);
+        for (int g = 0; g < n_gen; g++) {
+            char piece[256];
+            size_t pl = 0u;
+            if (qwen4_tokenizer_decode_step(tk, &udec, gen_ids[g], 1, piece, sizeof(piece), &pl) == QWEN4_OK && pl > 0u) {
+                buf_add(&decoded_text, piece, pl);
+            }
+        }
+        char tail[64];
+        size_t tl = 0u;
+        if (qwen4_tokenizer_decode_flush(&udec, tail, sizeof(tail), &tl) == QWEN4_OK && tl > 0u) {
+            buf_add(&decoded_text, tail, tl);
+        }
+    }
+
+    /* Step 14: Mandatory slot-retirement GPU zeroization epilogue (ALWAYS executes!) */
+    ps_zero_slot_kv_and_act(sv->sess);
+    q4_atomic_store_int(&sv->engine_busy, 0);
+    q4_mutex_unlock(&sv->mu);
+
+    /* Seal padded response chunk 0 + terminal encrypted_usage chunk 1 + signed blind_usage */
+    Buf chunk0_plain = {0};
+    buf_adds(&chunk0_plain, "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+    buf_add_json_str(&chunk0_plain, decoded_text.data ? decoded_text.data : "", decoded_text.len);
+    buf_adds(&chunk0_plain, "},\"finish_reason\":\"");
+    buf_adds(&chunk0_plain, (finish_code == 1) ? "length" : ((finish_code == 3) ? "error" : "stop"));
+    buf_adds(&chunk0_plain, "\"}]}");
+
+    Buf usage_plain = {0};
+    buf_addf(&usage_plain, "{\"finish_reason\":\"%s\",\"prompt_tokens\":%d,\"completion_tokens\":%d,\"cached_tokens\":0}",
+             (finish_code == 1) ? "length" : ((finish_code == 3) ? "error" : "stop"),
+             pp.n_ids, n_gen);
+
+    int bucket = (int)admit.effective_pad_bucket;
+    if (bucket != 256 && bucket != 1024) bucket = 256;
+
+    uint8_t frame0[24 + 4096 + 16];
+    uint8_t frame_usage[24 + 4096 + 16];
+    coax_rv_u8 c_kr = { sess_keys.k_resp.e, 32 };
+    coax_rv_u8 c_np = { sess_keys.n_resp_prefix.e, 16 };
+    coax_rv_u8 c_id = { meta.request_id.e, meta.request_id_len };
+    coax_rv_u8 c_p0 = { (const uint8_t *)chunk0_plain.data, (int64_t)chunk0_plain.len };
+    coax_v_u8  c_f0 = { frame0, (int64_t)sizeof(frame0) };
+    int64_t f0_len = oaci_seal_resp_chunk(c_kr, c_np, c_id, 0, 0, (int64_t)bucket, c_p0, c_f0);
+
+    coax_rv_u8 c_pu = { (const uint8_t *)usage_plain.data, (int64_t)usage_plain.len };
+    coax_v_u8  c_fu = { frame_usage, (int64_t)sizeof(frame_usage) };
+    int64_t fu_len = oaci_seal_resp_chunk(c_kr, c_np, c_id, 1, 1, (int64_t)bucket, c_pu, c_fu);
+
+    coax_t_OaciBlindUsage bu;
+    memset(&bu, 0, sizeof(bu));
+    bu.request_id_len = meta.request_id_len;
+    memcpy(bu.request_id.e, meta.request_id.e, (size_t)meta.request_id_len);
+    memcpy(bu.routing_aad_sha256.e, meta.declared_aad_sha256.e, 32u);
+    bu.at_level = sv->oaci.cfg.local_at_level;
+    memcpy(bu.model_merkle_root.e, sv->oaci.cfg.loaded_model_merkle_root.e, 32u);
+    bu.has_lora = sv->oaci.cfg.has_loaded_lora;
+    memcpy(bu.lora_sha256.e, sv->oaci.cfg.loaded_lora_sha256.e, 32u);
+    bu.prompt_tokens = (uint64_t)pp.n_ids;
+    bu.completion_tokens = (uint64_t)n_gen;
+    bu.cached_tokens = 0;
+    bu.finish_reason = (int64_t)finish_code;
+    bu.chunk_count = 1;
+    if (f0_len > 0) (void)oaci_sha256_raw(frame0, (size_t)f0_len, bu.frames_sha256.e);
+    if (fu_len > 0) (void)oaci_sha256_raw(frame_usage, (size_t)fu_len, bu.sealed_usage_sha256.e);
+    bu.has_logit_commit = 0;
+    bu.issued_at_ms = (uint64_t)wall_epoch_ms();
+
+    uint8_t sig64[64];
+    memset(sig64, 0, sizeof(sig64));
+    coax_rv_u8 c_sig_sk = { sv->oaci.sig_sk, 32 };
+    coax_v_u8  c_sig_out = { sig64, 64 };
+    int sig_ok = (f0_len > 0 && fu_len > 0 && oaci_sign_blind_usage(bu, c_sig_sk, c_sig_out)) ? 1 : 0;
+
+    /* Wipe ALL plaintext arenas and ephemeral session keys before writing network response */
+    if (pp.ids && pp.n_ids > 0) psionic_secure_zero(pp.ids, (size_t)pp.n_ids * sizeof(int32_t));
+    prepared_prompt_free(&pp);
+    if (gen_ids) { psionic_secure_zero(gen_ids, (size_t)(gen_cap > 0 ? gen_cap : 1) * sizeof(int32_t)); free(gen_ids); }
+    if (decoded_text.data && decoded_text.len > 0) psionic_secure_zero(decoded_text.data, decoded_text.len);
+    buf_free(&decoded_text);
+    if (chunk0_plain.data && chunk0_plain.len > 0) psionic_secure_zero(chunk0_plain.data, chunk0_plain.len);
+    buf_free(&chunk0_plain);
+    if (usage_plain.data && usage_plain.len > 0) psionic_secure_zero(usage_plain.data, usage_plain.len);
+    buf_free(&usage_plain);
+    if (msgs_buf.data && msgs_buf.len > 0) psionic_secure_zero(msgs_buf.data, msgs_buf.len);
+    buf_free(&msgs_buf);
+    buf_free(&tools_buf);
+    image_list_free(&imgs);
+    psionic_secure_zero(plain_arena, sizeof(plain_arena));
+    psionic_secure_zero(&sess_keys, sizeof(sess_keys));
+    free(aad_bytes);
+
+    if (!sig_ok) {
+        send_oaci_refusal(fd, 503, "posture_insufficient", "failed sealing OACI response");
+        return;
+    }
+
+    char f0_b64[6000];
+    char fu_b64[6000];
+    char sig_b64[128];
+    char aad_hex[65], mmr_hex[65], fr_hex[65], su_hex[65];
+    psionic_b64_encode_buf(frame0, (size_t)f0_len, f0_b64, sizeof(f0_b64));
+    psionic_b64_encode_buf(frame_usage, (size_t)fu_len, fu_b64, sizeof(fu_b64));
+    psionic_b64_encode_buf(sig64, 64u, sig_b64, sizeof(sig_b64));
+    psionic_hex_encode_bytes(bu.routing_aad_sha256.e, 32u, aad_hex);
+    psionic_hex_encode_bytes(bu.model_merkle_root.e, 32u, mmr_hex);
+    psionic_hex_encode_bytes(bu.frames_sha256.e, 32u, fr_hex);
+    psionic_hex_encode_bytes(bu.sealed_usage_sha256.e, 32u, su_hex);
+    coax_string at_s = oaci_tier_name(bu.at_level);
+
+    Buf resp = {0};
+    buf_adds(&resp, "{\"v\":\"openagents.oaci.v1\",\"request_id\":");
+    buf_add_json_str(&resp, (const char *)bu.request_id.e, (size_t)bu.request_id_len);
+    buf_addf(&resp, ",\"pad_bucket_bytes\":%d,\"frames_b64\":[", bucket);
+    buf_add_json_str(&resp, f0_b64, strlen(f0_b64));
+    buf_adds(&resp, "],\"encrypted_usage_b64\":");
+    buf_add_json_str(&resp, fu_b64, strlen(fu_b64));
+    buf_adds(&resp, ",\"blind_usage\":{\"request_id\":");
+    buf_add_json_str(&resp, (const char *)bu.request_id.e, (size_t)bu.request_id_len);
+    buf_adds(&resp, ",\"routing_aad_sha256\":");
+    buf_add_json_str(&resp, aad_hex, 64u);
+    buf_adds(&resp, ",\"at_level\":");
+    buf_add_json_str(&resp, at_s.data, (size_t)at_s.count);
+    buf_adds(&resp, ",\"model_merkle_root\":");
+    buf_add_json_str(&resp, mmr_hex, 64u);
+    buf_addf(&resp, ",\"lora_sha256\":null,\"prompt_tokens\":%" PRIu64 ",\"completion_tokens\":%" PRIu64
+                    ",\"cached_tokens\":%" PRIu64 ",\"finish_reason\":\"%s\",\"chunk_count\":%" PRIu64
+                    ",\"frames_sha256\":\"%s\",\"sealed_usage_sha256\":\"%s\",\"logit_commit_sha256\":null"
+                    ",\"issued_at_ms\":%" PRIu64 "},\"blind_usage_sig_b64\":",
+             bu.prompt_tokens, bu.completion_tokens, bu.cached_tokens,
+             (finish_code == 1) ? "length" : ((finish_code == 3) ? "error" : "stop"),
+             bu.chunk_count, fr_hex, su_hex, bu.issued_at_ms);
+    buf_add_json_str(&resp, sig_b64, strlen(sig_b64));
+    buf_adds(&resp, "}");
+    send_json_resp(fd, 200, "OK", resp.data, resp.len);
+    buf_free(&resp);
+}
+#endif /* PSIONIC_HAS_OACI_COAX */
+
 /* ---- HTTP/1.1 Threaded Client Dispatch & Server Lifecycle ---- */
 
 static void handle_client(ServerState *sv, int fd) {
@@ -5532,6 +6092,12 @@ static void handle_client(ServerState *sv, int fd) {
         handle_inference(sv, fd, req.data, hdr_end, req.data + hdr_end, clen, 0);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/responses") == 0) {
         handle_inference(sv, fd, req.data, hdr_end, req.data + hdr_end, clen, 1);
+#ifdef PSIONIC_HAS_OACI_COAX
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/oaci/keys") == 0) {
+        handle_oaci_keys(sv, fd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/oaci/chat/completions") == 0) {
+        handle_oaci_chat_completions(sv, fd, req.data + hdr_end, clen);
+#endif
     } else if (strcmp(method, "POST") == 0 &&
                (strcmp(path, "/v1/prefix-prewarm") == 0 || strcmp(path, "/v1/prefix/prewarm") == 0)) {
         handle_prefix_prewarm(sv, fd, req.data, hdr_end, req.data + hdr_end, clen);
@@ -5644,6 +6210,10 @@ static int q4_server_init_state(ServerState *sv, Qwen4Session *sess,
     compute_model_sha256(sess, model_path, model_id, sv->model_sha256);
     memcpy(sv->weights_sha256, sv->model_sha256, sizeof(sv->weights_sha256));
     snprintf(sv->bind_host, sizeof(sv->bind_host), "127.0.0.1");
+    sv->host_request_tier = PSIONIC_REQ_TIER_LOCAL;
+    sv->local_kv_reserve_percent = 0;
+    sv->scoped_tier_isolation = 0;
+    snprintf(sv->membership_scope_id, sizeof(sv->membership_scope_id), "default");
     (void)psionic_load_or_gen_master_key(NULL, sv->cache_master_key, NULL, 0);
     snprintf(sv->thinking_control, sizeof(sv->thinking_control), "reasoning_effort");
     sv->supports_tools = 1;
@@ -5730,6 +6300,35 @@ PSIONIC_SEC_UNUSED static int q4_server_configure_security(ServerState *sv,
     qwen4_session_set_cache_policy(sv->sess, 0, wall_epoch_ms(), ttl_ms, sv->zdr_mode);
     return 0;
 }
+
+PSIONIC_SEC_UNUSED static void q4_server_configure_tiers(ServerState *sv,
+                                                         int host_request_tier,
+                                                         int local_kv_reserve_percent,
+                                                         const char *membership_scope_id) {
+    if (!sv) return;
+    if (host_request_tier < PSIONIC_REQ_TIER_MESH) host_request_tier = PSIONIC_REQ_TIER_MESH;
+    if (host_request_tier > PSIONIC_REQ_TIER_LOCAL) host_request_tier = PSIONIC_REQ_TIER_LOCAL;
+    if (local_kv_reserve_percent < 0) local_kv_reserve_percent = 0;
+    if (local_kv_reserve_percent > 90) local_kv_reserve_percent = 90;
+    sv->host_request_tier = host_request_tier;
+    sv->local_kv_reserve_percent = local_kv_reserve_percent;
+    sv->scoped_tier_isolation = 1;
+    snprintf(sv->membership_scope_id, sizeof(sv->membership_scope_id), "%s",
+             (membership_scope_id && membership_scope_id[0]) ? membership_scope_id : "default");
+    qwen4_session_set_request_tier(sv->sess, sv->host_request_tier, sv->local_kv_reserve_percent);
+}
+
+#ifdef PSIONIC_HAS_OACI_COAX
+PSIONIC_SEC_UNUSED static int q4_server_enable_oaci(ServerState *sv,
+                                                    int local_at_level,
+                                                    const uint8_t model_merkle_root[32],
+                                                    const uint8_t *lora_sha256_opt) {
+    if (!sv || !model_merkle_root) return -1;
+    sv->confidential_mode = 1;
+    return psionic_oaci_init(&sv->oaci, local_at_level, model_merkle_root, lora_sha256_opt,
+                             4096, sv->max_ctx > 0 ? sv->max_ctx : 32768);
+}
+#endif
 
 #ifdef QWEN4_HAS_BATCH_SCHEDULER
 PSIONIC_SEC_UNUSED static int q4_server_enable_batch_slots(ServerState *sv, int requested_slots,
@@ -5874,6 +6473,9 @@ static void q4_server_destroy_state(ServerState *sv) {
     }
     qwen4_ws_drafter_clear_session_secure(&sv->ws_drafter);
     qwen4_ws_drafter_free(&sv->ws_drafter);
+#ifdef PSIONIC_HAS_OACI_COAX
+    psionic_oaci_destroy(&sv->oaci);
+#endif
     psionic_secure_zero(sv->cache_master_key, sizeof(sv->cache_master_key));
     q4_mutex_destroy(&sv->vis_cache_mu);
     q4_mutex_destroy(&sv->capture_mu);
@@ -6008,6 +6610,11 @@ int main(int argc, char **argv) {
     int64_t l3_max_gib = 0;
     int64_t l3_max_write_gib_day = -1;
     int vision_cache_mb = 512;
+    int confidential_mode = 0;
+    int local_kv_reserve_percent = 0;
+    int host_request_tier = PSIONIC_REQ_TIER_LOCAL;
+    int tier_cfg_set = 0;
+    const char *membership_scope_id = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_path = argv[++i];
@@ -6047,6 +6654,10 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--l3-max-gib") == 0 && i + 1 < argc) l3_max_gib = strtoll(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--l3-max-write-gib-per-day") == 0 && i + 1 < argc) l3_max_write_gib_day = strtoll(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--vision-cache-mb") == 0 && i + 1 < argc) vision_cache_mb = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--confidential") == 0) { confidential_mode = 1; zdr_mode = 1; }
+        else if (strcmp(argv[i], "--local-kv-reserve-percent") == 0 && i + 1 < argc) { local_kv_reserve_percent = atoi(argv[++i]); tier_cfg_set = 1; }
+        else if (strcmp(argv[i], "--membership-scope") == 0 && i + 1 < argc) { membership_scope_id = argv[++i]; tier_cfg_set = 1; }
+        else if (strcmp(argv[i], "--host-request-tier") == 0 && i + 1 < argc) { host_request_tier = psionic_parse_request_tier_str(argv[++i], PSIONIC_REQ_TIER_LOCAL); tier_cfg_set = 1; }
         else {
             fprintf(stderr, "Usage: %s --model <path.gguf> [--kernels <qwen4-kernels.{metal,ptxb,cu}>] [--mtp <mtp.gguf>] "
                             "[--mmproj <mmproj.gguf>] [--vision-cache-mb <512>] [--lora <adapter.{gguf,safetensors}>] [--chat-template-file <path.jinja>] "
@@ -6359,6 +6970,16 @@ int main(int argc, char **argv) {
         sha256_hex_bytes(model_path, strlen(model_path), sv.weights_sha256);
     }
     psionic_l3_model_sha256_from_str(sv.weights_sha256, sv.l3_model_sha32);
+    if (tier_cfg_set) {
+        q4_server_configure_tiers(&sv, host_request_tier, local_kv_reserve_percent, membership_scope_id);
+    }
+#ifdef PSIONIC_HAS_OACI_COAX
+    if (confidential_mode) {
+        (void)q4_server_enable_oaci(&sv, 1 /* open Tier 1 */, sv.l3_model_sha32, NULL);
+    }
+#else
+    (void)confidential_mode;
+#endif
     if (l3_cache_dir && l3_cache_dir[0]) {
         PsionicL3Config l3_cfg;
         memset(&l3_cfg, 0, sizeof(l3_cfg));

@@ -76,6 +76,8 @@ PmStatus pm_alloc_unset(size_t bytes, PmBuffer *buffer);
 PmStatus pm_wrap(void *bytes, size_t length, PmBuffer *buffer);
 /* Mark a buffer read-only for subsequent batches (MTLResourceUsageRead). */
 void pm_mark_readonly(PmBuffer buffer);
+/* Synchronously zero [offset, offset + bytes) on GPU via MTLBlitCommandEncoder fillBuffer. */
+PmStatus pm_zero_buffer(PmBuffer buffer, size_t offset, size_t bytes);
 PmStatus pm_free(PmBuffer buffer);
 void *pm_contents(PmBuffer buffer);
 

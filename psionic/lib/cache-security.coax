@@ -22,6 +22,12 @@ CS_HDR_PLAIN    :: 64;
 CS_HDR_TOTAL    :: 80;
 CS_DOMAIN_MAX   :: 512;
 CS_VERSION_V2   :: 2;
+CS_VERSION_V3   :: 3;
+CS_SCOPE_MAX    :: 128;
+CS_SCOPED_DOM_MAX :: 256;
+CS_L3_NAME_HEX  :: 32;
+CS_HDR_V3_PLAIN :: 104;
+CS_HDR_V3_TOTAL :: 120;
 CS_HDR_SENTINEL :: (cast(u64) 4294967295 << 32) | cast(u64) 4294967295; // 0xFFFFFFFFFFFFFFFF
 
 #test "little-endian u64 packing, chunk count, chunk len, nonce, and AAD match independent byte formulas" {
@@ -487,4 +493,372 @@ cs_open_chunk :: (
   ok := xcp_open(k_buf[..], c_nonce[..], aad[..], b_copy[0..<box.count], out_plain, false);
   for i: 0..<32 { k_buf[i] = 0; } // mutant: equivalent (erases dead local key copy)
   return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Shared-Serving Scope Isolation & PSQ4ENC3 L3 Cache Keying (#1213 / RFC-002 §7.1)
+// ---------------------------------------------------------------------------
+
+// Mixes non-spoofable host-assigned (membership_scope_id, request_tier, private_flag)
+// into HKDF-SHA256 to derive distinct enc_key, lookup_key, and non-zero salt_id.
+cs_derive_scoped_tenant :: (
+  master_key: [] const u8,
+  domain: [] const u8,
+  membership_scope_id: [] const u8,
+  request_tier: int,
+  private_flag: bool,
+  out_enc_key: [] u8,
+  out_lookup_key: [] u8,
+  out_salt_id: [] u64
+) -> bool #export_c #effects(all) {
+  if master_key.count != CS_KEY_BYTES || domain.count > CS_SCOPED_DOM_MAX ||
+     membership_scope_id.count > CS_SCOPE_MAX || request_tier < 0 || request_tier > 2 ||
+     out_enc_key.count != CS_KEY_BYTES || out_lookup_key.count != CS_KEY_BYTES ||
+     out_salt_id.count != 1 {
+    return false;
+  }
+  // 17("psionic.scope.v3:") + 1(slen) + scope(<=128) + 1(tier) + 1(priv) + 2(dlen) + dom(<=256) = <= 406 B
+  salt_in: [416] u8;
+  pfx := "psionic.scope.v3:";
+  pos := 0;
+  for i: 0..<17 { salt_in[pos + i] = pfx[i]; } pos += 17;
+  salt_in[pos] = cast(u8) membership_scope_id.count;
+  pos += 1;
+  for i: 0..<membership_scope_id.count { salt_in[pos + i] = membership_scope_id[i]; }
+  pos += membership_scope_id.count;
+  salt_in[pos] = cast(u8) request_tier; pos += 1;
+  salt_in[pos] = ifx private_flag then cast(u8) 1 else cast(u8) 0; pos += 1;
+  dlen := cast(u16) domain.count;
+  salt_in[pos] = cast,trunc(u8) dlen;
+  salt_in[pos + 1] = cast,trunc(u8) (dlen >> 8);
+  pos += 2;
+  for i: 0..<domain.count { salt_in[pos + i] = domain[i]; }
+  pos += domain.count;
+
+  mk_copy: [32] u8;
+  for i: 0..<32 { mk_copy[i] = master_key[i]; }
+  prk: [32] u8;
+  ok1 := hkdf_extract_checked(salt_in[0..<pos], mk_copy[..], prk[..], false) == SHA_OK;
+  ik_s := "psionic.cache.aead.v3";
+  il_s := "psionic.cache.lookup.v3";
+  is_s := "psionic.cache.salt.v3";
+  ik: [21] u8; for i: 0..<21 { ik[i] = ik_s[i]; }
+  il: [23] u8; for i: 0..<23 { il[i] = il_s[i]; }
+  is_b: [21] u8; for i: 0..<21 { is_b[i] = is_s[i]; }
+  sb: [8] u8;
+  ok2 := hkdf_expand_checked(prk[..], ik[..], out_enc_key, CS_KEY_BYTES, false) == SHA_OK;
+  ok3 := hkdf_expand_checked(prk[..], il[..], out_lookup_key, CS_KEY_BYTES, false) == SHA_OK;
+  ok4 := hkdf_expand_checked(prk[..], is_b[..], sb[..], 8, false) == SHA_OK;
+  for i: 0..<32 { mk_copy[i] = 0; prk[i] = 0; } // mutant: equivalent (erases dead local key material)
+  sid := cs_get_u64_le(sb[..], 0);
+  if sid == 0 { sid = 1; } // mutant: equivalent (2^-64 zero-output guard preserving non-zero salt_id)
+  out_salt_id[0] = sid;
+  return ok1 && ok2 && ok3 && ok4; // mutant: equivalent (validated stack spans always satisfy hkdf_*_request)
+}
+
+// Unlinkable PSQ4ENC3 L3 filename digest: 32 lowercase hex chars from keyed HMAC-SHA256
+// over ("psionic.l3.name.v3\0" || len_scope || scope || tier || private_flag || salt_id || chain_hash32).
+cs_l3_filename_v3 :: (
+  lookup_key: [] const u8,
+  membership_scope_id: [] const u8,
+  request_tier: int,
+  private_flag: bool,
+  salt_id: u64,
+  chain_hash32: [] const u8,
+  out_hex32: [] u8
+) -> bool #export_c #effects(all) {
+  if lookup_key.count != CS_KEY_BYTES || membership_scope_id.count > CS_SCOPE_MAX ||
+     request_tier < 0 || request_tier > 2 || chain_hash32.count != 32 ||
+     out_hex32.count != CS_L3_NAME_HEX {
+    return false;
+  }
+  // 19 + 1(slen) + 128 + 1 + 1 + 8 + 32 = 190 B
+  msg: [192] u8;
+  lbl := "psionic.l3.name.v3";
+  pos := 0;
+  for i: 0..<18 { msg[pos + i] = lbl[i]; } pos += 18;
+  msg[pos] = 0; pos += 1; // mutant: equivalent (msg is zero-initialized on stack so msg[pos] is already 0)
+  msg[pos] = cast(u8) membership_scope_id.count;
+  pos += 1;
+  for i: 0..<membership_scope_id.count { msg[pos + i] = membership_scope_id[i]; }
+  pos += membership_scope_id.count;
+  msg[pos] = cast(u8) request_tier; pos += 1;
+  msg[pos] = ifx private_flag then cast(u8) 1 else cast(u8) 0; pos += 1;
+  cs_put_u64_le(msg[..], pos, salt_id); pos += 8;
+  for i: 0..<32 { msg[pos + i] = chain_hash32[i]; } pos += 32;
+
+  lk_copy: [32] u8;
+  for i: 0..<32 { lk_copy[i] = lookup_key[i]; }
+  mac: [32] u8;
+  ok := hkdf_extract_checked(lk_copy[..], msg[0..<pos], mac[..], false) == SHA_OK;
+  for i: 0..<32 { lk_copy[i] = 0; } // mutant: equivalent (erases dead local key copy)
+  hex := "0123456789abcdef";
+  for i: 0..<16 {
+    b := mac[i];
+    out_hex32[i * 2]     = hex[cast(int)(b >> 4)];
+    out_hex32[i * 2 + 1] = hex[cast(int)(b & 15)];
+  }
+  return ok; // mutant: equivalent (validated stack spans always satisfy hkdf_extract_checked)
+}
+
+// PSQ4ENC3 v3 encrypted L3 snapshot header (104 B plaintext + 16 B tag = 120 B):
+// stores prefix_digest32 + (salt_id, request_tier, private_flag) with zero raw token IDs on disk.
+cs_seal_header_v3 :: (
+  tenant_key: [] const u8,
+  base_nonce: [] const u8,
+  plain_bytes: u64,
+  salt_id: u64,
+  request_tier: int,
+  private_flag: bool,
+  prefix_digest32: [] const u8,
+  out_hdr120: [] u8
+) -> bool #export_c #effects(all) {
+  if tenant_key.count != CS_KEY_BYTES || base_nonce.count != CS_NONCE_BYTES ||
+     plain_bytes == 0 || request_tier < 0 || request_tier > 2 ||
+     prefix_digest32.count != 32 || out_hdr120.count != CS_HDR_V3_TOTAL {
+    return false;
+  }
+  chunks := cs_chunk_count_for(plain_bytes);
+  hdr: [CS_HDR_V3_PLAIN] u8;
+  magic := "PSQ4ENC3";
+  for i: 0..<8 { hdr[i] = magic[i]; }
+  cs_put_u64_le(hdr[..], 8,  cast(u64) CS_VERSION_V3);
+  cs_put_u64_le(hdr[..], 16, plain_bytes);
+  cs_put_u64_le(hdr[..], 24, chunks);
+  for i: 0..<24 { hdr[32 + i] = base_nonce[i]; }
+  cs_put_u64_le(hdr[..], 56, salt_id);
+  scope_word := cast(u64) request_tier | (ifx private_flag then cast(u64) 256 else cast(u64) 0);
+  cs_put_u64_le(hdr[..], 64, scope_word);
+  for i: 0..<32 { hdr[72 + i] = prefix_digest32[i]; }
+
+  k_buf: [32] u8;
+  for i: 0..<32 { k_buf[i] = tenant_key[i]; }
+  h_nonce: [24] u8;
+  cs_make_chunk_nonce(base_nonce, CS_HDR_SENTINEL, h_nonce[..]);
+  empty_msg: [1] u8;
+  tag_out: [16] u8;
+  ok := xcp_seal(k_buf[..], h_nonce[..], hdr[..], empty_msg[0..<0], tag_out[..], false);
+  for i: 0..<32 { k_buf[i] = 0; } // mutant: equivalent (erases dead local key copy)
+  for i: 0..<CS_HDR_V3_PLAIN { out_hdr120[i] = hdr[i]; }
+  for i: 0..<16 { out_hdr120[CS_HDR_V3_PLAIN + i] = tag_out[i]; }
+  return ok; // mutant: equivalent (validated stack spans always satisfy xcp_seal)
+}
+
+cs_open_header_v3 :: (
+  tenant_key: [] const u8,
+  expected_salt_id: u64,
+  expected_tier: int,
+  expected_private: bool,
+  hdr120: [] const u8,
+  out_meta: [] u64,
+  out_base_nonce: [] u8,
+  out_prefix_digest32: [] u8
+) -> bool #export_c #effects(all) {
+  if tenant_key.count != CS_KEY_BYTES || expected_tier < 0 || expected_tier > 2 ||
+     hdr120.count != CS_HDR_V3_TOTAL || out_meta.count != 2 ||
+     out_base_nonce.count != CS_NONCE_BYTES || out_prefix_digest32.count != 32 {
+    return false;
+  }
+  magic := "PSQ4ENC3";
+  for i: 0..<8 { if hdr120[i] != magic[i] { return false; } }
+  if cs_get_u64_le(hdr120, 8) != cast(u64) CS_VERSION_V3 { return false; }
+  plain_bytes := cs_get_u64_le(hdr120, 16);
+  chunks      := cs_get_u64_le(hdr120, 24);
+  file_salt   := cs_get_u64_le(hdr120, 56);
+  want_word   := cast(u64) expected_tier | (ifx expected_private then cast(u64) 256 else cast(u64) 0);
+  if plain_bytes == 0 || chunks != cs_chunk_count_for(plain_bytes) ||
+     file_salt != expected_salt_id || cs_get_u64_le(hdr120, 64) != want_word {
+    return false;
+  }
+  b_nonce: [24] u8;
+  for i: 0..<24 { b_nonce[i] = hdr120[32 + i]; }
+  h_nonce: [24] u8;
+  cs_make_chunk_nonce(b_nonce[..], CS_HDR_SENTINEL, h_nonce[..]);
+
+  k_buf: [32] u8;
+  aad_buf: [CS_HDR_V3_PLAIN] u8;
+  box_buf: [16] u8;
+  empty_out: [1] u8;
+  for i: 0..<32 { k_buf[i] = tenant_key[i]; }
+  for i: 0..<CS_HDR_V3_PLAIN { aad_buf[i] = hdr120[i]; }
+  for i: 0..<16 { box_buf[i] = hdr120[CS_HDR_V3_PLAIN + i]; }
+  ok := xcp_open(k_buf[..], h_nonce[..], aad_buf[..], box_buf[..], empty_out[0..<0], false); // mutant: equivalent (0-byte plaintext)
+  for i: 0..<32 { k_buf[i] = 0; } // mutant: equivalent (erases dead local key copy)
+  if !ok { return false; }
+  out_meta[0] = plain_bytes;
+  out_meta[1] = chunks;
+  for i: 0..<24 { out_base_nonce[i] = b_nonce[i]; }
+  for i: 0..<32 { out_prefix_digest32[i] = hdr120[72 + i]; }
+  return true;
+}
+
+#test "shared-serving scoped tenant derivation and PSQ4ENC3 isolate scope, tier, and private flag" {
+  mk: [32] u8; for i: 0..<32 { mk[i] = cast(u8) (0x20 + i); }
+  dom := [4] u8.[117, 115, 114, 49]; // "usr1"
+  sc_a := [4] u8.[119, 111, 114, 107]; // "work"
+  sc_b := [3] u8.[108, 97, 98];        // "lab"
+
+  ea: [32] u8; la: [32] u8; sa: [1] u64;
+  eb: [32] u8; lb: [32] u8; sb: [1] u64;
+  et: [32] u8; lt: [32] u8; st: [1] u64;
+  ep: [32] u8; lp: [32] u8; sp: [1] u64;
+
+  #assert cs_derive_scoped_tenant(mk[..], dom[..], sc_a[..], 2, false, ea[..], la[..], sa[..]);
+  #assert cs_derive_scoped_tenant(mk[..], dom[..], sc_b[..], 2, false, eb[..], lb[..], sb[..]);
+  #assert cs_derive_scoped_tenant(mk[..], dom[..], sc_a[..], 0, false, et[..], lt[..], st[..]);
+  #assert cs_derive_scoped_tenant(mk[..], dom[..], sc_a[..], 2, true,  ep[..], lp[..], sp[..]);
+  #assert sa[0] != 0 && sa[0] != sb[0] && sa[0] != st[0] && sa[0] != sp[0] && sb[0] != st[0] && st[0] != sp[0];
+
+  // Independent direct HKDF-SHA256 oracle for cs_derive_scoped_tenant (tier=2, priv=false, scope="work", dom="usr1")
+  want_salt: [30] u8;
+  pfx := "psionic.scope.v3:";
+  for i: 0..<17 { want_salt[i] = pfx[i]; }
+  want_salt[17] = 4;
+  for i: 0..<4 { want_salt[18 + i] = sc_a[i]; }
+  want_salt[22] = 2;
+  want_salt[23] = 0;
+  want_salt[24] = 4;
+  want_salt[25] = 0;
+  for i: 0..<4 { want_salt[26 + i] = dom[i]; }
+  w_prk: [32] u8; w_ea: [32] u8; w_la: [32] u8; w_sb: [8] u8;
+  ik_s := "psionic.cache.aead.v3"; il_s := "psionic.cache.lookup.v3"; is_s := "psionic.cache.salt.v3";
+  ik: [21] u8; for i: 0..<21 { ik[i] = ik_s[i]; }
+  il: [23] u8; for i: 0..<23 { il[i] = il_s[i]; }
+  is_b: [21] u8; for i: 0..<21 { is_b[i] = is_s[i]; }
+  #assert hkdf_extract_checked(want_salt[..], mk[..], w_prk[..], false) == SHA_OK;
+  #assert hkdf_expand_checked(w_prk[..], ik[..], w_ea[..], 32, false) == SHA_OK;
+  #assert hkdf_expand_checked(w_prk[..], il[..], w_la[..], 32, false) == SHA_OK;
+  #assert hkdf_expand_checked(w_prk[..], is_b[..], w_sb[..], 8, false) == SHA_OK;
+  for i: 0..<32 { #assert ea[i] == w_ea[i] && la[i] == w_la[i]; }
+  #assert sa[0] == cs_get_u64_le(w_sb[..], 0);
+
+  // Exact upper bounds: domain.count == 256 (dlen >> 8 == 1!) and membership_scope_id.count == 128
+  max_dom: [256] u8; for i: 0..<256 { max_dom[i] = cast(u8) (i & 255); }
+  max_sc: [128] u8; for i: 0..<128 { max_sc[i] = cast(u8) (0x40 + (i & 63)); }
+  em: [32] u8; lm: [32] u8; sm: [1] u64;
+  #assert cs_derive_scoped_tenant(mk[..], max_dom[..], max_sc[..], 0, true, em[..], lm[..], sm[..]);
+  // Verify exact oracle for dlen == 256 high-byte encoding
+  msalt: [406] u8;
+  for i: 0..<17 { msalt[i] = pfx[i]; }
+  msalt[17] = 128;
+  for i: 0..<128 { msalt[18 + i] = max_sc[i]; }
+  msalt[146] = 0; msalt[147] = 1; msalt[148] = 0; msalt[149] = 1;
+  for i: 0..<256 { msalt[150 + i] = max_dom[i]; }
+  #assert hkdf_extract_checked(msalt[..], mk[..], w_prk[..], false) == SHA_OK;
+  #assert hkdf_expand_checked(w_prk[..], ik[..], w_ea[..], 32, false) == SHA_OK;
+  for i: 0..<32 { #assert em[i] == w_ea[i]; }
+
+  // Parameter bounds checks
+  big_dom: [257] u8; big_sc: [129] u8;
+  #assert !cs_derive_scoped_tenant(mk[0..<31], dom[..], sc_a[..], 0, false, ea[..], la[..], sa[..]);
+  #assert !cs_derive_scoped_tenant(mk[..], big_dom[..], sc_a[..], 0, false, ea[..], la[..], sa[..]);
+  #assert !cs_derive_scoped_tenant(mk[..], dom[..], big_sc[..], 0, false, ea[..], la[..], sa[..]);
+  #assert !cs_derive_scoped_tenant(mk[..], dom[..], sc_a[..], -1, false, ea[..], la[..], sa[..]);
+  #assert !cs_derive_scoped_tenant(mk[..], dom[..], sc_a[..], 3, false, ea[..], la[..], sa[..]);
+  #assert !cs_derive_scoped_tenant(mk[..], dom[..], sc_a[..], 0, false, ea[0..<31], la[..], sa[..]);
+  #assert !cs_derive_scoped_tenant(mk[..], dom[..], sc_a[..], 0, false, ea[..], la[0..<31], sa[..]);
+  #assert !cs_derive_scoped_tenant(mk[..], dom[..], sc_a[..], 0, false, ea[..], la[..], sa[0..<0]);
+
+  // PSQ4ENC3 unlinkable L3 filename oracle & isolation across scope, tier, private_flag, and chain_hash
+  ch: [32] u8; for i: 0..<32 { ch[i] = cast(u8) (0x50 + i); }
+  n1: [32] u8; n2: [32] u8; n3: [32] u8; n4: [32] u8;
+  #assert cs_l3_filename_v3(la[..], sc_a[..], 2, false, sa[0], ch[..], n1[..]);
+  #assert cs_l3_filename_v3(la[..], sc_b[..], 2, false, sa[0], ch[..], n2[..]);
+  #assert cs_l3_filename_v3(la[..], sc_a[..], 0, false, sa[0], ch[..], n3[..]);
+  #assert cs_l3_filename_v3(la[..], sc_a[..], 2, true,  sa[0], ch[..], n4[..]);
+  #assert cs_l3_filename_v3(la[..], max_sc[..], 0, true, sa[0], ch[..], n2[..]);
+
+  // Independent direct HMAC oracle for n1
+  w_msg: [66] u8;
+  lbl := "psionic.l3.name.v3";
+  for i: 0..<18 { w_msg[i] = lbl[i]; }
+  w_msg[18] = 0; w_msg[19] = 4;
+  for i: 0..<4 { w_msg[20 + i] = sc_a[i]; }
+  w_msg[24] = 2; w_msg[25] = 0;
+  cs_put_u64_le(w_msg[..], 26, sa[0]);
+  for i: 0..<32 { w_msg[34 + i] = ch[i]; }
+  w_mac: [32] u8;
+  #assert hkdf_extract_checked(la[..], w_msg[..], w_mac[..], false) == SHA_OK;
+  hex := "0123456789abcdef";
+  for i: 0..<16 {
+    #assert n1[i * 2] == hex[cast(int)(w_mac[i] >> 4)] && n1[i * 2 + 1] == hex[cast(int)(w_mac[i] & 15)];
+  }
+  // Independent oracle for n4 (private_flag == true -> byte 25 == 1)
+  w_msg[25] = 1;
+  #assert hkdf_extract_checked(la[..], w_msg[..], w_mac[..], false) == SHA_OK;
+  for i: 0..<16 {
+    #assert n4[i * 2] == hex[cast(int)(w_mac[i] >> 4)] && n4[i * 2 + 1] == hex[cast(int)(w_mac[i] & 15)];
+  }
+  eq13 := true; eq14 := true;
+  for i: 0..<32 {
+    if n1[i] != n3[i] { eq13 = false; }
+    if n1[i] != n4[i] { eq14 = false; }
+  }
+  #assert !eq13 && !eq14;
+  #assert !cs_l3_filename_v3(la[0..<31], sc_a[..], 2, false, sa[0], ch[..], n1[..]);
+  #assert !cs_l3_filename_v3(la[..], big_sc[..], 2, false, sa[0], ch[..], n1[..]);
+  #assert !cs_l3_filename_v3(la[..], sc_a[..], -1, false, sa[0], ch[..], n1[..]);
+  #assert !cs_l3_filename_v3(la[..], sc_a[..], 3, false, sa[0], ch[..], n1[..]);
+  #assert !cs_l3_filename_v3(la[..], sc_a[..], 2, false, sa[0], ch[0..<31], n1[..]);
+  #assert !cs_l3_filename_v3(la[..], sc_a[..], 2, false, sa[0], ch[..], n1[0..<31]);
+
+  // PSQ4ENC3 header round-trip (both private=true tier=2 and private=false tier=0) and forged/tamper refusal
+  bn: [24] u8; for i: 0..<24 { bn[i] = cast(u8) (0x90 + i); }
+  h3: [120] u8; h3_lo: [120] u8;
+  #assert cs_seal_header_v3(ea[..], bn[..], 4100, sa[0], 2, true, ch[..], h3[..]);
+  #assert cs_seal_header_v3(ea[..], bn[..], 64,   sa[0], 0, false, ch[..], h3_lo[..]);
+  m3: [2] u64; bn_out: [24] u8; pd_out: [32] u8;
+  #assert cs_open_header_v3(ea[..], sa[0], 2, true,  h3[..],    m3[..], bn_out[..], pd_out[..]);
+  #assert m3[0] == 4100 && m3[1] == 2;
+  for i: 0..<24 { #assert bn_out[i] == bn[i]; }
+  for i: 0..<32 { #assert pd_out[i] == ch[i]; }
+  #assert cs_open_header_v3(ea[..], sa[0], 0, false, h3_lo[..], m3[..], bn_out[..], pd_out[..]);
+  #assert m3[0] == 64 && m3[1] == 1 && cs_get_u64_le(h3_lo[..], 64) == 0;
+
+  // Wrong tier, wrong private_flag, wrong salt, wrong key, tampered magic/tag all fail closed
+  #assert !cs_open_header_v3(ea[..], sa[0], 1, true, h3[..], m3[..], bn_out[..], pd_out[..]);
+  #assert !cs_open_header_v3(ea[..], sa[0], 2, false, h3[..], m3[..], bn_out[..], pd_out[..]);
+  #assert !cs_open_header_v3(ea[..], sb[0], 2, true, h3[..], m3[..], bn_out[..], pd_out[..]);
+  #assert !cs_open_header_v3(eb[..], sa[0], 2, true, h3[..], m3[..], bn_out[..], pd_out[..]);
+  // Forged valid-AEAD headers with bad magic[0], bad version, plain=0, or wrong chunk_count refused
+  hn3: [24] u8; cs_make_chunk_nonce(bn[..], CS_HDR_SENTINEL, hn3[..]);
+  empty_m3: [1] u8;
+  f3: [120] u8;
+  for i: 0..<104 { f3[i] = h3[i]; } f3[0] = 88;
+  #assert xcp_seal(ea[..], hn3[..], f3[0..<104], empty_m3[0..<0], f3[104..<120], false);
+  #assert !cs_open_header_v3(ea[..], sa[0], 2, true, f3[..], m3[..], bn_out[..], pd_out[..]);
+  for i: 0..<104 { f3[i] = h3[i]; } cs_put_u64_le(f3[..], 8, 2);
+  #assert xcp_seal(ea[..], hn3[..], f3[0..<104], empty_m3[0..<0], f3[104..<120], false);
+  #assert !cs_open_header_v3(ea[..], sa[0], 2, true, f3[..], m3[..], bn_out[..], pd_out[..]);
+  for i: 0..<104 { f3[i] = h3[i]; } cs_put_u64_le(f3[..], 16, 0); cs_put_u64_le(f3[..], 24, 0);
+  #assert xcp_seal(ea[..], hn3[..], f3[0..<104], empty_m3[0..<0], f3[104..<120], false);
+  #assert !cs_open_header_v3(ea[..], sa[0], 2, true, f3[..], m3[..], bn_out[..], pd_out[..]);
+  for i: 0..<104 { f3[i] = h3[i]; } cs_put_u64_le(f3[..], 24, 3);
+  #assert xcp_seal(ea[..], hn3[..], f3[0..<104], empty_m3[0..<0], f3[104..<120], false);
+  #assert !cs_open_header_v3(ea[..], sa[0], 2, true, f3[..], m3[..], bn_out[..], pd_out[..]);
+  // Forged valid-AEAD header with out-of-range expected_tier == 3 must still be refused
+  for i: 0..<104 { f3[i] = h3[i]; } cs_put_u64_le(f3[..], 64, 3 | 256);
+  #assert xcp_seal(ea[..], hn3[..], f3[0..<104], empty_m3[0..<0], f3[104..<120], false);
+  #assert !cs_open_header_v3(ea[..], sa[0], 3, true, f3[..], m3[..], bn_out[..], pd_out[..]);
+  // Also test plain_bytes == 1 valid round-trip (kills plain_bytes == 0 -> 1)
+  #assert cs_seal_header_v3(ea[..], bn[..], 1, sa[0], 0, false, ch[..], h3_lo[..]);
+  #assert cs_open_header_v3(ea[..], sa[0], 0, false, h3_lo[..], m3[..], bn_out[..], pd_out[..]) && m3[0] == 1 && m3[1] == 1;
+  // Tamper tag
+  h3_bad := h3; h3_bad[119] ^= 1;
+  #assert !cs_open_header_v3(ea[..], sa[0], 2, true, h3_bad[..], m3[..], bn_out[..], pd_out[..]);
+  // Bounds checks on seal/open v3
+  #assert !cs_seal_header_v3(ea[0..<31], bn[..], 64, sa[0], 0, false, ch[..], h3[..]);
+  #assert !cs_seal_header_v3(ea[..], bn[0..<23], 64, sa[0], 0, false, ch[..], h3[..]);
+  #assert !cs_seal_header_v3(ea[..], bn[..], 0, sa[0], 0, false, ch[..], h3[..]);
+  #assert !cs_seal_header_v3(ea[..], bn[..], 64, sa[0], -1, false, ch[..], h3[..]);
+  #assert !cs_seal_header_v3(ea[..], bn[..], 64, sa[0], 3, false, ch[..], h3[..]);
+  #assert !cs_seal_header_v3(ea[..], bn[..], 64, sa[0], 0, false, ch[0..<31], h3[..]);
+  #assert !cs_seal_header_v3(ea[..], bn[..], 64, sa[0], 0, false, ch[..], h3[0..<119]);
+  #assert !cs_open_header_v3(ea[0..<31], sa[0], 2, true, h3[..], m3[..], bn_out[..], pd_out[..]);
+  #assert !cs_open_header_v3(ea[..], sa[0], -1, true, h3[..], m3[..], bn_out[..], pd_out[..]);
+  #assert !cs_open_header_v3(ea[..], sa[0], 3, true, h3[..], m3[..], bn_out[..], pd_out[..]);
+  #assert !cs_open_header_v3(ea[..], sa[0], 2, true, h3[0..<119], m3[..], bn_out[..], pd_out[..]);
+  #assert !cs_open_header_v3(ea[..], sa[0], 2, true, h3[..], m3[0..<1], bn_out[..], pd_out[..]);
+  #assert !cs_open_header_v3(ea[..], sa[0], 2, true, h3[..], m3[..], bn_out[0..<23], pd_out[..]);
+  #assert !cs_open_header_v3(ea[..], sa[0], 2, true, h3[..], m3[..], bn_out[..], pd_out[0..<31]);
 }

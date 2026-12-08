@@ -500,6 +500,11 @@ static inline int qwen4_ws_drafter_propose(const Qwen4WorkspaceDrafter *d,
    unmodified qwen4-metal.c / qwen4-cuda.c link cleanly across macOS, Linux, and Windows. */
 void qwen4_session_set_ws_drafter(Qwen4Session *s, const Qwen4WorkspaceDrafter *d);
 void qwen4_session_set_cache_policy(Qwen4Session *s, uint64_t req_salt_id, int64_t now_ms, int64_t ttl_ms, int zdr_mode);
+void qwen4_session_set_request_tier(Qwen4Session *s, int request_tier, int local_kv_reserve_percent);
+/* Mandatory slot-retirement GPU zeroization epilogue (RFC-002 §6.2 / #1213):
+   overwrites retired KV pages, recurrent states (gdn_ssm/gdn_conv/ple_conv/mtp_h_nextn),
+   and scratch activation/logit slabs on completion, error, or cancellation. */
+void ps_zero_slot_kv_and_act(Qwen4Session *s);
 int  qwen4_prefix_sweep_expired(Qwen4Session *s, int64_t now_ms);
 int  qwen4_prefix_save_file(Qwen4Session *s, const int32_t *tokens, int n_tokens, const char *path);
 int  qwen4_prefix_load_bytes(Qwen4Session *s, const uint8_t *data, size_t len, int32_t **out_tokens, int *out_n_tokens);
