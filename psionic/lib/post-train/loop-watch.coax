@@ -1,0 +1,730 @@
+// Native Streaming Multi-Window N-Gram Loop Detector (#1210, Ch 240/284).
+//
+// Authority port of Spellbreaker (`loops.py`) and `parity-bench` (`WordLoopWatch`):
+//   - Short window `256` tokens/words checked every `32`:
+//       * `>= 0.85` 8-gram repeat share -> `LwStopKind.degenerate`
+//       * `>= 0.60` 8-gram repeat share sets `suspect_at`; persisting `256` tokens
+//         without hitting `0.85` -> `LwStopKind.early_stop`
+//   - Long windows (`2048`, `4096`, `16384`) checked every `256`:
+//       * `>= 0.85` 8-gram repeat share -> `LwStopKind.doom_loop` (when short 256 < 0.85)
+//       * Noisy long-loop guard on `2048` & `4096`:
+//         `8-gram >= 0.55 && 4-gram >= 0.85` -> `LwStopKind.doom_loop`
+//   - Bijective 168-bit rolling integer n-gram packing for token IDs in `[0, 2^21)`,
+//     plus 128-bit dual-lane word-hash fallback for tokenizer-free streaming text.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/post-train/loop-watch.coax
+//   ./coax/bin/coax mutate psionic/lib/post-train/loop-watch.coax
+#authority;
+
+LW_SHORT_WINDOW    :: 256;
+LW_SHORT_STRIDE    :: 32;
+LW_NGRAM_8         :: 8;
+LW_NGRAM_4         :: 4;
+LW_EARLY_STOP      :: 0.60;
+LW_DEGENERATE      :: 0.85;
+LW_LONG_STRIDE     :: 256;
+LW_LONG_WIN_0      :: 2048;
+LW_LONG_WIN_1      :: 4096;
+LW_LONG_WIN_2      :: 16384;
+LW_LONG_DEGENERATE :: 0.85;
+LW_NOISY_4GRAM     :: 0.85;
+LW_NOISY_8GRAM     :: 0.55;
+
+// Bijective rolling integer packing for token IDs in [0, 2^21).
+// 8 tokens * 21 bits = 168 bits packed across (a: 63b, b: 63b, c: 42b).
+LW_PACK_BITS       :: 21;
+LW_PACK_LIMIT      :: cast(u64) 2097152;
+LW_PACK_MASK63     :: cast(u64) 0x7fffffffffffffff;
+LW_PACK_MASK42     :: cast(u64) 0x3ffffffffff;
+LW_PACK_MASK21     :: cast(u64) 0x1fffff;
+LW_WORD_TAG_BIT    :: cast(u64) 0x8000000000000000;
+
+LW_RING_CAP        :: 16384;
+LW_RING_MASK       :: 16383;
+LW_HASH_CAP        :: 32768;
+LW_HASH_MASK       :: 32767;
+
+LW_FNV_OFFSET      :: cast(u64) 0xcbf29ce484222325;
+LW_FNV_PRIME       :: cast(u64) 0x100000001b3;
+LW_MIX_A           :: cast(u64) 0x9e3779b97f4a7c15;
+LW_MIX_B           :: cast(u64) 0xbf58476d1ce4e5b9;
+
+// Zero value is none (no loop detected).
+LwStopKind :: enum u8 {
+    none;
+    early_stop;
+    degenerate;
+    doom_loop;
+}
+
+LwKey192 :: struct {
+    a: u64;
+    b: u64;
+    c: u64;
+}
+
+// Reusable caller-allocated open-addressing set (O(1) generation-stamped reset).
+LwTable :: struct {
+    ka: [LW_HASH_CAP] u64;
+    kb: [LW_HASH_CAP] u64;
+    kc: [LW_HASH_CAP] u64;
+    stamp: [LW_HASH_CAP] u32;
+    gen: u32;
+    last_packed: bool;
+}
+
+// Streaming multi-window loop watch state (ring holds the last 16,384 tokens/words).
+LwWatch :: struct {
+    ring: [LW_RING_CAP] u64;
+    total: int;
+    suspect_at: int;
+    stop_at: int;
+    stop_kind: LwStopKind;
+    last_short_share: f64;
+    last_long_share: f64;
+    last_long_window: int;
+    word_h: u64;
+    in_word: bool;
+}
+
+LwVerdict :: struct {
+    stop_kind: LwStopKind;
+    stop_at: int;
+    suspect_at: int;
+    total_tokens: int;
+    short_share: f64;
+    long_share: f64;
+    long_window: int;
+}
+
+lw_stop_kind_name :: (k: LwStopKind) -> string #export_c #effects(all) {
+    if k == LwStopKind.early_stop { return "early_stop"; }
+    if k == LwStopKind.degenerate { return "degenerate"; }
+    if k == LwStopKind.doom_loop { return "doom_loop"; }
+    return "none";
+}
+
+// Bijective rolling step for 8-grams of 21-bit token IDs:
+//   a = (t0 << 42) | (t1 << 21) | t2
+//   b = (t3 << 42) | (t4 << 21) | t5
+//   c = (t6 << 21) | t7
+lw_roll_8gram :: (prev: LwKey192, tok: u64) -> LwKey192 #export_c #effects(all) {
+    t3 := (prev.b >> 42) & LW_PACK_MASK21;
+    t6 := (prev.c >> 21) & LW_PACK_MASK21;
+    na := ((prev.a << LW_PACK_BITS) & LW_PACK_MASK63) | t3;
+    nb := ((prev.b << LW_PACK_BITS) & LW_PACK_MASK63) | t6;
+    nc := ((prev.c << LW_PACK_BITS) & LW_PACK_MASK42) | (tok & LW_PACK_MASK21);
+    return LwKey192.{a = na, b = nb, c = nc};
+}
+
+// Bijective rolling step for 4-grams of 21-bit token IDs:
+//   a = (t0 << 42) | (t1 << 21) | t2
+//   b = t3
+//   c = 0
+lw_roll_4gram :: (prev: LwKey192, tok: u64) -> LwKey192 #export_c #effects(all) {
+    na := ((prev.a << LW_PACK_BITS) & LW_PACK_MASK63) | (prev.b & LW_PACK_MASK21);
+    nb := tok & LW_PACK_MASK21;
+    return LwKey192.{a = na, b = nb, c = 0};
+}
+
+// Deterministic 64-bit FNV-1a word hash (bit 63 tagged to keep disjoint from 21-bit token IDs).
+lw_hash_word :: (word: string) -> u64 #export_c #effects(all) {
+    h := LW_FNV_OFFSET;
+    for c: word {
+        h = mul_wrap(h ^ cast(u64) c, LW_FNV_PRIME);
+    }
+    return h | LW_WORD_TAG_BIT;
+}
+
+lw_is_ws :: (c: u8) -> bool #effects(all) {
+    return c == ' ' || (c >= 9 && c <= 13);
+}
+
+// Deterministic 64-bit bucket hash for a 192-bit n-gram key.
+lw_hash_key :: (k: LwKey192) -> u64 #export_c #effects(all) {
+    h := add_wrap(mul_wrap(k.a ^ LW_FNV_OFFSET, LW_MIX_A), k.b);
+    h = mul_wrap(h ^ (h >> 31) ^ k.c, LW_MIX_B);
+    return h ^ (h >> 29);
+}
+
+// Dual-lane 128-bit key for general u64 streams (e.g. WordLoopWatch word hashes).
+lw_hash_u64_ngram :: (buf: [] const u64, start: int, ngram: int) -> LwKey192 #effects(all) {
+    ha := LW_FNV_OFFSET;
+    hb := LW_MIX_A;
+    for j: 0..<ngram {
+        v := buf[(start + j) & LW_RING_MASK];
+        ha = mul_wrap(ha ^ v, LW_FNV_PRIME);
+        hb = add_wrap(mul_wrap(hb, LW_MIX_B), v ^ cast(u64) (j + 1));
+    }
+    return LwKey192.{a = ha, b = hb, c = LW_WORD_TAG_BIT | cast(u64) ngram};
+}
+
+lw_table_reset :: (tbl: [] LwTable) #effects(all) {
+    g := tbl[0].gen;
+    if g == 0 || g == cast(u32) 0xffffffff {
+        for i: 0..<LW_HASH_CAP {
+            tbl[0].stamp[i] = 0;
+        }
+        tbl[0].gen = 1;
+    } else {
+        tbl[0].gen = g + 1;
+    }
+}
+
+// Returns true iff `k` was newly inserted into the generation-stamped set.
+lw_table_insert :: (tbl: [] LwTable, k: LwKey192) -> bool #effects(all) {
+    g := tbl[0].gen;
+    slot := cast(int) (lw_hash_key(k) & cast(u64) LW_HASH_MASK);
+    while true {
+        if tbl[0].stamp[slot] != g {
+            tbl[0].stamp[slot] = g;
+            tbl[0].ka[slot] = k.a;
+            tbl[0].kb[slot] = k.b;
+            tbl[0].kc[slot] = k.c;
+            return true;
+        }
+        if tbl[0].ka[slot] == k.a && tbl[0].kb[slot] == k.b && tbl[0].kc[slot] == k.c {
+            return false;
+        }
+        slot = (slot + 1) & LW_HASH_MASK;
+    }
+    return false; // mutant: equivalent (unreachable: window size <= 16384 < LW_HASH_CAP = 32768 so an empty slot always exists)
+}
+
+// Compute exact n-gram repeat share (`1 - unique / n_grams`) over `count` tokens
+// starting at `start` (indexed modulo `LW_RING_CAP`, which is identity when `start == 0 && count <= LW_RING_CAP`).
+lw_window_repeat_share :: (
+    buf: [] const u64,
+    start: int,
+    count: int,
+    ngram: int,
+    tbl: [] LwTable
+) -> f64 #effects(all) {
+    if tbl.count < 1 || count > LW_RING_CAP || (ngram != LW_NGRAM_4 && ngram != LW_NGRAM_8) || count < ngram { // mutant: equivalent (when count == ngram, n_grams == 1 and unique == 1 so (1-1)/1 == 0.0)
+        return 0.0;
+    }
+    n_grams := count - ngram + 1;
+    all_packable := true;
+    for i: 0..<count {
+        if buf[(start + i) & LW_RING_MASK] >= LW_PACK_LIMIT {
+            all_packable = false;
+            break;
+        }
+    }
+
+    lw_table_reset(tbl);
+    tbl[0].last_packed = all_packable;
+    unique := 0;
+    if all_packable {
+        k := LwKey192.{};
+        for i: 0..<count {
+            tok := buf[(start + i) & LW_RING_MASK];
+            k = ifx ngram == LW_NGRAM_8 then lw_roll_8gram(k, tok) else lw_roll_4gram(k, tok);
+            if i >= ngram - 1 {
+                if lw_table_insert(tbl, k) { unique += 1; }
+            }
+        }
+    } else {
+        for i: 0..<n_grams {
+            k := lw_hash_u64_ngram(buf, start + i, ngram);
+            if lw_table_insert(tbl, k) { unique += 1; }
+        }
+    }
+    return f64(n_grams - unique) / f64(n_grams);
+}
+
+// Public repeat_share over a contiguous slice of token IDs or word hashes (`count <= 16384`).
+lw_repeat_share :: (tokens: [] const u64, ngram: int, tbl: [] LwTable) -> f64 #export_c #effects(all) {
+    return lw_window_repeat_share(tokens, 0, tokens.count, ngram, tbl);
+}
+
+lw_init :: (w: [] LwWatch) #export_c #effects(all) {
+    if w.count < 1 { return; }
+    w[0].total = 0;
+    w[0].suspect_at = -1;
+    w[0].stop_at = -1;
+    w[0].stop_kind = LwStopKind.none;
+    w[0].last_short_share = 0.0;
+    w[0].last_long_share = 0.0;
+    w[0].last_long_window = 0;
+    w[0].word_h = LW_FNV_OFFSET;
+    w[0].in_word = false;
+}
+
+lw_check_long_window :: (w: [] LwWatch, tbl: [] LwTable, win_len: int, allow_noisy: bool) -> bool #effects(all) {
+    end := w[0].total;
+    if end < win_len { return false; }
+    s8 := lw_window_repeat_share(w[0].ring[..], end - win_len, win_len, LW_NGRAM_8, tbl);
+    if s8 >= LW_LONG_DEGENERATE { // mutant: equivalent (n_grams in {2041,4089,16377} is coprime to 20 so s8 never equals 17/20 = 0.85)
+        w[0].last_long_share = s8;
+        w[0].last_long_window = win_len;
+        return true;
+    }
+    if allow_noisy && s8 >= LW_NOISY_8GRAM { // mutant: equivalent (n_grams in {2041,4089} is coprime to 20 so s8 never equals 11/20 = 0.55)
+        s4 := lw_window_repeat_share(w[0].ring[..], end - win_len, win_len, LW_NGRAM_4, tbl);
+        if s4 >= LW_NOISY_4GRAM { // mutant: equivalent (20 does not divide n_grams in {2045,4093} so s4 never equals 17/20 = 0.85)
+            w[0].last_long_share = s8;
+            w[0].last_long_window = win_len;
+            return true;
+        }
+    }
+    return false;
+}
+
+lw_check_long :: (w: [] LwWatch, tbl: [] LwTable) -> bool #effects(all) {
+    end := w[0].total;
+    if end < LW_LONG_WIN_0 || (end % LW_LONG_STRIDE) != 0 { return false; }
+    if lw_check_long_window(w, tbl, LW_LONG_WIN_0, true) { return true; }
+    if lw_check_long_window(w, tbl, LW_LONG_WIN_1, true) { return true; }
+    if lw_check_long_window(w, tbl, LW_LONG_WIN_2, false) { return true; }
+    return false;
+}
+
+// Feed one token ID (in [0, 2^21)) or tagged 64-bit word hash into the streaming watch.
+lw_push_token :: (w: [] LwWatch, tbl: [] LwTable, tok: u64) -> LwStopKind #export_c #effects(all) {
+    if w.count < 1 || tbl.count < 1 { return LwStopKind.none; }
+    if w[0].stop_kind != LwStopKind.none { return w[0].stop_kind; }
+
+    pos := w[0].total & LW_RING_MASK;
+    w[0].ring[pos] = tok;
+    w[0].total += 1;
+    end := w[0].total;
+
+    if end < LW_SHORT_WINDOW || (end % LW_SHORT_STRIDE) != 0 {
+        return LwStopKind.none;
+    }
+
+    short_s := lw_window_repeat_share(w[0].ring[..], end - LW_SHORT_WINDOW, LW_SHORT_WINDOW, LW_NGRAM_8, tbl);
+    w[0].last_short_share = short_s;
+
+    if short_s >= LW_DEGENERATE { // mutant: equivalent (n_grams = 249 is coprime to 20 so short_s never equals 17/20 = 0.85)
+        w[0].stop_at = end;
+        w[0].stop_kind = LwStopKind.degenerate;
+        return LwStopKind.degenerate;
+    }
+    if lw_check_long(w, tbl) {
+        w[0].stop_at = end;
+        w[0].stop_kind = LwStopKind.doom_loop;
+        return LwStopKind.doom_loop;
+    }
+    if w[0].suspect_at == -1 && short_s >= LW_EARLY_STOP { // mutant: equivalent (n_grams = 249 is coprime to 5 so short_s never equals 3/5 = 0.60)
+        w[0].suspect_at = end;
+    }
+    if w[0].suspect_at != -1 && end - w[0].suspect_at >= LW_SHORT_WINDOW {
+        w[0].stop_at = end;
+        w[0].stop_kind = LwStopKind.early_stop;
+        return LwStopKind.early_stop;
+    }
+    return LwStopKind.none;
+}
+
+lw_extend_tokens :: (w: [] LwWatch, tbl: [] LwTable, toks: [] const u64) -> LwStopKind #export_c #effects(all) {
+    if w.count < 1 || tbl.count < 1 { return LwStopKind.none; }
+    for i: 0..<toks.count {
+        k := lw_push_token(w, tbl, toks[i]);
+        if k != LwStopKind.none { return k; }
+    }
+    return w[0].stop_kind;
+}
+
+// Tokenizer-free WordLoopWatch chunk feeder (chunk-split invariant across SSE deltas).
+lw_feed_text :: (w: [] LwWatch, tbl: [] LwTable, chunk: string) -> LwStopKind #export_c #effects(all) {
+    if w.count < 1 || tbl.count < 1 { return LwStopKind.none; }
+    if w[0].stop_kind != LwStopKind.none { return w[0].stop_kind; }
+    for i: 0..<chunk.count {
+        c := chunk[i];
+        if lw_is_ws(c) {
+            if w[0].in_word {
+                tok := w[0].word_h | LW_WORD_TAG_BIT;
+                w[0].in_word = false;
+                k := lw_push_token(w, tbl, tok);
+                if k != LwStopKind.none { return k; }
+            }
+        } else {
+            if !w[0].in_word {
+                w[0].in_word = true;
+                w[0].word_h = LW_FNV_OFFSET;
+            }
+            w[0].word_h = mul_wrap(w[0].word_h ^ cast(u64) c, LW_FNV_PRIME);
+        }
+    }
+    return w[0].stop_kind;
+}
+
+lw_flush_text :: (w: [] LwWatch, tbl: [] LwTable) -> LwStopKind #export_c #effects(all) {
+    if w.count < 1 || tbl.count < 1 { return LwStopKind.none; }
+    if w[0].stop_kind != LwStopKind.none { return w[0].stop_kind; }
+    if w[0].in_word {
+        tok := w[0].word_h | LW_WORD_TAG_BIT;
+        w[0].in_word = false;
+        w[0].word_h = LW_FNV_OFFSET;
+        return lw_push_token(w, tbl, tok);
+    }
+    return LwStopKind.none;
+}
+
+lw_verdict :: (w: [] const LwWatch) -> LwVerdict #export_c #effects(all) {
+    if w.count < 1 { return LwVerdict.{stop_at = -1, suspect_at = -1}; }
+    return LwVerdict.{
+        stop_kind = w[0].stop_kind,
+        stop_at = w[0].stop_at,
+        suspect_at = w[0].suspect_at,
+        total_tokens = w[0].total,
+        short_share = w[0].last_short_share,
+        long_share = w[0].last_long_share,
+        long_window = w[0].last_long_window
+    };
+}
+
+lw_stop_point :: (tokens: [] const u64, w: [] LwWatch, tbl: [] LwTable) -> LwVerdict #export_c #effects(all) {
+    lw_init(w);
+    _ = lw_extend_tokens(w, tbl, tokens);
+    return lw_verdict(w);
+}
+
+// ---------------------------------------------------------------------------
+// #test and #forall authority checks (0 surviving mutants)
+// ---------------------------------------------------------------------------
+
+#forall "bijective rolling 8-gram and 4-gram integer packers match direct bit-concatenation across full 21-bit range" seed: 0..<64 {
+    t: [10] u64;
+    for i: 0..<10 {
+        t[i] = (cast(u64) (seed * 32749 + i * 131071 + 17)) & LW_PACK_MASK21;
+    }
+    k8 := LwKey192.{};
+    for i: 0..<10 {
+        k8 = lw_roll_8gram(k8, t[i]);
+        if i >= 7 {
+            s := i - 7;
+            exp_a := (t[s] << 42) | (t[s + 1] << 21) | t[s + 2];
+            exp_b := (t[s + 3] << 42) | (t[s + 4] << 21) | t[s + 5];
+            exp_c := (t[s + 6] << 21) | t[s + 7];
+            #assert k8.a == exp_a && k8.b == exp_b && k8.c == exp_c;
+        }
+    }
+    k4 := LwKey192.{};
+    for i: 0..<10 {
+        k4 = lw_roll_4gram(k4, t[i]);
+        if i >= 3 {
+            s := i - 3;
+            exp_a := (t[s] << 42) | (t[s + 1] << 21) | t[s + 2];
+            exp_b := t[s + 3];
+            #assert k4.a == exp_a && k4.b == exp_b && k4.c == 0;
+        }
+    }
+}
+
+#test "helpers, word hashing, key hashing, table probing & wraparound, and repeat_share paths" {
+    #assert lw_stop_kind_name(LwStopKind.none) == "none";
+    #assert lw_stop_kind_name(LwStopKind.early_stop) == "early_stop";
+    #assert lw_stop_kind_name(LwStopKind.degenerate) == "degenerate";
+    #assert lw_stop_kind_name(LwStopKind.doom_loop) == "doom_loop";
+
+    #assert !lw_is_ws(8) && lw_is_ws(9) && lw_is_ws(10) && lw_is_ws(13) && !lw_is_ws(14) && !lw_is_ws(31) && lw_is_ws(32) && !lw_is_ws(33);
+
+    // Exact FNV-1a oracle for "abc" with LW_WORD_TAG_BIT set.
+    exp_abc := LW_FNV_OFFSET;
+    exp_abc = mul_wrap(exp_abc ^ cast(u64) 'a', LW_FNV_PRIME);
+    exp_abc = mul_wrap(exp_abc ^ cast(u64) 'b', LW_FNV_PRIME);
+    exp_abc = mul_wrap(exp_abc ^ cast(u64) 'c', LW_FNV_PRIME);
+    #assert lw_hash_word("abc") == (exp_abc | LW_WORD_TAG_BIT);
+    #assert lw_hash_word("") == (LW_FNV_OFFSET | LW_WORD_TAG_BIT);
+
+    // Exact lw_hash_key vector pinning every mix constant, shift, and lane.
+    k_vec := LwKey192.{a = cast(u64) 0x123456789abcdef0, b = cast(u64) 0x0fedcba987654321, c = cast(u64) 0x55aa33cc11ee7799};
+    eh := add_wrap(mul_wrap(k_vec.a ^ LW_FNV_OFFSET, LW_MIX_A), k_vec.b);
+    eh = mul_wrap(eh ^ (eh >> 31) ^ k_vec.c, LW_MIX_B);
+    eh = eh ^ (eh >> 29);
+    #assert lw_hash_key(k_vec) == eh;
+
+    // Exact lw_hash_u64_ngram vector for both linear and wraparound ring slices.
+    u_arr := [4] u64.[LW_PACK_LIMIT, LW_PACK_LIMIT + 7, LW_PACK_LIMIT + 19, LW_PACK_LIMIT + 42];
+    kh := lw_hash_u64_ngram(u_arr[..], 0, 4);
+    e_ha := LW_FNV_OFFSET;
+    e_hb := LW_MIX_A;
+    for j: 0..<4 {
+        e_ha = mul_wrap(e_ha ^ u_arr[j], LW_FNV_PRIME);
+        e_hb = add_wrap(mul_wrap(e_hb, LW_MIX_B), u_arr[j] ^ cast(u64) (j + 1));
+    }
+    #assert kh.a == e_ha && kh.b == e_hb && kh.c == (LW_WORD_TAG_BIT | 4);
+
+    // Ring wraparound: elements at indices 16382, 16383, 0, 1 match linear u_arr[0..4].
+    ring_u: [LW_RING_CAP] u64;
+    ring_u[16382] = u_arr[0]; ring_u[16383] = u_arr[1]; ring_u[0] = u_arr[2]; ring_u[1] = u_arr[3];
+    kh_ring := lw_hash_u64_ngram(ring_u[..], 16382, 4);
+    #assert kh_ring.a == e_ha && kh_ring.b == e_hb && kh_ring.c == (LW_WORD_TAG_BIT | 4);
+
+    // Table linear probing (+1 exact slot), key equality on all 3 lanes independently, and generation wraparound including slot 0.
+    tbl: [1] LwTable;
+    lw_table_reset(tbl[..]);
+    #assert tbl[0].gen == 1;
+    k0 := LwKey192.{a = 1, b = 2, c = 3};
+    #assert lw_table_insert(tbl[..], k0);
+    #assert !lw_table_insert(tbl[..], k0);
+    s0 := cast(int) (lw_hash_key(k0) & cast(u64) LW_HASH_MASK);
+    s1 := (s0 + 1) & LW_HASH_MASK;
+    // Collide at slot s0 matching 2 of 3 lanes (b&c, a&c, a&b) to verify strict 3-lane equality.
+    lw_table_reset(tbl[..]);
+    tbl[0].stamp[s0] = 2; tbl[0].ka[s0] = 9; tbl[0].kb[s0] = 2; tbl[0].kc[s0] = 3;
+    #assert lw_table_insert(tbl[..], k0) && tbl[0].stamp[s1] == 2 && tbl[0].ka[s1] == 1 && tbl[0].kb[s1] == 2 && tbl[0].kc[s1] == 3;
+    lw_table_reset(tbl[..]);
+    tbl[0].stamp[s0] = 3; tbl[0].ka[s0] = 1; tbl[0].kb[s0] = 9; tbl[0].kc[s0] = 3;
+    #assert lw_table_insert(tbl[..], k0) && tbl[0].stamp[s1] == 3;
+    lw_table_reset(tbl[..]);
+    tbl[0].stamp[s0] = 4; tbl[0].ka[s0] = 1; tbl[0].kb[s0] = 2; tbl[0].kc[s0] = 9;
+    #assert lw_table_insert(tbl[..], k0) && tbl[0].stamp[s1] == 4;
+    tbl[0].stamp[0] = 4;
+    tbl[0].gen = cast(u32) 0xffffffff;
+    lw_table_reset(tbl[..]);
+    #assert tbl[0].gen == 1 && tbl[0].stamp[0] == 0 && tbl[0].stamp[s1] == 0 && lw_table_insert(tbl[..], k0);
+
+    // repeat_share boundary refusals, unique index-0 n-grams, bijective vs fallback selection, and ring wraparound!
+    toks: [20] u64;
+    toks[0] = 99;
+    for i: 1..<20 { toks[i] = cast(u64) (i % 4); }
+    #assert lw_repeat_share(toks[..], 8, tbl[0..<0]) == 0.0;
+    #assert lw_repeat_share(toks[..], 3, tbl[..]) == 0.0;
+    #assert lw_repeat_share(toks[0..<7], 8, tbl[..]) == 0.0;
+    #assert lw_repeat_share(toks[0..<3], 4, tbl[..]) == 0.0;
+    // Unique first 8-gram (`99,1,2,3,0,1,2,3`) + 4 repeating 8-grams -> 5 unique out of 13 -> 8/13.
+    #assert abs(lw_repeat_share(toks[..], 8, tbl[..]) - (8.0 / 13.0)) < 0.000001 && tbl[0].last_packed;
+    // Unique first 4-gram (`99,1,2,3`) + 4 repeating 4-grams -> 5 unique out of 17 -> 12/17.
+    #assert abs(lw_repeat_share(toks[..], 4, tbl[..]) - (12.0 / 17.0)) < 0.000001 && tbl[0].last_packed;
+
+    // Out-of-pack-range at index 0 (`toks[0] == LW_PACK_LIMIT`) switches to u64 fallback & distinguishes 0 vs LW_PACK_LIMIT!
+    u_diff: [16] u64;
+    for i: 0..<16 { u_diff[i] = cast(u64) (i % 8); }
+    u_diff[0] = LW_PACK_LIMIT; // same low 21 bits as 0, must NOT match u_diff[8] == 0!
+    // 9 8-grams: index 0 (`LW_PACK_LIMIT,1..7`) is unique, indices 1..8 are 8 distinct cyclic shifts -> 9 unique -> share 0.0!
+    #assert lw_repeat_share(u_diff[..], 8, tbl[..]) == 0.0 && !tbl[0].last_packed;
+    // With unique index-0 on fallback path (`99 + LW_PACK_LIMIT` then period 4), 5 unique out of 13 -> 8/13.
+    toks[0] = LW_PACK_LIMIT + 99;
+    #assert abs(lw_repeat_share(toks[..], 8, tbl[..]) - (8.0 / 13.0)) < 0.000001 && !tbl[0].last_packed;
+    // Strictly below LW_PACK_LIMIT (`LW_PACK_LIMIT - 1`) stays on bijective packed path!
+    toks[0] = LW_PACK_LIMIT - 1;
+    #assert abs(lw_repeat_share(toks[..], 8, tbl[..]) - (8.0 / 13.0)) < 0.000001 && tbl[0].last_packed;
+
+    // Ring wraparound packable check: put LW_PACK_LIMIT at ring[0] with start = 16380, count = 8!
+    for i: 0..<8 { ring_u[(16380 + i) & LW_RING_MASK] = cast(u64) i; }
+    #assert lw_window_repeat_share(ring_u[..], 16380, 8, 8, tbl[..]) == 0.0 && tbl[0].last_packed;
+    ring_u[0] = LW_PACK_LIMIT;
+    #assert lw_window_repeat_share(ring_u[..], 16380, 8, 8, tbl[..]) == 0.0 && !tbl[0].last_packed;
+    // Count > LW_RING_CAP refused safely.
+    #assert lw_window_repeat_share(ring_u[..], 0, LW_RING_CAP + 1, 8, tbl[..]) == 0.0;
+}
+
+#test "short 256-token window: dirty init, exact 256 window boundary, degenerate, and early_stop" {
+    w: [1] LwWatch;
+    tbl: [1] LwTable;
+    empty_w := w[0..<0];
+    empty_t := tbl[0..<0];
+
+    // Guarded empty slice calls fail closed cleanly.
+    lw_init(empty_w);
+    #assert lw_push_token(empty_w, tbl[..], 1) == LwStopKind.none;
+    #assert lw_push_token(w[..], empty_t, 1) == LwStopKind.none;
+    one_tok := [1] u64.[1];
+    #assert lw_extend_tokens(empty_w, tbl[..], one_tok[..]) == LwStopKind.none;
+    #assert lw_extend_tokens(w[..], empty_t, one_tok[..]) == LwStopKind.none;
+    #assert lw_feed_text(empty_w, tbl[..], "hi ") == LwStopKind.none;
+    #assert lw_feed_text(w[..], empty_t, "hi ") == LwStopKind.none;
+    #assert lw_flush_text(empty_w, tbl[..]) == LwStopKind.none;
+    #assert lw_flush_text(w[..], empty_t) == LwStopKind.none;
+    ev := lw_verdict(empty_w);
+    #assert ev.stop_kind == LwStopKind.none && ev.stop_at == -1 && ev.suspect_at == -1;
+
+    // Dirty LwWatch is completely cleared by lw_init.
+    w[0].total = 77; w[0].suspect_at = 55; w[0].stop_at = 66; w[0].stop_kind = LwStopKind.doom_loop;
+    w[0].last_short_share = 0.9; w[0].last_long_share = 0.8; w[0].last_long_window = 2048;
+    w[0].word_h = 12345; w[0].in_word = true;
+    lw_init(w[..]);
+    #assert w[0].total == 0 && w[0].suspect_at == -1 && w[0].stop_at == -1 && w[0].stop_kind == LwStopKind.none;
+    #assert w[0].last_short_share == 0.0 && w[0].last_long_share == 0.0 && w[0].last_long_window == 0;
+    #assert w[0].word_h == LW_FNV_OFFSET && !w[0].in_word;
+
+    // 1. Healthy unique stream (512 tokens): zero false positives.
+    healthy: [512] u64;
+    for i: 0..<512 { healthy[i] = cast(u64) (i + 1); }
+    vh := lw_stop_point(healthy[..], w[..], tbl[..]);
+    #assert vh.stop_kind == LwStopKind.none && vh.stop_at == -1 && vh.suspect_at == -1 && vh.total_tokens == 512 && vh.short_share == 0.0;
+
+    // 2. Exact 256-window width & start boundary at end=288:
+    //    First 32 tokens unique (0..31), next 256 tokens have period 37 (37 unique 8-grams -> 212/249 = 0.8514 >= 0.85).
+    //    If start shifted back by 1 (257) or count widened to 257, token 31 enters the window -> 38 unique -> 212/250 = 0.848 < 0.85!
+    b288: [288] u64;
+    for i: 0..<32 { b288[i] = cast(u64) (5000 + i); }
+    for i: 32..<288 { b288[i] = cast(u64) (10 + ((i - 32) % 37)); }
+    vb := lw_stop_point(b288[..], w[..], tbl[..]);
+    #assert vb.stop_kind == LwStopKind.degenerate && vb.stop_at == 288 && abs(vb.short_share - (212.0 / 249.0)) < 0.000001;
+    // Subsequent push/feed/flush after stop is sticky and returns degenerate immediately.
+    #assert lw_push_token(w[..], tbl[..], 999) == LwStopKind.degenerate && w[0].total == 288;
+    #assert lw_feed_text(w[..], tbl[..], "more ") == LwStopKind.degenerate;
+    #assert lw_flush_text(w[..], tbl[..]) == LwStopKind.degenerate;
+
+    // 3. Early-stop loop (period 80 -> share8 = 169/249 = 0.6787 in [0.60, 0.85)):
+    //    suspect_at = 256, persists 256 tokens -> stops as early_stop at 512!
+    es: [544] u64;
+    for i: 0..<544 { es[i] = cast(u64) (50 + (i % 80)); }
+    ve := lw_stop_point(es[..], w[..], tbl[..]);
+    #assert ve.stop_kind == LwStopKind.early_stop && ve.suspect_at == 256 && ve.stop_at == 512 && ve.total_tokens == 512;
+    #assert ve.short_share >= LW_EARLY_STOP && ve.short_share < LW_DEGENERATE;
+}
+
+#test "long windows 2048 & 4096, stride alignment, and noisy 4-gram/8-gram guards separate doom_loop from degenerate" {
+    w: [1] LwWatch;
+    tbl: [1] LwTable;
+
+    // 1. Verbatim periodic paragraph loop (period 200) starting after 32 healthy tokens:
+    //    At end=2048: 32 unique + 2016 periodic -> unique = 232 -> share8 = 1809/2041 = 0.886 >= 0.85?
+    //    Wait: use 120 unique prefix tokens so at 2048 unique=320 -> share8 = 1721/2041 = 0.843 < 0.85!
+    //    Then at 2080 (off-stride: 2080 % 256 == 32 != 0!) all 2048 window has unique<=288 (share8=0.859),
+    //    MUST NOT fire until exact 256-stride alignment at end=2304!
+    lw_init(w[..]);
+    res := LwStopKind.none;
+    for i: 0..<2304 {
+        tok := ifx i < 120 then cast(u64) (50000 + i) else cast(u64) (100 + ((i - 120) % 200));
+        res = lw_push_token(w[..], tbl[..], tok);
+        if res != LwStopKind.none { break; }
+    }
+    v2k := lw_verdict(w[..]);
+    #assert v2k.stop_kind == LwStopKind.doom_loop && v2k.stop_at == 2304 && v2k.long_window == 2048;
+    #assert v2k.short_share < LW_DEGENERATE && v2k.long_share >= LW_LONG_DEGENERATE;
+
+    // 2. Noisy word-salad loop on 2048 window:
+    //    128-token block with unique perturbations at pos 63 and 127:
+    //    short 256 share8 ~= 0.42 < 0.60; long 2048 share8 ~= 0.82 in [0.55, 0.85) & share4 ~= 0.88 >= 0.85 -> doom_loop!
+    lw_init(w[..]);
+    res = LwStopKind.none;
+    for i: 0..<2048 {
+        pos := i % 128;
+        tok := ifx (pos == 63 || pos == 127) then cast(u64) (50000 + i) else cast(u64) (1000 + pos);
+        res = lw_push_token(w[..], tbl[..], tok);
+        if res != LwStopKind.none { break; }
+    }
+    vnoisy2 := lw_verdict(w[..]);
+    #assert vnoisy2.stop_kind == LwStopKind.doom_loop && vnoisy2.stop_at == 2048 && vnoisy2.long_window == 2048;
+    #assert vnoisy2.short_share < LW_DEGENERATE && vnoisy2.long_share >= LW_NOISY_8GRAM && vnoisy2.long_share < LW_LONG_DEGENERATE;
+
+    // 3. Noisy word-salad loop ONLY tripping 4096 window (not 2048!):
+    //    256-token block with unique perturbations at pos 63, 127, 191, 255:
+    //    On 2048 (8 blocks): unique4 = 240 + 8*16 = 368 -> share4 = 1677/2045 = 0.820 < 0.85!
+    //    On 4096 (16 blocks): unique4 = 240 + 16*16 = 496 -> share4 = 3597/4093 = 0.879 >= 0.85,
+    //                         unique8 = 224 + 16*32 = 736 -> share8 = 3353/4089 = 0.820 in [0.55, 0.85)!
+    lw_init(w[..]);
+    for i: 0..<4095 {
+        pos := i % 256;
+        w[0].ring[i] = ifx (pos == 63 || pos == 127 || pos == 191 || pos == 255) then cast(u64) (60000 + i) else cast(u64) (2000 + pos);
+    }
+    // Verify 2048 does NOT trip on this pattern!
+    w[0].total = 2048;
+    #assert !lw_check_long_window(w[..], tbl[..], LW_LONG_WIN_0, true);
+    w[0].total = 4095;
+    res = lw_push_token(w[..], tbl[..], cast(u64) (60000 + 4095));
+    vnoisy4 := lw_verdict(w[..]);
+    #assert res == LwStopKind.doom_loop && vnoisy4.stop_at == 4096 && vnoisy4.long_window == 4096;
+    #assert vnoisy4.long_share >= LW_NOISY_8GRAM && vnoisy4.long_share < LW_LONG_DEGENERATE;
+
+    // 4. Verbatim period-450 loop tripping 4096 on exact 8-gram >= 0.85.
+    lw_init(w[..]);
+    for i: 0..<4095 { w[0].ring[i] = cast(u64) (200 + (i % 450)); }
+    w[0].total = 4095;
+    #assert lw_push_token(w[..], tbl[..], cast(u64) (200 + (4095 % 450))) == LwStopKind.doom_loop;
+    #assert w[0].last_long_window == 4096 && w[0].last_long_share >= LW_LONG_DEGENERATE;
+
+    // 5. Healthy 4096-token stream (all distinct tokens): 0 false positives!
+    lw_init(w[..]);
+    for i: 0..<4096 {
+        #assert lw_push_token(w[..], tbl[..], cast(u64) (i + 1)) == LwStopKind.none;
+    }
+    #assert lw_verdict(w[..]).stop_kind == LwStopKind.none && w[0].total == 4096;
+}
+
+#test "WordLoopWatch text streaming matches lw_hash_word exactly, is chunk-split invariant, and catches word loops" {
+    w_whole: [1] LwWatch;
+    w_chunk: [1] LwWatch;
+    tbl: [1] LwTable;
+
+    // Verify exact word hashes stored by lw_feed_text & lw_flush_text (kills word_h/tag/reset mutants).
+    lw_init(w_whole[..]);
+    #assert lw_feed_text(w_whole[..], tbl[..], "hello   world\t\ntail") == LwStopKind.none;
+    #assert w_whole[0].total == 2 && w_whole[0].in_word;
+    #assert w_whole[0].ring[0] == lw_hash_word("hello") && w_whole[0].ring[1] == lw_hash_word("world");
+    #assert lw_flush_text(w_whole[..], tbl[..]) == LwStopKind.none;
+    #assert w_whole[0].total == 3 && !w_whole[0].in_word && w_whole[0].word_h == LW_FNV_OFFSET;
+    #assert w_whole[0].ring[2] == lw_hash_word("tail");
+    // Second flush with !in_word is a no-op.
+    #assert lw_flush_text(w_whole[..], tbl[..]) == LwStopKind.none && w_whole[0].total == 3;
+
+    // Build a 264-word repeating text and verify whole vs 7-byte mid-word chunks agree identically.
+    phrase := "alpha beta gamma delta epsilon zeta eta theta ";
+    buf: [2048] u8;
+    n := 0;
+    for _: 0..<33 {
+        for j: 0..<phrase.count { buf[n] = phrase[j]; n += 1; }
+    }
+    text := cast(string) buf[0..<n];
+
+    lw_init(w_whole[..]);
+    k_whole := lw_feed_text(w_whole[..], tbl[..], text);
+    if k_whole == LwStopKind.none { k_whole = lw_flush_text(w_whole[..], tbl[..]); }
+
+    lw_init(w_chunk[..]);
+    k_chunk := LwStopKind.none;
+    at := 0;
+    while at < text.count && k_chunk == LwStopKind.none {
+        end := ifx at + 7 < text.count then at + 7 else text.count;
+        k_chunk = lw_feed_text(w_chunk[..], tbl[..], text[at..<end]);
+        at = end;
+    }
+    if k_chunk == LwStopKind.none { k_chunk = lw_flush_text(w_chunk[..], tbl[..]); }
+
+    #assert k_whole == LwStopKind.degenerate && k_chunk == LwStopKind.degenerate;
+    #assert w_whole[0].stop_at == 256 && w_chunk[0].stop_at == 256;
+
+    // Flush trailing word without trailing whitespace triggers exact boundary check at word 256.
+    lw_init(w_whole[..]);
+    for _: 0..<31 {
+        #assert lw_feed_text(w_whole[..], tbl[..], phrase) == LwStopKind.none;
+    }
+    #assert lw_feed_text(w_whole[..], tbl[..], "alpha beta gamma delta epsilon zeta eta theta") == LwStopKind.none;
+    #assert w_whole[0].total == 255 && w_whole[0].in_word;
+    #assert lw_flush_text(w_whole[..], tbl[..]) == LwStopKind.degenerate && w_whole[0].stop_at == 256;
+}
+
+#test "16384-token long window catches 1000-token verbatim block loops as doom_loop and ignores noisy 4-gram guard" {
+    w: [1] LwWatch;
+    tbl: [1] LwTable;
+    // Period 1000 -> share8 on 256=0.0, 2048=0.510, 4096=0.755, 16384=0.939 (>=0.85)!
+    lw_init(w[..]);
+    for i: 0..<LW_LONG_WIN_2 {
+        w[0].ring[i] = cast(u64) (1 + (i % 1000));
+    }
+    w[0].total = LW_LONG_WIN_2 - 1;
+    k := lw_push_token(w[..], tbl[..], cast(u64) (1 + ((LW_LONG_WIN_2 - 1) % 1000)));
+    v := lw_verdict(w[..]);
+    #assert k == LwStopKind.doom_loop && v.stop_at == LW_LONG_WIN_2 && v.long_window == LW_LONG_WIN_2 && v.long_share >= LW_LONG_DEGENERATE;
+
+    // Verify 16384 does NOT apply noisy guard:
+    // 1024-token block with 16 unique perturbations (every 64th pos):
+    //   On 2048 & 4096: share4 <= 0.75 < 0.85, share8 <= 0.70 < 0.85 (no trigger).
+    //   On 16384 (16 blocks): unique4 = 960 + 16*64 = 1984 -> share4 = 14397/16381 = 0.879 >= 0.85,
+    //                         unique8 = 896 + 16*128 = 2944 -> share8 = 13433/16377 = 0.820 in [0.55, 0.85)!
+    //   Because allow_noisy == false on 16384, this MUST NOT trigger!
+    lw_init(w[..]);
+    for i: 0..<LW_LONG_WIN_2 {
+        pos := i % 1024;
+        w[0].ring[i] = ifx (pos % 64) == 63 then cast(u64) (80000 + i) else cast(u64) (3000 + pos);
+    }
+    w[0].total = LW_LONG_WIN_2 - 1;
+    #assert lw_push_token(w[..], tbl[..], cast(u64) (80000 + LW_LONG_WIN_2 - 1)) == LwStopKind.none;
+
+    // Ring wraparound past LW_RING_CAP (total = 16640) catches periodic 200-token doom_loop cleanly!
+    lw_init(w[..]);
+    for i: 0..<LW_LONG_WIN_0 {
+        w[0].ring[(14592 + i) & LW_RING_MASK] = cast(u64) (100 + (i % 200));
+    }
+    w[0].total = 16639;
+    #assert lw_push_token(w[..], tbl[..], cast(u64) (100 + (2047 % 200))) == LwStopKind.doom_loop;
+    #assert w[0].stop_at == 16640 && w[0].last_long_window == LW_LONG_WIN_0;
+}
