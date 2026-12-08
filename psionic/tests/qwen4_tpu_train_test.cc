@@ -1658,6 +1658,330 @@ static void test_suite7_mopd_consolidation_stage6_freeze_serve_lora_and_imatrix(
     pt_qwen4_lora_free(&l_init); pt_qwen4_lora_free(&l_mopd); pt_qwen4_lora_free(&l_s6);
 }
 
+/* ---- Suite 8: #1206 Attention-Only Bounded-IPO + DPOP + Sparse KL + Dual Export ---- */
+
+static void test_suite8_bounded_ipo_attn_only_and_dual_export(const std::string &root) {
+    printf("[Suite 8] #1206 Attention-Only Bounded-IPO + DPOP + Top-128 Base/Control KL + Dual Export...\n");
+
+    /* 8a. #authority admission for RegimeAttnOnlyLora on v6e-8, v5p-8, v7x-4 + refusals */
+    {
+        coax_t_TpuQwen4ModelShape sp = tpu_qwen4_35b_train_shape();
+        const int64_t expected_params = 22609920LL;
+
+        auto make_req = [&](coax_t_TpuChip chip, int64_t dev, int64_t r_attn, int64_t r_exp, int64_t mb) {
+            coax_t_TpuQwen4TrainReq req;
+            memset(&req, 0, sizeof(req));
+            req.chip = chip;
+            req.devices = dev;
+            req.hosts = 1;
+            req.fsdp_ways = dev;
+            req.ep_ways = 1;
+            req.regime = COAX_TpuQwen4TrainRegime_attn_only_lora;
+            req.shape = sp;
+            req.r_attn = r_attn;
+            req.r_exp = r_exp;
+            req.micro_batch = mb;
+            req.seq_len = 2048;
+            req.gdn_chunk_size = 64;
+            req.ce_vocab_chunk = 128;
+            req.mopd_topk = 128;
+            req.activation_checkpointing = true;
+            req.host_ram_per_node_bytes = 256LL * 1024LL * 1024LL * 1024LL;
+            req.host_ram_reserve_bytes = 32LL * 1024LL * 1024LL * 1024LL;
+            return req;
+        };
+
+        const coax_t_TpuChip chips[3] = { COAX_TpuChip_v6e, COAX_TpuChip_v5p, COAX_TpuChip_v7x };
+        const int64_t devs[3]         = { 8, 4, 8 }; /* v6e-8 (8 devs), v5p-8 (4 MegaCores), v7x-4 (8 devs) */
+        for (int i = 0; i < 3; i++) {
+            coax_t_TpuQwen4TrainReq req = make_req(chips[i], devs[i], 32, 0, 1);
+            coax_t_TpuQwen4TrainPlan plan = tpu_qwen4_train_admit(req);
+            CHECK(plan.status == COAX_TpuQwen4AdmitStatus_ok, "attn-only admit failed on chip %d (st=%d)",
+                  (int)chips[i], (int)plan.status);
+            CHECK(plan.trainable_params == expected_params, "plan trainable_params=%lld", (long long)plan.trainable_params);
+            CHECK(plan.trainable_params * 4LL < 100LL * 1024LL * 1024LL, "FP32 master must be < 100 MiB");
+        }
+
+        /* Refuse r_exp != 0 and B > 1 under attn-only regime */
+        CHECK(tpu_qwen4_train_admit(make_req(COAX_TpuChip_v6e, 8, 32, 8, 1)).status == COAX_TpuQwen4AdmitStatus_lora_rank,
+              "refuse r_exp!=0");
+        CHECK(tpu_qwen4_train_admit(make_req(COAX_TpuChip_v6e, 8, 32, 0, 2)).status == COAX_TpuQwen4AdmitStatus_budget,
+              "refuse B>1 GDN");
+    }
+
+    /* 8b. StableHLO psionic_qwen4_bounded_ipo_step SSA + structural checks */
+    {
+        coax_t_TpuQwen4TrainGraphCfg gcfg = tpu_qwen4_default_bounded_ipo_graph_cfg();
+        gcfg.seq_len = 256;
+        gcfg.n_layers = 4;
+        gcfg.qsa_sel_blocks = 2;
+        gcfg.mopd_topk = 128;
+        coax_t_TpuQwen4GraphDims gd = tpu_qwen4_graph_dims_c(gcfg);
+        CHECK(gd.moe_lora_loc_elems == 0, "moe_lora_loc_elems must be 0");
+        CHECK(gd.dense_lora_elems > 0, "dense_lora_elems must be > 0");
+
+        std::vector<char> mlir(4 * 1024 * 1024, '\0');
+        coax_v_u8 sl = { (uint8_t *)mlir.data(), (int64_t)mlir.size() };
+        coax_t_TpuEmitResult er = tpu_qwen4_emit_bounded_ipo_step_module(sl, gcfg);
+        CHECK(er.status == COAX_TpuEmitStatus_ok && er.written > 2000, "emit bounded_ipo_step failed (st=%d)", (int)er.status);
+        coax_string ms = { (const char *)mlir.data(), er.written };
+        CHECK(tpu_q4_verify_mlir_ssa(ms), "psionic_qwen4_bounded_ipo_step SSA verification failed");
+        std::string mstr(mlir.data(), (size_t)er.written);
+        CHECK(mstr.find("module @psionic_qwen4_bounded_ipo_step") != std::string::npos, "module name");
+        CHECK(mstr.find("chlo.ragged_dot") == std::string::npos, "must emit zero chlo.ragged_dot");
+        CHECK(mstr.find("%moe_master") == std::string::npos, "must emit zero %moe_master");
+        CHECK(mstr.find("@qwen4_bounded_ipo_dpop_scalar") != std::string::npos, "bounded_ipo scalar fn");
+        CHECK(mstr.find("@qwen4_chunked_bounded_ipo_kl_fwd_bwd") != std::string::npos, "chunked kl fn");
+        CHECK(mstr.find("@qwen4_clip_and_adamw_dense_only") != std::string::npos, "dense-only adamw fn");
+        CHECK(mstr.find("tf.aliasing_output = 2") != std::string::npos &&
+              mstr.find("tf.aliasing_output = 3") != std::string::npos &&
+              mstr.find("tf.aliasing_output = 4") != std::string::npos, "3 donated outputs");
+        CHECK(mstr.find("tf.aliasing_output = 5") == std::string::npos, "no MoE donated outputs");
+    }
+
+    /* 8c. Exact Bounded-IPO + DPOP Scalar VJP Parity (< 1e-5) vs #authority bi_bounded_ipo_dpop */
+    {
+        coax_t_BiIpoConfig cfg = bi_default_ipo_config();
+        const float ipo_hp[8] = {
+            (float)cfg.beta, (float)cfg.tau, (float)cfg.dpop_weight, (float)cfg.pair_weight,
+            0.0f, 0.0f, 0.0f, 0.0f
+        };
+        const float lp_cs[] = { -3.5f, -2.0f, -1.2f, -0.5f, -1.8f, -4.1f };
+        const float rf_cs[] = { -2.0f, -2.0f, -1.8f, -1.0f, -2.0f, -1.5f };
+        const float lp_rs[] = { -2.5f, -3.5f, -4.2f, -4.6f, -5.0f, -2.1f };
+        const float rf_rs[] = { -2.2f, -2.5f, -2.0f, -2.2f, -2.8f, -2.0f };
+        double max_loss_err = 0.0, max_grad_err = 0.0;
+        bool saw_dpop_active = false, saw_dpop_inactive = false, saw_eq = false;
+        for (size_t i = 0; i < sizeof(lp_cs) / sizeof(lp_cs[0]); i++) {
+            float l_ref = 0.0f, dc_ref = 0.0f, dr_ref = 0.0f;
+            qwen4_eval_bounded_ipo_scalar_mlir_ref(
+                lp_cs[i], rf_cs[i], lp_rs[i], rf_rs[i], ipo_hp, &l_ref, &dc_ref, &dr_ref);
+            coax_t_BiIpoResult ev = bi_bounded_ipo_dpop(
+                (double)lp_cs[i], (double)rf_cs[i], (double)lp_rs[i], (double)rf_rs[i], cfg);
+            CHECK(ev.status == COAX_BiStatus_ok, "bi_bounded_ipo_dpop ok");
+            double el = fabs((double)l_ref - ev.total_loss);
+            double ec = fabs((double)dc_ref - ev.d_logp_c);
+            double er = fabs((double)dr_ref - ev.d_logp_r);
+            if (el > max_loss_err) max_loss_err = el;
+            if (ec > max_grad_err) max_grad_err = ec;
+            if (er > max_grad_err) max_grad_err = er;
+            if (ev.dpop_active) saw_dpop_active = true;
+            else saw_dpop_inactive = true;
+        }
+        /* Exact equilibrium check: beta * ((lp_c - rf_c) - (lp_r - rf_r)) == tau (1.8), lp_c >= rf_c => 0 loss & 0 grad */
+        {
+            float rf_c = -2.0f, lp_c = -1.0f; /* delta_c = +1.0 */
+            float rf_r = -2.0f, lp_r = -3.4f; /* delta_r = -1.4 => margin = 0.75 * 2.4 = 1.8 == tau */
+            float l_ref = 0.0f, dc_ref = 0.0f, dr_ref = 0.0f;
+            qwen4_eval_bounded_ipo_scalar_mlir_ref(
+                lp_c, rf_c, lp_r, rf_r, ipo_hp, &l_ref, &dc_ref, &dr_ref);
+            CHECK(fabsf(l_ref) < 1.0e-6f && fabsf(dc_ref) < 1.0e-5f && fabsf(dr_ref) < 1.0e-5f,
+                  "equilibrium must have zero loss/grad (l=%g dc=%g dr=%g)", l_ref, dc_ref, dr_ref);
+            saw_eq = true;
+        }
+        CHECK(saw_dpop_active && saw_dpop_inactive && saw_eq, "covered all IPO+DPOP regimes");
+        CHECK(max_loss_err < 1.0e-5 && max_grad_err < 1.0e-5,
+              "StableHLO vs #authority VJP mismatch: loss_err=%.2e grad_err=%.2e", max_loss_err, max_grad_err);
+        printf("  [Bounded-IPO VJP Parity] max_loss_err=%.2e max_grad_err=%.2e (tol < 1e-5)\n",
+               max_loss_err, max_grad_err);
+    }
+
+    /* 8d. End-to-End Q4_TRAIN_BOUNDED_IPO mock-PJRT run + Base/Control KL + GGUF v3 + HF PEFT dual export */
+    std::string mdir = root + "/bipo_model";
+    std::string j_bipo = root + "/bipo_traces.jsonl";
+    std::string base_k128 = root + "/bipo_base_top128.bin";
+    std::string ctrl_k128 = root + "/bipo_ctrl_top128.bin";
+    std::string gguf_out = root + "/bipo_attn_lora.gguf";
+    std::string serve_out = root + "/bipo_serve_lora.gguf";
+    std::string peft_dir = root + "/bipo_peft";
+    std::string ckpt_dir = root + "/bipo_ckpt";
+
+    PtQwen4Config bcfg = make_synthetic_qwen4_cfg(false, 64);
+    write_synthetic_qwen4_checkpoint(mdir, bcfg);
+    {
+        FILE *fp = fopen(j_bipo.c_str(), "wb");
+        CHECK(fp != nullptr, "open bipo_traces.jsonl");
+        for (int i = 0; i < 4; i++) {
+            const bool chosen = (i % 2 == 0);
+            fprintf(fp,
+                    "{\"call_id\":%d,\"session_id\":\"bipo_ses_%d\",\"agent_branch\":0,\"parent_call_id\":0,"
+                    "\"repo\":\"OpenAgentsInc/psionic\",\"commit\":\"aeca6aea1206\","
+                    "\"prompt_text\":\"surgical pair %d\",\"assistant_text\":\"<think>reason</think>%s\","
+                    "\"prompt_token_ids\":[3,4,5,6,7,8],"
+                    "\"completion_token_ids\":[9,10,11,12,13,14,15,16],"
+                    "\"verified_pass\":%s,\"tool_calls_used\":1,\"target_tool_budget\":4,"
+                    "\"model_version\":0,\"rollout_top_p\":1.0}\n",
+                    i + 1, i + 1, i, chosen ? "good answer" : "bad answer", chosen ? "true" : "false");
+        }
+        fclose(fp);
+    }
+    write_synthetic_teacher_top128(base_k128, 7, 128);
+    write_synthetic_teacher_top128(ctrl_k128, 13, 128);
+
+    Qwen4TrainSummary sb;
+    {
+        Qwen4TrainCliConfig cb = make_base_cli(mdir, j_bipo);
+        cb.mode = Q4_TRAIN_BOUNDED_IPO;
+        cb.attn_only = true;
+        cb.exclude_gate = true;
+        cb.lora_r_attn = 8;
+        cb.lora_r_exp = 0;
+        cb.lora_alpha_attn = 8.0;
+        cb.steps = 4;
+        cb.lr = 0.025;
+        cb.ipo_beta = 0.75;
+        cb.ipo_tau = 1.8;
+        cb.dpop_weight = 0.25;
+        cb.lambda_kl = 0.05;
+        cb.lambda_control_kl = 0.05;
+        cb.teacher_top128_paths = { base_k128 };
+        cb.control_top128_path = ctrl_k128;
+        cb.checkpoint_dir = ckpt_dir;
+        cb.export_gguf_lora = gguf_out;
+        cb.export_serve_lora = serve_out;
+        cb.export_peft_dir = peft_dir;
+        cb.export_bf16 = false;
+        CHECK(qwen4_tpu_train_run(cb, sb) == PT_OK, "bounded-ipo run failed: %s", sb.error.c_str());
+        CHECK(sb.completed_steps == 4, "completed_steps=%lld", (long long)sb.completed_steps);
+        CHECK(sb.hbm_leak_bytes == 0, "0 B HBM leak (got %lld)", (long long)sb.hbm_leak_bytes);
+        CHECK(sb.lora_sha256.size() == 64u, "lora sha256");
+        CHECK(sb.serve_lora_sha256.size() == 64u, "serve gguf sha256");
+        CHECK(sb.peft_lora_sha256.size() == 64u, "peft sha256");
+        CHECK(std::isfinite(sb.last_general_kl_nats) && sb.last_general_kl_nats >= 0.0, "general KL finite");
+        CHECK(std::isfinite(sb.last_control_kl_nats) && sb.last_control_kl_nats >= 0.0, "control KL finite");
+        for (size_t i = 0; i < sb.step_losses.size(); i++) {
+            CHECK(std::isfinite(sb.step_losses[i]) && std::isfinite(sb.step_gnorms[i]), "finite step %zu", i);
+        }
+        CHECK(sb.step_losses.back() < sb.step_losses.front(),
+              "bounded-ipo loss must descend (first=%.6f last=%.6f)",
+              sb.step_losses.front(), sb.step_losses.back());
+    }
+
+    /* Verify GGUF v3 adapter has alpha == r (8.0) and ZERO forbidden/MoE/gate tensors */
+    {
+        FILE *fp = fopen(gguf_out.c_str(), "rb");
+        CHECK(fp != nullptr, "open gguf_out");
+        fseek(fp, 0, SEEK_END);
+        size_t fsz = (size_t)ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        std::vector<uint8_t> buf(fsz);
+        CHECK(fread(buf.data(), 1, fsz, fp) == fsz, "read gguf_out");
+        fclose(fp);
+        auto rd32 = [&](size_t p) -> uint32_t { uint32_t v = 0; memcpy(&v, &buf[p], 4); return v; };
+        auto rd64 = [&](size_t p) -> uint64_t { uint64_t v = 0; memcpy(&v, &buf[p], 8); return v; };
+        uint64_t n_ten = rd64(8), n_kv = rd64(16);
+        size_t p = 24;
+        float file_alpha = 0.0f;
+        for (uint64_t i = 0; i < n_kv; i++) {
+            uint64_t kl = rd64(p); p += 8;
+            std::string k((const char *)&buf[p], (size_t)kl); p += (size_t)kl;
+            uint32_t vt = rd32(p); p += 4;
+            if (vt == 8) { uint64_t sl = rd64(p); p += 8 + (size_t)sl; }
+            else if (vt == 6) { float fv = 0; memcpy(&fv, &buf[p], 4); p += 4; if (k == "adapter.lora.alpha") file_alpha = fv; }
+            else if (vt == 4 || vt == 5) p += 4;
+            else if (vt == 10 || vt == 11 || vt == 12) p += 8;
+        }
+        CHECK(fabsf(file_alpha - 8.0f) < 1.0e-5f, "expected alpha==r==8.0, got %g", file_alpha);
+        CHECK(n_ten == 2u * (3u * 2u + 1u * 4u), "expected 20 tensors (3 GDN*2 + 1 QSA*4 pairs), got %llu",
+              (unsigned long long)n_ten);
+        for (uint64_t i = 0; i < n_ten; i++) {
+            uint64_t nl = rd64(p); p += 8;
+            std::string nm((const char *)&buf[p], (size_t)nl); p += (size_t)nl;
+            uint32_t nd = rd32(p); p += 4 + nd * 8 + 4 + 8;
+            CHECK(nm.find("attn_gate") == std::string::npos, "forbidden attn_gate leaked: %s", nm.c_str());
+            CHECK(nm.find("ffn_") == std::string::npos, "forbidden ffn/MoE leaked: %s", nm.c_str());
+            CHECK(nm.find("hc_") == std::string::npos, "forbidden hc leaked: %s", nm.c_str());
+            CHECK(nm.find("ssm_beta") == std::string::npos, "forbidden ssm_beta leaked: %s", nm.c_str());
+        }
+    }
+
+    /* Verify HF PEFT adapter_config.json + adapter_model.safetensors + refusal on non-surgical LoRA */
+    {
+        std::string cfg_path = peft_dir + "/adapter_config.json";
+        std::string st_path  = peft_dir + "/adapter_model.safetensors";
+        FILE *cfp = fopen(cfg_path.c_str(), "rb");
+        CHECK(cfp != nullptr, "open adapter_config.json");
+        char cbuf[2048] = { 0 };
+        size_t nrd = fread(cbuf, 1, sizeof(cbuf) - 1, cfp);
+        fclose(cfp);
+        std::string cstr(cbuf, nrd);
+        CHECK(cstr.find("\"r\": 8") != std::string::npos, "peft r=8");
+        CHECK(cstr.find("\"lora_alpha\": 8") != std::string::npos, "peft alpha==r==8");
+        CHECK(cstr.find("\"scale_prefolded\": true") != std::string::npos, "peft scale_prefolded");
+        CHECK(cstr.find("\"exclude_gate\": true") != std::string::npos, "peft exclude_gate");
+
+        struct stat st_sz;
+        CHECK(stat(st_path.c_str(), &st_sz) == 0 && st_sz.st_size > 128, "adapter_model.safetensors non-empty");
+
+        /* Non-surgical LoRA (with MoE/gate) must be refused by pt_qwen4_export_peft_safetensors! */
+        PtQwen4Index idx;
+        char err[256] = { 0 };
+        CHECK(pt_qwen4_index_open(mdir.c_str(), &bcfg, false, &idx, err, sizeof(err)) == PT_OK, "open idx");
+        PtQwen4LoraSet full_lora;
+        CHECK(pt_qwen4_lora_init(&idx.cfg, 8, 16.0, 8, 16.0, false, false, false, 1, &full_lora, err, sizeof(err)) == PT_OK, "init full");
+        char hex[65] = { 0 };
+        PtStatus bad_st = pt_qwen4_export_peft_safetensors((root + "/bad_peft").c_str(), &full_lora, nullptr, false, hex, err, sizeof(err));
+        CHECK(bad_st == PT_ARGUMENT, "PEFT export must refuse non-surgical LoRA (got st=%d)", (int)bad_st);
+        pt_qwen4_lora_free(&full_lora);
+        pt_qwen4_index_close(&idx);
+    }
+
+    /* 8e. Whole-program 35B Bounded-IPO PJRT compile + disk cache on mock PJRT */
+    {
+        std::string dir35 = root + "/model_real_35b_bipo";
+        std::string cdir35 = root + "/wp35_bipo_cache";
+        write_sparse_33shard_real_35b_index(dir35);
+        mkdir(cdir35.c_str(), 0700);
+
+        Qwen4TrainCliConfig cwp;
+        cwp.mode = Q4_TRAIN_BOUNDED_IPO;
+        cwp.model_dir = dir35;
+        cwp.traces_jsonl = j_bipo;
+        cwp.graph_tier = Q4_GRAPH_WHOLE_PROGRAM;
+        cwp.exec_cache_dir = cdir35;
+        cwp.attn_only = true;
+        cwp.exclude_gate = true;
+        cwp.lora_r_attn = 32;
+        cwp.lora_r_exp = 0;
+        cwp.steps = 0;
+        cwp.seq_cap = 64;
+        cwp.teacher_top128_paths = { base_k128 };
+        Qwen4TrainSummary swp1, swp2;
+        CHECK(qwen4_tpu_train_run(cwp, swp1) == PT_OK, "35B wp bounded-ipo miss: %s", swp1.error.c_str());
+        CHECK(swp1.admit_checked && swp1.admit_status == COAX_TpuQwen4AdmitStatus_ok, "35B wp admit ok");
+        CHECK(swp1.admit_plan.regime == COAX_TpuQwen4TrainRegime_attn_only_lora, "attn_only regime");
+        CHECK(swp1.whole_program_module == "psionic_qwen4_bounded_ipo_step", "wp module name");
+        CHECK(!swp1.exec_cache_hit && swp1.hbm_leak_bytes == 0, "wp cache miss & 0 leak");
+        CHECK(qwen4_tpu_train_run(cwp, swp2) == PT_OK && swp2.exec_cache_hit && swp2.hbm_leak_bytes == 0,
+              "35B wp bounded-ipo cache hit");
+        rm_rf(dir35);
+    }
+
+    /* 8f. CLI parser test for all #1206 flags */
+    {
+        const char *argv_c[] = {
+            "psionic-qwen4-tpu-train", "--mode", "bounded-ipo", "--regime", "attn-only-lora",
+            "--attn-only", "--exclude-gate", "--ipo-beta", "0.75", "--ipo-tau", "1.8",
+            "--dpop-weight", "0.25", "--ans-window", "40", "--tool-ans-window", "120",
+            "--lambda-kl", "0.05", "--lambda-control-kl", "0.08",
+            "--control-top128", "/tmp/ctrl.bin", "--export-peft-dir", "/tmp/peft_out"
+        };
+        int argc = (int)(sizeof(argv_c) / sizeof(argv_c[0]));
+        Qwen4TrainCliConfig pc;
+        bool help = false;
+        CHECK(qwen4_tpu_train_parse_cli(argc, (char **)argv_c, pc, help) && !help, "parse #1206 CLI");
+        CHECK(pc.mode == Q4_TRAIN_BOUNDED_IPO && pc.has_explicit_regime &&
+              pc.regime_tag == (uint8_t)COAX_TpuQwen4TrainRegime_attn_only_lora &&
+              pc.attn_only && pc.exclude_gate &&
+              fabs(pc.ipo_beta - 0.75) < 1e-9 && fabs(pc.ipo_tau - 1.8) < 1e-9 &&
+              fabs(pc.dpop_weight - 0.25) < 1e-9 && pc.ans_window == 40 && pc.tool_ans_window == 120 &&
+              fabs(pc.lambda_kl - 0.05) < 1e-9 && fabs(pc.lambda_control_kl - 0.08) < 1e-9 &&
+              pc.control_top128_path == "/tmp/ctrl.bin" && pc.export_peft_dir == "/tmp/peft_out",
+              "parsed #1206 CLI values");
+    }
+    printf("  [Suite 8 OK] Attn-only 22.6M params | StableHLO SSA | VJP < 1e-5 | GGUF+PEFT alpha==r | 0 B leak\n");
+}
+
 int main(void) {
     std::string root = "/tmp/psionic_qwen4_tpu_train_" + std::to_string((long long)getpid());
     rm_rf(root);
@@ -1670,8 +1994,9 @@ int main(void) {
     test_suite5_real_upstream_33shard_qwen4_index(root);
     test_suite6_admit_whole_program_cache_and_think_shaping(root);
     test_suite7_mopd_consolidation_stage6_freeze_serve_lora_and_imatrix(root);
+    test_suite8_bounded_ipo_attn_only_and_dual_export(root);
 
     rm_rf(root);
-    printf("PASS: qwen4_tpu_train_test (all 7 suites green, 0 B HBM leak, bit-identical Spot resume)\n");
+    printf("PASS: qwen4_tpu_train_test (all 8 suites green, 0 B HBM leak, bit-identical Spot resume)\n");
     return 0;
 }

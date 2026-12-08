@@ -26,11 +26,13 @@ TpuQwen4TrainRegime :: enum u8 {
     moe_lora;
     full_trunk_bf16;
     mtp_stage6;
+    attn_only_lora;
 }
 
 RegimeMoeLora       :: TpuQwen4TrainRegime.moe_lora;
 RegimeFullTrunkBf16 :: TpuQwen4TrainRegime.full_trunk_bf16;
 RegimeMtpStage6     :: TpuQwen4TrainRegime.mtp_stage6;
+RegimeAttnOnlyLora  :: TpuQwen4TrainRegime.attn_only_lora;
 
 TpuQwen4AdmitStatus :: enum u8 {
     ok;
@@ -153,10 +155,10 @@ TpuQwen4TrainPlan :: struct {
     aggregate_bw_gbps: int;
 }
 
-tpu_qwen4_regime_known :: (tag: u8) -> bool #export_c #effects(all) { return tag < 3; }
+tpu_qwen4_regime_known :: (tag: u8) -> bool #export_c #effects(all) { return tag < 4; }
 
 tpu_qwen4_regime_name :: (r: TpuQwen4TrainRegime) -> string #effects(all) {
-    names := [3] string.["RegimeMoeLora", "RegimeFullTrunkBf16", "RegimeMtpStage6"];
+    names := [4] string.["RegimeMoeLora", "RegimeFullTrunkBf16", "RegimeMtpStage6", "RegimeAttnOnlyLora"];
     return names[cast(int) r];
 }
 
@@ -322,6 +324,19 @@ tpu_qwen4_lora_params :: (s: TpuQwen4ModelShape, r_attn: int, r_exp: int) -> int
     return trunk_lora + mtp_lora;
 }
 
+// Attention-only surgical LoRA parameter count (#1206): targets ONLY decoder attention
+// projections (GDN linear_attn.{in_proj_qkv,out_proj} and QSA self_attn.{q,k,v,o}_proj),
+// strictly excluding attn_gate/in_proj_z, routed MoE experts, shared experts, HC, PLE,
+// vision/embed/LM head, and blk.40 MTP (moe_lora_loc_elems == 0, exclude_gate == true).
+tpu_qwen4_attn_only_lora_params :: (s: TpuQwen4ModelShape, r_attn: int) -> int #effects(all) {
+    ssm_conv_dim := s.ssm_inner_size + 2 * s.ssm_group_count * s.ssm_state_size;
+    q_dim := s.q_heads * s.head_dim;
+    kv_dim := s.kv_heads * s.head_dim;
+    gdn_attn_lora := r_attn * (ssm_conv_dim + s.ssm_inner_size + 2 * s.n_embd);
+    qsa_attn_lora := r_attn * (3 * q_dim + 2 * kv_dim + 4 * s.n_embd);
+    return s.gdn_layers * gdn_attn_lora + s.qsa_layers * qsa_attn_lora;
+}
+
 tpu_qwen4_shape_valid :: (s: TpuQwen4ModelShape, devices: int, ep_ways: int, mxu_dim: int) -> bool #effects(all) {
     if s.n_layers < 1 || s.n_layers > QWEN4_MAX_LAYERS { return false; }
     if s.gdn_layers < 0 || s.qsa_layers < 0 || s.gdn_layers + s.qsa_layers != s.n_layers { return false; }
@@ -394,10 +409,15 @@ tpu_qwen4_train_admit :: (req: TpuQwen4TrainReq) -> TpuQwen4TrainPlan #export_c 
            req.r_exp < TPU_Q4_R_EXP_MIN || req.r_exp > TPU_Q4_R_EXP_MAX {
             return TpuQwen4TrainPlan.{status = TpuQwen4AdmitStatus.lora_rank};
         }
+    } else if req.regime == TpuQwen4TrainRegime.attn_only_lora {
+        if req.r_attn < TPU_Q4_R_ATTN_MIN || req.r_attn > TPU_Q4_R_ATTN_MAX || req.r_exp != 0 {
+            return TpuQwen4TrainPlan.{status = TpuQwen4AdmitStatus.lora_rank};
+        }
     }
 
     vocab_per_dev := s.n_vocab / devices;
     if req.micro_batch < 1 || req.micro_batch > TPU_Q4_MAX_BATCH ||
+       (req.regime == TpuQwen4TrainRegime.attn_only_lora && s.gdn_layers > 0 && req.micro_batch != 1) ||
        req.gdn_chunk_size < 1 || req.gdn_chunk_size > TPU_Q4_MAX_GDN_CHUNK ||
        req.seq_len < 1 || req.seq_len > TPU_Q4_MAX_SEQ_LEN || req.seq_len % req.gdn_chunk_size != 0 ||
        req.ce_vocab_chunk < 1 || req.ce_vocab_chunk > TPU_Q4_MAX_CE_CHUNK ||
@@ -432,6 +452,9 @@ tpu_qwen4_train_admit :: (req: TpuQwen4TrainReq) -> TpuQwen4TrainPlan #export_c 
     if req.regime == TpuQwen4TrainRegime.moe_lora {
         frozen_params = pc.trunk_trainable + pc.trunk_frozen_idx + pc.mtp_trainable + pc.mtp_frozen_idx;
         trainable_params = tpu_qwen4_lora_params(s, req.r_attn, req.r_exp);
+    } else if req.regime == TpuQwen4TrainRegime.attn_only_lora {
+        frozen_params = pc.trunk_trainable + pc.trunk_frozen_idx + pc.mtp_trainable + pc.mtp_frozen_idx;
+        trainable_params = tpu_qwen4_attn_only_lora_params(s, req.r_attn);
     } else if req.regime == TpuQwen4TrainRegime.full_trunk_bf16 {
         frozen_params = pc.trunk_frozen_idx + pc.mtp_frozen_idx;
         trainable_params = pc.trunk_trainable + pc.mtp_trainable;
@@ -517,11 +540,12 @@ tpu_qwen4_train_admit :: (req: TpuQwen4TrainReq) -> TpuQwen4TrainPlan #export_c 
 
 #test "Qwen4-35B-A3B exact trunk, MTP, host-mmap PLE, MoE-LoRA, and asymmetric parameter formulas" {
     for tag: 0..<8 {
-        #assert tpu_qwen4_regime_known(cast(u8) tag) == (tag < 3);
+        #assert tpu_qwen4_regime_known(cast(u8) tag) == (tag < 4);
     }
     #assert tpu_qwen4_regime_name(RegimeMoeLora) == "RegimeMoeLora";
     #assert tpu_qwen4_regime_name(RegimeFullTrunkBf16) == "RegimeFullTrunkBf16";
     #assert tpu_qwen4_regime_name(RegimeMtpStage6) == "RegimeMtpStage6";
+    #assert tpu_qwen4_regime_name(RegimeAttnOnlyLora) == "RegimeAttnOnlyLora";
 
     snames := [9] string.[
         "ok", "chip", "regime", "topology", "divisibility",
@@ -554,6 +578,7 @@ tpu_qwen4_train_admit :: (req: TpuQwen4TrainReq) -> TpuQwen4TrainPlan #export_c 
     #assert pc.dense_layer_max == 8470528 + 3145728 + 526336 + 33718464;
 
     #assert tpu_qwen4_lora_params(s35, 32, 8) == 755718400;
+    #assert tpu_qwen4_attn_only_lora_params(s35, 32) == 22609920; // 43.12 MiB BF16 / 86.25 MiB FP32 (< 100 MiB)
     s_nomtp := s35;
     s_nomtp.include_mtp = false;
     #assert tpu_qwen4_lora_params(s_nomtp, 32, 8) == 736712704;
@@ -603,6 +628,9 @@ tpu_qwen4_train_admit :: (req: TpuQwen4TrainReq) -> TpuQwen4TrainPlan #export_c 
                3 * 12 * (300 + 256) +
                16 * 3 * 9 * (256 + 768);
     #assert tpu_qwen4_lora_params(a, 12, 9) == want_la;
+    want_ao := 2 * (12 * (want_ssm_cdim + 150 + 2 * 256)) +
+               3 * (12 * (3 * 1200 + 2 * 400 + 4 * 256));
+    #assert tpu_qwen4_attn_only_lora_params(a, 12) == want_ao;
 
     // has_ple = false, n_ff_shexp = 0, and n_ff_shexp = 1 branches:
     a0 := a;
@@ -697,6 +725,36 @@ tpu_qwen4_train_admit :: (req: TpuQwen4TrainReq) -> TpuQwen4TrainPlan #export_c 
     st6_bad := st6_4; st6_bad.shape.include_mtp = false;
     #assert tpu_qwen4_train_admit(st6_bad).status == TpuQwen4AdmitStatus.regime;
 
+    // 4. RegimeAttnOnlyLora (#1206 surgical attention-only LoRA, r_exp == 0, B == 1 GDN safety):
+    //    Admits v6e-8, v5p-8, v5p-16, and v7x-4 with ~43 MiB BF16 adapter (22,609,920 params) & 0 B PLE HBM!
+    ao_v6e8 := def; ao_v6e8.regime = RegimeAttnOnlyLora; ao_v6e8.r_exp = 0; ao_v6e8.micro_batch = 1;
+    p_ao8 := tpu_qwen4_train_admit(ao_v6e8);
+    #assert p_ao8.status == TpuQwen4AdmitStatus.ok && p_ao8.regime == RegimeAttnOnlyLora;
+    #assert p_ao8.frozen_params == 35896231808 && p_ao8.trainable_params == 22609920;
+    #assert p_ao8.per_device_ple_hbm_bytes == 0 && p_ao8.per_device_total_bytes < p_v6e8.per_device_total_bytes;
+    ao_v5p8 := r_v5p8; ao_v5p8.regime = RegimeAttnOnlyLora; ao_v5p8.r_exp = 0;
+    #assert tpu_qwen4_train_admit(ao_v5p8).status == TpuQwen4AdmitStatus.ok;
+    ao_v7x4 := r_v7x4; ao_v7x4.regime = RegimeAttnOnlyLora; ao_v7x4.r_exp = 0;
+    #assert tpu_qwen4_train_admit(ao_v7x4).status == TpuQwen4AdmitStatus.ok;
+    // Refuses r_exp != 0, out-of-range r_attn, and B > 1 on hybrid GDN models:
+    ao_bad_re := ao_v6e8; ao_bad_re.r_exp = 8;
+    #assert tpu_qwen4_train_admit(ao_bad_re).status == TpuQwen4AdmitStatus.lora_rank;
+    ao_bad_lo := ao_v6e8; ao_bad_lo.r_attn = 7;
+    #assert tpu_qwen4_train_admit(ao_bad_lo).status == TpuQwen4AdmitStatus.lora_rank;
+    ao_bad_hi := ao_v6e8; ao_bad_hi.r_attn = 129;
+    #assert tpu_qwen4_train_admit(ao_bad_hi).status == TpuQwen4AdmitStatus.lora_rank;
+    ao_lo_ok := ao_v6e8; ao_lo_ok.r_attn = 8;
+    #assert tpu_qwen4_train_admit(ao_lo_ok).status == TpuQwen4AdmitStatus.ok;
+    ao_hi_ok := ao_v6e8; ao_hi_ok.r_attn = 128;
+    #assert tpu_qwen4_train_admit(ao_hi_ok).status == TpuQwen4AdmitStatus.ok;
+    ao_bad_b := ao_v6e8; ao_bad_b.micro_batch = 2;
+    #assert tpu_qwen4_train_admit(ao_bad_b).status == TpuQwen4AdmitStatus.budget;
+    // Pure-QSA (gdn_layers == 0) allows micro_batch > 1; even 1 GDN layer (gdn_layers == 1) refuses micro_batch > 1:
+    ao_qsa_b2 := ao_v6e8; ao_qsa_b2.micro_batch = 2; ao_qsa_b2.shape.gdn_layers = 0; ao_qsa_b2.shape.qsa_layers = 40;
+    #assert tpu_qwen4_train_admit(ao_qsa_b2).status == TpuQwen4AdmitStatus.ok;
+    ao_gdn1_b2 := ao_qsa_b2; ao_gdn1_b2.shape.gdn_layers = 1; ao_gdn1_b2.shape.qsa_layers = 39;
+    #assert tpu_qwen4_train_admit(ao_gdn1_b2).status == TpuQwen4AdmitStatus.budget;
+
     // Uncheckpointed refusal on 40-layer Qwen4-35B-A3B across v6e-8, v6e-32, v5p-16, and v7x-4:
     unckpt := def; unckpt.activation_checkpointing = false;
     #assert tpu_qwen4_train_admit(unckpt).status == TpuQwen4AdmitStatus.hbm_exceeded;
@@ -784,9 +842,12 @@ tpu_qwen4_train_admit :: (req: TpuQwen4TrainReq) -> TpuQwen4TrainPlan #export_c 
     // Raw C-ABI tag checks:
     #assert tpu_qwen4_train_admit_tags(4, 0, r1).status == TpuQwen4AdmitStatus.chip;
     #assert tpu_qwen4_train_admit_tags(255, 0, r1).status == TpuQwen4AdmitStatus.chip;
-    #assert tpu_qwen4_train_admit_tags(0, 3, r1).status == TpuQwen4AdmitStatus.regime;
+    #assert tpu_qwen4_train_admit_tags(0, 4, r1).status == TpuQwen4AdmitStatus.regime;
     #assert tpu_qwen4_train_admit_tags(0, 255, r1).status == TpuQwen4AdmitStatus.regime;
     #assert tpu_qwen4_train_admit_tags(0, 0, r1).status == TpuQwen4AdmitStatus.ok;
+    r1_ao := r1; r1_ao.r_exp = 0; r1_ao.micro_batch = 1;
+    tag_ao := tpu_qwen4_train_admit_tags(0, 3, r1_ao);
+    #assert tag_ao.status == TpuQwen4AdmitStatus.ok && tag_ao.regime == RegimeAttnOnlyLora;
     tag_ft := tpu_qwen4_train_admit_tags(3, 1, tpu_qwen4_train_default_req());
     #assert tag_ft.status == TpuQwen4AdmitStatus.ok && tag_ft.regime == RegimeFullTrunkBf16;
 
@@ -951,7 +1012,7 @@ tpu_qwen4_train_admit :: (req: TpuQwen4TrainReq) -> TpuQwen4TrainPlan #export_c 
     }
 }
 
-#forall "all TPU chip families, 3 post-training regimes, and FSDP x EP meshes uphold 90% HBM, 0B PLE HBM, and MXU padding" c: 0..<4, reg: 0..<3, dev_exp: 0..<5 {
+#forall "all TPU chip families, 4 post-training regimes, and FSDP x EP meshes uphold 90% HBM, 0B PLE HBM, and MXU padding" c: 0..<4, reg: 0..<4, dev_exp: 0..<5 {
     chip := cast(TpuChip) c;
     spec := tpu_chip_spec(chip);
     devices := 1 << (dev_exp + 2); // 4, 8, 16, 32, 64 PJRT devices
@@ -966,6 +1027,7 @@ tpu_qwen4_train_admit :: (req: TpuQwen4TrainReq) -> TpuQwen4TrainPlan #export_c 
     req.fsdp_ways = fsdp;
     req.ep_ways = ep;
     req.regime = cast(TpuQwen4TrainRegime) reg;
+    if reg == 3 { req.r_exp = 0; }
 
     plan := tpu_qwen4_train_admit(req);
     if plan.status == TpuQwen4AdmitStatus.ok {

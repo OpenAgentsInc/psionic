@@ -16,6 +16,7 @@
 #load "../lib/qwen4/ple.coax";
 #load "../lib/post-train/mod.coax";
 #load "../lib/post-train/gspo-mopd.coax";
+#load "../lib/post-train/bounded-ipo.coax";
 #load "../lib/tpu/beacon.coax";
 #load "../lib/tpu/qwen4-train-admit.coax";
 #load "../lib/tpu/qwen4-train-graph.coax";
@@ -347,6 +348,14 @@ q4_shape_overlong_think_advantages :: (
     e_mtp := tpu_qwen4_emit_mtp_stage6_step_module(mlir[..], gcfg);
     #assert e_mtp.status == TpuEmitStatus.ok && e_mtp.written > 1024;
     #assert q4_starts_with(cast(string) mlir[0..<e_mtp.written], "module @psionic_qwen4_mtp_stage6_step");
+
+    bcfg := tpu_qwen4_default_bounded_ipo_graph_cfg();
+    e_ipo := tpu_qwen4_emit_bounded_ipo_step_module(mlir[..], bcfg);
+    #assert e_ipo.status == TpuEmitStatus.ok && e_ipo.written > 1024;
+    #assert q4_starts_with(cast(string) mlir[0..<e_ipo.written], "module @psionic_qwen4_bounded_ipo_step");
+    #assert tpu_q4_verify_mlir_ssa(cast(string) mlir[0..<e_ipo.written]);
+    #assert bi_admit_surgical_target("model.language_model.layers.0.linear_attn.in_proj_qkv", 32, 0.01, BI_DEFAULT_MAX_REL_DELTA) == BiStatus.ok;
+    #assert bi_admit_surgical_target("blk.0.attn_gate.weight", 32, 0.01, BI_DEFAULT_MAX_REL_DELTA) == BiStatus.target_forbidden;
 
     // Verify <think> token counting across explicit, prefilled, and multi-turn assistant spans:
     toks := [12] s32.[10, 11, 248068, 50, 51, 52, 248069, 60, 99, 248068, 70, 248069];

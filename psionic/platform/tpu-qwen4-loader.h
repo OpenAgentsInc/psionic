@@ -218,6 +218,8 @@ typedef struct {
     bool                 include_routed_3d;
     bool                 include_mtp;
     bool                 mtp_only;         /* Stage 6 frozen-trunk blk.40 MTP realignment */
+    bool                 attn_only;        /* #1206 surgical attention-only LoRA (moe_lora=0) */
+    bool                 exclude_gate;     /* #1206 exclude attn_gate / in_proj_z / gate_proj */
     size_t               num_pairs;
     PtQwen4LoraPairDesc *pairs;
     size_t               total_params;
@@ -284,6 +286,17 @@ PtStatus pt_qwen4_lora_init(const PtQwen4Config *cfg,
                             char *err_buf,
                             size_t err_cap);
 
+/* Initialize surgical attention-only FP32 LoRA state (#1206): targets ONLY decoder
+   attention projections (linear_attn.{in_proj_qkv,out_proj}, self_attn.{q,k,v,o}_proj),
+   with exclude_gate=true, r_exp=0, zero MoE/HC/PLE/MTP, validated by bi_admit_surgical_target. */
+PtStatus pt_qwen4_lora_init_attn_only(const PtQwen4Config *cfg,
+                                      int32_t r_attn,
+                                      double alpha_attn,
+                                      uint64_t init_seed,
+                                      PtQwen4LoraSet *out_lora,
+                                      char *err_buf,
+                                      size_t err_cap);
+
 void pt_qwen4_lora_free(PtQwen4LoraSet *lora);
 
 PtStatus pt_qwen4_lora_sha256(const PtQwen4LoraSet *lora, char out_hex65[65]);
@@ -349,6 +362,17 @@ PtStatus pt_qwen4_export_serve_lora_gguf(const char *out_gguf_path,
                                          char out_sha256_hex65[65],
                                          char *err_buf,
                                          size_t err_cap);
+
+/* Export HF PEFT adapter_model.safetensors + adapter_config.json (#1206) with effective
+   rsLoRA scale pre-folded into B so alpha == r, validating EVERY exported tensor via
+   #authority bi_admit_surgical_target before writing disk artifacts. */
+PtStatus pt_qwen4_export_peft_safetensors(const char *out_dir,
+                                          const PtQwen4LoraSet *lora,
+                                          const PtQwen4CheckpointMeta *meta,
+                                          bool export_bf16,
+                                          char out_sha256_hex65[65],
+                                          char *err_buf,
+                                          size_t err_cap);
 
 /* Export GGUF v3 imatrix per-channel E[x^2] calibration importance artifact. */
 PtStatus pt_qwen4_export_imatrix_gguf(const char *out_gguf_path,

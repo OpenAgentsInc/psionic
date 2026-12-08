@@ -1548,6 +1548,149 @@ PtStatus pt_qwen4_lora_init(const PtQwen4Config *cfg,
     return PT_OK;
 }
 
+static bool q4_strip_lora_suffix(const char *full, char *out, size_t cap) {
+    if (!full || !out || cap == 0) return false;
+    size_t n = strlen(full);
+    static const char *const kSufs[] = {
+        ".lora_A.weight", ".lora_B.weight", ".lora_a", ".lora_b"
+    };
+    for (size_t i = 0; i < sizeof(kSufs) / sizeof(kSufs[0]); i++) {
+        size_t sl = strlen(kSufs[i]);
+        if (n > sl && strcmp(full + n - sl, kSufs[i]) == 0) {
+            size_t len = n - sl;
+            if (len >= cap) return false;
+            memcpy(out, full, len);
+            out[len] = '\0';
+            return true;
+        }
+    }
+    if (n >= cap) return false;
+    memcpy(out, full, n + 1u);
+    return true;
+}
+
+static bool q4_validate_surgical_pair(const PtQwen4LoraPairDesc *pd,
+                                      char *err_buf,
+                                      size_t err_cap) {
+    char hf_base[PT_QWEN4_NAME_CAP];
+    char gguf_base[PT_QWEN4_NAME_CAP];
+    if (!q4_strip_lora_suffix(pd->hf_name_a, hf_base, sizeof(hf_base)) ||
+        !q4_strip_lora_suffix(pd->gguf_name_a, gguf_base, sizeof(gguf_base))) {
+        q4_err(err_buf, err_cap, "failed stripping LoRA suffix on '%s'", pd->hf_name_a);
+        return false;
+    }
+    coax_string hf_s = { hf_base, (int64_t)strlen(hf_base) };
+    coax_string gg_s = { gguf_base, (int64_t)strlen(gguf_base) };
+    coax_t_BiStatus st_hf = bi_admit_surgical_target(hf_s, (int64_t)pd->rank, 0.0, 0.05);
+    if (st_hf != COAX_BiStatus_ok) {
+        q4_err(err_buf, err_cap, "bi_admit_surgical_target refused HF target '%s' (st=%u)",
+               hf_base, (unsigned)st_hf);
+        return false;
+    }
+    coax_t_BiStatus st_gg = bi_admit_surgical_target(gg_s, (int64_t)pd->rank, 0.0, 0.05);
+    if (st_gg != COAX_BiStatus_ok) {
+        q4_err(err_buf, err_cap, "bi_admit_surgical_target refused GGUF target '%s' (st=%u)",
+               gguf_base, (unsigned)st_gg);
+        return false;
+    }
+    return true;
+}
+
+PtStatus pt_qwen4_lora_init_attn_only(const PtQwen4Config *cfg,
+                                      int32_t r_attn,
+                                      double alpha_attn,
+                                      uint64_t init_seed,
+                                      PtQwen4LoraSet *out_lora,
+                                      char *err_buf,
+                                      size_t err_cap) {
+    if (!cfg || !out_lora) return PT_ARGUMENT;
+    memset(out_lora, 0, sizeof(*out_lora));
+    out_lora->cfg = *cfg;
+    out_lora->cfg.n_layer_nextn = 0;
+
+    coax_t_Qwen4Hparams hp = q4_cfg_to_hparams(&out_lora->cfg);
+    if (q4_admit_hparams_c(hp).status != COAX_Qwen4AdmitStatus_ok) {
+        q4_err(err_buf, err_cap, "invalid PtQwen4Config in pt_qwen4_lora_init_attn_only");
+        return PT_ARGUMENT;
+    }
+    double sc_attn = q4_rslora_scale(r_attn, alpha_attn);
+    if (sc_attn == 0.0) {
+        q4_err(err_buf, err_cap, "invalid attention-only LoRA rank/alpha (r_attn=%d, alpha_attn=%g)",
+               (int)r_attn, alpha_attn);
+        return PT_ARGUMENT;
+    }
+
+    out_lora->r_attn = r_attn;
+    out_lora->alpha_attn = alpha_attn;
+    out_lora->r_exp = 0;
+    out_lora->alpha_exp = 0.0;
+    out_lora->rslora_scale_attn = sc_attn;
+    out_lora->rslora_scale_exp = 0.0;
+    out_lora->gguf_alpha_attn = (double)r_attn; /* pre-folded alpha == r on surgical export */
+    out_lora->gguf_alpha_exp = 0.0;
+    out_lora->include_routed_3d = false;
+    out_lora->include_mtp = false;
+    out_lora->mtp_only = false;
+    out_lora->attn_only = true;
+    out_lora->exclude_gate = true;
+
+    static const coax_t_Q4TensorKind kGdnAttnKinds[2] = {
+        COAX_Q4TensorKind_gdn_wqkv, COAX_Q4TensorKind_gdn_out
+    };
+    static const coax_t_Q4TensorKind kQsaAttnKinds[4] = {
+        COAX_Q4TensorKind_qsa_wq, COAX_Q4TensorKind_qsa_wk,
+        COAX_Q4TensorKind_qsa_wv, COAX_Q4TensorKind_qsa_wo
+    };
+
+    size_t cap = 0;
+    for (int64_t il = 0; il < hp.n_layer; il++) {
+        if (hp.is_recurrent.e[il]) {
+            for (int k = 0; k < 2; k++) {
+                if (!q4_push_lora_pair(hp, &out_lora->cfg, kGdnAttnKinds[k], il, r_attn, alpha_attn,
+                                       out_lora, &cap, err_buf, err_cap) ||
+                    !q4_validate_surgical_pair(&out_lora->pairs[out_lora->num_pairs - 1u], err_buf, err_cap)) {
+                    pt_qwen4_lora_free(out_lora);
+                    return PT_ARGUMENT;
+                }
+            }
+        } else {
+            for (int k = 0; k < 4; k++) {
+                if (!q4_push_lora_pair(hp, &out_lora->cfg, kQsaAttnKinds[k], il, r_attn, alpha_attn,
+                                       out_lora, &cap, err_buf, err_cap) ||
+                    !q4_validate_surgical_pair(&out_lora->pairs[out_lora->num_pairs - 1u], err_buf, err_cap)) {
+                    pt_qwen4_lora_free(out_lora);
+                    return PT_ARGUMENT;
+                }
+            }
+        }
+    }
+
+    if (out_lora->total_params == 0) {
+        pt_qwen4_lora_free(out_lora);
+        return PT_ARGUMENT;
+    }
+    out_lora->theta_f32  = (float *)calloc(out_lora->total_params, sizeof(float));
+    out_lora->adam_m_f32 = (float *)calloc(out_lora->total_params, sizeof(float));
+    out_lora->adam_v_f32 = (float *)calloc(out_lora->total_params, sizeof(float));
+    if (!out_lora->theta_f32 || !out_lora->adam_m_f32 || !out_lora->adam_v_f32) {
+        pt_qwen4_lora_free(out_lora);
+        return PT_MEMORY;
+    }
+    uint64_t rng = init_seed ? init_seed : 0x517cc1b727220a95ULL;
+    for (size_t p = 0; p < out_lora->num_pairs; p++) {
+        const PtQwen4LoraPairDesc *pd = &out_lora->pairs[p];
+        int64_t in_dim = pd->hf_a_dims[1];
+        float bound = (float)(1.0 / sqrt((double)(in_dim > 0 ? in_dim : 1)));
+        float *a_dst = out_lora->theta_f32 + pd->offset_a;
+        for (size_t i = 0; i < pd->a_elems; i++) {
+            uint64_t r64 = q4_splitmix64(&rng);
+            double u01 = (double)(r64 >> 11) * (1.0 / 9007199254740992.0);
+            a_dst[i] = (float)((2.0 * u01 - 1.0) * (double)bound);
+        }
+    }
+    return PT_OK;
+}
+
 void pt_qwen4_lora_free(PtQwen4LoraSet *lora) {
     if (!lora) return;
     free(lora->pairs);
@@ -2046,6 +2189,14 @@ PtStatus pt_qwen4_export_lora_gguf(const char *out_gguf_path,
         return PT_ARGUMENT;
     }
 
+    if (lora->attn_only) {
+        for (size_t p = 0; p < lora->num_pairs; p++) {
+            if (!q4_validate_surgical_pair(&lora->pairs[p], err_buf, err_cap)) {
+                return PT_ARGUMENT;
+            }
+        }
+    }
+
     uint64_t n_tensors = (uint64_t)lora->num_pairs * 2ULL;
     uint64_t n_kv = 13ULL;
     uint32_t ggml_type = export_bf16 ? 30u : 0u; /* QWEN4_GGML_BF16=30, F32=0 */
@@ -2084,8 +2235,8 @@ PtStatus pt_qwen4_export_lora_gguf(const char *out_gguf_path,
               q4_bb_kv_str(&bb, "general.name", nm) &&
               q4_bb_kv_u32(&bb, "general.alignment", Q4_GGUF_ALIGNMENT) &&
               q4_bb_kv_str(&bb, "adapter.type", "lora") &&
-              /* Exact rsLoRA GGUF alpha = alpha * sqrt(r) per safetensors-bridge.coax! */
-              q4_bb_kv_f32(&bb, "adapter.lora.alpha", (float)lora->gguf_alpha_attn) &&
+              /* Exact rsLoRA GGUF alpha = alpha * sqrt(r), or pre-folded alpha == r for attention-only! */
+              q4_bb_kv_f32(&bb, "adapter.lora.alpha", (float)(lora->attn_only ? (double)lora->r_attn : lora->gguf_alpha_attn)) &&
               q4_bb_kv_f32(&bb, "psionic.lora.alpha_exp", (float)lora->gguf_alpha_exp) &&
               q4_bb_kv_u32(&bb, "psionic.lora.r_attn", (uint32_t)lora->r_attn) &&
               q4_bb_kv_u32(&bb, "psionic.lora.r_exp", (uint32_t)lora->r_exp) &&
@@ -2133,13 +2284,23 @@ PtStatus pt_qwen4_export_lora_gguf(const char *out_gguf_path,
         for (int side = 0; side < 2; side++) {
             const float *src = lora->theta_f32 + ((side == 0) ? pd->offset_a : pd->offset_b);
             size_t elems = (side == 0) ? pd->a_elems : pd->b_elems;
+            double b_scale = (lora->attn_only && side == 1) ? pd->rslora_scale : 1.0;
             size_t rel_here = bb.len - data_offset;
             if (!export_bf16) {
-                if (!q4_bb_append(&bb, src, elems * sizeof(float))) { free(bb.buf); return PT_MEMORY; }
+                if (b_scale == 1.0) {
+                    if (!q4_bb_append(&bb, src, elems * sizeof(float))) { free(bb.buf); return PT_MEMORY; }
+                } else {
+                    float *scaled = (float *)malloc(elems * sizeof(float));
+                    if (!scaled) { free(bb.buf); return PT_MEMORY; }
+                    for (size_t i = 0; i < elems; i++) scaled[i] = (float)((double)src[i] * b_scale);
+                    bool ap = q4_bb_append(&bb, scaled, elems * sizeof(float));
+                    free(scaled);
+                    if (!ap) { free(bb.buf); return PT_MEMORY; }
+                }
             } else {
                 uint16_t *bf = (uint16_t *)malloc(elems * sizeof(uint16_t));
                 if (!bf) { free(bb.buf); return PT_MEMORY; }
-                for (size_t i = 0; i < elems; i++) bf[i] = q4_f32_to_bf16_rne(src[i]);
+                for (size_t i = 0; i < elems; i++) bf[i] = q4_f32_to_bf16_rne((float)((double)src[i] * b_scale));
                 bool ap = q4_bb_append(&bb, bf, elems * sizeof(uint16_t));
                 free(bf);
                 if (!ap) { free(bb.buf); return PT_MEMORY; }
@@ -2496,12 +2657,16 @@ PtStatus pt_qwen4_export_serve_lora_gguf(const char *out_gguf_path,
     Q4ServeLoraEmitPair *emits = (Q4ServeLoraEmitPair *)calloc(cap, sizeof(Q4ServeLoraEmitPair));
     if (!emits) return PT_MEMORY;
     size_t n_emits = 0;
-    const double file_alpha = lora->gguf_alpha_attn;
+    const double file_alpha = lora->attn_only ? (double)lora->r_attn : lora->gguf_alpha_attn;
 
     for (size_t i = 0; i < lora->num_pairs; i++) {
         const PtQwen4LoraPairDesc *pd = &lora->pairs[i];
         if (pd->ndims != 2) continue; /* 3D routed MoE lives in full trunk / TPU adapter */
         if (!include_mtp && pd->layer >= lora->cfg.n_layer) continue;
+        if (lora->attn_only && !q4_validate_surgical_pair(pd, err_buf, err_cap)) {
+            q4_free_serve_emit_pairs(emits, n_emits);
+            return PT_ARGUMENT;
+        }
 
         /* Skip second half of split pairs; emitted when visiting first half. */
         if (pd->kind == COAX_Q4TensorKind_hc_attn_inject ||
@@ -2511,7 +2676,7 @@ PtStatus pt_qwen4_export_serve_lora_gguf(const char *out_gguf_path,
             continue;
         }
 
-        if (q4_is_fused_split_member(pd->kind)) {
+        if (!lora->attn_only && q4_is_fused_split_member(pd->kind)) {
             uint8_t second_kind = 0;
             const char *fused_suffix = NULL;
             if (pd->kind == COAX_Q4TensorKind_hc_attn_down) {
@@ -2757,6 +2922,190 @@ PtStatus pt_qwen4_export_serve_lora_gguf(const char *out_gguf_path,
     bool wr_ok = q4_write_atomic_file(out_gguf_path, bb.buf, bb.len, err_buf, err_cap);
     free(bb.buf);
     return wr_ok ? PT_OK : PT_ARGUMENT;
+}
+
+static bool q4_build_peft_safetensors_blob(
+    size_t n_tensors,
+    const char *const *names,
+    const int *ndims_arr,
+    const int64_t (*shapes)[4],
+    const void *const *data_ptrs,
+    const size_t *byte_counts,
+    bool export_bf16,
+    uint8_t **out_blob,
+    size_t *out_len
+) {
+    const char *dt_str = export_bf16 ? "BF16" : "F32";
+    size_t hdr_cap = 256u + n_tensors * 320u;
+    char *hdr = (char *)malloc(hdr_cap);
+    if (!hdr) return false;
+
+    size_t hp = 0;
+    hp += (size_t)snprintf(hdr + hp, hdr_cap - hp, "{");
+    uint64_t cur_off = 0;
+    for (size_t i = 0; i < n_tensors; i++) {
+        uint64_t nb = (uint64_t)byte_counts[i];
+        if (i > 0) hp += (size_t)snprintf(hdr + hp, hdr_cap - hp, ",");
+        hp += (size_t)snprintf(hdr + hp, hdr_cap - hp, "\"%s\":{\"dtype\":\"%s\",\"shape\":[", names[i], dt_str);
+        for (int d = 0; d < ndims_arr[i]; d++) {
+            if (d > 0) hp += (size_t)snprintf(hdr + hp, hdr_cap - hp, ",");
+            hp += (size_t)snprintf(hdr + hp, hdr_cap - hp, "%lld", (long long)shapes[i][d]);
+        }
+        hp += (size_t)snprintf(hdr + hp, hdr_cap - hp, "],\"data_offsets\":[%llu,%llu]}",
+                               (unsigned long long)cur_off, (unsigned long long)(cur_off + nb));
+        cur_off += nb;
+        if (hp + 256u >= hdr_cap) {
+            size_t ncap = hdr_cap * 2u;
+            char *nh = (char *)realloc(hdr, ncap);
+            if (!nh) { free(hdr); return false; }
+            hdr = nh;
+            hdr_cap = ncap;
+        }
+    }
+    hp += (size_t)snprintf(hdr + hp, hdr_cap - hp, "}");
+    while ((hp & 7u) != 0u) hdr[hp++] = ' ';
+
+    size_t total_len = 8u + hp + (size_t)cur_off;
+    uint8_t *blob = (uint8_t *)malloc(total_len);
+    if (!blob) { free(hdr); return false; }
+    uint64_t hlen64 = (uint64_t)hp;
+    memcpy(blob, &hlen64, 8u);
+    memcpy(blob + 8u, hdr, hp);
+    free(hdr);
+
+    size_t pay_off = 8u + hp;
+    for (size_t i = 0; i < n_tensors; i++) {
+        if (byte_counts[i] > 0) memcpy(blob + pay_off, data_ptrs[i], byte_counts[i]);
+        pay_off += byte_counts[i];
+    }
+    *out_blob = blob;
+    *out_len = total_len;
+    return true;
+}
+
+PtStatus pt_qwen4_export_peft_safetensors(const char *out_dir,
+                                          const PtQwen4LoraSet *lora,
+                                          const PtQwen4CheckpointMeta *meta,
+                                          bool export_bf16,
+                                          char out_sha256_hex65[65],
+                                          char *err_buf,
+                                          size_t err_cap) {
+    if (!out_dir || !lora || !lora->theta_f32 || lora->num_pairs == 0) {
+        q4_err(err_buf, err_cap, "invalid arguments to pt_qwen4_export_peft_safetensors");
+        return PT_ARGUMENT;
+    }
+    if (out_sha256_hex65) out_sha256_hex65[0] = '\0';
+
+    /* Enforce #authority bi_admit_surgical_target on EVERY tensor before writing disk artifacts! */
+    for (size_t p = 0; p < lora->num_pairs; p++) {
+        if (lora->pairs[p].ndims != 2) {
+            q4_err(err_buf, err_cap, "PEFT surgical export refused non-2D tensor '%s'", lora->pairs[p].hf_name_a);
+            return PT_ARGUMENT;
+        }
+        if (!q4_validate_surgical_pair(&lora->pairs[p], err_buf, err_cap)) {
+            return PT_ARGUMENT;
+        }
+    }
+
+    if (q4_mkdir_p(out_dir) != 0) {
+        q4_err(err_buf, err_cap, "mkdir_p(%s) failed", out_dir);
+        return PT_ARGUMENT;
+    }
+
+    size_t nt = lora->num_pairs * 2u;
+    const char **names = (const char **)calloc(nt, sizeof(char *));
+    int *ndims = (int *)calloc(nt, sizeof(int));
+    int64_t (*shapes)[4] = (int64_t (*)[4])calloc(nt, sizeof(*shapes));
+    void **owned_bufs = (void **)calloc(nt, sizeof(void *));
+    const void **ptrs = (const void **)calloc(nt, sizeof(void *));
+    size_t *bcounts = (size_t *)calloc(nt, sizeof(size_t));
+    if (!names || !ndims || !shapes || !owned_bufs || !ptrs || !bcounts) {
+        free(names); free(ndims); free(shapes); free(owned_bufs); free(ptrs); free(bcounts);
+        return PT_MEMORY;
+    }
+
+    bool alloc_ok = true;
+    for (size_t p = 0; p < lora->num_pairs && alloc_ok; p++) {
+        const PtQwen4LoraPairDesc *pd = &lora->pairs[p];
+        size_t ia = 2u * p, ib = 2u * p + 1u;
+        names[ia] = pd->hf_name_a;
+        ndims[ia] = pd->ndims;
+        for (int d = 0; d < 4; d++) shapes[ia][d] = pd->hf_a_dims[d];
+
+        names[ib] = pd->hf_name_b;
+        ndims[ib] = pd->ndims;
+        for (int d = 0; d < 4; d++) shapes[ib][d] = pd->hf_b_dims[d];
+
+        const float *a_src = lora->theta_f32 + pd->offset_a;
+        const float *b_src = lora->theta_f32 + pd->offset_b;
+        /* Pre-fold effective rsLoRA scale directly into B so exported PEFT alpha == r! */
+        double b_scale = pd->rslora_scale;
+        if (!export_bf16) {
+            ptrs[ia] = a_src;
+            bcounts[ia] = pd->a_elems * sizeof(float);
+            float *b_fold = (float *)malloc(pd->b_elems * sizeof(float));
+            if (!b_fold) { alloc_ok = false; break; }
+            for (size_t k = 0; k < pd->b_elems; k++) b_fold[k] = (float)((double)b_src[k] * b_scale);
+            owned_bufs[ib] = b_fold;
+            ptrs[ib] = b_fold;
+            bcounts[ib] = pd->b_elems * sizeof(float);
+        } else {
+            uint16_t *a_bf = (uint16_t *)malloc(pd->a_elems * sizeof(uint16_t));
+            uint16_t *b_bf = (uint16_t *)malloc(pd->b_elems * sizeof(uint16_t));
+            if (!a_bf || !b_bf) { free(a_bf); free(b_bf); alloc_ok = false; break; }
+            for (size_t k = 0; k < pd->a_elems; k++) a_bf[k] = q4_f32_to_bf16_rne(a_src[k]);
+            for (size_t k = 0; k < pd->b_elems; k++) b_bf[k] = q4_f32_to_bf16_rne((float)((double)b_src[k] * b_scale));
+            owned_bufs[ia] = a_bf; ptrs[ia] = a_bf; bcounts[ia] = pd->a_elems * sizeof(uint16_t);
+            owned_bufs[ib] = b_bf; ptrs[ib] = b_bf; bcounts[ib] = pd->b_elems * sizeof(uint16_t);
+        }
+    }
+
+    uint8_t *blob = NULL;
+    size_t blob_len = 0;
+    bool built = alloc_ok && q4_build_peft_safetensors_blob(
+        nt, names, ndims, shapes, ptrs, bcounts, export_bf16, &blob, &blob_len
+    );
+    for (size_t i = 0; i < nt; i++) free(owned_bufs[i]);
+    free(names); free(ndims); free(shapes); free(owned_bufs); free(ptrs); free(bcounts);
+    if (!built) return PT_MEMORY;
+
+    if (out_sha256_hex65 && !q4_sha256_bytes_hex(blob, blob_len, out_sha256_hex65)) {
+        free(blob);
+        return PT_DEVICE;
+    }
+
+    char adap_path[1088];
+    snprintf(adap_path, sizeof(adap_path), "%s/adapter_model.safetensors", out_dir);
+    bool w1 = q4_write_atomic_file(adap_path, blob, blob_len, err_buf, err_cap);
+    free(blob);
+    if (!w1) return PT_ARGUMENT;
+
+    const char *base_sha = (meta && meta->base_sha256[0])
+        ? meta->base_sha256
+        : "0000000000000000000000000000000000000000000000000000000000000000";
+    char cfg_json[1536];
+    int clen = snprintf(
+        cfg_json, sizeof(cfg_json),
+        "{\n"
+        "  \"peft_type\": \"LORA\",\n"
+        "  \"task_type\": \"CAUSAL_LM\",\n"
+        "  \"r\": %d,\n"
+        "  \"lora_alpha\": %d,\n"
+        "  \"use_rslora\": false,\n"
+        "  \"scale_prefolded\": true,\n"
+        "  \"exclude_gate\": true,\n"
+        "  \"target_modules\": [\"q_proj\", \"k_proj\", \"v_proj\", \"o_proj\", \"in_proj_qkv\", \"out_proj\"],\n"
+        "  \"base_sha256\": \"%s\"\n"
+        "}\n",
+        (int)lora->r_attn,
+        (int)lora->r_attn,
+        base_sha
+    );
+    if (clen <= 0 || (size_t)clen >= sizeof(cfg_json)) return PT_ARGUMENT;
+    char cfg_path[1088];
+    snprintf(cfg_path, sizeof(cfg_path), "%s/adapter_config.json", out_dir);
+    if (!q4_write_atomic_file(cfg_path, cfg_json, (size_t)clen, err_buf, err_cap)) return PT_ARGUMENT;
+    return PT_OK;
 }
 
 PtStatus pt_qwen4_export_imatrix_gguf(const char *out_gguf_path,

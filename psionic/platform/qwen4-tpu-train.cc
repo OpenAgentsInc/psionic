@@ -35,10 +35,11 @@
 #include <vector>
 
 enum Qwen4TrainMode {
-    Q4_TRAIN_SFT        = 0,
-    Q4_TRAIN_MOPD       = 1,
-    Q4_TRAIN_GSPO       = 2,
-    Q4_TRAIN_MTP_STAGE6 = 3
+    Q4_TRAIN_SFT         = 0,
+    Q4_TRAIN_MOPD        = 1,
+    Q4_TRAIN_GSPO        = 2,
+    Q4_TRAIN_MTP_STAGE6  = 3,
+    Q4_TRAIN_BOUNDED_IPO = 4
 };
 
 enum Qwen4GraphTier {
@@ -73,6 +74,7 @@ struct Qwen4TrainCliConfig {
     std::string dump_top128_path;
     std::string export_gguf_lora;
     std::string export_serve_lora;
+    std::string export_peft_dir;
     bool serve_lora_include_mtp = true;
     std::string export_imatrix;
     std::string receipt_json;
@@ -90,6 +92,19 @@ struct Qwen4TrainCliConfig {
     double lora_alpha_exp = 16.0;
     bool include_routed_3d = true;
     bool include_mtp = true;
+    bool attn_only = false;
+    bool exclude_gate = true;
+
+    /* #1206 Zero-SFT Symmetric Post-</think> Bounded-IPO + DPOP + Base/Control KL */
+    double ipo_beta = 0.75;
+    double ipo_tau = 1.8;
+    double dpop_weight = 0.25;
+    double ipo_pair_weight = 1.0;
+    int64_t ans_window = 48;
+    int64_t tool_ans_window = 72;
+    double lambda_kl = 2.0;
+    double lambda_control_kl = 3.0;
+    std::string control_top128_path;
 
     int64_t steps = 8;
     int64_t save_every = 0;
@@ -195,8 +210,11 @@ struct Qwen4TrainSummary {
     std::string base_sha256;
     std::string lora_sha256;
     std::string serve_lora_sha256;
+    std::string peft_lora_sha256;
     std::string imatrix_sha256;
     int64_t imatrix_tokens = 0;
+    double last_general_kl_nats = 0.0;
+    double last_control_kl_nats = 0.0;
     std::string beacon_json;
     std::string beacon_digest;
     std::string error;
@@ -679,6 +697,9 @@ struct Q4AdmittedDocMeta {
     size_t coal_off = 0;
     size_t coal_len = 0;
     double advantage = 1.0;
+    bool verified_pass = true;
+    bool is_tool = false;
+    int64_t think_end = 0;
     double rollout_top_p = 1.0;
     int64_t rollout_vocab_top_k = -1;
     int64_t model_version = 0;
@@ -1033,6 +1054,15 @@ static bool q4_build_packed_dataset(
         dm.coal_off = (size_t)tr.token_off;
         dm.coal_len = (size_t)tr.token_len;
         dm.advantage = traj_adv[(size_t)t];
+        dm.verified_pass = lc.verified_pass;
+        dm.is_tool = (lc.tool_calls_used > 0 && lc.assistant_text.find("<tool_call>") != std::string::npos);
+        dm.think_end = (int64_t)td_lc.prompt_len;
+        for (size_t k = (size_t)td_lc.prompt_len; k < dm.coal_len; k++) {
+            if (coal_toks[dm.coal_off + k] == pspec.think_close) {
+                dm.think_end = (int64_t)k + 1;
+                break;
+            }
+        }
         dm.rollout_top_p = lc.rollout_top_p;
         dm.rollout_vocab_top_k = lc.rollout_vocab_top_k;
         dm.model_version = lc.model_version;
@@ -1525,6 +1555,36 @@ static bool q4_forward_bin(
     return true;
 }
 
+/* Evaluates the exact FP32 op sequence emitted by StableHLO @qwen4_bounded_ipo_dpop_scalar
+   (for exact VJP parity checks against #authority bi_bounded_ipo_dpop in qwen4_tpu_train_test.cc). */
+static void qwen4_eval_bounded_ipo_scalar_mlir_ref(
+    float logp_c, float ref_c, float logp_r, float ref_r,
+    const float ipo_hparams[8],
+    float *out_loss, float *out_d_lpc, float *out_d_lpr
+) {
+    float beta   = ipo_hparams[0];
+    float tau    = ipo_hparams[1];
+    float dpop_w = ipo_hparams[2];
+    float pair_w = ipo_hparams[3];
+    float dc = logp_c - ref_c;
+    float dr = logp_r - ref_r;
+    float dcr = dc - dr;
+    float margin = beta * dcr;
+    float diff = margin - tau;
+    float ipo_loss = 0.5f * (diff * diff);
+    float shortfall = ref_c - logp_c;
+    bool dpop_act = shortfall > 0.0f;
+    float dpop_pen = dpop_act ? (dpop_w * shortfall) : 0.0f;
+    float d_dpop_c = dpop_act ? (-dpop_w) : 0.0f;
+    float total_loss = pair_w * (ipo_loss + dpop_pen);
+    float db = diff * beta;
+    float d_logp_c = pair_w * (db + d_dpop_c);
+    float d_logp_r = pair_w * (-db);
+    if (out_loss)  *out_loss  = total_loss;
+    if (out_d_lpc) *out_d_lpc = d_logp_c;
+    if (out_d_lpr) *out_d_lpr = d_logp_r;
+}
+
 static bool q4_compute_step_loss_and_grads(
     const Qwen4TrainCliConfig &cli,
     const PtQwen4Index &idx,
@@ -1533,9 +1593,12 @@ static bool q4_compute_step_loss_and_grads(
     const PtQwen4LoraSet &lora,
     const Q4PackedDataset &ds,
     const std::vector<std::vector<Qwen4TeacherTop128Record>> &teachers,
+    const std::vector<Qwen4TeacherTop128Record> *ctrl_teacher,
     int64_t bin_idx,
     int64_t trainer_version,
     double &out_loss,
+    double &out_general_kl,
+    double &out_control_kl,
     std::vector<float> &out_grads,
     std::string &err
 ) {
@@ -1547,6 +1610,8 @@ static bool q4_compute_step_loss_and_grads(
     const bool mtp_s6    = (cli.mode == Q4_TRAIN_MTP_STAGE6);
 
     out_loss = 0.0;
+    out_general_kl = 0.0;
+    out_control_kl = 0.0;
     out_grads.assign(lora.total_params, 0.0f);
 
     std::vector<double> logprobs;
@@ -1556,7 +1621,7 @@ static bool q4_compute_step_loss_and_grads(
     }
 
     std::vector<double> base_logprobs;
-    if (cli.mode == Q4_TRAIN_GSPO) {
+    if (cli.mode == Q4_TRAIN_GSPO || cli.mode == Q4_TRAIN_BOUNDED_IPO) {
         if (!q4_forward_bin(idx, ple_host, bv, lora, false, false, ds, bin_idx, base_logprobs, nullptr, err)) {
             return false;
         }
@@ -1806,6 +1871,169 @@ static bool q4_compute_step_loss_and_grads(
             out_loss *= inv;
             for (size_t i = 0; i < d_logits.size(); i++) d_logits[i] *= inv;
         }
+    } else if (cli.mode == Q4_TRAIN_BOUNDED_IPO) {
+        /* #1206 Zero-SFT Symmetric Post-</think> Bounded-Margin IPO + DPOP + Top-128 Base/Control KL */
+        std::vector<uint8_t> chosen_mask(seq_len, 0u);
+        std::vector<uint8_t> rejected_mask(seq_len, 0u);
+        double sum_lp_c = 0.0, sum_ref_c = 0.0;
+        double sum_lp_r = 0.0, sum_ref_r = 0.0;
+        int64_t cnt_c = 0, cnt_r = 0;
+
+        /* Determine whether dataset has explicit verified_pass contrast; else alternate even/odd docs. */
+        bool has_pos = false, has_neg = false;
+        for (size_t d = 0; d < ds.docs.size(); d++) {
+            if (ds.docs[d].verified_pass) has_pos = true;
+            else has_neg = true;
+        }
+
+        for (size_t t = 0; t < seq_len; t++) {
+            int32_t y = ds.targets[bo + t];
+            int32_t di = ds.doc_index[bo + t];
+            if (y < 0 || (size_t)y >= n_vocab || di < 0 || (size_t)di >= ds.docs.size()) continue;
+            const Q4AdmittedDocMeta &dm = ds.docs[(size_t)di];
+            int64_t comp_len = (int64_t)dm.coal_len;
+            int64_t t_end = (dm.think_end < comp_len) ? dm.think_end : 0;
+            coax_t_BiWindowSpec wspec;
+            wspec.think_end = t_end;
+            wspec.comp_len = comp_len;
+            wspec.is_tool = dm.is_tool;
+            wspec.ans_window = cli.ans_window;
+            wspec.tool_ans_window = cli.tool_ans_window;
+            coax_t_BiWindowSpan wspan = bi_resolve_answer_window(wspec);
+            if (wspan.status != COAX_BiStatus_ok) continue;
+            int64_t pos_next = ds.pos_in_doc[bo + t] + 1;
+            if (pos_next < wspan.start || pos_next >= wspan.end) continue;
+
+            bool is_chosen = (has_pos && has_neg) ? dm.verified_pass : ((di % 2) == 0);
+            double lp_t = logprobs[t * n_vocab + (size_t)y];
+            double rf_t = base_logprobs[t * n_vocab + (size_t)y];
+            if (is_chosen) {
+                chosen_mask[t] = 1u;
+                sum_lp_c += lp_t;
+                sum_ref_c += rf_t;
+                cnt_c++;
+            } else {
+                rejected_mask[t] = 1u;
+                sum_lp_r += lp_t;
+                sum_ref_r += rf_t;
+                cnt_r++;
+            }
+        }
+
+        if (cnt_c > 0 && cnt_r > 0) {
+            double mean_lp_c = sum_lp_c / (double)cnt_c;
+            double mean_rf_c = sum_ref_c / (double)cnt_c;
+            double mean_lp_r = sum_lp_r / (double)cnt_r;
+            double mean_rf_r = sum_ref_r / (double)cnt_r;
+
+            coax_t_BiIpoConfig icfg;
+            icfg.beta = cli.ipo_beta;
+            icfg.tau = cli.ipo_tau;
+            icfg.dpop_weight = cli.dpop_weight;
+            icfg.pair_weight = cli.ipo_pair_weight;
+            coax_t_BiIpoResult ires = bi_bounded_ipo_dpop(mean_lp_c, mean_rf_c, mean_lp_r, mean_rf_r, icfg);
+            if (ires.status != COAX_BiStatus_ok) {
+                err = "bi_bounded_ipo_dpop refused step (status=" + std::to_string((unsigned)ires.status) + ")";
+                return false;
+            }
+            out_loss += ires.total_loss;
+            double g_c = ires.d_logp_c / (double)cnt_c;
+            double g_r = ires.d_logp_r / (double)cnt_r;
+            for (size_t t = 0; t < seq_len; t++) {
+                double gt = 0.0;
+                if (chosen_mask[t]) gt = g_c;
+                else if (rejected_mask[t]) gt = g_r;
+                else continue;
+                size_t y = (size_t)ds.targets[bo + t];
+                for (size_t v = 0; v < n_vocab; v++) {
+                    double pv = exp(logprobs[t * n_vocab + v]);
+                    d_logits[t * n_vocab + v] += gt * (((v == y) ? 1.0 : 0.0) - pv);
+                }
+            }
+        }
+
+        /* Helper: Top-128 sparse Forward KL anchor (Base KL + Control KL) via #authority gm_mopd_sparse_kl
+           with explicit tail mass accounting! */
+        auto apply_sparse_kl_anchor = [&](const std::vector<Qwen4TeacherTop128Record> *anchor_recs,
+                                          double lambda_w,
+                                          double &out_kl_nats) -> bool {
+            if (lambda_w <= 0.0) return true;
+            double kl_acc = 0.0;
+            int64_t kl_toks = 0;
+            std::vector<double> anchor_d_logits(seq_len * n_vocab, 0.0);
+            for (size_t t = 0; t < seq_len; t++) {
+                if (ds.targets[bo + t] < 0) continue;
+                kl_toks++;
+                coax_rv_f64 slp_rv = { &logprobs[t * n_vocab], (int64_t)n_vocab };
+                std::vector<coax_t_GmSparseLogit> topk;
+                std::vector<uint8_t> in_topk(n_vocab, 0u);
+                double t_sum = 0.0;
+                if (anchor_recs && !anchor_recs->empty()) {
+                    const Qwen4TeacherTop128Record &rec = (*anchor_recs)[(bo + t) % anchor_recs->size()];
+                    for (size_t k = 0; k < 128u; k++) {
+                        int32_t tid = rec.token_ids[k];
+                        if (tid < 0 || (size_t)tid >= n_vocab || in_topk[(size_t)tid]) continue;
+                        double lp = (double)q4t_bf16_to_f32(rec.logprobs_bf16[k]);
+                        if (lp > 0.0) lp = 0.0;
+                        topk.push_back({ tid, lp });
+                        in_topk[(size_t)tid] = 1u;
+                        t_sum += exp(lp);
+                    }
+                } else {
+                    size_t k_take = std::min<size_t>(128u, n_vocab);
+                    std::vector<std::pair<double, int32_t>> cands(n_vocab);
+                    for (size_t v = 0; v < n_vocab; v++) cands[v] = { -base_logprobs[t * n_vocab + v], (int32_t)v };
+                    if (k_take < n_vocab) std::partial_sort(cands.begin(), cands.begin() + (ptrdiff_t)k_take, cands.end());
+                    else std::sort(cands.begin(), cands.end());
+                    for (size_t k = 0; k < k_take; k++) {
+                        int32_t tid = cands[k].second;
+                        double lp = -cands[k].first;
+                        if (lp > 0.0) lp = 0.0;
+                        topk.push_back({ tid, lp });
+                        in_topk[(size_t)tid] = 1u;
+                        t_sum += exp(lp);
+                    }
+                }
+                coax_rv_t_GmSparseLogit tk_rv = { topk.data(), (int64_t)topk.size() };
+                coax_t_GmMopdResult mr = gm_mopd_sparse_kl(
+                    slp_rv, tk_rv, 1.0, COAX_GmDistillMode_forward_kl, 0.5
+                );
+                if (mr.status != COAX_GmStatus_ok) {
+                    err = "gm_mopd_sparse_kl anchor failed (status=" + std::to_string((unsigned)mr.status) + ")";
+                    return false;
+                }
+                kl_acc += mr.loss;
+                double p_tail = (n_vocab > topk.size() && t_sum < 1.0) ? (1.0 - t_sum) : 0.0;
+                double q_sum = 0.0;
+                for (size_t k = 0; k < topk.size(); k++) q_sum += exp(logprobs[t * n_vocab + (size_t)topk[k].token_id]);
+                double q_tail = (1.0 - q_sum > 1.0e-12) ? (1.0 - q_sum) : 1.0e-12;
+                double tail_ratio = (n_vocab > topk.size()) ? (p_tail / q_tail) : 0.0;
+                for (size_t v = 0; v < n_vocab; v++) {
+                    double qv = exp(logprobs[t * n_vocab + v]);
+                    anchor_d_logits[t * n_vocab + v] += (1.0 - tail_ratio) * qv;
+                }
+                for (size_t k = 0; k < topk.size(); k++) {
+                    size_t tid = (size_t)topk[k].token_id;
+                    double qk = exp(logprobs[t * n_vocab + tid]);
+                    double pk = exp(topk[k].logprob);
+                    anchor_d_logits[t * n_vocab + tid] += tail_ratio * qk - pk;
+                }
+            }
+            if (kl_toks > 0) {
+                out_kl_nats = kl_acc / (double)kl_toks;
+                out_loss += lambda_w * out_kl_nats;
+                double scale = lambda_w / (double)kl_toks;
+                for (size_t i = 0; i < d_logits.size(); i++) d_logits[i] += scale * anchor_d_logits[i];
+            }
+            return true;
+        };
+
+        const std::vector<Qwen4TeacherTop128Record> *base_anchor =
+            teachers.empty() ? nullptr : &teachers[0];
+        if (!apply_sparse_kl_anchor(base_anchor, cli.lambda_kl, out_general_kl)) return false;
+        if (ctrl_teacher && !ctrl_teacher->empty()) {
+            if (!apply_sparse_kl_anchor(ctrl_teacher, cli.lambda_control_kl, out_control_kl)) return false;
+        }
     }
 
     /* Backpropagate d_logits -> dh -> all active 2D & 3D routed rsLoRA pairs! */
@@ -1978,12 +2206,19 @@ static bool q4t_emit_whole_program_mlir(
     gcfg.r_exp          = cli.lora_r_exp;
     int64_t reps = std::max<int64_t>(1, fsdp_ways * ep_ways);
     bool use_mopd_def = (cli.mode == Q4_TRAIN_MOPD) ||
+                        (cli.mode == Q4_TRAIN_BOUNDED_IPO) ||
                         (cli.mode == Q4_TRAIN_MTP_STAGE6 && !cli.teacher_top128_paths.empty());
     int64_t def_mopd = use_mopd_def
                        ? std::min<int64_t>(128, std::max<int64_t>(0, mcfg.n_vocab / reps)) : 0;
     gcfg.mopd_topk      = (cli.mopd_topk >= 0) ? cli.mopd_topk : def_mopd;
     gcfg.keep_routing   = (cli.mode == Q4_TRAIN_GSPO) || cli.keep_routing;
     gcfg.donate_state   = true;
+    if (cli.mode == Q4_TRAIN_BOUNDED_IPO) {
+        gcfg.attn_only      = true;
+        gcfg.exclude_gate   = cli.exclude_gate;
+        gcfg.r_exp          = 0;
+        gcfg.ce_vocab_chunk = (ntok >= 128 && (ntok % 128) == 0) ? 128 : gcfg.ce_vocab_chunk;
+    }
 
     if (!tpu_qwen4_graph_cfg_valid(gcfg)) {
         err = "tpu_qwen4_graph_cfg_valid rejected whole-program StableHLO configuration";
@@ -2003,6 +2238,9 @@ static bool q4t_emit_whole_program_mlir(
         } else if (cli.mode == Q4_TRAIN_MTP_STAGE6) {
             res = tpu_qwen4_emit_mtp_stage6_step_module(out_v, gcfg);
             out_module_name = "psionic_qwen4_mtp_stage6_step";
+        } else if (cli.mode == Q4_TRAIN_BOUNDED_IPO) {
+            res = tpu_qwen4_emit_bounded_ipo_step_module(out_v, gcfg);
+            out_module_name = "psionic_qwen4_bounded_ipo_step";
         } else {
             res = tpu_qwen4_emit_sft_mopd_step_module(out_v, gcfg);
             out_module_name = "psionic_qwen4_sft_mopd_step";
@@ -2573,13 +2811,14 @@ static PtStatus q4_run_live_tpu_wp_steps(
     const int64_t mopd_k = wp_gcfg.mopd_topk;
     const bool keep_rt = wp_gcfg.keep_routing;
     const bool is_s6 = (cli.mode == Q4_TRAIN_MTP_STAGE6);
+    const bool is_bipo = (cli.mode == Q4_TRAIN_BOUNDED_IPO);
 
-    /* 1. Upload static sharded BF16 expert stacks & vocab-sharded LM head to TPU HBM. */
+    /* 1. Upload static sharded BF16 expert stacks (non-bounded-ipo) & vocab-sharded LM head to TPU HBM. */
     PtReplicatedBuffer b_w_gate = { 0, nullptr }, b_w_up = { 0, nullptr }, b_w_down = { 0, nullptr }, b_lm = { 0, nullptr };
     std::vector<std::vector<uint16_t>> lm_sh(exec_devs, std::vector<uint16_t>(VL * D, 0u));
-    std::vector<std::vector<uint16_t>> wg_sh(exec_devs, std::vector<uint16_t>(EL * D * FF, 0u));
-    std::vector<std::vector<uint16_t>> wu_sh(exec_devs, std::vector<uint16_t>(EL * D * FF, 0u));
-    std::vector<std::vector<uint16_t>> wd_sh(exec_devs, std::vector<uint16_t>(EL * FF * D, 0u));
+    std::vector<std::vector<uint16_t>> wg_sh(is_bipo ? 0u : exec_devs, std::vector<uint16_t>(is_bipo ? 0u : (EL * D * FF), 0u));
+    std::vector<std::vector<uint16_t>> wu_sh(is_bipo ? 0u : exec_devs, std::vector<uint16_t>(is_bipo ? 0u : (EL * D * FF), 0u));
+    std::vector<std::vector<uint16_t>> wd_sh(is_bipo ? 0u : exec_devs, std::vector<uint16_t>(is_bipo ? 0u : (EL * FF * D), 0u));
     std::vector<const void *> lm_p(exec_devs), wg_p(exec_devs), wu_p(exec_devs), wd_p(exec_devs);
 
     const void *gu_mmap = nullptr, *dn_mmap = nullptr;
@@ -2607,44 +2846,49 @@ static PtStatus q4_run_live_tpu_wp_steps(
             }
         }
         /* Transpose [EL, 2*FF, D] -> [EL, D, FF] for gate & up; [EL, D, FF] -> [EL, FF, D] for down. */
-        const size_t need_gu_bytes = exec_devs * EL * (2u * FF * D) * sizeof(uint16_t);
-        if (te_gu && gu_mmap && te_gu->st_dtype == PT_Q4_ST_BF16 && te_gu->num_bytes >= need_gu_bytes) {
-            const uint16_t *src_gu = (const uint16_t *)gu_mmap + (r * EL) * (2u * FF * D);
-            for (size_t e = 0; e < EL; e++) {
-                const uint16_t *eg = src_gu + e * (2u * FF * D);
-                const uint16_t *eu = eg + (FF * D);
-                for (size_t f = 0; f < FF; f++) {
-                    for (size_t d = 0; d < D; d++) {
-                        wg_sh[r][(e * D + d) * FF + f] = eg[f * D + d];
-                        wu_sh[r][(e * D + d) * FF + f] = eu[f * D + d];
-                    }
-                }
-            }
-        }
-        const size_t need_dn_bytes = exec_devs * EL * (D * FF) * sizeof(uint16_t);
-        if (te_dn && dn_mmap && te_dn->st_dtype == PT_Q4_ST_BF16 && te_dn->num_bytes >= need_dn_bytes) {
-            const uint16_t *src_dn = (const uint16_t *)dn_mmap + (r * EL) * (D * FF);
-            for (size_t e = 0; e < EL; e++) {
-                const uint16_t *ed = src_dn + e * (D * FF);
-                for (size_t d = 0; d < D; d++) {
+        if (!is_bipo) {
+            const size_t need_gu_bytes = exec_devs * EL * (2u * FF * D) * sizeof(uint16_t);
+            if (te_gu && gu_mmap && te_gu->st_dtype == PT_Q4_ST_BF16 && te_gu->num_bytes >= need_gu_bytes) {
+                const uint16_t *src_gu = (const uint16_t *)gu_mmap + (r * EL) * (2u * FF * D);
+                for (size_t e = 0; e < EL; e++) {
+                    const uint16_t *eg = src_gu + e * (2u * FF * D);
+                    const uint16_t *eu = eg + (FF * D);
                     for (size_t f = 0; f < FF; f++) {
-                        wd_sh[r][(e * FF + f) * D + d] = ed[d * FF + f];
+                        for (size_t d = 0; d < D; d++) {
+                            wg_sh[r][(e * D + d) * FF + f] = eg[f * D + d];
+                            wu_sh[r][(e * D + d) * FF + f] = eu[f * D + d];
+                        }
                     }
                 }
             }
+            const size_t need_dn_bytes = exec_devs * EL * (D * FF) * sizeof(uint16_t);
+            if (te_dn && dn_mmap && te_dn->st_dtype == PT_Q4_ST_BF16 && te_dn->num_bytes >= need_dn_bytes) {
+                const uint16_t *src_dn = (const uint16_t *)dn_mmap + (r * EL) * (D * FF);
+                for (size_t e = 0; e < EL; e++) {
+                    const uint16_t *ed = src_dn + e * (D * FF);
+                    for (size_t d = 0; d < D; d++) {
+                        for (size_t f = 0; f < FF; f++) {
+                            wd_sh[r][(e * FF + f) * D + d] = ed[d * FF + f];
+                        }
+                    }
+                }
+            }
+            wg_p[r] = wg_sh[r].data();
+            wu_p[r] = wu_sh[r].data();
+            wd_p[r] = wd_sh[r].data();
         }
         lm_p[r] = lm_sh[r].data();
-        wg_p[r] = wg_sh[r].data();
-        wu_p[r] = wu_sh[r].data();
-        wd_p[r] = wd_sh[r].data();
     }
 
     int64_t d_wg[3] = { (int64_t)EL, (int64_t)D, (int64_t)FF };
     int64_t d_wd[3] = { (int64_t)EL, (int64_t)FF, (int64_t)D };
     int64_t d_lm[2] = { (int64_t)VL, (int64_t)D };
-    PtStatus st = pt_upload_sharded(exec_devs, wg_p.data(), PJRT_Buffer_Type_BF16, d_wg, 3, &b_w_gate);
-    if (st == PT_OK) st = pt_upload_sharded(exec_devs, wu_p.data(), PJRT_Buffer_Type_BF16, d_wg, 3, &b_w_up);
-    if (st == PT_OK) st = pt_upload_sharded(exec_devs, wd_p.data(), PJRT_Buffer_Type_BF16, d_wd, 3, &b_w_down);
+    PtStatus st = PT_OK;
+    if (!is_bipo) {
+        st = pt_upload_sharded(exec_devs, wg_p.data(), PJRT_Buffer_Type_BF16, d_wg, 3, &b_w_gate);
+        if (st == PT_OK) st = pt_upload_sharded(exec_devs, wu_p.data(), PJRT_Buffer_Type_BF16, d_wg, 3, &b_w_up);
+        if (st == PT_OK) st = pt_upload_sharded(exec_devs, wd_p.data(), PJRT_Buffer_Type_BF16, d_wd, 3, &b_w_down);
+    }
     if (st == PT_OK) st = pt_upload_sharded(exec_devs, lm_p.data(), PJRT_Buffer_Type_BF16, d_lm, 2, &b_lm);
     lm_sh.clear(); wg_sh.clear(); wu_sh.clear(); wd_sh.clear();
     if (st != PT_OK) {
@@ -2732,7 +2976,19 @@ static PtStatus q4_run_live_tpu_wp_steps(
         }
     };
 
-    if (!is_s6) {
+    if (is_bipo) {
+        std::vector<float> h_dm(DL, 0.0f), h_d1(DL, 0.0f), h_d2(DL, 0.0f);
+        size_t copy_n = std::min<size_t>(DL, lora.total_params);
+        if (copy_n > 0) {
+            memcpy(h_dm.data(), lora.theta_f32, copy_n * sizeof(float));
+            memcpy(h_d1.data(), lora.adam_m_f32, copy_n * sizeof(float));
+            memcpy(h_d2.data(), lora.adam_v_f32, copy_n * sizeof(float));
+        }
+        int64_t d_dl[1] = { (int64_t)DL };
+        st = pt_upload_replicated(exec_devs, h_dm.data(), PJRT_Buffer_Type_F32, d_dl, 1, &b_dm);
+        if (st == PT_OK) st = pt_upload_replicated(exec_devs, h_d1.data(), PJRT_Buffer_Type_F32, d_dl, 1, &b_d1);
+        if (st == PT_OK) st = pt_upload_replicated(exec_devs, h_d2.data(), PJRT_Buffer_Type_F32, d_dl, 1, &b_d2);
+    } else if (!is_s6) {
         std::vector<float> h_dm(DL, 0.0f), h_d1(DL, 0.0f), h_d2(DL, 0.0f);
         std::vector<std::vector<float>> h_mm(exec_devs, std::vector<float>(ML, 0.0f));
         std::vector<std::vector<float>> h_m1(exec_devs, std::vector<float>(ML, 0.0f));
@@ -2833,9 +3089,14 @@ static PtStatus q4_run_live_tpu_wp_steps(
         (float)cli.lr, (float)cli.beta1, (float)cli.beta2, (float)cli.weight_decay,
         (float)cli.gspo_eps_low, (float)cli.gspo_eps_high, (float)cli.gspo_beta_kl, (float)cli.mopd_temperature
     };
+    float ipo_hp[8] = {
+        (float)cli.ipo_beta, (float)cli.ipo_tau, (float)cli.dpop_weight, (float)cli.ipo_pair_weight,
+        (float)cli.lambda_kl, (float)cli.lambda_control_kl, 0.0f, 0.0f
+    };
     int64_t d_hp[1] = { 8 };
-    PtReplicatedBuffer b_hp = { 0, nullptr };
+    PtReplicatedBuffer b_hp = { 0, nullptr }, b_ipo_hp = { 0, nullptr };
     if (st == PT_OK) st = pt_upload_replicated(exec_devs, opt_hp, PJRT_Buffer_Type_F32, d_hp, 1, &b_hp);
+    if (st == PT_OK && is_bipo) st = pt_upload_replicated(exec_devs, ipo_hp, PJRT_Buffer_Type_F32, d_hp, 1, &b_ipo_hp);
 
     /* 3. Execute whole-program TPU steps with zero-copy in-place buffer donation! */
     for (int64_t step = start_step + 1; st == PT_OK && step <= cli.steps; step++) {
@@ -2891,6 +3152,8 @@ static PtStatus q4_run_live_tpu_wp_steps(
         PtReplicatedBuffer b_ple = { 0, nullptr }, b_rt = { 0, nullptr }, b_tid = { 0, nullptr }, b_tlp = { 0, nullptr };
         PtReplicatedBuffer b_beh = { 0, nullptr }, b_ref = { 0, nullptr }, b_adv = { 0, nullptr }, b_stl = { 0, nullptr };
         PtReplicatedBuffer b_esh = { 0, nullptr }, b_htr = { 0, nullptr };
+        PtReplicatedBuffer b_rm = { 0, nullptr }, b_ref_pair = { 0, nullptr };
+        PtReplicatedBuffer b_bkl_m = { 0, nullptr }, b_ckl_id = { 0, nullptr }, b_ckl_lp = { 0, nullptr }, b_ckl_m = { 0, nullptr };
 
         st = pt_upload_replicated(exec_devs, h_tok.data(), PJRT_Buffer_Type_S32, d_bt, 2, &b_tok);
         if (st == PT_OK) st = pt_upload_replicated(exec_devs, h_msk.data(), PJRT_Buffer_Type_S32, d_bt, 2, &b_msk);
@@ -2977,6 +3240,28 @@ static PtStatus q4_run_live_tpu_wp_steps(
             if (st == PT_OK) st = pt_upload_replicated(exec_devs, h_htr.data(), PJRT_Buffer_Type_BF16, d_mhd, 2, &b_htr);
         }
 
+        if (st == PT_OK && is_bipo) {
+            std::vector<int32_t> h_rm(M, 0), h_bkl_m(M, 0), h_ckl_m(M, 0);
+            float h_ref_pair[2] = { -1.0f, -1.0f };
+            for (size_t t = 0; t < M; t++) {
+                h_rm[t] = (t % 2u == 1u && h_msk[t] != 0) ? 1 : 0;
+                h_bkl_m[t] = h_msk[t];
+                h_ckl_m[t] = h_msk[t];
+            }
+            int64_t d_2[1] = { 2 }, d_m1[1] = { (int64_t)M };
+            st = pt_upload_replicated(exec_devs, h_rm.data(), PJRT_Buffer_Type_S32, d_bt, 2, &b_rm);
+            if (st == PT_OK) st = pt_upload_replicated(exec_devs, h_ref_pair, PJRT_Buffer_Type_F32, d_2, 1, &b_ref_pair);
+            if (st == PT_OK && mopd_k > 0) {
+                std::vector<int32_t> h_cid(M * (size_t)mopd_k, 0);
+                std::vector<uint16_t> h_clp(M * (size_t)mopd_k, q4t_f32_to_bf16(-5.0f));
+                int64_t d_mk[2] = { (int64_t)M, mopd_k };
+                st = pt_upload_replicated(exec_devs, h_bkl_m.data(), PJRT_Buffer_Type_S32, d_m1, 1, &b_bkl_m);
+                if (st == PT_OK) st = pt_upload_replicated(exec_devs, h_cid.data(), PJRT_Buffer_Type_S32, d_mk, 2, &b_ckl_id);
+                if (st == PT_OK) st = pt_upload_replicated(exec_devs, h_clp.data(), PJRT_Buffer_Type_BF16, d_mk, 2, &b_ckl_lp);
+                if (st == PT_OK) st = pt_upload_replicated(exec_devs, h_ckl_m.data(), PJRT_Buffer_Type_S32, d_m1, 1, &b_ckl_m);
+            }
+        }
+
         PtReplicatedBuffer b_loss = { 0, nullptr }, b_gnorm = { 0, nullptr };
         if (st == PT_OK) {
             std::vector<PtReplicatedBuffer *> args;
@@ -2986,7 +3271,23 @@ static PtStatus q4_run_live_tpu_wp_steps(
                 args.push_back(p);
             };
 
-            if (cli.mode == Q4_TRAIN_GSPO) {
+            if (is_bipo) {
+                push_nd(&b_tok); push_nd(&b_msk); push_nd(&b_rm); push_nd(&b_ref_pair);
+                push_nd(&b_rst); push_nd(&b_seg); push_nd(&b_ple); push_nd(&b_qsa);
+                if (mopd_k > 0) {
+                    push_nd(&b_tid); push_nd(&b_tlp); push_nd(&b_bkl_m);
+                    push_nd(&b_ckl_id); push_nd(&b_ckl_lp); push_nd(&b_ckl_m);
+                }
+                push_nd(&b_lm);
+                int64_t d0 = (int64_t)args.size();
+                args.push_back(&b_dm); args.push_back(&b_d1); args.push_back(&b_d2);
+                push_nd(&b_ipo_hp); push_nd(&b_hp);
+                PtDonationPair don[3] = { { d0 + 0, 2 }, { d0 + 1, 3 }, { d0 + 2, 4 } };
+                PtReplicatedBuffer *outs[5] = { &b_loss, &b_gnorm, nullptr, nullptr, nullptr };
+                double esec = 0.0;
+                st = pt_execute_replicated(exec_full, exec_devs, args.size(), args.data(), 5, outs,
+                                           don, 3, non_don.data(), non_don.size(), (int)step, &esec);
+            } else if (cli.mode == Q4_TRAIN_GSPO) {
                 push_nd(&b_tok); push_nd(&b_msk); push_nd(&b_rst); push_nd(&b_seg);
                 push_nd(&b_beh); push_nd(&b_ref); push_nd(&b_adv); push_nd(&b_stl);
                 push_nd(&b_rt);  push_nd(&b_ple); push_nd(&b_qsa);
@@ -3059,6 +3360,12 @@ static PtStatus q4_run_live_tpu_wp_steps(
         (void)pt_replicated_destroy(&b_stl);
         (void)pt_replicated_destroy(&b_esh);
         (void)pt_replicated_destroy(&b_htr);
+        (void)pt_replicated_destroy(&b_rm);
+        (void)pt_replicated_destroy(&b_ref_pair);
+        (void)pt_replicated_destroy(&b_bkl_m);
+        (void)pt_replicated_destroy(&b_ckl_id);
+        (void)pt_replicated_destroy(&b_ckl_lp);
+        (void)pt_replicated_destroy(&b_ckl_m);
 
         if (st != PT_OK) {
             sum.error = std::string("whole-program TPU step execution failed: ") + pt_log();
@@ -3079,7 +3386,8 @@ static PtStatus q4_run_live_tpu_wp_steps(
 
         const char *mstr = (cli.mode == Q4_TRAIN_SFT) ? "sft"
                          : (cli.mode == Q4_TRAIN_MOPD) ? "mopd"
-                         : (cli.mode == Q4_TRAIN_GSPO) ? "gspo" : "mtp-stage6";
+                         : (cli.mode == Q4_TRAIN_GSPO) ? "gspo"
+                         : (cli.mode == Q4_TRAIN_BOUNDED_IPO) ? "bounded-ipo" : "mtp-stage6";
         fprintf(stderr, "[tpu-step %lld/%lld] mode=%s loss=%.6f gnorm=%.4f step_ms=%.2f tok_s=%.1f\n",
                 (long long)step, (long long)cli.steps, mstr, loss_f, gn_f, dt_ms, tok_s);
 
@@ -3091,7 +3399,18 @@ static PtStatus q4_run_live_tpu_wp_steps(
 
     /* 4. Sync updated donated TPU weights back to host lora.{theta_f32, adam_m_f32, adam_v_f32}. */
     if (st == PT_OK && sum.completed_steps > start_step) {
-        if (!is_s6) {
+        if (is_bipo) {
+            std::vector<float> h_dm(DL, 0.0f), h_d1(DL, 0.0f), h_d2(DL, 0.0f);
+            st = pt_download_buffer(b_dm.dev[0], h_dm.data(), DL * sizeof(float));
+            if (st == PT_OK) st = pt_download_buffer(b_d1.dev[0], h_d1.data(), DL * sizeof(float));
+            if (st == PT_OK) st = pt_download_buffer(b_d2.dev[0], h_d2.data(), DL * sizeof(float));
+            size_t copy_n = std::min<size_t>(DL, lora.total_params);
+            if (st == PT_OK && copy_n > 0) {
+                memcpy(lora.theta_f32, h_dm.data(), copy_n * sizeof(float));
+                memcpy(lora.adam_m_f32, h_d1.data(), copy_n * sizeof(float));
+                memcpy(lora.adam_v_f32, h_d2.data(), copy_n * sizeof(float));
+            }
+        } else if (!is_s6) {
             std::vector<float> h_dm(DL, 0.0f), h_d1(DL, 0.0f), h_d2(DL, 0.0f);
             st = pt_download_buffer(b_dm.dev[0], h_dm.data(), DL * sizeof(float));
             if (st == PT_OK) st = pt_download_buffer(b_d1.dev[0], h_d1.data(), DL * sizeof(float));
@@ -3153,6 +3472,7 @@ static PtStatus q4_run_live_tpu_wp_steps(
     }
 
     (void)pt_replicated_destroy(&b_hp);
+    (void)pt_replicated_destroy(&b_ipo_hp);
     (void)pt_replicated_destroy(&b_qsa);
     (void)pt_replicated_destroy(&b_dm);
     (void)pt_replicated_destroy(&b_d1);
@@ -3266,9 +3586,17 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
                           : std::max<int64_t>(1, (admit_devs + (int64_t)exec_devs - 1) / (int64_t)exec_devs);
     int64_t fsdp_ways = 0, ep_ways = 0;
     q4t_resolve_mesh_ways(cli, admit_devs, idx.cfg.n_expert, fsdp_ways, ep_ways);
-    uint8_t regime_tag = (!cli.has_explicit_regime && cli.mode == Q4_TRAIN_MTP_STAGE6)
-                         ? (uint8_t)COAX_TpuQwen4TrainRegime_mtp_stage6
-                         : cli.regime_tag;
+    uint8_t regime_tag = cli.regime_tag;
+    if (!cli.has_explicit_regime) {
+        if (cli.mode == Q4_TRAIN_MTP_STAGE6) {
+            regime_tag = (uint8_t)COAX_TpuQwen4TrainRegime_mtp_stage6;
+        } else if (cli.mode == Q4_TRAIN_BOUNDED_IPO || cli.attn_only) {
+            regime_tag = (uint8_t)COAX_TpuQwen4TrainRegime_attn_only_lora;
+        }
+    }
+    const bool use_attn_only = cli.attn_only ||
+                               (cli.mode == Q4_TRAIN_BOUNDED_IPO) ||
+                               (regime_tag == (uint8_t)COAX_TpuQwen4TrainRegime_attn_only_lora);
 
     if (!cli.skip_admit) {
         PtMemoryStats live_ms;
@@ -3292,7 +3620,8 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
         req.regime                   = (coax_t_TpuQwen4TrainRegime)regime_tag;
         req.shape                    = q4t_cfg_to_train_shape(idx.cfg);
         req.r_attn                   = cli.lora_r_attn;
-        req.r_exp                    = cli.lora_r_exp;
+        req.r_exp                    = (use_attn_only && !cli.has_explicit_regime && cli.mode == Q4_TRAIN_BOUNDED_IPO)
+                                       ? 0 : cli.lora_r_exp;
         req.micro_batch              = cli.micro_batch;
         req.seq_len                  = cli.seq_cap;
         req.gdn_chunk_size           = (cli.gdn_chunk_size > 0)
@@ -3344,6 +3673,16 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
             return sum.status;
         }
     }
+    std::vector<Qwen4TeacherTop128Record> ctrl_teacher;
+    if (!cli.control_top128_path.empty()) {
+        if (!q4_load_teacher_top128_file(cli.control_top128_path, ctrl_teacher, sum.error)) {
+            sum.status = PT_ARGUMENT;
+            sum.exit_code = (int)PT_ARGUMENT;
+            pt_qwen4_index_close(&idx);
+            (void)pt_close();
+            return sum.status;
+        }
+    }
 
     const bool need_step_lora = (cli.steps > 0) || cli.resume ||
                                 !cli.init_lora_ckpt.empty() ||
@@ -3351,6 +3690,7 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
                                 !cli.checkpoint_dir.empty() ||
                                 !cli.export_gguf_lora.empty() ||
                                 !cli.export_serve_lora.empty() ||
+                                !cli.export_peft_dir.empty() ||
                                 (cli.graph_tier == Q4_GRAPH_MICRO);
     PtQwen4LoraSet lora;
     memset(&lora, 0, sizeof(lora));
@@ -3359,12 +3699,19 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
                     cli.init_lora_ckpt.empty() &&
                     cli.consolidate_ckpts.empty();
     if (need_step_lora) {
-        st = pt_qwen4_lora_init(
-            &idx.cfg, cli.lora_r_attn, cli.lora_alpha_attn,
-            cli.lora_r_exp, cli.lora_alpha_exp,
-            cli.include_routed_3d, cli.include_mtp || (cli.mode == Q4_TRAIN_MTP_STAGE6), mtp_only,
-            cli.init_seed, &lora, err_buf, sizeof(err_buf)
-        );
+        if (use_attn_only) {
+            st = pt_qwen4_lora_init_attn_only(
+                &idx.cfg, cli.lora_r_attn, cli.lora_alpha_attn,
+                cli.init_seed, &lora, err_buf, sizeof(err_buf)
+            );
+        } else {
+            st = pt_qwen4_lora_init(
+                &idx.cfg, cli.lora_r_attn, cli.lora_alpha_attn,
+                cli.lora_r_exp, cli.lora_alpha_exp,
+                cli.include_routed_3d, cli.include_mtp || (cli.mode == Q4_TRAIN_MTP_STAGE6), mtp_only,
+                cli.init_seed, &lora, err_buf, sizeof(err_buf)
+            );
+        }
         if (st != PT_OK) {
             sum.status = st;
             sum.exit_code = (int)st;
@@ -3719,12 +4066,16 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
         }
 
         int64_t bin_idx = (int64_t)(data_cursor % (uint64_t)ds.num_bins);
-        double step_loss = 0.0;
+        double step_loss = 0.0, step_gkl = 0.0, step_ckl = 0.0;
         if (!q4_compute_step_loss_and_grads(cli, idx, ple_host, bv, lora, ds, teachers,
-                                            bin_idx, cur_version, step_loss, local_grads, sum.error)) {
+                                            ctrl_teacher.empty() ? nullptr : &ctrl_teacher,
+                                            bin_idx, cur_version, step_loss, step_gkl, step_ckl,
+                                            local_grads, sum.error)) {
             st = PT_DEVICE;
             break;
         }
+        sum.last_general_kl_nats = step_gkl;
+        sum.last_control_kl_nats = step_ckl;
 
         /* Cross-device PJRT ICI all_reduce of gradients across all addressable TPU devices. */
         float inv_nd = 1.0f / (float)exec_devs;
@@ -3916,6 +4267,25 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
         }
     }
 
+    if (st == PT_OK && has_lora && !cli.export_peft_dir.empty()) {
+        PtQwen4CheckpointMeta pmeta;
+        memset(&pmeta, 0, sizeof(pmeta));
+        pmeta.step = sum.completed_steps;
+        pmeta.model_version = cur_version;
+        pmeta.loss = last_loss;
+        snprintf(pmeta.base_sha256, sizeof(pmeta.base_sha256), "%s", idx.base_sha256);
+        char psha[65] = { 0 };
+        st = pt_qwen4_export_peft_safetensors(
+            cli.export_peft_dir.c_str(), &lora, &pmeta, cli.export_bf16,
+            psha, err_buf, sizeof(err_buf)
+        );
+        if (st != PT_OK) {
+            sum.error = std::string("pt_qwen4_export_peft_safetensors: ") + err_buf;
+        } else {
+            sum.peft_lora_sha256 = psha;
+        }
+    }
+
     (void)pt_replicated_destroy(&tpu_opt_state);
     if (exec_apply) (void)pt_executable_destroy(exec_apply);
     if (exec_ici) (void)pt_executable_destroy(exec_ici);
@@ -3930,7 +4300,8 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
         double tok_s = (mean_ms > 0.0) ? ((double)(cli.micro_batch * cli.seq_cap) * 1000.0 / mean_ms) : 0.0;
         const char *mstr = (cli.mode == Q4_TRAIN_SFT) ? "sft"
                          : (cli.mode == Q4_TRAIN_MOPD) ? "mopd"
-                         : (cli.mode == Q4_TRAIN_GSPO) ? "gspo" : "mtp-stage6";
+                         : (cli.mode == Q4_TRAIN_GSPO) ? "gspo"
+                         : (cli.mode == Q4_TRAIN_BOUNDED_IPO) ? "bounded-ipo" : "mtp-stage6";
         FILE *rf = fopen(cli.receipt_json.c_str(), "wb");
         if (rf) {
             fprintf(rf,
@@ -4025,8 +4396,19 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
 static void qwen4_tpu_train_usage(FILE *fp) {
     fprintf(fp,
         "usage: psionic-qwen4-tpu-train [options]\n"
-        "  --mode sft|mopd|gspo|mtp-stage6   Training stage/objective (default: sft)\n"
-        "  --regime moe-lora|full-bf16|mtp-stage6 #authority HBM/DDR5 admission regime\n"
+        "  --mode sft|mopd|gspo|bounded-ipo|mtp-stage6 Training stage/objective (default: sft)\n"
+        "  --regime moe-lora|full-bf16|mtp-stage6|attn-only-lora #authority HBM/DDR5 admission regime\n"
+        "  --attn-only                       Enable attention-only LoRA (GDN qkv/out + QSA q/k/v/o, r_exp=0)\n"
+        "  --exclude-gate                    Exclude GDN gate (in_proj_z / attn_gate.weight)\n"
+        "  --ipo-beta <float>                Bounded-IPO temperature beta (default: 0.75)\n"
+        "  --ipo-tau <float>                 Bounded-IPO target margin tau (default: 1.8)\n"
+        "  --dpop-weight <float>             DPOP positive-degradation penalty weight (default: 0.25)\n"
+        "  --ans-window <N>                  Post-</think> prose answer window tokens (default: 40)\n"
+        "  --tool-ans-window <N>             Post-</think> tool-call window tokens (default: 120)\n"
+        "  --lambda-kl <float>               Top-128 Base KL anchor weight (default: 0.05)\n"
+        "  --lambda-control-kl <float>       Top-128 Control KL anchor weight (default: 0.05)\n"
+        "  --control-top128 <file.bin>       768 B/tok sparse Control KL anchor logits\n"
+        "  --export-peft-dir <dir>           Export HF PEFT adapter_model.safetensors + adapter_config.json\n"
         "  --graph-tier whole-program|micro  StableHLO compilation tier (default: micro)\n"
         "  --fsdp-ways <N>                   FSDP replica ways (default: auto)\n"
         "  --ep-ways <N>                     MoE expert-parallel ways (default: auto)\n"
@@ -4095,6 +4477,7 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             else if (strcmp(v, "mopd") == 0) cli.mode = Q4_TRAIN_MOPD;
             else if (strcmp(v, "gspo") == 0) cli.mode = Q4_TRAIN_GSPO;
             else if (strcmp(v, "mtp-stage6") == 0) cli.mode = Q4_TRAIN_MTP_STAGE6;
+            else if (strcmp(v, "bounded-ipo") == 0) cli.mode = Q4_TRAIN_BOUNDED_IPO;
             else { fprintf(stderr, "unknown --mode: %s\n", v); return false; }
         } else if (strcmp(a, "--regime") == 0) {
             const char *v = need_val(a);
@@ -4106,6 +4489,8 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
                 cli.regime_tag = (uint8_t)COAX_TpuQwen4TrainRegime_full_trunk_bf16;
             } else if (strcmp(v, "mtp-stage6") == 0) {
                 cli.regime_tag = (uint8_t)COAX_TpuQwen4TrainRegime_mtp_stage6;
+            } else if (strcmp(v, "attn-only-lora") == 0) {
+                cli.regime_tag = (uint8_t)COAX_TpuQwen4TrainRegime_attn_only_lora;
             } else {
                 fprintf(stderr, "unknown --regime: %s\n", v);
                 return false;
@@ -4191,6 +4576,28 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             const char *v = need_val(a); if (!v) return false; cli.export_gguf_lora = v;
         } else if (strcmp(a, "--export-serve-lora") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.export_serve_lora = v;
+        } else if (strcmp(a, "--export-peft-dir") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.export_peft_dir = v;
+        } else if (strcmp(a, "--attn-only") == 0) {
+            cli.attn_only = true; cli.lora_r_exp = 0; cli.include_routed_3d = false; cli.include_mtp = false;
+        } else if (strcmp(a, "--exclude-gate") == 0) {
+            cli.exclude_gate = true;
+        } else if (strcmp(a, "--ipo-beta") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.ipo_beta = atof(v);
+        } else if (strcmp(a, "--ipo-tau") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.ipo_tau = atof(v);
+        } else if (strcmp(a, "--dpop-weight") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.dpop_weight = atof(v);
+        } else if (strcmp(a, "--ans-window") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.ans_window = atoll(v);
+        } else if (strcmp(a, "--tool-ans-window") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.tool_ans_window = atoll(v);
+        } else if (strcmp(a, "--lambda-kl") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.lambda_kl = atof(v);
+        } else if (strcmp(a, "--lambda-control-kl") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.lambda_control_kl = atof(v);
+        } else if (strcmp(a, "--control-top128") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.control_top128_path = v;
         } else if (strcmp(a, "--serve-lora-no-mtp") == 0) {
             cli.serve_lora_include_mtp = false;
         } else if (strcmp(a, "--export-imatrix") == 0) {
