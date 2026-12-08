@@ -22,6 +22,7 @@
 //   ./coax/bin/coax mutate psionic/lib/post-train/distill.coax --changed origin/main
 #load "gspo-mopd.coax";
 #load "quarantine-gate.coax";
+#load "bounded-ipo.coax";
 #authority;
 
 DS_NUM_SPECIALISTS    :: 3;
@@ -43,6 +44,8 @@ DS_IMATRIX_FLOOR      :: 1.0e-6;
 DS_QSA_DENSE_BUDGET   :: 2048;
 
 // GGML tensor type codes matching gguf-inspect.coax / qwen4-gguf.h.
+DS_GGML_F32    :: 0;
+DS_GGML_F16    :: 1;
 DS_GGML_Q4_0   :: 2;
 DS_GGML_Q5_0   :: 6;
 DS_GGML_Q8_0   :: 8;
@@ -66,6 +69,29 @@ DsStatus :: enum u8 {
     imatrix_insufficient_tokens;
     imatrix_domain_missing;
     tier_requires_imatrix;
+    edited_target_forbidden;
+    bad_base_sha256;
+}
+
+DsExportFormat :: enum u8 {
+    invalid;
+    gguf_v3;
+    safetensors_fp8;
+    safetensors_nvfp4;
+    safetensors_bf16;
+}
+
+DsTensorPrecision :: enum u8 {
+    invalid;
+    gguf_iq2_xs;
+    gguf_q4_k_m;
+    gguf_q6_k;
+    gguf_q8_0;
+    gguf_bf16;
+    gguf_f32;
+    st_fp8;
+    st_nvfp4;
+    st_bf16;
 }
 
 DsDomain :: enum u8 {
@@ -137,9 +163,23 @@ DsExportPlan :: struct {
     trunk_ggml_type: int;
     mtp_ggml_type: int;
     ple_ggml_type: int;
+    edited_attn_ggml_type: int;
+    router_ggml_type: int;
+    protect_edited: bool;
     requires_imatrix: bool;
     includes_mtp_sidecar: bool;
     is_hot_swap_lora: bool;
+}
+
+DsTensorExportDecision :: struct {
+    status: DsStatus;
+    bi_status: BiStatus;
+    edited: bool;
+    promoted: bool;
+    copy_verbatim: bool;
+    is_router: bool;
+    ggml_type: int;
+    precision: DsTensorPrecision;
 }
 
 ds_f32_finite :: (x: f32) -> bool #export_c #effects(all) {
@@ -504,10 +544,33 @@ ds_compute_imatrix :: (
     };
 }
 
-ds_plan_export_tier :: (
+ds_is_router_key :: (key: string) -> bool #export_c #effects(all) {
+    return bi_ends_with(key, ".gate") ||
+           bi_ends_with(key, ".gate.weight") ||
+           bi_ends_with(key, ".router") ||
+           bi_ends_with(key, ".router.weight") ||
+           bi_ends_with(key, ".ffn_gate_inp") ||
+           bi_ends_with(key, ".ffn_gate_inp.weight");
+}
+
+ds_tier_precision :: (tier: QgTier) -> DsTensorPrecision #effects(all) {
+    if tier == QgTier.ud_iq2_xs { return DsTensorPrecision.gguf_iq2_xs; }
+    if tier == QgTier.q4_k_m { return DsTensorPrecision.gguf_q4_k_m; }
+    if tier == QgTier.q6_k { return DsTensorPrecision.gguf_q6_k; }
+    if tier == QgTier.q8_0 { return DsTensorPrecision.gguf_q8_0; }
+    return DsTensorPrecision.gguf_bf16;
+}
+
+// Plan a tiered Desktop GGUF v3 export with optional `--protect-edited` differential
+// precision: edited attention tensors are promoted to Q8_0 (or BF16 when promote_bf16
+// is set), routers always stay FP (F32/BF16), and untouched MoE experts keep their
+// base tier quantization (UD-IQ2_XS / Q4_K_M / Q6_K / Q8_0).
+ds_plan_protected_export_tier :: (
     tier: QgTier,
     imatrix_ready: bool,
-    stage6_mtp_ready: bool
+    stage6_mtp_ready: bool,
+    protect_edited: bool,
+    promote_bf16: bool
 ) -> DsExportPlan #export_c #effects(all) {
     if tier == QgTier.invalid {
         return DsExportPlan.{status = DsStatus.shape};
@@ -519,48 +582,64 @@ ds_plan_export_tier :: (
         if !imatrix_ready {
             return DsExportPlan.{status = DsStatus.tier_requires_imatrix, tier = tier};
         }
+        ed_t := ifx protect_edited then (ifx promote_bf16 then DS_GGML_BF16 else DS_GGML_Q8_0) else DS_GGML_IQ2_XS;
         return DsExportPlan.{
             status = DsStatus.ok,
             tier = tier,
             trunk_ggml_type = DS_GGML_IQ2_XS,
             mtp_ggml_type = DS_GGML_Q4_0,
             ple_ggml_type = DS_GGML_IQ4_NL,
+            edited_attn_ggml_type = ed_t,
+            router_ggml_type = DS_GGML_F32,
+            protect_edited = protect_edited,
             requires_imatrix = true,
             includes_mtp_sidecar = true,
             is_hot_swap_lora = false
         };
     }
     if tier == QgTier.q4_k_m {
+        ed_t := ifx protect_edited then (ifx promote_bf16 then DS_GGML_BF16 else DS_GGML_Q8_0) else DS_GGML_Q4_K_M;
         return DsExportPlan.{
             status = DsStatus.ok,
             tier = tier,
             trunk_ggml_type = DS_GGML_Q4_K_M,
             mtp_ggml_type = DS_GGML_Q4_K_M,
             ple_ggml_type = DS_GGML_Q5_0,
+            edited_attn_ggml_type = ed_t,
+            router_ggml_type = DS_GGML_F32,
+            protect_edited = protect_edited,
             requires_imatrix = false,
             includes_mtp_sidecar = true,
             is_hot_swap_lora = false
         };
     }
     if tier == QgTier.q6_k {
+        ed_t := ifx protect_edited then (ifx promote_bf16 then DS_GGML_BF16 else DS_GGML_Q8_0) else DS_GGML_Q6_K;
         return DsExportPlan.{
             status = DsStatus.ok,
             tier = tier,
             trunk_ggml_type = DS_GGML_Q6_K,
             mtp_ggml_type = DS_GGML_Q8_0,
             ple_ggml_type = DS_GGML_Q5_0,
+            edited_attn_ggml_type = ed_t,
+            router_ggml_type = DS_GGML_F32,
+            protect_edited = protect_edited,
             requires_imatrix = false,
             includes_mtp_sidecar = true,
             is_hot_swap_lora = false
         };
     }
     if tier == QgTier.q8_0 {
+        ed_t := ifx protect_edited && promote_bf16 then DS_GGML_BF16 else DS_GGML_Q8_0;
         return DsExportPlan.{
             status = DsStatus.ok,
             tier = tier,
             trunk_ggml_type = DS_GGML_Q8_0,
             mtp_ggml_type = DS_GGML_Q8_0,
             ple_ggml_type = DS_GGML_Q5_0,
+            edited_attn_ggml_type = ed_t,
+            router_ggml_type = DS_GGML_F32,
+            protect_edited = protect_edited,
             requires_imatrix = false,
             includes_mtp_sidecar = true,
             is_hot_swap_lora = false
@@ -572,9 +651,161 @@ ds_plan_export_tier :: (
         trunk_ggml_type = DS_GGML_BF16,
         mtp_ggml_type = DS_GGML_BF16,
         ple_ggml_type = 0,
+        edited_attn_ggml_type = DS_GGML_BF16,
+        router_ggml_type = DS_GGML_BF16,
+        protect_edited = protect_edited,
         requires_imatrix = false,
         includes_mtp_sidecar = true,
         is_hot_swap_lora = true
+    };
+}
+
+ds_plan_export_tier :: (
+    tier: QgTier,
+    imatrix_ready: bool,
+    stage6_mtp_ready: bool
+) -> DsExportPlan #export_c #effects(all) {
+    return ds_plan_protected_export_tier(tier, imatrix_ready, stage6_mtp_ready, false, false); // mutant: equivalent (promote_bf16 is ignored when protect_edited is false)
+}
+
+// Per-tensor `#authority` export decision for `--protect-edited` differential quantization
+// across GGUF v3 and Safetensors (FP8 / NVFP4 / BF16) releases (Issue #1209).
+//   - Diffs `base_sha256` vs `merged_sha256` (both must be valid non-zero 64-hex digests).
+//   - Routers always stay FP (F32 in GGUF, BF16 in Safetensors) and refuse edits.
+//   - Any edited tensor MUST pass `bi_admit_surgical_target` (allowlisted attention only,
+//     bounded rank & relative Frobenius delta).
+//   - When `plan.protect_edited` is enabled, admitted edited attention tensors are promoted
+//     to `DS_GGML_Q8_0` / `DS_GGML_BF16` (GGUF) or unquantized `st_bf16` (NVFP4/FP8),
+//     while untouched MoE experts, PLE, vision, and MTP tensors are copied verbatim.
+ds_plan_tensor_export :: (
+    key: string,
+    format: DsExportFormat,
+    plan: DsExportPlan,
+    base_sha256: string,
+    merged_sha256: string,
+    lora_rank: int,
+    rel_delta: f64,
+    rel_delta_limit: f64,
+    promote_bf16: bool
+) -> DsTensorExportDecision #export_c #effects(all) {
+    if key.count == 0 || format == DsExportFormat.invalid ||
+       plan.status != DsStatus.ok || plan.tier == QgTier.invalid {
+        return DsTensorExportDecision.{status = DsStatus.shape};
+    }
+    if !qg_sha256_valid_nonzero(base_sha256) || !qg_sha256_valid_nonzero(merged_sha256) {
+        return DsTensorExportDecision.{status = DsStatus.bad_base_sha256};
+    }
+
+    edited := !qg_sha256_same_ci(base_sha256, merged_sha256);
+    router := ds_is_router_key(key);
+
+    if router {
+        if edited {
+            return DsTensorExportDecision.{
+                status = DsStatus.edited_target_forbidden,
+                bi_status = BiStatus.target_forbidden,
+                edited = true,
+                is_router = true
+            };
+        }
+        r_prec := ifx format == DsExportFormat.gguf_v3 then DsTensorPrecision.gguf_f32 else DsTensorPrecision.st_bf16;
+        r_type := ifx format == DsExportFormat.gguf_v3 then DS_GGML_F32 else DS_GGML_BF16;
+        return DsTensorExportDecision.{
+            status = DsStatus.ok,
+            bi_status = BiStatus.ok,
+            edited = false,
+            promoted = false,
+            copy_verbatim = true,
+            is_router = true,
+            ggml_type = r_type,
+            precision = r_prec
+        };
+    }
+
+    if edited {
+        bi := bi_admit_surgical_target(key, lora_rank, rel_delta, rel_delta_limit);
+        if bi != BiStatus.ok {
+            return DsTensorExportDecision.{
+                status = DsStatus.edited_target_forbidden,
+                bi_status = bi,
+                edited = true
+            };
+        }
+        if format == DsExportFormat.gguf_v3 {
+            if plan.protect_edited {
+                tgt_type := ifx promote_bf16 || plan.edited_attn_ggml_type == DS_GGML_BF16 then DS_GGML_BF16 else DS_GGML_Q8_0;
+                tgt_prec := ifx tgt_type == DS_GGML_BF16 then DsTensorPrecision.gguf_bf16 else DsTensorPrecision.gguf_q8_0;
+                return DsTensorExportDecision.{
+                    status = DsStatus.ok,
+                    bi_status = BiStatus.ok,
+                    edited = true,
+                    promoted = true,
+                    copy_verbatim = false,
+                    is_router = false,
+                    ggml_type = tgt_type,
+                    precision = tgt_prec
+                };
+            }
+            return DsTensorExportDecision.{
+                status = DsStatus.ok,
+                bi_status = BiStatus.ok,
+                edited = true,
+                promoted = false,
+                copy_verbatim = false,
+                is_router = false,
+                ggml_type = plan.trunk_ggml_type,
+                precision = ds_tier_precision(plan.tier)
+            };
+        }
+        if plan.protect_edited || format == DsExportFormat.safetensors_bf16 {
+            return DsTensorExportDecision.{
+                status = DsStatus.ok,
+                bi_status = BiStatus.ok,
+                edited = true,
+                promoted = format != DsExportFormat.safetensors_bf16,
+                copy_verbatim = false,
+                is_router = false,
+                ggml_type = DS_GGML_BF16,
+                precision = DsTensorPrecision.st_bf16
+            };
+        }
+        st_prec := ifx format == DsExportFormat.safetensors_fp8 then DsTensorPrecision.st_fp8 else DsTensorPrecision.st_nvfp4;
+        return DsTensorExportDecision.{
+            status = DsStatus.ok,
+            bi_status = BiStatus.ok,
+            edited = true,
+            promoted = false,
+            copy_verbatim = false,
+            is_router = false,
+            ggml_type = plan.trunk_ggml_type,
+            precision = st_prec
+        };
+    }
+
+    if format == DsExportFormat.gguf_v3 {
+        return DsTensorExportDecision.{
+            status = DsStatus.ok,
+            bi_status = BiStatus.ok,
+            edited = false,
+            promoted = false,
+            copy_verbatim = true,
+            is_router = false,
+            ggml_type = plan.trunk_ggml_type,
+            precision = ds_tier_precision(plan.tier)
+        };
+    }
+    base_prec := DsTensorPrecision.st_bf16;
+    if format == DsExportFormat.safetensors_fp8 { base_prec = DsTensorPrecision.st_fp8; }
+    else if format == DsExportFormat.safetensors_nvfp4 { base_prec = DsTensorPrecision.st_nvfp4; }
+    return DsTensorExportDecision.{
+        status = DsStatus.ok,
+        bi_status = BiStatus.ok,
+        edited = false,
+        promoted = false,
+        copy_verbatim = true,
+        is_router = false,
+        ggml_type = plan.trunk_ggml_type,
+        precision = base_prec
     };
 }
 
@@ -888,6 +1119,145 @@ ds_plan_export_tier :: (
 
     e_lora := ds_plan_export_tier(QgTier.moe_lora, false, true);
     #assert e_lora.status == DsStatus.ok && e_lora.trunk_ggml_type == DS_GGML_BF16 && e_lora.mtp_ggml_type == DS_GGML_BF16 && e_lora.ple_ggml_type == 0 && !e_lora.requires_imatrix && e_lora.is_hot_swap_lora && e_lora.includes_mtp_sidecar;
+    #assert !e_lora.protect_edited && e_lora.edited_attn_ggml_type == DS_GGML_BF16 && e_lora.router_ggml_type == DS_GGML_BF16;
+}
+
+#test "--protect-edited tiered GGUF v3 & Safetensors export planner and bi_admit_surgical_target guard" {
+    sha_a := "1111111111111111111111111111111111111111111111111111111111111111";
+    sha_b := "2222222222222222222222222222222222222222222222222222222222222222";
+    sha_A := "1111111111111111111111111111111111111111111111111111111111111111";
+    sha_zero := "0000000000000000000000000000000000000000000000000000000000000000";
+
+    // Router key detector covers HF .gate/.router and GGUF .ffn_gate_inp variants.
+    #assert ds_is_router_key("model.layers.0.mlp.gate");
+    #assert ds_is_router_key("model.layers.0.mlp.gate.weight");
+    #assert ds_is_router_key("model.layers.0.mlp.router");
+    #assert ds_is_router_key("model.layers.0.mlp.router.weight");
+    #assert ds_is_router_key("blk.0.ffn_gate_inp");
+    #assert ds_is_router_key("blk.0.ffn_gate_inp.weight");
+    #assert !ds_is_router_key("blk.3.attn_q.weight");
+    #assert !ds_is_router_key("blk.0.ffn_gate_exps.weight");
+
+    // Protected export tier planning across all 5 valid tiers + Q8_0 vs BF16 promotion.
+    #assert ds_plan_protected_export_tier(QgTier.invalid, true, true, true, false).status == DsStatus.shape;
+    #assert ds_plan_protected_export_tier(QgTier.q4_k_m, true, false, true, false).status == DsStatus.stage6_gate_failed;
+    #assert ds_plan_protected_export_tier(QgTier.ud_iq2_xs, false, true, true, false).status == DsStatus.tier_requires_imatrix;
+
+    p_iq2_q8 := ds_plan_protected_export_tier(QgTier.ud_iq2_xs, true, true, true, false);
+    #assert p_iq2_q8.status == DsStatus.ok && p_iq2_q8.protect_edited && p_iq2_q8.trunk_ggml_type == DS_GGML_IQ2_XS &&
+            p_iq2_q8.edited_attn_ggml_type == DS_GGML_Q8_0 && p_iq2_q8.router_ggml_type == DS_GGML_F32 &&
+            p_iq2_q8.mtp_ggml_type == DS_GGML_Q4_0 && p_iq2_q8.ple_ggml_type == DS_GGML_IQ4_NL &&
+            p_iq2_q8.requires_imatrix && p_iq2_q8.includes_mtp_sidecar && !p_iq2_q8.is_hot_swap_lora;
+    p_iq2_bf := ds_plan_protected_export_tier(QgTier.ud_iq2_xs, true, true, true, true);
+    #assert p_iq2_bf.status == DsStatus.ok && p_iq2_bf.edited_attn_ggml_type == DS_GGML_BF16;
+    p_iq2_off := ds_plan_protected_export_tier(QgTier.ud_iq2_xs, true, true, false, true);
+    #assert p_iq2_off.status == DsStatus.ok && !p_iq2_off.protect_edited && p_iq2_off.edited_attn_ggml_type == DS_GGML_IQ2_XS;
+
+    p_q4_q8 := ds_plan_protected_export_tier(QgTier.q4_k_m, false, true, true, false);
+    #assert p_q4_q8.status == DsStatus.ok && p_q4_q8.protect_edited && p_q4_q8.trunk_ggml_type == DS_GGML_Q4_K_M &&
+            p_q4_q8.edited_attn_ggml_type == DS_GGML_Q8_0 && p_q4_q8.router_ggml_type == DS_GGML_F32;
+    p_q4_bf := ds_plan_protected_export_tier(QgTier.q4_k_m, false, true, true, true);
+    #assert p_q4_bf.status == DsStatus.ok && p_q4_bf.edited_attn_ggml_type == DS_GGML_BF16;
+    p_q4_off := ds_plan_protected_export_tier(QgTier.q4_k_m, false, true, false, true);
+    #assert p_q4_off.status == DsStatus.ok && !p_q4_off.protect_edited && p_q4_off.edited_attn_ggml_type == DS_GGML_Q4_K_M;
+
+    p_q6_q8 := ds_plan_protected_export_tier(QgTier.q6_k, false, true, true, false);
+    #assert p_q6_q8.status == DsStatus.ok && p_q6_q8.protect_edited && p_q6_q8.trunk_ggml_type == DS_GGML_Q6_K &&
+            p_q6_q8.edited_attn_ggml_type == DS_GGML_Q8_0 && p_q6_q8.router_ggml_type == DS_GGML_F32;
+    p_q6_bf := ds_plan_protected_export_tier(QgTier.q6_k, false, true, true, true);
+    #assert p_q6_bf.status == DsStatus.ok && p_q6_bf.edited_attn_ggml_type == DS_GGML_BF16;
+    p_q6_off := ds_plan_protected_export_tier(QgTier.q6_k, false, true, false, true);
+    #assert p_q6_off.status == DsStatus.ok && !p_q6_off.protect_edited && p_q6_off.edited_attn_ggml_type == DS_GGML_Q6_K;
+
+    p_q8_q8 := ds_plan_protected_export_tier(QgTier.q8_0, false, true, true, false);
+    #assert p_q8_q8.status == DsStatus.ok && p_q8_q8.edited_attn_ggml_type == DS_GGML_Q8_0 && p_q8_q8.router_ggml_type == DS_GGML_F32;
+    p_q8_bf := ds_plan_protected_export_tier(QgTier.q8_0, false, true, true, true);
+    #assert p_q8_bf.status == DsStatus.ok && p_q8_bf.edited_attn_ggml_type == DS_GGML_BF16;
+    p_q8_off := ds_plan_protected_export_tier(QgTier.q8_0, false, true, false, true);
+    #assert p_q8_off.status == DsStatus.ok && !p_q8_off.protect_edited && p_q8_off.edited_attn_ggml_type == DS_GGML_Q8_0;
+
+    p_lora := ds_plan_protected_export_tier(QgTier.moe_lora, false, true, true, false);
+    #assert p_lora.status == DsStatus.ok && p_lora.protect_edited && p_lora.edited_attn_ggml_type == DS_GGML_BF16 && p_lora.router_ggml_type == DS_GGML_BF16;
+
+    // Input validation & bad SHA-256 refusal.
+    bad_plan_st := DsExportPlan.{status = DsStatus.shape, tier = QgTier.q4_k_m};
+    bad_plan_ti := DsExportPlan.{status = DsStatus.ok, tier = QgTier.invalid};
+    #assert ds_plan_tensor_export("", DsExportFormat.gguf_v3, p_q4_q8, sha_a, sha_b, 32, 0.01, BI_DEFAULT_MAX_REL_DELTA, false).status == DsStatus.shape;
+    #assert ds_plan_tensor_export("blk.3.attn_q.weight", DsExportFormat.invalid, p_q4_q8, sha_a, sha_b, 32, 0.01, BI_DEFAULT_MAX_REL_DELTA, false).status == DsStatus.shape;
+    #assert ds_plan_tensor_export("blk.3.attn_q.weight", DsExportFormat.gguf_v3, bad_plan_st, sha_a, sha_b, 32, 0.01, BI_DEFAULT_MAX_REL_DELTA, false).status == DsStatus.shape;
+    #assert ds_plan_tensor_export("blk.3.attn_q.weight", DsExportFormat.gguf_v3, bad_plan_ti, sha_a, sha_b, 32, 0.01, BI_DEFAULT_MAX_REL_DELTA, false).status == DsStatus.shape;
+    #assert ds_plan_tensor_export("blk.3.attn_q.weight", DsExportFormat.gguf_v3, p_q4_q8, sha_zero, sha_b, 32, 0.01, BI_DEFAULT_MAX_REL_DELTA, false).status == DsStatus.bad_base_sha256;
+    #assert ds_plan_tensor_export("blk.3.attn_q.weight", DsExportFormat.gguf_v3, p_q4_q8, sha_a, "short", 32, 0.01, BI_DEFAULT_MAX_REL_DELTA, false).status == DsStatus.bad_base_sha256;
+
+    // Routers always stay FP (F32 in GGUF, BF16 in Safetensors) and refuse any modification!
+    r_gguf := ds_plan_tensor_export("blk.0.ffn_gate_inp.weight", DsExportFormat.gguf_v3, p_q4_q8, sha_a, sha_A, 32, 0.0, BI_DEFAULT_MAX_REL_DELTA, false);
+    #assert r_gguf.status == DsStatus.ok && r_gguf.bi_status == BiStatus.ok && !r_gguf.edited && !r_gguf.promoted && r_gguf.copy_verbatim && r_gguf.is_router && r_gguf.ggml_type == DS_GGML_F32 && r_gguf.precision == DsTensorPrecision.gguf_f32;
+    r_nv := ds_plan_tensor_export("model.layers.0.mlp.gate.weight", DsExportFormat.safetensors_nvfp4, p_q4_q8, sha_a, sha_a, 32, 0.0, BI_DEFAULT_MAX_REL_DELTA, false);
+    #assert r_nv.status == DsStatus.ok && r_nv.copy_verbatim && r_nv.is_router && r_nv.ggml_type == DS_GGML_BF16 && r_nv.precision == DsTensorPrecision.st_bf16;
+    r_ed := ds_plan_tensor_export("blk.0.ffn_gate_inp.weight", DsExportFormat.gguf_v3, p_q4_q8, sha_a, sha_b, 32, 0.01, BI_DEFAULT_MAX_REL_DELTA, false);
+    #assert r_ed.status == DsStatus.edited_target_forbidden && r_ed.bi_status == BiStatus.target_forbidden && r_ed.edited && r_ed.is_router;
+
+    // Forbidden edited targets (MoE experts, attention gate, PLE, vision, MTP, excessive rel_delta) rejected by bi_admit_surgical_target!
+    ed_exp := ds_plan_tensor_export("blk.0.ffn_gate_exps.weight", DsExportFormat.gguf_v3, p_q4_q8, sha_a, sha_b, 32, 0.01, BI_DEFAULT_MAX_REL_DELTA, false);
+    #assert ed_exp.status == DsStatus.edited_target_forbidden && ed_exp.bi_status == BiStatus.target_forbidden && ed_exp.edited;
+    ed_delta := ds_plan_tensor_export("blk.3.attn_q.weight", DsExportFormat.gguf_v3, p_q4_q8, sha_a, sha_b, 32, 0.06, BI_DEFAULT_MAX_REL_DELTA, false);
+    #assert ed_delta.status == DsStatus.edited_target_forbidden && ed_delta.bi_status == BiStatus.delta_exceeded && ed_delta.edited;
+
+    // Admitted edited attention tensor in GGUF v3:
+    //   - protect_edited=true -> promoted to Q8_0 (or BF16 via promote_bf16 / plan.edited_attn_ggml_type)
+    //   - protect_edited=false -> stays at trunk tier (Q4_K_M / IQ2_XS / Q6_K / Q8_0 / BF16)
+    d_q8 := ds_plan_tensor_export("blk.3.attn_q.weight", DsExportFormat.gguf_v3, p_q4_q8, sha_a, sha_b, 32, 0.0085, BI_DEFAULT_MAX_REL_DELTA, false);
+    #assert d_q8.status == DsStatus.ok && d_q8.bi_status == BiStatus.ok && d_q8.edited && d_q8.promoted && !d_q8.copy_verbatim && !d_q8.is_router && d_q8.ggml_type == DS_GGML_Q8_0 && d_q8.precision == DsTensorPrecision.gguf_q8_0;
+    d_bf1 := ds_plan_tensor_export("blk.3.attn_q.weight", DsExportFormat.gguf_v3, p_q4_q8, sha_a, sha_b, 32, 0.0085, BI_DEFAULT_MAX_REL_DELTA, true);
+    #assert d_bf1.status == DsStatus.ok && d_bf1.promoted && d_bf1.ggml_type == DS_GGML_BF16 && d_bf1.precision == DsTensorPrecision.gguf_bf16;
+    d_bf2 := ds_plan_tensor_export("blk.0.attn_qkv.weight", DsExportFormat.gguf_v3, p_q4_bf, sha_a, sha_b, 32, 0.0085, BI_DEFAULT_MAX_REL_DELTA, false);
+    #assert d_bf2.status == DsStatus.ok && d_bf2.promoted && d_bf2.ggml_type == DS_GGML_BF16 && d_bf2.precision == DsTensorPrecision.gguf_bf16;
+    d_unprot := ds_plan_tensor_export("blk.3.attn_q.weight", DsExportFormat.gguf_v3, p_q4_off, sha_a, sha_b, 32, 0.0085, BI_DEFAULT_MAX_REL_DELTA, false);
+    #assert d_unprot.status == DsStatus.ok && d_unprot.edited && !d_unprot.promoted && !d_unprot.copy_verbatim && !d_unprot.is_router && d_unprot.ggml_type == DS_GGML_Q4_K_M && d_unprot.precision == DsTensorPrecision.gguf_q4_k_m;
+
+    // Admitted edited attention tensor in Safetensors (FP8 / NVFP4 / BF16):
+    s_nv_p := ds_plan_tensor_export("model.language_model.layers.11.self_attn.q_proj", DsExportFormat.safetensors_nvfp4, p_q4_q8, sha_a, sha_b, 32, 0.01, BI_DEFAULT_MAX_REL_DELTA, false);
+    #assert s_nv_p.status == DsStatus.ok && s_nv_p.edited && s_nv_p.promoted && !s_nv_p.copy_verbatim && !s_nv_p.is_router && s_nv_p.ggml_type == DS_GGML_BF16 && s_nv_p.precision == DsTensorPrecision.st_bf16;
+    s_bf_p := ds_plan_tensor_export("model.language_model.layers.11.self_attn.q_proj", DsExportFormat.safetensors_bf16, p_q4_off, sha_a, sha_b, 32, 0.01, BI_DEFAULT_MAX_REL_DELTA, false);
+    #assert s_bf_p.status == DsStatus.ok && s_bf_p.edited && !s_bf_p.promoted && !s_bf_p.copy_verbatim && !s_bf_p.is_router && s_bf_p.ggml_type == DS_GGML_BF16 && s_bf_p.precision == DsTensorPrecision.st_bf16;
+    s_fp8_u := ds_plan_tensor_export("model.language_model.layers.11.self_attn.q_proj", DsExportFormat.safetensors_fp8, p_q4_off, sha_a, sha_b, 32, 0.01, BI_DEFAULT_MAX_REL_DELTA, false);
+    #assert s_fp8_u.status == DsStatus.ok && s_fp8_u.edited && !s_fp8_u.promoted && !s_fp8_u.copy_verbatim && !s_fp8_u.is_router && s_fp8_u.precision == DsTensorPrecision.st_fp8;
+    s_nv_u := ds_plan_tensor_export("model.language_model.layers.11.self_attn.q_proj", DsExportFormat.safetensors_nvfp4, p_q4_off, sha_a, sha_b, 32, 0.01, BI_DEFAULT_MAX_REL_DELTA, false);
+    #assert s_nv_u.status == DsStatus.ok && s_nv_u.edited && !s_nv_u.promoted && !s_nv_u.copy_verbatim && !s_nv_u.is_router && s_nv_u.precision == DsTensorPrecision.st_nvfp4;
+
+    // Untouched MoE experts remain at their base tier (IQ2_XS / Q4_K_M / Q6_K / Q8_0 / BF16 / FP8 / NVFP4) and copy verbatim!
+    u_iq2 := ds_plan_tensor_export("blk.0.ffn_gate_exps.weight", DsExportFormat.gguf_v3, p_iq2_q8, sha_a, sha_a, 32, 0.0, BI_DEFAULT_MAX_REL_DELTA, false);
+    #assert u_iq2.status == DsStatus.ok && !u_iq2.edited && !u_iq2.promoted && u_iq2.copy_verbatim && !u_iq2.is_router && u_iq2.ggml_type == DS_GGML_IQ2_XS && u_iq2.precision == DsTensorPrecision.gguf_iq2_xs;
+    u_q4 := ds_plan_tensor_export("blk.0.ffn_down_exps.weight", DsExportFormat.gguf_v3, p_q4_q8, sha_a, sha_a, 32, 0.0, BI_DEFAULT_MAX_REL_DELTA, false);
+    #assert u_q4.status == DsStatus.ok && u_q4.copy_verbatim && u_q4.ggml_type == DS_GGML_Q4_K_M && u_q4.precision == DsTensorPrecision.gguf_q4_k_m;
+    u_q6 := ds_plan_tensor_export("blk.0.ffn_down_exps.weight", DsExportFormat.gguf_v3, p_q6_q8, sha_a, sha_a, 32, 0.0, BI_DEFAULT_MAX_REL_DELTA, false);
+    #assert u_q6.status == DsStatus.ok && u_q6.copy_verbatim && u_q6.ggml_type == DS_GGML_Q6_K && u_q6.precision == DsTensorPrecision.gguf_q6_k;
+    u_q8 := ds_plan_tensor_export("blk.0.ffn_down_exps.weight", DsExportFormat.gguf_v3, p_q8_q8, sha_a, sha_a, 32, 0.0, BI_DEFAULT_MAX_REL_DELTA, false);
+    #assert u_q8.status == DsStatus.ok && u_q8.copy_verbatim && u_q8.ggml_type == DS_GGML_Q8_0 && u_q8.precision == DsTensorPrecision.gguf_q8_0;
+    u_lora := ds_plan_tensor_export("blk.0.ffn_down_exps.weight", DsExportFormat.gguf_v3, p_lora, sha_a, sha_a, 32, 0.0, BI_DEFAULT_MAX_REL_DELTA, false);
+    #assert u_lora.status == DsStatus.ok && u_lora.copy_verbatim && u_lora.ggml_type == DS_GGML_BF16 && u_lora.precision == DsTensorPrecision.gguf_bf16;
+    u_st_fp8 := ds_plan_tensor_export("model.layers.0.mlp.experts.0.down_proj.weight", DsExportFormat.safetensors_fp8, p_q4_q8, sha_a, sha_a, 32, 0.0, BI_DEFAULT_MAX_REL_DELTA, false);
+    #assert u_st_fp8.status == DsStatus.ok && !u_st_fp8.edited && !u_st_fp8.promoted && u_st_fp8.copy_verbatim && !u_st_fp8.is_router && u_st_fp8.precision == DsTensorPrecision.st_fp8;
+    u_st_nv := ds_plan_tensor_export("model.layers.0.mlp.experts.0.down_proj.weight", DsExportFormat.safetensors_nvfp4, p_q4_q8, sha_a, sha_a, 32, 0.0, BI_DEFAULT_MAX_REL_DELTA, false);
+    #assert u_st_nv.status == DsStatus.ok && u_st_nv.copy_verbatim && u_st_nv.precision == DsTensorPrecision.st_nvfp4;
+    u_st_bf := ds_plan_tensor_export("model.layers.0.mlp.experts.0.down_proj.weight", DsExportFormat.safetensors_bf16, p_q4_q8, sha_a, sha_a, 32, 0.0, BI_DEFAULT_MAX_REL_DELTA, false);
+    #assert u_st_bf.status == DsStatus.ok && u_st_bf.copy_verbatim && u_st_bf.precision == DsTensorPrecision.st_bf16;
+}
+
+#forall "protected export always promotes admitted edited attention to Q8_0/BF16 while copying untouched experts verbatim" tier_idx: 0..<4, bf_flag: 0..<2 {
+    tiers := [4] QgTier.[QgTier.ud_iq2_xs, QgTier.q4_k_m, QgTier.q6_k, QgTier.q8_0];
+    sha_a := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    sha_b := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    promote_bf := bf_flag == 1;
+    pl := ds_plan_protected_export_tier(tiers[tier_idx], true, true, true, promote_bf);
+    #assert pl.status == DsStatus.ok && pl.protect_edited && pl.router_ggml_type == DS_GGML_F32;
+    ed := ds_plan_tensor_export("blk.3.attn_output.weight", DsExportFormat.gguf_v3, pl, sha_a, sha_b, 32, 0.01, BI_DEFAULT_MAX_REL_DELTA, promote_bf);
+    #assert ed.status == DsStatus.ok && ed.edited && ed.promoted && !ed.copy_verbatim;
+    #assert ed.ggml_type == (ifx promote_bf then DS_GGML_BF16 else DS_GGML_Q8_0);
+    ex := ds_plan_tensor_export("blk.3.ffn_gate_exps.weight", DsExportFormat.gguf_v3, pl, sha_a, sha_a, 32, 0.0, BI_DEFAULT_MAX_REL_DELTA, promote_bf);
+    #assert ex.status == DsStatus.ok && !ex.edited && !ex.promoted && ex.copy_verbatim && ex.ggml_type == pl.trunk_ggml_type;
+    rt := ds_plan_tensor_export("blk.3.ffn_gate_inp.weight", DsExportFormat.gguf_v3, pl, sha_a, sha_a, 32, 0.0, BI_DEFAULT_MAX_REL_DELTA, promote_bf);
+    #assert rt.status == DsStatus.ok && rt.is_router && rt.copy_verbatim && rt.ggml_type == DS_GGML_F32;
 }
 
 #forall "4-teacher MOPD domain plans always form an exact probability simplex with non-negative weights" dom_idx: 0..<6, rep_slot: 0..<3, bleed_slot: 0..<3 {
