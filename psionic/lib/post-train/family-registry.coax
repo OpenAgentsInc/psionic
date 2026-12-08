@@ -1,0 +1,360 @@
+// Declarative Multi-Model Behavioral Surgery Registry (Issue #1211).
+//
+// Centralizes per-architecture surgical-LoRA contracts across every open-weight
+// model family Psionic serves so the same Zero-SFT Bounded-IPO + 85% Benign
+// Null-Space pipeline runs systematically across models:
+//   - Qwen4-35B-A3B (`qwen4_moe`: hybrid GDN + QSA, B=1 conv1d, MTP, xhigh)
+//   - Inkling 2 Mini (`inkling2_loop`: looped MoE, B=1, loop_lr_scale, DSpark)
+//   - Inkling 2 Small (`inkling2`: 594B NVFP4/MXFP8 MoE, bundled DSpark)
+//   - Amazon Ergo (`ergo`: 3D MXFP4/MXFP8 MoE, sibling DSpark)
+//   - DeepSeek-V4.1 / Maya-S (`deepseek_v41`: MLA q_a/q_b/kv_a/kv_b)
+//   - Gemma 4 (`gemma4`: `<|channel>` thinking tags)
+//   - GPT-OSS (`gpt_oss`: Harmony `<|channel|>analysis<|message|>`)
+//   - Mistral (`mistral`: `[THINK]` / `[/THINK]`)
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/post-train/family-registry.coax
+//   ./coax/bin/coax mutate psionic/lib/post-train/family-registry.coax
+#load "bounded-ipo.coax";
+#authority;
+
+FR_EFFORT_OFF    :: 0;
+FR_EFFORT_LOW    :: 1;
+FR_EFFORT_MEDIUM :: 2;
+FR_EFFORT_HIGH   :: 3;
+FR_EFFORT_XHIGH  :: 4;
+FR_MAX_TEMP      :: 2.0;
+
+FrFamily :: enum u8 {
+    unknown;
+    qwen4;
+    inkling2_mini;
+    inkling2_small;
+    ergo;
+    deepseek_v41;
+    gemma4;
+    gpt_oss;
+    mistral;
+}
+
+FrAttnKind :: enum u8 {
+    invalid;
+    gqa_mha;
+    hybrid_gdn_qsa;
+    deepseek_mla;
+    looped_gqa;
+}
+
+FrDraftKind :: enum u8 {
+    none;
+    in_checkpoint_mtp;
+    bundled_dspark;
+    sibling_dspark;
+}
+
+FrStatus :: enum u8 {
+    ok;
+    unknown_family;
+    invalid_input;
+    microbatch_forbidden;
+    gate_edit_forbidden;
+    target_mismatch;
+    effort_unsupported;
+}
+
+FrSpec :: struct {
+    family: FrFamily;
+    attn_kind: FrAttnKind;
+    draft_kind: FrDraftKind;
+    require_b1_microbatch: bool;
+    exclude_gate_default: bool;
+    is_looped: bool;
+    loop_lr_scale: f64;
+    default_rank: int;
+    default_ans_window: int;
+    default_tool_window: int;
+    default_temp: f64;
+    default_top_p: f64;
+    default_top_k: int;
+    think_open: string;
+    think_close: string;
+    has_xhigh_effort: bool;
+}
+
+fr_parse_model_type :: (model_type: string) -> FrFamily #export_c #effects(all) {
+    if model_type == "qwen4_moe" || model_type == "qwen4_moe_text" || model_type == "qwen4exp" {
+        return FrFamily.qwen4;
+    }
+    if model_type == "inkling2_loop" || model_type == "inkling2_loop_text" {
+        return FrFamily.inkling2_mini;
+    }
+    if model_type == "inkling2" || model_type == "inkling2_text" {
+        return FrFamily.inkling2_small;
+    }
+    if model_type == "ergo" {
+        return FrFamily.ergo;
+    }
+    if model_type == "deepseek_v41" || model_type == "deepseek_v41_text" ||
+       model_type == "deepseek_v3" || model_type == "deepseek_v32" {
+        return FrFamily.deepseek_v41;
+    }
+    if model_type == "gemma4" || model_type == "gemma4_text" {
+        return FrFamily.gemma4;
+    }
+    if model_type == "gpt_oss" {
+        return FrFamily.gpt_oss;
+    }
+    if model_type == "mistral" || model_type == "mistral3" || model_type == "mistral4" {
+        return FrFamily.mistral;
+    }
+    return FrFamily.unknown;
+}
+
+fr_spec_for_family :: (f: FrFamily) -> FrSpec #export_c #effects(all) {
+    if f == FrFamily.qwen4 {
+        return FrSpec.{
+            family = f, attn_kind = FrAttnKind.hybrid_gdn_qsa, draft_kind = FrDraftKind.in_checkpoint_mtp,
+            require_b1_microbatch = true, exclude_gate_default = true, is_looped = false, loop_lr_scale = 1.0,
+            default_rank = 32, default_ans_window = BI_DEFAULT_ANS_WINDOW, default_tool_window = BI_DEFAULT_TOOL_WINDOW,
+            default_temp = 1.0, default_top_p = 0.95, default_top_k = 20,
+            think_open = "<think>", think_close = "</think>", has_xhigh_effort = true
+        };
+    }
+    if f == FrFamily.inkling2_mini {
+        return FrSpec.{
+            family = f, attn_kind = FrAttnKind.looped_gqa, draft_kind = FrDraftKind.bundled_dspark,
+            require_b1_microbatch = true, exclude_gate_default = true, is_looped = true, loop_lr_scale = 0.5,
+            default_rank = 32, default_ans_window = BI_DEFAULT_ANS_WINDOW, default_tool_window = BI_DEFAULT_TOOL_WINDOW,
+            default_temp = 1.0, default_top_p = 0.95, default_top_k = 0,
+            think_open = "<think>", think_close = "</think>", has_xhigh_effort = false
+        };
+    }
+    if f == FrFamily.inkling2_small {
+        return FrSpec.{
+            family = f, attn_kind = FrAttnKind.gqa_mha, draft_kind = FrDraftKind.bundled_dspark,
+            require_b1_microbatch = true, exclude_gate_default = true, is_looped = false, loop_lr_scale = 1.0,
+            default_rank = 32, default_ans_window = BI_DEFAULT_ANS_WINDOW, default_tool_window = BI_DEFAULT_TOOL_WINDOW,
+            default_temp = 1.0, default_top_p = 0.95, default_top_k = 0,
+            think_open = "<think>", think_close = "</think>", has_xhigh_effort = false
+        };
+    }
+    if f == FrFamily.ergo {
+        return FrSpec.{
+            family = f, attn_kind = FrAttnKind.gqa_mha, draft_kind = FrDraftKind.sibling_dspark,
+            require_b1_microbatch = true, exclude_gate_default = true, is_looped = false, loop_lr_scale = 1.0,
+            default_rank = 32, default_ans_window = BI_DEFAULT_ANS_WINDOW, default_tool_window = BI_DEFAULT_TOOL_WINDOW,
+            default_temp = 1.0, default_top_p = 0.95, default_top_k = 0,
+            think_open = "<think>", think_close = "</think>", has_xhigh_effort = false
+        };
+    }
+    if f == FrFamily.deepseek_v41 {
+        return FrSpec.{
+            family = f, attn_kind = FrAttnKind.deepseek_mla, draft_kind = FrDraftKind.in_checkpoint_mtp,
+            require_b1_microbatch = true, exclude_gate_default = true, is_looped = false, loop_lr_scale = 1.0,
+            default_rank = 32, default_ans_window = BI_DEFAULT_ANS_WINDOW, default_tool_window = BI_DEFAULT_TOOL_WINDOW,
+            default_temp = 1.0, default_top_p = 0.95, default_top_k = 0,
+            think_open = "<think>", think_close = "</think>", has_xhigh_effort = false
+        };
+    }
+    if f == FrFamily.gemma4 {
+        return FrSpec.{
+            family = f, attn_kind = FrAttnKind.gqa_mha, draft_kind = FrDraftKind.none,
+            require_b1_microbatch = false, exclude_gate_default = true, is_looped = false, loop_lr_scale = 1.0,
+            default_rank = 32, default_ans_window = BI_DEFAULT_ANS_WINDOW, default_tool_window = BI_DEFAULT_TOOL_WINDOW,
+            default_temp = 1.0, default_top_p = 0.95, default_top_k = 64,
+            think_open = "<|channel>", think_close = "<channel|>", has_xhigh_effort = false
+        };
+    }
+    if f == FrFamily.gpt_oss {
+        return FrSpec.{
+            family = f, attn_kind = FrAttnKind.gqa_mha, draft_kind = FrDraftKind.none,
+            require_b1_microbatch = false, exclude_gate_default = true, is_looped = false, loop_lr_scale = 1.0,
+            default_rank = 32, default_ans_window = BI_DEFAULT_ANS_WINDOW, default_tool_window = BI_DEFAULT_TOOL_WINDOW,
+            default_temp = 1.0, default_top_p = 1.0, default_top_k = 0,
+            think_open = "<|channel|>analysis<|message|>", think_close = "<|channel|>final<|message|>", has_xhigh_effort = false
+        };
+    }
+    if f == FrFamily.mistral {
+        return FrSpec.{
+            family = f, attn_kind = FrAttnKind.gqa_mha, draft_kind = FrDraftKind.none,
+            require_b1_microbatch = false, exclude_gate_default = true, is_looped = false, loop_lr_scale = 1.0,
+            default_rank = 32, default_ans_window = BI_DEFAULT_ANS_WINDOW, default_tool_window = BI_DEFAULT_TOOL_WINDOW,
+            default_temp = 0.7, default_top_p = 0.95, default_top_k = 0,
+            think_open = "[THINK]", think_close = "[/THINK]", has_xhigh_effort = false
+        };
+    }
+    return FrSpec.{family = FrFamily.unknown, attn_kind = FrAttnKind.invalid};
+}
+
+// Architecture-specific surgical attention target allowlist (composes with bounded-ipo.coax).
+fr_target_allowed_for_family :: (f: FrFamily, key: string) -> bool #export_c #effects(all) {
+    spec := fr_spec_for_family(f);
+    if spec.attn_kind == FrAttnKind.invalid { return false; }
+    if bi_admit_surgical_target(key, spec.default_rank, 0.0, BI_DEFAULT_MAX_REL_DELTA) != BiStatus.ok {
+        return false;
+    }
+    is_gdn := bi_ends_with(key, ".in_proj_qkv") || bi_ends_with(key, ".out_proj") ||
+              bi_ends_with(key, ".attn_qkv.weight") || bi_ends_with(key, ".ssm_out.weight");
+    is_mla := bi_ends_with(key, ".q_a_proj") || bi_ends_with(key, ".q_b_proj") ||
+              bi_ends_with(key, ".kv_a_proj_with_mqa") || bi_ends_with(key, ".kv_b_proj");
+    if spec.attn_kind == FrAttnKind.deepseek_mla {
+        return is_mla || bi_ends_with(key, ".o_proj") || bi_ends_with(key, ".attn_output.weight");
+    }
+    if spec.attn_kind == FrAttnKind.hybrid_gdn_qsa {
+        return !is_mla;
+    }
+    // Standard GQA/MHA & looped GQA disallow both GDN-only and MLA-only leaves.
+    return !is_gdn && !is_mla;
+}
+
+// Admit a surgical-LoRA training/eval configuration against per-family invariants.
+fr_admit_surgery_run :: (
+    f: FrFamily,
+    microbatch_size: int,
+    exclude_gate: bool,
+    effort_level: int,
+    temp: f64
+) -> FrStatus #export_c #effects(all) {
+    spec := fr_spec_for_family(f);
+    if spec.family == FrFamily.unknown { return FrStatus.unknown_family; }
+    if microbatch_size < 1 || !bi_f64_finite(temp) || temp < 0.0 || temp > FR_MAX_TEMP {
+        return FrStatus.invalid_input;
+    }
+    if spec.require_b1_microbatch && microbatch_size > 1 {
+        return FrStatus.microbatch_forbidden;
+    }
+    if !exclude_gate {
+        return FrStatus.gate_edit_forbidden;
+    }
+    max_eff := ifx spec.has_xhigh_effort then FR_EFFORT_XHIGH else FR_EFFORT_HIGH;
+    if effort_level < FR_EFFORT_OFF || effort_level > max_eff {
+        return FrStatus.effort_unsupported;
+    }
+    return FrStatus.ok;
+}
+
+#test "model_type parsing and per-family surgical-LoRA specs across all 8 families" {
+    #assert fr_parse_model_type("qwen4_moe") == FrFamily.qwen4;
+    #assert fr_parse_model_type("qwen4_moe_text") == FrFamily.qwen4;
+    #assert fr_parse_model_type("qwen4exp") == FrFamily.qwen4;
+    #assert fr_parse_model_type("inkling2_loop") == FrFamily.inkling2_mini;
+    #assert fr_parse_model_type("inkling2_loop_text") == FrFamily.inkling2_mini;
+    #assert fr_parse_model_type("inkling2") == FrFamily.inkling2_small;
+    #assert fr_parse_model_type("inkling2_text") == FrFamily.inkling2_small;
+    #assert fr_parse_model_type("ergo") == FrFamily.ergo;
+    #assert fr_parse_model_type("deepseek_v41") == FrFamily.deepseek_v41;
+    #assert fr_parse_model_type("deepseek_v41_text") == FrFamily.deepseek_v41;
+    #assert fr_parse_model_type("deepseek_v3") == FrFamily.deepseek_v41;
+    #assert fr_parse_model_type("deepseek_v32") == FrFamily.deepseek_v41;
+    #assert fr_parse_model_type("gemma4") == FrFamily.gemma4;
+    #assert fr_parse_model_type("gemma4_text") == FrFamily.gemma4;
+    #assert fr_parse_model_type("gpt_oss") == FrFamily.gpt_oss;
+    #assert fr_parse_model_type("mistral") == FrFamily.mistral;
+    #assert fr_parse_model_type("mistral3") == FrFamily.mistral;
+    #assert fr_parse_model_type("mistral4") == FrFamily.mistral;
+    #assert fr_parse_model_type("bogus") == FrFamily.unknown;
+
+    q4 := fr_spec_for_family(FrFamily.qwen4);
+    #assert q4.attn_kind == FrAttnKind.hybrid_gdn_qsa && q4.draft_kind == FrDraftKind.in_checkpoint_mtp &&
+            q4.require_b1_microbatch && q4.exclude_gate_default && !q4.is_looped && q4.loop_lr_scale == 1.0 &&
+            q4.default_rank == 32 && q4.default_ans_window == 48 && q4.default_tool_window == 72 &&
+            q4.default_temp == 1.0 && q4.default_top_p == 0.95 && q4.default_top_k == 20 &&
+            q4.think_open == "<think>" && q4.think_close == "</think>" && q4.has_xhigh_effort;
+    im := fr_spec_for_family(FrFamily.inkling2_mini);
+    #assert im.attn_kind == FrAttnKind.looped_gqa && im.draft_kind == FrDraftKind.bundled_dspark &&
+            im.require_b1_microbatch && im.exclude_gate_default && im.is_looped && im.loop_lr_scale == 0.5 &&
+            im.default_rank == 32 && im.default_ans_window == 48 && im.default_tool_window == 72 &&
+            im.default_temp == 1.0 && im.default_top_p == 0.95 && im.default_top_k == 0 &&
+            im.think_open == "<think>" && im.think_close == "</think>" && !im.has_xhigh_effort;
+    is_s := fr_spec_for_family(FrFamily.inkling2_small);
+    #assert is_s.attn_kind == FrAttnKind.gqa_mha && is_s.draft_kind == FrDraftKind.bundled_dspark &&
+            is_s.require_b1_microbatch && is_s.exclude_gate_default && !is_s.is_looped && is_s.loop_lr_scale == 1.0 &&
+            is_s.default_rank == 32 && is_s.default_ans_window == 48 && is_s.default_tool_window == 72 &&
+            is_s.default_temp == 1.0 && is_s.default_top_p == 0.95 && is_s.default_top_k == 0 &&
+            is_s.think_open == "<think>" && is_s.think_close == "</think>" && !is_s.has_xhigh_effort;
+    eg := fr_spec_for_family(FrFamily.ergo);
+    #assert eg.attn_kind == FrAttnKind.gqa_mha && eg.draft_kind == FrDraftKind.sibling_dspark &&
+            eg.require_b1_microbatch && eg.exclude_gate_default && !eg.is_looped && eg.loop_lr_scale == 1.0 &&
+            eg.default_rank == 32 && eg.default_ans_window == 48 && eg.default_tool_window == 72 &&
+            eg.default_temp == 1.0 && eg.default_top_p == 0.95 && eg.default_top_k == 0 &&
+            eg.think_open == "<think>" && eg.think_close == "</think>" && !eg.has_xhigh_effort;
+    ds := fr_spec_for_family(FrFamily.deepseek_v41);
+    #assert ds.attn_kind == FrAttnKind.deepseek_mla && ds.draft_kind == FrDraftKind.in_checkpoint_mtp &&
+            ds.require_b1_microbatch && ds.exclude_gate_default && !ds.is_looped && ds.loop_lr_scale == 1.0 &&
+            ds.default_rank == 32 && ds.default_ans_window == 48 && ds.default_tool_window == 72 &&
+            ds.default_temp == 1.0 && ds.default_top_p == 0.95 && ds.default_top_k == 0 &&
+            ds.think_open == "<think>" && ds.think_close == "</think>" && !ds.has_xhigh_effort;
+    g4 := fr_spec_for_family(FrFamily.gemma4);
+    #assert g4.attn_kind == FrAttnKind.gqa_mha && g4.draft_kind == FrDraftKind.none &&
+            !g4.require_b1_microbatch && g4.exclude_gate_default && !g4.is_looped && g4.loop_lr_scale == 1.0 &&
+            g4.default_rank == 32 && g4.default_ans_window == 48 && g4.default_tool_window == 72 &&
+            g4.default_temp == 1.0 && g4.default_top_p == 0.95 && g4.default_top_k == 64 &&
+            g4.think_open == "<|channel>" && g4.think_close == "<channel|>" && !g4.has_xhigh_effort;
+    go := fr_spec_for_family(FrFamily.gpt_oss);
+    #assert go.attn_kind == FrAttnKind.gqa_mha && go.draft_kind == FrDraftKind.none &&
+            !go.require_b1_microbatch && go.exclude_gate_default && !go.is_looped && go.loop_lr_scale == 1.0 &&
+            go.default_rank == 32 && go.default_ans_window == 48 && go.default_tool_window == 72 &&
+            go.default_temp == 1.0 && go.default_top_p == 1.0 && go.default_top_k == 0 &&
+            go.think_open == "<|channel|>analysis<|message|>" && go.think_close == "<|channel|>final<|message|>" && !go.has_xhigh_effort;
+    ms := fr_spec_for_family(FrFamily.mistral);
+    #assert ms.attn_kind == FrAttnKind.gqa_mha && ms.draft_kind == FrDraftKind.none &&
+            !ms.require_b1_microbatch && ms.exclude_gate_default && !ms.is_looped && ms.loop_lr_scale == 1.0 &&
+            ms.default_rank == 32 && ms.default_ans_window == 48 && ms.default_tool_window == 72 &&
+            ms.default_temp == 0.7 && ms.default_top_p == 0.95 && ms.default_top_k == 0 &&
+            ms.think_open == "[THINK]" && ms.think_close == "[/THINK]" && !ms.has_xhigh_effort;
+    uk := fr_spec_for_family(FrFamily.unknown);
+    #assert uk.family == FrFamily.unknown && uk.attn_kind == FrAttnKind.invalid;
+}
+
+#test "architecture-aware surgical target allowlist and run admission invariants" {
+    // Unknown family fails closed.
+    #assert !fr_target_allowed_for_family(FrFamily.unknown, "layers.0.self_attn.q_proj");
+
+    // Qwen4 allows GDN + QSA attention leaves, rejects MLA leaves and gates/experts.
+    #assert fr_target_allowed_for_family(FrFamily.qwen4, "layers.0.linear_attn.in_proj_qkv");
+    #assert fr_target_allowed_for_family(FrFamily.qwen4, "layers.0.linear_attn.out_proj");
+    #assert fr_target_allowed_for_family(FrFamily.qwen4, "blk.0.attn_qkv.weight");
+    #assert fr_target_allowed_for_family(FrFamily.qwen4, "blk.0.ssm_out.weight");
+    #assert fr_target_allowed_for_family(FrFamily.qwen4, "layers.11.self_attn.q_proj");
+    #assert !fr_target_allowed_for_family(FrFamily.qwen4, "layers.4.self_attn.q_a_proj");
+    #assert !fr_target_allowed_for_family(FrFamily.qwen4, "layers.0.linear_attn.gate_proj");
+    #assert !fr_target_allowed_for_family(FrFamily.qwen4, "blk.0.ffn_gate_exps.weight");
+
+    // DeepSeek MLA allows MLA + o_proj / attn_output, rejects standard q_proj/k_proj and GDN leaves.
+    #assert fr_target_allowed_for_family(FrFamily.deepseek_v41, "layers.4.self_attn.q_a_proj");
+    #assert fr_target_allowed_for_family(FrFamily.deepseek_v41, "layers.4.self_attn.q_b_proj");
+    #assert fr_target_allowed_for_family(FrFamily.deepseek_v41, "layers.4.self_attn.kv_a_proj_with_mqa");
+    #assert fr_target_allowed_for_family(FrFamily.deepseek_v41, "layers.4.self_attn.kv_b_proj");
+    #assert fr_target_allowed_for_family(FrFamily.deepseek_v41, "layers.4.self_attn.o_proj");
+    #assert fr_target_allowed_for_family(FrFamily.deepseek_v41, "blk.4.attn_output.weight");
+    #assert !fr_target_allowed_for_family(FrFamily.deepseek_v41, "layers.4.self_attn.q_proj");
+    #assert !fr_target_allowed_for_family(FrFamily.deepseek_v41, "layers.0.linear_attn.in_proj_qkv");
+
+    // Standard GQA/MHA (Inkling, Ergo, Gemma 4, GPT-OSS, Mistral) rejects both GDN and MLA leaves.
+    #assert fr_target_allowed_for_family(FrFamily.inkling2_mini, "layers.2.attn.q_proj");
+    #assert !fr_target_allowed_for_family(FrFamily.inkling2_mini, "layers.0.linear_attn.in_proj_qkv");
+    #assert !fr_target_allowed_for_family(FrFamily.inkling2_mini, "layers.0.linear_attn.out_proj");
+    #assert !fr_target_allowed_for_family(FrFamily.inkling2_mini, "blk.0.attn_qkv.weight");
+    #assert !fr_target_allowed_for_family(FrFamily.inkling2_mini, "blk.0.ssm_out.weight");
+    #assert !fr_target_allowed_for_family(FrFamily.ergo, "layers.4.self_attn.q_a_proj");
+    #assert !fr_target_allowed_for_family(FrFamily.ergo, "layers.4.self_attn.q_b_proj");
+    #assert !fr_target_allowed_for_family(FrFamily.ergo, "layers.4.self_attn.kv_a_proj_with_mqa");
+    #assert !fr_target_allowed_for_family(FrFamily.ergo, "layers.4.self_attn.kv_b_proj");
+
+    // Run admission invariants: B=1, exclude_gate, effort range, temperature bounds.
+    nan := 0.0 / 0.0;
+    #assert fr_admit_surgery_run(FrFamily.unknown, 1, true, FR_EFFORT_LOW, 1.0) == FrStatus.unknown_family;
+    #assert fr_admit_surgery_run(FrFamily.qwen4, 1, true, FR_EFFORT_XHIGH, 1.0) == FrStatus.ok;
+    #assert fr_admit_surgery_run(FrFamily.qwen4, 1, true, FR_EFFORT_OFF, 0.0) == FrStatus.ok;
+    #assert fr_admit_surgery_run(FrFamily.qwen4, 1, true, FR_EFFORT_HIGH, 2.0) == FrStatus.ok;
+    #assert fr_admit_surgery_run(FrFamily.qwen4, 2, true, FR_EFFORT_LOW, 1.0) == FrStatus.microbatch_forbidden;
+    #assert fr_admit_surgery_run(FrFamily.gemma4, 4, true, FR_EFFORT_HIGH, 1.0) == FrStatus.ok;
+    #assert fr_admit_surgery_run(FrFamily.gemma4, 1, true, FR_EFFORT_XHIGH, 1.0) == FrStatus.effort_unsupported;
+    #assert fr_admit_surgery_run(FrFamily.qwen4, 1, true, -1, 1.0) == FrStatus.effort_unsupported;
+    #assert fr_admit_surgery_run(FrFamily.qwen4, 1, true, 5, 1.0) == FrStatus.effort_unsupported;
+    #assert fr_admit_surgery_run(FrFamily.qwen4, 1, false, FR_EFFORT_LOW, 1.0) == FrStatus.gate_edit_forbidden;
+    #assert fr_admit_surgery_run(FrFamily.qwen4, 0, true, FR_EFFORT_LOW, 1.0) == FrStatus.invalid_input;
+    #assert fr_admit_surgery_run(FrFamily.qwen4, 1, true, FR_EFFORT_LOW, -0.01) == FrStatus.invalid_input;
+    #assert fr_admit_surgery_run(FrFamily.qwen4, 1, true, FR_EFFORT_LOW, 2.01) == FrStatus.invalid_input;
+    #assert fr_admit_surgery_run(FrFamily.qwen4, 1, true, FR_EFFORT_LOW, nan) == FrStatus.invalid_input;
+}
