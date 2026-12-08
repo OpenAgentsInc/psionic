@@ -1522,6 +1522,125 @@ static int test_lora_split_fusion_and_3d_moe(const char *tmpdir) {
     return 0;
 }
 
+/* Verify Spellbreaker-style PEFT Safetensors attention-only LoRA loading (`Issue #1205`):
+   - `base_model.model.model.language_model.layers.0.linear_attn.in_proj_qkv.lora_{A,B}.weight`
+     folds cleanly into slot 0 of fused `blk.0.attn_qkv_gate.weight` (leaving `attn_gate` untouched).
+   - `base_model.model.model.language_model.layers.0.linear_attn.out_proj.lora_{A,B}.weight`
+     binds directly to `blk.0.ssm_out.weight` with default scale `1.0` (`alpha == 0 -> r`). */
+static int test_spellbreaker_safetensors_attention_lora(const char *tmpdir) {
+    char base_path[1024], st_path[1024], err[512];
+    snprintf(base_path, sizeof base_path, "%s/sb_base.gguf", tmpdir);
+    snprintf(st_path, sizeof st_path, "%s/adapter_model.safetensors", tmpdir);
+
+    SynModelCfg cfg = default_syn_cfg();
+    cfg.use_split_tensors = 0;
+    ByteBuf bkv;
+    uint64_t bnkv = 0;
+    SynTensor *bt = (SynTensor *)calloc(256, sizeof(SynTensor));
+    CHECK(bt != NULL);
+    size_t bnt = build_syn_model(&cfg, &bkv, &bnkv, bt, NULL, NULL, 0);
+    CHECK(write_gguf_file(base_path, 3, bnkv, &bkv, bt, bnt, 0) == 0);
+    bb_free(&bkv);
+    free(bt);
+
+    Qwen4GGUF base;
+    CHECK(qwen4_gguf_open(base_path, &base, err, sizeof err) == 0);
+    CHECK(base.layers[0].attn_qkv_gate.present && !base.layers[0].attn_qkv.present);
+    CHECK(base.layers[0].ssm_out.present);
+
+    const int r = 4;
+    const int d_in = (int)base.hp.n_embd;               /* 256 */
+    const int ssm_inner = (int)base.hp.ssm_inner_size;  /* 256 */
+    const int conv_dim = ssm_inner + 2 * (int)base.hp.ssm_group_count * (int)base.hp.ssm_state_size; /* 512 */
+    const int total_qkvg = conv_dim + ssm_inner;        /* 768 */
+
+    float *qkv_a = (float *)calloc((size_t)r * (size_t)d_in, sizeof(float));
+    float *qkv_b = (float *)calloc((size_t)conv_dim * (size_t)r, sizeof(float));
+    float *out_a = (float *)calloc((size_t)r * (size_t)ssm_inner, sizeof(float));
+    float *out_b = (float *)calloc((size_t)d_in * (size_t)r, sizeof(float));
+    CHECK(qkv_a && qkv_b && out_a && out_b);
+
+    for (int i = 0; i < r * d_in; i++) qkv_a[i] = ((i % 9) - 4) * 0.03f;
+    for (int i = 0; i < conv_dim * r; i++) qkv_b[i] = ((i % 7) - 3) * 0.02f;
+    for (int i = 0; i < r * ssm_inner; i++) out_a[i] = ((i % 5) - 2) * 0.04f;
+    for (int i = 0; i < d_in * r; i++) out_b[i] = ((i % 11) - 5) * 0.015f;
+
+    uint64_t b0 = (uint64_t)r * (uint64_t)d_in * 4u;
+    uint64_t b1 = (uint64_t)conv_dim * (uint64_t)r * 4u;
+    uint64_t b2 = (uint64_t)r * (uint64_t)ssm_inner * 4u;
+    uint64_t b3 = (uint64_t)d_in * (uint64_t)r * 4u;
+    uint64_t o0 = 0, o1 = b0, o2 = o1 + b1, o3 = o2 + b2, o4 = o3 + b3;
+
+    char hdr[2048];
+    int hlen = snprintf(hdr, sizeof hdr,
+        "{\"__metadata__\":{\"format\":\"pt\"},"
+        "\"base_model.model.model.language_model.layers.0.linear_attn.in_proj_qkv.lora_A.weight\":"
+        "{\"dtype\":\"F32\",\"shape\":[%d,%d],\"data_offsets\":[%llu,%llu]},"
+        "\"base_model.model.model.language_model.layers.0.linear_attn.in_proj_qkv.lora_B.weight\":"
+        "{\"dtype\":\"F32\",\"shape\":[%d,%d],\"data_offsets\":[%llu,%llu]},"
+        "\"base_model.model.model.language_model.layers.0.linear_attn.out_proj.lora_A.weight\":"
+        "{\"dtype\":\"F32\",\"shape\":[%d,%d],\"data_offsets\":[%llu,%llu]},"
+        "\"base_model.model.model.language_model.layers.0.linear_attn.out_proj.lora_B.weight\":"
+        "{\"dtype\":\"F32\",\"shape\":[%d,%d],\"data_offsets\":[%llu,%llu]}}",
+        r, d_in, (unsigned long long)o0, (unsigned long long)o1,
+        conv_dim, r, (unsigned long long)o1, (unsigned long long)o2,
+        r, ssm_inner, (unsigned long long)o2, (unsigned long long)o3,
+        d_in, r, (unsigned long long)o3, (unsigned long long)o4);
+    CHECK(hlen > 0 && hlen < (int)sizeof hdr);
+
+    FILE *fp = fopen(st_path, "wb");
+    CHECK(fp != NULL);
+    uint64_t hlen_u64 = (uint64_t)hlen;
+    CHECK(fwrite(&hlen_u64, 8, 1, fp) == 1);
+    CHECK(fwrite(hdr, 1, (size_t)hlen, fp) == (size_t)hlen);
+    CHECK(fwrite(qkv_a, 1, (size_t)b0, fp) == (size_t)b0);
+    CHECK(fwrite(qkv_b, 1, (size_t)b1, fp) == (size_t)b1);
+    CHECK(fwrite(out_a, 1, (size_t)b2, fp) == (size_t)b2);
+    CHECK(fwrite(out_b, 1, (size_t)b3, fp) == (size_t)b3);
+    fclose(fp);
+
+    Qwen4LoraAdapter ad;
+    CHECK(qwen4_lora_load_file(st_path, 1.0f, &base, &ad, err, sizeof err) == 0);
+    CHECK(ad.n_pairs == 2);
+
+    const Qwen4LoraPair *p_qkvg = NULL, *p_out = NULL;
+    for (int i = 0; i < ad.n_pairs; i++) {
+        if (strcmp(ad.pairs[i].target_name, "blk.0.attn_qkv_gate.weight") == 0) p_qkvg = &ad.pairs[i];
+        if (strcmp(ad.pairs[i].target_name, "blk.0.ssm_out.weight") == 0) p_out = &ad.pairs[i];
+    }
+    CHECK(p_qkvg != NULL && p_out != NULL);
+    CHECK(p_qkvg->ndims == 2 && p_qkvg->in_dim == d_in && p_qkvg->out_dim == total_qkvg && p_qkvg->rank == r);
+    CHECK(p_out->ndims == 2 && p_out->in_dim == ssm_inner && p_out->out_dim == d_in && p_out->rank == r);
+
+    /* Verify slot 0 (`[0..conv_dim)`) matches `qkv_b @ (qkv_a @ x)` and slot 1 (`attn_gate`) is exact 0.0! */
+    float x_in[256];
+    for (int i = 0; i < d_in; i++) x_in[i] = ((i % 13) - 6) * 0.1f;
+    float u_pad[64] = {0};
+    for (int k = 0; k < p_qkvg->rank_pad; k++) {
+        float acc = 0.0f;
+        for (int j = 0; j < d_in; j++) acc += p_qkvg->a_pad[k * d_in + j] * x_in[j];
+        u_pad[k] = acc;
+    }
+    for (int o = 0; o < total_qkvg; o++) {
+        float got = 0.0f;
+        for (int k = 0; k < p_qkvg->rank_pad; k++) got += p_qkvg->b_pad[o * p_qkvg->rank_pad + k] * u_pad[k];
+        float want = 0.0f;
+        if (o < conv_dim) {
+            for (int k = 0; k < r; k++) {
+                float u = 0.0f;
+                for (int j = 0; j < d_in; j++) u += qkv_a[k * d_in + j] * x_in[j];
+                want += qkv_b[o * r + k] * u;
+            }
+        }
+        CHECK_NEAR(got, want, 1e-5);
+    }
+
+    free(qkv_a); free(qkv_b); free(out_a); free(out_b);
+    qwen4_lora_free(&ad);
+    qwen4_gguf_close(&base);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *headers_dir = getenv("QWEN4_REAL_HEADERS_DIR");
     const char *models_dir = getenv("QWEN4_REAL_MODELS_DIR");
@@ -1539,6 +1658,7 @@ int main(int argc, char **argv) {
     if (rc == 0) rc = test_synthetic_ple_and_splits(tmpdir);
     if (rc == 0) rc = test_refusals(tmpdir);
     if (rc == 0) rc = test_lora_split_fusion_and_3d_moe(tmpdir);
+    if (rc == 0) rc = test_spellbreaker_safetensors_attention_lora(tmpdir);
     if (rc == 0 && headers_dir && headers_dir[0]) {
         rc = test_real_headers_and_models(headers_dir, models_dir);
     }

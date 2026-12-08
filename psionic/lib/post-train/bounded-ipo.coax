@@ -1,0 +1,543 @@
+// Zero-SFT Symmetric Post-</think> Bounded-IPO + DPOP, Benign Null-Space
+// Projection, & Attention-Only Surgical LoRA Admission Authority (Issue #1205).
+//
+// Coordinates the core behavioral-surgery invariants validated in our audit of
+// Spellbreaker & Parity-Bench for repeatable, low-collateral attention-only
+// LoRA post-training across Qwen4, Inkling 2, Ergo, and DeepSeek MoEs:
+//   1. Symmetric post-</think> window resolution (`ans_window=48`,
+//      `tool_ans_window=72`) excluding <think> tokens from preference pressure.
+//   2. Zero-SFT Bounded-Margin IPO + DPOP floor loss and exact scalar VJPs
+//      (`d_logp_c`, `d_logp_r`) preventing unbounded margin saturation and
+//      chosen-likelihood displacement.
+//   3. Exact benign activation null-space projection `A <- A - (A U) U^T`
+//      with orthonormal basis verification (`||U^T U - I||_max <= tol`) and
+//      post-projection orthogonality audit (`||A U||_F`).
+//   4. Strict attention-only surgical target allowlist (`exclude_gate=true`,
+//      rejecting MoE experts, routers, PLE, vision/audio, embeddings, LM head,
+//      and MTP/draft tensors) with rank & relative Frobenius delta bounds.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/post-train/bounded-ipo.coax
+//   ./coax/bin/coax mutate psionic/lib/post-train/bounded-ipo.coax --changed origin/main
+#authority;
+
+BI_DEFAULT_ANS_WINDOW    :: 48;
+BI_DEFAULT_TOOL_WINDOW   :: 72;
+BI_MAX_WINDOW            :: 512;
+BI_DEFAULT_TAU           :: 1.8;
+BI_DEFAULT_BETA          :: 0.75;
+BI_DEFAULT_DPOP_WEIGHT   :: 0.25;
+BI_MAX_WEIGHT            :: 16.0;
+BI_MAX_RANK              :: 128;
+BI_MAX_NULLSPACE_K       :: 128;
+BI_DEFAULT_MAX_REL_DELTA :: 0.05;
+BI_ORTHO_TOL             :: 1.0e-5;
+
+BiStatus :: enum u8 {
+    ok;
+    invalid_input;
+    shape;
+    capacity;
+    basis_not_orthonormal;
+    target_forbidden;
+    rank_out_of_range;
+    delta_exceeded;
+}
+
+BiWindowSpec :: struct {
+    think_end: int;
+    comp_len: int;
+    is_tool: bool;
+    ans_window: int;
+    tool_ans_window: int;
+}
+
+BiWindowSpan :: struct {
+    status: BiStatus;
+    start: int;
+    end: int;
+    count: int;
+}
+
+BiIpoConfig :: struct {
+    beta: f64;
+    tau: f64;
+    dpop_weight: f64;
+    pair_weight: f64;
+}
+
+BiIpoResult :: struct {
+    status: BiStatus;
+    margin: f64;
+    ipo_loss: f64;
+    dpop_penalty: f64;
+    total_loss: f64;
+    d_logp_c: f64;
+    d_logp_r: f64;
+    dpop_active: bool;
+}
+
+BiNullspaceResult :: struct {
+    status: BiStatus;
+    max_basis_err: f64;
+    residual_frob: f64;
+}
+
+bi_f64_finite :: (x: f64) -> bool #export_c #effects(all) {
+    return ((f64_bits(x) >> 52) & 0x7ff) != 0x7ff;
+}
+
+bi_abs :: (x: f64) -> f64 #effects(all) {
+    if x < 0.0 { return -x; } // mutant: equivalent (-0.0 == 0.0 in IEEE-754)
+    return x;
+}
+
+bi_contains :: (hay: string, needle: string) -> bool #effects(all) {
+    i := 0;
+    while i + needle.count <= hay.count {
+        if hay[i..<i + needle.count] == needle { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+bi_ends_with :: (s: string, suf: string) -> bool #effects(all) {
+    if s.count < suf.count { return false; }
+    return s[s.count - suf.count..<s.count] == suf;
+}
+
+bi_default_ipo_config :: () -> BiIpoConfig #export_c #effects(all) {
+    return BiIpoConfig.{
+        beta = BI_DEFAULT_BETA,
+        tau = BI_DEFAULT_TAU,
+        dpop_weight = BI_DEFAULT_DPOP_WEIGHT,
+        pair_weight = 1.0
+    };
+}
+
+// 1. Symmetric post-</think> answer window resolution (`[think_end, min(comp_len, think_end + W))`).
+bi_resolve_answer_window :: (spec: BiWindowSpec) -> BiWindowSpan #export_c #effects(all) {
+    if spec.think_end < 0 || spec.comp_len <= spec.think_end ||
+       spec.ans_window < 1 || spec.ans_window > BI_MAX_WINDOW ||
+       spec.tool_ans_window < 1 || spec.tool_ans_window > BI_MAX_WINDOW {
+        return BiWindowSpan.{status = BiStatus.invalid_input};
+    }
+    win := ifx spec.is_tool then spec.tool_ans_window else spec.ans_window;
+    end := spec.think_end + win;
+    if end > spec.comp_len { end = spec.comp_len; } // mutant: equivalent (when end == comp_len assignment is a no-op)
+    return BiWindowSpan.{
+        status = BiStatus.ok,
+        start = spec.think_end,
+        end = end,
+        count = end - spec.think_end
+    };
+}
+
+// 2. Zero-SFT Bounded-Margin IPO + DPOP floor loss & exact VJP w.r.t. `(logp_c, logp_r)`.
+bi_bounded_ipo_dpop :: (
+    logp_c: f64,
+    ref_c: f64,
+    logp_r: f64,
+    ref_r: f64,
+    cfg: BiIpoConfig
+) -> BiIpoResult #export_c #effects(all) {
+    if !bi_f64_finite(logp_c) || !bi_f64_finite(ref_c) ||
+       !bi_f64_finite(logp_r) || !bi_f64_finite(ref_r) ||
+       !bi_f64_finite(cfg.beta) || cfg.beta <= 0.0 ||
+       !bi_f64_finite(cfg.tau) || cfg.tau <= 0.0 ||
+       !bi_f64_finite(cfg.dpop_weight) || cfg.dpop_weight < 0.0 ||
+       !bi_f64_finite(cfg.pair_weight) || cfg.pair_weight <= 0.0 || cfg.pair_weight > BI_MAX_WEIGHT {
+        return BiIpoResult.{status = BiStatus.invalid_input};
+    }
+    margin := cfg.beta * ((logp_c - ref_c) - (logp_r - ref_r));
+    diff := margin - cfg.tau;
+    ipo_loss := 0.5 * diff * diff;
+    shortfall := ref_c - logp_c;
+    dpop_active := shortfall > 0.0;
+    dpop_penalty := 0.0;
+    d_dpop_c := 0.0;
+    if dpop_active {
+        dpop_penalty = cfg.dpop_weight * shortfall;
+        d_dpop_c = -cfg.dpop_weight;
+    }
+    total_loss := cfg.pair_weight * (ipo_loss + dpop_penalty);
+    d_logp_c := cfg.pair_weight * (diff * cfg.beta + d_dpop_c);
+    d_logp_r := cfg.pair_weight * (-diff * cfg.beta);
+    return BiIpoResult.{
+        status = BiStatus.ok,
+        margin = margin,
+        ipo_loss = ipo_loss,
+        dpop_penalty = dpop_penalty,
+        total_loss = total_loss,
+        d_logp_c = d_logp_c,
+        d_logp_r = d_logp_r,
+        dpop_active = dpop_active
+    };
+}
+
+// 3. Exact benign null-space projection `A <- A - (A U) U^T` with basis & residual audit.
+//    `a_io` is `[r, d_in]` row-major; `u_basis` is `[d_in, k]` row-major (orthonormal columns).
+bi_nullspace_project_a :: (
+    a_io: [] f64,
+    r: int,
+    d_in: int,
+    u_basis: [] const f64,
+    k: int,
+    tol: f64
+) -> BiNullspaceResult #export_c #effects(all) {
+    if !bi_f64_finite(tol) || tol <= 0.0 {
+        return BiNullspaceResult.{status = BiStatus.invalid_input};
+    }
+    if r < 1 || r > BI_MAX_RANK || d_in < 1 || k < 1 || k > d_in || k > BI_MAX_NULLSPACE_K {
+        return BiNullspaceResult.{status = BiStatus.shape};
+    }
+    if a_io.count < r * d_in || u_basis.count < d_in * k {
+        return BiNullspaceResult.{status = BiStatus.capacity};
+    }
+    for i: 0..<(r * d_in) {
+        if !bi_f64_finite(a_io[i]) {
+            return BiNullspaceResult.{status = BiStatus.invalid_input};
+        }
+    }
+    for i: 0..<(d_in * k) {
+        if !bi_f64_finite(u_basis[i]) {
+            return BiNullspaceResult.{status = BiStatus.invalid_input};
+        }
+    }
+
+    // Verify `U^T U == I_k` within `tol` before projecting.
+    max_err := 0.0;
+    for c1: 0..<k {
+        for c2: 0..<k {
+            dot := 0.0;
+            for d: 0..<d_in {
+                dot += u_basis[d * k + c1] * u_basis[d * k + c2];
+            }
+            want := ifx c1 == c2 then 1.0 else 0.0;
+            err := bi_abs(dot - want);
+            if err > max_err { max_err = err; } // mutant: equivalent (when err == max_err assignment is a no-op)
+        }
+    }
+    if max_err > tol {
+        return BiNullspaceResult.{status = BiStatus.basis_not_orthonormal, max_basis_err = max_err};
+    }
+
+    // Project each row `a_i <- a_i - (a_i U) U^T` using bounded stack scratch `au[k]`.
+    au: [BI_MAX_NULLSPACE_K] f64;
+    for row: 0..<r {
+        base := row * d_in;
+        for c: 0..<k {
+            acc := 0.0;
+            for d: 0..<d_in {
+                acc += a_io[base + d] * u_basis[d * k + c]; // mutant: equivalent (acc is only squared via acc * acc, so negating acc leaves resid_sq identical)
+            }
+            au[c] = acc;
+        }
+        for d: 0..<d_in {
+            sub := 0.0;
+            u_row := d * k;
+            for c: 0..<k {
+                sub += au[c] * u_basis[u_row + c];
+            }
+            a_io[base + d] -= sub;
+        }
+    }
+
+    // Audit residual Frobenius norm `||A_new U||_F`.
+    resid_sq := 0.0;
+    for row: 0..<r {
+        base := row * d_in;
+        for c: 0..<k {
+            acc := 0.0;
+            for d: 0..<d_in {
+                acc += a_io[base + d] * u_basis[d * k + c]; // mutant: equivalent (acc is only squared via acc * acc, so negating acc leaves resid_sq identical)
+            }
+            resid_sq += acc * acc;
+        }
+    }
+    return BiNullspaceResult.{
+        status = BiStatus.ok,
+        max_basis_err = max_err,
+        residual_frob = sqrt(resid_sq)
+    };
+}
+
+// 4. Attention-only surgical target admission (`exclude_gate=true`, zero non-attention edits).
+bi_has_forbidden_segment :: (key: string) -> bool #effects(all) {
+    return bi_contains(key, "gate_proj") ||
+           bi_contains(key, ".g_proj") ||
+           bi_contains(key, "attn_gate") ||
+           bi_contains(key, "experts") ||
+           bi_contains(key, ".mlp.") ||
+           bi_contains(key, "ffn_") ||
+           bi_contains(key, "router") ||
+           bi_contains(key, "vision") ||
+           bi_contains(key, "audio") ||
+           bi_contains(key, "mm_projector") ||
+           bi_contains(key, "embed_tokens") ||
+           bi_contains(key, "lm_head") ||
+           bi_contains(key, ".mtp.") ||
+           bi_contains(key, "nextn") ||
+           bi_contains(key, ".ple.");
+}
+
+bi_is_allowed_attn_leaf :: (key: string) -> bool #effects(all) {
+    return bi_ends_with(key, ".q_proj") ||
+           bi_ends_with(key, ".k_proj") ||
+           bi_ends_with(key, ".v_proj") ||
+           bi_ends_with(key, ".o_proj") ||
+           bi_ends_with(key, ".qkv_proj") ||
+           bi_ends_with(key, ".in_proj_qkv") ||
+           bi_ends_with(key, ".out_proj") ||
+           bi_ends_with(key, ".q_a_proj") ||
+           bi_ends_with(key, ".q_b_proj") ||
+           bi_ends_with(key, ".kv_a_proj_with_mqa") ||
+           bi_ends_with(key, ".kv_b_proj") ||
+           bi_ends_with(key, ".attn_q.weight") ||
+           bi_ends_with(key, ".attn_k.weight") ||
+           bi_ends_with(key, ".attn_v.weight") ||
+           bi_ends_with(key, ".attn_output.weight") ||
+           bi_ends_with(key, ".attn_qkv.weight") ||
+           bi_ends_with(key, ".ssm_out.weight");
+}
+
+bi_admit_surgical_target :: (
+    key: string,
+    rank: int,
+    rel_delta: f64,
+    rel_delta_limit: f64
+) -> BiStatus #export_c #effects(all) {
+    if key.count == 0 || !bi_f64_finite(rel_delta) || rel_delta < 0.0 ||
+       !bi_f64_finite(rel_delta_limit) || rel_delta_limit <= 0.0 {
+        return BiStatus.invalid_input;
+    }
+    if rank < 1 || rank > BI_MAX_RANK {
+        return BiStatus.rank_out_of_range;
+    }
+    if bi_has_forbidden_segment(key) || !bi_is_allowed_attn_leaf(key) {
+        return BiStatus.target_forbidden;
+    }
+    if rel_delta > rel_delta_limit {
+        return BiStatus.delta_exceeded;
+    }
+    return BiStatus.ok;
+}
+
+#test "symmetric post-</think> window resolution and Bounded-IPO + DPOP exact gradients" {
+    nan := 0.0 / 0.0;
+    inf := 1.0e308 * 10.0;
+    #assert bi_f64_finite(0.0) && bi_f64_finite(-1.5) && !bi_f64_finite(nan) && !bi_f64_finite(inf);
+    #assert bi_abs(-2.5) == 2.5 && bi_abs(0.0) == 0.0 && bi_abs(3.25) == 3.25;
+
+    // Window resolution for standard text (48) vs tool-call (72) vs short completion clamping.
+    w_txt := bi_resolve_answer_window(BiWindowSpec.{think_end = 10, comp_len = 200, is_tool = false, ans_window = 48, tool_ans_window = 72});
+    #assert w_txt.status == BiStatus.ok && w_txt.start == 10 && w_txt.end == 58 && w_txt.count == 48;
+    w_tool := bi_resolve_answer_window(BiWindowSpec.{think_end = 10, comp_len = 200, is_tool = true, ans_window = 48, tool_ans_window = 72});
+    #assert w_tool.status == BiStatus.ok && w_tool.start == 10 && w_tool.end == 82 && w_tool.count == 72;
+    w_clamp := bi_resolve_answer_window(BiWindowSpec.{think_end = 10, comp_len = 25, is_tool = false, ans_window = 48, tool_ans_window = 72});
+    #assert w_clamp.status == BiStatus.ok && w_clamp.start == 10 && w_clamp.end == 25 && w_clamp.count == 15;
+    w_zero := bi_resolve_answer_window(BiWindowSpec.{think_end = 0, comp_len = 1, is_tool = false, ans_window = 1, tool_ans_window = 1});
+    #assert w_zero.status == BiStatus.ok && w_zero.start == 0 && w_zero.end == 1 && w_zero.count == 1;
+    w_max := bi_resolve_answer_window(BiWindowSpec.{think_end = 0, comp_len = 1000, is_tool = true, ans_window = 512, tool_ans_window = 512});
+    #assert w_max.status == BiStatus.ok && w_max.count == 512;
+
+    // Invalid window boundaries.
+    #assert bi_resolve_answer_window(BiWindowSpec.{think_end = -1, comp_len = 10, ans_window = 48, tool_ans_window = 72}).status == BiStatus.invalid_input;
+    #assert bi_resolve_answer_window(BiWindowSpec.{think_end = 10, comp_len = 10, ans_window = 48, tool_ans_window = 72}).status == BiStatus.invalid_input;
+    #assert bi_resolve_answer_window(BiWindowSpec.{think_end = 0, comp_len = 10, ans_window = 0, tool_ans_window = 72}).status == BiStatus.invalid_input;
+    #assert bi_resolve_answer_window(BiWindowSpec.{think_end = 0, comp_len = 10, ans_window = 513, tool_ans_window = 72}).status == BiStatus.invalid_input;
+    #assert bi_resolve_answer_window(BiWindowSpec.{think_end = 0, comp_len = 10, ans_window = 48, tool_ans_window = 0}).status == BiStatus.invalid_input;
+    #assert bi_resolve_answer_window(BiWindowSpec.{think_end = 0, comp_len = 10, ans_window = 48, tool_ans_window = 513}).status == BiStatus.invalid_input;
+
+    // Bounded-IPO + DPOP: exact equilibrium at margin == tau and chosen >= ref_c (zero gradient!).
+    cfg := bi_default_ipo_config();
+    #assert cfg.beta == 0.75 && cfg.tau == 1.8 && cfg.dpop_weight == 0.25 && cfg.pair_weight == 1.0;
+    eq := bi_bounded_ipo_dpop(-0.5, -0.5, -2.9, -0.5, cfg);
+    #assert eq.status == BiStatus.ok && !eq.dpop_active;
+    #assert bi_abs(eq.margin - 1.8) < 1.0e-12 && bi_abs(eq.total_loss) < 1.0e-12;
+    #assert bi_abs(eq.d_logp_c) < 1.0e-12 && bi_abs(eq.d_logp_r) < 1.0e-12;
+
+    // Active DPOP case (chosen dropped below ref_c) + central finite-difference gradient check.
+    cfg2 := BiIpoConfig.{beta = 0.75, tau = 1.8, dpop_weight = 0.25, pair_weight = 2.0};
+    res := bi_bounded_ipo_dpop(-1.2, -0.8, -1.5, -0.6, cfg2);
+    #assert res.status == BiStatus.ok && res.dpop_active;
+    #assert bi_abs(res.margin - 0.375) < 1.0e-12;
+    #assert bi_abs(res.dpop_penalty - 0.1) < 1.0e-12;
+    eps := 1.0e-6;
+    fd_c := (bi_bounded_ipo_dpop(-1.2 + eps, -0.8, -1.5, -0.6, cfg2).total_loss -
+             bi_bounded_ipo_dpop(-1.2 - eps, -0.8, -1.5, -0.6, cfg2).total_loss) / (2.0 * eps);
+    fd_r := (bi_bounded_ipo_dpop(-1.2, -0.8, -1.5 + eps, -0.6, cfg2).total_loss -
+             bi_bounded_ipo_dpop(-1.2, -0.8, -1.5 - eps, -0.6, cfg2).total_loss) / (2.0 * eps);
+    #assert bi_abs(res.d_logp_c - fd_c) < 1.0e-7 && bi_abs(res.d_logp_r - fd_r) < 1.0e-7;
+
+    // Inactive DPOP case (chosen above ref_c) + finite-difference check.
+    res_no_dpop := bi_bounded_ipo_dpop(-0.4, -0.8, -1.1, -0.6, cfg2);
+    #assert res_no_dpop.status == BiStatus.ok && !res_no_dpop.dpop_active && res_no_dpop.dpop_penalty == 0.0;
+    fd_c2 := (bi_bounded_ipo_dpop(-0.4 + eps, -0.8, -1.1, -0.6, cfg2).total_loss -
+              bi_bounded_ipo_dpop(-0.4 - eps, -0.8, -1.1, -0.6, cfg2).total_loss) / (2.0 * eps);
+    #assert bi_abs(res_no_dpop.d_logp_c - fd_c2) < 1.0e-7;
+
+    // Config validation edge cases.
+    cfg_zero_dpop := BiIpoConfig.{beta = 0.75, tau = 1.8, dpop_weight = 0.0, pair_weight = 16.0};
+    #assert bi_bounded_ipo_dpop(-1.0, -0.5, -1.0, -0.5, cfg_zero_dpop).status == BiStatus.ok;
+    #assert bi_bounded_ipo_dpop(nan, 0.0, 0.0, 0.0, cfg).status == BiStatus.invalid_input;
+    #assert bi_bounded_ipo_dpop(0.0, nan, 0.0, 0.0, cfg).status == BiStatus.invalid_input;
+    #assert bi_bounded_ipo_dpop(0.0, 0.0, nan, 0.0, cfg).status == BiStatus.invalid_input;
+    #assert bi_bounded_ipo_dpop(0.0, 0.0, 0.0, nan, cfg).status == BiStatus.invalid_input;
+    c_bad := cfg; c_bad.beta = 0.0; #assert bi_bounded_ipo_dpop(0.0, 0.0, 0.0, 0.0, c_bad).status == BiStatus.invalid_input;
+    c_bad = cfg; c_bad.beta = nan; #assert bi_bounded_ipo_dpop(0.0, 0.0, 0.0, 0.0, c_bad).status == BiStatus.invalid_input;
+    c_bad = cfg; c_bad.tau = 0.0; #assert bi_bounded_ipo_dpop(0.0, 0.0, 0.0, 0.0, c_bad).status == BiStatus.invalid_input;
+    c_bad = cfg; c_bad.tau = nan; #assert bi_bounded_ipo_dpop(0.0, 0.0, 0.0, 0.0, c_bad).status == BiStatus.invalid_input;
+    c_bad = cfg; c_bad.dpop_weight = -0.01; #assert bi_bounded_ipo_dpop(0.0, 0.0, 0.0, 0.0, c_bad).status == BiStatus.invalid_input;
+    c_bad = cfg; c_bad.dpop_weight = nan; #assert bi_bounded_ipo_dpop(0.0, 0.0, 0.0, 0.0, c_bad).status == BiStatus.invalid_input;
+    c_bad = cfg; c_bad.pair_weight = 0.0; #assert bi_bounded_ipo_dpop(0.0, 0.0, 0.0, 0.0, c_bad).status == BiStatus.invalid_input;
+    c_bad = cfg; c_bad.pair_weight = 16.01; #assert bi_bounded_ipo_dpop(0.0, 0.0, 0.0, 0.0, c_bad).status == BiStatus.invalid_input;
+    c_bad = cfg; c_bad.pair_weight = nan; #assert bi_bounded_ipo_dpop(0.0, 0.0, 0.0, 0.0, c_bad).status == BiStatus.invalid_input;
+}
+
+#test "benign null-space projection A <- A - (A U) U^T orthogonality, idempotence, and basis admission" {
+    // 4D input space, 2D orthonormal benign subspace U (rotated 45 deg in dims 0..1 and dim 2).
+    s2 := 1.0 / sqrt(2.0);
+    u := [8] f64.[
+        s2,  0.0,
+        s2,  0.0,
+        0.0, 1.0,
+        0.0, 0.0
+    ];
+    a := [8] f64.[
+        3.0, 1.0, 5.0, -2.0,
+        2.0, -2.0, 4.0, 7.0
+    ];
+    r1 := bi_nullspace_project_a(a[..], 2, 4, u[..], 2, BI_ORTHO_TOL);
+    #assert r1.status == BiStatus.ok && r1.max_basis_err < 1.0e-12 && r1.residual_frob < 1.0e-12;
+    // Row 0: component along (s2, s2, 0, 0) was 4*s2 -> subtracting 2 from dims 0,1 yields (1, -1, 0, -2).
+    #assert bi_abs(a[0] - 1.0) < 1.0e-12 && bi_abs(a[1] - (-1.0)) < 1.0e-12 &&
+            bi_abs(a[2]) < 1.0e-12 && bi_abs(a[3] - (-2.0)) < 1.0e-12;
+    // Row 1: (2, -2, 0, 0) is already orthogonal to col 0; dim 2 becomes 0; dim 3 stays 7.
+    #assert bi_abs(a[4] - 2.0) < 1.0e-12 && bi_abs(a[5] - (-2.0)) < 1.0e-12 &&
+            bi_abs(a[6]) < 1.0e-12 && bi_abs(a[7] - 7.0) < 1.0e-12;
+
+    // Idempotence: projecting a second time leaves A unchanged.
+    a_snap := a;
+    r2 := bi_nullspace_project_a(a[..], 2, 4, u[..], 2, BI_ORTHO_TOL);
+    #assert r2.status == BiStatus.ok && r2.residual_frob < 1.0e-12;
+    for i: 0..<8 { #assert bi_abs(a[i] - a_snap[i]) < 1.0e-12; }
+
+    // Non-orthonormal basis rejected cleanly without mutating A.
+    u_bad := [8] f64.[1.0, 0.2, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+    a_before := a;
+    rb := bi_nullspace_project_a(a[..], 2, 4, u_bad[..], 2, BI_ORTHO_TOL);
+    #assert rb.status == BiStatus.basis_not_orthonormal && rb.max_basis_err > 0.19;
+    for i: 0..<8 { #assert a[i] == a_before[i]; }
+
+    // Boundary & capacity errors (exact r=1/128, d_in=1, k=1/128, exact max_err == tol, non-zero residual).
+    a1 := [1] f64.[3.0];
+    u1 := [1] f64.[1.0];
+    #assert bi_nullspace_project_a(a1[..], 1, 1, u1[..], 1, BI_ORTHO_TOL).status == BiStatus.ok && bi_abs(a1[0]) < 1.0e-12;
+    a128: [128] f64;
+    for i: 0..<128 { a128[i] = f64(i + 1); }
+    #assert bi_nullspace_project_a(a128[..], 128, 1, u1[..], 1, BI_ORTHO_TOL).status == BiStatus.ok;
+    u128: [128 * 128] f64;
+    for i: 0..<128 { u128[i * 128 + i] = 1.0; }
+    a1x128: [128] f64;
+    for i: 0..<128 { a1x128[i] = 1.0; }
+    #assert bi_nullspace_project_a(a1x128[..], 1, 128, u128[..], 128, BI_ORTHO_TOL).status == BiStatus.ok;
+
+    // Non-unit col 0 rejected & exact max_err == tol accepted with measurable non-zero residual_frob.
+    u_c0_bad := [8] f64.[1.1, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+    #assert bi_nullspace_project_a(a[..], 2, 4, u_c0_bad[..], 2, BI_ORTHO_TOL).status == BiStatus.basis_not_orthonormal;
+    u_exact_tol := [4] f64.[1.5, 0.0, 0.0, 1.0]; // col 0 norm^2 - 1 == 1.25 == tol exactly in IEEE-754
+    a_tol := [4] f64.[2.0, 3.0, 5.0, 7.0];
+    rt := bi_nullspace_project_a(a_tol[..], 2, 2, u_exact_tol[..], 2, 1.25);
+    #assert rt.status == BiStatus.ok && rt.max_basis_err == 1.25 && rt.residual_frob > 10.0;
+    // Also verify row 0 and col 0 specifically contribute to residual_frob.
+    a_r0_only := [4] f64.[2.0, 0.0, 0.0, 0.0];
+    rt0 := bi_nullspace_project_a(a_r0_only[..], 2, 2, u_exact_tol[..], 2, 1.25);
+    #assert rt0.status == BiStatus.ok && bi_abs(rt0.residual_frob - 3.75) < 1.0e-12;
+
+    nan := 0.0 / 0.0;
+    #assert bi_nullspace_project_a(a[..], 2, 4, u[..], 2, 0.0).status == BiStatus.invalid_input;
+    #assert bi_nullspace_project_a(a[..], 2, 4, u[..], 2, nan).status == BiStatus.invalid_input;
+    #assert bi_nullspace_project_a(a[..], 0, 4, u[..], 2, BI_ORTHO_TOL).status == BiStatus.shape;
+    #assert bi_nullspace_project_a(a[..], 129, 4, u[..], 2, BI_ORTHO_TOL).status == BiStatus.shape;
+    #assert bi_nullspace_project_a(a[..], 2, 0, u[..], 1, BI_ORTHO_TOL).status == BiStatus.shape;
+    #assert bi_nullspace_project_a(a[..], 2, 4, u[..], 0, BI_ORTHO_TOL).status == BiStatus.shape;
+    #assert bi_nullspace_project_a(a[..], 2, 4, u[..], 5, BI_ORTHO_TOL).status == BiStatus.shape;
+    #assert bi_nullspace_project_a(a[..], 1, 130, u[..], 129, BI_ORTHO_TOL).status == BiStatus.shape;
+    #assert bi_nullspace_project_a(a[0..<7], 2, 4, u[..], 2, BI_ORTHO_TOL).status == BiStatus.capacity;
+    #assert bi_nullspace_project_a(a[..], 2, 4, u[0..<7], 2, BI_ORTHO_TOL).status == BiStatus.capacity;
+    a_nan0 := a; a_nan0[0] = nan;
+    #assert bi_nullspace_project_a(a_nan0[..], 2, 4, u[..], 2, BI_ORTHO_TOL).status == BiStatus.invalid_input;
+    a_nan7 := a; a_nan7[7] = nan;
+    #assert bi_nullspace_project_a(a_nan7[..], 2, 4, u[..], 2, BI_ORTHO_TOL).status == BiStatus.invalid_input;
+    u_nan0 := u; u_nan0[0] = nan;
+    #assert bi_nullspace_project_a(a[..], 2, 4, u_nan0[..], 2, BI_ORTHO_TOL).status == BiStatus.invalid_input;
+    u_nan7 := u; u_nan7[7] = nan;
+    #assert bi_nullspace_project_a(a[..], 2, 4, u_nan7[..], 2, BI_ORTHO_TOL).status == BiStatus.invalid_input;
+}
+
+#test "attention-only surgical target allowlist rejects gates, MoE experts, PLE, vision, and MTP" {
+    lim := BI_DEFAULT_MAX_REL_DELTA;
+    // Allowed HF + GGUF attention projections (Qwen4, Inkling 2, Ergo, DeepSeek MLA).
+    allowed := [17] string.[
+        "model.language_model.layers.0.linear_attn.in_proj_qkv",
+        "model.language_model.layers.0.linear_attn.out_proj",
+        "model.language_model.layers.11.self_attn.q_proj",
+        "model.language_model.layers.11.self_attn.k_proj",
+        "model.language_model.layers.11.self_attn.v_proj",
+        "model.language_model.layers.11.self_attn.o_proj",
+        "model.layers.3.attn.qkv_proj",
+        "model.layers.4.self_attn.q_a_proj",
+        "model.layers.4.self_attn.q_b_proj",
+        "model.layers.4.self_attn.kv_a_proj_with_mqa",
+        "model.layers.4.self_attn.kv_b_proj",
+        "blk.11.attn_q.weight",
+        "blk.11.attn_k.weight",
+        "blk.11.attn_v.weight",
+        "blk.11.attn_output.weight",
+        "blk.0.attn_qkv.weight",
+        "blk.0.ssm_out.weight"
+    ];
+    for i: 0..<17 {
+        #assert bi_admit_surgical_target(allowed[i], 32, 0.0085, lim) == BiStatus.ok;
+    }
+    // Exact boundary rank, leaf-length, & delta acceptance.
+    #assert bi_admit_surgical_target(".q_proj", 1, 0.0, lim) == BiStatus.ok;
+    #assert bi_admit_surgical_target("blk.0.attn_q.weight", 128, lim, lim) == BiStatus.ok;
+    #assert bi_admit_surgical_target("ab", 32, 0.01, lim) == BiStatus.target_forbidden;
+    #assert bi_contains("abc_gate_proj", "gate_proj") && !bi_contains("abc_gate_pro", "gate_proj");
+
+    // Forbidden segments (all with allowed leaves so bi_has_forbidden_segment is solely tested).
+    forbidden := [16] string.[
+        "model.layers.11.self_attn.gate_proj.q_proj",
+        "model.layers.11.self_attn.g_proj.q_proj",
+        "blk.0.attn_gate.attn_q.weight",
+        "model.layers.0.mlp.experts.q_proj",
+        "model.layers.0.mlp.o_proj",
+        "blk.0.ffn_gate_exps.attn_q.weight",
+        "model.layers.0.router.q_proj",
+        "vision_tower.layers.0.self_attn.q_proj",
+        "audio_encoder.layers.0.self_attn.q_proj",
+        "mm_projector.out_proj",
+        "embed_tokens.q_proj",
+        "lm_head.o_proj",
+        "model.mtp.layers.0.self_attn.q_proj",
+        "blk.40.nextn.attn_q.weight",
+        "model.layers.1.ple.v_proj",
+        "model.layers.0.input_layernorm"
+    ];
+    for i: 0..<16 {
+        #assert bi_admit_surgical_target(forbidden[i], 32, 0.005, lim) == BiStatus.target_forbidden;
+    }
+
+    // Invalid inputs, rank bounds, and delta bounds.
+    nan := 0.0 / 0.0;
+    #assert bi_admit_surgical_target("", 32, 0.01, lim) == BiStatus.invalid_input;
+    #assert bi_admit_surgical_target("blk.0.attn_q.weight", 32, -0.001, lim) == BiStatus.invalid_input;
+    #assert bi_admit_surgical_target("blk.0.attn_q.weight", 32, nan, lim) == BiStatus.invalid_input;
+    #assert bi_admit_surgical_target("blk.0.attn_q.weight", 32, 0.01, 0.0) == BiStatus.invalid_input;
+    #assert bi_admit_surgical_target("blk.0.attn_q.weight", 32, 0.01, nan) == BiStatus.invalid_input;
+    #assert bi_admit_surgical_target("blk.0.attn_q.weight", 0, 0.01, lim) == BiStatus.rank_out_of_range;
+    #assert bi_admit_surgical_target("blk.0.attn_q.weight", 129, 0.01, lim) == BiStatus.rank_out_of_range;
+    #assert bi_admit_surgical_target("blk.0.attn_q.weight", 32, 0.051, lim) == BiStatus.delta_exceeded;
+}

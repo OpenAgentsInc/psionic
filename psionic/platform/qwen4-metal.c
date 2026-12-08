@@ -8054,7 +8054,7 @@ static PmStatus encode_gdn_layer_slots(Qwen4Session *s, PmBatch b, const Q4Layer
 
     const int64_t q8_blks = (int64_t)n_slots * 128;
     if ((n_slots < 5 || !pm_is_m4() || s->use_m4_verify_mm < 2) &&
-        s->n_lora_binds == 0 && s->gguf.hp.n_embd == 2048 && s->gguf.hp.hc_count == 4 &&
+        !has_active_metal_2d_lora(s, &L->ssm_out) && s->gguf.hp.n_embd == 2048 && s->gguf.hp.hc_count == 4 &&
         s->hc_q8s4_buf != NULL && L->hc_ffn_norm.present &&
         ((L->ssm_out.q4s4_buf != NULL && (L->ssm_out.q4s4_byte_off & 15) == 0) ||
          (L->ssm_out.q6s4_buf != NULL && (L->ssm_out.q6s4_byte_off & 15) == 0))) {
@@ -8115,8 +8115,12 @@ static PmStatus encode_qsa_layer_slots(Qwen4Session *s, PmBatch b, const Q4Layer
     const float eps = hp->rms_eps;
     PmStatus st;
 
-    const int use_qk_merged = (s->n_lora_binds == 0 && L->attn_qk_merged.present) ? 1 : 0;
-    const int use_ikq_merged = (s->n_lora_binds == 0 && L->indexer_kq_merged.present) ? 1 : 0;
+    const int use_qk_merged = (!has_active_metal_2d_lora(s, &L->attn_q) &&
+                               !has_active_metal_2d_lora(s, &L->attn_k) &&
+                               L->attn_qk_merged.present) ? 1 : 0;
+    const int use_ikq_merged = (!has_active_metal_2d_lora(s, &L->indexer_k_proj) &&
+                                !has_active_metal_2d_lora(s, &L->indexer_q_proj) &&
+                                L->indexer_kq_merged.present) ? 1 : 0;
     const int qg_stride = use_qk_merged ? (n_head * 512 + n_head_kv * 256) : (n_head * 512);
     const int ikq_stride = use_ikq_merged ? 640 : 512;
 
@@ -8282,7 +8286,7 @@ static PmStatus encode_qsa_layer_slots(Qwen4Session *s, PmBatch b, const Q4Layer
     }
 
     if ((n_slots < 5 || !pm_is_m4() || s->use_m4_verify_mm < 2) &&
-        s->n_lora_binds == 0 && hp->n_embd == 2048 && hp->hc_count == 4 &&
+        !has_active_metal_2d_lora(s, &L->attn_output) && hp->n_embd == 2048 && hp->hc_count == 4 &&
         s->hc_q8s4_buf != NULL && L->hc_ffn_norm.present &&
         ((L->attn_output.q4s4_buf != NULL && (L->attn_output.q4s4_byte_off & 15) == 0) ||
          (L->attn_output.q6s4_buf != NULL && (L->attn_output.q6s4_byte_off & 15) == 0))) {

@@ -13,6 +13,7 @@
 #load "desktop-bench.coax";
 #load "sandbox-pool.coax";
 #load "distill.coax";
+#load "bounded-ipo.coax";
 #authority;
 
 #test "end-to-end post-training factory pipeline: ExposureLedger -> ATIF DAG coalescing & hygiene -> isolated TPU bin packing" {
