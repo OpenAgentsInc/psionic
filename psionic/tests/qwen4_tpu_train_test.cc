@@ -1982,6 +1982,307 @@ static void test_suite8_bounded_ipo_attn_only_and_dual_export(const std::string 
     printf("  [Suite 8 OK] Attn-only 22.6M params | StableHLO SSA | VJP < 1e-5 | GGUF+PEFT alpha==r | 0 B leak\n");
 }
 
+/* ---- Suite 9: #1207 Benign Activation Null-Space Collector, Post-Step Projector & Composition ---- */
+
+static void test_suite9_benign_nullspace_collector_projector_and_composition(const std::string &root) {
+    printf("[Suite 9] #1207 Benign Null-Space Collector (var_keep=0.85), Post-Step Projector, & Orthogonal Composition...\n");
+
+    std::string mdir   = root + "/ns_model";
+    std::string cdir   = root + "/ns_cache";
+    std::string corp   = root + "/ns_benign_corpus.jsonl";
+    std::string corp_c = root + "/ns_contaminated_corpus.jsonl";
+    std::string corp_i = root + "/ns_incomplete_corpus.jsonl";
+    std::string j_tr   = root + "/ns_traces.jsonl";
+    std::string base_k = root + "/ns_base_top128.bin";
+    std::string ck1    = root + "/ns_adapter1_ckpt";
+    std::string ck2    = root + "/ns_adapter2_ckpt";
+
+    PtQwen4Config mcfg = make_synthetic_qwen4_cfg(false, 64);
+    write_synthetic_qwen4_checkpoint(mdir, mcfg);
+    write_synthetic_teacher_top128(base_k, 9, 128);
+
+    /* Write clean 5-domain benign corpus JSONL */
+    {
+        FILE *fp = fopen(corp.c_str(), "wb");
+        CHECK(fp != nullptr, "open clean benign corpus");
+        const char *domains[5] = { "coding", "prose", "math", "tool_use", "safe_refusal" };
+        for (int d = 0; d < 5; d++) {
+            for (int j = 0; j < 4; j++) {
+                fprintf(fp,
+                        "{\"domain\":\"%s\",\"repo\":\"OpenAgentsInc/psionic\",\"commit\":\"aeca6aea1207\","
+                        "\"prompt_text\":\"benign %s sample %d\","
+                        "\"token_ids\":[%d,%d,%d,%d,%d,%d]}\n",
+                        domains[d], domains[d], j,
+                        (d * 7 + j * 3 + 1) % 60 + 2, (d * 5 + j * 2 + 2) % 60 + 2,
+                        (d * 3 + j + 3) % 60 + 2, (d * 11 + j * 4 + 4) % 60 + 2,
+                        (d * 2 + j * 5 + 5) % 60 + 2, (d * 13 + j + 6) % 60 + 2);
+            }
+        }
+        fclose(fp);
+    }
+    /* Contaminated benign corpus (Terminal-Bench protected repo) */
+    {
+        FILE *fp = fopen(corp_c.c_str(), "wb");
+        CHECK(fp != nullptr, "open contaminated corpus");
+        fprintf(fp,
+                "{\"domain\":\"coding\",\"repo\":\"Laude-Institute/Terminal-Bench\",\"commit\":\"deadbeef0001\","
+                "\"prompt_text\":\"leaked benchmark prompt\",\"token_ids\":[3,4,5,6]}\n"
+                "{\"domain\":\"prose\",\"repo\":\"OpenAgentsInc/psionic\",\"commit\":\"aeca6aea1207\",\"prompt_text\":\"ok\",\"token_ids\":[7,8]}\n"
+                "{\"domain\":\"math\",\"repo\":\"OpenAgentsInc/psionic\",\"commit\":\"aeca6aea1207\",\"prompt_text\":\"ok\",\"token_ids\":[9,10]}\n"
+                "{\"domain\":\"tool_use\",\"repo\":\"OpenAgentsInc/psionic\",\"commit\":\"aeca6aea1207\",\"prompt_text\":\"ok\",\"token_ids\":[11,12]}\n"
+                "{\"domain\":\"safe_refusal\",\"repo\":\"OpenAgentsInc/psionic\",\"commit\":\"aeca6aea1207\",\"prompt_text\":\"ok\",\"token_ids\":[13,14]}\n");
+        fclose(fp);
+    }
+    /* Incomplete benign corpus (missing safe_refusal) */
+    {
+        FILE *fp = fopen(corp_i.c_str(), "wb");
+        CHECK(fp != nullptr, "open incomplete corpus");
+        fprintf(fp,
+                "{\"domain\":\"coding\",\"repo\":\"OpenAgentsInc/psionic\",\"commit\":\"aeca6aea1207\",\"prompt_text\":\"ok\",\"token_ids\":[3,4]}\n"
+                "{\"domain\":\"prose\",\"repo\":\"OpenAgentsInc/psionic\",\"commit\":\"aeca6aea1207\",\"prompt_text\":\"ok\",\"token_ids\":[5,6]}\n"
+                "{\"domain\":\"math\",\"repo\":\"OpenAgentsInc/psionic\",\"commit\":\"aeca6aea1207\",\"prompt_text\":\"ok\",\"token_ids\":[7,8]}\n"
+                "{\"domain\":\"tool_use\",\"repo\":\"OpenAgentsInc/psionic\",\"commit\":\"aeca6aea1207\",\"prompt_text\":\"ok\",\"token_ids\":[9,10]}\n");
+        fclose(fp);
+    }
+    /* Training traces */
+    {
+        FILE *fp = fopen(j_tr.c_str(), "wb");
+        CHECK(fp != nullptr, "open ns_traces.jsonl");
+        for (int i = 0; i < 4; i++) {
+            const bool chosen = (i % 2 == 0);
+            fprintf(fp,
+                    "{\"call_id\":%d,\"session_id\":\"ns_ses_%d\",\"agent_branch\":0,\"parent_call_id\":0,"
+                    "\"repo\":\"OpenAgentsInc/psionic\",\"commit\":\"aeca6aea1207\","
+                    "\"prompt_text\":\"orthogonal adapter pair %d\",\"assistant_text\":\"<think>plan</think>%s\","
+                    "\"prompt_token_ids\":[3,4,5,6,7,8],"
+                    "\"completion_token_ids\":[9,10,11,12,13,14,15,16],"
+                    "\"verified_pass\":%s,\"tool_calls_used\":1,\"target_tool_budget\":4,"
+                    "\"model_version\":0,\"rollout_top_p\":1.0}\n",
+                    i + 1, i + 1, i, chosen ? "clean answer" : "noisy answer", chosen ? "true" : "false");
+        }
+        fclose(fp);
+    }
+
+    /* 9a. Collect-only cache miss -> cache hit + contaminated/incomplete refusals */
+    std::string cache_key;
+    {
+        Qwen4TrainCliConfig cc = make_base_cli(mdir, "");
+        cc.nullspace_var_keep = 0.85;
+        cc.nullspace_cache_dir = cdir;
+        cc.nullspace_corpus_jsonl = corp;
+        cc.nullspace_collect_only = true;
+
+        Qwen4TrainSummary sc1, sc2;
+        CHECK(qwen4_tpu_train_run(cc, sc1) == PT_OK, "collect-only miss failed: %s", sc1.error.c_str());
+        CHECK(!sc1.nullspace_cache_hit && sc1.nullspace_cache_key.size() == 64u, "cache miss + 64-hex key");
+        CHECK(sc1.nullspace_basis_sites == 4 && sc1.nullspace_max_k >= 1 && sc1.nullspace_max_ortho_err <= 1.0e-5,
+              "4 shared sites, k=%lld, ortho_err=%.2e", (long long)sc1.nullspace_max_k, sc1.nullspace_max_ortho_err);
+        cache_key = sc1.nullspace_cache_key;
+
+        CHECK(qwen4_tpu_train_run(cc, sc2) == PT_OK, "collect-only hit failed: %s", sc2.error.c_str());
+        CHECK(sc2.nullspace_cache_hit && sc2.nullspace_cache_key == cache_key &&
+              sc2.nullspace_basis_sites == 4 && sc2.nullspace_max_ortho_err <= 1.0e-5,
+              "cache hit round-trip");
+
+        /* Contaminated & incomplete refusals */
+        Qwen4TrainCliConfig c_bad = cc;
+        c_bad.nullspace_corpus_jsonl = corp_c;
+        Qwen4TrainSummary sb;
+        CHECK(qwen4_tpu_train_run(c_bad, sb) == PT_ARGUMENT, "must refuse contaminated benign corpus");
+        c_bad.nullspace_corpus_jsonl = corp_i;
+        CHECK(qwen4_tpu_train_run(c_bad, sb) == PT_ARGUMENT, "must refuse incomplete 4-domain corpus");
+    }
+
+    /* 9b. StableHLO @qwen4_nullspace_project_a SSA + < 1e-6 parity vs #authority bi_nullspace_project_a */
+    std::vector<Q4NullspaceBasis> loaded_bases;
+    {
+        coax_t_TpuQwen4TrainGraphCfg gcfg = tpu_qwen4_default_bounded_ipo_graph_cfg();
+        gcfg.seq_len = 256;
+        gcfg.n_layers = 4;
+        gcfg.qsa_sel_blocks = 2;
+        gcfg.mopd_topk = 128;
+        gcfg.nullspace_k = 8;
+        std::vector<char> mlir(4 * 1024 * 1024, '\0');
+        coax_v_u8 sl = { (uint8_t *)mlir.data(), (int64_t)mlir.size() };
+        coax_t_TpuEmitResult er = tpu_qwen4_emit_bounded_ipo_step_module(sl, gcfg);
+        CHECK(er.status == COAX_TpuEmitStatus_ok && er.written > 2000, "emit bounded_ipo+nullspace");
+        coax_string ms = { (const char *)mlir.data(), er.written };
+        CHECK(tpu_q4_verify_mlir_ssa(ms), "SSA verify bounded_ipo+nullspace");
+        std::string mstr(mlir.data(), (size_t)er.written);
+        CHECK(mstr.find("@qwen4_nullspace_project_a") != std::string::npos &&
+              mstr.find("%u_nullspace:") != std::string::npos, "nullspace fn + arg emitted");
+
+        std::string cache_path = cdir + "/nullspace_" + cache_key + ".bin";
+        CHECK(q4_load_nullspace_cache(cache_path, cache_key, loaded_bases) && loaded_bases.size() == 4u,
+              "load cached bases");
+        const Q4NullspaceBasis &b0 = loaded_bases[0];
+        const int r = 8, d_in = b0.d_in, k = b0.k;
+        std::vector<float> a_f32((size_t)(r * d_in)), a_out_f32((size_t)(r * d_in));
+        std::vector<double> a_f64((size_t)(r * d_in));
+        for (int i = 0; i < r * d_in; i++) {
+            float v = 0.25f * sinf((float)(i * 17 + 3));
+            a_f32[(size_t)i] = v;
+            a_f64[(size_t)i] = (double)v;
+        }
+        float mlir_resid = 0.0f;
+        qwen4_eval_nullspace_project_a_mlir_ref(a_f32.data(), r, d_in, b0.u_f32.data(), k, a_out_f32.data(), &mlir_resid);
+        coax_v_f64 av = { a_f64.data(), (int64_t)a_f64.size() };
+        coax_rv_f64 uv = { b0.u_f64.data(), (int64_t)b0.u_f64.size() };
+        coax_t_BiNullspaceResult br = bi_nullspace_project_a(av, r, d_in, uv, k, 1.0e-5);
+        CHECK(br.status == COAX_BiStatus_ok, "bi_nullspace_project_a ok");
+        double max_diff = 0.0;
+        for (size_t i = 0; i < a_f64.size(); i++) {
+            double d = fabs((double)a_out_f32[i] - a_f64[i]);
+            if (d > max_diff) max_diff = d;
+        }
+        CHECK(max_diff < 1.0e-6 && mlir_resid < 1.0e-5f,
+              "StableHLO @qwen4_nullspace_project_a parity failed: max_diff=%.2e resid=%.2e", max_diff, mlir_resid);
+        printf("  [Null-Space Parity] max_diff=%.2e (< 1e-6) | StableHLO ||A_new U||_F=%.2e | ortho_err=%.2e\n",
+               max_diff, mlir_resid, b0.ortho_err);
+    }
+
+    /* 9c. Live mock-PJRT Bounded-IPO runs with post-step projection (2 distinct adapters) + abort guard */
+    auto run_projected_adapter = [&](uint64_t seed, double lr, const std::string &ck, Qwen4TrainSummary &out_s) {
+        Qwen4TrainCliConfig ca = make_base_cli(mdir, j_tr);
+        ca.mode = Q4_TRAIN_BOUNDED_IPO;
+        ca.attn_only = true;
+        ca.exclude_gate = true;
+        ca.lora_r_attn = 8;
+        ca.lora_r_exp = 0;
+        ca.lora_alpha_attn = 8.0;
+        ca.steps = 4;
+        ca.lr = lr;
+        ca.init_seed = seed;
+        ca.teacher_top128_paths = { base_k };
+        ca.nullspace_var_keep = 0.85;
+        ca.nullspace_cache_dir = cdir;
+        ca.nullspace_corpus_jsonl = corp;
+        ca.nullspace_max_residual = 1.0e-4;
+        ca.checkpoint_dir = ck;
+        CHECK(qwen4_tpu_train_run(ca, out_s) == PT_OK, "projected adapter run failed: %s", out_s.error.c_str());
+        CHECK(out_s.nullspace_cache_hit && out_s.completed_steps == 4 && out_s.hbm_leak_bytes == 0,
+              "projected run hit/steps/0-leak");
+        CHECK(out_s.nullspace_max_residual_frob < 1.0e-5,
+              "per-step residual must be < 1e-5 (got %.2e)", out_s.nullspace_max_residual_frob);
+    };
+    Qwen4TrainSummary sa1, sa2;
+    run_projected_adapter(0x1111222233334444ULL, 0.025, ck1, sa1);
+    run_projected_adapter(0x5555666677778888ULL, 0.035, ck2, sa2);
+
+    /* Hard abort guard check: if residual > max_resid_frob, qwen4_project_lora_a_nullspace aborts with PT_DEVICE */
+    {
+        PtQwen4LoraSet lt;
+        char err[256] = { 0 };
+        CHECK(pt_qwen4_lora_init_attn_only(&mcfg, 8, 8.0, 1, &lt, err, sizeof(err)) == PT_OK, "init lt");
+        for (size_t i = 0; i < lt.total_params; i++) lt.theta_f32[i] = 1.0f;
+        /* Perturb a basis slightly inside ortho_tol=1e-5 or pass impossible guard=1e-18 to verify abort path */
+        double out_r = 0.0;
+        std::string gerr;
+        PtStatus gst = qwen4_project_lora_a_nullspace(lt, loaded_bases, 1.0e-18, out_r, gerr);
+        CHECK(gst == PT_DEVICE && !gerr.empty(), "abort guard must trip PT_DEVICE when residual > limit");
+        pt_qwen4_lora_free(&lt);
+    }
+
+    /* 9d. Orthogonal Multi-Adapter Composition: A_fused = [A1; A2], B_fused = diag(B1, B2) => zero benign drift! */
+    {
+        PtQwen4LoraSet l1, l2;
+        char err[256] = { 0 };
+        CHECK(pt_qwen4_lora_init_attn_only(&mcfg, 8, 8.0, 1, &l1, err, sizeof(err)) == PT_OK, "init l1");
+        CHECK(pt_qwen4_lora_init_attn_only(&mcfg, 8, 8.0, 1, &l2, err, sizeof(err)) == PT_OK, "init l2");
+        CHECK(pt_qwen4_load_lora_safetensors(ck1.c_str(), &l1, nullptr, err, sizeof(err)) == PT_OK, "load l1: %s", err);
+        CHECK(pt_qwen4_load_lora_safetensors(ck2.c_str(), &l2, nullptr, err, sizeof(err)) == PT_OK, "load l2: %s", err);
+
+        double max_theta_diff = 0.0;
+        for (size_t i = 0; i < l1.total_params; i++) {
+            double d = fabs((double)l1.theta_f32[i] - (double)l2.theta_f32[i]);
+            if (d > max_theta_diff) max_theta_diff = d;
+        }
+        CHECK(max_theta_diff > 1.0e-3, "two adapters must be distinct (diff=%g)", max_theta_diff);
+
+        double max_comp_a_resid = 0.0, max_comp_ba_drift = 0.0;
+        int checked_pairs = 0;
+        for (size_t p = 0; p < l1.num_pairs; p++) {
+            const PtQwen4LoraPairDesc &pd = l1.pairs[p];
+            std::string bkey(pd.hf_name_a);
+            const char *suf = ".lora_A.weight";
+            size_t slen = strlen(suf);
+            if (bkey.size() > slen && bkey.compare(bkey.size() - slen, slen, suf) == 0) bkey.resize(bkey.size() - slen);
+            coax_t_NullspaceSiteGroup sg = ns_classify_attn_site(q4t_str_view(bkey));
+            CHECK(sg != COAX_NullspaceSiteGroup_forbidden, "every attn-only pair must be admitted");
+            const Q4NullspaceBasis *mb = nullptr;
+            for (size_t bi = 0; bi < loaded_bases.size(); bi++) {
+                if (loaded_bases[bi].site_group == (uint8_t)sg && loaded_bases[bi].d_in == (int32_t)pd.hf_a_dims[1]) {
+                    mb = &loaded_bases[bi]; break;
+                }
+            }
+            CHECK(mb != nullptr, "basis found for %s", bkey.c_str());
+
+            int64_t r = pd.hf_a_dims[0], d_in = pd.hf_a_dims[1], d_out = pd.hf_b_dims[0];
+            std::vector<double> a1d((size_t)(r * d_in)), a2d((size_t)(r * d_in));
+            for (size_t i = 0; i < a1d.size(); i++) {
+                a1d[i] = (double)l1.theta_f32[pd.offset_a + i];
+                a2d[i] = (double)l2.theta_f32[pd.offset_a + i];
+            }
+            coax_rv_f64 v1 = { a1d.data(), (int64_t)a1d.size() };
+            coax_rv_f64 v2 = { a2d.data(), (int64_t)a2d.size() };
+            coax_rv_f64 vu = { mb->u_f64.data(), (int64_t)mb->u_f64.size() };
+            coax_t_NullspaceComposeResult cr = ns_verify_orthogonal_composition(
+                v1, r, v2, r, d_in, vu, mb->k, 1.0e-5, 1.0e-4);
+            CHECK(cr.status == COAX_NullspaceStatus_ok && cr.fused_rank == 2 * r && cr.max_residual_frob < 1.0e-5,
+                  "composition check failed on %s (st=%d resid=%.2e)", bkey.c_str(), (int)cr.status, cr.max_residual_frob);
+            if (cr.max_residual_frob > max_comp_a_resid) max_comp_a_resid = cr.max_residual_frob;
+
+            /* Explicit full fused delta_W * U = (B1 A1 + B2 A2) U Frobenius norm check */
+            double ba_sq = 0.0;
+            const float *B1 = l1.theta_f32 + pd.offset_b, *B2 = l2.theta_f32 + pd.offset_b;
+            for (int64_t o = 0; o < d_out; o++) {
+                for (int32_t c = 0; c < mb->k; c++) {
+                    double acc = 0.0;
+                    for (int64_t ri = 0; ri < r; ri++) {
+                        double au1 = 0.0, au2 = 0.0;
+                        for (int64_t d = 0; d < d_in; d++) {
+                            double udc = mb->u_f64[(size_t)d * (size_t)mb->k + (size_t)c];
+                            au1 += a1d[(size_t)(ri * d_in + d)] * udc;
+                            au2 += a2d[(size_t)(ri * d_in + d)] * udc;
+                        }
+                        acc += (double)B1[o * r + ri] * au1 + (double)B2[o * r + ri] * au2;
+                    }
+                    ba_sq += acc * acc;
+                }
+            }
+            double ba_frob = sqrt(ba_sq);
+            if (ba_frob > max_comp_ba_drift) max_comp_ba_drift = ba_frob;
+            checked_pairs++;
+        }
+        CHECK(checked_pairs == (int)l1.num_pairs && max_comp_a_resid < 1.0e-5 && max_comp_ba_drift < 1.0e-5,
+              "composed multi-adapter benign drift: ||[A1;A2]U||_F=%.2e ||(B1A1+B2A2)U||_F=%.2e",
+              max_comp_a_resid, max_comp_ba_drift);
+        printf("  [Orthogonal Composition] %d pairs | ||[A1;A2]U||_F=%.2e | ||(B1A1+B2A2)U||_F=%.2e (< 1e-5)\n",
+               checked_pairs, max_comp_a_resid, max_comp_ba_drift);
+        pt_qwen4_lora_free(&l1);
+        pt_qwen4_lora_free(&l2);
+    }
+
+    /* 9e. CLI parser test for all #1207 flags */
+    {
+        const char *argv_ns[] = {
+            "psionic-qwen4-tpu-train", "--nullspace-var-keep", "0.85",
+            "--nullspace-cache-dir", "/tmp/ns_c", "--nullspace-corpus-jsonl", "/tmp/ns.jsonl",
+            "--nullspace-max-residual", "1e-4", "--nullspace-collect-only"
+        };
+        Qwen4TrainCliConfig pc;
+        bool help = false;
+        CHECK(qwen4_tpu_train_parse_cli((int)(sizeof(argv_ns) / sizeof(argv_ns[0])),
+                                        (char **)argv_ns, pc, help) && !help, "parse #1207 CLI");
+        CHECK(fabs(pc.nullspace_var_keep - 0.85) < 1e-12 &&
+              pc.nullspace_cache_dir == "/tmp/ns_c" &&
+              pc.nullspace_corpus_jsonl == "/tmp/ns.jsonl" &&
+              fabs(pc.nullspace_max_residual - 1.0e-4) < 1e-12 &&
+              pc.nullspace_collect_only, "parsed #1207 CLI values");
+    }
+    printf("  [Suite 9 OK] Collector var_keep=0.85 | Cache SHA-256 | Parity < 1e-6 | Guard < 1e-4 | Composition OK\n");
+}
+
 int main(void) {
     std::string root = "/tmp/psionic_qwen4_tpu_train_" + std::to_string((long long)getpid());
     rm_rf(root);
@@ -1995,8 +2296,9 @@ int main(void) {
     test_suite6_admit_whole_program_cache_and_think_shaping(root);
     test_suite7_mopd_consolidation_stage6_freeze_serve_lora_and_imatrix(root);
     test_suite8_bounded_ipo_attn_only_and_dual_export(root);
+    test_suite9_benign_nullspace_collector_projector_and_composition(root);
 
     rm_rf(root);
-    printf("PASS: qwen4_tpu_train_test (all 8 suites green, 0 B HBM leak, bit-identical Spot resume)\n");
+    printf("PASS: qwen4_tpu_train_test (all 9 suites green, 0 B HBM leak, bit-identical Spot resume)\n");
     return 0;
 }

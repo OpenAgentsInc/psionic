@@ -64,6 +64,7 @@ TpuQwen4TrainGraphCfg :: struct {
     donate_state: bool = true;
     attn_only: bool = false;
     exclude_gate: bool = false;
+    nullspace_k: int = 0;
 }
 
 TpuQwen4GraphDims :: struct {
@@ -143,6 +144,8 @@ tpu_qwen4_graph_cfg_valid :: (c: TpuQwen4TrainGraphCfg) -> bool #export_c #effec
         if c.r_exp < TPU_Q4_R_EXP_MIN || c.r_exp > TPU_Q4_R_EXP_MAX { return false; }
     }
     if c.mopd_topk < 0 || c.mopd_topk > TPU_Q4_MAX_MOPD_TOPK || c.mopd_topk > c.n_vocab / reps { return false; }
+    if c.nullspace_k < 0 || c.nullspace_k > 128 || c.nullspace_k > c.n_embd { return false; }
+    if c.nullspace_k > 0 && !c.attn_only { return false; }
     return true;
 }
 
@@ -3409,6 +3412,42 @@ tpu_q4_emit_clip_adamw_dense_only_fn :: (out: [] u8, w: [] TpuMlirWriter, c: Tpu
     tpu_w_tensor1(out, w, DL, "f32"); tpu_w_str(out, w, "\n  }\n");
 }
 
+// Post-step benign activation null-space projector (#1207):
+// Computes A_new = A - (A @ U) @ U^T in FP32 and returns post-projection residual ||A_new @ U||_F.
+tpu_q4_emit_nullspace_project_a_fn :: (out: [] u8, w: [] TpuMlirWriter, c: TpuQwen4TrainGraphCfg) #effects(all) {
+    RA := c.r_attn;
+    D := c.n_embd;
+    K := c.nullspace_k;
+
+    tpu_w_str(out, w, "  func.func private @qwen4_nullspace_project_a(%a_in: ");
+    tpu_w_tensor2(out, w, RA, D, "f32"); tpu_w_str(out, w, ", %u_basis: ");
+    tpu_w_tensor2(out, w, D, K, "f32"); tpu_w_str(out, w, ") -> (");
+    tpu_w_tensor2(out, w, RA, D, "f32"); tpu_w_str(out, w, ", tensor<1xf32>) {\n");
+    tpu_w_str(out, w, "    %au = stablehlo.dot_general %a_in, %u_basis, contracting_dims = [1] x [0], precision = [HIGHEST, HIGHEST] : (");
+    tpu_w_tensor2(out, w, RA, D, "f32"); tpu_w_str(out, w, ", ");
+    tpu_w_tensor2(out, w, D, K, "f32"); tpu_w_str(out, w, ") -> ");
+    tpu_w_tensor2(out, w, RA, K, "f32"); tpu_w_str(out, w, "\n");
+    tpu_w_str(out, w, "    %proj = stablehlo.dot_general %au, %u_basis, contracting_dims = [1] x [1], precision = [HIGHEST, HIGHEST] : (");
+    tpu_w_tensor2(out, w, RA, K, "f32"); tpu_w_str(out, w, ", ");
+    tpu_w_tensor2(out, w, D, K, "f32"); tpu_w_str(out, w, ") -> ");
+    tpu_w_tensor2(out, w, RA, D, "f32"); tpu_w_str(out, w, "\n");
+    tpu_w_str(out, w, "    %a_new = stablehlo.subtract %a_in, %proj : ");
+    tpu_w_tensor2(out, w, RA, D, "f32"); tpu_w_str(out, w, "\n");
+    tpu_w_str(out, w, "    %r_au = stablehlo.dot_general %a_new, %u_basis, contracting_dims = [1] x [0], precision = [HIGHEST, HIGHEST] : (");
+    tpu_w_tensor2(out, w, RA, D, "f32"); tpu_w_str(out, w, ", ");
+    tpu_w_tensor2(out, w, D, K, "f32"); tpu_w_str(out, w, ") -> ");
+    tpu_w_tensor2(out, w, RA, K, "f32"); tpu_w_str(out, w, "\n");
+    tpu_w_str(out, w, "    %r_sq = stablehlo.multiply %r_au, %r_au : ");
+    tpu_w_tensor2(out, w, RA, K, "f32"); tpu_w_str(out, w, "\n");
+    tpu_w_str(out, w, "    %r_z = stablehlo.constant dense<0.0> : tensor<f32>\n");
+    tpu_w_str(out, w, "    %r_sum = stablehlo.reduce(%r_sq init: %r_z) applies stablehlo.add across dimensions = [0, 1] : (");
+    tpu_w_tensor2(out, w, RA, K, "f32"); tpu_w_str(out, w, ", tensor<f32>) -> tensor<f32>\n");
+    tpu_w_str(out, w, "    %r_frob0 = stablehlo.sqrt %r_sum : tensor<f32>\n");
+    tpu_w_str(out, w, "    %r_frob = stablehlo.reshape %r_frob0 : (tensor<f32>) -> tensor<1xf32>\n");
+    tpu_w_str(out, w, "    return %a_new, %r_frob : ");
+    tpu_w_tensor2(out, w, RA, D, "f32"); tpu_w_str(out, w, ", tensor<1xf32>\n  }\n");
+}
+
 // 4. Attention-Only Surgical Bounded-IPO + DPOP + Top-128 Base/Control KL Step Module (`#export_c`, #1206):
 tpu_qwen4_emit_bounded_ipo_step_module :: (out: [] u8, cfg: TpuQwen4TrainGraphCfg) -> TpuEmitResult #export_c #effects(all) {
     if !tpu_qwen4_graph_cfg_valid(cfg) || !cfg.attn_only || !cfg.exclude_gate || cfg.r_exp != 0 || cfg.batch != 1 {
@@ -3428,6 +3467,9 @@ tpu_qwen4_emit_bounded_ipo_step_module :: (out: [] u8, cfg: TpuQwen4TrainGraphCf
     tpu_q4_emit_bounded_ipo_dpop_scalar_fn(out, w[..]);
     tpu_q4_emit_chunked_bounded_ipo_kl_fn(out, w[..], cfg, d);
     tpu_q4_emit_clip_adamw_dense_only_fn(out, w[..], cfg, d);
+    if cfg.nullspace_k > 0 {
+        tpu_q4_emit_nullspace_project_a_fn(out, w[..], cfg);
+    }
 
     B := cfg.batch;
     T := cfg.seq_len;
@@ -3470,10 +3512,18 @@ tpu_qwen4_emit_bounded_ipo_step_module :: (out: [] u8, cfg: TpuQwen4TrainGraphCf
     if cfg.donate_state { tpu_w_str(out, w[..], " {tf.aliasing_output = 3 : i32}"); }
     tpu_w_str(out, w[..], ",\n      %dense_v: "); tpu_w_tensor1(out, w[..], DL, "f32");
     if cfg.donate_state { tpu_w_str(out, w[..], " {tf.aliasing_output = 4 : i32}"); }
+    if cfg.nullspace_k > 0 {
+        tpu_w_str(out, w[..], ",\n      %u_nullspace: ");
+        tpu_w_tensor2(out, w[..], D, cfg.nullspace_k, "f32");
+    }
     tpu_w_str(out, w[..], ",\n      %ipo_hparams: tensor<8xf32>,\n      %opt_hparams: tensor<8xf32>) -> (tensor<1xf32>, tensor<1xf32>, ");
     tpu_w_tensor1(out, w[..], DL, "f32"); tpu_w_str(out, w[..], ", ");
     tpu_w_tensor1(out, w[..], DL, "f32"); tpu_w_str(out, w[..], ", ");
-    tpu_w_tensor1(out, w[..], DL, "f32"); tpu_w_str(out, w[..], ") {\n");
+    tpu_w_tensor1(out, w[..], DL, "f32");
+    if cfg.nullspace_k > 0 {
+        tpu_w_str(out, w[..], ", tensor<1xf32>");
+    }
+    tpu_w_str(out, w[..], ") {\n");
 
     w[0].next_id = 0;
 
@@ -3643,10 +3693,36 @@ tpu_qwen4_emit_bounded_ipo_step_module :: (out: [] u8, cfg: TpuQwen4TrainGraphCf
     tpu_w_tensor1(out, w[..], DL, "f32"); tpu_w_str(out, w[..], ", ");
     tpu_w_tensor1(out, w[..], DL, "f32"); tpu_w_str(out, w[..], ")\n");
 
-    tpu_w_str(out, w[..], "    return %loss_v, %gnorm, %dm_nx, %d1_nx, %d2_nx : tensor<1xf32>, tensor<1xf32>, ");
-    tpu_w_tensor1(out, w[..], DL, "f32"); tpu_w_str(out, w[..], ", ");
-    tpu_w_tensor1(out, w[..], DL, "f32"); tpu_w_str(out, w[..], ", ");
-    tpu_w_tensor1(out, w[..], DL, "f32"); tpu_w_str(out, w[..], "\n  }\n}\n");
+    if cfg.nullspace_k > 0 {
+        NK := cfg.nullspace_k;
+        tpu_w_str(out, w[..], "    %la_post_1d = \"stablehlo.slice\"(%dm_nx) {limit_indices = array<i64: ");
+        tpu_w_int(out, w[..], ab_sz); tpu_w_str(out, w[..], ">, start_indices = array<i64: 0>, strides = array<i64: 1>} : (");
+        tpu_w_tensor1(out, w[..], DL, "f32"); tpu_w_str(out, w[..], ") -> ");
+        tpu_w_tensor1(out, w[..], ab_sz, "f32"); tpu_w_str(out, w[..], "\n");
+        tpu_w_str(out, w[..], "    %la_post = stablehlo.reshape %la_post_1d : (");
+        tpu_w_tensor1(out, w[..], ab_sz, "f32"); tpu_w_str(out, w[..], ") -> ");
+        tpu_w_tensor2(out, w[..], RA, D, "f32"); tpu_w_str(out, w[..], "\n");
+        tpu_w_str(out, w[..], "    %la_proj, %ns_resid = func.call @qwen4_nullspace_project_a(%la_post, %u_nullspace) : (");
+        tpu_w_tensor2(out, w[..], RA, D, "f32"); tpu_w_str(out, w[..], ", ");
+        tpu_w_tensor2(out, w[..], D, NK, "f32"); tpu_w_str(out, w[..], ") -> (");
+        tpu_w_tensor2(out, w[..], RA, D, "f32"); tpu_w_str(out, w[..], ", tensor<1xf32>)\n");
+        tpu_w_str(out, w[..], "    %la_proj_1d = stablehlo.reshape %la_proj : (");
+        tpu_w_tensor2(out, w[..], RA, D, "f32"); tpu_w_str(out, w[..], ") -> ");
+        tpu_w_tensor1(out, w[..], ab_sz, "f32"); tpu_w_str(out, w[..], "\n");
+        tpu_w_str(out, w[..], "    %dm_proj = \"stablehlo.dynamic_update_slice\"(%dm_nx, %la_proj_1d, %z_i0) : (");
+        tpu_w_tensor1(out, w[..], DL, "f32"); tpu_w_str(out, w[..], ", ");
+        tpu_w_tensor1(out, w[..], ab_sz, "f32"); tpu_w_str(out, w[..], ", tensor<i32>) -> ");
+        tpu_w_tensor1(out, w[..], DL, "f32"); tpu_w_str(out, w[..], "\n");
+        tpu_w_str(out, w[..], "    return %loss_v, %gnorm, %dm_proj, %d1_nx, %d2_nx, %ns_resid : tensor<1xf32>, tensor<1xf32>, ");
+        tpu_w_tensor1(out, w[..], DL, "f32"); tpu_w_str(out, w[..], ", ");
+        tpu_w_tensor1(out, w[..], DL, "f32"); tpu_w_str(out, w[..], ", ");
+        tpu_w_tensor1(out, w[..], DL, "f32"); tpu_w_str(out, w[..], ", tensor<1xf32>\n  }\n}\n");
+    } else {
+        tpu_w_str(out, w[..], "    return %loss_v, %gnorm, %dm_nx, %d1_nx, %d2_nx : tensor<1xf32>, tensor<1xf32>, ");
+        tpu_w_tensor1(out, w[..], DL, "f32"); tpu_w_str(out, w[..], ", ");
+        tpu_w_tensor1(out, w[..], DL, "f32"); tpu_w_str(out, w[..], ", ");
+        tpu_w_tensor1(out, w[..], DL, "f32"); tpu_w_str(out, w[..], "\n  }\n}\n");
+    }
 
     if w[0].overflow { return TpuEmitResult.{status = TpuEmitStatus.capacity}; }
     return TpuEmitResult.{status = TpuEmitStatus.ok, written = w[0].pos};
@@ -4084,4 +4160,20 @@ tpu_q4_verify_mlir_ssa :: (text: string) -> bool #export_c #effects(all) {
     #assert r_one.status == TpuEmitStatus.ok && tpu_q4_verify_mlir_ssa(cast(string) buf1[0 ..< r_one.written]);
     #assert !tpu_test_contains(cast(string) buf1[0 ..< r_one.written], "\"stablehlo.all_reduce\"");
     #assert tpu_qwen4_emit_bounded_ipo_step_module(buf2[0 ..< r1.written - 1], cfg).status == TpuEmitStatus.capacity;
+
+    // #1207: Post-step orthogonal null-space projection A <- A - (A U) U^T wired after AdamW:
+    cfg_ns := cfg; cfg_ns.nullspace_k = 16;
+    #assert tpu_qwen4_graph_cfg_valid(cfg_ns);
+    r_ns := tpu_qwen4_emit_bounded_ipo_step_module(buf1[..], cfg_ns);
+    #assert r_ns.status == TpuEmitStatus.ok && r_ns.written > r1.written;
+    m_ns := cast(string) buf1[0 ..< r_ns.written];
+    #assert tpu_q4_verify_mlir_ssa(m_ns);
+    #assert tpu_test_contains(m_ns, "func.func private @qwen4_nullspace_project_a");
+    #assert tpu_test_contains(m_ns, "%u_nullspace: tensor<2048x16xf32>");
+    #assert tpu_test_contains(m_ns, "%la_proj, %ns_resid = func.call @qwen4_nullspace_project_a");
+    #assert tpu_q4_count_substr(m_ns, "tf.aliasing_output = ") == 3;
+    bad_ns1 := cfg; bad_ns1.attn_only = false; bad_ns1.nullspace_k = 16;
+    #assert !tpu_qwen4_graph_cfg_valid(bad_ns1);
+    bad_ns2 := cfg; bad_ns2.nullspace_k = 129;
+    #assert !tpu_qwen4_graph_cfg_valid(bad_ns2);
 }

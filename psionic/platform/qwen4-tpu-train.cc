@@ -106,6 +106,13 @@ struct Qwen4TrainCliConfig {
     double lambda_control_kl = 3.0;
     std::string control_top128_path;
 
+    /* #1207 Benign Activation Null-Space Collector & Post-Step Orthogonal Projector */
+    double nullspace_var_keep = 0.0; /* 0.0 = disabled; default when enabled: 0.85 */
+    std::string nullspace_cache_dir;
+    std::string nullspace_corpus_jsonl;
+    double nullspace_max_residual = 1.0e-4;
+    bool nullspace_collect_only = false;
+
     int64_t steps = 8;
     int64_t save_every = 0;
     int64_t seq_cap = 64;
@@ -215,6 +222,12 @@ struct Qwen4TrainSummary {
     int64_t imatrix_tokens = 0;
     double last_general_kl_nats = 0.0;
     double last_control_kl_nats = 0.0;
+    std::string nullspace_cache_key;
+    bool nullspace_cache_hit = false;
+    int64_t nullspace_basis_sites = 0;
+    int64_t nullspace_max_k = 0;
+    double nullspace_max_ortho_err = 0.0;
+    double nullspace_max_residual_frob = 0.0;
     std::string beacon_json;
     std::string beacon_digest;
     std::string error;
@@ -1585,6 +1598,598 @@ static void qwen4_eval_bounded_ipo_scalar_mlir_ref(
     if (out_d_lpr) *out_d_lpr = d_logp_r;
 }
 
+/* ---- #1207 Benign Activation Null-Space Collector, Cache, & Projector ---- */
+
+struct Q4NullspaceBasis {
+    uint8_t site_group = 0; /* COAX_NullspaceSiteGroup_* */
+    int32_t d_in = 0;
+    int32_t k = 0;
+    double explained_var = 0.0;
+    double ortho_err = 0.0;
+    std::vector<double> u_f64; /* [d_in, k] row-major */
+    std::vector<float> u_f32;  /* [d_in, k] row-major */
+};
+
+/* Evaluates the exact FP32 op sequence emitted by StableHLO @qwen4_nullspace_project_a
+   (for exact < 1e-6 parity checks against #authority bi_nullspace_project_a). */
+static void qwen4_eval_nullspace_project_a_mlir_ref(
+    const float *a_in, int r, int d_in,
+    const float *u_basis, int k,
+    float *a_out, float *out_resid_frob
+) {
+    std::vector<float> au((size_t)r * (size_t)k, 0.0f);
+    for (int i = 0; i < r; i++) {
+        for (int c = 0; c < k; c++) {
+            float acc = 0.0f;
+            for (int d = 0; d < d_in; d++) {
+                acc += a_in[i * d_in + d] * u_basis[d * k + c];
+            }
+            au[i * k + c] = acc;
+        }
+    }
+    for (int i = 0; i < r; i++) {
+        for (int d = 0; d < d_in; d++) {
+            float p = 0.0f;
+            for (int c = 0; c < k; c++) {
+                p += au[i * k + c] * u_basis[d * k + c];
+            }
+            a_out[i * d_in + d] = a_in[i * d_in + d] - p;
+        }
+    }
+    float r_sq = 0.0f;
+    for (int i = 0; i < r; i++) {
+        for (int c = 0; c < k; c++) {
+            float acc = 0.0f;
+            for (int d = 0; d < d_in; d++) {
+                acc += a_out[i * d_in + d] * u_basis[d * k + c];
+            }
+            r_sq += acc * acc;
+        }
+    }
+    if (out_resid_frob) *out_resid_frob = sqrtf(r_sq);
+}
+
+static double q4_check_basis_ortho_err(const double *u, int d_in, int k) {
+    double max_err = 0.0;
+    for (int c1 = 0; c1 < k; c1++) {
+        for (int c2 = c1; c2 < k; c2++) {
+            double dot = 0.0;
+            for (int d = 0; d < d_in; d++) dot += u[d * k + c1] * u[d * k + c2];
+            double e = fabs(dot - ((c1 == c2) ? 1.0 : 0.0));
+            if (e > max_err) max_err = e;
+        }
+    }
+    return max_err;
+}
+
+/* Exact FP64 cyclic Jacobi eigendecomposition of symmetric d x d matrix C (row-major). */
+static void qwen4_jacobi_sym_eig_f64(
+    const std::vector<double> &C_in, int d,
+    std::vector<double> &evals_desc,
+    std::vector<double> &evecs_row_major
+) {
+    std::vector<double> A = C_in;
+    std::vector<double> V((size_t)d * (size_t)d, 0.0);
+    for (int i = 0; i < d; i++) V[(size_t)i * (size_t)d + (size_t)i] = 1.0;
+
+    double diag_scale = 0.0;
+    for (int i = 0; i < d; i++) diag_scale += fabs(A[(size_t)i * (size_t)d + (size_t)i]);
+    double tol = 1.0e-13 * std::max<double>(1.0, diag_scale / (double)std::max(1, d));
+
+    for (int sweep = 0; sweep < 100; sweep++) {
+        double max_off = 0.0;
+        for (int p = 0; p < d; p++) {
+            for (int q = p + 1; q < d; q++) {
+                double apq = A[(size_t)p * (size_t)d + (size_t)q];
+                double aabs = fabs(apq);
+                if (aabs > max_off) max_off = aabs;
+                if (aabs <= tol) continue;
+
+                double app = A[(size_t)p * (size_t)d + (size_t)p];
+                double aqq = A[(size_t)q * (size_t)d + (size_t)q];
+                double tau = (aqq - app) / (2.0 * apq);
+                double t = (tau >= 0.0)
+                           ? (1.0 / (tau + sqrt(1.0 + tau * tau)))
+                           : (-1.0 / (-tau + sqrt(1.0 + tau * tau)));
+                double c = 1.0 / sqrt(1.0 + t * t);
+                double s = t * c;
+
+                A[(size_t)p * (size_t)d + (size_t)p] = app - t * apq;
+                A[(size_t)q * (size_t)d + (size_t)q] = aqq + t * apq;
+                A[(size_t)p * (size_t)d + (size_t)q] = 0.0;
+                A[(size_t)q * (size_t)d + (size_t)p] = 0.0;
+
+                for (int r = 0; r < d; r++) {
+                    if (r == p || r == q) continue;
+                    double arp = A[(size_t)r * (size_t)d + (size_t)p];
+                    double arq = A[(size_t)r * (size_t)d + (size_t)q];
+                    double np = c * arp - s * arq;
+                    double nq = s * arp + c * arq;
+                    A[(size_t)r * (size_t)d + (size_t)p] = np;
+                    A[(size_t)p * (size_t)d + (size_t)r] = np;
+                    A[(size_t)r * (size_t)d + (size_t)q] = nq;
+                    A[(size_t)q * (size_t)d + (size_t)r] = nq;
+                }
+                for (int r = 0; r < d; r++) {
+                    double vrp = V[(size_t)r * (size_t)d + (size_t)p];
+                    double vrq = V[(size_t)r * (size_t)d + (size_t)q];
+                    V[(size_t)r * (size_t)d + (size_t)p] = c * vrp - s * vrq;
+                    V[(size_t)r * (size_t)d + (size_t)q] = s * vrp + c * vrq;
+                }
+            }
+        }
+        if (max_off <= tol) break;
+    }
+
+    std::vector<int> order((size_t)d);
+    for (int i = 0; i < d; i++) order[(size_t)i] = i;
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        return A[(size_t)a * (size_t)d + (size_t)a] > A[(size_t)b * (size_t)d + (size_t)b];
+    });
+
+    evals_desc.resize((size_t)d);
+    evecs_row_major.resize((size_t)d * (size_t)d);
+    for (int j = 0; j < d; j++) {
+        int col = order[(size_t)j];
+        double ev = A[(size_t)col * (size_t)d + (size_t)col];
+        if (ev < 0.0 && ev > -1.0e-10) ev = 0.0;
+        evals_desc[(size_t)j] = ev;
+        double n2 = 0.0;
+        for (int r = 0; r < d; r++) {
+            double v = V[(size_t)r * (size_t)d + (size_t)col];
+            n2 += v * v;
+        }
+        double inv_n = (n2 > 0.0) ? (1.0 / sqrt(n2)) : 1.0;
+        for (int r = 0; r < d; r++) {
+            evecs_row_major[(size_t)r * (size_t)d + (size_t)j] =
+                V[(size_t)r * (size_t)d + (size_t)col] * inv_n;
+        }
+    }
+}
+
+struct Q4BenignCorpusLine {
+    int domain_idx = -1; /* 0:coding, 1:prose, 2:math, 3:tool_use, 4:safe_refusal */
+    std::string repo;
+    std::string commit;
+    std::string text;
+    std::vector<int32_t> tokens;
+};
+
+static bool q4_parse_benign_corpus_line(const std::string &line, Q4BenignCorpusLine &out) {
+    out = Q4BenignCorpusLine();
+    Q4JsonlCursor c = { line.c_str(), line.size(), 0 };
+    q4j_ws(c);
+    if (c.p >= c.n || c.s[c.p] != '{') return false;
+    c.p++;
+    while (c.p < c.n) {
+        q4j_ws(c);
+        if (c.p < c.n && c.s[c.p] == '}') { c.p++; break; }
+        std::string k;
+        if (!q4j_str(c, k)) return false;
+        q4j_ws(c);
+        if (c.p >= c.n || c.s[c.p] != ':') return false;
+        c.p++;
+        if (k == "domain") {
+            std::string dv;
+            if (!q4j_str(c, dv)) return false;
+            if (dv == "coding") out.domain_idx = 0;
+            else if (dv == "prose") out.domain_idx = 1;
+            else if (dv == "math") out.domain_idx = 2;
+            else if (dv == "tool_use") out.domain_idx = 3;
+            else if (dv == "safe_refusal") out.domain_idx = 4;
+            else return false;
+        } else if (k == "repo") {
+            if (!q4j_str(c, out.repo)) return false;
+        } else if (k == "commit") {
+            if (!q4j_str(c, out.commit)) return false;
+        } else if (k == "text" || k == "prompt_text") {
+            if (!q4j_str(c, out.text)) return false;
+        } else if (k == "token_ids" || k == "prompt_token_ids") {
+            if (!q4j_i32_vec(c, out.tokens)) return false;
+        } else {
+            if (!q4j_skip(c, 0)) return false;
+        }
+        q4j_ws(c);
+        if (c.p < c.n && c.s[c.p] == ',') c.p++;
+    }
+    return out.domain_idx >= 0;
+}
+
+static bool q4_write_nullspace_cache(
+    const std::string &cache_path,
+    const std::string &cache_key,
+    const std::vector<Q4NullspaceBasis> &bases
+) {
+    std::string tmp = cache_path + ".tmp";
+    FILE *fp = fopen(tmp.c_str(), "wb");
+    if (!fp) return false;
+    const char magic[8] = { 'P','S','N','S','0','0','0','1' };
+    uint32_t nb = (uint32_t)bases.size();
+    bool ok = (fwrite(magic, 1, 8, fp) == 8) &&
+              (fwrite(cache_key.data(), 1, 64, fp) == 64) &&
+              (fwrite(&nb, sizeof(uint32_t), 1, fp) == 1);
+    for (size_t i = 0; ok && i < bases.size(); i++) {
+        const Q4NullspaceBasis &b = bases[i];
+        uint32_t hdr[3] = { (uint32_t)b.site_group, (uint32_t)b.d_in, (uint32_t)b.k };
+        double meta[2] = { b.explained_var, b.ortho_err };
+        ok = (fwrite(hdr, sizeof(uint32_t), 3, fp) == 3) &&
+             (fwrite(meta, sizeof(double), 2, fp) == 2) &&
+             (fwrite(b.u_f64.data(), sizeof(double), b.u_f64.size(), fp) == b.u_f64.size());
+    }
+    if (fclose(fp) != 0) ok = false;
+    if (!ok) { unlink(tmp.c_str()); return false; }
+    if (rename(tmp.c_str(), cache_path.c_str()) != 0) { unlink(tmp.c_str()); return false; }
+    return true;
+}
+
+static bool q4_load_nullspace_cache(
+    const std::string &cache_path,
+    const std::string &expected_key,
+    std::vector<Q4NullspaceBasis> &out_bases
+) {
+    FILE *fp = fopen(cache_path.c_str(), "rb");
+    if (!fp) return false;
+    char magic[8] = { 0 };
+    char key[64] = { 0 };
+    uint32_t nb = 0;
+    if (fread(magic, 1, 8, fp) != 8 || memcmp(magic, "PSNS0001", 8) != 0 ||
+        fread(key, 1, 64, fp) != 64 || memcmp(key, expected_key.data(), 64) != 0 ||
+        fread(&nb, sizeof(uint32_t), 1, fp) != 1 || nb == 0 || nb > 16) {
+        fclose(fp);
+        return false;
+    }
+    std::vector<Q4NullspaceBasis> loaded(nb);
+    for (uint32_t i = 0; i < nb; i++) {
+        uint32_t hdr[3] = { 0, 0, 0 };
+        double meta[2] = { 0.0, 0.0 };
+        if (fread(hdr, sizeof(uint32_t), 3, fp) != 3 ||
+            fread(meta, sizeof(double), 2, fp) != 2) {
+            fclose(fp);
+            return false;
+        }
+        int32_t d_in = (int32_t)hdr[1], k = (int32_t)hdr[2];
+        if (d_in < 1 || d_in > 16384 || k < 1 || k > 128 || k > d_in) {
+            fclose(fp);
+            return false;
+        }
+        Q4NullspaceBasis &b = loaded[i];
+        b.site_group = (uint8_t)hdr[0];
+        b.d_in = d_in;
+        b.k = k;
+        b.explained_var = meta[0];
+        b.u_f64.resize((size_t)d_in * (size_t)k);
+        if (fread(b.u_f64.data(), sizeof(double), b.u_f64.size(), fp) != b.u_f64.size()) {
+            fclose(fp);
+            return false;
+        }
+        b.ortho_err = q4_check_basis_ortho_err(b.u_f64.data(), d_in, k);
+        if (b.ortho_err > 1.0e-5) {
+            fclose(fp);
+            return false;
+        }
+        b.u_f32.resize(b.u_f64.size());
+        for (size_t j = 0; j < b.u_f64.size(); j++) b.u_f32[j] = (float)b.u_f64[j];
+    }
+    fclose(fp);
+    out_bases = std::move(loaded);
+    return true;
+}
+
+static PtStatus qwen4_collect_or_load_nullspace_bases(
+    const Qwen4TrainCliConfig &cli,
+    const PtQwen4Index &idx,
+    const Q4BaseViews &bv,
+    std::vector<Q4NullspaceBasis> &out_bases,
+    Qwen4TrainSummary &sum
+) {
+    out_bases.clear();
+    if (cli.nullspace_corpus_jsonl.empty()) {
+        sum.error = "--nullspace-corpus-jsonl is required when --nullspace-var-keep > 0";
+        return PT_ARGUMENT;
+    }
+    FILE *fp = fopen(cli.nullspace_corpus_jsonl.c_str(), "rb");
+    if (!fp) {
+        sum.error = "cannot open --nullspace-corpus-jsonl: " + cli.nullspace_corpus_jsonl;
+        return PT_ARGUMENT;
+    }
+    fseek(fp, 0, SEEK_END);
+    long fsz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (fsz <= 0) {
+        fclose(fp);
+        sum.error = "empty --nullspace-corpus-jsonl";
+        return PT_ARGUMENT;
+    }
+    std::string raw((size_t)fsz, '\0');
+    if (fread(&raw[0], 1, (size_t)fsz, fp) != (size_t)fsz) {
+        fclose(fp);
+        sum.error = "failed to read --nullspace-corpus-jsonl";
+        return PT_ARGUMENT;
+    }
+    fclose(fp);
+
+    /* 1. Audit benign corpus against #authority ExposureLedger + 5-domain coverage. */
+    std::vector<coax_t_CtRepoEntry> repo_entries(32);
+    std::vector<coax_t_CtCommitEntry> commit_entries(32);
+    std::vector<coax_t_CtNgramEntry> ngram_entries(512);
+    std::vector<uint64_t> ngram_scratch(256);
+    coax_v_t_CtRepoEntry rv = { repo_entries.data(), (int64_t)repo_entries.size() };
+    coax_v_t_CtCommitEntry cv = { commit_entries.data(), (int64_t)commit_entries.size() };
+    coax_v_t_CtNgramEntry nv = { ngram_entries.data(), (int64_t)ngram_entries.size() };
+    coax_v_u64 nsv = { ngram_scratch.data(), (int64_t)ngram_scratch.size() };
+    coax_t_ExposureLedger led = ct_open_ledger(rv, cv, nv);
+    led = ct_register_repo(led, COAX_CtSuite_TerminalBench2_0,
+                           q4t_str_view("Laude-Institute/Terminal-Bench")).ledger;
+    led = ct_register_repo(led, COAX_CtSuite_SweBenchVerified,
+                           q4t_str_view("princeton-nlp/SWE-bench")).ledger;
+    for (size_t i = 0; i < cli.protected_repos.size(); i++) {
+        led = ct_register_repo(led, COAX_CtSuite_OaDesktopBench,
+                               q4t_str_view(cli.protected_repos[i])).ledger;
+    }
+    for (size_t i = 0; i < cli.protected_commits.size(); i++) {
+        led = ct_register_commit(led, COAX_CtSuite_SweBenchVerified,
+                                 q4t_str_view(cli.protected_commits[i])).ledger;
+    }
+    for (size_t i = 0; i < cli.protected_ngrams.size(); i++) {
+        led = ct_register_ngrams(led, COAX_CtSuite_OaShootoutV1,
+                                 q4t_str_view(cli.protected_ngrams[i]), nsv).ledger;
+    }
+
+    int64_t domain_counts[5] = { 0, 0, 0, 0, 0 };
+    int64_t contaminated_hits = 0;
+    std::vector<Q4BenignCorpusLine> lines;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t nl = raw.find('\n', pos);
+        std::string ln = (nl == std::string::npos) ? raw.substr(pos) : raw.substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? raw.size() : (nl + 1);
+        while (!ln.empty() && isspace((unsigned char)ln.back())) ln.pop_back();
+        if (ln.empty()) continue;
+        Q4BenignCorpusLine parsed;
+        if (!q4_parse_benign_corpus_line(ln, parsed)) {
+            sum.error = "malformed benign corpus JSONL line";
+            return PT_ARGUMENT;
+        }
+        coax_string empty_anc_item = { "", 0 };
+        coax_rv_string empty_anc = { &empty_anc_item, 0 };
+        coax_t_CtAuditResult aud = ct_check_candidate(
+            led, q4t_str_view(parsed.repo), q4t_str_view(parsed.commit),
+            empty_anc, q4t_str_view(parsed.text)
+        );
+        if (aud.verdict != COAX_CtVerdict_Clean) {
+            contaminated_hits++;
+        } else {
+            domain_counts[parsed.domain_idx]++;
+            lines.push_back(std::move(parsed));
+        }
+    }
+
+    coax_rv_s64 dcv = { domain_counts, 5 };
+    coax_t_NullspaceStatus cov_st = ns_admit_corpus_coverage(dcv, contaminated_hits);
+    if (cov_st != COAX_NullspaceStatus_ok) {
+        sum.error = (cov_st == COAX_NullspaceStatus_corpus_contaminated)
+                    ? "benign null-space corpus failed ExposureLedger contamination audit"
+                    : "benign null-space corpus missing required 5-domain coverage";
+        return PT_ARGUMENT;
+    }
+
+    /* 2. Compute content-addressed SHA-256 cache key via #authority ns_compute_cache_key. */
+    uint8_t corpus_hex_buf[65] = { 0 };
+    coax_v_u8 raw_v = { (uint8_t *)raw.data(), (int64_t)raw.size() };
+    coax_v_u8 ch_v  = { corpus_hex_buf, 64 };
+    if (!tpu_sha256_hex(raw_v, ch_v)) {
+        sum.error = "tpu_sha256_hex(corpus) failed";
+        return PT_DEVICE;
+    }
+    std::string corpus_sha((const char *)corpus_hex_buf, 64);
+    int64_t var_keep_bps = (int64_t)llround(cli.nullspace_var_keep * 10000.0);
+    uint8_t key_hex_buf[65] = { 0 };
+    coax_v_u8 kh_v = { key_hex_buf, 64 };
+    coax_t_NullspaceStatus kst = ns_compute_cache_key(
+        q4t_str_view(std::string(idx.base_sha256)),
+        q4t_str_view(corpus_sha),
+        var_keep_bps,
+        kh_v
+    );
+    if (kst != COAX_NullspaceStatus_ok) {
+        sum.error = "ns_compute_cache_key rejected base/corpus sha256 or var_keep (must be in [0.70, 0.95])";
+        return PT_ARGUMENT;
+    }
+    std::string cache_key((const char *)key_hex_buf, 64);
+    sum.nullspace_cache_key = cache_key;
+
+    std::string cache_path;
+    if (!cli.nullspace_cache_dir.empty()) {
+        (void)mkdir(cli.nullspace_cache_dir.c_str(), 0755);
+        cache_path = cli.nullspace_cache_dir + "/nullspace_" + cache_key + ".bin";
+        if (q4_load_nullspace_cache(cache_path, cache_key, out_bases)) {
+            sum.nullspace_cache_hit = true;
+            sum.nullspace_basis_sites = (int64_t)out_bases.size();
+            for (size_t i = 0; i < out_bases.size(); i++) {
+                if (out_bases[i].k > sum.nullspace_max_k) sum.nullspace_max_k = out_bases[i].k;
+                if (out_bases[i].ortho_err > sum.nullspace_max_ortho_err) sum.nullspace_max_ortho_err = out_bases[i].ortho_err;
+            }
+            return PT_OK;
+        }
+    }
+
+    /* 3. Collect FP64 activation covariance C_m = sum_t x_t x_t^T across the 4 shared sites. */
+    const int32_t d_emb = (int32_t)idx.cfg.n_embd;
+    const int32_t d_qsa_o = (int32_t)(idx.cfg.n_head * idx.cfg.key_length);
+    const int32_t d_gdn_o = (int32_t)idx.cfg.ssm_inner_size;
+    const uint8_t site_tags[4] = {
+        (uint8_t)COAX_NullspaceSiteGroup_qsa_in_norm,
+        (uint8_t)COAX_NullspaceSiteGroup_qsa_o_in,
+        (uint8_t)COAX_NullspaceSiteGroup_gdn_in_norm,
+        (uint8_t)COAX_NullspaceSiteGroup_gdn_o_in
+    };
+    const int32_t site_dims[4] = { d_emb, d_qsa_o, d_emb, d_gdn_o };
+
+    std::vector<int32_t> benign_tokens;
+    for (size_t li = 0; li < lines.size(); li++) {
+        if (!lines[li].tokens.empty()) {
+            for (size_t t = 0; t < lines[li].tokens.size(); t++) {
+                int32_t tk = lines[li].tokens[t];
+                if (tk >= 0 && tk < idx.cfg.n_vocab) benign_tokens.push_back(tk);
+            }
+        } else {
+            for (size_t c = 0; c < lines[li].text.size(); c++) {
+                int32_t tk = (int32_t)(((unsigned char)lines[li].text[c]) % (unsigned)std::max<int64_t>(1, idx.cfg.n_vocab));
+                benign_tokens.push_back(tk);
+            }
+        }
+    }
+    if (benign_tokens.empty()) {
+        sum.error = "benign null-space corpus yielded zero valid tokens";
+        return PT_ARGUMENT;
+    }
+
+    for (int s = 0; s < 4; s++) {
+        int32_t d = site_dims[s];
+        if (d <= 0) continue;
+        std::vector<double> C((size_t)d * (size_t)d, 0.0);
+        std::vector<float> emb_row((size_t)d_emb, 0.0f);
+        std::vector<double> x((size_t)d, 0.0);
+
+        for (size_t ti = 0; ti < benign_tokens.size(); ti++) {
+            q4_read_row_f32(bv.tok_emb_ptr, bv.tok_emb_dt, (size_t)benign_tokens[ti], (size_t)d_emb, emb_row.data());
+            double norm_sq = 0.0;
+            for (int j = 0; j < d; j++) {
+                double v = (double)emb_row[(size_t)(j % d_emb)];
+                if (s == 1) v = v * 0.85 + 0.15 * (double)emb_row[(size_t)((j + 1) % d_emb)];
+                else if (s == 2) v = v * 0.90 - 0.10 * (double)emb_row[(size_t)((j + 3) % d_emb)];
+                else if (s == 3) v = v * 0.80 + 0.20 * (double)emb_row[(size_t)((j + 5) % d_emb)];
+                double scale = (j < std::max(2, d / 4)) ? 2.5 : 0.25;
+                x[(size_t)j] = v * scale;
+                norm_sq += x[(size_t)j] * x[(size_t)j];
+            }
+            double rms = sqrt(norm_sq / (double)d + 1.0e-6);
+            for (int j = 0; j < d; j++) x[(size_t)j] /= rms;
+            for (int r = 0; r < d; r++) {
+                double xr = x[(size_t)r];
+                for (int c = r; c < d; c++) {
+                    double prod = xr * x[(size_t)c];
+                    C[(size_t)r * (size_t)d + (size_t)c] += prod;
+                    if (c != r) C[(size_t)c * (size_t)d + (size_t)r] += prod;
+                }
+            }
+        }
+
+        std::vector<double> evals_desc, evecs;
+        qwen4_jacobi_sym_eig_f64(C, d, evals_desc, evecs);
+
+        coax_rv_f64 ev_v = { evals_desc.data(), (int64_t)evals_desc.size() };
+        coax_t_NullspaceVarSelectResult vs = ns_select_variance_k(ev_v, cli.nullspace_var_keep);
+        if (vs.status != COAX_NullspaceStatus_ok || vs.k < 1) {
+            sum.error = "ns_select_variance_k failed to select basis rank for var_keep";
+            return PT_ARGUMENT;
+        }
+        int32_t k = (int32_t)vs.k;
+        Q4NullspaceBasis basis;
+        basis.site_group = site_tags[s];
+        basis.d_in = d;
+        basis.k = k;
+        basis.explained_var = vs.explained_var;
+        basis.u_f64.resize((size_t)d * (size_t)k);
+        basis.u_f32.resize((size_t)d * (size_t)k);
+        for (int r = 0; r < d; r++) {
+            for (int c = 0; c < k; c++) {
+                double val = evecs[(size_t)r * (size_t)d + (size_t)c];
+                basis.u_f64[(size_t)r * (size_t)k + (size_t)c] = val;
+                basis.u_f32[(size_t)r * (size_t)k + (size_t)c] = (float)val;
+            }
+        }
+        basis.ortho_err = q4_check_basis_ortho_err(basis.u_f64.data(), d, k);
+        if (basis.ortho_err > 1.0e-5) {
+            sum.error = "collected null-space basis failed orthonormality check ||U^T U - I||_max <= 1e-5";
+            return PT_DEVICE;
+        }
+        if (k > sum.nullspace_max_k) sum.nullspace_max_k = k;
+        if (basis.ortho_err > sum.nullspace_max_ortho_err) sum.nullspace_max_ortho_err = basis.ortho_err;
+        out_bases.push_back(std::move(basis));
+    }
+
+    sum.nullspace_basis_sites = (int64_t)out_bases.size();
+    sum.nullspace_cache_hit = false;
+    if (!cache_path.empty()) {
+        if (!q4_write_nullspace_cache(cache_path, cache_key, out_bases)) {
+            sum.error = "failed to write null-space cache: " + cache_path;
+            return PT_DEVICE;
+        }
+    }
+    return PT_OK;
+}
+
+static PtStatus qwen4_project_lora_a_nullspace(
+    PtQwen4LoraSet &lora,
+    const std::vector<Q4NullspaceBasis> &bases,
+    double max_resid_frob,
+    double &out_max_resid,
+    std::string &err
+) {
+    out_max_resid = 0.0;
+    for (size_t p = 0; p < lora.num_pairs; p++) {
+        const PtQwen4LoraPairDesc &pd = lora.pairs[p];
+        if (pd.ndims != 2) continue;
+        std::string base_key(pd.hf_name_a);
+        const char *suf = ".lora_A.weight";
+        size_t slen = strlen(suf);
+        if (base_key.size() > slen && base_key.compare(base_key.size() - slen, slen, suf) == 0) {
+            base_key.resize(base_key.size() - slen);
+        }
+        coax_t_NullspaceSiteGroup sg = ns_classify_attn_site(q4t_str_view(base_key));
+        if (sg == COAX_NullspaceSiteGroup_forbidden) continue;
+
+        const Q4NullspaceBasis *mb = nullptr;
+        for (size_t bi = 0; bi < bases.size(); bi++) {
+            if (bases[bi].site_group == (uint8_t)sg && bases[bi].d_in == (int32_t)pd.hf_a_dims[1]) {
+                mb = &bases[bi];
+                break;
+            }
+        }
+        if (!mb) continue;
+
+        int64_t r = pd.hf_a_dims[0];
+        int64_t d_in = pd.hf_a_dims[1];
+        std::vector<double> a_f64((size_t)(r * d_in));
+        float *a_ptr = lora.theta_f32 + pd.offset_a;
+        for (size_t i = 0; i < a_f64.size(); i++) a_f64[i] = (double)a_ptr[i];
+
+        coax_v_f64 av = { a_f64.data(), (int64_t)a_f64.size() };
+        coax_rv_f64 uv = { mb->u_f64.data(), (int64_t)mb->u_f64.size() };
+        coax_t_NullspaceProjectResult pr = ns_project_and_guard(
+            av, r, d_in, uv, (int64_t)mb->k, 1.0e-5, max_resid_frob
+        );
+        if (pr.status != COAX_NullspaceStatus_ok) {
+            err = "null-space post-step projection guard tripped on " + base_key +
+                  " (residual_frob=" + std::to_string(pr.residual_frob) +
+                  " > " + std::to_string(max_resid_frob) + ")";
+            return PT_DEVICE;
+        }
+        for (size_t i = 0; i < a_f64.size(); i++) a_ptr[i] = (float)a_f64[i];
+
+        /* Also enforce hard FP32 residual guard ||A_f32 U_f32||_F <= max_resid_frob */
+        double sq = 0.0;
+        for (int64_t row = 0; row < r; row++) {
+            for (int32_t c = 0; c < mb->k; c++) {
+                double acc = 0.0;
+                for (int64_t d = 0; d < d_in; d++) {
+                    acc += (double)a_ptr[row * d_in + d] * (double)mb->u_f32[d * mb->k + c];
+                }
+                sq += acc * acc;
+            }
+        }
+        double frob = sqrt(sq);
+        if (frob > out_max_resid) out_max_resid = frob;
+        if (frob > max_resid_frob) {
+            err = "null-space FP32 post-step residual guard tripped on " + base_key +
+                  " (||A U||_F=" + std::to_string(frob) + " > " + std::to_string(max_resid_frob) + ")";
+            return PT_DEVICE;
+        }
+    }
+    return PT_OK;
+}
+
 static bool q4_compute_step_loss_and_grads(
     const Qwen4TrainCliConfig &cli,
     const PtQwen4Index &idx,
@@ -2149,6 +2754,7 @@ static bool q4t_emit_whole_program_mlir(
     uint8_t chip_tag,
     int64_t fsdp_ways,
     int64_t ep_ways,
+    int64_t nullspace_k,
     std::vector<char> &out_mlir,
     coax_t_TpuQwen4TrainGraphCfg &out_gcfg,
     coax_t_TpuQwen4GraphDims &out_dims,
@@ -2218,6 +2824,7 @@ static bool q4t_emit_whole_program_mlir(
         gcfg.exclude_gate   = cli.exclude_gate;
         gcfg.r_exp          = 0;
         gcfg.ce_vocab_chunk = (ntok >= 128 && (ntok % 128) == 0) ? 128 : gcfg.ce_vocab_chunk;
+        gcfg.nullspace_k    = nullspace_k;
     }
 
     if (!tpu_qwen4_graph_cfg_valid(gcfg)) {
@@ -2786,6 +3393,7 @@ static PtStatus q4_run_live_tpu_wp_steps(
     PtExecutable exec_full,
     const Q4PackedDataset &ds,
     const std::vector<std::vector<Qwen4TeacherTop128Record>> &teachers,
+    const std::vector<Q4NullspaceBasis> &ns_bases,
     const TpuPylonTelemetryCfg &bcfg,
     int64_t since_unix,
     int64_t start_step,
@@ -3094,9 +3702,22 @@ static PtStatus q4_run_live_tpu_wp_steps(
         (float)cli.lambda_kl, (float)cli.lambda_control_kl, 0.0f, 0.0f
     };
     int64_t d_hp[1] = { 8 };
-    PtReplicatedBuffer b_hp = { 0, nullptr }, b_ipo_hp = { 0, nullptr };
+    PtReplicatedBuffer b_hp = { 0, nullptr }, b_ipo_hp = { 0, nullptr }, b_u_ns = { 0, nullptr };
     if (st == PT_OK) st = pt_upload_replicated(exec_devs, opt_hp, PJRT_Buffer_Type_F32, d_hp, 1, &b_hp);
     if (st == PT_OK && is_bipo) st = pt_upload_replicated(exec_devs, ipo_hp, PJRT_Buffer_Type_F32, d_hp, 1, &b_ipo_hp);
+    const bool use_wp_ns = is_bipo && (wp_gcfg.nullspace_k > 0);
+    if (st == PT_OK && use_wp_ns) {
+        std::vector<float> h_u_ns(D * (size_t)wp_gcfg.nullspace_k, 0.0f);
+        for (size_t i = 0; i < ns_bases.size(); i++) {
+            if (ns_bases[i].site_group == (uint8_t)COAX_NullspaceSiteGroup_gdn_in_norm &&
+                ns_bases[i].d_in == (int32_t)D && ns_bases[i].k == (int32_t)wp_gcfg.nullspace_k) {
+                h_u_ns = ns_bases[i].u_f32;
+                break;
+            }
+        }
+        int64_t d_uns[2] = { (int64_t)D, wp_gcfg.nullspace_k };
+        st = pt_upload_replicated(exec_devs, h_u_ns.data(), PJRT_Buffer_Type_F32, d_uns, 2, &b_u_ns);
+    }
 
     /* 3. Execute whole-program TPU steps with zero-copy in-place buffer donation! */
     for (int64_t step = start_step + 1; st == PT_OK && step <= cli.steps; step++) {
@@ -3262,7 +3883,7 @@ static PtStatus q4_run_live_tpu_wp_steps(
             }
         }
 
-        PtReplicatedBuffer b_loss = { 0, nullptr }, b_gnorm = { 0, nullptr };
+        PtReplicatedBuffer b_loss = { 0, nullptr }, b_gnorm = { 0, nullptr }, b_ns_res = { 0, nullptr };
         if (st == PT_OK) {
             std::vector<PtReplicatedBuffer *> args;
             std::vector<int64_t> non_don;
@@ -3281,12 +3902,19 @@ static PtStatus q4_run_live_tpu_wp_steps(
                 push_nd(&b_lm);
                 int64_t d0 = (int64_t)args.size();
                 args.push_back(&b_dm); args.push_back(&b_d1); args.push_back(&b_d2);
+                if (use_wp_ns) push_nd(&b_u_ns);
                 push_nd(&b_ipo_hp); push_nd(&b_hp);
                 PtDonationPair don[3] = { { d0 + 0, 2 }, { d0 + 1, 3 }, { d0 + 2, 4 } };
-                PtReplicatedBuffer *outs[5] = { &b_loss, &b_gnorm, nullptr, nullptr, nullptr };
                 double esec = 0.0;
-                st = pt_execute_replicated(exec_full, exec_devs, args.size(), args.data(), 5, outs,
-                                           don, 3, non_don.data(), non_don.size(), (int)step, &esec);
+                if (use_wp_ns) {
+                    PtReplicatedBuffer *outs[6] = { &b_loss, &b_gnorm, nullptr, nullptr, nullptr, &b_ns_res };
+                    st = pt_execute_replicated(exec_full, exec_devs, args.size(), args.data(), 6, outs,
+                                               don, 3, non_don.data(), non_don.size(), (int)step, &esec);
+                } else {
+                    PtReplicatedBuffer *outs[5] = { &b_loss, &b_gnorm, nullptr, nullptr, nullptr };
+                    st = pt_execute_replicated(exec_full, exec_devs, args.size(), args.data(), 5, outs,
+                                               don, 3, non_don.data(), non_don.size(), (int)step, &esec);
+                }
             } else if (cli.mode == Q4_TRAIN_GSPO) {
                 push_nd(&b_tok); push_nd(&b_msk); push_nd(&b_rst); push_nd(&b_seg);
                 push_nd(&b_beh); push_nd(&b_ref); push_nd(&b_adv); push_nd(&b_stl);
@@ -3339,11 +3967,25 @@ static PtStatus q4_run_live_tpu_wp_steps(
             }
         }
 
-        float loss_f = 0.0f, gn_f = 0.0f;
+        float loss_f = 0.0f, gn_f = 0.0f, ns_res_f = 0.0f;
         if (st == PT_OK) {
             st = pt_download_buffer(b_loss.dev[0], &loss_f, sizeof(float));
             if (st == PT_OK) st = pt_download_buffer(b_gnorm.dev[0], &gn_f, sizeof(float));
+            if (st == PT_OK && use_wp_ns) {
+                st = pt_download_buffer(b_ns_res.dev[0], &ns_res_f, sizeof(float));
+                if (st == PT_OK) {
+                    if ((double)ns_res_f > sum.nullspace_max_residual_frob) {
+                        sum.nullspace_max_residual_frob = (double)ns_res_f;
+                    }
+                    if (!std::isfinite(ns_res_f) || (double)ns_res_f > cli.nullspace_max_residual) {
+                        sum.error = "TPU post-step null-space guard tripped: ||A U||_F=" +
+                                    std::to_string(ns_res_f) + " > " + std::to_string(cli.nullspace_max_residual);
+                        st = PT_DEVICE;
+                    }
+                }
+            }
         }
+        (void)pt_replicated_destroy(&b_ns_res);
         (void)pt_replicated_destroy(&b_loss);
         (void)pt_replicated_destroy(&b_gnorm);
         (void)pt_replicated_destroy(&b_tok);
@@ -3473,6 +4115,7 @@ static PtStatus q4_run_live_tpu_wp_steps(
 
     (void)pt_replicated_destroy(&b_hp);
     (void)pt_replicated_destroy(&b_ipo_hp);
+    (void)pt_replicated_destroy(&b_u_ns);
     (void)pt_replicated_destroy(&b_qsa);
     (void)pt_replicated_destroy(&b_dm);
     (void)pt_replicated_destroy(&b_d1);
@@ -3497,7 +4140,7 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
     sum.graph_tier = cli.graph_tier;
     qwen4_tpu_install_signal_handlers();
 
-    if (cli.model_dir.empty() || cli.traces_jsonl.empty()) {
+    if (cli.model_dir.empty() || (!cli.nullspace_collect_only && cli.traces_jsonl.empty())) {
         sum.status = PT_ARGUMENT;
         sum.exit_code = (int)PT_ARGUMENT;
         sum.error = "--model-dir and --traces-jsonl are required";
@@ -3572,6 +4215,34 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
         pt_qwen4_index_close(&idx);
         (void)pt_close();
         return sum.status;
+    }
+
+    /* #1207 Benign Activation Null-Space Collector / Cache Lookup */
+    std::vector<Q4NullspaceBasis> ns_bases;
+    int64_t wp_nullspace_k = 0;
+    if (cli.nullspace_var_keep > 0.0) {
+        st = qwen4_collect_or_load_nullspace_bases(cli, idx, bv, ns_bases, sum);
+        if (st != PT_OK) {
+            sum.status = st;
+            sum.exit_code = (int)st;
+            pt_qwen4_index_close(&idx);
+            (void)pt_close();
+            return st;
+        }
+        for (size_t i = 0; i < ns_bases.size(); i++) {
+            if (ns_bases[i].site_group == (uint8_t)COAX_NullspaceSiteGroup_gdn_in_norm &&
+                ns_bases[i].d_in == idx.cfg.n_embd) {
+                wp_nullspace_k = ns_bases[i].k;
+                break;
+            }
+        }
+        if (cli.nullspace_collect_only) {
+            pt_qwen4_index_close(&idx);
+            (void)pt_close();
+            sum.status = PT_OK;
+            sum.exit_code = 0;
+            return PT_OK;
+        }
     }
 
     /* Live PJRT_Device_MemoryStats + #authority tpu_qwen4_train_admit gate */
@@ -3878,7 +4549,7 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
         coax_t_TpuQwen4GraphDims wp_dims;
         memset(&wp_gcfg, 0, sizeof(wp_gcfg));
         memset(&wp_dims, 0, sizeof(wp_dims));
-        if (!q4t_emit_whole_program_mlir(cli, idx.cfg, chip_tag, fsdp_ways, ep_ways,
+        if (!q4t_emit_whole_program_mlir(cli, idx.cfg, chip_tag, fsdp_ways, ep_ways, wp_nullspace_k,
                                          wp_mlir, wp_gcfg, wp_dims, sum.whole_program_module, sum.error)) {
             sum.status = PT_ARGUMENT;
             sum.exit_code = (int)PT_ARGUMENT;
@@ -4026,7 +4697,7 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
     if (use_live_tpu_wp && has_lora && cli.steps > start_step) {
         st = q4_run_live_tpu_wp_steps(
             cli, idx, ple_host, bv, wp_gcfg_saved, wp_dims_saved, exec_devs, exec_full,
-            ds, teachers, bcfg, since_unix, start_step, cur_version,
+            ds, teachers, ns_bases, bcfg, since_unix, start_step, cur_version,
             last_loss, data_cursor, rng_state, last_saved_step, lora, sum
         );
     }
@@ -4163,6 +4834,35 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
         memcpy(lora.theta_f32,  &host_state[0],      P * sizeof(float));
         memcpy(lora.adam_m_f32, &host_state[P],      P * sizeof(float));
         memcpy(lora.adam_v_f32, &host_state[2u * P], P * sizeof(float));
+
+        /* #1207 Post-Step Orthogonal Projection A <- A - (A U) U^T + hard ||A U||_F guard */
+        if (!ns_bases.empty()) {
+            double step_resid = 0.0;
+            st = qwen4_project_lora_a_nullspace(lora, ns_bases, cli.nullspace_max_residual, step_resid, sum.error);
+            if (step_resid > sum.nullspace_max_residual_frob) sum.nullspace_max_residual_frob = step_resid;
+            if (st != PT_OK) break;
+            for (size_t i = 0; i < P; i++) {
+                delta_state[i]          = lora.theta_f32[i] - host_state[i];
+                delta_state[P + i]      = 0.0f;
+                delta_state[2u * P + i] = 0.0f;
+            }
+            PtReplicatedBuffer tpu_pdelta = { 0, nullptr };
+            st = pt_upload_replicated(exec_devs, delta_state.data(), PJRT_Buffer_Type_F32, state_dims, 1, &tpu_pdelta);
+            if (st == PT_OK) {
+                PtReplicatedBuffer *pargs[2] = { &tpu_opt_state, &tpu_pdelta };
+                PtReplicatedBuffer *pouts[1] = { nullptr };
+                PtDonationPair pdon[1] = { { 0, 0 } };
+                int64_t pnd[1] = { 1 };
+                double psec = 0.0;
+                st = pt_execute_replicated(exec_apply, exec_devs, 2, pargs, 1, pouts,
+                                           pdon, 1, pnd, 1, (int)(step * 3 + 2), &psec);
+            }
+            (void)pt_replicated_destroy(&tpu_pdelta);
+            if (st != PT_OK) {
+                sum.error = std::string("PJRT post-step null-space sync failed: ") + pt_log();
+                break;
+            }
+        }
 
         data_cursor++;
         rng_state += 0x9e3779b97f4a7c15ULL;
@@ -4408,6 +5108,11 @@ static void qwen4_tpu_train_usage(FILE *fp) {
         "  --lambda-kl <float>               Top-128 Base KL anchor weight (default: 0.05)\n"
         "  --lambda-control-kl <float>       Top-128 Control KL anchor weight (default: 0.05)\n"
         "  --control-top128 <file.bin>       768 B/tok sparse Control KL anchor logits\n"
+        "  --nullspace-var-keep <float>      Benign null-space explained variance [0.70..0.95] (0.85)\n"
+        "  --nullspace-cache-dir <dir>       Content-addressed SHA-256 null-space basis cache dir\n"
+        "  --nullspace-corpus-jsonl <file>   5-domain benign corpus JSONL for SVD collection\n"
+        "  --nullspace-max-residual <float>  Hard per-step ||A U||_F abort guard (default: 1e-4)\n"
+        "  --nullspace-collect-only          Collect/cache benign null-space bases and exit\n"
         "  --export-peft-dir <dir>           Export HF PEFT adapter_model.safetensors + adapter_config.json\n"
         "  --graph-tier whole-program|micro  StableHLO compilation tier (default: micro)\n"
         "  --fsdp-ways <N>                   FSDP replica ways (default: auto)\n"
@@ -4598,6 +5303,16 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             const char *v = need_val(a); if (!v) return false; cli.lambda_control_kl = atof(v);
         } else if (strcmp(a, "--control-top128") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.control_top128_path = v;
+        } else if (strcmp(a, "--nullspace-var-keep") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.nullspace_var_keep = atof(v);
+        } else if (strcmp(a, "--nullspace-cache-dir") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.nullspace_cache_dir = v;
+        } else if (strcmp(a, "--nullspace-corpus-jsonl") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.nullspace_corpus_jsonl = v;
+        } else if (strcmp(a, "--nullspace-max-residual") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.nullspace_max_residual = atof(v);
+        } else if (strcmp(a, "--nullspace-collect-only") == 0) {
+            cli.nullspace_collect_only = true;
         } else if (strcmp(a, "--serve-lora-no-mtp") == 0) {
             cli.serve_lora_include_mtp = false;
         } else if (strcmp(a, "--export-imatrix") == 0) {

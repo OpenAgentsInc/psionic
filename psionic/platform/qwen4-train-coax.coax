@@ -17,6 +17,7 @@
 #load "../lib/post-train/mod.coax";
 #load "../lib/post-train/gspo-mopd.coax";
 #load "../lib/post-train/bounded-ipo.coax";
+#load "../lib/post-train/nullspace.coax";
 #load "../lib/tpu/beacon.coax";
 #load "../lib/tpu/qwen4-train-admit.coax";
 #load "../lib/tpu/qwen4-train-graph.coax";

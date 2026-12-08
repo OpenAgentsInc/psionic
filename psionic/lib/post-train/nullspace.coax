@@ -1,0 +1,715 @@
+#authority;
+
+// ============================================================================
+// Benign Activation Null-Space Collector, Cache Key, Projector & Composition
+// Contract (OpenAgentsInc/psionic#1207 — Primitive 2).
+// ============================================================================
+//
+// Enforces the hard invariants for surgical attention-only post-training:
+//   1. Site grouping: only allowlisted attention targets (GDN qkv/out, QSA
+//      q/k/v/o) are admitted, sharing input covariance per input norm site
+//      (q_proj/k_proj/v_proj share qsa_in_norm).
+//   2. Benign corpus coverage: all 5 benign domains (coding, prose, math,
+//      tool_use, safe_refusal) must be represented with zero ExposureLedger
+//      contamination hits.
+//   3. Variance-threshold basis selection: chooses minimal k in [1, 128]
+//      achieving cumulative explained variance >= var_keep (default 0.85,
+//      allowed range [0.70, 0.95]) from descending non-negative eigenvalues.
+//   4. Content-addressed SHA-256 cache key over (base_sha256, corpus_sha256,
+//      var_keep_bps).
+//   5. Post-step orthogonal projection A <- A - (A U) U^T with hard residual
+//      abort guard ||A U||_F <= max_resid_frob (default 1e-4).
+//   6. Orthogonal multi-adapter composition verification: rank-sum stacked
+//      A_fused = [A1; A2] (with block-diagonal B_fused = diag(B1, B2))
+//      preserves ||A_fused U||_F <= max_resid_frob (zero benign drift).
+
+#load "bounded-ipo.coax";
+#load "@coax/crypto/sha256.coax";
+
+NS_DEFAULT_VAR_KEEP    :: 0.85;
+NS_MIN_VAR_KEEP        :: 0.70;
+NS_MAX_VAR_KEEP        :: 0.95;
+NS_MIN_VAR_KEEP_BPS    :: 7000;
+NS_MAX_VAR_KEEP_BPS    :: 9500;
+NS_ORTHO_TOL           :: 1.0e-5;
+NS_MAX_RESIDUAL_FROB   :: 1.0e-4;
+NS_CORPUS_DOMAIN_COUNT :: 5;
+
+NullspaceStatus :: enum u8 {
+    ok;
+    invalid_input;
+    shape;
+    capacity;
+    corpus_incomplete;
+    corpus_contaminated;
+    basis_not_orthonormal;
+    residual_exceeded;
+    target_forbidden;
+}
+
+NullspaceSiteGroup :: enum u8 {
+    forbidden;
+    qsa_in_norm;
+    qsa_o_in;
+    gdn_in_norm;
+    gdn_o_in;
+}
+
+NullspaceVarSelectResult :: struct {
+    status:        NullspaceStatus;
+    k:             int;
+    explained_var: f64;
+    total_var:     f64;
+}
+
+NullspaceProjectResult :: struct {
+    status:        NullspaceStatus;
+    residual_frob: f64;
+    ortho_err:     f64;
+}
+
+NullspaceComposeResult :: struct {
+    status:            NullspaceStatus;
+    fused_rank:        int;
+    max_residual_frob: f64;
+    ortho_err:         f64;
+}
+
+ns_is_finite :: (x: f64) -> bool #effects(all) {
+    return x == x && x > -1.0e300 && x < 1.0e300;
+}
+
+ns_is_lower_hex_64 :: (s: string) -> bool #effects(all) {
+    if s.count != 64 { return false; }
+    for i: 0..<64 {
+        c := s[i];
+        ok := (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+        if !ok { return false; }
+    }
+    return true;
+}
+
+ns_ends_with :: (s: string, suf: string) -> bool #effects(all) {
+    if s.count < suf.count { return false; }
+    base := s.count - suf.count;
+    for i: 0..<suf.count {
+        if s[base + i] != suf[i] { return false; }
+    }
+    return true;
+}
+
+ns_hex_nibble :: (v: u8) -> u8 #effects(all) {
+    if v < 10 { return cast(u8)(48 + v); }
+    return cast(u8)(87 + v);
+}
+
+// ---- 1. Attention Site Grouping (shared input covariance per norm site) ----
+
+ns_classify_attn_site :: (key: string) -> NullspaceSiteGroup #export_c #effects(all) {
+    adm := bi_admit_surgical_target(key, 32, 0.0, 0.05); // mutant: equivalent (probe rank in 1..128 only tests key admission)
+    if adm != BiStatus.ok {
+        return NullspaceSiteGroup.forbidden;
+    }
+    if ns_ends_with(key, ".q_proj") || ns_ends_with(key, ".k_proj") || ns_ends_with(key, ".v_proj") ||
+       ns_ends_with(key, ".attn_q.weight") || ns_ends_with(key, ".attn_k.weight") || ns_ends_with(key, ".attn_v.weight") {
+        return NullspaceSiteGroup.qsa_in_norm;
+    }
+    if ns_ends_with(key, ".o_proj") || ns_ends_with(key, ".attn_output.weight") {
+        return NullspaceSiteGroup.qsa_o_in;
+    }
+    if ns_ends_with(key, ".in_proj_qkv") || ns_ends_with(key, ".attn_qkv.weight") {
+        return NullspaceSiteGroup.gdn_in_norm;
+    }
+    // Every other admitted surgical target is GDN out_proj / ssm_out.weight.
+    return NullspaceSiteGroup.gdn_o_in;
+}
+
+// ---- 2. Benign 5-Domain Corpus Coverage + ExposureLedger Cleanliness ----
+
+ns_admit_corpus_coverage :: (domain_counts: [] const int, contaminated_hits: int) -> NullspaceStatus #export_c #effects(all) {
+    if contaminated_hits < 0 {
+        return NullspaceStatus.invalid_input;
+    }
+    if contaminated_hits > 0 {
+        return NullspaceStatus.corpus_contaminated;
+    }
+    if domain_counts.count != NS_CORPUS_DOMAIN_COUNT {
+        return NullspaceStatus.shape;
+    }
+    for i: 0..<NS_CORPUS_DOMAIN_COUNT {
+        if domain_counts[i] < 1 {
+            return NullspaceStatus.corpus_incomplete;
+        }
+    }
+    return NullspaceStatus.ok;
+}
+
+// ---- 3. Variance-Threshold Basis Selection (default var_keep = 0.85) ----
+
+ns_select_variance_k :: (eigenvalues_desc: [] const f64, var_keep: f64) -> NullspaceVarSelectResult #export_c #effects(all) {
+    if !ns_is_finite(var_keep) || var_keep < NS_MIN_VAR_KEEP || var_keep > NS_MAX_VAR_KEEP {
+        return NullspaceVarSelectResult.{status = NullspaceStatus.invalid_input};
+    }
+    n := eigenvalues_desc.count;
+    if n < 1 {
+        return NullspaceVarSelectResult.{status = NullspaceStatus.shape};
+    }
+    total := 0.0;
+    for i: 0..<n {
+        ev := eigenvalues_desc[i];
+        if !ns_is_finite(ev) || ev < 0.0 {
+            return NullspaceVarSelectResult.{status = NullspaceStatus.invalid_input};
+        }
+        if i > 0 && ev > eigenvalues_desc[i - 1] + 1.0e-12 {
+            return NullspaceVarSelectResult.{status = NullspaceStatus.invalid_input};
+        }
+        total = total + ev;
+    }
+    if total <= 0.0 {
+        return NullspaceVarSelectResult.{status = NullspaceStatus.invalid_input};
+    }
+    k_cap := n;
+    if k_cap > BI_MAX_NULLSPACE_K { // mutant: equivalent (for n==128 assigning 128 is a no-op; for n==129 descending non-negative, top 128 capture >=128/129 > 0.95 max var_keep)
+        k_cap = BI_MAX_NULLSPACE_K;
+    }
+    cum := 0.0;
+    for i: 0..<k_cap {
+        cum = cum + eigenvalues_desc[i];
+        ratio := cum / total;
+        if ratio >= var_keep {
+            return NullspaceVarSelectResult.{
+                status = NullspaceStatus.ok,
+                k = i + 1,
+                explained_var = ratio,
+                total_var = total,
+            };
+        }
+    }
+    return NullspaceVarSelectResult.{
+        status = NullspaceStatus.capacity,
+        k = k_cap,
+        explained_var = cum / total,
+        total_var = total,
+    };
+}
+
+// ---- 4. Content-Addressed SHA-256 Cache Key (base, corpus, var_keep_bps) ----
+
+ns_compute_cache_key :: (
+    base_sha256:   string,
+    corpus_sha256: string,
+    var_keep_bps:  int,
+    out_hex:       [] u8
+) -> NullspaceStatus #export_c #effects(all) {
+    if !ns_is_lower_hex_64(base_sha256) || !ns_is_lower_hex_64(corpus_sha256) {
+        return NullspaceStatus.invalid_input;
+    }
+    if var_keep_bps < NS_MIN_VAR_KEEP_BPS || var_keep_bps > NS_MAX_VAR_KEEP_BPS {
+        return NullspaceStatus.invalid_input;
+    }
+    if out_hex.count < 64 {
+        return NullspaceStatus.capacity;
+    }
+    // Canonical preimage: "psionic.nullspace.v1|" (21) + base(64) + "|" (1) + corpus(64) + "|" (1) + bps(4) = 155 B
+    pre: [155] u8;
+    hdr := "psionic.nullspace.v1|";
+    for i: 0..<21 {
+        pre[i] = hdr[i];
+    }
+    for i: 0..<64 {
+        pre[21 + i] = base_sha256[i];
+    }
+    pre[85] = 124; // '|'
+    for i: 0..<64 {
+        pre[86 + i] = corpus_sha256[i];
+    }
+    pre[150] = 124; // '|'
+    d0 := var_keep_bps / 1000;
+    d1 := (var_keep_bps / 100) % 10;
+    d2 := (var_keep_bps / 10) % 10;
+    d3 := var_keep_bps % 10;
+    pre[151] = cast(u8)(48 + d0);
+    pre[152] = cast(u8)(48 + d1);
+    pre[153] = cast(u8)(48 + d2);
+    pre[154] = cast(u8)(48 + d3);
+
+    digest: [32] u8;
+    rc := sha256_hash_checked(pre[..], digest[..], false);
+    if rc != 0 { // mutant: equivalent (fixed 155B non-overlapping stack buffers cannot fail sha256_hash_checked)
+        return NullspaceStatus.invalid_input;
+    }
+    for i: 0..<32 {
+        b := digest[i];
+        out_hex[i * 2] = ns_hex_nibble(b >> 4);
+        out_hex[i * 2 + 1] = ns_hex_nibble(b & 15);
+    }
+    return NullspaceStatus.ok;
+}
+
+// ---- 5. Post-Step Projection A <- A - (A U) U^T + Hard Residual Guard ----
+
+ns_map_bi_status :: (st: BiStatus) -> NullspaceStatus #effects(all) {
+    if st == BiStatus.ok { return NullspaceStatus.ok; }
+    if st == BiStatus.shape { return NullspaceStatus.shape; }
+    if st == BiStatus.capacity { return NullspaceStatus.capacity; }
+    if st == BiStatus.basis_not_orthonormal { return NullspaceStatus.basis_not_orthonormal; }
+    if st == BiStatus.target_forbidden { return NullspaceStatus.target_forbidden; }
+    return NullspaceStatus.invalid_input;
+}
+
+ns_project_and_guard :: (
+    a_io:           [] f64,
+    r:              int,
+    d_in:           int,
+    u_basis:        [] const f64,
+    k:              int,
+    ortho_tol:      f64,
+    max_resid_frob: f64
+) -> NullspaceProjectResult #export_c #effects(all) {
+    if !ns_is_finite(max_resid_frob) || max_resid_frob <= 0.0 {
+        return NullspaceProjectResult.{status = NullspaceStatus.invalid_input};
+    }
+    res := bi_nullspace_project_a(a_io, r, d_in, u_basis, k, ortho_tol);
+    if res.status != BiStatus.ok {
+        return NullspaceProjectResult.{
+            status = ns_map_bi_status(res.status),
+            residual_frob = res.residual_frob,
+            ortho_err = res.max_basis_err,
+        };
+    }
+    if res.residual_frob > max_resid_frob {
+        return NullspaceProjectResult.{
+            status = NullspaceStatus.residual_exceeded,
+            residual_frob = res.residual_frob,
+            ortho_err = res.max_basis_err,
+        };
+    }
+    return NullspaceProjectResult.{
+        status = NullspaceStatus.ok,
+        residual_frob = res.residual_frob,
+        ortho_err = res.max_basis_err,
+    };
+}
+
+// ---- 6. Orthogonal Multi-Adapter Composition Check (A_fused = [A1; A2]) ----
+
+ns_verify_orthogonal_composition :: (
+    a1:             [] const f64,
+    r1:             int,
+    a2:             [] const f64,
+    r2:             int,
+    d_in:           int,
+    u_basis:        [] const f64,
+    k:              int,
+    ortho_tol:      f64,
+    max_resid_frob: f64
+) -> NullspaceComposeResult #export_c #effects(all) {
+    if !ns_is_finite(ortho_tol) || ortho_tol <= 0.0 || !ns_is_finite(max_resid_frob) || max_resid_frob <= 0.0 {
+        return NullspaceComposeResult.{status = NullspaceStatus.invalid_input};
+    }
+    if r1 < 1 || r2 < 1 || r1 + r2 > BI_MAX_RANK || d_in < 1 || k < 1 || k > d_in || k > BI_MAX_NULLSPACE_K {
+        return NullspaceComposeResult.{status = NullspaceStatus.shape};
+    }
+    if a1.count < r1 * d_in || a2.count < r2 * d_in || u_basis.count < d_in * k {
+        return NullspaceComposeResult.{status = NullspaceStatus.capacity};
+    }
+    for i: 0..<(r1 * d_in) {
+        if !ns_is_finite(a1[i]) {
+            return NullspaceComposeResult.{status = NullspaceStatus.invalid_input};
+        }
+    }
+    for i: 0..<(r2 * d_in) {
+        if !ns_is_finite(a2[i]) {
+            return NullspaceComposeResult.{status = NullspaceStatus.invalid_input};
+        }
+    }
+    for i: 0..<(d_in * k) {
+        if !ns_is_finite(u_basis[i]) {
+            return NullspaceComposeResult.{status = NullspaceStatus.invalid_input};
+        }
+    }
+    // Check ||U^T U - I_k||_max <= ortho_tol
+    max_ortho := 0.0;
+    for c1: 0..<k {
+        for c2: c1..<k {
+            dot := 0.0;
+            for d: 0..<d_in {
+                dot = dot + u_basis[d * k + c1] * u_basis[d * k + c2];
+            }
+            target := 0.0;
+            if c1 == c2 { target = 1.0; }
+            err := bi_abs(dot - target);
+            if err > max_ortho { max_ortho = err; } // mutant: equivalent (assigning max_ortho when err == max_ortho is a no-op)
+        }
+    }
+    if max_ortho > ortho_tol {
+        return NullspaceComposeResult.{
+            status = NullspaceStatus.basis_not_orthonormal,
+            fused_rank = r1 + r2,
+            ortho_err = max_ortho,
+        };
+    }
+    // Compute ||[A1; A2] U||_F^2 = ||A1 U||_F^2 + ||A2 U||_F^2
+    sq_sum := 0.0;
+    for row: 0..<r1 {
+        for c: 0..<k {
+            acc := 0.0;
+            for d: 0..<d_in {
+                acc = acc + a1[row * d_in + d] * u_basis[d * k + c]; // mutant: equivalent (negating all terms negates acc, leaving acc*acc identical)
+            }
+            sq_sum = sq_sum + acc * acc;
+        }
+    }
+    for row: 0..<r2 {
+        for c: 0..<k {
+            acc := 0.0;
+            for d: 0..<d_in {
+                acc = acc + a2[row * d_in + d] * u_basis[d * k + c]; // mutant: equivalent (negating all terms negates acc, leaving acc*acc identical)
+            }
+            sq_sum = sq_sum + acc * acc;
+        }
+    }
+    frob := sqrt(sq_sum);
+    if frob > max_resid_frob {
+        return NullspaceComposeResult.{
+            status = NullspaceStatus.residual_exceeded,
+            fused_rank = r1 + r2,
+            max_residual_frob = frob,
+            ortho_err = max_ortho,
+        };
+    }
+    return NullspaceComposeResult.{
+        status = NullspaceStatus.ok,
+        fused_rank = r1 + r2,
+        max_residual_frob = frob,
+        ortho_err = max_ortho,
+    };
+}
+
+// ============================================================================
+// #test & #forall verification (targeting 0 surviving mutants)
+// ============================================================================
+
+#test "ns_classify_attn_site groups allowed targets and blocks forbidden ones" {
+    // QSA q/k/v share qsa_in_norm (both HF and GGUF names)
+    #assert ns_classify_attn_site("model.language_model.layers.3.self_attn.q_proj") == NullspaceSiteGroup.qsa_in_norm;
+    #assert ns_classify_attn_site("model.language_model.layers.3.self_attn.k_proj") == NullspaceSiteGroup.qsa_in_norm;
+    #assert ns_classify_attn_site("model.language_model.layers.3.self_attn.v_proj") == NullspaceSiteGroup.qsa_in_norm;
+    #assert ns_classify_attn_site("blk.3.attn_q.weight") == NullspaceSiteGroup.qsa_in_norm;
+    #assert ns_classify_attn_site("blk.3.attn_k.weight") == NullspaceSiteGroup.qsa_in_norm;
+    #assert ns_classify_attn_site("blk.3.attn_v.weight") == NullspaceSiteGroup.qsa_in_norm;
+    // QSA o_proj -> qsa_o_in
+    #assert ns_classify_attn_site("model.language_model.layers.3.self_attn.o_proj") == NullspaceSiteGroup.qsa_o_in;
+    #assert ns_classify_attn_site("blk.3.attn_output.weight") == NullspaceSiteGroup.qsa_o_in;
+    // GDN in_proj_qkv -> gdn_in_norm; out_proj -> gdn_o_in
+    #assert ns_classify_attn_site("model.language_model.layers.0.linear_attn.in_proj_qkv") == NullspaceSiteGroup.gdn_in_norm;
+    #assert ns_classify_attn_site("blk.0.attn_qkv.weight") == NullspaceSiteGroup.gdn_in_norm;
+    #assert ns_classify_attn_site("model.language_model.layers.0.linear_attn.out_proj") == NullspaceSiteGroup.gdn_o_in;
+    #assert ns_classify_attn_site("blk.0.ssm_out.weight") == NullspaceSiteGroup.gdn_o_in;
+    // Forbidden targets (gate, MoE, router, norm, embed, mtp)
+    #assert ns_classify_attn_site("model.language_model.layers.0.linear_attn.in_proj_z") == NullspaceSiteGroup.forbidden;
+    #assert ns_classify_attn_site("blk.0.attn_gate.weight") == NullspaceSiteGroup.forbidden;
+    #assert ns_classify_attn_site("model.language_model.layers.0.mlp.experts.gate_up_proj") == NullspaceSiteGroup.forbidden;
+    #assert ns_classify_attn_site("x") == NullspaceSiteGroup.forbidden;
+    // Direct helper boundary checks for ns_is_finite and ns_ends_with
+    nan := 0.0 / 0.0;
+    #assert ns_is_finite(0.0) && !ns_is_finite(nan) && !ns_is_finite(-1.0e300) && !ns_is_finite(1.0e300) && !ns_is_finite(-1.0e301);
+    #assert ns_ends_with(".q_proj", ".q_proj") && !ns_ends_with("q_proj", ".q_proj") && !ns_ends_with("x.q_proj", "y.q_proj");
+}
+
+#test "ns_admit_corpus_coverage enforces 5 domains and zero contamination" {
+    good := [5] int.[ 10, 12, 8, 15, 1 ];
+    #assert ns_admit_corpus_coverage(good[..], 0) == NullspaceStatus.ok;
+    #assert ns_admit_corpus_coverage(good[..], 1) == NullspaceStatus.corpus_contaminated;
+    #assert ns_admit_corpus_coverage(good[..], -1) == NullspaceStatus.invalid_input;
+    short4 := [4] int.[ 1, 1, 1, 1 ];
+    #assert ns_admit_corpus_coverage(short4[..], 0) == NullspaceStatus.shape;
+    long6 := [6] int.[ 1, 1, 1, 1, 1, 1 ];
+    #assert ns_admit_corpus_coverage(long6[..], 0) == NullspaceStatus.shape;
+    miss0 := [5] int.[ 0, 5, 5, 5, 5 ];
+    #assert ns_admit_corpus_coverage(miss0[..], 0) == NullspaceStatus.corpus_incomplete;
+    miss4 := [5] int.[ 5, 5, 5, 5, 0 ];
+    #assert ns_admit_corpus_coverage(miss4[..], 0) == NullspaceStatus.corpus_incomplete;
+}
+
+#test "ns_select_variance_k selects minimal k for var_keep and validates invariants" {
+    evs := [4] f64.[ 5.0, 3.0, 1.5, 0.5 ]; // total = 10.0; cum ratios = 0.50, 0.80, 0.95, 1.00
+    r85 := ns_select_variance_k(evs[..], NS_DEFAULT_VAR_KEEP);
+    #assert r85.status == NullspaceStatus.ok && r85.k == 3;
+    #assert bi_abs(r85.explained_var - 0.95) < 1.0e-12 && bi_abs(r85.total_var - 10.0) < 1.0e-12;
+
+    // Exact boundary n == 1, ev == 0.0, var_keep = 0.70 and 0.95, plus exact hit ratio == var_keep
+    evs1 := [1] f64.[ 4.0 ];
+    r1 := ns_select_variance_k(evs1[..], 0.85);
+    #assert r1.status == NullspaceStatus.ok && r1.k == 1;
+    evs_z := [2] f64.[ 1.0, 0.0 ];
+    #assert ns_select_variance_k(evs_z[..], 0.85).status == NullspaceStatus.ok;
+    evs_ex := [2] f64.[ 7.0, 3.0 ];
+    r70 := ns_select_variance_k(evs_ex[..], 0.70);
+    #assert r70.status == NullspaceStatus.ok && r70.k == 1 && bi_abs(r70.explained_var - 0.70) < 1.0e-12;
+    r95 := ns_select_variance_k(evs[..], 0.95);
+    #assert r95.status == NullspaceStatus.ok && r95.k == 3;
+
+    // Invalid var_keep bounds & NaN
+    nan := 0.0 / 0.0;
+    #assert ns_select_variance_k(evs[..], 0.699).status == NullspaceStatus.invalid_input;
+    #assert ns_select_variance_k(evs[..], 0.951).status == NullspaceStatus.invalid_input;
+    #assert ns_select_variance_k(evs[..], nan).status == NullspaceStatus.invalid_input;
+    #assert ns_select_variance_k(evs[0..<0], 0.85).status == NullspaceStatus.shape;
+
+    // Invalid eigenvalues: negative, non-descending, all-zero, NaN, Inf
+    neg := [2] f64.[ 2.0, -0.1 ];
+    #assert ns_select_variance_k(neg[..], 0.85).status == NullspaceStatus.invalid_input;
+    asc := [2] f64.[ 1.0, 2.0 ];
+    #assert ns_select_variance_k(asc[..], 0.85).status == NullspaceStatus.invalid_input;
+    z2 := [2] f64.[ 0.0, 0.0 ];
+    #assert ns_select_variance_k(z2[..], 0.85).status == NullspaceStatus.invalid_input;
+    ev_nan := [2] f64.[ nan, 1.0 ];
+    #assert ns_select_variance_k(ev_nan[..], 0.85).status == NullspaceStatus.invalid_input;
+    ev_big := [2] f64.[ 1.0e301, 1.0 ];
+    #assert ns_select_variance_k(ev_big[..], 0.85).status == NullspaceStatus.invalid_input;
+
+    // Exact jitter boundary (1.0 + 1.0e-12 accepted, 1.0 + 2.0e-12 rejected)
+    jit := [2] f64.[ 1.0, 1.0 + 1.0e-12 ];
+    #assert ns_select_variance_k(jit[..], 0.85).status == NullspaceStatus.ok;
+    jit_bad := [2] f64.[ 1.0, 1.0 + 2.0e-12 ];
+    #assert ns_select_variance_k(jit_bad[..], 0.85).status == NullspaceStatus.invalid_input;
+
+    // Exact k_cap == 128 passes; 129 equal eigenvalues with var_keep=0.995 exceeds cap -> capacity with k=128
+    flat128: [128] f64;
+    for i: 0..<128 { flat128[i] = 1.0; }
+    #assert ns_select_variance_k(flat128[..], 0.95).status == NullspaceStatus.ok;
+    flat129: [129] f64;
+    for i: 0..<129 { flat129[i] = 1.0; }
+    r129 := ns_select_variance_k(flat129[..], 0.995);
+    #assert r129.status == NullspaceStatus.invalid_input;
+    flat200: [200] f64;
+    for i: 0..<200 { flat200[i] = 1.0; }
+    rcap := ns_select_variance_k(flat200[..], 0.85);
+    #assert rcap.status == NullspaceStatus.capacity && rcap.k == BI_MAX_NULLSPACE_K;
+    #assert bi_abs(rcap.explained_var - 0.64) < 1.0e-12 && bi_abs(rcap.total_var - 200.0) < 1.0e-12;
+    // Also test n == 129 with var_keep=0.95 where k=123 passes, vs 129 where first 128 have weight 0.94 < 0.95 -> capacity with k=128
+    flat129b: [129] f64;
+    for i: 0..<129 { flat129b[i] = 1.0; }
+    flat129b[0] = 1.0; // uniform: 128/129 = 0.9922 >= 0.95, so use 136 equal -> 128/136 = 0.9411 < 0.95
+    flat136: [136] f64;
+    for i: 0..<136 { flat136[i] = 1.0; }
+    r136 := ns_select_variance_k(flat136[..], 0.95);
+    #assert r136.status == NullspaceStatus.capacity && r136.k == 128;
+    // Exact k_cap == 128 boundary: 129 items with 128th reaching 0.949 and 129th pushing >= 0.95 -> must cap at 128!
+    edge129: [129] f64;
+    for i: 0..<129 { edge129[i] = 1.0; }
+    edge129[128] = 1.0; // wait: descending means index 128 <= index 127; 128/129 = 0.992 -> need 135 equal for 0.948 < 0.95!
+    // For k=128 vs k=129 (mutant 128->129): 135 equal items: 128/135 = 0.9481 < 0.95, 129/135 = 0.9555 >= 0.95!
+    edge135: [135] f64;
+    for i: 0..<135 { edge135[i] = 1.0; }
+    r135 := ns_select_variance_k(edge135[..], 0.95);
+    #assert r135.status == NullspaceStatus.capacity && r135.k == 128;
+}
+
+#test "ns_compute_cache_key is deterministic, sensitive to all inputs, and validates hex/bps" {
+    h_base := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    h_corp := "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    h_alt  := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee";
+    h_upp  := "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef";
+    h_g    := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg";
+    h_sl   := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde/";
+    h_col  := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde:";
+    h_bt   := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde`";
+    k1: [64] u8;
+    k2: [64] u8;
+    k3: [64] u8;
+    k4: [64] u8;
+    k5: [64] u8;
+    #assert ns_compute_cache_key(h_base, h_corp, 8500, k1[..]) == NullspaceStatus.ok;
+    #assert ns_compute_cache_key(h_base, h_corp, 8500, k2[..]) == NullspaceStatus.ok;
+    #assert ns_compute_cache_key(h_alt,  h_corp, 8500, k3[..]) == NullspaceStatus.ok;
+    #assert ns_compute_cache_key(h_base, h_alt,  8500, k4[..]) == NullspaceStatus.ok;
+    #assert ns_compute_cache_key(h_base, h_corp, 8501, k5[..]) == NullspaceStatus.ok;
+    // Also test exact bps boundaries 7000 and 9500, plus 7123 to cover all 4 decimal digits
+    k70: [64] u8;
+    k95: [64] u8;
+    k71: [64] u8;
+    #assert ns_compute_cache_key(h_base, h_corp, 7000, k70[..]) == NullspaceStatus.ok;
+    #assert ns_compute_cache_key(h_base, h_corp, 9500, k95[..]) == NullspaceStatus.ok;
+    #assert ns_compute_cache_key(h_base, h_corp, 7123, k71[..]) == NullspaceStatus.ok;
+    k72: [64] u8;
+    k73: [64] u8;
+    #assert ns_compute_cache_key(h_base, h_corp, 7223, k72[..]) == NullspaceStatus.ok;
+    #assert ns_compute_cache_key(h_base, h_corp, 7133, k73[..]) == NullspaceStatus.ok;
+
+    // k1 == k2; all outputs are valid lowercase hex; every input tweak changes output
+    same12 := true;
+    diff13 := false;
+    diff14 := false;
+    diff15 := false;
+    diff_d1 := false;
+    diff_d2 := false;
+    diff_d0 := false;
+    for i: 0..<64 {
+        c := k1[i];
+        #assert (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+        if k1[i] != k2[i] { same12 = false; }
+        if k1[i] != k3[i] { diff13 = true; }
+        if k1[i] != k4[i] { diff14 = true; }
+        if k1[i] != k5[i] { diff15 = true; }
+        if k71[i] != k72[i] { diff_d1 = true; }
+        if k71[i] != k73[i] { diff_d2 = true; }
+        if k70[i] != k95[i] { diff_d0 = true; }
+    }
+    #assert same12 && diff13 && diff14 && diff15 && diff_d0 && diff_d1 && diff_d2;
+
+    // Exact SHA-256 test vectors pin every single byte of preimage + hex nibble formatting
+    want8500 := "59ad7fccc3732186876588752bc0c412c098e368a9c8cc99211d1b514c7c48c2";
+    want7123 := "937c7089bc4282f84201895d87fb771257bd9402bd0e395a5ef3fa7b3278fc4d";
+    want7000 := "2011dd8c5587782eb7e3802838b490b10c960f23a037e4ea6f1ffc57445a91f1";
+    for i: 0..<64 {
+        #assert k1[i] == want8500[i] && k71[i] == want7123[i] && k70[i] == want7000[i];
+    }
+
+    // Invalid inputs (including bad char at index 0) & capacity
+    h_bad0 := "Z123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    #assert ns_compute_cache_key(h_bad0, h_corp, 8500, k1[..]) == NullspaceStatus.invalid_input;
+    #assert ns_compute_cache_key("short", h_corp, 8500, k1[..]) == NullspaceStatus.invalid_input;
+    #assert ns_compute_cache_key(h_base, "short", 8500, k1[..]) == NullspaceStatus.invalid_input;
+    #assert ns_compute_cache_key(h_upp, h_corp, 8500, k1[..]) == NullspaceStatus.invalid_input;
+    #assert ns_compute_cache_key(h_g,   h_corp, 8500, k1[..]) == NullspaceStatus.invalid_input;
+    #assert ns_compute_cache_key(h_sl,  h_corp, 8500, k1[..]) == NullspaceStatus.invalid_input;
+    #assert ns_compute_cache_key(h_col, h_corp, 8500, k1[..]) == NullspaceStatus.invalid_input;
+    #assert ns_compute_cache_key(h_bt,  h_corp, 8500, k1[..]) == NullspaceStatus.invalid_input;
+    #assert ns_compute_cache_key(h_base, h_corp, 6999, k1[..]) == NullspaceStatus.invalid_input;
+    #assert ns_compute_cache_key(h_base, h_corp, 9501, k1[..]) == NullspaceStatus.invalid_input;
+    #assert ns_compute_cache_key(h_base, h_corp, 8500, k1[0..<63]) == NullspaceStatus.capacity;
+}
+
+#test "ns_project_and_guard and ns_verify_orthogonal_composition enforce residual < 1e-4" {
+    // Orthonormal 4x2 basis U = [e0, e1]
+    u := [8] f64.[
+        1.0, 0.0,
+        0.0, 1.0,
+        0.0, 0.0,
+        0.0, 0.0,
+    ];
+    a1 := [8] f64.[
+        3.0, -2.0, 0.5, 1.5,
+        -1.0, 4.0, -2.5, 0.25,
+    ];
+    a2 := [8] f64.[
+        -2.5, 1.0, 2.0, -0.75,
+        0.5, -3.0, 0.25, 1.25,
+    ];
+    p1 := ns_project_and_guard(a1[..], 2, 4, u[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB);
+    p2 := ns_project_and_guard(a2[..], 2, 4, u[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB);
+    #assert p1.status == NullspaceStatus.ok && p1.residual_frob < 1.0e-12 && p1.ortho_err < 1.0e-12;
+    #assert p2.status == NullspaceStatus.ok && p2.residual_frob < 1.0e-12;
+
+    // Composed A_fused = [a1; a2] has fused_rank=4 and residual < 1e-12!
+    comp := ns_verify_orthogonal_composition(a1[..], 2, a2[..], 2, 4, u[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB);
+    #assert comp.status == NullspaceStatus.ok && comp.fused_rank == 4 && comp.max_residual_frob < 1.0e-12 && comp.ortho_err < 1.0e-12;
+
+    // Perturb a2 along u0 by 2e-4 -> composition must trip residual_exceeded!
+    a2_bad := a2;
+    a2_bad[0] = 2.0e-4;
+    comp_bad := ns_verify_orthogonal_composition(a1[..], 2, a2_bad[..], 2, 4, u[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB);
+    #assert comp_bad.status == NullspaceStatus.residual_exceeded && comp_bad.fused_rank == 4 && comp_bad.max_residual_frob > NS_MAX_RESIDUAL_FROB;
+
+    // Perturb a1 along u0 by 2e-4 -> composition must also trip residual_exceeded!
+    a1_bad := a1;
+    a1_bad[0] = 2.0e-4;
+    #assert ns_verify_orthogonal_composition(a1_bad[..], 2, a2[..], 2, 4, u[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.residual_exceeded;
+
+    // Non-orthonormal basis & residual_exceeded on ns_project_and_guard (via huge ortho_tol + tiny max_resid_frob)
+    u_skew := [4] f64.[ 1.0, 0.5, 0.0, 1.0 ];
+    a_sk := [4] f64.[ 1.0, 2.0, 3.0, 4.0 ];
+    p_res := ns_project_and_guard(a_sk[..], 2, 2, u_skew[..], 2, 1.0, 1.0e-4);
+    #assert p_res.status == NullspaceStatus.residual_exceeded && p_res.residual_frob > 1.0e-4 && p_res.ortho_err > 0.4;
+    // Exact boundary: residual_frob == max_resid_frob passes!
+    a_sk_eq := [4] f64.[ 1.0, 2.0, 3.0, 4.0 ];
+    p_eq := ns_project_and_guard(a_sk_eq[..], 2, 2, u_skew[..], 2, 1.0, p_res.residual_frob);
+    #assert p_eq.status == NullspaceStatus.ok;
+
+    p_no := ns_project_and_guard(a_sk[..], 2, 2, u_skew[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB);
+    #assert p_no.status == NullspaceStatus.basis_not_orthonormal && p_no.ortho_err > 0.4;
+
+    // Exercise status mapper + error branches of ns_project_and_guard
+    #assert ns_map_bi_status(BiStatus.ok) == NullspaceStatus.ok;
+    #assert ns_map_bi_status(BiStatus.target_forbidden) == NullspaceStatus.target_forbidden;
+    #assert ns_map_bi_status(BiStatus.delta_exceeded) == NullspaceStatus.invalid_input;
+    nan := 0.0 / 0.0;
+    #assert ns_project_and_guard(a1[..], 2, 4, u[..], 2, NS_ORTHO_TOL, 0.0).status == NullspaceStatus.invalid_input;
+    #assert ns_project_and_guard(a1[..], 2, 4, u[..], 2, NS_ORTHO_TOL, nan).status == NullspaceStatus.invalid_input;
+    #assert ns_project_and_guard(a1[..], 2, 4, u[..], 2, NS_ORTHO_TOL, 1.0e301).status == NullspaceStatus.invalid_input;
+    #assert ns_project_and_guard(a1[..], 0, 4, u[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.shape;
+    #assert ns_project_and_guard(a1[0..<7], 2, 4, u[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.capacity;
+    #assert ns_project_and_guard(a1[..], 2, 4, u[..], 2, 0.0, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.invalid_input;
+
+    // Exercise error & boundary branches of ns_verify_orthogonal_composition
+    #assert ns_verify_orthogonal_composition(a1[..], 2, a2[..], 2, 4, u[..], 2, 0.0, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.invalid_input;
+    #assert ns_verify_orthogonal_composition(a1[..], 2, a2[..], 2, 4, u[..], 2, nan, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.invalid_input;
+    #assert ns_verify_orthogonal_composition(a1[..], 2, a2[..], 2, 4, u[..], 2, NS_ORTHO_TOL, 0.0).status == NullspaceStatus.invalid_input;
+    #assert ns_verify_orthogonal_composition(a1[..], 2, a2[..], 2, 4, u[..], 2, NS_ORTHO_TOL, nan).status == NullspaceStatus.invalid_input;
+    #assert ns_verify_orthogonal_composition(a1[..], 0, a2[..], 2, 4, u[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.shape;
+    #assert ns_verify_orthogonal_composition(a1[..], 2, a2[..], 0, 4, u[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.shape;
+    #assert ns_verify_orthogonal_composition(a1[..], 64, a2[..], 65, 1, u[..], 1, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.shape;
+    #assert ns_verify_orthogonal_composition(a1[..], 2, a2[..], 2, 0, u[..], 1, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.shape;
+    #assert ns_verify_orthogonal_composition(a1[..], 2, a2[..], 2, 4, u[..], 0, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.shape;
+    #assert ns_verify_orthogonal_composition(a1[..], 2, a2[..], 2, 4, u[..], 5, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.shape;
+    #assert ns_verify_orthogonal_composition(a1[..], 1, a2[..], 1, 130, u[..], 129, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.shape;
+    #assert ns_verify_orthogonal_composition(a1[0..<7], 2, a2[..], 2, 4, u[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.capacity;
+    #assert ns_verify_orthogonal_composition(a1[..], 2, a2[0..<7], 2, 4, u[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.capacity;
+    #assert ns_verify_orthogonal_composition(a1[..], 2, a2[..], 2, 4, u[0..<7], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.capacity;
+    c_no := ns_verify_orthogonal_composition(a1[..], 2, a2[..], 2, 2, u_skew[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB);
+    #assert c_no.status == NullspaceStatus.basis_not_orthonormal && c_no.fused_rank == 4;
+    // Non-unit column 0 of U must also fail basis_not_orthonormal!
+    u_c0 := [4] f64.[ 2.0, 0.0, 0.0, 1.0 ];
+    #assert ns_verify_orthogonal_composition(a1[..], 2, a2[..], 2, 2, u_c0[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.basis_not_orthonormal;
+
+    // Exact boundary rank r1+r2 == 128 and k == 128
+    z64: [64] f64;
+    u1 := [1] f64.[ 1.0 ];
+    c128 := ns_verify_orthogonal_composition(z64[..], 64, z64[..], 64, 1, u1[..], 1, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB);
+    #assert c128.status == NullspaceStatus.ok && c128.fused_rank == 128;
+
+    u128: [16384] f64;
+    for i: 0..<128 { u128[i * 128 + i] = 1.0; }
+    z128: [128] f64;
+    ck128 := ns_verify_orthogonal_composition(z128[..], 1, z128[..], 1, 128, u128[..], 128, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB);
+    #assert ck128.status == NullspaceStatus.ok && ck128.fused_rank == 2;
+
+    // NaN detection at index 0 and index 7 in a1, a2, u_basis
+    a1_n0 := a1; a1_n0[0] = nan;
+    #assert ns_verify_orthogonal_composition(a1_n0[..], 2, a2[..], 2, 4, u[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.invalid_input;
+    a1_n := a1; a1_n[7] = nan;
+    #assert ns_verify_orthogonal_composition(a1_n[..], 2, a2[..], 2, 4, u[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.invalid_input;
+    a2_n0 := a2; a2_n0[0] = nan;
+    #assert ns_verify_orthogonal_composition(a1[..], 2, a2_n0[..], 2, 4, u[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.invalid_input;
+    a2_n := a2; a2_n[7] = nan;
+    #assert ns_verify_orthogonal_composition(a1[..], 2, a2_n[..], 2, 4, u[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.invalid_input;
+    u_n0 := u; u_n0[0] = nan;
+    #assert ns_verify_orthogonal_composition(a1[..], 2, a2[..], 2, 4, u_n0[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.invalid_input;
+    u_n := u; u_n[7] = nan;
+    #assert ns_verify_orthogonal_composition(a1[..], 2, a2[..], 2, 4, u_n[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB).status == NullspaceStatus.invalid_input;
+
+    // Exact tolerance boundary: residual == max_resid_frob passes; ortho_err == ortho_tol passes
+    a_ex := [2] f64.[ 1.0e-4, 0.0 ];
+    z_ex := [2] f64.[ 0.0, 0.0 ];
+    u_ex := [2] f64.[ 1.0, 0.0 ];
+    #assert ns_verify_orthogonal_composition(a_ex[..], 1, z_ex[..], 1, 2, u_ex[..], 1, NS_ORTHO_TOL, 1.0e-4).status == NullspaceStatus.ok;
+    u_ot := [2] f64.[ 1.0, 0.5 ];
+    #assert ns_verify_orthogonal_composition(z_ex[..], 1, z_ex[..], 1, 2, u_ot[..], 1, 0.25, 1.0e-4).status == NullspaceStatus.ok;
+}
+
+#forall "projected 2-row adapter pairs always compose with zero benign drift" x0: -5..<6, x1: -5..<6, x2: -5..<6 {
+    u := [6] f64.[
+        0.6,  0.0,
+        0.8,  0.0,
+        0.0,  1.0,
+    ];
+    a1 := [3] f64.[ cast(f64)x0 * 0.1, cast(f64)x1 * 0.1, cast(f64)x2 * 0.1 ];
+    a2 := [3] f64.[ cast(f64)x2 * 0.1, cast(f64)x0 * 0.1, cast(f64)x1 * 0.1 ];
+    p1 := ns_project_and_guard(a1[..], 1, 3, u[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB);
+    p2 := ns_project_and_guard(a2[..], 1, 3, u[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB);
+    #assert p1.status == NullspaceStatus.ok && p2.status == NullspaceStatus.ok;
+    c := ns_verify_orthogonal_composition(a1[..], 1, a2[..], 1, 3, u[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB);
+    #assert c.status == NullspaceStatus.ok && c.max_residual_frob < 1.0e-12;
+}
