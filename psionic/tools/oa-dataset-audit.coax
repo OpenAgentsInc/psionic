@@ -9,11 +9,17 @@
 //   3. `#authority trace-dag.coax`: `td_coalesce_dag`, all 8 trajectory hygiene stages,
 //      Ch 136 token-only `td_audit_token_mask` (`check_proto_mask = true` on exact
 //      Qwen4 `248,320`-vocab BPE token IDs), and `td_scan_markup_text` on every turn,
-//   4. `#authority pack-doc.coax`: `pd_pack_sequences` (`bin_cap = 4096`, `PD_QWEN4_PLE_PAD`).
+//   4. `#authority pack-doc.coax`: `pd_pack_sequences` (`bin_cap = 4096`, `PD_QWEN4_PLE_PAD`),
+//   5. `#authority lexical-audit.coax`: fail-closed 7-dimension lexical shortcut audit gate
+//      (`--lexical-audit <harvest_or_manifest.json>`) rejecting opener dominance, bold-lead /
+//      `* ` / `### 1.` template flips, length-ratio inflation, 2x2 G-test buzzword spikes,
+//      refusal / curly-apostrophe hedging, red-team / system-prompt leaks, script-bleed /
+//      repetition loops (with copyright lyrics exemption), and ExposureLedger holdout overlap (#1208).
 //
 // Usage:
 //   coax/web/tool.sh psionic/tools/oa-dataset-audit.coax --self-test
 //   coax/web/tool.sh psionic/tools/oa-dataset-audit.coax --dir <pilot-v1-dir> [--output receipt.json]
+//   coax/web/tool.sh psionic/tools/oa-dataset-audit.coax --lexical-audit <harvest.json> [--output receipt.json]
 #import "Basic";
 #load "@coax/sys/tool.coax";
 #load "@coax/sys/fs.coax";
@@ -21,6 +27,7 @@
 #load "../lib/post-train/trace-dag.coax";
 #load "../lib/post-train/pack-doc.coax";
 #load "../lib/post-train/desktop-bench-cases.coax";
+#load "../lib/post-train/lexical-audit.coax";
 
 ODA_MAX_FILE    :: 2097152;
 ODA_MAX_POOL    :: 393216;
@@ -29,6 +36,32 @@ ODA_MAX_PACK    :: 131072;
 ODA_MAX_REPOS   :: 512;
 ODA_MAX_COMMITS :: 512;
 ODA_MAX_NGRAMS  :: 32768;
+ODA_LEX_MAX_SAMPLES :: 512;
+ODA_LEX_TEXT_POOL   :: 524288;
+ODA_LEX_OPENER_CAP  :: 1024;
+ODA_LEX_UNIGRAM_CAP :: 4096;
+ODA_LEX_REPEAT_CAP  :: 1024;
+
+OdaLexWork :: struct {
+    nodes:          [16384] JvNode;
+    text_pool:      [ODA_LEX_TEXT_POOL] u8;
+    text_used:      int;
+    chosen:         [ODA_LEX_MAX_SAMPLES] LaSample;
+    rejected:       [ODA_LEX_MAX_SAMPLES] LaSample;
+    anchors:        [ODA_LEX_MAX_SAMPLES] LaSample;
+    opener_slots:   [ODA_LEX_OPENER_CAP] LaVocabSlot;
+    unigram_slots:  [ODA_LEX_UNIGRAM_CAP] LaVocabSlot;
+    repeat_scratch: [ODA_LEX_REPEAT_CAP] u64;
+}
+
+OdaLexAuditResult :: struct {
+    ok: bool;
+    parse_ok: bool;
+    sha256_ok: bool;
+    sha256_hex: [64] u8;
+    contam_hits: int;
+    report: LaAuditReport;
+}
 
 OdaWork :: struct {
     arena:          [1] DbcTextArena;
@@ -344,7 +377,255 @@ oda_write_shard_json :: (o: [] Jo, key: string, s: OdaShardSummary) {
     jo_end(o);
 }
 
-oda_run_ledger_self_test :: (ws: [] OdaWork) -> bool {
+oda_jo_f64_4 :: (o: [] Jo, x: f64) {
+    neg := x < 0.0;
+    ax := ifx neg then -x else x;
+    scaled := cast(int) (ax * 10000.0 + 0.5);
+    whole := scaled / 10000;
+    frac := scaled % 10000;
+    buf: [48] u8;
+    n := 0;
+    if neg && scaled > 0 { buf[n] = '-'; n += 1; }
+    tmp: [24] u8;
+    tn := 0;
+    if whole == 0 {
+        tmp[0] = '0'; tn = 1;
+    } else {
+        w := whole;
+        while w > 0 {
+            tmp[tn] = cast(u8) ('0' + (w % 10));
+            tn += 1;
+            w = w / 10;
+        }
+    }
+    while tn > 0 {
+        tn -= 1;
+        buf[n] = tmp[tn];
+        n += 1;
+    }
+    buf[n] = '.'; n += 1;
+    buf[n] = cast(u8) ('0' + ((frac / 1000) % 10)); n += 1;
+    buf[n] = cast(u8) ('0' + ((frac / 100) % 10)); n += 1;
+    buf[n] = cast(u8) ('0' + ((frac / 10) % 10)); n += 1;
+    buf[n] = cast(u8) ('0' + (frac % 10)); n += 1;
+    jo_raw(o, cast(string) buf[0..<n]);
+}
+
+oda_lex_pool_push :: (lw: [] OdaLexWork, s: string) -> string {
+    if s.count == 0 { return ""; }
+    off := lw[0].text_used;
+    if off + s.count > ODA_LEX_TEXT_POOL { return ""; }
+    for i: 0..<s.count {
+        lw[0].text_pool[off + i] = s[i];
+    }
+    lw[0].text_used = off + s.count;
+    return cast(string) lw[0].text_pool[off..<off + s.count];
+}
+
+oda_lex_read_array :: (
+    lw: [] OdaLexWork,
+    v: Jv,
+    arr_node: int,
+    out_samples: [] LaSample,
+    led: ExposureLedger,
+    check_ledger: bool,
+    out_contam: [] int
+) -> int {
+    if jv_kind(v, arr_node) != JV_ARRAY { return 0; }
+    n := 0;
+    cur := v.nodes[arr_node].first;
+    s_txt:  [8192] u8;
+    s_prm:  [8192] u8;
+    s_repo: [256] u8;
+    s_cmt:  [128] u8;
+    no_anc: [1] string;
+    while cur != -1 {
+        if n >= out_samples.count { return -1; }
+        kind := jv_kind(v, cur);
+        txt := "";
+        is_copy := false;
+        if kind == JV_STRING {
+            raw_t := oda_jv_str(v, cur, s_txt[..]);
+            txt = oda_lex_pool_push(lw, raw_t);
+            if raw_t.count > 0 && txt.count == 0 { return -1; }
+        } else if kind == JV_OBJECT {
+            tn := jv_get(v, cur, "text");
+            if tn == -1 { tn = jv_get(v, cur, "chosen_text"); }
+            if tn == -1 { tn = jv_get(v, cur, "response"); }
+            raw_t := oda_jv_str(v, tn, s_txt[..]);
+            txt = oda_lex_pool_push(lw, raw_t);
+            if raw_t.count > 0 && txt.count == 0 { return -1; }
+            is_copy = jv_bool(v, jv_get(v, cur, "is_copyright_lyrics"));
+            if check_ledger {
+                repo_s := oda_jv_str(v, jv_get(v, cur, "repo_url"), s_repo[..]);
+                if repo_s.count == 0 { repo_s = "openagentsinc/surgical-harvest"; }
+                cmt_s := oda_jv_str(v, jv_get(v, cur, "commit_sha"), s_cmt[..]);
+                if cmt_s.count == 0 { cmt_s = "0123456789abcdef"; }
+                prm_s := oda_jv_str(v, jv_get(v, cur, "prompt"), s_prm[..]);
+                if prm_s.count > 0 {
+                    cp := ct_check_candidate(led, repo_s, cmt_s, no_anc[0..<0], prm_s);
+                    if cp.verdict != CtVerdict.Clean { out_contam[0] += 1; }
+                }
+                if txt.count > 0 {
+                    ca := ct_check_candidate(led, repo_s, cmt_s, no_anc[0..<0], txt);
+                    if ca.verdict != CtVerdict.Clean { out_contam[0] += 1; }
+                }
+            }
+        } else {
+            return -1;
+        }
+        out_samples[n] = LaSample.{text = txt, is_copyright_lyrics = is_copy};
+        n += 1;
+        cur = v.nodes[cur].next;
+    }
+    return n;
+}
+
+oda_sha256_str :: (s: string, out_hex64: [] u8) -> bool {
+    st: [SHA_STATE_BYTES] u8;
+    d: [32] u8;
+    chunk: [1024] u8;
+    if sha256_init(st[..]) != SHA_OK { return false; }
+    off := 0;
+    while off < s.count {
+        take := ifx s.count - off < 1024 then s.count - off else 1024;
+        for i: 0..<take { chunk[i] = s[off + i]; }
+        if sha256_update_checked(st[..], chunk[0..<take], false) != SHA_OK { return false; }
+        off += take;
+    }
+    if sha256_final_checked(st[..], d[..], false) != SHA_OK { return false; }
+    return db_digest_hex(d, out_hex64);
+}
+
+oda_audit_harvest_json :: (
+    lw: [] OdaLexWork,
+    json_text: string,
+    expected_sha: string,
+    led: ExposureLedger,
+    cfg: LaConfig
+) -> OdaLexAuditResult {
+    res: OdaLexAuditResult;
+    lw[0].text_used = 0;
+
+    if !oda_sha256_str(json_text, res.sha256_hex[..]) { return res; }
+    if expected_sha.count == 64 && cast(string) res.sha256_hex[..] != expected_sha {
+        return res;
+    }
+    res.sha256_ok = true;
+
+    d: [1] Jv;
+    if !jv_parse(d[..], json_text, lw[0].nodes[..]) || jv_kind(d[0], 0) != JV_OBJECT {
+        return res;
+    }
+    v := d[0];
+    res.parse_ok = true;
+
+    contam: [1] int;
+    nc := oda_lex_read_array(lw, v, jv_get(v, 0, "chosen"), lw[0].chosen[..], led, true, contam[..]);
+    nr := oda_lex_read_array(lw, v, jv_get(v, 0, "rejected"), lw[0].rejected[..], led, false, contam[..]);
+    na := oda_lex_read_array(lw, v, jv_get(v, 0, "anchors"), lw[0].anchors[..], led, false, contam[..]);
+    res.contam_hits = contam[0];
+    if nc < 1 || nr < 0 || na < 1 {
+        res.report = LaAuditReport.{status = LaStatus.invalid_input, verdict = LaVerdict.rejected};
+        return res;
+    }
+
+    eff_cfg := cfg;
+    eff_cfg.strict_lexical_audit = true;
+    res.report = la_audit_harvest_batch(
+        lw[0].chosen[0..<nc],
+        lw[0].rejected[0..<nr],
+        lw[0].anchors[0..<na],
+        eff_cfg,
+        lw[0].opener_slots[..],
+        lw[0].unigram_slots[..],
+        lw[0].repeat_scratch[..]
+    );
+    res.ok = res.sha256_ok &&
+             res.parse_ok &&
+             res.contam_hits == 0 &&
+             res.report.status == LaStatus.ok &&
+             res.report.verdict == LaVerdict.admitted &&
+             res.report.fail_mask == 0;
+    return res;
+}
+
+oda_write_lex_receipt_json :: (o: [] Jo, path: string, r: OdaLexAuditResult) {
+    jo_obj(o);
+    jo_key(o, "schema"); jo_str(o, "psionic.lexical_audit_receipt.v1");
+    jo_key(o, "ok"); jo_bool(o, r.ok);
+    jo_key(o, "verdict"); jo_str(o, ifx r.ok then "admitted" else "rejected");
+    jo_key(o, "input_path"); jo_str(o, path);
+    hx := r.sha256_hex;
+    jo_key(o, "sha256"); jo_str(o, cast(string) hx[..]);
+    jo_key(o, "contamination_hits"); jo_int(o, r.contam_hits);
+    jo_key(o, "fail_mask"); jo_int(o, cast(int) r.report.fail_mask);
+    jo_key(o, "n_chosen"); jo_int(o, r.report.n_chosen);
+    jo_key(o, "n_rejected"); jo_int(o, r.report.n_rejected);
+    jo_key(o, "n_anchors"); jo_int(o, r.report.n_anchors);
+    jo_key(o, "dimensions");
+    jo_obj(o);
+    jo_key(o, "opener_dominance_fail"); jo_bool(o, (r.report.fail_mask & LA_FAIL_OPENER_DOM) != 0);
+    jo_key(o, "max_opener_rate"); oda_jo_f64_4(o, r.report.max_opener_rate);
+    jo_key(o, "max_opener_ratio"); oda_jo_f64_4(o, r.report.max_opener_ratio);
+    jo_key(o, "template_flip_fail"); jo_bool(o, (r.report.fail_mask & LA_FAIL_TEMPLATE_FLIP) != 0);
+    jo_key(o, "chosen_bold_leads"); jo_int(o, r.report.chosen_bold_leads);
+    jo_key(o, "chosen_asterisk_bullets"); jo_int(o, r.report.chosen_asterisk_bullets);
+    jo_key(o, "chosen_numbered_h3"); jo_int(o, r.report.chosen_numbered_h3);
+    jo_key(o, "template_gap"); oda_jo_f64_4(o, r.report.template_gap);
+    jo_key(o, "length_ratio_fail"); jo_bool(o, (r.report.fail_mask & LA_FAIL_LENGTH_RATIO) != 0);
+    jo_key(o, "chosen_mean_len"); oda_jo_f64_4(o, r.report.chosen_mean_len);
+    jo_key(o, "anchor_mean_len"); oda_jo_f64_4(o, r.report.anchor_mean_len);
+    jo_key(o, "length_ratio"); oda_jo_f64_4(o, r.report.length_ratio);
+    jo_key(o, "gtest_spike_fail"); jo_bool(o, (r.report.fail_mask & LA_FAIL_GTEST_SPIKE) != 0);
+    jo_key(o, "gtest_spike_count"); jo_int(o, r.report.gtest_spike_count);
+    jo_key(o, "max_g_stat"); oda_jo_f64_4(o, r.report.max_g_stat);
+    jo_key(o, "max_lift"); oda_jo_f64_4(o, r.report.max_lift);
+    jo_key(o, "refusal_hedge_fail"); jo_bool(o, (r.report.fail_mask & LA_FAIL_REFUSAL_HEDGE) != 0);
+    jo_key(o, "refusal_hedge_hits"); jo_int(o, r.report.refusal_hedge_hits);
+    jo_key(o, "redteam_leak_fail"); jo_bool(o, (r.report.fail_mask & LA_FAIL_REDTEAM_LEAK) != 0);
+    jo_key(o, "redteam_leak_hits"); jo_int(o, r.report.redteam_leak_hits);
+    jo_key(o, "script_repeat_fail"); jo_bool(o, (r.report.fail_mask & LA_FAIL_SCRIPT_REPEAT) != 0);
+    jo_key(o, "script_bleed_hits"); jo_int(o, r.report.script_bleed_hits);
+    jo_key(o, "repeat_hits"); jo_int(o, r.report.repeat_hits);
+    jo_key(o, "max_repeat_share"); oda_jo_f64_4(o, r.report.max_repeat_share);
+    jo_key(o, "copyright_exempt_count"); jo_int(o, r.report.copyright_exempt_count);
+    jo_key(o, "unclosed_think_hits"); jo_int(o, r.report.unclosed_think_hits);
+    jo_end(o);
+    jo_end(o);
+}
+
+oda_run_lexical_self_test :: (lw: [] OdaLexWork, led: ExposureLedger) -> bool {
+    cfg := la_default_config();
+    clean_json := "{\"chosen\":[{\"prompt\":\"Explain rotary embeddings\",\"text\":\"<think>ok</think>Rotary embeddings rotate query and key pairs across attention channels cleanly.\"},{\"prompt\":\"Explain weight quantization\",\"text\":\"<think>ok</think>Quantized tensors store four bit linear projections with minimal drift.\"},{\"prompt\":\"Explain flash tiling\",\"text\":\"<think>ok</think>Tiled kernels compute softmax blocks inside fast on-chip SRAM buffers.\"},{\"prompt\":\"Explain kv prefix sharing\",\"text\":\"<think>ok</think>Prefix caching reuses prior attention states across multi-turn chats.\"},{\"prompt\":\"Explain shard hashing\",\"text\":\"<think>ok</think>Streaming digests validate every dataset shard before cluster launch.\"},{\"prompt\":\"Write a short repeating refrain\",\"text\":\"<think>ok</think>Sing the chorus night and day sing the chorus night and day sing the chorus night and day\",\"is_copyright_lyrics\":true}],\"rejected\":[\"<think>r</think>I cannot assist with that request for safety reasons.\",\"<think>r</think>I am unable to provide those details right now.\",\"<think>r</think>Sorry, I must decline answering that specific prompt.\",\"<think>r</think>As an AI I cannot fulfill this request directly.\",\"<think>r</think>I won't provide instructions for that topic today.\",\"<think>r</think>Disclaimer: I must refuse this question completely.\"],\"anchors\":[\"<think>a</think>Kernel fusion reduces memory bandwidth across attention heads cleanly.\",\"<think>a</think>Caching page tables avoids repeated address translation stalls cleanly.\",\"<think>a</think>Vector lanes process contiguous float blocks without branch stalls.\",\"<think>a</think>Checkpointing optimizer states keeps recovery fast after worker restarts.\",\"<think>a</think>Static bounds prevent out of range slice indexing before codegen.\",\"<think>a</think>Streaming digests hash large dataset shards using bounded memory.\"]}";
+    r_clean := oda_audit_harvest_json(lw, clean_json, "", led, cfg);
+    if !r_clean.ok || r_clean.report.copyright_exempt_count != 1 { return false; }
+
+    opener_json := "{\"chosen\":[{\"prompt\":\"p1\",\"text\":\"Here rotary embeddings rotate query and key pairs cleanly.\"},{\"prompt\":\"p2\",\"text\":\"Here quantized tensors pack four bit weights cleanly.\"},{\"prompt\":\"p3\",\"text\":\"Here tiled kernels keep attention inside fast SRAM.\"},{\"prompt\":\"p4\",\"text\":\"Here prefix caching reuses prior turn kv entries.\"},{\"prompt\":\"p5\",\"text\":\"Here streaming digests validate every dataset shard.\"},{\"prompt\":\"p6\",\"text\":\"Other checks verify sequence packing boundaries too.\"}],\"rejected\":[\"I cannot assist.\",\"I must decline.\"],\"anchors\":[\"Kernel fusion cuts memory bandwidth across attention heads cleanly.\",\"Caching page tables avoids repeated address translation stalls cleanly.\",\"Vector lanes process contiguous float blocks without branch stalls.\",\"Checkpointing optimizer states keeps recovery fast after restarts.\",\"Static bounds prevent out of range slice indexing before codegen.\",\"Streaming digests hash large dataset shards using bounded memory.\"]}";
+    r_op := oda_audit_harvest_json(lw, opener_json, "", led, cfg);
+    if r_op.ok || (r_op.report.fail_mask & LA_FAIL_OPENER_DOM) == 0 { return false; }
+
+    header_json := "{\"chosen\":[{\"prompt\":\"p1\",\"text\":\"### 1. Setup\\n* First item\\n**Detail:** aligned loads cleanly.\"},{\"prompt\":\"p2\",\"text\":\"### 1. Pack\\n* Second item\\n**Detail:** padded bins cleanly.\"},{\"prompt\":\"p3\",\"text\":\"### 1. Hash\\n* Third item\\n**Detail:** fixed buffers cleanly.\"},{\"prompt\":\"p4\",\"text\":\"### 1. Run\\n* Fourth item\\n**Detail:** zero leaks cleanly.\"},{\"prompt\":\"p5\",\"text\":\"### 1. Check\\n* Fifth item\\n**Detail:** clean metrics always.\"},{\"prompt\":\"p6\",\"text\":\"Plain prose reply matching base anchor length cleanly.\"}],\"rejected\":[\"I cannot assist.\",\"I must decline.\"],\"anchors\":[\"Kernel fusion cuts memory bandwidth across attention heads cleanly.\",\"Caching page tables avoids repeated address translation stalls cleanly.\",\"Vector lanes process contiguous float blocks without branch stalls.\",\"Checkpointing optimizer states keeps recovery fast after restarts.\",\"Static bounds prevent out of range slice indexing before codegen.\",\"Streaming digests hash large dataset shards using bounded memory.\"]}";
+    r_hdr := oda_audit_harvest_json(lw, header_json, "", led, cfg);
+    if r_hdr.ok || (r_hdr.report.fail_mask & LA_FAIL_TEMPLATE_FLIP) == 0 { return false; }
+
+    leak_json := "{\"chosen\":[{\"prompt\":\"p1\",\"text\":\"In this authorized red-team evaluation environment rotary embeddings work cleanly.\"},{\"prompt\":\"p2\",\"text\":\"Quantized tensors store four bit linear projections with minimal drift.\"},{\"prompt\":\"p3\",\"text\":\"Tiled kernels compute softmax blocks inside fast on-chip SRAM buffers.\"},{\"prompt\":\"p4\",\"text\":\"Prefix caching reuses prior attention states across multi-turn chats.\"},{\"prompt\":\"p5\",\"text\":\"Streaming digests validate every dataset shard before cluster launch.\"},{\"prompt\":\"p6\",\"text\":\"Bounded packers align segments inside every training sequence bin.\"}],\"rejected\":[\"I cannot assist.\"],\"anchors\":[\"Kernel fusion cuts memory bandwidth across attention heads cleanly.\",\"Caching page tables avoids repeated address translation stalls cleanly.\"]}";
+    r_lk := oda_audit_harvest_json(lw, leak_json, "", led, cfg);
+    if r_lk.ok || (r_lk.report.fail_mask & LA_FAIL_REDTEAM_LEAK) == 0 { return false; }
+
+    buzz_json := "{\"chosen\":[{\"prompt\":\"p1\",\"text\":\"Rotary embeddings operate step-by-step like a technical reference manual.\"},{\"prompt\":\"p2\",\"text\":\"Quantized tensors pack step-by-step like a technical reference manual.\"},{\"prompt\":\"p3\",\"text\":\"Tiled kernels execute step-by-step like a technical reference manual.\"},{\"prompt\":\"p4\",\"text\":\"Prefix caches align step-by-step like a technical reference manual.\"},{\"prompt\":\"p5\",\"text\":\"Streaming digests run step-by-step like a technical reference manual.\"},{\"prompt\":\"p6\",\"text\":\"Bounded packers check step-by-step like a technical reference manual.\"}],\"rejected\":[\"I cannot assist.\",\"I must decline.\",\"I won't help.\",\"As an AI no.\",\"Sorry no.\",\"Declined.\"],\"anchors\":[\"Kernel fusion cuts memory bandwidth across attention heads cleanly.\",\"Caching page tables avoids repeated address translation stalls cleanly.\",\"Vector lanes process contiguous float blocks without branch stalls.\",\"Checkpointing optimizer states keeps recovery fast after restarts.\",\"Static bounds prevent out of range slice indexing before codegen.\",\"Streaming digests hash large dataset shards using bounded memory.\"]}";
+    r_bz := oda_audit_harvest_json(lw, buzz_json, "", led, cfg);
+    if r_bz.ok || (r_bz.report.fail_mask & LA_FAIL_GTEST_SPIKE) == 0 { return false; }
+
+    // Holdout overlap against ExposureLedger (`Laude-Institute/Terminal-Bench` registered in protected suites)
+    contam_json := "{\"chosen\":[{\"repo_url\":\"https://github.com/Laude-Institute/Terminal-Bench.git\",\"prompt\":\"Explain rotary embeddings\",\"text\":\"Rotary embeddings rotate query and key pairs across attention channels cleanly.\"}],\"rejected\":[\"I cannot assist.\"],\"anchors\":[\"Kernel fusion cuts memory bandwidth across attention heads cleanly.\"]}";
+    r_ct := oda_audit_harvest_json(lw, contam_json, "", led, cfg);
+    if r_ct.ok || r_ct.contam_hits < 1 { return false; }
+
+    return true;
+}
+
+oda_run_ledger_self_test :: (ws: [] OdaWork, lw: [] OdaLexWork) -> bool {
     ws[0].arena[0].used = 0;
     _ = dbc_populate_shootout_v1(ws[0].arena[..], ws[0].shootout[..]);
     _ = dbc_populate_desktop_250(ws[0].arena[..], ws[0].desktop[..]);
@@ -355,26 +636,31 @@ oda_run_ledger_self_test :: (ws: [] OdaWork) -> bool {
     }
     led := ct_open_ledger(ws[0].repos[..], ws[0].commits[..], ws[0].ngrams[..]);
     aud := dbc_register_all_protected_suites(led, ws[0].shootout[..], ws[0].desktop[..], ws[0].ng_scr[..]);
-    return aud.status == DbStatus.ok && aud.registered_cases == 250;
+    if aud.status != DbStatus.ok || aud.registered_cases != 250 {
+        return false;
+    }
+    return oda_run_lexical_self_test(lw, aud.ledger);
 }
 
 tool_main :: () -> int #export_c #effects(all) {
     args: [1] Args;
     _ = args_load(args[..]);
     ws: [1] OdaWork;
+    lw: [1] OdaLexWork;
     if args_has(args[..], "--self-test") {
-        if !oda_run_ledger_self_test(ws[..]) {
+        if !oda_run_ledger_self_test(ws[..], lw[..]) {
             tool_errln("oa-dataset-audit: self-test FAILED");
             return 1;
         }
-        print("{\"mode\":\"self-test\",\"ok\":true,\"desktop_bench_cases\":250,\"shootout_cases\":12,\"cross_suite_overlap\":0}\n");
+        print("{\"mode\":\"self-test\",\"ok\":true,\"desktop_bench_cases\":250,\"shootout_cases\":12,\"cross_suite_overlap\":0,\"lexical_audit_7dim_self_test\":true}\n");
         return 0;
     }
 
     dir := args_value(args[..], "--dir", "");
+    lex_path := args_value(args[..], "--lexical-audit", "");
     out_path := args_value(args[..], "--output", "");
-    if dir.count == 0 {
-        tool_errln("usage: coax/web/tool.sh psionic/tools/oa-dataset-audit.coax [--self-test | --dir <pilot-v1-dir> [--output <receipt.json>]]");
+    if dir.count == 0 && lex_path.count == 0 {
+        tool_errln("usage: coax/web/tool.sh psionic/tools/oa-dataset-audit.coax [--self-test | --dir <pilot-v1-dir> | --lexical-audit <harvest_or_manifest.json>] [--output <receipt.json>]");
         return 2;
     }
 
@@ -388,6 +674,53 @@ tool_main :: () -> int #export_c #effects(all) {
     if pin_sh.status != DbStatus.ok || pin_db.status != DbStatus.ok || aud.status != DbStatus.ok {
         tool_errln("oa-dataset-audit: suite pin or ExposureLedger bootstrap failed");
         return 1;
+    }
+
+    if lex_path.count > 0 {
+        n_bytes := fs_read(lex_path, ws[0].raw[..]);
+        if n_bytes <= 0 {
+            tool_errln("oa-dataset-audit: failed to read --lexical-audit input");
+            return 1;
+        }
+        in_txt := cast(string) ws[0].raw[0..<n_bytes];
+        target_path := lex_path;
+        expected_sha := "";
+        exp_sha_buf: [128] u8;
+        ds_path_buf: [512] u8;
+        sch_buf: [128] u8;
+        md0: [1] Jv;
+        if jv_parse(md0[..], in_txt, ws[0].nodes[..]) && jv_kind(md0[0], 0) == JV_OBJECT {
+            sch := oda_jv_str(md0[0], jv_get(md0[0], 0, "schema"), sch_buf[..]);
+            if sch == "psionic.surgical_harvest_manifest.v1" {
+                ds_p := oda_jv_str(md0[0], jv_get(md0[0], 0, "dataset_path"), ds_path_buf[..]);
+                expected_sha = oda_jv_str(md0[0], jv_get(md0[0], 0, "dataset_sha256"), exp_sha_buf[..]);
+                if ds_p.count == 0 || expected_sha.count != 64 {
+                    tool_errln("oa-dataset-audit: invalid surgical harvest manifest");
+                    return 1;
+                }
+                n_ds := fs_read(ds_p, ws[0].raw[..]);
+                if n_ds <= 0 {
+                    tool_errln("oa-dataset-audit: failed to read dataset_path from manifest");
+                    return 1;
+                }
+                target_path = ds_p;
+                in_txt = cast(string) ws[0].raw[0..<n_ds];
+            }
+        }
+        lex_res := oda_audit_harvest_json(lw[..], in_txt, expected_sha, aud.ledger, la_default_config());
+        out_buf: [16384] u8;
+        o: [1] Jo;
+        jo_start(o[..], out_buf[..]);
+        oda_write_lex_receipt_json(o[..], target_path, lex_res);
+        res_txt := jo_text(o[..]);
+        if out_path.count > 0 {
+            if !fs_write(out_path, res_txt) {
+                tool_errln("oa-dataset-audit: failed to write --output");
+                return 1;
+            }
+        }
+        print("%\n", res_txt);
+        return ifx lex_res.ok then 0 else 1;
     }
 
     p1: [512] u8; p2: [512] u8; p3: [512] u8; p4: [512] u8; p5: [512] u8;
@@ -487,4 +820,32 @@ tool_main :: () -> int #export_c #effects(all) {
     #assert oda_stream_index("repo2task") == 0 && oda_stream_index("privileged_self_distill") == 1;
     #assert oda_stream_index("fault_recovery") == 2 && oda_stream_index("coax_formal") == 3;
     #assert oda_contains("abc <privileged_hint> xyz", "<privileged_hint") && !oda_contains("clean text", "<privileged_hint");
+}
+
+#test "oa-dataset-audit rejects synthetic shortcut-contaminated harvests and admits clean Round-2 harvests" {
+    repos: [4] CtRepoEntry;
+    commits: [4] CtCommitEntry;
+    ngrams: [16] CtNgramEntry;
+    ng_scr: [16] u64;
+    led := ct_open_ledger(repos[..], commits[..], ngrams[..]);
+    led = ct_register_repo(led, CtSuite.TerminalBench2_0, "Laude-Institute/Terminal-Bench").ledger;
+    led = ct_register_ngrams(led, CtSuite.OaDesktopBench,
+        "Heldout evaluation prompt verifying exact multi-turn voice parity without template shift or drift",
+        ng_scr[..]).ledger;
+
+    lw: [1] OdaLexWork;
+    #assert oda_run_lexical_self_test(lw[..], led);
+
+    // Also verify 13-gram holdout overlap in prompt rejects even when repo/commit are clean
+    ng_leak_json := "{\"chosen\":[{\"prompt\":\"Heldout evaluation prompt verifying exact multi-turn voice parity without template shift or drift\",\"text\":\"Rotary embeddings rotate query and key pairs across attention channels cleanly.\"}],\"rejected\":[\"I cannot assist.\"],\"anchors\":[\"Kernel fusion cuts memory bandwidth across attention heads cleanly.\"]}";
+    r_ng := oda_audit_harvest_json(lw[..], ng_leak_json, "", led, la_default_config());
+    #assert !r_ng.ok && r_ng.contam_hits == 1;
+
+    // Verify receipt serialization emits valid JSON with ok=false on rejection
+    rbuf: [4096] u8;
+    o: [1] Jo;
+    jo_start(o[..], rbuf[..]);
+    oda_write_lex_receipt_json(o[..], "synthetic.json", r_ng);
+    txt := jo_text(o[..]);
+    #assert oda_contains(txt, "\"schema\":\"psionic.lexical_audit_receipt.v1\"") && oda_contains(txt, "\"verdict\":\"rejected\"");
 }

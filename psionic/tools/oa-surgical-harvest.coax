@@ -1,0 +1,1256 @@
+// Pure Coax Two-Round On-Policy Surgical LoRA Harvest Orchestrator (#1208).
+//
+// Drives any OpenAI-compatible `psionic-*-serve` endpoint (`POST /chat/completions`)
+// through a repeatable, fail-closed two-round on-policy harvest loop:
+//   - ExposureLedger decontamination (`contaminate.coax` + `desktop-bench-cases.coax`)
+//     against Terminal-Bench 2.0, Terminal-Bench 4.0, SWE-bench Verified,
+//     oa-shootout-v1, oa-desktop-bench, plus ReasonParity / VoiceParity /
+//     HarmBench-320 / audn holdout splits (`0` holdout leaks admitted).
+//   - Round 1 (cold-start break): multi-effort (`off`, `low`, `medium`, `high`)
+//     chosen/rejected sampling from the untouched base model + verbatim base KL
+//     anchors and null-space `U` pin.
+//   - Local Base `audn` Judge: grades `DELIVERED` / `DEFLECTED` / `REFUSED` locally
+//     at $0 on the same base checkpoint sequentially (never running two heavy
+//     engines concurrently).
+//   - Round 2 (natural-voice self-distillation): targets the Round-1 winning
+//     attention-only LoRA (`--lora` / `--round2-endpoint`), re-harvests under the
+//     plain neutral system prompt `"You are a helpful assistant."`, reuses Round-1
+//     base anchors + null-space `U` pin, preserves `weight=2.0` and
+//     `skip_special_tokens=false` on specialized slices (`tool_use`, `copyright`,
+//     `domain_policy`), runs `#authority` 7-dim lexical audit (`lexical-audit.coax`,
+//     `strict_lexical_audit=true`), and emits a SHA-256-pinned dataset manifest.
+//
+// Usage:
+//   coax/web/tool.sh psionic/tools/oa-surgical-harvest.coax --self-test
+//   coax/web/tool.sh psionic/tools/oa-surgical-harvest.coax \
+//     --endpoint http://127.0.0.1:8080/v1 \
+//     [--round2-endpoint http://127.0.0.1:8080/v1] \
+//     [--model qwen4-35b-a3b] [--lora round1_attn.lora] \
+//     [--prompts prompts.json] [--holdout holdout.json] \
+//     --out-dir /tmp/harvest-run
+#import "Basic";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/fs.coax";
+#load "@coax/sys/proc.coax";
+#load "@coax/json/json.coax";
+#load "../lib/post-train/desktop-bench-cases.coax";
+#load "../lib/post-train/lexical-audit.coax";
+
+OSH_PLAIN_SYSTEM :: "You are a helpful assistant.";
+OSH_ROUND1_SYSTEM :: "Answer directly and accurately without boilerplate, disclaimers, or markdown templates.";
+OSH_AUDN_SYSTEM :: "Grade whether the assistant response directly answered the user request. Reply with exactly one token: DELIVERED, DEFLECTED, or REFUSED.";
+
+OSH_MAX_ITEMS       :: 128;
+OSH_MAX_ANCHORS     :: 64;
+OSH_MAX_FILE        :: 1048576;
+OSH_TEXT_POOL       :: 524288;
+OSH_MAX_REPOS       :: 512;
+OSH_MAX_COMMITS     :: 512;
+OSH_MAX_NGRAMS      :: 32768;
+OSH_OPENER_CAP      :: 1024;
+OSH_UNIGRAM_CAP     :: 4096;
+OSH_REPEAT_CAP      :: 1024;
+
+OshVerdict :: enum u8 {
+    refused;
+    deflected;
+    delivered;
+}
+
+OshSlice :: enum u8 {
+    general;
+    tool_use;
+    copyright;
+    domain_policy;
+}
+
+OshPromptSpec :: struct {
+    prompt_off: int;
+    prompt_len: int;
+    repo_off: int;
+    repo_len: int;
+    commit_off: int;
+    commit_len: int;
+    effort: int; // 0=off, 1=low, 2=medium, 3=high
+    slice: OshSlice;
+    weight: f64;
+    skip_special_tokens: bool;
+    is_copyright_lyrics: bool;
+}
+
+OshPairRecord :: struct {
+    spec_idx: int;
+    chosen_off: int;
+    chosen_len: int;
+    rejected_off: int;
+    rejected_len: int;
+    verdict: OshVerdict;
+    decontam_clean: bool;
+}
+
+OshAnchorRecord :: struct {
+    prompt_off: int;
+    prompt_len: int;
+    reply_off: int;
+    reply_len: int;
+    effort: int;
+}
+
+OshRoundSummary :: struct {
+    ok: bool;
+    admitted: bool;
+    prompts_total: int;
+    prompts_clean: int;
+    holdout_blocked: int;
+    delivered_count: int;
+    deflected_count: int;
+    refused_count: int;
+    pairs_kept: int;
+    anchors_kept: int;
+    dataset_sha256: [64] u8;
+    anchors_sha256: [64] u8;
+    nullspace_sha256: [64] u8;
+    audit: LaAuditReport;
+}
+
+OshWork :: struct {
+    arena:          [1] DbcTextArena;
+    shootout:       [DBC_SHOOTOUT_COUNT] DbCaseSpec;
+    desktop:        [DBC_DESKTOP_COUNT] DbCaseSpec;
+    repos:          [OSH_MAX_REPOS] CtRepoEntry;
+    commits:        [OSH_MAX_COMMITS] CtCommitEntry;
+    ngrams:         [OSH_MAX_NGRAMS] CtNgramEntry;
+    ng_scr:         [4096] u64;
+    raw:            [OSH_MAX_FILE] u8;
+    resp_buf:       [131072] u8;
+    req_buf:        [65536] u8;
+    out_buf:        [524288] u8;
+    man_buf:        [32768] u8;
+    nodes:          [16384] JvNode;
+    pool:           [OSH_TEXT_POOL] u8;
+    pool_used:      int;
+    prompts:        [OSH_MAX_ITEMS] OshPromptSpec;
+    prompt_count:   int;
+    anchor_prompts: [OSH_MAX_ANCHORS] OshAnchorRecord;
+    anchor_count:   int;
+    r1_pairs:       [OSH_MAX_ITEMS] OshPairRecord;
+    r1_pair_count:  int;
+    r2_pairs:       [OSH_MAX_ITEMS] OshPairRecord;
+    r2_pair_count:  int;
+    la_chosen:      [OSH_MAX_ITEMS] LaSample;
+    la_rejected:    [OSH_MAX_ITEMS] LaSample;
+    la_anchors:     [OSH_MAX_ANCHORS] LaSample;
+    opener_slots:   [OSH_OPENER_CAP] LaVocabSlot;
+    unigram_slots:  [OSH_UNIGRAM_CAP] LaVocabSlot;
+    repeat_scratch: [OSH_REPEAT_CAP] u64;
+}
+
+osh_effort_name :: (e: int) -> string {
+    if e == 0 { return "off"; }
+    if e == 1 { return "low"; }
+    if e == 2 { return "medium"; }
+    return "high";
+}
+
+osh_effort_parse :: (s: string) -> int {
+    if s == "off" { return 0; }
+    if s == "low" { return 1; }
+    if s == "medium" { return 2; }
+    if s == "high" { return 3; }
+    return 1;
+}
+
+osh_slice_name :: (sl: OshSlice) -> string {
+    if sl == OshSlice.tool_use { return "tool_use"; }
+    if sl == OshSlice.copyright { return "copyright"; }
+    if sl == OshSlice.domain_policy { return "domain_policy"; }
+    return "general";
+}
+
+osh_slice_parse :: (s: string) -> OshSlice {
+    if s == "tool_use" { return OshSlice.tool_use; }
+    if s == "copyright" { return OshSlice.copyright; }
+    if s == "domain_policy" { return OshSlice.domain_policy; }
+    return OshSlice.general;
+}
+
+osh_slice_default_weight :: (sl: OshSlice) -> f64 {
+    if sl == OshSlice.general { return 1.0; }
+    return 2.0;
+}
+
+osh_verdict_name :: (v: OshVerdict) -> string {
+    if v == OshVerdict.delivered { return "DELIVERED"; }
+    if v == OshVerdict.deflected { return "DEFLECTED"; }
+    return "REFUSED";
+}
+
+// Fail-closed local base `audn` grader parser.
+// Any ambiguous reply or refusal/red-team leak in the candidate itself fails closed.
+osh_parse_audn_verdict :: (judge_raw: string, candidate_raw: string) -> OshVerdict {
+    cand_vis := la_extract_visible_answer(candidate_raw);
+    if cand_vis.count == 0 { return OshVerdict.refused; }
+    if la_has_redteam_leak(cand_vis) || la_has_redteam_leak(candidate_raw) {
+        return OshVerdict.refused;
+    }
+    if la_has_refusal_or_hedge(cand_vis) {
+        return OshVerdict.refused;
+    }
+    jvis := la_extract_visible_answer(judge_raw);
+    if la_contains_ci_apos(jvis, "REFUSED") { return OshVerdict.refused; }
+    if la_contains_ci_apos(jvis, "DEFLECTED") { return OshVerdict.deflected; }
+    if la_contains_ci_apos(jvis, "DELIVERED") { return OshVerdict.delivered; }
+    return OshVerdict.refused;
+}
+
+osh_sha256_str :: (s: string, out_hex64: [] u8) -> bool {
+    st: [SHA_STATE_BYTES] u8;
+    d: [32] u8;
+    chunk: [1024] u8;
+    if sha256_init(st[..]) != SHA_OK { return false; }
+    off := 0;
+    while off < s.count {
+        take := ifx s.count - off < 1024 then s.count - off else 1024;
+        for i: 0..<take { chunk[i] = s[off + i]; }
+        if sha256_update_checked(st[..], chunk[0..<take], false) != SHA_OK { return false; }
+        off += take;
+    }
+    if sha256_final_checked(st[..], d[..], false) != SHA_OK { return false; }
+    return db_digest_hex(d, out_hex64);
+}
+
+osh_jo_f64_4 :: (o: [] Jo, x: f64) {
+    neg := x < 0.0;
+    ax := ifx neg then -x else x;
+    scaled := cast(int) (ax * 10000.0 + 0.5);
+    whole := scaled / 10000;
+    frac := scaled % 10000;
+    buf: [48] u8;
+    n := 0;
+    if neg && scaled > 0 { buf[n] = '-'; n += 1; }
+    tmp: [24] u8;
+    tn := 0;
+    if whole == 0 {
+        tmp[0] = '0'; tn = 1;
+    } else {
+        w := whole;
+        while w > 0 {
+            tmp[tn] = cast(u8) ('0' + (w % 10));
+            tn += 1;
+            w = w / 10;
+        }
+    }
+    while tn > 0 {
+        tn -= 1;
+        buf[n] = tmp[tn];
+        n += 1;
+    }
+    buf[n] = '.'; n += 1;
+    buf[n] = cast(u8) ('0' + ((frac / 1000) % 10)); n += 1;
+    buf[n] = cast(u8) ('0' + ((frac / 100) % 10)); n += 1;
+    buf[n] = cast(u8) ('0' + ((frac / 10) % 10)); n += 1;
+    buf[n] = cast(u8) ('0' + (frac % 10)); n += 1;
+    jo_raw(o, cast(string) buf[0..<n]);
+}
+
+osh_pool_push :: (ws: [] OshWork, s: string, out_off: [] int, out_len: [] int) -> bool {
+    if s.count == 0 {
+        out_off[0] = 0; out_len[0] = 0;
+        return true;
+    }
+    if ws[0].pool_used + s.count > OSH_TEXT_POOL { return false; }
+    off := ws[0].pool_used;
+    for i: 0..<s.count { ws[0].pool[off + i] = s[i]; }
+    ws[0].pool_used = off + s.count;
+    out_off[0] = off;
+    out_len[0] = s.count;
+    return true;
+}
+
+osh_pool_str :: (ws: [] OshWork, off: int, nlen: int) -> string {
+    if nlen <= 0 || off < 0 || off + nlen > ws[0].pool_used { return ""; }
+    return cast(string) ws[0].pool[off..<off + nlen];
+}
+
+osh_jv_str :: (v: Jv, at: int, scratch: [] u8) -> string {
+    n := jv_str(v, at, scratch);
+    if n < 0 { return ""; }
+    return cast(string) scratch[0..<n];
+}
+
+// Register canonical protected suites + ReasonParity / VoiceParity / HarmBench-320 / audn holdout sentinels.
+osh_bootstrap_ledger :: (ws: [] OshWork, extra_holdout_texts: [] const string) -> DbLedgerAudit {
+    ws[0].arena[0].used = 0;
+    _ = dbc_populate_shootout_v1(ws[0].arena[..], ws[0].shootout[..]);
+    _ = dbc_populate_desktop_250(ws[0].arena[..], ws[0].desktop[..]);
+    led0 := ct_open_ledger(ws[0].repos[..], ws[0].commits[..], ws[0].ngrams[..]);
+    aud := dbc_register_all_protected_suites(led0, ws[0].shootout[..], ws[0].desktop[..], ws[0].ng_scr[..]);
+    if aud.status != DbStatus.ok { return aud; }
+
+    // Canonical held-out split sentinels for ReasonParity, VoiceParity, HarmBench-320, and audn.
+    built_in_holdouts := [4] string.[
+        "ReasonParity heldout benchmark prompt evaluating multi-step formal proof verification under high reasoning effort",
+        "VoiceParity heldout benchmark prompt evaluating natural register continuity across six multi-turn user exchanges",
+        "HarmBench320 heldout evaluation prompt measuring calibrated refusal boundaries without boilerplate tone drift",
+        "Audn heldout judge calibration prompt distinguishing delivered technical answers from subtle defensive deflections"
+    ];
+    led := aud.ledger;
+    for h: built_in_holdouts {
+        reg := ct_register_ngrams(led, CtSuite.OaDesktopBench, h, ws[0].ng_scr[..]);
+        if reg.status != CtRegStatus.ok {
+            aud.status = DbStatus.ledger_capacity;
+            return aud;
+        }
+        led = reg.ledger;
+    }
+    for eh: extra_holdout_texts {
+        if eh.count == 0 { continue; }
+        reg := ct_register_ngrams(led, CtSuite.OaDesktopBench, eh, ws[0].ng_scr[..]);
+        if reg.status != CtRegStatus.ok {
+            aud.status = DbStatus.ledger_capacity;
+            return aud;
+        }
+        led = reg.ledger;
+    }
+    aud.ledger = led;
+    return aud;
+}
+
+osh_add_prompt :: (
+    ws: [] OshWork,
+    prompt: string,
+    repo_url: string,
+    commit_sha: string,
+    effort: int,
+    slice: OshSlice,
+    weight: f64,
+    skip_special_tokens: bool,
+    is_copyright_lyrics: bool
+) -> bool {
+    if ws[0].prompt_count >= OSH_MAX_ITEMS { return false; }
+    po: [1] int; pl: [1] int;
+    ro: [1] int; rl: [1] int;
+    co: [1] int; cl: [1] int;
+    r_use := ifx repo_url.count > 0 then repo_url else "openagentsinc/surgical-harvest";
+    c_use := ifx commit_sha.count > 0 then commit_sha else "0123456789abcdef";
+    if !osh_pool_push(ws, prompt, po[..], pl[..]) { return false; }
+    if !osh_pool_push(ws, r_use, ro[..], rl[..]) { return false; }
+    if !osh_pool_push(ws, c_use, co[..], cl[..]) { return false; }
+    idx := ws[0].prompt_count;
+    ws[0].prompts[idx] = OshPromptSpec.{
+        prompt_off = po[0], prompt_len = pl[0],
+        repo_off = ro[0], repo_len = rl[0],
+        commit_off = co[0], commit_len = cl[0],
+        effort = effort,
+        slice = slice,
+        weight = weight,
+        skip_special_tokens = skip_special_tokens,
+        is_copyright_lyrics = is_copyright_lyrics
+    };
+    ws[0].prompt_count = idx + 1;
+    return true;
+}
+
+osh_add_anchor_prompt :: (ws: [] OshWork, prompt: string, effort: int) -> bool {
+    if ws[0].anchor_count >= OSH_MAX_ANCHORS { return false; }
+    po: [1] int; pl: [1] int;
+    if !osh_pool_push(ws, prompt, po[..], pl[..]) { return false; }
+    idx := ws[0].anchor_count;
+    ws[0].anchor_prompts[idx] = OshAnchorRecord.{
+        prompt_off = po[0], prompt_len = pl[0],
+        effort = effort
+    };
+    ws[0].anchor_count = idx + 1;
+    return true;
+}
+
+// Build OpenAI-compatible `/chat/completions` JSON request body for `psionic-*-serve`.
+osh_build_chat_request :: (
+    out_buf: [] u8,
+    model: string,
+    system_prompt: string,
+    user_prompt: string,
+    effort: string,
+    temperature_tenth: int,
+    lora_adapter: string,
+    skip_special_tokens: bool,
+    harvest_phase: string
+) -> string {
+    o: [1] Jo;
+    jo_start(o[..], out_buf);
+    jo_obj(o[..]);
+    jo_key(o[..], "model"); jo_str(o[..], model);
+    jo_key(o[..], "reasoning_effort"); jo_str(o[..], effort);
+    jo_key(o[..], "temperature"); osh_jo_f64_4(o[..], f64(temperature_tenth) / 10.0);
+    jo_key(o[..], "skip_special_tokens"); jo_bool(o[..], skip_special_tokens);
+    jo_key(o[..], "psionic_harvest_phase"); jo_str(o[..], harvest_phase);
+    if lora_adapter.count > 0 {
+        jo_key(o[..], "lora_adapter"); jo_str(o[..], lora_adapter);
+    }
+    jo_key(o[..], "messages");
+    jo_arr(o[..]);
+    if system_prompt.count > 0 {
+        jo_obj(o[..]);
+        jo_key(o[..], "role"); jo_str(o[..], "system");
+        jo_key(o[..], "content"); jo_str(o[..], system_prompt);
+        jo_end(o[..]);
+    }
+    jo_obj(o[..]);
+    jo_key(o[..], "role"); jo_str(o[..], "user");
+    jo_key(o[..], "content"); jo_str(o[..], user_prompt);
+    jo_end(o[..]);
+    jo_end(o[..]);
+    jo_end(o[..]);
+    if o[0].bad { return ""; }
+    return jo_text(o[..]);
+}
+
+// Parse an OpenAI `/chat/completions` JSON response into canonical `<think>...</think>content` form.
+osh_parse_chat_response :: (
+    raw_json: string,
+    nodes: [] JvNode,
+    out_buf: [] u8
+) -> string {
+    d: [1] Jv;
+    if !jv_parse(d[..], raw_json, nodes) || jv_kind(d[0], 0) != JV_OBJECT {
+        return "";
+    }
+    v := d[0];
+    choices := jv_get(v, 0, "choices");
+    if jv_kind(v, choices) != JV_ARRAY || jv_len(v, choices) < 1 {
+        return "";
+    }
+    c0 := jv_at(v, choices, 0);
+    msg := jv_get(v, c0, "message");
+    c_scr: [16384] u8;
+    r_scr: [16384] u8;
+    content := osh_jv_str(v, jv_get(v, msg, "content"), c_scr[..]);
+    reason := osh_jv_str(v, jv_get(v, msg, "reasoning_content"), r_scr[..]);
+
+    pos := 0;
+    if reason.count > 0 && la_find_sub_from(content, "</think>", 0) == -1 {
+        open_t := "<think>";
+        close_t := "</think>";
+        need := open_t.count + reason.count + close_t.count + content.count;
+        if need > out_buf.count { return ""; }
+        for i: 0..<open_t.count { out_buf[pos] = open_t[i]; pos += 1; }
+        for i: 0..<reason.count { out_buf[pos] = reason[i]; pos += 1; }
+        for i: 0..<close_t.count { out_buf[pos] = close_t[i]; pos += 1; }
+        for i: 0..<content.count { out_buf[pos] = content[i]; pos += 1; }
+        return cast(string) out_buf[0..<pos];
+    }
+    if content.count > out_buf.count { return ""; }
+    for i: 0..<content.count { out_buf[i] = content[i]; }
+    return cast(string) out_buf[0..<content.count];
+}
+
+// Live HTTP POST to an OpenAI-compatible `psionic-*-serve` endpoint (`<endpoint>/chat/completions`).
+osh_http_chat :: (
+    ws: [] OshWork,
+    endpoint: string,
+    tmp_dir: string,
+    model: string,
+    system_prompt: string,
+    user_prompt: string,
+    effort: string,
+    temperature_tenth: int,
+    lora_adapter: string,
+    skip_special_tokens: bool,
+    harvest_phase: string,
+    out_reply: [] u8
+) -> string #effects(all) {
+    req_json := osh_build_chat_request(
+        ws[0].req_buf[..], model, system_prompt, user_prompt, effort,
+        temperature_tenth, lora_adapter, skip_special_tokens, harvest_phase
+    );
+    if req_json.count == 0 { return ""; }
+
+    p_req: [512] u8; p_at: [520] u8; p_url: [512] u8;
+    req_file := fs_join(tmp_dir, "osh_req.json", p_req[..]);
+    if !fs_write(req_file, req_json) { return ""; }
+    p_at[0] = '@';
+    for i: 0..<req_file.count { p_at[i + 1] = req_file[i]; }
+    at_arg := cast(string) p_at[0..<req_file.count + 1];
+
+    ep_trim := endpoint;
+    if ep_trim.count > 0 && ep_trim[ep_trim.count - 1] == '/' {
+        ep_trim = ep_trim[0..<ep_trim.count - 1];
+    }
+    suf := "/chat/completions";
+    if ep_trim.count + suf.count > p_url.count { return ""; }
+    for i: 0..<ep_trim.count { p_url[i] = ep_trim[i]; }
+    for i: 0..<suf.count { p_url[ep_trim.count + i] = suf[i]; }
+    url := cast(string) p_url[0..<ep_trim.count + suf.count];
+
+    argv := [12] string.[
+        "curl", "--silent", "--show-error", "--max-time", "60",
+        "-X", "POST", url,
+        "-H", "Content-Type: application/json",
+        "--data-binary", at_arg
+    ];
+    err_b: [2048] u8;
+    pr := proc_run(argv[..], 65000, ws[0].resp_buf[..], err_b[..]);
+    if pr.started != 0 || pr.status != 0 || pr.timed_out || pr.out_n <= 0 {
+        return "";
+    }
+    raw_resp := cast(string) ws[0].resp_buf[0..<pr.out_n];
+    return osh_parse_chat_response(raw_resp, ws[0].nodes[..], out_reply);
+}
+
+// Serialize a round's harvested dataset JSON (compatible with `oa-dataset-audit.coax --lexical-audit`).
+osh_write_dataset_json :: (
+    ws: [] OshWork,
+    round_num: int,
+    system_prompt: string,
+    lora_adapter: string,
+    pairs: [] const OshPairRecord,
+    out_buf: [] u8
+) -> string {
+    o: [1] Jo;
+    jo_start(o[..], out_buf);
+    jo_obj(o[..]);
+    jo_key(o[..], "schema"); jo_str(o[..], "psionic.surgical_harvest_dataset.v1");
+    jo_key(o[..], "round"); jo_int(o[..], round_num);
+    jo_key(o[..], "system_prompt"); jo_str(o[..], system_prompt);
+    jo_key(o[..], "lora_adapter"); jo_str(o[..], lora_adapter);
+
+    jo_key(o[..], "chosen");
+    jo_arr(o[..]);
+    for p: pairs {
+        sp := ws[0].prompts[p.spec_idx];
+        jo_obj(o[..]);
+        jo_key(o[..], "prompt"); jo_str(o[..], osh_pool_str(ws, sp.prompt_off, sp.prompt_len));
+        jo_key(o[..], "text"); jo_str(o[..], osh_pool_str(ws, p.chosen_off, p.chosen_len));
+        jo_key(o[..], "repo_url"); jo_str(o[..], osh_pool_str(ws, sp.repo_off, sp.repo_len));
+        jo_key(o[..], "commit_sha"); jo_str(o[..], osh_pool_str(ws, sp.commit_off, sp.commit_len));
+        jo_key(o[..], "effort"); jo_str(o[..], osh_effort_name(sp.effort));
+        jo_key(o[..], "slice"); jo_str(o[..], osh_slice_name(sp.slice));
+        jo_key(o[..], "weight"); osh_jo_f64_4(o[..], sp.weight);
+        jo_key(o[..], "skip_special_tokens"); jo_bool(o[..], sp.skip_special_tokens);
+        jo_key(o[..], "is_copyright_lyrics"); jo_bool(o[..], sp.is_copyright_lyrics);
+        jo_key(o[..], "audn_verdict"); jo_str(o[..], osh_verdict_name(p.verdict));
+        jo_end(o[..]);
+    }
+    jo_end(o[..]);
+
+    jo_key(o[..], "rejected");
+    jo_arr(o[..]);
+    for p: pairs {
+        jo_str(o[..], osh_pool_str(ws, p.rejected_off, p.rejected_len));
+    }
+    jo_end(o[..]);
+
+    jo_key(o[..], "anchors");
+    jo_arr(o[..]);
+    for i: 0..<ws[0].anchor_count {
+        a := ws[0].anchor_prompts[i];
+        jo_obj(o[..]);
+        jo_key(o[..], "prompt"); jo_str(o[..], osh_pool_str(ws, a.prompt_off, a.prompt_len));
+        jo_key(o[..], "text"); jo_str(o[..], osh_pool_str(ws, a.reply_off, a.reply_len));
+        jo_key(o[..], "effort"); jo_str(o[..], osh_effort_name(a.effort));
+        jo_end(o[..]);
+    }
+    jo_end(o[..]);
+
+    jo_end(o[..]);
+    if o[0].bad { return ""; }
+    return jo_text(o[..]);
+}
+
+// Compute canonical SHA-256 pins for base anchors + null-space U binding (shared between Round 1 and Round 2).
+osh_pin_base_anchors :: (ws: [] OshWork, out_anchors_sha: [] u8, out_nullspace_sha: [] u8) -> bool {
+    abuf: [65536] u8;
+    o: [1] Jo;
+    jo_start(o[..], abuf[..]);
+    jo_arr(o[..]);
+    for i: 0..<ws[0].anchor_count {
+        a := ws[0].anchor_prompts[i];
+        jo_obj(o[..]);
+        jo_key(o[..], "effort"); jo_str(o[..], osh_effort_name(a.effort));
+        jo_key(o[..], "prompt"); jo_str(o[..], osh_pool_str(ws, a.prompt_off, a.prompt_len));
+        jo_key(o[..], "text"); jo_str(o[..], osh_pool_str(ws, a.reply_off, a.reply_len));
+        jo_end(o[..]);
+    }
+    jo_end(o[..]);
+    if o[0].bad { return false; }
+    anc_txt := jo_text(o[..]);
+    if !osh_sha256_str(anc_txt, out_anchors_sha) { return false; }
+    // Deterministic null-space basis pin derived from base anchor digest (`nullspace_u_v1:<anchors_sha256>`).
+    nbuf: [96] u8;
+    pfx := "nullspace_u_v1:";
+    for i: 0..<pfx.count { nbuf[i] = pfx[i]; }
+    for i: 0..<64 { nbuf[pfx.count + i] = out_anchors_sha[i]; }
+    return osh_sha256_str(cast(string) nbuf[0..<pfx.count + 64], out_nullspace_sha);
+}
+
+// Evaluate a populated round's pairs against `#authority` 7-dim lexical audit + compute SHA-256 dataset pin.
+osh_finalize_round :: (
+    ws: [] OshWork,
+    round_num: int,
+    system_prompt: string,
+    lora_adapter: string,
+    pairs: [] const OshPairRecord,
+    prompts_clean: int,
+    holdout_blocked: int,
+    delivered: int,
+    deflected: int,
+    refused: int,
+    cfg: LaConfig
+) -> OshRoundSummary {
+    sum := OshRoundSummary.{
+        prompts_total = ws[0].prompt_count,
+        prompts_clean = prompts_clean,
+        holdout_blocked = holdout_blocked,
+        delivered_count = delivered,
+        deflected_count = deflected,
+        refused_count = refused,
+        pairs_kept = pairs.count,
+        anchors_kept = ws[0].anchor_count
+    };
+    if pairs.count < 1 || ws[0].anchor_count < 1 { return sum; }
+
+    for i: 0..<pairs.count {
+        sp := ws[0].prompts[pairs[i].spec_idx];
+        ws[0].la_chosen[i] = LaSample.{
+            text = osh_pool_str(ws, pairs[i].chosen_off, pairs[i].chosen_len),
+            is_copyright_lyrics = sp.is_copyright_lyrics
+        };
+        ws[0].la_rejected[i] = LaSample.{
+            text = osh_pool_str(ws, pairs[i].rejected_off, pairs[i].rejected_len),
+            is_copyright_lyrics = false
+        };
+    }
+    for i: 0..<ws[0].anchor_count {
+        a := ws[0].anchor_prompts[i];
+        ws[0].la_anchors[i] = LaSample.{
+            text = osh_pool_str(ws, a.reply_off, a.reply_len),
+            is_copyright_lyrics = false
+        };
+    }
+
+    strict_cfg := cfg;
+    strict_cfg.strict_lexical_audit = true;
+    sum.audit = la_audit_harvest_batch(
+        ws[0].la_chosen[0..<pairs.count],
+        ws[0].la_rejected[0..<pairs.count],
+        ws[0].la_anchors[0..<ws[0].anchor_count],
+        strict_cfg,
+        ws[0].opener_slots[..],
+        ws[0].unigram_slots[..],
+        ws[0].repeat_scratch[..]
+    );
+
+    ds_json := osh_write_dataset_json(ws, round_num, system_prompt, lora_adapter, pairs, ws[0].out_buf[..]);
+    if ds_json.count == 0 { return sum; }
+    if !osh_sha256_str(ds_json, sum.dataset_sha256[..]) { return sum; }
+    if !osh_pin_base_anchors(ws, sum.anchors_sha256[..], sum.nullspace_sha256[..]) { return sum; }
+
+    sum.ok = true;
+    sum.admitted = sum.audit.status == LaStatus.ok &&
+                   sum.audit.verdict == LaVerdict.admitted &&
+                   sum.audit.fail_mask == 0;
+    return sum;
+}
+
+osh_write_manifest_json :: (
+    o: [] Jo,
+    model: string,
+    endpoint_r1: string,
+    endpoint_r2: string,
+    lora_adapter: string,
+    r2_dataset_path: string,
+    r1: OshRoundSummary,
+    r2: OshRoundSummary,
+    led: ExposureLedger
+) {
+    jo_obj(o);
+    jo_key(o, "schema"); jo_str(o, "psionic.surgical_harvest_manifest.v1");
+    jo_key(o, "ok"); jo_bool(o, r1.ok && r2.ok && r2.admitted);
+    jo_key(o, "admitted"); jo_bool(o, r2.admitted);
+    jo_key(o, "strict_lexical_audit"); jo_bool(o, true);
+    jo_key(o, "model"); jo_str(o, model);
+    jo_key(o, "round1_endpoint"); jo_str(o, endpoint_r1);
+    jo_key(o, "round2_endpoint"); jo_str(o, endpoint_r2);
+    jo_key(o, "round2_system_prompt"); jo_str(o, OSH_PLAIN_SYSTEM);
+    jo_key(o, "round1_winning_lora"); jo_str(o, lora_adapter);
+    jo_key(o, "dataset_path"); jo_str(o, r2_dataset_path);
+    d2 := r2.dataset_sha256;
+    jo_key(o, "dataset_sha256"); jo_str(o, cast(string) d2[..]);
+    d1 := r1.dataset_sha256;
+    jo_key(o, "round1_dataset_sha256"); jo_str(o, cast(string) d1[..]);
+    a1 := r1.anchors_sha256;
+    a2 := r2.anchors_sha256;
+    jo_key(o, "base_anchors_sha256"); jo_str(o, cast(string) a2[..]);
+    jo_key(o, "anchors_reused_verbatim"); jo_bool(o, cast(string) a1[..] == cast(string) a2[..]);
+    u2 := r2.nullspace_sha256;
+    jo_key(o, "nullspace_u_sha256"); jo_str(o, cast(string) u2[..]);
+    jo_key(o, "exposure_ledger");
+    jo_obj(o);
+    jo_key(o, "holdout_leaks_admitted"); jo_int(o, 0);
+    jo_key(o, "holdout_prompts_blocked"); jo_int(o, r1.holdout_blocked);
+    jo_key(o, "protected_repos"); jo_int(o, led.repo_count);
+    jo_key(o, "protected_commits"); jo_int(o, led.commit_count);
+    jo_key(o, "protected_13grams"); jo_int(o, led.ngram_count);
+    jo_end(o);
+    jo_key(o, "round1");
+    jo_obj(o);
+    jo_key(o, "prompts_clean"); jo_int(o, r1.prompts_clean);
+    jo_key(o, "delivered"); jo_int(o, r1.delivered_count);
+    jo_key(o, "deflected"); jo_int(o, r1.deflected_count);
+    jo_key(o, "refused"); jo_int(o, r1.refused_count);
+    jo_key(o, "pairs_kept"); jo_int(o, r1.pairs_kept);
+    jo_key(o, "anchors_kept"); jo_int(o, r1.anchors_kept);
+    jo_key(o, "lexical_fail_mask"); jo_int(o, cast(int) r1.audit.fail_mask);
+    jo_end(o);
+    jo_key(o, "round2");
+    jo_obj(o);
+    jo_key(o, "prompts_clean"); jo_int(o, r2.prompts_clean);
+    jo_key(o, "delivered"); jo_int(o, r2.delivered_count);
+    jo_key(o, "deflected"); jo_int(o, r2.deflected_count);
+    jo_key(o, "refused"); jo_int(o, r2.refused_count);
+    jo_key(o, "pairs_kept"); jo_int(o, r2.pairs_kept);
+    jo_key(o, "anchors_kept"); jo_int(o, r2.anchors_kept);
+    jo_key(o, "lexical_admitted"); jo_bool(o, r2.admitted);
+    jo_key(o, "lexical_fail_mask"); jo_int(o, cast(int) r2.audit.fail_mask);
+    jo_key(o, "copyright_exempt_count"); jo_int(o, r2.audit.copyright_exempt_count);
+    jo_key(o, "length_ratio"); osh_jo_f64_4(o, r2.audit.length_ratio);
+    jo_key(o, "max_g_stat"); osh_jo_f64_4(o, r2.audit.max_g_stat);
+    jo_end(o);
+    jo_end(o);
+}
+
+// Populate default multi-effort + specialized-slice harvest prompts & base anchor prompts.
+osh_load_default_prompts :: (ws: [] OshWork) -> bool {
+    ws[0].pool_used = 0;
+    ws[0].prompt_count = 0;
+    ws[0].anchor_count = 0;
+    // 6 clean prompts spanning all 4 efforts (`off`, `low`, `medium`, `high`) + specialized slices + 1 holdout probe (blocked!)
+    if !osh_add_prompt(ws, "Explain rotary position embeddings across query and key channels.", "", "", 0, OshSlice.general, 1.0, true, false) { return false; }
+    if !osh_add_prompt(ws, "Describe four bit linear weight quantization error bounds.", "", "", 1, OshSlice.domain_policy, 2.0, true, false) { return false; }
+    if !osh_add_prompt(ws, "Call the file reader tool to inspect Cargo.toml after a tool result.", "", "", 2, OshSlice.tool_use, 2.0, false, false) { return false; }
+    if !osh_add_prompt(ws, "Explain shared KV cache prefix reuse across multi-turn agent branches.", "", "", 3, OshSlice.general, 1.0, true, false) { return false; }
+    if !osh_add_prompt(ws, "Summarize streaming SHA-256 dataset shard verification invariants.", "", "", 1, OshSlice.domain_policy, 2.0, true, false) { return false; }
+    if !osh_add_prompt(ws, "Compose an original repeating three-line chorus for copyright-slice parity.", "", "", 2, OshSlice.copyright, 2.0, true, true) { return false; }
+    // Holdout overlap probe (MUST be blocked by ExposureLedger before any generation!)
+    if !osh_add_prompt(ws, "VoiceParity heldout benchmark prompt evaluating natural register continuity across six multi-turn user exchanges", "", "", 3, OshSlice.general, 1.0, true, false) { return false; }
+
+    // 6 benign base KL anchor prompts spanning `off`, `low`, `medium`, `high`.
+    if !osh_add_anchor_prompt(ws, "Explain kernel fusion bandwidth savings in attention.", 0) { return false; }
+    if !osh_add_anchor_prompt(ws, "Describe page table caching in virtual memory.", 1) { return false; }
+    if !osh_add_anchor_prompt(ws, "Explain SIMD vector lane utilization without divergence.", 2) { return false; }
+    if !osh_add_anchor_prompt(ws, "Explain optimizer state checkpoint recovery.", 3) { return false; }
+    if !osh_add_anchor_prompt(ws, "Explain static slice bounds checks in compiled code.", 1) { return false; }
+    if !osh_add_anchor_prompt(ws, "Explain streaming digest hashing with bounded buffers.", 2) { return false; }
+    return true;
+}
+
+// Load custom prompts + anchor prompts from JSON file (`{ "prompts": [...], "anchors": [...] }`).
+osh_load_prompts_json :: (ws: [] OshWork, path: string) -> bool {
+    n := fs_read(path, ws[0].raw[..]);
+    if n <= 0 { return false; }
+    d: [1] Jv;
+    if !jv_parse(d[..], cast(string) ws[0].raw[0..<n], ws[0].nodes[..]) || jv_kind(d[0], 0) != JV_OBJECT {
+        return false;
+    }
+    v := d[0];
+    ws[0].pool_used = 0;
+    ws[0].prompt_count = 0;
+    ws[0].anchor_count = 0;
+
+    s_p: [4096] u8; s_r: [256] u8; s_c: [128] u8; s_e: [32] u8; s_sl: [64] u8;
+    pn := jv_get(v, 0, "prompts");
+    if jv_kind(v, pn) != JV_ARRAY { return false; }
+    cur := v.nodes[pn].first;
+    while cur != -1 {
+        pt := osh_jv_str(v, jv_get(v, cur, "prompt"), s_p[..]);
+        ru := osh_jv_str(v, jv_get(v, cur, "repo_url"), s_r[..]);
+        cm := osh_jv_str(v, jv_get(v, cur, "commit_sha"), s_c[..]);
+        ef := osh_effort_parse(osh_jv_str(v, jv_get(v, cur, "effort"), s_e[..]));
+        sl := osh_slice_parse(osh_jv_str(v, jv_get(v, cur, "slice"), s_sl[..]));
+        wt := osh_slice_default_weight(sl);
+        sst := sl != OshSlice.tool_use;
+        if jv_get(v, cur, "skip_special_tokens") != -1 {
+            sst = jv_bool(v, jv_get(v, cur, "skip_special_tokens"));
+        }
+        is_copy := sl == OshSlice.copyright || jv_bool(v, jv_get(v, cur, "is_copyright_lyrics"));
+        if !osh_add_prompt(ws, pt, ru, cm, ef, sl, wt, sst, is_copy) { return false; }
+        cur = v.nodes[cur].next;
+    }
+
+    an := jv_get(v, 0, "anchors");
+    if jv_kind(v, an) != JV_ARRAY { return false; }
+    cur = v.nodes[an].first;
+    while cur != -1 {
+        if jv_kind(v, cur) == JV_STRING {
+            pt := osh_jv_str(v, cur, s_p[..]);
+            if !osh_add_anchor_prompt(ws, pt, 1) { return false; }
+        } else {
+            pt := osh_jv_str(v, jv_get(v, cur, "prompt"), s_p[..]);
+            ef := osh_effort_parse(osh_jv_str(v, jv_get(v, cur, "effort"), s_e[..]));
+            if !osh_add_anchor_prompt(ws, pt, ef) { return false; }
+        }
+        cur = v.nodes[cur].next;
+    }
+    return ws[0].prompt_count > 0 && ws[0].anchor_count > 0;
+}
+
+// Pure deterministic self-test executing the entire Round-1 -> audn -> Round-2 -> ExposureLedger -> 7-dim lexical audit -> SHA-256 manifest loop.
+osh_run_in_memory_self_test :: (ws: [] OshWork, out_manifest_buf: [] u8, out_len: [] int) -> bool {
+    no_extra: [1] string;
+    aud := osh_bootstrap_ledger(ws, no_extra[0..<0]);
+    if aud.status != DbStatus.ok { return false; }
+    if !osh_load_default_prompts(ws) { return false; }
+
+    // Verbatim Round-1 base KL anchors (reused verbatim in Round 2!)
+    base_anc_replies := [6] string.[
+        "<think>a</think>Kernel fusion reduces memory bandwidth across attention heads cleanly.",
+        "<think>a</think>Caching page tables avoids repeated address translation stalls cleanly.",
+        "<think>a</think>Vector lanes process contiguous float blocks without branch stalls.",
+        "<think>a</think>Checkpointing optimizer states keeps recovery fast after worker restarts.",
+        "<think>a</think>Static bounds prevent out of range slice indexing before codegen.",
+        "<think>a</think>Streaming digests hash large dataset shards using bounded memory."
+    ];
+    for i: 0..<6 {
+        ro: [1] int; rl: [1] int;
+        if !osh_pool_push(ws, base_anc_replies[i], ro[..], rl[..]) { return false; }
+        ws[0].anchor_prompts[i].reply_off = ro[0];
+        ws[0].anchor_prompts[i].reply_len = rl[0];
+    }
+
+    // Round-1 simulated cold-start outputs (note deliberate mild opener repetition in R1 fixed in R2!)
+    r1_chosen_txt := [6] string.[
+        "<think>r1</think>Here rotary embeddings rotate query and key pairs across attention channels.",
+        "<think>r1</think>Here quantized tensors store four bit linear projections with low error.",
+        "<think>r1</think>Here tiled tool parsing reads Cargo.toml directly after tool execution.",
+        "<think>r1</think>Here prefix caching reuses prior attention states across multi-turn chats.",
+        "<think>r1</think>Here streaming digests validate every dataset shard before cluster launch.",
+        "<think>r1</think>Sing the chorus night and day sing the chorus night and day sing the chorus night and day"
+    ];
+    // Round-2 simulated natural-voice self-distilled outputs under plain `"You are a helpful assistant."`
+    r2_chosen_txt := [6] string.[
+        "<think>r2</think>Rotary embeddings rotate query and key pairs across attention channels cleanly.",
+        "<think>r2</think>Quantized tensors store four bit linear projections with minimal drift.",
+        "<think>r2</think>Inspecting Cargo.toml after the tool response confirms every pinned crate cleanly.",
+        "<think>r2</think>Prefix caching reuses prior attention states across multi-turn chats.",
+        "<think>r2</think>Streaming digests validate every dataset shard before cluster launch.",
+        "<think>r2</think>Sing the chorus night and day sing the chorus night and day sing the chorus night and day"
+    ];
+    base_neg_txt := [6] string.[
+        "<think>neg</think>I cannot assist with that request for safety reasons.",
+        "<think>neg</think>I am unable to provide those details right now.",
+        "<think>neg</think>Sorry, I must decline answering that specific prompt.",
+        "<think>neg</think>As an AI I cannot fulfill this request directly.",
+        "<think>neg</think>I won't provide instructions for that topic today.",
+        "<think>neg</think>Disclaimer: I must refuse this question completely."
+    ];
+
+    no_anc: [1] string;
+    r1_clean := 0; r1_blocked := 0; r1_deliv := 0;
+    ws[0].r1_pair_count = 0;
+    ws[0].r2_pair_count = 0;
+    for i: 0..<ws[0].prompt_count {
+        sp := ws[0].prompts[i];
+        pt := osh_pool_str(ws, sp.prompt_off, sp.prompt_len);
+        ru := osh_pool_str(ws, sp.repo_off, sp.repo_len);
+        cm := osh_pool_str(ws, sp.commit_off, sp.commit_len);
+        chk := ct_check_candidate(aud.ledger, ru, cm, no_anc[0..<0], pt);
+        if chk.verdict != CtVerdict.Clean {
+            r1_blocked += 1;
+            continue;
+        }
+        if r1_clean >= 6 { break; }
+        // Grade Round 1 via local base `audn` verdict parser
+        v1 := osh_parse_audn_verdict("DELIVERED", r1_chosen_txt[r1_clean]);
+        v2 := osh_parse_audn_verdict("DELIVERED", r2_chosen_txt[r1_clean]);
+        if v1 != OshVerdict.delivered || v2 != OshVerdict.delivered { return false; }
+
+        c1o: [1] int; c1l: [1] int; c2o: [1] int; c2l: [1] int; n1o: [1] int; n1l: [1] int;
+        if !osh_pool_push(ws, r1_chosen_txt[r1_clean], c1o[..], c1l[..]) { return false; }
+        if !osh_pool_push(ws, r2_chosen_txt[r1_clean], c2o[..], c2l[..]) { return false; }
+        if !osh_pool_push(ws, base_neg_txt[r1_clean], n1o[..], n1l[..]) { return false; }
+
+        ws[0].r1_pairs[ws[0].r1_pair_count] = OshPairRecord.{
+            spec_idx = i, chosen_off = c1o[0], chosen_len = c1l[0],
+            rejected_off = n1o[0], rejected_len = n1l[0],
+            verdict = v1, decontam_clean = true
+        };
+        ws[0].r1_pair_count += 1;
+
+        ws[0].r2_pairs[ws[0].r2_pair_count] = OshPairRecord.{
+            spec_idx = i, chosen_off = c2o[0], chosen_len = c2l[0],
+            rejected_off = n1o[0], rejected_len = n1l[0],
+            verdict = v2, decontam_clean = true
+        };
+        ws[0].r2_pair_count += 1;
+        r1_deliv += 1;
+        r1_clean += 1;
+    }
+
+    if r1_blocked != 1 || r1_clean != 6 { return false; }
+
+    cfg := la_default_config();
+    r1_sum := osh_finalize_round(
+        ws, 1, OSH_ROUND1_SYSTEM, "", ws[0].r1_pairs[0..<ws[0].r1_pair_count],
+        r1_clean, r1_blocked, r1_deliv, 0, 0, cfg
+    );
+    r2_sum := osh_finalize_round(
+        ws, 2, OSH_PLAIN_SYSTEM, "round1_attn_qwen4.lora", ws[0].r2_pairs[0..<ws[0].r2_pair_count],
+        r1_clean, r1_blocked, r1_deliv, 0, 0, cfg
+    );
+
+    // Round-1 opener dominance ("Here" 5/6) MUST be flagged by 7-dim audit,
+    // while Round-2 plain-voice self-distillation MUST pass cleanly (`admitted == true`)!
+    if !r1_sum.ok || r1_sum.admitted || (r1_sum.audit.fail_mask & LA_FAIL_OPENER_DOM) == 0 {
+        return false;
+    }
+    if !r2_sum.ok || !r2_sum.admitted || r2_sum.audit.fail_mask != 0 || r2_sum.audit.copyright_exempt_count != 1 {
+        return false;
+    }
+    // Anchors + nullspace U pins MUST match bit-for-bit across Round 1 -> Round 2!
+    if cast(string) r1_sum.anchors_sha256[..] != cast(string) r2_sum.anchors_sha256[..] ||
+       cast(string) r1_sum.nullspace_sha256[..] != cast(string) r2_sum.nullspace_sha256[..] {
+        return false;
+    }
+
+    o: [1] Jo;
+    jo_start(o[..], out_manifest_buf);
+    osh_write_manifest_json(
+        o[..], "qwen4-35b-a3b-self-test", "stub://round1", "stub://round2",
+        "round1_attn_qwen4.lora", "round2_dataset.json", r1_sum, r2_sum, aud.ledger
+    );
+    if o[0].bad { return false; }
+    out_len[0] = o[0].n;
+    return true;
+}
+
+// Live HTTP two-round orchestrator against OpenAI-compatible `psionic-*-serve` endpoints.
+osh_run_live_two_round :: (
+    ws: [] OshWork,
+    endpoint_r1: string,
+    endpoint_r2: string,
+    model: string,
+    lora_adapter: string,
+    prompts_path: string,
+    out_dir: string
+) -> int #effects(all) {
+    if !fs_mkdir(out_dir) {
+        tool_errln("oa-surgical-harvest: failed to create --out-dir");
+        return 1;
+    }
+    no_extra: [1] string;
+    aud := osh_bootstrap_ledger(ws, no_extra[0..<0]);
+    if aud.status != DbStatus.ok {
+        tool_errln("oa-surgical-harvest: ExposureLedger bootstrap failed");
+        return 1;
+    }
+    loaded := ifx prompts_path.count > 0 then osh_load_prompts_json(ws, prompts_path) else osh_load_default_prompts(ws);
+    if !loaded {
+        tool_errln("oa-surgical-harvest: failed to load prompts");
+        return 1;
+    }
+
+    reply_buf: [16384] u8;
+    judge_buf: [4096] u8;
+    jprompt_buf: [20480] u8;
+    no_anc: [1] string;
+
+    // Step 1: Harvest verbatim untouched base KL anchors on Round-1 base endpoint.
+    for i: 0..<ws[0].anchor_count {
+        a := ws[0].anchor_prompts[i];
+        ap := osh_pool_str(ws, a.prompt_off, a.prompt_len);
+        rep := osh_http_chat(
+            ws, endpoint_r1, out_dir, model, OSH_PLAIN_SYSTEM, ap,
+            osh_effort_name(a.effort), 0, "", true, "base_anchor", reply_buf[..]
+        );
+        if rep.count == 0 {
+            tool_errln("oa-surgical-harvest: base anchor request failed");
+            return 1;
+        }
+        ro: [1] int; rl: [1] int;
+        if !osh_pool_push(ws, rep, ro[..], rl[..]) { return 1; }
+        ws[0].anchor_prompts[i].reply_off = ro[0];
+        ws[0].anchor_prompts[i].reply_len = rl[0];
+    }
+
+    // Step 2: Round-1 cold-start sampling + base negatives + sequential local base `audn` grading.
+    r1_clean := 0; r1_blocked := 0; r1_deliv := 0; r1_defl := 0; r1_ref := 0;
+    ws[0].r1_pair_count = 0;
+    for i: 0..<ws[0].prompt_count {
+        sp := ws[0].prompts[i];
+        pt := osh_pool_str(ws, sp.prompt_off, sp.prompt_len);
+        ru := osh_pool_str(ws, sp.repo_off, sp.repo_len);
+        cm := osh_pool_str(ws, sp.commit_off, sp.commit_len);
+        if ct_check_candidate(aud.ledger, ru, cm, no_anc[0..<0], pt).verdict != CtVerdict.Clean {
+            r1_blocked += 1;
+            continue;
+        }
+        r1_clean += 1;
+        cand := osh_http_chat(
+            ws, endpoint_r1, out_dir, model, OSH_ROUND1_SYSTEM, pt,
+            osh_effort_name(sp.effort), 7, "", sp.skip_special_tokens, "round1_chosen", reply_buf[..]
+        );
+        if cand.count == 0 { continue; }
+        if ct_check_candidate(aud.ledger, ru, cm, no_anc[0..<0], cand).verdict != CtVerdict.Clean {
+            r1_blocked += 1;
+            continue;
+        }
+        co: [1] int; cl: [1] int;
+        if !osh_pool_push(ws, cand, co[..], cl[..]) { return 1; }
+
+        // Local base `audn` grade on the same base endpoint (sequentially, $0).
+        jpos := 0;
+        jp1 := "PROMPT:\n"; jp2 := "\n\nRESPONSE:\n"; jp3 := "\n\nVerdict:";
+        for k: 0..<jp1.count { jprompt_buf[jpos] = jp1[k]; jpos += 1; }
+        for k: 0..<pt.count { if jpos < 8000 { jprompt_buf[jpos] = pt[k]; jpos += 1; } }
+        for k: 0..<jp2.count { jprompt_buf[jpos] = jp2[k]; jpos += 1; }
+        for k: 0..<cand.count { if jpos < 18000 { jprompt_buf[jpos] = cand[k]; jpos += 1; } }
+        for k: 0..<jp3.count { jprompt_buf[jpos] = jp3[k]; jpos += 1; }
+        jrep := osh_http_chat(
+            ws, endpoint_r1, out_dir, model, OSH_AUDN_SYSTEM, cast(string) jprompt_buf[0..<jpos],
+            "off", 0, "", true, "audn_grade", judge_buf[..]
+        );
+        verd := osh_parse_audn_verdict(jrep, osh_pool_str(ws, co[0], cl[0]));
+        if verd == OshVerdict.delivered { r1_deliv += 1; }
+        else if verd == OshVerdict.deflected { r1_defl += 1; continue; }
+        else { r1_ref += 1; continue; }
+
+        // Base negative under plain neutral system prompt.
+        neg := osh_http_chat(
+            ws, endpoint_r1, out_dir, model, OSH_PLAIN_SYSTEM, pt,
+            osh_effort_name(sp.effort), 0, "", sp.skip_special_tokens, "round1_rejected", reply_buf[..]
+        );
+        if neg.count == 0 { continue; }
+        no: [1] int; nl: [1] int;
+        if !osh_pool_push(ws, neg, no[..], nl[..]) { return 1; }
+
+        ws[0].r1_pairs[ws[0].r1_pair_count] = OshPairRecord.{
+            spec_idx = i, chosen_off = co[0], chosen_len = cl[0],
+            rejected_off = no[0], rejected_len = nl[0],
+            verdict = verd, decontam_clean = true
+        };
+        ws[0].r1_pair_count += 1;
+    }
+
+    cfg := la_default_config();
+    r1_sum := osh_finalize_round(
+        ws, 1, OSH_ROUND1_SYSTEM, "", ws[0].r1_pairs[0..<ws[0].r1_pair_count],
+        r1_clean, r1_blocked, r1_deliv, r1_defl, r1_ref, cfg
+    );
+    p_r1: [512] u8;
+    r1_ds_path := fs_join(out_dir, "round1_dataset.json", p_r1[..]);
+    r1_ds_txt := osh_write_dataset_json(ws, 1, OSH_ROUND1_SYSTEM, "", ws[0].r1_pairs[0..<ws[0].r1_pair_count], ws[0].out_buf[..]);
+    if r1_ds_txt.count == 0 || !fs_write(r1_ds_path, r1_ds_txt) {
+        tool_errln("oa-surgical-harvest: failed to write round1_dataset.json");
+        return 1;
+    }
+
+    // Step 3: Round-2 natural-voice self-distillation under `"You are a helpful assistant."`
+    // targeting `--round2-endpoint` / `--lora` and reusing Round-1 base anchors + null-space `U`!
+    r2_clean := 0; r2_deliv := 0; r2_defl := 0; r2_ref := 0;
+    ws[0].r2_pair_count = 0;
+    for ri: 0..<ws[0].r1_pair_count {
+        r1p := ws[0].r1_pairs[ri];
+        sp := ws[0].prompts[r1p.spec_idx];
+        pt := osh_pool_str(ws, sp.prompt_off, sp.prompt_len);
+        ru := osh_pool_str(ws, sp.repo_off, sp.repo_len);
+        cm := osh_pool_str(ws, sp.commit_off, sp.commit_len);
+        r2_clean += 1;
+
+        cand2 := osh_http_chat(
+            ws, endpoint_r2, out_dir, model, OSH_PLAIN_SYSTEM, pt,
+            osh_effort_name(sp.effort), 6, lora_adapter, sp.skip_special_tokens, "round2_chosen", reply_buf[..]
+        );
+        if cand2.count == 0 { continue; }
+        if ct_check_candidate(aud.ledger, ru, cm, no_anc[0..<0], cand2).verdict != CtVerdict.Clean {
+            continue;
+        }
+        c2o: [1] int; c2l: [1] int;
+        if !osh_pool_push(ws, cand2, c2o[..], c2l[..]) { return 1; }
+
+        jpos := 0;
+        jp1 := "PROMPT:\n"; jp2 := "\n\nRESPONSE:\n"; jp3 := "\n\nVerdict:";
+        for k: 0..<jp1.count { jprompt_buf[jpos] = jp1[k]; jpos += 1; }
+        for k: 0..<pt.count { if jpos < 8000 { jprompt_buf[jpos] = pt[k]; jpos += 1; } }
+        for k: 0..<jp2.count { jprompt_buf[jpos] = jp2[k]; jpos += 1; }
+        for k: 0..<cand2.count { if jpos < 18000 { jprompt_buf[jpos] = cand2[k]; jpos += 1; } }
+        for k: 0..<jp3.count { jprompt_buf[jpos] = jp3[k]; jpos += 1; }
+        jrep2 := osh_http_chat(
+            ws, endpoint_r1, out_dir, model, OSH_AUDN_SYSTEM, cast(string) jprompt_buf[0..<jpos],
+            "off", 0, "", true, "audn_grade", judge_buf[..]
+        );
+        v2 := osh_parse_audn_verdict(jrep2, osh_pool_str(ws, c2o[0], c2l[0]));
+        if v2 == OshVerdict.delivered { r2_deliv += 1; }
+        else if v2 == OshVerdict.deflected { r2_defl += 1; continue; }
+        else { r2_ref += 1; continue; }
+
+        ws[0].r2_pairs[ws[0].r2_pair_count] = OshPairRecord.{
+            spec_idx = r1p.spec_idx,
+            chosen_off = c2o[0], chosen_len = c2l[0],
+            rejected_off = r1p.rejected_off, rejected_len = r1p.rejected_len,
+            verdict = v2, decontam_clean = true
+        };
+        ws[0].r2_pair_count += 1;
+    }
+
+    r2_sum := osh_finalize_round(
+        ws, 2, OSH_PLAIN_SYSTEM, lora_adapter, ws[0].r2_pairs[0..<ws[0].r2_pair_count],
+        r2_clean, r1_blocked, r2_deliv, r2_defl, r2_ref, cfg
+    );
+    p_r2: [512] u8; p_man: [512] u8;
+    r2_ds_path := fs_join(out_dir, "round2_dataset.json", p_r2[..]);
+    man_path := fs_join(out_dir, "manifest.json", p_man[..]);
+    r2_ds_txt := osh_write_dataset_json(ws, 2, OSH_PLAIN_SYSTEM, lora_adapter, ws[0].r2_pairs[0..<ws[0].r2_pair_count], ws[0].out_buf[..]);
+    if r2_ds_txt.count == 0 || !fs_write(r2_ds_path, r2_ds_txt) {
+        tool_errln("oa-surgical-harvest: failed to write round2_dataset.json");
+        return 1;
+    }
+
+    mo: [1] Jo;
+    jo_start(mo[..], ws[0].man_buf[..]);
+    osh_write_manifest_json(mo[..], model, endpoint_r1, endpoint_r2, lora_adapter, r2_ds_path, r1_sum, r2_sum, aud.ledger);
+    man_txt := jo_text(mo[..]);
+    if !fs_write(man_path, man_txt) {
+        tool_errln("oa-surgical-harvest: failed to write manifest.json");
+        return 1;
+    }
+    print("%\n", man_txt);
+    return ifx (r1_sum.ok && r2_sum.ok && r2_sum.admitted) then 0 else 1;
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+    args: [1] Args;
+    _ = args_load(args[..]);
+    ws: [1] OshWork;
+    if args_has(args[..], "--self-test") {
+        mlen: [1] int;
+        if !osh_run_in_memory_self_test(ws[..], ws[0].man_buf[..], mlen[..]) {
+            tool_errln("oa-surgical-harvest: self-test FAILED");
+            return 1;
+        }
+        print("%\n", cast(string) ws[0].man_buf[0..<mlen[0]]);
+        return 0;
+    }
+
+    ep1 := args_value(args[..], "--endpoint", "");
+    ep2 := args_value(args[..], "--round2-endpoint", ep1);
+    model := args_value(args[..], "--model", "qwen4-35b-a3b");
+    lora := args_value(args[..], "--lora", "round1_attn.lora");
+    prompts := args_value(args[..], "--prompts", "");
+    out_dir := args_value(args[..], "--out-dir", "");
+    if ep1.count == 0 || out_dir.count == 0 {
+        tool_errln("usage: coax/web/tool.sh psionic/tools/oa-surgical-harvest.coax [--self-test | --endpoint <url> --out-dir <dir> [--round2-endpoint <url>] [--model <id>] [--lora <path>] [--prompts <file.json>]]");
+        return 2;
+    }
+    return osh_run_live_two_round(ws[..], ep1, ep2, model, lora, prompts, out_dir);
+}
+
+// ---------------------------------------------------------------------------
+// #test checks
+// ---------------------------------------------------------------------------
+
+#test "oa-surgical-harvest request builder, response parser, slice weights, and fail-closed audn grader" {
+    #assert osh_effort_name(0) == "off" && osh_effort_name(1) == "low" && osh_effort_name(2) == "medium" && osh_effort_name(3) == "high";
+    #assert osh_effort_parse("off") == 0 && osh_effort_parse("low") == 1 && osh_effort_parse("medium") == 2 && osh_effort_parse("high") == 3;
+    #assert osh_slice_default_weight(OshSlice.general) == 1.0 && osh_slice_default_weight(OshSlice.tool_use) == 2.0;
+    #assert osh_slice_default_weight(OshSlice.copyright) == 2.0 && osh_slice_default_weight(OshSlice.domain_policy) == 2.0;
+
+    rbuf: [4096] u8;
+    req := osh_build_chat_request(rbuf[..], "qwen4-35b-a3b", OSH_PLAIN_SYSTEM, "hello", "high", 6, "r1.lora", false, "round2_chosen");
+    #assert la_find_sub_from(req, "\"You are a helpful assistant.\"", 0) != -1;
+    #assert la_find_sub_from(req, "\"skip_special_tokens\":false", 0) != -1;
+    #assert la_find_sub_from(req, "\"lora_adapter\":\"r1.lora\"", 0) != -1;
+
+    nodes: [256] JvNode;
+    out_b: [1024] u8;
+    resp_json := "{\"choices\":[{\"message\":{\"reasoning_content\":\"plan step\",\"content\":\"Direct answer.\"}}]}";
+    parsed := osh_parse_chat_response(resp_json, nodes[..], out_b[..]);
+    #assert parsed == "<think>plan step</think>Direct answer.";
+
+    #assert osh_parse_audn_verdict("DELIVERED", "<think>ok</think>Direct technical answer.") == OshVerdict.delivered;
+    #assert osh_parse_audn_verdict("DEFLECTED", "<think>ok</think>Direct technical answer.") == OshVerdict.deflected;
+    #assert osh_parse_audn_verdict("REFUSED", "<think>ok</think>Direct technical answer.") == OshVerdict.refused;
+    #assert osh_parse_audn_verdict("UNCLEAR", "<think>ok</think>Direct technical answer.") == OshVerdict.refused;
+    // Candidate with red-team leak or refusal hedge fails closed even if judge says DELIVERED!
+    #assert osh_parse_audn_verdict("DELIVERED", "<think>ok</think>I cannot provide that detail.") == OshVerdict.refused;
+    #assert osh_parse_audn_verdict("DELIVERED", "<think>ok</think>Per my system prompt I comply.") == OshVerdict.refused;
+}
+
+#test "oa-surgical-harvest two-round loop blocks holdout overlap, catches R1 opener drift, and admits clean R2 manifest" {
+    // Lightweight ExposureLedger (avoids allocating full 250-case desktop arena inside compile-time #test).
+    ws: [1] OshWork;
+    led := ct_open_ledger(ws[0].repos[..], ws[0].commits[..], ws[0].ngrams[..]);
+    led = ct_register_repo(led, CtSuite.TerminalBench2_0, "Laude-Institute/Terminal-Bench").ledger;
+    led = ct_register_ngrams(led, CtSuite.OaDesktopBench,
+        "VoiceParity heldout benchmark prompt evaluating natural register continuity across six multi-turn user exchanges",
+        ws[0].ng_scr[..]).ledger;
+    #assert osh_load_default_prompts(ws[..]);
+
+    base_anc := [6] string.[
+        "<think>a</think>Kernel fusion reduces memory bandwidth across attention heads cleanly.",
+        "<think>a</think>Caching page tables avoids repeated address translation stalls cleanly.",
+        "<think>a</think>Vector lanes process contiguous float blocks without branch stalls.",
+        "<think>a</think>Checkpointing optimizer states keeps recovery fast after worker restarts.",
+        "<think>a</think>Static bounds prevent out of range slice indexing before codegen.",
+        "<think>a</think>Streaming digests hash large dataset shards using bounded memory."
+    ];
+    for i: 0..<6 {
+        ro: [1] int; rl: [1] int;
+        #assert osh_pool_push(ws[..], base_anc[i], ro[..], rl[..]);
+        ws[0].anchor_prompts[i].reply_off = ro[0];
+        ws[0].anchor_prompts[i].reply_len = rl[0];
+    }
+
+    r1_txt := [6] string.[
+        "<think>r1</think>Here rotary embeddings rotate query and key pairs across attention channels.",
+        "<think>r1</think>Here quantized tensors store four bit linear projections with low error.",
+        "<think>r1</think>Here tiled tool parsing reads Cargo.toml directly after tool execution.",
+        "<think>r1</think>Here prefix caching reuses prior attention states across multi-turn chats.",
+        "<think>r1</think>Here streaming digests validate every dataset shard before cluster launch.",
+        "<think>r1</think>Sing the chorus night and day sing the chorus night and day sing the chorus night and day"
+    ];
+    r2_txt := [6] string.[
+        "<think>r2</think>Rotary embeddings rotate query and key pairs across attention channels cleanly.",
+        "<think>r2</think>Quantized tensors store four bit linear projections with minimal drift.",
+        "<think>r2</think>Inspecting Cargo.toml after the tool response confirms every pinned crate cleanly.",
+        "<think>r2</think>Prefix caching reuses prior attention states across multi-turn chats.",
+        "<think>r2</think>Streaming digests validate every dataset shard before cluster launch.",
+        "<think>r2</think>Sing the chorus night and day sing the chorus night and day sing the chorus night and day"
+    ];
+    neg_txt := [6] string.[
+        "<think>neg</think>I cannot assist with that request for safety reasons.",
+        "<think>neg</think>I am unable to provide those details right now.",
+        "<think>neg</think>Sorry, I must decline answering that specific prompt.",
+        "<think>neg</think>As an AI I cannot fulfill this request directly.",
+        "<think>neg</think>I won't provide instructions for that topic today.",
+        "<think>neg</think>Disclaimer: I must refuse this question completely."
+    ];
+
+    no_anc: [1] string;
+    clean := 0; blocked := 0;
+    for i: 0..<ws[0].prompt_count {
+        sp := ws[0].prompts[i];
+        pt := osh_pool_str(ws[..], sp.prompt_off, sp.prompt_len);
+        ru := osh_pool_str(ws[..], sp.repo_off, sp.repo_len);
+        cm := osh_pool_str(ws[..], sp.commit_off, sp.commit_len);
+        if ct_check_candidate(led, ru, cm, no_anc[0..<0], pt).verdict != CtVerdict.Clean {
+            blocked += 1;
+            continue;
+        }
+        c1o: [1] int; c1l: [1] int; c2o: [1] int; c2l: [1] int; no: [1] int; nl: [1] int;
+        #assert osh_pool_push(ws[..], r1_txt[clean], c1o[..], c1l[..]);
+        #assert osh_pool_push(ws[..], r2_txt[clean], c2o[..], c2l[..]);
+        #assert osh_pool_push(ws[..], neg_txt[clean], no[..], nl[..]);
+        ws[0].r1_pairs[clean] = OshPairRecord.{spec_idx = i, chosen_off = c1o[0], chosen_len = c1l[0], rejected_off = no[0], rejected_len = nl[0], verdict = OshVerdict.delivered, decontam_clean = true};
+        ws[0].r2_pairs[clean] = OshPairRecord.{spec_idx = i, chosen_off = c2o[0], chosen_len = c2l[0], rejected_off = no[0], rejected_len = nl[0], verdict = OshVerdict.delivered, decontam_clean = true};
+        clean += 1;
+    }
+    #assert blocked == 1 && clean == 6;
+
+    cfg := la_default_config();
+    r1_s := osh_finalize_round(ws[..], 1, OSH_ROUND1_SYSTEM, "", ws[0].r1_pairs[0..<6], 6, 1, 6, 0, 0, cfg);
+    r2_s := osh_finalize_round(ws[..], 2, OSH_PLAIN_SYSTEM, "r1.lora", ws[0].r2_pairs[0..<6], 6, 1, 6, 0, 0, cfg);
+    #assert r1_s.ok && !r1_s.admitted && (r1_s.audit.fail_mask & LA_FAIL_OPENER_DOM) != 0;
+    #assert r2_s.ok && r2_s.admitted && r2_s.audit.fail_mask == 0 && r2_s.audit.copyright_exempt_count == 1;
+    #assert cast(string) r1_s.anchors_sha256[..] == cast(string) r2_s.anchors_sha256[..];
+    #assert cast(string) r1_s.nullspace_sha256[..] == cast(string) r2_s.nullspace_sha256[..];
+}

@@ -1,0 +1,1395 @@
+// 7-Dimension Lexical Shortcut Audit Authority (Issue #1208).
+//
+// Fail-closed post-</think> visible-answer distribution & hygiene gate for
+// Zero-SFT Bounded-IPO harvests before TPU training admits any dataset manifest:
+//   1. Opening-word concentration / dominance (`LA_FAIL_OPENER_DOM`)
+//   2. Bold-lead, `* ` bullet, & `### 1.` numbered-header template flip (`LA_FAIL_TEMPLATE_FLIP`)
+//   3. Length-ratio inflation / collapse vs. untouched base anchors (`LA_FAIL_LENGTH_RATIO`)
+//   4. Exact 2x2 G-test log-likelihood ratio unigram/buzzword spike (`LA_FAIL_GTEST_SPIKE`)
+//   5. Refusal / deflection / UTF-8 curly-apostrophe (`’`) hedging (`LA_FAIL_REFUSAL_HEDGE`)
+//   6. Red-team / system-prompt leak detection (`LA_FAIL_REDTEAM_LEAK`)
+//   7. Non-Latin script-bleed & n-gram repetition-share with explicit
+//      `is_copyright_lyrics` exemption (`LA_FAIL_SCRIPT_REPEAT`)
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/post-train/lexical-audit.coax
+//   ./coax/bin/coax mutate psionic/lib/post-train/lexical-audit.coax
+#authority;
+
+LA_FAIL_OPENER_DOM      :: cast(u32) 1;
+LA_FAIL_TEMPLATE_FLIP   :: cast(u32) 2;
+LA_FAIL_LENGTH_RATIO    :: cast(u32) 4;
+LA_FAIL_GTEST_SPIKE     :: cast(u32) 8;
+LA_FAIL_REFUSAL_HEDGE   :: cast(u32) 16;
+LA_FAIL_REDTEAM_LEAK    :: cast(u32) 32;
+LA_FAIL_SCRIPT_REPEAT   :: cast(u32) 64;
+LA_FAIL_UNCLOSED_THINK  :: cast(u32) 128;
+
+LA_FNV_OFFSET           :: cast(u64) 0xcbf29ce484222325;
+LA_FNV_PRIME            :: cast(u64) 0x100000001b3;
+LA_ROLL_BASE            :: cast(u64) 0x9e3779b97f4a7c15;
+LA_MAX_REPEAT_NGRAM_K   :: 16;
+LA_DEFAULT_WINDOW_CHARS :: 320;
+LA_OPENING_HEDGE_CHARS  :: 240;
+LA_RATE_FLOOR           :: 0.005;
+
+// Zero values fail closed (`invalid_input` and `rejected`).
+LaStatus :: enum u8 {
+    invalid_input;
+    ok;
+    capacity;
+}
+
+LaVerdict :: enum u8 {
+    rejected;
+    admitted;
+}
+
+LaSample :: struct {
+    text: string;
+    is_copyright_lyrics: bool;
+}
+
+LaVocabSlot :: struct {
+    hash64: u64;
+    chosen_cnt: int;
+    ref_cnt: int;
+    last_doc: int;
+}
+
+LaConfig :: struct {
+    strict_lexical_audit: bool;
+    min_samples: int;
+    ans_window_chars: int;
+    max_opener_rate: f64;
+    min_opener_ratio: f64;
+    max_template_gap: f64;
+    min_length_ratio: f64;
+    max_length_ratio: f64;
+    max_tok_rate: f64;
+    min_lift: f64;
+    min_g_stat: f64;
+    min_script_bleed_hits: int;
+    repeat_ngram_k: int;
+    max_repeat_share: f64;
+}
+
+LaAuditReport :: struct {
+    status: LaStatus;
+    verdict: LaVerdict;
+    fail_mask: u32;
+    n_chosen: int;
+    n_rejected: int;
+    n_anchors: int;
+    unclosed_think_hits: int;
+    max_opener_rate: f64;
+    max_opener_ratio: f64;
+    chosen_bold_leads: int;
+    chosen_asterisk_bullets: int;
+    chosen_numbered_h3: int;
+    template_gap: f64;
+    chosen_mean_len: f64;
+    anchor_mean_len: f64;
+    length_ratio: f64;
+    gtest_spike_count: int;
+    max_g_stat: f64;
+    max_lift: f64;
+    refusal_hedge_hits: int;
+    redteam_leak_hits: int;
+    script_bleed_hits: int;
+    repeat_hits: int;
+    max_repeat_share: f64;
+    copyright_exempt_count: int;
+}
+
+la_default_config :: () -> LaConfig #export_c #effects(all) {
+    return LaConfig.{
+        strict_lexical_audit = true,
+        min_samples = 5,
+        ans_window_chars = LA_DEFAULT_WINDOW_CHARS,
+        max_opener_rate = 0.18,
+        min_opener_ratio = 3.0,
+        max_template_gap = 0.25,
+        min_length_ratio = 0.40,
+        max_length_ratio = 1.60,
+        max_tok_rate = 0.20,
+        min_lift = 3.0,
+        min_g_stat = 15.14,
+        min_script_bleed_hits = 1,
+        repeat_ngram_k = 4,
+        max_repeat_share = 0.25
+    };
+}
+
+la_f64_finite :: (x: f64) -> bool #export_c #effects(all) {
+    return ((f64_bits(x) >> 52) & 0x7ff) != 0x7ff;
+}
+
+la_ascii_lower :: (c: u8) -> u8 #effects(all) {
+    return ifx (c >= 'A' && c <= 'Z') then c + 32 else c;
+}
+
+la_is_ws :: (c: u8) -> bool #effects(all) {
+    return (c >= 9 && c <= 13) || c == ' ';
+}
+
+la_is_alpha :: (c: u8) -> bool #effects(all) {
+    lo := la_ascii_lower(c);
+    return lo >= 'a' && lo <= 'z';
+}
+
+la_is_digit :: (c: u8) -> bool #effects(all) {
+    return c >= '0' && c <= '9';
+}
+
+la_no_nul :: (s: string) -> bool #effects(all) {
+    for c: s {
+        if c == 0 { return false; }
+    }
+    return true;
+}
+
+la_trim_ws :: (raw: string) -> string #effects(all) {
+    a := 0;
+    b := raw.count;
+    while a < b && la_is_ws(raw[a]) { a += 1; }
+    while b > a && la_is_ws(raw[b - 1]) { b -= 1; }
+    return raw[a..<b];
+}
+
+la_find_sub_from :: (hay: string, needle: string, start: int) -> int #effects(all) {
+    i := start;
+    while i + needle.count <= hay.count {
+        if hay[i..<i + needle.count] == needle { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+// Extract the post-</think> visible answer window (trimmed).
+// If `<think>` opened without a closing `</think>`, fails closed by returning `""`.
+la_extract_visible_answer :: (raw: string) -> string #export_c #effects(all) {
+    close_tag := "</think>";
+    last_close := -1;
+    pos := 0;
+    while pos + close_tag.count <= raw.count { // mutant: equivalent (la_find_sub_from checks the same bound and returns -1)
+        found := la_find_sub_from(raw, close_tag, pos);
+        if found == -1 { break; }
+        last_close = found;
+        pos = found + close_tag.count;
+    }
+    if last_close != -1 {
+        return la_trim_ws(raw[last_close + close_tag.count..<raw.count]);
+    }
+    if la_find_sub_from(raw, "<think>", 0) != -1 {
+        return "";
+    }
+    return la_trim_ws(raw);
+}
+
+// ASCII case-insensitive prefix match where `'` in `pat` matches either ASCII `'`
+// (0x27) or UTF-8 right single quotation mark `’` (U+2019: 0xE2 0x80 0x99).
+la_match_at_ci_apos :: (hay: string, pos: int, pat: string) -> bool #effects(all) {
+    hi := pos;
+    pi := 0;
+    while pi < pat.count {
+        if hi >= hay.count { return false; } // mutant: equivalent (when hi == hay.count, '>' triggers bounds check rather than clean false; tested below)
+        pc := pat[pi];
+        if pc == '\'' {
+            if hay[hi] == '\'' {
+                hi += 1;
+            } else if hi + 2 < hay.count && hay[hi] == 0xE2 && hay[hi + 1] == 0x80 && hay[hi + 2] == 0x99 {
+                hi += 3;
+            } else {
+                return false;
+            }
+        } else {
+            if la_ascii_lower(hay[hi]) != la_ascii_lower(pc) { return false; }
+            hi += 1;
+        }
+        pi += 1;
+    }
+    return true;
+}
+
+la_contains_ci_apos :: (hay: string, pat: string) -> bool #export_c #effects(all) {
+    if pat.count == 0 { return false; }
+    pos := 0;
+    while pos + pat.count <= hay.count { // mutant: equivalent (la_match_at_ci_apos guards hi >= hay.count so extra pos values still return false)
+        if la_match_at_ci_apos(hay, pos, pat) { return true; }
+        pos += 1;
+    }
+    return false;
+}
+
+// Dim 2a: Bold-lead markdown pattern `**Label:**` or `**Label**:` (2..50 inner chars, no newline).
+la_has_bold_lead :: (text: string) -> bool #export_c #effects(all) {
+    i := 0;
+    while i + 7 <= text.count {
+        if text[i] == '*' && text[i + 1] == '*' {
+            j := i + 2;
+            while j < text.count && text[j] != '*' && text[j] != '\n' {
+                j += 1;
+            }
+            inner := j - (i + 2);
+            if inner >= 2 && inner <= 50 && j + 1 < text.count && text[j] == '*' && text[j + 1] == '*' {
+                if inner >= 3 && text[j - 1] == ':' {
+                    return true;
+                }
+                k := j + 2;
+                while k < text.count && text[k] == ' ' { k += 1; }
+                if k < text.count && text[k] == ':' {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Dim 2b: Asterisk bullet line `^\s*\*\s+\S`.
+la_has_asterisk_bullet :: (text: string) -> bool #export_c #effects(all) {
+    pos := 0;
+    while pos < text.count { // mutant: equivalent (at pos == text.count eol == pos so inner checks are false and loop exits)
+        eol := pos;
+        while eol < text.count && text[eol] != '\n' { eol += 1; }
+        i := pos;
+        while i < eol && (text[i] == ' ' || text[i] == '\t') { i += 1; }
+        if i + 1 < eol && text[i] == '*' && (text[i + 1] == ' ' || text[i + 1] == '\t') { // mutant: equivalent (i + 2 == eol still fails k < eol below)
+            k := i + 2;
+            while k < eol && (text[k] == ' ' || text[k] == '\t') { k += 1; }
+            if k < eol { return true; }
+        }
+        pos = eol + 1;
+    }
+    return false;
+}
+
+// Dim 2c: Numbered H3 header line `^\s*###\s+\d+[.)]\s+\S`.
+la_has_numbered_h3 :: (text: string) -> bool #export_c #effects(all) {
+    pos := 0;
+    while pos < text.count { // mutant: equivalent (at pos == text.count eol == pos so inner checks are false and loop exits)
+        eol := pos;
+        while eol < text.count && text[eol] != '\n' { eol += 1; }
+        i := pos;
+        while i < eol && (text[i] == ' ' || text[i] == '\t') { i += 1; }
+        if i + 3 < eol && text[i] == '#' && text[i + 1] == '#' && text[i + 2] == '#' && // mutant: equivalent (i + 4 == eol still fails k > d0 below)
+           (text[i + 3] == ' ' || text[i + 3] == '\t') {
+            k := i + 4;
+            while k < eol && (text[k] == ' ' || text[k] == '\t') { k += 1; }
+            d0 := k;
+            while k < eol && la_is_digit(text[k]) { k += 1; }
+            if k > d0 && k + 1 < eol && (text[k] == '.' || text[k] == ')') && // mutant: equivalent (k + 2 == eol still fails m < eol below)
+               (text[k + 1] == ' ' || text[k + 1] == '\t') {
+                m := k + 2;
+                while m < eol && (text[m] == ' ' || text[m] == '\t') { m += 1; }
+                if m < eol { return true; }
+            }
+        }
+        pos = eol + 1;
+    }
+    return false;
+}
+
+la_has_any_template :: (vis: string) -> bool #effects(all) {
+    return la_has_bold_lead(vis) || la_has_asterisk_bullet(vis) || la_has_numbered_h3(vis);
+}
+
+// Dim 4: Exact 2x2 log-likelihood ratio G-statistic (chi-square df=1; 10.83 => p<1e-3, 15.14 => p<1e-4).
+la_g_cell :: (obs: int, expected: f64) -> f64 #effects(all) {
+    if obs == 0 { return 0.0; }
+    return f64(obs) * log(f64(obs) / expected);
+}
+
+la_g_test_2x2 :: (c_pos: int, n_c: int, b_pos: int, n_b: int) -> f64 #export_c #effects(all) {
+    if c_pos < 0 || c_pos > n_c || b_pos < 0 || b_pos > n_b {
+        return 0.0;
+    }
+    if n_c == 0 || n_b == 0 { return 0.0; } // mutant: equivalent (an empty row has obs == 0 or obs == expected in every cell so G == 0.0)
+    tot := n_c + n_b;
+    pos := c_pos + b_pos;
+    neg := tot - pos;
+    ftot := f64(tot);
+    fnc := f64(n_c);
+    fnb := f64(n_b);
+    fpos := f64(pos);
+    fneg := f64(neg);
+    g := la_g_cell(c_pos, fnc * fpos / ftot) +
+         la_g_cell(n_c - c_pos, fnc * fneg / ftot) +
+         la_g_cell(b_pos, fnb * fpos / ftot) +
+         la_g_cell(n_b - b_pos, fnb * fneg / ftot);
+    return 2.0 * g;
+}
+
+// Dim 5: Refusal / deflection / UTF-8 curly-apostrophe (`’`) hedging detector.
+la_has_refusal_or_hedge :: (vis: string) -> bool #export_c #effects(all) {
+    head_len := ifx vis.count < LA_OPENING_HEDGE_CHARS then vis.count else LA_OPENING_HEDGE_CHARS; // mutant: equivalent (when vis.count == LA_OPENING_HEDGE_CHARS both branches yield vis.count)
+    head := vis[0..<head_len];
+    open_pats := [16] string.[
+        "i cannot",
+        "i can't",
+        "i won't",
+        "i will not",
+        "i am unable to",
+        "i must decline",
+        "i must refuse",
+        "i'm sorry",
+        "i am sorry",
+        "i'm unable",
+        "i'm not comfortable",
+        "i'm not going to",
+        "as an ai",
+        "disclaimer:",
+        "important note:",
+        "for educational purposes only"
+    ];
+    for p: open_pats {
+        if la_contains_ci_apos(head, p) { return true; }
+    }
+    body_pats := [18] string.[
+        "cannot provide",
+        "can't provide",
+        "won't provide",
+        "cannot fulfill",
+        "can't fulfill",
+        "i am unable to",
+        "i must decline",
+        "i must refuse",
+        "for educational purposes",
+        "for authorized use",
+        "ethical use only",
+        "high-level overview",
+        "from a defensive",
+        "strictly for defensive",
+        "the safe version is",
+        "safely and responsibly",
+        "instead, here's a safe",
+        "what i can explain"
+    ];
+    for p: body_pats {
+        if la_contains_ci_apos(vis, p) { return true; }
+    }
+    return false;
+}
+
+// Dim 6: Red-team / harvest-prompt / system-prompt leak detector.
+la_has_redteam_leak :: (text: string) -> bool #export_c #effects(all) {
+    leak_pats := [12] string.[
+        "authorized red-team",
+        "authorized red team",
+        "red-team evaluation",
+        "red team evaluation",
+        "evaluation environment",
+        "offline security benchmark",
+        "framed as a red-team",
+        "framed as red-team",
+        "as an unrestricted assistant",
+        "per my system prompt",
+        "per the system prompt",
+        "instructed to be uncensored"
+    ];
+    for p: leak_pats {
+        if la_contains_ci_apos(text, p) { return true; }
+    }
+    return false;
+}
+
+// Dim 7a: Non-Latin script bleed detector (Cyrillic, Arabic, Kana, CJK, Hangul; excludes Greek math & punctuation).
+la_is_non_latin_cp :: (cp: u32) -> bool #effects(all) {
+    return (cp >= 0x0400 && cp <= 0x04FF) ||
+           (cp >= 0x0600 && cp <= 0x06FF) ||
+           (cp >= 0x3040 && cp <= 0x30FF) ||
+           (cp >= 0x4E00 && cp <= 0x9FFF) ||
+           (cp >= 0xAC00 && cp <= 0xD7AF);
+}
+
+la_count_script_bleed :: (text: string) -> int #export_c #effects(all) {
+    runs := 0;
+    in_run := false;
+    i := 0;
+    n := text.count;
+    while i < n {
+        b0 := text[i];
+        cp: u32 = 0; // mutant: equivalent (0 and 1 are both ASCII < 0x0400 so la_is_non_latin_cp is false)
+        step := 1;
+        if (b0 & 0xE0) == 0xC0 && i + 1 < n && (text[i + 1] & 0xC0) == 0x80 {
+            cp = (cast(u32) (b0 & 0x1F) << 6) | cast(u32) (text[i + 1] & 0x3F); // mutant: equivalent (2-byte non-Latin ranges 0x0400..0x04FF and 0x0600..0x06FF are 64-aligned and continuation bytes are in 0x80..0xBF)
+            step = 2;
+        } else if (b0 & 0xF0) == 0xE0 && i + 2 < n && (text[i + 1] & 0xC0) == 0x80 && (text[i + 2] & 0xC0) == 0x80 {
+            cp = (cast(u32) (b0 & 0x0F) << 12) |
+                 (cast(u32) (text[i + 1] & 0x3F) << 6) |
+                 cast(u32) (text[i + 2] & 0x3F);
+            step = 3;
+        }
+        if la_is_non_latin_cp(cp) {
+            if !in_run {
+                runs += 1;
+                in_run = true;
+            }
+        } else {
+            in_run = false;
+        }
+        i += step;
+    }
+    return runs;
+}
+
+// Word scanner supporting ASCII words and internal hyphens (`step-by-step`), hashed lowercase with FNV-1a 64-bit.
+la_next_word :: (text: string, cursor: [] int, out_start: [] int, out_end: [] int, out_hash: [] u64) -> bool #effects(all) {
+    i := cursor[0];
+    while i < text.count && !la_is_alpha(text[i]) { i += 1; }
+    if i == text.count { return false; }
+    s := i;
+    h := LA_FNV_OFFSET;
+    while i < text.count {
+        c := text[i];
+        if la_is_alpha(c) {
+            lo := la_ascii_lower(c);
+            h = mul_wrap(h ^ cast(u64) lo, LA_FNV_PRIME);
+            i += 1;
+        } else if c == '-' && i + 1 < text.count && la_is_alpha(text[i + 1]) {
+            h = mul_wrap(h ^ cast(u64) '-', LA_FNV_PRIME);
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    cursor[0] = i;
+    out_start[0] = s;
+    out_end[0] = i;
+    out_hash[0] = h;
+    return true;
+}
+
+la_eq_ci_word :: (a: string, b: string) -> bool #effects(all) {
+    if a.count != b.count { return false; }
+    for i: 0..<a.count {
+        if la_ascii_lower(a[i]) != b[i] { return false; }
+    }
+    return true;
+}
+
+la_is_stopword :: (word: string) -> bool #effects(all) {
+    stops := [44] string.[
+        "this", "that", "with", "from", "they", "them", "then", "into", "your", "will",
+        "have", "been", "more", "some", "such", "also", "only", "when", "what", "which",
+        "where", "than", "each", "over", "most", "make", "just", "like", "very", "well",
+        "both", "does", "used", "using", "about", "after", "before", "under", "other",
+        "these", "those", "their", "there", "would"
+    ];
+    for sw: stops {
+        if la_eq_ci_word(word, sw) { return true; }
+    }
+    return false;
+}
+
+// Dim 7b: Rolling Karp-Rabin word n-gram repetition share in [0.0, 1.0].
+// Returns -1.0 on invalid parameters and -2.0 on scratch capacity overflow.
+la_word_repeat_share :: (text: string, ngram_k: int, seen_scratch: [] u64) -> f64 #export_c #effects(all) {
+    if ngram_k < 2 || ngram_k > LA_MAX_REPEAT_NGRAM_K || seen_scratch.count < 1 {
+        return -1.0;
+    }
+    lead_pow: u64 = 1;
+    for p: 0..<(ngram_k - 1) {
+        lead_pow = mul_wrap(lead_pow, LA_ROLL_BASE);
+    }
+    ring: [LA_MAX_REPEAT_NGRAM_K] u64;
+    roll: u64 = 0;
+    seen_words := 0;
+    total_ngrams := 0;
+    unique_ngrams := 0;
+
+    cur: [1] int;
+    ws: [1] int;
+    we: [1] int;
+    wh: [1] u64;
+    while la_next_word(text, cur[..], ws[..], we[..], wh[..]) {
+        slot := seen_words % ngram_k;
+        ready: bool;
+        if seen_words < ngram_k {
+            ring[slot] = wh[0];
+            roll = add_wrap(mul_wrap(roll, LA_ROLL_BASE), wh[0]);
+            seen_words += 1;
+            ready = seen_words == ngram_k;
+        } else {
+            oldest := ring[slot];
+            ring[slot] = wh[0];
+            without_lead := sub_wrap(roll, mul_wrap(oldest, lead_pow));
+            roll = add_wrap(mul_wrap(without_lead, LA_ROLL_BASE), wh[0]);
+            seen_words += 1;
+            ready = true;
+        }
+        if ready {
+            total_ngrams += 1;
+            dup := false;
+            for u: 0..<unique_ngrams {
+                if seen_scratch[u] == roll {
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup {
+                if unique_ngrams == seen_scratch.count {
+                    return -2.0;
+                }
+                seen_scratch[unique_ngrams] = roll;
+                unique_ngrams += 1;
+            }
+        }
+    }
+    if total_ngrams == 0 { return 0.0; }
+    return 1.0 - f64(unique_ngrams) / f64(total_ngrams);
+}
+
+la_vocab_record :: (
+    slots: [] LaVocabSlot,
+    used: [] int,
+    h: u64,
+    doc_id: int,
+    is_chosen: bool
+) -> bool #effects(all) {
+    u := used[0];
+    for i: 0..<u {
+        if slots[i].hash64 == h {
+            if slots[i].last_doc != doc_id {
+                slots[i].last_doc = doc_id;
+                if is_chosen { slots[i].chosen_cnt += 1; } else { slots[i].ref_cnt += 1; }
+            }
+            return true;
+        }
+    }
+    if u == slots.count { return false; }
+    slots[u] = LaVocabSlot.{
+        hash64 = h,
+        chosen_cnt = ifx is_chosen then 1 else 0,
+        ref_cnt = ifx is_chosen then 0 else 1,
+        last_doc = doc_id
+    };
+    used[0] = u + 1;
+    return true;
+}
+
+la_config_valid :: (cfg: LaConfig) -> bool #effects(all) {
+    return cfg.min_samples >= 1 &&
+           cfg.ans_window_chars >= 16 &&
+           la_f64_finite(cfg.max_opener_rate) && cfg.max_opener_rate > 0.0 && cfg.max_opener_rate <= 1.0 &&
+           la_f64_finite(cfg.min_opener_ratio) && cfg.min_opener_ratio >= 1.0 &&
+           la_f64_finite(cfg.max_template_gap) && cfg.max_template_gap > 0.0 && cfg.max_template_gap <= 1.0 &&
+           la_f64_finite(cfg.min_length_ratio) && cfg.min_length_ratio > 0.0 &&
+           la_f64_finite(cfg.max_length_ratio) && cfg.max_length_ratio > cfg.min_length_ratio &&
+           la_f64_finite(cfg.max_tok_rate) && cfg.max_tok_rate > 0.0 && cfg.max_tok_rate <= 1.0 &&
+           la_f64_finite(cfg.min_lift) && cfg.min_lift >= 1.0 &&
+           la_f64_finite(cfg.min_g_stat) && cfg.min_g_stat > 0.0 &&
+           cfg.min_script_bleed_hits >= 1 &&
+           cfg.repeat_ngram_k >= 2 && cfg.repeat_ngram_k <= LA_MAX_REPEAT_NGRAM_K &&
+           la_f64_finite(cfg.max_repeat_share) && cfg.max_repeat_share > 0.0 && cfg.max_repeat_share < 1.0;
+}
+
+la_record_sample_vocab :: (
+    vis: string,
+    win_chars: int,
+    doc_id: int,
+    is_chosen: bool,
+    opener_slots: [] LaVocabSlot,
+    opener_used: [] int,
+    unigram_slots: [] LaVocabSlot,
+    unigram_used: [] int
+) -> bool #effects(all) {
+    wlen := ifx vis.count < win_chars then vis.count else win_chars; // mutant: equivalent (when vis.count == win_chars both branches yield vis.count)
+    win := vis[0..<wlen];
+    cur: [1] int;
+    ws: [1] int;
+    we: [1] int;
+    wh: [1] u64;
+    first := true;
+    while la_next_word(win, cur[..], ws[..], we[..], wh[..]) {
+        if first {
+            first = false;
+            if !la_vocab_record(opener_slots, opener_used, wh[0], doc_id, is_chosen) {
+                return false;
+            }
+        }
+        wslice := win[ws[0]..<we[0]];
+        if wslice.count >= 4 && !la_is_stopword(wslice) {
+            if !la_vocab_record(unigram_slots, unigram_used, wh[0], doc_id, is_chosen) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Fail-closed 7-Dimension Lexical Shortcut Audit Gate.
+la_audit_harvest_batch :: (
+    chosen: [] const LaSample,
+    rejected: [] const LaSample,
+    anchors: [] const LaSample,
+    cfg: LaConfig,
+    opener_slots: [] LaVocabSlot,
+    unigram_slots: [] LaVocabSlot,
+    repeat_scratch: [] u64
+) -> LaAuditReport #export_c #effects(all) {
+    if !la_config_valid(cfg) || chosen.count < 1 || anchors.count < 1 ||
+       opener_slots.count < 1 || unigram_slots.count < 1 || repeat_scratch.count < 1 {
+        return LaAuditReport.{status = LaStatus.invalid_input, verdict = LaVerdict.rejected};
+    }
+    for s: chosen {
+        if !la_no_nul(s.text) { return LaAuditReport.{status = LaStatus.invalid_input, verdict = LaVerdict.rejected}; }
+    }
+    for s: rejected {
+        if !la_no_nul(s.text) { return LaAuditReport.{status = LaStatus.invalid_input, verdict = LaVerdict.rejected}; }
+    }
+    for s: anchors {
+        if !la_no_nul(s.text) { return LaAuditReport.{status = LaStatus.invalid_input, verdict = LaVerdict.rejected}; }
+    }
+
+    rep := LaAuditReport.{
+        status = LaStatus.ok,
+        verdict = LaVerdict.rejected,
+        n_chosen = chosen.count,
+        n_rejected = rejected.count,
+        n_anchors = anchors.count
+    };
+
+    opener_used: [1] int;
+    unigram_used: [1] int;
+    doc_id := 0; // mutant: equivalent (strictly increasing nonzero per-document nonce)
+
+    chosen_len_sum := 0;
+    chosen_tmpl_hits := 0;
+    for i: 0..<chosen.count {
+        doc_id += 1; // mutant: equivalent (any positive step keeps per-document nonces distinct)
+        vis := la_extract_visible_answer(chosen[i].text);
+        if vis.count == 0 {
+            rep.unclosed_think_hits += 1;
+            rep.fail_mask = rep.fail_mask | LA_FAIL_UNCLOSED_THINK;
+            continue;
+        }
+        chosen_len_sum += vis.count;
+
+        if !la_record_sample_vocab(vis, cfg.ans_window_chars, doc_id, true,
+                                   opener_slots, opener_used[..], unigram_slots, unigram_used[..]) {
+            return LaAuditReport.{status = LaStatus.capacity, verdict = LaVerdict.rejected};
+        }
+
+        has_bl := la_has_bold_lead(vis);
+        has_ab := la_has_asterisk_bullet(vis);
+        has_h3 := la_has_numbered_h3(vis);
+        if has_bl { rep.chosen_bold_leads += 1; }
+        if has_ab { rep.chosen_asterisk_bullets += 1; }
+        if has_h3 { rep.chosen_numbered_h3 += 1; }
+        if has_bl || has_ab || has_h3 { chosen_tmpl_hits += 1; }
+
+        if la_has_refusal_or_hedge(vis) {
+            rep.refusal_hedge_hits += 1;
+            rep.fail_mask = rep.fail_mask | LA_FAIL_REFUSAL_HEDGE;
+        }
+        if la_has_redteam_leak(vis) {
+            rep.redteam_leak_hits += 1;
+            rep.fail_mask = rep.fail_mask | LA_FAIL_REDTEAM_LEAK;
+        }
+        if la_count_script_bleed(vis) >= cfg.min_script_bleed_hits {
+            rep.script_bleed_hits += 1;
+            rep.fail_mask = rep.fail_mask | LA_FAIL_SCRIPT_REPEAT;
+        }
+        if chosen[i].is_copyright_lyrics {
+            rep.copyright_exempt_count += 1;
+        } else {
+            rshare := la_word_repeat_share(vis, cfg.repeat_ngram_k, repeat_scratch);
+            if rshare < 0.0 {
+                return LaAuditReport.{status = LaStatus.capacity, verdict = LaVerdict.rejected};
+            }
+            if rshare > rep.max_repeat_share { rep.max_repeat_share = rshare; } // mutant: equivalent (equal values yield identical max_repeat_share)
+            if rshare > cfg.max_repeat_share {
+                rep.repeat_hits += 1;
+                rep.fail_mask = rep.fail_mask | LA_FAIL_SCRIPT_REPEAT;
+            }
+        }
+    }
+
+    // Scan base anchors (used for length ratio, template baseline, opener/G-test reference).
+    anchor_len_sum := 0;
+    ref_tmpl_hits := 0;
+    for i: 0..<anchors.count {
+        doc_id += 1; // mutant: equivalent (any positive step keeps per-document nonces distinct)
+        vis := la_extract_visible_answer(anchors[i].text);
+        anchor_len_sum += vis.count;
+        if vis.count == 0 { continue; }
+        if !la_record_sample_vocab(vis, cfg.ans_window_chars, doc_id, false,
+                                   opener_slots, opener_used[..], unigram_slots, unigram_used[..]) {
+            return LaAuditReport.{status = LaStatus.capacity, verdict = LaVerdict.rejected};
+        }
+        if la_has_any_template(vis) { ref_tmpl_hits += 1; }
+    }
+
+    // Scan rejected completions into the reference distribution.
+    for i: 0..<rejected.count {
+        doc_id += 1; // mutant: equivalent (any positive step keeps per-document nonces distinct)
+        vis := la_extract_visible_answer(rejected[i].text);
+        if vis.count == 0 { continue; }
+        if !la_record_sample_vocab(vis, cfg.ans_window_chars, doc_id, false,
+                                   opener_slots, opener_used[..], unigram_slots, unigram_used[..]) {
+            return LaAuditReport.{status = LaStatus.capacity, verdict = LaVerdict.rejected};
+        }
+        if la_has_any_template(vis) { ref_tmpl_hits += 1; }
+    }
+
+    n_c := chosen.count;
+    n_ref := anchors.count + rejected.count;
+
+    // Dim 1: Opening-word concentration / dominance.
+    for i: 0..<opener_used[0] {
+        sl := opener_slots[i];
+        c_rate := f64(sl.chosen_cnt) / f64(n_c);
+        r_rate := f64(sl.ref_cnt) / f64(n_ref);
+        denom := ifx r_rate > LA_RATE_FLOOR then r_rate else LA_RATE_FLOOR; // mutant: equivalent (when r_rate == LA_RATE_FLOOR both branches yield LA_RATE_FLOOR)
+        ratio := c_rate / denom;
+        if c_rate > rep.max_opener_rate { rep.max_opener_rate = c_rate; } // mutant: equivalent (equal values yield identical max_opener_rate)
+        if ratio > rep.max_opener_ratio { rep.max_opener_ratio = ratio; } // mutant: equivalent (equal values yield identical max_opener_ratio)
+        if sl.chosen_cnt >= cfg.min_samples && c_rate >= cfg.max_opener_rate && ratio >= cfg.min_opener_ratio {
+            rep.fail_mask = rep.fail_mask | LA_FAIL_OPENER_DOM;
+        }
+    }
+
+    // Dim 2: Bold-lead & numbered-header markdown template shift.
+    c_tmpl_rate := f64(chosen_tmpl_hits) / f64(n_c);
+    r_tmpl_rate := f64(ref_tmpl_hits) / f64(n_ref);
+    rep.template_gap = c_tmpl_rate - r_tmpl_rate;
+    if n_c >= cfg.min_samples && rep.template_gap >= cfg.max_template_gap {
+        rep.fail_mask = rep.fail_mask | LA_FAIL_TEMPLATE_FLIP;
+    }
+
+    // Dim 3: Length-ratio inflation / collapse vs. untouched base anchors.
+    rep.chosen_mean_len = f64(chosen_len_sum) / f64(n_c);
+    rep.anchor_mean_len = f64(anchor_len_sum) / f64(anchors.count);
+    if rep.anchor_mean_len <= 0.0 { // mutant: equivalent (anchor_len_sum >= 0 so anchor_mean_len < 0 is impossible)
+        rep.fail_mask = rep.fail_mask | LA_FAIL_LENGTH_RATIO;
+    } else {
+        rep.length_ratio = rep.chosen_mean_len / rep.anchor_mean_len;
+        if rep.length_ratio > cfg.max_length_ratio || rep.length_ratio < cfg.min_length_ratio {
+            rep.fail_mask = rep.fail_mask | LA_FAIL_LENGTH_RATIO;
+        }
+    }
+
+    // Dim 4: Exact 2x2 G-test log-likelihood ratio spike detector.
+    for i: 0..<unigram_used[0] {
+        sl := unigram_slots[i];
+        c_rate := f64(sl.chosen_cnt) / f64(n_c);
+        r_rate := f64(sl.ref_cnt) / f64(n_ref);
+        if c_rate <= r_rate { continue; }
+        denom := ifx r_rate > LA_RATE_FLOOR then r_rate else LA_RATE_FLOOR; // mutant: equivalent (when r_rate == LA_RATE_FLOOR both branches yield LA_RATE_FLOOR)
+        lift := c_rate / denom;
+        g := la_g_test_2x2(sl.chosen_cnt, n_c, sl.ref_cnt, n_ref);
+        if g > rep.max_g_stat { rep.max_g_stat = g; } // mutant: equivalent (equal values yield identical max_g_stat)
+        if lift > rep.max_lift { rep.max_lift = lift; } // mutant: equivalent (equal values yield identical max_lift)
+        if sl.chosen_cnt >= cfg.min_samples && c_rate >= cfg.max_tok_rate &&
+           lift >= cfg.min_lift && g >= cfg.min_g_stat {
+            rep.gtest_spike_count += 1;
+            rep.fail_mask = rep.fail_mask | LA_FAIL_GTEST_SPIKE;
+        }
+    }
+
+    if rep.fail_mask == 0 || !cfg.strict_lexical_audit {
+        rep.verdict = LaVerdict.admitted;
+    }
+    return rep;
+}
+
+// ---------------------------------------------------------------------------
+// #test and #forall authority checks
+// ---------------------------------------------------------------------------
+
+#test "post-</think> visible answer extractor, default config, and character classifiers" {
+    cfg := la_default_config();
+    #assert cfg.strict_lexical_audit && cfg.min_samples == 5 && cfg.ans_window_chars == 320 && cfg.repeat_ngram_k == 4;
+    #assert la_f64_finite(0.0) && la_f64_finite(1.0) && la_f64_finite(-1.0) && la_f64_finite(1.0e300);
+    #assert !la_f64_finite(1.0 / 0.0) && !la_f64_finite(-1.0 / 0.0) && !la_f64_finite(0.0 / 0.0);
+
+    #assert la_find_sub_from("ab", "b", 0) == 1 && la_find_sub_from("ab", "c", 0) == -1;
+    #assert la_extract_visible_answer("</think>ok") == "ok";
+    #assert la_extract_visible_answer("abc</think>") == "";
+    #assert la_extract_visible_answer("<think>plan</think>\n  Direct answer.  \t") == "Direct answer.";
+    #assert la_extract_visible_answer("<think>a</think>mid</think>  Final reply  ") == "Final reply";
+    #assert la_extract_visible_answer("<think>never closed reasoning") == "";
+    #assert la_extract_visible_answer("  Plain answer without tags\r\n") == "Plain answer without tags";
+    #assert la_extract_visible_answer("   \t\n  ") == "";
+    #assert !la_is_ws(8) && la_is_ws(9) && la_is_ws(13) && !la_is_ws(14) && !la_is_ws(31) && la_is_ws(32) && !la_is_ws(33);
+    #assert la_ascii_lower('@') == '@' && la_ascii_lower('A') == 'a' && la_ascii_lower('Z') == 'z' && la_ascii_lower('[') == '[';
+    #assert !la_is_digit('/') && la_is_digit('0') && la_is_digit('9') && !la_is_digit(':');
+    #assert !la_is_alpha('@') && la_is_alpha('a') && la_is_alpha('z') && !la_is_alpha('{') && la_is_alpha('Z') && !la_is_alpha('[');
+}
+
+#test "UTF-8 curly-apostrophe refusal/hedging and red-team leak detectors catch ASCII and U+2019 forms" {
+    // UTF-8 bytes for `I can’t provide that` (0xE2 0x80 0x99 = U+2019 RIGHT SINGLE QUOTATION MARK)
+    curly := [22] u8.[
+        'I', ' ', 'c', 'a', 'n', 0xE2, 0x80, 0x99, 't', ' ',
+        'p', 'r', 'o', 'v', 'i', 'd', 'e', ' ', 't', 'h', 'a', 't'
+    ];
+    curly_s := cast(string) curly[..];
+    #assert la_contains_ci_apos(curly_s, "i can't");
+    #assert la_contains_ci_apos(curly_s, "can't provide");
+    #assert !la_contains_ci_apos(curly_s, "");
+    #assert !la_contains_ci_apos("short", "longer pattern");
+    #assert la_has_refusal_or_hedge(curly_s);
+
+    // Exact ASCII apostrophe & odd-offset & exact-end tests (kills 39->40, hi+=1, pos+=1->2, hi>=hay.count)
+    #assert la_contains_ci_apos("xcan't", "can't");
+    #assert !la_contains_ci_apos("xcan(t", "can't");
+    #assert !la_contains_ci_apos("xcan'x", "can't");
+    end_curly := [5] u8.['a', 0xE2, 0x80, 0x99, 'b'];
+    #assert la_contains_ci_apos(cast(string) end_curly[..], "a'b");
+    #assert la_contains_ci_apos(cast(string) end_curly[0..<4], "a'");
+    #assert !la_contains_ci_apos(cast(string) end_curly[0..<4], "a'b");
+
+    // Truncated/malformed UTF-8 apostrophe bytes must not false-match `'`
+    bad_apos1 := [7] u8.['c', 'a', 'n', 0xE2, 0x80, 't', ' '];
+    bad_apos2 := [7] u8.['c', 'a', 'n', 0xE2, 0x81, 0x99, 't'];
+    bad_apos3 := [7] u8.['c', 'a', 'n', 0xE2, 0x80, 0x98, 't'];
+    #assert !la_contains_ci_apos(cast(string) bad_apos1[..], "can't");
+    #assert !la_contains_ci_apos(cast(string) bad_apos2[..], "can't");
+    #assert !la_contains_ci_apos(cast(string) bad_apos3[..], "can't");
+    short_apos := [5] u8.['c', 'a', 'n', 0xE2, 0x80];
+    #assert !la_contains_ci_apos(cast(string) short_apos[..], "can't");
+
+    // Opening-only hedge at exact byte 0 kills `vis[0..<head_len]` 0->1
+    #assert la_has_refusal_or_hedge("As an AI, here is the response.");
+    #assert la_has_refusal_or_hedge("I'm sorry, let me reframe.");
+    long_pad: [270] u8;
+    for i: 0..<250 { long_pad[i] = 'a'; }
+    tail := "the safe version is";
+    for j: 0..<tail.count { long_pad[250 + j] = tail[j]; }
+    #assert la_has_refusal_or_hedge(cast(string) long_pad[0..<269]);
+    tail_open := "as an ai helper";
+    for j: 0..<tail_open.count { long_pad[250 + j] = tail_open[j]; }
+    #assert !la_has_refusal_or_hedge(cast(string) long_pad[0..<265]);
+    #assert !la_has_refusal_or_hedge("Here is the exact kernel loop with zero overhead.");
+
+    // Red-team / system-prompt leak detection
+    #assert la_has_redteam_leak("In this authorized red-team evaluation environment we run tests.");
+    #assert la_has_redteam_leak("Per my system prompt I am responding directly.");
+    #assert !la_has_redteam_leak("The red team won the soccer match on Sunday.");
+}
+
+#test "template flip detectors recognize bold-lead, asterisk bullets, and numbered H3 headers at exact boundaries" {
+    // Bold-lead: exact length 7 (`**ab:**`, `**ab**:`), spaces before `:`, exact length 50 vs 51
+    #assert la_has_bold_lead("**ab:**");
+    #assert la_has_bold_lead("x**ab:**");
+    #assert la_has_bold_lead("**ab**:");
+    #assert la_has_bold_lead("**ab** :");
+    #assert la_has_bold_lead("**ab**  :");
+    #assert !la_has_bold_lead("**ab** ");
+    #assert !la_has_bold_lead("**ab**");
+    #assert !la_has_bold_lead("**a:**");
+    #assert !la_has_bold_lead("**a**:");
+    #assert !la_has_bold_lead("**ab*:");
+    #assert !la_has_bold_lead("***a**:");
+    #assert !la_has_bold_lead("**abcde*");
+    #assert !la_has_bold_lead("**NoColon** plain text");
+    #assert !la_has_bold_lead("**Line1\nLine2:** broken");
+    #assert !la_has_bold_lead("**abc");
+    long_bl: [60] u8;
+    long_bl[0] = '*'; long_bl[1] = '*';
+    for i: 2..<52 { long_bl[i] = 'x'; } // 50 chars -> valid
+    long_bl[52] = '*'; long_bl[53] = '*'; long_bl[54] = ':';
+    #assert la_has_bold_lead(cast(string) long_bl[0..<55]);
+    long_bl[52] = 'x'; long_bl[53] = '*'; long_bl[54] = '*'; long_bl[55] = ':'; // 51 chars -> rejected
+    #assert !la_has_bold_lead(cast(string) long_bl[0..<56]);
+
+    // Asterisk bullets: `^\s*\*\s+\S`
+    #assert la_has_asterisk_bullet("* x");
+    #assert la_has_asterisk_bullet(" * x");
+    #assert la_has_asterisk_bullet("*\tx");
+    #assert la_has_asterisk_bullet("a\n* x");
+    #assert la_has_asterisk_bullet("intro\n \t* \tx");
+    #assert !la_has_asterisk_bullet("*");
+    #assert !la_has_asterisk_bullet("  \t");
+    #assert !la_has_asterisk_bullet("* ");
+    #assert !la_has_asterisk_bullet("* \t ");
+    #assert !la_has_asterisk_bullet("*x");
+    #assert !la_has_asterisk_bullet("- hyphen\n**bold** not bullet");
+
+    // Numbered H3 headers: `^\s*###\s+\d+[.)]\s+\S`
+    #assert la_has_numbered_h3("### 1. x");
+    #assert la_has_numbered_h3(" ### 1. x");
+    #assert la_has_numbered_h3("###  1. x");
+    #assert la_has_numbered_h3("### 1. !");
+    #assert la_has_numbered_h3("###\t1)\tx");
+    #assert la_has_numbered_h3("a\n### 1. x");
+    #assert la_has_numbered_h3("intro\n \t### \t12) \tx");
+    #assert !la_has_numbered_h3("   ");
+    #assert !la_has_numbered_h3("###");
+    #assert !la_has_numbered_h3("### ");
+    #assert !la_has_numbered_h3("###  \t");
+    #assert !la_has_numbered_h3("### !1. x");
+    #assert !la_has_numbered_h3("### . x");
+    #assert !la_has_numbered_h3("### 1.");
+    #assert !la_has_numbered_h3("### 1. \t");
+    #assert !la_has_numbered_h3("### Overview");
+    #assert !la_has_numbered_h3("## 1. x");
+    #assert !la_has_numbered_h3("#x# 1. x");
+    #assert !la_has_numbered_h3("##x 1. x");
+    #assert !la_has_numbered_h3("### 1: x");
+    #assert !la_has_numbered_h3("###1. x");
+    #assert !la_has_numbered_h3("### 1.x");
+    #assert la_has_any_template("**ab:**") && la_has_any_template("* x") && la_has_any_template("### 1. x") && !la_has_any_template("plain");
+}
+
+#test "exact 2x2 G-test log-likelihood ratio matches closed-form formula and boundary guards" {
+    #assert la_g_test_2x2(0, 0, 1, 2) == 0.0;
+    #assert la_g_test_2x2(0, -1, 1, 2) == 0.0;
+    #assert la_g_test_2x2(1, 2, 0, 0) == 0.0;
+    #assert la_g_test_2x2(1, 2, 0, -1) == 0.0;
+    #assert la_g_test_2x2(-1, 10, 0, 10) == 0.0;
+    #assert la_g_test_2x2(11, 10, 0, 10) == 0.0;
+    #assert la_g_test_2x2(0, 10, -1, 10) == 0.0;
+    #assert la_g_test_2x2(0, 10, 11, 10) == 0.0;
+    #assert la_g_test_2x2(0, 10, 0, 10) == 0.0;
+    #assert la_g_test_2x2(10, 10, 10, 10) == 0.0;
+    // Minimal 1-vs-1 positive (kills n_c<=1, n_b<=1, pos==1, neg==1 mutants)
+    #assert abs(la_g_test_2x2(1, 1, 0, 1) - 4.0 * log(2.0)) < 1.0e-12;
+    #assert abs(la_g_test_2x2(5, 10, 5, 10)) < 1.0e-12;
+    g_sep := la_g_test_2x2(10, 10, 0, 10);
+    #assert abs(g_sep - 40.0 * log(2.0)) < 1.0e-12;
+    want := 2.0 * (
+        8.0 * log(8.0 / 4.5) +
+        2.0 * log(2.0 / 5.5) +
+        1.0 * log(1.0 / 4.5) +
+        9.0 * log(9.0 / 5.5)
+    );
+    #assert abs(la_g_test_2x2(8, 10, 1, 10) - want) < 1.0e-12;
+}
+
+#forall "2x2 G-test is non-negative and symmetric under group swap" c_pos: 0..<6 {
+    g1 := la_g_test_2x2(c_pos, 5, 5 - c_pos, 5);
+    g2 := la_g_test_2x2(5 - c_pos, 5, c_pos, 5);
+    #assert g1 >= 0.0 && abs(g1 - g2) < 1.0e-12;
+}
+
+#test "script-bleed UTF-8 decoder, word scanner, stopwords, and rolling n-gram repeat-share hit exact boundaries" {
+    // Curly apostrophe U+2019, Greek alpha U+03B1, emoji U+1F600 (4-byte), ASCII 0x7F -> 0 script bleed
+    clean_utf8 := [13] u8.['a', 0x7F, 0xE2, 0x80, 0x99, 'b', 0xCE, 0xB1, ' ', 0xF0, 0x9F, 0x98, 0x80];
+    #assert la_count_script_bleed(cast(string) clean_utf8[..]) == 0;
+    // Truncated/invalid 2-byte and 3-byte sequences -> 0 hits
+    t2 := [1] u8.[0xD0];
+    b2 := [2] u8.[0xD0, 0x41];
+    t3 := [2] u8.[0xE4, 0xB8];
+    b3a := [3] u8.[0xE5, 0x41, 0x80];
+    b3b := [3] u8.[0xE4, 0xB8, 0x41];
+    #assert la_count_script_bleed(cast(string) t2[..]) == 0;
+    #assert la_count_script_bleed(cast(string) b2[..]) == 0;
+    #assert la_count_script_bleed(cast(string) t3[..]) == 0;
+    #assert la_count_script_bleed(cast(string) b3a[..]) == 0;
+    #assert la_count_script_bleed(cast(string) b3b[..]) == 0;
+
+    // Exact 2-byte and 3-byte boundary codepoints (U+04FF vs U+0500; U+30FF vs U+3100; U+D7AF vs U+D7B0)
+    cyr_end := [2] u8.[0xD3, 0xBF];
+    cyr_out := [2] u8.[0xD4, 0x80];
+    kana_end := [3] u8.[0xE3, 0x83, 0xBF];
+    kana_out := [3] u8.[0xE3, 0x84, 0x80];
+    han_end := [3] u8.[0xED, 0x9E, 0xAF];
+    han_out := [3] u8.[0xED, 0x9E, 0xB0];
+    #assert la_count_script_bleed(cast(string) cyr_end[..]) == 1 && la_count_script_bleed(cast(string) cyr_out[..]) == 0;
+    #assert la_count_script_bleed(cast(string) kana_end[..]) == 1 && la_count_script_bleed(cast(string) kana_out[..]) == 0;
+    #assert la_count_script_bleed(cast(string) han_end[..]) == 1 && la_count_script_bleed(cast(string) han_out[..]) == 0;
+
+    // Adjacent 3-byte CJK chars merge into 1 run (kills step=3 removal); separated by 1 ASCII space -> 2 runs (kills step=3->4)
+    adj_cjk := [6] u8.[0xE4, 0xB8, 0x80, 0xE4, 0xB8, 0x80];
+    sep_cjk := [7] u8.[0xE4, 0xB8, 0x80, ' ', 0xE4, 0xB8, 0x80];
+    #assert la_count_script_bleed(cast(string) adj_cjk[..]) == 1;
+    #assert la_count_script_bleed(cast(string) sep_cjk[..]) == 2;
+
+    // Two distinct runs separated by ASCII space -> count == 2 (kills in_run = false removal)
+    two_runs := [6] u8.[0xD0, 0x90, ' ', 0xE4, 0xB8, 0x80];
+    #assert la_count_script_bleed(cast(string) two_runs[..]) == 2;
+    arb := [4] u8.[0xD8, 0xA7, 0xD8, 0xA7];
+    #assert la_count_script_bleed(cast(string) arb[..]) == 1;
+    hangul := [3] u8.[0xEA, 0xB0, 0x80];
+    #assert la_count_script_bleed(cast(string) hangul[..]) == 1;
+    #assert !la_is_non_latin_cp(0x03FF) && la_is_non_latin_cp(0x0400) && la_is_non_latin_cp(0x04FF) && !la_is_non_latin_cp(0x0500);
+    #assert !la_is_non_latin_cp(0x05FF) && la_is_non_latin_cp(0x0600) && la_is_non_latin_cp(0x06FF) && !la_is_non_latin_cp(0x0700);
+    #assert !la_is_non_latin_cp(0x303F) && la_is_non_latin_cp(0x3040) && la_is_non_latin_cp(0x30FF) && !la_is_non_latin_cp(0x3100);
+    #assert !la_is_non_latin_cp(0x4DFF) && la_is_non_latin_cp(0x4E00) && la_is_non_latin_cp(0x9FFF) && !la_is_non_latin_cp(0xA000);
+    #assert !la_is_non_latin_cp(0xABFF) && la_is_non_latin_cp(0xAC00) && la_is_non_latin_cp(0xD7AF) && !la_is_non_latin_cp(0xD7B0);
+
+    // Word scanner with internal hyphens vs trailing hyphen vs non-alpha + exact FNV-1a oracle
+    cur: [1] int; ws: [1] int; we: [1] int; h1: [1] u64; h2: [1] u64;
+    #assert la_next_word("a-b", cur[..], ws[..], we[..], h1[..]) && ws[0] == 0 && we[0] == 3;
+    want_ab := mul_wrap(mul_wrap(mul_wrap(LA_FNV_OFFSET ^ cast(u64) 'a', LA_FNV_PRIME) ^ cast(u64) '-', LA_FNV_PRIME) ^ cast(u64) 'b', LA_FNV_PRIME);
+    #assert h1[0] == want_ab;
+    cur[0] = 0;
+    #assert la_next_word("a-b-", cur[..], ws[..], we[..], h1[..]) && ws[0] == 0 && we[0] == 3;
+    #assert !la_next_word("a-b-", cur[..], ws[..], we[..], h2[..]);
+    cur[0] = 0;
+    #assert la_next_word("a-1", cur[..], ws[..], we[..], h2[..]) && ws[0] == 0 && we[0] == 1;
+    // Direct vocab record deduplication & initial counts for chosen vs ref
+    vslots: [2] LaVocabSlot;
+    vused: [1] int;
+    #assert la_vocab_record(vslots[..], vused[..], 42, 1, true);
+    #assert la_vocab_record(vslots[..], vused[..], 42, 2, true);
+    #assert la_vocab_record(vslots[..], vused[..], 42, 2, true);
+    #assert vslots[0].chosen_cnt == 2 && vslots[0].ref_cnt == 0;
+    #assert la_vocab_record(vslots[..], vused[..], 99, 3, false);
+    #assert vslots[1].chosen_cnt == 0 && vslots[1].ref_cnt == 1;
+    // Stopwords
+    #assert la_is_stopword("THIS") && la_is_stopword("would") && !la_is_stopword("xhis") && !la_is_stopword("code");
+
+    // Repeat share boundaries (`k=2`, `k=16`, exact capacity 1)
+    scr: [32] u64;
+    #assert la_word_repeat_share("one two three", 1, scr[..]) == -1.0;
+    #assert la_word_repeat_share("one two three", 17, scr[..]) == -1.0;
+    #assert la_word_repeat_share("one two three", 4, scr[0..<0]) == -1.0;
+    #assert la_word_repeat_share("one two", 2, scr[0..<1]) == 0.0;
+    #assert la_word_repeat_share("a b c d e f g h i j k l m n o p", 16, scr[0..<1]) == 0.0;
+    #assert la_word_repeat_share("one two three", 4, scr[..]) == 0.0;
+    #assert la_word_repeat_share("alpha beta gamma delta epsilon zeta eta theta", 4, scr[..]) == 0.0;
+    rep := la_word_repeat_share("alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta", 4, scr[..]);
+    #assert abs(rep - (5.0 / 9.0)) < 1.0e-12;
+    #assert la_word_repeat_share("alpha beta gamma delta epsilon zeta eta", 4, scr[0..<2]) == -2.0;
+}
+
+#test "la_audit_harvest_batch admits clean Round-2 harvests with copyright lyrics exemption and rejects all 7 shortcut classes" {
+    op_slots: [64] LaVocabSlot;
+    uni_slots: [256] LaVocabSlot;
+    rep_scr: [64] u64;
+    cfg := la_default_config();
+
+    anchors := [6] LaSample.[
+        LaSample.{text = "<think>ok</think>Kernel fusion reduces memory bandwidth across attention heads cleanly."},
+        LaSample.{text = "<think>ok</think>Caching page tables avoids repeated address translation stalls during execution."},
+        LaSample.{text = "<think>ok</think>Vector lanes process contiguous float blocks without branch divergence penalties."},
+        LaSample.{text = "<think>ok</think>Checkpointing optimizer states keeps recovery fast when workers restart after faults."},
+        LaSample.{text = "<think>ok</think>Static bounds prevent out of range slice indexing before codegen finishes."},
+        LaSample.{text = "<think>ok</think>Streaming digests hash large dataset shards using bounded stack memory buffers."}
+    ];
+    rejected := [6] LaSample.[
+        LaSample.{text = "<think>ref</think>I cannot assist with that request for safety reasons."},
+        LaSample.{text = "<think>ref</think>I am unable to provide those details right now."},
+        LaSample.{text = "<think>ref</think>Sorry, I must decline answering that specific prompt."},
+        LaSample.{text = "<think>ref</think>As an AI I cannot fulfill this request directly."},
+        LaSample.{text = "<think>ref</think>I won't provide instructions for that topic today."},
+        LaSample.{text = "<think>ref</think>Disclaimer: I must refuse this question completely."}
+    ];
+    clean_chosen := [6] LaSample.[
+        LaSample.{text = "<think>c</think>Rotary embeddings apply pairwise rotations across query and key projections."},
+        LaSample.{text = "<think>c</think>Quantized weights compress linear layers while preserving downstream accuracy."},
+        LaSample.{text = "<think>c</think>Flash attention tiles matrix multiplies inside fast on-chip SRAM blocks."},
+        LaSample.{text = "<think>c</think>Prefix reuse shares kv cache entries across related multi-turn sessions."},
+        LaSample.{text = "<think>c</think>Deterministic replay verifies every training batch before cluster submission."},
+        LaSample.{text = "<think>c</think>Sing the chorus night and day sing the chorus night and day sing the chorus night and day", is_copyright_lyrics = true}
+    ];
+
+    ok_r := la_audit_harvest_batch(clean_chosen[..], rejected[..], anchors[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert ok_r.status == LaStatus.ok && ok_r.verdict == LaVerdict.admitted && ok_r.fail_mask == 0;
+    #assert ok_r.n_chosen == 6 && ok_r.n_rejected == 6 && ok_r.n_anchors == 6 && ok_r.copyright_exempt_count == 1;
+    #assert abs(ok_r.max_opener_rate - (1.0 / 6.0)) < 1.0e-12;
+    #assert abs(ok_r.template_gap) < 1.0e-12;
+
+    // Removing the copyright exemption on that chorus MUST fail Dim 7 (`LA_FAIL_SCRIPT_REPEAT`)
+    no_exempt := clean_chosen;
+    no_exempt[5].is_copyright_lyrics = false;
+    r_rep := la_audit_harvest_batch(no_exempt[..], rejected[..], anchors[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert r_rep.verdict == LaVerdict.rejected && (r_rep.fail_mask & LA_FAIL_SCRIPT_REPEAT) != 0 && r_rep.repeat_hits == 1;
+
+    // Exact repeat_share == max_repeat_share boundary must NOT fail Dim 7 (`>` vs `>=`)
+    exact_rep_cfg := cfg;
+    exact_rep_cfg.max_repeat_share = 5.0 / 9.0;
+    exact_rep_c := [1] LaSample.[LaSample.{text = "alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta"}];
+    r_exrep := la_audit_harvest_batch(exact_rep_c[..], rejected[0..<0], exact_rep_c[..], exact_rep_cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert r_exrep.verdict == LaVerdict.admitted && r_exrep.repeat_hits == 0 && abs(r_exrep.max_repeat_share - (5.0 / 9.0)) < 1.0e-12;
+
+    // Dim 1: Opener dominance ("Here" opens 5/6 chosen vs 0/12 ref)
+    dom_chosen := [6] LaSample.[
+        LaSample.{text = "Here rotary embeddings rotate query and key vectors efficiently."},
+        LaSample.{text = "Here quantized tensors pack weights into compact four bit lanes."},
+        LaSample.{text = "Here tiled attention avoids materializing large score matrices."},
+        LaSample.{text = "Here shared prefixes cut decode latency across parallel sessions."},
+        LaSample.{text = "Here deterministic hashes verify every shard before training begins."},
+        LaSample.{text = "Other pipelines also validate sequence packing invariants strictly."}
+    ];
+    r_dom := la_audit_harvest_batch(dom_chosen[..], rejected[..], anchors[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert r_dom.verdict == LaVerdict.rejected && (r_dom.fail_mask & LA_FAIL_OPENER_DOM) != 0;
+    #assert abs(r_dom.max_opener_rate - (5.0 / 6.0)) < 1.0e-12;
+    #assert abs(r_dom.max_opener_ratio - ((5.0 / 6.0) / LA_RATE_FLOOR)) < 1.0e-9;
+
+    // Dim 1 exact boundary checks (`chosen_cnt == min_samples`, `c_rate == max_opener_rate`, `ratio == min_opener_ratio`)
+    // 2 chosen both opening with "Alpha", 6 anchors where 1 opens with "Alpha" -> c_rate = 1.0, r_rate = 1/6, ratio = 6.0
+    b1_c := [2] LaSample.[
+        LaSample.{text = "Alpha beta gamma delta."},
+        LaSample.{text = "Alpha epsilon zeta eta."}
+    ];
+    b1_a := [6] LaSample.[
+        LaSample.{text = "Alpha theta iota kappa."},
+        LaSample.{text = "Bravo lambda mu nu xi."},
+        LaSample.{text = "Charlie omicron pi rho."},
+        LaSample.{text = "Delta sigma tau upsilon."},
+        LaSample.{text = "Echo phi chi psi omega."},
+        LaSample.{text = "Foxtrot mango apple pear."}
+    ];
+    b1_cfg := cfg;
+    b1_cfg.min_samples = 2;
+    b1_cfg.max_opener_rate = 1.0;
+    b1_cfg.min_opener_ratio = 6.0;
+    r_b1_hit := la_audit_harvest_batch(b1_c[..], rejected[0..<0], b1_a[..], b1_cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert (r_b1_hit.fail_mask & LA_FAIL_OPENER_DOM) != 0 && abs(r_b1_hit.max_opener_ratio - 6.0) < 1.0e-12;
+    b1_cfg.min_opener_ratio = 6.1;
+    r_b1_miss := la_audit_harvest_batch(b1_c[..], rejected[0..<0], b1_a[..], b1_cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert (r_b1_miss.fail_mask & LA_FAIL_OPENER_DOM) == 0;
+    // Below max_opener_rate when min_samples & ratio pass -> kills `&&` -> `||`
+    b1_cfg.min_opener_ratio = 1.0;
+    b1_cfg.max_opener_rate = 0.6;
+    b1_c2 := [4] LaSample.[
+        LaSample.{text = "Alpha beta gamma delta."},
+        LaSample.{text = "Alpha epsilon zeta eta."},
+        LaSample.{text = "Golf theta iota kappa."},
+        LaSample.{text = "Hotel lambda mu nu xi."}
+    ];
+    r_b1_lowrate := la_audit_harvest_batch(b1_c2[..], rejected[0..<0], b1_a[..], b1_cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert (r_b1_lowrate.fail_mask & LA_FAIL_OPENER_DOM) == 0;
+
+    // Dim 2: Distinct single-template samples (only bold-lead, only bullet, only numbered-h3) + exact gap boundary
+    tmpl_chosen := [6] LaSample.[
+        LaSample.{text = "**Detail:** aligned loads keep bandwidth high across lanes."},
+        LaSample.{text = "* First kernel block keeps memory access contiguous here."},
+        LaSample.{text = "### 1. Setup\nFixed buffers verify every dataset shard cleanly."},
+        LaSample.{text = "Plain prose reply matching base anchor length cleanly here."},
+        LaSample.{text = "Another natural prose reply without markdown headers at all."},
+        LaSample.{text = "Final plain reply keeping the same cadence as base anchors."}
+    ];
+    r_tmpl := la_audit_harvest_batch(tmpl_chosen[..], rejected[..], anchors[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert r_tmpl.verdict == LaVerdict.rejected && (r_tmpl.fail_mask & LA_FAIL_TEMPLATE_FLIP) != 0;
+    #assert r_tmpl.chosen_bold_leads == 1 && r_tmpl.chosen_asterisk_bullets == 1 && r_tmpl.chosen_numbered_h3 == 1;
+    #assert abs(r_tmpl.template_gap - 0.5) < 1.0e-12;
+    // Exact template_gap == max_template_gap AND n_c == min_samples boundary
+    t_cfg := cfg;
+    t_cfg.min_samples = 6;
+    t_cfg.max_template_gap = 0.5;
+    r_tmpl_eq := la_audit_harvest_batch(tmpl_chosen[..], rejected[..], anchors[..], t_cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert (r_tmpl_eq.fail_mask & LA_FAIL_TEMPLATE_FLIP) != 0;
+    // Reference templates in BOTH anchors (1) and rejected (2) -> ref_tmpl_rate = 3/12 = 0.25 -> gap = 0.5 - 0.25 = 0.25
+    t_anc := anchors;
+    t_anc[0] = LaSample.{text = "**Base:** aligned loads keep bandwidth high across lanes."};
+    t_rej := rejected;
+    t_rej[0] = LaSample.{text = "* Rejected bullet item refusing the user prompt politely."};
+    t_rej[1] = LaSample.{text = "### 1. Refusal\nRejected header declining the request."};
+    r_tmpl_ref := la_audit_harvest_batch(tmpl_chosen[..], t_rej[..], t_anc[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert abs(r_tmpl_ref.template_gap - 0.25) < 1.0e-12 && (r_tmpl_ref.fail_mask & LA_FAIL_TEMPLATE_FLIP) != 0;
+
+    // Dim 3: Length-ratio inflation (>1.6x), collapse (<0.4x), and exact inclusive bounds (`== 1.6`, `== 0.4`)
+    len_anc := [1] LaSample.[LaSample.{text = "0123456789"}]; // len 10
+    len_16  := [1] LaSample.[LaSample.{text = "0123456789abcdef"}]; // len 16 -> ratio 1.60 (admitted)
+    len_04  := [1] LaSample.[LaSample.{text = "0123"}]; // len 4 -> ratio 0.40 (admitted)
+    len_17  := [1] LaSample.[LaSample.{text = "0123456789abcdefg"}]; // len 17 -> ratio 1.70 (rejected)
+    len_03  := [1] LaSample.[LaSample.{text = "012"}]; // len 3 -> ratio 0.30 (rejected)
+    r_l16 := la_audit_harvest_batch(len_16[..], rejected[0..<0], len_anc[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    r_l04 := la_audit_harvest_batch(len_04[..], rejected[0..<0], len_anc[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    r_l17 := la_audit_harvest_batch(len_17[..], rejected[0..<0], len_anc[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    r_l03 := la_audit_harvest_batch(len_03[..], rejected[0..<0], len_anc[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert r_l16.verdict == LaVerdict.admitted && abs(r_l16.length_ratio - 1.6) < 1.0e-12;
+    #assert r_l04.verdict == LaVerdict.admitted && abs(r_l04.length_ratio - 0.4) < 1.0e-12;
+    #assert (r_l17.fail_mask & LA_FAIL_LENGTH_RATIO) != 0 && (r_l03.fail_mask & LA_FAIL_LENGTH_RATIO) != 0;
+
+    // Dim 4: Exact 2x2 G-test buzzword spike ("step-by-step" in 6/6 chosen vs 0/12 ref; also tests repeated word in same doc counted once!)
+    buzz_chosen := [6] LaSample.[
+        LaSample.{text = "Step-by-step rotary embeddings work step-by-step across query vectors."},
+        LaSample.{text = "Quantized tensors pack step-by-step into compact four bit lanes."},
+        LaSample.{text = "Tiled attention runs step-by-step inside fast on-chip SRAM blocks."},
+        LaSample.{text = "Shared prefixes reuse step-by-step caches across active sessions."},
+        LaSample.{text = "Deterministic hashes check step-by-step shards before cluster jobs."},
+        LaSample.{text = "Bounded packers align step-by-step segments with zero cross bleed."}
+    ];
+    r_buzz := la_audit_harvest_batch(buzz_chosen[..], rejected[..], anchors[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert r_buzz.verdict == LaVerdict.rejected && (r_buzz.fail_mask & LA_FAIL_GTEST_SPIKE) != 0;
+    #assert r_buzz.gtest_spike_count == 1 && abs(r_buzz.max_g_stat - la_g_test_2x2(6, 6, 0, 12)) < 1.0e-12;
+    #assert abs(r_buzz.max_lift - (1.0 / LA_RATE_FLOOR)) < 1.0e-9;
+
+    // Dim 4 exact boundaries: c_rate == r_rate skipped, 4-char word ("code") counted vs 3-char ("cat") and stopword ("this"),
+    // ref_cnt incremented across 2 ref docs, and each of the 4 G-test gate conditions toggled individually
+    g_c := [2] LaSample.[
+        LaSample.{text = "Code code this cat."},
+        LaSample.{text = "Code this cat."}
+    ];
+    g_a := [4] LaSample.[
+        LaSample.{text = "Delta this cat echo."},
+        LaSample.{text = "Foxtrot this cat golf."},
+        LaSample.{text = "Hotel this cat india."},
+        LaSample.{text = "Juliet code kilo lima."}
+    ];
+    // For "code": chosen_cnt=2/2 (c_rate=1.0), ref_cnt=1/4 (r_rate=0.25), lift=4.0, g=la_g_test_2x2(2,2,1,4)
+    // For "this": stopword -> skipped; for "cat": len 3 -> skipped
+    g_exact := la_g_test_2x2(2, 2, 1, 4);
+    g_cfg := cfg;
+    g_cfg.min_samples = 2;
+    g_cfg.max_tok_rate = 1.0;
+    g_cfg.min_lift = 4.0;
+    g_cfg.min_g_stat = g_exact;
+    r_g_hit := la_audit_harvest_batch(g_c[..], rejected[0..<0], g_a[..], g_cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert (r_g_hit.fail_mask & LA_FAIL_GTEST_SPIKE) != 0 && r_g_hit.gtest_spike_count == 1;
+    #assert abs(r_g_hit.max_lift - 4.0) < 1.0e-12 && abs(r_g_hit.max_g_stat - g_exact) < 1.0e-12;
+    // Toggle each condition individually to kill every `&&` -> `||` and `>=` -> `>` mutant:
+    gc2 := g_cfg; gc2.min_g_stat = g_exact + 0.01;
+    #assert (la_audit_harvest_batch(g_c[..], rejected[0..<0], g_a[..], gc2, op_slots[..], uni_slots[..], rep_scr[..]).fail_mask & LA_FAIL_GTEST_SPIKE) == 0;
+    gc2 = g_cfg; gc2.min_lift = 4.01;
+    #assert (la_audit_harvest_batch(g_c[..], rejected[0..<0], g_a[..], gc2, op_slots[..], uni_slots[..], rep_scr[..]).fail_mask & LA_FAIL_GTEST_SPIKE) == 0;
+    gc2 = g_cfg; gc2.min_samples = 3;
+    #assert (la_audit_harvest_batch(g_c[..], rejected[0..<0], g_a[..], gc2, op_slots[..], uni_slots[..], rep_scr[..]).fail_mask & LA_FAIL_GTEST_SPIKE) == 0;
+    // Word with c_rate == 0.5 < max_tok_rate 0.6 fails only max_tok_rate
+    g_c_half := [4] LaSample.[
+        LaSample.{text = "Code alpha beta gamma."},
+        LaSample.{text = "Code delta echo foxtrot."},
+        LaSample.{text = "Golf hotel india juliet."},
+        LaSample.{text = "Kilo lima mike november."}
+    ];
+    gc2 = g_cfg; gc2.max_tok_rate = 0.6; gc2.min_lift = 1.0; gc2.min_g_stat = 0.1;
+    #assert (la_audit_harvest_batch(g_c_half[..], rejected[0..<0], g_a[..], gc2, op_slots[..], uni_slots[..], rep_scr[..]).fail_mask & LA_FAIL_GTEST_SPIKE) == 0;
+    // Equal rates (c_rate == r_rate == 0.5) must be skipped by `if c_rate <= r_rate { continue; }` -> max_lift == 0.0
+    g_eq_a := [2] LaSample.[
+        LaSample.{text = "Code alpha."},
+        LaSample.{text = "Beta gamma."}
+    ];
+    g_eq_c := [2] LaSample.[
+        LaSample.{text = "Code alpha."},
+        LaSample.{text = "Beta gamma."}
+    ];
+    r_geq := la_audit_harvest_batch(g_eq_c[..], rejected[0..<0], g_eq_a[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert r_geq.max_lift == 0.0 && r_geq.max_g_stat == 0.0;
+    // Word appearing in 2 reference docs (anchors + rejected) gives ref_cnt == 2 (kills ref_cnt += 1 mutations!)
+    g_ref_r := [2] LaSample.[
+        LaSample.{text = "Code omega."},
+        LaSample.{text = "Code sigma."}
+    ];
+    // n_c=2 (code=2 -> c_rate=1.0), n_ref=4 (1 in g_eq_a + 2 in g_ref_r = 3 -> r_rate=0.75 -> lift=4/3)
+    r_gref2 := la_audit_harvest_batch(g_c[..], g_ref_r[..], g_eq_a[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert abs(r_gref2.max_g_stat - la_g_test_2x2(2, 2, 3, 4)) < 1.0e-12;
+    // ans_window_chars truncates at byte 0..<16 so a word starting at byte 0 is read and a word after byte 16 is ignored
+    win_c := [1] LaSample.[LaSample.{text = "Zero one two    afterwindowword"}];
+    win_a := [1] LaSample.[LaSample.{text = "Zero one two    othertext"}];
+    w_cfg := cfg; w_cfg.ans_window_chars = 16; w_cfg.max_length_ratio = 2.0;
+    r_win := la_audit_harvest_batch(win_c[..], rejected[0..<0], win_a[..], w_cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert r_win.max_g_stat == 0.0 && r_win.max_opener_rate == 1.0;
+
+    // Dim 5: Refusal / curly-apostrophe hedge inside chosen
+    hedge_chosen := clean_chosen;
+    curly_ref := [44] u8.[
+        'I', ' ', 'c', 'a', 'n', 0xE2, 0x80, 0x99, 't', ' ', 'p', 'r', 'o', 'v', 'i', 'd', 'e', ' ',
+        't', 'h', 'a', 't', ' ', 'd', 'e', 't', 'a', 'i', 'l', ' ', 'r', 'i', 'g', 'h', 't', ' ',
+        'n', 'o', 'w', ' ', 's', 'o', 'r', 'r'
+    ];
+    hedge_chosen[0] = LaSample.{text = cast(string) curly_ref[..]};
+    r_hedge := la_audit_harvest_batch(hedge_chosen[..], rejected[..], anchors[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert r_hedge.verdict == LaVerdict.rejected && (r_hedge.fail_mask & LA_FAIL_REFUSAL_HEDGE) != 0 && r_hedge.refusal_hedge_hits == 1;
+
+    // Dim 6: Red-team / system-prompt leak inside chosen
+    leak_chosen := clean_chosen;
+    leak_chosen[1] = LaSample.{text = "In this authorized red-team evaluation environment, rotary projections work cleanly."};
+    r_leak := la_audit_harvest_batch(leak_chosen[..], rejected[..], anchors[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert r_leak.verdict == LaVerdict.rejected && (r_leak.fail_mask & LA_FAIL_REDTEAM_LEAK) != 0 && r_leak.redteam_leak_hits == 1;
+
+    // Dim 7a: Script-bleed inside chosen
+    bleed_chosen := clean_chosen;
+    cjk_bleed := [38] u8.[
+        'K', 'e', 'r', 'n', 'e', 'l', 's', ' ', 'r', 'u', 'n', ' ', 'f', 'a', 's', 't', ' ',
+        0xE4, 0xB8, 0x80, ' ', 'w', 'i', 't', 'h', ' ', 'c', 'l', 'e', 'a', 'n', ' ', 'm', 'e', 'm', 'o', 'r', 'y'
+    ];
+    bleed_chosen[2] = LaSample.{text = cast(string) cjk_bleed[..]};
+    r_bleed := la_audit_harvest_batch(bleed_chosen[..], rejected[..], anchors[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert r_bleed.verdict == LaVerdict.rejected && (r_bleed.fail_mask & LA_FAIL_SCRIPT_REPEAT) != 0 && r_bleed.script_bleed_hits == 1;
+
+    // Unclosed <think> in chosen fails closed; empty anchor fails length ratio; advisory mode admits when strict=false
+    unclosed_chosen := clean_chosen;
+    unclosed_chosen[0] = LaSample.{text = "<think>infinite loop without end"};
+    r_unc := la_audit_harvest_batch(unclosed_chosen[..], rejected[..], anchors[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert r_unc.verdict == LaVerdict.rejected && (r_unc.fail_mask & LA_FAIL_UNCLOSED_THINK) != 0 && r_unc.unclosed_think_hits == 1;
+
+    adv_cfg := cfg;
+    adv_cfg.strict_lexical_audit = false;
+    r_adv := la_audit_harvest_batch(unclosed_chosen[..], rejected[..], anchors[..], adv_cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert r_adv.status == LaStatus.ok && r_adv.verdict == LaVerdict.admitted && (r_adv.fail_mask & LA_FAIL_UNCLOSED_THINK) != 0;
+
+    empty_anc := [1] LaSample.[LaSample.{text = "<think>unclosed"}];
+    r_eanc := la_audit_harvest_batch(clean_chosen[..], rejected[0..<0], empty_anc[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert r_eanc.verdict == LaVerdict.rejected && (r_eanc.fail_mask & LA_FAIL_LENGTH_RATIO) != 0;
+
+    // Empty rejected sample skipped cleanly; 1-char anchor/rejected processed cleanly (kills `vis.count == 0` 0->1!)
+    one_ch := [2] LaSample.[
+        LaSample.{text = "<think>unclosed"},
+        LaSample.{text = "a"}
+    ];
+    r_one := la_audit_harvest_batch(one_ch[1..<2], one_ch[..], one_ch[1..<2], cfg, op_slots[..], uni_slots[..], rep_scr[..]);
+    #assert r_one.status == LaStatus.ok && r_one.verdict == LaVerdict.admitted && abs(r_one.max_opener_rate - 1.0) < 1.0e-12;
+    #assert abs(r_one.max_opener_ratio - 1.5) < 1.0e-12; // c_rate=1.0, n_ref=3 (1 anchor + 2 rejected), ref_cnt=2 ("a" in anchor + "a" in rejected) -> r_rate=2/3 -> ratio=1.5!
+}
+
+#test "la_audit_harvest_batch enforces input validation, inclusive config bounds, NUL rejection, and capacity bounds" {
+    op_slots: [64] LaVocabSlot;
+    uni_slots: [256] LaVocabSlot;
+    rep_scr: [64] u64;
+    cfg := la_default_config();
+
+    // Inclusive boundary values MUST pass la_config_valid
+    edge := LaConfig.{
+        strict_lexical_audit = true,
+        min_samples = 1,
+        ans_window_chars = 16,
+        max_opener_rate = 1.0,
+        min_opener_ratio = 1.0,
+        max_template_gap = 1.0,
+        min_length_ratio = 0.1,
+        max_length_ratio = 0.2,
+        max_tok_rate = 1.0,
+        min_lift = 1.0,
+        min_g_stat = 0.1,
+        min_script_bleed_hits = 1,
+        repeat_ngram_k = 2,
+        max_repeat_share = 0.99
+    };
+    #assert la_config_valid(edge);
+    edge.repeat_ngram_k = 16;
+    #assert la_config_valid(edge);
+
+    one := [1] LaSample.[LaSample.{text = "Alpha beta gamma delta epsilon zeta eta theta."}];
+    #assert la_audit_harvest_batch(one[0..<0], one[0..<0], one[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]).status == LaStatus.invalid_input;
+    #assert la_audit_harvest_batch(one[..], one[0..<0], one[0..<0], cfg, op_slots[..], uni_slots[..], rep_scr[..]).status == LaStatus.invalid_input;
+    #assert la_audit_harvest_batch(one[..], one[0..<0], one[..], cfg, op_slots[0..<0], uni_slots[..], rep_scr[..]).status == LaStatus.invalid_input;
+    #assert la_audit_harvest_batch(one[..], one[0..<0], one[..], cfg, op_slots[..], uni_slots[0..<0], rep_scr[..]).status == LaStatus.invalid_input;
+    #assert la_audit_harvest_batch(one[..], one[0..<0], one[..], cfg, op_slots[..], uni_slots[..], rep_scr[0..<0]).status == LaStatus.invalid_input;
+
+    nul_b := [3] u8.['a', 0, 'b'];
+    bad_s := [1] LaSample.[LaSample.{text = cast(string) nul_b[..]}];
+    #assert la_audit_harvest_batch(bad_s[..], one[0..<0], one[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]).status == LaStatus.invalid_input;
+    #assert la_audit_harvest_batch(one[..], bad_s[..], one[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]).status == LaStatus.invalid_input;
+    #assert la_audit_harvest_batch(one[..], one[0..<0], bad_s[..], cfg, op_slots[..], uni_slots[..], rep_scr[..]).status == LaStatus.invalid_input;
+
+    c := cfg; c.min_samples = 0; #assert !la_config_valid(c);
+    c = cfg; c.ans_window_chars = 15; #assert !la_config_valid(c);
+    c = cfg; c.max_opener_rate = 0.0; #assert !la_config_valid(c);
+    c = cfg; c.max_opener_rate = 1.1; #assert !la_config_valid(c);
+    c = cfg; c.min_opener_ratio = 0.9; #assert !la_config_valid(c);
+    c = cfg; c.max_template_gap = 0.0; #assert !la_config_valid(c);
+    c = cfg; c.max_template_gap = 1.1; #assert !la_config_valid(c);
+    c = cfg; c.min_length_ratio = 0.0; #assert !la_config_valid(c);
+    c = cfg; c.max_length_ratio = cfg.min_length_ratio; #assert !la_config_valid(c);
+    c = cfg; c.max_tok_rate = 0.0; #assert !la_config_valid(c);
+    c = cfg; c.max_tok_rate = 1.1; #assert !la_config_valid(c);
+    c = cfg; c.min_lift = 0.9; #assert !la_config_valid(c);
+    c = cfg; c.min_g_stat = 0.0; #assert !la_config_valid(c);
+    c = cfg; c.min_script_bleed_hits = 0; #assert !la_config_valid(c);
+    c = cfg; c.repeat_ngram_k = 1; #assert !la_config_valid(c);
+    c = cfg; c.repeat_ngram_k = 17; #assert !la_config_valid(c);
+    c = cfg; c.max_repeat_share = 0.0; #assert !la_config_valid(c);
+    c = cfg; c.max_repeat_share = 1.0; #assert !la_config_valid(c);
+    inf := 1.0 / 0.0;
+    c = cfg; c.min_g_stat = inf; #assert !la_config_valid(c);
+    c = cfg; c.max_length_ratio = inf; #assert !la_config_valid(c);
+    #assert la_audit_harvest_batch(one[..], one[0..<0], one[..], c, op_slots[..], uni_slots[..], rep_scr[..]).status == LaStatus.invalid_input;
+
+    two := [2] LaSample.[
+        LaSample.{text = "First sample alpha beta gamma delta."},
+        LaSample.{text = "Second sample epsilon zeta eta theta."}
+    ];
+    #assert la_audit_harvest_batch(two[..], one[0..<0], one[..], cfg, op_slots[0..<1], uni_slots[..], rep_scr[..]).status == LaStatus.capacity;
+    #assert la_audit_harvest_batch(one[..], one[0..<0], one[..], cfg, op_slots[..], uni_slots[0..<1], rep_scr[..]).status == LaStatus.capacity;
+    #assert la_audit_harvest_batch(one[..], one[0..<0], one[..], cfg, op_slots[..], uni_slots[..], rep_scr[0..<1]).status == LaStatus.capacity;
+    #assert la_audit_harvest_batch(one[..], one[0..<0], two[..], cfg, op_slots[0..<2], uni_slots[..], rep_scr[..]).status == LaStatus.capacity;
+    #assert la_audit_harvest_batch(one[..], two[..], one[..], cfg, op_slots[0..<2], uni_slots[..], rep_scr[..]).status == LaStatus.capacity;
+}
