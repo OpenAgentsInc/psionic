@@ -465,7 +465,9 @@ VpExecLeg :: struct {
   verdict: Kept(8);
   payee: Kept(8);
   leg: int;
+  stage_idx: int;
   amount_sat: int;
+  amount_msat: int;
   utc_day: int;
   net: int;
   state: VpExecState;
@@ -486,6 +488,10 @@ VpExecLedger :: struct {
   released_sat: int;
   withheld_sat: int;
   settled_real_sat: int;
+  held_msat: int;
+  released_msat: int;
+  withheld_msat: int;
+  settled_real_msat: int;
 }
 
 VpExecStep :: struct {
@@ -1275,4 +1281,429 @@ VPT_P :: "1111111111111111111111111111111111111111111111111111111111111111";
     ll = st.ledger;
   }
   #assert vp_exec_admit_author_leg(ll, unb, VPT_A, VPT_B, VPT_F, ES_VERDICT_EXACT_REPLAY, 750, 200, 1, 500, 20778, "2026-11-21", "regtest").code == ES_REFUSE_BAD_INPUT;
+}
+
+// ---- N-Leg Pooled Pipeline Escrow & Settlement (openagents.pooled.split-settle.v1, #14556) ----
+
+VpPooledPayees :: struct {
+  stage_pubkeys: [ES_MAX_STAGES] string;
+  coordinator_pubkey: string;
+  validator_pubkey: string;
+  author_pubkey: string;
+}
+
+VpPooledSplitOut :: struct {
+  code: int;
+  buyer_code: int;
+  required_deposit_msat: int;
+  plan: EsSplitPlan;
+  released_legs: int;
+  withheld_legs: int;
+  held_legs: int;
+  duplicate_legs: int;
+  released_msat: int;
+  withheld_msat: int;
+  held_msat: int;
+  ledger: VpExecLedger;
+}
+
+vp_exec_find_stage_leg :: (l: VpExecLedger, receipt_digest: string, leg: int, stage_idx: int) -> int #effects(all) {
+  k := kept64(receipt_digest);
+  for i: 0..<l.n_legs {
+    if l.legs[i].leg == leg && l.legs[i].stage_idx == stage_idx && kept_same(l.legs[i].receipt, k) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+// Admits one leg of an N-leg pooled pipeline job keyed by (receipt_digest, leg, stage_idx).
+// Amounts are exact integer msat; daily sat caps use ceiling division (amount_msat + 999) / 1000
+// so sub-satoshi legs never bypass daily spend caps.
+vp_exec_admit_pooled_leg :: (
+  l: VpExecLedger,
+  pol: VpExecPolicy,
+  receipt_digest: string,
+  verdict_digest: string,
+  payee_pubkey: string,
+  leg: int,
+  stage_idx: int,
+  es_verdict: int,
+  amount_msat: int,
+  utc_day: int,
+  period_id: string,
+  network: string
+) -> VpExecStep #export_c #effects(all) {
+  bad := VpExecStep.{code = ES_REFUSE_BAD_INPUT, ledger = l};
+  if !exw_hex(pol.owner_policy_digest, 64) || !exw_hex(receipt_digest, 64) || !exw_hex(verdict_digest, 64) || !exw_hex(payee_pubkey, 64) || !exw_period_ok(period_id) {
+    return bad;
+  }
+  net := vp_net_code(network);
+  if net < 0 || amount_msat <= 0 || amount_msat > EXW_INT_MAX || utc_day <= 0 { return bad; } // mutant: equivalent — es_admit_pooled_leg also rejects cap_sat == 0 and utc_day == 0
+  cap_sat := (amount_msat + 999) / 1000;
+  if vp_exec_find_stage_leg(l, receipt_digest, leg, stage_idx) >= 0 {
+    return VpExecStep.{code = ES_REFUSE_DUPLICATE, ledger = l};
+  }
+  if l.n_legs >= VP_EXEC_MAX_LEGS { return bad; }
+
+  cur: [1] VpExecLedger;
+  cur[0] = vp_exec_roll(l, utc_day);
+  st := EsPeriodState.{
+    utc_day = cur[0].utc_day,
+    global_spent_sat = cur[0].global_spent_sat,
+    pubkey_spent_sat = vp_exec_pubkey_spent(cur[0], payee_pubkey)
+  };
+  req := EsPooledLegRequest.{
+    leg = leg,
+    stage_idx = stage_idx,
+    verdict = es_verdict,
+    amount_sat = cap_sat,
+    utc_day = utc_day,
+    already_paid_leg = false
+  };
+  eff := pol.es;
+  if net == 0 && !pol.mainnet_armed { eff.owner_armed = false; }
+  decision := es_admit_pooled_leg(eff, st, req);
+  if decision == ES_REFUSE_BAD_INPUT { return bad; }
+
+  whole_sat := amount_msat / 1000;
+  row := VpExecLeg.{
+    receipt = kept64(receipt_digest),
+    verdict = kept64(verdict_digest),
+    payee = kept64(payee_pubkey),
+    leg = leg,
+    stage_idx = stage_idx,
+    amount_sat = whole_sat,
+    amount_msat = amount_msat,
+    utc_day = cur[0].utc_day,
+    net = net
+  };
+
+  if decision == ES_WITHHOLD_FAILED {
+    row.state = VpExecState.withheld;
+    cur[0].legs[cur[0].n_legs] = row;
+    cur[0].n_legs += 1;
+    cur[0].withheld_sat += whole_sat;
+    cur[0].withheld_msat += amount_msat;
+    return VpExecStep.{code = decision, state = VpExecState.withheld, ledger = cur[0]};
+  }
+  if decision == ES_HOLD_OWNER {
+    row.state = VpExecState.held_for_owner;
+    cur[0].legs[cur[0].n_legs] = row;
+    cur[0].n_legs += 1;
+    cur[0].held_sat += whole_sat;
+    cur[0].held_msat += amount_msat;
+    return VpExecStep.{code = decision, state = VpExecState.held_for_owner, ledger = cur[0]};
+  }
+  if !vp_exec_add_key_spend(cur[..], payee_pubkey, cap_sat) { return bad; }
+  row.state = VpExecState.released;
+  cur[0].legs[cur[0].n_legs] = row;
+  cur[0].n_legs += 1;
+  cur[0].global_spent_sat += cap_sat;
+  cur[0].released_sat += whole_sat;
+  cur[0].released_msat += amount_msat;
+  return VpExecStep.{code = ES_RELEASE, state = VpExecState.released, ledger = cur[0]};
+}
+
+// Records wallet execution outcome against a released N-leg pooled leg keyed by
+// (receipt_digest, leg, stage_idx). Truthful real_bitcoin_moved strictly enforced.
+vp_exec_record_pooled_settlement :: (
+  l: VpExecLedger,
+  pol: VpExecPolicy,
+  receipt_digest: string,
+  leg: int,
+  stage_idx: int,
+  real_bitcoin_moved: bool,
+  settled_at: int,
+  commitment: string,
+  period_id: string
+) -> VpExecStep #export_c #effects(all) {
+  bad := VpExecStep.{code = ES_REFUSE_BAD_INPUT, ledger = l};
+  if !exw_hex(pol.owner_policy_digest, 64) || !exw_hex(receipt_digest, 64) || !exw_period_ok(period_id) {
+    return bad;
+  }
+  idx := vp_exec_find_stage_leg(l, receipt_digest, leg, stage_idx);
+  if idx < 0 || l.legs[idx].state != VpExecState.released { return bad; }
+  row := l.legs[idx];
+  has_commit := exw_hex_nonzero(commitment);
+  if !es_receipt_truthful(real_bitcoin_moved, row.amount_msat, has_commit) { return bad; }
+  if real_bitcoin_moved && settled_at <= 0 { return bad; }
+  if !real_bitcoin_moved && (settled_at != 0 || commitment.count != 0) { return bad; }
+  cur := l;
+  if real_bitcoin_moved {
+    cur.legs[idx].state = VpExecState.settled;
+    cur.legs[idx].real_bitcoin_moved = true;
+    cur.legs[idx].settled_at = settled_at;
+    cur.legs[idx].commitment = kept64(commitment);
+    cur.settled_real_sat += row.amount_sat;
+    cur.settled_real_msat += row.amount_msat;
+  }
+  return VpExecStep.{code = ES_RELEASE, state = cur.legs[idx].state, ledger = cur};
+}
+
+vp_pooled_tally :: (out: [] VpPooledSplitOut, step: VpExecStep, amount_msat: int) -> bool #effects(all) {
+  if step.code == ES_REFUSE_BAD_INPUT { return false; }
+  out[0].ledger = step.ledger;
+  if step.code == ES_RELEASE {
+    out[0].released_legs += 1;
+    out[0].released_msat += amount_msat;
+  } else if step.code == ES_WITHHOLD_FAILED {
+    out[0].withheld_legs += 1;
+    out[0].withheld_msat += amount_msat;
+  } else if step.code == ES_HOLD_OWNER {
+    out[0].held_legs += 1;
+    out[0].held_msat += amount_msat;
+  } else {
+    out[0].duplicate_legs += 1;
+  }
+  return true;
+}
+
+// Admits a complete N-leg pooled pipeline split (worker stages 0..k-1 + coordinator +
+// validator + Surgical LoRA author) gated by buyer standing/deposit and audit verdict.
+vp_exec_admit_pooled_split :: (
+  l: VpExecLedger,
+  pol: VpExecPolicy,
+  receipt_digest: string,
+  verdict_digest: string,
+  spec: EsSplitSpec,
+  payees: VpPooledPayees,
+  standing: EsBuyerStanding,
+  admission_deposit_msat: int,
+  estimated_prompt_msat: int,
+  attached_deposit_msat: int,
+  es_verdict: int,
+  utc_day: int,
+  period_id: string,
+  network: string
+) -> VpPooledSplitOut #export_c #effects(all) {
+  buyer := es_admit_buyer(standing, admission_deposit_msat, estimated_prompt_msat, attached_deposit_msat);
+  if buyer.code != ES_BUYER_ADMIT_WARM && buyer.code != ES_BUYER_ADMIT_DEPOSIT {
+    return VpPooledSplitOut.{
+      code = ES_REFUSE_BAD_INPUT,
+      buyer_code = buyer.code,
+      required_deposit_msat = buyer.required_deposit_msat,
+      ledger = l
+    };
+  }
+  plan := es_compute_pooled_split(spec);
+  if plan.code != ES_RELEASE {
+    return VpPooledSplitOut.{
+      code = ES_REFUSE_BAD_INPUT,
+      buyer_code = buyer.code,
+      required_deposit_msat = buyer.required_deposit_msat,
+      plan = plan,
+      ledger = l
+    };
+  }
+  out: [1] VpPooledSplitOut;
+  out[0] = VpPooledSplitOut.{
+    code = ES_RELEASE,
+    buyer_code = buyer.code,
+    required_deposit_msat = buyer.required_deposit_msat,
+    plan = plan,
+    ledger = l
+  };
+  for i: 0..<plan.n_stages {
+    amt := plan.stage_worker_msat[i];
+    if amt > 0 {
+      st := vp_exec_admit_pooled_leg(out[0].ledger, pol, receipt_digest, verdict_digest, payees.stage_pubkeys[i], ES_LEG_WORKER, i, es_verdict, amt, utc_day, period_id, network);
+      if !vp_pooled_tally(out[..], st, amt) {
+        return VpPooledSplitOut.{code = ES_REFUSE_BAD_INPUT, buyer_code = buyer.code, required_deposit_msat = buyer.required_deposit_msat, plan = plan, ledger = l};
+      }
+    }
+  }
+  if plan.coordinator_ingress_msat > 0 {
+    st := vp_exec_admit_pooled_leg(out[0].ledger, pol, receipt_digest, verdict_digest, payees.coordinator_pubkey, ES_LEG_COORDINATOR, 0, es_verdict, plan.coordinator_ingress_msat, utc_day, period_id, network);
+    if !vp_pooled_tally(out[..], st, plan.coordinator_ingress_msat) {
+      return VpPooledSplitOut.{code = ES_REFUSE_BAD_INPUT, buyer_code = buyer.code, required_deposit_msat = buyer.required_deposit_msat, plan = plan, ledger = l};
+    }
+  }
+  if plan.validator_pool_msat > 0 {
+    st := vp_exec_admit_pooled_leg(out[0].ledger, pol, receipt_digest, verdict_digest, payees.validator_pubkey, ES_LEG_VALIDATOR, 0, es_verdict, plan.validator_pool_msat, utc_day, period_id, network);
+    if !vp_pooled_tally(out[..], st, plan.validator_pool_msat) {
+      return VpPooledSplitOut.{code = ES_REFUSE_BAD_INPUT, buyer_code = buyer.code, required_deposit_msat = buyer.required_deposit_msat, plan = plan, ledger = l};
+    }
+  }
+  if plan.lora_author_royalty_msat > 0 {
+    st := vp_exec_admit_pooled_leg(out[0].ledger, pol, receipt_digest, verdict_digest, payees.author_pubkey, ES_LEG_AUTHOR, 0, es_verdict, plan.lora_author_royalty_msat, utc_day, period_id, network);
+    if !vp_pooled_tally(out[..], st, plan.lora_author_royalty_msat) {
+      return VpPooledSplitOut.{code = ES_REFUSE_BAD_INPUT, buyer_code = buyer.code, required_deposit_msat = buyer.required_deposit_msat, plan = plan, ledger = l};
+    }
+  }
+  return out[0];
+}
+
+#test "N-leg pooled pipeline escrow: 3-stage split + coord + validator + author, strike withholding, standing & settlement (#14556)" {
+  pol := VpExecPolicy.{
+    es = EsPolicy.{owner_armed = true, per_payout_cap_sat = 1000, per_pubkey_daily_cap_sat = 2000, global_daily_cap_sat = 5000},
+    mainnet_armed = false,
+    owner_policy_digest = VPT_P
+  };
+  spec := EsSplitSpec.{
+    total_bill_msat = 100000,
+    n_stages = 3,
+    coordinator_ingress_msat = 5000,
+    validator_pool_msat = 10000,
+    lora_author_royalty_msat = 5000,
+    max_royalty_bps = 500
+  };
+  spec.stage_weight_bytes[0] = 300; spec.stage_kv_bytes[0] = 200;
+  spec.stage_weight_bytes[1] = 200; spec.stage_kv_bytes[1] = 100;
+  spec.stage_weight_bytes[2] = 100; spec.stage_kv_bytes[2] = 100;
+
+  payees := VpPooledPayees.{
+    coordinator_pubkey = VPT_D,
+    validator_pubkey = VPT_E,
+    author_pubkey = VPT_F
+  };
+  payees.stage_pubkeys[0] = VPT_D;
+  payees.stage_pubkeys[1] = VPT_A;
+  payees.stage_pubkeys[2] = VPT_B;
+
+  warm := EsBuyerStanding.{settled_receipts = 3, unpaid_invoices = 0, unpaid_strikes = 0, has_verified_identity = true};
+  cold := EsBuyerStanding.{settled_receipts = 0, unpaid_invoices = 0, unpaid_strikes = 0, has_verified_identity = false};
+
+  // Cold buyer without deposit refused cleanly
+  no_dep := vp_exec_admit_pooled_split(VpExecLedger.{}, pol, VPT_A, VPT_B, spec, payees, cold, 5000, 1000, 0, ES_VERDICT_PA_PASS, 20778, "2026-11-21", "regtest");
+  #assert no_dep.code == ES_REFUSE_BAD_INPUT && no_dep.buyer_code == ES_BUYER_REQUIRE_DEPOSIT && no_dep.required_deposit_msat == 5000 && no_dep.ledger.n_legs == 0;
+
+  // Cold buyer WITH sufficient deposit succeeds
+  with_dep := vp_exec_admit_pooled_split(VpExecLedger.{}, pol, VPT_A, VPT_B, spec, payees, cold, 5000, 1000, 5000, ES_VERDICT_PA_PASS, 20778, "2026-11-21", "regtest");
+  #assert with_dep.code == ES_RELEASE && with_dep.buyer_code == ES_BUYER_ADMIT_DEPOSIT && with_dep.required_deposit_msat == 5000;
+  #assert with_dep.released_legs == 6 && with_dep.released_msat == 100000;
+
+  // Warm buyer skips deposit and releases all 6 legs with exact msat conservation (40000+24000+16000+5000+10000+5000 == 100000)
+  ok := vp_exec_admit_pooled_split(VpExecLedger.{}, pol, VPT_A, VPT_B, spec, payees, warm, 5000, 1000, 0, ES_VERDICT_PA_PASS, 20778, "2026-11-21", "regtest");
+  #assert ok.code == ES_RELEASE && ok.buyer_code == ES_BUYER_ADMIT_WARM && ok.required_deposit_msat == 0;
+  #assert ok.released_legs == 6 && ok.withheld_legs == 0 && ok.held_legs == 0 && ok.duplicate_legs == 0;
+  #assert ok.released_msat == 100000 && ok.ledger.released_msat == 100000 && ok.ledger.released_sat == 100 && ok.ledger.n_legs == 6;
+  #assert ok.ledger.legs[0].stage_idx == 0 && ok.ledger.legs[1].stage_idx == 1 && ok.ledger.legs[2].stage_idx == 2;
+  #assert ok.ledger.legs[0].amount_msat == 40000 && ok.ledger.legs[1].amount_msat == 24000 && ok.ledger.legs[2].amount_msat == 16000;
+  #assert ok.ledger.legs[3].leg == ES_LEG_COORDINATOR && ok.ledger.legs[4].leg == ES_LEG_VALIDATOR && ok.ledger.legs[5].leg == ES_LEG_AUTHOR;
+
+  // Duplicate delivery for same receipt refuses all 6 legs with zero double-spend!
+  dup := vp_exec_admit_pooled_split(ok.ledger, pol, VPT_A, VPT_B, spec, payees, warm, 5000, 1000, 0, ES_VERDICT_PA_PASS, 20778, "2026-11-21", "regtest");
+  #assert dup.code == ES_RELEASE && dup.duplicate_legs == 6 && dup.released_legs == 0 && dup.ledger.released_msat == 100000;
+
+  // PA_VERDICT_STRIKE: withholds all 3 worker stages + coordinator + author (90000 msat), STILL releases honest VALIDATOR (10000 msat)!
+  strike := vp_exec_admit_pooled_split(VpExecLedger.{}, pol, VPT_C, VPT_B, spec, payees, warm, 5000, 1000, 0, ES_VERDICT_PA_STRIKE, 20778, "2026-11-21", "regtest");
+  #assert strike.code == ES_RELEASE && strike.released_legs == 1 && strike.withheld_legs == 5;
+  #assert strike.released_msat == 10000 && strike.withheld_msat == 90000;
+  #assert strike.released_msat + strike.withheld_msat == spec.total_bill_msat;
+  #assert strike.ledger.released_msat == 10000 && strike.ledger.withheld_msat == 90000;
+  #assert strike.ledger.released_sat == 10 && strike.ledger.withheld_sat == 90;
+  #assert strike.ledger.n_legs == 6 && strike.ledger.legs[0].state == VpExecState.withheld;
+
+  // Mainnet lock holds all 6 legs on "bitcoin" when mainnet_armed == false
+  mn_hold := vp_exec_admit_pooled_split(VpExecLedger.{}, pol, VPT_A, VPT_B, spec, payees, warm, 5000, 1000, 0, ES_VERDICT_PA_PASS, 20778, "2026-11-21", "bitcoin");
+  #assert mn_hold.code == ES_RELEASE && mn_hold.held_legs == 6 && mn_hold.held_msat == 100000 && mn_hold.ledger.held_msat == 100000 && mn_hold.ledger.held_sat == 100;
+  #assert mn_hold.ledger.n_legs == 6 && mn_hold.ledger.legs[0].state == VpExecState.held_for_owner;
+
+  // 1-msat boundary on coordinator, validator, and author pools releases all 4 legs
+  spec_1msat := EsSplitSpec.{total_bill_msat = 10000, n_stages = 1, coordinator_ingress_msat = 1, validator_pool_msat = 1, lora_author_royalty_msat = 1, max_royalty_bps = 100};
+  spec_1msat.stage_weight_bytes[0] = 1;
+  r_1msat := vp_exec_admit_pooled_split(VpExecLedger.{}, pol, VPT_A, VPT_B, spec_1msat, payees, warm, 0, 0, 0, ES_VERDICT_PA_PASS, 20778, "2026-11-21", "regtest");
+  #assert r_1msat.code == ES_RELEASE && r_1msat.released_legs == 4 && r_1msat.released_msat == 10000;
+  pol_mn := pol; pol_mn.mainnet_armed = true;
+  mn_ok := vp_exec_admit_pooled_split(VpExecLedger.{}, pol_mn, VPT_A, VPT_B, spec, payees, warm, 5000, 1000, 0, ES_VERDICT_PA_PASS, 20778, "2026-11-21", "bitcoin");
+  #assert mn_ok.code == ES_RELEASE && mn_ok.released_legs == 6 && mn_ok.released_msat == 100000;
+
+  // Optional zero fixed pools skip zero-amount legs cleanly
+  spec_w_only := EsSplitSpec.{total_bill_msat = 5000, n_stages = 2};
+  spec_w_only.stage_weight_bytes[0] = 1; spec_w_only.stage_weight_bytes[1] = 1;
+  w_only := vp_exec_admit_pooled_split(VpExecLedger.{}, pol, VPT_A, VPT_B, spec_w_only, payees, warm, 0, 0, 0, ES_VERDICT_PA_PASS, 20778, "2026-11-21", "regtest");
+  #assert w_only.code == ES_RELEASE && w_only.released_legs == 2 && w_only.released_msat == 5000;
+  // Sub-satoshi stage (stage 1 gets 0 msat when bill = 1 msat, stage 0 gets dust = 1 msat) skips 0-msat stage cleanly
+  spec_1 := EsSplitSpec.{total_bill_msat = 1, n_stages = 2};
+  spec_1.stage_weight_bytes[0] = 1; spec_1.stage_weight_bytes[1] = 1;
+  s1_out := vp_exec_admit_pooled_split(VpExecLedger.{}, pol, VPT_A, VPT_B, spec_1, payees, warm, 0, 0, 0, ES_VERDICT_PA_PASS, 20778, "2026-11-21", "regtest");
+  #assert s1_out.code == ES_RELEASE && s1_out.released_legs == 1 && s1_out.released_msat == 1 && s1_out.ledger.global_spent_sat == 1;
+
+  // Record pooled settlement: dry-run, lying inputs refused, real movement settles per (receipt, leg, stage_idx)
+  s_dry := vp_exec_record_pooled_settlement(ok.ledger, pol, VPT_A, ES_LEG_WORKER, 1, false, 0, "", "2026-11-21");
+  #assert s_dry.code == ES_RELEASE && s_dry.state == VpExecState.released && s_dry.ledger.settled_real_msat == 0;
+  #assert vp_exec_record_pooled_settlement(ok.ledger, pol, VPT_A, ES_LEG_WORKER, 1, false, 1, "", "2026-11-21").code == ES_REFUSE_BAD_INPUT;
+  #assert vp_exec_record_pooled_settlement(ok.ledger, pol, VPT_A, ES_LEG_WORKER, 1, false, 0, VPT_P, "2026-11-21").code == ES_REFUSE_BAD_INPUT;
+  #assert vp_exec_record_pooled_settlement(ok.ledger, pol, VPT_A, ES_LEG_WORKER, 1, true, 1795200000, "", "2026-11-21").code == ES_REFUSE_BAD_INPUT;
+  #assert vp_exec_record_pooled_settlement(ok.ledger, pol, VPT_A, ES_LEG_WORKER, 1, true, 0, VPT_P, "2026-11-21").code == ES_REFUSE_BAD_INPUT;
+  #assert vp_exec_record_pooled_settlement(ok.ledger, VpExecPolicy.{owner_policy_digest = "bad"}, VPT_A, ES_LEG_WORKER, 1, true, 1795200000, VPT_P, "2026-11-21").code == ES_REFUSE_BAD_INPUT;
+  #assert vp_exec_record_pooled_settlement(ok.ledger, pol, "bad", ES_LEG_WORKER, 1, true, 1795200000, VPT_P, "2026-11-21").code == ES_REFUSE_BAD_INPUT;
+  #assert vp_exec_record_pooled_settlement(ok.ledger, pol, VPT_A, ES_LEG_WORKER, 1, true, 1795200000, VPT_P, "bad").code == ES_REFUSE_BAD_INPUT;
+  #assert vp_exec_record_pooled_settlement(ok.ledger, pol, VPT_A, ES_LEG_WORKER, 7, true, 1795200000, VPT_P, "2026-11-21").code == ES_REFUSE_BAD_INPUT;
+  #assert vp_exec_record_pooled_settlement(mn_hold.ledger, pol, VPT_A, ES_LEG_WORKER, 0, true, 1795200000, VPT_P, "2026-11-21").code == ES_REFUSE_BAD_INPUT;
+
+  s_r0 := vp_exec_record_pooled_settlement(ok.ledger, pol, VPT_A, ES_LEG_WORKER, 0, true, 1, VPT_P, "2026-11-21");
+  #assert s_r0.code == ES_RELEASE && s_r0.state == VpExecState.settled && s_r0.ledger.settled_real_msat == 40000 && s_r0.ledger.settled_real_sat == 40;
+  #assert s_r0.ledger.legs[0].real_bitcoin_moved && s_r0.ledger.legs[0].settled_at == 1 && kept_is(s_r0.ledger.legs[0].commitment, VPT_P);
+  // Re-settling already settled stage 0 refused; stage 1 still settles cleanly!
+  #assert vp_exec_record_pooled_settlement(s_r0.ledger, pol, VPT_A, ES_LEG_WORKER, 0, true, 2, VPT_P, "2026-11-21").code == ES_REFUSE_BAD_INPUT;
+  s_r1 := vp_exec_record_pooled_settlement(s_r0.ledger, pol, VPT_A, ES_LEG_WORKER, 1, true, 1795200005, VPT_P, "2026-11-21");
+  #assert s_r1.code == ES_RELEASE && s_r1.ledger.settled_real_msat == 64000 && s_r1.ledger.settled_real_sat == 64;
+
+  // Rollback on bad split spec or bad payee on any leg (worker, coordinator, validator, author)
+  bad_spec := spec; bad_spec.total_bill_msat = 0;
+  #assert vp_exec_admit_pooled_split(VpExecLedger.{}, pol, VPT_A, VPT_B, bad_spec, payees, warm, 0, 0, 0, ES_VERDICT_PA_PASS, 20778, "2026-11-21", "regtest").code == ES_REFUSE_BAD_INPUT;
+  bad_p := payees; bad_p.stage_pubkeys[1] = "bad";
+  r_bw := vp_exec_admit_pooled_split(VpExecLedger.{}, pol, VPT_A, VPT_B, spec, bad_p, warm, 0, 0, 0, ES_VERDICT_PA_PASS, 20778, "2026-11-21", "regtest");
+  #assert r_bw.code == ES_REFUSE_BAD_INPUT && r_bw.ledger.n_legs == 0;
+  bad_p = payees; bad_p.coordinator_pubkey = "bad";
+  r_bc := vp_exec_admit_pooled_split(VpExecLedger.{}, pol, VPT_A, VPT_B, spec, bad_p, warm, 0, 0, 0, ES_VERDICT_PA_PASS, 20778, "2026-11-21", "regtest");
+  #assert r_bc.code == ES_REFUSE_BAD_INPUT && r_bc.ledger.n_legs == 0;
+  bad_p = payees; bad_p.validator_pubkey = "bad";
+  r_bv := vp_exec_admit_pooled_split(VpExecLedger.{}, pol, VPT_A, VPT_B, spec, bad_p, warm, 0, 0, 0, ES_VERDICT_PA_PASS, 20778, "2026-11-21", "regtest");
+  #assert r_bv.code == ES_REFUSE_BAD_INPUT && r_bv.ledger.n_legs == 0;
+  bad_p = payees; bad_p.author_pubkey = "bad";
+  r_ba := vp_exec_admit_pooled_split(VpExecLedger.{}, pol, VPT_A, VPT_B, spec, bad_p, warm, 0, 0, 0, ES_VERDICT_PA_PASS, 20778, "2026-11-21", "regtest");
+  #assert r_ba.code == ES_REFUSE_BAD_INPUT && r_ba.ledger.n_legs == 0;
+
+  // Input validation & capacity bounds on vp_exec_admit_pooled_leg
+  unb := VpExecPolicy.{
+    es = EsPolicy.{owner_armed = true, per_payout_cap_sat = 0, per_pubkey_daily_cap_sat = 0, global_daily_cap_sat = 0},
+    mainnet_armed = true,
+    owner_policy_digest = VPT_P
+  };
+  e0: VpExecLedger;
+  #assert vp_exec_admit_pooled_leg(e0, VpExecPolicy.{owner_policy_digest = "bad"}, VPT_A, VPT_B, VPT_D, ES_LEG_WORKER, 0, ES_VERDICT_PA_PASS, 1000, 1, "2026-11-21", "regtest").code == ES_REFUSE_BAD_INPUT;
+  #assert vp_exec_admit_pooled_leg(e0, unb, "bad", VPT_B, VPT_D, ES_LEG_WORKER, 0, ES_VERDICT_PA_PASS, 1000, 1, "2026-11-21", "regtest").code == ES_REFUSE_BAD_INPUT;
+  #assert vp_exec_admit_pooled_leg(e0, unb, VPT_A, "bad", VPT_D, ES_LEG_WORKER, 0, ES_VERDICT_PA_PASS, 1000, 1, "2026-11-21", "regtest").code == ES_REFUSE_BAD_INPUT;
+  #assert vp_exec_admit_pooled_leg(e0, unb, VPT_A, VPT_B, "bad", ES_LEG_WORKER, 0, ES_VERDICT_PA_PASS, 1000, 1, "2026-11-21", "regtest").code == ES_REFUSE_BAD_INPUT;
+  #assert vp_exec_admit_pooled_leg(e0, unb, VPT_A, VPT_B, VPT_D, ES_LEG_WORKER, 0, ES_VERDICT_PA_PASS, 1000, 1, "bad", "regtest").code == ES_REFUSE_BAD_INPUT;
+  #assert vp_exec_admit_pooled_leg(e0, unb, VPT_A, VPT_B, VPT_D, ES_LEG_WORKER, 0, ES_VERDICT_PA_PASS, 1000, 1, "2026-11-21", "usdc").code == ES_REFUSE_BAD_INPUT;
+  #assert vp_exec_admit_pooled_leg(e0, unb, VPT_A, VPT_B, VPT_D, ES_LEG_WORKER, 0, ES_VERDICT_PA_PASS, 0, 1, "2026-11-21", "regtest").code == ES_REFUSE_BAD_INPUT;
+  #assert vp_exec_admit_pooled_leg(e0, unb, VPT_A, VPT_B, VPT_D, ES_LEG_WORKER, 0, ES_VERDICT_PA_PASS, EXW_INT_MAX, 1, "2026-11-21", "regtest").code == ES_RELEASE;
+  #assert vp_exec_admit_pooled_leg(e0, unb, VPT_A, VPT_B, VPT_D, ES_LEG_WORKER, 0, ES_VERDICT_PA_PASS, EXW_INT_MAX + 1, 1, "2026-11-21", "regtest").code == ES_REFUSE_BAD_INPUT;
+  #assert vp_exec_admit_pooled_leg(e0, unb, VPT_A, VPT_B, VPT_D, ES_LEG_WORKER, 0, ES_VERDICT_PA_PASS, 1000, 0, "2026-11-21", "regtest").code == ES_REFUSE_BAD_INPUT;
+  #assert vp_exec_admit_pooled_leg(e0, unb, VPT_A, VPT_B, VPT_D, ES_LEG_WORKER, 8, ES_VERDICT_PA_PASS, 1000, 1, "2026-11-21", "regtest").code == ES_REFUSE_BAD_INPUT;
+  // Exact ceiling sat check: 1000 msat -> 1 sat, 1001 msat -> 2 sat
+  s1000 := vp_exec_admit_pooled_leg(e0, unb, VPT_A, VPT_B, VPT_D, ES_LEG_WORKER, 0, ES_VERDICT_PA_PASS, 1000, 20778, "2026-11-21", "regtest");
+  #assert s1000.code == ES_RELEASE && s1000.ledger.global_spent_sat == 1 && s1000.ledger.released_sat == 1 && s1000.ledger.legs[0].utc_day == 20778;
+  s1001 := vp_exec_admit_pooled_leg(e0, unb, VPT_A, VPT_B, VPT_D, ES_LEG_WORKER, 0, ES_VERDICT_PA_PASS, 1001, 20778, "2026-11-21", "regtest");
+  #assert s1001.code == ES_RELEASE && s1001.ledger.global_spent_sat == 2 && s1001.ledger.released_sat == 1;
+  // Rolling UTC day reset in vp_exec_admit_pooled_leg
+  s_roll := vp_exec_admit_pooled_leg(s1001.ledger, unb, VPT_C, VPT_B, VPT_D, ES_LEG_WORKER, 0, ES_VERDICT_PA_PASS, 1000, 20779, "2026-11-22", "regtest");
+  #assert s_roll.code == ES_RELEASE && s_roll.ledger.utc_day == 20779 && s_roll.ledger.global_spent_sat == 1 && s_roll.ledger.n_keys == 1;
+
+  // Capacity bounds: key table full and leg table full
+  d: [64] u8; pk: [64] u8;
+  for i: 0..<64 { d[i] = '0'; pk[i] = 'a'; }
+  hex := "0123456789abcdef";
+  lk: VpExecLedger;
+  for k: 0..<VP_EXEC_MAX_KEYS {
+    d[0] = hex[k >> 4]; d[1] = hex[k & 15];
+    pk[0] = hex[k >> 4]; pk[1] = hex[k & 15];
+    st := vp_exec_admit_pooled_leg(lk, unb, cast(string) d[..], VPT_B, cast(string) pk[..], ES_LEG_WORKER, 0, ES_VERDICT_PA_PASS, 1000, 20778, "2026-11-21", "regtest");
+    #assert st.code == ES_RELEASE;
+    lk = st.ledger;
+  }
+  #assert vp_exec_admit_pooled_leg(lk, unb, VPT_A, VPT_B, VPT_F, ES_LEG_WORKER, 0, ES_VERDICT_PA_PASS, 1000, 20778, "2026-11-21", "regtest").code == ES_REFUSE_BAD_INPUT;
+
+  ll: VpExecLedger;
+  for k: 0..<VP_EXEC_MAX_LEGS {
+    d[0] = hex[k >> 4]; d[1] = hex[k & 15];
+    st := vp_exec_admit_pooled_leg(ll, unb, cast(string) d[..], VPT_B, VPT_F, ES_LEG_WORKER, 0, ES_VERDICT_PA_PASS, 1000, 20778, "2026-11-21", "regtest");
+    #assert st.code == ES_RELEASE;
+    ll = st.ledger;
+  }
+  #assert vp_exec_admit_pooled_leg(ll, unb, VPT_A, VPT_B, VPT_F, ES_LEG_WORKER, 0, ES_VERDICT_PA_PASS, 1000, 20778, "2026-11-21", "regtest").code == ES_REFUSE_BAD_INPUT;
 }

@@ -425,3 +425,486 @@ ES_KAT_SLH_SIG    :: "6cdaa80be5d6e4f404e818659a3e08de9b9c01a0a3b4b5df6573cea96f
   vmsg_bad := vmsg; vmsg_bad[0] ^= 1;
   #assert !es_verify_pq_verdict(ws[..], "slh-dsa-sha2-128s", ES_KAT_SLH_PK, vmsg_bad[..], ES_KAT_SLH_SIG);
 }
+
+// ---- N-Leg Pooled Pipeline Settlement & Buyer Standing (openagents.pooled.split-settle.v1, #14556) ----
+
+ES_POOLED_SPLIT_SCHEMA :: "openagents.pooled.split-settle.v1";
+ES_MAX_STAGES :: 8;
+ES_MAX_MSAT :: 2_100_000_000_000_000_000;
+ES_MAX_LOAD_SUM :: 4_000_000_000_000_000_000;
+
+ES_LEG_COORDINATOR :: 4;
+
+ES_VERDICT_PA_PASS :: 5;
+ES_VERDICT_PA_STRIKE :: 6;
+
+ES_WARM_MIN_SETTLED :: 3;
+ES_MAX_UNPAID_INVOICES :: 3;
+ES_DEFAULT_ADMISSION_DEPOSIT_MSAT :: 5000;
+
+ES_BUYER_ADMIT_WARM :: 0;
+ES_BUYER_ADMIT_DEPOSIT :: 1;
+ES_BUYER_REQUIRE_DEPOSIT :: 2;
+ES_BUYER_REFUSE_CREDIT :: 3;
+ES_BUYER_BAD_INPUT :: 4;
+
+EsSplitSpec :: struct {
+  total_bill_msat: int;
+  n_stages: int;
+  stage_weight_bytes: [ES_MAX_STAGES] int;
+  stage_kv_bytes: [ES_MAX_STAGES] int;
+  coordinator_ingress_msat: int;
+  validator_pool_msat: int;
+  lora_author_royalty_msat: int;
+  max_royalty_bps: int;
+}
+
+EsSplitPlan :: struct {
+  code: int;
+  n_stages: int;
+  stage_worker_msat: [ES_MAX_STAGES] int;
+  coordinator_ingress_msat: int;
+  validator_pool_msat: int;
+  lora_author_royalty_msat: int;
+  remainder_dust_msat: int;
+  total_msat: int;
+}
+
+EsBuyerStanding :: struct {
+  settled_receipts: int;
+  unpaid_invoices: int;
+  unpaid_strikes: int;
+  has_verified_identity: bool;
+}
+
+EsBuyerAdmit :: struct {
+  code: int;
+  required_deposit_msat: int;
+}
+
+EsPooledLegRequest :: struct {
+  leg: int;
+  stage_idx: int;
+  verdict: int;
+  amount_sat: int;
+  utc_day: int;
+  already_paid_leg: bool;
+}
+
+// Exact integer floor((a * b) / d) with zero floating-point and zero 64-bit overflow
+// for 0 <= a <= ES_MAX_MSAT (< 2^61) and 0 <= b <= d <= ES_MAX_LOAD_SUM (< INT64_MAX/2).
+es_mul_div_floor :: (a: int, b: int, d: int) -> int #effects(traps) {
+  q := 0;
+  rem := 0;
+  for step: 0..<61 {
+    bit := 60 - step;
+    q = q * 2;
+    rem = rem * 2;
+    if rem >= d { rem -= d; q += 1; }
+    if ((a >> bit) & 1) != 0 {
+      rem += b;
+      if rem >= d { rem -= d; q += 1; }
+    }
+  }
+  return q;
+}
+
+// Computes an N-leg pooled pipeline settlement split (openagents.pooled.split-settle.v1)
+// with exact integer msat conservation and deterministic remainder dust assigned to stage_0.
+es_compute_pooled_split :: (spec: EsSplitSpec) -> EsSplitPlan #export_c #effects(traps) {
+  bad := EsSplitPlan.{code = ES_REFUSE_BAD_INPUT};
+  if spec.total_bill_msat <= 0 || spec.total_bill_msat > ES_MAX_MSAT { return bad; } // mutant: equivalent — total_bill_msat == 0 also rejected by coordinator_ingress_msat >= total_bill_msat
+  if spec.n_stages < 1 || spec.n_stages > ES_MAX_STAGES { return bad; }
+  if spec.coordinator_ingress_msat < 0 || spec.validator_pool_msat < 0 || spec.lora_author_royalty_msat < 0 {
+    return bad;
+  }
+  if spec.max_royalty_bps < 0 || spec.max_royalty_bps > ES_MAX_AUTHOR_ROYALTY_BPS { return bad; }
+
+  max_author := es_mul_div_floor(spec.total_bill_msat, spec.max_royalty_bps, 10000);
+  if spec.lora_author_royalty_msat > max_author { return bad; }
+
+  if spec.coordinator_ingress_msat >= spec.total_bill_msat { return bad; } // mutant: equivalent — equality leaves rem == 0 caught by validator_pool_msat >= rem
+  rem := spec.total_bill_msat - spec.coordinator_ingress_msat;
+  if spec.validator_pool_msat >= rem { return bad; } // mutant: equivalent — equality leaves rem == 0 caught by lora_author_royalty_msat >= rem
+  rem -= spec.validator_pool_msat;
+  if spec.lora_author_royalty_msat >= rem { return bad; }
+  worker_pool := rem - spec.lora_author_royalty_msat;
+
+  loads: [ES_MAX_STAGES] int;
+  total_load := 0;
+  for i: 0..<spec.n_stages {
+    w := spec.stage_weight_bytes[i];
+    kv := spec.stage_kv_bytes[i];
+    room := ES_MAX_LOAD_SUM - total_load;
+    if w < 0 || kv < 0 || w > room || kv > room - w { return bad; }
+    load := w + kv;
+    if load <= 0 { return bad; }
+    loads[i] = load;
+    total_load += load;
+  }
+
+  out := EsSplitPlan.{
+    code = ES_RELEASE,
+    n_stages = spec.n_stages,
+    coordinator_ingress_msat = spec.coordinator_ingress_msat,
+    validator_pool_msat = spec.validator_pool_msat,
+    lora_author_royalty_msat = spec.lora_author_royalty_msat,
+    total_msat = spec.total_bill_msat
+  };
+  allocated := 0;
+  for i: 0..<spec.n_stages {
+    share := es_mul_div_floor(worker_pool, loads[i], total_load);
+    out.stage_worker_msat[i] = share;
+    allocated += share;
+  }
+  dust := worker_pool - allocated;
+  out.stage_worker_msat[0] += dust;
+  out.remainder_dust_msat = dust;
+  return out;
+}
+
+// Verifies exact integer conservation of a pooled split plan:
+// sum(stage_worker_msat[0..<n_stages]) + coordinator + validator + author == total_msat.
+es_split_conserves :: (plan: EsSplitPlan) -> bool #export_c #effects(traps) {
+  if plan.code != ES_RELEASE { return false; }
+  if plan.n_stages < 1 || plan.n_stages > ES_MAX_STAGES { return false; }
+  if plan.total_msat <= 0 || plan.total_msat > ES_MAX_MSAT { return false; }
+  if plan.coordinator_ingress_msat < 0 || plan.validator_pool_msat < 0 || plan.lora_author_royalty_msat < 0 || plan.remainder_dust_msat < 0 {
+    return false;
+  }
+  rem := plan.total_msat;
+  if plan.coordinator_ingress_msat > rem { return false; }
+  rem -= plan.coordinator_ingress_msat;
+  if plan.validator_pool_msat > rem { return false; }
+  rem -= plan.validator_pool_msat;
+  if plan.lora_author_royalty_msat > rem { return false; }
+  rem -= plan.lora_author_royalty_msat;
+  for i: 0..<plan.n_stages {
+    v := plan.stage_worker_msat[i];
+    if v < 0 || v > rem { return false; }
+    rem -= v;
+  }
+  return rem == 0;
+}
+
+// Cold-buyer NIP-X402 admission deposit & warm-buyer standing policy (#14556).
+// Warm buyers (>= 3 settled receipts, verified identity, 0 unpaid strikes, 0 unpaid invoices)
+// skip the upfront deposit. >= 3 unpaid invoices refuse new credit.
+es_admit_buyer :: (
+  standing: EsBuyerStanding,
+  admission_deposit_msat: int,
+  estimated_prompt_msat: int,
+  attached_deposit_msat: int
+) -> EsBuyerAdmit #export_c #effects(traps) {
+  if standing.settled_receipts < 0 || standing.unpaid_invoices < 0 || standing.unpaid_strikes < 0 {
+    return EsBuyerAdmit.{code = ES_BUYER_BAD_INPUT};
+  }
+  if admission_deposit_msat < 0 || admission_deposit_msat > ES_MAX_MSAT {
+    return EsBuyerAdmit.{code = ES_BUYER_BAD_INPUT};
+  }
+  if estimated_prompt_msat < 0 || estimated_prompt_msat > ES_MAX_MSAT {
+    return EsBuyerAdmit.{code = ES_BUYER_BAD_INPUT};
+  }
+  if attached_deposit_msat < 0 || attached_deposit_msat > ES_MAX_MSAT {
+    return EsBuyerAdmit.{code = ES_BUYER_BAD_INPUT};
+  }
+  if standing.unpaid_invoices >= ES_MAX_UNPAID_INVOICES {
+    return EsBuyerAdmit.{code = ES_BUYER_REFUSE_CREDIT};
+  }
+  if standing.has_verified_identity && standing.settled_receipts >= ES_WARM_MIN_SETTLED && standing.unpaid_strikes == 0 && standing.unpaid_invoices == 0 {
+    return EsBuyerAdmit.{code = ES_BUYER_ADMIT_WARM, required_deposit_msat = 0};
+  }
+  req_dep := ifx admission_deposit_msat >= estimated_prompt_msat then admission_deposit_msat else estimated_prompt_msat; // mutant: equivalent — equal operands yield identical max
+  if attached_deposit_msat >= req_dep {
+    return EsBuyerAdmit.{code = ES_BUYER_ADMIT_DEPOSIT, required_deposit_msat = req_dep};
+  }
+  return EsBuyerAdmit.{code = ES_BUYER_REQUIRE_DEPOSIT, required_deposit_msat = req_dep};
+}
+
+// Verdict-gated admission for a single N-leg pooled pipeline payout leg.
+// EXACT_REPLAY / TRAINING_ACCEPTED / PA_VERDICT_PASS release all legs;
+// PA_VERDICT_STRIKE withholds worker/coordinator/author legs while STILL releasing
+// the honest VALIDATOR leg (subject to idempotency, owner arming, and rolling UTC caps).
+es_admit_pooled_leg :: (pol: EsPolicy, st: EsPeriodState, req: EsPooledLegRequest) -> int #export_c #effects(traps) {
+  if req.leg == ES_LEG_WORKER {
+    if req.stage_idx < 0 || req.stage_idx >= ES_MAX_STAGES { return ES_REFUSE_BAD_INPUT; }
+  } else if req.leg == ES_LEG_VALIDATOR || req.leg == ES_LEG_AUTHOR || req.leg == ES_LEG_COORDINATOR {
+    if req.stage_idx != 0 { return ES_REFUSE_BAD_INPUT; }
+  } else {
+    return ES_REFUSE_BAD_INPUT;
+  }
+  if req.amount_sat <= 0 || req.amount_sat > ES_MAX_SAT { return ES_REFUSE_BAD_INPUT; }
+  if req.utc_day <= 0 { return ES_REFUSE_BAD_INPUT; }
+  if req.already_paid_leg { return ES_REFUSE_DUPLICATE; }
+  if req.verdict == ES_VERDICT_FAILED { return ES_WITHHOLD_FAILED; }
+  if req.verdict == ES_VERDICT_PA_STRIKE {
+    if req.leg != ES_LEG_VALIDATOR { return ES_WITHHOLD_FAILED; }
+  } else if req.verdict != ES_VERDICT_EXACT_REPLAY && req.verdict != ES_VERDICT_TRAINING_ACCEPTED && req.verdict != ES_VERDICT_PA_PASS {
+    return ES_HOLD_OWNER;
+  }
+  if !pol.owner_armed { return ES_HOLD_OWNER; }
+  cur := es_roll_period(st, req.utc_day);
+  if pol.per_payout_cap_sat > 0 && req.amount_sat > pol.per_payout_cap_sat { return ES_HOLD_OWNER; }
+  if pol.per_pubkey_daily_cap_sat > 0 && cur.pubkey_spent_sat + req.amount_sat > pol.per_pubkey_daily_cap_sat {
+    return ES_HOLD_OWNER;
+  }
+  if pol.global_daily_cap_sat > 0 && cur.global_spent_sat + req.amount_sat > pol.global_daily_cap_sat {
+    return ES_HOLD_OWNER;
+  }
+  return ES_RELEASE;
+}
+
+#forall "N-leg pooled split exact integer conservation across 1..8 stages and varied weights (#14556)" n_st: 1..<9, bill_i: 0..<5, skew: 0..<4 #steps 100000000 {
+  bills := [5] int.[10, 997, 10000, 123457, 1000000];
+  bill := bills[bill_i];
+  spec := EsSplitSpec.{
+    total_bill_msat = bill,
+    n_stages = n_st,
+    coordinator_ingress_msat = bill / 20,
+    validator_pool_msat = bill / 50,
+    lora_author_royalty_msat = bill / 10,
+    max_royalty_bps = 1000
+  };
+  for i: 0..<n_st {
+    spec.stage_weight_bytes[i] = (i + 1) * (skew + 1) * 1024;
+    spec.stage_kv_bytes[i] = (n_st - i) * 513 + skew * 7;
+  }
+  plan := es_compute_pooled_split(spec);
+  #assert plan.code == ES_RELEASE && es_split_conserves(plan);
+  #assert plan.remainder_dust_msat >= 0 && plan.remainder_dust_msat < n_st;
+  sum := plan.coordinator_ingress_msat + plan.validator_pool_msat + plan.lora_author_royalty_msat;
+  for i: 0..<n_st { sum += plan.stage_worker_msat[i]; }
+  #assert sum == bill;
+}
+
+#test "N-leg pooled split: weighted stages, dust to stage_0, overflow-safe boundaries & refusals (#14556)" {
+  // Exact 3-stage split: total = 100000 msat (100 sats)
+  // coord = 5000, validator = 10000, author = 5000 (500 bps), worker_pool = 80000
+  // weights+kv: stage0 = 300+200 = 500, stage1 = 200+100 = 300, stage2 = 100+100 = 200 -> sum 1000
+  // exact shares: stage0 = 40000, stage1 = 24000, stage2 = 16000, dust = 0
+  s3 := EsSplitSpec.{
+    total_bill_msat = 100000,
+    n_stages = 3,
+    coordinator_ingress_msat = 5000,
+    validator_pool_msat = 10000,
+    lora_author_royalty_msat = 5000,
+    max_royalty_bps = 500
+  };
+  s3.stage_weight_bytes[0] = 300; s3.stage_kv_bytes[0] = 200;
+  s3.stage_weight_bytes[1] = 200; s3.stage_kv_bytes[1] = 100;
+  s3.stage_weight_bytes[2] = 100; s3.stage_kv_bytes[2] = 100;
+  p3 := es_compute_pooled_split(s3);
+  #assert p3.code == ES_RELEASE && es_split_conserves(p3);
+  #assert p3.stage_worker_msat[0] == 40000 && p3.stage_worker_msat[1] == 24000 && p3.stage_worker_msat[2] == 16000;
+  #assert p3.coordinator_ingress_msat == 5000 && p3.validator_pool_msat == 10000 && p3.lora_author_royalty_msat == 5000;
+  #assert p3.remainder_dust_msat == 0 && p3.total_msat == 100000;
+
+  // Non-divisible 3-stage split: worker_pool = 100 msat, equal loads (1, 1, 1) -> floor 33 each, dust 1 -> stage_0 gets 34!
+  s_dust := EsSplitSpec.{total_bill_msat = 100, n_stages = 3, max_royalty_bps = 0};
+  s_dust.stage_weight_bytes[0] = 1; s_dust.stage_weight_bytes[1] = 1; s_dust.stage_weight_bytes[2] = 1;
+  p_dust := es_compute_pooled_split(s_dust);
+  #assert p_dust.code == ES_RELEASE && es_split_conserves(p_dust);
+  #assert p_dust.stage_worker_msat[0] == 34 && p_dust.stage_worker_msat[1] == 33 && p_dust.stage_worker_msat[2] == 33;
+  #assert p_dust.remainder_dust_msat == 1;
+
+  // Exact top-of-range ES_MAX_MSAT (bit 60 set) and ES_MAX_LOAD_SUM without overflow!
+  #assert es_mul_div_floor(ES_MAX_MSAT, 2500, 10000) == ES_MAX_MSAT / 4;
+  #assert es_mul_div_floor(ES_MAX_MSAT, ES_MAX_LOAD_SUM, ES_MAX_LOAD_SUM) == ES_MAX_MSAT;
+  #assert es_mul_div_floor(ES_MAX_MSAT, ES_MAX_LOAD_SUM / 2, ES_MAX_LOAD_SUM) == ES_MAX_MSAT / 2;
+  #assert es_mul_div_floor(0, 5, 10) == 0 && es_mul_div_floor(10, 0, 10) == 0 && es_mul_div_floor(7, 3, 4) == 5;
+
+  s_max := EsSplitSpec.{
+    total_bill_msat = ES_MAX_MSAT,
+    n_stages = 2,
+    coordinator_ingress_msat = 1,
+    validator_pool_msat = 1,
+    lora_author_royalty_msat = ES_MAX_MSAT / 4,
+    max_royalty_bps = ES_MAX_AUTHOR_ROYALTY_BPS
+  };
+  s_max.stage_weight_bytes[0] = ES_MAX_LOAD_SUM / 2;
+  s_max.stage_kv_bytes[1] = ES_MAX_LOAD_SUM / 2;
+  p_max := es_compute_pooled_split(s_max);
+  #assert p_max.code == ES_RELEASE && es_split_conserves(p_max);
+  #assert p_max.stage_worker_msat[0] + p_max.stage_worker_msat[1] + 2 + ES_MAX_MSAT / 4 == ES_MAX_MSAT;
+
+  // Royalty cap boundary (2500 bps exact ok, +1 refused)
+  s_roy := s3; s_roy.lora_author_royalty_msat = 5001;
+  #assert es_compute_pooled_split(s_roy).code == ES_REFUSE_BAD_INPUT;
+  s_roy2 := s3; s_roy2.max_royalty_bps = ES_MAX_AUTHOR_ROYALTY_BPS; s_roy2.lora_author_royalty_msat = 25000;
+  #assert es_compute_pooled_split(s_roy2).code == ES_RELEASE;
+  s_roy2.lora_author_royalty_msat = 25001;
+  #assert es_compute_pooled_split(s_roy2).code == ES_REFUSE_BAD_INPUT;
+
+  // Every bad-input boundary on EsSplitSpec
+  b := s3; b.total_bill_msat = 0; #assert es_compute_pooled_split(b).code == ES_REFUSE_BAD_INPUT;
+  b = s3; b.total_bill_msat = ES_MAX_MSAT + 1; #assert es_compute_pooled_split(b).code == ES_REFUSE_BAD_INPUT;
+  b = s3; b.n_stages = 0; #assert es_compute_pooled_split(b).code == ES_REFUSE_BAD_INPUT;
+  b_over8 := EsSplitSpec.{total_bill_msat = 8000, n_stages = ES_MAX_STAGES + 1};
+  for i: 0..<ES_MAX_STAGES { b_over8.stage_weight_bytes[i] = 100; }
+  #assert es_compute_pooled_split(b_over8).code == ES_REFUSE_BAD_INPUT;
+  b = s3; b.coordinator_ingress_msat = -1; #assert es_compute_pooled_split(b).code == ES_REFUSE_BAD_INPUT;
+  b = s3; b.validator_pool_msat = -1; #assert es_compute_pooled_split(b).code == ES_REFUSE_BAD_INPUT;
+  b = s3; b.lora_author_royalty_msat = -1; #assert es_compute_pooled_split(b).code == ES_REFUSE_BAD_INPUT;
+  b = s3; b.max_royalty_bps = -1; #assert es_compute_pooled_split(b).code == ES_REFUSE_BAD_INPUT;
+  b = s3; b.max_royalty_bps = ES_MAX_AUTHOR_ROYALTY_BPS + 1; #assert es_compute_pooled_split(b).code == ES_REFUSE_BAD_INPUT;
+  b = s3; b.coordinator_ingress_msat = 100001; #assert es_compute_pooled_split(b).code == ES_REFUSE_BAD_INPUT;
+  b = s3; b.coordinator_ingress_msat = 100000; b.validator_pool_msat = 0; b.lora_author_royalty_msat = 0; #assert es_compute_pooled_split(b).code == ES_REFUSE_BAD_INPUT;
+  b = s3; b.coordinator_ingress_msat = 99999; b.validator_pool_msat = 0; b.lora_author_royalty_msat = 0; #assert es_compute_pooled_split(b).code == ES_RELEASE;
+  b = s3; b.coordinator_ingress_msat = 50000; b.validator_pool_msat = 50000; b.lora_author_royalty_msat = 0; #assert es_compute_pooled_split(b).code == ES_REFUSE_BAD_INPUT;
+  b = s3; b.coordinator_ingress_msat = 50000; b.validator_pool_msat = 49999; b.lora_author_royalty_msat = 0; #assert es_compute_pooled_split(b).code == ES_RELEASE;
+  b = s3; b.coordinator_ingress_msat = 50000; b.validator_pool_msat = 45000; b.lora_author_royalty_msat = 5000; #assert es_compute_pooled_split(b).code == ES_REFUSE_BAD_INPUT;
+  b = s3; b.coordinator_ingress_msat = 50000; b.validator_pool_msat = 44999; b.lora_author_royalty_msat = 5000; #assert es_compute_pooled_split(b).code == ES_RELEASE;
+  b = s3; b.stage_weight_bytes[1] = -1; #assert es_compute_pooled_split(b).code == ES_REFUSE_BAD_INPUT;
+  b = s3; b.stage_kv_bytes[1] = -1; #assert es_compute_pooled_split(b).code == ES_REFUSE_BAD_INPUT;
+  s_wmax := EsSplitSpec.{total_bill_msat = 10, n_stages = 1}; s_wmax.stage_weight_bytes[0] = ES_MAX_LOAD_SUM;
+  #assert es_compute_pooled_split(s_wmax).code == ES_RELEASE;
+  s_wmax.stage_weight_bytes[0] = ES_MAX_LOAD_SUM + 1;
+  #assert es_compute_pooled_split(s_wmax).code == ES_REFUSE_BAD_INPUT;
+  s_kvmax := EsSplitSpec.{total_bill_msat = 10, n_stages = 1}; s_kvmax.stage_weight_bytes[0] = 1; s_kvmax.stage_kv_bytes[0] = ES_MAX_LOAD_SUM - 1;
+  #assert es_compute_pooled_split(s_kvmax).code == ES_RELEASE;
+  s_kvmax.stage_kv_bytes[0] = ES_MAX_LOAD_SUM;
+  #assert es_compute_pooled_split(s_kvmax).code == ES_REFUSE_BAD_INPUT;
+  s_totmax := EsSplitSpec.{total_bill_msat = 10, n_stages = 2}; s_totmax.stage_weight_bytes[0] = ES_MAX_LOAD_SUM; s_totmax.stage_weight_bytes[1] = 1;
+  #assert es_compute_pooled_split(s_totmax).code == ES_REFUSE_BAD_INPUT;
+  b = s3; b.stage_weight_bytes[2] = 0; b.stage_kv_bytes[2] = 0; #assert es_compute_pooled_split(b).code == ES_REFUSE_BAD_INPUT;
+
+  // es_split_conserves rejects tampered plans on every field & accepts exact boundaries
+  bad_p := p3; bad_p.code = ES_REFUSE_BAD_INPUT; #assert !es_split_conserves(bad_p);
+  bad_p = p3; bad_p.n_stages = 0; #assert !es_split_conserves(bad_p);
+  bad_p = p3; bad_p.n_stages = ES_MAX_STAGES + 1; #assert !es_split_conserves(bad_p);
+  #assert !es_split_conserves(EsSplitPlan.{code = ES_RELEASE, n_stages = 1, total_msat = 0});
+  hi_p := EsSplitPlan.{code = ES_RELEASE, n_stages = 1, total_msat = ES_MAX_MSAT + 1}; hi_p.stage_worker_msat[0] = ES_MAX_MSAT + 1;
+  #assert !es_split_conserves(hi_p);
+  ok_c := EsSplitPlan.{code = ES_RELEASE, n_stages = 1, coordinator_ingress_msat = 100, total_msat = 100}; #assert es_split_conserves(ok_c);
+  ok_v := EsSplitPlan.{code = ES_RELEASE, n_stages = 1, validator_pool_msat = 100, total_msat = 100}; #assert es_split_conserves(ok_v);
+  ok_a := EsSplitPlan.{code = ES_RELEASE, n_stages = 1, lora_author_royalty_msat = 100, total_msat = 100}; #assert es_split_conserves(ok_a);
+  bad_p = p3; bad_p.coordinator_ingress_msat = -1; bad_p.stage_worker_msat[0] += 5001; #assert !es_split_conserves(bad_p);
+  bad_p = p3; bad_p.validator_pool_msat = -1; bad_p.stage_worker_msat[0] += 10001; #assert !es_split_conserves(bad_p);
+  bad_p = p3; bad_p.lora_author_royalty_msat = -1; bad_p.stage_worker_msat[0] += 5001; #assert !es_split_conserves(bad_p);
+  bad_p = p3; bad_p.remainder_dust_msat = -1; #assert !es_split_conserves(bad_p);
+  bad_p = p3; bad_p.coordinator_ingress_msat = 100001; #assert !es_split_conserves(bad_p);
+  bad_p = p3; bad_p.validator_pool_msat = 95001; #assert !es_split_conserves(bad_p);
+  bad_p = p3; bad_p.lora_author_royalty_msat = 85001; #assert !es_split_conserves(bad_p);
+  bad_p = p3; bad_p.stage_worker_msat[0] = -1; bad_p.stage_worker_msat[1] += 40001; #assert !es_split_conserves(bad_p);
+  bad_p = p3; bad_p.stage_worker_msat[1] = 80001; #assert !es_split_conserves(bad_p);
+  bad_p = p3; bad_p.stage_worker_msat[0] += 1; #assert !es_split_conserves(bad_p);
+  bad_p = p3; bad_p.stage_worker_msat[0] -= 1; #assert !es_split_conserves(bad_p);
+  // Boundary: n_stages == 1 and n_stages == ES_MAX_STAGES conserve
+  s1 := EsSplitSpec.{total_bill_msat = 1, n_stages = 1}; s1.stage_weight_bytes[0] = 1;
+  #assert es_split_conserves(es_compute_pooled_split(s1));
+  s8 := EsSplitSpec.{total_bill_msat = 8000, n_stages = ES_MAX_STAGES};
+  for i: 0..<ES_MAX_STAGES { s8.stage_weight_bytes[i] = 100; }
+  #assert es_split_conserves(es_compute_pooled_split(s8));
+}
+
+#test "cold-buyer admission deposit, warm-buyer standing & verdict-gated pooled leg admission (#14556)" {
+  // Warm buyer: >= 3 settled receipts, verified identity, 0 unpaid strikes, 0 unpaid invoices -> skips deposit
+  warm := EsBuyerStanding.{settled_receipts = 3, unpaid_invoices = 0, unpaid_strikes = 0, has_verified_identity = true};
+  aw := es_admit_buyer(warm, ES_DEFAULT_ADMISSION_DEPOSIT_MSAT, 8000, 0);
+  #assert aw.code == ES_BUYER_ADMIT_WARM && aw.required_deposit_msat == 0;
+
+  // Cold buyer: < 3 settled receipts or unverified identity or unpaid strike or 1..2 unpaid invoices requires max(admission, est)
+  cold := warm; cold.settled_receipts = 2;
+  c_short := es_admit_buyer(cold, 5000, 8000, 7999);
+  #assert c_short.code == ES_BUYER_REQUIRE_DEPOSIT && c_short.required_deposit_msat == 8000;
+  c_ok := es_admit_buyer(cold, 5000, 8000, 8000);
+  #assert c_ok.code == ES_BUYER_ADMIT_DEPOSIT && c_ok.required_deposit_msat == 8000;
+  c_adm := es_admit_buyer(cold, 5000, 2000, 5000);
+  #assert c_adm.code == ES_BUYER_ADMIT_DEPOSIT && c_adm.required_deposit_msat == 5000;
+  c_eq := es_admit_buyer(cold, 5000, 5000, 4999);
+  #assert c_eq.code == ES_BUYER_REQUIRE_DEPOSIT && c_eq.required_deposit_msat == 5000;
+
+  unv_id := warm; unv_id.has_verified_identity = false;
+  #assert es_admit_buyer(unv_id, 5000, 1000, 0).code == ES_BUYER_REQUIRE_DEPOSIT;
+  struck := warm; struck.unpaid_strikes = 1;
+  #assert es_admit_buyer(struck, 5000, 1000, 0).code == ES_BUYER_REQUIRE_DEPOSIT;
+  unpaid2 := warm; unpaid2.unpaid_invoices = 2;
+  #assert es_admit_buyer(unpaid2, 5000, 1000, 5000).code == ES_BUYER_ADMIT_DEPOSIT;
+
+  // >= 3 unpaid invoices refuses new credit even with deposit attached
+  refused := warm; refused.unpaid_invoices = 3;
+  #assert es_admit_buyer(refused, 5000, 1000, 10000).code == ES_BUYER_REFUSE_CREDIT;
+
+  // Bad input guards on es_admit_buyer (including exact ES_MAX_MSAT boundary)
+  #assert es_admit_buyer(EsBuyerStanding.{settled_receipts = -1}, 0, 0, 0).code == ES_BUYER_BAD_INPUT;
+  #assert es_admit_buyer(EsBuyerStanding.{unpaid_invoices = -1}, 0, 0, 0).code == ES_BUYER_BAD_INPUT;
+  #assert es_admit_buyer(EsBuyerStanding.{unpaid_strikes = -1}, 0, 0, 0).code == ES_BUYER_BAD_INPUT;
+  #assert es_admit_buyer(cold, -1, 0, 0).code == ES_BUYER_BAD_INPUT;
+  #assert es_admit_buyer(cold, ES_MAX_MSAT + 1, 0, 0).code == ES_BUYER_BAD_INPUT;
+  #assert es_admit_buyer(cold, 0, -1, 0).code == ES_BUYER_BAD_INPUT;
+  #assert es_admit_buyer(cold, 0, ES_MAX_MSAT + 1, 0).code == ES_BUYER_BAD_INPUT;
+  #assert es_admit_buyer(cold, 0, 0, -1).code == ES_BUYER_BAD_INPUT;
+  #assert es_admit_buyer(cold, 0, 0, ES_MAX_MSAT + 1).code == ES_BUYER_BAD_INPUT;
+  #assert es_admit_buyer(cold, ES_MAX_MSAT, ES_MAX_MSAT, ES_MAX_MSAT).code == ES_BUYER_ADMIT_DEPOSIT;
+  #assert es_admit_buyer(EsBuyerStanding.{}, 0, 0, 0).code == ES_BUYER_ADMIT_DEPOSIT;
+
+  // Verdict-gated pooled leg admission
+  pol := EsPolicy.{owner_armed = true, per_payout_cap_sat = 5000, per_pubkey_daily_cap_sat = 10000, global_daily_cap_sat = 50000};
+  st := EsPeriodState.{utc_day = 20778, global_spent_sat = 46000, pubkey_spent_sat = 6000};
+  req := EsPooledLegRequest.{leg = ES_LEG_WORKER, stage_idx = 0, verdict = ES_VERDICT_PA_PASS, amount_sat = 4000, utc_day = 20778, already_paid_leg = false};
+
+  // EXACT_REPLAY, TRAINING_ACCEPTED, PA_VERDICT_PASS release worker stages 0..7, coordinator, validator, author
+  #assert es_admit_pooled_leg(pol, st, req) == ES_RELEASE;
+  req7 := req; req7.stage_idx = ES_MAX_STAGES - 1; req7.verdict = ES_VERDICT_EXACT_REPLAY;
+  #assert es_admit_pooled_leg(pol, st, req7) == ES_RELEASE;
+  req_t := req; req_t.verdict = ES_VERDICT_TRAINING_ACCEPTED;
+  #assert es_admit_pooled_leg(pol, st, req_t) == ES_RELEASE;
+  req_c := req; req_c.leg = ES_LEG_COORDINATOR;
+  #assert es_admit_pooled_leg(pol, st, req_c) == ES_RELEASE;
+  req_v := req; req_v.leg = ES_LEG_VALIDATOR;
+  #assert es_admit_pooled_leg(pol, st, req_v) == ES_RELEASE;
+  req_a := req; req_a.leg = ES_LEG_AUTHOR;
+  #assert es_admit_pooled_leg(pol, st, req_a) == ES_RELEASE;
+
+  // PA_VERDICT_STRIKE withholds WORKER, COORDINATOR, AUTHOR while STILL releasing honest VALIDATOR!
+  str_w := req; str_w.verdict = ES_VERDICT_PA_STRIKE;
+  #assert es_admit_pooled_leg(pol, st, str_w) == ES_WITHHOLD_FAILED;
+  str_c := req_c; str_c.verdict = ES_VERDICT_PA_STRIKE;
+  #assert es_admit_pooled_leg(pol, st, str_c) == ES_WITHHOLD_FAILED;
+  str_a := req_a; str_a.verdict = ES_VERDICT_PA_STRIKE;
+  #assert es_admit_pooled_leg(pol, st, str_a) == ES_WITHHOLD_FAILED;
+  str_v := req_v; str_v.verdict = ES_VERDICT_PA_STRIKE;
+  #assert es_admit_pooled_leg(pol, st, str_v) == ES_RELEASE;
+
+  // FAILED withholds all; UNVERIFIED holds; duplicate refuses; bad inputs refuse
+  fl_v := req_v; fl_v.verdict = ES_VERDICT_FAILED;
+  #assert es_admit_pooled_leg(pol, st, fl_v) == ES_WITHHOLD_FAILED;
+  unv := req; unv.verdict = ES_VERDICT_UNVERIFIED;
+  #assert es_admit_pooled_leg(pol, st, unv) == ES_HOLD_OWNER;
+  dup := req; dup.already_paid_leg = true;
+  #assert es_admit_pooled_leg(pol, st, dup) == ES_REFUSE_DUPLICATE;
+  unarmed := pol; unarmed.owner_armed = false;
+  #assert es_admit_pooled_leg(unarmed, st, req) == ES_HOLD_OWNER;
+
+  bad := req; bad.stage_idx = -1; #assert es_admit_pooled_leg(pol, st, bad) == ES_REFUSE_BAD_INPUT;
+  bad = req; bad.stage_idx = ES_MAX_STAGES; #assert es_admit_pooled_leg(pol, st, bad) == ES_REFUSE_BAD_INPUT;
+  bad = req_v; bad.stage_idx = 1; #assert es_admit_pooled_leg(pol, st, bad) == ES_REFUSE_BAD_INPUT;
+  bad = req_a; bad.stage_idx = 1; #assert es_admit_pooled_leg(pol, st, bad) == ES_REFUSE_BAD_INPUT;
+  bad = req_c; bad.stage_idx = 1; #assert es_admit_pooled_leg(pol, st, bad) == ES_REFUSE_BAD_INPUT;
+  bad = req; bad.leg = 0; #assert es_admit_pooled_leg(pol, st, bad) == ES_REFUSE_BAD_INPUT;
+  bad = req; bad.amount_sat = 0; #assert es_admit_pooled_leg(pol, st, bad) == ES_REFUSE_BAD_INPUT;
+  bad = req; bad.amount_sat = ES_MAX_SAT + 1; #assert es_admit_pooled_leg(pol, st, bad) == ES_REFUSE_BAD_INPUT;
+  bad = req; bad.utc_day = 0; #assert es_admit_pooled_leg(pol, st, bad) == ES_REFUSE_BAD_INPUT;
+
+  // Exact cap boundaries & rolling UTC day reset on es_admit_pooled_leg
+  unb := EsPolicy.{owner_armed = true, per_payout_cap_sat = 0, per_pubkey_daily_cap_sat = 0, global_daily_cap_sat = 0};
+  st0 := EsPeriodState.{utc_day = 1, global_spent_sat = 0, pubkey_spent_sat = 0};
+  max_r := req; max_r.amount_sat = ES_MAX_SAT; max_r.utc_day = 1;
+  #assert es_admit_pooled_leg(unb, st0, max_r) == ES_RELEASE;
+  cap1 := EsPolicy.{owner_armed = true, per_payout_cap_sat = 1, per_pubkey_daily_cap_sat = 0, global_daily_cap_sat = 0};
+  r1 := req; r1.amount_sat = 1; r1.utc_day = 1;
+  r2 := req; r2.amount_sat = 2; r2.utc_day = 1;
+  #assert es_admit_pooled_leg(cap1, st0, r1) == ES_RELEASE && es_admit_pooled_leg(cap1, st0, r2) == ES_HOLD_OWNER;
+  pk1 := EsPolicy.{owner_armed = true, per_payout_cap_sat = 0, per_pubkey_daily_cap_sat = 1, global_daily_cap_sat = 0};
+  #assert es_admit_pooled_leg(pk1, st0, r1) == ES_RELEASE && es_admit_pooled_leg(pk1, st0, r2) == ES_HOLD_OWNER;
+  gl1 := EsPolicy.{owner_armed = true, per_payout_cap_sat = 0, per_pubkey_daily_cap_sat = 0, global_daily_cap_sat = 1};
+  #assert es_admit_pooled_leg(gl1, st0, r1) == ES_RELEASE && es_admit_pooled_leg(gl1, st0, r2) == ES_HOLD_OWNER;
+  over_p := req; over_p.amount_sat = 5001;
+  #assert es_admit_pooled_leg(pol, st0, over_p) == ES_HOLD_OWNER;
+  over_pk := req; over_pk.amount_sat = 4001;
+  #assert es_admit_pooled_leg(pol, st, over_pk) == ES_HOLD_OWNER;
+  st_glob := EsPeriodState.{utc_day = 20778, global_spent_sat = 46000, pubkey_spent_sat = 0};
+  #assert es_admit_pooled_leg(pol, st_glob, over_pk) == ES_HOLD_OWNER;
+  next_day := over_pk; next_day.utc_day = 20779;
+  #assert es_admit_pooled_leg(pol, st, next_day) == ES_RELEASE;
+}
