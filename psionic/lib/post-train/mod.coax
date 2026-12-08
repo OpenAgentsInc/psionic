@@ -14,6 +14,10 @@
 #load "sandbox-pool.coax";
 #load "distill.coax";
 #load "bounded-ipo.coax";
+#load "nullspace.coax";
+#load "lexical-audit.coax";
+#load "loop-watch.coax";
+#load "family-registry.coax";
 #authority;
 
 #test "end-to-end post-training factory pipeline: ExposureLedger -> ATIF DAG coalescing & hygiene -> isolated TPU bin packing" {
