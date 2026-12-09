@@ -35,6 +35,7 @@ DS_MAX_NOISE_FLOOR    :: 0.25;
 DS_STAGE6_MIN_STEPS   :: 1;
 DS_STAGE6_MAX_STEPS   :: 100000;
 DS_STAGE6_MAX_DRAFT_K :: 6;
+DS_SOFT_MTP_MAX_TOPK  :: 256;
 DS_LORA_MIN_RANK      :: 8;
 DS_LORA_MAX_RANK      :: 128;
 DS_MAX_GGUF_ALPHA     :: 4096.0;
@@ -136,6 +137,44 @@ DsStage6Report :: struct {
     per_token_accept_rate: f64;
     expected_tokens_per_step: f64;
     speedup: f64;
+}
+
+// Soft-MTP KL distillation authority types (Issue #1217, arXiv:2610.38331).
+DsMtpLossMode :: enum u8 {
+    hard_ce;
+    soft_kl;
+    hybrid;
+}
+
+DsMtpTrainScope :: enum u8 {
+    head_only;
+    detached;
+    joint;
+}
+
+DsSoftMtpConfig :: struct {
+    loss_mode: DsMtpLossMode;
+    train_scope: DsMtpTrainScope;
+    mtp_loss_weight: f64;
+    soft_kl_weight: f64;
+    temperature: f64;
+    distill_topk: int;
+    trunk_frozen: bool;
+    lm_head_frozen: bool;
+    mtp_trainable: bool;
+    min_accept_tv: f64;
+    max_accept_drop: f64;
+}
+
+DsSoftMtpStepResult :: struct {
+    status: DsStatus;
+    kl_loss: f64;
+    ce_loss: f64;
+    total_loss: f64;
+    tv_accept: f64;
+    trunk_grad_scale: f64;
+    mtp_grad_scale: f64;
+    valid_tokens: int;
 }
 
 DsFusedLoraPlan :: struct {
@@ -442,6 +481,204 @@ ds_evaluate_stage6_mtp :: (
         per_token_accept_rate = rate,
         expected_tokens_per_step = exp_toks,
         speedup = sp
+    };
+}
+
+// Fail-closed validation for Stage-6 blk.40.nextn Soft-MTP KL distillation
+// (Issue #1217, arXiv:2610.38331):
+//   - `head_only` requires frozen trunk, frozen LM head, and trainable MTP.
+//   - `detached` requires trainable MTP (trunk gradient remains strictly 0).
+//   - `joint` requires trainable MTP and unfrozen trunk.
+//   - `soft_kl` / `hybrid` require `distill_topk` in [1, 256] and finite
+//     `temperature` in (0, GM_MAX_TEMP].
+//   - `hybrid` requires `soft_kl_weight` in (0, 1).
+ds_validate_soft_mtp_config :: (cfg: DsSoftMtpConfig) -> DsStatus #export_c #effects(all) {
+    if !cfg.mtp_trainable {
+        return DsStatus.stage6_not_frozen;
+    }
+    if cfg.train_scope == DsMtpTrainScope.head_only &&
+       (!cfg.trunk_frozen || !cfg.lm_head_frozen) {
+        return DsStatus.stage6_not_frozen;
+    }
+    if cfg.train_scope == DsMtpTrainScope.joint && cfg.trunk_frozen {
+        return DsStatus.stage6_not_frozen;
+    }
+    if !gm_f64_finite(cfg.mtp_loss_weight) || cfg.mtp_loss_weight <= 0.0 {
+        return DsStatus.invalid_weights;
+    }
+    if !gm_f64_finite(cfg.min_accept_tv) || cfg.min_accept_tv < 0.0 || cfg.min_accept_tv > 1.0 ||
+       !gm_f64_finite(cfg.max_accept_drop) || cfg.max_accept_drop < 0.0 || cfg.max_accept_drop > 1.0 {
+        return DsStatus.shape;
+    }
+    if cfg.loss_mode == DsMtpLossMode.soft_kl || cfg.loss_mode == DsMtpLossMode.hybrid {
+        if cfg.distill_topk < 1 || cfg.distill_topk > DS_SOFT_MTP_MAX_TOPK ||
+           !gm_f64_finite(cfg.temperature) || cfg.temperature <= 0.0 || cfg.temperature > GM_MAX_TEMP {
+            return DsStatus.shape;
+        }
+    } else {
+        if !gm_f64_finite(cfg.temperature) || cfg.temperature < 0.0 || cfg.temperature > GM_MAX_TEMP {
+            return DsStatus.shape;
+        }
+    }
+    if cfg.loss_mode == DsMtpLossMode.hybrid {
+        if !gm_f64_finite(cfg.soft_kl_weight) || cfg.soft_kl_weight <= 0.0 || cfg.soft_kl_weight >= 1.0 {
+            return DsStatus.invalid_weights;
+        }
+    } else if !gm_f64_finite(cfg.soft_kl_weight) {
+        return DsStatus.invalid_weights;
+    }
+    return DsStatus.ok;
+}
+
+ds_soft_mtp_refuse :: (status: DsStatus, out_d_mtp_logp: [] f64) -> DsSoftMtpStepResult #effects(all) {
+    for i: 0..<out_d_mtp_logp.count {
+        out_d_mtp_logp[i] = 0.0;
+    }
+    return DsSoftMtpStepResult.{status = status};
+}
+
+// Compute single-position temperature-scaled Soft-MTP forward KL loss,
+// exact MTP logit gradient `dL/dz_i = (q_i - p_i) * T * scale`, optional
+// hard-CE term `-gold_mtp_logp`, and single-position speculative acceptance
+// probability `tv_accept = 1.0 - 0.5 * sum_i |p_i - q_i| = sum_i min(p_i, q_i)`.
+// Strictly detaches trunk gradients (`trunk_grad_scale = 0.0`) under `head_only`
+// and `detached` scopes, and zeroes `out_d_mtp_logp` on any refusal.
+ds_soft_mtp_kl_step :: (
+    cfg: DsSoftMtpConfig,
+    trunk_topk_logp: [] const f64,
+    mtp_topk_logp: [] const f64,
+    gold_mtp_logp: f64,
+    out_d_mtp_logp: [] f64
+) -> DsSoftMtpStepResult #export_c #effects(all) {
+    v := ds_validate_soft_mtp_config(cfg);
+    if v != DsStatus.ok {
+        return ds_soft_mtp_refuse(v, out_d_mtp_logp);
+    }
+    k := trunk_topk_logp.count;
+    if k < 1 || k > DS_SOFT_MTP_MAX_TOPK || mtp_topk_logp.count != k {
+        return ds_soft_mtp_refuse(DsStatus.shape, out_d_mtp_logp);
+    }
+    if cfg.loss_mode != DsMtpLossMode.hard_ce && k > cfg.distill_topk {
+        return ds_soft_mtp_refuse(DsStatus.shape, out_d_mtp_logp);
+    }
+    if out_d_mtp_logp.count < k {
+        return ds_soft_mtp_refuse(DsStatus.capacity, out_d_mtp_logp);
+    }
+    if !gm_f64_finite(gold_mtp_logp) || gold_mtp_logp > 0.0 {
+        return ds_soft_mtp_refuse(DsStatus.shape, out_d_mtp_logp);
+    }
+
+    max_t: f64 = 0.0;
+    max_m: f64 = 0.0;
+    for i: 0..<k {
+        zt := trunk_topk_logp[i];
+        zm := mtp_topk_logp[i];
+        if i == 0 || zt > max_t { max_t = zt; } // mutant: equivalent (when zt == max_t assignment is a no-op)
+        if i == 0 || zm > max_m { max_m = zm; } // mutant: equivalent (when zm == max_m assignment is a no-op)
+    }
+
+    eff_temp := ifx cfg.temperature > 0.0 then cfg.temperature else 1.0;
+    inv_temp := 1.0 / eff_temp;
+
+    scaled_t: [DS_SOFT_MTP_MAX_TOPK] f64;
+    scaled_m: [DS_SOFT_MTP_MAX_TOPK] f64;
+    exp_t: [DS_SOFT_MTP_MAX_TOPK] f64;
+    exp_m: [DS_SOFT_MTP_MAX_TOPK] f64;
+    z_t: f64 = 0.0;
+    z_m: f64 = 0.0;
+    for i: 0..<k {
+        dt := (trunk_topk_logp[i] - max_t) * inv_temp;
+        dm := (mtp_topk_logp[i] - max_m) * inv_temp;
+        if !gm_f64_finite(dt) || !gm_f64_finite(dm) {
+            return ds_soft_mtp_refuse(DsStatus.shape, out_d_mtp_logp);
+        }
+        et := exp(dt);
+        em := exp(dm);
+        scaled_t[i] = dt;
+        scaled_m[i] = dm;
+        exp_t[i] = et;
+        exp_m[i] = em;
+        z_t += et;
+        z_m += em;
+    }
+
+    log_zt := log(z_t);
+    log_zm := log(z_m);
+
+    kl_weight: f64 = 0.0;
+    ce_weight: f64 = 0.0;
+    if cfg.loss_mode == DsMtpLossMode.soft_kl {
+        kl_weight = 1.0;
+    } else if cfg.loss_mode == DsMtpLossMode.hard_ce {
+        ce_weight = 1.0;
+    } else {
+        kl_weight = cfg.soft_kl_weight;
+        ce_weight = 1.0 - cfg.soft_kl_weight;
+    }
+
+    grad_scale := cfg.mtp_loss_weight * kl_weight;
+    kl_raw: f64 = 0.0;
+    l1_diff: f64 = 0.0;
+    for i: 0..<k {
+        p_i := exp_t[i] / z_t;
+        q_i := exp_m[i] / z_m;
+        log_p := scaled_t[i] - log_zt;
+        log_q := scaled_m[i] - log_zm;
+        kl_raw += p_i * (log_p - log_q);
+        l1_diff += abs(p_i - q_i);
+        out_d_mtp_logp[i] = (q_i - p_i) * eff_temp * grad_scale;
+    }
+
+    kl_loss := ifx kl_weight > 0.0 then kl_raw * eff_temp * eff_temp else 0.0;
+    ce_loss := ifx ce_weight > 0.0 then -gold_mtp_logp else 0.0;
+    total_loss := cfg.mtp_loss_weight * (kl_weight * kl_loss + ce_weight * ce_loss);
+    tv_accept := 1.0 - 0.5 * l1_diff;
+    trunk_scale := ifx cfg.train_scope == DsMtpTrainScope.joint then cfg.mtp_loss_weight else 0.0;
+
+    return DsSoftMtpStepResult.{
+        status = DsStatus.ok,
+        kl_loss = kl_loss,
+        ce_loss = ce_loss,
+        total_loss = total_loss,
+        tv_accept = tv_accept,
+        trunk_grad_scale = trunk_scale,
+        mtp_grad_scale = cfg.mtp_loss_weight,
+        valid_tokens = 1
+    };
+}
+
+// Enforce held-out speculative acceptance floor (`current_tv >= min_tv`) and
+// maximum regression stop gate (`baseline_tv - current_tv <= max_drop`).
+ds_mtp_acceptance_gate :: (
+    baseline_tv: f64,
+    current_tv: f64,
+    min_tv: f64,
+    max_drop: f64
+) -> DsStage6Report #export_c #effects(all) {
+    if !gm_f64_finite(baseline_tv) || baseline_tv < 0.0 || baseline_tv > 1.0 ||
+       !gm_f64_finite(current_tv) || current_tv < 0.0 || current_tv > 1.0 ||
+       !gm_f64_finite(min_tv) || min_tv < 0.0 || min_tv > 1.0 ||
+       !gm_f64_finite(max_drop) || max_drop < 0.0 || max_drop > 1.0 {
+        return DsStage6Report.{status = DsStatus.shape, gate_reason = QgReason.invalid_input};
+    }
+
+    exp_toks := 1.0 + current_tv;
+    if current_tv < min_tv || (baseline_tv - current_tv) > max_drop {
+        return DsStage6Report.{
+            status = DsStatus.stage6_gate_failed,
+            gate_reason = QgReason.gate2_mtp_accept_low,
+            passed = false,
+            per_token_accept_rate = current_tv,
+            expected_tokens_per_step = exp_toks
+        };
+    }
+
+    return DsStage6Report.{
+        status = DsStatus.ok,
+        gate_reason = QgReason.all_gates_passed,
+        passed = true,
+        per_token_accept_rate = current_tv,
+        expected_tokens_per_step = exp_toks
     };
 }
 
@@ -1276,4 +1513,423 @@ ds_plan_tensor_export :: (
     }
     #assert abs(sum_w - 1.0) < 1.0e-12;
     #assert pl.weights[pl.primary_teacher] >= 0.45 - 1.0e-12;
+}
+
+#test "Soft-MTP config validation and fail-closed refusal branches" {
+    nan := 0.0 / 0.0;
+    inf := 1.0e308 * 10.0;
+
+    base := DsSoftMtpConfig.{
+        loss_mode = DsMtpLossMode.soft_kl,
+        train_scope = DsMtpTrainScope.head_only,
+        mtp_loss_weight = 0.3,
+        soft_kl_weight = 0.0,
+        temperature = 1.0,
+        distill_topk = 64,
+        trunk_frozen = true,
+        lm_head_frozen = true,
+        mtp_trainable = true,
+        min_accept_tv = 0.72,
+        max_accept_drop = 0.05
+    };
+    #assert ds_validate_soft_mtp_config(base) == DsStatus.ok;
+
+    // Exact inclusive bounds: topk in [1, 256], temperature in (0, 100], min_accept_tv & max_accept_drop in [0, 1].
+    c_lo := base;
+    c_lo.distill_topk = 1;
+    c_lo.min_accept_tv = 0.0;
+    c_lo.max_accept_drop = 0.0;
+    #assert ds_validate_soft_mtp_config(c_lo) == DsStatus.ok;
+
+    c_hi := base;
+    c_hi.distill_topk = 256;
+    c_hi.temperature = GM_MAX_TEMP;
+    c_hi.min_accept_tv = 1.0;
+    c_hi.max_accept_drop = 1.0;
+    #assert ds_validate_soft_mtp_config(c_hi) == DsStatus.ok;
+
+    // Scope & freeze-flag rules:
+    //   - mtp_trainable=false always refused
+    //   - head_only requires trunk_frozen && lm_head_frozen
+    //   - detached allows trunk_frozen=false & lm_head_frozen=false
+    //   - joint requires !trunk_frozen
+    b := base; b.mtp_trainable = false;
+    #assert ds_validate_soft_mtp_config(b) == DsStatus.stage6_not_frozen;
+    b = base; b.trunk_frozen = false;
+    #assert ds_validate_soft_mtp_config(b) == DsStatus.stage6_not_frozen;
+    b = base; b.lm_head_frozen = false;
+    #assert ds_validate_soft_mtp_config(b) == DsStatus.stage6_not_frozen;
+
+    c_det := base;
+    c_det.train_scope = DsMtpTrainScope.detached;
+    c_det.trunk_frozen = false;
+    c_det.lm_head_frozen = false;
+    #assert ds_validate_soft_mtp_config(c_det) == DsStatus.ok;
+    c_det.mtp_trainable = false;
+    #assert ds_validate_soft_mtp_config(c_det) == DsStatus.stage6_not_frozen;
+
+    c_jnt := base;
+    c_jnt.train_scope = DsMtpTrainScope.joint;
+    #assert ds_validate_soft_mtp_config(c_jnt) == DsStatus.stage6_not_frozen;
+    c_jnt.trunk_frozen = false;
+    #assert ds_validate_soft_mtp_config(c_jnt) == DsStatus.ok;
+
+    // Weights & bounds refusals:
+    b = base; b.mtp_loss_weight = 0.0; #assert ds_validate_soft_mtp_config(b) == DsStatus.invalid_weights;
+    b = base; b.mtp_loss_weight = -0.1; #assert ds_validate_soft_mtp_config(b) == DsStatus.invalid_weights;
+    b = base; b.mtp_loss_weight = nan; #assert ds_validate_soft_mtp_config(b) == DsStatus.invalid_weights;
+    b = base; b.mtp_loss_weight = inf; #assert ds_validate_soft_mtp_config(b) == DsStatus.invalid_weights;
+
+    b = base; b.min_accept_tv = -0.01; #assert ds_validate_soft_mtp_config(b) == DsStatus.shape;
+    b = base; b.min_accept_tv = 1.01; #assert ds_validate_soft_mtp_config(b) == DsStatus.shape;
+    b = base; b.min_accept_tv = nan; #assert ds_validate_soft_mtp_config(b) == DsStatus.shape;
+    b = base; b.max_accept_drop = -0.01; #assert ds_validate_soft_mtp_config(b) == DsStatus.shape;
+    b = base; b.max_accept_drop = 1.01; #assert ds_validate_soft_mtp_config(b) == DsStatus.shape;
+    b = base; b.max_accept_drop = inf; #assert ds_validate_soft_mtp_config(b) == DsStatus.shape;
+
+    // soft_kl / hybrid topk & temperature bounds:
+    b = base; b.distill_topk = 0; #assert ds_validate_soft_mtp_config(b) == DsStatus.shape;
+    b = base; b.distill_topk = 257; #assert ds_validate_soft_mtp_config(b) == DsStatus.shape;
+    b = base; b.temperature = 0.0; #assert ds_validate_soft_mtp_config(b) == DsStatus.shape;
+    b = base; b.temperature = -1.0; #assert ds_validate_soft_mtp_config(b) == DsStatus.shape;
+    b = base; b.temperature = GM_MAX_TEMP + 0.01; #assert ds_validate_soft_mtp_config(b) == DsStatus.shape;
+    b = base; b.temperature = nan; #assert ds_validate_soft_mtp_config(b) == DsStatus.shape;
+    b = base; b.soft_kl_weight = nan; #assert ds_validate_soft_mtp_config(b) == DsStatus.invalid_weights;
+
+    // hybrid requires soft_kl_weight strictly in (0, 1) plus valid topk & temperature:
+    c_hyb := base;
+    c_hyb.loss_mode = DsMtpLossMode.hybrid;
+    c_hyb.soft_kl_weight = 0.5;
+    #assert ds_validate_soft_mtp_config(c_hyb) == DsStatus.ok;
+    b = c_hyb; b.soft_kl_weight = 0.0; #assert ds_validate_soft_mtp_config(b) == DsStatus.invalid_weights;
+    b = c_hyb; b.soft_kl_weight = 1.0; #assert ds_validate_soft_mtp_config(b) == DsStatus.invalid_weights;
+    b = c_hyb; b.soft_kl_weight = nan; #assert ds_validate_soft_mtp_config(b) == DsStatus.invalid_weights;
+    b = c_hyb; b.distill_topk = 0; #assert ds_validate_soft_mtp_config(b) == DsStatus.shape;
+    b = c_hyb; b.temperature = 0.0; #assert ds_validate_soft_mtp_config(b) == DsStatus.shape;
+
+    // hard_ce allows default distill_topk=0 and temperature=0.0, while rejecting bad temperature or NaN weights:
+    c_ce := base;
+    c_ce.loss_mode = DsMtpLossMode.hard_ce;
+    c_ce.distill_topk = 0;
+    c_ce.temperature = 0.0;
+    #assert ds_validate_soft_mtp_config(c_ce) == DsStatus.ok;
+    b = c_ce; b.temperature = GM_MAX_TEMP; #assert ds_validate_soft_mtp_config(b) == DsStatus.ok;
+    b = c_ce; b.temperature = -0.01; #assert ds_validate_soft_mtp_config(b) == DsStatus.shape;
+    b = c_ce; b.temperature = GM_MAX_TEMP + 0.01; #assert ds_validate_soft_mtp_config(b) == DsStatus.shape;
+    b = c_ce; b.temperature = nan; #assert ds_validate_soft_mtp_config(b) == DsStatus.shape;
+    b = c_ce; b.soft_kl_weight = inf; #assert ds_validate_soft_mtp_config(b) == DsStatus.invalid_weights;
+}
+
+#test "Soft-MTP KL step: exact zero parity, central FD gradients, scopes, hard_ce, stability, and refusal zeroing" {
+    nan := 0.0 / 0.0;
+    inf := 1.0e308 * 10.0;
+
+    cfg_kl := DsSoftMtpConfig.{
+        loss_mode = DsMtpLossMode.soft_kl,
+        train_scope = DsMtpTrainScope.head_only,
+        mtp_loss_weight = 0.3,
+        soft_kl_weight = 0.0,
+        temperature = 2.0,
+        distill_topk = 4,
+        trunk_frozen = true,
+        lm_head_frozen = true,
+        mtp_trainable = true,
+        min_accept_tv = 0.72,
+        max_accept_drop = 0.05
+    };
+
+    // 1. Exact parity: mtp_topk_logp == trunk_topk_logp -> KL == 0.0, grad == 0.0, tv_accept == 1.0!
+    z_tr := [4] f64.[-0.5, -1.2, -2.4, -3.1];
+    grad: [4] f64;
+    r_eq := ds_soft_mtp_kl_step(cfg_kl, z_tr[..], z_tr[..], -1.5, grad[..]);
+    #assert r_eq.status == DsStatus.ok && r_eq.valid_tokens == 1;
+    #assert r_eq.kl_loss == 0.0 && r_eq.ce_loss == 0.0 && r_eq.total_loss == 0.0 && r_eq.tv_accept == 1.0;
+    #assert r_eq.trunk_grad_scale == 0.0 && r_eq.mtp_grad_scale == 0.3;
+    for i: 0..<4 {
+        #assert grad[i] == 0.0;
+    }
+
+    // 2. Central finite-difference gradient parity for soft_kl (T = 2.0) and hybrid (T = 1.5, soft_kl_weight = 0.7):
+    z_mtp := [4] f64.[-1.3, -0.4, -1.8, -2.9];
+    r_kl := ds_soft_mtp_kl_step(cfg_kl, z_tr[..], z_mtp[..], -1.5, grad[..]);
+    #assert r_kl.status == DsStatus.ok && r_kl.valid_tokens == 1;
+    #assert r_kl.kl_loss > 0.0 && r_kl.ce_loss == 0.0;
+    #assert abs(r_kl.total_loss - 0.3 * r_kl.kl_loss) < 1.0e-12;
+    #assert r_kl.tv_accept > 0.0 && r_kl.tv_accept < 1.0;
+    #assert r_kl.trunk_grad_scale == 0.0 && r_kl.mtp_grad_scale == 0.3;
+
+    eps := 1.0e-6;
+    tmp_g: [4] f64;
+    for j: 0..<4 {
+        zp := z_mtp;
+        zm := z_mtp;
+        zp[j] += eps;
+        zm[j] -= eps;
+        rp := ds_soft_mtp_kl_step(cfg_kl, z_tr[..], zp[..], -1.5, tmp_g[..]);
+        rm := ds_soft_mtp_kl_step(cfg_kl, z_tr[..], zm[..], -1.5, tmp_g[..]);
+        fd := (rp.total_loss - rm.total_loss) / (2.0 * eps);
+        #assert abs(grad[j] - fd) < 1.0e-7;
+    }
+
+    cfg_hyb := cfg_kl;
+    cfg_hyb.loss_mode = DsMtpLossMode.hybrid;
+    cfg_hyb.soft_kl_weight = 0.7;
+    cfg_hyb.mtp_loss_weight = 0.4;
+    cfg_hyb.temperature = 1.5;
+    r_hyb := ds_soft_mtp_kl_step(cfg_hyb, z_tr[..], z_mtp[..], -1.25, grad[..]);
+    #assert r_hyb.status == DsStatus.ok && r_hyb.valid_tokens == 1;
+    #assert r_hyb.kl_loss > 0.0 && abs(r_hyb.ce_loss - 1.25) < 1.0e-12;
+    #assert abs(r_hyb.total_loss - 0.4 * (0.7 * r_hyb.kl_loss + 0.3 * 1.25)) < 1.0e-12;
+    for j: 0..<4 {
+        zp := z_mtp;
+        zm := z_mtp;
+        zp[j] += eps;
+        zm[j] -= eps;
+        rp := ds_soft_mtp_kl_step(cfg_hyb, z_tr[..], zp[..], -1.25, tmp_g[..]);
+        rm := ds_soft_mtp_kl_step(cfg_hyb, z_tr[..], zm[..], -1.25, tmp_g[..]);
+        fd := (rp.total_loss - rm.total_loss) / (2.0 * eps);
+        #assert abs(grad[j] - fd) < 1.0e-7;
+    }
+
+    // 3. hard_ce mode (default T=0.0 -> eff_temp=1.0, and explicit T=2.0):
+    cfg_ce := cfg_kl;
+    cfg_ce.loss_mode = DsMtpLossMode.hard_ce;
+    cfg_ce.distill_topk = 0;
+    cfg_ce.temperature = 0.0;
+    r_ce0 := ds_soft_mtp_kl_step(cfg_ce, z_tr[..], z_mtp[..], -2.0, grad[..]);
+    #assert r_ce0.status == DsStatus.ok && r_ce0.kl_loss == 0.0 && r_ce0.ce_loss == 2.0;
+    #assert abs(r_ce0.total_loss - 0.6) < 1.0e-12 && r_ce0.tv_accept > 0.0 && r_ce0.tv_accept < 1.0;
+    for i: 0..<4 { #assert grad[i] == 0.0; }
+
+    cfg_ce.temperature = 2.0;
+    r_ce2 := ds_soft_mtp_kl_step(cfg_ce, z_tr[..], z_mtp[..], 0.0, grad[..]);
+    #assert r_ce2.status == DsStatus.ok && r_ce2.kl_loss == 0.0 && r_ce2.ce_loss == 0.0 && r_ce2.total_loss == 0.0;
+    #assert abs(r_ce2.tv_accept - r_kl.tv_accept) < 1.0e-12 && abs(r_ce2.tv_accept - r_ce0.tv_accept) > 1.0e-3;
+
+    // 4. Scope gradient scales: head_only & detached -> trunk_grad_scale == 0.0; joint -> mtp_loss_weight!
+    cfg_det := cfg_kl;
+    cfg_det.train_scope = DsMtpTrainScope.detached;
+    cfg_det.trunk_frozen = false;
+    cfg_det.lm_head_frozen = false;
+    r_det := ds_soft_mtp_kl_step(cfg_det, z_tr[..], z_mtp[..], -1.0, grad[..]);
+    #assert r_det.status == DsStatus.ok && r_det.trunk_grad_scale == 0.0 && r_det.mtp_grad_scale == 0.3;
+
+    cfg_jnt := cfg_det;
+    cfg_jnt.train_scope = DsMtpTrainScope.joint;
+    r_jnt := ds_soft_mtp_kl_step(cfg_jnt, z_tr[..], z_mtp[..], -1.0, grad[..]);
+    #assert r_jnt.status == DsStatus.ok && r_jnt.trunk_grad_scale == 0.3 && r_jnt.mtp_grad_scale == 0.3;
+
+    // 5. Logit max-shift stability (large negative & large positive logits) + exact K=1 and K=256 boundaries!
+    z_neg_t := [2] f64.[-1000.0, -1001.0];
+    z_neg_m := [2] f64.[-1001.0, -1000.0];
+    z_ref_t := [2] f64.[0.0, -1.0];
+    z_ref_m := [2] f64.[-1.0, 0.0];
+    z_pos_t := [2] f64.[999.0, 1000.0];
+    z_pos_m := [2] f64.[1000.0, 999.0];
+    g2_a: [2] f64;
+    g2_b: [2] f64;
+    g2_c: [2] f64;
+    cfg_t1 := cfg_kl;
+    cfg_t1.temperature = 1.0;
+    r_neg := ds_soft_mtp_kl_step(cfg_t1, z_neg_t[..], z_neg_m[..], 0.0, g2_a[..]);
+    r_ref := ds_soft_mtp_kl_step(cfg_t1, z_ref_t[..], z_ref_m[..], 0.0, g2_b[..]);
+    r_pos := ds_soft_mtp_kl_step(cfg_t1, z_pos_t[..], z_pos_m[..], 0.0, g2_c[..]);
+    #assert r_neg.status == DsStatus.ok && r_ref.status == DsStatus.ok && r_pos.status == DsStatus.ok;
+    #assert abs(r_neg.kl_loss - r_ref.kl_loss) < 1.0e-12 && abs(r_pos.kl_loss - r_ref.kl_loss) < 1.0e-12;
+    #assert abs(g2_a[0] - g2_b[0]) < 1.0e-12 && abs(g2_c[1] - g2_b[0]) < 1.0e-12;
+
+    r_k1 := ds_soft_mtp_kl_step(cfg_t1, z_ref_t[0..<1], z_ref_m[0..<1], 0.0, g2_a[0..<1]);
+    #assert r_k1.status == DsStatus.ok && r_k1.kl_loss == 0.0 && r_k1.tv_accept == 1.0 && g2_a[0] == 0.0;
+
+    z257: [257] f64;
+    g257: [257] f64;
+    cfg_256 := cfg_t1;
+    cfg_256.distill_topk = 256;
+    #assert ds_soft_mtp_kl_step(cfg_256, z257[0..<256], z257[0..<256], 0.0, g257[0..<256]).status == DsStatus.ok;
+    #assert ds_soft_mtp_kl_step(cfg_256, z257[..], z257[..], 0.0, g257[..]).status == DsStatus.shape;
+    cfg_ce_257 := cfg_ce;
+    #assert ds_soft_mtp_kl_step(cfg_ce_257, z257[0..<256], z257[0..<256], 0.0, g257[0..<256]).status == DsStatus.ok;
+    #assert ds_soft_mtp_kl_step(cfg_ce_257, z257[..], z257[..], 0.0, g257[..]).status == DsStatus.shape;
+
+    // 6. Every fail-closed refusal path zeroes out_d_mtp_logp completely!
+    bad_cfg := cfg_kl; bad_cfg.mtp_trainable = false;
+    grad = [4] f64.[9.0, -7.0, 3.0, 5.0];
+    r_bad := ds_soft_mtp_kl_step(bad_cfg, z_tr[..], z_mtp[..], -1.0, grad[..]);
+    #assert r_bad.status == DsStatus.stage6_not_frozen && r_bad.valid_tokens == 0;
+    for i: 0..<4 { #assert grad[i] == 0.0; }
+
+    grad = [4] f64.[9.0, -7.0, 3.0, 5.0];
+    #assert ds_soft_mtp_kl_step(cfg_kl, z_tr[0..<0], z_mtp[0..<0], -1.0, grad[..]).status == DsStatus.shape;
+    for i: 0..<4 { #assert grad[i] == 0.0; }
+
+    grad = [4] f64.[9.0, -7.0, 3.0, 5.0];
+    #assert ds_soft_mtp_kl_step(cfg_kl, z_tr[..], z_mtp[0..<3], -1.0, grad[..]).status == DsStatus.shape;
+    for i: 0..<4 { #assert grad[i] == 0.0; }
+
+    cfg_k3 := cfg_kl; cfg_k3.distill_topk = 3;
+    grad = [4] f64.[9.0, -7.0, 3.0, 5.0];
+    #assert ds_soft_mtp_kl_step(cfg_k3, z_tr[..], z_mtp[..], -1.0, grad[..]).status == DsStatus.shape;
+    for i: 0..<4 { #assert grad[i] == 0.0; }
+
+    grad = [4] f64.[9.0, -7.0, 3.0, 5.0];
+    #assert ds_soft_mtp_kl_step(cfg_kl, z_tr[..], z_mtp[..], -1.0, grad[0..<3]).status == DsStatus.capacity;
+    for i: 0..<3 { #assert grad[i] == 0.0; }
+
+    grad = [4] f64.[9.0, -7.0, 3.0, 5.0];
+    #assert ds_soft_mtp_kl_step(cfg_kl, z_tr[..], z_mtp[..], nan, grad[..]).status == DsStatus.shape;
+    for i: 0..<4 { #assert grad[i] == 0.0; }
+
+    grad = [4] f64.[9.0, -7.0, 3.0, 5.0];
+    #assert ds_soft_mtp_kl_step(cfg_kl, z_tr[..], z_mtp[..], 0.01, grad[..]).status == DsStatus.shape;
+    for i: 0..<4 { #assert grad[i] == 0.0; }
+
+    z_nan := [4] f64.[-0.5, nan, -2.0, -3.0];
+    z_inf := [4] f64.[-0.5, -1.0, inf, -3.0];
+    z_ninf := [4] f64.[-inf, -inf, -inf, -inf];
+    z_nan0 := [4] f64.[nan, -1.0, -2.0, -3.0];
+    grad = [4] f64.[9.0, -7.0, 3.0, 5.0];
+    #assert ds_soft_mtp_kl_step(cfg_kl, z_nan[..], z_mtp[..], -1.0, grad[..]).status == DsStatus.shape;
+    for i: 0..<4 { #assert grad[i] == 0.0; }
+    grad = [4] f64.[9.0, -7.0, 3.0, 5.0];
+    #assert ds_soft_mtp_kl_step(cfg_kl, z_tr[..], z_inf[..], -1.0, grad[..]).status == DsStatus.shape;
+    for i: 0..<4 { #assert grad[i] == 0.0; }
+    grad = [4] f64.[9.0, -7.0, 3.0, 5.0];
+    #assert ds_soft_mtp_kl_step(cfg_kl, z_ninf[..], z_mtp[..], -1.0, grad[..]).status == DsStatus.shape;
+    for i: 0..<4 { #assert grad[i] == 0.0; }
+    grad = [4] f64.[9.0, -7.0, 3.0, 5.0];
+    #assert ds_soft_mtp_kl_step(cfg_kl, z_nan0[..], z_mtp[..], -1.0, grad[..]).status == DsStatus.shape;
+    for i: 0..<4 { #assert grad[i] == 0.0; }
+
+    // Overflow in scaled logit difference or subnormal temperature fails closed and zeroes grad:
+    z_ov := [2] f64.[1.0e308, -1.0e308];
+    g2_a = [2] f64.[4.0, -4.0];
+    #assert ds_soft_mtp_kl_step(cfg_t1, z_ov[..], z_ref_m[..], 0.0, g2_a[..]).status == DsStatus.shape;
+    #assert g2_a[0] == 0.0 && g2_a[1] == 0.0;
+    g2_a = [2] f64.[4.0, -4.0];
+    #assert ds_soft_mtp_kl_step(cfg_t1, z_ref_t[..], z_ov[..], 0.0, g2_a[..]).status == DsStatus.shape;
+    #assert g2_a[0] == 0.0 && g2_a[1] == 0.0;
+    cfg_sub := cfg_t1;
+    cfg_sub.temperature = 1.0e-320;
+    g2_a = [2] f64.[4.0, -4.0];
+    #assert ds_soft_mtp_kl_step(cfg_sub, z_ref_t[..], z_ref_m[..], 0.0, g2_a[..]).status == DsStatus.shape;
+    #assert g2_a[0] == 0.0 && g2_a[1] == 0.0;
+}
+
+#test "Soft-MTP held-out acceptance floor and max-regression stop gate" {
+    nan := 0.0 / 0.0;
+    inf := 1.0e308 * 10.0;
+
+    // Exact binary64 boundaries: current_tv == min_tv and baseline_tv - current_tv == max_drop!
+    g_eq := ds_mtp_acceptance_gate(0.875, 0.8125, 0.8125, 0.0625);
+    #assert g_eq.status == DsStatus.ok && g_eq.passed && g_eq.gate_reason == QgReason.all_gates_passed;
+    #assert g_eq.per_token_accept_rate == 0.8125 && abs(g_eq.expected_tokens_per_step - 1.8125) < 1.0e-12;
+
+    // Extreme [0.0, 1.0] bounds pass when constraints hold:
+    g_lo := ds_mtp_acceptance_gate(0.0, 0.0, 0.0, 0.0);
+    #assert g_lo.status == DsStatus.ok && g_lo.passed && g_lo.expected_tokens_per_step == 1.0;
+    g_hi := ds_mtp_acceptance_gate(1.0, 1.0, 1.0, 1.0);
+    #assert g_hi.status == DsStatus.ok && g_hi.passed && g_hi.expected_tokens_per_step == 2.0;
+
+    // Improvement over baseline passes when >= min_tv, fails when < min_tv:
+    g_imp := ds_mtp_acceptance_gate(0.70, 0.80, 0.72, 0.02);
+    #assert g_imp.status == DsStatus.ok && g_imp.passed;
+    g_low := ds_mtp_acceptance_gate(0.60, 0.719, 0.72, 0.10);
+    #assert g_low.status == DsStatus.stage6_gate_failed && !g_low.passed && g_low.gate_reason == QgReason.gate2_mtp_accept_low;
+    #assert abs(g_low.per_token_accept_rate - 0.719) < 1.0e-12 && abs(g_low.expected_tokens_per_step - 1.719) < 1.0e-12;
+
+    // Regression beyond max_drop fails even when current_tv >= min_tv!
+    g_reg := ds_mtp_acceptance_gate(0.875, 0.8125, 0.72, 0.0624);
+    #assert g_reg.status == DsStatus.stage6_gate_failed && !g_reg.passed && g_reg.gate_reason == QgReason.gate2_mtp_accept_low;
+    #assert g_reg.per_token_accept_rate == 0.8125 && abs(g_reg.expected_tokens_per_step - 1.8125) < 1.0e-12;
+
+    // All invalid parameter domains fail closed with DsStatus.shape & QgReason.invalid_input:
+    #assert ds_mtp_acceptance_gate(-0.01, 0.8, 0.7, 0.05).status == DsStatus.shape;
+    #assert ds_mtp_acceptance_gate(1.01, 0.8, 0.7, 0.05).status == DsStatus.shape;
+    #assert ds_mtp_acceptance_gate(nan, 0.8, 0.7, 0.05).status == DsStatus.shape;
+    #assert ds_mtp_acceptance_gate(0.8, -0.01, 0.7, 0.05).status == DsStatus.shape;
+    #assert ds_mtp_acceptance_gate(0.8, 1.01, 0.7, 0.05).status == DsStatus.shape;
+    #assert ds_mtp_acceptance_gate(0.8, inf, 0.7, 0.05).status == DsStatus.shape;
+    #assert ds_mtp_acceptance_gate(0.8, 0.8, -0.01, 0.05).status == DsStatus.shape;
+    #assert ds_mtp_acceptance_gate(0.8, 0.8, 1.01, 0.05).status == DsStatus.shape;
+    #assert ds_mtp_acceptance_gate(0.8, 0.8, nan, 0.05).status == DsStatus.shape;
+    #assert ds_mtp_acceptance_gate(0.8, 0.8, 0.7, -0.01).status == DsStatus.shape;
+    #assert ds_mtp_acceptance_gate(0.8, 0.8, 0.7, 1.01).status == DsStatus.shape;
+    g_bad := ds_mtp_acceptance_gate(0.8, 0.8, 0.7, nan);
+    #assert g_bad.status == DsStatus.shape && !g_bad.passed && g_bad.gate_reason == QgReason.invalid_input;
+}
+
+#forall "Soft-MTP KL step preserves KL>=0, zero-sum logit grad, TV=sum min(p,q), and FD parity across modes, scopes, and temperatures" mode_idx: 0..<3, scope_idx: 0..<3, temp_idx: 0..<3 {
+    modes := [3] DsMtpLossMode.[DsMtpLossMode.hard_ce, DsMtpLossMode.soft_kl, DsMtpLossMode.hybrid];
+    scopes := [3] DsMtpTrainScope.[DsMtpTrainScope.head_only, DsMtpTrainScope.detached, DsMtpTrainScope.joint];
+    temps := [3] f64.[0.5, 1.0, 2.0];
+
+    mode := modes[mode_idx];
+    scope := scopes[scope_idx];
+    temp := temps[temp_idx];
+
+    cfg := DsSoftMtpConfig.{
+        loss_mode = mode,
+        train_scope = scope,
+        mtp_loss_weight = 0.25,
+        soft_kl_weight = 0.6,
+        temperature = temp,
+        distill_topk = 4,
+        trunk_frozen = scope == DsMtpTrainScope.head_only,
+        lm_head_frozen = scope == DsMtpTrainScope.head_only,
+        mtp_trainable = true,
+        min_accept_tv = 0.72,
+        max_accept_drop = 0.05
+    };
+
+    z_t := [4] f64.[0.6, -0.3, -1.1, -2.0];
+    z_m := [4] f64.[-0.2, 0.4, -0.9, -1.7];
+    grad: [4] f64;
+    res := ds_soft_mtp_kl_step(cfg, z_t[..], z_m[..], -0.8, grad[..]);
+    #assert res.status == DsStatus.ok && res.valid_tokens == 1;
+    #assert res.kl_loss >= 0.0 && res.ce_loss >= 0.0 && res.total_loss >= 0.0;
+    #assert res.tv_accept >= 0.0 && res.tv_accept <= 1.0;
+
+    exp_trunk := ifx scope == DsMtpTrainScope.joint then 0.25 else 0.0;
+    #assert res.trunk_grad_scale == exp_trunk && res.mtp_grad_scale == 0.25;
+
+    // Independent softmax oracle verifying tv_accept == sum_i min(p_i, q_i):
+    et: [4] f64;
+    em: [4] f64;
+    zt_sum: f64 = 0.0;
+    zm_sum: f64 = 0.0;
+    for i: 0..<4 {
+        et[i] = exp(z_t[i] / temp);
+        em[i] = exp(z_m[i] / temp);
+        zt_sum += et[i];
+        zm_sum += em[i];
+    }
+    min_sum: f64 = 0.0;
+    grad_sum: f64 = 0.0;
+    for i: 0..<4 {
+        pi := et[i] / zt_sum;
+        qi := em[i] / zm_sum;
+        min_sum += ifx pi < qi then pi else qi;
+        grad_sum += grad[i];
+    }
+    #assert abs(res.tv_accept - min_sum) < 1.0e-12;
+    #assert abs(grad_sum) < 1.0e-12;
+
+    // Central finite-difference check for all 4 coordinates:
+    eps := 1.0e-6;
+    tmp_g: [4] f64;
+    for j: 0..<4 {
+        zp := z_m;
+        zm := z_m;
+        zp[j] += eps;
+        zm[j] -= eps;
+        rp := ds_soft_mtp_kl_step(cfg, z_t[..], zp[..], -0.8, tmp_g[..]);
+        rm := ds_soft_mtp_kl_step(cfg, z_t[..], zm[..], -0.8, tmp_g[..]);
+        fd := (rp.total_loss - rm.total_loss) / (2.0 * eps);
+        #assert abs(grad[j] - fd) < 1.0e-7;
+    }
+
+    // Exact parity always yields KL == 0.0, tv_accept == 1.0, and zero logit gradient:
+    r_eq := ds_soft_mtp_kl_step(cfg, z_t[..], z_t[..], -0.8, tmp_g[..]);
+    #assert r_eq.status == DsStatus.ok && r_eq.kl_loss == 0.0 && r_eq.tv_accept == 1.0;
+    for j: 0..<4 { #assert tmp_g[j] == 0.0; }
 }
