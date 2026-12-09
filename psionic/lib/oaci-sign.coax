@@ -1,14 +1,86 @@
-// Authority OACI v1 `blind_usage` P-256 ECDSA Receipt Sign & Verify (`oaci-sign.coax`).
+// Authority OACI v1 `blind_usage` & `openagents.att.v2` Post-Quantum / Hash-Based Receipt
+// Signing, Verification & Admission Policy (`oaci-sign.coax`, RFC-002 / RFC-003 §6.2).
 //
-// Thin #authority signing/verification wrapper over `psionic/lib/oaci.coax` and
-// `@coax/crypto/p256_ecdsa.coax` for RFC-002 §5.3 canonical `blind_usage` receipts.
+// Supports:
+//   - `OACI_SIG_P256_LEGACY (0x00)`: Classical ECDSA P-256 (Tier 1 legacy compatibility only)
+//   - `OACI_SIG_HASH_SLHDSA_256S (0x01)`: FIPS 205 SLH-DSA hash-only signatures (`@coax/crypto/slh_dsa.coax`)
+//   - `OACI_SIG_HASH_SHRINCS (0x02)`: Compact stateful/stateless SHRINCS hash-only signatures (`@coax/crypto/shrincs.coax`)
+//   - `OACI_SIG_HYBRID_P256_MLDSA87 (0x03)`: Hybrid P-256 + ML-DSA-87 (`@coax/crypto/p256_ecdsa.coax` + `@coax/crypto/ml_dsa.coax`)
+//   - `#authority oaci_admit_receipt_sig`: Fail-closed policy refusing classical-only receipts
+//     when `at_level >= 2` or `require_pq_receipt == true`, and refusing structured-lattice
+//     receipts when `OACI_FAMILY_STRUCTURED_LATTICE` is banned.
 //
 // Checks:
-//   ./coax/bin/coax test psionic/lib/oaci-sign.coax
-//   ./coax/bin/coax mutate psionic/lib/oaci-sign.coax --root-only --native
+//   ./coax/bin/coax test psionic/lib/oaci-sign.coax --pkg coax=coax/lib
+//   ./coax/bin/coax mutate psionic/lib/oaci-sign.coax --root-only --native --jobs 6 --pkg coax=coax/lib
 #load "oaci.coax";
 #load "@coax/crypto/p256_ecdsa.coax";
+#load "@coax/crypto/ml_dsa.coax";
+#load "@coax/crypto/slh_dsa.coax";
+#load "@coax/crypto/shrincs.coax";
 #authority;
+
+OACI_HYBRID_SIG_BYTES :: 64 + MLDSA87_SIG_BYTES; // 4691 B (p256_sig64 || mldsa87_sig4627)
+
+// ---------------------------------------------------------------------------
+// #authority Receipt Signature Family Policy (RFC-003 §6.2)
+// ---------------------------------------------------------------------------
+
+oaci_receipt_sig_family_mask :: (sig_alg: u8) -> u32 #export_c #effects(all) {
+  if sig_alg == OACI_SIG_P256_LEGACY         { return OACI_FAMILY_CLASSICAL_ECC; }
+  if sig_alg == OACI_SIG_HASH_SLHDSA_256S    { return OACI_FAMILY_HASH_SYMMETRIC; }
+  if sig_alg == OACI_SIG_HASH_SHRINCS        { return OACI_FAMILY_HASH_SYMMETRIC; }
+  if sig_alg == OACI_SIG_HYBRID_P256_MLDSA87 { return OACI_FAMILY_CLASSICAL_ECC | OACI_FAMILY_STRUCTURED_LATTICE; }
+  return 0;
+}
+
+// Fail-closed receipt signature admission gate:
+//   - Refuses invalid at_level, unknown ban bits, or unknown sig_alg.
+//   - Refuses classical P-256-only receipts when at_level >= 2 or require_pq_receipt == true.
+//   - Refuses hybrid P-256 + ML-DSA-87 receipts when STRUCTURED_LATTICE is banned and PQ is required
+//     (or when all families of the receipt are banned).
+oaci_admit_receipt_sig :: (
+  at_level: int,
+  require_pq_receipt: bool,
+  banned_family_mask: u32,
+  sig_alg: u8
+) -> bool #export_c #effects(all) {
+  if !oaci_tier_valid(at_level) { return false; }
+  if (banned_family_mask & (OACI_FAMILY_KNOWN_MASK ^ CB_MAX32)) != 0 { return false; }
+  fam := oaci_receipt_sig_family_mask(sig_alg);
+  if fam == 0 { return false; }
+  surviving_all := fam & (banned_family_mask ^ CB_MAX32);
+  if surviving_all == 0 { return false; }
+  if at_level >= OACI_TIER_HARDENED_OS || require_pq_receipt {
+    surviving_pq := surviving_all & (OACI_FAMILY_CLASSICAL_ECC ^ CB_MAX32);
+    if surviving_pq == 0 { return false; }
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Internal Domain Context Helpers
+// ---------------------------------------------------------------------------
+
+oaci_usage_ctx :: (out24: [] u8) #effects(all) {
+  s := "openagents.oaci.usage.v1";
+  for i: 0..<24 { out24[i] = s[i]; }
+}
+
+oaci_att_ctx :: (out17: [] u8) #effects(all) {
+  s := "openagents.att.v2";
+  for i: 0..<17 { out17[i] = s[i]; }
+}
+
+oaci_copy_ctx255 :: (ctx: [] const u8, out255: [] u8) -> bool #effects(all) {
+  if ctx.count > 255 || out255.count < ctx.count { return false; }
+  for i: 0..<ctx.count { out255[i] = ctx[i]; }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Legacy P-256 ECDSA Receipt Sign & Verify (`OACI_SIG_P256_LEGACY = 0x00`)
+// ---------------------------------------------------------------------------
 
 oaci_sign_blind_usage :: (u: OaciBlindUsage, signer_sk32: [] const u8, out_sig64: [] u8) -> bool #export_c #effects(all) {
   if signer_sk32.count != 32 || out_sig64.count != 64 { return false; }
@@ -31,22 +103,488 @@ oaci_verify_blind_usage :: (u: OaciBlindUsage, signer_pk65: [] const u8, sig64: 
   return p256_verify(digest[..], pk_c[..], sig_c[..], false);
 }
 
-#test "P-256 blind_usage sign and verify guards (fast)" {
-  sig_sk: [32] u8; sig_pk: [65] u8; sig64: [64] u8;
+// ---------------------------------------------------------------------------
+// Hash-Only SLH-DSA Sign & Verify (`OACI_SIG_HASH_SLHDSA_256S = 0x01`)
+// ---------------------------------------------------------------------------
+
+oaci_sign_digest_slhdsa :: (
+  slh_alg: int,
+  ws: [] SlhDsaWork,
+  sk: [] const u8,
+  digest32: [] const u8,
+  ctx: [] const u8,
+  out_sig: [] u8
+) -> bool #export_c #effects(all) {
+  p := slh_params(slh_alg);
+  if !p.ok || sk.count != p.sk_bytes || digest32.count != 32 || out_sig.count != p.sig_bytes {
+    return false;
+  }
+  ctx_c: [255] u8;
+  if !oaci_copy_ctx255(ctx, ctx_c[..]) { return false; }
+  sk_c: [SLH_256S_SK_BYTES] u8;
+  d_c: [32] u8;
+  defer { secure_zero(sk_c[..]); } // mutant: equivalent (dead stack key wipe)
+  for i: 0..<p.sk_bytes { sk_c[i] = sk[i]; }
+  for i: 0..<32 { d_c[i] = digest32[i]; }
+  return slh_sign_det(slh_alg, ws, sk_c[0..<p.sk_bytes], d_c[..], ctx_c[0..<ctx.count], out_sig);
+}
+
+oaci_verify_digest_slhdsa :: (
+  slh_alg: int,
+  ws: [] SlhDsaWork,
+  pk: [] const u8,
+  digest32: [] const u8,
+  ctx: [] const u8,
+  sig: [] const u8
+) -> bool #export_c #effects(all) {
+  p := slh_params(slh_alg);
+  if !p.ok || pk.count != p.pk_bytes || digest32.count != 32 || sig.count != p.sig_bytes {
+    return false;
+  }
+  ctx_c: [255] u8;
+  if !oaci_copy_ctx255(ctx, ctx_c[..]) { return false; }
+  pk_c: [SLH_256S_PK_BYTES] u8;
+  d_c: [32] u8;
+  sig_c: [SLH_256F_SIG_BYTES] u8;
+  for i: 0..<p.pk_bytes { pk_c[i] = pk[i]; }
+  for i: 0..<32 { d_c[i] = digest32[i]; }
+  for i: 0..<p.sig_bytes { sig_c[i] = sig[i]; }
+  return slh_verify(slh_alg, ws, pk_c[0..<p.pk_bytes], d_c[..], ctx_c[0..<ctx.count], sig_c[0..<p.sig_bytes]);
+}
+
+oaci_sign_blind_usage_slhdsa :: (
+  u: OaciBlindUsage,
+  slh_alg: int,
+  ws: [] SlhDsaWork,
+  sk: [] const u8,
+  out_sig: [] u8
+) -> bool #export_c #effects(all) {
+  digest: [32] u8;
+  if !oaci_blind_usage_digest(u, digest[..]) { return false; }
+  ctx: [24] u8;
+  oaci_usage_ctx(ctx[..]);
+  return oaci_sign_digest_slhdsa(slh_alg, ws, sk, digest[..], ctx[..], out_sig);
+}
+
+oaci_verify_blind_usage_slhdsa :: (
+  u: OaciBlindUsage,
+  slh_alg: int,
+  ws: [] SlhDsaWork,
+  pk: [] const u8,
+  sig: [] const u8
+) -> bool #export_c #effects(all) {
+  digest: [32] u8;
+  if !oaci_blind_usage_digest(u, digest[..]) { return false; }
+  ctx: [24] u8;
+  oaci_usage_ctx(ctx[..]);
+  return oaci_verify_digest_slhdsa(slh_alg, ws, pk, digest[..], ctx[..], sig);
+}
+
+oaci_sign_binding_v2_slhdsa :: (
+  endpoint_id_pk32: [] const u8,
+  oa3e_kem_pk: [] const u8,
+  hw_psk_pk: [] const u8,
+  release_event_id32: [] const u8,
+  model_merkle_root32: [] const u8,
+  lora_sha256_32: [] const u8,
+  slh_alg: int,
+  ws: [] SlhDsaWork,
+  sk: [] const u8,
+  out_sig: [] u8
+) -> bool #export_c #effects(all) {
+  digest: [32] u8;
+  if !oaci_binding_v2_digest(endpoint_id_pk32, oa3e_kem_pk, hw_psk_pk, release_event_id32, model_merkle_root32, lora_sha256_32, digest[..]) {
+    return false;
+  }
+  ctx: [17] u8;
+  oaci_att_ctx(ctx[..]);
+  return oaci_sign_digest_slhdsa(slh_alg, ws, sk, digest[..], ctx[..], out_sig);
+}
+
+oaci_verify_binding_v2_slhdsa :: (
+  endpoint_id_pk32: [] const u8,
+  oa3e_kem_pk: [] const u8,
+  hw_psk_pk: [] const u8,
+  release_event_id32: [] const u8,
+  model_merkle_root32: [] const u8,
+  lora_sha256_32: [] const u8,
+  slh_alg: int,
+  ws: [] SlhDsaWork,
+  pk: [] const u8,
+  sig: [] const u8
+) -> bool #export_c #effects(all) {
+  digest: [32] u8;
+  if !oaci_binding_v2_digest(endpoint_id_pk32, oa3e_kem_pk, hw_psk_pk, release_event_id32, model_merkle_root32, lora_sha256_32, digest[..]) {
+    return false;
+  }
+  ctx: [17] u8;
+  oaci_att_ctx(ctx[..]);
+  return oaci_verify_digest_slhdsa(slh_alg, ws, pk, digest[..], ctx[..], sig);
+}
+
+// ---------------------------------------------------------------------------
+// Hash-Only SHRINCS Sign & Verify (`OACI_SIG_HASH_SHRINCS = 0x02`)
+// ---------------------------------------------------------------------------
+
+oaci_sign_digest_shrincs :: (
+  ws: [] SlhDsaWork,
+  st: [] ShrincsState,
+  sk80: [] const u8,
+  digest32: [] const u8,
+  ctx: [] const u8,
+  out_sig: [] u8
+) -> int #export_c #effects(all) {
+  if sk80.count != SHRINCS_SK_BYTES || digest32.count != 32 {
+    return 0;
+  }
+  ctx_c: [255] u8;
+  if !oaci_copy_ctx255(ctx, ctx_c[..]) { return 0; }
+  sk_c: [SHRINCS_SK_BYTES] u8;
+  d_c: [32] u8;
+  defer { secure_zero(sk_c[..]); } // mutant: equivalent (dead stack key wipe)
+  for i: 0..<SHRINCS_SK_BYTES { sk_c[i] = sk80[i]; }
+  for i: 0..<32 { d_c[i] = digest32[i]; }
+  return shrincs_sign_auto(ws, st, sk_c[..], d_c[..], ctx_c[0..<ctx.count], out_sig);
+}
+
+oaci_verify_digest_shrincs :: (
+  ws: [] SlhDsaWork,
+  pk32: [] const u8,
+  digest32: [] const u8,
+  ctx: [] const u8,
+  sig: [] const u8
+) -> bool #export_c #effects(all) {
+  if ws.count < 1 || pk32.count != SHRINCS_PK_BYTES || digest32.count != 32 ||
+     (sig.count != SHRINCS_STATEFUL_SIG_BYTES && sig.count != SHRINCS_STATELESS_SIG_BYTES) {
+    return false;
+  }
+  ctx_c: [255] u8;
+  if !oaci_copy_ctx255(ctx, ctx_c[..]) { return false; }
+  pk_c: [SHRINCS_PK_BYTES] u8;
+  d_c: [32] u8;
+  sig_c: [SHRINCS_STATELESS_SIG_BYTES] u8;
+  for i: 0..<SHRINCS_PK_BYTES { pk_c[i] = pk32[i]; }
+  for i: 0..<32 { d_c[i] = digest32[i]; }
+  for i: 0..<sig.count { sig_c[i] = sig[i]; }
+  return shrincs_verify(ws, pk_c[..], d_c[..], ctx_c[0..<ctx.count], sig_c[0..<sig.count]);
+}
+
+oaci_sign_blind_usage_shrincs :: (
+  u: OaciBlindUsage,
+  ws: [] SlhDsaWork,
+  st: [] ShrincsState,
+  sk80: [] const u8,
+  out_sig: [] u8
+) -> int #export_c #effects(all) {
+  digest: [32] u8;
+  if !oaci_blind_usage_digest(u, digest[..]) { return 0; }
+  ctx: [24] u8;
+  oaci_usage_ctx(ctx[..]);
+  return oaci_sign_digest_shrincs(ws, st, sk80, digest[..], ctx[..], out_sig);
+}
+
+oaci_verify_blind_usage_shrincs :: (
+  u: OaciBlindUsage,
+  ws: [] SlhDsaWork,
+  pk32: [] const u8,
+  sig: [] const u8
+) -> bool #export_c #effects(all) {
+  digest: [32] u8;
+  if !oaci_blind_usage_digest(u, digest[..]) { return false; }
+  ctx: [24] u8;
+  oaci_usage_ctx(ctx[..]);
+  return oaci_verify_digest_shrincs(ws, pk32, digest[..], ctx[..], sig);
+}
+
+oaci_sign_binding_v2_shrincs :: (
+  endpoint_id_pk32: [] const u8,
+  oa3e_kem_pk: [] const u8,
+  hw_psk_pk: [] const u8,
+  release_event_id32: [] const u8,
+  model_merkle_root32: [] const u8,
+  lora_sha256_32: [] const u8,
+  ws: [] SlhDsaWork,
+  st: [] ShrincsState,
+  sk80: [] const u8,
+  out_sig: [] u8
+) -> int #export_c #effects(all) {
+  digest: [32] u8;
+  if !oaci_binding_v2_digest(endpoint_id_pk32, oa3e_kem_pk, hw_psk_pk, release_event_id32, model_merkle_root32, lora_sha256_32, digest[..]) {
+    return 0;
+  }
+  ctx: [17] u8;
+  oaci_att_ctx(ctx[..]);
+  return oaci_sign_digest_shrincs(ws, st, sk80, digest[..], ctx[..], out_sig);
+}
+
+oaci_verify_binding_v2_shrincs :: (
+  endpoint_id_pk32: [] const u8,
+  oa3e_kem_pk: [] const u8,
+  hw_psk_pk: [] const u8,
+  release_event_id32: [] const u8,
+  model_merkle_root32: [] const u8,
+  lora_sha256_32: [] const u8,
+  ws: [] SlhDsaWork,
+  pk32: [] const u8,
+  sig: [] const u8
+) -> bool #export_c #effects(all) {
+  digest: [32] u8;
+  if !oaci_binding_v2_digest(endpoint_id_pk32, oa3e_kem_pk, hw_psk_pk, release_event_id32, model_merkle_root32, lora_sha256_32, digest[..]) {
+    return false;
+  }
+  ctx: [17] u8;
+  oaci_att_ctx(ctx[..]);
+  return oaci_verify_digest_shrincs(ws, pk32, digest[..], ctx[..], sig);
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid P-256 + ML-DSA-87 Sign & Verify (`OACI_SIG_HYBRID_P256_MLDSA87 = 0x03`)
+// ---------------------------------------------------------------------------
+
+oaci_sign_digest_hybrid_mldsa87 :: (
+  ws: [] MlDsaWork,
+  p256_sk32: [] const u8,
+  mldsa_sk4896: [] const u8,
+  digest32: [] const u8,
+  ctx: [] const u8,
+  out_sig4691: [] u8
+) -> bool #export_c #effects(all) {
+  if ws.count < 1 || p256_sk32.count != 32 || mldsa_sk4896.count != MLDSA87_SK_BYTES ||
+     digest32.count != 32 || out_sig4691.count != OACI_HYBRID_SIG_BYTES {
+    return false;
+  }
+  ctx_c: [255] u8;
+  if !oaci_copy_ctx255(ctx, ctx_c[..]) { return false; }
+  p_sk: [32] u8;
+  m_sk: [MLDSA87_SK_BYTES] u8;
+  d_c: [32] u8;
+  defer {
+    secure_zero(p_sk[..]); // mutant: equivalent (dead stack key wipe)
+    secure_zero(m_sk[..]); // mutant: equivalent (dead stack key wipe)
+  }
+  for i: 0..<32 { p_sk[i] = p256_sk32[i]; d_c[i] = digest32[i]; }
+  for i: 0..<MLDSA87_SK_BYTES { m_sk[i] = mldsa_sk4896[i]; }
+  if !p256_sign(p_sk[..], d_c[..], out_sig4691[0..<64]) { return false; }
+  return mldsa87_sign_det(ws, m_sk[..], d_c[..], ctx_c[0..<ctx.count], out_sig4691[64..<OACI_HYBRID_SIG_BYTES]);
+}
+
+oaci_verify_digest_hybrid_mldsa87 :: (
+  ws: [] MlDsaWork,
+  p256_pk65: [] const u8,
+  mldsa_pk2592: [] const u8,
+  digest32: [] const u8,
+  ctx: [] const u8,
+  sig4691: [] const u8
+) -> bool #export_c #effects(all) {
+  if ws.count < 1 || p256_pk65.count != 65 || mldsa_pk2592.count != MLDSA87_PK_BYTES ||
+     digest32.count != 32 || sig4691.count != OACI_HYBRID_SIG_BYTES {
+    return false;
+  }
+  ctx_c: [255] u8;
+  if !oaci_copy_ctx255(ctx, ctx_c[..]) { return false; }
+  p_pk: [65] u8;
+  m_pk: [MLDSA87_PK_BYTES] u8;
+  d_c: [32] u8;
+  p_sig: [64] u8;
+  m_sig: [MLDSA87_SIG_BYTES] u8;
+  for i: 0..<65 { p_pk[i] = p256_pk65[i]; }
+  for i: 0..<MLDSA87_PK_BYTES { m_pk[i] = mldsa_pk2592[i]; }
+  for i: 0..<32 { d_c[i] = digest32[i]; }
+  for i: 0..<64 { p_sig[i] = sig4691[i]; }
+  for i: 0..<MLDSA87_SIG_BYTES { m_sig[i] = sig4691[64 + i]; }
+  if !p256_verify(d_c[..], p_pk[..], p_sig[..], false) { return false; }
+  return mldsa87_verify(ws, m_pk[..], d_c[..], ctx_c[0..<ctx.count], m_sig[..]);
+}
+
+oaci_sign_blind_usage_hybrid_mldsa87 :: (
+  u: OaciBlindUsage,
+  ws: [] MlDsaWork,
+  p256_sk32: [] const u8,
+  mldsa_sk4896: [] const u8,
+  out_sig4691: [] u8
+) -> bool #export_c #effects(all) {
+  digest: [32] u8;
+  if !oaci_blind_usage_digest(u, digest[..]) { return false; }
+  ctx: [24] u8;
+  oaci_usage_ctx(ctx[..]);
+  return oaci_sign_digest_hybrid_mldsa87(ws, p256_sk32, mldsa_sk4896, digest[..], ctx[..], out_sig4691);
+}
+
+oaci_verify_blind_usage_hybrid_mldsa87 :: (
+  u: OaciBlindUsage,
+  ws: [] MlDsaWork,
+  p256_pk65: [] const u8,
+  mldsa_pk2592: [] const u8,
+  sig4691: [] const u8
+) -> bool #export_c #effects(all) {
+  digest: [32] u8;
+  if !oaci_blind_usage_digest(u, digest[..]) { return false; }
+  ctx: [24] u8;
+  oaci_usage_ctx(ctx[..]);
+  return oaci_verify_digest_hybrid_mldsa87(ws, p256_pk65, mldsa_pk2592, digest[..], ctx[..], sig4691);
+}
+
+oaci_sign_binding_v2_hybrid_mldsa87 :: (
+  endpoint_id_pk32: [] const u8,
+  oa3e_kem_pk: [] const u8,
+  hw_psk_pk: [] const u8,
+  release_event_id32: [] const u8,
+  model_merkle_root32: [] const u8,
+  lora_sha256_32: [] const u8,
+  ws: [] MlDsaWork,
+  p256_sk32: [] const u8,
+  mldsa_sk4896: [] const u8,
+  out_sig4691: [] u8
+) -> bool #export_c #effects(all) {
+  digest: [32] u8;
+  if !oaci_binding_v2_digest(endpoint_id_pk32, oa3e_kem_pk, hw_psk_pk, release_event_id32, model_merkle_root32, lora_sha256_32, digest[..]) {
+    return false;
+  }
+  ctx: [17] u8;
+  oaci_att_ctx(ctx[..]);
+  return oaci_sign_digest_hybrid_mldsa87(ws, p256_sk32, mldsa_sk4896, digest[..], ctx[..], out_sig4691);
+}
+
+oaci_verify_binding_v2_hybrid_mldsa87 :: (
+  endpoint_id_pk32: [] const u8,
+  oa3e_kem_pk: [] const u8,
+  hw_psk_pk: [] const u8,
+  release_event_id32: [] const u8,
+  model_merkle_root32: [] const u8,
+  lora_sha256_32: [] const u8,
+  ws: [] MlDsaWork,
+  p256_pk65: [] const u8,
+  mldsa_pk2592: [] const u8,
+  sig4691: [] const u8
+) -> bool #export_c #effects(all) {
+  digest: [32] u8;
+  if !oaci_binding_v2_digest(endpoint_id_pk32, oa3e_kem_pk, hw_psk_pk, release_event_id32, model_merkle_root32, lora_sha256_32, digest[..]) {
+    return false;
+  }
+  ctx: [17] u8;
+  oaci_att_ctx(ctx[..]);
+  return oaci_verify_digest_hybrid_mldsa87(ws, p256_pk65, mldsa_pk2592, digest[..], ctx[..], sig4691);
+}
+
+// ---------------------------------------------------------------------------
+// #test Authority Checks
+// ---------------------------------------------------------------------------
+
+#test "receipt sig policy floor, downgrade refusal, and all sign/verify input guards (fast)" {
+  // Family bitmasks
+  #assert oaci_receipt_sig_family_mask(OACI_SIG_P256_LEGACY) == OACI_FAMILY_CLASSICAL_ECC;
+  #assert oaci_receipt_sig_family_mask(OACI_SIG_HASH_SLHDSA_256S) == OACI_FAMILY_HASH_SYMMETRIC;
+  #assert oaci_receipt_sig_family_mask(OACI_SIG_HASH_SHRINCS) == OACI_FAMILY_HASH_SYMMETRIC;
+  #assert oaci_receipt_sig_family_mask(OACI_SIG_HYBRID_P256_MLDSA87) == (OACI_FAMILY_CLASSICAL_ECC | OACI_FAMILY_STRUCTURED_LATTICE);
+  #assert oaci_receipt_sig_family_mask(0x04) == 0;
+
+  // Policy admission: invalid tier, unknown ban bits, unknown alg
+  #assert !oaci_admit_receipt_sig(0, false, 0, OACI_SIG_HASH_SHRINCS);
+  #assert !oaci_admit_receipt_sig(OACI_TIER_OPEN, false, 0x20, OACI_SIG_HASH_SHRINCS);
+  #assert !oaci_admit_receipt_sig(OACI_TIER_OPEN, false, 0, 0x99);
+
+  // Classical P-256 allowed ONLY on Tier 1 without require_pq_receipt and without ECC ban
+  #assert oaci_admit_receipt_sig(OACI_TIER_OPEN, false, 0, OACI_SIG_P256_LEGACY);
+  #assert !oaci_admit_receipt_sig(OACI_TIER_OPEN, false, OACI_FAMILY_CLASSICAL_ECC, OACI_SIG_P256_LEGACY);
+  #assert !oaci_admit_receipt_sig(OACI_TIER_OPEN, true, 0, OACI_SIG_P256_LEGACY);
+  #assert !oaci_admit_receipt_sig(OACI_TIER_HARDENED_OS, false, 0, OACI_SIG_P256_LEGACY);
+  #assert !oaci_admit_receipt_sig(OACI_TIER_TEE_GPU, false, 0, OACI_SIG_P256_LEGACY);
+
+  // Hybrid P-256 + ML-DSA-87 admitted on Tier >= 2 unless STRUCTURED_LATTICE is banned
+  #assert oaci_admit_receipt_sig(OACI_TIER_HARDENED_OS, true, 0, OACI_SIG_HYBRID_P256_MLDSA87);
+  #assert !oaci_admit_receipt_sig(OACI_TIER_HARDENED_OS, false, OACI_FAMILY_STRUCTURED_LATTICE, OACI_SIG_HYBRID_P256_MLDSA87);
+  #assert !oaci_admit_receipt_sig(OACI_TIER_OPEN, true, OACI_FAMILY_STRUCTURED_LATTICE, OACI_SIG_HYBRID_P256_MLDSA87);
+  // Hash-only SLH-DSA & SHRINCS survive STRUCTURED_LATTICE + CLASSICAL_ECC ban; refused only if HASH_SYMMETRIC banned
+  ban_ecc_lat := OACI_FAMILY_CLASSICAL_ECC | OACI_FAMILY_STRUCTURED_LATTICE;
+  #assert oaci_admit_receipt_sig(OACI_TIER_TEE_GPU, true, ban_ecc_lat, OACI_SIG_HASH_SLHDSA_256S);
+  #assert oaci_admit_receipt_sig(OACI_TIER_TEE_GPU, true, ban_ecc_lat, OACI_SIG_HASH_SHRINCS);
+  #assert !oaci_admit_receipt_sig(OACI_TIER_OPEN, false, OACI_FAMILY_HASH_SYMMETRIC, OACI_SIG_HASH_SLHDSA_256S);
+  #assert !oaci_admit_receipt_sig(OACI_TIER_OPEN, false, OACI_FAMILY_HASH_SYMMETRIC, OACI_SIG_HASH_SHRINCS);
+
+  // Context helper exact bytes & 255-byte copy boundary checks
+  u_ctx: [24] u8; a_ctx: [17] u8;
+  oaci_usage_ctx(u_ctx[..]); oaci_att_ctx(a_ctx[..]);
+  #assert u_ctx[0] == 'o' && u_ctx[23] == '1';
+  #assert a_ctx[0] == 'o' && a_ctx[16] == '2';
+  c_in: [256] u8; c_out: [256] u8;
+  for i: 0..<256 { c_in[i] = cast,trunc(u8) (i + 1); }
+  #assert !oaci_copy_ctx255(c_in[..], c_out[..]);
+  #assert !oaci_copy_ctx255(c_in[0..<10], c_out[0..<9]);
+  #assert oaci_copy_ctx255(c_in[0..<255], c_out[0..<255]) && c_out[0] == 1 && c_out[254] == 255;
+
+  // Input guards for P-256, SLH-DSA, SHRINCS, Hybrid ML-DSA-87
+  sig_sk: [32] u8; sig_pk: [65] u8; sig64: [64] u8; dig32: [32] u8; big_ctx: [256] u8;
   u: OaciBlindUsage;
   u.request_id_len = 4; for i: 0..<4 { u.request_id[i] = cast(u8) (65 + i); }
   u.at_level = OACI_TIER_OPEN; u.finish_reason = OACI_FINISH_STOP;
   ub := u; ub.request_id_len = 0;
+
   #assert !oaci_sign_blind_usage(u, sig_sk[0..<31], sig64[..]);
   #assert !oaci_sign_blind_usage(u, sig_sk[..], sig64[0..<63]);
   #assert !oaci_sign_blind_usage(ub, sig_sk[..], sig64[..]);
   #assert !oaci_verify_blind_usage(u, sig_pk[0..<64], sig64[..]);
   #assert !oaci_verify_blind_usage(u, sig_pk[..], sig64[0..<63]);
   #assert !oaci_verify_blind_usage(ub, sig_pk[..], sig64[..]);
+
+  sws: [1] SlhDsaWork; sst: [1] ShrincsState; mws: [1] MlDsaWork;
+  slh_pk: [SLH_128S_PK_BYTES] u8; slh_sk: [SLH_128S_SK_BYTES] u8; slh_sig: [SLH_128F_SIG_BYTES] u8;
+  #assert !oaci_sign_digest_slhdsa(-1, sws[..], slh_sk[0..<0], dig32[..], big_ctx[0..<4], slh_sig[0..<0]);
+  #assert !oaci_sign_digest_slhdsa(SLH_ALG_SHA2_128F, sws[0..<0], slh_sk[..], dig32[..], big_ctx[0..<4], slh_sig[..]);
+  #assert !oaci_sign_digest_slhdsa(SLH_ALG_SHA2_128F, sws[..], slh_sk[0..<63], dig32[..], big_ctx[0..<4], slh_sig[..]);
+  #assert !oaci_sign_digest_slhdsa(SLH_ALG_SHA2_128F, sws[..], slh_sk[..], dig32[0..<31], big_ctx[0..<4], slh_sig[..]);
+  #assert !oaci_sign_digest_slhdsa(SLH_ALG_SHA2_128F, sws[..], slh_sk[..], dig32[..], big_ctx[..], slh_sig[..]);
+  #assert !oaci_sign_digest_slhdsa(SLH_ALG_SHA2_128F, sws[..], slh_sk[..], dig32[..], big_ctx[0..<4], slh_sig[0..<SLH_128F_SIG_BYTES - 1]);
+  #assert !oaci_sign_blind_usage_slhdsa(ub, SLH_ALG_SHA2_128F, sws[..], slh_sk[..], slh_sig[..]);
+  #assert !oaci_verify_digest_slhdsa(-1, sws[..], slh_pk[0..<0], dig32[..], big_ctx[0..<4], slh_sig[0..<0]);
+  #assert !oaci_verify_digest_slhdsa(SLH_ALG_SHA2_128F, sws[0..<0], slh_pk[..], dig32[..], big_ctx[0..<4], slh_sig[..]);
+  #assert !oaci_verify_digest_slhdsa(SLH_ALG_SHA2_128F, sws[..], slh_pk[0..<31], dig32[..], big_ctx[0..<4], slh_sig[..]);
+  #assert !oaci_verify_digest_slhdsa(SLH_ALG_SHA2_128F, sws[..], slh_pk[..], dig32[0..<31], big_ctx[0..<4], slh_sig[..]);
+  #assert !oaci_verify_digest_slhdsa(SLH_ALG_SHA2_128F, sws[..], slh_pk[..], dig32[..], big_ctx[..], slh_sig[..]);
+  #assert !oaci_verify_digest_slhdsa(SLH_ALG_SHA2_128F, sws[..], slh_pk[..], dig32[..], big_ctx[0..<4], slh_sig[0..<SLH_128F_SIG_BYTES - 1]);
+  #assert !oaci_verify_blind_usage_slhdsa(ub, SLH_ALG_SHA2_128F, sws[..], slh_pk[..], slh_sig[..]);
+
+  sh_pk: [SHRINCS_PK_BYTES] u8; sh_sk: [SHRINCS_SK_BYTES] u8; sh_sig: [SHRINCS_STATELESS_SIG_BYTES] u8;
+  #assert oaci_sign_digest_shrincs(sws[0..<0], sst[..], sh_sk[..], dig32[..], big_ctx[0..<4], sh_sig[..]) == 0;
+  #assert oaci_sign_digest_shrincs(sws[..], sst[0..<0], sh_sk[..], dig32[..], big_ctx[0..<4], sh_sig[..]) == 0;
+  #assert oaci_sign_digest_shrincs(sws[..], sst[..], sh_sk[0..<79], dig32[..], big_ctx[0..<4], sh_sig[..]) == 0;
+  #assert oaci_sign_digest_shrincs(sws[..], sst[..], sh_sk[..], dig32[0..<31], big_ctx[0..<4], sh_sig[..]) == 0;
+  #assert oaci_sign_digest_shrincs(sws[..], sst[..], sh_sk[..], dig32[..], big_ctx[..], sh_sig[..]) == 0;
+  #assert oaci_sign_blind_usage_shrincs(ub, sws[..], sst[..], sh_sk[..], sh_sig[..]) == 0;
+  #assert !oaci_verify_digest_shrincs(sws[0..<0], sh_pk[..], dig32[..], big_ctx[0..<4], sh_sig[..]);
+  #assert !oaci_verify_digest_shrincs(sws[..], sh_pk[0..<31], dig32[..], big_ctx[0..<4], sh_sig[..]);
+  #assert !oaci_verify_digest_shrincs(sws[..], sh_pk[..], dig32[0..<31], big_ctx[0..<4], sh_sig[..]);
+  #assert !oaci_verify_digest_shrincs(sws[..], sh_pk[..], dig32[..], big_ctx[..], sh_sig[..]);
+  #assert !oaci_verify_digest_shrincs(sws[..], sh_pk[..], dig32[..], big_ctx[0..<4], sh_sig[0..<100]);
+  #assert !oaci_verify_blind_usage_shrincs(ub, sws[..], sh_pk[..], sh_sig[..]);
+
+  m_pk: [MLDSA87_PK_BYTES] u8; m_sk: [MLDSA87_SK_BYTES] u8; h_sig: [OACI_HYBRID_SIG_BYTES] u8;
+  #assert !oaci_sign_digest_hybrid_mldsa87(mws[0..<0], sig_sk[..], m_sk[..], dig32[..], big_ctx[0..<4], h_sig[..]);
+  #assert !oaci_sign_digest_hybrid_mldsa87(mws[..], sig_sk[0..<31], m_sk[..], dig32[..], big_ctx[0..<4], h_sig[..]);
+  #assert !oaci_sign_digest_hybrid_mldsa87(mws[..], sig_sk[..], m_sk[0..<MLDSA87_SK_BYTES - 1], dig32[..], big_ctx[0..<4], h_sig[..]);
+  #assert !oaci_sign_digest_hybrid_mldsa87(mws[..], sig_sk[..], m_sk[..], dig32[0..<31], big_ctx[0..<4], h_sig[..]);
+  #assert !oaci_sign_digest_hybrid_mldsa87(mws[..], sig_sk[..], m_sk[..], dig32[..], big_ctx[..], h_sig[..]);
+  #assert !oaci_sign_digest_hybrid_mldsa87(mws[..], sig_sk[..], m_sk[..], dig32[..], big_ctx[0..<4], h_sig[0..<OACI_HYBRID_SIG_BYTES - 1]);
+  #assert !oaci_sign_digest_hybrid_mldsa87(mws[..], sig_sk[..], m_sk[..], dig32[..], big_ctx[0..<4], h_sig[..]); // all-zero p256 sk refused
+  #assert !oaci_sign_blind_usage_hybrid_mldsa87(ub, mws[..], sig_sk[..], m_sk[..], h_sig[..]);
+  #assert !oaci_verify_digest_hybrid_mldsa87(mws[0..<0], sig_pk[..], m_pk[..], dig32[..], big_ctx[0..<4], h_sig[..]);
+  #assert !oaci_verify_digest_hybrid_mldsa87(mws[..], sig_pk[0..<64], m_pk[..], dig32[..], big_ctx[0..<4], h_sig[..]);
+  #assert !oaci_verify_digest_hybrid_mldsa87(mws[..], sig_pk[..], m_pk[0..<MLDSA87_PK_BYTES - 1], dig32[..], big_ctx[0..<4], h_sig[..]);
+  #assert !oaci_verify_digest_hybrid_mldsa87(mws[..], sig_pk[..], m_pk[..], dig32[0..<31], big_ctx[0..<4], h_sig[..]);
+  #assert !oaci_verify_digest_hybrid_mldsa87(mws[..], sig_pk[..], m_pk[..], dig32[..], big_ctx[..], h_sig[..]);
+  #assert !oaci_verify_digest_hybrid_mldsa87(mws[..], sig_pk[..], m_pk[..], dig32[..], big_ctx[0..<4], h_sig[0..<OACI_HYBRID_SIG_BYTES - 1]);
+  #assert !oaci_verify_blind_usage_hybrid_mldsa87(ub, mws[..], sig_pk[..], m_pk[..], h_sig[..]);
+
+  // Attestation binding v2 digest refusal guards across all 3 PQ sig paths
+  ep: [32] u8; kp: [32] u8; empty: [1] u8;
+  #assert !oaci_sign_binding_v2_slhdsa(ep[0..<31], kp[..], empty[0..<0], ep[..], ep[..], ep[..], SLH_ALG_SHA2_128F, sws[..], slh_sk[..], slh_sig[..]);
+  #assert !oaci_verify_binding_v2_slhdsa(ep[0..<31], kp[..], empty[0..<0], ep[..], ep[..], ep[..], SLH_ALG_SHA2_128F, sws[..], slh_pk[..], slh_sig[..]);
+  #assert oaci_sign_binding_v2_shrincs(ep[0..<31], kp[..], empty[0..<0], ep[..], ep[..], ep[..], sws[..], sst[..], sh_sk[..], sh_sig[..]) == 0;
+  #assert !oaci_verify_binding_v2_shrincs(ep[0..<31], kp[..], empty[0..<0], ep[..], ep[..], ep[..], sws[..], sh_pk[..], sh_sig[..]);
+  #assert !oaci_sign_binding_v2_hybrid_mldsa87(ep[0..<31], kp[..], empty[0..<0], ep[..], ep[..], ep[..], mws[..], sig_sk[..], m_sk[..], h_sig[..]);
+  #assert !oaci_verify_binding_v2_hybrid_mldsa87(ep[0..<31], kp[..], empty[0..<0], ep[..], ep[..], ep[..], mws[..], sig_pk[..], m_pk[..], h_sig[..]);
 }
 
 #test "P-256 blind_usage sign and verify round-trip and tamper rejection" #steps 500000000 #traversal 260000000 {
-  // sk = 2^248 + 1 (non-zero byte 0 -> kills 0..<32 becoming 1..<32)
   sig_sk: [32] u8; sig_sk[0] = 1; sig_sk[31] = 1;
   sig_pk := [65] u8.[
     0x04,
@@ -62,7 +600,6 @@ oaci_verify_blind_usage :: (u: OaciBlindUsage, signer_pk65: [] const u8, sig64: 
   sig64: [64] u8;
   #assert oaci_sign_blind_usage(u, sig_sk[..], sig64[..]);
   #assert oaci_verify_blind_usage(u, sig_pk[..], sig64[..]);
-  // Verify sibling (r, n - s) also verifies under standard ES256 (low_s = false); one of s or n - s is high-S
   p256_n := [32] u8.[
     0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51
@@ -80,4 +617,112 @@ oaci_verify_blind_usage :: (u: OaciBlindUsage, signer_pk65: [] const u8, sig64: 
   #assert !oaci_verify_blind_usage(u2, sig_pk[..], sig64[..]);
   sig_bad := sig64; sig_bad[0] ^= 1;
   #assert !oaci_verify_blind_usage(u, sig_pk[..], sig_bad[..]);
+}
+
+#test "SHRINCS hash-only blind_usage & openagents.att.v2 sign/verify round-trip (stateful + stateless)" #steps 1500000000 {
+  ws: [1] SlhDsaWork;
+  st: [1] ShrincsState;
+  seed48: [SHRINCS_SEED_BYTES] u8;
+  for i: 0..<SHRINCS_SEED_BYTES { seed48[i] = cast,trunc(u8) (i * 7 + 3); }
+  pk32: [SHRINCS_PK_BYTES] u8;
+  sk80: [SHRINCS_SK_BYTES] u8;
+  #assert shrincs_keygen(ws[..], seed48[..], pk32[..], sk80[..]);
+  #assert shrincs_state_init_fresh(st[..]);
+
+  u: OaciBlindUsage;
+  u.request_id_len = 5; for i: 0..<5 { u.request_id[i] = cast(u8) (70 + i); }
+  u.at_level = OACI_TIER_TEE_GPU; u.finish_reason = OACI_FINISH_STOP;
+  u.prompt_tokens = 40; u.completion_tokens = 12; u.chunk_count = 3; u.issued_at_ms = 2000;
+
+  sig: [SHRINCS_STATELESS_SIG_BYTES] u8;
+  // Compact 659 B stateful path
+  n1 := oaci_sign_blind_usage_shrincs(u, ws[..], st[..], sk80[..], sig[..]);
+  #assert n1 == SHRINCS_STATEFUL_SIG_BYTES;
+  #assert oaci_verify_blind_usage_shrincs(u, ws[..], pk32[..], sig[0..<n1]);
+  u_bad := u; u_bad.completion_tokens = 13;
+  #assert !oaci_verify_blind_usage_shrincs(u_bad, ws[..], pk32[..], sig[0..<n1]);
+  sig_bad := sig; sig_bad[10] ^= 1;
+  #assert !oaci_verify_blind_usage_shrincs(u, ws[..], pk32[..], sig_bad[0..<n1]);
+
+  // openagents.att.v2 binding under SHRINCS (stateful leaf 1) + context separation against usage receipt
+  ep: [32] u8; kp: [32] u8; rel: [32] u8; mmr: [32] u8; lora: [32] u8; empty: [1] u8;
+  for i: 0..<32 { ep[i] = cast(u8) (i + 1); kp[i] = cast(u8) (i + 2); rel[i] = cast(u8) (i + 3); mmr[i] = cast(u8) (i + 4); lora[i] = cast(u8) (i + 5); }
+  n2 := oaci_sign_binding_v2_shrincs(ep[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], ws[..], st[..], sk80[..], sig[..]);
+  #assert n2 == SHRINCS_STATEFUL_SIG_BYTES;
+  #assert oaci_verify_binding_v2_shrincs(ep[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], ws[..], pk32[..], sig[0..<n2]);
+  ep_bad := ep; ep_bad[0] ^= 1;
+  #assert !oaci_verify_binding_v2_shrincs(ep_bad[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], ws[..], pk32[..], sig[0..<n2]);
+  // Context separation: binding sig cannot verify under raw usage context even with identical digest
+  b_dig: [32] u8; #assert oaci_binding_v2_digest(ep[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], b_dig[..]);
+  u_ctx: [24] u8; oaci_usage_ctx(u_ctx[..]);
+  #assert !oaci_verify_digest_shrincs(ws[..], pk32[..], b_dig[..], u_ctx[..], sig[0..<n2]);
+
+  // Tainted backup state falls back to 4,321 B stateless SHRINCS path
+  #assert shrincs_state_mark_restored(st[..]);
+  n3 := oaci_sign_blind_usage_shrincs(u, ws[..], st[..], sk80[..], sig[..]);
+  #assert n3 == SHRINCS_STATELESS_SIG_BYTES;
+  #assert oaci_verify_blind_usage_shrincs(u, ws[..], pk32[..], sig[0..<n3]);
+}
+
+#test "Hybrid P-256 + ML-DSA-87 blind_usage & openagents.att.v2 sign/verify round-trip and tamper refusal" #steps 1500000000 {
+  ws: [1] MlDsaWork;
+  p_sk: [32] u8; p_sk[0] = 0x11; p_sk[31] = 0x22;
+  p_pk: [65] u8; #assert p256_public_key(p_sk[..], p_pk[..]);
+  m_seed: [32] u8; for i: 0..<32 { m_seed[i] = cast,trunc(u8) (i * 11 + 5); }
+  m_pk: [MLDSA87_PK_BYTES] u8; m_sk: [MLDSA87_SK_BYTES] u8;
+  #assert mldsa87_keygen(ws[..], m_seed[..], m_pk[..], m_sk[..]);
+
+  u: OaciBlindUsage;
+  u.request_id_len = 5; for i: 0..<5 { u.request_id[i] = cast(u8) (80 + i); }
+  u.at_level = OACI_TIER_HARDENED_OS; u.finish_reason = OACI_FINISH_STOP;
+  u.prompt_tokens = 25; u.completion_tokens = 8; u.chunk_count = 2; u.issued_at_ms = 3000;
+
+  sig: [OACI_HYBRID_SIG_BYTES] u8;
+  #assert oaci_sign_blind_usage_hybrid_mldsa87(u, ws[..], p_sk[..], m_sk[..], sig[..]);
+  #assert oaci_verify_blind_usage_hybrid_mldsa87(u, ws[..], p_pk[..], m_pk[..], sig[..]);
+  // Tamper P-256 half (byte 0) -> refused
+  s_bad := sig; s_bad[0] ^= 1;
+  #assert !oaci_verify_blind_usage_hybrid_mldsa87(u, ws[..], p_pk[..], m_pk[..], s_bad[..]);
+  // Tamper ML-DSA-87 half (byte 64) -> refused
+  s_bad = sig; s_bad[64] ^= 1;
+  #assert !oaci_verify_blind_usage_hybrid_mldsa87(u, ws[..], p_pk[..], m_pk[..], s_bad[..]);
+  // Tamper usage -> refused
+  u2 := u; u2.prompt_tokens = 26;
+  #assert !oaci_verify_blind_usage_hybrid_mldsa87(u2, ws[..], p_pk[..], m_pk[..], sig[..]);
+
+  // openagents.att.v2 binding under Hybrid P-256 + ML-DSA-87
+  ep: [32] u8; kp: [32] u8; rel: [32] u8; mmr: [32] u8; lora: [32] u8; empty: [1] u8;
+  for i: 0..<32 { ep[i] = cast(u8) (i + 9); kp[i] = cast(u8) (i + 8); rel[i] = cast(u8) (i + 7); mmr[i] = cast(u8) (i + 6); lora[i] = cast(u8) (i + 5); }
+  #assert oaci_sign_binding_v2_hybrid_mldsa87(ep[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], ws[..], p_sk[..], m_sk[..], sig[..]);
+  #assert oaci_verify_binding_v2_hybrid_mldsa87(ep[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], ws[..], p_pk[..], m_pk[..], sig[..]);
+  ep_bad := ep; ep_bad[0] ^= 1;
+  #assert !oaci_verify_binding_v2_hybrid_mldsa87(ep_bad[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], ws[..], p_pk[..], m_pk[..], sig[..]);
+}
+
+#test "SLH-DSA hash-only blind_usage & openagents.att.v2 sign/verify round-trip and tamper refusal" #steps 3000000000 {
+  ws: [1] SlhDsaWork;
+  s48: [48] u8; for i: 0..<48 { s48[i] = cast,trunc(u8) (i * 5 + 1); }
+  pk32: [32] u8; sk64: [64] u8;
+  #assert slh_keygen(SLH_ALG_SHA2_128F, ws[..], s48[..], pk32[..], sk64[..]);
+
+  u: OaciBlindUsage;
+  u.request_id_len = 4; for i: 0..<4 { u.request_id[i] = cast(u8) (85 + i); }
+  u.at_level = OACI_TIER_TEE_GPU; u.finish_reason = OACI_FINISH_STOP;
+  u.prompt_tokens = 15; u.completion_tokens = 5; u.chunk_count = 1; u.issued_at_ms = 4000;
+
+  sig: [SLH_128F_SIG_BYTES] u8;
+  #assert oaci_sign_blind_usage_slhdsa(u, SLH_ALG_SHA2_128F, ws[..], sk64[..], sig[..]);
+  #assert oaci_verify_blind_usage_slhdsa(u, SLH_ALG_SHA2_128F, ws[..], pk32[..], sig[..]);
+  u_bad := u; u_bad.completion_tokens = 6;
+  #assert !oaci_verify_blind_usage_slhdsa(u_bad, SLH_ALG_SHA2_128F, ws[..], pk32[..], sig[..]);
+  sig_bad := sig; sig_bad[0] ^= 1;
+  #assert !oaci_verify_blind_usage_slhdsa(u, SLH_ALG_SHA2_128F, ws[..], pk32[..], sig_bad[..]);
+
+  // openagents.att.v2 binding under SLH-DSA
+  ep: [32] u8; kp: [32] u8; rel: [32] u8; mmr: [32] u8; lora: [32] u8; empty: [1] u8;
+  for i: 0..<32 { ep[i] = cast(u8) (i + 10); kp[i] = cast(u8) (i + 11); rel[i] = cast(u8) (i + 12); mmr[i] = cast(u8) (i + 13); lora[i] = cast(u8) (i + 14); }
+  #assert oaci_sign_binding_v2_slhdsa(ep[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], SLH_ALG_SHA2_128F, ws[..], sk64[..], sig[..]);
+  #assert oaci_verify_binding_v2_slhdsa(ep[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], SLH_ALG_SHA2_128F, ws[..], pk32[..], sig[..]);
+  ep_bad := ep; ep_bad[0] ^= 1;
+  #assert !oaci_verify_binding_v2_slhdsa(ep_bad[..], kp[..], empty[0..<0], rel[..], mmr[..], lora[..], SLH_ALG_SHA2_128F, ws[..], pk32[..], sig[..]);
 }
