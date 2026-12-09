@@ -1,0 +1,712 @@
+// Deterministic 6 B/param BF16+SR AdamW optimizer and zero-sync on-device step
+// skip (halo-bf16-sr-adamw-v1). Weights, first moment m, and second moment v
+// are stored in caller-owned bfloat16 (u16, 2+2+2 = 6 bytes per parameter).
+// Stochastic rounding draws are derived deterministically from (optim_key,
+// param_id, step, elem_offset) via counter-rng.coax so zero RNG state needs
+// to be checkpointed. Every step is admitted atomically before any write.
+#load "../counter-rng.coax";
+#authority;
+
+Bf16SrStatus :: enum u8 {
+    ok;
+    skipped;
+    invalid_cfg;
+    invalid_shape;
+    nonfinite_grad;
+    nonfinite_param;
+    alias;
+}
+
+Bf16SrConfig :: struct {
+    optim_key: u64;
+    param_id: u64;
+    lr: f32;
+    beta1: f32;
+    beta2: f32;
+    eps: f32;
+    weight_decay: f32;
+}
+
+Bf16SrState :: struct {
+    step: u64;
+    skipped_steps: u64;
+}
+
+Bf16SrResult :: struct {
+    status: Bf16SrStatus;
+    state: Bf16SrState;
+    updated_elems: int;
+    state_bytes_per_param: int;
+}
+
+Bf16SrPair :: struct {
+    w_rand: u16;
+    v_rand: u16;
+}
+
+Bf16SrCell :: struct {
+    m: f32;
+    v: f32;
+    w: f32;
+    ok: bool;
+}
+
+BF16_SR_BYTES_PER_PARAM :: 6;
+
+bf16_sr_f32_is_finite :: (x: f32) -> bool #effects(all) {
+    return (f32_bits(x) & 0x7f800000) != 0x7f800000;
+}
+
+bf16_to_f32 :: (bits: u16) -> f32 #export_c #effects(all) {
+    return f32_from_bits((cast(u32) bits) << 16);
+}
+
+f32_to_bf16_rne :: (x: f32) -> u16 #export_c #effects(all) {
+    u := f32_bits(x);
+    if (u & 0x7fffffff) > 0x7f800000 {
+        return cast(u16) ((u >> 16) | 0x0040);
+    }
+    bias := cast(u32) 0x7fff + ((u >> 16) & 1);
+    return cast(u16) ((u + bias) >> 16);
+}
+
+f32_to_bf16_sr :: (x: f32, rand16: u16) -> u16 #export_c #effects(all) {
+    u := f32_bits(x);
+    mag := u & 0x7fffffff;
+    if mag > 0x7f800000 {
+        return cast(u16) ((u >> 16) | 0x0040);
+    }
+    if mag == 0x7f800000 {
+        return cast(u16) (u >> 16);
+    }
+    rounded := u + cast(u32) rand16;
+    if (rounded & 0x7f800000) == 0x7f800000 {
+        return cast(u16) (rounded >> 16) - 1;
+    }
+    return cast(u16) (rounded >> 16);
+}
+
+bf16_sr_seed :: (optim_key: u64, param_id: u64, step: u64) -> u64 #export_c #effects(all) {
+    return cr_bits(cr_bits(optim_key, param_id), step);
+}
+
+bf16_sr_draw_pair :: (seed: u64, elem_offset: u64) -> Bf16SrPair #export_c #effects(all) {
+    word := cr_bits(seed, elem_offset);
+    return Bf16SrPair.{
+        w_rand = cast(u16) (word & 0xffff),
+        v_rand = cast(u16) ((word >> 16) & 0xffff),
+    };
+}
+
+bf16_sr_bytes_per_param :: () -> int #export_c #effects(all) {
+    return BF16_SR_BYTES_PER_PARAM;
+}
+
+bf16_sr_validate_config :: (cfg: Bf16SrConfig) -> Bf16SrStatus #export_c #effects(all) {
+    if !bf16_sr_f32_is_finite(cfg.lr) || cfg.lr <= 0.0f32 { return Bf16SrStatus.invalid_cfg; }
+    if !(cfg.beta1 >= 0.0f32 && cfg.beta1 < 1.0f32) { return Bf16SrStatus.invalid_cfg; }
+    if !(cfg.beta2 >= 0.0f32 && cfg.beta2 < 1.0f32) { return Bf16SrStatus.invalid_cfg; }
+    if !bf16_sr_f32_is_finite(cfg.eps) || cfg.eps <= 0.0f32 { return Bf16SrStatus.invalid_cfg; }
+    if !(cfg.weight_decay >= 0.0f32 && cfg.lr * cfg.weight_decay < 1.0f32) { return Bf16SrStatus.invalid_cfg; }
+    return Bf16SrStatus.ok;
+}
+
+bf16_sr_result :: (status: Bf16SrStatus, state: Bf16SrState, updated: int) -> Bf16SrResult #effects(all) {
+    return Bf16SrResult.{
+        status = status,
+        state = state,
+        updated_elems = updated,
+        state_bytes_per_param = bf16_sr_bytes_per_param(),
+    };
+}
+
+bf16_sr_cell :: (
+    cfg: Bf16SrConfig,
+    c1: f32,
+    c2: f32,
+    decay_mul: f32,
+    w: f32,
+    m: f32,
+    v: f32,
+    g: f32
+) -> Bf16SrCell #effects(all) {
+    m_new := cfg.beta1 * m + (1.0f32 - cfg.beta1) * g;
+    v_new := cfg.beta2 * v + (1.0f32 - cfg.beta2) * g * g;
+    m_hat := m_new / c1;
+    v_hat := v_new / c2;
+    w_new := w * decay_mul - cfg.lr * m_hat / (sqrt(v_hat) + cfg.eps);
+    ok := bf16_sr_f32_is_finite(v_hat) && bf16_sr_f32_is_finite(w_new);
+    return Bf16SrCell.{ m = m_new, v = v_new, w = w_new, ok = ok };
+}
+
+bf16_sr_adamw_step :: (
+    cfg: Bf16SrConfig,
+    state: Bf16SrState,
+    global_grad_norm: f32,
+    grad_scale: f32,
+    skip_step: bool,
+    weights_bf16: [] u16,
+    m_bf16: [] u16,
+    v_bf16: [] u16,
+    grads_f32: [] const f32,
+    overlap: bool
+) -> Bf16SrResult #export_c #effects(all) {
+    if overlap { return bf16_sr_result(Bf16SrStatus.alias, state, 0); }
+    if bf16_sr_validate_config(cfg) != Bf16SrStatus.ok {
+        return bf16_sr_result(Bf16SrStatus.invalid_cfg, state, 0);
+    }
+    n := weights_bf16.count;
+    if n < 1 || m_bf16.count != n || v_bf16.count != n || grads_f32.count != n {
+        return bf16_sr_result(Bf16SrStatus.invalid_shape, state, 0);
+    }
+    if skip_step || !bf16_sr_f32_is_finite(global_grad_norm) {
+        return bf16_sr_result(
+            Bf16SrStatus.skipped,
+            Bf16SrState.{ step = state.step, skipped_steps = state.skipped_steps + 1 },
+            0
+        );
+    }
+    if !bf16_sr_f32_is_finite(grad_scale) || grad_scale <= 0.0f32 {
+        return bf16_sr_result(Bf16SrStatus.invalid_cfg, state, 0);
+    }
+    t := state.step + 1;
+    c1 := f32(1.0 - pow(f64(cfg.beta1), f64(t)));
+    c2 := f32(1.0 - pow(f64(cfg.beta2), f64(t)));
+    decay_mul := 1.0f32 - cfg.lr * cfg.weight_decay;
+    for i: 0..<n {
+        w := bf16_to_f32(weights_bf16[i]);
+        m := bf16_to_f32(m_bf16[i]);
+        v := bf16_to_f32(v_bf16[i]);
+        if !bf16_sr_f32_is_finite(w) || !bf16_sr_f32_is_finite(m) || !bf16_sr_f32_is_finite(v) || v < 0.0f32 {
+            return bf16_sr_result(Bf16SrStatus.nonfinite_param, state, 0);
+        }
+    }
+    for i: 0..<n {
+        w := bf16_to_f32(weights_bf16[i]);
+        m := bf16_to_f32(m_bf16[i]);
+        v := bf16_to_f32(v_bf16[i]);
+        g := grads_f32[i] * grad_scale;
+        cell := bf16_sr_cell(cfg, c1, c2, decay_mul, w, m, v, g);
+        if !cell.ok {
+            return bf16_sr_result(Bf16SrStatus.nonfinite_grad, state, 0);
+        }
+    }
+    seed := bf16_sr_seed(cfg.optim_key, cfg.param_id, t);
+    for i: 0..<n {
+        w := bf16_to_f32(weights_bf16[i]);
+        m := bf16_to_f32(m_bf16[i]);
+        v := bf16_to_f32(v_bf16[i]);
+        g := grads_f32[i] * grad_scale;
+        cell := bf16_sr_cell(cfg, c1, c2, decay_mul, w, m, v, g);
+        pair := bf16_sr_draw_pair(seed, cast(u64) i);
+        m_bf16[i] = f32_to_bf16_rne(cell.m);
+        v_bf16[i] = f32_to_bf16_sr(cell.v, pair.v_rand);
+        weights_bf16[i] = f32_to_bf16_sr(cell.w, pair.w_rand);
+    }
+    return bf16_sr_result(
+        Bf16SrStatus.ok,
+        Bf16SrState.{ step = t, skipped_steps = state.skipped_steps },
+        n
+    );
+}
+
+// ---- Verification proofs & tests ----
+
+bf16_sr_u16_eq :: (a: [] const u16, b: [] const u16) -> bool #effects(all) {
+    if a.count != b.count { return false; }
+    for i: 0..<a.count {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+bf16_sr_default_cfg :: () -> Bf16SrConfig #effects(all) {
+    return Bf16SrConfig.{
+        optim_key = 0x123456789abcdef0,
+        param_id = 42,
+        lr = 0.01f32,
+        beta1 = 0.9f32,
+        beta2 = 0.999f32,
+        eps = 1e-8f32,
+        weight_decay = 0.1f32,
+    };
+}
+
+#forall "exact finite bf16 bit patterns round-trip through RNE and SR" k: 0..<128 {
+    // Cover positive & negative zeros, subnormals, normals, and max finite.
+    samples := [8] u16.[0x0000, 0x8000, 0x0001, 0x007f, 0x0080, 0x3f80, 0xbf80, 0x7f7f];
+    b := samples[k % 8] + cast(u16) ((k / 8) * 16);
+    if (b & 0x7f80) != 0x7f80 {
+        x := bf16_to_f32(b);
+        #assert bf16_sr_f32_is_finite(x);
+        #assert f32_to_bf16_rne(x) == b;
+        #assert f32_to_bf16_sr(x, 0x0000) == b;
+        #assert f32_to_bf16_sr(x, 0xffff) == b;
+    }
+}
+
+#test "bf16 RNE and SR bit-level round-trip, rounding boundaries, saturation, and special values" {
+    #assert bf16_sr_bytes_per_param() == 6;
+
+    // Exact conversion bf16_to_f32.
+    #assert f32_bits(bf16_to_f32(0x0000)) == 0x00000000;
+    #assert f32_bits(bf16_to_f32(0x8000)) == 0x80000000;
+    #assert f32_bits(bf16_to_f32(0x3f80)) == 0x3f800000;
+    #assert f32_bits(bf16_to_f32(0xbf80)) == 0xbf800000;
+    #assert f32_bits(bf16_to_f32(0x0001)) == 0x00010000;
+    #assert f32_bits(bf16_to_f32(0x7f7f)) == 0x7f7f0000;
+
+    // Finiteness helper boundaries.
+    #assert bf16_sr_f32_is_finite(0.0f32) && bf16_sr_f32_is_finite(-0.0f32);
+    #assert bf16_sr_f32_is_finite(f32_from_bits(0x7f7fffff)) && bf16_sr_f32_is_finite(f32_from_bits(0xff7fffff));
+    #assert !bf16_sr_f32_is_finite(f32_from_bits(0x7f800000)) && !bf16_sr_f32_is_finite(f32_from_bits(0xff800000));
+    #assert !bf16_sr_f32_is_finite(f32_from_bits(0x7fc00000)) && !bf16_sr_f32_is_finite(f32_from_bits(0x7f800001));
+
+    // RNE ties-to-even (positive, negative, subnormal).
+    #assert f32_to_bf16_rne(f32_from_bits(0x00000000)) == 0x0000;
+    #assert f32_to_bf16_rne(f32_from_bits(0x80000000)) == 0x8000;
+    #assert f32_to_bf16_rne(f32_from_bits(0x00008000)) == 0x0000;
+    #assert f32_to_bf16_rne(f32_from_bits(0x00008001)) == 0x0001;
+    #assert f32_to_bf16_rne(f32_from_bits(0x00018000)) == 0x0002;
+    #assert f32_to_bf16_rne(f32_from_bits(0x3f808000)) == 0x3f80;
+    #assert f32_to_bf16_rne(f32_from_bits(0x3f808001)) == 0x3f81;
+    #assert f32_to_bf16_rne(f32_from_bits(0x3f817fff)) == 0x3f81;
+    #assert f32_to_bf16_rne(f32_from_bits(0x3f818000)) == 0x3f82;
+    #assert f32_to_bf16_rne(f32_from_bits(0xbf808000)) == 0xbf80;
+    #assert f32_to_bf16_rne(f32_from_bits(0xbf818000)) == 0xbf82;
+    // RNE overflow, Inf, and quiet/low-payload NaN.
+    #assert f32_to_bf16_rne(f32_from_bits(0x7f7fffff)) == 0x7f80;
+    #assert f32_to_bf16_rne(f32_from_bits(0xff7fffff)) == 0xff80;
+    #assert f32_to_bf16_rne(f32_from_bits(0x7f800000)) == 0x7f80;
+    #assert f32_to_bf16_rne(f32_from_bits(0xff800000)) == 0xff80;
+    #assert f32_to_bf16_rne(f32_from_bits(0x7f800001)) == 0x7fc0;
+    #assert f32_to_bf16_rne(f32_from_bits(0xff800001)) == 0xffc0;
+
+    // SR exact rounding threshold (carry iff lo + rand16 >= 0x10000).
+    #assert f32_to_bf16_sr(f32_from_bits(0x3f804000), 0xbfff) == 0x3f80;
+    #assert f32_to_bf16_sr(f32_from_bits(0x3f804000), 0xc000) == 0x3f81;
+    #assert f32_to_bf16_sr(f32_from_bits(0xbf804000), 0xbfff) == 0xbf80;
+    #assert f32_to_bf16_sr(f32_from_bits(0xbf804000), 0xc000) == 0xbf81;
+    #assert f32_to_bf16_sr(f32_from_bits(0x00000001), 0xfffe) == 0x0000;
+    #assert f32_to_bf16_sr(f32_from_bits(0x00000001), 0xffff) == 0x0001;
+    #assert f32_to_bf16_sr(f32_from_bits(0x80000000), 0xffff) == 0x8000;
+    // SR saturation on finite f32 carry into Inf, while preserving true Inf and NaN.
+    #assert f32_to_bf16_sr(f32_from_bits(0x7f7f8000), 0x7fff) == 0x7f7f;
+    #assert f32_to_bf16_sr(f32_from_bits(0x7f7f8000), 0x8000) == 0x7f7f;
+    #assert f32_to_bf16_sr(f32_from_bits(0x7f7f8001), 0x8000) == 0x7f7f;
+    #assert f32_to_bf16_sr(f32_from_bits(0xff7f8000), 0x8000) == 0xff7f;
+    #assert f32_to_bf16_sr(f32_from_bits(0xff7f8001), 0x8000) == 0xff7f;
+    #assert f32_to_bf16_sr(f32_from_bits(0x7f800000), 0x0000) == 0x7f80;
+    #assert f32_to_bf16_sr(f32_from_bits(0x7f800000), 0xffff) == 0x7f80;
+    #assert f32_to_bf16_sr(f32_from_bits(0xff800000), 0xffff) == 0xff80;
+    #assert f32_to_bf16_sr(f32_from_bits(0x7f800001), 0x0000) == 0x7fc0;
+    #assert f32_to_bf16_sr(f32_from_bits(0xff800001), 0xffff) == 0xffc0;
+}
+
+#test "deterministic counter-RNG seed and draw pair match cr_bits" {
+    s0 := bf16_sr_seed(11, 22, 1);
+    #assert s0 == cr_bits(cr_bits(11, 22), 1);
+    #assert s0 != bf16_sr_seed(12, 22, 1);
+    #assert s0 != bf16_sr_seed(11, 23, 1);
+    #assert s0 != bf16_sr_seed(11, 22, 2);
+
+    w0 := cr_bits(s0, 0);
+    p0 := bf16_sr_draw_pair(s0, 0);
+    #assert p0.w_rand == cast(u16) (w0 & 0xffff);
+    #assert p0.v_rand == cast(u16) ((w0 >> 16) & 0xffff);
+    p1 := bf16_sr_draw_pair(s0, 1);
+    #assert p0.w_rand != p1.w_rand && p0.v_rand != p1.v_rand;
+}
+
+#test "stochastic rounding is unbiased and prevents BF16 second-moment variance stall" {
+    // 1. Exact unbiased expectation over uniform 256-step grid on exact /256 fractions.
+    targets := [4] f32.[
+        f32_from_bits(0x3f804000), // 1.0 + 0.25 ulp
+        f32_from_bits(0x3f80c000), // 1.0 + 0.75 ulp
+        f32_from_bits(0xbf802000), // -(1.0 + 0.125 ulp)
+        f32_from_bits(0x0000a000), // subnormal 0.625 ulp
+    ];
+    for t_idx: 0..<4 {
+        target := targets[t_idx];
+        sum: f64 = 0.0;
+        for r: 0..<256 {
+            rand16 := cast(u16) (r * 256);
+            sum += f64(bf16_to_f32(f32_to_bf16_sr(target, rand16)));
+        }
+        mean := sum / 256.0;
+        #assert abs(mean - f64(target)) < 1e-12;
+    }
+
+    // 2. Unbiased expectation over deterministic counter-RNG draws on non-dyadic f32 values.
+    seed := bf16_sr_seed(99, 7, 1);
+    pos_target: f32 = 1.003f32;
+    neg_target: f32 = -0.37123f32;
+    sum_pos: f64 = 0.0;
+    sum_neg: f64 = 0.0;
+    n_draws := 2048;
+    for i: 0..<n_draws {
+        pair := bf16_sr_draw_pair(seed, cast(u64) i);
+        sum_pos += f64(bf16_to_f32(f32_to_bf16_sr(pos_target, pair.w_rand)));
+        sum_neg += f64(bf16_to_f32(f32_to_bf16_sr(neg_target, pair.v_rand)));
+    }
+    #assert abs(sum_pos / f64(n_draws) - f64(pos_target)) < 0.0004;
+    #assert abs(sum_neg / f64(n_draws) - f64(neg_target)) < 0.0002;
+
+    // 3. Variance-stall proof for beta2 = 0.999 on sub-ULP second-moment updates.
+    // Starting from v = 1.0 (BF16 ulp = 0.0078125) with g = 0.1, each step decays
+    // v by ~0.00099 < 0.5 * ulp. RNE stalls permanently at 1.0, while SR tracks FP32!
+    w_sr: [32] u16;
+    m_sr: [32] u16;
+    v_sr: [32] u16;
+    g_arr: [32] f32;
+    for i: 0..<32 {
+        w_sr[i] = f32_to_bf16_rne(1.0f32);
+        m_sr[i] = f32_to_bf16_rne(0.0f32);
+        v_sr[i] = f32_to_bf16_rne(1.0f32);
+        g_arr[i] = 0.1f32;
+    }
+    cfg := bf16_sr_default_cfg();
+    st := Bf16SrState.{};
+    v_fp32: f32 = 1.0f32;
+    v_rne := f32_to_bf16_rne(1.0f32);
+    for step: 0..<400 {
+        res := bf16_sr_adamw_step(cfg, st, 1.0f32, 1.0f32, false, w_sr[..], m_sr[..], v_sr[..], g_arr[..], false);
+        #assert res.status == Bf16SrStatus.ok;
+        st = res.state;
+        v_fp32 = cfg.beta2 * v_fp32 + (1.0f32 - cfg.beta2) * 0.1f32 * 0.1f32;
+        v_rne = f32_to_bf16_rne(cfg.beta2 * bf16_to_f32(v_rne) + (1.0f32 - cfg.beta2) * 0.1f32 * 0.1f32);
+    }
+    v_sr_sum: f64 = 0.0;
+    for i: 0..<32 {
+        v_sr_sum += f64(bf16_to_f32(v_sr[i]));
+    }
+    v_sr_mean := v_sr_sum / 32.0;
+    rne_err := abs(f64(bf16_to_f32(v_rne)) - f64(v_fp32));
+    sr_err := abs(v_sr_mean - f64(v_fp32));
+    #assert bf16_to_f32(v_rne) == 1.0f32;
+    #assert rne_err > 0.30;
+    #assert sr_err < 0.025 && sr_err * 10.0 < rne_err;
+}
+
+#test "hand-derived step oracle pins decoupled decay, bias correction, RNE m, and SR v/w" {
+    cfg := Bf16SrConfig.{
+        optim_key = 777,
+        param_id = 13,
+        lr = 0.5f32,
+        beta1 = 0.5f32,
+        beta2 = 0.75f32,
+        eps = 0.5f32,
+        weight_decay = 0.5f32,
+    };
+    w := [2] u16.[f32_to_bf16_rne(1.0f32), f32_to_bf16_rne(-2.0f32)];
+    m := [2] u16.[f32_to_bf16_rne(0.0f32), f32_to_bf16_rne(0.25f32)];
+    v := [2] u16.[f32_to_bf16_rne(0.0f32), f32_to_bf16_rne(0.5f32)];
+    g := [2] f32.[4.0f32, -3.0f32];
+
+    r1 := bf16_sr_adamw_step(cfg, Bf16SrState.{ step = 0, skipped_steps = 2 }, 5.0f32, 0.5f32, false, w[..], m[..], v[..], g[..], false);
+    #assert r1.status == Bf16SrStatus.ok && r1.state.step == 1 && r1.state.skipped_steps == 2 && r1.updated_elems == 2 && r1.state_bytes_per_param == 6;
+
+    // Element 0: scaled g = 2.0, m_new = 1.0, v_new = 1.0, c1 = 0.5, c2 = 0.25,
+    // m_hat = 2.0, v_hat = 4.0, w_new = 1.0 * 0.75 - 0.5 * 2.0 / (2.0 + 0.5) = 0.75 - 0.4 = 0.35.
+    seed1 := bf16_sr_seed(777, 13, 1);
+    p0 := bf16_sr_draw_pair(seed1, 0);
+    #assert m[0] == f32_to_bf16_rne(1.0f32);
+    #assert v[0] == f32_to_bf16_sr(1.0f32, p0.v_rand);
+    #assert w[0] == f32_to_bf16_sr(0.35f32, p0.w_rand);
+
+    // Element 1: scaled g = -1.5, m_new = 0.5*0.25 + 0.5*(-1.5) = -0.625,
+    // v_new = 0.75*0.5 + 0.25*2.25 = 0.9375, m_hat = -1.25, v_hat = 3.75,
+    // w_new = -2.0 * 0.75 - 0.5 * (-1.25) / (sqrt(3.75) + 0.5).
+    p1 := bf16_sr_draw_pair(seed1, 1);
+    w1_ref: f32 = -1.5f32 - 0.5f32 * (-1.25f32) / (sqrt(3.75f32) + 0.5f32);
+    #assert m[1] == f32_to_bf16_rne(-0.625f32);
+    #assert v[1] == f32_to_bf16_sr(0.9375f32, p1.v_rand);
+    #assert w[1] == f32_to_bf16_sr(w1_ref, p1.w_rand);
+}
+
+#test "replica bit-identity and checkpoint-resume bit-identity with zero saved RNG state" {
+    cfg := bf16_sr_default_cfg();
+    w_cont: [8] u16;
+    m_cont: [8] u16;
+    v_cont: [8] u16;
+    w_rep: [8] u16;
+    m_rep: [8] u16;
+    v_rep: [8] u16;
+    w_res: [8] u16;
+    m_res: [8] u16;
+    v_res: [8] u16;
+    for i: 0..<8 {
+        init_w := f32_to_bf16_rne(f32(i - 3) * 0.37f32 + 0.1f32);
+        w_cont[i] = init_w;
+        w_rep[i] = init_w;
+        m_cont[i] = 0;
+        m_rep[i] = 0;
+        v_cont[i] = 0;
+        v_rep[i] = 0;
+    }
+
+    st_cont := Bf16SrState.{};
+    st_rep := Bf16SrState.{};
+    st_res := Bf16SrState.{};
+    g: [8] f32;
+
+    // Run 10 continuous steps on cont & replica; checkpoint at step 5 into fresh buffers.
+    for s: 0..<10 {
+        for i: 0..<8 {
+            g[i] = f32(((s * 7 + i * 3) % 11) - 5) * 0.13f32;
+        }
+        rc := bf16_sr_adamw_step(cfg, st_cont, 1.5f32, 0.75f32, false, w_cont[..], m_cont[..], v_cont[..], g[..], false);
+        rr := bf16_sr_adamw_step(cfg, st_rep, 1.5f32, 0.75f32, false, w_rep[..], m_rep[..], v_rep[..], g[..], false);
+        #assert rc.status == Bf16SrStatus.ok && rr.status == Bf16SrStatus.ok;
+        st_cont = rc.state;
+        st_rep = rr.state;
+        if s == 4 {
+            // Checkpoint ONLY (weights_bf16, m_bf16, v_bf16, step=5, skipped_steps): ZERO RNG state.
+            for i: 0..<8 {
+                w_res[i] = w_cont[i];
+                m_res[i] = m_cont[i];
+                v_res[i] = v_cont[i];
+            }
+            st_res = Bf16SrState.{ step = st_cont.step, skipped_steps = st_cont.skipped_steps };
+            #assert st_res.step == 5;
+        } else if s >= 5 {
+            rres := bf16_sr_adamw_step(cfg, st_res, 1.5f32, 0.75f32, false, w_res[..], m_res[..], v_res[..], g[..], false);
+            #assert rres.status == Bf16SrStatus.ok;
+            st_res = rres.state;
+        }
+    }
+
+    #assert st_cont.step == 10 && st_rep.step == 10 && st_res.step == 10;
+    #assert bf16_sr_u16_eq(w_cont[..], w_rep[..]) && bf16_sr_u16_eq(m_cont[..], m_rep[..]) && bf16_sr_u16_eq(v_cont[..], v_rep[..]);
+    #assert bf16_sr_u16_eq(w_cont[..], w_res[..]) && bf16_sr_u16_eq(m_cont[..], m_res[..]) && bf16_sr_u16_eq(v_cont[..], v_res[..]);
+
+    // Changing optim_key or param_id produces distinct stochastic rounding outcomes.
+    w_diff: [8] u16;
+    m_diff: [8] u16;
+    v_diff: [8] u16;
+    for i: 0..<8 {
+        w_diff[i] = f32_to_bf16_rne(f32(i - 3) * 0.37f32 + 0.1f32);
+        m_diff[i] = 0;
+        v_diff[i] = 0;
+    }
+    cfg_other := cfg;
+    cfg_other.param_id = 43;
+    st_diff := Bf16SrState.{};
+    for s: 0..<10 {
+        for i: 0..<8 {
+            g[i] = f32(((s * 7 + i * 3) % 11) - 5) * 0.13f32;
+        }
+        rd := bf16_sr_adamw_step(cfg_other, st_diff, 1.5f32, 0.75f32, false, w_diff[..], m_diff[..], v_diff[..], g[..], false);
+        #assert rd.status == Bf16SrStatus.ok;
+        st_diff = rd.state;
+    }
+    #assert !bf16_sr_u16_eq(w_cont[..], w_diff[..]) || !bf16_sr_u16_eq(v_cont[..], v_diff[..]);
+}
+
+#test "zero-sync step skip leaves weights, moments, and step bit-for-bit untouched" {
+    cfg := bf16_sr_default_cfg();
+    w := [4] u16.[0x3f80, 0xbf40, 0x3e20, 0x0001];
+    m := [4] u16.[0x3c00, 0xbc80, 0x0000, 0x3d10];
+    v := [4] u16.[0x3a00, 0x3b40, 0x3900, 0x3c20];
+    w0 := w;
+    m0 := m;
+    v0 := v;
+    g := [4] f32.[1.0f32, -2.0f32, 0.5f32, 3.0f32];
+    st := Bf16SrState.{ step = 7, skipped_steps = 3 };
+
+    // 1. Explicit skip_step = true.
+    r1 := bf16_sr_adamw_step(cfg, st, 1.0f32, 1.0f32, true, w[..], m[..], v[..], g[..], false);
+    #assert r1.status == Bf16SrStatus.skipped && r1.state.step == 7 && r1.state.skipped_steps == 4 && r1.updated_elems == 0 && r1.state_bytes_per_param == 6;
+    #assert bf16_sr_u16_eq(w[..], w0[..]) && bf16_sr_u16_eq(m[..], m0[..]) && bf16_sr_u16_eq(v[..], v0[..]);
+
+    // 2. global_grad_norm = NaN -> skip (even with grad_scale = 0.0 from device clip formula).
+    r2 := bf16_sr_adamw_step(cfg, r1.state, f32_from_bits(0x7fc00000), 0.0f32, false, w[..], m[..], v[..], g[..], false);
+    #assert r2.status == Bf16SrStatus.skipped && r2.state.step == 7 && r2.state.skipped_steps == 5 && r2.updated_elems == 0;
+    #assert bf16_sr_u16_eq(w[..], w0[..]) && bf16_sr_u16_eq(m[..], m0[..]) && bf16_sr_u16_eq(v[..], v0[..]);
+
+    // 3. global_grad_norm = +Inf and -Inf -> skip.
+    r3 := bf16_sr_adamw_step(cfg, r2.state, f32_from_bits(0x7f800000), 1.0f32, false, w[..], m[..], v[..], g[..], false);
+    #assert r3.status == Bf16SrStatus.skipped && r3.state.step == 7 && r3.state.skipped_steps == 6 && r3.updated_elems == 0;
+    r4 := bf16_sr_adamw_step(cfg, r3.state, f32_from_bits(0xff800000), 1.0f32, false, w[..], m[..], v[..], g[..], false);
+    #assert r4.status == Bf16SrStatus.skipped && r4.state.step == 7 && r4.state.skipped_steps == 7 && r4.updated_elems == 0;
+    #assert bf16_sr_u16_eq(w[..], w0[..]) && bf16_sr_u16_eq(m[..], m0[..]) && bf16_sr_u16_eq(v[..], v0[..]);
+
+    // 4. Subsequent active step advances step from 7 -> 8 and preserves skipped_steps = 7.
+    r5 := bf16_sr_adamw_step(cfg, r4.state, 2.0f32, 1.0f32, false, w[..], m[..], v[..], g[..], false);
+    #assert r5.status == Bf16SrStatus.ok && r5.state.step == 8 && r5.state.skipped_steps == 7 && r5.updated_elems == 4;
+}
+
+#test "deferred grad_scale equivalence" {
+    cfg := bf16_sr_default_cfg();
+    w_a := [4] u16.[f32_to_bf16_rne(1.25f32), f32_to_bf16_rne(-0.75f32), f32_to_bf16_rne(0.5f32), f32_to_bf16_rne(-2.0f32)];
+    m_a := [4] u16.[f32_to_bf16_rne(0.1f32), f32_to_bf16_rne(-0.2f32), 0, f32_to_bf16_rne(0.05f32)];
+    v_a := [4] u16.[f32_to_bf16_rne(0.04f32), f32_to_bf16_rne(0.09f32), f32_to_bf16_rne(0.01f32), f32_to_bf16_rne(0.16f32)];
+    w_b := w_a;
+    m_b := m_a;
+    v_b := v_a;
+    raw_g := [4] f32.[2.0f32, -4.0f32, 1.5f32, -0.5f32];
+    scale: f32 = 0.25f32;
+    scaled_g := [4] f32.[raw_g[0] * scale, raw_g[1] * scale, raw_g[2] * scale, raw_g[3] * scale];
+
+    st := Bf16SrState.{ step = 3, skipped_steps = 1 };
+    ra := bf16_sr_adamw_step(cfg, st, 4.0f32, scale, false, w_a[..], m_a[..], v_a[..], raw_g[..], false);
+    rb := bf16_sr_adamw_step(cfg, st, 1.0f32, 1.0f32, false, w_b[..], m_b[..], v_b[..], scaled_g[..], false);
+    #assert ra.status == Bf16SrStatus.ok && rb.status == Bf16SrStatus.ok;
+    #assert bf16_sr_u16_eq(w_a[..], w_b[..]) && bf16_sr_u16_eq(m_a[..], m_b[..]) && bf16_sr_u16_eq(v_a[..], v_b[..]);
+}
+
+#test "fail-closed config, shape, alias, and atomic non-finite refusal branches" {
+    base := bf16_sr_default_cfg();
+    #assert base.optim_key == 0x123456789abcdef0 && base.param_id == 42;
+    #assert bf16_sr_validate_config(base) == Bf16SrStatus.ok;
+
+    // Boundary valid configs: beta1 = 0, beta2 = 0, weight_decay = 0.
+    zcfg := base;
+    zcfg.beta1 = 0.0f32;
+    zcfg.beta2 = 0.0f32;
+    zcfg.weight_decay = 0.0f32;
+    #assert bf16_sr_validate_config(zcfg) == Bf16SrStatus.ok;
+
+    // lr invalid cases.
+    c := base; c.lr = 0.0f32; #assert bf16_sr_validate_config(c) == Bf16SrStatus.invalid_cfg;
+    c = base; c.lr = -0.01f32; #assert bf16_sr_validate_config(c) == Bf16SrStatus.invalid_cfg;
+    c = base; c.lr = f32_from_bits(0x7f800000); #assert bf16_sr_validate_config(c) == Bf16SrStatus.invalid_cfg;
+    c = base; c.lr = f32_from_bits(0x7fc00000); #assert bf16_sr_validate_config(c) == Bf16SrStatus.invalid_cfg;
+
+    // beta1 invalid cases.
+    c = base; c.beta1 = -0.001f32; #assert bf16_sr_validate_config(c) == Bf16SrStatus.invalid_cfg;
+    c = base; c.beta1 = 1.0f32; #assert bf16_sr_validate_config(c) == Bf16SrStatus.invalid_cfg;
+    c = base; c.beta1 = f32_from_bits(0x7fc00000); #assert bf16_sr_validate_config(c) == Bf16SrStatus.invalid_cfg;
+
+    // beta2 invalid cases.
+    c = base; c.beta2 = -0.001f32; #assert bf16_sr_validate_config(c) == Bf16SrStatus.invalid_cfg;
+    c = base; c.beta2 = 1.0f32; #assert bf16_sr_validate_config(c) == Bf16SrStatus.invalid_cfg;
+    c = base; c.beta2 = f32_from_bits(0x7fc00000); #assert bf16_sr_validate_config(c) == Bf16SrStatus.invalid_cfg;
+
+    // eps invalid cases.
+    c = base; c.eps = 0.0f32; #assert bf16_sr_validate_config(c) == Bf16SrStatus.invalid_cfg;
+    c = base; c.eps = -1e-8f32; #assert bf16_sr_validate_config(c) == Bf16SrStatus.invalid_cfg;
+    c = base; c.eps = f32_from_bits(0x7f800000); #assert bf16_sr_validate_config(c) == Bf16SrStatus.invalid_cfg;
+    c = base; c.eps = f32_from_bits(0x7fc00000); #assert bf16_sr_validate_config(c) == Bf16SrStatus.invalid_cfg;
+
+    // weight_decay and lr * weight_decay >= 1 invalid cases.
+    c = base; c.weight_decay = -0.01f32; #assert bf16_sr_validate_config(c) == Bf16SrStatus.invalid_cfg;
+    c = base; c.weight_decay = f32_from_bits(0x7f800000); #assert bf16_sr_validate_config(c) == Bf16SrStatus.invalid_cfg;
+    c = base; c.lr = 0.5f32; c.weight_decay = 2.0f32; #assert bf16_sr_validate_config(c) == Bf16SrStatus.invalid_cfg;
+    c = base; c.lr = 0.5f32; c.weight_decay = 1.9f32; #assert bf16_sr_validate_config(c) == Bf16SrStatus.ok;
+
+    // Step-level refusal checks (verify zero writes on every refusal).
+    w := [2] u16.[0x3f80, 0x4000];
+    m := [2] u16.[0x3d00, 0xbd00];
+    v := [2] u16.[0x3c00, 0x3c80];
+    g := [2] f32.[1.0f32, -1.0f32];
+    w0 := w;
+    m0 := m;
+    v0 := v;
+    st := Bf16SrState.{ step = 4, skipped_steps = 1 };
+
+    // Alias refusal.
+    r := bf16_sr_adamw_step(base, st, 1.0f32, 1.0f32, false, w[..], m[..], v[..], g[..], true);
+    #assert r.status == Bf16SrStatus.alias && r.state.step == 4 && r.state.skipped_steps == 1 && r.updated_elems == 0;
+
+    // Config refusal via step.
+    bad_cfg := base; bad_cfg.lr = 0.0f32;
+    r = bf16_sr_adamw_step(bad_cfg, st, 1.0f32, 1.0f32, false, w[..], m[..], v[..], g[..], false);
+    #assert r.status == Bf16SrStatus.invalid_cfg && r.updated_elems == 0;
+
+    // Shape refusals (empty, m mismatch, v mismatch, g mismatch).
+    r = bf16_sr_adamw_step(base, st, 1.0f32, 1.0f32, false, w[0..<0], m[0..<0], v[0..<0], g[0..<0], false);
+    #assert r.status == Bf16SrStatus.invalid_shape && r.updated_elems == 0;
+    r = bf16_sr_adamw_step(base, st, 1.0f32, 1.0f32, false, w[..], m[0..<1], v[..], g[..], false);
+    #assert r.status == Bf16SrStatus.invalid_shape;
+    r = bf16_sr_adamw_step(base, st, 1.0f32, 1.0f32, false, w[..], m[..], v[0..<1], g[..], false);
+    #assert r.status == Bf16SrStatus.invalid_shape;
+    r = bf16_sr_adamw_step(base, st, 1.0f32, 1.0f32, false, w[..], m[..], v[..], g[0..<1], false);
+    #assert r.status == Bf16SrStatus.invalid_shape;
+
+    // Single-element valid step (n == 1) and grad_scale scaling admission check.
+    w1 := [1] u16.[0x3f80];
+    m1 := [1] u16.[0x0000];
+    v1 := [1] u16.[0x0000];
+    g1 := [1] f32.[1e25f32];
+    r1 := bf16_sr_adamw_step(base, st, 1.0f32, 1e-10f32, false, w1[..], m1[..], v1[..], g1[..], false);
+    #assert r1.status == Bf16SrStatus.ok && r1.updated_elems == 1 && r1.state.step == 5 && r1.state_bytes_per_param == 6;
+
+    // grad_scale refusals (0, negative, +Inf, NaN).
+    r = bf16_sr_adamw_step(base, st, 1.0f32, 0.0f32, false, w[..], m[..], v[..], g[..], false);
+    #assert r.status == Bf16SrStatus.invalid_cfg && r.updated_elems == 0 && r.state.step == 4;
+    r = bf16_sr_adamw_step(base, st, 1.0f32, -0.5f32, false, w[..], m[..], v[..], g[..], false);
+    #assert r.status == Bf16SrStatus.invalid_cfg && r.updated_elems == 0;
+    r = bf16_sr_adamw_step(base, st, 1.0f32, f32_from_bits(0x7f800000), false, w[..], m[..], v[..], g[..], false);
+    #assert r.status == Bf16SrStatus.invalid_cfg && r.updated_elems == 0;
+    r = bf16_sr_adamw_step(base, st, 1.0f32, f32_from_bits(0x7fc00000), false, w[..], m[..], v[..], g[..], false);
+    #assert r.status == Bf16SrStatus.invalid_cfg && r.updated_elems == 0;
+
+    // Atomic nonfinite_param refusals (index 0 and index 1; index 0 stays untouched on index 1 failure).
+    w[0] = 0x7f80;
+    r = bf16_sr_adamw_step(base, st, 1.0f32, 1.0f32, false, w[..], m[..], v[..], g[..], false);
+    #assert r.status == Bf16SrStatus.nonfinite_param && r.updated_elems == 0 && w[1] == w0[1];
+    w[0] = w0[0];
+
+    w[1] = 0x7f80;
+    r = bf16_sr_adamw_step(base, st, 1.0f32, 1.0f32, false, w[..], m[..], v[..], g[..], false);
+    #assert r.status == Bf16SrStatus.nonfinite_param && r.updated_elems == 0 && w[0] == w0[0] && m[0] == m0[0] && v[0] == v0[0];
+    w[1] = w0[1];
+
+    m[1] = 0x7fc0;
+    r = bf16_sr_adamw_step(base, st, 1.0f32, 1.0f32, false, w[..], m[..], v[..], g[..], false);
+    #assert r.status == Bf16SrStatus.nonfinite_param && r.updated_elems == 0 && w[0] == w0[0] && m[0] == m0[0] && v[0] == v0[0];
+    m[1] = m0[1];
+
+    v[1] = 0x7f80;
+    r = bf16_sr_adamw_step(base, st, 1.0f32, 1.0f32, false, w[..], m[..], v[..], g[..], false);
+    #assert r.status == Bf16SrStatus.nonfinite_param && r.updated_elems == 0 && w[0] == w0[0] && m[0] == m0[0] && v[0] == v0[0];
+    v[1] = 0xbf80; // negative second moment
+    r = bf16_sr_adamw_step(base, st, 1.0f32, 1.0f32, false, w[..], m[..], v[..], g[..], false);
+    #assert r.status == Bf16SrStatus.nonfinite_param && r.updated_elems == 0 && w[0] == w0[0] && m[0] == m0[0] && v[0] == v0[0];
+    v[1] = v0[1];
+
+    // Atomic nonfinite_grad refusals (index 0 NaN, index 1 NaN, v_hat overflow, grad*scale overflow, w_new overflow).
+    g[0] = f32_from_bits(0x7fc00000);
+    r = bf16_sr_adamw_step(base, st, 1.0f32, 1.0f32, false, w[..], m[..], v[..], g[..], false);
+    #assert r.status == Bf16SrStatus.nonfinite_grad && r.updated_elems == 0 && w[1] == w0[1];
+    g[0] = 1.0f32;
+
+    g[1] = f32_from_bits(0x7fc00000);
+    r = bf16_sr_adamw_step(base, st, 1.0f32, 1.0f32, false, w[..], m[..], v[..], g[..], false);
+    #assert r.status == Bf16SrStatus.nonfinite_grad && r.updated_elems == 0 && w[0] == w0[0] && m[0] == m0[0] && v[0] == v0[0];
+
+    g[1] = 1e25f32; // g*g overflows v_hat while w_new would stay finite
+    r = bf16_sr_adamw_step(base, st, 1.0f32, 1.0f32, false, w[..], m[..], v[..], g[..], false);
+    #assert r.status == Bf16SrStatus.nonfinite_grad && r.updated_elems == 0 && w[0] == w0[0] && m[0] == m0[0] && v[0] == v0[0];
+
+    g[1] = 1e15f32; // finite g, but g * grad_scale overflows v_hat
+    r = bf16_sr_adamw_step(base, st, 1.0f32, 1e15f32, false, w[..], m[..], v[..], g[..], false);
+    #assert r.status == Bf16SrStatus.nonfinite_grad && r.updated_elems == 0 && w[0] == w0[0] && m[0] == m0[0] && v[0] == v0[0];
+    g[1] = -1.0f32;
+
+    // w_new overflow while v_hat stays finite (large m, v = 0, small eps, large lr).
+    w_ov := [2] u16.[0x3f80, 0xff7f];
+    m_ov := [2] u16.[0x0000, 0x7f7f];
+    v_ov := [2] u16.[0x0000, 0x0000];
+    g_ov := [2] f32.[1.0f32, 0.0f32];
+    ov_cfg := Bf16SrConfig.{
+        optim_key = 1,
+        param_id = 1,
+        lr = 100.0f32,
+        beta1 = 0.5f32,
+        beta2 = 0.5f32,
+        eps = 1e-6f32,
+        weight_decay = 0.0f32,
+    };
+    r = bf16_sr_adamw_step(ov_cfg, Bf16SrState.{}, 1.0f32, 1.0f32, false, w_ov[..], m_ov[..], v_ov[..], g_ov[..], false);
+    #assert r.status == Bf16SrStatus.nonfinite_grad && r.updated_elems == 0 && w_ov[0] == 0x3f80 && m_ov[0] == 0x0000 && v_ov[0] == 0x0000;
+
+    // Verify original buffers remain completely untouched across all refusals above.
+    #assert bf16_sr_u16_eq(w[..], w0[..]) && bf16_sr_u16_eq(m[..], m0[..]) && bf16_sr_u16_eq(v[..], v0[..]);
+    // Verify u16_eq helper catches length and index 0/1 differences.
+    #assert !bf16_sr_u16_eq(w[..], w0[0..<1]);
+    w_cmp := w0;
+    w_cmp[0] = 0x0000;
+    #assert !bf16_sr_u16_eq(w[..], w_cmp[..]);
+}
