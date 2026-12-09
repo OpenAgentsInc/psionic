@@ -1,0 +1,160 @@
+// Pure-Coax machine-checked #load layer auditor for Psionic (#1221, Halo P1.5).
+//
+// Scans all .coax files under psionic/lib/{post-train,tpu,optim,mesh,peer}
+// (or optional repo-relative directory arguments), extracts every #load "..."
+// directive via #authority layer-check.coax, normalizes relative paths, checks
+// acyclic layer ranks and INVARIANTS.md #1 external boundaries, prints a clean
+// summary (files_scanned, edges_checked, violations), and exits non-zero on
+// any violation or read/parse error.
+//
+// Usage:
+//   coax/web/tool.sh psionic/tools/psionic-layer-check.coax [dir ...]
+#import "Basic";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/fs.coax";
+#load "../lib/post-train/layer-check.coax";
+
+PLC_MAX_FILE :: 4194304; // 4 MiB per source file
+
+PlcWork :: struct {
+    list: [1] FsList;
+    raw:  [PLC_MAX_FILE] u8;
+}
+
+PlcStats :: struct {
+    files_scanned: int;
+    edges_checked: int;
+    violations:    int;
+}
+
+plc_ends_with_coax :: (name: string) -> bool {
+    if name.count < 6 { return false; }
+    return name[name.count - 5..<name.count] == ".coax";
+}
+
+plc_scan_file :: (file_path: string, work: [] PlcWork, stats: [] PlcStats) {
+    n_bytes := fs_read(file_path, work[0].raw[..]);
+    if n_bytes < 0 {
+        stats[0].violations += 1;
+        print("violation: %:0: failed to read file (missing or exceeds % bytes)\n", file_path, PLC_MAX_FILE);
+        return;
+    }
+
+    stats[0].files_scanned += 1;
+    resolved_buf: [FS_PATH_MAX] u8;
+    pos := 0;
+    line_no := 0;
+
+    while pos < n_bytes {
+        line_no += 1;
+        end := pos;
+        while end < n_bytes && work[0].raw[end] != 10 {
+            end += 1;
+        }
+        line_end := end;
+        if line_end > pos && work[0].raw[line_end - 1] == 13 {
+            line_end -= 1;
+        }
+        line := cast(string) work[0].raw[pos..<line_end];
+
+        parsed := lc_parse_load_line(line);
+        if parsed.status == LcLoadParseStatus.malformed {
+            stats[0].violations += 1;
+            print("violation: %:%: malformed #load directive: %\n", file_path, line_no, line);
+        } else if parsed.status == LcLoadParseStatus.ok {
+            stats[0].edges_checked += 1;
+            target := lc_load_target(line, parsed);
+            rn := lc_resolve_load_path(file_path, target, resolved_buf[..]);
+            if rn <= 0 {
+                stats[0].violations += 1;
+                print("violation: %:%: failed to resolve #load \"%\"\n", file_path, line_no, target);
+            } else {
+                resolved := cast(string) resolved_buf[0..<rn];
+                verdict := lc_check_edge(file_path, resolved);
+                if verdict.status != LcEdgeStatus.ok {
+                    stats[0].violations += 1;
+                    print(
+                        "violation: %:%: #load \"%\" -> % [%] (% rank % -> % rank %)\n",
+                        file_path,
+                        line_no,
+                        target,
+                        resolved,
+                        lc_edge_status_name(verdict.status),
+                        lc_layer_name(verdict.src_layer),
+                        verdict.src_rank,
+                        lc_layer_name(verdict.dst_layer),
+                        verdict.dst_rank
+                    );
+                }
+            }
+        }
+
+        pos = ifx end < n_bytes then end + 1 else n_bytes;
+    }
+}
+
+plc_scan_dir :: (dir: string, work: [] PlcWork, stats: [] PlcStats) {
+    k := fs_list(dir, work[0].list[..]);
+    if k < 0 || work[0].list[0].full {
+        stats[0].violations += 1;
+        print("violation: %:0: failed to list directory\n", dir);
+        return;
+    }
+    path_buf: [FS_PATH_MAX] u8;
+    for i: 0..<k {
+        name := fs_entry(work[0].list[..], i);
+        if !plc_ends_with_coax(name) { continue; }
+        full := fs_join(dir, name, path_buf[..]);
+        if full.count == 0 {
+            stats[0].violations += 1;
+            print("violation: %/%:0: path exceeds FS_PATH_MAX\n", dir, name);
+            continue;
+        }
+        if fs_kind(full) != FS_FILE { continue; }
+        plc_scan_file(full, work, stats);
+    }
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+    args: [1] Args;
+    if !args_load(args[..]) {
+        tool_errln("psionic-layer-check: failed to load arguments");
+        return 2;
+    }
+    argc := args_count(args[..]);
+    if argc == 1 && (args_at(args[..], 0) == "--help" || args_at(args[..], 0) == "-h") {
+        print("usage: coax/web/tool.sh psionic/tools/psionic-layer-check.coax [dir ...]\n");
+        return 0;
+    }
+
+    work: [1] PlcWork;
+    stats: [1] PlcStats;
+
+    if argc == 0 {
+        dirs := [5] string.[
+            "psionic/lib/post-train",
+            "psionic/lib/tpu",
+            "psionic/lib/optim",
+            "psionic/lib/mesh",
+            "psionic/lib/peer"
+        ];
+        for d: dirs {
+            plc_scan_dir(d, work[..], stats[..]);
+        }
+    } else {
+        for i: 0..<argc {
+            plc_scan_dir(args_at(args[..], i), work[..], stats[..]);
+        }
+    }
+
+    print(
+        "psionic-layer-check: files_scanned=% edges_checked=% violations=%\n",
+        stats[0].files_scanned,
+        stats[0].edges_checked,
+        stats[0].violations
+    );
+    if stats[0].violations > 0 {
+        return 1;
+    }
+    return 0;
+}

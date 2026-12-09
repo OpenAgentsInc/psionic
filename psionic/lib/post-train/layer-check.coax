@@ -1,0 +1,721 @@
+// Authority acyclic #load layer checker & construction-time training-mode refusal
+// matrix for Psionic post-training (#1221, Halo P1.5):
+//   - Classifies normalized repository-relative paths into canonical acyclic layer
+//     ranks matching the verified #load DAG across psionic/lib/{post-train,tpu,optim,
+//     mesh,peer} and enforces INVARIANTS.md #1 (forbidding any #load escaping to
+//     openagents, metaverse, gamebuilder, services, coax-libs, apps, pay, or outside
+//     the repository root).
+//   - Parses #load "..." directives, normalizes relative paths against the source file
+//     directory, validates every directed edge (dst_rank <= src_rank, no self-load,
+//     no unknown or forbidden-external layers), and validates construction-time
+//     training-mode combinations (tree-packing, soft-MTP, BF16+SR, VLM, and regime).
+#authority;
+
+LC_MAX_SEGMENTS :: 64;
+
+LcLayer :: enum u8 {
+    coax_std;           // rank 0: @coax/*, coax/*, vendor/coax/*, proto/*
+    fixtures_tests;     // rank 1: psionic/fixtures/*, psionic/tests/*
+    core_lib;           // rank 2: psionic/lib/<file>.coax
+    infra_lib;          // rank 3: psionic/lib/{device,fleet,ops,pylon}/*
+    model_lib;          // rank 4: psionic/lib/{deepseek,ergo,qwen4}/*
+    optim;              // rank 5: psionic/lib/optim/*
+    mesh;               // rank 6: psionic/lib/mesh/*
+    peer;               // rank 7: psionic/lib/peer/*
+    tpu;                // rank 8: psionic/lib/tpu/*
+    post_train;         // rank 9: psionic/lib/post-train/*
+    tools;              // rank 10: psionic/tools/*
+    forbidden_external; // INVARIANTS.md #1 boundary escape
+    unknown;            // unrecognized path (fail-closed)
+}
+
+LcLoadParseStatus :: enum u8 {
+    none;
+    ok;
+    malformed;
+}
+
+LcLoadParse :: struct {
+    status: LcLoadParseStatus;
+    target_start: int;
+    target_end: int;
+}
+
+LcEdgeStatus :: enum u8 {
+    ok;
+    self_load;
+    forbidden_external;
+    unknown_src_layer;
+    unknown_dst_layer;
+    upward_layer_violation;
+}
+
+LcEdgeVerdict :: struct {
+    status: LcEdgeStatus;
+    src_layer: LcLayer;
+    dst_layer: LcLayer;
+    src_rank: int;
+    dst_rank: int;
+}
+
+LcTrainRegime :: enum u8 {
+    full_trunk_bf16;
+    moe_lora;
+    attn_only_lora;
+    mtp_stage6;
+    head_only;
+}
+
+LcMatrixStatus :: enum u8 {
+    ok;
+    invalid_regime;
+    tree_pack_with_vlm;
+    soft_mtp_with_head_only;
+    bf16_sr_requires_full_trunk;
+    tree_pack_with_mtp_stage6;
+}
+
+LcMatrixVerdict :: struct {
+    status: LcMatrixStatus;
+    admitted: bool;
+}
+
+lc_layer_name :: (layer: LcLayer) -> string #effects(all) {
+    names := [13] string.[
+        "coax_std", "fixtures_tests", "core_lib", "infra_lib", "model_lib",
+        "optim", "mesh", "peer", "tpu", "post_train", "tools",
+        "forbidden_external", "unknown"
+    ];
+    return names[cast(int) layer];
+}
+
+lc_edge_status_name :: (s: LcEdgeStatus) -> string #effects(all) {
+    names := [6] string.[
+        "ok", "self_load", "forbidden_external",
+        "unknown_src_layer", "unknown_dst_layer", "upward_layer_violation"
+    ];
+    return names[cast(int) s];
+}
+
+lc_matrix_status_name :: (s: LcMatrixStatus) -> string #effects(all) {
+    names := [6] string.[
+        "ok", "invalid_regime", "tree_pack_with_vlm",
+        "soft_mtp_with_head_only", "bf16_sr_requires_full_trunk",
+        "tree_pack_with_mtp_stage6"
+    ];
+    return names[cast(int) s];
+}
+
+lc_layer_rank :: (layer: LcLayer) -> int #export_c #effects(all) {
+    v := cast(int) layer;
+    if v > cast(int) LcLayer.tools { return -1; }
+    return v;
+}
+
+lc_starts_with :: (s: string, prefix: string) -> bool #effects(all) {
+    if s.count < prefix.count { return false; }
+    for i: 0..<prefix.count {
+        if s[i] != prefix[i] { return false; }
+    }
+    return true;
+}
+
+lc_is_forbidden_segment :: (seg: string) -> bool #effects(all) {
+    return seg == ".." ||
+           seg == "openagents" ||
+           seg == "metaverse" ||
+           seg == "gamebuilder" ||
+           seg == "services" ||
+           seg == "coax-libs" ||
+           seg == "apps" ||
+           seg == "pay";
+}
+
+lc_classify_path :: (rel_path: string) -> LcLayer #export_c #effects(all) {
+    if rel_path.count == 0 { return LcLayer.unknown; }
+    if rel_path[0] == '/' { return LcLayer.forbidden_external; }
+
+    seg_start := 0;
+    for i: 0..<rel_path.count {
+        c := rel_path[i];
+        if c == 0 || c == '\\' { return LcLayer.forbidden_external; }
+        if c == '/' {
+            if lc_is_forbidden_segment(rel_path[seg_start..<i]) {
+                return LcLayer.forbidden_external;
+            }
+            seg_start = i + 1;
+        }
+    }
+    if lc_is_forbidden_segment(rel_path[seg_start..<rel_path.count]) {
+        return LcLayer.forbidden_external;
+    }
+
+    if rel_path[rel_path.count - 1] == '/' { return LcLayer.unknown; }
+
+    if rel_path[0] == '@' {
+        if lc_starts_with(rel_path, "@coax/") { return LcLayer.coax_std; }
+        return LcLayer.forbidden_external;
+    }
+
+    if lc_starts_with(rel_path, "coax/") ||
+       lc_starts_with(rel_path, "vendor/coax/") ||
+       lc_starts_with(rel_path, "proto/") {
+        return LcLayer.coax_std;
+    }
+    if lc_starts_with(rel_path, "psionic/fixtures/") ||
+       lc_starts_with(rel_path, "psionic/tests/") {
+        return LcLayer.fixtures_tests;
+    }
+    if lc_starts_with(rel_path, "psionic/tools/") {
+        return LcLayer.tools;
+    }
+
+    if lc_starts_with(rel_path, "psionic/lib/") {
+        rest := rel_path[12..<rel_path.count];
+        slash := -1;
+        for i: 0..<rest.count {
+            if rest[i] == '/' {
+                slash = i;
+                break;
+            }
+        }
+        if slash < 0 { return LcLayer.core_lib; }
+        sub := rest[0..<slash];
+        if sub == "device" || sub == "fleet" || sub == "ops" || sub == "pylon" {
+            return LcLayer.infra_lib;
+        }
+        if sub == "deepseek" || sub == "ergo" || sub == "qwen4" {
+            return LcLayer.model_lib;
+        }
+        if sub == "optim" { return LcLayer.optim; }
+        if sub == "mesh" { return LcLayer.mesh; }
+        if sub == "peer" { return LcLayer.peer; }
+        if sub == "tpu" { return LcLayer.tpu; }
+        if sub == "post-train" { return LcLayer.post_train; }
+        return LcLayer.unknown;
+    }
+
+    return LcLayer.unknown;
+}
+
+lc_parse_load_line :: (line: string) -> LcLoadParse #effects(all) {
+    i := 0;
+    while i < line.count && (line[i] == ' ' || line[i] == '\t') {
+        i += 1;
+    }
+    if i + 6 > line.count || line[i..<i + 5] != "#load" || (line[i + 5] != ' ' && line[i + 5] != '\t') {
+        return LcLoadParse.{status = LcLoadParseStatus.none};
+    }
+    i += 6;
+    while i < line.count && (line[i] == ' ' || line[i] == '\t') {
+        i += 1;
+    }
+    if i >= line.count || line[i] != '"' {
+        return LcLoadParse.{status = LcLoadParseStatus.malformed};
+    }
+    start := i + 1;
+    j := start;
+    while j < line.count && line[j] != '"' && line[j] != '\n' && line[j] != '\r' {
+        j += 1;
+    }
+    if j >= line.count || line[j] != '"' || j == start {
+        return LcLoadParse.{status = LcLoadParseStatus.malformed};
+    }
+    return LcLoadParse.{
+        status = LcLoadParseStatus.ok,
+        target_start = start,
+        target_end = j
+    };
+}
+
+lc_load_target :: (line: string, p: LcLoadParse) -> string #effects(all) {
+    if p.status != LcLoadParseStatus.ok { return ""; }
+    return line[p.target_start..<p.target_end];
+}
+
+// Normalizes load_target relative to dirname(src_path) into out, returning written
+// byte length or -1 on empty/invalid target or buffer/segment overflow.
+lc_resolve_load_path :: (src_path: string, load_target: string, out: [] u8) -> int #effects(all) {
+    if load_target.count == 0 { return -1; }
+    if load_target[0] == '@' || load_target[0] == '/' {
+        if load_target.count > out.count { return -1; }
+        for i: 0..<load_target.count {
+            out[i] = load_target[i];
+        }
+        return load_target.count;
+    }
+
+    seg_from: [LC_MAX_SEGMENTS] int;
+    seg_to: [LC_MAX_SEGMENTS] int;
+    seg_is_tgt: [LC_MAX_SEGMENTS] bool;
+    depth := 0;
+    escapes := 0;
+
+    // Seed stack with dirname(src_path) (every segment terminated by '/'):
+    cur := 0;
+    for i: 0..<src_path.count {
+        if src_path[i] == '/' {
+            seg := src_path[cur..<i];
+            if seg.count > 0 && seg != "." {
+                if seg == ".." {
+                    if depth > 0 { depth -= 1; } else { escapes += 1; }
+                } else {
+                    if depth >= LC_MAX_SEGMENTS { return -1; }
+                    seg_from[depth] = cur;
+                    seg_to[depth] = i;
+                    depth += 1;
+                }
+            }
+            cur = i + 1;
+        }
+    }
+
+    // Apply load_target segments (load_target.count >= 1 and load_target[0] != '/'):
+    tcur := 0;
+    for i: 1..<(load_target.count + 1) {
+        if i == load_target.count || load_target[i] == '/' {
+            seg := load_target[tcur..<i];
+            if seg.count > 0 && seg != "." {
+                if seg == ".." {
+                    if depth > 0 { depth -= 1; } else { escapes += 1; }
+                } else {
+                    if depth >= LC_MAX_SEGMENTS { return -1; }
+                    seg_from[depth] = tcur;
+                    seg_to[depth] = i;
+                    seg_is_tgt[depth] = true;
+                    depth += 1;
+                }
+            }
+            tcur = i + 1;
+        }
+    }
+
+    if escapes == 0 && depth == 0 { return -1; }
+
+    pos := 0;
+    for e: 0..<escapes {
+        if e > 0 {
+            if pos >= out.count { return -1; }
+            out[pos] = '/';
+            pos += 1;
+        }
+        if pos + 2 > out.count { return -1; }
+        out[pos] = '.';
+        out[pos + 1] = '.';
+        pos += 2;
+    }
+
+    for k: 0..<depth {
+        if pos > 0 {
+            if pos >= out.count { return -1; }
+            out[pos] = '/';
+            pos += 1;
+        }
+        s_len := seg_to[k] - seg_from[k];
+        if pos + s_len > out.count { return -1; }
+        src_str := ifx seg_is_tgt[k] then load_target else src_path;
+        for j: 0..<s_len {
+            out[pos + j] = src_str[seg_from[k] + j];
+        }
+        pos += s_len;
+    }
+
+    return pos;
+}
+
+lc_check_edge :: (src_path: string, dst_path: string) -> LcEdgeVerdict #effects(all) {
+    src_layer := lc_classify_path(src_path);
+    dst_layer := lc_classify_path(dst_path);
+    src_rank := lc_layer_rank(src_layer);
+    dst_rank := lc_layer_rank(dst_layer);
+
+    if dst_layer == LcLayer.forbidden_external || src_layer == LcLayer.forbidden_external {
+        return LcEdgeVerdict.{
+            status = LcEdgeStatus.forbidden_external,
+            src_layer = src_layer,
+            dst_layer = dst_layer,
+            src_rank = src_rank,
+            dst_rank = dst_rank
+        };
+    }
+    if src_layer == LcLayer.unknown {
+        return LcEdgeVerdict.{
+            status = LcEdgeStatus.unknown_src_layer,
+            src_layer = src_layer,
+            dst_layer = dst_layer,
+            src_rank = src_rank,
+            dst_rank = dst_rank
+        };
+    }
+    if dst_layer == LcLayer.unknown {
+        return LcEdgeVerdict.{
+            status = LcEdgeStatus.unknown_dst_layer,
+            src_layer = src_layer,
+            dst_layer = dst_layer,
+            src_rank = src_rank,
+            dst_rank = dst_rank
+        };
+    }
+    if src_path == dst_path {
+        return LcEdgeVerdict.{
+            status = LcEdgeStatus.self_load,
+            src_layer = src_layer,
+            dst_layer = dst_layer,
+            src_rank = src_rank,
+            dst_rank = dst_rank
+        };
+    }
+    if dst_rank > src_rank {
+        return LcEdgeVerdict.{
+            status = LcEdgeStatus.upward_layer_violation,
+            src_layer = src_layer,
+            dst_layer = dst_layer,
+            src_rank = src_rank,
+            dst_rank = dst_rank
+        };
+    }
+    return LcEdgeVerdict.{
+        status = LcEdgeStatus.ok,
+        src_layer = src_layer,
+        dst_layer = dst_layer,
+        src_rank = src_rank,
+        dst_rank = dst_rank
+    };
+}
+
+lc_train_regime_known :: (tag: u8) -> bool #export_c #effects(all) {
+    return tag < 5;
+}
+
+lc_check_train_matrix_tags :: (
+    regime_tag: u8,
+    use_tree_pack: bool,
+    use_soft_mtp: bool,
+    use_bf16_sr: bool,
+    is_vlm: bool
+) -> LcMatrixVerdict #export_c #effects(all) {
+    if !lc_train_regime_known(regime_tag) {
+        return LcMatrixVerdict.{status = LcMatrixStatus.invalid_regime, admitted = false};
+    }
+    return lc_check_train_matrix(cast(LcTrainRegime) regime_tag, use_tree_pack, use_soft_mtp, use_bf16_sr, is_vlm);
+}
+
+// Construction-time training-mode refusal matrix:
+//   - Refuses tree_packing with is_vlm (prefix-tree packing breaks 2D/3D ViT M-RoPE grids).
+//   - Refuses soft_mtp with head_only (requires full_trunk_bf16 or frozen-trunk mtp_stage6).
+//   - Refuses bf16_sr outside full_trunk_bf16 (LoRA/MTP/head-only require FP32 masters).
+//   - Refuses tree_packing with mtp_stage6 (Stage-6 MTP requires contiguous shifted targets).
+lc_check_train_matrix :: (
+    regime: LcTrainRegime,
+    use_tree_pack: bool,
+    use_soft_mtp: bool,
+    use_bf16_sr: bool,
+    is_vlm: bool
+) -> LcMatrixVerdict #export_c #effects(all) {
+    if use_tree_pack && is_vlm {
+        return LcMatrixVerdict.{status = LcMatrixStatus.tree_pack_with_vlm, admitted = false};
+    }
+    if use_soft_mtp && regime == LcTrainRegime.head_only {
+        return LcMatrixVerdict.{status = LcMatrixStatus.soft_mtp_with_head_only, admitted = false};
+    }
+    if use_bf16_sr && regime != LcTrainRegime.full_trunk_bf16 {
+        return LcMatrixVerdict.{status = LcMatrixStatus.bf16_sr_requires_full_trunk, admitted = false};
+    }
+    if use_tree_pack && regime == LcTrainRegime.mtp_stage6 {
+        return LcMatrixVerdict.{status = LcMatrixStatus.tree_pack_with_mtp_stage6, admitted = false};
+    }
+    return LcMatrixVerdict.{status = LcMatrixStatus.ok, admitted = true};
+}
+
+// ---- #test & #forall Verification Suite ----
+
+#test "layer classification, ranks, names, and INVARIANTS.md #1 forbidden boundaries" {
+    lnames := [13] string.[
+        "coax_std", "fixtures_tests", "core_lib", "infra_lib", "model_lib",
+        "optim", "mesh", "peer", "tpu", "post_train", "tools",
+        "forbidden_external", "unknown"
+    ];
+    for i: 0..<13 {
+        l := cast(LcLayer) i;
+        #assert lc_layer_name(l) == lnames[i];
+        if i <= 10 {
+            #assert lc_layer_rank(l) == i;
+        } else {
+            #assert lc_layer_rank(l) == -1;
+        }
+    }
+
+    enames := [6] string.[
+        "ok", "self_load", "forbidden_external",
+        "unknown_src_layer", "unknown_dst_layer", "upward_layer_violation"
+    ];
+    for i: 0..<6 {
+        #assert lc_edge_status_name(cast(LcEdgeStatus) i) == enames[i];
+    }
+
+    mnames := [6] string.[
+        "ok", "invalid_regime", "tree_pack_with_vlm",
+        "soft_mtp_with_head_only", "bf16_sr_requires_full_trunk",
+        "tree_pack_with_mtp_stage6"
+    ];
+    for i: 0..<6 {
+        #assert lc_matrix_status_name(cast(LcMatrixStatus) i) == mnames[i];
+    }
+
+    // Valid layer classifications matching actual repo layout:
+    #assert lc_classify_path("@coax/crypto/sha256.coax") == LcLayer.coax_std;
+    #assert lc_classify_path("coax/lib/sys/fs.coax") == LcLayer.coax_std;
+    #assert lc_classify_path("vendor/coax/coax/lib/kept.coax") == LcLayer.coax_std;
+    #assert lc_classify_path("proto/wire.coax") == LcLayer.coax_std;
+    #assert lc_classify_path("psionic/fixtures/adamw/reference.coax") == LcLayer.fixtures_tests;
+    #assert lc_classify_path("psionic/tests/mesh21/witness_vectors.coax") == LcLayer.fixtures_tests;
+    #assert lc_classify_path("psionic/lib/verdict.coax") == LcLayer.core_lib;
+    #assert lc_classify_path("psionic/lib/device/pq-top128-commit.coax") == LcLayer.infra_lib;
+    #assert lc_classify_path("psionic/lib/fleet/runtime.coax") == LcLayer.infra_lib;
+    #assert lc_classify_path("psionic/lib/ops/peer-seed.coax") == LcLayer.infra_lib;
+    #assert lc_classify_path("psionic/lib/pylon/beacon.coax") == LcLayer.infra_lib;
+    #assert lc_classify_path("psionic/lib/deepseek/cache.coax") == LcLayer.model_lib;
+    #assert lc_classify_path("psionic/lib/ergo/types.coax") == LcLayer.model_lib;
+    #assert lc_classify_path("psionic/lib/qwen4/types.coax") == LcLayer.model_lib;
+    #assert lc_classify_path("psionic/lib/optim/muon.coax") == LcLayer.optim;
+    #assert lc_classify_path("psionic/lib/mesh/receipt.coax") == LcLayer.mesh;
+    #assert lc_classify_path("psionic/lib/peer/pay.coax") == LcLayer.peer; // filename pay.coax is NOT forbidden dir segment pay!
+    #assert lc_classify_path("psionic/lib/tpu/qwen4-train-admit.coax") == LcLayer.tpu;
+    #assert lc_classify_path("psionic/lib/post-train/layer-check.coax") == LcLayer.post_train;
+    #assert lc_classify_path("psionic/tools/psionic-layer-check.coax") == LcLayer.tools;
+
+    #assert lc_starts_with("abc", "abc") && !lc_starts_with("xbc", "abc") && !lc_starts_with("ab", "abc");
+
+    // INVARIANTS.md #1 forbidden external boundaries (all 7 named trees + escapes + unknown @pkgs + backslash/NUL):
+    #assert lc_classify_path("openagents/runtime/a.coax") == LcLayer.forbidden_external;
+    #assert lc_classify_path("metaverse/world.coax") == LcLayer.forbidden_external;
+    #assert lc_classify_path("gamebuilder/scene.coax") == LcLayer.forbidden_external;
+    #assert lc_classify_path("services/api.coax") == LcLayer.forbidden_external;
+    #assert lc_classify_path("coax-libs/util.coax") == LcLayer.forbidden_external;
+    #assert lc_classify_path("apps/desktop/main.coax") == LcLayer.forbidden_external;
+    #assert lc_classify_path("pay/wallet.coax") == LcLayer.forbidden_external;
+    #assert lc_classify_path("psionic/lib/pay") == LcLayer.forbidden_external; // final segment == "pay"
+    #assert lc_classify_path("../psionic/lib/verdict.coax") == LcLayer.forbidden_external;
+    #assert lc_classify_path("psionic/lib/..") == LcLayer.forbidden_external;
+    #assert lc_classify_path("/etc/passwd") == LcLayer.forbidden_external;
+    #assert lc_classify_path("@openagents/foo.coax") == LcLayer.forbidden_external;
+    #assert lc_classify_path("\\leading-backslash.coax") == LcLayer.forbidden_external;
+    #assert lc_classify_path("psionic\\lib\\verdict.coax") == LcLayer.forbidden_external;
+    nul_path := [5] u8.['a', '/', 0, '/', 'b'];
+    #assert lc_classify_path(cast(string) nul_path[..]) == LcLayer.forbidden_external;
+
+    // Unknown / malformed non-external paths fail closed as unknown:
+    #assert lc_classify_path("") == LcLayer.unknown;
+    #assert lc_classify_path("psionic/lib/post-train/") == LcLayer.unknown;
+    #assert lc_classify_path("psionic/lib//foo.coax") == LcLayer.unknown;
+    #assert lc_classify_path("psionic/lib/unknown_dir/foo.coax") == LcLayer.unknown;
+    #assert lc_classify_path("other/foo.coax") == LcLayer.unknown;
+    #assert lc_classify_path("psionic/lib") == LcLayer.unknown;
+    #assert lc_classify_path("coax") == LcLayer.unknown;
+}
+
+#test "pure #load directive parser and relative path normalizer cover all syntax and boundary cases" {
+    // Valid #load forms (both even- and odd-length quoted targets):
+    p1 := lc_parse_load_line("#load \"receipt.coax\";");
+    #assert p1.status == LcLoadParseStatus.ok && lc_load_target("#load \"receipt.coax\";", p1) == "receipt.coax";
+
+    p_odd := lc_parse_load_line("#load \t\"a.c\";");
+    #assert p_odd.status == LcLoadParseStatus.ok && lc_load_target("#load \t\"a.c\";", p_odd) == "a.c";
+
+    l2 := "  \t#load\t \"../../tests/mesh21/witness_v2_test_helper.coax\" #test; // note";
+    p2 := lc_parse_load_line(l2);
+    #assert p2.status == LcLoadParseStatus.ok && lc_load_target(l2, p2) == "../../tests/mesh21/witness_v2_test_helper.coax";
+
+    // Non-#load lines return none:
+    #assert lc_parse_load_line("// #load \"commented.coax\";").status == LcLoadParseStatus.none;
+    #assert lc_parse_load_line("#import \"Basic\";").status == LcLoadParseStatus.none;
+    #assert lc_parse_load_line("#loader \"foo.coax\";").status == LcLoadParseStatus.none;
+    #assert lc_parse_load_line("#load").status == LcLoadParseStatus.none;
+    #assert lc_parse_load_line("#loa").status == LcLoadParseStatus.none;
+    #assert lc_parse_load_line("").status == LcLoadParseStatus.none;
+    #assert lc_load_target("#import \"Basic\";", lc_parse_load_line("#import \"Basic\";")) == "";
+
+    // Malformed #load directives return malformed:
+    #assert lc_parse_load_line("#load ").status == LcLoadParseStatus.malformed;
+    #assert lc_parse_load_line("#load foo.coax;").status == LcLoadParseStatus.malformed;
+    #assert lc_parse_load_line("#load \"\";").status == LcLoadParseStatus.malformed;
+    #assert lc_parse_load_line("#load \"unterminated.coax").status == LcLoadParseStatus.malformed;
+    #assert lc_parse_load_line("#load \"line\nbreak\"").status == LcLoadParseStatus.malformed;
+    #assert lc_parse_load_line("#load \"cr\rbreak\"").status == LcLoadParseStatus.malformed;
+
+    // Path normalization:
+    buf: [256] u8;
+    n := lc_resolve_load_path("psionic/lib/mesh/witness.coax", "../../tests/mesh21/witness_vectors.coax", buf[..]);
+    #assert n > 0 && cast(string) buf[0..<n] == "psionic/tests/mesh21/witness_vectors.coax";
+
+    n = lc_resolve_load_path("psionic/lib/peer/audit.coax", "../mesh/selection.coax", buf[..]);
+    #assert n > 0 && cast(string) buf[0..<n] == "psionic/lib/mesh/selection.coax";
+
+    n = lc_resolve_load_path("psionic/lib/tpu/qwen4-train-admit.coax", "types.coax", buf[..]);
+    #assert n > 0 && cast(string) buf[0..<n] == "psionic/lib/tpu/types.coax";
+
+    n = lc_resolve_load_path("psionic/lib/post-train/nullspace.coax", "@coax/crypto/sha256.coax", buf[..]);
+    #assert n > 0 && cast(string) buf[0..<n] == "@coax/crypto/sha256.coax";
+
+    n = lc_resolve_load_path("psionic/lib/post-train/a.coax", "/abs/path.coax", buf[..]);
+    #assert n > 0 && cast(string) buf[0..<n] == "/abs/path.coax";
+
+    // Dot and double-slash segments + src_path without slash + src_path containing dot/dotdot:
+    n = lc_resolve_load_path("psionic/lib//./tpu/../tpu/a.coax", ".//types.coax", buf[..]);
+    #assert n > 0 && cast(string) buf[0..<n] == "psionic/lib/tpu/types.coax";
+
+    n = lc_resolve_load_path("a/../b/c.coax", "d.coax", buf[..]);
+    #assert n > 0 && cast(string) buf[0..<n] == "b/d.coax";
+
+    n = lc_resolve_load_path("root.coax", "sub/a.coax", buf[..]);
+    #assert n > 0 && cast(string) buf[0..<n] == "sub/a.coax";
+
+    n = lc_resolve_load_path("/a/b.coax", "c.coax", buf[..]);
+    #assert n > 0 && cast(string) buf[0..<n] == "a/c.coax";
+
+    n = lc_resolve_load_path("../ext/a.coax", "b.coax", buf[..]);
+    #assert n > 0 && cast(string) buf[0..<n] == "../ext/b.coax";
+
+    // Escaping above repository root emits leading .. segments (fresh zeroed buffer verifies '/' writes):
+    fresh: [64] u8;
+    n = lc_resolve_load_path("a/b.coax", "../../../c.coax", fresh[..]);
+    #assert n > 0 && cast(string) fresh[0..<n] == "../../c.coax";
+
+    n = lc_resolve_load_path("psionic/lib/peer/pay.coax", "../../../../openagents/a.coax", buf[..]);
+    #assert n > 0 && cast(string) buf[0..<n] == "../openagents/a.coax";
+
+    n = lc_resolve_load_path("a/b.coax", "../..", buf[0..<2]);
+    #assert n == 2 && cast(string) buf[0..<2] == "..";
+
+    // Error & exact-buffer-size boundaries:
+    #assert lc_resolve_load_path("psionic/lib/tpu/a.coax", "", buf[..]) == -1;
+    #assert lc_resolve_load_path("a.coax", ".", buf[..]) == -1;
+    #assert lc_resolve_load_path("a.coax", "@coax/x", buf[0..<7]) == 7;
+    #assert lc_resolve_load_path("a.coax", "@coax/x", buf[0..<6]) == -1;
+    #assert lc_resolve_load_path("a/b.coax", "../../../c", buf[0..<7]) == 7; // "../../c"
+    #assert lc_resolve_load_path("a/b.coax", "../../../c", buf[0..<6]) == -1;
+    #assert lc_resolve_load_path("a/b.coax", "../../../c", buf[0..<5]) == -1; // fails on '/' before c
+    #assert lc_resolve_load_path("a/b.coax", "../../../c", buf[0..<4]) == -1; // fails on second ".."
+    #assert lc_resolve_load_path("a/b.coax", "../../../c", buf[0..<2]) == -1; // fails on '/' between .. and ..
+    #assert lc_resolve_load_path("a/b.coax", "../../../c", buf[0..<1]) == -1; // fails on first ".."
+    #assert lc_resolve_load_path("a/b.coax", "c/d", buf[0..<5]) == 5; // "a/c/d"
+    #assert lc_resolve_load_path("a/b.coax", "c/d", buf[0..<4]) == -1;
+    #assert lc_resolve_load_path("a/b.coax", "c/d", buf[0..<1]) == -1; // fails on '/' after "a"
+
+    // Exceeding LC_MAX_SEGMENTS (64) in src_path or load_target returns -1:
+    deep_buf: [200] u8;
+    for i: 0..<65 {
+        deep_buf[i * 2] = 'a';
+        deep_buf[i * 2 + 1] = '/';
+    }
+    deep_buf[130] = 'x';
+    deep_src := cast(string) deep_buf[0..<131]; // 65 dir segments
+    #assert lc_resolve_load_path(deep_src, "y.coax", buf[..]) == -1;
+    deep_ok := cast(string) deep_buf[0..<129]; // 64 dir segments
+    #assert lc_resolve_load_path(deep_ok, "y.coax", buf[..]) == -1; // 64 + 1 = 65 > LC_MAX_SEGMENTS
+    #assert lc_resolve_load_path(deep_ok, ".", buf[..]) == 127; // exact 64 segments succeeds!
+}
+
+#test "single-edge layer validator enforces acyclic ranks, no self-load, and INVARIANTS.md #1" {
+    // Valid downward and same-layer edges from actual codebase:
+    v1 := lc_check_edge("psionic/lib/post-train/distill.coax", "psionic/lib/post-train/gspo-mopd.coax");
+    #assert v1.status == LcEdgeStatus.ok && v1.src_layer == LcLayer.post_train && v1.dst_layer == LcLayer.post_train && v1.src_rank == 9 && v1.dst_rank == 9;
+
+    v2 := lc_check_edge("psionic/lib/peer/audit.coax", "psionic/lib/mesh/selection.coax");
+    #assert v2.status == LcEdgeStatus.ok && v2.src_rank == 7 && v2.dst_rank == 6;
+
+    v3 := lc_check_edge("psionic/lib/tpu/qwen4-train-admit.coax", "psionic/lib/qwen4/types.coax");
+    #assert v3.status == LcEdgeStatus.ok && v3.src_rank == 8 && v3.dst_rank == 4;
+
+    v4 := lc_check_edge("psionic/tools/psionic-layer-check.coax", "psionic/lib/post-train/layer-check.coax");
+    #assert v4.status == LcEdgeStatus.ok && v4.src_rank == 10 && v4.dst_rank == 9;
+
+    // Upward layer violations refused:
+    u1 := lc_check_edge("psionic/lib/mesh/receipt.coax", "psionic/lib/peer/pay.coax");
+    #assert u1.status == LcEdgeStatus.upward_layer_violation && u1.src_rank == 6 && u1.dst_rank == 7;
+
+    u2 := lc_check_edge("psionic/lib/tpu/admit.coax", "psionic/lib/post-train/distill.coax");
+    #assert u2.status == LcEdgeStatus.upward_layer_violation && u2.src_rank == 8 && u2.dst_rank == 9;
+
+    u3 := lc_check_edge("psionic/lib/optim/adamw.coax", "psionic/lib/tpu/types.coax");
+    #assert u3.status == LcEdgeStatus.upward_layer_violation && u3.src_rank == 5 && u3.dst_rank == 8;
+
+    u4 := lc_check_edge("psionic/lib/post-train/mod.coax", "psionic/tools/psionic-layer-check.coax");
+    #assert u4.status == LcEdgeStatus.upward_layer_violation && u4.src_rank == 9 && u4.dst_rank == 10;
+
+    // Self-load refused:
+    sl := lc_check_edge("psionic/lib/optim/muon.coax", "psionic/lib/optim/muon.coax");
+    #assert sl.status == LcEdgeStatus.self_load && sl.src_layer == LcLayer.optim && sl.dst_layer == LcLayer.optim;
+
+    // Forbidden external refused (both dst and src):
+    fe1 := lc_check_edge("psionic/lib/post-train/distill.coax", "openagents/runtime/agent.coax");
+    #assert fe1.status == LcEdgeStatus.forbidden_external && fe1.src_layer == LcLayer.post_train && fe1.dst_layer == LcLayer.forbidden_external && fe1.dst_rank == -1;
+
+    fe2 := lc_check_edge("pay/wallet.coax", "psionic/lib/verdict.coax");
+    #assert fe2.status == LcEdgeStatus.forbidden_external && fe2.src_layer == LcLayer.forbidden_external && fe2.src_rank == -1;
+
+    // Unknown src / dst fail closed:
+    us := lc_check_edge("misc/unknown.coax", "psionic/lib/verdict.coax");
+    #assert us.status == LcEdgeStatus.unknown_src_layer && us.src_layer == LcLayer.unknown && us.dst_layer == LcLayer.core_lib;
+
+    ud := lc_check_edge("psionic/lib/post-train/distill.coax", "misc/unknown.coax");
+    #assert ud.status == LcEdgeStatus.unknown_dst_layer && ud.src_layer == LcLayer.post_train && ud.dst_layer == LcLayer.unknown;
+}
+
+#test "construction-time training-mode refusal matrix rejects invalid regimes and incompatible flags" {
+    for tag: 0..<8 {
+        #assert lc_train_regime_known(cast(u8) tag) == (tag < 5);
+    }
+    v_inv := lc_check_train_matrix_tags(5, false, false, false, false);
+    #assert v_inv.status == LcMatrixStatus.invalid_regime && !v_inv.admitted;
+    #assert lc_check_train_matrix_tags(99, false, false, false, false).status == LcMatrixStatus.invalid_regime;
+    v_t0 := lc_check_train_matrix_tags(0, true, true, true, false);
+    #assert v_t0.status == LcMatrixStatus.ok && v_t0.admitted;
+
+    // Specific refusal scenarios:
+    v_vlm := lc_check_train_matrix(LcTrainRegime.full_trunk_bf16, true, false, true, true);
+    #assert v_vlm.status == LcMatrixStatus.tree_pack_with_vlm && !v_vlm.admitted;
+
+    v_head := lc_check_train_matrix(LcTrainRegime.head_only, false, true, false, false);
+    #assert v_head.status == LcMatrixStatus.soft_mtp_with_head_only && !v_head.admitted;
+
+    v_sr := lc_check_train_matrix(LcTrainRegime.moe_lora, false, false, true, false);
+    #assert v_sr.status == LcMatrixStatus.bf16_sr_requires_full_trunk && !v_sr.admitted;
+
+    v_s6 := lc_check_train_matrix(LcTrainRegime.mtp_stage6, true, true, false, false);
+    #assert v_s6.status == LcMatrixStatus.tree_pack_with_mtp_stage6 && !v_s6.admitted;
+
+    // Key admitted configurations:
+    v_ok1 := lc_check_train_matrix(LcTrainRegime.full_trunk_bf16, true, true, true, false);
+    #assert v_ok1.status == LcMatrixStatus.ok && v_ok1.admitted;
+
+    v_ok2 := lc_check_train_matrix(LcTrainRegime.full_trunk_bf16, false, true, true, true);
+    #assert v_ok2.status == LcMatrixStatus.ok && v_ok2.admitted;
+
+    v_ok3 := lc_check_train_matrix(LcTrainRegime.mtp_stage6, false, true, false, true);
+    #assert v_ok3.status == LcMatrixStatus.ok && v_ok3.admitted;
+
+    v_ok4 := lc_check_train_matrix(LcTrainRegime.head_only, false, false, false, false);
+    #assert v_ok4.status == LcMatrixStatus.ok && v_ok4.admitted;
+}
+
+#forall "exhaustive 80-cell training-mode refusal matrix upholds exact admissibility invariants" reg: 0..<5, tp: 0..<2, smtp: 0..<2, bsr: 0..<2, vlm: 0..<2 {
+    r := cast(LcTrainRegime) reg;
+    use_tp := tp == 1;
+    use_smtp := smtp == 1;
+    use_bsr := bsr == 1;
+    is_vlm := vlm == 1;
+    v := lc_check_train_matrix(r, use_tp, use_smtp, use_bsr, is_vlm);
+    #assert v.admitted == (v.status == LcMatrixStatus.ok);
+    if use_tp && is_vlm {
+        #assert v.status == LcMatrixStatus.tree_pack_with_vlm;
+    } else if use_smtp && r == LcTrainRegime.head_only {
+        #assert v.status == LcMatrixStatus.soft_mtp_with_head_only;
+    } else if use_bsr && r != LcTrainRegime.full_trunk_bf16 {
+        #assert v.status == LcMatrixStatus.bf16_sr_requires_full_trunk;
+    } else if use_tp && r == LcTrainRegime.mtp_stage6 {
+        #assert v.status == LcMatrixStatus.tree_pack_with_mtp_stage6;
+    } else {
+        #assert v.status == LcMatrixStatus.ok && v.admitted;
+    }
+}

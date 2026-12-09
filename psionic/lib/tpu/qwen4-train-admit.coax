@@ -378,6 +378,10 @@ tpu_qwen4_train_admit_tags :: (chip_tag: u8, regime_tag: u8, req: TpuQwen4TrainR
 }
 
 tpu_qwen4_train_admit :: (req: TpuQwen4TrainReq) -> TpuQwen4TrainPlan #export_c #effects(all) {
+    return tpu_qwen4_train_admit_bpp(req, 16);
+}
+
+tpu_qwen4_train_admit_bpp :: (req: TpuQwen4TrainReq, trainable_bpp: int) -> TpuQwen4TrainPlan #effects(all) {
     spec := tpu_chip_spec(req.chip);
     devices := req.devices;
     hosts := req.hosts;
@@ -461,7 +465,7 @@ tpu_qwen4_train_admit :: (req: TpuQwen4TrainReq) -> TpuQwen4TrainPlan #export_c 
     }
 
     frozen_dev := tpu_qwen4_ceil_div(frozen_params * 2, devices);
-    trainable_dev := tpu_qwen4_ceil_div(trainable_params * 16, devices);
+    trainable_dev := tpu_qwen4_ceil_div(trainable_params * trainable_bpp, devices);
 
     fsdp_dense := ifx devices > 1 then pc.dense_layer_max * 2 else 0;
     fsdp_routed := ifx req.fsdp_ways > 1 then pc.routed_ep_layer * 2 else 0;
@@ -533,6 +537,165 @@ tpu_qwen4_train_admit :: (req: TpuQwen4TrainReq) -> TpuQwen4TrainPlan #export_c 
         host_ram_headroom_bytes = host_ram - host_used,
         aggregate_hbm_bytes = hbm * devices,
         aggregate_bw_gbps = spec.hbm_bw_per_device_gbps * devices
+    };
+}
+
+// ---- Pre-Load Disk / Ramdisk Budget & BF16+SR (6 B/param) Full-Trunk Gates (#1221) ----
+
+TPU_Q4_INT64_MAX                :: 9223372036854775807;
+TPU_Q4_DEFAULT_DISK_RESERVE_PCT :: 10;
+TPU_Q4_BF16_SR_STATE_BPP        :: 6;  // BF16 weights (2B) + BF16 grads (2B) + BF16 SR state (2B)
+TPU_Q4_BASELINE_STATE_BPP       :: 12; // Baseline FP32 master/state comparison (12 B/param)
+
+TpuDiskBudgetStatus :: enum u8 {
+    ok;
+    disk_budget_exceeded;
+    ramdisk_budget_exceeded;
+    invalid_arg;
+    overflow;
+}
+
+TpuDiskBudgetSpec :: struct {
+    keep_checkpoints: int;
+    checkpoint_bytes: int;
+    staging_ramdisk_bytes: int;
+    scratch_overhead_bytes: int;
+    free_disk_bytes: int;
+    staged_shard_bytes: int;
+    free_ramdisk_bytes: int;
+    safety_reserve_pct: int; // 0 => default 10%; explicit range 1..99
+}
+
+TpuDiskBudgetReport :: struct {
+    status: TpuDiskBudgetStatus;
+    safety_reserve_pct: int;
+    required_disk_bytes: int;
+    available_disk_bytes: int;
+    disk_headroom_bytes: int;
+    required_ramdisk_bytes: int;
+    available_ramdisk_bytes: int;
+    ramdisk_headroom_bytes: int;
+}
+
+TpuBf16SrFullTrunkReport :: struct {
+    status: TpuQwen4AdmitStatus;
+    trainable_params: int;
+    frozen_params: int;
+    ple_host_mmap_bytes: int;
+    per_device_ple_hbm_bytes: int;
+    per_device_bf16_sr_state_bytes: int;
+    per_device_baseline_12bpp_state_bytes: int;
+    per_device_saved_hbm_bytes: int;
+    aggregate_saved_hbm_bytes: int;
+    per_device_bf16_sr_total_bytes: int;
+    per_device_baseline_12bpp_total_bytes: int;
+    per_device_limit_bytes: int;
+    per_device_headroom_bytes: int;
+    baseline_12bpp_fits: bool;
+}
+
+tpu_q4_disk_budget_status_name :: (s: TpuDiskBudgetStatus) -> string #effects(all) {
+    names := [5] string.[
+        "ok", "disk_budget_exceeded", "ramdisk_budget_exceeded", "invalid_arg", "overflow"
+    ];
+    return names[cast(int) s];
+}
+
+tpu_q4_admit_disk_budget :: (spec: TpuDiskBudgetSpec) -> TpuDiskBudgetReport #export_c #effects(all) {
+    if spec.keep_checkpoints < 0 || spec.checkpoint_bytes < 0 ||
+       spec.staging_ramdisk_bytes < 0 || spec.scratch_overhead_bytes < 0 ||
+       spec.free_disk_bytes < 0 || spec.staged_shard_bytes < 0 ||
+       spec.free_ramdisk_bytes < 0 || spec.safety_reserve_pct < 0 ||
+       spec.safety_reserve_pct >= 100 {
+        return TpuDiskBudgetReport.{status = TpuDiskBudgetStatus.invalid_arg};
+    }
+
+    reserve_pct := ifx spec.safety_reserve_pct == 0 then TPU_Q4_DEFAULT_DISK_RESERVE_PCT else spec.safety_reserve_pct;
+
+    ckpt_total := 0;
+    if spec.checkpoint_bytes > 0 {
+        if spec.keep_checkpoints > TPU_Q4_INT64_MAX / spec.checkpoint_bytes {
+            return TpuDiskBudgetReport.{status = TpuDiskBudgetStatus.overflow};
+        }
+        ckpt_total = spec.keep_checkpoints * spec.checkpoint_bytes;
+    }
+
+    if ckpt_total > TPU_Q4_INT64_MAX - spec.staging_ramdisk_bytes {
+        return TpuDiskBudgetReport.{status = TpuDiskBudgetStatus.overflow};
+    }
+    sub_total := ckpt_total + spec.staging_ramdisk_bytes;
+
+    if sub_total > TPU_Q4_INT64_MAX - spec.scratch_overhead_bytes {
+        return TpuDiskBudgetReport.{status = TpuDiskBudgetStatus.overflow};
+    }
+    required_disk := sub_total + spec.scratch_overhead_bytes;
+
+    usable_pct := 100 - reserve_pct;
+    usable_disk := (spec.free_disk_bytes / 100) * usable_pct + ((spec.free_disk_bytes % 100) * usable_pct) / 100;
+
+    if required_disk > usable_disk {
+        return TpuDiskBudgetReport.{
+            status = TpuDiskBudgetStatus.disk_budget_exceeded,
+            safety_reserve_pct = reserve_pct,
+            required_disk_bytes = required_disk,
+            available_disk_bytes = usable_disk,
+            required_ramdisk_bytes = spec.staged_shard_bytes,
+            available_ramdisk_bytes = spec.free_ramdisk_bytes
+        };
+    }
+
+    if spec.staged_shard_bytes > spec.free_ramdisk_bytes {
+        return TpuDiskBudgetReport.{
+            status = TpuDiskBudgetStatus.ramdisk_budget_exceeded,
+            safety_reserve_pct = reserve_pct,
+            required_disk_bytes = required_disk,
+            available_disk_bytes = usable_disk,
+            disk_headroom_bytes = usable_disk - required_disk,
+            required_ramdisk_bytes = spec.staged_shard_bytes,
+            available_ramdisk_bytes = spec.free_ramdisk_bytes
+        };
+    }
+
+    return TpuDiskBudgetReport.{
+        status = TpuDiskBudgetStatus.ok,
+        safety_reserve_pct = reserve_pct,
+        required_disk_bytes = required_disk,
+        available_disk_bytes = usable_disk,
+        disk_headroom_bytes = usable_disk - required_disk,
+        required_ramdisk_bytes = spec.staged_shard_bytes,
+        available_ramdisk_bytes = spec.free_ramdisk_bytes,
+        ramdisk_headroom_bytes = spec.free_ramdisk_bytes - spec.staged_shard_bytes
+    };
+}
+
+tpu_q4_admit_bf16_sr_full_trunk :: (req: TpuQwen4TrainReq) -> TpuBf16SrFullTrunkReport #export_c #effects(all) {
+    if req.regime != RegimeFullTrunkBf16 {
+        return TpuBf16SrFullTrunkReport.{status = TpuQwen4AdmitStatus.regime};
+    }
+    plan := tpu_qwen4_train_admit_bpp(req, TPU_Q4_BF16_SR_STATE_BPP);
+    if plan.status != TpuQwen4AdmitStatus.ok {
+        return TpuBf16SrFullTrunkReport.{status = plan.status};
+    }
+    sr_state_dev := plan.per_device_trainable_state_bytes;
+    base_state_dev := tpu_qwen4_ceil_div(plan.trainable_params * TPU_Q4_BASELINE_STATE_BPP, req.devices);
+    saved_dev := base_state_dev - sr_state_dev;
+    base_total_dev := plan.per_device_total_bytes + saved_dev;
+    saved_agg := plan.trainable_params * (TPU_Q4_BASELINE_STATE_BPP - TPU_Q4_BF16_SR_STATE_BPP);
+    return TpuBf16SrFullTrunkReport.{
+        status = TpuQwen4AdmitStatus.ok,
+        trainable_params = plan.trainable_params,
+        frozen_params = plan.frozen_params,
+        ple_host_mmap_bytes = plan.ple_host_mmap_bytes,
+        per_device_ple_hbm_bytes = plan.per_device_ple_hbm_bytes,
+        per_device_bf16_sr_state_bytes = sr_state_dev,
+        per_device_baseline_12bpp_state_bytes = base_state_dev,
+        per_device_saved_hbm_bytes = saved_dev,
+        aggregate_saved_hbm_bytes = saved_agg,
+        per_device_bf16_sr_total_bytes = plan.per_device_total_bytes,
+        per_device_baseline_12bpp_total_bytes = base_total_dev,
+        per_device_limit_bytes = plan.per_device_limit_bytes,
+        per_device_headroom_bytes = plan.per_device_headroom_bytes,
+        baseline_12bpp_fits = base_total_dev <= plan.per_device_limit_bytes
     };
 }
 
@@ -1044,5 +1207,236 @@ tpu_qwen4_train_admit :: (req: TpuQwen4TrainReq) -> TpuQwen4TrainPlan #export_c 
     } else {
         #assert plan.status == TpuQwen4AdmitStatus.hbm_exceeded || plan.status == TpuQwen4AdmitStatus.host_ram_exceeded;
         #assert plan.per_device_total_bytes == 0 && plan.trainable_params == 0;
+    }
+}
+
+#test "pre-load disk and ramdisk budget admission enforces safety reserve, exact bounds, and overflow protection" {
+    dnames := [5] string.[
+        "ok", "disk_budget_exceeded", "ramdisk_budget_exceeded", "invalid_arg", "overflow"
+    ];
+    for i: 0..<5 {
+        #assert tpu_q4_disk_budget_status_name(cast(TpuDiskBudgetStatus) i) == dnames[i];
+    }
+
+    // Default 10% safety reserve (safety_reserve_pct == 0 => 10%):
+    // free_disk = 1000 => usable = 900. required = 3*200 + 250 + 50 = 900 (exact boundary!).
+    s_ok := TpuDiskBudgetSpec.{
+        keep_checkpoints = 3,
+        checkpoint_bytes = 200,
+        staging_ramdisk_bytes = 250,
+        scratch_overhead_bytes = 50,
+        free_disk_bytes = 1000,
+        staged_shard_bytes = 400,
+        free_ramdisk_bytes = 400,
+        safety_reserve_pct = 0
+    };
+    r_ok := tpu_q4_admit_disk_budget(s_ok);
+    #assert r_ok.status == TpuDiskBudgetStatus.ok && r_ok.safety_reserve_pct == 10;
+    #assert r_ok.required_disk_bytes == 900 && r_ok.available_disk_bytes == 900 && r_ok.disk_headroom_bytes == 0;
+    #assert r_ok.required_ramdisk_bytes == 400 && r_ok.available_ramdisk_bytes == 400 && r_ok.ramdisk_headroom_bytes == 0;
+
+    // Non-multiple-of-100 free_disk verifies remainder math: free_disk = 1055, reserve = 20% => usable = 10*80 + (55*80)/100 = 800 + 44 = 844:
+    s_rem := s_ok;
+    s_rem.keep_checkpoints = 2;
+    s_rem.checkpoint_bytes = 300;
+    s_rem.staging_ramdisk_bytes = 100;
+    s_rem.scratch_overhead_bytes = 100; // required = 800
+    s_rem.free_disk_bytes = 1055;
+    s_rem.free_ramdisk_bytes = 520;
+    s_rem.safety_reserve_pct = 20;
+    r_rem := tpu_q4_admit_disk_budget(s_rem);
+    #assert r_rem.status == TpuDiskBudgetStatus.ok && r_rem.safety_reserve_pct == 20;
+    #assert r_rem.required_disk_bytes == 800 && r_rem.available_disk_bytes == 844 && r_rem.disk_headroom_bytes == 44;
+    #assert r_rem.required_ramdisk_bytes == 400 && r_rem.available_ramdisk_bytes == 520 && r_rem.ramdisk_headroom_bytes == 120;
+
+    // Explicit min/max safety_reserve_pct boundaries (1% and 99%), 0-byte free_disk & checkpoint_bytes, and 1-byte checkpoint_bytes:
+    s_p1 := TpuDiskBudgetSpec.{
+        keep_checkpoints = 0, checkpoint_bytes = 0, staging_ramdisk_bytes = 0, scratch_overhead_bytes = 0,
+        free_disk_bytes = 0, staged_shard_bytes = 0, free_ramdisk_bytes = 0, safety_reserve_pct = 1
+    };
+    r_p1 := tpu_q4_admit_disk_budget(s_p1);
+    #assert r_p1.status == TpuDiskBudgetStatus.ok && r_p1.safety_reserve_pct == 1 && r_p1.required_disk_bytes == 0 && r_p1.available_disk_bytes == 0;
+    s_cb1 := s_p1; s_cb1.keep_checkpoints = 3; s_cb1.checkpoint_bytes = 1; s_cb1.free_disk_bytes = 100;
+    r_cb1 := tpu_q4_admit_disk_budget(s_cb1);
+    #assert r_cb1.status == TpuDiskBudgetStatus.ok && r_cb1.required_disk_bytes == 3 && r_cb1.available_disk_bytes == 99;
+    s_p99 := s_p1; s_p99.free_disk_bytes = 100; s_p99.safety_reserve_pct = 99;
+    r_p99 := tpu_q4_admit_disk_budget(s_p99);
+    #assert r_p99.status == TpuDiskBudgetStatus.ok && r_p99.safety_reserve_pct == 99 && r_p99.required_disk_bytes == 0 && r_p99.available_disk_bytes == 1;
+
+    // Disk budget exceeded by 1 byte reports exact required vs available:
+    s_disk_fail := s_ok;
+    s_disk_fail.scratch_overhead_bytes = 51; // required = 901 > 900
+    r_df := tpu_q4_admit_disk_budget(s_disk_fail);
+    #assert r_df.status == TpuDiskBudgetStatus.disk_budget_exceeded && r_df.safety_reserve_pct == 10;
+    #assert r_df.required_disk_bytes == 901 && r_df.available_disk_bytes == 900 && r_df.disk_headroom_bytes == 0;
+    #assert r_df.required_ramdisk_bytes == 400 && r_df.available_ramdisk_bytes == 400;
+
+    // Ramdisk budget exceeded by 1 byte reports exact required vs available and valid disk headroom:
+    s_ram_fail := s_rem;
+    s_ram_fail.staged_shard_bytes = 521; // > 520
+    r_rf := tpu_q4_admit_disk_budget(s_ram_fail);
+    #assert r_rf.status == TpuDiskBudgetStatus.ramdisk_budget_exceeded && r_rf.safety_reserve_pct == 20;
+    #assert r_rf.required_disk_bytes == 800 && r_rf.available_disk_bytes == 844 && r_rf.disk_headroom_bytes == 44;
+    #assert r_rf.required_ramdisk_bytes == 521 && r_rf.available_ramdisk_bytes == 520 && r_rf.ramdisk_headroom_bytes == 0;
+
+    // All 9 invalid_arg endpoints (negative fields & safety_reserve_pct >= 100):
+    for ik: 0..<9 {
+        inv := s_ok;
+        if ik == 0 { inv.keep_checkpoints = -1; }
+        else if ik == 1 { inv.checkpoint_bytes = -1; }
+        else if ik == 2 { inv.staging_ramdisk_bytes = -1; }
+        else if ik == 3 { inv.scratch_overhead_bytes = -1; }
+        else if ik == 4 { inv.free_disk_bytes = -1; }
+        else if ik == 5 { inv.staged_shard_bytes = -1; }
+        else if ik == 6 { inv.free_ramdisk_bytes = -1; }
+        else if ik == 7 { inv.safety_reserve_pct = -1; }
+        else { inv.safety_reserve_pct = 100; }
+        #assert tpu_q4_admit_disk_budget(inv).status == TpuDiskBudgetStatus.invalid_arg;
+    }
+
+    // Overflow exact boundaries (max exact INT64_MAX fits without overflow; +1 returns overflow):
+    max_k7 := TPU_Q4_INT64_MAX / 7;
+    s_m_ok := TpuDiskBudgetSpec.{
+        keep_checkpoints = max_k7, checkpoint_bytes = 7,
+        staging_ramdisk_bytes = 0, scratch_overhead_bytes = 0,
+        free_disk_bytes = TPU_Q4_INT64_MAX, staged_shard_bytes = 0, free_ramdisk_bytes = 0,
+        safety_reserve_pct = 10
+    };
+    r_m_ok := tpu_q4_admit_disk_budget(s_m_ok);
+    #assert r_m_ok.status == TpuDiskBudgetStatus.disk_budget_exceeded && r_m_ok.required_disk_bytes == max_k7 * 7;
+
+    s_m_ov := s_m_ok;
+    s_m_ov.keep_checkpoints = max_k7 + 1;
+    #assert tpu_q4_admit_disk_budget(s_m_ov).status == TpuDiskBudgetStatus.overflow;
+
+    // Addition overflow #1 (ckpt_total + staging_ramdisk_bytes):
+    s_a1_ok := TpuDiskBudgetSpec.{
+        keep_checkpoints = 1, checkpoint_bytes = TPU_Q4_INT64_MAX - 10,
+        staging_ramdisk_bytes = 10, scratch_overhead_bytes = 0,
+        free_disk_bytes = TPU_Q4_INT64_MAX, staged_shard_bytes = 0, free_ramdisk_bytes = 0,
+        safety_reserve_pct = 10
+    };
+    #assert tpu_q4_admit_disk_budget(s_a1_ok).status == TpuDiskBudgetStatus.disk_budget_exceeded;
+    #assert tpu_q4_admit_disk_budget(s_a1_ok).required_disk_bytes == TPU_Q4_INT64_MAX;
+    s_a1_ov := s_a1_ok; s_a1_ov.staging_ramdisk_bytes = 11;
+    #assert tpu_q4_admit_disk_budget(s_a1_ov).status == TpuDiskBudgetStatus.overflow;
+
+    // Addition overflow #2 (sub_total + scratch_overhead_bytes):
+    s_a2_ok := TpuDiskBudgetSpec.{
+        keep_checkpoints = 1, checkpoint_bytes = TPU_Q4_INT64_MAX - 15,
+        staging_ramdisk_bytes = 5, scratch_overhead_bytes = 10,
+        free_disk_bytes = TPU_Q4_INT64_MAX, staged_shard_bytes = 0, free_ramdisk_bytes = 0,
+        safety_reserve_pct = 10
+    };
+    #assert tpu_q4_admit_disk_budget(s_a2_ok).status == TpuDiskBudgetStatus.disk_budget_exceeded;
+    #assert tpu_q4_admit_disk_budget(s_a2_ok).required_disk_bytes == TPU_Q4_INT64_MAX;
+    s_a2_ov := s_a2_ok; s_a2_ov.scratch_overhead_bytes = 11;
+    #assert tpu_q4_admit_disk_budget(s_a2_ov).status == TpuDiskBudgetStatus.overflow;
+}
+
+#test "BF16+SR 6 B/param full-trunk HBM savings unlocks v6e-16 and v5p-8 while upholding 90% HBM and 0B PLE HBM" {
+    def := tpu_qwen4_train_default_req();
+    // Non-FullTrunk regimes are refused with TpuQwen4AdmitStatus.regime:
+    #assert tpu_q4_admit_bf16_sr_full_trunk(def).status == TpuQwen4AdmitStatus.regime;
+    s6 := def; s6.regime = RegimeMtpStage6;
+    #assert tpu_q4_admit_bf16_sr_full_trunk(s6).status == TpuQwen4AdmitStatus.regime;
+    ao := def; ao.regime = RegimeAttnOnlyLora; ao.r_exp = 0;
+    #assert tpu_q4_admit_bf16_sr_full_trunk(ao).status == TpuQwen4AdmitStatus.regime;
+
+    // Full-trunk BF16+SR on v6e-16 (16 devices): standard 16 B/param fails, 6 B/param saves 13.46 GB/dev (~215.3 GB slice):
+    ft16 := def;
+    ft16.regime = RegimeFullTrunkBf16;
+    ft16.devices = 16; ft16.hosts = 2; ft16.fsdp_ways = 2; ft16.ep_ways = 8;
+    ft16.r_attn = 0; ft16.r_exp = 0;
+    #assert tpu_qwen4_train_admit(ft16).status == TpuQwen4AdmitStatus.hbm_exceeded;
+    r16 := tpu_q4_admit_bf16_sr_full_trunk(ft16);
+    #assert r16.status == TpuQwen4AdmitStatus.ok;
+    #assert r16.trainable_params == 35881811072 && r16.frozen_params == 14420736;
+    #assert r16.ple_host_mmap_bytes == 40960917504 && r16.per_device_ple_hbm_bytes == 0;
+    #assert r16.per_device_bf16_sr_state_bytes == tpu_qwen4_ceil_div(35881811072 * 6, 16);
+    #assert r16.per_device_baseline_12bpp_state_bytes == tpu_qwen4_ceil_div(35881811072 * 12, 16);
+    #assert r16.per_device_saved_hbm_bytes == r16.per_device_baseline_12bpp_state_bytes - r16.per_device_bf16_sr_state_bytes;
+    #assert r16.aggregate_saved_hbm_bytes == 35881811072 * 6;
+    #assert r16.per_device_bf16_sr_total_bytes <= r16.per_device_limit_bytes;
+    #assert r16.per_device_headroom_bytes == r16.per_device_limit_bytes - r16.per_device_bf16_sr_total_bytes;
+    #assert r16.per_device_baseline_12bpp_total_bytes == r16.per_device_bf16_sr_total_bytes + r16.per_device_saved_hbm_bytes;
+    #assert r16.baseline_12bpp_fits;
+
+    // At T=8192 on v6e-16, baseline 12 B/param exceeds 90% HBM while BF16+SR 6 B/param still admits cleanly:
+    ft16_8k := ft16; ft16_8k.seq_len = 8192;
+    r16_8k := tpu_q4_admit_bf16_sr_full_trunk(ft16_8k);
+    #assert r16_8k.status == TpuQwen4AdmitStatus.ok && !r16_8k.baseline_12bpp_fits && r16_8k.per_device_ple_hbm_bytes == 0;
+
+    // On v6e-32, BOTH BF16+SR 6 B/param and baseline 12 B/param fit, with 6 B/param saving half the state HBM:
+    ft32 := ft16; ft32.devices = 32; ft32.hosts = 4; ft32.fsdp_ways = 4; ft32.ep_ways = 8;
+    r32 := tpu_q4_admit_bf16_sr_full_trunk(ft32);
+    #assert r32.status == TpuQwen4AdmitStatus.ok && r32.baseline_12bpp_fits;
+    #assert r32.per_device_ple_hbm_bytes == 0 && r32.per_device_bf16_sr_total_bytes < r32.per_device_baseline_12bpp_total_bytes;
+
+    // On v5p-8 (4 MegaCore devices, 95 GiB/dev), BF16+SR fits while baseline 12 B/param exceeds 90% HBM:
+    ft_p8 := ft16; ft_p8.chip = TpuChip.v5p; ft_p8.devices = 4; ft_p8.hosts = 1; ft_p8.fsdp_ways = 1; ft_p8.ep_ways = 4;
+    r_p8 := tpu_q4_admit_bf16_sr_full_trunk(ft_p8);
+    #assert r_p8.status == TpuQwen4AdmitStatus.ok && !r_p8.baseline_12bpp_fits && r_p8.per_device_ple_hbm_bytes == 0;
+
+    // On single-host v6e-8 (8 devices, 32 GiB/dev), BF16+SR 6 B/param even unlocks full-trunk training (while baseline 12 B/param exceeds 90% HBM); v6e-4 refuses with hbm_exceeded:
+    ft8 := ft16; ft8.devices = 8; ft8.hosts = 1; ft8.fsdp_ways = 1; ft8.ep_ways = 8;
+    r8 := tpu_q4_admit_bf16_sr_full_trunk(ft8);
+    #assert r8.status == TpuQwen4AdmitStatus.ok && !r8.baseline_12bpp_fits && r8.per_device_ple_hbm_bytes == 0;
+    ft4 := ft8; ft4.devices = 4; ft4.ep_ways = 4;
+    #assert tpu_q4_admit_bf16_sr_full_trunk(ft4).status == TpuQwen4AdmitStatus.hbm_exceeded;
+
+    // Propagates underlying validation failures (e.g. topology):
+    ft_bad := ft16; ft_bad.hosts = 0;
+    #assert tpu_q4_admit_bf16_sr_full_trunk(ft_bad).status == TpuQwen4AdmitStatus.topology;
+
+    // Exact baseline_12bpp_fits boundary (== limit_bytes vs limit_bytes + 1):
+    exact_lim := r16.per_device_baseline_12bpp_total_bytes;
+    // Choose hbm = 10 * ((exact_lim + 8) / 9) and adjust scratch so baseline_total == floor(hbm * 9 / 10):
+    ft_ex := ft16;
+    ft_ex.hbm_per_device_bytes = 50000000000; // limit = 45,000,000,000
+    ft_ex.xla_scratch_bytes = 45000000000 - (exact_lim - ft16.xla_scratch_bytes);
+    r_ex_ok := tpu_q4_admit_bf16_sr_full_trunk(ft_ex);
+    #assert r_ex_ok.status == TpuQwen4AdmitStatus.ok && r_ex_ok.per_device_baseline_12bpp_total_bytes == 45000000000 && r_ex_ok.baseline_12bpp_fits;
+    ft_ex.xla_scratch_bytes += 1;
+    r_ex_no := tpu_q4_admit_bf16_sr_full_trunk(ft_ex);
+    #assert r_ex_no.status == TpuQwen4AdmitStatus.ok && r_ex_no.per_device_baseline_12bpp_total_bytes == 45000000001 && !r_ex_no.baseline_12bpp_fits;
+}
+
+#forall "disk budget admission never overflows and always honors safety reserve & ramdisk ceilings" k: 0..<4, pct: 0..<5, scale: 0..<4 {
+    keep := k * 2;
+    ckpt := (scale + 1) * 1000;
+    stage := scale * 500;
+    scratch := 250;
+    free_d := (scale + 2) * 4000;
+    shards := (k + 1) * 500;
+    free_r := (scale + 1) * 1000;
+    spct := pct * 20; // 0 (=>10%), 20, 40, 60, 80
+
+    spec := TpuDiskBudgetSpec.{
+        keep_checkpoints = keep,
+        checkpoint_bytes = ckpt,
+        staging_ramdisk_bytes = stage,
+        scratch_overhead_bytes = scratch,
+        free_disk_bytes = free_d,
+        staged_shard_bytes = shards,
+        free_ramdisk_bytes = free_r,
+        safety_reserve_pct = spct
+    };
+    rep := tpu_q4_admit_disk_budget(spec);
+    eff_pct := ifx spct == 0 then 10 else spct;
+    want_req := keep * ckpt + stage + scratch;
+    want_avail := (free_d * (100 - eff_pct)) / 100;
+    #assert rep.safety_reserve_pct == eff_pct;
+    #assert rep.required_disk_bytes == want_req && rep.available_disk_bytes == want_avail;
+    #assert rep.required_ramdisk_bytes == shards && rep.available_ramdisk_bytes == free_r;
+    if want_req > want_avail {
+        #assert rep.status == TpuDiskBudgetStatus.disk_budget_exceeded;
+    } else if shards > free_r {
+        #assert rep.status == TpuDiskBudgetStatus.ramdisk_budget_exceeded;
+        #assert rep.disk_headroom_bytes == want_avail - want_req;
+    } else {
+        #assert rep.status == TpuDiskBudgetStatus.ok;
+        #assert rep.disk_headroom_bytes == want_avail - want_req;
+        #assert rep.ramdisk_headroom_bytes == free_r - shards;
     }
 }
