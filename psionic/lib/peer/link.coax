@@ -68,16 +68,15 @@ pp_nonce :: (lane:int,seq:int)->[24]u8 {
 // book:end session
 
 // book:begin seal
-// Seal text on a lane into out; the frame's length, or -1. Text longer
-// than PP_TEXT_MAX is refused by xcp_seal itself.
+// Seal text on a lane into out; the frame's length, or -1.
 pp_seal :: (s:[]PpSession,lane:int,text:[]u8,out:[]u8)->int {
-    if s.count!=1 || !s[0].ok || lane<0 || lane>1 {return -1;}
+    if s.count!=1 || !s[0].ok || lane<0 || lane>1 || text.count>PP_TEXT_MAX {return -1;}
     total:=PP_HEADER+text.count+PP_TAG;seq:=s[0].sent[lane];
     if out.count<total || seq>=PP_SEQ_MAX {return -1;}
     out[0]='P';out[1]='M';out[2]=0;out[3]=cast(u8)lane;
     a:=cb_store_be32(out,4,cast(u32)seq);b:=cb_store_be32(out,8,cast(u32)(text.count+PP_TAG));
     nonce:=pp_nonce(lane,seq);key:=s[0].send;
-    if !xcp_seal(key[..],nonce[..],out[0..<PP_HEADER],text,out[PP_HEADER..<total],false) {return -1;}
+    if !xcp_seal(key[..],nonce[..],out[0..<PP_HEADER],text,out[PP_HEADER..<total],false) {return -1;} // mutant: equivalent // key=32, nonce=24, aad=12, 0<=text<=PP_TEXT_MAX<=XCP_MAX_TEXT, out=text+16 satisfy xcp_admit
     s[0].sent[lane]=seq+1;return total;
 }
 // Open one frame into out. Every refusal leaves the session unchanged.
