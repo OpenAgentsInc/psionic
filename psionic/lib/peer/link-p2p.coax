@@ -10,6 +10,7 @@
 //   - Unified `/openagents/pylon-diloco/1` Byzantine-robust DiLoCo delta exchange
 //   - Unified `/openagents/psionic-blob/1` private Snapshot A / Q-Inkling / LoRA BEP 52 sync
 #load "link.coax";
+#load "../oaci-blind-route.coax";
 #load "@coax/p2p/alpn_router.coax";
 #load "@coax/p2p/blob_stream.coax";
 #load "@coax/p2p/relay_proto.coax";
@@ -66,6 +67,7 @@ pp_live_init :: (
   if !link[0].sess[0].ok { return false; }
   if !p2p_utp_carrier_init(link[0].carrier[..], init_conn_id, 1, 25000, now_us) { return false; }
   link[0].router[0] = p2p_router_init();
+  _ = p2p_router_register(link[0].router[..], P2P_ALPN_INFER, false, false, true);
   _ = p2p_router_register(link[0].router[..], P2P_ALPN_PYLON_DILOCO, false, false, true);
   _ = p2p_router_register(link[0].router[..], P2P_ALPN_PSIONIC_BLOB, false, false, true);
   _ = p2p_router_register(link[0].router[..], P2P_ALPN_BLOB, false, false, true);
@@ -139,6 +141,30 @@ pp_live_recv_relay :: (
   op := pp_open(link[0].sess[..], relay_wire[dg.payload_off..<dg.payload_off + dg.payload_len], out_text);
   if op.code == PpOpenCode.ok { link[0].recv_relay += 1; }
   return op;
+}
+
+// Enqueues a fixed-size PQ-Sphinx cell (1024 B or 2048 B) onto Direct-UDP BEP 29 uTP.
+pp_live_send_sphinx_cell_utp :: (
+  link: [] PpLiveLink,
+  utp_tx_ring: [] u8,
+  cell: [] u8
+) -> int #effects(all) {
+  if link.count < 1 || !link[0].ok || !pq_sphinx_cell_size_valid(cell.count) { return -1; }
+  q := p2p_utp_enqueue_frame(link[0].carrier[..], utp_tx_ring, cell);
+  if q > 0 { link[0].sent_direct += 1; }
+  return q;
+}
+
+// Pops the next fixed-size PQ-Sphinx cell (1024 B or 2048 B) delivered over Direct-UDP BEP 29 uTP.
+pp_live_recv_sphinx_cell_utp :: (
+  link: [] PpLiveLink,
+  out_cell: [] u8
+) -> int #effects(all) {
+  if link.count < 1 || !link[0].ok { return -1; }
+  n := p2p_utp_pop_frame(link[0].carrier[..], out_cell);
+  if !pq_sphinx_cell_size_valid(n) { return -1; }
+  link[0].recv_direct += 1;
+  return n;
 }
 
 // Encodes a Pylon W5 DiLoCo fixed-point micro-delta payload (`/openagents/pylon-diloco/1`):
@@ -321,4 +347,129 @@ pp_diloco_aggregate_robust :: (
   agg := pp_diloco_aggregate_robust(all_d[..], 3, 42, 50000);
   #assert agg.ok && agg.accepted_peers == 2 && agg.rejected_peers == 1 && agg.rejected_mask == 4;
   #assert agg.mean_values[0] == 110 && agg.mean_values[1] == -190 && agg.mean_values[2] == 290 && agg.mean_values[3] == -410;
+}
+
+#test "psionic link-p2p: multi-hop blinded OACI v1 request + paced SURB completion + SHRINCS blind_usage receipt over uTP" #steps 1500000000 {
+  // Establish a live PpLiveLink on /openagents/infer/1 carrying fixed-size PQ-Sphinx cells over BEP 29 uTP
+  sk_a: [32] u8; pk_a: [32] u8; sk_b: [32] u8; pk_b: [32] u8;
+  for i: 0..<32 { sk_a[i] = cast(u8) (0x21 + i); sk_b[i] = cast(u8) (0x61 + i); }
+  #assert pp_public(sk_a[..], pk_a[..]) && pp_public(sk_b[..], pk_b[..]);
+
+  la: [1] PpLiveLink; lb: [1] PpLiveLink;
+  a_tx: [P2P_UTP_RING_LEN] u8; a_rx: [P2P_UTP_RING_LEN] u8;
+  b_tx: [P2P_UTP_RING_LEN] u8; b_rx: [P2P_UTP_RING_LEN] u8;
+  now := 2000000;
+  #assert pp_live_init(la[..], sk_a[..], pk_b[..], P2P_ALPN_INFER, 7000, now);
+  #assert pp_live_init(lb[..], sk_b[..], pk_a[..], P2P_ALPN_INFER, 8000, now);
+
+  pkt: [2048] u8;
+  sn := bt_utp_start_connect(la[0].carrier[0].utp[..], now, pkt[..]);
+  #assert sn == BT_UTP_HDR_BYTES && p2p_utp_on_udp(lb[0].carrier[..], b_rx[..], now + 1000, pkt[0..<sn]) == 0;
+  an := bt_utp_poll_send(lb[0].carrier[0].utp[..], b_tx[..], now + 1000, pkt[..]);
+  #assert an == BT_UTP_HDR_BYTES && p2p_utp_on_udp(la[0].carrier[..], a_rx[..], now + 2000, pkt[0..<an]) == 0;
+
+  // Build 3-hop forward & 3-hop SURB return mix paths
+  fwd: PqSphinxRoute; fwd.hop_count = 3;
+  ret: PqSphinxRoute; ret.hop_count = 3;
+  for h: 0..<3 {
+    fwd.hop_epochs[h] = cast(u64) (30 + h);
+    ret.hop_epochs[h] = cast(u64) (40 + h);
+    for i: 0..<32 {
+      fwd.hop_secrets[h * 32 + i] = cast,trunc(u8) (0x15 * (h + 1) + i);
+      ret.hop_secrets[h * 32 + i] = cast,trunc(u8) (0x35 * (h + 1) + i);
+    }
+  }
+  first_ret := [8] u8.[0x70, 0x01, 0, 0, 0, 0, 0, 1];
+  sess_sec: [32] u8; for i: 0..<32 { sess_sec[i] = cast(u8) (0x90 + i); }
+  rtok: [32] u8; #assert oaci_blind_derive_return_token(sess_sec[..], 7, 0, rtok[..]);
+
+  surbs: [3] PqSphinxSurb; ssecs: [3] PqSphinxSurbSecret;
+  for s: 0..<3 {
+    ss: [32] u8; #assert oaci_blind_derive_surb_seed(rtok[..], cast(u32) s, ss[..]);
+    #assert pq_sphinx_build_surb(ret, first_ret[..], PQ_SPHINX_CELL_1024, ss[..], surbs[s ..< s + 1], ssecs[s ..< s + 1]) == PQ_SPHINX_OK;
+  }
+
+  req_p := [8] u8.[111, 97, 99, 105, 45, 112, 113, 51];
+  wseed: [32] u8; for i: 0..<32 { wseed[i] = cast(u8) (0xA5 + i); }
+  fcell: [PQ_SPHINX_CELL_2048] u8;
+  #assert oaci_blind_wrap_request(fwd, PQ_SPHINX_CELL_2048, wseed[..], OACI_FLAG_PACED_STREAM, 50, surbs[..], 3, req_p[..], fcell[..]) == PQ_SPHINX_OK;
+
+  // Ship the 2048 B PQ-Sphinx cell over BEP 29 uTP (entry hop)
+  #assert pp_live_send_sphinx_cell_utp(la[..], a_tx[..], fcell[..]) > 0;
+  t := now + 5000;
+  for step: 0..<24 {
+    pn := bt_utp_poll_send(la[0].carrier[0].utp[..], a_tx[..], t, pkt[..]);
+    if pn > 0 { #assert p2p_utp_on_udp(lb[0].carrier[..], b_rx[..], t + 500, pkt[0..<pn]) >= 0; }
+    rn := bt_utp_poll_send(lb[0].carrier[0].utp[..], b_tx[..], t + 500, pkt[..]);
+    if rn > 0 { #assert p2p_utp_on_udp(la[0].carrier[..], a_rx[..], t + 1000, pkt[0..<rn]) >= 0; }
+    t += 5000;
+  }
+  rx_cell: [PQ_SPHINX_CELL_2048] u8;
+  #assert pp_live_recv_sphinx_cell_utp(lb[..], rx_cell[..]) == PQ_SPHINX_CELL_2048;
+
+  // Peel 3 forward mix hops -> Pylon decodes request + 3 blinded SURBs (zero client locator)
+  c_tmp: [PQ_SPHINX_CELL_2048] u8;
+  pylon_pay: [PQ_SPHINX_MAX_PAYLOAD_2048] u8;
+  #assert pq_sphinx_unwrap_hop(fwd.hop_secrets[0..<32], rx_cell[..], c_tmp[..], pylon_pay[..]).status == PQ_SPHINX_OK;
+  #assert pq_sphinx_unwrap_hop(fwd.hop_secrets[32..<64], c_tmp[..], rx_cell[..], pylon_pay[..]).status == PQ_SPHINX_OK;
+  uf := pq_sphinx_unwrap_hop(fwd.hop_secrets[64..<96], rx_cell[..], c_tmp[..], pylon_pay[..]);
+  #assert uf.status == PQ_SPHINX_OK && uf.hop_flags == PQ_SPHINX_HOP_FINAL;
+  psurbs: [3] PqSphinxSurb; preq: [16] u8;
+  dec := oaci_blind_decode_request(pylon_pay[0..<uf.payload_len], psurbs[..], preq[..]);
+  #assert dec.ok && dec.surb_count == 3 && dec.req_len == 8;
+
+  // Pylon replies with 1 DATA chunk + 1 DECOY chaff cell + 1 SHRINCS PQ blind_usage RECEIPT over SURBs
+  k_resp: [32] u8; n_pfx: [16] u8;
+  for i: 0..<32 { k_resp[i] = cast(u8) (0x44 + i); }
+  for i: 0..<16 { n_pfx[i] = cast(u8) (0x88 + i); }
+  rid := [6] u8.[112, 50, 112, 45, 48, 49];
+  tok := [4] u8.[112, 111, 110, 103]; // "pong"
+  empty: [1] u8;
+
+  sws: [1] SlhDsaWork; sst: [1] ShrincsState;
+  sh_seed: [SHRINCS_SEED_BYTES] u8; for i: 0..<SHRINCS_SEED_BYTES { sh_seed[i] = cast,trunc(u8) (i * 11 + 7); }
+  sh_pk: [SHRINCS_PK_BYTES] u8; sh_sk: [SHRINCS_SK_BYTES] u8;
+  #assert shrincs_keygen(sws[..], sh_seed[..], sh_pk[..], sh_sk[..]) && shrincs_state_init_fresh(sst[..]);
+  usage: OaciBlindUsage;
+  usage.request_id_len = 6; for i: 0..<6 { usage.request_id[i] = rid[i]; }
+  usage.at_level = OACI_TIER_TEE_GPU; usage.prompt_tokens = 8; usage.completion_tokens = 1;
+  usage.chunk_count = 3; usage.finish_reason = OACI_FINISH_STOP; usage.issued_at_ms = 9000;
+  sh_sig: [SHRINCS_STATELESS_SIG_BYTES] u8;
+  slen := oaci_sign_blind_usage_shrincs(usage, sws[..], sst[..], sh_sk[..], sh_sig[..]);
+  #assert slen == SHRINCS_STATEFUL_SIG_BYTES;
+  rf: [OACI_BLIND_RECEIPT_HDR_LEN + SHRINCS_STATEFUL_SIG_BYTES] u8;
+  rlen := oaci_blind_encode_receipt_frame(OACI_SIG_HASH_SHRINCS, sh_sig[0..<slen], rf[..]);
+  #assert rlen == 662;
+
+  rc: [3 * PQ_SPHINX_CELL_1024] u8;
+  #assert oaci_blind_seal_surb_chunk(psurbs[0], k_resp[..], n_pfx[..], rid[..], 0, false, CELL_TYPE_DATA, OACI_PAD_DEFAULT, tok[..], rc[0..<1024]) == PQ_SPHINX_OK;
+  #assert oaci_blind_seal_surb_chunk(psurbs[1], k_resp[..], n_pfx[..], rid[..], 1, false, CELL_TYPE_DECOY, OACI_PAD_DEFAULT, empty[0..<0], rc[1024..<2048]) == PQ_SPHINX_OK;
+  #assert oaci_blind_seal_surb_chunk(psurbs[2], k_resp[..], n_pfx[..], rid[..], 2, true, CELL_TYPE_RECEIPT, OACI_PAD_DEFAULT, rf[0..<rlen], rc[2048..<3072]) == PQ_SPHINX_OK;
+
+  // Unwrap 3 return hops & verify DATA("pong"), DECOY discard, and SHRINCS receipt
+  got_data := false; got_decoy := false; got_rcpt := false;
+  for idx: 0..<3 {
+    cur: [PQ_SPHINX_CELL_1024] u8; nxt: [PQ_SPHINX_CELL_1024] u8; dp: [PQ_SPHINX_MAX_PAYLOAD_1024] u8;
+    for j: 0..<1024 { cur[j] = rc[idx * 1024 + j]; }
+    for h: 0..<3 {
+      #assert pq_sphinx_unwrap_hop(ret.hop_secrets[h * 32 ..< h * 32 + 32], cur[..], nxt[..], dp[..]).status == PQ_SPHINX_OK;
+      for j: 0..<1024 { cur[j] = nxt[j]; }
+    }
+    ob: [PQ_SPHINX_MAX_PAYLOAD_1024] u8;
+    oc := oaci_blind_open_surb_chunk(ssecs[idx], k_resp[..], n_pfx[..], rid[..], cast(u64) idx, idx == 2, OACI_PAD_DEFAULT, cur[..], ob[..]);
+    #assert oc.ok;
+    if oc.cell_type == CELL_TYPE_DATA {
+      #assert oc.plain_len == 4 && ob[0] == 'p' && ob[3] == 'g';
+      got_data = true;
+    } else if oc.cell_type == CELL_TYPE_DECOY {
+      #assert oc.plain_len == 0;
+      got_decoy = true;
+    } else if oc.cell_type == CELL_TYPE_RECEIPT {
+      rh := oaci_blind_decode_receipt_frame(ob[0..<oc.plain_len]);
+      #assert rh.ok && oaci_admit_receipt_sig(OACI_TIER_TEE_GPU, true, OACI_FAMILY_STRUCTURED_LATTICE, rh.sig_alg);
+      #assert oaci_verify_blind_usage_shrincs(usage, sws[..], sh_pk[..], ob[3 ..< 3 + rh.sig_len]);
+      got_rcpt = true;
+    }
+  }
+  #assert got_data && got_decoy && got_rcpt;
 }

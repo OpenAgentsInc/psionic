@@ -1,0 +1,814 @@
+// Authority Metadata-Blind OACI v1 Routing over Multi-Hop PQ-Sphinx & SURBs
+// (`oaci-blind-route.coax`, RFC-003 §6.3, OpenAgentsInc/psionic#1215).
+//
+// Implements:
+//   - Per-epoch anonymous return-token & SURB seed rotation via BLAKE3-DeriveKey
+//     preventing cross-turn relay linkage
+//   - Multi-hop PQ-Sphinx (`@coax/p2p/pq_sphinx.coax`) blinded OACI request wrapping
+//     and Pylon decoding carrying Single-Use Reply Blocks (SURBs) with zero client locator
+//   - `OACI_FLAG_PACED_STREAM` (0x0020) constant-rate / bounded Poisson cell pacing via
+//     `pq_sphinx_pace_decision` and authenticated decoy/chaff cells (`CELL_TYPE_DECOY`)
+//   - Paced response chunk, decoy, and terminal PQ-signed `blind_usage` receipt
+//     (`CELL_TYPE_RECEIPT`) sealing & opening over SURBs under `K_resp` with
+//     `AAD = "OACI_RESP_V1" || request_id || be64(k) || u8(is_final) || u8(cell_type)`
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/oaci-blind-route.coax --pkg coax=coax/lib
+//   ./coax/bin/coax mutate psionic/lib/oaci-blind-route.coax --root-only --native --jobs 6 --pkg coax=coax/lib
+#load "oaci-sign.coax";
+#load "@coax/p2p/pq_sphinx.coax";
+#authority;
+
+OACI_BLIND_REQ_MAGIC0      :: cast(u8) 'O';
+OACI_BLIND_REQ_MAGIC1      :: cast(u8) 'B';
+OACI_BLIND_REQ_VER         :: cast(u8) 1;
+OACI_BLIND_REQ_HDR_LEN     :: 10; // magic(2) || ver(1) || surb_count(1) || flags(2) || req_len(2) || pace_ms(2)
+OACI_BLIND_MAX_SURBS       :: 6;
+OACI_BLIND_RECEIPT_HDR_LEN :: 3;    // sig_alg(1) || be16(sig_len)(2)
+OACI_BLIND_MAX_RECEIPT_SIG :: 1780; // fits inside PQ_SPHINX_CELL_2048 with OACI_PAD_DEFAULT framing
+
+OACI_PACE_MIN_MS           :: cast(u64) 10;
+OACI_PACE_DEFAULT_MS       :: cast(u64) 50;
+OACI_PACE_MAX_MS           :: cast(u64) 500;
+
+OaciBlindDecodedRequest :: struct {
+  ok: bool;
+  oaci_flags: u16;
+  pace_interval_ms: u16;
+  surb_count: int;
+  req_len: int;
+}
+
+OaciBlindOpenedChunk :: struct {
+  ok: bool;
+  cell_type: u8;
+  plain_len: int;
+}
+
+OaciBlindReceiptHeader :: struct {
+  ok: bool;
+  sig_alg: u8;
+  sig_len: int;
+}
+
+// ---------------------------------------------------------------------------
+// Per-Epoch Anonymous Return-Token & SURB Seed Rotation (BLAKE3-DeriveKey)
+// ---------------------------------------------------------------------------
+
+oaci_blind_derive_return_token :: (
+  session_secret32: [] const u8,
+  epoch: u64,
+  turn_idx: u64,
+  out_token32: [] u8
+) -> bool #export_c #effects(all) {
+  if session_secret32.count != 32 || out_token32.count != 32 { return false; }
+  ctx_s := "oa.oaci.blind.return_token.v1";
+  ctx: [29] u8;
+  ikm: [48] u8;
+  defer { secure_zero(ikm[..]); } // mutant: equivalent (dead stack key material wipe)
+  for i: 0..<29 { ctx[i] = ctx_s[i]; }
+  for i: 0..<32 { ikm[i] = session_secret32[i]; }
+  _ = cb_store_be64(ikm[..], 32, epoch);
+  _ = cb_store_be64(ikm[..], 40, turn_idx);
+  return oaci_blake3_derive_key(ctx[..], ikm[..], out_token32);
+}
+
+oaci_blind_derive_surb_seed :: (
+  return_token32: [] const u8,
+  surb_idx: u32,
+  out_seed32: [] u8
+) -> bool #export_c #effects(all) {
+  if return_token32.count != 32 || out_seed32.count != 32 { return false; }
+  ctx_s := "oa.oaci.blind.surb_seed.v1";
+  ctx: [26] u8;
+  ikm: [36] u8;
+  defer { secure_zero(ikm[..]); } // mutant: equivalent (dead stack key material wipe)
+  for i: 0..<26 { ctx[i] = ctx_s[i]; }
+  for i: 0..<32 { ikm[i] = return_token32[i]; }
+  _ = cb_store_be32(ikm[..], 32, surb_idx);
+  return oaci_blake3_derive_key(ctx[..], ikm[..], out_seed32);
+}
+
+// ---------------------------------------------------------------------------
+// Constant-Rate / Poisson Stream Pacing Policy (`OACI_FLAG_PACED_STREAM`)
+// ---------------------------------------------------------------------------
+
+oaci_blind_make_pace_policy :: (pace_interval_ms: u64, constant_rate: bool) -> PqSphinxPacePolicy #export_c #effects(all) {
+  mean := ifx pace_interval_ms == 0 then OACI_PACE_DEFAULT_MS else pace_interval_ms;
+  if mean < OACI_PACE_MIN_MS { mean = OACI_PACE_MIN_MS; } // mutant: equivalent (mean == 10 is a no-op)
+  if mean > OACI_PACE_MAX_MS { mean = OACI_PACE_MAX_MS; } // mutant: equivalent (mean == 500 is a no-op)
+  return PqSphinxPacePolicy.{
+    min_interval_ms = OACI_PACE_MIN_MS,
+    mean_interval_ms = mean,
+    max_interval_ms = OACI_PACE_MAX_MS,
+    cover_enabled = true,
+    constant_rate = constant_rate
+  };
+}
+
+oaci_blind_pace_step :: (
+  oaci_flags: u16,
+  policy: PqSphinxPacePolicy,
+  now_ms: u64,
+  next_due_ms: u64,
+  queued_data_cells: int,
+  rand_u64: u64
+) -> PqSphinxPaceResult #export_c #effects(all) {
+  deny := PqSphinxPaceResult.{ action = PQ_SPHINX_PACE_DENY };
+  if (oaci_flags & (cast(u16) 0xFFFF ^ OACI_FLAGS_KNOWN_MASK)) != 0 { return deny; }
+  eff := policy;
+  if (oaci_flags & OACI_FLAG_PACED_STREAM) != 0 {
+    if !eff.cover_enabled || eff.min_interval_ms < OACI_PACE_MIN_MS || eff.max_interval_ms > OACI_PACE_MAX_MS {
+      return deny;
+    }
+  } else {
+    eff.cover_enabled = false;
+  }
+  return pq_sphinx_pace_decision(eff, now_ms, next_due_ms, queued_data_cells, rand_u64);
+}
+
+oaci_blind_wrap_forward_decoy :: (
+  route: PqSphinxRoute,
+  cell_size: int,
+  seed32: [] const u8,
+  out_cell: [] u8
+) -> int #export_c #effects(all) {
+  return pq_sphinx_wrap_decoy(route, cell_size, seed32, out_cell);
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Hop Blinded OACI Request Wrap & Pylon Decode (Zero Client Locator)
+// ---------------------------------------------------------------------------
+
+oaci_blind_wrap_request :: (
+  route: PqSphinxRoute,
+  cell_size: int,
+  wrap_seed32: [] const u8,
+  oaci_flags: u16,
+  pace_interval_ms: u16,
+  surbs: [] const PqSphinxSurb,
+  surb_count: int,
+  req_payload: [] const u8,
+  out_cell: [] u8
+) -> int #export_c #effects(all) {
+  if !pq_sphinx_cell_size_valid(cell_size) || surb_count < 1 || surb_count > OACI_BLIND_MAX_SURBS ||
+     surbs.count < surb_count || req_payload.count <= 0 {
+    return PQ_SPHINX_ERR_INVALID_ARG;
+  }
+  if (oaci_flags & (cast(u16) 0xFFFF ^ OACI_FLAGS_KNOWN_MASK)) != 0 {
+    return PQ_SPHINX_ERR_INVALID_ARG;
+  }
+  if (oaci_flags & OACI_FLAG_PACED_STREAM) != 0 {
+    if cast(u64) pace_interval_ms < OACI_PACE_MIN_MS || cast(u64) pace_interval_ms > OACI_PACE_MAX_MS {
+      return PQ_SPHINX_ERR_INVALID_ARG;
+    }
+  }
+  total := OACI_BLIND_REQ_HDR_LEN + surb_count * PQ_SPHINX_SURB_WIRE_LEN + req_payload.count;
+  if total > PQ_SPHINX_MAX_PAYLOAD_2048 { return PQ_SPHINX_ERR_BAD_PAYLOAD; }
+
+  buf: [PQ_SPHINX_MAX_PAYLOAD_2048] u8;
+  defer { secure_zero(buf[..]); } // mutant: equivalent (dead stack request envelope wipe)
+  buf[0] = OACI_BLIND_REQ_MAGIC0;
+  buf[1] = OACI_BLIND_REQ_MAGIC1;
+  buf[2] = OACI_BLIND_REQ_VER;
+  buf[3] = cast,trunc(u8) surb_count;
+  // buf[4] remains 0 (high byte of oaci_flags is always 0 under OACI_FLAGS_KNOWN_MASK == 0x003F)
+  buf[5] = cast,trunc(u8) (oaci_flags & 0xFF);
+  buf[6] = cast,trunc(u8) (req_payload.count >> 8);
+  buf[7] = cast,trunc(u8) (req_payload.count & 0xFF);
+  buf[8] = cast,trunc(u8) (pace_interval_ms >> 8);
+  buf[9] = cast,trunc(u8) (pace_interval_ms & 0xFF);
+
+  pos := OACI_BLIND_REQ_HDR_LEN;
+  for i: 0..<surb_count {
+    if !pq_sphinx_surb_encode(surbs[i], buf[pos ..< pos + PQ_SPHINX_SURB_WIRE_LEN]) { // mutant: equivalent (pq_sphinx_surb_encode writes exactly 226 bytes; byte 226 is overwritten)
+      return PQ_SPHINX_ERR_INVALID_ARG; // mutant: equivalent (buffer slice has exact 226 B length)
+    }
+    pos += PQ_SPHINX_SURB_WIRE_LEN;
+  }
+  for i: 0..<req_payload.count { buf[pos + i] = req_payload[i]; }
+  return pq_sphinx_wrap(route, cell_size, wrap_seed32, CELL_TYPE_DATA, buf[0..<total], out_cell);
+}
+
+oaci_blind_decode_request :: (
+  payload: [] const u8,
+  out_surbs: [] PqSphinxSurb,
+  out_req: [] u8
+) -> OaciBlindDecodedRequest #export_c #effects(all) {
+  bad := OaciBlindDecodedRequest.{};
+  if payload.count < OACI_BLIND_REQ_HDR_LEN { return bad; } // mutant: equivalent (need >= 237 below; early guard prevents OOB on payload[0..9])
+  if payload[0] != OACI_BLIND_REQ_MAGIC0 || payload[1] != OACI_BLIND_REQ_MAGIC1 || payload[2] != OACI_BLIND_REQ_VER {
+    return bad;
+  }
+  sc := cast(int) payload[3];
+  flags := (cast(u16) payload[4] << 8) | cast(u16) payload[5];
+  rlen := (cast(int) payload[6] << 8) | cast(int) payload[7];
+  pace_ms := (cast(u16) payload[8] << 8) | cast(u16) payload[9];
+  if sc < 1 || sc > OACI_BLIND_MAX_SURBS || rlen <= 0 || out_surbs.count < sc || out_req.count < rlen {
+    return bad;
+  }
+  if (flags & (cast(u16) 0xFFFF ^ OACI_FLAGS_KNOWN_MASK)) != 0 { return bad; }
+  if (flags & OACI_FLAG_PACED_STREAM) != 0 {
+    if cast(u64) pace_ms < OACI_PACE_MIN_MS || cast(u64) pace_ms > OACI_PACE_MAX_MS { return bad; }
+  }
+  need := OACI_BLIND_REQ_HDR_LEN + sc * PQ_SPHINX_SURB_WIRE_LEN + rlen;
+  if payload.count != need { return bad; }
+
+  pos := OACI_BLIND_REQ_HDR_LEN;
+  for i: 0..<sc {
+    if !pq_sphinx_surb_decode(payload[pos ..< pos + PQ_SPHINX_SURB_WIRE_LEN], out_surbs[i ..< i + 1]) {
+      return bad;
+    }
+    pos += PQ_SPHINX_SURB_WIRE_LEN;
+  }
+  for i: 0..<rlen { out_req[i] = payload[pos + i]; }
+  return OaciBlindDecodedRequest.{
+    ok = true,
+    oaci_flags = flags,
+    pace_interval_ms = pace_ms,
+    surb_count = sc,
+    req_len = rlen
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Paced SURB Response Chunk, Authenticated Decoy & Receipt Framing (RFC-003 §6.3)
+// ---------------------------------------------------------------------------
+
+// AAD = "OACI_RESP_V1" || request_id || be64(chunk_idx) || u8(is_final) || u8(cell_type)
+oaci_make_paced_resp_aad :: (
+  request_id: [] const u8,
+  chunk_idx: u64,
+  is_final: bool,
+  cell_type: u8,
+  out_aad: [] u8
+) -> int #export_c #effects(all) {
+  if !pq_sphinx_cell_type_valid(cell_type) { return -1; }
+  if out_aad.count < 1 { return -1; } // mutant: equivalent (oaci_make_resp_aad requires >= 22 bytes; early guard prevents underflow on out_aad.count - 1)
+  base_n := oaci_make_resp_aad(request_id, chunk_idx, is_final, out_aad[0 ..< out_aad.count - 1]);
+  if base_n < 0 { return -1; } // mutant: equivalent (oaci_make_resp_aad returns -1 or >= 22)
+  out_aad[base_n] = cell_type;
+  return base_n + 1;
+}
+
+oaci_blind_encode_receipt_frame :: (sig_alg: u8, sig_bytes: [] const u8, out_buf: [] u8) -> int #export_c #effects(all) {
+  if oaci_receipt_sig_family_mask(sig_alg) == 0 || sig_bytes.count <= 0 || sig_bytes.count > OACI_BLIND_MAX_RECEIPT_SIG {
+    return -1;
+  }
+  need := OACI_BLIND_RECEIPT_HDR_LEN + sig_bytes.count;
+  if out_buf.count < need { return -1; }
+  out_buf[0] = sig_alg;
+  out_buf[1] = cast,trunc(u8) (sig_bytes.count >> 8);
+  out_buf[2] = cast,trunc(u8) (sig_bytes.count & 0xFF);
+  for i: 0..<sig_bytes.count { out_buf[3 + i] = sig_bytes[i]; }
+  return need;
+}
+
+oaci_blind_decode_receipt_frame :: (frame: [] const u8) -> OaciBlindReceiptHeader #export_c #effects(all) {
+  bad := OaciBlindReceiptHeader.{};
+  if frame.count < OACI_BLIND_RECEIPT_HDR_LEN { return bad; } // mutant: equivalent (frame.count == 3 has slen == 0 or frame.count != 3 + slen, rejected below)
+  alg := frame[0];
+  if oaci_receipt_sig_family_mask(alg) == 0 { return bad; }
+  slen := (cast(int) frame[1] << 8) | cast(int) frame[2];
+  if slen <= 0 || slen > OACI_BLIND_MAX_RECEIPT_SIG || frame.count != OACI_BLIND_RECEIPT_HDR_LEN + slen { return bad; }
+  return OaciBlindReceiptHeader.{ ok = true, sig_alg = alg, sig_len = slen };
+}
+
+oaci_blind_seal_surb_chunk :: (
+  surb: PqSphinxSurb,
+  k_resp32: [] const u8,
+  n_resp_prefix16: [] const u8,
+  request_id: [] const u8,
+  chunk_idx: u64,
+  is_final: bool,
+  cell_type: u8,
+  bucket: int,
+  plain: [] const u8,
+  out_cell: [] u8
+) -> int #export_c #effects(all) {
+  if k_resp32.count != 32 || n_resp_prefix16.count != 16 || !pq_sphinx_cell_type_valid(cell_type) {
+    return PQ_SPHINX_ERR_INVALID_ARG;
+  }
+  if cell_type == CELL_TYPE_DECOY && (plain.count != 0 || is_final) {
+    return PQ_SPHINX_ERR_INVALID_ARG;
+  }
+  if cell_type == CELL_TYPE_RECEIPT && (!is_final || plain.count == 0) {
+    return PQ_SPHINX_ERR_INVALID_ARG;
+  }
+  plen := oaci_padded_len(plain.count, bucket);
+  if plen < 0 { return PQ_SPHINX_ERR_BAD_PAYLOAD; } // mutant: equivalent (oaci_padded_len returns -1 or >= 256)
+  frame_len := 40 + plen;
+  if frame_len > PQ_SPHINX_MAX_PAYLOAD_2048 { return PQ_SPHINX_ERR_BAD_PAYLOAD; } // mutant: equivalent (frame_len = 40 + 256*k is never equal to 1843)
+
+  aad: [86] u8;
+  aad_len := oaci_make_paced_resp_aad(request_id, chunk_idx, is_final, cell_type, aad[..]);
+  if aad_len < 0 { return PQ_SPHINX_ERR_INVALID_ARG; } // mutant: equivalent (returns -1 or >= 23)
+
+  padded: [PQ_SPHINX_MAX_PAYLOAD_2048] u8;
+  frame: [PQ_SPHINX_MAX_PAYLOAD_2048] u8;
+  k_c: [32] u8;
+  defer {
+    secure_zero(padded[..]); // mutant: equivalent (dead stack plaintext wipe)
+    secure_zero(frame[..]);  // mutant: equivalent (dead stack frame wipe)
+    secure_zero(k_c[..]);    // mutant: equivalent (dead stack key wipe)
+  }
+  _ = oaci_pad_frame(plain, bucket, padded[0..<plen]);
+  _ = oaci_make_resp_nonce(n_resp_prefix16, chunk_idx, frame[0..<24]);
+  for i: 0..<32 { k_c[i] = k_resp32[i]; }
+  if !xcp_seal(k_c[..], frame[0..<24], aad[0..<aad_len], padded[0..<plen], frame[24..<frame_len], false) {
+    return PQ_SPHINX_ERR_BAD_AEAD; // mutant: equivalent (validated sizes always succeed in xcp_seal)
+  }
+  return pq_sphinx_reply_with_surb(surb, cell_type, frame[0..<frame_len], out_cell);
+}
+
+oaci_blind_open_surb_chunk :: (
+  secret: PqSphinxSurbSecret,
+  k_resp32: [] const u8,
+  n_resp_prefix16: [] const u8,
+  request_id: [] const u8,
+  chunk_idx: u64,
+  is_final: bool,
+  bucket: int,
+  cell_in: [] const u8,
+  out_plain: [] u8
+) -> OaciBlindOpenedChunk #export_c #effects(all) {
+  bad := OaciBlindOpenedChunk.{};
+  if k_resp32.count != 32 || n_resp_prefix16.count != 16 || !oaci_pad_bucket_valid(bucket) { return bad; }
+
+  frame: [PQ_SPHINX_MAX_PAYLOAD_2048] u8;
+  padded: [PQ_SPHINX_MAX_PAYLOAD_2048] u8;
+  k_c: [32] u8;
+  defer {
+    secure_zero(frame[..]);  // mutant: equivalent (dead stack frame wipe)
+    secure_zero(padded[..]); // mutant: equivalent (dead stack plaintext wipe)
+    secure_zero(k_c[..]);    // mutant: equivalent (dead stack key wipe)
+  }
+  sr := pq_sphinx_open_surb_reply(secret, cell_in, frame[..]);
+  if sr.status != PQ_SPHINX_OK { return bad; }
+  if sr.cell_type == CELL_TYPE_DECOY && is_final { return bad; }
+  if sr.cell_type == CELL_TYPE_RECEIPT && !is_final { return bad; }
+  if sr.payload_len < 40 { return bad; } // mutant: equivalent (sr.payload_len == 40..41 rejected below by plen < bucket)
+  plen := sr.payload_len - 40;
+  if plen < bucket { return bad; }
+  if (plen % bucket) != 0 { return bad; }
+
+  want_nonce: [24] u8;
+  _ = oaci_make_resp_nonce(n_resp_prefix16, chunk_idx, want_nonce[..]);
+  ndiff: u8 = 0;
+  for i: 0..<24 { ndiff |= frame[i] ^ want_nonce[i]; }
+  if ndiff != 0 { return bad; }
+
+  aad: [86] u8;
+  aad_len := oaci_make_paced_resp_aad(request_id, chunk_idx, is_final, sr.cell_type, aad[..]);
+  if aad_len < 0 { return bad; } // mutant: equivalent (returns -1 or >= 23)
+
+  for i: 0..<32 { k_c[i] = k_resp32[i]; }
+  if !xcp_open(k_c[..], want_nonce[..], aad[0..<aad_len], frame[24 ..< 24 + plen + 16], padded[0..<plen], false) {
+    return bad;
+  }
+  n := oaci_unpad_frame(padded[0..<plen], bucket, out_plain);
+  if n < 0 { return bad; }
+  if sr.cell_type == CELL_TYPE_DECOY && n != 0 { return bad; }
+  if sr.cell_type == CELL_TYPE_RECEIPT && n == 0 { return bad; }
+  return OaciBlindOpenedChunk.{ ok = true, cell_type = sr.cell_type, plain_len = n };
+}
+
+// ---------------------------------------------------------------------------
+// #test Authority Checks
+// ---------------------------------------------------------------------------
+
+#test "blind route: return-token rotation, pacing policy, request codec, receipt codec, and guards (fast)" {
+  // 1. Per-epoch anonymous return-token & SURB seed rotation (BLAKE3-DeriveKey reference + unlinkability)
+  sec: [32] u8; for i: 0..<32 { sec[i] = cast(u8) (0x20 + i); }
+  t0: [32] u8; t1: [32] u8; t2: [32] u8; t_ref: [32] u8;
+  #assert !oaci_blind_derive_return_token(sec[0..<31], 1, 0, t0[..]);
+  #assert !oaci_blind_derive_return_token(sec[..], 1, 0, t0[0..<31]);
+  #assert oaci_blind_derive_return_token(sec[..], 1, 0, t0[..]);
+  #assert oaci_blind_derive_return_token(sec[..], 2, 0, t1[..]);
+  #assert oaci_blind_derive_return_token(sec[..], 1, 1, t2[..]);
+  #assert !oaci_bytes_eq32(t0[..], t1[..]) && !oaci_bytes_eq32(t0[..], t2[..]) && !oaci_bytes_eq32(t1[..], t2[..]);
+  // Independent BLAKE3-DeriveKey reference for return_token
+  rc_s := "oa.oaci.blind.return_token.v1";
+  rc: [29] u8; for i: 0..<29 { rc[i] = rc_s[i]; }
+  rikm: [48] u8; for i: 0..<32 { rikm[i] = sec[i]; }
+  #assert cb_store_be64(rikm[..], 32, 1) && cb_store_be64(rikm[..], 40, 0);
+  #assert oaci_blake3_derive_key(rc[..], rikm[..], t_ref[..]) && oaci_bytes_eq32(t0[..], t_ref[..]);
+
+  s0: [32] u8; s1: [32] u8; s_ref: [32] u8;
+  #assert !oaci_blind_derive_surb_seed(t0[0..<31], 0, s0[..]);
+  #assert !oaci_blind_derive_surb_seed(t0[..], 0, s0[0..<31]);
+  #assert oaci_blind_derive_surb_seed(t0[..], 0, s0[..]);
+  #assert oaci_blind_derive_surb_seed(t0[..], 1, s1[..]);
+  #assert !oaci_bytes_eq32(s0[..], s1[..]);
+  sc_s := "oa.oaci.blind.surb_seed.v1";
+  sc_b: [26] u8; for i: 0..<26 { sc_b[i] = sc_s[i]; }
+  sikm: [36] u8; for i: 0..<32 { sikm[i] = t0[i]; }
+  #assert cb_store_be32(sikm[..], 32, 0);
+  #assert oaci_blake3_derive_key(sc_b[..], sikm[..], s_ref[..]) && oaci_bytes_eq32(s0[..], s_ref[..]);
+
+  // 2. Pacing policy & OACI_FLAG_PACED_STREAM step rules
+  p_def := oaci_blind_make_pace_policy(0, true);
+  #assert p_def.min_interval_ms == 10 && p_def.mean_interval_ms == 50 && p_def.max_interval_ms == 500 && p_def.cover_enabled && p_def.constant_rate;
+  #assert oaci_blind_make_pace_policy(5, false).mean_interval_ms == 10;
+  #assert oaci_blind_make_pace_policy(999, false).mean_interval_ms == 500;
+  #assert oaci_blind_make_pace_policy(75, false).mean_interval_ms == 75;
+
+  // Unknown flag bit rejected
+  #assert oaci_blind_pace_step(0x0040, p_def, 100, 100, 0, 0).action == PQ_SPHINX_PACE_DENY;
+  // PACED_STREAM enforces cover_enabled and [10, 500] bounds
+  p_nocov := p_def; p_nocov.cover_enabled = false;
+  #assert oaci_blind_pace_step(OACI_FLAG_PACED_STREAM, p_nocov, 100, 100, 0, 0).action == PQ_SPHINX_PACE_DENY;
+  p_low := p_def; p_low.min_interval_ms = 9;
+  #assert oaci_blind_pace_step(OACI_FLAG_PACED_STREAM, p_low, 100, 100, 0, 0).action == PQ_SPHINX_PACE_DENY;
+  p_hi := p_def; p_hi.max_interval_ms = 501;
+  #assert oaci_blind_pace_step(OACI_FLAG_PACED_STREAM, p_hi, 100, 100, 0, 0).action == PQ_SPHINX_PACE_DENY;
+  // Valid PACED_STREAM emits DECOY when idle, DATA when queued; non-paced WAITs when idle
+  r_dec := oaci_blind_pace_step(OACI_FLAG_PACED_STREAM, p_def, 100, 100, 0, 0);
+  #assert r_dec.action == PQ_SPHINX_PACE_SEND_DECOY && r_dec.cell_type == CELL_TYPE_DECOY && r_dec.next_delay_ms == 50;
+  r_dat := oaci_blind_pace_step(OACI_FLAG_PACED_STREAM | OACI_FLAG_PQ_SENDER_SIG, p_def, 100, 100, 1, 0);
+  #assert r_dat.action == PQ_SPHINX_PACE_SEND_DATA && r_dat.cell_type == CELL_TYPE_DATA;
+  r_nop := oaci_blind_pace_step(0, p_def, 100, 100, 0, 0);
+  #assert r_nop.action == PQ_SPHINX_PACE_WAIT;
+
+  // 3. Paced AAD exact layout & bounds
+  rid := [5] u8.[114, 101, 113, 45, 49];
+  rid65: [65] u8;
+  aad_out: [90] u8;
+  #assert oaci_make_paced_resp_aad(rid[..], 0, false, 0x09, aad_out[..]) == -1;
+  #assert oaci_make_paced_resp_aad(rid[..], 0, false, CELL_TYPE_DATA, aad_out[0..<0]) == -1;
+  #assert oaci_make_paced_resp_aad(rid[0..<0], 0, false, CELL_TYPE_DATA, aad_out[..]) == -1;
+  #assert oaci_make_paced_resp_aad(rid65[..], 0, false, CELL_TYPE_DATA, aad_out[..]) == -1;
+  #assert oaci_make_paced_resp_aad(rid[..], 0, false, CELL_TYPE_DATA, aad_out[0..<26]) == -1;
+  #assert oaci_make_paced_resp_aad(rid[..], 7, true, CELL_TYPE_RECEIPT, aad_out[0..<27]) == 27;
+  #assert aad_out[25] == 1 && aad_out[26] == CELL_TYPE_RECEIPT;
+  #assert oaci_make_paced_resp_aad(rid65[0..<64], 0, false, CELL_TYPE_DECOY, aad_out[0..<86]) == 86;
+
+  // 4. Receipt frame encoder / decoder exact layout & bounds (1 B, 4 B, 1780 B max, 1781 B rejected)
+  rsig := [4] u8.[0xAA, 0xBB, 0xCC, 0xDD];
+  rf: [OACI_BLIND_RECEIPT_HDR_LEN + OACI_BLIND_MAX_RECEIPT_SIG + 1] u8;
+  big_rsig: [OACI_BLIND_MAX_RECEIPT_SIG + 1] u8; big_rsig[0] = 0x12; big_rsig[OACI_BLIND_MAX_RECEIPT_SIG - 1] = 0x34;
+  #assert oaci_blind_encode_receipt_frame(0x99, rsig[..], rf[..]) == -1;
+  #assert oaci_blind_encode_receipt_frame(OACI_SIG_HASH_SHRINCS, rsig[0..<0], rf[..]) == -1;
+  #assert oaci_blind_encode_receipt_frame(OACI_SIG_HASH_SHRINCS, big_rsig[..], rf[..]) == -1;
+  #assert oaci_blind_encode_receipt_frame(OACI_SIG_HASH_SHRINCS, rsig[..], rf[0..<6]) == -1;
+  #assert oaci_blind_encode_receipt_frame(OACI_SIG_HASH_SHRINCS, rsig[0..<1], rf[0..<4]) == 4;
+  #assert oaci_blind_decode_receipt_frame(rf[0..<4]).ok;
+  #assert oaci_blind_encode_receipt_frame(OACI_SIG_HASH_SHRINCS, big_rsig[0..<OACI_BLIND_MAX_RECEIPT_SIG], rf[0 ..< OACI_BLIND_RECEIPT_HDR_LEN + OACI_BLIND_MAX_RECEIPT_SIG]) == OACI_BLIND_RECEIPT_HDR_LEN + OACI_BLIND_MAX_RECEIPT_SIG;
+  rh_max := oaci_blind_decode_receipt_frame(rf[0 ..< OACI_BLIND_RECEIPT_HDR_LEN + OACI_BLIND_MAX_RECEIPT_SIG]);
+  #assert rh_max.ok && rh_max.sig_len == OACI_BLIND_MAX_RECEIPT_SIG;
+  rf[1] = cast,trunc(u8) ((OACI_BLIND_MAX_RECEIPT_SIG + 1) >> 8);
+  rf[2] = cast,trunc(u8) ((OACI_BLIND_MAX_RECEIPT_SIG + 1) & 0xFF);
+  #assert !oaci_blind_decode_receipt_frame(rf[..]).ok;
+  rn := oaci_blind_encode_receipt_frame(OACI_SIG_HASH_SHRINCS, rsig[..], rf[..]);
+  #assert rn == 7 && rf[0] == OACI_SIG_HASH_SHRINCS && rf[1] == 0 && rf[2] == 4 && rf[3] == 0xAA && rf[6] == 0xDD;
+  rh := oaci_blind_decode_receipt_frame(rf[0..<7]);
+  #assert rh.ok && rh.sig_alg == OACI_SIG_HASH_SHRINCS && rh.sig_len == 4;
+  #assert !oaci_blind_decode_receipt_frame(rf[0..<2]).ok;
+  #assert !oaci_blind_decode_receipt_frame(rf[0..<6]).ok;
+  rf_b := rf; rf_b[0] = 0x99; #assert !oaci_blind_decode_receipt_frame(rf_b[0..<7]).ok;
+  rf_b = rf; rf_b[2] = 0; #assert !oaci_blind_decode_receipt_frame(rf_b[0..<3]).ok;
+  rf_b = rf; rf_b[1] = 1; #assert !oaci_blind_decode_receipt_frame(rf_b[0..<7]).ok;
+
+  // 5. Blind request wrap/decode guards (fast 1-hop route, exact boundaries: sc=1..6, pace=10..500, req_len=1..260)
+  r1: PqSphinxRoute; r1.hop_count = 1;
+  for i: 0..<32 { r1.hop_secrets[i] = cast(u8) (0x31 + i); }
+  r1.hop_epochs[0] = 1;
+  f_id := [8] u8.[1, 2, 3, 4, 5, 6, 7, 8];
+  surbs7: [7] PqSphinxSurb; ssec: [1] PqSphinxSurbSecret;
+  #assert pq_sphinx_build_surb(r1, f_id[..], PQ_SPHINX_CELL_1024, s0[..], surbs7[0..<1], ssec[..]) == PQ_SPHINX_OK;
+  for i: 1..<7 { surbs7[i] = surbs7[0]; }
+  surbs6 := surbs7[0..<6];
+  surbs := surbs7[0..<1];
+  req_b := [8] u8.[10, 20, 30, 40, 50, 60, 70, 80];
+  cell2k: [PQ_SPHINX_CELL_2048] u8;
+  #assert oaci_blind_wrap_request(r1, 512, s1[..], 0, 0, surbs[..], 1, req_b[..], cell2k[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert oaci_blind_wrap_request(r1, PQ_SPHINX_CELL_2048, s1[..], 0, 0, surbs[..], 0, req_b[..], cell2k[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert oaci_blind_wrap_request(r1, PQ_SPHINX_CELL_2048, s1[..], 0, 0, surbs7[..], 7, req_b[..], cell2k[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert oaci_blind_wrap_request(r1, PQ_SPHINX_CELL_2048, s1[..], 0, 0, surbs[0..<0], 1, req_b[..], cell2k[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert oaci_blind_wrap_request(r1, PQ_SPHINX_CELL_2048, s1[..], 0, 0, surbs[..], 1, req_b[0..<0], cell2k[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert oaci_blind_wrap_request(r1, PQ_SPHINX_CELL_2048, s1[..], 0x0040, 0, surbs[..], 1, req_b[..], cell2k[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert oaci_blind_wrap_request(r1, PQ_SPHINX_CELL_2048, s1[..], OACI_FLAG_PACED_STREAM, 9, surbs[..], 1, req_b[..], cell2k[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert oaci_blind_wrap_request(r1, PQ_SPHINX_CELL_2048, s1[..], OACI_FLAG_PACED_STREAM, 501, surbs[..], 1, req_b[..], cell2k[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  // Exact max_pay boundaries for 1024 B (10 + 226 + 583 == 819 ok, 584 == 820 fail) and 2048 B (10 + 226 + 1607 == 1843 ok, 1608 == 1844 fail)
+  big_req: [1608] u8; big_req[0] = 0x5A; big_req[259] = 0xA5;
+  #assert oaci_blind_wrap_request(r1, PQ_SPHINX_CELL_1024, s1[..], 0, 0, surbs[..], 1, big_req[0..<583], cell2k[0..<PQ_SPHINX_CELL_1024]) == PQ_SPHINX_OK;
+  #assert oaci_blind_wrap_request(r1, PQ_SPHINX_CELL_1024, s1[..], 0, 0, surbs[..], 1, big_req[0..<584], cell2k[0..<PQ_SPHINX_CELL_1024]) == PQ_SPHINX_ERR_BAD_PAYLOAD;
+  #assert oaci_blind_wrap_request(r1, PQ_SPHINX_CELL_2048, s1[..], 0, 0, surbs[..], 1, big_req[0..<1607], cell2k[..]) == PQ_SPHINX_OK;
+  #assert oaci_blind_wrap_request(r1, PQ_SPHINX_CELL_2048, s1[..], 0, 0, surbs[..], 1, big_req[0..<1608], cell2k[..]) == PQ_SPHINX_ERR_BAD_PAYLOAD;
+  // Exact boundary wraps: 6 SURBs + pace=10 + 1-byte req, and 1 SURB + pace=500 + 260-byte req -> unwrap & decode!
+  #assert oaci_blind_wrap_request(r1, PQ_SPHINX_CELL_2048, s1[..], OACI_FLAG_PACED_STREAM, 10, surbs6[..], 6, req_b[0..<1], cell2k[..]) == PQ_SPHINX_OK;
+  dec_out2k: [PQ_SPHINX_MAX_PAYLOAD_2048] u8;
+  cell_tmp2k: [PQ_SPHINX_CELL_2048] u8;
+  ur6 := pq_sphinx_unwrap_hop(r1.hop_secrets[0..<32], cell2k[..], cell_tmp2k[..], dec_out2k[..]);
+  #assert ur6.status == PQ_SPHINX_OK;
+  out_s6: [6] PqSphinxSurb; out_r1: [1] u8;
+  dr6 := oaci_blind_decode_request(dec_out2k[0..<ur6.payload_len], out_s6[..], out_r1[..]);
+  #assert dr6.ok && dr6.surb_count == 6 && dr6.pace_interval_ms == 10 && dr6.req_len == 1 && out_r1[0] == 10;
+  // Valid 1024 B wrap with PQ_SENDER_SIG bit 0, pace=500, req_len=260 -> unwrap & decode!
+  #assert oaci_blind_wrap_request(r1, PQ_SPHINX_CELL_1024, s1[..], OACI_FLAG_PACED_STREAM | OACI_FLAG_PQ_SENDER_SIG, 500, surbs[..], 1, big_req[0..<260], cell2k[0..<PQ_SPHINX_CELL_1024]) == PQ_SPHINX_OK;
+  ur_hi := pq_sphinx_unwrap_hop(r1.hop_secrets[0..<32], cell2k[0..<PQ_SPHINX_CELL_1024], cell_tmp2k[0..<PQ_SPHINX_CELL_1024], dec_out2k[..]);
+  #assert ur_hi.status == PQ_SPHINX_OK;
+  out_r260_w: [260] u8;
+  dr_hi := oaci_blind_decode_request(dec_out2k[0..<ur_hi.payload_len], out_s6[0..<1], out_r260_w[..]);
+  #assert dr_hi.ok && dr_hi.oaci_flags == (OACI_FLAG_PACED_STREAM | OACI_FLAG_PQ_SENDER_SIG) && dr_hi.pace_interval_ms == 500 && dr_hi.req_len == 260 && out_r260_w[0] == 0x5A && out_r260_w[259] == 0xA5;
+  // Forward decoy wrap & unwrap
+  #assert oaci_blind_wrap_forward_decoy(r1, PQ_SPHINX_CELL_1024, s0[..], cell2k[0..<PQ_SPHINX_CELL_1024]) == PQ_SPHINX_OK;
+  dec_out: [PQ_SPHINX_MAX_PAYLOAD_1024] u8;
+  cell_tmp: [PQ_SPHINX_CELL_1024] u8;
+  ur_d := pq_sphinx_unwrap_hop(r1.hop_secrets[0..<32], cell2k[0..<PQ_SPHINX_CELL_1024], cell_tmp[..], dec_out[..]);
+  #assert ur_d.status == PQ_SPHINX_OK && ur_d.cell_type == CELL_TYPE_DECOY && ur_d.payload_len == 0;
+
+  // Direct decode_request boundary refusals
+  pay_b: [OACI_BLIND_REQ_HDR_LEN + PQ_SPHINX_SURB_WIRE_LEN + 8] u8;
+  pay_b[0] = OACI_BLIND_REQ_MAGIC0; pay_b[1] = OACI_BLIND_REQ_MAGIC1; pay_b[2] = OACI_BLIND_REQ_VER;
+  pay_b[3] = 1; pay_b[5] = cast(u8) OACI_FLAG_PACED_STREAM; pay_b[7] = 8; pay_b[9] = 50;
+  #assert pq_sphinx_surb_encode(surbs[0], pay_b[10 ..< 10 + PQ_SPHINX_SURB_WIRE_LEN]);
+  for i: 0..<8 { pay_b[10 + PQ_SPHINX_SURB_WIRE_LEN + i] = req_b[i]; }
+  out_s7: [7] PqSphinxSurb; out_r: [16] u8;
+  out_s := out_s7[0..<1];
+  #assert !oaci_blind_decode_request(pay_b[0..<9], out_s[..], out_r[..]).ok;
+  for bi: 0..<3 { pb := pay_b; pb[bi] ^= 1; #assert !oaci_blind_decode_request(pb[..], out_s[..], out_r[..]).ok; }
+  // Exact-length sc==0 (len 18), sc==7 (len 10 + 7*226 + 8), and rlen==0 (len 236) kill || -> &&, 6 -> 7, <= -> <
+  pb_sc0: [18] u8; for i: 0..<10 { pb_sc0[i] = pay_b[i]; } pb_sc0[3] = 0;
+  #assert !oaci_blind_decode_request(pb_sc0[..], out_s7[..], out_r[..]).ok;
+  pb_sc7: [10 + 7 * PQ_SPHINX_SURB_WIRE_LEN + 8] u8; for i: 0..<10 { pb_sc7[i] = pay_b[i]; } pb_sc7[3] = 7;
+  for i: 0..<7 { #assert pq_sphinx_surb_encode(surbs[0], pb_sc7[10 + i * PQ_SPHINX_SURB_WIRE_LEN ..< 10 + (i + 1) * PQ_SPHINX_SURB_WIRE_LEN]); }
+  #assert !oaci_blind_decode_request(pb_sc7[..], out_s7[..], out_r[..]).ok;
+  pb_rl0: [10 + PQ_SPHINX_SURB_WIRE_LEN] u8; for i: 0..<(10 + PQ_SPHINX_SURB_WIRE_LEN) { pb_rl0[i] = pay_b[i]; } pb_rl0[7] = 0;
+  #assert !oaci_blind_decode_request(pb_rl0[..], out_s7[..], out_r[..]).ok;
+  // Non-paced decode (flags == 0, pace_ms == 0) succeeds -> kills (flags & PACED_STREAM) != 0 mutating & -> | and 0 -> 1
+  pb_np := pay_b; pb_np[5] = 0; pb_np[9] = 0;
+  #assert oaci_blind_decode_request(pb_np[..], out_s[..], out_r[..]).ok;
+  #assert !oaci_blind_decode_request(pay_b[..], out_s[0..<0], out_r[..]).ok;
+  #assert !oaci_blind_decode_request(pay_b[..], out_s[..], out_r[0..<7]).ok;
+  pb := pay_b; pb[4] = 0x80; #assert !oaci_blind_decode_request(pb[..], out_s[..], out_r[..]).ok;
+  pb = pay_b; pb[5] = 0x40; #assert !oaci_blind_decode_request(pb[..], out_s[..], out_r[..]).ok;
+  pb = pay_b; pb[8] = 0x02; #assert !oaci_blind_decode_request(pb[..], out_s[..], out_r[..]).ok;
+  pb = pay_b; pb[9] = 9; #assert !oaci_blind_decode_request(pb[..], out_s[..], out_r[..]).ok;
+  #assert !oaci_blind_decode_request(pay_b[0 ..< pay_b.count - 1], out_s[..], out_r[..]).ok;
+  pb = pay_b; pb[10] = 99; // invalid SURB version inside encoded SURB
+  #assert !oaci_blind_decode_request(pb[..], out_s[..], out_r[..]).ok;
+  // Valid decode with 256-byte high byte in req_len, pace_ms == 300, and bit-0 flag PQ_SENDER_SIG
+  pay_hi: [OACI_BLIND_REQ_HDR_LEN + PQ_SPHINX_SURB_WIRE_LEN + 260] u8;
+  for i: 0..<(10 + PQ_SPHINX_SURB_WIRE_LEN) { pay_hi[i] = pay_b[i]; }
+  pay_hi[5] = cast(u8) (OACI_FLAG_PACED_STREAM | OACI_FLAG_PQ_SENDER_SIG);
+  pay_hi[6] = 1; pay_hi[7] = 4; // req_len = 260
+  pay_hi[8] = 1; pay_hi[9] = 44; // pace_ms = 300
+  pay_hi[10 + PQ_SPHINX_SURB_WIRE_LEN] = 0xAB;
+  out_r260: [260] u8;
+  dr := oaci_blind_decode_request(pay_hi[..], out_s[..], out_r260[..]);
+  #assert dr.ok && dr.oaci_flags == (OACI_FLAG_PACED_STREAM | OACI_FLAG_PQ_SENDER_SIG) && dr.req_len == 260 && dr.pace_interval_ms == 300 && out_r260[0] == 0xAB;
+
+  // 6. SURB chunk seal/open guards
+  k_resp: [32] u8; n_pfx: [16] u8; empty: [1] u8;
+  for i: 0..<32 { k_resp[i] = cast(u8) (0x60 + i); }
+  for i: 0..<16 { n_pfx[i] = cast(u8) (0x70 + i); }
+  c1k: [PQ_SPHINX_CELL_1024] u8;
+  #assert oaci_blind_seal_surb_chunk(surbs[0], k_resp[0..<31], n_pfx[..], rid[..], 0, false, CELL_TYPE_DATA, 256, req_b[..], c1k[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert oaci_blind_seal_surb_chunk(surbs[0], k_resp[..], n_pfx[0..<15], rid[..], 0, false, CELL_TYPE_DATA, 256, req_b[..], c1k[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert oaci_blind_seal_surb_chunk(surbs[0], k_resp[..], n_pfx[..], rid[..], 0, false, 0x09, 256, req_b[..], c1k[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert oaci_blind_seal_surb_chunk(surbs[0], k_resp[..], n_pfx[..], rid[..], 0, false, CELL_TYPE_DECOY, 256, req_b[..], c1k[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert oaci_blind_seal_surb_chunk(surbs[0], k_resp[..], n_pfx[..], rid[..], 0, true, CELL_TYPE_DECOY, 256, empty[0..<0], c1k[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert oaci_blind_seal_surb_chunk(surbs[0], k_resp[..], n_pfx[..], rid[..], 0, false, CELL_TYPE_RECEIPT, 256, req_b[..], c1k[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert oaci_blind_seal_surb_chunk(surbs[0], k_resp[..], n_pfx[..], rid[..], 0, true, CELL_TYPE_RECEIPT, 256, empty[0..<0], c1k[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert oaci_blind_seal_surb_chunk(surbs[0], k_resp[..], n_pfx[..], rid[..], 0, false, CELL_TYPE_DATA, 512, req_b[..], c1k[..]) == PQ_SPHINX_ERR_BAD_PAYLOAD;
+  #assert oaci_blind_seal_surb_chunk(surbs[0], k_resp[..], n_pfx[..], rid[..], 0, false, CELL_TYPE_DATA, 262144, req_b[..], c1k[..]) == PQ_SPHINX_ERR_BAD_PAYLOAD;
+  #assert oaci_blind_seal_surb_chunk(surbs[0], k_resp[..], n_pfx[..], rid[0..<0], 0, false, CELL_TYPE_DATA, 256, req_b[..], c1k[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+
+  // Fast 1-hop SURB chunk seal/open round-trips (DATA, DECOY, RECEIPT) + tamper killers (0 ms, zero SHRINCS!)
+  c1k_hop: [PQ_SPHINX_CELL_1024] u8;
+  dp1: [PQ_SPHINX_MAX_PAYLOAD_1024] u8;
+  ob1: [256] u8;
+  // DATA round-trip + guard tests using valid c1k_hop (kills || -> && on k_resp/n_pfx/bucket!)
+  #assert oaci_blind_seal_surb_chunk(surbs[0], k_resp[..], n_pfx[..], rid[..], 0, false, CELL_TYPE_DATA, 256, req_b[..], c1k[..]) == PQ_SPHINX_OK;
+  #assert pq_sphinx_unwrap_hop(r1.hop_secrets[0..<32], c1k[..], c1k_hop[..], dp1[..]).status == PQ_SPHINX_OK;
+  #assert !oaci_blind_open_surb_chunk(ssec[0], k_resp[0..<31], n_pfx[..], rid[..], 0, false, 256, c1k_hop[..], ob1[..]).ok;
+  #assert !oaci_blind_open_surb_chunk(ssec[0], k_resp[..], n_pfx[0..<15], rid[..], 0, false, 256, c1k_hop[..], ob1[..]).ok;
+  #assert !oaci_blind_open_surb_chunk(ssec[0], k_resp[..], n_pfx[..], rid[..], 0, false, 512, c1k_hop[..], ob1[..]).ok;
+  #assert !oaci_blind_open_surb_chunk(ssec[0], k_resp[..], n_pfx[..], rid[..], 0, false, 256, c1k_hop[0..<100], ob1[..]).ok;
+  oc_d := oaci_blind_open_surb_chunk(ssec[0], k_resp[..], n_pfx[..], rid[..], 0, false, 256, c1k_hop[..], ob1[..]);
+  #assert oc_d.ok && oc_d.cell_type == CELL_TYPE_DATA && oc_d.plain_len == 8 && ob1[0] == 10 && ob1[7] == 80;
+  // Wrong chunk_idx, wrong n_pfx[0], wrong is_final, wrong k_resp, short out_plain, wrong bucket
+  #assert !oaci_blind_open_surb_chunk(ssec[0], k_resp[..], n_pfx[..], rid[..], 1, false, 256, c1k_hop[..], ob1[..]).ok;
+  n_bad := n_pfx; n_bad[0] ^= 1;
+  #assert !oaci_blind_open_surb_chunk(ssec[0], k_resp[..], n_bad[..], rid[..], 0, false, 256, c1k_hop[..], ob1[..]).ok;
+  #assert !oaci_blind_open_surb_chunk(ssec[0], k_resp[..], n_pfx[..], rid[..], 0, true, 256, c1k_hop[..], ob1[..]).ok;
+  #assert !oaci_blind_open_surb_chunk(ssec[0], k_resp[..], n_pfx[..], rid[0..<0], 0, false, 256, c1k_hop[..], ob1[..]).ok;
+  k_bad := k_resp; k_bad[0] ^= 1;
+  #assert !oaci_blind_open_surb_chunk(ssec[0], k_bad[..], n_pfx[..], rid[..], 0, false, 256, c1k_hop[..], ob1[..]).ok;
+  #assert !oaci_blind_open_surb_chunk(ssec[0], k_resp[..], n_pfx[..], rid[..], 0, false, 256, c1k_hop[..], ob1[0..<7]).ok;
+  #assert !oaci_blind_open_surb_chunk(ssec[0], k_resp[..], n_pfx[..], rid[..], 0, false, 1024, c1k_hop[..], ob1[..]).ok;
+  // DECOY round-trip + wrong is_final refusal
+  #assert oaci_blind_seal_surb_chunk(surbs[0], k_resp[..], n_pfx[..], rid[..], 1, false, CELL_TYPE_DECOY, 256, empty[0..<0], c1k[..]) == PQ_SPHINX_OK;
+  #assert pq_sphinx_unwrap_hop(r1.hop_secrets[0..<32], c1k[..], c1k_hop[..], dp1[..]).status == PQ_SPHINX_OK;
+  oc_c := oaci_blind_open_surb_chunk(ssec[0], k_resp[..], n_pfx[..], rid[..], 1, false, 256, c1k_hop[..], ob1[..]);
+  #assert oc_c.ok && oc_c.cell_type == CELL_TYPE_DECOY && oc_c.plain_len == 0;
+  #assert !oaci_blind_open_surb_chunk(ssec[0], k_resp[..], n_pfx[..], rid[..], 1, true, 256, c1k_hop[..], ob1[..]).ok;
+  // RECEIPT round-trip + wrong is_final refusal
+  #assert oaci_blind_seal_surb_chunk(surbs[0], k_resp[..], n_pfx[..], rid[..], 2, true, CELL_TYPE_RECEIPT, 256, rf[0..<7], c1k[..]) == PQ_SPHINX_OK;
+  #assert pq_sphinx_unwrap_hop(r1.hop_secrets[0..<32], c1k[..], c1k_hop[..], dp1[..]).status == PQ_SPHINX_OK;
+  oc_r := oaci_blind_open_surb_chunk(ssec[0], k_resp[..], n_pfx[..], rid[..], 2, true, 256, c1k_hop[..], ob1[..]);
+  #assert oc_r.ok && oc_r.cell_type == CELL_TYPE_RECEIPT && oc_r.plain_len == 7;
+  #assert !oaci_blind_open_surb_chunk(ssec[0], k_resp[..], n_pfx[..], rid[..], 2, false, 256, c1k_hop[..], ob1[..]).ok;
+  // Malformed raw SURB replies: short (<40), exact 40 (plen == 0 < bucket, kills || -> &&), misaligned (plen=260)
+  #assert pq_sphinx_reply_with_surb(surbs[0], CELL_TYPE_DATA, req_b[..], c1k[..]) == PQ_SPHINX_OK;
+  #assert pq_sphinx_unwrap_hop(r1.hop_secrets[0..<32], c1k[..], c1k_hop[..], dp1[..]).status == PQ_SPHINX_OK;
+  #assert !oaci_blind_open_surb_chunk(ssec[0], k_resp[..], n_pfx[..], rid[..], 0, false, 256, c1k_hop[..], ob1[..]).ok;
+  z40: [40] u8;
+  #assert pq_sphinx_reply_with_surb(surbs[0], CELL_TYPE_DATA, z40[..], c1k[..]) == PQ_SPHINX_OK;
+  #assert pq_sphinx_unwrap_hop(r1.hop_secrets[0..<32], c1k[..], c1k_hop[..], dp1[..]).status == PQ_SPHINX_OK;
+  #assert !oaci_blind_open_surb_chunk(ssec[0], k_resp[..], n_pfx[..], rid[..], 0, false, 256, c1k_hop[..], ob1[..]).ok;
+  mis_b: [300] u8;
+  #assert pq_sphinx_reply_with_surb(surbs[0], CELL_TYPE_DATA, mis_b[..], c1k[..]) == PQ_SPHINX_OK;
+  #assert pq_sphinx_unwrap_hop(r1.hop_secrets[0..<32], c1k[..], c1k_hop[..], dp1[..]).status == PQ_SPHINX_OK;
+  #assert !oaci_blind_open_surb_chunk(ssec[0], k_resp[..], n_pfx[..], rid[..], 0, false, 256, c1k_hop[..], ob1[..]).ok;
+  // Tamper ONLY wire nonce byte 0 while keeping valid AEAD sealed under want_nonce -> kills ndiff loop removal & 0 -> 1!
+  pad_bad: [256] u8; fr_bad: [296] u8; aad_bad: [86] u8;
+  #assert oaci_pad_frame(req_b[..], 256, pad_bad[..]) == 256;
+  #assert oaci_make_resp_nonce(n_pfx[..], 5, fr_bad[0..<24]);
+  al_n := oaci_make_paced_resp_aad(rid[..], 5, false, CELL_TYPE_DATA, aad_bad[..]);
+  #assert xcp_seal(k_resp[..], fr_bad[0..<24], aad_bad[0..<al_n], pad_bad[..], fr_bad[24..<296], false);
+  fr_bad[0] ^= 1;
+  #assert pq_sphinx_reply_with_surb(surbs[0], CELL_TYPE_DATA, fr_bad[..], c1k[..]) == PQ_SPHINX_OK;
+  #assert pq_sphinx_unwrap_hop(r1.hop_secrets[0..<32], c1k[..], c1k_hop[..], dp1[..]).status == PQ_SPHINX_OK;
+  #assert !oaci_blind_open_surb_chunk(ssec[0], k_resp[..], n_pfx[..], rid[..], 5, false, 256, c1k_hop[..], ob1[..]).ok;
+  // Craft authenticated non-empty DECOY and empty RECEIPT frames to kill open_surb_chunk n!=0 / n==0 checks!
+  #assert oaci_make_resp_nonce(n_pfx[..], 3, fr_bad[0..<24]);
+  al_d := oaci_make_paced_resp_aad(rid[..], 3, false, CELL_TYPE_DECOY, aad_bad[..]);
+  #assert xcp_seal(k_resp[..], fr_bad[0..<24], aad_bad[0..<al_d], pad_bad[..], fr_bad[24..<296], false);
+  #assert pq_sphinx_reply_with_surb(surbs[0], CELL_TYPE_DECOY, fr_bad[..], c1k[..]) == PQ_SPHINX_OK;
+  #assert pq_sphinx_unwrap_hop(r1.hop_secrets[0..<32], c1k[..], c1k_hop[..], dp1[..]).status == PQ_SPHINX_OK;
+  #assert !oaci_blind_open_surb_chunk(ssec[0], k_resp[..], n_pfx[..], rid[..], 3, false, 256, c1k_hop[..], ob1[..]).ok;
+  #assert oaci_pad_frame(empty[0..<0], 256, pad_bad[..]) == 256;
+  #assert oaci_make_resp_nonce(n_pfx[..], 4, fr_bad[0..<24]);
+  al_r := oaci_make_paced_resp_aad(rid[..], 4, true, CELL_TYPE_RECEIPT, aad_bad[..]);
+  #assert xcp_seal(k_resp[..], fr_bad[0..<24], aad_bad[0..<al_r], pad_bad[..], fr_bad[24..<296], false);
+  #assert pq_sphinx_reply_with_surb(surbs[0], CELL_TYPE_RECEIPT, fr_bad[..], c1k[..]) == PQ_SPHINX_OK;
+  #assert pq_sphinx_unwrap_hop(r1.hop_secrets[0..<32], c1k[..], c1k_hop[..], dp1[..]).status == PQ_SPHINX_OK;
+  #assert !oaci_blind_open_surb_chunk(ssec[0], k_resp[..], n_pfx[..], rid[..], 4, true, 256, c1k_hop[..], ob1[..]).ok;
+}
+
+#test "end-to-end 3-hop PQ-Sphinx blinded OACI request, paced SURB stream + decoy chaff + PQ SHRINCS receipt" #steps 1500000000 {
+  // Setup 3-hop forward route (H1 -> H2 -> H3/Pylon) and 3-hop return route (R1 -> R2 -> R3 -> Client)
+  fwd: PqSphinxRoute; fwd.hop_count = 3;
+  ret: PqSphinxRoute; ret.hop_count = 3;
+  for h: 0..<3 {
+    fwd.hop_epochs[h] = cast(u64) (10 + h);
+    ret.hop_epochs[h] = cast(u64) (20 + h);
+    for i: 0..<32 {
+      fwd.hop_secrets[h * 32 + i] = cast,trunc(u8) (0x10 * (h + 1) + i);
+      ret.hop_secrets[h * 32 + i] = cast,trunc(u8) (0x40 * (h + 1) + i);
+    }
+    for i: 0..<8 {
+      fwd.next_hop_ids[h * 8 + i] = cast,trunc(u8) (0xA0 + h * 10 + i);
+      ret.next_hop_ids[h * 8 + i] = cast,trunc(u8) (0xB0 + h * 10 + i);
+    }
+  }
+  first_ret_hop := [8] u8.[0x52, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
+
+  // Client derives epoch-rotated anonymous return token & 4 unlinkable SURBs
+  sess_sec: [32] u8; for i: 0..<32 { sess_sec[i] = cast(u8) (0x81 + i); }
+  ret_tok_e1: [32] u8; ret_tok_e2: [32] u8;
+  #assert oaci_blind_derive_return_token(sess_sec[..], 1, 0, ret_tok_e1[..]);
+  #assert oaci_blind_derive_return_token(sess_sec[..], 2, 0, ret_tok_e2[..]);
+  #assert !oaci_bytes_eq32(ret_tok_e1[..], ret_tok_e2[..]);
+
+  surbs: [4] PqSphinxSurb;
+  ssecs: [4] PqSphinxSurbSecret;
+  for s: 0..<4 {
+    sseed: [32] u8;
+    #assert oaci_blind_derive_surb_seed(ret_tok_e1[..], cast(u32) s, sseed[..]);
+    #assert pq_sphinx_build_surb(ret, first_ret_hop[..], PQ_SPHINX_CELL_1024, sseed[..], surbs[s ..< s + 1], ssecs[s ..< s + 1]) == PQ_SPHINX_OK;
+  }
+
+  // Client wraps OACI request payload + 4 SURBs into fixed 2048 B forward PQ-Sphinx cell (OACI_FLAG_PACED_STREAM)
+  req_msg := [16] u8.[123, 34, 112, 114, 111, 109, 112, 116, 34, 58, 34, 104, 105, 34, 125, 10];
+  wrap_seed: [32] u8; for i: 0..<32 { wrap_seed[i] = cast(u8) (0x91 + i); }
+  cell_f0: [PQ_SPHINX_CELL_2048] u8;
+  cell_f1: [PQ_SPHINX_CELL_2048] u8;
+  cell_f2: [PQ_SPHINX_CELL_2048] u8;
+  #assert oaci_blind_wrap_request(fwd, PQ_SPHINX_CELL_2048, wrap_seed[..], OACI_FLAG_PACED_STREAM, 50, surbs[..], 4, req_msg[..], cell_f0[..]) == PQ_SPHINX_OK;
+
+  // Mix hops 0 -> 1 -> 2 (Pylon) peel layers with replay protection and constant 2048 B cell size
+  rc_f: [3] PqSphinxReplayCache;
+  pay_pylon: [PQ_SPHINX_MAX_PAYLOAD_2048] u8;
+  u0 := pq_sphinx_unwrap_hop(fwd.hop_secrets[0..<32], cell_f0[..], cell_f1[..], pay_pylon[..]);
+  #assert u0.status == PQ_SPHINX_OK && u0.hop_flags == PQ_SPHINX_HOP_RELAY;
+  #assert pq_sphinx_admit_replay(rc_f[0..<1], u0.replay_tag[..]) == PQ_SPHINX_OK;
+  #assert pq_sphinx_admit_replay(rc_f[0..<1], u0.replay_tag[..]) == PQ_SPHINX_ERR_REPLAY;
+
+  u1 := pq_sphinx_unwrap_hop(fwd.hop_secrets[32..<64], cell_f1[..], cell_f2[..], pay_pylon[..]);
+  #assert u1.status == PQ_SPHINX_OK && u1.hop_flags == PQ_SPHINX_HOP_RELAY;
+  #assert pq_sphinx_admit_replay(rc_f[1..<2], u1.replay_tag[..]) == PQ_SPHINX_OK;
+
+  u2 := pq_sphinx_unwrap_hop(fwd.hop_secrets[64..<96], cell_f2[..], cell_f0[..], pay_pylon[..]);
+  #assert u2.status == PQ_SPHINX_OK && u2.hop_flags == PQ_SPHINX_HOP_FINAL && u2.cell_type == CELL_TYPE_DATA;
+  #assert pq_sphinx_admit_replay(rc_f[2..<3], u2.replay_tag[..]) == PQ_SPHINX_OK;
+
+  // Pylon decodes OACI request + 4 blinded SURBs (zero client IP / locator visible!)
+  pylon_surbs: [4] PqSphinxSurb;
+  pylon_req: [64] u8;
+  dec := oaci_blind_decode_request(pay_pylon[0..<u2.payload_len], pylon_surbs[..], pylon_req[..]);
+  #assert dec.ok && dec.oaci_flags == OACI_FLAG_PACED_STREAM && dec.pace_interval_ms == 50 && dec.surb_count == 4 && dec.req_len == 16;
+  for i: 0..<16 { #assert pylon_req[i] == req_msg[i]; }
+
+  // Shared OACI session keys (K_resp + N_resp_prefix) & request_id
+  k_resp: [32] u8; n_pfx: [16] u8;
+  for i: 0..<32 { k_resp[i] = cast(u8) (0x33 + i); }
+  for i: 0..<16 { n_pfx[i] = cast(u8) (0x77 + i); }
+  rid := [8] u8.[98, 108, 105, 110, 100, 45, 48, 49];
+
+  // Pylon generates PQ SHRINCS keypair for blind_usage receipt
+  sws: [1] SlhDsaWork; sst: [1] ShrincsState;
+  sh_seed: [SHRINCS_SEED_BYTES] u8; for i: 0..<SHRINCS_SEED_BYTES { sh_seed[i] = cast,trunc(u8) (i * 9 + 5); }
+  sh_pk: [SHRINCS_PK_BYTES] u8; sh_sk: [SHRINCS_SK_BYTES] u8;
+  #assert shrincs_keygen(sws[..], sh_seed[..], sh_pk[..], sh_sk[..]);
+  #assert shrincs_state_init_fresh(sst[..]);
+
+  // Pylon paces 4 return cells: DATA("Hello "), DECOY(chaff during pause), DATA("world!"), RECEIPT(SHRINCS)
+  pace_pol := oaci_blind_make_pace_policy(cast(u64) dec.pace_interval_ms, true);
+  c_chunk0 := [6] u8.[72, 101, 108, 108, 111, 32]; // "Hello "
+  c_chunk2 := [6] u8.[119, 111, 114, 108, 100, 33]; // "world!"
+  empty: [1] u8;
+
+  usage: OaciBlindUsage;
+  usage.request_id_len = 8; for i: 0..<8 { usage.request_id[i] = rid[i]; }
+  usage.at_level = OACI_TIER_TEE_GPU;
+  usage.prompt_tokens = 12; usage.completion_tokens = 2; usage.chunk_count = 4;
+  usage.finish_reason = OACI_FINISH_STOP; usage.issued_at_ms = 5000000;
+  sh_sig: [SHRINCS_STATELESS_SIG_BYTES] u8;
+  sh_slen := oaci_sign_blind_usage_shrincs(usage, sws[..], sst[..], sh_sk[..], sh_sig[..]);
+  #assert sh_slen == SHRINCS_STATEFUL_SIG_BYTES;
+  rcpt_frame: [OACI_BLIND_RECEIPT_HDR_LEN + SHRINCS_STATEFUL_SIG_BYTES] u8;
+  rcpt_len := oaci_blind_encode_receipt_frame(OACI_SIG_HASH_SHRINCS, sh_sig[0..<sh_slen], rcpt_frame[..]);
+  #assert rcpt_len == 662;
+
+  ret_cells: [4 * PQ_SPHINX_CELL_1024] u8;
+  // Slot 0: DATA
+  ps0 := oaci_blind_pace_step(dec.oaci_flags, pace_pol, 1000, 1000, 1, 0);
+  #assert ps0.action == PQ_SPHINX_PACE_SEND_DATA && ps0.cell_type == CELL_TYPE_DATA;
+  #assert oaci_blind_seal_surb_chunk(pylon_surbs[0], k_resp[..], n_pfx[..], rid[..], 0, false, CELL_TYPE_DATA, OACI_PAD_DEFAULT, c_chunk0[..], ret_cells[0..<1024]) == PQ_SPHINX_OK;
+  // Slot 1: DECOY chaff during prefill/reasoning pause
+  ps1 := oaci_blind_pace_step(dec.oaci_flags, pace_pol, 1050, 1050, 0, 1);
+  #assert ps1.action == PQ_SPHINX_PACE_SEND_DECOY && ps1.cell_type == CELL_TYPE_DECOY;
+  #assert oaci_blind_seal_surb_chunk(pylon_surbs[1], k_resp[..], n_pfx[..], rid[..], 1, false, CELL_TYPE_DECOY, OACI_PAD_DEFAULT, empty[0..<0], ret_cells[1024..<2048]) == PQ_SPHINX_OK;
+  // Slot 2: DATA
+  ps2 := oaci_blind_pace_step(dec.oaci_flags, pace_pol, 1100, 1100, 1, 2);
+  #assert ps2.action == PQ_SPHINX_PACE_SEND_DATA && ps2.cell_type == CELL_TYPE_DATA;
+  #assert oaci_blind_seal_surb_chunk(pylon_surbs[2], k_resp[..], n_pfx[..], rid[..], 2, false, CELL_TYPE_DATA, OACI_PAD_DEFAULT, c_chunk2[..], ret_cells[2048..<3072]) == PQ_SPHINX_OK;
+  // Slot 3: RECEIPT (is_final = true)
+  #assert oaci_blind_seal_surb_chunk(pylon_surbs[3], k_resp[..], n_pfx[..], rid[..], 3, true, CELL_TYPE_RECEIPT, OACI_PAD_DEFAULT, rcpt_frame[0..<rcpt_len], ret_cells[3072..<4096]) == PQ_SPHINX_OK;
+
+  // Route all 4 return cells across 3 return mix hops (R0 -> R1 -> R2 -> Client), verifying constant 1024 B size & replay protection
+  rc_r: [3] PqSphinxReplayCache;
+  assembled: [32] u8;
+  asm_len := 0;
+  decoys_discarded := 0;
+  receipt_verified := false;
+
+  for idx: 0..<4 {
+    cur: [PQ_SPHINX_CELL_1024] u8;
+    nxt: [PQ_SPHINX_CELL_1024] u8;
+    dummy_p: [PQ_SPHINX_MAX_PAYLOAD_1024] u8;
+    for j: 0..<PQ_SPHINX_CELL_1024 { cur[j] = ret_cells[idx * PQ_SPHINX_CELL_1024 + j]; }
+
+    for h: 0..<3 {
+      ur := pq_sphinx_unwrap_hop(ret.hop_secrets[h * 32 ..< h * 32 + 32], cur[..], nxt[..], dummy_p[..]);
+      want_hf := ifx h == 2 then PQ_SPHINX_HOP_SURB_FINAL else PQ_SPHINX_HOP_RELAY;
+      #assert ur.status == PQ_SPHINX_OK && ur.hop_flags == want_hf;
+      #assert pq_sphinx_admit_replay(rc_r[h ..< h + 1], ur.replay_tag[..]) == PQ_SPHINX_OK;
+      for j: 0..<PQ_SPHINX_CELL_1024 { cur[j] = nxt[j]; }
+    }
+
+    // Client opens SURB reply cell
+    out_buf: [PQ_SPHINX_MAX_PAYLOAD_1024] u8;
+    is_fin := idx == 3;
+    oc := oaci_blind_open_surb_chunk(ssecs[idx], k_resp[..], n_pfx[..], rid[..], cast(u64) idx, is_fin, OACI_PAD_DEFAULT, cur[..], out_buf[..]);
+    #assert oc.ok;
+    if oc.cell_type == CELL_TYPE_DATA {
+      for j: 0..<oc.plain_len { assembled[asm_len + j] = out_buf[j]; }
+      asm_len += oc.plain_len;
+    } else if oc.cell_type == CELL_TYPE_DECOY {
+      #assert oc.plain_len == 0;
+      decoys_discarded += 1;
+      // Wrong is_final or wrong chunk_idx or tampered cell byte rejected on decoy
+      #assert !oaci_blind_open_surb_chunk(ssecs[idx], k_resp[..], n_pfx[..], rid[..], cast(u64) idx, true, OACI_PAD_DEFAULT, cur[..], out_buf[..]).ok;
+      #assert !oaci_blind_open_surb_chunk(ssecs[idx], k_resp[..], n_pfx[..], rid[..], 99, false, OACI_PAD_DEFAULT, cur[..], out_buf[..]).ok;
+      bad_c := cur; bad_c[200] ^= 1;
+      #assert !oaci_blind_open_surb_chunk(ssecs[idx], k_resp[..], n_pfx[..], rid[..], cast(u64) idx, false, OACI_PAD_DEFAULT, bad_c[..], out_buf[..]).ok;
+    } else if oc.cell_type == CELL_TYPE_RECEIPT {
+      // Wrong is_final (false) rejected on receipt
+      #assert !oaci_blind_open_surb_chunk(ssecs[idx], k_resp[..], n_pfx[..], rid[..], cast(u64) idx, false, OACI_PAD_DEFAULT, cur[..], out_buf[..]).ok;
+      rh := oaci_blind_decode_receipt_frame(out_buf[0..<oc.plain_len]);
+      #assert rh.ok && rh.sig_alg == OACI_SIG_HASH_SHRINCS && rh.sig_len == SHRINCS_STATEFUL_SIG_BYTES;
+      #assert oaci_admit_receipt_sig(OACI_TIER_TEE_GPU, true, OACI_FAMILY_STRUCTURED_LATTICE, rh.sig_alg);
+      #assert oaci_verify_blind_usage_shrincs(usage, sws[..], sh_pk[..], out_buf[OACI_BLIND_RECEIPT_HDR_LEN ..< OACI_BLIND_RECEIPT_HDR_LEN + rh.sig_len]);
+      receipt_verified = true;
+    }
+  }
+
+  // Exact reconstructed completion stream == "Hello world!", 1 decoy discarded, PQ receipt verified!
+  want_stream := "Hello world!";
+  #assert asm_len == 12 && decoys_discarded == 1 && receipt_verified;
+  for i: 0..<12 { #assert assembled[i] == want_stream[i]; }
+}
