@@ -34,6 +34,8 @@
 #include <string>
 #include <vector>
 
+#include "qwen4-full40-driver.h"
+
 enum Qwen4TrainMode {
     Q4_TRAIN_SFT         = 0,
     Q4_TRAIN_MOPD        = 1,
@@ -112,6 +114,10 @@ struct Qwen4TrainCliConfig {
     std::string nullspace_corpus_jsonl;
     double nullspace_max_residual = 1.0e-4;
     bool nullspace_collect_only = false;
+
+    /* Full 40-Layer Qwen4-35B-A3B TPU Surgical LoRA Driver (zero-Python Coax -> StableHLO) */
+    bool full_40_layer = false;
+    q4f::Full40Opts full40;
 
     int64_t steps = 8;
     int64_t save_every = 0;
@@ -4219,7 +4225,7 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
     sum.graph_tier = cli.graph_tier;
     qwen4_tpu_install_signal_handlers();
 
-    if (cli.model_dir.empty() || (!cli.nullspace_collect_only && cli.traces_jsonl.empty())) {
+    if (cli.model_dir.empty() || (!cli.full_40_layer && !cli.nullspace_collect_only && cli.traces_jsonl.empty())) {
         sum.status = PT_ARGUMENT;
         sum.exit_code = (int)PT_ARGUMENT;
         sum.error = "--model-dir and --traces-jsonl are required";
@@ -4294,6 +4300,54 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
         pt_qwen4_index_close(&idx);
         (void)pt_close();
         return sum.status;
+    }
+
+    if (cli.full_40_layer) {
+        PtQwen4LoraSet f40_lora;
+        memset(&f40_lora, 0, sizeof(f40_lora));
+        st = pt_qwen4_lora_init_attn_only(
+            &idx.cfg, cli.lora_r_attn, cli.lora_alpha_attn,
+            cli.init_seed, &f40_lora, err_buf, sizeof(err_buf)
+        );
+        if (st != PT_OK) {
+            sum.status = st;
+            sum.exit_code = (int)st;
+            sum.error = std::string("full40 pt_qwen4_lora_init_attn_only: ") + err_buf;
+            pt_qwen4_index_close(&idx);
+            (void)pt_close();
+            return st;
+        }
+        q4f::Full40Opts fopt = cli.full40;
+        fopt.ans_window = (int)cli.ans_window;
+        fopt.tool_ans_window = (int)cli.tool_ans_window;
+        if (fopt.peft_out_dir.empty()) fopt.peft_out_dir = cli.export_peft_dir;
+        int64_t since_unix = (int64_t)time(nullptr);
+        if (since_unix <= 0) since_unix = 1775000000;
+        TpuPylonTelemetryCfg bcfg;
+        bcfg.budget_cents = cli.budget_usd_cents;
+        bcfg.chip_hourly_cents = cli.chip_hourly_cents;
+        bcfg.devices = (int64_t)exec_devs;
+        bcfg.since_unix = since_unix;
+        int rc = q4f::run_full40_surgical_tpu(
+            dev_info, idx, ple_host, f40_lora, fopt,
+            cli.steps, cli.lr, cli.ipo_beta, cli.ipo_tau, cli.dpop_weight,
+            cli.lambda_kl, cli.lambda_control_kl, cli.nullspace_var_keep,
+            cli.exec_cache_dir, bcfg, since_unix
+        );
+        pt_qwen4_lora_free(&f40_lora);
+        pt_qwen4_index_close(&idx);
+        (void)pt_close();
+        if (rc != 0) {
+            sum.status = PT_DEVICE;
+            sum.exit_code = rc;
+            sum.error = "run_full40_surgical_tpu failed";
+            return PT_DEVICE;
+        }
+        sum.status = PT_OK;
+        sum.exit_code = 0;
+        sum.completed_steps = cli.steps;
+        sum.graph_tier = Q4_GRAPH_WHOLE_PROGRAM;
+        return PT_OK;
     }
 
     /* #1207 Benign Activation Null-Space Collector / Cache Lookup */
@@ -5409,6 +5463,40 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             const char *v = need_val(a); if (!v) return false; cli.nullspace_max_residual = atof(v);
         } else if (strcmp(a, "--nullspace-collect-only") == 0) {
             cli.nullspace_collect_only = true;
+        } else if (strcmp(a, "--full-40-layer") == 0) {
+            cli.full_40_layer = true;
+            cli.attn_only = true;
+            cli.include_routed_3d = false;
+            cli.include_mtp = false;
+        } else if (strcmp(a, "--verify-forward-parity") == 0) {
+            cli.full40.verify_forward_parity = true;
+        } else if (strcmp(a, "--parity-tokens") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.parity_tokens_csv = v;
+        } else if (strcmp(a, "--surgical-pairs") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.surgical_pairs_jsonl = v;
+        } else if (strcmp(a, "--surgical-controls") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.surgical_controls_jsonl = v;
+        } else if (strcmp(a, "--lambda-think-kl") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.lambda_think_kl = atof(v);
+        } else if (strcmp(a, "--save-steps") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.save_steps_csv = v;
+        } else if (strcmp(a, "--batch-pairs") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.batch_pairs = atoi(v);
+        } else if (strcmp(a, "--batch-ctrls") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.batch_ctrls = atoi(v);
+        } else if (strcmp(a, "--full40-seq-len") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.seq_len = atoi(v);
+        } else if (strcmp(a, "--full40-nullspace-out") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.nullspace_out_path = v;
+        } else if (strcmp(a, "--full40-nullspace-in") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.nullspace_in_path = v;
+        } else if (strcmp(a, "--norm-add-one") == 0) {
+            const char *v = need_val(a); if (!v) return false;
+            if (strcmp(v, "on") == 0 || strcmp(v, "1") == 0) cli.full40.norm_add_one = 1;
+            else if (strcmp(v, "off") == 0 || strcmp(v, "0") == 0) cli.full40.norm_add_one = 0;
+            else cli.full40.norm_add_one = -1;
+        } else if (strcmp(a, "--tag") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.tag = v;
         } else if (strcmp(a, "--serve-lora-no-mtp") == 0) {
             cli.serve_lora_include_mtp = false;
         } else if (strcmp(a, "--export-imatrix") == 0) {

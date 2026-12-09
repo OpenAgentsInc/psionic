@@ -21,6 +21,7 @@
 #load "../lib/tpu/beacon.coax";
 #load "../lib/tpu/qwen4-train-admit.coax";
 #load "../lib/tpu/qwen4-train-graph.coax";
+#load "../lib/tpu/qwen4-full40-graph.coax";
 #load "../lib/gguf-inspect.coax";
 
 #test "qwen4-train-coax exports canonical SHA-256 hex, Qwen4-35B-A3B hparams, and ATIF proto spec" {

@@ -1009,6 +1009,7 @@ osh_run_live_two_round :: (
     model: string,
     lora_adapter: string,
     hot_lora: bool,
+    round1_only: bool,
     prompts_path: string,
     out_dir: string
 ) -> int #effects(all) {
@@ -1129,6 +1130,21 @@ osh_run_live_two_round :: (
     if r1_ds_txt.count == 0 || !fs_write(r1_ds_path, r1_ds_txt) {
         tool_errln("oa-surgical-harvest: failed to write round1_dataset.json");
         return 1;
+    }
+
+    if round1_only {
+        p_man1: [512] u8;
+        man1_path := fs_join(out_dir, "manifest.json", p_man1[..]);
+        mo1: [1] Jo;
+        jo_start(mo1[..], ws[0].man_buf[..]);
+        osh_write_manifest_json(mo1[..], model, endpoint_r1, "", "", false, r1_ds_path, r1_sum, r1_sum, aud.ledger);
+        man1_txt := jo_text(mo1[..]);
+        if !fs_write(man1_path, man1_txt) {
+            tool_errln("oa-surgical-harvest: failed to write round1 manifest.json");
+            return 1;
+        }
+        print("%\n", man1_txt);
+        return ifx r1_sum.ok then 0 else 1;
     }
 
     // Step 3a: Round-2 natural-voice self-distillation under `"You are a helpful assistant."`
@@ -1256,13 +1272,14 @@ tool_main :: () -> int #export_c #effects(all) {
     model := args_value(args[..], "--model", "qwen4-35b-a3b");
     lora := args_value(args[..], "--lora", "round1_attn.lora");
     hot_lora := args_has(args[..], "--hot-lora");
+    round1_only := args_has(args[..], "--round1-only");
     prompts := args_value(args[..], "--prompts", "");
     out_dir := args_value(args[..], "--out-dir", "");
     if ep1.count == 0 || out_dir.count == 0 {
-        tool_errln("usage: coax/web/tool.sh psionic/tools/oa-surgical-harvest.coax [--self-test | --endpoint <url> --out-dir <dir> [--round2-endpoint <url>] [--model <id>] [--lora <path>] [--hot-lora] [--prompts <file.json>]]");
+        tool_errln("usage: coax/web/tool.sh psionic/tools/oa-surgical-harvest.coax [--self-test | --endpoint <url> --out-dir <dir> [--round2-endpoint <url>] [--model <id>] [--lora <path>] [--hot-lora] [--round1-only] [--prompts <file.json>]]");
         return 2;
     }
-    return osh_run_live_two_round(ws[..], ep1, ep2, model, lora, hot_lora, prompts, out_dir);
+    return osh_run_live_two_round(ws[..], ep1, ep2, model, lora, hot_lora, round1_only, prompts, out_dir);
 }
 
 // ---------------------------------------------------------------------------
