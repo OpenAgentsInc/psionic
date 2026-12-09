@@ -23,6 +23,7 @@ PD_MAX_SEQ_CAP          :: 131072;
 PD_MAX_PIECES           :: 512;
 PD_MAX_BINS             :: 256;
 PD_MAX_NGRAM            :: 8;
+PD_TREE_IGNORE_TGT      :: -100;
 
 // Canonical hybrid architecture constants (Qwen4-35B-A3B & DeepSeek-V4.1-Flash).
 PD_QWEN4_LAYERS         :: 40;
@@ -66,6 +67,18 @@ PdPackResult :: struct {
     supervised_tokens: int;
     padding_tokens: int;
     efficiency: f64;
+}
+
+PdTreePackResult :: struct {
+    status: PdStatus;
+    bins_used: int;
+    trees_used: int;
+    raw_doc_tokens: int;
+    packed_tree_tokens: int;
+    shared_tokens_saved: int;
+    padding_tokens: int;
+    supervised_tokens: int;
+    max_depth: int;
 }
 
 // Qwen4-35B-A3B layer predicates: 30 Gated DeltaNet layers (all except every 4th
@@ -444,6 +457,428 @@ pd_mtp_target_allowed :: (
 }
 
 // ---------------------------------------------------------------------------
+// 5. Shared-prefix SFT / distillation Tree Packing for hybrid GDN + QSA + PLE
+//    models (Issue #1219): deduplicates unsupervised shared prefixes into
+//    topologically ordered trees inside fixed-length `bin_cap` bins while
+//    preserving exact per-branch shifted targets, RoPE/IMRoPE positions,
+//    ancestor-only QSA visibility, parent-chained conv1d taps, and bit-exact
+//    GDN state-passing recurrences.
+// ---------------------------------------------------------------------------
+
+pd_pack_tree_sequences :: (
+    docs: [] const PdDocSpan,
+    token_pool: [] const s32,
+    loss_mask_pool: [] const u8,
+    bin_cap: int,
+    max_bins: int,
+    min_shared_prefix: int,
+    pad_tok: s32,
+    out_tok: [] s32,
+    out_tgt: [] s32,
+    out_parent: [] int,
+    out_depth: [] int,
+    out_pos: [] int,
+    out_tree_id: [] int,
+    out_seg_id: [] int,
+    out_state_reset: [] bool
+) -> PdTreePackResult #export_c #effects(all) {
+    if docs.count < 1 || bin_cap < 2 || bin_cap > PD_MAX_SEQ_CAP ||
+       max_bins < 1 || max_bins > PD_MAX_BINS || min_shared_prefix < 1 {
+        return PdTreePackResult.{status = PdStatus.shape};
+    }
+    pool_n := token_pool.count;
+    if loss_mask_pool.count < pool_n {
+        return PdTreePackResult.{status = PdStatus.capacity};
+    }
+    out_need := max_bins * bin_cap;
+    if out_tok.count < out_need || out_tgt.count < out_need ||
+       out_parent.count < out_need || out_depth.count < out_need ||
+       out_pos.count < out_need || out_tree_id.count < out_need ||
+       out_seg_id.count < out_need || out_state_reset.count < out_need {
+        return PdTreePackResult.{status = PdStatus.capacity};
+    }
+
+    // Pass 1: validate every document span, oversize guard, and binary loss mask atomically.
+    raw_toks := 0;
+    for d: 0..<docs.count {
+        sp := docs[d];
+        if sp.token_off < 0 || sp.token_len < 1 || sp.token_off > pool_n - sp.token_len {
+            return PdTreePackResult.{status = PdStatus.shape};
+        }
+        if sp.token_len > bin_cap {
+            return PdTreePackResult.{status = PdStatus.oversize_doc};
+        }
+        for k: 0..<sp.token_len {
+            if loss_mask_pool[sp.token_off + k] > 1 {
+                return PdTreePackResult.{status = PdStatus.shape};
+            }
+        }
+        raw_toks += sp.token_len;
+    }
+
+    // Pass 2: greedily merge matching shareable prefixes into trees inside open bins.
+    // While packing, positive out_seg_id marks shareable prefix slots and negative
+    // out_seg_id marks unshareable branch/predictor/leaf slots (restored in Pass 3).
+    bin_used: [PD_MAX_BINS] int;
+    bins := 1;
+    trees := 0;
+    next_seg := 0;
+    packed_toks := 0;
+    sup_toks := 0;
+    max_dep := 0;
+
+    for d: 0..<docs.count {
+        sp := docs[d];
+        off := sp.token_off;
+        dlen := sp.token_len;
+
+        // Critical SFT invariant: prefix sharing stops at least 1 token BEFORE
+        // this trajectory's first supervised token so the slot predicting the
+        // first completion token always resides inside the trajectory's own branch.
+        first_sup := dlen;
+        for k: 0..<dlen {
+            if loss_mask_pool[off + k] != 0 {
+                first_sup = k;
+                break;
+            }
+        }
+        share_cap := first_sup - 1;
+
+        best_bin := -1;
+        best_parent: int;
+        best_match := 0;
+        if share_cap >= min_shared_prefix {
+            tok0 := token_pool[off];
+            for b: 0..<bins {
+                base := b * bin_cap;
+                used := bin_used[b];
+                rem := bin_cap - used;
+                for r: 0..<used {
+                    if out_parent[base + r] == -1 && out_tok[base + r] == tok0 {
+                        if out_seg_id[base + r] > 0 { // mutant: equivalent (active slots in 0..<used have non-zero out_seg_id)
+                            cur := r;
+                            mlen := 1;
+                            while mlen < share_cap {
+                                want := token_pool[off + mlen];
+                                found := -1;
+                                for s: (cur + 1)..<used {
+                                    if out_parent[base + s] == cur && out_tok[base + s] == want {
+                                        if out_seg_id[base + s] > 0 { // mutant: equivalent (active slots in 0..<used have non-zero out_seg_id)
+                                            found = s;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if found == -1 { break; }
+                                cur = found;
+                                mlen += 1;
+                            }
+                            if mlen >= min_shared_prefix && dlen - mlen <= rem && mlen > best_match {
+                                best_bin = b;
+                                best_parent = cur;
+                                best_match = mlen;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if best_bin >= 0 {
+            base := best_bin * bin_cap;
+            used := bin_used[best_bin];
+            tid := out_tree_id[base + best_parent];
+            p_seg := out_seg_id[base + best_parent];
+            p_dep := out_depth[base + best_parent];
+
+            // If best_parent has not forked yet, split its existing child segment
+            // and increment its entire descendant subtree depth by 1.
+            needs_split := false;
+            for c: (best_parent + 1)..<used {
+                if out_seg_id[base + c] == p_seg || out_seg_id[base + c] == -p_seg {
+                    needs_split = true;
+                    break;
+                }
+            }
+            if needs_split {
+                next_seg += 1;
+                split_seg := next_seg;
+                for u: (best_parent + 1)..<used {
+                    pu := out_parent[base + u];
+                    is_desc := pu == best_parent;
+                    if !is_desc && pu > best_parent { // mutant: equivalent (pu == best_parent already sets is_desc = true)
+                        is_desc = out_depth[base + pu] < 0;
+                    }
+                    if is_desc {
+                        su := out_seg_id[base + u];
+                        if su == p_seg {
+                            out_seg_id[base + u] = split_seg;
+                        } else if su == -p_seg {
+                            out_seg_id[base + u] = -split_seg;
+                        }
+                        out_depth[base + u] = -(out_depth[base + u] + 1);
+                    }
+                }
+                for u: (best_parent + 1)..<used {
+                    if out_depth[base + u] < 0 { // mutant: equivalent (out_depth == 0 negates to 0 and never exceeds max_dep >= 0)
+                        nd := -out_depth[base + u];
+                        out_depth[base + u] = nd;
+                        if nd > max_dep { max_dep = nd; } // mutant: equivalent (nd == max_dep assigns same value)
+                    }
+                }
+            }
+
+            next_seg += 1;
+            br_seg := next_seg;
+            br_dep := p_dep + 1;
+            cur_p := best_parent;
+            for k: best_match..<dlen {
+                slot := used;
+                dst := base + slot;
+                out_tok[dst] = token_pool[off + k];
+                out_parent[dst] = cur_p;
+                out_depth[dst] = br_dep;
+                out_pos[dst] = k;
+                out_tree_id[dst] = tid;
+                out_seg_id[dst] = ifx k < share_cap then br_seg else -br_seg;
+                out_state_reset[dst] = false;
+                if k + 1 < dlen && loss_mask_pool[off + k + 1] != 0 {
+                    out_tgt[dst] = token_pool[off + k + 1];
+                    sup_toks += 1;
+                } else {
+                    out_tgt[dst] = PD_TREE_IGNORE_TGT;
+                }
+                cur_p = slot;
+                used += 1;
+                packed_toks += 1;
+            }
+            bin_used[best_bin] = used;
+        } else {
+            chosen := -1;
+            for b: 0..<bins {
+                if bin_cap - bin_used[b] >= dlen {
+                    chosen = b;
+                    break;
+                }
+            }
+            if chosen < 0 {
+                if bins == max_bins {
+                    return PdTreePackResult.{status = PdStatus.capacity};
+                }
+                chosen = bins;
+                bins += 1;
+            }
+
+            base := chosen * bin_cap;
+            used := bin_used[chosen];
+            trees += 1;
+            tid := trees;
+            next_seg += 1;
+            seg := next_seg;
+            cur_p := -1;
+            for k: 0..<dlen {
+                slot := used;
+                dst := base + slot;
+                out_tok[dst] = token_pool[off + k];
+                out_parent[dst] = cur_p;
+                out_depth[dst] = 0;
+                out_pos[dst] = k;
+                out_tree_id[dst] = tid;
+                out_seg_id[dst] = ifx k < share_cap then seg else -seg;
+                out_state_reset[dst] = k == 0;
+                if k + 1 < dlen && loss_mask_pool[off + k + 1] != 0 {
+                    out_tgt[dst] = token_pool[off + k + 1];
+                    sup_toks += 1;
+                } else {
+                    out_tgt[dst] = PD_TREE_IGNORE_TGT;
+                }
+                cur_p = slot;
+                used += 1;
+                packed_toks += 1;
+            }
+            bin_used[chosen] = used;
+        }
+    }
+
+    // Pass 3: restore positive segment IDs on unshareable slots and zero/pad trailing slots.
+    for b: 0..<bins {
+        base := b * bin_cap;
+        used := bin_used[b];
+        for k: 0..<used {
+            if out_seg_id[base + k] < 0 { // mutant: equivalent (active seg_id is never 0 and -0 == 0)
+                out_seg_id[base + k] = -out_seg_id[base + k];
+            }
+        }
+        for k: used..<bin_cap {
+            idx := base + k;
+            out_tok[idx] = pad_tok;
+            out_tgt[idx] = PD_TREE_IGNORE_TGT;
+            out_parent[idx] = -1;
+            out_depth[idx] = -1;
+            out_pos[idx] = 0;
+            out_tree_id[idx] = 0;
+            out_seg_id[idx] = 0;
+            out_state_reset[idx] = false;
+        }
+    }
+
+    saved_toks := raw_toks - packed_toks;
+    pad_toks := bins * bin_cap - packed_toks;
+    return PdTreePackResult.{
+        status = PdStatus.ok,
+        bins_used = bins,
+        trees_used = trees,
+        raw_doc_tokens = raw_toks,
+        packed_tree_tokens = packed_toks,
+        shared_tokens_saved = saved_toks,
+        padding_tokens = pad_toks,
+        supervised_tokens = sup_toks,
+        max_depth = max_dep
+    };
+}
+
+// Walk parent chain from q_slot back toward root; returns true iff k_slot lies
+// on q_slot's own ancestor path (including k_slot == q_slot) within [bin_start, bin_end)
+// and the same active tree — proving zero sibling-branch visibility leakage.
+pd_tree_is_ancestor :: (
+    q_slot: int,
+    k_slot: int,
+    bin_start: int,
+    bin_end: int,
+    parent: [] const int,
+    tree_id: [] const int
+) -> bool #export_c #effects(all) {
+    n := parent.count;
+    if tree_id.count != n || bin_start < 0 || bin_end > n {
+        return false;
+    }
+    if q_slot < bin_start || q_slot >= bin_end || k_slot < bin_start || k_slot > q_slot {
+        return false;
+    }
+    tid := tree_id[q_slot];
+    if tid <= 0 || tree_id[k_slot] != tid {
+        return false;
+    }
+    cur := q_slot;
+    while cur > k_slot {
+        p_local := parent[cur];
+        cur_local := cur - bin_start;
+        if p_local < 0 || p_local >= cur_local {
+            return false;
+        }
+        p_global := bin_start + p_local;
+        if tree_id[p_global] != tid {
+            return false;
+        }
+        cur = p_global;
+    }
+    return cur == k_slot;
+}
+
+// Tree-packed QSA causal attention predicate: allows q_slot -> k_slot iff k_slot
+// lies on q_slot's own root-to-node ancestor chain in the same bin and tree.
+pd_tree_qsa_allowed :: (
+    q_slot: int,
+    k_slot: int,
+    bin_start: int,
+    bin_end: int,
+    parent: [] const int,
+    tree_id: [] const int
+) -> bool #export_c #effects(all) {
+    return pd_tree_is_ancestor(q_slot, k_slot, bin_start, bin_end, parent, tree_id);
+}
+
+// Tree-packed causal conv1d tap resolver: walks `parent` back `tap_offset` steps
+// along `slot`'s own path, storing the resolved global slot in `out_tap_slot[0]`.
+// Returns false atomically if walking hits root or invalid topology before `tap_offset`.
+pd_tree_conv_tap_allowed :: (
+    slot: int,
+    tap_offset: int,
+    bin_start: int,
+    parent: [] const int,
+    tree_id: [] const int,
+    out_tap_slot: [] int
+) -> bool #export_c #effects(all) {
+    n := parent.count;
+    if tree_id.count != n || bin_start < 0 || slot < bin_start || slot >= n ||
+       tap_offset < 0 || out_tap_slot.count < 1 {
+        return false;
+    }
+    tid := tree_id[slot];
+    if tid <= 0 {
+        return false;
+    }
+    cur := slot;
+    for step: 0..<tap_offset {
+        p_local := parent[cur];
+        cur_local := cur - bin_start;
+        if p_local < 0 || p_local >= cur_local {
+            return false;
+        }
+        p_global := bin_start + p_local;
+        if tree_id[p_global] != tid {
+            return false;
+        }
+        cur = p_global;
+    }
+    out_tap_slot[0] = cur;
+    return true;
+}
+
+// Topological GDN state-passing recurrence over a packed tree bin:
+//   - root (parent[i] == -1, tree_id[i] > 0): out_state[i] = drive[i]
+//   - non-root (0 <= parent[i] < local_i):    out_state[i] = decay[i] * out_state[bin_start + parent[i]] + drive[i]
+//   - padding (tree_id[i] <= 0):              out_state[i] = 0.0
+pd_tree_gdn_scan :: (
+    bin_start: int,
+    bin_len: int,
+    decay: [] const f64,
+    drive: [] const f64,
+    parent: [] const int,
+    tree_id: [] const int,
+    out_state: [] f64
+) -> PdStatus #export_c #effects(all) {
+    if bin_start < 0 || bin_len < 1 {
+        return PdStatus.shape;
+    }
+    bin_end := bin_start + bin_len;
+    if decay.count < bin_end || drive.count < bin_end ||
+       parent.count < bin_end || tree_id.count < bin_end {
+        return PdStatus.shape;
+    }
+    if out_state.count < bin_end {
+        return PdStatus.capacity;
+    }
+    for i: 0..<bin_len {
+        g := bin_start + i;
+        tid := tree_id[g];
+        if tid > 0 {
+            p := parent[g];
+            if p < -1 || p >= i {
+                return PdStatus.shape;
+            }
+            if p >= 0 && tree_id[bin_start + p] != tid {
+                return PdStatus.shape;
+            }
+        }
+    }
+    for i: 0..<bin_len {
+        g := bin_start + i;
+        if tree_id[g] <= 0 {
+            out_state[g] = 0.0;
+        } else {
+            p := parent[g];
+            if p == -1 {
+                out_state[g] = drive[g];
+            } else {
+                out_state[g] = decay[g] * out_state[bin_start + p] + drive[g];
+            }
+        }
+    }
+    return PdStatus.ok;
+}
+
+// ---------------------------------------------------------------------------
 // #test and #forall authority checks
 // ---------------------------------------------------------------------------
 
@@ -810,4 +1245,549 @@ pd_mtp_target_allowed :: (
     #assert pd_gdn_isolated_scan(x1[..], d1f[..], cw1[..], seg_same[0..<2], rst_mid[0..<1], y1[..], st1[..]) == PdStatus.shape;
     #assert pd_gdn_isolated_scan(x1[..], d1f[..], cw1[..], seg_same[0..<2], rst_mid[0..<2], y1[0..<1], st1[..]) == PdStatus.capacity;
     #assert pd_gdn_isolated_scan(x1[..], d1f[..], cw1[..], seg_same[0..<2], rst_mid[0..<2], y1[..], st1[0..<0]) == PdStatus.capacity;
+}
+
+#test "tree packing: shared-prefix deduplication, SFT target preservation, multi-level branching, multiple trees and bins" {
+    // 1a. Three trajectories sharing prompt [10, 20, 30, 40] (mask [0,0,0,0]) with supervised
+    //     completions starting at pos 4:
+    //       doc0: [10, 20, 30, 40, 101, 102] mask [0, 0, 0, 0, 1, 1] -> targets at pos3=101, pos4=102
+    //       doc1: [10, 20, 30, 40, 201, 202] mask [0, 0, 0, 0, 1, 1] -> targets at pos3=201, pos4=202
+    //       doc2: [10, 20, 30, 40, 301]      mask [0, 0, 0, 0, 1]    -> target at pos3=301
+    //     Critical SFT invariant: sharing MUST stop at pos 2 (3 shared tokens: 10, 20, 30)
+    //     so pos 3 (token 40) lives inside each branch with its own exact target (101 / 201 / 301)!
+    pool := [17] s32.[
+        10, 20, 30, 40, 101, 102,
+        10, 20, 30, 40, 201, 202,
+        10, 20, 30, 40, 301
+    ];
+    mask := [17] u8.[
+        0, 0, 0, 0, 1, 1,
+        0, 0, 0, 0, 1, 1,
+        0, 0, 0, 0, 1
+    ];
+    docs := [3] PdDocSpan.[
+        PdDocSpan.{token_off = 0, token_len = 6},
+        PdDocSpan.{token_off = 6, token_len = 6},
+        PdDocSpan.{token_off = 12, token_len = 5}
+    ];
+
+    toks: [16] s32; tgts: [16] s32; par: [16] int; dep: [16] int;
+    pos: [16] int; tid: [16] int; seg: [16] int; rst: [16] bool;
+    for i: 0..<16 {
+        toks[i] = -77; tgts[i] = 77; par[i] = 77; dep[i] = 77;
+        pos[i] = 77; tid[i] = 77; seg[i] = 77; rst[i] = true;
+    }
+
+    r := pd_pack_tree_sequences(docs[..], pool[..], mask[..], 16, 1, 2, 999,
+        toks[..], tgts[..], par[..], dep[..], pos[..], tid[..], seg[..], rst[..]);
+    // 3 shared + 3 (doc0) + 3 (doc1) + 2 (doc2) = 11 packed tokens, 6 saved, 5 padding, 5 supervised!
+    #assert r.status == PdStatus.ok && r.bins_used == 1 && r.trees_used == 1;
+    #assert r.raw_doc_tokens == 17 && r.packed_tree_tokens == 11 && r.shared_tokens_saved == 6;
+    #assert r.padding_tokens == 5 && r.supervised_tokens == 5 && r.max_depth == 1;
+
+    want_tok := [16] s32.[10, 20, 30, 40, 101, 102, 40, 201, 202, 40, 301, 999, 999, 999, 999, 999];
+    want_tgt := [16] s32.[-100, -100, -100, 101, 102, -100, 201, 202, -100, 301, -100, -100, -100, -100, -100, -100];
+    want_par := [16] int.[-1, 0, 1, 2, 3, 4, 2, 6, 7, 2, 9, -1, -1, -1, -1, -1];
+    want_dep := [16] int.[0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1];
+    want_pos := [16] int.[0, 1, 2, 3, 4, 5, 3, 4, 5, 3, 4, 0, 0, 0, 0, 0];
+    want_tid := [16] int.[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
+    want_seg := [16] int.[1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 0, 0, 0, 0, 0];
+    want_rst := [16] bool.[true, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false];
+    for i: 0..<16 {
+        #assert toks[i] == want_tok[i] && tgts[i] == want_tgt[i] && par[i] == want_par[i];
+        #assert dep[i] == want_dep[i] && pos[i] == want_pos[i] && tid[i] == want_tid[i];
+        #assert seg[i] == want_seg[i] && rst[i] == want_rst[i];
+    }
+
+    // Zero sibling-branch visibility while every branch attends to its own full shared prefix!
+    for q_a: 3..<6 {
+        for p_k: 0..<3 { #assert pd_tree_qsa_allowed(q_a, p_k, 0, 16, par[..], tid[..]); }
+        for k_b: 6..<11 { #assert !pd_tree_qsa_allowed(q_a, k_b, 0, 16, par[..], tid[..]); }
+    }
+    for q_b: 6..<9 {
+        for p_k: 0..<3 { #assert pd_tree_qsa_allowed(q_b, p_k, 0, 16, par[..], tid[..]); }
+        for k_a: 3..<6 { #assert !pd_tree_qsa_allowed(q_b, k_a, 0, 16, par[..], tid[..]); }
+        for k_c: 9..<11 { #assert !pd_tree_qsa_allowed(q_b, k_c, 0, 16, par[..], tid[..]); }
+        #assert pd_tree_qsa_allowed(q_b, 6, 0, 16, par[..], tid[..]);
+    }
+    for q_c: 9..<11 {
+        for p_k: 0..<3 { #assert pd_tree_qsa_allowed(q_c, p_k, 0, 16, par[..], tid[..]); }
+        for k_ab: 3..<9 { #assert !pd_tree_qsa_allowed(q_c, k_ab, 0, 16, par[..], tid[..]); }
+    }
+    // Padding never attends or is attended to; future keys on same branch forbidden.
+    #assert !pd_tree_qsa_allowed(11, 11, 0, 16, par[..], tid[..]);
+    #assert !pd_tree_qsa_allowed(11, 0, 0, 16, par[..], tid[..]);
+    #assert !pd_tree_qsa_allowed(6, 7, 0, 16, par[..], tid[..]);
+
+    // Conv1d tap resolution on Branch B (slot 6, parent 2): skips Branch A [3..6] completely!
+    tap_out := [1] int.[-99];
+    #assert pd_tree_conv_tap_allowed(6, 0, 0, par[..], tid[..], tap_out[..]) && tap_out[0] == 6;
+    #assert pd_tree_conv_tap_allowed(6, 1, 0, par[..], tid[..], tap_out[..]) && tap_out[0] == 2;
+    #assert pd_tree_conv_tap_allowed(6, 2, 0, par[..], tid[..], tap_out[..]) && tap_out[0] == 1;
+    #assert pd_tree_conv_tap_allowed(6, 3, 0, par[..], tid[..], tap_out[..]) && tap_out[0] == 0;
+    tap_out[0] = -99;
+    #assert !pd_tree_conv_tap_allowed(6, 4, 0, par[..], tid[..], tap_out[..]) && tap_out[0] == -99;
+
+    // 1b. Multi-level branching (depth 2) with reverse fork order, asymmetric depth-2 share_cap,
+    //     and a co-located second tree in the same bin to prove fork depth bumps never bleed across trees!
+    //     d0: [1, 2, 3, 4, 5, 11] mask [0,0,0,0,0,1] (share_cap=4: 1,2,3,4)
+    //     d1: [1, 2, 3, 4, 5, 12] mask [0,0,0,0,0,1] (forks at 4 -> depth 1)
+    //     d_other: [70, 71, 72]   mask [0,0,1]       (Tree 2 at slots 8..11, depth 0; MUST stay depth 0 when Tree 1 forks!)
+    //     d2: [1, 2, 8, 9, 21]    mask [0,0,0,0,1]   (forks earlier at 2 -> splits [3,4] to depth 1, bumps d0/d1 leaves to depth 2, Tree 2 stays depth 0!)
+    //     d3: [1, 2, 8, 9, 22, 23] mask [0,0,0,0,0,1] (share_cap=4 vs d2's share_cap=3 -> MUST stop at 8, NOT share d2's predictor 9!)
+    mpool := [26] s32.[
+        1, 2, 3, 4, 5, 11,
+        1, 2, 3, 4, 5, 12,
+        70, 71, 72,
+        1, 2, 8, 9, 21,
+        1, 2, 8, 9, 22, 23
+    ];
+    mmask := [26] u8.[
+        0, 0, 0, 0, 0, 1,
+        0, 0, 0, 0, 0, 1,
+        0, 0, 1,
+        0, 0, 0, 0, 1,
+        0, 0, 0, 0, 0, 1
+    ];
+    mdocs := [5] PdDocSpan.[
+        PdDocSpan.{token_off = 0, token_len = 6},
+        PdDocSpan.{token_off = 6, token_len = 6},
+        PdDocSpan.{token_off = 12, token_len = 3},
+        PdDocSpan.{token_off = 15, token_len = 5},
+        PdDocSpan.{token_off = 20, token_len = 6}
+    ];
+    mtok: [20] s32; mtgt: [20] s32; mpar: [20] int; mdep: [20] int;
+    mpos: [20] int; mtid: [20] int; mseg: [20] int; mrst: [20] bool;
+    rm := pd_pack_tree_sequences(mdocs[..], mpool[..], mmask[..], 20, 1, 2, 0,
+        mtok[..], mtgt[..], mpar[..], mdep[..], mpos[..], mtid[..], mseg[..], mrst[..]);
+    // Packed slots (17): [1,2](0), [3,4](1), [5,11](2), [5,12](2), Tree2:[70,71,72](0), [8](1), [9,21](2), [9,22,23](2)
+    #assert rm.status == PdStatus.ok && rm.bins_used == 1 && rm.trees_used == 2;
+    #assert rm.raw_doc_tokens == 26 && rm.packed_tree_tokens == 17 && rm.shared_tokens_saved == 9;
+    #assert rm.supervised_tokens == 5 && rm.max_depth == 2;
+    want_mdep := [17] int.[0, 0, 1, 1, 2, 2, 2, 2, 0, 0, 0, 1, 2, 2, 2, 2, 2];
+    want_mpar := [17] int.[-1, 0, 1, 2, 3, 4, 3, 6, -1, 8, 9, 1, 11, 12, 11, 14, 15];
+    for i: 0..<17 {
+        #assert mdep[i] == want_mdep[i] && mpar[i] == want_mpar[i] && mseg[i] > 0;
+    }
+    // Verify d2's predictor slot 12 (tok 9) kept target 21 while d3's slot 14 (tok 9) has -100 and slot 15 (tok 22) has 23!
+    #assert mtgt[12] == 21 && mtgt[14] == -100 && mtgt[15] == 23;
+    // Check sub-prefix [3,4] got its own distinct seg_id from root [1,2] and leaves [5,11] / [5,12]:
+    #assert mseg[0] == mseg[1] && mseg[2] == mseg[3] && mseg[2] != mseg[0] && mseg[4] != mseg[2] && mseg[6] != mseg[4];
+    #assert mseg[11] != mseg[0] && mseg[12] != mseg[11] && mseg[14] != mseg[12];
+    // Depth-2 leaves see root [0,1] and their own depth-1 sub-prefix, never depth-1/depth-2 siblings or Tree 2!
+    #assert pd_tree_qsa_allowed(16, 11, 0, 20, mpar[..], mtid[..]) && pd_tree_qsa_allowed(16, 0, 0, 20, mpar[..], mtid[..]);
+    #assert !pd_tree_qsa_allowed(16, 13, 0, 20, mpar[..], mtid[..]) && !pd_tree_qsa_allowed(16, 2, 0, 20, mpar[..], mtid[..]);
+    #assert !pd_tree_qsa_allowed(16, 8, 0, 20, mpar[..], mtid[..]);
+
+    // 1c. Multiple trees sharing the same root token (< min_shared_prefix), tie-breaking,
+    //     exact bin fill (len - mlen == rem), asymmetric first_sup, M[0]==1 root, and 2 bins!
+    //     bin_cap = 10, max_bins = 2, min_shared_prefix = 2:
+    //       t0: [10, 20, 30, 40] mask [0,0,0,1] -> Bin 0 slots [0..4] (tree 1, share_cap=2: 10,20)
+    //       t1: [10, 90, 80, 70] mask [0,0,0,1] -> only shares [10] (1 < 2) -> Bin 0 slots [4..8] (tree 2, share_cap=2: 10,90)
+    //       t2: [10, 90, 80, 60] mask [0,0,0,1] -> matches tree 2 (len 2 == min_shared_prefix), suffix 2 == rem 2 (EXACT BIN 0 FILL!) -> Bin 0 slots [8..10]
+    //       t3: [50, 51, 52, 53] mask [1,0,0,0] -> Bin 0 full, opens Bin 1 slots [10..14] (tree 3, M[0]==1 -> share_cap=-1, unshareable root!)
+    //       t4: [50, 51, 52, 54] mask [0,0,0,1] -> CANNOT share t3's root because M_t3[0]==1! Starts tree 4 in Bin 1 slots [14..18]!
+    //       t5: [50, 51, 52, 55] mask [0,0,0,1] -> shares [50,51] with tree 4 in Bin 1! Suffix [52,55] fits exact rem 2 -> Bin 1 slots [18..20]!
+    bpool := [24] s32.[
+        10, 20, 30, 40,
+        10, 90, 80, 70,
+        10, 90, 80, 60,
+        50, 51, 52, 53,
+        50, 51, 52, 54,
+        50, 51, 52, 55
+    ];
+    bmask := [24] u8.[
+        0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0, 1,
+        1, 0, 0, 0,
+        0, 0, 0, 1,
+        0, 0, 0, 1
+    ];
+    bdocs := [6] PdDocSpan.[
+        PdDocSpan.{token_off = 0, token_len = 4},
+        PdDocSpan.{token_off = 4, token_len = 4},
+        PdDocSpan.{token_off = 8, token_len = 4},
+        PdDocSpan.{token_off = 12, token_len = 4},
+        PdDocSpan.{token_off = 16, token_len = 4},
+        PdDocSpan.{token_off = 20, token_len = 4}
+    ];
+    btok: [20] s32; btgt: [20] s32; bpar: [20] int; bdep: [20] int;
+    bpos: [20] int; btid: [20] int; bseg: [20] int; brst: [20] bool;
+    rb := pd_pack_tree_sequences(bdocs[..], bpool[..], bmask[..], 10, 2, 2, 0,
+        btok[..], btgt[..], bpar[..], bdep[..], bpos[..], btid[..], bseg[..], brst[..]);
+    #assert rb.status == PdStatus.ok && rb.bins_used == 2 && rb.trees_used == 4;
+    #assert rb.raw_doc_tokens == 24 && rb.packed_tree_tokens == 20 && rb.shared_tokens_saved == 4 && rb.padding_tokens == 0;
+    #assert rb.supervised_tokens == 5;
+    // Bin 0: tree 1 [0..4], tree 2 [4..10] with t2 branching from bin-local slot 5!
+    #assert btid[0] == 1 && btid[4] == 2 && btid[8] == 2 && bpar[8] == 5 && btgt[8] == 60;
+    #assert brst[0] && brst[4] && !brst[8];
+    // Bin 1 (bin_start = 10): tree 3 [10..14] (unshareable root!), tree 4 [14..20] with t5 branching from bin-local slot 5 (global 15)!
+    #assert btid[10] == 3 && brst[10] && bpar[10] == -1 && bpar[11] == 0 && bseg[10] > 0;
+    #assert btid[14] == 4 && brst[14] && bpar[14] == -1 && bpar[15] == 4 && bpar[18] == 5 && btgt[18] == 55;
+    // Verify ancestor / QSA / conv_tap with non-zero bin_start = 10 on Bin 1!
+    #assert pd_tree_qsa_allowed(19, 14, 10, 20, bpar[..], btid[..]);
+    #assert pd_tree_qsa_allowed(19, 15, 10, 20, bpar[..], btid[..]);
+    #assert !pd_tree_qsa_allowed(19, 16, 10, 20, bpar[..], btid[..]); // sibling branch of tree 4
+    #assert !pd_tree_qsa_allowed(19, 10, 10, 20, bpar[..], btid[..]); // different tree 3
+    #assert !pd_tree_qsa_allowed(19, 4, 10, 20, bpar[..], btid[..]);  // out of bin (< bin_start)
+    #assert pd_tree_conv_tap_allowed(18, 1, 10, bpar[..], btid[..], tap_out[..]) && tap_out[0] == 15;
+    #assert pd_tree_conv_tap_allowed(18, 2, 10, bpar[..], btid[..], tap_out[..]) && tap_out[0] == 14;
+    #assert !pd_tree_conv_tap_allowed(18, 3, 10, bpar[..], btid[..], tap_out[..]);
+
+    // 1d. Tie-breaking between two equal-length matching trees (picks earlier tree 1, kills `>` -> `>=`),
+    //     asymmetric first_sup between two trajectories, and first-fit non-shared placement across bins!
+    //     min_shared_prefix = 2, bin_cap = 12, max_bins = 2:
+    //       u0: [1, 2, 3, 4]    mask [0,0,0,1] -> Bin 0 tree 1 [0..4] (share_cap=2: 1,2)
+    //       u1: [1, 2, 9, 8]    mask [0,0,0,1] -> shares [1,2] -> Bin 0 tree 1 [4..6]
+    //       u2: [7, 8, 9, 10, 11, 12, 13] mask [0,0,0,0,0,0,1] -> len 7 > rem 6 -> opens Bin 1 tree 2 [12..19]
+    //       u3: [1, 2, 5, 6]    mask [0,0,0,0] -> matches tree 1 in Bin 0 (len 2), fits rem 6 -> Bin 0 [6..8]
+    //       u4: [99, 98, 97]    mask [0,0,1]   -> no match, fits first-fit in Bin 0 rem 4! -> Bin 0 tree 3 [8..11]
+    tpool := [22] s32.[
+        1, 2, 3, 4,
+        1, 2, 9, 8,
+        7, 8, 9, 10, 11, 12, 13,
+        1, 2, 5, 6,
+        99, 98, 97
+    ];
+    tmask := [22] u8.[
+        0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0, 0, 0, 0, 1,
+        0, 0, 0, 0,
+        0, 0, 1
+    ];
+    tdocs := [5] PdDocSpan.[
+        PdDocSpan.{token_off = 0, token_len = 4},
+        PdDocSpan.{token_off = 4, token_len = 4},
+        PdDocSpan.{token_off = 8, token_len = 7},
+        PdDocSpan.{token_off = 15, token_len = 4},
+        PdDocSpan.{token_off = 19, token_len = 3}
+    ];
+    ttok: [24] s32; ttgt: [24] s32; tpar: [24] int; tdep: [24] int;
+    tpos: [24] int; ttid: [24] int; tseg: [24] int; trst: [24] bool;
+    rt := pd_pack_tree_sequences(tdocs[..], tpool[..], tmask[..], 12, 2, 2, 0,
+        ttok[..], ttgt[..], tpar[..], tdep[..], tpos[..], ttid[..], tseg[..], trst[..]);
+    #assert rt.status == PdStatus.ok && rt.bins_used == 2 && rt.trees_used == 3;
+    #assert ttid[8] == 3 && ttok[8] == 99 && ttid[12] == 2 && ttok[12] == 7;
+
+    // Equal-length prefix match tie-break across 2 bins:
+    //   Bin 0 has tree 1 [1, 2, 3, 4, 5] (used 5, rem 1), Bin 1 has tree 2 [1, 2, 6, 7] (used 4, rem 2).
+    //   Wait: if both have rem >= 2 (bin_cap = 8):
+    //   Doc 0: [1, 2, 3, 4, 5, 6] (len 6, rem 2) in Bin 0 (tree 1)
+    //   Doc 1: [1, 2, 7, 8, 9] (len 5, matches 2, suffix 3 > rem 2!) -> cannot fit Bin 0 -> opens Bin 1 (tree 2, used 5, rem 3)
+    //   Doc 2: [1, 2, 11, 12] (len 4, matches 2 in BOTH Bin 0 (rem 2) and Bin 1 (rem 3)!) -> tie-break picks Bin 0 (tree 1)!
+    tie_pool := [15] s32.[1, 2, 3, 4, 5, 6,  1, 2, 7, 8, 9,  1, 2, 11, 12];
+    tie_mask := [15] u8.[0, 0, 0, 1, 1, 1,  0, 0, 0, 1, 1,  0, 0, 0, 1];
+    tie_docs := [3] PdDocSpan.[
+        PdDocSpan.{token_off = 0, token_len = 6},
+        PdDocSpan.{token_off = 6, token_len = 5},
+        PdDocSpan.{token_off = 11, token_len = 4}
+    ];
+    rtie := pd_pack_tree_sequences(tie_docs[..], tie_pool[..], tie_mask[..], 8, 2, 2, 0,
+        toks[..], tgts[..], par[..], dep[..], pos[..], tid[..], seg[..], rst[..]);
+    #assert rtie.status == PdStatus.ok && rtie.bins_used == 2 && rtie.trees_used == 2;
+    #assert tid[6] == 1 && toks[6] == 11 && tid[13] == 0;
+
+    // Asymmetric first_sup: Doc A has first_sup=2 (share_cap=1), Doc B has first_sup=5 (share_cap=4),
+    // and vice versa: sharing MUST stop at 1 token in BOTH orders!
+    apool := [12] s32.[10, 20, 30, 40, 50, 60,  10, 20, 30, 40, 50, 70];
+    amask_ab := [12] u8.[0, 0, 1, 0, 0, 1,  0, 0, 0, 0, 0, 1];
+    amask_ba := [12] u8.[0, 0, 0, 0, 0, 1,  0, 0, 1, 0, 0, 1];
+    adocs := [2] PdDocSpan.[PdDocSpan.{token_off = 0, token_len = 6}, PdDocSpan.{token_off = 6, token_len = 6}];
+    rab := pd_pack_tree_sequences(adocs[..], apool[..], amask_ab[..], 16, 1, 1, 0,
+        toks[..], tgts[..], par[..], dep[..], pos[..], tid[..], seg[..], rst[..]);
+    #assert rab.status == PdStatus.ok && rab.shared_tokens_saved == 1 && rab.supervised_tokens == 3;
+    #assert tgts[1] == 30 && tgts[6] == -100 && tgts[9] == 70 && tgts[10] == -100;
+    rba := pd_pack_tree_sequences(adocs[..], apool[..], amask_ba[..], 16, 1, 1, 0,
+        toks[..], tgts[..], par[..], dep[..], pos[..], tid[..], seg[..], rst[..]);
+    #assert rba.status == PdStatus.ok && rba.shared_tokens_saved == 1 && rba.supervised_tokens == 3;
+    #assert tgts[4] == 60 && tgts[6] == 30 && tgts[9] == 70 && tgts[10] == -100;
+
+    // Non-root match guard & mismatched-root-token guard:
+    //   n0: [10, 20, 30, 40, 50] mask [0,0,0,0,1] (slots 0..2 shareable: 10, 20, 30)
+    //   n1: [20, 30, 99, 98]     mask [0,0,0,1]   (tok0=20 matches non-root slot 1! MUST NOT attach to non-root!)
+    //   n2: [88, 20, 30, 77]     mask [0,0,0,1]   (tok0=88 != 10, even though pos 1..2 match [20,30]! MUST NOT attach!)
+    npool := [13] s32.[10, 20, 30, 40, 50,  20, 30, 99, 98,  88, 20, 30, 77];
+    nmask := [13] u8.[0, 0, 0, 0, 1,  0, 0, 0, 1,  0, 0, 0, 1];
+    ndocs := [3] PdDocSpan.[
+        PdDocSpan.{token_off = 0, token_len = 5},
+        PdDocSpan.{token_off = 5, token_len = 4},
+        PdDocSpan.{token_off = 9, token_len = 4}
+    ];
+    rn := pd_pack_tree_sequences(ndocs[..], npool[..], nmask[..], 16, 1, 2, 0,
+        toks[..], tgts[..], par[..], dep[..], pos[..], tid[..], seg[..], rst[..]);
+    #assert rn.status == PdStatus.ok && rn.trees_used == 3 && rn.shared_tokens_saved == 0 && rn.packed_tree_tokens == 13;
+
+    // 1-token leaf fork at exact best_parent + 1 (unsupervised docs [10,20,30] and [10,20,40]):
+    lpool := [6] s32.[10, 20, 30,  10, 20, 40];
+    lmask := [6] u8.[0, 0, 0,  0, 0, 0];
+    ldocs := [2] PdDocSpan.[PdDocSpan.{token_off = 0, token_len = 3}, PdDocSpan.{token_off = 3, token_len = 3}];
+    rl := pd_pack_tree_sequences(ldocs[..], lpool[..], lmask[..], 8, 1, 2, 0,
+        toks[0..<8], tgts[0..<8], par[0..<8], dep[0..<8], pos[0..<8], tid[0..<8], seg[0..<8], rst[0..<8]);
+    #assert rl.status == PdStatus.ok && rl.trees_used == 1 && rl.shared_tokens_saved == 2 && rl.max_depth == 1;
+    #assert dep[0] == 0 && dep[1] == 0 && dep[2] == 1 && dep[3] == 1 && seg[2] != seg[1] && seg[3] != seg[2];
+}
+
+#forall "tree packing bit-exact GDN + 4-tap conv1d equivalence against standalone pd_gdn_isolated_scan across multi-branch and multi-bin layouts" seed: 0..<16 {
+    // 6 trajectories packed into 2 bins of bin_cap = 16:
+    //   Bin 0: Tree 1 = d0, d1, d2 sharing 3-token prefix [p0, p1, p2] (lens 6, 6, 5 -> 11 slots)
+    //          Tree 2 = d3 unrelated (len 4 -> 4 slots, total 15 slots + 1 pad)
+    //   Bin 1: Tree 3 = d4, d5 sharing 3-token prefix [q0, q1, q2] (lens 6, 5 -> 8 slots + 8 pad)
+    p0 := s32(100 + seed * 3);
+    p1 := s32(101 + seed * 3);
+    p2 := s32(102 + seed * 3);
+    q0 := s32(400 + seed * 5);
+    q1 := s32(401 + seed * 5);
+    q2 := s32(402 + seed * 5);
+
+    pool := [32] s32.[
+        p0, p1, p2, 10, s32(20 + seed), 21,           // d0: off 0, len 6
+        p0, p1, p2, 10, s32(30 + seed), 31,           // d1: off 6, len 6
+        p0, p1, p2, 10, s32(40 + seed),               // d2: off 12, len 5
+        700, 701, 702, s32(703 + seed),               // d3: off 17, len 4
+        q0, q1, q2, 50, s32(60 + seed), 61,           // d4: off 21, len 6
+        q0, q1, q2, 50, s32(70 + seed)                // d5: off 27, len 5
+    ];
+    mask := [32] u8.[
+        0, 0, 0, 0, 1, 1,
+        0, 0, 0, 0, 1, 1,
+        0, 0, 0, 0, 1,
+        0, 0, 1, 1,
+        0, 0, 0, 0, 1, 1,
+        0, 0, 0, 0, 1
+    ];
+    docs := [6] PdDocSpan.[
+        PdDocSpan.{token_off = 0, token_len = 6},
+        PdDocSpan.{token_off = 6, token_len = 6},
+        PdDocSpan.{token_off = 12, token_len = 5},
+        PdDocSpan.{token_off = 17, token_len = 4},
+        PdDocSpan.{token_off = 21, token_len = 6},
+        PdDocSpan.{token_off = 27, token_len = 5}
+    ];
+
+    toks: [32] s32; tgts: [32] s32; par: [32] int; dep: [32] int;
+    pos: [32] int; tid: [32] int; seg: [32] int; rst: [32] bool;
+    res := pd_pack_tree_sequences(docs[..], pool[..], mask[..], 16, 2, 2, 0,
+        toks[..], tgts[..], par[..], dep[..], pos[..], tid[..], seg[..], rst[..]);
+    #assert res.status == PdStatus.ok && res.bins_used == 2 && res.trees_used == 3;
+    #assert res.raw_doc_tokens == 32 && res.packed_tree_tokens == 23 && res.shared_tokens_saved == 9;
+
+    // Assign deterministic per-token input x and decay d as pure functions of (tok, pos),
+    // compute 4-tap causal conv1d drive using pd_tree_conv_tap_allowed, and run pd_tree_gdn_scan!
+    cw := [4] f64.[1.0, 0.5, -0.25, 0.125];
+    x_tree: [32] f64;
+    dec_tree: [32] f64;
+    drv_tree: [32] f64;
+    st_tree: [32] f64;
+    for s: 0..<32 {
+        if tid[s] > 0 {
+            x_tree[s] = f64(toks[s] % 97) * 0.25 + f64(pos[s] + 1) * 0.125;
+            dec_tree[s] = 0.7 + f64((pos[s] + seed) % 5) * 0.05;
+        } else {
+            x_tree[s] = 999.0;
+            dec_tree[s] = 0.99;
+        }
+    }
+    tap_slot: [1] int;
+    for b: 0..<2 {
+        bstart := b * 16;
+        for i: 0..<16 {
+            s := bstart + i;
+            csum: f64 = 0.0;
+            for tap: 0..<4 {
+                if pd_tree_conv_tap_allowed(s, tap, bstart, par[..], tid[..], tap_slot[..]) {
+                    csum += cw[tap] * x_tree[tap_slot[0]];
+                }
+            }
+            drv_tree[s] = csum;
+        }
+        #assert pd_tree_gdn_scan(bstart, 16, dec_tree[..], drv_tree[..], par[..], tid[..], st_tree[..]) == PdStatus.ok;
+    }
+    // Padding slots produce exact 0.0 GDN state.
+    #assert st_tree[15] == 0.0 && st_tree[24] == 0.0 && st_tree[31] == 0.0;
+
+    // Map each of the 6 trajectories to its exact (bin_start, leaf_slot) and compare
+    // every single position 0..<len bit-for-bit against standalone pd_gdn_isolated_scan!
+    leaf_bin := [6] int.[0, 0, 0, 0, 16, 16];
+    leaf_slot := [6] int.[5, 8, 10, 14, 21, 23];
+    for d: 0..<6 {
+        sp := docs[d];
+        dlen := sp.token_len;
+        bstart := leaf_bin[d];
+
+        // Reconstruct trajectory's root-to-leaf slot chain by walking parent pointers.
+        path: [8] int;
+        cur := leaf_slot[d];
+        for rev: 0..<dlen {
+            idx := dlen - 1 - rev;
+            path[idx] = cur;
+            if idx > 0 {
+                cur = bstart + par[cur];
+            }
+        }
+        #assert par[path[0]] == -1 && rst[path[0]];
+
+        x_solo: [8] f64;
+        dec_solo: [8] f64;
+        seg_solo: [8] int;
+        rst_solo: [8] bool;
+        y_solo: [8] f64;
+        fin_solo: [1] f64;
+        for k: 0..<dlen {
+            tk := pool[sp.token_off + k];
+            #assert toks[path[k]] == tk && pos[path[k]] == k;
+            x_solo[k] = f64(tk % 97) * 0.25 + f64(k + 1) * 0.125;
+            dec_solo[k] = 0.7 + f64((k + seed) % 5) * 0.05;
+            seg_solo[k] = 1;
+            rst_solo[k] = k == 0;
+        }
+        #assert pd_gdn_isolated_scan(x_solo[0..<dlen], dec_solo[0..<dlen], cw[..],
+            seg_solo[0..<dlen], rst_solo[0..<dlen], y_solo[0..<dlen], fin_solo[..]) == PdStatus.ok;
+
+        // Bit-exact GDN recurrence equivalence at every slot of every branch!
+        for k: 0..<dlen {
+            #assert st_tree[path[k]] == y_solo[k];
+            // Also verify ancestor QSA visibility along the trajectory's own path.
+            for j: 0..<dlen {
+                #assert pd_tree_qsa_allowed(path[k], path[j], bstart, bstart + 16, par[..], tid[..]) == (j <= k);
+            }
+        }
+    }
+}
+
+#test "tree packing fail-closed validation, corrupted parent/tree defense-in-depth, and boundary endpoints" {
+    pool := [6] s32.[10, 20, 30, 40, 50, 60];
+    mask := [6] u8.[0, 0, 1, 0, 0, 1];
+    d1 := [1] PdDocSpan.[PdDocSpan.{token_off = 0, token_len = 2}];
+    ot := [16] s32.[-7, -7, -7, -7, -7, -7, -7, -7, -7, -7, -7, -7, -7, -7, -7, -7];
+    tg: [16] s32; pr: [16] int; dp: [16] int; ps: [16] int; td: [16] int; sg: [16] int; rs: [16] bool;
+
+    // Minimal valid endpoints: bin_cap=2, max_bins=1, min_shared_prefix=1, token_len==bin_cap AND token_len==1!
+    rmin := pd_pack_tree_sequences(d1[..], pool[..], mask[..], 2, 1, 1, 0,
+        ot[0..<2], tg[0..<2], pr[0..<2], dp[0..<2], ps[0..<2], td[0..<2], sg[0..<2], rs[0..<2]);
+    #assert rmin.status == PdStatus.ok && rmin.bins_used == 1 && rmin.trees_used == 1 && rmin.max_depth == 0 && ot[0] == 10 && ot[1] == 20;
+    d_one := [1] PdDocSpan.[PdDocSpan.{token_off = 0, token_len = 1}];
+    rone := pd_pack_tree_sequences(d_one[..], pool[..], mask[..], 2, 1, 1, 99,
+        ot[0..<2], tg[0..<2], pr[0..<2], dp[0..<2], ps[0..<2], td[0..<2], sg[0..<2], rs[0..<2]);
+    #assert rone.status == PdStatus.ok && rone.packed_tree_tokens == 1 && rone.padding_tokens == 1 && rone.max_depth == 0 && ot[0] == 10 && ot[1] == 99 && sg[0] == 1;
+
+    // Exact max_bins == PD_MAX_BINS endpoint (with bin_cap = 2 -> 512 slots)
+    ot512: [512] s32; tg512: [512] s32; pr512: [512] int; dp512: [512] int;
+    ps512: [512] int; td512: [512] int; sg512: [512] int; rs512: [512] bool;
+    #assert pd_pack_tree_sequences(d1[..], pool[..], mask[..], 2, PD_MAX_BINS, 1, 0,
+        ot512[..], tg512[..], pr512[..], dp512[..], ps512[..], td512[..], sg512[..], rs512[..]).status == PdStatus.ok;
+
+    // Atomic Pass-1 shape/capacity/oversize refusals (ot[0] stays -7!)
+    ot[0] = -7;
+    #assert pd_pack_tree_sequences(d1[0..<0], pool[..], mask[..], 4, 2, 1, 0, ot[..], tg[..], pr[..], dp[..], ps[..], td[..], sg[..], rs[..]).status == PdStatus.shape;
+    #assert pd_pack_tree_sequences(d1[..], pool[..], mask[..], 1, 2, 1, 0, ot[..], tg[..], pr[..], dp[..], ps[..], td[..], sg[..], rs[..]).status == PdStatus.shape;
+    #assert pd_pack_tree_sequences(d1[..], pool[..], mask[..], PD_MAX_SEQ_CAP + 1, 1, 1, 0, ot[..], tg[..], pr[..], dp[..], ps[..], td[..], sg[..], rs[..]).status == PdStatus.shape;
+    #assert pd_pack_tree_sequences(d1[..], pool[..], mask[..], PD_MAX_SEQ_CAP, 1, 1, 0, ot[..], tg[..], pr[..], dp[..], ps[..], td[..], sg[..], rs[..]).status == PdStatus.capacity;
+    #assert pd_pack_tree_sequences(d1[..], pool[..], mask[..], 4, 0, 1, 0, ot[..], tg[..], pr[..], dp[..], ps[..], td[..], sg[..], rs[..]).status == PdStatus.shape;
+    #assert pd_pack_tree_sequences(d1[..], pool[..], mask[..], 4, PD_MAX_BINS + 1, 1, 0, ot[..], tg[..], pr[..], dp[..], ps[..], td[..], sg[..], rs[..]).status == PdStatus.shape;
+    #assert pd_pack_tree_sequences(d1[..], pool[..], mask[..], 4, 2, 0, 0, ot[..], tg[..], pr[..], dp[..], ps[..], td[..], sg[..], rs[..]).status == PdStatus.shape;
+    #assert pd_pack_tree_sequences(d1[..], pool[..], mask[0..<5], 4, 2, 1, 0, ot[..], tg[..], pr[..], dp[..], ps[..], td[..], sg[..], rs[..]).status == PdStatus.capacity;
+
+    // Output slice capacity guards (max_bins=2, bin_cap=4 -> out_need = 8; each tested at 7)
+    #assert pd_pack_tree_sequences(d1[..], pool[..], mask[..], 4, 2, 1, 0, ot[0..<7], tg[..], pr[..], dp[..], ps[..], td[..], sg[..], rs[..]).status == PdStatus.capacity;
+    #assert pd_pack_tree_sequences(d1[..], pool[..], mask[..], 4, 2, 1, 0, ot[..], tg[0..<7], pr[..], dp[..], ps[..], td[..], sg[..], rs[..]).status == PdStatus.capacity;
+    #assert pd_pack_tree_sequences(d1[..], pool[..], mask[..], 4, 2, 1, 0, ot[..], tg[..], pr[0..<7], dp[..], ps[..], td[..], sg[..], rs[..]).status == PdStatus.capacity;
+    #assert pd_pack_tree_sequences(d1[..], pool[..], mask[..], 4, 2, 1, 0, ot[..], tg[..], pr[..], dp[0..<7], ps[..], td[..], sg[..], rs[..]).status == PdStatus.capacity;
+    #assert pd_pack_tree_sequences(d1[..], pool[..], mask[..], 4, 2, 1, 0, ot[..], tg[..], pr[..], dp[..], ps[0..<7], td[..], sg[..], rs[..]).status == PdStatus.capacity;
+    #assert pd_pack_tree_sequences(d1[..], pool[..], mask[..], 4, 2, 1, 0, ot[..], tg[..], pr[..], dp[..], ps[..], td[0..<7], sg[..], rs[..]).status == PdStatus.capacity;
+    #assert pd_pack_tree_sequences(d1[..], pool[..], mask[..], 4, 2, 1, 0, ot[..], tg[..], pr[..], dp[..], ps[..], td[..], sg[0..<7], rs[..]).status == PdStatus.capacity;
+    #assert pd_pack_tree_sequences(d1[..], pool[..], mask[..], 4, 2, 1, 0, ot[..], tg[..], pr[..], dp[..], ps[..], td[..], sg[..], rs[0..<7]).status == PdStatus.capacity;
+
+    // Document span, oversize, and mask value validation
+    bad_d := [1] PdDocSpan.[PdDocSpan.{token_off = -1, token_len = 2}];
+    #assert pd_pack_tree_sequences(bad_d[..], pool[..], mask[..], 4, 2, 1, 0, ot[..], tg[..], pr[..], dp[..], ps[..], td[..], sg[..], rs[..]).status == PdStatus.shape;
+    bad_d[0] = PdDocSpan.{token_off = 0, token_len = 0};
+    #assert pd_pack_tree_sequences(bad_d[..], pool[..], mask[..], 4, 2, 1, 0, ot[..], tg[..], pr[..], dp[..], ps[..], td[..], sg[..], rs[..]).status == PdStatus.shape;
+    bad_d[0] = PdDocSpan.{token_off = 5, token_len = 2};
+    #assert pd_pack_tree_sequences(bad_d[..], pool[..], mask[..], 4, 2, 1, 0, ot[..], tg[..], pr[..], dp[..], ps[..], td[..], sg[..], rs[..]).status == PdStatus.shape;
+    bad_d[0] = PdDocSpan.{token_off = 0, token_len = 5};
+    #assert pd_pack_tree_sequences(bad_d[..], pool[..], mask[..], 4, 2, 1, 0, ot[..], tg[..], pr[..], dp[..], ps[..], td[..], sg[..], rs[..]).status == PdStatus.oversize_doc;
+    bad_m := [6] u8.[2, 0, 0, 0, 0, 0];
+    #assert pd_pack_tree_sequences(d1[..], pool[..], bad_m[..], 4, 2, 1, 0, ot[..], tg[..], pr[..], dp[..], ps[..], td[..], sg[..], rs[..]).status == PdStatus.shape;
+    #assert ot[0] == -7;
+
+    // Exact token_off + token_len == pool_n succeeds; exceeding max_bins during packing returns capacity!
+    end_d := [1] PdDocSpan.[PdDocSpan.{token_off = 4, token_len = 2}];
+    #assert pd_pack_tree_sequences(end_d[..], pool[..], mask[..], 4, 1, 1, 0, ot[..], tg[..], pr[..], dp[..], ps[..], td[..], sg[..], rs[..]).status == PdStatus.ok;
+    two_d := [2] PdDocSpan.[PdDocSpan.{token_off = 0, token_len = 3}, PdDocSpan.{token_off = 3, token_len = 3}];
+    #assert pd_pack_tree_sequences(two_d[..], pool[..], mask[..], 4, 1, 1, 0, ot[..], tg[..], pr[..], dp[..], ps[..], td[..], sg[..], rs[..]).status == PdStatus.capacity;
+
+    // pd_tree_is_ancestor & pd_tree_qsa_allowed bounds + corrupted topology defense-in-depth
+    // Bin [2..6]: local 0 (g=2) root, local 1 (g=3) parent 0, local 2 (g=4) self-loop parent 2, local 3 (g=5) cross-tree parent 1
+    c_par := [6] int.[-1, 0, -1, 0, 2, 1];
+    c_tid := [6] int.[1, 1, 1, 1, 1, 2];
+    #assert pd_tree_is_ancestor(3, 2, 2, 6, c_par[..], c_tid[..]);
+    #assert pd_tree_is_ancestor(3, 3, 2, 6, c_par[..], c_tid[..]);
+    #assert !pd_tree_is_ancestor(3, 2, 2, 6, c_par[..], c_tid[0..<5]); // mismatched slice lengths
+    #assert !pd_tree_is_ancestor(0, 0, -1, 6, c_par[..], c_tid[..]); // bin_start < 0
+    #assert !pd_tree_is_ancestor(2, 2, 2, 2, c_par[..], c_tid[..]);  // bin_end <= bin_start
+    #assert !pd_tree_is_ancestor(2, 2, 2, 7, c_par[..], c_tid[..]);  // bin_end > n
+    #assert !pd_tree_is_ancestor(1, 1, 2, 6, c_par[..], c_tid[..]);  // q_slot < bin_start
+    #assert !pd_tree_is_ancestor(6, 2, 2, 6, c_par[..], c_tid[..]);  // q_slot >= bin_end
+    #assert !pd_tree_is_ancestor(3, 1, 2, 6, c_par[..], c_tid[..]);  // k_slot < bin_start
+    #assert !pd_tree_is_ancestor(2, 3, 2, 6, c_par[..], c_tid[..]);  // k_slot > q_slot
+    #assert !pd_tree_is_ancestor(4, 2, 2, 6, c_par[..], c_tid[..]);  // self-loop parent == cur_local
+    // Corrupted cross-tree intermediate parent: g=5 (tid 2) -> g=3 (tid 1) -> g=2 (tid 2)!
+    c_tid_mid := [6] int.[1, 1, 2, 1, 1, 2];
+    #assert !pd_tree_is_ancestor(5, 2, 2, 6, c_par[..], c_tid_mid[..]);
+    // Corrupted early root parent == -1 before reaching k_slot, and negative tree_id:
+    c_par_brk := [6] int.[-1, 0, -1, -1, 1, 2];
+    c_tid_neg := [6] int.[-1, -1, 1, 1, 1, 1];
+    #assert !pd_tree_is_ancestor(3, 2, 2, 6, c_par_brk[..], c_tid_neg[..]);
+    #assert !pd_tree_is_ancestor(0, 0, 0, 2, c_par_brk[..], c_tid_neg[..]);
+    #assert !pd_tree_qsa_allowed(5, 2, 2, 6, c_par[..], c_tid_mid[..]);
+
+    // pd_tree_conv_tap_allowed bounds + corrupted topology + atomic output preservation
+    tap := [1] int.[-55];
+    #assert !pd_tree_conv_tap_allowed(3, 1, 2, c_par[..], c_tid[0..<5], tap[..]);
+    #assert !pd_tree_conv_tap_allowed(3, 1, -1, c_par[..], c_tid[..], tap[..]);
+    #assert !pd_tree_conv_tap_allowed(1, 0, 2, c_par[..], c_tid[..], tap[..]);
+    #assert !pd_tree_conv_tap_allowed(6, 0, 2, c_par[..], c_tid[..], tap[..]);
+    #assert !pd_tree_conv_tap_allowed(3, -1, 2, c_par[..], c_tid[..], tap[..]);
+    #assert !pd_tree_conv_tap_allowed(3, 0, 2, c_par[..], c_tid[..], tap[0..<0]);
+    #assert !pd_tree_conv_tap_allowed(0, 0, 0, c_par_brk[..], c_tid_neg[..], tap[..]);
+    #assert !pd_tree_conv_tap_allowed(4, 1, 2, c_par[..], c_tid[..], tap[..]);        // self-loop
+    #assert !pd_tree_conv_tap_allowed(5, 1, 2, c_par[..], c_tid_mid[..], tap[..]);    // cross-tree parent
+    #assert tap[0] == -55;
+    c_tid_zero := [6] int.[0, 0, 0, 1, 1, 1];
+    #assert !pd_tree_conv_tap_allowed(2, 0, 2, c_par[..], c_tid_zero[..], tap[..]) && tap[0] == -55;
+    #assert pd_tree_conv_tap_allowed(3, 1, 2, c_par[..], c_tid[..], tap[..]) && tap[0] == 2;
+
+    // pd_tree_gdn_scan bounds, atomic topology validation, negative/zero padding, and exact values
+    dec := [6] f64.[0.5, 0.5, 0.5, 0.5, 0.5, 0.5];
+    drv := [6] f64.[1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    st := [6] f64.[-9.0, -9.0, -9.0, -9.0, -9.0, -9.0];
+    g_par := [6] int.[-1, 0, -1, 0, 0, -1];
+    g_tid := [6] int.[1, 1, 1, 1, 1, -1]; // bin [2..6]: root at g=2, two children g=3,4 both parent=0, neg-pad at g=5
+    #assert pd_tree_gdn_scan(-1, 2, dec[..], drv[..], g_par[..], g_tid[..], st[..]) == PdStatus.shape;
+    #assert pd_tree_gdn_scan(2, 0, dec[..], drv[..], g_par[..], g_tid[..], st[..]) == PdStatus.shape;
+    #assert pd_tree_gdn_scan(2, 4, dec[0..<5], drv[..], g_par[..], g_tid[..], st[..]) == PdStatus.shape;
+    #assert pd_tree_gdn_scan(2, 4, dec[..], drv[0..<5], g_par[..], g_tid[..], st[..]) == PdStatus.shape;
+    #assert pd_tree_gdn_scan(2, 4, dec[..], drv[..], g_par[0..<5], g_tid[..], st[..]) == PdStatus.shape;
+    #assert pd_tree_gdn_scan(2, 4, dec[..], drv[..], g_par[..], g_tid[0..<5], st[..]) == PdStatus.shape;
+    #assert pd_tree_gdn_scan(2, 4, dec[..], drv[..], g_par[..], g_tid[..], st[0..<5]) == PdStatus.capacity;
+    // Corrupted parent topologies: p == -2, p == i (self-loop), cross-tree parent at p == 0
+    bad_p2 := [6] int.[-1, 0, -2, 0, 0, -1];
+    #assert pd_tree_gdn_scan(2, 4, dec[..], drv[..], bad_p2[..], g_tid[..], st[..]) == PdStatus.shape;
+    bad_ps := [6] int.[-1, 0, 0, 0, 0, -1];
+    #assert pd_tree_gdn_scan(2, 4, dec[..], drv[..], bad_ps[..], g_tid[..], st[..]) == PdStatus.shape;
+    bad_pt := [6] int.[1, 1, 1, 2, 1, 0];
+    #assert pd_tree_gdn_scan(2, 4, dec[..], drv[..], g_par[..], bad_pt[..], st[..]) == PdStatus.shape;
+    #assert st[2] == -9.0; // atomic refusal!
+
+    // Valid scan on bin [2..6] (exact length 4, bin_start=2, non-zero!)
+    #assert pd_tree_gdn_scan(2, 4, dec[..], drv[..], g_par[..], g_tid[..], st[..]) == PdStatus.ok;
+    // g=2 root: 3.0; g=3 (parent 0 -> g=2): 0.5*3.0 + 4.0 = 5.5; g=4 (parent 0 -> g=2): 0.5*3.0 + 5.0 = 6.5; g=5 (tid=-1): 0.0!
+    #assert st[0] == -9.0 && st[1] == -9.0;
+    #assert st[2] == 3.0 && st[3] == 5.5 && st[4] == 6.5 && st[5] == 0.0;
+    // Also verify bin_len == 1 with tree_id == 0 padding (ignoring non-root parent) -> 0.0!
+    g_tid0 := [1] int.[0];
+    g_par_pad := [1] int.[99];
+    #assert pd_tree_gdn_scan(0, 1, dec[0..<1], drv[0..<1], g_par_pad[..], g_tid0[..], st[0..<1]) == PdStatus.ok && st[0] == 0.0;
 }
