@@ -434,7 +434,7 @@ oda_lex_read_array :: (
     if jv_kind(v, arr_node) != JV_ARRAY { return 0; }
     n := 0;
     cur := v.nodes[arr_node].first;
-    s_txt:  [8192] u8;
+    s_txt:  [32768] u8;
     s_prm:  [8192] u8;
     s_repo: [256] u8;
     s_cmt:  [128] u8;
