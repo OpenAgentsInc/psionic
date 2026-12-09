@@ -1,5 +1,5 @@
 // Disaggregated async GSPO + TIS + OPSM + Keep Routing (R3) + MOPD sparse-KL
-// authority module (Issues #1184 P2 & #1185 P3):
+// + Halo P1.2 RL stability upgrades authority module (Issues #1184, #1185, #1218):
 //   1. gm_group_advantages      : Dr.GRPO / GSPO group reward shaping with
 //                                 unscorable dead-sandbox exclusion, strict
 //                                 correctness-gated <=0.10 tool-efficiency bonus,
@@ -16,6 +16,20 @@
 //                                 on-policy distillation over cached top-128 sparse
 //                                 teacher (token_id, logprob) tuples (768 B/tok)
 //                                 with explicit tail mass accounting.
+//   5. gm_mask_forced_close_tokens : Forced-reasoning-close masking that zeroes
+//                                 importance ratios on engine-injected close tokens
+//                                 (forced_close == true && behavior_logprob == 0.0)
+//                                 while preserving the token normalizer count.
+//   6. gm_evaluate_trust_region_breaker : Batch trust-region circuit breaker
+//                                 (skip_update_masked_frac) zeroing trajectory
+//                                 weights when masked trajectory or token fraction
+//                                 exceeds configured thresholds.
+//   7. gm_group_advantages_maxrl : MaxRL (arXiv:2602.02710) group advantage
+//                                 estimator A_i = (r_i - r_hat) / r_hat over
+//                                 non-negative scorable rewards.
+//   8. gm_score_center_token    : Score Centering (arXiv:2609.20807) over top-K
+//                                 rollout candidates with tail-ratio correction
+//                                 under none / TIS / MIS importance weighting.
 //
 // Checks:
 //   ./coax/bin/coax test psionic/lib/post-train/gspo-mopd.coax
@@ -50,6 +64,10 @@ GM_PROB_SUM_TOL             :: 1.0 / 1024.0;
 GM_PROB_FLOOR               :: 1.0e-12;
 GM_MAX_TEACHERS             :: 16;
 
+// Score Centering (arXiv:2609.20807) probability sum & tail-mass tolerances.
+GM_SC_PROB_SUM_TOL          :: 1.0e-6;
+GM_SC_TAIL_EPS              :: 1.0e-12;
+
 GmStatus :: enum u8 {
     ok;
     shape;
@@ -64,6 +82,7 @@ GmStatus :: enum u8 {
     token_out_of_range;
     duplicate_token;
     invalid_distribution;
+    invalid_arg;
 }
 
 GmRollout :: struct {
@@ -134,6 +153,51 @@ GmMopdResult :: struct {
     teacher_tail_mass: f64;
     student_top_mass: f64;
     student_tail_mass: f64;
+}
+
+GmForcedCloseReport :: struct {
+    status: GmStatus;
+    total_tokens: int;
+    forced_close_count: int;
+    forced_close_frac: f64;
+}
+
+GmBreakerConfig :: struct {
+    max_masked_traj_frac: f64;
+    max_masked_token_frac: f64;
+}
+
+GmBreakerReport :: struct {
+    status: GmStatus;
+    masked_traj_frac: f64;
+    masked_token_frac: f64;
+    breaker_tripped: bool;
+    active_trajs: int;
+    total_trajs: int;
+}
+
+GmScoreCenterWeight :: enum u8 {
+    none;
+    tis;
+    mis;
+}
+
+GmScoreCenterConfig :: struct {
+    weight_mode: GmScoreCenterWeight;
+    tis_clip_max: f64;
+    mis_low: f64;
+    mis_high: f64;
+}
+
+GmScoreCenterResult :: struct {
+    status: GmStatus;
+    sampled_weight: f64;
+    tail_ratio: f64;
+    alpha: f64;
+    sampler_head_mass: f64;
+    trainer_head_mass: f64;
+    surrogate_grad_sampled: f64;
+    active: bool;
 }
 
 gm_f64_finite :: (x: f64) -> bool #export_c #effects(all) {
@@ -725,6 +789,348 @@ gm_mopd_combine_teachers :: (
         loss = blended,
         teacher_top_mass = 1.0,
         student_top_mass = 1.0
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 5. Forced-Reasoning-Close Masking (Issue #1218)
+// ---------------------------------------------------------------------------
+
+// Zero importance ratios on engine-injected forced-close tokens
+// (`forced_close_flags[t] == true && behavior_logprobs[t] == 0.0`) while
+// preserving `total_tokens` as the sequence/token normalizer denominator.
+// Refuses empty/mismatched slices or non-finite inputs atomically without
+// mutating `token_ratios`.
+gm_mask_forced_close_tokens :: (
+    forced_close_flags: [] const bool,
+    behavior_logprobs: [] const f64,
+    token_ratios: [] f64
+) -> GmForcedCloseReport #export_c #effects(all) {
+    n := forced_close_flags.count;
+    if n < 1 || behavior_logprobs.count != n || token_ratios.count != n {
+        return GmForcedCloseReport.{status = GmStatus.shape};
+    }
+    for t: 0..<n {
+        if !gm_f64_finite(behavior_logprobs[t]) || !gm_f64_finite(token_ratios[t]) {
+            return GmForcedCloseReport.{status = GmStatus.invalid_arg};
+        }
+    }
+
+    forced_count := 0;
+    for t: 0..<n {
+        if forced_close_flags[t] && behavior_logprobs[t] == 0.0 {
+            token_ratios[t] = 0.0;
+            forced_count += 1;
+        }
+    }
+
+    return GmForcedCloseReport.{
+        status = GmStatus.ok,
+        total_tokens = n,
+        forced_close_count = forced_count,
+        forced_close_frac = f64(forced_count) / f64(n)
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 6. Trust-Region Batch Breaker (`skip_update_masked_frac`, Issue #1218)
+// ---------------------------------------------------------------------------
+
+// Evaluate batch-level trajectory & token masked fractions against configured
+// trust-region thresholds in (0.0, 1.0]. When either fraction strictly exceeds
+// its cap, trips the breaker, zeroes every `traj_weights[i]`, and reports
+// `active_trajs = 0`.
+gm_evaluate_trust_region_breaker :: (
+    cfg: GmBreakerConfig,
+    masked_trajs: int,
+    total_trajs: int,
+    masked_tokens: int,
+    total_tokens: int,
+    traj_weights: [] f64
+) -> GmBreakerReport #export_c #effects(all) {
+    if !gm_f64_finite(cfg.max_masked_traj_frac) ||
+       cfg.max_masked_traj_frac <= 0.0 || cfg.max_masked_traj_frac > 1.0 ||
+       !gm_f64_finite(cfg.max_masked_token_frac) ||
+       cfg.max_masked_token_frac <= 0.0 || cfg.max_masked_token_frac > 1.0 {
+        return GmBreakerReport.{status = GmStatus.invalid_arg};
+    }
+    if total_trajs < 1 || masked_trajs < 0 || masked_trajs > total_trajs ||
+       total_tokens < 1 || masked_tokens < 0 || masked_tokens > total_tokens ||
+       traj_weights.count != total_trajs {
+        return GmBreakerReport.{status = GmStatus.shape};
+    }
+    for i: 0..<total_trajs {
+        if !gm_f64_finite(traj_weights[i]) {
+            return GmBreakerReport.{status = GmStatus.invalid_arg};
+        }
+    }
+
+    traj_frac := f64(masked_trajs) / f64(total_trajs);
+    tok_frac := f64(masked_tokens) / f64(total_tokens);
+    if traj_frac > cfg.max_masked_traj_frac || tok_frac > cfg.max_masked_token_frac {
+        for i: 0..<total_trajs {
+            traj_weights[i] = 0.0;
+        }
+        return GmBreakerReport.{
+            status = GmStatus.ok,
+            masked_traj_frac = traj_frac,
+            masked_token_frac = tok_frac,
+            breaker_tripped = true,
+            active_trajs = 0,
+            total_trajs = total_trajs
+        };
+    }
+
+    return GmBreakerReport.{
+        status = GmStatus.ok,
+        masked_traj_frac = traj_frac,
+        masked_token_frac = tok_frac,
+        breaker_tripped = false,
+        active_trajs = total_trajs - masked_trajs,
+        total_trajs = total_trajs
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 7. MaxRL Advantage Estimator (arXiv:2602.02710, Issue #1218)
+// ---------------------------------------------------------------------------
+
+// Compute MaxRL group advantages A_i = (r_i - r_hat) / r_hat over scorable
+// trajectories with non-negative rewards:
+//   - PtVerdict.unscorable rollouts are excluded (`out_adv = 0`, `out_weights = 0`).
+//   - PtVerdict.rejected rollouts score 0.0; PtVerdict.admitted rollouts score
+//     1.0 when verified_pass == true else partial_test_score.
+//   - Fails closed with GmStatus.invalid_arg if any scorable rollout has a
+//     negative or non-finite reward (atomic: caller buffers left untouched).
+//   - Degenerate groups (r_hat == 0.0 or all valid rewards equal) zero all
+//     advantages/weights and return GmStatus.zero_variance_skipped with
+//     group_active = false.
+gm_group_advantages_maxrl :: (
+    rollouts: [] const GmRollout,
+    out_adv: [] f64,
+    out_weights: [] f64
+) -> GmGroupResult #export_c #effects(all) {
+    g := rollouts.count;
+    if g < 2 || g > GM_MAX_GROUP {
+        return GmGroupResult.{status = GmStatus.shape};
+    }
+    if out_adv.count < g || out_weights.count < g {
+        return GmGroupResult.{status = GmStatus.capacity};
+    }
+
+    staged_r: [GM_MAX_GROUP] f64;
+    staged_valid: [GM_MAX_GROUP] bool;
+    valid_count := 0;
+    unscorable_count := 0;
+    sum_r: f64 = 0.0;
+    first_r: f64 = 0.0;
+    has_diff := false;
+
+    for i: 0..<g {
+        ri := rollouts[i];
+        if ri.verdict == PtVerdict.unscorable {
+            unscorable_count += 1;
+        } else {
+            if !gm_f64_finite(ri.partial_test_score) || ri.partial_test_score < 0.0 {
+                return GmGroupResult.{status = GmStatus.invalid_arg};
+            }
+            r_val: f64 = 0.0;
+            if ri.verdict == PtVerdict.admitted {
+                r_val = ifx ri.verified_pass then 1.0 else ri.partial_test_score;
+            }
+            staged_r[i] = r_val;
+            staged_valid[i] = true;
+            if valid_count == 0 {
+                first_r = r_val;
+            } else if r_val != first_r {
+                has_diff = true;
+            }
+            sum_r += r_val;
+            valid_count += 1;
+        }
+    }
+
+    if valid_count == 0 {
+        for i: 0..<g {
+            out_adv[i] = 0.0;
+            out_weights[i] = 0.0;
+        }
+        return GmGroupResult.{
+            status = GmStatus.all_unscorable,
+            group_active = false,
+            valid_count = 0,
+            unscorable_count = unscorable_count,
+            mean_reward = 0.0,
+            std_reward = 0.0
+        };
+    }
+
+    mean_r := sum_r / f64(valid_count);
+    if !has_diff || mean_r == 0.0 {
+        for i: 0..<g {
+            out_adv[i] = 0.0;
+            out_weights[i] = 0.0;
+        }
+        return GmGroupResult.{
+            status = GmStatus.zero_variance_skipped,
+            group_active = false,
+            valid_count = valid_count,
+            unscorable_count = unscorable_count,
+            mean_reward = ifx !has_diff then first_r else 0.0,
+            std_reward = 0.0
+        };
+    }
+
+    var_sum: f64 = 0.0;
+    for i: 0..<g {
+        if staged_valid[i] {
+            d := staged_r[i] - mean_r;
+            var_sum += d * d;
+        }
+    }
+    std_r := sqrt(var_sum / f64(valid_count));
+
+    for i: 0..<g {
+        if staged_valid[i] {
+            out_adv[i] = (staged_r[i] - mean_r) / mean_r;
+            out_weights[i] = 1.0;
+        } else {
+            out_adv[i] = 0.0;
+            out_weights[i] = 0.0;
+        }
+    }
+
+    return GmGroupResult.{
+        status = GmStatus.ok,
+        group_active = true,
+        valid_count = valid_count,
+        unscorable_count = unscorable_count,
+        mean_reward = mean_r,
+        std_reward = std_r
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 8. Score Centering over Top-K Rollout Candidates (arXiv:2609.20807, #1218)
+// ---------------------------------------------------------------------------
+
+gm_score_center_weight_fn :: (cfg: GmScoreCenterConfig, r: f64) -> f64 #effects(all) {
+    if cfg.weight_mode == GmScoreCenterWeight.none {
+        return 1.0;
+    }
+    if cfg.weight_mode == GmScoreCenterWeight.tis {
+        if r > cfg.tis_clip_max { return cfg.tis_clip_max; } // mutant: equivalent (continuous at r == cfg.tis_clip_max)
+        return r;
+    }
+    if r >= cfg.mis_low && r <= cfg.mis_high {
+        return r;
+    }
+    return 0.0;
+}
+
+// Compute per-token Score Centering coefficients over K cached top-K candidate
+// log-probabilities under trainer (p) and sampler (q) policies:
+//   - H_p = sum_v exp(logp_trainer_cand[v]), H_q = sum_v exp(logp_sampler_cand[v])
+//   - Refuses mismatched lengths, non-finite logprobs, positive logprobs, or
+//     probability sums > 1.0 + 1e-6 atomically before mutating `out_cand_coeff`.
+//   - Tail ratio rho = (1 - H_q) / (1 - H_p) (or 1.0 if 1 - H_p <= 1e-12),
+//     alpha = rho * f(1 / rho) (or 0.0 if 1 - H_q <= 1e-12).
+//   - w_y = f(exp(logp_trainer_y - logp_sampler_y)), surrogate_grad_sampled = -w_y,
+//     and out_cand_coeff[v] = q_v * f(p_v / q_v) - alpha * p_v.
+gm_score_center_token :: (
+    cfg: GmScoreCenterConfig,
+    logp_trainer_y: f64,
+    logp_sampler_y: f64,
+    logp_trainer_cand: [] const f64,
+    logp_sampler_cand: [] const f64,
+    out_cand_coeff: [] f64
+) -> GmScoreCenterResult #export_c #effects(all) {
+    if cfg.weight_mode == GmScoreCenterWeight.tis {
+        if !gm_f64_finite(cfg.tis_clip_max) || cfg.tis_clip_max <= 0.0 {
+            return GmScoreCenterResult.{status = GmStatus.invalid_arg};
+        }
+    } else if cfg.weight_mode == GmScoreCenterWeight.mis {
+        if !gm_f64_finite(cfg.mis_low) || !gm_f64_finite(cfg.mis_high) ||
+           cfg.mis_low < 0.0 || cfg.mis_high < cfg.mis_low || cfg.mis_high <= 0.0 {
+            return GmScoreCenterResult.{status = GmStatus.invalid_arg};
+        }
+    }
+
+    if !gm_f64_finite(logp_trainer_y) || !gm_f64_finite(logp_sampler_y) {
+        return GmScoreCenterResult.{status = GmStatus.invalid_arg};
+    }
+    if logp_trainer_y > 0.0 || logp_sampler_y > 0.0 {
+        return GmScoreCenterResult.{status = GmStatus.invalid_distribution};
+    }
+
+    k := logp_trainer_cand.count;
+    if logp_sampler_cand.count != k || out_cand_coeff.count != k {
+        return GmScoreCenterResult.{status = GmStatus.shape};
+    }
+
+    h_p: f64 = 0.0;
+    h_q: f64 = 0.0;
+    for v: 0..<k {
+        lt := logp_trainer_cand[v];
+        ls := logp_sampler_cand[v];
+        if !gm_f64_finite(lt) || !gm_f64_finite(ls) {
+            return GmScoreCenterResult.{status = GmStatus.invalid_arg};
+        }
+        if lt > 0.0 || ls > 0.0 {
+            return GmScoreCenterResult.{status = GmStatus.invalid_distribution};
+        }
+        h_p += exp(lt);
+        h_q += exp(ls);
+    }
+
+    if h_p > 1.0 + GM_SC_PROB_SUM_TOL || h_q > 1.0 + GM_SC_PROB_SUM_TOL {
+        return GmScoreCenterResult.{status = GmStatus.invalid_distribution};
+    }
+
+    w_y := gm_score_center_weight_fn(cfg, exp(gm_clamp_log_ratio(logp_trainer_y - logp_sampler_y)));
+
+    if k == 0 {
+        return GmScoreCenterResult.{
+            status = GmStatus.ok,
+            sampled_weight = w_y,
+            tail_ratio = 1.0,
+            alpha = 0.0,
+            sampler_head_mass = 0.0,
+            trainer_head_mass = 0.0,
+            surrogate_grad_sampled = -w_y,
+            active = false
+        };
+    }
+
+    if h_p > 1.0 { h_p = 1.0; } // mutant: equivalent (continuous at h_p == 1.0)
+    if h_q > 1.0 { h_q = 1.0; } // mutant: equivalent (continuous at h_q == 1.0)
+    tail_p := 1.0 - h_p;
+    tail_q := 1.0 - h_q;
+
+    rho := ifx tail_p > GM_SC_TAIL_EPS then tail_q / tail_p else 1.0; // mutant: equivalent (1.0 - h_p is a multiple of 2^-53 so tail_p == 1.0e-12 is unreachable in IEEE-754 f64)
+    alpha: f64 = 0.0;
+    if tail_q > GM_SC_TAIL_EPS { // mutant: equivalent (1.0 - h_q is a multiple of 2^-53 so tail_q == 1.0e-12 is unreachable in IEEE-754 f64)
+        alpha = rho * gm_score_center_weight_fn(cfg, 1.0 / rho);
+    }
+
+    for v: 0..<k {
+        lt := logp_trainer_cand[v];
+        ls := logp_sampler_cand[v];
+        p_v := exp(lt);
+        q_v := exp(ls);
+        r_v := exp(gm_clamp_log_ratio(lt - ls));
+        out_cand_coeff[v] = q_v * gm_score_center_weight_fn(cfg, r_v) - alpha * p_v;
+    }
+
+    return GmScoreCenterResult.{
+        status = GmStatus.ok,
+        sampled_weight = w_y,
+        tail_ratio = rho,
+        alpha = alpha,
+        sampler_head_mass = h_q,
+        trainer_head_mass = h_p,
+        surrogate_grad_sampled = -w_y,
+        active = true
     };
 }
 
@@ -1515,4 +1921,466 @@ gm_mopd_combine_teachers :: (
     w_low := [2] f64.[0.49, 0.50]; w_high := [2] f64.[0.51, 0.50];
     #assert gm_mopd_combine_teachers(l_two[..], w_low[..]).status == GmStatus.invalid_distribution;
     #assert gm_mopd_combine_teachers(l_two[..], w_high[..]).status == GmStatus.invalid_distribution;
+}
+
+#forall "gm_mask_forced_close_tokens: zeroes ratios iff forced_close && logp == 0.0 while preserving denominator" flag_bits:0..<16,zero_bits:0..<16 {
+    flags: [4] bool;
+    behav: [4] f64;
+    ratios := [4] f64.[1.1, 0.9, 1.35, 0.75];
+    orig := ratios;
+    expected_count := 0;
+    for t: 0..<4 {
+        flags[t] = ((flag_bits >> t) & 1) == 1;
+        is_zero := ((zero_bits >> t) & 1) == 1;
+        behav[t] = ifx is_zero then 0.0 else -0.25 - 0.1 * f64(t);
+        if flags[t] && is_zero {
+            expected_count += 1;
+        }
+    }
+    rep := gm_mask_forced_close_tokens(flags[..], behav[..], ratios[..]);
+    #assert rep.status == GmStatus.ok && rep.total_tokens == 4 && rep.forced_close_count == expected_count;
+    #assert abs(rep.forced_close_frac - f64(expected_count) / 4.0) < 1.0e-15;
+    for t: 0..<4 {
+        if flags[t] && behav[t] == 0.0 {
+            #assert ratios[t] == 0.0;
+        } else {
+            #assert ratios[t] == orig[t];
+        }
+    }
+}
+
+#test "gm_mask_forced_close_tokens: exact zero-logprob predicate, denominator preservation, and atomic refusals" {
+    // Only (true, 0.0) and (true, -0.0) are zeroed; (true, -0.001), (true, +0.001), and (false, 0.0) stay untouched!
+    flags := [5] bool.[true, true, true, true, false];
+    behav := [5] f64.[0.0, -0.0, -0.001, 0.001, 0.0];
+    ratios := [5] f64.[1.2, 0.8, 1.5, 0.7, 1.1];
+    rep := gm_mask_forced_close_tokens(flags[..], behav[..], ratios[..]);
+    #assert rep.status == GmStatus.ok && rep.total_tokens == 5 && rep.forced_close_count == 2;
+    #assert abs(rep.forced_close_frac - 0.4) < 1.0e-15;
+    #assert ratios[0] == 0.0 && ratios[1] == 0.0 && ratios[2] == 1.5 && ratios[3] == 0.7 && ratios[4] == 1.1;
+
+    // Single-token boundary (n == 1)
+    f1 := [1] bool.[true];
+    b1 := [1] f64.[0.0];
+    r1 := [1] f64.[1.25];
+    rep1 := gm_mask_forced_close_tokens(f1[..], b1[..], r1[..]);
+    #assert rep1.status == GmStatus.ok && rep1.total_tokens == 1 && rep1.forced_close_count == 1 && rep1.forced_close_frac == 1.0 && r1[0] == 0.0;
+
+    // Refusals: empty, mismatched lengths, non-finite behav or ratios — must be atomic!
+    pos_inf := 1.0e308 * 10.0;
+    nan_val := pos_inf - pos_inf;
+    sent := [3] f64.[2.5, 3.5, 4.5];
+    f3 := [3] bool.[true, true, false];
+    b3 := [3] f64.[0.0, -0.5, 0.0];
+
+    #assert gm_mask_forced_close_tokens(f3[0..<0], b3[0..<0], sent[0..<0]).status == GmStatus.shape;
+    #assert gm_mask_forced_close_tokens(f3[..], b3[0..<2], sent[..]).status == GmStatus.shape;
+    #assert gm_mask_forced_close_tokens(f3[..], b3[..], sent[0..<2]).status == GmStatus.shape;
+    #assert gm_mask_forced_close_tokens(f3[0..<2], b3[..], sent[0..<2]).status == GmStatus.shape;
+
+    b_inf := [3] f64.[pos_inf, -0.5, 0.0];
+    #assert gm_mask_forced_close_tokens(f3[..], b_inf[..], sent[..]).status == GmStatus.invalid_arg;
+    b_nan := [3] f64.[0.0, nan_val, 0.0];
+    #assert gm_mask_forced_close_tokens(f3[..], b_nan[..], sent[..]).status == GmStatus.invalid_arg;
+    r_inf := [3] f64.[pos_inf, 3.5, 4.5];
+    #assert gm_mask_forced_close_tokens(f3[..], b3[..], r_inf[..]).status == GmStatus.invalid_arg;
+    r_inf1 := [3] f64.[2.5, pos_inf, 4.5];
+    #assert gm_mask_forced_close_tokens(f3[..], b3[..], r_inf1[..]).status == GmStatus.invalid_arg;
+
+    // Atomic refusal verified: sent[0] and r_inf1[0] were NOT zeroed despite f3[0]==true && b3[0]==0.0!
+    #assert sent[0] == 2.5 && sent[1] == 3.5 && sent[2] == 4.5 && r_inf1[0] == 2.5;
+}
+
+#forall "gm_evaluate_trust_region_breaker: trips iff masked traj or token frac strictly exceeds cap" m_tr:0..<5,m_tk:0..<5,c_idx:0..<3 {
+    caps := [3] f64.[0.25, 0.50, 1.0];
+    cfg := GmBreakerConfig.{
+        max_masked_traj_frac = caps[c_idx],
+        max_masked_token_frac = 0.50
+    };
+    w := [4] f64.[1.0, 0.5, 1.5, 2.0];
+    orig := w;
+    rep := gm_evaluate_trust_region_breaker(cfg, m_tr, 4, m_tk, 4, w[..]);
+    #assert rep.status == GmStatus.ok && rep.total_trajs == 4;
+    want_tf := f64(m_tr) / 4.0;
+    want_kf := f64(m_tk) / 4.0;
+    #assert abs(rep.masked_traj_frac - want_tf) < 1.0e-15 && abs(rep.masked_token_frac - want_kf) < 1.0e-15;
+
+    should_trip := want_tf > cfg.max_masked_traj_frac || want_kf > cfg.max_masked_token_frac;
+    #assert rep.breaker_tripped == should_trip;
+    if should_trip {
+        #assert rep.active_trajs == 0;
+        for i: 0..<4 { #assert w[i] == 0.0; }
+    } else {
+        #assert rep.active_trajs == 4 - m_tr;
+        for i: 0..<4 { #assert w[i] == orig[i]; }
+    }
+}
+
+#test "gm_evaluate_trust_region_breaker: strict boundaries, independent traj/token trips, and atomic refusals" {
+    cfg := GmBreakerConfig.{max_masked_traj_frac = 0.25, max_masked_token_frac = 0.50};
+
+    // Exact equality on BOTH thresholds (1/4 == 0.25, 50/100 == 0.50) does NOT trip!
+    w := [4] f64.[1.0, 2.0, 3.0, 4.0];
+    r_eq := gm_evaluate_trust_region_breaker(cfg, 1, 4, 50, 100, w[..]);
+    #assert r_eq.status == GmStatus.ok && !r_eq.breaker_tripped && r_eq.active_trajs == 3 && r_eq.total_trajs == 4;
+    #assert w[0] == 1.0 && w[1] == 2.0 && w[2] == 3.0 && w[3] == 4.0;
+
+    // Trip by traj fraction alone (2/4 = 0.50 > 0.25, tokens 0/100 = 0.0 <= 0.50)
+    r_tr := gm_evaluate_trust_region_breaker(cfg, 2, 4, 0, 100, w[..]);
+    #assert r_tr.status == GmStatus.ok && r_tr.breaker_tripped && r_tr.active_trajs == 0 && r_tr.masked_traj_frac == 0.50 && r_tr.masked_token_frac == 0.0;
+    for i: 0..<4 { #assert w[i] == 0.0; }
+
+    // Trip by token fraction alone (0/4 = 0.0 <= 0.25, tokens 51/100 = 0.51 > 0.50)
+    w = [4] f64.[1.0, 2.0, 3.0, 4.0];
+    r_tk := gm_evaluate_trust_region_breaker(cfg, 0, 4, 51, 100, w[..]);
+    #assert r_tk.status == GmStatus.ok && r_tk.breaker_tripped && r_tk.active_trajs == 0 && abs(r_tk.masked_token_frac - 0.51) < 1.0e-15;
+    for i: 0..<4 { #assert w[i] == 0.0; }
+
+    // Single trajectory & single token boundary (total == 1, cap == 1.0)
+    w1 := [1] f64.[1.0];
+    cfg1 := GmBreakerConfig.{max_masked_traj_frac = 1.0, max_masked_token_frac = 1.0};
+    r1 := gm_evaluate_trust_region_breaker(cfg1, 1, 1, 1, 1, w1[..]);
+    #assert r1.status == GmStatus.ok && !r1.breaker_tripped && r1.active_trajs == 0 && r1.total_trajs == 1 && w1[0] == 1.0;
+
+    // All refusal paths + atomic preservation of w!
+    pos_inf := 1.0e308 * 10.0;
+    w = [4] f64.[7.0, 8.0, 9.0, 10.0];
+    #assert gm_evaluate_trust_region_breaker(GmBreakerConfig.{max_masked_traj_frac = 0.0, max_masked_token_frac = 0.5}, 0, 4, 0, 4, w[..]).status == GmStatus.invalid_arg;
+    #assert gm_evaluate_trust_region_breaker(GmBreakerConfig.{max_masked_traj_frac = 1.01, max_masked_token_frac = 0.5}, 0, 4, 0, 4, w[..]).status == GmStatus.invalid_arg;
+    #assert gm_evaluate_trust_region_breaker(GmBreakerConfig.{max_masked_traj_frac = pos_inf, max_masked_token_frac = 0.5}, 0, 4, 0, 4, w[..]).status == GmStatus.invalid_arg;
+    #assert gm_evaluate_trust_region_breaker(GmBreakerConfig.{max_masked_traj_frac = 0.5, max_masked_token_frac = 0.0}, 0, 4, 0, 4, w[..]).status == GmStatus.invalid_arg;
+    #assert gm_evaluate_trust_region_breaker(GmBreakerConfig.{max_masked_traj_frac = 0.5, max_masked_token_frac = 1.01}, 0, 4, 0, 4, w[..]).status == GmStatus.invalid_arg;
+    #assert gm_evaluate_trust_region_breaker(GmBreakerConfig.{max_masked_traj_frac = 0.5, max_masked_token_frac = pos_inf}, 0, 4, 0, 4, w[..]).status == GmStatus.invalid_arg;
+
+    #assert gm_evaluate_trust_region_breaker(cfg, 0, 0, 0, 4, w[0..<0]).status == GmStatus.shape;
+    #assert gm_evaluate_trust_region_breaker(cfg, -1, 4, 0, 4, w[..]).status == GmStatus.shape;
+    #assert gm_evaluate_trust_region_breaker(cfg, 5, 4, 0, 4, w[..]).status == GmStatus.shape;
+    #assert gm_evaluate_trust_region_breaker(cfg, 0, 4, 0, 0, w[..]).status == GmStatus.shape;
+    #assert gm_evaluate_trust_region_breaker(cfg, 0, 4, -1, 4, w[..]).status == GmStatus.shape;
+    #assert gm_evaluate_trust_region_breaker(cfg, 0, 4, 5, 4, w[..]).status == GmStatus.shape;
+    #assert gm_evaluate_trust_region_breaker(cfg, 0, 4, 0, 4, w[0..<3]).status == GmStatus.shape;
+
+    w_inf0 := [4] f64.[pos_inf, 8.0, 9.0, 10.0];
+    #assert gm_evaluate_trust_region_breaker(cfg, 4, 4, 4, 4, w_inf0[..]).status == GmStatus.invalid_arg;
+    w_inf := [4] f64.[7.0, pos_inf, 9.0, 10.0];
+    #assert gm_evaluate_trust_region_breaker(cfg, 4, 4, 4, 4, w_inf[..]).status == GmStatus.invalid_arg;
+    #assert w_inf[0] == 7.0 && w[0] == 7.0 && w[3] == 10.0;
+}
+
+#forall "gm_group_advantages_maxrl: zero-sum, A_i >= -1, unscorable invariance, and degenerate group skip" mask_bits:0..<16,dead_extra:0..<3 {
+    grp: [6] GmRollout;
+    pass_cnt := 0;
+    for i: 0..<4 {
+        pass_i := ((mask_bits >> i) & 1) == 1;
+        if pass_i { pass_cnt += 1; }
+        grp[i] = GmRollout.{
+            verified_pass = pass_i,
+            partial_test_score = 0.0,
+            verdict = PtVerdict.admitted
+        };
+    }
+    for d: 0..<dead_extra {
+        grp[4 + d] = GmRollout.{
+            verified_pass = false,
+            partial_test_score = -5.0, // unscorable dead sandbox must be ignored, never poison valid group!
+            verdict = PtVerdict.unscorable
+        };
+    }
+    g_n := 4 + dead_extra;
+    adv: [6] f64;
+    wts: [6] f64;
+    res := gm_group_advantages_maxrl(grp[0..<g_n], adv[..], wts[..]);
+    #assert res.valid_count == 4 && res.unscorable_count == dead_extra;
+
+    for d: 0..<dead_extra {
+        #assert adv[4 + d] == 0.0 && wts[4 + d] == 0.0;
+    }
+
+    if mask_bits == 0 || mask_bits == 15 {
+        #assert res.status == GmStatus.zero_variance_skipped && !res.group_active && res.std_reward == 0.0;
+        #assert res.mean_reward == (ifx mask_bits == 0 then 0.0 else 1.0);
+        for i: 0..<g_n { #assert adv[i] == 0.0 && wts[i] == 0.0; }
+    } else {
+        #assert res.status == GmStatus.ok && res.group_active && res.std_reward > 0.0;
+        r_hat := f64(pass_cnt) / 4.0;
+        #assert abs(res.mean_reward - r_hat) < 1.0e-15;
+        sum_adv: f64 = 0.0;
+        for i: 0..<4 {
+            #assert wts[i] == 1.0 && adv[i] >= -1.0;
+            if grp[i].verified_pass {
+                #assert abs(adv[i] - (1.0 - r_hat) / r_hat) < 1.0e-12;
+            } else {
+                #assert abs(adv[i] + 1.0) < 1.0e-12;
+            }
+            sum_adv += adv[i];
+        }
+        #assert abs(sum_adv) < 1.0e-12;
+
+        // Unscorable invariance: bit-identical to dead_extra == 0!
+        adv0: [4] f64; wts0: [4] f64;
+        res0 := gm_group_advantages_maxrl(grp[0..<4], adv0[..], wts0[..]);
+        #assert res.mean_reward == res0.mean_reward && res.std_reward == res0.std_reward;
+        for i: 0..<4 { #assert adv[i] == adv0[i] && wts[i] == wts0[i]; }
+    }
+}
+
+#test "gm_group_advantages_maxrl: 1-in-16 (+15/-1) oracle, continuous non-negative rewards, rejected zeroing, and fail-closed refusals" {
+    // 1. Canonical 1-pass-in-16 MaxRL oracle (arXiv:2602.02710):
+    //    r_hat = 1/16 = 0.0625 -> pass gets A = (1 - 1/16)/(1/16) = +15.0, 15 fails get A = -1.0!
+    g16: [16] GmRollout;
+    for i: 0..<16 {
+        g16[i] = GmRollout.{verified_pass = (i == 3), verdict = PtVerdict.admitted};
+    }
+    a16: [16] f64; w16: [16] f64;
+    r16 := gm_group_advantages_maxrl(g16[..], a16[..], w16[..]);
+    #assert r16.status == GmStatus.ok && r16.group_active && r16.valid_count == 16 && r16.unscorable_count == 0;
+    #assert abs(r16.mean_reward - 0.0625) < 1.0e-15 && abs(r16.std_reward - sqrt(15.0 / 256.0)) < 1.0e-12;
+    for i: 0..<16 {
+        #assert w16[i] == 1.0;
+        if i == 3 {
+            #assert abs(a16[i] - 15.0) < 1.0e-12;
+        } else {
+            #assert abs(a16[i] + 1.0) < 1.0e-12;
+        }
+    }
+
+    // 2. Continuous non-negative partial rewards & scale invariance + rejected hygiene zeroing!
+    //    [0.25, 0.75, 0.0 (rejected despite verified_pass=true), unscorable]
+    //    Valid rewards = [0.25, 0.75, 0.0], mean = 1/3 -> A = [-0.25, +1.25, -1.0]
+    g_cont := [4] GmRollout.[
+        GmRollout.{verified_pass = false, partial_test_score = 0.25, verdict = PtVerdict.admitted},
+        GmRollout.{verified_pass = false, partial_test_score = 0.75, verdict = PtVerdict.admitted},
+        GmRollout.{verified_pass = true, partial_test_score = 1.0, verdict = PtVerdict.rejected},
+        GmRollout.{verified_pass = false, partial_test_score = 0.0, verdict = PtVerdict.unscorable}
+    ];
+    ac: [4] f64; wc: [4] f64;
+    ac[3] = 9.0; wc[3] = 9.0;
+    rc := gm_group_advantages_maxrl(g_cont[..], ac[..], wc[..]);
+    #assert rc.status == GmStatus.ok && rc.group_active && rc.valid_count == 3 && rc.unscorable_count == 1;
+    #assert abs(ac[0] + 0.25) < 1.0e-12 && abs(ac[1] - 1.25) < 1.0e-12 && abs(ac[2] + 1.0) < 1.0e-12 && ac[3] == 0.0;
+    #assert wc[0] == 1.0 && wc[1] == 1.0 && wc[2] == 1.0 && wc[3] == 0.0;
+
+    // 3. All-unscorable, single-valid-survivor, and subnormal mean underflow to 0.0!
+    g_dead := [2] GmRollout.[GmRollout.{verdict = PtVerdict.unscorable}, GmRollout.{verdict = PtVerdict.unscorable}];
+    a2 := [2] f64.[5.0, 5.0]; w2 := [2] f64.[5.0, 5.0];
+    r_dead := gm_group_advantages_maxrl(g_dead[..], a2[..], w2[..]);
+    #assert r_dead.status == GmStatus.all_unscorable && !r_dead.group_active && r_dead.valid_count == 0 && r_dead.unscorable_count == 2;
+    #assert a2[0] == 0.0 && a2[1] == 0.0 && w2[0] == 0.0 && w2[1] == 0.0;
+
+    g_one := [2] GmRollout.[GmRollout.{verified_pass = true, verdict = PtVerdict.admitted}, GmRollout.{verdict = PtVerdict.unscorable}];
+    a2 = [2] f64.[5.0, 5.0]; w2 = [2] f64.[5.0, 5.0];
+    r_one := gm_group_advantages_maxrl(g_one[..], a2[..], w2[..]);
+    #assert r_one.status == GmStatus.zero_variance_skipped && !r_one.group_active && r_one.valid_count == 1 && r_one.mean_reward == 1.0;
+    #assert a2[0] == 0.0 && w2[0] == 0.0;
+
+    // Subnormal reward where has_diff == true yet sum_r / 4.0 underflows to 0.0!
+    g_sub := [4] GmRollout.[
+        GmRollout.{verified_pass = false, partial_test_score = 5.0e-324, verdict = PtVerdict.admitted},
+        GmRollout.{verified_pass = false, partial_test_score = 0.0, verdict = PtVerdict.admitted},
+        GmRollout.{verified_pass = false, partial_test_score = 0.0, verdict = PtVerdict.admitted},
+        GmRollout.{verified_pass = false, partial_test_score = 0.0, verdict = PtVerdict.admitted}
+    ];
+    ac = [4] f64.[3.0, 3.0, 3.0, 3.0]; wc = [4] f64.[3.0, 3.0, 3.0, 3.0];
+    r_sub := gm_group_advantages_maxrl(g_sub[..], ac[..], wc[..]);
+    #assert r_sub.status == GmStatus.zero_variance_skipped && !r_sub.group_active && r_sub.mean_reward == 0.0;
+    for i: 0..<4 { #assert ac[i] == 0.0 && wc[i] == 0.0; }
+
+    // 4. Max group boundary (GM_MAX_GROUP = 64 ok, 65 shape), capacity, and fail-closed atomic refusals!
+    big_g: [65] GmRollout; big_a: [65] f64; big_w: [65] f64;
+    for i: 0..<65 {
+        big_g[i] = GmRollout.{verified_pass = (i == 0), verdict = PtVerdict.admitted};
+    }
+    #assert gm_group_advantages_maxrl(big_g[0..<GM_MAX_GROUP], big_a[..], big_w[..]).status == GmStatus.ok;
+    #assert abs(big_a[0] - 63.0) < 1.0e-12 && abs(big_a[1] + 1.0) < 1.0e-12;
+    #assert gm_group_advantages_maxrl(big_g[0..<65], big_a[..], big_w[..]).status == GmStatus.shape;
+    #assert gm_group_advantages_maxrl(big_g[0..<1], big_a[..], big_w[..]).status == GmStatus.shape;
+    #assert gm_group_advantages_maxrl(big_g[0..<2], big_a[0..<1], big_w[..]).status == GmStatus.capacity;
+    #assert gm_group_advantages_maxrl(big_g[0..<2], big_a[..], big_w[0..<1]).status == GmStatus.capacity;
+
+    pos_inf := 1.0e308 * 10.0;
+    nan_val := pos_inf - pos_inf;
+    a2 = [2] f64.[-42.0, -42.0]; w2 = [2] f64.[-42.0, -42.0];
+    g_neg := [2] GmRollout.[
+        GmRollout.{verified_pass = true, partial_test_score = 0.0, verdict = PtVerdict.admitted},
+        GmRollout.{verified_pass = false, partial_test_score = -0.001, verdict = PtVerdict.admitted}
+    ];
+    #assert gm_group_advantages_maxrl(g_neg[..], a2[..], w2[..]).status == GmStatus.invalid_arg;
+    g_inf := g_neg; g_inf[1].partial_test_score = pos_inf;
+    #assert gm_group_advantages_maxrl(g_inf[..], a2[..], w2[..]).status == GmStatus.invalid_arg;
+    g_nan := g_neg; g_nan[1].partial_test_score = nan_val;
+    #assert gm_group_advantages_maxrl(g_nan[..], a2[..], w2[..]).status == GmStatus.invalid_arg;
+    // Atomic refusal left caller buffers untouched!
+    #assert a2[0] == -42.0 && w2[0] == -42.0;
+}
+
+#forall "gm_score_center_token: full-vocab H==V yields identically zero expected gradient under q across all weight modes" p_idx:0..<3,q_idx:0..<3,m_idx:0..<3 {
+    // 3 full probability distributions over V = 4 tokens (sum == 1.0 exactly)
+    dists := [12] f64.[
+        0.50, 0.25, 0.15, 0.10,
+        0.20, 0.40, 0.30, 0.10,
+        0.70, 0.15, 0.10, 0.05
+    ];
+    cfgs := [3] GmScoreCenterConfig.[
+        GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.none},
+        GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.tis, tis_clip_max = 1.5},
+        GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.mis, mis_low = 0.6, mis_high = 1.8}
+    ];
+
+    lp_p: [4] f64;
+    lp_q: [4] f64;
+    for v: 0..<4 {
+        lp_p[v] = log(dists[p_idx * 4 + v]);
+        lp_q[v] = log(dists[q_idx * 4 + v]);
+    }
+    coeffs: [4] f64;
+    for y: 0..<4 {
+        res := gm_score_center_token(cfgs[m_idx], lp_p[y], lp_q[y], lp_p[..], lp_q[..], coeffs[..]);
+        #assert res.status == GmStatus.ok && res.active;
+        #assert res.alpha == 0.0 && res.tail_ratio == 1.0;
+        #assert abs(res.trainer_head_mass - 1.0) < 1.0e-12 && abs(res.sampler_head_mass - 1.0) < 1.0e-12;
+        #assert res.surrogate_grad_sampled == -res.sampled_weight;
+        // Exact Score Centering zero-bias invariant: E_{y~q}[w_y * e_y] - c == 0 for EVERY token y!
+        q_y := exp(lp_q[y]);
+        #assert q_y * res.sampled_weight - coeffs[y] == 0.0;
+        #assert q_y * res.surrogate_grad_sampled + coeffs[y] == 0.0;
+    }
+}
+
+#forall "gm_score_center_token: partial top-K tail-ratio correction matches analytical formula and vanishes on-policy" p_idx:0..<3,q_idx:0..<3,m_idx:0..<3 {
+    // Top-3 candidates with strictly positive residual tail mass in (0, 1)
+    heads := [9] f64.[
+        0.40, 0.25, 0.15, // H = 0.80, tail = 0.20
+        0.30, 0.20, 0.10, // H = 0.60, tail = 0.40
+        0.50, 0.25, 0.15  // H = 0.90, tail = 0.10
+    ];
+    cfgs := [3] GmScoreCenterConfig.[
+        GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.none},
+        GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.tis, tis_clip_max = 1.5},
+        GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.mis, mis_low = 0.5, mis_high = 2.0}
+    ];
+
+    lp_p: [3] f64;
+    lp_q: [3] f64;
+    for v: 0..<3 {
+        lp_p[v] = log(heads[p_idx * 3 + v]);
+        lp_q[v] = log(heads[q_idx * 3 + v]);
+    }
+    coeffs: [3] f64;
+    res := gm_score_center_token(cfgs[m_idx], lp_p[0], lp_q[0], lp_p[..], lp_q[..], coeffs[..]);
+    #assert res.status == GmStatus.ok && res.active;
+
+    tail_p := 1.0 - res.trainer_head_mass;
+    tail_q := 1.0 - res.sampler_head_mass;
+    want_rho := tail_q / tail_p;
+    #assert abs(res.tail_ratio - want_rho) < 1.0e-12;
+
+    if p_idx == q_idx {
+        // On-policy (p == q): rho == 1.0, alpha == f(1.0) == 1.0, and c_v == 0 identically!
+        #assert abs(res.tail_ratio - 1.0) < 1.0e-12 && abs(res.alpha - 1.0) < 1.0e-12;
+        for v: 0..<3 { #assert abs(coeffs[v]) < 1.0e-14; }
+    }
+}
+
+#test "gm_score_center_token: exact none/TIS/MIS oracles, tail edge regimes, empty-K fallback, and atomic refusals" {
+    // 1. Hand-derived partial-head oracle across none, TIS, and MIS:
+    //    p = [0.40, 0.20] -> H_p = 0.60, tail_p = 0.40
+    //    q = [0.20, 0.50] -> H_q = 0.70, tail_q = 0.30
+    //    r_0 = 2.0, r_1 = 0.4, rho = 0.30 / 0.40 = 0.75, 1/rho = 4/3 = 1.3333333333333333
+    lp_p := [2] f64.[log(0.40), log(0.20)];
+    lp_q := [2] f64.[log(0.20), log(0.50)];
+    c: [2] f64;
+
+    // 1a. none: f(r) = 1.0 -> w_y = 1.0, alpha = 0.75, c_0 = 0.20 - 0.75*0.40 = -0.10, c_1 = 0.50 - 0.75*0.20 = +0.35
+    r_none := gm_score_center_token(GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.none}, lp_p[0], lp_q[0], lp_p[..], lp_q[..], c[..]);
+    #assert r_none.status == GmStatus.ok && r_none.active && r_none.sampled_weight == 1.0 && r_none.surrogate_grad_sampled == -1.0;
+    #assert abs(r_none.tail_ratio - 0.75) < 1.0e-12 && abs(r_none.alpha - 0.75) < 1.0e-12;
+    #assert abs(c[0] + 0.10) < 1.0e-12 && abs(c[1] - 0.35) < 1.0e-12;
+
+    // 1b. TIS (clip = 1.2): f(2.0) = 1.2, f(0.4) = 0.4, f(4/3) = 1.2 -> alpha = 0.75 * 1.2 = 0.90
+    //     c_0 = 0.20 * 1.2 - 0.90 * 0.40 = -0.12, c_1 = 0.50 * 0.4 - 0.90 * 0.20 = +0.02
+    cfg_tis := GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.tis, tis_clip_max = 1.2};
+    r_tis := gm_score_center_token(cfg_tis, lp_p[0], lp_q[0], lp_p[..], lp_q[..], c[..]);
+    #assert r_tis.status == GmStatus.ok && abs(r_tis.sampled_weight - 1.2) < 1.0e-12 && abs(r_tis.surrogate_grad_sampled + 1.2) < 1.0e-12;
+    #assert abs(r_tis.alpha - 0.90) < 1.0e-12 && abs(c[0] + 0.12) < 1.0e-12 && abs(c[1] - 0.02) < 1.0e-12;
+
+    // 1c. Exact-IS limit via TIS (clip = 10.0): f(r) = r everywhere -> alpha = 1.0, c_0 = 0.0, c_1 = 0.0!
+    cfg_is := GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.tis, tis_clip_max = 10.0};
+    r_is := gm_score_center_token(cfg_is, lp_p[1], lp_q[1], lp_p[..], lp_q[..], c[..]);
+    #assert r_is.status == GmStatus.ok && abs(r_is.sampled_weight - 0.4) < 1.0e-12 && abs(r_is.alpha - 1.0) < 1.0e-12;
+    #assert abs(c[0]) < 1.0e-14 && abs(c[1]) < 1.0e-14;
+
+    // 1d. MIS ([0.5, 1.5]): r_0 = 2.0 -> 0.0, r_1 = 0.4 -> 0.0, 1/rho = 4/3 -> 4/3 -> alpha = 0.75 * 4/3 = 1.0
+    //     c_0 = 0 - 1.0 * 0.40 = -0.40, c_1 = 0 - 1.0 * 0.20 = -0.20
+    cfg_mis := GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.mis, mis_low = 0.5, mis_high = 1.5};
+    r_mis := gm_score_center_token(cfg_mis, lp_p[0], lp_q[0], lp_p[..], lp_q[..], c[..]);
+    #assert r_mis.status == GmStatus.ok && r_mis.sampled_weight == 0.0 && r_mis.surrogate_grad_sampled == 0.0;
+    #assert abs(r_mis.alpha - 1.0) < 1.0e-12 && abs(c[0] + 0.40) < 1.0e-12 && abs(c[1] + 0.20) < 1.0e-12;
+
+    // 1e. Exact MIS inclusive endpoints: r == mis_low (1.0), r == mis_high (1.0), and degenerate singleton mis_low == mis_high == 1.0!
+    cfg_mis_lo := GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.mis, mis_low = 1.0, mis_high = 2.0};
+    r_mlo := gm_score_center_token(cfg_mis_lo, -0.5, -0.5, lp_p[..], lp_q[..], c[..]);
+    #assert r_mlo.status == GmStatus.ok && r_mlo.sampled_weight == 1.0;
+    cfg_mis_hi := GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.mis, mis_low = 0.0, mis_high = 1.0};
+    r_mhi := gm_score_center_token(cfg_mis_hi, -0.5, -0.5, lp_p[..], lp_q[..], c[..]);
+    #assert r_mhi.status == GmStatus.ok && r_mhi.sampled_weight == 1.0;
+    cfg_mis_eq := GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.mis, mis_low = 1.0, mis_high = 1.0};
+    r_meq := gm_score_center_token(cfg_mis_eq, -0.5, -0.5, lp_p[..], lp_q[..], c[..]);
+    #assert r_meq.status == GmStatus.ok && r_meq.sampled_weight == 1.0;
+
+    // 2. Degenerate tail regimes:
+    // 2a. tail_p == 0 (H_p == 1.0), tail_q == 0.4 -> rho == 1.0 (not Inf!), alpha == f(1.0) == 1.0
+    lp_full := [2] f64.[log(0.60), log(0.40)];
+    lp_part := [2] f64.[log(0.30), log(0.30)];
+    r_tp0 := gm_score_center_token(GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.none}, lp_full[0], lp_part[0], lp_full[..], lp_part[..], c[..]);
+    #assert r_tp0.status == GmStatus.ok && r_tp0.tail_ratio == 1.0 && r_tp0.alpha == 1.0;
+
+    // 2b. tail_p == 0.4, tail_q == 0 (H_q == 1.0) -> rho == 0.0, alpha == 0.0 (no 1/0 NaN!)
+    r_tq0 := gm_score_center_token(GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.none}, lp_part[0], lp_full[0], lp_part[..], lp_full[..], c[..]);
+    #assert r_tq0.status == GmStatus.ok && r_tq0.tail_ratio == 0.0 && r_tq0.alpha == 0.0;
+
+    // 2c. Exact tolerance boundary H_p == 1.0 + 1e-6 and H_q == 1.0 + 1e-6: accepted and clamped to 1.0 cleanly!
+    lp_round := [2] f64.[0.0, log(GM_SC_PROB_SUM_TOL)]; // exp(0) + exp(log(1e-6)) == 1.0 + 1e-6 exactly!
+    r_rnd := gm_score_center_token(GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.none}, 0.0, 0.0, lp_round[..], lp_round[..], c[..]);
+    #assert r_rnd.status == GmStatus.ok && r_rnd.trainer_head_mass == 1.0 && r_rnd.sampler_head_mass == 1.0 && r_rnd.alpha == 0.0;
+
+    // 2d. Empty candidate set (k == 0) falls back cleanly to uncentered weight with active == false!
+    r_k0 := gm_score_center_token(cfg_tis, log(0.50), log(0.25), lp_p[0..<0], lp_q[0..<0], c[0..<0]);
+    #assert r_k0.status == GmStatus.ok && !r_k0.active && abs(r_k0.sampled_weight - 1.2) < 1.0e-12 && abs(r_k0.surrogate_grad_sampled + 1.2) < 1.0e-12;
+    #assert r_k0.tail_ratio == 1.0 && r_k0.alpha == 0.0 && r_k0.sampler_head_mass == 0.0 && r_k0.trainer_head_mass == 0.0;
+
+    // 3. All atomic refusal paths leaving `c` untouched!
+    pos_inf := 1.0e308 * 10.0;
+    c = [2] f64.[-99.0, -99.0];
+    #assert gm_score_center_token(GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.tis, tis_clip_max = 0.0}, -1.0, -1.0, lp_p[..], lp_q[..], c[..]).status == GmStatus.invalid_arg;
+    #assert gm_score_center_token(GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.tis, tis_clip_max = pos_inf}, -1.0, -1.0, lp_p[..], lp_q[..], c[..]).status == GmStatus.invalid_arg;
+    #assert gm_score_center_token(GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.mis, mis_low = -0.1, mis_high = 1.0}, -1.0, -1.0, lp_p[..], lp_q[..], c[..]).status == GmStatus.invalid_arg;
+    #assert gm_score_center_token(GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.mis, mis_low = 1.5, mis_high = 1.0}, -1.0, -1.0, lp_p[..], lp_q[..], c[..]).status == GmStatus.invalid_arg;
+    #assert gm_score_center_token(GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.mis, mis_low = 0.0, mis_high = 0.0}, -1.0, -1.0, lp_p[..], lp_q[..], c[..]).status == GmStatus.invalid_arg;
+    #assert gm_score_center_token(GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.mis, mis_low = pos_inf, mis_high = 1.0}, -1.0, -1.0, lp_p[..], lp_q[..], c[..]).status == GmStatus.invalid_arg;
+    #assert gm_score_center_token(GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.mis, mis_low = 0.5, mis_high = pos_inf}, -1.0, -1.0, lp_p[..], lp_q[..], c[..]).status == GmStatus.invalid_arg;
+
+    cfg_none := GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.none};
+    #assert gm_score_center_token(cfg_none, pos_inf, -1.0, lp_p[..], lp_q[..], c[..]).status == GmStatus.invalid_arg;
+    #assert gm_score_center_token(cfg_none, -1.0, pos_inf, lp_p[..], lp_q[..], c[..]).status == GmStatus.invalid_arg;
+    #assert gm_score_center_token(cfg_none, 0.001, -1.0, lp_p[..], lp_q[..], c[..]).status == GmStatus.invalid_distribution;
+    #assert gm_score_center_token(cfg_none, -1.0, 0.001, lp_p[..], lp_q[..], c[..]).status == GmStatus.invalid_distribution;
+
+    #assert gm_score_center_token(cfg_none, -1.0, -1.0, lp_p[..], lp_q[0..<1], c[..]).status == GmStatus.shape;
+    #assert gm_score_center_token(cfg_none, -1.0, -1.0, lp_p[..], lp_q[..], c[0..<1]).status == GmStatus.shape;
+
+    bad_inf := [2] f64.[-1.0, pos_inf];
+    #assert gm_score_center_token(cfg_none, -1.0, -1.0, bad_inf[..], lp_q[..], c[..]).status == GmStatus.invalid_arg;
+    #assert gm_score_center_token(cfg_none, -1.0, -1.0, lp_p[..], bad_inf[..], c[..]).status == GmStatus.invalid_arg;
+    bad_pos := [1] f64.[5.0e-7]; // exp(5e-7) <= 1.0 + 1e-6 so ONLY lt > 0 / ls > 0 check rejects it!
+    ok_one := [1] f64.[-0.5];
+    c1 := [1] f64.[-99.0];
+    #assert gm_score_center_token(cfg_none, -1.0, -1.0, bad_pos[..], ok_one[..], c1[..]).status == GmStatus.invalid_distribution;
+    #assert gm_score_center_token(cfg_none, -1.0, -1.0, ok_one[..], bad_pos[..], c1[..]).status == GmStatus.invalid_distribution;
+    #assert c1[0] == -99.0;
+
+    over_sum := [2] f64.[0.0, log(2.0e-6)]; // sum = 1.0 + 2e-6 > 1.0 + 1e-6!
+    #assert gm_score_center_token(cfg_none, -1.0, -1.0, over_sum[..], lp_q[..], c[..]).status == GmStatus.invalid_distribution;
+    #assert gm_score_center_token(cfg_none, -1.0, -1.0, lp_p[..], over_sum[..], c[..]).status == GmStatus.invalid_distribution;
+    // Atomic refusal left caller buffer untouched!
+    #assert c[0] == -99.0 && c[1] == -99.0;
 }
