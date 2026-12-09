@@ -3593,6 +3593,8 @@ tpu_qwen4_emit_bounded_ipo_step_module :: (out: [] u8, cfg: TpuQwen4TrainGraphCf
     tpu_w_tensor2(out, w[..], M, D, "f32"); tpu_w_str(out, w[..], ") -> (");
     tpu_w_tensor2(out, w[..], M, D, "bf16"); tpu_w_str(out, w[..], ", ");
     tpu_w_tensor2(out, w[..], M, D, "f32"); tpu_w_str(out, w[..], ")\n");
+    tpu_w_str(out, w[..], "    %h_res = stablehlo.add %gdn_y, %qsa_y : ");
+    tpu_w_tensor2(out, w[..], M, D, "bf16"); tpu_w_str(out, w[..], "\n");
 
     ab_sz := RA * D;
     tpu_w_str(out, w[..], "    %la_1d = \"stablehlo.slice\"(%dense_master) {limit_indices = array<i64: ");
@@ -3611,7 +3613,7 @@ tpu_qwen4_emit_bounded_ipo_step_module :: (out: [] u8, cfg: TpuQwen4TrainGraphCf
     tpu_w_tensor1(out, w[..], ab_sz, "f32"); tpu_w_str(out, w[..], ") -> ");
     tpu_w_tensor2(out, w[..], D, RA, "f32"); tpu_w_str(out, w[..], "\n");
 
-    tpu_w_str(out, w[..], "    %h_att, %dx_f0, %da_f0, %db_f0 = func.call @qwen4_attn_only_lora_fwd_bwd(%qsa_y, %la_att, %lb_att, %z_dd) : (");
+    tpu_w_str(out, w[..], "    %h_att, %dx_f0, %da_f0, %db_f0 = func.call @qwen4_attn_only_lora_fwd_bwd(%h_res, %la_att, %lb_att, %z_dd) : (");
     tpu_w_tensor2(out, w[..], M, D, "bf16"); tpu_w_str(out, w[..], ", ");
     tpu_w_tensor2(out, w[..], RA, D, "f32"); tpu_w_str(out, w[..], ", ");
     tpu_w_tensor2(out, w[..], D, RA, "f32"); tpu_w_str(out, w[..], ", ");
@@ -3655,7 +3657,7 @@ tpu_qwen4_emit_bounded_ipo_step_module :: (out: [] u8, cfg: TpuQwen4TrainGraphCf
         tpu_w_tensor2(out, w[..], M, D, "f32"); tpu_w_str(out, w[..], ")\n");
     }
 
-    tpu_w_str(out, w[..], "    %y_bwd, %dx_bwd, %d_la, %d_lb = func.call @qwen4_attn_only_lora_fwd_bwd(%qsa_y, %la_att, %lb_att, %dh_top) : (");
+    tpu_w_str(out, w[..], "    %y_bwd, %dx_bwd, %d_la, %d_lb = func.call @qwen4_attn_only_lora_fwd_bwd(%h_res, %la_att, %lb_att, %dh_top) : (");
     tpu_w_tensor2(out, w[..], M, D, "bf16"); tpu_w_str(out, w[..], ", ");
     tpu_w_tensor2(out, w[..], RA, D, "f32"); tpu_w_str(out, w[..], ", ");
     tpu_w_tensor2(out, w[..], D, RA, "f32"); tpu_w_str(out, w[..], ", ");

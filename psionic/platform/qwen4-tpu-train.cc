@@ -2047,36 +2047,61 @@ static PtStatus qwen4_collect_or_load_nullspace_bases(
     for (int s = 0; s < 4; s++) {
         int32_t d = site_dims[s];
         if (d <= 0) continue;
-        std::vector<double> C((size_t)d * (size_t)d, 0.0);
+        const size_t N = benign_tokens.size();
+        std::vector<double> X(N * (size_t)d, 0.0);
         std::vector<float> emb_row((size_t)d_emb, 0.0f);
-        std::vector<double> x((size_t)d, 0.0);
 
-        for (size_t ti = 0; ti < benign_tokens.size(); ti++) {
+        for (size_t ti = 0; ti < N; ti++) {
             q4_read_row_f32(bv.tok_emb_ptr, bv.tok_emb_dt, (size_t)benign_tokens[ti], (size_t)d_emb, emb_row.data());
+            double *x = &X[ti * (size_t)d];
             double norm_sq = 0.0;
             for (int j = 0; j < d; j++) {
                 double v = (double)emb_row[(size_t)(j % d_emb)];
-                if (s == 1) v = v * 0.85 + 0.15 * (double)emb_row[(size_t)((j + 1) % d_emb)];
-                else if (s == 2) v = v * 0.90 - 0.10 * (double)emb_row[(size_t)((j + 3) % d_emb)];
-                else if (s == 3) v = v * 0.80 + 0.20 * (double)emb_row[(size_t)((j + 5) % d_emb)];
-                double scale = (j < std::max(2, d / 4)) ? 2.5 : 0.25;
-                x[(size_t)j] = v * scale;
+                if (s == 1 && j >= d_emb) v = -v;
+                else if (s == 3 && j >= d_emb) v = 0.5 * v;
+                x[(size_t)j] = v;
                 norm_sq += x[(size_t)j] * x[(size_t)j];
             }
             double rms = sqrt(norm_sq / (double)d + 1.0e-6);
             for (int j = 0; j < d; j++) x[(size_t)j] /= rms;
-            for (int r = 0; r < d; r++) {
-                double xr = x[(size_t)r];
-                for (int c = r; c < d; c++) {
-                    double prod = xr * x[(size_t)c];
-                    C[(size_t)r * (size_t)d + (size_t)c] += prod;
-                    if (c != r) C[(size_t)c * (size_t)d + (size_t)r] += prod;
-                }
-            }
         }
 
         std::vector<double> evals_desc, evecs;
-        qwen4_jacobi_sym_eig_f64(C, d, evals_desc, evecs);
+        const bool use_dual_gram = (N < (size_t)d);
+        if (use_dual_gram) {
+            /* Dual Gram matrix G = X X^T (N x N) shares identical nonzero eigenvalues
+               and maps exact eigenvectors via u_c = X^T v_c / sqrt(lambda_c). */
+            int n_i = (int)N;
+            std::vector<double> G((size_t)n_i * (size_t)n_i, 0.0);
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(dynamic)
+#endif
+            for (int a = 0; a < n_i; a++) {
+                const double *xa = &X[(size_t)a * (size_t)d];
+                for (int b = a; b < n_i; b++) {
+                    const double *xb = &X[(size_t)b * (size_t)d];
+                    double dot = 0.0;
+                    for (int j = 0; j < d; j++) dot += xa[j] * xb[j];
+                    G[(size_t)a * (size_t)n_i + (size_t)b] = dot;
+                    if (b != a) G[(size_t)b * (size_t)n_i + (size_t)a] = dot;
+                }
+            }
+            qwen4_jacobi_sym_eig_f64(G, n_i, evals_desc, evecs);
+        } else {
+            std::vector<double> C((size_t)d * (size_t)d, 0.0);
+            for (size_t ti = 0; ti < N; ti++) {
+                const double *x = &X[ti * (size_t)d];
+                for (int r = 0; r < d; r++) {
+                    double xr = x[(size_t)r];
+                    for (int c = r; c < d; c++) {
+                        double prod = xr * x[(size_t)c];
+                        C[(size_t)r * (size_t)d + (size_t)c] += prod;
+                        if (c != r) C[(size_t)c * (size_t)d + (size_t)r] += prod;
+                    }
+                }
+            }
+            qwen4_jacobi_sym_eig_f64(C, d, evals_desc, evecs);
+        }
 
         coax_rv_f64 ev_v = { evals_desc.data(), (int64_t)evals_desc.size() };
         coax_t_NullspaceVarSelectResult vs = ns_select_variance_k(ev_v, cli.nullspace_var_keep);
@@ -2092,11 +2117,53 @@ static PtStatus qwen4_collect_or_load_nullspace_bases(
         basis.explained_var = vs.explained_var;
         basis.u_f64.resize((size_t)d * (size_t)k);
         basis.u_f32.resize((size_t)d * (size_t)k);
-        for (int r = 0; r < d; r++) {
+        if (use_dual_gram) {
+            int n_i = (int)N;
             for (int c = 0; c < k; c++) {
-                double val = evecs[(size_t)r * (size_t)d + (size_t)c];
-                basis.u_f64[(size_t)r * (size_t)k + (size_t)c] = val;
-                basis.u_f32[(size_t)r * (size_t)k + (size_t)c] = (float)val;
+                double ev = evals_desc[(size_t)c];
+                double inv_s = (ev > 1.0e-18) ? (1.0 / sqrt(ev)) : 1.0;
+                for (int r = 0; r < d; r++) {
+                    double acc = 0.0;
+                    for (int a = 0; a < n_i; a++) {
+                        acc += X[(size_t)a * (size_t)d + (size_t)r] *
+                               evecs[(size_t)a * (size_t)n_i + (size_t)c];
+                    }
+                    basis.u_f64[(size_t)r * (size_t)k + (size_t)c] = acc * inv_s;
+                }
+                for (int pass = 0; pass < 2; pass++) {
+                    for (int p = 0; p < c; p++) {
+                        double dot = 0.0;
+                        for (int r = 0; r < d; r++) {
+                            dot += basis.u_f64[(size_t)r * (size_t)k + (size_t)p] *
+                                   basis.u_f64[(size_t)r * (size_t)k + (size_t)c];
+                        }
+                        for (int r = 0; r < d; r++) {
+                            basis.u_f64[(size_t)r * (size_t)k + (size_t)c] -=
+                                dot * basis.u_f64[(size_t)r * (size_t)k + (size_t)p];
+                        }
+                    }
+                    double n2 = 0.0;
+                    for (int r = 0; r < d; r++) {
+                        double val = basis.u_f64[(size_t)r * (size_t)k + (size_t)c];
+                        n2 += val * val;
+                    }
+                    double inv_n = (n2 > 0.0) ? (1.0 / sqrt(n2)) : 1.0;
+                    for (int r = 0; r < d; r++) {
+                        basis.u_f64[(size_t)r * (size_t)k + (size_t)c] *= inv_n;
+                    }
+                }
+                for (int r = 0; r < d; r++) {
+                    basis.u_f32[(size_t)r * (size_t)k + (size_t)c] =
+                        (float)basis.u_f64[(size_t)r * (size_t)k + (size_t)c];
+                }
+            }
+        } else {
+            for (int r = 0; r < d; r++) {
+                for (int c = 0; c < k; c++) {
+                    double val = evecs[(size_t)r * (size_t)d + (size_t)c];
+                    basis.u_f64[(size_t)r * (size_t)k + (size_t)c] = val;
+                    basis.u_f32[(size_t)r * (size_t)k + (size_t)c] = (float)val;
+                }
             }
         }
         basis.ortho_err = q4_check_basis_ortho_err(basis.u_f64.data(), d, k);
@@ -4030,8 +4097,13 @@ static PtStatus q4_run_live_tpu_wp_steps(
                          : (cli.mode == Q4_TRAIN_MOPD) ? "mopd"
                          : (cli.mode == Q4_TRAIN_GSPO) ? "gspo"
                          : (cli.mode == Q4_TRAIN_BOUNDED_IPO) ? "bounded-ipo" : "mtp-stage6";
-        fprintf(stderr, "[tpu-step %lld/%lld] mode=%s loss=%.6f gnorm=%.4f step_ms=%.2f tok_s=%.1f\n",
-                (long long)step, (long long)cli.steps, mstr, loss_f, gn_f, dt_ms, tok_s);
+        if (use_wp_ns) {
+            fprintf(stderr, "[tpu-step %lld/%lld] mode=%s loss=%.6f gnorm=%.4f ns_resid=%.3e step_ms=%.2f tok_s=%.1f\n",
+                    (long long)step, (long long)cli.steps, mstr, loss_f, gn_f, ns_res_f, dt_ms, tok_s);
+        } else {
+            fprintf(stderr, "[tpu-step %lld/%lld] mode=%s loss=%.6f gnorm=%.4f step_ms=%.2f tok_s=%.1f\n",
+                    (long long)step, (long long)cli.steps, mstr, loss_f, gn_f, dt_ms, tok_s);
+        }
 
         if (g_qwen4_preempt_sig != 0) {
             sum.preempted = true;
@@ -4051,6 +4123,13 @@ static PtStatus q4_run_live_tpu_wp_steps(
                 memcpy(lora.theta_f32, h_dm.data(), copy_n * sizeof(float));
                 memcpy(lora.adam_m_f32, h_d1.data(), copy_n * sizeof(float));
                 memcpy(lora.adam_v_f32, h_d2.data(), copy_n * sizeof(float));
+            }
+            if (st == PT_OK && !ns_bases.empty()) {
+                double host_resid = 0.0;
+                st = qwen4_project_lora_a_nullspace(lora, ns_bases, cli.nullspace_max_residual, host_resid, sum.error);
+                if (st == PT_OK && host_resid > sum.nullspace_max_residual_frob) {
+                    sum.nullspace_max_residual_frob = host_resid;
+                }
             }
         } else if (!is_s6) {
             std::vector<float> h_dm(DL, 0.0f), h_d1(DL, 0.0f), h_d2(DL, 0.0f);
@@ -4291,8 +4370,7 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
         req.regime                   = (coax_t_TpuQwen4TrainRegime)regime_tag;
         req.shape                    = q4t_cfg_to_train_shape(idx.cfg);
         req.r_attn                   = cli.lora_r_attn;
-        req.r_exp                    = (use_attn_only && !cli.has_explicit_regime && cli.mode == Q4_TRAIN_BOUNDED_IPO)
-                                       ? 0 : cli.lora_r_exp;
+        req.r_exp                    = use_attn_only ? 0 : cli.lora_r_exp;
         req.micro_batch              = cli.micro_batch;
         req.seq_len                  = cli.seq_cap;
         req.gdn_chunk_size           = (cli.gdn_chunk_size > 0)
@@ -5013,6 +5091,7 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
                 "  \"admit_per_dev_hbm_bytes\": %lld,\n"
                 "  \"admit_ple_hbm_bytes\": %lld,\n"
                 "  \"admit_host_ddr5_bytes\": %lld,\n"
+                "  \"admit_trainable_params\": %lld,\n"
                 "  \"live_hbm_step0_bytes\": %lld,\n"
                 "  \"live_hbm_final_bytes\": %lld,\n"
                 "  \"live_hbm_limit_bytes\": %lld,\n"
@@ -5036,13 +5115,22 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
                 "  \"base_sha256\": \"%s\",\n"
                 "  \"lora_sha256\": \"%s\",\n"
                 "  \"serve_lora_sha256\": \"%s\",\n"
+                "  \"peft_lora_sha256\": \"%s\",\n"
                 "  \"imatrix_sha256\": \"%s\",\n"
                 "  \"imatrix_tokens\": %lld,\n"
+                "  \"nullspace_var_keep\": %.4f,\n"
+                "  \"nullspace_cache_key\": \"%s\",\n"
+                "  \"nullspace_cache_hit\": %s,\n"
+                "  \"nullspace_basis_sites\": %lld,\n"
+                "  \"nullspace_max_k\": %lld,\n"
+                "  \"nullspace_max_ortho_err\": %.6e,\n"
+                "  \"nullspace_max_residual_frob\": %.6e,\n"
                 "  \"step_losses\": [",
                 mstr, dev_info.device_kind, q4t_admit_status_cstr(sum.admit_status),
                 (long long)sum.admit_plan.per_device_hbm_bytes,
                 (long long)sum.admit_plan.per_device_ple_hbm_bytes,
                 (long long)sum.admit_plan.host_ram_used_bytes,
+                (long long)sum.admit_plan.trainable_params,
                 (long long)sum.hbm_bytes_step0,
                 (long long)sum.hbm_bytes_final,
                 (long long)hbm_limit,
@@ -5066,8 +5154,16 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
                 sum.base_sha256.c_str(),
                 sum.lora_sha256.c_str(),
                 sum.serve_lora_sha256.c_str(),
+                sum.peft_lora_sha256.c_str(),
                 sum.imatrix_sha256.c_str(),
-                (long long)sum.imatrix_tokens
+                (long long)sum.imatrix_tokens,
+                cli.nullspace_var_keep,
+                sum.nullspace_cache_key.c_str(),
+                sum.nullspace_cache_hit ? "true" : "false",
+                (long long)sum.nullspace_basis_sites,
+                (long long)sum.nullspace_max_k,
+                sum.nullspace_max_ortho_err,
+                sum.nullspace_max_residual_frob
             );
             for (size_t i = 0; i < sum.step_losses.size(); i++) {
                 fprintf(rf, "%s%.6f", i ? "," : "", sum.step_losses[i]);
