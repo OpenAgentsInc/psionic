@@ -16,6 +16,7 @@
 #include "inkling-engine.h"
 #include "json-schema.h"
 #include "psionic-serve-security.h"
+#include "psionic-tensor-manifest.h"
 #ifdef INKLING_HAS_BATCH_SCHEDULER
 #include "batch-scheduler.h"
 #endif
@@ -5588,6 +5589,10 @@ int main(int argc, char **argv) {
     const char *gguf = NULL;
     const char *metal = NULL;
     const char *lora = getenv("INK_LORA");
+    const char *verify_signer = getenv("PSIONIC_VERIFY_SIGNER");
+    const char *verify_pq_signer = getenv("PSIONIC_VERIFY_PQ_SIGNER");
+    const char *manifest_path = NULL;
+    const char *lora_manifest_path = NULL;
     const char *model_id = getenv("INK_MODEL_ID");
     const char *host = "127.0.0.1";
     const char *allow_host = NULL;
@@ -5615,6 +5620,10 @@ int main(int argc, char **argv) {
         if ((!strcmp(argv[i], "--model") || !strcmp(argv[i], "-m")) && i + 1 < argc) gguf = argv[++i];
         else if ((!strcmp(argv[i], "--kernels") || !strcmp(argv[i], "--metal")) && i + 1 < argc) metal = argv[++i];
         else if (!strcmp(argv[i], "--lora") && i + 1 < argc) lora = argv[++i];
+        else if (!strcmp(argv[i], "--verify-signer") && i + 1 < argc) verify_signer = argv[++i];
+        else if (!strcmp(argv[i], "--verify-pq-signer") && i + 1 < argc) verify_pq_signer = argv[++i];
+        else if (!strcmp(argv[i], "--manifest") && i + 1 < argc) manifest_path = argv[++i];
+        else if (!strcmp(argv[i], "--lora-manifest") && i + 1 < argc) lora_manifest_path = argv[++i];
         else if (!strcmp(argv[i], "--model-id") && i + 1 < argc) model_id = argv[++i];
         else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
         else if (!strcmp(argv[i], "--allow-host") && i + 1 < argc) allow_host = argv[++i];
@@ -5644,11 +5653,47 @@ int main(int argc, char **argv) {
     if (!metal) metal = default_kernels(argv[0], kernels_beside, sizeof kernels_beside);
     if (!gguf || !metal) {
         fprintf(stderr, "usage: %s --probe-hw\n"
-                        "       %s --model PATH.gguf [--lora PATH.gguf] [--model-id NAME] [--kernels PATH] [--host 127.0.0.1] [--port 18794] [--ctx 32768] [--idle-exit-s 0] [--allow-docker-host] [--max-body-mb 4]\n"
+                        "       %s --model PATH.gguf [--lora PATH.gguf] [--verify-signer PUBKEY_HEX] [--verify-pq-signer ALG:PUBKEY_HEX] [--manifest PATH.psig] [--lora-manifest PATH.psig] [--model-id NAME] [--kernels PATH] [--host 127.0.0.1] [--port 18794] [--ctx 32768] [--idle-exit-s 0] [--allow-docker-host] [--max-body-mb 4]\n"
                         "  --probe-hw print hardware capability JSON to stdout and exit 0.\n"
                         "  --kernels  the engine's kernels: inkling-kernels.metal, inkling-kernels-cuda.ptxb, or inkling-kernels-cuda.cu (--metal is the same option).\n"
                         "             Default: that file in this program's directory.\n", argv[0], argv[0]);
         return 2;
+    }
+
+    /* Fail-closed signed per-tensor manifest verification BEFORE any mmap or Metal/CUDA upload. */
+    if (verify_signer && verify_signer[0]) {
+        uint8_t pq_alg = PSIONIC_TM_ALG_NONE;
+        const char *pq_pk_hex = NULL;
+        if (verify_pq_signer && verify_pq_signer[0]) {
+            if (psionic_tm_parse_pq_spec(verify_pq_signer, &pq_alg, &pq_pk_hex) != 0) {
+                fprintf(stderr, "[psionic-inkling-serve] invalid --verify-pq-signer '%s' (expected <alg>:<pubkey_hex>)\n",
+                        verify_pq_signer);
+                return 2;
+            }
+        }
+        PsionicTmVerifyInfo tm_info;
+        char tm_err[512] = {0};
+        if (psionic_tm_verify_model_file(gguf, manifest_path, verify_signer, pq_alg, pq_pk_hex,
+                                         &tm_info, tm_err, sizeof tm_err) != 0) {
+            fprintf(stderr, "[psionic-inkling-serve] REFUSED model '%s' (--verify-signer fail-closed): %s\n",
+                    gguf, tm_err[0] ? tm_err : "manifest verification failed");
+            return 1;
+        }
+        fprintf(stderr, "[psionic-inkling-serve] verified signed manifest (%s, %" PRId64 " tensors, root=%s)\n",
+                tm_info.used_embedded ? "embedded-gguf" : "detached-psig",
+                tm_info.tensor_count, tm_info.manifest_root_hex);
+        if (lora && lora[0]) {
+            PsionicTmVerifyInfo lora_info;
+            if (psionic_tm_verify_model_file(lora, lora_manifest_path, verify_signer, pq_alg, pq_pk_hex,
+                                             &lora_info, tm_err, sizeof tm_err) != 0) {
+                fprintf(stderr, "[psionic-inkling-serve] REFUSED --lora '%s' (--verify-signer fail-closed): %s\n",
+                        lora, tm_err[0] ? tm_err : "LoRA manifest verification failed");
+                return 1;
+            }
+            fprintf(stderr, "[psionic-inkling-serve] verified signed LoRA manifest (%s, %" PRId64 " tensors, root=%s)\n",
+                    lora_info.used_embedded ? "embedded-gguf" : "detached-psig",
+                    lora_info.tensor_count, lora_info.manifest_root_hex);
+        }
     }
 
     if (sock_start() != 0) { fprintf(stderr, "[psionic-inkling-serve] cannot start sockets\n"); return 1; }

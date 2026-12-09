@@ -47,9 +47,15 @@ coax_pkg=(--pkg "coax=$coax_lib")
 out="${1:-$repo/psionic/build}"
 mkdir -p "$out/obj"
 
+ink_bundle="$out/obj/inkling-coax-bundle.coax"
+cat > "$ink_bundle" <<EOF
+#load "$repo/psionic/lib/inkling/json-schema.coax";
+#load "$repo/psionic/lib/tensor-manifest-pq.coax";
+EOF
+
 pids=()
 "$coax" metal-compute "$repo/psionic/lib/inkling/kernels.coax" "${coax_pkg[@]}" --release > "$out/inkling-kernels.metal" & pids+=($!)
-"$coax" c "$repo/psionic/lib/inkling/json-schema.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/json-schema.h" > "$out/obj/json-schema.c" & pids+=($!)
+"$coax" c "$ink_bundle" "${coax_pkg[@]}" --release --library --header "$out/obj/json-schema.h" > "$out/obj/json-schema.c" & pids+=($!)
 "$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
@@ -66,7 +72,7 @@ if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
   fi
 fi
 
-cflags=(-mmacosx-version-min=14.0 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -I"$here" -I"$out/obj")
+cflags=(-mmacosx-version-min=14.0 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -DPSIONIC_TM_HAS_PQ=1 -I"$here" -I"$out/obj")
 pids=()
 /usr/bin/clang -fobjc-arc -mmacosx-version-min=14.0 -O2 -I"$here" -c "$here/metal-host.m" -o "$out/obj/metal-host.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/inkling-gguf.c" -o "$out/obj/inkling-gguf.o" & pids+=($!)

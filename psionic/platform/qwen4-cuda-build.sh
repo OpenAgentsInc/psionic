@@ -440,13 +440,14 @@ else
 #load "$repo/psionic/lib/vision-cache.coax";
 #load "$repo/psionic/lib/oaci-kem.coax";
 #load "$repo/psionic/lib/oaci-sign.coax";
+#load "$repo/psionic/lib/tensor-manifest-pq.coax";
 EOF
 
   "$coax" c "$bundle_src" "${coax_pkg[@]}" --release --library --header "$out/obj/qwen4-coax-bundle.h" > "$out/obj/qwen4-coax-bundle.c"
   "$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c"
 fi
 
-cflags=(-std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -DQWEN4_HAS_COAX_BUNDLE=1 -DQWEN4_HAS_BATCH_SCHEDULER=1 -DPSIONIC_HAS_OACI_COAX=1 -I"$here" -I"$out/obj")
+cflags=(-std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -DQWEN4_HAS_COAX_BUNDLE=1 -DQWEN4_HAS_BATCH_SCHEDULER=1 -DPSIONIC_HAS_OACI_COAX=1 -DPSIONIC_TM_HAS_PQ=1 -I"$here" -I"$out/obj")
 if [ "$target" = windows ]; then
   cc="${CC:-x86_64-w64-mingw32-gcc}"
   exe=.exe

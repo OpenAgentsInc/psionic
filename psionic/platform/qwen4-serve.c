@@ -16,6 +16,7 @@
 #include "qwen4-engine.h"
 #include "qwen4-coax-bundle.h"
 #include "psionic-serve-security.h"
+#include "psionic-tensor-manifest.h"
 #ifdef QWEN4_HAS_BATCH_SCHEDULER
 #include "batch-scheduler.h"
 #endif
@@ -787,6 +788,12 @@ typedef struct {
     const char           *prefix_snapshot_load;
     Qwen4WorkspaceDrafter ws_drafter;
     char                  weights_sha256[65];
+    int                   manifest_verified;
+    char                  manifest_root_hex[65];
+    uint8_t               manifest_root32[32];
+    int                   lora_manifest_verified;
+    char                  lora_manifest_root_hex[65];
+    uint8_t               lora_manifest_root32[32];
     char                  template_sha256[65];
     char                  thinking_control[32];
     int                   supports_tools;
@@ -2480,6 +2487,18 @@ static void handle_props(ServerState *sv, int fd) {
     buf_add_json_str(&b, sv->model_id, strlen(sv->model_id));
     buf_adds(&b, ",\"architecture\":\"qwen4exp\",\"weights_sha256\":");
     buf_add_json_str(&b, sv->weights_sha256, strlen(sv->weights_sha256));
+    buf_adds(&b, ",\"manifest_root\":");
+    if (sv->manifest_verified && sv->manifest_root_hex[0]) {
+        buf_add_json_str(&b, sv->manifest_root_hex, strlen(sv->manifest_root_hex));
+    } else {
+        buf_adds(&b, "null");
+    }
+    buf_adds(&b, ",\"lora_manifest_root\":");
+    if (sv->lora_manifest_verified && sv->lora_manifest_root_hex[0]) {
+        buf_add_json_str(&b, sv->lora_manifest_root_hex, strlen(sv->lora_manifest_root_hex));
+    } else {
+        buf_adds(&b, "null");
+    }
     buf_adds(&b, ",\"active_lora_id\":");
     if (lora_id) buf_add_json_str(&b, lora_id, strlen(lora_id));
     else buf_adds(&b, "null");
@@ -5545,9 +5564,21 @@ static void handle_oaci_keys(ServerState *sv, int fd) {
     buf_add_json_str(&b, sig_b64, strlen(sig_b64));
     buf_adds(&b, ",\"model_merkle_root\":");
     buf_add_json_str(&b, mmr_hex, 64u);
+    buf_adds(&b, ",\"manifest_root\":");
+    if (sv->manifest_verified && sv->manifest_root_hex[0]) {
+        buf_add_json_str(&b, sv->manifest_root_hex, 64u);
+    } else {
+        buf_adds(&b, "null");
+    }
     buf_adds(&b, ",\"lora_sha256\":");
     if (sv->oaci.cfg.has_loaded_lora) {
         buf_add_json_str(&b, lora_hex, 64u);
+    } else {
+        buf_adds(&b, "null");
+    }
+    buf_adds(&b, ",\"lora_manifest_root\":");
+    if (sv->lora_manifest_verified && sv->lora_manifest_root_hex[0]) {
+        buf_add_json_str(&b, sv->lora_manifest_root_hex, 64u);
     } else {
         buf_adds(&b, "null");
     }
@@ -6578,6 +6609,10 @@ int main(int argc, char **argv) {
     const char *dflash_dir = NULL;
     const char *mmproj_path = NULL;
     const char *lora_path = NULL;
+    const char *verify_signer = getenv("PSIONIC_VERIFY_SIGNER");
+    const char *verify_pq_signer = getenv("PSIONIC_VERIFY_PQ_SIGNER");
+    const char *manifest_path = NULL;
+    const char *lora_manifest_path = NULL;
     const char *chat_tpl_path = NULL;
     const char *qualify_json_path = NULL;
     const char *inspect_gguf_path = NULL;
@@ -6625,6 +6660,10 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--no-dflash") == 0) no_dflash = 1;
         else if (strcmp(argv[i], "--mmproj") == 0 && i + 1 < argc) mmproj_path = argv[++i];
         else if (strcmp(argv[i], "--lora") == 0 && i + 1 < argc) lora_path = argv[++i];
+        else if (strcmp(argv[i], "--verify-signer") == 0 && i + 1 < argc) verify_signer = argv[++i];
+        else if (strcmp(argv[i], "--verify-pq-signer") == 0 && i + 1 < argc) verify_pq_signer = argv[++i];
+        else if (strcmp(argv[i], "--manifest") == 0 && i + 1 < argc) manifest_path = argv[++i];
+        else if (strcmp(argv[i], "--lora-manifest") == 0 && i + 1 < argc) lora_manifest_path = argv[++i];
         else if (strcmp(argv[i], "--chat-template-file") == 0 && i + 1 < argc) chat_tpl_path = argv[++i];
         else if (strcmp(argv[i], "--qualify-json") == 0 && i + 1 < argc) qualify_json_path = argv[++i];
         else if (strcmp(argv[i], "--inspect-gguf") == 0 && i + 1 < argc) inspect_gguf_path = argv[++i];
@@ -6661,6 +6700,7 @@ int main(int argc, char **argv) {
         else {
             fprintf(stderr, "Usage: %s --model <path.gguf> [--kernels <qwen4-kernels.{metal,ptxb,cu}>] [--mtp <mtp.gguf>] "
                             "[--mmproj <mmproj.gguf>] [--vision-cache-mb <512>] [--lora <adapter.{gguf,safetensors}>] [--chat-template-file <path.jinja>] "
+                            "[--verify-signer <ed25519_pubkey_hex>] [--verify-pq-signer <alg>:<pubkey_hex>] [--manifest <file.psig>] [--lora-manifest <file.psig>] "
                             "[--qualify-json <out.json>] [--inspect-gguf <path.gguf>] [--host 127.0.0.1] [--port 8091] "
                             "[--allow-host <host>] [--allow-origin <origin>] [--zdr] [--cache-ttl-sec <N>] "
                             "[--encrypt-disk-cache] [--cache-master-key-file <path>] "
@@ -6799,6 +6839,44 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    /* Fail-closed signed per-tensor manifest verification BEFORE any mmap or Metal/CUDA upload. */
+    PsionicTmVerifyInfo model_tm_info;
+    PsionicTmVerifyInfo lora_tm_info;
+    memset(&model_tm_info, 0, sizeof(model_tm_info));
+    memset(&lora_tm_info, 0, sizeof(lora_tm_info));
+    if (verify_signer && verify_signer[0]) {
+        uint8_t pq_alg = PSIONIC_TM_ALG_NONE;
+        const char *pq_pk_hex = NULL;
+        if (verify_pq_signer && verify_pq_signer[0]) {
+            if (psionic_tm_parse_pq_spec(verify_pq_signer, &pq_alg, &pq_pk_hex) != 0) {
+                fprintf(stderr, "psionic-qwen4-serve: invalid --verify-pq-signer '%s' (expected <alg>:<pubkey_hex>)\n",
+                        verify_pq_signer);
+                return 2;
+            }
+        }
+        char tm_err[512] = {0};
+        if (psionic_tm_verify_model_file(model_path, manifest_path, verify_signer, pq_alg, pq_pk_hex,
+                                         &model_tm_info, tm_err, sizeof(tm_err)) != 0) {
+            fprintf(stderr, "psionic-qwen4-serve: REFUSED model '%s' (--verify-signer fail-closed): %s\n",
+                    model_path, tm_err[0] ? tm_err : "manifest verification failed");
+            return 1;
+        }
+        fprintf(stderr, "[psionic-qwen4-serve] verified signed manifest (%s, %" PRId64 " tensors, root=%s)\n",
+                model_tm_info.used_embedded ? "embedded-gguf" : "detached-psig",
+                model_tm_info.tensor_count, model_tm_info.manifest_root_hex);
+        if (lora_path && lora_path[0]) {
+            if (psionic_tm_verify_model_file(lora_path, lora_manifest_path, verify_signer, pq_alg, pq_pk_hex,
+                                             &lora_tm_info, tm_err, sizeof(tm_err)) != 0) {
+                fprintf(stderr, "psionic-qwen4-serve: REFUSED --lora '%s' (--verify-signer fail-closed): %s\n",
+                        lora_path, tm_err[0] ? tm_err : "LoRA manifest verification failed");
+                return 1;
+            }
+            fprintf(stderr, "[psionic-qwen4-serve] verified signed LoRA manifest (%s, %" PRId64 " tensors, root=%s)\n",
+                    lora_tm_info.used_embedded ? "embedded-gguf" : "detached-psig",
+                    lora_tm_info.tensor_count, lora_tm_info.manifest_root_hex);
+        }
+    }
+
     char *tpl_override_buf = NULL;
     size_t tpl_override_len = 0;
     if (chat_tpl_path) {
@@ -6893,6 +6971,16 @@ int main(int argc, char **argv) {
     sv.exec_modules_dir = exec_modules_dir;
     sv.vision_cache_mb = vision_cache_mb;
     sv.vision_cache_max_bytes = vision_budget_bytes;
+    if (model_tm_info.verified) {
+        sv.manifest_verified = 1;
+        memcpy(sv.manifest_root32, model_tm_info.manifest_root, 32u);
+        memcpy(sv.manifest_root_hex, model_tm_info.manifest_root_hex, 65u);
+    }
+    if (lora_tm_info.verified) {
+        sv.lora_manifest_verified = 1;
+        memcpy(sv.lora_manifest_root32, lora_tm_info.manifest_root, 32u);
+        memcpy(sv.lora_manifest_root_hex, lora_tm_info.manifest_root_hex, 65u);
+    }
 
     if (!zdr_mode) {
         if (prefix_cache_dir && prefix_cache_dir[0]) {

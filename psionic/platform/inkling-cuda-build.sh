@@ -220,10 +220,15 @@ if [ "$ptx_bundle" = "only" ]; then
   exit 0
 fi
 
-"$coax" c "$repo/psionic/lib/inkling/json-schema.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/json-schema.h" > "$out/obj/json-schema.c"
+ink_bundle="$out/obj/inkling-coax-bundle.coax"
+cat > "$ink_bundle" <<EOF
+#load "$repo/psionic/lib/inkling/json-schema.coax";
+#load "$repo/psionic/lib/tensor-manifest-pq.coax";
+EOF
+"$coax" c "$ink_bundle" "${coax_pkg[@]}" --release --library --header "$out/obj/json-schema.h" > "$out/obj/json-schema.c"
 "$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c"
 
-cflags=(-std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -I"$here" -I"$out/obj")
+cflags=(-std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -DPSIONIC_TM_HAS_PQ=1 -I"$here" -I"$out/obj")
 if [ "$target" = windows ]; then
   cc="${CC:-x86_64-w64-mingw32-gcc}"
   exe=.exe

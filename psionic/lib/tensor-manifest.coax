@@ -1,0 +1,2077 @@
+// Authority Signed Per-Tensor GGUF v3 & Safetensors Manifest (`psionic-tensor-manifest-v1`)
+// (OpenAgentsInc/psionic#1216).
+//
+// Canonical wire format (`psionic-tensor-manifest-v1`):
+//   psionic-tensor-manifest-v1\n
+//   format gguf-v3|safetensors\n
+//   metadata_sha256 <64-lower-hex>\n
+//   tensors <N>\n
+//   tensor <name> <dtype> <rank> <dims_csv|-> <offset> <bytes> <64-lower-hex>\n
+//   ... (N lines sorted strictly lexicographically by name)
+//   manifest_root <64-lower-hex>\n
+//   sig <alg> <signer_pubkey_hex> <sig_hex>\n
+//   ... (1..2 signatures: ed25519 + optional ml-dsa-65 | slh-dsa-sha2-128s | slh-dsa-sha2-128f)
+//
+// Storage modes:
+//   1. Detached `.psig` sidecar (default — zero re-encoding of upstream GGUF/Safetensors).
+//   2. Embedded GGUF v3 KV metadata keys:
+//        `openagents.manifest.v1` (body + manifest_root line)
+//        `openagents.sig.v1`      (signature line(s))
+//      Both keys are excluded from `metadata_sha256`, so detached and embedded modes produce
+//      identical `metadata_sha256` and `manifest_root` for the same model weights & metadata.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/tensor-manifest.coax --library --pkg coax=coax/lib
+//   ./coax/bin/coax mutate psionic/lib/tensor-manifest.coax --root-only --native --jobs 8 --pkg coax=coax/lib
+// Post-quantum (ML-DSA-65 / SLH-DSA) sign/verify glue composes in `tensor-manifest-pq.coax`
+// (same split as `oaci.coax` / `oaci-sign.coax`) so `#authority` mutation sweeps finish in seconds.
+#load "gguf.coax";
+#load "@coax/crypto/bytes.coax";
+#load "@coax/crypto/sha256.coax";
+#load "@coax/crypto/ed25519.coax";
+#authority;
+
+// ---------------------------------------------------------------------------
+// Constants & Types
+// ---------------------------------------------------------------------------
+
+TM_VERSION_LINE      :: "psionic-tensor-manifest-v1";
+TM_DOMAIN_PREFIX     :: "psionic.tensor-manifest.v1"; // 26 ASCII bytes + NUL => 27 B domain separator
+TM_DOMAIN_LEN        :: 27;
+TM_GGUF_KEY_MANIFEST :: "openagents.manifest.v1";
+TM_GGUF_KEY_SIG      :: "openagents.sig.v1";
+
+TM_FMT_GGUF_V3       :: cast(u8) 1;
+TM_FMT_SAFETENSORS   :: cast(u8) 2;
+
+TM_ALG_NONE          :: cast(u8) 0;
+TM_ALG_ED25519       :: cast(u8) 1;
+TM_ALG_MLDSA65       :: cast(u8) 2;
+TM_ALG_SLHDSA128S    :: cast(u8) 3;
+TM_ALG_SLHDSA128F    :: cast(u8) 4;
+
+TM_MLDSA65_PK_BYTES  :: 1952;
+TM_MLDSA65_SIG_BYTES :: 3309;
+TM_SLH128S_SIG_BYTES :: 7856;
+TM_SLH128F_SIG_BYTES :: 17088;
+
+// Generalized Safetensors dtypes (1..15)
+TM_ST_F64            :: cast(u8) 1;
+TM_ST_F32            :: cast(u8) 2;
+TM_ST_F16            :: cast(u8) 3;
+TM_ST_BF16           :: cast(u8) 4;
+TM_ST_F8_E4M3        :: cast(u8) 5;
+TM_ST_F8_E5M2        :: cast(u8) 6;
+TM_ST_I64            :: cast(u8) 7;
+TM_ST_I32            :: cast(u8) 8;
+TM_ST_I16            :: cast(u8) 9;
+TM_ST_I8             :: cast(u8) 10;
+TM_ST_U64            :: cast(u8) 11;
+TM_ST_U32            :: cast(u8) 12;
+TM_ST_U16            :: cast(u8) 13;
+TM_ST_U8             :: cast(u8) 14;
+TM_ST_BOOL           :: cast(u8) 15;
+
+TM_MAX_RANK          :: 8;
+TM_NAME_MAX          :: 256;
+TM_ST_HEADER_MAX     :: 67108864;
+TM_FILE_MAX          :: PG_FILE_MAX;
+TM_MAX_TENSORS       :: 4096;
+
+TmStatus :: enum u8 {
+  ok;
+  invalid_arg;
+  capacity;
+  format;
+  json;
+  duplicate;
+  shape;
+  offsets;
+  coverage;
+  metadata_mismatch;
+  tensor_mismatch;
+  root_mismatch;
+  bad_sig;
+  wrong_signer;
+  missing_sig;
+  unsupported;
+}
+
+TmTensor :: struct {
+  name: string;
+  dtype: u8;
+  rank: int;
+  dims: [8] int;
+  offset: int;
+  bytes: int;
+  file_begin: int;
+  file_end: int;
+  sha256: [32] u8;
+}
+
+TmInspectResult :: struct {
+  status: TmStatus;
+  format: u8;
+  tensor_count: int;
+  data_offset: int;
+  alignment: int;
+  has_embedded_manifest: bool;
+  embedded_manifest_len: int;
+  has_embedded_sig: bool;
+  embedded_sig_len: int;
+}
+
+TmSerResult :: struct {
+  status: TmStatus;
+  body_len: int;
+  total_len: int;
+}
+
+TmParsedManifest :: struct {
+  status: TmStatus;
+  format: u8;
+  metadata_sha256: [32] u8;
+  manifest_root: [32] u8;
+  tensor_count: int;
+  sig_count: int;
+  has_ed25519: bool;
+  ed25519_pk: [32] u8;
+  ed25519_sig: [64] u8;
+  pq_alg: u8;
+  pq_pk_off: int;
+  pq_pk_len: int;
+  pq_sig_off: int;
+  pq_sig_len: int;
+}
+
+// ---------------------------------------------------------------------------
+// Low-level Helpers (Lexicographical compare, Hex, Decimal, Streaming SHA-256)
+// ---------------------------------------------------------------------------
+
+tm_str_cmp :: (a: string, b: string) -> int #effects(all) {
+  n := ifx a.count < b.count then a.count else b.count; // mutant: equivalent (when a.count == b.count both branches equal a.count)
+  for i: 0..<n {
+    if a[i] < b[i] { return -1; }
+    if a[i] > b[i] { return 1; }
+  }
+  if a.count < b.count { return -1; }
+  if a.count > b.count { return 1; }
+  return 0;
+}
+
+tm_name_ok :: (s: string) -> bool #effects(all) {
+  if s.count < 1 || s.count > TM_NAME_MAX { return false; }
+  for c: s {
+    if c < 33 || c > 126 || c == '\\' { return false; }
+  }
+  return true;
+}
+
+tm_sha256_update_stream :: (st: [] u8, data: [] u8) -> bool #effects(all) {
+  at := 0;
+  while at < data.count {
+    rem := data.count - at;
+    take := ifx rem > CB_MAX_BYTES then CB_MAX_BYTES else rem; // mutant: equivalent (at rem == CB_MAX_BYTES both branches equal CB_MAX_BYTES)
+    if sha256_update_checked(st, data[at..<at + take], false) != SHA_OK { return false; }
+    at += take;
+  }
+  return true;
+}
+
+tm_sha256_init :: (st112: [] u8) -> bool #export_c #effects(all) {
+  return sha256_init(st112) == SHA_OK;
+}
+
+tm_sha256_update :: (st112: [] u8, data: [] u8) -> bool #export_c #effects(all) {
+  return tm_sha256_update_stream(st112, data);
+}
+
+tm_sha256_final :: (st112: [] u8, out32: [] u8) -> bool #export_c #effects(all) {
+  if out32.count != 32 { return false; }
+  return sha256_final_checked(st112, out32, false) == SHA_OK;
+}
+
+tm_sha256_bytes :: (data: [] u8, out32: [] u8) -> bool #export_c #effects(all) {
+  if out32.count != 32 { return false; }
+  st: [112] u8;
+  _ = tm_sha256_init(st[..]);
+  _ = tm_sha256_update(st[..], data);
+  return tm_sha256_final(st[..], out32);
+}
+
+tm_sha256_u32_le :: (st: [] u8, v: u32) #effects(all) {
+  b: [4] u8;
+  _ = cb_store_le32(b[..], 0, v);
+  _ = sha256_update_checked(st, b[..], false);
+}
+
+tm_sha256_u64_le :: (st: [] u8, v: u64) #effects(all) {
+  b: [8] u8;
+  _ = cb_store_le64(b[..], 0, v);
+  _ = sha256_update_checked(st, b[..], false);
+}
+
+tm_sha256_str :: (st: [] u8, s: string) #effects(all) {
+  buf: [256] u8;
+  at := 0;
+  while at < s.count {
+    rem := s.count - at;
+    take := ifx rem > 256 then 256 else rem; // mutant: equivalent (at rem == 256 both branches equal 256)
+    for i: 0..<take { buf[i] = s[at + i]; }
+    _ = sha256_update_checked(st, buf[0..<take], false);
+    at += take;
+  }
+}
+
+tm_hex_nibble :: (c: u8) -> int #effects(all) {
+  if c >= '0' && c <= '9' { return cast(int) (c - '0'); }
+  if c >= 'a' && c <= 'f' { return cast(int) (c - 'a') + 10; }
+  return -1;
+}
+
+tm_hex_encode :: (src: [] u8, out: [] u8, pos: int) -> int #effects(all) {
+  need := src.count * 2;
+  if pos < 0 || need > out.count - pos { return -1; }
+  digits := "0123456789abcdef";
+  for i: 0..<src.count {
+    out[pos + 2 * i]     = digits[src[i] >> 4];
+    out[pos + 2 * i + 1] = digits[src[i] & 15];
+  }
+  return pos + need;
+}
+
+tm_hex_decode :: (hex: string, out: [] u8) -> bool #export_c #effects(all) {
+  if hex.count != out.count * 2 { return false; }
+  for i: 0..<out.count {
+    hi := tm_hex_nibble(hex[2 * i]);
+    lo := tm_hex_nibble(hex[2 * i + 1]);
+    if hi < 0 || lo < 0 { return false; }
+    out[i] = cast(u8) ((hi << 4) | lo);
+  }
+  return true;
+}
+
+tm_write_str :: (out: [] u8, pos: int, s: string) -> int #effects(all) {
+  if pos < 0 || s.count > out.count - pos { return -1; }
+  for i: 0..<s.count { out[pos + i] = s[i]; }
+  return pos + s.count;
+}
+
+tm_write_u64 :: (out: [] u8, pos: int, v: int) -> int #effects(all) {
+  if pos < 0 || v < 0 { return -1; }
+  if v == 0 {
+    if pos >= out.count { return -1; }
+    out[pos] = '0';
+    return pos + 1;
+  }
+  rev: [24] u8;
+  n := 0;
+  cur := v;
+  while cur > 0 {
+    rev[n] = cast(u8) ('0' + (cur % 10));
+    cur /= 10;
+    n += 1;
+  }
+  if n > out.count - pos { return -1; }
+  for i: 0..<n { out[pos + i] = rev[n - 1 - i]; }
+  return pos + n;
+}
+
+TmIntParsed :: struct { ok: bool; value: int; }
+
+tm_parse_nonneg_int :: (s: string, max_val: int) -> TmIntParsed #effects(all) {
+  if s.count < 1 { return TmIntParsed.{}; }
+  if s.count > 1 && s[0] == '0' { return TmIntParsed.{}; }
+  val := 0;
+  for i: 0..<s.count {
+    c := s[i];
+    if c < '0' || c > '9' { return TmIntParsed.{}; }
+    d := cast(int) (c - '0');
+    if d > max_val || val > (max_val - d) / 10 { return TmIntParsed.{}; }
+    val = val * 10 + d;
+  }
+  return TmIntParsed.{ok = true, value = val};
+}
+
+// ---------------------------------------------------------------------------
+// Dtype Tables (GGUF GGML 0..43 & Safetensors 1..15)
+// ---------------------------------------------------------------------------
+
+tm_st_dtype_from_str :: (s: string) -> u8 #effects(all) {
+  if s == "F64"     { return TM_ST_F64; }
+  if s == "F32"     { return TM_ST_F32; }
+  if s == "F16"     { return TM_ST_F16; }
+  if s == "BF16"    { return TM_ST_BF16; }
+  if s == "F8_E4M3" { return TM_ST_F8_E4M3; }
+  if s == "F8_E5M2" { return TM_ST_F8_E5M2; }
+  if s == "I64"     { return TM_ST_I64; }
+  if s == "I32"     { return TM_ST_I32; }
+  if s == "I16"     { return TM_ST_I16; }
+  if s == "I8"      { return TM_ST_I8; }
+  if s == "U64"     { return TM_ST_U64; }
+  if s == "U32"     { return TM_ST_U32; }
+  if s == "U16"     { return TM_ST_U16; }
+  if s == "U8"      { return TM_ST_U8; }
+  if s == "BOOL"    { return TM_ST_BOOL; }
+  return 0;
+}
+
+tm_st_dtype_name :: (dt: u8) -> string #effects(all) {
+  if dt == TM_ST_F64     { return "F64"; }
+  if dt == TM_ST_F32     { return "F32"; }
+  if dt == TM_ST_F16     { return "F16"; }
+  if dt == TM_ST_BF16    { return "BF16"; }
+  if dt == TM_ST_F8_E4M3 { return "F8_E4M3"; }
+  if dt == TM_ST_F8_E5M2 { return "F8_E5M2"; }
+  if dt == TM_ST_I64     { return "I64"; }
+  if dt == TM_ST_I32     { return "I32"; }
+  if dt == TM_ST_I16     { return "I16"; }
+  if dt == TM_ST_I8      { return "I8"; }
+  if dt == TM_ST_U64     { return "U64"; }
+  if dt == TM_ST_U32     { return "U32"; }
+  if dt == TM_ST_U16     { return "U16"; }
+  if dt == TM_ST_U8      { return "U8"; }
+  if dt == TM_ST_BOOL    { return "BOOL"; }
+  return "";
+}
+
+tm_st_dtype_width :: (dt: u8) -> int #effects(all) {
+  if dt == TM_ST_F64 || dt == TM_ST_I64 || dt == TM_ST_U64 { return 8; }
+  if dt == TM_ST_F32 || dt == TM_ST_I32 || dt == TM_ST_U32 { return 4; }
+  if dt == TM_ST_F16 || dt == TM_ST_BF16 || dt == TM_ST_I16 || dt == TM_ST_U16 { return 2; }
+  if dt == TM_ST_F8_E4M3 || dt == TM_ST_F8_E5M2 || dt == TM_ST_I8 || dt == TM_ST_U8 || dt == TM_ST_BOOL { return 1; }
+  return 0;
+}
+
+tm_write_dtype :: (format: u8, dt: u8, out: [] u8, pos: int) -> int #effects(all) {
+  if format == TM_FMT_GGUF_V3 {
+    if !pg_type(cast(int) dt) { return -1; }
+    return tm_write_u64(out, tm_write_str(out, pos, "ggml_"), cast(int) dt);
+  }
+  if format == TM_FMT_SAFETENSORS {
+    nm := tm_st_dtype_name(dt);
+    if nm.count == 0 { return -1; }
+    return tm_write_str(out, pos, nm);
+  }
+  return -1;
+}
+
+tm_parse_dtype :: (format: u8, tok: string) -> int #effects(all) {
+  if format == TM_FMT_GGUF_V3 {
+    if tok.count < 6 || tok[0..<5] != "ggml_" { return -1; }
+    n := tm_parse_nonneg_int(tok[5..<tok.count], 43); // mutant: equivalent (pg_type rejects values >= 44)
+    if !n.ok || !pg_type(n.value) { return -1; }
+    return n.value;
+  }
+  if format == TM_FMT_SAFETENSORS {
+    dt := tm_st_dtype_from_str(tok);
+    if dt == 0 { return -1; }
+    return cast(int) dt;
+  }
+  return -1;
+}
+
+tm_sort_tensors :: (arr: [] TmTensor, n: int) #effects(all) {
+  for i: 1..<n {
+    key := arr[i];
+    j := i - 1;
+    while j >= 0 && tm_str_cmp(arr[j].name, key.name) > 0 { // mutant: equivalent (tensor names are strictly unique before sort)
+      arr[j + 1] = arr[j];
+      j -= 1;
+    }
+    arr[j + 1] = key;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1. GGUF v3 Header Inspection & Canonical Metadata Digest
+// ---------------------------------------------------------------------------
+
+tm_gguf_is_sig_key :: (k: string) -> bool #effects(all) {
+  return k == TM_GGUF_KEY_MANIFEST || k == TM_GGUF_KEY_SIG;
+}
+
+tm_gguf_metadata_digest :: (
+  header: [] u8,
+  meta: [] PgMeta,
+  nm: int,
+  alignment: int,
+  out_sha32: [] u8
+) #effects(all) {
+  // Collect and sort non-signature KV indices lexicographically by key.
+  order: [TM_MAX_TENSORS] int;
+  kept := 0;
+  for i: 0..<nm {
+    if tm_gguf_is_sig_key(meta[i].key) { continue; }
+    order[kept] = i;
+    kept += 1;
+  }
+  for i: 1..<kept {
+    idx := order[i];
+    j := i - 1;
+    while j >= 0 && tm_str_cmp(meta[order[j]].key, meta[idx].key) > 0 { // mutant: equivalent (GGUF metadata keys are strictly unique before sort)
+      order[j + 1] = order[j];
+      j -= 1;
+    }
+    order[j + 1] = idx;
+  }
+  st: [112] u8;
+  _ = sha256_init(st[..]);
+  tm_sha256_str(st[..], "psionic.meta.gguf-v3");
+  nul := [1] u8.[0];
+  _ = sha256_update_checked(st[..], nul[..], false);
+  tm_sha256_u32_le(st[..], cast(u32) alignment);
+  tm_sha256_u64_le(st[..], cast(u64) kept);
+  for i: 0..<kept {
+    m := meta[order[i]];
+    tm_sha256_u64_le(st[..], cast(u64) m.key.count);
+    tm_sha256_str(st[..], m.key);
+    tm_sha256_u32_le(st[..], cast(u32) m.kind);
+    vlen := m.end - m.begin;
+    tm_sha256_u64_le(st[..], cast(u64) vlen);
+    _ = tm_sha256_update_stream(st[..], header[m.begin..<m.end]);
+  }
+  _ = sha256_final_checked(st[..], out_sha32, false);
+}
+
+// Reuses `psionic/lib/gguf.coax` (`pg_read`, `PgMeta`, `PgTensor`) to parse GGUF v3 header,
+// compute canonical `metadata_sha256` (excluding `openagents.manifest.v1` and `openagents.sig.v1`),
+// extract optional embedded manifest/signature KV strings, and populate sorted `TmTensor[]`.
+tm_inspect_gguf_header :: (
+  header: [] u8,
+  file_bytes: int,
+  out_tensors: [] TmTensor,
+  meta_work: [] PgMeta,
+  meta_tmp: [] PgMeta,
+  pg_t: [] PgTensor,
+  pg_tmp: [] PgTensor,
+  out_meta_sha32: [] u8,
+  out_embed_manifest: [] u8,
+  out_embed_sig: [] u8
+) -> TmInspectResult #export_c #effects(all) {
+  if out_meta_sha32.count != 32 { return TmInspectResult.{status = TmStatus.invalid_arg}; }
+  r := pg_read(header, file_bytes, meta_work, meta_tmp, pg_t, pg_tmp, false);
+  if r.status != PgStatus.ok {
+    st := TmStatus.format;
+    if r.status == PgStatus.capacity { st = TmStatus.capacity; }
+    else if r.status == PgStatus.duplicate { st = TmStatus.duplicate; }
+    else if r.status == PgStatus.shape { st = TmStatus.shape; }
+    else if r.status == PgStatus.offsets { st = TmStatus.offsets; }
+    else if r.status == PgStatus.unsupported { st = TmStatus.unsupported; }
+    return TmInspectResult.{status = st};
+  }
+  if out_tensors.count < r.tensors { return TmInspectResult.{status = TmStatus.capacity}; }
+
+  res := TmInspectResult.{
+    status = TmStatus.ok,
+    format = TM_FMT_GGUF_V3,
+    tensor_count = r.tensors,
+    data_offset = r.data,
+    alignment = r.alignment
+  };
+
+  for i: 0..<r.metadata {
+    m := meta_work[i];
+    if m.key == TM_GGUF_KEY_MANIFEST {
+      if m.kind != 8 { return TmInspectResult.{status = TmStatus.format}; }
+      a := pg_atom(PgCursor.{data = header, at = m.begin}, 8);
+      if out_embed_manifest.count > 0 {
+        if a.text.count > out_embed_manifest.count { return TmInspectResult.{status = TmStatus.capacity}; }
+        for k: 0..<a.text.count { out_embed_manifest[k] = a.text[k]; }
+      }
+      res.has_embedded_manifest = true;
+      res.embedded_manifest_len = a.text.count;
+    } else if m.key == TM_GGUF_KEY_SIG {
+      if m.kind != 8 { return TmInspectResult.{status = TmStatus.format}; }
+      a := pg_atom(PgCursor.{data = header, at = m.begin}, 8);
+      if out_embed_sig.count > 0 {
+        if a.text.count > out_embed_sig.count { return TmInspectResult.{status = TmStatus.capacity}; }
+        for k: 0..<a.text.count { out_embed_sig[k] = a.text[k]; }
+      }
+      res.has_embedded_sig = true;
+      res.embedded_sig_len = a.text.count;
+    }
+  }
+
+  tm_gguf_metadata_digest(header, meta_work[0..<r.metadata], r.metadata, r.alignment, out_meta_sha32);
+
+  for i: 0..<r.tensors {
+    pt := pg_t[i];
+    if !tm_name_ok(pt.name) { return TmInspectResult.{status = TmStatus.format}; }
+    tt := TmTensor.{
+      name = pt.name,
+      dtype = cast(u8) pt.kind,
+      rank = pt.rank,
+      offset = pt.offset,
+      bytes = pt.bytes,
+      file_begin = pt.begin,
+      file_end = pt.end
+    };
+    for ax: 0..<pt.rank { tt.dims[ax] = pt.dims[ax]; }
+    out_tensors[i] = tt;
+  }
+  tm_sort_tensors(out_tensors, r.tensors);
+  return res;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Generalized Safetensors Header Inspection (Arbitrary Model Families)
+// ---------------------------------------------------------------------------
+
+tm_st_skip_metadata :: (j: [] Json) -> TmStatus #effects(all) {
+  if json_next(j) != JSON_OBJECT { return TmStatus.json; }
+  t := json_next(j);
+  while t != JSON_OBJECT_END {
+    if t != JSON_STRING { return TmStatus.json; }
+    if json_next(j) != JSON_STRING { return TmStatus.json; }
+    t = json_next(j);
+  }
+  return TmStatus.ok;
+}
+
+TmStParsedTensor :: struct { status: TmStatus; tensor: TmTensor; }
+
+tm_st_parse_tensor :: (j: [] Json, name: string) -> TmStParsedTensor #effects(all) {
+  if json_next(j) != JSON_OBJECT { return TmStParsedTensor.{status = TmStatus.json}; }
+  tt := TmTensor.{name = name};
+  has_dt := false;
+  has_sh := false;
+  has_off := false;
+  t := json_next(j);
+  while t != JSON_OBJECT_END {
+    if t != JSON_STRING { return TmStParsedTensor.{status = TmStatus.json}; }
+    key := json_text(j);
+    if key == "dtype" {
+      if has_dt { return TmStParsedTensor.{status = TmStatus.duplicate}; }
+      has_dt = true;
+      if json_next(j) != JSON_STRING { return TmStParsedTensor.{status = TmStatus.json}; }
+      dt := tm_st_dtype_from_str(json_text(j));
+      if dt == 0 { return TmStParsedTensor.{status = TmStatus.unsupported}; }
+      tt.dtype = dt;
+    } else if key == "shape" {
+      if has_sh { return TmStParsedTensor.{status = TmStatus.duplicate}; }
+      has_sh = true;
+      if json_next(j) != JSON_ARRAY { return TmStParsedTensor.{status = TmStatus.json}; }
+      part := json_next(j);
+      while part != JSON_ARRAY_END {
+        if part != JSON_NUMBER { return TmStParsedTensor.{status = TmStatus.json}; }
+        if tt.rank >= TM_MAX_RANK { return TmStParsedTensor.{status = TmStatus.shape}; }
+        v := tm_parse_nonneg_int(json_text(j), TM_FILE_MAX); // mutant: equivalent (shape byte product <= TM_FILE_MAX checks exact ceiling)
+        if !v.ok { return TmStParsedTensor.{status = TmStatus.shape}; }
+        tt.dims[tt.rank] = v.value;
+        tt.rank += 1;
+        part = json_next(j);
+      }
+    } else if key == "data_offsets" {
+      if has_off { return TmStParsedTensor.{status = TmStatus.duplicate}; }
+      has_off = true;
+      if json_next(j) != JSON_ARRAY || json_next(j) != JSON_NUMBER { return TmStParsedTensor.{status = TmStatus.json}; }
+      b := tm_parse_nonneg_int(json_text(j), TM_FILE_MAX); // mutant: equivalent (payload_bytes <= TM_FILE_MAX - 10 checks exact ceiling)
+      if !b.ok { return TmStParsedTensor.{status = TmStatus.offsets}; }
+      if json_next(j) != JSON_NUMBER { return TmStParsedTensor.{status = TmStatus.json}; }
+      e := tm_parse_nonneg_int(json_text(j), TM_FILE_MAX); // mutant: equivalent (payload_bytes <= TM_FILE_MAX - 10 checks exact ceiling)
+      if !e.ok || e.value < b.value { return TmStParsedTensor.{status = TmStatus.offsets}; }
+      if json_next(j) != JSON_ARRAY_END { return TmStParsedTensor.{status = TmStatus.json}; }
+      tt.offset = b.value;
+      tt.bytes = e.value - b.value;
+    } else {
+      return TmStParsedTensor.{status = TmStatus.format};
+    }
+    t = json_next(j);
+  }
+  if !has_dt || !has_sh || !has_off { return TmStParsedTensor.{status = TmStatus.format}; }
+  // Verify exact byte count = product(dims) * dtype_width without overflow.
+  width := tm_st_dtype_width(tt.dtype);
+  elems := 1;
+  for ax: 0..<tt.rank {
+    d := tt.dims[ax];
+    if d == 0 {
+      elems = 0;
+    } else if elems != 0 {
+      if d > (TM_FILE_MAX / width) / elems { return TmStParsedTensor.{status = TmStatus.shape}; }
+      elems *= d;
+    }
+  }
+  if elems * width != tt.bytes { return TmStParsedTensor.{status = TmStatus.offsets}; }
+  return TmStParsedTensor.{status = TmStatus.ok, tensor = tt};
+}
+
+tm_st_hdr_len_ok :: (hdr_len_u64: u64, hdr_buf_count: int) -> bool #effects(all) {
+  return hdr_len_u64 >= 2 && hdr_len_u64 <= cast(u64) TM_ST_HEADER_MAX && hdr_len_u64 <= cast(u64) (hdr_buf_count - 8);
+}
+
+tm_inspect_safetensors_header :: (
+  header: [] u8,
+  file_bytes: int,
+  out_tensors: [] TmTensor,
+  out_meta_sha32: [] u8
+) -> TmInspectResult #export_c #effects(all) {
+  if out_meta_sha32.count != 32 { return TmInspectResult.{status = TmStatus.invalid_arg}; }
+  if file_bytes > TM_FILE_MAX || header.count < 10 || header.count > file_bytes {
+    return TmInspectResult.{status = TmStatus.format};
+  }
+  hdr_len_u64: u64 = 0;
+  for i: 0..<8 { hdr_len_u64 |= cast(u64) header[i] << (i * 8); }
+  if !tm_st_hdr_len_ok(hdr_len_u64, header.count) {
+    return TmInspectResult.{status = TmStatus.format};
+  }
+  hdr_len := cast(int) hdr_len_u64;
+  data_off := 8 + hdr_len;
+  payload_bytes := file_bytes - data_off;
+  hdr_slice := header[8..<data_off];
+
+  j: [1] Json;
+  json_start_bounded(j[..], cast(string) hdr_slice, hdr_len, hdr_len);
+  if json_next(j[..]) != JSON_OBJECT { return TmInspectResult.{status = TmStatus.json}; }
+
+  count := 0;
+  covered := 0;
+  seen_meta := false;
+  tok := json_next(j[..]);
+  while tok != JSON_OBJECT_END {
+    if tok != JSON_STRING { return TmInspectResult.{status = TmStatus.json}; }
+    name := json_text(j[..]);
+    if name == "__metadata__" {
+      if seen_meta { return TmInspectResult.{status = TmStatus.duplicate}; }
+      seen_meta = true;
+      ms := tm_st_skip_metadata(j[..]);
+      if ms != TmStatus.ok { return TmInspectResult.{status = ms}; }
+    } else {
+      if !tm_name_ok(name) { return TmInspectResult.{status = TmStatus.format}; }
+      if count >= out_tensors.count { return TmInspectResult.{status = TmStatus.capacity}; }
+      pt := tm_st_parse_tensor(j[..], name);
+      if pt.status != TmStatus.ok { return TmInspectResult.{status = pt.status}; }
+      tt := pt.tensor;
+      if tt.bytes > payload_bytes - tt.offset {
+        return TmInspectResult.{status = TmStatus.offsets};
+      }
+      tt.file_begin = data_off + tt.offset;
+      tt.file_end = tt.file_begin + tt.bytes;
+      for prev: 0..<count {
+        if out_tensors[prev].name == tt.name { return TmInspectResult.{status = TmStatus.duplicate}; }
+        if tt.file_begin < out_tensors[prev].file_end && out_tensors[prev].file_begin < tt.file_end {
+          return TmInspectResult.{status = TmStatus.offsets};
+        }
+      }
+      out_tensors[count] = tt;
+      count += 1;
+      covered += tt.bytes;
+    }
+    tok = json_next(j[..]);
+  }
+  if json_next(j[..]) != JSON_END { return TmInspectResult.{status = TmStatus.json}; }
+  if count == 0 || covered != payload_bytes { return TmInspectResult.{status = TmStatus.coverage}; }
+
+  // Canonical Safetensors header/metadata digest: covers exact header JSON bytes.
+  st: [112] u8;
+  _ = sha256_init(st[..]);
+  tm_sha256_str(st[..], "psionic.meta.safetensors");
+  nul := [1] u8.[0];
+  _ = sha256_update_checked(st[..], nul[..], false);
+  tm_sha256_u64_le(st[..], hdr_len_u64);
+  _ = tm_sha256_update_stream(st[..], hdr_slice);
+  _ = sha256_final_checked(st[..], out_meta_sha32, false);
+
+  tm_sort_tensors(out_tensors, count);
+  return TmInspectResult.{
+    status = TmStatus.ok,
+    format = TM_FMT_SAFETENSORS,
+    tensor_count = count,
+    data_offset = data_off,
+    alignment = 1
+  };
+}
+
+// Convenience helper: hash every tensor's byte range inside an in-memory file buffer.
+tm_hash_tensors_mem :: (file: [] u8, tensors: [] TmTensor, count: int) -> TmStatus #export_c #effects(all) {
+  if count < 0 || count > tensors.count { return TmStatus.invalid_arg; }
+  for i: 0..<count {
+    t := tensors[i];
+    if t.file_begin < 0 || t.file_end < t.file_begin || t.file_end > file.count || (t.file_end - t.file_begin) != t.bytes {
+      return TmStatus.offsets;
+    }
+    dig: [32] u8;
+    _ = tm_sha256_bytes(file[t.file_begin..<t.file_end], dig[..]);
+    tensors[i].sha256 = dig;
+  }
+  return TmStatus.ok;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Canonical Serialization & manifest_root
+// ---------------------------------------------------------------------------
+
+tm_serialize_body :: (
+  format: u8,
+  metadata_sha32: [] u8,
+  tensors: [] TmTensor,
+  count: int,
+  out_buf: [] u8,
+  out_root32: [] u8
+) -> TmSerResult #export_c #effects(all) {
+  if (format != TM_FMT_GGUF_V3 && format != TM_FMT_SAFETENSORS) ||
+     metadata_sha32.count != 32 || out_root32.count != 32 ||
+     count < 0 || count > tensors.count {
+    return TmSerResult.{status = TmStatus.invalid_arg};
+  }
+  pos := tm_write_str(out_buf, 0, TM_VERSION_LINE);
+  pos = tm_write_str(out_buf, pos, "\nformat ");
+  pos = tm_write_str(out_buf, pos, ifx format == TM_FMT_GGUF_V3 then "gguf-v3" else "safetensors");
+  pos = tm_write_str(out_buf, pos, "\nmetadata_sha256 ");
+  pos = tm_hex_encode(metadata_sha32, out_buf, pos);
+  pos = tm_write_str(out_buf, pos, "\ntensors ");
+  pos = tm_write_u64(out_buf, pos, count);
+  pos = tm_write_str(out_buf, pos, "\n");
+  if pos == -1 { return TmSerResult.{status = TmStatus.capacity}; }
+
+  for i: 0..<count {
+    t := tensors[i];
+    if !tm_name_ok(t.name) || t.offset < 0 || t.bytes < 0 {
+      return TmSerResult.{status = TmStatus.format};
+    }
+    if i > 0 && tm_str_cmp(tensors[i - 1].name, t.name) >= 0 {
+      return TmSerResult.{status = TmStatus.duplicate};
+    }
+    if format == TM_FMT_GGUF_V3 {
+      if t.rank < 1 || t.rank > 4 { return TmSerResult.{status = TmStatus.shape}; }
+    } else {
+      if t.rank < 0 || t.rank > TM_MAX_RANK { return TmSerResult.{status = TmStatus.shape}; }
+    }
+    pos = tm_write_str(out_buf, pos, "tensor ");
+    pos = tm_write_str(out_buf, pos, t.name);
+    pos = tm_write_str(out_buf, pos, " ");
+    pos = tm_write_dtype(format, t.dtype, out_buf, pos);
+    pos = tm_write_str(out_buf, pos, " ");
+    pos = tm_write_u64(out_buf, pos, t.rank);
+    pos = tm_write_str(out_buf, pos, " ");
+    if t.rank == 0 {
+      pos = tm_write_str(out_buf, pos, "-");
+    } else {
+      for ax: 0..<t.rank {
+        if ax > 0 { pos = tm_write_str(out_buf, pos, ","); }
+        pos = tm_write_u64(out_buf, pos, t.dims[ax]);
+      }
+    }
+    pos = tm_write_str(out_buf, pos, " ");
+    pos = tm_write_u64(out_buf, pos, t.offset);
+    pos = tm_write_str(out_buf, pos, " ");
+    pos = tm_write_u64(out_buf, pos, t.bytes);
+    pos = tm_write_str(out_buf, pos, " ");
+    sha_c := t.sha256;
+    pos = tm_hex_encode(sha_c[..], out_buf, pos);
+    pos = tm_write_str(out_buf, pos, "\n");
+    if pos == -1 { return TmSerResult.{status = TmStatus.capacity}; }
+  }
+
+  body_len := pos;
+  _ = tm_sha256_bytes(out_buf[0..<body_len], out_root32);
+  pos = tm_write_str(out_buf, pos, "manifest_root ");
+  pos = tm_hex_encode(out_root32, out_buf, pos);
+  pos = tm_write_str(out_buf, pos, "\n");
+  if pos == -1 { return TmSerResult.{status = TmStatus.capacity}; }
+  return TmSerResult.{status = TmStatus.ok, body_len = body_len, total_len = pos};
+}
+
+// ---------------------------------------------------------------------------
+// 4. Domain-Separated Signing & Verification (Ed25519 + ML-DSA-65 + SLH-DSA)
+// ---------------------------------------------------------------------------
+
+tm_fill_domain :: (out27: [] u8) #effects(all) {
+  dom := TM_DOMAIN_PREFIX;
+  for i: 0..<26 { out27[i] = dom[i]; }
+  out27[26] = 0;
+}
+
+tm_sign_ed25519 :: (root32: [] u8, seed32: [] u8, out_pk32: [] u8, out_sig64: [] u8) -> bool #export_c #effects(all) {
+  if root32.count != 32 || seed32.count != 32 || out_pk32.count != 32 || out_sig64.count != 64 { return false; }
+  msg: [59] u8;
+  tm_fill_domain(msg[0..<27]); // mutant: equivalent (tm_fill_domain writes exact indices 0..26)
+  for i: 0..<32 { msg[27 + i] = root32[i]; }
+  _ = ed25519_public_key(seed32, out_pk32);
+  return ed25519_sign(seed32, msg[..], out_sig64);
+}
+
+tm_verify_ed25519 :: (root32: [] u8, pk32: [] u8, sig64: [] u8) -> bool #export_c #effects(all) {
+  if root32.count != 32 || pk32.count != 32 || sig64.count != 64 { return false; }
+  msg: [59] u8;
+  tm_fill_domain(msg[0..<27]); // mutant: equivalent (tm_fill_domain writes exact indices 0..26)
+  for i: 0..<32 { msg[27 + i] = root32[i]; }
+  return ed25519_verify(sig64, msg[..], pk32);
+}
+
+tm_alg_name :: (alg: u8) -> string #effects(all) {
+  if alg == TM_ALG_ED25519    { return "ed25519"; }
+  if alg == TM_ALG_MLDSA65    { return "ml-dsa-65"; }
+  if alg == TM_ALG_SLHDSA128S { return "slh-dsa-sha2-128s"; }
+  if alg == TM_ALG_SLHDSA128F { return "slh-dsa-sha2-128f"; }
+  return "";
+}
+
+tm_alg_from_name :: (s: string) -> u8 #effects(all) {
+  if s == "ed25519"           { return TM_ALG_ED25519; }
+  if s == "ml-dsa-65"         { return TM_ALG_MLDSA65; }
+  if s == "slh-dsa-sha2-128s" { return TM_ALG_SLHDSA128S; }
+  if s == "slh-dsa-sha2-128f" { return TM_ALG_SLHDSA128F; }
+  return TM_ALG_NONE;
+}
+
+tm_alg_pk_bytes :: (alg: u8) -> int #effects(all) {
+  if alg == TM_ALG_ED25519    { return 32; }
+  if alg == TM_ALG_MLDSA65    { return TM_MLDSA65_PK_BYTES; }
+  if alg == TM_ALG_SLHDSA128S || alg == TM_ALG_SLHDSA128F { return 32; }
+  return 0;
+}
+
+tm_alg_sig_bytes :: (alg: u8) -> int #effects(all) {
+  if alg == TM_ALG_ED25519    { return 64; }
+  if alg == TM_ALG_MLDSA65    { return TM_MLDSA65_SIG_BYTES; }
+  if alg == TM_ALG_SLHDSA128S { return TM_SLH128S_SIG_BYTES; }
+  if alg == TM_ALG_SLHDSA128F { return TM_SLH128F_SIG_BYTES; }
+  return 0;
+}
+
+tm_append_sig_line :: (alg: u8, pk: [] u8, sig: [] u8, out_buf: [] u8, pos: int) -> int #export_c #effects(all) {
+  nm := tm_alg_name(alg);
+  if nm.count == 0 || pk.count != tm_alg_pk_bytes(alg) || sig.count != tm_alg_sig_bytes(alg) { return -1; } // mutant: equivalent (all valid algorithm names have count >= 7)
+  p := tm_write_str(out_buf, pos, "sig ");
+  p = tm_write_str(out_buf, p, nm);
+  p = tm_write_str(out_buf, p, " ");
+  p = tm_hex_encode(pk, out_buf, p);
+  p = tm_write_str(out_buf, p, " ");
+  p = tm_hex_encode(sig, out_buf, p);
+  return tm_write_str(out_buf, p, "\n");
+}
+
+// ---------------------------------------------------------------------------
+// 5. Canonical Manifest Parser & Fail-Closed Verifiers
+// ---------------------------------------------------------------------------
+
+TmLineSpan :: struct { ok: bool; start: int; end: int; next: int; }
+
+tm_next_line :: (text: [] u8, at: int) -> TmLineSpan #effects(all) {
+  if at < 0 { return TmLineSpan.{}; }
+  i := at;
+  while i < text.count && text[i] != '\n' { i += 1; }
+  if i >= text.count { return TmLineSpan.{}; } // every canonical line must end with '\n'
+  return TmLineSpan.{ok = true, start = at, end = i, next = i + 1};
+}
+
+TmTokSpan :: struct { ok: bool; start: int; end: int; next: int; }
+
+tm_next_tok :: (line: string, at: int) -> TmTokSpan #effects(all) {
+  if at < 0 || at >= line.count || line[at] == ' ' { return TmTokSpan.{}; }
+  i := at;
+  while i < line.count && line[i] != ' ' { i += 1; }
+  nxt := ifx i < line.count then i + 1 else i;
+  return TmTokSpan.{ok = true, start = at, end = i, next = nxt};
+}
+
+tm_parse_dims :: (tok: string, rank: int, dims: [] int) -> bool #effects(all) {
+  if rank == 0 { return tok == "-"; }
+  at := 0;
+  for ax: 0..<rank {
+    s := at;
+    while at < tok.count && tok[at] != ',' { at += 1; }
+    v := tm_parse_nonneg_int(tok[s..<at], TM_FILE_MAX);
+    if !v.ok { return false; }
+    dims[ax] = v.value;
+    if ax + 1 < rank {
+      if at >= tok.count || tok[at] != ',' { return false; }
+      at += 1;
+    } else if at != tok.count {
+      return false;
+    }
+  }
+  return true;
+}
+
+tm_parse_manifest :: (text: [] u8, out_tensors: [] TmTensor) -> TmParsedManifest #export_c #effects(all) {
+  // Line 1: version header
+  ln := tm_next_line(text, 0);
+  if !ln.ok || cast(string) text[ln.start..<ln.end] != TM_VERSION_LINE {
+    return TmParsedManifest.{status = TmStatus.format};
+  }
+  // Line 2: format
+  ln = tm_next_line(text, ln.next);
+  if !ln.ok { return TmParsedManifest.{status = TmStatus.format}; }
+  l2 := cast(string) text[ln.start..<ln.end];
+  fmt: u8;
+  if l2 == "format gguf-v3" { fmt = TM_FMT_GGUF_V3; }
+  else if l2 == "format safetensors" { fmt = TM_FMT_SAFETENSORS; }
+  else { return TmParsedManifest.{status = TmStatus.format}; }
+
+  // Line 3: metadata_sha256
+  ln = tm_next_line(text, ln.next);
+  if !ln.ok { return TmParsedManifest.{status = TmStatus.format}; }
+  l3 := cast(string) text[ln.start..<ln.end];
+  if l3.count != 16 + 64 || l3[0..<16] != "metadata_sha256 " {
+    return TmParsedManifest.{status = TmStatus.format};
+  }
+  res := TmParsedManifest.{status = TmStatus.ok, format = fmt};
+  if !tm_hex_decode(l3[16..<80], res.metadata_sha256[..]) {
+    return TmParsedManifest.{status = TmStatus.format};
+  }
+
+  // Line 4: tensors <N>
+  ln = tm_next_line(text, ln.next);
+  if !ln.ok { return TmParsedManifest.{status = TmStatus.format}; }
+  l4 := cast(string) text[ln.start..<ln.end];
+  if l4.count < 9 || l4[0..<8] != "tensors " { return TmParsedManifest.{status = TmStatus.format}; }
+  nt_p := tm_parse_nonneg_int(l4[8..<l4.count], TM_MAX_TENSORS);
+  if !nt_p.ok { return TmParsedManifest.{status = TmStatus.format}; }
+  nt := nt_p.value;
+  if nt > out_tensors.count { return TmParsedManifest.{status = TmStatus.capacity}; }
+  res.tensor_count = nt;
+
+  // Next N lines: tensor <name> <dtype> <rank> <dims> <offset> <bytes> <sha256>
+  at := ln.next;
+  for i: 0..<nt {
+    ln = tm_next_line(text, at);
+    if !ln.ok { return TmParsedManifest.{status = TmStatus.format}; }
+    line := cast(string) text[ln.start..<ln.end];
+    t0 := tm_next_tok(line, 0);
+    if !t0.ok || line[t0.start..<t0.end] != "tensor" { return TmParsedManifest.{status = TmStatus.format}; }
+    t1 := tm_next_tok(line, t0.next);
+    if !t1.ok { return TmParsedManifest.{status = TmStatus.format}; }
+    name := line[t1.start..<t1.end];
+    if !tm_name_ok(name) { return TmParsedManifest.{status = TmStatus.format}; }
+    if i > 0 && tm_str_cmp(out_tensors[i - 1].name, name) >= 0 {
+      return TmParsedManifest.{status = TmStatus.duplicate};
+    }
+    t2 := tm_next_tok(line, t1.next);
+    if !t2.ok { return TmParsedManifest.{status = TmStatus.format}; }
+    dt := tm_parse_dtype(fmt, line[t2.start..<t2.end]);
+    if dt < 0 { return TmParsedManifest.{status = TmStatus.unsupported}; }
+    t3 := tm_next_tok(line, t2.next);
+    if !t3.ok { return TmParsedManifest.{status = TmStatus.format}; }
+    max_r := ifx fmt == TM_FMT_GGUF_V3 then 4 else TM_MAX_RANK;
+    rk_p := tm_parse_nonneg_int(line[t3.start..<t3.end], max_r);
+    if !rk_p.ok || (fmt == TM_FMT_GGUF_V3 && rk_p.value < 1) { return TmParsedManifest.{status = TmStatus.shape}; }
+    t4 := tm_next_tok(line, t3.next);
+    if !t4.ok { return TmParsedManifest.{status = TmStatus.format}; }
+    dims: [8] int;
+    if !tm_parse_dims(line[t4.start..<t4.end], rk_p.value, dims[..]) {
+      return TmParsedManifest.{status = TmStatus.shape};
+    }
+    t5 := tm_next_tok(line, t4.next);
+    if !t5.ok { return TmParsedManifest.{status = TmStatus.format}; }
+    off_p := tm_parse_nonneg_int(line[t5.start..<t5.end], TM_FILE_MAX);
+    if !off_p.ok { return TmParsedManifest.{status = TmStatus.offsets}; }
+    t6 := tm_next_tok(line, t5.next);
+    if !t6.ok { return TmParsedManifest.{status = TmStatus.format}; }
+    len_p := tm_parse_nonneg_int(line[t6.start..<t6.end], TM_FILE_MAX);
+    if !len_p.ok { return TmParsedManifest.{status = TmStatus.offsets}; }
+    t7 := tm_next_tok(line, t6.next);
+    if !t7.ok || t7.end != line.count { return TmParsedManifest.{status = TmStatus.format}; }
+    tt := TmTensor.{
+      name = name,
+      dtype = cast(u8) dt,
+      rank = rk_p.value,
+      dims = dims,
+      offset = off_p.value,
+      bytes = len_p.value
+    };
+    if !tm_hex_decode(line[t7.start..<t7.end], tt.sha256[..]) {
+      return TmParsedManifest.{status = TmStatus.format};
+    }
+    out_tensors[i] = tt;
+    at = ln.next;
+  }
+
+  // Recompute manifest_root over canonical body bytes text[0..<at].
+  calc_root: [32] u8;
+  _ = tm_sha256_bytes(text[0..<at], calc_root[..]);
+
+  // Line: manifest_root <64-hex>
+  ln = tm_next_line(text, at);
+  if !ln.ok { return TmParsedManifest.{status = TmStatus.format}; }
+  lr := cast(string) text[ln.start..<ln.end];
+  if lr.count != 14 + 64 || lr[0..<14] != "manifest_root " {
+    return TmParsedManifest.{status = TmStatus.format};
+  }
+  if !tm_hex_decode(lr[14..<78], res.manifest_root[..]) {
+    return TmParsedManifest.{status = TmStatus.format};
+  }
+  if cb_ct_equal(calc_root[..], res.manifest_root[..]) != CB_MAX64 {
+    return TmParsedManifest.{status = TmStatus.root_mismatch};
+  }
+  at = ln.next;
+
+  // Remaining lines: 1..2 signature lines `sig <alg> <pk_hex> <sig_hex>`
+  while at < text.count {
+    ln = tm_next_line(text, at);
+    if !ln.ok { return TmParsedManifest.{status = TmStatus.format}; }
+    line := cast(string) text[ln.start..<ln.end];
+    s0 := tm_next_tok(line, 0);
+    if !s0.ok || line[s0.start..<s0.end] != "sig" { return TmParsedManifest.{status = TmStatus.format}; }
+    s1 := tm_next_tok(line, s0.next);
+    if !s1.ok { return TmParsedManifest.{status = TmStatus.format}; }
+    alg := tm_alg_from_name(line[s1.start..<s1.end]);
+    if alg == TM_ALG_NONE { return TmParsedManifest.{status = TmStatus.unsupported}; }
+    s2 := tm_next_tok(line, s1.next);
+    if !s2.ok { return TmParsedManifest.{status = TmStatus.format}; }
+    s3 := tm_next_tok(line, s2.next);
+    if !s3.ok || s3.end != line.count { return TmParsedManifest.{status = TmStatus.format}; }
+
+    pk_hex := line[s2.start..<s2.end];
+    sig_hex := line[s3.start..<s3.end];
+    if pk_hex.count != tm_alg_pk_bytes(alg) * 2 || sig_hex.count != tm_alg_sig_bytes(alg) * 2 {
+      return TmParsedManifest.{status = TmStatus.bad_sig};
+    }
+
+    if alg == TM_ALG_ED25519 {
+      if res.has_ed25519 { return TmParsedManifest.{status = TmStatus.duplicate}; }
+      if !tm_hex_decode(pk_hex, res.ed25519_pk[..]) || !tm_hex_decode(sig_hex, res.ed25519_sig[..]) {
+        return TmParsedManifest.{status = TmStatus.bad_sig};
+      }
+      res.has_ed25519 = true;
+    } else {
+      if res.pq_alg != TM_ALG_NONE { return TmParsedManifest.{status = TmStatus.duplicate}; }
+      res.pq_alg = alg;
+      res.pq_pk_off = ln.start + s2.start;
+      res.pq_pk_len = s2.end - s2.start;
+      res.pq_sig_off = ln.start + s3.start;
+      res.pq_sig_len = s3.end - s3.start;
+    }
+    res.sig_count += 1;
+    at = ln.next;
+  }
+
+  if res.sig_count == 0 { return TmParsedManifest.{status = TmStatus.missing_sig}; }
+  return res;
+}
+
+tm_verify_manifest_ed25519 :: (
+  text: [] u8,
+  trusted_pk32: [] u8,
+  out_tensors: [] TmTensor
+) -> TmParsedManifest #export_c #effects(all) {
+  if trusted_pk32.count != 32 { return TmParsedManifest.{status = TmStatus.invalid_arg}; }
+  p := tm_parse_manifest(text, out_tensors);
+  if p.status != TmStatus.ok { return p; }
+  if !p.has_ed25519 { return TmParsedManifest.{status = TmStatus.missing_sig}; }
+  if cb_ct_equal(p.ed25519_pk[..], trusted_pk32) != CB_MAX64 {
+    return TmParsedManifest.{status = TmStatus.wrong_signer};
+  }
+  if !tm_verify_ed25519(p.manifest_root[..], trusted_pk32, p.ed25519_sig[..]) {
+    return TmParsedManifest.{status = TmStatus.bad_sig};
+  }
+  return p;
+}
+
+// Compare inspected file metadata & tensor descriptors/digests against a verified manifest.
+tm_compare_tensors :: (
+  expected_meta32: [] u8,
+  actual_meta32: [] u8,
+  expected: [] TmTensor,
+  actual: [] TmTensor,
+  count: int
+) -> TmStatus #export_c #effects(all) {
+  if expected_meta32.count != 32 || actual_meta32.count != 32 ||
+     count < 0 || count > expected.count || count > actual.count {
+    return TmStatus.invalid_arg;
+  }
+  if cb_ct_equal(expected_meta32, actual_meta32) != CB_MAX64 {
+    return TmStatus.metadata_mismatch;
+  }
+  for i: 0..<count {
+    e := expected[i];
+    a := actual[i];
+    if e.name != a.name || e.dtype != a.dtype || e.rank != a.rank ||
+       e.offset != a.offset || e.bytes != a.bytes {
+      return TmStatus.tensor_mismatch;
+    }
+    for ax: 0..<e.rank {
+      if e.dims[ax] != a.dims[ax] { return TmStatus.tensor_mismatch; }
+    }
+    e_sha := e.sha256;
+    a_sha := a.sha256;
+    if cb_ct_equal(e_sha[..], a_sha[..]) != CB_MAX64 {
+      return TmStatus.tensor_mismatch;
+    }
+  }
+  return TmStatus.ok;
+}
+
+// End-to-end in-memory verification of a GGUF v3 or Safetensors file against a detached manifest
+// (or, when `manifest_text.count == 0` on GGUF v3, against embedded `openagents.manifest.v1` + `openagents.sig.v1`).
+tm_verify_file_mem :: (
+  file: [] u8,
+  manifest_text: [] u8,
+  trusted_pk32: [] u8,
+  meta_work: [] PgMeta,
+  meta_tmp: [] PgMeta,
+  pg_t: [] PgTensor,
+  pg_tmp: [] PgTensor,
+  parsed_t: [] TmTensor,
+  actual_t: [] TmTensor,
+  scratch_embed: [] u8,
+  out_root32: [] u8
+) -> TmStatus #export_c #effects(all) {
+  if trusted_pk32.count != 32 || out_root32.count != 32 { return TmStatus.invalid_arg; }
+  is_gguf := file.count >= 4 && file[0] == 'G' && file[1] == 'G' && file[2] == 'U' && file[3] == 'F';
+  actual_meta: [32] u8;
+  insp: TmInspectResult;
+  manifest_use := manifest_text;
+
+  if is_gguf {
+    if manifest_text.count == 0 {
+      // Extract embedded manifest + sig into scratch_embed (split half/half).
+      if scratch_embed.count < 512 { return TmStatus.capacity; }
+      half := scratch_embed.count / 2;
+      insp = tm_inspect_gguf_header(file, file.count, actual_t, meta_work, meta_tmp, pg_t, pg_tmp,
+                                    actual_meta[..], scratch_embed[0..<half], scratch_embed[half..<scratch_embed.count]);
+      if insp.status != TmStatus.ok { return insp.status; }
+      if !insp.has_embedded_manifest || !insp.has_embedded_sig { return TmStatus.missing_sig; }
+      // Pack embedded sig directly after embedded manifest inside scratch_embed.
+      em_len := insp.embedded_manifest_len;
+      for k: 0..<insp.embedded_sig_len { scratch_embed[em_len + k] = scratch_embed[half + k]; }
+      manifest_use = scratch_embed[0..<em_len + insp.embedded_sig_len];
+    } else {
+      empty: [1] u8;
+      no_em := empty[0..<0]; // mutant: equivalent (detached mode does not copy embedded KV)
+      insp = tm_inspect_gguf_header(file, file.count, actual_t, meta_work, meta_tmp, pg_t, pg_tmp,
+                                    actual_meta[..], no_em, no_em);
+      if insp.status != TmStatus.ok { return insp.status; }
+    }
+  } else {
+    if manifest_text.count == 0 { return TmStatus.missing_sig; }
+    insp = tm_inspect_safetensors_header(file, file.count, actual_t, actual_meta[..]);
+    if insp.status != TmStatus.ok { return insp.status; }
+  }
+
+  parsed := tm_verify_manifest_ed25519(manifest_use, trusted_pk32, parsed_t);
+  if parsed.status != TmStatus.ok { return parsed.status; }
+  if parsed.format != insp.format { return TmStatus.format; }
+  if parsed.tensor_count != insp.tensor_count { return TmStatus.tensor_mismatch; }
+
+  _ = tm_hash_tensors_mem(file, actual_t, insp.tensor_count);
+  p_meta := parsed.metadata_sha256;
+  cs := tm_compare_tensors(p_meta[..], actual_meta[..], parsed_t, actual_t, insp.tensor_count);
+  if cs != TmStatus.ok { return cs; }
+
+  for i: 0..<32 { out_root32[i] = parsed.manifest_root[i]; }
+  return TmStatus.ok;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Embedded GGUF v3 KV Header Rewriter (`openagents.manifest.v1` + `openagents.sig.v1`)
+// ---------------------------------------------------------------------------
+
+tm_put_u32_le :: (out: [] u8, pos: int, v: u32) -> int #effects(all) {
+  if pos < 0 || 4 > out.count - pos { return -1; }
+  _ = cb_store_le32(out, pos, v);
+  return pos + 4;
+}
+
+tm_put_u64_le :: (out: [] u8, pos: int, v: u64) -> int #effects(all) {
+  if pos < 0 || 8 > out.count - pos { return -1; }
+  _ = cb_store_le64(out, pos, v);
+  return pos + 8;
+}
+
+tm_put_bytes :: (out: [] u8, pos: int, src: [] u8) -> int #effects(all) {
+  if pos < 0 || src.count > out.count - pos { return -1; }
+  for i: 0..<src.count { out[pos + i] = src[i]; }
+  return pos + src.count;
+}
+
+tm_put_gguf_str_kv :: (out: [] u8, pos: int, key: string, val: [] u8) -> int #effects(all) {
+  p := tm_put_u64_le(out, pos, cast(u64) key.count);
+  p = tm_write_str(out, p, key);
+  p = tm_put_u32_le(out, p, 8); // GGUF_TYPE_STRING
+  p = tm_put_u64_le(out, p, cast(u64) val.count);
+  return tm_put_bytes(out, p, val);
+}
+
+TmEmbedResult :: struct { status: TmStatus; header_len: int; old_data_offset: int; }
+
+// Rewrites an existing valid GGUF v3 header prefix, stripping any prior `openagents.manifest.v1`
+// / `openagents.sig.v1` KV entries, appending the new ones, copying the tensor-info table verbatim,
+// and zero-padding to `alignment`. Relative tensor offsets in the data section stay bit-identical!
+tm_gguf_embed_header :: (
+  old_header: [] u8,
+  file_bytes: int,
+  manifest_val: [] u8,
+  sig_val: [] u8,
+  meta_work: [] PgMeta,
+  meta_tmp: [] PgMeta,
+  pg_t: [] PgTensor,
+  pg_tmp: [] PgTensor,
+  out_header: [] u8
+) -> TmEmbedResult #export_c #effects(all) {
+  if manifest_val.count == 0 || sig_val.count == 0 {
+    return TmEmbedResult.{status = TmStatus.invalid_arg};
+  }
+  r := pg_read(old_header, file_bytes, meta_work, meta_tmp, pg_t, pg_tmp, false);
+  if r.status != PgStatus.ok { return TmEmbedResult.{status = TmStatus.format}; }
+
+  // Find exact end of metadata block and exact end of tensor-info table in old_header.
+  meta_end := 24;
+  kept_meta := 0;
+  for i: 0..<r.metadata {
+    if !tm_gguf_is_sig_key(meta_work[i].key) { kept_meta += 1; }
+    meta_end = meta_work[i].end;
+  }
+  c := PgCursor.{data = old_header, at = meta_end};
+  for i: 0..<r.tensors {
+    c = pg_name(c);
+    c = pg_uint(c, 4);
+    rk := cast(int) c.word;
+    for ax: 0..<rk { c = pg_uint(c, 8); }
+    c = pg_uint(c, 4);
+    c = pg_uint(c, 8);
+  }
+  tinfo_end := c.at;
+
+  // Write GGUF v3 header preamble: magic, version=3, tensor_count, new_meta_count.
+  p := tm_put_u32_le(out_header, 0, 0x46554747);
+  p = tm_put_u32_le(out_header, p, 3);
+  p = tm_put_u64_le(out_header, p, cast(u64) r.tensors);
+  p = tm_put_u64_le(out_header, p, cast(u64) (kept_meta + 2));
+
+  // Copy all non-signature KV entries verbatim.
+  for i: 0..<r.metadata {
+    m := meta_work[i];
+    if tm_gguf_is_sig_key(m.key) { continue; }
+    p = tm_put_u64_le(out_header, p, cast(u64) m.key.count);
+    p = tm_write_str(out_header, p, m.key);
+    p = tm_put_u32_le(out_header, p, cast(u32) m.kind);
+    p = tm_put_bytes(out_header, p, old_header[m.begin..<m.end]);
+  }
+  // Append `openagents.manifest.v1` and `openagents.sig.v1`.
+  p = tm_put_gguf_str_kv(out_header, p, TM_GGUF_KEY_MANIFEST, manifest_val);
+  p = tm_put_gguf_str_kv(out_header, p, TM_GGUF_KEY_SIG, sig_val);
+
+  // Copy tensor info table verbatim (all tensor offsets are relative to data_offset!).
+  p = tm_put_bytes(out_header, p, old_header[meta_end..<tinfo_end]);
+  if p == -1 { return TmEmbedResult.{status = TmStatus.capacity}; }
+
+  // Zero-pad to alignment when tensors > 0.
+  new_data := ifx r.tensors == 0 then p else pg_align(p, r.alignment);
+  if new_data > out_header.count { return TmEmbedResult.{status = TmStatus.capacity}; }
+  for k: p..<new_data { out_header[k] = 0; }
+  return TmEmbedResult.{status = TmStatus.ok, header_len = new_data, old_data_offset = r.data};
+}
+
+// ---------------------------------------------------------------------------
+// 7. openagents.att.v2 Attestation Binding with manifest_root + lora_manifest_root
+// ---------------------------------------------------------------------------
+
+// Binds `manifest_root` (and optional `lora_manifest_root`) alongside `model_merkle_root`
+// and `lora_sha256` under domain separator `"openagents.att.v2.manifest\0"`.
+tm_binding_v2_digest :: (
+  endpoint_id_pk32: [] u8,
+  oa3e_kem_pk: [] u8,
+  hw_psk_pk: [] u8,
+  release_event_id32: [] u8,
+  model_merkle_root32: [] u8,
+  manifest_root32: [] u8,
+  lora_sha256_32: [] u8,
+  has_lora_manifest: bool,
+  lora_manifest_root32: [] u8,
+  out32: [] u8
+) -> bool #export_c #effects(all) {
+  if endpoint_id_pk32.count != 32 || oa3e_kem_pk.count == 0 ||
+     (hw_psk_pk.count != 0 && hw_psk_pk.count != 65) ||
+     release_event_id32.count != 32 || model_merkle_root32.count != 32 ||
+     manifest_root32.count != 32 || lora_sha256_32.count != 32 ||
+     lora_manifest_root32.count != 32 || out32.count != 32 {
+    return false;
+  }
+  kem_h: [32] u8;
+  _ = tm_sha256_bytes(oa3e_kem_pk, kem_h[..]);
+  // 27("openagents.att.v2.manifest\0") + 32 + 32 + 2 + (0|65) + 32 + 32 + 32 + 32 + 1 + 32 = 254 or 319
+  buf: [319] u8;
+  dom := "openagents.att.v2.manifest";
+  for i: 0..<26 { buf[i] = dom[i]; }
+  pos := 27; // byte 26 is zero-initialized NUL
+  for i: 0..<32 { buf[pos + i] = endpoint_id_pk32[i]; } pos += 32;
+  for i: 0..<32 { buf[pos + i] = kem_h[i]; } pos += 32;
+  pos += 1; // high byte of u16_be(0|65) is 0
+  buf[pos] = cast(u8) hw_psk_pk.count; pos += 1;
+  for i: 0..<hw_psk_pk.count { buf[pos + i] = hw_psk_pk[i]; } pos += hw_psk_pk.count;
+  for i: 0..<32 { buf[pos + i] = release_event_id32[i]; } pos += 32;
+  for i: 0..<32 { buf[pos + i] = model_merkle_root32[i]; } pos += 32;
+  for i: 0..<32 { buf[pos + i] = manifest_root32[i]; } pos += 32;
+  for i: 0..<32 { buf[pos + i] = lora_sha256_32[i]; } pos += 32;
+  buf[pos] = ifx has_lora_manifest then cast(u8) 1 else cast(u8) 0; pos += 1;
+  for i: 0..<32 {
+    buf[pos + i] = ifx has_lora_manifest then lora_manifest_root32[i] else cast(u8) 0;
+  }
+  pos += 32;
+  return tm_sha256_bytes(buf[0..<pos], out32);
+}
+
+// ---------------------------------------------------------------------------
+// #test & #forall Authority Checks
+// ---------------------------------------------------------------------------
+
+#test "GGUF v3 detached and embedded KV manifests share identical metadata_sha256 and manifest_root" #steps 500000000 {
+  gguf := PG_OWNED;
+  mw: [20] PgMeta; mt: [20] PgMeta; pt: [4] PgTensor; ptt: [4] PgTensor;
+  tensors: [4] TmTensor; meta_sha: [32] u8; empty: [1] u8;
+  insp := tm_inspect_gguf_header(gguf[..], gguf.count, tensors[..], mw[..], mt[..], pt[..], ptt[..], meta_sha[..], empty[0..<0], empty[0..<0]);
+  #assert insp.status == TmStatus.ok && insp.format == TM_FMT_GGUF_V3 && insp.tensor_count == 2 && insp.data_offset == 576 && insp.alignment == 64;
+  #assert !insp.has_embedded_manifest && !insp.has_embedded_sig;
+  // Sorted lexicographically: "matrix" < "quant" (verify exact order)
+  #assert tm_str_cmp(tensors[0].name, tensors[1].name) < 0;
+  #assert tm_hash_tensors_mem(gguf[..], tensors[..], insp.tensor_count) == TmStatus.ok;
+
+  body: [2048] u8; root: [32] u8;
+  ser := tm_serialize_body(TM_FMT_GGUF_V3, meta_sha[..], tensors[..], insp.tensor_count, body[..], root[..]);
+  #assert ser.status == TmStatus.ok && ser.body_len > 0 && ser.total_len > ser.body_len;
+
+  seed: [32] u8; for i: 0..<32 { seed[i] = cast(u8) (i * 3 + 7); }
+  pk: [32] u8; sig: [64] u8;
+  #assert tm_sign_ed25519(root[..], seed[..], pk[..], sig[..]);
+  #assert tm_verify_ed25519(root[..], pk[..], sig[..]);
+
+  sig_line: [256] u8;
+  sig_len := tm_append_sig_line(TM_ALG_ED25519, pk[..], sig[..], sig_line[..], 0);
+  #assert sig_len > 0;
+  full_len := tm_append_sig_line(TM_ALG_ED25519, pk[..], sig[..], body[..], ser.total_len);
+  #assert full_len == ser.total_len + sig_len;
+
+  // Detached verification passes and recovers identical manifest_root
+  pt_out: [4] TmTensor; act_out: [4] TmTensor; scr: [1] u8; got_root: [32] u8;
+  #assert tm_verify_file_mem(gguf[..], body[0..<full_len], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_out[..], act_out[..], scr[0..<0], got_root[..]) == TmStatus.ok;
+  #assert cb_ct_equal(got_root[..], root[..]) == CB_MAX64;
+
+  // Embed `openagents.manifest.v1` + `openagents.sig.v1` into GGUF v3 KV header!
+  new_hdr: [4096] u8;
+  emb := tm_gguf_embed_header(gguf[..], gguf.count, body[0..<ser.total_len], sig_line[0..<sig_len], mw[..], mt[..], pt[..], ptt[..], new_hdr[..]);
+  #assert emb.status == TmStatus.ok && emb.old_data_offset == 576 && emb.header_len > 576 && emb.header_len % 64 == 0;
+
+  // Assemble full embedded GGUF file: new_hdr || original data section verbatim
+  data_bytes := gguf.count - emb.old_data_offset;
+  emb_file: [4096] u8;
+  for i: 0..<emb.header_len { emb_file[i] = new_hdr[i]; }
+  for i: 0..<data_bytes { emb_file[emb.header_len + i] = gguf[emb.old_data_offset + i]; }
+  emb_total := emb.header_len + data_bytes;
+
+  // Standard `pg_read` still parses the embedded GGUF cleanly with 17 metadata entries!
+  pr := pg_read(emb_file[0..<emb_total], emb_total, mw[..], mt[..], pt[..], ptt[..], false);
+  #assert pr.status == PgStatus.ok && pr.metadata == 17 && pr.tensors == 2 && pr.data == emb.header_len;
+
+  // Embedded verification (manifest_text empty!) passes and yields BIT-IDENTICAL manifest_root!
+  em_scr: [4096] u8; emb_root: [32] u8;
+  #assert tm_verify_file_mem(emb_file[0..<emb_total], empty[0..<0], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_out[..], act_out[..], em_scr[..], emb_root[..]) == TmStatus.ok;
+  #assert cb_ct_equal(emb_root[..], root[..]) == CB_MAX64;
+
+  // Re-embedding replaces previous keys without duplicating them (still 17 metadata entries).
+  new_hdr2: [4096] u8;
+  emb2 := tm_gguf_embed_header(emb_file[0..<emb_total], emb_total, body[0..<ser.total_len], sig_line[0..<sig_len], mw[..], mt[..], pt[..], ptt[..], new_hdr2[..]);
+  #assert emb2.status == TmStatus.ok && emb2.header_len == emb.header_len;
+  for i: 0..<emb.header_len { #assert new_hdr2[i] == new_hdr[i]; }
+}
+
+#test "generalized Safetensors with diverse dtypes, rank 0..5, and __metadata__ signs and verifies" #steps 500000000 {
+  hdr := "{\"__metadata__\":{\"arch\":\"qwen4\",\"nightly\":\"2026-12-09\"},\"z.scalar\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[0,4]},\"a.fp8\":{\"dtype\":\"F8_E4M3\",\"shape\":[2,3],\"data_offsets\":[4,10]},\"m.bf16\":{\"dtype\":\"BF16\",\"shape\":[1,1,1,2,2],\"data_offsets\":[10,18]},\"b.bool\":{\"dtype\":\"BOOL\",\"shape\":[2],\"data_offsets\":[18,20]},\"c.empty\":{\"dtype\":\"I64\",\"shape\":[0,4],\"data_offsets\":[20,20]}}";
+  file: [512] u8;
+  _ = cb_store_le64(file[..], 0, cast(u64) hdr.count);
+  for i: 0..<hdr.count { file[8 + i] = hdr[i]; }
+  for i: 0..<20 { file[8 + hdr.count + i] = cast(u8) (i * 13 + 5); }
+  fl := 8 + hdr.count + 20;
+
+  tensors: [8] TmTensor; meta_sha: [32] u8;
+  insp := tm_inspect_safetensors_header(file[0..<fl], fl, tensors[..], meta_sha[..]);
+  #assert insp.status == TmStatus.ok && insp.format == TM_FMT_SAFETENSORS && insp.tensor_count == 5 && insp.data_offset == 8 + hdr.count;
+  #assert tensors[0].name == "a.fp8" && tensors[1].name == "b.bool" && tensors[2].name == "c.empty" && tensors[3].name == "m.bf16" && tensors[4].name == "z.scalar";
+  #assert tensors[4].rank == 0 && tensors[3].rank == 5 && tensors[2].bytes == 0;
+  #assert tm_hash_tensors_mem(file[0..<fl], tensors[..], insp.tensor_count) == TmStatus.ok;
+
+  body: [2048] u8; root: [32] u8;
+  ser := tm_serialize_body(TM_FMT_SAFETENSORS, meta_sha[..], tensors[..], insp.tensor_count, body[..], root[..]);
+  #assert ser.status == TmStatus.ok;
+
+  seed: [32] u8; for i: 0..<32 { seed[i] = cast(u8) (i + 41); }
+  pk: [32] u8; sig: [64] u8;
+  #assert tm_sign_ed25519(root[..], seed[..], pk[..], sig[..]);
+  full_len := tm_append_sig_line(TM_ALG_ED25519, pk[..], sig[..], body[..], ser.total_len);
+  #assert full_len > ser.total_len;
+
+  mw: [1] PgMeta; mt: [1] PgMeta; pt: [1] PgTensor; ptt: [1] PgTensor;
+  pt_out: [8] TmTensor; act_out: [8] TmTensor; scr: [1] u8; got_root: [32] u8;
+  #assert tm_verify_file_mem(file[0..<fl], body[0..<full_len], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_out[..], act_out[..], scr[0..<0], got_root[..]) == TmStatus.ok;
+  #assert cb_ct_equal(got_root[..], root[..]) == CB_MAX64;
+
+  // Tamper 1 byte in __metadata__ value ("qwen4" -> "pwen4") -> metadata_mismatch
+  bad_meta := file;
+  bad_meta[8 + 26] ^= 1;
+  #assert tm_verify_file_mem(bad_meta[0..<fl], body[0..<full_len], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_out[..], act_out[..], scr[0..<0], got_root[..]) == TmStatus.metadata_mismatch;
+  // Independently verify Safetensors metadata_sha256 = SHA-256("psionic.meta.safetensors\0" || u64_le(hdr.count) || hdr)
+  st_exp_in: [512] u8; sp_dom := "psionic.meta.safetensors";
+  for i: 0..<sp_dom.count { st_exp_in[i] = sp_dom[i]; }
+  st_exp_in[sp_dom.count] = 0;
+  _ = cb_store_le64(st_exp_in[..], sp_dom.count + 1, cast(u64) hdr.count);
+  for i: 0..<hdr.count { st_exp_in[sp_dom.count + 9 + i] = hdr[i]; }
+  st_exp_sha: [32] u8; #assert tm_sha256_bytes(st_exp_in[0..<sp_dom.count + 9 + hdr.count], st_exp_sha[..]);
+  #assert cb_ct_equal(meta_sha[..], st_exp_sha[..]) == CB_MAX64 && insp.alignment == 1;
+
+  // Tamper 1 byte in tensor payload -> tensor_mismatch
+  bad_ten := file;
+  bad_ten[8 + hdr.count + 7] ^= 1;
+  #assert tm_verify_file_mem(bad_ten[0..<fl], body[0..<full_len], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_out[..], act_out[..], scr[0..<0], got_root[..]) == TmStatus.tensor_mismatch;
+
+  // Truncated file -> offsets/coverage/format refusal
+  #assert tm_verify_file_mem(file[0..<fl - 1], body[0..<full_len], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_out[..], act_out[..], scr[0..<0], got_root[..]) != TmStatus.ok;
+
+  // Wrong signer -> wrong_signer
+  bad_pk := pk; bad_pk[0] ^= 1;
+  #assert tm_verify_file_mem(file[0..<fl], body[0..<full_len], bad_pk[..], mw[..], mt[..], pt[..], ptt[..], pt_out[..], act_out[..], scr[0..<0], got_root[..]) == TmStatus.wrong_signer;
+
+  // Tampered signature byte -> bad_sig
+  bad_sig_m := body;
+  bad_sig_m[full_len - 3] = ifx bad_sig_m[full_len - 3] == '0' then '1' else '0';
+  #assert tm_verify_file_mem(file[0..<fl], bad_sig_m[0..<full_len], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_out[..], act_out[..], scr[0..<0], got_root[..]) == TmStatus.bad_sig;
+
+  // Empty manifest on Safetensors -> missing_sig
+  #assert tm_verify_file_mem(file[0..<fl], scr[0..<0], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_out[..], act_out[..], scr[0..<0], got_root[..]) == TmStatus.missing_sig;
+}
+
+#forall "GGUF tamper faults (metadata byte, tensor byte, truncation, wrong signer) refuse fail-closed" fault: 0..<5 #steps 500000000 {
+  gguf := PG_OWNED;
+  mw: [20] PgMeta; mt: [20] PgMeta; pt: [4] PgTensor; ptt: [4] PgTensor;
+  tensors: [4] TmTensor; meta_sha: [32] u8; empty: [1] u8;
+  insp := tm_inspect_gguf_header(gguf[..], gguf.count, tensors[..], mw[..], mt[..], pt[..], ptt[..], meta_sha[..], empty[0..<0], empty[0..<0]);
+  #assert insp.status == TmStatus.ok;
+  #assert tm_hash_tensors_mem(gguf[..], tensors[..], insp.tensor_count) == TmStatus.ok;
+  body: [2048] u8; root: [32] u8;
+  ser := tm_serialize_body(TM_FMT_GGUF_V3, meta_sha[..], tensors[..], insp.tensor_count, body[..], root[..]);
+  seed: [32] u8; for i: 0..<32 { seed[i] = cast(u8) (i + 9); }
+  pk: [32] u8; sig: [64] u8;
+  #assert tm_sign_ed25519(root[..], seed[..], pk[..], sig[..]);
+  fl := tm_append_sig_line(TM_ALG_ED25519, pk[..], sig[..], body[..], ser.total_len);
+  pt_out: [4] TmTensor; act_out: [4] TmTensor; got_root: [32] u8;
+
+  if fault == 0 {
+    // Flip a byte in a GGUF metadata value (mw[2].begin is u8 value 255)
+    gguf[mw[2].begin] ^= 1;
+    #assert tm_verify_file_mem(gguf[..], body[0..<fl], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_out[..], act_out[..], empty[0..<0], got_root[..]) == TmStatus.metadata_mismatch;
+  } else if fault == 1 {
+    // Flip a byte inside tensor 0 payload
+    gguf[576 + 5] ^= 1;
+    #assert tm_verify_file_mem(gguf[..], body[0..<fl], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_out[..], act_out[..], empty[0..<0], got_root[..]) == TmStatus.tensor_mismatch;
+  } else if fault == 2 {
+    // Truncate inside last tensor payload (t[1].end = 676 -> 675) -> offsets refusal
+    #assert tm_verify_file_mem(gguf[0..<675], body[0..<fl], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_out[..], act_out[..], empty[0..<0], got_root[..]) == TmStatus.offsets;
+  } else if fault == 3 {
+    // Wrong signer pubkey
+    pk[31] ^= 1;
+    #assert tm_verify_file_mem(gguf[..], body[0..<fl], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_out[..], act_out[..], empty[0..<0], got_root[..]) == TmStatus.wrong_signer;
+  } else {
+    // Missing embedded manifest when no detached manifest supplied
+    scr: [1024] u8;
+    #assert tm_verify_file_mem(gguf[..], empty[0..<0], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_out[..], act_out[..], scr[..], got_root[..]) == TmStatus.missing_sig;
+  }
+}
+
+#test "openagents.att.v2 manifest_root binding is deterministic and binds every field" {
+  ep: [32] u8; kem: [48] u8; hw: [65] u8; rel: [32] u8; mmr: [32] u8; mr: [32] u8; lora: [32] u8; lmr: [32] u8; empty: [1] u8;
+  for i: 0..<32 { ep[i] = cast(u8) (i + 1); rel[i] = cast(u8) (i + 2); mmr[i] = cast(u8) (i + 3); mr[i] = cast(u8) (i + 4); lora[i] = cast(u8) (i + 5); lmr[i] = cast(u8) (i + 6); }
+  for i: 0..<48 { kem[i] = cast(u8) (i + 10); }
+  for i: 0..<65 { hw[i] = cast(u8) (i + 20); }
+  d0: [32] u8; d1: [32] u8; d2: [32] u8; d3: [32] u8;
+  #assert tm_binding_v2_digest(ep[..], kem[..], empty[0..<0], rel[..], mmr[..], mr[..], lora[..], false, lmr[..], d0[..]);
+  #assert tm_binding_v2_digest(ep[..], kem[..], hw[..], rel[..], mmr[..], mr[..], lora[..], false, lmr[..], d1[..]);
+  #assert cb_ct_equal(d0[..], d1[..]) == 0;
+  #assert tm_binding_v2_digest(ep[..], kem[..], empty[0..<0], rel[..], mmr[..], mr[..], lora[..], true, lmr[..], d2[..]);
+  #assert cb_ct_equal(d0[..], d2[..]) == 0;
+  mr2 := mr; mr2[0] ^= 1;
+  #assert tm_binding_v2_digest(ep[..], kem[..], empty[0..<0], rel[..], mmr[..], mr2[..], lora[..], false, lmr[..], d3[..]);
+  #assert cb_ct_equal(d0[..], d3[..]) == 0;
+  // Independently verify exact canonical preimage for d0 (no hw, no lora), d1 (with hw), d2 (with lora)
+  kh: [32] u8; #assert tm_sha256_bytes(kem[..], kh[..]);
+  ref_b: [319] u8; dom := "openagents.att.v2.manifest";
+  for i: 0..<26 { ref_b[i] = dom[i]; }
+  ref_b[26] = 0;
+  for i: 0..<32 { ref_b[27 + i] = ep[i]; ref_b[59 + i] = kh[i]; }
+  ref_b[91] = 0; ref_b[92] = 0;
+  for i: 0..<32 { ref_b[93 + i] = rel[i]; ref_b[125 + i] = mmr[i]; ref_b[157 + i] = mr[i]; ref_b[189 + i] = lora[i]; }
+  ref_b[221] = 0; for i: 0..<32 { ref_b[222 + i] = 0; }
+  want0: [32] u8; #assert tm_sha256_bytes(ref_b[0..<254], want0[..]) && cb_ct_equal(d0[..], want0[..]) == CB_MAX64;
+  ref_b[221] = 1; for i: 0..<32 { ref_b[222 + i] = lmr[i]; }
+  want2: [32] u8; #assert tm_sha256_bytes(ref_b[0..<254], want2[..]) && cb_ct_equal(d2[..], want2[..]) == CB_MAX64;
+  // With hw_psk_pk (65 bytes)
+  ref_b[91] = 0; ref_b[92] = 65;
+  for i: 0..<65 { ref_b[93 + i] = hw[i]; }
+  for i: 0..<32 { ref_b[158 + i] = rel[i]; ref_b[190 + i] = mmr[i]; ref_b[222 + i] = mr[i]; ref_b[254 + i] = lora[i]; }
+  ref_b[286] = 0; for i: 0..<32 { ref_b[287 + i] = 0; }
+  want1: [32] u8; #assert tm_sha256_bytes(ref_b[0..<319], want1[..]) && cb_ct_equal(d1[..], want1[..]) == CB_MAX64;
+  // Invalid lengths refused
+  #assert !tm_binding_v2_digest(ep[0..<31], kem[..], empty[0..<0], rel[..], mmr[..], mr[..], lora[..], false, lmr[..], d0[..]);
+  #assert !tm_binding_v2_digest(ep[..], kem[0..<0], empty[0..<0], rel[..], mmr[..], mr[..], lora[..], false, lmr[..], d0[..]);
+  #assert !tm_binding_v2_digest(ep[..], kem[..], hw[0..<64], rel[..], mmr[..], mr[..], lora[..], false, lmr[..], d0[..]);
+  #assert !tm_binding_v2_digest(ep[..], kem[..], empty[0..<0], rel[0..<31], mmr[..], mr[..], lora[..], false, lmr[..], d0[..]);
+  #assert !tm_binding_v2_digest(ep[..], kem[..], empty[0..<0], rel[..], mmr[0..<31], mr[..], lora[..], false, lmr[..], d0[..]);
+  #assert !tm_binding_v2_digest(ep[..], kem[..], empty[0..<0], rel[..], mmr[..], mr[0..<31], lora[..], false, lmr[..], d0[..]);
+  #assert !tm_binding_v2_digest(ep[..], kem[..], empty[0..<0], rel[..], mmr[..], mr[..], lora[0..<31], false, lmr[..], d0[..]);
+  #assert !tm_binding_v2_digest(ep[..], kem[..], empty[0..<0], rel[..], mmr[..], mr[..], lora[..], false, lmr[0..<31], d0[..]);
+  #assert !tm_binding_v2_digest(ep[..], kem[..], empty[0..<0], rel[..], mmr[..], mr[..], lora[..], false, lmr[..], d0[0..<31]);
+}
+
+#test "all Safetensors dtypes, error branches, and parser edge cases refuse cleanly" {
+  // Exercise every dtype string <-> enum <-> width
+  names := [15] string.["F64","F32","F16","BF16","F8_E4M3","F8_E5M2","I64","I32","I16","I8","U64","U32","U16","U8","BOOL"];
+  widths := [15] int.[8,4,2,2,1,1,8,4,2,1,8,4,2,1,1];
+  for i: 0..<15 {
+    dt := tm_st_dtype_from_str(names[i]);
+    #assert dt == cast(u8) (i + 1) && tm_st_dtype_name(dt) == names[i] && tm_st_dtype_width(dt) == widths[i];
+    #assert tm_parse_dtype(TM_FMT_SAFETENSORS, names[i]) == cast(int) dt;
+  }
+  #assert tm_st_dtype_from_str("NOPE") == 0 && tm_st_dtype_name(0) == "" && tm_st_dtype_width(0) == 0;
+  #assert tm_parse_dtype(TM_FMT_GGUF_V3, "ggml_0") == 0 && tm_parse_dtype(TM_FMT_GGUF_V3, "ggml_4") == -1 && tm_parse_dtype(TM_FMT_GGUF_V3, "bad") == -1;
+  #assert tm_parse_dtype(0, "F32") == -1 && tm_parse_dtype(TM_FMT_SAFETENSORS, "NOPE") == -1;
+  #assert tm_alg_from_name("ed25519") == TM_ALG_ED25519 && tm_alg_from_name("ml-dsa-65") == TM_ALG_MLDSA65;
+  #assert tm_alg_from_name("slh-dsa-sha2-128s") == TM_ALG_SLHDSA128S && tm_alg_from_name("slh-dsa-sha2-128f") == TM_ALG_SLHDSA128F;
+  #assert tm_alg_from_name("rsa") == TM_ALG_NONE && tm_alg_name(0) == "" && tm_alg_pk_bytes(0) == 0 && tm_alg_sig_bytes(0) == 0;
+  #assert tm_alg_pk_bytes(TM_ALG_SLHDSA128S) == 32 && tm_alg_sig_bytes(TM_ALG_SLHDSA128S) == TM_SLH128S_SIG_BYTES;
+  #assert tm_alg_pk_bytes(TM_ALG_MLDSA65) == TM_MLDSA65_PK_BYTES && tm_alg_sig_bytes(TM_ALG_MLDSA65) == TM_MLDSA65_SIG_BYTES && tm_alg_sig_bytes(TM_ALG_SLHDSA128F) == TM_SLH128F_SIG_BYTES;
+  #assert !tm_name_ok("") && !tm_name_ok("a b") && !tm_name_ok("a\\b") && tm_name_ok("blk.0.attn_q.weight");
+  #assert tm_str_cmp("a", "ab") == -1 && tm_str_cmp("ab", "a") == 1 && tm_str_cmp("b", "a") == 1 && tm_str_cmp("a", "a") == 0;
+
+  // Hex & int bounds
+  b2: [2] u8;
+  #assert tm_hex_decode("09af", b2[..]) && b2[0] == 0x09 && b2[1] == 0xaf;
+  #assert !tm_hex_decode("09AF", b2[..]) && !tm_hex_decode("09a", b2[..]) && !tm_hex_decode("09ag", b2[..]);
+  #assert !tm_parse_nonneg_int("", 100).ok && !tm_parse_nonneg_int("01", 100).ok && !tm_parse_nonneg_int("101", 100).ok && !tm_parse_nonneg_int("1a", 100).ok;
+  #assert tm_parse_nonneg_int("0", 100).ok && tm_parse_nonneg_int("100", 100).value == 100;
+
+  // Parser refusals
+  pt: [4] TmTensor;
+  bad_m := "bad-header\n";
+  bm: [64] u8; for i: 0..<bad_m.count { bm[i] = bad_m[i]; }
+  #assert tm_parse_manifest(bm[0..<bad_m.count], pt[..]).status == TmStatus.format;
+  #assert tm_parse_manifest(bm[0..<0], pt[..]).status == TmStatus.format;
+  // Unsigned manifest refused as missing_sig
+  meta0: [32] u8; root0: [32] u8; buf0: [512] u8;
+  ser0 := tm_serialize_body(TM_FMT_GGUF_V3, meta0[..], pt[..], 0, buf0[..], root0[..]);
+  #assert ser0.status == TmStatus.ok;
+  #assert tm_parse_manifest(buf0[0..<ser0.total_len], pt[..]).status == TmStatus.missing_sig;
+  // Tampered manifest_root refused as root_mismatch
+  buf0[ser0.total_len - 2] = ifx buf0[ser0.total_len - 2] == '0' then '1' else '0';
+  #assert tm_parse_manifest(buf0[0..<ser0.total_len], pt[..]).status == TmStatus.root_mismatch;
+}
+
+#test "helpers, Safetensors/GGUF inspector, serializer, parser, comparator, and embedder boundary checks" #steps 1000000000 {
+  // 1. Low-level helpers: tm_name_ok, sha256 wrappers, hex, write_str/u64, parse_nonneg_int
+  long_nm: [257] u8; for i: 0..<257 { long_nm[i] = 'a'; }
+  #assert tm_name_ok(cast(string) long_nm[0..<256]) && !tm_name_ok(cast(string) long_nm[..]);
+  #assert tm_name_ok("!") && tm_name_ok("~");
+  c32 := [1] u8.[32]; c127 := [1] u8.[127];
+  #assert !tm_name_ok(cast(string) c32[..]) && !tm_name_ok(cast(string) c127[..]);
+
+  st112: [112] u8; d32: [32] u8; msg3 := [3] u8.[97, 98, 99];
+  #assert !tm_sha256_init(st112[0..<111]) && tm_sha256_init(st112[..]);
+  #assert tm_sha256_update(st112[..], msg3[..]);
+  #assert !tm_sha256_final(st112[..], d32[0..<31]) && tm_sha256_final(st112[..], d32[..]);
+  #assert !tm_sha256_update(st112[..], msg3[..]); // phase error after final
+  st_bad: [112] u8;
+  #assert !tm_sha256_final(st_bad[..], d32[..]);
+  #assert !tm_sha256_bytes(msg3[..], d32[0..<31]) && tm_sha256_bytes(msg3[..], d32[..]);
+  // Multi-chunk tm_sha256_str (>256 bytes)
+  s260: [260] u8; for i: 0..<260 { s260[i] = 'x'; }
+  #assert tm_sha256_init(st112[..]);
+  tm_sha256_str(st112[..], cast(string) s260[..]);
+  d260a: [32] u8; d260b: [32] u8;
+  #assert tm_sha256_final(st112[..], d260a[..]) && tm_sha256_bytes(s260[..], d260b[..]) && cb_ct_equal(d260a[..], d260b[..]) == CB_MAX64;
+
+  // Hex & write helpers exact boundaries
+  hb: [4] u8;
+  #assert tm_hex_encode(msg3[0..<2], hb[..], -1) == -1 && tm_hex_encode(msg3[0..<2], hb[..], 1) == -1 && tm_hex_encode(msg3[0..<2], hb[..], 0) == 4;
+  #assert tm_write_str(hb[..], -1, "a") == -1 && tm_write_str(hb[..], 4, "a") == -1 && tm_write_str(hb[..], 3, "a") == 4;
+  #assert tm_write_u64(hb[..], -1, 0) == -1 && tm_write_u64(hb[..], 0, -1) == -1 && tm_write_u64(hb[..], 4, 0) == -1 && tm_write_u64(hb[..], 3, 0) == 4;
+  #assert tm_write_u64(hb[..], 3, 12) == -1 && tm_write_u64(hb[..], 2, 12) == 4 && hb[2] == '1' && hb[3] == '2';
+  #assert tm_write_dtype(0, 1, hb[..], 0) == -1 && tm_write_dtype(TM_FMT_GGUF_V3, 4, hb[..], 0) == -1 && tm_write_dtype(TM_FMT_GGUF_V3, 0, hb[..], 0) == -1;
+  #assert tm_write_dtype(TM_FMT_SAFETENSORS, 0, hb[..], 0) == -1;
+  #assert !tm_parse_nonneg_int("12345678901234567890", TM_FILE_MAX).ok && !tm_parse_nonneg_int("/", 10).ok && !tm_parse_nonneg_int(":", 10).ok;
+  #assert tm_put_u32_le(hb[..], -1, 1) == -1 && tm_put_u32_le(hb[..], 1, 1) == -1 && tm_put_u32_le(hb[..], 0, 1) == 4;
+  b8: [8] u8;
+  #assert tm_put_u64_le(b8[..], -1, 1) == -1 && tm_put_u64_le(b8[..], 1, 1) == -1 && tm_put_u64_le(b8[..], 0, 1) == 8;
+  #assert tm_put_bytes(hb[..], -1, msg3[..]) == -1 && tm_put_bytes(hb[..], 2, msg3[..]) == -1 && tm_put_bytes(hb[..], 1, msg3[..]) == 4;
+
+  // 2. tm_inspect_gguf_header error mappings (invalid_arg, capacity, duplicate, shape, offsets, unsupported, bad embedded kind, embedded capacity, bad tensor name)
+  gg := PG_OWNED;
+  mw: [20] PgMeta; mt: [20] PgMeta; pt: [4] PgTensor; ptt: [4] PgTensor;
+  ot: [4] TmTensor; ms: [32] u8; em: [8] u8; es: [8] u8;
+  #assert tm_inspect_gguf_header(gg[..], gg.count, ot[..], mw[..], mt[..], pt[..], ptt[..], ms[0..<31], em[0..<0], es[0..<0]).status == TmStatus.invalid_arg;
+  #assert tm_inspect_gguf_header(gg[..], gg.count, ot[0..<1], mw[..], mt[..], pt[..], ptt[..], ms[..], em[0..<0], es[0..<0]).status == TmStatus.capacity;
+  #assert tm_inspect_gguf_header(gg[..], gg.count, ot[..], mw[0..<1], mt[..], pt[..], ptt[..], ms[..], em[0..<0], es[0..<0]).status == TmStatus.capacity;
+  gg_bad := gg; gg_bad[4] = 2; // version 2 -> unsupported
+  #assert tm_inspect_gguf_header(gg_bad[..], gg_bad.count, ot[..], mw[..], mt[..], pt[..], ptt[..], ms[..], em[0..<0], es[0..<0]).status == TmStatus.unsupported;
+  #assert tm_inspect_gguf_header(gg[0..<675], 675, ot[..], mw[..], mt[..], pt[..], ptt[..], ms[..], em[0..<0], es[0..<0]).status == TmStatus.offsets;
+  // Duplicate key in minimal GGUF
+  dup_g: [64] u8; dup_g[0] = 'G'; dup_g[1] = 'G'; dup_g[2] = 'U'; dup_g[3] = 'F'; dup_g[4] = 3; dup_g[16] = 2; dup_g[24] = 1; dup_g[32] = 'x'; dup_g[38] = 1; dup_g[46] = 'x';
+  #assert tm_inspect_gguf_header(dup_g[..], 64, ot[..], mw[..], mt[..], pt[..], ptt[..], ms[..], em[0..<0], es[0..<0]).status == TmStatus.duplicate;
+  // Bad rank (shape) in minimal GGUF (1 tensor, rank 5)
+  shp_g: [64] u8; shp_g[0] = 'G'; shp_g[1] = 'G'; shp_g[2] = 'U'; shp_g[3] = 'F'; shp_g[4] = 3; shp_g[8] = 1; shp_g[24] = 1; shp_g[32] = 'a'; shp_g[33] = 5;
+  #assert tm_inspect_gguf_header(shp_g[..], 64, ot[..], mw[..], mt[..], pt[..], ptt[..], ms[..], em[0..<0], es[0..<0]).status == TmStatus.shape;
+  // GGUF tensor name with space refused by tm_name_ok
+  sp_g: [96] u8; sp_g[0] = 'G'; sp_g[1] = 'G'; sp_g[2] = 'U'; sp_g[3] = 'F'; sp_g[4] = 3; sp_g[8] = 1; sp_g[24] = 3; sp_g[32] = 'a'; sp_g[33] = ' '; sp_g[34] = 'b'; sp_g[35] = 1; sp_g[39] = 1;
+  #assert tm_inspect_gguf_header(sp_g[..], 96, ot[..], mw[..], mt[..], pt[..], ptt[..], ms[..], em[0..<0], es[0..<0]).status == TmStatus.format;
+  // Embedded GGUF non-string kind for openagents.manifest.v1 / openagents.sig.v1 -> format
+  k_man := TM_GGUF_KEY_MANIFEST; k_sig := TM_GGUF_KEY_SIG;
+  eg: [128] u8; eg[0] = 'G'; eg[1] = 'G'; eg[2] = 'U'; eg[3] = 'F'; eg[4] = 3; eg[16] = 1;
+  p0 := tm_put_u64_le(eg[..], 24, cast(u64) k_man.count); p0 = tm_write_str(eg[..], p0, k_man); p0 = tm_put_u32_le(eg[..], p0, 4); p0 = tm_put_u32_le(eg[..], p0, 1);
+  #assert tm_inspect_gguf_header(eg[0..<p0], p0, ot[..], mw[..], mt[..], pt[..], ptt[..], ms[..], em[..], es[..]).status == TmStatus.format;
+  p0 = tm_put_u64_le(eg[..], 24, cast(u64) k_sig.count); p0 = tm_write_str(eg[..], p0, k_sig); p0 = tm_put_u32_le(eg[..], p0, 4); p0 = tm_put_u32_le(eg[..], p0, 1);
+  #assert tm_inspect_gguf_header(eg[0..<p0], p0, ot[..], mw[..], mt[..], pt[..], ptt[..], ms[..], em[..], es[..]).status == TmStatus.format;
+  // Embedded manifest & sig buffer capacity refusal
+  eh: [256] u8; mv10 := [10] u8.['a','b','c','d','e','f','g','h','i','j'];
+  emb_sm := tm_gguf_embed_header(gg[..], gg.count, mv10[..], mv10[..], mw[..], mt[..], pt[..], ptt[..], eh[..]);
+  #assert emb_sm.status == TmStatus.capacity;
+  eh2: [1024] u8;
+  emb_ok := tm_gguf_embed_header(gg[..], gg.count, mv10[..], mv10[..], mw[..], mt[..], pt[..], ptt[..], eh2[..]);
+  #assert emb_ok.status == TmStatus.ok;
+  ef: [1280] u8; for i: 0..<emb_ok.header_len { ef[i] = eh2[i]; }
+  for i: 0..<gg.count - emb_ok.old_data_offset { ef[emb_ok.header_len + i] = gg[emb_ok.old_data_offset + i]; }
+  ef_len := emb_ok.header_len + gg.count - emb_ok.old_data_offset;
+  #assert tm_inspect_gguf_header(ef[0..<ef_len], ef_len, ot[..], mw[..], mt[..], pt[..], ptt[..], ms[..], em[..], es[0..<0]).status == TmStatus.capacity;
+  em10: [10] u8;
+  #assert tm_inspect_gguf_header(ef[0..<ef_len], ef_len, ot[..], mw[..], mt[..], pt[..], ptt[..], ms[..], em10[..], es[..]).status == TmStatus.capacity;
+  // tm_gguf_embed_header error branches: empty manifest/sig, bad old header, zero-tensor GGUF
+  #assert tm_gguf_embed_header(gg[..], gg.count, mv10[0..<0], mv10[..], mw[..], mt[..], pt[..], ptt[..], eh2[..]).status == TmStatus.invalid_arg;
+  #assert tm_gguf_embed_header(gg[..], gg.count, mv10[..], mv10[0..<0], mw[..], mt[..], pt[..], ptt[..], eh2[..]).status == TmStatus.invalid_arg;
+  #assert tm_gguf_embed_header(gg_bad[..], gg_bad.count, mv10[..], mv10[..], mw[..], mt[..], pt[..], ptt[..], eh2[..]).status == TmStatus.format;
+  z_g: [24] u8; z_g[0] = 'G'; z_g[1] = 'G'; z_g[2] = 'U'; z_g[3] = 'F'; z_g[4] = 3;
+  #assert tm_gguf_embed_header(z_g[..], 24, mv10[..], mv10[..], mw[..], mt[..], pt[..], ptt[..], eh2[..]).status == TmStatus.ok;
+  // Exact boundary where new_data > out_header.count after padding
+  #assert tm_gguf_embed_header(gg[..], gg.count, mv10[..], mv10[..], mw[..], mt[..], pt[..], ptt[..], eh2[0..<emb_ok.header_len - 1]).status == TmStatus.capacity;
+
+  // 3. Safetensors inspector refusal branches
+  bad_st := [22] string.[
+    "[]",
+    "{\"__metadata__\":1}",
+    "{\"__metadata__\":{\"a\":1}}",
+    "{\"__metadata__\":{},\"__metadata__\":{},\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}",
+    "{\" \":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}",
+    "{\"a\":1}",
+    "{\"a\":{\"dtype\":1,\"shape\":[1],\"data_offsets\":[0,1]}}",
+    "{\"a\":{\"dtype\":\"U8\",\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}",
+    "{\"a\":{\"dtype\":\"NOPE\",\"shape\":[1],\"data_offsets\":[0,1]}}",
+    "{\"a\":{\"dtype\":\"U8\",\"shape\":1,\"data_offsets\":[0,1]}}",
+    "{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"shape\":[1],\"data_offsets\":[0,1]}}",
+    "{\"a\":{\"dtype\":\"U8\",\"shape\":[\"x\"],\"data_offsets\":[0,1]}}",
+    "{\"a\":{\"dtype\":\"U8\",\"shape\":[1,1,1,1,1,1,1,1,1],\"data_offsets\":[0,1]}}",
+    "{\"a\":{\"dtype\":\"U8\",\"shape\":[-1],\"data_offsets\":[0,1]}}",
+    "{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":1}}",
+    "{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1],\"data_offsets\":[0,1]}}",
+    "{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[2,1]}}",
+    "{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1,2]}}",
+    "{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1],\"extra\":0}}",
+    "{\"a\":{\"dtype\":\"U8\",\"shape\":[1]}}",
+    "{\"a\":{\"dtype\":\"F64\",\"shape\":[1000000000,1000000000],\"data_offsets\":[0,1]}}",
+    "{\"a\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[0,1]}}"
+  ];
+  for bi: 0..<bad_st.count {
+    s := bad_st[bi];
+    f: [256] u8; _ = cb_store_le64(f[..], 0, cast(u64) s.count);
+    for k: 0..<s.count { f[8 + k] = s[k]; }
+    #assert tm_inspect_safetensors_header(f[0..<9 + s.count], 9 + s.count, ot[..], ms[..]).status != TmStatus.ok;
+  }
+  // Additional Safetensors edge checks: bad meta_sha len, file_bytes > MAX, header < 10, hdr_len < 2, duplicate tensor, overlapping tensors, trailing JSON, empty {}, coverage mismatch, capacity
+  st_ok := "{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]},\"b\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,2]}}";
+  sf: [256] u8; _ = cb_store_le64(sf[..], 0, cast(u64) st_ok.count);
+  for k: 0..<st_ok.count { sf[8 + k] = st_ok[k]; }
+  slen := 10 + st_ok.count;
+  #assert tm_inspect_safetensors_header(sf[0..<slen], slen, ot[..], ms[0..<31]).status == TmStatus.invalid_arg;
+  #assert tm_inspect_safetensors_header(sf[0..<slen], TM_FILE_MAX + 1, ot[..], ms[..]).status == TmStatus.format;
+  #assert tm_inspect_safetensors_header(sf[0..<9], 9, ot[..], ms[..]).status == TmStatus.format;
+  #assert tm_inspect_safetensors_header(sf[0..<slen], slen - 1, ot[..], ms[..]).status == TmStatus.format;
+  #assert tm_inspect_safetensors_header(sf[0..<slen], slen, ot[0..<1], ms[..]).status == TmStatus.capacity;
+  #assert tm_inspect_safetensors_header(sf[0..<slen], slen + 1, ot[..], ms[..]).status == TmStatus.coverage;
+  #assert tm_inspect_safetensors_header(sf[0..<slen], slen, ot[0..<2], ms[..]).status == TmStatus.ok;
+  sf_bad := sf; _ = cb_store_le64(sf_bad[..], 0, 1);
+  #assert tm_inspect_safetensors_header(sf_bad[0..<slen], slen, ot[..], ms[..]).status == TmStatus.format;
+  _ = cb_store_le64(sf_bad[..], 0, cast(u64) TM_ST_HEADER_MAX + 1);
+  #assert tm_inspect_safetensors_header(sf_bad[0..<slen], slen, ot[..], ms[..]).status == TmStatus.format;
+  _ = cb_store_le64(sf_bad[..], 0, cast(u64) slen);
+  #assert tm_inspect_safetensors_header(sf_bad[0..<slen], slen, ot[..], ms[..]).status == TmStatus.format;
+  // Duplicate & overlapping & empty & trailing JSON
+  st_more := [4] string.[
+    "{}",
+    "{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}x",
+    "{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]},\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,2]}}",
+    "{\"a\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[0,2]},\"b\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[1,3]}}"
+  ];
+  for bi: 0..<4 {
+    s := st_more[bi]; f: [256] u8; _ = cb_store_le64(f[..], 0, cast(u64) s.count);
+    for k: 0..<s.count { f[8 + k] = s[k]; }
+    #assert tm_inspect_safetensors_header(f[0..<12 + s.count], 12 + s.count, ot[..], ms[..]).status != TmStatus.ok;
+  }
+
+  // 4. tm_hash_tensors_mem, tm_serialize_body, tm_sign/verify_ed25519, tm_append_sig_line, tm_compare_tensors edge checks
+  #assert tm_hash_tensors_mem(sf[0..<slen], ot[..], -1) == TmStatus.invalid_arg;
+  #assert tm_hash_tensors_mem(sf[0..<slen], ot[..], 5) == TmStatus.invalid_arg;
+  // Isolate each individual clause of tm_hash_tensors_mem bounds check (kills || -> &&)
+  ot_b := ot; ot_b[0].file_begin = -1; ot_b[0].file_end = 0; ot_b[0].bytes = 1; #assert tm_hash_tensors_mem(sf[0..<slen], ot_b[..], 1) == TmStatus.offsets;
+  ot_b = ot; ot_b[0].file_begin = 2; ot_b[0].file_end = 1; ot_b[0].bytes = -1; #assert tm_hash_tensors_mem(sf[0..<slen], ot_b[..], 1) == TmStatus.offsets;
+  ot_b = ot; ot_b[0].file_begin = 0; ot_b[0].file_end = slen + 1; ot_b[0].bytes = slen + 1; #assert tm_hash_tensors_mem(sf[0..<slen], ot_b[..], 1) == TmStatus.offsets;
+  ot_b = ot; ot_b[0].file_begin = 0; ot_b[0].file_end = 1; ot_b[0].bytes = 99; #assert tm_hash_tensors_mem(sf[0..<slen], ot_b[..], 1) == TmStatus.offsets;
+
+  sb: [512] u8; rt: [32] u8;
+  #assert tm_serialize_body(0, ms[..], ot[..], 0, sb[..], rt[..]).status == TmStatus.invalid_arg;
+  #assert tm_serialize_body(TM_FMT_GGUF_V3, ms[0..<31], ot[..], 0, sb[..], rt[..]).status == TmStatus.invalid_arg;
+  #assert tm_serialize_body(TM_FMT_GGUF_V3, ms[..], ot[..], 0, sb[..], rt[0..<31]).status == TmStatus.invalid_arg;
+  #assert tm_serialize_body(TM_FMT_GGUF_V3, ms[..], ot[..], -1, sb[..], rt[..]).status == TmStatus.invalid_arg;
+  #assert tm_serialize_body(TM_FMT_GGUF_V3, ms[..], ot[..], 5, sb[..], rt[..]).status == TmStatus.invalid_arg;
+  #assert tm_serialize_body(TM_FMT_GGUF_V3, ms[..], ot[..], 0, sb[0..<10], rt[..]).status == TmStatus.capacity;
+  // Unsorted / bad name / bad rank / capacity in tensor loop & root line
+  ot_s := [2] TmTensor.[
+    TmTensor.{name = "b", dtype = 0, rank = 1, dims = [8] int.[1,0,0,0,0,0,0,0], offset = 0, bytes = 4},
+    TmTensor.{name = "a", dtype = 0, rank = 1, dims = [8] int.[1,0,0,0,0,0,0,0], offset = 4, bytes = 4}
+  ];
+  #assert tm_serialize_body(TM_FMT_GGUF_V3, ms[..], ot_s[..], 2, sb[..], rt[..]).status == TmStatus.duplicate;
+  ot_s[0].name = ""; #assert tm_serialize_body(TM_FMT_GGUF_V3, ms[..], ot_s[..], 1, sb[..], rt[..]).status == TmStatus.format;
+  ot_s[0].name = "a"; ot_s[0].offset = -1; #assert tm_serialize_body(TM_FMT_GGUF_V3, ms[..], ot_s[..], 1, sb[..], rt[..]).status == TmStatus.format;
+  ot_s[0].offset = 0; ot_s[0].bytes = -1; #assert tm_serialize_body(TM_FMT_GGUF_V3, ms[..], ot_s[..], 1, sb[..], rt[..]).status == TmStatus.format;
+  ot_s[0].bytes = 4; ot_s[0].rank = 0; #assert tm_serialize_body(TM_FMT_GGUF_V3, ms[..], ot_s[..], 1, sb[..], rt[..]).status == TmStatus.shape;
+  ot_s[0].rank = 5; #assert tm_serialize_body(TM_FMT_GGUF_V3, ms[..], ot_s[..], 1, sb[..], rt[..]).status == TmStatus.shape;
+  ot_s[0].rank = -1; #assert tm_serialize_body(TM_FMT_SAFETENSORS, ms[..], ot_s[..], 1, sb[..], rt[..]).status == TmStatus.shape;
+  ot_s[0].rank = 9; #assert tm_serialize_body(TM_FMT_SAFETENSORS, ms[..], ot_s[..], 1, sb[..], rt[..]).status == TmStatus.shape;
+  ot_s[0].rank = 1;
+  ser_1 := tm_serialize_body(TM_FMT_GGUF_V3, ms[..], ot_s[..], 1, sb[..], rt[..]);
+  #assert ser_1.status == TmStatus.ok;
+  #assert tm_serialize_body(TM_FMT_GGUF_V3, ms[..], ot_s[..], 1, sb[0..<ser_1.body_len - 1], rt[..]).status == TmStatus.capacity;
+  #assert tm_serialize_body(TM_FMT_GGUF_V3, ms[..], ot_s[..], 1, sb[0..<ser_1.total_len - 1], rt[..]).status == TmStatus.capacity;
+
+  // Ed25519 + append_sig_line boundaries
+  seed: [32] u8; pk: [32] u8; sg: [64] u8;
+  #assert !tm_sign_ed25519(rt[0..<31], seed[..], pk[..], sg[..]) && !tm_sign_ed25519(rt[..], seed[0..<31], pk[..], sg[..]);
+  #assert !tm_sign_ed25519(rt[..], seed[..], pk[0..<31], sg[..]) && !tm_sign_ed25519(rt[..], seed[..], pk[..], sg[0..<63]);
+  #assert !tm_verify_ed25519(rt[0..<31], pk[..], sg[..]) && !tm_verify_ed25519(rt[..], pk[0..<31], sg[..]) && !tm_verify_ed25519(rt[..], pk[..], sg[0..<63]);
+  #assert tm_append_sig_line(0, pk[..], sg[..], sb[..], 0) == -1 && tm_append_sig_line(TM_ALG_ED25519, pk[0..<31], sg[..], sb[..], 0) == -1 && tm_append_sig_line(TM_ALG_ED25519, pk[..], sg[0..<63], sb[..], 0) == -1;
+
+  // tm_compare_tensors field-by-field refusals
+  c1 := ot_s; c2 := ot_s;
+  #assert tm_compare_tensors(ms[0..<31], ms[..], c1[..], c2[..], 1) == TmStatus.invalid_arg;
+  #assert tm_compare_tensors(ms[..], ms[0..<31], c1[..], c2[..], 1) == TmStatus.invalid_arg;
+  #assert tm_compare_tensors(ms[..], ms[..], c1[..], c2[..], -1) == TmStatus.invalid_arg;
+  #assert tm_compare_tensors(ms[..], ms[..], c1[..], c2[..], 3) == TmStatus.invalid_arg;
+  #assert tm_compare_tensors(ms[..], ms[..], c1[..], c2[0..<1], 2) == TmStatus.invalid_arg;
+  c2[0].name = "z"; #assert tm_compare_tensors(ms[..], ms[..], c1[..], c2[..], 1) == TmStatus.tensor_mismatch;
+  c2 = c1; c2[0].dtype = 1; #assert tm_compare_tensors(ms[..], ms[..], c1[..], c2[..], 1) == TmStatus.tensor_mismatch;
+  c2 = c1; c2[0].rank = 2; #assert tm_compare_tensors(ms[..], ms[..], c1[..], c2[..], 1) == TmStatus.tensor_mismatch;
+  c2 = c1; c2[0].offset = 1; #assert tm_compare_tensors(ms[..], ms[..], c1[..], c2[..], 1) == TmStatus.tensor_mismatch;
+  c2 = c1; c2[0].bytes = 8; #assert tm_compare_tensors(ms[..], ms[..], c1[..], c2[..], 1) == TmStatus.tensor_mismatch;
+  c2 = c1; c2[0].dims[0] = 2; #assert tm_compare_tensors(ms[..], ms[..], c1[..], c2[..], 1) == TmStatus.tensor_mismatch;
+  c2 = c1; c2[0].sha256[0] = 1; #assert tm_compare_tensors(ms[..], ms[..], c1[..], c2[..], 1) == TmStatus.tensor_mismatch;
+  c2 = c1; #assert tm_compare_tensors(ms[..], ms[..], c1[..], c2[..], 1) == TmStatus.ok;
+
+  // tm_parse_dims & tm_next_line/tok & tm_verify_manifest_ed25519 / tm_verify_file_mem edge branches
+  dm: [8] int;
+  #assert tm_parse_dims("-", 0, dm[..]) && !tm_parse_dims("1", 0, dm[..]);
+  #assert !tm_parse_dims("", 1, dm[..]) && !tm_parse_dims("1,2", 1, dm[..]) && !tm_parse_dims("1", 2, dm[..]) && !tm_parse_dims("1,", 2, dm[..]) && !tm_parse_dims("x", 1, dm[..]);
+  #assert !tm_next_line(sb[0..<2], -1).ok && !tm_next_line(sb[0..<2], 2).ok;
+  #assert !tm_next_tok("a", -1).ok && !tm_next_tok("a", 1).ok && !tm_next_tok(" a", 0).ok;
+  #assert tm_verify_manifest_ed25519(sb[0..<ser_1.total_len], pk[0..<31], ot[..]).status == TmStatus.invalid_arg;
+  #assert tm_verify_file_mem(gg[..], sb[0..<ser_1.total_len], pk[0..<31], mw[..], mt[..], pt[..], ptt[..], ot[..], ot[..], em[..], rt[..]) == TmStatus.invalid_arg;
+  #assert tm_verify_file_mem(gg[..], sb[0..<ser_1.total_len], pk[..], mw[..], mt[..], pt[..], ptt[..], ot[..], ot[..], em[..], rt[0..<31]) == TmStatus.invalid_arg;
+  #assert tm_verify_file_mem(gg[..], sb[0..<0], pk[..], mw[..], mt[..], pt[..], ptt[..], ot[..], ot[..], em[..], rt[..]) == TmStatus.capacity;
+}
+
+#test "exact GGUF/Safetensors digest vectors, parser fault matrix, and embedder invariants" #steps 500000000 {
+  // 1. Exact 256/257 str chunks + dirty tm_fill_domain + tm_next_tok exact next
+  st_r: [112] u8;
+  s256: [256] u8; s257: [257] u8; for i: 0..<256 { s256[i] = 'a'; s257[i] = 'a'; } s257[256] = 'b';
+  d256a: [32] u8; d256b: [32] u8; d257a: [32] u8; d257b: [32] u8;
+  #assert tm_sha256_init(st_r[..]); tm_sha256_str(st_r[..], cast(string) s256[..]); #assert tm_sha256_final(st_r[..], d256a[..]) && tm_sha256_bytes(s256[..], d256b[..]) && cb_ct_equal(d256a[..], d256b[..]) == CB_MAX64;
+  #assert tm_sha256_init(st_r[..]); tm_sha256_str(st_r[..], cast(string) s257[..]); #assert tm_sha256_final(st_r[..], d257a[..]) && tm_sha256_bytes(s257[..], d257b[..]) && cb_ct_equal(d257a[..], d257b[..]) == CB_MAX64;
+  dirty27: [27] u8; for i: 0..<27 { dirty27[i] = 0xFF; }
+  tm_fill_domain(dirty27[..]); #assert dirty27[26] == 0;
+  #assert tm_next_tok("a", 0).next == 1;
+
+  // 2. Hex ':' (58), write_u64 pos==0, parse_nonneg_int 19-digit & '9', put_bytes pos==0, tm_st_hdr_len_ok endpoints
+  #assert tm_hex_nibble(':') == -1 && tm_hex_nibble('9') == 9;
+  b4: [4] u8; #assert tm_write_u64(b4[..], 0, 5) == 1 && b4[0] == '5';
+  #assert tm_put_bytes(b4[..], 0, b4[0..<1]) == 1;
+  #assert tm_parse_nonneg_int("1000000000000000000", 9223372036854775807).ok;
+  #assert tm_parse_nonneg_int("9", 9).ok && !tm_parse_nonneg_int(":", 99).ok;
+  #assert !tm_st_hdr_len_ok(1, 100) && tm_st_hdr_len_ok(2, 10) && !tm_st_hdr_len_ok(3, 10);
+  #assert tm_st_hdr_len_ok(cast(u64) TM_ST_HEADER_MAX, TM_ST_HEADER_MAX + 8) && !tm_st_hdr_len_ok(cast(u64) TM_ST_HEADER_MAX + 1, TM_ST_HEADER_MAX + 16);
+
+  // 3. Direct Ed25519 domain separator check ("psionic.tensor-manifest.v1\0" || root32)
+  r32: [32] u8; s32: [32] u8; pk32: [32] u8; sg64: [64] u8;
+  for i: 0..<32 { r32[i] = cast(u8) (i + 17); s32[i] = cast(u8) (i + 31); }
+  #assert tm_sign_ed25519(r32[..], s32[..], pk32[..], sg64[..]);
+  ed_m: [59] u8; dom_s := "psionic.tensor-manifest.v1";
+  for i: 0..<26 { ed_m[i] = dom_s[i]; } ed_m[26] = 0;
+  for i: 0..<32 { ed_m[27 + i] = r32[i]; }
+  #assert ed25519_verify(sg64[..], ed_m[..], pk32[..]);
+  ed_m[26] = 1; #assert !ed25519_verify(sg64[..], ed_m[..], pk32[..]);
+
+  // 4. Out-of-order 2-key / 2-tensor GGUF v3: verifies exact independent metadata_sha256, sorting, dims, embedded KV boundaries, and embedder exact tinfo_end & zero-padding!
+  g: [256] u8;
+  p := tm_put_u32_le(g[..], 0, 0x46554747);
+  p = tm_put_u32_le(g[..], p, 3);
+  p = tm_put_u64_le(g[..], p, 2); // 2 tensors in reverse order: "zb", "za"
+  p = tm_put_u64_le(g[..], p, 2); // 2 meta keys in reverse order: "kb", "ka"
+  p = tm_put_u64_le(g[..], p, 2); p = tm_write_str(g[..], p, "kb"); p = tm_put_u32_le(g[..], p, 0); g[p] = 77; p += 1;
+  p = tm_put_u64_le(g[..], p, 2); p = tm_write_str(g[..], p, "ka"); p = tm_put_u32_le(g[..], p, 0); g[p] = 33; p += 1;
+  // Tensor 0: "zb" rank=2 dims=[2,1] F32(0) offset=0 (8 bytes)
+  p = tm_put_u64_le(g[..], p, 2); p = tm_write_str(g[..], p, "zb"); p = tm_put_u32_le(g[..], p, 2); p = tm_put_u64_le(g[..], p, 2); p = tm_put_u64_le(g[..], p, 1); p = tm_put_u32_le(g[..], p, 0); p = tm_put_u64_le(g[..], p, 0);
+  // Tensor 1: "za" rank=1 dims=[1] F32(0) offset=32 (4 bytes)
+  p = tm_put_u64_le(g[..], p, 2); p = tm_write_str(g[..], p, "za"); p = tm_put_u32_le(g[..], p, 1); p = tm_put_u64_le(g[..], p, 1); p = tm_put_u32_le(g[..], p, 0); p = tm_put_u64_le(g[..], p, 32);
+  g_data := pg_align(p, 32);
+  g_len := g_data + 36;
+  mw: [8] PgMeta; mt: [8] PgMeta; pt: [4] PgTensor; ptt: [4] PgTensor;
+  ot: [2] TmTensor; gm: [32] u8; em0: [1] u8;
+  ir := tm_inspect_gguf_header(g[0..<g_len], g_len, ot[..], mw[..], mt[..], pt[..], ptt[..], gm[..], em0[0..<0], em0[0..<0]);
+  #assert ir.status == TmStatus.ok && ot[0].name == "za" && ot[1].name == "zb" && ot[1].dims[0] == 2 && ot[1].dims[1] == 1;
+  // Independently compute expected GGUF metadata_sha256: "psionic.meta.gguf-v3\0" || u32(32) || u64(2) || ("ka", 0, 1, 33) || ("kb", 0, 1, 77)
+  gref: [128] u8; gp := tm_write_str(gref[..], 0, "psionic.meta.gguf-v3"); gref[gp] = 0; gp += 1;
+  gp = tm_put_u32_le(gref[..], gp, 32); gp = tm_put_u64_le(gref[..], gp, 2);
+  gp = tm_put_u64_le(gref[..], gp, 2); gp = tm_write_str(gref[..], gp, "ka"); gp = tm_put_u32_le(gref[..], gp, 0); gp = tm_put_u64_le(gref[..], gp, 1); gref[gp] = 33; gp += 1;
+  gp = tm_put_u64_le(gref[..], gp, 2); gp = tm_write_str(gref[..], gp, "kb"); gp = tm_put_u32_le(gref[..], gp, 0); gp = tm_put_u64_le(gref[..], gp, 1); gref[gp] = 77; gp += 1;
+  gwant: [32] u8; #assert tm_sha256_bytes(gref[0..<gp], gwant[..]) && cb_ct_equal(gm[..], gwant[..]) == CB_MAX64;
+  // Dirty out_header to verify zero-padding & exact tinfo_end in tm_gguf_embed_header
+  eh: [512] u8; for i: 0..<512 { eh[i] = 0xFF; }
+  kv4 := [4] u8.['t','e','s','t'];
+  emb := tm_gguf_embed_header(g[0..<g_len], g_len, kv4[..], kv4[..], mw[..], mt[..], pt[..], ptt[..], eh[..]);
+  #assert emb.status == TmStatus.ok && eh[emb.header_len - 1] == 0;
+  // Exact capacity fit for tm_gguf_embed_header
+  #assert tm_gguf_embed_header(g[0..<g_len], g_len, kv4[..], kv4[..], mw[..], mt[..], pt[..], ptt[..], eh[0..<emb.header_len]).status == TmStatus.ok;
+  // Exact embedded inspect: out_embed_manifest/sig len == 4 (ok), len == 1 (capacity), len == 0 (ok no copy)
+  ef: [512] u8; for i: 0..<emb.header_len { ef[i] = eh[i]; }
+  ef_len := emb.header_len + 36;
+  em4: [4] u8; es4: [4] u8;
+  #assert tm_inspect_gguf_header(ef[0..<ef_len], ef_len, ot[..], mw[..], mt[..], pt[..], ptt[..], gm[..], em4[..], es4[..]).status == TmStatus.ok;
+  #assert tm_inspect_gguf_header(ef[0..<ef_len], ef_len, ot[..], mw[..], mt[..], pt[..], ptt[..], gm[..], em4[0..<1], es4[0..<0]).status == TmStatus.capacity;
+  #assert tm_inspect_gguf_header(ef[0..<ef_len], ef_len, ot[..], mw[..], mt[..], pt[..], ptt[..], gm[..], em4[0..<0], es4[0..<1]).status == TmStatus.capacity;
+  #assert tm_inspect_gguf_header(ef[0..<ef_len], ef_len, ot[..], mw[..], mt[..], pt[..], ptt[..], gm[..], em4[0..<0], es4[0..<0]).status == TmStatus.ok;
+  // Single-tensor GGUF embed check where 1-tensor != 0-tensor (kills r.tensors == 0 -> == 1) and tinfo_end has exact dims & offset
+  g1: [128] u8;
+  p1 := tm_put_u32_le(g1[..], 0, 0x46554747); p1 = tm_put_u32_le(g1[..], p1, 3);
+  p1 = tm_put_u64_le(g1[..], p1, 1); p1 = tm_put_u64_le(g1[..], p1, 0);
+  p1 = tm_put_u64_le(g1[..], p1, 1); p1 = tm_write_str(g1[..], p1, "x");
+  p1 = tm_put_u32_le(g1[..], p1, 1); p1 = tm_put_u64_le(g1[..], p1, 1);
+  p1 = tm_put_u32_le(g1[..], p1, 0); p1 = tm_put_u64_le(g1[..], p1, 32);
+  g1_data := pg_align(p1, 32); g1_len := g1_data + 36;
+  emb1 := tm_gguf_embed_header(g1[0..<g1_len], g1_len, kv4[..], kv4[..], mw[..], mt[..], pt[..], ptt[..], eh[..]);
+  #assert emb1.status == TmStatus.ok && emb1.header_len % 32 == 0;
+  ef1: [512] u8; for i: 0..<emb1.header_len { ef1[i] = eh[i]; }
+  #assert pg_read(ef1[0..<emb1.header_len + 36], emb1.header_len + 36, mw[..], mt[..], pt[..], ptt[..], false).status == PgStatus.ok && pt[0].offset == 32;
+
+  // 5. Safetensors edge cases: 10-byte "{}", file_bytes == TM_FILE_MAX, missing fields individually, bad e.ok, offset+bytes overflow, 0-byte & adjacent spans
+  st10: [10] u8; _ = cb_store_le64(st10[..], 0, 2); st10[8] = '{'; st10[9] = '}';
+  #assert tm_inspect_safetensors_header(st10[..], 10, ot[..], gm[..]).status == TmStatus.coverage;
+  st_max := "{\"a\":{\"dtype\":\"U8\",\"shape\":[1099511627680],\"data_offsets\":[0,1099511627680]}}";
+  sm_b: [128] u8; _ = cb_store_le64(sm_b[..], 0, cast(u64) st_max.count);
+  for i: 0..<st_max.count { sm_b[8 + i] = st_max[i]; }
+  #assert tm_inspect_safetensors_header(sm_b[0..<8 + st_max.count], 8 + st_max.count + 1099511627680, ot[..], gm[..]).status == TmStatus.ok;
+  st_max2 := "{\"a\":{\"dtype\":\"F64\",\"shape\":[137438953472],\"data_offsets\":[0,1099511627776]}}";
+  _ = cb_store_le64(sm_b[..], 0, cast(u64) st_max2.count);
+  for i: 0..<st_max2.count { sm_b[8 + i] = st_max2[i]; }
+  #assert tm_inspect_safetensors_header(sm_b[0..<8 + st_max2.count], TM_FILE_MAX, ot[..], gm[..]).status == TmStatus.offsets; // shape fits TM_FILE_MAX/8, payload < TM_FILE_MAX
+  st_over := "{\"a\":{\"dtype\":\"F64\",\"shape\":[137438953473],\"data_offsets\":[0,1]}}";
+  _ = cb_store_le64(sm_b[..], 0, cast(u64) st_over.count);
+  for i: 0..<st_over.count { sm_b[8 + i] = st_over[i]; }
+  #assert tm_inspect_safetensors_header(sm_b[0..<8 + st_over.count], 8 + st_over.count + 1, ot[..], gm[..]).status == TmStatus.shape;
+  // Exact 2^40+1 = 257 * 4278255361 factor kills TM_FILE_MAX -> TM_FILE_MAX+1 in shape overflow guard!
+  st_f257 := "{\"a\":{\"dtype\":\"U8\",\"shape\":[257,4278255361],\"data_offsets\":[0,1]}}";
+  _ = cb_store_le64(sm_b[..], 0, cast(u64) st_f257.count);
+  for i: 0..<st_f257.count { sm_b[8 + i] = st_f257[i]; }
+  #assert tm_inspect_safetensors_header(sm_b[0..<8 + st_f257.count], 8 + st_f257.count + 1, ot[..], gm[..]).status == TmStatus.shape;
+  // Missing each required key individually & bad e.ok with shape:[0] & offset > 0 exact TmStatus.offsets & 0-byte/adjacent spans
+  st_f := [6] string.[
+    "{\"a\":{\"shape\":[1],\"data_offsets\":[0,1]}}",
+    "{\"a\":{\"dtype\":\"U8\",\"data_offsets\":[0,1]}}",
+    "{\"a\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[0,-1]}}",
+    "{\"a\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[2,4]}}",
+    "{\"a\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[0,0]},\"b\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}",
+    "{\"b\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,2]},\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}"
+  ];
+  for fi: 0..<6 {
+    s := st_f[fi]; buf: [256] u8; _ = cb_store_le64(buf[..], 0, cast(u64) s.count);
+    for k: 0..<s.count { buf[8 + k] = s[k]; }
+    tot := 8 + s.count + (ifx fi == 3 then 3 else ifx fi == 5 then 2 else 1);
+    r_st := tm_inspect_safetensors_header(buf[0..<tot], tot, ot[..], gm[..]);
+    if fi == 2 || fi == 3 { #assert r_st.status == TmStatus.offsets; }
+    else if fi < 2 { #assert r_st.status == TmStatus.format; }
+    else { #assert r_st.status == TmStatus.ok; }
+  }
+  // 1-tensor Safetensors (kills count == 0 -> == 1)
+  st1 := "{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}";
+  sb1: [128] u8; _ = cb_store_le64(sb1[..], 0, cast(u64) st1.count);
+  for k: 0..<st1.count { sb1[8 + k] = st1[k]; }
+  #assert tm_inspect_safetensors_header(sb1[0..<9 + st1.count], 9 + st1.count, ot[..], gm[..]).status == TmStatus.ok;
+  // tm_hash_tensors_mem count == 0 & file_begin == 0 & exact tensors.count
+  ot0 := [1] TmTensor.[TmTensor.{file_begin = 0, file_end = 1, bytes = 1}];
+  #assert tm_hash_tensors_mem(sb1[0..<1], ot0[..], 0) == TmStatus.ok && tm_hash_tensors_mem(sb1[0..<1], ot0[..], 1) == TmStatus.ok;
+  // tm_compare_tensors count == 0 and exact count == expected.count == actual.count
+  #assert tm_compare_tensors(gm[..], gm[..], ot0[..], ot0[..], 0) == TmStatus.ok && tm_compare_tensors(gm[..], gm[..], ot0[..], ot0[..], 1) == TmStatus.ok;
+
+  // 6. tm_serialize_body rank == 4 GGUF & rank == 8 Safetensors & duplicate equal name
+  t_r4 := [2] TmTensor.[
+    TmTensor.{name = "a", dtype = 0, rank = 4, dims = [8] int.[1,1,1,1,0,0,0,0], offset = 0, bytes = 4},
+    TmTensor.{name = "a", dtype = 0, rank = 4, dims = [8] int.[1,1,1,1,0,0,0,0], offset = 4, bytes = 4}
+  ];
+  sbuf: [1024] u8; sr: [32] u8;
+  #assert tm_serialize_body(TM_FMT_GGUF_V3, gm[..], t_r4[..], 1, sbuf[..], sr[..]).status == TmStatus.ok;
+  #assert tm_serialize_body(TM_FMT_GGUF_V3, gm[..], t_r4[..], 2, sbuf[..], sr[..]).status == TmStatus.duplicate;
+  t_r8 := [1] TmTensor.[TmTensor.{name = "a", dtype = TM_ST_U8, rank = 8, dims = [8] int.[1,1,1,1,1,1,1,1], offset = 0, bytes = 1}];
+  #assert tm_serialize_body(TM_FMT_SAFETENSORS, gm[..], t_r8[..], 1, sbuf[..], sr[..]).status == TmStatus.ok;
+
+  // 7. Comprehensive tm_parse_manifest fault matrix (every header/tensor/root/sig/PQ branch!)
+  hx64 := "0000000000000000000000000000000000000000000000000000000000000000";
+  hx128 := "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+  // Valid 2-tensor gguf manifest with rank 4 + rank 1 + Ed25519 + SLH-DSA-128s sig line (testing PQ parse offsets & sig_count == 2)
+  t_p2 := [2] TmTensor.[
+    TmTensor.{name = "a", dtype = 0, rank = 4, dims = [8] int.[1,1,1,1,0,0,0,0], offset = 0, bytes = 4},
+    TmTensor.{name = "b", dtype = 0, rank = 1, dims = [8] int.[1,0,0,0,0,0,0,0], offset = 32, bytes = 4}
+  ];
+  mb: [36864] u8; mr: [32] u8;
+  sm2 := tm_serialize_body(TM_FMT_GGUF_V3, gm[..], t_p2[..], 2, mb[..], mr[..]);
+  #assert sm2.status == TmStatus.ok;
+  mp := tm_append_sig_line(TM_ALG_ED25519, pk32[..], sg64[..], mb[..], sm2.total_len);
+  slh_sig_z: [TM_SLH128S_SIG_BYTES] u8;
+  mp2 := tm_append_sig_line(TM_ALG_SLHDSA128S, pk32[..], slh_sig_z[..], mb[..], mp);
+  #assert mp2 > mp;
+  out2: [2] TmTensor;
+  pm2 := tm_parse_manifest(mb[0..<mp2], out2[..]);
+  #assert pm2.status == TmStatus.ok && pm2.sig_count == 2 && pm2.pq_alg == TM_ALG_SLHDSA128S && pm2.pq_pk_len == 64 && pm2.pq_sig_len == TM_SLH128S_SIG_BYTES * 2;
+  #assert cast(string) mb[pm2.pq_pk_off..<pm2.pq_pk_off + 2] != "  " && pm2.pq_sig_off == pm2.pq_pk_off + 65;
+  // Duplicate PQ sig refused
+  mp3 := tm_append_sig_line(TM_ALG_SLHDSA128S, pk32[..], slh_sig_z[..], mb[..], mp2);
+  #assert tm_parse_manifest(mb[0..<mp3], out2[..]).status == TmStatus.duplicate;
+  // Capacity exact fit (out2[0..<2] ok, out2[0..<1] capacity)
+  #assert tm_parse_manifest(mb[0..<mp], out2[0..<1]).status == TmStatus.capacity;
+  // PQ-only manifest (no ed25519) passes parse, fails tm_verify_manifest_ed25519 with missing_sig
+  mb_pq: [20480] u8; for i: 0..<sm2.total_len { mb_pq[i] = mb[i]; }
+  mp_pq := tm_append_sig_line(TM_ALG_SLHDSA128S, pk32[..], slh_sig_z[..], mb_pq[..], sm2.total_len);
+  #assert tm_parse_manifest(mb_pq[0..<mp_pq], out2[..]).status == TmStatus.ok;
+  #assert tm_verify_manifest_ed25519(mb_pq[0..<mp_pq], pk32[..], out2[..]).status == TmStatus.missing_sig;
+
+  // Individual parser fault strings exercising every remaining line & branch
+  bad_ms := [22] string.[
+    "psionic-tensor-manifest-v1\nformat bad\n",
+    "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256_bad\n",
+    "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256 000000000000000000000000000000000000000000000000000000000000000z\n",
+    "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256 0000000000000000000000000000000000000000000000000000000000000000\ntensorz 0\n",
+    "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256 0000000000000000000000000000000000000000000000000000000000000000\ntensors 4097\n",
+    "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256 0000000000000000000000000000000000000000000000000000000000000000\ntensors 1\nnot_tensor a ggml_0 1 1 0 4 0000000000000000000000000000000000000000000000000000000000000000\n",
+    "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256 0000000000000000000000000000000000000000000000000000000000000000\ntensors 2\ntensor a ggml_0 1 1 0 4 0000000000000000000000000000000000000000000000000000000000000000\ntensor a ggml_0 1 1 0 4 0000000000000000000000000000000000000000000000000000000000000000\n",
+    "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256 0000000000000000000000000000000000000000000000000000000000000000\ntensors 1\ntensor a ggml_0 0 - 0 4 0000000000000000000000000000000000000000000000000000000000000000\n",
+    "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256 0000000000000000000000000000000000000000000000000000000000000000\ntensors 1\ntensor a ggml_0 5 1,1,1,1,1 0 4 0000000000000000000000000000000000000000000000000000000000000000\n",
+    "psionic-tensor-manifest-v1\nformat safetensors\nmetadata_sha256 0000000000000000000000000000000000000000000000000000000000000000\ntensors 1\ntensor a U8 9 1,1,1,1,1,1,1,1,1 0 1 0000000000000000000000000000000000000000000000000000000000000000\n",
+    "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256 0000000000000000000000000000000000000000000000000000000000000000\ntensors 1\ntensor a ggml_0 1 1 0 4 0000000000000000000000000000000000000000000000000000000000000000 extra\n",
+    "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256 0000000000000000000000000000000000000000000000000000000000000000\ntensors 1\ntensor a ggml_0 1 1 1099511627777 4 0000000000000000000000000000000000000000000000000000000000000000\n",
+    "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256 0000000000000000000000000000000000000000000000000000000000000000\ntensors 1\ntensor a ggml_0 1 1 0 1099511627777 0000000000000000000000000000000000000000000000000000000000000000\n",
+    "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256 0000000000000000000000000000000000000000000000000000000000000000\ntensors 1\ntensor a ggml_0 1 1099511627777 0 4 0000000000000000000000000000000000000000000000000000000000000000\n",
+    "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256 0000000000000000000000000000000000000000000000000000000000000000\ntensors 0\nmanifest_roox 0000000000000000000000000000000000000000000000000000000000000000\n",
+    "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256 0000000000000000000000000000000000000000000000000000000000000000\ntensors 1\ntensor a ggml_0 1 1 0 4 000000000000000000000000000000000000000000000000000000000000000z\n",
+    "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256 0000000000000000000000000000000000000000000000000000000000000000\ntensors 0\n",
+    "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256 0000000000000000000000000000000000000000000000000000000000000000\ntensors 1\ntensor\n",
+    "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256 0000000000000000000000000000000000000000000000000000000000000000\ntensors 1\ntensor a\\b ggml_0 1 1 0 4 0000000000000000000000000000000000000000000000000000000000000000\n",
+    "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256 0000000000000000000000000000000000000000000000000000000000000000\ntensors 1\ntensor a ggml_99 1 1 0 4 0000000000000000000000000000000000000000000000000000000000000000\n",
+    "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256 0000000000000000000000000000000000000000000000000000000000000000\ntensors 0\nmanifest_root 000000000000000000000000000000000000000000000000000000000000000z\n",
+    "psionic-tensor-manifest-v1"
+  ];
+  for bi: 0..<bad_ms.count {
+    s := bad_ms[bi]; buf: [512] u8; for k: 0..<s.count { buf[k] = s[k]; }
+    st_p := tm_parse_manifest(buf[0..<s.count], out2[..]).status;
+    if bi == 4 { #assert st_p == TmStatus.format; }
+    else if bi == 6 { #assert st_p == TmStatus.duplicate; }
+    else if bi == 7 || bi == 8 || bi == 9 || bi == 13 { #assert st_p == TmStatus.shape; }
+    else if bi == 11 || bi == 12 { #assert st_p == TmStatus.offsets; }
+    else { #assert st_p != TmStatus.ok; }
+  }
+  // Out-of-order (b then a) -> duplicate (kills >= -> > and > 0 -> > 1)
+  ooo_s := "psionic-tensor-manifest-v1\nformat gguf-v3\nmetadata_sha256 0000000000000000000000000000000000000000000000000000000000000000\ntensors 2\ntensor b ggml_0 1 1 0 4 0000000000000000000000000000000000000000000000000000000000000000\ntensor a ggml_0 1 1 0 4 0000000000000000000000000000000000000000000000000000000000000000\n";
+  ooo_b: [512] u8; for k: 0..<ooo_s.count { ooo_b[k] = ooo_s[k]; }
+  #assert tm_parse_manifest(ooo_b[0..<ooo_s.count], out2[..]).status == TmStatus.duplicate;
+  // Isolate every || -> && in tm_parse_manifest by taking a COMPLETE valid manifest `mb[0..<mp]` and corrupting ONLY ONE token/length!
+  // 1) Line 1 wrong text (valid newline) -> format
+  c_m := mb; c_m[0] = 'x'; #assert tm_parse_manifest(c_m[0..<mp], out2[..]).status == TmStatus.format;
+  // 2) Line 3 wrong prefix (exact 80 chars, "metadata_sha25x ") -> format
+  c_m = mb; c_m[27 + 15 + 14] = 'x'; #assert tm_parse_manifest(c_m[0..<mp], out2[..]).status == TmStatus.format;
+  // 3) Line 4 wrong prefix ("tensorz 2") -> format
+  l4_off := 27 + 15 + 81;
+  c_m = mb; c_m[l4_off + 6] = 'z'; #assert tm_parse_manifest(c_m[0..<mp], out2[..]).status == TmStatus.format;
+  // 4) Tensor line wrong keyword ("tensoX") -> format
+  t0_off := l4_off + 10;
+  c_m = mb; c_m[t0_off + 5] = 'X'; #assert tm_parse_manifest(c_m[0..<mp], out2[..]).status == TmStatus.format;
+  // 5) Tensor line extra trailing token on valid manifest -> format
+  ext_m: [1024] u8; nl_t0 := t0_off; while mb[nl_t0] != '\n' { nl_t0 += 1; }
+  for k: 0..<nl_t0 { ext_m[k] = mb[k]; }
+  ext_m[nl_t0] = ' '; ext_m[nl_t0 + 1] = 'x';
+  for k: nl_t0..<mp { ext_m[k + 2] = mb[k]; }
+  #assert tm_parse_manifest(ext_m[0..<mp + 2], out2[..]).status == TmStatus.format;
+  // 6) manifest_root line wrong prefix (exact 78 chars, "manifest_roox ") -> format
+  c_m = mb; c_m[sm2.body_len + 12] = 'x'; #assert tm_parse_manifest(c_m[0..<mp], out2[..]).status == TmStatus.format;
+  // 7) sig line wrong keyword ("siX") -> format; sig line extra token -> format; sig line bad pk len (sig len ok) & bad sig len (pk len ok) -> bad_sig
+  c_m = mb; c_m[sm2.total_len + 2] = 'X'; #assert tm_parse_manifest(c_m[0..<mp], out2[..]).status == TmStatus.format;
+  // Valid body + malformed sig lines (bad tag, bad alg, bad pk len with valid sig len, valid pk len with bad sig len, extra token, bad hex, missing newline)
+  bad_sigs := [7] string.[
+    "bad ed25519 a b\n",
+    "sig rsa a b\n",
+    "sig ed25519 00 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\n",
+    "sig ed25519 0000000000000000000000000000000000000000000000000000000000000000 00\n",
+    "sig ed25519 0000000000000000000000000000000000000000000000000000000000000000 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 extra\n",
+    "sig ed25519 z000000000000000000000000000000000000000000000000000000000000000 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\n",
+    "sig ed25519 0000000000000000000000000000000000000000000000000000000000000000 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+  ];
+  for bi: 0..<7 {
+    s := bad_sigs[bi];
+    b_s: [2048] u8; for k: 0..<sm2.total_len { b_s[k] = mb[k]; }
+    for k: 0..<s.count { b_s[sm2.total_len + k] = s[k]; }
+    st_s := tm_parse_manifest(b_s[0..<sm2.total_len + s.count], out2[..]).status;
+    if bi == 2 || bi == 3 || bi == 5 { #assert st_s == TmStatus.bad_sig; }
+    else if bi == 1 { #assert st_s == TmStatus.unsupported; }
+    else { #assert st_s == TmStatus.format; }
+  }
+  // Duplicate ed25519 sig refused
+  mp_dup := tm_append_sig_line(TM_ALG_ED25519, pk32[..], sg64[..], mb[..], mp);
+  #assert tm_parse_manifest(mb[0..<mp_dup], out2[..]).status == TmStatus.duplicate;
+  // PQ sig line with valid pk len (64 hex) + wrong sig len (2 hex) -> bad_sig (kills || -> && on pk/sig length check)
+  pq_bad_s := "sig slh-dsa-sha2-128s 0000000000000000000000000000000000000000000000000000000000000000 00\n";
+  b_pq: [2048] u8; for k: 0..<sm2.total_len { b_pq[k] = mb[k]; }
+  for k: 0..<pq_bad_s.count { b_pq[sm2.total_len + k] = pq_bad_s[k]; }
+  #assert tm_parse_manifest(b_pq[0..<sm2.total_len + pq_bad_s.count], out2[..]).status == TmStatus.bad_sig;
+  // Valid parse of Safetensors rank 8
+  sm8 := tm_serialize_body(TM_FMT_SAFETENSORS, gm[..], t_r8[..], 1, sbuf[..], sr[..]);
+  #assert sm8.status == TmStatus.ok;
+  mp8 := tm_append_sig_line(TM_ALG_ED25519, pk32[..], sg64[..], sbuf[..], sm8.total_len);
+  #assert tm_parse_manifest(sbuf[0..<mp8], out2[..]).status == TmStatus.ok;
+  // Exact GGUF magic dispatch test: empty manifest + empty scratch -> capacity iff is_gguf, missing_sig iff !is_gguf!
+  gg4 := [4] u8.['G','G','U','F'];
+  #assert tm_verify_file_mem(gg4[..], em0[0..<0], pk32[..], mw[..], mt[..], pt[..], ptt[..], out2[..], out2[..], em0[0..<0], mr[..]) == TmStatus.capacity;
+  #assert tm_verify_file_mem(gg4[0..<3], em0[0..<0], pk32[..], mw[..], mt[..], pt[..], ptt[..], out2[..], out2[..], em0[0..<0], mr[..]) == TmStatus.missing_sig;
+  gg_x := [4] u8.['G','G','U','X'];
+  #assert tm_verify_file_mem(gg_x[..], em0[0..<0], pk32[..], mw[..], mt[..], pt[..], ptt[..], out2[..], out2[..], em0[0..<0], mr[..]) == TmStatus.missing_sig;
+  gg_x = [4] u8.['G','G','X','F'];
+  #assert tm_verify_file_mem(gg_x[..], em0[0..<0], pk32[..], mw[..], mt[..], pt[..], ptt[..], out2[..], out2[..], em0[0..<0], mr[..]) == TmStatus.missing_sig;
+  gg_x = [4] u8.['G','X','U','F'];
+  #assert tm_verify_file_mem(gg_x[..], em0[0..<0], pk32[..], mw[..], mt[..], pt[..], ptt[..], out2[..], out2[..], em0[0..<0], mr[..]) == TmStatus.missing_sig;
+  gg_x = [4] u8.['X','G','U','F'];
+  #assert tm_verify_file_mem(gg_x[..], em0[0..<0], pk32[..], mw[..], mt[..], pt[..], ptt[..], out2[..], out2[..], em0[0..<0], mr[..]) == TmStatus.missing_sig;
+  // Embedded GGUF with ONLY openagents.manifest.v1 (no openagents.sig.v1) -> missing_sig, and scratch_embed == 512 passes capacity check!
+  only_m: [128] u8;
+  om_p := tm_put_u32_le(only_m[..], 0, 0x46554747); om_p = tm_put_u32_le(only_m[..], om_p, 3);
+  om_p = tm_put_u64_le(only_m[..], om_p, 0); om_p = tm_put_u64_le(only_m[..], om_p, 1);
+  om_p = tm_put_gguf_str_kv(only_m[..], om_p, TM_GGUF_KEY_MANIFEST, kv4[..]);
+  scr512: [512] u8;
+  #assert tm_verify_file_mem(only_m[0..<om_p], em0[0..<0], pk32[..], mw[..], mt[..], pt[..], ptt[..], out2[..], out2[..], scr512[..], mr[..]) == TmStatus.missing_sig;
+  // Embedded GGUF with manifest length ~260 B in 512-byte scratch (256 < 260 -> capacity; 600/2 = 300 >= 260 -> ok; kills /2 -> /3 when manifest_len ~250 in 600-byte scratch!)
+  big_emb: [512] u8; for i: 0..<240 { big_emb[i] = 'a'; }
+  g_e2: [512] u8;
+  e2p := tm_put_u32_le(g_e2[..], 0, 0x46554747); e2p = tm_put_u32_le(g_e2[..], e2p, 3);
+  e2p = tm_put_u64_le(g_e2[..], e2p, 0); e2p = tm_put_u64_le(g_e2[..], e2p, 2);
+  e2p = tm_put_gguf_str_kv(g_e2[..], e2p, TM_GGUF_KEY_MANIFEST, big_emb[0..<240]);
+  e2p = tm_put_gguf_str_kv(g_e2[..], e2p, TM_GGUF_KEY_SIG, kv4[..]);
+  scr520: [520] u8;
+  // With half = 520/2 = 260 >= 240, inspect succeeds and parser returns format (not capacity!); if /2 became /3 (173 < 240), inspect returns capacity!
+  #assert tm_verify_file_mem(g_e2[0..<e2p], em0[0..<0], pk32[..], mw[..], mt[..], pt[..], ptt[..], out2[..], out2[..], scr520[..], mr[..]) == TmStatus.format;
+}
+
+// Last because hashing >1 MiB in interpreter is only needed to verify multi-chunk streaming.
+#test "streaming SHA-256 over > 1 MiB matches exact chunked reference" #steps 2000000000 {
+  big: [1048577] u8; big[0] = 1; big[1048576] = 2;
+  d_big: [32] u8; d_ref: [32] u8;
+  #assert tm_sha256_bytes(big[..], d_big[..]);
+  st_r: [112] u8; #assert sha256_init(st_r[..]) == SHA_OK;
+  #assert sha256_update_checked(st_r[..], big[0..<1048576], false) == SHA_OK;
+  #assert sha256_update_checked(st_r[..], big[1048576..<1048577], false) == SHA_OK;
+  #assert sha256_final_checked(st_r[..], d_ref[..], false) == SHA_OK && cb_ct_equal(d_big[..], d_ref[..]) == CB_MAX64;
+}

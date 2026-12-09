@@ -1,0 +1,225 @@
+// Authority Post-Quantum Signature Extension (`ML-DSA-65` / `SLH-DSA`) for
+// `psionic-tensor-manifest-v1` (`psionic/lib/tensor-manifest.coax`, RFC-001 / RFC-003).
+//
+// Separated from `tensor-manifest.coax` (same split as `oaci.coax` / `oaci-sign.coax`)
+// so core manifest & delta-sync `#authority` mutation sweeps finish in seconds.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/tensor-manifest-pq.coax --library --pkg coax=coax/lib
+//   ./coax/bin/coax mutate psionic/lib/tensor-manifest-pq.coax --root-only --native --jobs 8 --pkg coax=coax/lib
+#load "tensor-manifest.coax";
+#load "@coax/crypto/ml_dsa.coax";
+#load "@coax/crypto/slh_dsa.coax";
+#authority;
+
+tm_sign_mldsa65 :: (ws: [] MlDsaWork, root32: [] u8, sk: [] u8, out_sig: [] u8) -> bool #export_c #effects(all) {
+  if ws.count < 1 || root32.count != 32 || sk.count != MLDSA65_SK_BYTES || out_sig.count != MLDSA65_SIG_BYTES { return false; }
+  ctx: [27] u8;
+  tm_fill_domain(ctx[..]);
+  return mldsa65_sign_det(ws, sk, root32, ctx[..], out_sig);
+}
+
+tm_verify_mldsa65 :: (ws: [] MlDsaWork, root32: [] u8, pk: [] u8, sig: [] u8) -> bool #export_c #effects(all) {
+  if ws.count < 1 || root32.count != 32 || pk.count != MLDSA65_PK_BYTES || sig.count != MLDSA65_SIG_BYTES { return false; }
+  ctx: [27] u8;
+  tm_fill_domain(ctx[..]);
+  return mldsa65_verify(ws, pk, root32, ctx[..], sig);
+}
+
+tm_slh_code :: (alg: u8) -> int #effects(all) {
+  if alg == TM_ALG_SLHDSA128S { return SLH_ALG_SHA2_128S; }
+  if alg == TM_ALG_SLHDSA128F { return SLH_ALG_SHA2_128F; }
+  return -1;
+}
+
+tm_sign_slhdsa :: (alg: u8, ws: [] SlhDsaWork, root32: [] u8, sk: [] u8, out_sig: [] u8) -> bool #export_c #effects(all) {
+  if root32.count != 32 { return false; }
+  ctx: [27] u8;
+  tm_fill_domain(ctx[..]);
+  return slh_sign_det(tm_slh_code(alg), ws, sk, root32, ctx[..], out_sig);
+}
+
+tm_verify_slhdsa :: (alg: u8, ws: [] SlhDsaWork, root32: [] u8, pk: [] u8, sig: [] u8) -> bool #export_c #effects(all) {
+  if root32.count != 32 { return false; }
+  ctx: [27] u8;
+  tm_fill_domain(ctx[..]);
+  return slh_verify(tm_slh_code(alg), ws, pk, root32, ctx[..], sig);
+}
+
+tm_verify_manifest_pq :: (
+  text: [] u8,
+  parsed: TmParsedManifest,
+  expected_pq_alg: u8,
+  trusted_pq_pk: [] u8,
+  ml_ws: [] MlDsaWork,
+  slh_ws: [] SlhDsaWork
+) -> TmStatus #export_c #effects(all) {
+  if parsed.status != TmStatus.ok { return parsed.status; }
+  if expected_pq_alg != TM_ALG_MLDSA65 && expected_pq_alg != TM_ALG_SLHDSA128S && expected_pq_alg != TM_ALG_SLHDSA128F {
+    return TmStatus.unsupported;
+  }
+  if parsed.pq_alg != expected_pq_alg { return TmStatus.missing_sig; }
+  pk_bytes := tm_alg_pk_bytes(expected_pq_alg);
+  sig_bytes := tm_alg_sig_bytes(expected_pq_alg);
+  if trusted_pq_pk.count != pk_bytes ||
+     parsed.pq_pk_len != pk_bytes * 2 || parsed.pq_sig_len != sig_bytes * 2 ||
+     parsed.pq_pk_off < 0 || parsed.pq_pk_off > text.count - parsed.pq_pk_len ||
+     parsed.pq_sig_off < 0 || parsed.pq_sig_off > text.count - parsed.pq_sig_len {
+    return TmStatus.bad_sig;
+  }
+  pk_hex := cast(string) text[parsed.pq_pk_off..<parsed.pq_pk_off + parsed.pq_pk_len];
+  sig_hex := cast(string) text[parsed.pq_sig_off..<parsed.pq_sig_off + parsed.pq_sig_len];
+  root := parsed.manifest_root;
+
+  if expected_pq_alg == TM_ALG_MLDSA65 {
+    pk_buf: [MLDSA65_PK_BYTES] u8;
+    sig_buf: [MLDSA65_SIG_BYTES] u8;
+    if !tm_hex_decode(pk_hex, pk_buf[..]) || !tm_hex_decode(sig_hex, sig_buf[..]) {
+      return TmStatus.bad_sig;
+    }
+    if cb_ct_equal(pk_buf[..], trusted_pq_pk) != CB_MAX64 { return TmStatus.wrong_signer; }
+    if !tm_verify_mldsa65(ml_ws, root[..], pk_buf[..], sig_buf[..]) { return TmStatus.bad_sig; }
+    return TmStatus.ok;
+  }
+  pk_buf: [32] u8;
+  sig_buf: [SLH_128F_SIG_BYTES] u8;
+  if !tm_hex_decode(pk_hex, pk_buf[..]) || !tm_hex_decode(sig_hex, sig_buf[0..<sig_bytes]) {
+    return TmStatus.bad_sig;
+  }
+  if cb_ct_equal(pk_buf[..], trusted_pq_pk) != CB_MAX64 { return TmStatus.wrong_signer; }
+  if !tm_verify_slhdsa(expected_pq_alg, slh_ws, root[..], pk_buf[..], sig_buf[0..<sig_bytes]) {
+    return TmStatus.bad_sig;
+  }
+  return TmStatus.ok;
+}
+
+#test "PQ manifest API boundaries refuse bad workspace, lengths, algorithms, and bad hex" {
+  ml_ws: [1] MlDsaWork; slh_ws: [1] SlhDsaWork;
+  root: [32] u8;
+  ml_pk: [MLDSA65_PK_BYTES] u8; ml_sk: [MLDSA65_SK_BYTES] u8; ml_sig: [MLDSA65_SIG_BYTES] u8;
+  #assert !tm_sign_mldsa65(ml_ws[0..<0], root[..], ml_sk[..], ml_sig[..]);
+  #assert !tm_sign_mldsa65(ml_ws[..], root[0..<31], ml_sk[..], ml_sig[..]);
+  #assert !tm_sign_mldsa65(ml_ws[..], root[..], ml_sk[0..<MLDSA65_SK_BYTES - 1], ml_sig[..]);
+  #assert !tm_sign_mldsa65(ml_ws[..], root[..], ml_sk[..], ml_sig[0..<MLDSA65_SIG_BYTES - 1]);
+  #assert !tm_verify_mldsa65(ml_ws[0..<0], root[..], ml_pk[..], ml_sig[..]);
+  #assert !tm_verify_mldsa65(ml_ws[..], root[0..<31], ml_pk[..], ml_sig[..]);
+  #assert !tm_verify_mldsa65(ml_ws[..], root[..], ml_pk[0..<MLDSA65_PK_BYTES - 1], ml_sig[..]);
+  #assert !tm_verify_mldsa65(ml_ws[..], root[..], ml_pk[..], ml_sig[0..<MLDSA65_SIG_BYTES - 1]);
+
+  slh_pk: [32] u8; slh_sk: [64] u8; slh_sig: [SLH_128F_SIG_BYTES] u8;
+  #assert tm_slh_code(TM_ALG_SLHDSA128S) == SLH_ALG_SHA2_128S && tm_slh_code(TM_ALG_SLHDSA128F) == SLH_ALG_SHA2_128F && tm_slh_code(TM_ALG_ED25519) == -1;
+  #assert !tm_sign_slhdsa(TM_ALG_ED25519, slh_ws[..], root[..], slh_sk[..], slh_sig[..]);
+  #assert !tm_sign_slhdsa(TM_ALG_SLHDSA128F, slh_ws[0..<0], root[..], slh_sk[..], slh_sig[..]);
+  #assert !tm_sign_slhdsa(TM_ALG_SLHDSA128F, slh_ws[..], root[0..<31], slh_sk[..], slh_sig[..]);
+  #assert !tm_sign_slhdsa(TM_ALG_SLHDSA128F, slh_ws[..], root[..], slh_sk[0..<63], slh_sig[..]);
+  #assert !tm_sign_slhdsa(TM_ALG_SLHDSA128F, slh_ws[..], root[..], slh_sk[..], slh_sig[0..<SLH_128F_SIG_BYTES - 1]);
+  #assert !tm_verify_slhdsa(TM_ALG_ED25519, slh_ws[..], root[..], slh_pk[..], slh_sig[..]);
+  #assert !tm_verify_slhdsa(TM_ALG_SLHDSA128F, slh_ws[0..<0], root[..], slh_pk[..], slh_sig[..]);
+  #assert !tm_verify_slhdsa(TM_ALG_SLHDSA128F, slh_ws[..], root[0..<31], slh_pk[..], slh_sig[..]);
+  #assert !tm_verify_slhdsa(TM_ALG_SLHDSA128F, slh_ws[..], root[..], slh_pk[0..<31], slh_sig[..]);
+  #assert !tm_verify_slhdsa(TM_ALG_SLHDSA128F, slh_ws[..], root[..], slh_pk[..], slh_sig[0..<SLH_128F_SIG_BYTES - 1]);
+
+  txt: [64] u8;
+  #assert tm_verify_manifest_pq(txt[..], TmParsedManifest.{status = TmStatus.bad_sig}, TM_ALG_MLDSA65, ml_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.bad_sig;
+  #assert tm_verify_manifest_pq(txt[..], TmParsedManifest.{status = TmStatus.ok}, TM_ALG_ED25519, slh_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.unsupported;
+  #assert tm_verify_manifest_pq(txt[..], TmParsedManifest.{status = TmStatus.ok, pq_alg = TM_ALG_NONE}, TM_ALG_MLDSA65, ml_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.missing_sig;
+  #assert tm_verify_manifest_pq(txt[..], TmParsedManifest.{status = TmStatus.ok, pq_alg = TM_ALG_MLDSA65, pq_pk_off = -1, pq_pk_len = MLDSA65_PK_BYTES * 2, pq_sig_off = 0, pq_sig_len = MLDSA65_SIG_BYTES * 2}, TM_ALG_MLDSA65, ml_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.bad_sig;
+  #assert tm_verify_manifest_pq(txt[..], TmParsedManifest.{status = TmStatus.ok, pq_alg = TM_ALG_MLDSA65, pq_pk_off = 0, pq_pk_len = MLDSA65_PK_BYTES * 2 - 1, pq_sig_off = 0, pq_sig_len = MLDSA65_SIG_BYTES * 2}, TM_ALG_MLDSA65, ml_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.bad_sig;
+  #assert tm_verify_manifest_pq(txt[..], TmParsedManifest.{status = TmStatus.ok, pq_alg = TM_ALG_MLDSA65, pq_pk_off = 0, pq_pk_len = MLDSA65_PK_BYTES * 2, pq_sig_off = 0, pq_sig_len = MLDSA65_SIG_BYTES * 2 - 1}, TM_ALG_MLDSA65, ml_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.bad_sig;
+  #assert tm_verify_manifest_pq(txt[..], TmParsedManifest.{status = TmStatus.ok, pq_alg = TM_ALG_MLDSA65, pq_pk_off = 0, pq_pk_len = MLDSA65_PK_BYTES * 2, pq_sig_off = 0, pq_sig_len = MLDSA65_SIG_BYTES * 2}, TM_ALG_MLDSA65, ml_pk[0..<MLDSA65_PK_BYTES - 1], ml_ws[..], slh_ws[..]) == TmStatus.bad_sig;
+  #assert tm_verify_manifest_pq(txt[..], TmParsedManifest.{status = TmStatus.ok, pq_alg = TM_ALG_SLHDSA128S, pq_pk_off = 0, pq_pk_len = 64, pq_sig_off = -1, pq_sig_len = SLH_128S_SIG_BYTES * 2}, TM_ALG_SLHDSA128S, slh_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.bad_sig;
+  #assert tm_verify_manifest_pq(txt[..], TmParsedManifest.{status = TmStatus.ok, pq_alg = TM_ALG_SLHDSA128S, pq_pk_off = 0, pq_pk_len = 64, pq_sig_off = 0, pq_sig_len = SLH_128S_SIG_BYTES * 2}, TM_ALG_SLHDSA128S, slh_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.bad_sig;
+}
+
+#test "hybrid Ed25519 + ML-DSA-65 and Ed25519 + SLH-DSA manifest signatures round-trip and refuse tampering" #steps 3000000000 {
+  gguf := PG_OWNED;
+  mw: [20] PgMeta; mt: [20] PgMeta; pt: [4] PgTensor; ptt: [4] PgTensor;
+  tensors: [4] TmTensor; meta_sha: [32] u8; empty: [1] u8;
+  insp := tm_inspect_gguf_header(gguf[..], gguf.count, tensors[..], mw[..], mt[..], pt[..], ptt[..], meta_sha[..], empty[0..<0], empty[0..<0]);
+  #assert insp.status == TmStatus.ok && tm_hash_tensors_mem(gguf[..], tensors[..], insp.tensor_count) == TmStatus.ok;
+
+  body_ml: [16384] u8; root: [32] u8;
+  ser := tm_serialize_body(TM_FMT_GGUF_V3, meta_sha[..], tensors[..], insp.tensor_count, body_ml[..], root[..]);
+  #assert ser.status == TmStatus.ok;
+  ed_seed: [32] u8; for i: 0..<32 { ed_seed[i] = cast(u8) (i + 1); }
+  ed_pk: [32] u8; ed_sig: [64] u8;
+  #assert tm_sign_ed25519(root[..], ed_seed[..], ed_pk[..], ed_sig[..]);
+  pos := tm_append_sig_line(TM_ALG_ED25519, ed_pk[..], ed_sig[..], body_ml[..], ser.total_len);
+  #assert pos > 0;
+
+  ml_ws: [1] MlDsaWork;
+  ml_seed: [32] u8; for i: 0..<32 { ml_seed[i] = cast(u8) (i * 5 + 3); }
+  ml_pk: [MLDSA65_PK_BYTES] u8; ml_sk: [MLDSA65_SK_BYTES] u8; ml_sig: [MLDSA65_SIG_BYTES] u8;
+  #assert mldsa65_keygen(ml_ws[..], ml_seed[..], ml_pk[..], ml_sk[..]);
+  #assert tm_sign_mldsa65(ml_ws[..], root[..], ml_sk[..], ml_sig[..]);
+  pos = tm_append_sig_line(TM_ALG_MLDSA65, ml_pk[..], ml_sig[..], body_ml[..], pos);
+  #assert pos > 0;
+
+  slh_ws: [1] SlhDsaWork;
+  pt_out: [4] TmTensor;
+  pm := tm_verify_manifest_ed25519(body_ml[0..<pos], ed_pk[..], pt_out[..]);
+  #assert pm.status == TmStatus.ok && pm.sig_count == 2 && pm.pq_alg == TM_ALG_MLDSA65;
+  #assert tm_verify_manifest_pq(body_ml[0..<pos], pm, TM_ALG_MLDSA65, ml_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.ok;
+  bad_ml_pk := ml_pk; bad_ml_pk[0] ^= 1;
+  #assert tm_verify_manifest_pq(body_ml[0..<pos], pm, TM_ALG_MLDSA65, bad_ml_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.wrong_signer;
+  bad_ml_m := body_ml;
+  bad_ml_m[pos - 4] = ifx bad_ml_m[pos - 4] == '0' then '1' else '0';
+  #assert tm_verify_manifest_pq(bad_ml_m[0..<pos], pm, TM_ALG_MLDSA65, ml_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.bad_sig;
+  // Non-hex char in pk & sig spans refused as bad_sig
+  bad_ml_m = body_ml; bad_ml_m[pm.pq_pk_off] = 'z';
+  #assert tm_verify_manifest_pq(bad_ml_m[0..<pos], pm, TM_ALG_MLDSA65, ml_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.bad_sig;
+  bad_ml_m = body_ml; bad_ml_m[pm.pq_sig_off] = 'z';
+  #assert tm_verify_manifest_pq(bad_ml_m[0..<pos], pm, TM_ALG_MLDSA65, ml_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.bad_sig;
+  // Boundary slice exact end & offset-0 checks (kills all offset/length guard mutants)
+  #assert tm_verify_manifest_pq(body_ml[0..<pm.pq_sig_off + pm.pq_sig_len], pm, TM_ALG_MLDSA65, ml_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.ok;
+  #assert tm_verify_manifest_pq(body_ml[0..<pm.pq_sig_off + pm.pq_sig_len - 1], pm, TM_ALG_MLDSA65, ml_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.bad_sig;
+  // pk_off == 0, sig_off == 0 (in shifted slice), and pk_off == text.count - pk_len
+  pm_z := pm;
+  pm_z.pq_pk_off = 0;
+  pm_z.pq_sig_off = pm.pq_sig_off - pm.pq_pk_off;
+  #assert tm_verify_manifest_pq(body_ml[pm.pq_pk_off..<pos], pm_z, TM_ALG_MLDSA65, ml_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.ok;
+  // sig_off == 0 with pk placed after sig
+  swap_buf: [12288] u8;
+  for i: 0..<pm.pq_sig_len { swap_buf[i] = body_ml[pm.pq_sig_off + i]; }
+  for i: 0..<pm.pq_pk_len  { swap_buf[pm.pq_sig_len + i] = body_ml[pm.pq_pk_off + i]; }
+  pm_sw := pm;
+  pm_sw.pq_sig_off = 0;
+  pm_sw.pq_pk_off = pm.pq_sig_len;
+  tot_sw := pm.pq_sig_len + pm.pq_pk_len;
+  #assert tm_verify_manifest_pq(swap_buf[0..<tot_sw], pm_sw, TM_ALG_MLDSA65, ml_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.ok;
+  #assert tm_verify_manifest_pq(swap_buf[0..<tot_sw - 1], pm_sw, TM_ALG_MLDSA65, ml_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.bad_sig;
+  // Each individual failure with all other fields valid (kills || -> &&)
+  pm_one := pm; pm_one.pq_pk_off = -1;
+  #assert tm_verify_manifest_pq(body_ml[0..<pos], pm_one, TM_ALG_MLDSA65, ml_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.bad_sig;
+  pm_one = pm; pm_one.pq_sig_off = -1;
+  #assert tm_verify_manifest_pq(body_ml[0..<pos], pm_one, TM_ALG_MLDSA65, ml_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.bad_sig;
+  pm_one = pm; pm_one.pq_pk_len -= 1;
+  #assert tm_verify_manifest_pq(body_ml[0..<pos], pm_one, TM_ALG_MLDSA65, ml_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.bad_sig;
+  pm_one = pm; pm_one.pq_sig_len -= 1;
+  #assert tm_verify_manifest_pq(body_ml[0..<pos], pm_one, TM_ALG_MLDSA65, ml_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.bad_sig;
+  #assert tm_verify_manifest_pq(body_ml[0..<pos], pm, TM_ALG_MLDSA65, ml_pk[0..<MLDSA65_PK_BYTES - 1], ml_ws[..], slh_ws[..]) == TmStatus.bad_sig;
+
+  // SLH-DSA hybrid manifest
+  body_slh: [40960] u8;
+  ser2 := tm_serialize_body(TM_FMT_GGUF_V3, meta_sha[..], tensors[..], insp.tensor_count, body_slh[..], root[..]);
+  #assert ser2.status == TmStatus.ok;
+  pos2 := tm_append_sig_line(TM_ALG_ED25519, ed_pk[..], ed_sig[..], body_slh[..], ser2.total_len);
+  s48: [48] u8; for i: 0..<48 { s48[i] = cast,trunc(u8) (i * 7 + 1); }
+  slh_pk: [32] u8; slh_sk: [64] u8; slh_sig: [SLH_128F_SIG_BYTES] u8;
+  #assert slh_keygen(SLH_ALG_SHA2_128F, slh_ws[..], s48[..], slh_pk[..], slh_sk[..]);
+  #assert tm_sign_slhdsa(TM_ALG_SLHDSA128F, slh_ws[..], root[..], slh_sk[..], slh_sig[..]);
+  pos2 = tm_append_sig_line(TM_ALG_SLHDSA128F, slh_pk[..], slh_sig[..], body_slh[..], pos2);
+  #assert pos2 > 0;
+  ps := tm_verify_manifest_ed25519(body_slh[0..<pos2], ed_pk[..], pt_out[..]);
+  #assert ps.status == TmStatus.ok && ps.pq_alg == TM_ALG_SLHDSA128F;
+  #assert tm_verify_manifest_pq(body_slh[0..<pos2], ps, TM_ALG_SLHDSA128F, slh_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.ok;
+  bad_slh_pk := slh_pk; bad_slh_pk[0] ^= 1;
+  #assert tm_verify_manifest_pq(body_slh[0..<pos2], ps, TM_ALG_SLHDSA128F, bad_slh_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.wrong_signer;
+  bad_slh_m := body_slh;
+  bad_slh_m[pos2 - 4] = ifx bad_slh_m[pos2 - 4] == '0' then '1' else '0';
+  #assert tm_verify_manifest_pq(bad_slh_m[0..<pos2], ps, TM_ALG_SLHDSA128F, slh_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.bad_sig;
+  bad_slh_m = body_slh; bad_slh_m[ps.pq_pk_off] = 'z';
+  #assert tm_verify_manifest_pq(bad_slh_m[0..<pos2], ps, TM_ALG_SLHDSA128F, slh_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.bad_sig;
+  bad_slh_m = body_slh; bad_slh_m[ps.pq_sig_off] = 'z';
+  #assert tm_verify_manifest_pq(bad_slh_m[0..<pos2], ps, TM_ALG_SLHDSA128F, slh_pk[..], ml_ws[..], slh_ws[..]) == TmStatus.bad_sig;
+}

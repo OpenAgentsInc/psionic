@@ -1,6 +1,45 @@
 # Invariants — psionic/INVARIANTS.md
 
-> Scope: Psionic ML, tensors, kernels, models, serving, Pylon, robotics, ASR (89 invariants). Indexed from root [INVARIANTS.md](../INVARIANTS.md).
+> Scope: Psionic ML, tensors, kernels, models, serving, Pylon, robotics, ASR (90 invariants). Indexed from root [INVARIANTS.md](../INVARIANTS.md).
+
+## Signed per-tensor GGUF & Safetensors manifests (`psionic-tensor-manifest-v1`) and tensor-level delta sync enforce fail-closed verification before model load
+
+`psionic/lib/tensor-manifest.coax`, `psionic/lib/tensor-manifest-pq.coax`, and
+`psionic/lib/tensor-delta-sync.coax` (all `#authority`, zero surviving
+non-equivalent mutants) define canonical per-tensor weight authentication and
+tensor-level delta synchronization over both GGUF v3 (reusing `gguf.coax`) and
+generalized Safetensors (`F64..BOOL`, ranks `0..8`, arbitrary `__metadata__`):
+1. **Canonical detached & embedded equivalence:** `metadata_sha256` hashes
+   canonicalized header metadata while excluding `openagents.manifest.v1` and
+   `openagents.sig.v1` for GGUF v3, and every tensor entry commits to
+   `(name, dtype, rank, dims, offset, bytes, sha256)` sorted lexicographically
+   by `name` over `data_offset`-relative offsets. Detached `.psig` sidecars and
+   embedded GGUF v3 KV keys produce bit-identical `metadata_sha256` and
+   `manifest_root` digests, signed under domain separator
+   `"psionic.tensor-manifest.v1\0"` with Ed25519 and optional post-quantum
+   `ML-DSA-65` / `SLH-DSA` (`slh-dsa-sha2-128s`, `slh-dsa-sha2-128f`).
+2. **Fail-closed delta sync & LoRA overlay deltas:** `tds_plan_signed_delta`
+   verifies the target signed manifest before diffing `(name, sha256, bytes)`
+   into `unchanged_local[]` and `fetch_ranges[]`. `tds_reconstruct_mem` and
+   `psionic-manifest apply-delta` splice unchanged local tensors + fetched
+   changed ranges into a staging path and re-verify every tensor SHA-256,
+   `metadata_sha256`, `manifest_root`, and signature before atomic rename.
+   `tds_verify_lora_overlay` verifies companion signed LoRA Safetensors deltas
+   bound to a base `manifest_root`.
+3. **Load-time server enforcement & attestation binding:** `qwen4-serve.c` and
+   `inkling-serve.c` enforce `--verify-signer` / `PSIONIC_VERIFY_SIGNER` (and
+   optional `--verify-pq-signer` / `PSIONIC_VERIFY_PQ_SIGNER`) via streaming
+   `psionic_tm_verify_model_file` BEFORE `qwen4_session_open` / `ink_open_lora`
+   (refusing any tampered metadata, tampered tensor byte, truncation, or wrong
+   signer before `mmap` or GPU upload), expose `manifest_root` and
+   `lora_manifest_root` in `/props` and `/v1/oaci/keys`, and bind them via
+   `tm_binding_v2_digest` (`openagents.att.v2`).
+
+Check: `./coax/bin/coax test psionic/lib/tensor-manifest{,-pq}.coax` and
+`psionic/lib/tensor-delta-sync.coax` (`--library --pkg coax=coax/lib`, debug &
+`--release`), `./coax/bin/coax mutate --root-only --native` on all three
+modules (zero surviving non-equivalent mutants), and
+`psionic/tests/check_tensor_manifest_e2e.sh`.
 
 ## DeepSeek-V4.1 Maya-S workstation quantization, S > 2,414 prompt skip, and Metal 4 / CUDA .ptxb serving enforce >= 8-bit trunk, signed QzCard admission, and 0-ULP skip parity
 

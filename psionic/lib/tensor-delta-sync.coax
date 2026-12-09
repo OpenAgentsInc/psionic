@@ -1,0 +1,848 @@
+// Authority Tensor-Level Delta Plan, Local Splice, and Signed LoRA Overlay Sync
+// (`psionic/lib/tensor-delta-sync.coax`, OpenAgentsInc/psionic#1216).
+//
+// Given `(local_checkpoint, local_manifest)` and `target_signed_manifest`:
+//   1. Verifies `target_signed_manifest` signature fail-closed FIRST.
+//   2. Diffs tensors by `(name, sha256)` (plus exact byte length) into a canonical
+//      `TdsDeltaPlan` (`unchanged_local[]`, `fetch_ranges[]`).
+//   3. Reconstructs the target GGUF/Safetensors file into a staging buffer/path by
+//      splicing unchanged tensors directly from the local checkpoint and writing only
+//      newly fetched changed tensor ranges.
+//   4. Re-verifies every tensor SHA-256 + `metadata_sha256` + signature fail-closed
+//      before atomic promotion (zeroing staging bytes on any failure).
+//   5. Supports companion signed LoRA overlay deltas (`--lora` + `.psig`) for nightly
+//      full-weight retrains where every layer shifts slightly.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/tensor-delta-sync.coax --library --pkg coax=coax/lib
+//   ./coax/bin/coax mutate psionic/lib/tensor-delta-sync.coax --root-only --native --jobs 8 --pkg coax=coax/lib
+#load "tensor-manifest.coax";
+#authority;
+
+TdsStatus :: enum u8 {
+  ok;
+  invalid_arg;
+  sig_failed;
+  format_mismatch;
+  capacity;
+  bounds;
+  splice_failed;
+  verify_failed;
+  lora_invalid;
+}
+
+TdsLocalSplice :: struct {
+  target_index: int;
+  local_index: int;
+  local_file_offset: int;
+  target_file_offset: int;
+  bytes: int;
+  sha256: [32] u8;
+}
+
+TdsFetchRange :: struct {
+  target_index: int;
+  target_file_offset: int;
+  bytes: int;
+  sha256: [32] u8;
+}
+
+TdsDeltaPlan :: struct {
+  status: TdsStatus;
+  format: u8;
+  unchanged_count: int;
+  fetch_count: int;
+  unchanged_bytes: int;
+  fetch_bytes: int;
+  total_tensor_bytes: int;
+  header_changed: bool;
+  target_manifest_root: [32] u8;
+  target_metadata_sha256: [32] u8;
+}
+
+TdsLoraOverlay :: struct {
+  status: TdsStatus;
+  base_manifest_root: [32] u8;
+  lora_manifest_root: [32] u8;
+  combined_digest: [32] u8;
+  lora_tensor_count: int;
+  lora_total_bytes: int;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Two-Pointer Canonical Tensor Table Diff (`(name, sha256)` + `bytes`)
+// ---------------------------------------------------------------------------
+
+tds_tensor_desc_same :: (a: TmTensor, b: TmTensor) -> bool #effects(all) {
+  if a.name != b.name || a.dtype != b.dtype || a.rank != b.rank ||
+     a.offset != b.offset || a.bytes != b.bytes {
+    return false;
+  }
+  for ax: 0..<a.rank {
+    if a.dims[ax] != b.dims[ax] { return false; }
+  }
+  return true;
+}
+
+tds_diff_tables :: (
+  format: u8,
+  local_meta32: [] u8,
+  local_tensors: [] TmTensor,
+  local_count: int,
+  local_data_offset: int,
+  target_meta32: [] u8,
+  target_tensors: [] TmTensor,
+  target_count: int,
+  target_data_offset: int,
+  target_root32: [] u8,
+  out_unchanged: [] TdsLocalSplice,
+  out_fetch: [] TdsFetchRange
+) -> TdsDeltaPlan #export_c #effects(all) {
+  if (format != TM_FMT_GGUF_V3 && format != TM_FMT_SAFETENSORS) ||
+     local_meta32.count != 32 || target_meta32.count != 32 || target_root32.count != 32 ||
+     local_count < 0 || local_count > local_tensors.count ||
+     target_count < 0 || target_count > target_tensors.count ||
+     local_data_offset < 0 || local_data_offset > TM_FILE_MAX ||
+     target_data_offset < 0 || target_data_offset > TM_FILE_MAX {
+    return TdsDeltaPlan.{status = TdsStatus.invalid_arg};
+  }
+  t_rem := TM_FILE_MAX - target_data_offset;
+  l_rem := TM_FILE_MAX - local_data_offset;
+
+  plan := TdsDeltaPlan.{
+    status = TdsStatus.ok,
+    format = format,
+    header_changed = cb_ct_equal(local_meta32, target_meta32) != CB_MAX64 ||
+                     local_count != target_count ||
+                     local_data_offset != target_data_offset
+  };
+  for i: 0..<32 {
+    plan.target_manifest_root[i] = target_root32[i];
+    plan.target_metadata_sha256[i] = target_meta32[i];
+  }
+
+  li := 0;
+  for ti: 0..<target_count {
+    tt := target_tensors[ti];
+    if tt.offset < 0 || tt.bytes < 0 || tt.bytes > t_rem - tt.offset {
+      return TdsDeltaPlan.{status = TdsStatus.bounds};
+    }
+    t_off := target_data_offset + tt.offset;
+    plan.total_tensor_bytes += tt.bytes;
+
+    while li < local_count && tm_str_cmp(local_tensors[li].name, tt.name) < 0 {
+      li += 1;
+    }
+
+    matched := false;
+    if li < local_count && local_tensors[li].name == tt.name {
+      lt := local_tensors[li];
+      if !tds_tensor_desc_same(lt, tt) { plan.header_changed = true; }
+      lt_sha := lt.sha256;
+      tt_sha := tt.sha256;
+      if lt.bytes == tt.bytes && cb_ct_equal(lt_sha[..], tt_sha[..]) == CB_MAX64 {
+        if lt.offset < 0 || lt.bytes > l_rem - lt.offset {
+          return TdsDeltaPlan.{status = TdsStatus.bounds};
+        }
+        if plan.unchanged_count >= out_unchanged.count {
+          return TdsDeltaPlan.{status = TdsStatus.capacity};
+        }
+        out_unchanged[plan.unchanged_count] = TdsLocalSplice.{
+          target_index = ti,
+          local_index = li,
+          local_file_offset = local_data_offset + lt.offset,
+          target_file_offset = t_off,
+          bytes = tt.bytes,
+          sha256 = tt.sha256
+        };
+        plan.unchanged_count += 1;
+        plan.unchanged_bytes += tt.bytes;
+        matched = true;
+      }
+    } else {
+      plan.header_changed = true;
+    }
+
+    if !matched {
+      if plan.fetch_count >= out_fetch.count {
+        return TdsDeltaPlan.{status = TdsStatus.capacity};
+      }
+      out_fetch[plan.fetch_count] = TdsFetchRange.{
+        target_index = ti,
+        target_file_offset = t_off,
+        bytes = tt.bytes,
+        sha256 = tt.sha256
+      };
+      plan.fetch_count += 1;
+      plan.fetch_bytes += tt.bytes;
+    }
+  }
+  return plan;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Fail-Closed Signed Delta Planner
+// ---------------------------------------------------------------------------
+
+// Verifies `target_manifest_text` Ed25519 signature against `trusted_pk32` FIRST
+// (fail-closed), then diffs `(local_manifest_text, target_manifest_text)` into `TdsDeltaPlan`.
+// If `local_manifest_text.count == 0`, plans a full fetch (all target tensors in `out_fetch`).
+tds_plan_signed_delta :: (
+  local_manifest_text: [] u8,
+  local_data_offset: int,
+  target_manifest_text: [] u8,
+  target_data_offset: int,
+  trusted_pk32: [] u8,
+  local_t_buf: [] TmTensor,
+  target_t_buf: [] TmTensor,
+  out_unchanged: [] TdsLocalSplice,
+  out_fetch: [] TdsFetchRange
+) -> TdsDeltaPlan #export_c #effects(all) {
+  if trusted_pk32.count != 32 || local_data_offset < 0 || target_data_offset < 0 {
+    return TdsDeltaPlan.{status = TdsStatus.invalid_arg};
+  }
+  // Step 1: Verify target manifest signature fail-closed BEFORE reading local manifest or planning.
+  tp := tm_verify_manifest_ed25519(target_manifest_text, trusted_pk32, target_t_buf);
+  if tp.status != TmStatus.ok {
+    return TdsDeltaPlan.{status = TdsStatus.sig_failed};
+  }
+
+  local_meta: [32] u8;
+  local_count := 0;
+  if local_manifest_text.count > 0 {
+    lp := tm_parse_manifest(local_manifest_text, local_t_buf);
+    if lp.status != TmStatus.ok {
+      return TdsDeltaPlan.{status = TdsStatus.invalid_arg};
+    }
+    if lp.format != tp.format {
+      return TdsDeltaPlan.{status = TdsStatus.format_mismatch};
+    }
+    local_meta = lp.metadata_sha256;
+    local_count = lp.tensor_count;
+  }
+
+  t_meta := tp.metadata_sha256;
+  t_root := tp.manifest_root;
+  return tds_diff_tables(
+    tp.format,
+    local_meta[..], local_t_buf, local_count, local_data_offset,
+    t_meta[..], target_t_buf, tp.tensor_count, target_data_offset,
+    t_root[..],
+    out_unchanged, out_fetch
+  );
+}
+
+// Unsigned manifest diff helper for `psionic-manifest diff --old <a.psig> --new <b.psig>`
+// (still validates canonical manifest format and `manifest_root` of both manifests).
+tds_diff_manifests :: (
+  old_manifest_text: [] u8,
+  new_manifest_text: [] u8,
+  old_t_buf: [] TmTensor,
+  new_t_buf: [] TmTensor,
+  out_unchanged: [] TdsLocalSplice,
+  out_fetch: [] TdsFetchRange
+) -> TdsDeltaPlan #export_c #effects(all) {
+  op := tm_parse_manifest(old_manifest_text, old_t_buf);
+  if op.status != TmStatus.ok { return TdsDeltaPlan.{status = TdsStatus.invalid_arg}; }
+  np := tm_parse_manifest(new_manifest_text, new_t_buf);
+  if np.status != TmStatus.ok { return TdsDeltaPlan.{status = TdsStatus.invalid_arg}; }
+  if op.format != np.format { return TdsDeltaPlan.{status = TdsStatus.format_mismatch}; }
+  o_meta := op.metadata_sha256;
+  n_meta := np.metadata_sha256;
+  n_root := np.manifest_root;
+  return tds_diff_tables(
+    np.format,
+    o_meta[..], old_t_buf, op.tensor_count, 0,
+    n_meta[..], new_t_buf, np.tensor_count, 0,
+    n_root[..],
+    out_unchanged, out_fetch
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Fail-Closed Local Splice & Full Re-Verification Into Staging Buffer
+// ---------------------------------------------------------------------------
+
+tds_zero_slice :: (buf: [] u8) #effects(all) {
+  for i: 0..<buf.count { buf[i] = 0; }
+}
+
+tds_reconstruct_mem :: (
+  local_file: [] u8,
+  target_header: [] u8,
+  target_file_bytes: int,
+  fetched_concat: [] u8,
+  plan: TdsDeltaPlan,
+  unchanged: [] TdsLocalSplice,
+  fetch: [] TdsFetchRange,
+  target_manifest_text: [] u8,
+  trusted_pk32: [] u8,
+  meta_work: [] PgMeta,
+  meta_tmp: [] PgMeta,
+  pg_t: [] PgTensor,
+  pg_tmp: [] PgTensor,
+  parsed_t: [] TmTensor,
+  actual_t: [] TmTensor,
+  staging_out: [] u8,
+  out_root32: [] u8
+) -> TdsStatus #export_c #effects(all) {
+  if plan.status != TdsStatus.ok || trusted_pk32.count != 32 || out_root32.count != 32 ||
+     target_file_bytes < target_header.count || target_file_bytes > staging_out.count ||
+     plan.unchanged_count < 0 || plan.unchanged_count > unchanged.count ||
+     plan.fetch_count < 0 || plan.fetch_count > fetch.count {
+    return TdsStatus.invalid_arg;
+  }
+
+  // Copy target header and zero-initialize data section so inter-tensor alignment padding is strictly 0.
+  for i: 0..<target_header.count { staging_out[i] = target_header[i]; }
+  tds_zero_slice(staging_out[target_header.count..<target_file_bytes]);
+
+  // Splice unchanged tensors directly from local checkpoint.
+  for i: 0..<plan.unchanged_count {
+    s := unchanged[i];
+    if s.local_file_offset < 0 || s.target_file_offset < target_header.count || s.bytes < 0 ||
+       s.local_file_offset > local_file.count || s.bytes > local_file.count - s.local_file_offset ||
+       s.target_file_offset > target_file_bytes || s.bytes > target_file_bytes - s.target_file_offset {
+      tds_zero_slice(staging_out[0..<target_file_bytes]);
+      return TdsStatus.splice_failed;
+    }
+    for k: 0..<s.bytes {
+      staging_out[s.target_file_offset + k] = local_file[s.local_file_offset + k];
+    }
+  }
+
+  // Write only fetched changed tensor payloads into target offsets.
+  fcur := 0;
+  for i: 0..<plan.fetch_count {
+    f := fetch[i];
+    if f.target_file_offset < target_header.count || f.bytes < 0 ||
+       f.bytes > fetched_concat.count - fcur ||
+       f.target_file_offset > target_file_bytes || f.bytes > target_file_bytes - f.target_file_offset {
+      tds_zero_slice(staging_out[0..<target_file_bytes]);
+      return TdsStatus.splice_failed;
+    }
+    for k: 0..<f.bytes {
+      staging_out[f.target_file_offset + k] = fetched_concat[fcur + k];
+    }
+    fcur += f.bytes;
+  }
+  if fcur != fetched_concat.count {
+    tds_zero_slice(staging_out[0..<target_file_bytes]);
+    return TdsStatus.splice_failed;
+  }
+
+  // Re-verify EVERY tensor SHA-256 + metadata_sha256 + signature fail-closed before promotion!
+  got_root: [32] u8;
+  no_embed := target_manifest_text[0..<0]; // mutant: equivalent (scratch_embed is unused when target_manifest_text is non-empty)
+  vs := tm_verify_file_mem(
+    staging_out[0..<target_file_bytes],
+    target_manifest_text,
+    trusted_pk32,
+    meta_work, meta_tmp, pg_t, pg_tmp,
+    parsed_t, actual_t,
+    no_embed,
+    got_root[..]
+  );
+  want_root := plan.target_manifest_root;
+  if vs != TmStatus.ok || cb_ct_equal(got_root[..], want_root[..]) != CB_MAX64 {
+    tds_zero_slice(staging_out[0..<target_file_bytes]);
+    return TdsStatus.verify_failed;
+  }
+  for i: 0..<32 { out_root32[i] = got_root[i]; }
+  return TdsStatus.ok;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Companion Signed LoRA Overlay Delta Path (`--lora` + `.psig`)
+// ---------------------------------------------------------------------------
+
+// Validates a signed base model manifest paired with a signed LoRA adapter manifest
+// for nightly full-weight retrains where exact base tensor hashes shift everywhere.
+tds_verify_lora_overlay :: (
+  base_manifest_text: [] u8,
+  lora_manifest_text: [] u8,
+  trusted_pk32: [] u8,
+  base_t_buf: [] TmTensor,
+  lora_t_buf: [] TmTensor
+) -> TdsLoraOverlay #export_c #effects(all) {
+  if trusted_pk32.count != 32 { return TdsLoraOverlay.{status = TdsStatus.invalid_arg}; }
+  bp := tm_verify_manifest_ed25519(base_manifest_text, trusted_pk32, base_t_buf);
+  if bp.status != TmStatus.ok { return TdsLoraOverlay.{status = TdsStatus.sig_failed}; }
+  lp := tm_verify_manifest_ed25519(lora_manifest_text, trusted_pk32, lora_t_buf);
+  if lp.status != TmStatus.ok { return TdsLoraOverlay.{status = TdsStatus.sig_failed}; }
+  if lp.tensor_count == 0 { return TdsLoraOverlay.{status = TdsStatus.lora_invalid}; }
+
+  total := 0;
+  for i: 0..<lp.tensor_count { total += lora_t_buf[i].bytes; }
+  if total == 0 { return TdsLoraOverlay.{status = TdsStatus.lora_invalid}; }
+
+  // Domain-separated combined base + LoRA overlay digest:
+  // SHA-256("psionic.lora-overlay.v1\0" || base_manifest_root[32] || lora_manifest_root[32])
+  dom := "psionic.lora-overlay.v1";
+  buf: [88] u8; // 24 + 32 + 32
+  for i: 0..<23 { buf[i] = dom[i]; }
+  for i: 0..<32 {
+    buf[24 + i] = bp.manifest_root[i];
+    buf[56 + i] = lp.manifest_root[i];
+  }
+  out := TdsLoraOverlay.{
+    status = TdsStatus.ok,
+    base_manifest_root = bp.manifest_root,
+    lora_manifest_root = lp.manifest_root,
+    lora_tensor_count = lp.tensor_count,
+    lora_total_bytes = total
+  };
+  _ = tm_sha256_bytes(buf[..], out.combined_digest[..]);
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// #test & #forall Authority Checks
+// ---------------------------------------------------------------------------
+
+#test "GGUF v3 delta diff & splice reconstructs bit-identical v2 from v1 + only changed tensors" #steps 1000000000 {
+  // Use PG_LAYOUTS (36 tensors!) as v1 checkpoint; mutate 2 tensors + 1 metadata byte for v2!
+  v1 := PG_LAYOUTS;
+  v2 := PG_LAYOUTS;
+  mw: [20] PgMeta; mt: [20] PgMeta; pt: [40] PgTensor; ptt: [40] PgTensor;
+  t1: [40] TmTensor; t2: [40] TmTensor; m1_sha: [32] u8; m2_sha: [32] u8; empty: [1] u8;
+
+  // Inspect v1
+  i1 := tm_inspect_gguf_header(v1[..], v1.count, t1[..], mw[..], mt[..], pt[..], ptt[..], m1_sha[..], empty[0..<0], empty[0..<0]);
+  #assert i1.status == TmStatus.ok && i1.tensor_count == 36 && i1.data_offset == 2176;
+  #assert tm_hash_tensors_mem(v1[..], t1[..], i1.tensor_count) == TmStatus.ok;
+
+  // Mutate 1 metadata byte (mw[2] is u8 value) AND 2 tensors (sorted indices 3 and 27) in v2!
+  v2[mw[2].begin] ^= 1;
+  v2[t1[3].file_begin] ^= 0x5A;
+  v2[t1[27].file_begin + 1] ^= 0xA5;
+
+  i2 := tm_inspect_gguf_header(v2[..], v2.count, t2[..], mw[..], mt[..], pt[..], ptt[..], m2_sha[..], empty[0..<0], empty[0..<0]);
+  #assert i2.status == TmStatus.ok && i2.tensor_count == 36 && i2.data_offset == 2176;
+  #assert tm_hash_tensors_mem(v2[..], t2[..], i2.tensor_count) == TmStatus.ok;
+
+  // Sign v1 & v2 manifests
+  seed: [32] u8; for i: 0..<32 { seed[i] = cast(u8) (i * 5 + 11); }
+  pk: [32] u8; sig1: [64] u8; sig2: [64] u8; r1: [32] u8; r2: [32] u8;
+  man1: [8192] u8; man2: [8192] u8;
+  s1 := tm_serialize_body(TM_FMT_GGUF_V3, m1_sha[..], t1[..], 36, man1[..], r1[..]);
+  s2 := tm_serialize_body(TM_FMT_GGUF_V3, m2_sha[..], t2[..], 36, man2[..], r2[..]);
+  #assert s1.status == TmStatus.ok && s2.status == TmStatus.ok;
+  #assert tm_sign_ed25519(r1[..], seed[..], pk[..], sig1[..]);
+  #assert tm_sign_ed25519(r2[..], seed[..], pk[..], sig2[..]);
+  l1 := tm_append_sig_line(TM_ALG_ED25519, pk[..], sig1[..], man1[..], s1.total_len);
+  l2 := tm_append_sig_line(TM_ALG_ED25519, pk[..], sig2[..], man2[..], s2.total_len);
+  #assert l1 > 0 && l2 > 0;
+
+  // Plan delta (fail-closed signature verification FIRST)
+  lt_buf: [40] TmTensor; tt_buf: [40] TmTensor;
+  unch: [40] TdsLocalSplice; fch: [40] TdsFetchRange;
+  plan := tds_plan_signed_delta(man1[0..<l1], i1.data_offset, man2[0..<l2], i2.data_offset, pk[..], lt_buf[..], tt_buf[..], unch[..], fch[..]);
+  #assert plan.status == TdsStatus.ok && plan.unchanged_count == 34 && plan.fetch_count == 2 && plan.header_changed;
+  #assert plan.unchanged_bytes + plan.fetch_bytes == plan.total_tensor_bytes;
+  #assert fch[0].target_index == 3 && fch[1].target_index == 27;
+
+  // Assemble ONLY the 2 fetched changed tensor payloads from v2
+  fetched: [1024] u8; fpos := 0;
+  for k: 0..<plan.fetch_count {
+    fr := fch[k];
+    for b: 0..<fr.bytes { fetched[fpos + b] = v2[fr.target_file_offset + b]; }
+    fpos += fr.bytes;
+  }
+  #assert fpos == plan.fetch_bytes;
+
+  // Reconstruct v2 into staging from v1 + target header + ONLY the 2 changed tensors!
+  staging: [8192] u8; got_root: [32] u8;
+  pt_out: [40] TmTensor; act_out: [40] TmTensor;
+  rs := tds_reconstruct_mem(
+    v1[..], v2[0..<i2.data_offset], v2.count, fetched[0..<fpos],
+    plan, unch[..], fch[..], man2[0..<l2], pk[..],
+    mw[..], mt[..], pt[..], ptt[..], pt_out[..], act_out[..],
+    staging[..], got_root[..]
+  );
+  #assert rs == TdsStatus.ok && cb_ct_equal(got_root[..], r2[..]) == CB_MAX64;
+  // Confirm BIT-IDENTICAL v2 output!
+  for i: 0..<v2.count { #assert staging[i] == v2[i]; }
+
+  // Tampered fetched byte is refused fail-closed AND staging buffer is wiped!
+  bad_fetch := fetched;
+  bad_fetch[0] ^= 1;
+  rs_bad := tds_reconstruct_mem(
+    v1[..], v2[0..<i2.data_offset], v2.count, bad_fetch[0..<fpos],
+    plan, unch[..], fch[..], man2[0..<l2], pk[..],
+    mw[..], mt[..], pt[..], ptt[..], pt_out[..], act_out[..],
+    staging[..], got_root[..]
+  );
+  #assert rs_bad == TdsStatus.verify_failed && staging[0] == 0 && staging[i2.data_offset] == 0;
+
+  // Tampered target manifest signature refuses BEFORE planning!
+  bad_pk := pk; bad_pk[0] ^= 1;
+  #assert tds_plan_signed_delta(man1[0..<l1], i1.data_offset, man2[0..<l2], i2.data_offset, bad_pk[..], lt_buf[..], tt_buf[..], unch[..], fch[..]).status == TdsStatus.sig_failed;
+
+  // Unsigned diff helper agrees with exact counts & bytes & relative offsets
+  dp := tds_diff_manifests(man1[0..<l1], man2[0..<l2], lt_buf[..], tt_buf[..], unch[..], fch[..]);
+  #assert dp.status == TdsStatus.ok && dp.unchanged_count == 34 && dp.fetch_count == 2 && dp.fetch_bytes == plan.fetch_bytes;
+  #assert unch[0].local_file_offset == lt_buf[unch[0].local_index].offset && unch[0].target_file_offset == tt_buf[unch[0].target_index].offset;
+  #assert cb_ct_equal(dp.target_metadata_sha256[..], m2_sha[..]) == CB_MAX64;
+}
+
+#test "delta planner, descriptor equality, splice bounds, and LoRA overlay kill all edge mutants" #steps 1000000000 {
+  // 1. tds_tensor_desc_same across every field
+  ta := TmTensor.{name = "w", dtype = 1, rank = 2, dims = [8] int.[4, 8, 0, 0, 0, 0, 0, 0], offset = 64, bytes = 32};
+  tb := ta;
+  #assert tds_tensor_desc_same(ta, tb);
+  tb = ta; tb.name = "x";    #assert !tds_tensor_desc_same(ta, tb);
+  tb = ta; tb.dtype = 2;     #assert !tds_tensor_desc_same(ta, tb);
+  tb = ta; tb.rank = 1;      #assert !tds_tensor_desc_same(ta, tb);
+  tb = ta; tb.offset = 128;  #assert !tds_tensor_desc_same(ta, tb);
+  tb = ta; tb.bytes = 64;    #assert !tds_tensor_desc_same(ta, tb);
+  tb = ta; tb.dims[0] = 5;   #assert !tds_tensor_desc_same(ta, tb);
+  tb = ta; tb.dims[1] = 9;   #assert !tds_tensor_desc_same(ta, tb);
+
+  // 2. tds_diff_tables invalid args, boundaries, header_changed, capacities, and multi-skip merge
+  m_a: [32] u8; m_b: [32] u8; rt: [32] u8;
+  for i: 0..<32 { m_a[i] = cast(u8) (i + 1); m_b[i] = m_a[i]; rt[i] = cast(u8) (i + 9); }
+  lt: [3] TmTensor; tt: [2] TmTensor;
+  lt[0] = TmTensor.{name = "a0", dtype = 2, rank = 1, dims = [8] int.[1,0,0,0,0,0,0,0], offset = 0, bytes = 4};
+  lt[1] = TmTensor.{name = "a1", dtype = 2, rank = 1, dims = [8] int.[1,0,0,0,0,0,0,0], offset = 4, bytes = 4};
+  lt[2] = TmTensor.{name = "b0", dtype = 2, rank = 1, dims = [8] int.[1,0,0,0,0,0,0,0], offset = 8, bytes = 4};
+  tt[0] = lt[2];
+  tt[1] = TmTensor.{name = "c0", dtype = 2, rank = 1, dims = [8] int.[1,0,0,0,0,0,0,0], offset = 12, bytes = 4};
+  u: [4] TdsLocalSplice; f: [4] TdsFetchRange;
+
+  // Invalid args
+  #assert tds_diff_tables(0, m_a[..], lt[..], 1, 0, m_b[..], tt[..], 1, 0, rt[..], u[..], f[..]).status == TdsStatus.invalid_arg;
+  #assert tds_diff_tables(TM_FMT_GGUF_V3, m_a[0..<31], lt[..], 1, 0, m_b[..], tt[..], 1, 0, rt[..], u[..], f[..]).status == TdsStatus.invalid_arg;
+  #assert tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], lt[..], 1, 0, m_b[0..<31], tt[..], 1, 0, rt[..], u[..], f[..]).status == TdsStatus.invalid_arg;
+  #assert tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], lt[..], 1, 0, m_b[..], tt[..], 1, 0, rt[0..<31], u[..], f[..]).status == TdsStatus.invalid_arg;
+  #assert tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], lt[..], -1, 0, m_b[..], tt[..], 1, 0, rt[..], u[..], f[..]).status == TdsStatus.invalid_arg;
+  #assert tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], lt[..], 4, 0, m_b[..], tt[..], 1, 0, rt[..], u[..], f[..]).status == TdsStatus.invalid_arg;
+  #assert tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], lt[..], 1, 0, m_b[..], tt[..], -1, 0, rt[..], u[..], f[..]).status == TdsStatus.invalid_arg;
+  #assert tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], lt[..], 1, 0, m_b[..], tt[..], 3, 0, rt[..], u[..], f[..]).status == TdsStatus.invalid_arg;
+  #assert tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], lt[..], 1, -1, m_b[..], tt[..], 1, 0, rt[..], u[..], f[..]).status == TdsStatus.invalid_arg;
+  #assert tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], lt[..], 1, TM_FILE_MAX + 1, m_b[..], tt[..], 1, 0, rt[..], u[..], f[..]).status == TdsStatus.invalid_arg;
+  #assert tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], lt[..], 1, 0, m_b[..], tt[..], 1, -1, rt[..], u[..], f[..]).status == TdsStatus.invalid_arg;
+  #assert tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], lt[..], 1, 0, m_b[..], tt[..], 1, TM_FILE_MAX + 1, rt[..], u[..], f[..]).status == TdsStatus.invalid_arg;
+
+  // Exact counts == array lengths, target_count == 0, 1-skip (kills li+=1 -> li+=2) and 2-skip
+  tt_skip1 := [1] TmTensor.[lt[1]];
+  p_s1 := tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], lt[..], 3, 0, m_b[..], tt_skip1[..], 1, 0, rt[..], u[..], f[..]);
+  #assert p_s1.status == TdsStatus.ok && p_s1.unchanged_count == 1 && u[0].local_index == 1;
+  p0 := tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], lt[..], 3, 0, m_b[..], tt[..], 0, 0, rt[..], u[..], f[..]);
+  #assert p0.status == TdsStatus.ok && p0.unchanged_count == 0 && p0.fetch_count == 0 && p0.header_changed;
+  p_skip := tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], lt[..], 3, 0, m_b[..], tt[..], 2, 0, rt[..], u[0..<1], f[0..<1]);
+  #assert p_skip.status == TdsStatus.ok && p_skip.unchanged_count == 1 && p_skip.fetch_count == 1 && u[0].local_index == 2;
+  // Exact capacity failures
+  #assert tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], lt[..], 3, 0, m_b[..], tt[..], 2, 0, rt[..], u[0..<0], f[0..<1]).status == TdsStatus.capacity;
+  #assert tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], lt[..], 3, 0, m_b[..], tt[..], 2, 0, rt[..], u[0..<1], f[0..<0]).status == TdsStatus.capacity;
+
+  // header_changed sensitivity: identical -> false; only data_offset -> true; only count -> true; only desc -> true; only new name -> true
+  s_one := [1] TmTensor.[lt[0]];
+  t_one := [1] TmTensor.[lt[0]];
+  #assert !tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], s_one[..], 1, 64, m_b[..], t_one[..], 1, 64, rt[..], u[..], f[..]).header_changed;
+  #assert tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], s_one[..], 1, 64, m_b[..], t_one[..], 1, 128, rt[..], u[..], f[..]).header_changed;
+  t_desc := t_one; t_desc[0].dtype = 3;
+  #assert tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], s_one[..], 1, 64, m_b[..], t_desc[..], 1, 64, rt[..], u[..], f[..]).header_changed;
+  t_new := t_one; t_new[0].name = "z0";
+  #assert tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], s_one[..], 1, 64, m_b[..], t_new[..], 1, 64, rt[..], u[..], f[..]).header_changed;
+  // Two identical local/target tensors where second target has a > local[0]: kills li += 1 removal on match
+  s_two := [2] TmTensor.[lt[0], lt[1]];
+  t_two := [2] TmTensor.[lt[0], lt[1]];
+  p_two := tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], s_two[..], 2, 0, m_b[..], t_two[..], 2, 0, rt[..], u[..], f[..]);
+  #assert p_two.status == TdsStatus.ok && !p_two.header_changed && p_two.unchanged_count == 2;
+  // Local ends before second target (kills li < local_count -> <=)
+  p_end := tds_diff_tables(TM_FMT_GGUF_V3, m_a[..], s_one[..], 1, 0, m_b[..], t_two[..], 2, 0, rt[..], u[..], f[..]);
+  #assert p_end.status == TdsStatus.ok && p_end.unchanged_count == 1 && p_end.fetch_count == 1;
+
+  // Target & local overflow/negative bounds (including exact TM_FILE_MAX endpoints and bytes == 0)
+  t_bnd := t_one;
+  t_bnd[0].bytes = 0;
+  #assert tds_diff_tables(TM_FMT_SAFETENSORS, m_a[..], s_one[..], 1, 0, m_b[..], t_bnd[..], 1, TM_FILE_MAX, rt[..], u[..], f[..]).status == TdsStatus.ok;
+  t_bnd[0].offset = -1;
+  #assert tds_diff_tables(TM_FMT_SAFETENSORS, m_a[..], s_one[..], 1, 0, m_b[..], t_bnd[..], 1, 0, rt[..], u[..], f[..]).status == TdsStatus.bounds;
+  t_bnd[0].offset = 0; t_bnd[0].bytes = -1;
+  #assert tds_diff_tables(TM_FMT_SAFETENSORS, m_a[..], s_one[..], 1, 0, m_b[..], t_bnd[..], 1, 0, rt[..], u[..], f[..]).status == TdsStatus.bounds;
+  t_bnd[0].offset = 1; t_bnd[0].bytes = 0;
+  #assert tds_diff_tables(TM_FMT_SAFETENSORS, m_a[..], s_one[..], 1, 0, m_b[..], t_bnd[..], 1, TM_FILE_MAX, rt[..], u[..], f[..]).status == TdsStatus.bounds;
+  t_bnd[0].offset = 10; t_bnd[0].bytes = TM_FILE_MAX - 10;
+  #assert tds_diff_tables(TM_FMT_SAFETENSORS, m_a[..], s_one[..], 1, 0, m_b[..], t_bnd[..], 1, 0, rt[..], u[..], f[..]).status == TdsStatus.ok;
+  t_bnd[0].offset = 10; t_bnd[0].bytes = TM_FILE_MAX - 9;
+  #assert tds_diff_tables(TM_FMT_SAFETENSORS, m_a[..], s_one[..], 1, 0, m_b[..], t_bnd[..], 1, 0, rt[..], u[..], f[..]).status == TdsStatus.bounds;
+  t_bnd[0].offset = 5; t_bnd[0].bytes = TM_FILE_MAX - 10;
+  #assert tds_diff_tables(TM_FMT_SAFETENSORS, m_a[..], s_one[..], 1, 0, m_b[..], t_bnd[..], 1, 5, rt[..], u[..], f[..]).status == TdsStatus.ok;
+  #assert tds_diff_tables(TM_FMT_SAFETENSORS, m_a[..], s_one[..], 1, 0, m_b[..], t_bnd[..], 1, 6, rt[..], u[..], f[..]).status == TdsStatus.bounds;
+
+  // Local bounds on matched tensor
+  s_bnd := s_one; s_bnd[0].bytes = 0; t_bnd = s_bnd;
+  #assert tds_diff_tables(TM_FMT_SAFETENSORS, m_a[..], s_bnd[..], 1, TM_FILE_MAX, m_b[..], t_bnd[..], 1, 0, rt[..], u[..], f[..]).status == TdsStatus.ok;
+  s_bnd[0].offset = -1;
+  #assert tds_diff_tables(TM_FMT_SAFETENSORS, m_a[..], s_bnd[..], 1, 0, m_b[..], t_bnd[..], 1, 0, rt[..], u[..], f[..]).status == TdsStatus.bounds;
+  s_bnd[0].offset = 1;
+  #assert tds_diff_tables(TM_FMT_SAFETENSORS, m_a[..], s_bnd[..], 1, TM_FILE_MAX, m_b[..], t_bnd[..], 1, 0, rt[..], u[..], f[..]).status == TdsStatus.bounds;
+  s_bnd[0].offset = 5; s_bnd[0].bytes = TM_FILE_MAX - 10; t_bnd[0].offset = 0; t_bnd[0].bytes = TM_FILE_MAX - 10;
+  #assert tds_diff_tables(TM_FMT_SAFETENSORS, m_a[..], s_bnd[..], 1, 5, m_b[..], t_bnd[..], 1, 0, rt[..], u[..], f[..]).status == TdsStatus.ok;
+  #assert tds_diff_tables(TM_FMT_SAFETENSORS, m_a[..], s_bnd[..], 1, 6, m_b[..], t_bnd[..], 1, 0, rt[..], u[..], f[..]).status == TdsStatus.bounds;
+
+  // 3. tds_plan_signed_delta arg & local_manifest_text == 1 byte & identical manifests (header_changed == false)
+  gguf := PG_OWNED;
+  mw: [20] PgMeta; mt: [20] PgMeta; pt: [4] PgTensor; ptt: [4] PgTensor;
+  gt: [4] TmTensor; gm: [32] u8; empty: [1] u8;
+  gi := tm_inspect_gguf_header(gguf[..], gguf.count, gt[..], mw[..], mt[..], pt[..], ptt[..], gm[..], empty[0..<0], empty[0..<0]);
+  #assert gi.status == TmStatus.ok && tm_hash_tensors_mem(gguf[..], gt[..], gi.tensor_count) == TmStatus.ok;
+  man: [2048] u8; gr: [32] u8; seed: [32] u8; pk: [32] u8; sig: [64] u8;
+  for i: 0..<32 { seed[i] = cast(u8) (i + 3); }
+  ser := tm_serialize_body(TM_FMT_GGUF_V3, gm[..], gt[..], gi.tensor_count, man[..], gr[..]);
+  #assert ser.status == TmStatus.ok && tm_sign_ed25519(gr[..], seed[..], pk[..], sig[..]);
+  mlen := tm_append_sig_line(TM_ALG_ED25519, pk[..], sig[..], man[..], ser.total_len);
+  l_buf: [4] TmTensor; t_buf: [4] TmTensor;
+  #assert tds_plan_signed_delta(man[0..<mlen], 576, man[0..<mlen], 576, pk[0..<31], l_buf[..], t_buf[..], u[..], f[..]).status == TdsStatus.invalid_arg;
+  #assert tds_plan_signed_delta(man[0..<mlen], -1, man[0..<mlen], 576, pk[..], l_buf[..], t_buf[..], u[..], f[..]).status == TdsStatus.invalid_arg;
+  #assert tds_plan_signed_delta(man[0..<mlen], 576, man[0..<mlen], -1, pk[..], l_buf[..], t_buf[..], u[..], f[..]).status == TdsStatus.invalid_arg;
+  one_b := [1] u8.['x'];
+  #assert tds_plan_signed_delta(one_b[..], 0, man[0..<mlen], 576, pk[..], l_buf[..], t_buf[..], u[..], f[..]).status == TdsStatus.invalid_arg;
+  p_same := tds_plan_signed_delta(man[0..<mlen], 576, man[0..<mlen], 576, pk[..], l_buf[..], t_buf[..], u[..], f[..]);
+  #assert p_same.status == TdsStatus.ok && !p_same.header_changed && p_same.unchanged_count == 2 && p_same.fetch_count == 0;
+
+  // 4. tds_reconstruct_mem: dirty staging (kills zeroing removal!), exact sizes, all invalid_arg & splice_failed & verify_failed
+  stg: [704] u8;
+  for i: 0..<stg.count { stg[i] = 0xAA; }
+  got_r: [32] u8; got_r[0] = gr[0] ^ 0xFF;
+  pt_o: [4] TmTensor; act_o: [4] TmTensor;
+  // Exact staging_out == target_file_bytes (676), dirty inter-tensor gap [608..640) must be zeroed!
+  #assert tds_reconstruct_mem(gguf[..], gguf[0..<576], gguf.count, empty[0..<0], p_same, u[0..<2], f[0..<0], man[0..<mlen], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_o[..], act_o[..], stg[0..<gguf.count], got_r[..]) == TdsStatus.ok;
+  #assert stg[608] == 0 && cb_ct_equal(got_r[..], gr[..]) == CB_MAX64;
+
+  // invalid_arg branches
+  bad_p := p_same; bad_p.status = TdsStatus.bounds;
+  #assert tds_reconstruct_mem(gguf[..], gguf[0..<576], gguf.count, empty[0..<0], bad_p, u[0..<2], f[0..<0], man[0..<mlen], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_o[..], act_o[..], stg[..], got_r[..]) == TdsStatus.invalid_arg;
+  #assert tds_reconstruct_mem(gguf[..], gguf[0..<576], gguf.count, empty[0..<0], p_same, u[0..<2], f[0..<0], man[0..<mlen], pk[0..<31], mw[..], mt[..], pt[..], ptt[..], pt_o[..], act_o[..], stg[..], got_r[..]) == TdsStatus.invalid_arg;
+  #assert tds_reconstruct_mem(gguf[..], gguf[0..<576], gguf.count, empty[0..<0], p_same, u[0..<2], f[0..<0], man[0..<mlen], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_o[..], act_o[..], stg[..], got_r[0..<31]) == TdsStatus.invalid_arg;
+  #assert tds_reconstruct_mem(gguf[..], gguf[0..<576], 575, empty[0..<0], p_same, u[0..<2], f[0..<0], man[0..<mlen], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_o[..], act_o[..], stg[..], got_r[..]) == TdsStatus.invalid_arg;
+  #assert tds_reconstruct_mem(gguf[..], gguf[0..<576], gguf.count, empty[0..<0], p_same, u[0..<2], f[0..<0], man[0..<mlen], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_o[..], act_o[..], stg[0..<gguf.count - 1], got_r[..]) == TdsStatus.invalid_arg;
+  bad_p = p_same; bad_p.unchanged_count = -1;
+  #assert tds_reconstruct_mem(gguf[..], gguf[0..<576], gguf.count, empty[0..<0], bad_p, u[0..<2], f[0..<0], man[0..<mlen], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_o[..], act_o[..], stg[..], got_r[..]) == TdsStatus.invalid_arg;
+  bad_p = p_same; bad_p.unchanged_count = 3;
+  #assert tds_reconstruct_mem(gguf[..], gguf[0..<576], gguf.count, empty[0..<0], bad_p, u[0..<2], f[0..<0], man[0..<mlen], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_o[..], act_o[..], stg[..], got_r[..]) == TdsStatus.invalid_arg;
+  bad_p = p_same; bad_p.fetch_count = -1;
+  #assert tds_reconstruct_mem(gguf[..], gguf[0..<576], gguf.count, empty[0..<0], bad_p, u[0..<2], f[0..<0], man[0..<mlen], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_o[..], act_o[..], stg[..], got_r[..]) == TdsStatus.invalid_arg;
+  bad_p = p_same; bad_p.fetch_count = 1;
+  #assert tds_reconstruct_mem(gguf[..], gguf[0..<576], gguf.count, empty[0..<0], bad_p, u[0..<2], f[0..<0], man[0..<mlen], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_o[..], act_o[..], stg[..], got_r[..]) == TdsStatus.invalid_arg;
+
+  // Metadata-only GGUF with target_file_bytes == target_header.count (kills < -> <= on line 291 and 0-count boundaries)
+  z_gg: [32] u8; z_gg[0] = 'G'; z_gg[1] = 'G'; z_gg[2] = 'U'; z_gg[3] = 'F'; z_gg[4] = 3;
+  zm: [32] u8; zt: [1] TmTensor;
+  zi := tm_inspect_gguf_header(z_gg[0..<24], 24, zt[..], mw[..], mt[..], pt[..], ptt[..], zm[..], empty[0..<0], empty[0..<0]);
+  #assert zi.status == TmStatus.ok;
+  zman: [512] u8; zr: [32] u8; zsig: [64] u8;
+  zs := tm_serialize_body(TM_FMT_GGUF_V3, zm[..], zt[..], 0, zman[..], zr[..]);
+  #assert zs.status == TmStatus.ok && tm_sign_ed25519(zr[..], seed[..], pk[..], zsig[..]);
+  zml := tm_append_sig_line(TM_ALG_ED25519, pk[..], zsig[..], zman[..], zs.total_len);
+  zp := tds_plan_signed_delta(empty[0..<0], 0, zman[0..<zml], 0, pk[..], l_buf[..], t_buf[..], u[..], f[..]);
+  #assert zp.status == TdsStatus.ok;
+  zstg: [24] u8; zstg[0] = 0x55;
+  #assert tds_reconstruct_mem(z_gg[0..<24], z_gg[0..<24], 24, empty[0..<0], zp, u[0..<0], f[0..<0], zman[0..<zml], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_o[..], act_o[..], zstg[..], got_r[..]) == TdsStatus.ok;
+
+  // Unchanged splice_failed branches + zero-wipe assertion on stg[0]
+  for case_i: 0..<7 {
+    ub := u;
+    if case_i == 0 { ub[0].local_file_offset = -1; }
+    else if case_i == 1 { ub[0].target_file_offset = 575; }
+    else if case_i == 2 { ub[0].bytes = -1; }
+    else if case_i == 3 { ub[0].local_file_offset = gguf.count + 1; ub[0].bytes = 0; }
+    else if case_i == 4 { ub[0].local_file_offset = gguf.count - 1; ub[0].bytes = 2; }
+    else if case_i == 5 { ub[0].target_file_offset = gguf.count + 1; ub[0].bytes = 0; }
+    else { ub[0].target_file_offset = gguf.count - 1; ub[0].bytes = 2; }
+    stg[0] = 0x77;
+    #assert tds_reconstruct_mem(gguf[..], gguf[0..<576], gguf.count, empty[0..<0], p_same, ub[0..<2], f[0..<0], man[0..<mlen], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_o[..], act_o[..], stg[..], got_r[..]) == TdsStatus.splice_failed && stg[0] == 0;
+  }
+  // Boundary local_file_offset == 0 & bytes == 0 & exact end on unchanged splice (kills < -> <=, > -> >=)
+  u_edge: [3] TdsLocalSplice;
+  u_edge[0] = u[0]; u_edge[1] = u[1];
+  u_edge[2] = TdsLocalSplice.{local_file_offset = 0, target_file_offset = gguf.count, bytes = 0};
+  p_edge := p_same; p_edge.unchanged_count = 3;
+  #assert tds_reconstruct_mem(gguf[..], gguf[0..<576], gguf.count, empty[0..<0], p_edge, u_edge[..], f[0..<0], man[0..<mlen], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_o[..], act_o[..], stg[..], got_r[..]) == TdsStatus.ok;
+  u_edge[2] = TdsLocalSplice.{local_file_offset = gguf.count, target_file_offset = 576, bytes = 0};
+  #assert tds_reconstruct_mem(gguf[..], gguf[0..<576], gguf.count, empty[0..<0], p_edge, u_edge[..], f[0..<0], man[0..<mlen], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_o[..], act_o[..], stg[..], got_r[..]) == TdsStatus.ok;
+
+  // Fetch splice_failed branches + extra trailing byte in fetched_concat + zero-wipe assertion on stg[0]
+  p_f1 := p_same; p_f1.unchanged_count = 1; p_f1.fetch_count = 1;
+  f_base := [1] TdsFetchRange.[TdsFetchRange.{target_file_offset = 640, bytes = 36}];
+  f_dat: [40] u8; for i: 0..<36 { f_dat[i] = gguf[640 + i]; }
+  // Valid fetch with exact target_file_offset == target_header.count (576) and 0-byte fetch at end
+  f_two := [2] TdsFetchRange.[TdsFetchRange.{target_file_offset = 576, bytes = 32}, TdsFetchRange.{target_file_offset = gguf.count, bytes = 0}];
+  f_d32: [32] u8; for i: 0..<32 { f_d32[i] = gguf[576 + i]; }
+  u_only1 := [1] TdsLocalSplice.[u[1]];
+  p_f2 := p_same; p_f2.unchanged_count = 1; p_f2.fetch_count = 2;
+  #assert tds_reconstruct_mem(gguf[..], gguf[0..<576], gguf.count, f_d32[..], p_f2, u_only1[..], f_two[..], man[0..<mlen], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_o[..], act_o[..], stg[..], got_r[..]) == TdsStatus.ok;
+
+  for case_i: 0..<6 {
+    fb := f_base;
+    f_len := 36;
+    if case_i == 0 { fb[0].target_file_offset = 575; }
+    else if case_i == 1 { fb[0].bytes = -1; }
+    else if case_i == 2 { f_len = 35; } // bytes > fetched_concat.count - fcur
+    else if case_i == 3 { fb[0].target_file_offset = gguf.count + 1; fb[0].bytes = 0; f_len = 0; }
+    else if case_i == 4 { fb[0].target_file_offset = gguf.count - 1; fb[0].bytes = 2; f_len = 2; }
+    else { f_len = 37; } // extra trailing byte -> fcur != fetched_concat.count
+    stg[0] = 0x77;
+    #assert tds_reconstruct_mem(gguf[..], gguf[0..<576], gguf.count, f_dat[0..<f_len], p_f1, u[0..<1], fb[..], man[0..<mlen], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_o[..], act_o[..], stg[..], got_r[..]) == TdsStatus.splice_failed && stg[0] == 0;
+  }
+
+  // 2-entry fetch where 2nd entry is 1 byte short (fcur > 0, kills fetched_concat.count - fcur -> + fcur)
+  f_pair := [2] TdsFetchRange.[TdsFetchRange.{target_file_offset = 576, bytes = 32}, TdsFetchRange.{target_file_offset = 640, bytes = 36}];
+  f_short: [67] u8;
+  p_fp := p_same; p_fp.unchanged_count = 0; p_fp.fetch_count = 2;
+  stg[0] = 0x77;
+  #assert tds_reconstruct_mem(gguf[..], gguf[0..<576], gguf.count, f_short[..], p_fp, u[0..<0], f_pair[..], man[0..<mlen], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_o[..], act_o[..], stg[..], got_r[..]) == TdsStatus.splice_failed && stg[0] == 0;
+
+  // Root mismatch in plan while tm_verify_file_mem passes -> verify_failed (kills || -> && on line 347)
+  p_bad_r := p_same; p_bad_r.target_manifest_root[0] ^= 1;
+  stg[0] = 0x77;
+  #assert tds_reconstruct_mem(gguf[..], gguf[0..<576], gguf.count, empty[0..<0], p_bad_r, u[0..<2], f[0..<0], man[0..<mlen], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_o[..], act_o[..], stg[..], got_r[..]) == TdsStatus.verify_failed && stg[0] == 0;
+
+  // 5. LoRA overlay: 1-tensor 0-byte LoRA -> lora_invalid; 1-tensor 1-byte LoRA -> ok + exact combined_digest!
+  zh := "{\"z\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[0,0]}}";
+  zf: [128] u8; _ = cb_store_le64(zf[..], 0, cast(u64) zh.count);
+  for i: 0..<zh.count { zf[8 + i] = zh[i]; }
+  zt1: [2] TmTensor; zm1: [32] u8;
+  #assert tm_inspect_safetensors_header(zf[0..<8 + zh.count], 8 + zh.count, zt1[..], zm1[..]).status == TmStatus.ok;
+  #assert tm_hash_tensors_mem(zf[0..<8 + zh.count], zt1[..], 1) == TmStatus.ok;
+  zlm: [512] u8; zlr: [32] u8; zls: [64] u8;
+  zls_r := tm_serialize_body(TM_FMT_SAFETENSORS, zm1[..], zt1[..], 1, zlm[..], zlr[..]);
+  #assert zls_r.status == TmStatus.ok && tm_sign_ed25519(zlr[..], seed[..], pk[..], zls[..]);
+  zlm_len := tm_append_sig_line(TM_ALG_ED25519, pk[..], zls[..], zlm[..], zls_r.total_len);
+  #assert tds_verify_lora_overlay(man[0..<mlen], zlm[0..<zlm_len], pk[..], l_buf[..], t_buf[..]).status == TdsStatus.lora_invalid;
+
+  oh := "{\"o\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}";
+  of: [128] u8; _ = cb_store_le64(of[..], 0, cast(u64) oh.count);
+  for i: 0..<oh.count { of[8 + i] = oh[i]; }
+  of[8 + oh.count] = 42;
+  #assert tm_inspect_safetensors_header(of[0..<9 + oh.count], 9 + oh.count, zt1[..], zm1[..]).status == TmStatus.ok;
+  #assert tm_hash_tensors_mem(of[0..<9 + oh.count], zt1[..], 1) == TmStatus.ok;
+  olm: [512] u8; olr: [32] u8; ols: [64] u8;
+  ols_r := tm_serialize_body(TM_FMT_SAFETENSORS, zm1[..], zt1[..], 1, olm[..], olr[..]);
+  #assert ols_r.status == TmStatus.ok && tm_sign_ed25519(olr[..], seed[..], pk[..], ols[..]);
+  olm_len := tm_append_sig_line(TM_ALG_ED25519, pk[..], ols[..], olm[..], ols_r.total_len);
+  ov1 := tds_verify_lora_overlay(man[0..<mlen], olm[0..<olm_len], pk[..], l_buf[..], t_buf[..]);
+  #assert ov1.status == TdsStatus.ok && ov1.lora_tensor_count == 1 && ov1.lora_total_bytes == 1;
+  // Independently compute expected combined_digest = SHA-256("psionic.lora-overlay.v1\0" || gr || olr)
+  want_in: [88] u8; dom := "psionic.lora-overlay.v1";
+  for i: 0..<23 { want_in[i] = dom[i]; }
+  for i: 0..<32 { want_in[24 + i] = gr[i]; want_in[56 + i] = olr[i]; }
+  want_d: [32] u8; #assert tm_sha256_bytes(want_in[..], want_d[..]);
+  #assert cb_ct_equal(ov1.combined_digest[..], want_d[..]) == CB_MAX64;
+  // Bad LoRA sig while base sig valid -> sig_failed
+  bad_olm := olm; bad_olm[olm_len - 3] = ifx bad_olm[olm_len - 3] == '0' then '1' else '0';
+  #assert tds_verify_lora_overlay(man[0..<mlen], bad_olm[0..<olm_len], pk[..], l_buf[..], t_buf[..]).status == TdsStatus.sig_failed;
+}
+
+#test "Safetensors delta diff & splice handles shifted offsets, added/removed tensors, and full fetch" #steps 500000000 {
+  // v1 has 4 tensors (a, b, c, d); v2 changes metadata, removes b, mutates c, adds e, keeps a & d at SHIFTED offsets!
+  h1 := "{\"__metadata__\":{\"v\":\"1\"},\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]},\"b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[8,12]},\"c\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[12,16]},\"d\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[16,20]}}";
+  h2 := "{\"__metadata__\":{\"v\":\"2-nightly\"},\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]},\"c\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[8,12]},\"d\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[12,16]},\"e\":{\"dtype\":\"I8\",\"shape\":[3],\"data_offsets\":[16,19]}}";
+  f1: [512] u8; f2: [512] u8;
+  _ = cb_store_le64(f1[..], 0, cast(u64) h1.count);
+  for i: 0..<h1.count { f1[8 + i] = h1[i]; }
+  for i: 0..<20 { f1[8 + h1.count + i] = cast(u8) (i + 10); }
+  l1_f := 8 + h1.count + 20;
+
+  _ = cb_store_le64(f2[..], 0, cast(u64) h2.count);
+  for i: 0..<h2.count { f2[8 + i] = h2[i]; }
+  // a unchanged (8 B)
+  for i: 0..<8 { f2[8 + h2.count + i] = f1[8 + h1.count + i]; }
+  // c changed (4 B)
+  for i: 0..<4 { f2[8 + h2.count + 8 + i] = cast(u8) (200 + i); }
+  // d unchanged (4 B) at shifted offset (12 instead of 16!)
+  for i: 0..<4 { f2[8 + h2.count + 12 + i] = f1[8 + h1.count + 16 + i]; }
+  // e newly added (3 B)
+  for i: 0..<3 { f2[8 + h2.count + 16 + i] = cast(u8) (90 + i); }
+  l2_f := 8 + h2.count + 19;
+
+  t1: [8] TmTensor; t2: [8] TmTensor; m1: [32] u8; m2: [32] u8;
+  i1 := tm_inspect_safetensors_header(f1[0..<l1_f], l1_f, t1[..], m1[..]);
+  i2 := tm_inspect_safetensors_header(f2[0..<l2_f], l2_f, t2[..], m2[..]);
+  #assert i1.status == TmStatus.ok && i2.status == TmStatus.ok;
+  #assert tm_hash_tensors_mem(f1[0..<l1_f], t1[..], i1.tensor_count) == TmStatus.ok;
+  #assert tm_hash_tensors_mem(f2[0..<l2_f], t2[..], i2.tensor_count) == TmStatus.ok;
+
+  seed: [32] u8; for i: 0..<32 { seed[i] = cast(u8) (i + 77); }
+  pk: [32] u8; sg1: [64] u8; sg2: [64] u8; r1: [32] u8; r2: [32] u8;
+  man1: [2048] u8; man2: [2048] u8;
+  s1 := tm_serialize_body(TM_FMT_SAFETENSORS, m1[..], t1[..], i1.tensor_count, man1[..], r1[..]);
+  s2 := tm_serialize_body(TM_FMT_SAFETENSORS, m2[..], t2[..], i2.tensor_count, man2[..], r2[..]);
+  #assert s1.status == TmStatus.ok && s2.status == TmStatus.ok;
+  #assert tm_sign_ed25519(r1[..], seed[..], pk[..], sg1[..]) && tm_sign_ed25519(r2[..], seed[..], pk[..], sg2[..]);
+  ml1 := tm_append_sig_line(TM_ALG_ED25519, pk[..], sg1[..], man1[..], s1.total_len);
+  ml2 := tm_append_sig_line(TM_ALG_ED25519, pk[..], sg2[..], man2[..], s2.total_len);
+
+  lt_b: [8] TmTensor; tt_b: [8] TmTensor; unch: [8] TdsLocalSplice; fch: [8] TdsFetchRange;
+  plan := tds_plan_signed_delta(man1[0..<ml1], i1.data_offset, man2[0..<ml2], i2.data_offset, pk[..], lt_b[..], tt_b[..], unch[..], fch[..]);
+  #assert plan.status == TdsStatus.ok && plan.unchanged_count == 2 && plan.fetch_count == 2;
+  #assert plan.unchanged_bytes == 12 && plan.fetch_bytes == 7 && plan.total_tensor_bytes == 19;
+
+  // Fetch only c (4B) + e (3B) = 7 bytes
+  fetched: [32] u8; fp := 0;
+  for k: 0..<plan.fetch_count {
+    for b: 0..<fch[k].bytes { fetched[fp + b] = f2[fch[k].target_file_offset + b]; }
+    fp += fch[k].bytes;
+  }
+  staging: [512] u8; got_r: [32] u8;
+  mw: [1] PgMeta; mt: [1] PgMeta; pt: [1] PgTensor; ptt: [1] PgTensor; pt_o: [8] TmTensor; act_o: [8] TmTensor;
+  #assert tds_reconstruct_mem(f1[0..<l1_f], f2[0..<i2.data_offset], l2_f, fetched[0..<fp], plan, unch[..], fch[..], man2[0..<ml2], pk[..], mw[..], mt[..], pt[..], ptt[..], pt_o[..], act_o[..], staging[..], got_r[..]) == TdsStatus.ok;
+  for i: 0..<l2_f { #assert staging[i] == f2[i]; }
+
+  // Empty local manifest plans full fetch (all 4 target tensors)
+  empty: [1] u8;
+  pfull := tds_plan_signed_delta(empty[0..<0], 0, man2[0..<ml2], i2.data_offset, pk[..], lt_b[..], tt_b[..], unch[..], fch[..]);
+  #assert pfull.status == TdsStatus.ok && pfull.unchanged_count == 0 && pfull.fetch_count == 4 && pfull.fetch_bytes == 19;
+}
+
+#test "signed LoRA overlay delta binds base + LoRA manifest roots and refuses untrusted or empty LoRAs" #steps 500000000 {
+  // Base GGUF manifest + companion Safetensors LoRA manifest signed by same trusted signer
+  gguf := PG_OWNED;
+  mw: [20] PgMeta; mt: [20] PgMeta; pt: [4] PgTensor; ptt: [4] PgTensor;
+  bt: [4] TmTensor; bm_sha: [32] u8; empty: [1] u8;
+  bi := tm_inspect_gguf_header(gguf[..], gguf.count, bt[..], mw[..], mt[..], pt[..], ptt[..], bm_sha[..], empty[0..<0], empty[0..<0]);
+  #assert bi.status == TmStatus.ok && tm_hash_tensors_mem(gguf[..], bt[..], bi.tensor_count) == TmStatus.ok;
+
+  lh := "{\"blk.0.attn_q.lora_a\":{\"dtype\":\"BF16\",\"shape\":[4,2],\"data_offsets\":[0,16]},\"blk.0.attn_q.lora_b\":{\"dtype\":\"BF16\",\"shape\":[2,4],\"data_offsets\":[16,32]}}";
+  lf: [256] u8; _ = cb_store_le64(lf[..], 0, cast(u64) lh.count);
+  for i: 0..<lh.count { lf[8 + i] = lh[i]; }
+  for i: 0..<32 { lf[8 + lh.count + i] = cast(u8) (i + 3); }
+  lfl := 8 + lh.count + 32;
+  lt: [4] TmTensor; lm_sha: [32] u8;
+  li := tm_inspect_safetensors_header(lf[0..<lfl], lfl, lt[..], lm_sha[..]);
+  #assert li.status == TmStatus.ok && tm_hash_tensors_mem(lf[0..<lfl], lt[..], li.tensor_count) == TmStatus.ok;
+
+  seed: [32] u8; for i: 0..<32 { seed[i] = cast(u8) (i + 55); }
+  pk: [32] u8; sb: [64] u8; sl: [64] u8; rb: [32] u8; rl: [32] u8;
+  bman: [2048] u8; lman: [2048] u8;
+  bs := tm_serialize_body(TM_FMT_GGUF_V3, bm_sha[..], bt[..], bi.tensor_count, bman[..], rb[..]);
+  ls := tm_serialize_body(TM_FMT_SAFETENSORS, lm_sha[..], lt[..], li.tensor_count, lman[..], rl[..]);
+  #assert bs.status == TmStatus.ok && ls.status == TmStatus.ok;
+  #assert tm_sign_ed25519(rb[..], seed[..], pk[..], sb[..]) && tm_sign_ed25519(rl[..], seed[..], pk[..], sl[..]);
+  bl := tm_append_sig_line(TM_ALG_ED25519, pk[..], sb[..], bman[..], bs.total_len);
+  ll := tm_append_sig_line(TM_ALG_ED25519, pk[..], sl[..], lman[..], ls.total_len);
+
+  b_buf: [4] TmTensor; l_buf: [4] TmTensor;
+  ov := tds_verify_lora_overlay(bman[0..<bl], lman[0..<ll], pk[..], b_buf[..], l_buf[..]);
+  #assert ov.status == TdsStatus.ok && ov.lora_tensor_count == 2 && ov.lora_total_bytes == 32;
+  #assert cb_ct_equal(ov.base_manifest_root[..], rb[..]) == CB_MAX64 && cb_ct_equal(ov.lora_manifest_root[..], rl[..]) == CB_MAX64;
+
+  // Format mismatch refused by tds_plan_signed_delta and tds_diff_manifests
+  unch: [4] TdsLocalSplice; fch: [4] TdsFetchRange;
+  #assert tds_plan_signed_delta(bman[0..<bl], 0, lman[0..<ll], 0, pk[..], b_buf[..], l_buf[..], unch[..], fch[..]).status == TdsStatus.format_mismatch;
+  #assert tds_diff_manifests(bman[0..<bl], lman[0..<ll], b_buf[..], l_buf[..], unch[..], fch[..]).status == TdsStatus.format_mismatch;
+
+  // Untrusted signer refused on LoRA overlay
+  bad_pk := pk; bad_pk[0] ^= 1;
+  #assert tds_verify_lora_overlay(bman[0..<bl], lman[0..<ll], bad_pk[..], b_buf[..], l_buf[..]).status == TdsStatus.sig_failed;
+  #assert tds_verify_lora_overlay(bman[0..<bl], lman[0..<ll], pk[0..<31], b_buf[..], l_buf[..]).status == TdsStatus.invalid_arg;
+
+  // Empty 0-tensor LoRA manifest refused as lora_invalid
+  eman: [512] u8; er: [32] u8; esig: [64] u8;
+  es := tm_serialize_body(TM_FMT_GGUF_V3, bm_sha[..], bt[..], 0, eman[..], er[..]);
+  #assert es.status == TmStatus.ok && tm_sign_ed25519(er[..], seed[..], pk[..], esig[..]);
+  el := tm_append_sig_line(TM_ALG_ED25519, pk[..], esig[..], eman[..], es.total_len);
+  #assert tds_verify_lora_overlay(bman[0..<bl], eman[0..<el], pk[..], b_buf[..], l_buf[..]).status == TdsStatus.lora_invalid;
+}
