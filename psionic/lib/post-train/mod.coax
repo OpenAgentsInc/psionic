@@ -18,6 +18,8 @@
 #load "lexical-audit.coax";
 #load "loop-watch.coax";
 #load "family-registry.coax";
+#load "layer-check.coax";
+#load "../optim/adamw-bf16-sr.coax";
 #authority;
 
 #test "end-to-end post-training factory pipeline: ExposureLedger -> ATIF DAG coalescing & hygiene -> isolated TPU bin packing" {
@@ -110,4 +112,85 @@
     s6 := ds_evaluate_stage6_mtp(DsStage6Config.{trunk_frozen = true, lm_head_frozen = true, mtp_trainable = true, steps = 1000, distill_topk = 128, draft_k = 2}, 1.56, 1.4, 13.5, 12.0, true);
     #assert s6.status == DsStatus.ok && s6.passed && s6.per_token_accept_rate >= 0.72;
     #assert ds_plan_export_tier(QgTier.ud_iq2_xs, true, s6.passed).status == DsStatus.ok;
+}
+
+#test "Halo Phase 1 end-to-end integration: layering -> tree pack -> MaxRL/breaker/score-center -> BF16+SR -> Soft-MTP KL" {
+    // 1. Construction-time refusal matrix & #load layer edge check (#1221).
+    #assert lc_check_train_matrix(LcTrainRegime.full_trunk_bf16, true, false, true, false).status == LcMatrixStatus.ok;
+    #assert lc_check_train_matrix(LcTrainRegime.full_trunk_bf16, true, false, true, true).status == LcMatrixStatus.tree_pack_with_vlm;
+    #assert lc_check_edge("psionic/lib/post-train/mod.coax", "psionic/lib/optim/adamw-bf16-sr.coax").status == LcEdgeStatus.ok;
+
+    // 2. Shared-prefix tree packing across two branches (#1219).
+    t_pool := [16] s32.[10, 11, 12, 13, 20, 21, 22, 23, 10, 11, 12, 13, 30, 31, 32, 33];
+    t_mask := [16] u8.[ 0,  0,  0,  0,  0,  1,  1,  1,  0,  0,  0,  0,  0,  1,  1,  1];
+    t_docs := [2] PdDocSpan.[
+        PdDocSpan.{token_off = 0, token_len = 8},
+        PdDocSpan.{token_off = 8, token_len = 8}
+    ];
+    p_tok: [16] s32; p_tgt: [16] s32; p_par: [16] int; p_dep: [16] int;
+    p_pos: [16] int; p_tid: [16] int; p_seg: [16] int; p_rst: [16] bool;
+    tp := pd_pack_tree_sequences(t_docs[..], t_pool[..], t_mask[..], 16, 1, 2, PD_QWEN4_PLE_PAD,
+        p_tok[..], p_tgt[..], p_par[..], p_dep[..], p_pos[..], p_tid[..], p_seg[..], p_rst[..]);
+    #assert tp.status == PdStatus.ok && tp.shared_tokens_saved == 4 && tp.packed_tree_tokens == 12;
+    #assert !pd_tree_qsa_allowed(9, 5, 0, 16, p_par[..], p_tid[..]);
+    #assert pd_tree_qsa_allowed(9, 2, 0, 16, p_par[..], p_tid[..]);
+
+    // 3. RL stability stack: forced-close masking + MaxRL + Score Centering + trust-region breaker (#1218).
+    fc_flags := [3] bool.[false, true, false];
+    fc_lps   := [3] f64.[-0.5, 0.0, -0.2];
+    fc_rat   := [3] f64.[1.0, 1.0, 1.0];
+    fcr := gm_mask_forced_close_tokens(fc_flags[..], fc_lps[..], fc_rat[..]);
+    #assert fcr.status == GmStatus.ok && fcr.forced_close_count == 1 && fc_rat[1] == 0.0;
+
+    r_in := [4] GmRollout.[
+        GmRollout.{verdict = PtVerdict.admitted, verified_pass = true},
+        GmRollout.{verdict = PtVerdict.admitted, verified_pass = false},
+        GmRollout.{verdict = PtVerdict.admitted, verified_pass = false},
+        GmRollout.{verdict = PtVerdict.admitted, verified_pass = false}
+    ];
+    r_adv: [4] f64; r_w: [4] f64;
+    mr := gm_group_advantages_maxrl(r_in[..], r_adv[..], r_w[..]);
+    #assert mr.status == GmStatus.ok && abs(r_adv[0] - 3.0) < 1.0e-12 && abs(r_adv[1] + 1.0) < 1.0e-12;
+
+    sc_p := [2] f64.[-0.6931471805599453, -0.6931471805599453];
+    sc_q := [2] f64.[-0.5108256237659907, -0.916290731874155];
+    sc_c: [2] f64;
+    scr := gm_score_center_token(GmScoreCenterConfig.{weight_mode = GmScoreCenterWeight.tis, tis_clip_max = 3.0}, sc_p[0], sc_q[0], sc_p[..], sc_q[..], sc_c[..]);
+    #assert scr.status == GmStatus.ok && scr.active;
+
+    br := gm_evaluate_trust_region_breaker(GmBreakerConfig.{max_masked_traj_frac = 0.4, max_masked_token_frac = 0.4}, 1, 4, 1, 10, r_w[..]);
+    #assert br.status == GmStatus.ok && !br.breaker_tripped && br.active_trajs == 3;
+    br_trip := gm_evaluate_trust_region_breaker(GmBreakerConfig.{max_masked_traj_frac = 0.4, max_masked_token_frac = 0.4}, 3, 4, 5, 10, r_w[..]);
+    #assert br_trip.status == GmStatus.ok && br_trip.breaker_tripped && br_trip.active_trajs == 0 && r_w[0] == 0.0;
+
+    // 4. Deterministic 6 B/param BF16+SR AdamW step + zero-sync skip (#1220).
+    w_bf := [2] u16.[f32_to_bf16_rne(1.0), f32_to_bf16_rne(-0.5)];
+    m_bf := [2] u16.[0, 0];
+    v_bf := [2] u16.[0, 0];
+    g_f32 := [2] f32.[0.1, -0.2];
+    ocfg := Bf16SrConfig.{optim_key = 42, param_id = 7, lr = 1.0e-3, beta1 = 0.9, beta2 = 0.999, eps = 1.0e-8, weight_decay = 0.01};
+    or1 := bf16_sr_adamw_step(ocfg, Bf16SrState.{}, 1.0, 1.0, false, w_bf[..], m_bf[..], v_bf[..], g_f32[..], false);
+    #assert or1.status == Bf16SrStatus.ok && or1.state.step == 1 && or1.state_bytes_per_param == 6;
+
+    // 5. Soft-MTP KL distillation step + acceptance gate (#1217).
+    scfg := DsSoftMtpConfig.{
+        loss_mode = DsMtpLossMode.soft_kl,
+        train_scope = DsMtpTrainScope.head_only,
+        mtp_loss_weight = 0.3,
+        soft_kl_weight = 1.0,
+        temperature = 1.0,
+        distill_topk = 3,
+        trunk_frozen = true,
+        lm_head_frozen = true,
+        mtp_trainable = true,
+        min_accept_tv = 0.72,
+        max_accept_drop = 0.02
+    };
+    tr_lp := [3] f64.[-0.2, -1.8, -3.5];
+    mt_lp := [3] f64.[-0.2, -1.8, -3.5];
+    d_mt: [3] f64;
+    sr := ds_soft_mtp_kl_step(scfg, tr_lp[..], mt_lp[..], -0.2, d_mt[..]);
+    #assert sr.status == DsStatus.ok && abs(sr.kl_loss) < 1.0e-12 && abs(sr.tv_accept - 1.0) < 1.0e-12 && sr.trunk_grad_scale == 0.0;
+    ag := ds_mtp_acceptance_gate(0.81, 0.825, 0.72, 0.02);
+    #assert ag.status == DsStatus.ok && ag.passed;
 }
