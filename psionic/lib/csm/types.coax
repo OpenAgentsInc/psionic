@@ -1,0 +1,209 @@
+// Native Psionic CSM-1B + Mimi 24 kHz + Smart Turn v3.2 configuration and
+// #authority admission policies.
+//
+// Owns exact Sesame CSM-1B (`llama-1B` backbone + `llama-100M` depth decoder),
+// Kyutai Mimi 12.5 Hz 32-RVQ 24 kHz neural audio codec, attention-only
+// (`Q/K/V/O`) surgical LoRA bounds, and Smart Turn v3.2 EOU validation.
+#authority;
+
+CSM_BACKBONE_DIM          :: 2048;
+CSM_BACKBONE_LAYERS       :: 16;
+CSM_BACKBONE_HEADS        :: 32;
+CSM_BACKBONE_KV_HEADS     :: 8;
+CSM_BACKBONE_HEAD_DIM     :: 64;
+CSM_BACKBONE_INTER        :: 8192;
+CSM_BACKBONE_MAX_SEQ      :: 2048;
+
+CSM_DECODER_DIM           :: 1024;
+CSM_DECODER_LAYERS        :: 4;
+CSM_DECODER_HEADS         :: 8;
+CSM_DECODER_KV_HEADS      :: 2;
+CSM_DECODER_HEAD_DIM      :: 128;
+CSM_DECODER_INTER         :: 8192;
+
+CSM_TEXT_VOCAB            :: 128256;
+CSM_AUDIO_VOCAB           :: 2051;
+CSM_NUM_CODEBOOKS         :: 32;
+CSM_BOS_TOKEN             :: 128000;
+CSM_EOS_TOKEN             :: 128001;
+
+MIMI_SAMPLE_RATE          :: 24000;
+MIMI_FRAME_SAMPLES        :: 1920;   // 24000 / 12.5 Hz = 80 ms per frame
+MIMI_HIDDEN_DIM           :: 512;
+MIMI_CODEBOOK_DIM         :: 256;
+MIMI_CODEBOOK_SIZE        :: 2048;
+MIMI_TF_LAYERS            :: 8;
+MIMI_TF_HEADS             :: 8;
+MIMI_TF_HEAD_DIM          :: 64;
+MIMI_TF_INTER             :: 2048;
+MIMI_SLIDING_WINDOW       :: 250;
+
+SMART_TURN_RATE           :: 16000;
+SMART_TURN_SECONDS        :: 8;
+SMART_TURN_SAMPLES        :: 128000;
+SMART_TURN_MELS           :: 80;
+SMART_TURN_MEL_FRAMES     :: 800;
+SMART_TURN_ENC_FRAMES     :: 400;
+SMART_TURN_DIM            :: 384;
+SMART_TURN_LAYERS         :: 4;
+SMART_TURN_HEADS          :: 6;
+
+CSM_LORA_MAX_RANK         :: 64;
+CSM_MAX_AUDIO_MS          :: 90000;
+CSM_DEFAULT_AUDIO_MS      :: 15000;
+
+CsmStatus :: enum u8 {
+    ok;
+    bad_shape;
+    bad_range;
+    bad_target;
+    overflow;
+}
+
+// Validate a CSM-1B generation request's sampling and length bounds.
+csm_admit_request :: (
+    prompt_len: int,
+    max_audio_ms: int,
+    topk: int,
+    temperature_milli: int
+) -> CsmStatus #export_c #effects(traps) {
+    if prompt_len <= 0 || prompt_len >= CSM_BACKBONE_MAX_SEQ { return CsmStatus.bad_range; }
+    if max_audio_ms < 80 || max_audio_ms > CSM_MAX_AUDIO_MS { return CsmStatus.bad_range; }
+    max_frames := max_audio_ms / 80;
+    if prompt_len + max_frames > CSM_BACKBONE_MAX_SEQ { return CsmStatus.overflow; }
+    if topk < 1 || topk > CSM_AUDIO_VOCAB { return CsmStatus.bad_range; }
+    if temperature_milli < 0 || temperature_milli > 3000 { return CsmStatus.bad_range; }
+    return CsmStatus.ok;
+}
+
+// Compute the admitted maximum generation frames for a prompt length and ms cap,
+// clamped cleanly inside `CSM_BACKBONE_MAX_SEQ`. Returns 0 on invalid input.
+csm_plan_max_frames :: (prompt_len: int, max_audio_ms: int) -> int #export_c #effects(traps) {
+    if prompt_len <= 0 || prompt_len >= CSM_BACKBONE_MAX_SEQ { return 0; } // mutant: equivalent (at 2048, room=0 returns 0)
+    ms := max_audio_ms;
+    if ms < 80 { ms = 80; } // mutant: equivalent (at ms==80, ms=80 is identity; 80/80 == 81/80 == 1)
+    if ms > CSM_MAX_AUDIO_MS { ms = CSM_MAX_AUDIO_MS; } // mutant: equivalent (at ms==90000, identity; 90000/80 == 90001/80 == 1125)
+    want := ms / 80;
+    room := CSM_BACKBONE_MAX_SEQ - prompt_len;
+    if want > room { return room; } // mutant: equivalent (when want==room, room==want)
+    return want;
+}
+
+// Validate attention-only (Q/K/V/O) LoRA target dimensions for CSM-1B backbone or decoder.
+// target_kind: 0=q_proj, 1=k_proj, 2=v_proj, 3=o_proj.
+// is_decoder: 0=backbone (16 layers), 1=decoder (4 layers).
+csm_admit_lora_target :: (
+    is_decoder: int,
+    layer_idx: int,
+    target_kind: int,
+    rank: int,
+    in_dim: int,
+    out_dim: int
+) -> CsmStatus #export_c #effects(traps) {
+    if rank <= 0 || rank > CSM_LORA_MAX_RANK { return CsmStatus.bad_range; }
+    if target_kind < 0 || target_kind > 3 { return CsmStatus.bad_target; }
+    if is_decoder == 0 {
+        if layer_idx < 0 || layer_idx >= CSM_BACKBONE_LAYERS { return CsmStatus.bad_range; }
+        if in_dim != CSM_BACKBONE_DIM { return CsmStatus.bad_shape; }
+        exp_out := ifx (target_kind == 1 || target_kind == 2) then (CSM_BACKBONE_KV_HEADS * CSM_BACKBONE_HEAD_DIM) else CSM_BACKBONE_DIM;
+        if out_dim != exp_out { return CsmStatus.bad_shape; }
+        return CsmStatus.ok;
+    }
+    if is_decoder == 1 {
+        if layer_idx < 0 || layer_idx >= CSM_DECODER_LAYERS { return CsmStatus.bad_range; }
+        if in_dim != CSM_DECODER_DIM { return CsmStatus.bad_shape; }
+        exp_out := ifx (target_kind == 1 || target_kind == 2) then (CSM_DECODER_KV_HEADS * CSM_DECODER_HEAD_DIM) else CSM_DECODER_DIM;
+        if out_dim != exp_out { return CsmStatus.bad_shape; }
+        return CsmStatus.ok;
+    }
+    return CsmStatus.bad_target;
+}
+
+// Validate Mimi frame count and compute exact 24 kHz PCM16 sample count.
+// Returns 0 on invalid frame count.
+mimi_pcm_samples_for_frames :: (num_frames: int) -> int #export_c #effects(traps) {
+    if num_frames <= 0 || num_frames > CSM_BACKBONE_MAX_SEQ { return 0; } // mutant: equivalent (at 0, 0 * 1920 == 0)
+    return num_frames * MIMI_FRAME_SAMPLES;
+}
+
+// Compute audio embedding flat table offset for (codebook, token_id).
+// Returns -1 if out of bounds.
+csm_audio_embed_index :: (codebook: int, token_id: int) -> int #export_c #effects(traps) {
+    if codebook < 0 || codebook >= CSM_NUM_CODEBOOKS { return -1; }
+    if token_id < 0 || token_id >= CSM_AUDIO_VOCAB { return -1; }
+    return token_id + codebook * CSM_AUDIO_VOCAB;
+}
+
+#test "csm request admission and frame planning" {
+    #assert csm_admit_request(32, 10000, 50, 900) == CsmStatus.ok;
+    #assert csm_admit_request(0, 10000, 50, 900) == CsmStatus.bad_range;
+    #assert csm_admit_request(2048, 10000, 50, 900) == CsmStatus.bad_range;
+    #assert csm_admit_request(32, 79, 50, 900) == CsmStatus.bad_range;
+    #assert csm_admit_request(32, 90001, 50, 900) == CsmStatus.bad_range;
+    #assert csm_admit_request(2000, 10000, 50, 900) == CsmStatus.overflow;
+    #assert csm_admit_request(32, 10000, 0, 900) == CsmStatus.bad_range;
+    #assert csm_admit_request(32, 10000, 2052, 900) == CsmStatus.bad_range;
+    #assert csm_admit_request(32, 10000, 50, -1) == CsmStatus.bad_range;
+    #assert csm_admit_request(32, 10000, 50, 3001) == CsmStatus.bad_range;
+    #assert csm_admit_request(1, 10000, 50, 900) == CsmStatus.ok;
+    #assert csm_admit_request(2047, 80, 50, 900) == CsmStatus.ok;
+    #assert csm_admit_request(2047, 160, 50, 900) == CsmStatus.overflow;
+    #assert csm_admit_request(2046, 160, 50, 900) == CsmStatus.ok;
+    #assert csm_admit_request(2046, 240, 50, 900) == CsmStatus.overflow;
+    #assert csm_admit_request(1, 160, 50, 900) == CsmStatus.ok;
+    #assert csm_admit_request(2047, 80, 1, 0) == CsmStatus.ok;
+    #assert csm_admit_request(32, 90000, 2051, 3000) == CsmStatus.ok;
+
+    #assert csm_plan_max_frames(0, 10000) == 0;
+    #assert csm_plan_max_frames(1, 80) == 1;
+    #assert csm_plan_max_frames(2047, 10000) == 1;
+    #assert csm_plan_max_frames(2048, 10000) == 0;
+    #assert csm_plan_max_frames(2049, 10000) == 0;
+    #assert csm_plan_max_frames(100, 40) == 1;
+    #assert csm_plan_max_frames(100, 100000) == 1125;
+    #assert csm_plan_max_frames(2000, 10000) == 48;
+    #assert csm_plan_max_frames(100, 8000) == 100;
+}
+
+#test "csm attention-only lora admission" {
+    #assert csm_admit_lora_target(0, 0, 0, 32, 2048, 2048) == CsmStatus.ok;
+    #assert csm_admit_lora_target(0, 15, 1, 32, 2048, 512) == CsmStatus.ok;
+    #assert csm_admit_lora_target(0, 15, 2, 64, 2048, 512) == CsmStatus.ok;
+    #assert csm_admit_lora_target(0, 15, 3, 1, 2048, 2048) == CsmStatus.ok;
+    #assert csm_admit_lora_target(0, 16, 0, 32, 2048, 2048) == CsmStatus.bad_range;
+    #assert csm_admit_lora_target(0, -1, 0, 32, 2048, 2048) == CsmStatus.bad_range;
+    #assert csm_admit_lora_target(0, 0, 4, 32, 2048, 2048) == CsmStatus.bad_target;
+    #assert csm_admit_lora_target(0, 0, -1, 32, 2048, 2048) == CsmStatus.bad_target;
+    #assert csm_admit_lora_target(0, 0, 0, 0, 2048, 2048) == CsmStatus.bad_range;
+    #assert csm_admit_lora_target(0, 0, 0, 65, 2048, 2048) == CsmStatus.bad_range;
+    #assert csm_admit_lora_target(0, 0, 0, 32, 1024, 2048) == CsmStatus.bad_shape;
+    #assert csm_admit_lora_target(0, 0, 1, 32, 2048, 2048) == CsmStatus.bad_shape;
+
+    #assert csm_admit_lora_target(1, 0, 0, 16, 1024, 1024) == CsmStatus.ok;
+    #assert csm_admit_lora_target(1, 3, 1, 16, 1024, 256) == CsmStatus.ok;
+    #assert csm_admit_lora_target(1, 3, 2, 16, 1024, 256) == CsmStatus.ok;
+    #assert csm_admit_lora_target(1, 3, 3, 16, 1024, 1024) == CsmStatus.ok;
+    #assert csm_admit_lora_target(1, 4, 0, 16, 1024, 1024) == CsmStatus.bad_range;
+    #assert csm_admit_lora_target(1, -1, 0, 16, 1024, 1024) == CsmStatus.bad_range;
+    #assert csm_admit_lora_target(1, 0, 0, 16, 2048, 1024) == CsmStatus.bad_shape;
+    #assert csm_admit_lora_target(1, 0, 1, 16, 1024, 1024) == CsmStatus.bad_shape;
+    #assert csm_admit_lora_target(2, 0, 0, 16, 1024, 1024) == CsmStatus.bad_target;
+}
+
+#test "mimi pcm frames and audio embed indexing" {
+    #assert mimi_pcm_samples_for_frames(0) == 0;
+    #assert mimi_pcm_samples_for_frames(-1) == 0;
+    #assert mimi_pcm_samples_for_frames(2049) == 0;
+    #assert mimi_pcm_samples_for_frames(1) == 1920;
+    #assert mimi_pcm_samples_for_frames(10) == 19200;
+    #assert mimi_pcm_samples_for_frames(2048) == 3932160;
+
+    #assert csm_audio_embed_index(0, 0) == 0;
+    #assert csm_audio_embed_index(0, 2050) == 2050;
+    #assert csm_audio_embed_index(1, 0) == 2051;
+    #assert csm_audio_embed_index(31, 2050) == 65631;
+    #assert csm_audio_embed_index(-1, 0) == -1;
+    #assert csm_audio_embed_index(32, 0) == -1;
+    #assert csm_audio_embed_index(0, -1) == -1;
+    #assert csm_audio_embed_index(0, 2051) == -1;
+}

@@ -1,0 +1,1094 @@
+// Native Apple Silicon Metal compute kernels for Psionic Speech Engine:
+//   - Sesame CSM-1B (16-layer Llama-3.2-1B backbone + 4-layer Llama-100M depth decoder)
+//   - Attention-only surgical LoRA (`Q/K/V/O`) with continuous zero-reload `scale`
+//   - Kyutai Mimi 24 kHz 32-RVQ streaming neural audio codec (Encoder + Decoder)
+//   - Pipecat Smart Turn v3.2 Whisper-Tiny EOU classifier
+//
+// Compiled via:
+//   ./coax/bin/coax metal-compute psionic/lib/csm/kernels.coax --pkg coax=coax/lib --release
+// Executed via `psionic/platform/metal-host.m` and `psionic/platform/csm-*.c`.
+
+#load "@coax/compute/apple.coax";
+
+CSM_NT128 :: 128;
+CSM_NEG_INF :: -3.0e38f32;
+
+// ---- Scalar helpers ----
+
+csm_bf16 :: (h: u16) -> f32 #effects(all) {
+    return f32_from_bits(cast(u32)h << 16);
+}
+
+csm_f16 :: (h: u32) -> f32 #effects(all) {
+    return am_f16(h);
+}
+
+csm_sigmoid :: (x: f32) -> f32 #effects(all) {
+    if x >= 0.0f32 { return 1.0f32 / (1.0f32 + exp(-x)); }
+    e := exp(x);
+    return e / (1.0f32 + e);
+}
+
+csm_silu :: (x: f32) -> f32 #effects(all) {
+    return x * csm_sigmoid(x);
+}
+
+// Accurate Abramowitz-Stegun erf(x) (max error < 1.5e-7) for exact GELU.
+csm_erf_approx :: (x: f32) -> f32 #effects(all) {
+    sign := ifx x < 0.0f32 then -1.0f32 else 1.0f32;
+    ax := ifx x < 0.0f32 then -x else x;
+    t := 1.0f32 / (1.0f32 + 0.3275911f32 * ax);
+    y := 1.0f32 - (((((1.061405429f32 * t - 1.453152027f32) * t) + 1.421413741f32) * t - 0.284496736f32) * t + 0.254829592f32) * t * exp(-ax * ax);
+    return sign * y;
+}
+
+csm_gelu_val :: (x: f32) -> f32 #effects(all) {
+    return 0.5f32 * x * (1.0f32 + csm_erf_approx(x * 0.7071067811865475f32));
+}
+
+// ============================================================================
+// PART 1: CSM-1B Backbone & Depth Decoder (BF16 weights, F32 activations/KV)
+// ============================================================================
+
+// Group-128 RMSNorm with F32 weight, one work-item per row `t in 0..<rows`.
+csm_rmsnorm_f32 :: (
+    item: int,
+    rows: int,
+    dim: int,
+    eps: f32,
+    x: []f32,
+    w: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    partials: [128]f32 = ---;
+    steps := (dim + CSM_NT128 - 1) / CSM_NT128;
+    for thread: 0..<CSM_NT128 {
+        base := item * dim;
+        local_ss := 0.0f32;
+        for s: 0..<steps {
+            c := s * CSM_NT128 + thread;
+            if c < dim {
+                v := x[base + c];
+                local_ss += v * v;
+            }
+        }
+        partials[thread] = local_ss;
+    }
+    for thread: 0..<CSM_NT128 {
+        total := 0.0f32;
+        for k: 0..<CSM_NT128 { total += partials[k]; }
+        inv := 1.0f32 / sqrt(total / f32(dim) + eps);
+        base := item * dim;
+        for s: 0..<steps {
+            c := s * CSM_NT128 + thread;
+            if c < dim {
+                out[base + c] = x[base + c] * inv * w[c];
+            }
+        }
+    }
+}
+
+// Batched BF16 GEMM using 64x32 simdgroup MMA:
+//   out[t, r] = (add ? out[t, r] : 0) + sum_k x[t, k] * bf16(w[r, k])
+// Launch: items = ceil(n_tok/64) * ceil(rows/32), lanes = 128, block = 128.
+csm_gemm_bf16 :: (
+    item: int,
+    rows: int,
+    cols: int,
+    n_tok: int,
+    add: int,
+    w: []u16,
+    x: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    a: [2048]f32 = ---;
+    bt: [1024]f32 = ---;
+    acc: [2048]f32 = ---;
+    r_tiles := (rows + 31) >> 5;
+    t0 := (item / r_tiles) * 64;
+    r0 := (item % r_tiles) * 32;
+    steps := (cols + 31) >> 5;
+
+    am_sg_zero_64x32(acc[..]);
+
+    for st: 0..<steps {
+        k0 := st * 32;
+        for thread: 0..<CSM_NT128 {
+            for i: 0..<16 {
+                e := thread + CSM_NT128 * i;
+                tr := e >> 5;
+                kk := e & 31;
+                t := t0 + tr;
+                k := k0 + kk;
+                a[thread + CSM_NT128 * i] = ifx (t < n_tok && k < cols) then x[t * cols + k] else 0.0f32;
+            }
+            for i: 0..<8 {
+                e := thread + CSM_NT128 * i;
+                rr := e >> 5;
+                kk := e & 31;
+                r := r0 + rr;
+                k := k0 + kk;
+                bt[thread + CSM_NT128 * i] = ifx (r < rows && k < cols) then csm_bf16(w[r * cols + k]) else 0.0f32;
+            }
+        }
+        am_sg_mma_64x32x32(acc[..], a[..], bt[..]);
+    }
+
+    am_sg_spill_64x32(acc[..], a[..]);
+
+    for thread: 0..<CSM_NT128 {
+        for i: 0..<16 {
+            e := thread + CSM_NT128 * i;
+            tr := e >> 5;
+            rr := e & 31;
+            t := t0 + tr;
+            r := r0 + rr;
+            if t < n_tok && r < rows {
+                v := a[e];
+                oi := t * rows + r;
+                if add != 0 {
+                    out[oi] += v;
+                } else {
+                    out[oi] = v;
+                }
+            }
+        }
+    }
+}
+
+// Single-token BF16 MatVec (Group-128, 8 rows per threadgroup, 2 rows per simdgroup).
+// `cols` must be a multiple of 32.
+// Launch: items = ceil(rows / 8), lanes = 128, block = 128.
+csm_matvec_bf16 :: (
+    item: int,
+    rows: int,
+    cols: int,
+    add: int,
+    w: []u16,
+    x: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    blocks32 := cols >> 5;
+    steps := (blocks32 + 7) >> 3;
+    for thread: 0..<CSM_NT128 {
+        sg := thread >> 5;
+        lane := thread & 31;
+        blk_lane := lane >> 2;
+        l4 := lane & 3;
+        r0 := item * 8 + sg * 2;
+        r1 := r0 + 1;
+        if r0 < rows {
+            has_r1 := r1 < rows;
+            b0 := r0 * cols;
+            b1 := (ifx has_r1 then r1 else r0) * cols;
+            a0 := 0.0f32;
+            a1 := 0.0f32;
+            for st: 0..<steps {
+                blk := st * 8 + blk_lane;
+                if blk < blocks32 {
+                    c8 := blk * 32 + l4 * 8;
+                    x0 := x[c8 + 0]; x1 := x[c8 + 1]; x2 := x[c8 + 2]; x3 := x[c8 + 3];
+                    x4 := x[c8 + 4]; x5 := x[c8 + 5]; x6 := x[c8 + 6]; x7 := x[c8 + 7];
+                    a0 += csm_bf16(w[b0 + c8 + 0]) * x0 + csm_bf16(w[b0 + c8 + 1]) * x1
+                        + csm_bf16(w[b0 + c8 + 2]) * x2 + csm_bf16(w[b0 + c8 + 3]) * x3
+                        + csm_bf16(w[b0 + c8 + 4]) * x4 + csm_bf16(w[b0 + c8 + 5]) * x5
+                        + csm_bf16(w[b0 + c8 + 6]) * x6 + csm_bf16(w[b0 + c8 + 7]) * x7;
+                    if has_r1 {
+                        a1 += csm_bf16(w[b1 + c8 + 0]) * x0 + csm_bf16(w[b1 + c8 + 1]) * x1
+                            + csm_bf16(w[b1 + c8 + 2]) * x2 + csm_bf16(w[b1 + c8 + 3]) * x3
+                            + csm_bf16(w[b1 + c8 + 4]) * x4 + csm_bf16(w[b1 + c8 + 5]) * x5
+                            + csm_bf16(w[b1 + c8 + 6]) * x6 + csm_bf16(w[b1 + c8 + 7]) * x7;
+                    }
+                }
+            }
+            s0 := am_simd_sum(a0);
+            s1 := am_simd_sum(a1);
+            if lane == 0 {
+                out[r0] = ifx add != 0 then out[r0] + s0 else s0;
+                if has_r1 {
+                    out[r1] = ifx add != 0 then out[r1] + s1 else s1;
+                }
+            }
+        }
+    }
+}
+
+// Hardware-vectorized Split-Q8S MatVec (2 rows/simdgroup, 8 rows/TG, nb = 1..8) via apple.coax intrinsic.
+// qs: [rows * (cols/32) * 8] u32 (packed 4x s8), ds: [rows * (cols/32)] u16 (f16 scales).
+// Launch: items = (rows + 1) / 2, lanes = 32, block = 128.
+csm_proj2_q8s :: (
+    item: int,
+    rows: int,
+    cols: int,
+    nb: int,
+    qs: []u32,
+    ds: []u16,
+    x: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    blocks := cols >> 5;
+    r0 := item * 2;
+    r1 := ifx r0 + 1 < rows then r0 + 1 else r0;
+    for lane: 0..<32 {}
+    if r0 < rows {
+        am_dot_q8s_2_write_nb(qs[..], ds[..], r0 * blocks, r1 * blocks, x[..], 0, cols, blocks, nb, 0.0f32, out[..], 0, rows, r0, r1);
+    }
+}
+
+// Batched Split-Q8S GEMM using 64x32 simdgroup MMA (`cols` must be a multiple of 32).
+csm_gemm_q8s :: (
+    item: int,
+    rows: int,
+    cols: int,
+    n_tok: int,
+    add: int,
+    qs: []u32,
+    ds: []u16,
+    x: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    a: [2048]f32 = ---;
+    bt: [1024]f32 = ---;
+    acc: [2048]f32 = ---;
+    r_tiles := (rows + 31) >> 5;
+    t0 := (item / r_tiles) * 64;
+    r0 := (item % r_tiles) * 32;
+    blocks32 := cols >> 5;
+
+    am_sg_zero_64x32(acc[..]);
+
+    for blk: 0..<blocks32 {
+        k0 := blk * 32;
+        for thread: 0..<CSM_NT128 {
+            for i: 0..<16 {
+                e := thread + CSM_NT128 * i;
+                tr := e >> 5;
+                kk := e & 31;
+                t := t0 + tr;
+                a[thread + CSM_NT128 * i] = ifx t < n_tok then x[t * cols + k0 + kk] else 0.0f32;
+            }
+            for i: 0..<8 {
+                e := thread + CSM_NT128 * i;
+                rr := e >> 5;
+                kk := e & 31;
+                r := r0 + rr;
+                val := 0.0f32;
+                if r < rows {
+                    bi := r * blocks32 + blk;
+                    d := csm_f16(cast(u32)ds[bi]);
+                    wd := qs[bi * 8 + (kk >> 2)];
+                    sh := cast(u32)((kk & 3) * 8);
+                    qb := (wd >> sh) & 255;
+                    qf := ifx qb >= 128 then f32(qb) - 256.0f32 else f32(qb);
+                    val = d * qf;
+                }
+                bt[thread + CSM_NT128 * i] = val;
+            }
+        }
+        am_sg_mma_64x32x32(acc[..], a[..], bt[..]);
+    }
+
+    am_sg_spill_64x32(acc[..], a[..]);
+
+    for thread: 0..<CSM_NT128 {
+        for i: 0..<16 {
+            e := thread + CSM_NT128 * i;
+            tr := e >> 5;
+            rr := e & 31;
+            t := t0 + tr;
+            r := r0 + rr;
+            if t < n_tok && r < rows {
+                v := a[e];
+                oi := t * rows + r;
+                if add != 0 {
+                    out[oi] += v;
+                } else {
+                    out[oi] = v;
+                }
+            }
+        }
+    }
+}
+
+// Single-token Q8_0 MatVec (GGML Q8_0: 17 u16 halfwords per 32 weights: 1 f16 scale + 32 s8).
+// `cols` must be a multiple of 32. 8 rows per threadgroup (2 rows per simdgroup).
+csm_matvec_q8_0 :: (
+    item: int,
+    rows: int,
+    cols: int,
+    add: int,
+    w: []u16,
+    x: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    blocks32 := cols >> 5;
+    row_hw := blocks32 * 17;
+    steps := (blocks32 + 7) >> 3;
+    for thread: 0..<CSM_NT128 {
+        sg := thread >> 5;
+        lane := thread & 31;
+        blk_lane := lane >> 2;
+        l4 := lane & 3;
+        r0 := item * 8 + sg * 2;
+        r1 := r0 + 1;
+        if r0 < rows {
+            has_r1 := r1 < rows;
+            b0 := r0 * row_hw;
+            b1 := (ifx has_r1 then r1 else r0) * row_hw;
+            a0 := 0.0f32;
+            a1 := 0.0f32;
+            for st: 0..<steps {
+                blk := st * 8 + blk_lane;
+                if blk < blocks32 {
+                    c8 := blk * 32 + l4 * 8;
+                    x0 := x[c8 + 0]; x1 := x[c8 + 1]; x2 := x[c8 + 2]; x3 := x[c8 + 3];
+                    x4 := x[c8 + 4]; x5 := x[c8 + 5]; x6 := x[c8 + 6]; x7 := x[c8 + 7];
+                    hw0 := b0 + blk * 17;
+                    d0 := csm_f16(cast(u32)w[hw0]);
+                    p0 := 0.0f32;
+                    for k2: 0..<4 {
+                        qw := cast(u32)w[hw0 + 1 + l4 * 4 + k2] ^ 0x8080;
+                        qlo := f32(qw & 255) - 128.0f32;
+                        qhi := f32(qw >> 8) - 128.0f32;
+                        if k2 == 0 { p0 += qlo * x0 + qhi * x1; }
+                        if k2 == 1 { p0 += qlo * x2 + qhi * x3; }
+                        if k2 == 2 { p0 += qlo * x4 + qhi * x5; }
+                        if k2 == 3 { p0 += qlo * x6 + qhi * x7; }
+                    }
+                    a0 += d0 * p0;
+                    if has_r1 {
+                        hw1 := b1 + blk * 17;
+                        d1 := csm_f16(cast(u32)w[hw1]);
+                        p1 := 0.0f32;
+                        for k2: 0..<4 {
+                            qw := cast(u32)w[hw1 + 1 + l4 * 4 + k2] ^ 0x8080;
+                            qlo := f32(qw & 255) - 128.0f32;
+                            qhi := f32(qw >> 8) - 128.0f32;
+                            if k2 == 0 { p1 += qlo * x0 + qhi * x1; }
+                            if k2 == 1 { p1 += qlo * x2 + qhi * x3; }
+                            if k2 == 2 { p1 += qlo * x4 + qhi * x5; }
+                            if k2 == 3 { p1 += qlo * x6 + qhi * x7; }
+                        }
+                        a1 += d1 * p1;
+                    }
+                }
+            }
+            s0 := am_simd_sum(a0);
+            s1 := am_simd_sum(a1);
+            if lane == 0 {
+                out[r0] = ifx add != 0 then out[r0] + s0 else s0;
+                if has_r1 {
+                    out[r1] = ifx add != 0 then out[r1] + s1 else s1;
+                }
+            }
+        }
+    }
+}
+
+// Batched Q8_0 GEMM using 64x32 simdgroup MMA (`cols` must be a multiple of 32).
+csm_gemm_q8_0 :: (
+    item: int,
+    rows: int,
+    cols: int,
+    n_tok: int,
+    add: int,
+    w: []u16,
+    x: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    a: [2048]f32 = ---;
+    bt: [1024]f32 = ---;
+    acc: [2048]f32 = ---;
+    r_tiles := (rows + 31) >> 5;
+    t0 := (item / r_tiles) * 64;
+    r0 := (item % r_tiles) * 32;
+    blocks32 := cols >> 5;
+    row_hw := blocks32 * 17;
+
+    am_sg_zero_64x32(acc[..]);
+
+    for blk: 0..<blocks32 {
+        k0 := blk * 32;
+        for thread: 0..<CSM_NT128 {
+            for i: 0..<16 {
+                e := thread + CSM_NT128 * i;
+                tr := e >> 5;
+                kk := e & 31;
+                t := t0 + tr;
+                a[thread + CSM_NT128 * i] = ifx t < n_tok then x[t * cols + k0 + kk] else 0.0f32;
+            }
+            for i: 0..<8 {
+                e := thread + CSM_NT128 * i;
+                rr := e >> 5;
+                kk := e & 31;
+                r := r0 + rr;
+                val := 0.0f32;
+                if r < rows {
+                    hw := r * row_hw + blk * 17;
+                    d := csm_f16(cast(u32)w[hw]);
+                    qw := cast(u32)w[hw + 1 + (kk >> 1)] ^ 0x8080;
+                    qb := ifx (kk & 1) == 0 then (qw & 255) else (qw >> 8);
+                    val = d * (f32(qb) - 128.0f32);
+                }
+                bt[thread + CSM_NT128 * i] = val;
+            }
+        }
+        am_sg_mma_64x32x32(acc[..], a[..], bt[..]);
+    }
+
+    am_sg_spill_64x32(acc[..], a[..]);
+
+    for thread: 0..<CSM_NT128 {
+        for i: 0..<16 {
+            e := thread + CSM_NT128 * i;
+            tr := e >> 5;
+            rr := e & 31;
+            t := t0 + tr;
+            r := r0 + rr;
+            if t < n_tok && r < rows {
+                v := a[e];
+                oi := t * rows + r;
+                if add != 0 {
+                    out[oi] += v;
+                } else {
+                    out[oi] = v;
+                }
+            }
+        }
+    }
+}
+
+// Interleaved Llama-3.2 Scaled RoPE (pairs 2j, 2j+1) using precomputed cos/sin tables.
+// cos_tbl, sin_tbl have shape [max_seq, hd/2].
+// One work-item per `(t, h)` pair (`items = n_tok * heads`).
+csm_rope_interleaved :: (
+    item: int,
+    heads: int,
+    hd: int,
+    pos_offset: int,
+    cos_tbl: []f32,
+    sin_tbl: []f32,
+    buf: []f32
+) #export_c #effects(all) {
+    t := item / heads;
+    h := item % heads;
+    half := hd >> 1;
+    pos := pos_offset + t;
+    tbase := pos * half;
+    base := (t * heads + h) * hd;
+    for j: 0..<half {
+        cs := cos_tbl[tbase + j];
+        sn := sin_tbl[tbase + j];
+        x0 := buf[base + j * 2];
+        x1 := buf[base + j * 2 + 1];
+        buf[base + j * 2]     = x0 * cs - x1 * sn;
+        buf[base + j * 2 + 1] = x1 * cs + x0 * sn;
+    }
+}
+
+// Store `n_tok` rows of K and V (`[n_tok, kv_dim]`) into KV cache starting at `pos_offset`.
+// Launch: items = n_tok * kv_dim, lanes = 1.
+csm_kv_store :: (
+    item: int,
+    pos_offset: int,
+    kv_dim: int,
+    k_in: []f32,
+    v_in: []f32,
+    k_cache: []f32,
+    v_cache: []f32
+) #export_c #effects(all) {
+    t := item / kv_dim;
+    c := item % kv_dim;
+    dst := (pos_offset + t) * kv_dim + c;
+    k_cache[dst] = k_in[item];
+    v_cache[dst] = v_in[item];
+}
+
+// Batched causal GQA self-attention for prefill (`n_tok` tokens at `pos_offset`).
+// Supports `hd <= 128` (backbone=64, decoder=128).
+// Launch: items = q_heads * n_tok, lanes = 1.
+csm_gqa_prefill :: (
+    item: int,
+    n_tok: int,
+    pos_offset: int,
+    q_heads: int,
+    kv_heads: int,
+    hd: int,
+    q: []f32,
+    k_cache: []f32,
+    v_cache: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    h := item / n_tok;
+    t := item % n_tok;
+    g := q_heads / kv_heads;
+    kvh := h / g;
+    q_dim := q_heads * hd;
+    kv_dim := kv_heads * hd;
+    qbase := t * q_dim + h * hd;
+    kv_off := kvh * hd;
+    scale := 1.0f32 / sqrt(f32(hd));
+    max_j := pos_offset + t + 1;
+    acc: [128]f32;
+    for m: 0..<hd { acc[m] = 0.0f32; }
+    best := CSM_NEG_INF;
+    denom := 0.0f32;
+    for j: 0..<max_j {
+        kbase := j * kv_dim + kv_off;
+        sc := 0.0f32;
+        for m: 0..<hd { sc += q[qbase + m] * k_cache[kbase + m]; }
+        sc *= scale;
+        if sc > best {
+            factor := exp(best - sc);
+            denom *= factor;
+            for m: 0..<hd { acc[m] *= factor; }
+            best = sc;
+        }
+        p := exp(sc - best);
+        denom += p;
+        for m: 0..<hd { acc[m] += p * v_cache[kbase + m]; }
+    }
+    inv_d := 1.0f32 / denom;
+    for m: 0..<hd { out[qbase + m] = acc[m] * inv_d; }
+}
+
+// Fast single-token causal GQA decode (Group-32: 1 simdgroup per query head).
+// Supports `hd = 64` (2 elems/lane) and `hd = 128` (4 elems/lane).
+// Launch: items = q_heads, lanes = 32, block = 32.
+csm_gqa_decode :: (
+    item: int,
+    pos: int,
+    q_heads: int,
+    kv_heads: int,
+    hd: int,
+    q: []f32,
+    k_cache: []f32,
+    v_cache: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    h := item;
+    g := q_heads / kv_heads;
+    kvh := h / g;
+    kv_dim := kv_heads * hd;
+    qbase := h * hd;
+    kv_off := kvh * hd;
+    scale := 1.0f32 / sqrt(f32(hd));
+    stride := hd >> 5;
+    for lane: 0..<32 {
+        q0 := q[qbase + lane];
+        q1 := q[qbase + lane + 32];
+        q2 := ifx stride > 2 then q[qbase + lane + 64] else 0.0f32;
+        q3 := ifx stride > 2 then q[qbase + lane + 96] else 0.0f32;
+        a0 := 0.0f32;
+        a1 := 0.0f32;
+        a2 := 0.0f32;
+        a3 := 0.0f32;
+        best := CSM_NEG_INF;
+        denom := 0.0f32;
+        for j: 0..<pos + 1 {
+            kbase := j * kv_dim + kv_off;
+            part := q0 * k_cache[kbase + lane] + q1 * k_cache[kbase + lane + 32];
+            if stride > 2 {
+                part += q2 * k_cache[kbase + lane + 64] + q3 * k_cache[kbase + lane + 96];
+            }
+            sc := am_simd_sum(part) * scale;
+            if sc > best {
+                factor := exp(best - sc);
+                denom *= factor;
+                a0 *= factor; a1 *= factor; a2 *= factor; a3 *= factor;
+                best = sc;
+            }
+            p := exp(sc - best);
+            denom += p;
+            a0 += p * v_cache[kbase + lane];
+            a1 += p * v_cache[kbase + lane + 32];
+            if stride > 2 {
+                a2 += p * v_cache[kbase + lane + 64];
+                a3 += p * v_cache[kbase + lane + 96];
+            }
+        }
+        inv_d := 1.0f32 / denom;
+        out[qbase + lane]      = a0 * inv_d;
+        out[qbase + lane + 32] = a1 * inv_d;
+        if stride > 2 {
+            out[qbase + lane + 64] = a2 * inv_d;
+            out[qbase + lane + 96] = a3 * inv_d;
+        }
+    }
+}
+
+csm_swiglu_mul :: (item: int, gate: []f32, up: []f32, out: []f32) #export_c #effects(all) {
+    out[item] = csm_silu(gate[item]) * up[item];
+}
+
+// Vector add with scalar multiplier (residual add & zero-reload persona steering).
+// `dst[i] += scale * src[i % src_mod]`.
+csm_vec_add_scale :: (
+    item: int,
+    src_mod: int,
+    scale: f32,
+    src: []f32,
+    dst: []f32
+) #export_c #effects(all) {
+    dst[item] += scale * src[item % src_mod];
+}
+
+// Attention-only LoRA step A: tmp[t, r] = sum_k x[t, k] * A[r, k].
+// Launch: items = n_tok * rank, lanes = 32, block = 32.
+csm_lora_a :: (
+    item: int,
+    rank: int,
+    in_dim: int,
+    a_mat: []f32,
+    x: []f32,
+    tmp: []f32
+) #export_c #effects(all) {
+    t := item / rank;
+    r := item % rank;
+    xbase := t * in_dim;
+    abase := r * in_dim;
+    steps := (in_dim + 31) >> 5;
+    for lane: 0..<32 {
+        acc := 0.0f32;
+        for s: 0..<steps {
+            k := s * 32 + lane;
+            if k < in_dim { acc += x[xbase + k] * a_mat[abase + k]; }
+        }
+        tot := am_simd_sum(acc);
+        if lane == 0 { tmp[item] = tot; }
+    }
+}
+
+// Attention-only LoRA step B: out[t, o] += scale * sum_r tmp[t, r] * B[o, r].
+// Launch: items = n_tok * out_dim, lanes = 1.
+csm_lora_b_add :: (
+    item: int,
+    out_dim: int,
+    rank: int,
+    scale: f32,
+    b_mat: []f32,
+    tmp: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    t := item / out_dim;
+    o := item % out_dim;
+    tbase := t * rank;
+    bbase := o * rank;
+    acc := 0.0f32;
+    for r: 0..<rank { acc += tmp[tbase + r] * b_mat[bbase + r]; }
+    out[item] += scale * acc;
+}
+
+// ============================================================================
+// PART 2: Kyutai Mimi 24 kHz 32-RVQ & Smart Turn v3.2 (F32 weights on Metal)
+// ============================================================================
+
+// Clean 2-barrier Group-128 LayerNorm (F32 weight + bias).
+mimi_ln_f32 :: (
+    item: int,
+    rows: int,
+    dim: int,
+    eps: f32,
+    x: []f32,
+    w: []f32,
+    b: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    sum_p: [128]f32 = ---;
+    sq_p:  [128]f32 = ---;
+    steps := (dim + CSM_NT128 - 1) / CSM_NT128;
+    for thread: 0..<CSM_NT128 {
+        base := item * dim;
+        s := 0.0f32;
+        q := 0.0f32;
+        for st: 0..<steps {
+            c := st * CSM_NT128 + thread;
+            if c < dim {
+                v := x[base + c];
+                s += v;
+                q += v * v;
+            }
+        }
+        sum_p[thread] = s;
+        sq_p[thread] = q;
+    }
+    for thread: 0..<CSM_NT128 {
+        tot_s := 0.0f32;
+        tot_q := 0.0f32;
+        for k: 0..<CSM_NT128 {
+            tot_s += sum_p[k];
+            tot_q += sq_p[k];
+        }
+        inv_d := 1.0f32 / f32(dim);
+        mean := tot_s * inv_d;
+        var_v := tot_q * inv_d - mean * mean;
+        if var_v < 0.0f32 { var_v = 0.0f32; }
+        inv := 1.0f32 / sqrt(var_v + eps);
+        base := item * dim;
+        for st: 0..<steps {
+            c := st * CSM_NT128 + thread;
+            if c < dim {
+                out[base + c] = (x[base + c] - mean) * inv * w[c] + b[c];
+            }
+        }
+    }
+}
+
+// Batched F32 GEMM using 64x32 simdgroup MMA:
+//   val = sum_k x[t, k] * w[r, k] + (has_bias ? b[r] : 0)
+//   out[t, r] = add ? (out[t, r] + val) : val
+// Launch: items = ceil(n_tok/64) * ceil(rows/32), lanes = 128, block = 128.
+mimi_gemm_f32 :: (
+    item: int,
+    rows: int,
+    cols: int,
+    n_tok: int,
+    has_bias: int,
+    add: int,
+    w: []f32,
+    b: []f32,
+    x: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    a: [2048]f32 = ---;
+    bt: [1024]f32 = ---;
+    acc: [2048]f32 = ---;
+    r_tiles := (rows + 31) >> 5;
+    t0 := (item / r_tiles) * 64;
+    r0 := (item % r_tiles) * 32;
+    steps := (cols + 31) >> 5;
+
+    am_sg_zero_64x32(acc[..]);
+
+    for st: 0..<steps {
+        k0 := st * 32;
+        for thread: 0..<CSM_NT128 {
+            for i: 0..<16 {
+                e := thread + CSM_NT128 * i;
+                tr := e >> 5;
+                kk := e & 31;
+                t := t0 + tr;
+                k := k0 + kk;
+                a[thread + CSM_NT128 * i] = ifx (t < n_tok && k < cols) then x[t * cols + k] else 0.0f32;
+            }
+            for i: 0..<8 {
+                e := thread + CSM_NT128 * i;
+                rr := e >> 5;
+                kk := e & 31;
+                r := r0 + rr;
+                k := k0 + kk;
+                bt[thread + CSM_NT128 * i] = ifx (r < rows && k < cols) then w[r * cols + k] else 0.0f32;
+            }
+        }
+        am_sg_mma_64x32x32(acc[..], a[..], bt[..]);
+    }
+
+    am_sg_spill_64x32(acc[..], a[..]);
+
+    for thread: 0..<CSM_NT128 {
+        for i: 0..<16 {
+            e := thread + CSM_NT128 * i;
+            tr := e >> 5;
+            rr := e & 31;
+            t := t0 + tr;
+            r := r0 + rr;
+            if t < n_tok && r < rows {
+                v := a[e];
+                if has_bias != 0 { v += b[r]; }
+                oi := t * rows + r;
+                if add != 0 {
+                    out[oi] += v;
+                } else {
+                    out[oi] = v;
+                }
+            }
+        }
+    }
+}
+
+// Mimi split-half RoPE (theta = 10000.0, pairs j and j + hd/2).
+// Launch: items = n_tok * heads, lanes = 1.
+mimi_rope_half :: (
+    item: int,
+    heads: int,
+    hd: int,
+    pos_offset: int,
+    theta: f32,
+    buf: []f32
+) #export_c #effects(all) {
+    t := item / heads;
+    h := item % heads;
+    half := hd >> 1;
+    pos := f32(pos_offset + t);
+    log_theta := log(theta);
+    base := (t * heads + h) * hd;
+    for j: 0..<half {
+        inv_freq := exp(-log_theta * f32(2 * j) / f32(hd));
+        ang := pos * inv_freq;
+        cs := cos(ang);
+        sn := sin(ang);
+        x0 := buf[base + j];
+        x1 := buf[base + j + half];
+        buf[base + j]        = x0 * cs - x1 * sn;
+        buf[base + j + half] = x1 * cs + x0 * sn;
+    }
+}
+
+// Mimi causal sliding-window MHA (`window = 250`, `hd = 64`, `heads = 8`).
+// Supports streaming via KV cache `[max_seq, heads * hd]` with `pos_offset`.
+// Launch: items = heads * n_tok, lanes = 1.
+mimi_attn_window :: (
+    item: int,
+    n_tok: int,
+    pos_offset: int,
+    window: int,
+    heads: int,
+    hd: int,
+    q: []f32,
+    k_cache: []f32,
+    v_cache: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    h := item / n_tok;
+    t := item % n_tok;
+    dim := heads * hd;
+    qbase := t * dim + h * hd;
+    at := h * hd;
+    scale := 1.0f32 / sqrt(f32(hd));
+    pos := pos_offset + t;
+    j0 := pos - window + 1;
+    if j0 < 0 { j0 = 0; }
+    acc: [64]f32;
+    for m: 0..<hd { acc[m] = 0.0f32; }
+    best := CSM_NEG_INF;
+    denom := 0.0f32;
+    for j: j0..<pos + 1 {
+        kbase := j * dim + at;
+        sc := 0.0f32;
+        for m: 0..<hd { sc += q[qbase + m] * k_cache[kbase + m]; }
+        sc *= scale;
+        if sc > best {
+            factor := exp(best - sc);
+            denom *= factor;
+            for m: 0..<hd { acc[m] *= factor; }
+            best = sc;
+        }
+        p := exp(sc - best);
+        denom += p;
+        for m: 0..<hd { acc[m] += p * v_cache[kbase + m]; }
+    }
+    inv_d := 1.0f32 / denom;
+    for m: 0..<hd { out[qbase + m] = acc[m] * inv_d; }
+}
+
+mimi_gelu :: (item: int, x: []f32, out: []f32) #export_c #effects(all) {
+    out[item] = csm_gelu_val(x[item]);
+}
+
+mimi_elu :: (item: int, x: []f32, out: []f32) #export_c #effects(all) {
+    v := x[item];
+    out[item] = ifx v >= 0.0f32 then v else (exp(v) - 1.0f32);
+}
+
+// Residual add with per-channel LayerScale: `dst[t, c] += scale[c] * src[t, c]`.
+mimi_layerscale_add :: (
+    item: int,
+    dim: int,
+    scale: []f32,
+    src: []f32,
+    dst: []f32
+) #export_c #effects(all) {
+    c := item % dim;
+    dst[item] += scale[c] * src[item];
+}
+
+// Transpose [C, T] <-> [T, C].
+// Launch: items = rows * cols, lanes = 1.
+mimi_transpose_2d :: (
+    item: int,
+    rows: int,
+    cols: int,
+    src: []f32,
+    dst: []f32
+) #export_c #effects(all) {
+    r := item / cols;
+    c := item % cols;
+    dst[c * rows + r] = src[item];
+}
+
+// Causal Conv1d in channel-major layout:
+//   x_ctx has shape [in_ch, ctx_len] (previous `ctx_len` frames, where `ctx_len = k - stride`),
+//   x     has shape [in_ch, in_len],
+//   w     has shape [out_ch, in_ch, k],
+//   out   has shape [out_ch, out_len], where `out_len = (in_len + extra_pad + stride - 1) / stride` (or `in_len / stride`).
+// For `t_out in 0..<out_len`, window starts at virtual index `t_out * stride - ctx_len`:
+//   indices `< 0` read from `x_ctx[c, ctx_len + idx]`;
+//   indices `0..<in_len` read from `x[c, idx]`;
+//   indices `>= in_len` are zero (right extra padding).
+// Launch: items = out_ch * out_len, lanes = 1.
+mimi_conv1d_causal :: (
+    item: int,
+    in_ch: int,
+    out_ch: int,
+    in_len: int,
+    out_len: int,
+    ctx_len: int,
+    k: int,
+    stride: int,
+    has_bias: int,
+    add: int,
+    x_ctx: []f32,
+    x: []f32,
+    w: []f32,
+    b: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    oc := item / out_len;
+    ot := item % out_len;
+    acc := ifx has_bias != 0 then b[oc] else 0.0f32;
+    t_start := ot * stride - ctx_len;
+    w_oc := oc * in_ch * k;
+    for ic: 0..<in_ch {
+        w_base := w_oc + ic * k;
+        ctx_base := ic * ctx_len;
+        x_base := ic * in_len;
+        for j: 0..<k {
+            idx := t_start + j;
+            xv := 0.0f32;
+            if idx < 0 {
+                ci := ctx_len + idx;
+                if ci >= 0 && ci < ctx_len { xv = x_ctx[ctx_base + ci]; }
+            } else if idx < in_len {
+                xv = x[x_base + idx];
+            }
+            acc += xv * w[w_base + j];
+        }
+    }
+    if add != 0 {
+        out[item] += acc;
+    } else {
+        out[item] = acc;
+    }
+}
+
+// Causal ConvTranspose1d with K = 2 * stride, trim_right_ratio = 1.0 (bit-exact streaming!).
+// Supports both standard (`groups == 1`) and depthwise (`groups == in_ch == out_ch`).
+// Weight layout is PyTorch ConvTranspose1d: [in_ch, out_ch / groups, 2 * stride].
+// `x_prev` holds the single previous input frame [in_ch] (zeros for frame 0).
+// Output has shape [out_ch, in_len * stride].
+// Launch: items = out_ch * in_len * stride, lanes = 1.
+mimi_conv_transpose1d_causal :: (
+    item: int,
+    in_ch: int,
+    out_ch: int,
+    in_len: int,
+    stride: int,
+    groups: int,
+    has_bias: int,
+    x_prev: []f32,
+    x: []f32,
+    w: []f32,
+    b: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    out_len := in_len * stride;
+    oc := item / out_len;
+    ot := item % out_len;
+    q := ot / stride;
+    r := ot % stride;
+    k := stride * 2;
+    acc := ifx has_bias != 0 then b[oc] else 0.0f32;
+
+    if groups == in_ch {
+        // Depthwise (Mimi upsample: groups=512, in_ch=512, out_ch=512, k=4, stride=2)
+        x_cur := x[oc * in_len + q];
+        x_prv := ifx q > 0 then x[oc * in_len + q - 1] else x_prev[oc];
+        w_base := oc * k;
+        acc += x_cur * w[w_base + r] + x_prv * w[w_base + stride + r];
+    } else {
+        // Dense (SeaNet decoder upsamplers: groups=1)
+        for ic: 0..<in_ch {
+            x_cur := x[ic * in_len + q];
+            x_prv := ifx q > 0 then x[ic * in_len + q - 1] else x_prev[ic];
+            w_base := (ic * out_ch + oc) * k;
+            acc += x_cur * w[w_base + r] + x_prv * w[w_base + stride + r];
+        }
+    }
+    out[item] = acc;
+}
+
+// ============================================================================
+// PART 3: Smart Turn v3.2 Whisper-Tiny Kernels
+// ============================================================================
+
+// Standard padded Conv1d (k=3, pad=1, stride=1 or 2) + bias + exact GELU.
+// x: [in_ch, in_len], w: [out_ch, in_ch, 3], b: [out_ch], out: [out_ch, out_len].
+st_conv1d_k3_gelu :: (
+    item: int,
+    in_ch: int,
+    out_ch: int,
+    in_len: int,
+    out_len: int,
+    stride: int,
+    x: []f32,
+    w: []f32,
+    b: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    oc := item / out_len;
+    ot := item % out_len;
+    acc := b[oc];
+    w_oc := oc * in_ch * 3;
+    for ic: 0..<in_ch {
+        w_base := w_oc + ic * 3;
+        x_base := ic * in_len;
+        for j: 0..<3 {
+            idx := ot * stride + j - 1;
+            if idx >= 0 && idx < in_len {
+                acc += x[x_base + idx] * w[w_base + j];
+            }
+        }
+    }
+    out[item] = csm_gelu_val(acc);
+}
+
+// Bidirectional MHA for Smart Turn Whisper-Tiny (`n_tok=400, heads=6, hd=64`).
+// Launch: items = heads * n_tok, lanes = 1.
+st_bidir_attn :: (
+    item: int,
+    n_tok: int,
+    heads: int,
+    hd: int,
+    q: []f32,
+    k: []f32,
+    v: []f32,
+    out: []f32
+) #export_c #effects(all) {
+    h := item / n_tok;
+    i := item % n_tok;
+    dim := heads * hd;
+    at := h * hd;
+    scale := 1.0f32 / sqrt(f32(hd));
+    acc: [64]f32;
+    for m: 0..<hd { acc[m] = 0.0f32; }
+    best := CSM_NEG_INF;
+    denom := 0.0f32;
+    qbase := i * dim + at;
+    for j: 0..<n_tok {
+        kbase := j * dim + at;
+        sc := 0.0f32;
+        for m: 0..<hd { sc += q[qbase + m] * k[kbase + m]; }
+        sc *= scale;
+        if sc > best {
+            factor := exp(best - sc);
+            denom *= factor;
+            for m: 0..<hd { acc[m] *= factor; }
+            best = sc;
+        }
+        p := exp(sc - best);
+        denom += p;
+        for m: 0..<hd { acc[m] += p * v[kbase + m]; }
+    }
+    inv_d := 1.0f32 / denom;
+    for m: 0..<hd { out[qbase + m] = acc[m] * inv_d; }
+}

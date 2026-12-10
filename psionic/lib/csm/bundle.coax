@@ -1,0 +1,5 @@
+// Bundle entry for C library export of Psionic CSM-1B + Mimi + Smart Turn Coax modules.
+#load "types.coax";
+#load "front.coax";
+#load "../http-guard.coax";
+#load "../cache-security.coax";

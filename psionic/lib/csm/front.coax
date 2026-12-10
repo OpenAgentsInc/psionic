@@ -1,0 +1,23 @@
+// Pure-Coax Smart Turn v3.2 Whisper 8-second 80-mel log-spectrogram frontend wrapper.
+// Reuses psionic/lib/whisper/front.coax (`wf_spec`, `sf_mel_bank`, `sf_window`, `wf_frames_part`).
+#load "../whisper/front.coax";
+
+// Initialize Whisper 80-mel Slaney filterbank [80 * 201] and periodic Hann window [400].
+csm_st_init_mel :: (bank: []f64, window: []f64) -> int #export_c #effects(all) {
+    if bank.count < 80 * WF_BINS || window.count < WF_N_FFT { return -1; }
+    spec := wf_spec(80);
+    st1 := sf_mel_bank(spec, bank);
+    st2 := sf_window(SfWindow.hann, true, window);
+    if st1.status != SfStatus.ok || st2 != SfStatus.ok { return -1; }
+    return 0;
+}
+
+// Compute 800 frames of Whisper 80-mel log10 energies into `out_frame_major[800 * 80]`.
+// `audio` is 128,000 samples (8 s @ 16 kHz) already normalized.
+csm_st_compute_mel :: (audio: []f32, window: []f64, bank: []f64, out_frame_major: []f32) -> int #export_c #effects(all) {
+    if audio.count < 128000 || window.count < WF_N_FFT || bank.count < 80 * WF_BINS || out_frame_major.count < 800 * 80 {
+        return -1;
+    }
+    wf_frames_part(audio, window, bank, 80, out_frame_major, 0, 800);
+    return 0;
+}

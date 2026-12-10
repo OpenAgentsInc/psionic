@@ -1,0 +1,862 @@
+/* Firm reason: 5 (resident localhost HTTP/JSON sidecar & CLI for Psionic CSM-1B + Mimi 24 kHz + Smart Turn v3.2). */
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1
+#endif
+#define _POSIX_C_SOURCE 200809L
+
+#include "csm-engine.h"
+#include "csm-coax.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <libgen.h>
+#include <math.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t g_stop = 0;
+
+static void on_sig(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
+
+static double mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
+/* ---- Growable string buffer & JSON helpers ---- */
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+} StrBuf;
+
+static void sb_append(StrBuf *b, const char *s, size_t n) {
+    if (b->len + n + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap * 2 : 1024;
+        while (nc < b->len + n + 1) nc *= 2;
+        b->data = (char *)realloc(b->data, nc);
+        b->cap = nc;
+    }
+    memcpy(b->data + b->len, s, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+}
+
+static void sb_adds(StrBuf *b, const char *s) { sb_append(b, s, strlen(s)); }
+
+static void sb_addf(StrBuf *b, const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int need = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (need > 0) {
+        if (b->len + (size_t)need + 1 > b->cap) {
+            size_t nc = b->cap ? b->cap * 2 : 1024;
+            while (nc < b->len + (size_t)need + 1) nc *= 2;
+            b->data = (char *)realloc(b->data, nc);
+            b->cap = nc;
+        }
+        vsnprintf(b->data + b->len, b->cap - b->len, fmt, ap2);
+        b->len += (size_t)need;
+    }
+    va_end(ap2);
+}
+
+static void sb_json_str(StrBuf *b, const char *s) {
+    sb_adds(b, "\"");
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+            if (*p == '"') sb_adds(b, "\\\"");
+            else if (*p == '\\') sb_adds(b, "\\\\");
+            else if (*p == '\n') sb_adds(b, "\\n");
+            else if (*p == '\r') sb_adds(b, "\\r");
+            else if (*p == '\t') sb_adds(b, "\\t");
+            else if (*p < 0x20) sb_addf(b, "\\u%04x", (unsigned)*p);
+            else sb_append(b, (const char *)p, 1);
+        }
+    }
+    sb_adds(b, "\"");
+}
+
+static const char *j_ws(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
+}
+
+static const char *j_skip(const char *p, const char *end) {
+    p = j_ws(p, end);
+    if (p >= end) return end;
+    if (*p == '"') {
+        p++;
+        while (p < end && *p != '"') { if (*p == '\\' && p + 1 < end) p++; p++; }
+        return (p < end) ? p + 1 : end;
+    }
+    if (*p == '{' || *p == '[') {
+        char open = *p, close = (open == '{') ? '}' : ']';
+        int depth = 1;
+        p++;
+        while (p < end && depth > 0) {
+            if (*p == '"') { p = j_skip(p, end); continue; }
+            if (*p == open) depth++;
+            else if (*p == close) depth--;
+            p++;
+        }
+        return p;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+    return p;
+}
+
+static char *j_decode_str(const char *p, const char *end, const char **next_out) {
+    p = j_ws(p, end);
+    if (p >= end || *p != '"') return NULL;
+    p++;
+    StrBuf sb = {0};
+    while (p < end && *p != '"') {
+        char c = *p++;
+        if (c == '\\' && p < end) {
+            char e = *p++;
+            if (e == 'n') c = '\n';
+            else if (e == 'r') c = '\r';
+            else if (e == 't') c = '\t';
+            else if (e == '"' || e == '\\' || e == '/') c = e;
+            else if (e == 'u' && p + 4 <= end) {
+                unsigned cp = 0;
+                for (int i = 0; i < 4; i++) {
+                    char h = p[i];
+                    cp <<= 4;
+                    if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
+                    else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
+                }
+                p += 4;
+                if (cp < 0x80) { char ch = (char)cp; sb_append(&sb, &ch, 1); }
+                else if (cp < 0x800) {
+                    char u[2] = { (char)(0xC0 | (cp >> 6)), (char)(0x80 | (cp & 0x3F)) };
+                    sb_append(&sb, u, 2);
+                } else {
+                    char u[3] = { (char)(0xE0 | (cp >> 12)), (char)(0x80 | ((cp >> 6) & 0x3F)), (char)(0x80 | (cp & 0x3F)) };
+                    sb_append(&sb, u, 3);
+                }
+                continue;
+            } else c = e;
+        }
+        sb_append(&sb, &c, 1);
+    }
+    if (p < end && *p == '"') p++;
+    if (next_out) *next_out = p;
+    if (!sb.data) { sb.data = (char *)calloc(1, 1); }
+    return sb.data;
+}
+
+/* Locate raw value slice [v0, v1) for top-level key in a JSON object [obj, end). */
+static int j_obj_get(const char *obj, const char *end, const char *key, const char **v0, const char **v1) {
+    const char *p = j_ws(obj, end);
+    if (p >= end || *p != '{') return 0;
+    p = j_ws(p + 1, end);
+    while (p < end && *p != '}') {
+        const char *after_k = NULL;
+        char *k = j_decode_str(p, end, &after_k);
+        if (!k) return 0;
+        p = j_ws(after_k, end);
+        if (p >= end || *p != ':') { free(k); return 0; }
+        p = j_ws(p + 1, end);
+        const char *vs = p;
+        const char *ve = j_skip(p, end);
+        int hit = (strcmp(k, key) == 0);
+        free(k);
+        if (hit) { *v0 = vs; *v1 = ve; return 1; }
+        p = j_ws(ve, end);
+        if (p < end && *p == ',') p = j_ws(p + 1, end);
+    }
+    return 0;
+}
+
+static char *j_get_str(const char *obj, const char *end, const char *key) {
+    const char *v0 = NULL, *v1 = NULL;
+    if (!j_obj_get(obj, end, key, &v0, &v1) || v0 >= v1 || *v0 != '"') return NULL;
+    return j_decode_str(v0, v1, NULL);
+}
+
+static double j_get_num(const char *obj, const char *end, const char *key, double def) {
+    const char *v0 = NULL, *v1 = NULL;
+    if (!j_obj_get(obj, end, key, &v0, &v1) || v0 >= v1) return def;
+    if (*v0 == '-' || (*v0 >= '0' && *v0 <= '9')) return strtod(v0, NULL);
+    return def;
+}
+
+static int j_get_bool(const char *obj, const char *end, const char *key, int def) {
+    const char *v0 = NULL, *v1 = NULL;
+    if (!j_obj_get(obj, end, key, &v0, &v1) || v0 >= v1) return def;
+    if (v1 - v0 >= 4 && memcmp(v0, "true", 4) == 0) return 1;
+    if (v1 - v0 >= 5 && memcmp(v0, "false", 5) == 0) return 0;
+    return def;
+}
+
+/* Base64 decoder (for audio_base64 in segments[] and /v1/smart-turn) */
+static uint8_t *b64_decode(const char *s, size_t len, size_t *out_len) {
+    static const int8_t T[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    uint8_t *out = (uint8_t *)malloc((len * 3) / 4 + 4);
+    if (!out) return NULL;
+    size_t n = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < len; i++) {
+        int8_t v = T[(uint8_t)s[i]];
+        if (v < 0) continue;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out[n++] = (uint8_t)((acc >> bits) & 0xffu);
+        }
+    }
+    *out_len = n;
+    return out;
+}
+
+static uint8_t *read_file_all(const char *path, size_t *out_len) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (sz <= 0 || sz > 64 * 1024 * 1024) { fclose(fp); return NULL; }
+    uint8_t *b = (uint8_t *)malloc((size_t)sz);
+    if (!b || fread(b, 1, (size_t)sz, fp) != (size_t)sz) { free(b); fclose(fp); return NULL; }
+    fclose(fp);
+    *out_len = (size_t)sz;
+    return b;
+}
+
+/* ---- HTTP Socket I/O ---- */
+static int write_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    while (len > 0) {
+        ssize_t w = send(fd, p, len, 0);
+        if (w <= 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        p += w;
+        len -= (size_t)w;
+    }
+    return 0;
+}
+
+static void send_json(int fd, int code, const char *status, const char *body, size_t len) {
+    char hdr[512];
+    int hl = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: %zu\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n\r\n",
+        code, status, len);
+    write_all(fd, hdr, (size_t)hl);
+    if (len > 0) write_all(fd, body, len);
+}
+
+static void send_err(int fd, int code, const char *status, const char *msg) {
+    StrBuf sb = {0};
+    sb_adds(&sb, "{\"ok\":false,\"error\":");
+    sb_json_str(&sb, msg ? msg : "error");
+    sb_adds(&sb, "}");
+    send_json(fd, code, status, sb.data, sb.len);
+    free(sb.data);
+}
+
+static int send_chunk(int fd, const void *data, size_t len) {
+    if (len == 0) return 0;
+    char chdr[32];
+    int hl = snprintf(chdr, sizeof(chdr), "%zx\r\n", len);
+    if (write_all(fd, chdr, (size_t)hl) != 0) return -1;
+    if (write_all(fd, data, len) != 0) return -1;
+    if (write_all(fd, "\r\n", 2) != 0) return -1;
+    return 0;
+}
+
+typedef struct {
+    int fd;
+    int header_sent;
+} StreamCtx;
+
+static int speak_stream_cb(const float *pcm, size_t n, int frame_idx, void *ctx_v) {
+    (void)frame_idx;
+    StreamCtx *sc = (StreamCtx *)ctx_v;
+    if (!sc->header_sent) {
+        const char *http_hdr =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: audio/wav\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "X-Psionic-Model: csm-1b\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Connection: close\r\n\r\n";
+        if (write_all(sc->fd, http_hdr, strlen(http_hdr)) != 0) return -1;
+        uint8_t whdr[44];
+        csm_wav_write_header(whdr, 0xFFFFFFFFu, 24000);
+        if (send_chunk(sc->fd, whdr, 44) != 0) return -1;
+        sc->header_sent = 1;
+    }
+    uint8_t *pcm16 = (uint8_t *)malloc(n * 2u);
+    if (!pcm16) return -1;
+    for (size_t i = 0; i < n; i++) {
+        float s = pcm[i];
+        if (s > 1.0f) s = 1.0f;
+        if (s < -1.0f) s = -1.0f;
+        int v = (s < 0.0f) ? (int)lrintf(s * 32768.0f) : (int)lrintf(s * 32767.0f);
+        if (v < -32768) v = -32768;
+        if (v > 32767) v = 32767;
+        pcm16[i * 2]     = (uint8_t)(v & 0xff);
+        pcm16[i * 2 + 1] = (uint8_t)((v >> 8) & 0xff);
+    }
+    int rc = send_chunk(sc->fd, pcm16, n * 2u);
+    free(pcm16);
+    return rc;
+}
+
+/* ---- Route Handlers ---- */
+
+static void handle_health(CsmEngine *eng, int fd) {
+    CsmEngineInfo info;
+    csm_engine_get_info(eng, &info);
+    StrBuf sb = {0};
+    sb_adds(&sb, "{\"ok\":true,\"status\":\"ready\",\"model\":\"csm-1b\",\"backend\":\"metal\",\"device\":");
+    sb_json_str(&sb, info.device_name);
+    sb_addf(&sb,
+        ",\"loaded\":%s,\"mimi_loaded\":%s,\"smart_turn_loaded\":%s"
+        ",\"weight_bytes\":%zu,\"resident_bytes\":%zu"
+        ",\"active_lora_id\":",
+        info.loaded ? "true" : "false",
+        info.mimi_loaded ? "true" : "false",
+        info.smart_turn_loaded ? "true" : "false",
+        info.weight_bytes, info.resident_bytes);
+    if (info.active_lora_id[0]) sb_json_str(&sb, info.active_lora_id); else sb_adds(&sb, "null");
+    sb_addf(&sb, ",\"active_lora_scale\":%.4f,\"lora_pairs\":%d,\"cached_prompts\":%d}",
+            (double)info.active_lora_scale, info.lora_pairs, info.cached_prompts);
+    send_json(fd, 200, "OK", sb.data, sb.len);
+    free(sb.data);
+}
+
+static void handle_lora(CsmEngine *eng, int fd, const char *body, size_t blen) {
+    const char *end = body + blen;
+    char *action = j_get_str(body, end, "action");
+    if (!action || !action[0]) { free(action); send_err(fd, 400, "Bad Request", "missing 'action' ('load', 'scale', or 'unload')"); return; }
+
+    double t0 = mono_ms();
+    char err[512] = {0};
+
+    if (strcmp(action, "load") == 0) {
+        char *lpath = j_get_str(body, end, "path");
+        char *lid = j_get_str(body, end, "id");
+        float scale = (float)j_get_num(body, end, "scale", 1.0);
+        if (!lpath || !lpath[0]) {
+            free(action); free(lpath); free(lid);
+            send_err(fd, 400, "Bad Request", "missing 'path' for LoRA load");
+            return;
+        }
+        if (csm_engine_lora_load(eng, lpath, lid, scale, err, sizeof(err)) != 0) {
+            free(action); free(lpath); free(lid);
+            send_err(fd, 400, "Bad Request", err[0] ? err : "failed to load LoRA");
+            return;
+        }
+        double el = mono_ms() - t0;
+        CsmEngineInfo info;
+        csm_engine_get_info(eng, &info);
+        StrBuf sb = {0};
+        sb_adds(&sb, "{\"ok\":true,\"action\":\"load\",\"active_lora_id\":");
+        sb_json_str(&sb, info.active_lora_id);
+        sb_adds(&sb, ",\"active_lora_path\":");
+        sb_json_str(&sb, info.active_lora_path);
+        sb_addf(&sb, ",\"scale\":%.4f,\"lora_pairs\":%d,\"elapsed_ms\":%.3f}",
+                (double)info.active_lora_scale, info.lora_pairs, el);
+        send_json(fd, 200, "OK", sb.data, sb.len);
+        free(sb.data); free(action); free(lpath); free(lid);
+        return;
+    }
+
+    if (strcmp(action, "scale") == 0) {
+        float scale = (float)j_get_num(body, end, "scale", 1.0);
+        if (csm_engine_lora_set_scale(eng, scale, err, sizeof(err)) != 0) {
+            free(action);
+            send_err(fd, 400, "Bad Request", err[0] ? err : "failed to scale LoRA");
+            return;
+        }
+        double el = mono_ms() - t0;
+        CsmEngineInfo info;
+        csm_engine_get_info(eng, &info);
+        StrBuf sb = {0};
+        sb_adds(&sb, "{\"ok\":true,\"action\":\"scale\",\"active_lora_id\":");
+        sb_json_str(&sb, info.active_lora_id);
+        sb_addf(&sb, ",\"scale\":%.4f,\"lora_pairs\":%d,\"elapsed_ms\":%.3f}",
+                (double)info.active_lora_scale, info.lora_pairs, el);
+        send_json(fd, 200, "OK", sb.data, sb.len);
+        free(sb.data); free(action);
+        return;
+    }
+
+    if (strcmp(action, "unload") == 0) {
+        csm_engine_lora_unload(eng);
+        double el = mono_ms() - t0;
+        StrBuf sb = {0};
+        sb_addf(&sb, "{\"ok\":true,\"action\":\"unload\",\"active_lora_id\":null,\"active_lora_path\":null,\"scale\":0.0,\"elapsed_ms\":%.3f}", el);
+        send_json(fd, 200, "OK", sb.data, sb.len);
+        free(sb.data); free(action);
+        return;
+    }
+
+    free(action);
+    send_err(fd, 400, "Bad Request", "unsupported action in /v1/lora");
+}
+
+static void handle_smart_turn(CsmEngine *eng, int fd, const char *body, size_t blen) {
+    uint8_t *wav_owned = NULL;
+    const uint8_t *wav = NULL;
+    size_t wav_len = 0;
+    char err[512] = {0};
+
+    if (blen >= 44 && memcmp(body, "RIFF", 4) == 0) {
+        wav = (const uint8_t *)body;
+        wav_len = blen;
+    } else {
+        const char *end = body + blen;
+        char *b64 = j_get_str(body, end, "audio_base64");
+        char *apath = j_get_str(body, end, "audio_path");
+        if (b64 && b64[0]) {
+            wav_owned = b64_decode(b64, strlen(b64), &wav_len);
+            wav = wav_owned;
+        } else if (apath && apath[0]) {
+            wav_owned = read_file_all(apath, &wav_len);
+            wav = wav_owned;
+        }
+        free(b64); free(apath);
+    }
+
+    if (!wav || wav_len < 44) {
+        free(wav_owned);
+        send_err(fd, 400, "Bad Request", "missing WAV body, audio_base64, or audio_path for /v1/smart-turn");
+        return;
+    }
+
+    float *pcm_16k = NULL;
+    size_t n_16k = 0;
+    if (csm_wav_decode(wav, wav_len, 16000, &pcm_16k, &n_16k, err, sizeof(err)) != 0) {
+        free(wav_owned);
+        send_err(fd, 400, "Bad Request", err);
+        return;
+    }
+    free(wav_owned);
+
+    CsmSmartTurnResult res = {0};
+    if (csm_engine_smart_turn(eng, pcm_16k, n_16k, &res, err, sizeof(err)) != 0) {
+        free(pcm_16k);
+        send_err(fd, 500, "Internal Server Error", err);
+        return;
+    }
+    free(pcm_16k);
+
+    StrBuf sb = {0};
+    sb_addf(&sb,
+        "{\"ok\":true,\"prediction\":%d,\"probability\":%.6f,"
+        "\"mel_ms\":%.3f,\"infer_ms\":%.3f,\"total_ms\":%.3f}",
+        res.prediction, (double)res.probability, res.mel_ms, res.infer_ms, res.total_ms);
+    send_json(fd, 200, "OK", sb.data, sb.len);
+    free(sb.data);
+}
+
+static void handle_speak(CsmEngine *eng, int fd, const char *body, size_t blen) {
+    const char *end = body + blen;
+    char *text = j_get_str(body, end, "text");
+    if (!text || !text[0]) { free(text); send_err(fd, 400, "Bad Request", "missing 'text' in /v1/speak"); return; }
+
+    char *voice = j_get_str(body, end, "voice");
+    CsmSpeakOptions opts = {0};
+    opts.speaker_id = (int)j_get_num(body, end, "speaker_id", 0.0);
+    opts.voice = voice;
+    opts.temperature = (float)j_get_num(body, end, "temperature", 0.9);
+    opts.topk = (int)j_get_num(body, end, "topk", 50.0);
+    opts.max_audio_length_ms = (int)j_get_num(body, end, "max_audio_length_ms", 15000.0);
+    opts.use_default_prompt = j_get_bool(body, end, "use_default_prompt", 1);
+    opts.seed = (uint64_t)j_get_num(body, end, "seed", 0.0);
+    int stream = j_get_bool(body, end, "stream", 0);
+
+    /* Parse optional segments: [{speaker_id, text, audio_base64, audio_path}, ...] */
+    CsmSegment segs[16];
+    char *seg_texts[16] = {0};
+    float *seg_pcms[16] = {0};
+    int n_segs = 0;
+    const char *sv0 = NULL, *sv1 = NULL;
+    char err[512] = {0};
+    if (j_obj_get(body, end, "segments", &sv0, &sv1) && sv0 < sv1 && *sv0 == '[') {
+        const char *p = j_ws(sv0 + 1, sv1);
+        while (p < sv1 && *p != ']' && n_segs < 16) {
+            if (*p != '{') break;
+            const char *oe = j_skip(p, sv1);
+            memset(&segs[n_segs], 0, sizeof(CsmSegment));
+            segs[n_segs].speaker_id = (int)j_get_num(p, oe, "speaker_id", 0.0);
+            seg_texts[n_segs] = j_get_str(p, oe, "text");
+            segs[n_segs].text = seg_texts[n_segs];
+            char *ab64 = j_get_str(p, oe, "audio_base64");
+            char *apth = j_get_str(p, oe, "audio_path");
+            uint8_t *wraw = NULL;
+            size_t wlen = 0;
+            if (ab64 && ab64[0]) wraw = b64_decode(ab64, strlen(ab64), &wlen);
+            else if (apth && apth[0]) wraw = read_file_all(apth, &wlen);
+            free(ab64); free(apth);
+            if (wraw && wlen >= 44) {
+                size_t n_pcm = 0;
+                if (csm_wav_decode(wraw, wlen, 24000, &seg_pcms[n_segs], &n_pcm, err, sizeof(err)) == 0) {
+                    segs[n_segs].audio_24k = seg_pcms[n_segs];
+                    segs[n_segs].audio_len = n_pcm;
+                }
+            }
+            free(wraw);
+            n_segs++;
+            p = j_ws(oe, sv1);
+            if (p < sv1 && *p == ',') p = j_ws(p + 1, sv1);
+        }
+    }
+    if (n_segs > 0) {
+        opts.segments = segs;
+        opts.num_segments = n_segs;
+    }
+
+    CsmSpeakResult res = {0};
+    if (stream) {
+        StreamCtx sc = { fd, 0 };
+        int rc = csm_engine_speak(eng, text, &opts, speak_stream_cb, &sc, 0, &res, err, sizeof(err));
+        if (sc.header_sent) {
+            write_all(fd, "0\r\n\r\n", 5);
+        } else if (rc != 0) {
+            send_err(fd, 500, "Internal Server Error", err[0] ? err : "speak failed");
+        }
+    } else {
+        int rc = csm_engine_speak(eng, text, &opts, NULL, NULL, 1, &res, err, sizeof(err));
+        if (rc != 0 || !res.pcm_24k || res.sample_count == 0) {
+            send_err(fd, 500, "Internal Server Error", err[0] ? err : "speak emitted zero frames");
+        } else {
+            uint8_t *wav = NULL;
+            size_t wav_len = 0;
+            if (csm_wav_encode_pcm16(res.pcm_24k, res.sample_count, 24000, &wav, &wav_len) == 0) {
+                char hdr[768];
+                int hl = snprintf(hdr, sizeof(hdr),
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: audio/wav\r\n"
+                    "Content-Length: %zu\r\n"
+                    "X-Psionic-Model: csm-1b\r\n"
+                    "X-Psionic-TTFA-Ms: %.2f\r\n"
+                    "X-Psionic-Prefill-Ms: %.2f\r\n"
+                    "X-Psionic-Decode-Ms: %.2f\r\n"
+                    "X-Psionic-Mimi-Ms: %.2f\r\n"
+                    "X-Psionic-Total-Ms: %.2f\r\n"
+                    "X-Psionic-RTF: %.4f\r\n"
+                    "X-Psionic-Frames: %d\r\n"
+                    "Access-Control-Allow-Origin: *\r\n"
+                    "Connection: close\r\n\r\n",
+                    wav_len, res.ttfa_ms, res.prefill_ms, res.decode_ms,
+                    res.mimi_ms, res.total_ms, res.rtf, res.num_frames);
+                write_all(fd, hdr, (size_t)hl);
+                write_all(fd, wav, wav_len);
+                free(wav);
+            } else {
+                send_err(fd, 500, "Internal Server Error", "wav encode failed");
+            }
+        }
+    }
+
+    csm_speak_result_free(&res);
+    for (int i = 0; i < n_segs; i++) { free(seg_texts[i]); free(seg_pcms[i]); }
+    free(text);
+    free(voice);
+}
+
+/* ---- Single HTTP Connection Handler ---- */
+static void handle_client(CsmEngine *eng, int fd) {
+    struct timeval tv = { 30, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    size_t cap = 65536;
+    char *req = (char *)malloc(cap);
+    if (!req) return;
+    size_t len = 0;
+    size_t hdr_off = 0;
+    int has_hdr = 0;
+    size_t content_len = 0;
+
+    while (len < 32 * 1024 * 1024) {
+        if (len + 8192 > cap) {
+            cap *= 2;
+            req = (char *)realloc(req, cap);
+            if (!req) return;
+        }
+        ssize_t r = recv(fd, req + len, cap - len - 1, 0);
+        if (r <= 0) break;
+        len += (size_t)r;
+        req[len] = '\0';
+        if (!has_hdr) {
+            const char *he = strstr(req, "\r\n\r\n");
+            if (he) {
+                const char *cl = strcasestr(req, "\r\nContent-Length:");
+                if (cl && cl < he) content_len = (size_t)strtoull(cl + 17, NULL, 10);
+                hdr_off = (size_t)(he - req) + 4;
+                has_hdr = 1;
+            }
+        }
+        if (has_hdr) {
+            size_t body_got = len - hdr_off;
+            if (body_got >= content_len) break;
+        }
+    }
+
+    if (!has_hdr) { free(req); return; }
+    char method[16] = {0}, path[256] = {0};
+    sscanf(req, "%15s %255s", method, path);
+    char *q = strchr(path, '?');
+    if (q) *q = '\0';
+
+    const char *body = req + hdr_off;
+    size_t blen = len - hdr_off;
+
+    if (strcmp(method, "OPTIONS") == 0) {
+        const char *opt =
+            "HTTP/1.1 204 No Content\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+            "Access-Control-Allow-Headers: Content-Type\r\n"
+            "Connection: close\r\n\r\n";
+        write_all(fd, opt, strlen(opt));
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
+        handle_health(eng, fd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/speak") == 0) {
+        handle_speak(eng, fd, body, blen);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/lora") == 0) {
+        handle_lora(eng, fd, body, blen);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/smart-turn") == 0) {
+        handle_smart_turn(eng, fd, body, blen);
+    } else {
+        send_err(fd, 404, "Not Found", "unknown endpoint");
+    }
+    free(req);
+}
+
+static void find_default_kernels(const char *argv0, char *out, size_t cap) {
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s", argv0);
+    char *dir = dirname(tmp);
+    struct stat sb;
+    snprintf(out, cap, "%s/csm-kernels.metal", dir);
+    if (stat(out, &sb) == 0) return;
+    const char *home = getenv("HOME");
+    if (home) {
+        snprintf(out, cap, "%s/.openagents/bin/csm-kernels.metal", home);
+        if (stat(out, &sb) == 0) return;
+    }
+    snprintf(out, cap, "psionic/build/csm-kernels.metal");
+}
+
+int main(int argc, char **argv) {
+    const char *home = getenv("HOME") ? getenv("HOME") : "";
+    char csm_dir[1024], mimi_dir[1024], st_path[1024], kpath[1024];
+    snprintf(csm_dir, sizeof(csm_dir), "%s/.openagents/models/csm-1b", home);
+    snprintf(mimi_dir, sizeof(mimi_dir), "%s/.openagents/models/mimi", home);
+    snprintf(st_path, sizeof(st_path), "%s/.openagents/models/smart-turn-v3/smart-turn-v3.2-gpu.onnx", home);
+    find_default_kernels(argv[0], kpath, sizeof(kpath));
+
+    const char *host = "127.0.0.1";
+    int port = 8092;
+    const char *tok_path = NULL;
+    const char *speak_text = NULL;
+    const char *speak_out = NULL;
+    const char *speak_voice = "conversational_a";
+    const char *rt_in = NULL, *rt_out = NULL;
+    int warmup = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
+        else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) snprintf(csm_dir, sizeof(csm_dir), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--mimi") == 0 && i + 1 < argc) snprintf(mimi_dir, sizeof(mimi_dir), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--smart-turn") == 0 && i + 1 < argc) snprintf(st_path, sizeof(st_path), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--tokenizer") == 0 && i + 1 < argc) tok_path = argv[++i];
+        else if (strcmp(argv[i], "--kernels") == 0 && i + 1 < argc) snprintf(kpath, sizeof(kpath), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--warmup") == 0) warmup = 1;
+        else if (strcmp(argv[i], "--speak") == 0 && i + 1 < argc) speak_text = argv[++i];
+        else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) speak_out = argv[++i];
+        else if (strcmp(argv[i], "--voice") == 0 && i + 1 < argc) speak_voice = argv[++i];
+        else if (strcmp(argv[i], "--mimi-roundtrip") == 0 && i + 2 < argc) { rt_in = argv[++i]; rt_out = argv[++i]; }
+    }
+
+    double t0 = mono_ms();
+    char err[512] = {0};
+    CsmEngine *eng = csm_engine_open(csm_dir, mimi_dir, st_path, tok_path, kpath, err, sizeof(err));
+    if (!eng) {
+        fprintf(stderr, "psionic-csm-serve: init failed: %s\n", err);
+        return 1;
+    }
+    CsmEngineInfo info;
+    csm_engine_get_info(eng, &info);
+    fprintf(stderr, "psionic-csm-serve: loaded CSM-1B + Mimi%s on %s in %.1f ms (weights %.1f MB, GPU %.1f MB)\n",
+            info.smart_turn_loaded ? " + Smart Turn v3.2" : "",
+            info.device_name, mono_ms() - t0,
+            (double)info.weight_bytes / (1024.0 * 1024.0),
+            (double)info.resident_bytes / (1024.0 * 1024.0));
+
+    /* Standalone Mimi roundtrip test mode */
+    if (rt_in && rt_out) {
+        size_t wlen = 0;
+        uint8_t *wraw = read_file_all(rt_in, &wlen);
+        if (!wraw) { fprintf(stderr, "read %s failed\n", rt_in); csm_engine_close(eng); return 1; }
+        float *pcm = NULL;
+        size_t n_pcm = 0;
+        if (csm_wav_decode(wraw, wlen, 24000, &pcm, &n_pcm, err, sizeof(err)) != 0) {
+            fprintf(stderr, "decode %s failed: %s\n", rt_in, err);
+            free(wraw); csm_engine_close(eng); return 1;
+        }
+        free(wraw);
+        double te0 = mono_ms();
+        int32_t *codes = NULL;
+        int nf = 0;
+        if (csm_engine_mimi_encode(eng, pcm, n_pcm, &codes, &nf, err, sizeof(err)) != 0) {
+            fprintf(stderr, "mimi encode failed: %s\n", err);
+            free(pcm); csm_engine_close(eng); return 1;
+        }
+        double te1 = mono_ms();
+        float *dec = NULL;
+        size_t n_dec = 0;
+        if (csm_engine_mimi_decode(eng, codes, nf, &dec, &n_dec, err, sizeof(err)) != 0) {
+            fprintf(stderr, "mimi decode failed: %s\n", err);
+            free(codes); free(pcm); csm_engine_close(eng); return 1;
+        }
+        double te2 = mono_ms();
+        uint8_t *owav = NULL;
+        size_t olen = 0;
+        csm_wav_encode_pcm16(dec, n_dec, 24000, &owav, &olen);
+        FILE *ofp = fopen(rt_out, "wb");
+        if (ofp) { fwrite(owav, 1, olen, ofp); fclose(ofp); }
+        fprintf(stderr, "mimi-roundtrip: %d frames (%.2fs) encode=%.1fms decode=%.1fms -> %s\n",
+                nf, (double)n_dec / 24000.0, te1 - te0, te2 - te1, rt_out);
+        free(owav); free(dec); free(codes); free(pcm);
+        csm_engine_close(eng);
+        return 0;
+    }
+
+    /* Standalone CLI speak test mode */
+    if (speak_text) {
+        CsmSpeakOptions o = {0};
+        o.voice = speak_voice;
+        o.use_default_prompt = (strcmp(speak_voice, "none") != 0);
+        o.temperature = 0.8f;
+        o.topk = 50;
+        o.max_audio_length_ms = 12000;
+        CsmSpeakResult res = {0};
+        if (csm_engine_speak(eng, speak_text, &o, NULL, NULL, 1, &res, err, sizeof(err)) != 0) {
+            fprintf(stderr, "speak failed: %s\n", err);
+            csm_engine_close(eng);
+            return 1;
+        }
+        fprintf(stderr, "speak: frames=%d (%.2fs) ttfa=%.1fms prefill=%.1fms decode=%.1fms mimi=%.1fms total=%.1fms rtf=%.3f eos=%d\n",
+                res.num_frames, (double)res.sample_count / 24000.0,
+                res.ttfa_ms, res.prefill_ms, res.decode_ms, res.mimi_ms, res.total_ms, res.rtf, res.hit_eos);
+        if (speak_out && res.pcm_24k) {
+            uint8_t *owav = NULL;
+            size_t olen = 0;
+            csm_wav_encode_pcm16(res.pcm_24k, res.sample_count, 24000, &owav, &olen);
+            FILE *ofp = fopen(speak_out, "wb");
+            if (ofp) { fwrite(owav, 1, olen, ofp); fclose(ofp); }
+            free(owav);
+        }
+        csm_speak_result_free(&res);
+        csm_engine_close(eng);
+        return 0;
+    }
+
+    if (warmup) {
+        CsmSpeakOptions wo = {0};
+        wo.voice = "conversational_a";
+        wo.use_default_prompt = 1;
+        wo.max_audio_length_ms = 320;
+        CsmSpeakResult wr = {0};
+        double tw0 = mono_ms();
+        if (csm_engine_speak(eng, "Ready.", &wo, NULL, NULL, 0, &wr, err, sizeof(err)) == 0) {
+            fprintf(stderr, "psionic-csm-serve: warmed conversational_a KV prefix in %.1f ms\n", mono_ms() - tw0);
+            csm_speak_result_free(&wr);
+        }
+    }
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sig;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* no SA_RESTART so SIGTERM interrupts accept() cleanly */
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) { perror("socket"); csm_engine_close(eng); return 1; }
+    int yes = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+        fprintf(stderr, "invalid bind host: %s\n", host);
+        close(srv); csm_engine_close(eng); return 1;
+    }
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        fprintf(stderr, "bind %s:%d failed: %s\n", host, port, strerror(errno));
+        close(srv); csm_engine_close(eng); return 1;
+    }
+    if (listen(srv, 16) != 0) {
+        perror("listen");
+        close(srv); csm_engine_close(eng); return 1;
+    }
+    fprintf(stderr, "psionic-csm-serve: listening on http://%s:%d\n", host, port);
+    fflush(stderr);
+
+    while (!g_stop) {
+        struct sockaddr_in cli;
+        socklen_t clen = sizeof(cli);
+        int cfd = accept(srv, (struct sockaddr *)&cli, &clen);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        int nodelay = 1;
+        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        handle_client(eng, cfd);
+        close(cfd);
+    }
+
+    close(srv);
+    csm_engine_close(eng);
+    return 0;
+}
