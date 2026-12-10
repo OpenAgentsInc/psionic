@@ -5254,6 +5254,9 @@ static void qwen4_tpu_train_usage(FILE *fp) {
         "  --ipo-tau <float>                 Bounded-IPO target margin tau (default: 1.8)\n"
         "  --ipo-tau-c <float>               Split-Margin IPO chosen lift target tau_c (>=0)\n"
         "  --ipo-tau-r <float>               Split-Margin IPO rejected suppression target tau_r (>0)\n"
+        "  --think-reject-tau <float>        Bounded refusal-thought suppression target on rejected <think> (default: 0)\n"
+        "  --layer-min <int>                 First layer to update in full40 surgical mode (default: 0)\n"
+        "  --layer-max <int>                 Last layer to update in full40 surgical mode (default: 39)\n"
         "  --dpop-weight <float>             DPOP positive-degradation penalty weight (default: 0.25)\n"
         "  --ans-window <N>                  Post-</think> prose answer window tokens (default: 40)\n"
         "  --tool-ans-window <N>             Post-</think> tool-call window tokens (default: 120)\n"
@@ -5447,6 +5450,12 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             const char *v = need_val(a); if (!v) return false; cli.full40.ipo_tau_c = atof(v);
         } else if (strcmp(a, "--ipo-tau-r") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.full40.ipo_tau_r = atof(v);
+        } else if (strcmp(a, "--think-reject-tau") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.think_reject_tau = atof(v);
+        } else if (strcmp(a, "--layer-min") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.layer_min = atoi(v);
+        } else if (strcmp(a, "--layer-max") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.layer_max = atoi(v);
         } else if (strcmp(a, "--dpop-weight") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.dpop_weight = atof(v);
         } else if (strcmp(a, "--ans-window") == 0) {
@@ -5538,7 +5547,7 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
         } else if (strcmp(a, "--lr") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.lr = atof(v);
         } else if (strcmp(a, "--weight-decay") == 0) {
-            const char *v = need_val(a); if (!v) return false; cli.weight_decay = atof(v);
+            const char *v = need_val(a); if (!v) return false; cli.weight_decay = atof(v); cli.full40.weight_decay = cli.weight_decay;
         } else if (strcmp(a, "--max-staleness-tau") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.max_staleness_tau = atoll(v);
         } else if (strcmp(a, "--budget-usd-cents") == 0) {

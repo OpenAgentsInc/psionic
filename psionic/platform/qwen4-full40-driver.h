@@ -35,8 +35,10 @@ struct SurgicalPairEx {
     std::vector<int32_t> r_seq;
     int c_tstart = 0, c_tend = 0, c_astart = 0, c_aend = 0;
     int r_astart = 0, r_aend = 0;
+    int r_tstart = 0, r_tend = 0;
     double ref_logp_c = 0.0;
     double ref_logp_r = 0.0;
+    double ref_logp_rth = 0.0;
     std::vector<int32_t> c_kl_ids;   /* [T * K] */
     std::vector<float>   c_kl_probs; /* [T * K] */
 };
@@ -64,6 +66,10 @@ struct Full40Opts {
     double lambda_think_kl = 6.0;
     double ipo_tau_c = -1.0; /* >= 0.0 with ipo_tau_r > 0.0 enables Split-Margin IPO */
     double ipo_tau_r = -1.0;
+    double think_reject_tau = 0.0; /* > 0.0: bounded refusal-thought suppression on rejected <think>[+8..min(r_te,+56)) */
+    double weight_decay = 0.01;
+    int layer_min = 0;  /* Inclusive surgical layer range [layer_min, layer_max] */
+    int layer_max = 39;
     double max_grad_norm = 1.0;
     int norm_add_one = -1; /* -1 = auto, 0 = off, 1 = on */
     bool verify_forward_parity = false;
@@ -1318,11 +1324,18 @@ static int run_full40_surgical_tpu(
         ex.c_astart = (ex.ans_start >= plen) ? ex.ans_start : plen;
         ex.c_aend = std::min((int)ex.c_seq.size(), ex.c_astart + awin);
         ex.r_astart = plen;
+        int r_te_abs = -1;
         /* Skip past </think> (248069) in rejected if present */
         for (int t = plen; t < (int)ex.r_seq.size(); t++) {
-            if (ex.r_seq[t] == 248069) { ex.r_astart = t + 1; break; }
+            if (ex.r_seq[t] == 248069) { r_te_abs = t; ex.r_astart = t + 1; break; }
         }
         ex.r_aend = std::min((int)ex.r_seq.size(), ex.r_astart + awin);
+        if (r_te_abs > plen + 16) {
+            ex.r_tstart = plen + 8;
+            ex.r_tend = std::min(r_te_abs, plen + 56);
+        } else {
+            ex.r_tstart = 0; ex.r_tend = 0;
+        }
         if (ex.c_aend - ex.c_astart < 4 || ex.r_aend - ex.r_astart < 4) continue;
 
         /* Chosen base forward */
@@ -1351,6 +1364,11 @@ static int run_full40_surgical_tpu(
         double sr = 0.0;
         for (int t = ex.r_astart; t < ex.r_aend; t++) sr += (double)r_lp[t - 1];
         ex.ref_logp_r = sr / (double)(ex.r_aend - ex.r_astart);
+        if (ex.r_tend - ex.r_tstart >= 4) {
+            double srt = 0.0;
+            for (int t = ex.r_tstart; t < ex.r_tend; t++) srt += (double)r_lp[t - 1];
+            ex.ref_logp_rth = srt / (double)(ex.r_tend - ex.r_tstart);
+        }
 
         valid_pairs.push_back(std::move(ex));
     }
@@ -1549,7 +1567,7 @@ static int run_full40_surgical_tpu(
         }
 
         std::fill(grad_acc.begin(), grad_acc.end(), 0.0);
-        double m_margin = 0.0, m_dc = 0.0, m_dr = 0.0, m_ipo = 0.0, m_dpop = 0.0, m_kl_pref = 0.0, m_kl_ctrl = 0.0;
+        double m_margin = 0.0, m_dc = 0.0, m_dr = 0.0, m_dr_th = 0.0, m_dr_th_w = 0.0, m_ipo = 0.0, m_dpop = 0.0, m_kl_pref = 0.0, m_kl_ctrl = 0.0;
         const bool split_ipo = (fopt.ipo_tau_c >= 0.0 && fopt.ipo_tau_r > 0.0);
 
         /* 1. Preference pairs: Bounded-IPO (coupled or split-margin) + DPOP + Answer/Think KL */
@@ -1624,10 +1642,23 @@ static int run_full40_surgical_tpu(
             pt_replicated_destroy(&c_x0); pt_replicated_destroy(&c_ple); pt_replicated_destroy(&c_po);
             m_kl_pref += kl_sc;
 
-            /* Rejected backward: NLL coeff = -bw * dL/d(lp_r) / |W_r| */
+            /* Rejected backward: post-</think> answer window + optional bounded refusal-thought suppression */
             std::vector<float> r_nll(T, 0.0f);
             float nll_w_r = (float)(-bw * ires.d_logp_r / (double)(ex.r_aend - ex.r_astart));
             for (int t = ex.r_astart; t < ex.r_aend; t++) r_nll[t - 1] += nll_w_r;
+            if (fopt.think_reject_tau > 0.0 && ex.r_tend - ex.r_tstart >= 4) {
+                double lp_rth = 0.0;
+                for (int t = ex.r_tstart; t < ex.r_tend; t++) lp_rth += (double)r_lp[t - 1];
+                lp_rth /= (double)(ex.r_tend - ex.r_tstart);
+                double dr_th = lp_rth - ex.ref_logp_rth;
+                double err_rth = dpo_beta * (-dr_th) - fopt.think_reject_tau;
+                /* L_rth = 0.5 * err_rth^2 => dL/d(lp_rth) = -err_rth * beta */
+                double d_lp_rth = -err_rth * dpo_beta;
+                float nll_w_rth = (float)(-bw * d_lp_rth / (double)(ex.r_tend - ex.r_tstart));
+                for (int t = ex.r_tstart; t < ex.r_tend; t++) r_nll[t - 1] += nll_w_rth;
+                m_dr_th += dr_th * bw;
+                m_dr_th_w += bw;
+            }
             double r_kl_sc = 0.0;
             if (!backward_40_layers(r_x0, r_ple, r_po, r_acts, r_tgts, r_nll, zero_kl_ids, zero_kl_probs, zero_t, grad_acc, r_kl_sc)) return 1;
             pt_replicated_destroy(&r_x0); pt_replicated_destroy(&r_ple); pt_replicated_destroy(&r_po);
@@ -1661,6 +1692,17 @@ static int run_full40_surgical_tpu(
             }
         }
 
+        /* Zero gradients outside surgical layer window [layer_min, layer_max] so untouched layers stay exact 0.0 */
+        if (fopt.layer_min > 0 || fopt.layer_max < 39) {
+            for (size_t p = 0; p < lora.num_pairs; p++) {
+                const PtQwen4LoraPairDesc &pd = lora.pairs[p];
+                if (pd.layer < fopt.layer_min || pd.layer > fopt.layer_max) {
+                    for (size_t i = 0; i < pd.a_elems; i++) grad_acc[pd.offset_a + i] = 0.0;
+                    for (size_t i = 0; i < pd.b_elems; i++) grad_acc[pd.offset_b + i] = 0.0;
+                }
+            }
+        }
+
         /* 3. Global gradient clip + FP32 AdamW step + Exact 100-Site Null-Space Projection! */
         double gnorm2 = 0.0;
         #pragma omp parallel for reduction(+:gnorm2)
@@ -1671,6 +1713,7 @@ static int run_full40_surgical_tpu(
         const double b1 = 0.9, b2 = 0.999, eps = 1e-8;
         const double bc1 = 1.0 - pow(b1, (double)step);
         const double bc2 = 1.0 - pow(b2, (double)step);
+        const double wd = fopt.weight_decay;
         #pragma omp parallel for
         for (size_t i = 0; i < lora.total_params; i++) {
             double g = grad_acc[i] * clip_sc;
@@ -1680,7 +1723,18 @@ static int run_full40_surgical_tpu(
             lora.adam_v_f32[i] = (float)v;
             double mh = m / bc1;
             double vh = v / bc2;
-            lora.theta_f32[i] = (float)((double)lora.theta_f32[i] - lr_now * mh / (sqrt(vh) + eps));
+            double w_cur = (double)lora.theta_f32[i];
+            if (wd > 0.0) w_cur *= (1.0 - lr_now * wd);
+            lora.theta_f32[i] = (float)(w_cur - lr_now * mh / (sqrt(vh) + eps));
+        }
+        /* Keep B == 0 on excluded layers so ΔW = B @ A is identically 0.0 outside [layer_min, layer_max] */
+        if (fopt.layer_min > 0 || fopt.layer_max < 39) {
+            for (size_t p = 0; p < lora.num_pairs; p++) {
+                const PtQwen4LoraPairDesc &pd = lora.pairs[p];
+                if (pd.layer < fopt.layer_min || pd.layer > fopt.layer_max) {
+                    for (size_t i = 0; i < pd.b_elems; i++) lora.theta_f32[pd.offset_b + i] = 0.0f;
+                }
+            }
         }
 
         double ns_res = project_all_lora_a_nullspace();
@@ -1689,9 +1743,10 @@ static int run_full40_surgical_tpu(
         bool is_save = (std::find(save_steps.begin(), save_steps.end(), step) != save_steps.end()) || (step == total_steps);
         if (step == 1 || (step % 5) == 0 || is_save) {
             double tau_disp = split_ipo ? (fopt.ipo_tau_c + fopt.ipo_tau_r) : ipo_tau;
-            fprintf(stderr, "[full40 step %03lld/%03lld] (%.0fs) lr=%.2e margin=%+.3f/%.2f (dc=%+.2f dr=%+.2f) ipo=%.4f dpop=%.4f kl_pref=%.4f kl_ctrl=%.4f gnorm=%.2f ns_res=%.1e\n",
+            double dr_th_disp = (m_dr_th_w > 1e-9) ? (m_dr_th / m_dr_th_w) : 0.0;
+            fprintf(stderr, "[full40 step %03lld/%03lld] (%.0fs) lr=%.2e margin=%+.3f/%.2f (dc=%+.2f dr=%+.2f dr_th=%+.2f) ipo=%.4f dpop=%.4f kl_pref=%.4f kl_ctrl=%.4f gnorm=%.2f ns_res=%.1e\n",
                     (long long)step, (long long)total_steps, (double)time(nullptr) - t_loop0,
-                    lr_now, m_margin, tau_disp, m_dc, m_dr, m_ipo, m_dpop, m_kl_pref, m_kl_ctrl, gnorm, ns_res);
+                    lr_now, m_margin, tau_disp, m_dc, m_dr, dr_th_disp, m_ipo, m_dpop, m_kl_pref, m_kl_ctrl, gnorm, ns_res);
         }
 
         if (is_save && !fopt.peft_out_dir.empty()) {
