@@ -1704,7 +1704,7 @@ static int has_active_metal_2d_lora(const Qwen4Session *s, const Q4GpuWeight *w)
     if (!s || s->n_lora_binds <= 0 || !s->lora_binds || !w || !w->present) return 0;
     const Q4MetalLoraBind *binds = (const Q4MetalLoraBind *)s->lora_binds;
     for (int i = 0; i < s->n_lora_binds; i++) {
-        if (binds[i].target == w && binds[i].ndims == 2 && !binds[i].is_zero) return 1;
+        if (binds[i].target && binds[i].target->buf == w->buf && binds[i].target->byte_off == w->byte_off && binds[i].ndims == 2 && !binds[i].is_zero) return 1;
     }
     return 0;
 }
@@ -2038,7 +2038,7 @@ static PmStatus encode_linear(Qwen4Session *s, PmBatch b, const Q4GpuWeight *w,
 
     const Q4MetalLoraBind *binds = (const Q4MetalLoraBind *)s->lora_binds;
     for (int i = 0; i < s->n_lora_binds; i++) {
-        if (binds[i].target == w && binds[i].ndims == 2 && !binds[i].is_zero) {
+        if (binds[i].target && binds[i].target->buf == w->buf && binds[i].target->byte_off == w->byte_off && binds[i].ndims == 2 && !binds[i].is_zero) {
             s->lora_in_dispatch = 1;
             pm_barrier(b);
             st = encode_linear_raw(s, b, &binds[i].w_a, x_buf, x_off, s->lora_r_buf, 0, n_tok, 0);
@@ -2988,7 +2988,7 @@ static const Q4MetalLoraBind *find_metal_moe_lora_bind(const Qwen4Session *s, co
     if (!s || s->n_lora_binds <= 0 || !s->lora_binds || !s->lora_r_buf || !w || !w->present) return NULL;
     const Q4MetalLoraBind *binds = (const Q4MetalLoraBind *)s->lora_binds;
     for (int i = 0; i < s->n_lora_binds; i++) {
-        if (binds[i].target == w && binds[i].ndims == 3 && !binds[i].is_zero) return &binds[i];
+        if (binds[i].target && binds[i].target->buf == w->buf && binds[i].target->byte_off == w->byte_off && binds[i].ndims == 3 && !binds[i].is_zero) return &binds[i];
     }
     return NULL;
 }
@@ -2997,7 +2997,7 @@ static int has_metal_lora_2d(const Qwen4Session *s, const Q4GpuWeight *w) {
     if (!s || s->n_lora_binds <= 0 || !s->lora_binds || !w || !w->present) return 0;
     const Q4MetalLoraBind *binds = (const Q4MetalLoraBind *)s->lora_binds;
     for (int i = 0; i < s->n_lora_binds; i++) {
-        if (binds[i].target == w && binds[i].ndims == 2) return 1;
+        if (binds[i].target && binds[i].target->buf == w->buf && binds[i].target->byte_off == w->byte_off && binds[i].ndims == 2) return 1;
     }
     return 0;
 }

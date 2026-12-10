@@ -1906,6 +1906,13 @@ static int build_prepared_prompt_epd(ServerState *sv,
                                           copts, &out->ids, &labels, &n_tok, &out->effort_code, err, err_cap);
         free(labels);
         if (rc != QWEN4_OK) return -1;
+        if (!copts->add_generation_prompt && n_tok >= 2) {
+            while (n_tok > 1 && (out->ids[n_tok - 1] == 198 || out->ids[n_tok - 1] == QWEN4_TOK_IM_END)) {
+                int32_t last = out->ids[n_tok - 1];
+                n_tok--;
+                if (last == QWEN4_TOK_IM_END) break;
+            }
+        }
         out->n_ids = (int)n_tok;
         return 0;
     }
@@ -3802,7 +3809,8 @@ static void handle_inference(ServerState *sv, int fd,
     uint64_t seed_val = has_seed ? (uint64_t)(int64_t)js_get_num(body, end, "seed", 0.0) : 0ULL;
 
     Qwen4ChatOptions copts = qwen4_chat_options_default();
-    copts.add_generation_prompt = 1;
+    int cont_final = js_get_bool(body, end, "continue_final_message", 0);
+    copts.add_generation_prompt = cont_final ? 0 : 1;
     copts.enable_thinking = parse_tri_bool(body, end, "enable_thinking");
     const char *kw0 = NULL, *kw1 = NULL;
     if (copts.enable_thinking == QWEN4_TRI_NONE && js_obj_get(body, end, "chat_template_kwargs", &kw0, &kw1)) {
