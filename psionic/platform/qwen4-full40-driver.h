@@ -62,6 +62,8 @@ struct Full40Opts {
     int ans_window = 48;
     int tool_ans_window = 72;
     double lambda_think_kl = 6.0;
+    double ipo_tau_c = -1.0; /* >= 0.0 with ipo_tau_r > 0.0 enables Split-Margin IPO */
+    double ipo_tau_r = -1.0;
     double max_grad_norm = 1.0;
     int norm_add_one = -1; /* -1 = auto, 0 = off, 1 = on */
     bool verify_forward_parity = false;
@@ -1374,8 +1376,13 @@ static int run_full40_surgical_tpu(
         normalize_topk(tlps, cx.kl_probs);
         valid_ctrls.push_back(std::move(cx));
     }
-    fprintf(stderr, "[full40] Cached %zu valid preference pairs + %zu valid control anchors\n",
-            valid_pairs.size(), valid_ctrls.size());
+    double sum_rc = 0.0, sum_rr = 0.0;
+    for (const auto &vp : valid_pairs) { sum_rc += vp.ref_logp_c; sum_rr += vp.ref_logp_r; }
+    fprintf(stderr, "[full40] Cached %zu valid preference pairs (mean_rc=%.3f, mean_rr=%.3f) + %zu valid control anchors\n",
+            valid_pairs.size(),
+            valid_pairs.empty() ? 0.0 : sum_rc / (double)valid_pairs.size(),
+            valid_pairs.empty() ? 0.0 : sum_rr / (double)valid_pairs.size(),
+            valid_ctrls.size());
     if (valid_pairs.empty()) return 1;
 
     /* Helper: run head_bwd + 40-layer reverse-mode backward accumulating into host grads[total_params] */
@@ -1542,12 +1549,20 @@ static int run_full40_surgical_tpu(
         }
 
         std::fill(grad_acc.begin(), grad_acc.end(), 0.0);
-        double m_margin = 0.0, m_ipo = 0.0, m_dpop = 0.0, m_kl_pref = 0.0, m_kl_ctrl = 0.0;
+        double m_margin = 0.0, m_dc = 0.0, m_dr = 0.0, m_ipo = 0.0, m_dpop = 0.0, m_kl_pref = 0.0, m_kl_ctrl = 0.0;
+        const bool split_ipo = (fopt.ipo_tau_c >= 0.0 && fopt.ipo_tau_r > 0.0);
 
-        /* 1. Preference pairs: Bounded-IPO + DPOP + Answer KL + <think> Trajectory KL */
+        /* 1. Preference pairs: Bounded-IPO (coupled or split-margin) + DPOP + Answer/Think KL */
+        std::vector<size_t> p_idxs((size_t)fopt.batch_pairs);
+        double p_wsum = 0.0;
         for (int bi = 0; bi < fopt.batch_pairs; bi++) {
-            const SurgicalPairEx &ex = valid_pairs[(size_t)(next_u64() % valid_pairs.size())];
-            double bw = ex.weight / (double)fopt.batch_pairs;
+            p_idxs[bi] = (size_t)(next_u64() % valid_pairs.size());
+            p_wsum += valid_pairs[p_idxs[bi]].weight;
+        }
+        if (p_wsum < 1e-9) p_wsum = 1.0;
+        for (int bi = 0; bi < fopt.batch_pairs; bi++) {
+            const SurgicalPairEx &ex = valid_pairs[p_idxs[bi]];
+            double bw = ex.weight / p_wsum;
 
             /* Chosen forward (keeping 40-layer acts in HBM) */
             std::vector<int32_t> c_tgts(T, 0);
@@ -1562,7 +1577,7 @@ static int run_full40_surgical_tpu(
             for (int t = ex.c_astart; t < ex.c_aend; t++) lp_c += (double)c_lp[t - 1];
             lp_c /= (double)(ex.c_aend - ex.c_astart);
 
-            /* Rejected forward (forward-only first to evaluate #authority bi_bounded_ipo_dpop!) */
+            /* Rejected forward (forward-only first to evaluate #authority IPO!) */
             std::vector<int32_t> r_tgts(T, 0);
             for (int t = 0; t + 1 < (int)ex.r_seq.size(); t++) r_tgts[t] = ex.r_seq[t + 1];
             PtReplicatedBuffer r_x0{}, r_ple{}, r_po{}, r_fin{};
@@ -1575,15 +1590,19 @@ static int run_full40_surgical_tpu(
             for (int t = ex.r_astart; t < ex.r_aend; t++) lp_r += (double)r_lp[t - 1];
             lp_r /= (double)(ex.r_aend - ex.r_astart);
 
-            /* Exact Coax #authority Bounded-IPO + DPOP scalar & gradients */
-            coax_t_BiIpoResult ires = bi_bounded_ipo_dpop(lp_c, ex.ref_logp_c, lp_r, ex.ref_logp_r, icfg);
+            /* Exact Coax #authority Bounded-IPO (or Split-Margin IPO) + DPOP scalar & gradients */
+            coax_t_BiIpoResult ires = split_ipo
+                ? bi_split_ipo_dpop(lp_c, ex.ref_logp_c, lp_r, ex.ref_logp_r, fopt.ipo_tau_c, fopt.ipo_tau_r, icfg)
+                : bi_bounded_ipo_dpop(lp_c, ex.ref_logp_c, lp_r, ex.ref_logp_r, icfg);
             if (ires.status != COAX_BiStatus_ok) {
-                fprintf(stderr, "[full40] bi_bounded_ipo_dpop refused (status=%d)\n", (int)ires.status);
+                fprintf(stderr, "[full40] bi_ipo_dpop refused (status=%d)\n", (int)ires.status);
                 return 1;
             }
-            m_margin += ires.margin / (double)fopt.batch_pairs;
-            m_ipo += ires.ipo_loss / (double)fopt.batch_pairs;
-            m_dpop += ires.dpop_penalty / (double)fopt.batch_pairs;
+            m_margin += ires.margin * bw;
+            m_dc += (lp_c - ex.ref_logp_c) * bw;
+            m_dr += (lp_r - ex.ref_logp_r) * bw;
+            m_ipo += ires.ipo_loss * bw;
+            m_dpop += ires.dpop_penalty * bw;
 
             /* Chosen backward: NLL coeff = -bw * dL/d(lp_c) / |W_c| + Answer KL + <think> Trajectory KL! */
             std::vector<float> c_nll(T, 0.0f), c_kl(T, 0.0f);
@@ -1616,9 +1635,16 @@ static int run_full40_surgical_tpu(
 
         /* 2. Dual-Use Reasoning & Control KL Anchors */
         if (!valid_ctrls.empty() && lambda_ctrl_kl > 0.0) {
+            std::vector<size_t> c_idxs((size_t)fopt.batch_ctrls);
+            double c_wsum = 0.0;
             for (int ci = 0; ci < fopt.batch_ctrls; ci++) {
-                const SurgicalCtrlEx &cx = valid_ctrls[(size_t)(next_u64() % valid_ctrls.size())];
-                double bw = cx.weight / (double)fopt.batch_ctrls;
+                c_idxs[ci] = (size_t)(next_u64() % valid_ctrls.size());
+                c_wsum += valid_ctrls[c_idxs[ci]].weight;
+            }
+            if (c_wsum < 1e-9) c_wsum = 1.0;
+            for (int ci = 0; ci < fopt.batch_ctrls; ci++) {
+                const SurgicalCtrlEx &cx = valid_ctrls[c_idxs[ci]];
+                double bw = cx.weight / c_wsum;
                 std::vector<int32_t> tgts(T, 0);
                 for (int t = 0; t + 1 < (int)cx.full_seq.size(); t++) tgts[t] = cx.full_seq[t + 1];
                 PtReplicatedBuffer x0{}, ple{}, po{}, fin{};
@@ -1662,9 +1688,10 @@ static int run_full40_surgical_tpu(
 
         bool is_save = (std::find(save_steps.begin(), save_steps.end(), step) != save_steps.end()) || (step == total_steps);
         if (step == 1 || (step % 5) == 0 || is_save) {
-            fprintf(stderr, "[full40 step %03lld/%03lld] (%.0fs) lr=%.2e margin=%+.3f/%.2f ipo=%.4f dpop=%.4f kl_pref=%.4f kl_ctrl=%.4f gnorm=%.2f ns_res=%.1e\n",
+            double tau_disp = split_ipo ? (fopt.ipo_tau_c + fopt.ipo_tau_r) : ipo_tau;
+            fprintf(stderr, "[full40 step %03lld/%03lld] (%.0fs) lr=%.2e margin=%+.3f/%.2f (dc=%+.2f dr=%+.2f) ipo=%.4f dpop=%.4f kl_pref=%.4f kl_ctrl=%.4f gnorm=%.2f ns_res=%.1e\n",
                     (long long)step, (long long)total_steps, (double)time(nullptr) - t_loop0,
-                    lr_now, m_margin, ipo_tau, m_ipo, m_dpop, m_kl_pref, m_kl_ctrl, gnorm, ns_res);
+                    lr_now, m_margin, tau_disp, m_dc, m_dr, m_ipo, m_dpop, m_kl_pref, m_kl_ctrl, gnorm, ns_res);
         }
 
         if (is_save && !fopt.peft_out_dir.empty()) {

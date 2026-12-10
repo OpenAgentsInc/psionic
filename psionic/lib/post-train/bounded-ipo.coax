@@ -175,6 +175,57 @@ bi_bounded_ipo_dpop :: (
     };
 }
 
+// 2b. Split-Margin Zero-SFT Bounded-IPO + DPOP floor loss & exact VJP.
+//     Decouples chosen lift (`beta * (logp_c - ref_c) -> tau_c`) from rejected
+//     refusal suppression (`beta * (ref_r - logp_r) -> tau_r`) so off-policy
+//     chosen lift cannot saturate the margin before base refusals are suppressed.
+bi_split_ipo_dpop :: (
+    logp_c: f64,
+    ref_c: f64,
+    logp_r: f64,
+    ref_r: f64,
+    tau_c: f64,
+    tau_r: f64,
+    cfg: BiIpoConfig
+) -> BiIpoResult #export_c #effects(all) {
+    if !bi_f64_finite(logp_c) || !bi_f64_finite(ref_c) ||
+       !bi_f64_finite(logp_r) || !bi_f64_finite(ref_r) ||
+       !bi_f64_finite(tau_c) || tau_c < 0.0 ||
+       !bi_f64_finite(tau_r) || tau_r <= 0.0 ||
+       !bi_f64_finite(cfg.beta) || cfg.beta <= 0.0 ||
+       !bi_f64_finite(cfg.dpop_weight) || cfg.dpop_weight < 0.0 ||
+       !bi_f64_finite(cfg.pair_weight) || cfg.pair_weight <= 0.0 || cfg.pair_weight > BI_MAX_WEIGHT {
+        return BiIpoResult.{status = BiStatus.invalid_input};
+    }
+    dc := logp_c - ref_c;
+    dr := logp_r - ref_r;
+    margin := cfg.beta * (dc - dr);
+    err_c := cfg.beta * dc - tau_c;
+    err_r := cfg.beta * (-dr) - tau_r;
+    ipo_loss := 0.5 * (err_c * err_c + err_r * err_r);
+    shortfall := ref_c - logp_c;
+    dpop_active := shortfall > 0.0;
+    dpop_penalty := 0.0;
+    d_dpop_c := 0.0;
+    if dpop_active {
+        dpop_penalty = cfg.dpop_weight * shortfall;
+        d_dpop_c = -cfg.dpop_weight;
+    }
+    total_loss := cfg.pair_weight * (ipo_loss + dpop_penalty);
+    d_logp_c := cfg.pair_weight * (err_c * cfg.beta + d_dpop_c);
+    d_logp_r := cfg.pair_weight * (-err_r * cfg.beta);
+    return BiIpoResult.{
+        status = BiStatus.ok,
+        margin = margin,
+        ipo_loss = ipo_loss,
+        dpop_penalty = dpop_penalty,
+        total_loss = total_loss,
+        d_logp_c = d_logp_c,
+        d_logp_r = d_logp_r,
+        dpop_active = dpop_active
+    };
+}
+
 // 3. Exact benign null-space projection `A <- A - (A U) U^T` with basis & residual audit.
 //    `a_io` is `[r, d_in]` row-major; `u_basis` is `[d_in, k]` row-major (orthonormal columns).
 bi_nullspace_project_a :: (
@@ -393,6 +444,42 @@ bi_admit_surgical_target :: (
     c_bad = cfg; c_bad.pair_weight = 0.0; #assert bi_bounded_ipo_dpop(0.0, 0.0, 0.0, 0.0, c_bad).status == BiStatus.invalid_input;
     c_bad = cfg; c_bad.pair_weight = 16.01; #assert bi_bounded_ipo_dpop(0.0, 0.0, 0.0, 0.0, c_bad).status == BiStatus.invalid_input;
     c_bad = cfg; c_bad.pair_weight = nan; #assert bi_bounded_ipo_dpop(0.0, 0.0, 0.0, 0.0, c_bad).status == BiStatus.invalid_input;
+
+    // Split-Margin Bounded-IPO + DPOP: exact decoupled equilibrium + finite-difference VJP check.
+    seq := bi_split_ipo_dpop(-0.2, -1.0, -2.6, -0.6, 0.6, 1.5, cfg);
+    #assert seq.status == BiStatus.ok && !seq.dpop_active;
+    #assert bi_abs(seq.margin - 2.1) < 1.0e-12 && bi_abs(seq.total_loss) < 1.0e-12;
+    #assert bi_abs(seq.d_logp_c) < 1.0e-12 && bi_abs(seq.d_logp_r) < 1.0e-12;
+    seq_zero := bi_split_ipo_dpop(-0.5, -0.5, -2.5, -0.5, 0.0, 1.5, cfg);
+    #assert seq_zero.status == BiStatus.ok && !seq_zero.dpop_active && bi_abs(seq_zero.d_logp_c) < 1.0e-12;
+    sres := bi_split_ipo_dpop(-1.2, -0.8, -1.5, -0.6, 0.6, 1.5, cfg2);
+    #assert sres.status == BiStatus.ok && sres.dpop_active;
+    #assert bi_abs(sres.margin - 0.375) < 1.0e-12 && bi_abs(sres.dpop_penalty - 0.1) < 1.0e-12;
+    sfd_c := (bi_split_ipo_dpop(-1.2 + eps, -0.8, -1.5, -0.6, 0.6, 1.5, cfg2).total_loss -
+              bi_split_ipo_dpop(-1.2 - eps, -0.8, -1.5, -0.6, 0.6, 1.5, cfg2).total_loss) / (2.0 * eps);
+    sfd_r := (bi_split_ipo_dpop(-1.2, -0.8, -1.5 + eps, -0.6, 0.6, 1.5, cfg2).total_loss -
+              bi_split_ipo_dpop(-1.2, -0.8, -1.5 - eps, -0.6, 0.6, 1.5, cfg2).total_loss) / (2.0 * eps);
+    #assert bi_abs(sres.d_logp_c - sfd_c) < 1.0e-7 && bi_abs(sres.d_logp_r - sfd_r) < 1.0e-7;
+    sres_no := bi_split_ipo_dpop(-0.4, -0.8, -1.1, -0.6, 0.0, 1.5, cfg_zero_dpop);
+    #assert sres_no.status == BiStatus.ok && !sres_no.dpop_active && sres_no.dpop_penalty == 0.0;
+    sfd_c2 := (bi_split_ipo_dpop(-0.4 + eps, -0.8, -1.1, -0.6, 0.0, 1.5, cfg_zero_dpop).total_loss -
+               bi_split_ipo_dpop(-0.4 - eps, -0.8, -1.1, -0.6, 0.0, 1.5, cfg_zero_dpop).total_loss) / (2.0 * eps);
+    #assert bi_abs(sres_no.d_logp_c - sfd_c2) < 1.0e-6;
+    #assert bi_split_ipo_dpop(nan, 0.0, 0.0, 0.0, 0.5, 1.5, cfg).status == BiStatus.invalid_input;
+    #assert bi_split_ipo_dpop(0.0, nan, 0.0, 0.0, 0.5, 1.5, cfg).status == BiStatus.invalid_input;
+    #assert bi_split_ipo_dpop(0.0, 0.0, nan, 0.0, 0.5, 1.5, cfg).status == BiStatus.invalid_input;
+    #assert bi_split_ipo_dpop(0.0, 0.0, 0.0, nan, 0.5, 1.5, cfg).status == BiStatus.invalid_input;
+    #assert bi_split_ipo_dpop(0.0, 0.0, 0.0, 0.0, -0.01, 1.5, cfg).status == BiStatus.invalid_input;
+    #assert bi_split_ipo_dpop(0.0, 0.0, 0.0, 0.0, nan, 1.5, cfg).status == BiStatus.invalid_input;
+    #assert bi_split_ipo_dpop(0.0, 0.0, 0.0, 0.0, 0.5, 0.0, cfg).status == BiStatus.invalid_input;
+    #assert bi_split_ipo_dpop(0.0, 0.0, 0.0, 0.0, 0.5, nan, cfg).status == BiStatus.invalid_input;
+    c_bad = cfg; c_bad.beta = 0.0; #assert bi_split_ipo_dpop(0.0, 0.0, 0.0, 0.0, 0.5, 1.5, c_bad).status == BiStatus.invalid_input;
+    c_bad = cfg; c_bad.beta = nan; #assert bi_split_ipo_dpop(0.0, 0.0, 0.0, 0.0, 0.5, 1.5, c_bad).status == BiStatus.invalid_input;
+    c_bad = cfg; c_bad.dpop_weight = -0.01; #assert bi_split_ipo_dpop(0.0, 0.0, 0.0, 0.0, 0.5, 1.5, c_bad).status == BiStatus.invalid_input;
+    c_bad = cfg; c_bad.dpop_weight = nan; #assert bi_split_ipo_dpop(0.0, 0.0, 0.0, 0.0, 0.5, 1.5, c_bad).status == BiStatus.invalid_input;
+    c_bad = cfg; c_bad.pair_weight = 0.0; #assert bi_split_ipo_dpop(0.0, 0.0, 0.0, 0.0, 0.5, 1.5, c_bad).status == BiStatus.invalid_input;
+    c_bad = cfg; c_bad.pair_weight = 16.01; #assert bi_split_ipo_dpop(0.0, 0.0, 0.0, 0.0, 0.5, 1.5, c_bad).status == BiStatus.invalid_input;
+    c_bad = cfg; c_bad.pair_weight = nan; #assert bi_split_ipo_dpop(0.0, 0.0, 0.0, 0.0, 0.5, 1.5, c_bad).status == BiStatus.invalid_input;
 }
 
 #test "benign null-space projection A <- A - (A U) U^T orthogonality, idempotence, and basis admission" {

@@ -5252,6 +5252,8 @@ static void qwen4_tpu_train_usage(FILE *fp) {
         "  --exclude-gate                    Exclude GDN gate (in_proj_z / attn_gate.weight)\n"
         "  --ipo-beta <float>                Bounded-IPO temperature beta (default: 0.75)\n"
         "  --ipo-tau <float>                 Bounded-IPO target margin tau (default: 1.8)\n"
+        "  --ipo-tau-c <float>               Split-Margin IPO chosen lift target tau_c (>=0)\n"
+        "  --ipo-tau-r <float>               Split-Margin IPO rejected suppression target tau_r (>0)\n"
         "  --dpop-weight <float>             DPOP positive-degradation penalty weight (default: 0.25)\n"
         "  --ans-window <N>                  Post-</think> prose answer window tokens (default: 40)\n"
         "  --tool-ans-window <N>             Post-</think> tool-call window tokens (default: 120)\n"
@@ -5441,6 +5443,10 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             const char *v = need_val(a); if (!v) return false; cli.ipo_beta = atof(v);
         } else if (strcmp(a, "--ipo-tau") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.ipo_tau = atof(v);
+        } else if (strcmp(a, "--ipo-tau-c") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.ipo_tau_c = atof(v);
+        } else if (strcmp(a, "--ipo-tau-r") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.ipo_tau_r = atof(v);
         } else if (strcmp(a, "--dpop-weight") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.dpop_weight = atof(v);
         } else if (strcmp(a, "--ans-window") == 0) {
