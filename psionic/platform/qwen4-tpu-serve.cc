@@ -1,0 +1,2245 @@
+/* Firm reason: 5 (zero-Python C++14 whole-program 40-layer Qwen4-35B-A3B Cloud TPU
+   inference server: links Coax-emitted StableHLO prefill/decode graphs via
+   qwen4-serve-tpu-coax.h, pure-C11 PJRT host tpu-host.{h,c}, zero-HBM host-RAM PLE
+   loader tpu-qwen4-loader.{h,c}, and exact 248K Qwen4 BPE + #authority chat-encode /
+   <think> / <tool_call> stream parser qwen4-tokenizer.{h,c}; supports FP32->BF16
+   fused PEFT LoRA + /v1/lora hot-reload, multi-slot B=1/4/8 continuous batching,
+   and OpenAI /v1/chat/completions SSE streaming). */
+#define _POSIX_C_SOURCE 200809L
+#include <strings.h>
+
+#include "tpu-host.h"
+#include "tpu-qwen4-loader.h"
+#include "qwen4-tokenizer.h"
+#include "qwen4-serve-tpu-coax.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+static std::atomic<bool> g_shutdown(false);
+static void on_signal(int) { g_shutdown.store(true); }
+
+static double now_sec() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static inline float q4_bf16_to_f32(uint16_t u) {
+    uint32_t w = (uint32_t)u << 16;
+    float f = 0.0f;
+    memcpy(&f, &w, 4);
+    return f;
+}
+
+static inline uint16_t q4_f32_to_bf16(float f) {
+    uint32_t u = 0;
+    memcpy(&u, &f, 4);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return (uint16_t)(u >> 16);
+}
+
+static inline float f16_to_f32(uint16_t h) {
+    uint32_t s = ((uint32_t)h & 0x8000u) << 16;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x03FFu;
+    uint32_t w = 0;
+    if (e == 0) {
+        if (m == 0) w = s;
+        else {
+            e = 127 - 14;
+            while ((m & 0x0400u) == 0) { m <<= 1; e--; }
+            m &= 0x03FFu;
+            w = s | (e << 23) | (m << 13);
+        }
+    } else if (e == 31) {
+        w = s | 0x7F800000u | (m << 13);
+    } else {
+        w = s | ((e + 112) << 23) | (m << 13);
+    }
+    float f = 0.0f;
+    memcpy(&f, &w, 4);
+    return f;
+}
+
+static void mkdir_p(const std::string &dir) {
+    std::string cur;
+    for (size_t i = 0; i < dir.size(); i++) {
+        cur.push_back(dir[i]);
+        if (dir[i] == '/' && cur.size() > 1) (void)mkdir(cur.c_str(), 0755);
+    }
+    if (!cur.empty()) (void)mkdir(cur.c_str(), 0755);
+}
+
+/* ==========================================================================
+   PEFT LoRA Safetensors Reader (Pure C++14, Zero Python)
+   ========================================================================== */
+
+struct PeftTensor {
+    int dtype = 0; /* 1=BF16, 2=F32, 3=F16 */
+    int64_t rows = 0;
+    int64_t cols = 0;
+    const uint8_t *ptr = nullptr;
+};
+
+struct PeftLoraPair {
+    PeftTensor A; /* [R, K] */
+    PeftTensor B; /* [N, R] */
+    bool has_a = false;
+    bool has_b = false;
+};
+
+struct PeftLoraBundle {
+    int fd = -1;
+    size_t file_size = 0;
+    const uint8_t *mmap_base = nullptr;
+    double scale = 1.0;
+    int r = 0;
+    double alpha = 0.0;
+    bool use_rslora = false;
+    std::string path;
+    std::map<std::string, PeftLoraPair> pairs; /* keyed by normalized "layers.X...." */
+
+    void close() {
+        if (mmap_base && mmap_base != MAP_FAILED) {
+            munmap((void *)mmap_base, file_size);
+        }
+        if (fd >= 0) ::close(fd);
+        fd = -1; file_size = 0; mmap_base = nullptr;
+        pairs.clear(); path.clear();
+        scale = 1.0; r = 0; alpha = 0.0; use_rslora = false;
+    }
+
+    ~PeftLoraBundle() { close(); }
+
+    static std::string normalize_key(const std::string &raw, bool &is_a, bool &is_b) {
+        is_a = false; is_b = false;
+        std::string s = raw;
+        const char *prefixes[] = {
+            "base_model.model.model.language_model.",
+            "base_model.model.language_model.",
+            "base_model.model.model.",
+            "base_model.model.",
+            "model.language_model.",
+            "model."
+        };
+        for (const char *p : prefixes) {
+            size_t len = strlen(p);
+            if (s.compare(0, len, p) == 0) { s = s.substr(len); break; }
+        }
+        auto ends_with = [&](const char *suf) -> bool {
+            size_t sl = strlen(suf);
+            return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
+        };
+        if (ends_with(".lora_A.weight")) { is_a = true; s.resize(s.size() - 14); }
+        else if (ends_with(".lora_A.default.weight")) { is_a = true; s.resize(s.size() - 22); }
+        else if (ends_with(".lora_B.weight")) { is_b = true; s.resize(s.size() - 14); }
+        else if (ends_with(".lora_B.default.weight")) { is_b = true; s.resize(s.size() - 22); }
+        return s;
+    }
+
+    bool load(const std::string &input_path, double override_scale, std::string &err) {
+        close();
+        if (input_path.empty()) return true;
+        std::string st_path = input_path;
+        std::string cfg_path;
+        struct stat st{};
+        if (stat(input_path.c_str(), &st) != 0) {
+            err = "cannot stat LoRA path: " + input_path;
+            return false;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            st_path = input_path + "/adapter_model.safetensors";
+            cfg_path = input_path + "/adapter_config.json";
+        } else {
+            size_t sl = input_path.find_last_of('/');
+            if (sl != std::string::npos) cfg_path = input_path.substr(0, sl) + "/adapter_config.json";
+            else cfg_path = "adapter_config.json";
+        }
+
+        /* Optional adapter_config.json parsing for exact r / lora_alpha / use_rslora */
+        scale = 1.0;
+        FILE *cf = fopen(cfg_path.c_str(), "rb");
+        if (cf) {
+            std::string cfg_txt;
+            char tmp[4096];
+            size_t nr = fread(tmp, 1, sizeof(tmp) - 1, cf);
+            fclose(cf);
+            tmp[nr] = '\0';
+            cfg_txt = tmp;
+            auto find_num = [&](const char *key, double &out) -> bool {
+                std::string pat = std::string("\"") + key + "\"";
+                size_t p = cfg_txt.find(pat);
+                if (p == std::string::npos) return false;
+                p = cfg_txt.find(':', p + pat.size());
+                if (p == std::string::npos) return false;
+                char *ep = nullptr;
+                double v = strtod(cfg_txt.c_str() + p + 1, &ep);
+                if (ep == cfg_txt.c_str() + p + 1) return false;
+                out = v;
+                return true;
+            };
+            double rv = 0.0, av = 0.0;
+            bool has_r = find_num("r", rv);
+            bool has_a = find_num("lora_alpha", av);
+            size_t up = cfg_txt.find("\"use_rslora\"");
+            if (up != std::string::npos) {
+                size_t tp = cfg_txt.find("true", up);
+                size_t fp = cfg_txt.find("false", up);
+                if (tp != std::string::npos && (fp == std::string::npos || tp < fp)) use_rslora = true;
+            }
+            if (has_r && rv > 0.0) {
+                r = (int)llround(rv);
+                alpha = has_a ? av : rv;
+                scale = use_rslora ? (alpha / sqrt((double)r)) : (alpha / (double)r);
+            }
+        }
+        if (override_scale > 0.0) scale = override_scale;
+
+        fd = ::open(st_path.c_str(), O_RDONLY);
+        if (fd < 0) { err = "cannot open safetensors: " + st_path; return false; }
+        if (fstat(fd, &st) != 0 || st.st_size < 16) {
+            err = "invalid safetensors file: " + st_path;
+            close();
+            return false;
+        }
+        file_size = (size_t)st.st_size;
+        mmap_base = (const uint8_t *)mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (mmap_base == MAP_FAILED) {
+            mmap_base = nullptr;
+            err = "mmap failed on: " + st_path;
+            close();
+            return false;
+        }
+        uint64_t hlen = 0;
+        memcpy(&hlen, mmap_base, 8);
+        if (hlen == 0 || 8u + hlen > file_size) {
+            err = "corrupt safetensors header in: " + st_path;
+            close();
+            return false;
+        }
+        const uint8_t *data_base = mmap_base + 8u + hlen;
+        std::string hdr((const char *)(mmap_base + 8u), (size_t)hlen);
+
+        /* Minimal exact JSON object walker over top-level tensor entries */
+        size_t pos = 0;
+        auto skip_ws = [&]() { while (pos < hdr.size() && (unsigned char)hdr[pos] <= ' ') pos++; };
+        auto parse_str = [&](std::string &out) -> bool {
+            skip_ws();
+            if (pos >= hdr.size() || hdr[pos] != '"') return false;
+            pos++;
+            out.clear();
+            while (pos < hdr.size() && hdr[pos] != '"') {
+                if (hdr[pos] == '\\' && pos + 1 < hdr.size()) pos++;
+                out.push_back(hdr[pos++]);
+            }
+            if (pos >= hdr.size()) return false;
+            pos++;
+            return true;
+        };
+        auto skip_val = [&]() {
+            skip_ws();
+            if (pos >= hdr.size()) return;
+            if (hdr[pos] == '{' || hdr[pos] == '[') {
+                char op = hdr[pos], cl = (op == '{') ? '}' : ']';
+                int depth = 1; pos++;
+                bool in_s = false;
+                while (pos < hdr.size() && depth > 0) {
+                    char c = hdr[pos++];
+                    if (in_s) { if (c == '\\' && pos < hdr.size()) pos++; else if (c == '"') in_s = false; }
+                    else { if (c == '"') in_s = true; else if (c == op) depth++; else if (c == cl) depth--; }
+                }
+            } else if (hdr[pos] == '"') {
+                std::string dummy; parse_str(dummy);
+            } else {
+                while (pos < hdr.size() && hdr[pos] != ',' && hdr[pos] != '}' && hdr[pos] != ']') pos++;
+            }
+        };
+
+        skip_ws();
+        if (pos < hdr.size() && hdr[pos] == '{') pos++;
+        while (pos < hdr.size()) {
+            skip_ws();
+            if (pos >= hdr.size() || hdr[pos] == '}') break;
+            std::string key;
+            if (!parse_str(key)) break;
+            skip_ws();
+            if (pos < hdr.size() && hdr[pos] == ':') pos++;
+            skip_ws();
+            if (key == "__metadata__") {
+                skip_val();
+            } else if (pos < hdr.size() && hdr[pos] == '{') {
+                size_t obj_start = pos;
+                skip_val();
+                std::string obj = hdr.substr(obj_start, pos - obj_start);
+                bool is_a = false, is_b = false;
+                std::string norm = normalize_key(key, is_a, is_b);
+                if (is_a || is_b) {
+                    PeftTensor pt{};
+                    if (obj.find("\"F32\"") != std::string::npos) pt.dtype = 2;
+                    else if (obj.find("\"BF16\"") != std::string::npos) pt.dtype = 1;
+                    else if (obj.find("\"F16\"") != std::string::npos) pt.dtype = 3;
+                    size_t sp = obj.find("\"shape\"");
+                    if (sp != std::string::npos) {
+                        size_t lb = obj.find('[', sp);
+                        if (lb != std::string::npos) {
+                            char *ep = nullptr;
+                            pt.rows = strtoll(obj.c_str() + lb + 1, &ep, 10);
+                            if (ep && *ep == ',') pt.cols = strtoll(ep + 1, &ep, 10);
+                        }
+                    }
+                    size_t op = obj.find("\"data_offsets\"");
+                    uint64_t o0 = 0, o1 = 0;
+                    if (op != std::string::npos) {
+                        size_t lb = obj.find('[', op);
+                        if (lb != std::string::npos) {
+                            char *ep = nullptr;
+                            o0 = strtoull(obj.c_str() + lb + 1, &ep, 10);
+                            if (ep && *ep == ',') o1 = strtoull(ep + 1, &ep, 10);
+                        }
+                    }
+                    if (pt.dtype > 0 && pt.rows > 0 && pt.cols > 0 &&
+                        8u + hlen + o1 <= file_size && o1 >= o0) {
+                        pt.ptr = data_base + o0;
+                        PeftLoraPair &lp = pairs[norm];
+                        if (is_a) { lp.A = pt; lp.has_a = true; }
+                        else { lp.B = pt; lp.has_b = true; }
+                    }
+                }
+            } else {
+                skip_val();
+            }
+            skip_ws();
+            if (pos < hdr.size() && hdr[pos] == ',') pos++;
+        }
+        path = st_path;
+        return true;
+    }
+
+    static inline float read_elem(const PeftTensor &t, size_t idx) {
+        if (t.dtype == 2) return ((const float *)t.ptr)[idx];
+        if (t.dtype == 1) return q4_bf16_to_f32(((const uint16_t *)t.ptr)[idx]);
+        if (t.dtype == 3) return f16_to_f32(((const uint16_t *)t.ptr)[idx]);
+        return 0.0f;
+    }
+
+    /* Fuse W'[n, k] = f32_to_bf16(bf16_to_f32(W[n, k]) + scale * sum_r B[n, r] * A[r, k]) */
+    bool fuse_into_bf16(const std::string &norm_name, uint16_t *w_bf16, int64_t N, int64_t K, double *out_rel_delta) const {
+        auto it = pairs.find(norm_name);
+        if (it == pairs.end() || !it->second.has_a || !it->second.has_b) return false;
+        const PeftTensor &A = it->second.A;
+        const PeftTensor &B = it->second.B;
+        if (A.cols != K || B.rows != N || A.rows != B.cols) {
+            fprintf(stderr, "[lora] SHAPE mismatch on %s: base=[%lld,%lld] A=[%lld,%lld] B=[%lld,%lld]\n",
+                    norm_name.c_str(), (long long)N, (long long)K,
+                    (long long)A.rows, (long long)A.cols, (long long)B.rows, (long long)B.cols);
+            return false;
+        }
+        const int64_t R = A.rows;
+        std::vector<float> af((size_t)R * (size_t)K), bf((size_t)N * (size_t)R);
+        for (size_t i = 0; i < af.size(); i++) af[i] = read_elem(A, i);
+        for (size_t i = 0; i < bf.size(); i++) bf[i] = read_elem(B, i);
+
+        const float sc = (float)scale;
+        double d_sq = 0.0, w_sq = 0.0;
+        #pragma omp parallel for reduction(+:d_sq,w_sq) schedule(static)
+        for (int64_t n = 0; n < N; n++) {
+            const float *brow = bf.data() + (size_t)n * (size_t)R;
+            uint16_t *wrow = w_bf16 + (size_t)n * (size_t)K;
+            for (int64_t k = 0; k < K; k++) {
+                float delta = 0.0f;
+                for (int64_t r = 0; r < R; r++) delta += brow[r] * af[(size_t)r * (size_t)K + (size_t)k];
+                delta *= sc;
+                float orig = q4_bf16_to_f32(wrow[k]);
+                wrow[k] = q4_f32_to_bf16(orig + delta);
+                d_sq += (double)delta * (double)delta;
+                w_sq += (double)orig * (double)orig;
+            }
+        }
+        if (out_rel_delta) *out_rel_delta = sqrt(d_sq / (w_sq > 1e-12 ? w_sq : 1.0));
+        return true;
+    }
+};
+
+/* ==========================================================================
+   Core 40-Layer Whole-Program TPU Engine
+   ========================================================================== */
+
+struct ServeCliConfig {
+    std::string model_dir;
+    std::string tokenizer_path;
+    std::string lora_path;
+    double lora_scale = -1.0; /* <=0 => auto from adapter_config.json */
+    std::string cache_dir = "/mnt/q4/pjrt_cache";
+    std::string host = "0.0.0.0";
+    int port = 8080;
+    std::string served_model_name = "qwen4-35b-a3b";
+    int max_slots = 8;
+    int prefill_chunk = 64;
+    int max_ctx = 4096;
+    int norm_add_one = -1; /* -1=auto, 0=off, 1=on */
+    bool verify_parity = false;
+    bool run_bench = false;
+    int bench_decode_steps = 64;
+    double tpu_hourly_usd = 11.33;
+};
+
+struct Qwen4TpuEngine {
+    ServeCliConfig cli;
+    PtDeviceInfo dinfo{};
+    size_t exec_devs = 1;
+    PtQwen4Index idx{};
+    PtQwen4PleHost ple_host{};
+    Qwen4Tokenizer tok{};
+    PeftLoraBundle lora;
+    coax_t_TpuQ4ServeCfg cfg{};
+    float norm_bias = 0.0f;
+    const void *tok_emb_ptr = nullptr;
+    PtQwen4StDtype tok_emb_dt = PT_Q4_ST_BF16;
+    int fused_lora_count = 0;
+    double max_lora_rel_delta = 0.0;
+
+    /* Compiled PJRT executables (sharing all 42 static weights & 5 donated state buffers!) */
+    PtExecutable exe_prefill = nullptr;
+    PtExecutable exe_dec_b1 = nullptr;
+    PtExecutable exe_dec_b4 = nullptr;
+    PtExecutable exe_dec_b8 = nullptr;
+
+    /* 5 In-place donated state buffers resident in HBM */
+    PtReplicatedBuffer st_ple_hist{};
+    PtReplicatedBuffer st_gdn_conv{};
+    PtReplicatedBuffer st_gdn_s{};
+    PtReplicatedBuffer st_qsa_k{};
+    PtReplicatedBuffer st_qsa_v{};
+
+    /* 42 Stacked static weight buffers (order matches q4s_w_static_weight_params!) */
+    PtReplicatedBuffer wt[42]{};
+    /* Indices of the 6 LoRA-targeted dense attention buffers inside wt[]:
+       wt[16]=gdn_w_qkv, wt[24]=gdn_w_out, wt[25]=qsa_w_q, wt[26]=qsa_w_k, wt[27]=qsa_w_v, wt[28]=qsa_w_o */
+
+    std::atomic<uint64_t> launch_seq{1};
+
+    static bool load_tensor_f32_into(const PtQwen4Index &idx, const char *name, size_t expected, float *dst, float add_bias) {
+        const void *ptr = nullptr;
+        const PtQwen4TensorEntry *te = pt_qwen4_index_find(&idx, name, &ptr);
+        if (!te || !ptr) { fprintf(stderr, "[q4-serve] MISSING f32 tensor: %s\n", name); return false; }
+        size_t n = 1;
+        for (int d = 0; d < te->ndims; d++) n *= (size_t)te->shape[d];
+        if (n != expected) {
+            fprintf(stderr, "[q4-serve] SHAPE mismatch on %s: got %zu expected %zu\n", name, n, expected);
+            return false;
+        }
+        if (te->st_dtype == PT_Q4_ST_F32) {
+            const float *s = (const float *)ptr;
+            for (size_t i = 0; i < n; i++) dst[i] = s[i] + add_bias;
+        } else if (te->st_dtype == PT_Q4_ST_BF16) {
+            const uint16_t *s = (const uint16_t *)ptr;
+            for (size_t i = 0; i < n; i++) dst[i] = q4_bf16_to_f32(s[i]) + add_bias;
+        } else {
+            fprintf(stderr, "[q4-serve] Unsupported dtype %d on %s\n", (int)te->st_dtype, name);
+            return false;
+        }
+        return true;
+    }
+
+    static bool load_tensor_bf16_into(const PtQwen4Index &idx, const char *name, size_t expected, uint16_t *dst) {
+        const void *ptr = nullptr;
+        const PtQwen4TensorEntry *te = pt_qwen4_index_find(&idx, name, &ptr);
+        if (!te || !ptr) { fprintf(stderr, "[q4-serve] MISSING bf16 tensor: %s\n", name); return false; }
+        size_t n = 1;
+        for (int d = 0; d < te->ndims; d++) n *= (size_t)te->shape[d];
+        if (n != expected) {
+            fprintf(stderr, "[q4-serve] SHAPE mismatch on %s: got %zu expected %zu\n", name, n, expected);
+            return false;
+        }
+        if (te->st_dtype == PT_Q4_ST_BF16) {
+            memcpy(dst, ptr, n * sizeof(uint16_t));
+        } else if (te->st_dtype == PT_Q4_ST_F32) {
+            const float *s = (const float *)ptr;
+            for (size_t i = 0; i < n; i++) dst[i] = q4_f32_to_bf16(s[i]);
+        } else {
+            fprintf(stderr, "[q4-serve] Unsupported dtype %d on %s\n", (int)te->st_dtype, name);
+            return false;
+        }
+        return true;
+    }
+
+    bool compile_cached(const std::string &tag, const std::string &mlir, PtExecutable *out_exec) {
+        std::string cpath;
+        if (!cli.cache_dir.empty()) {
+            mkdir_p(cli.cache_dir);
+            std::string key_in = std::string(dinfo.device_kind) + "|" + dinfo.platform_version + "|" + mlir;
+            char hex65[65] = {0};
+            coax_v_u8 dv = { (uint8_t *)key_in.data(), (int64_t)key_in.size() };
+            coax_v_u8 hv = { (uint8_t *)hex65, 64 };
+            if (tpu_sha256_hex(dv, hv)) {
+                cpath = cli.cache_dir + "/" + tag + "_" + std::string(hex65, 16) + ".pjrt";
+                FILE *cf = fopen(cpath.c_str(), "rb");
+                if (cf) {
+                    fseek(cf, 0, SEEK_END);
+                    long sz = ftell(cf);
+                    fseek(cf, 0, SEEK_SET);
+                    if (sz > 0) {
+                        std::vector<uint8_t> bytes((size_t)sz);
+                        if (fread(bytes.data(), 1, (size_t)sz, cf) == (size_t)sz) {
+                            fclose(cf);
+                            double sec = 0.0;
+                            if (pt_executable_deserialize_and_load(bytes.data(), bytes.size(), out_exec, &sec) == PT_OK) {
+                                fprintf(stderr, "[q4-serve] Loaded cached %s in %.2fs\n", tag.c_str(), sec);
+                                return true;
+                            }
+                        } else fclose(cf);
+                    } else fclose(cf);
+                }
+            }
+        }
+        double sec = 0.0;
+        PtStatus st = pt_compile_mlir_pmap(mlir.data(), mlir.size(), (int)exec_devs, out_exec, &sec);
+        if (st != PT_OK) {
+            fprintf(stderr, "[q4-serve] COMPILE FAILED for %s: %s\n", tag.c_str(), pt_log());
+            return false;
+        }
+        PtCompiledMemoryStats ms{};
+        if (pt_executable_get_compiled_memory_stats(*out_exec, &ms) == PT_OK) {
+            fprintf(stderr, "[q4-serve] Compiled %s in %.2fs | code=%.1f MB temp=%.1f MB peak=%.1f MB\n",
+                    tag.c_str(), sec,
+                    (double)ms.generated_code_bytes / 1048576.0,
+                    (double)ms.temp_bytes / 1048576.0,
+                    (double)ms.peak_memory_bytes / 1048576.0);
+        } else {
+            fprintf(stderr, "[q4-serve] Compiled %s in %.2fs\n", tag.c_str(), sec);
+        }
+        if (!cpath.empty()) {
+            uint8_t *ser = nullptr; size_t slen = 0;
+            if (pt_executable_serialize(*out_exec, &ser, &slen) == PT_OK && ser && slen > 0) {
+                FILE *cf = fopen(cpath.c_str(), "wb");
+                if (cf) { fwrite(ser, 1, slen, cf); fclose(cf); }
+                free(ser);
+            }
+        }
+        return true;
+    }
+
+    /* Upload (or hot-reload) the 6 LoRA-targeted stacked BF16 dense attention weight buffers */
+    bool upload_lora_targeted_weights() {
+        const char *pfx = idx.cfg.vlm_hf_prefix ? "model.language_model." : "model.";
+        const int LG = 30, LQ = 10;
+        const int D = (int)cfg.n_embd;
+        const int VD = (int)(cfg.gdn_v_heads * cfg.gdn_head_dim);
+        const int CD = (int)(2 * cfg.gdn_k_heads * cfg.gdn_head_dim + VD);
+        const int QD = (int)(cfg.qsa_heads * cfg.qsa_head_dim);
+        const int KVD = (int)(cfg.qsa_kv_heads * cfg.qsa_head_dim);
+
+        fused_lora_count = 0;
+        max_lora_rel_delta = 0.0;
+
+        std::vector<uint16_t> b_qkv((size_t)LG * CD * D);
+        std::vector<uint16_t> b_out((size_t)LG * D * VD);
+        std::vector<uint16_t> b_q((size_t)LQ * 2 * QD * D);
+        std::vector<uint16_t> b_k((size_t)LQ * KVD * D);
+        std::vector<uint16_t> b_v((size_t)LQ * KVD * D);
+        std::vector<uint16_t> b_o((size_t)LQ * D * QD);
+
+        int gi = 0, qi = 0;
+        char nm[256], lkey[256];
+        for (int il = 0; il < 40; il++) {
+            bool is_qsa = ((il % 4) == 3);
+            double rd = 0.0;
+            if (!is_qsa) {
+                snprintf(nm, sizeof(nm), "%slayers.%d.linear_attn.in_proj_qkv.weight", pfx, il);
+                uint16_t *dst_qkv = b_qkv.data() + (size_t)gi * CD * D;
+                if (!load_tensor_bf16_into(idx, nm, (size_t)CD * D, dst_qkv)) return false;
+                snprintf(lkey, sizeof(lkey), "layers.%d.linear_attn.in_proj_qkv", il);
+                if (lora.fuse_into_bf16(lkey, dst_qkv, CD, D, &rd)) {
+                    fused_lora_count++; if (rd > max_lora_rel_delta) max_lora_rel_delta = rd;
+                }
+
+                snprintf(nm, sizeof(nm), "%slayers.%d.linear_attn.out_proj.weight", pfx, il);
+                uint16_t *dst_out = b_out.data() + (size_t)gi * D * VD;
+                if (!load_tensor_bf16_into(idx, nm, (size_t)D * VD, dst_out)) return false;
+                snprintf(lkey, sizeof(lkey), "layers.%d.linear_attn.out_proj", il);
+                if (lora.fuse_into_bf16(lkey, dst_out, D, VD, &rd)) {
+                    fused_lora_count++; if (rd > max_lora_rel_delta) max_lora_rel_delta = rd;
+                }
+                gi++;
+            } else {
+                snprintf(nm, sizeof(nm), "%slayers.%d.self_attn.q_proj.weight", pfx, il);
+                uint16_t *dst_q = b_q.data() + (size_t)qi * (2 * QD) * D;
+                if (!load_tensor_bf16_into(idx, nm, (size_t)(2 * QD) * D, dst_q)) return false;
+                snprintf(lkey, sizeof(lkey), "layers.%d.self_attn.q_proj", il);
+                if (lora.fuse_into_bf16(lkey, dst_q, 2 * QD, D, &rd)) {
+                    fused_lora_count++; if (rd > max_lora_rel_delta) max_lora_rel_delta = rd;
+                }
+
+                snprintf(nm, sizeof(nm), "%slayers.%d.self_attn.k_proj.weight", pfx, il);
+                uint16_t *dst_k = b_k.data() + (size_t)qi * KVD * D;
+                if (!load_tensor_bf16_into(idx, nm, (size_t)KVD * D, dst_k)) return false;
+                snprintf(lkey, sizeof(lkey), "layers.%d.self_attn.k_proj", il);
+                if (lora.fuse_into_bf16(lkey, dst_k, KVD, D, &rd)) {
+                    fused_lora_count++; if (rd > max_lora_rel_delta) max_lora_rel_delta = rd;
+                }
+
+                snprintf(nm, sizeof(nm), "%slayers.%d.self_attn.v_proj.weight", pfx, il);
+                uint16_t *dst_v = b_v.data() + (size_t)qi * KVD * D;
+                if (!load_tensor_bf16_into(idx, nm, (size_t)KVD * D, dst_v)) return false;
+                snprintf(lkey, sizeof(lkey), "layers.%d.self_attn.v_proj", il);
+                if (lora.fuse_into_bf16(lkey, dst_v, KVD, D, &rd)) {
+                    fused_lora_count++; if (rd > max_lora_rel_delta) max_lora_rel_delta = rd;
+                }
+
+                snprintf(nm, sizeof(nm), "%slayers.%d.self_attn.o_proj.weight", pfx, il);
+                uint16_t *dst_o = b_o.data() + (size_t)qi * D * QD;
+                if (!load_tensor_bf16_into(idx, nm, (size_t)D * QD, dst_o)) return false;
+                snprintf(lkey, sizeof(lkey), "layers.%d.self_attn.o_proj", il);
+                if (lora.fuse_into_bf16(lkey, dst_o, D, QD, &rd)) {
+                    fused_lora_count++; if (rd > max_lora_rel_delta) max_lora_rel_delta = rd;
+                }
+                qi++;
+            }
+        }
+
+        auto replace_rep = [&](int idx_w, const void *data, const int64_t *dims, int nd) -> bool {
+            if (wt[idx_w].dev) { pt_replicated_destroy(&wt[idx_w]); wt[idx_w] = {0, nullptr}; }
+            return pt_upload_replicated(exec_devs, data, PJRT_Buffer_Type_BF16, dims, nd, &wt[idx_w]) == PT_OK;
+        };
+        int64_t dqkv[3] = { LG, CD, D }, dout[3] = { LG, D, VD };
+        int64_t dq[3] = { LQ, 2 * QD, D }, dkv[3] = { LQ, KVD, D }, do_[3] = { LQ, D, QD };
+        if (!replace_rep(16, b_qkv.data(), dqkv, 3) ||
+            !replace_rep(24, b_out.data(), dout, 3) ||
+            !replace_rep(25, b_q.data(), dq, 3) ||
+            !replace_rep(26, b_k.data(), dkv, 3) ||
+            !replace_rep(27, b_v.data(), dkv, 3) ||
+            !replace_rep(28, b_o.data(), do_, 3)) {
+            fprintf(stderr, "[q4-serve] Failed uploading LoRA-fused weights: %s\n", pt_log());
+            return false;
+        }
+        return true;
+    }
+
+    bool init(const ServeCliConfig &c) {
+        cli = c;
+        double t0 = now_sec();
+        char ebuf[512] = {0};
+
+        /* 1. Open safetensors index + zero-HBM Host-RAM 128-shard PLE + Tokenizer */
+        PtQwen4Config mcfg{};
+        pt_qwen4_35b_a3b_config(&mcfg, false);
+        if (pt_qwen4_index_open(cli.model_dir.c_str(), &mcfg, false, &idx, ebuf, sizeof(ebuf)) != PT_OK) {
+            fprintf(stderr, "[q4-serve] index_open failed: %s\n", ebuf);
+            return false;
+        }
+        if (pt_qwen4_ple_bind_host(&idx, &ple_host, ebuf, sizeof(ebuf)) != PT_OK) {
+            fprintf(stderr, "[q4-serve] ple_bind_host failed: %s\n", ebuf);
+            return false;
+        }
+        std::string tpath = cli.tokenizer_path.empty() ? (cli.model_dir + "/tiktoken.model") : cli.tokenizer_path;
+        if (qwen4_tokenizer_load_tiktoken(&tok, tpath.c_str(), ebuf, sizeof(ebuf)) != QWEN4_OK) {
+            fprintf(stderr, "[q4-serve] tokenizer load failed (%s): %s\n", tpath.c_str(), ebuf);
+            return false;
+        }
+        fprintf(stderr, "[q4-serve] Loaded index (%zu shards, %zu tensors, PLE=%.2f GiB host RAM / 0 B HBM) & 248K tokenizer in %.2fs\n",
+                idx.num_shards, idx.num_tensors, (double)ple_host.host_mmap_bytes / 1073741824.0, now_sec() - t0);
+
+        /* 2. Optional PEFT LoRA bundle */
+        if (!cli.lora_path.empty()) {
+            std::string lerr;
+            if (!lora.load(cli.lora_path, cli.lora_scale, lerr)) {
+                fprintf(stderr, "[q4-serve] LoRA load failed: %s\n", lerr.c_str());
+                return false;
+            }
+            fprintf(stderr, "[q4-serve] Loaded PEFT LoRA %s (%zu pairs, r=%d, alpha=%.2f, scale=%.6f)\n",
+                    lora.path.c_str(), lora.pairs.size(), lora.r, lora.alpha, lora.scale);
+        }
+
+        /* 3. Open PJRT libtpu.so */
+        if (pt_open(&dinfo) != PT_OK) {
+            fprintf(stderr, "[q4-serve] pt_open failed: %s\n", pt_log());
+            return false;
+        }
+        exec_devs = (dinfo.num_addressable_devices > 0) ? (size_t)dinfo.num_addressable_devices : 1u;
+        fprintf(stderr, "[q4-serve] Opened PJRT TPU: %zu devices (%s), HBM limit=%.2f GiB/chip\n",
+                exec_devs, dinfo.device_kind, (double)dinfo.hbm_allocatable_bytes / 1073741824.0);
+
+        cfg = tpu_q4_serve_default_cfg();
+        cfg.max_slots = cli.max_slots;
+        cfg.prefill_chunk = cli.prefill_chunk;
+        cfg.max_ctx = cli.max_ctx;
+        cfg.num_replicas = (int64_t)exec_devs;
+        cfg.batch_size = 1;
+        cfg.donate_state = true;
+        if (!tpu_q4_serve_cfg_valid(cfg)) {
+            fprintf(stderr, "[q4-serve] Invalid ServeCfg (slots=%d, pf=%d, ctx=%d, devs=%zu)\n",
+                    cli.max_slots, cli.prefill_chunk, cli.max_ctx, exec_devs);
+            return false;
+        }
+
+        /* 4. Auto-detect HF RMSNorm 1+w convention */
+        const char *pfx = idx.cfg.vlm_hf_prefix ? "model.language_model." : "model.";
+        {
+            const int HD = (int)(cfg.hc_count * cfg.n_embd);
+            std::vector<float> probe_hc((size_t)HD);
+            char nbuf[256];
+            snprintf(nbuf, sizeof(nbuf), "%slayers.0.attn_hyper_connection.hc_norm.weight", pfx);
+            load_tensor_f32_into(idx, nbuf, (size_t)HD, probe_hc.data(), 0.0f);
+            double s = 0.0;
+            for (float v : probe_hc) s += v;
+            double m = s / (double)probe_hc.size();
+            if (cli.norm_add_one == 1) norm_bias = 1.0f;
+            else if (cli.norm_add_one == 0) norm_bias = 0.0f;
+            else norm_bias = (m < 0.35) ? 1.0f : 0.0f;
+            fprintf(stderr, "[q4-serve] HF hc_norm mean=%.4f -> using RMSNorm add_bias=%.1f\n", m, norm_bias);
+        }
+
+        /* 5. Emit & compile whole-program prefill + decode (B=1, B=4, B=8) executables */
+        std::vector<uint8_t> mbuf(524288);
+        coax_v_u8 mv = { mbuf.data(), (int64_t)mbuf.size() };
+        auto compile_serve_mod = [&](const char *tag, bool is_pf, int bs, PtExecutable *out_ex) -> bool {
+            coax_t_TpuQ4ServeCfg mc = cfg;
+            mc.batch_size = bs;
+            coax_t_TpuEmitResult er = is_pf
+                ? tpu_q4_emit_serve_prefill_module(mv, mc)
+                : tpu_q4_emit_serve_decode_module(mv, mc);
+            if (er.status != COAX_TpuEmitStatus_ok || er.written <= 0) {
+                fprintf(stderr, "[q4-serve] MLIR emit failed for %s (status=%d)\n", tag, (int)er.status);
+                return false;
+            }
+            std::string mlir((const char *)mbuf.data(), (size_t)er.written);
+            return compile_cached(tag, mlir, out_ex);
+        };
+
+        if (!compile_serve_mod("q4s_prefill", true, 1, &exe_prefill)) return false;
+        if (!compile_serve_mod("q4s_decode_b1", false, 1, &exe_dec_b1)) return false;
+        if (cfg.max_slots >= 4) {
+            if (!compile_serve_mod("q4s_decode_b4", false, 4, &exe_dec_b4)) return false;
+        }
+        if (cfg.max_slots >= 8) {
+            if (!compile_serve_mod("q4s_decode_b8", false, 8, &exe_dec_b8)) return false;
+        }
+
+        /* 6. Upload all 42 stacked weights + fuse PEFT LoRA */
+        double tu0 = now_sec();
+        const int L = 40, LG = 30, LQ = 10;
+        const int H = (int)cfg.hc_count, D = (int)cfg.n_embd, LR = (int)cfg.hc_lowrank, HD = H * D;
+        const int PD = (int)cfg.ple_dim, PK = (int)cfg.ple_conv_k;
+        const int HV = (int)cfg.gdn_v_heads, GD = (int)cfg.gdn_head_dim, VD = HV * GD;
+        const int CD = (int)(2 * cfg.gdn_k_heads * GD + VD), GK = (int)cfg.gdn_conv_k;
+        const int AD = (int)cfg.qsa_head_dim, RD = (int)cfg.qsa_rotary_dim, HALF = RD / 2;
+        const int E = (int)cfg.n_expert, EL = E / (int)exec_devs, FF = (int)cfg.n_ff_exp, SF = (int)cfg.n_ff_shexp;
+        const int VL = (int)cfg.n_vocab / (int)exec_devs, CTX = (int)cfg.max_ctx;
+
+        /* Token embedding host view */
+        {
+            char nm[256];
+            snprintf(nm, sizeof(nm), "%sembed_tokens.weight", pfx);
+            const PtQwen4TensorEntry *te = pt_qwen4_index_find(&idx, nm, &tok_emb_ptr);
+            if (!te || !tok_emb_ptr) { fprintf(stderr, "[q4-serve] Missing %s\n", nm); return false; }
+            tok_emb_dt = te->st_dtype;
+        }
+
+        /* wt[0..1]: RoPE tables [CTX, HALF] f32 */
+        {
+            std::vector<float> h_cos((size_t)CTX * HALF), h_sin((size_t)CTX * HALF);
+            for (int t = 0; t < CTX; t++) {
+                for (int ic = 0; ic < HALF; ic++) {
+                    double inv_freq = exp(-log(10000000.0) * (double)(2 * ic) / (double)RD);
+                    double ang = (double)t * inv_freq;
+                    h_cos[(size_t)t * HALF + ic] = (float)cos(ang);
+                    h_sin[(size_t)t * HALF + ic] = (float)sin(ang);
+                }
+            }
+            int64_t dr[2] = { CTX, HALF };
+            if (pt_upload_replicated(exec_devs, h_cos.data(), PJRT_Buffer_Type_F32, dr, 2, &wt[0]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, h_sin.data(), PJRT_Buffer_Type_F32, dr, 2, &wt[1]) != PT_OK) return false;
+        }
+
+        /* wt[2..7]: Layer-1 PLE weights */
+        {
+            char nm[256];
+            std::vector<uint16_t> b_pk((size_t)HD * PD), b_pv((size_t)D * PD);
+            std::vector<float> f_pc((size_t)HD * PK), f_nk((size_t)H * D), f_nq((size_t)H * D), f_nc((size_t)H * D);
+            snprintf(nm, sizeof(nm), "%slayers.1.ple.key_proj.weight", pfx);
+            if (!load_tensor_bf16_into(idx, nm, b_pk.size(), b_pk.data())) return false;
+            snprintf(nm, sizeof(nm), "%slayers.1.ple.value_proj.weight", pfx);
+            if (!load_tensor_bf16_into(idx, nm, b_pv.size(), b_pv.data())) return false;
+            snprintf(nm, sizeof(nm), "%slayers.1.ple.conv1d.weight", pfx);
+            if (!load_tensor_f32_into(idx, nm, f_pc.size(), f_pc.data(), 0.0f)) return false;
+            snprintf(nm, sizeof(nm), "%slayers.1.ple.norm_key.weight", pfx);
+            if (!load_tensor_f32_into(idx, nm, f_nk.size(), f_nk.data(), norm_bias)) return false;
+            snprintf(nm, sizeof(nm), "%slayers.1.ple.norm_query.weight", pfx);
+            if (!load_tensor_f32_into(idx, nm, f_nq.size(), f_nq.data(), norm_bias)) return false;
+            snprintf(nm, sizeof(nm), "%slayers.1.ple.norm_conv.weight", pfx);
+            if (!load_tensor_f32_into(idx, nm, f_nc.size(), f_nc.data(), norm_bias)) return false;
+            int64_t dk[2] = { HD, PD }, dv[2] = { D, PD }, dc[2] = { HD, PK }, dn[2] = { H, D };
+            if (pt_upload_replicated(exec_devs, b_pk.data(), PJRT_Buffer_Type_BF16, dk, 2, &wt[2]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, b_pv.data(), PJRT_Buffer_Type_BF16, dv, 2, &wt[3]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, f_pc.data(), PJRT_Buffer_Type_F32, dc, 2, &wt[4]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, f_nk.data(), PJRT_Buffer_Type_F32, dn, 2, &wt[5]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, f_nq.data(), PJRT_Buffer_Type_F32, dn, 2, &wt[6]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, f_nc.data(), PJRT_Buffer_Type_F32, dn, 2, &wt[7]) != PT_OK) return false;
+        }
+
+        /* wt[8..15]: 40-layer HC weights */
+        {
+            std::vector<float> ahn((size_t)L * H * D), mhn((size_t)L * H * D);
+            std::vector<uint16_t> ahd((size_t)L * LR * HD), ahu((size_t)L * HD * LR), ahi((size_t)L * H * HD);
+            std::vector<uint16_t> mhd((size_t)L * LR * HD), mhu((size_t)L * HD * LR), mhi((size_t)L * H * HD);
+            char nm[256];
+            for (int il = 0; il < L; il++) {
+                snprintf(nm, sizeof(nm), "%slayers.%d.attn_hyper_connection.hc_norm.weight", pfx, il);
+                if (!load_tensor_f32_into(idx, nm, (size_t)H * D, ahn.data() + (size_t)il * H * D, norm_bias)) return false;
+                snprintf(nm, sizeof(nm), "%slayers.%d.attn_hyper_connection.input_mix_weight_down.weight", pfx, il);
+                if (!load_tensor_bf16_into(idx, nm, (size_t)LR * HD, ahd.data() + (size_t)il * LR * HD)) return false;
+                snprintf(nm, sizeof(nm), "%slayers.%d.attn_hyper_connection.input_mix_weight_up.weight", pfx, il);
+                if (!load_tensor_bf16_into(idx, nm, (size_t)HD * LR, ahu.data() + (size_t)il * HD * LR)) return false;
+                snprintf(nm, sizeof(nm), "%slayers.%d.attn_hyper_connection.block_inject_weight.weight", pfx, il);
+                if (!load_tensor_bf16_into(idx, nm, (size_t)H * HD, ahi.data() + (size_t)il * H * HD)) return false;
+
+                snprintf(nm, sizeof(nm), "%slayers.%d.mlp_hyper_connection.hc_norm.weight", pfx, il);
+                if (!load_tensor_f32_into(idx, nm, (size_t)H * D, mhn.data() + (size_t)il * H * D, norm_bias)) return false;
+                snprintf(nm, sizeof(nm), "%slayers.%d.mlp_hyper_connection.input_mix_weight_down.weight", pfx, il);
+                if (!load_tensor_bf16_into(idx, nm, (size_t)LR * HD, mhd.data() + (size_t)il * LR * HD)) return false;
+                snprintf(nm, sizeof(nm), "%slayers.%d.mlp_hyper_connection.input_mix_weight_up.weight", pfx, il);
+                if (!load_tensor_bf16_into(idx, nm, (size_t)HD * LR, mhu.data() + (size_t)il * HD * LR)) return false;
+                snprintf(nm, sizeof(nm), "%slayers.%d.mlp_hyper_connection.block_inject_weight.weight", pfx, il);
+                if (!load_tensor_bf16_into(idx, nm, (size_t)H * HD, mhi.data() + (size_t)il * H * HD)) return false;
+            }
+            int64_t dn[3] = { L, H, D }, ddn[3] = { L, LR, HD }, dup[3] = { L, HD, LR }, dinj[3] = { L, H, HD };
+            if (pt_upload_replicated(exec_devs, ahn.data(), PJRT_Buffer_Type_F32, dn, 3, &wt[8]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, ahd.data(), PJRT_Buffer_Type_BF16, ddn, 3, &wt[9]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, ahu.data(), PJRT_Buffer_Type_BF16, dup, 3, &wt[10]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, ahi.data(), PJRT_Buffer_Type_BF16, dinj, 3, &wt[11]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, mhn.data(), PJRT_Buffer_Type_F32, dn, 3, &wt[12]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, mhd.data(), PJRT_Buffer_Type_BF16, ddn, 3, &wt[13]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, mhu.data(), PJRT_Buffer_Type_BF16, dup, 3, &wt[14]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, mhi.data(), PJRT_Buffer_Type_BF16, dinj, 3, &wt[15]) != PT_OK) return false;
+        }
+
+        /* wt[16, 24, 25..28]: 6 LoRA-fused attention weights */
+        if (!upload_lora_targeted_weights()) return false;
+
+        /* wt[17..23, 29..30]: non-LoRA GDN & QSA weights */
+        {
+            std::vector<uint16_t> wz((size_t)LG * VD * D), wa((size_t)LG * HV * D), wb((size_t)LG * HV * D);
+            std::vector<float> wcv((size_t)LG * CD * GK), sa((size_t)LG * HV), dtb((size_t)LG * HV), sn((size_t)LG * GD);
+            std::vector<float> qn((size_t)LQ * AD), kn((size_t)LQ * AD);
+            char nm[256];
+            int gi = 0, qi = 0;
+            for (int il = 0; il < L; il++) {
+                if ((il % 4) != 3) {
+                    snprintf(nm, sizeof(nm), "%slayers.%d.linear_attn.in_proj_z.weight", pfx, il);
+                    if (!load_tensor_bf16_into(idx, nm, (size_t)VD * D, wz.data() + (size_t)gi * VD * D)) return false;
+                    snprintf(nm, sizeof(nm), "%slayers.%d.linear_attn.in_proj_a.weight", pfx, il);
+                    if (!load_tensor_bf16_into(idx, nm, (size_t)HV * D, wa.data() + (size_t)gi * HV * D)) return false;
+                    snprintf(nm, sizeof(nm), "%slayers.%d.linear_attn.in_proj_b.weight", pfx, il);
+                    if (!load_tensor_bf16_into(idx, nm, (size_t)HV * D, wb.data() + (size_t)gi * HV * D)) return false;
+                    snprintf(nm, sizeof(nm), "%slayers.%d.linear_attn.conv1d.weight", pfx, il);
+                    if (!load_tensor_f32_into(idx, nm, (size_t)CD * GK, wcv.data() + (size_t)gi * CD * GK, 0.0f)) return false;
+                    if (!idx.has_gdn_ssm_a[il] || !idx.gdn_ssm_a_f32[il] || !idx.gdn_dt_bias_f32[il]) {
+                        fprintf(stderr, "[q4-serve] Missing gdn_ssm_a/dt_bias on layer %d\n", il); return false;
+                    }
+                    memcpy(sa.data() + (size_t)gi * HV, idx.gdn_ssm_a_f32[il], (size_t)HV * sizeof(float));
+                    memcpy(dtb.data() + (size_t)gi * HV, idx.gdn_dt_bias_f32[il], (size_t)HV * sizeof(float));
+                    snprintf(nm, sizeof(nm), "%slayers.%d.linear_attn.norm.weight", pfx, il);
+                    if (!load_tensor_f32_into(idx, nm, (size_t)GD, sn.data() + (size_t)gi * GD, 0.0f)) return false;
+                    gi++;
+                } else {
+                    snprintf(nm, sizeof(nm), "%slayers.%d.self_attn.q_norm.weight", pfx, il);
+                    if (!load_tensor_f32_into(idx, nm, (size_t)AD, qn.data() + (size_t)qi * AD, norm_bias)) return false;
+                    snprintf(nm, sizeof(nm), "%slayers.%d.self_attn.k_norm.weight", pfx, il);
+                    if (!load_tensor_f32_into(idx, nm, (size_t)AD, kn.data() + (size_t)qi * AD, norm_bias)) return false;
+                    qi++;
+                }
+            }
+            int64_t dz[3] = { LG, VD, D }, dab[3] = { LG, HV, D }, dcv[3] = { LG, CD, GK };
+            int64_t dhv[2] = { LG, HV }, dgd[2] = { LG, GD }, dqn[2] = { LQ, AD };
+            if (pt_upload_replicated(exec_devs, wz.data(), PJRT_Buffer_Type_BF16, dz, 3, &wt[17]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, wa.data(), PJRT_Buffer_Type_BF16, dab, 3, &wt[18]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, wb.data(), PJRT_Buffer_Type_BF16, dab, 3, &wt[19]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, wcv.data(), PJRT_Buffer_Type_F32, dcv, 3, &wt[20]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, sa.data(), PJRT_Buffer_Type_F32, dhv, 2, &wt[21]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, dtb.data(), PJRT_Buffer_Type_F32, dhv, 2, &wt[22]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, sn.data(), PJRT_Buffer_Type_F32, dgd, 2, &wt[23]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, qn.data(), PJRT_Buffer_Type_F32, dqn, 2, &wt[29]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, kn.data(), PJRT_Buffer_Type_F32, dqn, 2, &wt[30]) != PT_OK) return false;
+        }
+
+        /* wt[31..37]: 40-layer MoE router + EP-sharded routed experts + shared expert */
+        {
+            std::vector<float> rw((size_t)L * E * D);
+            std::vector<uint16_t> shgt((size_t)L * 1 * D), shg((size_t)L * SF * D), shu((size_t)L * SF * D), shd((size_t)L * D * SF);
+            const size_t gu_layer_shard = (size_t)EL * (size_t)(2 * FF) * (size_t)D;
+            const size_t dn_layer_shard = (size_t)EL * (size_t)D * (size_t)FF;
+            std::vector<std::vector<uint16_t>> gu_sh(exec_devs), dn_sh(exec_devs);
+            for (size_t r = 0; r < exec_devs; r++) {
+                gu_sh[r].resize((size_t)L * gu_layer_shard);
+                dn_sh[r].resize((size_t)L * dn_layer_shard);
+            }
+            char nm[256];
+            for (int il = 0; il < L; il++) {
+                snprintf(nm, sizeof(nm), "%slayers.%d.mlp.gate.weight", pfx, il);
+                if (!load_tensor_f32_into(idx, nm, (size_t)E * D, rw.data() + (size_t)il * E * D, 0.0f)) return false;
+                snprintf(nm, sizeof(nm), "%slayers.%d.mlp.shared_expert_gate.weight", pfx, il);
+                if (!load_tensor_bf16_into(idx, nm, (size_t)D, shgt.data() + (size_t)il * D)) return false;
+                snprintf(nm, sizeof(nm), "%slayers.%d.mlp.shared_expert.gate_proj.weight", pfx, il);
+                if (!load_tensor_bf16_into(idx, nm, (size_t)SF * D, shg.data() + (size_t)il * SF * D)) return false;
+                snprintf(nm, sizeof(nm), "%slayers.%d.mlp.shared_expert.up_proj.weight", pfx, il);
+                if (!load_tensor_bf16_into(idx, nm, (size_t)SF * D, shu.data() + (size_t)il * SF * D)) return false;
+                snprintf(nm, sizeof(nm), "%slayers.%d.mlp.shared_expert.down_proj.weight", pfx, il);
+                if (!load_tensor_bf16_into(idx, nm, (size_t)D * SF, shd.data() + (size_t)il * D * SF)) return false;
+
+                const void *gu_ptr = nullptr, *dn_ptr = nullptr;
+                snprintf(nm, sizeof(nm), "%slayers.%d.mlp.experts.gate_up_proj", pfx, il);
+                const PtQwen4TensorEntry *te_gu = pt_qwen4_index_find(&idx, nm, &gu_ptr);
+                snprintf(nm, sizeof(nm), "%slayers.%d.mlp.experts.down_proj", pfx, il);
+                const PtQwen4TensorEntry *te_dn = pt_qwen4_index_find(&idx, nm, &dn_ptr);
+                if (!te_gu || !gu_ptr || !te_dn || !dn_ptr ||
+                    te_gu->st_dtype != PT_Q4_ST_BF16 || te_dn->st_dtype != PT_Q4_ST_BF16) {
+                    fprintf(stderr, "[q4-serve] Missing BF16 MoE experts on layer %d\n", il); return false;
+                }
+                const uint16_t *gu_u16 = (const uint16_t *)gu_ptr;
+                const uint16_t *dn_u16 = (const uint16_t *)dn_ptr;
+                #pragma omp parallel for schedule(static)
+                for (size_t r = 0; r < exec_devs; r++) {
+                    memcpy(gu_sh[r].data() + (size_t)il * gu_layer_shard,
+                           gu_u16 + r * gu_layer_shard, gu_layer_shard * sizeof(uint16_t));
+                    memcpy(dn_sh[r].data() + (size_t)il * dn_layer_shard,
+                           dn_u16 + r * dn_layer_shard, dn_layer_shard * sizeof(uint16_t));
+                }
+            }
+            std::vector<const void *> gu_ptrs(exec_devs), dn_ptrs(exec_devs);
+            for (size_t r = 0; r < exec_devs; r++) { gu_ptrs[r] = gu_sh[r].data(); dn_ptrs[r] = dn_sh[r].data(); }
+            int64_t drw[3] = { L, E, D }, dgu[4] = { L, EL, 2 * FF, D }, ddn[4] = { L, EL, D, FF };
+            int64_t dshgt[3] = { L, 1, D }, dshf[3] = { L, SF, D }, dshd[3] = { L, D, SF };
+            if (pt_upload_replicated(exec_devs, rw.data(), PJRT_Buffer_Type_F32, drw, 3, &wt[31]) != PT_OK) return false;
+            if (pt_upload_sharded(exec_devs, gu_ptrs.data(), PJRT_Buffer_Type_BF16, dgu, 4, &wt[32]) != PT_OK) return false;
+            if (pt_upload_sharded(exec_devs, dn_ptrs.data(), PJRT_Buffer_Type_BF16, ddn, 4, &wt[33]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, shgt.data(), PJRT_Buffer_Type_BF16, dshgt, 3, &wt[34]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, shg.data(), PJRT_Buffer_Type_BF16, dshf, 3, &wt[35]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, shu.data(), PJRT_Buffer_Type_BF16, dshf, 3, &wt[36]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, shd.data(), PJRT_Buffer_Type_BF16, dshd, 3, &wt[37]) != PT_OK) return false;
+        }
+
+        /* wt[38..41]: Final HC collapse + TP-sharded LM head */
+        {
+            char nm[256];
+            std::vector<float> ohn((size_t)H * D);
+            std::vector<uint16_t> ohd((size_t)LR * HD), ohu((size_t)HD * LR);
+            snprintf(nm, sizeof(nm), "%shyper_connection_mixer.hc_norm.weight", pfx);
+            if (!load_tensor_f32_into(idx, nm, ohn.size(), ohn.data(), norm_bias)) return false;
+            snprintf(nm, sizeof(nm), "%shyper_connection_mixer.input_mix_weight_down.weight", pfx);
+            if (!load_tensor_bf16_into(idx, nm, ohd.size(), ohd.data())) return false;
+            snprintf(nm, sizeof(nm), "%shyper_connection_mixer.input_mix_weight_up.weight", pfx);
+            if (!load_tensor_bf16_into(idx, nm, ohu.size(), ohu.data())) return false;
+            int64_t dn[2] = { H, D }, ddn[2] = { LR, HD }, dup[2] = { HD, LR };
+            if (pt_upload_replicated(exec_devs, ohn.data(), PJRT_Buffer_Type_F32, dn, 2, &wt[38]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, ohd.data(), PJRT_Buffer_Type_BF16, ddn, 2, &wt[39]) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, ohu.data(), PJRT_Buffer_Type_BF16, dup, 2, &wt[40]) != PT_OK) return false;
+
+            const void *lm_ptr = nullptr;
+            const PtQwen4TensorEntry *te_lm = pt_qwen4_index_find(&idx, "lm_head.weight", &lm_ptr);
+            if (!te_lm || !lm_ptr || te_lm->st_dtype != PT_Q4_ST_BF16) {
+                fprintf(stderr, "[q4-serve] Missing BF16 lm_head.weight\n"); return false;
+            }
+            std::vector<const void *> lm_ptrs(exec_devs);
+            const uint16_t *lm_u16 = (const uint16_t *)lm_ptr;
+            for (size_t r = 0; r < exec_devs; r++) lm_ptrs[r] = lm_u16 + r * (size_t)VL * (size_t)D;
+            int64_t dlm[2] = { VL, D };
+            if (pt_upload_sharded(exec_devs, lm_ptrs.data(), PJRT_Buffer_Type_BF16, dlm, 2, &wt[41]) != PT_OK) return false;
+        }
+
+        /* 7. Allocate & zero-init the 5 donated HBM state buffers ONCE! */
+        {
+            const int BM = (int)cfg.max_slots;
+            const int PH = (PK - 1) * (int)cfg.ple_ngram;
+            const int GH = GK - 1;
+            const int HKV = (int)cfg.qsa_kv_heads;
+            int64_t d_ple[3] = { BM, PH, HD };
+            int64_t d_gc[4]  = { LG, BM, GH, CD };
+            int64_t d_gs[5]  = { LG, BM, HV, GD, GD };
+            int64_t d_kv[5]  = { LQ, BM, HKV, CTX, AD };
+            std::vector<float> z_ple((size_t)BM * PH * HD, 0.0f);
+            std::vector<float> z_gc((size_t)LG * BM * GH * CD, 0.0f);
+            std::vector<float> z_gs((size_t)LG * BM * HV * GD * GD, 0.0f);
+            std::vector<uint16_t> z_kv((size_t)LQ * BM * HKV * CTX * AD, 0);
+            if (pt_upload_replicated(exec_devs, z_ple.data(), PJRT_Buffer_Type_F32, d_ple, 3, &st_ple_hist) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, z_gc.data(), PJRT_Buffer_Type_F32, d_gc, 4, &st_gdn_conv) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, z_gs.data(), PJRT_Buffer_Type_F32, d_gs, 5, &st_gdn_s) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, z_kv.data(), PJRT_Buffer_Type_BF16, d_kv, 5, &st_qsa_k) != PT_OK) return false;
+            if (pt_upload_replicated(exec_devs, z_kv.data(), PJRT_Buffer_Type_BF16, d_kv, 5, &st_qsa_v) != PT_OK) return false;
+        }
+
+        int64_t hbm_u = 0, hbm_l = 0;
+        (void)pt_device_memory_stats(0, &hbm_u, &hbm_l);
+        fprintf(stderr, "[q4-serve] Ready in %.1fs (upload=%.1fs) | LoRA fused=%d pairs (max_rel_delta=%.5f) | chip-0 HBM=%.2f / %.2f GiB\n",
+                now_sec() - t0, now_sec() - tu0, fused_lora_count, max_lora_rel_delta,
+                (double)hbm_u / 1073741824.0, (double)hbm_l / 1073741824.0);
+        return true;
+    }
+
+    void embed_token_hc(int32_t tk, uint16_t *dst_hd) const {
+        const int H = (int)cfg.hc_count, D = (int)cfg.n_embd;
+        if (tk < 0 || tk >= (int32_t)idx.cfg.n_vocab) tk = 0;
+        if (tok_emb_dt == PT_Q4_ST_BF16) {
+            const uint16_t *row = (const uint16_t *)tok_emb_ptr + (size_t)tk * D;
+            for (int s = 0; s < H; s++) memcpy(dst_hd + (size_t)s * D, row, (size_t)D * sizeof(uint16_t));
+        } else {
+            const float *row = (const float *)tok_emb_ptr + (size_t)tk * D;
+            for (int d = 0; d < D; d++) {
+                uint16_t v = q4_f32_to_bf16(row[d]);
+                for (int s = 0; s < H; s++) dst_hd[(size_t)s * D + d] = v;
+            }
+        }
+    }
+
+    /* Gather single-token PLE using exact 3-gram context (prev2, prev1, cur) */
+    bool gather_ple_single(int32_t prev2, int32_t prev1, int32_t cur, int pos, uint16_t *dst_pd) const {
+        int32_t wtok[3]; int64_t wseg[3] = {1, 1, 1}; bool wrst[3] = {true, false, false}; uint8_t wise[3] = {0, 0, 0};
+        int n = 1;
+        if (pos == 0) { wtok[0] = cur; n = 1; }
+        else if (pos == 1) { wtok[0] = prev1; wtok[1] = cur; n = 2; }
+        else { wtok[0] = prev2; wtok[1] = prev1; wtok[2] = cur; n = 3; }
+        std::vector<uint16_t> tmp((size_t)n * (size_t)cfg.ple_dim);
+        std::vector<int32_t> rids((size_t)n * (size_t)ple_host.n_heads);
+        char perr[256] = {0};
+        if (pt_qwen4_ple_gather_host(&ple_host, wtok, wseg, wrst, wise, n, rids.data(), tmp.data(), nullptr, perr, sizeof(perr)) != PT_OK) {
+            fprintf(stderr, "[q4-serve] PLE single gather failed: %s\n", perr);
+            return false;
+        }
+        memcpy(dst_pd, tmp.data() + (size_t)(n - 1) * (size_t)cfg.ple_dim, (size_t)cfg.ple_dim * sizeof(uint16_t));
+        return true;
+    }
+
+    /* Run full prompt prefill into `slot_id` in chunks of `prefill_chunk`, returning top-K for the final token! */
+    bool prefill_prompt(
+        int slot_id, const std::vector<int32_t> &prompt_ids,
+        std::vector<int32_t> &out_top_ids, std::vector<float> &out_top_logits,
+        double *out_sec = nullptr
+    ) {
+        if (prompt_ids.empty()) return false;
+        double t0 = now_sec();
+        const int T = (int)cfg.prefill_chunk;
+        const int H = (int)cfg.hc_count, D = (int)cfg.n_embd, PD = (int)cfg.ple_dim, K = (int)cfg.out_topk;
+        int n_tot = std::min<int>((int)prompt_ids.size(), (int)cfg.max_ctx - 1);
+
+        /* Pre-gather host PLE for entire prompt in one fast pass (exact 3-gram context!) */
+        std::vector<int64_t> seg((size_t)n_tot, 1);
+        std::vector<uint8_t> ise((size_t)n_tot, 0);
+        bool *rst = (bool *)calloc((size_t)n_tot, sizeof(bool));
+        rst[0] = true;
+        std::vector<uint16_t> all_ple((size_t)n_tot * PD);
+        std::vector<int32_t> rids((size_t)n_tot * (size_t)ple_host.n_heads);
+        char perr[256] = {0};
+        PtStatus pst = pt_qwen4_ple_gather_host(&ple_host, prompt_ids.data(), seg.data(), rst, ise.data(),
+                                                n_tot, rids.data(), all_ple.data(), nullptr, perr, sizeof(perr));
+        free(rst);
+        if (pst != PT_OK) { fprintf(stderr, "[q4-serve] PLE prompt gather failed: %s\n", perr); return false; }
+
+        std::vector<uint16_t> x_chunk((size_t)T * H * D);
+        std::vector<uint16_t> ple_chunk((size_t)T * PD);
+        out_top_ids.resize(K);
+        out_top_logits.resize(K);
+
+        int pos = 0;
+        while (pos < n_tot) {
+            int vlen = std::min(T, n_tot - pos);
+            memset(x_chunk.data(), 0, x_chunk.size() * sizeof(uint16_t));
+            memset(ple_chunk.data(), 0, ple_chunk.size() * sizeof(uint16_t));
+            for (int t = 0; t < vlen; t++) {
+                embed_token_hc(prompt_ids[pos + t], x_chunk.data() + (size_t)t * H * D);
+                memcpy(ple_chunk.data() + (size_t)t * PD, all_ple.data() + (size_t)(pos + t) * PD, (size_t)PD * sizeof(uint16_t));
+            }
+            /* Clamp pos0 safely so dynamic_update_slice [pos0 .. pos0+T] never exceeds max_ctx */
+            int32_t pos0_i = pos;
+            if (pos0_i + T > (int)cfg.max_ctx) pos0_i = (int)cfg.max_ctx - T;
+            int32_t slot_i = slot_id;
+            int32_t vlen_i = vlen;
+
+            PtReplicatedBuffer b_x{}, b_p{}, b_slot{}, b_pos0{}, b_vlen{};
+            int64_t dx[3] = { T, H, D }, dp[2] = { T, PD };
+            if (pt_upload_replicated(exec_devs, x_chunk.data(), PJRT_Buffer_Type_BF16, dx, 3, &b_x) != PT_OK ||
+                pt_upload_replicated(exec_devs, ple_chunk.data(), PJRT_Buffer_Type_BF16, dp, 2, &b_p) != PT_OK ||
+                pt_upload_replicated(exec_devs, &slot_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_slot) != PT_OK ||
+                pt_upload_replicated(exec_devs, &pos0_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_pos0) != PT_OK ||
+                pt_upload_replicated(exec_devs, &vlen_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_vlen) != PT_OK) {
+                pt_replicated_destroy(&b_x); pt_replicated_destroy(&b_p);
+                pt_replicated_destroy(&b_slot); pt_replicated_destroy(&b_pos0); pt_replicated_destroy(&b_vlen);
+                return false;
+            }
+
+            PtReplicatedBuffer *args[52];
+            args[0] = &b_x; args[1] = &b_p; args[2] = &b_slot; args[3] = &b_pos0; args[4] = &b_vlen;
+            args[5] = &st_ple_hist; args[6] = &st_gdn_conv; args[7] = &st_gdn_s; args[8] = &st_qsa_k; args[9] = &st_qsa_v;
+            for (int w = 0; w < 42; w++) args[10 + w] = &wt[w];
+
+            PtReplicatedBuffer b_tids{}, b_tlog{}, d2{}, d3{}, d4{}, d5{}, d6{};
+            PtReplicatedBuffer *outs[7] = { &b_tids, &b_tlog, &d2, &d3, &d4, &d5, &d6 };
+            PtDonationPair dons[5] = { {5, 2}, {6, 3}, {7, 4}, {8, 5}, {9, 6} };
+
+            double sec = 0.0;
+            PtStatus st = pt_execute_replicated(exe_prefill, exec_devs, 52, args, 7, outs, dons, 5,
+                                                nullptr, 0, (int)launch_seq.fetch_add(1), &sec);
+            bool ok = (st == PT_OK);
+            if (ok && pos + vlen >= n_tot) {
+                ok = (pt_download_buffer(b_tids.dev[0], out_top_ids.data(), (size_t)K * sizeof(int32_t)) == PT_OK &&
+                      pt_download_buffer(b_tlog.dev[0], out_top_logits.data(), (size_t)K * sizeof(float)) == PT_OK);
+            }
+            pt_replicated_destroy(&b_x); pt_replicated_destroy(&b_p);
+            pt_replicated_destroy(&b_slot); pt_replicated_destroy(&b_pos0); pt_replicated_destroy(&b_vlen);
+            pt_replicated_destroy(&b_tids); pt_replicated_destroy(&b_tlog);
+            pt_replicated_destroy(&d2); pt_replicated_destroy(&d3); pt_replicated_destroy(&d4);
+            pt_replicated_destroy(&d5); pt_replicated_destroy(&d6);
+            if (!ok) { fprintf(stderr, "[q4-serve] prefill execute failed: %s\n", pt_log()); return false; }
+            pos += vlen;
+        }
+        if (out_sec) *out_sec = now_sec() - t0;
+        return true;
+    }
+
+    /* Run ONE batched decode step over B slots starting at `slot_base` (B in {1, 4, 8}) */
+    bool decode_step_batch(
+        int B, int slot_base,
+        const int32_t *cur_toks, const int32_t *prev1_toks, const int32_t *prev2_toks,
+        const int32_t *pos_vec,
+        std::vector<int32_t> &out_top_ids, std::vector<float> &out_top_logits,
+        double *out_sec = nullptr
+    ) {
+        PtExecutable exe = (B == 1) ? exe_dec_b1 : ((B == 4) ? exe_dec_b4 : exe_dec_b8);
+        if (!exe) return false;
+        const int H = (int)cfg.hc_count, D = (int)cfg.n_embd, PD = (int)cfg.ple_dim, K = (int)cfg.out_topk;
+
+        std::vector<uint16_t> x_in((size_t)B * H * D);
+        std::vector<uint16_t> p_in((size_t)B * PD);
+        std::vector<int32_t> p_clamped(B);
+        for (int b = 0; b < B; b++) {
+            embed_token_hc(cur_toks[b], x_in.data() + (size_t)b * H * D);
+            int p = pos_vec[b];
+            if (p < 0) p = 0;
+            if (p >= (int)cfg.max_ctx) p = (int)cfg.max_ctx - 1;
+            p_clamped[b] = p;
+            if (!gather_ple_single(prev2_toks[b], prev1_toks[b], cur_toks[b], p, p_in.data() + (size_t)b * PD)) return false;
+        }
+
+        int32_t sbase_i = slot_base;
+        PtReplicatedBuffer b_x{}, b_p{}, b_sb{}, b_pos{};
+        int64_t dx[3] = { B, H, D }, dp[2] = { B, PD }, dpos[1] = { B };
+        if (pt_upload_replicated(exec_devs, x_in.data(), PJRT_Buffer_Type_BF16, dx, 3, &b_x) != PT_OK ||
+            pt_upload_replicated(exec_devs, p_in.data(), PJRT_Buffer_Type_BF16, dp, 2, &b_p) != PT_OK ||
+            pt_upload_replicated(exec_devs, &sbase_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_sb) != PT_OK ||
+            pt_upload_replicated(exec_devs, p_clamped.data(), PJRT_Buffer_Type_S32, dpos, 1, &b_pos) != PT_OK) {
+            pt_replicated_destroy(&b_x); pt_replicated_destroy(&b_p);
+            pt_replicated_destroy(&b_sb); pt_replicated_destroy(&b_pos);
+            return false;
+        }
+
+        PtReplicatedBuffer *args[51];
+        args[0] = &b_x; args[1] = &b_p; args[2] = &b_sb; args[3] = &b_pos;
+        args[4] = &st_ple_hist; args[5] = &st_gdn_conv; args[6] = &st_gdn_s; args[7] = &st_qsa_k; args[8] = &st_qsa_v;
+        for (int w = 0; w < 42; w++) args[9 + w] = &wt[w];
+
+        PtReplicatedBuffer b_tids{}, b_tlog{}, d2{}, d3{}, d4{}, d5{}, d6{};
+        PtReplicatedBuffer *outs[7] = { &b_tids, &b_tlog, &d2, &d3, &d4, &d5, &d6 };
+        PtDonationPair dons[5] = { {4, 2}, {5, 3}, {6, 4}, {7, 5}, {8, 6} };
+
+        double sec = 0.0;
+        PtStatus st = pt_execute_replicated(exe, exec_devs, 51, args, 7, outs, dons, 5,
+                                            nullptr, 0, (int)launch_seq.fetch_add(1), &sec);
+        out_top_ids.resize((size_t)B * K);
+        out_top_logits.resize((size_t)B * K);
+        bool ok = (st == PT_OK &&
+                   pt_download_buffer(b_tids.dev[0], out_top_ids.data(), (size_t)B * K * sizeof(int32_t)) == PT_OK &&
+                   pt_download_buffer(b_tlog.dev[0], out_top_logits.data(), (size_t)B * K * sizeof(float)) == PT_OK);
+        pt_replicated_destroy(&b_x); pt_replicated_destroy(&b_p);
+        pt_replicated_destroy(&b_sb); pt_replicated_destroy(&b_pos);
+        pt_replicated_destroy(&b_tids); pt_replicated_destroy(&b_tlog);
+        pt_replicated_destroy(&d2); pt_replicated_destroy(&d3); pt_replicated_destroy(&d4);
+        pt_replicated_destroy(&d5); pt_replicated_destroy(&d6);
+        if (out_sec) *out_sec = sec;
+        if (!ok) fprintf(stderr, "[q4-serve] decode_b%d execute failed: %s\n", B, pt_log());
+        return ok;
+    }
+
+    static int32_t sample_topk(const int32_t *ids, const float *logits, int K,
+                               double temperature, double top_p, int top_k, uint64_t &rng) {
+        if (temperature <= 1e-5 || top_k == 1) return ids[0];
+        int use_k = (top_k > 0 && top_k < K) ? top_k : K;
+        float mx = logits[0];
+        std::vector<double> probs(use_k);
+        double sum = 0.0;
+        for (int i = 0; i < use_k; i++) {
+            double v = exp(((double)logits[i] - (double)mx) / temperature);
+            probs[i] = v;
+            sum += v;
+        }
+        if (sum <= 0.0) return ids[0];
+        for (int i = 0; i < use_k; i++) probs[i] /= sum;
+        int cut = use_k;
+        if (top_p > 0.0 && top_p < 1.0) {
+            double cum = 0.0;
+            for (int i = 0; i < use_k; i++) {
+                cum += probs[i];
+                if (cum >= top_p) { cut = i + 1; break; }
+            }
+        }
+        double rsum = 0.0;
+        for (int i = 0; i < cut; i++) rsum += probs[i];
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        double u = ((double)(rng >> 11) * (1.0 / 9007199254740992.0)) * rsum;
+        double acc = 0.0;
+        for (int i = 0; i < cut; i++) {
+            acc += probs[i];
+            if (u <= acc) return ids[i];
+        }
+        return ids[cut - 1];
+    }
+
+    void shutdown() {
+        if (exe_prefill) { pt_executable_destroy(exe_prefill); exe_prefill = nullptr; }
+        if (exe_dec_b1) { pt_executable_destroy(exe_dec_b1); exe_dec_b1 = nullptr; }
+        if (exe_dec_b4) { pt_executable_destroy(exe_dec_b4); exe_dec_b4 = nullptr; }
+        if (exe_dec_b8) { pt_executable_destroy(exe_dec_b8); exe_dec_b8 = nullptr; }
+        pt_replicated_destroy(&st_ple_hist);
+        pt_replicated_destroy(&st_gdn_conv);
+        pt_replicated_destroy(&st_gdn_s);
+        pt_replicated_destroy(&st_qsa_k);
+        pt_replicated_destroy(&st_qsa_v);
+        for (int i = 0; i < 42; i++) pt_replicated_destroy(&wt[i]);
+        qwen4_tokenizer_free(&tok);
+        pt_qwen4_index_close(&idx);
+        pt_close();
+    }
+};
+
+/* ==========================================================================
+   Continuous Batching TPU Worker + OpenAI HTTP/SSE Server
+   ========================================================================== */
+
+struct InferRequest {
+    std::string req_id;
+    std::vector<int32_t> prompt_ids;
+    int max_tokens = 256;
+    double temperature = 0.0;
+    double top_p = 0.95;
+    int top_k = 64;
+    int parse_mode = QWEN4_PARSE_ADAPTIVE;
+    std::string tools_json;
+    bool stream = false;
+    uint64_t rng = 0x9e3779b97f4a7c15ULL;
+
+    double submit_sec = 0.0;
+    double first_tok_sec = 0.0;
+    double finish_sec = 0.0;
+    double prefill_sec = 0.0;
+    int peak_batch = 1;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<int32_t> out_tokens;
+    bool finished = false;
+    bool failed = false;
+    bool cancelled = false;
+    std::string finish_reason = "stop";
+    std::string error_msg;
+};
+
+struct ActiveSlot {
+    bool busy = false;
+    std::shared_ptr<InferRequest> req;
+    int32_t cur_tok = 0;
+    int32_t prev1 = QWEN4_TOK_ENDOFTEXT;
+    int32_t prev2 = QWEN4_TOK_ENDOFTEXT;
+    int32_t pos = 0;
+    int gen_count = 0;
+};
+
+struct LoraReloadJob {
+    std::string path;
+    double scale = -1.0;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool ok = false;
+    int fused = 0;
+    double max_rel_delta = 0.0;
+    std::string err;
+};
+
+struct ServeRuntime {
+    Qwen4TpuEngine *eng = nullptr;
+    std::mutex q_mu;
+    std::condition_variable q_cv;
+    std::deque<std::shared_ptr<InferRequest>> pending;
+    std::shared_ptr<LoraReloadJob> pending_lora;
+
+    std::atomic<uint64_t> total_requests{0};
+    std::atomic<uint64_t> total_prompt_tokens{0};
+    std::atomic<uint64_t> total_output_tokens{0};
+    std::atomic<int> active_slot_count{0};
+    std::atomic<bool> stop_worker{false};
+    std::thread worker_thr;
+
+    void start(Qwen4TpuEngine *e) {
+        eng = e;
+        stop_worker.store(false);
+        worker_thr = std::thread([this]() { this->worker_loop(); });
+    }
+
+    void stop() {
+        stop_worker.store(true);
+        q_cv.notify_all();
+        if (worker_thr.joinable()) worker_thr.join();
+    }
+
+    void enqueue(const std::shared_ptr<InferRequest> &r) {
+        {
+            std::lock_guard<std::mutex> lk(q_mu);
+            pending.push_back(r);
+        }
+        q_cv.notify_one();
+    }
+
+    bool reload_lora_sync(const std::string &path, double scale, int &fused_out, double &delta_out, std::string &err_out) {
+        auto job = std::make_shared<LoraReloadJob>();
+        job->path = path;
+        job->scale = scale;
+        {
+            std::lock_guard<std::mutex> lk(q_mu);
+            pending_lora = job;
+        }
+        q_cv.notify_one();
+        std::unique_lock<std::mutex> lk(job->mu);
+        job->cv.wait(lk, [&]() { return job->done; });
+        fused_out = job->fused;
+        delta_out = job->max_rel_delta;
+        err_out = job->err;
+        return job->ok;
+    }
+
+    void finish_slot(ActiveSlot &s, const char *reason, bool failed = false, const char *err = "") {
+        if (!s.busy || !s.req) return;
+        {
+            std::lock_guard<std::mutex> lk(s.req->mu);
+            s.req->finish_sec = now_sec();
+            s.req->finish_reason = reason;
+            s.req->failed = failed;
+            if (err && *err) s.req->error_msg = err;
+            s.req->finished = true;
+        }
+        s.req->cv.notify_all();
+        total_requests.fetch_add(1);
+        total_output_tokens.fetch_add((uint64_t)s.gen_count);
+        s.busy = false;
+        s.req.reset();
+    }
+
+    void worker_loop() {
+        const int BM = (int)eng->cfg.max_slots;
+        const int K = (int)eng->cfg.out_topk;
+        std::vector<ActiveSlot> slots((size_t)BM);
+        std::vector<int32_t> top_ids;
+        std::vector<float> top_logits;
+
+        while (!stop_worker.load()) {
+            int n_active = 0;
+            for (int i = 0; i < BM; i++) if (slots[i].busy) n_active++;
+            active_slot_count.store(n_active);
+
+            /* Handle pending LoRA hot-reload only when idle (drain active slots first) */
+            std::shared_ptr<LoraReloadJob> ljob;
+            if (n_active == 0) {
+                std::lock_guard<std::mutex> lk(q_mu);
+                if (pending_lora) { ljob = pending_lora; pending_lora.reset(); }
+            }
+            if (ljob) {
+                std::string lerr;
+                bool ok = eng->lora.load(ljob->path, ljob->scale, lerr);
+                if (ok) ok = eng->upload_lora_targeted_weights();
+                if (!ok && lerr.empty()) lerr = "failed uploading fused weights to TPU";
+                {
+                    std::lock_guard<std::mutex> lk(ljob->mu);
+                    ljob->ok = ok;
+                    ljob->fused = eng->fused_lora_count;
+                    ljob->max_rel_delta = eng->max_lora_rel_delta;
+                    ljob->err = lerr;
+                    ljob->done = true;
+                }
+                ljob->cv.notify_all();
+                continue;
+            }
+
+            /* Admit pending requests into lowest free slots (prefill immediately -> emits token #1!) */
+            while (!stop_worker.load()) {
+                int free_slot = -1;
+                for (int i = 0; i < BM; i++) { if (!slots[i].busy) { free_slot = i; break; } }
+                if (free_slot < 0) break;
+
+                std::shared_ptr<InferRequest> next_req;
+                {
+                    std::unique_lock<std::mutex> lk(q_mu);
+                    if (pending.empty()) {
+                        if (n_active == 0 && !pending_lora) {
+                            q_cv.wait_for(lk, std::chrono::milliseconds(20), [&]() {
+                                return stop_worker.load() || !pending.empty() || pending_lora != nullptr;
+                            });
+                        }
+                        if (pending.empty()) break;
+                    }
+                    if (pending_lora && n_active > 0) break; /* drain before LoRA swap */
+                    next_req = pending.front();
+                    pending.pop_front();
+                }
+                if (!next_req) break;
+
+                double pf_sec = 0.0;
+                if (!eng->prefill_prompt(free_slot, next_req->prompt_ids, top_ids, top_logits, &pf_sec)) {
+                    std::lock_guard<std::mutex> lk(next_req->mu);
+                    next_req->failed = true;
+                    next_req->error_msg = "TPU prefill failed";
+                    next_req->finished = true;
+                    next_req->cv.notify_all();
+                    continue;
+                }
+                total_prompt_tokens.fetch_add((uint64_t)next_req->prompt_ids.size());
+                int32_t tok1 = Qwen4TpuEngine::sample_topk(top_ids.data(), top_logits.data(), K,
+                                                           next_req->temperature, next_req->top_p,
+                                                           next_req->top_k, next_req->rng);
+                ActiveSlot &sl = slots[free_slot];
+                sl.busy = true;
+                sl.req = next_req;
+                sl.pos = std::min<int32_t>((int32_t)next_req->prompt_ids.size(), (int32_t)eng->cfg.max_ctx - 1);
+                sl.prev1 = next_req->prompt_ids.back();
+                sl.prev2 = (next_req->prompt_ids.size() >= 2)
+                           ? next_req->prompt_ids[next_req->prompt_ids.size() - 2]
+                           : QWEN4_TOK_ENDOFTEXT;
+                sl.cur_tok = tok1;
+                sl.gen_count = 1;
+                next_req->prefill_sec = pf_sec;
+                next_req->first_tok_sec = now_sec();
+                n_active++;
+
+                bool is_stop = (qwen4_tokenizer_is_stop(&eng->tok, tok1) != 0);
+                {
+                    std::lock_guard<std::mutex> lk(next_req->mu);
+                    next_req->out_tokens.push_back(tok1);
+                }
+                next_req->cv.notify_one();
+
+                if (is_stop) {
+                    finish_slot(sl, "stop");
+                    n_active--;
+                } else if (sl.gen_count >= next_req->max_tokens || sl.pos >= (int32_t)eng->cfg.max_ctx - 1) {
+                    finish_slot(sl, "length");
+                    n_active--;
+                }
+            }
+
+            if (n_active == 0) continue;
+
+            /* Recompute active slots & pick tightest compiled batch size B in {1, 4, 8} */
+            int first_act = -1, last_act = -1, cnt_act = 0;
+            for (int i = 0; i < BM; i++) {
+                if (slots[i].busy) {
+                    if (first_act < 0) first_act = i;
+                    last_act = i;
+                    cnt_act++;
+                }
+            }
+            active_slot_count.store(cnt_act);
+            if (cnt_act == 0) continue;
+
+            int B = 1, slot_base = first_act;
+            if (cnt_act == 1) {
+                B = 1; slot_base = first_act;
+            } else if (last_act < 4 && eng->exe_dec_b4) {
+                B = 4; slot_base = 0;
+            } else if (eng->exe_dec_b8) {
+                B = 8; slot_base = 0;
+            } else {
+                B = 1; slot_base = first_act;
+            }
+
+            int32_t cur_t[8] = {0}, p1_t[8] = {0}, p2_t[8] = {0}, pos_t[8] = {0};
+            for (int b = 0; b < B; b++) {
+                const ActiveSlot &sl = slots[slot_base + b];
+                if (sl.busy) {
+                    cur_t[b] = sl.cur_tok;
+                    p1_t[b]  = sl.prev1;
+                    p2_t[b]  = sl.prev2;
+                    pos_t[b] = sl.pos;
+                    if (cnt_act > sl.req->peak_batch) sl.req->peak_batch = cnt_act;
+                } else {
+                    cur_t[b] = QWEN4_TOK_ENDOFTEXT;
+                    p1_t[b]  = QWEN4_TOK_ENDOFTEXT;
+                    p2_t[b]  = QWEN4_TOK_ENDOFTEXT;
+                    pos_t[b] = 0;
+                }
+            }
+
+            double dsec = 0.0;
+            if (!eng->decode_step_batch(B, slot_base, cur_t, p1_t, p2_t, pos_t, top_ids, top_logits, &dsec)) {
+                for (int b = 0; b < B; b++) {
+                    if (slots[slot_base + b].busy) {
+                        finish_slot(slots[slot_base + b], "error", true, "TPU decode step failed");
+                    }
+                }
+                continue;
+            }
+
+            for (int b = 0; b < B; b++) {
+                ActiveSlot &sl = slots[slot_base + b];
+                if (!sl.busy) continue;
+                bool cancelled = false;
+                {
+                    std::lock_guard<std::mutex> lk(sl.req->mu);
+                    cancelled = sl.req->cancelled;
+                }
+                if (cancelled) { finish_slot(sl, "stop"); continue; }
+
+                int32_t next_tok = Qwen4TpuEngine::sample_topk(
+                    top_ids.data() + (size_t)b * K,
+                    top_logits.data() + (size_t)b * K,
+                    K, sl.req->temperature, sl.req->top_p, sl.req->top_k, sl.req->rng);
+                sl.prev2 = sl.prev1;
+                sl.prev1 = sl.cur_tok;
+                sl.cur_tok = next_tok;
+                sl.pos += 1;
+                sl.gen_count += 1;
+
+                bool is_stop = (qwen4_tokenizer_is_stop(&eng->tok, next_tok) != 0);
+                {
+                    std::lock_guard<std::mutex> lk(sl.req->mu);
+                    sl.req->out_tokens.push_back(next_tok);
+                }
+                sl.req->cv.notify_one();
+
+                if (is_stop) finish_slot(sl, "stop");
+                else if (sl.gen_count >= sl.req->max_tokens || sl.pos >= (int32_t)eng->cfg.max_ctx - 1) {
+                    finish_slot(sl, "length");
+                }
+            }
+        }
+    }
+};
+
+/* ---- Minimal Safe JSON Helpers for OpenAI HTTP API ---- */
+
+static std::string json_escape(const char *s, size_t len) {
+    std::string out;
+    out.reserve(len + 16);
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8]; snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
+                    out += buf;
+                } else {
+                    out.push_back((char)c);
+                }
+        }
+    }
+    return out;
+}
+
+/* Extract top-level JSON field value slice (exact nested brace/bracket/string balance) */
+static bool json_find_top_field(const std::string &body, const char *key, std::string &val_out) {
+    size_t pos = 0;
+    auto skip_ws = [&]() { while (pos < body.size() && (unsigned char)body[pos] <= ' ') pos++; };
+    auto read_str = [&](std::string &out) -> bool {
+        skip_ws();
+        if (pos >= body.size() || body[pos] != '"') return false;
+        pos++;
+        out.clear();
+        while (pos < body.size() && body[pos] != '"') {
+            if (body[pos] == '\\' && pos + 1 < body.size()) { pos++; out.push_back(body[pos++]); }
+            else out.push_back(body[pos++]);
+        }
+        if (pos >= body.size()) return false;
+        pos++;
+        return true;
+    };
+    auto read_raw_val = [&](size_t &v0, size_t &v1) -> bool {
+        skip_ws();
+        if (pos >= body.size()) return false;
+        v0 = pos;
+        char c = body[pos];
+        if (c == '{' || c == '[') {
+            char op = c, cl = (c == '{') ? '}' : ']';
+            int depth = 1; pos++;
+            bool ins = false;
+            while (pos < body.size() && depth > 0) {
+                char ch = body[pos++];
+                if (ins) { if (ch == '\\' && pos < body.size()) pos++; else if (ch == '"') ins = false; }
+                else { if (ch == '"') ins = true; else if (ch == op) depth++; else if (ch == cl) depth--; }
+            }
+            v1 = pos;
+            return depth == 0;
+        } else if (c == '"') {
+            pos++;
+            while (pos < body.size() && body[pos] != '"') {
+                if (body[pos] == '\\' && pos + 1 < body.size()) pos++;
+                pos++;
+            }
+            if (pos >= body.size()) return false;
+            pos++;
+            v1 = pos;
+            return true;
+        } else {
+            while (pos < body.size() && body[pos] != ',' && body[pos] != '}' && body[pos] != ']' && (unsigned char)body[pos] > ' ') pos++;
+            v1 = pos;
+            return v1 > v0;
+        }
+    };
+
+    skip_ws();
+    if (pos >= body.size() || body[pos] != '{') return false;
+    pos++;
+    while (pos < body.size()) {
+        skip_ws();
+        if (pos >= body.size() || body[pos] == '}') break;
+        std::string k;
+        if (!read_str(k)) break;
+        skip_ws();
+        if (pos >= body.size() || body[pos] != ':') break;
+        pos++;
+        size_t v0 = 0, v1 = 0;
+        if (!read_raw_val(v0, v1)) break;
+        if (k == key) {
+            val_out = body.substr(v0, v1 - v0);
+            return true;
+        }
+        skip_ws();
+        if (pos < body.size() && body[pos] == ',') pos++;
+    }
+    return false;
+}
+
+static std::string unquote_json_str(const std::string &raw) {
+    if (raw.size() < 2 || raw.front() != '"' || raw.back() != '"') return raw;
+    std::string out;
+    for (size_t i = 1; i + 1 < raw.size(); i++) {
+        if (raw[i] == '\\' && i + 2 < raw.size()) {
+            char n = raw[++i];
+            if (n == 'n') out.push_back('\n');
+            else if (n == 'r') out.push_back('\r');
+            else if (n == 't') out.push_back('\t');
+            else out.push_back(n);
+        } else out.push_back(raw[i]);
+    }
+    return out;
+}
+
+static bool send_all(int fd, const char *data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(fd, data + off, len - off, MSG_NOSIGNAL);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        off += (size_t)n;
+    }
+    return true;
+}
+
+static void send_http_json(int fd, int code, const char *status, const std::string &json) {
+    char hdr[512];
+    int hl = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: application/json\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Content-Length: %zu\r\n"
+        "Connection: close\r\n\r\n", code, status, json.size());
+    send_all(fd, hdr, (size_t)hl);
+    send_all(fd, json.data(), json.size());
+}
+
+static std::atomic<uint64_t> g_http_req_seq{1};
+
+static void handle_http_client(int cfd, ServeRuntime *rt) {
+    struct timeval tv{}; tv.tv_sec = 30; tv.tv_usec = 0;
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    int one = 1;
+    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    std::string raw;
+    raw.reserve(8192);
+    char buf[4096];
+    size_t hdr_end = std::string::npos;
+    size_t content_len = 0;
+    while (raw.size() < 4 * 1024 * 1024) {
+        ssize_t n = recv(cfd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        raw.append(buf, (size_t)n);
+        if (hdr_end == std::string::npos) {
+            hdr_end = raw.find("\r\n\r\n");
+            if (hdr_end != std::string::npos) {
+                std::string hdrs = raw.substr(0, hdr_end);
+                for (size_t i = 0; i < hdrs.size(); i++) hdrs[i] = (char)tolower((unsigned char)hdrs[i]);
+                size_t clp = hdrs.find("content-length:");
+                if (clp != std::string::npos) content_len = (size_t)strtoull(hdrs.c_str() + clp + 15, nullptr, 10);
+            }
+        }
+        if (hdr_end != std::string::npos && raw.size() >= hdr_end + 4 + content_len) break;
+    }
+    if (hdr_end == std::string::npos) { ::close(cfd); return; }
+
+    size_t sp1 = raw.find(' ');
+    size_t sp2 = (sp1 != std::string::npos) ? raw.find(' ', sp1 + 1) : std::string::npos;
+    if (sp1 == std::string::npos || sp2 == std::string::npos) { ::close(cfd); return; }
+    std::string method = raw.substr(0, sp1);
+    std::string path = raw.substr(sp1 + 1, sp2 - sp1 - 1);
+    size_t qpos = path.find('?');
+    if (qpos != std::string::npos) path = path.substr(0, qpos);
+    std::string body = (raw.size() > hdr_end + 4) ? raw.substr(hdr_end + 4, content_len) : "";
+
+    if (method == "OPTIONS") {
+        const char *opt_resp =
+            "HTTP/1.1 204 No Content\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+            "Connection: close\r\n\r\n";
+        send_all(cfd, opt_resp, strlen(opt_resp));
+        ::close(cfd);
+        return;
+    }
+
+    if (method == "GET" && path == "/health") {
+        int64_t hu = 0, hl = 0;
+        (void)pt_device_memory_stats(0, &hu, &hl);
+        char jbuf[1024];
+        snprintf(jbuf, sizeof(jbuf),
+            "{\"status\":\"ok\",\"engine\":\"psionic-qwen4-tpu-serve\",\"zero_python\":true,"
+            "\"model\":\"%s\",\"lora\":\"%s\",\"lora_fused_pairs\":%d,\"lora_scale\":%.6f,"
+            "\"devices\":%zu,\"device_kind\":\"%s\",\"max_slots\":%d,\"max_ctx\":%d,"
+            "\"active_slots\":%d,\"hbm_used_gib\":%.3f,\"hbm_limit_gib\":%.3f,"
+            "\"requests_completed\":%llu,\"total_prompt_tokens\":%llu,\"total_output_tokens\":%llu}",
+            json_escape(rt->eng->cli.served_model_name.c_str(), rt->eng->cli.served_model_name.size()).c_str(),
+            json_escape(rt->eng->lora.path.c_str(), rt->eng->lora.path.size()).c_str(),
+            rt->eng->fused_lora_count, rt->eng->lora.scale,
+            rt->eng->exec_devs, rt->eng->dinfo.device_kind,
+            (int)rt->eng->cfg.max_slots, (int)rt->eng->cfg.max_ctx,
+            rt->active_slot_count.load(),
+            (double)hu / 1073741824.0, (double)hl / 1073741824.0,
+            (unsigned long long)rt->total_requests.load(),
+            (unsigned long long)rt->total_prompt_tokens.load(),
+            (unsigned long long)rt->total_output_tokens.load());
+        send_http_json(cfd, 200, "OK", jbuf);
+        ::close(cfd);
+        return;
+    }
+
+    if (method == "GET" && path == "/v1/models") {
+        char jbuf[512];
+        snprintf(jbuf, sizeof(jbuf),
+            "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\",\"created\":%lld,\"owned_by\":\"openagents-psionic\"}]}",
+            json_escape(rt->eng->cli.served_model_name.c_str(), rt->eng->cli.served_model_name.size()).c_str(),
+            (long long)time(nullptr));
+        send_http_json(cfd, 200, "OK", jbuf);
+        ::close(cfd);
+        return;
+    }
+
+    if (method == "POST" && path == "/v1/lora") {
+        std::string pval, sval;
+        std::string new_path;
+        double new_scale = -1.0;
+        if (json_find_top_field(body, "path", pval)) new_path = unquote_json_str(pval);
+        if (json_find_top_field(body, "scale", sval)) new_scale = strtod(sval.c_str(), nullptr);
+        int fused = 0; double rdelta = 0.0; std::string lerr;
+        double t0 = now_sec();
+        if (!rt->reload_lora_sync(new_path, new_scale, fused, rdelta, lerr)) {
+            send_http_json(cfd, 400, "Bad Request", "{\"error\":\"" + json_escape(lerr.c_str(), lerr.size()) + "\"}");
+        } else {
+            char jbuf[512];
+            snprintf(jbuf, sizeof(jbuf),
+                "{\"status\":\"ok\",\"lora\":\"%s\",\"fused_pairs\":%d,\"max_rel_delta\":%.6f,\"reload_sec\":%.3f}",
+                json_escape(new_path.c_str(), new_path.size()).c_str(), fused, rdelta, now_sec() - t0);
+            send_http_json(cfd, 200, "OK", jbuf);
+        }
+        ::close(cfd);
+        return;
+    }
+
+    if (method == "POST" && path == "/v1/chat/completions") {
+        std::string msgs_json, tools_json, val;
+        if (!json_find_top_field(body, "messages", msgs_json)) {
+            send_http_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"missing messages\"}}");
+            ::close(cfd);
+            return;
+        }
+        (void)json_find_top_field(body, "tools", tools_json);
+
+        bool stream = false;
+        if (json_find_top_field(body, "stream", val) && val == "true") stream = true;
+        int max_tokens = 256;
+        if (json_find_top_field(body, "max_tokens", val)) max_tokens = std::max(1, atoi(val.c_str()));
+        if (json_find_top_field(body, "max_completion_tokens", val)) max_tokens = std::max(1, atoi(val.c_str()));
+        double temperature = 0.0;
+        if (json_find_top_field(body, "temperature", val)) temperature = strtod(val.c_str(), nullptr);
+        double top_p = 0.95;
+        if (json_find_top_field(body, "top_p", val)) top_p = strtod(val.c_str(), nullptr);
+        int top_k = 64;
+        if (json_find_top_field(body, "top_k", val)) top_k = atoi(val.c_str());
+
+        Qwen4ChatOptions copts = qwen4_chat_options_default();
+        std::string effort_str;
+        if (json_find_top_field(body, "enable_thinking", val)) {
+            copts.enable_thinking = (val == "true") ? QWEN4_TRI_TRUE : ((val == "false") ? QWEN4_TRI_FALSE : QWEN4_TRI_NONE);
+        } else if (json_find_top_field(body, "chat_template_kwargs", val)) {
+            std::string et;
+            if (json_find_top_field(val, "enable_thinking", et)) {
+                copts.enable_thinking = (et == "true") ? QWEN4_TRI_TRUE : ((et == "false") ? QWEN4_TRI_FALSE : QWEN4_TRI_NONE);
+            }
+        }
+        if (json_find_top_field(body, "reasoning_effort", val)) {
+            effort_str = unquote_json_str(val);
+            copts.reasoning_effort = effort_str.c_str();
+        }
+
+        int32_t *ids_raw = nullptr;
+        size_t ids_len = 0;
+        int eff_code = QWEN4_EFFORT_LOW;
+        char terr[256] = {0};
+        int erc = qwen4_encode_chat_tokens(&rt->eng->tok,
+            msgs_json.data(), msgs_json.size(),
+            tools_json.empty() ? nullptr : tools_json.data(), tools_json.size(),
+            &copts, &ids_raw, nullptr, &ids_len, &eff_code, terr, sizeof(terr));
+        if (erc != QWEN4_OK || !ids_raw || ids_len == 0) {
+            if (ids_raw) free(ids_raw);
+            send_http_json(cfd, 400, "Bad Request",
+                "{\"error\":{\"message\":\"chat encode failed: " + json_escape(terr, strlen(terr)) + "\"}}");
+            ::close(cfd);
+            return;
+        }
+        if ((int)ids_len >= (int)rt->eng->cfg.max_ctx - 2) {
+            free(ids_raw);
+            send_http_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"prompt exceeds max_ctx\"}}");
+            ::close(cfd);
+            return;
+        }
+
+        auto req = std::make_shared<InferRequest>();
+        uint64_t rseq = g_http_req_seq.fetch_add(1);
+        char ridbuf[64];
+        snprintf(ridbuf, sizeof(ridbuf), "chatcmpl-q4tpu-%llu", (unsigned long long)rseq);
+        req->req_id = ridbuf;
+        req->prompt_ids.assign(ids_raw, ids_raw + ids_len);
+        free(ids_raw);
+        req->max_tokens = std::min(max_tokens, (int)rt->eng->cfg.max_ctx - (int)ids_len - 1);
+        req->temperature = temperature;
+        req->top_p = top_p;
+        req->top_k = top_k;
+        req->parse_mode = qwen4_parse_mode_for_effort(eff_code) | (tools_json.empty() ? QWEN4_PARSE_NO_TOOLS : 0);
+        req->tools_json = tools_json;
+        req->stream = stream;
+        req->submit_sec = now_sec();
+        req->rng ^= rseq * 0xbf58476d1ce4e5b9ULL;
+
+        rt->enqueue(req);
+
+        Qwen4StreamParser sp{};
+        qwen4_stream_parser_init(&sp, req->parse_mode,
+            tools_json.empty() ? nullptr : tools_json.data(), tools_json.size());
+
+        std::string all_reasoning, all_content;
+        std::vector<std::pair<std::string, std::string>> all_calls;
+        int out_tok_count = 0;
+        long long created = (long long)time(nullptr);
+        std::string model_esc = json_escape(rt->eng->cli.served_model_name.c_str(), rt->eng->cli.served_model_name.size());
+
+        if (stream) {
+            const char *sse_hdr =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream\r\n"
+                "Cache-Control: no-cache\r\n"
+                "Access-Control-Allow-Origin: *\r\n"
+                "Connection: close\r\n\r\n";
+            send_all(cfd, sse_hdr, strlen(sse_hdr));
+        }
+
+        auto emit_sse_delta = [&](const Qwen4ParseDelta &d) -> bool {
+            if (!stream) {
+                if (d.reasoning_len > 0) all_reasoning.append(d.reasoning, d.reasoning_len);
+                if (d.content_len > 0) all_content.append(d.content, d.content_len);
+                for (size_t i = 0; i < d.n_calls; i++) {
+                    all_calls.emplace_back(d.calls[i].name ? d.calls[i].name : "",
+                                           d.calls[i].arguments_json ? d.calls[i].arguments_json : "{}");
+                }
+                return true;
+            }
+            if (d.reasoning_len == 0 && d.content_len == 0 && d.n_calls == 0) return true;
+            std::string chunk = "data: {\"id\":\"" + req->req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                std::to_string(created) + ",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"delta\":{";
+            bool first = true;
+            if (d.reasoning_len > 0) {
+                chunk += "\"reasoning_content\":\"" + json_escape(d.reasoning, d.reasoning_len) + "\"";
+                first = false;
+            }
+            if (d.content_len > 0) {
+                if (!first) chunk += ",";
+                chunk += "\"content\":\"" + json_escape(d.content, d.content_len) + "\"";
+                first = false;
+            }
+            if (d.n_calls > 0) {
+                if (!first) chunk += ",";
+                chunk += "\"tool_calls\":[";
+                for (size_t i = 0; i < d.n_calls; i++) {
+                    if (i > 0) chunk += ",";
+                    const char *nm = d.calls[i].name ? d.calls[i].name : "";
+                    const char *ar = d.calls[i].arguments_json ? d.calls[i].arguments_json : "{}";
+                    chunk += "{\"index\":" + std::to_string(all_calls.size() + i) +
+                             ",\"id\":\"call_" + std::to_string(all_calls.size() + i) +
+                             "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(nm, strlen(nm)) +
+                             "\",\"arguments\":\"" + json_escape(ar, strlen(ar)) + "\"}}";
+                }
+                chunk += "]";
+                for (size_t i = 0; i < d.n_calls; i++) {
+                    all_calls.emplace_back(d.calls[i].name ? d.calls[i].name : "",
+                                           d.calls[i].arguments_json ? d.calls[i].arguments_json : "{}");
+                }
+            }
+            chunk += "},\"finish_reason\":null}]}\n\n";
+            return send_all(cfd, chunk.data(), chunk.size());
+        };
+
+        bool client_ok = true;
+        while (true) {
+            std::vector<int32_t> batch_toks;
+            bool done = false;
+            {
+                std::unique_lock<std::mutex> lk(req->mu);
+                req->cv.wait(lk, [&]() { return !req->out_tokens.empty() || req->finished; });
+                while (!req->out_tokens.empty()) {
+                    batch_toks.push_back(req->out_tokens.front());
+                    req->out_tokens.pop_front();
+                }
+                done = req->finished;
+            }
+            for (int32_t tid : batch_toks) {
+                out_tok_count++;
+                if (qwen4_tokenizer_is_stop(&rt->eng->tok, tid)) continue;
+                Qwen4ParseDelta d{};
+                char perr[128] = {0};
+                if (qwen4_stream_parser_push_token(&sp, &rt->eng->tok, tid, &d, perr, sizeof(perr)) == QWEN4_OK) {
+                    if (!emit_sse_delta(d)) {
+                        client_ok = false;
+                        std::lock_guard<std::mutex> lk(req->mu);
+                        req->cancelled = true;
+                        break;
+                    }
+                }
+            }
+            if (!client_ok || done) break;
+        }
+        if (client_ok) {
+            Qwen4ParseDelta fd{};
+            char perr[128] = {0};
+            if (qwen4_stream_parser_finish(&sp, &fd, perr, sizeof(perr)) == QWEN4_OK) {
+                emit_sse_delta(fd);
+            }
+        }
+        qwen4_stream_parser_free(&sp);
+
+        std::string fin = all_calls.empty() ? req->finish_reason : "tool_calls";
+        double ttft_ms = (req->first_tok_sec > req->submit_sec) ? (req->first_tok_sec - req->submit_sec) * 1000.0 : 0.0;
+        double dec_sec = (req->finish_sec > req->first_tok_sec) ? (req->finish_sec - req->first_tok_sec) : 0.0;
+        double dec_tps = (out_tok_count > 1 && dec_sec > 1e-6) ? (double)(out_tok_count - 1) / dec_sec : 0.0;
+        double pf_tps = (req->prefill_sec > 1e-6) ? (double)req->prompt_ids.size() / req->prefill_sec : 0.0;
+
+        if (stream && client_ok) {
+            char endbuf[512];
+            snprintf(endbuf, sizeof(endbuf),
+                "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%lld,\"model\":\"%s\","
+                "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
+                "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu},"
+                "\"psionic_metrics\":{\"ttft_ms\":%.2f,\"prefill_tok_s\":%.1f,\"decode_tok_s\":%.1f,\"peak_batch\":%d}}\n\n"
+                "data: [DONE]\n\n",
+                req->req_id.c_str(), created, model_esc.c_str(), fin.c_str(),
+                req->prompt_ids.size(), out_tok_count, req->prompt_ids.size() + (size_t)out_tok_count,
+                ttft_ms, pf_tps, dec_tps, req->peak_batch);
+            send_all(cfd, endbuf, strlen(endbuf));
+        } else if (!stream) {
+            if (req->failed) {
+                send_http_json(cfd, 500, "Internal Server Error",
+                    "{\"error\":{\"message\":\"" + json_escape(req->error_msg.c_str(), req->error_msg.size()) + "\"}}");
+            } else {
+                std::string msg_json = "{\"role\":\"assistant\",\"content\":\"" +
+                    json_escape(all_content.data(), all_content.size()) + "\"";
+                if (!all_reasoning.empty()) {
+                    msg_json += ",\"reasoning_content\":\"" + json_escape(all_reasoning.data(), all_reasoning.size()) + "\"";
+                }
+                if (!all_calls.empty()) {
+                    msg_json += ",\"tool_calls\":[";
+                    for (size_t i = 0; i < all_calls.size(); i++) {
+                        if (i > 0) msg_json += ",";
+                        msg_json += "{\"id\":\"call_" + std::to_string(i) + "\",\"type\":\"function\",\"function\":{\"name\":\"" +
+                            json_escape(all_calls[i].first.c_str(), all_calls[i].first.size()) + "\",\"arguments\":\"" +
+                            json_escape(all_calls[i].second.c_str(), all_calls[i].second.size()) + "\"}}";
+                    }
+                    msg_json += "]";
+                }
+                msg_json += "}";
+                char metrics_buf[512];
+                snprintf(metrics_buf, sizeof(metrics_buf),
+                    "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu},"
+                    "\"psionic_metrics\":{\"ttft_ms\":%.2f,\"prefill_tok_s\":%.1f,\"decode_tok_s\":%.1f,\"peak_batch\":%d}}",
+                    req->prompt_ids.size(), out_tok_count, req->prompt_ids.size() + (size_t)out_tok_count,
+                    ttft_ms, pf_tps, dec_tps, req->peak_batch);
+                std::string full_resp = "{\"id\":\"" + req->req_id +
+                    "\",\"object\":\"chat.completion\",\"created\":" + std::to_string(created) +
+                    ",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"message\":" +
+                    msg_json + ",\"finish_reason\":\"" + fin + "\"}]," + metrics_buf;
+                send_http_json(cfd, 200, "OK", full_resp);
+            }
+        }
+        ::close(cfd);
+        return;
+    }
+
+    send_http_json(cfd, 404, "Not Found", "{\"error\":\"not found\"}");
+    ::close(cfd);
+}
+
+/* ==========================================================================
+   CLI Verification (--verify-parity) & Throughput Benchmark (--bench)
+   ========================================================================== */
+
+static int run_verify_parity(Qwen4TpuEngine &eng) {
+    const char *prompt = "The capital of France is";
+    int32_t *pids = nullptr; size_t plen = 0;
+    if (qwen4_tokenize_segment_alloc(&eng.tok, prompt, strlen(prompt), 0, &pids, &plen) != QWEN4_OK || !pids) {
+        fprintf(stderr, "[parity] tokenize failed\n"); return 1;
+    }
+    std::vector<int32_t> seq(pids, pids + plen);
+    free(pids);
+    std::vector<int32_t> top_ids; std::vector<float> top_logits;
+    double pf_sec = 0.0;
+    if (!eng.prefill_prompt(0, seq, top_ids, top_logits, &pf_sec)) return 1;
+
+    fprintf(stderr, "[parity] Prompt '%s' (%zu toks) prefilled in %.2f ms (%.1f tok/s). Top-5 next tokens:\n",
+            prompt, seq.size(), pf_sec * 1000.0, (double)seq.size() / (pf_sec > 1e-6 ? pf_sec : 1e-6));
+    for (int k = 0; k < 5 && k < (int)top_ids.size(); k++) {
+        char dbuf[128] = {0}; size_t dlen = 0;
+        qwen4_tokenizer_decode(&eng.tok, &top_ids[k], 1, 0, dbuf, sizeof(dbuf) - 1, &dlen);
+        fprintf(stderr, "  #%d: id=%d logit=%.4f text='%s'\n", k + 1, top_ids[k], top_logits[k], dbuf);
+    }
+
+    /* Decode 16 greedy tokens to confirm stateful PLE + GDN + QSA continuity */
+    std::vector<int32_t> gen;
+    int32_t cur = top_ids[0];
+    int32_t p1 = seq.back();
+    int32_t p2 = (seq.size() >= 2) ? seq[seq.size() - 2] : QWEN4_TOK_ENDOFTEXT;
+    int32_t pos = (int32_t)seq.size();
+    gen.push_back(cur);
+    double td0 = now_sec();
+    for (int step = 0; step < 15; step++) {
+        if (!eng.decode_step_batch(1, 0, &cur, &p1, &p2, &pos, top_ids, top_logits)) return 1;
+        p2 = p1; p1 = cur; cur = top_ids[0]; pos++;
+        gen.push_back(cur);
+    }
+    double td = now_sec() - td0;
+    char *decoded = nullptr; size_t dlen = 0;
+    qwen4_tokenizer_decode_alloc(&eng.tok, gen.data(), gen.size(), 0, &decoded, &dlen);
+    fprintf(stderr, "[parity] 16-tok greedy continuation (%.1f tok/s): '%s'\n",
+            15.0 / (td > 1e-6 ? td : 1e-6), decoded ? decoded : "");
+    free(decoded);
+    return 0;
+}
+
+static int run_throughput_bench(Qwen4TpuEngine &eng) {
+    const int n_steps = eng.cli.bench_decode_steps;
+    const int pf_len = (int)eng.cfg.prefill_chunk * 2; /* 128-token prompt */
+    std::vector<int32_t> prompt((size_t)pf_len, 785);
+    std::vector<int32_t> top_ids; std::vector<float> top_logits;
+
+    /* Warmup prefill + cold/warm TTFT */
+    double pf_cold = 0.0, pf_warm = 0.0;
+    if (!eng.prefill_prompt(0, prompt, top_ids, top_logits, &pf_cold)) return 1;
+    if (!eng.prefill_prompt(0, prompt, top_ids, top_logits, &pf_warm)) return 1;
+    fprintf(stderr, "[bench] Prefill (%d toks): cold=%.2f ms (%.1f tok/s) | warm=%.2f ms (%.1f tok/s)\n",
+            pf_len, pf_cold * 1000.0, (double)pf_len / pf_cold,
+            pf_warm * 1000.0, (double)pf_len / pf_warm);
+
+    int batches[3] = { 1, 4, 8 };
+    for (int bi = 0; bi < 3; bi++) {
+        int B = batches[bi];
+        if (B > (int)eng.cfg.max_slots) continue;
+        for (int s = 0; s < B; s++) {
+            if (!eng.prefill_prompt(s, prompt, top_ids, top_logits)) return 1;
+        }
+        int32_t cur[8], p1[8], p2[8], pos[8];
+        for (int s = 0; s < B; s++) { cur[s] = top_ids[0]; p1[s] = prompt.back(); p2[s] = prompt[pf_len - 2]; pos[s] = pf_len; }
+        /* 2 warmup decode steps */
+        for (int w = 0; w < 2; w++) {
+            if (!eng.decode_step_batch(B, 0, cur, p1, p2, pos, top_ids, top_logits)) return 1;
+            for (int s = 0; s < B; s++) { p2[s] = p1[s]; p1[s] = cur[s]; cur[s] = top_ids[(size_t)s * eng.cfg.out_topk]; pos[s]++; }
+        }
+        double t0 = now_sec();
+        for (int st = 0; st < n_steps; st++) {
+            if (!eng.decode_step_batch(B, 0, cur, p1, p2, pos, top_ids, top_logits)) return 1;
+            for (int s = 0; s < B; s++) { p2[s] = p1[s]; p1[s] = cur[s]; cur[s] = top_ids[(size_t)s * eng.cfg.out_topk]; pos[s]++; }
+        }
+        double el = now_sec() - t0;
+        double per_user = (double)n_steps / el;
+        double agg_tps = (double)(n_steps * B) / el;
+        double usd_per_1m = (eng.cli.tpu_hourly_usd / 3600.0) * (1000000.0 / agg_tps);
+        int64_t hu = 0, hl = 0;
+        (void)pt_device_memory_stats(0, &hu, &hl);
+        fprintf(stderr, "[bench] Decode B=%d (%d steps): %.2f ms/step | %.1f tok/s/user | %.1f agg tok/s | $%.3f / 1M out tok (@ $%.2f/hr) | HBM=%.2f/%.2f GiB\n",
+                B, n_steps, (el * 1000.0) / n_steps, per_user, agg_tps, usd_per_1m, eng.cli.tpu_hourly_usd,
+                (double)hu / 1073741824.0, (double)hl / 1073741824.0);
+    }
+    return 0;
+}
+
+static void print_usage() {
+    fprintf(stderr,
+        "usage: psionic-qwen4-tpu-serve --model-dir DIR [options]\n"
+        "  --model-dir DIR        Qwen4-35B-A3B BF16 safetensors directory\n"
+        "  --tokenizer PATH       Path to tiktoken.model (default: <model-dir>/tiktoken.model)\n"
+        "  --lora PATH            PEFT adapter dir or adapter_model.safetensors (fused FP32->BF16)\n"
+        "  --lora-scale F         Override LoRA scale (default: auto from adapter_config.json)\n"
+        "  --cache-dir DIR        Serialized PJRT executable disk cache (default: /mnt/q4/pjrt_cache)\n"
+        "  --host IP              Bind host (default: 0.0.0.0)\n"
+        "  --port PORT            Bind port (default: 8080)\n"
+        "  --model-name NAME      Served OpenAI model ID (default: qwen4-35b-a3b)\n"
+        "  --max-slots N          Resident concurrent batch slots 1..8 (default: 8)\n"
+        "  --prefill-chunk N      Prefill chunk length (default: 64)\n"
+        "  --max-ctx N            QSA KV cache capacity per slot (default: 4096)\n"
+        "  --tpu-hourly-usd F     TPU $/hr for bench cost table (default: 11.33)\n"
+        "  --verify-parity        Run greedy parity check on 'The capital of France is'\n"
+        "  --bench                Run B=1/4/8 throughput benchmark and exit\n"
+        "  --bench-steps N        Decode steps per batch size in --bench (default: 64)\n");
+}
+
+int main(int argc, char **argv) {
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    signal(SIGPIPE, SIG_IGN);
+
+    ServeCliConfig cli;
+    for (int i = 1; i < argc; i++) {
+        auto need = [&](const char *flag) -> const char * {
+            if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", flag); exit(1); }
+            return argv[++i];
+        };
+        if (strcmp(argv[i], "--model-dir") == 0) cli.model_dir = need("--model-dir");
+        else if (strcmp(argv[i], "--tokenizer") == 0) cli.tokenizer_path = need("--tokenizer");
+        else if (strcmp(argv[i], "--lora") == 0) cli.lora_path = need("--lora");
+        else if (strcmp(argv[i], "--lora-scale") == 0) cli.lora_scale = strtod(need("--lora-scale"), nullptr);
+        else if (strcmp(argv[i], "--cache-dir") == 0) cli.cache_dir = need("--cache-dir");
+        else if (strcmp(argv[i], "--host") == 0) cli.host = need("--host");
+        else if (strcmp(argv[i], "--port") == 0) cli.port = atoi(need("--port"));
+        else if (strcmp(argv[i], "--model-name") == 0) cli.served_model_name = need("--model-name");
+        else if (strcmp(argv[i], "--max-slots") == 0) cli.max_slots = atoi(need("--max-slots"));
+        else if (strcmp(argv[i], "--prefill-chunk") == 0) cli.prefill_chunk = atoi(need("--prefill-chunk"));
+        else if (strcmp(argv[i], "--max-ctx") == 0) cli.max_ctx = atoi(need("--max-ctx"));
+        else if (strcmp(argv[i], "--norm-add-one") == 0) cli.norm_add_one = atoi(need("--norm-add-one"));
+        else if (strcmp(argv[i], "--tpu-hourly-usd") == 0) cli.tpu_hourly_usd = strtod(need("--tpu-hourly-usd"), nullptr);
+        else if (strcmp(argv[i], "--verify-parity") == 0) cli.verify_parity = true;
+        else if (strcmp(argv[i], "--bench") == 0) cli.run_bench = true;
+        else if (strcmp(argv[i], "--bench-steps") == 0) cli.bench_decode_steps = atoi(need("--bench-steps"));
+        else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { print_usage(); return 0; }
+        else { fprintf(stderr, "unknown option: %s\n", argv[i]); print_usage(); return 1; }
+    }
+    if (cli.model_dir.empty()) { print_usage(); return 1; }
+
+    Qwen4TpuEngine eng;
+    if (!eng.init(cli)) return 1;
+
+    if (cli.verify_parity) {
+        int rc = run_verify_parity(eng);
+        if (!cli.run_bench) { eng.shutdown(); return rc; }
+    }
+    if (cli.run_bench) {
+        int rc = run_throughput_bench(eng);
+        eng.shutdown();
+        return rc;
+    }
+
+    /* Bind HTTP listen socket */
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) { perror("socket"); eng.shutdown(); return 1; }
+    int reuse = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    struct sockaddr_in sin{};
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons((uint16_t)cli.port);
+    if (inet_pton(AF_INET, cli.host.c_str(), &sin.sin_addr) != 1) sin.sin_addr.s_addr = INADDR_ANY;
+    if (bind(lfd, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
+        perror("bind"); ::close(lfd); eng.shutdown(); return 1;
+    }
+    if (listen(lfd, 128) != 0) {
+        perror("listen"); ::close(lfd); eng.shutdown(); return 1;
+    }
+
+    ServeRuntime rt;
+    rt.start(&eng);
+    fprintf(stderr, "[q4-serve] Listening on http://%s:%d (GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/lora)\n",
+            cli.host.c_str(), cli.port);
+    fflush(stderr);
+
+    while (!g_shutdown.load()) {
+        struct pollfd pfd{};
+        pfd.fd = lfd;
+        pfd.events = POLLIN;
+        int sr = poll(&pfd, 1, 250);
+        if (sr <= 0 || !(pfd.revents & POLLIN)) continue;
+        struct sockaddr_in peer{}; socklen_t plen = sizeof(peer);
+        int cfd = accept(lfd, (struct sockaddr *)&peer, &plen);
+        if (cfd < 0) continue;
+        std::thread([cfd, &rt]() { handle_http_client(cfd, &rt); }).detach();
+    }
+
+    ::close(lfd);
+    rt.stop();
+    eng.shutdown();
+    return 0;
+}
