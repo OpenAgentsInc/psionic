@@ -89,6 +89,7 @@ PcStatus pc_host_alloc(size_t bytes, void **pinned);
 PcStatus pc_host_free(void *pinned);
 PcStatus pc_upload(PcBuffer dst, const void *src, size_t bytes, PcStream stream);
 PcStatus pc_download(void *dst, PcBuffer src, size_t bytes, PcStream stream);
+PcStatus pc_copy_d2d(PcBuffer dst, PcBuffer src, size_t bytes, PcStream stream);
 PcStatus pc_fill(PcBuffer dst, uint32_t value, size_t words, PcStream stream);
 
 PcStatus pc_stream(PcStream *stream);

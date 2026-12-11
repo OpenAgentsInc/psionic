@@ -29,6 +29,9 @@ typedef struct {
     int         prefix_slots;     /* LRU prefix snapshot slots (<=0 -> default 4, clamped to 1..8) */
     const char *dflash_dir;       /* Optional DFlash2 safetensors directory (NULL -> auto <model_dir>/dflash2) */
     int         no_dflash;        /* 1 = disable DFlash2 auto-discovery / fall back to blk.40 MTP */
+    int         prefix_max_tokens;/* Max tokens per KV prefix snapshot (<=0 -> auto up to 262144) */
+    int         prefix_vram_mb;   /* G1 VRAM prefix pool budget in MiB (0 = auto, <0 = disable G1) */
+    int         prefix_ram_mb;    /* G2 pinned host-RAM prefix pool budget in MiB (0 = auto, <0 = disable G2) */
 } Qwen4SessionOpts;
 
 typedef struct {
@@ -143,10 +146,34 @@ int                      qwen4_session_mtp_ready(const Qwen4Session *s);
 int                      qwen4_session_dflash_ready(const Qwen4Session *s);
 int                      qwen4_session_vision_ready(const Qwen4Session *s);
 
+typedef struct {
+    int      max_tokens;
+    int      active_slots;
+    int      g1_slots;
+    int      g2_slots;
+    int64_t  g1_budget_mb;
+    int64_t  g2_budget_mb;
+    int64_t  g1_used_mb;
+    int64_t  g2_used_mb;
+    uint64_t g1_hits;
+    uint64_t g2_hits;
+    uint64_t g1_demotions;
+    uint64_t g2_promotions;
+    uint64_t evictions;
+    uint64_t ttl_sweeps;
+    uint64_t zdr_zeroings;
+    double   last_g1_restore_ms;
+    double   last_g2_restore_ms;
+} Qwen4PrefixPoolStats;
+
 /* Prefix cache snapshot/restore across ALL stateful Qwen4 subsystems:
    10 QSA KV + 10 QSA raw/pooled indexer + 30 FP32 Gated DeltaNet + 30 conv + blk.1 PLE 9-step conv (+ MTP KV/h_nextn). */
 void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens);
 int  qwen4_prefix_restore(Qwen4Session *s, const int32_t *tokens, int n_tokens);
+void qwen4_prefix_save_from(Qwen4Session *cache_owner, Qwen4Session *src, const int32_t *tokens, int n_tokens);
+int  qwen4_prefix_restore_into(Qwen4Session *cache_owner, Qwen4Session *dst, const int32_t *tokens, int n_tokens);
+int  qwen4_prefix_query_match(Qwen4Session *s, const int32_t *tokens, int n_tokens);
+void qwen4_prefix_pool_stats(const Qwen4Session *s, Qwen4PrefixPoolStats *out);
 void qwen4_prefix_preserve_resident(Qwen4Session *s);
 int  qwen4_prefix_slot_count(const Qwen4Session *s);
 

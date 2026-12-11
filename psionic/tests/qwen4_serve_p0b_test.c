@@ -19,8 +19,8 @@
 
 /* ---- Deterministic Mock Qwen4Session Exercising Real #authority prefix-lru.coax ---- */
 
-#define MOCK_MAX_SNAPS    8
-#define MOCK_SNAP_KV_MAX  32768
+#define MOCK_MAX_SNAPS    64
+#define MOCK_SNAP_KV_MAX  262144
 #define MOCK_STATE_DIM    16
 
 typedef struct {
@@ -358,6 +358,7 @@ int                       qwen4_session_pos(const Qwen4Session *s)         { ret
 int                       qwen4_session_max_ctx(const Qwen4Session *s)     { return s ? s->max_ctx : 0; }
 int                       qwen4_session_vocab_size(const Qwen4Session *s)  { (void)s; return QWEN4_VOCAB_SIZE; }
 int                       qwen4_session_mtp_ready(const Qwen4Session *s)   { (void)s; return 0; }
+int                       qwen4_session_dflash_ready(const Qwen4Session *s){ (void)s; return 0; }
 int                       qwen4_session_vision_ready(const Qwen4Session *s){ (void)s; return 0; }
 const Qwen4VisionEncoder *qwen4_session_vision(const Qwen4Session *s)      { (void)s; return NULL; }
 int64_t                   qwen4_allocated_bytes(const Qwen4Session *s)     { return s ? (64LL * 1024LL * 1024LL) : 0; }

@@ -59,8 +59,12 @@
 #define Q4_DVOCAB_SIZE      40960
 #define Q4_MTP_PEND_CAP     12
 #define Q4_MAX_PEN_TOKENS   8192
-#define Q4_MAX_SNAPS        8
-#define Q4_SNAP_KV_MAX_TOK  32768
+#define Q4_MAX_SNAPS        64
+#define Q4_SNAP_KV_MAX_TOK  262144
+#define Q4_SNAP_TIER_NONE      0
+#define Q4_SNAP_TIER_G1        1
+#define Q4_SNAP_TIER_G2_PINNED 2
+#define Q4_SNAP_TIER_G2_HEAP   3
 #define Q4_KV_PAGE_TOKENS   32768
 #define Q4_UNION_STRIDE     2064
 #define Q4_GDN_RANK1_STRIDE 8224
@@ -646,7 +650,9 @@ typedef struct {
 
 typedef struct {
     int       valid;
+    int       tier;          /* Q4_SNAP_TIER_{NONE,G1,G2_PINNED,G2_HEAP} */
     uint64_t  last_used;
+    uint64_t  hit_count;
     int       pos;
     int       mrope_pos;
     int       mtp_pos;
@@ -655,30 +661,19 @@ typedef struct {
     int       kv_mode;
     int32_t  *tokens;
     int32_t   ple_prev[QWEN4_MAX_PLE_NGRAM];
-    void     *gdn_state;     /* [n_recr * gdn_layer_elems] (BF16 uint16_t or FP32 float) */
-    float    *gdn_conv_hist; /* [n_recr * conv_dim * 3] */
-    float    *ple_conv_hist; /* [hc_dim * 9] */
-    float    *mtp_h_nextn;   /* [hc_dim] */
-    int32_t  *cell_pos3d;    /* [pos * 3] */
     int       has_kv_backup;
-    uint16_t *kv_backup;     /* Optional host backup of [0..pos-1] FP16 KV + raw/pool indexer */
-    size_t    kv_backup_bytes;
+    PcBuffer  d_blob;        /* G1 VRAM packed state + KV blob (when tier == G1) */
+    void     *h_blob;        /* G2 host RAM packed state + KV blob (pinned or heap) */
+    size_t    blob_bytes;    /* 256-byte aligned total blob size */
     int       has_logits;
     float    *logits;
     uint64_t  salt_id;
     int64_t   expires_at_ms;
     int       request_tier;
-    size_t    gdn_bytes_alloc;
-    size_t    conv_bytes_alloc;
-    size_t    ple_bytes_alloc;
-    size_t    mtp_bytes_alloc;
     size_t    logits_bytes_alloc;
     int       has_dflash_ring;
     int       dflash_pos;
     int       dflash_min_pos;
-    size_t    dflash_ring_bytes;
-    uint16_t *dflash_k_bak;
-    uint16_t *dflash_v_bak;
 } Q4PrefixSnap;
 
 typedef struct {
@@ -977,8 +972,24 @@ struct Qwen4Session {
     int               spec_ctrl_ready;
     int               graph_captured_this_step;
 
-    /* Prefix cache snapshots */
+    /* Prefix cache snapshots (Two-tier G1 VRAM + G2 Pinned Host RAM pool) */
     int               active_snaps;
+    int               prefix_max_tokens;
+    size_t            prefix_g1_budget_bytes;
+    size_t            prefix_g2_budget_bytes;
+    size_t            prefix_g1_used_bytes;
+    size_t            prefix_g2_used_bytes;
+    uint64_t          prefix_g1_hits;
+    uint64_t          prefix_g2_hits;
+    uint64_t          prefix_g1_demotions;
+    uint64_t          prefix_g2_promotions;
+    uint64_t          prefix_evictions;
+    uint64_t          prefix_ttl_sweeps;
+    uint64_t          prefix_zdr_zeroings;
+    double            prefix_last_g1_ms;
+    double            prefix_last_g2_ms;
+    PcStream          prefix_copy_stream;
+    PcEvent           prefix_copy_ev;
     uint64_t          snap_clock;
     uint64_t          cur_salt_id;
     uint64_t          live_salt_id;
@@ -2450,37 +2461,41 @@ static void q4_destroy_decode_graph(Qwen4Session *s) {
     }
 }
 
-static void q4_free_snap_ex(Q4PrefixSnap *sn, int zeroize) {
+static void q4_free_snap_s(Qwen4Session *s, Q4PrefixSnap *sn, int zeroize) {
     if (!sn) return;
     if (sn->tokens && sn->pos > 0) {
         psionic_secure_zero(sn->tokens, (size_t)sn->pos * sizeof(int32_t));
     }
-    if (zeroize) {
-        if (sn->gdn_state && sn->gdn_bytes_alloc) psionic_secure_zero(sn->gdn_state, sn->gdn_bytes_alloc);
-        if (sn->gdn_conv_hist && sn->conv_bytes_alloc) psionic_secure_zero(sn->gdn_conv_hist, sn->conv_bytes_alloc);
-        if (sn->ple_conv_hist && sn->ple_bytes_alloc) psionic_secure_zero(sn->ple_conv_hist, sn->ple_bytes_alloc);
-        if (sn->mtp_h_nextn && sn->mtp_bytes_alloc) psionic_secure_zero(sn->mtp_h_nextn, sn->mtp_bytes_alloc);
-        if (sn->cell_pos3d && sn->pos > 0) psionic_secure_zero(sn->cell_pos3d, (size_t)sn->pos * 3ULL * sizeof(int32_t));
-        if (sn->kv_backup && sn->kv_backup_bytes) psionic_secure_zero(sn->kv_backup, sn->kv_backup_bytes);
-        if (sn->dflash_k_bak && sn->dflash_ring_bytes) psionic_secure_zero(sn->dflash_k_bak, sn->dflash_ring_bytes);
-        if (sn->dflash_v_bak && sn->dflash_ring_bytes) psionic_secure_zero(sn->dflash_v_bak, sn->dflash_ring_bytes);
-        if (sn->logits && sn->logits_bytes_alloc) psionic_secure_zero(sn->logits, sn->logits_bytes_alloc);
+    if (sn->tier == Q4_SNAP_TIER_G1 && sn->d_blob) {
+        if (s && s->prefix_g1_used_bytes >= sn->blob_bytes) s->prefix_g1_used_bytes -= sn->blob_bytes;
+        if (zeroize && sn->blob_bytes >= 4ULL) {
+            PcStream zst = (s && s->prefix_copy_stream) ? s->prefix_copy_stream : (s ? s->stream : NULL);
+            (void)pc_fill(sn->d_blob, 0, sn->blob_bytes / 4ULL, zst);
+            if (zst) (void)pc_sync_stream(zst);
+            if (s) s->prefix_zdr_zeroings++;
+        }
+        (void)pc_free(sn->d_blob);
+        sn->d_blob = 0;
+    } else if ((sn->tier == Q4_SNAP_TIER_G2_PINNED || sn->tier == Q4_SNAP_TIER_G2_HEAP) && sn->h_blob) {
+        if (s && s->prefix_g2_used_bytes >= sn->blob_bytes) s->prefix_g2_used_bytes -= sn->blob_bytes;
+        if (zeroize && sn->blob_bytes > 0) {
+            psionic_secure_zero(sn->h_blob, sn->blob_bytes);
+            if (s) s->prefix_zdr_zeroings++;
+        }
+        if (sn->tier == Q4_SNAP_TIER_G2_PINNED) (void)pc_host_free(sn->h_blob);
+        else free(sn->h_blob);
+        sn->h_blob = NULL;
+    }
+    if (zeroize && sn->logits && sn->logits_bytes_alloc) {
+        psionic_secure_zero(sn->logits, sn->logits_bytes_alloc);
     }
     free(sn->tokens);
-    free(sn->gdn_state);
-    free(sn->gdn_conv_hist);
-    free(sn->ple_conv_hist);
-    free(sn->mtp_h_nextn);
-    free(sn->cell_pos3d);
-    free(sn->kv_backup);
-    free(sn->dflash_k_bak);
-    free(sn->dflash_v_bak);
     free(sn->logits);
     psionic_secure_zero(sn, sizeof *sn);
 }
 
 static void q4_free_snap(Q4PrefixSnap *sn) {
-    q4_free_snap_ex(sn, 1);
+    q4_free_snap_s(NULL, sn, 1);
 }
 
 typedef struct {
@@ -2599,8 +2614,9 @@ void qwen4_session_close(Qwen4Session *s) {
     if (s->stream) pc_sync_stream(s->stream);
     if (s->aux_stream) pc_sync_stream(s->aux_stream);
     if (s->ple_stream) pc_sync_stream(s->ple_stream);
+    if (s->prefix_copy_stream) pc_sync_stream(s->prefix_copy_stream);
 
-    for (int i = 0; i < Q4_MAX_SNAPS; i++) q4_free_snap(&s->snaps[i]);
+    for (int i = 0; i < Q4_MAX_SNAPS; i++) q4_free_snap_s(s, &s->snaps[i], 1);
     free(s->live_tokens);
     free(s->debug_kpool_f32);
     free(s->debug_kpool_u16);
@@ -2872,6 +2888,8 @@ void qwen4_session_close(Qwen4Session *s) {
         if (s->slot_streams[i]) pc_destroy_stream(s->slot_streams[i]);
     }
     if (s->ple_event)   pc_destroy_event(s->ple_event);
+    if (s->prefix_copy_ev)     pc_destroy_event(s->prefix_copy_ev);
+    if (s->prefix_copy_stream) pc_destroy_stream(s->prefix_copy_stream);
     if (s->ple_stream)  pc_destroy_stream(s->ple_stream);
     if (s->stream)      pc_destroy_stream(s->stream);
     if (s->module)     pc_unload(s->module);
@@ -3657,7 +3675,9 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
         pc_event(&s->aux_fork_ev) != PC_OK ||
         pc_event(&s->aux_join_ev) != PC_OK ||
         pc_stream(&s->ple_stream) != PC_OK ||
-        pc_event(&s->ple_event) != PC_OK) {
+        pc_event(&s->ple_event) != PC_OK ||
+        pc_stream(&s->prefix_copy_stream) != PC_OK ||
+        pc_event(&s->prefix_copy_ev) != PC_OK) {
         q4_set_err(err, err_bytes, "failed to create CUDA streams/events: %s", pc_log());
         qwen4_session_close(s);
         return 1;
@@ -3865,16 +3885,19 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
     q4_sw_unlock();
 
     s->max_batch = 256;
-    if (s->max_ctx <= 65536) {
+    if (s->max_ctx <= 65536 || free_vram >= 40ULL * 1024ULL * 1024ULL * 1024ULL) {
         static const int cand_batches[3] = { 2048, 1024, 512 };
         static const size_t cand_scr_mb[3] = { 1680ULL, 860ULL, 440ULL };
         size_t base_need = found_sw
             ? (total_kv_qsa_bytes + total_recr_bytes + dflash_vram_est + (128ULL << 20))
             : ((size_t)fixed_gpu_weights + (size_t)total_moe_all + turbo_reserve +
                total_kv_qsa_bytes + total_recr_bytes + safety_margin);
-        int start_ci = found_sw ? 1 : 0;
+        int start_ci = (found_sw || s->max_ctx > 65536) ? 1 : 0;
         for (int ci = start_ci; ci < 3; ci++) {
-            size_t scr_b = cand_scr_mb[ci] << 20;
+            size_t qsa_extra = (s->max_ctx > 65536)
+                ? ((size_t)cand_batches[ci] * (size_t)(((s->max_ctx + Q4_MAX_BATCH) / 4) + 16) * 4ULL)
+                : 0ULL;
+            size_t scr_b = (cand_scr_mb[ci] << 20) + qsa_extra;
             if (base_need + scr_b <= free_vram) {
                 s->max_batch      = cand_batches[ci];
                 est_scratch_bytes = scr_b;
@@ -4464,6 +4487,51 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
     size_t stage_gpu = s->offloaded_moe_layers > 0 ? (3ULL * s->exp_stage_cap_bytes + s->moe_full_stage_bytes) : 0;
     size_t after_free = 0, after_total = 0;
     pc_memory(&after_free, &after_total);
+
+    /* Configure two-tier G1 (VRAM) + G2 (pinned host RAM) prefix pool budgets */
+    {
+        int max_snap_tok = (opts->prefix_max_tokens > 0) ? opts->prefix_max_tokens : Q4_SNAP_KV_MAX_TOK;
+        if (max_snap_tok > Q4_SNAP_KV_MAX_TOK) max_snap_tok = Q4_SNAP_KV_MAX_TOK;
+        if (max_snap_tok > s->max_ctx) max_snap_tok = s->max_ctx;
+        if (max_snap_tok < 64 && s->max_ctx >= 64) max_snap_tok = 64;
+        s->prefix_max_tokens = max_snap_tok;
+
+        if (opts->prefix_vram_mb < 0) {
+            s->prefix_g1_budget_bytes = 0;
+        } else if (opts->prefix_vram_mb > 0) {
+            s->prefix_g1_budget_bytes = (size_t)opts->prefix_vram_mb << 20;
+        } else {
+            if (after_free >= (32ULL << 30)) {
+                size_t cap = after_free / 2ULL;
+                if (cap > (24ULL << 30)) cap = (24ULL << 30);
+                s->prefix_g1_budget_bytes = cap;
+            } else if (after_free >= (8ULL << 30)) {
+                s->prefix_g1_budget_bytes = after_free / 4ULL;
+            } else {
+                s->prefix_g1_budget_bytes = 0;
+            }
+        }
+
+        if (opts->prefix_ram_mb < 0) {
+            s->prefix_g2_budget_bytes = 0;
+        } else if (opts->prefix_ram_mb > 0) {
+            s->prefix_g2_budget_bytes = (size_t)opts->prefix_ram_mb << 20;
+        } else {
+            int64_t ram_mb = q4_host_ram_mb();
+            uint64_t host_ram = (ram_mb > 0) ? ((uint64_t)ram_mb << 20) : 0ULL;
+            if (host_ram >= (128ULL << 30)) {
+                size_t cap = (size_t)(host_ram / 2ULL);
+                if (cap > (128ULL << 30)) cap = (128ULL << 30);
+                s->prefix_g2_budget_bytes = cap;
+            } else if (host_ram >= (32ULL << 30)) {
+                size_t cap = (size_t)(host_ram / 4ULL);
+                if (cap > (32ULL << 30)) cap = (32ULL << 30);
+                s->prefix_g2_budget_bytes = cap;
+            } else {
+                s->prefix_g2_budget_bytes = (4ULL << 30);
+            }
+        }
+    }
 
     s->budget.device_ram_mb      = (int64_t)(total_vram >> 20);
     s->budget.os_reserve_mb      = (int64_t)((total_vram > free_vram ? (total_vram - free_vram) : 0) >> 20);
@@ -8027,11 +8095,331 @@ static int q4_append_mtp_pending_gpu(Qwen4Session *s, int pos0, int mr0,
     return 0;
 }
 
-/* ---- Prefix Cache Save & Restore across ALL 5 Stateful Subsystems ---- */
+/* ---- Prefix Cache Save & Restore across ALL 5 Stateful Subsystems (Two-Tier G1 VRAM + G2 Pinned RAM) ---- */
+
+static inline size_t q4_align256(size_t x) {
+    return (x + 255ULL) & ~255ULL;
+}
+
+typedef struct {
+    size_t off_gdn_state;    size_t sz_gdn_state;
+    size_t off_gdn_conv;     size_t sz_gdn_conv;
+    size_t off_ple_conv;     size_t sz_ple_conv;
+    size_t off_mtp_h;        size_t sz_mtp_h;
+    size_t off_pos3d;        size_t sz_pos3d;
+    size_t off_kv_k[32];     size_t sz_kv_k[32];
+    size_t off_kv_v[32];     size_t sz_kv_v[32];
+    size_t off_idx_raw[32];  size_t sz_idx_raw[32];
+    size_t off_idx_pool[32]; size_t sz_idx_pool[32];
+    size_t off_df_k;         size_t sz_df_k;
+    size_t off_df_v;         size_t sz_df_v;
+    size_t total_bytes;
+    int    n_attn_all;
+    int    has_kv;
+    int    has_dflash;
+} Q4SnapLayout;
+
+static void q4_compute_snap_layout(const Qwen4Session *s, int n_tokens, int mtp_pos,
+                                   int with_kv, int with_dflash, Q4SnapLayout *lay) {
+    memset(lay, 0, sizeof(*lay));
+    const Qwen4GGUFHParams *hp = &s->gguf.hp;
+    size_t off = 0;
+
+    size_t gdn_elem_b   = s->gdn_use_bf16 ? sizeof(uint16_t) : sizeof(float);
+    size_t gdn_st_elems = (size_t)s->n_recr_trunk * (size_t)hp->ssm_dt_rank *
+                          (size_t)hp->ssm_state_size * (size_t)hp->ssm_state_size;
+    size_t gdn_ch_elems = (size_t)s->n_recr_trunk * 8192ULL * 3ULL;
+    size_t ple_ch_elems = (size_t)hp->hc_dim * 9ULL;
+
+    lay->sz_gdn_state = gdn_st_elems * gdn_elem_b;
+    if (lay->sz_gdn_state) { lay->off_gdn_state = off; off = q4_align256(off + lay->sz_gdn_state); }
+
+    lay->sz_gdn_conv = gdn_ch_elems * sizeof(float);
+    if (lay->sz_gdn_conv) { lay->off_gdn_conv = off; off = q4_align256(off + lay->sz_gdn_conv); }
+
+    lay->sz_ple_conv = (ple_ch_elems && s->d_ple_conv_hist) ? (ple_ch_elems * sizeof(float)) : 0;
+    if (lay->sz_ple_conv) { lay->off_ple_conv = off; off = q4_align256(off + lay->sz_ple_conv); }
+
+    lay->sz_mtp_h = (size_t)hp->hc_dim * sizeof(float);
+    if (lay->sz_mtp_h) { lay->off_mtp_h = off; off = q4_align256(off + lay->sz_mtp_h); }
+
+    lay->sz_pos3d = (size_t)n_tokens * 3ULL * sizeof(int32_t);
+    if (lay->sz_pos3d) { lay->off_pos3d = off; off = q4_align256(off + lay->sz_pos3d); }
+
+    lay->n_attn_all = s->n_attn_all < 32 ? s->n_attn_all : 32;
+    lay->has_kv = with_kv ? 1 : 0;
+    if (with_kv) {
+        size_t kv_elem = (size_t)hp->n_head_kv * q4_kv_head_u16s(s->kv_mode, (int)hp->key_length);
+        size_t idx_dim = (size_t)hp->indexer_key_length;
+        for (int a = 0; a < lay->n_attn_all; a++) {
+            int len_a = (a == s->n_attn_trunk) ? mtp_pos : n_tokens;
+            if (len_a < 0) len_a = 0;
+            size_t bk = (size_t)len_a * kv_elem * 2ULL;
+            size_t br = (size_t)len_a * idx_dim * 2ULL;
+            size_t bp = (size_t)(len_a / 4) * idx_dim * 2ULL;
+            if (bk) {
+                lay->off_kv_k[a] = off; lay->sz_kv_k[a] = bk; off = q4_align256(off + bk);
+                lay->off_kv_v[a] = off; lay->sz_kv_v[a] = bk; off = q4_align256(off + bk);
+            }
+            if (br) {
+                lay->off_idx_raw[a] = off; lay->sz_idx_raw[a] = br; off = q4_align256(off + br);
+            }
+            if (bp) {
+                lay->off_idx_pool[a] = off; lay->sz_idx_pool[a] = bp; off = q4_align256(off + bp);
+            }
+        }
+    }
+
+    lay->has_dflash = with_dflash ? 1 : 0;
+    if (with_dflash) {
+        size_t rb = 5ULL * 2048ULL * 256ULL * sizeof(uint16_t);
+        lay->off_df_k = off; lay->sz_df_k = rb; off = q4_align256(off + rb);
+        lay->off_df_v = off; lay->sz_df_v = rb; off = q4_align256(off + rb);
+    }
+    lay->total_bytes = q4_align256(off ? off : 256ULL);
+}
+
+static PcStatus q4_snap_pack_d2d(const Qwen4Session *src, const Q4SnapLayout *lay, PcBuffer d_blob, PcStream st) {
+    PcStatus rc = PC_OK;
+    if (rc == PC_OK && lay->sz_gdn_state) rc = pc_copy_d2d(d_blob + lay->off_gdn_state, src->d_gdn_state, lay->sz_gdn_state, st);
+    if (rc == PC_OK && lay->sz_gdn_conv)  rc = pc_copy_d2d(d_blob + lay->off_gdn_conv,  src->d_gdn_conv_hist, lay->sz_gdn_conv, st);
+    if (rc == PC_OK && lay->sz_ple_conv)  rc = pc_copy_d2d(d_blob + lay->off_ple_conv,  src->d_ple_conv_hist, lay->sz_ple_conv, st);
+    if (rc == PC_OK && lay->sz_mtp_h)     rc = pc_copy_d2d(d_blob + lay->off_mtp_h,     src->d_mtp_h_nextn, lay->sz_mtp_h, st);
+    if (rc == PC_OK && lay->sz_pos3d)     rc = pc_copy_d2d(d_blob + lay->off_pos3d,     src->d_cell_pos3d, lay->sz_pos3d, st);
+    if (lay->has_kv) {
+        for (int a = 0; a < lay->n_attn_all && rc == PC_OK; a++) {
+            if (lay->sz_kv_k[a])    rc = pc_copy_d2d(d_blob + lay->off_kv_k[a],    src->d_kv_k[a],       lay->sz_kv_k[a], st);
+            if (rc == PC_OK && lay->sz_kv_v[a])    rc = pc_copy_d2d(d_blob + lay->off_kv_v[a],    src->d_kv_v[a],       lay->sz_kv_v[a], st);
+            if (rc == PC_OK && lay->sz_idx_raw[a]) rc = pc_copy_d2d(d_blob + lay->off_idx_raw[a], src->d_idx_k_raw[a],  lay->sz_idx_raw[a], st);
+            if (rc == PC_OK && lay->sz_idx_pool[a])rc = pc_copy_d2d(d_blob + lay->off_idx_pool[a],src->d_idx_k_pool[a], lay->sz_idx_pool[a], st);
+        }
+    }
+    if (lay->has_dflash) {
+        if (rc == PC_OK && lay->sz_df_k) rc = pc_copy_d2d(d_blob + lay->off_df_k, src->d_df_k_ring, lay->sz_df_k, st);
+        if (rc == PC_OK && lay->sz_df_v) rc = pc_copy_d2d(d_blob + lay->off_df_v, src->d_df_v_ring, lay->sz_df_v, st);
+    }
+    return rc;
+}
+
+static PcStatus q4_snap_pack_d2h(const Qwen4Session *src, const Q4SnapLayout *lay, void *h_blob, PcStream st) {
+    uint8_t *hb = (uint8_t *)h_blob;
+    PcStatus rc = PC_OK;
+    if (rc == PC_OK && lay->sz_gdn_state) rc = pc_download(hb + lay->off_gdn_state, src->d_gdn_state, lay->sz_gdn_state, st);
+    if (rc == PC_OK && lay->sz_gdn_conv)  rc = pc_download(hb + lay->off_gdn_conv,  src->d_gdn_conv_hist, lay->sz_gdn_conv, st);
+    if (rc == PC_OK && lay->sz_ple_conv)  rc = pc_download(hb + lay->off_ple_conv,  src->d_ple_conv_hist, lay->sz_ple_conv, st);
+    if (rc == PC_OK && lay->sz_mtp_h)     rc = pc_download(hb + lay->off_mtp_h,     src->d_mtp_h_nextn, lay->sz_mtp_h, st);
+    if (rc == PC_OK && lay->sz_pos3d)     rc = pc_download(hb + lay->off_pos3d,     src->d_cell_pos3d, lay->sz_pos3d, st);
+    if (lay->has_kv) {
+        for (int a = 0; a < lay->n_attn_all && rc == PC_OK; a++) {
+            if (lay->sz_kv_k[a])    rc = pc_download(hb + lay->off_kv_k[a],    src->d_kv_k[a],       lay->sz_kv_k[a], st);
+            if (rc == PC_OK && lay->sz_kv_v[a])    rc = pc_download(hb + lay->off_kv_v[a],    src->d_kv_v[a],       lay->sz_kv_v[a], st);
+            if (rc == PC_OK && lay->sz_idx_raw[a]) rc = pc_download(hb + lay->off_idx_raw[a], src->d_idx_k_raw[a],  lay->sz_idx_raw[a], st);
+            if (rc == PC_OK && lay->sz_idx_pool[a])rc = pc_download(hb + lay->off_idx_pool[a],src->d_idx_k_pool[a], lay->sz_idx_pool[a], st);
+        }
+    }
+    if (lay->has_dflash) {
+        if (rc == PC_OK && lay->sz_df_k) rc = pc_download(hb + lay->off_df_k, src->d_df_k_ring, lay->sz_df_k, st);
+        if (rc == PC_OK && lay->sz_df_v) rc = pc_download(hb + lay->off_df_v, src->d_df_v_ring, lay->sz_df_v, st);
+    }
+    return rc;
+}
+
+static PcStatus q4_snap_unpack_d2d(Qwen4Session *dst, const Q4SnapLayout *lay, PcBuffer d_blob,
+                                   int mtp_pos, int need_kv_upload, PcStream st) {
+    PcStatus rc = PC_OK;
+    if (rc == PC_OK && lay->sz_gdn_state) rc = pc_copy_d2d(dst->d_gdn_state,     d_blob + lay->off_gdn_state, lay->sz_gdn_state, st);
+    if (rc == PC_OK && lay->sz_gdn_conv)  rc = pc_copy_d2d(dst->d_gdn_conv_hist, d_blob + lay->off_gdn_conv,  lay->sz_gdn_conv, st);
+    if (rc == PC_OK && lay->sz_ple_conv)  rc = pc_copy_d2d(dst->d_ple_conv_hist, d_blob + lay->off_ple_conv,  lay->sz_ple_conv, st);
+    if (rc == PC_OK && lay->sz_mtp_h)     rc = pc_copy_d2d(dst->d_mtp_h_nextn,   d_blob + lay->off_mtp_h,     lay->sz_mtp_h, st);
+    if (rc == PC_OK && lay->sz_pos3d)     rc = pc_copy_d2d(dst->d_cell_pos3d,    d_blob + lay->off_pos3d,     lay->sz_pos3d, st);
+    if (rc == PC_OK && dst->mtp_loaded && mtp_pos > 0 && lay->sz_pos3d) {
+        size_t mb = (size_t)mtp_pos * 3ULL * sizeof(int32_t);
+        if (mb <= lay->sz_pos3d) rc = pc_copy_d2d(dst->d_mtp_cell_pos3d, d_blob + lay->off_pos3d, mb, st);
+    }
+    if (rc == PC_OK && need_kv_upload && lay->has_kv) {
+        for (int a = 0; a < lay->n_attn_all && rc == PC_OK; a++) {
+            if (lay->sz_kv_k[a])    rc = pc_copy_d2d(dst->d_kv_k[a],       d_blob + lay->off_kv_k[a],    lay->sz_kv_k[a], st);
+            if (rc == PC_OK && lay->sz_kv_v[a])    rc = pc_copy_d2d(dst->d_kv_v[a],       d_blob + lay->off_kv_v[a],    lay->sz_kv_v[a], st);
+            if (rc == PC_OK && lay->sz_idx_raw[a]) rc = pc_copy_d2d(dst->d_idx_k_raw[a],  d_blob + lay->off_idx_raw[a], lay->sz_idx_raw[a], st);
+            if (rc == PC_OK && lay->sz_idx_pool[a])rc = pc_copy_d2d(dst->d_idx_k_pool[a], d_blob + lay->off_idx_pool[a],lay->sz_idx_pool[a], st);
+        }
+    }
+    if (rc == PC_OK && dst->dflash_ready && lay->has_dflash) {
+        if (lay->sz_df_k) rc = pc_copy_d2d(dst->d_df_k_ring, d_blob + lay->off_df_k, lay->sz_df_k, st);
+        if (rc == PC_OK && lay->sz_df_v) rc = pc_copy_d2d(dst->d_df_v_ring, d_blob + lay->off_df_v, lay->sz_df_v, st);
+    }
+    return rc;
+}
+
+static PcStatus q4_snap_unpack_h2d(Qwen4Session *dst, const Q4SnapLayout *lay, const void *h_blob,
+                                   int mtp_pos, int need_kv_upload, PcStream st) {
+    const uint8_t *hb = (const uint8_t *)h_blob;
+    PcStatus rc = PC_OK;
+    if (rc == PC_OK && lay->sz_gdn_state) rc = pc_upload(dst->d_gdn_state,     hb + lay->off_gdn_state, lay->sz_gdn_state, st);
+    if (rc == PC_OK && lay->sz_gdn_conv)  rc = pc_upload(dst->d_gdn_conv_hist, hb + lay->off_gdn_conv,  lay->sz_gdn_conv, st);
+    if (rc == PC_OK && lay->sz_ple_conv)  rc = pc_upload(dst->d_ple_conv_hist, hb + lay->off_ple_conv,  lay->sz_ple_conv, st);
+    if (rc == PC_OK && lay->sz_mtp_h)     rc = pc_upload(dst->d_mtp_h_nextn,   hb + lay->off_mtp_h,     lay->sz_mtp_h, st);
+    if (rc == PC_OK && lay->sz_pos3d)     rc = pc_upload(dst->d_cell_pos3d,    hb + lay->off_pos3d,     lay->sz_pos3d, st);
+    if (rc == PC_OK && dst->mtp_loaded && mtp_pos > 0 && lay->sz_pos3d) {
+        size_t mb = (size_t)mtp_pos * 3ULL * sizeof(int32_t);
+        if (mb <= lay->sz_pos3d) rc = pc_upload(dst->d_mtp_cell_pos3d, hb + lay->off_pos3d, mb, st);
+    }
+    if (rc == PC_OK && need_kv_upload && lay->has_kv) {
+        for (int a = 0; a < lay->n_attn_all && rc == PC_OK; a++) {
+            if (lay->sz_kv_k[a])    rc = pc_upload(dst->d_kv_k[a],       hb + lay->off_kv_k[a],    lay->sz_kv_k[a], st);
+            if (rc == PC_OK && lay->sz_kv_v[a])    rc = pc_upload(dst->d_kv_v[a],       hb + lay->off_kv_v[a],    lay->sz_kv_v[a], st);
+            if (rc == PC_OK && lay->sz_idx_raw[a]) rc = pc_upload(dst->d_idx_k_raw[a],  hb + lay->off_idx_raw[a], lay->sz_idx_raw[a], st);
+            if (rc == PC_OK && lay->sz_idx_pool[a])rc = pc_upload(dst->d_idx_k_pool[a], hb + lay->off_idx_pool[a],lay->sz_idx_pool[a], st);
+        }
+    }
+    if (rc == PC_OK && dst->dflash_ready && lay->has_dflash) {
+        if (lay->sz_df_k) rc = pc_upload(dst->d_df_k_ring, hb + lay->off_df_k, lay->sz_df_k, st);
+        if (rc == PC_OK && lay->sz_df_v) rc = pc_upload(dst->d_df_v_ring, hb + lay->off_df_v, lay->sz_df_v, st);
+    }
+    return rc;
+}
+
+static void *q4_alloc_g2_blob(size_t bytes, int *out_tier) {
+    void *p = NULL;
+    if (pc_host_alloc(bytes, &p) == PC_OK && p) {
+        *out_tier = Q4_SNAP_TIER_G2_PINNED;
+        return p;
+    }
+    p = malloc(bytes);
+    if (p) {
+        *out_tier = Q4_SNAP_TIER_G2_HEAP;
+        return p;
+    }
+    *out_tier = Q4_SNAP_TIER_NONE;
+    return NULL;
+}
+
+static int q4_pick_tier_victim(const Qwen4Session *s, int target_tier, int protect_slot) {
+    const int n_slots = qwen4_prefix_slot_count(s);
+    int victim = -1;
+    uint64_t best_score = UINT64_MAX;
+    int best_tier = 99;
+    int best_expired = 0;
+    for (int i = 0; i < n_slots; i++) {
+        if (i == protect_slot) continue;
+        const Q4PrefixSnap *sn = &s->snaps[i];
+        if (!sn->valid) continue;
+        int match = (target_tier == Q4_SNAP_TIER_G1)
+                  ? (sn->tier == Q4_SNAP_TIER_G1)
+                  : (sn->tier == Q4_SNAP_TIER_G2_PINNED || sn->tier == Q4_SNAP_TIER_G2_HEAP);
+        if (!match) continue;
+        int exp = (sn->expires_at_ms > 0 && s->cur_now_ms >= sn->expires_at_ms) ? 1 : 0;
+        /* Weighted LRU: favor retaining high-hit-count & longer prefixes */
+        uint64_t score = sn->last_used + sn->hit_count * 4ULL + (uint64_t)(sn->pos / 16384);
+        if (victim == -1 ||
+            (exp > best_expired) ||
+            (exp == best_expired && sn->request_tier < best_tier) ||
+            (exp == best_expired && sn->request_tier == best_tier && score < best_score)) {
+            victim = i;
+            best_expired = exp;
+            best_tier = sn->request_tier;
+            best_score = score;
+        }
+    }
+    return victim;
+}
+
+static void q4_prefix_make_g2_room(Qwen4Session *s, size_t need_bytes, int protect_slot) {
+    while (s->prefix_g2_budget_bytes > 0 && s->prefix_g2_used_bytes + need_bytes > s->prefix_g2_budget_bytes) {
+        int v = q4_pick_tier_victim(s, Q4_SNAP_TIER_G2_PINNED, protect_slot);
+        if (v < 0) break;
+        q4_free_snap_s(s, &s->snaps[v], 1);
+        s->prefix_evictions++;
+    }
+}
+
+static int q4_prefix_demote_g1_slot(Qwen4Session *s, int idx) {
+    if (!s || idx < 0 || idx >= Q4_MAX_SNAPS) return 0;
+    Q4PrefixSnap *sn = &s->snaps[idx];
+    if (!sn->valid || sn->tier != Q4_SNAP_TIER_G1 || !sn->d_blob) return 0;
+    size_t nb = sn->blob_bytes;
+    int exp = (sn->expires_at_ms > 0 && s->cur_now_ms >= sn->expires_at_ms) ? 1 : 0;
+    if (exp || s->prefix_g2_budget_bytes == 0 || nb > s->prefix_g2_budget_bytes) {
+        q4_free_snap_s(s, sn, 1);
+        if (exp) s->prefix_ttl_sweeps++;
+        else s->prefix_evictions++;
+        return 1;
+    }
+    q4_prefix_make_g2_room(s, nb, idx);
+    int g2_tier = Q4_SNAP_TIER_NONE;
+    void *h_new = q4_alloc_g2_blob(nb, &g2_tier);
+    if (!h_new) {
+        q4_free_snap_s(s, sn, 1);
+        s->prefix_evictions++;
+        return 1;
+    }
+    PcStream cst = s->prefix_copy_stream ? s->prefix_copy_stream : s->stream;
+    PcStatus rc = pc_download(h_new, sn->d_blob, nb, cst);
+    if (rc == PC_OK) rc = pc_sync_stream(cst);
+    if (rc != PC_OK) {
+        psionic_secure_zero(h_new, nb);
+        if (g2_tier == Q4_SNAP_TIER_G2_PINNED) (void)pc_host_free(h_new);
+        else free(h_new);
+        q4_free_snap_s(s, sn, 1);
+        s->prefix_evictions++;
+        return 1;
+    }
+    if (s->prefix_g1_used_bytes >= nb) s->prefix_g1_used_bytes -= nb;
+    if (s->zdr_mode && nb >= 4ULL) {
+        (void)pc_fill(sn->d_blob, 0, nb / 4ULL, cst);
+        (void)pc_sync_stream(cst);
+        s->prefix_zdr_zeroings++;
+    }
+    (void)pc_free(sn->d_blob);
+    sn->d_blob = 0;
+    sn->h_blob = h_new;
+    sn->tier   = g2_tier;
+    s->prefix_g2_used_bytes += nb;
+    s->prefix_g1_demotions++;
+    return 1;
+}
+
+static void q4_prefix_make_g1_room(Qwen4Session *s, size_t need_bytes, int protect_slot) {
+    while (s->prefix_g1_budget_bytes > 0 && s->prefix_g1_used_bytes + need_bytes > s->prefix_g1_budget_bytes) {
+        int v = q4_pick_tier_victim(s, Q4_SNAP_TIER_G1, protect_slot);
+        if (v < 0) break;
+        if (!q4_prefix_demote_g1_slot(s, v)) break;
+    }
+}
 
 int qwen4_prefix_slot_count(const Qwen4Session *s) {
     if (!s) return 0;
     return (s->active_snaps > 0 && s->active_snaps <= Q4_MAX_SNAPS) ? s->active_snaps : 4;
+}
+
+void qwen4_prefix_pool_stats(const Qwen4Session *s, Qwen4PrefixPoolStats *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!s) return;
+    const int n_slots = qwen4_prefix_slot_count(s);
+    int g1_n = 0, g2_n = 0;
+    for (int i = 0; i < n_slots; i++) {
+        if (!s->snaps[i].valid) continue;
+        if (s->snaps[i].tier == Q4_SNAP_TIER_G1) g1_n++;
+        else if (s->snaps[i].tier == Q4_SNAP_TIER_G2_PINNED || s->snaps[i].tier == Q4_SNAP_TIER_G2_HEAP) g2_n++;
+    }
+    out->max_tokens         = s->prefix_max_tokens > 0 ? s->prefix_max_tokens : Q4_SNAP_KV_MAX_TOK;
+    out->active_slots       = n_slots;
+    out->g1_slots           = g1_n;
+    out->g2_slots           = g2_n;
+    out->g1_budget_mb       = (int64_t)(s->prefix_g1_budget_bytes >> 20);
+    out->g2_budget_mb       = (int64_t)(s->prefix_g2_budget_bytes >> 20);
+    out->g1_used_mb         = (int64_t)(s->prefix_g1_used_bytes >> 20);
+    out->g2_used_mb         = (int64_t)(s->prefix_g2_used_bytes >> 20);
+    out->g1_hits            = s->prefix_g1_hits;
+    out->g2_hits            = s->prefix_g2_hits;
+    out->g1_demotions       = s->prefix_g1_demotions;
+    out->g2_promotions      = s->prefix_g2_promotions;
+    out->evictions          = s->prefix_evictions;
+    out->ttl_sweeps         = s->prefix_ttl_sweeps;
+    out->zdr_zeroings       = s->prefix_zdr_zeroings;
+    out->last_g1_restore_ms = s->prefix_last_g1_ms;
+    out->last_g2_restore_ms = s->prefix_last_g2_ms;
 }
 
 void qwen4_session_set_cache_policy(Qwen4Session *s, uint64_t req_salt_id, int64_t now_ms, int64_t ttl_ms, int zdr_mode) {
@@ -8069,21 +8457,25 @@ int qwen4_prefix_sweep_expired(Qwen4Session *s, int64_t now_ms) {
         m.salt_id = sn->salt_id;
         m.expires_at_ms = sn->expires_at_ms;
         if (q4_slot_expired(m, eff_now)) {
-            q4_free_snap_ex(sn, 1);
+            q4_free_snap_s(s, sn, 1);
+            s->prefix_ttl_sweeps++;
             swept++;
         }
     }
     return swept;
 }
 
-static void q4_build_prefix_slot_views(const Qwen4Session *s,
-                                       const int32_t *req_tokens, int req_len,
-                                       coax_t_Q4PrefixSlot out_slots[Q4_MAX_SNAPS]) {
-    const int n_slots = qwen4_prefix_slot_count(s);
+static void q4_build_prefix_slot_views_ex(const Qwen4Session *cache_owner,
+                                          const Qwen4Session *live_sess,
+                                          const int32_t *req_tokens, int req_len,
+                                          coax_t_Q4PrefixSlot out_slots[Q4_MAX_SNAPS]) {
+    const int n_slots = qwen4_prefix_slot_count(cache_owner);
     const coax_rv_s32 req_rv = { req_tokens, (req_tokens && req_len > 0) ? (int64_t)req_len : 0 };
-    const coax_rv_s32 live_rv = { s->live_tokens, (s->live_tokens && s->live_len > 0) ? (int64_t)s->live_len : 0 };
+    const coax_rv_s32 live_rv = (live_sess && live_sess->live_tokens && live_sess->live_len > 0)
+        ? (coax_rv_s32){ live_sess->live_tokens, (int64_t)live_sess->live_len }
+        : (coax_rv_s32){ NULL, 0 };
     for (int i = 0; i < n_slots; i++) {
-        const Q4PrefixSnap *sn = &s->snaps[i];
+        const Q4PrefixSnap *sn = &cache_owner->snaps[i];
         coax_t_Q4PrefixSlot m;
         memset(&m, 0, sizeof(m));
         if (sn->valid && sn->pos > 0 && sn->tokens) {
@@ -8093,8 +8485,8 @@ static void q4_build_prefix_slot_views(const Qwen4Session *s,
             m.last_used = (int64_t)sn->last_used;
             m.has_logits = sn->has_logits ? 1 : 0;
             m.has_kv_backup = sn->has_kv_backup ? 1 : 0;
-            m.kv_live = (s->live_tokens && s->live_len >= sn->pos &&
-                         s->live_salt_id == sn->salt_id &&
+            m.kv_live = (live_sess && live_sess->live_tokens && live_sess->live_len >= sn->pos &&
+                         live_sess->live_salt_id == sn->salt_id &&
                          q4_common_prefix_len(live_rv, sn_rv) == (int64_t)sn->pos) ? 1 : 0;
             m.common_prefix = req_tokens ? q4_common_prefix_len(sn_rv, req_rv) : 0;
             m.salt_id = sn->salt_id;
@@ -8106,12 +8498,13 @@ static void q4_build_prefix_slot_views(const Qwen4Session *s,
 }
 
 void qwen4_prefix_preserve_resident(Qwen4Session *s) {
-    if (!s || s->pos <= 0 || !s->live_tokens || s->live_len < s->pos || s->pos > Q4_SNAP_KV_MAX_TOK) return;
+    int max_tok = (s && s->prefix_max_tokens > 0) ? s->prefix_max_tokens : Q4_SNAP_KV_MAX_TOK;
+    if (!s || s->pos <= 0 || !s->live_tokens || s->live_len < s->pos || s->pos > max_tok) return;
     (void)qwen4_prefix_sweep_expired(s, s->cur_now_ms);
     const int n_slots = qwen4_prefix_slot_count(s);
     coax_t_Q4PrefixSlot slots[Q4_MAX_SNAPS];
     _Bool live_matches[Q4_MAX_SNAPS];
-    q4_build_prefix_slot_views(s, s->live_tokens, s->pos, slots);
+    q4_build_prefix_slot_views_ex(s, s, s->live_tokens, s->pos, slots);
     for (int i = 0; i < n_slots; i++) {
         live_matches[i] = (slots[i].valid && slots[i].common_prefix == slots[i].pos) ? 1 : 0;
     }
@@ -8121,269 +8514,345 @@ void qwen4_prefix_preserve_resident(Qwen4Session *s) {
                                         s->live_salt_id, s->cur_now_ms, matches_rv)) {
         uint64_t saved_req_salt = s->cur_salt_id;
         s->cur_salt_id = s->live_salt_id;
-        qwen4_prefix_save(s, s->live_tokens, s->pos);
+        qwen4_prefix_save_from(s, s, s->live_tokens, s->pos);
         s->cur_salt_id = saved_req_salt;
     }
 }
 
-void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
-    if (!s || !tokens || n_tokens <= 0 || n_tokens != s->pos || n_tokens > s->max_ctx) return;
-    if (s->gdn_rank1_pending_a > 0 && q4_flush_gdn_rank1(s) != 0) return;
-    if (q4_flush_mtp_pending(s) != 0) return;
-    (void)qwen4_prefix_sweep_expired(s, s->cur_now_ms);
-    const Qwen4GGUFHParams *hp = &s->gguf.hp;
+void qwen4_prefix_save_from(Qwen4Session *cache_owner, Qwen4Session *src, const int32_t *tokens, int n_tokens) {
+    if (!cache_owner || !src || !tokens || n_tokens <= 0 || n_tokens != src->pos || n_tokens > src->max_ctx) return;
+    if (src->gdn_rank1_pending_a > 0 && q4_flush_gdn_rank1(src) != 0) return;
+    if (q4_flush_mtp_pending(src) != 0) return;
+    (void)qwen4_prefix_sweep_expired(cache_owner, cache_owner->cur_now_ms);
+    const Qwen4GGUFHParams *hp = &src->gguf.hp;
 
-    const int n_slots = qwen4_prefix_slot_count(s);
+    const int n_slots = qwen4_prefix_slot_count(cache_owner);
     coax_t_Q4PrefixSlot slots[Q4_MAX_SNAPS];
-    q4_build_prefix_slot_views(s, tokens, n_tokens, slots);
+    q4_build_prefix_slot_views_ex(cache_owner, (cache_owner == src) ? src : NULL, tokens, n_tokens, slots);
     const coax_rv_t_Q4PrefixSlot slots_rv = { slots, (int64_t)n_slots };
-    int64_t reserve_slots = ((int64_t)n_slots * (int64_t)s->local_kv_reserve_percent) / 100;
+    int64_t reserve_slots = ((int64_t)n_slots * (int64_t)cache_owner->local_kv_reserve_percent) / 100;
     coax_t_Q4PrefixSavePlan plan = q4_prefix_plan_save_tiered(
-        slots_rv, (int64_t)n_slots, (int64_t)n_tokens, (int64_t)s->max_ctx,
-        s->cur_salt_id, s->cur_now_ms, (int64_t)s->cur_request_tier, reserve_slots);
+        slots_rv, (int64_t)n_slots, (int64_t)n_tokens, (int64_t)src->max_ctx,
+        cache_owner->cur_salt_id, cache_owner->cur_now_ms, (int64_t)cache_owner->cur_request_tier, reserve_slots);
     if (plan.action == 0 || plan.slot < 0 || plan.slot >= n_slots) return;
     int slot = (int)plan.slot;
 
-    Q4PrefixSnap next_sn;
-    memset(&next_sn, 0, sizeof(next_sn));
+    int max_tok = (cache_owner->prefix_max_tokens > 0) ? cache_owner->prefix_max_tokens : Q4_SNAP_KV_MAX_TOK;
+    int want_kv = (plan.save_kv_backup && n_tokens <= max_tok) ? 1 : 0;
+    int want_df = src->dflash_ready ? 1 : 0;
 
-    size_t gdn_elem_b   = s->gdn_use_bf16 ? sizeof(uint16_t) : sizeof(float);
-    size_t gdn_st_elems = (size_t)s->n_recr_trunk * (size_t)hp->ssm_dt_rank *
-                          (size_t)hp->ssm_state_size * (size_t)hp->ssm_state_size;
-    size_t gdn_ch_elems = (size_t)s->n_recr_trunk * 8192ULL * 3ULL;
-    size_t ple_ch_elems = (size_t)hp->hc_dim * 9ULL;
+    Q4SnapLayout lay;
+    q4_compute_snap_layout(src, n_tokens, src->mtp_pos, want_kv, want_df, &lay);
+    size_t blob_b = lay.total_bytes;
 
-    next_sn.gdn_is_bf16   = s->gdn_use_bf16;
-    next_sn.kv_mode       = s->kv_mode;
-    next_sn.tokens        = (int32_t *)malloc((size_t)n_tokens * sizeof(int32_t));
-    next_sn.gdn_state     = gdn_st_elems ? malloc(gdn_st_elems * gdn_elem_b) : NULL;
-    next_sn.gdn_conv_hist = gdn_ch_elems ? (float *)malloc(gdn_ch_elems * sizeof(float)) : NULL;
-    next_sn.ple_conv_hist = ple_ch_elems ? (float *)malloc(ple_ch_elems * sizeof(float)) : NULL;
-    next_sn.mtp_h_nextn   = (float *)malloc((size_t)hp->hc_dim * sizeof(float));
-    next_sn.cell_pos3d    = (int32_t *)malloc((size_t)n_tokens * 3ULL * sizeof(int32_t));
-    if (s->logits_valid) {
-        next_sn.logits = (float *)malloc((size_t)hp->n_vocab * sizeof(float));
+    /* Free replaced slot first so its G1/G2 bytes are reclaimed before budget checks */
+    if (cache_owner->snaps[slot].valid) {
+        if (plan.action == 4) cache_owner->prefix_evictions++;
+        q4_free_snap_s(cache_owner, &cache_owner->snaps[slot], cache_owner->zdr_mode ? 1 : 0);
     }
 
-    next_sn.gdn_bytes_alloc    = gdn_st_elems * gdn_elem_b;
-    next_sn.conv_bytes_alloc   = gdn_ch_elems * sizeof(float);
-    next_sn.ple_bytes_alloc    = ple_ch_elems * sizeof(float);
-    next_sn.mtp_bytes_alloc    = (size_t)hp->hc_dim * sizeof(float);
-    next_sn.logits_bytes_alloc = next_sn.logits ? ((size_t)hp->n_vocab * sizeof(float)) : 0;
+    Q4PrefixSnap next_sn;
+    memset(&next_sn, 0, sizeof(next_sn));
+    next_sn.gdn_is_bf16 = src->gdn_use_bf16;
+    next_sn.kv_mode     = src->kv_mode;
+    next_sn.tokens      = (int32_t *)malloc((size_t)n_tokens * sizeof(int32_t));
+    if (!next_sn.tokens) return;
+    memcpy(next_sn.tokens, tokens, (size_t)n_tokens * sizeof(int32_t));
+    memcpy(next_sn.ple_prev, src->ple_prev, sizeof next_sn.ple_prev);
 
-    if (!next_sn.tokens || (gdn_st_elems && !next_sn.gdn_state) ||
-        (gdn_ch_elems && !next_sn.gdn_conv_hist) || !next_sn.mtp_h_nextn || !next_sn.cell_pos3d) {
-        q4_free_snap_ex(&next_sn, s->zdr_mode);
+    if (src->logits_valid) {
+        next_sn.logits = (float *)malloc((size_t)hp->n_vocab * sizeof(float));
+        if (next_sn.logits) {
+            next_sn.logits_bytes_alloc = (size_t)hp->n_vocab * sizeof(float);
+            const float *lg = qwen4_logits(src);
+            if (lg) {
+                memcpy(next_sn.logits, lg, next_sn.logits_bytes_alloc);
+                next_sn.has_logits = 1;
+            }
+        }
+    }
+
+    PcStream st = src->stream;
+    PcStatus rc = PC_MEMORY;
+
+    /* Tier 1 (G1 VRAM): fastest path (~2,977 GB/s D2D) */
+    if (cache_owner->prefix_g1_budget_bytes > 0 && blob_b <= cache_owner->prefix_g1_budget_bytes) {
+        q4_prefix_make_g1_room(cache_owner, blob_b, slot);
+        PcBuffer d_new = 0;
+        if (pc_alloc(blob_b, &d_new) == PC_OK && d_new) {
+            rc = q4_snap_pack_d2d(src, &lay, d_new, st);
+            if (rc == PC_OK) rc = pc_sync_stream(st);
+            if (rc == PC_OK) {
+                next_sn.tier       = Q4_SNAP_TIER_G1;
+                next_sn.d_blob     = d_new;
+                next_sn.blob_bytes = blob_b;
+                cache_owner->prefix_g1_used_bytes += blob_b;
+            } else {
+                if (cache_owner->zdr_mode && blob_b >= 4ULL) {
+                    (void)pc_fill(d_new, 0, blob_b / 4ULL, st);
+                    (void)pc_sync_stream(st);
+                }
+                (void)pc_free(d_new);
+            }
+        }
+    }
+
+    /* Tier 2 (G2 Pinned Host RAM): fallback when G1 disabled, oversized, or VRAM pressured */
+    if (rc != PC_OK && cache_owner->prefix_g2_budget_bytes > 0 && blob_b <= cache_owner->prefix_g2_budget_bytes) {
+        q4_prefix_make_g2_room(cache_owner, blob_b, slot);
+        int g2_tier = Q4_SNAP_TIER_NONE;
+        void *h_new = q4_alloc_g2_blob(blob_b, &g2_tier);
+        if (h_new) {
+            rc = q4_snap_pack_d2h(src, &lay, h_new, st);
+            if (rc == PC_OK) rc = pc_sync_stream(st);
+            if (rc == PC_OK) {
+                next_sn.tier       = g2_tier;
+                next_sn.h_blob     = h_new;
+                next_sn.blob_bytes = blob_b;
+                cache_owner->prefix_g2_used_bytes += blob_b;
+            } else {
+                psionic_secure_zero(h_new, blob_b);
+                if (g2_tier == Q4_SNAP_TIER_G2_PINNED) (void)pc_host_free(h_new);
+                else free(h_new);
+            }
+        }
+    }
+
+    if (rc != PC_OK) {
+        q4_free_snap_s(cache_owner, &next_sn, cache_owner->zdr_mode ? 1 : 0);
         return;
     }
 
-    memcpy(next_sn.tokens, tokens, (size_t)n_tokens * sizeof(int32_t));
-    memcpy(next_sn.ple_prev, s->ple_prev, sizeof next_sn.ple_prev);
-
-    PcStatus rc = PC_OK;
-    if (rc == PC_OK && gdn_st_elems) rc = pc_download(next_sn.gdn_state, s->d_gdn_state, gdn_st_elems * gdn_elem_b, s->stream);
-    if (rc == PC_OK && gdn_ch_elems) rc = pc_download(next_sn.gdn_conv_hist, s->d_gdn_conv_hist, gdn_ch_elems * 4, s->stream);
-    if (rc == PC_OK && ple_ch_elems && s->d_ple_conv_hist)
-        rc = pc_download(next_sn.ple_conv_hist, s->d_ple_conv_hist, ple_ch_elems * 4, s->stream);
-    if (rc == PC_OK) rc = pc_download(next_sn.mtp_h_nextn, s->d_mtp_h_nextn, (size_t)hp->hc_dim * 4, s->stream);
-    if (rc == PC_OK) rc = pc_download(next_sn.cell_pos3d, s->d_cell_pos3d, (size_t)n_tokens * 3 * 4, s->stream);
-
-    if (rc == PC_OK && plan.save_kv_backup && n_tokens <= Q4_SNAP_KV_MAX_TOK) {
-        size_t kv_elem = (size_t)hp->n_head_kv * q4_kv_head_u16s(s->kv_mode, (int)hp->key_length);
-        size_t idx_dim = (size_t)hp->indexer_key_length;
-        size_t n_pool  = (size_t)(n_tokens / 4);
-        size_t per_attn_u16 = 2ULL * (size_t)n_tokens * kv_elem + (size_t)n_tokens * idx_dim + n_pool * idx_dim;
-        size_t total_b = (size_t)s->n_attn_all * per_attn_u16 * sizeof(uint16_t);
-        next_sn.kv_backup = (uint16_t *)malloc(total_b ? total_b : 16);
-        if (next_sn.kv_backup) {
-            uint8_t *p = (uint8_t *)next_sn.kv_backup;
-            for (int a = 0; a < s->n_attn_all && rc == PC_OK; a++) {
-                int len_a = (a == s->n_attn_trunk) ? s->mtp_pos : n_tokens;
-                if (len_a < 0) len_a = 0;
-                size_t bk = (size_t)len_a * kv_elem * 2ULL;
-                size_t br = (size_t)len_a * idx_dim * 2ULL;
-                size_t bp = (size_t)(len_a / 4) * idx_dim * 2ULL;
-                if (bk) { rc = pc_download(p, s->d_kv_k[a], bk, s->stream); p += (size_t)n_tokens * kv_elem * 2ULL; }
-                if (rc == PC_OK && bk) { rc = pc_download(p, s->d_kv_v[a], bk, s->stream); p += (size_t)n_tokens * kv_elem * 2ULL; }
-                if (rc == PC_OK && br) { rc = pc_download(p, s->d_idx_k_raw[a], br, s->stream); p += (size_t)n_tokens * idx_dim * 2ULL; }
-                if (rc == PC_OK && bp) { rc = pc_download(p, s->d_idx_k_pool[a], bp, s->stream); }
-                p += n_pool * idx_dim * 2ULL;
-            }
-            if (rc == PC_OK) {
-                next_sn.has_kv_backup = 1;
-                next_sn.kv_backup_bytes = total_b;
-            }
-        }
+    next_sn.has_kv_backup   = want_kv;
+    next_sn.has_dflash_ring = want_df;
+    if (want_df) {
+        next_sn.dflash_pos     = src->dflash_pos;
+        next_sn.dflash_min_pos = src->dflash_min_pos;
     }
-
-    if (rc == PC_OK && s->dflash_ready) {
-        size_t rb = 5ULL * 2048ULL * 256ULL * sizeof(uint16_t);
-        next_sn.dflash_k_bak = (uint16_t *)malloc(rb);
-        next_sn.dflash_v_bak = (uint16_t *)malloc(rb);
-        if (next_sn.dflash_k_bak && next_sn.dflash_v_bak) {
-            rc = pc_download(next_sn.dflash_k_bak, s->d_df_k_ring, rb, s->stream);
-            if (rc == PC_OK) rc = pc_download(next_sn.dflash_v_bak, s->d_df_v_ring, rb, s->stream);
-            if (rc == PC_OK) {
-                next_sn.has_dflash_ring   = 1;
-                next_sn.dflash_pos        = s->dflash_pos;
-                next_sn.dflash_min_pos    = s->dflash_min_pos;
-                next_sn.dflash_ring_bytes = rb;
-            }
-        }
-    }
-    if (rc == PC_OK && next_sn.logits && s->logits_valid) {
-        const float *lg = qwen4_logits(s);
-        if (lg) {
-            memcpy(next_sn.logits, lg, (size_t)hp->n_vocab * sizeof(float));
-            next_sn.has_logits = 1;
-        }
-    }
-    if (rc == PC_OK) rc = pc_sync_stream(s->stream);
-    if (rc != PC_OK) { q4_free_snap_ex(&next_sn, s->zdr_mode); return; }
-
     next_sn.pos           = n_tokens;
-    next_sn.mrope_pos     = s->mrope_pos;
-    next_sn.mtp_pos       = s->mtp_pos;
-    next_sn.mtp_mrope_pos = s->mtp_mrope_pos;
-    next_sn.last_used     = ++s->snap_clock;
-    next_sn.salt_id       = s->cur_salt_id;
-    next_sn.expires_at_ms = (s->cache_ttl_ms > 0 && s->cur_now_ms > 0) ? (s->cur_now_ms + s->cache_ttl_ms) : 0;
-    next_sn.request_tier  = s->cur_request_tier;
+    next_sn.mrope_pos     = src->mrope_pos;
+    next_sn.mtp_pos       = src->mtp_pos;
+    next_sn.mtp_mrope_pos = src->mtp_mrope_pos;
+    next_sn.last_used     = ++cache_owner->snap_clock;
+    next_sn.hit_count     = 0;
+    next_sn.salt_id       = cache_owner->cur_salt_id;
+    next_sn.expires_at_ms = (cache_owner->cache_ttl_ms > 0 && cache_owner->cur_now_ms > 0)
+                          ? (cache_owner->cur_now_ms + cache_owner->cache_ttl_ms) : 0;
+    next_sn.request_tier  = cache_owner->cur_request_tier;
     next_sn.valid         = 1;
-    s->live_salt_id       = s->cur_salt_id;
+    if (cache_owner == src) cache_owner->live_salt_id = cache_owner->cur_salt_id;
 
-    q4_free_snap_ex(&s->snaps[slot], s->zdr_mode);
-    s->snaps[slot] = next_sn;
+    cache_owner->snaps[slot] = next_sn;
 }
 
-int qwen4_prefix_restore(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
-    if (!s) return 0;
-    (void)qwen4_prefix_sweep_expired(s, s->cur_now_ms);
-    if (!tokens || n_tokens <= 0) {
-        qwen4_prefix_preserve_resident(s);
-        qwen4_session_reset(s);
-        return 0;
-    }
-    const Qwen4GGUFHParams *hp = &s->gguf.hp;
+void qwen4_prefix_save(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
+    qwen4_prefix_save_from(s, s, tokens, n_tokens);
+}
 
+int qwen4_prefix_query_match(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
+    if (!s || !tokens || n_tokens <= 0) return 0;
+    (void)qwen4_prefix_sweep_expired(s, s->cur_now_ms);
     const int n_slots = qwen4_prefix_slot_count(s);
     coax_t_Q4PrefixSlot slots[Q4_MAX_SNAPS];
-    q4_build_prefix_slot_views(s, tokens, n_tokens, slots);
+    q4_build_prefix_slot_views_ex(s, NULL, tokens, n_tokens, slots);
+    const coax_rv_t_Q4PrefixSlot slots_rv = { slots, (int64_t)n_slots };
+    coax_t_Q4PrefixRestorePlan plan = q4_prefix_plan_restore_salted(
+        slots_rv, (int64_t)n_slots, (int64_t)n_tokens, 64,
+        s->cur_salt_id, s->cur_now_ms);
+    if (!plan.hit || plan.slot < 0 || plan.slot >= n_slots) return 0;
+    return (int)plan.cached_tokens;
+}
+
+int qwen4_prefix_restore_into(Qwen4Session *cache_owner, Qwen4Session *dst, const int32_t *tokens, int n_tokens) {
+    if (!cache_owner || !dst) return 0;
+    (void)qwen4_prefix_sweep_expired(cache_owner, cache_owner->cur_now_ms);
+    if (!tokens || n_tokens <= 0) {
+        if (cache_owner == dst) qwen4_prefix_preserve_resident(cache_owner);
+        qwen4_session_reset(dst);
+        return 0;
+    }
+    const Qwen4GGUFHParams *hp = &dst->gguf.hp;
+
+    const int n_slots = qwen4_prefix_slot_count(cache_owner);
+    coax_t_Q4PrefixSlot slots[Q4_MAX_SNAPS];
+    q4_build_prefix_slot_views_ex(cache_owner, (cache_owner == dst) ? dst : NULL, tokens, n_tokens, slots);
     const coax_rv_t_Q4PrefixSlot slots_rv = { slots, (int64_t)n_slots };
     coax_t_Q4PrefixRestorePlan plan = q4_prefix_plan_restore_salted(
         slots_rv, (int64_t)n_slots, (int64_t)n_tokens, 1,
-        s->cur_salt_id, s->cur_now_ms);
+        cache_owner->cur_salt_id, cache_owner->cur_now_ms);
 
     if (!plan.hit || plan.slot < 0 || plan.slot >= n_slots) {
-        if (plan.preserve_resident) qwen4_prefix_preserve_resident(s);
-        qwen4_session_reset(s);
+        if (cache_owner == dst && plan.preserve_resident) qwen4_prefix_preserve_resident(cache_owner);
+        qwen4_session_reset(dst);
         return 0;
     }
 
     int best = (int)plan.slot;
-    int need_kv_upload = plan.need_kv_upload ? 1 : 0;
-    s->snaps[best].last_used = ++s->snap_clock;
-    if (plan.preserve_resident && n_slots > 1) {
-        qwen4_prefix_preserve_resident(s);
+    int need_kv_upload = (cache_owner != dst || plan.need_kv_upload) ? 1 : 0;
+    cache_owner->snaps[best].last_used = ++cache_owner->snap_clock;
+    if (cache_owner == dst && plan.preserve_resident && n_slots > 1) {
+        qwen4_prefix_preserve_resident(cache_owner);
     }
 
-    Q4PrefixSnap *sn = &s->snaps[best];
+    Q4PrefixSnap *sn = &cache_owner->snaps[best];
     int sp = sn->pos;
-    if (need_kv_upload && (!sn->has_kv_backup || sn->kv_mode != s->kv_mode)) {
-        qwen4_session_reset(s);
+    if (need_kv_upload && (!sn->has_kv_backup || sn->kv_mode != dst->kv_mode)) {
+        qwen4_session_reset(dst);
         return 0;
     }
-    if (q4_ensure_kv_capacity(s, sp) != 0) {
-        qwen4_session_reset(s);
+    if (q4_ensure_kv_capacity(dst, sp) != 0) {
+        qwen4_session_reset(dst);
         return 0;
     }
-    size_t gdn_elem_b   = s->gdn_use_bf16 ? sizeof(uint16_t) : sizeof(float);
-    size_t gdn_st_elems = (size_t)s->n_recr_trunk * (size_t)hp->ssm_dt_rank *
-                          (size_t)hp->ssm_state_size * (size_t)hp->ssm_state_size;
-    size_t gdn_ch_elems = (size_t)s->n_recr_trunk * 8192ULL * 3ULL;
-    size_t ple_ch_elems = (size_t)hp->hc_dim * 9ULL;
+
+    Q4SnapLayout lay;
+    q4_compute_snap_layout(dst, sp, sn->mtp_pos, sn->has_kv_backup, sn->has_dflash_ring, &lay);
+    if (lay.total_bytes != sn->blob_bytes) {
+        qwen4_session_reset(dst);
+        return 0;
+    }
 
     PcStatus rc = PC_OK;
-    if (rc == PC_OK && gdn_st_elems) rc = pc_upload(s->d_gdn_state, sn->gdn_state, gdn_st_elems * gdn_elem_b, s->stream);
-    if (rc == PC_OK && gdn_ch_elems) rc = pc_upload(s->d_gdn_conv_hist, sn->gdn_conv_hist, gdn_ch_elems * 4, s->stream);
-    if (rc == PC_OK && ple_ch_elems && s->d_ple_conv_hist)
-        rc = pc_upload(s->d_ple_conv_hist, sn->ple_conv_hist, ple_ch_elems * 4, s->stream);
-    if (rc == PC_OK) rc = pc_upload(s->d_mtp_h_nextn, sn->mtp_h_nextn, (size_t)hp->hc_dim * 4, s->stream);
-    if (rc == PC_OK) rc = pc_upload(s->d_cell_pos3d, sn->cell_pos3d, (size_t)sp * 3 * 4, s->stream);
-    if (rc == PC_OK && s->mtp_loaded && sn->mtp_pos > 0) {
-        rc = pc_upload(s->d_mtp_cell_pos3d, sn->cell_pos3d, (size_t)sn->mtp_pos * 3 * 4, s->stream);
-    }
-    if (rc == PC_OK && s->dflash_ready && sn->has_dflash_ring && sn->dflash_k_bak && sn->dflash_v_bak) {
-        size_t rb = 5ULL * 2048ULL * 256ULL * sizeof(uint16_t);
-        rc = pc_upload(s->d_df_k_ring, sn->dflash_k_bak, rb, s->stream);
-        if (rc == PC_OK) rc = pc_upload(s->d_df_v_ring, sn->dflash_v_bak, rb, s->stream);
+    if (sn->tier == Q4_SNAP_TIER_G1 && sn->d_blob) {
+        double t0 = pc_seconds();
+        rc = q4_snap_unpack_d2d(dst, &lay, sn->d_blob, sn->mtp_pos, need_kv_upload, dst->stream);
+        if (rc == PC_OK) rc = pc_sync_stream(dst->stream);
+        if (rc == PC_OK) {
+            cache_owner->prefix_last_g1_ms = (pc_seconds() - t0) * 1000.0;
+            cache_owner->prefix_g1_hits++;
+            sn->hit_count++;
+        }
+    } else if ((sn->tier == Q4_SNAP_TIER_G2_PINNED || sn->tier == Q4_SNAP_TIER_G2_HEAP) && sn->h_blob) {
+        PcStream cst = cache_owner->prefix_copy_stream ? cache_owner->prefix_copy_stream : dst->stream;
+        double t0 = pc_seconds();
+        int promoted_fast = 0;
+
+        /* Fast path: when G1 already has room, 1 contiguous H2D DMA promotes G2 -> G1 and D2D scatters to dst! */
+        if (cache_owner->prefix_g1_budget_bytes > 0 &&
+            cache_owner->prefix_g1_used_bytes + sn->blob_bytes <= cache_owner->prefix_g1_budget_bytes) {
+            PcBuffer d_new = 0;
+            if (pc_alloc(sn->blob_bytes, &d_new) == PC_OK && d_new) {
+                rc = pc_upload(d_new, sn->h_blob, sn->blob_bytes, cst);
+                if (rc == PC_OK && cst != dst->stream && cache_owner->prefix_copy_ev) {
+                    rc = pc_record(cache_owner->prefix_copy_ev, cst);
+                    if (rc == PC_OK) rc = pc_wait(dst->stream, cache_owner->prefix_copy_ev);
+                }
+                if (rc == PC_OK) rc = q4_snap_unpack_d2d(dst, &lay, d_new, sn->mtp_pos, need_kv_upload, dst->stream);
+                if (rc == PC_OK) rc = pc_sync_stream(dst->stream);
+                if (rc == PC_OK) {
+                    cache_owner->prefix_last_g2_ms = (pc_seconds() - t0) * 1000.0;
+                    if (cache_owner->prefix_g2_used_bytes >= sn->blob_bytes) cache_owner->prefix_g2_used_bytes -= sn->blob_bytes;
+                    if (cache_owner->zdr_mode) {
+                        psionic_secure_zero(sn->h_blob, sn->blob_bytes);
+                        cache_owner->prefix_zdr_zeroings++;
+                    }
+                    if (sn->tier == Q4_SNAP_TIER_G2_PINNED) (void)pc_host_free(sn->h_blob);
+                    else free(sn->h_blob);
+                    sn->h_blob = NULL;
+                    sn->d_blob = d_new;
+                    sn->tier   = Q4_SNAP_TIER_G1;
+                    cache_owner->prefix_g1_used_bytes += sn->blob_bytes;
+                    cache_owner->prefix_g2_promotions++;
+                    promoted_fast = 1;
+                } else {
+                    (void)pc_free(d_new);
+                }
+            }
+        }
+
+        if (!promoted_fast) {
+            rc = q4_snap_unpack_h2d(dst, &lay, sn->h_blob, sn->mtp_pos, need_kv_upload, cst);
+            if (rc == PC_OK && cst != dst->stream && cache_owner->prefix_copy_ev) {
+                rc = pc_record(cache_owner->prefix_copy_ev, cst);
+                if (rc == PC_OK) rc = pc_wait(dst->stream, cache_owner->prefix_copy_ev);
+            }
+            if (rc == PC_OK) rc = pc_sync_stream(dst->stream);
+            if (rc == PC_OK) {
+                cache_owner->prefix_last_g2_ms = (pc_seconds() - t0) * 1000.0;
+                /* Promote G2 -> G1 via fast D2D from dst after demoting cold G1 victim */
+                if (cache_owner->prefix_g1_budget_bytes > 0 && sn->blob_bytes <= cache_owner->prefix_g1_budget_bytes) {
+                    q4_prefix_make_g1_room(cache_owner, sn->blob_bytes, best);
+                    PcBuffer d_new = 0;
+                    if (pc_alloc(sn->blob_bytes, &d_new) == PC_OK && d_new) {
+                        if (q4_snap_pack_d2d(dst, &lay, d_new, dst->stream) == PC_OK &&
+                            pc_sync_stream(dst->stream) == PC_OK) {
+                            if (cache_owner->prefix_g2_used_bytes >= sn->blob_bytes) cache_owner->prefix_g2_used_bytes -= sn->blob_bytes;
+                            if (cache_owner->zdr_mode) {
+                                psionic_secure_zero(sn->h_blob, sn->blob_bytes);
+                                cache_owner->prefix_zdr_zeroings++;
+                            }
+                            if (sn->tier == Q4_SNAP_TIER_G2_PINNED) (void)pc_host_free(sn->h_blob);
+                            else free(sn->h_blob);
+                            sn->h_blob = NULL;
+                            sn->d_blob = d_new;
+                            sn->tier   = Q4_SNAP_TIER_G1;
+                            cache_owner->prefix_g1_used_bytes += sn->blob_bytes;
+                            cache_owner->prefix_g2_promotions++;
+                        } else {
+                            (void)pc_free(d_new);
+                        }
+                    }
+                }
+            }
+        }
+        if (rc == PC_OK) {
+            cache_owner->prefix_g2_hits++;
+            sn->hit_count++;
+        }
+    } else {
+        rc = PC_ARGUMENT;
     }
 
-    if (rc == PC_OK && need_kv_upload && sn->has_kv_backup) {
-        size_t kv_elem = (size_t)hp->n_head_kv * q4_kv_head_u16s(s->kv_mode, (int)hp->key_length);
-        size_t idx_dim = (size_t)hp->indexer_key_length;
-        size_t n_pool  = (size_t)(sp / 4);
-        const uint8_t *p = (const uint8_t *)sn->kv_backup;
-        for (int a = 0; a < s->n_attn_all && rc == PC_OK; a++) {
-            int len_a = (a == s->n_attn_trunk) ? sn->mtp_pos : sp;
-            if (len_a < 0) len_a = 0;
-            size_t bk = (size_t)len_a * kv_elem * 2ULL;
-            size_t br = (size_t)len_a * idx_dim * 2ULL;
-            size_t bp = (size_t)(len_a / 4) * idx_dim * 2ULL;
-            if (bk) { rc = pc_upload(s->d_kv_k[a], p, bk, s->stream); p += (size_t)sp * kv_elem * 2ULL; }
-            if (rc == PC_OK && bk) { rc = pc_upload(s->d_kv_v[a], p, bk, s->stream); p += (size_t)sp * kv_elem * 2ULL; }
-            if (rc == PC_OK && br) { rc = pc_upload(s->d_idx_k_raw[a], p, br, s->stream); p += (size_t)sp * idx_dim * 2ULL; }
-            if (rc == PC_OK && bp) { rc = pc_upload(s->d_idx_k_pool[a], p, bp, s->stream); }
-            p += n_pool * idx_dim * 2ULL;
-        }
-    }
-    if (rc == PC_OK) rc = pc_sync_stream(s->stream);
     if (rc != PC_OK) {
-        qwen4_session_reset(s);
+        qwen4_session_reset(dst);
         return 0;
     }
 
-    memcpy(s->ple_prev, sn->ple_prev, sizeof s->ple_prev);
-    if (s->live_tokens) {
-        memcpy(s->live_tokens, sn->tokens, (size_t)sp * sizeof(int32_t));
-        s->live_len = sp;
+    memcpy(dst->ple_prev, sn->ple_prev, sizeof dst->ple_prev);
+    if (dst->live_tokens) {
+        memcpy(dst->live_tokens, sn->tokens, (size_t)sp * sizeof(int32_t));
+        dst->live_len = sp;
     }
-    if (s->dflash_ready) {
-        q4_df_reset_supplement(s);
-        if (sn->tokens) q4_df_note_tokens(s, sn->tokens, sp);
-        if (sn->has_dflash_ring && sn->dflash_k_bak && sn->dflash_v_bak) {
-            s->dflash_pos     = sn->dflash_pos;
-            s->dflash_min_pos = sn->dflash_min_pos;
+    if (dst->dflash_ready) {
+        q4_df_reset_supplement(dst);
+        if (sn->tokens) q4_df_note_tokens(dst, sn->tokens, sp);
+        if (sn->has_dflash_ring) {
+            dst->dflash_pos     = sn->dflash_pos;
+            dst->dflash_min_pos = sn->dflash_min_pos;
         } else {
-            s->dflash_pos     = sp;
-            s->dflash_min_pos = sp;
+            dst->dflash_pos     = sp;
+            dst->dflash_min_pos = sp;
         }
     }
-    s->pos                 = sp;
-    s->mrope_pos           = sn->mrope_pos;
-    s->mtp_pos             = sn->mtp_pos;
-    s->mtp_mrope_pos       = sn->mtp_mrope_pos;
-    s->mtp_pend_a          = 0;
-    s->gdn_rank1_pending_a = 0;
-    s->pend_moe_comb.active = 0;
-    s->x_q8_ready_buf      = 0;
-    s->suffix_cooldown     = 0;
-    s->live_salt_id        = sn->salt_id;
-    sn->last_used          = ++s->snap_clock;
+    dst->pos                 = sp;
+    dst->mrope_pos           = sn->mrope_pos;
+    dst->mtp_pos             = sn->mtp_pos;
+    dst->mtp_mrope_pos       = sn->mtp_mrope_pos;
+    dst->mtp_pend_a          = 0;
+    dst->gdn_rank1_pending_a = 0;
+    dst->pend_moe_comb.active = 0;
+    dst->x_q8_ready_buf      = 0;
+    dst->suffix_cooldown     = 0;
+    dst->live_salt_id        = sn->salt_id;
+    sn->last_used            = ++cache_owner->snap_clock;
 
     if (sp == n_tokens && sn->has_logits && sn->logits) {
-        memcpy(s->h_logits, sn->logits, (size_t)hp->n_vocab * sizeof(float));
-        pc_upload(s->d_logits, sn->logits, (size_t)hp->n_vocab * sizeof(float), s->stream);
-        pc_sync_stream(s->stream);
-        s->logits_valid  = 1;
-        s->logits_synced = 1;
-        s->logits_slot   = 0;
+        memcpy(dst->h_logits, sn->logits, (size_t)hp->n_vocab * sizeof(float));
+        pc_upload(dst->d_logits, sn->logits, (size_t)hp->n_vocab * sizeof(float), dst->stream);
+        pc_sync_stream(dst->stream);
+        dst->logits_valid  = 1;
+        dst->logits_synced = 1;
+        dst->logits_slot   = 0;
     } else {
-        s->logits_valid  = 0;
-        s->logits_synced = 0;
-        s->logits_slot   = 0;
+        dst->logits_valid  = 0;
+        dst->logits_synced = 0;
+        dst->logits_slot   = 0;
     }
     return sp;
+}
+
+int qwen4_prefix_restore(Qwen4Session *s, const int32_t *tokens, int n_tokens) {
+    return qwen4_prefix_restore_into(s, s, tokens, n_tokens);
 }
 
 /* ---- Disk-Backed Prefix Snapshot Serialization & Workspace Drafter Override ---- */
@@ -9025,6 +9494,10 @@ int qwen4_session_open_slot(Qwen4Session *primary, int slot_max_ctx,
     sl->d_cell_pos3d = 0;
     sl->d_mtp_cell_pos3d = 0;
     sl->active_snaps = 0;
+    sl->prefix_g1_used_bytes = 0;
+    sl->prefix_g2_used_bytes = 0;
+    sl->prefix_copy_stream = NULL;
+    sl->prefix_copy_ev = NULL;
     sl->prefill_progress_cb = NULL;
     sl->prefill_progress_ctx = NULL;
     memset(sl->snaps, 0, sizeof(sl->snaps));
@@ -12144,7 +12617,7 @@ void qwen4_session_unload_lora(Qwen4Session *s) {
     s->active_lora_path[0] = '\0';
     s->active_lora_scale = 0.0f;
     if (had_lora) {
-        for (int i = 0; i < Q4_MAX_SNAPS; i++) q4_free_snap(&s->snaps[i]);
+        for (int i = 0; i < Q4_MAX_SNAPS; i++) q4_free_snap_s(s, &s->snaps[i], 1);
         qwen4_session_reset(s);
     }
 }
@@ -12313,7 +12786,7 @@ int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *
         const char *sl = strrchr(lora_path, '/');
         snprintf(s->active_lora_id, sizeof(s->active_lora_id), "%s", sl ? (sl + 1) : lora_path);
     }
-    for (int i = 0; i < Q4_MAX_SNAPS; i++) q4_free_snap(&s->snaps[i]);
+    for (int i = 0; i < Q4_MAX_SNAPS; i++) q4_free_snap_s(s, &s->snaps[i], 1);
     qwen4_session_reset(s);
     qwen4_lora_free(&ad);
     return 0;

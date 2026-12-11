@@ -184,6 +184,17 @@ bool ps_batch_plan_prefix_fork(PsBatchScheduler *sched, PsBatchForkPlan *out_for
 /* Worker-side: advance filled cursor to shared_len (>=64) on a request after prefix restore/fork. */
 int ps_batch_advance_prefix(PsBatchScheduler *sched, int64_t req_id, int shared_len);
 
+typedef struct {
+    int64_t        req_id;
+    const int32_t *prompt_ptr;
+    int            prompt_len;
+    uint64_t       salt_id;
+    void          *user_ctx;
+} PsBatchUnfilledItem;
+
+/* Worker-side: list queued/unfilled requests (filled == 0) so server can query prefix cache before stepping. */
+int ps_batch_list_unfilled_queued(PsBatchScheduler *sched, PsBatchUnfilledItem *out, int cap);
+
 /* Worker-side: record cached_tokens count reported back on PsBatchEvent for req_id. */
 void ps_batch_set_cached_tokens(PsBatchScheduler *sched, int64_t req_id, int cached_tokens);
 

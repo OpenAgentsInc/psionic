@@ -98,6 +98,7 @@ static struct {
     CUresult (*cuMemFreeHost)(void *);
     CUresult (*cuMemcpyHtoDAsync)(PcBuffer, const void *, size_t, PcStream);
     CUresult (*cuMemcpyDtoHAsync)(void *, PcBuffer, size_t, PcStream);
+    CUresult (*cuMemcpyDtoDAsync)(PcBuffer, PcBuffer, size_t, PcStream);
     CUresult (*cuMemsetD32Async)(PcBuffer, unsigned, size_t, PcStream);
     CUresult (*cuStreamCreate)(PcStream *, unsigned);
     CUresult (*cuStreamSynchronize)(PcStream);
@@ -185,6 +186,7 @@ static int load_cuda(void) {
     LOAD(g.cuda, cuMemFreeHost, "cuMemFreeHost");
     LOAD(g.cuda, cuMemcpyHtoDAsync, "cuMemcpyHtoDAsync_v2");
     LOAD(g.cuda, cuMemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2");
+    LOAD(g.cuda, cuMemcpyDtoDAsync, "cuMemcpyDtoDAsync_v2");
     LOAD(g.cuda, cuMemsetD32Async, "cuMemsetD32Async");
     LOAD(g.cuda, cuStreamCreate, "cuStreamCreate");
     LOAD(g.cuda, cuStreamSynchronize, "cuStreamSynchronize");
@@ -887,6 +889,12 @@ PcStatus pc_download(void *dst, PcBuffer src, size_t bytes, PcStream stream) {
     if (!g.ready) return PC_ABSENT;
     pc_ensure_ctx();
     return check(g.cuMemcpyDtoHAsync(dst, src, bytes, stream), "cuMemcpyDtoHAsync");
+}
+PcStatus pc_copy_d2d(PcBuffer dst, PcBuffer src, size_t bytes, PcStream stream) {
+    if (!g.ready) return PC_ABSENT;
+    if (bytes == 0) return PC_OK;
+    pc_ensure_ctx();
+    return check(g.cuMemcpyDtoDAsync(dst, src, bytes, stream), "cuMemcpyDtoDAsync");
 }
 PcStatus pc_fill(PcBuffer dst, uint32_t value, size_t words, PcStream stream) {
     if (!g.ready) return PC_ABSENT;

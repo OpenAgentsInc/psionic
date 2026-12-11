@@ -9,8 +9,8 @@
 #authority;
 
 Q4_LRU_DEFAULT_SLOTS  :: 4;
-Q4_LRU_MAX_SLOTS      :: 8;
-Q4_SNAP_KV_MAX_TOKENS :: 32768;
+Q4_LRU_MAX_SLOTS      :: 64;
+Q4_SNAP_KV_MAX_TOKENS :: 262144;
 
 Q4_LRU_ACT_REFUSE     :: 0;
 Q4_LRU_ACT_EXACT      :: 1;
@@ -249,9 +249,9 @@ q4_prefix_plan_restore :: (
 // #test and #forall authority checks
 // ---------------------------------------------------------------------------
 
-#forall "slot count clamping maps non-positive to default 4, 1..8 to identity, and >8 to 8" r: -4..<14 {
+#forall "slot count clamping maps non-positive to default 4, 1..64 to identity, and >64 to 64" r: -4..<72 {
   got := q4_clamp_prefix_slots(r);
-  want := ifx r <= 0 then 4 else (ifx r > 8 then 8 else r);
+  want := ifx r <= 0 then 4 else (ifx r > 64 then 64 else r);
   #assert got == want;
 }
 
@@ -269,18 +269,18 @@ q4_prefix_plan_restore :: (
   #assert q4_common_prefix_len(a[..], a[..]) == 5;
 }
 
-#test "resident backup guard checks 1..32768 bounds, 1-slot slice, and backed-up live match" {
+#test "resident backup guard checks 1..262144 bounds, 1-slot slice, and backed-up live match" {
   slots: [4] Q4PrefixSlot;
   slots[0] = Q4PrefixSlot.{valid = true, pos = 24000, has_kv_backup = true};
-  slots[1] = Q4PrefixSlot.{valid = true, pos = 32768, has_kv_backup = false};
-  slots[2] = Q4PrefixSlot.{valid = false, pos = 32768, has_kv_backup = true};
-  slots[3] = Q4PrefixSlot.{valid = true, pos = 32768, has_kv_backup = true};
+  slots[1] = Q4PrefixSlot.{valid = true, pos = 262144, has_kv_backup = false};
+  slots[2] = Q4PrefixSlot.{valid = false, pos = 262144, has_kv_backup = true};
+  slots[3] = Q4PrefixSlot.{valid = true, pos = 262144, has_kv_backup = true};
   m_all := [4] bool.[true, true, true, true];
   m_false := [4] bool.[false, true, true, false];
 
   #assert !q4_resident_needs_backup(slots[..], 4, 0, m_all[..]);
   #assert !q4_resident_needs_backup(slots[..], 4, -1, m_all[..]);
-  #assert !q4_resident_needs_backup(slots[..], 4, 32769, m_all[..]);
+  #assert !q4_resident_needs_backup(slots[..], 4, 262145, m_all[..]);
   #assert !q4_resident_needs_backup(slots[..], 0, 100, m_all[..]);
   #assert !q4_resident_needs_backup(slots[..], -1, 100, m_all[..]);
   #assert !q4_resident_needs_backup(slots[0..<0], 4, 100, m_all[..]);
@@ -293,14 +293,14 @@ q4_prefix_plan_restore :: (
   // Pos 24000 is already backed up in slot 0 when m_all[0] is true, but needs backup if m_false[0] is false!
   #assert !q4_resident_needs_backup(slots[..], 4, 24000, m_all[..]);
   #assert q4_resident_needs_backup(slots[..], 4, 24000, m_false[..]);
-  // Pos 32768 (upper boundary): slot 1 lacks kv_backup, slot 2 invalid, slot 3 valid+backed!
-  #assert q4_resident_needs_backup(slots[..], 3, 32768, m_all[..]);
-  #assert !q4_resident_needs_backup(slots[..], 4, 32768, m_all[..]);
-  #assert q4_resident_needs_backup(slots[..], 4, 32768, m_all[0..<3]);
+  // Pos 262144 (upper boundary): slot 1 lacks kv_backup, slot 2 invalid, slot 3 valid+backed!
+  #assert q4_resident_needs_backup(slots[..], 3, 262144, m_all[..]);
+  #assert !q4_resident_needs_backup(slots[..], 4, 262144, m_all[..]);
+  #assert q4_resident_needs_backup(slots[..], 4, 262144, m_all[0..<3]);
 }
 
-#test "save planner enforces refusals, 32768 KV cliff, exact match at slot 0, pos=1 coalescing, empty fill, and slot-0 LRU eviction" {
-  slots: [9] Q4PrefixSlot;
+#test "save planner enforces refusals, 262144 KV cliff, exact match at slot 0, pos=1 coalescing, empty fill, and slot-0 LRU eviction" {
+  slots: [65] Q4PrefixSlot;
 
   // Refusals check all fields (action, slot, save_kv_backup)
   r0 := q4_prefix_plan_save(slots[..], 4, 0, 4096);
@@ -315,10 +315,10 @@ q4_prefix_plan_restore :: (
   p_one := q4_prefix_plan_save(slots[0..<1], 1, 1, 65536);
   #assert p_one.action == Q4_LRU_ACT_EMPTY && p_one.slot == 0 && p_one.save_kv_backup;
 
-  // Exact 32768 vs 32769 save_kv_backup boundary + n_tokens == max_ctx
-  p1 := q4_prefix_plan_save(slots[..], 4, 32768, 32768);
+  // Exact 262144 vs 262145 save_kv_backup boundary + n_tokens == max_ctx
+  p1 := q4_prefix_plan_save(slots[..], 4, 262144, 262144);
   #assert p1.action == Q4_LRU_ACT_EMPTY && p1.slot == 0 && p1.save_kv_backup;
-  p2 := q4_prefix_plan_save(slots[..], 4, 32769, 65536);
+  p2 := q4_prefix_plan_save(slots[..], 4, 262145, 524288);
   #assert p2.action == Q4_LRU_ACT_EMPTY && p2.slot == 0 && !p2.save_kv_backup;
 
   // Invalid slot with matching pos/common_prefix must NOT return ACT_EXACT!
@@ -383,16 +383,16 @@ q4_prefix_plan_restore :: (
   slots[3].last_used = 2;
   #assert q4_prefix_plan_save(slots[..], 3, 300, 4096).slot == 1;
   #assert q4_prefix_plan_save(slots[..], 4, 300, 4096).slot == 3;
-  for k: 4..<8 {
+  for k: 4..<64 {
     slots[k] = Q4PrefixSlot.{valid = true, pos = 900, last_used = 50 + k, common_prefix = 0};
   }
-  slots[8] = Q4PrefixSlot.{valid = false};
-  #assert q4_prefix_plan_save(slots[..], 9, 300, 4096).action == Q4_LRU_ACT_EVICT_LRU;
-  #assert q4_prefix_plan_save(slots[0..<2], 8, 300, 4096).slot == 1;
+  slots[64] = Q4PrefixSlot.{valid = false};
+  #assert q4_prefix_plan_save(slots[..], 65, 300, 4096).action == Q4_LRU_ACT_EVICT_LRU;
+  #assert q4_prefix_plan_save(slots[0..<2], 64, 300, 4096).slot == 1;
 }
 
 #test "restore planner enforces min_prefix_match, logits-on-exact-len, kv availability, and longest match" {
-  slots: [9] Q4PrefixSlot;
+  slots: [65] Q4PrefixSlot;
 
   m0 := q4_prefix_plan_restore(slots[..], 4, 0, 1);
   #assert !m0.hit && m0.slot == -1 && m0.cached_tokens == 0 && !m0.need_kv_upload && m0.preserve_resident;
@@ -425,8 +425,8 @@ q4_prefix_plan_restore :: (
   #assert q4_prefix_plan_restore(slots[..], 4, 20500, 1).slot == 0;
   #assert q4_prefix_plan_restore(slots[0..<1], 1, 20500, 1).slot == 0;
   #assert !q4_prefix_plan_restore(slots[0..<1], 0, 20500, 1).hit;
-  slots[8] = Q4PrefixSlot.{valid = true, pos = 20400, last_used = 999, has_logits = true, has_kv_backup = true, kv_live = true, common_prefix = 20400};
-  #assert q4_prefix_plan_restore(slots[..], 9, 20500, 1).slot == 0;
+  slots[64] = Q4PrefixSlot.{valid = true, pos = 20400, last_used = 999, has_logits = true, has_kv_backup = true, kv_live = true, common_prefix = 20400};
+  #assert q4_prefix_plan_restore(slots[..], 65, 20500, 1).slot == 0;
 }
 
 #forall "interleaved main coding turn + 2 side calls never evicts main slot under 4-slot coalescing LRU" ext: 1..<16 {

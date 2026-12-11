@@ -21,7 +21,7 @@
 
 /* ---- Deterministic Mock Qwen4Session with Canary GPU/Recurrent/KV/Scratch Buffers ---- */
 
-#define MOCK_MAX_SNAPS    8
+#define MOCK_MAX_SNAPS    64
 #define MOCK_GDN_SSM_N    256
 #define MOCK_GDN_CONV_N   128
 #define MOCK_PLE_CONV_N   128

@@ -610,6 +610,29 @@ bool ps_batch_plan_prefix_fork(PsBatchScheduler *s, PsBatchForkPlan *out_fork) {
     return true;
 }
 
+int ps_batch_list_unfilled_queued(PsBatchScheduler *s, PsBatchUnfilledItem *out, int cap) {
+    if (!s || !out || cap <= 0) return 0;
+    bs_lock(s);
+    int n = 0;
+    if (!s->shutdown_flag) {
+        for (int p = 0; p < PS_BATCH_MAX_POOL && n < cap; p++) {
+            if ((s->cb.phase.e[p] == COAX_CbSlotPhase_queued ||
+                 s->cb.phase.e[p] == COAX_CbSlotPhase_running) &&
+                s->by_pool[p] && s->cb.filled.e[p] == 0) {
+                PsBatchTicket *t = s->by_pool[p];
+                out[n].req_id     = t->req_id;
+                out[n].prompt_ptr = t->hist_tokens;
+                out[n].prompt_len = t->prompt_len;
+                out[n].salt_id    = t->salt_id;
+                out[n].user_ctx   = t->user_ctx;
+                n++;
+            }
+        }
+    }
+    bs_unlock(s);
+    return n;
+}
+
 int ps_batch_advance_prefix(PsBatchScheduler *s, int64_t req_id, int shared_len) {
     if (!s || req_id < 1 || shared_len < 64) return -1;
     bs_lock(s);
