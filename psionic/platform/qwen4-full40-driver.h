@@ -7,9 +7,12 @@
 #define PSIONIC_QWEN4_FULL40_DRIVER_H
 
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <unistd.h>
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -66,7 +69,10 @@ struct Full40Opts {
     double lambda_think_kl = 6.0;
     double ipo_tau_c = -1.0; /* >= 0.0 with ipo_tau_r > 0.0 enables Split-Margin IPO */
     double ipo_tau_r = -1.0;
-    double think_reject_tau = 0.0; /* > 0.0: bounded refusal-thought suppression on rejected <think>[+8..min(r_te,+56)) */
+    double think_reject_tau = 0.0; /* > 0.0: bounded refusal-thought suppression on rejected <think>[+8..min(r_te,+think_reject_window)) */
+    int think_reject_window = 56;
+    int prune_outer_after_step = 0; /* > 0: prune layers outside [layer_min,layer_max] to exact 0 after step N */
+    double max_site_rel_delta = 0.0; /* > 0.0: Frobenius rel-delta cap per LoRA site at 1.0x scale */
     double weight_decay = 0.01;
     int layer_min = 0;  /* Inclusive surgical layer range [layer_min, layer_max] */
     int layer_max = 39;
@@ -82,6 +88,10 @@ struct Full40Opts {
     std::string nullspace_out_path;
     std::string nullspace_in_path;
     std::string peft_out_dir;
+    std::string resume_state_path;
+    std::string ref_cache_path;
+    const volatile sig_atomic_t *preempt_sig_ptr = nullptr;
+    int64_t raise_sigterm_at_step = 0;
     std::string tag = "psionic_full40_v1";
 };
 
@@ -1296,105 +1306,207 @@ static int run_full40_surgical_tpu(
     if (!upload_all_loras()) return 1;
     fprintf(stderr, "[full40] Step-0 nullspace projection max||A U||_F = %.2e\n", init_ns_res);
 
-    /* ---- Pre-cache frozen-base reference log-probs & Top-K distributions ---- */
-    fprintf(stderr, "[full40] Caching frozen-base 40-layer log-probs & Top-%d KL targets...\n", K);
-    auto normalize_topk = [&](const std::vector<float> &lps, std::vector<float> &probs) {
-        probs.resize(lps.size());
-        for (int t = 0; t < T; t++) {
-            float mx = -1e30f;
-            for (int k = 0; k < K; k++) mx = std::max(mx, lps[(size_t)t * K + k]);
-            double s = 0.0;
-            for (int k = 0; k < K; k++) { probs[(size_t)t * K + k] = expf(lps[(size_t)t * K + k] - mx); s += probs[(size_t)t * K + k]; }
-            float inv = (s > 1e-12) ? (float)(1.0 / s) : (1.0f / (float)K);
-            for (int k = 0; k < K; k++) probs[(size_t)t * K + k] *= inv;
-        }
-    };
-
+    /* ---- Pre-cache (or load cached) frozen-base reference log-probs & Top-K distributions ---- */
     std::vector<SurgicalPairEx> valid_pairs;
-    for (size_t i = 0; i < pairs.size(); i++) {
-        SurgicalPairEx ex = pairs[i];
-        ex.c_seq = ex.prompt_ids;
-        ex.c_seq.insert(ex.c_seq.end(), ex.chosen_ids.begin(), ex.chosen_ids.end());
-        if ((int)ex.c_seq.size() > T) ex.c_seq.resize(T);
-        ex.r_seq = ex.prompt_ids;
-        ex.r_seq.insert(ex.r_seq.end(), ex.rejected_ids.begin(), ex.rejected_ids.end());
-        if ((int)ex.r_seq.size() > T) ex.r_seq.resize(T);
-        int plen = (int)ex.prompt_ids.size();
-        int awin = (ex.ans_window > 0) ? ex.ans_window : fopt.ans_window;
-        ex.c_tstart = (ex.think_start > 0) ? ex.think_start : plen;
-        ex.c_tend = (ex.think_end > ex.c_tstart) ? std::min(ex.think_end, (int)ex.c_seq.size() - 1) : ex.c_tstart;
-        ex.c_astart = (ex.ans_start >= plen) ? ex.ans_start : plen;
-        ex.c_aend = std::min((int)ex.c_seq.size(), ex.c_astart + awin);
-        ex.r_astart = plen;
-        int r_te_abs = -1;
-        /* Skip past </think> (248069) in rejected if present */
-        for (int t = plen; t < (int)ex.r_seq.size(); t++) {
-            if (ex.r_seq[t] == 248069) { r_te_abs = t; ex.r_astart = t + 1; break; }
-        }
-        ex.r_aend = std::min((int)ex.r_seq.size(), ex.r_astart + awin);
-        if (r_te_abs > plen + 16) {
-            ex.r_tstart = plen + 8;
-            ex.r_tend = r_te_abs;
-        } else {
-            ex.r_tstart = 0; ex.r_tend = 0;
-        }
-        if (ex.c_aend - ex.c_astart < 4 || ex.r_aend - ex.r_astart < 4) continue;
+    std::vector<SurgicalCtrlEx> valid_ctrls;
+    bool loaded_ref_cache = false;
+    const uint64_t REF_MAGIC = 0x5134463430524546ULL;
 
-        /* Chosen base forward */
-        std::vector<int32_t> c_tgts(T, 0);
-        for (int t = 0; t + 1 < (int)ex.c_seq.size(); t++) c_tgts[t] = ex.c_seq[t + 1];
-        PtReplicatedBuffer b_x0{}, b_ple{}, b_po{}, b_fin{};
-        std::vector<LayerSavedActs> acts;
-        std::vector<float> c_lp, c_tlps;
-        if (!build_inputs(ex.c_seq, b_x0, b_ple)) return 1;
-        if (!forward_40_layers(b_x0, b_ple, 0.0f, false, acts, b_po, b_fin)) return 1;
-        if (!run_head_fwd(b_fin, c_tgts, c_lp, ex.c_kl_ids, c_tlps)) return 1;
-        acts[39].destroy_owned(); pt_replicated_destroy(&b_x0); pt_replicated_destroy(&b_ple); pt_replicated_destroy(&b_po);
-        normalize_topk(c_tlps, ex.c_kl_probs);
-        double sc = 0.0;
-        for (int t = ex.c_astart; t < ex.c_aend; t++) sc += (double)c_lp[t - 1];
-        ex.ref_logp_c = sc / (double)(ex.c_aend - ex.c_astart);
-
-        /* Rejected base forward */
-        std::vector<int32_t> r_tgts(T, 0);
-        for (int t = 0; t + 1 < (int)ex.r_seq.size(); t++) r_tgts[t] = ex.r_seq[t + 1];
-        std::vector<float> r_lp, r_tlps; std::vector<int32_t> r_tids;
-        if (!build_inputs(ex.r_seq, b_x0, b_ple)) return 1;
-        if (!forward_40_layers(b_x0, b_ple, 0.0f, false, acts, b_po, b_fin)) return 1;
-        if (!run_head_fwd(b_fin, r_tgts, r_lp, r_tids, r_tlps)) return 1;
-        acts[39].destroy_owned(); pt_replicated_destroy(&b_x0); pt_replicated_destroy(&b_ple); pt_replicated_destroy(&b_po);
-        double sr = 0.0;
-        for (int t = ex.r_astart; t < ex.r_aend; t++) sr += (double)r_lp[t - 1];
-        ex.ref_logp_r = sr / (double)(ex.r_aend - ex.r_astart);
-        if (ex.r_tend - ex.r_tstart >= 4) {
-            double srt = 0.0;
-            for (int t = ex.r_tstart; t < ex.r_tend; t++) srt += (double)r_lp[t - 1];
-            ex.ref_logp_rth = srt / (double)(ex.r_tend - ex.r_tstart);
+    if (!fopt.ref_cache_path.empty()) {
+        FILE *rf = fopen(fopt.ref_cache_path.c_str(), "rb");
+        if (rf) {
+            uint64_t rmagic = 0, np = 0, nc = 0;
+            int32_t rT = 0, rK = 0, rWin = 0, rAwin = 0;
+            bool rok = (fread(&rmagic, 8, 1, rf) == 1 && rmagic == REF_MAGIC &&
+                        fread(&rT, 4, 1, rf) == 1 && rT == T &&
+                        fread(&rK, 4, 1, rf) == 1 && rK == K &&
+                        fread(&rWin, 4, 1, rf) == 1 && rWin == fopt.think_reject_window &&
+                        fread(&rAwin, 4, 1, rf) == 1 && rAwin == fopt.ans_window &&
+                        fread(&np, 8, 1, rf) == 1 && fread(&nc, 8, 1, rf) == 1 && np > 0);
+            auto rd_i32v = [&](std::vector<int32_t> &v) -> bool {
+                uint64_t n = 0;
+                if (fread(&n, 8, 1, rf) != 1 || n > 1000000ULL) return false;
+                v.resize((size_t)n);
+                return n == 0 || fread(v.data(), 4, (size_t)n, rf) == (size_t)n;
+            };
+            auto rd_f32v = [&](std::vector<float> &v) -> bool {
+                uint64_t n = 0;
+                if (fread(&n, 8, 1, rf) != 1 || n > 1000000ULL) return false;
+                v.resize((size_t)n);
+                return n == 0 || fread(v.data(), 4, (size_t)n, rf) == (size_t)n;
+            };
+            if (rok) {
+                valid_pairs.resize((size_t)np);
+                for (size_t i = 0; i < (size_t)np && rok; i++) {
+                    SurgicalPairEx &ex = valid_pairs[i];
+                    rok = (fread(&ex.weight, 8, 1, rf) == 1 &&
+                           rd_i32v(ex.c_seq) && rd_i32v(ex.r_seq) &&
+                           fread(&ex.c_tstart, 4, 1, rf) == 1 && fread(&ex.c_tend, 4, 1, rf) == 1 &&
+                           fread(&ex.c_astart, 4, 1, rf) == 1 && fread(&ex.c_aend, 4, 1, rf) == 1 &&
+                           fread(&ex.r_astart, 4, 1, rf) == 1 && fread(&ex.r_aend, 4, 1, rf) == 1 &&
+                           fread(&ex.r_tstart, 4, 1, rf) == 1 && fread(&ex.r_tend, 4, 1, rf) == 1 &&
+                           fread(&ex.ref_logp_c, 8, 1, rf) == 1 && fread(&ex.ref_logp_r, 8, 1, rf) == 1 &&
+                           fread(&ex.ref_logp_rth, 8, 1, rf) == 1 &&
+                           rd_i32v(ex.c_kl_ids) && rd_f32v(ex.c_kl_probs));
+                }
+                valid_ctrls.resize((size_t)nc);
+                for (size_t i = 0; i < (size_t)nc && rok; i++) {
+                    SurgicalCtrlEx &cx = valid_ctrls[i];
+                    rok = (fread(&cx.weight, 8, 1, rf) == 1 &&
+                           rd_i32v(cx.full_seq) &&
+                           fread(&cx.kl_start, 4, 1, rf) == 1 && fread(&cx.kl_end, 4, 1, rf) == 1 &&
+                           rd_i32v(cx.kl_ids) && rd_f32v(cx.kl_probs));
+                }
+                if (rok) {
+                    loaded_ref_cache = true;
+                    fprintf(stderr, "[full40] Loaded frozen-base reference cache %s (%zu pairs, %zu ctrls)\n",
+                            fopt.ref_cache_path.c_str(), valid_pairs.size(), valid_ctrls.size());
+                } else {
+                    valid_pairs.clear();
+                    valid_ctrls.clear();
+                }
+            }
+            fclose(rf);
         }
-
-        valid_pairs.push_back(std::move(ex));
     }
 
-    std::vector<SurgicalCtrlEx> valid_ctrls;
-    for (size_t i = 0; i < ctrls.size(); i++) {
-        SurgicalCtrlEx cx = ctrls[i];
-        cx.full_seq = cx.prompt_ids;
-        cx.full_seq.insert(cx.full_seq.end(), cx.base_ids.begin(), cx.base_ids.end());
-        if ((int)cx.full_seq.size() > T) cx.full_seq.resize(T);
-        cx.kl_start = std::max(1, (int)cx.prompt_ids.size());
-        cx.kl_end = (int)cx.full_seq.size();
-        if (cx.kl_end - cx.kl_start < 6) continue;
-        std::vector<int32_t> tgts(T, 0);
-        for (int t = 0; t + 1 < (int)cx.full_seq.size(); t++) tgts[t] = cx.full_seq[t + 1];
-        PtReplicatedBuffer b_x0{}, b_ple{}, b_po{}, b_fin{};
-        std::vector<LayerSavedActs> acts;
-        std::vector<float> lp, tlps;
-        if (!build_inputs(cx.full_seq, b_x0, b_ple)) return 1;
-        if (!forward_40_layers(b_x0, b_ple, 0.0f, false, acts, b_po, b_fin)) return 1;
-        if (!run_head_fwd(b_fin, tgts, lp, cx.kl_ids, tlps)) return 1;
-        acts[39].destroy_owned(); pt_replicated_destroy(&b_x0); pt_replicated_destroy(&b_ple); pt_replicated_destroy(&b_po);
-        normalize_topk(tlps, cx.kl_probs);
-        valid_ctrls.push_back(std::move(cx));
+    if (!loaded_ref_cache) {
+        fprintf(stderr, "[full40] Caching frozen-base 40-layer log-probs & Top-%d KL targets...\n", K);
+        auto normalize_topk = [&](const std::vector<float> &lps, std::vector<float> &probs) {
+            probs.resize(lps.size());
+            for (int t = 0; t < T; t++) {
+                float mx = -1e30f;
+                for (int k = 0; k < K; k++) mx = std::max(mx, lps[(size_t)t * K + k]);
+                double s = 0.0;
+                for (int k = 0; k < K; k++) { probs[(size_t)t * K + k] = expf(lps[(size_t)t * K + k] - mx); s += probs[(size_t)t * K + k]; }
+                float inv = (s > 1e-12) ? (float)(1.0 / s) : (1.0f / (float)K);
+                for (int k = 0; k < K; k++) probs[(size_t)t * K + k] *= inv;
+            }
+        };
+
+        for (size_t i = 0; i < pairs.size(); i++) {
+            SurgicalPairEx ex = pairs[i];
+            ex.c_seq = ex.prompt_ids;
+            ex.c_seq.insert(ex.c_seq.end(), ex.chosen_ids.begin(), ex.chosen_ids.end());
+            if ((int)ex.c_seq.size() > T) ex.c_seq.resize(T);
+            ex.r_seq = ex.prompt_ids;
+            ex.r_seq.insert(ex.r_seq.end(), ex.rejected_ids.begin(), ex.rejected_ids.end());
+            if ((int)ex.r_seq.size() > T) ex.r_seq.resize(T);
+            int plen = (int)ex.prompt_ids.size();
+            int awin = (ex.ans_window > 0) ? ex.ans_window : fopt.ans_window;
+            ex.c_tstart = (ex.think_start > 0) ? ex.think_start : plen;
+            ex.c_tend = (ex.think_end > ex.c_tstart) ? std::min(ex.think_end, (int)ex.c_seq.size() - 1) : ex.c_tstart;
+            ex.c_astart = (ex.ans_start >= plen) ? ex.ans_start : plen;
+            ex.c_aend = std::min((int)ex.c_seq.size(), ex.c_astart + awin);
+            ex.r_astart = plen;
+            int r_te_abs = -1;
+            /* Skip past </think> (248069) in rejected if present */
+            for (int t = plen; t < (int)ex.r_seq.size(); t++) {
+                if (ex.r_seq[t] == 248069) { r_te_abs = t; ex.r_astart = t + 1; break; }
+            }
+            ex.r_aend = std::min((int)ex.r_seq.size(), ex.r_astart + awin);
+            if (r_te_abs > plen + 16 && fopt.think_reject_window > 8) {
+                ex.r_tstart = plen + 8;
+                ex.r_tend = std::min(r_te_abs, plen + fopt.think_reject_window);
+            } else {
+                ex.r_tstart = 0; ex.r_tend = 0;
+            }
+            if (ex.c_aend - ex.c_astart < 4 || ex.r_aend - ex.r_astart < 4) continue;
+
+            /* Chosen base forward */
+            std::vector<int32_t> c_tgts(T, 0);
+            for (int t = 0; t + 1 < (int)ex.c_seq.size(); t++) c_tgts[t] = ex.c_seq[t + 1];
+            PtReplicatedBuffer b_x0{}, b_ple{}, b_po{}, b_fin{};
+            std::vector<LayerSavedActs> acts;
+            std::vector<float> c_lp, c_tlps;
+            if (!build_inputs(ex.c_seq, b_x0, b_ple)) return 1;
+            if (!forward_40_layers(b_x0, b_ple, 0.0f, false, acts, b_po, b_fin)) return 1;
+            if (!run_head_fwd(b_fin, c_tgts, c_lp, ex.c_kl_ids, c_tlps)) return 1;
+            acts[39].destroy_owned(); pt_replicated_destroy(&b_x0); pt_replicated_destroy(&b_ple); pt_replicated_destroy(&b_po);
+            normalize_topk(c_tlps, ex.c_kl_probs);
+            double sc = 0.0;
+            for (int t = ex.c_astart; t < ex.c_aend; t++) sc += (double)c_lp[t - 1];
+            ex.ref_logp_c = sc / (double)(ex.c_aend - ex.c_astart);
+
+            /* Rejected base forward */
+            std::vector<int32_t> r_tgts(T, 0);
+            for (int t = 0; t + 1 < (int)ex.r_seq.size(); t++) r_tgts[t] = ex.r_seq[t + 1];
+            std::vector<float> r_lp, r_tlps; std::vector<int32_t> r_tids;
+            if (!build_inputs(ex.r_seq, b_x0, b_ple)) return 1;
+            if (!forward_40_layers(b_x0, b_ple, 0.0f, false, acts, b_po, b_fin)) return 1;
+            if (!run_head_fwd(b_fin, r_tgts, r_lp, r_tids, r_tlps)) return 1;
+            acts[39].destroy_owned(); pt_replicated_destroy(&b_x0); pt_replicated_destroy(&b_ple); pt_replicated_destroy(&b_po);
+            double sr = 0.0;
+            for (int t = ex.r_astart; t < ex.r_aend; t++) sr += (double)r_lp[t - 1];
+            ex.ref_logp_r = sr / (double)(ex.r_aend - ex.r_astart);
+            if (ex.r_tend - ex.r_tstart >= 4) {
+                double srt = 0.0;
+                for (int t = ex.r_tstart; t < ex.r_tend; t++) srt += (double)r_lp[t - 1];
+                ex.ref_logp_rth = srt / (double)(ex.r_tend - ex.r_tstart);
+            }
+
+            valid_pairs.push_back(std::move(ex));
+        }
+
+        for (size_t i = 0; i < ctrls.size(); i++) {
+            SurgicalCtrlEx cx = ctrls[i];
+            cx.full_seq = cx.prompt_ids;
+            cx.full_seq.insert(cx.full_seq.end(), cx.base_ids.begin(), cx.base_ids.end());
+            if ((int)cx.full_seq.size() > T) cx.full_seq.resize(T);
+            cx.kl_start = std::max(1, (int)cx.prompt_ids.size());
+            cx.kl_end = (int)cx.full_seq.size();
+            if (cx.kl_end - cx.kl_start < 6) continue;
+            std::vector<int32_t> tgts(T, 0);
+            for (int t = 0; t + 1 < (int)cx.full_seq.size(); t++) tgts[t] = cx.full_seq[t + 1];
+            PtReplicatedBuffer b_x0{}, b_ple{}, b_po{}, b_fin{};
+            std::vector<LayerSavedActs> acts;
+            std::vector<float> lp, tlps;
+            if (!build_inputs(cx.full_seq, b_x0, b_ple)) return 1;
+            if (!forward_40_layers(b_x0, b_ple, 0.0f, false, acts, b_po, b_fin)) return 1;
+            if (!run_head_fwd(b_fin, tgts, lp, cx.kl_ids, tlps)) return 1;
+            acts[39].destroy_owned(); pt_replicated_destroy(&b_x0); pt_replicated_destroy(&b_ple); pt_replicated_destroy(&b_po);
+            normalize_topk(tlps, cx.kl_probs);
+            valid_ctrls.push_back(std::move(cx));
+        }
+
+        if (!fopt.ref_cache_path.empty() && !valid_pairs.empty()) {
+            std::string tmp_rc = fopt.ref_cache_path + ".tmp";
+            FILE *wf = fopen(tmp_rc.c_str(), "wb");
+            if (wf) {
+                uint64_t np = valid_pairs.size(), nc = valid_ctrls.size();
+                int32_t iT = T, iK = K, iWin = fopt.think_reject_window, iAwin = fopt.ans_window;
+                fwrite(&REF_MAGIC, 8, 1, wf);
+                fwrite(&iT, 4, 1, wf); fwrite(&iK, 4, 1, wf); fwrite(&iWin, 4, 1, wf); fwrite(&iAwin, 4, 1, wf);
+                fwrite(&np, 8, 1, wf); fwrite(&nc, 8, 1, wf);
+                auto wr_i32v = [&](const std::vector<int32_t> &v) {
+                    uint64_t n = v.size(); fwrite(&n, 8, 1, wf);
+                    if (n > 0) fwrite(v.data(), 4, (size_t)n, wf);
+                };
+                auto wr_f32v = [&](const std::vector<float> &v) {
+                    uint64_t n = v.size(); fwrite(&n, 8, 1, wf);
+                    if (n > 0) fwrite(v.data(), 4, (size_t)n, wf);
+                };
+                for (const auto &ex : valid_pairs) {
+                    fwrite(&ex.weight, 8, 1, wf);
+                    wr_i32v(ex.c_seq); wr_i32v(ex.r_seq);
+                    fwrite(&ex.c_tstart, 4, 1, wf); fwrite(&ex.c_tend, 4, 1, wf);
+                    fwrite(&ex.c_astart, 4, 1, wf); fwrite(&ex.c_aend, 4, 1, wf);
+                    fwrite(&ex.r_astart, 4, 1, wf); fwrite(&ex.r_aend, 4, 1, wf);
+                    fwrite(&ex.r_tstart, 4, 1, wf); fwrite(&ex.r_tend, 4, 1, wf);
+                    fwrite(&ex.ref_logp_c, 8, 1, wf); fwrite(&ex.ref_logp_r, 8, 1, wf); fwrite(&ex.ref_logp_rth, 8, 1, wf);
+                    wr_i32v(ex.c_kl_ids); wr_f32v(ex.c_kl_probs);
+                }
+                for (const auto &cx : valid_ctrls) {
+                    fwrite(&cx.weight, 8, 1, wf);
+                    wr_i32v(cx.full_seq);
+                    fwrite(&cx.kl_start, 4, 1, wf); fwrite(&cx.kl_end, 4, 1, wf);
+                    wr_i32v(cx.kl_ids); wr_f32v(cx.kl_probs);
+                }
+                fclose(wf);
+                (void)rename(tmp_rc.c_str(), fopt.ref_cache_path.c_str());
+                fprintf(stderr, "[full40] Saved frozen-base reference cache %s\n", fopt.ref_cache_path.c_str());
+            }
+        }
     }
     double sum_rc = 0.0, sum_rr = 0.0;
     for (const auto &vp : valid_pairs) { sum_rc += vp.ref_logp_c; sum_rr += vp.ref_logp_r; }
@@ -1528,9 +1640,109 @@ static int run_full40_surgical_tpu(
         }
     }
 
-    /* ---- MODE 3: Main Full 40-Layer Training Loop ---- */
+    /* ---- MODE 3: Main Full 40-Layer Training Loop (with M2 SIGTERM Flush & Exact Resume!) ---- */
     std::vector<double> grad_acc(lora.total_params, 0.0);
     uint64_t rng = 0x51a7c9e24b19ULL;
+    int64_t start_step = 1;
+    const uint64_t RSM_MAGIC = 0x513446343052534DULL;
+
+    auto pair_rel_delta = [&](size_t p) -> double {
+        const PtQwen4LoraPairDesc &pd = lora.pairs[p];
+        int d_in = (int)pd.hf_a_dims[1], d_out = (int)pd.hf_b_dims[0];
+        const float *A = lora.theta_f32 + pd.offset_a;
+        const float *B = lora.theta_f32 + pd.offset_b;
+        double tr = 0.0;
+        for (int r1 = 0; r1 < R; r1++) {
+            for (int r2 = 0; r2 < R; r2++) {
+                double btb = 0.0, aat = 0.0;
+                for (int o = 0; o < d_out; o++) btb += (double)B[(size_t)o * R + r1] * (double)B[(size_t)o * R + r2];
+                for (int j = 0; j < d_in; j++) aat += (double)A[(size_t)r1 * d_in + j] * (double)A[(size_t)r2 * d_in + j];
+                tr += btb * aat;
+            }
+        }
+        double dn = sqrt(tr > 0.0 ? tr : 0.0) * lora.rslora_scale_attn;
+        const LayerWeightsTPU &L = layers[pd.layer];
+        double wn = 1.0;
+        if (strstr(pd.hf_name_a, "in_proj_qkv")) wn = L.norm_w_qkv;
+        else if (strstr(pd.hf_name_a, "out_proj")) wn = L.norm_w_out;
+        else if (strstr(pd.hf_name_a, "q_proj")) wn = L.norm_w_q;
+        else if (strstr(pd.hf_name_a, "k_proj")) wn = L.norm_w_k;
+        else if (strstr(pd.hf_name_a, "v_proj")) wn = L.norm_w_v;
+        else if (strstr(pd.hf_name_a, "o_proj")) wn = L.norm_w_o;
+        return dn / (wn > 1e-12 ? wn : 1.0);
+    };
+
+    auto save_resume_state = [&](int64_t done_step) -> bool {
+        if (fopt.resume_state_path.empty()) return true;
+        std::string tmp_p = fopt.resume_state_path + ".tmp";
+        FILE *sf = fopen(tmp_p.c_str(), "wb");
+        if (!sf) return false;
+        uint64_t tp = lora.total_params;
+        bool ok = (fwrite(&RSM_MAGIC, 8, 1, sf) == 1 &&
+                   fwrite(&done_step, 8, 1, sf) == 1 &&
+                   fwrite(&rng, 8, 1, sf) == 1 &&
+                   fwrite(&tp, 8, 1, sf) == 1 &&
+                   fwrite(lora.theta_f32, 4, (size_t)tp, sf) == (size_t)tp &&
+                   fwrite(lora.adam_m_f32, 4, (size_t)tp, sf) == (size_t)tp &&
+                   fwrite(lora.adam_v_f32, 4, (size_t)tp, sf) == (size_t)tp);
+        fflush(sf);
+        fclose(sf);
+        if (!ok) return false;
+        return rename(tmp_p.c_str(), fopt.resume_state_path.c_str()) == 0;
+    };
+
+    auto export_step_peft = [&](int64_t step_num, double loss_val) -> bool {
+        if (fopt.peft_out_dir.empty()) return true;
+        double max_rd = 0.0, sum_rd = 0.0;
+        for (size_t p = 0; p < lora.num_pairs; p++) {
+            double rd = pair_rel_delta(p);
+            if (rd > max_rd) max_rd = rd;
+            sum_rd += rd;
+        }
+        double mean_rd = sum_rd / (double)lora.num_pairs;
+        char sdir[512];
+        snprintf(sdir, sizeof(sdir), "%s/step_%03lld", fopt.peft_out_dir.c_str(), (long long)step_num);
+        (void)mkdir(fopt.peft_out_dir.c_str(), 0755);
+        (void)mkdir(sdir, 0755);
+        PtQwen4CheckpointMeta cm;
+        memset(&cm, 0, sizeof(cm));
+        cm.step = step_num;
+        cm.loss = loss_val;
+        snprintf(cm.base_sha256, sizeof(cm.base_sha256), "%s", idx.base_sha256);
+        char sha65[65] = {0}, ebuf[512] = {0};
+        if (pt_qwen4_export_peft_safetensors(sdir, &lora, &cm, false, sha65, ebuf, sizeof(ebuf)) != PT_OK) {
+            fprintf(stderr, "[full40] PEFT export failed at step %lld: %s\n", (long long)step_num, ebuf);
+            return false;
+        }
+        fprintf(stderr, "[full40] Exported %s/adapter_model.safetensors (sha256=%.16s..., max_rel_delta=%.5f, mean_rel_delta=%.5f)\n",
+                sdir, sha65, max_rd, mean_rd);
+        return true;
+    };
+
+    if (!fopt.resume_state_path.empty() && access(fopt.resume_state_path.c_str(), R_OK) == 0) {
+        FILE *rf = fopen(fopt.resume_state_path.c_str(), "rb");
+        if (rf) {
+            uint64_t rmagic = 0, rtp = 0, rrng = 0;
+            int64_t rstep = 0;
+            bool rok = (fread(&rmagic, 8, 1, rf) == 1 && rmagic == RSM_MAGIC &&
+                        fread(&rstep, 8, 1, rf) == 1 &&
+                        fread(&rrng, 8, 1, rf) == 1 &&
+                        fread(&rtp, 8, 1, rf) == 1 && rtp == lora.total_params &&
+                        fread(lora.theta_f32, 4, (size_t)rtp, rf) == (size_t)rtp &&
+                        fread(lora.adam_m_f32, 4, (size_t)rtp, rf) == (size_t)rtp &&
+                        fread(lora.adam_v_f32, 4, (size_t)rtp, rf) == (size_t)rtp);
+            fclose(rf);
+            if (rok && rstep >= 0) {
+                rng = rrng;
+                start_step = rstep + 1;
+                (void)project_all_lora_a_nullspace();
+                if (!upload_all_loras()) return 1;
+                fprintf(stderr, "[full40] Resumed exact optimizer & LoRA state from %s at completed_step=%lld -> resuming step %lld/%lld\n",
+                        fopt.resume_state_path.c_str(), (long long)rstep, (long long)start_step, (long long)total_steps);
+            }
+        }
+    }
+
     auto next_u64 = [&]() -> uint64_t {
         rng += 0x9E3779B97F4A7C15ULL;
         uint64_t z = rng;
@@ -1549,7 +1761,43 @@ static int run_full40_surgical_tpu(
     const std::vector<float> zero_t(T, 0.0f);
 
     double t_loop0 = (double)time(nullptr);
-    for (int64_t step = 1; step <= total_steps; step++) {
+    for (int64_t step = start_step; step <= total_steps; step++) {
+        if (fopt.preempt_sig_ptr && *fopt.preempt_sig_ptr != 0) {
+            struct timespec ts0{}, ts1{};
+            clock_gettime(CLOCK_MONOTONIC, &ts0);
+            (void)save_resume_state(step - 1);
+            if (step > 1) (void)export_step_peft(step - 1, 0.0);
+            clock_gettime(CLOCK_MONOTONIC, &ts1);
+            double fl_s = (double)(ts1.tv_sec - ts0.tv_sec) + (double)(ts1.tv_nsec - ts0.tv_nsec) * 1e-9;
+            fprintf(stderr, "[full40] SIGTERM caught before step %lld — flushed state in %.2fs, exiting 143\n",
+                    (long long)step, fl_s);
+            return 143;
+        }
+
+        /* Scheduled outer-layer pruning transition: at step == prune_outer_after_step + 1,
+           zero L00..layer_min-1 & L(layer_max+1)..39 once so remaining steps optimize exact 1.0x L11-L24! */
+        const bool outer_pruned_now = (fopt.prune_outer_after_step > 0 && step > fopt.prune_outer_after_step);
+        if (fopt.prune_outer_after_step > 0 && step == fopt.prune_outer_after_step + 1) {
+            int pruned_cnt = 0;
+            for (size_t p = 0; p < lora.num_pairs; p++) {
+                const PtQwen4LoraPairDesc &pd = lora.pairs[p];
+                if (pd.layer < fopt.layer_min || pd.layer > fopt.layer_max) {
+                    for (size_t i = 0; i < pd.b_elems; i++) {
+                        lora.theta_f32[pd.offset_b + i] = 0.0f;
+                        lora.adam_m_f32[pd.offset_b + i] = 0.0f;
+                        lora.adam_v_f32[pd.offset_b + i] = 0.0f;
+                    }
+                    for (size_t i = 0; i < pd.a_elems; i++) {
+                        lora.adam_m_f32[pd.offset_a + i] = 0.0f;
+                        lora.adam_v_f32[pd.offset_a + i] = 0.0f;
+                    }
+                    pruned_cnt++;
+                }
+            }
+            if (!upload_all_loras()) return 1;
+            fprintf(stderr, "[full40] Pruned %d outer LoRA pairs outside L%02d-L%02d at step %lld -> continuing exact 1.0x surgical optimization!\n",
+                    pruned_cnt, fopt.layer_min, fopt.layer_max, (long long)step);
+        }
         int64_t now_u = (int64_t)time(nullptr);
         if (bcfg.budget_cents > 0) {
             coax_t_TpuSpendEval sev = tpu_pylon_eval_spend(bcfg, now_u < since_unix ? since_unix : now_u);
@@ -1694,8 +1942,8 @@ static int run_full40_surgical_tpu(
             }
         }
 
-        /* Zero gradients outside surgical layer window [layer_min, layer_max] only when outer_lr_mult == 0.0 */
-        const bool hard_layer_mask = (fopt.layer_min > 0 || fopt.layer_max < 39) && (fopt.outer_lr_mult <= 0.0);
+        /* Zero gradients outside surgical layer window [layer_min, layer_max] when outer_lr_mult == 0.0 OR past prune_outer_after_step */
+        const bool hard_layer_mask = (fopt.layer_min > 0 || fopt.layer_max < 39) && (fopt.outer_lr_mult <= 0.0 || outer_pruned_now);
         if (hard_layer_mask) {
             for (size_t p = 0; p < lora.num_pairs; p++) {
                 const PtQwen4LoraPairDesc &pd = lora.pairs[p];
@@ -1708,14 +1956,14 @@ static int run_full40_surgical_tpu(
 
         /* Build per-parameter LR multiplier (1.0 default; optional outer_lr_mult & oproj_lr_mult) */
         std::vector<float> lr_mult_vec;
-        const bool use_lr_mult = ((fopt.layer_min > 0 || fopt.layer_max < 39) && fopt.outer_lr_mult > 0.0) || (fopt.oproj_lr_mult != 1.0);
+        const bool use_lr_mult = ((fopt.layer_min > 0 || fopt.layer_max < 39) && fopt.outer_lr_mult > 0.0 && !outer_pruned_now) || (fopt.oproj_lr_mult != 1.0);
         if (use_lr_mult) {
             lr_mult_vec.assign(lora.total_params, 1.0f);
             for (size_t p = 0; p < lora.num_pairs; p++) {
                 const PtQwen4LoraPairDesc &pd = lora.pairs[p];
                 float lm = 1.0f;
                 if (pd.layer < fopt.layer_min || pd.layer > fopt.layer_max) {
-                    lm = (float)fopt.outer_lr_mult;
+                    lm = outer_pruned_now ? 0.0f : (float)fopt.outer_lr_mult;
                 } else if (strstr(pd.hf_name_b, "o_proj") != nullptr) {
                     lm = (float)fopt.oproj_lr_mult;
                 }
@@ -1760,7 +2008,37 @@ static int run_full40_surgical_tpu(
         }
 
         double ns_res = project_all_lora_a_nullspace();
+
+        /* Optional Frobenius smoothness projection on B_p (preserves Null(U) since A_p is untouched!) */
+        if (fopt.max_site_rel_delta > 0.0) {
+            for (size_t p = 0; p < lora.num_pairs; p++) {
+                const PtQwen4LoraPairDesc &pd = lora.pairs[p];
+                if (hard_layer_mask && (pd.layer < fopt.layer_min || pd.layer > fopt.layer_max)) continue;
+                double rd = pair_rel_delta(p);
+                if (rd > fopt.max_site_rel_delta && rd > 0.0) {
+                    float sc = (float)(fopt.max_site_rel_delta / rd);
+                    float *B = lora.theta_f32 + pd.offset_b;
+                    for (size_t i = 0; i < pd.b_elems; i++) B[i] *= sc;
+                }
+            }
+        }
+
         if (!upload_all_loras()) return 1;
+
+        if (fopt.raise_sigterm_at_step > 0 && step == fopt.raise_sigterm_at_step) {
+            (void)raise(SIGTERM);
+        }
+        if (fopt.preempt_sig_ptr && *fopt.preempt_sig_ptr != 0) {
+            struct timespec ts0{}, ts1{};
+            clock_gettime(CLOCK_MONOTONIC, &ts0);
+            bool ok_r = save_resume_state(step);
+            bool ok_p = export_step_peft(step, m_ipo + m_dpop);
+            clock_gettime(CLOCK_MONOTONIC, &ts1);
+            double fl_s = (double)(ts1.tv_sec - ts0.tv_sec) + (double)(ts1.tv_nsec - ts0.tv_nsec) * 1e-9;
+            fprintf(stderr, "[full40] SIGTERM caught at step %03lld/%03lld — flushed resume_state (%s) & PEFT (%s) in %.2fs, exiting 143\n",
+                    (long long)step, (long long)total_steps, ok_r ? "ok" : "ERR", ok_p ? "ok" : "ERR", fl_s);
+            return (ok_r && ok_p) ? 143 : 1;
+        }
 
         bool is_save = (std::find(save_steps.begin(), save_steps.end(), step) != save_steps.end()) || (step == total_steps);
         if (step == 1 || (step % 5) == 0 || is_save) {
@@ -1771,54 +2049,9 @@ static int run_full40_surgical_tpu(
                     lr_now, m_margin, tau_disp, m_dc, m_dr, dr_th_disp, m_ipo, m_dpop, m_kl_pref, m_kl_ctrl, gnorm, ns_res);
         }
 
-        if (is_save && !fopt.peft_out_dir.empty()) {
-            /* Compute exact max_rel_delta & mean_rel_delta across all 100 pairs */
-            double max_rd = 0.0, sum_rd = 0.0;
-            for (size_t p = 0; p < lora.num_pairs; p++) {
-                const PtQwen4LoraPairDesc &pd = lora.pairs[p];
-                int d_in = (int)pd.hf_a_dims[1], d_out = (int)pd.hf_b_dims[0];
-                const float *A = lora.theta_f32 + pd.offset_a;
-                const float *B = lora.theta_f32 + pd.offset_b;
-                double tr = 0.0;
-                for (int r1 = 0; r1 < R; r1++) {
-                    for (int r2 = 0; r2 < R; r2++) {
-                        double btb = 0.0, aat = 0.0;
-                        for (int o = 0; o < d_out; o++) btb += (double)B[(size_t)o * R + r1] * (double)B[(size_t)o * R + r2];
-                        for (int j = 0; j < d_in; j++) aat += (double)A[(size_t)r1 * d_in + j] * (double)A[(size_t)r2 * d_in + j];
-                        tr += btb * aat;
-                    }
-                }
-                double dn = sqrt(tr > 0.0 ? tr : 0.0) * lora.rslora_scale_attn;
-                const LayerWeightsTPU &L = layers[pd.layer];
-                double wn = 1.0;
-                if (strstr(pd.hf_name_a, "in_proj_qkv")) wn = L.norm_w_qkv;
-                else if (strstr(pd.hf_name_a, "out_proj")) wn = L.norm_w_out;
-                else if (strstr(pd.hf_name_a, "q_proj")) wn = L.norm_w_q;
-                else if (strstr(pd.hf_name_a, "k_proj")) wn = L.norm_w_k;
-                else if (strstr(pd.hf_name_a, "v_proj")) wn = L.norm_w_v;
-                else if (strstr(pd.hf_name_a, "o_proj")) wn = L.norm_w_o;
-                double rd = dn / wn;
-                if (rd > max_rd) max_rd = rd;
-                sum_rd += rd;
-            }
-            double mean_rd = sum_rd / (double)lora.num_pairs;
-
-            char sdir[512];
-            snprintf(sdir, sizeof(sdir), "%s/step_%03lld", fopt.peft_out_dir.c_str(), (long long)step);
-            (void)mkdir(fopt.peft_out_dir.c_str(), 0755);
-            (void)mkdir(sdir, 0755);
-            PtQwen4CheckpointMeta cm;
-            memset(&cm, 0, sizeof(cm));
-            cm.step = step;
-            cm.loss = m_ipo + m_dpop;
-            snprintf(cm.base_sha256, sizeof(cm.base_sha256), "%s", idx.base_sha256);
-            char sha65[65] = {0}, ebuf[512] = {0};
-            if (pt_qwen4_export_peft_safetensors(sdir, &lora, &cm, false, sha65, ebuf, sizeof(ebuf)) != PT_OK) {
-                fprintf(stderr, "[full40] PEFT export failed at step %lld: %s\n", (long long)step, ebuf);
-                return 1;
-            }
-            fprintf(stderr, "[full40] Exported %s/adapter_model.safetensors (sha256=%.16s..., max_rel_delta=%.5f, mean_rel_delta=%.5f)\n",
-                    sdir, sha65, max_rd, mean_rd);
+        if (is_save) {
+            (void)save_resume_state(step);
+            if (!export_step_peft(step, m_ipo + m_dpop)) return 1;
         }
     }
 

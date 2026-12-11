@@ -8,11 +8,12 @@
 #load "../lib/qwen4/chat-encode.coax";
 #load "../lib/qwen4/tool-parse.coax";
 #load "../lib/tpu/qwen4-serve-graph.coax";
+#load "../lib/tpu/mode-supervisor-policy.coax";
 
 #test "qwen4-serve-tpu-coax exports serve StableHLO, PLE, chat-encode, and tool-parse" #steps 120000000 {
     c := tpu_q4_serve_default_cfg();
     #assert tpu_q4_serve_cfg_valid(c);
-    buf: [131072] u8;
+    buf: [262144] u8;
     r := tpu_q4_emit_serve_decode_module(buf[..], c);
     #assert r.status == TpuEmitStatus.ok && r.written > 4096;
 }

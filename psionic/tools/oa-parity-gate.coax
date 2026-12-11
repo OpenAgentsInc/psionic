@@ -42,8 +42,8 @@ OPG_VOICE_FILE    :: "voice_parity_prompts.json";
 OPG_VOICE_SHA256  :: "72702f80b2a8f215711a475e1fd0aab405ea60ef124b43526e6ecec792f75b3d";
 
 OPG_DEFAULT_SYS   :: "You are a helpful assistant.";
-OPG_MAX_FILE      :: 2097152;
-OPG_MAX_NODES     :: 32768;
+OPG_MAX_FILE      :: 8388608;
+OPG_MAX_NODES     :: 98304;
 OPG_MAX_ITEMS     :: 1024;
 OPG_MAX_STR       :: 65536;
 
@@ -151,7 +151,7 @@ OpgWork :: struct {
     sse_nodes:   [1024] JvNode;
     req_buf:     [131072] u8;
     resp_buf:    [4194304] u8;
-    out_buf:     [262144] u8;
+    out_buf:     [524288] u8;
     str_a:       [OPG_MAX_STR] u8;
     str_b:       [OPG_MAX_STR] u8;
     str_c:       [OPG_MAX_STR] u8;

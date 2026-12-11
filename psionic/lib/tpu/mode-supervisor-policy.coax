@@ -1,0 +1,301 @@
+// Coax #authority dual-mode Cloud TPU fleet supervisor policy (TRAIN_PRIMARY <-> SERVE_SPILLOVER).
+// Governs zero-idle-dollar spillover and cooldown transitions on oa-serve-asia (v6e-8)
+// based on live oa-serve-us (v5litepod-8) /health telemetry with strict anti-thrashing hysteresis.
+#authority;
+
+TpuFleetMode :: enum u8 {
+    train_primary;
+    serve_spillover;
+    serve_standing;
+}
+
+TpuFleetAction :: enum u8 {
+    hold;
+    flip_to_serve;
+    flip_to_train;
+    promote_standing_serve;
+}
+
+TpuSupervisorPolicyCfg :: struct {
+    saturate_polls:     int;
+    calm_polls:         int;
+    min_serve_sec:      int;
+    spill_active_slots: int;
+    spill_queued_reqs:  int;
+    spill_ttft_ms_x100: int;
+    calm_active_slots:  int;
+    serve_after_train:  bool;
+}
+
+TpuSupervisorStepInput :: struct {
+    mode:                  TpuFleetMode;
+    us_probe_ok:           bool;
+    us_active_slots:       int;
+    us_queued_reqs:        int;
+    us_ttft_ms_x100:       int;
+    local_active_slots:    int;
+    local_queued_reqs:     int;
+    force_spillover:       bool;
+    train_finished_clean:  bool;
+    mode_dwell_sec:        int;
+    consecutive_saturated: int;
+    consecutive_calm:      int;
+}
+
+TpuSupervisorDecision :: struct {
+    next_mode:             TpuFleetMode;
+    action:                TpuFleetAction;
+    next_saturated_streak: int;
+    next_calm_streak:      int;
+}
+
+tpu_supervisor_default_cfg :: () -> TpuSupervisorPolicyCfg #export_c #effects(all) {
+    return TpuSupervisorPolicyCfg.{
+        saturate_polls     = 3,
+        calm_polls         = 12,
+        min_serve_sec      = 600,
+        spill_active_slots = 24,
+        spill_queued_reqs  = 1,
+        spill_ttft_ms_x100 = 80000,
+        calm_active_slots  = 8,
+        serve_after_train  = true
+    };
+}
+
+tpu_supervisor_cfg_valid :: (c: TpuSupervisorPolicyCfg) -> bool #export_c #effects(all) {
+    if c.saturate_polls < 1 || c.saturate_polls > 3600 { return false; }
+    if c.calm_polls < 1 || c.calm_polls > 3600 { return false; }
+    if c.min_serve_sec < 0 || c.min_serve_sec > 86400 { return false; }
+    if c.spill_active_slots < 1 || c.spill_queued_reqs < 1 || c.spill_ttft_ms_x100 < 100 { return false; }
+    if c.calm_active_slots < 0 || c.calm_active_slots >= c.spill_active_slots { return false; }
+    return true;
+}
+
+tpu_supervisor_is_us_saturated :: (c: TpuSupervisorPolicyCfg, inp: TpuSupervisorStepInput) -> bool #export_c #effects(all) {
+    if inp.force_spillover { return true; }
+    if !inp.us_probe_ok { return true; }
+    if inp.us_active_slots >= c.spill_active_slots { return true; }
+    if inp.us_queued_reqs >= c.spill_queued_reqs { return true; }
+    if inp.us_ttft_ms_x100 >= c.spill_ttft_ms_x100 { return true; }
+    return false;
+}
+
+tpu_supervisor_is_fleet_calm :: (c: TpuSupervisorPolicyCfg, inp: TpuSupervisorStepInput) -> bool #export_c #effects(all) {
+    if inp.force_spillover || !inp.us_probe_ok { return false; }
+    if inp.us_active_slots > c.calm_active_slots { return false; }
+    if inp.us_queued_reqs > 0 { return false; }
+    if inp.local_active_slots > 0 || inp.local_queued_reqs > 0 { return false; }
+    return true;
+}
+
+tpu_supervisor_step :: (c: TpuSupervisorPolicyCfg, inp: TpuSupervisorStepInput) -> TpuSupervisorDecision #export_c #effects(all) {
+    sat := tpu_supervisor_is_us_saturated(c, inp);
+    calm := tpu_supervisor_is_fleet_calm(c, inp);
+    sat_n := ifx sat then (inp.consecutive_saturated + 1) else 0;
+    calm_n := ifx calm then (inp.consecutive_calm + 1) else 0;
+
+    if inp.mode == TpuFleetMode.serve_standing {
+        return TpuSupervisorDecision.{
+            next_mode             = TpuFleetMode.serve_standing,
+            action                = TpuFleetAction.hold,
+            next_saturated_streak = sat_n,
+            next_calm_streak      = calm_n
+        };
+    }
+
+    if inp.mode == TpuFleetMode.train_primary {
+        if inp.train_finished_clean && c.serve_after_train {
+            return TpuSupervisorDecision.{
+                next_mode             = TpuFleetMode.serve_standing,
+                action                = TpuFleetAction.promote_standing_serve,
+                next_saturated_streak = 0,
+                next_calm_streak      = 0
+            };
+        }
+        if sat_n >= c.saturate_polls {
+            return TpuSupervisorDecision.{
+                next_mode             = TpuFleetMode.serve_spillover,
+                action                = TpuFleetAction.flip_to_serve,
+                next_saturated_streak = 0,
+                next_calm_streak      = 0
+            };
+        }
+        return TpuSupervisorDecision.{
+            next_mode             = TpuFleetMode.train_primary,
+            action                = TpuFleetAction.hold,
+            next_saturated_streak = sat_n,
+            next_calm_streak      = 0
+        };
+    }
+
+    if inp.mode_dwell_sec >= c.min_serve_sec && calm_n >= c.calm_polls {
+        return TpuSupervisorDecision.{
+            next_mode             = TpuFleetMode.train_primary,
+            action                = TpuFleetAction.flip_to_train,
+            next_saturated_streak = 0,
+            next_calm_streak      = 0
+        };
+    }
+
+    return TpuSupervisorDecision.{
+        next_mode             = TpuFleetMode.serve_spillover,
+        action                = TpuFleetAction.hold,
+        next_saturated_streak = sat_n,
+        next_calm_streak      = calm_n
+    };
+}
+
+#test "mode-supervisor-policy exact defaults, boundary validation, saturation, calm, and transitions" {
+    cfg := tpu_supervisor_default_cfg();
+    #assert cfg.saturate_polls == 3;
+    #assert cfg.calm_polls == 12;
+    #assert cfg.min_serve_sec == 600;
+    #assert cfg.spill_active_slots == 24;
+    #assert cfg.spill_queued_reqs == 1;
+    #assert cfg.spill_ttft_ms_x100 == 80000;
+    #assert cfg.calm_active_slots == 8;
+    #assert cfg.serve_after_train == true;
+    #assert tpu_supervisor_cfg_valid(cfg);
+
+    // Exact boundary checks on tpu_supervisor_cfg_valid
+    c_sp0 := cfg; c_sp0.saturate_polls = 0; #assert !tpu_supervisor_cfg_valid(c_sp0);
+    c_sp1 := cfg; c_sp1.saturate_polls = 1; #assert tpu_supervisor_cfg_valid(c_sp1);
+    c_sp3600 := cfg; c_sp3600.saturate_polls = 3600; #assert tpu_supervisor_cfg_valid(c_sp3600);
+    c_sp3601 := cfg; c_sp3601.saturate_polls = 3601; #assert !tpu_supervisor_cfg_valid(c_sp3601);
+
+    c_cp0 := cfg; c_cp0.calm_polls = 0; #assert !tpu_supervisor_cfg_valid(c_cp0);
+    c_cp1 := cfg; c_cp1.calm_polls = 1; #assert tpu_supervisor_cfg_valid(c_cp1);
+    c_cp3600 := cfg; c_cp3600.calm_polls = 3600; #assert tpu_supervisor_cfg_valid(c_cp3600);
+    c_cp3601 := cfg; c_cp3601.calm_polls = 3601; #assert !tpu_supervisor_cfg_valid(c_cp3601);
+
+    c_ms_neg := cfg; c_ms_neg.min_serve_sec = -1; #assert !tpu_supervisor_cfg_valid(c_ms_neg);
+    c_ms0 := cfg; c_ms0.min_serve_sec = 0; #assert tpu_supervisor_cfg_valid(c_ms0);
+    c_ms86400 := cfg; c_ms86400.min_serve_sec = 86400; #assert tpu_supervisor_cfg_valid(c_ms86400);
+    c_ms86401 := cfg; c_ms86401.min_serve_sec = 86401; #assert !tpu_supervisor_cfg_valid(c_ms86401);
+
+    c_sa0 := cfg; c_sa0.spill_active_slots = 0; c_sa0.calm_active_slots = 0; #assert !tpu_supervisor_cfg_valid(c_sa0);
+    c_sa1 := cfg; c_sa1.spill_active_slots = 1; c_sa1.calm_active_slots = 0; #assert tpu_supervisor_cfg_valid(c_sa1);
+    c_sq0 := cfg; c_sq0.spill_queued_reqs = 0; #assert !tpu_supervisor_cfg_valid(c_sq0);
+    c_sq1 := cfg; c_sq1.spill_queued_reqs = 1; #assert tpu_supervisor_cfg_valid(c_sq1);
+    c_st99 := cfg; c_st99.spill_ttft_ms_x100 = 99; #assert !tpu_supervisor_cfg_valid(c_st99);
+    c_st100 := cfg; c_st100.spill_ttft_ms_x100 = 100; #assert tpu_supervisor_cfg_valid(c_st100);
+
+    c_ca_neg := cfg; c_ca_neg.calm_active_slots = -1; #assert !tpu_supervisor_cfg_valid(c_ca_neg);
+    c_ca0 := cfg; c_ca0.calm_active_slots = 0; #assert tpu_supervisor_cfg_valid(c_ca0);
+    c_ca23 := cfg; c_ca23.calm_active_slots = 23; #assert tpu_supervisor_cfg_valid(c_ca23);
+    c_ca24 := cfg; c_ca24.calm_active_slots = 24; #assert !tpu_supervisor_cfg_valid(c_ca24);
+
+    // Exact boundary checks on tpu_supervisor_is_us_saturated & tpu_supervisor_is_fleet_calm
+    base := TpuSupervisorStepInput.{
+        mode                  = TpuFleetMode.train_primary,
+        us_probe_ok           = true,
+        us_active_slots       = 8,
+        us_queued_reqs        = 0,
+        us_ttft_ms_x100       = 10000,
+        local_active_slots    = 0,
+        local_queued_reqs     = 0,
+        force_spillover       = false,
+        train_finished_clean  = false,
+        mode_dwell_sec        = 600,
+        consecutive_saturated = 0,
+        consecutive_calm      = 0
+    };
+    #assert !tpu_supervisor_is_us_saturated(cfg, base);
+    #assert tpu_supervisor_is_fleet_calm(cfg, base);
+
+    i_force := base; i_force.force_spillover = true;
+    #assert tpu_supervisor_is_us_saturated(cfg, i_force) && !tpu_supervisor_is_fleet_calm(cfg, i_force);
+
+    i_down := base; i_down.us_probe_ok = false;
+    #assert tpu_supervisor_is_us_saturated(cfg, i_down) && !tpu_supervisor_is_fleet_calm(cfg, i_down);
+
+    i_act23 := base; i_act23.us_active_slots = 23;
+    #assert !tpu_supervisor_is_us_saturated(cfg, i_act23);
+    i_act24 := base; i_act24.us_active_slots = 24;
+    #assert tpu_supervisor_is_us_saturated(cfg, i_act24);
+
+    i_q1 := base; i_q1.us_queued_reqs = 1;
+    #assert tpu_supervisor_is_us_saturated(cfg, i_q1) && !tpu_supervisor_is_fleet_calm(cfg, i_q1);
+
+    i_t79 := base; i_t79.us_ttft_ms_x100 = 79999;
+    #assert !tpu_supervisor_is_us_saturated(cfg, i_t79);
+    i_t80 := base; i_t80.us_ttft_ms_x100 = 80000;
+    #assert tpu_supervisor_is_us_saturated(cfg, i_t80);
+
+    i_act9 := base; i_act9.us_active_slots = 9;
+    #assert !tpu_supervisor_is_fleet_calm(cfg, i_act9);
+    i_la1 := base; i_la1.local_active_slots = 1;
+    #assert !tpu_supervisor_is_fleet_calm(cfg, i_la1);
+    i_lq1 := base; i_lq1.local_queued_reqs = 1;
+    #assert !tpu_supervisor_is_fleet_calm(cfg, i_lq1);
+
+    // Step transitions & streak resets
+    s0 := tpu_supervisor_step(cfg, base);
+    #assert s0.action == TpuFleetAction.hold && s0.next_mode == TpuFleetMode.train_primary;
+    #assert s0.next_saturated_streak == 0 && s0.next_calm_streak == 0;
+
+    i_sat := i_act24; i_sat.consecutive_saturated = 1; i_sat.consecutive_calm = 5;
+    s_hold := tpu_supervisor_step(cfg, i_sat);
+    #assert s_hold.action == TpuFleetAction.hold && s_hold.next_saturated_streak == 2 && s_hold.next_calm_streak == 0;
+
+    i_sat.consecutive_saturated = 2;
+    s_flip := tpu_supervisor_step(cfg, i_sat);
+    #assert s_flip.action == TpuFleetAction.flip_to_serve && s_flip.next_mode == TpuFleetMode.serve_spillover;
+    #assert s_flip.next_saturated_streak == 0 && s_flip.next_calm_streak == 0;
+
+    // Standing promotion & serve_after_train == false
+    i_done := i_sat; i_done.train_finished_clean = true;
+    s_prom := tpu_supervisor_step(cfg, i_done);
+    #assert s_prom.action == TpuFleetAction.promote_standing_serve && s_prom.next_mode == TpuFleetMode.serve_standing;
+    #assert s_prom.next_saturated_streak == 0 && s_prom.next_calm_streak == 0;
+
+    c_noprom := cfg; c_noprom.serve_after_train = false;
+    s_noprom := tpu_supervisor_step(c_noprom, i_done);
+    #assert s_noprom.action == TpuFleetAction.flip_to_serve;
+
+    // Standing mode holds and tracks streaks
+    i_st := base; i_st.mode = TpuFleetMode.serve_standing; i_st.consecutive_calm = 3;
+    s_st := tpu_supervisor_step(cfg, i_st);
+    #assert s_st.action == TpuFleetAction.hold && s_st.next_mode == TpuFleetMode.serve_standing;
+    #assert s_st.next_saturated_streak == 0 && s_st.next_calm_streak == 4;
+
+    i_st_sat := i_act24; i_st_sat.mode = TpuFleetMode.serve_standing; i_st_sat.consecutive_saturated = 2;
+    s_st_sat := tpu_supervisor_step(cfg, i_st_sat);
+    #assert s_st_sat.action == TpuFleetAction.hold && s_st_sat.next_saturated_streak == 3 && s_st_sat.next_calm_streak == 0;
+
+    // Spillover mode dwell & calm streak boundaries
+    i_sp := base; i_sp.mode = TpuFleetMode.serve_spillover;
+    i_sp.mode_dwell_sec = 599; i_sp.consecutive_calm = 11;
+    s_sp_dwell := tpu_supervisor_step(cfg, i_sp);
+    #assert s_sp_dwell.action == TpuFleetAction.hold && s_sp_dwell.next_mode == TpuFleetMode.serve_spillover;
+    #assert s_sp_dwell.next_saturated_streak == 0 && s_sp_dwell.next_calm_streak == 12;
+
+    i_sp.mode_dwell_sec = 600; i_sp.consecutive_calm = 10;
+    s_sp_c11 := tpu_supervisor_step(cfg, i_sp);
+    #assert s_sp_c11.action == TpuFleetAction.hold && s_sp_c11.next_calm_streak == 11;
+
+    i_sp.mode_dwell_sec = 600; i_sp.consecutive_calm = 11;
+    s_sp_back := tpu_supervisor_step(cfg, i_sp);
+    #assert s_sp_back.action == TpuFleetAction.flip_to_train && s_sp_back.next_mode == TpuFleetMode.train_primary;
+    #assert s_sp_back.next_saturated_streak == 0 && s_sp_back.next_calm_streak == 0;
+}
+
+#forall "mode-supervisor-policy never flips SERVE_SPILLOVER to TRAIN while local slots are active" us_act:0..<10,loc_act:1..<4,calm_k:0..<16 {
+    cfg := tpu_supervisor_default_cfg();
+    inp := TpuSupervisorStepInput.{
+        mode                  = TpuFleetMode.serve_spillover,
+        us_probe_ok           = true,
+        us_active_slots       = us_act,
+        us_queued_reqs        = 0,
+        us_ttft_ms_x100       = 5000,
+        local_active_slots    = loc_act,
+        local_queued_reqs     = 0,
+        force_spillover       = false,
+        train_finished_clean  = false,
+        mode_dwell_sec        = 900,
+        consecutive_saturated = 0,
+        consecutive_calm      = calm_k
+    };
+    dec := tpu_supervisor_step(cfg, inp);
+    #assert dec.action != TpuFleetAction.flip_to_train && dec.next_calm_streak == 0;
+}

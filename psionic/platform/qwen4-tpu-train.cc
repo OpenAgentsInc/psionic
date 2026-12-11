@@ -4320,6 +4320,8 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
         q4f::Full40Opts fopt = cli.full40;
         fopt.ans_window = (int)cli.ans_window;
         fopt.tool_ans_window = (int)cli.tool_ans_window;
+        fopt.preempt_sig_ptr = &g_qwen4_preempt_sig;
+        fopt.raise_sigterm_at_step = cli.raise_sigterm_at_step;
         if (fopt.peft_out_dir.empty()) fopt.peft_out_dir = cli.export_peft_dir;
         int64_t since_unix = (int64_t)time(nullptr);
         if (since_unix <= 0) since_unix = 1775000000;
@@ -4337,6 +4339,18 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
         pt_qwen4_lora_free(&f40_lora);
         pt_qwen4_index_close(&idx);
         (void)pt_close();
+        if (rc == 143) {
+            /* Skip pt_close() + libtpu global C++ atexit destructors (which block 10-15s on VFIO teardown)
+               so oa-tpu-mode-supervisor reclaims /dev/vfio immediately in <0.1s after flush! */
+            printf("{\"ok\":true,\"steps\":0,\"model_version\":0,\"preempted\":true,"
+                   "\"budget_stopped\":false,\"final_loss\":0.0,\"hbm_leak_bytes\":0,"
+                   "\"graph_tier\":\"whole-program\",\"exec_cache_hit\":true,\"overlong_think_trajs\":0,"
+                   "\"base_sha256\":\"%s\",\"lora_sha256\":\"\",\"beacon_digest\":\"\"}\n",
+                   idx.base_sha256);
+            fflush(stdout);
+            fflush(stderr);
+            _exit(143);
+        }
         if (rc != 0) {
             sum.status = PT_DEVICE;
             sum.exit_code = rc;
@@ -5454,6 +5468,16 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             const char *v = need_val(a); if (!v) return false; cli.full40.ipo_tau_r = atof(v);
         } else if (strcmp(a, "--think-reject-tau") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.full40.think_reject_tau = atof(v);
+        } else if (strcmp(a, "--think-reject-window") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.think_reject_window = atoi(v);
+        } else if (strcmp(a, "--prune-outer-after-step") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.prune_outer_after_step = atoi(v);
+        } else if (strcmp(a, "--max-site-rel-delta") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.max_site_rel_delta = atof(v);
+        } else if (strcmp(a, "--resume-state") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.resume_state_path = v;
+        } else if (strcmp(a, "--ref-cache") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.ref_cache_path = v;
         } else if (strcmp(a, "--layer-min") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.full40.layer_min = atoi(v);
         } else if (strcmp(a, "--layer-max") == 0) {
@@ -5603,7 +5627,7 @@ int qwen4_tpu_train_cli_main(int argc, char **argv) {
            sum.base_sha256.c_str(),
            sum.lora_sha256.c_str(),
            sum.beacon_digest.c_str());
-    return 0;
+    return sum.preempted ? 143 : 0;
 }
 
 #ifndef QWEN4_TPU_TRAIN_NO_MAIN

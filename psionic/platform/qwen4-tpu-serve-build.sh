@@ -12,7 +12,7 @@ OUT_BIN="${OUT_BIN:-$OUT_DIR/psionic-qwen4-tpu-serve}"
 
 mkdir -p "$OUT_DIR"
 
-if [ "${EMIT_ONLY:-0}" = "1" ] || [ ! -f "$OUT_DIR/qwen4-serve-tpu-coax.c" ]; then
+if [ "${EMIT_ONLY:-0}" = "1" ] || [ "${FORCE_EMIT:-0}" = "1" ] || [ ! -f "$OUT_DIR/qwen4-serve-tpu-coax.c" ]; then
   echo "[build] Emitting C + header from qwen4-serve-tpu-coax.coax..."
   "$COAX_BIN" c "$SCRIPT_DIR/qwen4-serve-tpu-coax.coax" \
     --pkg "coax=$COAX_LIB" \
@@ -22,6 +22,7 @@ if [ "${EMIT_ONLY:-0}" = "1" ] || [ ! -f "$OUT_DIR/qwen4-serve-tpu-coax.c" ]; th
 fi
 
 ln -sf qwen4-serve-tpu-coax.h "$OUT_DIR/qwen4-train-coax.h"
+ln -sf qwen4-serve-tpu-coax.h "$OUT_DIR/tpu-coax.h"
 
 if [ "${EMIT_ONLY:-0}" = "1" ]; then
   echo "[build] EMIT_ONLY=1 complete: $OUT_DIR/qwen4-serve-tpu-coax.{c,h}"
@@ -53,3 +54,27 @@ echo "[build] Linking $OUT_BIN..."
   -o "$OUT_BIN"
 
 echo "[build] Built $OUT_BIN ($(ls -lh "$OUT_BIN" | awk '{print $5}'))"
+
+SUP_BIN="${SUP_BIN:-$OUT_DIR/oa-tpu-mode-supervisor}"
+echo "[build] Linking $SUP_BIN..."
+"$CXX" -O2 -std=c++14 -Wall -Wextra \
+  -I"$OUT_DIR" -I"$SCRIPT_DIR" \
+  "$SCRIPT_DIR/tpu-mode-supervisor.cc" \
+  "$OUT_DIR/q4_serve_coax.o" \
+  -lpthread -lm \
+  -o "$SUP_BIN"
+echo "[build] Built $SUP_BIN ($(ls -lh "$SUP_BIN" | awk '{print $5}'))"
+
+if [ "${BUILD_TRAIN:-1}" = "1" ]; then
+  TRAIN_BIN="${TRAIN_BIN:-$OUT_DIR/psionic-qwen4-tpu-train}"
+  echo "[build] Linking $TRAIN_BIN..."
+  "$CXX" -O2 -std=c++14 $OMP_FLAGS -Wall -Wextra -Wno-unused-function -Wno-unused-parameter \
+    -I"$OUT_DIR" -I"$SCRIPT_DIR" \
+    "$SCRIPT_DIR/qwen4-tpu-train.cc" \
+    "$OUT_DIR/q4_serve_coax.o" \
+    "$OUT_DIR/tpu-host.o" \
+    "$OUT_DIR/tpu-qwen4-loader.o" \
+    -lpthread -ldl -lm \
+    -o "$TRAIN_BIN"
+  echo "[build] Built $TRAIN_BIN ($(ls -lh "$TRAIN_BIN" | awk '{print $5}'))"
+fi
