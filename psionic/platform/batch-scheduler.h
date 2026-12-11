@@ -65,6 +65,9 @@ typedef struct {
     double draft_ms_dflash2;
     double init_base_ms;      /* 0 => default 14.0 ms */
     double init_gamma_ms;     /* 0 => default 1.2 ms */
+    int prefill_chunk_min;    /* 0 => auto 128 when adaptive_prefill enabled */
+    bool adaptive_prefill;    /* true => dynamic 1024/512/256/128 chunking by active decode slots */
+    int max_dec_burst;        /* max pure-decode steps between prefill chunks when over target_tpot_ns */
 } PsBatchConfig;
 
 typedef struct {
@@ -123,6 +126,7 @@ typedef struct {
     int aborted_slots[PS_BATCH_MAX_SLOTS];
     int n_retired_slots;      /* slots retired at end of step upon hitting max_tokens */
     int retired_slots[PS_BATCH_MAX_SLOTS];
+    int prefill_chunk_limit;  /* dynamic prefill_chunk selected for this step */
 } PsBatchStepPlan;
 
 typedef struct {
@@ -220,6 +224,19 @@ int ps_batch_publish_token(PsBatchScheduler *sched, int64_t req_id, int32_t toke
 
 /* Worker-side: abort a request with PS_FINISH_ERROR (waking HTTP waiter & freeing slot). */
 void ps_batch_fail_request(PsBatchScheduler *sched, int64_t req_id);
+
+/* Worker-side: check if req_id was cancelled or its client socket disconnected. */
+bool ps_batch_is_aborted(PsBatchScheduler *sched, int64_t req_id);
+
+/* Worker-side: detach and abort an active request immediately mid-step. Returns >=0 physical slot if running, -1 otherwise. */
+int ps_batch_abort_request(PsBatchScheduler *sched, int64_t req_id);
+
+/* Worker-side: feed measured GPU decode & prefill nanosecond step timings into #authority adaptive pacing. */
+void ps_batch_observe_step_timing(PsBatchScheduler *sched, int n_dec, int64_t dec_ns,
+                                  int pf_tokens, int64_t pf_ns);
+
+/* Thread-safe read of the latest dynamic prefill_chunk limit. */
+int ps_batch_last_prefill_chunk(PsBatchScheduler *sched);
 
 /* Fast CPU suffix N-gram draft proposer over a request's prompt + generated token history. */
 int ps_batch_propose_ngram(PsBatchScheduler *sched, int64_t req_id, int max_k,

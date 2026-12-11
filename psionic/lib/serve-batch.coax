@@ -468,6 +468,10 @@ CB_LIVE_POOL :: 64;
 CB_LIVE_MAX_KV :: 16777216;
 CB_PREFILL_CHUNK_MIN :: 256;
 CB_PREFILL_CHUNK_MAX :: 512;
+CB_ADAPTIVE_CHUNK_IDLE :: 1024;
+CB_ADAPTIVE_CHUNK_LOW  :: 512;
+CB_ADAPTIVE_CHUNK_MID  :: 256;
+CB_ADAPTIVE_CHUNK_HIGH :: 128;
 CB_FORK_MIN_PREFIX :: 64;
 
 CbSlotPhase :: enum u8 {free;queued;running;}
@@ -476,6 +480,9 @@ CbLiveConfig :: struct {
     max_slots:int;
     max_step_tokens:int;
     prefill_chunk:int;
+    prefill_chunk_min:int;
+    adaptive_prefill:bool;
+    max_dec_burst:int;
     kv_budget:int;
     state_overhead:int;
     clients:int;
@@ -532,6 +539,8 @@ CbLiveState :: struct {
     work:[32]CbLiveWork;
     n_work:int;
     step_tokens:int;
+    last_prefill_chunk:int;
+    dec_burst:int;
     retired_req:[32]int;
     retired_slot:[32]int;
     n_retired:int;
@@ -540,6 +549,16 @@ CbLiveState :: struct {
 cb_live_default_chunk :: (max_slots:int)->int #export_c #effects(all) {
     if max_slots>=8 {return CB_PREFILL_CHUNK_MIN;}
     return CB_PREFILL_CHUNK_MAX;
+}
+
+cb_live_adaptive_chunk :: (n_dec:int,min_chunk:int,max_chunk:int)->int #export_c #effects(all) {
+    lo:=cb_max(1,min_chunk);
+    hi:=cb_max(lo,max_chunk);
+    tier:=CB_ADAPTIVE_CHUNK_IDLE;
+    if n_dec>=16 {tier=CB_ADAPTIVE_CHUNK_HIGH;}
+    else if n_dec>=4 {tier=CB_ADAPTIVE_CHUNK_MID;}
+    else if n_dec>=1 {tier=CB_ADAPTIVE_CHUNK_LOW;}
+    return cb_min(cb_max(tier,lo),hi);
 }
 
 cb_live_common_prefix :: (a:[] const s32,b:[] const s32)->int #export_c #effects(all) {
@@ -559,6 +578,8 @@ cb_live_init :: (cfg:CbLiveConfig)->CbLiveState #export_c #effects(all) {
     s.status=CbStatus.config;
     if cfg.max_slots<1 || cfg.max_slots>CB_LIVE_SLOTS || cfg.max_step_tokens<cfg.max_slots || cfg.max_step_tokens>CB_TOKENS {return s;}
     if cfg.prefill_chunk<1 || cfg.prefill_chunk>cfg.max_step_tokens {return s;}
+    if cfg.prefill_chunk_min<0 || cfg.prefill_chunk_min>cfg.prefill_chunk {return s;}
+    if cfg.max_dec_burst<0 || cfg.max_dec_burst>CB_STEPS {return s;}
     if cfg.kv_budget>CB_LIVE_MAX_KV || cfg.state_overhead<0 || cfg.state_overhead>=cfg.kv_budget {return s;}
     if cfg.clients<1 || cfg.clients>CB_CLIENTS {return s;}
     for c:0..<cfg.clients {if cfg.weight[c]<1 || cfg.weight[c]>CB_WEIGHT {return s;}}
@@ -566,8 +587,19 @@ cb_live_init :: (cfg:CbLiveConfig)->CbLiveState #export_c #effects(all) {
     if cfg.target_tpot_ns>0 && (cfg.base_step_ns<1 || cfg.row_ns<1) {return s;}
     for sl:0..<CB_LIVE_SLOTS {s.phys_pool[sl]= -1;}
     for p:0..<CB_LIVE_POOL {s.slot_of[p]= -1;}
+    s.last_prefill_chunk=cfg.prefill_chunk;
     s.next_req_id=1;
     s.status=CbStatus.ok;
+    return s;
+}
+
+cb_live_update_timing :: (from:CbLiveState,base_step_ns:int,row_ns:int)->CbLiveState #export_c #effects(all) {
+    s:=from;
+    if s.status!=CbStatus.ok {s.last_status=s.status;return s;}
+    if base_step_ns<1 || row_ns<1 {s.last_status=CbStatus.config;return s;}
+    s.cfg.base_step_ns=base_step_ns;
+    s.cfg.row_ns=row_ns;
+    s.last_status=CbStatus.ok;
     return s;
 }
 
@@ -741,26 +773,51 @@ cb_live_step :: (from:CbLiveState)->CbLiveState #export_c #effects(all) {
         }
     }
     n_dec:=s.n_work;
+    min_c:=ifx s.cfg.prefill_chunk_min>0 then s.cfg.prefill_chunk_min else cb_min(CB_ADAPTIVE_CHUNK_HIGH,s.cfg.prefill_chunk);
+    chunk_cap:=ifx s.cfg.adaptive_prefill then cb_live_adaptive_chunk(n_dec,min_c,s.cfg.prefill_chunk) else s.cfg.prefill_chunk;
+    s.last_prefill_chunk=chunk_cap;
     pf_budget:=s.cfg.max_step_tokens-n_dec;
+    if s.cfg.adaptive_prefill && n_dec>0 {
+        pf_budget=cb_min(pf_budget,chunk_cap);
+    }
     if n_dec>0 && s.cfg.target_tpot_ns>0 {
         cur_ns:=s.cfg.base_step_ns+(n_dec-1)*s.cfg.row_ns;
         tpot_cap:=0;
         if s.cfg.target_tpot_ns>cur_ns {tpot_cap=(s.cfg.target_tpot_ns-cur_ns)/s.cfg.row_ns;} // mutant: equivalent (at target_tpot_ns == cur_ns numerator is 0 so tpot_cap stays 0)
-        pf_budget=cb_min(pf_budget,tpot_cap);
+        if s.cfg.adaptive_prefill && s.cfg.max_dec_burst>0 && tpot_cap<min_c {
+            if s.dec_burst>=s.cfg.max_dec_burst {
+                pf_budget=cb_min(pf_budget,min_c);
+            } else {
+                pf_budget=0;
+            }
+        } else {
+            pf_budget=cb_min(pf_budget,tpot_cap);
+        }
     }
+    has_pf_wait:=false;
+    ran_pf:=false;
     for k:0..<s.n_running {
         sl:=s.run_order[k];
         p:=s.phys_pool[sl];
         left:=s.prompt_len[p]-s.filled[p];
-        if left>0 && pf_budget>0 {
-            n:=cb_min(cb_min(left,s.cfg.prefill_chunk),pf_budget);
-            done_pf:=n==left;
-            s.work[s.n_work]=CbLiveWork.{slot=sl,pool_idx=p,req_id=s.req_id[p],pos=s.filled[p],count=n,is_decode=false,emit=done_pf};
-            s.n_work+=1;
-            s.filled[p]+=n;
-            pf_budget-=n;
-            if done_pf {s.emitted[p]=1;}
+        if left>0 {
+            has_pf_wait=true;
+            if pf_budget>0 {
+                n:=cb_min(cb_min(left,chunk_cap),pf_budget);
+                done_pf:=n==left;
+                s.work[s.n_work]=CbLiveWork.{slot=sl,pool_idx=p,req_id=s.req_id[p],pos=s.filled[p],count=n,is_decode=false,emit=done_pf};
+                s.n_work+=1;
+                s.filled[p]+=n;
+                pf_budget-=n;
+                ran_pf=true;
+                if done_pf {s.emitted[p]=1;}
+            }
         }
+    }
+    if has_pf_wait && !ran_pf {
+        s.dec_burst+=1;
+    } else {
+        s.dec_burst=0;
     }
     for k:0..<s.n_work {s.step_tokens+=s.work[k].count;}
     m:=0;
@@ -998,4 +1055,187 @@ cb_live_step :: (from:CbLiveState)->CbLiveState #export_c #effects(all) {
             #assert req_map[i]== -1 && got[i]==0;
         }
     }
+}
+
+#test "IE-04 adaptive prefill_chunk(n_dec), timing updates, and starvation-free decode-burst pacing" {
+    // Exact tier schedule: n_dec==0 -> 1024, 1..3 -> 512, 4..15 -> 256, >=16 -> 128.
+    #assert cb_live_adaptive_chunk(-1,128,1024)==1024 && cb_live_adaptive_chunk(0,128,1024)==1024;
+    #assert cb_live_adaptive_chunk(1,128,1024)==512 && cb_live_adaptive_chunk(3,128,1024)==512;
+    #assert cb_live_adaptive_chunk(4,128,1024)==256 && cb_live_adaptive_chunk(15,128,1024)==256;
+    #assert cb_live_adaptive_chunk(16,128,1024)==128 && cb_live_adaptive_chunk(32,128,1024)==128;
+
+    // Clamping bounds: min_chunk floor (>=1) and max_chunk ceiling (>=lo), plus un-clamped 1024 idle tier.
+    #assert cb_live_adaptive_chunk(0,128,2048)==1024;
+    #assert cb_live_adaptive_chunk(20,0,0)==1 && cb_live_adaptive_chunk(20,-5,0)==1;
+    #assert cb_live_adaptive_chunk(20,1,1)==1 && cb_live_adaptive_chunk(20,2,2)==2;
+    #assert cb_live_adaptive_chunk(20,192,1024)==192;
+    #assert cb_live_adaptive_chunk(0,64,768)==768;
+    #assert cb_live_adaptive_chunk(0,300,200)==300;
+
+    // Config validation for prefill_chunk_min, max_dec_burst, and cb_live_update_timing.
+    acfg:=CbLiveConfig.{
+        max_slots=20,max_step_tokens=2048,prefill_chunk=1024,prefill_chunk_min=0,adaptive_prefill=true,max_dec_burst=3,
+        kv_budget=262144,state_overhead=0,clients=2,weight=[8]int.[1,1,0,0,0,0,0,0],
+        target_tpot_ns=0,base_step_ns=0,row_ns=0
+    };
+    s0:=cb_live_init(acfg);
+    #assert s0.status==CbStatus.ok && s0.last_prefill_chunk==1024;
+    bad:=acfg;bad.prefill_chunk_min=-1;#assert cb_live_init(bad).status==CbStatus.config;
+    bad=acfg;bad.prefill_chunk_min=1024;#assert cb_live_init(bad).status==CbStatus.ok;
+    bad=acfg;bad.prefill_chunk_min=1025;#assert cb_live_init(bad).status==CbStatus.config;
+    bad=acfg;bad.max_dec_burst=-1;#assert cb_live_init(bad).status==CbStatus.config;
+    bad=acfg;bad.max_dec_burst=CB_STEPS;#assert cb_live_init(bad).status==CbStatus.ok;
+    bad=acfg;bad.max_dec_burst=CB_STEPS+1;#assert cb_live_init(bad).status==CbStatus.config;
+
+    #assert cb_live_update_timing(cb_live_init(CbLiveConfig.{}),10,10).last_status==CbStatus.config;
+    s_bad_upd:=cb_live_update_timing(s0,0,10);
+    #assert s_bad_upd.last_status==CbStatus.config && cb_live_update_timing(s0,10,0).last_status==CbStatus.config;
+    s_upd:=cb_live_update_timing(s_bad_upd,1,1);
+    #assert s_upd.last_status==CbStatus.ok && s_upd.cfg.base_step_ns==1 && s_upd.cfg.row_ns==1;
+
+    // Solo idle prefill (n_dec==0): uses chunk=1024, and two concurrent idle 800-tok prefills share max_step_tokens=2048 (1600 total).
+    si:=cb_live_init(acfg);
+    si=cb_live_submit(si,0,800,4);
+    si=cb_live_submit(si,0,800,4);
+    si=cb_live_step(si);
+    #assert si.last_prefill_chunk==1024 && si.n_work==2 && si.work[0].count==800 && si.work[1].count==800 && si.step_tokens==1600;
+
+    // Active decode n_dec==1: chunk_cap drops to 512 AND caps total prefill across multiple slots to 512 (300 + 212 == 512, not 812!).
+    s1:=cb_live_init(acfg);
+    s1=cb_live_submit(s1,0,2,8);
+    s1=cb_live_step(s1);
+    s1=cb_live_submit(s1,1,300,2);
+    s1=cb_live_submit(s1,1,400,2);
+    s1=cb_live_step(s1);
+    #assert s1.last_prefill_chunk==512 && s1.n_work==3 && s1.work[0].is_decode;
+    #assert !s1.work[1].is_decode && s1.work[1].count==300 && !s1.work[2].is_decode && s1.work[2].count==212 && s1.step_tokens==513;
+
+    // Active decode n_dec==4 -> chunk_cap==256; n_dec==16 -> chunk_cap==128 (with default min_c==128 and small prefill_chunk==64 -> min_c==64).
+    s16:=cb_live_init(acfg);
+    for i:0..<16 {s16=cb_live_submit(s16,i%2,1,6);}
+    s16=cb_live_step(s16);
+    s16=cb_live_submit(s16,0,600,2);
+    s4:=cb_live_init(acfg);
+    for i:0..<4 {s4=cb_live_submit(s4,i%2,1,6);}
+    s4=cb_live_step(s4);
+    s4=cb_live_submit(s4,0,600,2);
+    s4=cb_live_step(s4);
+    #assert s4.last_prefill_chunk==256 && s4.work[4].count==256;
+    s16=cb_live_step(s16);
+    #assert s16.last_prefill_chunk==128 && s16.work[16].count==128;
+
+    small_cfg:=acfg;small_cfg.prefill_chunk=64;
+    ssmall:=cb_live_init(small_cfg);
+    for i:0..<16 {ssmall=cb_live_submit(ssmall,0,1,4);}
+    ssmall=cb_live_step(ssmall);
+    ssmall=cb_live_submit(ssmall,0,200,2);
+    ssmall=cb_live_step(ssmall);
+    #assert ssmall.last_prefill_chunk==64 && ssmall.work[16].count==64;
+
+    min1_cfg:=acfg;min1_cfg.prefill_chunk_min=1;
+    smin1:=cb_live_init(min1_cfg);
+    smin1=cb_live_update_timing(smin1,34000000,1000000);
+    smin1.cfg.target_tpot_ns=35000000;
+    smin1=cb_live_submit(smin1,0,1,6);
+    smin1=cb_live_step(smin1);
+    smin1=cb_live_submit(smin1,0,100,2);
+    smin1=cb_live_step(smin1); // tpot_cap == 1 == min_c -> runs immediately without waiting burst!
+    #assert smin1.n_work==2 && smin1.work[1].count==1 && smin1.dec_burst==0;
+
+    // Decode-burst pacing when tpot_cap < min_c:
+    // 1) Pure decode with NO waiting prefill keeps dec_burst == 0 across steps.
+    bcfg:=acfg;bcfg.prefill_chunk_min=128;bcfg.max_dec_burst=3;bcfg.target_tpot_ns=35000000;bcfg.base_step_ns=24000000;bcfg.row_ns=100000;
+    // Note: at row_ns=100000 (0.1ms), avail=11ms -> tpot_cap=110 < min_c(128)!
+    sb:=cb_live_init(bcfg);
+    sb=cb_live_submit(sb,0,1,12);
+    sb=cb_live_step(sb); // prefill r0
+    sb=cb_live_step(sb); // pure decode, no pf waiting -> dec_burst stays 0
+    sb=cb_live_step(sb);
+    #assert sb.dec_burst==0;
+    // 2) Submit a 500-token prefill: steps 1, 2, 3 run pure decode (dec_burst = 1, 2, 3), step 4 runs min_c=128 prefill & resets dec_burst=0!
+    sb=cb_live_submit(sb,1,500,2);
+    sb=cb_live_step(sb);#assert sb.n_work==1 && sb.work[0].is_decode && sb.dec_burst==1;
+    sb=cb_live_step(sb);#assert sb.n_work==1 && sb.work[0].is_decode && sb.dec_burst==2;
+    sb=cb_live_step(sb);#assert sb.n_work==1 && sb.work[0].is_decode && sb.dec_burst==3;
+    sb=cb_live_step(sb);#assert sb.n_work==2 && !sb.work[1].is_decode && sb.work[1].count==128 && sb.dec_burst==0;
+    sb=cb_live_step(sb);#assert sb.n_work==1 && sb.dec_burst==1;
+
+    // Tight max_step_tokens on burst step still clamps to max_step_tokens - n_dec!
+    tcfg:=bcfg;tcfg.max_slots=4;tcfg.max_step_tokens=64;tcfg.prefill_chunk=60;tcfg.prefill_chunk_min=60;tcfg.max_dec_burst=1;
+    st:=cb_live_init(tcfg);
+    for i:0..<4 {st=cb_live_submit(st,0,1,6);}
+    st=cb_live_step(st);
+    st=cb_live_submit(st,1,200,2); // wait: max_slots=4, need a free slot: use 3 decodes + 1 prefill -> max_step_tokens - 3 = 61 vs 58!
+    st2_cfg:=tcfg;st2_cfg.max_step_tokens=62;st2_cfg.target_tpot_ns=25000000;
+    st2:=cb_live_init(st2_cfg);
+    for i:0..<3 {st2=cb_live_submit(st2,0,1,6);}
+    st2=cb_live_step(st2);
+    st2=cb_live_submit(st2,1,200,2);
+    st2=cb_live_step(st2);#assert st2.n_work==3 && st2.dec_burst==1;
+    st2=cb_live_step(st2);#assert st2.n_work==4 && st2.work[3].count==59 && st2.step_tokens==62;
+
+    // Exact boundary tpot_cap == min_c (128) runs every step with 0 burst delay:
+    ecfg:=bcfg;ecfg.target_tpot_ns=36800000; // 24.0ms + 128*0.1ms = 36.8ms -> tpot_cap == 128 == min_c!
+    se:=cb_live_init(ecfg);
+    se=cb_live_submit(se,0,1,6);
+    se=cb_live_step(se);
+    se=cb_live_submit(se,1,400,2);
+    se=cb_live_step(se);
+    #assert se.n_work==2 && se.work[1].count==128 && se.dec_burst==0;
+
+    // Default prefill_chunk_min == 0 resolves min_c to 128 on burst step (not 0!):
+    d0cfg:=bcfg;d0cfg.prefill_chunk_min=0;d0cfg.max_dec_burst=1;
+    sd0:=cb_live_init(d0cfg);
+    sd0=cb_live_submit(sd0,0,1,6);sd0=cb_live_step(sd0);
+    sd0=cb_live_submit(sd0,1,400,2);
+    sd0=cb_live_step(sd0);#assert sd0.n_work==1 && sd0.dec_burst==1;
+    sd0=cb_live_step(sd0);#assert sd0.n_work==2 && sd0.work[1].count==128 && sd0.dec_burst==0;
+
+    // max_dec_burst == 0 with adaptive_prefill == true uses strict tpot_cap (10 tokens, not min_c=128):
+    nbcfg:=bcfg;nbcfg.max_dec_burst=0;nbcfg.target_tpot_ns=25000000; // tpot_cap == 10 < 128
+    snb:=cb_live_init(nbcfg);
+    snb=cb_live_submit(snb,0,1,6);snb=cb_live_step(snb);
+    snb=cb_live_submit(snb,1,400,2);
+    snb=cb_live_step(snb);#assert snb.n_work==2 && snb.work[1].count==10;
+
+    // adaptive_prefill == false ignores max_dec_burst even when max_dec_burst > 0 and tpot_cap == 0:
+    offcfg:=bcfg;offcfg.adaptive_prefill=false;offcfg.max_dec_burst=1;offcfg.target_tpot_ns=20000000; // tpot_cap == 0
+    soff:=cb_live_init(offcfg);
+    soff=cb_live_submit(soff,0,1,6);soff=cb_live_step(soff);
+    soff=cb_live_submit(soff,1,400,2);
+    soff=cb_live_step(soff);#assert soff.n_work==1;
+    soff=cb_live_step(soff);#assert soff.n_work==1;
+}
+
+#forall "adaptive prefill preserves exact token budgets, starvation-free progress, and solo batch invariance" seed:0..<60 {
+    w:=cbx_work(seed);
+    acfg:=CbLiveConfig.{
+        max_slots=cb_max(2,w.cfg.slots),
+        max_step_tokens=cb_max(16,w.cfg.tokens*4),
+        prefill_chunk=16,
+        prefill_chunk_min=2,
+        adaptive_prefill=true,
+        max_dec_burst=2,
+        kv_budget=w.cfg.kv,
+        state_overhead=w.cfg.state,
+        clients=w.cfg.clients,
+        weight=w.cfg.weight,
+        target_tpot_ns=20000000,
+        base_step_ns=19000000,
+        row_ns=1000000
+    };
+    ls:=cb_live_init(acfg);
+    #assert ls.status==CbStatus.ok;
+    for i:0..<w.n {
+        if w.req[i].arrive==0 {
+            ls=cb_live_submit(ls,w.req[i].client,w.req[i].prompt,w.req[i].output);
+        }
+    }
+    guard:=0;
+    while (ls.n_running>0 || ls.n_queued>0) && guard<400 {
+        ls=cb_live_step(ls);
+        #assert ls.step_tokens<=acfg.max_step_tokens && ls.dec_burst<=acfg.max_dec_burst;
+        guard+=1;
+    }
+    #assert ls.n_running==0 && ls.n_queued==0 && ls.kv_used==0;
 }

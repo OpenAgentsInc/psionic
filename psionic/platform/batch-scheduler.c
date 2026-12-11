@@ -95,6 +95,8 @@ struct PsBatchScheduler {
     float *sample_scratch;
     int *sample_idx;
     int sample_cap;
+    double ewma_dec_ns;
+    double ewma_pf_tok_ns;
 };
 
 /* ---- Portable Synchronization & Clock Helpers ----------------------------- */
@@ -197,12 +199,19 @@ bool ps_batch_socket_disconnected(int fd) {
 #else
     struct pollfd pfd;
     pfd.fd = fd;
+#ifdef POLLRDHUP
+    pfd.events = POLLIN | POLLRDHUP;
+#else
     pfd.events = POLLIN;
+#endif
     pfd.revents = 0;
     int rc = poll(&pfd, 1, 0);
     if (rc < 0) return errno != EINTR;
     if (rc == 0) return false;
     if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return true;
+#ifdef POLLRDHUP
+    if (pfd.revents & POLLRDHUP) return true;
+#endif
     if (pfd.revents & POLLIN) {
         char b = 0;
 #ifdef MSG_DONTWAIT
@@ -284,7 +293,7 @@ int ps_batch_create(const PsBatchConfig *cfg, PsBatchScheduler **out_sched) {
     coax_t_CbLiveConfig lcfg;
     memset(&lcfg, 0, sizeof(lcfg));
     lcfg.max_slots = cfg->max_slots;
-    int def_chunk = (int)cb_live_default_chunk((int64_t)cfg->max_slots);
+    int def_chunk = cfg->adaptive_prefill ? 1024 : (int)cb_live_default_chunk((int64_t)cfg->max_slots);
     int chunk = cfg->prefill_chunk > 0 ? cfg->prefill_chunk : def_chunk;
     int step_tok = cfg->max_step_tokens > 0 ? cfg->max_step_tokens : (chunk > cfg->max_slots * 64 ? chunk : cfg->max_slots * 64);
     if (step_tok > 4096) step_tok = 4096;
@@ -292,6 +301,13 @@ int ps_batch_create(const PsBatchConfig *cfg, PsBatchScheduler **out_sched) {
     if (chunk > step_tok) chunk = step_tok;
     lcfg.max_step_tokens = step_tok;
     lcfg.prefill_chunk = chunk;
+    lcfg.adaptive_prefill = cfg->adaptive_prefill;
+    if (cfg->prefill_chunk_min > 0) {
+        lcfg.prefill_chunk_min = cfg->prefill_chunk_min > chunk ? chunk : cfg->prefill_chunk_min;
+    } else {
+        lcfg.prefill_chunk_min = 0;
+    }
+    lcfg.max_dec_burst = cfg->max_dec_burst > 0 ? (cfg->max_dec_burst > 8192 ? 8192 : cfg->max_dec_burst) : 0;
     lcfg.kv_budget = cfg->kv_budget_tokens;
     lcfg.state_overhead = cfg->state_overhead;
     lcfg.clients = cfg->num_clients > 0 ? cfg->num_clients : 8;
@@ -346,6 +362,8 @@ int ps_batch_create(const PsBatchConfig *cfg, PsBatchScheduler **out_sched) {
 #endif
     s->cb = cb;
     s->sc = sc;
+    s->ewma_dec_ns = (double)(lcfg.base_step_ns > 0 ? lcfg.base_step_ns : 15000000LL);
+    s->ewma_pf_tok_ns = (double)(lcfg.row_ns > 0 ? lcfg.row_ns : 500000LL);
     *out_sched = s;
     return 0;
 }
@@ -481,7 +499,7 @@ int ps_batch_submit(PsBatchScheduler *s, const PsBatchRequest *req, PsBatchTicke
 int ps_batch_wait_event(PsBatchScheduler *s, PsBatchTicket *t, PsBatchEvent *out_ev, int timeout_ms) {
     if (!s || !t || !out_ev) return -1;
     bs_lock(s);
-    if (t->ev_count == 0 && !t->done && !s->shutdown_flag && timeout_ms != 0) {
+    if (t->ev_count == 0 && !t->done && !t->cancel_requested && !s->shutdown_flag && timeout_ms != 0) {
         bs_cond_wait_ms(&t->cv, &s->mu, timeout_ms);
     }
     if (t->ev_count > 0) {
@@ -491,16 +509,25 @@ int ps_batch_wait_event(PsBatchScheduler *s, PsBatchTicket *t, PsBatchEvent *out
         bs_unlock(s);
         return 1;
     }
-    int rc = (t->done || s->shutdown_flag) ? -1 : 0;
+    int rc = (t->done || t->cancel_requested || s->shutdown_flag) ? -1 : 0;
     bs_unlock(s);
     return rc;
 }
+
+static void bs_detach_pool_locked(PsBatchScheduler *s, int p, PsFinishReason fin, int64_t now);
 
 void ps_batch_cancel(PsBatchScheduler *s, PsBatchTicket *t) {
     if (!s || !t) return;
     bs_lock(s);
     if (!t->done && !t->cancel_requested) {
         t->cancel_requested = true;
+        int p = t->pool_idx;
+        if (p >= 0 && p < PS_BATCH_MAX_POOL && s->by_pool[p] == t &&
+            s->cb.phase.e[p] == COAX_CbSlotPhase_queued) {
+            bs_detach_pool_locked(s, p, PS_FINISH_ABORT, ps_batch_now_ns());
+        } else {
+            bs_signal_ticket(t);
+        }
         bs_signal_worker(s);
     }
     bs_unlock(s);
@@ -558,6 +585,16 @@ bool ps_batch_plan_prefix_fork(PsBatchScheduler *s, PsBatchForkPlan *out_fork) {
     if (s->shutdown_flag || s->cb.n_queued < 2 || free_slots < 2) {
         bs_unlock(s);
         return false;
+    }
+    if (s->cb.cfg.adaptive_prefill && s->cb.n_running > 0) {
+        for (int r = 0; r < (int)s->cb.n_running; r++) {
+            int sl = (int)s->cb.run_order.e[r];
+            int rp = (sl >= 0 && sl < PS_BATCH_MAX_SLOTS) ? (int)s->cb.phys_pool.e[sl] : -1;
+            if (rp >= 0 && rp < PS_BATCH_MAX_POOL && s->cb.filled.e[rp] == s->cb.prompt_len.e[rp]) {
+                bs_unlock(s);
+                return false;
+            }
+        }
     }
 
     /* Pick the oldest waiting request (lowest seq) as candidate fork leader. */
@@ -698,6 +735,7 @@ int ps_batch_step(PsBatchScheduler *s, PsBatchStepPlan *out_plan) {
     out_plan->n_running_after = (int)s->cb.n_running;
     out_plan->n_queued_after = (int)s->cb.n_queued;
     out_plan->n_retired_slots = (int)s->cb.n_retired;
+    out_plan->prefill_chunk_limit = (int)s->cb.last_prefill_chunk;
     for (int k = 0; k < out_plan->n_items; k++) {
         coax_t_CbLiveWork wk = s->cb.work.e[k];
         PsBatchWorkItem *it = &out_plan->items[k];
@@ -1002,6 +1040,94 @@ void ps_batch_fail_request(PsBatchScheduler *s, int64_t req_id) {
     bs_unlock(s);
 }
 
+bool ps_batch_is_aborted(PsBatchScheduler *s, int64_t req_id) {
+    if (!s || req_id < 1) return true;
+    bs_lock(s);
+    PsBatchTicket *t = bs_find_ticket_locked(s, req_id);
+    if (!t || t->done || t->cancel_requested) {
+        bs_unlock(s);
+        return true;
+    }
+    int fd = t->client_fd;
+    bs_unlock(s);
+    if (fd >= 0 && ps_batch_socket_disconnected(fd)) {
+        bs_lock(s);
+        t = bs_find_ticket_locked(s, req_id);
+        if (t && !t->done) {
+            t->cancel_requested = true;
+            bs_signal_ticket(t);
+        }
+        bs_unlock(s);
+        return true;
+    }
+    return false;
+}
+
+int ps_batch_abort_request(PsBatchScheduler *s, int64_t req_id) {
+    if (!s || req_id < 1) return -1;
+    bs_lock(s);
+    int sl = -1;
+    PsBatchTicket *t = bs_find_ticket_locked(s, req_id);
+    if (t) {
+        int p = t->pool_idx;
+        if (p >= 0 && p < PS_BATCH_MAX_POOL && s->by_pool[p] == t) {
+            if (s->cb.phase.e[p] == COAX_CbSlotPhase_running) {
+                sl = (int)s->cb.slot_of.e[p];
+            }
+            bs_detach_pool_locked(s, p, PS_FINISH_ABORT, ps_batch_now_ns());
+        } else {
+            if (!t->done) {
+                t->done = true;
+                bs_push_event_locked(t, -1, t->emitted_count, PS_FINISH_ABORT, ps_batch_now_ns());
+            }
+            if (bs_unlink_retiring_locked(s, t)) {
+                bs_ticket_unref_locked(t);
+            }
+        }
+    }
+    bs_unlock(s);
+    return sl;
+}
+
+void ps_batch_observe_step_timing(PsBatchScheduler *s, int n_dec, int64_t dec_ns,
+                                  int pf_tokens, int64_t pf_ns) {
+    if (!s) return;
+    bs_lock(s);
+    bool changed = false;
+    if (n_dec > 0 && dec_ns > 0) {
+        s->ewma_dec_ns = 0.75 * s->ewma_dec_ns + 0.25 * (double)dec_ns;
+        changed = true;
+    }
+    if (pf_tokens > 0 && pf_ns > 0) {
+        double per_tok = (double)pf_ns / (double)pf_tokens;
+        if (per_tok < 1000.0) per_tok = 1000.0;
+        s->ewma_pf_tok_ns = 0.75 * s->ewma_pf_tok_ns + 0.25 * per_tok;
+        changed = true;
+    }
+    if (changed && s->cb.cfg.target_tpot_ns > 0) {
+        int64_t row_ns = (int64_t)s->ewma_pf_tok_ns;
+        if (row_ns < 1) row_ns = 1;
+        int eff_dec = n_dec > 1 ? n_dec : 1;
+        int64_t base_ns = (int64_t)s->ewma_dec_ns - (int64_t)(eff_dec - 1) * row_ns;
+        if (base_ns < 1000) base_ns = 1000;
+        coax_t_CbLiveState next = cb_live_update_timing(s->cb, base_ns, row_ns);
+        if (next.last_status == COAX_CbStatus_ok) {
+            s->cb = next;
+        }
+    }
+    bs_unlock(s);
+}
+
+int ps_batch_last_prefill_chunk(PsBatchScheduler *s) {
+    if (!s) return 0;
+    bs_lock(s);
+    int c = (s->cb.cfg.adaptive_prefill && s->cb.n_running == 0)
+            ? (int)s->cb.cfg.prefill_chunk
+            : (int)s->cb.last_prefill_chunk;
+    bs_unlock(s);
+    return c;
+}
+
 /* ---- N-Gram Lookup Proposer & SpeculationController Wrappers -------------- */
 
 int ps_batch_propose_ngram(PsBatchScheduler *s, int64_t req_id, int max_k,
@@ -1101,8 +1227,16 @@ void ps_batch_spec_observe(PsBatchScheduler *s, int concurrency, PsSpecSource so
 void ps_batch_stats(PsBatchScheduler *s, int *out_running, int *out_queued, int *out_kv_used) {
     if (!s) return;
     bs_lock(s);
-    if (out_running) *out_running = (int)s->cb.n_running;
-    if (out_queued)  *out_queued  = (int)s->cb.n_queued;
+    int run_act = 0;
+    int q_act = 0;
+    for (int p = 0; p < PS_BATCH_MAX_POOL; p++) {
+        PsBatchTicket *t = s->by_pool[p];
+        if (!t || t->done || t->cancel_requested) continue;
+        if (s->cb.phase.e[p] == COAX_CbSlotPhase_running) run_act++;
+        else if (s->cb.phase.e[p] == COAX_CbSlotPhase_queued) q_act++;
+    }
+    if (out_running) *out_running = run_act;
+    if (out_queued)  *out_queued  = q_act;
     if (out_kv_used) *out_kv_used = (int)s->cb.kv_used;
     bs_unlock(s);
 }
