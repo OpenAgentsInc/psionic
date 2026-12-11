@@ -5257,6 +5257,8 @@ static void qwen4_tpu_train_usage(FILE *fp) {
         "  --think-reject-tau <float>        Bounded refusal-thought suppression target on rejected <think> (default: 0)\n"
         "  --layer-min <int>                 First layer to update in full40 surgical mode (default: 0)\n"
         "  --layer-max <int>                 Last layer to update in full40 surgical mode (default: 39)\n"
+        "  --outer-lr-mult <float>           LR multiplier outside [layer-min,layer-max] (default: 0 = exact mask)\n"
+        "  --oproj-lr-mult <float>           LR multiplier for QSA o_proj inside [layer-min,layer-max] (default: 1.0)\n"
         "  --dpop-weight <float>             DPOP positive-degradation penalty weight (default: 0.25)\n"
         "  --ans-window <N>                  Post-</think> prose answer window tokens (default: 40)\n"
         "  --tool-ans-window <N>             Post-</think> tool-call window tokens (default: 120)\n"
@@ -5456,6 +5458,10 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             const char *v = need_val(a); if (!v) return false; cli.full40.layer_min = atoi(v);
         } else if (strcmp(a, "--layer-max") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.full40.layer_max = atoi(v);
+        } else if (strcmp(a, "--outer-lr-mult") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.outer_lr_mult = atof(v);
+        } else if (strcmp(a, "--oproj-lr-mult") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.oproj_lr_mult = atof(v);
         } else if (strcmp(a, "--dpop-weight") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.dpop_weight = atof(v);
         } else if (strcmp(a, "--ans-window") == 0) {

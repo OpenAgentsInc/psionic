@@ -70,6 +70,8 @@ struct Full40Opts {
     double weight_decay = 0.01;
     int layer_min = 0;  /* Inclusive surgical layer range [layer_min, layer_max] */
     int layer_max = 39;
+    double outer_lr_mult = 0.0; /* When layer_min>0||layer_max<39: 0.0=exact zero outside window, >0=soft LR multiplier */
+    double oproj_lr_mult = 1.0; /* Per-module LR multiplier for QSA o_proj layers inside [layer_min, layer_max] */
     double max_grad_norm = 1.0;
     int norm_add_one = -1; /* -1 = auto, 0 = off, 1 = on */
     bool verify_forward_parity = false;
@@ -1332,7 +1334,7 @@ static int run_full40_surgical_tpu(
         ex.r_aend = std::min((int)ex.r_seq.size(), ex.r_astart + awin);
         if (r_te_abs > plen + 16) {
             ex.r_tstart = plen + 8;
-            ex.r_tend = std::min(r_te_abs, plen + 56);
+            ex.r_tend = r_te_abs;
         } else {
             ex.r_tstart = 0; ex.r_tend = 0;
         }
@@ -1692,14 +1694,33 @@ static int run_full40_surgical_tpu(
             }
         }
 
-        /* Zero gradients outside surgical layer window [layer_min, layer_max] so untouched layers stay exact 0.0 */
-        if (fopt.layer_min > 0 || fopt.layer_max < 39) {
+        /* Zero gradients outside surgical layer window [layer_min, layer_max] only when outer_lr_mult == 0.0 */
+        const bool hard_layer_mask = (fopt.layer_min > 0 || fopt.layer_max < 39) && (fopt.outer_lr_mult <= 0.0);
+        if (hard_layer_mask) {
             for (size_t p = 0; p < lora.num_pairs; p++) {
                 const PtQwen4LoraPairDesc &pd = lora.pairs[p];
                 if (pd.layer < fopt.layer_min || pd.layer > fopt.layer_max) {
                     for (size_t i = 0; i < pd.a_elems; i++) grad_acc[pd.offset_a + i] = 0.0;
                     for (size_t i = 0; i < pd.b_elems; i++) grad_acc[pd.offset_b + i] = 0.0;
                 }
+            }
+        }
+
+        /* Build per-parameter LR multiplier (1.0 default; optional outer_lr_mult & oproj_lr_mult) */
+        std::vector<float> lr_mult_vec;
+        const bool use_lr_mult = ((fopt.layer_min > 0 || fopt.layer_max < 39) && fopt.outer_lr_mult > 0.0) || (fopt.oproj_lr_mult != 1.0);
+        if (use_lr_mult) {
+            lr_mult_vec.assign(lora.total_params, 1.0f);
+            for (size_t p = 0; p < lora.num_pairs; p++) {
+                const PtQwen4LoraPairDesc &pd = lora.pairs[p];
+                float lm = 1.0f;
+                if (pd.layer < fopt.layer_min || pd.layer > fopt.layer_max) {
+                    lm = (float)fopt.outer_lr_mult;
+                } else if (strstr(pd.hf_name_b, "o_proj") != nullptr) {
+                    lm = (float)fopt.oproj_lr_mult;
+                }
+                for (size_t i = 0; i < pd.a_elems; i++) lr_mult_vec[pd.offset_a + i] = lm;
+                for (size_t i = 0; i < pd.b_elems; i++) lr_mult_vec[pd.offset_b + i] = lm;
             }
         }
 
@@ -1724,11 +1745,12 @@ static int run_full40_surgical_tpu(
             double mh = m / bc1;
             double vh = v / bc2;
             double w_cur = (double)lora.theta_f32[i];
-            if (wd > 0.0) w_cur *= (1.0 - lr_now * wd);
-            lora.theta_f32[i] = (float)(w_cur - lr_now * mh / (sqrt(vh) + eps));
+            double lr_i = use_lr_mult ? (lr_now * (double)lr_mult_vec[i]) : lr_now;
+            if (wd > 0.0) w_cur *= (1.0 - lr_i * wd);
+            lora.theta_f32[i] = (float)(w_cur - lr_i * mh / (sqrt(vh) + eps));
         }
-        /* Keep B == 0 on excluded layers so ΔW = B @ A is identically 0.0 outside [layer_min, layer_max] */
-        if (fopt.layer_min > 0 || fopt.layer_max < 39) {
+        /* Keep B == 0 on excluded layers only when hard_layer_mask is active */
+        if (hard_layer_mask) {
             for (size_t p = 0; p < lora.num_pairs; p++) {
                 const PtQwen4LoraPairDesc &pd = lora.pairs[p];
                 if (pd.layer < fopt.layer_min || pd.layer > fopt.layer_max) {
