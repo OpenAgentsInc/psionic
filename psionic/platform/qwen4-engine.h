@@ -163,7 +163,7 @@ int  qwen4_step(Qwen4Session *s, int32_t token_id, int compute_logits);
    - qwen4_session_open_slot allocates a lightweight per-slot state replica borrowing primary's
      read-only GPU weights, kernels, GGUF/tokenizer, and single-worker execution scratchpad.
    - qwen4_session_fork_state clones hybrid GDN/conv/PLE + QSA KV state from src -> dst for >=64-token prefix fork.
-   - qwen4_step_slots steps 1..8 active decode slots in a single 40-layer multi-token GPU pass
+   - qwen4_step_slots steps 1..32 active decode slots in a single 40-layer multi-token GPU pass
      reading all dense, shared-expert, grouped-MoE, and LM-head weights once per iteration. */
 int  qwen4_session_open_slot(Qwen4Session *primary, int slot_max_ctx,
                              Qwen4Session **out_slot, char *err, size_t err_bytes);

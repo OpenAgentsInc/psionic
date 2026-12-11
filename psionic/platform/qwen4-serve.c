@@ -837,8 +837,8 @@ typedef struct {
     Q4AtomicInt           sv_mu_held;
     int                   max_slots;
 #ifdef QWEN4_HAS_BATCH_SCHEDULER
-    Qwen4Session         *slot_sessions[8];
-    int64_t               slot_req_ids[8];
+    Qwen4Session         *slot_sessions[PS_BATCH_MAX_SLOTS];
+    int64_t               slot_req_ids[PS_BATCH_MAX_SLOTS];
     PsBatchScheduler     *batch_sched;
     int                   batch_worker_started;
 #ifdef _WIN32
@@ -3298,6 +3298,25 @@ static int32_t q4_batch_sample_filtered(PsBatchScheduler *sched, int64_t req_id,
     int32_t gpu_tok = -1;
     if (ps_batch_is_pure_greedy(sched, req_id) && qwen4_peek_argmax(sl, &gpu_tok)) {
         if (!suppress_tool_call || gpu_tok != QWEN4_TOK_TOOL_CALL_OPEN) return gpu_tok;
+    } else {
+        float s_temp = 0.0f, s_topp = 1.0f, s_minp = 0.0f, s_rep = 1.0f, s_pres = 0.0f;
+        int s_topk = 0;
+        uint64_t s_rng = 0;
+        if (ps_batch_get_sample_cfg(sched, req_id,
+                                    &s_temp, &s_topp, &s_topk, &s_minp, &s_rep, &s_pres, &s_rng) &&
+            s_temp > 0.0f && s_minp <= 0.0f && (s_rep == 1.0f || s_rep <= 0.0f) &&
+            s_pres == 0.0f && s_topk <= 64) {
+            Qwen4SampleParams sp;
+            memset(&sp, 0, sizeof(sp));
+            sp.temperature = s_temp;
+            sp.top_p = s_topp;
+            sp.top_k = (s_topk > 0) ? s_topk : 64;
+            int32_t st = qwen4_sample(sl, &sp, &s_rng);
+            if (st >= 0 && (!suppress_tool_call || st != QWEN4_TOK_TOOL_CALL_OPEN)) {
+                ps_batch_set_rng(sched, req_id, s_rng);
+                return st;
+            }
+        }
     }
     const float *lg = qwen4_logits(sl);
     int vsz = qwen4_session_vocab_size(sl);
@@ -3354,9 +3373,9 @@ static void q4_batch_worker_step(ServerState *sv) {
         return;
     }
 
-    PsBatchWorkItem *dec_items[8];
-    Qwen4Session *dec_sess[8];
-    int32_t dec_toks[8];
+    PsBatchWorkItem *dec_items[PS_BATCH_MAX_SLOTS];
+    Qwen4Session *dec_sess[PS_BATCH_MAX_SLOTS];
+    int32_t dec_toks[PS_BATCH_MAX_SLOTS];
     int n_dec = 0;
     for (int k = 0; k < n_items; k++) {
         PsBatchWorkItem *it = &plan.items[k];
@@ -3457,9 +3476,9 @@ static void q4_batch_worker_step(ServerState *sv) {
         }
     }
 
-    PsBatchWorkItem *pf_emit_items[8];
-    Qwen4Session *pf_emit_sess[8];
-    int32_t pf_emit_toks[8];
+    PsBatchWorkItem *pf_emit_items[PS_BATCH_MAX_SLOTS];
+    Qwen4Session *pf_emit_sess[PS_BATCH_MAX_SLOTS];
+    int32_t pf_emit_toks[PS_BATCH_MAX_SLOTS];
     int n_pf_emit = 0;
 
     for (int k = 0; k < n_items; k++) {
@@ -3515,7 +3534,7 @@ static void q4_batch_worker_step(ServerState *sv) {
                     qwen4_prefix_save(sv->sess, it->prompt_ptr, it->prompt_len);
                 }
             }
-            if (n_pf_emit < 8) {
+            if (n_pf_emit < PS_BATCH_MAX_SLOTS) {
                 pf_emit_items[n_pf_emit] = it;
                 pf_emit_sess[n_pf_emit] = ss;
                 pf_emit_toks[n_pf_emit] = tok_id;
@@ -6429,7 +6448,7 @@ PSIONIC_SEC_UNUSED static int q4_server_enable_batch_slots(ServerState *sv, int 
         sv->max_slots = 1;
         return 0;
     }
-    if (requested_slots > 8) requested_slots = 8;
+    if (requested_slots > PS_BATCH_MAX_SLOTS) requested_slots = PS_BATCH_MAX_SLOTS;
     int opened = 0;
     for (int i = 0; i < requested_slots; i++) {
         char serr[256] = {0};
@@ -6454,7 +6473,7 @@ PSIONIC_SEC_UNUSED static int q4_server_enable_batch_slots(ServerState *sv, int 
     PsBatchConfig bcfg;
     memset(&bcfg, 0, sizeof(bcfg));
     bcfg.max_slots = opened;
-    bcfg.max_step_tokens = 512;
+    bcfg.max_step_tokens = (opened >= 16) ? 1024 : 512;
     bcfg.prefill_chunk = (opened >= 4) ? 256 : 512;
     bcfg.kv_budget_tokens = opened * (sv->max_ctx + 128);
     bcfg.state_overhead = 64;
@@ -6530,7 +6549,7 @@ static void q4_server_destroy_state(ServerState *sv) {
         ps_batch_destroy(sv->batch_sched);
         sv->batch_sched = NULL;
     }
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < PS_BATCH_MAX_SLOTS; i++) {
         if (sv->slot_sessions[i]) {
             qwen4_session_close(sv->slot_sessions[i]);
             sv->slot_sessions[i] = NULL;
@@ -6772,8 +6791,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (max_slots < 1 || max_slots > 8) {
-        fprintf(stderr, "psionic-qwen4-serve: invalid --max-slots %d (must be 1..8)\n", max_slots);
+    if (max_slots < 1 || max_slots > 32) {
+        fprintf(stderr, "psionic-qwen4-serve: invalid --max-slots %d (must be 1..32)\n", max_slots);
         return 2;
     }
     if (zdr_mode && capture_dir && capture_dir[0]) {
