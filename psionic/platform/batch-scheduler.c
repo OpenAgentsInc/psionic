@@ -729,6 +729,36 @@ bool ps_batch_is_pure_greedy(PsBatchScheduler *s, int64_t req_id) {
     return ok;
 }
 
+bool ps_batch_get_sample_cfg(PsBatchScheduler *s, int64_t req_id,
+                             float *out_temperature, float *out_top_p, int *out_top_k,
+                             float *out_min_p, float *out_repeat_penalty,
+                             float *out_presence_penalty, uint64_t *out_rng) {
+    if (!s || req_id < 1) return false;
+    bs_lock(s);
+    PsBatchTicket *t = bs_find_ticket_locked(s, req_id);
+    bool ok = false;
+    if (t && !t->done) {
+        if (out_temperature)      *out_temperature      = t->temperature;
+        if (out_top_p)            *out_top_p            = t->top_p;
+        if (out_top_k)            *out_top_k            = t->top_k;
+        if (out_min_p)            *out_min_p            = t->min_p;
+        if (out_repeat_penalty)   *out_repeat_penalty   = t->repeat_penalty;
+        if (out_presence_penalty) *out_presence_penalty = t->presence_penalty;
+        if (out_rng)              *out_rng              = t->rng_state;
+        ok = true;
+    }
+    bs_unlock(s);
+    return ok;
+}
+
+void ps_batch_set_rng(PsBatchScheduler *s, int64_t req_id, uint64_t rng) {
+    if (!s || req_id < 1) return;
+    bs_lock(s);
+    PsBatchTicket *t = bs_find_ticket_locked(s, req_id);
+    if (t && !t->done) t->rng_state = rng;
+    bs_unlock(s);
+}
+
 int32_t ps_batch_sample_logits(PsBatchScheduler *s, int64_t req_id,
                                const float *logits, int vocab_size) {
     if (!logits || vocab_size < 1) return 0;
@@ -806,35 +836,28 @@ int32_t ps_batch_sample_logits(PsBatchScheduler *s, int64_t req_id,
         return (int32_t)best;
     }
 
-    /* Partial top-K selection (bounded to 64 candidates for O(V) speed) + softmax + top_p/min_p. */
+    /* Single-pass O(V) top-K selection (bounded to 64 candidates) + softmax + top_p/min_p. */
     int k_cap = (t->top_k > 0 && t->top_k < 64) ? t->top_k : 64;
     if (k_cap > vocab_size) k_cap = vocab_size;
-    int *top_i = s->sample_idx;
+    int top_i[64];
+    float top_v[64];
+    int n_top = 0;
+    float min_v = -1e38f;
     float inv_temp = 1.0f / t->temperature;
-    for (int c = 0; c < k_cap; c++) {
-        int best = c;
-        float best_v = buf[c];
-        if (c == 0) {
-            best = 0;
-            best_v = buf[0];
-            for (int i = 1; i < vocab_size; i++) {
-                if (buf[i] > best_v) { best_v = buf[i]; best = i; }
-            }
-            top_i[0] = best;
-        } else {
-            best = -1;
-            best_v = -1e38f;
-            for (int i = 0; i < vocab_size; i++) {
-                bool used = false;
-                for (int u = 0; u < c; u++) {
-                    if (top_i[u] == i) { used = true; break; }
-                }
-                if (!used && buf[i] > best_v) { best_v = buf[i]; best = i; }
-            }
-            if (best < 0) { k_cap = c; break; }
-            top_i[c] = best;
+    for (int i = 0; i < vocab_size; i++) {
+        float v = buf[i];
+        if (n_top == k_cap && v <= min_v) continue;
+        int pos = n_top < k_cap ? n_top++ : (k_cap - 1);
+        while (pos > 0 && v > top_v[pos - 1]) {
+            top_v[pos] = top_v[pos - 1];
+            top_i[pos] = top_i[pos - 1];
+            pos--;
         }
+        top_v[pos] = v;
+        top_i[pos] = i;
+        if (n_top == k_cap) min_v = top_v[k_cap - 1];
     }
+    k_cap = n_top;
 
     float max_l = buf[top_i[0]];
     double probs[64];

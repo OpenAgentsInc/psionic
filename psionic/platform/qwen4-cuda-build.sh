@@ -166,7 +166,7 @@ lb128 = {
     "q4_proj_bf16_u32", "q4_quantize_q8_1", "q4_dp4a_q8s",
     "q4_dp4a_q8_0", "q4_dp4a_q6_k", "q4_dp4a_q5_k", "q4_dp4a_q4_k", "q4_dp4a_q4_0",
     "q4_dp4a_iq4_xs", "q4_dp4a_iq4_nl", "q4_gdn_rmsnorm_gate_q8",
-    "q4_qsa_score_blocks_nb16", "q4_hc_up_mix_t_128", "q4_gdn_wy_apply64", "q4_gdn_scan_warp4",
+    "q4_qsa_score_blocks_nb16", "q4_hc_up_mix_t_128", "q4_gdn_wy_apply64",
 }
 lb128_6 = {
     "q4_dp4a_q4s4", "q4_mma_bf16_u32",
@@ -174,7 +174,7 @@ lb128_6 = {
 lb128_4 = {
     "q4_mma_bf16_q4k", "q4_mma_bf16_q6k", "q4_mma_bf16_q8_0", "q4_mma_bf16_q8s",
     "q4_mma_bf16_q4s4", "q4_mma_bf16_any", "q4_dp4a_q4s4_mr8",
-    "q4_df_mma_q8s_b8", "q4_df_mma_q4s4_b8",
+    "q4_df_mma_q8s_b8", "q4_df_mma_q4s4_b8", "q4_gdn_scan_warp4",
 }
 lb128_2 = {
     "q4_moe_gu_mma", "q4_moe_dn_mma", "q4_gdn_wy_prep64", "q4_gdn_wy_apply64_mma",
@@ -222,7 +222,7 @@ out = [
     "#else\n",
     "#define COAX_DEV_INLINE inline\n",
     "#endif\n",
-    "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)\n",
+    "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860\n",
     "#define OA_LB(N, M) __launch_bounds__(N, M)\n",
     "#else\n",
     "#define OA_LB(N, M) __launch_bounds__(N, 1)\n",

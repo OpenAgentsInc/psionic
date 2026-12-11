@@ -194,6 +194,11 @@ int ps_batch_step(PsBatchScheduler *sched, PsBatchStepPlan *out_plan);
 /* Per-slot deterministic sampling (greedy argmax at temperature <= 0, isolated per-slot RNG
    at temperature > 0 with optional top_k, top_p, min_p, repeat_penalty, presence_penalty). */
 bool ps_batch_is_pure_greedy(PsBatchScheduler *sched, int64_t req_id);
+bool ps_batch_get_sample_cfg(PsBatchScheduler *sched, int64_t req_id,
+                             float *out_temperature, float *out_top_p, int *out_top_k,
+                             float *out_min_p, float *out_repeat_penalty,
+                             float *out_presence_penalty, uint64_t *out_rng);
+void ps_batch_set_rng(PsBatchScheduler *sched, int64_t req_id, uint64_t rng);
 int32_t ps_batch_sample_logits(PsBatchScheduler *sched, int64_t req_id,
                                const float *logits, int vocab_size);
 

@@ -3380,27 +3380,79 @@ static void q4_batch_worker_step(ServerState *sv) {
         q4_atomic_store_int(&sv->last_spec_source, (int)sc.source);
         q4_atomic_store_int(&sv->last_spec_k, sc.k);
 
-        double t_step0 = now_ms();
-        int drc = qwen4_step_slots(dec_sess, dec_toks, n_dec);
-        double step_ms = now_ms() - t_step0;
-        ps_batch_spec_observe(sv->batch_sched, n_dec, PS_SPEC_NONE, 0, 0, step_ms, 0.0);
-
-        for (int j = 0; j < n_dec; j++) {
-            PsBatchWorkItem *it = dec_items[j];
-            if (drc != 0) {
-                qwen4_session_reset(dec_sess[j]);
-                sv->slot_req_ids[it->slot] = 0;
-                ps_batch_fail_request(sv->batch_sched, it->req_id);
-                continue;
-            }
+        int ran_mtp = 0;
+        if (n_dec == 1 && sv->mtp_ready && sv->default_draft_k > 0 &&
+            qwen4_session_mtp_ready(dec_sess[0])) {
+            PsBatchWorkItem *it = dec_items[0];
             uintptr_t uflags = (uintptr_t)it->user_ctx;
             int suppress_tc = (uflags & 2u) ? 1 : 0;
-            int32_t tok_id = q4_batch_sample_filtered(sv->batch_sched, it->req_id, dec_sess[j], suppress_tc);
-            bool finished = false;
-            (void)ps_batch_publish_token(sv->batch_sched, it->req_id, tok_id, false, &finished);
-            if (finished) {
-                qwen4_session_reset(dec_sess[j]);
-                sv->slot_req_ids[it->slot] = 0;
+            float s_temp = 0.0f, s_topp = 1.0f, s_minp = 0.0f, s_rep = 1.0f, s_pres = 0.0f;
+            int s_topk = 0;
+            uint64_t s_rng = 0;
+            if (!suppress_tc &&
+                ps_batch_get_sample_cfg(sv->batch_sched, it->req_id,
+                                        &s_temp, &s_topp, &s_topk, &s_minp, &s_rep, &s_pres, &s_rng) &&
+                s_minp <= 0.0f && (s_rep == 1.0f || s_rep <= 0.0f) && s_pres == 0.0f) {
+                Qwen4SampleParams sp;
+                memset(&sp, 0, sizeof(sp));
+                sp.temperature = s_temp;
+                sp.top_p = s_topp;
+                sp.top_k = (s_temp > 0.0f && s_topk <= 0) ? 64 : s_topk;
+                int dk = sv->default_draft_k;
+                if (dk > PS_BATCH_SPEC_MAX_K) dk = PS_BATCH_SPEC_MAX_K;
+                int32_t acc_toks[PS_BATCH_SPEC_MAX_K];
+                int32_t bonus_tok = QWEN4_TOK_IM_END;
+                double t_step0 = now_ms();
+                int acc = qwen4_step_mtp(dec_sess[0], dec_toks[0], dk, &sp, &s_rng, acc_toks, &bonus_tok);
+                double step_ms = now_ms() - t_step0;
+                ran_mtp = 1;
+                if (acc < 0) {
+                    qwen4_session_reset(dec_sess[0]);
+                    sv->slot_req_ids[it->slot] = 0;
+                    ps_batch_fail_request(sv->batch_sched, it->req_id);
+                } else {
+                    ps_batch_set_rng(sv->batch_sched, it->req_id, s_rng);
+                    ps_batch_spec_observe(sv->batch_sched, 1, PS_SPEC_MTP, dk, acc, step_ms, 0.0);
+                    q4_atomic_store_int(&sv->last_spec_source, (int)PS_SPEC_MTP);
+                    q4_atomic_store_int(&sv->last_spec_k, dk);
+                    bool finished = false;
+                    for (int m = 0; m < acc && !finished; m++) {
+                        (void)ps_batch_publish_token(sv->batch_sched, it->req_id, acc_toks[m], m > 0, &finished);
+                    }
+                    if (!finished) {
+                        (void)ps_batch_publish_token(sv->batch_sched, it->req_id, bonus_tok, acc > 0, &finished);
+                    }
+                    if (finished) {
+                        qwen4_session_reset(dec_sess[0]);
+                        sv->slot_req_ids[it->slot] = 0;
+                    }
+                }
+            }
+        }
+
+        if (!ran_mtp) {
+            double t_step0 = now_ms();
+            int drc = qwen4_step_slots(dec_sess, dec_toks, n_dec);
+            double step_ms = now_ms() - t_step0;
+            ps_batch_spec_observe(sv->batch_sched, n_dec, PS_SPEC_NONE, 0, 0, step_ms, 0.0);
+
+            for (int j = 0; j < n_dec; j++) {
+                PsBatchWorkItem *it = dec_items[j];
+                if (drc != 0) {
+                    qwen4_session_reset(dec_sess[j]);
+                    sv->slot_req_ids[it->slot] = 0;
+                    ps_batch_fail_request(sv->batch_sched, it->req_id);
+                    continue;
+                }
+                uintptr_t uflags = (uintptr_t)it->user_ctx;
+                int suppress_tc = (uflags & 2u) ? 1 : 0;
+                int32_t tok_id = q4_batch_sample_filtered(sv->batch_sched, it->req_id, dec_sess[j], suppress_tc);
+                bool finished = false;
+                (void)ps_batch_publish_token(sv->batch_sched, it->req_id, tok_id, false, &finished);
+                if (finished) {
+                    qwen4_session_reset(dec_sess[j]);
+                    sv->slot_req_ids[it->slot] = 0;
+                }
             }
         }
     }
