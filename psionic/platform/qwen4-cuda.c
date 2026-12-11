@@ -3069,6 +3069,15 @@ static void q4_push_hc_q8s_up(const Qwen4GGUFHParams *hp, Q4GpuTensor *w, Q4GpuT
     }
 }
 
+static void q4_push_dense_q8s(Q4GpuTensor *w, Q4GpuTensor **list, int *n_list, int cap) {
+    if (!w || !w->present || !w->dev || w->aliased || w->is_q8s || *n_list >= cap) return;
+    /* Q8_0 blocks are 34 bytes (odd blocks misaligned to 2B); repacking to Q8S (32B aligned qs + 2B ds)
+       has 0 net VRAM overhead after freeing w->dev and switches q4_dp4a_q8_0 (34x ld.u16) to aligned q4_dp4a_q8s. */
+    if (w->qtype == QWEN4_GGML_Q8_0 && (w->cols & 255) == 0 && w->cols > 0 && w->rows > 0) {
+        list[(*n_list)++] = w;
+    }
+}
+
 static int q4_init_turbo_weights(Qwen4Session *s, int n_layers_load, int64_t *out_net_delta_bytes,
                                  char *err, size_t err_bytes) {
     const Qwen4GGUFHParams *hp = &s->gguf.hp;
@@ -3081,36 +3090,59 @@ static int q4_init_turbo_weights(Qwen4Session *s, int n_layers_load, int64_t *ou
               + Q8S Merged [257, 2048] Router (`42.1 MiB BF16 -> 22.4 MiB Q8S`, fits in 64 MB L2!) */
     const char *hc_env = getenv("QWEN4_HC_Q8");
     int hc_q8_on = (!hc_env || atoi(hc_env) != 0) ? 1 : 0;
-    Q4GpuTensor *hc_list[512];
-    uint8_t hc_is_up[512];
+    const char *dq_env = getenv("QWEN4_DENSE_Q8S");
+    int dense_q8s_on = (!dq_env || atoi(dq_env) != 0) ? 1 : 0;
+    enum { Q4_TURBO_Q8S_MAX = 1536 };
+    Q4GpuTensor *hc_list[Q4_TURBO_Q8S_MAX];
+    uint8_t hc_is_up[Q4_TURBO_Q8S_MAX];
     int n_hc = 0;
     if (hc_q8_on) {
         int prev = n_hc;
-        q4_push_hc_q8s_down(&s->output_hc_down, hc_list, &n_hc, 512);
+        q4_push_hc_q8s_down(&s->output_hc_down, hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
         while (prev < n_hc) hc_is_up[prev++] = 0;
-        q4_push_hc_q8s_up(hp, &s->output_hc_up, hc_list, &n_hc, 512);
+        q4_push_hc_q8s_up(hp, &s->output_hc_up, hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
         while (prev < n_hc) hc_is_up[prev++] = 1;
         for (int il = 0; il < n_layers_load; il++) {
             Q4CudaLayer *L = &s->layers[il];
-            q4_push_hc_q8s_down(&L->hc_attn_down_inject, hc_list, &n_hc, 512);
-            q4_push_hc_q8s_down(&L->hc_attn_down,        hc_list, &n_hc, 512);
-            q4_push_hc_q8s_down(&L->hc_attn_inject,      hc_list, &n_hc, 512);
+            q4_push_hc_q8s_down(&L->hc_attn_down_inject, hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
+            q4_push_hc_q8s_down(&L->hc_attn_down,        hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
+            q4_push_hc_q8s_down(&L->hc_attn_inject,      hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
             while (prev < n_hc) hc_is_up[prev++] = 0;
-            q4_push_hc_q8s_up(hp, &L->hc_attn_up,        hc_list, &n_hc, 512);
+            q4_push_hc_q8s_up(hp, &L->hc_attn_up,        hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
             while (prev < n_hc) hc_is_up[prev++] = 1;
 
-            q4_push_hc_q8s_down(&L->hc_ffn_down_inject,  hc_list, &n_hc, 512);
-            q4_push_hc_q8s_down(&L->hc_ffn_down,         hc_list, &n_hc, 512);
-            q4_push_hc_q8s_down(&L->hc_ffn_inject,       hc_list, &n_hc, 512);
+            q4_push_hc_q8s_down(&L->hc_ffn_down_inject,  hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
+            q4_push_hc_q8s_down(&L->hc_ffn_down,         hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
+            q4_push_hc_q8s_down(&L->hc_ffn_inject,       hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
             while (prev < n_hc) hc_is_up[prev++] = 0;
-            q4_push_hc_q8s_up(hp, &L->hc_ffn_up,         hc_list, &n_hc, 512);
+            q4_push_hc_q8s_up(hp, &L->hc_ffn_up,         hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
             while (prev < n_hc) hc_is_up[prev++] = 1;
 
-            q4_push_hc_q8s_down(&L->nextn_hc_head_down,  hc_list, &n_hc, 512);
+            q4_push_hc_q8s_down(&L->nextn_hc_head_down,  hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
             while (prev < n_hc) hc_is_up[prev++] = 0;
-            q4_push_hc_q8s_up(hp, &L->nextn_hc_head_up,  hc_list, &n_hc, 512);
+            q4_push_hc_q8s_up(hp, &L->nextn_hc_head_up,  hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
             while (prev < n_hc) hc_is_up[prev++] = 1;
         }
+    }
+    if (dense_q8s_on) {
+        int prev = n_hc;
+        for (int il = 0; il < n_layers_load; il++) {
+            Q4CudaLayer *L = &s->layers[il];
+            q4_push_dense_q8s(&L->attn_qkv_gate,  hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
+            q4_push_dense_q8s(&L->attn_qkv,       hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
+            q4_push_dense_q8s(&L->attn_gate,      hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
+            q4_push_dense_q8s(&L->ssm_out,        hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
+            q4_push_dense_q8s(&L->attn_q,         hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
+            q4_push_dense_q8s(&L->attn_k,         hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
+            q4_push_dense_q8s(&L->attn_v,         hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
+            q4_push_dense_q8s(&L->attn_output,    hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
+            q4_push_dense_q8s(&L->ffn_down_shexp, hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
+            q4_push_dense_q8s(&L->indexer_k_proj, hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
+            q4_push_dense_q8s(&L->indexer_q_proj, hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
+            q4_push_dense_q8s(&L->ple_key,        hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
+            q4_push_dense_q8s(&L->ple_value,      hc_list, &n_hc, Q4_TURBO_Q8S_MAX);
+        }
+        while (prev < n_hc) hc_is_up[prev++] = 0;
     }
 
     int64_t tot_hc_blks = 0;
@@ -4744,7 +4776,7 @@ static int q4_launch_proj_q8s(Qwen4Session *s, int64_t rows, int64_t cols, int64
     if (rows <= 0 || cols <= 0 || n_tokens <= 0) return 0;
     if (d_out == s->x_bf16_ready_buf) s->x_bf16_ready_buf = 0;
     if (d_out == s->x_q8_ready_buf)   s->x_q8_ready_buf   = 0;
-    if (s->use_mma_bf16 && n_tokens >= 16 && (cols & 31) == 0 && s->cur_gate_ctrl == s->d_always_one) {
+    if (s->use_mma_bf16 && n_tokens >= 48 && (cols & 31) == 0 && s->cur_gate_ctrl == s->d_always_one) {
         int64_t x_u32_base = 0;
         if (q4_ensure_x_bf16(s, d_x, x_byte_off, cols, n_tokens, &x_u32_base) == 0) {
             int64_t rtiles = (rows + 31) >> 5;
@@ -4789,7 +4821,7 @@ static int q4_launch_proj_bf16_buf(Qwen4Session *s, int64_t rows, int64_t cols, 
     if (rows <= 0 || cols <= 0 || n_tokens <= 0) return 0;
     if (d_out == s->x_bf16_ready_buf) s->x_bf16_ready_buf = 0;
     if (d_out == s->x_q8_ready_buf)   s->x_q8_ready_buf   = 0;
-    if (s->use_mma_bf16 && n_tokens >= 16 && (cols & 31) == 0 && s->cur_gate_ctrl == s->d_always_one) {
+    if (s->use_mma_bf16 && n_tokens >= 48 && (cols & 31) == 0 && s->cur_gate_ctrl == s->d_always_one) {
         int64_t x_u32_base = 0;
         if (q4_ensure_x_bf16(s, d_x, x_byte_off, cols, n_tokens, &x_u32_base) == 0) {
             int64_t rtiles = (rows + 31) >> 5;
@@ -5817,7 +5849,7 @@ static int q4_run_gdn_layer(Qwen4Session *s, const Q4CudaLayer *L, int n_tokens,
 
             int64_t total_heads = (int64_t)n_tokens * n_vh;
             int64_t out_blks    = (int64_t)n_tokens * (val_dim >> 5);
-            int do_gdn_q8       = (s->use_mma_bf16 && n_tokens >= 16) ? 0 : 1;
+            int do_gdn_q8       = (s->use_mma_bf16 && n_tokens >= 48) ? 0 : 1;
             if (s->d_gdn_out == s->x_bf16_ready_buf) s->x_bf16_ready_buf = 0;
             if (s->d_gdn_out == s->x_q8_ready_buf)   s->x_q8_ready_buf   = 0;
             PcArg anorm[12] = {
@@ -6034,13 +6066,19 @@ static int q4_run_qsa_layer_ex(Qwen4Session *s, const Q4CudaLayer *L, int il, in
         if (q4_switch_main_from_aux(s) || irc) return 1;
     }
 
-    if (kv_only && qkv_merged && s->n_lora_binds <= 0 && (L->attn_qkv.row_bytes & 1) == 0) {
+    if (kv_only && qkv_merged && s->n_lora_binds <= 0 &&
+        (L->attn_qkv.is_q8s || (L->attn_qkv.row_bytes & 1) == 0)) {
         Q4GpuTensor kv_sub = L->attn_qkv;
-        uint64_t skip_b  = (uint64_t)q_gate_dim * (uint64_t)kv_sub.row_bytes;
-        kv_sub.dev       = L->attn_qkv.dev + skip_b;
-        kv_sub.rows      = 2 * kv_dim;
-        kv_sub.nbytes    = (uint64_t)(2 * kv_dim) * (uint64_t)kv_sub.row_bytes;
-        kv_sub.u16_count = (int64_t)(kv_sub.nbytes / 2);
+        if (L->attn_qkv.is_q8s) {
+            kv_sub.q8s_blk_off = L->attn_qkv.q8s_blk_off + (int64_t)q_gate_dim * (L->attn_qkv.cols >> 5);
+            kv_sub.rows        = 2 * kv_dim;
+        } else {
+            uint64_t skip_b  = (uint64_t)q_gate_dim * (uint64_t)kv_sub.row_bytes;
+            kv_sub.dev       = L->attn_qkv.dev + skip_b;
+            kv_sub.rows      = 2 * kv_dim;
+            kv_sub.nbytes    = (uint64_t)(2 * kv_dim) * (uint64_t)kv_sub.row_bytes;
+            kv_sub.u16_count = (int64_t)(kv_sub.nbytes / 2);
+        }
         if (q4_launch_mm_raw(s, &kv_sub, d_cur_in, 0, s->d_qkv_buf, 0, n_tokens, 1.0f, 0)) return 1;
         q_stride = 2 * kv_dim;
         k_stride = 2 * kv_dim;
@@ -6872,9 +6910,10 @@ static int q4_run_moe_layer_hc(Qwen4Session *s, const Q4GpuTensor *L_unused, con
 
             int can_aux_sh = 0;
             int shexp_q8_emitted = 0;
-            Q4KId sh_dp_chk = has_shexp ? q4_dp4a_kid_for_qtype(L->ffn_down_shexp.qtype) : Q4K_COUNT;
-            int want_sh_q8 = (has_shexp && sh_dp_chk != Q4K_COUNT && (L->ffn_down_shexp.cols & 255) == 0 &&
-                              (L->ffn_down_shexp.row_bytes & 1) == 0 && !has_shexp_lora) ? 1 : 0;
+            int sh_is_q8s = (has_shexp && L->ffn_down_shexp.is_q8s && (L->ffn_down_shexp.cols & 255) == 0 && !has_shexp_lora) ? 1 : 0;
+            Q4KId sh_dp_chk = (has_shexp && !sh_is_q8s) ? q4_dp4a_kid_for_qtype(L->ffn_down_shexp.qtype) : Q4K_COUNT;
+            int want_sh_q8 = (has_shexp && (sh_is_q8s || (sh_dp_chk != Q4K_COUNT && (L->ffn_down_shexp.cols & 255) == 0 &&
+                              (L->ffn_down_shexp.row_bytes & 1) == 0 && !has_shexp_lora))) ? 1 : 0;
 
             if (has_shexp && scale_is_prob && have_x_q8 && want_sh_q8 &&
                 (L->ffn_up_shexp.cols & 255) == 0 && L->ffn_up_shexp.cols == n_embd) {
@@ -6890,9 +6929,17 @@ static int q4_run_moe_layer_hc(Qwen4Session *s, const Q4GpuTensor *L_unused, con
                                                s->d_sh_q8_qs, s->d_sh_q8_dm);
                 }
                 if (!shrc) {
-                    shrc = q4_launch_dp4a_with_q8(s, sh_dp_chk, &L->ffn_down_shexp,
-                                                  s->d_sh_q8_qs, s->d_sh_q8_dm, 0,
-                                                  s->d_shexp_out, 0, sub_t, 1.0f, 0);
+                    if (sh_is_q8s) {
+                        shrc = q4_launch_proj_q8s_q8(s, L->ffn_down_shexp.rows, L->ffn_down_shexp.cols,
+                                                     L->ffn_down_shexp.q8s_blk_off,
+                                                     s->d_hc_q8s_qs, s->d_hc_q8s_ds, s->hc_q8s_blocks,
+                                                     s->d_sh_q8_qs, s->d_sh_q8_dm, 0,
+                                                     s->d_shexp_out, 0, sub_t);
+                    } else {
+                        shrc = q4_launch_dp4a_with_q8(s, sh_dp_chk, &L->ffn_down_shexp,
+                                                      s->d_sh_q8_qs, s->d_sh_q8_dm, 0,
+                                                      s->d_shexp_out, 0, sub_t, 1.0f, 0);
+                    }
                 }
                 if (q4_switch_main_from_aux(s) || shrc) return 1;
             }
@@ -7039,14 +7086,23 @@ static int q4_run_moe_layer_hc(Qwen4Session *s, const Q4GpuTensor *L_unused, con
             if (can_aux_sh) {
                 if (q4_join_aux(s)) return 1;
             } else if (has_shexp) {
-                Q4KId sh_dp = q4_dp4a_kid_for_qtype(L->ffn_down_shexp.qtype);
-                if (sh_dp != Q4K_COUNT && (L->ffn_down_shexp.cols & 255) == 0 && (L->ffn_down_shexp.row_bytes & 1) == 0 &&
+                if (sh_is_q8s) {
+                    if (!shexp_q8_emitted) {
+                        if (q4_quantize_q8_into(s, s->d_shexp_mid, 0, L->ffn_down_shexp.cols, sub_t,
+                                                s->d_sh_q8_qs, s->d_sh_q8_dm)) return 1;
+                    }
+                    if (q4_launch_proj_q8s_q8(s, L->ffn_down_shexp.rows, L->ffn_down_shexp.cols,
+                                              L->ffn_down_shexp.q8s_blk_off,
+                                              s->d_hc_q8s_qs, s->d_hc_q8s_ds, s->hc_q8s_blocks,
+                                              s->d_sh_q8_qs, s->d_sh_q8_dm, 0,
+                                              s->d_shexp_out, 0, sub_t)) return 1;
+                } else if (sh_dp_chk != Q4K_COUNT && (L->ffn_down_shexp.cols & 255) == 0 && (L->ffn_down_shexp.row_bytes & 1) == 0 &&
                     !has_shexp_lora) {
                     if (!shexp_q8_emitted) {
                         if (q4_quantize_q8_into(s, s->d_shexp_mid, 0, L->ffn_down_shexp.cols, sub_t,
                                                 s->d_sh_q8_qs, s->d_sh_q8_dm)) return 1;
                     }
-                    if (q4_launch_dp4a_with_q8(s, sh_dp, &L->ffn_down_shexp,
+                    if (q4_launch_dp4a_with_q8(s, sh_dp_chk, &L->ffn_down_shexp,
                                                s->d_sh_q8_qs, s->d_sh_q8_dm, 0,
                                                s->d_shexp_out, 0, sub_t, 1.0f, 0)) return 1;
                 } else {

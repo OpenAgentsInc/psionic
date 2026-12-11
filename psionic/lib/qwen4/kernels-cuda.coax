@@ -4712,6 +4712,52 @@ q4_dp4a_q8s :: (item:int,rows:int,cols:int,nb:int,q_blk_off:int,qs:[]u32,ds:[]u1
     }
 
     r0:=item*4;
+    if (bpr&15)==0 {
+        st16_cnt:=bpr>>4;
+        for thread:0..<Q4_T128 {
+            sg:=thread>>5;
+            lane:=thread&31;
+            b_rel:=lane>>1;
+            half:=lane&1;
+            r:=r0+sg;
+            a0:f32=0.0f32;a1:f32=0.0f32;a2:f32=0.0f32;a3:f32=0.0f32;
+            a4:f32=0.0f32;a5:f32=0.0f32;a6:f32=0.0f32;a7:f32=0.0f32;
+            if r<rows {
+                dbase:=q_blk_off+r*bpr;
+                for st16:0..<st16_cnt {
+                    blk_l:=st16*16+b_rel;
+                    b_idx:=dbase+blk_l;
+                    dw:=cu_f16_to_f32(cast(u32)ds[b_idx]);
+                    wv:[4]u32 = ---;
+                    cu_ldg_cs_u32x4(qs,(dbase+st16*16)*2+lane,wv[..]);
+                    if nb_b==1 {
+                        dx:=cu_f16_to_f32(x_dm[blk_l]);
+                        xq_o:=blk_l*8+half*4;
+                        dp:=cu_dp4a(wv[3],x_qs[xq_o+3],cu_dp4a(wv[2],x_qs[xq_o+2],cu_dp4a(wv[1],x_qs[xq_o+1],cu_dp4a(wv[0],x_qs[xq_o+0],0))));
+                        a0+=(dw*dx)*f32(dp);
+                    } else {
+                        for tk:0..<nb_b {
+                            xb:=tk*bpr+blk_l;
+                            dx:=cu_f16_to_f32(x_dm[xb]);
+                            xq_o:=xb*8+half*4;
+                            dp:=cu_dp4a(wv[3],x_qs[xq_o+3],cu_dp4a(wv[2],x_qs[xq_o+2],cu_dp4a(wv[1],x_qs[xq_o+1],cu_dp4a(wv[0],x_qs[xq_o+0],0))));
+                            s:=(dw*dx)*f32(dp);
+                            if tk==0 {a0+=s;} else if tk==1 {a1+=s;} else if tk==2 {a2+=s;} else if tk==3 {a3+=s;}
+                            else if tk==4 {a4+=s;} else if tk==5 {a5+=s;} else if tk==6 {a6+=s;} else {a7+=s;}
+                        }
+                    }
+                }
+            }
+            for tk:0..<nb_b {
+                v:=ifx tk==0 then a0 else (ifx tk==1 then a1 else (ifx tk==2 then a2 else (ifx tk==3 then a3 else (ifx tk==4 then a4 else (ifx tk==5 then a5 else (ifx tk==6 then a6 else a7))))));
+                s:=q4_warp_sum_f32(v);
+                if lane==0 && r<rows {
+                    out[tk*rows+r]=s;
+                }
+            }
+        }
+        return;
+    }
     for thread:0..<Q4_T128 {
         sg:=thread>>5;
         lane:=thread&31;

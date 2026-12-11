@@ -180,7 +180,6 @@ lb128_2 = {
     "q4_moe_gu_mma", "q4_moe_dn_mma", "q4_gdn_wy_prep64", "q4_gdn_wy_apply64_mma",
 }
 lb256 = {
-    "q4_shexp_gu_q8_0_dp4a",
     "q4_moe_dn_iq2_s_dp4a", "q4_moe_dn_iq3_xxs_dp4a", "q4_moe_dn_iq2_xs_dp4a", "q4_moe_dn_q4_dp4a",
     "q4_hc_combine_norm_q8", "q4_moe_hc_combine_norm",
     "q4_hc_combine_norm_down_q8s", "q4_moe_hc_combine_norm_down_q8s", "q4_hc_up_mix_256",
@@ -196,7 +195,7 @@ lb256 = {
 }
 lb256_3 = set()
 lb256_2 = {
-    "q4_gdn_step_t", "q4_shexp_gu_q4_dp4a",
+    "q4_gdn_step_t", "q4_shexp_gu_q4_dp4a", "q4_shexp_gu_q8_0_dp4a",
     "q4_moe_gu_q4_dp4a",
     "q4_moe_dn_combine_iq2_s", "q4_moe_dn_combine_iq3_xxs", "q4_moe_router_q8s",
     "q4_df_swa_split",
