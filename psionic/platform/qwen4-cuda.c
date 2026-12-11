@@ -4947,6 +4947,7 @@ static int q4_launch_shexp_gu(Qwen4Session *s, const Q4GpuTensor *w_gate, const 
 
 typedef struct {
     const Q4GpuTensor *target;
+    size_t             target_off;
     Q4GpuTensor        w_a;
     Q4GpuTensor        w_b;
     int                ndims;
@@ -5157,7 +5158,7 @@ static const Q4CudaLoraBind *find_cuda_2d_lora_bind(const Qwen4Session *s, const
     if (!s || s->n_lora_binds <= 0 || !s->lora_binds || !s->d_lora_r || !w || !w->present) return NULL;
     const Q4CudaLoraBind *binds = (const Q4CudaLoraBind *)s->lora_binds;
     for (int i = 0; i < s->n_lora_binds; i++) {
-        if (binds[i].target == w && binds[i].ndims == 2) return &binds[i];
+        if ((binds[i].target == w || (size_t)((const char *)w - (const char *)s) == binds[i].target_off) && binds[i].ndims == 2) return &binds[i];
     }
     return NULL;
 }
@@ -5169,7 +5170,7 @@ static int q4_launch_mm(Qwen4Session *s, const Q4GpuTensor *W, PcBuffer d_x, uin
 
     const Q4CudaLoraBind *binds = (const Q4CudaLoraBind *)s->lora_binds;
     for (int i = 0; i < s->n_lora_binds; i++) {
-        if (binds[i].target == W && binds[i].ndims == 2) {
+        if ((binds[i].target == W || (size_t)((const char *)W - (const char *)s) == binds[i].target_off) && binds[i].ndims == 2) {
             s->lora_in_dispatch = 1;
             rc = q4_launch_mm_raw(s, &binds[i].w_a, d_x, x_byte_off, s->d_lora_r, 0, n_tokens, 1.0f, 0);
             if (rc == 0) {
@@ -6359,7 +6360,7 @@ static const Q4CudaLoraBind *find_cuda_moe_lora_bind(const Qwen4Session *s, cons
     if (!s || s->n_lora_binds <= 0 || !s->lora_binds || !s->d_lora_r || !w || !w->present) return NULL;
     const Q4CudaLoraBind *binds = (const Q4CudaLoraBind *)s->lora_binds;
     for (int i = 0; i < s->n_lora_binds; i++) {
-        if (binds[i].target == w && binds[i].ndims == 3) return &binds[i];
+        if ((binds[i].target == w || (size_t)((const char *)w - (const char *)s) == binds[i].target_off) && binds[i].ndims == 3) return &binds[i];
     }
     return NULL;
 }
@@ -12213,6 +12214,7 @@ int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *
         }
         if (!keep_pair[i]) continue;
         binds[out_idx].target = tgt;
+        binds[out_idx].target_off = (size_t)((const char *)tgt - (const char *)s);
         binds[out_idx].ndims = p->ndims;
         binds[out_idx].n_experts = p->n_experts;
         binds[out_idx].in_dim = p->in_dim;
