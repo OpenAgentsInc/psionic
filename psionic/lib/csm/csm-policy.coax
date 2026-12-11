@@ -1,0 +1,373 @@
+// Psionic CSM-1B + Mimi 24 kHz + Smart Turn v3.2 #authority runtime policies:
+// 1. Multi-turn Segment[] acoustic context window framing & bounded ring eviction
+// 2. Streaming 24 kHz Mimi RVQ codebook frame scheduling (TTFA <= 350 ms, RTF <= 0.80)
+// 3. Smart Turn v3.2 endpointing + <= 5 ms (5000 us) barge-in cancellation state machine
+// 4. /v1/lora hot-swap admission & continuous scale clamping ([0.0, 2.0], zero-NaN guard)
+#authority;
+
+CSM_POLICY_MAX_SEQ          :: 2048;
+CSM_POLICY_MAX_SEGMENTS     :: 64;
+CSM_MIMI_FIRST_CHUNK_FRAMES :: 2;
+CSM_MIMI_DEFAULT_CHUNK      :: 4;
+CSM_MIMI_MAX_CHUNK_FRAMES   :: 16;
+
+CSM_SLA_MAX_TTFA_MS         :: 350;
+CSM_SLA_MAX_RTF_MILLI       :: 800;
+CSM_SLA_MAX_CANCEL_US       :: 5000;
+CSM_SMART_TURN_EOU_MILLI    :: 500;
+CSM_LORA_MAX_SCALE_MILLI    :: 2000;
+
+CSM_TURN_INVALID            :: -1;
+CSM_TURN_IDLE               :: 0;
+CSM_TURN_SPEAKING_USER      :: 1;
+CSM_TURN_EOU_COMMIT         :: 2;
+CSM_TURN_SYNTH_STREAMING    :: 3;
+CSM_TURN_BARGE_IN_CANCELLED :: 4;
+
+// Compute exact CSM-1B backbone token footprint for a single Segment turn.
+// Audio turns append `audio_frames` RVQ sum tokens plus 1 EOS frame token.
+// Returns -1 on invalid/empty/overflowing segment counts.
+csm_segment_token_footprint :: (text_tokens: int, audio_frames: int) -> int #export_c #effects(traps) {
+    if text_tokens < 0 || audio_frames < 0 { return -1; }
+    if text_tokens == 0 && audio_frames == 0 { return -1; }
+    extra := ifx audio_frames > 0 then 1 else 0;
+    if audio_frames > (CSM_POLICY_MAX_SEQ - extra) - text_tokens { return -1; }
+    return text_tokens + audio_frames + extra;
+}
+
+// Bounded multi-turn Segment[] ring eviction policy:
+// Given chronological segment token footprints `seg_footprints[0..n)`, target utterance
+// text token length `target_text_tokens`, and minimum reserved generation frames
+// `reserve_gen_frames`, returns the oldest retained index `keep_start` in `0..n` so
+// `sum(seg_footprints[keep_start..n)) + target_text_tokens + reserve_gen_frames <= 2048`.
+// Returns -1 if target + reserve cannot fit or any input is invalid.
+csm_evict_segment_ring :: (
+    seg_footprints: []int,
+    target_text_tokens: int,
+    reserve_gen_frames: int
+) -> int #export_c #effects(reads, traps) {
+    if target_text_tokens <= 0 || reserve_gen_frames <= 0 { return -1; }
+    if seg_footprints.count > CSM_POLICY_MAX_SEGMENTS { return -1; }
+    budget := CSM_POLICY_MAX_SEQ - target_text_tokens - reserve_gen_frames;
+    if budget < 0 { return -1; }
+
+    n := seg_footprints.count;
+    for i: 0..<n {
+        fp := seg_footprints[i];
+        if fp <= 0 || fp > CSM_POLICY_MAX_SEQ { return -1; }
+    }
+
+    used := 0;
+    keep_start := n;
+    idx := n - 1;
+    while idx >= 0 {
+        fp := seg_footprints[idx];
+        if used + fp > budget {
+            break;
+        }
+        used = used + fp;
+        keep_start = idx;
+        idx = idx - 1;
+    }
+    return keep_start;
+}
+
+// Schedule streaming 24 kHz Mimi RVQ frame batch size:
+// - Before first audio emission (`first_emitted == 0`), emits at most 2 frames (160 ms)
+//   so TTFA stays well below 350 ms.
+// - Steady state (`first_emitted == 1`), clamps `requested_chunk_frames` to [1, 16]
+//   (defaulting <= 0 to 4 frames = 320 ms) and caps at `remaining_frames`.
+csm_schedule_mimi_chunk :: (
+    first_emitted: int,
+    requested_chunk_frames: int,
+    remaining_frames: int
+) -> int #export_c #effects(traps) {
+    if first_emitted < 0 || first_emitted > 1 { return 0; }
+    if remaining_frames <= 0 { return 0; } // mutant: equivalent (at remaining_frames == 0, want >= 1 > 0 returns remaining_frames == 0)
+    want := CSM_MIMI_FIRST_CHUNK_FRAMES;
+    if first_emitted == 1 {
+        if requested_chunk_frames <= 0 {
+            want = CSM_MIMI_DEFAULT_CHUNK;
+        } else if requested_chunk_frames >= CSM_MIMI_MAX_CHUNK_FRAMES { // mutant: equivalent (at 16, both branches set want = 16)
+            want = CSM_MIMI_MAX_CHUNK_FRAMES;
+        } else {
+            want = requested_chunk_frames;
+        }
+    }
+    if want > remaining_frames { return remaining_frames; } // mutant: equivalent (when want == remaining_frames, equal)
+    return want;
+}
+
+// Verify real-time streaming SLA (TTFA <= 350 ms and steady RTF <= 0.800).
+csm_verify_streaming_sla :: (ttfa_ms: int, rtf_milli: int) -> int #export_c #effects(traps) {
+    if ttfa_ms <= 0 || ttfa_ms > CSM_SLA_MAX_TTFA_MS { return 0; }
+    if rtf_milli <= 0 || rtf_milli > CSM_SLA_MAX_RTF_MILLI { return 0; }
+    return 1;
+}
+
+// Smart Turn v3.2 EOU endpointing + <= 5 ms (5000 us) barge-in cancellation state machine.
+csm_turn_step :: (
+    state: int,
+    smart_turn_prob_milli: int,
+    user_voice_active: int,
+    client_disconnect: int,
+    cancel_latency_us: int
+) -> int #export_c #effects(traps) {
+    if state < CSM_TURN_IDLE || state > CSM_TURN_BARGE_IN_CANCELLED { return CSM_TURN_INVALID; }
+    if smart_turn_prob_milli < 0 || smart_turn_prob_milli > 1000 { return CSM_TURN_INVALID; }
+    if user_voice_active < 0 || user_voice_active > 1 { return CSM_TURN_INVALID; }
+    if client_disconnect < 0 || client_disconnect > 1 { return CSM_TURN_INVALID; }
+    if cancel_latency_us < 0 { return CSM_TURN_INVALID; }
+
+    if state == CSM_TURN_SYNTH_STREAMING {
+        if client_disconnect == 1 || user_voice_active == 1 {
+            if cancel_latency_us > CSM_SLA_MAX_CANCEL_US { return CSM_TURN_INVALID; }
+            return CSM_TURN_BARGE_IN_CANCELLED;
+        }
+        return CSM_TURN_SYNTH_STREAMING;
+    }
+
+    if state == CSM_TURN_EOU_COMMIT {
+        if client_disconnect == 1 || user_voice_active == 1 {
+            if cancel_latency_us > CSM_SLA_MAX_CANCEL_US { return CSM_TURN_INVALID; }
+            return CSM_TURN_BARGE_IN_CANCELLED;
+        }
+        return CSM_TURN_SYNTH_STREAMING;
+    }
+
+    if state == CSM_TURN_SPEAKING_USER {
+        if client_disconnect == 1 {
+            if cancel_latency_us > CSM_SLA_MAX_CANCEL_US { return CSM_TURN_INVALID; }
+            return CSM_TURN_BARGE_IN_CANCELLED;
+        }
+        if user_voice_active == 0 && smart_turn_prob_milli >= CSM_SMART_TURN_EOU_MILLI {
+            return CSM_TURN_EOU_COMMIT;
+        }
+        return CSM_TURN_SPEAKING_USER;
+    }
+
+    // CSM_TURN_IDLE or CSM_TURN_BARGE_IN_CANCELLED
+    if client_disconnect == 1 {
+        if cancel_latency_us > CSM_SLA_MAX_CANCEL_US { return CSM_TURN_INVALID; }
+        return CSM_TURN_BARGE_IN_CANCELLED;
+    }
+    if user_voice_active == 1 {
+        return CSM_TURN_SPEAKING_USER;
+    }
+    return CSM_TURN_IDLE;
+}
+
+// Clamp continuous LoRA scale (in milli-units) into [0, 2000] ([0.0, 2.0])
+// with strict zero-NaN / non-finite guard.
+csm_clamp_lora_scale_milli :: (non_finite: int, raw_scale_milli: int) -> int #export_c #effects(traps) {
+    if non_finite != 0 { return 0; }
+    if raw_scale_milli <= 0 { return 0; } // mutant: equivalent (at 0, returns 0)
+    if raw_scale_milli >= CSM_LORA_MAX_SCALE_MILLI { return CSM_LORA_MAX_SCALE_MILLI; } // mutant: equivalent (at 2000, returns 2000)
+    return raw_scale_milli;
+}
+
+// Admit /v1/lora hot-swap action (0=load, 1=scale, 2=unload) and return clamped
+// scale_milli in [0, 2000], or -1 on invalid action / missing adapter / NaN.
+csm_admit_lora_hotswap :: (
+    has_active_adapter: int,
+    action_kind: int,
+    non_finite: int,
+    raw_scale_milli: int
+) -> int #export_c #effects(traps) {
+    if has_active_adapter < 0 || has_active_adapter > 1 { return -1; }
+    if action_kind < 0 || action_kind > 2 { return -1; }
+    if action_kind == 2 { return 0; }
+    if non_finite != 0 { return -1; }
+    if action_kind == 1 && has_active_adapter == 0 { return -1; }
+    return csm_clamp_lora_scale_milli(0, raw_scale_milli);
+}
+
+#test "segment token footprint and bounded ring eviction" {
+    #assert csm_segment_token_footprint(0, 0) == -1;
+    #assert csm_segment_token_footprint(-1, 10) == -1;
+    #assert csm_segment_token_footprint(10, -1) == -1;
+    #assert csm_segment_token_footprint(2049, 0) == -1;
+    #assert csm_segment_token_footprint(0, 2049) == -1;
+    #assert csm_segment_token_footprint(2048, 0) == 2048;
+    #assert csm_segment_token_footprint(0, 2047) == 2048;
+    #assert csm_segment_token_footprint(0, 2048) == -1;
+    #assert csm_segment_token_footprint(24, 0) == 24;
+    #assert csm_segment_token_footprint(10, 1) == 12;
+    #assert csm_segment_token_footprint(24, 50) == 75;
+    #assert csm_segment_token_footprint(2000, 47) == 2048;
+    #assert csm_segment_token_footprint(2000, 48) == -1;
+
+    turns := [4]int.[500, 600, 700, 400];
+    #assert csm_evict_segment_ring(turns[0..<0], 32, 64) == 0;
+    #assert csm_evict_segment_ring(turns[0..<0], 0, 64) == -1;
+    #assert csm_evict_segment_ring(turns[0..<0], 32, 0) == -1;
+    #assert csm_evict_segment_ring(turns[0..<0], 2000, 49) == -1;
+    #assert csm_evict_segment_ring(turns[0..<0], 2000, 48) == 0;
+
+    // budget = 2048 - 48 - 100 = 1900; 400 + 700 + 600 = 1700 <= 1900, +500 = 2200 > 1900 -> evict 0, keep 1..3
+    #assert csm_evict_segment_ring(turns[..], 48, 100) == 1;
+    // exact fit: budget = 2048 - 20 - 28 = 2000; 400+700+600 = 1700, +300 = 2000 -> 0
+    turns_exact := [4]int.[300, 600, 700, 400];
+    #assert csm_evict_segment_ring(turns_exact[..], 20, 28) == 0;
+    #assert csm_evict_segment_ring(turns_exact[..], 21, 28) == 1;
+    // evict all when budget < newest segment
+    #assert csm_evict_segment_ring(turns_exact[..], 1700, 100) == 4;
+
+    min_valid := [2]int.[1, 1];
+    #assert csm_evict_segment_ring(min_valid[..], 10, 10) == 0;
+    bad_first_zero := [2]int.[0, 100];
+    #assert csm_evict_segment_ring(bad_first_zero[..], 32, 32) == -1;
+    bad_zero := [3]int.[100, 0, 100];
+    #assert csm_evict_segment_ring(bad_zero[..], 32, 32) == -1;
+    bad_over := [3]int.[2049, 100, 100];
+    #assert csm_evict_segment_ring(bad_over[..], 32, 32) == -1;
+    max_ok := [1]int.[2048];
+    #assert csm_evict_segment_ring(max_ok[..], 1, 1) == 1;
+
+    many: [65]int;
+    for i: 0..<65 { many[i] = 10; }
+    #assert csm_evict_segment_ring(many[..], 10, 10) == -1;
+    many64: [64]int;
+    for i: 0..<64 { many64[i] = 10; }
+    #assert csm_evict_segment_ring(many64[..], 10, 10) == 0;
+}
+
+#test "mimi streaming schedule and sla verification" {
+    #assert csm_schedule_mimi_chunk(0, 8, 0) == 0;
+    #assert csm_schedule_mimi_chunk(0, 8, -1) == 0;
+    #assert csm_schedule_mimi_chunk(-1, 8, 10) == 0;
+    #assert csm_schedule_mimi_chunk(2, 8, 10) == 0;
+    #assert csm_schedule_mimi_chunk(0, 8, 10) == 2;
+    #assert csm_schedule_mimi_chunk(0, 8, 1) == 1;
+    #assert csm_schedule_mimi_chunk(1, 0, 10) == 4;
+    #assert csm_schedule_mimi_chunk(1, -3, 10) == 4;
+    #assert csm_schedule_mimi_chunk(1, 1, 10) == 1;
+    #assert csm_schedule_mimi_chunk(1, 6, 10) == 6;
+    #assert csm_schedule_mimi_chunk(1, 16, 20) == 16;
+    #assert csm_schedule_mimi_chunk(1, 17, 20) == 16;
+    #assert csm_schedule_mimi_chunk(1, 8, 3) == 3;
+
+    #assert csm_verify_streaming_sla(120, 480) == 1;
+    #assert csm_verify_streaming_sla(1, 1) == 1;
+    #assert csm_verify_streaming_sla(350, 800) == 1;
+    #assert csm_verify_streaming_sla(0, 480) == 0;
+    #assert csm_verify_streaming_sla(351, 480) == 0;
+    #assert csm_verify_streaming_sla(120, 0) == 0;
+    #assert csm_verify_streaming_sla(120, 801) == 0;
+}
+
+#test "smart turn endpointing and <=5ms barge-in state machine" {
+    #assert csm_turn_step(-1, 500, 0, 0, 0) == CSM_TURN_INVALID;
+    #assert csm_turn_step(5, 500, 0, 0, 0) == CSM_TURN_INVALID;
+    #assert csm_turn_step(0, -1, 0, 0, 0) == CSM_TURN_INVALID;
+    #assert csm_turn_step(0, 1001, 0, 0, 0) == CSM_TURN_INVALID;
+    #assert csm_turn_step(0, 0, -1, 0, 0) == CSM_TURN_INVALID;
+    #assert csm_turn_step(0, 0, 2, 0, 0) == CSM_TURN_INVALID;
+    #assert csm_turn_step(0, 0, 0, -1, 0) == CSM_TURN_INVALID;
+    #assert csm_turn_step(0, 0, 0, 2, 0) == CSM_TURN_INVALID;
+    #assert csm_turn_step(0, 0, 0, 0, -1) == CSM_TURN_INVALID;
+
+    // Idle -> speaking -> EOU -> streaming -> barge-in -> speaking
+    #assert csm_turn_step(CSM_TURN_IDLE, 0, 0, 0, 0) == CSM_TURN_IDLE;
+    #assert csm_turn_step(CSM_TURN_IDLE, 1000, 1, 0, 0) == CSM_TURN_SPEAKING_USER;
+    #assert csm_turn_step(CSM_TURN_IDLE, 0, 0, 1, 5000) == CSM_TURN_BARGE_IN_CANCELLED;
+    #assert csm_turn_step(CSM_TURN_IDLE, 0, 0, 1, 5001) == CSM_TURN_INVALID;
+
+    #assert csm_turn_step(CSM_TURN_SPEAKING_USER, 900, 1, 0, 0) == CSM_TURN_SPEAKING_USER;
+    #assert csm_turn_step(CSM_TURN_SPEAKING_USER, 499, 0, 0, 0) == CSM_TURN_SPEAKING_USER;
+    #assert csm_turn_step(CSM_TURN_SPEAKING_USER, 500, 0, 0, 0) == CSM_TURN_EOU_COMMIT;
+    #assert csm_turn_step(CSM_TURN_SPEAKING_USER, 1000, 0, 0, 0) == CSM_TURN_EOU_COMMIT;
+    #assert csm_turn_step(CSM_TURN_SPEAKING_USER, 500, 0, 1, 5000) == CSM_TURN_BARGE_IN_CANCELLED;
+    #assert csm_turn_step(CSM_TURN_SPEAKING_USER, 500, 0, 1, 5001) == CSM_TURN_INVALID;
+
+    #assert csm_turn_step(CSM_TURN_EOU_COMMIT, 0, 0, 0, 0) == CSM_TURN_SYNTH_STREAMING;
+    #assert csm_turn_step(CSM_TURN_EOU_COMMIT, 0, 1, 0, 5000) == CSM_TURN_BARGE_IN_CANCELLED;
+    #assert csm_turn_step(CSM_TURN_EOU_COMMIT, 0, 0, 1, 5000) == CSM_TURN_BARGE_IN_CANCELLED;
+    #assert csm_turn_step(CSM_TURN_EOU_COMMIT, 0, 1, 0, 5001) == CSM_TURN_INVALID;
+
+    #assert csm_turn_step(CSM_TURN_SYNTH_STREAMING, 900, 0, 0, 0) == CSM_TURN_SYNTH_STREAMING;
+    #assert csm_turn_step(CSM_TURN_SYNTH_STREAMING, 0, 1, 0, 1200) == CSM_TURN_BARGE_IN_CANCELLED;
+    #assert csm_turn_step(CSM_TURN_SYNTH_STREAMING, 0, 0, 1, 5000) == CSM_TURN_BARGE_IN_CANCELLED;
+    #assert csm_turn_step(CSM_TURN_SYNTH_STREAMING, 0, 1, 0, 5001) == CSM_TURN_INVALID;
+    #assert csm_turn_step(CSM_TURN_SYNTH_STREAMING, 0, 0, 1, 5001) == CSM_TURN_INVALID;
+
+    #assert csm_turn_step(CSM_TURN_BARGE_IN_CANCELLED, 0, 0, 0, 0) == CSM_TURN_IDLE;
+    #assert csm_turn_step(CSM_TURN_BARGE_IN_CANCELLED, 0, 1, 0, 0) == CSM_TURN_SPEAKING_USER;
+    #assert csm_turn_step(CSM_TURN_BARGE_IN_CANCELLED, 0, 0, 1, 5000) == CSM_TURN_BARGE_IN_CANCELLED;
+    #assert csm_turn_step(CSM_TURN_BARGE_IN_CANCELLED, 0, 0, 1, 5001) == CSM_TURN_INVALID;
+}
+
+#test "lora continuous scale clamping and hotswap admission" {
+    #assert csm_clamp_lora_scale_milli(1, 1000) == 0;
+    #assert csm_clamp_lora_scale_milli(-1, 1000) == 0;
+    #assert csm_clamp_lora_scale_milli(0, -500) == 0;
+    #assert csm_clamp_lora_scale_milli(0, 0) == 0;
+    #assert csm_clamp_lora_scale_milli(0, 1) == 1;
+    #assert csm_clamp_lora_scale_milli(0, 1000) == 1000;
+    #assert csm_clamp_lora_scale_milli(0, 2000) == 2000;
+    #assert csm_clamp_lora_scale_milli(0, 2001) == 2000;
+
+    #assert csm_admit_lora_hotswap(-1, 0, 0, 1000) == -1;
+    #assert csm_admit_lora_hotswap(2, 0, 0, 1000) == -1;
+    #assert csm_admit_lora_hotswap(0, -1, 0, 1000) == -1;
+    #assert csm_admit_lora_hotswap(0, 3, 0, 1000) == -1;
+    #assert csm_admit_lora_hotswap(0, 0, 1, 1000) == -1;
+    #assert csm_admit_lora_hotswap(1, 1, 1, 1000) == -1;
+    #assert csm_admit_lora_hotswap(0, 1, 0, 1000) == -1;
+    #assert csm_admit_lora_hotswap(0, 0, 0, 1250) == 1250;
+    #assert csm_admit_lora_hotswap(0, 0, 0, 2500) == 2000;
+    #assert csm_admit_lora_hotswap(0, 0, 0, -100) == 0;
+    #assert csm_admit_lora_hotswap(1, 1, 0, 750) == 750;
+    #assert csm_admit_lora_hotswap(0, 2, 1, 9999) == 0;
+    #assert csm_admit_lora_hotswap(1, 2, 0, 1000) == 0;
+}
+
+#forall "ring eviction preserves newest maximal suffix within 2048 token budget" s0:1..<6, s1:1..<6, s2:1..<6, s3:1..<6, tgt:1..<5, rsv:1..<5 {
+    segs := [4]int.[s0 * 250, s1 * 250, s2 * 250, s3 * 250];
+    target_toks := tgt * 100;
+    reserve := rsv * 100;
+    ks := csm_evict_segment_ring(segs[..], target_toks, reserve);
+    budget := CSM_POLICY_MAX_SEQ - target_toks - reserve;
+    if budget < 0 {
+        #assert ks == -1;
+    } else {
+        #assert ks >= 0 && ks <= 4;
+        kept := 0;
+        for i: ks..<4 { kept = kept + segs[i]; }
+        #assert kept + target_toks + reserve <= CSM_POLICY_MAX_SEQ;
+        if ks > 0 {
+            #assert kept + segs[ks - 1] > budget;
+        }
+    }
+}
+
+#forall "lora scale clamp is idempotent, bounded in [0, 2000], and zero on non-finite" nf:0..<3, raw:-5..<30 {
+    non_fin := nf - 1;
+    val := raw * 100;
+    c := csm_clamp_lora_scale_milli(non_fin, val);
+    #assert c >= 0 && c <= CSM_LORA_MAX_SCALE_MILLI;
+    if non_fin != 0 {
+        #assert c == 0;
+    } else {
+        #assert csm_clamp_lora_scale_milli(0, c) == c;
+    }
+}
+
+#forall "mimi chunk scheduler drains arbitrary frame counts with <=2 frame TTFA step" req:-1..<20, total:1..<25 {
+    rem := total;
+    first := 0;
+    steps := 0;
+    while rem > 0 {
+        step := csm_schedule_mimi_chunk(first, req, rem);
+        #assert step >= 1 && step <= rem;
+        if first == 0 {
+            #assert step <= CSM_MIMI_FIRST_CHUNK_FRAMES;
+        } else {
+            #assert step <= CSM_MIMI_MAX_CHUNK_FRAMES;
+        }
+        rem = rem - step;
+        first = 1;
+        steps = steps + 1;
+    }
+    #assert rem == 0 && steps >= 1 && steps <= total;
+}

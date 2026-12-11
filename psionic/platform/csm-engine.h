@@ -29,6 +29,9 @@ typedef struct {
     int max_audio_length_ms;    /* default 15000, max 90000 */
     int stream_chunk_frames;    /* frames per streaming callback (default 4 = 320 ms) */
     uint64_t seed;              /* 0 = random */
+    const volatile int *abort_flag;          /* optional non-zero flag for <5 ms barge-in cancel */
+    int (*should_abort_fn)(void *abort_ctx); /* optional poll callback; non-zero aborts within <2 ms */
+    void *abort_ctx;
 } CsmSpeakOptions;
 
 /* Streaming callback invoked as 24 kHz f32 PCM chunks are decoded by Mimi.
@@ -46,6 +49,8 @@ typedef struct {
     double total_ms;
     double rtf;                 /* total_ms / (audio_duration_ms) */
     int hit_eos;
+    int aborted;                /* 1 if cancelled early via barge-in / client disconnect */
+    int evicted_segments;       /* oldest Segment[] turns evicted by #authority ring policy */
 } CsmSpeakResult;
 
 typedef struct {
@@ -65,6 +70,11 @@ typedef struct {
     int smart_turn_loaded;
     size_t weight_bytes;
     size_t resident_bytes;
+    double mem_mb;
+    double ttfa_ms;
+    double rtf;
+    uint64_t completed_speaks;
+    uint64_t aborted_speaks;
     char active_lora_id[128];
     char active_lora_path[512];
     float active_lora_scale;
@@ -87,6 +97,8 @@ CsmEngine *csm_engine_open(
 
 void csm_engine_close(CsmEngine *eng);
 void csm_engine_get_info(CsmEngine *eng, CsmEngineInfo *out_info);
+int csm_engine_warmup_prompt(CsmEngine *eng, const char *voice, char *err, size_t errcap);
+void csm_engine_request_cancel(CsmEngine *eng);
 
 /* Synthesize speech from text + optional multi-turn Segment[] context.
    If `chunk_cb` is non-NULL, streams 24 kHz PCM chunks as Mimi decodes them.

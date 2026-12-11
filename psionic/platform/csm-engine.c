@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -264,14 +265,20 @@ int csm_st_read_f32(const CsmStFile *sf, const CsmStTensor *t, float *dst, size_
     }
     if (t->dtype == CSM_ST_DTYPE_BF16) {
         if (t->byte_len < elems * 2) return -1;
-        const uint16_t *h = (const uint16_t *)src;
-        for (size_t i = 0; i < elems; i++) dst[i] = csm_bf16_to_f32(h[i]);
+        for (size_t i = 0; i < elems; i++) {
+            uint16_t hv;
+            memcpy(&hv, src + i * 2u, 2u);
+            dst[i] = csm_bf16_to_f32(hv);
+        }
         return 0;
     }
     if (t->dtype == CSM_ST_DTYPE_F16) {
         if (t->byte_len < elems * 2) return -1;
-        const uint16_t *h = (const uint16_t *)src;
-        for (size_t i = 0; i < elems; i++) dst[i] = csm_f16_to_f32(h[i]);
+        for (size_t i = 0; i < elems; i++) {
+            uint16_t hv;
+            memcpy(&hv, src + i * 2u, 2u);
+            dst[i] = csm_f16_to_f32(hv);
+        }
         return 0;
     }
     return -1;
@@ -484,7 +491,7 @@ typedef struct {
 } CsmLoraSlot;
 
 /* Cached built-in voice prompt KV snapshot */
-#define CSM_MAX_PROMPTS 4
+#define CSM_MAX_PROMPTS 8
 typedef struct {
     char name[64];
     int speaker_id;
@@ -500,6 +507,13 @@ typedef struct {
 
 struct CsmEngine {
     pthread_mutex_t mu;
+    pthread_mutex_t info_mu;
+    _Atomic uint64_t cancel_epoch;
+    CsmEngineInfo info_snap;
+    double last_ttfa_ms;
+    double last_rtf;
+    uint64_t completed_speaks;
+    uint64_t aborted_speaks;
     char device_name[128];
     char csm_dir[1024];
     CsmKernels k;
@@ -833,25 +847,43 @@ static const char *PROMPT_CONV_B_TEXT =
     "come out. So like everyone, when they come into the park, they get like this little "
     "bracelet and then you can go punching question blocks around.";
 
-static void register_builtin_prompts(CsmEngine *e) {
+static const char *PROMPT_READ_A_TEXT =
+    "And Lake turned round upon me, a little abruptly, with his odd yellowish eyes, a little "
+    "like those of the sea eagle, and the ghost of his smile that flickered on his singularly "
+    "pale face, with a stern and insidious look, confronted me.";
+
+static const char *PROMPT_READ_B_TEXT =
+    "He was such a big boy that he wore high boots and carried a jackknife. He gazed and "
+    "gazed at the cap, and could not keep from fingering the blue tassel.";
+
+static const char *PROMPT_READ_C_TEXT =
+    "All passed so quickly. There was so much going on around him. The tree quite forgot to "
+    "look to himself.";
+
+static const char *PROMPT_READ_D_TEXT =
+    "Suddenly I was back in the old days before you felt we ought to drift apart. It was some "
+    "trick, the way your eyebrows raised.";
+
+static void add_builtin_prompt(CsmEngine *e, const char *name, int spk, const char *txt, const char *rel_wav) {
+    if (e->num_prompts >= CSM_MAX_PROMPTS) return;
     struct stat sb;
     char p[1024];
-    snprintf(p, sizeof(p), "%s/prompts/conversational_a.wav", e->csm_dir);
-    if (stat(p, &sb) == 0 && e->num_prompts < CSM_MAX_PROMPTS) {
-        CsmPromptCache *pc = &e->prompts[e->num_prompts++];
-        snprintf(pc->name, sizeof(pc->name), "conversational_a");
-        pc->speaker_id = 0;
-        snprintf(pc->text, sizeof(pc->text), "%s", PROMPT_CONV_A_TEXT);
-        snprintf(pc->wav_path, sizeof(pc->wav_path), "%s", p);
-    }
-    snprintf(p, sizeof(p), "%s/prompts/conversational_b.wav", e->csm_dir);
-    if (stat(p, &sb) == 0 && e->num_prompts < CSM_MAX_PROMPTS) {
-        CsmPromptCache *pc = &e->prompts[e->num_prompts++];
-        snprintf(pc->name, sizeof(pc->name), "conversational_b");
-        pc->speaker_id = 1;
-        snprintf(pc->text, sizeof(pc->text), "%s", PROMPT_CONV_B_TEXT);
-        snprintf(pc->wav_path, sizeof(pc->wav_path), "%s", p);
-    }
+    snprintf(p, sizeof(p), "%s/prompts/%s", e->csm_dir, rel_wav);
+    if (stat(p, &sb) != 0) return;
+    CsmPromptCache *pc = &e->prompts[e->num_prompts++];
+    snprintf(pc->name, sizeof(pc->name), "%s", name);
+    pc->speaker_id = spk;
+    snprintf(pc->text, sizeof(pc->text), "%s", txt);
+    snprintf(pc->wav_path, sizeof(pc->wav_path), "%s", p);
+}
+
+static void register_builtin_prompts(CsmEngine *e) {
+    add_builtin_prompt(e, "conversational_a", 0, PROMPT_CONV_A_TEXT, "conversational_a.wav");
+    add_builtin_prompt(e, "conversational_b", 1, PROMPT_CONV_B_TEXT, "conversational_b.wav");
+    add_builtin_prompt(e, "read_speech_a", 0, PROMPT_READ_A_TEXT, "read_speech_a.wav");
+    add_builtin_prompt(e, "read_speech_b", 1, PROMPT_READ_B_TEXT, "read_speech_b.wav");
+    add_builtin_prompt(e, "read_speech_c", 0, PROMPT_READ_C_TEXT, "read_speech_c.wav");
+    add_builtin_prompt(e, "read_speech_d", 0, PROMPT_READ_D_TEXT, "read_speech_d.wav");
 }
 
 static void invalidate_prompt_kv_caches(CsmEngine *e) {
@@ -937,9 +969,21 @@ static void dispatch_linear_q8s(
 #define dispatch_linear_bf16(b, e, nt, r, c, add, w, xb, xo, ob, oo, lr) \
     dispatch_linear_q8s(b, e, nt, r, c, add, w, xb, xo, ob, oo, ((r) == CSM_B_DIM ? (e)->b_norm_out : (e)->d_norm_out), lr)
 
+static inline int check_barge_in(const CsmSpeakOptions *o, const CsmEngine *e, uint64_t start_epoch);
+
 /* ---- Run Backbone Forward on `n_tok` embeddings already in `e->b_x` at `pos_offset` ---- */
 /* If `compute_cb0 != 0`, copies final hidden state of last token into `e->b_last_h` and computes `e->b_cb0_logits`. */
-static int run_backbone_chunk(CsmEngine *e, int n_tok, int pos_offset, int compute_cb0, char *err, size_t errcap) {
+static int run_backbone_chunk_ex(
+    CsmEngine *e,
+    int n_tok,
+    int pos_offset,
+    int compute_cb0,
+    const CsmSpeakOptions *abort_opts,
+    uint64_t start_epoch,
+    int *out_barge_in,
+    char *err,
+    size_t errcap
+) {
     PmBatch batch = NULL;
     if (pm_begin_concurrent(&batch) != PM_OK) { csm_set_err(err, errcap, "backbone pm_begin failed"); return -1; }
     int64_t kv_cap = (int64_t)CSM_B_MAXSEQ * CSM_B_KVDIM;
@@ -1055,6 +1099,23 @@ static int run_backbone_chunk(CsmEngine *e, int n_tok, int pos_offset, int compu
             pm_launch(batch, e->k.k_vec_add_scale, (int64_t)n_tok * CSM_B_DIM, 1, 128, ast, 4);
             pm_barrier(batch);
         }
+
+        /* Sub-2ms preemption point every 4 backbone layers during single-token decode */
+        if (abort_opts && n_tok == 1 && ((l & 3) == 3) && l + 1 < CSM_B_LAYERS) {
+            if (pm_wait(batch, NULL) != PM_OK) {
+                csm_set_err(err, errcap, "backbone Metal batch failed: %s", pm_log());
+                return -1;
+            }
+            if (check_barge_in(abort_opts, e, start_epoch)) {
+                if (out_barge_in) *out_barge_in = 1;
+                return -1;
+            }
+            batch = NULL;
+            if (pm_begin_concurrent(&batch) != PM_OK) {
+                csm_set_err(err, errcap, "backbone pm_begin failed");
+                return -1;
+            }
+        }
     }
 
     if (compute_cb0) {
@@ -1075,6 +1136,10 @@ static int run_backbone_chunk(CsmEngine *e, int n_tok, int pos_offset, int compu
         return -1;
     }
     return 0;
+}
+
+static int run_backbone_chunk(CsmEngine *e, int n_tok, int pos_offset, int compute_cb0, char *err, size_t errcap) {
+    return run_backbone_chunk_ex(e, n_tok, pos_offset, compute_cb0, NULL, 0, NULL, err, errcap);
 }
 
 /* ---- Run Depth Decoder for `n_tok` (2 at step 0, 1 at steps 1..30) -> logits for `head_idx` ---- */
@@ -1354,6 +1419,8 @@ CsmEngine *csm_engine_open(
     CsmEngine *e = (CsmEngine *)calloc(1, sizeof(CsmEngine));
     if (!e) return NULL;
     pthread_mutex_init(&e->mu, NULL);
+    pthread_mutex_init(&e->info_mu, NULL);
+    atomic_init(&e->cancel_epoch, 0);
     snprintf(e->device_name, sizeof(e->device_name), "%s", dev.name);
     snprintf(e->csm_dir, sizeof(e->csm_dir), "%s", csm_dir);
 
@@ -1384,10 +1451,14 @@ CsmEngine *csm_engine_open(
     e->audio_emb_f32 = (float *)malloc((size_t)CSM_NCB * CSM_AVOCAB * CSM_B_DIM * sizeof(float));
     if (!e->text_emb_bf16 || !e->audio_emb_f32) { csm_st_close(&sf); csm_engine_close(e); return NULL; }
     {
-        /* Convert text_embeddings in chunks so peak temp RAM is tiny */
-        const float *src = (const float *)(sf.mapped + tte->data_offset);
+        /* Convert text_embeddings via alignment-safe memcpy so arbitrary SafeTensors header sizes are UB-free */
+        const uint8_t *src = sf.mapped + tte->data_offset;
         size_t total_te = (size_t)CSM_TVOCAB * CSM_B_DIM;
-        for (size_t i = 0; i < total_te; i++) e->text_emb_bf16[i] = csm_f32_to_bf16(src[i]);
+        for (size_t i = 0; i < total_te; i++) {
+            float fv;
+            memcpy(&fv, src + i * sizeof(float), sizeof(float));
+            e->text_emb_bf16[i] = csm_f32_to_bf16(fv);
+        }
         if (csm_st_read_f32(&sf, tae, e->audio_emb_f32, (size_t)CSM_NCB * CSM_AVOCAB * CSM_B_DIM) != 0) {
             csm_st_close(&sf); csm_engine_close(e); return NULL;
         }
@@ -1456,14 +1527,18 @@ CsmEngine *csm_engine_open(
     {
         const CsmStTensor *tah = csm_st_find(&sf, "audio_head");
         if (!tah) { csm_set_err(err, errcap, "csm missing audio_head"); goto fail_st; }
-        const float *src = (const float *)(sf.mapped + tah->data_offset);
+        const uint8_t *src = sf.mapped + tah->data_offset;
         float *tr = (float *)malloc((size_t)CSM_AVOCAB * CSM_D_DIM * sizeof(float));
         if (!tr) goto fail_st;
         for (int i = 0; i < 31; i++) {
-            const float *sl = src + (size_t)i * CSM_D_DIM * CSM_AVOCAB;
-            for (int r = 0; r < CSM_D_DIM; r++)
-                for (int c = 0; c < CSM_AVOCAB; c++)
-                    tr[c * CSM_D_DIM + r] = sl[r * CSM_AVOCAB + c];
+            const uint8_t *sl = src + (size_t)i * CSM_D_DIM * CSM_AVOCAB * sizeof(float);
+            for (int r = 0; r < CSM_D_DIM; r++) {
+                for (int c = 0; c < CSM_AVOCAB; c++) {
+                    float fv;
+                    memcpy(&fv, sl + ((size_t)r * CSM_AVOCAB + (size_t)c) * sizeof(float), sizeof(float));
+                    tr[c * CSM_D_DIM + r] = fv;
+                }
+            }
             store_q8s_matrix(tr, CSM_AVOCAB, CSM_D_DIM, bbase, &bcur, &e->audio_heads[i]);
         }
         free(tr);
@@ -1554,6 +1629,22 @@ CsmEngine *csm_engine_open(
     register_builtin_prompts(e);
     pm_memory(&dev);
     e->resident_bytes = dev.allocated_bytes;
+    {
+        CsmEngineInfo snap;
+        memset(&snap, 0, sizeof(snap));
+        snprintf(snap.model, sizeof(snap.model), "csm-1b");
+        snprintf(snap.backend, sizeof(snap.backend), "metal");
+        snprintf(snap.device_name, sizeof(snap.device_name), "%s", e->device_name);
+        snap.loaded = 1;
+        snap.mimi_loaded = e->mimi ? 1 : 0;
+        snap.smart_turn_loaded = e->st ? 1 : 0;
+        snap.weight_bytes = e->weight_bytes;
+        snap.resident_bytes = e->resident_bytes;
+        snap.mem_mb = (double)e->resident_bytes / (1024.0 * 1024.0);
+        pthread_mutex_lock(&e->info_mu);
+        e->info_snap = snap;
+        pthread_mutex_unlock(&e->info_mu);
+    }
     return e;
 
 fail_st:
@@ -1594,55 +1685,130 @@ void csm_engine_close(CsmEngine *e) {
     if (e->lora_tmp) pm_free(e->lora_tmp);
     if (e->steer_buf) pm_free(e->steer_buf);
     if (e->k.mod) pm_unload(e->k.mod);
+    pthread_mutex_destroy(&e->info_mu);
     pthread_mutex_destroy(&e->mu);
     free(e);
 }
 
-void csm_engine_get_info(CsmEngine *e, CsmEngineInfo *out) {
-    if (!e || !out) return;
-    pthread_mutex_lock(&e->mu);
-    memset(out, 0, sizeof(*out));
-    snprintf(out->model, sizeof(out->model), "csm-1b");
-    snprintf(out->backend, sizeof(out->backend), "metal");
-    snprintf(out->device_name, sizeof(out->device_name), "%s", e->device_name);
-    out->loaded = 1;
-    out->mimi_loaded = e->mimi ? 1 : 0;
-    out->smart_turn_loaded = e->st ? 1 : 0;
-    out->weight_bytes = e->weight_bytes;
+static void sync_info_locked(CsmEngine *e) {
     PmDeviceInfo dev = {0};
-    if (pm_memory(&dev) == PM_OK) out->resident_bytes = dev.allocated_bytes;
-    else out->resident_bytes = e->resident_bytes;
-    snprintf(out->active_lora_id, sizeof(out->active_lora_id), "%s", e->active_lora_id);
-    snprintf(out->active_lora_path, sizeof(out->active_lora_path), "%s", e->active_lora_path);
-    out->active_lora_scale = e->lora_scale;
-    out->lora_pairs = e->lora_pairs;
+    if (pm_memory(&dev) == PM_OK) e->resident_bytes = dev.allocated_bytes;
+    CsmEngineInfo snap;
+    memset(&snap, 0, sizeof(snap));
+    snprintf(snap.model, sizeof(snap.model), "csm-1b");
+    snprintf(snap.backend, sizeof(snap.backend), "metal");
+    snprintf(snap.device_name, sizeof(snap.device_name), "%s", e->device_name);
+    snap.loaded = 1;
+    snap.mimi_loaded = e->mimi ? 1 : 0;
+    snap.smart_turn_loaded = e->st ? 1 : 0;
+    snap.weight_bytes = e->weight_bytes;
+    snap.resident_bytes = e->resident_bytes;
+    snap.mem_mb = (double)e->resident_bytes / (1024.0 * 1024.0);
+    snap.ttfa_ms = e->last_ttfa_ms;
+    snap.rtf = e->last_rtf;
+    snap.completed_speaks = e->completed_speaks;
+    snap.aborted_speaks = e->aborted_speaks;
+    snprintf(snap.active_lora_id, sizeof(snap.active_lora_id), "%s", e->active_lora_id);
+    snprintf(snap.active_lora_path, sizeof(snap.active_lora_path), "%s", e->active_lora_path);
+    snap.active_lora_scale = e->lora_scale;
+    snap.lora_pairs = e->lora_pairs;
     int cached = 0;
     for (int i = 0; i < e->num_prompts; i++) if (e->prompts[i].kv_ready) cached++;
-    out->cached_prompts = cached;
-    pthread_mutex_unlock(&e->mu);
+    snap.cached_prompts = cached;
+    pthread_mutex_lock(&e->info_mu);
+    e->info_snap = snap;
+    pthread_mutex_unlock(&e->info_mu);
+}
+
+/* Non-blocking telemetry read: never waits on GPU generation mutex `e->mu`. */
+void csm_engine_get_info(CsmEngine *e, CsmEngineInfo *out) {
+    if (!e || !out) return;
+    pthread_mutex_lock(&e->info_mu);
+    *out = e->info_snap;
+    pthread_mutex_unlock(&e->info_mu);
+    PmDeviceInfo dev = {0};
+    if (pm_memory(&dev) == PM_OK) {
+        out->resident_bytes = dev.allocated_bytes;
+        out->mem_mb = (double)dev.allocated_bytes / (1024.0 * 1024.0);
+    }
+}
+
+void csm_engine_request_cancel(CsmEngine *e) {
+    if (!e) return;
+    atomic_fetch_add_explicit(&e->cancel_epoch, 1u, memory_order_relaxed);
 }
 
 /* ---- Select Built-in Voice Prompt ---- */
 static CsmPromptCache *select_builtin_prompt(CsmEngine *e, const char *voice, int *speaker_id) {
     if (voice && (strcasecmp(voice, "none") == 0 || strcasecmp(voice, "raw") == 0)) return NULL;
-    int want_b = 0;
+    const char *want = NULL;
     if (voice && voice[0]) {
-        if (strcasecmp(voice, "conversational_b") == 0 || strcasecmp(voice, "leo") == 0 ||
-            strcasecmp(voice, "dan") == 0 || strcasecmp(voice, "zac") == 0 ||
-            strcasecmp(voice, "male") == 0 || strcmp(voice, "1") == 0) {
-            want_b = 1;
+        for (int i = 0; i < e->num_prompts; i++) {
+            if (strcasecmp(e->prompts[i].name, voice) == 0) {
+                *speaker_id = e->prompts[i].speaker_id;
+                return &e->prompts[i];
+            }
+        }
+        if (strcasecmp(voice, "sarah") == 0 || strcasecmp(voice, "sulafat") == 0 || strcasecmp(voice, "tara") == 0) {
+            want = "read_speech_d";
+        } else if (strcasecmp(voice, "conversational_b") == 0 || strcasecmp(voice, "leo") == 0 ||
+                   strcasecmp(voice, "dan") == 0 || strcasecmp(voice, "zac") == 0 ||
+                   strcasecmp(voice, "male") == 0 || strcmp(voice, "1") == 0) {
+            want = "conversational_b";
         }
     } else if (*speaker_id == 1) {
-        want_b = 1;
+        want = "conversational_b";
     }
-    const char *want = want_b ? "conversational_b" : "conversational_a";
+    if (!want) want = "read_speech_d";
     for (int i = 0; i < e->num_prompts; i++) {
         if (strcmp(e->prompts[i].name, want) == 0) {
             *speaker_id = e->prompts[i].speaker_id;
             return &e->prompts[i];
         }
     }
+    if (e->num_prompts > 0) {
+        *speaker_id = e->prompts[0].speaker_id;
+        return &e->prompts[0];
+    }
     return NULL;
+}
+
+int csm_engine_warmup_prompt(CsmEngine *e, const char *voice, char *err, size_t errcap) {
+    if (!e) return -1;
+    pthread_mutex_lock(&e->mu);
+    int spk = 0;
+    CsmPromptCache *pc = select_builtin_prompt(e, voice ? voice : "conversational_a", &spk);
+    int rc = 0;
+    if (pc) rc = ensure_prompt_kv(e, pc, err, errcap);
+    sync_info_locked(e);
+    pthread_mutex_unlock(&e->mu);
+    if (rc == 0) {
+        /* Warm 2 frames of backbone + depth decoder + Mimi Metal PSOs so Cold req#1 has zero JIT spike */
+        CsmSpeakOptions wo = {0};
+        wo.voice = voice ? voice : "conversational_a";
+        wo.use_default_prompt = 1;
+        wo.max_audio_length_ms = 160;
+        wo.seed = 1;
+        CsmSpeakResult wr = {0};
+        if (csm_engine_speak(e, "Hi.", &wo, NULL, NULL, 0, &wr, err, errcap) == 0) {
+            csm_speak_result_free(&wr);
+        }
+        pthread_mutex_lock(&e->mu);
+        e->completed_speaks = 0;
+        e->aborted_speaks = 0;
+        e->last_ttfa_ms = 0.0;
+        e->last_rtf = 0.0;
+        sync_info_locked(e);
+        pthread_mutex_unlock(&e->mu);
+    }
+    return rc;
+}
+
+static inline int check_barge_in(const CsmSpeakOptions *o, const CsmEngine *e, uint64_t start_epoch) {
+    if (o->abort_flag && *o->abort_flag != 0) return 1;
+    if (atomic_load_explicit(&e->cancel_epoch, memory_order_relaxed) != start_epoch) return 1;
+    if (o->should_abort_fn && o->should_abort_fn(o->abort_ctx) != 0) return 1;
+    return 0;
 }
 
 /* ---- Speak (Full CSM-1B + Streaming Mimi 24 kHz) ---- */
@@ -1664,29 +1830,70 @@ int csm_engine_speak(
     CsmSpeakOptions o = {0};
     if (opts) o = *opts;
     else o.use_default_prompt = 1;
-    if (o.temperature <= 0.0f) o.temperature = 0.9f;
-    if (o.topk <= 0) o.topk = 50;
+    if (o.temperature <= 0.0f) o.temperature = 0.75f;
+    if (o.topk <= 0) o.topk = 35;
     if (o.max_audio_length_ms <= 0) o.max_audio_length_ms = 15000;
-    if (o.stream_chunk_frames <= 0) o.stream_chunk_frames = 8;
+    int req_chunk_frames = o.stream_chunk_frames;
+    int max_chunk_buf = (int)csm_schedule_mimi_chunk(1, req_chunk_frames, 64);
+    if (max_chunk_buf < 8) max_chunk_buf = 8;
 
     uint64_t rng = o.seed ? o.seed : ((uint64_t)time(NULL) ^ ((uint64_t)(uintptr_t)&o << 13) ^ 0x9e3779b97f4a7c15ULL);
     if (rng == 0) rng = 1;
 
     pthread_mutex_lock(&e->mu);
+    uint64_t start_epoch = atomic_load_explicit(&e->cancel_epoch, memory_order_relaxed);
     double t0 = csm_now_ms();
 
     int cur_pos = 0;
     int speaker_id = o.speaker_id;
 
-    /* 1. Prepare prompt context (either cached built-in voice prompt or explicit Segment[]) */
+    /* Tokenize target utterance upfront so #authority Segment[] ring eviction reserves exact room */
+    int32_t *gen_ids = NULL;
+    int gen_tlen = 0;
+    if (o.num_segments <= 0 && o.use_default_prompt) {
+        CsmPromptCache *pc_peek = select_builtin_prompt(e, o.voice, &speaker_id);
+        (void)pc_peek;
+    }
+    if (csm_tok_encode_segment(e->tok, speaker_id, text, &gen_ids, &gen_tlen) != 0 || gen_tlen <= 0) {
+        free(gen_ids);
+        pthread_mutex_unlock(&e->mu);
+        csm_set_err(err, errcap, "failed to tokenize input text");
+        return -1;
+    }
+
+    /* 1. Prepare prompt context (either explicit multi-turn Segment[] with bounded ring eviction, or cached built-in voice prompt) */
     if (o.num_segments > 0 && o.segments) {
-        /* Encode and prefill every explicit multi-turn Segment[] */
-        for (int s = 0; s < o.num_segments; s++) {
-            const CsmSegment *seg = &o.segments[s];
+        const CsmSegment *in_segs = o.segments;
+        int n_in = o.num_segments;
+        int pre_evicted = 0;
+        if (n_in > 64) {
+            pre_evicted = n_in - 64;
+            in_segs += pre_evicted;
+            n_in = 64;
+        }
+
+        typedef struct {
+            int32_t *tids;
+            int tlen;
+            const int32_t *codes;
+            int32_t *owned_codes;
+            int n_af;
+            int footprint;
+        } PrepSeg;
+
+        PrepSeg prep[64];
+        memset(prep, 0, sizeof(prep));
+        int64_t fps[64];
+        int valid_n = 0;
+
+        for (int s = 0; s < n_in; s++) {
+            const CsmSegment *seg = &in_segs[s];
             int32_t *tids = NULL;
             int tlen = 0;
             if (seg->text && seg->text[0]) {
                 if (csm_tok_encode_segment(e->tok, seg->speaker_id, seg->text, &tids, &tlen) != 0) {
+                    for (int j = 0; j < valid_n; j++) { free(prep[j].tids); free(prep[j].owned_codes); }
+                    free(gen_ids);
                     pthread_mutex_unlock(&e->mu);
                     csm_set_err(err, errcap, "segment %d tokenization failed", s);
                     return -1;
@@ -1698,44 +1905,87 @@ int csm_engine_speak(
             if (!codes && seg->audio_24k && seg->audio_len > 0) {
                 if (csm_mimi_encode(e->mimi, seg->audio_24k, seg->audio_len, &owned_codes, &n_af, err, errcap) != 0) {
                     free(tids);
+                    for (int j = 0; j < valid_n; j++) { free(prep[j].tids); free(prep[j].owned_codes); }
+                    free(gen_ids);
                     pthread_mutex_unlock(&e->mu);
                     return -1;
                 }
                 codes = owned_codes;
             }
-            int seg_toks = tlen + (codes && n_af > 0 ? (n_af + 1) : 0);
-            if (cur_pos + seg_toks >= CSM_B_MAXSEQ - 16) {
-                free(tids); free(owned_codes);
-                pthread_mutex_unlock(&e->mu);
-                csm_set_err(err, errcap, "context segments exceed max_seq_len (2048)");
-                return -1;
-            }
-            if (seg_toks > 0) {
-                float *embs = (float *)malloc((size_t)seg_toks * CSM_B_DIM * sizeof(float));
-                for (int i = 0; i < tlen; i++) fill_text_embed(e, tids[i], embs + (size_t)i * CSM_B_DIM);
-                if (codes && n_af > 0) {
-                    for (int f = 0; f < n_af; f++) {
-                        fill_audio_frame_embed(e, codes + f * 32, embs + (size_t)(tlen + f) * CSM_B_DIM);
-                    }
-                    int32_t eos_c[32] = {0};
-                    fill_audio_frame_embed(e, eos_c, embs + (size_t)(tlen + n_af) * CSM_B_DIM);
-                }
-                int rc = prefill_embeddings(e, embs, seg_toks, &cur_pos, 0, err, errcap);
-                free(embs);
+            int64_t fp = csm_segment_token_footprint(tlen, (codes && n_af > 0) ? n_af : 0);
+            if (fp <= 0) {
                 free(tids);
                 free(owned_codes);
-                if (rc != 0) { pthread_mutex_unlock(&e->mu); return -1; }
-            } else {
-                free(tids); free(owned_codes);
+                continue;
+            }
+            prep[valid_n].tids = tids;
+            prep[valid_n].tlen = tlen;
+            prep[valid_n].codes = codes;
+            prep[valid_n].owned_codes = owned_codes;
+            prep[valid_n].n_af = (codes && n_af > 0) ? n_af : 0;
+            prep[valid_n].footprint = (int)fp;
+            fps[valid_n] = fp;
+            valid_n++;
+        }
+
+        int64_t reserve = 32;
+        if (gen_tlen + reserve > CSM_B_MAXSEQ) reserve = 1;
+        coax_v_s64 fp_slice = { fps, (int64_t)valid_n };
+        int64_t keep_start = csm_evict_segment_ring(fp_slice, (int64_t)gen_tlen, reserve);
+        if (keep_start < 0) {
+            for (int j = 0; j < valid_n; j++) { free(prep[j].tids); free(prep[j].owned_codes); }
+            free(gen_ids);
+            pthread_mutex_unlock(&e->mu);
+            csm_set_err(err, errcap, "target prompt exceeds CSM-1B 2048 context");
+            return -1;
+        }
+        out_res->evicted_segments = pre_evicted + (int)keep_start;
+        for (int j = 0; j < (int)keep_start; j++) {
+            free(prep[j].tids);
+            free(prep[j].owned_codes);
+        }
+
+        for (int s = (int)keep_start; s < valid_n; s++) {
+            if (check_barge_in(&o, e, start_epoch)) {
+                for (int j = s; j < valid_n; j++) { free(prep[j].tids); free(prep[j].owned_codes); }
+                free(gen_ids);
+                e->aborted_speaks++;
+                sync_info_locked(e);
+                pthread_mutex_unlock(&e->mu);
+                out_res->aborted = 1;
+                return -1;
+            }
+            int seg_toks = prep[s].footprint;
+            float *embs = (float *)malloc((size_t)seg_toks * CSM_B_DIM * sizeof(float));
+            for (int i = 0; i < prep[s].tlen; i++) fill_text_embed(e, prep[s].tids[i], embs + (size_t)i * CSM_B_DIM);
+            if (prep[s].codes && prep[s].n_af > 0) {
+                for (int f = 0; f < prep[s].n_af; f++) {
+                    fill_audio_frame_embed(e, prep[s].codes + f * 32, embs + (size_t)(prep[s].tlen + f) * CSM_B_DIM);
+                }
+                int32_t eos_c[32] = {0};
+                fill_audio_frame_embed(e, eos_c, embs + (size_t)(prep[s].tlen + prep[s].n_af) * CSM_B_DIM);
+            }
+            int rc = prefill_embeddings(e, embs, seg_toks, &cur_pos, 0, err, errcap);
+            free(embs);
+            free(prep[s].tids);
+            free(prep[s].owned_codes);
+            if (rc != 0) {
+                for (int j = s + 1; j < valid_n; j++) { free(prep[j].tids); free(prep[j].owned_codes); }
+                free(gen_ids);
+                pthread_mutex_unlock(&e->mu);
+                return -1;
             }
         }
     } else if (o.use_default_prompt) {
         CsmPromptCache *pc = select_builtin_prompt(e, o.voice, &speaker_id);
         if (pc) {
+            int was_cold = !pc->kv_ready;
             if (ensure_prompt_kv(e, pc, err, errcap) != 0) {
+                free(gen_ids);
                 pthread_mutex_unlock(&e->mu);
                 return -1;
             }
+            if (was_cold) sync_info_locked(e);
             size_t kv_bytes = (size_t)pc->kv_len * CSM_B_KVDIM * sizeof(float);
             for (int l = 0; l < CSM_B_LAYERS; l++) {
                 memcpy(pm_contents(e->b_kc[l]), pc->k_snap[l], kv_bytes);
@@ -1745,16 +1995,7 @@ int csm_engine_speak(
         }
     }
 
-    /* 2. Tokenize target text and prefill into backbone */
-    int32_t *gen_ids = NULL;
-    int gen_tlen = 0;
-    if (csm_tok_encode_segment(e->tok, speaker_id, text, &gen_ids, &gen_tlen) != 0 || gen_tlen <= 0) {
-        free(gen_ids);
-        pthread_mutex_unlock(&e->mu);
-        csm_set_err(err, errcap, "failed to tokenize input text");
-        return -1;
-    }
-
+    /* 2. Prefill target text into backbone */
     int max_frames = (int)csm_plan_max_frames(cur_pos + gen_tlen, o.max_audio_length_ms);
     if (max_frames <= 0) {
         free(gen_ids);
@@ -1780,7 +2021,7 @@ int csm_engine_speak(
     csm_mimi_stream_reset(e->mimi);
     int32_t *all_codes = (int32_t *)malloc((size_t)max_frames * 32u * sizeof(int32_t));
     float *pcm_cap = capture_pcm ? (float *)malloc((size_t)max_frames * 1920u * sizeof(float)) : NULL;
-    float *chunk_pcm = (float *)malloc((size_t)(o.stream_chunk_frames < 8 ? 8 : o.stream_chunk_frames) * 1920u * sizeof(float));
+    float *chunk_pcm = (float *)malloc((size_t)max_chunk_buf * 1920u * sizeof(float));
     if (!all_codes || (capture_pcm && !pcm_cap) || !chunk_pcm) {
         free(all_codes); free(pcm_cap); free(chunk_pcm);
         pthread_mutex_unlock(&e->mu);
@@ -1794,14 +2035,17 @@ int csm_engine_speak(
     double mimi_ms = 0.0;
     int hit_eos = 0;
     int aborted = 0;
+    int barge_in_cancelled = 0;
     float *d_in_ptr = (float *)pm_contents(e->d_in_2048);
 
     for (int f = 0; f < max_frames; f++) {
+        if (check_barge_in(&o, e, start_epoch)) { aborted = 1; barge_in_cancelled = 1; break; }
         if (f > 0) {
             /* Feed previous audio frame sum embedding into backbone at `cur_pos` */
             fill_audio_frame_embed(e, all_codes + (f - 1) * 32, (float *)pm_contents(e->b_x));
-            if (run_backbone_chunk(e, 1, cur_pos, 1, err, errcap) != 0) { aborted = 1; break; }
+            if (run_backbone_chunk_ex(e, 1, cur_pos, 1, &o, start_epoch, &barge_in_cancelled, err, errcap) != 0) { aborted = 1; break; }
             cur_pos++;
+            if (check_barge_in(&o, e, start_epoch)) { aborted = 1; barge_in_cancelled = 1; break; }
         }
 
         /* Sample codebook 0 from backbone logits */
@@ -1810,18 +2054,21 @@ int csm_engine_speak(
         frame[0] = sample_topk_f32(cb0_lg, CSM_AVOCAB, o.topk, o.temperature, &rng);
 
         /* Depth decoder: pos 0 = last_h, pos 1 = embed_audio(0, c0) -> predicts c1 */
+        float dec_temp = o.temperature * 0.8f;
+        int dec_topk = o.topk < 30 ? o.topk : 30;
         memcpy(d_in_ptr, pm_contents(e->b_last_h), CSM_B_DIM * sizeof(float));
         int64_t idx0 = csm_audio_embed_index(0, frame[0]);
         memcpy(d_in_ptr + CSM_B_DIM, e->audio_emb_f32 + (size_t)idx0 * CSM_B_DIM, CSM_B_DIM * sizeof(float));
         if (run_decoder_step(e, 2, 0, 0, err, errcap) != 0) { aborted = 1; break; }
-        frame[1] = sample_topk_f32((const float *)pm_contents(e->d_logits), CSM_AVOCAB, o.topk, o.temperature, &rng);
+        frame[1] = sample_topk_f32((const float *)pm_contents(e->d_logits), CSM_AVOCAB, dec_topk, dec_temp, &rng);
 
-        /* Codebooks 2..31 */
+        /* Codebooks 2..31 with <2 ms sub-frame barge-in poll */
         for (int cb = 2; cb < 32; cb++) {
+            if ((cb & 1) == 0 && check_barge_in(&o, e, start_epoch)) { aborted = 1; barge_in_cancelled = 1; break; }
             int64_t idx = csm_audio_embed_index(cb - 1, frame[cb - 1]);
             memcpy(d_in_ptr, e->audio_emb_f32 + (size_t)idx * CSM_B_DIM, CSM_B_DIM * sizeof(float));
             if (run_decoder_step(e, 1, cb, cb - 1, err, errcap) != 0) { aborted = 1; break; }
-            frame[cb] = sample_topk_f32((const float *)pm_contents(e->d_logits), CSM_AVOCAB, o.topk, o.temperature, &rng);
+            frame[cb] = sample_topk_f32((const float *)pm_contents(e->d_logits), CSM_AVOCAB, dec_topk, dec_temp, &rng);
         }
         if (aborted) break;
 
@@ -1837,9 +2084,13 @@ int csm_engine_speak(
         memcpy(all_codes + n_gen * 32, frame, 32 * sizeof(int32_t));
         n_gen++;
 
-        /* Streaming Mimi decode: emit first chunk after 2 frames (160ms) for ultra-low TTFA, then every stream_chunk_frames */
-        int target_chunk = first_chunk_emitted ? o.stream_chunk_frames : 2;
-        if (n_gen - decoded_frames >= target_chunk) {
+        /* Streaming Mimi decode scheduled by #authority csm_schedule_mimi_chunk */
+        int target_chunk = (int)csm_schedule_mimi_chunk(
+            first_chunk_emitted ? 1 : 0,
+            req_chunk_frames,
+            max_frames - decoded_frames
+        );
+        if (target_chunk > 0 && n_gen - decoded_frames >= target_chunk) {
             int cnt = n_gen - decoded_frames;
             double tm0 = csm_now_ms();
             if (csm_mimi_stream_decode_step(e->mimi, all_codes + decoded_frames * 32, cnt, chunk_pcm, err, errcap) != 0) {
@@ -1857,6 +2108,7 @@ int csm_engine_speak(
             if (chunk_cb) {
                 if (chunk_cb(chunk_pcm, (size_t)cnt * 1920u, decoded_frames, chunk_ctx) != 0) {
                     aborted = 1;
+                    barge_in_cancelled = 1;
                     break;
                 }
             }
@@ -1887,9 +2139,12 @@ int csm_engine_speak(
     double t_end = csm_now_ms();
     free(all_codes);
     free(chunk_pcm);
-    pthread_mutex_unlock(&e->mu);
 
+    out_res->aborted = barge_in_cancelled;
     if (aborted && decoded_frames == 0) {
+        if (barge_in_cancelled) e->aborted_speaks++;
+        sync_info_locked(e);
+        pthread_mutex_unlock(&e->mu);
         free(pcm_cap);
         return -1;
     }
@@ -1904,6 +2159,16 @@ int csm_engine_speak(
     double audio_ms = (double)decoded_frames * 80.0;
     out_res->rtf = (audio_ms > 0.0) ? (out_res->total_ms / audio_ms) : 0.0;
     out_res->hit_eos = hit_eos;
+
+    if (barge_in_cancelled) {
+        e->aborted_speaks++;
+    } else {
+        e->completed_speaks++;
+        e->last_ttfa_ms = out_res->ttfa_ms;
+        e->last_rtf = out_res->rtf;
+    }
+    sync_info_locked(e);
+    pthread_mutex_unlock(&e->mu);
     return 0;
 }
 
@@ -1951,6 +2216,15 @@ int csm_engine_mimi_decode(
 }
 
 /* ---- Attention-Only (Q/K/V/O) LoRA Hot-Swap (SafeTensors & GGUF v3) ---- */
+
+static float sanitize_lora_scale(float scale) {
+    int non_fin = (isnan(scale) || isinf(scale)) ? 1 : 0;
+    int64_t raw_milli = non_fin ? 0 : (int64_t)llround((double)scale * 1000.0);
+    int64_t clamped = csm_clamp_lora_scale_milli(non_fin, raw_milli);
+    if (non_fin || clamped <= 0 || scale <= 0.0f) return 0.0f;
+    if (clamped >= 2000 || scale >= 2.0f) return 2.0f;
+    return scale;
+}
 
 static int parse_lora_name(const char *name, int *is_dec, int *layer, int *kind, int *is_b) {
     *is_dec = 0; *layer = -1; *kind = -1; *is_b = -1;
@@ -2130,8 +2404,8 @@ static int load_lora_gguf(CsmEngine *e, const char *path, const char *id, float 
                 float *da = (float *)(dst_base + cur);
                 const uint8_t *sa = map + data_base + ts[p->ia].offset;
                 if (ts[p->ia].ggml_type == 0) memcpy(da, sa, ae * 4u);
-                else if (ts[p->ia].ggml_type == 1) for (size_t i = 0; i < ae; i++) da[i] = csm_f16_to_f32(((const uint16_t *)sa)[i]);
-                else if (ts[p->ia].ggml_type == 30) for (size_t i = 0; i < ae; i++) da[i] = csm_bf16_to_f32(((const uint16_t *)sa)[i]);
+                else if (ts[p->ia].ggml_type == 1) for (size_t i = 0; i < ae; i++) { uint16_t hv; memcpy(&hv, sa + i * 2u, 2u); da[i] = csm_f16_to_f32(hv); }
+                else if (ts[p->ia].ggml_type == 30) for (size_t i = 0; i < ae; i++) { uint16_t hv; memcpy(&hv, sa + i * 2u, 2u); da[i] = csm_bf16_to_f32(hv); }
                 cur = (cur + ae * 4u + 255u) & ~255u;
 
                 /* Upload B [out_d, rk] */
@@ -2140,8 +2414,8 @@ static int load_lora_gguf(CsmEngine *e, const char *path, const char *id, float 
                 float *db = (float *)(dst_base + cur);
                 const uint8_t *sb_ptr = map + data_base + ts[p->ib].offset;
                 if (ts[p->ib].ggml_type == 0) memcpy(db, sb_ptr, be * 4u);
-                else if (ts[p->ib].ggml_type == 1) for (size_t i = 0; i < be; i++) db[i] = csm_f16_to_f32(((const uint16_t *)sb_ptr)[i]);
-                else if (ts[p->ib].ggml_type == 30) for (size_t i = 0; i < be; i++) db[i] = csm_bf16_to_f32(((const uint16_t *)sb_ptr)[i]);
+                else if (ts[p->ib].ggml_type == 1) for (size_t i = 0; i < be; i++) { uint16_t hv; memcpy(&hv, sb_ptr + i * 2u, 2u); db[i] = csm_f16_to_f32(hv); }
+                else if (ts[p->ib].ggml_type == 30) for (size_t i = 0; i < be; i++) { uint16_t hv; memcpy(&hv, sb_ptr + i * 2u, 2u); db[i] = csm_bf16_to_f32(hv); }
                 cur = (cur + be * 4u + 255u) & ~255u;
             }
         }
@@ -2153,10 +2427,11 @@ static int load_lora_gguf(CsmEngine *e, const char *path, const char *id, float 
     memcpy(e->b_lora, nb, sizeof(nb));
     memcpy(e->d_lora, nd, sizeof(nd));
     e->lora_pairs = pairs;
-    e->lora_scale = scale;
+    e->lora_scale = sanitize_lora_scale(scale);
     snprintf(e->active_lora_path, sizeof(e->active_lora_path), "%s", path);
     snprintf(e->active_lora_id, sizeof(e->active_lora_id), "%s", (id && id[0]) ? id : path);
     invalidate_prompt_kv_caches(e);
+    sync_info_locked(e);
     return 0;
 }
 
@@ -2266,10 +2541,11 @@ int csm_engine_lora_load(
     memcpy(e->b_lora, nb, sizeof(nb));
     memcpy(e->d_lora, nd, sizeof(nd));
     e->lora_pairs = pairs;
-    e->lora_scale = scale;
+    e->lora_scale = sanitize_lora_scale(scale);
     snprintf(e->active_lora_path, sizeof(e->active_lora_path), "%s", path);
     snprintf(e->active_lora_id, sizeof(e->active_lora_id), "%s", (id && id[0]) ? id : path);
     invalidate_prompt_kv_caches(e);
+    sync_info_locked(e);
     pthread_mutex_unlock(&e->mu);
     return 0;
 }
@@ -2277,13 +2553,16 @@ int csm_engine_lora_load(
 int csm_engine_lora_set_scale(CsmEngine *e, float scale, char *err, size_t errcap) {
     if (!e) return -1;
     pthread_mutex_lock(&e->mu);
-    if (e->lora_pairs <= 0) {
+    int non_fin = (isnan(scale) || isinf(scale)) ? 1 : 0;
+    int64_t raw_milli = non_fin ? 0 : (int64_t)llround((double)scale * 1000.0);
+    if (csm_admit_lora_hotswap(e->lora_pairs > 0 ? 1 : 0, 1, 0, raw_milli) < 0) {
         pthread_mutex_unlock(&e->mu);
         csm_set_err(err, errcap, "no active LoRA adapter loaded");
         return -1;
     }
-    e->lora_scale = scale;
+    e->lora_scale = sanitize_lora_scale(scale);
     invalidate_prompt_kv_caches(e);
+    sync_info_locked(e);
     pthread_mutex_unlock(&e->mu);
     return 0;
 }
@@ -2299,6 +2578,7 @@ void csm_engine_lora_unload(CsmEngine *e) {
     e->active_lora_id[0] = '\0';
     e->active_lora_path[0] = '\0';
     invalidate_prompt_kv_caches(e);
+    sync_info_locked(e);
     pthread_mutex_unlock(&e->mu);
 }
 

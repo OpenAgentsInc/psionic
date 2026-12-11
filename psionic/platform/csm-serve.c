@@ -14,7 +14,10 @@
 #include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,6 +29,7 @@
 #include <unistd.h>
 
 static volatile sig_atomic_t g_stop = 0;
+static _Atomic int g_active_clients = 0;
 
 static void on_sig(int sig) {
     (void)sig;
@@ -201,6 +205,26 @@ static double j_get_num(const char *obj, const char *end, const char *key, doubl
     return def;
 }
 
+static float j_get_scale_f32(const char *obj, const char *end, const char *key, float def) {
+    const char *v0 = NULL, *v1 = NULL;
+    if (!j_obj_get(obj, end, key, &v0, &v1) || v0 >= v1) return def;
+    if (*v0 == '-' || (*v0 >= '0' && *v0 <= '9')) return (float)strtod(v0, NULL);
+    if (v1 - v0 >= 4 && memcmp(v0, "null", 4) == 0) return NAN;
+    if (*v0 == '"') {
+        char *s = j_decode_str(v0, v1, NULL);
+        if (!s) return NAN;
+        float out = NAN;
+        if (strcasecmp(s, "nan") == 0 || strcasecmp(s, "inf") == 0 || strcasecmp(s, "-inf") == 0 || strcasecmp(s, "infinity") == 0) {
+            out = NAN;
+        } else if (s[0] == '-' || (s[0] >= '0' && s[0] <= '9')) {
+            out = (float)strtod(s, NULL);
+        }
+        free(s);
+        return out;
+    }
+    return NAN;
+}
+
 static int j_get_bool(const char *obj, const char *end, const char *key, int def) {
     const char *v0 = NULL, *v1 = NULL;
     if (!j_obj_get(obj, end, key, &v0, &v1) || v0 >= v1) return def;
@@ -304,7 +328,31 @@ static int send_chunk(int fd, const void *data, size_t len) {
 typedef struct {
     int fd;
     int header_sent;
+    double disconnect_ms;
 } StreamCtx;
+
+static int socket_peer_disconnected(void *ctx_v) {
+    StreamCtx *sc = (StreamCtx *)ctx_v;
+    struct pollfd pfd;
+    pfd.fd = sc->fd;
+    pfd.events = POLLIN | POLLHUP | POLLERR;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 0) > 0) {
+        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            if (sc->disconnect_ms == 0.0) sc->disconnect_ms = mono_ms();
+            return 1;
+        }
+        if (pfd.revents & POLLIN) {
+            char peek = 0;
+            ssize_t r = recv(sc->fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                if (sc->disconnect_ms == 0.0) sc->disconnect_ms = mono_ms();
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
 
 static int speak_stream_cb(const float *pcm, size_t n, int frame_idx, void *ctx_v) {
     (void)frame_idx;
@@ -350,13 +398,20 @@ static void handle_health(CsmEngine *eng, int fd) {
     sb_json_str(&sb, info.device_name);
     sb_addf(&sb,
         ",\"loaded\":%s,\"mimi_loaded\":%s,\"smart_turn_loaded\":%s"
-        ",\"weight_bytes\":%zu,\"resident_bytes\":%zu"
+        ",\"weight_bytes\":%zu,\"resident_bytes\":%zu,\"mem_mb\":%.2f"
+        ",\"ttfa_ms\":%.2f,\"rtf\":%.4f"
+        ",\"completed_speaks\":%llu,\"aborted_speaks\":%llu"
         ",\"active_lora_id\":",
         info.loaded ? "true" : "false",
         info.mimi_loaded ? "true" : "false",
         info.smart_turn_loaded ? "true" : "false",
-        info.weight_bytes, info.resident_bytes);
+        info.weight_bytes, info.resident_bytes, info.mem_mb,
+        info.ttfa_ms, info.rtf,
+        (unsigned long long)info.completed_speaks,
+        (unsigned long long)info.aborted_speaks);
     if (info.active_lora_id[0]) sb_json_str(&sb, info.active_lora_id); else sb_adds(&sb, "null");
+    sb_adds(&sb, ",\"active_lora_path\":");
+    if (info.active_lora_path[0]) sb_json_str(&sb, info.active_lora_path); else sb_adds(&sb, "null");
     sb_addf(&sb, ",\"active_lora_scale\":%.4f,\"lora_pairs\":%d,\"cached_prompts\":%d}",
             (double)info.active_lora_scale, info.lora_pairs, info.cached_prompts);
     send_json(fd, 200, "OK", sb.data, sb.len);
@@ -374,7 +429,7 @@ static void handle_lora(CsmEngine *eng, int fd, const char *body, size_t blen) {
     if (strcmp(action, "load") == 0) {
         char *lpath = j_get_str(body, end, "path");
         char *lid = j_get_str(body, end, "id");
-        float scale = (float)j_get_num(body, end, "scale", 1.0);
+        float scale = j_get_scale_f32(body, end, "scale", 1.0f);
         if (!lpath || !lpath[0]) {
             free(action); free(lpath); free(lid);
             send_err(fd, 400, "Bad Request", "missing 'path' for LoRA load");
@@ -401,7 +456,7 @@ static void handle_lora(CsmEngine *eng, int fd, const char *body, size_t blen) {
     }
 
     if (strcmp(action, "scale") == 0) {
-        float scale = (float)j_get_num(body, end, "scale", 1.0);
+        float scale = j_get_scale_f32(body, end, "scale", 1.0f);
         if (csm_engine_lora_set_scale(eng, scale, err, sizeof(err)) != 0) {
             free(action);
             send_err(fd, 400, "Bad Request", err[0] ? err : "failed to scale LoRA");
@@ -498,23 +553,24 @@ static void handle_speak(CsmEngine *eng, int fd, const char *body, size_t blen) 
     CsmSpeakOptions opts = {0};
     opts.speaker_id = (int)j_get_num(body, end, "speaker_id", 0.0);
     opts.voice = voice;
-    opts.temperature = (float)j_get_num(body, end, "temperature", 0.9);
-    opts.topk = (int)j_get_num(body, end, "topk", 50.0);
+    opts.temperature = (float)j_get_num(body, end, "temperature", 0.75);
+    opts.topk = (int)j_get_num(body, end, "topk", 35.0);
     opts.max_audio_length_ms = (int)j_get_num(body, end, "max_audio_length_ms", 15000.0);
+    opts.stream_chunk_frames = (int)j_get_num(body, end, "stream_chunk_frames", 0.0);
     opts.use_default_prompt = j_get_bool(body, end, "use_default_prompt", 1);
     opts.seed = (uint64_t)j_get_num(body, end, "seed", 0.0);
     int stream = j_get_bool(body, end, "stream", 0);
 
-    /* Parse optional segments: [{speaker_id, text, audio_base64, audio_path}, ...] */
-    CsmSegment segs[16];
-    char *seg_texts[16] = {0};
-    float *seg_pcms[16] = {0};
+    /* Parse optional segments: [{speaker_id, text, audio_base64, audio_path}, ...] (up to 64 for ring eviction) */
+    CsmSegment segs[64];
+    char *seg_texts[64] = {0};
+    float *seg_pcms[64] = {0};
     int n_segs = 0;
     const char *sv0 = NULL, *sv1 = NULL;
     char err[512] = {0};
     if (j_obj_get(body, end, "segments", &sv0, &sv1) && sv0 < sv1 && *sv0 == '[') {
         const char *p = j_ws(sv0 + 1, sv1);
-        while (p < sv1 && *p != ']' && n_segs < 16) {
+        while (p < sv1 && *p != ']' && n_segs < 64) {
             if (*p != '{') break;
             const char *oe = j_skip(p, sv1);
             memset(&segs[n_segs], 0, sizeof(CsmSegment));
@@ -546,24 +602,29 @@ static void handle_speak(CsmEngine *eng, int fd, const char *body, size_t blen) 
         opts.num_segments = n_segs;
     }
 
+    StreamCtx sc = { fd, 0, 0.0 };
+    opts.should_abort_fn = socket_peer_disconnected;
+    opts.abort_ctx = &sc;
+
     CsmSpeakResult res = {0};
     if (stream) {
-        StreamCtx sc = { fd, 0 };
         int rc = csm_engine_speak(eng, text, &opts, speak_stream_cb, &sc, 0, &res, err, sizeof(err));
-        if (sc.header_sent) {
+        if (sc.header_sent && !res.aborted && sc.disconnect_ms == 0.0) {
             write_all(fd, "0\r\n\r\n", 5);
-        } else if (rc != 0) {
+        } else if (!sc.header_sent && rc != 0 && !res.aborted && sc.disconnect_ms == 0.0) {
             send_err(fd, 500, "Internal Server Error", err[0] ? err : "speak failed");
         }
     } else {
         int rc = csm_engine_speak(eng, text, &opts, NULL, NULL, 1, &res, err, sizeof(err));
-        if (rc != 0 || !res.pcm_24k || res.sample_count == 0) {
+        if (res.aborted || sc.disconnect_ms > 0.0) {
+            /* Client disconnected mid-synthesis (<5ms barge-in cancel); close quietly */
+        } else if (rc != 0 || !res.pcm_24k || res.sample_count == 0) {
             send_err(fd, 500, "Internal Server Error", err[0] ? err : "speak emitted zero frames");
         } else {
             uint8_t *wav = NULL;
             size_t wav_len = 0;
             if (csm_wav_encode_pcm16(res.pcm_24k, res.sample_count, 24000, &wav, &wav_len) == 0) {
-                char hdr[768];
+                char hdr[896];
                 int hl = snprintf(hdr, sizeof(hdr),
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: audio/wav\r\n"
@@ -576,10 +637,11 @@ static void handle_speak(CsmEngine *eng, int fd, const char *body, size_t blen) 
                     "X-Psionic-Total-Ms: %.2f\r\n"
                     "X-Psionic-RTF: %.4f\r\n"
                     "X-Psionic-Frames: %d\r\n"
+                    "X-Psionic-Evicted-Segments: %d\r\n"
                     "Access-Control-Allow-Origin: *\r\n"
                     "Connection: close\r\n\r\n",
                     wav_len, res.ttfa_ms, res.prefill_ms, res.decode_ms,
-                    res.mimi_ms, res.total_ms, res.rtf, res.num_frames);
+                    res.mimi_ms, res.total_ms, res.rtf, res.num_frames, res.evicted_segments);
                 write_all(fd, hdr, (size_t)hl);
                 write_all(fd, wav, wav_len);
                 free(wav);
@@ -659,10 +721,28 @@ static void handle_client(CsmEngine *eng, int fd) {
         handle_lora(eng, fd, body, blen);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/smart-turn") == 0) {
         handle_smart_turn(eng, fd, body, blen);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/cancel") == 0) {
+        csm_engine_request_cancel(eng);
+        const char *ok_b = "{\"ok\":true,\"action\":\"cancel\"}";
+        send_json(fd, 200, "OK", ok_b, strlen(ok_b));
     } else {
         send_err(fd, 404, "Not Found", "unknown endpoint");
     }
     free(req);
+}
+
+typedef struct {
+    CsmEngine *eng;
+    int fd;
+} ClientJob;
+
+static void *client_worker(void *arg) {
+    ClientJob *job = (ClientJob *)arg;
+    handle_client(job->eng, job->fd);
+    close(job->fd);
+    free(job);
+    atomic_fetch_sub_explicit(&g_active_clients, 1, memory_order_release);
+    return NULL;
 }
 
 static void find_default_kernels(const char *argv0, char *out, size_t cap) {
@@ -693,9 +773,9 @@ int main(int argc, char **argv) {
     const char *tok_path = NULL;
     const char *speak_text = NULL;
     const char *speak_out = NULL;
-    const char *speak_voice = "conversational_a";
+    const char *speak_voice = "sarah";
     const char *rt_in = NULL, *rt_out = NULL;
-    int warmup = 0;
+    int warmup = 1;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
@@ -706,6 +786,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--tokenizer") == 0 && i + 1 < argc) tok_path = argv[++i];
         else if (strcmp(argv[i], "--kernels") == 0 && i + 1 < argc) snprintf(kpath, sizeof(kpath), "%s", argv[++i]);
         else if (strcmp(argv[i], "--warmup") == 0) warmup = 1;
+        else if (strcmp(argv[i], "--no-warmup") == 0) warmup = 0;
         else if (strcmp(argv[i], "--speak") == 0 && i + 1 < argc) speak_text = argv[++i];
         else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) speak_out = argv[++i];
         else if (strcmp(argv[i], "--voice") == 0 && i + 1 < argc) speak_voice = argv[++i];
@@ -768,6 +849,9 @@ int main(int argc, char **argv) {
 
     /* Standalone CLI speak test mode */
     if (speak_text) {
+        if (warmup && strcmp(speak_voice, "none") != 0) {
+            csm_engine_warmup_prompt(eng, speak_voice, err, sizeof(err));
+        }
         CsmSpeakOptions o = {0};
         o.voice = speak_voice;
         o.use_default_prompt = (strcmp(speak_voice, "none") != 0);
@@ -797,15 +881,10 @@ int main(int argc, char **argv) {
     }
 
     if (warmup) {
-        CsmSpeakOptions wo = {0};
-        wo.voice = "conversational_a";
-        wo.use_default_prompt = 1;
-        wo.max_audio_length_ms = 320;
-        CsmSpeakResult wr = {0};
         double tw0 = mono_ms();
-        if (csm_engine_speak(eng, "Ready.", &wo, NULL, NULL, 0, &wr, err, sizeof(err)) == 0) {
-            fprintf(stderr, "psionic-csm-serve: warmed conversational_a KV prefix in %.1f ms\n", mono_ms() - tw0);
-            csm_speak_result_free(&wr);
+        csm_engine_warmup_prompt(eng, "sarah", err, sizeof(err));
+        if (csm_engine_warmup_prompt(eng, "conversational_a", err, sizeof(err)) == 0) {
+            fprintf(stderr, "psionic-csm-serve: warmed sarah + conversational_a KV prefixes in %.1f ms\n", mono_ms() - tw0);
         }
     }
 
@@ -852,11 +931,33 @@ int main(int argc, char **argv) {
         }
         int nodelay = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-        handle_client(eng, cfd);
-        close(cfd);
+        ClientJob *job = (ClientJob *)malloc(sizeof(ClientJob));
+        if (!job) {
+            close(cfd);
+            continue;
+        }
+        job->eng = eng;
+        job->fd = cfd;
+        atomic_fetch_add_explicit(&g_active_clients, 1, memory_order_acquire);
+        pthread_t tid;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
+        if (pthread_create(&tid, &attr, client_worker, job) != 0) {
+            atomic_fetch_sub_explicit(&g_active_clients, 1, memory_order_release);
+            close(cfd);
+            free(job);
+        }
+        pthread_attr_destroy(&attr);
     }
 
     close(srv);
+    csm_engine_request_cancel(eng);
+    for (int wait_i = 0; wait_i < 500 && atomic_load_explicit(&g_active_clients, memory_order_acquire) > 0; wait_i++) {
+        struct timespec ts = { 0, 10 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
     csm_engine_close(eng);
     return 0;
 }

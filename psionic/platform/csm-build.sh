@@ -53,9 +53,13 @@ if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
 fi
 
 # 2. Compile Objective-C Metal host + C11 runtime + HTTP/CLI server in parallel
-cflags=(-std=c11 -O2 -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET}" -Wall -Wextra -Werror -Wno-unused-function -I"$out/obj" -I"$here")
+san_flags=()
+if [[ "${CSM_SANITIZE:-0}" == "1" ]]; then
+  san_flags=(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
+fi
+cflags=(-std=c11 -O2 -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET}" -Wall -Wextra -Werror -Wno-unused-function "${san_flags[@]}" -I"$out/obj" -I"$here")
 pids=()
-clang -fobjc-arc -O2 -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET}" \
+clang -fobjc-arc -O2 -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET}" "${san_flags[@]}" \
   -c "$here/metal-host.m" -o "$out/obj/csm-metal-host.o" -I"$here" -Wno-unused-function & pids+=($!)
 clang "${cflags[@]}" -c "$here/csm-tokenizer.c" -o "$out/obj/csm-tokenizer.o" & pids+=($!)
 clang "${cflags[@]}" -c "$here/csm-mimi.c" -o "$out/obj/csm-mimi.o" & pids+=($!)
@@ -70,7 +74,7 @@ ar rcs "$out/libpsionic-csm.a" \
   "$out/obj/csm-engine.o" "$out/obj/csm-mimi.o" "$out/obj/csm-smart-turn.o" \
   "$out/obj/csm-tokenizer.o" "$out/obj/csm-coax.o" "$out/obj/csm-metal-host.o"
 
-clang -O2 -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET}" \
+clang -O2 -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET}" "${san_flags[@]}" \
   "$out/obj/csm-serve.o" "$out/libpsionic-csm.a" \
   -framework Metal -framework Foundation -framework Accelerate -lm -lpthread \
   -o "$out/psionic-csm-serve"

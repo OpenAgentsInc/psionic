@@ -84,11 +84,17 @@ struct CsmSmartTurn {
 /* ---- Minimal Protobuf ONNX TensorProto extractor ---- */
 typedef struct {
     char name[128];
-    const float *data;
+    const uint8_t *data;
     size_t count;
     int64_t dims[4];
     int ndim;
 } OnnxTensor;
+
+static inline float rd_onnx_f32(const uint8_t *p, size_t idx) {
+    float v;
+    memcpy(&v, p + idx * sizeof(float), sizeof(float));
+    return v;
+}
 
 static size_t pb_varint(const uint8_t *b, size_t len, size_t pos, uint64_t *out) {
     uint64_t v = 0;
@@ -157,10 +163,10 @@ static int pb_parse_tensor(const uint8_t *b, size_t len, OnnxTensor *out) {
     }
     if (dtype != 1) return 0; /* only F32 needed */
     if (raw && raw_len >= 4) {
-        out->data = (const float *)raw;
+        out->data = raw;
         out->count = raw_len / 4;
     } else if (fdata && fdata_len >= 4) {
-        out->data = (const float *)fdata;
+        out->data = fdata;
         out->count = fdata_len / 4;
     }
     return 1;
@@ -183,7 +189,7 @@ static int upload_t(uint8_t *dst_base, size_t *cur, const OnnxTensor *t, int tra
         /* ONNX MatMul weight is [in, out] -> transpose to [out, in] */
         for (int64_t r = 0; r < rows; r++) {
             for (int64_t c = 0; c < cols; c++) {
-                dst[c * rows + r] = t->data[r * cols + c];
+                dst[c * rows + r] = rd_onnx_f32(t->data, (size_t)(r * cols + c));
             }
         }
     } else {
@@ -345,10 +351,10 @@ CsmSmartTurn *csm_smart_turn_load(
     /* Transpose pool_w0 [384, 256] -> [256, 384] */
     for (int r = 0; r < ST_DIM; r++)
         for (int c = 0; c < 256; c++)
-            st->pool_w0[c * ST_DIM + r] = tp0->data[r * 256 + c];
+            st->pool_w0[c * ST_DIM + r] = rd_onnx_f32(tp0->data, (size_t)(r * 256 + c));
     memcpy(st->pool_b0, tb0->data, 256 * sizeof(float));
     memcpy(st->pool_w2, tp2->data, 256 * sizeof(float));
-    st->pool_b2 = tb2->data[0];
+    st->pool_b2 = rd_onnx_f32(tb2->data, 0);
     memcpy(st->cls0_w, c0w->data, 256 * ST_DIM * sizeof(float));
     memcpy(st->cls0_b, c0b->data, 256 * sizeof(float));
     memcpy(st->cls1_w, c1w->data, 256 * sizeof(float));
@@ -356,7 +362,7 @@ CsmSmartTurn *csm_smart_turn_load(
     memcpy(st->cls4_w, c4w->data, 64 * 256 * sizeof(float));
     memcpy(st->cls4_b, c4b->data, 64 * sizeof(float));
     memcpy(st->cls6_w, c6w->data, 64 * sizeof(float));
-    st->cls6_b = c6b->data[0];
+    st->cls6_b = rd_onnx_f32(c6b->data, 0);
 
     free(tensors);
     free(buf);
@@ -546,7 +552,9 @@ int csm_smart_turn_infer(
     }
     (void)c2;
 
-    float scores[ST_T_ENC * ST_T_ENC];
+    float *scores = (float *)malloc(ST_T_ENC * ST_T_ENC * sizeof(float));
+    float *pool_h = (float *)malloc(ST_T_ENC * 256 * sizeof(float));
+    if (!scores || !pool_h) { free(scores); free(pool_h); return -1; }
     for (int l = 0; l < ST_LAYERS; l++) {
         const StLayerW *lw = &st->layers[l];
         /* LN1 */
@@ -647,9 +655,9 @@ int csm_smart_turn_infer(
 
     /* Attention pooling + 3-layer classifier via Apple Accelerate AMX (< 0.3 ms!) */
     const float *enc = (const float *)pm_contents(st->b_norm);
-    float pool_h[ST_T_ENC * 256];
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
                 ST_T_ENC, 256, ST_DIM, 1.0f, enc, ST_DIM, st->pool_w0, ST_DIM, 0.0f, pool_h, 256);
+    free(scores);
     float attn_logits[ST_T_ENC];
     float max_a = -1e30f;
     for (int t = 0; t < ST_T_ENC; t++) {
@@ -659,6 +667,7 @@ int csm_smart_turn_infer(
         attn_logits[t] = sc;
         if (sc > max_a) max_a = sc;
     }
+    free(pool_h);
     float denom = 0.0f;
     for (int t = 0; t < ST_T_ENC; t++) {
         attn_logits[t] = expf(attn_logits[t] - max_a);
