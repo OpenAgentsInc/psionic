@@ -1,6 +1,6 @@
-# Psionic Cloud TPU Backend & Amazon Ergo 1.1T Target Spec
+# Psionic Cloud TPU Backend — `Qwen4-35B-A3B` & `Amazon-FMR/Ergo` 1.1T Target Spec
 
-Architecture, hardware sizing, Coax-first compiler/host boundary, PJRT C API runtime contract, and milestone roadmap for executing Psionic models — beginning with `Amazon-FMR/Ergo` (1.1T total / 55B active MoE) + `Amazon-FMR/Ergo-dspark` (3.24B speculative drafter) and Psionic's smaller models (`Inkling 2 Mini`, `Clef`, `gpt-oss-20b`) — natively on Google Cloud TPUs with zero shipped Python.
+Architecture, hardware sizing, Coax-first compiler/host boundary, PJRT C API runtime contract, GPU-vs-TPU workload division, and milestone receipts for executing Psionic models — including production `Qwen4-35B-A3B` (`INT8` MoE + `TP=8` `B=1..128` serving, 40-layer `BF16` post-training, and `< 35s` dual-mode `TRAIN <-> SERVE` scheduling) alongside `Amazon-FMR/Ergo` (1.1T total / 55B active MoE) + `Amazon-FMR/Ergo-dspark` (3.24B speculative drafter) and smaller models (`Inkling 2 Mini`, `Clef`, `gpt-oss-20b`) — natively on Google Cloud TPUs with zero shipped Python.
 
 Date: 2026-12-01. Grounded against `origin/main`, live GCP quota/accelerator queries in project `openagentsgemini` (`157437760789`), and [docs/googlecloud/2026-11-11-capacity-update.md](../../../docs/googlecloud/2026-11-11-capacity-update.md).
 
@@ -233,6 +233,12 @@ Emit **three compiled executables** for Milestone 2–3 (sharing persistent HBM 
 - Wired Pylon beacon & spend-guard telemetry into `psionic/platform/ergo-tpu-serve.cc` (`psionic/platform/tpu-pylon-beacon.h`): enriched `GET /health`, added `GET /v1/pylon/beacon` emitting Coax-validated JCS kind-30200 payloads + SHA-256 `x` digests, and enforced HTTP `503` hard-stop admission on `POST /v1/chat/completions` when budget hits 100% (`drain` at 85% sets `status="draining"` and `free=0`). Verified under `-std=c++14 -Wall -Wextra -Werror` + ASan/UBSan (`psionic/tests/tpu_beacon_test.cc`, zero leaks).
 - Remaining hardware-gated work tracked in `OpenAgentsInc/psionic#1163`: live Nostr relay (`kind:30200`) publication from an active Cloud TPU slice and reserved single/dual-host Ironwood `tpu7x` (`> 1,000 tok/s` stretch target).
 
+### Milestone 5 — `Qwen4-35B-A3B` Production Serving (`B=1..128`), Surgical `BF16` Post-Training & `< 35s` Dual-Mode Supervisor (**PASSED 2026-12-11**)
+- **Whole-program `Qwen4-35B-A3B` serving (`psionic/lib/tpu/qwen4-serve-graph.coax`, `psionic/platform/qwen4-tpu-serve.cc`):** Symmetric per-row `s8` (`INT8`) MoE expert weights (`7.50 -> 3.76 GiB/chip`) + `TP=8`-sharded `GDN`/`QSA` layers (`11.04 -> 5.26 GiB/chip` total static weights), overlapping all 40 MoE `all_reduce` collectives with Shared SwiGLU compute, short/long prefill buckets (`T=16, 64`), and continuous batching across `B in {1, 4, 8, 16, 32, 64, 128}` (`16/16` greedy token parity vs. pure `BF16`, `+0.0000 GiB` HBM leak across 25+ requests).
+  - **`v5litepod-8` (`128 GiB` HBM, `$11.33/hr` On-Demand):** `105.6 tok/s` `B=1` (`19.4 ms` short TTFT), `3,332.6 tok/s` prefill, **`1,919.8 agg tok/s` (`$1.639 / 1M` steady) / `1,696.0 agg tok/s` (`$1.856 / 1M` E2E HTTP)** at `B=128` (`max_ctx=4096`).
+  - **`v6e-8` Trillium (`256 GiB` HBM, `$25.92/hr` On-Demand):** `142.8 tok/s` `B=1` (`13.3 ms` short TTFT), `4,893.9 tok/s` prefill, **`3,238.5 agg tok/s` (`$2.223 / 1M` steady) / `2,180.4 agg tok/s` (`$3.302 / 1M` E2E HTTP)** at `B=128` (`max_ctx=32768` at `B=64`).
+- **40-Layer Zero-Python Post-Training & Dual-Mode `TRAIN <-> SERVE` Supervisor (`psionic/lib/tpu/qwen4-train-graph.coax`, `psionic/platform/qwen4-tpu-train.cc`, `psionic/platform/tpu-mode-supervisor.cc`):** `7.76 s/step` on `v6e-8` (`80`-site `FP64` null-space + `#authority bi_split_ipo_dpop`), `SIGTERM` step-boundary `resume_state.bin` flush (`1.17s` write, `_exit(143)` immediate VFIO release), and `#authority` `mode-supervisor-policy.coax` (`103/103` mutants killed) completing live `TRAIN_PRIMARY -> SERVE_SPILLOVER` mode flips in **`33.286s` (`< 35s` SLA)** with `0` lost steps.
+
 ---
 
 ## 6. Key Risks & Mitigations
@@ -248,3 +254,36 @@ Emit **three compiled executables** for Milestone 2–3 (sharing persistent HBM 
 | XLA layout copies on 4D `U8` MXFP4 arguments (`{3,2,1,0}` → `{2,3,1,0}`) | Temporary HBM spike during compile/execution on small-HBM chips | **Resolved in M3:** `pt_executable_get_parameter_layouts` (`PJRT_Layouts_Extension`) queries XLA's compiled device layout (`{3,2,1,0:T(32,128)(4,1)}`) and pins all companion executables so `tpu-ergo-loader` uploads directly with zero copy spike |
 | 2D/3D snake-torus `PJRT_LoadedExecutable_AddressableDevices` order vs `PJRT_Client_AddressableDevices` | `PJRT_LoadedExecutable_Execute` device mismatch on odd rows of `v6e-128` / `v6e-256` (`8×16`, `16×16`) | **Resolved in M3:** `pt_exec_slot_to_client_map` in `tpu-host.c` remaps every executable slot and `pt_executable_replica_map` entry by matching exact `PJRT_Device*` pointers |
 | Unaligned `TP` groups crossing open torus axes (e.g. `TP=8`/`32`/`64` on `v5p-256` `4×4×8`, `TP=4` on `v6e-128` `8×16`) | 1.5–3× collective latency penalty | Always align `TP` with a closed wraparound sub-torus (`TP=16` on `v5p-256` `4×4×8` and `v6e-128`/`256`, `TP=8` single-host on `tpu7x`) |
+
+---
+
+## 7. GPU vs. Cloud TPU Architecture, Efficiency & Workload Division
+
+Psionic targets **both** datacenter CUDA GPUs (`H100`, `RTX PRO 6000 Blackwell`, `B200`) and Google Cloud TPUs (`v5e`, `v6e` Trillium, `tpu7x` Ironwood) without Python because the two accelerators solve complementary halves of production serving and post-training:
+
+### 7.1 Architectural Relationship: Dynamic SIMT (GPU) vs. Static Systolic Arrays (TPU)
+- **Datacenter GPUs (`H100 SXM`, `RTX PRO 6000`, `B200`):** Many-core SIMT processors (`132 SMs` on H100) with per-SM warp schedulers, L1 caches, dynamic branching, and `16×16` Tensor Cores. GPUs excel at irregular dynamic control flow (variable-length ragged batches, paged KV block tables, dynamic sparse routing) and uniquely provide **hardware-attested Confidential Compute (Intel TDX / AMD SEV-SNP + NVIDIA H100/Blackwell CC memory encryption)** for `--zdr` enclaves. The tradeoff is die area/power spent on caches and dynamic dispatch, plus expensive NVSwitch chassis (`a3-highgpu-8g`) for multi-chip `TP`.
+- **Cloud TPUs (`v5e`, `v6e`, `tpu7x`):** Domain-specific neural ASICs built around giant **Systolic Arrays (`MXU`, `128×128` on `v5e`, `256×256` on `v6e`/`v7x`)**, wide **Vector Units (`VPU`)**, **compiler-managed scratchpad SRAM (`VMEM`)**, and **built-in optical/torus Inter-Chip Interconnect (`ICI`)** on every chip. Eliminating hardware cache/scheduler silicon yields higher matrix FLOPS and aggregate HBM bandwidth per dollar plus microsecond `TP=8..256` `all_reduce`, in exchange for static XLA bucket shapes (`B in {1, 4, 8, 16, 32, 64, 128}`, `T in {16, 64}`) and **no hardware TEE / Confidential Compute**.
+
+### 7.2 Measured `Qwen4-35B-A3B` Hardware & Unit Economics Comparison
+
+| Hardware Target | Silicon | VRAM / HBM | Aggregate HBM BW | BF16 / INT8(FP8) Compute | Reference Price | Measured Psionic `Qwen4-35B-A3B` Envelope |
+|---|---|---:|---:|---:|---:|---|
+| **Confidential H100** | `1× H100 SXM` (TDX+CC) | `80 GB` | `3.0 TB/s` (meas.) | `0.99 / 1.98 PFLOPS` | `$5.23/hr` Flex (`~$11` OD) | `125 tok/s` (`B=1`), `221 tok/s` (`$6.57/1M` Flex pre-W2; `<$1.50/1M` target), **`1M` ctx + TEE** |
+| **Confidential G4** | `1× RTX PRO 6000` (SEV+CC) | `96 GB` | `1.46 TB/s` (meas.) | Blackwell FP8/FP4 | `$2.55/hr` Flex | Best low-cost **Confidential** single-GPU node (`96 GB` VRAM + `128 MB` L2) |
+| **Cloud TPU `v5litepod-8`** | `8× TPU v5e` (`TP=8`) | `128 GiB` | **`6.55 TB/s`** (`2.2×` H100) | `1.58 / 3.15 PFLOPS` | `$11.33/hr` On-Demand | `106 tok/s` (`B=1`), **`1,920 tok/s` (`$1.64/1M` steady, `$1.86/1M` HTTP)** |
+| **Cloud TPU `v6e-8`** | `8× Trillium` (`TP=8`) | `256 GiB` | **`13.1 TB/s`** (`4.4×` H100) | **`7.34 / 14.7 PFLOPS`** (`7.4×` H100) | `$25.92/hr` On-Demand | `143 tok/s` (`B=1`), **`3,239 tok/s` (`$2.22/1M`)** + `7.76 s/step` `BF16` LoRA train |
+
+### 7.3 Why Run Cloud TPU Inference Alongside Confidential GPUs — and Why `SERVE <-> TRAIN` Lives on TPU Pods
+1. **Lowest `$/1M` on Standard Non-TEE Traffic:** Public-repo coding, standard chat, background CI agents, and benchmark runs do not need TDX memory encryption; serving them at `$1.64–$2.22 / 1M` On-Demand (`< $0.80 / 1M` Spot/CUD) preserves scarce Confidential GPU VRAM for `--zdr` and `>32K–1M` long-context sessions.
+2. **Dual-Mode `SERVE <-> TRAIN` Physics (`256 GiB` `v6e-8` vs. Single `80 GB` Inference GPUs):**
+   - Unquantized `Qwen4-35B-A3B` `BF16` trunk weights alone occupy `~70 GB`. A single `80 GB` H100 serves `1M` context by compressing weights to 4-bit `Q4_K_M` (`~20 GB`), leaving only `~10 GB` if loaded in `BF16` — too tight for 40-layer forward activations, `248,320`-vocab reference/policy log-probs, `FP32` AdamW states, and `80` null-space projectors without slow PCIe offloading or lossy 4-bit QLoRA, while offering `7.4×` less `BF16` compute (`0.99` vs. `7.34 PFLOPS`, `~60 s/step` vs. `7.76 s/step`; matching `v6e-8` on GPUs requires an `~$88/hr` `8×H100` NVSwitch VM).
+   - Conversely, `v6e-8` holds sharded `BF16` weights + optimizer + null-space projectors in `11.1 / 31.25 GiB/chip` (`160+ GiB` free HBM), trains during off-peak hours at `7.76 s/step`, and flips to `SERVE_SPILLOVER` in `33.3s`. Meanwhile, **idle single-GPU inference nodes dual-use cleanly for the rollout half of RL/self-play** (generating trajectories and evals in forward-only inference mode with `0s` flip latency, without mixing R&D checkpoints into `--zdr` enclaves).
+3. **First-Party Cloud Supply Resilience:** Multi-region On-Demand TPU pods (`v5e`, `v6e`) avoid single-vendor Confidential `H100`/`B200` `ZONE_RESOURCE_POOL_EXHAUSTED` bottlenecks.
+4. **Native `BF16` Backbone & Multi-Chip Scaling (`70B–400B+`):** `TP=8` TPU pods run attention, routers, shared experts, and `GDN` recurrence in exact `BF16` (with `16/16` greedy-parity `s8` MoE) and scale seamlessly to `70B–1.1T` models over built-in `ICI`.
+5. **High-Batch (`B=64..128`) Rollouts & Safety/Parity Gates:** Internal trajectory generation and full-N gates saturate `B=128` (`3,239 tok/s` on `v6e-8`), turning multi-hour eval sweeps into minutes.
+
+| Workload Class | Target Hardware | Architectural Reason |
+|---|---|---|
+| **`--zdr` / Attested Confidential TEE** or **`> 32K–1M` Single-Stream Context** | **Confidential GPU** (`H100 TDX+CC`, `RTX PRO 6000 SEV+CC`) | Hardware memory encryption + attestation; unsharded `80–96 GB` VRAM holds `1M` hybrid `GDN`/`QSA` context on 1 chip. |
+| **Standard Inference, Subagent Swarms, `B=64..128` Evals/Rollouts & `BF16` `SERVE <-> TRAIN`** | **Cloud TPU** (`v5litepod-8` primary + `v6e-8` `< 35s` spillover/trainer) | `$1.64–$2.22/1M` On-Demand (`6.55–13.1 TB/s` HBM BW), native `BF16` trunk, and `7.76 s/step` spare-capacity post-training. |
