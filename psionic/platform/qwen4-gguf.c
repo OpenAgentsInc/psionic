@@ -2786,7 +2786,7 @@ static Qwen4AdmitCode admit_hparams_and_shards(Qwen4GGUF *g, const Qwen4ParseMet
 
     uint64_t sum_tensors = 0;
     for (int i = 0; i < g->n_shards; i++) {
-        if (g->shards[i].n_tensors == 0) {
+        if (g->shards[i].n_tensors == 0 && !(i == 0 && g->n_shards > 1)) {
             set_err(err, err_bytes, "shard %d contains zero tensors", i);
             return QWEN4_ADMIT_BAD_SHARDS;
         }

@@ -2853,7 +2853,7 @@ static void q4_df_reset_supplement(Qwen4Session *s) {
 void ps_zero_slot_kv_and_act(Qwen4Session *s) {
     if (!s) return;
     const Qwen4GGUFHParams *hp = &s->gguf.hp;
-    const size_t kv_head_u16 = (s->kv_mode == 1) ? 136ULL : ((s->kv_mode == 2) ? 72ULL : (size_t)hp->head_dim);
+    const size_t kv_head_u16 = (s->kv_mode == 1) ? 136ULL : ((s->kv_mode == 2) ? 72ULL : (size_t)hp->key_length);
     const size_t kv_bytes = (size_t)(s->kv_cap + Q4_MAX_BATCH) * (size_t)hp->n_head_kv * kv_head_u16 * sizeof(uint16_t);
     const size_t idx_raw_bytes = (size_t)(s->kv_cap + Q4_MAX_BATCH) * (size_t)hp->indexer_key_length * 2ULL;
     const size_t idx_pool_bytes = (size_t)((s->kv_cap + Q4_MAX_BATCH) / 4 + 4) * (size_t)hp->indexer_key_length * 2ULL;
@@ -5044,6 +5044,15 @@ static int q4_launch_mm_raw(Qwen4Session *s, const Q4GpuTensor *W, PcBuffer d_x,
     return q4_call(s, Q4K_MMVQ_NB8, rtiles * ttiles, 11, args);
 }
 
+static const Q4CudaLoraBind *find_cuda_2d_lora_bind(const Qwen4Session *s, const Q4GpuTensor *w) {
+    if (!s || s->n_lora_binds <= 0 || !s->lora_binds || !s->d_lora_r || !w || !w->present) return NULL;
+    const Q4CudaLoraBind *binds = (const Q4CudaLoraBind *)s->lora_binds;
+    for (int i = 0; i < s->n_lora_binds; i++) {
+        if (binds[i].target == w && binds[i].ndims == 2) return &binds[i];
+    }
+    return NULL;
+}
+
 static int q4_launch_mm(Qwen4Session *s, const Q4GpuTensor *W, PcBuffer d_x, uint64_t x_byte_off,
                         PcBuffer d_out, uint64_t out_byte_off, int n_tokens, float scale_out, int add_out) {
     int rc = q4_launch_mm_raw(s, W, d_x, x_byte_off, d_out, out_byte_off, n_tokens, scale_out, add_out);
@@ -5125,7 +5134,8 @@ static int q4_run_hc_mix(Qwen4Session *s, int n_tokens, PcBuffer d_res_in,
         a_view(s->d_hc_gate, 0, (int64_t)n_tokens * hc_dim),
         a_view(d_mixed_out, 0, mix_tot)
     };
-    return q4_call(s, Q4K_HC_MIX_GATE, mix_tot, 6, amix);
+    Q4KId mix_kid = (w_up && w_up->is_q8s == 2) ? Q4K_HC_MIX_GATE_T : Q4K_HC_MIX_GATE;
+    return q4_call(s, mix_kid, mix_tot, 6, amix);
 }
 
 static int q4_run_hc_combine(Qwen4Session *s, int n_tokens, PcBuffer d_res_in,
@@ -5188,7 +5198,13 @@ static int q4_run_hc_sublayer(Qwen4Session *s, int n_tokens,
     int split_q8s  = (!merged_q8s && w_down && w_down->present && w_down->is_q8s &&
                       (!has_inject || !w_inj || !w_inj->present || w_inj->is_q8s)) ? 1 : 0;
 
-    if (s->n_lora_binds <= 0 && w_up && w_up->present && w_up->is_q8s && (merged_q8s || split_q8s) && hc == 4 && lr == 256 && (hc_dim & 31) == 0) {
+    const int has_hc_lora = (s->n_lora_binds > 0 &&
+                             ((w_down_inj && find_cuda_2d_lora_bind(s, w_down_inj) != NULL) ||
+                              (w_down     && find_cuda_2d_lora_bind(s, w_down) != NULL) ||
+                              (w_inj      && find_cuda_2d_lora_bind(s, w_inj) != NULL) ||
+                              (w_up       && find_cuda_2d_lora_bind(s, w_up) != NULL)));
+
+    if (!has_hc_lora && w_up && w_up->present && w_up->is_q8s && (merged_q8s || split_q8s) && hc == 4 && lr == 256 && (hc_dim & 31) == 0) {
         PcBuffer res_cur = *io_res_cur;
         int64_t xn_blks = (int64_t)n_tokens * (hc_dim >> 5);
         int use_mma_hc = (s->use_mma_bf16 && n_tokens >= 16 && s->cur_gate_ctrl == s->d_always_one) ? 1 : 0;
@@ -5768,7 +5784,7 @@ static int q4_run_gdn_layer(Qwen4Session *s, const Q4CudaLayer *L, int n_tokens,
 
     if (d_res_hc && d_inj && out_did_gr_write && n_tokens <= 8 && hc == 4 &&
         L->ssm_out.qtype == QWEN4_GGML_Q4_S4 && L->ssm_out.rows == n_embd &&
-        (L->ssm_out.cols & 255) == 0 && s->n_lora_binds <= 0 &&
+        (L->ssm_out.cols & 255) == 0 && !find_cuda_2d_lora_bind(s, &L->ssm_out) &&
         s->cur_gate_ctrl == s->d_always_one) {
         int64_t x_blk_base = 0;
         if (q4_ensure_x_q8(s, s->d_gdn_out, 0, L->ssm_out.cols, n_tokens, &x_blk_base) == 0) {
@@ -6194,7 +6210,7 @@ static int q4_run_qsa_layer_ex(Qwen4Session *s, const Q4CudaLayer *L, int il, in
 
     if (d_res_hc && d_inj && out_did_gr_write && n_tokens <= 8 && hc == 4 &&
         L->attn_output.qtype == QWEN4_GGML_Q4_S4 && L->attn_output.rows == n_embd &&
-        (L->attn_output.cols & 255) == 0 && s->n_lora_binds <= 0 &&
+        (L->attn_output.cols & 255) == 0 && !find_cuda_2d_lora_bind(s, &L->attn_output) &&
         s->cur_gate_ctrl == s->d_always_one) {
         int64_t x_blk_base = 0;
         if (q4_ensure_x_q8(s, s->d_attn_cur, 0, L->attn_output.cols, n_tokens, &x_blk_base) == 0) {
@@ -6622,7 +6638,14 @@ static int q4_run_moe_layer_hc(Qwen4Session *s, const Q4GpuTensor *L_unused, con
                                find_cuda_moe_lora_bind(s, &L->ffn_gate_exps) != NULL ||
                                find_cuda_moe_lora_bind(s, &L->ffn_up_exps) != NULL ||
                                find_cuda_moe_lora_bind(s, &L->ffn_down_exps) != NULL));
-    if (!has_moe_lora && s->n_lora_binds <= 0 && L->has_merged_router && !d_ten->host_offload && n_exp == 256 && n_used == 8 &&
+    const int has_router_lora = (s->n_lora_binds > 0 &&
+                                 (find_cuda_2d_lora_bind(s, &L->ffn_gate_inp) != NULL ||
+                                  find_cuda_2d_lora_bind(s, &L->ffn_gate_inp_shexp) != NULL));
+    const int has_shexp_lora = (s->n_lora_binds > 0 &&
+                                (find_cuda_2d_lora_bind(s, &L->ffn_gate_shexp) != NULL ||
+                                 find_cuda_2d_lora_bind(s, &L->ffn_up_shexp) != NULL ||
+                                 find_cuda_2d_lora_bind(s, &L->ffn_down_shexp) != NULL));
+    if (!has_moe_lora && !has_router_lora && L->has_merged_router && !d_ten->host_offload && n_exp == 256 && n_used == 8 &&
         (n_embd & 7) == 0 && (n_ff_ex & 7) == 0) {
         int merged_gu = L->ffn_gate_up_exps.present ? 1 : 0;
         const Q4GpuTensor *g_ten = merged_gu ? &L->ffn_gate_up_exps : &L->ffn_gate_exps;
@@ -6774,7 +6797,7 @@ static int q4_run_moe_layer_hc(Qwen4Session *s, const Q4GpuTensor *L_unused, con
             int shexp_q8_emitted = 0;
             Q4KId sh_dp_chk = has_shexp ? q4_dp4a_kid_for_qtype(L->ffn_down_shexp.qtype) : Q4K_COUNT;
             int want_sh_q8 = (has_shexp && sh_dp_chk != Q4K_COUNT && (L->ffn_down_shexp.cols & 255) == 0 &&
-                              (L->ffn_down_shexp.row_bytes & 1) == 0 && s->n_lora_binds <= 0) ? 1 : 0;
+                              (L->ffn_down_shexp.row_bytes & 1) == 0 && !has_shexp_lora) ? 1 : 0;
 
             if (has_shexp && scale_is_prob && have_x_q8 && want_sh_q8 &&
                 (L->ffn_up_shexp.cols & 255) == 0 && L->ffn_up_shexp.cols == n_embd) {
@@ -6853,7 +6876,7 @@ static int q4_run_moe_layer_hc(Qwen4Session *s, const Q4GpuTensor *L_unused, con
                 if (!scale_is_prob && L->ffn_gate_inp_shexp.present) {
                     if (q4_launch_mm(s, &L->ffn_gate_inp_shexp, d_cur_in, x_off, s->d_shexp_inpg, 0, sub_t, 1.0f, 0)) return 1;
                 }
-                if (s->n_lora_binds <= 0 && (L->ffn_up_shexp.cols & 7) == 0) {
+                if (!has_shexp_lora && (L->ffn_up_shexp.cols & 7) == 0) {
                     if (q4_launch_shexp_gu(s, &L->ffn_gate_shexp, &L->ffn_up_shexp, d_cur_in, x_off, s->d_shexp_mid,
                                            want_sh_q8, s->d_sh_q8_qs, s->d_sh_q8_dm, &shexp_q8_emitted, sub_t)) return 1;
                 } else {
@@ -6941,7 +6964,7 @@ static int q4_run_moe_layer_hc(Qwen4Session *s, const Q4GpuTensor *L_unused, con
             } else if (has_shexp) {
                 Q4KId sh_dp = q4_dp4a_kid_for_qtype(L->ffn_down_shexp.qtype);
                 if (sh_dp != Q4K_COUNT && (L->ffn_down_shexp.cols & 255) == 0 && (L->ffn_down_shexp.row_bytes & 1) == 0 &&
-                    s->n_lora_binds <= 0) {
+                    !has_shexp_lora) {
                     if (!shexp_q8_emitted) {
                         if (q4_quantize_q8_into(s, s->d_shexp_mid, 0, L->ffn_down_shexp.cols, sub_t,
                                                 s->d_sh_q8_qs, s->d_sh_q8_dm)) return 1;
