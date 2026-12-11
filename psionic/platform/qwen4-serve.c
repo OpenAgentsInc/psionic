@@ -6475,7 +6475,9 @@ PSIONIC_SEC_UNUSED static int q4_server_enable_batch_slots(ServerState *sv, int 
     bcfg.max_slots = opened;
     bcfg.max_step_tokens = (opened >= 16) ? 1024 : 512;
     bcfg.prefill_chunk = (opened >= 4) ? 256 : 512;
-    bcfg.kv_budget_tokens = opened * (sv->max_ctx + 128);
+    int64_t kv_budget = (int64_t)opened * ((int64_t)sv->max_ctx + 128LL);
+    if (kv_budget > 16777216LL) kv_budget = 16777216LL; /* CB_LIVE_MAX_KV in serve-batch.coax */
+    bcfg.kv_budget_tokens = (int)kv_budget;
     bcfg.state_overhead = 64;
     bcfg.num_clients = 8;
     bcfg.target_tpot_ns = 45000000LL;
