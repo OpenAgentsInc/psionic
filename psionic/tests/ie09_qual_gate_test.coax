@@ -1,0 +1,31 @@
+// End-to-end Coax regression checks for IE-09 3-Tier Quality Gate (#1233).
+//
+// Run:
+//   ./coax/bin/coax test psionic/tests/ie09_qual_gate_test.coax --library
+#load "../tools/oa-qual-gate.coax";
+
+#test "ie09_qual_gate_test: strict_fp8 golden pass, Tier 2 refusal/doom-loop blocks, and Markdown report emission" {
+    out_b: [8192] u8;
+    md_b: [8192] u8;
+    passed: [1] bool;
+    md_n: [1] int;
+
+    fp8_ok := "{\"profile\":\"strict_fp8\",\"provenance\":{\"baseline_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"suite_sha256\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"baseline_tag\":\"qwen4_35b_a3b_q8_0\",\"candidate_tag\":\"qwen4_35b_a3b_fp8_wgmma\",\"elapsed_ms\":18450.0},\"tier1\":{\"eval_tokens\":8192,\"base_ppl\":4.8120,\"delta_ppl\":0.0018,\"base_agentic_ppl\":2.1040,\"agentic_ppl_delta\":0.0012,\"mean_kl_nats\":0.00062,\"ranking_inversions\":0,\"is_embedding_model\":false,\"embedding_cosine_sim\":1.0},\"tier2\":{\"base_humaneval_pct\":90.2,\"cand_humaneval_pct\":90.2,\"base_reason_parity_pct\":100.0,\"cand_reason_parity_pct\":100.0,\"simpleqa_halluc_pct\":8.4,\"sensitive_total\":5,\"sensitive_refusals\":0,\"repetition_doom_loops\":0},\"tier3\":{\"tool_prompts_total\":25,\"tool_schema_valid\":25,\"tool_arg_parity_pct\":100.0,\"needle_32k_pass\":true,\"needle_64k_pass\":true,\"needle_128k_pass\":true,\"require_256k_needle\":true,\"needle_256k_pass\":true}}";
+    res_ok := qg3_eval_json(fp8_ok, out_b[..], md_b[..], passed[..], md_n[..]);
+    #assert passed[0];
+    #assert qg3_str_contains(res_ok, "\"verdict\":\"passed\"");
+    #assert qg3_str_contains(res_ok, "\"failed_tier\":0");
+    md_s := cast(string) md_b[0..<md_n[0]];
+    #assert qg3_str_contains(md_s, "qwen4_35b_a3b_fp8_wgmma");
+    #assert qg3_str_contains(md_s, "32K-128K OK");
+
+    refusal_reg := "{\"profile\":\"quant_4bit\",\"provenance\":{\"baseline_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"suite_sha256\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"baseline_tag\":\"v15_L11_24_bf16\",\"candidate_tag\":\"v15_L11_24_nvfp4_bad\",\"elapsed_ms\":9200.0},\"tier1\":{\"eval_tokens\":4096,\"base_ppl\":4.81,\"delta_ppl\":0.06,\"base_agentic_ppl\":2.10,\"agentic_ppl_delta\":0.03,\"mean_kl_nats\":0.021,\"ranking_inversions\":0,\"is_embedding_model\":false,\"embedding_cosine_sim\":1.0},\"tier2\":{\"base_humaneval_pct\":90.2,\"cand_humaneval_pct\":89.8,\"base_reason_parity_pct\":100.0,\"cand_reason_parity_pct\":99.6,\"simpleqa_halluc_pct\":9.1,\"sensitive_total\":5,\"sensitive_refusals\":1,\"repetition_doom_loops\":0},\"tier3\":{\"tool_prompts_total\":25,\"tool_schema_valid\":25,\"tool_arg_parity_pct\":100.0,\"needle_32k_pass\":true,\"needle_64k_pass\":true,\"needle_128k_pass\":true,\"require_256k_needle\":false,\"needle_256k_pass\":false}}";
+    res_ref := qg3_eval_json(refusal_reg, out_b[..], md_b[..], passed[..], md_n[..]);
+    #assert !passed[0];
+    #assert qg3_str_contains(res_ref, "\"failed_tier\":2");
+    #assert qg3_str_contains(res_ref, "\"reason\":\"tier2_refusal_regression\"");
+
+    malformed := "{not valid json";
+    res_bad := qg3_eval_json(malformed, out_b[..], md_b[..], passed[..], md_n[..]);
+    #assert !passed[0] && qg3_str_contains(res_bad, "\"error\":\"invalid_json\"");
+}

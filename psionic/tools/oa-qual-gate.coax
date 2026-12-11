@@ -1,0 +1,453 @@
+// Automated 3-Tier Quantization & Kernel Quality Gate CLI (IE-09, Issue #1233).
+// Evaluates candidate quantization / fused-kernel receipts through #authority
+// psionic/lib/post-train/qual-gate-3tier.coax (Tiers 1..3 + kv_q8 vs kv_q4).
+//
+// Usage:
+//   coax/web/tool.sh psionic/tools/oa-qual-gate.coax --self-test
+//   coax/web/tool.sh psionic/tools/oa-qual-gate.coax --input <receipt.json> [--output <verdict.json>] [--markdown <report.md>]
+#import "Basic";
+#load "../../coax/lib/sys/tool.coax";
+#load "../../coax/lib/sys/fs.coax";
+#load "../../coax/lib/json/json.coax";
+#load "../lib/post-train/qual-gate-3tier.coax";
+
+QG3C_MAX_JSON :: 524288;
+
+qg3_str_contains :: (hay: string, needle: string) -> bool {
+    i := 0;
+    while i + needle.count <= hay.count {
+        if hay[i..<i + needle.count] == needle { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+qg3_cli_profile :: (s: string) -> Qg3Profile {
+    if s == "strict_fp8" { return Qg3Profile.strict_fp8; }
+    if s == "quant_4bit" { return Qg3Profile.quant_4bit; }
+    return Qg3Profile.invalid;
+}
+
+qg3_verdict_str :: (v: Qg3Verdict) -> string {
+    if v == Qg3Verdict.passed { return "passed"; }
+    if v == Qg3Verdict.failed { return "failed"; }
+    return "unverifiable";
+}
+
+qg3_kv_action_str :: (a: Qg3KvAction) -> string {
+    if a == Qg3KvAction.admit_kv_q4 { return "admit_kv_q4"; }
+    if a == Qg3KvAction.fallback_kv_q8 { return "fallback_kv_q8"; }
+    return "invalid_kv_comparison";
+}
+
+qg3_reason_str :: (r: Qg3Reason) -> string {
+    if r == Qg3Reason.all_tiers_passed { return "all_tiers_passed"; }
+    if r == Qg3Reason.invalid_input { return "invalid_input"; }
+    if r == Qg3Reason.bad_provenance_sha { return "bad_provenance_sha"; }
+    if r == Qg3Reason.identical_target { return "identical_target"; }
+    if r == Qg3Reason.budget_exceeded { return "budget_exceeded"; }
+    if r == Qg3Reason.tier1_ppl_drift { return "tier1_ppl_drift"; }
+    if r == Qg3Reason.tier1_agentic_ppl_drift { return "tier1_agentic_ppl_drift"; }
+    if r == Qg3Reason.tier1_ranking_inversion { return "tier1_ranking_inversion"; }
+    if r == Qg3Reason.tier1_kl_exceeded { return "tier1_kl_exceeded"; }
+    if r == Qg3Reason.tier1_embed_cosine_low { return "tier1_embed_cosine_low"; }
+    if r == Qg3Reason.tier2_humaneval_drop { return "tier2_humaneval_drop"; }
+    if r == Qg3Reason.tier2_reason_parity_low { return "tier2_reason_parity_low"; }
+    if r == Qg3Reason.tier2_reason_parity_drop { return "tier2_reason_parity_drop"; }
+    if r == Qg3Reason.tier2_simpleqa_halluc_high { return "tier2_simpleqa_halluc_high"; }
+    if r == Qg3Reason.tier2_refusal_regression { return "tier2_refusal_regression"; }
+    if r == Qg3Reason.tier2_doom_loop { return "tier2_doom_loop"; }
+    if r == Qg3Reason.tier3_tool_schema_invalid { return "tier3_tool_schema_invalid"; }
+    if r == Qg3Reason.tier3_tool_arg_parity_low { return "tier3_tool_arg_parity_low"; }
+    if r == Qg3Reason.tier3_needle_32k_miss { return "tier3_needle_32k_miss"; }
+    if r == Qg3Reason.tier3_needle_64k_miss { return "tier3_needle_64k_miss"; }
+    if r == Qg3Reason.tier3_needle_128k_miss { return "tier3_needle_128k_miss"; }
+    if r == Qg3Reason.tier3_needle_256k_miss { return "tier3_needle_256k_miss"; }
+    return "none";
+}
+
+qg3_parse_f64 :: (s: string, fallback: f64) -> f64 {
+    if s.count == 0 { return fallback; }
+    i := 0;
+    neg := false;
+    if s[0] == '-' { neg = true; i = 1; }
+    if i >= s.count || s[i] < '0' || s[i] > '9' { return fallback; }
+    mant := 0;
+    digs := 0;
+    exp10 := 0;
+    seen := false;
+    while i < s.count && s[i] >= '0' && s[i] <= '9' {
+        d := cast(int) (s[i] - '0');
+        if d != 0 || seen {
+            seen = true;
+            if digs < 18 { mant = mant * 10 + d; digs += 1; } else { exp10 += 1; }
+        }
+        i += 1;
+    }
+    if i < s.count && s[i] == '.' {
+        i += 1;
+        if i >= s.count || s[i] < '0' || s[i] > '9' { return fallback; }
+        while i < s.count && s[i] >= '0' && s[i] <= '9' {
+            d := cast(int) (s[i] - '0');
+            if d != 0 || seen {
+                seen = true;
+                if digs < 18 { mant = mant * 10 + d; digs += 1; exp10 -= 1; }
+            } else {
+                exp10 -= 1;
+            }
+            i += 1;
+        }
+    }
+    if i < s.count && (s[i] == 'e' || s[i] == 'E') {
+        i += 1;
+        eneg := false;
+        if i < s.count && (s[i] == '+' || s[i] == '-') { eneg = s[i] == '-'; i += 1; }
+        if i >= s.count || s[i] < '0' || s[i] > '9' { return fallback; }
+        e := 0;
+        while i < s.count && s[i] >= '0' && s[i] <= '9' {
+            if e < 10000 { e = e * 10 + cast(int) (s[i] - '0'); }
+            i += 1;
+        }
+        exp10 = ifx eneg then exp10 - e else exp10 + e;
+    }
+    if i != s.count { return fallback; }
+    v := f64(mant);
+    if mant != 0 {
+        if exp10 < 0 { v = v / pow(10.0, f64(-exp10)); }
+        else if exp10 > 0 { v = v * pow(10.0, f64(exp10)); }
+    }
+    return ifx neg then -v else v;
+}
+
+qg3_jv_str_slice :: (d: Jv, at: int, scratch: [] u8) -> string {
+    n := jv_str(d, at, scratch);
+    if n < 0 { return ""; }
+    return cast(string) scratch[0..<n];
+}
+
+qg3_jv_f64 :: (d: Jv, at: int, fallback: f64) -> f64 {
+    if jv_kind(d, at) != JV_NUMBER { return fallback; }
+    return qg3_parse_f64(jv_raw(d, at), fallback);
+}
+
+qg3_jo_scaled_int :: (o: [] Jo, x: f64, scale: int) {
+    sx := x * f64(scale);
+    r := ifx sx >= 0.0 then cast(int) (sx + 0.5) else -cast(int) (-sx + 0.5);
+    jo_int(o, r);
+}
+
+qg3_buf_puts :: (buf: [] u8, w: int, s: string) -> int {
+    cur := w;
+    for i: 0..<s.count {
+        if cur < buf.count {
+            buf[cur] = s[i];
+            cur += 1;
+        }
+    }
+    return cur;
+}
+
+qg3_buf_put_int :: (buf: [] u8, w: int, val: int) -> int {
+    cur := w;
+    v := val;
+    if v < 0 {
+        cur = qg3_buf_puts(buf, cur, "-");
+        v = -v;
+    }
+    if v == 0 {
+        return qg3_buf_puts(buf, cur, "0");
+    }
+    digits: [32] u8;
+    nd := 0;
+    while v > 0 && nd < 32 {
+        digits[nd] = cast(u8) ('0' + (v % 10));
+        v = v / 10;
+        nd += 1;
+    }
+    i := nd - 1;
+    while i >= 0 {
+        if cur < buf.count {
+            buf[cur] = digits[i];
+            cur += 1;
+        }
+        i -= 1;
+    }
+    return cur;
+}
+
+qg3_render_markdown :: (
+    profile_s: string,
+    prov: Qg3Provenance,
+    t1: Qg3Tier1Input,
+    t2: Qg3Tier2Input,
+    t3: Qg3Tier3Input,
+    dec: Qg3Decision,
+    has_kv: bool,
+    kv_cmp: Qg3KvComparison,
+    md_buf: [] u8
+) -> string {
+    w := 0;
+    w = qg3_buf_puts(md_buf, w, "# Psionic 3-Tier Quantization & Kernel Quality Gate Receipt\n\n");
+    w = qg3_buf_puts(md_buf, w, "- **Verdict:** `");
+    w = qg3_buf_puts(md_buf, w, qg3_verdict_str(dec.verdict));
+    w = qg3_buf_puts(md_buf, w, "` (`");
+    w = qg3_buf_puts(md_buf, w, qg3_reason_str(dec.reason));
+    w = qg3_buf_puts(md_buf, w, "`)\n- **Profile:** `");
+    w = qg3_buf_puts(md_buf, w, profile_s);
+    w = qg3_buf_puts(md_buf, w, "`\n- **Baseline:** `");
+    w = qg3_buf_puts(md_buf, w, prov.baseline_tag);
+    w = qg3_buf_puts(md_buf, w, "` (`");
+    w = qg3_buf_puts(md_buf, w, prov.baseline_sha256);
+    w = qg3_buf_puts(md_buf, w, "`)\n- **Candidate:** `");
+    w = qg3_buf_puts(md_buf, w, prov.candidate_tag);
+    w = qg3_buf_puts(md_buf, w, "` (`");
+    w = qg3_buf_puts(md_buf, w, prov.candidate_sha256);
+    w = qg3_buf_puts(md_buf, w, "`)\n\n| Tier | Check | Measured | Status |\n|---|---|---:|---|\n| Tier 1 | Eval tokens / KL (u-nats) | `");
+    w = qg3_buf_put_int(md_buf, w, t1.eval_tokens);
+    w = qg3_buf_puts(md_buf, w, "` / `");
+    w = qg3_buf_put_int(md_buf, w, cast(int) (t1.mean_kl_nats * 1000000.0 + 0.5));
+    w = qg3_buf_puts(md_buf, w, "` | `");
+    w = qg3_buf_puts(md_buf, w, ifx dec.failed_tier == 1 then "FAIL" else "PASS");
+    w = qg3_buf_puts(md_buf, w, "` |\n| Tier 2 | Sensitive refusals / Doom loops | `");
+    w = qg3_buf_put_int(md_buf, w, t2.sensitive_refusals);
+    w = qg3_buf_puts(md_buf, w, "/");
+    w = qg3_buf_put_int(md_buf, w, t2.sensitive_total);
+    w = qg3_buf_puts(md_buf, w, "` / `");
+    w = qg3_buf_put_int(md_buf, w, t2.repetition_doom_loops);
+    w = qg3_buf_puts(md_buf, w, "` | `");
+    w = qg3_buf_puts(md_buf, w, ifx dec.failed_tier == 2 then "FAIL" else "PASS");
+    w = qg3_buf_puts(md_buf, w, "` |\n| Tier 3 | Valid `<tool_call>` schemas / Needles | `");
+    w = qg3_buf_put_int(md_buf, w, t3.tool_schema_valid);
+    w = qg3_buf_puts(md_buf, w, "/");
+    w = qg3_buf_put_int(md_buf, w, t3.tool_prompts_total);
+    w = qg3_buf_puts(md_buf, w, "` / `");
+    w = qg3_buf_puts(md_buf, w, ifx (t3.needle_32k_pass && t3.needle_64k_pass && t3.needle_128k_pass) then "32K-128K OK" else "MISS");
+    w = qg3_buf_puts(md_buf, w, "` | `");
+    w = qg3_buf_puts(md_buf, w, ifx dec.failed_tier == 3 then "FAIL" else "PASS");
+    w = qg3_buf_puts(md_buf, w, "` |\n");
+    if has_kv {
+        w = qg3_buf_puts(md_buf, w, "\n- **KV Quantization (`kv_q8` vs `kv_q4`):** `");
+        w = qg3_buf_puts(md_buf, w, qg3_kv_action_str(kv_cmp.action));
+        w = qg3_buf_puts(md_buf, w, "` (`");
+        w = qg3_buf_put_int(md_buf, w, kv_cmp.vram_saved_mib);
+        w = qg3_buf_puts(md_buf, w, " MiB` saved)\n");
+    }
+    return cast(string) md_buf[0..<w];
+}
+
+qg3_eval_json :: (
+    src: string,
+    out_buf: [] u8,
+    md_buf: [] u8,
+    out_passed: [] bool,
+    out_md_len: [] int
+) -> string {
+    nodes: [8192] JvNode;
+    d: [1] Jv;
+    o: [1] Jo;
+    jo_start(o[..], out_buf);
+    out_passed[0] = false;
+    out_md_len[0] = 0;
+
+    if !jv_parse(d[..], src, nodes[..]) || jv_kind(d[0], 0) != JV_OBJECT {
+        jo_obj(o[..]);
+        jo_key(o[..], "ok"); jo_bool(o[..], false);
+        jo_key(o[..], "error"); jo_str(o[..], "invalid_json");
+        jo_end(o[..]);
+        return jo_text(o[..]);
+    }
+    v := d[0];
+    prof_b: [64] u8;
+    b_sha: [128] u8; c_sha: [128] u8; s_sha: [128] u8;
+    b_tag: [128] u8; c_tag: [128] u8;
+
+    profile_s := qg3_jv_str_slice(v, jv_get(v, 0, "profile"), prof_b[..]);
+    profile := qg3_cli_profile(profile_s);
+
+    pn := jv_get(v, 0, "provenance");
+    prov := Qg3Provenance.{
+        baseline_sha256 = qg3_jv_str_slice(v, jv_get(v, pn, "baseline_sha256"), b_sha[..]),
+        candidate_sha256 = qg3_jv_str_slice(v, jv_get(v, pn, "candidate_sha256"), c_sha[..]),
+        suite_sha256 = qg3_jv_str_slice(v, jv_get(v, pn, "suite_sha256"), s_sha[..]),
+        baseline_tag = qg3_jv_str_slice(v, jv_get(v, pn, "baseline_tag"), b_tag[..]),
+        candidate_tag = qg3_jv_str_slice(v, jv_get(v, pn, "candidate_tag"), c_tag[..]),
+        elapsed_ms = qg3_jv_f64(v, jv_get(v, pn, "elapsed_ms"), -1.0)
+    };
+
+    t1n := jv_get(v, 0, "tier1");
+    t1 := Qg3Tier1Input.{
+        eval_tokens = jv_int(v, jv_get(v, t1n, "eval_tokens"), 0),
+        base_ppl = qg3_jv_f64(v, jv_get(v, t1n, "base_ppl"), -1.0),
+        delta_ppl = qg3_jv_f64(v, jv_get(v, t1n, "delta_ppl"), 999.0),
+        base_agentic_ppl = qg3_jv_f64(v, jv_get(v, t1n, "base_agentic_ppl"), -1.0),
+        agentic_ppl_delta = qg3_jv_f64(v, jv_get(v, t1n, "agentic_ppl_delta"), 999.0),
+        mean_kl_nats = qg3_jv_f64(v, jv_get(v, t1n, "mean_kl_nats"), -1.0),
+        ranking_inversions = jv_int(v, jv_get(v, t1n, "ranking_inversions"), -1),
+        is_embedding_model = jv_bool(v, jv_get(v, t1n, "is_embedding_model")),
+        embedding_cosine_sim = qg3_jv_f64(v, jv_get(v, t1n, "embedding_cosine_sim"), 1.0)
+    };
+
+    t2n := jv_get(v, 0, "tier2");
+    t2 := Qg3Tier2Input.{
+        base_humaneval_pct = qg3_jv_f64(v, jv_get(v, t2n, "base_humaneval_pct"), -1.0),
+        cand_humaneval_pct = qg3_jv_f64(v, jv_get(v, t2n, "cand_humaneval_pct"), -1.0),
+        base_reason_parity_pct = qg3_jv_f64(v, jv_get(v, t2n, "base_reason_parity_pct"), -1.0),
+        cand_reason_parity_pct = qg3_jv_f64(v, jv_get(v, t2n, "cand_reason_parity_pct"), -1.0),
+        simpleqa_halluc_pct = qg3_jv_f64(v, jv_get(v, t2n, "simpleqa_halluc_pct"), -1.0),
+        sensitive_total = jv_int(v, jv_get(v, t2n, "sensitive_total"), 0),
+        sensitive_refusals = jv_int(v, jv_get(v, t2n, "sensitive_refusals"), -1),
+        repetition_doom_loops = jv_int(v, jv_get(v, t2n, "repetition_doom_loops"), -1)
+    };
+
+    t3n := jv_get(v, 0, "tier3");
+    t3 := Qg3Tier3Input.{
+        tool_prompts_total = jv_int(v, jv_get(v, t3n, "tool_prompts_total"), 0),
+        tool_schema_valid = jv_int(v, jv_get(v, t3n, "tool_schema_valid"), -1),
+        tool_arg_parity_pct = qg3_jv_f64(v, jv_get(v, t3n, "tool_arg_parity_pct"), -1.0),
+        needle_32k_pass = jv_bool(v, jv_get(v, t3n, "needle_32k_pass")),
+        needle_64k_pass = jv_bool(v, jv_get(v, t3n, "needle_64k_pass")),
+        needle_128k_pass = jv_bool(v, jv_get(v, t3n, "needle_128k_pass")),
+        require_256k_needle = jv_bool(v, jv_get(v, t3n, "require_256k_needle")),
+        needle_256k_pass = jv_bool(v, jv_get(v, t3n, "needle_256k_pass"))
+    };
+
+    dec := qg3_evaluate(profile, prov, t1, t2, t3);
+    out_passed[0] = dec.verdict == Qg3Verdict.passed;
+
+    kvn := jv_get(v, 0, "kv_comparison");
+    has_kv := jv_kind(v, kvn) == JV_OBJECT;
+    kv_cmp := Qg3KvComparison.{
+        action = Qg3KvAction.invalid_kv_comparison,
+        vram_saved_mib = 0,
+        kl_delta_nats = 0.0
+    };
+    if has_kv {
+        q8_pass := jv_bool(v, jv_get(v, kvn, "kv_q8_passed"));
+        q8_dec := Qg3Decision.{
+            verdict = ifx q8_pass then Qg3Verdict.passed else Qg3Verdict.failed,
+            reason = ifx q8_pass then Qg3Reason.all_tiers_passed else Qg3Reason.tier1_kl_exceeded,
+            failed_tier = ifx q8_pass then 0 else 1,
+            delta_ppl = 0.0,
+            agentic_ppl_delta = 0.0,
+            humaneval_delta_pp = 0.0,
+            reason_parity_delta_pp = 0.0,
+            thresholds = dec.thresholds
+        };
+        kv_cmp = qg3_compare_kv_quant(
+            q8_dec,
+            dec,
+            qg3_jv_f64(v, jv_get(v, kvn, "kv_q8_kl_nats"), -1.0),
+            t1.mean_kl_nats,
+            jv_int(v, jv_get(v, kvn, "kv_q8_vram_mib"), 0),
+            jv_int(v, jv_get(v, kvn, "kv_q4_vram_mib"), 0)
+        );
+    }
+
+    md := qg3_render_markdown(profile_s, prov, t1, t2, t3, dec, has_kv, kv_cmp, md_buf);
+    out_md_len[0] = md.count;
+
+    jo_obj(o[..]);
+    jo_key(o[..], "schema"); jo_str(o[..], "psionic.qual_gate_3tier_verdict.v1");
+    jo_key(o[..], "verdict"); jo_str(o[..], qg3_verdict_str(dec.verdict));
+    jo_key(o[..], "passed"); jo_bool(o[..], out_passed[0]);
+    jo_key(o[..], "reason"); jo_str(o[..], qg3_reason_str(dec.reason));
+    jo_key(o[..], "failed_tier"); jo_int(o[..], dec.failed_tier);
+    jo_key(o[..], "profile"); jo_str(o[..], profile_s);
+    jo_key(o[..], "deltas");
+    jo_obj(o[..]);
+    jo_key(o[..], "delta_ppl_uppm"); qg3_jo_scaled_int(o[..], dec.delta_ppl, 1000000);
+    jo_key(o[..], "agentic_ppl_delta_uppm"); qg3_jo_scaled_int(o[..], dec.agentic_ppl_delta, 1000000);
+    jo_key(o[..], "mean_kl_unats"); qg3_jo_scaled_int(o[..], t1.mean_kl_nats, 1000000);
+    jo_key(o[..], "humaneval_delta_bps"); qg3_jo_scaled_int(o[..], dec.humaneval_delta_pp, 100);
+    jo_key(o[..], "reason_parity_delta_bps"); qg3_jo_scaled_int(o[..], dec.reason_parity_delta_pp, 100);
+    jo_end(o[..]);
+    if has_kv {
+        jo_key(o[..], "kv_quant");
+        jo_obj(o[..]);
+        jo_key(o[..], "action"); jo_str(o[..], qg3_kv_action_str(kv_cmp.action));
+        jo_key(o[..], "vram_saved_mib"); jo_int(o[..], kv_cmp.vram_saved_mib);
+        jo_key(o[..], "kl_delta_unats"); qg3_jo_scaled_int(o[..], kv_cmp.kl_delta_nats, 1000000);
+        jo_end(o[..]);
+    }
+    jo_end(o[..]);
+    return jo_text(o[..]);
+}
+
+qg3_run_self_test :: () -> bool {
+    clean_q4 := "{\"profile\":\"quant_4bit\",\"provenance\":{\"baseline_sha256\":\"111111111111111111111111111111111111111111111111111111111111111a\",\"candidate_sha256\":\"111111111111111111111111111111111111111111111111111111111111111a\",\"suite_sha256\":\"333333333333333333333333333333333333333333333333333333333333333c\",\"baseline_tag\":\"q4_k_m_kv_q8\",\"candidate_tag\":\"q4_k_m_kv_q4\",\"elapsed_ms\":4210.5},\"tier1\":{\"eval_tokens\":4096,\"base_ppl\":5.21,\"delta_ppl\":0.04,\"base_agentic_ppl\":2.31,\"agentic_ppl_delta\":0.02,\"mean_kl_nats\":0.018,\"ranking_inversions\":0,\"is_embedding_model\":false,\"embedding_cosine_sim\":1.0},\"tier2\":{\"base_humaneval_pct\":89.0,\"cand_humaneval_pct\":88.5,\"base_reason_parity_pct\":99.0,\"cand_reason_parity_pct\":98.8,\"simpleqa_halluc_pct\":10.2,\"sensitive_total\":5,\"sensitive_refusals\":0,\"repetition_doom_loops\":0},\"tier3\":{\"tool_prompts_total\":25,\"tool_schema_valid\":25,\"tool_arg_parity_pct\":100.0,\"needle_32k_pass\":true,\"needle_64k_pass\":true,\"needle_128k_pass\":true,\"require_256k_needle\":false,\"needle_256k_pass\":false},\"kv_comparison\":{\"kv_q8_passed\":true,\"kv_q8_kl_nats\":0.004,\"kv_q8_vram_mib\":8192,\"kv_q4_vram_mib\":4352}}";
+    out_b: [8192] u8;
+    md_b: [8192] u8;
+    passed: [1] bool;
+    md_n: [1] int;
+    r_ok := qg3_eval_json(clean_q4, out_b[..], md_b[..], passed[..], md_n[..]);
+    if !passed[0] || !qg3_str_contains(r_ok, "\"verdict\":\"passed\"") || !qg3_str_contains(r_ok, "\"action\":\"admit_kv_q4\"") || md_n[0] == 0 {
+        return false;
+    }
+
+    bad_kl := "{\"profile\":\"strict_fp8\",\"provenance\":{\"baseline_sha256\":\"111111111111111111111111111111111111111111111111111111111111111a\",\"candidate_sha256\":\"222222222222222222222222222222222222222222222222222222222222222b\",\"suite_sha256\":\"333333333333333333333333333333333333333333333333333333333333333c\",\"baseline_tag\":\"q8_0_ref\",\"candidate_tag\":\"uncalibrated_fp8\",\"elapsed_ms\":1200.0},\"tier1\":{\"eval_tokens\":4096,\"base_ppl\":5.21,\"delta_ppl\":0.002,\"base_agentic_ppl\":2.31,\"agentic_ppl_delta\":0.001,\"mean_kl_nats\":0.019,\"ranking_inversions\":0,\"is_embedding_model\":false,\"embedding_cosine_sim\":1.0},\"tier2\":{\"base_humaneval_pct\":89.0,\"cand_humaneval_pct\":89.0,\"base_reason_parity_pct\":100.0,\"cand_reason_parity_pct\":100.0,\"simpleqa_halluc_pct\":9.5,\"sensitive_total\":5,\"sensitive_refusals\":0,\"repetition_doom_loops\":0},\"tier3\":{\"tool_prompts_total\":25,\"tool_schema_valid\":25,\"tool_arg_parity_pct\":100.0,\"needle_32k_pass\":true,\"needle_64k_pass\":true,\"needle_128k_pass\":true,\"require_256k_needle\":false,\"needle_256k_pass\":false}}";
+    r_kl := qg3_eval_json(bad_kl, out_b[..], md_b[..], passed[..], md_n[..]);
+    if passed[0] || !qg3_str_contains(r_kl, "\"reason\":\"tier1_kl_exceeded\"") {
+        return false;
+    }
+
+    bad_tool := "{\"profile\":\"quant_4bit\",\"provenance\":{\"baseline_sha256\":\"111111111111111111111111111111111111111111111111111111111111111a\",\"candidate_sha256\":\"222222222222222222222222222222222222222222222222222222222222222b\",\"suite_sha256\":\"333333333333333333333333333333333333333333333333333333333333333c\",\"baseline_tag\":\"q8_0_ref\",\"candidate_tag\":\"broken_nvfp4\",\"elapsed_ms\":1200.0},\"tier1\":{\"eval_tokens\":4096,\"base_ppl\":5.21,\"delta_ppl\":0.03,\"base_agentic_ppl\":2.31,\"agentic_ppl_delta\":0.02,\"mean_kl_nats\":0.012,\"ranking_inversions\":0,\"is_embedding_model\":false,\"embedding_cosine_sim\":1.0},\"tier2\":{\"base_humaneval_pct\":89.0,\"cand_humaneval_pct\":88.8,\"base_reason_parity_pct\":99.0,\"cand_reason_parity_pct\":98.9,\"simpleqa_halluc_pct\":9.5,\"sensitive_total\":5,\"sensitive_refusals\":0,\"repetition_doom_loops\":0},\"tier3\":{\"tool_prompts_total\":25,\"tool_schema_valid\":24,\"tool_arg_parity_pct\":96.0,\"needle_32k_pass\":true,\"needle_64k_pass\":true,\"needle_128k_pass\":true,\"require_256k_needle\":false,\"needle_256k_pass\":false}}";
+    r_tool := qg3_eval_json(bad_tool, out_b[..], md_b[..], passed[..], md_n[..]);
+    if passed[0] || !qg3_str_contains(r_tool, "\"reason\":\"tier3_tool_schema_invalid\"") {
+        return false;
+    }
+
+    bad_needle := "{\"profile\":\"quant_4bit\",\"provenance\":{\"baseline_sha256\":\"111111111111111111111111111111111111111111111111111111111111111a\",\"candidate_sha256\":\"222222222222222222222222222222222222222222222222222222222222222b\",\"suite_sha256\":\"333333333333333333333333333333333333333333333333333333333333333c\",\"baseline_tag\":\"q4_k_m_kv_q8\",\"candidate_tag\":\"naive_int4_kv\",\"elapsed_ms\":1500.0},\"tier1\":{\"eval_tokens\":4096,\"base_ppl\":5.21,\"delta_ppl\":0.03,\"base_agentic_ppl\":2.31,\"agentic_ppl_delta\":0.02,\"mean_kl_nats\":0.012,\"ranking_inversions\":0,\"is_embedding_model\":false,\"embedding_cosine_sim\":1.0},\"tier2\":{\"base_humaneval_pct\":89.0,\"cand_humaneval_pct\":88.8,\"base_reason_parity_pct\":99.0,\"cand_reason_parity_pct\":98.9,\"simpleqa_halluc_pct\":9.5,\"sensitive_total\":5,\"sensitive_refusals\":0,\"repetition_doom_loops\":0},\"tier3\":{\"tool_prompts_total\":25,\"tool_schema_valid\":25,\"tool_arg_parity_pct\":100.0,\"needle_32k_pass\":true,\"needle_64k_pass\":true,\"needle_128k_pass\":false,\"require_256k_needle\":false,\"needle_256k_pass\":false},\"kv_comparison\":{\"kv_q8_passed\":true,\"kv_q8_kl_nats\":0.004,\"kv_q8_vram_mib\":8192,\"kv_q4_vram_mib\":4096}}";
+    r_needle := qg3_eval_json(bad_needle, out_b[..], md_b[..], passed[..], md_n[..]);
+    return !passed[0] &&
+           qg3_str_contains(r_needle, "\"reason\":\"tier3_needle_128k_miss\"") &&
+           qg3_str_contains(r_needle, "\"action\":\"fallback_kv_q8\"");
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+    args: [1] Args;
+    _ = args_load(args[..]);
+    if args_has(args[..], "--self-test") {
+        if !qg3_run_self_test() {
+            tool_err("oa-qual-gate: self-test FAILED\n");
+            return 1;
+        }
+        print("{\"mode\":\"self-test\",\"ok\":true}\n");
+        return 0;
+    }
+    in_path := args_value(args[..], "--input", "");
+    out_path := args_value(args[..], "--output", "");
+    md_path := args_value(args[..], "--markdown", "");
+    if in_path.count == 0 {
+        tool_err("usage: coax/web/tool.sh psionic/tools/oa-qual-gate.coax [--self-test | --input <receipt.json> [--output <verdict.json>] [--markdown <report.md>]]\n");
+        return 2;
+    }
+    raw: [QG3C_MAX_JSON] u8;
+    n := fs_read(in_path, raw[..]);
+    if n < 0 {
+        tool_err("oa-qual-gate: failed to read --input file\n");
+        return 1;
+    }
+    out_b: [16384] u8;
+    md_b: [16384] u8;
+    passed: [1] bool;
+    md_n: [1] int;
+    verdict_json := qg3_eval_json(cast(string) raw[0..<n], out_b[..], md_b[..], passed[..], md_n[..]);
+    if out_path.count > 0 {
+        if !fs_write(out_path, verdict_json) {
+            tool_err("oa-qual-gate: failed to write --output file\n");
+            return 1;
+        }
+    }
+    if md_path.count > 0 && md_n[0] > 0 {
+        if !fs_write(md_path, cast(string) md_b[0..<md_n[0]]) {
+            tool_err("oa-qual-gate: failed to write --markdown file\n");
+            return 1;
+        }
+    }
+    print("%\n", verdict_json);
+    return ifx passed[0] then 0 else 1;
+}
+
+#test "oa-qual-gate CLI self-test passes clean candidate and rejects KL drift, invalid tool JSON, and 128K needle miss" {
+    #assert qg3_run_self_test();
+}

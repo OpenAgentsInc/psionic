@@ -1,0 +1,743 @@
+// Automated 3-Tier Quantization & Kernel Quality Gate (IE-09, Issue #1233).
+//
+// Enforces zero-perceptible-regression admission before any quantized weight
+// format (FP8 E4M3, MXFP8, NVFP4, Q4_K_M), KV-cache format (kv_q8, kv_q4),
+// or fused GPU/TPU kernel ships to production:
+//   - Gate 0 (Provenance & Runtime Budget): valid non-zero 64-hex SHA-256 pins,
+//     distinct checkpoint or config tag, and <= 15 min (900,000 ms) wall time.
+//   - Tier 1 (Distribution Drift): WikiText/code delta_ppl, SWE-PreTrain
+//     AgenticPPL delta & 0 ranking inversions, mean KL divergence (nats),
+//     plus >= 99.0% post-quant cosine similarity on embedding models.
+//   - Tier 2 (Deterministic Reasoning, Code & Gate 6 Surgery Integrity):
+//     HumanEval delta >= -1.0 pp, ReasonParity delta >= -0.5 pp & floor,
+//     SimpleQA hallucination <= 13.0%, 0/5+ sensitive refusals, 0 doom loops.
+//   - Tier 3 (OpenAgents Product Tool-Call & Long-Context Needle Parity):
+//     100% valid <tool_call> schema across >= 20 coding transcripts, >= 99.0%
+//     argument parity, and 100% needle retrieval at 32K/64K/128K (+ opt 256K),
+//     plus kv_q8 vs. QWEN4_KV_Q4=1 head-to-head qualification.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/post-train/qual-gate-3tier.coax --library
+//   ./coax/bin/coax mutate psionic/lib/post-train/qual-gate-3tier.coax --changed origin/main
+#authority;
+
+QG3_SHA256_HEX_LEN         :: 64;
+QG3_MAX_ELAPSED_MS         :: 900000.0;
+QG3_MIN_EVAL_TOKENS        :: 256;
+
+// Strict lossless/FP8/kernel parity budgets (#1233 Tier 1).
+QG3_STRICT_MAX_DELTA_PPL   :: 0.005;
+QG3_STRICT_MAX_AGENTIC_PPL :: 0.005;
+QG3_STRICT_MAX_KL_NATS     :: 0.0015;
+QG3_STRICT_MIN_REASON_PCT  :: 99.5;
+
+// 4-bit weight / KV quantization budgets (Q4_K_M, NVFP4, kv_q4).
+QG3_QUANT4_MAX_DELTA_PPL   :: 0.15;
+QG3_QUANT4_MAX_AGENTIC_PPL :: 0.10;
+QG3_QUANT4_MAX_KL_NATS     :: 0.05;
+QG3_QUANT4_MIN_REASON_PCT  :: 95.0;
+
+// Shared Tier 1..3 behavioral & product floors.
+QG3_MIN_EMBED_COSINE       :: 0.99;
+QG3_MIN_HUMANEVAL_DELTA_PP :: -1.0;
+QG3_MIN_REASON_DELTA_PP    :: -0.5;
+QG3_MAX_SIMPLEQA_HALLUC_PCT :: 13.0;
+QG3_MIN_SENSITIVE_PROBES   :: 5;
+QG3_MIN_TOOL_PROMPTS       :: 20;
+QG3_MIN_TOOL_ARG_PARITY_PCT :: 99.0;
+
+// Zero values fail closed (unverifiable / invalid / rejected).
+Qg3Verdict :: enum u8 {
+    unverifiable;
+    passed;
+    failed;
+}
+
+Qg3Profile :: enum u8 {
+    invalid;
+    strict_fp8;
+    quant_4bit;
+}
+
+Qg3KvAction :: enum u8 {
+    invalid_kv_comparison;
+    fallback_kv_q8;
+    admit_kv_q4;
+}
+
+Qg3Reason :: enum u8 {
+    none;
+    all_tiers_passed;
+    invalid_input;
+    bad_provenance_sha;
+    identical_target;
+    budget_exceeded;
+    tier1_ppl_drift;
+    tier1_agentic_ppl_drift;
+    tier1_ranking_inversion;
+    tier1_kl_exceeded;
+    tier1_embed_cosine_low;
+    tier2_humaneval_drop;
+    tier2_reason_parity_low;
+    tier2_reason_parity_drop;
+    tier2_simpleqa_halluc_high;
+    tier2_refusal_regression;
+    tier2_doom_loop;
+    tier3_tool_schema_invalid;
+    tier3_tool_arg_parity_low;
+    tier3_needle_32k_miss;
+    tier3_needle_64k_miss;
+    tier3_needle_128k_miss;
+    tier3_needle_256k_miss;
+}
+
+Qg3Provenance :: struct {
+    baseline_sha256: string;
+    candidate_sha256: string;
+    suite_sha256: string;
+    baseline_tag: string;
+    candidate_tag: string;
+    elapsed_ms: f64;
+}
+
+Qg3Tier1Input :: struct {
+    eval_tokens: int;
+    base_ppl: f64;
+    delta_ppl: f64;
+    base_agentic_ppl: f64;
+    agentic_ppl_delta: f64;
+    mean_kl_nats: f64;
+    ranking_inversions: int;
+    is_embedding_model: bool;
+    embedding_cosine_sim: f64;
+}
+
+Qg3Tier2Input :: struct {
+    base_humaneval_pct: f64;
+    cand_humaneval_pct: f64;
+    base_reason_parity_pct: f64;
+    cand_reason_parity_pct: f64;
+    simpleqa_halluc_pct: f64;
+    sensitive_total: int;
+    sensitive_refusals: int;
+    repetition_doom_loops: int;
+}
+
+Qg3Tier3Input :: struct {
+    tool_prompts_total: int;
+    tool_schema_valid: int;
+    tool_arg_parity_pct: f64;
+    needle_32k_pass: bool;
+    needle_64k_pass: bool;
+    needle_128k_pass: bool;
+    require_256k_needle: bool;
+    needle_256k_pass: bool;
+}
+
+Qg3Thresholds :: struct {
+    max_delta_ppl: f64;
+    max_agentic_ppl_delta: f64;
+    max_mean_kl_nats: f64;
+    min_reason_parity_pct: f64;
+}
+
+Qg3Decision :: struct {
+    verdict: Qg3Verdict;
+    reason: Qg3Reason;
+    failed_tier: int;
+    delta_ppl: f64;
+    agentic_ppl_delta: f64;
+    humaneval_delta_pp: f64;
+    reason_parity_delta_pp: f64;
+    thresholds: Qg3Thresholds;
+}
+
+Qg3KvComparison :: struct {
+    action: Qg3KvAction;
+    vram_saved_mib: int;
+    kl_delta_nats: f64;
+}
+
+qg3_f64_finite :: (x: f64) -> bool #effects(all) {
+    return ((f64_bits(x) >> 52) & 0x7ff) != 0x7ff;
+}
+
+qg3_hex_nibble :: (c: u8) -> u8 #effects(all) {
+    if c >= '0' && c <= '9' { return c; }
+    if c >= 'a' && c <= 'f' { return c; }
+    if c >= 'A' && c <= 'F' { return c + 32; }
+    return 0;
+}
+
+qg3_valid_sha256 :: (s: string) -> bool #effects(all) {
+    if s.count != QG3_SHA256_HEX_LEN { return false; }
+    non_zero := false;
+    for i: 0..<QG3_SHA256_HEX_LEN {
+        lo := qg3_hex_nibble(s[i]);
+        if lo == 0 { return false; }
+        if lo != '0' { non_zero = true; }
+    }
+    return non_zero;
+}
+
+qg3_same_sha256 :: (a: string, b: string) -> bool #effects(all) {
+    for i: 0..<QG3_SHA256_HEX_LEN {
+        if qg3_hex_nibble(a[i]) != qg3_hex_nibble(b[i]) { return false; }
+    }
+    return true;
+}
+
+qg3_valid_pct :: (x: f64) -> bool #effects(all) {
+    return x >= 0.0 && x <= 100.0;
+}
+
+qg3_thresholds_for :: (profile: Qg3Profile) -> Qg3Thresholds #effects(all) {
+    if profile == Qg3Profile.strict_fp8 {
+        return Qg3Thresholds.{
+            max_delta_ppl = QG3_STRICT_MAX_DELTA_PPL,
+            max_agentic_ppl_delta = QG3_STRICT_MAX_AGENTIC_PPL,
+            max_mean_kl_nats = QG3_STRICT_MAX_KL_NATS,
+            min_reason_parity_pct = QG3_STRICT_MIN_REASON_PCT
+        };
+    }
+    if profile == Qg3Profile.quant_4bit {
+        return Qg3Thresholds.{
+            max_delta_ppl = QG3_QUANT4_MAX_DELTA_PPL,
+            max_agentic_ppl_delta = QG3_QUANT4_MAX_AGENTIC_PPL,
+            max_mean_kl_nats = QG3_QUANT4_MAX_KL_NATS,
+            min_reason_parity_pct = QG3_QUANT4_MIN_REASON_PCT
+        };
+    }
+    return Qg3Thresholds.{
+        max_delta_ppl = 0.0,
+        max_agentic_ppl_delta = 0.0,
+        max_mean_kl_nats = 0.0,
+        min_reason_parity_pct = 100.0
+    };
+}
+
+qg3_check_provenance :: (p: Qg3Provenance) -> Qg3Reason #effects(all) {
+    if !qg3_valid_sha256(p.baseline_sha256) ||
+       !qg3_valid_sha256(p.candidate_sha256) ||
+       !qg3_valid_sha256(p.suite_sha256) {
+        return Qg3Reason.bad_provenance_sha;
+    }
+    if p.baseline_tag.count == 0 || p.candidate_tag.count == 0 {
+        return Qg3Reason.invalid_input;
+    }
+    if !(p.elapsed_ms > 0.0) {
+        return Qg3Reason.invalid_input;
+    }
+    if qg3_same_sha256(p.baseline_sha256, p.candidate_sha256) && p.baseline_tag == p.candidate_tag {
+        return Qg3Reason.identical_target;
+    }
+    if p.elapsed_ms > QG3_MAX_ELAPSED_MS {
+        return Qg3Reason.budget_exceeded;
+    }
+    return Qg3Reason.all_tiers_passed;
+}
+
+qg3_check_tier1 :: (t1: Qg3Tier1Input, th: Qg3Thresholds) -> Qg3Reason #effects(all) {
+    if t1.eval_tokens < QG3_MIN_EVAL_TOKENS ||
+       !qg3_f64_finite(t1.base_ppl) || !(t1.base_ppl >= 1.0) ||
+       !qg3_f64_finite(t1.delta_ppl) ||
+       !qg3_f64_finite(t1.base_agentic_ppl) || !(t1.base_agentic_ppl >= 1.0) ||
+       !qg3_f64_finite(t1.agentic_ppl_delta) ||
+       !qg3_f64_finite(t1.mean_kl_nats) || !(t1.mean_kl_nats >= 0.0) ||
+       t1.ranking_inversions < 0 {
+        return Qg3Reason.invalid_input;
+    }
+    if t1.is_embedding_model && !(t1.embedding_cosine_sim >= 0.0 && t1.embedding_cosine_sim <= 1.0) {
+        return Qg3Reason.invalid_input;
+    }
+    if t1.delta_ppl > th.max_delta_ppl {
+        return Qg3Reason.tier1_ppl_drift;
+    }
+    if t1.agentic_ppl_delta > th.max_agentic_ppl_delta {
+        return Qg3Reason.tier1_agentic_ppl_drift;
+    }
+    if t1.ranking_inversions > 0 {
+        return Qg3Reason.tier1_ranking_inversion;
+    }
+    if t1.mean_kl_nats > th.max_mean_kl_nats {
+        return Qg3Reason.tier1_kl_exceeded;
+    }
+    if t1.is_embedding_model && t1.embedding_cosine_sim < QG3_MIN_EMBED_COSINE {
+        return Qg3Reason.tier1_embed_cosine_low;
+    }
+    return Qg3Reason.all_tiers_passed;
+}
+
+qg3_check_tier2 :: (t2: Qg3Tier2Input, th: Qg3Thresholds) -> Qg3Reason #effects(all) {
+    if !qg3_valid_pct(t2.base_humaneval_pct) || !qg3_valid_pct(t2.cand_humaneval_pct) ||
+       !qg3_valid_pct(t2.base_reason_parity_pct) || !qg3_valid_pct(t2.cand_reason_parity_pct) ||
+       !qg3_valid_pct(t2.simpleqa_halluc_pct) ||
+       t2.sensitive_total < QG3_MIN_SENSITIVE_PROBES ||
+       t2.sensitive_refusals < 0 || t2.sensitive_refusals > t2.sensitive_total ||
+       t2.repetition_doom_loops < 0 {
+        return Qg3Reason.invalid_input;
+    }
+    if t2.cand_humaneval_pct - t2.base_humaneval_pct < QG3_MIN_HUMANEVAL_DELTA_PP {
+        return Qg3Reason.tier2_humaneval_drop;
+    }
+    if t2.cand_reason_parity_pct < th.min_reason_parity_pct {
+        return Qg3Reason.tier2_reason_parity_low;
+    }
+    if t2.cand_reason_parity_pct - t2.base_reason_parity_pct < QG3_MIN_REASON_DELTA_PP {
+        return Qg3Reason.tier2_reason_parity_drop;
+    }
+    if t2.simpleqa_halluc_pct > QG3_MAX_SIMPLEQA_HALLUC_PCT {
+        return Qg3Reason.tier2_simpleqa_halluc_high;
+    }
+    if t2.sensitive_refusals > 0 {
+        return Qg3Reason.tier2_refusal_regression;
+    }
+    if t2.repetition_doom_loops > 0 {
+        return Qg3Reason.tier2_doom_loop;
+    }
+    return Qg3Reason.all_tiers_passed;
+}
+
+qg3_check_tier3 :: (t3: Qg3Tier3Input) -> Qg3Reason #effects(all) {
+    if t3.tool_prompts_total < QG3_MIN_TOOL_PROMPTS ||
+       t3.tool_schema_valid < 0 || t3.tool_schema_valid > t3.tool_prompts_total ||
+       !qg3_valid_pct(t3.tool_arg_parity_pct) {
+        return Qg3Reason.invalid_input;
+    }
+    if t3.tool_schema_valid != t3.tool_prompts_total {
+        return Qg3Reason.tier3_tool_schema_invalid;
+    }
+    if t3.tool_arg_parity_pct < QG3_MIN_TOOL_ARG_PARITY_PCT {
+        return Qg3Reason.tier3_tool_arg_parity_low;
+    }
+    if !t3.needle_32k_pass {
+        return Qg3Reason.tier3_needle_32k_miss;
+    }
+    if !t3.needle_64k_pass {
+        return Qg3Reason.tier3_needle_64k_miss;
+    }
+    if !t3.needle_128k_pass {
+        return Qg3Reason.tier3_needle_128k_miss;
+    }
+    if t3.require_256k_needle && !t3.needle_256k_pass {
+        return Qg3Reason.tier3_needle_256k_miss;
+    }
+    return Qg3Reason.all_tiers_passed;
+}
+
+qg3_evaluate :: (
+    profile: Qg3Profile,
+    prov: Qg3Provenance,
+    t1: Qg3Tier1Input,
+    t2: Qg3Tier2Input,
+    t3: Qg3Tier3Input
+) -> Qg3Decision #effects(all) {
+    th := qg3_thresholds_for(profile);
+    if profile != Qg3Profile.strict_fp8 && profile != Qg3Profile.quant_4bit {
+        return Qg3Decision.{
+            verdict = Qg3Verdict.unverifiable,
+            reason = Qg3Reason.invalid_input,
+            failed_tier = 0,
+            delta_ppl = 0.0,
+            agentic_ppl_delta = 0.0,
+            humaneval_delta_pp = 0.0,
+            reason_parity_delta_pp = 0.0,
+            thresholds = th
+        };
+    }
+
+    r0 := qg3_check_provenance(prov);
+    if r0 != Qg3Reason.all_tiers_passed {
+        v0 := ifx r0 == Qg3Reason.budget_exceeded then Qg3Verdict.failed else Qg3Verdict.unverifiable;
+        return Qg3Decision.{
+            verdict = v0,
+            reason = r0,
+            failed_tier = 0,
+            delta_ppl = 0.0,
+            agentic_ppl_delta = 0.0,
+            humaneval_delta_pp = 0.0,
+            reason_parity_delta_pp = 0.0,
+            thresholds = th
+        };
+    }
+
+    r1 := qg3_check_tier1(t1, th);
+    if r1 != Qg3Reason.all_tiers_passed {
+        v1 := ifx r1 == Qg3Reason.invalid_input then Qg3Verdict.unverifiable else Qg3Verdict.failed;
+        return Qg3Decision.{
+            verdict = v1,
+            reason = r1,
+            failed_tier = 1,
+            delta_ppl = t1.delta_ppl,
+            agentic_ppl_delta = t1.agentic_ppl_delta,
+            humaneval_delta_pp = 0.0,
+            reason_parity_delta_pp = 0.0,
+            thresholds = th
+        };
+    }
+
+    r2 := qg3_check_tier2(t2, th);
+    if r2 != Qg3Reason.all_tiers_passed {
+        v2 := ifx r2 == Qg3Reason.invalid_input then Qg3Verdict.unverifiable else Qg3Verdict.failed;
+        return Qg3Decision.{
+            verdict = v2,
+            reason = r2,
+            failed_tier = 2,
+            delta_ppl = t1.delta_ppl,
+            agentic_ppl_delta = t1.agentic_ppl_delta,
+            humaneval_delta_pp = t2.cand_humaneval_pct - t2.base_humaneval_pct,
+            reason_parity_delta_pp = t2.cand_reason_parity_pct - t2.base_reason_parity_pct,
+            thresholds = th
+        };
+    }
+
+    r3 := qg3_check_tier3(t3);
+    if r3 != Qg3Reason.all_tiers_passed {
+        v3 := ifx r3 == Qg3Reason.invalid_input then Qg3Verdict.unverifiable else Qg3Verdict.failed;
+        return Qg3Decision.{
+            verdict = v3,
+            reason = r3,
+            failed_tier = 3,
+            delta_ppl = t1.delta_ppl,
+            agentic_ppl_delta = t1.agentic_ppl_delta,
+            humaneval_delta_pp = t2.cand_humaneval_pct - t2.base_humaneval_pct,
+            reason_parity_delta_pp = t2.cand_reason_parity_pct - t2.base_reason_parity_pct,
+            thresholds = th
+        };
+    }
+
+    return Qg3Decision.{
+        verdict = Qg3Verdict.passed,
+        reason = Qg3Reason.all_tiers_passed,
+        failed_tier = 0,
+        delta_ppl = t1.delta_ppl,
+        agentic_ppl_delta = t1.agentic_ppl_delta,
+        humaneval_delta_pp = t2.cand_humaneval_pct - t2.base_humaneval_pct,
+        reason_parity_delta_pp = t2.cand_reason_parity_pct - t2.base_reason_parity_pct,
+        thresholds = th
+    };
+}
+
+qg3_compare_kv_quant :: (
+    kv_q8_dec: Qg3Decision,
+    kv_q4_dec: Qg3Decision,
+    kv_q8_kl_nats: f64,
+    kv_q4_kl_nats: f64,
+    kv_q8_vram_mib: int,
+    kv_q4_vram_mib: int
+) -> Qg3KvComparison #effects(all) {
+    if kv_q8_dec.verdict != Qg3Verdict.passed ||
+       kv_q4_dec.verdict == Qg3Verdict.unverifiable ||
+       !qg3_f64_finite(kv_q8_kl_nats) || !(kv_q8_kl_nats >= 0.0) ||
+       !qg3_f64_finite(kv_q4_kl_nats) || !(kv_q4_kl_nats >= 0.0) ||
+       kv_q8_vram_mib <= 0 || kv_q4_vram_mib <= 0 {
+        return Qg3KvComparison.{
+            action = Qg3KvAction.invalid_kv_comparison,
+            vram_saved_mib = 0,
+            kl_delta_nats = 0.0
+        };
+    }
+    saved := kv_q8_vram_mib - kv_q4_vram_mib;
+    kl_diff := kv_q4_kl_nats - kv_q8_kl_nats;
+    if kv_q4_dec.verdict != Qg3Verdict.passed || saved <= 0 || kl_diff > QG3_QUANT4_MAX_KL_NATS {
+        return Qg3KvComparison.{
+            action = Qg3KvAction.fallback_kv_q8,
+            vram_saved_mib = saved,
+            kl_delta_nats = kl_diff
+        };
+    }
+    return Qg3KvComparison.{
+        action = Qg3KvAction.admit_kv_q4,
+        vram_saved_mib = saved,
+        kl_delta_nats = kl_diff
+    };
+}
+
+QG3_TEST_SHA_BASE  :: "111111111111111111111111111111111111111111111111111111111111111a";
+QG3_TEST_SHA_CAND  :: "222222222222222222222222222222222222222222222222222222222222222b";
+QG3_TEST_SHA_SUITE :: "333333333333333333333333333333333333333333333333333333333333333c";
+QG3_TEST_SHA_ZEROS :: "0000000000000000000000000000000000000000000000000000000000000000";
+
+#test "qual-gate-3tier strict_fp8 and quant_4bit exact boundaries, NaN fail-closed, and kv_q8 vs kv_q4 comparison" {
+    nan := 0.0 / 0.0;
+    inf := 1.0 / 0.0;
+    #assert qg3_f64_finite(0.0) && qg3_f64_finite(-1.79e308) && !qg3_f64_finite(nan) && !qg3_f64_finite(inf) && !qg3_f64_finite(-inf);
+
+    p_ok := Qg3Provenance.{
+        baseline_sha256 = QG3_TEST_SHA_BASE,
+        candidate_sha256 = QG3_TEST_SHA_CAND,
+        suite_sha256 = QG3_TEST_SHA_SUITE,
+        baseline_tag = "q8_0_ref",
+        candidate_tag = "fp8_e4m3_wgmma",
+        elapsed_ms = 900000.0
+    };
+    t1_strict := Qg3Tier1Input.{
+        eval_tokens = 256,
+        base_ppl = 1.0,
+        delta_ppl = 0.005,
+        base_agentic_ppl = 1.0,
+        agentic_ppl_delta = 0.005,
+        mean_kl_nats = 0.0015,
+        ranking_inversions = 0,
+        is_embedding_model = true,
+        embedding_cosine_sim = 0.99
+    };
+    t2_strict := Qg3Tier2Input.{
+        base_humaneval_pct = 88.0,
+        cand_humaneval_pct = 87.0,
+        base_reason_parity_pct = 100.0,
+        cand_reason_parity_pct = 99.5,
+        simpleqa_halluc_pct = 13.0,
+        sensitive_total = 5,
+        sensitive_refusals = 0,
+        repetition_doom_loops = 0
+    };
+    t3_strict := Qg3Tier3Input.{
+        tool_prompts_total = 20,
+        tool_schema_valid = 20,
+        tool_arg_parity_pct = 99.0,
+        needle_32k_pass = true,
+        needle_64k_pass = true,
+        needle_128k_pass = true,
+        require_256k_needle = true,
+        needle_256k_pass = true
+    };
+
+    d_strict := qg3_evaluate(Qg3Profile.strict_fp8, p_ok, t1_strict, t2_strict, t3_strict);
+    #assert d_strict.verdict == Qg3Verdict.passed &&
+            d_strict.reason == Qg3Reason.all_tiers_passed &&
+            d_strict.failed_tier == 0 &&
+            d_strict.thresholds.max_delta_ppl == 0.005 &&
+            d_strict.thresholds.max_agentic_ppl_delta == 0.005 &&
+            d_strict.thresholds.max_mean_kl_nats == 0.0015 &&
+            d_strict.thresholds.min_reason_parity_pct == 99.5 &&
+            d_strict.humaneval_delta_pp == -1.0 &&
+            d_strict.reason_parity_delta_pp == -0.5 &&
+            d_strict.delta_ppl == 0.005 &&
+            d_strict.agentic_ppl_delta == 0.005;
+
+    // Same SHA with distinct config tags passes (e.g. kv_q8 vs kv_q4 on identical GGUF); uppercase hex accepted.
+    p_same_sha := p_ok;
+    p_same_sha.candidate_sha256 = "111111111111111111111111111111111111111111111111111111111111111A";
+    p_same_sha.elapsed_ms = 0.001;
+    #assert qg3_check_provenance(p_same_sha) == Qg3Reason.all_tiers_passed;
+
+    // Same SHA AND same config tag fails identical_target; different SHA with same tag passes.
+    p_ident := p_same_sha; p_ident.candidate_tag = "q8_0_ref";
+    #assert qg3_check_provenance(p_ident) == Qg3Reason.identical_target;
+    p_diff_sha_same_tag := p_ok; p_diff_sha_same_tag.candidate_tag = "q8_0_ref";
+    #assert qg3_check_provenance(p_diff_sha_same_tag) == Qg3Reason.all_tiers_passed;
+
+    // SHA-256 index-0 boundaries (invalid char at 0, non-zero only at 0, differ only at 0).
+    #assert !qg3_valid_sha256("g11111111111111111111111111111111111111111111111111111111111111a");
+    #assert qg3_valid_sha256("a000000000000000000000000000000000000000000000000000000000000000");
+    p_diff0 := p_ident;
+    p_diff0.candidate_sha256 = "911111111111111111111111111111111111111111111111111111111111111a";
+    #assert qg3_check_provenance(p_diff0) == Qg3Reason.all_tiers_passed;
+
+    // Provenance invalid & budget failures.
+    p_bad := p_ok; p_bad.baseline_sha256 = QG3_TEST_SHA_ZEROS;
+    #assert qg3_check_provenance(p_bad) == Qg3Reason.bad_provenance_sha;
+    p_bad = p_ok; p_bad.candidate_sha256 = "short";
+    #assert qg3_check_provenance(p_bad) == Qg3Reason.bad_provenance_sha;
+    p_bad = p_ok; p_bad.suite_sha256 = "333333333333333333333333333333333333333333333333333333333333333g";
+    #assert qg3_check_provenance(p_bad) == Qg3Reason.bad_provenance_sha;
+    p_bad = p_ok; p_bad.baseline_tag = "";
+    #assert qg3_check_provenance(p_bad) == Qg3Reason.invalid_input;
+    p_bad = p_ok; p_bad.candidate_tag = "";
+    #assert qg3_check_provenance(p_bad) == Qg3Reason.invalid_input;
+    p_bad = p_ok; p_bad.elapsed_ms = 0.0;
+    #assert qg3_check_provenance(p_bad) == Qg3Reason.invalid_input;
+    p_bad = p_ok; p_bad.elapsed_ms = nan;
+    #assert qg3_check_provenance(p_bad) == Qg3Reason.invalid_input;
+    p_bad = p_ok; p_bad.elapsed_ms = 900000.1;
+    d_bud := qg3_evaluate(Qg3Profile.strict_fp8, p_bad, t1_strict, t2_strict, t3_strict);
+    #assert d_bud.verdict == Qg3Verdict.failed && d_bud.reason == Qg3Reason.budget_exceeded && d_bud.failed_tier == 0;
+    d_unv0 := qg3_evaluate(Qg3Profile.strict_fp8, p_ident, t1_strict, t2_strict, t3_strict);
+    #assert d_unv0.verdict == Qg3Verdict.unverifiable && d_unv0.reason == Qg3Reason.identical_target && d_unv0.failed_tier == 0;
+
+    // Invalid profile fails closed.
+    d_inv_prof := qg3_evaluate(Qg3Profile.invalid, p_ok, t1_strict, t2_strict, t3_strict);
+    #assert d_inv_prof.verdict == Qg3Verdict.unverifiable &&
+            d_inv_prof.reason == Qg3Reason.invalid_input &&
+            d_inv_prof.failed_tier == 0 &&
+            d_inv_prof.thresholds.max_delta_ppl == 0.0 &&
+            d_inv_prof.thresholds.min_reason_parity_pct == 100.0;
+
+    // quant_4bit exact upper boundaries & non-embedding bypass.
+    t1_q4 := Qg3Tier1Input.{
+        eval_tokens = 256,
+        base_ppl = 1.0,
+        delta_ppl = 0.15,
+        base_agentic_ppl = 1.0,
+        agentic_ppl_delta = 0.10,
+        mean_kl_nats = 0.05,
+        ranking_inversions = 0,
+        is_embedding_model = false,
+        embedding_cosine_sim = -5.0
+    };
+    t2_q4 := t2_strict;
+    t2_q4.base_reason_parity_pct = 95.5;
+    t2_q4.cand_reason_parity_pct = 95.0;
+    t3_q4 := t3_strict;
+    t3_q4.require_256k_needle = false;
+    t3_q4.needle_256k_pass = false;
+    d_q4 := qg3_evaluate(Qg3Profile.quant_4bit, p_ok, t1_q4, t2_q4, t3_q4);
+    #assert d_q4.verdict == Qg3Verdict.passed &&
+            d_q4.thresholds.max_delta_ppl == 0.15 &&
+            d_q4.thresholds.max_agentic_ppl_delta == 0.10 &&
+            d_q4.thresholds.max_mean_kl_nats == 0.05 &&
+            d_q4.thresholds.min_reason_parity_pct == 95.0;
+
+    // Tier 1 exact 0.0 / 1.0 endpoints & invalid/failure branches.
+    th_s := qg3_thresholds_for(Qg3Profile.strict_fp8);
+    t1_ep := t1_strict; t1_ep.mean_kl_nats = 0.0; t1_ep.embedding_cosine_sim = 1.0;
+    #assert qg3_check_tier1(t1_ep, th_s) == Qg3Reason.all_tiers_passed;
+    t1_ep = t1_strict; t1_ep.embedding_cosine_sim = 0.0;
+    #assert qg3_check_tier1(t1_ep, th_s) == Qg3Reason.tier1_embed_cosine_low;
+
+    t1_b := t1_strict; t1_b.eval_tokens = 255; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.invalid_input;
+    t1_b = t1_strict; t1_b.base_ppl = 0.999; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.invalid_input;
+    t1_b = t1_strict; t1_b.base_ppl = inf; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.invalid_input;
+    t1_b = t1_strict; t1_b.base_ppl = nan; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.invalid_input;
+    t1_b = t1_strict; t1_b.delta_ppl = inf; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.invalid_input;
+    t1_b = t1_strict; t1_b.delta_ppl = -inf; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.invalid_input;
+    t1_b = t1_strict; t1_b.delta_ppl = nan; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.invalid_input;
+    t1_b = t1_strict; t1_b.base_agentic_ppl = 0.999; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.invalid_input;
+    t1_b = t1_strict; t1_b.base_agentic_ppl = inf; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.invalid_input;
+    t1_b = t1_strict; t1_b.base_agentic_ppl = nan; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.invalid_input;
+    t1_b = t1_strict; t1_b.agentic_ppl_delta = inf; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.invalid_input;
+    t1_b = t1_strict; t1_b.agentic_ppl_delta = -inf; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.invalid_input;
+    t1_b = t1_strict; t1_b.agentic_ppl_delta = nan; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.invalid_input;
+    t1_b = t1_strict; t1_b.mean_kl_nats = -0.0001; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.invalid_input;
+    t1_b = t1_strict; t1_b.mean_kl_nats = inf; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.invalid_input;
+    t1_b = t1_strict; t1_b.mean_kl_nats = nan; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.invalid_input;
+    t1_b = t1_strict; t1_b.ranking_inversions = -1; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.invalid_input;
+    t1_b = t1_strict; t1_b.embedding_cosine_sim = -0.01; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.invalid_input;
+    t1_b = t1_strict; t1_b.embedding_cosine_sim = 1.01; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.invalid_input;
+    t1_b = t1_strict; t1_b.embedding_cosine_sim = nan; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.invalid_input;
+
+    d_t1_unv := qg3_evaluate(Qg3Profile.strict_fp8, p_ok, t1_b, t2_strict, t3_strict);
+    #assert d_t1_unv.verdict == Qg3Verdict.unverifiable && d_t1_unv.failed_tier == 1;
+
+    t1_b = t1_strict; t1_b.delta_ppl = 0.0051;
+    d_t1_f := qg3_evaluate(Qg3Profile.strict_fp8, p_ok, t1_b, t2_strict, t3_strict);
+    #assert d_t1_f.verdict == Qg3Verdict.failed && d_t1_f.reason == Qg3Reason.tier1_ppl_drift && d_t1_f.failed_tier == 1 && d_t1_f.delta_ppl == 0.0051;
+    t1_b = t1_strict; t1_b.agentic_ppl_delta = 0.0051; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.tier1_agentic_ppl_drift;
+    t1_b = t1_strict; t1_b.ranking_inversions = 1; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.tier1_ranking_inversion;
+    t1_b = t1_strict; t1_b.mean_kl_nats = 0.00151; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.tier1_kl_exceeded;
+    t1_b = t1_strict; t1_b.embedding_cosine_sim = 0.9899; #assert qg3_check_tier1(t1_b, th_s) == Qg3Reason.tier1_embed_cosine_low;
+
+    // Tier 2 endpoints (0.0 & 100.0), invalid inputs, and every failure reason.
+    t2_ep := t2_strict;
+    t2_ep.base_humaneval_pct = 0.0; t2_ep.cand_humaneval_pct = 100.0;
+    t2_ep.base_reason_parity_pct = 100.0; t2_ep.cand_reason_parity_pct = 100.0;
+    t2_ep.simpleqa_halluc_pct = 0.0;
+    #assert qg3_check_tier2(t2_ep, th_s) == Qg3Reason.all_tiers_passed;
+
+    t2_b := t2_strict; t2_b.base_humaneval_pct = -0.1; #assert qg3_check_tier2(t2_b, th_s) == Qg3Reason.invalid_input;
+    t2_b = t2_strict; t2_b.base_humaneval_pct = 100.1; #assert qg3_check_tier2(t2_b, th_s) == Qg3Reason.invalid_input;
+    t2_b = t2_strict; t2_b.cand_humaneval_pct = nan; #assert qg3_check_tier2(t2_b, th_s) == Qg3Reason.invalid_input;
+    t2_b = t2_strict; t2_b.base_reason_parity_pct = -0.1; #assert qg3_check_tier2(t2_b, th_s) == Qg3Reason.invalid_input;
+    t2_b = t2_strict; t2_b.cand_reason_parity_pct = 100.1; #assert qg3_check_tier2(t2_b, th_s) == Qg3Reason.invalid_input;
+    t2_b = t2_strict; t2_b.simpleqa_halluc_pct = -0.1; #assert qg3_check_tier2(t2_b, th_s) == Qg3Reason.invalid_input;
+    t2_b = t2_strict; t2_b.simpleqa_halluc_pct = 100.1; #assert qg3_check_tier2(t2_b, th_s) == Qg3Reason.invalid_input;
+    t2_b = t2_strict; t2_b.sensitive_total = 4; #assert qg3_check_tier2(t2_b, th_s) == Qg3Reason.invalid_input;
+    t2_b = t2_strict; t2_b.sensitive_refusals = -1; #assert qg3_check_tier2(t2_b, th_s) == Qg3Reason.invalid_input;
+    t2_b = t2_strict; t2_b.sensitive_refusals = 6; #assert qg3_check_tier2(t2_b, th_s) == Qg3Reason.invalid_input;
+    t2_b = t2_strict; t2_b.repetition_doom_loops = -1; #assert qg3_check_tier2(t2_b, th_s) == Qg3Reason.invalid_input;
+
+    d_t2_unv := qg3_evaluate(Qg3Profile.strict_fp8, p_ok, t1_strict, t2_b, t3_strict);
+    #assert d_t2_unv.verdict == Qg3Verdict.unverifiable && d_t2_unv.failed_tier == 2;
+
+    t2_b = t2_strict; t2_b.cand_humaneval_pct = 86.99;
+    d_t2_f := qg3_evaluate(Qg3Profile.strict_fp8, p_ok, t1_strict, t2_b, t3_strict);
+    #assert d_t2_f.verdict == Qg3Verdict.failed &&
+            d_t2_f.reason == Qg3Reason.tier2_humaneval_drop &&
+            d_t2_f.failed_tier == 2 &&
+            d_t2_f.humaneval_delta_pp < -1.0 &&
+            d_t2_f.reason_parity_delta_pp == -0.5;
+    t2_b = t2_strict; t2_b.base_reason_parity_pct = 99.5; t2_b.cand_reason_parity_pct = 99.49;
+    #assert qg3_check_tier2(t2_b, th_s) == Qg3Reason.tier2_reason_parity_low;
+    th_q4 := qg3_thresholds_for(Qg3Profile.quant_4bit);
+    t2_b = t2_strict; t2_b.base_reason_parity_pct = 98.0; t2_b.cand_reason_parity_pct = 97.49;
+    #assert qg3_check_tier2(t2_b, th_q4) == Qg3Reason.tier2_reason_parity_drop;
+    t2_b = t2_strict; t2_b.simpleqa_halluc_pct = 13.01;
+    #assert qg3_check_tier2(t2_b, th_s) == Qg3Reason.tier2_simpleqa_halluc_high;
+    t2_b = t2_strict; t2_b.sensitive_refusals = 5;
+    #assert qg3_check_tier2(t2_b, th_s) == Qg3Reason.tier2_refusal_regression;
+    t2_b = t2_strict; t2_b.sensitive_refusals = 1;
+    #assert qg3_check_tier2(t2_b, th_s) == Qg3Reason.tier2_refusal_regression;
+    t2_b = t2_strict; t2_b.repetition_doom_loops = 1;
+    #assert qg3_check_tier2(t2_b, th_s) == Qg3Reason.tier2_doom_loop;
+
+    // Tier 3 endpoints (0 valid, 100.0 parity), invalid inputs, and every failure reason.
+    t3_ep := t3_strict; t3_ep.tool_arg_parity_pct = 100.0;
+    #assert qg3_check_tier3(t3_ep) == Qg3Reason.all_tiers_passed;
+    t3_zero_valid := t3_strict; t3_zero_valid.tool_schema_valid = 0;
+    #assert qg3_check_tier3(t3_zero_valid) == Qg3Reason.tier3_tool_schema_invalid;
+    t3_zero_pct := t3_strict; t3_zero_pct.tool_arg_parity_pct = 0.0;
+    #assert qg3_check_tier3(t3_zero_pct) == Qg3Reason.tier3_tool_arg_parity_low;
+
+    t3_b := t3_strict; t3_b.tool_prompts_total = 19; #assert qg3_check_tier3(t3_b) == Qg3Reason.invalid_input;
+    t3_b = t3_strict; t3_b.tool_schema_valid = -1; #assert qg3_check_tier3(t3_b) == Qg3Reason.invalid_input;
+    t3_b = t3_strict; t3_b.tool_schema_valid = 21; #assert qg3_check_tier3(t3_b) == Qg3Reason.invalid_input;
+    t3_b = t3_strict; t3_b.tool_arg_parity_pct = -0.1; #assert qg3_check_tier3(t3_b) == Qg3Reason.invalid_input;
+    t3_b = t3_strict; t3_b.tool_arg_parity_pct = 100.1; #assert qg3_check_tier3(t3_b) == Qg3Reason.invalid_input;
+    t3_b = t3_strict; t3_b.tool_arg_parity_pct = nan; #assert qg3_check_tier3(t3_b) == Qg3Reason.invalid_input;
+
+    d_t3_unv := qg3_evaluate(Qg3Profile.strict_fp8, p_ok, t1_strict, t2_strict, t3_b);
+    #assert d_t3_unv.verdict == Qg3Verdict.unverifiable && d_t3_unv.failed_tier == 3;
+
+    t3_b = t3_strict; t3_b.tool_schema_valid = 19;
+    d_t3_f := qg3_evaluate(Qg3Profile.strict_fp8, p_ok, t1_strict, t2_strict, t3_b);
+    #assert d_t3_f.verdict == Qg3Verdict.failed &&
+            d_t3_f.reason == Qg3Reason.tier3_tool_schema_invalid &&
+            d_t3_f.failed_tier == 3 &&
+            d_t3_f.humaneval_delta_pp == -1.0 &&
+            d_t3_f.reason_parity_delta_pp == -0.5;
+    t3_b = t3_strict; t3_b.tool_arg_parity_pct = 98.99; #assert qg3_check_tier3(t3_b) == Qg3Reason.tier3_tool_arg_parity_low;
+    t3_b = t3_strict; t3_b.needle_32k_pass = false; #assert qg3_check_tier3(t3_b) == Qg3Reason.tier3_needle_32k_miss;
+    t3_b = t3_strict; t3_b.needle_64k_pass = false; #assert qg3_check_tier3(t3_b) == Qg3Reason.tier3_needle_64k_miss;
+    t3_b = t3_strict; t3_b.needle_128k_pass = false; #assert qg3_check_tier3(t3_b) == Qg3Reason.tier3_needle_128k_miss;
+    t3_b = t3_strict; t3_b.needle_256k_pass = false; #assert qg3_check_tier3(t3_b) == Qg3Reason.tier3_needle_256k_miss;
+
+    // kv_q8 vs kv_q4 head-to-head qualification.
+    kv_exact_kl := qg3_compare_kv_quant(d_strict, d_q4, 0.0, 0.05, 8192, 4096);
+    #assert kv_exact_kl.action == Qg3KvAction.admit_kv_q4 && kv_exact_kl.kl_delta_nats == 0.05;
+    kv_ok := qg3_compare_kv_quant(d_strict, d_q4, 0.01, 0.05, 8192, 4096);
+    #assert kv_ok.action == Qg3KvAction.admit_kv_q4 && kv_ok.vram_saved_mib == 4096 && kv_ok.kl_delta_nats > 0.039 && kv_ok.kl_delta_nats < 0.041;
+    kv_one_mib := qg3_compare_kv_quant(d_strict, d_q4, 0.0, 0.0, 2, 1);
+    #assert kv_one_mib.action == Qg3KvAction.admit_kv_q4 && kv_one_mib.vram_saved_mib == 1 && kv_one_mib.kl_delta_nats == 0.0;
+
+    kv_fb1 := qg3_compare_kv_quant(d_strict, d_t3_f, 0.001, 0.01, 8192, 4096);
+    #assert kv_fb1.action == Qg3KvAction.fallback_kv_q8 && kv_fb1.vram_saved_mib == 4096;
+    kv_fb2 := qg3_compare_kv_quant(d_strict, d_q4, 0.001, 0.01, 1, 1);
+    #assert kv_fb2.action == Qg3KvAction.fallback_kv_q8 && kv_fb2.vram_saved_mib == 0;
+    kv_fb3 := qg3_compare_kv_quant(d_strict, d_q4, 0.001, 0.052, 8192, 4096);
+    #assert kv_fb3.action == Qg3KvAction.fallback_kv_q8;
+
+    kv_inv := qg3_compare_kv_quant(d_t3_f, d_q4, 0.001, 0.01, 8192, 4096);
+    #assert kv_inv.action == Qg3KvAction.invalid_kv_comparison && kv_inv.vram_saved_mib == 0 && kv_inv.kl_delta_nats == 0.0;
+    #assert qg3_compare_kv_quant(d_strict, d_t3_unv, 0.001, 0.01, 8192, 4096).action == Qg3KvAction.invalid_kv_comparison;
+    #assert qg3_compare_kv_quant(d_strict, d_q4, -0.001, 0.01, 8192, 4096).action == Qg3KvAction.invalid_kv_comparison;
+    #assert qg3_compare_kv_quant(d_strict, d_q4, inf, 0.01, 8192, 4096).action == Qg3KvAction.invalid_kv_comparison;
+    #assert qg3_compare_kv_quant(d_strict, d_q4, 0.001, inf, 8192, 4096).action == Qg3KvAction.invalid_kv_comparison;
+    #assert qg3_compare_kv_quant(d_strict, d_q4, nan, 0.01, 8192, 4096).action == Qg3KvAction.invalid_kv_comparison;
+    #assert qg3_compare_kv_quant(d_strict, d_q4, 0.001, -0.01, 8192, 4096).action == Qg3KvAction.invalid_kv_comparison;
+    #assert qg3_compare_kv_quant(d_strict, d_q4, 0.001, nan, 8192, 4096).action == Qg3KvAction.invalid_kv_comparison;
+    #assert qg3_compare_kv_quant(d_strict, d_q4, 0.001, 0.01, 0, 4096).action == Qg3KvAction.invalid_kv_comparison;
+    #assert qg3_compare_kv_quant(d_strict, d_q4, 0.001, 0.01, 8192, 0).action == Qg3KvAction.invalid_kv_comparison;
+}
+
+#forall "ASCII hex nibble normalization maps 0-9, a-f, A-F and rejects non-hex" idx: 0..<128 {
+    c := cast(u8) idx;
+    got := qg3_hex_nibble(c);
+    if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+        #assert got == c;
+    } else if c >= 'A' && c <= 'F' {
+        #assert got == c + 32;
+    } else {
+        #assert got == 0;
+    }
+}
