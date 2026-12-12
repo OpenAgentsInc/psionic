@@ -1,0 +1,1285 @@
+// Physics-gated Mode S2 Hybrid Stage/Expert Split & Mode S3 WAN `mesh-moa`
+// Authority Policy (`OO-11` / `OpenAgentsInc/psionic#1242`).
+//
+// Enforces:
+//   1. Mode S2 (`dense_split` & `sparse_expert`) link-RTT & model-size physics:
+//      - `n_stages in [2, 8]`, strictly contiguous layers covering `[0, total_layers)`.
+//      - `model_params_b >= 70` OR `vram_required_bytes > single_node_vram_bytes`
+//        (smaller models that fit on one node stay on Mode S1 whole-request).
+//      - Max inter-stage hop RTT `< 15 ms` for `P0` interactive, `< 80 ms` for
+//        `P1`/`P2` batch; `>= 80 ms` refuses split fail-closed (`HSM_REFUSE_HIGH_RTT_USE_MOA`).
+//      - Uniform `stage_at_level[i] >= req_min_at_level` and `@private` allowlist
+//        across every stage `0..n_stages-1` (zero mid-pipeline trust downgrade).
+//      - Downstream-first stage readiness + monotone `topology_gen` fencing (Ch 190).
+//   2. Hybrid GDN+QSA stage boundary wire contract & Ch 186 Law 1 exactness:
+//      - Keeps O(1) recurrent GDN states 100% stage-local; transmits only typed
+//        `(topology_gen, req_id, seq_pos, residual[T,D], shared_kv_sideband)` frames
+//        with FNV-1a integrity + Ch 190 generation fencing.
+//      - Emits SHA-256 per-stage Ch 195 `PkReceipt`-compatible digests with
+//        `(weight_bytes, kv_bytes)` for `c93b2e1d` N-leg settlement.
+//   3. Mode S3 WAN `mesh-moa` deterministic consensus arbiter (`hsm_arbitrate_moa`):
+//      - Short-circuits when `>= floor(N/2)+1` candidates agree and pass deterministic
+//        verification (`exec_exact_ok` + `tool_schema_valid`), breaking ties by XP;
+//        otherwise escalates to hedged top-2 reducer targets.
+#load "../ergo/stage-wire.coax";
+#load "../stage-plan.coax";
+#load "../stage-life.coax";
+#load "@coax/crypto/sha256.coax";
+#authority;
+
+HSM_STAGES_MIN :: 2;
+HSM_STAGES_MAX :: 8;
+HSM_P0_MAX_RTT_MS :: 15;
+HSM_BATCH_MAX_RTT_MS :: 80;
+HSM_MIN_SPLIT_PARAMS_B :: 70;
+HSM_TIER_OPEN :: 1;
+HSM_TIER_TEE_GPU :: 4;
+
+HSM_SPLIT_DENSE :: 1;
+HSM_SPLIT_SPARSE_EXPERT :: 2;
+
+HSM_PRIO_P0_INTERACTIVE :: 0;
+HSM_PRIO_P1_SPILLOVER :: 1;
+HSM_PRIO_P2_BATCH :: 2;
+HSM_PRIO_P3_OFFLINE :: 3;
+
+// Split topology admission verdicts (fail-closed)
+HSM_ADMIT_OK :: 0;
+HSM_REFUSE_BAD_INPUT :: 1;
+HSM_REFUSE_BAD_STAGES :: 2;
+HSM_REFUSE_BAD_LAYERS :: 3;
+HSM_REFUSE_FITS_SINGLE_NODE :: 4;
+HSM_REFUSE_HIGH_RTT_USE_MOA :: 5;
+HSM_REFUSE_P0_RTT_EXCEEDED :: 6;
+HSM_REFUSE_UNVERIFIED_STAGE :: 7;
+HSM_REFUSE_PRIVATE_SCOPE :: 8;
+HSM_REFUSE_TIER_DOWNGRADE :: 9;
+HSM_REFUSE_STAGE_NOT_READY :: 10;
+HSM_REFUSE_STALE_TOPOLOGY_GEN :: 11;
+HSM_REFUSE_PRIORITY :: 12;
+
+// Hybrid GDN+QSA boundary wire protocol (`HSM1`, fixed 48-byte LE header + payload + 4-byte FNV-1a)
+HSM_FRAME_MAGIC :: cast(u32) 0x314d5348; // "HSM1" little-endian
+HSM_FRAME_VERSION :: cast(u32) 1;
+HSM_FRAME_HEAD_BYTES :: 48;
+HSM_FRAME_TAIL_BYTES :: 4;
+HSM_FRAME_ROWS_MAX :: 64;
+HSM_FRAME_DIM_MAX :: 8192;
+
+HSM_FRAME_OK :: 0;
+HSM_FRAME_TRUNCATED :: 1;
+HSM_FRAME_BAD_MAGIC :: 2;
+HSM_FRAME_BAD_VERSION :: 3;
+HSM_FRAME_STALE_GEN :: 4;
+HSM_FRAME_AHEAD_GEN :: 5;
+HSM_FRAME_BAD_STAGE :: 6;
+HSM_FRAME_BAD_POS :: 7;
+HSM_FRAME_BAD_GEOMETRY :: 8;
+HSM_FRAME_BAD_CHECKSUM :: 9;
+HSM_FRAME_CAPACITY :: 10;
+
+// Synthetic Hybrid GDN+QSA model geometry for Ch 186 Law 1 2-stage split exactness
+HSM_HYBRID_LAYERS :: 4;
+HSM_HYBRID_HIDDEN :: 8;
+HSM_HYBRID_KV_DIM :: 4;
+HSM_HYBRID_VOCAB :: 64;
+HSM_HYBRID_MAX_POS :: 64;
+HSM_HYBRID_CONV_TAPS :: 3;
+
+// Mode S3 WAN `mesh-moa` deterministic arbiter verdicts
+HSM_MOA_MIN_CANDIDATES :: 2;
+HSM_MOA_MAX_CANDIDATES :: 8;
+HSM_MOA_BAD_INPUT :: 0;
+HSM_MOA_SHORT_CIRCUIT_WINNER :: 1;
+HSM_MOA_ESCALATE_REDUCER :: 2;
+HSM_MOA_REFUSE_NO_VALID :: 3;
+
+HsmTopology :: struct {
+  split_mode: int;
+  priority: int;
+  n_stages: int;
+  total_layers: int;
+  model_params_b: int;
+  vram_required_bytes: int;
+  single_node_vram_bytes: int;
+  max_hop_rtt_ms: int;
+  prev_topology_gen: int;
+  topology_gen: int;
+  req_is_private: bool;
+  req_min_at_level: int;
+  layer_start: [8] int;
+  layer_end: [8] int;
+  stage_verified: [8] bool;
+  stage_private_allowlisted: [8] bool;
+  stage_at_level: [8] int;
+  stage_ready: [8] bool;
+}
+
+HsmFrameHeader :: struct {
+  status: int;
+  topology_gen: u32;
+  req_id: u64;
+  seq_pos: int;
+  stage_from: int;
+  stage_to: int;
+  layer_next: int;
+  rows: int;
+  hidden_dim: int;
+  kv_dim: int;
+  payload_bytes: int;
+}
+
+HsmStageReceipt :: struct {
+  valid: bool;
+  stage_idx: int;
+  topology_gen: int;
+  req_id: u64;
+  seq_pos: int;
+  weight_bytes: int;
+  kv_bytes: int;
+  input_sha256: [32] u8;
+  output_sha256: [32] u8;
+}
+
+HsmMoaDecision :: struct {
+  verdict: int;
+  quorum: int;
+  winner_idx: int;
+  agree_count: int;
+  reducer_primary_idx: int;
+  reducer_hedge_idx: int;
+}
+
+// ---- Checks first (Ch 186 / Ch 190 / Ch 195 / Mode S2 & Mode S3) ----
+
+hsm_make_valid_topology :: () -> HsmTopology #effects(all) {
+  t := HsmTopology.{
+    split_mode = HSM_SPLIT_DENSE,
+    priority = HSM_PRIO_P0_INTERACTIVE,
+    n_stages = 2,
+    total_layers = 64,
+    model_params_b = 70,
+    vram_required_bytes = 40_000_000_000,
+    single_node_vram_bytes = 24_000_000_000,
+    max_hop_rtt_ms = 6,
+    prev_topology_gen = 1,
+    topology_gen = 2,
+    req_is_private = false,
+    req_min_at_level = 2
+  };
+  t.layer_end[0] = 32;
+  t.layer_start[1] = 32; t.layer_end[1] = 64;
+  t.stage_verified[0] = true; t.stage_verified[1] = true;
+  t.stage_private_allowlisted[0] = true; t.stage_private_allowlisted[1] = true;
+  t.stage_at_level[0] = 3; t.stage_at_level[1] = 3;
+  t.stage_ready[0] = true; t.stage_ready[1] = true;
+  return t;
+}
+
+#test "Mode S2 physics gate: RTT ceilings, model size, contiguity, uniform tier, @private, readiness, fencing" {
+  base := hsm_make_valid_topology();
+  #assert base.split_mode == HSM_SPLIT_DENSE && base.priority == HSM_PRIO_P0_INTERACTIVE && base.n_stages == 2;
+  #assert base.total_layers == 64 && base.model_params_b == 70 && base.vram_required_bytes == 40_000_000_000;
+  #assert base.single_node_vram_bytes == 24_000_000_000 && base.max_hop_rtt_ms == 6 && base.prev_topology_gen == 1;
+  #assert base.topology_gen == 2 && !base.req_is_private && base.req_min_at_level == 2;
+  #assert base.layer_start[0] == 0 && base.layer_end[0] == 32 && base.layer_start[1] == 32 && base.layer_end[1] == 64;
+  #assert base.stage_at_level[0] == 3 && base.stage_at_level[1] == 3;
+  #assert hsm_admit_split_topology(base) == HSM_ADMIT_OK;
+  #assert hsm_admit_name(HSM_ADMIT_OK) == "ALLOW";
+  #assert hsm_admit_name(HSM_REFUSE_BAD_INPUT) == "HSM_REFUSE_BAD_INPUT";
+  #assert hsm_admit_name(HSM_REFUSE_BAD_STAGES) == "HSM_REFUSE_BAD_STAGES";
+  #assert hsm_admit_name(HSM_REFUSE_BAD_LAYERS) == "HSM_REFUSE_BAD_LAYERS";
+  #assert hsm_admit_name(HSM_REFUSE_FITS_SINGLE_NODE) == "HSM_REFUSE_FITS_SINGLE_NODE";
+  #assert hsm_admit_name(HSM_REFUSE_HIGH_RTT_USE_MOA) == "HSM_REFUSE_HIGH_RTT_USE_MOA";
+  #assert hsm_admit_name(HSM_REFUSE_P0_RTT_EXCEEDED) == "HSM_REFUSE_P0_RTT_EXCEEDED";
+  #assert hsm_admit_name(HSM_REFUSE_UNVERIFIED_STAGE) == "HSM_REFUSE_UNVERIFIED_STAGE";
+  #assert hsm_admit_name(HSM_REFUSE_PRIVATE_SCOPE) == "HSM_REFUSE_PRIVATE_SCOPE";
+  #assert hsm_admit_name(HSM_REFUSE_TIER_DOWNGRADE) == "HSM_REFUSE_TIER_DOWNGRADE";
+  #assert hsm_admit_name(HSM_REFUSE_STAGE_NOT_READY) == "HSM_REFUSE_STAGE_NOT_READY";
+  #assert hsm_admit_name(HSM_REFUSE_STALE_TOPOLOGY_GEN) == "HSM_REFUSE_STALE_TOPOLOGY_GEN";
+  #assert hsm_admit_name(HSM_REFUSE_PRIORITY) == "HSM_REFUSE_PRIORITY";
+  #assert hsm_admit_name(99) == "HSM_REFUSE_UNKNOWN";
+
+  // Sparse expert mode and P1/P2 batch boundaries
+  sp := base; sp.split_mode = HSM_SPLIT_SPARSE_EXPERT; sp.priority = HSM_PRIO_P1_SPILLOVER; sp.max_hop_rtt_ms = 79;
+  #assert hsm_admit_split_topology(sp) == HSM_ADMIT_OK;
+  sp.priority = HSM_PRIO_P2_BATCH;
+  #assert hsm_admit_split_topology(sp) == HSM_ADMIT_OK;
+  // 80 ms refuses fail-closed for all priorities (use Mode S3 mesh-moa!)
+  sp.max_hop_rtt_ms = 80;
+  #assert hsm_admit_split_topology(sp) == HSM_REFUSE_HIGH_RTT_USE_MOA;
+  p0_wan := base; p0_wan.max_hop_rtt_ms = 150;
+  #assert hsm_admit_split_topology(p0_wan) == HSM_REFUSE_HIGH_RTT_USE_MOA;
+
+  // P0 interactive strict < 15 ms boundary (14 ok, 15 refused)
+  p0_edge := base; p0_edge.max_hop_rtt_ms = 14;
+  #assert hsm_admit_split_topology(p0_edge) == HSM_ADMIT_OK;
+  p0_edge.max_hop_rtt_ms = 15;
+  #assert hsm_admit_split_topology(p0_edge) == HSM_REFUSE_P0_RTT_EXCEEDED;
+  p0_edge.max_hop_rtt_ms = 0;
+  #assert hsm_admit_split_topology(p0_edge) == HSM_ADMIT_OK;
+  p0_edge.max_hop_rtt_ms = -1;
+  #assert hsm_admit_split_topology(p0_edge) == HSM_REFUSE_BAD_INPUT;
+
+  // Model size & VRAM gate: < 70B fits on 1 node -> refuse; < 70B exceeding 1 node VRAM -> ok; >= 70B -> ok
+  small := base; small.model_params_b = 35; small.vram_required_bytes = 24_000_000_000; small.single_node_vram_bytes = 24_000_000_000;
+  #assert hsm_admit_split_topology(small) == HSM_REFUSE_FITS_SINGLE_NODE;
+  small.vram_required_bytes = 24_000_000_001;
+  #assert hsm_admit_split_topology(small) == HSM_ADMIT_OK;
+  // Exact 1-unit positive boundaries for model_params_b, vram_required_bytes, single_node_vram_bytes, and min_at_level=1
+  min_b := base; min_b.model_params_b = 1; min_b.vram_required_bytes = 2; min_b.single_node_vram_bytes = 1;
+  min_b.req_min_at_level = HSM_TIER_OPEN; min_b.stage_at_level[0] = HSM_TIER_OPEN; min_b.stage_at_level[1] = HSM_TIER_OPEN;
+  #assert hsm_admit_split_topology(min_b) == HSM_ADMIT_OK;
+  min_v := base; min_v.model_params_b = 70; min_v.vram_required_bytes = 1; min_v.single_node_vram_bytes = 1;
+  #assert hsm_admit_split_topology(min_v) == HSM_ADMIT_OK;
+  big_fits := base; big_fits.model_params_b = 70; big_fits.vram_required_bytes = 20_000_000_000; big_fits.single_node_vram_bytes = 48_000_000_000;
+  #assert hsm_admit_split_topology(big_fits) == HSM_ADMIT_OK;
+
+  // Bad mode / priority / invalid numbers
+  bad := base; bad.split_mode = 0; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_BAD_INPUT;
+  bad = base; bad.split_mode = 3; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_BAD_INPUT;
+  bad = base; bad.priority = HSM_PRIO_P3_OFFLINE; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_PRIORITY;
+  bad = base; bad.priority = -1; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_PRIORITY;
+  bad = base; bad.model_params_b = 0; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_BAD_INPUT;
+  bad = base; bad.vram_required_bytes = 0; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_BAD_INPUT;
+  bad = base; bad.single_node_vram_bytes = 0; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_BAD_INPUT;
+  bad = base; bad.req_min_at_level = 0; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_BAD_INPUT;
+  bad = base; bad.req_min_at_level = 5; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_BAD_INPUT;
+
+  // Stage bounds: [2, 8]
+  bad = base; bad.n_stages = 1; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_BAD_STAGES;
+  bad = base; bad.n_stages = 9; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_BAD_STAGES;
+  eight := base; eight.n_stages = 8; eight.total_layers = 64;
+  for s: 0..<8 {
+    eight.layer_start[s] = s * 8;
+    eight.layer_end[s] = (s + 1) * 8;
+    eight.stage_verified[s] = true;
+    eight.stage_private_allowlisted[s] = true;
+    eight.stage_at_level[s] = 4;
+    eight.stage_ready[s] = true;
+  }
+  #assert hsm_admit_split_topology(eight) == HSM_ADMIT_OK;
+
+  // Layer contiguity: bad total, exact min total == n_stages, non-zero start, empty stage, gap, overlap, short end
+  bad = base; bad.total_layers = 1; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_BAD_LAYERS;
+  bad = base; bad.total_layers = STG_LAYERS_MAX + 1; bad.layer_end[1] = STG_LAYERS_MAX + 1; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_BAD_LAYERS;
+  min_l := base; min_l.total_layers = 2; min_l.layer_start[0] = 0; min_l.layer_end[0] = 1; min_l.layer_start[1] = 1; min_l.layer_end[1] = 2;
+  #assert hsm_admit_split_topology(min_l) == HSM_ADMIT_OK;
+  bad = base; bad.layer_start[0] = 1; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_BAD_LAYERS;
+  bad = base; bad.layer_end[0] = 0; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_BAD_LAYERS;
+  bad = base; bad.n_stages = 3; bad.layer_start[1] = 32; bad.layer_end[1] = 32; bad.layer_start[2] = 32; bad.layer_end[2] = 64;
+  bad.stage_verified[2] = true; bad.stage_private_allowlisted[2] = true; bad.stage_at_level[2] = 3; bad.stage_ready[2] = true;
+  #assert hsm_admit_split_topology(bad) == HSM_REFUSE_BAD_LAYERS;
+  bad = base; bad.layer_start[1] = 33; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_BAD_LAYERS;
+  bad = base; bad.layer_start[1] = 31; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_BAD_LAYERS;
+  bad = base; bad.layer_end[1] = 63; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_BAD_LAYERS;
+  max_l := base; max_l.total_layers = STG_LAYERS_MAX; max_l.layer_end[1] = STG_LAYERS_MAX;
+  #assert hsm_admit_split_topology(max_l) == HSM_ADMIT_OK;
+
+  // Monotone topology_gen fencing (Ch 190)
+  bad = base; bad.prev_topology_gen = -1; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_STALE_TOPOLOGY_GEN;
+  bad = base; bad.topology_gen = 0; bad.prev_topology_gen = 0; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_STALE_TOPOLOGY_GEN;
+  bad = base; bad.topology_gen = 1; bad.prev_topology_gen = 1; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_STALE_TOPOLOGY_GEN;
+  ok_g1 := base; ok_g1.prev_topology_gen = 0; ok_g1.topology_gen = 1;
+  #assert hsm_admit_split_topology(ok_g1) == HSM_ADMIT_OK;
+
+  // Uniform trust, @private allowlist, and readiness across every stage
+  bad = base; bad.stage_verified[1] = false; #assert hsm_admit_split_topology(bad) == HSM_REFUSE_UNVERIFIED_STAGE;
+  priv := base; priv.req_is_private = true;
+  #assert hsm_admit_split_topology(priv) == HSM_ADMIT_OK;
+  priv.stage_private_allowlisted[1] = false;
+  #assert hsm_admit_split_topology(priv) == HSM_REFUSE_PRIVATE_SCOPE;
+  bad = base; bad.req_min_at_level = 3; bad.stage_at_level[1] = 2;
+  #assert hsm_admit_split_topology(bad) == HSM_REFUSE_TIER_DOWNGRADE;
+  bad = base; bad.stage_at_level[0] = 5;
+  #assert hsm_admit_split_topology(bad) == HSM_REFUSE_TIER_DOWNGRADE;
+  bad = base; bad.stage_ready[1] = false;
+  #assert hsm_admit_split_topology(bad) == HSM_REFUSE_STAGE_NOT_READY;
+  bad = base; bad.stage_ready[0] = false;
+  #assert hsm_admit_split_topology(bad) == HSM_REFUSE_STAGE_NOT_READY;
+
+  // Downstream-first activation order: stage k may only publish once stages k+1..n-1 are ready
+  rd := [3] bool.[false, false, false];
+  #assert !hsm_can_publish_stage(0, 3, rd[..]);
+  #assert !hsm_can_publish_stage(1, 3, rd[..]);
+  #assert hsm_can_publish_stage(2, 3, rd[..]);
+  rd[2] = true;
+  #assert !hsm_can_publish_stage(0, 3, rd[..]);
+  #assert hsm_can_publish_stage(1, 3, rd[..]);
+  rd[1] = true;
+  #assert hsm_can_publish_stage(0, 3, rd[..]);
+  // Exact min (2) and max (8) stage counts
+  rd2 := [2] bool.[false, true];
+  #assert hsm_can_publish_stage(0, 2, rd2[..]);
+  rd8 := [8] bool.[false, true, true, true, true, true, true, true];
+  #assert hsm_can_publish_stage(0, 8, rd8[..]);
+  rd9 := [9] bool.[true, true, true, true, true, true, true, true, true];
+  #assert !hsm_can_publish_stage(0, 9, rd9[..]);
+  #assert !hsm_can_publish_stage(-1, 3, rd[..]);
+  #assert !hsm_can_publish_stage(3, 3, rd[..]);
+  #assert !hsm_can_publish_stage(0, 1, rd[..]);
+  #assert !hsm_can_publish_stage(0, 3, rd[0..<2]);
+}
+
+#test "Hybrid GDN+QSA wire frame: exact bit round-trip, Ch 190 topology_gen fence, checksum & geometry refusals" {
+  resid := [8] f32.[1.25f32, -0.0f32, 0.5f32, -3.75f32, 0.0f32, 2.0f32, -1.0f32, 0.125f32];
+  kv_sb := [4] f32.[0.75f32, -0.25f32, 1.5f32, -2.25f32];
+  frame: [256] u8;
+  hdr := HsmFrameHeader.{
+    topology_gen = 7,
+    req_id = 0x1122334455667788,
+    seq_pos = 19,
+    stage_from = 2,
+    stage_to = 3,
+    layer_next = 2,
+    rows = 1,
+    hidden_dim = 8,
+    kv_dim = 4
+  };
+  total := hsm_frame_encode(hdr, resid[..], kv_sb[..], frame[..]);
+  #assert total == HSM_FRAME_HEAD_BYTES + (8 + 4) * 4 + HSM_FRAME_TAIL_BYTES;
+
+  // Exact bit-for-bit decode
+  out_r: [8] f32;
+  out_kv: [4] f32;
+  dec := hsm_frame_decode(frame[0..<total], cast(u32) 7, 3, 2, 19, 8, 4, out_r[..], out_kv[..]);
+  #assert dec.status == HSM_FRAME_OK && dec.topology_gen == 7 && dec.req_id == 0x1122334455667788;
+  #assert dec.seq_pos == 19 && dec.stage_from == 2 && dec.stage_to == 3 && dec.layer_next == 2;
+  #assert dec.rows == 1 && dec.hidden_dim == 8 && dec.kv_dim == 4 && dec.payload_bytes == 48;
+  for i: 0..<8 { #assert f32_bits(out_r[i]) == f32_bits(resid[i]); }
+  for i: 0..<4 { #assert f32_bits(out_kv[i]) == f32_bits(kv_sb[i]); }
+
+  // Ch 190 stale / ahead topology_gen fencing
+  #assert hsm_frame_decode(frame[0..<total], cast(u32) 8, 3, 2, 19, 8, 4, out_r[..], out_kv[..]).status == HSM_FRAME_STALE_GEN;
+  #assert hsm_frame_decode(frame[0..<total], cast(u32) 6, 3, 2, 19, 8, 4, out_r[..], out_kv[..]).status == HSM_FRAME_AHEAD_GEN;
+
+  // Stage, layer, seq_pos, geometry, capacity, truncation, magic, version, checksum refusals
+  #assert hsm_frame_decode(frame[0..<total], cast(u32) 7, 2, 2, 19, 8, 4, out_r[..], out_kv[..]).status == HSM_FRAME_BAD_STAGE;
+  #assert hsm_frame_decode(frame[0..<total], cast(u32) 7, 3, 3, 19, 8, 4, out_r[..], out_kv[..]).status == HSM_FRAME_BAD_STAGE;
+  #assert hsm_frame_decode(frame[0..<total], cast(u32) 7, 3, 2, 20, 8, 4, out_r[..], out_kv[..]).status == HSM_FRAME_BAD_POS;
+  #assert hsm_frame_decode(frame[0..<total], cast(u32) 7, 3, 2, 19, 7, 4, out_r[..], out_kv[..]).status == HSM_FRAME_BAD_GEOMETRY;
+  #assert hsm_frame_decode(frame[0..<total], cast(u32) 7, 3, 2, 19, 8, 3, out_r[..], out_kv[..]).status == HSM_FRAME_BAD_GEOMETRY;
+  #assert hsm_frame_decode(frame[0..<total], cast(u32) 7, 3, 2, 19, 8, 4, out_r[0..<7], out_kv[..]).status == HSM_FRAME_CAPACITY;
+  #assert hsm_frame_decode(frame[0..<total], cast(u32) 7, 3, 2, 19, 8, 4, out_r[..], out_kv[0..<3]).status == HSM_FRAME_CAPACITY;
+  #assert hsm_frame_decode(frame[0..<HSM_FRAME_HEAD_BYTES + HSM_FRAME_TAIL_BYTES - 1], cast(u32) 7, 3, 2, 19, 8, 4, out_r[..], out_kv[..]).status == HSM_FRAME_TRUNCATED;
+  #assert hsm_frame_decode(frame[0..<total - 1], cast(u32) 7, 3, 2, 19, 8, 4, out_r[..], out_kv[..]).status == HSM_FRAME_TRUNCATED;
+
+  // Exact 52-byte buffer with bad magic hits BAD_MAGIC (not TRUNCATED)
+  short_bad: [HSM_FRAME_HEAD_BYTES + HSM_FRAME_TAIL_BYTES] u8;
+  #assert hsm_frame_decode(short_bad[..], cast(u32) 7, 3, 2, 19, 8, 4, out_r[..], out_kv[..]).status == HSM_FRAME_BAD_MAGIC;
+
+  corrupt := frame; corrupt[0] ^= 1;
+  #assert hsm_frame_decode(corrupt[0..<total], cast(u32) 7, 3, 2, 19, 8, 4, out_r[..], out_kv[..]).status == HSM_FRAME_BAD_MAGIC;
+  corrupt = frame; corrupt[4] ^= 1;
+  #assert hsm_frame_decode(corrupt[0..<total], cast(u32) 7, 3, 2, 19, 8, 4, out_r[..], out_kv[..]).status == HSM_FRAME_BAD_VERSION;
+  corrupt = frame; corrupt[HSM_FRAME_HEAD_BYTES] ^= 1;
+  #assert hsm_frame_decode(corrupt[0..<total], cast(u32) 7, 3, 2, 19, 8, 4, out_r[..], out_kv[..]).status == HSM_FRAME_BAD_CHECKSUM;
+  // Invalid rows / dims in header payload rejected
+  corrupt = frame; er_put32(corrupt[..], 36, 0);
+  #assert hsm_frame_decode(corrupt[0..<total], cast(u32) 7, 3, 2, 19, 8, 4, out_r[..], out_kv[..]).status == HSM_FRAME_BAD_GEOMETRY;
+  corrupt = frame; er_put32(corrupt[..], 36, cast(u32) (HSM_FRAME_ROWS_MAX + 1));
+  #assert hsm_frame_decode(corrupt[0..<total], cast(u32) 7, 3, 2, 19, 8, 4, out_r[..], out_kv[..]).status == HSM_FRAME_BAD_GEOMETRY;
+  corrupt = frame; er_put32(corrupt[..], 40, 0);
+  #assert hsm_frame_decode(corrupt[0..<total], cast(u32) 7, 3, 2, 19, 0, 4, out_r[..], out_kv[..]).status == HSM_FRAME_BAD_GEOMETRY;
+  corrupt = frame; er_put32(corrupt[..], 40, cast(u32) (HSM_FRAME_DIM_MAX + 1));
+  #assert hsm_frame_decode(corrupt[0..<total], cast(u32) 7, 3, 2, 19, HSM_FRAME_DIM_MAX + 1, 4, out_r[..], out_kv[..]).status == HSM_FRAME_BAD_GEOMETRY;
+  corrupt = frame; er_put32(corrupt[..], 44, cast(u32) (HSM_FRAME_DIM_MAX + 1));
+  #assert hsm_frame_decode(corrupt[0..<total], cast(u32) 7, 3, 2, 19, 8, HSM_FRAME_DIM_MAX + 1, out_r[..], out_kv[..]).status == HSM_FRAME_BAD_GEOMETRY;
+
+  // Encoder & decoder exact min/max boundaries (hidden_dim=1, rows=64, hidden_dim=8192, kv_dim=8192, exact out size)
+  h0 := hdr; h0.kv_dim = 0; h0.hidden_dim = 1;
+  t0 := hsm_frame_encode(h0, resid[0..<1], kv_sb[0..<0], frame[0..<HSM_FRAME_HEAD_BYTES + 4 + HSM_FRAME_TAIL_BYTES]);
+  #assert t0 == HSM_FRAME_HEAD_BYTES + 4 + HSM_FRAME_TAIL_BYTES;
+  #assert hsm_frame_decode(frame[0..<t0], cast(u32) 7, 3, 2, 19, 1, 0, out_r[0..<1], out_kv[0..<0]).status == HSM_FRAME_OK;
+
+  rows64: [64] f32;
+  f64: [512] u8;
+  h64 := hdr; h64.rows = HSM_FRAME_ROWS_MAX; h64.hidden_dim = 1; h64.kv_dim = 0;
+  t64 := hsm_frame_encode(h64, rows64[..], kv_sb[0..<0], f64[..]);
+  #assert t64 == HSM_FRAME_HEAD_BYTES + 256 + HSM_FRAME_TAIL_BYTES;
+  out64: [64] f32;
+  #assert hsm_frame_decode(f64[0..<t64], cast(u32) 7, 3, 2, 19, 1, 0, out64[..], out_kv[0..<0]).status == HSM_FRAME_OK;
+
+  big_v: [HSM_FRAME_DIM_MAX] f32;
+  big_f: [HSM_FRAME_HEAD_BYTES + HSM_FRAME_DIM_MAX * 8 + HSM_FRAME_TAIL_BYTES] u8;
+  hbig := hdr; hbig.rows = 1; hbig.hidden_dim = HSM_FRAME_DIM_MAX; hbig.kv_dim = HSM_FRAME_DIM_MAX;
+  tbig := hsm_frame_encode(hbig, big_v[..], big_v[..], big_f[..]);
+  #assert tbig == HSM_FRAME_HEAD_BYTES + HSM_FRAME_DIM_MAX * 8 + HSM_FRAME_TAIL_BYTES;
+  out_big_r: [HSM_FRAME_DIM_MAX] f32;
+  out_big_kv: [HSM_FRAME_DIM_MAX] f32;
+  #assert hsm_frame_decode(big_f[0..<tbig], cast(u32) 7, 3, 2, 19, HSM_FRAME_DIM_MAX, HSM_FRAME_DIM_MAX, out_big_r[..], out_big_kv[..]).status == HSM_FRAME_OK;
+
+  bad_h := hdr; bad_h.topology_gen = 0; #assert hsm_frame_encode(bad_h, resid[..], kv_sb[..], frame[..]) == 0;
+  bad_h = hdr; bad_h.rows = 0; #assert hsm_frame_encode(bad_h, resid[..], kv_sb[..], frame[..]) == 0;
+  rows65: [65] f32;
+  f65: [512] u8;
+  bad_h = hdr; bad_h.rows = HSM_FRAME_ROWS_MAX + 1; bad_h.hidden_dim = 1; bad_h.kv_dim = 0;
+  #assert hsm_frame_encode(bad_h, rows65[..], kv_sb[0..<0], f65[..]) == 0;
+  bad_h = hdr; bad_h.hidden_dim = 0; #assert hsm_frame_encode(bad_h, resid[..], kv_sb[..], frame[..]) == 0;
+  big_over: [HSM_FRAME_DIM_MAX + 1] f32;
+  big_over_f: [HSM_FRAME_HEAD_BYTES + (HSM_FRAME_DIM_MAX + 2) * 4 + HSM_FRAME_TAIL_BYTES] u8;
+  bad_h = hdr; bad_h.rows = 1; bad_h.hidden_dim = HSM_FRAME_DIM_MAX + 1; bad_h.kv_dim = 0;
+  #assert hsm_frame_encode(bad_h, big_over[..], kv_sb[0..<0], big_over_f[..]) == 0;
+  bad_h = hdr; bad_h.kv_dim = -1; #assert hsm_frame_encode(bad_h, resid[..], kv_sb[..], frame[..]) == 0;
+  bad_h = hdr; bad_h.rows = 1; bad_h.hidden_dim = 1; bad_h.kv_dim = HSM_FRAME_DIM_MAX + 1;
+  #assert hsm_frame_encode(bad_h, resid[0..<1], big_over[..], big_over_f[..]) == 0;
+  bad_h = hdr; bad_h.seq_pos = -1; #assert hsm_frame_encode(bad_h, resid[..], kv_sb[..], frame[..]) == 0;
+  #assert hsm_frame_encode(hdr, resid[0..<7], kv_sb[..], frame[..]) == 0;
+  #assert hsm_frame_encode(hdr, resid[..], kv_sb[0..<3], frame[..]) == 0;
+  #assert hsm_frame_encode(hdr, resid[..], kv_sb[..], frame[0..<total - 1]) == 0;
+}
+
+#test "Ch 186 Law 1: 2-stage hybrid GDN+QSA split matches single-node unsplit bit-for-bit across 32 autoregressive steps + PkReceipt chain" {
+  // Unsplit 4-layer state: 4 layers x (conv 3*8 + recurrent 8 + kv_k 64*4 + kv_v 64*4)
+  conv_all: [4 * HSM_HYBRID_CONV_TAPS * HSM_HYBRID_HIDDEN] f32;
+  rec_all: [4 * HSM_HYBRID_HIDDEN] f32;
+  k_all: [4 * HSM_HYBRID_MAX_POS * HSM_HYBRID_KV_DIM] f32;
+  v_all: [4 * HSM_HYBRID_MAX_POS * HSM_HYBRID_KV_DIM] f32;
+
+  // Stage 0 [0..2) local state (GDN state strictly local!)
+  conv_s0: [2 * HSM_HYBRID_CONV_TAPS * HSM_HYBRID_HIDDEN] f32;
+  rec_s0: [2 * HSM_HYBRID_HIDDEN] f32;
+  k_s0: [2 * HSM_HYBRID_MAX_POS * HSM_HYBRID_KV_DIM] f32;
+  v_s0: [2 * HSM_HYBRID_MAX_POS * HSM_HYBRID_KV_DIM] f32;
+
+  // Stage 1 [2..4) local state (GDN state strictly local!)
+  conv_s1: [2 * HSM_HYBRID_CONV_TAPS * HSM_HYBRID_HIDDEN] f32;
+  rec_s1: [2 * HSM_HYBRID_HIDDEN] f32;
+  k_s1: [2 * HSM_HYBRID_MAX_POS * HSM_HYBRID_KV_DIM] f32;
+  v_s1: [2 * HSM_HYBRID_MAX_POS * HSM_HYBRID_KV_DIM] f32;
+
+  // Independent Python IEEE-754 f32 golden vectors & 32-token greedy sequence
+  want_embed0 := [8] u32.[0x0, 0xbe800000, 0xbf000000, 0xbf400000, 0x3f200000, 0x3ec00000, 0x3e000000, 0xbe000000];
+  want_pos3_s0_x := [8] u32.[0xbec8ff9e, 0xbf203ff1, 0x3f4a8810, 0x3eeabb97, 0x3e73261b, 0xbddeddef, 0xbe89de2a, 0xbec5708b];
+  want_pos3_s0_sb := [4] u32.[0xbd711e00, 0xbe020b00, 0xbd416100, 0x3e3cbc40];
+  want_pos3_final := [8] u32.[0xbef418ed, 0xbf1c236f, 0x3f521337, 0x3ed03e55, 0x3e617443, 0xbe450b80, 0xbe5e50ab, 0xbea2a8f0];
+  want_toks32 := [32] int.[0, 8, 3, 6, 6, 0, 0, 3, 8, 8, 5, 0, 0, 6, 0, 5, 6, 6, 0, 0, 3, 8, 8, 5, 0, 0, 6, 0, 5, 6, 6, 0];
+
+  // Pre-seed future QSA KV slots with non-zero sentinel to prove strict causal attention (0..<pos+1 only)
+  k_all[1 * HSM_HYBRID_MAX_POS * HSM_HYBRID_KV_DIM + 1 * HSM_HYBRID_KV_DIM] = 99.0f32;
+  v_all[1 * HSM_HYBRID_MAX_POS * HSM_HYBRID_KV_DIM + 1 * HSM_HYBRID_KV_DIM] = 99.0f32;
+  k_s0[1 * HSM_HYBRID_MAX_POS * HSM_HYBRID_KV_DIM + 1 * HSM_HYBRID_KV_DIM] = 99.0f32;
+  v_s0[1 * HSM_HYBRID_MAX_POS * HSM_HYBRID_KV_DIM + 1 * HSM_HYBRID_KV_DIM] = 99.0f32;
+
+  frame: [256] u8;
+  tok := 7;
+  for pos: 0..<32 {
+    x_in: [HSM_HYBRID_HIDDEN] f32;
+    #assert hsm_hybrid_embed(tok, pos, x_in[..]);
+    if pos == 0 {
+      for i: 0..<HSM_HYBRID_HIDDEN { #assert f32_bits(x_in[i]) == want_embed0[i]; }
+    }
+
+    // Single-node unsplit run [0..4)
+    x_unsplit := x_in;
+    sb_unsplit: [HSM_HYBRID_KV_DIM] f32;
+    #assert hsm_hybrid_run_layers(0, 4, pos, x_unsplit[..], sb_unsplit[..], conv_all[..], rec_all[..], k_all[..], v_all[..]);
+    if pos == 0 { #assert f32_bits(rec_all[2 * HSM_HYBRID_HIDDEN]) != 0; }
+    tok_unsplit := hsm_hybrid_greedy_token(x_unsplit[..]);
+
+    // Stage 0 [0..2) -> wire frame -> Stage 1 [2..4)
+    x_s0 := x_in;
+    sb_s0: [HSM_HYBRID_KV_DIM] f32;
+    #assert hsm_hybrid_run_layers(0, 2, pos, x_s0[..], sb_s0[..], conv_s0[..], rec_s0[..], k_s0[..], v_s0[..]);
+    if pos == 3 {
+      for i: 0..<HSM_HYBRID_HIDDEN { #assert f32_bits(x_s0[i]) == want_pos3_s0_x[i]; }
+      for i: 0..<HSM_HYBRID_KV_DIM { #assert f32_bits(sb_s0[i]) == want_pos3_s0_sb[i]; }
+    }
+
+    // Emit Stage 0 Ch 195 PkReceipt
+    r0 := hsm_build_stage_receipt(0, 5, 1001, pos, 20_000_000_000, 1_500_000_000, x_in[..], x_s0[..]);
+    #assert r0.valid;
+
+    hdr := HsmFrameHeader.{
+      topology_gen = 5, req_id = 1001, seq_pos = pos,
+      stage_from = 0, stage_to = 1, layer_next = 2,
+      rows = 1, hidden_dim = HSM_HYBRID_HIDDEN, kv_dim = HSM_HYBRID_KV_DIM
+    };
+    n := hsm_frame_encode(hdr, x_s0[..], sb_s0[..], frame[..]);
+    #assert n > 0;
+
+    x_s1: [HSM_HYBRID_HIDDEN] f32;
+    sb_s1: [HSM_HYBRID_KV_DIM] f32;
+    dec := hsm_frame_decode(frame[0..<n], cast(u32) 5, 1, 2, pos, HSM_HYBRID_HIDDEN, HSM_HYBRID_KV_DIM, x_s1[..], sb_s1[..]);
+    #assert dec.status == HSM_FRAME_OK;
+
+    x_s1_in := x_s1;
+    #assert hsm_hybrid_run_layers(2, 4, pos, x_s1[..], sb_s1[..], conv_s1[..], rec_s1[..], k_s1[..], v_s1[..]);
+    tok_split := hsm_hybrid_greedy_token(x_s1[..]);
+
+    // Ch 186 Law 1 bit-exact residual & greedy token equality + independent golden match
+    #assert tok_split == tok_unsplit && tok_split == want_toks32[pos];
+    for i: 0..<HSM_HYBRID_HIDDEN {
+      #assert f32_bits(x_unsplit[i]) == f32_bits(x_s1[i]);
+    }
+    if pos == 3 {
+      for i: 0..<HSM_HYBRID_HIDDEN { #assert f32_bits(x_s1[i]) == want_pos3_final[i]; }
+    }
+
+    // Emit Stage 1 PkReceipt & verify N-leg receipt chain + settlement weight
+    r1 := hsm_build_stage_receipt(1, 5, 1001, pos, 22_000_000_000, 1_500_000_000, x_s1_in[..], x_s1[..]);
+    #assert r1.valid;
+    chain := [2] HsmStageReceipt.[r0, r1];
+    #assert hsm_verify_receipt_chain(chain[..], 2, 5, 1001, pos);
+    #assert hsm_stage_settlement_weight(r0) == 21_500_000_000 && hsm_stage_settlement_weight(r1) == 23_500_000_000;
+
+    tok = tok_split;
+  }
+
+  // Independent NIST SHA-256 test vector for f32 LE slice [1.5f32, -2.25f32]
+  sha_in := [2] f32.[1.5f32, -2.25f32];
+  want_sha := [32] u8.[107, 252, 44, 72, 115, 9, 36, 238, 59, 205, 88, 166, 164, 138, 145, 239, 126, 239, 29, 126, 222, 18, 147, 129, 50, 245, 83, 68, 24, 241, 28, 180];
+  r_sha := hsm_build_stage_receipt(7, 1, 9, 0, 1, 0, sha_in[..], sha_in[..]);
+  #assert r_sha.valid;
+  for b: 0..<32 { #assert r_sha.input_sha256[b] == want_sha[b] && r_sha.output_sha256[b] == want_sha[b]; }
+
+  // Receipt builder & chain refusal checks + greedy_token negative-v0 case + 8-stage chain
+  x_ok: [HSM_HYBRID_HIDDEN] f32;
+  #assert !hsm_hybrid_embed(-1, 0, x_ok[..]) && !hsm_hybrid_embed(HSM_HYBRID_VOCAB, 0, x_ok[..]);
+  #assert !hsm_hybrid_embed(0, -1, x_ok[..]) && !hsm_hybrid_embed(0, 0, x_ok[0..<7]);
+  #assert hsm_hybrid_greedy_token(x_ok[0..<7]) == -1;
+  x_zero: [HSM_HYBRID_HIDDEN] f32;
+  #assert hsm_hybrid_greedy_token(x_zero[..]) == 0;
+  sb_bad: [HSM_HYBRID_KV_DIM] f32;
+  #assert !hsm_hybrid_run_layers(-1, 2, 0, x_ok[..], sb_bad[..], conv_s0[..], rec_s0[..], k_s0[..], v_s0[..]);
+  #assert !hsm_hybrid_run_layers(2, 2, 0, x_ok[..], sb_bad[..], conv_s0[..], rec_s0[..], k_s0[..], v_s0[..]);
+  #assert !hsm_hybrid_run_layers(1, 5, 0, x_ok[..], sb_bad[..], conv_all[..], rec_all[..], k_all[..], v_all[..]);
+  #assert !hsm_hybrid_run_layers(0, 2, -1, x_ok[..], sb_bad[..], conv_s0[..], rec_s0[..], k_s0[..], v_s0[..]);
+  #assert !hsm_hybrid_run_layers(0, 2, HSM_HYBRID_MAX_POS, x_ok[..], sb_bad[..], conv_s0[..], rec_s0[..], k_s0[..], v_s0[..]);
+  #assert !hsm_hybrid_run_layers(0, 2, 0, x_ok[0..<7], sb_bad[..], conv_s0[..], rec_s0[..], k_s0[..], v_s0[..]);
+  #assert !hsm_hybrid_run_layers(0, 2, 0, x_ok[..], sb_bad[0..<3], conv_s0[..], rec_s0[..], k_s0[..], v_s0[..]);
+  #assert !hsm_hybrid_run_layers(0, 2, 0, x_ok[..], sb_bad[..], conv_s0[0..<2 * HSM_HYBRID_CONV_TAPS * HSM_HYBRID_HIDDEN - 1], rec_s0[..], k_s0[..], v_s0[..]);
+  #assert !hsm_hybrid_run_layers(0, 2, 0, x_ok[..], sb_bad[..], conv_s0[..], rec_s0[0..<2 * HSM_HYBRID_HIDDEN - 1], k_s0[..], v_s0[..]);
+  #assert !hsm_hybrid_run_layers(0, 2, 0, x_ok[..], sb_bad[..], conv_s0[..], rec_s0[..], k_s0[0..<2 * HSM_HYBRID_MAX_POS * HSM_HYBRID_KV_DIM - 1], v_s0[..]);
+  #assert !hsm_hybrid_run_layers(0, 2, 0, x_ok[..], sb_bad[..], conv_s0[..], rec_s0[..], k_s0[..], v_s0[0..<2 * HSM_HYBRID_MAX_POS * HSM_HYBRID_KV_DIM - 1]);
+
+  ra := hsm_build_stage_receipt(0, 5, 1001, 0, 1, 0, x_ok[0..<1], x_ok[0..<1]);
+  rb := hsm_build_stage_receipt(1, 5, 1001, 0, 1, 0, x_ok[0..<1], x_ok[0..<1]);
+  #assert ra.valid && rb.valid;
+  #assert !hsm_build_stage_receipt(-1, 5, 1001, 0, 100, 0, x_ok[..], x_ok[..]).valid;
+  #assert !hsm_build_stage_receipt(8, 5, 1001, 0, 100, 0, x_ok[..], x_ok[..]).valid;
+  #assert !hsm_build_stage_receipt(0, 0, 1001, 0, 100, 0, x_ok[..], x_ok[..]).valid;
+  #assert !hsm_build_stage_receipt(0, 5, 1001, -1, 100, 0, x_ok[..], x_ok[..]).valid;
+  #assert !hsm_build_stage_receipt(0, 5, 1001, 0, 0, 0, x_ok[..], x_ok[..]).valid;
+  #assert !hsm_build_stage_receipt(0, 5, 1001, 0, 100, -1, x_ok[..], x_ok[..]).valid;
+  #assert !hsm_build_stage_receipt(0, 5, 1001, 0, 100, 0, x_ok[0..<0], x_ok[..]).valid;
+  #assert !hsm_build_stage_receipt(0, 5, 1001, 0, 100, 0, x_ok[..], x_ok[0..<0]).valid;
+  #assert hsm_stage_settlement_weight(HsmStageReceipt.{valid = false, weight_bytes = 10}) == 0;
+
+  ch := [2] HsmStageReceipt.[ra, rb];
+  #assert hsm_verify_receipt_chain(ch[..], 2, 5, 1001, 0);
+  ch8: [8] HsmStageReceipt;
+  for s: 0..<8 { ch8[s] = hsm_build_stage_receipt(s, 5, 1001, 0, 1, 0, x_ok[..], x_ok[..]); }
+  #assert hsm_verify_receipt_chain(ch8[..], 8, 5, 1001, 0);
+  ch9: [9] HsmStageReceipt;
+  for s: 0..<9 {
+    ch9[s] = ch8[0];
+    ch9[s].stage_idx = s;
+  }
+  #assert !hsm_verify_receipt_chain(ch[..], 1, 5, 1001, 0);
+  #assert !hsm_verify_receipt_chain(ch9[..], 9, 5, 1001, 0);
+  #assert !hsm_verify_receipt_chain(ch[0..<1], 2, 5, 1001, 0);
+  ch_bad := ch; ch_bad[0].valid = false; #assert !hsm_verify_receipt_chain(ch_bad[..], 2, 5, 1001, 0);
+  ch_bad = ch; ch_bad[1].stage_idx = 0; #assert !hsm_verify_receipt_chain(ch_bad[..], 2, 5, 1001, 0);
+  ch_bad = ch; ch_bad[1].topology_gen = 6; #assert !hsm_verify_receipt_chain(ch_bad[..], 2, 5, 1001, 0);
+  ch_bad = ch; ch_bad[1].req_id = 1002; #assert !hsm_verify_receipt_chain(ch_bad[..], 2, 5, 1001, 0);
+  ch_bad = ch; ch_bad[1].seq_pos = 1; #assert !hsm_verify_receipt_chain(ch_bad[..], 2, 5, 1001, 0);
+  ch_bad = ch; ch_bad[1].weight_bytes = 0; #assert !hsm_verify_receipt_chain(ch_bad[..], 2, 5, 1001, 0);
+  ch_bad = ch; ch_bad[1].kv_bytes = -1; #assert !hsm_verify_receipt_chain(ch_bad[..], 2, 5, 1001, 0);
+  ch_bad = ch; ch_bad[1].input_sha256[0] ^= 1; #assert !hsm_verify_receipt_chain(ch_bad[..], 2, 5, 1001, 0);
+  ch_bad = ch; ch_bad[1].input_sha256[31] ^= 1; #assert !hsm_verify_receipt_chain(ch_bad[..], 2, 5, 1001, 0);
+}
+
+#test "Mode S3 mesh-moa deterministic consensus arbiter: short-circuit quorum, XP tie-break, and hedged top-2 escalation" {
+  // 2-of-3 consensus + deterministic checks -> short-circuit to higher-XP agreeing candidate (idx 2, XP 5 > idx 0, XP 2)
+  v3 := [3] bool.[true, true, true];
+  ex3 := [3] bool.[true, true, true];
+  sc3 := [3] bool.[true, true, true];
+  cl3 := [3] int.[10, 20, 10];
+  xp3 := [3] int.[2, 8, 5];
+  d := hsm_arbitrate_moa(3, v3[..], ex3[..], sc3[..], cl3[..], xp3[..]);
+  #assert d.verdict == HSM_MOA_SHORT_CIRCUIT_WINNER && d.quorum == 2 && d.winner_idx == 2 && d.agree_count == 2;
+  #assert d.reducer_primary_idx == -1 && d.reducer_hedge_idx == -1;
+
+  // Equal XP in agreeing cluster keeps earlier index (idx 0), and XP=0 still wins
+  xp3_eq := [3] int.[0, 8, 0];
+  cl3_zero := [3] int.[0, 20, 0];
+  d = hsm_arbitrate_moa(3, v3[..], ex3[..], sc3[..], cl3_zero[..], xp3_eq[..]);
+  #assert d.verdict == HSM_MOA_SHORT_CIRCUIT_WINNER && d.winner_idx == 0;
+
+  // Minimum N=2 agreeing short-circuits; invalid candidate 0 skipped cleanly
+  v2 := [2] bool.[true, true];
+  ex2 := [2] bool.[true, true];
+  sc2 := [2] bool.[true, true];
+  cl2 := [2] int.[0, 0];
+  xp2 := [2] int.[0, 0];
+  d = hsm_arbitrate_moa(2, v2[..], ex2[..], sc2[..], cl2[..], xp2[..]);
+  #assert d.verdict == HSM_MOA_SHORT_CIRCUIT_WINNER && d.quorum == 2 && d.winner_idx == 0;
+
+  // Mixed failure flags: candidate 0 invalid, candidate 1 fails exec, candidate 2 fails schema -> 0 passing, escalate
+  v_mix := [3] bool.[false, true, true];
+  ex_mix := [3] bool.[true, false, true];
+  sc_mix := [3] bool.[true, true, false];
+  cl_same := [3] int.[5, 5, 5];
+  d = hsm_arbitrate_moa(3, v_mix[..], ex_mix[..], sc_mix[..], cl_same[..], xp3[..]);
+  #assert d.verdict == HSM_MOA_ESCALATE_REDUCER && d.agree_count == 0 && d.reducer_primary_idx == 2 && d.reducer_hedge_idx == 1;
+
+  // If one of the agreeing candidates fails exec_exact_ok or tool_schema_valid, quorum breaks -> escalate!
+  ex3_fail := [3] bool.[true, true, false];
+  d = hsm_arbitrate_moa(3, v3[..], ex3_fail[..], sc3[..], cl3[..], xp3[..]);
+  #assert d.verdict == HSM_MOA_ESCALATE_REDUCER && d.winner_idx == -1;
+  #assert d.reducer_primary_idx == 1 && d.reducer_hedge_idx == 0;
+
+  sc3_fail := [3] bool.[true, true, false];
+  d = hsm_arbitrate_moa(3, v3[..], ex3[..], sc3_fail[..], cl3[..], xp3[..]);
+  #assert d.verdict == HSM_MOA_ESCALATE_REDUCER && d.reducer_primary_idx == 1 && d.reducer_hedge_idx == 0;
+
+  // 3-way disagreement -> escalate with top-2 ranked targets by score & XP (and tie keeps earlier index!)
+  cl_dis := [3] int.[1, 2, 3];
+  xp_dis := [3] int.[1, 7, 4];
+  d = hsm_arbitrate_moa(3, v3[..], ex3[..], sc3[..], cl_dis[..], xp_dis[..]);
+  #assert d.verdict == HSM_MOA_ESCALATE_REDUCER && d.agree_count == 1;
+  #assert d.reducer_primary_idx == 1 && d.reducer_hedge_idx == 2;
+  xp_tie := [3] int.[5, 5, 5];
+  d = hsm_arbitrate_moa(3, v3[..], ex3[..], sc3[..], cl_dis[..], xp_tie[..]);
+  #assert d.verdict == HSM_MOA_ESCALATE_REDUCER && d.reducer_primary_idx == 0 && d.reducer_hedge_idx == 1;
+  // 4-way disagreement where candidate 2 beats initial hedge (1) and candidate 3 does not beat new hedge (2)
+  cl4_dis := [4] int.[1, 2, 3, 4];
+  xp4_h := [4] int.[9, 2, 6, 4];
+  v4_all := [4] bool.[true, true, true, true];
+  ex4_all := [4] bool.[true, true, true, true];
+  sc4_all := [4] bool.[true, true, true, true];
+  d = hsm_arbitrate_moa(4, v4_all[..], ex4_all[..], sc4_all[..], cl4_dis[..], xp4_h[..]);
+  #assert d.verdict == HSM_MOA_ESCALATE_REDUCER && d.reducer_primary_idx == 0 && d.reducer_hedge_idx == 2;
+
+  // Only 1 valid candidate (at index 0!) -> escalate with primary=0 and no hedge (-1)
+  v_one0 := [3] bool.[true, false, false];
+  d = hsm_arbitrate_moa(3, v_one0[..], ex3[..], sc3[..], cl_dis[..], xp_dis[..]);
+  #assert d.verdict == HSM_MOA_ESCALATE_REDUCER && d.reducer_primary_idx == 0 && d.reducer_hedge_idx == -1;
+
+  // 0 valid candidates -> HSM_MOA_REFUSE_NO_VALID
+  v_zero := [3] bool.[false, false, false];
+  d = hsm_arbitrate_moa(3, v_zero[..], ex3[..], sc3[..], cl_dis[..], xp_dis[..]);
+  #assert d.verdict == HSM_MOA_REFUSE_NO_VALID && d.agree_count == 0 && d.reducer_primary_idx == -1 && d.reducer_hedge_idx == -1;
+
+  // 4 candidates: quorum = 3; 2-of-4 does NOT short-circuit, 3-of-4 DOES
+  v4 := [4] bool.[true, true, true, true];
+  ex4 := [4] bool.[true, true, true, true];
+  sc4 := [4] bool.[true, true, true, true];
+  cl4_two := [4] int.[1, 1, 2, 2];
+  xp4 := [4] int.[1, 2, 3, 4];
+  d = hsm_arbitrate_moa(4, v4[..], ex4[..], sc4[..], cl4_two[..], xp4[..]);
+  #assert d.verdict == HSM_MOA_ESCALATE_REDUCER && d.quorum == 3 && d.reducer_primary_idx == 3 && d.reducer_hedge_idx == 2;
+  cl4_three := [4] int.[1, 2, 1, 1];
+  d = hsm_arbitrate_moa(4, v4[..], ex4[..], sc4[..], cl4_three[..], xp4[..]);
+  #assert d.verdict == HSM_MOA_SHORT_CIRCUIT_WINNER && d.quorum == 3 && d.winner_idx == 3 && d.agree_count == 3;
+
+  // XP clamping and scoring order: exec_exact_ok (+400) > tool_schema_valid (+200) > XP
+  #assert hsm_moa_candidate_score(false, true, true, 10) == 0;
+  #assert hsm_moa_candidate_score(true, false, false, -5) == 1000;
+  #assert hsm_moa_candidate_score(true, false, false, 0) == 1000;
+  #assert hsm_moa_candidate_score(true, false, false, 1) == 1004;
+  #assert hsm_moa_candidate_score(true, false, true, 0) == 1200;
+  #assert hsm_moa_candidate_score(true, true, false, 0) == 1400;
+  #assert hsm_moa_candidate_score(true, true, true, 10) == 1640;
+  #assert hsm_moa_candidate_score(true, true, true, 11) == 1640;
+
+  // High-XP non-passing candidate in an agreeing cluster must NEVER be chosen as winner!
+  xp_hi0 := [3] int.[10, 2, 3];
+  cl_all10 := [3] int.[10, 10, 10];
+  v_inv0 := [3] bool.[false, true, true];
+  ex_inv0 := [3] bool.[false, true, true];
+  sc_inv0 := [3] bool.[false, true, true];
+  d = hsm_arbitrate_moa(3, v_inv0[..], ex3[..], sc3[..], cl_all10[..], xp_hi0[..]);
+  #assert d.verdict == HSM_MOA_SHORT_CIRCUIT_WINNER && d.winner_idx == 2 && d.agree_count == 2;
+  d = hsm_arbitrate_moa(3, v3[..], ex_inv0[..], sc3[..], cl_all10[..], xp_hi0[..]);
+  #assert d.verdict == HSM_MOA_SHORT_CIRCUIT_WINNER && d.winner_idx == 2 && d.agree_count == 2;
+  d = hsm_arbitrate_moa(3, v3[..], ex3[..], sc_inv0[..], cl_all10[..], xp_hi0[..]);
+  #assert d.verdict == HSM_MOA_SHORT_CIRCUIT_WINNER && d.winner_idx == 2 && d.agree_count == 2;
+
+  // Input bounds checks (verifying quorum=0, agree_count=0 on BAD_INPUT, and N=9 with length-9 slices)
+  d_bad := hsm_arbitrate_moa(1, v3[..], ex3[..], sc3[..], cl3[..], xp3[..]);
+  #assert d_bad.verdict == HSM_MOA_BAD_INPUT && d_bad.quorum == 0 && d_bad.agree_count == 0;
+  v9 := [9] bool.[true, true, true, true, true, true, true, true, true];
+  cl9: [9] int;
+  xp9: [9] int;
+  #assert hsm_arbitrate_moa(9, v9[..], v9[..], v9[..], cl9[..], xp9[..]).verdict == HSM_MOA_BAD_INPUT;
+  #assert hsm_arbitrate_moa(3, v3[0..<2], ex3[..], sc3[..], cl3[..], xp3[..]).verdict == HSM_MOA_BAD_INPUT;
+  #assert hsm_arbitrate_moa(3, v3[..], ex3[0..<2], sc3[..], cl3[..], xp3[..]).verdict == HSM_MOA_BAD_INPUT;
+  #assert hsm_arbitrate_moa(3, v3[..], ex3[..], sc3[0..<2], cl3[..], xp3[..]).verdict == HSM_MOA_BAD_INPUT;
+  #assert hsm_arbitrate_moa(3, v3[..], ex3[..], sc3[..], cl3[0..<2], xp3[..]).verdict == HSM_MOA_BAD_INPUT;
+  #assert hsm_arbitrate_moa(3, v3[..], ex3[..], sc3[..], cl3[..], xp3[0..<2]).verdict == HSM_MOA_BAD_INPUT;
+  // Negative cluster_id is rejected
+  cl_neg := [3] int.[-1, 1, 1];
+  #assert hsm_arbitrate_moa(3, v3[..], ex3[..], sc3[..], cl_neg[..], xp3[..]).verdict == HSM_MOA_BAD_INPUT;
+
+  // 8 candidates boundary (max)
+  v8 := [8] bool.[true, true, true, true, true, true, true, true];
+  ex8 := [8] bool.[true, true, true, true, true, true, true, true];
+  sc8 := [8] bool.[true, true, true, true, true, true, true, true];
+  cl8 := [8] int.[5, 5, 5, 5, 5, 1, 2, 3];
+  xp8 := [8] int.[1, 2, 9, 4, 3, 10, 10, 10];
+  d = hsm_arbitrate_moa(8, v8[..], ex8[..], sc8[..], cl8[..], xp8[..]);
+  #assert d.verdict == HSM_MOA_SHORT_CIRCUIT_WINNER && d.quorum == 5 && d.winner_idx == 2 && d.agree_count == 5;
+}
+
+#forall "Mode S2 physics: WAN RTT >= 80ms NEVER admits split across all priorities, tiers, and stage counts" prio: 0..<3, rtt_off: 0..<5, stages: 2..<5 {
+  t := hsm_make_valid_topology();
+  t.priority = prio;
+  t.max_hop_rtt_ms = HSM_BATCH_MAX_RTT_MS + rtt_off * 20;
+  t.n_stages = stages;
+  t.total_layers = stages * 8;
+  for s: 0..<stages {
+    t.layer_start[s] = s * 8;
+    t.layer_end[s] = (s + 1) * 8;
+    t.stage_verified[s] = true;
+    t.stage_private_allowlisted[s] = true;
+    t.stage_at_level[s] = 4;
+    t.stage_ready[s] = true;
+  }
+  #assert hsm_admit_split_topology(t) == HSM_REFUSE_HIGH_RTT_USE_MOA;
+}
+
+#forall "Mode S2 trust: any single under-tiered stage refuses mid-pipeline downgrade" bad_stage: 0..<4, req_tier: 2..<5 {
+  t := hsm_make_valid_topology();
+  t.n_stages = 4;
+  t.total_layers = 32;
+  t.req_min_at_level = req_tier;
+  for s: 0..<4 {
+    t.layer_start[s] = s * 8;
+    t.layer_end[s] = (s + 1) * 8;
+    t.stage_verified[s] = true;
+    t.stage_private_allowlisted[s] = true;
+    t.stage_at_level[s] = req_tier;
+    t.stage_ready[s] = true;
+  }
+  t.stage_at_level[bad_stage] = req_tier - 1;
+  #assert hsm_admit_split_topology(t) == HSM_REFUSE_TIER_DOWNGRADE;
+}
+
+// ---- Implementation ----
+
+hsm_admit_name :: (code: int) -> string #effects() {
+  if code == HSM_ADMIT_OK                  { return "ALLOW"; }
+  if code == HSM_REFUSE_BAD_INPUT          { return "HSM_REFUSE_BAD_INPUT"; }
+  if code == HSM_REFUSE_BAD_STAGES         { return "HSM_REFUSE_BAD_STAGES"; }
+  if code == HSM_REFUSE_BAD_LAYERS         { return "HSM_REFUSE_BAD_LAYERS"; }
+  if code == HSM_REFUSE_FITS_SINGLE_NODE   { return "HSM_REFUSE_FITS_SINGLE_NODE"; }
+  if code == HSM_REFUSE_HIGH_RTT_USE_MOA   { return "HSM_REFUSE_HIGH_RTT_USE_MOA"; }
+  if code == HSM_REFUSE_P0_RTT_EXCEEDED    { return "HSM_REFUSE_P0_RTT_EXCEEDED"; }
+  if code == HSM_REFUSE_UNVERIFIED_STAGE   { return "HSM_REFUSE_UNVERIFIED_STAGE"; }
+  if code == HSM_REFUSE_PRIVATE_SCOPE      { return "HSM_REFUSE_PRIVATE_SCOPE"; }
+  if code == HSM_REFUSE_TIER_DOWNGRADE     { return "HSM_REFUSE_TIER_DOWNGRADE"; }
+  if code == HSM_REFUSE_STAGE_NOT_READY    { return "HSM_REFUSE_STAGE_NOT_READY"; }
+  if code == HSM_REFUSE_STALE_TOPOLOGY_GEN { return "HSM_REFUSE_STALE_TOPOLOGY_GEN"; }
+  if code == HSM_REFUSE_PRIORITY           { return "HSM_REFUSE_PRIORITY"; }
+  return "HSM_REFUSE_UNKNOWN";
+}
+
+// Downstream-first stage readiness rule (Ch 190): stage `stage_idx` may publish
+// its ingress route only once every downstream stage `stage_idx + 1 ..< n_stages`
+// is already ready.
+hsm_can_publish_stage :: (stage_idx: int, n_stages: int, stage_ready: [] bool) -> bool #export_c #effects(all) {
+  if n_stages < HSM_STAGES_MIN || n_stages > HSM_STAGES_MAX { return false; }
+  if stage_ready.count < n_stages { return false; }
+  if stage_idx < 0 || stage_idx >= n_stages { return false; }
+  for j: stage_idx + 1..<n_stages {
+    if !stage_ready[j] { return false; }
+  }
+  return true;
+}
+
+// Mode S2 Physics, Trust, Layer-Contiguity, Readiness & Fencing Admission Gate.
+hsm_admit_split_topology :: (t: HsmTopology) -> int #export_c #effects(all) {
+  if t.split_mode != HSM_SPLIT_DENSE && t.split_mode != HSM_SPLIT_SPARSE_EXPERT {
+    return HSM_REFUSE_BAD_INPUT;
+  }
+  if t.priority < HSM_PRIO_P0_INTERACTIVE || t.priority > HSM_PRIO_P2_BATCH {
+    return HSM_REFUSE_PRIORITY;
+  }
+  if t.model_params_b <= 0 || t.vram_required_bytes <= 0 || t.single_node_vram_bytes <= 0 {
+    return HSM_REFUSE_BAD_INPUT;
+  }
+  if t.max_hop_rtt_ms < 0 {
+    return HSM_REFUSE_BAD_INPUT;
+  }
+  if t.req_min_at_level < HSM_TIER_OPEN || t.req_min_at_level > HSM_TIER_TEE_GPU {
+    return HSM_REFUSE_BAD_INPUT;
+  }
+  if t.n_stages < HSM_STAGES_MIN || t.n_stages > HSM_STAGES_MAX {
+    return HSM_REFUSE_BAD_STAGES;
+  }
+  if t.total_layers < t.n_stages || t.total_layers > STG_LAYERS_MAX {
+    return HSM_REFUSE_BAD_LAYERS;
+  }
+  if t.prev_topology_gen < 0 || t.topology_gen <= t.prev_topology_gen {
+    return HSM_REFUSE_STALE_TOPOLOGY_GEN;
+  }
+  if t.model_params_b < HSM_MIN_SPLIT_PARAMS_B && t.vram_required_bytes <= t.single_node_vram_bytes {
+    return HSM_REFUSE_FITS_SINGLE_NODE;
+  }
+  if t.max_hop_rtt_ms >= HSM_BATCH_MAX_RTT_MS {
+    return HSM_REFUSE_HIGH_RTT_USE_MOA;
+  }
+  if t.priority == HSM_PRIO_P0_INTERACTIVE && t.max_hop_rtt_ms >= HSM_P0_MAX_RTT_MS {
+    return HSM_REFUSE_P0_RTT_EXCEEDED;
+  }
+  // Strictly contiguous half-open layer ranges covering [0, total_layers) with 0 gaps/overlaps
+  expected_start := 0;
+  for i: 0..<t.n_stages {
+    if t.layer_start[i] != expected_start || t.layer_end[i] <= t.layer_start[i] {
+      return HSM_REFUSE_BAD_LAYERS;
+    }
+    expected_start = t.layer_end[i];
+  }
+  if expected_start != t.total_layers {
+    return HSM_REFUSE_BAD_LAYERS;
+  }
+  // Uniform verification, @private allowlist, AtLevel >= req_min_at_level, and readiness
+  for i: 0..<t.n_stages {
+    if !t.stage_verified[i] {
+      return HSM_REFUSE_UNVERIFIED_STAGE;
+    }
+    if t.req_is_private && !t.stage_private_allowlisted[i] {
+      return HSM_REFUSE_PRIVATE_SCOPE;
+    }
+    if t.stage_at_level[i] < t.req_min_at_level || t.stage_at_level[i] > HSM_TIER_TEE_GPU {
+      return HSM_REFUSE_TIER_DOWNGRADE;
+    }
+    if !t.stage_ready[i] {
+      return HSM_REFUSE_STAGE_NOT_READY;
+    }
+  }
+  return HSM_ADMIT_OK;
+}
+
+// ---- Hybrid GDN+QSA Boundary Wire Codec (Fenced by Ch 190 `topology_gen`) ----
+
+hsm_frame_encode :: (h: HsmFrameHeader, residual: [] f32, shared_kv: [] f32, out: [] u8) -> int #export_c #effects(all) {
+  if h.topology_gen == 0 || h.seq_pos < 0 { return 0; }
+  if h.rows <= 0 || h.rows > HSM_FRAME_ROWS_MAX { return 0; }
+  if h.hidden_dim <= 0 || h.hidden_dim > HSM_FRAME_DIM_MAX { return 0; }
+  if h.kv_dim < 0 || h.kv_dim > HSM_FRAME_DIM_MAX { return 0; }
+  res_n := h.rows * h.hidden_dim;
+  kv_n := h.rows * h.kv_dim;
+  payload := (res_n + kv_n) * 4;
+  total := HSM_FRAME_HEAD_BYTES + payload + HSM_FRAME_TAIL_BYTES;
+  if residual.count < res_n || shared_kv.count < kv_n || out.count < total { return 0; }
+
+  er_put32(out, 0, HSM_FRAME_MAGIC);
+  er_put32(out, 4, HSM_FRAME_VERSION);
+  er_put32(out, 8, h.topology_gen);
+  er_put32(out, 12, cast,trunc(u32) h.seq_pos);
+  er_put64(out, 16, h.req_id);
+  er_put32(out, 24, cast,trunc(u32) h.stage_from);
+  er_put32(out, 28, cast,trunc(u32) h.stage_to);
+  er_put32(out, 32, cast,trunc(u32) h.layer_next);
+  er_put32(out, 36, cast,trunc(u32) h.rows);
+  er_put32(out, 40, cast,trunc(u32) h.hidden_dim);
+  er_put32(out, 44, cast,trunc(u32) h.kv_dim);
+
+  off := HSM_FRAME_HEAD_BYTES;
+  for i: 0..<res_n {
+    er_put32(out, off + 4 * i, f32_bits(residual[i]));
+  }
+  kv_off := off + res_n * 4;
+  for i: 0..<kv_n {
+    er_put32(out, kv_off + 4 * i, f32_bits(shared_kv[i]));
+  }
+  ck := er_fnv1a(out[0..<HSM_FRAME_HEAD_BYTES + payload]);
+  er_put32(out, HSM_FRAME_HEAD_BYTES + payload, ck);
+  return total;
+}
+
+hsm_frame_decode :: (
+  frame: [] u8,
+  expected_gen: u32,
+  expected_stage_to: int,
+  expected_layer_next: int,
+  expected_seq_pos: int,
+  expected_hidden_dim: int,
+  expected_kv_dim: int,
+  out_residual: [] f32,
+  out_shared_kv: [] f32
+) -> HsmFrameHeader #export_c #effects(all) {
+  h := HsmFrameHeader.{status = HSM_FRAME_TRUNCATED};
+  if frame.count < HSM_FRAME_HEAD_BYTES + HSM_FRAME_TAIL_BYTES {
+    return h;
+  }
+  if er_get32(frame, 0) != HSM_FRAME_MAGIC { h.status = HSM_FRAME_BAD_MAGIC; return h; }
+  if er_get32(frame, 4) != HSM_FRAME_VERSION { h.status = HSM_FRAME_BAD_VERSION; return h; }
+
+  h.topology_gen = er_get32(frame, 8);
+  if h.topology_gen < expected_gen { h.status = HSM_FRAME_STALE_GEN; return h; }
+  if h.topology_gen > expected_gen { h.status = HSM_FRAME_AHEAD_GEN; return h; }
+
+  h.seq_pos = cast(int) er_get32(frame, 12);
+  h.req_id = er_get64(frame, 16);
+  h.stage_from = cast(int) er_get32(frame, 24);
+  h.stage_to = cast(int) er_get32(frame, 28);
+  h.layer_next = cast(int) er_get32(frame, 32);
+  h.rows = cast(int) er_get32(frame, 36);
+  h.hidden_dim = cast(int) er_get32(frame, 40);
+  h.kv_dim = cast(int) er_get32(frame, 44);
+
+  if h.stage_to != expected_stage_to || h.layer_next != expected_layer_next {
+    h.status = HSM_FRAME_BAD_STAGE;
+    return h;
+  }
+  if h.seq_pos != expected_seq_pos {
+    h.status = HSM_FRAME_BAD_POS;
+    return h;
+  }
+  if h.rows <= 0 || h.rows > HSM_FRAME_ROWS_MAX ||
+     h.hidden_dim <= 0 || h.hidden_dim > HSM_FRAME_DIM_MAX ||
+     h.kv_dim < 0 || h.kv_dim > HSM_FRAME_DIM_MAX ||
+     h.hidden_dim != expected_hidden_dim || h.kv_dim != expected_kv_dim {
+    h.status = HSM_FRAME_BAD_GEOMETRY;
+    return h;
+  }
+  res_n := h.rows * h.hidden_dim;
+  kv_n := h.rows * h.kv_dim;
+  h.payload_bytes = (res_n + kv_n) * 4;
+  total := HSM_FRAME_HEAD_BYTES + h.payload_bytes + HSM_FRAME_TAIL_BYTES;
+  if frame.count < total { return h; }
+
+  want_ck := er_get32(frame, HSM_FRAME_HEAD_BYTES + h.payload_bytes);
+  got_ck := er_fnv1a(frame[0..<HSM_FRAME_HEAD_BYTES + h.payload_bytes]);
+  if want_ck != got_ck { h.status = HSM_FRAME_BAD_CHECKSUM; return h; }
+  if out_residual.count < res_n || out_shared_kv.count < kv_n {
+    h.status = HSM_FRAME_CAPACITY;
+    return h;
+  }
+
+  off := HSM_FRAME_HEAD_BYTES;
+  for i: 0..<res_n {
+    out_residual[i] = f32_from_bits(er_get32(frame, off + 4 * i));
+  }
+  kv_off := off + res_n * 4;
+  for i: 0..<kv_n {
+    out_shared_kv[i] = f32_from_bits(er_get32(frame, kv_off + 4 * i));
+  }
+  h.status = HSM_FRAME_OK;
+  return h;
+}
+
+// ---- Hybrid GDN (Stage-Local Recurrent) + QSA (Shared-KV Sideband) Synthetic Forward ----
+
+hsm_det_weight :: (layer: int, row: int, col: int) -> f32 #effects(all) {
+  v := ((layer * 31 + row * 17 + col * 13 + 7) % 9) - 4;
+  return f32(v) * 0.0625f32;
+}
+
+hsm_hybrid_embed :: (token_id: int, pos: int, out_x: [] f32) -> bool #export_c #effects(all) {
+  if token_id < 0 || token_id >= HSM_HYBRID_VOCAB || pos < 0 || out_x.count < HSM_HYBRID_HIDDEN {
+    return false;
+  }
+  for i: 0..<HSM_HYBRID_HIDDEN {
+    v := ((token_id * 19 + pos * 7 + i * 11 + 3) % 13) - 6;
+    out_x[i] = f32(v) * 0.125f32;
+  }
+  return true;
+}
+
+// Runs hybrid GDN (even layers: stage-local 3-tap causal conv + O(1) gated delta
+// recurrence) and QSA (odd layers: causal attention + shared-KV sideband coupling)
+// across layers [layer_start, layer_end). All GDN recurrent state stays 100% local
+// to the stage's slices; only `(x, shared_kv)` crosses a stage boundary.
+hsm_hybrid_run_layers :: (
+  layer_start: int,
+  layer_end: int,
+  pos: int,
+  x: [] f32,
+  shared_kv: [] f32,
+  gdn_conv: [] f32,
+  gdn_rec: [] f32,
+  qsa_k: [] f32,
+  qsa_v: [] f32
+) -> bool #export_c #effects(all) {
+  if layer_start < 0 || layer_end <= layer_start || layer_end > HSM_HYBRID_LAYERS { return false; }
+  if pos < 0 || pos >= HSM_HYBRID_MAX_POS { return false; }
+  if x.count < HSM_HYBRID_HIDDEN || shared_kv.count < HSM_HYBRID_KV_DIM { return false; }
+  span := layer_end - layer_start;
+  conv_stride := HSM_HYBRID_CONV_TAPS * HSM_HYBRID_HIDDEN;
+  kv_stride := HSM_HYBRID_MAX_POS * HSM_HYBRID_KV_DIM;
+  if gdn_conv.count < span * conv_stride || gdn_rec.count < span * HSM_HYBRID_HIDDEN ||
+     qsa_k.count < span * kv_stride || qsa_v.count < span * kv_stride {
+    return false;
+  }
+
+  for l: layer_start..<layer_end {
+    loc := l - layer_start;
+    if (l & 1) == 0 {
+      // GDN layer: stage-local 3-tap causal conv + O(1) gated delta state update
+      c_off := loc * conv_stride;
+      r_off := loc * HSM_HYBRID_HIDDEN;
+      next_x: [HSM_HYBRID_HIDDEN] f32;
+      for d: 0..<HSM_HYBRID_HIDDEN {
+        // Shift 3-tap conv history in-place (strictly stage-local)
+        t0 := gdn_conv[c_off + d];
+        t1 := gdn_conv[c_off + HSM_HYBRID_HIDDEN + d];
+        t2 := gdn_conv[c_off + 2 * HSM_HYBRID_HIDDEN + d];
+        gdn_conv[c_off + d] = t1;
+        gdn_conv[c_off + HSM_HYBRID_HIDDEN + d] = t2;
+        gdn_conv[c_off + 2 * HSM_HYBRID_HIDDEN + d] = x[d];
+        conv_y := 0.5f32 * x[d] + 0.25f32 * t2 + 0.125f32 * t1 + 0.0625f32 * t0;
+
+        // Gated delta recurrence: s_t = 0.75 * s_{t-1} + 0.25 * (conv_y + w * x)
+        proj: f32 = 0.0f32;
+        for j: 0..<HSM_HYBRID_HIDDEN {
+          proj = proj + hsm_det_weight(l, d, j) * x[j];
+        }
+        prev_s := gdn_rec[r_off + d];
+        new_s := 0.75f32 * prev_s + 0.25f32 * (conv_y + proj);
+        gdn_rec[r_off + d] = new_s;
+        next_x[d] = x[d] + 0.5f32 * new_s;
+      }
+      for d: 0..<HSM_HYBRID_HIDDEN { x[d] = next_x[d]; }
+    } else {
+      // QSA layer: projects Q/K/V, mixes shared_kv sideband, updates stage-local KV cache
+      kv_base := loc * kv_stride;
+      q_vec: [HSM_HYBRID_KV_DIM] f32;
+      k_vec: [HSM_HYBRID_KV_DIM] f32;
+      v_vec: [HSM_HYBRID_KV_DIM] f32;
+      for k: 0..<HSM_HYBRID_KV_DIM {
+        q_acc: f32 = 0.0f32;
+        k_acc: f32 = 0.0f32;
+        v_acc: f32 = 0.0f32;
+        for d: 0..<HSM_HYBRID_HIDDEN {
+          q_acc = q_acc + hsm_det_weight(l, k, d) * x[d];
+          k_acc = k_acc + hsm_det_weight(l + 7, k, d) * x[d];
+          v_acc = v_acc + hsm_det_weight(l + 13, k, d) * x[d];
+        }
+        q_vec[k] = q_acc;
+        k_vec[k] = k_acc + 0.25f32 * shared_kv[k];
+        v_vec[k] = v_acc;
+        qsa_k[kv_base + pos * HSM_HYBRID_KV_DIM + k] = k_vec[k];
+        qsa_v[kv_base + pos * HSM_HYBRID_KV_DIM + k] = v_vec[k];
+        // Publish updated shared-KV sideband for downstream QSA stages
+        shared_kv[k] = 0.5f32 * shared_kv[k] + 0.5f32 * k_vec[k];
+      }
+      // Causal dot-product attention (exact deterministic accumulation in f32)
+      ctx: [HSM_HYBRID_KV_DIM] f32;
+      inv_len := 1.0f32 / f32(pos + 1);
+      for t: 0..<pos + 1 {
+        dot: f32 = 0.0f32;
+        for k: 0..<HSM_HYBRID_KV_DIM {
+          dot = dot + q_vec[k] * qsa_k[kv_base + t * HSM_HYBRID_KV_DIM + k];
+        }
+        w := (1.0f32 + 0.125f32 * dot) * inv_len;
+        for k: 0..<HSM_HYBRID_KV_DIM {
+          ctx[k] = ctx[k] + w * qsa_v[kv_base + t * HSM_HYBRID_KV_DIM + k];
+        }
+      }
+      next_x: [HSM_HYBRID_HIDDEN] f32;
+      for d: 0..<HSM_HYBRID_HIDDEN {
+        o_acc: f32 = 0.0f32;
+        for k: 0..<HSM_HYBRID_KV_DIM {
+          o_acc = o_acc + hsm_det_weight(l + 19, d, k) * ctx[k];
+        }
+        next_x[d] = x[d] + 0.5f32 * o_acc;
+      }
+      for d: 0..<HSM_HYBRID_HIDDEN { x[d] = next_x[d]; }
+    }
+  }
+  return true;
+}
+
+hsm_hybrid_greedy_token :: (x: [] f32) -> int #export_c #effects(all) {
+  if x.count < HSM_HYBRID_HIDDEN { return -1; }
+  best_tok := 0; // mutant: equivalent (iteration v == 0 always assigns best_tok = 0)
+  best_logit: f32 = -1.0e30f32;
+  for v: 0..<HSM_HYBRID_VOCAB { // mutant: equivalent (hsm_det_weight has period 9 in v, so v=64 equals v=1 and never strictly exceeds best_logit)
+    acc: f32 = 0.0f32;
+    for d: 0..<HSM_HYBRID_HIDDEN {
+      acc = acc + hsm_det_weight(29, v, d) * x[d];
+    }
+    if v == 0 || acc > best_logit {
+      best_logit = acc;
+      best_tok = v;
+    }
+  }
+  return best_tok;
+}
+
+// ---- Per-Stage Ch 195 `PkReceipt`-Compatible Digests & N-Leg Settlement Chain ----
+
+hsm_sha256_f32_slice :: (vals: [] f32, out_digest: [] u8) #effects(all) {
+  state: [112] u8;
+  #assert sha256_init(state[..]) == SHA_OK;
+  word: [4] u8;
+  for i: 0..<vals.count {
+    er_put32(word[..], 0, f32_bits(vals[i]));
+    #assert sha256_update_checked(state[..], word[..], false) == SHA_OK;
+  }
+  #assert sha256_final_checked(state[..], out_digest[0..<32], false) == SHA_OK;
+}
+
+hsm_build_stage_receipt :: (
+  stage_idx: int,
+  topology_gen: int,
+  req_id: u64,
+  seq_pos: int,
+  weight_bytes: int,
+  kv_bytes: int,
+  stage_in: [] f32,
+  stage_out: [] f32
+) -> HsmStageReceipt #export_c #effects(all) {
+  r: HsmStageReceipt;
+  if stage_idx < 0 || stage_idx >= HSM_STAGES_MAX || topology_gen <= 0 || seq_pos < 0 {
+    return r;
+  }
+  if weight_bytes <= 0 || kv_bytes < 0 || stage_in.count <= 0 || stage_out.count <= 0 {
+    return r;
+  }
+  hsm_sha256_f32_slice(stage_in, r.input_sha256[..]);
+  hsm_sha256_f32_slice(stage_out, r.output_sha256[..]);
+  r.valid = true;
+  r.stage_idx = stage_idx;
+  r.topology_gen = topology_gen;
+  r.req_id = req_id;
+  r.seq_pos = seq_pos;
+  r.weight_bytes = weight_bytes;
+  r.kv_bytes = kv_bytes;
+  return r;
+}
+
+// Settlement weight for `psionic@c93b2e1d` N-leg split payout: (weight_bytes + kv_bytes).
+hsm_stage_settlement_weight :: (r: HsmStageReceipt) -> int #export_c #effects(all) {
+  if !r.valid { return 0; }
+  return r.weight_bytes + r.kv_bytes;
+}
+
+hsm_verify_receipt_chain :: (
+  receipts: [] HsmStageReceipt,
+  n_stages: int,
+  topology_gen: int,
+  req_id: u64,
+  seq_pos: int
+) -> bool #export_c #effects(all) {
+  if n_stages < HSM_STAGES_MIN || n_stages > HSM_STAGES_MAX || receipts.count < n_stages {
+    return false;
+  }
+  for i: 0..<n_stages {
+    r := receipts[i];
+    if !r.valid || r.stage_idx != i || r.topology_gen != topology_gen ||
+       r.req_id != req_id || r.seq_pos != seq_pos || r.weight_bytes <= 0 || r.kv_bytes < 0 {
+      return false;
+    }
+    if i > 0 {
+      prev := receipts[i - 1];
+      for b: 0..<32 {
+        if prev.output_sha256[b] != r.input_sha256[b] { return false; }
+      }
+    }
+  }
+  return true;
+}
+
+// ---- Mode S3 WAN `mesh-moa` Deterministic Consensus Arbiter ----
+
+hsm_moa_candidate_score :: (
+  valid: bool,
+  exec_exact_ok: bool,
+  tool_schema_valid: bool,
+  pylon_xp_level: int
+) -> int #export_c #effects(all) {
+  if !valid { return 0; }
+  xp := pylon_xp_level;
+  if xp < 0 { xp = 0; } // mutant: equivalent (at xp == 0, assigning 0 is a no-op)
+  if xp > 10 { xp = 10; } // mutant: equivalent (at xp == 10, assigning 10 is a no-op)
+  s := 1000 + xp * 4;
+  if exec_exact_ok { s += 400; }
+  if tool_schema_valid { s += 200; }
+  return s;
+}
+
+// Deterministic consensus & conflict arbiter for Mode S3 `mesh-moa` (`N = 2..8`):
+// - Strict majority quorum = (n_candidates / 2) + 1 (2-of-3, 3-of-4, 3-of-5, ...).
+// - Short-circuits immediately (`HSM_MOA_SHORT_CIRCUIT_WINNER`) when >= quorum
+//   valid candidates share a normalized cluster_id AND pass deterministic checks
+//   (`exec_exact_ok && tool_schema_valid`), selecting highest `pylon_xp_level`.
+// - Otherwise returns `HSM_MOA_ESCALATE_REDUCER` with hedged top-2 targets ranked
+//   by deterministic score & XP (or `HSM_MOA_REFUSE_NO_VALID` if 0 valid).
+hsm_arbitrate_moa :: (
+  n_candidates: int,
+  valid: [] bool,
+  exec_exact_ok: [] bool,
+  tool_schema_valid: [] bool,
+  cluster_id: [] int,
+  pylon_xp_level: [] int
+) -> HsmMoaDecision #export_c #effects(all) {
+  res := HsmMoaDecision.{
+    verdict = HSM_MOA_BAD_INPUT,
+    quorum = 0,
+    winner_idx = -1,
+    agree_count = 0,
+    reducer_primary_idx = -1,
+    reducer_hedge_idx = -1
+  };
+  if n_candidates < HSM_MOA_MIN_CANDIDATES || n_candidates > HSM_MOA_MAX_CANDIDATES {
+    return res;
+  }
+  if valid.count < n_candidates || exec_exact_ok.count < n_candidates ||
+     tool_schema_valid.count < n_candidates || cluster_id.count < n_candidates ||
+     pylon_xp_level.count < n_candidates {
+    return res;
+  }
+  for i: 0..<n_candidates {
+    if cluster_id[i] < 0 { return res; }
+  }
+
+  quorum := (n_candidates / 2) + 1;
+  res.quorum = quorum;
+
+  // Evaluate deterministic-passing cluster agreement
+  best_cluster_count := 0;
+  best_winner: int;
+  best_winner_xp: int;
+  for i: 0..<n_candidates {
+    if !valid[i] || !exec_exact_ok[i] || !tool_schema_valid[i] { continue; }
+    cnt := 0;
+    for j: 0..<n_candidates {
+      if valid[j] && exec_exact_ok[j] && tool_schema_valid[j] && cluster_id[j] == cluster_id[i] {
+        cnt += 1;
+      }
+    }
+    if cnt > best_cluster_count || (cnt == best_cluster_count && pylon_xp_level[i] > best_winner_xp) {
+      best_cluster_count = cnt;
+      best_winner = i;
+      best_winner_xp = pylon_xp_level[i];
+    }
+  }
+  res.agree_count = best_cluster_count;
+
+  if best_cluster_count >= quorum {
+    res.verdict = HSM_MOA_SHORT_CIRCUIT_WINNER;
+    res.winner_idx = best_winner;
+    return res;
+  }
+
+  // No quorum: select hedged top-2 valid candidates for reducer synthesis
+  p1 := -1;
+  s1: int;
+  p2: int;
+  s2: int;
+  for i: 0..<n_candidates {
+    if !valid[i] { continue; }
+    sc := hsm_moa_candidate_score(true, exec_exact_ok[i], tool_schema_valid[i], pylon_xp_level[i]);
+    if sc > s1 {
+      p2 = p1; s2 = s1;
+      p1 = i; s1 = sc;
+    } else if sc > s2 {
+      p2 = i; s2 = sc;
+    }
+  }
+
+  if p1 < 0 {
+    res.verdict = HSM_MOA_REFUSE_NO_VALID;
+    return res;
+  }
+  res.verdict = HSM_MOA_ESCALATE_REDUCER;
+  res.reducer_primary_idx = p1;
+  res.reducer_hedge_idx = p2;
+  return res;
+}
