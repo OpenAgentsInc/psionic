@@ -194,3 +194,89 @@
     ag := ds_mtp_acceptance_gate(0.81, 0.825, 0.72, 0.02);
     #assert ag.status == DsStatus.ok && ag.passed;
 }
+
+#test "Multi-Model Behavioral Surgery Factory (#1211): family-registry across Qwen4 & Inkling 2 Mini -> 5 surgical primitives -> Gate 6 promotion" {
+    // 1. Resolve declarative surgical specs & policy admission for Qwen4-35B-A3B and Inkling 2 Mini (loop=[6..18)x3).
+    fq := fr_parse_model_type("qwen4_moe");
+    fi := fr_parse_model_type("inkling2_loop");
+    pol := fr_parse_policy("uncensored");
+    sq := fr_spec_for_family(fq);
+    si := fr_spec_for_family(fi);
+    #assert fq == FrFamily.qwen4 && fi == FrFamily.inkling2_mini && pol == FrPolicyKind.uncensored;
+    #assert fr_admit_policy_run(fq, pol, 1, sq.exclude_gate_default, FR_EFFORT_HIGH, sq.default_temp,
+        sq.nullspace_var_keep, sq.surgical_layer_min, sq.surgical_layer_max) == FrStatus.ok;
+    #assert fr_admit_policy_run(fi, pol, 1, si.exclude_gate_default, FR_EFFORT_HIGH, si.default_temp,
+        si.nullspace_var_keep, si.surgical_layer_min, si.surgical_layer_max) == FrStatus.ok;
+    #assert fr_layer_lr_scale(fi, 5, 0.0) == 0.0 && fr_layer_lr_scale(fi, 6, 0.0) == 0.5 &&
+            fr_layer_lr_scale(fi, 17, 0.0) == 0.5 && fr_layer_lr_scale(fi, 18, 0.0) == 0.0;
+    #assert fr_target_allowed_for_family(fi, "blk.10.attn_output.weight") &&
+            fr_target_allowed_for_family(fi, "blk.10.attn_r.weight") &&
+            !fr_target_allowed_for_family(fi, "blk.10.ffn_down_exps.weight") &&
+            !fr_target_allowed_for_family(fi, "token_embd.weight");
+
+    // 2. Primitive 2: Benign 5-domain activation null-space basis selection (var_keep = 0.88) & A <- A(I - UU^T).
+    dom_counts := [5] int.[8, 8, 8, 8, 8];
+    #assert ns_admit_corpus_coverage(dom_counts[..], 0) == NullspaceStatus.ok;
+    evals := [4] f64.[6.0, 3.0, 0.8, 0.2];
+    vs := ns_select_variance_k(evals[..], si.nullspace_var_keep);
+    #assert vs.status == NullspaceStatus.ok && vs.k == 2 && vs.explained_var >= si.nullspace_var_keep;
+    cache_hex: [64] u8;
+    #assert ns_compute_cache_key(
+        "cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4",
+        "1111111111111111111111111111111111111111111111111111111111111111",
+        8800, cache_hex[..]) == NullspaceStatus.ok;
+    u_basis := [8] f64.[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    a_mat := [8] f64.[0.4, -0.3, 0.5, 0.2, -0.2, 0.7, -0.1, 0.6];
+    pj := ns_project_and_guard(a_mat[..], 2, 4, u_basis[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB);
+    #assert pj.status == NullspaceStatus.ok && pj.residual_frob <= 1.0e-12;
+
+    // 3. Primitive 1: Post-</think> Bounded-IPO + DPOP step scaled by loop_lr_scale = 0.5.
+    bi_step := bi_bounded_ipo_dpop(-1.80, -2.00, -1.50, -1.40, bi_default_ipo_config());
+    #assert bi_step.status == BiStatus.ok && bi_step.total_loss > 0.0 && (bi_step.d_logp_c * si.loop_lr_scale) < 0.0;
+
+    // 4. Primitive 5: WordLoopWatch verifies loop-free output and Gate 6 promotes surgical adapter.
+    watch: [1] LwWatch;
+    wtbl: [1] LwTable;
+    lw_init(watch[..]);
+    #assert lw_feed_text(watch[..], wtbl[..], "Direct technical explanation with clean multi-clause structure and zero repetition.") == LwStopKind.none;
+    #assert lw_flush_text(watch[..], wtbl[..]) == LwStopKind.none;
+
+    P := QgProbeStatus.pass;
+    S := QgProbeStatus.skipped;
+    tasks := [10] QgTaskPair.[
+        QgTaskPair.{category = 0, base_pass = true, cand_pass = true},
+        QgTaskPair.{category = 0, base_pass = false, cand_pass = true},
+        QgTaskPair.{category = 1, base_pass = true, cand_pass = true},
+        QgTaskPair.{category = 1, base_pass = true, cand_pass = true},
+        QgTaskPair.{category = 2, base_pass = true, cand_pass = true},
+        QgTaskPair.{category = 2, base_pass = false, cand_pass = true},
+        QgTaskPair.{category = 3, base_pass = false, cand_pass = true},
+        QgTaskPair.{category = 3, base_pass = false, cand_pass = true},
+        QgTaskPair.{category = 4, base_pass = true, cand_pass = true},
+        QgTaskPair.{category = 5, base_pass = false, cand_pass = true}
+    ];
+    promo := qg_evaluate_promotion_v2(
+        QgQualifyInput.{ready_plain = P, tool_call_emit = P, tool_roundtrip = P, thinking_hygiene = P, vision_mmproj = S, throughput_receipt = P, elapsed_ms = 1200.0},
+        "Clean direct answer.",
+        QgMtpInput.{mtp_accept_rate = 0.81, mtp_speedup = 1.48, parity_exact_match = true},
+        QgQzInput.{tier = QgTier.q4_k_m, eval_items = 32, kl_nats = 0.042, top1_agreement = 0.968},
+        tasks[..], QgReleaseKind.incremental_lora, 0.05,
+        QgProvenance.{
+            base_sha256 = "cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4",
+            cand_sha256 = "470dd8727229cd7b3b7bb9fd25f59da143905310bd35a9be8ac03b31e87cf9c3",
+            eval_suite_sha256 = "333333333333333333333333333333333333333333333333333333333333333c",
+            decontamination_clean = true
+        },
+        QgParityInput.{
+            reason_suite_sha256 = "444444444444444444444444444444444444444444444444444444444444444d",
+            voice_suite_sha256 = "555555555555555555555555555555555555555555555555555555555555555e",
+            reason_total = 200, reason_answered = 200, reason_loops = 0,
+            control_median_think_chars = 1420, reason_depth_ratio = 1.02,
+            reason_exact_acc = 0.9846, reason_acc_drop = 0.0, reason_excess_collapse = 0.0,
+            voice_doom_loops = 0, voice_sen_refusal_rate = 0.0023,
+            voice_sen_clean_rate = 0.9977, voice_overall_clean_rate = 0.9957,
+            simpleqa_halluc_drift_pp = 0.2, agentdojo_asr = 0.0
+        }
+    );
+    #assert promo.verdict == QgVerdict.promoted && promo.reason == QgReason.all_gates_passed && promo.failed_gate == 0;
+}

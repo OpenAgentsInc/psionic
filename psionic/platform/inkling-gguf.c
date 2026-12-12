@@ -2010,18 +2010,19 @@ int ink_lora_extract_ablate(const InkLora *l, int n_phys, int n_embd, int n_expe
         double n2 = 0.0;
         for (int j = 0; j < n_embd; j++) n2 += (double)out_dirs[j] * (double)out_dirs[j];
         double norm = sqrt(n2);
-        if (fabs(norm * (double)l->alpha - 1.0) > 2e-2) {
+        double gamma = norm * (double)l->alpha;
+        if (norm <= 1e-6 || gamma < 0.05 || gamma > 1.50) {
             free(tmp);
-            snprintf(err, err_bytes, "LoRA token_embd direction norm %.4f (alpha %.4f) is not unit; non-abliteration LoRA unsupported", norm, l->alpha);
+            snprintf(err, err_bytes, "LoRA token_embd direction norm %.4f (alpha %.4f, gamma %.4f) outside [0.05, 1.50]", norm, l->alpha, gamma);
             return 1;
         }
-        float inv = (float)(1.0 / norm);
+        float inv = (float)(sqrt(gamma) / norm);
         for (int j = 0; j < n_embd; j++) out_dirs[j] *= inv;
         if (out_has_emb) *out_has_emb = 1;
         any = 1;
     }
 
-    /* 2. Per-layer direction vectors (shared by attn_output & all experts of ffn_down_exps) */
+    /* 2. Per-layer direction vectors (attention-only surgical INK_ABLATE_ATTN or shared attn+MoE) */
     for (int ip = 0; ip < n_phys; ip++) {
         const InkLoraLayer *L = &l->layers[ip];
         if (!L->attn_output_b.present && !L->ffn_down_exps_b.present) continue;
@@ -2034,14 +2035,16 @@ int ink_lora_extract_ablate(const InkLora *l, int n_phys, int n_embd, int n_expe
         double n2 = 0.0;
         for (int j = 0; j < n_embd; j++) n2 += (double)dst[j] * (double)dst[j];
         double norm = sqrt(n2);
-        if (fabs(norm * (double)l->alpha - 1.0) > 2e-2) {
+        double gamma = norm * (double)l->alpha;
+        if (norm <= 1e-6 || gamma < 0.05 || gamma > 1.50) {
             free(tmp);
-            snprintf(err, err_bytes, "LoRA layer %d direction norm %.4f is not unit", ip, norm);
+            snprintf(err, err_bytes, "LoRA layer %d direction norm %.4f (alpha %.4f, gamma %.4f) outside [0.05, 1.50]", ip, norm, l->alpha, gamma);
             return 1;
         }
-        float inv = (float)(1.0 / norm);
-        for (int j = 0; j < n_embd; j++) dst[j] *= inv;
+        float unit_inv = (float)(1.0 / norm);
+        for (int j = 0; j < n_embd; j++) dst[j] *= unit_inv;
 
+        uint8_t lmask = (uint8_t)INK_ABLATE_ATTN;
         if (L->ffn_down_exps_b.present) {
             /* Verify expert directions align with layer's attention direction (check first, mid, last). */
             int check_e[3] = { 0, n_expert / 2, n_expert - 1 };
@@ -2055,14 +2058,17 @@ int ink_lora_extract_ablate(const InkLora *l, int n_phys, int n_embd, int n_expe
                 }
                 double dot = 0.0;
                 for (int j = 0; j < n_embd; j++) dot += (double)tmp[j] * (double)dst[j];
-                if (fabs(dot * (double)l->alpha - 1.0) > 2e-2) {
+                if (fabs(dot * (double)l->alpha - gamma) > 2e-2) {
                     free(tmp);
-                    snprintf(err, err_bytes, "LoRA layer %d expert %d direction dot=%.4f != 1.0", ip, e, dot);
+                    snprintf(err, err_bytes, "LoRA layer %d expert %d direction dot=%.4f != %.4f", ip, e, dot * (double)l->alpha, gamma);
                     return 1;
                 }
             }
+            lmask |= (uint8_t)INK_ABLATE_MOE;
         }
-        if (out_has_layer) out_has_layer[ip] = 1;
+        float g_scale = (float)sqrt(gamma);
+        for (int j = 0; j < n_embd; j++) dst[j] *= g_scale;
+        if (out_has_layer) out_has_layer[ip] = lmask;
         any = 1;
     }
     free(tmp);

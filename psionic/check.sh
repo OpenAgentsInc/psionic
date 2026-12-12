@@ -87,6 +87,27 @@ EOF
         ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 "$gs_tmp/gpu_spec_san"
         exit 0
     fi
+    if [[ $hsm_req == family-registry || $hsm_req == post-train/family-registry ]]; then
+        "$coax" test psionic/lib/post-train/family-registry.coax
+        "$coax" test psionic/lib/post-train/family-registry.coax --release
+        "$coax" mutate psionic/lib/post-train/family-registry.coax --root-only --jobs "$jobs"
+        fr_tmp=$(mktemp -d "${TMPDIR:-/tmp}/psionic-family-registry-check.XXXXXX")
+        trap 'rm -rf "$fr_tmp"' EXIT
+        cat > "$fr_tmp/surgery_bundle.coax" <<EOF
+#load "$root/psionic/lib/post-train/bounded-ipo.coax";
+#load "$root/psionic/lib/post-train/nullspace.coax";
+#load "$root/psionic/lib/post-train/lexical-audit.coax";
+#load "$root/psionic/lib/post-train/loop-watch.coax";
+#load "$root/psionic/lib/post-train/quarantine-gate.coax";
+#load "$root/psionic/lib/post-train/family-registry.coax";
+EOF
+        "$coax" c "$fr_tmp/surgery_bundle.coax" --pkg coax=coax/lib --library --release --header "$fr_tmp/surgery_bundle.h" > "$fr_tmp/surgery_bundle.c"
+        "$cc" -std=c11 -O2 -g -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -Wno-unknown-pragmas -I"$fr_tmp" -Ipsionic/platform "$fr_tmp/surgery_bundle.c" psionic/platform/psionic-sgmv-lora.c psionic/platform/inkling-safetensors.c psionic/platform/inkling-gguf.c psionic/tests/family_registry_surgery_test.c -lm -lpthread -o "$fr_tmp/family_registry_plain"
+        "$fr_tmp/family_registry_plain"
+        "$cc" -std=c11 -O1 -g -ffp-contract=off -fno-fast-math -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -Wno-unknown-pragmas -I"$fr_tmp" -Ipsionic/platform "$fr_tmp/surgery_bundle.c" psionic/platform/psionic-sgmv-lora.c psionic/platform/inkling-safetensors.c psionic/platform/inkling-gguf.c psionic/tests/family_registry_surgery_test.c -lm -lpthread -o "$fr_tmp/family_registry_san"
+        ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 "$fr_tmp/family_registry_san"
+        exit 0
+    fi
 fi
 # A mesh-only request skips unrelated weight/text oracle provisioning.
 if [[ ${#only[@]} -gt 0 ]]; then

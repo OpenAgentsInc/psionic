@@ -1360,7 +1360,7 @@ static int dispatch_moe_mma(InkSession *s, int il, int ip, int64_t np, int64_t g
              a_u32v(s->moe_hid_bf16, 0, n_entries * (n_ff / 2)),
              a_slot, a_base, a_cnt, a_pair,
              a_f32v(s->moe_down_out, 0, (int64_t)s->batch * n_used * d));
-        int ablate_ip = (s->has_ablate && ip < 32 && s->ablate_has_layer[ip]);
+        int ablate_ip = (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_MOE));
         if (ablate_ip) {
             CALL(s, K_MOE_SUM_DOWN, np * d, a_int(d), a_int(np), a_int(n_used),
                  a_f32v(s->moe_down_out, 0, np * n_used * d), a_f32v(s->o_raw, 0, np * d));
@@ -1483,7 +1483,7 @@ static int dispatch_moe_mma(InkSession *s, int il, int ip, int64_t np, int64_t g
         at += chunk;
     }
 
-    if (s->has_ablate && ip < 32 && s->ablate_has_layer[ip]) {
+    if (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_MOE)) {
         CALL(s, K_MOE_SUM_DOWN, np * d, a_int(d), a_int(np), a_int(n_used),
              a_f32v(s->moe_down_out, 0, np * n_used * d), a_f32v(s->o_raw, 0, np * d));
         CALL(s, K_ABLATE_DIR, np, a_int(d), a_int((int64_t)(1 + ip) * d),
@@ -1798,7 +1798,7 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
     }
     PcArg blk_arg = block_start ? a_f32v(s->blocks, (int64_t)(*n_blocks) * stack, nd) : a_f32v(s->dummy_f32, 0, 64);
     const InkTensor *wo = &L->attn_output;
-    int ablate_ip = (s->has_ablate && ip < 32 && s->ablate_has_layer[ip]);
+    int ablate_ip = (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_ATTN));
     if (!ablate_ip && np == 1 && wo->type == INK_GGML_Q8_0 && !s->no_tables && !s->oracle_q8 && d % 4 == 0 && n_q % 32 == 0 &&
         (size_t)(d * (n_q / 32)) <= s->mv_part_floats) {
         int64_t blocks = n_q / 32, lrows = (int64_t)(wo->nbytes / (uint64_t)(blocks * 34));
@@ -1921,7 +1921,7 @@ static int dispatch_layer_moe(InkSession *s, int il, int ip, int64_t np, PcBuffe
                  a_view(c->dn, 0, dn_words), a_view(c->dn, 0, dn_words * 2),
                  a_f32v(s->gu_part, 0, gu_n), a_u32v(ids, tok * n_used, n_used), a_f32v(s->moe_wts, tok * n_used, n_used),
                  a_f32v(s->dn_part, 0, n_parts * d));
-            if (np == 1 && !(s->has_ablate && ip < 32 && s->ablate_has_layer[ip])) {
+            if (np == 1 && !(s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_MOE))) {
                 /* One token: the sum, the post shortconv and the residual add together. */
                 CALL(s, K_SUM_POST, (d + 31) / 32, a_int(d), a_int(n_parts), a_int(0),
                      a_f32v(s->dn_part, 0, n_parts * d), a_tensor_f32(s, &L->ffn_post_conv), a_f32v(s->conv_fo[il], 0, d * 3),
@@ -1958,7 +1958,7 @@ static int dispatch_layer_moe(InkSession *s, int il, int ip, int64_t np, PcBuffe
              a_f32v(s->moe_wts, 0, np * n_used),
              a_f32v(s->moe_out, 0, nd));
     }
-    if (s->has_ablate && ip < 32 && s->ablate_has_layer[ip]) {
+    if (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_MOE)) {
         CALL(s, K_ABLATE_DIR, np, a_int(d), a_int((int64_t)(1 + ip) * d),
              a_f32v(s->ablate_dirs, 0, (1 + hp->n_phys) * d), a_f32v(s->moe_out, 0, nd));
     }
@@ -5176,7 +5176,7 @@ static int dispatch_layer_slots_cuda(InkSession *s, int il, int ip, InkSession *
     } else {
         if (dispatch_mv(s, wo, np, d, n_q, 0, s->attn_out, 0, s->o_raw, 0)) return 1;
     }
-    if (s->has_ablate && ip < 32 && s->ablate_has_layer[ip]) {
+    if (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_ATTN)) {
         CALL(s, K_ABLATE_DIR, np, a_int(d), a_int((int64_t)(1 + ip) * d), a_f32v(s->ablate_dirs, 0, (1 + hp->n_phys) * d), a_f32v(s->o_raw, 0, nd));
     }
     for (int64_t j = 0; j < np; j++) {
@@ -5234,7 +5234,7 @@ static int dispatch_layer_slots_cuda(InkSession *s, int il, int ip, InkSession *
              a_view(c->dn, 0, (int64_t)((size_t)c->cap * c->dn_bytes / 4)), a_view(c->dn, 0, (int64_t)((size_t)c->cap * c->dn_bytes / 2)),
              a_f32v(s->moe_hid, 0, np * n_used * n_ff), a_u32v(ids, 0, np * n_used), a_f32v(s->moe_wts, 0, np * n_used), a_f32v(s->moe_out, 0, nd));
     }
-    if (s->has_ablate && ip < 32 && s->ablate_has_layer[ip]) {
+    if (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_MOE)) {
         CALL(s, K_ABLATE_DIR, np, a_int(d), a_int((int64_t)(1 + ip) * d), a_f32v(s->ablate_dirs, 0, (1 + hp->n_phys) * d), a_f32v(s->moe_out, 0, nd));
     }
     for (int64_t j = 0; j < np; j++) {

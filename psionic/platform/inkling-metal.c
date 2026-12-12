@@ -1974,10 +1974,11 @@ static int dispatch_layer(InkSession *s, PmBatch *bp, int il, int ip, int *n_blo
     prof_mark(bp, 2); batch = *bp; /* 2: conv+clip+kv_store + GQA attn */
 
     /* Output projection + fused post shortconv + residual (Sprint 62/63/68: Q4_B32_SPLIT uint2 in-place cur!) */
-    int ablate_ip = (s->has_ablate && ip < 32 && s->ablate_has_layer[ip]);
+    int ablate_attn_ip = (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_ATTN));
+    int ablate_moe_ip  = (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_MOE));
     if (attn_o_inplace) {
         if (is_blk) (*n_blocks)++;
-        if (ablate_ip) {
+        if (ablate_attn_ip) {
             if (s->fast_buf && s->fast_is_q8s && FL->attn_output_s.qs.off >= 0) {
                 CALL(s, batch, K_DV_Q8S_NB, (d + 3) / 4, a_int(d), a_int(n_q), a_int(1),
                      a_int(0), a_int(0), a_int(0), a_f32(0.0f),
@@ -2039,7 +2040,7 @@ static int dispatch_layer(InkSession *s, PmBatch *bp, int il, int ip, int *n_blo
     } else {
         if (dispatch_mv(s, batch, &L->attn_output, d, n_q, 0, s->attn_out, 0, s->o_raw, 0)) return 1;
         pm_barrier(batch);
-        if (ablate_ip) {
+        if (ablate_attn_ip) {
             CALL(s, batch, K_ABLATE_DIR, 1, a_int(d), a_int((int64_t)(1 + ip) * d),
                  a_ablate_dirs(s), a_f32v(s->o_raw, 0, d));
             pm_barrier(batch);
@@ -2336,7 +2337,7 @@ static int dispatch_layer(InkSession *s, PmBatch *bp, int il, int ip, int *n_blo
     /* MoE down + weighted sum + fused post shortconv & residual add (Sprint 69/70: 288 TGs 8r/TG md_8r_nobar, Q4_B32_SPLIT for Q8_0 layers!) */
     int64_t dn_items = (d + INK_D - 1) / INK_D;
     PmBuffer ffn_res = moe_dn_inplace ? s->cur : s->ffn_inp;
-    if (ablate_ip) {
+    if (ablate_moe_ip) {
         int has_p1_fast = ((s->fast_buf && FL->moe_dn_q4s.qs.off >= 0) ||
                            (s->iq4s_buf && FL->moe_dn_iq4s.qs.off >= 0));
         if (has_p1_fast) {
@@ -6872,7 +6873,7 @@ static int dispatch_layer_batch(InkSession *s, PmBatch *bp, int il, int ip, int 
         if (dispatch_mm(s, batch, &L->attn_output, d, n_q, nb, s->attn_out, 0, s->o_raw, 0)) return 1;
     }
     pm_barrier(batch);
-    if (s->has_ablate && ip < 32 && s->ablate_has_layer[ip]) {
+    if (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_ATTN)) {
         CALL(s, batch, K_ABLATE_DIR, nb, a_int(d), a_int((int64_t)(1 + ip) * d),
              a_ablate_dirs(s), a_f32v(s->o_raw, 0, bd));
         pm_barrier(batch);
@@ -7365,7 +7366,7 @@ static int dispatch_layer_batch(InkSession *s, PmBatch *bp, int il, int ip, int 
              a_f32v(s->moe_out, 0, bd));
     }
     pm_barrier(batch);
-    if (s->has_ablate && ip < 32 && s->ablate_has_layer[ip]) {
+    if (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_MOE)) {
         CALL(s, batch, K_ABLATE_DIR, nb, a_int(d), a_int((int64_t)(1 + ip) * d),
              a_ablate_dirs(s), a_f32v(s->moe_out, 0, bd));
         pm_barrier(batch);
@@ -7879,8 +7880,9 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
     pm_barrier(batch);
 
     /* Wave 6: Attn output proj (Lossless Q8S, MMA32 Q4S, or Lossless Q8_0 MMA32) + post-conv + raw_log + residual! */
-    int ablate_ip = (s->has_ablate && ip < 32 && s->ablate_has_layer[ip]);
-    if (ablate_ip) {
+    int ablate_attn_ip = (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_ATTN));
+    int ablate_moe_ip  = (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_MOE));
+    if (ablate_attn_ip) {
         if (s->fast_buf && s->fast_is_q8s && FL->attn_output_s.qs.off >= 0) {
             CALL(s, batch, K_DV_Q8S_NB, (d + 3) / 4, a_int(d), a_int(n_q), a_int(nb),
                  a_int(0), a_int(0), a_int(0), a_f32(0.0f),
@@ -8093,7 +8095,7 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
 
     /* Wave 10: 2-pass parallel-expert MoE Down (4.05x faster, 354+ GB/s, 100% bit-exact!) + L2 reduce/conv/residual! */
     int64_t dn_gpe = (d + 15) / 16;
-    if (ablate_ip) {
+    if (ablate_moe_ip) {
         if (FL->moe_dn_q4s.qs.off >= 0 && !s->fast_is_q8s) {
             PmArg da[] = {
                 a_int(d), a_int(n_ff), a_int(nb), a_int(hp->n_expert_used),
@@ -8868,7 +8870,8 @@ static int dispatch_layer_slots_nb(InkSession *s, PmBatch *bp, int il, int ip, i
     }
     if (did_red) pm_barrier(batch);
 
-    int ablate_ip = (s->has_ablate && ip < 32 && s->ablate_has_layer[ip]);
+    int ablate_attn_ip = (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_ATTN));
+    int ablate_moe_ip  = (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_MOE));
     if (s->fast_buf && s->fast_is_q8s && FL->attn_output_s.qs.off >= 0) {
         CALL(s, batch, K_DV_Q8S_NB, (d + 3) / 4, a_int(d), a_int(n_q), a_int(nb), a_int(0), a_int(0), a_int(0), a_f32(0.0f),
              a_fast_u32(s, &FL->attn_output_s.qs), a_fast_u16(s, &FL->attn_output_s.ds), a_f32v(s->attn_out, 0, nb * n_q), a_f32v(s->o_raw, 0, bd));
@@ -8880,7 +8883,7 @@ static int dispatch_layer_slots_nb(InkSession *s, PmBatch *bp, int il, int ip, i
              a_tensor_u16(s, &L->attn_output), a_f32v(s->attn_out, 0, nb * n_q), a_f32v(s->o_raw, 0, bd));
     }
     pm_barrier(batch);
-    if (ablate_ip) {
+    if (ablate_attn_ip) {
         for (int j = 0; j < nb; j++) {
             CALL(s, batch, K_POST_CONV_ABLATE_RES_NB, 1, a_int(d), a_int(1), a_int(is_blk ? 0 : 1), a_int(1),
                  a_f32v(s->o_raw, (int64_t)j * d, d), a_int((int64_t)(1 + ip) * d), a_ablate_dirs(s),
@@ -9015,7 +9018,7 @@ static int dispatch_layer_slots_nb(InkSession *s, PmBatch *bp, int il, int ip, i
     }
     pm_barrier(batch);
 
-    if (ablate_ip) {
+    if (ablate_moe_ip) {
         for (int j = 0; j < nb; j++) {
             CALL(s, batch, K_MOE_SUM_ABLATE_CONV_NB, 1, a_int(d), a_int(1), a_int(hp->n_expert_used), a_int(1),
                  a_f32v(s->moe_slot_out, (int64_t)j * hp->n_expert_used * d, hp->n_expert_used * d),

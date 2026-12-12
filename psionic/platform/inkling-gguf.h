@@ -179,8 +179,11 @@ const uint32_t *ink_ggml_grid_table(size_t *out_u32_count);
 
 int  ink_lora_open(const char *path, InkLora *l, char *err, size_t err_bytes);
 void ink_lora_close(InkLora *l);
-/* Extract normalized direction-ablation vectors into out_dirs[(1 + n_phys) * n_embd]:
-   slot 0 = token_embd, slot 1 + ip = layer ip (shared by attn_output & ffn_down_exps). */
+#define INK_ABLATE_ATTN 1u
+#define INK_ABLATE_MOE  2u
+
+/* Extract direction-ablation / surgical rank-1 vectors into out_dirs[(1 + n_phys) * n_embd]:
+   slot 0 = token_embd, slot 1 + ip = layer ip; out_has_layer[ip] carries INK_ABLATE_ATTN / INK_ABLATE_MOE. */
 int  ink_lora_extract_ablate(const InkLora *l, int n_phys, int n_embd, int n_expert,
                              float *out_dirs, int *out_has_emb, uint8_t *out_has_layer,
                              char *err, size_t err_bytes);
