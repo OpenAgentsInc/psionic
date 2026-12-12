@@ -198,10 +198,12 @@ static void classify_lora_key(const char *key, int32_t *out_layer, PsLoraSite *o
         *out_site = PS_LORA_SITE_TOKEN_EMBD;
     } else if (strcmp(key, "output") == 0 || strstr(key, "lm_head") || strstr(key, "unembed")) {
         *out_site = PS_LORA_SITE_OUTPUT;
-    } else if (strstr(key, "in_proj_qkv")) {
+    } else if (strstr(key, "in_proj_qkv") || strstr(key, "attn_qkv")) {
         *out_site = PS_LORA_SITE_GDN_QKV;
-    } else if (strstr(key, "out_proj") && strstr(key, "linear_attn")) {
+    } else if ((strstr(key, "out_proj") && strstr(key, "linear_attn")) || strstr(key, "ssm_out")) {
         *out_site = PS_LORA_SITE_GDN_OUT;
+    } else if (strstr(key, "in_proj_z") || strstr(key, "attn_gate") || strstr(key, "gate_attn")) {
+        *out_site = PS_LORA_SITE_ATTN_GATE;
     } else if (strstr(key, "attn_q") || strstr(key, "q_proj")) {
         *out_site = PS_LORA_SITE_ATTN_Q;
     } else if (strstr(key, "attn_k") || strstr(key, "k_proj")) {
@@ -212,8 +214,6 @@ static void classify_lora_key(const char *key, int32_t *out_layer, PsLoraSite *o
         *out_site = PS_LORA_SITE_ATTN_R;
     } else if (strstr(key, "attn_output") || strstr(key, "o_proj")) {
         *out_site = PS_LORA_SITE_ATTN_OUTPUT;
-    } else if (strstr(key, "attn_gate") || strstr(key, "gate_attn")) {
-        *out_site = PS_LORA_SITE_ATTN_GATE;
     } else if (strstr(key, "ffn_gate_up_exps") || strstr(key, "w13_weight") || strstr(key, "gate_up_proj")) {
         *out_site = PS_LORA_SITE_FFN_GATE_UP_EXPS;
     } else if (strstr(key, "ffn_down_exps") || strstr(key, "w2_weight") || strstr(key, "down_proj")) {
@@ -506,14 +506,17 @@ static int load_peft_safetensors(const char *st_path, const char *cfg_path,
             double rv = 0.0, av = 0.0;
             int has_r = json_find_number_field(js, "r", &rv);
             int has_a = json_find_number_field(js, "lora_alpha", &av);
-            int rs = 0;
+            int rs = 0, prefolded = 0;
             if (json_find_bool_field(js, "use_rslora", &rs)) out->use_rslora = rs;
+            (void)json_find_bool_field(js, "scale_prefolded", &prefolded);
             if (has_r && rv > 0.0) {
                 out->rank = (int32_t)llround(rv);
                 out->lora_alpha = (float)(has_a ? av : rv);
-                out->base_scale = out->use_rslora
-                    ? (float)((double)out->lora_alpha / sqrt((double)out->rank))
-                    : (float)((double)out->lora_alpha / (double)out->rank);
+                out->base_scale = prefolded
+                    ? 1.0f
+                    : (out->use_rslora
+                        ? (float)((double)out->lora_alpha / sqrt((double)out->rank))
+                        : (float)((double)out->lora_alpha / (double)out->rank));
             }
             free(cfg_buf);
         }
@@ -878,7 +881,10 @@ void ps_lora_pool_destroy(PsLoraAdapterPool *pool) {
     if (!pool || !pool->initialized) return;
     pool_lock(pool);
     for (int i = 0; i < PS_LORA_POOL_MAX; i++) {
-        if (pool->entries[i].active) free_adapter_contents(&pool->entries[i]);
+        if (pool->entries[i].active) {
+            if (pool->on_adapter_free) pool->on_adapter_free(&pool->entries[i], pool->on_adapter_free_ctx);
+            free_adapter_contents(&pool->entries[i]);
+        }
     }
     pool->used_bytes = 0;
     pool->initialized = 0;
@@ -913,6 +919,7 @@ static int evict_one_lru_locked(PsLoraAdapterPool *pool) {
     }
     if (best < 0) return -1;
     size_t freed = pool->entries[best].total_bytes;
+    if (pool->on_adapter_free) pool->on_adapter_free(&pool->entries[best], pool->on_adapter_free_ctx);
     free_adapter_contents(&pool->entries[best]);
     if (pool->used_bytes >= freed) pool->used_bytes -= freed;
     else pool->used_bytes = 0;
@@ -1054,6 +1061,7 @@ int ps_lora_pool_unload(PsLoraAdapterPool *pool, const char *adapter_id) {
         return 2; /* Pinned by active batch slot */
     }
     size_t freed = pool->entries[idx].total_bytes;
+    if (pool->on_adapter_free) pool->on_adapter_free(&pool->entries[idx], pool->on_adapter_free_ctx);
     free_adapter_contents(&pool->entries[idx]);
     if (pool->used_bytes >= freed) pool->used_bytes -= freed;
     else pool->used_bytes = 0;
@@ -1114,6 +1122,10 @@ int ps_lora_pool_pin_slot(PsLoraAdapterPool *pool, int batch_slot,
 
 static void populate_desc_from_pair(PsSlotLoraDesc *d, const PsLoraPair *pr,
                                     float scale, int use_device_ptrs) {
+    if (use_device_ptrs && (pr->a_dev_ptr == 0 || pr->b_dev_ptr == 0)) {
+        memset(d, 0, sizeof *d);
+        return;
+    }
     d->a_ptr   = use_device_ptrs ? pr->a_dev_ptr : (uint64_t)(uintptr_t)pr->a_f32;
     d->b_ptr   = use_device_ptrs ? pr->b_dev_ptr : (uint64_t)(uintptr_t)pr->b_f32;
     d->rank    = pr->rank;
@@ -1159,6 +1171,36 @@ int ps_lora_pool_build_slot_table_by_key(PsLoraAdapterPool *pool, const char *no
         if (eff_scale == 0.0f) continue;
         for (int p = 0; p < ad->n_pairs; p++) {
             if (strcmp(ad->pairs[p].key, norm_key) == 0) {
+                populate_desc_from_pair(&out_table->slots[s], &ad->pairs[p], eff_scale, use_device_ptrs);
+                break;
+            }
+        }
+    }
+    pool_unlock(pool);
+    return 0;
+}
+
+int ps_lora_pool_build_table_for_ids(PsLoraAdapterPool *pool, int layer_idx, PsLoraSite site,
+                                     const char *const *slot_adapter_ids,
+                                     const float *slot_scale_mults,
+                                     int n_slots, int use_device_ptrs,
+                                     PsSlotLoraTable *out_table) {
+    if (!pool || !pool->initialized || !out_table || n_slots < 0 || n_slots > PS_BATCH_MAX_SLOTS) return 1;
+    memset(out_table, 0, sizeof *out_table);
+    out_table->n_slots = n_slots;
+    if (!slot_adapter_ids || n_slots == 0) return 0;
+    pool_lock(pool);
+    for (int s = 0; s < n_slots; s++) {
+        const char *aid = slot_adapter_ids[s];
+        if (!aid || !aid[0]) continue;
+        int aidx = find_locked(pool, aid);
+        if (aidx < 0 || aidx >= PS_LORA_POOL_MAX || !pool->entries[aidx].active) continue;
+        const PsLoraAdapter *ad = &pool->entries[aidx];
+        float mult = (slot_scale_mults && slot_scale_mults[s] > 0.0f) ? slot_scale_mults[s] : 1.0f;
+        float eff_scale = ad->base_scale * mult;
+        if (eff_scale == 0.0f) continue;
+        for (int p = 0; p < ad->n_pairs; p++) {
+            if (ad->pairs[p].layer_idx == layer_idx && ad->pairs[p].site == site) {
                 populate_desc_from_pair(&out_table->slots[s], &ad->pairs[p], eff_scale, use_device_ptrs);
                 break;
             }

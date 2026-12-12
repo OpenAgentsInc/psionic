@@ -18,6 +18,7 @@
 #include "cuda-host.h"
 #include "qwen4-coax-bundle.h"
 #include "psionic-serve-security.h"
+#include "psionic-sgmv-lora.h"
 
 #include <float.h>
 #include <math.h>
@@ -254,6 +255,8 @@ typedef enum {
     Q4K_HC_GDN_COOP_1,
     Q4K_HC_QSA_PREP_COOP_1,
     Q4K_HC_MOE_COOP_1,
+    Q4K_SGMV_LORA_RANK32_A,
+    Q4K_SGMV_LORA_RANK32_B,
     Q4K_COUNT
 } Q4KId;
 
@@ -418,7 +421,9 @@ static const char *const g_q4_knames[Q4K_COUNT] = {
     "q4_hc_sublayer_coop_1",
     "q4_hc_gdn_coop_1",
     "q4_hc_qsa_prep_coop_1",
-    "q4_hc_moe_coop_1"
+    "q4_hc_moe_coop_1",
+    "q4_sgmv_lora_rank32_a",
+    "q4_sgmv_lora_rank32_b"
 };
 
 /* Group thread count (>1 => pc_launch_groups; 0 => pc_launch with 256-thread blocks). */
@@ -583,7 +588,9 @@ static const int g_q4_kthreads[Q4K_COUNT] = {
     256, /* q4_hc_sublayer_coop_1 */
     256, /* q4_hc_gdn_coop_1 */
     256, /* q4_hc_qsa_prep_coop_1 */
-    256  /* q4_hc_moe_coop_1 */
+    256, /* q4_hc_moe_coop_1 */
+    128, /* q4_sgmv_lora_rank32_a */
+    128  /* q4_sgmv_lora_rank32_b */
 };
 
 typedef struct {
@@ -1051,10 +1058,14 @@ struct Qwen4Session {
     uint64_t               lora_gpu_bytes;
     void                  *lora_binds;
     int                    n_lora_binds;
+    int                    has_legacy_lora_binds;
     int                    lora_in_dispatch;
     char                   active_lora_id[128];
     char                   active_lora_path[1024];
     float                  active_lora_scale;
+    int                    slot_lora_mode; /* 0 = inherit sw default, 1 = explicit base, 2 = explicit adapter */
+    char                   slot_lora_id[PS_LORA_ID_MAX];
+    float                  slot_lora_scale;
     int                    is_slot_clone;
 
     /* Phase 9A: Native 5-Layer DFlash2 Block-Diffusion Drafter (`B = 8`) */
@@ -2618,6 +2629,14 @@ typedef struct {
     PcGraph       graph;
 } Q4SlotGraphEntry;
 
+#define Q4_SGMV_N_SITES      7
+#define Q4_SGMV_MAX_TOKENS   2048
+#define Q4_SGMV_R_STRIDE     64
+#define Q4_SGMV_SLAB_MAX_BLK 256
+#define Q4_SLOT_LORA_DEFAULT  0
+#define Q4_SLOT_LORA_BASE     1
+#define Q4_SLOT_LORA_EXPLICIT 2
+
 typedef struct Q4SharedGpuWeights {
     int         refcount;
     char        gguf_path[1024];
@@ -2651,6 +2670,33 @@ typedef struct Q4SharedGpuWeights {
     int32_t    *dvocab_rev;
     Q4SlotGraphEntry slot_graphs[Q4_SLOT_GRAPH_CACHE];
     uint64_t    slot_graph_clock;
+
+    /* IE-03 (psionic#1228): Shared CUDA-Graph-safe dynamic Multi-LoRA SGMV pool */
+    int               sgmv_ready;
+    int               sgmv_disabled_env;
+    PsLoraAdapterPool sgmv_pool;
+    PcBuffer          d_sgmv_slab;
+    size_t            sgmv_slab_bytes;
+    PcBuffer          d_sgmv_tables;
+    size_t            sgmv_tables_bytes;
+    PcBuffer          d_sgmv_r;
+    int               sgmv_max_rank;
+    int               sgmv_n_loaded;
+    int               sgmv_has_gate;
+    uint64_t          sgmv_slab_free_off[Q4_SGMV_SLAB_MAX_BLK];
+    size_t            sgmv_slab_free_len[Q4_SGMV_SLAB_MAX_BLK];
+    int               sgmv_slab_n_free;
+    uint64_t          sgmv_adapter_off[PS_LORA_POOL_MAX];
+    size_t            sgmv_adapter_len[PS_LORA_POOL_MAX];
+    uint64_t          sgmv_table_epoch;
+    uint64_t          sgmv_last_sig_hash;
+    int               sgmv_last_n_slots;
+    int               sgmv_tables_zeroed;
+    char              sgmv_default_id[PS_LORA_ID_MAX];
+    float             sgmv_default_scale;
+    PsSlotLoraDesc   *h_sgmv_tables;
+    uint64_t          cuda_graph_launches_total;
+    uint64_t          cuda_graph_captures_total;
 } Q4SharedGpuWeights;
 
 static void q4_destroy_slot_graphs(Qwen4Session *s) {
@@ -2663,6 +2709,319 @@ static void q4_destroy_slot_graphs(Qwen4Session *s) {
         }
         sw->slot_graphs[i].valid = 0;
     }
+}
+
+/* ---- IE-03 (psionic#1228): CUDA-Graph-Safe Dynamic SGMV Multi-LoRA Pool ---- */
+
+static int q4_sgmv_site_index(PsLoraSite site) {
+    switch (site) {
+        case PS_LORA_SITE_ATTN_Q:      return 0;
+        case PS_LORA_SITE_ATTN_K:      return 1;
+        case PS_LORA_SITE_ATTN_V:      return 2;
+        case PS_LORA_SITE_ATTN_OUTPUT: return 3;
+        case PS_LORA_SITE_GDN_QKV:     return 4;
+        case PS_LORA_SITE_ATTN_GATE:   return 5;
+        case PS_LORA_SITE_GDN_OUT:     return 6;
+        default:                       return -1;
+    }
+}
+
+static PsLoraSite q4_sgmv_index_site(int idx) {
+    static const PsLoraSite k_sites[Q4_SGMV_N_SITES] = {
+        PS_LORA_SITE_ATTN_Q,
+        PS_LORA_SITE_ATTN_K,
+        PS_LORA_SITE_ATTN_V,
+        PS_LORA_SITE_ATTN_OUTPUT,
+        PS_LORA_SITE_GDN_QKV,
+        PS_LORA_SITE_ATTN_GATE,
+        PS_LORA_SITE_GDN_OUT
+    };
+    return (idx >= 0 && idx < Q4_SGMV_N_SITES) ? k_sites[idx] : PS_LORA_SITE_UNKNOWN;
+}
+
+static void q4_sgmv_slab_free_range(Q4SharedGpuWeights *sw, uint64_t off, size_t len) {
+    if (!sw || len == 0) return;
+    int pos = 0;
+    while (pos < sw->sgmv_slab_n_free && sw->sgmv_slab_free_off[pos] < off) pos++;
+    if (sw->sgmv_slab_n_free < Q4_SGMV_SLAB_MAX_BLK) {
+        for (int i = sw->sgmv_slab_n_free; i > pos; i--) {
+            sw->sgmv_slab_free_off[i] = sw->sgmv_slab_free_off[i - 1];
+            sw->sgmv_slab_free_len[i] = sw->sgmv_slab_free_len[i - 1];
+        }
+        sw->sgmv_slab_free_off[pos] = off;
+        sw->sgmv_slab_free_len[pos] = len;
+        sw->sgmv_slab_n_free++;
+    }
+    /* Coalesce adjacent free ranges */
+    int w = 0;
+    for (int i = 0; i < sw->sgmv_slab_n_free; i++) {
+        if (w > 0 && sw->sgmv_slab_free_off[w - 1] + sw->sgmv_slab_free_len[w - 1] == sw->sgmv_slab_free_off[i]) {
+            sw->sgmv_slab_free_len[w - 1] += sw->sgmv_slab_free_len[i];
+        } else {
+            sw->sgmv_slab_free_off[w] = sw->sgmv_slab_free_off[i];
+            sw->sgmv_slab_free_len[w] = sw->sgmv_slab_free_len[i];
+            w++;
+        }
+    }
+    sw->sgmv_slab_n_free = w;
+}
+
+static int q4_sgmv_slab_alloc_range(Q4SharedGpuWeights *sw, size_t len, uint64_t *out_off) {
+    if (!sw || len == 0 || !out_off) return -1;
+    size_t aligned = (len + 255u) & ~(size_t)255u;
+    for (int i = 0; i < sw->sgmv_slab_n_free; i++) {
+        if (sw->sgmv_slab_free_len[i] >= aligned) {
+            uint64_t off = sw->sgmv_slab_free_off[i];
+            sw->sgmv_slab_free_off[i] += aligned;
+            sw->sgmv_slab_free_len[i] -= aligned;
+            if (sw->sgmv_slab_free_len[i] == 0) {
+                for (int j = i; j + 1 < sw->sgmv_slab_n_free; j++) {
+                    sw->sgmv_slab_free_off[j] = sw->sgmv_slab_free_off[j + 1];
+                    sw->sgmv_slab_free_len[j] = sw->sgmv_slab_free_len[j + 1];
+                }
+                sw->sgmv_slab_n_free--;
+            }
+            *out_off = off;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void q4_sgmv_on_adapter_free(PsLoraAdapter *adapter, void *ctx) {
+    Q4SharedGpuWeights *sw = (Q4SharedGpuWeights *)ctx;
+    if (!sw || !adapter) return;
+    ptrdiff_t idx = adapter - sw->sgmv_pool.entries;
+    if (idx >= 0 && idx < PS_LORA_POOL_MAX && sw->sgmv_adapter_len[idx] > 0) {
+        q4_sgmv_slab_free_range(sw, sw->sgmv_adapter_off[idx], sw->sgmv_adapter_len[idx]);
+        sw->sgmv_adapter_off[idx] = 0;
+        sw->sgmv_adapter_len[idx] = 0;
+    }
+    if (sw->sgmv_n_loaded > 0) sw->sgmv_n_loaded--;
+    sw->sgmv_table_epoch++;
+}
+
+static void q4_sgmv_destroy(Q4SharedGpuWeights *sw) {
+    if (!sw) return;
+    if (sw->sgmv_pool.initialized) {
+        ps_lora_pool_destroy(&sw->sgmv_pool);
+    }
+    if (sw->d_sgmv_slab)   { pc_free(sw->d_sgmv_slab);   sw->d_sgmv_slab = 0; }
+    if (sw->d_sgmv_tables) { pc_free(sw->d_sgmv_tables); sw->d_sgmv_tables = 0; }
+    if (sw->d_sgmv_r)      { pc_free(sw->d_sgmv_r);      sw->d_sgmv_r = 0; }
+    free(sw->h_sgmv_tables);
+    sw->h_sgmv_tables = NULL;
+    sw->sgmv_ready = 0;
+}
+
+static void q4_sgmv_init(Qwen4Session *s) {
+    if (!s || !s->shared_weights || s->shared_weights->sgmv_ready) return;
+    Q4SharedGpuWeights *sw = s->shared_weights;
+    const char *dis = getenv("QWEN4_SGMV_DISABLE");
+    if (dis && atoi(dis) != 0) {
+        sw->sgmv_disabled_env = 1;
+        return;
+    }
+    if (!s->kernels[Q4K_SGMV_LORA_RANK32_A] || !s->kernels[Q4K_SGMV_LORA_RANK32_B]) return;
+
+    size_t vfree = 0, vtot = 0;
+    pc_memory(&vfree, &vtot);
+    size_t slab_mb = 256u;
+    if (vfree >= 16ULL * 1024ULL * 1024ULL * 1024ULL) slab_mb = 1024u;
+    else if (vfree >= 4ULL * 1024ULL * 1024ULL * 1024ULL) slab_mb = 256u;
+    else slab_mb = 64u;
+    const char *env_mb = getenv("QWEN4_LORA_VRAM_MB");
+    if (env_mb && atoi(env_mb) >= 16) slab_mb = (size_t)atoi(env_mb);
+    size_t slab_bytes = slab_mb * 1024ULL * 1024ULL;
+    if (vfree > 512ULL * 1024ULL * 1024ULL && slab_bytes > vfree / 4u) {
+        slab_bytes = (vfree / 4u) & ~(size_t)((16ULL * 1024ULL * 1024ULL) - 1u);
+        if (slab_bytes < 32ULL * 1024ULL * 1024ULL) slab_bytes = 32ULL * 1024ULL * 1024ULL;
+    }
+
+    size_t tbl_count = (size_t)QWEN4_MAX_LAYERS * (size_t)Q4_SGMV_N_SITES * (size_t)PS_BATCH_MAX_SLOTS;
+    size_t tbl_bytes = tbl_count * sizeof(PsSlotLoraDesc);
+    size_t r_bytes   = (size_t)Q4_SGMV_MAX_TOKENS * (size_t)Q4_SGMV_R_STRIDE * sizeof(float);
+
+    sw->h_sgmv_tables = (PsSlotLoraDesc *)calloc(tbl_count, sizeof(PsSlotLoraDesc));
+    if (!sw->h_sgmv_tables) return;
+    if (pc_alloc(slab_bytes, &sw->d_sgmv_slab) != PC_OK ||
+        pc_alloc(tbl_bytes,  &sw->d_sgmv_tables) != PC_OK ||
+        pc_alloc(r_bytes,    &sw->d_sgmv_r) != PC_OK) {
+        q4_sgmv_destroy(sw);
+        return;
+    }
+    if (pc_upload(sw->d_sgmv_tables, sw->h_sgmv_tables, tbl_bytes, s->stream) != PC_OK) {
+        q4_sgmv_destroy(sw);
+        return;
+    }
+    if (ps_lora_pool_init(&sw->sgmv_pool, slab_bytes) != 0) {
+        q4_sgmv_destroy(sw);
+        return;
+    }
+    sw->sgmv_pool.on_adapter_free     = q4_sgmv_on_adapter_free;
+    sw->sgmv_pool.on_adapter_free_ctx = sw;
+    sw->sgmv_slab_bytes       = slab_bytes;
+    sw->sgmv_tables_bytes     = tbl_bytes;
+    sw->sgmv_max_rank         = 32;
+    sw->sgmv_slab_free_off[0] = 0;
+    sw->sgmv_slab_free_len[0] = slab_bytes;
+    sw->sgmv_slab_n_free      = 1;
+    sw->sgmv_table_epoch      = 1;
+    sw->sgmv_last_sig_hash    = 0;
+    sw->sgmv_last_n_slots     = 0;
+    sw->sgmv_tables_zeroed    = 1;
+    sw->sgmv_default_scale    = 1.0f;
+    sw->sgmv_ready            = 1;
+    s->allocated_gpu_bytes   += (uint64_t)(slab_bytes + tbl_bytes + r_bytes);
+}
+
+static inline int q4_sgmv_hooks_active(const Qwen4Session *s) {
+    return (s && s->shared_weights && s->shared_weights->sgmv_ready &&
+            !s->has_legacy_lora_binds) ? 1 : 0;
+}
+
+static uint64_t q4_sgmv_fnv1a_str(uint64_t h, const char *str) {
+    if (!str) return h ^ 0xffULL;
+    for (const unsigned char *p = (const unsigned char *)str; *p; p++) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    h ^= 0xffULL;
+    h *= 1099511628211ULL;
+    return h;
+}
+
+static const char *q4_sgmv_effective_slot_id(const Q4SharedGpuWeights *sw, const Qwen4Session *slot, float *out_scale) {
+    if (out_scale) *out_scale = 1.0f;
+    if (!sw || !slot) return NULL;
+    if (slot->slot_lora_mode == Q4_SLOT_LORA_BASE) {
+        return NULL;
+    }
+    if (slot->slot_lora_mode == Q4_SLOT_LORA_EXPLICIT) {
+        if (out_scale) *out_scale = (slot->slot_lora_scale > 0.0f) ? slot->slot_lora_scale : 1.0f;
+        return slot->slot_lora_id[0] ? slot->slot_lora_id : NULL;
+    }
+    if (sw->sgmv_default_id[0]) {
+        if (out_scale) *out_scale = (sw->sgmv_default_scale > 0.0f) ? sw->sgmv_default_scale : 1.0f;
+        return sw->sgmv_default_id;
+    }
+    return NULL;
+}
+
+/* Uploads per-slot PsSlotLoraDesc tables asynchronously into fixed-address d_sgmv_tables
+   ONLY when slot adapter bindings or pool epoch changed (0 bytes H2D in steady state;
+   zero CUDA Graph invalidation or recapture!). */
+static int q4_sgmv_sync_tables(Qwen4Session *s, Qwen4Session **slots, int n_slots) {
+    if (!q4_sgmv_hooks_active(s) || !slots || n_slots < 1) return 0;
+    Q4SharedGpuWeights *sw = s->shared_weights;
+    if (n_slots > PS_BATCH_MAX_SLOTS) n_slots = PS_BATCH_MAX_SLOTS;
+
+    const char *ids[PS_BATCH_MAX_SLOTS];
+    float       scales[PS_BATCH_MAX_SLOTS];
+    int         any_active = 0;
+    uint64_t    h = 14695981039346656037ULL ^ sw->sgmv_table_epoch ^ ((uint64_t)n_slots << 32);
+    h *= 1099511628211ULL;
+
+    for (int j = 0; j < n_slots; j++) {
+        scales[j] = 1.0f;
+        ids[j] = q4_sgmv_effective_slot_id(sw, slots[j], &scales[j]);
+        if (ids[j] && ids[j][0]) any_active = 1;
+        h = q4_sgmv_fnv1a_str(h, ids[j]);
+        uint32_t sb = 0;
+        memcpy(&sb, &scales[j], sizeof sb);
+        h ^= (uint64_t)sb;
+        h *= 1099511628211ULL;
+    }
+    if (h == 0) h = 1ULL;
+
+    if (!any_active && sw->sgmv_tables_zeroed) {
+        sw->sgmv_last_sig_hash = h;
+        sw->sgmv_last_n_slots  = n_slots;
+        return 0;
+    }
+    if (h == sw->sgmv_last_sig_hash && n_slots == sw->sgmv_last_n_slots) {
+        return 0;
+    }
+
+    int n_layers = (int)s->gguf.hp.n_layer;
+    if (n_layers > QWEN4_MAX_LAYERS) n_layers = QWEN4_MAX_LAYERS;
+    size_t active_descs = (size_t)n_layers * (size_t)Q4_SGMV_N_SITES * (size_t)PS_BATCH_MAX_SLOTS;
+    size_t active_bytes = active_descs * sizeof(PsSlotLoraDesc);
+
+    memset(sw->h_sgmv_tables, 0, active_bytes);
+    if (any_active) {
+        for (int il = 0; il < n_layers; il++) {
+            for (int si = 0; si < Q4_SGMV_N_SITES; si++) {
+                PsSlotLoraTable tbl;
+                if (ps_lora_pool_build_table_for_ids(&sw->sgmv_pool, il, q4_sgmv_index_site(si),
+                                                     ids, scales, n_slots, 1, &tbl) == 0) {
+                    size_t off = ((size_t)il * (size_t)Q4_SGMV_N_SITES + (size_t)si) * (size_t)PS_BATCH_MAX_SLOTS;
+                    memcpy(sw->h_sgmv_tables + off, tbl.slots, (size_t)n_slots * sizeof(PsSlotLoraDesc));
+                }
+            }
+        }
+    }
+    if (pc_upload(sw->d_sgmv_tables, sw->h_sgmv_tables, active_bytes, s->stream) != PC_OK) {
+        return 1;
+    }
+    sw->sgmv_last_sig_hash = h;
+    sw->sgmv_last_n_slots  = n_slots;
+    sw->sgmv_tables_zeroed = any_active ? 0 : 1;
+    return 0;
+}
+
+static int q4_sgmv_lora_rank32(Qwen4Session *s, int layer_idx, PsLoraSite site,
+                               PcBuffer d_x, uint64_t x_byte_off,
+                               PcBuffer d_out, uint64_t out_byte_off,
+                               int n_tokens, int in_dim, int out_dim,
+                               int out_stride, int out_col_off,
+                               int broadcast_slot, float scale_out) {
+    if (!q4_sgmv_hooks_active(s) || n_tokens <= 0) return 0;
+    int si = q4_sgmv_site_index(site);
+    if (si < 0 || layer_idx < 0 || layer_idx >= QWEN4_MAX_LAYERS) return 0;
+    Q4SharedGpuWeights *sw = s->shared_weights;
+    if (!sw->d_sgmv_slab || !sw->d_sgmv_tables || !sw->d_sgmv_r) return 0;
+
+    int max_rank = sw->sgmv_max_rank > 0 ? sw->sgmv_max_rank : 32;
+    uint64_t desc_boff = ((uint64_t)layer_idx * (uint64_t)Q4_SGMV_N_SITES + (uint64_t)si) *
+                         (uint64_t)PS_BATCH_MAX_SLOTS * sizeof(PsSlotLoraDesc);
+    int64_t desc_u32_cnt = (int64_t)PS_BATCH_MAX_SLOTS * 8;
+    int64_t slab_f32_cnt = (int64_t)(sw->sgmv_slab_bytes / sizeof(float));
+    int64_t base_lo = (int64_t)((uint64_t)sw->d_sgmv_slab & 0xFFFFFFFFULL);
+    int64_t base_hi = (int64_t)(((uint64_t)sw->d_sgmv_slab >> 32) & 0xFFFFFFFFULL);
+
+    int done = 0;
+    while (done < n_tokens) {
+        int chunk = n_tokens - done;
+        if (chunk > Q4_SGMV_MAX_TOKENS) chunk = Q4_SGMV_MAX_TOKENS;
+        uint64_t cx_off = x_byte_off + (uint64_t)done * (uint64_t)in_dim * sizeof(float);
+        uint64_t cy_off = out_byte_off + (uint64_t)done * (uint64_t)out_stride * sizeof(float);
+        int bcast = broadcast_slot ? 1 : 0;
+
+        PcArg aa[11] = {
+            a_int(chunk), a_int(max_rank), a_int(Q4_SGMV_R_STRIDE), a_int(in_dim),
+            a_int(bcast), a_int(base_lo), a_int(base_hi),
+            a_view(sw->d_sgmv_tables, desc_boff, desc_u32_cnt),
+            a_view(sw->d_sgmv_slab,   0,         slab_f32_cnt),
+            a_view(d_x,               cx_off,    (int64_t)chunk * in_dim),
+            a_view(sw->d_sgmv_r,      0,         (int64_t)chunk * Q4_SGMV_R_STRIDE)
+        };
+        if (q4_call(s, Q4K_SGMV_LORA_RANK32_A, (int64_t)chunk * max_rank, 11, aa)) return 1;
+
+        int64_t out_tiles = ((int64_t)(out_dim / 2) + 127) / 128;
+        PcArg ab[13] = {
+            a_int(chunk), a_int(out_dim), a_int(Q4_SGMV_R_STRIDE),
+            a_int(out_stride), a_int(out_col_off), a_int(bcast), a_f32(scale_out),
+            a_int(base_lo), a_int(base_hi),
+            a_view(sw->d_sgmv_tables, desc_boff, desc_u32_cnt),
+            a_view(sw->d_sgmv_slab,   0,         slab_f32_cnt),
+            a_view(sw->d_sgmv_r,      0,         (int64_t)chunk * Q4_SGMV_R_STRIDE),
+            a_view(d_out,             cy_off,    (int64_t)chunk * out_stride)
+        };
+        if (q4_call(s, Q4K_SGMV_LORA_RANK32_B, (int64_t)chunk * out_tiles, 13, ab)) return 1;
+        done += chunk;
+    }
+    return 0;
 }
 
 #define Q4_MAX_SHARED_WEIGHTS 8
@@ -2763,6 +3122,7 @@ void qwen4_session_close(Qwen4Session *s) {
                 if (g_shared_weights[i] == sw) g_shared_weights[i] = NULL;
             }
             q4_sw_unlock();
+            q4_sgmv_destroy(sw);
             free(sw->h_dvocab_ids);
             free(sw->dvocab_rev);
             free(sw);
@@ -4690,6 +5050,10 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
 
     const char *graph_env = getenv("QWEN4_CUDA_GRAPH");
     s->use_cuda_graph = (s->offloaded_moe_layers == 0 && (!graph_env || atoi(graph_env) != 0)) ? 1 : 0;
+    s->slot_lora_mode = Q4_SLOT_LORA_DEFAULT;
+    s->slot_lora_id[0] = '\0';
+    s->slot_lora_scale = 1.0f;
+    q4_sgmv_init(s);
 
     /* Populate truthful Qwen4EngineBudget (including optional GPU-resident PLE table) */
     uint64_t ple_gpu_bytes = (s->ple_table_gpu.present && s->ple_table_gpu.dev) ? s->ple_table_gpu.nbytes : 0ULL;
@@ -6030,11 +6394,26 @@ static int q4_run_gdn_layer(Qwen4Session *s, const Q4CudaLayer *L, int n_tokens,
         if (q4_switch_main_from_aux(s) || brc) return 1;
     }
 
+    int il_gdn = (int)(L - s->layers);
     if (qkv_merged) {
         if (q4_launch_mm(s, &L->attn_qkv_gate, d_cur_in, 0, s->d_qkv_buf, 0, n_tokens, 1.0f, 0)) return 1;
+        if (q4_sgmv_hooks_active(s)) {
+            if (q4_sgmv_lora_rank32(s, il_gdn, PS_LORA_SITE_GDN_QKV, d_cur_in, 0, s->d_qkv_buf, 0,
+                                    n_tokens, (int)n_embd, (int)conv_dim, (int)qkv_stride, 0, 1, 1.0f)) return 1;
+            if (q4_sgmv_lora_rank32(s, il_gdn, PS_LORA_SITE_ATTN_GATE, d_cur_in, 0, s->d_qkv_buf, 0,
+                                    n_tokens, (int)n_embd, (int)val_dim, (int)qkv_stride, (int)conv_dim, 1, 1.0f)) return 1;
+        }
     } else {
         if (q4_launch_mm(s, &L->attn_qkv, d_cur_in, 0, s->d_qkv_buf, 0, n_tokens, 1.0f, 0)) return 1;
+        if (q4_sgmv_hooks_active(s)) {
+            if (q4_sgmv_lora_rank32(s, il_gdn, PS_LORA_SITE_GDN_QKV, d_cur_in, 0, s->d_qkv_buf, 0,
+                                    n_tokens, (int)n_embd, (int)conv_dim, (int)conv_dim, 0, 1, 1.0f)) return 1;
+        }
         if (q4_launch_mm(s, &L->attn_gate, d_cur_in, 0, s->d_z_buf, 0, n_tokens, 1.0f, 0)) return 1;
+        if (q4_sgmv_hooks_active(s)) {
+            if (q4_sgmv_lora_rank32(s, il_gdn, PS_LORA_SITE_ATTN_GATE, d_cur_in, 0, s->d_z_buf, 0,
+                                    n_tokens, (int)n_embd, (int)val_dim, (int)val_dim, 0, 1, 1.0f)) return 1;
+        }
     }
 
     if (!can_aux_ba) {
@@ -6253,7 +6632,7 @@ static int q4_run_gdn_layer(Qwen4Session *s, const Q4CudaLayer *L, int n_tokens,
     }
 
     if (d_res_hc && d_inj && out_did_gr_write && n_tokens <= 8 && hc == 4 &&
-        L->ssm_out.rows == n_embd && !find_cuda_2d_lora_bind(s, &L->ssm_out) &&
+        L->ssm_out.rows == n_embd && !q4_sgmv_hooks_active(s) && !find_cuda_2d_lora_bind(s, &L->ssm_out) &&
         s->cur_gate_ctrl == s->d_always_one &&
         ((L->ssm_out.qtype == QWEN4_GGML_Q4_S4 && L->ssm_out.dev && (L->ssm_out.cols & 255) == 0) ||
          (L->ssm_out.is_q8s == 1 && (L->ssm_out.cols & 511) == 0))) {
@@ -6287,7 +6666,12 @@ static int q4_run_gdn_layer(Qwen4Session *s, const Q4CudaLayer *L, int n_tokens,
         }
     }
 
-    return q4_launch_mm(s, &L->ssm_out, s->d_gdn_out, 0, d_out, 0, n_tokens, 1.0f, 0);
+    if (q4_launch_mm(s, &L->ssm_out, s->d_gdn_out, 0, d_out, 0, n_tokens, 1.0f, 0)) return 1;
+    if (q4_sgmv_hooks_active(s)) {
+        if (q4_sgmv_lora_rank32(s, il_gdn, PS_LORA_SITE_GDN_OUT, s->d_gdn_out, 0, d_out, 0,
+                                n_tokens, (int)val_dim, (int)n_embd, (int)n_embd, 0, 1, 1.0f)) return 1;
+    }
+    return 0;
 }
 
 static int q4_run_qsa_layer_ex(Qwen4Session *s, const Q4CudaLayer *L, int il, int n_tokens,
@@ -6441,7 +6825,7 @@ static int q4_run_qsa_layer_ex(Qwen4Session *s, const Q4CudaLayer *L, int il, in
         if (q4_switch_main_from_aux(s) || irc) return 1;
     }
 
-    if (kv_only && qkv_merged && s->n_lora_binds <= 0 &&
+    if (kv_only && qkv_merged && !s->has_legacy_lora_binds && !q4_sgmv_hooks_active(s) &&
         (L->attn_qkv.is_q8s || (L->attn_qkv.row_bytes & 1) == 0)) {
         Q4GpuTensor kv_sub = L->attn_qkv;
         if (L->attn_qkv.is_q8s) {
@@ -6462,7 +6846,15 @@ static int q4_run_qsa_layer_ex(Qwen4Session *s, const Q4CudaLayer *L, int il, in
         v_off    = kv_dim;
     } else if (qkv_merged) {
         if (q4_launch_mm(s, &L->attn_qkv, d_cur_in, 0, s->d_qkv_buf, 0, n_tokens, 1.0f, 0)) return 1;
-    } else if (!kv_only && n_tokens <= 8 && s->n_lora_binds <= 0 &&
+        if (q4_sgmv_hooks_active(s) && il < (int)hp->n_layer) {
+            if (!kv_only && q4_sgmv_lora_rank32(s, il, PS_LORA_SITE_ATTN_Q, d_cur_in, 0, s->d_qkv_buf, 0,
+                                                n_tokens, (int)n_embd, (int)q_gate_dim, (int)q_stride, 0, 1, 1.0f)) return 1;
+            if (q4_sgmv_lora_rank32(s, il, PS_LORA_SITE_ATTN_K, d_cur_in, 0, s->d_qkv_buf, 0,
+                                    n_tokens, (int)n_embd, (int)kv_dim, (int)q_stride, (int)k_off, 1, 1.0f)) return 1;
+            if (q4_sgmv_lora_rank32(s, il, PS_LORA_SITE_ATTN_V, d_cur_in, 0, s->d_qkv_buf, 0,
+                                    n_tokens, (int)n_embd, (int)kv_dim, (int)q_stride, (int)v_off, 1, 1.0f)) return 1;
+        }
+    } else if (!kv_only && n_tokens <= 8 && !s->has_legacy_lora_binds &&
                L->attn_q.qtype == QWEN4_GGML_Q4_S4 && L->attn_k.qtype == QWEN4_GGML_Q4_S4 &&
                L->attn_v.qtype == QWEN4_GGML_Q4_S4 &&
                L->attn_q.rows == q_gate_dim && L->attn_k.rows == kv_dim && L->attn_v.rows == kv_dim &&
@@ -6483,12 +6875,32 @@ static int q4_run_qsa_layer_ex(Qwen4Session *s, const Q4CudaLayer *L, int il, in
             a_view(s->d_attn_v_in,  0, (int64_t)n_tokens * kv_dim)
         };
         if (q4_call(s, Q4K_QSA_QKV_Q4S4, qkv_groups, 12, aqkv)) return 1;
+        if (q4_sgmv_hooks_active(s) && il < (int)hp->n_layer) {
+            if (q4_sgmv_lora_rank32(s, il, PS_LORA_SITE_ATTN_Q, d_cur_in, 0, s->d_qkv_buf, 0,
+                                    n_tokens, (int)n_embd, (int)q_gate_dim, (int)q_gate_dim, 0, 1, 1.0f)) return 1;
+            if (q4_sgmv_lora_rank32(s, il, PS_LORA_SITE_ATTN_K, d_cur_in, 0, s->d_attn_k_in, 0,
+                                    n_tokens, (int)n_embd, (int)kv_dim, (int)kv_dim, 0, 1, 1.0f)) return 1;
+            if (q4_sgmv_lora_rank32(s, il, PS_LORA_SITE_ATTN_V, d_cur_in, 0, s->d_attn_v_in, 0,
+                                    n_tokens, (int)n_embd, (int)kv_dim, (int)kv_dim, 0, 1, 1.0f)) return 1;
+        }
     } else {
         if (!kv_only) {
             if (q4_launch_mm(s, &L->attn_q, d_cur_in, 0, s->d_qkv_buf, 0, n_tokens, 1.0f, 0)) return 1;
+            if (q4_sgmv_hooks_active(s) && il < (int)hp->n_layer) {
+                if (q4_sgmv_lora_rank32(s, il, PS_LORA_SITE_ATTN_Q, d_cur_in, 0, s->d_qkv_buf, 0,
+                                        n_tokens, (int)n_embd, (int)q_gate_dim, (int)q_gate_dim, 0, 1, 1.0f)) return 1;
+            }
         }
         if (q4_launch_mm(s, &L->attn_k, d_cur_in, 0, s->d_attn_k_in, 0, n_tokens, 1.0f, 0)) return 1;
+        if (q4_sgmv_hooks_active(s) && il < (int)hp->n_layer) {
+            if (q4_sgmv_lora_rank32(s, il, PS_LORA_SITE_ATTN_K, d_cur_in, 0, s->d_attn_k_in, 0,
+                                    n_tokens, (int)n_embd, (int)kv_dim, (int)kv_dim, 0, 1, 1.0f)) return 1;
+        }
         if (q4_launch_mm(s, &L->attn_v, d_cur_in, 0, s->d_attn_v_in, 0, n_tokens, 1.0f, 0)) return 1;
+        if (q4_sgmv_hooks_active(s) && il < (int)hp->n_layer) {
+            if (q4_sgmv_lora_rank32(s, il, PS_LORA_SITE_ATTN_V, d_cur_in, 0, s->d_attn_v_in, 0,
+                                    n_tokens, (int)n_embd, (int)kv_dim, (int)kv_dim, 0, 1, 1.0f)) return 1;
+        }
     }
 
     if (!kv_only && s->capture_debug_qsa && !dyn_graph_mode && as >= 0 && as < s->n_attn_trunk && s->d_debug_qsa_cur) {
@@ -6699,7 +7111,7 @@ static int q4_run_qsa_layer_ex(Qwen4Session *s, const Q4CudaLayer *L, int il, in
     }
 
     if (d_res_hc && d_inj && out_did_gr_write && n_tokens <= 8 && hc == 4 &&
-        L->attn_output.rows == n_embd && !find_cuda_2d_lora_bind(s, &L->attn_output) &&
+        L->attn_output.rows == n_embd && !q4_sgmv_hooks_active(s) && !find_cuda_2d_lora_bind(s, &L->attn_output) &&
         s->cur_gate_ctrl == s->d_always_one &&
         ((L->attn_output.qtype == QWEN4_GGML_Q4_S4 && L->attn_output.dev && (L->attn_output.cols & 255) == 0) ||
          (L->attn_output.is_q8s == 1 && (L->attn_output.cols & 511) == 0))) {
@@ -6733,7 +7145,12 @@ static int q4_run_qsa_layer_ex(Qwen4Session *s, const Q4CudaLayer *L, int il, in
         }
     }
 
-    return q4_launch_mm(s, &L->attn_output, s->d_attn_cur, 0, d_out, 0, n_tokens, 1.0f, 0);
+    if (q4_launch_mm(s, &L->attn_output, s->d_attn_cur, 0, d_out, 0, n_tokens, 1.0f, 0)) return 1;
+    if (q4_sgmv_hooks_active(s) && il < (int)hp->n_layer) {
+        if (q4_sgmv_lora_rank32(s, il, PS_LORA_SITE_ATTN_OUTPUT, s->d_attn_cur, 0, d_out, 0,
+                                n_tokens, (int)(n_head * hd), (int)n_embd, (int)n_embd, 0, 1, 1.0f)) return 1;
+    }
+    return 0;
 }
 
 static int q4_run_qsa_layer(Qwen4Session *s, const Q4CudaLayer *L, int il, int n_tokens,
@@ -7826,12 +8243,14 @@ static int q4_launch_dflash_context_kv(Qwen4Session *s, int feat_row_off, int po
     if (pc_upload(s->d_df_ctx_ctrl, cslot, 32ULL, s->stream) != PC_OK) return 1;
 
     int can_graph = (feat_row_off == 0 && n_rows <= Q4_VERIFY_SLOTS &&
-                     s->use_cuda_graph && !pc_prof_active() && s->n_lora_binds <= 0) ? 1 : 0;
+                     s->use_cuda_graph && !pc_prof_active() && !s->has_legacy_lora_binds) ? 1 : 0;
     if (can_graph && !s->dflash_ctx_graphs[n_rows]) {
         if (q4_capture_dflash_ctx_graph(s, n_rows) != 0) can_graph = 0;
+        else if (s->shared_weights) s->shared_weights->cuda_graph_captures_total++;
     }
     if (can_graph && s->dflash_ctx_graphs[n_rows]) {
         if (pc_replay(s->dflash_ctx_graphs[n_rows], s->stream) != PC_OK) return 1;
+        if (s->shared_weights) s->shared_weights->cuda_graph_launches_total++;
     } else {
         if (q4_emit_dflash_context_kv_pass(s, feat_row_off, n_rows) != 0) return 1;
     }
@@ -7879,7 +8298,8 @@ static int q4_try_run_hc_gdn_coop_1(Qwen4Session *s, const Q4CudaLayer *L, int i
                                     int save_ring, PcBuffer *io_res_cur, int *out_did_gr_write) {
     const Qwen4GGUFHParams *hp = &s->gguf.hp;
     if (s->coop_ctas_gdn < 32 || !s->d_coop_sync || save_ring || s->trunk_has_tree ||
-        s->cur_gate_ctrl != s->d_always_one || s->pend_moe_comb.active || s->n_lora_binds > 0 ||
+        s->cur_gate_ctrl != s->d_always_one || s->pend_moe_comb.active ||
+        s->has_legacy_lora_binds || q4_sgmv_hooks_active(s) ||
         hp->n_embd != 2048 || hp->hc_count != 4 || hp->hc_lowrank != 256 ||
         hp->ssm_group_count != 16 || hp->ssm_dt_rank != 32 || hp->ssm_state_size != 128) {
         return 0;
@@ -7988,7 +8408,8 @@ static int q4_try_run_hc_qsa_coop_1(Qwen4Session *s, const Q4CudaLayer *L, int i
                                     PcBuffer d_cell_pos, PcBuffer *io_res_cur, int *out_did_gr_write) {
     const Qwen4GGUFHParams *hp = &s->gguf.hp;
     if (s->coop_ctas_qsa < 32 || !s->d_coop_sync || s->trunk_has_tree || s->capture_debug_qsa ||
-        s->cur_gate_ctrl != s->d_always_one || s->pend_moe_comb.active || s->n_lora_binds > 0 ||
+        s->cur_gate_ctrl != s->d_always_one || s->pend_moe_comb.active ||
+        s->has_legacy_lora_binds || q4_sgmv_hooks_active(s) ||
         hp->n_embd != 2048 || hp->hc_count != 4 || hp->hc_lowrank != 256 ||
         hp->n_head != 16 || hp->n_head_kv != 2 || hp->key_length != 256 || hp->value_length != 256) {
         return 0;
@@ -8214,7 +8635,7 @@ static int q4_try_run_hc_moe_coop_1(Qwen4Session *s, const Q4CudaLayer *L, int i
     int64_t n_ff_ex = (hp->n_ff_exp_arr[il] > 0) ? hp->n_ff_exp_arr[il] : hp->n_ff_exp;
     const Q4GpuTensor *d_ten = &L->ffn_down_exps;
     if (s->coop_ctas_moe < 32 || !s->d_coop_sync || s->cur_gate_ctrl != s->d_always_one ||
-        s->pend_moe_comb.active || s->n_lora_binds > 0 || !L->has_q8s_router || !L->has_merged_router ||
+        s->pend_moe_comb.active || s->has_legacy_lora_binds || !L->has_q8s_router || !L->has_merged_router ||
         d_ten->host_offload || hp->n_embd != 2048 || hp->hc_count != 4 || hp->hc_lowrank != 256 ||
         hp->n_expert != 256 || hp->n_expert_used != 8 || (n_ff_ex & 255) != 0 || n_ff_ex < 256 || n_ff_ex > 4096) {
         return 0;
@@ -8505,6 +8926,7 @@ static int q4_capture_verify_graph(Qwen4Session *s, int graph_mode, int n_tokens
     s->active_stream        = s->stream;
     if (!cap_err && pc_capture_end(s->stream, &s->verify_graphs[graph_mode][n_tokens]) == PC_OK) {
         s->verify_graph_res_hc[graph_mode][n_tokens] = g_cur;
+        if (s->shared_weights) s->shared_weights->cuda_graph_captures_total++;
         return 0;
     }
     PcGraph dummy = NULL;
@@ -8591,9 +9013,17 @@ static int q4_run_trunk_batch(Qwen4Session *s, const int32_t *tokens, const uint
         }
     }
 
+    if (q4_sgmv_hooks_active(s)) {
+        Qwen4Session *one_slot[1] = { s };
+        if (q4_sgmv_sync_tables(s, one_slot, 1) != 0) {
+            q4_sess_err(s, "failed to upload SGMV LoRA descriptor table");
+            return 1;
+        }
+    }
+
     int graph_mode = (logits_mode == 1 && !save_ring && n_tokens == 1) ? 0
                    : ((logits_mode == 2 && save_ring && n_tokens >= 1 && n_tokens <= Q4_VERIFY_SLOTS) ? 1 : -1);
-    int can_graph  = (s->use_cuda_graph && !pc_prof_active() && s->n_lora_binds <= 0 &&
+    int can_graph  = (s->use_cuda_graph && !pc_prof_active() && !s->has_legacy_lora_binds &&
                       !s->capture_debug_qsa && !has_ov && !s->trunk_has_tree && graph_mode >= 0 &&
                       hp->n_layer > 1 && hp->ple_layer == 1) ? 1 : 0;
     int g_max_keep = (int)(hp->indexer_top_k / 4);
@@ -8674,6 +9104,7 @@ static int q4_run_trunk_batch(Qwen4Session *s, const int32_t *tokens, const uint
                 q4_sess_err(s, "CUDA Graph replay failed: %s", pc_log());
                 return 1;
             }
+            if (s->shared_weights) s->shared_weights->cuda_graph_launches_total++;
             PcBuffer final_hc = s->verify_graph_res_hc[graph_mode][n_tokens]
                               ? s->verify_graph_res_hc[graph_mode][n_tokens] : s->d_res_b;
             if (out_final_res_hc) *out_final_res_hc = final_hc;
@@ -10435,6 +10866,9 @@ int qwen4_session_open_slot(Qwen4Session *primary, int slot_max_ctx,
     }
     *sl = *primary;
     sl->is_slot_clone = 1;
+    sl->slot_lora_mode = Q4_SLOT_LORA_DEFAULT;
+    sl->slot_lora_id[0] = '\0';
+    sl->slot_lora_scale = 1.0f;
     sl->max_ctx = (slot_max_ctx > 0 && slot_max_ctx < primary->max_ctx) ? slot_max_ctx : primary->max_ctx;
     sl->use_cuda_graph = primary->use_cuda_graph;
     sl->graph_dense_mode = -1;
@@ -10708,11 +11142,26 @@ static int q4_run_gdn_slots(Qwen4Session *s, const Q4CudaLayer *L, Qwen4Session 
     int64_t ba_stride = ba_merged ? (2 * n_vh) : n_vh;
     int64_t alpha_off = ba_merged ? n_vh : 0;
 
+    int il_gdn = (int)(L - s->layers);
     if (qkv_merged) {
         if (q4_launch_mm(s, &L->attn_qkv_gate, d_cur_in, 0, s->d_qkv_buf, 0, n_slots, 1.0f, 0)) return 1;
+        if (q4_sgmv_hooks_active(s)) {
+            if (q4_sgmv_lora_rank32(s, il_gdn, PS_LORA_SITE_GDN_QKV, d_cur_in, 0, s->d_qkv_buf, 0,
+                                    n_slots, (int)n_embd, (int)conv_dim, (int)qkv_stride, 0, 0, 1.0f)) return 1;
+            if (q4_sgmv_lora_rank32(s, il_gdn, PS_LORA_SITE_ATTN_GATE, d_cur_in, 0, s->d_qkv_buf, 0,
+                                    n_slots, (int)n_embd, (int)val_dim, (int)qkv_stride, (int)conv_dim, 0, 1.0f)) return 1;
+        }
     } else {
         if (q4_launch_mm(s, &L->attn_qkv, d_cur_in, 0, s->d_qkv_buf, 0, n_slots, 1.0f, 0)) return 1;
+        if (q4_sgmv_hooks_active(s)) {
+            if (q4_sgmv_lora_rank32(s, il_gdn, PS_LORA_SITE_GDN_QKV, d_cur_in, 0, s->d_qkv_buf, 0,
+                                    n_slots, (int)n_embd, (int)conv_dim, (int)conv_dim, 0, 0, 1.0f)) return 1;
+        }
         if (q4_launch_mm(s, &L->attn_gate, d_cur_in, 0, s->d_z_buf, 0, n_slots, 1.0f, 0)) return 1;
+        if (q4_sgmv_hooks_active(s)) {
+            if (q4_sgmv_lora_rank32(s, il_gdn, PS_LORA_SITE_ATTN_GATE, d_cur_in, 0, s->d_z_buf, 0,
+                                    n_slots, (int)n_embd, (int)val_dim, (int)val_dim, 0, 0, 1.0f)) return 1;
+        }
     }
     if (ba_merged) {
         if (q4_launch_mm(s, &L->ssm_beta_alpha, d_cur_in, 0, s->d_ba_buf, 0, n_slots, 1.0f, 0)) return 1;
@@ -10791,7 +11240,7 @@ static int q4_run_gdn_slots(Qwen4Session *s, const Q4CudaLayer *L, Qwen4Session 
     s->x_q8_ready_cols = val_dim;
 
     if (d_res_hc && d_inj && out_did_gr_write && n_slots <= 8 && hc == 4 &&
-        L->ssm_out.rows == n_embd && !find_cuda_2d_lora_bind(s, &L->ssm_out) &&
+        L->ssm_out.rows == n_embd && !q4_sgmv_hooks_active(s) && !find_cuda_2d_lora_bind(s, &L->ssm_out) &&
         s->cur_gate_ctrl == s->d_always_one &&
         ((L->ssm_out.qtype == QWEN4_GGML_Q4_S4 && L->ssm_out.dev && (L->ssm_out.cols & 255) == 0) ||
          (L->ssm_out.is_q8s == 1 && (L->ssm_out.cols & 511) == 0))) {
@@ -10824,7 +11273,12 @@ static int q4_run_gdn_slots(Qwen4Session *s, const Q4CudaLayer *L, Qwen4Session 
             return 0;
         }
     }
-    return q4_launch_mm(s, &L->ssm_out, s->d_gdn_out, 0, d_out, 0, n_slots, 1.0f, 0);
+    if (q4_launch_mm(s, &L->ssm_out, s->d_gdn_out, 0, d_out, 0, n_slots, 1.0f, 0)) return 1;
+    if (q4_sgmv_hooks_active(s)) {
+        if (q4_sgmv_lora_rank32(s, il_gdn, PS_LORA_SITE_GDN_OUT, s->d_gdn_out, 0, d_out, 0,
+                                n_slots, (int)val_dim, (int)n_embd, (int)n_embd, 0, 0, 1.0f)) return 1;
+    }
+    return 0;
 }
 
 static int q4_run_qsa_slots(Qwen4Session *s, const Q4CudaLayer *L, int il,
@@ -10863,7 +11317,15 @@ static int q4_run_qsa_slots(Qwen4Session *s, const Q4CudaLayer *L, int il,
 
     if (qkv_merged) {
         if (q4_launch_mm(s, &L->attn_qkv, d_cur_in, 0, s->d_qkv_buf, 0, n_slots, 1.0f, 0)) return 1;
-    } else if (n_slots <= 8 && s->n_lora_binds <= 0 &&
+        if (q4_sgmv_hooks_active(s) && il < (int)hp->n_layer) {
+            if (q4_sgmv_lora_rank32(s, il, PS_LORA_SITE_ATTN_Q, d_cur_in, 0, s->d_qkv_buf, 0,
+                                    n_slots, (int)n_embd, (int)q_gate_dim, (int)q_stride, 0, 0, 1.0f)) return 1;
+            if (q4_sgmv_lora_rank32(s, il, PS_LORA_SITE_ATTN_K, d_cur_in, 0, s->d_qkv_buf, 0,
+                                    n_slots, (int)n_embd, (int)kv_dim, (int)q_stride, (int)k_off, 0, 1.0f)) return 1;
+            if (q4_sgmv_lora_rank32(s, il, PS_LORA_SITE_ATTN_V, d_cur_in, 0, s->d_qkv_buf, 0,
+                                    n_slots, (int)n_embd, (int)kv_dim, (int)q_stride, (int)v_off, 0, 1.0f)) return 1;
+        }
+    } else if (n_slots <= 8 && !s->has_legacy_lora_binds &&
                L->attn_q.qtype == QWEN4_GGML_Q4_S4 && L->attn_k.qtype == QWEN4_GGML_Q4_S4 &&
                L->attn_v.qtype == QWEN4_GGML_Q4_S4 &&
                L->attn_q.rows == q_gate_dim && L->attn_k.rows == kv_dim && L->attn_v.rows == kv_dim &&
@@ -10884,10 +11346,30 @@ static int q4_run_qsa_slots(Qwen4Session *s, const Q4CudaLayer *L, int il,
             a_view(s->d_attn_v_in,  0, (int64_t)n_slots * kv_dim)
         };
         if (q4_call(s, Q4K_QSA_QKV_Q4S4, qkv_groups, 12, aqkv)) return 1;
+        if (q4_sgmv_hooks_active(s) && il < (int)hp->n_layer) {
+            if (q4_sgmv_lora_rank32(s, il, PS_LORA_SITE_ATTN_Q, d_cur_in, 0, s->d_qkv_buf, 0,
+                                    n_slots, (int)n_embd, (int)q_gate_dim, (int)q_gate_dim, 0, 0, 1.0f)) return 1;
+            if (q4_sgmv_lora_rank32(s, il, PS_LORA_SITE_ATTN_K, d_cur_in, 0, s->d_attn_k_in, 0,
+                                    n_slots, (int)n_embd, (int)kv_dim, (int)kv_dim, 0, 0, 1.0f)) return 1;
+            if (q4_sgmv_lora_rank32(s, il, PS_LORA_SITE_ATTN_V, d_cur_in, 0, s->d_attn_v_in, 0,
+                                    n_slots, (int)n_embd, (int)kv_dim, (int)kv_dim, 0, 0, 1.0f)) return 1;
+        }
     } else {
         if (q4_launch_mm(s, &L->attn_q, d_cur_in, 0, s->d_qkv_buf, 0, n_slots, 1.0f, 0)) return 1;
+        if (q4_sgmv_hooks_active(s) && il < (int)hp->n_layer) {
+            if (q4_sgmv_lora_rank32(s, il, PS_LORA_SITE_ATTN_Q, d_cur_in, 0, s->d_qkv_buf, 0,
+                                    n_slots, (int)n_embd, (int)q_gate_dim, (int)q_gate_dim, 0, 0, 1.0f)) return 1;
+        }
         if (q4_launch_mm(s, &L->attn_k, d_cur_in, 0, s->d_attn_k_in, 0, n_slots, 1.0f, 0)) return 1;
+        if (q4_sgmv_hooks_active(s) && il < (int)hp->n_layer) {
+            if (q4_sgmv_lora_rank32(s, il, PS_LORA_SITE_ATTN_K, d_cur_in, 0, s->d_attn_k_in, 0,
+                                    n_slots, (int)n_embd, (int)kv_dim, (int)kv_dim, 0, 0, 1.0f)) return 1;
+        }
         if (q4_launch_mm(s, &L->attn_v, d_cur_in, 0, s->d_attn_v_in, 0, n_slots, 1.0f, 0)) return 1;
+        if (q4_sgmv_hooks_active(s) && il < (int)hp->n_layer) {
+            if (q4_sgmv_lora_rank32(s, il, PS_LORA_SITE_ATTN_V, d_cur_in, 0, s->d_attn_v_in, 0,
+                                    n_slots, (int)n_embd, (int)kv_dim, (int)kv_dim, 0, 0, 1.0f)) return 1;
+        }
     }
 
     int any_sparse = 0;
@@ -11062,7 +11544,7 @@ static int q4_run_qsa_slots(Qwen4Session *s, const Q4CudaLayer *L, int il,
     if (par_k > 0 && q4_join_slots(s, par_k)) return 1;
 
     if (d_res_hc && d_inj && out_did_gr_write && n_slots <= 8 && hc == 4 &&
-        L->attn_output.rows == n_embd && !find_cuda_2d_lora_bind(s, &L->attn_output) &&
+        L->attn_output.rows == n_embd && !q4_sgmv_hooks_active(s) && !find_cuda_2d_lora_bind(s, &L->attn_output) &&
         s->cur_gate_ctrl == s->d_always_one &&
         ((L->attn_output.qtype == QWEN4_GGML_Q4_S4 && L->attn_output.dev && (L->attn_output.cols & 255) == 0) ||
          (L->attn_output.is_q8s == 1 && (L->attn_output.cols & 511) == 0))) {
@@ -11095,7 +11577,12 @@ static int q4_run_qsa_slots(Qwen4Session *s, const Q4CudaLayer *L, int il,
             return 0;
         }
     }
-    return q4_launch_mm(s, &L->attn_output, s->d_attn_cur, 0, d_out, 0, n_slots, 1.0f, 0);
+    if (q4_launch_mm(s, &L->attn_output, s->d_attn_cur, 0, d_out, 0, n_slots, 1.0f, 0)) return 1;
+    if (q4_sgmv_hooks_active(s) && il < (int)hp->n_layer) {
+        if (q4_sgmv_lora_rank32(s, il, PS_LORA_SITE_ATTN_OUTPUT, s->d_attn_cur, 0, d_out, 0,
+                                n_slots, (int)(n_head * hd), (int)n_embd, (int)n_embd, 0, 0, 1.0f)) return 1;
+    }
+    return 0;
 }
 
 static int q4_emit_step_slots_body(Qwen4Session *s, Qwen4Session **slots, int n_slots,
@@ -11248,7 +11735,11 @@ int qwen4_step_slots(Qwen4Session **slots, const int32_t *tokens, int n_slots) {
         }
     }
 
-    int can_graph = (s->use_cuda_graph && !pc_prof_active() && s->n_lora_binds <= 0 &&
+    if (q4_sgmv_hooks_active(s)) {
+        if (q4_sgmv_sync_tables(s, slots, n_slots) != 0) return -1;
+    }
+
+    int can_graph = (s->use_cuda_graph && !pc_prof_active() && !s->has_legacy_lora_binds &&
                      s->shared_weights != NULL && hp->n_layer > 1 && hp->ple_layer == 1) ? 1 : 0;
     int replayed = 0;
     if (can_graph) {
@@ -11293,6 +11784,7 @@ int qwen4_step_slots(Qwen4Session **slots, const int32_t *tokens, int n_slots) {
                         e->kv_k0[j]   = (slots[j]->n_attn_trunk > 0) ? slots[j]->d_kv_k[0] : 0;
                         e->kv_mode[j] = slots[j]->kv_mode;
                     }
+                    sw->cuda_graph_captures_total++;
                     hit = victim;
                 } else {
                     PcGraph dummy = NULL;
@@ -11305,6 +11797,7 @@ int qwen4_step_slots(Qwen4Session **slots, const int32_t *tokens, int n_slots) {
         if (hit >= 0 && sw->slot_graphs[hit].graph) {
             sw->slot_graphs[hit].last_used = ++sw->slot_graph_clock;
             if (pc_replay(sw->slot_graphs[hit].graph, s->stream) != PC_OK) return -1;
+            sw->cuda_graph_launches_total++;
             replayed = 1;
         }
     }
@@ -12195,12 +12688,14 @@ static int q4_run_dflash_draft_block(Qwen4Session *s, int32_t anchor_token, floa
 
     if (pc_upload(s->d_df_in, &pin->in, sizeof pin->in, s->stream) != PC_OK) return -1;
 
-    int can_graph = (s->use_cuda_graph && !pc_prof_active() && s->n_lora_binds <= 0) ? 1 : 0;
+    int can_graph = (s->use_cuda_graph && !pc_prof_active() && !s->has_legacy_lora_binds) ? 1 : 0;
     if (can_graph && !s->dflash_draft_graph) {
         if (q4_capture_dflash_draft_graph(s) != 0) can_graph = 0;
+        else if (s->shared_weights) s->shared_weights->cuda_graph_captures_total++;
     }
     if (can_graph && s->dflash_draft_graph) {
         if (pc_replay(s->dflash_draft_graph, s->stream) != PC_OK) return -1;
+        if (s->shared_weights) s->shared_weights->cuda_graph_launches_total++;
     } else {
         if (q4_emit_dflash_draft_pass(s) != 0) return -1;
     }
@@ -12213,7 +12708,7 @@ static int q4_run_dflash_draft_block(Qwen4Session *s, int32_t anchor_token, floa
 }
 
 static void q4_warm_spec_graphs(Qwen4Session *s) {
-    if (!s || !s->use_cuda_graph || (!s->mtp_loaded && !s->dflash_ready) || s->n_lora_binds > 0 || pc_prof_active()) return;
+    if (!s || !s->use_cuda_graph || (!s->mtp_loaded && !s->dflash_ready) || s->has_legacy_lora_binds || pc_prof_active()) return;
     if (s->dflash_ready) {
         int k_lim = (s->draft_k_default > 0) ? s->draft_k_default : Q4_MAX_DRAFT;
         if (k_lim > Q4_MAX_DRAFT) k_lim = Q4_MAX_DRAFT;
@@ -12272,7 +12767,7 @@ static int q4_run_gpu_chained_draft(Qwen4Session *s, int32_t current_token, int 
     int m_blocks   = (P + K_max + 4) / 4;
     int m_dense    = (s->disable_qsa || (int)hp->compress_ratios[ml] <= 1 || m_blocks <= m_max_keep) ? 1 : 0;
     int m_btiles   = m_dense ? 0 : (((m_blocks + 255) & ~255) / 4);
-    int can_graph  = (s->use_cuda_graph && !pc_prof_active() && s->n_lora_binds <= 0) ? 1 : 0;
+    int can_graph  = (s->use_cuda_graph && !pc_prof_active() && !s->has_legacy_lora_binds) ? 1 : 0;
 
     int cap_k = K_max;
     if (cap_k < 1) cap_k = 1;
@@ -12337,10 +12832,13 @@ static int q4_run_gpu_chained_draft(Qwen4Session *s, int32_t current_token, int 
         if (!s->mtp_init_graphs[use_dv][pa]) {
             if (q4_capture_mtp_draft_graph(s, use_dv, pa, m_btiles, g_cap) != 0) {
                 can_graph = 0;
+            } else if (s->shared_weights) {
+                s->shared_weights->cuda_graph_captures_total++;
             }
         }
         if (can_graph && s->mtp_init_graphs[use_dv][pa]) {
             if (pc_replay(s->mtp_init_graphs[use_dv][pa], s->stream) != PC_OK) return -1;
+            if (s->shared_weights) s->shared_weights->cuda_graph_launches_total++;
         }
     }
     if (!can_graph) {
@@ -13610,15 +14108,280 @@ static const Q4GpuTensor *resolve_cuda_lora_target(const Qwen4Session *s, const 
     return NULL;
 }
 
+static int q4_sgmv_validate_pair_dims(const Qwen4Session *s, const PsLoraPair *pr) {
+    if (!s || !pr || pr->n_experts != 1) return 0;
+    const Qwen4GGUFHParams *hp = &s->gguf.hp;
+    if (pr->layer_idx < 0 || pr->layer_idx >= (int)hp->n_layer) return 0;
+    int si = q4_sgmv_site_index(pr->site);
+    if (si < 0) return 0;
+    const Q4CudaLayer *L = &s->layers[pr->layer_idx];
+    int64_t exp_in = 0, exp_out = 0;
+    if (L->is_recurrent) {
+        int64_t key_dim = hp->ssm_group_count * hp->ssm_state_size;
+        int64_t val_dim = hp->ssm_dt_rank * hp->ssm_state_size;
+        int64_t conv_dim = 2 * key_dim + val_dim;
+        if (pr->site == PS_LORA_SITE_GDN_QKV)        { exp_in = hp->n_embd; exp_out = conv_dim; }
+        else if (pr->site == PS_LORA_SITE_ATTN_GATE) { exp_in = hp->n_embd; exp_out = val_dim; }
+        else if (pr->site == PS_LORA_SITE_GDN_OUT)   { exp_in = val_dim;    exp_out = hp->n_embd; }
+        else return 0;
+    } else {
+        int64_t q_gate_dim = hp->n_head * 2 * hp->key_length;
+        int64_t kv_dim     = hp->n_head_kv * hp->key_length;
+        int64_t attn_in    = hp->n_head * hp->key_length;
+        if (pr->site == PS_LORA_SITE_ATTN_Q)           { exp_in = hp->n_embd; exp_out = q_gate_dim; }
+        else if (pr->site == PS_LORA_SITE_ATTN_K)      { exp_in = hp->n_embd; exp_out = kv_dim; }
+        else if (pr->site == PS_LORA_SITE_ATTN_V)      { exp_in = hp->n_embd; exp_out = kv_dim; }
+        else if (pr->site == PS_LORA_SITE_ATTN_OUTPUT) { exp_in = attn_in;    exp_out = hp->n_embd; }
+        else return 0;
+    }
+    return (pr->in_dim == (int32_t)exp_in && pr->out_dim == (int32_t)exp_out) ? 1 : 0;
+}
+
+/* Returns 0 on success, -2 if adapter contains non-SGMV targets (caller may fall back to legacy path), -1 on error. */
+static inline uint16_t q4_f32_to_bf16(float x) {
+    uint32_t u = 0;
+    memcpy(&u, &x, sizeof(u));
+    /* Round-to-nearest-even (exact round-trip for BF16 safetensors weights) */
+    uint32_t lsb = (u >> 16) & 1u;
+    return (uint16_t)((u + 0x7FFFu + lsb) >> 16);
+}
+
+static int q4_sgmv_pool_load_internal(Qwen4Session *s, const char *adapter_id, const char *path,
+                                      int *out_n_pairs, char *err, size_t err_bytes) {
+    if (out_n_pairs) *out_n_pairs = 0;
+    if (!s || !s->shared_weights || !s->shared_weights->sgmv_ready || !adapter_id || !adapter_id[0] || !path || !path[0]) {
+        return -2;
+    }
+    Q4SharedGpuWeights *sw = s->shared_weights;
+    int pool_idx = -1;
+    if (ps_lora_pool_load(&sw->sgmv_pool, adapter_id, path, &pool_idx, err, err_bytes) != 0 || pool_idx < 0) {
+        return -1;
+    }
+    PsLoraAdapter *ad = &sw->sgmv_pool.entries[pool_idx];
+    if (ad->n_pairs <= 0) {
+        ps_lora_pool_unload(&sw->sgmv_pool, adapter_id);
+        return -2;
+    }
+    for (int i = 0; i < ad->n_pairs; i++) {
+        if (!q4_sgmv_validate_pair_dims(s, &ad->pairs[i]) ||
+            (ad->pairs[i].in_dim & 1) != 0 || (ad->pairs[i].out_dim & 1) != 0) {
+            ps_lora_pool_unload(&sw->sgmv_pool, adapter_id);
+            return -2;
+        }
+    }
+    if (sw->sgmv_adapter_len[pool_idx] > 0) {
+        /* Already resident on GPU slab (cache hit) */
+        int nz_cached = 0;
+        for (int i = 0; i < ad->n_pairs; i++) if (ad->pairs[i].a_dev_ptr != 0) nz_cached++;
+        if (out_n_pairs) *out_n_pairs = nz_cached > 0 ? nz_cached : ad->n_pairs;
+        return 0;
+    }
+
+    int *keep = (int *)calloc((size_t)ad->n_pairs, sizeof(int));
+    if (!keep) {
+        ps_lora_pool_unload(&sw->sgmv_pool, adapter_id);
+        return -1;
+    }
+    size_t total_gpu = 0;
+    int max_r = 0;
+    int n_nz = 0;
+    for (int i = 0; i < ad->n_pairs; i++) {
+        const PsLoraPair *pr = &ad->pairs[i];
+        size_t b_cnt = (size_t)pr->out_dim * (size_t)pr->rank;
+        int nz = 0;
+        for (size_t k = 0; k < b_cnt; k++) {
+            if (pr->b_f32[k] != 0.0f) { nz = 1; break; }
+        }
+        keep[i] = nz;
+        if (!nz) continue;
+        n_nz++;
+        size_t ab = ((size_t)pr->rank * (size_t)pr->in_dim * sizeof(uint16_t) + 255u) & ~(size_t)255u;
+        size_t bb = ((size_t)pr->out_dim * (size_t)pr->rank * sizeof(uint16_t) + 255u) & ~(size_t)255u;
+        total_gpu += ab + bb;
+        if (pr->rank > max_r) max_r = pr->rank;
+    }
+    if (n_nz == 0 && ad->n_pairs > 0) {
+        keep[0] = 1;
+        n_nz = 1;
+        const PsLoraPair *pr = &ad->pairs[0];
+        size_t ab = ((size_t)pr->rank * (size_t)pr->in_dim * sizeof(uint16_t) + 255u) & ~(size_t)255u;
+        size_t bb = ((size_t)pr->out_dim * (size_t)pr->rank * sizeof(uint16_t) + 255u) & ~(size_t)255u;
+        total_gpu = ab + bb;
+        max_r = pr->rank;
+    }
+    if (max_r > Q4_SGMV_R_STRIDE) {
+        free(keep);
+        ps_lora_pool_unload(&sw->sgmv_pool, adapter_id);
+        return -2;
+    }
+
+    uint64_t slab_off = 0;
+    if (q4_sgmv_slab_alloc_range(sw, total_gpu, &slab_off) != 0) {
+        free(keep);
+        ps_lora_pool_unload(&sw->sgmv_pool, adapter_id);
+        if (err && err_bytes) snprintf(err, err_bytes, "SGMV VRAM slab exhausted (%zu bytes needed)", total_gpu);
+        return -1;
+    }
+
+    size_t cur = 0;
+    uint16_t *bf_tmp = NULL;
+    size_t bf_cap = 0;
+    for (int i = 0; i < ad->n_pairs; i++) {
+        PsLoraPair *pr = &ad->pairs[i];
+        if (!keep[i]) {
+            pr->a_dev_ptr = 0;
+            pr->b_dev_ptr = 0;
+            continue;
+        }
+        size_t a_cnt = (size_t)pr->rank * (size_t)pr->in_dim;
+        size_t b_cnt = (size_t)pr->out_dim * (size_t)pr->rank;
+        size_t need_cnt = a_cnt > b_cnt ? a_cnt : b_cnt;
+        size_t a_raw = a_cnt * sizeof(uint16_t);
+        size_t b_raw = b_cnt * sizeof(uint16_t);
+        size_t a_al  = (a_raw + 255u) & ~(size_t)255u;
+        size_t b_al  = (b_raw + 255u) & ~(size_t)255u;
+        if (need_cnt > bf_cap) {
+            uint16_t *nb = (uint16_t *)realloc(bf_tmp, need_cnt * sizeof(uint16_t));
+            if (!nb) {
+                free(bf_tmp); free(keep);
+                q4_sgmv_slab_free_range(sw, slab_off, (total_gpu + 255u) & ~(size_t)255u);
+                ps_lora_pool_unload(&sw->sgmv_pool, adapter_id);
+                return -1;
+            }
+            bf_tmp = nb;
+            bf_cap = need_cnt;
+        }
+        /* Pack A [rank, in_dim] -> BF16 (2x less HBM3 bandwidth + 2x smaller VRAM) */
+        for (size_t k = 0; k < a_cnt; k++) {
+            bf_tmp[k] = q4_f32_to_bf16(pr->a_f32[k]);
+        }
+        PcBuffer da  = sw->d_sgmv_slab + slab_off + cur;
+        PcBuffer db  = sw->d_sgmv_slab + slab_off + cur + a_al;
+        if (pc_upload(da, bf_tmp, a_raw, s->stream) != PC_OK) {
+            free(bf_tmp); free(keep);
+            q4_sgmv_slab_free_range(sw, slab_off, (total_gpu + 255u) & ~(size_t)255u);
+            ps_lora_pool_unload(&sw->sgmv_pool, adapter_id);
+            if (err && err_bytes) snprintf(err, err_bytes, "CUDA upload failed for SGMV LoRA '%s'", adapter_id);
+            return -1;
+        }
+        /* Transpose & pack B [out_dim, rank] -> B^T [rank, out_dim] BF16 for 256-row coalesced expand! */
+        for (int o = 0; o < pr->out_dim; o++) {
+            const float *src_row = pr->b_f32 + (size_t)o * (size_t)pr->rank;
+            for (int r = 0; r < pr->rank; r++) {
+                bf_tmp[(size_t)r * (size_t)pr->out_dim + (size_t)o] = q4_f32_to_bf16(src_row[r]);
+            }
+        }
+        if (pc_upload(db, bf_tmp, b_raw, s->stream) != PC_OK) {
+            free(bf_tmp); free(keep);
+            q4_sgmv_slab_free_range(sw, slab_off, (total_gpu + 255u) & ~(size_t)255u);
+            ps_lora_pool_unload(&sw->sgmv_pool, adapter_id);
+            if (err && err_bytes) snprintf(err, err_bytes, "CUDA upload failed for SGMV LoRA '%s'", adapter_id);
+            return -1;
+        }
+        pr->a_dev_ptr = (uint64_t)da;
+        pr->b_dev_ptr = (uint64_t)db;
+        cur += a_al + b_al;
+    }
+    free(bf_tmp);
+    free(keep);
+    (void)pc_sync_stream(s->stream);
+
+    sw->sgmv_adapter_off[pool_idx] = slab_off;
+    sw->sgmv_adapter_len[pool_idx] = (total_gpu + 255u) & ~(size_t)255u;
+    sw->sgmv_n_loaded++;
+    if (max_r > sw->sgmv_max_rank) {
+        sw->sgmv_max_rank = max_r;
+        q4_destroy_slot_graphs(s);
+        q4_destroy_decode_graph(s);
+    }
+    sw->sgmv_table_epoch++;
+    if (out_n_pairs) *out_n_pairs = n_nz;
+    return 0;
+}
+
+int qwen4_sgmv_pool_load(Qwen4Session *s, const char *adapter_id, const char *path,
+                         float scale, char *err, size_t err_bytes) {
+    (void)scale;
+    int np = 0;
+    int rc = q4_sgmv_pool_load_internal(s, adapter_id, path, &np, err, err_bytes);
+    return (rc == 0) ? 0 : -1;
+}
+
+int qwen4_sgmv_pool_unload(Qwen4Session *s, const char *adapter_id) {
+    if (!s || !s->shared_weights || !s->shared_weights->sgmv_ready || !adapter_id || !adapter_id[0]) return -1;
+    Q4SharedGpuWeights *sw = s->shared_weights;
+    if (strcmp(sw->sgmv_default_id, adapter_id) == 0) {
+        sw->sgmv_default_id[0] = '\0';
+        sw->sgmv_default_scale = 1.0f;
+    }
+    int rc = ps_lora_pool_unload(&sw->sgmv_pool, adapter_id);
+    sw->sgmv_table_epoch++;
+    return rc;
+}
+
+int qwen4_sgmv_pool_list_warm(Qwen4Session *s, char (*out_ids)[PS_LORA_ID_MAX], int max_out) {
+    if (!s || !s->shared_weights || !s->shared_weights->sgmv_ready) return 0;
+    return ps_lora_pool_list_warm(&s->shared_weights->sgmv_pool, out_ids, max_out);
+}
+
+int qwen4_sgmv_pin_slot(Qwen4Session *s, const char *adapter_id, float scale) {
+    if (!s) return -1;
+    if (!adapter_id) {
+        /* Explicit base model (lora_id == 0 -> scale = 0.0f) */
+        s->slot_lora_mode  = Q4_SLOT_LORA_BASE;
+        s->slot_lora_id[0] = '\0';
+        s->slot_lora_scale = 0.0f;
+        return 0;
+    }
+    if (!adapter_id[0]) {
+        /* Inherit server/session default */
+        s->slot_lora_mode  = Q4_SLOT_LORA_DEFAULT;
+        s->slot_lora_id[0] = '\0';
+        s->slot_lora_scale = 1.0f;
+        return 0;
+    }
+    if (!s->shared_weights || !s->shared_weights->sgmv_ready) return -1;
+    if (ps_lora_pool_find(&s->shared_weights->sgmv_pool, adapter_id) < 0) return -1;
+    s->slot_lora_mode  = Q4_SLOT_LORA_EXPLICIT;
+    snprintf(s->slot_lora_id, sizeof s->slot_lora_id, "%s", adapter_id);
+    s->slot_lora_scale = (scale > 0.0f) ? scale : 1.0f;
+    return 0;
+}
+
+const char *qwen4_sgmv_slot_adapter_id(const Qwen4Session *s) {
+    if (!s || !s->shared_weights) return NULL;
+    return q4_sgmv_effective_slot_id(s->shared_weights, s, NULL);
+}
+
+uint64_t qwen4_cuda_graph_launches_total(const Qwen4Session *s) {
+    return (s && s->shared_weights) ? s->shared_weights->cuda_graph_launches_total : 0ULL;
+}
+
+uint64_t qwen4_cuda_graph_captures_total(const Qwen4Session *s) {
+    return (s && s->shared_weights) ? s->shared_weights->cuda_graph_captures_total : 0ULL;
+}
+
 void qwen4_session_unload_lora(Qwen4Session *s) {
     if (!s) return;
-    int had_lora = (s->n_lora_binds > 0 || s->d_lora_w != 0 || s->d_lora_r != 0);
-    if (had_lora) {
+    int had_legacy = (s->has_legacy_lora_binds || s->d_lora_w != 0 || s->d_lora_r != 0);
+    int had_any    = (had_legacy || s->n_lora_binds > 0 ||
+                      (s->shared_weights && s->shared_weights->sgmv_default_id[0] != '\0'));
+    if (had_legacy) {
+        q4_destroy_slot_graphs(s);
         q4_destroy_decode_graph(s);
         if (s->stream) pc_sync_stream(s->stream);
     }
-    s->n_lora_binds = 0;
-    s->lora_in_dispatch = 0;
+    if (s->shared_weights && s->shared_weights->sgmv_ready) {
+        s->shared_weights->sgmv_default_id[0] = '\0';
+        s->shared_weights->sgmv_default_scale = 1.0f;
+        s->shared_weights->sgmv_table_epoch++;
+    }
+    s->slot_lora_mode    = Q4_SLOT_LORA_DEFAULT;
+    s->slot_lora_id[0]   = '\0';
+    s->slot_lora_scale   = 1.0f;
+    s->n_lora_binds      = 0;
+    s->has_legacy_lora_binds = 0;
+    s->lora_in_dispatch  = 0;
     free(s->lora_binds);
     s->lora_binds = NULL;
     if (s->d_lora_w) { pc_free(s->d_lora_w); s->d_lora_w = 0; }
@@ -13628,7 +14391,7 @@ void qwen4_session_unload_lora(Qwen4Session *s) {
     s->active_lora_id[0] = '\0';
     s->active_lora_path[0] = '\0';
     s->active_lora_scale = 0.0f;
-    if (had_lora) {
+    if (had_any) {
         for (int i = 0; i < Q4_MAX_SNAPS; i++) q4_free_snap_s(s, &s->snaps[i], 1);
         qwen4_session_reset(s);
     }
@@ -13640,6 +14403,52 @@ int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *
     if (!s || !lora_path || !lora_path[0]) {
         if (err && err_bytes > 0) snprintf(err, err_bytes, "missing session or LoRA path");
         return -1;
+    }
+
+    char eff_id[PS_LORA_ID_MAX];
+    if (lora_id && lora_id[0]) {
+        snprintf(eff_id, sizeof eff_id, "%s", lora_id);
+    } else {
+        const char *sl = strrchr(lora_path, '/');
+        snprintf(eff_id, sizeof eff_id, "%s", sl ? (sl + 1) : lora_path);
+    }
+
+    /* Fast CUDA-Graph-safe SGMV path via shared PsLoraAdapterPool (zero graph invalidation!). */
+    if (s->shared_weights && s->shared_weights->sgmv_ready) {
+        int sgmv_pairs = 0;
+        char sgmv_err[256] = {0};
+        int src = q4_sgmv_pool_load_internal(s, eff_id, lora_path, &sgmv_pairs, sgmv_err, sizeof sgmv_err);
+        if (src == 0) {
+            if (s->has_legacy_lora_binds || s->d_lora_w || s->d_lora_r) {
+                q4_destroy_slot_graphs(s);
+                q4_destroy_decode_graph(s);
+                if (s->stream) pc_sync_stream(s->stream);
+                free(s->lora_binds);
+                s->lora_binds = NULL;
+                if (s->d_lora_w) { pc_free(s->d_lora_w); s->d_lora_w = 0; }
+                if (s->d_lora_r) { pc_free(s->d_lora_r); s->d_lora_r = 0; }
+                if (s->allocated_gpu_bytes >= s->lora_gpu_bytes) s->allocated_gpu_bytes -= s->lora_gpu_bytes;
+                s->lora_gpu_bytes = 0;
+            }
+            s->has_legacy_lora_binds = 0;
+            s->n_lora_binds          = sgmv_pairs;
+            s->active_lora_scale     = (scale > 0.0f) ? scale : 1.0f;
+            snprintf(s->active_lora_path, sizeof s->active_lora_path, "%s", lora_path);
+            snprintf(s->active_lora_id,   sizeof s->active_lora_id,   "%s", eff_id);
+            snprintf(s->shared_weights->sgmv_default_id, sizeof s->shared_weights->sgmv_default_id, "%s", eff_id);
+            s->shared_weights->sgmv_default_scale = s->active_lora_scale;
+            s->shared_weights->sgmv_table_epoch++;
+            s->slot_lora_mode  = Q4_SLOT_LORA_DEFAULT;
+            s->slot_lora_id[0] = '\0';
+            s->slot_lora_scale = 1.0f;
+            for (int i = 0; i < Q4_MAX_SNAPS; i++) q4_free_snap_s(s, &s->snaps[i], 1);
+            qwen4_session_reset(s);
+            return 0;
+        }
+        if (src == -1 && sgmv_err[0]) {
+            if (err && err_bytes > 0) snprintf(err, err_bytes, "%s", sgmv_err);
+            return -1;
+        }
     }
 
     Qwen4LoraAdapter ad;
@@ -13790,14 +14599,10 @@ int qwen4_session_load_lora(Qwen4Session *s, const char *lora_path, const char *
     s->allocated_gpu_bytes += s->lora_gpu_bytes;
     s->lora_binds = binds;
     s->n_lora_binds = out_idx;
+    s->has_legacy_lora_binds = 1;
     s->active_lora_scale = scale;
     snprintf(s->active_lora_path, sizeof(s->active_lora_path), "%s", lora_path);
-    if (lora_id && lora_id[0]) {
-        snprintf(s->active_lora_id, sizeof(s->active_lora_id), "%s", lora_id);
-    } else {
-        const char *sl = strrchr(lora_path, '/');
-        snprintf(s->active_lora_id, sizeof(s->active_lora_id), "%s", sl ? (sl + 1) : lora_path);
-    }
+    snprintf(s->active_lora_id,   sizeof(s->active_lora_id),   "%s", eff_id);
     for (int i = 0; i < Q4_MAX_SNAPS; i++) q4_free_snap_s(s, &s->snaps[i], 1);
     qwen4_session_reset(s);
     qwen4_lora_free(&ad);

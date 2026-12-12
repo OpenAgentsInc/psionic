@@ -18809,3 +18809,201 @@ q4_hc_moe_coop_1 :: (item:int,n_ctas:int,apply_combine:int,merged_down:int,split
     q4_grid_barrier_lead(sync_w[..],64);
     #assert sync_w[1]==1;
 }
+
+// =========================================================================
+// 15. IE-03 (psionic#1228): CUDA-Graph-Safe Dynamic Multi-LoRA SGMV Kernels
+//     Reads device-resident PsSlotLoraDesc[32] (8 x u32 = 32B/slot):
+//       [0..1] a_ptr (u64), [2..3] b_ptr (u64),
+//       [4] rank (s32), [5] in_dim (s32), [6] out_dim (s32), [7] scale (f32).
+//     Inactive slots (scale == 0.0f || rank <= 0) exit in 1 CTA-uniform
+//     warp predicate before touching x, A, B, or y.
+// =========================================================================
+
+// SGMV Shrink (BF16 packed u32): r_out[tok * r_stride + r] = dot(A_slot[r, :], x_in[tok * in_dim ..])
+// Each u32 in lora_slab packs 2 BF16 weights: lo = bits[15:0]<<16, hi = bits[31:16]<<16.
+// Requires even in_dim (all Qwen4 projections are multiples of 256).
+// Launch groups = n_tokens * max_rank, threads = 128 (4 warps).
+q4_sgmv_lora_rank32_a :: (item:int,n_tokens:int,max_rank:int,r_stride:int,in_dim:int,broadcast_slot:int,slab_base_lo:int,slab_base_hi:int,desc_u32:[]u32,lora_slab:[]u32,x_in:[]f32,r_out:[]f32) #export_c #effects(all) {
+    part:[128]f32 = ---;
+    tok:=item/max_rank;
+    r:=item%max_rank;
+    if tok<n_tokens {
+        slot_idx:=ifx broadcast_slot!=0 then 0 else tok;
+        db:=slot_idx*8;
+        scale:=f32_from_bits(desc_u32[db+7]);
+        rank:=cast(int)cast(s32)desc_u32[db+4];
+        a_ptr:=cast(u64)desc_u32[db+0]|(cast(u64)desc_u32[db+1]<<32);
+        slab_base:=(cast(u64)slab_base_lo&0xffffffff)|((cast(u64)slab_base_hi&0xffffffff)<<32);
+        if scale!=0.0f32 && rank>0 && r<rank && a_ptr>=slab_base {
+            half_in:=in_dim/2;
+            a_off:=cast(int)((a_ptr-slab_base)>>2)+r*half_in;
+            x_off:=tok*in_dim;
+            steps:=(half_in+127)/128;
+            for thread:0..<Q4_T128 {
+                acc:f32=0.0f32;
+                for k:0..<steps {
+                    c:=k*128+thread;
+                    if c<half_in {
+                        w:=lora_slab[a_off+c];
+                        w0:=f32_from_bits((w&0xffff)<<16);
+                        w1:=f32_from_bits(w&0xffff0000);
+                        x2:=x_off+c*2;
+                        acc+=w0*x_in[x2]+w1*x_in[x2+1];
+                    }
+                }
+                part[thread]=acc;
+            }
+            for thread:0..<Q4_T128 {
+                if thread<16 {
+                    s8:f32=0.0f32;
+                    for j:0..<8 {s8+=part[thread*8+j];}
+                    part[thread]=s8;
+                }
+            }
+            for thread:0..<Q4_T128 {
+                if thread==0 {
+                    tot:f32=0.0f32;
+                    for j:0..<16 {tot+=part[j];}
+                    r_out[tok*r_stride+r]=tot;
+                }
+            }
+        }
+    }
+}
+
+// SGMV Expand (BF16 packed u32): y_out[tok * out_stride + out_col_off + o] += (scale * scale_out) * dot(B_T[:, o], r_in[tok * r_stride ..])
+// Expects B transposed in d_sgmv_slab as BF16 [rank, out_dim] packed into [rank, out_dim/2] u32 (256 output rows/CTA).
+// Launch groups = n_tokens * ceil(out_dim / 256), threads = 128 (1 barrier, zero warp reduction, unrolled rank==32 fast path).
+q4_sgmv_lora_rank32_b :: (item:int,n_tokens:int,out_dim:int,r_stride:int,out_stride:int,out_col_off:int,broadcast_slot:int,scale_out:f32,slab_base_lo:int,slab_base_hi:int,desc_u32:[]u32,lora_slab:[]u32,r_in:[]f32,y_out:[]f32) #export_c #effects(all) {
+    r_sh:[64]f32 = ---;
+    half_out:=out_dim/2;
+    out_tiles:=(half_out+127)/128;
+    tok:=item/out_tiles;
+    tile:=item%out_tiles;
+    if tok<n_tokens {
+        slot_idx:=ifx broadcast_slot!=0 then 0 else tok;
+        db:=slot_idx*8;
+        scale:=f32_from_bits(desc_u32[db+7]);
+        rank:=cast(int)cast(s32)desc_u32[db+4];
+        b_ptr:=cast(u64)desc_u32[db+2]|(cast(u64)desc_u32[db+3]<<32);
+        slab_base:=(cast(u64)slab_base_lo&0xffffffff)|((cast(u64)slab_base_hi&0xffffffff)<<32);
+        if scale!=0.0f32 && rank>0 && b_ptr>=slab_base {
+            b_base:=cast(int)((b_ptr-slab_base)>>2);
+            r_base:=tok*r_stride;
+            eff_scale:=scale*scale_out;
+            for thread:0..<Q4_T128 {
+                if thread<64 && thread<rank {
+                    r_sh[thread]=r_in[r_base+thread];
+                }
+            }
+            for thread:0..<Q4_T128 {
+                p:=tile*128+thread;
+                if p<half_out {
+                    acc0:f32=0.0f32;
+                    acc1:f32=0.0f32;
+                    if rank==32 {
+                        for k:0..<32 {
+                            w:=lora_slab[b_base+k*half_out+p];
+                            rk:=r_sh[k];
+                            acc0+=f32_from_bits((w&0xffff)<<16)*rk;
+                            acc1+=f32_from_bits(w&0xffff0000)*rk;
+                        }
+                    } else if rank<=64 {
+                        for k:0..<rank {
+                            w:=lora_slab[b_base+k*half_out+p];
+                            rk:=r_sh[k];
+                            acc0+=f32_from_bits((w&0xffff)<<16)*rk;
+                            acc1+=f32_from_bits(w&0xffff0000)*rk;
+                        }
+                    } else {
+                        for k:0..<rank {
+                            w:=lora_slab[b_base+k*half_out+p];
+                            rk:=r_in[r_base+k];
+                            acc0+=f32_from_bits((w&0xffff)<<16)*rk;
+                            acc1+=f32_from_bits(w&0xffff0000)*rk;
+                        }
+                    }
+                    yb:=tok*out_stride+out_col_off+p*2;
+                    y_out[yb]+=eff_scale*acc0;
+                    y_out[yb+1]+=eff_scale*acc1;
+                }
+            }
+        }
+    }
+}
+
+#test "IE-03 CUDA-Graph SGMV multi-LoRA mixed batch parity (slot 0=base, slot 1=flagship, slot 2=secondary)" #steps 50000000 {
+    // 3 slots, in_dim=64, out_dim=16, rank=32 (slot 1) and rank=8 (slot 2), slot 0=base (scale=0).
+    // Weights stored as BF16 packed 2x u16 per u32 word in slab.
+    slab:[2048]u32;
+    a1_f:[2048]f32;
+    b1_f:[512]f32;
+    a2_f:[512]f32;
+    b2_f:[128]f32;
+    for i:0..<2048 {a1_f[i]=f32_from_bits(f32_bits(sin(f32(i+1)*0.11f32)*0.25f32)&0xffff0000);}
+    for i:0..<512  {b1_f[i]=f32_from_bits(f32_bits(cos(f32(i+3)*0.17f32)*0.25f32)&0xffff0000);}
+    for i:0..<512  {a2_f[i]=f32_from_bits(f32_bits(cos(f32(i+5)*0.19f32)*0.30f32)&0xffff0000);}
+    for i:0..<128  {b2_f[i]=f32_from_bits(f32_bits(sin(f32(i+7)*0.23f32)*0.30f32)&0xffff0000);}
+
+    // A1: words 0..<1024 (4096 bytes), B1^T: words 1024..<1280 (1024 bytes)
+    // A2: words 1280..<1536 (1024 bytes), B2^T: words 1536..<1600 (256 bytes)
+    for i:0..<1024 {slab[i]=(f32_bits(a1_f[2*i])>>16)|(f32_bits(a1_f[2*i+1])&0xffff0000);}
+    for i:0..<256  {slab[1024+i]=(f32_bits(b1_f[2*i])>>16)|(f32_bits(b1_f[2*i+1])&0xffff0000);}
+    for i:0..<256  {slab[1280+i]=(f32_bits(a2_f[2*i])>>16)|(f32_bits(a2_f[2*i+1])&0xffff0000);}
+    for i:0..<64   {slab[1536+i]=(f32_bits(b2_f[2*i])>>16)|(f32_bits(b2_f[2*i+1])&0xffff0000);}
+
+    base_u64:u64 = 0x100000000;
+    desc:[24]u32;
+    // Slot 0: base (all zeros -> scale=0, rank=0)
+    // Slot 1: adapter 1 (rank=32, scale=0.75)
+    a1:=base_u64+0;
+    b1:=base_u64+1024*4;
+    desc[8+0]=cast(u32)(a1&0xffffffff); desc[8+1]=cast(u32)(a1>>32);
+    desc[8+2]=cast(u32)(b1&0xffffffff); desc[8+3]=cast(u32)(b1>>32);
+    desc[8+4]=32; desc[8+5]=64; desc[8+6]=16; desc[8+7]=f32_bits(0.75f32);
+    // Slot 2: adapter 2 (rank=8, scale=1.25)
+    a2:=base_u64+1280*4;
+    b2:=base_u64+1536*4;
+    desc[16+0]=cast(u32)(a2&0xffffffff); desc[16+1]=cast(u32)(a2>>32);
+    desc[16+2]=cast(u32)(b2&0xffffffff); desc[16+3]=cast(u32)(b2>>32);
+    desc[16+4]=8; desc[16+5]=64; desc[16+6]=16; desc[16+7]=f32_bits(1.25f32);
+
+    x:[192]f32;
+    for i:0..<192 {x[i]=sin(f32(i+11)*0.07f32);}
+    y:[48]f32;
+    y0:[48]f32;
+    for i:0..<48 {y[i]=cos(f32(i+1)*0.09f32); y0[i]=y[i];}
+    rbuf:[192]f32;
+
+    base_lo:=cast(int)(base_u64&0xffffffff);
+    base_hi:=cast(int)(base_u64>>32);
+    for itm:0..<(3*32) {
+        q4_sgmv_lora_rank32_a(itm,3,32,64,64,0,base_lo,base_hi,desc[..],slab[..],x[..],rbuf[..]);
+    }
+    for itm:0..<(3*1) {
+        q4_sgmv_lora_rank32_b(itm,3,16,64,16,0,0,1.0f32,base_lo,base_hi,desc[..],slab[..],rbuf[..],y[..]);
+    }
+
+    // Slot 0 must be bit-exact untouched!
+    for o:0..<16 {
+        #assert y[o]==y0[o];
+    }
+    // Slot 1 & Slot 2 must match direct reference within < 1e-5!
+    for o:0..<16 {
+        acc1:f32=0.0f32;
+        for r:0..<32 {
+            h:f32=0.0f32;
+            for c:0..<64 {h+=a1_f[r*64+c]*x[64+c];}
+            acc1+=b1_f[r*16+o]*h;
+        }
+        #assert abs(y[16+o]-(y0[16+o]+0.75f32*acc1))<1e-5f32;
+
+        acc2:f32=0.0f32;
+        for r:0..<8 {
+            h:f32=0.0f32;
+            for c:0..<64 {h+=a2_f[r*64+c]*x[128+c];}
+            acc2+=b2_f[r*16+o]*h;
+        }
+        #assert abs(y[32+o]-(y0[32+o]+1.25f32*acc2))<1e-5f32;
+    }
+}

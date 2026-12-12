@@ -18,6 +18,7 @@
 #include "psionic-serve-security.h"
 #include "psionic-tensor-manifest.h"
 #include "psionic-prefix-pool.h"
+#include "psionic-sgmv-lora.h"
 #include "psionic-http-serve.h"
 #ifdef QWEN4_HAS_BATCH_SCHEDULER
 #include "batch-scheduler.h"
@@ -906,6 +907,12 @@ typedef struct {
     Q4AtomicInt           last_spec_k;
     Q4AtomicI64           prefix_fork_count;
     Q4AtomicI64           prefix_fork_saved_toks;
+    struct {
+        uint64_t tag;
+        int      mode; /* 0 = default, 1 = explicit base, 2 = explicit adapter */
+        char     lora_id[PS_LORA_ID_MAX];
+        float    scale;
+    } req_lora_ring[128];
 #endif
 } ServerState;
 
@@ -1105,6 +1112,45 @@ Q4_WEAK_HOOK int qwen4_l3_restore_session(Qwen4Session *s, PsionicL3Store *store
 }
 #endif /* QWEN4_CUSTOM_L3_HOOKS */
 
+#ifndef QWEN4_CUSTOM_SGMV_HOOKS
+Q4_WEAK_HOOK int qwen4_sgmv_pool_load(Qwen4Session *s, const char *adapter_id,
+                                      const char *path, float scale, char *err, size_t err_bytes) {
+    return qwen4_session_load_lora(s, path, adapter_id, scale, err, err_bytes);
+}
+
+Q4_WEAK_HOOK int qwen4_sgmv_pool_unload(Qwen4Session *s, const char *adapter_id) {
+    (void)adapter_id;
+    qwen4_session_unload_lora(s);
+    return 0;
+}
+
+Q4_WEAK_HOOK int qwen4_sgmv_pool_list_warm(Qwen4Session *s, char (*out_ids)[PS_LORA_ID_MAX], int max_out) {
+    const char *aid = qwen4_session_active_lora_id(s);
+    if (!aid || !aid[0] || max_out <= 0) return 0;
+    if (out_ids) snprintf(out_ids[0], PS_LORA_ID_MAX, "%s", aid);
+    return 1;
+}
+
+Q4_WEAK_HOOK int qwen4_sgmv_pin_slot(Qwen4Session *s, const char *adapter_id, float scale) {
+    (void)s; (void)adapter_id; (void)scale;
+    return 0;
+}
+
+Q4_WEAK_HOOK const char *qwen4_sgmv_slot_adapter_id(const Qwen4Session *s) {
+    return qwen4_session_active_lora_id(s);
+}
+
+Q4_WEAK_HOOK uint64_t qwen4_cuda_graph_launches_total(const Qwen4Session *s) {
+    (void)s;
+    return 0ULL;
+}
+
+Q4_WEAK_HOOK uint64_t qwen4_cuda_graph_captures_total(const Qwen4Session *s) {
+    (void)s;
+    return 0ULL;
+}
+#endif /* QWEN4_CUSTOM_SGMV_HOOKS */
+
 static uint64_t compute_tenant_snap_key_hash(const ServerState *sv, uint64_t salt_id,
                                              const int32_t *tokens, int n_tokens) {
     uint64_t base_h = compute_model_snap_hash(sv) ^ salt_id;
@@ -1214,6 +1260,7 @@ static void q4_refresh_pool_snaps_locked(ServerState *sv) {
 
 PSIONIC_SEC_UNUSED static void q4_reset_slot_session(ServerState *sv, Qwen4Session *ss) {
     if (!ss) return;
+    (void)qwen4_sgmv_pin_slot(ss, "", 1.0f);
     if (sv && sv->zdr_mode) {
         qwen4_session_set_cache_policy(ss, 0, wall_epoch_ms(), 0, 1);
         ps_zero_slot_kv_and_act(ss);
@@ -2667,13 +2714,20 @@ static void handle_health(ServerState *sv, int fd) {
              pps.last_g1_restore_ms,
              pps.last_g2_restore_ms);
     {
-        const char *act_lid = qwen4_session_active_lora_id(sv->sess);
-        const char *warm_arr[1];
-        int n_warm = 0;
-        if (act_lid && act_lid[0]) {
-            warm_arr[0] = act_lid;
-            n_warm = 1;
+        char warm_buf[PS_LORA_POOL_MAX][PS_LORA_ID_MAX];
+        const char *warm_arr[PS_LORA_POOL_MAX];
+        int n_warm = qwen4_sgmv_pool_list_warm(sv->sess, warm_buf, PS_LORA_POOL_MAX);
+        for (int wi = 0; wi < n_warm; wi++) warm_arr[wi] = warm_buf[wi];
+        if (n_warm == 0) {
+            const char *act_lid = qwen4_session_active_lora_id(sv->sess);
+            if (act_lid && act_lid[0]) {
+                warm_arr[0] = act_lid;
+                n_warm = 1;
+            }
         }
+        buf_addf(&b, ",\"cuda_graph_launches_total\":%" PRIu64 ",\"cuda_graph_captures_total\":%" PRIu64,
+                 qwen4_cuda_graph_launches_total(sv->sess),
+                 qwen4_cuda_graph_captures_total(sv->sess));
         PsPrefixPoolStats spps;
         memset(&spps, 0, sizeof(spps));
         spps.max_slots          = sv->prefix_slots;
@@ -2900,7 +2954,13 @@ static void handle_metrics(ServerState *sv, int fd, const char *hdr, size_t hdr_
              "psionic_zdr_zeroings_total %" PRId64 "\n"
              "# HELP psionic_aborted_requests_total Total client-aborted or cancelled inference requests.\n"
              "# TYPE psionic_aborted_requests_total counter\n"
-             "psionic_aborted_requests_total %" PRId64 "\n",
+             "psionic_aborted_requests_total %" PRId64 "\n"
+             "# HELP cuda_graph_launches_total Total CUDA Graph replays executed (including SGMV multi-LoRA).\n"
+             "# TYPE cuda_graph_launches_total counter\n"
+             "cuda_graph_launches_total %" PRIu64 "\n"
+             "# HELP cuda_graph_captures_total Total CUDA Graph captures performed.\n"
+             "# TYPE cuda_graph_captures_total counter\n"
+             "cuda_graph_captures_total %" PRIu64 "\n",
              q4_atomic_load_i64(&sv->prom.prefix_toks_g1),
              q4_atomic_load_i64(&sv->prom.prefix_toks_g2),
              q4_atomic_load_i64(&sv->prom.prefix_toks_miss),
@@ -2914,7 +2974,9 @@ static void handle_metrics(ServerState *sv, int fd, const char *hdr, size_t hdr_
              g2_bytes,
              g2_bytes,
              zdr_zeros,
-             aborted);
+             aborted,
+             qwen4_cuda_graph_launches_total(sv->sess),
+             qwen4_cuda_graph_captures_total(sv->sess));
 
     char rhdr[512];
     int hn = snprintf(rhdr, sizeof(rhdr),
@@ -3057,13 +3119,25 @@ static void handle_lora(ServerState *sv, int fd, const char *body, size_t body_l
         q4_mutex_lock(&sv->mu);
         const char *aid = qwen4_session_active_lora_id(sv->sess);
         const char *apth = qwen4_session_active_lora_path(sv->sess);
+        char warm_ids[PS_LORA_POOL_MAX][PS_LORA_ID_MAX];
+        int n_warm = qwen4_sgmv_pool_list_warm(sv->sess, warm_ids, PS_LORA_POOL_MAX);
         Buf out = {0};
         buf_adds(&out, "{\"ok\":true,\"action\":\"list\",\"active_lora_id\":");
         if (aid && aid[0]) buf_add_json_str(&out, aid, strlen(aid)); else buf_adds(&out, "null");
         buf_adds(&out, ",\"active_lora_path\":");
         if (apth && apth[0]) buf_add_json_str(&out, apth, strlen(apth)); else buf_adds(&out, "null");
-        buf_adds(&out, ",\"warm_loras\":[");
-        if (aid && aid[0]) {
+        buf_addf(&out, ",\"cuda_graph_launches_total\":%" PRIu64 ",\"cuda_graph_captures_total\":%" PRIu64 ",\"warm_loras\":[",
+                 qwen4_cuda_graph_launches_total(sv->sess),
+                 qwen4_cuda_graph_captures_total(sv->sess));
+        if (n_warm > 0) {
+            for (int i = 0; i < n_warm; i++) {
+                if (i > 0) buf_adds(&out, ",");
+                int is_act = (aid && strcmp(warm_ids[i], aid) == 0) ? 1 : 0;
+                buf_adds(&out, "{\"lora_id\":");
+                buf_add_json_str(&out, warm_ids[i], strlen(warm_ids[i]));
+                buf_addf(&out, ",\"active\":%s}", is_act ? "true" : "false");
+            }
+        } else if (aid && aid[0]) {
             buf_adds(&out, "{\"lora_id\":");
             buf_add_json_str(&out, aid, strlen(aid));
             buf_adds(&out, ",\"path\":");
@@ -3084,15 +3158,35 @@ static void handle_lora(ServerState *sv, int fd, const char *body, size_t body_l
         char *lid = js_get_str_alloc(body, end, "lora_id");
         if (!lid) lid = js_get_str_alloc(body, end, "id");
         float scale = (float)js_get_num(body, end, "scale", 1.0);
+        int target_slot = (int)js_get_num(body, end, "slot", -1.0);
         if (!lpath || !lpath[0]) {
             free(action); free(lpath); free(lid);
             send_error_json(fd, 400, "Bad Request", "missing 'path' for LoRA load");
             return;
         }
+        char eff_lid[PS_LORA_ID_MAX];
+        if (lid && lid[0]) {
+            snprintf(eff_lid, sizeof eff_lid, "%s", lid);
+        } else {
+            const char *slp = strrchr(lpath, '/');
+            snprintf(eff_lid, sizeof eff_lid, "%s", slp ? (slp + 1) : lpath);
+        }
         q4_mutex_lock(&sv->mu);
         double t0 = now_ms();
         char err[512] = {0};
-        int rc = qwen4_session_load_lora(sv->sess, lpath, lid, scale, err, sizeof(err));
+        int rc = 0;
+        if (is_prefetch) {
+            rc = qwen4_sgmv_pool_load(sv->sess, eff_lid, lpath, scale, err, sizeof(err));
+        } else if (target_slot >= 0) {
+            rc = qwen4_sgmv_pool_load(sv->sess, eff_lid, lpath, scale, err, sizeof(err));
+#ifdef QWEN4_HAS_BATCH_SCHEDULER
+            if (rc == 0 && target_slot < sv->max_slots && sv->slot_sessions[target_slot]) {
+                rc = qwen4_sgmv_pin_slot(sv->slot_sessions[target_slot], eff_lid, scale);
+            }
+#endif
+        } else {
+            rc = qwen4_session_load_lora(sv->sess, lpath, eff_lid, scale, err, sizeof(err));
+        }
         double elapsed = now_ms() - t0;
         if (rc != 0) {
             q4_mutex_unlock(&sv->mu);
@@ -3106,8 +3200,8 @@ static void handle_lora(ServerState *sv, int fd, const char *body, size_t body_l
             free(action); free(lpath); free(lid);
             return;
         }
-        const char *aid = qwen4_session_active_lora_id(sv->sess);
-        const char *apth = qwen4_session_active_lora_path(sv->sess);
+        const char *aid = is_prefetch ? eff_lid : qwen4_session_active_lora_id(sv->sess);
+        const char *apth = is_prefetch ? lpath : qwen4_session_active_lora_path(sv->sess);
         int64_t alloc_mb = qwen4_allocated_bytes(sv->sess) / (1024LL * 1024LL);
         q4_atomic_store_i64(&sv->allocated_mb, alloc_mb);
         Buf out = {0};
@@ -3115,8 +3209,11 @@ static void handle_lora(ServerState *sv, int fd, const char *body, size_t body_l
         if (aid) buf_add_json_str(&out, aid, strlen(aid)); else buf_adds(&out, "null");
         buf_adds(&out, ",\"active_lora_path\":");
         if (apth) buf_add_json_str(&out, apth, strlen(apth)); else buf_adds(&out, "null");
-        buf_addf(&out, ",\"scale\":%.4f,\"elapsed_ms\":%.3f,\"gpu_allocated_mb\":%" PRId64 "}",
-                 (double)scale, elapsed, alloc_mb);
+        buf_addf(&out, ",\"scale\":%.4f,\"elapsed_ms\":%.3f,\"gpu_allocated_mb\":%" PRId64
+                       ",\"cuda_graph_launches_total\":%" PRIu64 ",\"cuda_graph_captures_total\":%" PRIu64 "}",
+                 (double)scale, elapsed, alloc_mb,
+                 qwen4_cuda_graph_launches_total(sv->sess),
+                 qwen4_cuda_graph_captures_total(sv->sess));
         q4_mutex_unlock(&sv->mu);
         send_json_resp(fd, 200, "OK", out.data, out.len);
         buf_free(&out);
@@ -3125,18 +3222,28 @@ static void handle_lora(ServerState *sv, int fd, const char *body, size_t body_l
     }
 
     if (strcmp(action, "unload") == 0) {
+        char *lid = js_get_str_alloc(body, end, "lora_id");
+        if (!lid) lid = js_get_str_alloc(body, end, "id");
         q4_mutex_lock(&sv->mu);
         double t0 = now_ms();
-        qwen4_session_unload_lora(sv->sess);
+        if (lid && lid[0]) {
+            (void)qwen4_sgmv_pool_unload(sv->sess, lid);
+        } else {
+            qwen4_session_unload_lora(sv->sess);
+        }
         double elapsed = now_ms() - t0;
         int64_t alloc_mb = qwen4_allocated_bytes(sv->sess) / (1024LL * 1024LL);
         q4_atomic_store_i64(&sv->allocated_mb, alloc_mb);
-        q4_mutex_unlock(&sv->mu);
         Buf out = {0};
-        buf_addf(&out, "{\"ok\":true,\"action\":\"unload\",\"active_lora_id\":null,\"active_lora_path\":null,\"elapsed_ms\":%.3f,\"gpu_allocated_mb\":%" PRId64 "}",
-                 elapsed, alloc_mb);
+        buf_addf(&out, "{\"ok\":true,\"action\":\"unload\",\"active_lora_id\":null,\"active_lora_path\":null,\"elapsed_ms\":%.3f,\"gpu_allocated_mb\":%" PRId64
+                       ",\"cuda_graph_launches_total\":%" PRIu64 ",\"cuda_graph_captures_total\":%" PRIu64 "}",
+                 elapsed, alloc_mb,
+                 qwen4_cuda_graph_launches_total(sv->sess),
+                 qwen4_cuda_graph_captures_total(sv->sess));
+        q4_mutex_unlock(&sv->mu);
         send_json_resp(fd, 200, "OK", out.data, out.len);
         buf_free(&out);
+        free(lid);
         free(action);
         return;
     }
@@ -4141,6 +4248,16 @@ static void q4_batch_worker_step(ServerState *sv) {
             if (sv->slot_req_ids[sl] != 0 || qwen4_session_pos(ss) > 0) {
                 q4_reset_slot_session(sv, ss);
             }
+            uint64_t rtag = (uint64_t)(uflags >> 4);
+            if (rtag != 0 && sv->req_lora_ring[rtag & 127u].tag == rtag) {
+                int lmode = sv->req_lora_ring[rtag & 127u].mode;
+                if (lmode == 1) {
+                    (void)qwen4_sgmv_pin_slot(ss, NULL, 0.0f);
+                } else if (lmode == 2) {
+                    (void)qwen4_sgmv_pin_slot(ss, sv->req_lora_ring[rtag & 127u].lora_id,
+                                              sv->req_lora_ring[rtag & 127u].scale);
+                }
+            }
             sv->slot_req_ids[sl] = it->req_id;
             sv->slot_salt_ids[sl] = it->salt_id;
             sv->slot_cache_prompt[sl] = cache_prompt;
@@ -4327,6 +4444,59 @@ static void handle_inference_batched(ServerState *sv, int fd,
     int has_tools = (tools_buf->len > 0) ? 1 : 0;
     int suppress_tc = (has_tools && tc_mode == Q4_TC_NONE_MODE) ? 1 : 0;
 
+    char *req_model_b = js_get_str_alloc(body, end, "model");
+    char *req_lora_b  = js_get_str_alloc(body, end, "lora_id");
+    int req_lora_mode = 0;
+    char req_lora_id[PS_LORA_ID_MAX];
+    req_lora_id[0] = '\0';
+    float req_lora_scale = (float)js_get_num(body, end, "lora_scale", 1.0);
+    if (req_lora_b && req_lora_b[0]) {
+        if (strcmp(req_lora_b, "base") == 0 || strcmp(req_lora_b, "none") == 0) {
+            req_lora_mode = 1;
+        } else {
+            req_lora_mode = 2;
+            snprintf(req_lora_id, sizeof req_lora_id, "%s", req_lora_b);
+        }
+    } else if (req_model_b && strncmp(req_model_b, "ckpt:", 5) == 0 && req_model_b[5]) {
+        if (strcmp(req_model_b + 5, "base") == 0) {
+            req_lora_mode = 1;
+        } else {
+            req_lora_mode = 2;
+            snprintf(req_lora_id, sizeof req_lora_id, "%s", req_model_b);
+        }
+    }
+    free(req_model_b);
+    free(req_lora_b);
+
+    uint64_t rtag = seq ? seq : 1ULL;
+    if (req_lora_mode != 0) {
+        q4_mutex_lock(&sv->mu);
+        if (req_lora_mode == 2 && strncmp(req_lora_id, "ckpt:", 5) == 0) {
+            char warm_ids[PS_LORA_POOL_MAX][PS_LORA_ID_MAX];
+            int nw = qwen4_sgmv_pool_list_warm(sv->sess, warm_ids, PS_LORA_POOL_MAX);
+            int exact = 0;
+            for (int wi = 0; wi < nw; wi++) {
+                if (strcmp(warm_ids[wi], req_lora_id) == 0) { exact = 1; break; }
+            }
+            if (!exact) {
+                for (int wi = 0; wi < nw; wi++) {
+                    if (strcmp(warm_ids[wi], req_lora_id + 5) == 0) {
+                        size_t wlen = strlen(warm_ids[wi]);
+                        if (wlen >= sizeof req_lora_id) wlen = sizeof req_lora_id - 1;
+                        memcpy(req_lora_id, warm_ids[wi], wlen);
+                        req_lora_id[wlen] = '\0';
+                        break;
+                    }
+                }
+            }
+        }
+        sv->req_lora_ring[rtag & 127u].tag   = rtag;
+        sv->req_lora_ring[rtag & 127u].mode  = req_lora_mode;
+        sv->req_lora_ring[rtag & 127u].scale = req_lora_scale;
+        snprintf(sv->req_lora_ring[rtag & 127u].lora_id, PS_LORA_ID_MAX, "%s", req_lora_id);
+        q4_mutex_unlock(&sv->mu);
+    }
+
     PsBatchRequest breq;
     memset(&breq, 0, sizeof(breq));
     breq.client_id = (int)(req_tc->salt_id & 7u);
@@ -4341,10 +4511,15 @@ static void handle_inference_batched(ServerState *sv, int fd,
     breq.presence_penalty = sp_cfg->presence_penalty;
     breq.seed = has_seed ? seed_val : splitmix64_seed((uint64_t)ps_batch_now_ns() ^ seq);
     breq.salt_id = req_tc->salt_id;
+    if (req_lora_mode == 1) {
+        breq.salt_id ^= 0x51a7b001ULL;
+    } else if (req_lora_mode == 2) {
+        breq.salt_id = fnv1a_bytes(breq.salt_id ^ 0x51a7c0deULL, req_lora_id, strlen(req_lora_id));
+    }
     breq.stop_ids[0] = tok->eos_id;
     breq.num_stop_ids = 1;
     if (tok->pad_id != tok->eos_id) breq.stop_ids[breq.num_stop_ids++] = tok->pad_id;
-    breq.user_ctx = (void *)(uintptr_t)((cache_prompt ? 1u : 0u) | (suppress_tc ? 2u : 0u));
+    breq.user_ctx = (void *)(uintptr_t)(((uintptr_t)rtag << 4) | (cache_prompt ? 1u : 0u) | (suppress_tc ? 2u : 0u));
 
     PsBatchTicket *ticket = NULL;
     if (ps_batch_submit(sv->batch_sched, &breq, &ticket) != 0 || !ticket) {

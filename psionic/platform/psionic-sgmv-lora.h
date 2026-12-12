@@ -116,6 +116,8 @@ typedef struct {
     PsLoraAdapter entries[PS_LORA_POOL_MAX];
     int           slot_adapter_idx[PS_BATCH_MAX_SLOTS];    /* -1 = base model */
     float         slot_scale_mult[PS_BATCH_MAX_SLOTS];     /* multiplier on adapter->base_scale */
+    void        (*on_adapter_free)(PsLoraAdapter *adapter, void *ctx);
+    void         *on_adapter_free_ctx;
 } PsLoraAdapterPool;
 
 /* Lifecycle */
@@ -152,6 +154,14 @@ int  ps_lora_pool_build_slot_table(PsLoraAdapterPool *pool, int layer_idx, PsLor
 int  ps_lora_pool_build_slot_table_by_key(PsLoraAdapterPool *pool, const char *norm_key,
                                           int n_slots, int use_device_ptrs, PsSlotLoraTable *out_table);
 
+/* Build CUDA-Graph-safe PsSlotLoraTable for an arbitrary list of per-slot adapter IDs
+   (slot_adapter_ids[s] == NULL or "" => base model zero-op descriptor). */
+int  ps_lora_pool_build_table_for_ids(PsLoraAdapterPool *pool, int layer_idx, PsLoraSite site,
+                                      const char *const *slot_adapter_ids,
+                                      const float *slot_scale_mults,
+                                      int n_slots, int use_device_ptrs,
+                                      PsSlotLoraTable *out_table);
+
 /* Exact CPU reference batched SGMV:
    For each slot s in [0..n_slots-1]:
      if table->slots[s].scale == 0.0f => zero-op fast path (y[s] untouched)
@@ -159,6 +169,19 @@ int  ps_lora_pool_build_slot_table_by_key(PsLoraAdapterPool *pool, const char *n
    where x is [n_slots, in_dim], y is [n_slots, out_dim], A is [rank, in_dim], B is [out_dim, rank]. */
 int  ps_sgmv_lora_apply_cpu(const PsSlotLoraTable *table, const float *x, float *y,
                             int n_slots, int in_dim, int out_dim);
+
+/* Qwen4 CUDA-Graph-safe dynamic SGMV multi-LoRA session hooks (implemented in qwen4-cuda.c,
+   with weak fallbacks in qwen4-serve.c for non-CUDA backends). */
+struct Qwen4Session;
+int         qwen4_sgmv_pool_load(struct Qwen4Session *s, const char *adapter_id,
+                                 const char *path, float scale, char *err, size_t err_bytes);
+int         qwen4_sgmv_pool_unload(struct Qwen4Session *s, const char *adapter_id);
+int         qwen4_sgmv_pool_list_warm(struct Qwen4Session *s,
+                                      char (*out_ids)[PS_LORA_ID_MAX], int max_out);
+int         qwen4_sgmv_pin_slot(struct Qwen4Session *s, const char *adapter_id, float scale);
+const char *qwen4_sgmv_slot_adapter_id(const struct Qwen4Session *s);
+uint64_t    qwen4_cuda_graph_launches_total(const struct Qwen4Session *s);
+uint64_t    qwen4_cuda_graph_captures_total(const struct Qwen4Session *s);
 
 #ifdef __cplusplus
 }
