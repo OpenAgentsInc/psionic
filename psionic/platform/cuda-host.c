@@ -63,7 +63,7 @@ static struct {
     void *cuda, *nvrtc;
     CUcontext context;
     CUdevice device;
-    int major, minor, driver_version, ready;
+    int major, minor, sms, coop_launch, driver_version, ready;
     char log[16384];
     int prof_mode;
     int prof_target_step;
@@ -118,6 +118,9 @@ static struct {
     CUresult (*cuEventRecord)(PcEvent, PcStream);
     CUresult (*cuEventElapsedTime)(float *, PcEvent, PcEvent);
     CUresult (*cuLaunchKernel)(PcKernel, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, PcStream, void **, void **);
+    CUresult (*cuLaunchCooperativeKernel)(PcKernel, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, PcStream, void **);
+    CUresult (*cuOccupancyMaxActiveBlocksPerMultiprocessor)(int *, PcKernel, int, size_t);
+    CUresult (*cuCtxSetLimit)(int, size_t);
     CUresult (*cuGetErrorString)(CUresult, const char **);
     int (*nvrtcCreateProgram)(void **, const char *, const char *, int, const char *const *, const char *const *);
     int (*nvrtcCompileProgram)(void *, int, const char *const *);
@@ -213,6 +216,9 @@ static int load_cuda(void) {
     if (!g.cuLinkAddData) *(void **)&g.cuLinkAddData = pc_lib_symbol(g.cuda, "cuLinkAddData");
     *(void **)&g.cuLinkComplete = pc_lib_symbol(g.cuda, "cuLinkComplete");
     *(void **)&g.cuLinkDestroy  = pc_lib_symbol(g.cuda, "cuLinkDestroy");
+    *(void **)&g.cuLaunchCooperativeKernel = pc_lib_symbol(g.cuda, "cuLaunchCooperativeKernel");
+    *(void **)&g.cuOccupancyMaxActiveBlocksPerMultiprocessor = pc_lib_symbol(g.cuda, "cuOccupancyMaxActiveBlocksPerMultiprocessor");
+    *(void **)&g.cuCtxSetLimit = pc_lib_symbol(g.cuda, "cuCtxSetLimit");
     return 1;
 }
 
@@ -285,6 +291,28 @@ PcStatus pc_open(PcDeviceInfo *info) {
         /* 75 and 76: compute capability major and minor. */
         if (check(g.cuDeviceGetAttribute(&g.major, 75, g.device), "cuDeviceGetAttribute")) return PC_DRIVER;
         if (check(g.cuDeviceGetAttribute(&g.minor, 76, g.device), "cuDeviceGetAttribute")) return PC_DRIVER;
+        g.sms = 0;
+        g.coop_launch = 0;
+        g.cuDeviceGetAttribute(&g.sms, 16, g.device);
+        g.cuDeviceGetAttribute(&g.coop_launch, 95, g.device);
+        if (g.cuCtxSetLimit) {
+            int l2_b = 0, max_persist_b = 0;
+            g.cuDeviceGetAttribute(&l2_b, 38, g.device);
+            g.cuDeviceGetAttribute(&max_persist_b, 108, g.device);
+            const char *l2_env = getenv("QWEN4_L2_PERSIST_MB");
+            if (l2_env && atoi(l2_env) >= 0) {
+                size_t req = (size_t)atoi(l2_env) * 1024ULL * 1024ULL;
+                if (max_persist_b > 0 && req > (size_t)max_persist_b) req = (size_t)max_persist_b;
+                (void)g.cuCtxSetLimit(6, req); /* CU_LIMIT_PERSISTING_L2_CACHE_SIZE */
+            } else if (l2_b >= 48 * 1024 * 1024 && max_persist_b > 0) {
+                /* Reserve up to 75% of L2 (capped at 80 MiB or max_persist_b) for L2::evict_last
+                   46.25 MiB Q4_S4 dvocab + 22.4 MiB Q8S MoE routers on Ada/Hopper/Blackwell! */
+                size_t want = ((size_t)l2_b * 3ULL) / 4ULL;
+                if (want > 80ULL * 1024ULL * 1024ULL) want = 80ULL * 1024ULL * 1024ULL;
+                if (want > (size_t)max_persist_b) want = (size_t)max_persist_b;
+                (void)g.cuCtxSetLimit(6, want);
+            }
+        }
         g.driver_version = 0;
         g.cuDriverGetVersion(&g.driver_version);
         const char *penv = getenv("PC_PASS_PROF");
@@ -302,6 +330,10 @@ PcStatus pc_open(PcDeviceInfo *info) {
         g.cuDeviceGetAttribute(&info->sms, 16, g.device); /* multiprocessor count */
         g.cuDeviceGetAttribute(&info->max_threads, 1, g.device); /* threads per block */
         g.cuDeviceGetAttribute(&info->max_shared, 8, g.device); /* shared bytes per block */
+        g.cuDeviceGetAttribute(&info->l2_bytes, 38, g.device); /* L2 cache bytes */
+        g.cuDeviceGetAttribute(&info->mem_clock_khz, 36, g.device); /* memory clock kHz */
+        g.cuDeviceGetAttribute(&info->mem_bus_bits, 37, g.device); /* memory bus width bits */
+        info->coop_launch = (g.coop_launch && g.cuLaunchCooperativeKernel && g.cuOccupancyMaxActiveBlocksPerMultiprocessor) ? 1 : 0;
         g.cuDeviceGetName(info->name, (int)sizeof info->name, g.device);
         g.cuDriverGetVersion(&info->driver_version);
         if (check(g.cuMemGetInfo(&info->free_bytes, &info->total_bytes), "cuMemGetInfo")) return PC_DRIVER;
@@ -1051,11 +1083,11 @@ static PcStatus pack(int64_t items,const PcArg *args,int count,PcSlot *slot,void
 static PcStatus launch(PcKernel kernel, int64_t items, int64_t threads, int block, const PcArg *args, int count, PcStream stream) {
     if (!g.ready) return PC_ABSENT;
     pc_ensure_ctx();
-    if (!kernel || items < 0 || block < 1 || block > 1024 || count < 0 || count > 30 || (count && !args)) return PC_ARGUMENT;
+    if (!kernel || items < 0 || block < 1 || block > 1024 || count < 0 || count > 79 || (count && !args)) return PC_ARGUMENT;
     if (items == 0) return PC_OK;
     int64_t blocks = (threads + block - 1) / block;
     if (blocks > 2147483647) return PC_ARGUMENT;
-    PcSlot slot[31];void *pointers[31];
+    PcSlot slot[80];void *pointers[80];
     PcStatus packed=pack(items,args,count,slot,pointers);if(packed)return packed;
     if (g.prof_mode > 0 && !g.in_capture) {
         if (pc_prof_active()) {
@@ -1102,6 +1134,58 @@ PcStatus pc_launch_groups(PcKernel kernel, int64_t groups, int threads, const Pc
     if (threads < 32 || threads > 1024 || threads % 32 != 0 || groups > INT64_MAX / threads) return PC_ARGUMENT;
     return launch(kernel, groups, groups * threads, threads, args, count, stream);
 }
+int pc_max_coop_groups(PcKernel kernel, int threads) {
+    if (!g.ready || !g.coop_launch || !g.cuLaunchCooperativeKernel || !g.cuOccupancyMaxActiveBlocksPerMultiprocessor) return 0;
+    if (!kernel || threads < 32 || threads > 1024 || (threads % 32) != 0 || g.sms <= 0) return 0;
+    pc_ensure_ctx();
+    int per_sm = 0;
+    if (g.cuOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, threads, 0) != 0 || per_sm <= 0) return 0;
+    return g.sms * per_sm;
+}
+PcStatus pc_launch_coop_groups(PcKernel kernel, int64_t groups, int threads, const PcArg *args, int count, PcStream stream) {
+    if (!g.ready) return PC_ABSENT;
+    if (!g.coop_launch || !g.cuLaunchCooperativeKernel) return PC_DRIVER;
+    pc_ensure_ctx();
+    if (!kernel || groups < 0 || groups > 2147483647LL || threads < 32 || threads > 1024 || (threads % 32) != 0 ||
+        count < 0 || count > 79 || (count && !args)) return PC_ARGUMENT;
+    if (groups == 0) return PC_OK;
+    PcSlot slot[80]; void *pointers[80];
+    PcStatus packed = pack(groups, args, count, slot, pointers);
+    if (packed) return packed;
+    if (g.prof_mode > 0 && !g.in_capture) {
+        if (pc_prof_active()) {
+            if (g.prof_count >= g.prof_cap) {
+                int new_cap = g.prof_cap ? (g.prof_cap * 2) : 2048;
+                if (new_cap <= 16384) {
+                    PcProfRec *nr = (PcProfRec *)realloc(g.prof_recs, (size_t)new_cap * sizeof(PcProfRec));
+                    if (nr) {
+                        memset(nr + g.prof_cap, 0, (size_t)(new_cap - g.prof_cap) * sizeof(PcProfRec));
+                        g.prof_recs = nr;
+                        g.prof_cap = new_cap;
+                    }
+                }
+            }
+            if (g.prof_count < g.prof_cap) {
+                PcProfRec *rec = &g.prof_recs[g.prof_count];
+                if (!rec->ev_start) g.cuEventCreate(&rec->ev_start, 0);
+                if (!rec->ev_stop)  g.cuEventCreate(&rec->ev_stop, 0);
+                if (rec->ev_start && rec->ev_stop) {
+                    rec->name  = pc_lookup_kname(kernel);
+                    rec->items = groups;
+                    rec->block = threads;
+                    g.cuEventRecord(rec->ev_start, stream);
+                    PcStatus ls = check(g.cuLaunchCooperativeKernel(kernel, (unsigned)groups, 1, 1, (unsigned)threads, 1, 1, 0, stream, pointers), "cuLaunchCooperativeKernel");
+                    g.cuEventRecord(rec->ev_stop, stream);
+                    if (ls == PC_OK) g.prof_count++;
+                    return ls;
+                }
+            }
+        } else {
+            g.prof_unprofiled_launches++;
+        }
+    }
+    return check(g.cuLaunchCooperativeKernel(kernel, (unsigned)groups, 1, 1, (unsigned)threads, 1, 1, 0, stream, pointers), "cuLaunchCooperativeKernel");
+}
 double pc_seconds(void) { return pc_now(); }
 
 /* Parameter values are copied by the driver before these calls return. */
@@ -1118,10 +1202,10 @@ static PcStatus program_node(PcProgram graph,size_t node,PcKernel kernel,int64_t
     if(!g.ready)return PC_ABSENT;
     pc_ensure_ctx();
     PcProgramData *p=graph;
-    if(!p || !kernel || items<1 || block<1 || block>1024 || count<0 || count>30 || (count && !args) || items>INT64_MAX-block)return PC_ARGUMENT;
+    if(!p || !kernel || items<1 || block<1 || block>1024 || count<0 || count>79 || (count && !args) || items>INT64_MAX-block)return PC_ARGUMENT;
     int64_t blocks=(items+block-1)/block;if(blocks>2147483647)return PC_ARGUMENT;
     if(add ? (p->exec || p->count>=p->capacity) : (!p->exec || node>=p->count))return PC_ARGUMENT;
-    PcSlot slot[31];void *pointers[31];PcStatus code=pack(items,args,count,slot,pointers);if(code)return code;
+    PcSlot slot[80];void *pointers[80];PcStatus code=pack(items,args,count,slot,pointers);if(code)return code;
     PcNodeParams params={kernel,(unsigned)blocks,1,1,(unsigned)block,1,1,0,pointers,NULL};
     if(!add)return check(g.cuGraphExecKernelNodeSetParams(p->exec,p->nodes[node],&params),"cuGraphExecKernelNodeSetParams");
     code=check(g.cuGraphAddKernelNode(&p->nodes[p->count],p->graph,p->count?(const void *const *)&p->nodes[p->count-1]:NULL,p->count?1:0,&params),"cuGraphAddKernelNode");

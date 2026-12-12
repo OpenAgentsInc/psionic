@@ -3120,10 +3120,11 @@ static int qwen4_is_oversized_trunk_type(uint32_t t) {
 }
 
 static void qwen4_repack_add_cand(Qwen4RepackCand *cands, int *n_cands, int cap,
-                                  Qwen4Tensor *t, const char *name, int is_mtp) {
+                                  Qwen4Tensor *t, const char *name, int is_mtp, int q4k_only) {
     if (!t || !t->present || !t->data || t->host_lazy || *n_cands >= cap) return;
     if (t->ndims != 2 || t->dims[0] < 256ULL || (t->dims[0] % 256ULL) != 0 || t->dims[1] < 1ULL) return;
     int is_q4k = (t->type == QWEN4_GGML_Q4_K);
+    if (q4k_only && !is_q4k) return;
     if (!is_q4k && !qwen4_is_oversized_trunk_type(t->type)) return;
 
     uint64_t new_bytes = qwen4_type_tensor_bytes(QWEN4_GGML_Q4_S4, 2, t->dims);
@@ -3708,18 +3709,22 @@ static void qwen4_maybe_repack_trunk(Qwen4GGUF *g, int repack_lm_head_opt) {
         include_lm_head = (repack_lm_head_opt > 0) ? 1 : 0;
     }
 
-    if (!force) {
-        int has_sub4b_experts = 0;
-        for (int il = 0; il < (int)g->hp.n_layer_all; il++) {
-            const Qwen4LayerTensors *L = &g->layers[il];
-            if ((L->ffn_gate_exps.present    && qwen4_is_sub4b_expert_type(L->ffn_gate_exps.type)) ||
-                (L->ffn_up_exps.present      && qwen4_is_sub4b_expert_type(L->ffn_up_exps.type)) ||
-                (L->ffn_gate_up_exps.present && qwen4_is_sub4b_expert_type(L->ffn_gate_up_exps.type))) {
-                has_sub4b_experts = 1;
-                break;
-            }
+    int has_sub4b_experts = 0;
+    for (int il = 0; il < (int)g->hp.n_layer_all; il++) {
+        const Qwen4LayerTensors *L = &g->layers[il];
+        if ((L->ffn_gate_exps.present    && qwen4_is_sub4b_expert_type(L->ffn_gate_exps.type)) ||
+            (L->ffn_up_exps.present      && qwen4_is_sub4b_expert_type(L->ffn_up_exps.type)) ||
+            (L->ffn_gate_up_exps.present && qwen4_is_sub4b_expert_type(L->ffn_gate_up_exps.type))) {
+            has_sub4b_experts = 1;
+            break;
         }
-        if (!has_sub4b_experts) return;
+    }
+    /* On sub-4b models (UD-IQ2_XS) or explicit force, repack Q4_K + oversized Q5/Q6/Q8 trunk tensors.
+       On Q4_K_M / Q5_K / Q6_K / Q8_0 (!has_sub4b_experts), losslessly repack all Q4_K trunk matrices
+       into planar Q4_S4 (0-bit error) while preserving Q5_K/Q6_K/Q8_0 precision for GPU Q8S repacking! */
+    int q4k_only = (!force && !has_sub4b_experts) ? 1 : 0;
+    if (!(lm_env && lm_env[0]) && repack_lm_head_opt <= 0) {
+        include_lm_head = (g->output.type == QWEN4_GGML_Q4_K) ? 1 : 0;
     }
 
     const int cap = 1024;
@@ -3728,7 +3733,7 @@ static void qwen4_maybe_repack_trunk(Qwen4GGUF *g, int repack_lm_head_opt) {
     int n_cands = 0;
 
     if (include_lm_head && !g->output_tied) {
-        qwen4_repack_add_cand(cands, &n_cands, cap, &g->output, "output.weight", 0);
+        qwen4_repack_add_cand(cands, &n_cands, cap, &g->output, "output.weight", 0, q4k_only);
     }
 
     for (int il = 0; il < (int)g->hp.n_layer_all; il++) {
@@ -3738,45 +3743,45 @@ static void qwen4_maybe_repack_trunk(Qwen4GGUF *g, int repack_lm_head_opt) {
 
         if (g->hp.is_recurrent[il]) {
             snprintf(nm, sizeof(nm), "blk.%d.attn_qkv_gate.weight", il);
-            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_qkv_gate, nm, is_mtp);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_qkv_gate, nm, is_mtp, q4k_only);
             snprintf(nm, sizeof(nm), "blk.%d.attn_qkv.weight", il);
-            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_qkv, nm, is_mtp);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_qkv, nm, is_mtp, q4k_only);
             snprintf(nm, sizeof(nm), "blk.%d.attn_gate.weight", il);
-            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_gate, nm, is_mtp);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_gate, nm, is_mtp, q4k_only);
             snprintf(nm, sizeof(nm), "blk.%d.ssm_out.weight", il);
-            qwen4_repack_add_cand(cands, &n_cands, cap, &L->ssm_out, nm, is_mtp);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->ssm_out, nm, is_mtp, q4k_only);
         } else {
             snprintf(nm, sizeof(nm), "blk.%d.attn_qkv.weight", il);
-            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_qkv, nm, is_mtp);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_qkv, nm, is_mtp, q4k_only);
             snprintf(nm, sizeof(nm), "blk.%d.attn_q.weight", il);
-            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_q, nm, is_mtp);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_q, nm, is_mtp, q4k_only);
             snprintf(nm, sizeof(nm), "blk.%d.attn_k.weight", il);
-            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_k, nm, is_mtp);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_k, nm, is_mtp, q4k_only);
             snprintf(nm, sizeof(nm), "blk.%d.attn_v.weight", il);
-            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_v, nm, is_mtp);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_v, nm, is_mtp, q4k_only);
             snprintf(nm, sizeof(nm), "blk.%d.attn_output.weight", il);
-            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_output, nm, is_mtp);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->attn_output, nm, is_mtp, q4k_only);
         }
 
         snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_shexp.weight", il);
-        qwen4_repack_add_cand(cands, &n_cands, cap, &L->ffn_gate_shexp, nm, is_mtp);
+        qwen4_repack_add_cand(cands, &n_cands, cap, &L->ffn_gate_shexp, nm, is_mtp, q4k_only);
         snprintf(nm, sizeof(nm), "blk.%d.ffn_up_shexp.weight", il);
-        qwen4_repack_add_cand(cands, &n_cands, cap, &L->ffn_up_shexp, nm, is_mtp);
+        qwen4_repack_add_cand(cands, &n_cands, cap, &L->ffn_up_shexp, nm, is_mtp, q4k_only);
         snprintf(nm, sizeof(nm), "blk.%d.ffn_down_shexp.weight", il);
-        qwen4_repack_add_cand(cands, &n_cands, cap, &L->ffn_down_shexp, nm, is_mtp);
+        qwen4_repack_add_cand(cands, &n_cands, cap, &L->ffn_down_shexp, nm, is_mtp, q4k_only);
 
         if (is_mtp && L->nextn.eh_proj.present) {
             snprintf(nm, sizeof(nm), "blk.%d.nextn.eh_proj.weight", il);
-            qwen4_repack_add_cand(cands, &n_cands, cap, &L->nextn.eh_proj, nm, is_mtp);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->nextn.eh_proj, nm, is_mtp, q4k_only);
         }
 
         if (g->hp.n_expert == 0) {
             snprintf(nm, sizeof(nm), "blk.%d.ffn_gate.weight", il);
-            qwen4_repack_add_cand(cands, &n_cands, cap, &L->ffn_gate, nm, is_mtp);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->ffn_gate, nm, is_mtp, q4k_only);
             snprintf(nm, sizeof(nm), "blk.%d.ffn_up.weight", il);
-            qwen4_repack_add_cand(cands, &n_cands, cap, &L->ffn_up, nm, is_mtp);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->ffn_up, nm, is_mtp, q4k_only);
             snprintf(nm, sizeof(nm), "blk.%d.ffn_down.weight", il);
-            qwen4_repack_add_cand(cands, &n_cands, cap, &L->ffn_down, nm, is_mtp);
+            qwen4_repack_add_cand(cands, &n_cands, cap, &L->ffn_down, nm, is_mtp, q4k_only);
         }
     }
 
@@ -5447,7 +5452,7 @@ int qwen4_gguf_inspect_file(const char *path, Qwen4GgufInspect *out) {
 
         int64_t nb = gi_tensor_bytes((int64_t)ggml_type, (int64_t)ndims, dims4);
         if (nb <= 0) {
-            snprintf(out->error, sizeof(out->error), "unsupported or misaligned GGML tensor type %u on %s", ggml_type, tname);
+            snprintf(out->error, sizeof(out->error), "unsupported or misaligned GGML tensor type %u on %.160s", ggml_type, tname);
             goto fail;
         }
         tspans[ti].rel_off = (int64_t)rel_off_u;
@@ -5828,8 +5833,8 @@ static int normalize_safetensors_lora_key(const char *key, char *out_target, siz
         return 0;
     }
     if (strncmp(p, "blk.", 4) == 0) {
-        if (strlen(p) > 7 && strcmp(p + strlen(p) - 7, ".weight") == 0) snprintf(out_target, cap, "%s", p);
-        else snprintf(out_target, cap, "%s.weight", p);
+        if (strlen(p) > 7 && strcmp(p + strlen(p) - 7, ".weight") == 0) snprintf(out_target, cap, "%.120s", p);
+        else snprintf(out_target, cap, "%.116s.weight", p);
         return 0;
     }
     if (strncmp(p, "layers.", 7) == 0) {
@@ -6135,8 +6140,8 @@ static int parse_gguf_lora(const uint8_t *map, size_t file_size,
         descs[i].name[nl] = '\0';
         for (uint32_t d = 0; d < descs[i].ndims; d++) {
             if (gr_u64(&r, &descs[i].dims[d]) || descs[i].dims[d] == 0 || descs[i].dims[d] > (1ULL << 24)) {
-                free(descs);
                 set_err(err, err_bytes, "invalid LoRA tensor dimension on %s", descs[i].name);
+                free(descs);
                 return -1;
             }
         }
@@ -6165,17 +6170,17 @@ static int parse_gguf_lora(const uint8_t *map, size_t file_size,
         uint64_t nb = qwen4_type_tensor_bytes(descs[i].type, descs[i].ndims, d4);
         if (nb == 0 || descs[i].rel_off > (uint64_t)(file_size - data_off) ||
             nb > (uint64_t)(file_size - data_off) - descs[i].rel_off) {
-            free(descs);
             set_err(err, err_bytes, "LoRA tensor %s out of file bounds or unsupported dtype %u",
                     descs[i].name, descs[i].type);
+            free(descs);
             return -1;
         }
         size_t sl = strlen(descs[i].name);
         int is_a = (sl > 7 && strcmp(descs[i].name + sl - 7, ".lora_a") == 0);
         int is_b = (sl > 7 && strcmp(descs[i].name + sl - 7, ".lora_b") == 0);
         if (!is_a && !is_b) {
-            free(descs);
             set_err(err, err_bytes, "unexpected non-LoRA tensor '%s' in adapter", descs[i].name);
+            free(descs);
             return -1;
         }
         char target[128];

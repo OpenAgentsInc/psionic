@@ -62,6 +62,52 @@ else
   if [[ ! -d "$coax_lib" ]]; then coax_lib="$(cd "$(dirname "$coax")/.." && pwd -P)/lib"; fi
   coax_pkg=(--pkg "coax=$coax_lib")
   "$coax" cuda "$repo/psionic/lib/qwen4/kernels-cuda.coax" "${coax_pkg[@]}" --release > "$out/qwen4-kernels-cuda.cu"
+  python3 - "$out/qwen4-kernels-cuda.cu" << 'PY'
+import re, sys
+p = sys.argv[1]
+with open(p, "r", encoding="utf-8") as f:
+    src = f.read()
+pat = re.compile(
+    r"static __device__ void coax_p_q4_grid_barrier_lead\(coax_v_u32 l_sync_words, int64_t l_n_ctas\) \{\n.*?\n\}",
+    re.DOTALL,
+)
+rep = """static __device__ void coax_p_q4_grid_barrier_lead(coax_v_u32 l_sync_words, int64_t l_n_ctas) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  if (l_n_ctas > 1 && l_sync_words.count >= 1) {
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      uint32_t *arrived = l_sync_words.data;
+      uint32_t nb = (blockIdx.x == 0) ? (0x80000000u - (uint32_t)(l_n_ctas - 1)) : 1u;
+      uint32_t old_arrive, cur_arrive;
+      asm volatile("atom.add.release.gpu.u32 %0, [%1], %2;"
+                   : "=r"(old_arrive)
+                   : "l"(arrived), "r"(nb)
+                   : "memory");
+      do {
+        asm volatile("ld.global.acquire.gpu.u32 %0, [%1];"
+                     : "=r"(cur_arrive)
+                     : "l"(arrived)
+                     : "memory");
+      } while (((old_arrive ^ cur_arrive) & 0x80000000u) == 0u);
+    }
+    __syncthreads();
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+  } else {
+    __syncthreads();
+  }
+#else
+  (void)l_sync_words;
+  (void)l_n_ctas;
+#endif
+}"""
+new_src, n = pat.subn(rep, src, count=1)
+if n != 1:
+    sys.stderr.write("qwen4-cuda-build.sh: failed to patch coax_p_q4_grid_barrier_lead\n")
+    sys.exit(1)
+with open(p, "w", encoding="utf-8") as f:
+    f.write(new_src)
+PY
 fi
 
 find_nvcc_bin() {
@@ -153,34 +199,39 @@ src_path, dst_path = sys.argv[1], sys.argv[2]
 with open(src_path, "r", encoding="utf-8") as f:
     lines = f.readlines()
 lb32 = {
-    "q4_df_swa_merge",
+    "q4_df_swa_merge", "q4_repack_rows_q4s4", "q4_ple_gather_dequant",
+}
+lb32_8 = {
+    "q4_quant_rows_q4s4",
 }
 lb64 = {
-    "q4_dp4a_q4s4_1", "q4_dp4a_q4s4_gr_write", "q4_dp4a_q4s4_dvocab_1",
+    "q4_dp4a_q4s4_1", "q4_dp4a_q4s4_dvocab_1",
     "q4_df_ctx_kv_write", "q4_df_qk_norm_rope",
 }
 lb64_8 = {
-    "q4_qsa_qkv_q4s4",
+    "q4_qsa_qkv_q4s4", "q4_dp4a_q4s4_gr_write",
 }
 lb128 = {
-    "q4_proj_bf16_u32", "q4_quantize_q8_1", "q4_dp4a_q8s",
+    "q4_proj_bf16_u32", "q4_quantize_q8_1",
     "q4_dp4a_q8_0", "q4_dp4a_q6_k", "q4_dp4a_q5_k", "q4_dp4a_q4_k", "q4_dp4a_q4_0",
     "q4_dp4a_iq4_xs", "q4_dp4a_iq4_nl", "q4_gdn_rmsnorm_gate_q8",
     "q4_qsa_score_blocks_nb16", "q4_hc_up_mix_t_128", "q4_gdn_wy_apply64",
+    "q4_dp4a_q8s_gr_write",
 }
 lb128_6 = {
-    "q4_dp4a_q4s4", "q4_mma_bf16_u32",
+    "q4_mma_bf16_u32",
 }
 lb128_4 = {
     "q4_mma_bf16_q4k", "q4_mma_bf16_q6k", "q4_mma_bf16_q8_0", "q4_mma_bf16_q8s",
-    "q4_mma_bf16_q4s4", "q4_mma_bf16_any", "q4_dp4a_q4s4_mr8",
+    "q4_mma_bf16_q4s4", "q4_dp4a_q4s4_mr8", "q4_dp4a_q4s4", "q4_dp4a_q8s",
     "q4_df_mma_q8s_b8", "q4_df_mma_q4s4_b8", "q4_gdn_scan_warp4",
 }
 lb128_2 = {
     "q4_moe_gu_mma", "q4_moe_dn_mma", "q4_gdn_wy_prep64", "q4_gdn_wy_apply64_mma",
+    "q4_mma_bf16_any",
 }
 lb256 = {
-    "q4_moe_dn_iq2_s_dp4a", "q4_moe_dn_iq3_xxs_dp4a", "q4_moe_dn_iq2_xs_dp4a", "q4_moe_dn_q4_dp4a",
+    "q4_moe_dn_iq2_s_dp4a",
     "q4_hc_combine_norm_q8", "q4_moe_hc_combine_norm",
     "q4_hc_combine_norm_down_q8s", "q4_moe_hc_combine_norm_down_q8s", "q4_hc_up_mix_256",
     "q4_moe_hc_combine_ring",
@@ -196,19 +247,25 @@ lb256 = {
 lb256_3 = set()
 lb256_2 = {
     "q4_gdn_step_t", "q4_shexp_gu_q4_dp4a", "q4_shexp_gu_q8_0_dp4a",
-    "q4_moe_gu_q4_dp4a",
     "q4_moe_dn_combine_iq2_s", "q4_moe_dn_combine_iq3_xxs", "q4_moe_router_q8s",
+    "q4_shexp_gu_q8s_dp4a",
+    "q4_moe_dn_iq3_xxs_dp4a", "q4_moe_dn_iq2_xs_dp4a", "q4_moe_dn_q4_dp4a",
+    "q4_moe_dn_combine_1_any",
+    "q4_hc_sublayer_coop_1",
     "q4_df_swa_split",
 }
 lb256_1 = {
     "q4_qsa_flash_tile4", "q4_gdn_fused_1", "q4_df_select_candidates",
+    "q4_moe_gu_q4_dp4a", "q4_moe_gu_any_dp4a", "q4_moe_dn_any_dp4a",
+    "q4_hc_qsa_prep_coop_1", "q4_hc_moe_coop_1",
 }
 lb512_2 = {
-    "q4_moe_gu_iq2_xs_dp4a", "q4_moe_gu_1_iq2_s_dp4a", "q4_hc_up_mix_t_dp4a", "q4_hc_norm_q8_512",
+    "q4_moe_gu_1_iq2_s_dp4a", "q4_hc_up_mix_t_dp4a", "q4_hc_norm_q8_512",
     "q4_quantize_q8_2048",
 }
 lb512_1 = {
     "q4_shexp_gu_q4s4_dp4a", "q4_moe_gu_iq2_s_dp4a", "q4_moe_gu_iq3_xxs_dp4a",
+    "q4_moe_gu_iq2_xs_dp4a",
 }
 lb1024_1 = {
     "q4_hc_up_mix_dp4a", "q4_hc_up_mix_t_1",
@@ -226,9 +283,14 @@ out = [
     "#else\n",
     "#define OA_LB(N, M) __launch_bounds__(N, 1)\n",
     "#endif\n",
+    "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200\n",
+    "#define OA_LB_GDN __launch_bounds__(256, 2)\n",
+    "#else\n",
+    "#define OA_LB_GDN __launch_bounds__(256, 1)\n",
+    "#endif\n",
 ]
 in_wy_prep = False
-for ln in lines:
+for idx, ln in enumerate(lines):
     if (ln.startswith("typedef signed char int8_t;")
         or ln.startswith("typedef unsigned char uint8_t;")
         or ln.startswith("#define INT64_")
@@ -238,6 +300,9 @@ for ln in lines:
         ln = "#define COAX_DEV static __device__ COAX_DEV_INLINE\n"
     elif ln.startswith("static __device__ ") and "COAX_DEV_INLINE" not in ln:
         ln = ln.replace("static __device__ ", "static __device__ COAX_DEV_INLINE ", 1)
+    if ln.strip() == "#pragma unroll" and idx + 1 < len(lines) and (" l_dr = " in lines[idx + 1] or " l_pass = " in lines[idx + 1]):
+        out.append("#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200\n#pragma unroll 1\n#else\n#pragma unroll\n#endif\n")
+        continue
     if "coax_k_q4_gdn_wy_prep64" in ln and ln.rstrip().endswith("{"):
         in_wy_prep = True
     elif in_wy_prep and ln.startswith("}"):
@@ -249,6 +314,8 @@ for ln in lines:
         nm = m.group(1)
         if nm in lb32:
             ln = ln.replace("__global__ void ", "__global__ OA_LB(32, 16) void ", 1)
+        elif nm in lb32_8:
+            ln = ln.replace("__global__ void ", "__global__ OA_LB(32, 8) void ", 1)
         elif nm in lb64:
             ln = ln.replace("__global__ void ", "__global__ OA_LB(64, 16) void ", 1)
         elif nm in lb64_8:
@@ -265,6 +332,8 @@ for ln in lines:
             ln = ln.replace("__global__ void ", "__global__ OA_LB(256, 4) void ", 1)
         elif nm in lb256_3:
             ln = ln.replace("__global__ void ", "__global__ OA_LB(256, 3) void ", 1)
+        elif nm == "q4_hc_gdn_coop_1":
+            ln = ln.replace("__global__ void ", "__global__ OA_LB_GDN void ", 1)
         elif nm in lb256_2:
             ln = ln.replace("__global__ void ", "__global__ OA_LB(256, 2) void ", 1)
         elif nm in lb256_1:
@@ -332,7 +401,7 @@ PY
   local bundle_args=()
   for sm in "${cubin_arches[@]}"; do
     local cubin_file="$out/obj/qwen4-kernels-sm${sm}.cubin"
-    "$nvcc_bin" "${nvcc_common[@]}" -cubin -arch="sm_${sm}" "$nvcc_src" -o "$cubin_file" &
+    "$nvcc_bin" "${nvcc_common[@]}" -Xptxas -v -cubin -arch="sm_${sm}" "$nvcc_src" -o "$cubin_file" > "$out/obj/ptxas-sm${sm}.log" 2>&1 &
     pids+=($!)
     bundle_args+=("cubin:${sm}:${cubin_file}")
   done

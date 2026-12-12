@@ -57,6 +57,10 @@ typedef struct {
     int driver_version;
     int max_threads;  /* attribute 1: threads per block */
     int max_shared;   /* attribute 8: shared bytes per block */
+    int l2_bytes;     /* attribute 38: L2 cache size in bytes */
+    int mem_clock_khz;/* attribute 36: peak memory clock in kHz (0 if unavailable) */
+    int mem_bus_bits; /* attribute 37: memory bus width in bits */
+    int coop_launch;  /* attribute 95: 1 if cuLaunchCooperativeKernel supported */
 } PcDeviceInfo;
 
 /* Kernel arguments, in parameter order after the work-item count. */
@@ -127,6 +131,10 @@ PcStatus pc_launch_warps(PcKernel kernel, int64_t warps, int block, const PcArg 
 /* A group kernel (`for thread: 0..<T` loops): `groups` work items, each one
    block of `threads` = T threads (a multiple of 32 from 32 to 1024). */
 PcStatus pc_launch_groups(PcKernel kernel, int64_t groups, int threads, const PcArg *args, int count, PcStream stream);
+/* Maximum resident cooperative CTA count (`sms * active_blocks_per_sm`), or 0 if unsupported. */
+int pc_max_coop_groups(PcKernel kernel, int threads);
+/* Launches `groups` cooperative CTAs of `threads` threads via cuLaunchCooperativeKernel. */
+PcStatus pc_launch_coop_groups(PcKernel kernel, int64_t groups, int threads, const PcArg *args, int count, PcStream stream);
 /* A monotonic clock in seconds, for timing host waits on either system. */
 double pc_seconds(void);
 /* Returns 1 when PC_PASS_PROF=1 is capturing CUevent kernel timings on the current pass. */
