@@ -917,3 +917,179 @@ tdp_w5_recommend :: (v_a: TdHypVerdict, v_b: TdHypVerdict, v_c: TdHypVerdict) ->
     }
     return TdW5Lane.h2_routing_only;
 }
+
+// ---- W4 Tassadar Rollout Span Loss-Mask & Group-Relative Filtering (OO-15) ----
+
+TDP_SPAN_MODEL         :: cast(u8) 0;
+TDP_SPAN_PROMPT        :: cast(u8) 1;
+TDP_SPAN_EXEC_RESULT   :: cast(u8) 2;
+TDP_SPAN_TOOL_RESPONSE :: cast(u8) 3;
+
+TdGroupFilter :: struct {
+    status: TdStatus;
+    admit_gspo: bool;
+    n_pass: int;
+    best_positive_idx: int;
+}
+
+#test "W4 rollout loss_mask zeroes prompt/<exec_result>/<tool_response> spans and filters GSPO groups" {
+    kinds := [7]u8.[
+        TDP_SPAN_PROMPT,
+        TDP_SPAN_MODEL,
+        TDP_SPAN_EXEC_RESULT,
+        TDP_SPAN_MODEL,
+        TDP_SPAN_TOOL_RESPONSE,
+        TDP_SPAN_MODEL,
+        cast(u8) 9
+    ];
+    mask: [7]u8;
+    for i: 0..<7 { mask[i] = 99; }
+    sup := tdp_apply_env_loss_mask(kinds[..], mask[..]);
+    #assert sup == 3;
+    #assert mask[0] == 0 && mask[1] == 1 && mask[2] == 0 && mask[3] == 1 && mask[4] == 0 && mask[5] == 1 && mask[6] == 0;
+    #assert tdp_verify_env_loss_mask(kinds[..], mask[..]);
+
+    // Any non-zero loss_mask on env/prompt/unknown span fails closed (including index 0!)
+    bad_m0 := mask;
+    bad_m0[0] = 1;
+    #assert !tdp_verify_env_loss_mask(kinds[..], bad_m0[..]);
+    bad_m := mask;
+    bad_m[2] = 1;
+    #assert !tdp_verify_env_loss_mask(kinds[..], bad_m[..]);
+    bad_m2 := mask;
+    bad_m2[4] = 1;
+    #assert !tdp_verify_env_loss_mask(kinds[..], bad_m2[..]);
+    bad_m3 := mask;
+    bad_m3[1] = 2;
+    #assert !tdp_verify_env_loss_mask(kinds[..], bad_m3[..]);
+    // 1-token boundary for apply & verify
+    one_k := [1]u8.[TDP_SPAN_MODEL];
+    one_m := [1]u8.[99];
+    #assert tdp_apply_env_loss_mask(one_k[..], one_m[..]) == 1 && one_m[0] == 1;
+    #assert tdp_verify_env_loss_mask(one_k[..], one_m[..]);
+    #assert tdp_apply_env_loss_mask(kinds[0..<0], mask[..]) == -1;
+    #assert tdp_apply_env_loss_mask(kinds[..], mask[0..<6]) == -1;
+    #assert !tdp_verify_env_loss_mask(kinds[0..<0], mask[..]);
+    #assert !tdp_verify_env_loss_mask(kinds[..], mask[0..<6]);
+
+    // Group-relative advantage filtering (1 <= n_pass < G) + shortest cleanest positive trace
+    p4 := [4]bool.[false, true, true, false];
+    l4 := [4]int.[120, 240, 180, 90];
+    e4 := [4]bool.[true, true, true, true];
+    gf := tdp_filter_rollout_group(4, p4[..], l4[..], e4[..]);
+    #assert gf.status == TdStatus.ok && gf.admit_gspo && gf.n_pass == 2 && gf.best_positive_idx == 2;
+
+    // Index 0 shorter than index 1 keeps index 0 (kills best_idx < 0 -> <= 0 / < 1)
+    p01 := [4]bool.[true, true, false, false];
+    l01 := [4]int.[50, 200, 100, 100];
+    gf01 := tdp_filter_rollout_group(4, p01[..], l01[..], e4[..]);
+    #assert gf01.status == TdStatus.ok && gf01.admit_gspo && gf01.n_pass == 2 && gf01.best_positive_idx == 0;
+
+    // Equal-length tie keeps lowest index
+    l_tie := [4]int.[120, 180, 180, 90];
+    gf_tie := tdp_filter_rollout_group(4, p4[..], l_tie[..], e4[..]);
+    #assert gf_tie.status == TdStatus.ok && gf_tie.best_positive_idx == 1;
+
+    // Failing exec_ok disqualifies a passing rollout from n_pass and best_positive_idx
+    e_bad := [4]bool.[true, true, false, true];
+    gf_eb := tdp_filter_rollout_group(4, p4[..], l4[..], e_bad[..]);
+    #assert gf_eb.status == TdStatus.ok && gf_eb.admit_gspo && gf_eb.n_pass == 1 && gf_eb.best_positive_idx == 1;
+
+    // All-pass (n_pass == G): admit_gspo == false, still preserves shortest positive trace for SFT
+    p_all := [4]bool.[true, true, true, true];
+    gf_all := tdp_filter_rollout_group(4, p_all[..], l4[..], e4[..]);
+    #assert gf_all.status == TdStatus.ok && !gf_all.admit_gspo && gf_all.n_pass == 4 && gf_all.best_positive_idx == 3;
+
+    // Zero-pass (n_pass == 0): admit_gspo == false, best_positive_idx == -1
+    p_zero := [4]bool.[false, false, false, false];
+    gf_z := tdp_filter_rollout_group(4, p_zero[..], l4[..], e4[..]);
+    #assert gf_z.status == TdStatus.ok && !gf_z.admit_gspo && gf_z.n_pass == 0 && gf_z.best_positive_idx == -1;
+
+    // Exact lower boundary G = 2 with len == 1
+    p2 := [2]bool.[true, false];
+    l2 := [2]int.[1, 1];
+    e2 := [2]bool.[true, true];
+    gf2 := tdp_filter_rollout_group(2, p2[..], l2[..], e2[..]);
+    #assert gf2.status == TdStatus.ok && gf2.admit_gspo && gf2.n_pass == 1 && gf2.best_positive_idx == 0;
+
+    // Shape refusals (verifying best_positive_idx == -1 and index 0 length check)
+    gf_s1 := tdp_filter_rollout_group(1, p2[0..<1], l2[0..<1], e2[0..<1]);
+    #assert gf_s1.status == TdStatus.shape && gf_s1.best_positive_idx == -1;
+    #assert tdp_filter_rollout_group(4, p4[0..<3], l4[..], e4[..]).status == TdStatus.shape;
+    #assert tdp_filter_rollout_group(4, p4[..], l4[0..<3], e4[..]).status == TdStatus.shape;
+    #assert tdp_filter_rollout_group(4, p4[..], l4[..], e4[0..<3]).status == TdStatus.shape;
+    l_bad0 := [4]int.[0, 120, 180, 90];
+    #assert tdp_filter_rollout_group(4, p4[..], l_bad0[..], e4[..]).status == TdStatus.shape;
+    l_bad := [4]int.[120, 0, 180, 90];
+    #assert tdp_filter_rollout_group(4, p4[..], l_bad[..], e4[..]).status == TdStatus.shape;
+}
+
+#forall "W4 env loss mask always zeroes every non-model token and verifies cleanly" k0: 0..<4, k1: 0..<4, k2: 0..<4 {
+    kinds := [3]u8.[cast(u8)k0, cast(u8)k1, cast(u8)k2];
+    mask: [3]u8;
+    sup := tdp_apply_env_loss_mask(kinds[..], mask[..]);
+    #assert sup >= 0 && sup <= 3 && tdp_verify_env_loss_mask(kinds[..], mask[..]);
+    for i: 0..<3 {
+        if kinds[i] != TDP_SPAN_MODEL {
+            #assert mask[i] == 0;
+        } else {
+            #assert mask[i] == 1;
+        }
+    }
+}
+
+tdp_apply_env_loss_mask :: (span_kinds: []u8, out_mask: []u8) -> int #export_c #effects(all) {
+    if span_kinds.count < 1 || out_mask.count < span_kinds.count { return -1; }
+    sup := 0;
+    for i: 0..<span_kinds.count {
+        if span_kinds[i] == TDP_SPAN_MODEL {
+            out_mask[i] = 1;
+            sup += 1;
+        } else {
+            out_mask[i] = 0;
+        }
+    }
+    return sup;
+}
+
+tdp_verify_env_loss_mask :: (span_kinds: []u8, mask: []u8) -> bool #export_c #effects(all) {
+    if span_kinds.count < 1 || mask.count < span_kinds.count { return false; }
+    for i: 0..<span_kinds.count {
+        m := mask[i];
+        if m != 0 && m != 1 { return false; }
+        if span_kinds[i] != TDP_SPAN_MODEL && m != 0 { return false; }
+    }
+    return true;
+}
+
+tdp_filter_rollout_group :: (
+    group_size: int,
+    passed: []bool,
+    token_lens: []int,
+    exec_ok: []bool
+) -> TdGroupFilter #export_c #effects(all) {
+    out := TdGroupFilter.{status = TdStatus.shape, best_positive_idx = -1};
+    if group_size < 2 || passed.count != group_size || token_lens.count != group_size || exec_ok.count != group_size {
+        return out;
+    }
+    for i: 0..<group_size {
+        if token_lens[i] < 1 { return out; }
+    }
+    n_pass := 0;
+    best_idx := -1;
+    best_len := 0; // mutant: equivalent (only read when best_idx >= 0, after first positive assigns best_len)
+    for i: 0..<group_size {
+        if passed[i] && exec_ok[i] {
+            n_pass += 1;
+            if best_idx < 0 || token_lens[i] < best_len {
+                best_idx = i;
+                best_len = token_lens[i];
+            }
+        }
+    }
+    out.status = TdStatus.ok;
+    out.n_pass = n_pass;
+    out.best_positive_idx = best_idx;
+    out.admit_gspo = (n_pass >= 1 && n_pass < group_size);
+    return out;
+}

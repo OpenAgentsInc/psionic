@@ -181,3 +181,196 @@ tw_expire_leases :: (p: [] TwPool, now_s: int) -> int #effects(all) {
   }
   #assert tw_issue_lease(p[..], 999, 999, 100, 200, 10, 1024, 2000, 60) == TwStatus.capacity;
 }
+
+// ---- W4 Tassadar Rollout Shard Authority (OO-15 / openagents#14662) ----
+
+TwRolloutShardStatus :: enum u8 {
+  ok;
+  unverified_rows;
+  insufficient_rows;
+  unredacted_pii;
+  eval_leakage;
+  sandbox_not_isolated;
+  verifier_failed;
+  missing_ir7_commit;
+  exec_span_mismatch;
+  parent_model_mismatch;
+  self_validated;
+  degenerate_group;
+  unmasked_env_span;
+}
+
+TwRolloutShardClaim :: struct {
+  verified_rows: int;
+  min_rows: int;
+  quarantined_rows: int;
+  redacted_pii_ok: bool;
+  decontam_6gram_hits: int;
+  network_isolated: bool;
+  verifier_exit_code: int;
+  ir7_commit_ok: bool;
+  exec_span_digest_ok: bool;
+  parent_merkle_matches: bool;
+  worker_device_hash: u64;
+  validator_device_hash: u64;
+  group_size: int;
+  n_pass: int;
+  env_span_unmasked_tokens: int;
+}
+
+#test "training-window W4: rollout shard admission enforces sandbox, oracle, IR7, Ch 234 span, distinct validator, group filter, and loss_mask=0" {
+  base := TwRolloutShardClaim.{
+    verified_rows = 4,
+    min_rows = 2,
+    quarantined_rows = 0,
+    redacted_pii_ok = true,
+    decontam_6gram_hits = 0,
+    network_isolated = true,
+    verifier_exit_code = 0,
+    ir7_commit_ok = true,
+    exec_span_digest_ok = true,
+    parent_merkle_matches = true,
+    worker_device_hash = 1001,
+    validator_device_hash = 2002,
+    group_size = 4,
+    n_pass = 2,
+    env_span_unmasked_tokens = 0,
+  };
+  #assert tw_admit_rollout_shard(base) == TwRolloutShardStatus.ok;
+  #assert !tw_is_rollout_strike(TwRolloutShardStatus.ok);
+
+  // Exact lower/upper passing group boundaries: G=2, n_pass=1 and G=4, n_pass=1,3
+  g2 := base; g2.group_size = 2; g2.n_pass = 1;
+  #assert tw_admit_rollout_shard(g2) == TwRolloutShardStatus.ok;
+  g4_1 := base; g4_1.n_pass = 1;
+  #assert tw_admit_rollout_shard(g4_1) == TwRolloutShardStatus.ok;
+  g4_3 := base; g4_3.n_pass = 3;
+  #assert tw_admit_rollout_shard(g4_3) == TwRolloutShardStatus.ok;
+
+  // Base tw_admit_shard hygiene gates
+  q := base; q.quarantined_rows = 1;
+  #assert tw_admit_rollout_shard(q) == TwRolloutShardStatus.unverified_rows;
+  #assert !tw_is_rollout_strike(TwRolloutShardStatus.unverified_rows);
+
+  ins := base; ins.verified_rows = 1;
+  #assert tw_admit_rollout_shard(ins) == TwRolloutShardStatus.insufficient_rows;
+  #assert !tw_is_rollout_strike(TwRolloutShardStatus.insufficient_rows);
+
+  pii := base; pii.redacted_pii_ok = false;
+  #assert tw_admit_rollout_shard(pii) == TwRolloutShardStatus.unredacted_pii;
+  #assert tw_is_rollout_strike(TwRolloutShardStatus.unredacted_pii);
+
+  leak := base; leak.decontam_6gram_hits = 1;
+  #assert tw_admit_rollout_shard(leak) == TwRolloutShardStatus.eval_leakage;
+  #assert tw_is_rollout_strike(TwRolloutShardStatus.eval_leakage);
+
+  // Sandbox network isolation & deterministic binary oracle exit_code == 0
+  net := base; net.network_isolated = false;
+  #assert tw_admit_rollout_shard(net) == TwRolloutShardStatus.sandbox_not_isolated;
+  #assert tw_is_rollout_strike(TwRolloutShardStatus.sandbox_not_isolated);
+
+  vex := base; vex.verifier_exit_code = 1;
+  #assert tw_admit_rollout_shard(vex) == TwRolloutShardStatus.verifier_failed;
+  vex_neg := base; vex_neg.verifier_exit_code = -1;
+  #assert tw_admit_rollout_shard(vex_neg) == TwRolloutShardStatus.verifier_failed;
+  #assert !tw_is_rollout_strike(TwRolloutShardStatus.verifier_failed);
+
+  // IR7 logprob commitment, Ch 234 exec_span digest, parent model Merkle root
+  ir7 := base; ir7.ir7_commit_ok = false;
+  #assert tw_admit_rollout_shard(ir7) == TwRolloutShardStatus.missing_ir7_commit;
+  #assert tw_is_rollout_strike(TwRolloutShardStatus.missing_ir7_commit);
+
+  ex := base; ex.exec_span_digest_ok = false;
+  #assert tw_admit_rollout_shard(ex) == TwRolloutShardStatus.exec_span_mismatch;
+  #assert tw_is_rollout_strike(TwRolloutShardStatus.exec_span_mismatch);
+
+  mmr := base; mmr.parent_merkle_matches = false;
+  #assert tw_admit_rollout_shard(mmr) == TwRolloutShardStatus.parent_model_mismatch;
+  #assert !tw_is_rollout_strike(TwRolloutShardStatus.parent_model_mismatch);
+
+  // Distinct-device validator rule (worker != validator, both non-zero)
+  sv := base; sv.validator_device_hash = base.worker_device_hash;
+  #assert tw_admit_rollout_shard(sv) == TwRolloutShardStatus.self_validated;
+  sv_w0 := base; sv_w0.worker_device_hash = 0;
+  #assert tw_admit_rollout_shard(sv_w0) == TwRolloutShardStatus.self_validated;
+  sv_v0 := base; sv_v0.validator_device_hash = 0;
+  #assert tw_admit_rollout_shard(sv_v0) == TwRolloutShardStatus.self_validated;
+  #assert tw_is_rollout_strike(TwRolloutShardStatus.self_validated);
+
+  // Group-relative advantage filtering (1 <= n_pass < G, G >= 2)
+  dg_small := base; dg_small.group_size = 1; dg_small.n_pass = 1;
+  #assert tw_admit_rollout_shard(dg_small) == TwRolloutShardStatus.degenerate_group;
+  dg_zero := base; dg_zero.n_pass = 0;
+  #assert tw_admit_rollout_shard(dg_zero) == TwRolloutShardStatus.degenerate_group;
+  dg_all := base; dg_all.n_pass = 4;
+  #assert tw_admit_rollout_shard(dg_all) == TwRolloutShardStatus.degenerate_group;
+  #assert !tw_is_rollout_strike(TwRolloutShardStatus.degenerate_group);
+
+  // loss_mask = 0 on all <exec_result> / <tool_response> tokens
+  um := base; um.env_span_unmasked_tokens = 1;
+  #assert tw_admit_rollout_shard(um) == TwRolloutShardStatus.unmasked_env_span;
+  um_neg := base; um_neg.env_span_unmasked_tokens = -1;
+  #assert tw_admit_rollout_shard(um_neg) == TwRolloutShardStatus.unmasked_env_span;
+  #assert tw_is_rollout_strike(TwRolloutShardStatus.unmasked_env_span);
+}
+
+#forall "training-window W4: all-pass and zero-pass rollout groups never admit, while strict interior passes admit" g: 2..<9, np: 0..<9 {
+  if np <= g {
+    c := TwRolloutShardClaim.{
+      verified_rows = 8,
+      min_rows = 1,
+      quarantined_rows = 0,
+      redacted_pii_ok = true,
+      decontam_6gram_hits = 0,
+      network_isolated = true,
+      verifier_exit_code = 0,
+      ir7_commit_ok = true,
+      exec_span_digest_ok = true,
+      parent_merkle_matches = true,
+      worker_device_hash = 42,
+      validator_device_hash = 99,
+      group_size = g,
+      n_pass = np,
+      env_span_unmasked_tokens = 0,
+    };
+    st := tw_admit_rollout_shard(c);
+    if np >= 1 && np < g {
+      #assert st == TwRolloutShardStatus.ok;
+    } else {
+      #assert st == TwRolloutShardStatus.degenerate_group;
+    }
+  }
+}
+
+tw_admit_rollout_shard :: (c: TwRolloutShardClaim) -> TwRolloutShardStatus #export_c #effects(all) {
+  base := tw_admit_shard(c.verified_rows, c.min_rows, c.quarantined_rows, c.redacted_pii_ok, c.decontam_6gram_hits);
+  if base == TwStatus.unverified_rows { return TwRolloutShardStatus.unverified_rows; }
+  if base == TwStatus.insufficient_rows { return TwRolloutShardStatus.insufficient_rows; }
+  if base == TwStatus.unredacted_pii { return TwRolloutShardStatus.unredacted_pii; }
+  if base == TwStatus.eval_leakage { return TwRolloutShardStatus.eval_leakage; }
+  if !c.network_isolated { return TwRolloutShardStatus.sandbox_not_isolated; }
+  if c.verifier_exit_code != 0 { return TwRolloutShardStatus.verifier_failed; }
+  if !c.ir7_commit_ok { return TwRolloutShardStatus.missing_ir7_commit; }
+  if !c.exec_span_digest_ok { return TwRolloutShardStatus.exec_span_mismatch; }
+  if !c.parent_merkle_matches { return TwRolloutShardStatus.parent_model_mismatch; }
+  if c.worker_device_hash == 0 || c.validator_device_hash == 0 || c.worker_device_hash == c.validator_device_hash {
+    return TwRolloutShardStatus.self_validated;
+  }
+  if c.group_size < 2 || c.n_pass < 1 || c.n_pass >= c.group_size {
+    return TwRolloutShardStatus.degenerate_group;
+  }
+  if c.env_span_unmasked_tokens != 0 {
+    return TwRolloutShardStatus.unmasked_env_span;
+  }
+  return TwRolloutShardStatus.ok;
+}
+
+tw_is_rollout_strike :: (st: TwRolloutShardStatus) -> bool #export_c #effects(all) {
+  return st == TwRolloutShardStatus.sandbox_not_isolated ||
+         st == TwRolloutShardStatus.missing_ir7_commit ||
+         st == TwRolloutShardStatus.exec_span_mismatch ||
+         st == TwRolloutShardStatus.self_validated ||
+         st == TwRolloutShardStatus.unredacted_pii ||
+         st == TwRolloutShardStatus.eval_leakage ||
+         st == TwRolloutShardStatus.unmasked_env_span;
+}
