@@ -120,11 +120,33 @@ int  ink_step(InkSession *s, int32_t token_id, int compute_logits);
 int  ink_prefill(InkSession *s, const int32_t *tokens, int n_tokens, int compute_last_logits);
 /* Multi-slot continuous batching (IR3): open a lightweight slot clone sharing read-only weights &
    compute scratch with `primary` while owning isolated KV cache, shortconv history, and output logits;
-   fork prefix state between sessions; and step `n_slots` (1..8) active slots in one shared-weight &
+   fork prefix state between sessions; and step `n_slots` (1..32) active slots in one shared-weight &
    unique-expert-deduplicated GPU forward pass. */
+#define INK_BATCH_MAX_SLOTS 32
 int  ink_open_slot(InkSession *primary, int slot_max_ctx, InkSession **out_slot, char *err, size_t err_bytes);
 int  ink_fork_state(InkSession *dst, const InkSession *src);
 int  ink_step_slots(InkSession **slots, const int32_t *tokens, int n_slots);
+
+/* Runtime LoRA adapter management (hot-attach/detach without reloading base checkpoint). */
+int         ink_session_load_lora(InkSession *s, const char *lora_path, const char *lora_id,
+                                  float scale, char *err, size_t err_bytes);
+void        ink_session_unload_lora(InkSession *s);
+const char *ink_session_active_lora_id(const InkSession *s);
+
+/* Mandatory ZDR slot retirement (#1213): zeroes KV cache, shortconv history, scratch activations,
+   and logits buffers on GPU plus volatile wipes of host token/logit buffers. */
+void        ink_zero_slot_kv_and_act(InkSession *s);
+
+/* Multimodal prefill with [n_tokens, n_embd] vision embedding overrides:
+   When embd_overrides != NULL and (has_embd_mask == NULL || has_embd_mask[i] != 0),
+   token i uses embd_overrides[i * n_embd .. (i + 1) * n_embd) directly; otherwise normal
+   token embedding lookup is used. Falls back to ink_prefill when embd_overrides == NULL. */
+int         ink_prefill_embd_override(InkSession *s,
+                                      const int32_t *tokens,
+                                      const uint8_t *has_embd_mask,
+                                      const float   *embd_overrides,
+                                      int            n_tokens,
+                                      int            compute_last_logits);
 /* Verify tokens[0..n_tokens-1] in one batched forward pass starting at current s->pos:
    tokens[0] is the already-sampled current token; tokens[1..n_tokens-1] are speculative drafts.
    Accepts drafts matching the target distribution (exact argmax when temperature <= 1e-6, or

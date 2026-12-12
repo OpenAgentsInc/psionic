@@ -820,6 +820,11 @@ typedef struct {
 struct InkSession {
     InkGGUF gguf;
     InkLora lora;
+    int lora_loaded;
+    char active_lora_id[128];
+    char active_lora_path[512];
+    float active_lora_scale;
+    int cur_embd_preloaded;
     int has_ablate;
     int ablate_has_emb;
     uint8_t ablate_has_layer[32];
@@ -4251,6 +4256,11 @@ int ink_open_lora(const char *gguf_path, const char *metal_path, const char *lor
         for (int ip = 0; ip < hp->n_phys && ip < 32; ip++) {
             if (s->ablate_has_layer[ip]) s->has_ablate = 1;
         }
+        s->lora_loaded = 1;
+        s->active_lora_scale = 1.0f;
+        const char *sl = strrchr(lora_path, '/');
+        snprintf(s->active_lora_id, sizeof s->active_lora_id, "%s", sl ? (sl + 1) : lora_path);
+        snprintf(s->active_lora_path, sizeof s->active_lora_path, "%s", lora_path);
     }
     if (loop_count_override < 0 || loop_count_override > 16) {
         snprintf(err, err_bytes, "invalid loop_count_override %d (expected 0 or 1..16)", loop_count_override);
@@ -6085,7 +6095,9 @@ static int enqueue_step(InkSession *s, PmBatch *bp, int32_t token_id, PmBuffer i
         }
     }
     /* 1. Embedding lookup + token_embd_norm (+ concurrent conv_all backup when GPU-chained speculatively) */
-    if (indirect_tok_buf) {
+    if (s->cur_embd_preloaded) {
+        /* s->cur already holds preloaded multimodal float32 embedding(s) */
+    } else if (indirect_tok_buf) {
         if (save_conv_backup && s->conv_all_elems > 0) {
             CALL(s, batch, K_COPY, (s->conv_all_elems + INK_NT - 1) / INK_NT, a_int(s->conv_all_elems),
                  a_f32v(s->conv_all, 0, s->conv_all_elems),
@@ -7402,22 +7414,24 @@ static int run_chunk_ex(InkSession *s, const int32_t *tokens, int nb, int comput
     int64_t bd = (int64_t)nb * d;
 
     /* 1. Batched embedding lookup + token_embd_norm */
-    if (s->gguf.tok_embd.type == INK_GGML_Q8_0 && !s->ablate_has_emb) {
-        CALL(s, batch, K_EMBED_Q8_BATCH, nb, a_int(d),
-             a_u32v(s->tok_ids_buf, 0, nb),
-             a_tensor_u16(s, &s->gguf.tok_embd),
-             a_tensor_f32(s, &s->gguf.tok_norm),
-             a_f32(hp->rms_eps),
-             a_f32v(s->cur, 0, bd));
-    } else {
-        CALL(s, batch, K_EMBED_GGML_BATCH, nb, a_int(d), a_int((int64_t)s->gguf.tok_embd.type),
-             a_u32v(s->tok_ids_buf, 0, nb),
-             a_tensor_ggml_u16(s, &s->gguf.tok_embd), a_ggml_grids(s),
-             a_tensor_f32(s, &s->gguf.tok_norm), a_f32(hp->rms_eps),
-             a_int(s->ablate_has_emb ? 1 : 0), a_ablate_dirs(s),
-             a_f32v(s->cur, 0, bd));
+    if (!s->cur_embd_preloaded) {
+        if (s->gguf.tok_embd.type == INK_GGML_Q8_0 && !s->ablate_has_emb) {
+            CALL(s, batch, K_EMBED_Q8_BATCH, nb, a_int(d),
+                 a_u32v(s->tok_ids_buf, 0, nb),
+                 a_tensor_u16(s, &s->gguf.tok_embd),
+                 a_tensor_f32(s, &s->gguf.tok_norm),
+                 a_f32(hp->rms_eps),
+                 a_f32v(s->cur, 0, bd));
+        } else {
+            CALL(s, batch, K_EMBED_GGML_BATCH, nb, a_int(d), a_int((int64_t)s->gguf.tok_embd.type),
+                 a_u32v(s->tok_ids_buf, 0, nb),
+                 a_tensor_ggml_u16(s, &s->gguf.tok_embd), a_ggml_grids(s),
+                 a_tensor_f32(s, &s->gguf.tok_norm), a_f32(hp->rms_eps),
+                 a_int(s->ablate_has_emb ? 1 : 0), a_ablate_dirs(s),
+                 a_f32v(s->cur, 0, bd));
+        }
+        pm_barrier(batch);
     }
-    pm_barrier(batch);
 
     int n_blocks = 0;
     int start = (int)hp->loop_start;
@@ -9023,7 +9037,7 @@ static int dispatch_layer_slots_nb(InkSession *s, PmBatch *bp, int il, int ip, i
     return 0;
 }
 
-int ink_step_slots(InkSession **slots, const int32_t *tokens, int n_slots) {
+static int ink_step_slots_chunk_metal(InkSession **slots, const int32_t *tokens, int n_slots) {
     if (!slots || !tokens || n_slots < 1 || n_slots > 8) return 1;
     if (n_slots == 1) return ink_step(slots[0], tokens[0], 1);
 
@@ -9036,7 +9050,7 @@ int ink_step_slots(InkSession **slots, const int32_t *tokens, int n_slots) {
 
     uint32_t *tids = (uint32_t *)pm_contents(s->tok_ids_buf);
     float *taus = (float *)pm_contents(s->tau_buf);
-    float host_taus[8];
+    float host_taus[INK_BATCH_MAX_SLOTS];
     for (int j = 0; j < n_slots; j++) {
         InkSession *sj = slots[j];
         if (!sj || sj->pos >= sj->max_ctx || tokens[j] < 0 || tokens[j] >= hp->n_vocab) return 1;
@@ -9163,6 +9177,16 @@ int ink_step_slots(InkSession **slots, const int32_t *tokens, int n_slots) {
         sj->topk_valid = 0;
         sj->has_prev_argmax = 0;
         sj->greedy_streak = 0;
+    }
+    return 0;
+}
+
+int ink_step_slots(InkSession **slots, const int32_t *tokens, int n_slots) {
+    if (!slots || !tokens || n_slots < 1 || n_slots > INK_BATCH_MAX_SLOTS) return 1;
+    if (n_slots == 1) return ink_step(slots[0], tokens[0], 1);
+    for (int off = 0; off < n_slots; off += 8) {
+        int chunk = (n_slots - off < 8) ? (n_slots - off) : 8;
+        if (ink_step_slots_chunk_metal(slots + off, tokens + off, chunk) != 0) return 1;
     }
     return 0;
 }
@@ -9339,6 +9363,245 @@ int ink_prefill(InkSession *s, const int32_t *tokens, int n_tokens, int compute_
     }
     s->greedy_streak = 0;
     s->total_gpu_seconds += gpu_s;
+    return 0;
+}
+
+/* ---- Runtime LoRA Management, ZDR Slot Zeroing, and Multimodal Embedding Overrides ---- */
+
+void ink_session_unload_lora(InkSession *s) {
+    if (!s) return;
+    ink_cancel_inflight(s);
+    ink_flush_spec(s);
+    s->lora_loaded = 0;
+    s->active_lora_id[0] = '\0';
+    s->active_lora_path[0] = '\0';
+    s->active_lora_scale = 0.0f;
+    s->has_ablate = 0;
+    s->ablate_has_emb = 0;
+    memset(s->ablate_has_layer, 0, sizeof s->ablate_has_layer);
+    if (!s->is_slot_clone) {
+        if (s->ablate_dirs) {
+            pm_free(s->ablate_dirs);
+            s->ablate_dirs = NULL;
+        }
+        ink_lora_close(&s->lora);
+    }
+}
+
+int ink_session_load_lora(InkSession *s, const char *lora_path, const char *lora_id,
+                          float scale, char *err, size_t err_bytes) {
+    if (!s || !lora_path || !lora_path[0]) {
+        if (err && err_bytes) snprintf(err, err_bytes, "invalid arguments to ink_session_load_lora");
+        return 1;
+    }
+    if (s->is_slot_clone) {
+        if (err && err_bytes) snprintf(err, err_bytes, "ink_session_load_lora must be called on primary InkSession");
+        return 1;
+    }
+    ink_cancel_inflight(s);
+    ink_flush_spec(s);
+
+    const InkHParams *hp = &s->gguf.hp;
+    InkLora nl;
+    memset(&nl, 0, sizeof nl);
+    if (ink_lora_open(lora_path, &nl, err, err_bytes) != 0) return 1;
+
+    size_t ab_elems = (size_t)(1 + hp->n_phys) * (size_t)hp->n_embd;
+    float *ab_host = (float *)calloc(ab_elems, sizeof(float));
+    int ab_has_emb = 0;
+    uint8_t ab_layers[32];
+    memset(ab_layers, 0, sizeof ab_layers);
+    char ab_err[256] = "";
+    int got_ablate = 0;
+    if (ab_host &&
+        ink_lora_extract_ablate(&nl, (int)hp->n_phys, (int)hp->n_embd, (int)hp->n_expert,
+                                ab_host, &ab_has_emb, ab_layers, ab_err, sizeof ab_err) == 0) {
+        got_ablate = 1;
+    } else if (nl.n_bound_tensors <= 0) {
+        free(ab_host);
+        ink_lora_close(&nl);
+        if (err && err_bytes) {
+            snprintf(err, err_bytes, "%s", ab_err[0] ? ab_err : "LoRA contains no supported Inkling tensors");
+        }
+        return 1;
+    }
+
+    PmBuffer new_ab = NULL;
+    if (got_ablate) {
+        size_t ab_bytes = ab_elems * sizeof(float);
+        if (pm_alloc_unset(ab_bytes, &new_ab) != PM_OK) {
+            free(ab_host);
+            ink_lora_close(&nl);
+            if (err && err_bytes) snprintf(err, err_bytes, "failed allocating Metal LoRA buffer: %s", pm_log());
+            return 1;
+        }
+        memcpy(pm_contents(new_ab), ab_host, ab_bytes);
+        pm_mark_readonly(new_ab);
+    }
+    free(ab_host);
+
+    ink_session_unload_lora(s);
+    s->lora = nl;
+    s->lora_loaded = 1;
+    s->active_lora_scale = (scale > 0.0f) ? scale : 1.0f;
+    if (lora_id && lora_id[0]) {
+        snprintf(s->active_lora_id, sizeof s->active_lora_id, "%s", lora_id);
+    } else {
+        const char *sl = strrchr(lora_path, '/');
+        snprintf(s->active_lora_id, sizeof s->active_lora_id, "%s", sl ? (sl + 1) : lora_path);
+    }
+    snprintf(s->active_lora_path, sizeof s->active_lora_path, "%s", lora_path);
+    if (got_ablate) {
+        s->ablate_dirs = new_ab;
+        s->ablate_has_emb = ab_has_emb;
+        memcpy(s->ablate_has_layer, ab_layers, sizeof ab_layers);
+        s->has_ablate = ab_has_emb ? 1 : 0;
+        for (int ip = 0; ip < hp->n_phys && ip < 32; ip++) {
+            if (s->ablate_has_layer[ip]) s->has_ablate = 1;
+        }
+    }
+    return 0;
+}
+
+const char *ink_session_active_lora_id(const InkSession *s) {
+    return (s && s->lora_loaded && s->active_lora_id[0]) ? s->active_lora_id : NULL;
+}
+
+void ink_zero_slot_kv_and_act(InkSession *s) {
+    if (!s) return;
+    ink_cancel_inflight(s);
+    ink_flush_spec(s);
+
+    /* 1. Zero all per-slot KV cache buffers on GPU via Metal blit fillBuffer */
+    for (int il = 0; il < s->n_slots && il < INK_MAX_SLOTS; il++) {
+        if (s->kv_k[il]) (void)pm_zero_buffer(s->kv_k[il], 0, 0);
+        if (s->kv_v[il]) (void)pm_zero_buffer(s->kv_v[il], 0, 0);
+    }
+    /* 2. Zero shortconv history & output logits buffers on GPU */
+    if (s->conv_all)       (void)pm_zero_buffer(s->conv_all, 0, 0);
+    if (s->conv_backup)    (void)pm_zero_buffer(s->conv_backup, 0, 0);
+    if (s->conv_raw_log)   (void)pm_zero_buffer(s->conv_raw_log, 0, 0);
+    if (s->logits_buf[0])  (void)pm_zero_buffer(s->logits_buf[0], 0, 0);
+    if (s->logits_buf[1])  (void)pm_zero_buffer(s->logits_buf[1], 0, 0);
+    if (s->hidden_out[0])  (void)pm_zero_buffer(s->hidden_out[0], 0, 0);
+    if (s->hidden_out[1])  (void)pm_zero_buffer(s->hidden_out[1], 0, 0);
+    /* 3. Zero shared scratch activations only when retiring primary session */
+    if (!s->is_slot_clone) {
+        if (s->cur)          (void)pm_zero_buffer(s->cur, 0, 0);
+        if (s->norm_buf)     (void)pm_zero_buffer(s->norm_buf, 0, 0);
+        if (s->o_raw)        (void)pm_zero_buffer(s->o_raw, 0, 0);
+        if (s->moe_out)      (void)pm_zero_buffer(s->moe_out, 0, 0);
+        if (s->spec_logits)  (void)pm_zero_buffer(s->spec_logits, 0, 0);
+        if (s->spec_hidden)  (void)pm_zero_buffer(s->spec_hidden, 0, 0);
+    }
+    /* 4. Volatile wipe host token buffers and snapshots */
+    if (s->live_tokens && s->max_ctx > 0)     ink_secure_zero_mem(s->live_tokens, (size_t)s->max_ctx * sizeof(int32_t));
+    if (s->tok_hist && s->max_ctx > 0)        ink_secure_zero_mem(s->tok_hist, (size_t)s->max_ctx * sizeof(int32_t));
+    if (s->pred_toks && s->pred_cap > 0)      ink_secure_zero_mem(s->pred_toks, (size_t)s->pred_cap * sizeof(int32_t));
+    if (s->sess_hist && s->sess_hist_cap > 0) ink_secure_zero_mem(s->sess_hist, (size_t)s->sess_hist_cap * sizeof(int32_t));
+    for (int i = 0; i < INK_MAX_SNAPS; i++) ink_zeroize_snap_slot(s, i);
+    ink_reset(s);
+}
+
+int ink_prefill_embd_override(InkSession *s,
+                              const int32_t *tokens,
+                              const uint8_t *has_embd_mask,
+                              const float   *embd_overrides,
+                              int            n_tokens,
+                              int            compute_last_logits) {
+    if (!s || n_tokens < 0) return 1;
+    if (n_tokens == 0) return 0;
+    if (!embd_overrides) return ink_prefill(s, tokens, n_tokens, compute_last_logits);
+
+    const InkHParams *hp = &s->gguf.hp;
+    int64_t d = hp->n_embd;
+    if (s->pos + n_tokens > s->max_ctx) {
+        snprintf(s->error, sizeof s->error, "context full (%d+%d/%d)", s->pos, n_tokens, s->max_ctx);
+        return 1;
+    }
+    ink_cancel_inflight(s);
+    ink_flush_spec(s);
+
+    int hist_start = s->pos;
+    if (s->tok_hist && hist_start + n_tokens <= s->max_ctx) {
+        for (int i = 0; i < n_tokens; i++) s->tok_hist[hist_start + i] = tokens ? tokens[i] : 0;
+        s->tok_hist_len = hist_start + n_tokens;
+    }
+    if (s->live_tokens && hist_start + n_tokens <= s->max_ctx) {
+        for (int i = 0; i < n_tokens; i++) s->live_tokens[hist_start + i] = tokens ? tokens[i] : 0;
+        s->live_len = hist_start + n_tokens;
+    }
+
+    size_t src_rb = (size_t)(s->gguf.tok_embd.nbytes / (uint64_t)hp->n_vocab);
+    const float *tok_norm_w = (const float *)(s->gguf.map + s->gguf.tok_norm.offset);
+    const float *ab_emb_dir = (s->ablate_has_emb && s->ablate_dirs) ? (const float *)pm_contents(s->ablate_dirs) : NULL;
+
+    int32_t dummy_toks[INK_PREFILL_B];
+    int chunk_cap = (s->prefill_b > 0 && s->prefill_b <= INK_PREFILL_B) ? s->prefill_b : 1;
+
+    int off = 0;
+    while (off < n_tokens) {
+        int nb = n_tokens - off;
+        if (nb > chunk_cap) nb = chunk_cap;
+        int need_logits = compute_last_logits && (off + nb == n_tokens);
+        float *cur_dst = (float *)pm_contents(s->cur);
+        for (int b = 0; b < nb; b++) {
+            int gi = off + b;
+            int32_t tid = tokens ? tokens[gi] : 0;
+            if (tid < 0 || tid >= hp->n_vocab) tid = 0;
+            dummy_toks[b] = tid;
+            float *row = cur_dst + (size_t)b * (size_t)d;
+            if (!has_embd_mask || has_embd_mask[gi] != 0) {
+                memcpy(row, embd_overrides + (size_t)gi * (size_t)d, (size_t)d * sizeof(float));
+            } else {
+                const uint8_t *src = s->gguf.map + s->gguf.tok_embd.offset + (size_t)tid * src_rb;
+                ink_ggml_dequant_row(s->gguf.tok_embd.type, src, row, d);
+                if (ab_emb_dir) {
+                    float dot = 0.0f;
+                    for (int64_t j = 0; j < d; j++) dot += row[j] * ab_emb_dir[j];
+                    for (int64_t j = 0; j < d; j++) row[j] -= dot * ab_emb_dir[j];
+                }
+                double ss = 0.0;
+                for (int64_t j = 0; j < d; j++) ss += (double)row[j] * (double)row[j];
+                float inv = (float)(1.0 / sqrt(ss / (double)d + (double)hp->rms_eps));
+                for (int64_t j = 0; j < d; j++) row[j] = row[j] * inv * tok_norm_w[j];
+            }
+        }
+        s->cur_embd_preloaded = 1;
+        int rc = 0;
+        if (nb > 1 && s->pos + nb <= 65535 && s->max_ctx <= 65535) {
+            rc = run_chunk(s, dummy_toks, nb, need_logits);
+        } else {
+            PmBatch batch = NULL;
+            if (pm_begin_concurrent(&batch) != PM_OK) {
+                s->cur_embd_preloaded = 0;
+                snprintf(s->error, sizeof s->error, "pm_begin_concurrent: %s", pm_log());
+                return 1;
+            }
+            for (int b = 0; b < nb; b++) {
+                if (b > 0) {
+                    memmove(cur_dst, cur_dst + (size_t)b * (size_t)d, (size_t)d * sizeof(float));
+                }
+                int nl = need_logits && (b == nb - 1);
+                rc = enqueue_step(s, &batch, dummy_toks[b], NULL, 0, 0, nl, 1);
+                if (rc != 0) { pm_wait(batch, NULL); break; }
+                if (b + 1 < nb) {
+                    double gs = 0.0;
+                    if (pm_wait(batch, &gs) != PM_OK) { rc = 1; break; }
+                    s->total_gpu_seconds += gs;
+                    if (pm_begin_concurrent(&batch) != PM_OK) { rc = 1; break; }
+                }
+            }
+            if (rc == 0) {
+                double gs = 0.0;
+                if (pm_wait(batch, &gs) != PM_OK) rc = 1;
+                else s->total_gpu_seconds += gs;
+            }
+        }
+        s->cur_embd_preloaded = 0;
+        if (rc != 0) return 1;
+        off += nb;
+    }
     return 0;
 }
 

@@ -128,10 +128,24 @@ typedef struct {
 } InkGGUF;
 
 typedef struct {
+    InkTensor attn_q_a;
+    InkTensor attn_q_b;
+    InkTensor attn_k_a;
+    InkTensor attn_k_b;
+    InkTensor attn_v_a;
+    InkTensor attn_v_b;
+    InkTensor attn_r_a;
+    InkTensor attn_r_b;
     InkTensor attn_output_a;
     InkTensor attn_output_b;
+    InkTensor attn_gate_a;
+    InkTensor attn_gate_b;
+    InkTensor ffn_gate_up_exps_a;
+    InkTensor ffn_gate_up_exps_b;
     InkTensor ffn_down_exps_a;
     InkTensor ffn_down_exps_b;
+    InkTensor attn_res_a;
+    InkTensor attn_res_b;
 } InkLoraLayer;
 
 typedef struct {
@@ -141,8 +155,11 @@ typedef struct {
     uint64_t      data_offset;
     uint64_t      fp;
     float         alpha;
+    int           n_bound_tensors;
     InkTensor     tok_embd_a;
     InkTensor     tok_embd_b;
+    InkTensor     output_a;
+    InkTensor     output_b;
     InkLoraLayer  layers[32];
 } InkLora;
 

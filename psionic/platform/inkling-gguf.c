@@ -1843,23 +1843,44 @@ int ink_ggml_dequant_row(uint32_t type, const uint8_t *src, float *dst, int64_t 
 /* ---- GGUF LoRA & direction-ablation adapter loader ---- */
 
 static void bind_lora_tensor(InkLora *l, const char *name, uint64_t nlen, const InkTensor *t) {
-    char buf[128];
+    char buf[160];
     if (nlen >= sizeof buf) return;
     memcpy(buf, name, nlen);
     buf[nlen] = '\0';
 
-    if (!strcmp(buf, "token_embd.weight.lora_a")) { l->tok_embd_a = *t; return; }
-    if (!strcmp(buf, "token_embd.weight.lora_b")) { l->tok_embd_b = *t; return; }
+    if (!strcmp(buf, "token_embd.weight.lora_a")) { l->tok_embd_a = *t; l->n_bound_tensors++; return; }
+    if (!strcmp(buf, "token_embd.weight.lora_b")) { l->tok_embd_b = *t; l->n_bound_tensors++; return; }
+    if (!strcmp(buf, "output.weight.lora_a") || !strcmp(buf, "lm_head.weight.lora_a")) {
+        l->output_a = *t; l->n_bound_tensors++; return;
+    }
+    if (!strcmp(buf, "output.weight.lora_b") || !strcmp(buf, "lm_head.weight.lora_b")) {
+        l->output_b = *t; l->n_bound_tensors++; return;
+    }
     if (strncmp(buf, "blk.", 4) != 0) return;
     char *dot = strchr(buf + 4, '.');
     if (!dot) return;
     int il = atoi(buf + 4);
     if (il < 0 || il >= 32) return;
     const char *s = dot + 1;
-    if (!strcmp(s, "attn_output.weight.lora_a"))        l->layers[il].attn_output_a = *t;
-    else if (!strcmp(s, "attn_output.weight.lora_b"))   l->layers[il].attn_output_b = *t;
-    else if (!strcmp(s, "ffn_down_exps.weight.lora_a")) l->layers[il].ffn_down_exps_a = *t;
-    else if (!strcmp(s, "ffn_down_exps.weight.lora_b")) l->layers[il].ffn_down_exps_b = *t;
+    InkLoraLayer *L = &l->layers[il];
+    if (!strcmp(s, "attn_q.weight.lora_a"))                                                  { L->attn_q_a = *t; l->n_bound_tensors++; }
+    else if (!strcmp(s, "attn_q.weight.lora_b"))                                             { L->attn_q_b = *t; l->n_bound_tensors++; }
+    else if (!strcmp(s, "attn_k.weight.lora_a"))                                             { L->attn_k_a = *t; l->n_bound_tensors++; }
+    else if (!strcmp(s, "attn_k.weight.lora_b"))                                             { L->attn_k_b = *t; l->n_bound_tensors++; }
+    else if (!strcmp(s, "attn_v.weight.lora_a"))                                             { L->attn_v_a = *t; l->n_bound_tensors++; }
+    else if (!strcmp(s, "attn_v.weight.lora_b"))                                             { L->attn_v_b = *t; l->n_bound_tensors++; }
+    else if (!strcmp(s, "attn_r.weight.lora_a") || !strcmp(s, "attn_rel.weight.lora_a"))     { L->attn_r_a = *t; l->n_bound_tensors++; }
+    else if (!strcmp(s, "attn_r.weight.lora_b") || !strcmp(s, "attn_rel.weight.lora_b"))     { L->attn_r_b = *t; l->n_bound_tensors++; }
+    else if (!strcmp(s, "attn_output.weight.lora_a"))                                        { L->attn_output_a = *t; l->n_bound_tensors++; }
+    else if (!strcmp(s, "attn_output.weight.lora_b"))                                        { L->attn_output_b = *t; l->n_bound_tensors++; }
+    else if (!strcmp(s, "attn_gate.weight.lora_a"))                                          { L->attn_gate_a = *t; l->n_bound_tensors++; }
+    else if (!strcmp(s, "attn_gate.weight.lora_b"))                                          { L->attn_gate_b = *t; l->n_bound_tensors++; }
+    else if (!strcmp(s, "ffn_gate_up_exps.weight.lora_a"))                                   { L->ffn_gate_up_exps_a = *t; l->n_bound_tensors++; }
+    else if (!strcmp(s, "ffn_gate_up_exps.weight.lora_b"))                                   { L->ffn_gate_up_exps_b = *t; l->n_bound_tensors++; }
+    else if (!strcmp(s, "ffn_down_exps.weight.lora_a"))                                      { L->ffn_down_exps_a = *t; l->n_bound_tensors++; }
+    else if (!strcmp(s, "ffn_down_exps.weight.lora_b"))                                      { L->ffn_down_exps_b = *t; l->n_bound_tensors++; }
+    else if (!strcmp(s, "attn_res.weight.lora_a") || !strcmp(s, "attn_res_query.weight.lora_a")) { L->attn_res_a = *t; l->n_bound_tensors++; }
+    else if (!strcmp(s, "attn_res.weight.lora_b") || !strcmp(s, "attn_res_query.weight.lora_b")) { L->attn_res_b = *t; l->n_bound_tensors++; }
 }
 
 int ink_lora_open(const char *path, InkLora *l, char *err, size_t err_bytes) {

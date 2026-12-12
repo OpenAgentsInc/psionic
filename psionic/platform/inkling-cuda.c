@@ -24,6 +24,7 @@
 #include "inkling-engine.h"
 #include "inkling-gguf.h"
 #include "cuda-host.h"
+#include "psionic-cuda-common.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -383,12 +384,18 @@ typedef struct {
 struct InkSession {
     InkGGUF gguf;
     InkLora lora;
+    int lora_loaded;
+    char active_lora_id[128];
+    char active_lora_path[512];
+    float active_lora_scale;
+    int cur_embd_preloaded;
     int has_ablate;
     int ablate_has_emb;
     uint8_t ablate_has_layer[32];
     float *ablate_emb_dir;
     PcBuffer ablate_dirs;
     int embd_is_f32;
+    PsMultiSlotGraphBucket slot_graph_bucket;
     PcModule module;
     PcKernel kernels[K_COUNT];
     PcStream stream;
@@ -877,6 +884,7 @@ static int upload_embd_row(InkSession *s, int slot, int32_t tok_id) {
 }
 
 static int enqueue_embed(InkSession *s, int64_t np, PcBuffer dst) {
+    if (s->cur_embd_preloaded) return 0;
     const InkHParams *hp = &s->gguf.hp;
     int64_t d = hp->n_embd;
     if (!s->embd_is_f32) {
@@ -2907,7 +2915,13 @@ int ink_open_lora(const char *gguf_path, const char *kernel_path, const char *lo
             }
             memcpy(s->ablate_emb_dir, ablate_host, (size_t)hp->n_embd * sizeof(float));
         }
+        s->lora_loaded = 1;
+        s->active_lora_scale = 1.0f;
+        const char *sl = strrchr(lora_path, '/');
+        snprintf(s->active_lora_id, sizeof s->active_lora_id, "%s", sl ? (sl + 1) : lora_path);
+        snprintf(s->active_lora_path, sizeof s->active_lora_path, "%s", lora_path);
     }
+    ps_cuda_graph_bucket_init(&s->slot_graph_bucket);
     s->embd_is_f32 = (s->gguf.tok_embd.type != INK_GGML_Q8_0 || s->ablate_has_emb) ? 1 : 0;
     if (loop_count_override < 0 || loop_count_override > 16) {
         snprintf(err, err_bytes, "invalid loop_count_override %d (expected 0 or 1..16)", loop_count_override);
@@ -3605,6 +3619,7 @@ void ink_close(InkSession *s) {
         for (int i = 0; i < 9; i++) {
             if (s->verify_graph[i]) { pc_graph_free(s->verify_graph[i]); s->verify_graph[i] = NULL; }
         }
+        ps_cuda_graph_bucket_invalidate(&s->slot_graph_bucket, pc_graph_free);
         for (int il = 0; il < INK_MAX_SLOTS; il++) {
             if (s->stream_seg[il]) { pc_graph_free(s->stream_seg[il]); s->stream_seg[il] = NULL; }
             free_buf(&s->kv_k[il]); free_buf(&s->kv_v[il]);
@@ -4879,6 +4894,7 @@ int ink_open_slot(InkSession *primary, int slot_max_ctx,
     memset(sl->verify_graph, 0, sizeof(sl->verify_graph));
     memset(sl->stream_seg, 0, sizeof(sl->stream_seg));
     memset(sl->stream_tail, 0, sizeof(sl->stream_tail));
+    ps_cuda_graph_bucket_init(&sl->slot_graph_bucket);
     memset(&sl->dspark, 0, sizeof(sl->dspark));
     memset(sl->snaps, 0, sizeof(sl->snaps));
     memset(sl->kv_k, 0, sizeof(sl->kv_k));
@@ -5200,8 +5216,8 @@ static int dispatch_layer_slots_cuda(InkSession *s, int il, int ip, InkSession *
     return 0;
 }
 
-int ink_step_slots(InkSession **slots, const int32_t *tokens, int n_slots) {
-    if (!slots || !tokens || n_slots < 1 || n_slots > 8) return 1;
+static int ink_step_slots_chunk_cuda(InkSession **slots, const int32_t *tokens, int n_slots) {
+    if (!slots || !tokens || n_slots < 1 || n_slots > INK_BATCH_MAX_SLOTS) return 1;
     if (n_slots == 1) return ink_step(slots[0], tokens[0], 1);
 
     InkSession *s = slots[0];
@@ -5263,7 +5279,7 @@ int ink_step_slots(InkSession **slots, const int32_t *tokens, int n_slots) {
         if (dispatch_layer_slots_cuda(s, il, il, slots, np, &n_blocks, 0) != 0) return 1;
     }
 
-    if (s->spec_logits && s->spec_hidden) {
+    if (s->spec_logits && s->spec_hidden && np <= 8) {
         if (dispatch_spec_logits(s, np, n_blocks) != 0) return 1;
         for (int j = 0; j < n_slots; j++) {
             CALL(s, K_COPY, nv, a_int(nv), a_f32v(s->spec_logits, (int64_t)j * nv, nv), a_f32v(slots[j]->logits, 0, nv));
@@ -5294,6 +5310,19 @@ int ink_step_slots(InkSession **slots, const int32_t *tokens, int n_slots) {
         sj->logits_host_valid = 1;
         sj->hidden_host_valid = 0;
         sj->argmax_valid = 0;
+    }
+    return 0;
+}
+
+int ink_step_slots(InkSession **slots, const int32_t *tokens, int n_slots) {
+    if (!slots || !tokens || n_slots < 1 || n_slots > INK_BATCH_MAX_SLOTS) return 1;
+    if (n_slots == 1) return ink_step(slots[0], tokens[0], 1);
+    InkSession *s = slots[0];
+    if (!s || s->batch < 1) return 1;
+    int max_chunk = s->batch < INK_BATCH_MAX_SLOTS ? s->batch : INK_BATCH_MAX_SLOTS;
+    for (int off = 0; off < n_slots; off += max_chunk) {
+        int chunk = (n_slots - off < max_chunk) ? (n_slots - off) : max_chunk;
+        if (ink_step_slots_chunk_cuda(slots + off, tokens + off, chunk) != 0) return 1;
     }
     return 0;
 }
@@ -5445,6 +5474,292 @@ int ink_prefill(InkSession *s, const int32_t *tokens, int n_tokens, int compute_
             }
         }
     }
+    double queued = pc_seconds();
+    if (pc_sync_stream(s->stream) != PC_OK) return host_fail(s, "device");
+    s->total_gpu_seconds += pc_seconds() - began;
+    s->queue_seconds += queued - began;
+    return 0;
+}
+
+/* ---- Runtime LoRA Management, ZDR Slot Zeroing, and Multimodal Embedding Overrides ---- */
+
+static void ink_cuda_invalidate_graphs(InkSession *s) {
+    if (!s || s->is_slot_clone) return;
+    for (int i = 0; i < 2; i++) {
+        if (s->decode_graph[i]) { pc_graph_free(s->decode_graph[i]); s->decode_graph[i] = NULL; }
+        if (s->stream_tail[i]) { pc_graph_free(s->stream_tail[i]); s->stream_tail[i] = NULL; }
+    }
+    for (int i = 0; i < 9; i++) {
+        if (s->verify_graph[i]) { pc_graph_free(s->verify_graph[i]); s->verify_graph[i] = NULL; }
+    }
+    for (int il = 0; il < INK_MAX_SLOTS; il++) {
+        if (s->stream_seg[il]) { pc_graph_free(s->stream_seg[il]); s->stream_seg[il] = NULL; }
+    }
+    s->stream_segs_ready = 0;
+    ps_cuda_graph_bucket_invalidate(&s->slot_graph_bucket, pc_graph_free);
+}
+
+void ink_session_unload_lora(InkSession *s) {
+    if (!s) return;
+    if (s->device_open && s->stream) (void)pc_sync_stream(s->stream);
+    s->lora_loaded = 0;
+    s->active_lora_id[0] = '\0';
+    s->active_lora_path[0] = '\0';
+    s->active_lora_scale = 0.0f;
+    s->has_ablate = 0;
+    s->ablate_has_emb = 0;
+    memset(s->ablate_has_layer, 0, sizeof s->ablate_has_layer);
+    if (!s->is_slot_clone) {
+        free(s->ablate_emb_dir);
+        s->ablate_emb_dir = NULL;
+        free_buf(&s->ablate_dirs);
+        ink_lora_close(&s->lora);
+        s->embd_is_f32 = (s->gguf.tok_embd.type != INK_GGML_Q8_0) ? 1 : 0;
+        ink_cuda_invalidate_graphs(s);
+    }
+}
+
+int ink_session_load_lora(InkSession *s, const char *lora_path, const char *lora_id,
+                          float scale, char *err, size_t err_bytes) {
+    if (!s || !lora_path || !lora_path[0]) {
+        if (err && err_bytes) snprintf(err, err_bytes, "invalid arguments to ink_session_load_lora");
+        return 1;
+    }
+    if (s->is_slot_clone) {
+        if (err && err_bytes) snprintf(err, err_bytes, "ink_session_load_lora must be called on primary InkSession");
+        return 1;
+    }
+    const InkHParams *hp = &s->gguf.hp;
+    InkLora nl;
+    memset(&nl, 0, sizeof nl);
+    if (ink_lora_open(lora_path, &nl, err, err_bytes) != 0) return 1;
+
+    size_t ab_elems = (size_t)(1 + hp->n_phys) * (size_t)hp->n_embd;
+    float *ab_host = (float *)calloc(ab_elems, sizeof(float));
+    int ab_has_emb = 0;
+    uint8_t ab_layers[32];
+    memset(ab_layers, 0, sizeof ab_layers);
+    char ab_err[256] = "";
+    int got_ablate = 0;
+    if (ab_host &&
+        ink_lora_extract_ablate(&nl, (int)hp->n_phys, (int)hp->n_embd, (int)hp->n_expert,
+                                ab_host, &ab_has_emb, ab_layers, ab_err, sizeof ab_err) == 0) {
+        got_ablate = 1;
+    } else if (nl.n_bound_tensors <= 0) {
+        free(ab_host);
+        ink_lora_close(&nl);
+        if (err && err_bytes) {
+            snprintf(err, err_bytes, "%s", ab_err[0] ? ab_err : "LoRA contains no supported Inkling tensors");
+        }
+        return 1;
+    }
+
+    PcBuffer new_ab_dev = 0;
+    float *new_ab_emb = NULL;
+    if (got_ablate) {
+        size_t ab_bytes = ab_elems * sizeof(float);
+        if (alloc_zero(s, &new_ab_dev, ab_bytes) != 0 ||
+            pc_upload(new_ab_dev, ab_host, ab_bytes, s->stream) != PC_OK ||
+            pc_sync_stream(s->stream) != PC_OK) {
+            free_buf(&new_ab_dev);
+            free(ab_host);
+            ink_lora_close(&nl);
+            if (err && err_bytes) snprintf(err, err_bytes, "failed uploading LoRA buffers to CUDA device");
+            return 1;
+        }
+        if (ab_has_emb) {
+            new_ab_emb = (float *)malloc((size_t)hp->n_embd * sizeof(float));
+            if (!new_ab_emb) {
+                free_buf(&new_ab_dev);
+                free(ab_host);
+                ink_lora_close(&nl);
+                if (err && err_bytes) snprintf(err, err_bytes, "oom allocating embedding LoRA vector");
+                return 1;
+            }
+            memcpy(new_ab_emb, ab_host, (size_t)hp->n_embd * sizeof(float));
+        }
+    }
+    free(ab_host);
+
+    ink_session_unload_lora(s);
+    s->lora = nl;
+    s->lora_loaded = 1;
+    s->active_lora_scale = (scale > 0.0f) ? scale : 1.0f;
+    if (lora_id && lora_id[0]) {
+        snprintf(s->active_lora_id, sizeof s->active_lora_id, "%s", lora_id);
+    } else {
+        const char *sl = strrchr(lora_path, '/');
+        snprintf(s->active_lora_id, sizeof s->active_lora_id, "%s", sl ? (sl + 1) : lora_path);
+    }
+    snprintf(s->active_lora_path, sizeof s->active_lora_path, "%s", lora_path);
+    if (got_ablate) {
+        s->ablate_dirs = new_ab_dev;
+        s->ablate_emb_dir = new_ab_emb;
+        s->ablate_has_emb = ab_has_emb;
+        memcpy(s->ablate_has_layer, ab_layers, sizeof ab_layers);
+        s->has_ablate = ab_has_emb ? 1 : 0;
+        for (int ip = 0; ip < hp->n_phys && ip < 32; ip++) {
+            if (s->ablate_has_layer[ip]) s->has_ablate = 1;
+        }
+        s->embd_is_f32 = (s->gguf.tok_embd.type != INK_GGML_Q8_0 || s->ablate_has_emb) ? 1 : 0;
+    }
+    ink_cuda_invalidate_graphs(s);
+    return 0;
+}
+
+const char *ink_session_active_lora_id(const InkSession *s) {
+    return (s && s->lora_loaded && s->active_lora_id[0]) ? s->active_lora_id : NULL;
+}
+
+void ink_zero_slot_kv_and_act(InkSession *s) {
+    if (!s) return;
+    const InkHParams *hp = &s->gguf.hp;
+    size_t n_kv = (size_t)(hp->n_head_kv * hp->head_dim);
+    size_t kv_b_per_tok = s->kv_fp8 ? n_kv : (n_kv * 2u);
+    size_t d = (size_t)hp->n_embd;
+
+    /* 1. Zero every logical slot's KV cache on GPU */
+    for (int il = 0; il < s->n_slots && il < INK_MAX_SLOTS; il++) {
+        size_t kv_bytes = (size_t)s->kv_cap[il] * kv_b_per_tok;
+        if (s->kv_k[il] && kv_bytes > 0) (void)ps_cuda_zero_device_range(s->kv_k[il], 0, kv_bytes, s->stream);
+        if (s->kv_v[il] && kv_bytes > 0) (void)ps_cuda_zero_device_range(s->kv_v[il], 0, kv_bytes, s->stream);
+    }
+    /* 2. Zero shortconv history and logits on GPU */
+    if (s->conv_all && s->conv_all_elems > 0) {
+        (void)ps_cuda_zero_device_range(s->conv_all, 0, s->conv_all_elems * sizeof(float), s->stream);
+    }
+    if (s->logits && hp->n_vocab > 0) {
+        (void)ps_cuda_zero_device_range(s->logits, 0, (size_t)hp->n_vocab * sizeof(float), s->stream);
+    }
+    /* 3. Zero shared scratch activations only when retiring primary session (never clobber sibling clones) */
+    if (!s->is_slot_clone && s->batch > 0 && d > 0) {
+        size_t bd_bytes = (size_t)s->batch * d * sizeof(float);
+        if (s->cur)          (void)ps_cuda_zero_device_range(s->cur, 0, bd_bytes, s->stream);
+        if (s->norm_buf)     (void)ps_cuda_zero_device_range(s->norm_buf, 0, bd_bytes, s->stream);
+        if (s->o_raw)        (void)ps_cuda_zero_device_range(s->o_raw, 0, bd_bytes, s->stream);
+        if (s->moe_out)      (void)ps_cuda_zero_device_range(s->moe_out, 0, bd_bytes, s->stream);
+        if (s->spec_hidden)  (void)ps_cuda_zero_device_range(s->spec_hidden, 0, 8u * d * sizeof(float), s->stream);
+        if (s->spec_logits && hp->n_vocab > 0) {
+            (void)ps_cuda_zero_device_range(s->spec_logits, 0, 8u * (size_t)hp->n_vocab * sizeof(float), s->stream);
+        }
+    }
+    if (s->device_open && s->stream) (void)pc_sync_stream(s->stream);
+
+    /* 4. Volatile wipe host buffers and snapshots */
+    if (s->logits_host && hp->n_vocab > 0) ps_cuda_secure_zero_host(s->logits_host, (size_t)hp->n_vocab * sizeof(float));
+    if (s->hidden_host && d > 0)           ps_cuda_secure_zero_host(s->hidden_host, d * sizeof(float));
+    if (s->live_tokens && s->max_ctx > 0)  ps_cuda_secure_zero_host(s->live_tokens, (size_t)s->max_ctx * sizeof(int32_t));
+    if (s->tok_hist && s->max_ctx > 0)     ps_cuda_secure_zero_host(s->tok_hist, (size_t)s->max_ctx * sizeof(int32_t));
+    if (s->pred_toks && s->pred_cap > 0)   ps_cuda_secure_zero_host(s->pred_toks, (size_t)s->pred_cap * sizeof(int32_t));
+    if (s->sess_hist && s->sess_hist_cap > 0) ps_cuda_secure_zero_host(s->sess_hist, (size_t)s->sess_hist_cap * sizeof(int32_t));
+    for (int i = 0; i < INK_MAX_SNAPS; i++) ink_cuda_zeroize_snap_slot(s, i);
+    ink_reset(s);
+}
+
+int ink_prefill_embd_override(InkSession *s,
+                              const int32_t *tokens,
+                              const uint8_t *has_embd_mask,
+                              const float   *embd_overrides,
+                              int            n_tokens,
+                              int            compute_last_logits) {
+    if (!s || n_tokens < 0) return 1;
+    if (n_tokens == 0) return 0;
+    if (!embd_overrides) return ink_prefill(s, tokens, n_tokens, compute_last_logits);
+
+    const InkHParams *hp = &s->gguf.hp;
+    int64_t d = hp->n_embd;
+    if (s->pos + n_tokens > s->max_ctx) {
+        snprintf(s->error, sizeof s->error, "context full (%d + %d of %d)", s->pos, n_tokens, s->max_ctx);
+        return 1;
+    }
+    s->spec_head = 0;
+    s->spec_tail = 0;
+    s->spec_active_idx = -1;
+    if (ink_flush_spec(s) != 0) return 1;
+    if (s->dspark.ready && s->dspark.pending_got > 0) {
+        if (ink_dspark_flush_pending(s) != 0) return 1;
+    }
+
+    int chunk_cap = s->batch > 0 ? s->batch : 1;
+    float *stage_cur = (float *)malloc((size_t)chunk_cap * (size_t)d * sizeof(float));
+    if (!stage_cur) {
+        snprintf(s->error, sizeof s->error, "oom staging multimodal embeddings");
+        return 1;
+    }
+    size_t src_rb = (size_t)(s->gguf.tok_embd.nbytes / (uint64_t)hp->n_vocab);
+    const float *tok_norm_w = (const float *)(s->gguf.map + s->gguf.tok_norm.offset);
+
+    if (s->tok_hist && s->pos + n_tokens <= s->max_ctx) {
+        for (int i = 0; i < n_tokens; i++) s->tok_hist[s->pos + i] = tokens ? tokens[i] : 0;
+        if (s->pos + n_tokens > s->tok_hist_len) s->tok_hist_len = s->pos + n_tokens;
+    }
+    if (s->live_tokens && s->pos + n_tokens <= s->max_ctx) {
+        for (int i = 0; i < n_tokens; i++) s->live_tokens[s->pos + i] = tokens ? tokens[i] : 0;
+        s->live_len = s->pos + n_tokens;
+    }
+
+    double began = pc_seconds();
+    for (int at = 0; at < n_tokens; at += chunk_cap) {
+        int np = (n_tokens - at < chunk_cap) ? (n_tokens - at) : chunk_cap;
+        int need_logits = compute_last_logits && (at + np == n_tokens);
+        for (int b = 0; b < np; b++) {
+            int gi = at + b;
+            float *dst_row = stage_cur + (size_t)b * (size_t)d;
+            if (!has_embd_mask || has_embd_mask[gi] != 0) {
+                memcpy(dst_row, embd_overrides + (size_t)gi * (size_t)d, (size_t)d * sizeof(float));
+            } else {
+                int32_t tid = tokens ? tokens[gi] : 0;
+                if (tid < 0 || tid >= hp->n_vocab) {
+                    free(stage_cur);
+                    snprintf(s->error, sizeof s->error, "token id %d out of range", tid);
+                    return 1;
+                }
+                const uint8_t *src = s->gguf.map + s->gguf.tok_embd.offset + (size_t)tid * src_rb;
+                ink_ggml_dequant_row(s->gguf.tok_embd.type, src, dst_row, d);
+                if (s->ablate_has_emb && s->ablate_emb_dir) {
+                    float dot = 0.0f;
+                    for (int64_t j = 0; j < d; j++) dot += dst_row[j] * s->ablate_emb_dir[j];
+                    for (int64_t j = 0; j < d; j++) dst_row[j] -= dot * s->ablate_emb_dir[j];
+                }
+                double ss = 0.0;
+                for (int64_t j = 0; j < d; j++) ss += (double)dst_row[j] * (double)dst_row[j];
+                float inv = (float)(1.0 / sqrt(ss / (double)d + (double)hp->rms_eps));
+                for (int64_t j = 0; j < d; j++) dst_row[j] = dst_row[j] * inv * tok_norm_w[j];
+            }
+        }
+        if (pc_upload(s->cur, stage_cur, (size_t)np * (size_t)d * sizeof(float), s->stream) != PC_OK) {
+            free(stage_cur);
+            return host_fail(s, "upload multimodal embeddings");
+        }
+        s->cur_embd_preloaded = 1;
+        int rc = enqueue_body(s, np, need_logits);
+        s->cur_embd_preloaded = 0;
+        if (rc != 0) {
+            free(stage_cur);
+            pc_sync_stream(s->stream);
+            return 1;
+        }
+        if (need_logits) {
+            if (pc_download(&s->argmax_host, s->argmax_out, 4, s->stream) != PC_OK ||
+                pc_download(s->topk_cnt_host, s->topk_cnt, 256 * 4, s->stream) != PC_OK ||
+                pc_download(s->topk_ids_host, s->topk_ids, 256 * 16 * 4, s->stream) != PC_OK ||
+                pc_download(s->topk_vals_host, s->topk_vals, 256 * 16 * 4, s->stream) != PC_OK) {
+                free(stage_cur);
+                return host_fail(s, "read argmax/topk");
+            }
+            s->argmax_valid = 1;
+            s->logits_host_valid = 0;
+            s->hidden_host_valid = 0;
+        } else {
+            s->argmax_valid = 0;
+            s->logits_host_valid = 0;
+            s->hidden_host_valid = 0;
+        }
+        s->pos += np;
+        ink_mark_written_cuda(s, s->pos);
+        s->total_steps += np;
+    }
+    free(stage_cur);
     double queued = pc_seconds();
     if (pc_sync_stream(s->stream) != PC_OK) return host_fail(s, "device");
     s->total_gpu_seconds += pc_seconds() - began;
