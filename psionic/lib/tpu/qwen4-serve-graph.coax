@@ -15,6 +15,7 @@
 //
 // All layer equations match psionic/lib/tpu/qwen4-full40-graph.coax verbatim.
 #load "qwen4-full40-graph.coax";
+#load "qwen4-serve-policy.coax";
 
 TpuQ4ServeCfg :: struct {
     batch_size:     int; // Active decode batch B (1..max_slots)

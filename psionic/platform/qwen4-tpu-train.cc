@@ -5486,6 +5486,8 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             const char *v = need_val(a); if (!v) return false; cli.full40.outer_lr_mult = atof(v);
         } else if (strcmp(a, "--oproj-lr-mult") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.full40.oproj_lr_mult = atof(v);
+        } else if (strcmp(a, "--kl-topk") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.kl_topk = atoi(v);
         } else if (strcmp(a, "--dpop-weight") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.dpop_weight = atof(v);
         } else if (strcmp(a, "--ans-window") == 0) {

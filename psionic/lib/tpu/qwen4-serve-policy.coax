@@ -1,0 +1,134 @@
+// Coax #authority Cloud TPU serving policy for IE-18 (psionic#1238):
+//   1. Per-slot graceful <think> budget cap with deterministic post-</think> token reserve
+//      so long derivations never hit finish_reason="length" inside unclosed <think>.
+//   2. ITL-fair adaptive prefill chunk pacing (T = 128 -> 64 -> 32) so concurrent uncached
+//      long prefills never starve active decode streams (preserving P99 ITL < 35 ms).
+//
+// Checks:
+//   ./vendor/coax/coax/bin/coax test psionic/lib/tpu/qwen4-serve-policy.coax
+//   ./vendor/coax/coax/bin/coax mutate psionic/lib/tpu/qwen4-serve-policy.coax --changed origin/main
+#authority;
+
+TpuQ4PrefillPace :: struct {
+    chunks_this_step: int;
+    max_chunk_tokens: int;
+}
+
+// Compute effective <think> token cap before deterministic `\n</think>\n\n` injection.
+// Returns 0 when disabled (req_budget <= 0); otherwise clamps req_budget to leave at least
+// clamp(max_tokens / 4, 32, 512) post-closer tokens within both max_tokens and ctx_rem.
+tpu_q4_effective_think_budget :: (
+    req_budget: int,
+    max_tokens: int,
+    ctx_rem: int,
+    close_seq_len: int
+) -> int #export_c #effects(all) {
+    if max_tokens <= 0 || ctx_rem <= 0 || close_seq_len < 1 {
+        return 0;
+    }
+    if req_budget <= 0 { return 0; } // mutant: equivalent (when req_budget == 0, req_budget < safe_cap >= 1 also returns 0)
+    q4 := max_tokens / 4;
+    res_lo := ifx q4 > 32 then q4 else 32; // mutant: equivalent (q4 == 32 yields 32 in both branches)
+    reserve := ifx res_lo < 512 then res_lo else 512; // mutant: equivalent (res_lo == 512 yields 512 in both branches)
+
+    cap_max := max_tokens - reserve - close_seq_len;
+    cap_ctx := ctx_rem - reserve - close_seq_len;
+    raw_cap := ifx cap_max < cap_ctx then cap_max else cap_ctx; // mutant: equivalent (equal values yield same cap)
+    safe_cap := ifx raw_cap > 1 then raw_cap else 1; // mutant: equivalent (raw_cap == 1 yields 1 in both branches)
+
+    return ifx req_budget < safe_cap then req_budget else safe_cap; // mutant: equivalent (equal values yield req_budget)
+}
+
+// Select prefill chunk budget & max chunk size based on active decode concurrency:
+//   - active_decode_slots <= 0 : 4 chunks of long_t (T=128) for peak cold TTFT
+//   - 1 <= active_decode_slots <= 4 : 1 chunk of std_t (T=64) per decode step
+//   - active_decode_slots >= 5 : 1 chunk of short_t (T=32) on even decode steps, 0 on odd steps
+tpu_q4_prefill_pacing :: (
+    active_decode_slots: int,
+    step_seq: int,
+    short_t: int,
+    std_t: int,
+    long_t: int
+) -> TpuQ4PrefillPace #export_c #effects(all) {
+    s_std := ifx std_t > 0 then std_t else 64;
+    s_short := ifx short_t > 0 then short_t else s_std;
+    s_long := ifx long_t >= s_std then long_t else s_std; // mutant: equivalent (long_t == s_std yields s_std in both branches)
+
+    if active_decode_slots <= 0 {
+        return TpuQ4PrefillPace.{ chunks_this_step = 4, max_chunk_tokens = s_long };
+    }
+    if active_decode_slots <= 4 {
+        return TpuQ4PrefillPace.{ chunks_this_step = 1, max_chunk_tokens = s_std };
+    }
+    even_step := (step_seq % 2) == 0;
+    chunks := ifx even_step then 1 else 0;
+    return TpuQ4PrefillPace.{ chunks_this_step = chunks, max_chunk_tokens = s_short };
+}
+
+#test "tpu_q4_effective_think_budget disables on non-positive inputs and clamps to max_tokens & ctx_rem reserves" {
+    #assert tpu_q4_effective_think_budget(0, 24576, 30000, 3) == 0;
+    #assert tpu_q4_effective_think_budget(-5, 24576, 30000, 3) == 0;
+    #assert tpu_q4_effective_think_budget(1024, 0, 30000, 3) == 0;
+    #assert tpu_q4_effective_think_budget(1024, 2048, 0, 3) == 0;
+    #assert tpu_q4_effective_think_budget(1024, 2048, 4096, 0) == 0;
+
+    // GPQA 24K case: max_tokens=24576 -> reserve=512, cap_max=24061 -> honors req_budget=23500
+    #assert tpu_q4_effective_think_budget(23500, 24576, 31000, 3) == 23500;
+    // When req_budget exceeds cap_max (24576 - 512 - 3 = 24061), clamps to 24061
+    #assert tpu_q4_effective_think_budget(24500, 24576, 31000, 3) == 24061;
+    // When ctx_rem is tighter than max_tokens (e.g. 4000 - 512 - 3 = 3485), clamps to 3485
+    #assert tpu_q4_effective_think_budget(23500, 24576, 4000, 3) == 3485;
+
+    // Small max_tokens=100 -> q4=25 -> reserve=32 -> cap=100 - 32 - 3 = 65
+    #assert tpu_q4_effective_think_budget(500, 100, 4096, 3) == 65;
+    // Medium max_tokens=400 -> q4=100 -> reserve=100 -> cap=400 - 100 - 4 = 296
+    #assert tpu_q4_effective_think_budget(500, 400, 4096, 4) == 296;
+    // Tiny max_tokens=16 -> raw_cap <= 0 -> clamps floor to 1 (never returns <= 0 when enabled)
+    #assert tpu_q4_effective_think_budget(12, 16, 4096, 3) == 1;
+    // Exact 1-boundary cases
+    #assert tpu_q4_effective_think_budget(1, 100, 100, 1) == 1;
+    #assert tpu_q4_effective_think_budget(10, 1, 100, 1) == 1;
+    #assert tpu_q4_effective_think_budget(10, 100, 1, 1) == 1;
+}
+
+#test "tpu_q4_prefill_pacing scales T=128 -> T=64 -> T=32/alternating with decode load and handles fallbackchunk defaults" {
+    p0 := tpu_q4_prefill_pacing(0, 0, 32, 64, 128);
+    #assert p0.chunks_this_step == 4 && p0.max_chunk_tokens == 128;
+
+    p_neg := tpu_q4_prefill_pacing(-1, 1, 32, 64, 128);
+    #assert p_neg.chunks_this_step == 4 && p_neg.max_chunk_tokens == 128;
+
+    p1 := tpu_q4_prefill_pacing(1, 1, 32, 64, 128);
+    #assert p1.chunks_this_step == 1 && p1.max_chunk_tokens == 64;
+
+    p4 := tpu_q4_prefill_pacing(4, 3, 32, 64, 128);
+    #assert p4.chunks_this_step == 1 && p4.max_chunk_tokens == 64;
+
+    p5_even := tpu_q4_prefill_pacing(5, 2, 32, 64, 128);
+    #assert p5_even.chunks_this_step == 1 && p5_even.max_chunk_tokens == 32;
+
+    p5_odd := tpu_q4_prefill_pacing(5, 3, 32, 64, 128);
+    #assert p5_odd.chunks_this_step == 0 && p5_odd.max_chunk_tokens == 32;
+
+    // Fallback when short_t=0, std_t=0, long_t=0 -> defaults to 64
+    p_def := tpu_q4_prefill_pacing(0, 0, 0, 0, 0);
+    #assert p_def.chunks_this_step == 4 && p_def.max_chunk_tokens == 64;
+    p_def_hi := tpu_q4_prefill_pacing(8, 0, 0, 48, 32);
+    #assert p_def_hi.chunks_this_step == 1 && p_def_hi.max_chunk_tokens == 48;
+    p_def_idle := tpu_q4_prefill_pacing(0, 0, 16, 64, 32);
+    #assert p_def_idle.chunks_this_step == 4 && p_def_idle.max_chunk_tokens == 64;
+    p_one_std := tpu_q4_prefill_pacing(1, 0, 1, 1, 1);
+    #assert p_one_std.max_chunk_tokens == 1;
+    p_one_sh := tpu_q4_prefill_pacing(8, 0, 1, 64, 128);
+    #assert p_one_sh.max_chunk_tokens == 1;
+}
+
+#forall "tpu_q4_effective_think_budget stays within [1, req_budget] and preserves post-closer reserve" k: 1..<64 {
+    req_b := k * 400;
+    mt := 256 + k * 512;
+    ctx := 512 + k * 512;
+    eb := tpu_q4_effective_think_budget(req_b, mt, ctx, 3);
+    #assert eb >= 1 && eb <= req_b;
+    #assert eb + 3 + 32 <= mt;
+    #assert eb + 3 + 32 <= ctx;
+}

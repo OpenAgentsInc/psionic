@@ -33,6 +33,13 @@
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
+#ifndef MSG_DONTWAIT
+#ifdef __APPLE__
+#define MSG_DONTWAIT 0x80
+#else
+#define MSG_DONTWAIT 0
+#endif
+#endif
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
@@ -418,6 +425,11 @@ struct ServeCliConfig {
     int short_prefill_chunk = 32;
     int batched_prefill_max_toks = 48;
     int max_ctx = 4096;
+    int long_prefill_chunk = 128;
+    int think_budget = 0;      /* >0: default per-slot <think> token cap before graceful \n</think>\n\n */
+    int think_budget_low = 0;  /* optional effort-specific caps */
+    int think_budget_med = 0;
+    int think_budget_high = 0;
     int norm_add_one = -1; /* -1=auto, 0=off, 1=on */
     bool moe_int8 = true;
     int moe_dense_min_n = 24;
@@ -448,6 +460,8 @@ struct Qwen4TpuEngine {
     /* Compiled PJRT executables (sharing all static weights & 5 donated state buffers!) */
     PtExecutable exe_prefill_short = nullptr;
     PtExecutable exe_prefill = nullptr;
+    PtExecutable exe_prefill_long = nullptr;
+    std::vector<int32_t> think_close_seq;
     PtExecutable exe_dec_b1 = nullptr;
     PtExecutable exe_dec_b4 = nullptr;
     PtExecutable exe_dec_b8 = nullptr;
@@ -739,8 +753,18 @@ struct Qwen4TpuEngine {
             fprintf(stderr, "[q4-serve] tokenizer load failed (%s): %s\n", tpath.c_str(), ebuf);
             return false;
         }
-        fprintf(stderr, "[q4-serve] Loaded index (%zu shards, %zu tensors, PLE=%.2f GiB host RAM / 0 B HBM) & 248K tokenizer in %.2fs\n",
-                idx.num_shards, idx.num_tensors, (double)ple_host.host_mmap_bytes / 1073741824.0, now_sec() - t0);
+        {
+            const char *tclose = "\n</think>\n\n";
+            int32_t tc_buf[16] = {0};
+            size_t tc_n = 0;
+            if (qwen4_tokenize_segment(&tok, tclose, strlen(tclose), 1, tc_buf, 16, &tc_n) == QWEN4_OK && tc_n > 0) {
+                think_close_seq.assign(tc_buf, tc_buf + tc_n);
+            } else {
+                think_close_seq = { 198, QWEN4_TOK_THINK_CLOSE, 198 };
+            }
+        }
+        fprintf(stderr, "[q4-serve] Loaded index (%zu shards, %zu tensors, PLE=%.2f GiB host RAM / 0 B HBM) & 248K tokenizer (think_close_seq=%zu toks) in %.2fs\n",
+                idx.num_shards, idx.num_tensors, (double)ple_host.host_mmap_bytes / 1073741824.0, think_close_seq.size(), now_sec() - t0);
 
         /* 2. Optional PEFT LoRA bundle */
         if (!cli.lora_path.empty()) {
@@ -826,6 +850,12 @@ struct Qwen4TpuEngine {
             if (!compile_serve_mod(stag, true, 1, cli.short_prefill_chunk, &exe_prefill_short)) return false;
         }
         if (!compile_serve_mod("q4s_prefill", true, 1, 0, &exe_prefill)) return false;
+        if (cli.long_prefill_chunk > cli.prefill_chunk && cli.long_prefill_chunk <= cli.max_ctx &&
+            (cli.long_prefill_chunk % 32) == 0) {
+            char ltag[64];
+            snprintf(ltag, sizeof(ltag), "q4s_prefill_t%d", cli.long_prefill_chunk);
+            if (!compile_serve_mod(ltag, true, 1, cli.long_prefill_chunk, &exe_prefill_long)) return false;
+        }
         if (!compile_serve_mod("q4s_decode_b1", false, 1, 0, &exe_dec_b1)) return false;
         if (cfg.max_slots >= 4 && !compile_serve_mod("q4s_decode_b4", false, 4, 0, &exe_dec_b4)) return false;
         if (cfg.max_slots >= 8 && !compile_serve_mod("q4s_decode_b8", false, 8, 0, &exe_dec_b8)) return false;
@@ -1259,7 +1289,98 @@ struct Qwen4TpuEngine {
         return true;
     }
 
-    /* Run full prompt prefill into `slot_id` using short (T=32) & standard (T=64) buckets, returning top-K! */
+    bool prepare_prompt_ple(const std::vector<int32_t> &prompt_ids, int n_tot, std::vector<uint16_t> &all_ple) {
+        const int PD = (int)cfg.ple_dim;
+        std::vector<int64_t> seg((size_t)n_tot, 1);
+        std::vector<uint8_t> ise((size_t)n_tot, 0);
+        bool *rst = (bool *)calloc((size_t)n_tot, sizeof(bool));
+        if (!rst) return false;
+        rst[0] = true;
+        all_ple.resize((size_t)n_tot * PD);
+        std::vector<int32_t> rids((size_t)n_tot * (size_t)ple_host.n_heads);
+        char perr[256] = {0};
+        PtStatus pst = pt_qwen4_ple_gather_host(&ple_host, prompt_ids.data(), seg.data(), rst, ise.data(),
+                                                n_tot, rids.data(), all_ple.data(), nullptr, perr, sizeof(perr));
+        free(rst);
+        if (pst != PT_OK) { fprintf(stderr, "[q4-serve] PLE prompt gather failed: %s\n", perr); return false; }
+        return true;
+    }
+
+    /* Execute a single prefill chunk [pos .. pos + vlen) into `slot_id`, up to `max_T_allowed` */
+    bool execute_prefill_chunk(
+        int slot_id, const int32_t *prompt_ids, const uint16_t *all_ple,
+        int pos, int n_tot, int max_T_allowed, int &out_vlen,
+        std::vector<int32_t> *out_top_ids, std::vector<float> *out_top_logits
+    ) {
+        const int T_full = (int)cfg.prefill_chunk;
+        const int T_short = (exe_prefill_short != nullptr) ? cli.short_prefill_chunk : T_full;
+        const int T_long = (exe_prefill_long != nullptr) ? cli.long_prefill_chunk : T_full;
+        const int H = (int)cfg.hc_count, D = (int)cfg.n_embd, PD = (int)cfg.ple_dim, K = (int)cfg.out_topk;
+        int rem = n_tot - pos;
+        int T = T_full;
+        PtExecutable exe_pf = exe_prefill;
+        if (exe_prefill_short != nullptr && (rem <= T_short || max_T_allowed <= T_short) && (pos + T_short <= (int)cfg.max_ctx)) {
+            T = T_short;
+            exe_pf = exe_prefill_short;
+        } else if (exe_prefill_long != nullptr && max_T_allowed >= T_long && rem > T_full && (pos + T_long <= (int)cfg.max_ctx)) {
+            T = T_long;
+            exe_pf = exe_prefill_long;
+        }
+        int vlen = std::min(T, rem);
+        out_vlen = vlen;
+
+        std::vector<uint16_t> x_chunk((size_t)T * H * D, 0);
+        std::vector<uint16_t> ple_chunk((size_t)T * PD, 0);
+        for (int t = 0; t < vlen; t++) {
+            embed_token_hc(prompt_ids[pos + t], x_chunk.data() + (size_t)t * H * D);
+            memcpy(ple_chunk.data() + (size_t)t * PD, all_ple + (size_t)(pos + t) * PD, (size_t)PD * sizeof(uint16_t));
+        }
+        int32_t pos0_i = pos;
+        if (pos0_i + T > (int)cfg.max_ctx) pos0_i = (int)cfg.max_ctx - T;
+        int32_t slot_i = slot_id;
+        int32_t vlen_i = vlen;
+
+        PtReplicatedBuffer b_x{}, b_p{}, b_slot{}, b_pos0{}, b_vlen{};
+        int64_t dx[3] = { T, H, D }, dp[2] = { T, PD };
+        if (pt_upload_replicated(exec_devs, x_chunk.data(), PJRT_Buffer_Type_BF16, dx, 3, &b_x) != PT_OK ||
+            pt_upload_replicated(exec_devs, ple_chunk.data(), PJRT_Buffer_Type_BF16, dp, 2, &b_p) != PT_OK ||
+            pt_upload_replicated(exec_devs, &slot_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_slot) != PT_OK ||
+            pt_upload_replicated(exec_devs, &pos0_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_pos0) != PT_OK ||
+            pt_upload_replicated(exec_devs, &vlen_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_vlen) != PT_OK) {
+            pt_replicated_destroy(&b_x); pt_replicated_destroy(&b_p);
+            pt_replicated_destroy(&b_slot); pt_replicated_destroy(&b_pos0); pt_replicated_destroy(&b_vlen);
+            return false;
+        }
+
+        PtReplicatedBuffer *args[54];
+        args[0] = &b_x; args[1] = &b_p; args[2] = &b_slot; args[3] = &b_pos0; args[4] = &b_vlen;
+        args[5] = &st_ple_hist; args[6] = &st_gdn_conv; args[7] = &st_gdn_s; args[8] = &st_qsa_k; args[9] = &st_qsa_v;
+        for (int w = 0; w < num_wt; w++) args[10 + w] = &wt[w];
+
+        PtReplicatedBuffer b_tids{}, b_tlog{}, d2{}, d3{}, d4{}, d5{}, d6{};
+        PtReplicatedBuffer *outs[7] = { &b_tids, &b_tlog, &d2, &d3, &d4, &d5, &d6 };
+        PtDonationPair dons[5] = { {5, 2}, {6, 3}, {7, 4}, {8, 5}, {9, 6} };
+
+        double sec = 0.0;
+        PtStatus st = pt_execute_replicated(exe_pf, exec_devs, (size_t)(10 + num_wt), args, 7, outs, dons, 5,
+                                            nullptr, 0, (int)launch_seq.fetch_add(1), &sec);
+        bool ok = (st == PT_OK);
+        if (ok && pos + vlen >= n_tot && out_top_ids && out_top_logits) {
+            out_top_ids->resize(K);
+            out_top_logits->resize(K);
+            ok = (pt_download_buffer(b_tids.dev[0], out_top_ids->data(), (size_t)K * sizeof(int32_t)) == PT_OK &&
+                  pt_download_buffer(b_tlog.dev[0], out_top_logits->data(), (size_t)K * sizeof(float)) == PT_OK);
+        }
+        pt_replicated_destroy(&b_x); pt_replicated_destroy(&b_p);
+        pt_replicated_destroy(&b_slot); pt_replicated_destroy(&b_pos0); pt_replicated_destroy(&b_vlen);
+        pt_replicated_destroy(&b_tids); pt_replicated_destroy(&b_tlog);
+        pt_replicated_destroy(&d2); pt_replicated_destroy(&d3); pt_replicated_destroy(&d4);
+        pt_replicated_destroy(&d5); pt_replicated_destroy(&d6);
+        if (!ok) { fprintf(stderr, "[q4-serve] prefill execute failed: %s\n", pt_log()); return false; }
+        return true;
+    }
+
+    /* Run full prompt prefill into `slot_id` using T=32/64/128 buckets, returning top-K! */
     bool prefill_prompt(
         int slot_id, const std::vector<int32_t> &prompt_ids,
         std::vector<int32_t> &out_top_ids, std::vector<float> &out_top_logits,
@@ -1267,83 +1388,18 @@ struct Qwen4TpuEngine {
     ) {
         if (prompt_ids.empty()) return false;
         double t0 = now_sec();
-        const int T_full = (int)cfg.prefill_chunk;
-        const int T_short = (exe_prefill_short != nullptr) ? cli.short_prefill_chunk : T_full;
-        const int H = (int)cfg.hc_count, D = (int)cfg.n_embd, PD = (int)cfg.ple_dim, K = (int)cfg.out_topk;
         int n_tot = std::min<int>((int)prompt_ids.size(), (int)cfg.max_ctx - 1);
+        std::vector<uint16_t> all_ple;
+        if (!prepare_prompt_ple(prompt_ids, n_tot, all_ple)) return false;
 
-        /* Pre-gather host PLE for entire prompt in one fast pass (exact 3-gram context!) */
-        std::vector<int64_t> seg((size_t)n_tot, 1);
-        std::vector<uint8_t> ise((size_t)n_tot, 0);
-        bool *rst = (bool *)calloc((size_t)n_tot, sizeof(bool));
-        rst[0] = true;
-        std::vector<uint16_t> all_ple((size_t)n_tot * PD);
-        std::vector<int32_t> rids((size_t)n_tot * (size_t)ple_host.n_heads);
-        char perr[256] = {0};
-        PtStatus pst = pt_qwen4_ple_gather_host(&ple_host, prompt_ids.data(), seg.data(), rst, ise.data(),
-                                                n_tot, rids.data(), all_ple.data(), nullptr, perr, sizeof(perr));
-        free(rst);
-        if (pst != PT_OK) { fprintf(stderr, "[q4-serve] PLE prompt gather failed: %s\n", perr); return false; }
-
-        std::vector<uint16_t> x_chunk((size_t)T_full * H * D);
-        std::vector<uint16_t> ple_chunk((size_t)T_full * PD);
-        out_top_ids.resize(K);
-        out_top_logits.resize(K);
-
+        int max_T = (exe_prefill_long != nullptr) ? cli.long_prefill_chunk : (int)cfg.prefill_chunk;
         int pos = 0;
         while (pos < n_tot) {
-            int rem = n_tot - pos;
-            bool use_short = (exe_prefill_short != nullptr && rem <= T_short);
-            int T = use_short ? T_short : T_full;
-            PtExecutable exe_pf = use_short ? exe_prefill_short : exe_prefill;
-            int vlen = std::min(T, rem);
-            memset(x_chunk.data(), 0, (size_t)T * H * D * sizeof(uint16_t));
-            memset(ple_chunk.data(), 0, (size_t)T * PD * sizeof(uint16_t));
-            for (int t = 0; t < vlen; t++) {
-                embed_token_hc(prompt_ids[pos + t], x_chunk.data() + (size_t)t * H * D);
-                memcpy(ple_chunk.data() + (size_t)t * PD, all_ple.data() + (size_t)(pos + t) * PD, (size_t)PD * sizeof(uint16_t));
-            }
-            /* Clamp pos0 safely so dynamic_update_slice [pos0 .. pos0+T] never exceeds max_ctx */
-            int32_t pos0_i = pos;
-            if (pos0_i + T > (int)cfg.max_ctx) pos0_i = (int)cfg.max_ctx - T;
-            int32_t slot_i = slot_id;
-            int32_t vlen_i = vlen;
-
-            PtReplicatedBuffer b_x{}, b_p{}, b_slot{}, b_pos0{}, b_vlen{};
-            int64_t dx[3] = { T, H, D }, dp[2] = { T, PD };
-            if (pt_upload_replicated(exec_devs, x_chunk.data(), PJRT_Buffer_Type_BF16, dx, 3, &b_x) != PT_OK ||
-                pt_upload_replicated(exec_devs, ple_chunk.data(), PJRT_Buffer_Type_BF16, dp, 2, &b_p) != PT_OK ||
-                pt_upload_replicated(exec_devs, &slot_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_slot) != PT_OK ||
-                pt_upload_replicated(exec_devs, &pos0_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_pos0) != PT_OK ||
-                pt_upload_replicated(exec_devs, &vlen_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_vlen) != PT_OK) {
-                pt_replicated_destroy(&b_x); pt_replicated_destroy(&b_p);
-                pt_replicated_destroy(&b_slot); pt_replicated_destroy(&b_pos0); pt_replicated_destroy(&b_vlen);
+            int vlen = 0;
+            if (!execute_prefill_chunk(slot_id, prompt_ids.data(), all_ple.data(), pos, n_tot, max_T, vlen,
+                                       &out_top_ids, &out_top_logits)) {
                 return false;
             }
-
-            PtReplicatedBuffer *args[54];
-            args[0] = &b_x; args[1] = &b_p; args[2] = &b_slot; args[3] = &b_pos0; args[4] = &b_vlen;
-            args[5] = &st_ple_hist; args[6] = &st_gdn_conv; args[7] = &st_gdn_s; args[8] = &st_qsa_k; args[9] = &st_qsa_v;
-            for (int w = 0; w < num_wt; w++) args[10 + w] = &wt[w];
-
-            PtReplicatedBuffer b_tids{}, b_tlog{}, d2{}, d3{}, d4{}, d5{}, d6{};
-            PtReplicatedBuffer *outs[7] = { &b_tids, &b_tlog, &d2, &d3, &d4, &d5, &d6 };
-            PtDonationPair dons[5] = { {5, 2}, {6, 3}, {7, 4}, {8, 5}, {9, 6} };
-
-            double sec = 0.0;
-            PtStatus st = pt_execute_replicated(exe_pf, exec_devs, (size_t)(10 + num_wt), args, 7, outs, dons, 5,
-                                                nullptr, 0, (int)launch_seq.fetch_add(1), &sec);
-            bool ok = (st == PT_OK);
-            if (ok && pos + vlen >= n_tot) {
-                ok = (pt_download_buffer(b_tids.dev[0], out_top_ids.data(), (size_t)K * sizeof(int32_t)) == PT_OK &&
-                      pt_download_buffer(b_tlog.dev[0], out_top_logits.data(), (size_t)K * sizeof(float)) == PT_OK);
-            }
-            pt_replicated_destroy(&b_x); pt_replicated_destroy(&b_p);
-            pt_replicated_destroy(&b_slot); pt_replicated_destroy(&b_pos0); pt_replicated_destroy(&b_vlen);
-            pt_replicated_destroy(&b_tids); pt_replicated_destroy(&b_tlog);
-            pt_replicated_destroy(&d2); pt_replicated_destroy(&d3); pt_replicated_destroy(&d4);
-            pt_replicated_destroy(&d5); pt_replicated_destroy(&d6);
-            if (!ok) { fprintf(stderr, "[q4-serve] prefill execute failed: %s\n", pt_log()); return false; }
             pos += vlen;
         }
         if (out_sec) *out_sec = now_sec() - t0;
@@ -1470,6 +1526,7 @@ struct Qwen4TpuEngine {
     void shutdown() {
         if (exe_prefill_short) { pt_executable_destroy(exe_prefill_short); exe_prefill_short = nullptr; }
         if (exe_prefill) { pt_executable_destroy(exe_prefill); exe_prefill = nullptr; }
+        if (exe_prefill_long) { pt_executable_destroy(exe_prefill_long); exe_prefill_long = nullptr; }
         if (exe_dec_b1) { pt_executable_destroy(exe_dec_b1); exe_dec_b1 = nullptr; }
         if (exe_dec_b4) { pt_executable_destroy(exe_dec_b4); exe_dec_b4 = nullptr; }
         if (exe_dec_b8) { pt_executable_destroy(exe_dec_b8); exe_dec_b8 = nullptr; }
@@ -1497,6 +1554,7 @@ struct InferRequest {
     std::string req_id;
     std::vector<int32_t> prompt_ids;
     int max_tokens = 256;
+    int think_budget = 0; /* >0: per-slot <think> token cap before forced \n</think>\n\n */
     double temperature = 0.0;
     double top_p = 0.95;
     int top_k = 64;
@@ -1510,6 +1568,8 @@ struct InferRequest {
     double finish_sec = 0.0;
     double prefill_sec = 0.0;
     int peak_batch = 1;
+    int think_tokens = 0;
+    bool think_budget_triggered = false;
 
     std::mutex mu;
     std::condition_variable cv;
@@ -1523,7 +1583,9 @@ struct InferRequest {
 
 struct ActiveSlot {
     bool busy = false;
+    bool in_chunk_prefill = false;
     std::shared_ptr<InferRequest> req;
+    std::vector<uint16_t> all_ple;
     int32_t cur_tok = 0;
     int32_t prev1 = QWEN4_TOK_ENDOFTEXT;
     int32_t prev2 = QWEN4_TOK_ENDOFTEXT;
@@ -1532,6 +1594,14 @@ struct ActiveSlot {
     int prompt_cursor = 0;
     int prompt_limit = 0;
     double step_pf_start = 0.0;
+    double step_pf_accum_sec = 0.0;
+
+    bool in_think = false;
+    int think_tokens = 0;
+    bool think_close_forced = false;
+    int32_t forced_q[16] = {0};
+    int forced_head = 0;
+    int forced_len = 0;
 };
 
 struct LoraReloadJob {
@@ -1556,6 +1626,7 @@ struct ServeRuntime {
     std::atomic<uint64_t> total_requests{0};
     std::atomic<uint64_t> total_prompt_tokens{0};
     std::atomic<uint64_t> total_output_tokens{0};
+    std::atomic<uint64_t> total_think_budget_hits{0};
     std::atomic<int> active_slot_count{0};
     std::atomic<int> queued_req_count{0};
     std::atomic<bool> stop_worker{false};
@@ -1626,6 +1697,7 @@ struct ServeRuntime {
             std::lock_guard<std::mutex> lk(s.req->mu);
             s.req->finish_sec = now_sec();
             s.req->finish_reason = reason;
+            s.req->think_tokens = s.think_tokens;
             s.req->failed = failed;
             if (err && *err) s.req->error_msg = err;
             s.req->finished = true;
@@ -1634,7 +1706,54 @@ struct ServeRuntime {
         total_requests.fetch_add(1);
         total_output_tokens.fetch_add((uint64_t)s.gen_count);
         s.busy = false;
+        s.in_chunk_prefill = false;
+        s.all_ple.clear();
+        s.all_ple.shrink_to_fit();
         s.req.reset();
+    }
+
+    void activate_decoded_first_token(ActiveSlot &sl, const std::shared_ptr<InferRequest> &req, int plen, int32_t tok1, double pf_sec, int &n_active_inout, bool already_counted) {
+        total_prompt_tokens.fetch_add((uint64_t)plen);
+        sl.busy = true;
+        sl.in_chunk_prefill = false;
+        sl.all_ple.clear();
+        sl.all_ple.shrink_to_fit();
+        sl.req = req;
+        sl.pos = plen;
+        sl.prev1 = req->prompt_ids[plen - 1];
+        sl.prev2 = (plen >= 2) ? req->prompt_ids[plen - 2] : QWEN4_TOK_ENDOFTEXT;
+        sl.cur_tok = tok1;
+        sl.gen_count = 1;
+        sl.prompt_cursor = plen;
+        sl.prompt_limit = plen;
+        sl.in_think = ((req->parse_mode & 3) == QWEN4_PARSE_ADAPTIVE);
+        sl.think_tokens = 0;
+        sl.think_close_forced = false;
+        sl.forced_head = 0;
+        sl.forced_len = 0;
+        if (tok1 == QWEN4_TOK_THINK_CLOSE) sl.in_think = false;
+        else if (tok1 == QWEN4_TOK_THINK_OPEN) sl.in_think = true;
+        else if (sl.in_think) sl.think_tokens = 1;
+
+        req->prefill_sec = pf_sec;
+        req->first_tok_sec = now_sec();
+        record_ttft((req->first_tok_sec - req->submit_sec) * 1000.0);
+        if (!already_counted) n_active_inout++;
+
+        bool is_stop = (qwen4_tokenizer_is_stop(&eng->tok, tok1) != 0);
+        {
+            std::lock_guard<std::mutex> lk(req->mu);
+            req->out_tokens.push_back(tok1);
+        }
+        req->cv.notify_one();
+
+        if (is_stop) {
+            finish_slot(sl, "stop");
+            n_active_inout--;
+        } else if (sl.gen_count >= req->max_tokens || sl.pos >= (int32_t)eng->cfg.max_ctx - 1) {
+            finish_slot(sl, "length");
+            n_active_inout--;
+        }
     }
 
     void worker_loop() {
@@ -1643,10 +1762,54 @@ struct ServeRuntime {
         std::vector<ActiveSlot> slots((size_t)BM);
         std::vector<int32_t> top_ids;
         std::vector<float> top_logits;
+        uint64_t decode_step_seq = 0;
+
+        auto compute_decode_window = [&](int &first_dec, int &last_dec, int &cnt_dec, int &dec_B, int &dec_base) {
+            first_dec = -1; last_dec = -1; cnt_dec = 0;
+            for (int i = 0; i < BM; i++) {
+                if (slots[i].busy && !slots[i].in_chunk_prefill) {
+                    if (first_dec < 0) first_dec = i;
+                    last_dec = i;
+                    cnt_dec++;
+                }
+            }
+            dec_B = 1; dec_base = (first_dec >= 0) ? first_dec : 0;
+            if (cnt_dec > 1) {
+                const int buckets[6] = { 4, 8, 16, 32, 64, 128 };
+                bool picked = false;
+                for (int bi = 0; bi < 6; bi++) {
+                    int cand = buckets[bi];
+                    if (cand > BM || !eng->executable_for_batch(cand)) continue;
+                    if (last_dec - first_dec + 1 <= cand) {
+                        dec_B = cand;
+                        dec_base = std::min(first_dec, BM - cand);
+                        if (dec_base < 0) dec_base = 0;
+                        picked = true;
+                        break;
+                    }
+                }
+                if (!picked) { dec_B = 1; dec_base = first_dec; }
+            }
+        };
 
         while (!stop_worker.load()) {
+            /* Immediately sweep any client-cancelled slots (< 1 step abort!) */
             int n_active = 0;
-            for (int i = 0; i < BM; i++) if (slots[i].busy) n_active++;
+            int chunk_pf_slot = -1;
+            for (int i = 0; i < BM; i++) {
+                if (!slots[i].busy) continue;
+                bool canc = false;
+                {
+                    std::lock_guard<std::mutex> lk(slots[i].req->mu);
+                    canc = slots[i].req->cancelled;
+                }
+                if (canc) {
+                    finish_slot(slots[i], "stop");
+                    continue;
+                }
+                n_active++;
+                if (slots[i].in_chunk_prefill) chunk_pf_slot = i;
+            }
             active_slot_count.store(n_active);
 
             /* Handle pending LoRA hot-reload only when idle (drain active slots first) */
@@ -1672,11 +1835,17 @@ struct ServeRuntime {
                 continue;
             }
 
-            /* Admit pending requests into lowest free slots!
-               - Under concurrent load (n_active + q_depth >= 3) with short prompts (<= batched_prefill_max_toks),
-                 admit directly into unified multi-slot batched step-prefill (ZERO B=1 prefill stall!).
-               - Otherwise run chunked prefill_prompt (using short T=32 bucket when <= 32 toks). */
+            /* Admit pending requests:
+               - When active decode streams are running (cnt_dec >= 4), cap new synchronous prefill admissions
+                 per loop AND route long prompts (> 256 toks) into ITL-fair interleaved chunked prefill
+                 outside [dec_base .. dec_base + dec_B - 1] so P99 decode ITL stays < 35 ms! */
+            int sync_pf_admitted = 0;
             while (!stop_worker.load()) {
+                int first_dec = -1, last_dec = -1, cnt_dec = 0, dec_B = 1, dec_base = 0;
+                compute_decode_window(first_dec, last_dec, cnt_dec, dec_B, dec_base);
+                if (cnt_dec >= 4 && sync_pf_admitted >= 1) break;
+                if (cnt_dec >= 1 && sync_pf_admitted >= 2) break;
+
                 int free_slot = -1;
                 for (int i = 0; i < BM; i++) { if (!slots[i].busy) { free_slot = i; break; } }
                 if (free_slot < 0) break;
@@ -1687,19 +1856,39 @@ struct ServeRuntime {
                     std::unique_lock<std::mutex> lk(q_mu);
                     if (pending.empty()) {
                         if (n_active == 0 && !pending_lora) {
-                            q_cv.wait_for(lk, std::chrono::milliseconds(20), [&]() {
+                            q_cv.wait_for(lk, std::chrono::milliseconds(15), [&]() {
                                 return stop_worker.load() || !pending.empty() || pending_lora != nullptr;
                             });
                         }
                         if (pending.empty()) { queued_req_count.store(0); break; }
                     }
                     if (pending_lora && n_active > 0) break; /* drain before LoRA swap */
+                    const int peek_plen = std::min<int>((int)pending.front()->prompt_ids.size(), (int)eng->cfg.max_ctx - 1);
+                    if (cnt_dec > 0 && peek_plen > 256 && chunk_pf_slot >= 0) {
+                        /* Already running an interleaved long prefill; yield to active decodes first */
+                        queued_req_count.store((int)pending.size());
+                        break;
+                    }
                     next_req = pending.front();
                     pending.pop_front();
                     rem_pending = (int)pending.size();
                     queued_req_count.store(rem_pending);
                 }
                 if (!next_req) break;
+
+                bool canc = false;
+                {
+                    std::lock_guard<std::mutex> lk(next_req->mu);
+                    canc = next_req->cancelled;
+                }
+                if (canc) {
+                    std::lock_guard<std::mutex> lk(next_req->mu);
+                    next_req->finish_sec = now_sec();
+                    next_req->finish_reason = "stop";
+                    next_req->finished = true;
+                    next_req->cv.notify_all();
+                    continue;
+                }
 
                 const int plen = std::min<int>((int)next_req->prompt_ids.size(), (int)eng->cfg.max_ctx - 1);
                 const bool use_batched_pf = (eng->cli.batched_prefill_max_toks > 0) &&
@@ -1709,6 +1898,7 @@ struct ServeRuntime {
                 if (use_batched_pf) {
                     ActiveSlot &sl = slots[free_slot];
                     sl.busy = true;
+                    sl.in_chunk_prefill = false;
                     sl.req = next_req;
                     sl.cur_tok = next_req->prompt_ids[0];
                     sl.prev1 = QWEN4_TOK_ENDOFTEXT;
@@ -1718,8 +1908,46 @@ struct ServeRuntime {
                     sl.prompt_cursor = 0;
                     sl.prompt_limit = plen;
                     sl.step_pf_start = now_sec();
+                    sl.in_think = ((next_req->parse_mode & 3) == QWEN4_PARSE_ADAPTIVE);
+                    sl.think_tokens = 0;
+                    sl.think_close_forced = false;
+                    sl.forced_head = 0;
+                    sl.forced_len = 0;
                     n_active++;
                     continue;
+                }
+
+                /* ITL-fair interleaved chunked prefill when active decodes exist and prompt > 256 tokens */
+                if (cnt_dec > 0 && plen > 256 && chunk_pf_slot < 0) {
+                    int safe_slot = -1;
+                    for (int i = 0; i < BM; i++) {
+                        if (!slots[i].busy && (i < dec_base || i >= dec_base + dec_B)) {
+                            safe_slot = i;
+                            break;
+                        }
+                    }
+                    if (safe_slot >= 0) {
+                        ActiveSlot &sl = slots[safe_slot];
+                        if (!eng->prepare_prompt_ple(next_req->prompt_ids, plen, sl.all_ple)) {
+                            std::lock_guard<std::mutex> lk(next_req->mu);
+                            next_req->failed = true;
+                            next_req->error_msg = "TPU PLE gather failed";
+                            next_req->finished = true;
+                            next_req->cv.notify_all();
+                            continue;
+                        }
+                        sl.busy = true;
+                        sl.in_chunk_prefill = true;
+                        sl.req = next_req;
+                        sl.prompt_cursor = 0;
+                        sl.prompt_limit = plen;
+                        sl.gen_count = 0;
+                        sl.step_pf_start = now_sec();
+                        sl.step_pf_accum_sec = 0.0;
+                        chunk_pf_slot = safe_slot;
+                        n_active++;
+                        break;
+                    }
                 }
 
                 double pf_sec = 0.0;
@@ -1731,148 +1959,181 @@ struct ServeRuntime {
                     next_req->cv.notify_all();
                     continue;
                 }
-                total_prompt_tokens.fetch_add((uint64_t)plen);
+                sync_pf_admitted++;
                 int32_t tok1 = Qwen4TpuEngine::sample_topk(top_ids.data(), top_logits.data(), K,
                                                            next_req->temperature, next_req->top_p,
                                                            next_req->top_k, next_req->rng);
-                ActiveSlot &sl = slots[free_slot];
-                sl.busy = true;
-                sl.req = next_req;
-                sl.pos = plen;
-                sl.prev1 = next_req->prompt_ids[plen - 1];
-                sl.prev2 = (plen >= 2) ? next_req->prompt_ids[plen - 2] : QWEN4_TOK_ENDOFTEXT;
-                sl.cur_tok = tok1;
-                sl.gen_count = 1;
-                sl.prompt_cursor = plen;
-                sl.prompt_limit = plen;
-                next_req->prefill_sec = pf_sec;
-                next_req->first_tok_sec = now_sec();
-                record_ttft((next_req->first_tok_sec - next_req->submit_sec) * 1000.0);
-                n_active++;
-
-                bool is_stop = (qwen4_tokenizer_is_stop(&eng->tok, tok1) != 0);
-                {
-                    std::lock_guard<std::mutex> lk(next_req->mu);
-                    next_req->out_tokens.push_back(tok1);
-                }
-                next_req->cv.notify_one();
-
-                if (is_stop) {
-                    finish_slot(sl, "stop");
-                    n_active--;
-                } else if (sl.gen_count >= next_req->max_tokens || sl.pos >= (int32_t)eng->cfg.max_ctx - 1) {
-                    finish_slot(sl, "length");
-                    n_active--;
-                }
+                activate_decoded_first_token(slots[free_slot], next_req, plen, tok1, pf_sec, n_active, false);
             }
 
             if (n_active == 0) continue;
 
-            /* Recompute active slots & pick tightest compiled batch bucket B in {1, 4, 8, 16, 32, 64, 128} */
-            int first_act = -1, last_act = -1, cnt_act = 0;
-            for (int i = 0; i < BM; i++) {
-                if (slots[i].busy) {
-                    if (first_act < 0) first_act = i;
-                    last_act = i;
-                    cnt_act++;
-                }
-            }
-            active_slot_count.store(cnt_act);
-            if (cnt_act == 0) continue;
+            /* 1. Run ONE batched decode step across all active decode-ready slots FIRST (protects ITL!) */
+            int first_act = -1, last_act = -1, cnt_act = 0, B = 1, slot_base = 0;
+            compute_decode_window(first_act, last_act, cnt_act, B, slot_base);
+            active_slot_count.store(cnt_act + (chunk_pf_slot >= 0 && slots[chunk_pf_slot].busy ? 1 : 0));
 
-            int B = 1, slot_base = first_act;
-            if (cnt_act > 1) {
-                const int buckets[6] = { 4, 8, 16, 32, 64, 128 };
-                bool picked = false;
-                for (int bi = 0; bi < 6; bi++) {
-                    int cand = buckets[bi];
-                    if (cand > BM || !eng->executable_for_batch(cand)) continue;
-                    /* Check if an aligned or clamped window of width `cand` covers [first_act .. last_act] */
-                    if (last_act - first_act + 1 <= cand) {
-                        B = cand;
-                        slot_base = std::min(first_act, BM - cand);
-                        if (slot_base < 0) slot_base = 0;
-                        picked = true;
-                        break;
-                    }
-                }
-                if (!picked) { B = 1; slot_base = first_act; }
-            }
-
-            int32_t cur_t[128] = {0}, p1_t[128] = {0}, p2_t[128] = {0}, pos_t[128] = {0};
-            for (int b = 0; b < B; b++) {
-                const ActiveSlot &sl = slots[slot_base + b];
-                if (sl.busy) {
-                    cur_t[b] = sl.cur_tok;
-                    p1_t[b]  = sl.prev1;
-                    p2_t[b]  = sl.prev2;
-                    pos_t[b] = sl.pos;
-                    if (cnt_act > sl.req->peak_batch) sl.req->peak_batch = cnt_act;
-                } else {
-                    cur_t[b] = QWEN4_TOK_ENDOFTEXT;
-                    p1_t[b]  = QWEN4_TOK_ENDOFTEXT;
-                    p2_t[b]  = QWEN4_TOK_ENDOFTEXT;
-                    pos_t[b] = 0;
-                }
-            }
-
-            double dsec = 0.0;
-            if (!eng->decode_step_batch(B, slot_base, cur_t, p1_t, p2_t, pos_t, top_ids, top_logits, &dsec)) {
+            if (cnt_act > 0) {
+                int32_t cur_t[128] = {0}, p1_t[128] = {0}, p2_t[128] = {0}, pos_t[128] = {0};
                 for (int b = 0; b < B; b++) {
-                    if (slots[slot_base + b].busy) {
-                        finish_slot(slots[slot_base + b], "error", true, "TPU decode step failed");
+                    const ActiveSlot &sl = slots[slot_base + b];
+                    if (sl.busy && !sl.in_chunk_prefill) {
+                        cur_t[b] = sl.cur_tok;
+                        p1_t[b]  = sl.prev1;
+                        p2_t[b]  = sl.prev2;
+                        pos_t[b] = sl.pos;
+                        if (cnt_act > sl.req->peak_batch) sl.req->peak_batch = cnt_act;
+                    } else {
+                        cur_t[b] = QWEN4_TOK_ENDOFTEXT;
+                        p1_t[b]  = QWEN4_TOK_ENDOFTEXT;
+                        p2_t[b]  = QWEN4_TOK_ENDOFTEXT;
+                        pos_t[b] = 0;
                     }
                 }
-                continue;
-            }
 
-            for (int b = 0; b < B; b++) {
-                ActiveSlot &sl = slots[slot_base + b];
-                if (!sl.busy) continue;
-                bool cancelled = false;
-                {
-                    std::lock_guard<std::mutex> lk(sl.req->mu);
-                    cancelled = sl.req->cancelled;
-                }
-                if (cancelled) { finish_slot(sl, "stop"); continue; }
-
-                if (sl.gen_count == 0 && sl.prompt_cursor + 1 < sl.prompt_limit) {
-                    /* Advance teacher-forced batched prompt token */
-                    sl.prompt_cursor += 1;
-                    sl.prev2 = sl.prev1;
-                    sl.prev1 = sl.cur_tok;
-                    sl.cur_tok = sl.req->prompt_ids[sl.prompt_cursor];
-                    sl.pos += 1;
+                double dsec = 0.0;
+                if (!eng->decode_step_batch(B, slot_base, cur_t, p1_t, p2_t, pos_t, top_ids, top_logits, &dsec)) {
+                    for (int b = 0; b < B; b++) {
+                        if (slots[slot_base + b].busy && !slots[slot_base + b].in_chunk_prefill) {
+                            finish_slot(slots[slot_base + b], "error", true, "TPU decode step failed");
+                        }
+                    }
                     continue;
                 }
+                decode_step_seq++;
 
-                int32_t next_tok = Qwen4TpuEngine::sample_topk(
-                    top_ids.data() + (size_t)b * K,
-                    top_logits.data() + (size_t)b * K,
-                    K, sl.req->temperature, sl.req->top_p, sl.req->top_k, sl.req->rng);
-                if (sl.gen_count == 0) {
-                    total_prompt_tokens.fetch_add((uint64_t)sl.prompt_limit);
-                    sl.req->first_tok_sec = now_sec();
-                    sl.req->prefill_sec = sl.req->first_tok_sec - sl.step_pf_start;
-                    sl.prompt_cursor = sl.prompt_limit;
-                    record_ttft((sl.req->first_tok_sec - sl.req->submit_sec) * 1000.0);
+                for (int b = 0; b < B; b++) {
+                    ActiveSlot &sl = slots[slot_base + b];
+                    if (!sl.busy || sl.in_chunk_prefill) continue;
+                    bool cancelled = false;
+                    {
+                        std::lock_guard<std::mutex> lk(sl.req->mu);
+                        cancelled = sl.req->cancelled;
+                    }
+                    if (cancelled) { finish_slot(sl, "stop"); continue; }
+
+                    if (sl.gen_count == 0 && sl.prompt_cursor + 1 < sl.prompt_limit) {
+                        /* Advance teacher-forced batched prompt token */
+                        sl.prompt_cursor += 1;
+                        sl.prev2 = sl.prev1;
+                        sl.prev1 = sl.cur_tok;
+                        sl.cur_tok = sl.req->prompt_ids[sl.prompt_cursor];
+                        sl.pos += 1;
+                        continue;
+                    }
+
+                    int32_t next_tok = 0;
+                    if (sl.forced_head < sl.forced_len) {
+                        next_tok = sl.forced_q[sl.forced_head++];
+                        if (next_tok == QWEN4_TOK_THINK_CLOSE) sl.in_think = false;
+                    } else {
+                        next_tok = Qwen4TpuEngine::sample_topk(
+                            top_ids.data() + (size_t)b * K,
+                            top_logits.data() + (size_t)b * K,
+                            K, sl.req->temperature, sl.req->top_p, sl.req->top_k, sl.req->rng);
+                        if (next_tok == QWEN4_TOK_THINK_CLOSE) {
+                            sl.in_think = false;
+                        } else if (next_tok == QWEN4_TOK_THINK_OPEN) {
+                            sl.in_think = true;
+                        } else if (sl.in_think) {
+                            if (!sl.think_close_forced && sl.req->think_budget > 0 && sl.gen_count > 0) {
+                                int close_n = (int)eng->think_close_seq.size();
+                                int ctx_rem = (int)eng->cfg.max_ctx - 1 - sl.prompt_limit;
+                                int eff_budget = (int)tpu_q4_effective_think_budget(
+                                    sl.req->think_budget, sl.req->max_tokens, ctx_rem, close_n);
+                                if (eff_budget > 0 && sl.think_tokens >= eff_budget) {
+                                    sl.think_close_forced = true;
+                                    sl.req->think_budget_triggered = true;
+                                    total_think_budget_hits.fetch_add(1);
+                                    sl.forced_len = 0;
+                                    for (int32_t ft : eng->think_close_seq) {
+                                        if (sl.forced_len < 16) sl.forced_q[sl.forced_len++] = ft;
+                                    }
+                                    sl.forced_head = 0;
+                                    if (sl.forced_len >= 2 && sl.cur_tok == sl.forced_q[0] && sl.forced_q[1] == QWEN4_TOK_THINK_CLOSE) {
+                                        sl.forced_head = 1;
+                                    }
+                                    next_tok = sl.forced_q[sl.forced_head++];
+                                    if (next_tok == QWEN4_TOK_THINK_CLOSE) sl.in_think = false;
+                                }
+                            }
+                            if (sl.in_think && !sl.think_close_forced) {
+                                sl.think_tokens += 1;
+                            }
+                        }
+                    }
+
+                    if (sl.gen_count == 0) {
+                        total_prompt_tokens.fetch_add((uint64_t)sl.prompt_limit);
+                        sl.req->first_tok_sec = now_sec();
+                        sl.req->prefill_sec = sl.req->first_tok_sec - sl.step_pf_start;
+                        sl.prompt_cursor = sl.prompt_limit;
+                        record_ttft((sl.req->first_tok_sec - sl.req->submit_sec) * 1000.0);
+                    }
+                    sl.prev2 = sl.prev1;
+                    sl.prev1 = sl.cur_tok;
+                    sl.cur_tok = next_tok;
+                    sl.pos += 1;
+                    sl.gen_count += 1;
+
+                    bool is_stop = (qwen4_tokenizer_is_stop(&eng->tok, next_tok) != 0);
+                    {
+                        std::lock_guard<std::mutex> lk(sl.req->mu);
+                        sl.req->out_tokens.push_back(next_tok);
+                    }
+                    sl.req->cv.notify_one();
+
+                    if (is_stop) finish_slot(sl, "stop");
+                    else if (sl.gen_count >= sl.req->max_tokens || sl.pos >= (int32_t)eng->cfg.max_ctx - 1) {
+                        finish_slot(sl, "length");
+                    }
                 }
-                sl.prev2 = sl.prev1;
-                sl.prev1 = sl.cur_tok;
-                sl.cur_tok = next_tok;
-                sl.pos += 1;
-                sl.gen_count += 1;
+            }
 
-                bool is_stop = (qwen4_tokenizer_is_stop(&eng->tok, next_tok) != 0);
+            /* 2. Advance interleaved chunked prefill (Part B adaptive schedule:
+                  cnt_act == 0: up to 4 chunks of T=128;
+                  1 <= cnt_act <= 4: 1 chunk of T=64 per decode step;
+                  cnt_act >= 5: 1 chunk of T=32 every 2nd decode step -> P99 ITL < 35 ms!) */
+            if (chunk_pf_slot >= 0 && slots[chunk_pf_slot].busy && slots[chunk_pf_slot].in_chunk_prefill) {
+                ActiveSlot &psl = slots[chunk_pf_slot];
+                bool canc = false;
                 {
-                    std::lock_guard<std::mutex> lk(sl.req->mu);
-                    sl.req->out_tokens.push_back(next_tok);
+                    std::lock_guard<std::mutex> lk(psl.req->mu);
+                    canc = psl.req->cancelled;
                 }
-                sl.req->cv.notify_one();
-
-                if (is_stop) finish_slot(sl, "stop");
-                else if (sl.gen_count >= sl.req->max_tokens || sl.pos >= (int32_t)eng->cfg.max_ctx - 1) {
-                    finish_slot(sl, "length");
+                if (canc) {
+                    finish_slot(psl, "stop");
+                } else {
+                    int short_t = (eng->exe_prefill_short != nullptr) ? eng->cli.short_prefill_chunk : 0;
+                    int long_t = (eng->exe_prefill_long != nullptr) ? eng->cli.long_prefill_chunk : 0;
+                    coax_t_TpuQ4PrefillPace pace = tpu_q4_prefill_pacing(
+                        cnt_act, (int64_t)(decode_step_seq & 1ULL),
+                        short_t, (int)eng->cfg.prefill_chunk, long_t);
+                    int chunks_this_turn = (int)pace.chunks_this_step;
+                    int max_T_allow = (int)pace.max_chunk_tokens;
+                    for (int ci = 0; ci < chunks_this_turn && psl.prompt_cursor < psl.prompt_limit; ci++) {
+                        double t_c0 = now_sec();
+                        int vlen = 0;
+                        if (!eng->execute_prefill_chunk(
+                                chunk_pf_slot, psl.req->prompt_ids.data(), psl.all_ple.data(),
+                                psl.prompt_cursor, psl.prompt_limit, max_T_allow, vlen,
+                                &top_ids, &top_logits)) {
+                            finish_slot(psl, "error", true, "TPU chunked prefill failed");
+                            break;
+                        }
+                        psl.step_pf_accum_sec += (now_sec() - t_c0);
+                        psl.prompt_cursor += vlen;
+                        if (psl.prompt_cursor >= psl.prompt_limit) {
+                            int32_t tok1 = Qwen4TpuEngine::sample_topk(
+                                top_ids.data(), top_logits.data(), K,
+                                psl.req->temperature, psl.req->top_p, psl.req->top_k, psl.req->rng);
+                            std::shared_ptr<InferRequest> r_done = psl.req;
+                            int plen_done = psl.prompt_limit;
+                            double pf_tot = psl.step_pf_accum_sec;
+                            activate_decoded_first_token(psl, r_done, plen_done, tok1, pf_tot, n_active, true);
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1994,6 +2255,23 @@ static std::string unquote_json_str(const std::string &raw) {
     return out;
 }
 
+static bool is_sock_disconnected(int fd) {
+    if (fd < 0) return false;
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLHUP | POLLERR;
+    int r = poll(&pfd, 1, 0);
+    if (r <= 0) return false;
+    if (pfd.revents & (POLLERR | POLLNVAL | POLLHUP)) return true;
+    if (pfd.revents & POLLIN) {
+        char c = 0;
+        ssize_t n = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return true;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
+    }
+    return false;
+}
+
 static bool send_all(int fd, const char *data, size_t len) {
     size_t off = 0;
     while (off < len) {
@@ -2073,15 +2351,15 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
     if (method == "GET" && path == "/health") {
         int64_t hu = 0, hl = 0;
         (void)pt_device_memory_stats(0, &hu, &hl);
-        char jbuf[1408];
+        char jbuf[1600];
         snprintf(jbuf, sizeof(jbuf),
             "{\"status\":\"ok\",\"engine\":\"psionic-qwen4-tpu-serve\",\"zero_python\":true,"
             "\"model\":\"%s\",\"lora\":\"%s\",\"lora_fused_pairs\":%d,\"lora_scale\":%.6f,"
             "\"devices\":%zu,\"device_kind\":\"%s\",\"max_slots\":%d,\"max_ctx\":%d,"
-            "\"moe_int8\":%s,\"tp_attn\":%s,\"kv_tile\":%d,"
+            "\"moe_int8\":%s,\"tp_attn\":%s,\"kv_tile\":%d,\"think_budget\":%d,"
             "\"active_slots\":%d,\"queued_requests\":%d,\"ttft_p95_ms\":%.2f,"
             "\"hbm_used_gib\":%.3f,\"hbm_limit_gib\":%.3f,"
-            "\"requests_completed\":%llu,\"total_prompt_tokens\":%llu,\"total_output_tokens\":%llu}",
+            "\"requests_completed\":%llu,\"total_prompt_tokens\":%llu,\"total_output_tokens\":%llu,\"think_budget_hits\":%llu}",
             json_escape(rt->eng->cli.served_model_name.c_str(), rt->eng->cli.served_model_name.size()).c_str(),
             json_escape(rt->eng->lora.path.c_str(), rt->eng->lora.path.size()).c_str(),
             rt->eng->fused_lora_count, rt->eng->lora.scale,
@@ -2089,12 +2367,13 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
             (int)rt->eng->cfg.max_slots, (int)rt->eng->cfg.max_ctx,
             rt->eng->cfg.moe_int8 ? "true" : "false",
             rt->eng->cfg.tp_attn ? "true" : "false",
-            (int)rt->eng->cfg.kv_tile,
+            (int)rt->eng->cfg.kv_tile, rt->eng->cli.think_budget,
             rt->active_slot_count.load(), rt->queued_req_count.load(), rt->ttft_p95_ms(),
             (double)hu / 1073741824.0, (double)hl / 1073741824.0,
             (unsigned long long)rt->total_requests.load(),
             (unsigned long long)rt->total_prompt_tokens.load(),
-            (unsigned long long)rt->total_output_tokens.load());
+            (unsigned long long)rt->total_output_tokens.load(),
+            (unsigned long long)rt->total_think_budget_hits.load());
         send_http_json(cfd, 200, "OK", jbuf);
         ::close(cfd);
         return;
@@ -2152,6 +2431,10 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
         if (json_find_top_field(body, "top_p", val)) top_p = strtod(val.c_str(), nullptr);
         int top_k = 64;
         if (json_find_top_field(body, "top_k", val)) top_k = atoi(val.c_str());
+        int req_think_budget = -1;
+        if (json_find_top_field(body, "think_budget", val)) req_think_budget = atoi(val.c_str());
+        else if (json_find_top_field(body, "thinking_budget_tokens", val)) req_think_budget = atoi(val.c_str());
+        else if (json_find_top_field(body, "max_thinking_tokens", val)) req_think_budget = atoi(val.c_str());
 
         Qwen4ChatOptions copts = qwen4_chat_options_default();
         std::string effort_str;
@@ -2198,6 +2481,13 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
         req->prompt_ids.assign(ids_raw, ids_raw + ids_len);
         free(ids_raw);
         req->max_tokens = std::min(max_tokens, (int)rt->eng->cfg.max_ctx - (int)ids_len - 1);
+        int eff_tb = rt->eng->cli.think_budget;
+        if (eff_code == QWEN4_EFFORT_LOW && rt->eng->cli.think_budget_low > 0) eff_tb = rt->eng->cli.think_budget_low;
+        else if (eff_code == 4 /* Q4_EFFORT_MEDIUM */ && rt->eng->cli.think_budget_med > 0) eff_tb = rt->eng->cli.think_budget_med;
+        else if ((eff_code == QWEN4_EFFORT_HIGH || eff_code == QWEN4_EFFORT_XHIGH) && rt->eng->cli.think_budget_high > 0) eff_tb = rt->eng->cli.think_budget_high;
+        if (req_think_budget >= 0) eff_tb = req_think_budget;
+        if (eff_code == QWEN4_EFFORT_OFF) eff_tb = 0;
+        req->think_budget = std::max(0, eff_tb);
         req->temperature = temperature;
         req->top_p = top_p;
         req->top_k = top_k;
@@ -2280,12 +2570,23 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
             bool done = false;
             {
                 std::unique_lock<std::mutex> lk(req->mu);
-                req->cv.wait(lk, [&]() { return !req->out_tokens.empty() || req->finished; });
+                req->cv.wait_for(lk, std::chrono::milliseconds(15), [&]() { return !req->out_tokens.empty() || req->finished; });
+                if (!req->finished && req->out_tokens.empty() && is_sock_disconnected(cfd)) {
+                    req->cancelled = true;
+                    client_ok = false;
+                    break;
+                }
                 while (!req->out_tokens.empty()) {
                     batch_toks.push_back(req->out_tokens.front());
                     req->out_tokens.pop_front();
                 }
                 done = req->finished;
+            }
+            if (!done && !batch_toks.empty() && !stream && is_sock_disconnected(cfd)) {
+                std::lock_guard<std::mutex> lk(req->mu);
+                req->cancelled = true;
+                client_ok = false;
+                break;
             }
             for (int32_t tid : batch_toks) {
                 out_tok_count++;
@@ -2319,18 +2620,19 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
         double pf_tps = (req->prefill_sec > 1e-6) ? (double)req->prompt_ids.size() / req->prefill_sec : 0.0;
 
         if (stream && client_ok) {
-            char endbuf[512];
+            char endbuf[640];
             snprintf(endbuf, sizeof(endbuf),
                 "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%lld,\"model\":\"%s\","
                 "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
                 "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu},"
-                "\"psionic_metrics\":{\"ttft_ms\":%.2f,\"prefill_tok_s\":%.1f,\"decode_tok_s\":%.1f,\"peak_batch\":%d}}\n\n"
+                "\"psionic_metrics\":{\"ttft_ms\":%.2f,\"prefill_tok_s\":%.1f,\"decode_tok_s\":%.1f,\"peak_batch\":%d,\"think_tokens\":%d,\"think_budget_triggered\":%s}}\n\n"
                 "data: [DONE]\n\n",
                 req->req_id.c_str(), created, model_esc.c_str(), fin.c_str(),
                 req->prompt_ids.size(), out_tok_count, req->prompt_ids.size() + (size_t)out_tok_count,
-                ttft_ms, pf_tps, dec_tps, req->peak_batch);
+                ttft_ms, pf_tps, dec_tps, req->peak_batch, req->think_tokens,
+                req->think_budget_triggered ? "true" : "false");
             send_all(cfd, endbuf, strlen(endbuf));
-        } else if (!stream) {
+        } else if (!stream && client_ok) {
             if (req->failed) {
                 send_http_json(cfd, 500, "Internal Server Error",
                     "{\"error\":{\"message\":\"" + json_escape(req->error_msg.c_str(), req->error_msg.size()) + "\"}}");
@@ -2351,12 +2653,13 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
                     msg_json += "]";
                 }
                 msg_json += "}";
-                char metrics_buf[512];
+                char metrics_buf[640];
                 snprintf(metrics_buf, sizeof(metrics_buf),
                     "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu},"
-                    "\"psionic_metrics\":{\"ttft_ms\":%.2f,\"prefill_tok_s\":%.1f,\"decode_tok_s\":%.1f,\"peak_batch\":%d}}",
+                    "\"psionic_metrics\":{\"ttft_ms\":%.2f,\"prefill_tok_s\":%.1f,\"decode_tok_s\":%.1f,\"peak_batch\":%d,\"think_tokens\":%d,\"think_budget_triggered\":%s}}",
                     req->prompt_ids.size(), out_tok_count, req->prompt_ids.size() + (size_t)out_tok_count,
-                    ttft_ms, pf_tps, dec_tps, req->peak_batch);
+                    ttft_ms, pf_tps, dec_tps, req->peak_batch, req->think_tokens,
+                    req->think_budget_triggered ? "true" : "false");
                 std::string full_resp = "{\"id\":\"" + req->req_id +
                     "\",\"object\":\"chat.completion\",\"created\":" + std::to_string(created) +
                     ",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"message\":" +
@@ -2488,8 +2791,13 @@ static void print_usage() {
         "  --max-slots N          Resident concurrent batch slots 1..128 (default: 32)\n"
         "  --prefill-chunk N      Standard prefill chunk length (default: 64)\n"
         "  --short-prefill-chunk N Short prefill bucket length, 0=off (default: 32)\n"
+        "  --long-prefill-chunk N Long prefill bucket length, 0=off (default: 128)\n"
         "  --batched-prefill-max N Max prompt tokens for unified batched step-prefill, 0=off (default: 48)\n"
         "  --max-ctx N            QSA KV cache capacity per slot (default: 4096)\n"
+        "  --think-budget N       Default max <think> tokens before graceful \\n</think>\\n\\n, 0=off (default: 0)\n"
+        "  --think-budget-low N   Effort=low <think> token cap override (default: 0)\n"
+        "  --think-budget-med N   Effort=medium <think> token cap override (default: 0)\n"
+        "  --think-budget-high N  Effort=high/xhigh <think> token cap override (default: 0)\n"
         "  --moe-int8 / --no-moe-int8 Symmetric INT8 MoE weights + per-row f32 scales (default: on)\n"
         "  --moe-dense-min-n N    Vectorized 3D MoE GEMM threshold N, 0=off (default: 24)\n"
         "  --tp-attn / --no-tp-attn TP=8 head-sharded GDN + QSA weights & state (default: on)\n"
@@ -2522,8 +2830,13 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--max-slots") == 0) cli.max_slots = atoi(need("--max-slots"));
         else if (strcmp(argv[i], "--prefill-chunk") == 0) cli.prefill_chunk = atoi(need("--prefill-chunk"));
         else if (strcmp(argv[i], "--short-prefill-chunk") == 0) cli.short_prefill_chunk = atoi(need("--short-prefill-chunk"));
+        else if (strcmp(argv[i], "--long-prefill-chunk") == 0) cli.long_prefill_chunk = atoi(need("--long-prefill-chunk"));
         else if (strcmp(argv[i], "--batched-prefill-max") == 0) cli.batched_prefill_max_toks = atoi(need("--batched-prefill-max"));
         else if (strcmp(argv[i], "--max-ctx") == 0) cli.max_ctx = atoi(need("--max-ctx"));
+        else if (strcmp(argv[i], "--think-budget") == 0) cli.think_budget = atoi(need("--think-budget"));
+        else if (strcmp(argv[i], "--think-budget-low") == 0) cli.think_budget_low = atoi(need("--think-budget-low"));
+        else if (strcmp(argv[i], "--think-budget-med") == 0) cli.think_budget_med = atoi(need("--think-budget-med"));
+        else if (strcmp(argv[i], "--think-budget-high") == 0) cli.think_budget_high = atoi(need("--think-budget-high"));
         else if (strcmp(argv[i], "--moe-int8") == 0) cli.moe_int8 = true;
         else if (strcmp(argv[i], "--no-moe-int8") == 0) cli.moe_int8 = false;
         else if (strcmp(argv[i], "--moe-dense-min-n") == 0) cli.moe_dense_min_n = atoi(need("--moe-dense-min-n"));
