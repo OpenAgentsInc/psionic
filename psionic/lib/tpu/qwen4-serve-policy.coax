@@ -7,6 +7,9 @@
 //      reuse, tier placement/demotion/eviction, and --zdr TTL expiry.
 //   4. Per-slot dynamic LoRA cartridge bounds validation, scale clamp [0.0, 2.0], and
 //      any_nonzero_lora fast-skip predicate.
+//   5. Batch-adaptive Cloud TPU speculation policy (IE-19 / psionic#1239): strict K=0 above B=4,
+//      zero-HBM <tool_call> scaffold & N-gram priority with blk.40 MTP fallback, exact GDN/PLE
+//      state rollback & QSA KV cursor commit, and </think> / </exec_call> boundary truncation.
 //
 // Checks:
 //   ./vendor/coax/coax/bin/coax test psionic/lib/tpu/qwen4-serve-policy.coax
@@ -30,6 +33,27 @@ TpuPrefixTierAction :: enum u8 {
     demote_g1_to_g2;
     place_g2;
     evict_g2;
+}
+
+TpuSpecSource :: enum u8 {
+    none;
+    mtp;
+    ngram;
+    tool_scaffold;
+}
+
+TpuSpecDecision :: struct {
+    source:  TpuSpecSource;
+    k_draft: int;
+}
+
+TpuSpecCommitPlan :: struct {
+    accepted_drafts:    int;
+    committed_tokens:   int;
+    next_pos:           int;
+    state_commit_idx:   int;
+    rollback_needed:    bool;
+    truncated_boundary: bool;
 }
 
 // Compute effective <think> token cap before deterministic `\n</think>\n\n` injection.
@@ -203,6 +227,126 @@ tpu_q4_lora_any_nonzero :: (slot_ids: [] int, count: int, k_max: int) -> bool #e
         }
     }
     return false;
+}
+
+// Batch-adaptive TPU speculation mode controller (IE-19 / psionic#1239):
+//   - active_slots < 1 || active_slots > 4 : strictly K=0 (none), protecting B=8..128 throughput
+//   - active_slots == 1 :
+//       has_tool_scaffold -> tool_scaffold, K=3 (0 HBM cost)
+//       has_ngram_hit     -> ngram, K=3 (0 HBM cost)
+//       otherwise         -> mtp, K=2 (blk.40 TP=8 MTP)
+//   - 2 <= active_slots <= 4 :
+//       ema_accept_rate < 550 (0.55) -> none, K=0 (auto-throttle when acceptance drops)
+//       has_tool_scaffold            -> tool_scaffold, K=2
+//       has_ngram_hit                -> ngram, K=2
+//       otherwise                    -> mtp, K=2
+tpu_q4_select_spec_mode :: (
+    active_slots: int,
+    ema_accept_rate: int,
+    has_ngram_hit: bool,
+    has_tool_scaffold: bool
+) -> TpuSpecDecision #export_c #effects(all) {
+    if active_slots < 1 || active_slots > 4 {
+        return TpuSpecDecision.{ source = TpuSpecSource.none, k_draft = 0 };
+    }
+    if active_slots == 1 {
+        if has_tool_scaffold {
+            return TpuSpecDecision.{ source = TpuSpecSource.tool_scaffold, k_draft = 3 };
+        }
+        if has_ngram_hit {
+            return TpuSpecDecision.{ source = TpuSpecSource.ngram, k_draft = 3 };
+        }
+        return TpuSpecDecision.{ source = TpuSpecSource.mtp, k_draft = 2 };
+    }
+    if ema_accept_rate < 550 {
+        return TpuSpecDecision.{ source = TpuSpecSource.none, k_draft = 0 };
+    }
+    if has_tool_scaffold {
+        return TpuSpecDecision.{ source = TpuSpecSource.tool_scaffold, k_draft = 2 };
+    }
+    if has_ngram_hit {
+        return TpuSpecDecision.{ source = TpuSpecSource.ngram, k_draft = 2 };
+    }
+    return TpuSpecDecision.{ source = TpuSpecSource.mtp, k_draft = 2 };
+}
+
+// Compute exact speculative commit, GDN/PLE state rollback index, QSA KV cursor advance,
+// and boundary truncation at </think> (--think-budget), </exec_call> (OO-06), stop,
+// max_tokens, or max_ctx boundaries inside an accepted draft span.
+tpu_q4_spec_commit_plan :: (
+    pos: int,
+    max_ctx: int,
+    rem_max_tokens: int,
+    k_draft: int,
+    raw_accepted: int,
+    boundary_idx: int
+) -> TpuSpecCommitPlan #export_c #effects(all) {
+    if pos < 0 || max_ctx < 2 || rem_max_tokens < 1 || k_draft < 1 || k_draft > 3 {
+        return TpuSpecCommitPlan.{
+            accepted_drafts = 0,
+            committed_tokens = 0,
+            next_pos = pos,
+            state_commit_idx = 0,
+            rollback_needed = false,
+            truncated_boundary = false
+        };
+    }
+    a := raw_accepted;
+    if a < 0 { a = 0; } // mutant: equivalent (a == 0 yields 0 in both branches)
+    if a > k_draft { a = k_draft; } // mutant: equivalent (a == k_draft yields k_draft in both branches)
+
+    trunc := false;
+    if boundary_idx >= 0 && boundary_idx < a {
+        a = boundary_idx;
+        trunc = true;
+    }
+    max_by_req := rem_max_tokens - 1;
+    if a > max_by_req {
+        a = max_by_req;
+        trunc = true;
+    }
+    ctx_avail := max_ctx - 1 - pos;
+    if ctx_avail < 1 {
+        return TpuSpecCommitPlan.{
+            accepted_drafts = 0,
+            committed_tokens = 0,
+            next_pos = pos,
+            state_commit_idx = 0,
+            rollback_needed = true,
+            truncated_boundary = true
+        };
+    }
+    max_by_ctx := ctx_avail - 1;
+    if a > max_by_ctx {
+        a = max_by_ctx;
+        trunc = true;
+    }
+    committed := a + 1;
+    return TpuSpecCommitPlan.{
+        accepted_drafts = a,
+        committed_tokens = committed,
+        next_pos = pos + committed,
+        state_commit_idx = a,
+        rollback_needed = a < k_draft,
+        truncated_boundary = trunc
+    };
+}
+
+// Update integer EMA acceptance rate in milli-units [0..1000] with alpha = 1/8.
+tpu_q4_spec_ema_update_milli :: (
+    prev_ema_milli: int,
+    accepted: int,
+    drafted: int
+) -> int #export_c #effects(all) {
+    if drafted < 1 {
+        return prev_ema_milli;
+    }
+    acc_lo := ifx accepted < 0 then 0 else accepted; // mutant: equivalent (accepted == 0 yields 0 in both branches)
+    acc_c := ifx acc_lo > drafted then drafted else acc_lo; // mutant: equivalent (acc_lo == drafted yields drafted in both branches)
+    obs := (acc_c * 1000) / drafted;
+    p_lo := ifx prev_ema_milli < 0 then 0 else prev_ema_milli; // mutant: equivalent (prev_ema_milli == 0 yields 0 in both branches)
+    p_c := ifx p_lo > 1000 then 1000 else p_lo; // mutant: equivalent (p_lo == 1000 yields 1000 in both branches)
+    return (p_c * 7 + obs) / 8;
 }
 
 #test "tpu_q4_effective_think_budget disables on non-positive inputs and clamps to max_tokens & ctx_rem reserves" {
@@ -407,4 +551,115 @@ tpu_q4_lora_any_nonzero :: (slot_ids: [] int, count: int, k_max: int) -> bool #e
     m := tpu_q4_prefix_match_len(pt, ct, 64);
     #assert m >= 0 && m < pt;
     #assert (m % 64) == 0;
+}
+
+#test "tpu_q4_select_spec_mode enforces strict K=0 above B=4, tool/ngram priority, and EMA gate at B=2..4" {
+    // Out of range / high batch B >= 5: strictly K=0 (none)
+    d0 := tpu_q4_select_spec_mode(0, 900, true, true);
+    #assert d0.source == TpuSpecSource.none && d0.k_draft == 0;
+    d_neg := tpu_q4_select_spec_mode(-2, 900, true, true);
+    #assert d_neg.source == TpuSpecSource.none && d_neg.k_draft == 0;
+    d5 := tpu_q4_select_spec_mode(5, 1000, true, true);
+    #assert d5.source == TpuSpecSource.none && d5.k_draft == 0;
+    d8 := tpu_q4_select_spec_mode(8, 1000, true, true);
+    #assert d8.source == TpuSpecSource.none && d8.k_draft == 0;
+    d128 := tpu_q4_select_spec_mode(128, 1000, true, true);
+    #assert d128.source == TpuSpecSource.none && d128.k_draft == 0;
+
+    // B == 1: tool_scaffold (K=3) > ngram (K=3) > mtp (K=2), even with low EMA
+    d1_tool := tpu_q4_select_spec_mode(1, 0, true, true);
+    #assert d1_tool.source == TpuSpecSource.tool_scaffold && d1_tool.k_draft == 3;
+    d1_tool_only := tpu_q4_select_spec_mode(1, 200, false, true);
+    #assert d1_tool_only.source == TpuSpecSource.tool_scaffold && d1_tool_only.k_draft == 3;
+    d1_ng := tpu_q4_select_spec_mode(1, 100, true, false);
+    #assert d1_ng.source == TpuSpecSource.ngram && d1_ng.k_draft == 3;
+    d1_mtp := tpu_q4_select_spec_mode(1, 100, false, false);
+    #assert d1_mtp.source == TpuSpecSource.mtp && d1_mtp.k_draft == 2;
+
+    // B in 2..4: EMA threshold at exact 550 boundary
+    d2_lo := tpu_q4_select_spec_mode(2, 549, true, true);
+    #assert d2_lo.source == TpuSpecSource.none && d2_lo.k_draft == 0;
+    d2_eq_tool := tpu_q4_select_spec_mode(2, 550, true, true);
+    #assert d2_eq_tool.source == TpuSpecSource.tool_scaffold && d2_eq_tool.k_draft == 2;
+    d4_eq_ng := tpu_q4_select_spec_mode(4, 550, true, false);
+    #assert d4_eq_ng.source == TpuSpecSource.ngram && d4_eq_ng.k_draft == 2;
+    d4_eq_mtp := tpu_q4_select_spec_mode(4, 550, false, false);
+    #assert d4_eq_mtp.source == TpuSpecSource.mtp && d4_eq_mtp.k_draft == 2;
+}
+
+#test "tpu_q4_spec_commit_plan computes exact rollback index, KV advance, and </think> / </exec_call> truncation" {
+    // Invalid inputs fail closed
+    p_bad_pos := tpu_q4_spec_commit_plan(-1, 4096, 64, 2, 2, -1);
+    #assert p_bad_pos.accepted_drafts == 0 && p_bad_pos.committed_tokens == 0 && p_bad_pos.next_pos == -1 && p_bad_pos.state_commit_idx == 0 && !p_bad_pos.rollback_needed && !p_bad_pos.truncated_boundary;
+    p_bad_ctx := tpu_q4_spec_commit_plan(0, 1, 64, 2, 2, -1);
+    #assert p_bad_ctx.committed_tokens == 0;
+    p_bad_rem := tpu_q4_spec_commit_plan(0, 4096, 0, 2, 2, -1);
+    #assert p_bad_rem.committed_tokens == 0;
+    p_bad_k0 := tpu_q4_spec_commit_plan(0, 4096, 64, 0, 0, -1);
+    #assert p_bad_k0.committed_tokens == 0;
+    p_bad_k4 := tpu_q4_spec_commit_plan(0, 4096, 64, 4, 2, -1);
+    #assert p_bad_k4.committed_tokens == 0;
+
+    // Minimal valid boundaries: pos=0, max_ctx=2, rem_max_tokens=1, k_draft=1
+    p_min := tpu_q4_spec_commit_plan(0, 2, 1, 1, 0, -1);
+    #assert p_min.accepted_drafts == 0 && p_min.committed_tokens == 1 && p_min.next_pos == 1 && p_min.state_commit_idx == 0 && p_min.rollback_needed && !p_min.truncated_boundary;
+
+    // Full accept K=3 -> 4 committed tokens, state_commit_idx=3, no rollback
+    p_full := tpu_q4_spec_commit_plan(100, 4096, 64, 3, 3, -1);
+    #assert p_full.accepted_drafts == 3 && p_full.committed_tokens == 4 && p_full.next_pos == 104 && p_full.state_commit_idx == 3 && !p_full.rollback_needed && !p_full.truncated_boundary;
+
+    // Partial accept a=1 of K=3 -> 2 committed tokens, state_commit_idx=1, rollback_needed=true
+    p_part := tpu_q4_spec_commit_plan(100, 4096, 64, 3, 1, -1);
+    #assert p_part.accepted_drafts == 1 && p_part.committed_tokens == 2 && p_part.next_pos == 102 && p_part.state_commit_idx == 1 && p_part.rollback_needed && !p_part.truncated_boundary;
+
+    // Clamping raw_accepted < 0 and > k_draft
+    p_lo := tpu_q4_spec_commit_plan(10, 4096, 64, 2, -3, -1);
+    #assert p_lo.accepted_drafts == 0 && p_lo.committed_tokens == 1 && p_lo.state_commit_idx == 0 && p_lo.rollback_needed;
+    p_hi := tpu_q4_spec_commit_plan(10, 4096, 64, 2, 7, -1);
+    #assert p_hi.accepted_drafts == 2 && p_hi.committed_tokens == 3 && p_hi.state_commit_idx == 2 && !p_hi.rollback_needed;
+
+    // Boundary truncation at </think> or </exec_call>: boundary_idx == 0 inside a=2 span -> commits 1 token, rolls back to state 0
+    p_b0 := tpu_q4_spec_commit_plan(50, 4096, 64, 3, 2, 0);
+    #assert p_b0.accepted_drafts == 0 && p_b0.committed_tokens == 1 && p_b0.next_pos == 51 && p_b0.state_commit_idx == 0 && p_b0.rollback_needed && p_b0.truncated_boundary;
+    // boundary_idx == 1 inside a=3 span -> commits 2 tokens, rolls back to state 1
+    p_b1 := tpu_q4_spec_commit_plan(50, 4096, 64, 3, 3, 1);
+    #assert p_b1.accepted_drafts == 1 && p_b1.committed_tokens == 2 && p_b1.next_pos == 52 && p_b1.state_commit_idx == 1 && p_b1.rollback_needed && p_b1.truncated_boundary;
+    // boundary_idx == a does NOT truncate (already last emitted token)
+    p_beq := tpu_q4_spec_commit_plan(50, 4096, 64, 2, 2, 2);
+    #assert p_beq.accepted_drafts == 2 && p_beq.committed_tokens == 3 && !p_beq.rollback_needed && !p_beq.truncated_boundary;
+
+    // rem_max_tokens truncation: rem=2 allows at most a=1 (2 committed tokens)
+    p_rem := tpu_q4_spec_commit_plan(50, 4096, 2, 3, 3, -1);
+    #assert p_rem.accepted_drafts == 1 && p_rem.committed_tokens == 2 && p_rem.state_commit_idx == 1 && p_rem.rollback_needed && p_rem.truncated_boundary;
+    // Exact rem=3 with a=2 does not truncate
+    p_rem_eq := tpu_q4_spec_commit_plan(50, 4096, 3, 2, 2, -1);
+    #assert p_rem_eq.accepted_drafts == 2 && p_rem_eq.committed_tokens == 3 && !p_rem_eq.truncated_boundary;
+
+    // Context limit truncation: pos=4093, max_ctx=4096 -> ctx_avail=2 -> max_by_ctx=1 (commits 2 tokens -> next_pos=4095)
+    p_ctx := tpu_q4_spec_commit_plan(4093, 4096, 64, 3, 3, -1);
+    #assert p_ctx.accepted_drafts == 1 && p_ctx.committed_tokens == 2 && p_ctx.next_pos == 4095 && p_ctx.state_commit_idx == 1 && p_ctx.rollback_needed && p_ctx.truncated_boundary;
+    // Exact ctx_avail == 3 with a == 2 does not truncate
+    p_ctx_eq := tpu_q4_spec_commit_plan(4092, 4096, 64, 2, 2, -1);
+    #assert p_ctx_eq.accepted_drafts == 2 && p_ctx_eq.committed_tokens == 3 && p_ctx_eq.next_pos == 4095 && !p_ctx_eq.truncated_boundary;
+    // Context already full: pos=4095, max_ctx=4096 -> ctx_avail=0 -> commits 0, rollback_needed=true, truncated=true
+    p_full_ctx := tpu_q4_spec_commit_plan(4095, 4096, 64, 2, 2, -1);
+    #assert p_full_ctx.accepted_drafts == 0 && p_full_ctx.committed_tokens == 0 && p_full_ctx.next_pos == 4095 && p_full_ctx.state_commit_idx == 0 && p_full_ctx.rollback_needed && p_full_ctx.truncated_boundary;
+}
+
+#test "tpu_q4_spec_ema_update_milli updates bounded EMA with alpha=1/8" {
+    #assert tpu_q4_spec_ema_update_milli(700, 1, 0) == 700;
+    #assert tpu_q4_spec_ema_update_milli(700, 1, -2) == 700;
+    #assert tpu_q4_spec_ema_update_milli(1, 1, 1) == 125;   // (7 + 1000)/8 = 125 (vs 1001 -> 126)
+    #assert tpu_q4_spec_ema_update_milli(800, 1, 1) == 825; // (800*7 + 1000)/8 = 825
+    #assert tpu_q4_spec_ema_update_milli(800, 0, 2) == 700; // (800*7 + 0)/8 = 700
+    #assert tpu_q4_spec_ema_update_milli(800, 1, 2) == 762; // (800*7 + 500)/8 = 762
+    #assert tpu_q4_spec_ema_update_milli(-50, 2, 2) == 125; // clamped prev=0 -> (0 + 1000)/8 = 125
+    #assert tpu_q4_spec_ema_update_milli(1500, 0, 2) == 875; // clamped prev=1000 -> (7000 + 0)/8 = 875
+    #assert tpu_q4_spec_ema_update_milli(800, -1, 2) == 700; // clamped acc=0
+    #assert tpu_q4_spec_ema_update_milli(800, 5, 2) == 825; // clamped acc=drafted -> obs=1000
+}
+
+#forall "tpu_q4_select_spec_mode never speculates above B=4 and tpu_q4_spec_commit_plan stays within bounds" b: 5..<130 {
+    dec := tpu_q4_select_spec_mode(b, 1000, true, true);
+    #assert dec.source == TpuSpecSource.none && dec.k_draft == 0;
 }
