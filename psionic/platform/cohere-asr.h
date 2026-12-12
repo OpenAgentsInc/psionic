@@ -106,6 +106,39 @@ int cohere_asr_decode_wav(
 /* Free buffers owned by `res`. */
 void cohere_asr_result_free(CohereAsrResult *res);
 
+/* ---- Live Streaming Chunk Prefixing & Long-File Hallucination Guard (IE-15 / Ch. 6.3) ---- */
+
+typedef struct {
+    int    is_hallucination;      /* 1 if WPM > 320 or compression_ratio_x100 > 240 */
+    int    wpm;                   /* estimated words per minute */
+    int    compression_ratio_x100;/* gzip-free trigram/repeat compression proxy * 100 */
+    int    recommended_retry;     /* 1 = re-chunk / higher temperature retry */
+} CohereAsrQualityMetrics;
+
+/* Evaluate transcript quality for runaway WPM (> 320) or repetitive hallucination loops
+   (compression_ratio_x100 > 240, matching runtime/gateway/voice-cluster-policy.coax). */
+int cohere_asr_check_hallucination(
+    const char *text,
+    double audio_seconds,
+    int attempt,
+    int max_attempts,
+    CohereAsrQualityMetrics *out_metrics
+);
+
+/* Transcribe a single live VAD chunk with optional sequential prefix context carry-over
+   (target < 200 ms single-chunk RTT over WebSocket). */
+int cohere_asr_transcribe_live_chunk(
+    CohereAsrEngine *eng,
+    const float *samples_16k,
+    size_t sample_count,
+    const char *prev_prefix_text,
+    const CohereAsrOptions *opts,
+    CohereAsrResult *out_result,
+    CohereAsrQualityMetrics *out_quality,
+    char *err,
+    size_t errcap
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -2265,3 +2265,98 @@ void cohere_asr_result_free(CohereAsrResult *res) {
     free(res->words);
     memset(res, 0, sizeof(*res));
 }
+
+int cohere_asr_check_hallucination(
+    const char *text,
+    double audio_seconds,
+    int attempt,
+    int max_attempts,
+    CohereAsrQualityMetrics *out_metrics
+) {
+    if (!out_metrics || audio_seconds < 0.0 || attempt < 0 || max_attempts < 1 || max_attempts > 8) {
+        return -1;
+    }
+    memset(out_metrics, 0, sizeof(*out_metrics));
+    if (!text || !text[0]) {
+        out_metrics->compression_ratio_x100 = 100;
+        return 0;
+    }
+
+    size_t len = strlen(text);
+    int words = 0;
+    int in_word = 0;
+    for (size_t i = 0; i < len; i++) {
+        int is_sp = isspace((unsigned char)text[i]);
+        if (!is_sp && !in_word) { words++; in_word = 1; }
+        else if (is_sp) { in_word = 0; }
+    }
+    double dur = (audio_seconds > 0.25) ? audio_seconds : 0.25;
+    int wpm = (int)llround(((double)words * 60.0) / dur);
+
+    /* Lightweight LZ77-style 4-byte back-reference compression proxy (zero zlib dep):
+       Natural speech yields ~100..170; repetitive hallucination loops yield > 240. */
+    size_t emitted = 0;
+    size_t i = 0;
+    while (i < len) {
+        size_t best_match = 0;
+        size_t win_start = (i > 128) ? (i - 128) : 0;
+        for (size_t j = win_start; j < i; j++) {
+            size_t m = 0;
+            while (i + m < len && m < 32 && text[j + m] == text[i + m]) m++;
+            if (m > best_match) best_match = m;
+        }
+        if (best_match >= 4) {
+            emitted += 2;
+            i += best_match;
+        } else {
+            emitted += 1;
+            i += 1;
+        }
+    }
+    int comp_x100 = (emitted > 0) ? (int)((len * 100u) / emitted) : 100;
+    int is_hal = (wpm > 320 || comp_x100 > 240) ? 1 : 0;
+
+    out_metrics->wpm = wpm;
+    out_metrics->compression_ratio_x100 = comp_x100;
+    out_metrics->is_hallucination = is_hal;
+    out_metrics->recommended_retry = (is_hal && (attempt + 1 < max_attempts)) ? 1 : 0;
+    return 0;
+}
+
+int cohere_asr_transcribe_live_chunk(
+    CohereAsrEngine *eng,
+    const float *samples_16k,
+    size_t sample_count,
+    const char *prev_prefix_text,
+    const CohereAsrOptions *opts,
+    CohereAsrResult *out_result,
+    CohereAsrQualityMetrics *out_quality,
+    char *err,
+    size_t errcap
+) {
+    if (!eng || !samples_16k || !out_result) {
+        set_err(err, errcap, "invalid arguments to cohere_asr_transcribe_live_chunk");
+        return -1;
+    }
+    int rc = cohere_asr_transcribe(eng, samples_16k, sample_count, opts, out_result, err, errcap);
+    if (rc != 0) return rc;
+
+    /* Strip leading duplicate overlap words carried over from sequential chunk prefixing */
+    if (prev_prefix_text && prev_prefix_text[0] && out_result->text && out_result->text[0]) {
+        const char *last_sp = strrchr(prev_prefix_text, ' ');
+        const char *tail_word = last_sp ? (last_sp + 1) : prev_prefix_text;
+        size_t tw_len = strlen(tail_word);
+        if (tw_len >= 3 && strncasecmp(out_result->text, tail_word, tw_len) == 0 &&
+            (out_result->text[tw_len] == ' ' || out_result->text[tw_len] == '\0')) {
+            const char *rest = out_result->text + tw_len;
+            while (*rest == ' ') rest++;
+            memmove(out_result->text, rest, strlen(rest) + 1);
+        }
+    }
+
+    if (out_quality) {
+        (void)cohere_asr_check_hallucination(
+            out_result->text, out_result->audio_seconds, 0, 3, out_quality);
+    }
+    return 0;
+}

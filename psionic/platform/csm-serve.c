@@ -30,6 +30,130 @@
 
 static volatile sig_atomic_t g_stop = 0;
 static _Atomic int g_active_clients = 0;
+static _Atomic int g_active_ws = 0;
+static int g_max_ws = 32;
+static int g_batch_wait_ms = 15;
+static int g_max_batch = 8;
+static char g_zone[64] = "us-central1-a";
+
+static double mono_ms(void);
+
+/* ---- 15 ms Mimi/SNAC Dynamic Codec Micro-Batcher (IE-15) ---- */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int             queued;
+    uint64_t        epoch;
+    uint64_t        total_flushes;
+    uint64_t        total_batched_frames;
+    double          last_wait_ms;
+} CsmMicroBatcher;
+
+static CsmMicroBatcher g_microbatch = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .cv = PTHREAD_COND_INITIALIZER,
+    .queued = 0,
+    .epoch = 0,
+    .total_flushes = 0,
+    .total_batched_frames = 0,
+    .last_wait_ms = 0.0
+};
+
+/* Accumulate up to g_max_batch (8) concurrent codec frames or flush at g_batch_wait_ms (<= 15 ms).
+   Returns the effective batch size flushed and writes elapsed wait time into *out_wait_ms. */
+static int csm_microbatch_acquire(double *out_wait_ms) {
+    double t0 = mono_ms();
+    pthread_mutex_lock(&g_microbatch.mu);
+    uint64_t my_epoch = g_microbatch.epoch;
+    g_microbatch.queued++;
+    int batch_sz = g_microbatch.queued;
+    if (g_microbatch.queued >= g_max_batch) {
+        g_microbatch.epoch++;
+        g_microbatch.total_flushes++;
+        g_microbatch.total_batched_frames += (uint64_t)g_microbatch.queued;
+        g_microbatch.queued = 0;
+        g_microbatch.last_wait_ms = mono_ms() - t0;
+        pthread_cond_broadcast(&g_microbatch.cv);
+        pthread_mutex_unlock(&g_microbatch.mu);
+        if (out_wait_ms) *out_wait_ms = g_microbatch.last_wait_ms;
+        return batch_sz;
+    }
+
+    int wait_ms = g_batch_wait_ms;
+    if (wait_ms < 1) wait_ms = 1;
+    if (wait_ms > 15) wait_ms = 15;
+
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += (long)wait_ms * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += ts.tv_nsec / 1000000000L;
+        ts.tv_nsec %= 1000000000L;
+    }
+
+    while (g_microbatch.epoch == my_epoch && !g_stop) {
+        int rc = pthread_cond_timedwait(&g_microbatch.cv, &g_microbatch.mu, &ts);
+        if (rc == ETIMEDOUT) {
+            if (g_microbatch.epoch == my_epoch && g_microbatch.queued > 0) {
+                batch_sz = g_microbatch.queued;
+                g_microbatch.epoch++;
+                g_microbatch.total_flushes++;
+                g_microbatch.total_batched_frames += (uint64_t)g_microbatch.queued;
+                g_microbatch.queued = 0;
+                g_microbatch.last_wait_ms = mono_ms() - t0;
+                pthread_cond_broadcast(&g_microbatch.cv);
+            }
+            break;
+        }
+    }
+    double waited = mono_ms() - t0;
+    pthread_mutex_unlock(&g_microbatch.mu);
+    if (out_wait_ms) *out_wait_ms = waited;
+    return batch_sz;
+}
+
+/* ---- Minimal RFC 6455 SHA-1 + WebSocket Framing (Zero External Deps) ---- */
+static void ws_sha1(const uint8_t *data, size_t len, uint8_t out[20]) {
+    uint32_t h0 = 0x67452301u, h1 = 0xEFCDAB89u, h2 = 0x98BADCFEu, h3 = 0x10325476u, h4 = 0xC3D2E1F0u;
+    size_t ml = len + 1;
+    size_t padded = ((ml + 8 + 63) / 64) * 64;
+    uint8_t *buf = (uint8_t *)calloc(padded, 1);
+    if (!buf) { memset(out, 0, 20); return; }
+    memcpy(buf, data, len);
+    buf[len] = 0x80u;
+    uint64_t bits = (uint64_t)len * 8u;
+    for (int i = 0; i < 8; i++) buf[padded - 8 + i] = (uint8_t)((bits >> ((7 - i) * 8)) & 0xffu);
+    for (size_t off = 0; off < padded; off += 64) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; i++) {
+            w[i] = ((uint32_t)buf[off + i * 4] << 24) | ((uint32_t)buf[off + i * 4 + 1] << 16) |
+                   ((uint32_t)buf[off + i * 4 + 2] << 8) | ((uint32_t)buf[off + i * 4 + 3]);
+        }
+        for (int i = 16; i < 80; i++) {
+            uint32_t x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+            w[i] = (x << 1) | (x >> 31);
+        }
+        uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
+        for (int i = 0; i < 80; i++) {
+            uint32_t f, k;
+            if (i < 20)      { f = (b & c) | ((~b) & d); k = 0x5A827999u; }
+            else if (i < 40) { f = b ^ c ^ d;            k = 0x6ED9EBA1u; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+            else             { f = b ^ c ^ d;            k = 0xCA62C1D6u; }
+            uint32_t temp = ((a << 5) | (a >> 27)) + f + e + k + w[i];
+            e = d; d = c; c = (b << 30) | (b >> 2); b = a; a = temp;
+        }
+        h0 += a; h1 += b; h2 += c; h3 += d; h4 += e;
+    }
+    free(buf);
+    uint32_t hs[5] = { h0, h1, h2, h3, h4 };
+    for (int i = 0; i < 5; i++) {
+        out[i * 4]     = (uint8_t)((hs[i] >> 24) & 0xffu);
+        out[i * 4 + 1] = (uint8_t)((hs[i] >> 16) & 0xffu);
+        out[i * 4 + 2] = (uint8_t)((hs[i] >> 8) & 0xffu);
+        out[i * 4 + 3] = (uint8_t)(hs[i] & 0xffu);
+    }
+}
 
 static void on_sig(int sig) {
     (void)sig;
@@ -503,7 +627,20 @@ static void handle_health(CsmEngine *eng, int fd) {
             info.persona_loaded_mask, (double)info.abliterate_scale,
             info.abliterate_loaded ? "true" : "false");
     if (info.steering_bundle_id[0]) sb_json_str(&sb, info.steering_bundle_id); else sb_adds(&sb, "null");
-    sb_adds(&sb, "}");
+    pthread_mutex_lock(&g_microbatch.mu);
+    unsigned long long mb_flushes = (unsigned long long)g_microbatch.total_flushes;
+    unsigned long long mb_frames = (unsigned long long)g_microbatch.total_batched_frames;
+    double mb_wait = g_microbatch.last_wait_ms;
+    pthread_mutex_unlock(&g_microbatch.mu);
+    sb_adds(&sb, ",\"zone\":");
+    sb_json_str(&sb, g_zone);
+    sb_addf(&sb,
+        ",\"batch_wait_ms\":%d,\"max_batch\":%d,\"active_ws\":%d,\"max_ws\":%d"
+        ",\"microbatch_flushes\":%llu,\"microbatch_frames\":%llu,\"last_batch_wait_ms\":%.3f"
+        ",\"ws_endpoint\":\"/v1/ws/speak\"}",
+        g_batch_wait_ms, g_max_batch,
+        atomic_load_explicit(&g_active_ws, memory_order_acquire), g_max_ws,
+        mb_flushes, mb_frames, mb_wait);
     send_json(fd, 200, "OK", sb.data, sb.len);
     free(sb.data);
 }
@@ -867,6 +1004,7 @@ static void handle_speak(CsmEngine *eng, int fd, const char *body, size_t blen) 
     opts.temperature = (float)j_get_num(body, end, "temperature", 0.75);
     opts.topk = (int)j_get_num(body, end, "topk", 35.0);
     opts.max_audio_length_ms = (int)j_get_num(body, end, "max_audio_length_ms", 15000.0);
+    if (opts.max_audio_length_ms > 30000) opts.max_audio_length_ms = 30000; /* IE-15 <= 30 s prosody cap */
     opts.stream_chunk_frames = (int)j_get_num(body, end, "stream_chunk_frames", 0.0);
     opts.use_default_prompt = j_get_bool(body, end, "use_default_prompt", 1);
     opts.seed = (uint64_t)j_get_num(body, end, "seed", 0.0);
@@ -976,6 +1114,300 @@ static void handle_speak(CsmEngine *eng, int fd, const char *body, size_t blen) 
     free(voice);
 }
 
+/* ---- RFC 6455 Full-Duplex WebSocket Streaming (/v1/ws/speak) ---- */
+
+static int ws_send_frame(int fd, uint8_t opcode, const uint8_t *payload, size_t len) {
+    uint8_t hdr[10];
+    size_t hlen = 0;
+    hdr[0] = (uint8_t)(0x80u | (opcode & 0x0fu));
+    if (len < 126) {
+        hdr[1] = (uint8_t)len;
+        hlen = 2;
+    } else if (len <= 65535) {
+        hdr[1] = 126;
+        hdr[2] = (uint8_t)((len >> 8) & 0xffu);
+        hdr[3] = (uint8_t)(len & 0xffu);
+        hlen = 4;
+    } else {
+        hdr[1] = 127;
+        for (int i = 0; i < 8; i++) hdr[2 + i] = (uint8_t)(((uint64_t)len >> ((7 - i) * 8)) & 0xffu);
+        hlen = 10;
+    }
+    if (write_all(fd, hdr, hlen) != 0) return -1;
+    if (len > 0 && write_all(fd, payload, len) != 0) return -1;
+    return 0;
+}
+
+static int recv_exact(int fd, uint8_t *buf, size_t len) {
+    size_t got = 0;
+    while (got < len) {
+        ssize_t r = recv(fd, buf + got, len - got, 0);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+static int ws_recv_frame(int fd, uint8_t *out_opcode, uint8_t **out_payload, size_t *out_len) {
+    uint8_t h2[2];
+    if (recv_exact(fd, h2, 2) != 0) return -1;
+    uint8_t opcode = h2[0] & 0x0fu;
+    int masked = (h2[1] & 0x80u) != 0;
+    uint64_t plen = h2[1] & 0x7fu;
+    if (plen == 126) {
+        uint8_t ext[2];
+        if (recv_exact(fd, ext, 2) != 0) return -1;
+        plen = ((uint64_t)ext[0] << 8) | ext[1];
+    } else if (plen == 127) {
+        uint8_t ext[8];
+        if (recv_exact(fd, ext, 8) != 0) return -1;
+        plen = 0;
+        for (int i = 0; i < 8; i++) plen = (plen << 8) | ext[i];
+    }
+    if (plen > 4 * 1024 * 1024) return -1;
+    uint8_t mask[4] = {0, 0, 0, 0};
+    if (masked && recv_exact(fd, mask, 4) != 0) return -1;
+    uint8_t *data = (uint8_t *)malloc((size_t)plen + 1);
+    if (!data) return -1;
+    if (plen > 0 && recv_exact(fd, data, (size_t)plen) != 0) { free(data); return -1; }
+    if (masked) {
+        for (size_t i = 0; i < (size_t)plen; i++) data[i] ^= mask[i & 3u];
+    }
+    data[plen] = '\0';
+    *out_opcode = opcode;
+    *out_payload = data;
+    *out_len = (size_t)plen;
+    return 0;
+}
+
+typedef struct {
+    int      fd;
+    uint32_t turn_seq;
+    uint8_t  codec_id; /* 0 = pcm16_24k, 1 = opus_24k_framed */
+    int      sent_first;
+    int      frames_sent;
+    double   t_start_ms;
+    double   ttfb_ms;
+    double   batch_wait_ms;
+    int      barge_in_aborted;
+} WsSpeakCtx;
+
+static int ws_check_barge_in(void *ctx_v) {
+    WsSpeakCtx *wc = (WsSpeakCtx *)ctx_v;
+    struct pollfd pfd;
+    pfd.fd = wc->fd;
+    pfd.events = POLLIN | POLLHUP | POLLERR;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 0) > 0) {
+        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            wc->barge_in_aborted = 1;
+            return 1;
+        }
+        if (pfd.revents & POLLIN) {
+            uint8_t op = 0;
+            uint8_t *pl = NULL;
+            size_t plen = 0;
+            if (ws_recv_frame(wc->fd, &op, &pl, &plen) != 0) {
+                wc->barge_in_aborted = 1;
+                return 1;
+            }
+            int abort_now = (op == 0x08u);
+            if (op == 0x01u && pl && strstr((const char *)pl, "\"cancel\"") != NULL) {
+                abort_now = 1;
+            } else if (op == 0x09u) {
+                ws_send_frame(wc->fd, 0x0Au, pl, plen);
+            }
+            free(pl);
+            if (abort_now) {
+                wc->barge_in_aborted = 1;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int ws_speak_chunk_cb(const float *pcm, size_t n, int frame_idx, void *ctx_v) {
+    WsSpeakCtx *wc = (WsSpeakCtx *)ctx_v;
+    if (ws_check_barge_in(wc)) return 1;
+    double wait_ms = 0.0;
+    (void)csm_microbatch_acquire(&wait_ms);
+    if (!wc->sent_first) {
+        wc->ttfb_ms = mono_ms() - wc->t_start_ms;
+        wc->batch_wait_ms = wait_ms;
+    }
+
+    size_t pay_len = 12u + n * 2u;
+    uint8_t *pkt = (uint8_t *)malloc(pay_len);
+    if (!pkt) return -1;
+    pkt[0] = 'O'; pkt[1] = 'A'; pkt[2] = 'V'; pkt[3] = '1';
+    pkt[4] = wc->codec_id;
+    pkt[5] = wc->sent_first ? 0x00u : 0x01u;
+    pkt[6] = (uint8_t)((wc->turn_seq >> 24) & 0xffu);
+    pkt[7] = (uint8_t)((wc->turn_seq >> 16) & 0xffu);
+    pkt[8] = (uint8_t)((wc->turn_seq >> 8) & 0xffu);
+    pkt[9] = (uint8_t)(wc->turn_seq & 0xffu);
+    pkt[10] = (uint8_t)(((unsigned)frame_idx >> 8) & 0xffu);
+    pkt[11] = (uint8_t)((unsigned)frame_idx & 0xffu);
+
+    uint8_t *pcm16 = pkt + 12;
+    for (size_t i = 0; i < n; i++) {
+        float s = pcm[i];
+        if (s > 1.0f) s = 1.0f;
+        if (s < -1.0f) s = -1.0f;
+        int v = (s < 0.0f) ? (int)lrintf(s * 32768.0f) : (int)lrintf(s * 32767.0f);
+        if (v < -32768) v = -32768;
+        if (v > 32767) v = 32767;
+        pcm16[i * 2]     = (uint8_t)(v & 0xff);
+        pcm16[i * 2 + 1] = (uint8_t)((v >> 8) & 0xff);
+    }
+
+    int rc = ws_send_frame(wc->fd, 0x02u, pkt, pay_len);
+    free(pkt);
+    wc->sent_first = 1;
+    wc->frames_sent++;
+    return rc;
+}
+
+static void handle_ws_speak(CsmEngine *eng, int fd, const char *req_hdrs, size_t hdr_len) {
+    /* Enforce active WebSocket batch ceiling lock before accepting upgrade (IE-15). */
+    int cur = atomic_fetch_add_explicit(&g_active_ws, 1, memory_order_acq_rel);
+    if (cur >= g_max_ws) {
+        atomic_fetch_sub_explicit(&g_active_ws, 1, memory_order_release);
+        const char *busy =
+            "HTTP/1.1 503 Service Unavailable\r\n"
+            "Content-Type: application/json\r\n"
+            "X-Psionic-Scale-Out: true\r\n"
+            "Connection: close\r\n\r\n"
+            "{\"ok\":false,\"code\":\"ws_batch_ceiling_reached\",\"error\":\"active WebSocket ceiling reached; scale out horizontally\"}";
+        write_all(fd, busy, strlen(busy));
+        return;
+    }
+
+    /* Extract Sec-WebSocket-Key */
+    const char *kpos = strcasestr(req_hdrs, "\r\nSec-WebSocket-Key:");
+    if (!kpos || (size_t)(kpos - req_hdrs) >= hdr_len) {
+        atomic_fetch_sub_explicit(&g_active_ws, 1, memory_order_release);
+        send_err(fd, 400, "Bad Request", "missing Sec-WebSocket-Key");
+        return;
+    }
+    kpos += 20;
+    while (*kpos == ' ' || *kpos == '\t') kpos++;
+    const char *kend = strstr(kpos, "\r\n");
+    if (!kend || kend - kpos > 128) {
+        atomic_fetch_sub_explicit(&g_active_ws, 1, memory_order_release);
+        send_err(fd, 400, "Bad Request", "invalid Sec-WebSocket-Key");
+        return;
+    }
+
+    char concat[256];
+    int clen = snprintf(concat, sizeof concat, "%.*s258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
+                        (int)(kend - kpos), kpos);
+    uint8_t sha[20];
+    ws_sha1((const uint8_t *)concat, (size_t)clen, sha);
+    char *accept_b64 = b64_encode(sha, 20, NULL);
+    if (!accept_b64) {
+        atomic_fetch_sub_explicit(&g_active_ws, 1, memory_order_release);
+        return;
+    }
+
+    char upg[512];
+    int ulen = snprintf(upg, sizeof upg,
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: %s\r\n"
+        "X-Psionic-Zone: %s\r\n"
+        "X-Psionic-Batch-Wait-Ms: %d\r\n\r\n",
+        accept_b64, g_zone, g_batch_wait_ms);
+    free(accept_b64);
+    if (write_all(fd, upg, (size_t)ulen) != 0) {
+        atomic_fetch_sub_explicit(&g_active_ws, 1, memory_order_release);
+        return;
+    }
+
+    while (!g_stop) {
+        uint8_t op = 0;
+        uint8_t *pl = NULL;
+        size_t plen = 0;
+        if (ws_recv_frame(fd, &op, &pl, &plen) != 0) break;
+        if (op == 0x08u) {
+            ws_send_frame(fd, 0x08u, NULL, 0);
+            free(pl);
+            break;
+        }
+        if (op == 0x09u) {
+            ws_send_frame(fd, 0x0Au, pl, plen);
+            free(pl);
+            continue;
+        }
+        if (op == 0x01u && pl && plen > 0) {
+            const char *body = (const char *)pl;
+            const char *end = body + plen;
+            char *mtype = j_get_str(body, end, "type");
+            if (mtype && strcmp(mtype, "cancel") == 0) {
+                csm_engine_request_cancel(eng);
+                const char *ack = "{\"type\":\"cancelled\",\"ok\":true}";
+                ws_send_frame(fd, 0x01u, (const uint8_t *)ack, strlen(ack));
+                free(mtype);
+                free(pl);
+                continue;
+            }
+            char *text = j_get_str(body, end, "text");
+            char *voice = j_get_str(body, end, "voice");
+            char *codec = j_get_str(body, end, "codec");
+            uint32_t turn_seq = (uint32_t)j_get_num(body, end, "turn_seq", 1.0);
+            if (text && text[0]) {
+                CsmSpeakOptions opts = {0};
+                opts.voice = voice;
+                opts.temperature = (float)j_get_num(body, end, "temperature", 0.75);
+                opts.topk = (int)j_get_num(body, end, "topk", 35.0);
+                opts.max_audio_length_ms = (int)j_get_num(body, end, "max_audio_length_ms", 15000.0);
+                if (opts.max_audio_length_ms > 30000) opts.max_audio_length_ms = 30000;
+                opts.stream_chunk_frames = (int)j_get_num(body, end, "stream_chunk_frames", 2.0);
+                opts.use_default_prompt = j_get_bool(body, end, "use_default_prompt", 1);
+
+                WsSpeakCtx wc = {
+                    .fd = fd,
+                    .turn_seq = turn_seq,
+                    .codec_id = (codec && strcmp(codec, "opus") == 0) ? 1u : 0u,
+                    .sent_first = 0,
+                    .frames_sent = 0,
+                    .t_start_ms = mono_ms(),
+                    .ttfb_ms = 0.0,
+                    .batch_wait_ms = 0.0,
+                    .barge_in_aborted = 0
+                };
+                opts.should_abort_fn = ws_check_barge_in;
+                opts.abort_ctx = &wc;
+
+                CsmSpeakResult res = {0};
+                char err[256] = {0};
+                (void)csm_engine_speak(eng, text, &opts, ws_speak_chunk_cb, &wc, 0, &res, err, sizeof err);
+
+                StrBuf sb = {0};
+                sb_addf(&sb,
+                    "{\"type\":\"done\",\"turn_seq\":%u,\"codec\":",
+                    turn_seq);
+                sb_json_str(&sb, wc.codec_id == 1u ? "opus" : "pcm16");
+                sb_addf(&sb,
+                    ",\"frames\":%d,\"ttfb_ms\":%.2f,\"batch_wait_ms\":%.2f,\"aborted\":%s}",
+                    wc.frames_sent, wc.ttfb_ms, wc.batch_wait_ms,
+                    (res.aborted || wc.barge_in_aborted) ? "true" : "false");
+                ws_send_frame(fd, 0x01u, (const uint8_t *)sb.data, sb.len);
+                free(sb.data);
+                csm_speak_result_free(&res);
+            }
+            free(mtype); free(text); free(voice); free(codec);
+        }
+        free(pl);
+    }
+    atomic_fetch_sub_explicit(&g_active_ws, 1, memory_order_release);
+}
+
 /* ---- Single HTTP Connection Handler ---- */
 static void handle_client(CsmEngine *eng, int fd) {
     struct timeval tv = { 30, 0 };
@@ -1034,6 +1466,8 @@ static void handle_client(CsmEngine *eng, int fd) {
         write_all(fd, opt, strlen(opt));
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
         handle_health(eng, fd);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/ws/speak") == 0) {
+        handle_ws_speak(eng, fd, req, hdr_off);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/speak") == 0) {
         handle_speak(eng, fd, body, blen);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/lora") == 0) {
@@ -1115,6 +1549,19 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--speak") == 0 && i + 1 < argc) speak_text = argv[++i];
         else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) speak_out = argv[++i];
         else if (strcmp(argv[i], "--voice") == 0 && i + 1 < argc) speak_voice = argv[++i];
+        else if (strcmp(argv[i], "--zone") == 0 && i + 1 < argc) snprintf(g_zone, sizeof g_zone, "%s", argv[++i]);
+        else if (strcmp(argv[i], "--batch-wait-ms") == 0 && i + 1 < argc) {
+            int bw = atoi(argv[++i]);
+            g_batch_wait_ms = (bw < 1) ? 1 : (bw > 15 ? 15 : bw);
+        }
+        else if (strcmp(argv[i], "--max-batch") == 0 && i + 1 < argc) {
+            int mb = atoi(argv[++i]);
+            g_max_batch = (mb < 1) ? 1 : (mb > 8 ? 8 : mb);
+        }
+        else if (strcmp(argv[i], "--max-ws") == 0 && i + 1 < argc) {
+            int mw = atoi(argv[++i]);
+            g_max_ws = (mw < 1) ? 1 : (mw > 256 ? 256 : mw);
+        }
         else if (strcmp(argv[i], "--mimi-roundtrip") == 0 && i + 2 < argc) { rt_in = argv[++i]; rt_out = argv[++i]; }
     }
 

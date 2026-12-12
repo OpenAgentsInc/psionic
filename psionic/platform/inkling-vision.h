@@ -71,6 +71,85 @@ int  ink_vision_encode_rgb(const InkVisionEncoder *enc,
                            float **out_embd, int *out_n_tokens,
                            char *err, size_t err_cap);
 
+/* ---- Content-Addressed Tile-Hash VLM Screenshot Prefix Cache (IE-15) ---- */
+
+#define INK_VISION_TILE_KEY_BYTES   32
+#define INK_VISION_TILE_DEFAULT_TTL 300000
+
+typedef struct {
+    int      valid;
+    uint8_t  key[INK_VISION_TILE_KEY_BYTES];
+    int      proj_dim;
+    size_t   byte_size;
+    int64_t  created_ms;
+    uint64_t lru_tick;
+    float   *embd; /* [proj_dim] projected 2x2-merged tile embedding */
+} InkVisionTileEntry;
+
+typedef struct {
+    InkVisionTileEntry *entries;
+    int                 capacity;
+    size_t              max_bytes;
+    size_t              used_bytes;
+    int                 zdr_mode;
+    int64_t             ttl_ms;
+    uint64_t            lru_clock;
+    uint64_t            total_hits;
+    uint64_t            total_misses;
+    uint64_t            total_evictions;
+    uint64_t            total_zdr_zeroes;
+} InkVisionTileCache;
+
+typedef struct {
+    int    n_tiles;
+    int    hit_tiles;
+    int    dirty_tiles;
+    int    reuse_bps;      /* 0..10000 (8500 = 85.00% cached visual tokens) */
+    double elapsed_ms;
+} InkVisionCacheStats;
+
+/* Initialize a bounded LRU tile cache (max_slots <= 0 defaults to 2048; zdr_mode enforces TTL + explicit memory zeroing). */
+int  ink_vision_tile_cache_init(InkVisionTileCache *cache, int max_slots,
+                                size_t max_bytes, int zdr_mode, int64_t ttl_ms);
+
+/* Sweep expired tiles (zeroing keys and float buffers before freeing under --zdr). Returns evicted count. */
+int  ink_vision_tile_cache_sweep_expired(InkVisionTileCache *cache, int64_t now_ms);
+
+/* Securely zero every cached key and float embedding buffer and release all allocations. */
+void ink_vision_tile_cache_zero_and_free(InkVisionTileCache *cache);
+
+/* Compute HMAC-SHA256(tenant_salt, patch_sha256) matching psionic/lib/vision-cache.coax. */
+int  ink_vision_compute_patch_hmac(const uint8_t *tenant_salt, size_t salt_len,
+                                   const uint8_t patch_sha256[32],
+                                   uint8_t out_key[32]);
+
+/* Compute position-bound tile key:
+   HMAC-SHA256(tenant_salt, "PSIONIC_VTILE001" || be64(grid_h) || be64(grid_w) || be64(tile_y) || be64(tile_x) || SHA256(patch_bytes)). */
+int  ink_vision_compute_tile_key(const uint8_t *tenant_salt, size_t salt_len,
+                                 const void *patch_bytes, size_t patch_len,
+                                 int tile_y, int tile_x, int grid_h, int grid_w,
+                                 uint8_t out_key[32]);
+
+/* Tile-cached 2x2-merged ViT forward pass for consecutive agent screenshots:
+   Hashes each 2x2 block of 20x20 patches by HMAC-SHA256(tenant_salt, tile_header || patch_sha256),
+   reuses cached projected embeddings for clean tiles, and recomputes only dirty tiles.
+   Output *out_embd has shape [*out_n_tokens, enc->cfg.text_hidden_size], ready for ink_prefill_embd_override.
+   When cache == NULL or cache_prompt == 0, computes every tile fresh (bit-exact reference oracle). */
+int  ink_vision_encode_rgb_cached(const InkVisionEncoder *enc,
+                                  InkVisionTileCache *cache,
+                                  const uint8_t *tenant_salt, size_t salt_len,
+                                  int64_t now_ms, int cache_prompt,
+                                  const uint8_t *rgb, int width, int height,
+                                  float **out_embd, int *out_n_tokens,
+                                  InkVisionCacheStats *out_stats,
+                                  char *err, size_t err_cap);
+
+/* Build [total_tokens, text_hidden_size] embedding override buffer and mask ready for ink_prefill_embd_override,
+   placing vis_embd[0..n_vis_tokens) starting at image_token_offset. */
+int  ink_vision_build_prefill_override(int total_tokens, int image_token_offset,
+                                       const float *vis_embd, int n_vis_tokens, int text_hidden_size,
+                                       uint8_t *out_has_embd_mask, float *out_embd_overrides);
+
 #ifdef __cplusplus
 }
 #endif
