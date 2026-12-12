@@ -569,8 +569,8 @@ fi
 "$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/qwen4-coax-bundle.c" -o "$out/obj/qwen4-coax-bundle.o"
 "$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/batch-coax.c" -o "$out/obj/batch-coax.o"
 
-core_objs=("$out/obj/cuda-host.o" "$out/obj/batch-coax.o" "$out/obj/batch-scheduler.o" "$out/obj/qwen4-gguf.o" "$out/obj/qwen4-tokenizer.o" "$out/obj/qwen4-vision.o" "$out/obj/qwen4-coax-bundle.o" "$out/obj/l3-cache.o" "$out/obj/qwen4-cuda.o")
-for unit in cuda-host batch-scheduler qwen4-gguf qwen4-tokenizer qwen4-vision l3-cache qwen4-cuda; do
+core_objs=("$out/obj/cuda-host.o" "$out/obj/batch-coax.o" "$out/obj/batch-scheduler.o" "$out/obj/psionic-prefix-pool.o" "$out/obj/psionic-http-serve.o" "$out/obj/qwen4-gguf.o" "$out/obj/qwen4-tokenizer.o" "$out/obj/qwen4-vision.o" "$out/obj/qwen4-coax-bundle.o" "$out/obj/l3-cache.o" "$out/obj/qwen4-cuda.o")
+for unit in cuda-host batch-scheduler psionic-prefix-pool psionic-http-serve qwen4-gguf qwen4-tokenizer qwen4-vision l3-cache qwen4-cuda; do
   "$cc" "${cflags[@]}" -c "$here/$unit.c" -o "$out/obj/$unit.o"
 done
 if [[ -f "$here/qwen4-dflash.c" ]]; then

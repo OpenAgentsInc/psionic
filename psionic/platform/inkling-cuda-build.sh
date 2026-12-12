@@ -246,12 +246,14 @@ fi
 "$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/json-schema.c" -o "$out/obj/json-schema.o"
 "$cc" -std=c11 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/batch-coax.c" -o "$out/obj/batch-coax.o"
 "$cc" "${cflags[@]}" -c "$here/batch-scheduler.c" -o "$out/obj/batch-scheduler.o"
+"$cc" "${cflags[@]}" -c "$here/psionic-prefix-pool.c" -o "$out/obj/psionic-prefix-pool.o"
+"$cc" "${cflags[@]}" -c "$here/psionic-http-serve.c" -o "$out/obj/psionic-http-serve.o"
 for unit in cuda-host inkling-gguf l3-cache inkling-cuda inkling-cli; do
   "$cc" "${cflags[@]}" -c "$here/$unit.c" -o "$out/obj/$unit.o"
 done
 "$cc" "${cflags[@]}" -DINKLING_HAS_BATCH_SCHEDULER=1 -c "$here/inkling-serve.c" -o "$out/obj/inkling-serve.o"
 
-"$cc" "$out/obj/cuda-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-cuda.o" "$out/obj/json-schema.o" "$out/obj/batch-coax.o" "$out/obj/batch-scheduler.o" "$out/obj/l3-cache.o" "$out/obj/inkling-serve.o" \
+"$cc" "$out/obj/cuda-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-cuda.o" "$out/obj/json-schema.o" "$out/obj/batch-coax.o" "$out/obj/batch-scheduler.o" "$out/obj/psionic-prefix-pool.o" "$out/obj/psionic-http-serve.o" "$out/obj/l3-cache.o" "$out/obj/inkling-serve.o" \
   ${LDFLAGS:-} "${libs[@]}" -o "$out/psionic-inkling-serve$exe"
 "$cc" "$out/obj/cuda-host.o" "$out/obj/inkling-gguf.o" "$out/obj/inkling-cuda.o" "$out/obj/json-schema.o" "$out/obj/l3-cache.o" "$out/obj/inkling-cli.o" \
   ${LDFLAGS:-} "${libs[@]}" -o "$out/psionic-inkling-cli$exe"

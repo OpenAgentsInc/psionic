@@ -17,6 +17,8 @@
 #include "qwen4-coax-bundle.h"
 #include "psionic-serve-security.h"
 #include "psionic-tensor-manifest.h"
+#include "psionic-prefix-pool.h"
+#include "psionic-http-serve.h"
 #ifdef QWEN4_HAS_BATCH_SCHEDULER
 #include "batch-scheduler.h"
 #endif
@@ -2617,7 +2619,7 @@ static void handle_health(ServerState *sv, int fd) {
                  ",\"g1_used_mb\":%" PRId64 ",\"g2_used_mb\":%" PRId64 ",\"g1_slots\":%d,\"g2_slots\":%d"
                  ",\"g1_hits\":%" PRIu64 ",\"g2_hits\":%" PRIu64 ",\"g1_demotions\":%" PRIu64
                  ",\"g2_promotions\":%" PRIu64 ",\"evictions\":%" PRIu64 ",\"ttl_sweeps\":%" PRIu64
-                 ",\"zdr_zeroings\":%" PRIu64 ",\"last_g1_restore_ms\":%.3f,\"last_g2_restore_ms\":%.3f}",
+                 ",\"zdr_zeroings\":%" PRIu64 ",\"last_g1_restore_ms\":%.3f,\"last_g2_restore_ms\":%.3f",
              busy ? "true" : "false",
              mu_held ? "true" : "false",
              pf_q_toks,
@@ -2664,6 +2666,52 @@ static void handle_health(ServerState *sv, int fd) {
              (uint64_t)pps.zdr_zeroings + (uint64_t)q4_atomic_load_i64(&sv->slot_zdr_zeroings),
              pps.last_g1_restore_ms,
              pps.last_g2_restore_ms);
+    {
+        const char *act_lid = qwen4_session_active_lora_id(sv->sess);
+        const char *warm_arr[1];
+        int n_warm = 0;
+        if (act_lid && act_lid[0]) {
+            warm_arr[0] = act_lid;
+            n_warm = 1;
+        }
+        PsPrefixPoolStats spps;
+        memset(&spps, 0, sizeof(spps));
+        spps.max_slots          = sv->prefix_slots;
+        spps.max_tokens         = pps.max_tokens;
+        spps.active_slots       = pps.active_slots;
+        spps.g1_slots           = pps.g1_slots;
+        spps.g2_slots           = pps.g2_slots;
+        spps.g1_budget_mb       = pps.g1_budget_mb;
+        spps.g2_budget_mb       = pps.g2_budget_mb;
+        spps.g1_used_bytes      = pps.g1_used_mb * 1024LL * 1024LL;
+        spps.g2_used_bytes      = pps.g2_used_mb * 1024LL * 1024LL;
+        spps.g1_hits            = pps.g1_hits;
+        spps.g2_hits            = pps.g2_hits;
+        spps.g1_demotions       = pps.g1_demotions;
+        spps.g2_promotions      = pps.g2_promotions;
+        spps.evictions          = pps.evictions;
+        spps.ttl_sweeps         = pps.ttl_sweeps;
+        spps.zdr_zeroings       = pps.zdr_zeroings + (uint64_t)q4_atomic_load_i64(&sv->slot_zdr_zeroings);
+        spps.last_g1_restore_ms = pps.last_g1_restore_ms;
+        spps.last_g2_restore_ms = pps.last_g2_restore_ms;
+
+        PsHealthCapabilities hcap;
+        memset(&hcap, 0, sizeof(hcap));
+        hcap.model_family          = "qwen4";
+        hcap.supports_completions  = 1;
+        hcap.supports_vision       = sv->vision_ready ? 1 : 0;
+        hcap.supports_dynamic_lora = 1;
+        hcap.warm_loras            = warm_arr;
+        hcap.n_warm_loras          = n_warm;
+        hcap.prefix_pool_stats     = &spps;
+
+        PsJsonBuf cbuf = {0};
+        if (ps_format_health_capabilities_fields(&cbuf, &hcap) == 0 && cbuf.data && cbuf.len > 0) {
+            buf_add(&b, cbuf.data, cbuf.len);
+        }
+        ps_jbuf_free(&cbuf);
+    }
+    buf_adds(&b, "}");
     send_json_resp(fd, 200, "OK", b.data, b.len);
     buf_free(&b);
 }
@@ -3005,9 +3053,36 @@ static void handle_lora(ServerState *sv, int fd, const char *body, size_t body_l
         return;
     }
 
-    if (strcmp(action, "load") == 0) {
+    if (strcmp(action, "list") == 0) {
+        q4_mutex_lock(&sv->mu);
+        const char *aid = qwen4_session_active_lora_id(sv->sess);
+        const char *apth = qwen4_session_active_lora_path(sv->sess);
+        Buf out = {0};
+        buf_adds(&out, "{\"ok\":true,\"action\":\"list\",\"active_lora_id\":");
+        if (aid && aid[0]) buf_add_json_str(&out, aid, strlen(aid)); else buf_adds(&out, "null");
+        buf_adds(&out, ",\"active_lora_path\":");
+        if (apth && apth[0]) buf_add_json_str(&out, apth, strlen(apth)); else buf_adds(&out, "null");
+        buf_adds(&out, ",\"warm_loras\":[");
+        if (aid && aid[0]) {
+            buf_adds(&out, "{\"lora_id\":");
+            buf_add_json_str(&out, aid, strlen(aid));
+            buf_adds(&out, ",\"path\":");
+            if (apth && apth[0]) buf_add_json_str(&out, apth, strlen(apth)); else buf_adds(&out, "null");
+            buf_addf(&out, ",\"scale\":%.4f,\"active\":true}", (double)qwen4_session_active_lora_scale(sv->sess));
+        }
+        buf_adds(&out, "]}");
+        q4_mutex_unlock(&sv->mu);
+        send_json_resp(fd, 200, "OK", out.data, out.len);
+        buf_free(&out);
+        free(action);
+        return;
+    }
+
+    if (strcmp(action, "load") == 0 || strcmp(action, "prefetch") == 0) {
+        int is_prefetch = (strcmp(action, "prefetch") == 0);
         char *lpath = js_get_str_alloc(body, end, "path");
-        char *lid = js_get_str_alloc(body, end, "id");
+        char *lid = js_get_str_alloc(body, end, "lora_id");
+        if (!lid) lid = js_get_str_alloc(body, end, "id");
         float scale = (float)js_get_num(body, end, "scale", 1.0);
         if (!lpath || !lpath[0]) {
             free(action); free(lpath); free(lid);
@@ -3036,7 +3111,7 @@ static void handle_lora(ServerState *sv, int fd, const char *body, size_t body_l
         int64_t alloc_mb = qwen4_allocated_bytes(sv->sess) / (1024LL * 1024LL);
         q4_atomic_store_i64(&sv->allocated_mb, alloc_mb);
         Buf out = {0};
-        buf_adds(&out, "{\"ok\":true,\"action\":\"load\",\"active_lora_id\":");
+        buf_addf(&out, "{\"ok\":true,\"action\":\"%s\",\"active_lora_id\":", is_prefetch ? "prefetch" : "load");
         if (aid) buf_add_json_str(&out, aid, strlen(aid)); else buf_adds(&out, "null");
         buf_adds(&out, ",\"active_lora_path\":");
         if (apth) buf_add_json_str(&out, apth, strlen(apth)); else buf_adds(&out, "null");
@@ -6799,6 +6874,412 @@ static void handle_oaci_chat_completions(ServerState *sv, int fd, const char *bo
 }
 #endif /* PSIONIC_HAS_OACI_COAX */
 
+static int q4_decode_token_cb(const void *ctx, int32_t tok_id, char *out, int cap) {
+    const Qwen4Tokenizer *tok = (const Qwen4Tokenizer *)ctx;
+    if (!tok || !out || cap <= 0) return 0;
+    const uint8_t *bytes = NULL;
+    size_t n = 0;
+    if (qwen4_tokenizer_token_bytes(tok, tok_id, &bytes, &n) != QWEN4_OK || !bytes) return 0;
+    if ((int)n >= cap) n = (size_t)(cap - 1);
+    if (n > 0) memcpy(out, bytes, n);
+    out[n] = '\0';
+    return (int)n;
+}
+
+static void handle_completions(ServerState *sv, int fd,
+                               const char *hdr, size_t hdr_len,
+                               const char *body, size_t body_len) {
+    PsCompletionsReq creq;
+    char perr[256] = {0};
+    if (ps_parse_completions_req(body, body_len, &creq, perr, sizeof(perr)) != 0) {
+        q4_metrics_inc_req(sv, Q4_REQ_STATUS_4XX);
+        send_error_json(fd, 400, "Bad Request", perr[0] ? perr : "invalid /v1/completions JSON");
+        return;
+    }
+
+    PsionicTenantCtx req_tc;
+    (void)psionic_derive_tenant_from_http(sv->cache_master_key, hdr, hdr_len,
+                                          creq.cache_salt ? creq.cache_salt : "", &req_tc);
+
+    q4_mutex_lock(&sv->mu);
+    if (q4_sock_disconnected(fd)) {
+        q4_atomic_add_i64(&sv->aborted_requests, 1);
+        q4_metrics_inc_req(sv, Q4_REQ_STATUS_ABORTED);
+        q4_mutex_unlock(&sv->mu);
+        psionic_secure_zero(&req_tc, sizeof(req_tc));
+        ps_completions_req_free(&creq);
+        return;
+    }
+    q4_atomic_store_int(&sv->sv_mu_held, 1);
+    q4_atomic_store_int(&sv->engine_busy, 1);
+    apply_request_tenant_policy_locked(sv, &req_tc, wall_epoch_ms());
+
+    const Qwen4Tokenizer *tok = qwen4_session_tokenizer(sv->sess);
+    int max_ctx = qwen4_session_max_ctx(sv->sess);
+    int vocab_sz = qwen4_session_vocab_size(sv->sess);
+
+    int32_t *ids = NULL;
+    size_t n_ids = 0;
+    if (creq.has_prompt_ids) {
+        if (creq.prompt_ids_len > 0) {
+            ids = (int32_t *)malloc((size_t)creq.prompt_ids_len * sizeof(int32_t));
+            if (!ids) {
+                q4_atomic_store_int(&sv->engine_busy, 0);
+                q4_atomic_store_int(&sv->sv_mu_held, 0);
+                q4_mutex_unlock(&sv->mu);
+                psionic_secure_zero(&req_tc, sizeof(req_tc));
+                ps_completions_req_free(&creq);
+                send_error_json(fd, 500, "Internal Server Error", "out of memory");
+                return;
+            }
+            for (int i = 0; i < creq.prompt_ids_len; i++) {
+                if (creq.prompt_ids[i] < 0 || creq.prompt_ids[i] >= vocab_sz) {
+                    free(ids);
+                    q4_metrics_inc_req(sv, Q4_REQ_STATUS_4XX);
+                    q4_atomic_store_int(&sv->engine_busy, 0);
+                    q4_atomic_store_int(&sv->sv_mu_held, 0);
+                    q4_mutex_unlock(&sv->mu);
+                    psionic_secure_zero(&req_tc, sizeof(req_tc));
+                    ps_completions_req_free(&creq);
+                    send_error_json(fd, 400, "Bad Request", "prompt token id out of range");
+                    return;
+                }
+                ids[i] = creq.prompt_ids[i];
+            }
+            n_ids = (size_t)creq.prompt_ids_len;
+        }
+    } else if (creq.has_prompt_text && creq.prompt_text_len > 0) {
+        /* Raw tokenization without any chat-template wrapping. */
+        if (qwen4_tokenize_segment_alloc(tok, creq.prompt_text, creq.prompt_text_len, 1, &ids, &n_ids) != QWEN4_OK) {
+            free(ids);
+            q4_metrics_inc_req(sv, Q4_REQ_STATUS_4XX);
+            q4_atomic_store_int(&sv->engine_busy, 0);
+            q4_atomic_store_int(&sv->sv_mu_held, 0);
+            q4_mutex_unlock(&sv->mu);
+            psionic_secure_zero(&req_tc, sizeof(req_tc));
+            ps_completions_req_free(&creq);
+            send_error_json(fd, 400, "Bad Request", "failed to tokenize prompt");
+            return;
+        }
+    }
+
+    if (n_ids == 0) {
+        ids = (int32_t *)malloc(sizeof(int32_t));
+        if (!ids) {
+            q4_atomic_store_int(&sv->engine_busy, 0);
+            q4_atomic_store_int(&sv->sv_mu_held, 0);
+            q4_mutex_unlock(&sv->mu);
+            psionic_secure_zero(&req_tc, sizeof(req_tc));
+            ps_completions_req_free(&creq);
+            send_error_json(fd, 500, "Internal Server Error", "out of memory");
+            return;
+        }
+        ids[0] = QWEN4_TOK_ENDOFTEXT;
+        n_ids = 1;
+    }
+
+    int n_prompt = (int)n_ids;
+    if (n_prompt + 2 >= max_ctx) {
+        free(ids);
+        q4_metrics_inc_req(sv, Q4_REQ_STATUS_4XX);
+        q4_atomic_store_int(&sv->engine_busy, 0);
+        q4_atomic_store_int(&sv->sv_mu_held, 0);
+        q4_mutex_unlock(&sv->mu);
+        psionic_secure_zero(&req_tc, sizeof(req_tc));
+        ps_completions_req_free(&creq);
+        send_error_json(fd, 400, "Bad Request", "prompt exceeds max_ctx");
+        return;
+    }
+
+    int max_gen = creq.max_tokens;
+    if (max_gen < 1) max_gen = 1;
+    if (n_prompt + max_gen > max_ctx) max_gen = max_ctx - n_prompt;
+
+    uint64_t seq = ++sv->req_seq;
+    int64_t created = (int64_t)time(NULL);
+    char req_id[64];
+    snprintf(req_id, sizeof(req_id), "cmpl-%" PRIu64, seq);
+    const char *model = (creq.model && creq.model[0]) ? creq.model : sv->model_id;
+
+    double t_req0 = now_ms();
+    q4_metrics_obs_isl(sv, n_prompt);
+
+    if (creq.stream && send_sse_headers(fd) != 0) {
+        free(ids);
+        q4_atomic_add_i64(&sv->aborted_requests, 1);
+        q4_metrics_inc_req(sv, Q4_REQ_STATUS_ABORTED);
+        q4_atomic_store_int(&sv->engine_busy, 0);
+        q4_atomic_store_int(&sv->sv_mu_held, 0);
+        q4_mutex_unlock(&sv->mu);
+        psionic_secure_zero(&req_tc, sizeof(req_tc));
+        ps_completions_req_free(&creq);
+        return;
+    }
+
+    int lp_cap = creq.has_logprobs ? ((creq.echo ? n_prompt : 0) + max_gen + 1) : 0;
+    PsTokenLogprob *lps = (lp_cap > 0) ? (PsTokenLogprob *)calloc((size_t)lp_cap, sizeof(PsTokenLogprob)) : NULL;
+    int n_lps = 0;
+
+    PsJsonBuf full_text = {0};
+    int cached = 0;
+    int pf_rc = 0;
+    int client_gone = 0;
+
+    if (creq.echo && creq.has_logprobs) {
+        qwen4_session_reset(sv->sess);
+        char pbuf[PS_LOGPROB_TEXT_CAP];
+        for (int i = 0; i < n_prompt; i++) {
+            int plen = q4_decode_token_cb(tok, ids[i], pbuf, (int)sizeof(pbuf));
+            int cur_off = (int)full_text.len;
+            if (lps && n_lps < lp_cap) {
+                if (i == 0) {
+                    PsTokenLogprob *dst = &lps[n_lps++];
+                    memset(dst, 0, sizeof(*dst));
+                    dst->chosen_id = ids[i];
+                    dst->has_logprob = 0;
+                    dst->text_offset = cur_off;
+                    snprintf(dst->chosen_text, sizeof(dst->chosen_text), "%s", pbuf);
+                } else {
+                    (void)ps_compute_token_logprobs(qwen4_logits(sv->sess), vocab_sz, ids[i],
+                                                    creq.logprobs, cur_off,
+                                                    q4_decode_token_cb, tok, &lps[n_lps]);
+                    n_lps++;
+                }
+            }
+            if (plen > 0) ps_jbuf_append(&full_text, pbuf, (size_t)plen);
+            if (creq.stream && !client_gone) {
+                PsJsonBuf ev = {0};
+                const PsTokenLogprob *el = (lps && n_lps > 0) ? &lps[n_lps - 1] : NULL;
+                ps_format_completions_sse_chunk(&ev, req_id, created, model, pbuf, (size_t)plen, el, NULL, NULL);
+                if (send_sse_event(fd, NULL, ev.data ? ev.data : "{}") < 0) client_gone = 1;
+                ps_jbuf_free(&ev);
+            }
+            if (qwen4_step(sv->sess, ids[i], 1) != 0) { pf_rc = -1; break; }
+            if (client_gone || g_stop) break;
+        }
+    } else {
+        if (creq.cache_prompt) {
+            cached = qwen4_prefix_restore(sv->sess, ids, n_prompt);
+        }
+        if (cached < n_prompt) {
+            if (cached == 0) qwen4_session_reset(sv->sess);
+            pf_rc = qwen4_prefill(sv->sess, ids + cached, n_prompt - cached, 1);
+        } else if (cached == n_prompt && !qwen4_logits(sv->sess)) {
+            qwen4_session_reset(sv->sess);
+            cached = 0;
+            pf_rc = qwen4_prefill(sv->sess, ids, n_prompt, 1);
+        }
+        if (pf_rc == 0 && creq.cache_prompt) {
+            qwen4_prefix_save(sv->sess, ids, n_prompt);
+        }
+        if (pf_rc == 0 && creq.echo) {
+            if (creq.has_prompt_text && creq.prompt_text) {
+                ps_jbuf_append(&full_text, creq.prompt_text, creq.prompt_text_len);
+            } else {
+                char *dec_str = NULL;
+                size_t dec_len = 0;
+                if (qwen4_tokenizer_decode_alloc(tok, ids, (size_t)n_prompt, 0, &dec_str, &dec_len) == QWEN4_OK && dec_str) {
+                    ps_jbuf_append(&full_text, dec_str, dec_len);
+                    free(dec_str);
+                }
+            }
+            if (creq.stream && full_text.len > 0) {
+                PsJsonBuf ev = {0};
+                ps_format_completions_sse_chunk(&ev, req_id, created, model, full_text.data, full_text.len, NULL, NULL, NULL);
+                if (send_sse_event(fd, NULL, ev.data ? ev.data : "{}") < 0) client_gone = 1;
+                ps_jbuf_free(&ev);
+            }
+        }
+    }
+
+    if (pf_rc != 0) {
+        const char *se = qwen4_session_error(sv->sess);
+        const char *msg = (se && se[0]) ? se : "prefill failed";
+        q4_metrics_inc_req(sv, Q4_REQ_STATUS_5XX);
+        q4_atomic_store_int(&sv->engine_busy, 0);
+        q4_atomic_store_int(&sv->sv_mu_held, 0);
+        q4_mutex_unlock(&sv->mu);
+        if (creq.stream) {
+            PsJsonBuf eb = {0};
+            ps_jbuf_adds(&eb, "{\"error\":{\"message\":");
+            ps_jbuf_add_json_str(&eb, msg, strlen(msg));
+            ps_jbuf_adds(&eb, ",\"type\":\"server_error\"}}");
+            send_sse_event(fd, "error", eb.data ? eb.data : "{}");
+            ps_jbuf_free(&eb);
+        } else {
+            send_error_json(fd, 500, "Internal Server Error", msg);
+        }
+        free(lps);
+        ps_jbuf_free(&full_text);
+        free(ids);
+        psionic_secure_zero(&req_tc, sizeof(req_tc));
+        ps_completions_req_free(&creq);
+        return;
+    }
+
+    int32_t *gen_toks = (max_gen > 0) ? (int32_t *)malloc((size_t)max_gen * sizeof(int32_t)) : NULL;
+    int n_gen = 0;
+    const char *finish_reason = "length";
+    uint64_t rng = creq.has_seed ? splitmix64_seed(creq.seed) : sv->rng_state;
+    Qwen4Utf8Decoder u8;
+    qwen4_utf8_decoder_init(&u8);
+    size_t gen_start_off = full_text.len;
+    size_t streamed_end = full_text.len;
+
+    const char *stop_ptrs[PS_COMP_MAX_STOPS];
+    for (int s = 0; s < creq.n_stops; s++) stop_ptrs[s] = creq.stops[s];
+
+    for (int g = 0; g < max_gen && !g_stop && !client_gone; g++) {
+        if (q4_sock_disconnected(fd)) { client_gone = 1; break; }
+        Qwen4SampleParams sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.temperature       = creq.temperature;
+        sp.top_p             = creq.top_p;
+        sp.top_k             = creq.top_k;
+        sp.presence_penalty  = creq.presence_penalty;
+        sp.frequency_penalty = creq.frequency_penalty;
+        sp.recent_tokens     = gen_toks;
+        sp.n_recent_tokens   = n_gen;
+
+        int32_t next_tok = qwen4_sample(sv->sess, &sp, &rng);
+        if (next_tok < 0 || next_tok >= vocab_sz) { finish_reason = "stop"; break; }
+        /* Raw EOS only (no chat template wrapping). */
+        if (next_tok == QWEN4_TOK_ENDOFTEXT || next_tok == tok->eos_id) {
+            finish_reason = "stop";
+            break;
+        }
+
+        int tok_off = (int)full_text.len;
+        PsTokenLogprob step_lp;
+        const PsTokenLogprob *step_lp_ptr = NULL;
+        if (creq.has_logprobs) {
+            if (ps_compute_token_logprobs(qwen4_logits(sv->sess), vocab_sz, next_tok,
+                                          creq.logprobs, tok_off,
+                                          q4_decode_token_cb, tok, &step_lp) == 0) {
+                if (lps && n_lps < lp_cap) lps[n_lps++] = step_lp;
+                step_lp_ptr = &step_lp;
+            }
+        }
+
+        char piece[256];
+        size_t plen = 0;
+        (void)qwen4_tokenizer_decode_step(tok, &u8, next_tok, 0, piece, sizeof(piece), &plen);
+        if (gen_toks) gen_toks[n_gen] = next_tok;
+        n_gen++;
+        if (plen > 0) ps_jbuf_append(&full_text, piece, plen);
+
+        if (creq.n_stops > 0 && full_text.len > gen_start_off) {
+            size_t match_rel = 0;
+            if (ps_find_stop_sequence(full_text.data + gen_start_off, full_text.len - gen_start_off,
+                                      stop_ptrs, creq.stop_lens, creq.n_stops, &match_rel)) {
+                size_t cut_abs = gen_start_off + match_rel;
+                if (creq.stream && cut_abs > streamed_end) {
+                    PsJsonBuf ev = {0};
+                    ps_format_completions_sse_chunk(&ev, req_id, created, model,
+                                                    full_text.data + streamed_end, cut_abs - streamed_end,
+                                                    step_lp_ptr, NULL, NULL);
+                    if (send_sse_event(fd, NULL, ev.data ? ev.data : "{}") < 0) client_gone = 1;
+                    ps_jbuf_free(&ev);
+                    streamed_end = cut_abs;
+                }
+                full_text.len = cut_abs;
+                if (full_text.data) full_text.data[full_text.len] = '\0';
+                finish_reason = "stop";
+                break;
+            }
+        }
+
+        if (creq.stream) {
+            size_t hold = (creq.n_stops > 0 && full_text.len > gen_start_off)
+                ? ps_max_stop_prefix_holdback(full_text.data + gen_start_off, full_text.len - gen_start_off,
+                                              stop_ptrs, creq.stop_lens, creq.n_stops)
+                : 0u;
+            size_t safe_end = (full_text.len > hold) ? (full_text.len - hold) : 0u;
+            if (safe_end < streamed_end) safe_end = streamed_end;
+            if (safe_end > streamed_end) {
+                PsJsonBuf ev = {0};
+                ps_format_completions_sse_chunk(&ev, req_id, created, model,
+                                                full_text.data + streamed_end, safe_end - streamed_end,
+                                                step_lp_ptr, NULL, NULL);
+                if (send_sse_event(fd, NULL, ev.data ? ev.data : "{}") < 0) client_gone = 1;
+                ps_jbuf_free(&ev);
+                streamed_end = safe_end;
+            }
+        }
+
+        if (g + 1 < max_gen) {
+            if (qwen4_step(sv->sess, next_tok, 1) != 0) break;
+        }
+    }
+
+    {
+        char tail_u8[16];
+        size_t tlen = 0;
+        if (qwen4_tokenizer_decode_flush(&u8, tail_u8, sizeof(tail_u8), &tlen) == QWEN4_OK && tlen > 0) {
+            ps_jbuf_append(&full_text, tail_u8, tlen);
+        }
+    }
+
+    if (!creq.has_seed) sv->rng_state = rng;
+    if (!creq.cache_prompt && sv->zdr_mode) {
+        q4_reset_slot_session(sv, sv->sess);
+    }
+    q4_refresh_pool_snaps_locked(sv);
+    q4_metrics_obs_osl(sv, n_gen);
+    q4_metrics_obs_e2e_ms(sv, now_ms() - t_req0);
+    if (client_gone) {
+        q4_atomic_add_i64(&sv->aborted_requests, 1);
+        q4_metrics_inc_req(sv, Q4_REQ_STATUS_ABORTED);
+    } else {
+        q4_metrics_inc_req(sv, Q4_REQ_STATUS_2XX);
+    }
+    q4_atomic_store_int(&sv->engine_busy, 0);
+    q4_atomic_store_int(&sv->sv_mu_held, 0);
+    q4_mutex_unlock(&sv->mu);
+
+    PsCompUsage usage;
+    usage.prompt_tokens = n_prompt;
+    usage.completion_tokens = n_gen;
+    usage.cached_tokens = cached;
+
+    if (!client_gone) {
+        if (creq.stream) {
+            if (full_text.len > streamed_end) {
+                PsJsonBuf ev = {0};
+                ps_format_completions_sse_chunk(&ev, req_id, created, model,
+                                                full_text.data + streamed_end, full_text.len - streamed_end,
+                                                NULL, NULL, NULL);
+                if (send_sse_event(fd, NULL, ev.data ? ev.data : "{}") < 0) client_gone = 1;
+                ps_jbuf_free(&ev);
+            }
+            if (!client_gone) {
+                PsJsonBuf fin = {0};
+                ps_format_completions_sse_chunk(&fin, req_id, created, model, "", 0u, NULL, finish_reason, &usage);
+                (void)send_sse_event(fd, NULL, fin.data ? fin.data : "{}");
+                ps_jbuf_free(&fin);
+                (void)send_sse_event(fd, NULL, "[DONE]");
+            }
+        } else {
+            PsJsonBuf out = {0};
+            ps_format_completions_json(&out, req_id, created, model,
+                                       full_text.data ? full_text.data : "", full_text.len,
+                                       (creq.has_logprobs && lps && n_lps > 0) ? lps : NULL,
+                                       (creq.has_logprobs && lps) ? n_lps : 0,
+                                       finish_reason, &usage);
+            send_json_resp(fd, 200, "OK", out.data ? out.data : "{}", out.len);
+            ps_jbuf_free(&out);
+        }
+    }
+
+    free(gen_toks);
+    free(lps);
+    ps_jbuf_free(&full_text);
+    free(ids);
+    psionic_secure_zero(&req_tc, sizeof(req_tc));
+    ps_completions_req_free(&creq);
+}
+
+
 /* ---- HTTP/1.1 Threaded Client Dispatch & Server Lifecycle ---- */
 
 static void handle_client(ServerState *sv, int fd) {
@@ -6887,6 +7368,8 @@ static void handle_client(ServerState *sv, int fd) {
         handle_lora(sv, fd, req.data + hdr_end, clen);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/qualify") == 0) {
         handle_qualify(sv, fd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/completions") == 0) {
+        handle_completions(sv, fd, req.data, hdr_end, req.data + hdr_end, clen);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/chat/completions") == 0) {
         handle_inference(sv, fd, req.data, hdr_end, req.data + hdr_end, clen, 0);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/responses") == 0) {

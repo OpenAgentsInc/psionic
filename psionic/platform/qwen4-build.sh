@@ -111,6 +111,8 @@ pids=()
 /usr/bin/clang -fobjc-arc -mmacosx-version-min=14.0 -O2 -Wall -Wextra -I"$here" -c "$here/metal-host.m" -o "$out/obj/metal-host.o" & pids+=($!)
 /usr/bin/clang -std=c11 -mmacosx-version-min=14.0 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/batch-coax.c" -o "$out/obj/batch-coax.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/batch-scheduler.c" -o "$out/obj/batch-scheduler.o" & pids+=($!)
+/usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/psionic-prefix-pool.c" -o "$out/obj/psionic-prefix-pool.o" & pids+=($!)
+/usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/psionic-http-serve.c" -o "$out/obj/psionic-http-serve.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-gguf.c" -o "$out/obj/qwen4-gguf.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-tokenizer.c" -o "$out/obj/qwen4-tokenizer.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/l3-cache.c" -o "$out/obj/l3-cache.o" & pids+=($!)
@@ -144,7 +146,7 @@ fi
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 pids=()
 /usr/bin/clang -mmacosx-version-min=14.0 -O2 \
-  "${common_objs[@]}" "$out/obj/qwen4-serve.o" \
+  "${common_objs[@]}" "$out/obj/psionic-prefix-pool.o" "$out/obj/psionic-http-serve.o" "$out/obj/qwen4-serve.o" \
   -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics -framework Accelerate -lm -lpthread -o "$out/psionic-qwen4-serve" & pids+=($!)
 /usr/bin/clang -mmacosx-version-min=14.0 -O2 \
   "${common_objs[@]}" "$out/obj/qwen4-cli.o" \
