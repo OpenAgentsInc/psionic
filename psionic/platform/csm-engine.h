@@ -18,6 +18,11 @@ typedef struct {
     int n_frames;
 } CsmSegment;
 
+#define CSM_PERSONA_COUNT 4
+#define CSM_BACKBONE_LAYERS 16
+#define CSM_BACKBONE_DIM 2048
+#define CSM_AUDIO_VOCAB 2051
+
 typedef struct {
     int speaker_id;             /* 0 (conversational_a / female) or 1 (conversational_b / male) */
     const char *voice;          /* optional voice alias ("sarah", "conversational_a", "conversational_b", "none", ...) */
@@ -32,6 +37,8 @@ typedef struct {
     const volatile int *abort_flag;          /* optional non-zero flag for <5 ms barge-in cancel */
     int (*should_abort_fn)(void *abort_ctx); /* optional poll callback; non-zero aborts within <2 ms */
     void *abort_ctx;
+    int has_persona_scales;                  /* 1 = apply per-request persona_scales[4] without mutating defaults */
+    float persona_scales[CSM_PERSONA_COUNT]; /* [v_deadpan_wit, v_late_night_warmth, v_conviction, v_energy] in [-1.5, +1.5] */
 } CsmSpeakOptions;
 
 /* Streaming callback invoked as 24 kHz f32 PCM chunks are decoded by Mimi.
@@ -80,6 +87,11 @@ typedef struct {
     float active_lora_scale;
     int lora_pairs;
     int cached_prompts;
+    float persona_scales[CSM_PERSONA_COUNT];
+    int persona_loaded_mask;
+    float abliterate_scale;
+    int abliterate_loaded;
+    char steering_bundle_id[128];
 } CsmEngineInfo;
 
 typedef struct CsmEngine CsmEngine;
@@ -161,6 +173,48 @@ int csm_engine_set_steering(
     size_t errcap
 );
 void csm_engine_clear_steering(CsmEngine *eng);
+
+/* 4-axis contrast persona steering + Speech Null-Space directional abliteration (middle layers 40%..65%). */
+int csm_engine_set_persona_vector(
+    CsmEngine *eng,
+    int persona_idx,   /* 0..3: deadpan_wit, late_night_warmth, conviction, energy */
+    int layer_idx,     /* 0..15 */
+    const float *vec_2048,
+    char *err,
+    size_t errcap
+);
+int csm_engine_set_persona_scales(
+    CsmEngine *eng,
+    const float scales[CSM_PERSONA_COUNT],
+    char *err,
+    size_t errcap
+);
+int csm_engine_set_abliteration(
+    CsmEngine *eng,
+    int layer_idx,     /* 0..15, or -1 to only update scale */
+    const float *vec_2048,
+    float scale,       /* clamped [0.0, 1.5], rejects NaN/Inf */
+    char *err,
+    size_t errcap
+);
+int csm_engine_load_steering_bundle(
+    CsmEngine *eng,
+    const char *path,
+    char *err,
+    size_t errcap
+);
+void csm_engine_clear_persona_steering(CsmEngine *eng, int unload_vectors);
+
+/* Extract mean-pooled backbone hidden states [16][2048] and first-frame cb0 logits [2051] on Metal. */
+int csm_engine_extract_hidden(
+    CsmEngine *eng,
+    const char *text,
+    const CsmSpeakOptions *opts,
+    float out_layer_h[CSM_BACKBONE_LAYERS][CSM_BACKBONE_DIM],
+    float out_cb0_logits[CSM_AUDIO_VOCAB],
+    char *err,
+    size_t errcap
+);
 
 /* Smart Turn v3.2 EOU inference on 16 kHz mono f32 audio (<= 25 ms). */
 int csm_engine_smart_turn(

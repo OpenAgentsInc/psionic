@@ -233,6 +233,87 @@ static int j_get_bool(const char *obj, const char *end, const char *key, int def
     return def;
 }
 
+static int j_parse_f32_token(const char *v0, const char *v1, float *out) {
+    v0 = j_ws(v0, v1);
+    if (v0 >= v1) return -1;
+    if (*v0 == '-' || (*v0 >= '0' && *v0 <= '9')) {
+        char *ep = NULL;
+        double val = strtod(v0, &ep);
+        if (!ep || ep == v0 || isnan(val) || isinf(val)) return -1;
+        *out = (float)val;
+        return 0;
+    }
+    if (*v0 == '"') {
+        char *s = j_decode_str(v0, v1, NULL);
+        if (!s) return -1;
+        int rc = -1;
+        if (s[0] == '-' || (s[0] >= '0' && s[0] <= '9')) {
+            char *ep = NULL;
+            double val = strtod(s, &ep);
+            if (ep && ep != s && *ep == '\0' && !isnan(val) && !isinf(val)) {
+                *out = (float)val;
+                rc = 0;
+            }
+        }
+        free(s);
+        return rc;
+    }
+    return -1;
+}
+
+/* Parse optional persona_scales: [c0, c1, c2, c3] or named keys.
+   Returns: 0 = not present, 1 = parsed cleanly, -1 = malformed or NaN/Inf. */
+static int j_get_persona_scales(const char *obj, const char *end, float out[CSM_PERSONA_COUNT]) {
+    const char *v0 = NULL, *v1 = NULL;
+    if (j_obj_get(obj, end, "persona_scales", &v0, &v1)) {
+        v0 = j_ws(v0, v1);
+        if (v0 >= v1 || *v0 != '[') return -1;
+        const char *p = j_ws(v0 + 1, v1);
+        int idx = 0;
+        while (p < v1 && *p != ']') {
+            if (idx >= CSM_PERSONA_COUNT) return -1;
+            const char *ev = j_skip(p, v1);
+            if (j_parse_f32_token(p, ev, &out[idx]) != 0) return -1;
+            idx++;
+            p = j_ws(ev, v1);
+            if (p < v1 && *p == ',') p = j_ws(p + 1, v1);
+        }
+        return (idx == CSM_PERSONA_COUNT) ? 1 : -1;
+    }
+    static const char *kNames[CSM_PERSONA_COUNT] = {
+        "v_deadpan_wit", "v_late_night_warmth", "v_conviction", "v_energy"
+    };
+    int any = 0;
+    for (int i = 0; i < CSM_PERSONA_COUNT; i++) out[i] = 0.0f;
+    for (int i = 0; i < CSM_PERSONA_COUNT; i++) {
+        if (j_obj_get(obj, end, kNames[i], &v0, &v1)) {
+            if (j_parse_f32_token(v0, v1, &out[i]) != 0) return -1;
+            any = 1;
+        }
+    }
+    return any;
+}
+
+static char *b64_encode(const uint8_t *data, size_t len, size_t *out_len) {
+    static const char A[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t n = ((len + 2) / 3) * 4;
+    char *out = (char *)malloc(n + 1);
+    if (!out) return NULL;
+    size_t j = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = ((uint32_t)data[i]) << 16;
+        if (i + 1 < len) v |= ((uint32_t)data[i + 1]) << 8;
+        if (i + 2 < len) v |= (uint32_t)data[i + 2];
+        out[j++] = A[(v >> 18) & 63];
+        out[j++] = A[(v >> 12) & 63];
+        out[j++] = (i + 1 < len) ? A[(v >> 6) & 63] : '=';
+        out[j++] = (i + 2 < len) ? A[v & 63] : '=';
+    }
+    out[j] = '\0';
+    if (out_len) *out_len = j;
+    return out;
+}
+
 /* Base64 decoder (for audio_base64 in segments[] and /v1/smart-turn) */
 static uint8_t *b64_decode(const char *s, size_t len, size_t *out_len) {
     static const int8_t T[256] = {
@@ -412,10 +493,240 @@ static void handle_health(CsmEngine *eng, int fd) {
     if (info.active_lora_id[0]) sb_json_str(&sb, info.active_lora_id); else sb_adds(&sb, "null");
     sb_adds(&sb, ",\"active_lora_path\":");
     if (info.active_lora_path[0]) sb_json_str(&sb, info.active_lora_path); else sb_adds(&sb, "null");
-    sb_addf(&sb, ",\"active_lora_scale\":%.4f,\"lora_pairs\":%d,\"cached_prompts\":%d}",
-            (double)info.active_lora_scale, info.lora_pairs, info.cached_prompts);
+    sb_addf(&sb, ",\"active_lora_scale\":%.4f,\"lora_pairs\":%d,\"cached_prompts\":%d"
+            ",\"persona_scales\":[%.4f,%.4f,%.4f,%.4f]"
+            ",\"persona_loaded_mask\":%d,\"abliterate_scale\":%.4f,\"abliterate_loaded\":%s"
+            ",\"steering_bundle_id\":",
+            (double)info.active_lora_scale, info.lora_pairs, info.cached_prompts,
+            (double)info.persona_scales[0], (double)info.persona_scales[1],
+            (double)info.persona_scales[2], (double)info.persona_scales[3],
+            info.persona_loaded_mask, (double)info.abliterate_scale,
+            info.abliterate_loaded ? "true" : "false");
+    if (info.steering_bundle_id[0]) sb_json_str(&sb, info.steering_bundle_id); else sb_adds(&sb, "null");
+    sb_adds(&sb, "}");
     send_json(fd, 200, "OK", sb.data, sb.len);
     free(sb.data);
+}
+
+static void handle_steer(CsmEngine *eng, int fd, const char *body, size_t blen) {
+    const char *end = body + blen;
+    double t0 = mono_ms();
+    char err[512] = {0};
+    char *action = j_get_str(body, end, "action");
+
+    if (action && strcmp(action, "clear") == 0) {
+        int unload = j_get_bool(body, end, "unload", 0);
+        csm_engine_clear_persona_steering(eng, unload);
+        double el = mono_ms() - t0;
+        StrBuf sb = {0};
+        sb_addf(&sb,
+            "{\"ok\":true,\"action\":\"clear\",\"persona_scales\":[0.0,0.0,0.0,0.0],"
+            "\"abliterate_scale\":0.0,\"elapsed_ms\":%.3f}", el);
+        send_json(fd, 200, "OK", sb.data, sb.len);
+        free(sb.data); free(action);
+        return;
+    }
+
+    if (action && strcmp(action, "load_bundle") == 0) {
+        char *bpath = j_get_str(body, end, "path");
+        if (!bpath || !bpath[0]) {
+            free(action); free(bpath);
+            send_err(fd, 400, "Bad Request", "missing 'path' for /v1/steer load_bundle");
+            return;
+        }
+        if (csm_engine_load_steering_bundle(eng, bpath, err, sizeof(err)) != 0) {
+            free(action); free(bpath);
+            send_err(fd, 400, "Bad Request", err[0] ? err : "failed to load steering bundle");
+            return;
+        }
+        double el = mono_ms() - t0;
+        CsmEngineInfo info;
+        csm_engine_get_info(eng, &info);
+        StrBuf sb = {0};
+        sb_adds(&sb, "{\"ok\":true,\"action\":\"load_bundle\",\"steering_bundle_id\":");
+        sb_json_str(&sb, info.steering_bundle_id);
+        sb_addf(&sb,
+            ",\"persona_loaded_mask\":%d,\"abliterate_loaded\":%s,\"abliterate_scale\":%.4f"
+            ",\"persona_scales\":[%.4f,%.4f,%.4f,%.4f],\"active_layers\":[7,8,9,10],\"elapsed_ms\":%.3f}",
+            info.persona_loaded_mask, info.abliterate_loaded ? "true" : "false",
+            (double)info.abliterate_scale,
+            (double)info.persona_scales[0], (double)info.persona_scales[1],
+            (double)info.persona_scales[2], (double)info.persona_scales[3], el);
+        send_json(fd, 200, "OK", sb.data, sb.len);
+        free(sb.data); free(action); free(bpath);
+        return;
+    }
+
+    if (action && strcmp(action, "set_vector") == 0) {
+        int layer = (int)j_get_num(body, end, "layer_idx", -1.0);
+        char *vb64 = j_get_str(body, end, "vector_f32_base64");
+        char *target = j_get_str(body, end, "target");
+        int pidx = (int)j_get_num(body, end, "persona_idx", -1.0);
+        if (!vb64 || !vb64[0]) {
+            free(action); free(vb64); free(target);
+            send_err(fd, 400, "Bad Request", "missing 'vector_f32_base64'");
+            return;
+        }
+        size_t vbytes = 0;
+        uint8_t *vraw = b64_decode(vb64, strlen(vb64), &vbytes);
+        free(vb64);
+        if (!vraw || vbytes != CSM_BACKBONE_DIM * sizeof(float)) {
+            free(vraw); free(action); free(target);
+            send_err(fd, 400, "Bad Request", "vector_f32_base64 must decode to 2048 f32 floats");
+            return;
+        }
+        int rc = 0;
+        if (target && strcmp(target, "abliterate") == 0) {
+            float ab_scale = 0.0f;
+            const char *av0 = NULL, *av1 = NULL;
+            if (j_obj_get(body, end, "abliterate_scale", &av0, &av1)) {
+                if (j_parse_f32_token(av0, av1, &ab_scale) != 0) {
+                    free(vraw); free(action); free(target);
+                    send_err(fd, 400, "Bad Request", "non-finite abliterate_scale rejected");
+                    return;
+                }
+            }
+            rc = csm_engine_set_abliteration(eng, layer, (const float *)vraw, ab_scale, err, sizeof(err));
+        } else {
+            rc = csm_engine_set_persona_vector(eng, pidx, layer, (const float *)vraw, err, sizeof(err));
+        }
+        free(vraw); free(action); free(target);
+        if (rc != 0) {
+            send_err(fd, 400, "Bad Request", err[0] ? err : "failed to set steering vector");
+            return;
+        }
+        double el = mono_ms() - t0;
+        StrBuf sb = {0};
+        sb_addf(&sb, "{\"ok\":true,\"action\":\"set_vector\",\"layer_idx\":%d,\"elapsed_ms\":%.3f}", layer, el);
+        send_json(fd, 200, "OK", sb.data, sb.len);
+        free(sb.data);
+        return;
+    }
+
+    /* Default action: set_scales (and/or abliterate_scale) with strict NaN/Inf rejection */
+    if (action && strcmp(action, "set_scales") != 0) {
+        free(action);
+        send_err(fd, 400, "Bad Request", "unsupported action in /v1/steer");
+        return;
+    }
+    free(action);
+
+    float scales[CSM_PERSONA_COUNT] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int ps = j_get_persona_scales(body, end, scales);
+    if (ps < 0) {
+        send_err(fd, 400, "Bad Request", "invalid or non-finite persona_scales (expected 4 finite floats in [-1.5, 1.5])");
+        return;
+    }
+    const char *av0 = NULL, *av1 = NULL;
+    int has_ab = j_obj_get(body, end, "abliterate_scale", &av0, &av1);
+    float ab_scale = 0.0f;
+    if (has_ab && j_parse_f32_token(av0, av1, &ab_scale) != 0) {
+        send_err(fd, 400, "Bad Request", "invalid or non-finite abliterate_scale");
+        return;
+    }
+    if (ps == 0 && !has_ab) {
+        send_err(fd, 400, "Bad Request", "missing persona_scales or abliterate_scale in /v1/steer");
+        return;
+    }
+    if (ps > 0 && csm_engine_set_persona_scales(eng, scales, err, sizeof(err)) != 0) {
+        send_err(fd, 400, "Bad Request", err[0] ? err : "failed to set persona scales");
+        return;
+    }
+    if (has_ab && csm_engine_set_abliteration(eng, -1, NULL, ab_scale, err, sizeof(err)) != 0) {
+        send_err(fd, 400, "Bad Request", err[0] ? err : "failed to set abliterate_scale");
+        return;
+    }
+
+    double el = mono_ms() - t0;
+    CsmEngineInfo info;
+    csm_engine_get_info(eng, &info);
+    StrBuf sb = {0};
+    sb_addf(&sb,
+        "{\"ok\":true,\"action\":\"set_scales\","
+        "\"persona_scales\":[%.4f,%.4f,%.4f,%.4f],"
+        "\"persona_loaded_mask\":%d,"
+        "\"abliterate_scale\":%.4f,\"abliterate_loaded\":%s,"
+        "\"active_layers\":[7,8,9,10],\"elapsed_ms\":%.3f}",
+        (double)info.persona_scales[0], (double)info.persona_scales[1],
+        (double)info.persona_scales[2], (double)info.persona_scales[3],
+        info.persona_loaded_mask, (double)info.abliterate_scale,
+        info.abliterate_loaded ? "true" : "false", el);
+    send_json(fd, 200, "OK", sb.data, sb.len);
+    free(sb.data);
+}
+
+static void handle_hidden(CsmEngine *eng, int fd, const char *body, size_t blen) {
+    const char *end = body + blen;
+    double t0 = mono_ms();
+    char *text = j_get_str(body, end, "text");
+    if (!text || !text[0]) { free(text); send_err(fd, 400, "Bad Request", "missing 'text' in /v1/hidden"); return; }
+
+    char *voice = j_get_str(body, end, "voice");
+    CsmSpeakOptions opts = {0};
+    opts.speaker_id = (int)j_get_num(body, end, "speaker_id", 0.0);
+    opts.voice = voice;
+    opts.use_default_prompt = j_get_bool(body, end, "use_default_prompt", 1);
+    int include_logits = j_get_bool(body, end, "include_logits", 1);
+
+    int ps = j_get_persona_scales(body, end, opts.persona_scales);
+    if (ps < 0) {
+        free(text); free(voice);
+        send_err(fd, 400, "Bad Request", "invalid or non-finite persona_scales in /v1/hidden");
+        return;
+    }
+    if (ps > 0) opts.has_persona_scales = 1;
+
+    float (*layer_h)[CSM_BACKBONE_DIM] = (float (*)[CSM_BACKBONE_DIM])calloc(CSM_BACKBONE_LAYERS, sizeof(*layer_h));
+    float *cb0_logits = include_logits ? (float *)calloc(CSM_AUDIO_VOCAB, sizeof(float)) : NULL;
+    if (!layer_h || (include_logits && !cb0_logits)) {
+        free(layer_h); free(cb0_logits); free(text); free(voice);
+        send_err(fd, 500, "Internal Server Error", "OOM allocating hidden capture buffers");
+        return;
+    }
+
+    char err[512] = {0};
+    if (csm_engine_extract_hidden(eng, text, &opts, layer_h, cb0_logits, err, sizeof(err)) != 0) {
+        free(layer_h); free(cb0_logits); free(text); free(voice);
+        send_err(fd, 500, "Internal Server Error", err[0] ? err : "hidden extraction failed");
+        return;
+    }
+    free(text); free(voice);
+
+    /* Default to middle layers [7, 8, 9, 10] (40%..65% depth) unless all_layers=true */
+    int all_layers = j_get_bool(body, end, "all_layers", 0);
+    int top1_tok = 0;
+    if (cb0_logits) {
+        float best = cb0_logits[0];
+        for (int k = 1; k < CSM_AUDIO_VOCAB; k++) {
+            if (cb0_logits[k] > best) { best = cb0_logits[k]; top1_tok = k; }
+        }
+    }
+
+    StrBuf sb = {0};
+    sb_adds(&sb, "{\"ok\":true,\"dim\":2048,\"layers\":{");
+    int first = 1;
+    for (int l = 0; l < CSM_BACKBONE_LAYERS; l++) {
+        if (!all_layers && csm_is_middle_layer(l, CSM_BACKBONE_LAYERS) != 1) continue;
+        char *b64 = b64_encode((const uint8_t *)layer_h[l], CSM_BACKBONE_DIM * sizeof(float), NULL);
+        if (!b64) continue;
+        if (!first) sb_adds(&sb, ",");
+        first = 0;
+        sb_addf(&sb, "\"%d\":", l);
+        sb_json_str(&sb, b64);
+        free(b64);
+    }
+    sb_adds(&sb, "}");
+    if (cb0_logits) {
+        char *lb64 = b64_encode((const uint8_t *)cb0_logits, CSM_AUDIO_VOCAB * sizeof(float), NULL);
+        sb_addf(&sb, ",\"top1_token\":%d,\"cb0_logits_f32_base64\":", top1_tok);
+        sb_json_str(&sb, lb64 ? lb64 : "");
+        free(lb64);
+    }
+    sb_addf(&sb, ",\"elapsed_ms\":%.3f}", mono_ms() - t0);
+    send_json(fd, 200, "OK", sb.data, sb.len);
+    free(sb.data);
+    free(layer_h);
+    free(cb0_logits);
 }
 
 static void handle_lora(CsmEngine *eng, int fd, const char *body, size_t blen) {
@@ -560,6 +871,14 @@ static void handle_speak(CsmEngine *eng, int fd, const char *body, size_t blen) 
     opts.use_default_prompt = j_get_bool(body, end, "use_default_prompt", 1);
     opts.seed = (uint64_t)j_get_num(body, end, "seed", 0.0);
     int stream = j_get_bool(body, end, "stream", 0);
+
+    int ps = j_get_persona_scales(body, end, opts.persona_scales);
+    if (ps < 0) {
+        free(text); free(voice);
+        send_err(fd, 400, "Bad Request", "invalid or non-finite persona_scales in /v1/speak");
+        return;
+    }
+    if (ps > 0) opts.has_persona_scales = 1;
 
     /* Parse optional segments: [{speaker_id, text, audio_base64, audio_path}, ...] (up to 64 for ring eviction) */
     CsmSegment segs[64];
@@ -719,6 +1038,10 @@ static void handle_client(CsmEngine *eng, int fd) {
         handle_speak(eng, fd, body, blen);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/lora") == 0) {
         handle_lora(eng, fd, body, blen);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/steer") == 0) {
+        handle_steer(eng, fd, body, blen);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/hidden") == 0) {
+        handle_hidden(eng, fd, body, blen);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/smart-turn") == 0) {
         handle_smart_turn(eng, fd, body, blen);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/cancel") == 0) {
@@ -774,6 +1097,7 @@ int main(int argc, char **argv) {
     const char *speak_text = NULL;
     const char *speak_out = NULL;
     const char *speak_voice = "sarah";
+    const char *steer_bundle = NULL;
     const char *rt_in = NULL, *rt_out = NULL;
     int warmup = 1;
 
@@ -785,6 +1109,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--smart-turn") == 0 && i + 1 < argc) snprintf(st_path, sizeof(st_path), "%s", argv[++i]);
         else if (strcmp(argv[i], "--tokenizer") == 0 && i + 1 < argc) tok_path = argv[++i];
         else if (strcmp(argv[i], "--kernels") == 0 && i + 1 < argc) snprintf(kpath, sizeof(kpath), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--steer-bundle") == 0 && i + 1 < argc) steer_bundle = argv[++i];
         else if (strcmp(argv[i], "--warmup") == 0) warmup = 1;
         else if (strcmp(argv[i], "--no-warmup") == 0) warmup = 0;
         else if (strcmp(argv[i], "--speak") == 0 && i + 1 < argc) speak_text = argv[++i];
@@ -799,6 +1124,13 @@ int main(int argc, char **argv) {
     if (!eng) {
         fprintf(stderr, "psionic-csm-serve: init failed: %s\n", err);
         return 1;
+    }
+    if (steer_bundle && steer_bundle[0]) {
+        if (csm_engine_load_steering_bundle(eng, steer_bundle, err, sizeof(err)) != 0) {
+            fprintf(stderr, "psionic-csm-serve: steer bundle load warning: %s\n", err);
+        } else {
+            fprintf(stderr, "psionic-csm-serve: loaded steering bundle %s\n", steer_bundle);
+        }
     }
     CsmEngineInfo info;
     csm_engine_get_info(eng, &info);

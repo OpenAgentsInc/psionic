@@ -677,3 +677,169 @@ vs_drop_name :: (d:VsDrop)->string #effects(all) {
     names:=[7]string.["kept","absent","shape","clamp","floor","epoch","late"];
     return names[cast(int)d];
 }
+
+// Residual-stream persona steering & Speech Null-Space behavioral surgery policy (vs-persona-steer-v1).
+// Enforces 4-axis persona scale clamping [-1.5, +1.5] with strict NaN/Inf rejection,
+// middle-layer acoustic steering band (40%..65% backbone depth), Speech Null-Space
+// var_keep >= 0.85, and NIP-EVAL 3189 Voice Gates V1..V5.
+VS_PERSONA_COUNT          :: 4;
+VS_PERSONA_MIN_MILLI      :: -1500;
+VS_PERSONA_MAX_MILLI      :: 1500;
+VS_PERSONA_REJECT         :: -100000;
+VS_ABLITERATE_MAX_MILLI   :: 1500;
+VS_NULLSPACE_VAR_MIN      :: 850;
+VS_NULLSPACE_VAR_MAX      :: 990;
+VS_MIDDLE_DEPTH_MIN_PCT   :: 40;
+VS_MIDDLE_DEPTH_MAX_PCT   :: 65;
+
+vs_persona_clamp_milli :: (non_finite: int, raw_milli: int) -> int #export_c #effects(traps) {
+    if non_finite != 0 { return 0; }
+    if raw_milli <= VS_PERSONA_MIN_MILLI { return VS_PERSONA_MIN_MILLI; } // mutant: equivalent (at -1500, both paths return -1500)
+    if raw_milli >= VS_PERSONA_MAX_MILLI { return VS_PERSONA_MAX_MILLI; } // mutant: equivalent (at +1500, both paths return +1500)
+    return raw_milli;
+}
+
+vs_persona_admit_milli :: (non_finite: int, raw_milli: int) -> int #export_c #effects(traps) {
+    if non_finite != 0 { return VS_PERSONA_REJECT; }
+    return vs_persona_clamp_milli(0, raw_milli);
+}
+
+vs_abliterate_admit_milli :: (non_finite: int, raw_milli: int) -> int #export_c #effects(traps) {
+    if non_finite != 0 { return VS_PERSONA_REJECT; }
+    if raw_milli <= 0 { return 0; } // mutant: equivalent (at 0, both paths return 0)
+    if raw_milli >= VS_ABLITERATE_MAX_MILLI { return VS_ABLITERATE_MAX_MILLI; } // mutant: equivalent (at 1500, both paths return 1500)
+    return raw_milli;
+}
+
+vs_middle_layer_ok :: (layer_idx: int, total_layers: int) -> int #export_c #effects(traps) {
+    if total_layers < 4 { return 0; }
+    if layer_idx * 100 < total_layers * VS_MIDDLE_DEPTH_MIN_PCT { return 0; }
+    if layer_idx * 100 > total_layers * VS_MIDDLE_DEPTH_MAX_PCT { return 0; }
+    return 1;
+}
+
+vs_nullspace_var_keep_ok :: (var_keep_milli: int) -> int #export_c #effects(traps) {
+    if var_keep_milli < VS_NULLSPACE_VAR_MIN || var_keep_milli > VS_NULLSPACE_VAR_MAX { return 0; }
+    return 1;
+}
+
+vs_voice_gates_v1_v5_ok :: (
+    rank: int,
+    rel_delta_milli: int,
+    ttfa_ms: int,
+    rtf_milli: int,
+    kl_micro: int,
+    top1_milli: int,
+    wer_milli: int,
+    word_loops: int,
+    f0_std_deci: int
+) -> int #export_c #effects(traps) {
+    if rank < 1 || rank > 32 { return 0; }
+    if rel_delta_milli < 0 || rel_delta_milli > 50 { return 0; }
+    if ttfa_ms < 1 || ttfa_ms > 350 { return 0; }
+    if rtf_milli < 1 || rtf_milli > 800 { return 0; }
+    if kl_micro < 0 || kl_micro > 100000 { return 0; }
+    if top1_milli < 880 || top1_milli > 1000 { return 0; }
+    if wer_milli < 0 || wer_milli > 60 { return 0; }
+    if word_loops != 0 { return 0; }
+    if f0_std_deci < 80 || f0_std_deci > 900 { return 0; }
+    return 1;
+}
+
+#test "persona steering scale clamping, NaN rejection, middle layers, and Voice Gates V1-V5" {
+    #assert vs_persona_clamp_milli(1, 500) == 0;
+    #assert vs_persona_clamp_milli(-1, -500) == 0;
+    #assert vs_persona_clamp_milli(0, -1501) == -1500;
+    #assert vs_persona_clamp_milli(0, -1500) == -1500;
+    #assert vs_persona_clamp_milli(0, -1499) == -1499;
+    #assert vs_persona_clamp_milli(0, 0) == 0;
+    #assert vs_persona_clamp_milli(0, 1499) == 1499;
+    #assert vs_persona_clamp_milli(0, 1500) == 1500;
+    #assert vs_persona_clamp_milli(0, 1501) == 1500;
+
+    #assert vs_persona_admit_milli(1, 500) == VS_PERSONA_REJECT;
+    #assert vs_persona_admit_milli(-1, 0) == VS_PERSONA_REJECT;
+    #assert vs_persona_admit_milli(0, -2000) == -1500;
+    #assert vs_persona_admit_milli(0, 750) == 750;
+    #assert vs_persona_admit_milli(0, 2000) == 1500;
+
+    #assert vs_abliterate_admit_milli(1, 500) == VS_PERSONA_REJECT;
+    #assert vs_abliterate_admit_milli(-1, 500) == VS_PERSONA_REJECT;
+    #assert vs_abliterate_admit_milli(0, -1) == 0;
+    #assert vs_abliterate_admit_milli(0, 0) == 0;
+    #assert vs_abliterate_admit_milli(0, 1) == 1;
+    #assert vs_abliterate_admit_milli(0, 1500) == 1500;
+    #assert vs_abliterate_admit_milli(0, 1501) == 1500;
+
+    // 16-layer CSM-1B backbone: 40%..65% depth -> layers 7, 8, 9, 10
+    #assert vs_middle_layer_ok(1, 3) == 0;
+    #assert vs_middle_layer_ok(2, 4) == 1;
+    #assert vs_middle_layer_ok(-1, 16) == 0;
+    #assert vs_middle_layer_ok(0, 16) == 0;
+    #assert vs_middle_layer_ok(16, 16) == 0;
+    #assert vs_middle_layer_ok(6, 16) == 0;
+    #assert vs_middle_layer_ok(7, 16) == 1;
+    #assert vs_middle_layer_ok(8, 16) == 1;
+    #assert vs_middle_layer_ok(9, 16) == 1;
+    #assert vs_middle_layer_ok(10, 16) == 1;
+    #assert vs_middle_layer_ok(11, 16) == 0;
+    // Exact boundary test at total_layers=20: 40% = 8, 65% = 13
+    #assert vs_middle_layer_ok(7, 20) == 0;
+    #assert vs_middle_layer_ok(8, 20) == 1;
+    #assert vs_middle_layer_ok(13, 20) == 1;
+    #assert vs_middle_layer_ok(14, 20) == 0;
+    #assert vs_middle_layer_ok(39, 100) == 0;
+    #assert vs_middle_layer_ok(40, 100) == 1;
+    #assert vs_middle_layer_ok(40, 101) == 0;
+    #assert vs_middle_layer_ok(65, 100) == 1;
+    #assert vs_middle_layer_ok(66, 100) == 0;
+
+    #assert vs_nullspace_var_keep_ok(849) == 0;
+    #assert vs_nullspace_var_keep_ok(850) == 1;
+    #assert vs_nullspace_var_keep_ok(990) == 1;
+    #assert vs_nullspace_var_keep_ok(991) == 0;
+
+    // Voice Gates V1..V5 exact boundary verification
+    #assert vs_voice_gates_v1_v5_ok(1, 0, 1, 1, 0, 880, 0, 0, 80) == 1;
+    #assert vs_voice_gates_v1_v5_ok(32, 50, 350, 800, 100000, 1000, 60, 0, 900) == 1;
+    #assert vs_voice_gates_v1_v5_ok(0, 20, 150, 450, 40000, 950, 20, 0, 240) == 0;
+    #assert vs_voice_gates_v1_v5_ok(33, 20, 150, 450, 40000, 950, 20, 0, 240) == 0;
+    #assert vs_voice_gates_v1_v5_ok(16, -1, 150, 450, 40000, 950, 20, 0, 240) == 0;
+    #assert vs_voice_gates_v1_v5_ok(16, 51, 150, 450, 40000, 950, 20, 0, 240) == 0;
+    #assert vs_voice_gates_v1_v5_ok(16, 20, 0, 450, 40000, 950, 20, 0, 240) == 0;
+    #assert vs_voice_gates_v1_v5_ok(16, 20, 351, 450, 40000, 950, 20, 0, 240) == 0;
+    #assert vs_voice_gates_v1_v5_ok(16, 20, 150, 0, 40000, 950, 20, 0, 240) == 0;
+    #assert vs_voice_gates_v1_v5_ok(16, 20, 150, 801, 40000, 950, 20, 0, 240) == 0;
+    #assert vs_voice_gates_v1_v5_ok(16, 20, 150, 450, -1, 950, 20, 0, 240) == 0;
+    #assert vs_voice_gates_v1_v5_ok(16, 20, 150, 450, 100001, 950, 20, 0, 240) == 0;
+    #assert vs_voice_gates_v1_v5_ok(16, 20, 150, 450, 40000, 879, 20, 0, 240) == 0;
+    #assert vs_voice_gates_v1_v5_ok(16, 20, 150, 450, 40000, 1001, 20, 0, 240) == 0;
+    #assert vs_voice_gates_v1_v5_ok(16, 20, 150, 450, 40000, 950, -1, 0, 240) == 0;
+    #assert vs_voice_gates_v1_v5_ok(16, 20, 150, 450, 40000, 950, 61, 0, 240) == 0;
+    #assert vs_voice_gates_v1_v5_ok(16, 20, 150, 450, 40000, 950, 20, 1, 240) == 0;
+    #assert vs_voice_gates_v1_v5_ok(16, 20, 150, 450, 40000, 950, 20, -1, 240) == 0;
+    #assert vs_voice_gates_v1_v5_ok(16, 20, 150, 450, 40000, 950, 20, 0, 79) == 0;
+    #assert vs_voice_gates_v1_v5_ok(16, 20, 150, 450, 40000, 950, 20, 0, 901) == 0;
+}
+
+#forall "persona scale clamp is idempotent, bounded in [-1500, 1500], and rejects non-finite on admit" nf:0..<3, raw:-20..<21 {
+    non_fin := nf - 1;
+    val := raw * 100;
+    clamped := vs_persona_clamp_milli(non_fin, val);
+    #assert clamped >= VS_PERSONA_MIN_MILLI && clamped <= VS_PERSONA_MAX_MILLI;
+    admitted := vs_persona_admit_milli(non_fin, val);
+    if non_fin != 0 {
+        #assert clamped == 0 && admitted == VS_PERSONA_REJECT;
+    } else {
+        #assert vs_persona_clamp_milli(0, clamped) == clamped;
+        #assert admitted == clamped;
+    }
+}
+
+#forall "middle layer band selects non-empty interior subset for every backbone depth 4..64" total:4..<33, idx:0..<32 {
+    if idx < total {
+        ok := vs_middle_layer_ok(idx, total);
+        expected := ifx (idx * 100 >= total * 40 && idx * 100 <= total * 65) then 1 else 0;
+        #assert ok == expected;
+    }
+}

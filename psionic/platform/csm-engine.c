@@ -584,6 +584,15 @@ struct CsmEngine {
     /* Zero-reload residual-stream steering vectors (per backbone layer) */
     PmBuffer steer_buf;       /* [16, 2048] */
     float steer_scale[CSM_B_LAYERS];
+    /* 4-axis contrast persona vectors + Speech Null-Space directional abliteration */
+    float *persona_vecs;      /* [CSM_PERSONA_COUNT * CSM_B_LAYERS * CSM_B_DIM] */
+    float *abliterate_vecs;   /* [CSM_B_LAYERS * CSM_B_DIM] */
+    uint32_t persona_layer_mask[CSM_PERSONA_COUNT];
+    uint32_t abliterate_layer_mask;
+    float persona_scales[CSM_PERSONA_COUNT];
+    float abliterate_scale;
+    int legacy_steer_active;
+    char steering_bundle_id[128];
 
     /* Built-in voice prompt cache */
     CsmPromptCache prompts[CSM_MAX_PROMPTS];
@@ -981,6 +990,7 @@ static int run_backbone_chunk_ex(
     const CsmSpeakOptions *abort_opts,
     uint64_t start_epoch,
     int *out_barge_in,
+    float (*capture_sum_h)[CSM_B_DIM],
     char *err,
     size_t errcap
 ) {
@@ -1100,6 +1110,25 @@ static int run_backbone_chunk_ex(
             pm_barrier(batch);
         }
 
+        /* Optional per-layer hidden-state capture (used only by /v1/hidden extraction) */
+        if (capture_sum_h) {
+            if (pm_wait(batch, NULL) != PM_OK) {
+                csm_set_err(err, errcap, "backbone capture wait failed: %s", pm_log());
+                return -1;
+            }
+            const float *hx = (const float *)pm_contents(e->b_x);
+            float *dst = capture_sum_h[l];
+            for (int t = 0; t < n_tok; t++) {
+                const float *row = hx + (size_t)t * CSM_B_DIM;
+                for (int d = 0; d < CSM_B_DIM; d++) dst[d] += row[d];
+            }
+            batch = NULL;
+            if (pm_begin_concurrent(&batch) != PM_OK) {
+                csm_set_err(err, errcap, "backbone capture pm_begin failed");
+                return -1;
+            }
+        }
+
         /* Sub-2ms preemption point every 4 backbone layers during single-token decode */
         if (abort_opts && n_tok == 1 && ((l & 3) == 3) && l + 1 < CSM_B_LAYERS) {
             if (pm_wait(batch, NULL) != PM_OK) {
@@ -1139,7 +1168,7 @@ static int run_backbone_chunk_ex(
 }
 
 static int run_backbone_chunk(CsmEngine *e, int n_tok, int pos_offset, int compute_cb0, char *err, size_t errcap) {
-    return run_backbone_chunk_ex(e, n_tok, pos_offset, compute_cb0, NULL, 0, NULL, err, errcap);
+    return run_backbone_chunk_ex(e, n_tok, pos_offset, compute_cb0, NULL, 0, NULL, NULL, err, errcap);
 }
 
 /* ---- Run Depth Decoder for `n_tok` (2 at step 0, 1 at steps 1..30) -> logits for `head_idx` ---- */
@@ -1684,6 +1713,8 @@ void csm_engine_close(CsmEngine *e) {
     if (e->lora_w_buf) pm_free(e->lora_w_buf);
     if (e->lora_tmp) pm_free(e->lora_tmp);
     if (e->steer_buf) pm_free(e->steer_buf);
+    free(e->persona_vecs);
+    free(e->abliterate_vecs);
     if (e->k.mod) pm_unload(e->k.mod);
     pthread_mutex_destroy(&e->info_mu);
     pthread_mutex_destroy(&e->mu);
@@ -1715,6 +1746,15 @@ static void sync_info_locked(CsmEngine *e) {
     int cached = 0;
     for (int i = 0; i < e->num_prompts; i++) if (e->prompts[i].kv_ready) cached++;
     snap.cached_prompts = cached;
+    int pmask = 0;
+    for (int p = 0; p < CSM_PERSONA_COUNT; p++) {
+        snap.persona_scales[p] = e->persona_scales[p];
+        if (e->persona_layer_mask[p] != 0) pmask |= (1 << p);
+    }
+    snap.persona_loaded_mask = pmask;
+    snap.abliterate_scale = e->abliterate_scale;
+    snap.abliterate_loaded = e->abliterate_layer_mask != 0 ? 1 : 0;
+    snprintf(snap.steering_bundle_id, sizeof(snap.steering_bundle_id), "%s", e->steering_bundle_id);
     pthread_mutex_lock(&e->info_mu);
     e->info_snap = snap;
     pthread_mutex_unlock(&e->info_mu);
@@ -1813,6 +1853,71 @@ static inline int check_barge_in(const CsmSpeakOptions *o, const CsmEngine *e, u
 
 /* ---- Speak (Full CSM-1B + Streaming Mimi 24 kHz) ---- */
 
+static int admit_persona_scale_f32(float raw, float *out_clamped) {
+    int non_fin = (isnan(raw) || isinf(raw)) ? 1 : 0;
+    int64_t raw_milli = 0;
+    if (!non_fin) {
+        double scaled = (double)raw * 1000.0;
+        if (scaled > 1e6) scaled = 1e6;
+        if (scaled < -1e6) scaled = -1e6;
+        raw_milli = (int64_t)llround(scaled);
+    }
+    int64_t adm = csm_admit_persona_scale_milli(non_fin, raw_milli);
+    if (adm <= -100000) return -1;
+    *out_clamped = (float)((double)adm / 1000.0);
+    return 0;
+}
+
+static int admit_abliterate_scale_f32(float raw, float *out_clamped) {
+    int non_fin = (isnan(raw) || isinf(raw)) ? 1 : 0;
+    int64_t raw_milli = 0;
+    if (!non_fin) {
+        double scaled = (double)raw * 1000.0;
+        if (scaled > 1e6) scaled = 1e6;
+        if (scaled < -1e6) scaled = -1e6;
+        raw_milli = (int64_t)llround(scaled);
+    }
+    int64_t adm = csm_admit_abliterate_scale_milli(non_fin, raw_milli);
+    if (adm <= -100000) return -1;
+    *out_clamped = (float)((double)adm / 1000.0);
+    return 0;
+}
+
+static void recompose_persona_steering_locked(CsmEngine *e, const float scales[CSM_PERSONA_COUNT], float ab_scale) {
+    if (!e || !e->steer_buf) return;
+    if (e->legacy_steer_active) return;
+    float *base = (float *)pm_contents(e->steer_buf);
+    for (int l = 0; l < CSM_B_LAYERS; l++) {
+        float *dst = base + (size_t)l * CSM_B_DIM;
+        int any = 0;
+        if (csm_is_middle_layer(l, CSM_B_LAYERS) == 1) {
+            for (int p = 0; p < CSM_PERSONA_COUNT; p++) {
+                if (scales[p] != 0.0f && e->persona_vecs && ((e->persona_layer_mask[p] >> l) & 1u)) {
+                    const float *src = e->persona_vecs + ((size_t)p * CSM_B_LAYERS + (size_t)l) * CSM_B_DIM;
+                    float c = scales[p];
+                    if (!any) {
+                        for (int d = 0; d < CSM_B_DIM; d++) dst[d] = c * src[d];
+                        any = 1;
+                    } else {
+                        for (int d = 0; d < CSM_B_DIM; d++) dst[d] += c * src[d];
+                    }
+                }
+            }
+            if (ab_scale != 0.0f && e->abliterate_vecs && ((e->abliterate_layer_mask >> l) & 1u)) {
+                const float *src = e->abliterate_vecs + (size_t)l * CSM_B_DIM;
+                float neg = -ab_scale;
+                if (!any) {
+                    for (int d = 0; d < CSM_B_DIM; d++) dst[d] = neg * src[d];
+                    any = 1;
+                } else {
+                    for (int d = 0; d < CSM_B_DIM; d++) dst[d] += neg * src[d];
+                }
+            }
+        }
+        e->steer_scale[l] = any ? 1.0f : 0.0f;
+    }
+}
+
 int csm_engine_speak(
     CsmEngine *e,
     const char *text,
@@ -1836,6 +1941,16 @@ int csm_engine_speak(
     int req_chunk_frames = o.stream_chunk_frames;
     int max_chunk_buf = (int)csm_schedule_mimi_chunk(1, req_chunk_frames, 64);
     if (max_chunk_buf < 8) max_chunk_buf = 8;
+
+    float req_persona_scales[CSM_PERSONA_COUNT] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (o.has_persona_scales) {
+        for (int p = 0; p < CSM_PERSONA_COUNT; p++) {
+            if (admit_persona_scale_f32(o.persona_scales[p], &req_persona_scales[p]) != 0) {
+                csm_set_err(err, errcap, "non-finite persona_scales[%d] rejected", p);
+                return -1;
+            }
+        }
+    }
 
     uint64_t rng = o.seed ? o.seed : ((uint64_t)time(NULL) ^ ((uint64_t)(uintptr_t)&o << 13) ^ 0x9e3779b97f4a7c15ULL);
     if (rng == 0) rng = 1;
@@ -2008,7 +2123,12 @@ int csm_engine_speak(
     for (int i = 0; i < gen_tlen; i++) fill_text_embed(e, gen_ids[i], gen_embs + (size_t)i * CSM_B_DIM);
     free(gen_ids);
 
+    if (o.has_persona_scales) {
+        recompose_persona_steering_locked(e, req_persona_scales, e->abliterate_scale);
+    }
+
     if (prefill_embeddings(e, gen_embs, gen_tlen, &cur_pos, 1, err, errcap) != 0) {
+        if (o.has_persona_scales) recompose_persona_steering_locked(e, e->persona_scales, e->abliterate_scale);
         free(gen_embs);
         pthread_mutex_unlock(&e->mu);
         return -1;
@@ -2023,6 +2143,7 @@ int csm_engine_speak(
     float *pcm_cap = capture_pcm ? (float *)malloc((size_t)max_frames * 1920u * sizeof(float)) : NULL;
     float *chunk_pcm = (float *)malloc((size_t)max_chunk_buf * 1920u * sizeof(float));
     if (!all_codes || (capture_pcm && !pcm_cap) || !chunk_pcm) {
+        if (o.has_persona_scales) recompose_persona_steering_locked(e, e->persona_scales, e->abliterate_scale);
         free(all_codes); free(pcm_cap); free(chunk_pcm);
         pthread_mutex_unlock(&e->mu);
         csm_set_err(err, errcap, "OOM allocating generation buffers");
@@ -2043,7 +2164,7 @@ int csm_engine_speak(
         if (f > 0) {
             /* Feed previous audio frame sum embedding into backbone at `cur_pos` */
             fill_audio_frame_embed(e, all_codes + (f - 1) * 32, (float *)pm_contents(e->b_x));
-            if (run_backbone_chunk_ex(e, 1, cur_pos, 1, &o, start_epoch, &barge_in_cancelled, err, errcap) != 0) { aborted = 1; break; }
+            if (run_backbone_chunk_ex(e, 1, cur_pos, 1, &o, start_epoch, &barge_in_cancelled, NULL, err, errcap) != 0) { aborted = 1; break; }
             cur_pos++;
             if (check_barge_in(&o, e, start_epoch)) { aborted = 1; barge_in_cancelled = 1; break; }
         }
@@ -2134,6 +2255,10 @@ int csm_engine_speak(
             }
             decoded_frames += cnt;
         }
+    }
+
+    if (o.has_persona_scales) {
+        recompose_persona_steering_locked(e, e->persona_scales, e->abliterate_scale);
     }
 
     double t_end = csm_now_ms();
@@ -2587,10 +2712,15 @@ int csm_engine_set_steering(CsmEngine *e, int layer_idx, const float *vec_2048, 
         csm_set_err(err, errcap, "invalid steering layer or vector");
         return -1;
     }
+    if (isnan(scale) || isinf(scale)) {
+        csm_set_err(err, errcap, "non-finite steering scale rejected");
+        return -1;
+    }
     pthread_mutex_lock(&e->mu);
     float *dst = (float *)pm_contents(e->steer_buf) + (size_t)layer_idx * CSM_B_DIM;
     memcpy(dst, vec_2048, CSM_B_DIM * sizeof(float));
     e->steer_scale[layer_idx] = scale;
+    e->legacy_steer_active = 1;
     invalidate_prompt_kv_caches(e);
     pthread_mutex_unlock(&e->mu);
     return 0;
@@ -2600,8 +2730,363 @@ void csm_engine_clear_steering(CsmEngine *e) {
     if (!e) return;
     pthread_mutex_lock(&e->mu);
     memset(e->steer_scale, 0, sizeof(e->steer_scale));
+    e->legacy_steer_active = 0;
     invalidate_prompt_kv_caches(e);
     pthread_mutex_unlock(&e->mu);
+}
+
+int csm_engine_set_persona_vector(
+    CsmEngine *e,
+    int persona_idx,
+    int layer_idx,
+    const float *vec_2048,
+    char *err,
+    size_t errcap
+) {
+    if (!e || persona_idx < 0 || persona_idx >= CSM_PERSONA_COUNT || layer_idx < 0 || layer_idx >= CSM_B_LAYERS || !vec_2048) {
+        csm_set_err(err, errcap, "invalid persona_idx, layer_idx, or vector");
+        return -1;
+    }
+    for (int d = 0; d < CSM_B_DIM; d++) {
+        if (isnan(vec_2048[d]) || isinf(vec_2048[d])) {
+            csm_set_err(err, errcap, "non-finite element in persona vector");
+            return -1;
+        }
+    }
+    pthread_mutex_lock(&e->mu);
+    if (!e->persona_vecs) {
+        e->persona_vecs = (float *)calloc((size_t)CSM_PERSONA_COUNT * CSM_B_LAYERS * CSM_B_DIM, sizeof(float));
+        if (!e->persona_vecs) {
+            pthread_mutex_unlock(&e->mu);
+            csm_set_err(err, errcap, "OOM allocating persona vector table");
+            return -1;
+        }
+    }
+    float *dst = e->persona_vecs + ((size_t)persona_idx * CSM_B_LAYERS + (size_t)layer_idx) * CSM_B_DIM;
+    memcpy(dst, vec_2048, CSM_B_DIM * sizeof(float));
+    e->persona_layer_mask[persona_idx] |= (1u << layer_idx);
+    e->legacy_steer_active = 0;
+    recompose_persona_steering_locked(e, e->persona_scales, e->abliterate_scale);
+    sync_info_locked(e);
+    pthread_mutex_unlock(&e->mu);
+    return 0;
+}
+
+int csm_engine_set_persona_scales(
+    CsmEngine *e,
+    const float scales[CSM_PERSONA_COUNT],
+    char *err,
+    size_t errcap
+) {
+    if (!e || !scales) {
+        csm_set_err(err, errcap, "missing engine or persona scales");
+        return -1;
+    }
+    float clamped[CSM_PERSONA_COUNT];
+    for (int p = 0; p < CSM_PERSONA_COUNT; p++) {
+        if (admit_persona_scale_f32(scales[p], &clamped[p]) != 0) {
+            csm_set_err(err, errcap, "non-finite persona_scales[%d] rejected", p);
+            return -1;
+        }
+    }
+    pthread_mutex_lock(&e->mu);
+    for (int p = 0; p < CSM_PERSONA_COUNT; p++) e->persona_scales[p] = clamped[p];
+    e->legacy_steer_active = 0;
+    recompose_persona_steering_locked(e, e->persona_scales, e->abliterate_scale);
+    sync_info_locked(e);
+    pthread_mutex_unlock(&e->mu);
+    return 0;
+}
+
+int csm_engine_set_abliteration(
+    CsmEngine *e,
+    int layer_idx,
+    const float *vec_2048,
+    float scale,
+    char *err,
+    size_t errcap
+) {
+    if (!e) { csm_set_err(err, errcap, "missing engine"); return -1; }
+    float clamped_scale = 0.0f;
+    if (admit_abliterate_scale_f32(scale, &clamped_scale) != 0) {
+        csm_set_err(err, errcap, "non-finite abliterate scale rejected");
+        return -1;
+    }
+    if (layer_idx >= 0) {
+        if (layer_idx >= CSM_B_LAYERS || !vec_2048) {
+            csm_set_err(err, errcap, "invalid abliteration layer or vector");
+            return -1;
+        }
+        for (int d = 0; d < CSM_B_DIM; d++) {
+            if (isnan(vec_2048[d]) || isinf(vec_2048[d])) {
+                csm_set_err(err, errcap, "non-finite element in abliteration vector");
+                return -1;
+            }
+        }
+    }
+    pthread_mutex_lock(&e->mu);
+    if (layer_idx >= 0) {
+        if (!e->abliterate_vecs) {
+            e->abliterate_vecs = (float *)calloc((size_t)CSM_B_LAYERS * CSM_B_DIM, sizeof(float));
+            if (!e->abliterate_vecs) {
+                pthread_mutex_unlock(&e->mu);
+                csm_set_err(err, errcap, "OOM allocating abliteration vector table");
+                return -1;
+            }
+        }
+        memcpy(e->abliterate_vecs + (size_t)layer_idx * CSM_B_DIM, vec_2048, CSM_B_DIM * sizeof(float));
+        e->abliterate_layer_mask |= (1u << layer_idx);
+    }
+    e->abliterate_scale = clamped_scale;
+    e->legacy_steer_active = 0;
+    recompose_persona_steering_locked(e, e->persona_scales, e->abliterate_scale);
+    sync_info_locked(e);
+    pthread_mutex_unlock(&e->mu);
+    return 0;
+}
+
+int csm_engine_load_steering_bundle(
+    CsmEngine *e,
+    const char *path,
+    char *err,
+    size_t errcap
+) {
+    if (!e || !path || !path[0]) { csm_set_err(err, errcap, "missing steering bundle path"); return -1; }
+    FILE *fp = fopen(path, "rb");
+    if (!fp) { csm_set_err(err, errcap, "failed to open steering bundle: %s", path); return -1; }
+
+    uint8_t hdr[96];
+    if (fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) {
+        fclose(fp);
+        csm_set_err(err, errcap, "truncated PSV1 header");
+        return -1;
+    }
+    if (memcmp(hdr, "PSV1", 4) != 0) {
+        fclose(fp);
+        csm_set_err(err, errcap, "invalid steering bundle magic (expected PSV1)");
+        return -1;
+    }
+    uint32_t n_personas = 0, n_layers = 0, dim = 0;
+    uint32_t layer_mask = 0, persona_mask = 0, has_ab = 0;
+    float def_ab_scale = 0.0f;
+    memcpy(&n_personas, hdr + 4, 4);
+    memcpy(&n_layers, hdr + 8, 4);
+    memcpy(&dim, hdr + 12, 4);
+    char bundle_id[65];
+    memcpy(bundle_id, hdr + 16, 64);
+    bundle_id[64] = '\0';
+    memcpy(&layer_mask, hdr + 80, 4);
+    memcpy(&persona_mask, hdr + 84, 4);
+    memcpy(&has_ab, hdr + 88, 4);
+    memcpy(&def_ab_scale, hdr + 92, 4);
+
+    if (n_personas != CSM_PERSONA_COUNT || n_layers != CSM_B_LAYERS || dim != CSM_B_DIM) {
+        fclose(fp);
+        csm_set_err(err, errcap, "PSV1 shape mismatch (%u, %u, %u)", n_personas, n_layers, dim);
+        return -1;
+    }
+    float clamped_ab = 0.0f;
+    if (admit_abliterate_scale_f32(def_ab_scale, &clamped_ab) != 0) {
+        fclose(fp);
+        csm_set_err(err, errcap, "PSV1 non-finite default_abliterate_scale");
+        return -1;
+    }
+
+    float *pvecs = (float *)calloc((size_t)CSM_PERSONA_COUNT * CSM_B_LAYERS * CSM_B_DIM, sizeof(float));
+    float *abvecs = has_ab ? (float *)calloc((size_t)CSM_B_LAYERS * CSM_B_DIM, sizeof(float)) : NULL;
+    if (!pvecs || (has_ab && !abvecs)) {
+        free(pvecs); free(abvecs); fclose(fp);
+        csm_set_err(err, errcap, "OOM loading PSV1 steering bundle");
+        return -1;
+    }
+
+    uint32_t pmasks[CSM_PERSONA_COUNT] = {0, 0, 0, 0};
+    uint32_t abmask = 0;
+    for (int p = 0; p < CSM_PERSONA_COUNT; p++) {
+        if (!((persona_mask >> p) & 1u)) continue;
+        for (int l = 0; l < CSM_B_LAYERS; l++) {
+            if (!((layer_mask >> l) & 1u)) continue;
+            float *dst = pvecs + ((size_t)p * CSM_B_LAYERS + (size_t)l) * CSM_B_DIM;
+            if (fread(dst, sizeof(float), CSM_B_DIM, fp) != CSM_B_DIM) {
+                free(pvecs); free(abvecs); fclose(fp);
+                csm_set_err(err, errcap, "truncated PSV1 persona vector (p=%d, l=%d)", p, l);
+                return -1;
+            }
+            for (int d = 0; d < CSM_B_DIM; d++) {
+                if (isnan(dst[d]) || isinf(dst[d])) {
+                    free(pvecs); free(abvecs); fclose(fp);
+                    csm_set_err(err, errcap, "non-finite element in PSV1 persona vector");
+                    return -1;
+                }
+            }
+            pmasks[p] |= (1u << l);
+        }
+    }
+    if (has_ab) {
+        for (int l = 0; l < CSM_B_LAYERS; l++) {
+            if (!((layer_mask >> l) & 1u)) continue;
+            float *dst = abvecs + (size_t)l * CSM_B_DIM;
+            if (fread(dst, sizeof(float), CSM_B_DIM, fp) != CSM_B_DIM) {
+                free(pvecs); free(abvecs); fclose(fp);
+                csm_set_err(err, errcap, "truncated PSV1 abliteration vector (l=%d)", l);
+                return -1;
+            }
+            for (int d = 0; d < CSM_B_DIM; d++) {
+                if (isnan(dst[d]) || isinf(dst[d])) {
+                    free(pvecs); free(abvecs); fclose(fp);
+                    csm_set_err(err, errcap, "non-finite element in PSV1 abliteration vector");
+                    return -1;
+                }
+            }
+            abmask |= (1u << l);
+        }
+    }
+    fclose(fp);
+
+    pthread_mutex_lock(&e->mu);
+    free(e->persona_vecs);
+    free(e->abliterate_vecs);
+    e->persona_vecs = pvecs;
+    e->abliterate_vecs = abvecs;
+    for (int p = 0; p < CSM_PERSONA_COUNT; p++) e->persona_layer_mask[p] = pmasks[p];
+    e->abliterate_layer_mask = abmask;
+    e->abliterate_scale = has_ab ? clamped_ab : 0.0f;
+    snprintf(e->steering_bundle_id, sizeof(e->steering_bundle_id), "%s", bundle_id[0] ? bundle_id : path);
+    e->legacy_steer_active = 0;
+    recompose_persona_steering_locked(e, e->persona_scales, e->abliterate_scale);
+    sync_info_locked(e);
+    pthread_mutex_unlock(&e->mu);
+    return 0;
+}
+
+void csm_engine_clear_persona_steering(CsmEngine *e, int unload_vectors) {
+    if (!e) return;
+    pthread_mutex_lock(&e->mu);
+    memset(e->persona_scales, 0, sizeof(e->persona_scales));
+    e->abliterate_scale = 0.0f;
+    if (unload_vectors) {
+        free(e->persona_vecs); e->persona_vecs = NULL;
+        free(e->abliterate_vecs); e->abliterate_vecs = NULL;
+        memset(e->persona_layer_mask, 0, sizeof(e->persona_layer_mask));
+        e->abliterate_layer_mask = 0;
+        e->steering_bundle_id[0] = '\0';
+    }
+    e->legacy_steer_active = 0;
+    recompose_persona_steering_locked(e, e->persona_scales, e->abliterate_scale);
+    sync_info_locked(e);
+    pthread_mutex_unlock(&e->mu);
+}
+
+int csm_engine_extract_hidden(
+    CsmEngine *e,
+    const char *text,
+    const CsmSpeakOptions *opts,
+    float out_layer_h[CSM_BACKBONE_LAYERS][CSM_BACKBONE_DIM],
+    float out_cb0_logits[CSM_AUDIO_VOCAB],
+    char *err,
+    size_t errcap
+) {
+    if (!e || !text || !text[0] || !out_layer_h) {
+        csm_set_err(err, errcap, "missing engine, text, or out_layer_h");
+        return -1;
+    }
+    CsmSpeakOptions o = {0};
+    if (opts) o = *opts;
+    else o.use_default_prompt = 1;
+
+    float req_persona_scales[CSM_PERSONA_COUNT] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (o.has_persona_scales) {
+        for (int p = 0; p < CSM_PERSONA_COUNT; p++) {
+            if (admit_persona_scale_f32(o.persona_scales[p], &req_persona_scales[p]) != 0) {
+                csm_set_err(err, errcap, "non-finite persona_scales[%d] rejected", p);
+                return -1;
+            }
+        }
+    }
+
+    pthread_mutex_lock(&e->mu);
+    int cur_pos = 0;
+    int speaker_id = o.speaker_id;
+
+    if (o.use_default_prompt) {
+        CsmPromptCache *pc = select_builtin_prompt(e, o.voice, &speaker_id);
+        if (pc) {
+            if (ensure_prompt_kv(e, pc, err, errcap) != 0) {
+                pthread_mutex_unlock(&e->mu);
+                return -1;
+            }
+            size_t kv_bytes = (size_t)pc->kv_len * CSM_B_KVDIM * sizeof(float);
+            for (int l = 0; l < CSM_B_LAYERS; l++) {
+                memcpy(pm_contents(e->b_kc[l]), pc->k_snap[l], kv_bytes);
+                memcpy(pm_contents(e->b_vc[l]), pc->v_snap[l], kv_bytes);
+            }
+            cur_pos = pc->kv_len;
+        }
+    }
+
+    int32_t *gen_ids = NULL;
+    int gen_tlen = 0;
+    if (csm_tok_encode_segment(e->tok, speaker_id, text, &gen_ids, &gen_tlen) != 0 || gen_tlen <= 0) {
+        free(gen_ids);
+        pthread_mutex_unlock(&e->mu);
+        csm_set_err(err, errcap, "failed to tokenize text for hidden extraction");
+        return -1;
+    }
+    if (cur_pos + gen_tlen >= CSM_B_MAXSEQ) {
+        free(gen_ids);
+        pthread_mutex_unlock(&e->mu);
+        csm_set_err(err, errcap, "text exceeds CSM-1B 2048 context");
+        return -1;
+    }
+
+    float *gen_embs = (float *)malloc((size_t)gen_tlen * CSM_B_DIM * sizeof(float));
+    if (!gen_embs) {
+        free(gen_ids);
+        pthread_mutex_unlock(&e->mu);
+        csm_set_err(err, errcap, "OOM allocating hidden extraction embeddings");
+        return -1;
+    }
+    for (int i = 0; i < gen_tlen; i++) fill_text_embed(e, gen_ids[i], gen_embs + (size_t)i * CSM_B_DIM);
+    free(gen_ids);
+
+    memset(out_layer_h, 0, sizeof(float) * CSM_B_LAYERS * CSM_B_DIM);
+    if (o.has_persona_scales) {
+        recompose_persona_steering_locked(e, req_persona_scales, e->abliterate_scale);
+    }
+
+    int max_chunk = (gen_tlen <= 32) ? 8 : CSM_MAX_PREFILL_CHUNK;
+    int off = 0;
+    int rc = 0;
+    while (off < gen_tlen) {
+        int chunk = gen_tlen - off;
+        if (chunk > max_chunk) chunk = max_chunk;
+        int is_last = (off + chunk == gen_tlen);
+        memcpy(pm_contents(e->b_x), gen_embs + (size_t)off * CSM_B_DIM, (size_t)chunk * CSM_B_DIM * sizeof(float));
+        rc = run_backbone_chunk_ex(
+            e, chunk, cur_pos, (is_last && out_cb0_logits != NULL) ? 1 : 0,
+            NULL, 0, NULL, out_layer_h, err, errcap
+        );
+        if (rc != 0) break;
+        cur_pos += chunk;
+        off += chunk;
+    }
+
+    if (rc == 0) {
+        float inv_n = 1.0f / (float)gen_tlen;
+        for (int l = 0; l < CSM_B_LAYERS; l++) {
+            for (int d = 0; d < CSM_B_DIM; d++) out_layer_h[l][d] *= inv_n;
+        }
+        if (out_cb0_logits) {
+            memcpy(out_cb0_logits, pm_contents(e->b_cb0_logits), CSM_AVOCAB * sizeof(float));
+        }
+    }
+
+    if (o.has_persona_scales) {
+        recompose_persona_steering_locked(e, e->persona_scales, e->abliterate_scale);
+    }
+    free(gen_embs);
+    pthread_mutex_unlock(&e->mu);
+    return rc;
 }
 
 int csm_engine_smart_turn(
