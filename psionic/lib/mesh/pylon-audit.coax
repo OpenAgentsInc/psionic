@@ -12,6 +12,7 @@
 #load "selection.coax";
 #load "../distance.coax";
 #load "../device/pq-top128-commit.coax";
+#load "bep52-row-audit.coax";
 #authority;
 
 PA_TOP_K :: 128;
@@ -361,6 +362,32 @@ pa_audit_job :: (
   };
 }
 
+// Fail-closed composition of IR7 top-128 verdict, BEP 52 VRF weight-row opening verdict,
+// and optional Ch 234 <exec_call> span verdict (OO-07 / #14661).
+pa_verdict_known :: (v: int) -> bool #effects(all) {
+  return v == PA_VERDICT_SKIPPED || v == PA_VERDICT_PASS || v == PA_VERDICT_LOST || v == PA_VERDICT_STRIKE;
+}
+
+pa_combine_ir7_and_bep52_verdict :: (
+  ir7_verdict: int,
+  row_verdict: int,
+  exec_verdict: int
+) -> int #export_c #effects(all) {
+  if !pa_verdict_known(ir7_verdict) || !pa_verdict_known(row_verdict) || !pa_verdict_known(exec_verdict) {
+    return PA_VERDICT_STRIKE;
+  }
+  if ir7_verdict == PA_VERDICT_STRIKE || row_verdict == PA_VERDICT_STRIKE || exec_verdict == PA_VERDICT_STRIKE {
+    return PA_VERDICT_STRIKE;
+  }
+  if ir7_verdict == PA_VERDICT_LOST || row_verdict == PA_VERDICT_LOST || exec_verdict == PA_VERDICT_LOST {
+    return PA_VERDICT_LOST;
+  }
+  if ir7_verdict == PA_VERDICT_PASS || row_verdict == PA_VERDICT_PASS || exec_verdict == PA_VERDICT_PASS {
+    return PA_VERDICT_PASS;
+  }
+  return PA_VERDICT_SKIPPED;
+}
+
 #test "pylon-audit: FLOPs ratio, policy bounds, and exact BF16 decoding (#1199)" {
   #assert pa_flops_ratio(8, 1024, 64) == 1.03125;
   #assert pa_flops_ratio(8, 1, 1) == 1.03125;
@@ -696,4 +723,60 @@ pa_audit_job :: (
   #assert pa_audit_job(pol, 512, 6, 50, 3, jctx[..], root_honest[..], vsec[..], ref_stream[0 ..< 6 * 768 - 1], honest_stream[..], picked[..]).status == PA_STATUS_SHAPE;
   #assert pa_audit_job(pol, 512, 6, 50, 3, jctx[..], root_honest[..], vsec[..], ref_stream[..], honest_stream[0 ..< 6 * 768 - 1], picked[..]).status == PA_STATUS_SHAPE;
   #assert pa_audit_job(pol, 512, 6, 50, 3, jctx[..], root_honest[..], vsec[..], ref_stream[..], honest_stream[..], picked[0..<3]).status == PA_STATUS_SHAPE;
+}
+
+#test "pylon-audit: hybrid IR7 + BEP 52 VRF row opening + Ch 234 exec span composition (OO-07)" {
+  #assert PA_VERDICT_SKIPPED == B52_VERDICT_SKIPPED && PA_VERDICT_PASS == B52_VERDICT_PASS && PA_VERDICT_STRIKE == B52_VERDICT_STRIKE;
+
+  // All combinations of skipped / pass / lost / strike / unknown fail-closed
+  #assert pa_combine_ir7_and_bep52_verdict(PA_VERDICT_SKIPPED, PA_VERDICT_SKIPPED, PA_VERDICT_SKIPPED) == PA_VERDICT_SKIPPED;
+  #assert pa_combine_ir7_and_bep52_verdict(PA_VERDICT_PASS, PA_VERDICT_SKIPPED, PA_VERDICT_SKIPPED) == PA_VERDICT_PASS;
+  #assert pa_combine_ir7_and_bep52_verdict(PA_VERDICT_SKIPPED, PA_VERDICT_PASS, PA_VERDICT_SKIPPED) == PA_VERDICT_PASS;
+  #assert pa_combine_ir7_and_bep52_verdict(PA_VERDICT_SKIPPED, PA_VERDICT_SKIPPED, PA_VERDICT_PASS) == PA_VERDICT_PASS;
+  #assert pa_combine_ir7_and_bep52_verdict(PA_VERDICT_PASS, PA_VERDICT_PASS, PA_VERDICT_PASS) == PA_VERDICT_PASS;
+  #assert pa_combine_ir7_and_bep52_verdict(PA_VERDICT_LOST, PA_VERDICT_PASS, PA_VERDICT_PASS) == PA_VERDICT_LOST;
+  #assert pa_combine_ir7_and_bep52_verdict(PA_VERDICT_PASS, PA_VERDICT_LOST, PA_VERDICT_PASS) == PA_VERDICT_LOST;
+  #assert pa_combine_ir7_and_bep52_verdict(PA_VERDICT_PASS, PA_VERDICT_PASS, PA_VERDICT_LOST) == PA_VERDICT_LOST;
+  #assert pa_combine_ir7_and_bep52_verdict(PA_VERDICT_STRIKE, PA_VERDICT_PASS, PA_VERDICT_PASS) == PA_VERDICT_STRIKE;
+  #assert pa_combine_ir7_and_bep52_verdict(PA_VERDICT_PASS, PA_VERDICT_STRIKE, PA_VERDICT_PASS) == PA_VERDICT_STRIKE;
+  #assert pa_combine_ir7_and_bep52_verdict(PA_VERDICT_PASS, PA_VERDICT_PASS, PA_VERDICT_STRIKE) == PA_VERDICT_STRIKE;
+  #assert pa_combine_ir7_and_bep52_verdict(-1, PA_VERDICT_PASS, PA_VERDICT_PASS) == PA_VERDICT_STRIKE;
+  #assert pa_combine_ir7_and_bep52_verdict(PA_VERDICT_PASS, 4, PA_VERDICT_PASS) == PA_VERDICT_STRIKE;
+  #assert pa_combine_ir7_and_bep52_verdict(PA_VERDICT_PASS, PA_VERDICT_PASS, 99) == PA_VERDICT_STRIKE;
+
+  // End-to-end hybrid check: VRF draw -> BEP 52 row opening -> Ch 234 exec span -> combined PASS vs STRIKE
+  turn_root: [32] u8; vrf_seed: [32] u8;
+  for i: 0..<32 { turn_root[i] = cast,trunc(u8) (0x31 + i); vrf_seed[i] = cast,trunc(u8) (0x71 + i); }
+  draw := b52_vrf_draw_turn(
+    B52RowDrawSpec.{draw_modulus = 1, num_layers = 8, num_positions = 16, num_tokens = 8, k_layers = 2, k_positions = 2, k_tokens = 2},
+    turn_root[..],
+    vrf_seed[..]
+  );
+  #assert draw.status == B52_STATUS_OK && draw.selected;
+
+  blk: [256] u8;
+  blk[0] = 0x80; blk[1] = 0x3f; // 1.0
+  blk[2] = 0x00; blk[3] = 0x40; // 2.0
+  mroot: [32] u8;
+  #assert sha256_hash_checked(blk[..], mroot[..], false) == SHA_OK;
+  act := [2] f64.[3.0, 4.0]; // dot = 1*3 + 2*4 = 11.0
+  empty_u8: [1] u8;
+  op := B52RowOpening.{
+    total_blocks = 1, block_index = 0, tensor_file_offset = 0, tensor_byte_len = 256,
+    row_offset_in_tensor = 0, row_byte_len = 4, row_elems = 2, has_lora = false, claimed_proj = 11.0
+  };
+  row_ok := b52_verify_row_opening(op, mroot[..], blk[..], empty_u8[0..<0], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.001);
+  #assert row_ok.verdict == PA_VERDICT_PASS;
+
+  call_b := [4] u8.['c', 'a', 'l', 'l'];
+  out_b := [2] u8.['o', 'k'];
+  ex_dig: [32] u8;
+  #assert pa_compute_exec_span_digest(mroot[..], call_b[..], out_b[..], ex_dig[..]);
+  ex_ok := pa_verify_exec_span_digest(mroot[..], call_b[..], out_b[..], ex_dig[..]);
+  #assert pa_combine_ir7_and_bep52_verdict(PA_VERDICT_PASS, row_ok.verdict, ex_ok) == PA_VERDICT_PASS;
+
+  // Forged weight projection forces overall hybrid STRIKE even when IR7 and exec span passed
+  op_bad := op; op_bad.claimed_proj = 9.0;
+  row_bad := b52_verify_row_opening(op_bad, mroot[..], blk[..], empty_u8[0..<0], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.001);
+  #assert pa_combine_ir7_and_bep52_verdict(PA_VERDICT_PASS, row_bad.verdict, ex_ok) == PA_VERDICT_STRIKE;
 }

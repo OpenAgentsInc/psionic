@@ -1,0 +1,898 @@
+// Zero-HF-Dependency BEP 52 VRF Weight-Row Opening & Ch 234 <exec_call> Span Audit Policy
+// (`psionic/lib/mesh/bep52-row-audit.coax`, OpenAgentsInc/openagents#14661 / OO-07).
+//
+// Anchors post-commit commit-llm weight-row spot checks directly to signed
+// `psionic-tensor-manifest-v1` (#1216) BEP 52 16 KiB SHA-256 Merkle weight chunks:
+//   1. Unpredictable post-commit VRF draw (`1-in-N`, default `1-in-10` turns) selecting
+//      `k_layers <= 4` x `k_positions <= 4` x `k_tokens <= 4` from `(turn_merkle_root, checker_vrf_seed)`.
+//   2. Fail-closed BEP 52 16 KiB SHA-256 Merkle chunk inclusion verification against pinned
+//      `model_merkle_root` + manifest tensor byte-offset containment + optional `lora_sha256` delta row.
+//   3. Compensated `binary64` (Neumaier) reference dot-product and centered projection tolerance
+//      check (`PA_VERDICT_PASS` vs `PA_VERDICT_STRIKE`).
+//   4. Deterministic Ch 234 `<exec_call>` span digest verifier (`pa_verify_exec_span_digest`) for OO-06.
+#load "@coax/crypto/bytes.coax";
+#load "@coax/crypto/sha256.coax";
+#authority;
+
+B52_BLOCK_BYTES :: 16384;
+B52_MAX_PROOF_DEPTH :: 28;
+B52_DEFAULT_DRAW_MOD :: 10;
+B52_MAX_DRAW_MOD :: 256;
+B52_MAX_K_LAYERS :: 4;
+B52_MAX_K_POSITIONS :: 4;
+B52_MAX_K_TOKENS :: 4;
+B52_MAX_ROW_ELEMS :: 4096;
+B52_MAX_FINITE :: 1.0e150;
+B52_MAX_TOLERANCE :: 1.0e6;
+
+B52_STATUS_OK :: 0;
+B52_STATUS_SHAPE :: 1;
+B52_STATUS_MERKLE :: 2;
+B52_STATUS_OFFSET :: 3;
+B52_STATUS_LORA :: 4;
+B52_STATUS_MISSING :: 5;
+
+B52_VERDICT_SKIPPED :: 0;
+B52_VERDICT_PASS :: 1;
+B52_VERDICT_STRIKE :: 3;
+
+B52RowDrawSpec :: struct {
+  draw_modulus: int;
+  num_layers: int;
+  num_positions: int;
+  num_tokens: int;
+  k_layers: int;
+  k_positions: int;
+  k_tokens: int;
+}
+
+B52RowDraw :: struct {
+  status: int;
+  selected: bool;
+  vrf_u64: u64;
+  k_layers: int;
+  k_positions: int;
+  k_tokens: int;
+  layers: [B52_MAX_K_LAYERS] int;
+  positions: [B52_MAX_K_POSITIONS] int;
+  tokens: [B52_MAX_K_TOKENS] int;
+}
+
+B52RowOpening :: struct {
+  total_blocks: int;
+  block_index: int;
+  tensor_file_offset: int;
+  tensor_byte_len: int;
+  row_offset_in_tensor: int;
+  row_byte_len: int;
+  row_elems: int;
+  has_lora: bool;
+  claimed_proj: f64;
+}
+
+B52RowAuditResult :: struct {
+  status: int;
+  verdict: int;
+  ref_dot: f64;
+  abs_error: f64;
+  lora_applied: bool;
+}
+
+// ---------------------------------------------------------------------------
+// Checks first (#forall + #test)
+// ---------------------------------------------------------------------------
+
+#forall "bep52-row-audit: tree depth matches exact ceil(log2(total_blocks)) boundaries" n:1..<18 {
+  d := b52_tree_depth(n);
+  expected := ifx n <= 1 then 0 else ifx n <= 2 then 1 else ifx n <= 4 then 2 else ifx n <= 8 then 3 else ifx n <= 16 then 4 else 5;
+  #assert d == expected;
+}
+
+#test "bep52-row-audit: VRF draw spec bounds, unpredictability, 1-in-N gating, and distinct indices" {
+  valid := B52RowDrawSpec.{
+    draw_modulus = B52_DEFAULT_DRAW_MOD,
+    num_layers = 40,
+    num_positions = 128,
+    num_tokens = 32,
+    k_layers = 4,
+    k_positions = 4,
+    k_tokens = 4
+  };
+  #assert b52_vrf_draw_spec_ok(valid);
+
+  // Boundary edges for every field in B52RowDrawSpec
+  b := valid; b.draw_modulus = 0; #assert !b52_vrf_draw_spec_ok(b);
+  b = valid; b.draw_modulus = 1; #assert b52_vrf_draw_spec_ok(b);
+  b = valid; b.draw_modulus = B52_MAX_DRAW_MOD; #assert b52_vrf_draw_spec_ok(b);
+  b = valid; b.draw_modulus = B52_MAX_DRAW_MOD + 1; #assert !b52_vrf_draw_spec_ok(b);
+
+  b = valid; b.num_layers = 0; b.k_layers = 1; #assert !b52_vrf_draw_spec_ok(b);
+  b = valid; b.num_layers = 1; b.k_layers = 1; #assert b52_vrf_draw_spec_ok(b);
+  b = valid; b.k_layers = 0; #assert !b52_vrf_draw_spec_ok(b);
+  b = valid; b.k_layers = 5; #assert !b52_vrf_draw_spec_ok(b);
+  b = valid; b.num_layers = 3; b.k_layers = 4; #assert !b52_vrf_draw_spec_ok(b);
+  b = valid; b.num_layers = 4; b.k_layers = 4; #assert b52_vrf_draw_spec_ok(b);
+
+  b = valid; b.num_positions = 0; b.k_positions = 1; #assert !b52_vrf_draw_spec_ok(b);
+  b = valid; b.k_positions = 0; #assert !b52_vrf_draw_spec_ok(b);
+  b = valid; b.k_positions = 5; #assert !b52_vrf_draw_spec_ok(b);
+  b = valid; b.num_positions = 2; b.k_positions = 3; #assert !b52_vrf_draw_spec_ok(b);
+  b = valid; b.num_positions = 1; b.k_positions = 1; #assert b52_vrf_draw_spec_ok(b);
+
+  b = valid; b.num_tokens = 0; b.k_tokens = 1; #assert !b52_vrf_draw_spec_ok(b);
+  b = valid; b.k_tokens = 0; #assert !b52_vrf_draw_spec_ok(b);
+  b = valid; b.k_tokens = 5; #assert !b52_vrf_draw_spec_ok(b);
+  b = valid; b.num_tokens = 2; b.k_tokens = 3; #assert !b52_vrf_draw_spec_ok(b);
+  b = valid; b.num_tokens = 1; b.k_tokens = 1; #assert b52_vrf_draw_spec_ok(b);
+
+  root: [32] u8; seed: [32] u8;
+  for i: 0..<32 { root[i] = cast,trunc(u8) (0x11 + i * 7); seed[i] = cast,trunc(u8) (0x53 + i * 3); }
+
+  // Exact SHA-256 KAT for b52_vrf_hash_u64
+  want_buf: [93] u8;
+  tag := "PSIONIC_BEP52_ROW_VRF_V1:";
+  for i: 0..<25 { want_buf[i] = tag[i]; }
+  for i: 0..<32 { want_buf[25 + i] = root[i]; want_buf[57 + i] = seed[i]; }
+  _ = cb_store_le32(want_buf[..], 89, 7);
+  want_dig: [32] u8;
+  #assert sha256_hash_checked(want_buf[..], want_dig[..], false) == SHA_OK;
+  want_u64 := cb_load_le64(want_dig[..], 0).value;
+  #assert b52_vrf_hash_u64(root[..], seed[..], 7) == want_u64;
+
+  // Flipping either turn_root or checker_seed changes VRF output (unpredictable pre-commit!)
+  root_flip := root; root_flip[0] ^= 1;
+  seed_flip := seed; seed_flip[31] ^= 1;
+  #assert b52_vrf_hash_u64(root_flip[..], seed[..], 0) != b52_vrf_hash_u64(root[..], seed[..], 0);
+  #assert b52_vrf_hash_u64(root[..], seed_flip[..], 0) != b52_vrf_hash_u64(root[..], seed[..], 0);
+  #assert b52_vrf_hash_u64(root[..], seed[..], 1) != b52_vrf_hash_u64(root[..], seed[..], 0);
+
+  // Shape refusals
+  bad_spec := valid; bad_spec.draw_modulus = 0;
+  #assert b52_vrf_draw_turn(bad_spec, root[..], seed[..]).status == B52_STATUS_SHAPE;
+  #assert b52_vrf_draw_turn(valid, root[0..<31], seed[..]).status == B52_STATUS_SHAPE;
+  #assert b52_vrf_draw_turn(valid, root[..], seed[0..<31]).status == B52_STATUS_SHAPE;
+
+  // Find both a selected and an unselected seed under default 1-in-10 modulus
+  seen_sel := false;
+  seen_skip := false;
+  s_try := seed;
+  for attempt: 0..<64 {
+    s_try[0] = cast,trunc(u8) attempt;
+    d := b52_vrf_draw_turn(valid, root[..], s_try[..]);
+    #assert d.status == B52_STATUS_OK;
+    if d.selected {
+      seen_sel = true;
+      #assert (d.vrf_u64 % 10) == 0;
+      #assert d.k_layers == 4 && d.k_positions == 4 && d.k_tokens == 4;
+      for i: 0..<4 {
+        #assert d.layers[i] >= 0 && d.layers[i] < 40;
+        #assert d.positions[i] >= 0 && d.positions[i] < 128;
+        #assert d.tokens[i] >= 0 && d.tokens[i] < 32;
+        for j: 0..<i {
+          #assert d.layers[i] != d.layers[j];
+          #assert d.positions[i] != d.positions[j];
+          #assert d.tokens[i] != d.tokens[j];
+        }
+      }
+    } else {
+      seen_skip = true;
+      #assert (d.vrf_u64 % 10) != 0 && d.k_layers == 0 && d.k_positions == 0 && d.k_tokens == 0;
+    }
+    if seen_sel && seen_skip { break; }
+  }
+  #assert seen_sel && seen_skip;
+
+  // Tight-space collision probing: total == k == 4 MUST return a permutation of {0,1,2,3}
+  tight := B52RowDrawSpec.{
+    draw_modulus = 1,
+    num_layers = 4, num_positions = 4, num_tokens = 4,
+    k_layers = 4, k_positions = 4, k_tokens = 4
+  };
+  dt := b52_vrf_draw_turn(tight, root[..], seed[..]);
+  #assert dt.status == B52_STATUS_OK && dt.selected;
+  #assert dt.vrf_u64 == b52_vrf_hash_u64(root[..], seed[..], 0);
+  #assert dt.layers[0] == cast(int) (b52_vrf_hash_u64(root[..], seed[..], 1) % 4);
+  #assert dt.positions[0] == cast(int) (b52_vrf_hash_u64(root[..], seed[..], 16) % 4);
+  #assert dt.tokens[0] == cast(int) (b52_vrf_hash_u64(root[..], seed[..], 32) % 4);
+  #assert dt.layers[0] + dt.layers[1] + dt.layers[2] + dt.layers[3] == 6;
+  #assert dt.positions[0] + dt.positions[1] + dt.positions[2] + dt.positions[3] == 6;
+  #assert dt.tokens[0] + dt.tokens[1] + dt.tokens[2] + dt.tokens[3] == 6;
+  // Different tag bases ensure layers/positions/tokens draw independently
+  #assert !(dt.layers[0] == dt.positions[0] && dt.layers[1] == dt.positions[1] &&
+            dt.layers[2] == dt.positions[2] && dt.layers[3] == dt.positions[3]);
+  #assert !(dt.positions[0] == dt.tokens[0] && dt.positions[1] == dt.tokens[1] &&
+            dt.positions[2] == dt.tokens[2] && dt.positions[3] == dt.tokens[3]);
+}
+
+#test "bep52-row-audit: BEP 52 16 KiB Merkle proofs, row opening, LoRA delta, Neumaier dot, and centered projections" {
+  // Tree depth boundaries (0, negative, max 28, over max)
+  #assert b52_tree_depth(0) == -1 && b52_tree_depth(-5) == -1;
+  #assert b52_tree_depth(1 << 28) == 28 && b52_tree_depth((1 << 28) + 1) == -1;
+
+  // Build a 3-block BEP 52 file: blocks 0 & 1 are full 16 KiB, block 2 is 256 bytes, padded leaf 3 is 32 zero bytes!
+  b0: [B52_BLOCK_BYTES] u8;
+  b1: [B52_BLOCK_BYTES] u8;
+  b2: [256] u8;
+  for i: 0..<B52_BLOCK_BYTES {
+    b0[i] = cast,trunc(u8) ((i * 13 + 5) & 0xff);
+    b1[i] = cast,trunc(u8) ((i * 7 + 19) & 0xff);
+  }
+  for i: 0..<256 { b2[i] = cast,trunc(u8) (0x40 + i); }
+
+  // Embed 4 known BF16 weights at offset 64 inside block 1 (file offset = 16384 + 64 = 16448):
+  //   w0 = 1.0 (0x3f80), w1 = -2.0 (0xc000), w2 = 0.5 (0x3f00), w3 = 2^-133 subnormal (0x0001) -> wait: use 0.25 (0x3e80) for dot
+  //   plus test exact BF16 decode separately.
+  w_bits := [4] u16.[0x3f80, 0xc000, 0x3f00, 0x3e80]; // [1.0, -2.0, 0.5, 0.25]
+  for k: 0..<4 {
+    off := 64 + 2 * k;
+    b1[off] = cast,trunc(u8) w_bits[k];
+    b1[off + 1] = cast,trunc(u8) (w_bits[k] >> 8);
+  }
+
+  h0: [32] u8; h1: [32] u8; h2: [32] u8; h3: [32] u8; // h3 stays zero (BEP 52 zero-pad leaf)
+  #assert sha256_hash_checked(b0[..], h0[..], false) == SHA_OK;
+  #assert sha256_hash_checked(b1[..], h1[..], false) == SHA_OK;
+  #assert sha256_hash_checked(b2[..], h2[..], false) == SHA_OK;
+
+  pair01: [64] u8; pair23: [64] u8;
+  for i: 0..<32 {
+    pair01[i] = h0[i]; pair01[32 + i] = h1[i];
+    pair23[i] = h2[i]; pair23[32 + i] = h3[i];
+  }
+  p01: [32] u8; p23: [32] u8;
+  #assert sha256_hash_checked(pair01[..], p01[..], false) == SHA_OK;
+  #assert sha256_hash_checked(pair23[..], p23[..], false) == SHA_OK;
+
+  pair_root: [64] u8;
+  for i: 0..<32 { pair_root[i] = p01[i]; pair_root[32 + i] = p23[i]; }
+  root32: [32] u8;
+  #assert sha256_hash_checked(pair_root[..], root32[..], false) == SHA_OK;
+
+  // Proof for block 0 (even at level 0 -> sib h1, even at level 1 -> sib p23)
+  sib0: [64] u8;
+  for i: 0..<32 { sib0[i] = h1[i]; sib0[32 + i] = p23[i]; }
+  #assert b52_verify_chunk_proof(root32[..], 3, 0, b0[..], sib0[..]);
+
+  // Proof for block 1 (odd at level 0 -> sib h0, even at level 1 -> sib p23)
+  sib1: [64] u8;
+  for i: 0..<32 { sib1[i] = h0[i]; sib1[32 + i] = p23[i]; }
+  #assert b52_verify_chunk_proof(root32[..], 3, 1, b1[..], sib1[..]);
+
+  // Proof for final short block 2 (even at level 0 -> sib h3, odd at level 1 -> sib p01)
+  sib2: [64] u8;
+  for i: 0..<32 { sib2[i] = h3[i]; sib2[32 + i] = p01[i]; }
+  #assert b52_verify_chunk_proof(root32[..], 3, 2, b2[..], sib2[..]);
+
+  // Single-block file (depth == 0, empty siblings), including 1-byte minimum chunk
+  empty_sib: [1] u8;
+  #assert b52_verify_chunk_proof(h2[..], 1, 0, b2[..], empty_sib[0..<0]);
+  h2_1b: [32] u8;
+  #assert sha256_hash_checked(b2[0..<1], h2_1b[..], false) == SHA_OK;
+  #assert b52_verify_chunk_proof(h2_1b[..], 1, 0, b2[0..<1], empty_sib[0..<0]);
+
+  // Merkle proof refusals: wrong root, tampered chunk, tampered sibling, wrong block_index,
+  // short non-final block, oversized block, wrong sibling length, out-of-range block_index
+  bad_root := root32; bad_root[0] ^= 1;
+  #assert !b52_verify_chunk_proof(bad_root[..], 3, 1, b1[..], sib1[..]);
+  #assert !b52_verify_chunk_proof(root32[0..<31], 3, 1, b1[..], sib1[..]);
+  bad_b1 := b1; bad_b1[64] ^= 1;
+  #assert !b52_verify_chunk_proof(root32[..], 3, 1, bad_b1[..], sib1[..]);
+  bad_sib1 := sib1; bad_sib1[32] ^= 1;
+  #assert !b52_verify_chunk_proof(root32[..], 3, 1, b1[..], bad_sib1[..]);
+  #assert !b52_verify_chunk_proof(root32[..], 3, 0, b1[..], sib1[..]);
+  // Forge roots that would pass hashing if bounds guards were weakened:
+  //   (a) block_index == total_blocks (3) with leaf 3 == h2
+  f_p23: [32] u8; f_pair23: [64] u8;
+  for i: 0..<32 { f_pair23[i] = h2[i]; f_pair23[32 + i] = h2[i]; }
+  #assert sha256_hash_checked(f_pair23[..], f_p23[..], false) == SHA_OK;
+  f_r3: [32] u8; f_pr: [64] u8;
+  for i: 0..<32 { f_pr[i] = p01[i]; f_pr[32 + i] = f_p23[i]; }
+  #assert sha256_hash_checked(f_pr[..], f_r3[..], false) == SHA_OK;
+  sib3: [64] u8;
+  for i: 0..<32 { sib3[i] = h2[i]; sib3[32 + i] = p01[i]; }
+  #assert !b52_verify_chunk_proof(f_r3[..], 3, 3, b2[..], sib3[..]);
+  //   (b) block_index == -1 (odd at every shift!) with matching forged root f_r3
+  #assert !b52_verify_chunk_proof(f_r3[..], 3, -1, b2[..], sib3[..]);
+  //   (c) non-final short block at block_index == total_blocks - 2 (1) with matching forged root
+  hb1s: [32] u8;
+  #assert sha256_hash_checked(b1[0..<256], hb1s[..], false) == SHA_OK;
+  fp01s: [32] u8; fpair01s: [64] u8;
+  for i: 0..<32 { fpair01s[i] = h0[i]; fpair01s[32 + i] = hb1s[i]; }
+  #assert sha256_hash_checked(fpair01s[..], fp01s[..], false) == SHA_OK;
+  fr_short1: [32] u8;
+  for i: 0..<32 { f_pr[i] = fp01s[i]; f_pr[32 + i] = p23[i]; }
+  #assert sha256_hash_checked(f_pr[..], fr_short1[..], false) == SHA_OK;
+  #assert !b52_verify_chunk_proof(fr_short1[..], 3, 1, b1[0..<256], sib1[..]);
+  //   (d) oversized 16385-byte chunk with matching forged 1-block root
+  over_blk: [B52_BLOCK_BYTES + 1] u8;
+  h_over: [32] u8;
+  #assert sha256_hash_checked(over_blk[..], h_over[..], false) == SHA_OK;
+  #assert !b52_verify_chunk_proof(h_over[..], 1, 0, over_blk[..], empty_sib[0..<0]);
+  #assert !b52_verify_chunk_proof(root32[..], 0, 0, b0[..], sib0[..]);
+  #assert !b52_verify_chunk_proof(root32[..], 3, 0, b0[0..<16383], sib0[..]);
+  #assert !b52_verify_chunk_proof(root32[..], 3, 2, b2[0..<0], sib2[..]);
+  #assert !b52_verify_chunk_proof(root32[..], 3, 1, b1[..], sib1[0..<63]);
+
+  // Exact BF16 decoding coverage (0, -0, 1.0, 2.0, 0.5, -1.5, subnormal, NaN)
+  #assert b52_bf16_to_f64(0x0000) == 0.0 && b52_bf16_to_f64(0x8000) == 0.0;
+  #assert b52_bf16_to_f64(0x3f80) == 1.0 && b52_bf16_to_f64(0x3f81) == 1.0078125;
+  #assert b52_bf16_to_f64(0x4000) == 2.0 && b52_bf16_to_f64(0x3f00) == 0.5 && b52_bf16_to_f64(0xbfc0) == -1.5;
+  mn := b52_bf16_to_f64(0x0080); ms := b52_bf16_to_f64(0x0001);
+  #assert mn > 0.0 && ms == mn * 0.0078125 && b52_bf16_to_f64(0x8001) == -ms;
+  nv := b52_bf16_to_f64(0x7f80); #assert !(nv == nv);
+
+  // Neumaier compensated binary64 sum retains small terms across catastrophic cancellation in BOTH orders
+  // Order A: [1.0, 1e16, -1e16] -> |sum| < |term| on step 1, |sum| >= |term| on step 2 -> exact 1.0!
+  // Order B: [1e16, 1.0, -1e16] -> |sum| >= |term| on step 1, |sum| >= |term| on step 2 -> exact 1.0!
+  ones3 := [6] u8.[0x80, 0x3f, 0x80, 0x3f, 0x80, 0x3f];
+  act_a := [3] f64.[1.0, 1.0e16, -1.0e16];
+  act_b := [3] f64.[1.0e16, 1.0, -1.0e16];
+  dot_out: [1] f64;
+  empty_u8: [1] u8;
+  #assert b52_compensated_dot(ones3[..], false, empty_u8[0..<0], act_a[..], dot_out[..]) && dot_out[0] == 1.0;
+  #assert b52_compensated_dot(ones3[..], false, empty_u8[0..<0], act_b[..], dot_out[..]) && dot_out[0] == 1.0;
+
+  // Honest BEP 52 row opening without LoRA:
+  //   w = [1.0, -2.0, 0.5, 0.25], x = [2.0, 1.5, 4.0, 8.0]
+  //   dot = 2.0 - 3.0 + 2.0 + 2.0 = 3.0
+  act := [4] f64.[2.0, 1.5, 4.0, 8.0];
+  op := B52RowOpening.{
+    total_blocks = 3,
+    block_index = 1,
+    tensor_file_offset = 16400,
+    tensor_byte_len = 256,
+    row_offset_in_tensor = 48, // 16400 + 48 = 16448 = 16384 + 64
+    row_byte_len = 8,
+    row_elems = 4,
+    has_lora = false,
+    claimed_proj = 3.005
+  };
+  r_pass := b52_verify_row_opening(op, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.01);
+  #assert r_pass.status == B52_STATUS_OK && r_pass.verdict == B52_VERDICT_PASS;
+  #assert r_pass.ref_dot == 3.0 && abs(r_pass.abs_error - 0.005) < 1.0e-12 && !r_pass.lora_applied;
+
+  // Exact boundary: abs_error == tolerance (dyadic 0.25) -> PASS; tolerance == 0.0 & B52_MAX_TOLERANCE -> PASS;
+  // exact flush tensor_end & block_end, row_elems == 1 & B52_MAX_ROW_ELEMS, and abs(v) == B52_MAX_FINITE!
+  op_eq := op; op_eq.claimed_proj = 3.25;
+  #assert b52_verify_row_opening(op_eq, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.25).verdict == B52_VERDICT_PASS;
+  op_exact0 := op; op_exact0.claimed_proj = 3.0;
+  #assert b52_verify_row_opening(op_exact0, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.0).verdict == B52_VERDICT_PASS;
+  #assert b52_verify_row_opening(op_exact0, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], B52_MAX_TOLERANCE).verdict == B52_VERDICT_PASS;
+  op_bad := op; op_bad.claimed_proj = 3.25;
+  r_strike := b52_verify_row_opening(op_bad, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.01);
+  #assert r_strike.status == B52_STATUS_OK && r_strike.verdict == B52_VERDICT_STRIKE && abs(r_strike.abs_error - 0.25) < 1.0e-12;
+
+  // Exact flush row_offset + row_byte_len == tensor_byte_len AND row_file_end == block_end, plus row_elems == 1 and B52_MAX_ROW_ELEMS
+  b_flush: [B52_BLOCK_BYTES] u8;
+  b_flush[B52_BLOCK_BYTES - 2] = 0x80; b_flush[B52_BLOCK_BYTES - 1] = 0x3f; // 1.0 at exact end of block
+  h_flush: [32] u8;
+  #assert sha256_hash_checked(b_flush[..], h_flush[..], false) == SHA_OK;
+  op_flush1 := B52RowOpening.{
+    total_blocks = 1, block_index = 0,
+    tensor_file_offset = B52_BLOCK_BYTES - 2, tensor_byte_len = 2,
+    row_offset_in_tensor = 0, row_byte_len = 2, row_elems = 1,
+    has_lora = false, claimed_proj = B52_MAX_FINITE
+  };
+  act_max1 := [1] f64.[B52_MAX_FINITE];
+  r_f1 := b52_verify_row_opening(op_flush1, h_flush[..], b_flush[..], empty_sib[0..<0], empty_u8[0..<0], empty_u8[0..<0], act_max1[..], 0.0);
+  #assert r_f1.status == B52_STATUS_OK && r_f1.verdict == B52_VERDICT_PASS;
+  act_4096: [B52_MAX_ROW_ELEMS] f64;
+  op_4096 := B52RowOpening.{
+    total_blocks = 1, block_index = 0,
+    tensor_file_offset = 0, tensor_byte_len = B52_MAX_ROW_ELEMS * 2,
+    row_offset_in_tensor = 0, row_byte_len = B52_MAX_ROW_ELEMS * 2, row_elems = B52_MAX_ROW_ELEMS,
+    has_lora = false, claimed_proj = 0.0
+  };
+  r_4096 := b52_verify_row_opening(op_4096, h_flush[..], b_flush[..], empty_sib[0..<0], empty_u8[0..<0], empty_u8[0..<0], act_4096[..], 0.0);
+  #assert r_4096.status == B52_STATUS_OK && r_4096.verdict == B52_VERDICT_PASS;
+
+  // Optional lora_sha256 delta row: delta = [0.5, 0.5, 0.0, 0.0] -> delta dot = 0.5*2.0 + 0.5*1.5 = 1.75 -> total = 4.75!
+  lora_row := [8] u8.[0x00, 0x3f, 0x00, 0x3f, 0x00, 0x00, 0x00, 0x00];
+  lora_sha: [32] u8;
+  #assert sha256_hash_checked(lora_row[..], lora_sha[..], false) == SHA_OK;
+  op_lora := op; op_lora.has_lora = true; op_lora.claimed_proj = 4.75;
+  r_lora := b52_verify_row_opening(op_lora, root32[..], b1[..], sib1[..], lora_sha[..], lora_row[..], act[..], 0.001);
+  #assert r_lora.status == B52_STATUS_OK && r_lora.verdict == B52_VERDICT_PASS && r_lora.ref_dot == 4.75 && r_lora.lora_applied;
+
+  // Tampered LoRA delta or wrong lora_sha256 or missing LoRA opening -> fail-closed STRIKE!
+  bad_lora_sha := lora_sha; bad_lora_sha[0] ^= 1;
+  r_bl := b52_verify_row_opening(op_lora, root32[..], b1[..], sib1[..], bad_lora_sha[..], lora_row[..], act[..], 0.001);
+  #assert r_bl.status == B52_STATUS_LORA && r_bl.verdict == B52_VERDICT_STRIKE;
+  r_bl2 := b52_verify_row_opening(op_lora, root32[..], b1[..], sib1[..], lora_sha[0..<31], lora_row[..], act[..], 0.001);
+  #assert r_bl2.status == B52_STATUS_LORA && r_bl2.verdict == B52_VERDICT_STRIKE;
+  r_bl3 := b52_verify_row_opening(op_lora, root32[..], b1[..], sib1[..], lora_sha[..], lora_row[0..<6], act[..], 0.001);
+  #assert r_bl3.status == B52_STATUS_LORA && r_bl3.verdict == B52_VERDICT_STRIKE;
+  r_bl4 := b52_verify_row_opening(op_lora, root32[..], b1[..], sib1[..], lora_sha[..], empty_u8[0..<0], act[..], 0.001);
+  #assert r_bl4.status == B52_STATUS_MISSING && r_bl4.verdict == B52_VERDICT_STRIKE;
+
+  // Fail-closed on missing chunk, forged Merkle proof, wrong tensor offset, out-of-chunk offset, NaN inputs, and bad shape
+  r_mc := b52_verify_row_opening(op, root32[..], empty_u8[0..<0], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.01);
+  #assert r_mc.status == B52_STATUS_MISSING && r_mc.verdict == B52_VERDICT_STRIKE;
+  r_mk1 := b52_verify_row_opening(op, root32[..], bad_b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.01);
+  #assert r_mk1.status == B52_STATUS_MERKLE && r_mk1.verdict == B52_VERDICT_STRIKE;
+  r_mk2 := b52_verify_row_opening(op, root32[..], b1[..], bad_sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.01);
+  #assert r_mk2.status == B52_STATUS_MERKLE && r_mk2.verdict == B52_VERDICT_STRIKE;
+
+  op_off := op; op_off.tensor_file_offset = -1;
+  r_o1 := b52_verify_row_opening(op_off, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.01);
+  #assert r_o1.status == B52_STATUS_OFFSET && r_o1.verdict == B52_VERDICT_STRIKE;
+  op_off = op; op_off.tensor_byte_len = 0;
+  r_o2 := b52_verify_row_opening(op_off, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.01);
+  #assert r_o2.status == B52_STATUS_OFFSET && r_o2.verdict == B52_VERDICT_STRIKE;
+  op_off = op; op_off.row_offset_in_tensor = -1;
+  r_o3 := b52_verify_row_opening(op_off, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.01);
+  #assert r_o3.status == B52_STATUS_OFFSET && r_o3.verdict == B52_VERDICT_STRIKE;
+  op_off = op; op_off.row_offset_in_tensor = 250; // 250 + 8 > 256
+  r_o4 := b52_verify_row_opening(op_off, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.01);
+  #assert r_o4.status == B52_STATUS_OFFSET && r_o4.verdict == B52_VERDICT_STRIKE;
+  op_off = op; op_off.tensor_file_offset = 0; op_off.row_offset_in_tensor = 0; // before block 1 start (16384)
+  r_o5 := b52_verify_row_opening(op_off, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.01);
+  #assert r_o5.status == B52_STATUS_OFFSET && r_o5.verdict == B52_VERDICT_STRIKE;
+  op_off = op; op_off.tensor_file_offset = 32764; op_off.row_offset_in_tensor = 0; // crosses past block 1 end (32768)
+  r_o6 := b52_verify_row_opening(op_off, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.01);
+  #assert r_o6.status == B52_STATUS_OFFSET && r_o6.verdict == B52_VERDICT_STRIKE;
+
+  // Shape & non-finite refusals
+  r_sh1 := b52_verify_row_opening(op, root32[0..<31], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.01);
+  #assert r_sh1.status == B52_STATUS_SHAPE && r_sh1.verdict == B52_VERDICT_STRIKE;
+  #assert b52_verify_row_opening(op, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], -0.01).status == B52_STATUS_SHAPE;
+  #assert b52_verify_row_opening(op, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], 1.0e7).status == B52_STATUS_SHAPE;
+  #assert b52_verify_row_opening(op, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.0 / 0.0).status == B52_STATUS_SHAPE;
+  op_sh := op; op_sh.claimed_proj = 0.0 / 0.0;
+  #assert b52_verify_row_opening(op_sh, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.01).status == B52_STATUS_SHAPE;
+  op_sh = op; op_sh.claimed_proj = 1.0e151;
+  #assert b52_verify_row_opening(op_sh, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.01).status == B52_STATUS_SHAPE;
+  op_sh = op; op_sh.row_elems = 0; op_sh.row_byte_len = 0;
+  #assert b52_verify_row_opening(op_sh, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[0..<0], 0.01).status == B52_STATUS_SHAPE;
+  act_4097: [B52_MAX_ROW_ELEMS + 1] f64;
+  op_sh = op; op_sh.row_elems = B52_MAX_ROW_ELEMS + 1; op_sh.row_byte_len = (B52_MAX_ROW_ELEMS + 1) * 2;
+  #assert b52_verify_row_opening(op_sh, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act_4097[..], 0.01).status == B52_STATUS_SHAPE;
+  op_sh = op; op_sh.row_byte_len = 6;
+  #assert b52_verify_row_opening(op_sh, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.01).status == B52_STATUS_SHAPE;
+  #assert b52_verify_row_opening(op, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], act[0..<3], 0.01).status == B52_STATUS_SHAPE;
+  nan_act := act; nan_act[2] = 0.0 / 0.0;
+  r_na := b52_verify_row_opening(op, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], nan_act[..], 0.01);
+  #assert r_na.status == B52_STATUS_SHAPE && r_na.verdict == B52_VERDICT_STRIKE;
+  big_act := act; big_act[0] = 1.0e151;
+  #assert b52_verify_row_opening(op, root32[..], b1[..], sib1[..], empty_u8[0..<0], empty_u8[0..<0], big_act[..], 0.01).status == B52_STATUS_SHAPE;
+  // NaN BF16 weight inside a valid Merkle-committed chunk -> refused fail-closed!
+  nan_b2 := b2; nan_b2[0] = 0x80; nan_b2[1] = 0x7f;
+  h_nan: [32] u8;
+  #assert sha256_hash_checked(nan_b2[..], h_nan[..], false) == SHA_OK;
+  op_nanw := B52RowOpening.{
+    total_blocks = 1, block_index = 0, tensor_file_offset = 0, tensor_byte_len = 256,
+    row_offset_in_tensor = 0, row_byte_len = 2, row_elems = 1, has_lora = false, claimed_proj = 0.0
+  };
+  #assert b52_verify_row_opening(op_nanw, h_nan[..], nan_b2[..], empty_sib[0..<0], empty_u8[0..<0], empty_u8[0..<0], act[0..<1], 0.01).status == B52_STATUS_SHAPE;
+  // NaN LoRA BF16 weight -> refused fail-closed!
+  nan_lora := lora_row; nan_lora[0] = 0x80; nan_lora[1] = 0x7f;
+  nan_lora_sha: [32] u8;
+  #assert sha256_hash_checked(nan_lora[..], nan_lora_sha[..], false) == SHA_OK;
+  #assert b52_verify_row_opening(op_lora, root32[..], b1[..], sib1[..], nan_lora_sha[..], nan_lora[..], act[..], 0.01).status == B52_STATUS_SHAPE;
+
+  // Centered projection check across k_tokens <= 4:
+  // Constant shift +10.0 cancels completely when centered!
+  ref4 := [4] f64.[1.0, 3.0, -1.0, 5.0];
+  shifted4 := [4] f64.[11.0, 13.0, 9.0, 15.0];
+  cp_ok := b52_verify_centered_projections(ref4[..], shifted4[..], 1.0e-9);
+  #assert cp_ok.status == B52_STATUS_OK && cp_ok.verdict == B52_VERDICT_PASS && cp_ok.abs_error == 0.0;
+  #assert b52_verify_centered_projections(ref4[..], shifted4[..], B52_MAX_TOLERANCE).verdict == B52_VERDICT_PASS;
+  // Non-constant perturbation triggers STRIKE
+  skew4 := [4] f64.[11.0, 13.0, 9.0, 15.5]; // mean shifts by +0.125 -> elem 3 error = 0.375
+  cp_bad := b52_verify_centered_projections(ref4[..], skew4[..], 0.1);
+  #assert cp_bad.status == B52_STATUS_OK && cp_bad.verdict == B52_VERDICT_STRIKE && abs(cp_bad.abs_error - 0.375) < 1.0e-12;
+  // Single-element check (n == 1) uses direct abs diff
+  cp_one := b52_verify_centered_projections(ref4[0..<1], shifted4[0..<1], 0.1);
+  #assert cp_one.status == B52_STATUS_OK && cp_one.verdict == B52_VERDICT_STRIKE && cp_one.abs_error == 10.0;
+  cp_one_ok := b52_verify_centered_projections(ref4[0..<1], ref4[0..<1], 0.0);
+  #assert cp_one_ok.status == B52_STATUS_OK && cp_one_ok.verdict == B52_VERDICT_PASS;
+  // Shape / NaN refusals for centered projections
+  ref5: [5] f64;
+  cp_s1 := b52_verify_centered_projections(ref4[0..<0], shifted4[0..<0], 0.1);
+  #assert cp_s1.status == B52_STATUS_SHAPE && cp_s1.verdict == B52_VERDICT_STRIKE;
+  #assert b52_verify_centered_projections(ref5[..], ref5[..], 0.1).status == B52_STATUS_SHAPE;
+  #assert b52_verify_centered_projections(ref4[0..<3], shifted4[..], 0.1).status == B52_STATUS_SHAPE;
+  #assert b52_verify_centered_projections(ref4[..], shifted4[..], -0.1).status == B52_STATUS_SHAPE;
+  #assert b52_verify_centered_projections(ref4[..], shifted4[..], 1.0e7).status == B52_STATUS_SHAPE;
+  nan4 := ref4; nan4[1] = 0.0 / 0.0;
+  cp_n1 := b52_verify_centered_projections(nan4[..], shifted4[..], 0.1);
+  #assert cp_n1.status == B52_STATUS_SHAPE && cp_n1.verdict == B52_VERDICT_STRIKE;
+  #assert b52_verify_centered_projections(ref4[..], nan4[..], 0.1).status == B52_STATUS_SHAPE;
+  big4 := ref4; big4[2] = 1.0e151;
+  #assert b52_verify_centered_projections(big4[..], shifted4[..], 0.1).status == B52_STATUS_SHAPE;
+  #assert b52_verify_centered_projections(ref4[..], big4[..], 0.1).status == B52_STATUS_SHAPE;
+}
+
+#test "bep52-row-audit: Ch 234 <exec_call> span digest KAT and fail-closed verification" {
+  core_sha: [32] u8;
+  for i: 0..<32 { core_sha[i] = cast,trunc(u8) (0xa0 + i); }
+  call_str := "<exec_call mod=\"add\" args=\"[12,30]\">";
+  out_str := "<exec_return>42</exec_return>";
+  call_b: [36] u8; out_b: [29] u8;
+  for i: 0..<36 { call_b[i] = call_str[i]; }
+  for i: 0..<29 { out_b[i] = out_str[i]; }
+
+  dig: [32] u8;
+  #assert pa_compute_exec_span_digest(core_sha[..], call_b[..], out_b[..], dig[..]);
+
+  // Manual domain-separated SHA-256 KAT
+  st: [112] u8;
+  #assert sha256_init(st[..]) == SHA_OK;
+  dom := "PSIONIC_CH234_EXEC_SPAN_V1:";
+  dom_b: [27] u8;
+  for i: 0..<27 { dom_b[i] = dom[i]; }
+  len_c: [8] u8; len_o: [8] u8;
+  _ = cb_store_le64(len_c[..], 0, 36);
+  _ = cb_store_le64(len_o[..], 0, 29);
+  #assert sha256_update_checked(st[..], dom_b[..], false) == SHA_OK;
+  #assert sha256_update_checked(st[..], core_sha[..], false) == SHA_OK;
+  #assert sha256_update_checked(st[..], len_c[..], false) == SHA_OK;
+  #assert sha256_update_checked(st[..], call_b[..], false) == SHA_OK;
+  #assert sha256_update_checked(st[..], len_o[..], false) == SHA_OK;
+  #assert sha256_update_checked(st[..], out_b[..], false) == SHA_OK;
+  want_dig: [32] u8;
+  #assert sha256_final_checked(st[..], want_dig[..], false) == SHA_OK;
+  #assert cb_ct_equal(dig[..], want_dig[..]) == CB_MAX64;
+
+  // Honest replay matches -> PA_VERDICT_PASS
+  #assert pa_verify_exec_span_digest(core_sha[..], call_b[..], out_b[..], dig[..]) == B52_VERDICT_PASS;
+
+  // 1-bit tamper in digest, core_sha, call_payload, or replay_output -> PA_VERDICT_STRIKE
+  bad_d := dig; bad_d[31] ^= 1;
+  #assert pa_verify_exec_span_digest(core_sha[..], call_b[..], out_b[..], bad_d[..]) == B52_VERDICT_STRIKE;
+  bad_c := core_sha; bad_c[0] ^= 1;
+  #assert pa_verify_exec_span_digest(bad_c[..], call_b[..], out_b[..], dig[..]) == B52_VERDICT_STRIKE;
+  bad_call := call_b; bad_call[0] ^= 1;
+  #assert pa_verify_exec_span_digest(core_sha[..], bad_call[..], out_b[..], dig[..]) == B52_VERDICT_STRIKE;
+  bad_out := out_b; bad_out[13] = '3'; // 43 instead of 42
+  #assert pa_verify_exec_span_digest(core_sha[..], call_b[..], bad_out[..], dig[..]) == B52_VERDICT_STRIKE;
+
+  // Minimum 1-byte call_payload and 1-byte replay_output accepted
+  dig1: [32] u8;
+  #assert pa_compute_exec_span_digest(core_sha[..], call_b[0..<1], out_b[0..<1], dig1[..]);
+  #assert pa_verify_exec_span_digest(core_sha[..], call_b[0..<1], out_b[0..<1], dig1[..]) == B52_VERDICT_PASS;
+
+  // Length / empty refusals -> fail-closed STRIKE (and compute returns false)
+  #assert !pa_compute_exec_span_digest(core_sha[0..<31], call_b[..], out_b[..], dig[..]);
+  #assert !pa_compute_exec_span_digest(core_sha[..], call_b[0..<0], out_b[..], dig[..]);
+  #assert !pa_compute_exec_span_digest(core_sha[..], call_b[..], out_b[0..<0], dig[..]);
+  #assert !pa_compute_exec_span_digest(core_sha[..], call_b[..], out_b[..], dig[0..<31]);
+  #assert pa_verify_exec_span_digest(core_sha[..], call_b[..], out_b[..], dig[0..<31]) == B52_VERDICT_STRIKE;
+  #assert pa_verify_exec_span_digest(core_sha[..], call_b[0..<0], out_b[..], dig[..]) == B52_VERDICT_STRIKE;
+}
+
+// ---------------------------------------------------------------------------
+// Implementation
+// ---------------------------------------------------------------------------
+
+b52_vrf_draw_spec_ok :: (spec: B52RowDrawSpec) -> bool #export_c #effects(all) {
+  if spec.draw_modulus < 1 || spec.draw_modulus > B52_MAX_DRAW_MOD { return false; }
+  if spec.num_layers < 1 || spec.k_layers < 1 || spec.k_layers > B52_MAX_K_LAYERS || spec.k_layers > spec.num_layers {
+    return false;
+  }
+  if spec.num_positions < 1 || spec.k_positions < 1 || spec.k_positions > B52_MAX_K_POSITIONS || spec.k_positions > spec.num_positions {
+    return false;
+  }
+  if spec.num_tokens < 1 || spec.k_tokens < 1 || spec.k_tokens > B52_MAX_K_TOKENS || spec.k_tokens > spec.num_tokens {
+    return false;
+  }
+  return true;
+}
+
+b52_vrf_hash_u64 :: (turn_root32: [] u8, checker_seed32: [] u8, counter: u32) -> u64 #effects(all) {
+  buf: [93] u8;
+  tag := "PSIONIC_BEP52_ROW_VRF_V1:";
+  for i: 0..<25 { buf[i] = tag[i]; }
+  for i: 0..<32 {
+    buf[25 + i] = turn_root32[i];
+    buf[57 + i] = checker_seed32[i];
+  }
+  _ = cb_store_le32(buf[..], 89, counter);
+  dig: [32] u8;
+  _ = sha256_hash_checked(buf[..], dig[..], false);
+  return cb_load_le64(dig[..], 0).value;
+}
+
+b52_draw_distinct :: (
+  turn_root32: [] u8,
+  checker_seed32: [] u8,
+  tag_base: u32,
+  total: int,
+  k: int,
+  out: [] int
+) #effects(all) {
+  for i: 0..<k {
+    raw := b52_vrf_hash_u64(turn_root32, checker_seed32, tag_base + cast(u32) i);
+    cand := cast(int) (raw % cast(u64) total);
+    done := false;
+    while !done {
+      dup := false;
+      for j: 0..<i {
+        if out[j] == cand { dup = true; }
+      }
+      if dup {
+        cand = (cand + 1) % total;
+      } else {
+        done = true;
+      }
+    }
+    out[i] = cand;
+  }
+}
+
+b52_vrf_draw_turn :: (
+  spec: B52RowDrawSpec,
+  turn_root32: [] u8,
+  checker_seed32: [] u8
+) -> B52RowDraw #export_c #effects(all) {
+  if !b52_vrf_draw_spec_ok(spec) || turn_root32.count != 32 || checker_seed32.count != 32 {
+    return B52RowDraw.{status = B52_STATUS_SHAPE};
+  }
+  vrf0 := b52_vrf_hash_u64(turn_root32, checker_seed32, 0);
+  if (vrf0 % cast(u64) spec.draw_modulus) != 0 {
+    return B52RowDraw.{status = B52_STATUS_OK, selected = false, vrf_u64 = vrf0};
+  }
+  res := B52RowDraw.{
+    status = B52_STATUS_OK,
+    selected = true,
+    vrf_u64 = vrf0,
+    k_layers = spec.k_layers,
+    k_positions = spec.k_positions,
+    k_tokens = spec.k_tokens
+  };
+  b52_draw_distinct(turn_root32, checker_seed32, 1, spec.num_layers, spec.k_layers, res.layers[..]);
+  b52_draw_distinct(turn_root32, checker_seed32, 16, spec.num_positions, spec.k_positions, res.positions[..]);
+  b52_draw_distinct(turn_root32, checker_seed32, 32, spec.num_tokens, spec.k_tokens, res.tokens[..]);
+  return res;
+}
+
+b52_tree_depth :: (total_blocks: int) -> int #export_c #effects(all) {
+  if total_blocks < 1 { return -1; }
+  pow2 := 1;
+  depth := 0;
+  while pow2 < total_blocks {
+    if depth >= B52_MAX_PROOF_DEPTH { return -1; }
+    pow2 = pow2 * 2;
+    depth += 1;
+  }
+  return depth;
+}
+
+b52_verify_chunk_proof :: (
+  model_merkle_root32: [] u8,
+  total_blocks: int,
+  block_index: int,
+  chunk: [] u8,
+  siblings_flat: [] u8
+) -> bool #export_c #effects(all) {
+  if model_merkle_root32.count != 32 { return false; }
+  depth := b52_tree_depth(total_blocks);
+  if block_index < 0 || block_index >= total_blocks { return false; }
+  if chunk.count < 1 || chunk.count > B52_BLOCK_BYTES { return false; }
+  if block_index < total_blocks - 1 && chunk.count != B52_BLOCK_BYTES { return false; }
+  if siblings_flat.count != depth * 32 { return false; }
+
+  node: [32] u8;
+  _ = sha256_hash_checked(chunk, node[..], false);
+
+  idx := block_index;
+  pair: [64] u8;
+  for lvl: 0..<depth {
+    sib_off := lvl * 32;
+    if (idx & 1) == 0 {
+      for k: 0..<32 {
+        pair[k] = node[k];
+        pair[32 + k] = siblings_flat[sib_off + k];
+      }
+    } else {
+      for k: 0..<32 {
+        pair[k] = siblings_flat[sib_off + k];
+        pair[32 + k] = node[k];
+      }
+    }
+    _ = sha256_hash_checked(pair[..], node[..], false);
+    idx = idx >> 1;
+  }
+  return cb_ct_equal(node[..], model_merkle_root32) == CB_MAX64;
+}
+
+b52_bf16_to_f64 :: (bits: u16) -> f64 #effects(all) {
+  exp_b := cast(int) ((bits >> 7) & 0xff);
+  frac := cast(int) (bits & 0x7f);
+  if exp_b == 255 { return 0.0 / 0.0; }
+  val := 0.0;
+  if exp_b == 0 {
+    val = f64(frac) * 0.0078125;
+    for k: 0..<126 { val = val * 0.5; }
+  } else {
+    val = 1.0 + f64(frac) * 0.0078125;
+    e := exp_b - 127;
+    if e >= 0 { // mutant: equivalent (at e == 0, 0..<0 executes zero iterations in either branch)
+      for k: 0..<e { val = val * 2.0; }
+    } else {
+      neg_e := -e;
+      for k: 0..<neg_e { val = val * 0.5; }
+    }
+  }
+  if (bits >> 15) != 0 { val = -val; }
+  return val;
+}
+
+b52_finite_ok :: (v: f64) -> bool #effects(all) {
+  return v == v && abs(v) <= B52_MAX_FINITE;
+}
+
+b52_compensated_dot :: (
+  row_bf16: [] u8,
+  has_lora: bool,
+  lora_bf16: [] u8,
+  activation: [] f64,
+  out_dot1: [] f64
+) -> bool #effects(all) {
+  sum := 0.0;
+  comp := 0.0;
+  for i: 0..<activation.count {
+    x := activation[i];
+    if !b52_finite_ok(x) { return false; }
+    off := 2 * i;
+    bf := cast(u16) row_bf16[off] | (cast(u16) row_bf16[off + 1] << 8);
+    w := b52_bf16_to_f64(bf);
+    if !b52_finite_ok(w) { return false; }
+    if has_lora {
+      lbf := cast(u16) lora_bf16[off] | (cast(u16) lora_bf16[off + 1] << 8);
+      lw := b52_bf16_to_f64(lbf);
+      if !b52_finite_ok(lw) { return false; }
+      w += lw;
+    }
+    term := w * x;
+    t := sum + term;
+    if abs(sum) >= abs(term) { // mutant: equivalent (at abs(sum) == abs(term), Neumaier yields identical (sum - t) + term == (term - t) + sum)
+      comp += (sum - t) + term;
+    } else {
+      comp += (term - t) + sum;
+    }
+    sum = t;
+  }
+  out_dot1[0] = sum + comp;
+  return true;
+}
+
+b52_verify_row_opening :: (
+  opening: B52RowOpening,
+  model_merkle_root32: [] u8,
+  chunk: [] u8,
+  siblings_flat: [] u8,
+  expected_lora_sha32: [] u8,
+  lora_delta_bytes: [] u8,
+  activation: [] f64,
+  tolerance: f64
+) -> B52RowAuditResult #export_c #effects(all) {
+  if model_merkle_root32.count != 32 ||
+     !(tolerance >= 0.0 && tolerance <= B52_MAX_TOLERANCE) ||
+     !b52_finite_ok(opening.claimed_proj) ||
+     opening.row_elems < 1 || opening.row_elems > B52_MAX_ROW_ELEMS ||
+     activation.count != opening.row_elems ||
+     opening.row_byte_len != opening.row_elems * 2 {
+    return B52RowAuditResult.{status = B52_STATUS_SHAPE, verdict = B52_VERDICT_STRIKE};
+  }
+  if chunk.count == 0 || (opening.has_lora && lora_delta_bytes.count == 0) {
+    return B52RowAuditResult.{status = B52_STATUS_MISSING, verdict = B52_VERDICT_STRIKE};
+  }
+  if !b52_verify_chunk_proof(model_merkle_root32, opening.total_blocks, opening.block_index, chunk, siblings_flat) {
+    return B52RowAuditResult.{status = B52_STATUS_MERKLE, verdict = B52_VERDICT_STRIKE};
+  }
+  if opening.tensor_file_offset < 0 || opening.row_offset_in_tensor < 0 ||
+     opening.row_byte_len > opening.tensor_byte_len - opening.row_offset_in_tensor {
+    return B52RowAuditResult.{status = B52_STATUS_OFFSET, verdict = B52_VERDICT_STRIKE};
+  }
+  block_start := opening.block_index * B52_BLOCK_BYTES;
+  block_end := block_start + chunk.count;
+  row_file_begin := opening.tensor_file_offset + opening.row_offset_in_tensor;
+  row_file_end := row_file_begin + opening.row_byte_len;
+  if row_file_begin < block_start || row_file_end > block_end {
+    return B52RowAuditResult.{status = B52_STATUS_OFFSET, verdict = B52_VERDICT_STRIKE};
+  }
+
+  if opening.has_lora {
+    if lora_delta_bytes.count != opening.row_byte_len {
+      return B52RowAuditResult.{status = B52_STATUS_LORA, verdict = B52_VERDICT_STRIKE};
+    }
+    got_lora: [32] u8;
+    _ = sha256_hash_checked(lora_delta_bytes, got_lora[..], false);
+    if cb_ct_equal(got_lora[..], expected_lora_sha32) != CB_MAX64 {
+      return B52RowAuditResult.{status = B52_STATUS_LORA, verdict = B52_VERDICT_STRIKE};
+    }
+  }
+
+  in_chunk_off := row_file_begin - block_start;
+  row_slice := chunk[in_chunk_off ..< in_chunk_off + opening.row_byte_len];
+  dot_out: [1] f64;
+  if !b52_compensated_dot(row_slice, opening.has_lora, lora_delta_bytes, activation, dot_out[..]) {
+    return B52RowAuditResult.{status = B52_STATUS_SHAPE, verdict = B52_VERDICT_STRIKE};
+  }
+
+  err := abs(dot_out[0] - opening.claimed_proj);
+  v := ifx err <= tolerance then B52_VERDICT_PASS else B52_VERDICT_STRIKE;
+  return B52RowAuditResult.{
+    status = B52_STATUS_OK,
+    verdict = v,
+    ref_dot = dot_out[0],
+    abs_error = err,
+    lora_applied = opening.has_lora
+  };
+}
+
+b52_verify_centered_projections :: (
+  ref_dots: [] f64,
+  claimed_dots: [] f64,
+  tolerance: f64
+) -> B52RowAuditResult #export_c #effects(all) {
+  n := ref_dots.count;
+  if n < 1 || n > B52_MAX_K_TOKENS || claimed_dots.count != n ||
+     !(tolerance >= 0.0 && tolerance <= B52_MAX_TOLERANCE) {
+    return B52RowAuditResult.{status = B52_STATUS_SHAPE, verdict = B52_VERDICT_STRIKE};
+  }
+  sum_r := 0.0;
+  sum_c := 0.0;
+  for i: 0..<n {
+    if !b52_finite_ok(ref_dots[i]) || !b52_finite_ok(claimed_dots[i]) {
+      return B52RowAuditResult.{status = B52_STATUS_SHAPE, verdict = B52_VERDICT_STRIKE};
+    }
+    sum_r += ref_dots[i];
+    sum_c += claimed_dots[i];
+  }
+  mean_r := ifx n == 1 then 0.0 else sum_r / f64(n);
+  mean_c := ifx n == 1 then 0.0 else sum_c / f64(n);
+  max_err := 0.0;
+  for i: 0..<n {
+    e := abs((ref_dots[i] - mean_r) - (claimed_dots[i] - mean_c));
+    if e > max_err { max_err = e; } // mutant: equivalent (at e == max_err assigning max_err is a no-op)
+  }
+  v := ifx max_err <= tolerance then B52_VERDICT_PASS else B52_VERDICT_STRIKE;
+  return B52RowAuditResult.{
+    status = B52_STATUS_OK,
+    verdict = v,
+    ref_dot = mean_r,
+    abs_error = max_err
+  };
+}
+
+pa_compute_exec_span_digest :: (
+  core_module_sha32: [] u8,
+  call_payload: [] u8,
+  replay_output: [] u8,
+  out_digest32: [] u8
+) -> bool #export_c #effects(all) {
+  if core_module_sha32.count != 32 || call_payload.count < 1 || replay_output.count < 1 || out_digest32.count != 32 {
+    return false;
+  }
+  st: [112] u8;
+  _ = sha256_init(st[..]);
+  dom := "PSIONIC_CH234_EXEC_SPAN_V1:";
+  dom_b: [27] u8;
+  for i: 0..<27 { dom_b[i] = dom[i]; }
+  len_c: [8] u8; len_o: [8] u8;
+  _ = cb_store_le64(len_c[..], 0, cast(u64) call_payload.count);
+  _ = cb_store_le64(len_o[..], 0, cast(u64) replay_output.count);
+  _ = sha256_update_checked(st[..], dom_b[..], false);
+  _ = sha256_update_checked(st[..], core_module_sha32, false);
+  _ = sha256_update_checked(st[..], len_c[..], false);
+  _ = sha256_update_checked(st[..], call_payload, false);
+  _ = sha256_update_checked(st[..], len_o[..], false);
+  _ = sha256_update_checked(st[..], replay_output, false);
+  return sha256_final_checked(st[..], out_digest32, false) == SHA_OK;
+}
+
+pa_verify_exec_span_digest :: (
+  core_module_sha32: [] u8,
+  call_payload: [] u8,
+  replay_output: [] u8,
+  claimed_digest32: [] u8
+) -> int #export_c #effects(all) {
+  if claimed_digest32.count != 32 { return B52_VERDICT_STRIKE; }
+  want: [32] u8;
+  if !pa_compute_exec_span_digest(core_module_sha32, call_payload, replay_output, want[..]) {
+    return B52_VERDICT_STRIKE;
+  }
+  return ifx cb_ct_equal(want[..], claimed_digest32) == CB_MAX64 then B52_VERDICT_PASS else B52_VERDICT_STRIKE;
+}
