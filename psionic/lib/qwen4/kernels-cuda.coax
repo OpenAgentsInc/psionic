@@ -9,6 +9,7 @@
 // FlashDecoding (`<= 2,051` cells), 256-expert + sigmoid-gated shared SwiGLU MoE,
 // and `blk.40.nextn` Multi-Token Prediction (MTP) fusion & speculative rollback.
 #load "@coax/compute/mma.coax";
+#load "kernels-sm90-fp8.coax";
 
 Q4_T32 :: 32;
 Q4_T64 :: 64;

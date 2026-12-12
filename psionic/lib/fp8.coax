@@ -266,3 +266,51 @@ fp8_quantize :: (x:[]u16,codes:[]u8,scales:[]f64,overlap:bool)->Fp8Result #expor
     return Fp8Result.{written=groups};
 }
 // book:end activation
+
+// Hopper sm_90a / E4M3FN f32 scalar encoder and 128-element block scale helpers.
+// Clamps finite magnitudes to 448.0 (code 0x7e/0xfe) and maps non-finite inputs
+// safely to 0x00 so hardware wgmma tiles never emit E4M3FN NaN (0x7f/0xff).
+fp8_f32_finite :: (x:f32)->bool #effects(all) {
+    return ((f32_bits(x)>>23)&255)!=255;
+}
+
+fp8_block128_scale_f32 :: (amax:f32)->f32 #effects(all) {
+    if !fp8_f32_finite(amax) || amax<=0.0f32 {return 0.0f32;}
+    return amax/448.0f32;
+}
+
+fp8_e4m3_encode_f32 :: (x:f32)->u8 #export_c #effects(all) {
+    bits:=f32_bits(x);
+    if ((bits>>23)&255)==255 {return 0;}
+    sign:=cast(u8)((bits>>24)&128);
+    mag:=f64(f32_from_bits(bits&0x7fffffff));
+    if mag>448.0 {return sign|0x7e;} // mutant: equivalent // fp8_round(448.0) == 0x7e
+    return sign|fp8_round(mag);
+}
+
+#test "fp8_e4m3_encode_f32 matches fp8_round, saturates to +-448, and rejects non-finite inputs" {
+    inf:=1.0f32/0.0f32;
+    nan:=0.0f32/0.0f32;
+    #assert fp8_e4m3_encode_f32(0.0f32)==0x00 && fp8_e4m3_encode_f32(-0.0f32)==0x80;
+    #assert fp8_e4m3_encode_f32(1.0f32)==0x38 && fp8_e4m3_encode_f32(-1.0f32)==0xb8;
+    #assert fp8_e4m3_encode_f32(1.5f32)==0x3c && fp8_e4m3_encode_f32(-2.0f32)==0xc0;
+    #assert fp8_e4m3_encode_f32(448.0f32)==0x7e && fp8_e4m3_encode_f32(-448.0f32)==0xfe;
+    #assert fp8_e4m3_encode_f32(500.0f32)==0x7e && fp8_e4m3_encode_f32(-10000.0f32)==0xfe;
+    #assert fp8_e4m3_encode_f32(432.0f32)==0x7e && fp8_e4m3_encode_f32(416.0f32)==0x7d;
+    #assert fp8_e4m3_encode_f32(0.001953125f32)==0x01 && fp8_e4m3_encode_f32(-0.001953125f32)==0x81;
+    #assert fp8_e4m3_encode_f32(0.0009765625f32)==0x00;
+    #assert fp8_e4m3_encode_f32(inf)==0x00 && fp8_e4m3_encode_f32(-inf)==0x00 && fp8_e4m3_encode_f32(nan)==0x00;
+    #assert fp8_f32_finite(0.0f32) && fp8_f32_finite(-448.0f32) && !fp8_f32_finite(inf) && !fp8_f32_finite(nan);
+    #assert fp8_block128_scale_f32(448.0f32)==1.0f32 && fp8_block128_scale_f32(896.0f32)==2.0f32;
+    #assert f32_bits(fp8_block128_scale_f32(0.0f32))==0 && f32_bits(fp8_block128_scale_f32(-0.0f32))==0;
+    #assert fp8_block128_scale_f32(-1.0f32)==0.0f32 && fp8_block128_scale_f32(inf)==0.0f32 && fp8_block128_scale_f32(nan)==0.0f32;
+}
+
+#forall "fp8_e4m3_encode_f32 round-trips every finite E4M3 code exactly and never emits NaN" code:0..<256 {
+    c:=cast(u8)code;
+    if !fp8_nan(c) {
+        v:=f32(fp8_unit(c));
+        enc:=fp8_e4m3_encode_f32(v);
+        #assert !fp8_nan(enc) && enc==c;
+    }
+}
