@@ -1964,7 +1964,10 @@ static void test_suite8_bounded_ipo_attn_only_and_dual_export(const std::string 
             "--attn-only", "--exclude-gate", "--ipo-beta", "0.75", "--ipo-tau", "1.8",
             "--dpop-weight", "0.25", "--ans-window", "40", "--tool-ans-window", "120",
             "--lambda-kl", "0.05", "--lambda-control-kl", "0.08",
-            "--control-top128", "/tmp/ctrl.bin", "--export-peft-dir", "/tmp/peft_out"
+            "--control-top128", "/tmp/ctrl.bin", "--export-peft-dir", "/tmp/peft_out",
+            "--gdn-lr-mult", "0.25", "--qkv-lr-mult", "0.10", "--max-gdn-rel-delta", "0.026",
+            "--init-peft", "/tmp/init_peft", "--init-gdn-scale", "0.92", "--init-qsa-scale", "1.02",
+            "--nullspace-delta-only", "--think-reject-hinge"
         };
         int argc = (int)(sizeof(argv_c) / sizeof(argv_c[0]));
         Qwen4TrainCliConfig pc;
@@ -1976,7 +1979,12 @@ static void test_suite8_bounded_ipo_attn_only_and_dual_export(const std::string 
               fabs(pc.ipo_beta - 0.75) < 1e-9 && fabs(pc.ipo_tau - 1.8) < 1e-9 &&
               fabs(pc.dpop_weight - 0.25) < 1e-9 && pc.ans_window == 40 && pc.tool_ans_window == 120 &&
               fabs(pc.lambda_kl - 0.05) < 1e-9 && fabs(pc.lambda_control_kl - 0.08) < 1e-9 &&
-              pc.control_top128_path == "/tmp/ctrl.bin" && pc.export_peft_dir == "/tmp/peft_out",
+              pc.control_top128_path == "/tmp/ctrl.bin" && pc.export_peft_dir == "/tmp/peft_out" &&
+              fabs(pc.full40.gdn_lr_mult - 0.25) < 1e-9 && fabs(pc.full40.qkv_lr_mult - 0.10) < 1e-9 &&
+              fabs(pc.full40.max_gdn_rel_delta - 0.026) < 1e-9 &&
+              pc.full40.init_peft_path == "/tmp/init_peft" &&
+              fabs(pc.full40.init_gdn_scale - 0.92) < 1e-9 && fabs(pc.full40.init_qsa_scale - 1.02) < 1e-9 &&
+              pc.full40.nullspace_delta_only && pc.full40.think_reject_hinge,
               "parsed #1206 CLI values");
     }
     printf("  [Suite 8 OK] Attn-only 22.6M params | StableHLO SSA | VJP < 1e-5 | GGUF+PEFT alpha==r | 0 B leak\n");

@@ -62,7 +62,9 @@
 #endif
 
 static std::atomic<bool> g_shutdown(false);
+#ifndef PSIONIC_QWEN4_TPU_SERVE_NO_MAIN
 static void on_signal(int) { g_shutdown.store(true); }
+#endif
 
 static double now_sec() {
     struct timespec ts;
@@ -432,6 +434,7 @@ struct ServeCliConfig {
     int think_budget_high = 0;
     int norm_add_one = -1; /* -1=auto, 0=off, 1=on */
     bool moe_int8 = true;
+    std::string weight_quant = "moe-int8"; /* "moe-int8" | "bf16" | "nvfp4" (ModelOpt 0.48 E2M1+E4M3/16+FP32 experts + FP8 PLE) */
     int moe_dense_min_n = 24;
     bool tp_attn = true;
     int kv_tile = 512;
@@ -443,6 +446,81 @@ struct ServeCliConfig {
 
 struct Qwen4TpuEngine {
     ServeCliConfig cli;
+    float e4m3_pos_tab[127];
+
+    void init_e4m3_table() {
+        for (int c = 0; c < 127; c++) {
+            int exp = (c >> 3) & 15;
+            int frac = c & 7;
+            if (exp == 0) e4m3_pos_tab[c] = (float)frac * ldexpf(1.0f, -9);
+            else e4m3_pos_tab[c] = (float)(8 + frac) * ldexpf(1.0f, exp - 10);
+        }
+    }
+
+    inline float quant_dequant_e4m3_pos(float v) const {
+        if (!(v > 0.0f)) return 0.0f;
+        if (v >= 448.0f) return 448.0f;
+        int lo = 0, hi = 126;
+        while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (e4m3_pos_tab[mid] < v) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo == 0) return e4m3_pos_tab[0];
+        float d0 = v - e4m3_pos_tab[lo - 1];
+        float d1 = e4m3_pos_tab[lo] - v;
+        if (d0 < d1) return e4m3_pos_tab[lo - 1];
+        if (d1 < d0) return e4m3_pos_tab[lo];
+        return ((lo - 1) & 1) == 0 ? e4m3_pos_tab[lo - 1] : e4m3_pos_tab[lo];
+    }
+
+    /* Exact IEEE / ModelOpt 0.48 NVFP4 (E2M1 + E4M3FN/16 + per-matrix FP32 global scale) QDQ */
+    void nvfp4_qdq_matrix(const uint16_t *src, uint16_t *dst, int rows, int cols) const {
+        const size_t n = (size_t)rows * (size_t)cols;
+        float amax = 0.0f;
+        for (size_t i = 0; i < n; i++) {
+            float av = fabsf(q4_bf16_to_f32(src[i]));
+            if (av > amax) amax = av;
+        }
+        if (!(amax > 0.0f)) {
+            memset(dst, 0, n * sizeof(uint16_t));
+            return;
+        }
+        const float global_scale = amax / (6.0f * 448.0f);
+        const float inv_6g = 1.0f / (6.0f * global_scale);
+        for (int r = 0; r < rows; r++) {
+            const uint16_t *sr = src + (size_t)r * (size_t)cols;
+            uint16_t *dr = dst + (size_t)r * (size_t)cols;
+            for (int c = 0; c < cols; c += 16) {
+                float bmax = 0.0f;
+                float w[16];
+                for (int j = 0; j < 16; j++) {
+                    w[j] = q4_bf16_to_f32(sr[c + j]);
+                    float av = fabsf(w[j]);
+                    if (av > bmax) bmax = av;
+                }
+                float sb = quant_dequant_e4m3_pos(bmax * inv_6g);
+                float eff = sb * global_scale;
+                if (!(eff > 0.0f)) {
+                    for (int j = 0; j < 16; j++) dr[c + j] = 0;
+                    continue;
+                }
+                float inv_eff = 1.0f / eff;
+                for (int j = 0; j < 16; j++) {
+                    float ax = fabsf(w[j]) * inv_eff;
+                    /* Exact RNE tie-to-even E2M1 codes {0:0, 1:0.5, 2:1, 3:1.5, 4:2, 5:3, 6:4, 7:6} */
+                    float m = (ax <= 0.25f) ? 0.0f :
+                              (ax <  0.75f) ? 0.5f :
+                              (ax <= 1.25f) ? 1.0f :
+                              (ax <  1.75f) ? 1.5f :
+                              (ax <= 2.50f) ? 2.0f :
+                              (ax <  3.50f) ? 3.0f :
+                              (ax <= 5.00f) ? 4.0f : 6.0f;
+                    dr[c + j] = q4_f32_to_bf16(copysignf(m * eff, w[j]));
+                }
+            }
+        }
+    }
     PtDeviceInfo dinfo{};
     size_t exec_devs = 1;
     PtQwen4Index idx{};
@@ -734,6 +812,9 @@ struct Qwen4TpuEngine {
 
     bool init(const ServeCliConfig &c) {
         cli = c;
+        init_e4m3_table();
+        if (cli.weight_quant == "nvfp4" || cli.weight_quant == "bf16") cli.moe_int8 = false;
+        else if (!cli.moe_int8 && cli.weight_quant == "moe-int8") cli.weight_quant = "bf16";
         double t0 = now_sec();
         char ebuf[512] = {0};
 
@@ -1152,6 +1233,21 @@ struct Qwen4TpuEngine {
                             dst_q[c] = (int8_t)qv;
                         }
                     }
+                } else if (cli.weight_quant == "nvfp4") {
+                    /* Exact ModelOpt 0.48 per-expert split {gate, up, down}_proj NVFP4 QDQ */
+                    #pragma omp parallel for schedule(static)
+                    for (int e = 0; e < E; e++) {
+                        size_t r = (size_t)(e / EL);
+                        size_t le = (size_t)(e % EL);
+                        const uint16_t *s_gu = gu_u16 + (size_t)e * (size_t)(2 * FF) * (size_t)D;
+                        uint16_t *d_gu = gu_sh_bf16[r].data() + (size_t)il * gu_layer_shard + le * (size_t)(2 * FF) * (size_t)D;
+                        nvfp4_qdq_matrix(s_gu, d_gu, FF, D);
+                        nvfp4_qdq_matrix(s_gu + (size_t)FF * (size_t)D, d_gu + (size_t)FF * (size_t)D, FF, D);
+
+                        const uint16_t *s_dn = dn_u16 + (size_t)e * (size_t)D * (size_t)FF;
+                        uint16_t *d_dn = dn_sh_bf16[r].data() + (size_t)il * dn_layer_shard + le * (size_t)D * (size_t)FF;
+                        nvfp4_qdq_matrix(s_dn, d_dn, D, FF);
+                    }
                 } else {
                     #pragma omp parallel for schedule(static)
                     for (size_t r = 0; r < exec_devs; r++) {
@@ -1286,6 +1382,12 @@ struct Qwen4TpuEngine {
             return false;
         }
         memcpy(dst_pd, tmp + (size_t)(n - 1) * pd, pd * sizeof(uint16_t));
+        if (cli.weight_quant == "nvfp4") {
+            for (size_t i = 0; i < pd; i++) {
+                float v = q4_bf16_to_f32(dst_pd[i]);
+                dst_pd[i] = q4_f32_to_bf16(copysignf(quant_dequant_e4m3_pos(fabsf(v)), v));
+            }
+        }
         return true;
     }
 
@@ -1303,6 +1405,13 @@ struct Qwen4TpuEngine {
                                                 n_tot, rids.data(), all_ple.data(), nullptr, perr, sizeof(perr));
         free(rst);
         if (pst != PT_OK) { fprintf(stderr, "[q4-serve] PLE prompt gather failed: %s\n", perr); return false; }
+        if (cli.weight_quant == "nvfp4") {
+            const size_t tot = all_ple.size();
+            for (size_t i = 0; i < tot; i++) {
+                float v = q4_bf16_to_f32(all_ple[i]);
+                all_ple[i] = q4_f32_to_bf16(copysignf(quant_dequant_e4m3_pos(fabsf(v)), v));
+            }
+        }
         return true;
     }
 
@@ -2141,6 +2250,7 @@ struct ServeRuntime {
 };
 
 /* ---- Minimal Safe JSON Helpers for OpenAI HTTP API ---- */
+#ifndef PSIONIC_QWEN4_TPU_SERVE_NO_MAIN
 
 static std::string json_escape(const char *s, size_t len) {
     std::string out;
@@ -2356,7 +2466,7 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
             "{\"status\":\"ok\",\"engine\":\"psionic-qwen4-tpu-serve\",\"zero_python\":true,"
             "\"model\":\"%s\",\"lora\":\"%s\",\"lora_fused_pairs\":%d,\"lora_scale\":%.6f,"
             "\"devices\":%zu,\"device_kind\":\"%s\",\"max_slots\":%d,\"max_ctx\":%d,"
-            "\"moe_int8\":%s,\"tp_attn\":%s,\"kv_tile\":%d,\"think_budget\":%d,"
+            "\"weight_quant\":\"%s\",\"moe_int8\":%s,\"tp_attn\":%s,\"kv_tile\":%d,\"think_budget\":%d,"
             "\"active_slots\":%d,\"queued_requests\":%d,\"ttft_p95_ms\":%.2f,"
             "\"hbm_used_gib\":%.3f,\"hbm_limit_gib\":%.3f,"
             "\"requests_completed\":%llu,\"total_prompt_tokens\":%llu,\"total_output_tokens\":%llu,\"think_budget_hits\":%llu}",
@@ -2365,6 +2475,7 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
             rt->eng->fused_lora_count, rt->eng->lora.scale,
             rt->eng->exec_devs, rt->eng->dinfo.device_kind,
             (int)rt->eng->cfg.max_slots, (int)rt->eng->cfg.max_ctx,
+            rt->eng->cli.weight_quant.c_str(),
             rt->eng->cfg.moe_int8 ? "true" : "false",
             rt->eng->cfg.tp_attn ? "true" : "false",
             (int)rt->eng->cfg.kv_tile, rt->eng->cli.think_budget,
@@ -2799,6 +2910,7 @@ static void print_usage() {
         "  --think-budget-med N   Effort=medium <think> token cap override (default: 0)\n"
         "  --think-budget-high N  Effort=high/xhigh <think> token cap override (default: 0)\n"
         "  --moe-int8 / --no-moe-int8 Symmetric INT8 MoE weights + per-row f32 scales (default: on)\n"
+        "  --weight-quant MODE    Weight precision: moe-int8 | bf16 | nvfp4 (ModelOpt E2M1+E4M3/16+FP32)\n"
         "  --moe-dense-min-n N    Vectorized 3D MoE GEMM threshold N, 0=off (default: 24)\n"
         "  --tp-attn / --no-tp-attn TP=8 head-sharded GDN + QSA weights & state (default: on)\n"
         "  --kv-tile N            Online-softmax KV tile length, 0=full CTX (default: 512)\n"
@@ -2807,50 +2919,71 @@ static void print_usage() {
         "  --bench                Run B=1..max_slots throughput benchmark and exit\n"
         "  --bench-steps N        Decode steps per batch size in --bench (default: 64)\n");
 }
+#endif
 
+static bool parse_serve_cli(int argc, char **argv, ServeCliConfig &cli, bool &show_help) {
+    show_help = false;
+    for (int i = 1; i < argc; i++) {
+        auto need = [&](const char *flag, bool &ok) -> const char * {
+            if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", flag); ok = false; return ""; }
+            ok = true;
+            return argv[++i];
+        };
+        bool ok = true;
+        if (strcmp(argv[i], "--model-dir") == 0) { cli.model_dir = need("--model-dir", ok); if (!ok) return false; }
+        else if (strcmp(argv[i], "--tokenizer") == 0) { cli.tokenizer_path = need("--tokenizer", ok); if (!ok) return false; }
+        else if (strcmp(argv[i], "--lora") == 0) { cli.lora_path = need("--lora", ok); if (!ok) return false; }
+        else if (strcmp(argv[i], "--lora-scale") == 0) { const char *v = need("--lora-scale", ok); if (!ok) return false; cli.lora_scale = strtod(v, nullptr); }
+        else if (strcmp(argv[i], "--cache-dir") == 0) { cli.cache_dir = need("--cache-dir", ok); if (!ok) return false; }
+        else if (strcmp(argv[i], "--host") == 0) { cli.host = need("--host", ok); if (!ok) return false; }
+        else if (strcmp(argv[i], "--port") == 0) { const char *v = need("--port", ok); if (!ok) return false; cli.port = atoi(v); }
+        else if (strcmp(argv[i], "--model-name") == 0) { cli.served_model_name = need("--model-name", ok); if (!ok) return false; }
+        else if (strcmp(argv[i], "--max-slots") == 0) { const char *v = need("--max-slots", ok); if (!ok) return false; cli.max_slots = atoi(v); }
+        else if (strcmp(argv[i], "--prefill-chunk") == 0) { const char *v = need("--prefill-chunk", ok); if (!ok) return false; cli.prefill_chunk = atoi(v); }
+        else if (strcmp(argv[i], "--short-prefill-chunk") == 0) { const char *v = need("--short-prefill-chunk", ok); if (!ok) return false; cli.short_prefill_chunk = atoi(v); }
+        else if (strcmp(argv[i], "--long-prefill-chunk") == 0) { const char *v = need("--long-prefill-chunk", ok); if (!ok) return false; cli.long_prefill_chunk = atoi(v); }
+        else if (strcmp(argv[i], "--batched-prefill-max") == 0) { const char *v = need("--batched-prefill-max", ok); if (!ok) return false; cli.batched_prefill_max_toks = atoi(v); }
+        else if (strcmp(argv[i], "--max-ctx") == 0) { const char *v = need("--max-ctx", ok); if (!ok) return false; cli.max_ctx = atoi(v); }
+        else if (strcmp(argv[i], "--think-budget") == 0) { const char *v = need("--think-budget", ok); if (!ok) return false; cli.think_budget = atoi(v); }
+        else if (strcmp(argv[i], "--think-budget-low") == 0) { const char *v = need("--think-budget-low", ok); if (!ok) return false; cli.think_budget_low = atoi(v); }
+        else if (strcmp(argv[i], "--think-budget-med") == 0) { const char *v = need("--think-budget-med", ok); if (!ok) return false; cli.think_budget_med = atoi(v); }
+        else if (strcmp(argv[i], "--think-budget-high") == 0) { const char *v = need("--think-budget-high", ok); if (!ok) return false; cli.think_budget_high = atoi(v); }
+        else if (strcmp(argv[i], "--moe-int8") == 0) { cli.moe_int8 = true; cli.weight_quant = "moe-int8"; }
+        else if (strcmp(argv[i], "--no-moe-int8") == 0) { cli.moe_int8 = false; cli.weight_quant = "bf16"; }
+        else if (strcmp(argv[i], "--weight-quant") == 0) {
+            cli.weight_quant = need("--weight-quant", ok);
+            if (!ok) return false;
+            if (cli.weight_quant != "moe-int8" && cli.weight_quant != "bf16" && cli.weight_quant != "nvfp4") {
+                fprintf(stderr, "invalid --weight-quant: %s (expected moe-int8|bf16|nvfp4)\n", cli.weight_quant.c_str());
+                return false;
+            }
+            cli.moe_int8 = (cli.weight_quant == "moe-int8");
+        }
+        else if (strcmp(argv[i], "--moe-dense-min-n") == 0) { const char *v = need("--moe-dense-min-n", ok); if (!ok) return false; cli.moe_dense_min_n = atoi(v); }
+        else if (strcmp(argv[i], "--tp-attn") == 0) cli.tp_attn = true;
+        else if (strcmp(argv[i], "--no-tp-attn") == 0) cli.tp_attn = false;
+        else if (strcmp(argv[i], "--kv-tile") == 0) { const char *v = need("--kv-tile", ok); if (!ok) return false; cli.kv_tile = atoi(v); }
+        else if (strcmp(argv[i], "--norm-add-one") == 0) { const char *v = need("--norm-add-one", ok); if (!ok) return false; cli.norm_add_one = atoi(v); }
+        else if (strcmp(argv[i], "--tpu-hourly-usd") == 0) { const char *v = need("--tpu-hourly-usd", ok); if (!ok) return false; cli.tpu_hourly_usd = strtod(v, nullptr); }
+        else if (strcmp(argv[i], "--verify-parity") == 0) cli.verify_parity = true;
+        else if (strcmp(argv[i], "--bench") == 0) cli.run_bench = true;
+        else if (strcmp(argv[i], "--bench-steps") == 0) { const char *v = need("--bench-steps", ok); if (!ok) return false; cli.bench_decode_steps = atoi(v); }
+        else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { show_help = true; return true; }
+        else { fprintf(stderr, "unknown option: %s\n", argv[i]); return false; }
+    }
+    return true;
+}
+
+#ifndef PSIONIC_QWEN4_TPU_SERVE_NO_MAIN
 int main(int argc, char **argv) {
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     signal(SIGPIPE, SIG_IGN);
 
     ServeCliConfig cli;
-    for (int i = 1; i < argc; i++) {
-        auto need = [&](const char *flag) -> const char * {
-            if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", flag); exit(1); }
-            return argv[++i];
-        };
-        if (strcmp(argv[i], "--model-dir") == 0) cli.model_dir = need("--model-dir");
-        else if (strcmp(argv[i], "--tokenizer") == 0) cli.tokenizer_path = need("--tokenizer");
-        else if (strcmp(argv[i], "--lora") == 0) cli.lora_path = need("--lora");
-        else if (strcmp(argv[i], "--lora-scale") == 0) cli.lora_scale = strtod(need("--lora-scale"), nullptr);
-        else if (strcmp(argv[i], "--cache-dir") == 0) cli.cache_dir = need("--cache-dir");
-        else if (strcmp(argv[i], "--host") == 0) cli.host = need("--host");
-        else if (strcmp(argv[i], "--port") == 0) cli.port = atoi(need("--port"));
-        else if (strcmp(argv[i], "--model-name") == 0) cli.served_model_name = need("--model-name");
-        else if (strcmp(argv[i], "--max-slots") == 0) cli.max_slots = atoi(need("--max-slots"));
-        else if (strcmp(argv[i], "--prefill-chunk") == 0) cli.prefill_chunk = atoi(need("--prefill-chunk"));
-        else if (strcmp(argv[i], "--short-prefill-chunk") == 0) cli.short_prefill_chunk = atoi(need("--short-prefill-chunk"));
-        else if (strcmp(argv[i], "--long-prefill-chunk") == 0) cli.long_prefill_chunk = atoi(need("--long-prefill-chunk"));
-        else if (strcmp(argv[i], "--batched-prefill-max") == 0) cli.batched_prefill_max_toks = atoi(need("--batched-prefill-max"));
-        else if (strcmp(argv[i], "--max-ctx") == 0) cli.max_ctx = atoi(need("--max-ctx"));
-        else if (strcmp(argv[i], "--think-budget") == 0) cli.think_budget = atoi(need("--think-budget"));
-        else if (strcmp(argv[i], "--think-budget-low") == 0) cli.think_budget_low = atoi(need("--think-budget-low"));
-        else if (strcmp(argv[i], "--think-budget-med") == 0) cli.think_budget_med = atoi(need("--think-budget-med"));
-        else if (strcmp(argv[i], "--think-budget-high") == 0) cli.think_budget_high = atoi(need("--think-budget-high"));
-        else if (strcmp(argv[i], "--moe-int8") == 0) cli.moe_int8 = true;
-        else if (strcmp(argv[i], "--no-moe-int8") == 0) cli.moe_int8 = false;
-        else if (strcmp(argv[i], "--moe-dense-min-n") == 0) cli.moe_dense_min_n = atoi(need("--moe-dense-min-n"));
-        else if (strcmp(argv[i], "--tp-attn") == 0) cli.tp_attn = true;
-        else if (strcmp(argv[i], "--no-tp-attn") == 0) cli.tp_attn = false;
-        else if (strcmp(argv[i], "--kv-tile") == 0) cli.kv_tile = atoi(need("--kv-tile"));
-        else if (strcmp(argv[i], "--norm-add-one") == 0) cli.norm_add_one = atoi(need("--norm-add-one"));
-        else if (strcmp(argv[i], "--tpu-hourly-usd") == 0) cli.tpu_hourly_usd = strtod(need("--tpu-hourly-usd"), nullptr);
-        else if (strcmp(argv[i], "--verify-parity") == 0) cli.verify_parity = true;
-        else if (strcmp(argv[i], "--bench") == 0) cli.run_bench = true;
-        else if (strcmp(argv[i], "--bench-steps") == 0) cli.bench_decode_steps = atoi(need("--bench-steps"));
-        else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { print_usage(); return 0; }
-        else { fprintf(stderr, "unknown option: %s\n", argv[i]); print_usage(); return 1; }
-    }
+    bool show_help = false;
+    if (!parse_serve_cli(argc, argv, cli, show_help)) { print_usage(); return 1; }
+    if (show_help) { print_usage(); return 0; }
     if (cli.model_dir.empty()) { print_usage(); return 1; }
 
     Qwen4TpuEngine eng;
@@ -2912,3 +3045,4 @@ int main(int argc, char **argv) {
     eng.shutdown();
     return 0;
 }
+#endif /* PSIONIC_QWEN4_TPU_SERVE_NO_MAIN */

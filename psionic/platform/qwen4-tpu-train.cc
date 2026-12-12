@@ -5269,10 +5269,18 @@ static void qwen4_tpu_train_usage(FILE *fp) {
         "  --ipo-tau-c <float>               Split-Margin IPO chosen lift target tau_c (>=0)\n"
         "  --ipo-tau-r <float>               Split-Margin IPO rejected suppression target tau_r (>0)\n"
         "  --think-reject-tau <float>        Bounded refusal-thought suppression target on rejected <think> (default: 0)\n"
+        "  --think-reject-hinge              One-sided hinge for --think-reject-tau (never reward refusal <think>)\n"
         "  --layer-min <int>                 First layer to update in full40 surgical mode (default: 0)\n"
         "  --layer-max <int>                 Last layer to update in full40 surgical mode (default: 39)\n"
         "  --outer-lr-mult <float>           LR multiplier outside [layer-min,layer-max] (default: 0 = exact mask)\n"
         "  --oproj-lr-mult <float>           LR multiplier for QSA o_proj inside [layer-min,layer-max] (default: 1.0)\n"
+        "  --qkv-lr-mult <float>             LR multiplier for QSA q/k/v_proj inside [layer-min,layer-max] (default: 1.0)\n"
+        "  --gdn-lr-mult <float>             LR multiplier for GDN linear_attn inside [layer-min,layer-max] (default: 1.0)\n"
+        "  --max-gdn-rel-delta <float>       Frobenius rel-delta cap for GDN linear_attn sites (default: 0 = use site cap)\n"
+        "  --init-peft <path>                Warm-start full40 surgical LoRA from PEFT dir or adapter_model.safetensors\n"
+        "  --init-gdn-scale <float>          Scale warm-started GDN linear_attn B weights (default: 1.0)\n"
+        "  --init-qsa-scale <float>          Scale warm-started QSA self_attn B weights (default: 1.0)\n"
+        "  --nullspace-delta-only            Project only (A - A_init) into Null(U) during --init-peft warm-start\n"
         "  --dpop-weight <float>             DPOP positive-degradation penalty weight (default: 0.25)\n"
         "  --ans-window <N>                  Post-</think> prose answer window tokens (default: 40)\n"
         "  --tool-ans-window <N>             Post-</think> tool-call window tokens (default: 120)\n"
@@ -5468,12 +5476,16 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             const char *v = need_val(a); if (!v) return false; cli.full40.ipo_tau_r = atof(v);
         } else if (strcmp(a, "--think-reject-tau") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.full40.think_reject_tau = atof(v);
+        } else if (strcmp(a, "--think-reject-hinge") == 0) {
+            cli.full40.think_reject_hinge = true;
         } else if (strcmp(a, "--think-reject-window") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.full40.think_reject_window = atoi(v);
         } else if (strcmp(a, "--prune-outer-after-step") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.full40.prune_outer_after_step = atoi(v);
         } else if (strcmp(a, "--max-site-rel-delta") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.full40.max_site_rel_delta = atof(v);
+        } else if (strcmp(a, "--max-gdn-rel-delta") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.max_gdn_rel_delta = atof(v);
         } else if (strcmp(a, "--resume-state") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.full40.resume_state_path = v;
         } else if (strcmp(a, "--ref-cache") == 0) {
@@ -5486,6 +5498,18 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             const char *v = need_val(a); if (!v) return false; cli.full40.outer_lr_mult = atof(v);
         } else if (strcmp(a, "--oproj-lr-mult") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.full40.oproj_lr_mult = atof(v);
+        } else if (strcmp(a, "--qkv-lr-mult") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.qkv_lr_mult = atof(v);
+        } else if (strcmp(a, "--gdn-lr-mult") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.gdn_lr_mult = atof(v);
+        } else if (strcmp(a, "--init-peft") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.init_peft_path = v;
+        } else if (strcmp(a, "--init-gdn-scale") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.init_gdn_scale = atof(v);
+        } else if (strcmp(a, "--init-qsa-scale") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.full40.init_qsa_scale = atof(v);
+        } else if (strcmp(a, "--nullspace-delta-only") == 0) {
+            cli.full40.nullspace_delta_only = true;
         } else if (strcmp(a, "--kl-topk") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.full40.kl_topk = atoi(v);
         } else if (strcmp(a, "--dpop-weight") == 0) {

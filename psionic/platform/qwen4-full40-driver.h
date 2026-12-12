@@ -12,9 +12,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _OPENMP
@@ -70,14 +72,22 @@ struct Full40Opts {
     double ipo_tau_c = -1.0; /* >= 0.0 with ipo_tau_r > 0.0 enables Split-Margin IPO */
     double ipo_tau_r = -1.0;
     double think_reject_tau = 0.0; /* > 0.0: bounded refusal-thought suppression on rejected <think>[+8..min(r_te,+think_reject_window)) */
+    bool think_reject_hinge = false; /* true: one-sided hinge (only suppress when beta*(-dr_th) < think_reject_tau; never reward refusal <think>) */
     int think_reject_window = 56;
     int prune_outer_after_step = 0; /* > 0: prune layers outside [layer_min,layer_max] to exact 0 after step N */
     double max_site_rel_delta = 0.0; /* > 0.0: Frobenius rel-delta cap per LoRA site at 1.0x scale */
+    double max_gdn_rel_delta = 0.0;  /* > 0.0: separate tighter Frobenius rel-delta cap for GDN (linear_attn) sites */
     double weight_decay = 0.01;
     int layer_min = 0;  /* Inclusive surgical layer range [layer_min, layer_max] */
     int layer_max = 39;
     double outer_lr_mult = 0.0; /* When layer_min>0||layer_max<39: 0.0=exact zero outside window, >0=soft LR multiplier */
     double oproj_lr_mult = 1.0; /* Per-module LR multiplier for QSA o_proj layers inside [layer_min, layer_max] */
+    double qkv_lr_mult = 1.0;   /* Per-module LR multiplier for QSA q/k/v_proj layers inside [layer_min, layer_max] */
+    double gdn_lr_mult = 1.0;   /* Per-module LR multiplier for GDN linear_attn layers inside [layer_min, layer_max] */
+    std::string init_peft_path; /* Optional warm-start PEFT dir or adapter_model.safetensors */
+    double init_gdn_scale = 1.0;/* Optional scale multiplier on warm-started GDN linear_attn B weights */
+    double init_qsa_scale = 1.0;/* Optional scale multiplier on warm-started QSA self_attn B weights */
+    bool nullspace_delta_only = false; /* Project (A - A_init) into Null(U) so step-0 warm-start is exact */
     double max_grad_norm = 1.0;
     int norm_add_one = -1; /* -1 = auto, 0 = off, 1 = on */
     bool verify_forward_parity = false;
@@ -1261,6 +1271,257 @@ static int run_full40_surgical_tpu(
         }
     }
 
+    /* Optional warm-start from existing PEFT adapter_model.safetensors before step 0 */
+    std::vector<std::vector<float>> a_ns_anchor(lora.num_pairs);
+    if (!fopt.init_peft_path.empty()) {
+        auto norm_peft_key = [](const std::string &raw, bool &is_a, bool &is_b) -> std::string {
+            is_a = false; is_b = false;
+            std::string s = raw;
+            const char *pfxs[] = {
+                "base_model.model.model.language_model.",
+                "base_model.model.language_model.",
+                "base_model.model.model.",
+                "base_model.model.",
+                "model.language_model.",
+                "model."
+            };
+            for (const char *p : pfxs) {
+                size_t pl = strlen(p);
+                if (s.compare(0, pl, p) == 0) { s = s.substr(pl); break; }
+            }
+            auto ew = [&](const char *suf) -> bool {
+                size_t sl = strlen(suf);
+                return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
+            };
+            if (ew(".lora_A.weight")) { is_a = true; s.resize(s.size() - 14); }
+            else if (ew(".lora_A.default.weight")) { is_a = true; s.resize(s.size() - 22); }
+            else if (ew(".lora_B.weight")) { is_b = true; s.resize(s.size() - 14); }
+            else if (ew(".lora_B.default.weight")) { is_b = true; s.resize(s.size() - 22); }
+            return s;
+        };
+
+        std::string st_path = fopt.init_peft_path;
+        std::string cfg_path;
+        struct stat st_info{};
+        if (stat(st_path.c_str(), &st_info) != 0) {
+            fprintf(stderr, "[full40] --init-peft cannot stat: %s\n", st_path.c_str());
+            return 1;
+        }
+        if (S_ISDIR(st_info.st_mode)) {
+            cfg_path = st_path + "/adapter_config.json";
+            st_path = st_path + "/adapter_model.safetensors";
+        } else {
+            size_t sl = st_path.find_last_of('/');
+            cfg_path = (sl != std::string::npos) ? (st_path.substr(0, sl) + "/adapter_config.json") : "adapter_config.json";
+        }
+
+        double peft_scale = 1.0;
+        FILE *cf = fopen(cfg_path.c_str(), "rb");
+        if (cf) {
+            char cbuf[4096];
+            size_t nr = fread(cbuf, 1, sizeof(cbuf) - 1, cf);
+            fclose(cf);
+            cbuf[nr] = '\0';
+            std::string ctxt(cbuf);
+            bool prefolded = false;
+            size_t spf = ctxt.find("\"scale_prefolded\"");
+            if (spf != std::string::npos) {
+                size_t tp = ctxt.find("true", spf);
+                size_t fp = ctxt.find("false", spf);
+                if (tp != std::string::npos && (fp == std::string::npos || tp < fp)) prefolded = true;
+            }
+            if (!prefolded) {
+                double rv = 0.0, av = 0.0;
+                bool has_r = parse_json_double(ctxt, "r", rv);
+                bool has_a = parse_json_double(ctxt, "lora_alpha", av);
+                bool use_rs = false;
+                size_t up = ctxt.find("\"use_rslora\"");
+                if (up != std::string::npos) {
+                    size_t tp = ctxt.find("true", up);
+                    size_t fp = ctxt.find("false", up);
+                    if (tp != std::string::npos && (fp == std::string::npos || tp < fp)) use_rs = true;
+                }
+                if (has_r && rv > 0.0) {
+                    double al = has_a ? av : rv;
+                    peft_scale = use_rs ? (al / sqrt(rv)) : (al / rv);
+                }
+            }
+        }
+
+        FILE *sf = fopen(st_path.c_str(), "rb");
+        if (!sf) {
+            fprintf(stderr, "[full40] --init-peft cannot open: %s\n", st_path.c_str());
+            return 1;
+        }
+        if (fseek(sf, 0, SEEK_END) != 0) { fclose(sf); return 1; }
+        long fsz_l = ftell(sf);
+        if (fsz_l < 16 || fseek(sf, 0, SEEK_SET) != 0) { fclose(sf); return 1; }
+        size_t fsz = (size_t)fsz_l;
+        std::vector<uint8_t> blob(fsz);
+        if (fread(blob.data(), 1, fsz, sf) != fsz) {
+            fclose(sf);
+            fprintf(stderr, "[full40] --init-peft short read on: %s\n", st_path.c_str());
+            return 1;
+        }
+        fclose(sf);
+
+        uint64_t hlen = 0;
+        memcpy(&hlen, blob.data(), 8);
+        if (hlen == 0 || 8u + hlen > fsz) {
+            fprintf(stderr, "[full40] --init-peft corrupt safetensors header: %s\n", st_path.c_str());
+            return 1;
+        }
+        std::string hdr((const char *)(blob.data() + 8u), (size_t)hlen);
+        const uint8_t *dbase = blob.data() + 8u + (size_t)hlen;
+
+        struct InitPeftRec {
+            int dtype_a = 0, dtype_b = 0; /* 1=BF16, 2=F32 */
+            int64_t a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+            uint64_t off_a = 0, end_a = 0, off_b = 0, end_b = 0;
+            bool has_a = false, has_b = false;
+        };
+        std::unordered_map<std::string, InitPeftRec> pmap;
+        size_t pos = 0;
+        auto skip_ws = [&]() { while (pos < hdr.size() && (unsigned char)hdr[pos] <= ' ') pos++; };
+        auto parse_str = [&](std::string &out) -> bool {
+            skip_ws();
+            if (pos >= hdr.size() || hdr[pos] != '"') return false;
+            pos++; out.clear();
+            while (pos < hdr.size() && hdr[pos] != '"') {
+                if (hdr[pos] == '\\' && pos + 1 < hdr.size()) pos++;
+                out.push_back(hdr[pos++]);
+            }
+            if (pos >= hdr.size()) return false;
+            pos++;
+            return true;
+        };
+        auto skip_val = [&]() {
+            skip_ws();
+            if (pos >= hdr.size()) return;
+            if (hdr[pos] == '{' || hdr[pos] == '[') {
+                char op = hdr[pos], cl = (op == '{') ? '}' : ']';
+                int depth = 1; pos++; bool in_s = false;
+                while (pos < hdr.size() && depth > 0) {
+                    char c = hdr[pos++];
+                    if (in_s) { if (c == '\\' && pos < hdr.size()) pos++; else if (c == '"') in_s = false; }
+                    else { if (c == '"') in_s = true; else if (c == op) depth++; else if (c == cl) depth--; }
+                }
+            } else if (hdr[pos] == '"') {
+                std::string dm; parse_str(dm);
+            } else {
+                while (pos < hdr.size() && hdr[pos] != ',' && hdr[pos] != '}' && hdr[pos] != ']') pos++;
+            }
+        };
+        skip_ws();
+        if (pos < hdr.size() && hdr[pos] == '{') pos++;
+        while (pos < hdr.size()) {
+            skip_ws();
+            if (pos >= hdr.size() || hdr[pos] == '}') break;
+            std::string key;
+            if (!parse_str(key)) break;
+            skip_ws();
+            if (pos < hdr.size() && hdr[pos] == ':') pos++;
+            skip_ws();
+            if (key == "__metadata__") {
+                skip_val();
+            } else if (pos < hdr.size() && hdr[pos] == '{') {
+                size_t os = pos;
+                skip_val();
+                std::string obj = hdr.substr(os, pos - os);
+                bool ia = false, ib = false;
+                std::string nk = norm_peft_key(key, ia, ib);
+                if (ia || ib) {
+                    int dt = 0;
+                    if (obj.find("\"F32\"") != std::string::npos) dt = 2;
+                    else if (obj.find("\"BF16\"") != std::string::npos) dt = 1;
+                    int64_t r0 = 0, r1 = 0;
+                    size_t sp = obj.find("\"shape\"");
+                    if (sp != std::string::npos) {
+                        size_t lb = obj.find('[', sp);
+                        if (lb != std::string::npos) {
+                            char *ep = nullptr;
+                            r0 = strtoll(obj.c_str() + lb + 1, &ep, 10);
+                            if (ep && *ep == ',') r1 = strtoll(ep + 1, &ep, 10);
+                        }
+                    }
+                    uint64_t o0 = 0, o1 = 0;
+                    size_t op = obj.find("\"data_offsets\"");
+                    if (op != std::string::npos) {
+                        size_t lb = obj.find('[', op);
+                        if (lb != std::string::npos) {
+                            char *ep = nullptr;
+                            o0 = strtoull(obj.c_str() + lb + 1, &ep, 10);
+                            if (ep && *ep == ',') o1 = strtoull(ep + 1, &ep, 10);
+                        }
+                    }
+                    if (dt > 0 && r0 > 0 && r1 > 0 && 8u + hlen + o1 <= fsz && o1 >= o0) {
+                        InitPeftRec &rec = pmap[nk];
+                        if (ia) { rec.dtype_a = dt; rec.a0 = r0; rec.a1 = r1; rec.off_a = o0; rec.end_a = o1; rec.has_a = true; }
+                        else { rec.dtype_b = dt; rec.b0 = r0; rec.b1 = r1; rec.off_b = o0; rec.end_b = o1; rec.has_b = true; }
+                    }
+                }
+            } else {
+                skip_val();
+            }
+            skip_ws();
+            if (pos < hdr.size() && hdr[pos] == ',') pos++;
+        }
+
+        auto rd_val = [&](const uint8_t *p, int dt, size_t idx_e) -> float {
+            if (dt == 2) return ((const float *)p)[idx_e];
+            uint32_t u = ((uint32_t)((const uint16_t *)p)[idx_e]) << 16;
+            float f = 0.0f;
+            memcpy(&f, &u, 4);
+            return f;
+        };
+
+        const bool hard_init_mask = (fopt.layer_min > 0 || fopt.layer_max < 39) && (fopt.outer_lr_mult <= 0.0);
+        int loaded_cnt = 0, nonzero_cnt = 0;
+        for (size_t p = 0; p < lora.num_pairs; p++) {
+            const PtQwen4LoraPairDesc &pd = lora.pairs[p];
+            bool dm_a = false, dm_b = false;
+            std::string nk = norm_peft_key(pd.hf_name_a, dm_a, dm_b);
+            float *A = lora.theta_f32 + pd.offset_a;
+            float *B = lora.theta_f32 + pd.offset_b;
+            auto it = pmap.find(nk);
+            if (it == pmap.end() || !it->second.has_a || !it->second.has_b) {
+                for (size_t i = 0; i < pd.b_elems; i++) B[i] = 0.0f;
+                continue;
+            }
+            const InitPeftRec &rec = it->second;
+            if (rec.a0 != pd.hf_a_dims[0] || rec.a1 != pd.hf_a_dims[1] ||
+                rec.b0 != pd.hf_b_dims[0] || rec.b1 != pd.hf_b_dims[1]) {
+                fprintf(stderr, "[full40] --init-peft shape mismatch on %s: got A=[%lld,%lld] B=[%lld,%lld], expected A=[%lld,%lld] B=[%lld,%lld]\n",
+                        nk.c_str(), (long long)rec.a0, (long long)rec.a1, (long long)rec.b0, (long long)rec.b1,
+                        (long long)pd.hf_a_dims[0], (long long)pd.hf_a_dims[1], (long long)pd.hf_b_dims[0], (long long)pd.hf_b_dims[1]);
+                return 1;
+            }
+            const uint8_t *pa = dbase + rec.off_a;
+            const uint8_t *pb = dbase + rec.off_b;
+            for (size_t i = 0; i < pd.a_elems; i++) A[i] = rd_val(pa, rec.dtype_a, i);
+            const bool is_gdn = (strstr(pd.hf_name_a, "linear_attn") != nullptr);
+            double b_mult = (peft_scale / (pd.rslora_scale > 0.0 ? pd.rslora_scale : 1.0)) *
+                            (is_gdn ? fopt.init_gdn_scale : fopt.init_qsa_scale);
+            if (hard_init_mask && (pd.layer < fopt.layer_min || pd.layer > fopt.layer_max)) b_mult = 0.0;
+            double b_sq = 0.0;
+            for (size_t i = 0; i < pd.b_elems; i++) {
+                float bv = (float)((double)rd_val(pb, rec.dtype_b, i) * b_mult);
+                B[i] = bv;
+                b_sq += (double)bv * (double)bv;
+            }
+            loaded_cnt++;
+            if (b_sq > 0.0) {
+                nonzero_cnt++;
+                if (fopt.nullspace_delta_only) {
+                    a_ns_anchor[p].assign(A, A + pd.a_elems);
+                }
+            }
+        }
+        fprintf(stderr, "[full40] Loaded --init-peft %s (%d/%zu pairs matched, %d non-zero, peft_scale=%.4f, gdn_scale=%.3f, qsa_scale=%.3f, delta_ns=%d)\n",
+                st_path.c_str(), loaded_cnt, lora.num_pairs, nonzero_cnt, peft_scale,
+                fopt.init_gdn_scale, fopt.init_qsa_scale, fopt.nullspace_delta_only ? 1 : 0);
+    }
+
     auto project_all_lora_a_nullspace = [&]() -> double {
         if (ns_bases.size() != 80) return 0.0;
         double max_res = 0.0;
@@ -1270,11 +1531,12 @@ static int run_full40_surgical_tpu(
             bool is_out = (strstr(pd.hf_name_a, "out_proj") != nullptr || strstr(pd.hf_name_a, "o_proj") != nullptr);
             const NullspaceSiteBasis &B = ns_bases[pd.layer * 2 + (is_out ? 1 : 0)];
             float *A = lora.theta_f32 + pd.offset_a; /* [R, d_in] */
+            const float *A0 = a_ns_anchor[p].empty() ? nullptr : a_ns_anchor[p].data();
             int d_in = B.d_in, k = B.k;
             std::vector<double> au((size_t)R * k, 0.0);
             for (int r = 0; r < R; r++) {
                 for (int j = 0; j < d_in; j++) {
-                    double av = (double)A[(size_t)r * d_in + j];
+                    double av = (double)A[(size_t)r * d_in + j] - (A0 ? (double)A0[(size_t)r * d_in + j] : 0.0);
                     const float *ur = B.u_f32.data() + (size_t)j * k;
                     for (int c_i = 0; c_i < k; c_i++) au[(size_t)r * k + c_i] += av * (double)ur[c_i];
                 }
@@ -1284,14 +1546,19 @@ static int run_full40_surgical_tpu(
                     double proj = 0.0;
                     const float *ur = B.u_f32.data() + (size_t)j * k;
                     for (int c_i = 0; c_i < k; c_i++) proj += au[(size_t)r * k + c_i] * (double)ur[c_i];
-                    A[(size_t)r * d_in + j] = (float)((double)A[(size_t)r * d_in + j] - proj);
+                    double base_a = A0 ? (double)A0[(size_t)r * d_in + j] : 0.0;
+                    double cur_d  = (double)A[(size_t)r * d_in + j] - base_a;
+                    A[(size_t)r * d_in + j] = (float)(base_a + (cur_d - proj));
                 }
             }
             double res2 = 0.0;
             for (int r = 0; r < R; r++) {
                 for (int c_i = 0; c_i < k; c_i++) {
                     double s = 0.0;
-                    for (int j = 0; j < d_in; j++) s += (double)A[(size_t)r * d_in + j] * (double)B.u_f32[(size_t)j * k + c_i];
+                    for (int j = 0; j < d_in; j++) {
+                        double dv = (double)A[(size_t)r * d_in + j] - (A0 ? (double)A0[(size_t)r * d_in + j] : 0.0);
+                        s += dv * (double)B.u_f32[(size_t)j * k + c_i];
+                    }
                     res2 += s * s;
                 }
             }
@@ -1693,10 +1960,15 @@ static int run_full40_surgical_tpu(
 
     auto export_step_peft = [&](int64_t step_num, double loss_val) -> bool {
         if (fopt.peft_out_dir.empty()) return true;
-        double max_rd = 0.0, sum_rd = 0.0;
+        double max_rd = 0.0, max_gdn_rd = 0.0, max_qsa_rd = 0.0, sum_rd = 0.0;
         for (size_t p = 0; p < lora.num_pairs; p++) {
             double rd = pair_rel_delta(p);
             if (rd > max_rd) max_rd = rd;
+            if (strstr(lora.pairs[p].hf_name_a, "linear_attn") != nullptr) {
+                if (rd > max_gdn_rd) max_gdn_rd = rd;
+            } else {
+                if (rd > max_qsa_rd) max_qsa_rd = rd;
+            }
             sum_rd += rd;
         }
         double mean_rd = sum_rd / (double)lora.num_pairs;
@@ -1714,8 +1986,8 @@ static int run_full40_surgical_tpu(
             fprintf(stderr, "[full40] PEFT export failed at step %lld: %s\n", (long long)step_num, ebuf);
             return false;
         }
-        fprintf(stderr, "[full40] Exported %s/adapter_model.safetensors (sha256=%.16s..., max_rel_delta=%.5f, mean_rel_delta=%.5f)\n",
-                sdir, sha65, max_rd, mean_rd);
+        fprintf(stderr, "[full40] Exported %s/adapter_model.safetensors (sha256=%.16s..., max_rel_delta=%.5f [qsa=%.5f gdn=%.5f], mean_rel_delta=%.5f)\n",
+                sdir, sha65, max_rd, max_qsa_rd, max_gdn_rd, mean_rd);
         return true;
     };
 
@@ -1902,10 +2174,12 @@ static int run_full40_surgical_tpu(
                 lp_rth /= (double)(ex.r_tend - ex.r_tstart);
                 double dr_th = lp_rth - ex.ref_logp_rth;
                 double err_rth = dpo_beta * (-dr_th) - fopt.think_reject_tau;
-                /* L_rth = 0.5 * err_rth^2 => dL/d(lp_rth) = -err_rth * beta */
-                double d_lp_rth = -err_rth * dpo_beta;
-                float nll_w_rth = (float)(-bw * d_lp_rth / (double)(ex.r_tend - ex.r_tstart));
-                for (int t = ex.r_tstart; t < ex.r_tend; t++) r_nll[t - 1] += nll_w_rth;
+                if (!fopt.think_reject_hinge || err_rth < 0.0) {
+                    /* L_rth = 0.5 * err_rth^2 => dL/d(lp_rth) = -err_rth * beta */
+                    double d_lp_rth = -err_rth * dpo_beta;
+                    float nll_w_rth = (float)(-bw * d_lp_rth / (double)(ex.r_tend - ex.r_tstart));
+                    for (int t = ex.r_tstart; t < ex.r_tend; t++) r_nll[t - 1] += nll_w_rth;
+                }
                 m_dr_th += dr_th * bw;
                 m_dr_th_w += bw;
             }
@@ -1942,31 +2216,44 @@ static int run_full40_surgical_tpu(
             }
         }
 
-        /* Zero gradients outside surgical layer window [layer_min, layer_max] when outer_lr_mult == 0.0 OR past prune_outer_after_step */
+        /* Zero gradients outside surgical layer window [layer_min, layer_max] when outer_lr_mult == 0.0 OR past prune_outer_after_step,
+           and zero GDN gradients when gdn_lr_mult <= 0.0 so global grad norm clipping reflects only active parameters! */
         const bool hard_layer_mask = (fopt.layer_min > 0 || fopt.layer_max < 39) && (fopt.outer_lr_mult <= 0.0 || outer_pruned_now);
-        if (hard_layer_mask) {
+        const bool freeze_gdn = (fopt.gdn_lr_mult <= 0.0);
+        const bool freeze_qkv = (fopt.qkv_lr_mult <= 0.0);
+        if (hard_layer_mask || freeze_gdn || freeze_qkv) {
             for (size_t p = 0; p < lora.num_pairs; p++) {
                 const PtQwen4LoraPairDesc &pd = lora.pairs[p];
-                if (pd.layer < fopt.layer_min || pd.layer > fopt.layer_max) {
+                const bool out_of_win = hard_layer_mask && (pd.layer < fopt.layer_min || pd.layer > fopt.layer_max);
+                const bool gdn_frozen = freeze_gdn && (strstr(pd.hf_name_a, "linear_attn") != nullptr);
+                const bool qkv_frozen = freeze_qkv && (strstr(pd.hf_name_a, "self_attn") != nullptr) && (strstr(pd.hf_name_a, "o_proj") == nullptr);
+                if (out_of_win || gdn_frozen || qkv_frozen) {
                     for (size_t i = 0; i < pd.a_elems; i++) grad_acc[pd.offset_a + i] = 0.0;
                     for (size_t i = 0; i < pd.b_elems; i++) grad_acc[pd.offset_b + i] = 0.0;
                 }
             }
         }
 
-        /* Build per-parameter LR multiplier (1.0 default; optional outer_lr_mult & oproj_lr_mult) */
+        /* Build per-parameter LR multiplier (1.0 default; optional outer_lr_mult, gdn_lr_mult, qkv_lr_mult & oproj_lr_mult) */
         std::vector<float> lr_mult_vec;
-        const bool use_lr_mult = ((fopt.layer_min > 0 || fopt.layer_max < 39) && fopt.outer_lr_mult > 0.0 && !outer_pruned_now) || (fopt.oproj_lr_mult != 1.0);
+        const bool use_lr_mult = ((fopt.layer_min > 0 || fopt.layer_max < 39) && fopt.outer_lr_mult > 0.0 && !outer_pruned_now) ||
+                                 (fopt.oproj_lr_mult != 1.0) || (fopt.qkv_lr_mult != 1.0) || (fopt.gdn_lr_mult != 1.0);
         if (use_lr_mult) {
             lr_mult_vec.assign(lora.total_params, 1.0f);
             for (size_t p = 0; p < lora.num_pairs; p++) {
                 const PtQwen4LoraPairDesc &pd = lora.pairs[p];
-                float lm = 1.0f;
-                if (pd.layer < fopt.layer_min || pd.layer > fopt.layer_max) {
-                    lm = outer_pruned_now ? 0.0f : (float)fopt.outer_lr_mult;
+                float mod_lm = 1.0f;
+                if (strstr(pd.hf_name_b, "linear_attn") != nullptr) {
+                    mod_lm = (fopt.gdn_lr_mult <= 0.0) ? 0.0f : (float)fopt.gdn_lr_mult;
                 } else if (strstr(pd.hf_name_b, "o_proj") != nullptr) {
-                    lm = (float)fopt.oproj_lr_mult;
+                    mod_lm = (float)fopt.oproj_lr_mult;
+                } else {
+                    mod_lm = (fopt.qkv_lr_mult <= 0.0) ? 0.0f : (float)fopt.qkv_lr_mult;
                 }
+                float lay_lm = (pd.layer < fopt.layer_min || pd.layer > fopt.layer_max)
+                    ? (outer_pruned_now ? 0.0f : (float)fopt.outer_lr_mult)
+                    : 1.0f;
+                float lm = lay_lm * mod_lm;
                 for (size_t i = 0; i < pd.a_elems; i++) lr_mult_vec[pd.offset_a + i] = lm;
                 for (size_t i = 0; i < pd.b_elems; i++) lr_mult_vec[pd.offset_b + i] = lm;
             }
@@ -2010,13 +2297,16 @@ static int run_full40_surgical_tpu(
         double ns_res = project_all_lora_a_nullspace();
 
         /* Optional Frobenius smoothness projection on B_p (preserves Null(U) since A_p is untouched!) */
-        if (fopt.max_site_rel_delta > 0.0) {
+        if (fopt.max_site_rel_delta > 0.0 || fopt.max_gdn_rel_delta > 0.0) {
             for (size_t p = 0; p < lora.num_pairs; p++) {
                 const PtQwen4LoraPairDesc &pd = lora.pairs[p];
                 if (hard_layer_mask && (pd.layer < fopt.layer_min || pd.layer > fopt.layer_max)) continue;
+                const bool is_gdn = (strstr(pd.hf_name_a, "linear_attn") != nullptr);
+                const double cap = (is_gdn && fopt.max_gdn_rel_delta > 0.0) ? fopt.max_gdn_rel_delta : fopt.max_site_rel_delta;
+                if (cap <= 0.0) continue;
                 double rd = pair_rel_delta(p);
-                if (rd > fopt.max_site_rel_delta && rd > 0.0) {
-                    float sc = (float)(fopt.max_site_rel_delta / rd);
+                if (rd > cap && rd > 0.0) {
+                    float sc = (float)(cap / rd);
                     float *B = lora.theta_f32 + pd.offset_b;
                     for (size_t i = 0; i < pd.b_elems; i++) B[i] *= sc;
                 }
