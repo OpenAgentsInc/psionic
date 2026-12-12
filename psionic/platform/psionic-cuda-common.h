@@ -20,13 +20,16 @@
 extern "C" {
 #endif
 
-/* Blackwell sm_120 (RTX PRO 6000) & Hopper sm_90 L2 persistence window constants (96585bea). */
-#define PS_CUDA_L2_PERSIST_CAP_BYTES               (80ULL * 1024ULL * 1024ULL)
-#define PS_CUDA_CU_LIMIT_PERSISTING_L2_CACHE_SIZE  6
-#define PS_CUDA_CU_STREAM_ATTR_ACCESS_POLICY_WINDOW 1
-#define PS_CUDA_ACCESS_PROP_NORMAL                 0
-#define PS_CUDA_ACCESS_PROP_PERSISTING             1
-#define PS_CUDA_ACCESS_PROP_STREAMING              2
+/* Blackwell sm_120 (RTX PRO 6000) & Hopper sm_90 L2 persistence window constants (96585bea)
+   and Programmatic Dependent Launch (PDL / griddepcontrol) launch attributes (IE-08 / #1232). */
+#define PS_CUDA_L2_PERSIST_CAP_BYTES                            (80ULL * 1024ULL * 1024ULL)
+#define PS_CUDA_CU_LIMIT_PERSISTING_L2_CACHE_SIZE               6
+#define PS_CUDA_CU_STREAM_ATTR_ACCESS_POLICY_WINDOW             1
+#define PS_CUDA_ACCESS_PROP_NORMAL                              0
+#define PS_CUDA_ACCESS_PROP_PERSISTING                          1
+#define PS_CUDA_ACCESS_PROP_STREAMING                           2
+/* CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION (CUDA 12.8 ABI = 6). */
+#define PS_CUDA_CU_LAUNCH_ATTR_PROGRAMMATIC_STREAM_SERIALIZATION 6
 
 /* Fixed multi-slot CUDA Graph buckets: B = 1, 2, 4, 8, 16, 32. */
 #define PS_CUDA_GRAPH_BUCKET_COUNT 6
@@ -45,8 +48,33 @@ typedef union {
     uint64_t                 pad[8]; /* Matches 64-byte CUstreamAttrValue ABI */
 } PsCudaStreamAttrValue;
 
+typedef union {
+    int      programmatic_stream_serialization_allowed;
+    uint64_t pad[8]; /* Matches 64-byte CUlaunchAttributeValue ABI */
+} PsCuLaunchAttrValue;
+
+typedef struct {
+    int                 id;
+    char                pad[4];
+    PsCuLaunchAttrValue value;
+} PsCuLaunchAttribute;
+
+typedef struct {
+    unsigned int         gridDimX;
+    unsigned int         gridDimY;
+    unsigned int         gridDimZ;
+    unsigned int         blockDimX;
+    unsigned int         blockDimY;
+    unsigned int         blockDimZ;
+    unsigned int         sharedMemBytes;
+    void                *hStream;
+    PsCuLaunchAttribute *attrs;
+    unsigned int         numAttrs;
+} PsCuLaunchConfig;
+
 typedef int (*PsCuCtxSetLimitFn)(int limit, size_t value);
 typedef int (*PsCuStreamSetAttributeFn)(void *stream, int attr_id, const PsCudaStreamAttrValue *value);
+typedef int (*PsCuLaunchKernelExFn)(const PsCuLaunchConfig *config, void *f, void **kernelParams, void **extra);
 
 static inline void *ps_cuda_resolve_driver_sym(const char *sym_name) {
     if (!sym_name) return NULL;
@@ -126,6 +154,98 @@ static inline PcStatus ps_cuda_unpin_l2_window(PcStream stream) {
     return fn_attr(stream, PS_CUDA_CU_STREAM_ATTR_ACCESS_POLICY_WINDOW, &val) == 0 ? PC_OK : PC_DRIVER;
 }
 
+/* ---- Programmatic Dependent Launch (PDL / griddepcontrol) Helpers (IE-08) ---- */
+
+static inline PsCuLaunchKernelExFn ps_cuda_get_launch_ex_fn(void) {
+    static int probed = 0;
+    static PsCuLaunchKernelExFn cached = NULL;
+    if (!probed) {
+        void *sym = ps_cuda_resolve_driver_sym("cuLaunchKernelEx");
+        if (sym) memcpy(&cached, &sym, sizeof cached);
+        probed = 1;
+    }
+    return cached;
+}
+
+static inline int ps_cuda_pdl_available(void) {
+    return ps_cuda_get_launch_ex_fn() != NULL ? 1 : 0;
+}
+
+/* Launch a group kernel (`for thread: 0..<T`) with Programmatic Dependent Launch
+   (`CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION = 1`) when `enable_pdl != 0`
+   and `cuLaunchKernelEx` is present. Safe inside CUDA Graph stream capture buckets!
+   Falls back transparently to `pc_launch_groups` when PDL is disabled, profiling is
+   active, or `cuLaunchKernelEx` is unavailable. */
+static inline PcStatus ps_cuda_launch_groups_pdl(PcKernel kernel, int64_t groups, int threads,
+                                                 const PcArg *args, int count, PcStream stream,
+                                                 int enable_pdl) {
+    if (!enable_pdl || pc_prof_active()) {
+        return pc_launch_groups(kernel, groups, threads, args, count, stream);
+    }
+    PsCuLaunchKernelExFn fn_ex = ps_cuda_get_launch_ex_fn();
+    if (!fn_ex) {
+        return pc_launch_groups(kernel, groups, threads, args, count, stream);
+    }
+    if (!kernel || groups < 0 || groups > 2147483647LL ||
+        threads < 32 || threads > 1024 || (threads % 32) != 0 ||
+        count < 0 || count > 79 || (count && !args)) {
+        return PC_ARGUMENT;
+    }
+    if (groups == 0) return PC_OK;
+
+    typedef struct { uint64_t data; int64_t count; } PsCuViewArg;
+    typedef union { int64_t i; uint32_t u; float f; double d; PsCuViewArg v; } PsCuSlot;
+    PsCuSlot slot[80];
+    void *pointers[80];
+    slot[0].i = groups;
+    pointers[0] = &slot[0].i;
+    for (int k = 0; k < count; k++) {
+        const PcArg *a = &args[k];
+        switch (a->kind) {
+            case PC_ARG_INT: slot[k + 1].i = a->i; pointers[k + 1] = &slot[k + 1].i; break;
+            case PC_ARG_U32:
+                if (a->i < 0 || a->i > 4294967295LL) return PC_ARGUMENT;
+                slot[k + 1].u = (uint32_t)a->i;
+                pointers[k + 1] = &slot[k + 1].u;
+                break;
+            case PC_ARG_F32: slot[k + 1].f = (float)a->f; pointers[k + 1] = &slot[k + 1].f; break;
+            case PC_ARG_F64: slot[k + 1].d = a->f; pointers[k + 1] = &slot[k + 1].d; break;
+            case PC_ARG_VIEW:
+                if (a->count < 0) return PC_ARGUMENT;
+                slot[k + 1].v.data  = a->data;
+                slot[k + 1].v.count = a->count;
+                pointers[k + 1] = &slot[k + 1].v;
+                break;
+            default: return PC_ARGUMENT;
+        }
+    }
+
+    PsCuLaunchAttribute attr;
+    memset(&attr, 0, sizeof attr);
+    attr.id = PS_CUDA_CU_LAUNCH_ATTR_PROGRAMMATIC_STREAM_SERIALIZATION;
+    attr.value.programmatic_stream_serialization_allowed = 1;
+
+    PsCuLaunchConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.gridDimX       = (unsigned int)groups;
+    cfg.gridDimY       = 1u;
+    cfg.gridDimZ       = 1u;
+    cfg.blockDimX      = (unsigned int)threads;
+    cfg.blockDimY      = 1u;
+    cfg.blockDimZ      = 1u;
+    cfg.sharedMemBytes = 0u;
+    cfg.hStream        = stream;
+    cfg.attrs          = &attr;
+    cfg.numAttrs       = 1u;
+
+    int rc = fn_ex(&cfg, kernel, pointers, NULL);
+    if (rc != 0) {
+        /* Fallback cleanly if a driver rejects PDL on a non-sm_90+ device or older runtime. */
+        return pc_launch_groups(kernel, groups, threads, args, count, stream);
+    }
+    return PC_OK;
+}
+
 /* ---- Multi-Slot CUDA Graph Buckets (B = 1, 2, 4, 8, 16, 32) ---- */
 
 typedef struct {
@@ -135,6 +255,8 @@ typedef struct {
     uint64_t hits;
     uint64_t misses;
     uint64_t invalidations;
+    int      pdl_enabled;
+    uint64_t pdl_launches;
 } PsMultiSlotGraphBucket;
 
 static inline int ps_cuda_graph_bucket_size(int bucket_idx) {

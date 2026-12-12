@@ -23,8 +23,10 @@
    of memory. */
 #include "inkling-engine.h"
 #include "inkling-gguf.h"
+#include "inkling-safetensors.h"
 #include "cuda-host.h"
 #include "psionic-cuda-common.h"
+#include "psionic-sgmv-lora.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -396,6 +398,12 @@ struct InkSession {
     PcBuffer ablate_dirs;
     int embd_is_f32;
     PsMultiSlotGraphBucket slot_graph_bucket;
+    int use_sm120_pdl;
+    PcKernel k_sm120_nvfp4_quant;
+    PcKernel k_sm120_mxfp8_quant;
+    PcKernel k_sm120_nvfp4_gemm_32;
+    PcKernel k_sm120_mxfp8_gemm_32;
+    PcKernel k_sm120_fa4_gqa;
     PcModule module;
     PcKernel kernels[K_COUNT];
     PcStream stream;
@@ -619,11 +627,19 @@ static PcArg a_tensor_f32(const InkSession *s, const InkTensor *t) {
 
 static int call_k(InkSession *s, int k, int64_t items, int count, const PcArg *args) {
     double began = s->profile ? pc_seconds() : 0.0;
-    PcStatus st = k_threads[k] > 1
-        ? pc_launch_groups(s->kernels[k], items, k_threads[k], args, count, s->stream)
-        : (k_threads[k] < 0
-            ? pc_launch_warps(s->kernels[k], items, 128, args, count, s->stream)
-            : pc_launch(s->kernels[k], items, 256, args, count, s->stream));
+    PcStatus st;
+    if (k_threads[k] > 1) {
+        if (s->use_sm120_pdl) {
+            st = ps_cuda_launch_groups_pdl(s->kernels[k], items, k_threads[k], args, count, s->stream, 1);
+            if (st == PC_OK) s->slot_graph_bucket.pdl_launches++;
+        } else {
+            st = pc_launch_groups(s->kernels[k], items, k_threads[k], args, count, s->stream);
+        }
+    } else if (k_threads[k] < 0) {
+        st = pc_launch_warps(s->kernels[k], items, 128, args, count, s->stream);
+    } else {
+        st = pc_launch(s->kernels[k], items, 256, args, count, s->stream);
+    }
     if (st == PC_OK && s->profile) {
         st = pc_sync_stream(s->stream);
         s->prof_seconds[k] += pc_seconds() - began;
@@ -3233,6 +3249,19 @@ int ink_open_lora(const char *gguf_path, const char *kernel_path, const char *lo
             snprintf(err, err_bytes, "kernel %s: %s", k_names[k], pc_log());
             ink_close(s); return 1;
         }
+    }
+    /* Optional Blackwell sm_120a NVFP4/MXFP8/FA4 + PDL kernels (IE-08 / #1232). */
+    const char *ink_pdl_env = getenv("INK_SM120_PDL");
+    s->use_sm120_pdl = (info.major >= 12 && !(ink_pdl_env && atoi(ink_pdl_env) == 0) && ps_cuda_pdl_available()) ? 1 : 0;
+    s->slot_graph_bucket.pdl_enabled = s->use_sm120_pdl;
+    (void)pc_kernel(s->module, "ink_sm120_nvfp4_quant_act_16", &s->k_sm120_nvfp4_quant);
+    (void)pc_kernel(s->module, "ink_sm120_mxfp8_quant_act_32", &s->k_sm120_mxfp8_quant);
+    (void)pc_kernel(s->module, "ink_sm120_nvfp4_gemm_32", &s->k_sm120_nvfp4_gemm_32);
+    (void)pc_kernel(s->module, "ink_sm120_mxfp8_gemm_32", &s->k_sm120_mxfp8_gemm_32);
+    (void)pc_kernel(s->module, "ink_sm120_fa4_gqa", &s->k_sm120_fa4_gqa);
+    if (info.major >= 12 && s->output_dev) {
+        size_t pin_b = out_nbytes_dev < PS_CUDA_L2_PERSIST_CAP_BYTES ? out_nbytes_dev : PS_CUDA_L2_PERSIST_CAP_BYTES;
+        (void)ps_cuda_pin_l2_window(s->stream, s->output_dev, pin_b, 1.0f, pin_b);
     }
 
     /* ---- Resident weights. ---- */

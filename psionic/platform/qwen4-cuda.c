@@ -19,6 +19,7 @@
 #include "qwen4-coax-bundle.h"
 #include "psionic-serve-security.h"
 #include "psionic-sgmv-lora.h"
+#include "psionic-cuda-common.h"
 
 #include <float.h>
 #include <math.h>
@@ -267,6 +268,20 @@ typedef enum {
     Q4K_SM90_FP8_MOE_GU_SMALL,
     Q4K_SM90_FP8_MOE_DN_SMALL,
     Q4K_SM90_FA3_QSA,
+    Q4K_NVFP4_QUANT_WEIGHTS_ROWS,
+    Q4K_NVFP4_QUANT_ACT_16,
+    Q4K_MXFP8_QUANT_WEIGHTS_ROWS,
+    Q4K_MXFP8_QUANT_ACT_32,
+    Q4K_SM120_NVFP4_GEMM_64,
+    Q4K_SM120_NVFP4_GEMM_16,
+    Q4K_SM120_NVFP4_GEMV_SMALL,
+    Q4K_SM120_MXFP8_GEMM_32,
+    Q4K_SM120_MXFP8_GEMV_SMALL,
+    Q4K_SM120_NVFP4_MOE_GU,
+    Q4K_SM120_NVFP4_MOE_DN,
+    Q4K_SM120_NVFP4_MOE_GU_SMALL,
+    Q4K_SM120_NVFP4_MOE_DN_SMALL,
+    Q4K_SM120_FA4_QSA,
     Q4K_COUNT
 } Q4KId;
 
@@ -443,7 +458,21 @@ static const char *const g_q4_knames[Q4K_COUNT] = {
     "q4_sm90_fp8_moe_dn",
     "q4_sm90_fp8_moe_gu_small",
     "q4_sm90_fp8_moe_dn_small",
-    "q4_sm90_fa3_qsa"
+    "q4_sm90_fa3_qsa",
+    "q4_nvfp4_quantize_weights_rows",
+    "q4_nvfp4_quantize_act_16",
+    "q4_mxfp8_quantize_weights_rows",
+    "q4_mxfp8_quantize_act_32",
+    "q4_sm120_nvfp4_gemm_64",
+    "q4_sm120_nvfp4_gemm_16",
+    "q4_sm120_nvfp4_gemv_small",
+    "q4_sm120_mxfp8_gemm_32",
+    "q4_sm120_mxfp8_gemv_small",
+    "q4_sm120_nvfp4_moe_gu",
+    "q4_sm120_nvfp4_moe_dn",
+    "q4_sm120_nvfp4_moe_gu_small",
+    "q4_sm120_nvfp4_moe_dn_small",
+    "q4_sm120_fa4_qsa"
 };
 
 /* Group thread count (>1 => pc_launch_groups; 0 => pc_launch with 256-thread blocks). */
@@ -620,7 +649,21 @@ static const int g_q4_kthreads[Q4K_COUNT] = {
     128, /* q4_sm90_fp8_moe_dn */
     256, /* q4_sm90_fp8_moe_gu_small */
     256, /* q4_sm90_fp8_moe_dn_small */
-    256  /* q4_sm90_fa3_qsa */
+    256, /* q4_sm90_fa3_qsa */
+    64,  /* q4_nvfp4_quantize_weights_rows */
+    64,  /* q4_nvfp4_quantize_act_16 */
+    128, /* q4_mxfp8_quantize_weights_rows */
+    128, /* q4_mxfp8_quantize_act_32 */
+    128, /* q4_sm120_nvfp4_gemm_64 */
+    128, /* q4_sm120_nvfp4_gemm_16 */
+    128, /* q4_sm120_nvfp4_gemv_small */
+    128, /* q4_sm120_mxfp8_gemm_32 */
+    128, /* q4_sm120_mxfp8_gemv_small */
+    128, /* q4_sm120_nvfp4_moe_gu */
+    128, /* q4_sm120_nvfp4_moe_dn */
+    256, /* q4_sm120_nvfp4_moe_gu_small */
+    256, /* q4_sm120_nvfp4_moe_dn_small */
+    256  /* q4_sm120_fa4_qsa */
 };
 
 typedef struct {
@@ -643,6 +686,13 @@ typedef struct {
     PcBuffer       fp8_dev;      /* u32 [rows * depth * (cols / 4)] FP8 E4M3FN weights */
     PcBuffer       fp8_scales;   /* f32 [rows * depth * (cols / 128)] 1x128 F32 scales */
     PcBuffer       fp8_tmap;     /* 128-byte aligned device CUtensorMap (2D dense or 3D MoE) */
+    int            is_nvfp4;     /* 1 if repacked into Blackwell sm_120a NVFP4 (block-16 E2M1 + UE4M3) */
+    PcBuffer       nvfp4_dev;    /* u32 [rows * depth * (cols / 8)] packed E2M1 weights */
+    PcBuffer       nvfp4_scales; /* u32 [rows * depth * (cols / 64)] packed UE4M3 block-16 scales */
+    float          nvfp4_gscale; /* FP32 global tensor scale */
+    int            is_mxfp8;     /* 1 if repacked into Blackwell sm_120a MXFP8 (block-32 E4M3 + UE8M0) */
+    PcBuffer       mxfp8_dev;    /* u32 [rows * depth * (cols / 4)] packed E4M3 weights */
+    PcBuffer       mxfp8_scales; /* u32 [rows * depth * (cols / 128)] packed UE8M0 block-32 scales */
 } Q4GpuTensor;
 
 typedef struct {
@@ -1033,6 +1083,25 @@ struct Qwen4Session {
     uint64_t          x_fp8_ready_off;
     int               x_fp8_ready_ntok;
     int64_t           x_fp8_ready_cols;
+    int               use_sm120_nvfp4;      /* 1 on Blackwell sm_120 unless QWEN4_SM120_NVFP4=0 */
+    int               use_sm120_fa4;        /* 1 on Blackwell sm_120 unless QWEN4_SM120_FA4=0 */
+    int               use_sm120_pdl;        /* 1 on Blackwell sm_120 unless QWEN4_SM120_PDL=0 */
+    uint64_t          sm120_pdl_launches;
+    int               sm120_nvfp4_moe_ready;/* 1 when MoE experts are repacked to NVFP4 */
+    PcBuffer          d_x_nvfp4;            /* u32 [B * (16384 / 8)] dynamic NVFP4 activations */
+    PcBuffer          d_x_nvfp4_scales;     /* u32 [B * (16384 / 64)] dynamic UE4M3 scales */
+    PcBuffer          d_moe_h_nvfp4;        /* u32 [B * 8 * (n_ff_exp / 8)] MoE hidden NVFP4 */
+    PcBuffer          d_moe_h_nvfp4_scales; /* u32 [B * 8 * (n_ff_exp / 64)] MoE hidden UE4M3 scales */
+    PcBuffer          d_x_mxfp8;            /* u32 [B * (16384 / 4)] dynamic MXFP8 activations */
+    PcBuffer          d_x_mxfp8_scales;     /* u32 [B * (16384 / 128)] dynamic UE8M0 scales */
+    PcBuffer          x_nvfp4_ready_buf;
+    uint64_t          x_nvfp4_ready_off;
+    int               x_nvfp4_ready_ntok;
+    int64_t           x_nvfp4_ready_cols;
+    PcBuffer          x_mxfp8_ready_buf;
+    uint64_t          x_mxfp8_ready_off;
+    int               x_mxfp8_ready_ntok;
+    int64_t           x_mxfp8_ready_cols;
     int               max_batch;         /* VRAM-adaptive prefill chunk cap (256..2048) */
     PcBuffer          d_x_bf16;          /* u32 [B * (16384 / 2)] packed BF16 activations */
     PcBuffer          d_moe_h_bf16;      /* u32 [B * 8 * (n_ff_exp / 2)] packed BF16 MoE hidden */
@@ -1233,13 +1302,41 @@ static PcArg a_view(PcBuffer buf, uint64_t byte_off, int64_t elem_count) {
     return a;
 }
 
+static int q4_kid_wants_pdl(Q4KId kid) {
+    switch (kid) {
+        case Q4K_NVFP4_QUANT_ACT_16:
+        case Q4K_MXFP8_QUANT_ACT_32:
+        case Q4K_SM120_NVFP4_GEMM_64:
+        case Q4K_SM120_NVFP4_GEMM_16:
+        case Q4K_SM120_NVFP4_GEMV_SMALL:
+        case Q4K_SM120_MXFP8_GEMM_32:
+        case Q4K_SM120_MXFP8_GEMV_SMALL:
+        case Q4K_SM120_NVFP4_MOE_GU:
+        case Q4K_SM120_NVFP4_MOE_DN:
+        case Q4K_SM120_NVFP4_MOE_GU_SMALL:
+        case Q4K_SM120_NVFP4_MOE_DN_SMALL:
+        case Q4K_SM120_FA4_QSA:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
 static int q4_call_s(Qwen4Session *s, Q4KId kid, int64_t items, int nargs, const PcArg *args, PcStream st_override) {
     if (items <= 0) return 0;
     PcStream st = st_override ? st_override : s->stream;
     int th = g_q4_kthreads[kid];
-    PcStatus rc = (th > 1)
-        ? pc_launch_groups(s->kernels[kid], items, th, args, nargs, st)
-        : pc_launch(s->kernels[kid], items, 256, args, nargs, st);
+    PcStatus rc;
+    if (th > 1) {
+        if (s->use_sm120_pdl && q4_kid_wants_pdl(kid)) {
+            rc = ps_cuda_launch_groups_pdl(s->kernels[kid], items, th, args, nargs, st, 1);
+            if (rc == PC_OK) s->sm120_pdl_launches++;
+        } else {
+            rc = pc_launch_groups(s->kernels[kid], items, th, args, nargs, st);
+        }
+    } else {
+        rc = pc_launch(s->kernels[kid], items, 256, args, nargs, st);
+    }
     if (rc != PC_OK) {
         q4_sess_err(s, "CUDA kernel %s failed: %s", g_q4_knames[kid], pc_log());
         return 1;
@@ -2525,10 +2622,14 @@ static int q4_prep_gpu_tensor(Qwen4Session *s, const Qwen4Tensor *src, int offlo
 
 static void q4_free_gpu_tensor(Q4GpuTensor *t) {
     if (t && !t->aliased) {
-        if (t->dev)        pc_free(t->dev);
-        if (t->fp8_dev)    pc_free(t->fp8_dev);
-        if (t->fp8_scales) pc_free(t->fp8_scales);
-        if (t->fp8_tmap)   pc_free(t->fp8_tmap);
+        if (t->dev)          pc_free(t->dev);
+        if (t->fp8_dev)      pc_free(t->fp8_dev);
+        if (t->fp8_scales)   pc_free(t->fp8_scales);
+        if (t->fp8_tmap)     pc_free(t->fp8_tmap);
+        if (t->nvfp4_dev)    pc_free(t->nvfp4_dev);
+        if (t->nvfp4_scales) pc_free(t->nvfp4_scales);
+        if (t->mxfp8_dev)    pc_free(t->mxfp8_dev);
+        if (t->mxfp8_scales) pc_free(t->mxfp8_scales);
     }
     if (t) memset(t, 0, sizeof *t);
 }
@@ -3282,6 +3383,12 @@ void qwen4_session_close(Qwen4Session *s) {
         Q4_FREE_DEV(d_x_fp8_tmap128[i]);
         Q4_FREE_DEV(d_x_fp8_tmap32[i]);
     }
+    Q4_FREE_DEV(d_x_nvfp4);
+    Q4_FREE_DEV(d_x_nvfp4_scales);
+    Q4_FREE_DEV(d_moe_h_nvfp4);
+    Q4_FREE_DEV(d_moe_h_nvfp4_scales);
+    Q4_FREE_DEV(d_x_mxfp8);
+    Q4_FREE_DEV(d_x_mxfp8_scales);
     Q4_FREE_DEV(d_moe_tile_hist);
     Q4_FREE_DEV(d_moe_mma_tiles);
     Q4_FREE_DEV(d_always_one);
@@ -3815,21 +3922,28 @@ static int q4_init_turbo_weights(Qwen4Session *s, int n_layers_load, int64_t *ou
         }
     }
     if (dense_q8s_on) {
+        const char *env_sm120_nv = getenv("QWEN4_SM120_NVFP4");
+        int defer_dense_sm120 = (s->dev_info.major == 12 &&
+                                 !(env_sm120_nv && atoi(env_sm120_nv) == 0) &&
+                                 s->kernels[Q4K_NVFP4_QUANT_WEIGHTS_ROWS] != NULL &&
+                                 s->kernels[Q4K_SM120_NVFP4_GEMM_64] != NULL) ? 1 : 0;
         int prev = n_hc;
         q4_push_dense_q8s(&s->output, hc_list, &n_hc, Q4_TURBO_Q8S_MAX, 0);
         for (int il = 0; il < n_layers_load; il++) {
             Q4CudaLayer *L = &s->layers[il];
-            q4_push_dense_q8s(&L->attn_qkv_gate,  hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
-            q4_push_dense_q8s(&L->attn_qkv,       hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
-            q4_push_dense_q8s(&L->attn_gate,      hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
-            q4_push_dense_q8s(&L->ssm_out,        hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
-            q4_push_dense_q8s(&L->attn_q,         hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
-            q4_push_dense_q8s(&L->attn_k,         hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
-            q4_push_dense_q8s(&L->attn_v,         hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
-            q4_push_dense_q8s(&L->attn_output,    hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
-            q4_push_dense_q8s(&L->ffn_gate_shexp, hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
-            q4_push_dense_q8s(&L->ffn_up_shexp,   hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
-            q4_push_dense_q8s(&L->ffn_down_shexp, hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
+            if (!defer_dense_sm120) {
+                q4_push_dense_q8s(&L->attn_qkv_gate,  hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
+                q4_push_dense_q8s(&L->attn_qkv,       hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
+                q4_push_dense_q8s(&L->attn_gate,      hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
+                q4_push_dense_q8s(&L->ssm_out,        hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
+                q4_push_dense_q8s(&L->attn_q,         hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
+                q4_push_dense_q8s(&L->attn_k,         hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
+                q4_push_dense_q8s(&L->attn_v,         hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
+                q4_push_dense_q8s(&L->attn_output,    hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
+                q4_push_dense_q8s(&L->ffn_gate_shexp, hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
+                q4_push_dense_q8s(&L->ffn_up_shexp,   hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
+                q4_push_dense_q8s(&L->ffn_down_shexp, hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
+            }
             q4_push_dense_q8s(&L->indexer_k_proj, hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
             q4_push_dense_q8s(&L->indexer_q_proj, hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
             q4_push_dense_q8s(&L->ple_key,        hc_list, &n_hc, Q4_TURBO_Q8S_MAX, allow_k_q8s);
@@ -4230,6 +4344,210 @@ static int q4_init_sm90_fp8_weights(Qwen4Session *s, int n_layers_load, int64_t 
             "[psionic-qwen4-cuda] Hopper sm_90a FP8 E4M3FN ready: %d dense tensors, %d MoE layers "
             "(+%.1f MiB FP8 / -%.1f MiB raw Q4, net %+.1f MiB)\n",
             n_dense, n_moe_layers,
+            (double)added / (1024.0 * 1024.0),
+            (double)freed / (1024.0 * 1024.0),
+            (double)(added - freed) / (1024.0 * 1024.0));
+    return 0;
+}
+
+/* ---- Blackwell sm_120a Native NVFP4 (block-16 E2M1 + UE4M3) & MXFP8 (block-32 E4M3 + UE8M0) Weight Repacking ---- */
+#define Q4_SM120_NVFP4_W_GSCALE (0.015625f) /* 1/64: maps typical weight amax [0.001..42] into normal UE4M3 range */
+#define Q4_SM120_NVFP4_X_GSCALE (0.0625f)   /* 1/16: maps activation amax [0.004..168] into normal UE4M3 range */
+
+static int q4_repack_one_tensor_nvfp4(Qwen4Session *s, Q4GpuTensor *w, int is_moe_3d, int release_raw,
+                                      int64_t *io_added, int64_t *io_freed) {
+    if (!w || !w->present || w->aliased || w->host_offload || w->is_nvfp4 || w->is_mxfp8) return 0;
+    if (w->rows <= 0 || w->cols <= 0 || (w->cols & 63) != 0) return 0;
+    int64_t depth    = (is_moe_3d && w->depth > 1) ? w->depth : 1;
+    int64_t tot_rows = w->rows * depth;
+    int64_t n_k64    = w->cols >> 6;
+    int64_t n_groups = tot_rows * n_k64;
+    size_t  nv_bytes = (size_t)tot_rows * (size_t)(w->cols >> 1);
+    size_t  sc_bytes = (size_t)n_groups * sizeof(uint32_t);
+
+    int use_q8s_src = (w->is_q8s == 1 && s->d_hc_q8s_qs && s->d_hc_q8s_ds && !is_moe_3d) ? 1 : 0;
+    if (!use_q8s_src && (!w->dev || w->u16_count <= 0)) return 0;
+
+    PcBuffer d_nv = 0, d_sc = 0;
+    if (pc_alloc(nv_bytes, &d_nv) != PC_OK || pc_alloc(sc_bytes, &d_sc) != PC_OK) {
+        if (d_nv) pc_free(d_nv);
+        if (d_sc) pc_free(d_sc);
+        return 1;
+    }
+
+    PcBuffer w_src     = use_q8s_src ? s->d_hc_q8s_ds : w->dev;
+    int64_t  w_cnt     = use_q8s_src ? 1 : w->u16_count;
+    PcBuffer q_qs      = use_q8s_src ? s->d_hc_q8s_qs : s->d_grids;
+    int64_t  q_qsc     = use_q8s_src ? (s->hc_q8s_blocks * 8) : 1;
+    PcBuffer q_ds      = use_q8s_src ? s->d_hc_q8s_ds : w_src;
+    int64_t  q_dsc     = use_q8s_src ? s->hc_q8s_blocks : 1;
+    int64_t  qtype_arg = use_q8s_src ? -1 : (int64_t)w->qtype;
+
+    PcArg args[12] = {
+        a_int(tot_rows), a_int(w->cols), a_int(qtype_arg), a_int(w->row_bytes),
+        a_int(use_q8s_src ? w->q8s_blk_off : 0),
+        a_f32(Q4_SM120_NVFP4_W_GSCALE),
+        a_view(w_src, 0, w_cnt),
+        a_view(s->d_grids, 0, (int64_t)QWEN4_GRID_TOTAL_U32),
+        a_view(q_qs, 0, q_qsc),
+        a_view(q_ds, 0, q_dsc),
+        a_view(d_nv, 0, (int64_t)(nv_bytes / 4)),
+        a_view(d_sc, 0, n_groups)
+    };
+    if (q4_call(s, Q4K_NVFP4_QUANT_WEIGHTS_ROWS, n_groups, 12, args) != 0) {
+        pc_free(d_nv);
+        pc_free(d_sc);
+        return 1;
+    }
+
+    w->nvfp4_dev    = d_nv;
+    w->nvfp4_scales = d_sc;
+    w->nvfp4_gscale = Q4_SM120_NVFP4_W_GSCALE;
+    w->is_nvfp4     = 1;
+    if (io_added) *io_added += (int64_t)(nv_bytes + sc_bytes);
+
+    if (release_raw && w->dev && !w->aliased) {
+        if (pc_sync_stream(s->stream) == PC_OK) {
+            q4_release_raw_dev(w, io_freed);
+        }
+    }
+    return 0;
+}
+
+static int q4_repack_one_tensor_mxfp8(Qwen4Session *s, Q4GpuTensor *w, int release_raw,
+                                      int64_t *io_added, int64_t *io_freed) {
+    if (!w || !w->present || w->aliased || w->host_offload || w->is_mxfp8 || w->is_nvfp4) return 0;
+    if (w->rows <= 0 || w->cols <= 0 || (w->cols & 127) != 0) return 0;
+    int64_t tot_rows = w->rows;
+    int64_t n_k128   = w->cols >> 7;
+    int64_t n_groups = tot_rows * n_k128;
+    size_t  mx_bytes = (size_t)tot_rows * (size_t)w->cols;
+    size_t  sc_bytes = (size_t)n_groups * sizeof(uint32_t);
+
+    int use_q8s_src = (w->is_q8s == 1 && s->d_hc_q8s_qs && s->d_hc_q8s_ds) ? 1 : 0;
+    if (!use_q8s_src && (!w->dev || w->u16_count <= 0)) return 0;
+
+    PcBuffer d_mx = 0, d_sc = 0;
+    if (pc_alloc(mx_bytes, &d_mx) != PC_OK || pc_alloc(sc_bytes, &d_sc) != PC_OK) {
+        if (d_mx) pc_free(d_mx);
+        if (d_sc) pc_free(d_sc);
+        return 1;
+    }
+
+    PcBuffer w_src     = use_q8s_src ? s->d_hc_q8s_ds : w->dev;
+    int64_t  w_cnt     = use_q8s_src ? 1 : w->u16_count;
+    PcBuffer q_qs      = use_q8s_src ? s->d_hc_q8s_qs : s->d_grids;
+    int64_t  q_qsc     = use_q8s_src ? (s->hc_q8s_blocks * 8) : 1;
+    PcBuffer q_ds      = use_q8s_src ? s->d_hc_q8s_ds : w_src;
+    int64_t  q_dsc     = use_q8s_src ? s->hc_q8s_blocks : 1;
+    int64_t  qtype_arg = use_q8s_src ? -1 : (int64_t)w->qtype;
+
+    PcArg args[11] = {
+        a_int(tot_rows), a_int(w->cols), a_int(qtype_arg), a_int(w->row_bytes),
+        a_int(use_q8s_src ? w->q8s_blk_off : 0),
+        a_view(w_src, 0, w_cnt),
+        a_view(s->d_grids, 0, (int64_t)QWEN4_GRID_TOTAL_U32),
+        a_view(q_qs, 0, q_qsc),
+        a_view(q_ds, 0, q_dsc),
+        a_view(d_mx, 0, (int64_t)(mx_bytes / 4)),
+        a_view(d_sc, 0, n_groups)
+    };
+    if (q4_call(s, Q4K_MXFP8_QUANT_WEIGHTS_ROWS, n_groups, 11, args) != 0) {
+        pc_free(d_mx);
+        pc_free(d_sc);
+        return 1;
+    }
+
+    w->mxfp8_dev    = d_mx;
+    w->mxfp8_scales = d_sc;
+    w->is_mxfp8     = 1;
+    if (io_added) *io_added += (int64_t)(mx_bytes + sc_bytes);
+
+    if (release_raw && w->dev && !w->aliased) {
+        if (pc_sync_stream(s->stream) == PC_OK) {
+            q4_release_raw_dev(w, io_freed);
+        }
+    }
+    return 0;
+}
+
+static int q4_init_sm120_nvfp4_weights(Qwen4Session *s, int n_layers_load, int64_t *io_net_delta,
+                                       char *err, size_t err_bytes) {
+    (void)err; (void)err_bytes;
+    if (!s || s->dev_info.major != 12) return 0;
+    const char *env_nv = getenv("QWEN4_SM120_NVFP4");
+    if (env_nv && atoi(env_nv) == 0) return 0;
+    if (!s->kernels[Q4K_NVFP4_QUANT_WEIGHTS_ROWS] || !s->kernels[Q4K_SM120_NVFP4_GEMM_64] ||
+        !s->kernels[Q4K_SM120_NVFP4_GEMM_16] || !s->kernels[Q4K_SM120_NVFP4_MOE_GU] ||
+        !s->kernels[Q4K_SM120_NVFP4_MOE_DN]) {
+        return 0;
+    }
+
+    const char *env_dense_mx = getenv("QWEN4_SM120_DENSE_MXFP8");
+    int dense_mxfp8 = ((!env_dense_mx || atoi(env_dense_mx) != 0) &&
+                       s->kernels[Q4K_MXFP8_QUANT_WEIGHTS_ROWS] != NULL) ? 1 : 0;
+    const char *env_keep_q4 = getenv("QWEN4_SM120_KEEP_Q4");
+    int keep_q4 = (env_keep_q4 && atoi(env_keep_q4) != 0) ? 1 : 0;
+    const char *env_moe = getenv("QWEN4_SM120_NVFP4_MOE");
+    int want_moe_nv = (!env_moe || atoi(env_moe) != 0) ? 1 : 0;
+
+    int64_t added = 0, freed = 0;
+    int n_dense_nv = 0, n_dense_mx = 0, n_moe_layers = 0;
+
+    /* 1. Dense trunk linear projections -> MXFP8 (8.25 bpw, default: KL < 0.001 nats on 3.5% of weights)
+          or NVFP4 (4.5 bpw via QWEN4_SM120_DENSE_MXFP8=0); 96.5% MoE experts -> native NVFP4 (4.5 bpw).
+          Release raw GGUF buffers layer-by-layer so total weights stay <= 20 GiB!
+          Keep embeddings, LM head, router gate, and norms in high precision (Sensitivity Ladder). */
+    for (int il = 0; il < n_layers_load; il++) {
+        Q4CudaLayer *L = &s->layers[il];
+        Q4GpuTensor *dense_list[11] = {
+            &L->attn_qkv_gate, &L->attn_qkv, &L->attn_gate, &L->ssm_out,
+            &L->attn_q, &L->attn_k, &L->attn_v, &L->attn_output,
+            &L->ffn_gate_shexp, &L->ffn_up_shexp, &L->ffn_down_shexp
+        };
+        for (int j = 0; j < 11; j++) {
+            if (dense_mxfp8) {
+                if (q4_repack_one_tensor_mxfp8(s, dense_list[j], !keep_q4, &added, &freed) == 0 && dense_list[j]->is_mxfp8) {
+                    n_dense_mx++;
+                }
+            } else {
+                if (q4_repack_one_tensor_nvfp4(s, dense_list[j], 0, !keep_q4, &added, &freed) == 0 && dense_list[j]->is_nvfp4) {
+                    n_dense_nv++;
+                }
+            }
+        }
+    }
+    if (pc_sync_stream(s->stream) != PC_OK) return 0;
+
+    /* 2. Routed MoE experts -> native NVFP4 (4.5 bpw < Q4_K_M 4.8 bpw, net VRAM shrinks!). */
+    if (want_moe_nv) {
+        for (int il = 0; il < n_layers_load; il++) {
+            Q4CudaLayer *L = &s->layers[il];
+            int ok_layer = 1;
+            if (L->ffn_gate_up_exps.present && !L->ffn_gate_up_exps.host_offload) {
+                if (q4_repack_one_tensor_nvfp4(s, &L->ffn_gate_up_exps, 1, !keep_q4, &added, &freed) != 0) ok_layer = 0;
+            } else {
+                if (L->ffn_gate_exps.present && !L->ffn_gate_exps.host_offload) {
+                    if (q4_repack_one_tensor_nvfp4(s, &L->ffn_gate_exps, 1, !keep_q4, &added, &freed) != 0) ok_layer = 0;
+                }
+                if (L->ffn_up_exps.present && !L->ffn_up_exps.host_offload) {
+                    if (q4_repack_one_tensor_nvfp4(s, &L->ffn_up_exps, 1, !keep_q4, &added, &freed) != 0) ok_layer = 0;
+                }
+            }
+            if (L->ffn_down_exps.present && !L->ffn_down_exps.host_offload) {
+                if (q4_repack_one_tensor_nvfp4(s, &L->ffn_down_exps, 1, !keep_q4, &added, &freed) != 0) ok_layer = 0;
+            }
+            if (ok_layer && L->ffn_down_exps.is_nvfp4) n_moe_layers++;
+        }
+        (void)pc_sync_stream(s->stream);
+        if (n_moe_layers > 0) s->sm120_nvfp4_moe_ready = 1;
+    }
+
+    if (io_net_delta) *io_net_delta += (added - freed);
+    fprintf(stderr,
+            "[psionic-qwen4-cuda] Blackwell sm_120a NVFP4/MXFP8 ready: %d NVFP4 dense, %d MXFP8 dense, %d NVFP4 MoE layers "
+            "(+%.1f MiB / -%.1f MiB raw, net %+.1f MiB)\n",
+            n_dense_nv, n_dense_mx, n_moe_layers,
             (double)added / (1024.0 * 1024.0),
             (double)freed / (1024.0 * 1024.0),
             (double)(added - freed) / (1024.0 * 1024.0));
@@ -4981,6 +5299,10 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
         qwen4_session_close(s);
         return 1;
     }
+    if (q4_init_sm120_nvfp4_weights(s, n_layers_load, &turbo_net_delta, err, err_bytes) != 0) {
+        qwen4_session_close(s);
+        return 1;
+    }
 
     Q4SharedGpuWeights *new_sw = (Q4SharedGpuWeights *)calloc(1, sizeof(Q4SharedGpuWeights));
     if (new_sw) {
@@ -5176,6 +5498,19 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
     s->use_sm90_fa3 = (s->dev_info.major == 9 && s->dev_info.minor == 0 &&
                        !(sm90_fa3_env && atoi(sm90_fa3_env) == 0) &&
                        s->kernels[Q4K_SM90_FA3_QSA]) ? 1 : 0;
+    const char *sm120_nv_env = getenv("QWEN4_SM120_NVFP4");
+    s->use_sm120_nvfp4 = (s->dev_info.major == 12 &&
+                          !(sm120_nv_env && atoi(sm120_nv_env) == 0) &&
+                          s->kernels[Q4K_SM120_NVFP4_GEMM_64] && s->kernels[Q4K_SM120_NVFP4_GEMM_16] &&
+                          s->kernels[Q4K_NVFP4_QUANT_ACT_16]) ? 1 : 0;
+    const char *sm120_fa4_env = getenv("QWEN4_SM120_FA4");
+    s->use_sm120_fa4 = (s->dev_info.major == 12 &&
+                        !(sm120_fa4_env && atoi(sm120_fa4_env) == 0) &&
+                        s->kernels[Q4K_SM120_FA4_QSA]) ? 1 : 0;
+    const char *sm120_pdl_env = getenv("QWEN4_SM120_PDL");
+    s->use_sm120_pdl = (s->dev_info.major >= 12 &&
+                        !(sm120_pdl_env && atoi(sm120_pdl_env) == 0) &&
+                        ps_cuda_pdl_available()) ? 1 : 0;
 
     size_t xn_blks   = B * ((hc_dim + 31ULL) / 32ULL);
     size_t x_max_blk = B * ((16384ULL + 31ULL) / 32ULL);
@@ -5204,6 +5539,14 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
         if ((n_ff_exp & 127) == 0 && n_ff_exp >= 128) {
             (void)q4_encode_tmap_2d_u8_64b(s->d_moe_h_fp8, (uint64_t)n_ff_exp, (uint64_t)(B * 8ULL), 32u, s->stream, &s->d_moe_h_fp8_tmap);
         }
+    }
+    if (s->use_sm120_nvfp4) {
+        Q4_ALLOC_SCR(d_x_nvfp4,            B * (16384ULL / 8ULL) * sizeof(uint32_t));
+        Q4_ALLOC_SCR(d_x_nvfp4_scales,     B * (16384ULL / 64ULL) * sizeof(uint32_t));
+        Q4_ALLOC_SCR(d_moe_h_nvfp4,        B * 8ULL * ((n_ff_exp + 7ULL) / 8ULL) * sizeof(uint32_t));
+        Q4_ALLOC_SCR(d_moe_h_nvfp4_scales, B * 8ULL * ((n_ff_exp + 63ULL) / 64ULL) * sizeof(uint32_t));
+        Q4_ALLOC_SCR(d_x_mxfp8,            B * (16384ULL / 4ULL) * sizeof(uint32_t));
+        Q4_ALLOC_SCR(d_x_mxfp8_scales,     B * (16384ULL / 128ULL) * sizeof(uint32_t));
     }
     Q4_ALLOC_SCR(d_moe_tile_hist, (((B * 8ULL + 255ULL) / 256ULL) * 256ULL + 256ULL) * sizeof(uint32_t));
     Q4_ALLOC_SCR(d_moe_mma_tiles, (512ULL + (B * 8ULL) / 6ULL + 32ULL) * sizeof(uint32_t));
@@ -5601,6 +5944,83 @@ static int q4_ensure_x_fp8(Qwen4Session *s, PcBuffer d_x, uint64_t x_byte_off,
     return 0;
 }
 
+static int q4_quant_nvfp4_act_into(Qwen4Session *s, PcBuffer d_x, uint64_t x_byte_off,
+                                   int64_t cols, int n_tokens, float gscale,
+                                   PcBuffer d_out_nv, PcBuffer d_out_scales) {
+    if (!s || !d_x || !d_out_nv || !d_out_scales || cols <= 0 || (cols & 63) != 0 || n_tokens <= 0) return 1;
+    int64_t n_groups = (int64_t)n_tokens * (cols >> 6);
+    PcArg args[6] = {
+        a_int(n_tokens), a_int(cols), a_f32(gscale),
+        a_view(d_x, x_byte_off, (int64_t)n_tokens * cols),
+        a_view(d_out_nv, 0, (int64_t)n_tokens * (cols >> 3)),
+        a_view(d_out_scales, 0, n_groups)
+    };
+    return q4_call(s, Q4K_NVFP4_QUANT_ACT_16, n_groups, 6, args);
+}
+
+static int q4_ensure_x_nvfp4(Qwen4Session *s, PcBuffer d_x, uint64_t x_byte_off,
+                             int64_t cols, int n_tokens, int64_t *out_tok_off) {
+    if (!s->d_x_nvfp4 || !s->d_x_nvfp4_scales || (cols & 63) != 0 || n_tokens <= 0) return 1;
+    if (s->x_nvfp4_ready_buf == d_x && s->x_nvfp4_ready_cols == cols && x_byte_off >= s->x_nvfp4_ready_off) {
+        uint64_t diff_b = x_byte_off - s->x_nvfp4_ready_off;
+        uint64_t row_b  = (uint64_t)cols * sizeof(float);
+        if (row_b > 0 && (diff_b % row_b) == 0) {
+            int64_t tok_off = (int64_t)(diff_b / row_b);
+            if (tok_off + n_tokens <= s->x_nvfp4_ready_ntok) {
+                if (out_tok_off) *out_tok_off = tok_off;
+                return 0;
+            }
+        }
+    }
+    if ((int64_t)n_tokens * cols > (int64_t)s->max_batch * 16384LL) return 1;
+    if (q4_quant_nvfp4_act_into(s, d_x, x_byte_off, cols, n_tokens, Q4_SM120_NVFP4_X_GSCALE,
+                                s->d_x_nvfp4, s->d_x_nvfp4_scales)) return 1;
+    s->x_nvfp4_ready_buf  = d_x;
+    s->x_nvfp4_ready_off  = x_byte_off;
+    s->x_nvfp4_ready_ntok = n_tokens;
+    s->x_nvfp4_ready_cols = cols;
+    if (out_tok_off) *out_tok_off = 0;
+    return 0;
+}
+
+static int q4_quant_mxfp8_act_into(Qwen4Session *s, PcBuffer d_x, uint64_t x_byte_off,
+                                   int64_t cols, int n_tokens,
+                                   PcBuffer d_out_mx, PcBuffer d_out_scales) {
+    if (!s || !d_x || !d_out_mx || !d_out_scales || cols <= 0 || (cols & 127) != 0 || n_tokens <= 0) return 1;
+    int64_t n_groups = (int64_t)n_tokens * (cols >> 7);
+    PcArg args[5] = {
+        a_int(n_tokens), a_int(cols),
+        a_view(d_x, x_byte_off, (int64_t)n_tokens * cols),
+        a_view(d_out_mx, 0, (int64_t)n_tokens * (cols >> 2)),
+        a_view(d_out_scales, 0, n_groups)
+    };
+    return q4_call(s, Q4K_MXFP8_QUANT_ACT_32, n_groups, 5, args);
+}
+
+static int q4_ensure_x_mxfp8(Qwen4Session *s, PcBuffer d_x, uint64_t x_byte_off,
+                             int64_t cols, int n_tokens, int64_t *out_tok_off) {
+    if (!s->d_x_mxfp8 || !s->d_x_mxfp8_scales || (cols & 127) != 0 || n_tokens <= 0) return 1;
+    if (s->x_mxfp8_ready_buf == d_x && s->x_mxfp8_ready_cols == cols && x_byte_off >= s->x_mxfp8_ready_off) {
+        uint64_t diff_b = x_byte_off - s->x_mxfp8_ready_off;
+        uint64_t row_b  = (uint64_t)cols * sizeof(float);
+        if (row_b > 0 && (diff_b % row_b) == 0) {
+            int64_t tok_off = (int64_t)(diff_b / row_b);
+            if (tok_off + n_tokens <= s->x_mxfp8_ready_ntok) {
+                if (out_tok_off) *out_tok_off = tok_off;
+                return 0;
+            }
+        }
+    }
+    if ((int64_t)n_tokens * cols > (int64_t)s->max_batch * 16384LL) return 1;
+    if (q4_quant_mxfp8_act_into(s, d_x, x_byte_off, cols, n_tokens, s->d_x_mxfp8, s->d_x_mxfp8_scales)) return 1;
+    s->x_mxfp8_ready_buf  = d_x;
+    s->x_mxfp8_ready_off  = x_byte_off;
+    s->x_mxfp8_ready_ntok = n_tokens;
+    s->x_mxfp8_ready_cols = cols;
+    if (out_tok_off) *out_tok_off = 0;
+    return 0;
+}
+
 static int q4_qtype_mma_supported(uint32_t qt) {
     switch (qt) {
         case QWEN4_GGML_F32:
@@ -5797,6 +6217,8 @@ static int q4_launch_proj_q8s(Qwen4Session *s, int64_t rows, int64_t cols, int64
     if (d_out == s->x_bf16_ready_buf) s->x_bf16_ready_buf = 0;
     if (d_out == s->x_q8_ready_buf)   s->x_q8_ready_buf   = 0;
     if (d_out == s->x_fp8_ready_buf)  s->x_fp8_ready_buf  = 0;
+    if (d_out == s->x_nvfp4_ready_buf) s->x_nvfp4_ready_buf = 0;
+    if (d_out == s->x_mxfp8_ready_buf) s->x_mxfp8_ready_buf = 0;
     if (s->use_mma_bf16 && n_tokens >= 48 && (cols & 31) == 0 && s->cur_gate_ctrl == s->d_always_one) {
         int64_t x_u32_base = 0;
         if (q4_ensure_x_bf16(s, d_x, x_byte_off, cols, n_tokens, &x_u32_base) == 0) {
@@ -5843,6 +6265,8 @@ static int q4_launch_proj_bf16_buf(Qwen4Session *s, int64_t rows, int64_t cols, 
     if (d_out == s->x_bf16_ready_buf) s->x_bf16_ready_buf = 0;
     if (d_out == s->x_q8_ready_buf)   s->x_q8_ready_buf   = 0;
     if (d_out == s->x_fp8_ready_buf)  s->x_fp8_ready_buf  = 0;
+    if (d_out == s->x_nvfp4_ready_buf) s->x_nvfp4_ready_buf = 0;
+    if (d_out == s->x_mxfp8_ready_buf) s->x_mxfp8_ready_buf = 0;
     if (s->use_mma_bf16 && n_tokens >= 48 && (cols & 31) == 0 && s->cur_gate_ctrl == s->d_always_one) {
         int64_t x_u32_base = 0;
         if (q4_ensure_x_bf16(s, d_x, x_byte_off, cols, n_tokens, &x_u32_base) == 0) {
@@ -5881,11 +6305,21 @@ static int q4_launch_proj_bf16_u32(Qwen4Session *s, int64_t rows, int64_t cols, 
                                    d_x, x_byte_off, d_out, out_byte_off, n_tokens);
 }
 
+static int q4_launch_mm(Qwen4Session *s, const Q4GpuTensor *W, PcBuffer d_x, uint64_t x_byte_off,
+                        PcBuffer d_out, uint64_t out_byte_off, int n_tokens, float scale_out, int add_out);
+
 static int q4_launch_shexp_gu(Qwen4Session *s, const Q4GpuTensor *w_gate, const Q4GpuTensor *w_up,
                               PcBuffer d_x, uint64_t x_byte_off, PcBuffer d_swiglu_out,
                               int quant_q8, PcBuffer d_sh_qs_out, PcBuffer d_sh_dm_out,
                               int *out_q8_emitted, int n_tokens) {
     if (out_q8_emitted) *out_q8_emitted = 0;
+    if (s->use_sm120_nvfp4 && (w_gate->is_nvfp4 || w_gate->is_mxfp8 || w_up->is_nvfp4 || w_up->is_mxfp8)) {
+        int64_t tot_sh = (int64_t)n_tokens * w_up->rows;
+        if (q4_launch_mm(s, w_gate, d_x, x_byte_off, s->d_shexp_gate, 0, n_tokens, 1.0f, 0)) return 1;
+        if (q4_launch_mm(s, w_up,   d_x, x_byte_off, s->d_shexp_up,   0, n_tokens, 1.0f, 0)) return 1;
+        PcArg asw[4] = { a_int(tot_sh), a_view(s->d_shexp_gate, 0, tot_sh), a_view(s->d_shexp_up, 0, tot_sh), a_view(d_swiglu_out, 0, tot_sh) };
+        return q4_call(s, Q4K_SWIGLU_MUL, tot_sh, 4, asw);
+    }
     int64_t rows = w_up->rows;
     int64_t cols = w_up->cols;
 
@@ -6088,11 +6522,81 @@ static int q4_launch_dp4a_with_q8(Qwen4Session *s, Q4KId dp_kid, const Q4GpuTens
 static int q4_launch_mm_raw(Qwen4Session *s, const Q4GpuTensor *W, PcBuffer d_x, uint64_t x_byte_off,
                             PcBuffer d_out, uint64_t out_byte_off, int n_tokens, float scale_out, int add_out) {
     if (!W || !W->present || n_tokens <= 0) return 0;
-    if (d_out == s->x_q8_ready_buf)   s->x_q8_ready_buf   = 0;
-    if (d_out == s->x_bf16_ready_buf) s->x_bf16_ready_buf = 0;
-    if (d_out == s->x_fp8_ready_buf)  s->x_fp8_ready_buf  = 0;
+    if (d_out == s->x_q8_ready_buf)    s->x_q8_ready_buf    = 0;
+    if (d_out == s->x_bf16_ready_buf)  s->x_bf16_ready_buf  = 0;
+    if (d_out == s->x_fp8_ready_buf)   s->x_fp8_ready_buf   = 0;
+    if (d_out == s->x_nvfp4_ready_buf) s->x_nvfp4_ready_buf = 0;
+    if (d_out == s->x_mxfp8_ready_buf) s->x_mxfp8_ready_buf = 0;
     int64_t rows = W->rows;
     int64_t cols = W->cols;
+
+    /* Blackwell sm_120a native block-scaled NVFP4 (m16n8k64) & MXFP8 (m16n8k32) + PDL dispatch!
+       SGMV LoRA additive composition runs immediately after q4_launch_mm_raw on FP32 d_out! */
+    if (s->use_sm120_nvfp4 && W->is_nvfp4 && (cols & 63) == 0) {
+        int64_t qwords = cols >> 3;
+        int64_t n_k64  = cols >> 6;
+        if (n_tokens >= 8) {
+            int64_t tok_off = 0;
+            if (q4_ensure_x_nvfp4(s, d_x, x_byte_off, cols, n_tokens, &tok_off) == 0) {
+                int use_64     = (n_tokens >= 32) ? 1 : 0;
+                int64_t rtiles = (rows + 63) >> 6;
+                int64_t ttiles = use_64 ? ((n_tokens + 63) >> 6) : ((n_tokens + 15) >> 4);
+                float eff_sc   = W->nvfp4_gscale * Q4_SM120_NVFP4_X_GSCALE * scale_out;
+                PcArg args[10] = {
+                    a_int(rows), a_int(cols), a_int(n_tokens),
+                    a_f32(eff_sc), a_int(add_out),
+                    a_view(W->nvfp4_dev, 0, rows * qwords),
+                    a_view(W->nvfp4_scales, 0, rows * n_k64),
+                    a_view(s->d_x_nvfp4, (uint64_t)(tok_off * qwords) * sizeof(uint32_t), (int64_t)n_tokens * qwords),
+                    a_view(s->d_x_nvfp4_scales, (uint64_t)(tok_off * n_k64) * sizeof(uint32_t), (int64_t)n_tokens * n_k64),
+                    a_view(d_out, out_byte_off, (int64_t)n_tokens * rows)
+                };
+                return q4_call(s, use_64 ? Q4K_SM120_NVFP4_GEMM_64 : Q4K_SM120_NVFP4_GEMM_16, rtiles * ttiles, 10, args);
+            }
+        } else {
+            float eff_sc = W->nvfp4_gscale * scale_out;
+            PcArg args[9] = {
+                a_int(rows), a_int(cols), a_int(n_tokens),
+                a_f32(eff_sc), a_int(add_out),
+                a_view(W->nvfp4_dev, 0, rows * qwords),
+                a_view(W->nvfp4_scales, 0, rows * n_k64),
+                a_view(d_x, x_byte_off, (int64_t)n_tokens * cols),
+                a_view(d_out, out_byte_off, (int64_t)n_tokens * rows)
+            };
+            return q4_call(s, Q4K_SM120_NVFP4_GEMV_SMALL, (rows + 3) >> 2, 9, args);
+        }
+    }
+    if (s->use_sm120_nvfp4 && W->is_mxfp8 && (cols & 127) == 0) {
+        int64_t qwords = cols >> 2;
+        int64_t n_k128 = cols >> 7;
+        if (n_tokens >= 8) {
+            int64_t tok_off = 0;
+            if (q4_ensure_x_mxfp8(s, d_x, x_byte_off, cols, n_tokens, &tok_off) == 0) {
+                int64_t rtiles = (rows + 63) >> 6;
+                int64_t ttiles = (n_tokens + 31) >> 5;
+                PcArg args[10] = {
+                    a_int(rows), a_int(cols), a_int(n_tokens),
+                    a_f32(scale_out), a_int(add_out),
+                    a_view(W->mxfp8_dev, 0, rows * qwords),
+                    a_view(W->mxfp8_scales, 0, rows * n_k128),
+                    a_view(s->d_x_mxfp8, (uint64_t)(tok_off * qwords) * sizeof(uint32_t), (int64_t)n_tokens * qwords),
+                    a_view(s->d_x_mxfp8_scales, (uint64_t)(tok_off * n_k128) * sizeof(uint32_t), (int64_t)n_tokens * n_k128),
+                    a_view(d_out, out_byte_off, (int64_t)n_tokens * rows)
+                };
+                return q4_call(s, Q4K_SM120_MXFP8_GEMM_32, rtiles * ttiles, 10, args);
+            }
+        } else {
+            PcArg args[9] = {
+                a_int(rows), a_int(cols), a_int(n_tokens),
+                a_f32(scale_out), a_int(add_out),
+                a_view(W->mxfp8_dev, 0, rows * qwords),
+                a_view(W->mxfp8_scales, 0, rows * n_k128),
+                a_view(d_x, x_byte_off, (int64_t)n_tokens * cols),
+                a_view(d_out, out_byte_off, (int64_t)n_tokens * rows)
+            };
+            return q4_call(s, Q4K_SM120_MXFP8_GEMV_SMALL, (rows + 3) >> 2, 9, args);
+        }
+    }
 
     /* Hopper sm_90a native FP8 E4M3FN wgmma.mma_async + TMA dense dispatch (T >= 8: B=8,16,32 decode & prefill).
        SGMV LoRA additive composition runs immediately after q4_launch_mm_raw on FP32 d_out! */
@@ -6304,12 +6808,18 @@ static int q4_run_hc_mix(Qwen4Session *s, int n_tokens, PcBuffer d_res_in,
     if (d_mixed_out == s->x_q8_ready_buf)   s->x_q8_ready_buf   = 0;
     if (d_mixed_out == s->x_bf16_ready_buf) s->x_bf16_ready_buf = 0;
     if (d_mixed_out == s->x_fp8_ready_buf)  s->x_fp8_ready_buf  = 0;
+    if (d_mixed_out == s->x_nvfp4_ready_buf) s->x_nvfp4_ready_buf = 0;
+    if (d_mixed_out == s->x_mxfp8_ready_buf) s->x_mxfp8_ready_buf = 0;
     if (s->d_hc_xn  == s->x_q8_ready_buf)   s->x_q8_ready_buf   = 0;
     if (s->d_hc_xn  == s->x_bf16_ready_buf) s->x_bf16_ready_buf = 0;
     if (s->d_hc_xn  == s->x_fp8_ready_buf)  s->x_fp8_ready_buf  = 0;
+    if (s->d_hc_xn  == s->x_nvfp4_ready_buf) s->x_nvfp4_ready_buf = 0;
+    if (s->d_hc_xn  == s->x_mxfp8_ready_buf) s->x_mxfp8_ready_buf = 0;
     if (s->d_hc_lo  == s->x_q8_ready_buf)   s->x_q8_ready_buf   = 0;
     if (s->d_hc_lo  == s->x_bf16_ready_buf) s->x_bf16_ready_buf = 0;
     if (s->d_hc_lo  == s->x_fp8_ready_buf)  s->x_fp8_ready_buf  = 0;
+    if (s->d_hc_lo  == s->x_nvfp4_ready_buf) s->x_nvfp4_ready_buf = 0;
+    if (s->d_hc_lo  == s->x_mxfp8_ready_buf) s->x_mxfp8_ready_buf = 0;
 
     PcArg anorm[6] = {
         a_int(n_embd), a_int(hc), a_f32(hp->rms_eps),
@@ -6413,8 +6923,12 @@ static int q4_run_hc_sublayer(Qwen4Session *s, int n_tokens,
     if (d_mixed_out == s->x_q8_ready_buf)   s->x_q8_ready_buf   = 0;
     if (d_mixed_out == s->x_bf16_ready_buf) s->x_bf16_ready_buf = 0;
     if (d_mixed_out == s->x_fp8_ready_buf)  s->x_fp8_ready_buf  = 0;
+    if (d_mixed_out == s->x_nvfp4_ready_buf) s->x_nvfp4_ready_buf = 0;
+    if (d_mixed_out == s->x_mxfp8_ready_buf) s->x_mxfp8_ready_buf = 0;
     if (s->d_hc_xn  == s->x_bf16_ready_buf) s->x_bf16_ready_buf = 0;
     if (s->d_hc_xn  == s->x_fp8_ready_buf)  s->x_fp8_ready_buf  = 0;
+    if (s->d_hc_xn  == s->x_nvfp4_ready_buf) s->x_nvfp4_ready_buf = 0;
+    if (s->d_hc_xn  == s->x_mxfp8_ready_buf) s->x_mxfp8_ready_buf = 0;
 
     int merged_q8s = (has_inject && w_down_inj && w_down_inj->present && w_down_inj->is_q8s) ? 1 : 0;
     int split_q8s  = (!merged_q8s && w_down && w_down->present && w_down->is_q8s &&
@@ -6579,6 +7093,8 @@ static int q4_run_hc_sublayer(Qwen4Session *s, int n_tokens,
                 float inv_hc = 1.0f / (float)hc;
                 if (s->d_hc_lo == s->x_bf16_ready_buf) s->x_bf16_ready_buf = 0;
                 if (s->d_hc_lo == s->x_fp8_ready_buf)  s->x_fp8_ready_buf  = 0;
+                if (s->d_hc_lo == s->x_nvfp4_ready_buf) s->x_nvfp4_ready_buf = 0;
+                if (s->d_hc_lo == s->x_mxfp8_ready_buf) s->x_mxfp8_ready_buf = 0;
                 if (s->d_hc_lo == s->x_q8_ready_buf)   s->x_q8_ready_buf   = 0;
                 if (merged_q8s) {
                     in_stride = lr + hc;
@@ -6874,6 +7390,8 @@ static int q4_run_gdn_layer(Qwen4Session *s, const Q4CudaLayer *L, int n_tokens,
         int do_gdn_q8 = 1;
         if (s->d_gdn_out == s->x_bf16_ready_buf) s->x_bf16_ready_buf = 0;
         if (s->d_gdn_out == s->x_fp8_ready_buf)  s->x_fp8_ready_buf  = 0;
+        if (s->d_gdn_out == s->x_nvfp4_ready_buf) s->x_nvfp4_ready_buf = 0;
+        if (s->d_gdn_out == s->x_mxfp8_ready_buf) s->x_mxfp8_ready_buf = 0;
         if (s->d_gdn_out == s->x_q8_ready_buf)   s->x_q8_ready_buf   = 0;
         PcArg af1[25] = {
             a_int(qkv_stride), a_int(ba_stride), a_int(alpha_off), a_int(ba_merged ? 0 : 1),
@@ -7024,6 +7542,8 @@ static int q4_run_gdn_layer(Qwen4Session *s, const Q4CudaLayer *L, int n_tokens,
             int do_gdn_q8       = (s->use_mma_bf16 && n_tokens >= 48) ? 0 : 1;
             if (s->d_gdn_out == s->x_bf16_ready_buf) s->x_bf16_ready_buf = 0;
             if (s->d_gdn_out == s->x_fp8_ready_buf)  s->x_fp8_ready_buf  = 0;
+            if (s->d_gdn_out == s->x_nvfp4_ready_buf) s->x_nvfp4_ready_buf = 0;
+            if (s->d_gdn_out == s->x_mxfp8_ready_buf) s->x_mxfp8_ready_buf = 0;
             if (s->d_gdn_out == s->x_q8_ready_buf)   s->x_q8_ready_buf   = 0;
             PcArg anorm[12] = {
                 a_int(total_heads), a_int(z_stride), a_int(z_off), a_int(val_dim),
@@ -7468,18 +7988,50 @@ static int q4_run_qsa_layer_ex(Qwen4Session *s, const Q4CudaLayer *L, int il, in
 
     int use_tree_mask = (s->trunk_has_tree && as < s->n_attn_trunk && s->d_tree_masks) ? 1 : 0;
     int dense_flash   = (force_dense || !need_sparse) ? 1 : 0;
-    int can_fa3       = (s->use_sm90_fa3 && !dyn_graph_mode && !use_tree_mask && n_tokens >= 8 &&
+    int can_fa4       = (s->use_sm120_fa4 && !dyn_graph_mode && !use_tree_mask && n_tokens >= 8 &&
+                         n_head_kv > 0 && (n_head % n_head_kv) == 0 && (n_head / n_head_kv) <= 16 &&
+                         (hd == 256 || hd == 128) &&
+                         (dense_flash || past_len >= max_keep_blocks * 4 + 4)) ? 1 : 0;
+    int can_fa3       = (!can_fa4 && s->use_sm90_fa3 && !dyn_graph_mode && !use_tree_mask && n_tokens >= 8 &&
                          n_head == n_head_kv * 8 && (hd == 256 || hd == 128) &&
                          (dense_flash || past_len >= max_keep_blocks * 4 + 4)) ? 1 : 0;
-    int can_flash4    = (!can_fa3 && !dyn_graph_mode && !use_tree_mask && n_tokens >= 16 &&
+    int can_flash4    = (!can_fa4 && !can_fa3 && !dyn_graph_mode && !use_tree_mask && n_tokens >= 16 &&
                          n_head == 16 && n_head_kv == 2 && hd == 256 &&
                          (dense_flash || past_len >= max_keep_blocks * 4 + 4)) ? 1 : 0;
-    if (s->d_attn_cur == s->x_bf16_ready_buf) s->x_bf16_ready_buf = 0;
-    if (s->d_attn_cur == s->x_fp8_ready_buf)  s->x_fp8_ready_buf  = 0;
-    if (s->d_attn_cur == s->x_q8_ready_buf)   s->x_q8_ready_buf   = 0;
-    if (s->d_attn_cur == s->x_fp8_ready_buf)  s->x_fp8_ready_buf  = 0;
+    if (s->d_attn_cur == s->x_bf16_ready_buf)  s->x_bf16_ready_buf  = 0;
+    if (s->d_attn_cur == s->x_fp8_ready_buf)   s->x_fp8_ready_buf   = 0;
+    if (s->d_attn_cur == s->x_nvfp4_ready_buf) s->x_nvfp4_ready_buf = 0;
+    if (s->d_attn_cur == s->x_mxfp8_ready_buf) s->x_mxfp8_ready_buf = 0;
+    if (s->d_attn_cur == s->x_q8_ready_buf)    s->x_q8_ready_buf    = 0;
+    if (s->d_attn_cur == s->x_nvfp4_ready_buf) s->x_nvfp4_ready_buf = 0;
+    if (s->d_attn_cur == s->x_mxfp8_ready_buf) s->x_mxfp8_ready_buf = 0;
 
-    if (can_fa3) {
+    if (can_fa4) {
+        int n_qg = dense_flash ? ((n_tokens + 7) / 8) : ((n_tokens + 3) / 4);
+        int gqa_r = (int)(n_head / n_head_kv);
+        if (!dense_flash) {
+            PcArg auni[8] = {
+                a_int(n_tokens), a_int(past_len), a_int(s->sel_stride), a_int(Q4_UNION_STRIDE),
+                a_view(s->d_sel_indices,  0, (int64_t)n_tokens * s->sel_stride),
+                a_view(s->d_sel_counts,   0, n_tokens),
+                a_view(s->d_union_blocks, 0, (int64_t)n_qg * Q4_UNION_STRIDE),
+                a_view(s->d_union_counts, 0, n_qg)
+            };
+            if (q4_call(s, Q4K_QSA_UNION4, n_qg, 8, auni)) return 1;
+        }
+        PcArg afa4[16] = {
+            a_int(n_tokens), a_int(past_len), a_int(dense_flash), a_int(Q4_UNION_STRIDE),
+            a_int(s->kv_mode), a_int(hd), a_int(n_head_kv), a_int(gqa_r), a_int(1),
+            a_view(s->d_attn_q,       0, (int64_t)n_tokens * n_head * hd),
+            a_view(s->d_attn_gate,    0, (int64_t)n_tokens * n_head * hd),
+            a_view(s->d_kv_k[as],     0, kv_cap_elems),
+            a_view(s->d_kv_v[as],     0, kv_cap_elems),
+            a_view(s->d_union_blocks, 0, (int64_t)n_qg * Q4_UNION_STRIDE),
+            a_view(s->d_union_counts, 0, n_qg),
+            a_view(s->d_attn_cur,     0, (int64_t)n_tokens * n_head * hd)
+        };
+        if (q4_call(s, Q4K_SM120_FA4_QSA, (int64_t)n_qg * n_head_kv, 16, afa4)) return 1;
+    } else if (can_fa3) {
         int n_qg = dense_flash ? ((n_tokens + 7) / 8) : ((n_tokens + 3) / 4);
         if (!dense_flash) {
             PcArg auni[8] = {
@@ -8046,6 +8598,238 @@ static int q4_run_moe_layer_hc(Qwen4Session *s, const Q4GpuTensor *L_unused, con
         int can_dn_dp4a = (d_ten->dev && (n_ff_ex & 255) == 0 && (d_ten->row_bytes & 1) == 0 &&
                            q4_qtype_any_dp4a_supported(d_ten->qtype)) ? 1 : 0;
 
+        /* Blackwell sm_120a native block-scaled NVFP4 Grouped-MoE (m16n8k64) + PDL path! */
+        if (s->use_sm120_nvfp4 && g_ten->is_nvfp4 && u_ten->is_nvfp4 && d_ten->is_nvfp4 &&
+            (n_embd & 63) == 0 && (n_ff_ex & 63) == 0) {
+            int64_t g_tot_rows = g_ten->rows * (g_ten->depth > 1 ? g_ten->depth : 1);
+            int64_t u_tot_rows = u_ten->rows * (u_ten->depth > 1 ? u_ten->depth : 1);
+            int64_t d_tot_rows = d_ten->rows * (d_ten->depth > 1 ? d_ten->depth : 1);
+            if (n_tokens >= 8 && s->cur_gate_ctrl == s->d_always_one) {
+                int64_t total_slots = (int64_t)n_tokens * 8;
+                int64_t n_chunks    = (total_slots + 255) >> 8;
+                int64_t max_mma     = (total_slots < (256 + (total_slots >> 5))) ? total_slots : (256 + (total_slots >> 5));
+                int64_t max_dp      = (total_slots < 256) ? total_slots : 256;
+
+                if (q4_launch_proj_q8s(s, r_stride, n_embd, L->router_q8s_blk_off,
+                                       s->d_hc_q8s_qs, s->d_hc_q8s_ds, s->hc_q8s_blocks,
+                                       d_cur_in, 0, s->d_moe_logits, 0, n_tokens, 1.0f)) return 1;
+
+                PcArg arb[7] = {
+                    a_int(n_tokens), a_int(r_stride), a_f32(w_scale),
+                    a_view(s->d_moe_logits, 0, (int64_t)n_tokens * r_stride),
+                    a_view(s->d_moe_ids,    0, total_slots),
+                    a_view(s->d_moe_wts,    0, total_slots),
+                    a_view(s->d_shexp_inpg, 0, n_tokens)
+                };
+                if (q4_call(s, Q4K_MOE_ROUTE_BATCH, (n_tokens + 7) >> 3, 7, arb)) return 1;
+
+                PcArg ahist[3] = {
+                    a_int(total_slots),
+                    a_view(s->d_moe_ids,       0, total_slots),
+                    a_view(s->d_moe_tile_hist, 0, n_chunks * 256)
+                };
+                if (q4_call(s, Q4K_MOE_HIST, n_chunks, 3, ahist)) return 1;
+
+                PcArg ascan[5] = {
+                    a_int(n_chunks),
+                    a_view(s->d_moe_tile_hist,  0, n_chunks * 256),
+                    a_view(s->d_moe_active_exp, 0, max_dp),
+                    a_view(s->d_moe_mma_tiles,  0, max_mma),
+                    a_view(s->d_moe_n_active,   0, 2)
+                };
+                if (q4_call(s, Q4K_MOE_SCAN, 1, 5, ascan)) return 1;
+
+                PcArg aplace[5] = {
+                    a_int(total_slots),
+                    a_view(s->d_moe_ids,          0, total_slots),
+                    a_view(s->d_moe_tile_hist,    0, n_chunks * 256),
+                    a_view(s->d_moe_gather_tok,   0, total_slots),
+                    a_view(s->d_moe_scatter_slot, 0, total_slots)
+                };
+                if (q4_call(s, Q4K_MOE_PLACE, n_chunks, 5, aplace)) return 1;
+
+                if (has_shexp) {
+                    if (!scale_is_prob && L->ffn_gate_inp_shexp.present) {
+                        if (q4_launch_mm(s, &L->ffn_gate_inp_shexp, d_cur_in, 0, s->d_shexp_inpg, 0, n_tokens, 1.0f, 0)) return 1;
+                    }
+                    int64_t tot_sh = (int64_t)n_tokens * L->ffn_up_shexp.rows;
+                    if (q4_launch_mm(s, &L->ffn_gate_shexp, d_cur_in, 0, s->d_shexp_gate, 0, n_tokens, 1.0f, 0)) return 1;
+                    if (q4_launch_mm(s, &L->ffn_up_shexp,   d_cur_in, 0, s->d_shexp_up,   0, n_tokens, 1.0f, 0)) return 1;
+                    PcArg asw[4] = { a_int(tot_sh), a_view(s->d_shexp_gate, 0, tot_sh), a_view(s->d_shexp_up, 0, tot_sh), a_view(s->d_shexp_mid, 0, tot_sh) };
+                    if (q4_call(s, Q4K_SWIGLU_MUL, tot_sh, 4, asw)) return 1;
+                    if (q4_launch_mm(s, &L->ffn_down_shexp, s->d_shexp_mid, 0, s->d_shexp_out, 0, n_tokens, 1.0f, 0)) return 1;
+                }
+
+                int64_t tok_off = 0;
+                if (q4_ensure_x_nvfp4(s, d_cur_in, 0, n_embd, n_tokens, &tok_off) != 0) return 1;
+
+                int64_t gu_grp = max_mma * ((n_ff_ex + 63) >> 6);
+                PcArg agun[15] = {
+                    a_int(n_embd), a_int(n_ff_ex), a_int(merged_gu),
+                    a_f32(g_ten->nvfp4_gscale * Q4_SM120_NVFP4_X_GSCALE),
+                    a_f32(u_ten->nvfp4_gscale * Q4_SM120_NVFP4_X_GSCALE),
+                    a_view(g_ten->nvfp4_dev,    0, g_tot_rows * (n_embd >> 3)),
+                    a_view(g_ten->nvfp4_scales, 0, g_tot_rows * (n_embd >> 6)),
+                    a_view(u_ten->nvfp4_dev,    0, u_tot_rows * (n_embd >> 3)),
+                    a_view(u_ten->nvfp4_scales, 0, u_tot_rows * (n_embd >> 6)),
+                    a_view(s->d_moe_mma_tiles,  0, max_mma),
+                    a_view(s->d_moe_n_active,   0, 2),
+                    a_view(s->d_moe_gather_tok, 0, total_slots),
+                    a_view(s->d_x_nvfp4, (uint64_t)(tok_off * (n_embd >> 3)) * sizeof(uint32_t), (int64_t)n_tokens * (n_embd >> 3)),
+                    a_view(s->d_x_nvfp4_scales, (uint64_t)(tok_off * (n_embd >> 6)) * sizeof(uint32_t), (int64_t)n_tokens * (n_embd >> 6)),
+                    a_view(s->d_moe_hidden, 0, total_slots * n_ff_ex)
+                };
+                if (q4_call(s, Q4K_SM120_NVFP4_MOE_GU, gu_grp, 15, agun)) return 1;
+
+                if (q4_quant_nvfp4_act_into(s, s->d_moe_hidden, 0, n_ff_ex, (int)total_slots,
+                                            Q4_SM120_NVFP4_X_GSCALE,
+                                            s->d_moe_h_nvfp4, s->d_moe_h_nvfp4_scales)) return 1;
+
+                int64_t dn_grp = max_mma * ((n_embd + 63) >> 6);
+                PcArg adnn[11] = {
+                    a_int(n_embd), a_int(n_ff_ex),
+                    a_f32(d_ten->nvfp4_gscale * Q4_SM120_NVFP4_X_GSCALE),
+                    a_view(d_ten->nvfp4_dev,      0, d_tot_rows * (n_ff_ex >> 3)),
+                    a_view(d_ten->nvfp4_scales,   0, d_tot_rows * (n_ff_ex >> 6)),
+                    a_view(s->d_moe_mma_tiles,    0, max_mma),
+                    a_view(s->d_moe_n_active,     0, 2),
+                    a_view(s->d_moe_scatter_slot, 0, total_slots),
+                    a_view(s->d_moe_h_nvfp4,        0, total_slots * (n_ff_ex >> 3)),
+                    a_view(s->d_moe_h_nvfp4_scales, 0, total_slots * (n_ff_ex >> 6)),
+                    a_view(s->d_moe_slot_out,       0, total_slots * n_embd)
+                };
+                if (q4_call(s, Q4K_SM120_NVFP4_MOE_DN, dn_grp, 11, adnn)) return 1;
+
+                int64_t comb_groups = (int64_t)n_tokens * ((n_embd + 255) / 256);
+                int do_ring_comb = (save_ring_hc && s->d_ring_trunk_hc != 0) ? 1 : 0;
+                if (do_ring_comb) {
+                    PcArg acr[12] = {
+                        a_int(n_tokens), a_int(n_embd), a_int(has_shexp), a_int(scale_is_prob), a_int(do_ring_comb),
+                        a_view(s->d_moe_wts,      0, total_slots),
+                        a_view(s->d_moe_slot_out, 0, total_slots * n_embd),
+                        a_view(s->d_shexp_inpg,   0, n_tokens),
+                        a_view(s->d_shexp_out,    0, (int64_t)n_tokens * n_embd),
+                        a_view(d_inj_ffn,         0, (int64_t)n_tokens * hc),
+                        a_view(res_cur,           0, (int64_t)n_tokens * hc_dim),
+                        a_view(s->d_ring_trunk_hc, 0, (int64_t)Q4_VERIFY_SLOTS * hc_dim)
+                    };
+                    if (q4_call(s, Q4K_MOE_HC_COMBINE_RING, comb_groups, 12, acr)) return 1;
+                    s->ring_hc_written = 1;
+                    return 0;
+                }
+                PcArg acomb[12] = {
+                    a_int(n_tokens), a_int(n_embd), a_int(n_used), a_int(hc),
+                    a_int(has_shexp), a_int(scale_is_prob),
+                    a_view(s->d_moe_wts,      0, total_slots),
+                    a_view(s->d_moe_slot_out, 0, total_slots * n_embd),
+                    a_view(s->d_shexp_inpg,   0, n_tokens),
+                    a_view(s->d_shexp_out,    0, (int64_t)n_tokens * n_embd),
+                    a_view(d_inj_ffn,         0, (int64_t)n_tokens * hc),
+                    a_view(res_cur,           0, (int64_t)n_tokens * hc_dim)
+                };
+                return q4_call(s, Q4K_MOE_HC_COMBINE, comb_groups, 12, acomb);
+            } else {
+                /* Small-batch (T = 1..7) high-BW coalesced NVFP4 MoE path (x_f32 precision, + PDL). */
+                int64_t max_act = (int64_t)n_tokens * 8;
+                if (q4_launch_proj_q8s(s, r_stride, n_embd, L->router_q8s_blk_off,
+                                       s->d_hc_q8s_qs, s->d_hc_q8s_ds, s->hc_q8s_blocks,
+                                       d_cur_in, 0, s->d_moe_logits, 0, n_tokens, 1.0f)) return 1;
+                if (n_tokens == 1) {
+                    PcArg ar1[10] = {
+                        a_int(r_stride), a_f32(w_scale),
+                        a_view(s->d_moe_logits,       0, r_stride),
+                        a_view(s->d_moe_ids,          0, 8),
+                        a_view(s->d_moe_wts,          0, 8),
+                        a_view(s->d_shexp_inpg,       0, 1),
+                        a_view(s->d_moe_gather_tok,   0, 8),
+                        a_view(s->d_moe_scatter_slot, 0, 8),
+                        a_view(s->d_moe_active_exp,   0, 8),
+                        a_view(s->d_moe_n_active,     0, 1)
+                    };
+                    if (q4_call(s, Q4K_MOE_ROUTE_1, 1, 10, ar1)) return 1;
+                } else {
+                    PcArg arnb[11] = {
+                        a_int(n_tokens), a_int(r_stride), a_f32(w_scale),
+                        a_view(s->d_moe_logits,       0, (int64_t)n_tokens * r_stride),
+                        a_view(s->d_moe_ids,          0, max_act),
+                        a_view(s->d_moe_wts,          0, max_act),
+                        a_view(s->d_shexp_inpg,       0, n_tokens),
+                        a_view(s->d_moe_gather_tok,   0, max_act),
+                        a_view(s->d_moe_scatter_slot, 0, max_act),
+                        a_view(s->d_moe_active_exp,   0, max_act),
+                        a_view(s->d_moe_n_active,     0, 1)
+                    };
+                    if (q4_call(s, Q4K_MOE_ROUTE_NB, 1, 11, arnb)) return 1;
+                }
+                if (has_shexp) {
+                    if (!scale_is_prob && L->ffn_gate_inp_shexp.present) {
+                        if (q4_launch_mm(s, &L->ffn_gate_inp_shexp, d_cur_in, 0, s->d_shexp_inpg, 0, n_tokens, 1.0f, 0)) return 1;
+                    }
+                    int64_t tot_sh = (int64_t)n_tokens * L->ffn_up_shexp.rows;
+                    if (q4_launch_mm(s, &L->ffn_gate_shexp, d_cur_in, 0, s->d_shexp_gate, 0, n_tokens, 1.0f, 0)) return 1;
+                    if (q4_launch_mm(s, &L->ffn_up_shexp,   d_cur_in, 0, s->d_shexp_up,   0, n_tokens, 1.0f, 0)) return 1;
+                    PcArg asw[4] = { a_int(tot_sh), a_view(s->d_shexp_gate, 0, tot_sh), a_view(s->d_shexp_up, 0, tot_sh), a_view(s->d_shexp_mid, 0, tot_sh) };
+                    if (q4_call(s, Q4K_SWIGLU_MUL, tot_sh, 4, asw)) return 1;
+                    if (q4_launch_mm(s, &L->ffn_down_shexp, s->d_shexp_mid, 0, s->d_shexp_out, 0, n_tokens, 1.0f, 0)) return 1;
+                }
+                PcArg agus[14] = {
+                    a_int(n_embd), a_int(n_ff_ex), a_int(merged_gu),
+                    a_f32(g_ten->nvfp4_gscale), a_f32(u_ten->nvfp4_gscale),
+                    a_view(g_ten->nvfp4_dev,    0, g_tot_rows * (n_embd >> 3)),
+                    a_view(g_ten->nvfp4_scales, 0, g_tot_rows * (n_embd >> 6)),
+                    a_view(u_ten->nvfp4_dev,    0, u_tot_rows * (n_embd >> 3)),
+                    a_view(u_ten->nvfp4_scales, 0, u_tot_rows * (n_embd >> 6)),
+                    a_view(s->d_moe_active_exp, 0, max_act),
+                    a_view(s->d_moe_n_active,   0, 1),
+                    a_view(s->d_moe_gather_tok, 0, max_act),
+                    a_view(d_cur_in, 0, (int64_t)n_tokens * n_embd),
+                    a_view(s->d_moe_hidden, 0, max_act * n_ff_ex)
+                };
+                if (q4_call(s, Q4K_SM120_NVFP4_MOE_GU_SMALL, max_act * ((n_ff_ex + 7) >> 3), 14, agus)) return 1;
+                PcArg adns[10] = {
+                    a_int(n_embd), a_int(n_ff_ex),
+                    a_f32(d_ten->nvfp4_gscale),
+                    a_view(d_ten->nvfp4_dev,      0, d_tot_rows * (n_ff_ex >> 3)),
+                    a_view(d_ten->nvfp4_scales,   0, d_tot_rows * (n_ff_ex >> 6)),
+                    a_view(s->d_moe_active_exp,   0, max_act),
+                    a_view(s->d_moe_n_active,     0, 1),
+                    a_view(s->d_moe_scatter_slot, 0, max_act),
+                    a_view(s->d_moe_hidden,       0, max_act * n_ff_ex),
+                    a_view(s->d_moe_slot_out,     0, max_act * n_embd)
+                };
+                if (q4_call(s, Q4K_SM120_NVFP4_MOE_DN_SMALL, max_act * ((n_embd + 7) >> 3), 10, adns)) return 1;
+                int do_ring_comb = (save_ring_hc && s->d_ring_trunk_hc != 0) ? 1 : 0;
+                PcBuffer ring_v  = do_ring_comb ? s->d_ring_trunk_hc : res_cur;
+                int64_t  ring_c  = do_ring_comb ? ((int64_t)Q4_VERIFY_SLOTS * hc_dim) : ((int64_t)n_tokens * hc_dim);
+                if (do_ring_comb) {
+                    PcArg acr[12] = {
+                        a_int(n_tokens), a_int(n_embd), a_int(has_shexp), a_int(scale_is_prob), a_int(do_ring_comb),
+                        a_view(s->d_moe_wts,      0, max_act),
+                        a_view(s->d_moe_slot_out, 0, max_act * n_embd),
+                        a_view(s->d_shexp_inpg,   0, n_tokens),
+                        a_view(s->d_shexp_out,    0, (int64_t)n_tokens * n_embd),
+                        a_view(d_inj_ffn,         0, (int64_t)n_tokens * hc),
+                        a_view(res_cur,           0, (int64_t)n_tokens * hc_dim),
+                        a_view(ring_v,            0, ring_c)
+                    };
+                    if (q4_call(s, Q4K_MOE_HC_COMBINE_RING, (int64_t)n_tokens * ((n_embd + 255) / 256), 12, acr)) return 1;
+                    s->ring_hc_written = 1;
+                    return 0;
+                }
+                PcArg acomb[12] = {
+                    a_int(n_tokens), a_int(n_embd), a_int(n_used), a_int(hc),
+                    a_int(has_shexp), a_int(scale_is_prob),
+                    a_view(s->d_moe_wts,      0, max_act),
+                    a_view(s->d_moe_slot_out, 0, max_act * n_embd),
+                    a_view(s->d_shexp_inpg,   0, n_tokens),
+                    a_view(s->d_shexp_out,    0, (int64_t)n_tokens * n_embd),
+                    a_view(d_inj_ffn,         0, (int64_t)n_tokens * hc),
+                    a_view(res_cur,           0, (int64_t)n_tokens * hc_dim)
+                };
+                return q4_call(s, Q4K_MOE_HC_COMBINE, (int64_t)n_tokens * ((n_embd + 255) / 256), 12, acomb);
+            }
+        }
+
         /* Hopper sm_90a native FP8 E4M3FN Grouped-MoE wgmma + 3D TMA path (B >= 8 decode & prefill T >= 16)! */
         if (s->use_sm90_fp8 && g_ten->is_fp8 && u_ten->is_fp8 && d_ten->is_fp8 &&
             (n_embd & 127) == 0 && (n_ff_ex & 127) == 0) {
@@ -8155,6 +8939,22 @@ static int q4_run_moe_layer_hc(Qwen4Session *s, const Q4GpuTensor *L_unused, con
                 if (q4_call(s, Q4K_SM90_FP8_MOE_DN, dn_grp, 13, adnf)) return 1;
 
                 int64_t comb_groups = (int64_t)n_tokens * ((n_embd + 255) / 256);
+                int do_ring_comb = (save_ring_hc && s->d_ring_trunk_hc != 0) ? 1 : 0;
+                if (do_ring_comb) {
+                    PcArg acr[12] = {
+                        a_int(n_tokens), a_int(n_embd), a_int(has_shexp), a_int(scale_is_prob), a_int(do_ring_comb),
+                        a_view(s->d_moe_wts,      0, total_slots),
+                        a_view(s->d_moe_slot_out, 0, total_slots * n_embd),
+                        a_view(s->d_shexp_inpg,   0, n_tokens),
+                        a_view(s->d_shexp_out,    0, (int64_t)n_tokens * n_embd),
+                        a_view(d_inj_ffn,         0, (int64_t)n_tokens * hc),
+                        a_view(res_cur,           0, (int64_t)n_tokens * hc_dim),
+                        a_view(s->d_ring_trunk_hc, 0, (int64_t)Q4_VERIFY_SLOTS * hc_dim)
+                    };
+                    if (q4_call(s, Q4K_MOE_HC_COMBINE_RING, comb_groups, 12, acr)) return 1;
+                    s->ring_hc_written = 1;
+                    return 0;
+                }
                 PcArg acomb[12] = {
                     a_int(n_tokens), a_int(n_embd), a_int(n_used), a_int(hc),
                     a_int(has_shexp), a_int(scale_is_prob),
@@ -8962,6 +9762,8 @@ static int q4_emit_gpu_ple_gather(Qwen4Session *s, int n_items) {
     if (s->d_ple_emb == s->x_q8_ready_buf)   s->x_q8_ready_buf   = 0;
     if (s->d_ple_emb == s->x_bf16_ready_buf) s->x_bf16_ready_buf = 0;
     if (s->d_ple_emb == s->x_fp8_ready_buf)  s->x_fp8_ready_buf  = 0;
+    if (s->d_ple_emb == s->x_nvfp4_ready_buf) s->x_nvfp4_ready_buf = 0;
+    if (s->d_ple_emb == s->x_mxfp8_ready_buf) s->x_mxfp8_ready_buf = 0;
     PcArg aple[9] = {
         a_int(n_rows), a_int(head_dim), a_int((int64_t)s->ple_table_gpu.qtype),
         a_int(s->ple_table_gpu.row_bytes), a_f32(scale),
@@ -9085,6 +9887,8 @@ static int q4_try_run_hc_gdn_coop_1(Qwen4Session *s, const Q4CudaLayer *L, int i
     s->x_q8_ready_buf   = 0;
     s->x_bf16_ready_buf = 0;
     s->x_fp8_ready_buf  = 0;
+    s->x_nvfp4_ready_buf = 0;
+    s->x_mxfp8_ready_buf = 0;
     if (s->dflash_ready && il >= 0 && il < QWEN4_MAX_LAYERS && s->dflash_tap_slot[il] >= 0) {
         PcArg atap[5] = {
             a_int(1), a_int(0), a_int(s->dflash_tap_slot[il]),
@@ -9289,6 +10093,8 @@ static int q4_try_run_hc_qsa_coop_1(Qwen4Session *s, const Q4CudaLayer *L, int i
     s->x_q8_ready_cols  = 4096;
     s->x_bf16_ready_buf = 0;
     s->x_fp8_ready_buf  = 0;
+    s->x_nvfp4_ready_buf = 0;
+    s->x_mxfp8_ready_buf = 0;
 
     if (out_did_gr_write && L->attn_output.rows == 2048 && L->attn_output.cols == 4096) {
         if (L->attn_output.is_q8s == 1) {
@@ -9467,6 +10273,8 @@ static int q4_try_run_hc_moe_coop_1(Qwen4Session *s, const Q4CudaLayer *L, int i
     s->x_q8_ready_buf       = 0;
     s->x_bf16_ready_buf     = 0;
     s->x_fp8_ready_buf      = 0;
+    s->x_nvfp4_ready_buf = 0;
+    s->x_mxfp8_ready_buf = 0;
     if (do_ring_comb) s->ring_hc_written = 1;
     return 1;
 }
@@ -9572,6 +10380,8 @@ static int q4_capture_verify_graph(Qwen4Session *s, int graph_mode, int n_tokens
     s->x_q8_ready_buf       = 0;
     s->x_bf16_ready_buf     = 0;
     s->x_fp8_ready_buf      = 0;
+    s->x_nvfp4_ready_buf = 0;
+    s->x_mxfp8_ready_buf = 0;
     s->cur_gate_ctrl        = s->d_always_one;
     int64_t emb_items = (int64_t)n_tokens * (n_embd / 8);
     PcArg aemb_g[13] = {
@@ -9623,6 +10433,8 @@ static int q4_capture_verify_graph(Qwen4Session *s, int graph_mode, int n_tokens
     s->x_q8_ready_buf       = 0;
     s->x_bf16_ready_buf     = 0;
     s->x_fp8_ready_buf      = 0;
+    s->x_nvfp4_ready_buf = 0;
+    s->x_mxfp8_ready_buf = 0;
     s->cur_gate_ctrl        = s->d_always_one;
     s->active_stream        = s->stream;
     if (!cap_err && pc_capture_end(s->stream, &s->verify_graphs[graph_mode][n_tokens]) == PC_OK) {
@@ -9669,6 +10481,8 @@ static int q4_run_trunk_batch(Qwen4Session *s, const int32_t *tokens, const uint
     s->x_q8_ready_buf       = 0;
     s->x_bf16_ready_buf     = 0;
     s->x_fp8_ready_buf      = 0;
+    s->x_nvfp4_ready_buf = 0;
+    s->x_mxfp8_ready_buf = 0;
     s->cur_gate_ctrl        = s->d_always_one;
 
     int32_t pos_host[Q4_MAX_BATCH * 3 + 4];
@@ -10020,6 +10834,8 @@ static int q4_run_mtp_core(Qwen4Session *s, PcBuffer d_tok_embd_in,
     s->x_q8_ready_buf       = 0;
     s->x_bf16_ready_buf     = 0;
     s->x_fp8_ready_buf      = 0;
+    s->x_nvfp4_ready_buf = 0;
+    s->x_mxfp8_ready_buf = 0;
     if (!dyn_graph_mode && q4_ensure_kv_capacity(s, mtp_pos0 + n_tokens) != 0) return 1;
     int kv_only = (logits_mode == 0 && out_res_cur == NULL && !dyn_graph_mode) ? 1 : 0;
 
@@ -10099,6 +10915,8 @@ static int q4_run_mtp_core(Qwen4Session *s, PcBuffer d_tok_embd_in,
             if (s->d_logits == s->x_q8_ready_buf)   s->x_q8_ready_buf   = 0;
             if (s->d_logits == s->x_bf16_ready_buf) s->x_bf16_ready_buf = 0;
             if (s->d_logits == s->x_fp8_ready_buf)  s->x_fp8_ready_buf  = 0;
+            if (s->d_logits == s->x_nvfp4_ready_buf) s->x_nvfp4_ready_buf = 0;
+            if (s->d_logits == s->x_mxfp8_ready_buf) s->x_mxfp8_ready_buf = 0;
             if (q4_call(s, Q4K_DP4A_Q4S4_DVOCAB_1, (Q4_DVOCAB_SIZE + 7) / 8, 7, adv1)) return 1;
         } else if (logits_mode == 2 && s->mtp_dvocab_ready == 1) {
             int64_t dv_blks = (int64_t)Q4_DVOCAB_SIZE * (n_embd / 32);
@@ -11927,6 +12745,8 @@ static int q4_run_gdn_slots(Qwen4Session *s, const Q4CudaLayer *L, Qwen4Session 
     int64_t out_blks    = (int64_t)n_slots * (val_dim >> 5);
     if (s->d_gdn_out == s->x_bf16_ready_buf) s->x_bf16_ready_buf = 0;
     if (s->d_gdn_out == s->x_fp8_ready_buf)  s->x_fp8_ready_buf  = 0;
+    if (s->d_gdn_out == s->x_nvfp4_ready_buf) s->x_nvfp4_ready_buf = 0;
+    if (s->d_gdn_out == s->x_mxfp8_ready_buf) s->x_mxfp8_ready_buf = 0;
     if (s->d_gdn_out == s->x_q8_ready_buf)   s->x_q8_ready_buf   = 0;
     PcArg anorm[12] = {
         a_int(total_heads), a_int(z_stride), a_int(z_off), a_int(val_dim),
@@ -12093,6 +12913,8 @@ static int q4_run_qsa_slots(Qwen4Session *s, const Q4CudaLayer *L, int il,
 
     if (s->d_attn_cur == s->x_bf16_ready_buf) s->x_bf16_ready_buf = 0;
     if (s->d_attn_cur == s->x_fp8_ready_buf)  s->x_fp8_ready_buf  = 0;
+    if (s->d_attn_cur == s->x_nvfp4_ready_buf) s->x_nvfp4_ready_buf = 0;
+    if (s->d_attn_cur == s->x_mxfp8_ready_buf) s->x_mxfp8_ready_buf = 0;
     if (s->d_attn_cur == s->x_q8_ready_buf)   s->x_q8_ready_buf   = 0;
 
     const int n_splits = Q4_ATTN_SPLITS;
@@ -12304,6 +13126,8 @@ static int q4_emit_step_slots_body(Qwen4Session *s, Qwen4Session **slots, int n_
     s->x_q8_ready_buf       = 0;
     s->x_bf16_ready_buf     = 0;
     s->x_fp8_ready_buf      = 0;
+    s->x_nvfp4_ready_buf = 0;
+    s->x_mxfp8_ready_buf = 0;
     s->cur_gate_ctrl        = s->d_always_one;
     s->trunk_has_tree       = 0;
     s->capture_debug_qsa    = 0;
@@ -12380,6 +13204,8 @@ static int q4_emit_step_slots_body(Qwen4Session *s, Qwen4Session **slots, int n_
     s->x_q8_ready_buf       = 0;
     s->x_bf16_ready_buf     = 0;
     s->x_fp8_ready_buf      = 0;
+    s->x_nvfp4_ready_buf = 0;
+    s->x_mxfp8_ready_buf = 0;
     s->cur_gate_ctrl        = s->d_always_one;
     s->active_stream        = s->stream;
     return 0;
@@ -13204,11 +14030,15 @@ static int q4_capture_mtp_draft_graph(Qwen4Session *s, int use_dv, int pa, int m
     s->x_q8_ready_buf       = 0;
     s->x_bf16_ready_buf     = 0;
     s->x_fp8_ready_buf      = 0;
+    s->x_nvfp4_ready_buf = 0;
+    s->x_mxfp8_ready_buf = 0;
     int cerr = q4_emit_mtp_draft_pass(s, use_dv, pa, m_btiles, cap_k);
     s->pend_moe_comb.active = 0;
     s->x_q8_ready_buf       = 0;
     s->x_bf16_ready_buf     = 0;
     s->x_fp8_ready_buf      = 0;
+    s->x_nvfp4_ready_buf = 0;
+    s->x_mxfp8_ready_buf = 0;
     s->cur_gate_ctrl        = s->d_always_one;
     s->active_stream        = s->stream;
     if (!cerr && pc_capture_end(s->stream, &s->mtp_init_graphs[use_dv][pa]) == PC_OK) {

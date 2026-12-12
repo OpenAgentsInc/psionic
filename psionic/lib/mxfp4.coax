@@ -85,3 +85,146 @@ mx_decode :: (rows:int,columns:int,packed:[]u8,scales:[]u8,out:[]f32,overlap:boo
     return MxResult.{written=p.values};
 }
 // book:end decode
+
+// ---- Blackwell sm_120 NVFP4 (block-16 E2M1 + UE4M3 + FP32 global) & MXFP8 (block-32 E4M3 + UE8M0) encoders (IE-08).
+
+#test "NVFP4 E2M1 ties-to-nearest-even encoder matches all midpoints, signs, and NaN/Inf saturation" {
+    // Positive midpoints (ties-to-even: 0, 2, 4, 6 are even codes; 1, 3, 5, 7 are odd codes)
+    #assert nvfp4_e2m1_encode_f32(0.0f32)==0;
+    #assert nvfp4_e2m1_encode_f32(0.25f32)==0 && nvfp4_e2m1_encode_f32(0.2501f32)==1;
+    #assert nvfp4_e2m1_encode_f32(0.5f32)==1 && nvfp4_e2m1_encode_f32(0.7499f32)==1;
+    #assert nvfp4_e2m1_encode_f32(0.75f32)==2 && nvfp4_e2m1_encode_f32(1.0f32)==2 && nvfp4_e2m1_encode_f32(1.25f32)==2;
+    #assert nvfp4_e2m1_encode_f32(1.2501f32)==3 && nvfp4_e2m1_encode_f32(1.5f32)==3 && nvfp4_e2m1_encode_f32(1.7499f32)==3;
+    #assert nvfp4_e2m1_encode_f32(1.75f32)==4 && nvfp4_e2m1_encode_f32(2.0f32)==4 && nvfp4_e2m1_encode_f32(2.5f32)==4;
+    #assert nvfp4_e2m1_encode_f32(2.5001f32)==5 && nvfp4_e2m1_encode_f32(3.0f32)==5 && nvfp4_e2m1_encode_f32(3.4999f32)==5;
+    #assert nvfp4_e2m1_encode_f32(3.5f32)==6 && nvfp4_e2m1_encode_f32(4.0f32)==6 && nvfp4_e2m1_encode_f32(5.0f32)==6;
+    #assert nvfp4_e2m1_encode_f32(5.0001f32)==7 && nvfp4_e2m1_encode_f32(6.0f32)==7 && nvfp4_e2m1_encode_f32(999.0f32)==7;
+    // Negative values preserve sign bit 8; -0.0 maps to code 8
+    #assert nvfp4_e2m1_encode_f32(f32_from_bits(0x80000000))==8;
+    #assert nvfp4_e2m1_encode_f32(-0.5f32)==9 && nvfp4_e2m1_encode_f32(-1.5f32)==11 && nvfp4_e2m1_encode_f32(-6.0f32)==15;
+    #assert nvfp4_e2m1_encode_f32(-999.0f32)==15;
+    // Smallest signaling NaN (0x7f800001) & quiet NaN fail closed to 0; +Inf/-Inf saturate to +-6
+    #assert nvfp4_e2m1_encode_f32(f32_from_bits(0x7f800001))==0;
+    #assert nvfp4_e2m1_encode_f32(f32_from_bits(0x7fc00000))==0;
+    #assert nvfp4_e2m1_encode_f32(f32_from_bits(0xffc00001))==0;
+    #assert nvfp4_e2m1_encode_f32(f32_from_bits(0x7f800000))==7;
+    #assert nvfp4_e2m1_encode_f32(f32_from_bits(0xff800000))==15;
+}
+
+#test "NVFP4 UE4M3 block-16 scale and MXFP8 UE8M0 block-32 scale encoders bound dynamic range" {
+    // Global scale maps tensor_amax into 6.0 * 448.0 = 2688.0
+    #assert nvfp4_tensor_global_scale(2688.0f32)==1.0f32;
+    #assert nvfp4_tensor_global_scale(0.0f32)==1.0f32;
+    #assert nvfp4_tensor_global_scale(-5.0f32)==1.0f32;
+    #assert nvfp4_tensor_global_scale(f32_from_bits(0x7f800000))==1.0f32;
+    #assert nvfp4_tensor_global_scale(f32_from_bits(0x7f800001))==1.0f32;
+
+    // Unsigned E4M3FN block scales: never NaN (0x7f) or negative (>=0x80)
+    #assert nvfp4_e4m3_encode_pos_f32(0.0f32)==0x00;
+    #assert nvfp4_e4m3_encode_pos_f32(-1.0f32)==0x00;
+    #assert nvfp4_e4m3_encode_pos_f32(f32_from_bits(0x00000001))==0x00;
+    #assert nvfp4_e4m3_encode_pos_f32(f32_from_bits(0x7f800001))==0x00;
+    #assert nvfp4_e4m3_encode_pos_f32(f32_from_bits(0x7f800000))==0x7e;
+    #assert nvfp4_e4m3_encode_pos_f32(0.0009765625f32)==0x00;  // 0.5 * 2^-9 ties-to-even -> 0
+    #assert nvfp4_e4m3_encode_pos_f32(0.001953125f32)==0x01;   // 1.0 * 2^-9 subnormal
+    #assert nvfp4_e4m3_encode_pos_f32(0.0029296875f32)==0x02;  // 1.5 * 2^-9 (q=1 odd) -> 2
+    #assert nvfp4_e4m3_encode_pos_f32(0.0048828125f32)==0x02;  // 2.5 * 2^-9 (q=2 even) -> 2
+    #assert nvfp4_e4m3_encode_pos_f32(0.00537109375f32)==0x03; // 2.75 * 2^-9 -> 3
+    #assert nvfp4_e4m3_encode_pos_f32(0.01513671875f32)==0x08; // 7.75 * 2^-9 -> normal 0x08
+    #assert nvfp4_e4m3_encode_pos_f32(0.015625f32)==0x08;      // exact 2^-6 normal boundary
+    #assert nvfp4_e4m3_encode_pos_f32(1.0f32)==0x38;
+    #assert nvfp4_e4m3_encode_pos_f32(1.5f32)==0x3c;
+    #assert nvfp4_e4m3_encode_pos_f32(1.0625f32)==0x38;        // exact midpoint rem20=0x80000, m3=0 even -> 0x38
+    #assert nvfp4_e4m3_encode_pos_f32(f32_from_bits(0x3f880001))==0x39; // rem20=0x80001 -> round up to 0x39
+    #assert nvfp4_e4m3_encode_pos_f32(1.1875f32)==0x3a;        // exact midpoint rem20=0x80000, m3=1 odd -> 0x3a
+    #assert nvfp4_e4m3_encode_pos_f32(1.9375f32)==0x40;        // carry m3=7->8 increments exp4
+    #assert nvfp4_e4m3_encode_pos_f32(448.0f32)==0x7e;
+    #assert nvfp4_e4m3_encode_pos_f32(1000.0f32)==0x7e;
+
+    #assert nvfp4_block16_scale_e4m3(6.0f32,1.0f32)==0x38;
+    #assert nvfp4_block16_scale_e4m3(12.0f32,1.0f32)==0x40;
+    #assert nvfp4_block16_scale_e4m3(6.0f32,0.0f32)==0x00;
+    #assert nvfp4_block16_scale_e4m3(6.0f32,-1.0f32)==0x00;
+    #assert nvfp4_block16_scale_e4m3(6.0f32,f32_from_bits(0x7f800000))==0x00;
+    #assert nvfp4_block16_scale_e4m3(6.0f32,f32_from_bits(0x7f800001))==0x00;
+
+    // MXFP8 UE8M0 block-32 scale: exact ceiling power of two for amax / 448.0, clamped to [0, 246]
+    #assert mxfp8_block32_scale_ue8m0(0.0f32)==0;
+    #assert mxfp8_block32_scale_ue8m0(-2.0f32)==0;
+    #assert mxfp8_block32_scale_ue8m0(f32_from_bits(0x7f800001))==0;
+    #assert mxfp8_block32_scale_ue8m0(f32_from_bits(0x7f800000))==246;
+    #assert mxfp8_block32_scale_ue8m0(448.0f32)==127;          // 448 / 448 = 1.0 = 2^0
+    #assert mxfp8_block32_scale_ue8m0(448.5f32)==128;          // > 1.0 -> ceil to 2^1
+    #assert mxfp8_block32_scale_ue8m0(224.0f32)==126;          // 0.5 = 2^-1
+    #assert mxfp8_block32_scale_ue8m0(896.0f32)==128;          // 2.0 = 2^1
+    #assert mxfp8_block32_scale_ue8m0(f32_from_bits(0x00000001))==0;
+    #assert mxfp8_block32_scale_ue8m0(448.0f32*f32_from_bits(0x00800000))==1; // ratio=2^-126 -> e32=1
+    #assert mxfp8_block32_scale_ue8m0(f32_from_bits(0x7f7fffff))==246;
+}
+
+nvfp4_e2m1_encode_f32 :: (x:f32)->u8 #export_c #effects(all) {
+    bits:=f32_bits(x);
+    if (bits&0x7fffffff)>0x7f800000 {return 0;}
+    sign:=cast(u8)((bits>>28)&8);
+    mag:=f32_from_bits(bits&0x7fffffff);
+    if mag<=0.25f32 {return sign;}
+    if mag<0.75f32 {return sign|1;}
+    if mag<=1.25f32 {return sign|2;}
+    if mag<1.75f32 {return sign|3;}
+    if mag<=2.5f32 {return sign|4;}
+    if mag<3.5f32 {return sign|5;}
+    if mag<=5.0f32 {return sign|6;}
+    return sign|7;
+}
+
+nvfp4_e4m3_encode_pos_f32 :: (x:f32)->u8 #export_c #effects(all) {
+    bits:=f32_bits(x);
+    if (bits&0x7fffffff)>0x7f800000 {return 0;}
+    if x>=448.0f32 {return 0x7e;} // mutant: equivalent (x==448.0 encodes to 0x7e in normal path too)
+    if x<=0.0009765625f32 {return 0;} // mutant: equivalent (x==2^-10 rounds to 0 in subnormal path too)
+    if x<0.015625f32 { // mutant: equivalent (x==2^-6 gives q=8 -> 0x08 in both subnormal and normal paths)
+        scaled:=x*512.0f32;
+        q:=cast(u32)scaled;
+        rem:=scaled-f32(q);
+        if rem>0.5f32 || (rem==0.5f32 && (q&1)!=0) {q+=1;}
+        return cast(u8)q;
+    }
+    e32:=(bits>>23)&255;
+    m23:=bits&0x7fffff;
+    exp4:=e32-120;
+    m3:=m23>>20;
+    rem20:=m23-(m3<<20);
+    if rem20>0x80000 || (rem20==0x80000 && (m3&1)!=0) {
+        m3+=1;
+        if m3>=8 {
+            m3=0;
+            exp4+=1;
+        }
+    }
+    return cast(u8)((exp4<<3)|m3);
+}
+
+nvfp4_tensor_global_scale :: (tensor_amax:f32)->f32 #export_c #effects(all) {
+    bits:=f32_bits(tensor_amax);
+    if bits>=0x7f800000 || bits==0 {return 1.0f32;}
+    return tensor_amax/2688.0f32;
+}
+
+nvfp4_block16_scale_e4m3 :: (block_amax:f32,global_scale:f32)->u8 #export_c #effects(all) {
+    gbits:=f32_bits(global_scale);
+    if gbits>=0x7f800000 || gbits==0 {return 0;} // mutant: equivalent (gbits==0x7f800000 -> +Inf div gives 0/NaN -> 0)
+    return nvfp4_e4m3_encode_pos_f32(block_amax/(6.0f32*global_scale));
+}
+
+mxfp8_block32_scale_ue8m0 :: (block_amax:f32)->u8 #export_c #effects(all) {
+    bits:=f32_bits(block_amax);
+    if bits>0x7f800000 {return 0;}
+    ratio:=block_amax/448.0f32;
+    rbits:=f32_bits(ratio);
+    e32:=(rbits>>23)&255;
+    m23:=rbits&0x7fffff;
+    if e32==0 {return 0;}
+    exp_u8:=ifx m23!=0 then e32+1 else e32;
+    if exp_u8>246 {return 246;} // mutant: equivalent (exp_u8==246 returns 246 either way)
+    return cast(u8)exp_u8;
+}
