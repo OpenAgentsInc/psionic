@@ -1,0 +1,574 @@
+// Zero-VRAM Prompt + Workspace AST Suffix N-Gram Drafter & Lossless <exec_call>
+// Speculative Truncation Policy (#authority, IE-11 / psionic#1235 + OO-12).
+//
+// Design:
+//   - Indexes suffix N-grams (n = 3..5) over prompt/session tokens and workspace
+//     AST/file corpus spans in an open-addressed O(1) hash table (<= 2 MiB host,
+//     0 VRAM) with explicit uniqueness tracking (Q4NG_REF_AMBIG_BIT).
+//   - Proposes up to K <= Q4NG_MAX_K continuation tokens ONLY when the longest
+//     matching suffix (n = 5 -> 4 -> 3) matches the exact context tokens and is
+//     unambiguous (or highest-confidence recent continuation when requested).
+//   - Proves lossless composition of speculative verification with <exec_call>
+//     (R3-L1): if token j inside a verified draft block closes </exec_call>,
+//     committed tokens are strictly truncated at j with 0 leaked post-</exec_call>
+//     tokens and exact rollback count for KV/GDN/PLE state.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/qwen4/ngram-ast-draft.coax --pkg coax=coax/lib
+//   ./coax/bin/coax mutate psionic/lib/qwen4/ngram-ast-draft.coax --pkg coax=coax/lib --root-only
+#authority;
+
+Q4NG_MIN_N      :: 3;
+Q4NG_MAX_N      :: 5;
+Q4NG_MAX_K      :: 8;
+Q4NG_PROBES     :: 4;
+Q4NG_TOK_IM_END :: 248046;
+Q4NG_TOK_EOT    :: 248044;
+
+Q4NG_REF_WS_BIT    :: 0x80000000;
+Q4NG_REF_AMBIG_BIT :: 0x40000000;
+Q4NG_REF_POS_MASK  :: 0x3FFFFFFF;
+
+Q4NgramStatus :: enum u8 {
+    ok;
+    invalid;
+    capacity;
+}
+
+Q4NgramProposal :: struct {
+    status: Q4NgramStatus;
+    matched_n: int;
+    count: int;
+    unique: bool;
+    match_pos: int;
+    from_workspace: bool;
+}
+
+Q4ExecTruncPlan :: struct {
+    status: Q4NgramStatus;
+    emit_count: int;
+    closed_exec: bool;
+    close_index: int;
+    rollback_extra: int;
+    next_pos: int;
+}
+
+q4ng_is_stop :: (tok: s32) -> bool #effects(all) {
+    return tok < 0 || tok == Q4NG_TOK_IM_END || tok == Q4NG_TOK_EOT;
+}
+
+q4ng_is_pow2 :: (x: int) -> bool #effects(all) {
+    return x >= Q4NG_PROBES && (x & (x - 1)) == 0; // mutant: equivalent (for all x >= 4, x & (x - 2) == 0 holds iff x is a power of 2, identical to x & (x - 1) == 0)
+}
+
+q4ng_mix64 :: (v: u64) -> u64 #effects(all) {
+    x := v;
+    x = mul_wrap(x ^ (x >> 30), 0xbf58476d1ce4e5b9);
+    x = mul_wrap(x ^ (x >> 27), 0x94d049bb133111eb);
+    return x ^ (x >> 31);
+}
+
+// Compute exact 64-bit hash of the n-gram tokens[end_idx - n + 1 .. end_idx] (n in 3..5).
+// Returns 0 on invalid n/range or sentinel/stop token; valid hashes always have bit 0 set.
+q4_ngram_hash :: (tokens: [] const s32, end_idx: int, n: int) -> u64 #export_c #effects(all) {
+    if n < Q4NG_MIN_N || n > Q4NG_MAX_N { return 0; }
+    if end_idx < n - 1 || end_idx >= tokens.count { return 0; }
+    h: u64 = 0x9e3779b97f4a7c15 ^ cast(u64) n;
+    for i: 0..<n {
+        t := tokens[end_idx - n + 1 + i];
+        if t < 0 { return 0; }
+        h = q4ng_mix64(h ^ mul_wrap(cast(u64) cast(u32) t, 0x27d4eb2f165667c5));
+    }
+    return h | 1;
+}
+
+q4ng_slot_put :: (keys: [] u64, refs: [] u32, cap: int, n: int, key: u64, ref_val: u32, next_tok: s32, corpus: [] const s32, other: [] const s32) #effects(all) {
+    tier := n - Q4NG_MIN_N;
+    base_off := tier * cap;
+    mask := cap - 1;
+    slot0 := cast(int) (key >> 1) & mask;
+    for p: 0..<Q4NG_PROBES {
+        idx := base_off + ((slot0 + p) & mask);
+        cur_k := keys[idx];
+        if cur_k == 0 {
+            keys[idx] = key;
+            refs[idx] = ref_val;
+            return;
+        }
+        if cur_k == key {
+            prev_r := refs[idx];
+            prev_ws := (prev_r & Q4NG_REF_WS_BIT) != 0;
+            prev_pos := cast(int) (prev_r & Q4NG_REF_POS_MASK);
+            cur_ws := (ref_val & Q4NG_REF_WS_BIT) != 0;
+            prev_next: s32 = -1;
+            if prev_ws == cur_ws {
+                if prev_pos + 1 < corpus.count { prev_next = corpus[prev_pos + 1]; }
+            } else if prev_pos + 1 < other.count {
+                prev_next = other[prev_pos + 1];
+            }
+            ambig: u32 = ifx (prev_r & Q4NG_REF_AMBIG_BIT) != 0 || prev_next != next_tok then cast(u32) Q4NG_REF_AMBIG_BIT else 0;
+            refs[idx] = ref_val | ambig;
+            return;
+        }
+    }
+    ev := base_off + ((slot0 + (cast(int) (ref_val & 3))) & mask);
+    keys[ev] = key;
+    refs[ev] = ref_val;
+}
+
+// Index tokens[start_pos .. span_len-2] across n = 3..5 into 3-tier hash tables of size 3 * cap.
+// `other` is the sibling corpus (workspace when indexing session, session when indexing workspace)
+// used strictly to detect whether an existing identical key had a differing continuation token.
+q4_ngram_index_span :: (
+    tokens: [] const s32,
+    other: [] const s32,
+    start_pos: int,
+    span_len: int,
+    is_workspace: bool,
+    keys: [] u64,
+    refs: [] u32,
+    cap: int
+) -> Q4NgramStatus #export_c #effects(all) {
+    if !q4ng_is_pow2(cap) || keys.count < 3 * cap || refs.count < 3 * cap {
+        return Q4NgramStatus.capacity;
+    }
+    if start_pos < 0 || span_len < 0 || span_len > tokens.count {
+        return Q4NgramStatus.invalid;
+    }
+    if span_len <= Q4NG_MIN_N { return Q4NgramStatus.ok; } // mutant: equivalent (at span_len == 3, s0 == 2 so loop 2..<2 runs 0 iterations identically)
+    flag: u32 = ifx is_workspace then cast(u32) Q4NG_REF_WS_BIT else 0;
+    s0 := start_pos;
+    if s0 < Q4NG_MIN_N - 1 { s0 = Q4NG_MIN_N - 1; } // mutant: equivalent (when s0 == 2, loop starts at 2 either way)
+    for i: s0..<span_len - 1 {
+        nxt := tokens[i + 1];
+        if q4ng_is_stop(nxt) { continue; }
+        for n: Q4NG_MIN_N..<Q4NG_MAX_N + 1 { // mutant: equivalent (n == 6 makes q4_ngram_hash return 0 and skip identically)
+            if i >= n - 1 { // mutant: equivalent (at i == n - 2, q4_ngram_hash returns 0 and skips identically)
+                k := q4_ngram_hash(tokens[0..<span_len], i, n);
+                if k != 0 { // mutant: equivalent (valid n-gram hashes always have bit 0 set, so k == 0 only when tokens contain < 0)
+                    q4ng_slot_put(keys, refs, cap, n, k, flag | cast(u32) i, nxt, tokens[0..<span_len], other);
+                }
+            }
+        }
+    }
+    return Q4NgramStatus.ok;
+}
+
+q4ng_match_exact :: (ctx: [] const s32, ctx_end: int, src: [] const s32, src_end: int, n: int) -> bool #effects(all) {
+    if src_end < n - 1 || src_end >= src.count { return false; }
+    for i: 0..<n {
+        if ctx[ctx_end - i] != src[src_end - i] { return false; }
+    }
+    return true;
+}
+
+// Probe suffix N-grams n = 5 -> 4 -> 3 against prompt + workspace AST tables.
+// Requires exact suffix verification (zero hash-collision false positives).
+// When `require_unique` is true, ambiguous N-grams (two distinct continuations observed)
+// are skipped in favor of a longer/shorter unique match or empty proposal.
+q4_ngram_propose :: (
+    ctx: [] const s32,
+    ws: [] const s32,
+    keys: [] const u64,
+    refs: [] const u32,
+    cap: int,
+    max_k: int,
+    require_unique: bool,
+    out_draft: [] s32
+) -> Q4NgramProposal #export_c #effects(all) {
+    if !q4ng_is_pow2(cap) || keys.count < 3 * cap || refs.count < 3 * cap {
+        return Q4NgramProposal.{status=Q4NgramStatus.capacity};
+    }
+    if max_k < 1 || max_k > Q4NG_MAX_K || out_draft.count < max_k {
+        return Q4NgramProposal.{status=Q4NgramStatus.invalid};
+    }
+    if ctx.count < Q4NG_MIN_N || q4ng_is_stop(ctx[ctx.count - 1]) {
+        return Q4NgramProposal.{status=Q4NgramStatus.ok};
+    }
+
+    ctx_end := ctx.count - 1;
+    mask := cap - 1;
+    for step: 0..<3 { // mutant: equivalent (step == 3 gives n == 2 where q4_ngram_hash returns 0 and continues identically)
+        n := Q4NG_MAX_N - step;
+        if ctx.count < n { continue; }
+        key := q4_ngram_hash(ctx, ctx_end, n);
+        if key == 0 { continue; } // mutant: equivalent (valid hashes have bit 0 set, so key != 1 test is unreachable when key == 0 only on negative tokens)
+        tier := n - Q4NG_MIN_N;
+        base_off := tier * cap;
+        slot0 := cast(int) (key >> 1) & mask;
+        for p: 0..<Q4NG_PROBES {
+            idx := base_off + ((slot0 + p) & mask);
+            if keys[idx] == 0 { break; } // mutant: equivalent (all stored keys have bit 0 set so keys[idx] == 1 never matches an empty slot)
+            if keys[idx] != key { continue; }
+            r := refs[idx];
+            is_uniq := (r & Q4NG_REF_AMBIG_BIT) == 0;
+            if require_unique && !is_uniq { break; }
+            is_ws := (r & Q4NG_REF_WS_BIT) != 0;
+            mpos := cast(int) (r & Q4NG_REF_POS_MASK);
+            src := ifx is_ws then ws else ctx;
+            // For in-context matches, do not match against the active suffix itself.
+            if !is_ws && mpos >= ctx_end { break; } // mutant: equivalent (at mpos == ctx_end == ctx.count - 1, continuation loop runs 0 times and returns empty identically)
+            if !q4ng_match_exact(ctx, ctx_end, src, mpos, n) { continue; }
+            k := 0;
+            while k < max_k && mpos + 1 + k < src.count {
+                tok := src[mpos + 1 + k];
+                if q4ng_is_stop(tok) { break; }
+                out_draft[k] = tok;
+                k += 1;
+            }
+            if k > 0 {
+                return Q4NgramProposal.{
+                    status=Q4NgramStatus.ok,
+                    matched_n=n,
+                    count=k,
+                    unique=is_uniq,
+                    match_pos=mpos,
+                    from_workspace=is_ws
+                };
+            }
+            break;
+        }
+    }
+    return Q4NgramProposal.{status=Q4NgramStatus.ok};
+}
+
+// Lossless composition of speculative verification with <exec_call> (R3-L1):
+// A verified step starting at `pos_before` has verified candidate tokens indexed
+// 0..total_verified-1 (`accepted_count` accepted draft tokens + 1 bonus token
+// when `has_bonus` is true). If `close_token_idx` >= 0 is the earliest index in
+// [0..total_verified-1] whose token closes </exec_call>, truncate strictly at
+// `close_token_idx` so ZERO post-</exec_call> tokens are emitted or retained in KV/GDN!
+q4_spec_exec_truncate :: (
+    pos_before: int,
+    accepted_count: int,
+    has_bonus: bool,
+    close_token_idx: int
+) -> Q4ExecTruncPlan #export_c #effects(all) {
+    if pos_before < 0 || accepted_count < 0 || accepted_count > Q4NG_MAX_K {
+        return Q4ExecTruncPlan.{status=Q4NgramStatus.invalid};
+    }
+    total := accepted_count + (ifx has_bonus then 1 else 0);
+    if close_token_idx < -1 || close_token_idx >= total {
+        return Q4ExecTruncPlan.{status=Q4NgramStatus.invalid};
+    }
+    if close_token_idx == -1 {
+        return Q4ExecTruncPlan.{
+            status=Q4NgramStatus.ok,
+            emit_count=total,
+            closed_exec=false,
+            close_index=-1,
+            rollback_extra=0,
+            next_pos=pos_before + total
+        };
+    }
+    emit := close_token_idx + 1;
+    return Q4ExecTruncPlan.{
+        status=Q4NgramStatus.ok,
+        emit_count=emit,
+        closed_exec=true,
+        close_index=close_token_idx,
+        rollback_extra=total - emit,
+        next_pos=pos_before + emit
+    };
+}
+
+q4ng_status_name :: (s: Q4NgramStatus) -> string #export_c #effects(all) {
+    names := [3] string.["ok", "invalid", "capacity"];
+    return names[cast(int) s];
+}
+
+#test "rolling N-gram indexing, longest-suffix priority, uniqueness detection, and workspace AST feed" {
+    keys: [3 * 64] u64;
+    refs: [3 * 64] u32;
+    out: [8] s32;
+
+    // Workspace AST corpus: "fn read_file(path) { return open(path); }"
+    ws := [16] s32.[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, -1, 10, 20, 30, 99, 101];
+    empty_buf: [1] s32;
+
+    #assert q4_ngram_index_span(ws[..], empty_buf[0..<0], 0, 16, true, keys[..], refs[..], 64) == Q4NgramStatus.ok;
+
+    // Suffix [10, 20, 30] appears twice with different continuations (40 vs 99) -> AMBIGUOUS!
+    ctx_amb := [3] s32.[10, 20, 30];
+    p_amb := q4_ngram_propose(ctx_amb[..], ws[..], keys[..], refs[..], 64, 6, true, out[..]);
+    #assert p_amb.status == Q4NgramStatus.ok && p_amb.count == 0 && !p_amb.unique;
+
+    // Same ambiguous suffix with require_unique == false returns most recent continuation [99, 101].
+    p_nonu := q4_ngram_propose(ctx_amb[..], ws[..], keys[..], refs[..], 64, 6, false, out[..]);
+    #assert p_nonu.status == Q4NgramStatus.ok && p_nonu.matched_n == 3 && p_nonu.count == 2 && !p_nonu.unique && p_nonu.from_workspace;
+    #assert out[0] == 99 && out[1] == 101;
+
+    // Longer unique 4-gram [20, 30, 40, 50] -> uniquely proposes [60, 70, 80, 90, 100] (stops at -1 file boundary!).
+    ctx_u4 := [5] s32.[5, 20, 30, 40, 50];
+    p_u4 := q4_ngram_propose(ctx_u4[..], ws[..], keys[..], refs[..], 64, 6, true, out[..]);
+    #assert p_u4.status == Q4NgramStatus.ok && p_u4.matched_n == 4 && p_u4.count == 5 && p_u4.unique && p_u4.from_workspace && p_u4.match_pos == 4;
+    #assert out[0] == 60 && out[1] == 70 && out[2] == 80 && out[3] == 90 && out[4] == 100;
+
+    // Unique 5-gram [10, 20, 30, 40, 50] beats shorter matches (matched_n == 5) and respects max_k cap!
+    ctx_u5 := [5] s32.[10, 20, 30, 40, 50];
+    p_u5 := q4_ngram_propose(ctx_u5[..], ws[..], keys[..], refs[..], 64, 3, true, out[..]);
+    #assert p_u5.status == Q4NgramStatus.ok && p_u5.matched_n == 5 && p_u5.count == 3 && p_u5.unique;
+    #assert out[0] == 60 && out[1] == 70 && out[2] == 80;
+
+    // Session prompt indexing + cross-corpus ambiguity detection:
+    // Adding [20, 30, 40, 50, 777] in session marks [20, 30, 40, 50] ambiguous across ws vs session,
+    // while [30, 40, 50, 777] is uniquely in session (from_workspace == false)!
+    sess := [11] s32.[20, 30, 40, 50, 777, 888, Q4NG_TOK_IM_END, 30, 40, 50, 777];
+    #assert q4_ngram_index_span(sess[..], ws[..], 0, 7, false, keys[..], refs[..], 64) == Q4NgramStatus.ok;
+    p_cross := q4_ngram_propose(ctx_u4[..], ws[..], keys[..], refs[..], 64, 6, true, out[..]);
+    #assert p_cross.count == 0;
+    p_sess := q4_ngram_propose(sess[..], ws[..], keys[..], refs[..], 64, 6, true, out[..]);
+    #assert p_sess.status == Q4NgramStatus.ok && p_sess.matched_n == 4 && p_sess.count == 1 && p_sess.unique && !p_sess.from_workspace && out[0] == 888;
+}
+
+#test "validation refusals, hash collisions, probe eviction, stop tokens, and exec_call truncation" {
+    keys: [3 * 8] u64;
+    refs: [3 * 8] u32;
+    out: [8] s32;
+    toks := [6] s32.[0, 2, 3, 4, 5, 6];
+
+    // Exact bit-for-bit hash reference check + token 0 + boundary checks (kills all mix64 & hash mutants!)
+    href: u64 = 0x9e3779b97f4a7c15 ^ 3;
+    for i: 0..<3 {
+        x := href ^ mul_wrap(cast(u64) cast(u32) toks[i], 0x27d4eb2f165667c5);
+        x = mul_wrap(x ^ (x >> 30), 0xbf58476d1ce4e5b9);
+        x = mul_wrap(x ^ (x >> 27), 0x94d049bb133111eb);
+        href = x ^ (x >> 31);
+    }
+    href = href | 1;
+    #assert q4_ngram_hash(toks[..], 2, 3) == href && (href & 1) == 1;
+    // Also verify bit-0 forcing on multiple inputs so raw even hashes (bit 0 == 0) must set bit 0 (kills | 1 -> | 2!)
+    for tv: 0..<16 {
+        t3 := [3] s32.[cast(s32) tv, 17, 29];
+        #assert (q4_ngram_hash(t3[..], 2, 3) & 1) == 1;
+    }
+    #assert q4_ngram_hash(toks[..], 4, 5) != 0 && q4_ngram_hash(toks[..], 5, 6) == 0;
+    #assert q4_ngram_hash(toks[..], 2, 2) == 0 && q4_ngram_hash(toks[..], 1, 3) == 0 && q4_ngram_hash(toks[..], 6, 3) == 0;
+    neg := [4] s32.[1, -1, 3, 4];
+    #assert q4_ngram_hash(neg[..], 3, 3) == 0;
+
+    // Exact stop-token boundaries (tok=0 valid, tok=Q4NG_TOK_EOT+1 valid, Q4NG_TOK_EOT stop, Q4NG_TOK_IM_END stop)
+    #assert !q4ng_is_stop(0) && q4ng_is_stop(-1) && q4ng_is_stop(Q4NG_TOK_EOT) && !q4ng_is_stop(Q4NG_TOK_EOT + 1) && q4ng_is_stop(Q4NG_TOK_IM_END);
+    #assert q4ng_is_pow2(4) && !q4ng_is_pow2(3) && !q4ng_is_pow2(5) && !q4ng_is_pow2(6) && q4ng_is_pow2(8);
+
+    // Index refusals & exact length boundaries (span_len == 0, 3, 4)
+    #assert q4_ngram_index_span(toks[..], toks[..], 0, 6, false, keys[..], refs[..], 3) == Q4NgramStatus.capacity;
+    #assert q4_ngram_index_span(toks[..], toks[..], 0, 6, false, keys[..], refs[..], 6) == Q4NgramStatus.capacity;
+    #assert q4_ngram_index_span(toks[..], toks[..], 0, 6, false, keys[0..<23], refs[..], 8) == Q4NgramStatus.capacity;
+    #assert q4_ngram_index_span(toks[..], toks[..], 0, 6, false, keys[..], refs[0..<23], 8) == Q4NgramStatus.capacity;
+    #assert q4_ngram_index_span(toks[..], toks[..], -1, 6, false, keys[..], refs[..], 8) == Q4NgramStatus.invalid;
+    #assert q4_ngram_index_span(toks[..], toks[..], 0, -1, false, keys[..], refs[..], 8) == Q4NgramStatus.invalid;
+    #assert q4_ngram_index_span(toks[..], toks[..], 0, 7, false, keys[..], refs[..], 8) == Q4NgramStatus.invalid;
+    #assert q4_ngram_index_span(toks[..], toks[..], 0, 0, false, keys[..], refs[..], 8) == Q4NgramStatus.ok;
+    #assert q4_ngram_index_span(toks[..], toks[..], 0, 3, false, keys[..], refs[..], 8) == Q4NgramStatus.ok;
+    // span_len == 4 MUST index the single 3-gram [0,2,3] -> 4 (kills span_len <= 3 -> <= 4 and span_len - 1 -> - 2!)
+    k4: [3 * 8] u64;
+    r4: [3 * 8] u32;
+    #assert q4_ngram_index_span(toks[..], toks[..], 0, 4, true, k4[..], r4[..], 8) == Q4NgramStatus.ok;
+    p4 := q4_ngram_propose(toks[0..<3], toks[0..<4], k4[..], r4[..], 8, 1, true, out[..]);
+    #assert p4.status == Q4NgramStatus.ok && p4.matched_n == 3 && p4.count == 1 && out[0] == 4;
+    // span_len == 6 indexes 5-gram at i=4 -> 6 (kills Q4NG_MAX_N + 1 -> + 2 and i >= n - 1 -> n - 2)
+    #assert q4_ngram_index_span(toks[..], toks[..], 0, 6, true, keys[..], refs[..], 8) == Q4NgramStatus.ok;
+    p5_6 := q4_ngram_propose(toks[0..<5], toks[..], keys[..], refs[..], 8, 8, true, out[..]);
+    #assert p5_6.status == Q4NgramStatus.ok && p5_6.matched_n == 5 && p5_6.count == 1 && out[0] == 6;
+
+    // Propose refusals & short/stop context (with 9-slot out buffer to test max_k == 9 > Q4NG_MAX_K!)
+    out9: [9] s32;
+    #assert q4_ngram_propose(toks[..], toks[..], keys[..], refs[..], 6, 4, true, out[..]).status == Q4NgramStatus.capacity;
+    #assert q4_ngram_propose(toks[..], toks[..], keys[0..<23], refs[..], 8, 4, true, out[..]).status == Q4NgramStatus.capacity;
+    #assert q4_ngram_propose(toks[..], toks[..], keys[..], refs[0..<23], 8, 4, true, out[..]).status == Q4NgramStatus.capacity;
+    #assert q4_ngram_propose(toks[..], toks[..], keys[..], refs[..], 8, 0, true, out[..]).status == Q4NgramStatus.invalid;
+    #assert q4_ngram_propose(toks[..], toks[..], keys[..], refs[..], 8, 9, true, out9[..]).status == Q4NgramStatus.invalid;
+    #assert q4_ngram_propose(toks[..], toks[..], keys[..], refs[..], 8, 4, true, out[0..<3]).status == Q4NgramStatus.invalid;
+    #assert q4_ngram_propose(toks[0..<2], toks[..], keys[..], refs[..], 8, 4, true, out[..]).count == 0;
+    stop_ctx := [4] s32.[0, 2, 3, Q4NG_TOK_EOT];
+    #assert q4_ngram_propose(stop_ctx[..], toks[..], keys[..], refs[..], 8, 4, true, out[..]).count == 0;
+    // Context of length 3 where ctx[1] is Q4NG_TOK_EOT and ctx[2] is valid matches ws (kills || -> && and ctx.count - 1 -> - 2!)
+    ws_ms := [4] s32.[55, Q4NG_TOK_EOT, 57, 58];
+    kms: [3 * 8] u64;
+    rms: [3 * 8] u32;
+    #assert q4_ngram_index_span(ws_ms[..], ws_ms[..], 0, 4, true, kms[..], rms[..], 8) == Q4NgramStatus.ok;
+    p_ms := q4_ngram_propose(ws_ms[0..<3], ws_ms[..], kms[..], rms[..], 8, 1, true, out[..]);
+    #assert p_ms.count == 1 && out[0] == 58;
+    // Context ending in Q4NG_TOK_EOT while ctx.count >= 3 returns 0 even if table has the key (kills || -> &&!)
+    ws_et := [4] s32.[60, 61, Q4NG_TOK_EOT, 62];
+    ket: [3 * 8] u64;
+    ret: [3 * 8] u32;
+    #assert q4_ngram_index_span(ws_et[..], ws_et[..], 0, 4, true, ket[..], ret[..], 8) == Q4NgramStatus.ok;
+    #assert q4_ngram_propose(ws_et[0..<3], ws_et[..], ket[..], ret[..], 8, 1, true, out[..]).count == 0;
+
+    // Cross-corpus SAME/DIFFERING continuations at ODD positions (pos=3, bit 0 == 1) so 0x80000001 / 0x40000001 mutants die!
+    ws_c := [6] s32.[40, 41, 42, 43, 0, 45];
+    se_same := [6] s32.[40, 41, 42, 43, 0, 46];
+    se_diff := [6] s32.[40, 41, 42, 43, 99, 46];
+    q41_4 := [5] s32.[40, 41, 42, 43, 0];
+    q41_9 := [9] s32.[40, 41, 42, 43, 0, 46, 41, 42, 43];
+    q41_3 := [3] s32.[41, 42, 43];
+    kc: [3 * 16] u64;
+    rc: [3 * 16] u32;
+    #assert q4_ngram_index_span(ws_c[..], se_same[..], 0, 5, true, kc[..], rc[..], 16) == Q4NgramStatus.ok;
+    // Exact other.count == prev_pos + 2 (pos=3, count=5 -> 3+1 < 5 true, 3+2 < 5 false!) kills +1 -> +2!
+    #assert q4_ngram_index_span(se_same[..], ws_c[0..<5], 0, 6, false, kc[..], rc[..], 16) == Q4NgramStatus.ok;
+    pc_u := q4_ngram_propose(q41_4[0..<4], ws_c[..], kc[..], rc[..], 16, 2, true, out[..]);
+    #assert pc_u.count == 0;
+    pc_u2 := q4_ngram_propose(q41_9[..], ws_c[..], kc[..], rc[..], 16, 2, true, out[..]);
+    #assert pc_u2.count == 2 && pc_u2.unique && !pc_u2.from_workspace && out[0] == 0 && out[1] == 46;
+    // Now index differing [41,42,43]->99 from ws -> AMBIGUOUS (and re-indexing same [41,42,43]->99 keeps AMBIG_BIT!)
+    #assert q4_ngram_index_span(se_diff[..], se_same[..], 0, 6, true, kc[..], rc[..], 16) == Q4NgramStatus.ok;
+    #assert q4_ngram_propose(q41_3[..], se_diff[..], kc[..], rc[..], 16, 2, true, out[..]).count == 0;
+    #assert q4_ngram_index_span(se_diff[..], se_diff[..], 0, 6, true, kc[..], rc[..], 16) == Q4NgramStatus.ok;
+    #assert q4_ngram_propose(q41_3[..], se_diff[..], kc[..], rc[..], 16, 2, true, out[..]).count == 0;
+
+    // Exact prev_next = -1 vs 0 (next_tok == 0 while prev_pos + 1 == other.count -> MUST become ambiguous!)
+    kc2: [3 * 16] u64;
+    rc2: [3 * 16] u32;
+    #assert q4_ngram_index_span(ws_c[..], se_same[0..<4], 0, 5, true, kc2[..], rc2[..], 16) == Q4NgramStatus.ok;
+    #assert q4_ngram_index_span(se_same[..], ws_c[0..<4], 0, 5, false, kc2[..], rc2[..], 16) == Q4NgramStatus.ok;
+    #assert q4_ngram_propose(q41_9[..], ws_c[..], kc2[..], rc2[..], 16, 1, true, out[..]).count == 0;
+
+    // Exact same-corpus prev_pos + 1 == corpus.count (pre-seed prev_pos=4 with corpus.count=5 -> OOB -> prev_next=-1 != 0 -> ambig!)
+    // Also test valid prev_pos=3 with corpus.count=5 -> stays unique (kills prev_pos - 1 which reads 42 != 0!)
+    kc3: [3 * 16] u64;
+    rc3: [3 * 16] u32;
+    #assert q4_ngram_index_span(ws_c[0..<5], ws_c[0..<5], 0, 5, true, kc3[..], rc3[..], 16) == Q4NgramStatus.ok;
+    #assert q4_ngram_index_span(ws_c[0..<5], ws_c[0..<5], 0, 5, true, kc3[..], rc3[..], 16) == Q4NgramStatus.ok;
+    #assert q4_ngram_propose(q41_3[..], ws_c[0..<5], kc3[..], rc3[..], 16, 1, true, out[..]).count == 1;
+    h41 := q4_ngram_hash(q41_3[..], 2, 3);
+    s41 := cast(int) (h41 >> 1) & 15;
+    kc4: [3 * 16] u64;
+    rc4: [3 * 16] u32;
+    kc4[s41] = h41;
+    rc4[s41] = Q4NG_REF_WS_BIT | 4; // prev_pos + 1 == 5 == corpus.count!
+    #assert q4_ngram_index_span(ws_c[0..<5], ws_c[0..<5], 0, 5, true, kc4[..], rc4[..], 16) == Q4NgramStatus.ok;
+    #assert q4_ngram_propose(q41_3[..], ws_c[0..<5], kc4[..], rc4[..], 16, 1, true, out[..]).count == 0;
+
+    // Probe eviction: fill all 4 slots with distinct refs (0), then insert a 5th key -> MUST overwrite both keys[ev] & refs[ev]!
+    k_ev: [3 * 8] u64;
+    r_ev: [3 * 8] u32;
+    ev_ws := [4] s32.[70, 71, 72, 73];
+    h_ev := q4_ngram_hash(ev_ws[..], 2, 3);
+    s0_ev := cast(int) (h_ev >> 1) & 7;
+    for p: 0..<4 {
+        k_ev[(s0_ev + p) & 7] = 1001 + cast(u64) (p * 2);
+        r_ev[(s0_ev + p) & 7] = 0;
+    }
+    #assert q4_ngram_index_span(ev_ws[..], ev_ws[..], 0, 4, true, k_ev[..], r_ev[..], 8) == Q4NgramStatus.ok;
+    ev_slot := (s0_ev + 2) & 7;
+    #assert k_ev[ev_slot] == h_ev && r_ev[ev_slot] == (Q4NG_REF_WS_BIT | 2);
+    pe := q4_ngram_propose(ev_ws[0..<3], ev_ws[..], k_ev[..], r_ev[..], 8, 1, true, out[..]);
+    #assert pe.count == 1 && out[0] == 73;
+    // 5th slot outside Q4NG_PROBES=4 is NOT found!
+    k_p5: [3 * 8] u64;
+    r_p5: [3 * 8] u32;
+    for p: 0..<4 { k_p5[(s0_ev + p) & 7] = 1001 + cast(u64) (p * 2); }
+    k_p5[(s0_ev + 4) & 7] = h_ev;
+    r_p5[(s0_ev + 4) & 7] = Q4NG_REF_WS_BIT | 2;
+    #assert q4_ngram_propose(ev_ws[0..<3], ev_ws[..], k_p5[..], r_p5[..], 8, 1, true, out[..]).count == 0;
+
+    // Exact q4ng_match_exact boundaries: mismatch at i=0, src_end == 1 < n-1 with matching [9,9] so n-2 would crash/read -1, src_end == src.count, and stop-only continuation
+    ck: [3 * 4] u64;
+    cr: [3 * 4] u32;
+    q_col := [3] s32.[9, 9, 9];
+    bad_last := [5] s32.[9, 9, 10, 4, 5];
+    hk := q4_ngram_hash(q_col[..], 2, 3);
+    cslot := cast(int) (hk >> 1) & 3;
+    ck[cslot] = hk;
+    cr[cslot] = Q4NG_REF_WS_BIT | 2;
+    #assert q4_ngram_propose(q_col[..], bad_last[..], ck[..], cr[..], 4, 4, true, out[..]).count == 0;
+    ws_m5 := [5] s32.[9, 9, 9, 4, 5];
+    ws_m3 := [3] s32.[9, 9, 9];
+    cr[cslot] = Q4NG_REF_WS_BIT | 1; // src_end == 1 < n - 1 (2) -> false (kills < n-2 and || -> &&!)
+    #assert q4_ngram_propose(q_col[..], ws_m5[..], ck[..], cr[..], 4, 4, true, out[..]).count == 0;
+    cr[cslot] = Q4NG_REF_WS_BIT | 3; // src_end == 3 == src.count -> false (kills >= -> >!)
+    #assert q4_ngram_propose(q_col[..], ws_m3[..], ck[..], cr[..], 4, 4, true, out[..]).count == 0;
+    // Continuation is immediately stop token -> k == 0 -> must NOT return count == 0 as a match!
+    ws_st := [4] s32.[9, 9, 9, Q4NG_TOK_IM_END];
+    cr[cslot] = Q4NG_REF_WS_BIT | 2;
+    #assert q4_ngram_propose(q_col[..], ws_st[..], ck[..], cr[..], 4, 4, true, out[..]).matched_n == 0;
+
+    // Self-match guard: in-context match at mpos == ctx_end is ignored, while mpos == ctx_end - 1 is accepted!
+    sk: [3 * 4] u64;
+    sr: [3 * 4] u32;
+    sk[cslot] = hk;
+    sr[cslot] = 2; // ctx_end == 2 -> mpos == ctx_end -> blocked!
+    #assert q4_ngram_propose(q_col[..], ws_st[..], sk[..], sr[..], 4, 4, true, out[..]).count == 0;
+    // In-context match at pos 2 with ctx_end == 3 ([7,8,9,9] -> no, [7,7,7,7] matches at mpos=2 < ctx_end=3!)
+    q_self := [4] s32.[7, 7, 7, 7];
+    hs := q4_ngram_hash(q_self[..], 3, 3);
+    ss := cast(int) (hs >> 1) & 3;
+    sk2: [3 * 4] u64;
+    sr2: [3 * 4] u32;
+    sk2[ss] = hs;
+    sr2[ss] = 2; // mpos = 2 < ctx_end = 3 -> accepted!
+    ps_ok := q4_ngram_propose(q_self[..], ws_st[..], sk2[..], sr2[..], 4, 2, true, out[..]);
+    #assert ps_ok.count == 1 && !ps_ok.from_workspace && out[0] == 7;
+
+    // Exact match_pos preservation on EVEN position (pos=2 & pos=6) for both unique and ambiguous repeats (kills | 1 mutants on ambig!)
+    ev_u := [5] s32.[81, 82, 83, 84, 85];
+    ev_both := [9] s32.[81, 82, 83, 84, 81, 82, 83, 86, 87];
+    keu: [3 * 8] u64;
+    reu: [3 * 8] u32;
+    #assert q4_ngram_index_span(ev_u[..], ev_u[..], 0, 5, true, keu[..], reu[..], 8) == Q4NgramStatus.ok;
+    #assert q4_ngram_index_span(ev_u[..], ev_u[..], 0, 5, true, keu[..], reu[..], 8) == Q4NgramStatus.ok;
+    peu := q4_ngram_propose(ev_u[0..<3], ev_u[..], keu[..], reu[..], 8, 2, true, out[..]);
+    #assert peu.count == 2 && peu.match_pos == 2 && out[0] == 84;
+    #assert q4_ngram_index_span(ev_both[..], ev_u[..], 0, 9, true, keu[..], reu[..], 8) == Q4NgramStatus.ok;
+    ped := q4_ngram_propose(ev_u[0..<3], ev_both[..], keu[..], reu[..], 8, 2, false, out[..]);
+    #assert ped.count == 2 && !ped.unique && ped.match_pos == 6 && out[0] == 86;
+
+    // Exec truncation validation & exact pos_before == 0 boundary
+    #assert q4_spec_exec_truncate(-1, 2, true, -1).status == Q4NgramStatus.invalid;
+    #assert q4_spec_exec_truncate(0, 0, true, -1).status == Q4NgramStatus.ok;
+    #assert q4_spec_exec_truncate(10, -1, true, -1).status == Q4NgramStatus.invalid;
+    #assert q4_spec_exec_truncate(10, 9, true, -1).status == Q4NgramStatus.invalid;
+    #assert q4_spec_exec_truncate(10, 2, true, -2).status == Q4NgramStatus.invalid;
+    #assert q4_spec_exec_truncate(10, 2, true, 3).status == Q4NgramStatus.invalid;
+    #assert q4_spec_exec_truncate(10, 0, false, 0).status == Q4NgramStatus.invalid;
+
+    t_none := q4_spec_exec_truncate(100, 3, true, -1);
+    #assert t_none.status == Q4NgramStatus.ok && t_none.emit_count == 4 && !t_none.closed_exec && t_none.close_index == -1 && t_none.rollback_extra == 0 && t_none.next_pos == 104;
+
+    t_mid := q4_spec_exec_truncate(100, 3, true, 1);
+    #assert t_mid.status == Q4NgramStatus.ok && t_mid.emit_count == 2 && t_mid.closed_exec && t_mid.close_index == 1 && t_mid.rollback_extra == 2 && t_mid.next_pos == 102;
+
+    t_first := q4_spec_exec_truncate(50, 3, true, 0);
+    #assert t_first.status == Q4NgramStatus.ok && t_first.emit_count == 1 && t_first.closed_exec && t_first.rollback_extra == 3 && t_first.next_pos == 51;
+
+    t_last := q4_spec_exec_truncate(50, 2, true, 2);
+    #assert t_last.status == Q4NgramStatus.ok && t_last.emit_count == 3 && t_last.closed_exec && t_last.rollback_extra == 0 && t_last.next_pos == 53;
+
+    #assert q4ng_status_name(Q4NgramStatus.ok) == "ok" && q4ng_status_name(Q4NgramStatus.invalid) == "invalid" && q4ng_status_name(Q4NgramStatus.capacity) == "capacity";
+}
+
+#forall "q4_spec_exec_truncate never leaks tokens past close_index and preserves exact KV/GDN rollback invariant" acc: 0..<9, close_i: -1..<9 {
+    total := acc + 1;
+    p := q4_spec_exec_truncate(200, acc, true, close_i);
+    if close_i >= total {
+        #assert p.status == Q4NgramStatus.invalid;
+    } else if close_i == -1 {
+        #assert p.status == Q4NgramStatus.ok && !p.closed_exec && p.emit_count == total && p.rollback_extra == 0 && p.next_pos == 200 + total;
+    } else {
+        #assert p.status == Q4NgramStatus.ok && p.closed_exec && p.close_index == close_i;
+        #assert p.emit_count == close_i + 1;
+        #assert p.rollback_extra == total - p.emit_count;
+        #assert p.next_pos == 200 + p.emit_count;
+    }
+}
+
+#forall "q4_ngram_propose exact match invariant holds across all unique generated file-edit continuations" seed: 0..<32 {
+    keys: [3 * 128] u64;
+    refs: [3 * 128] u32;
+    ws: [32] s32;
+    empty_buf: [1] s32;
+    for i: 0..<32 { ws[i] = cast(s32) (1000 + seed * 40 + i); }
+    #assert q4_ngram_index_span(ws[..], empty_buf[0..<0], 0, 32, true, keys[..], refs[..], 128) == Q4NgramStatus.ok;
+    at := 4 + (seed % 18);
+    ctx: [5] s32;
+    for j: 0..<5 { ctx[j] = ws[at - 4 + j]; }
+    out: [6] s32;
+    p := q4_ngram_propose(ctx[..], ws[..], keys[..], refs[..], 128, 6, true, out[..]);
+    #assert p.status == Q4NgramStatus.ok && p.unique && p.from_workspace && p.matched_n == 5 && p.count == 6;
+    for k: 0..<6 {
+        #assert out[k] == ws[at + 1 + k];
+    }
+}

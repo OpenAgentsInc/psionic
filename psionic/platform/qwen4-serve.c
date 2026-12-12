@@ -26,6 +26,7 @@
 #endif
 #ifdef QWEN4_HAS_BATCH_SCHEDULER
 #include "batch-scheduler.h"
+#include "batch-coax.h"
 #endif
 
 #include <ctype.h>
@@ -803,6 +804,10 @@ typedef struct {
     Q4AtomicI64 prefix_toks_miss;
     Q4AtomicI64 spec_drafted_total;
     Q4AtomicI64 spec_accepted_total;
+    /* Per-drafter telemetry (0=off, 1=tool_scaffold, 2=ngram_ast, 3=dflash2, 4=mtp) */
+    Q4AtomicI64 spec_drafter_drafted[5];
+    Q4AtomicI64 spec_drafter_accepted[5];
+    Q4AtomicInt spec_active_k;
 } Q4PromMetrics;
 
 typedef struct {
@@ -819,6 +824,17 @@ typedef struct {
     const char           *model_id;
     const char           *backend_name;
     int                   mtp_ready;
+    int                   dflash_ready;
+    int                   drafter_mode; /* 0=auto, 1=mtp, 2=dflash2, 3=ngram, 4=off */
+    double                calib_base_ms;
+    double                calib_gamma_ms;
+    double                ema_accept_mtp;
+    double                ema_mtp_hits;
+    double                ema_mtp_trials;
+    double                ema_tau_dflash;
+    uint64_t             *ng_keys;      /* [3 * ng_cap] #authority q4_ngram_index_span table (0 VRAM) */
+    uint32_t             *ng_refs;      /* [3 * ng_cap] */
+    int                   ng_cap;
     int                   vision_ready;
     int                   max_ctx;
     int                   prefix_slots;
@@ -931,6 +947,20 @@ typedef struct {
         int        n_spans;
         PsExecSpan spans[PS_EXEC_MAX_CALLS_PER_TURN];
     } req_exec_ring[128];
+    struct {
+        uint64_t tag;
+        int      enable_xml_skip;
+        int      parallel_tool_calls;
+        char    *tools_json;
+        size_t   tools_len;
+    } req_tools_ring[128];
+    Qwen4StreamParser     slot_parsers[PS_BATCH_MAX_SLOTS];
+    int                   slot_parser_active[PS_BATCH_MAX_SLOTS];
+    char                 *slot_tools_json[PS_BATCH_MAX_SLOTS];
+    size_t                slot_tools_len[PS_BATCH_MAX_SLOTS];
+    int                   slot_xml_skip[PS_BATCH_MAX_SLOTS];
+    int                   slot_parallel_tc[PS_BATCH_MAX_SLOTS];
+    int                   slot_prompt_len[PS_BATCH_MAX_SLOTS];
 #endif
 } ServerState;
 
@@ -1007,6 +1037,73 @@ Q4_WEAK_HOOK int qwen4_vision_worker_encode_rgb(Qwen4VisionWorker *wk, const uin
 Q4_WEAK_HOOK void qwen4_session_set_ws_drafter(Qwen4Session *s, const Qwen4WorkspaceDrafter *d) {
     (void)s;
     (void)d;
+}
+
+typedef int (*Qwen4ExecCloseCheckFn)(void *ctx, int slot_idx,
+                                     const int32_t *accepted_toks, int accepted_count,
+                                     int32_t bonus_tok);
+
+Q4_WEAK_HOOK int qwen4_step_mtp_ext(Qwen4Session *s,
+                                    int32_t current_token,
+                                    int draft_k,
+                                    int drafter_mode,
+                                    const int32_t *ext_draft,
+                                    int ext_draft_len,
+                                    int ext_is_scaffold,
+                                    Qwen4ExecCloseCheckFn exec_close_cb,
+                                    void *exec_close_ctx,
+                                    const Qwen4SampleParams *sample_params,
+                                    uint64_t *rng_state,
+                                    int32_t *out_accepted_tokens,
+                                    int32_t *out_bonus_token,
+                                    int *out_drafted_k,
+                                    int *out_used_drafter) {
+    (void)ext_draft; (void)ext_draft_len; (void)ext_is_scaffold;
+    (void)exec_close_cb; (void)exec_close_ctx;
+    if (drafter_mode == 4 || drafter_mode == 3) {
+        if (qwen4_step(s, current_token, 1) != 0) return -1;
+        int32_t nxt = qwen4_sample(s, sample_params, rng_state);
+        if (nxt < 0) return -1;
+        if (out_bonus_token) *out_bonus_token = nxt;
+        if (out_drafted_k) *out_drafted_k = 0;
+        if (out_used_drafter) *out_used_drafter = 0;
+        return 0;
+    }
+    int a = qwen4_step_mtp(s, current_token, draft_k, sample_params, rng_state,
+                           out_accepted_tokens, out_bonus_token);
+    if (a >= 0) {
+        if (out_drafted_k) *out_drafted_k = draft_k;
+        if (out_used_drafter) *out_used_drafter = qwen4_session_dflash_ready(s) ? 3 : 4;
+    }
+    return a;
+}
+
+Q4_WEAK_HOOK int qwen4_step_mtp_slots(Qwen4Session **slots,
+                                      const int32_t *cur_tokens,
+                                      int n_slots,
+                                      int draft_k,
+                                      const int32_t (*ext_drafts)[8],
+                                      const int *ext_draft_lens,
+                                      Qwen4ExecCloseCheckFn exec_close_cb,
+                                      void *exec_close_ctx,
+                                      const Qwen4SampleParams *sample_params_arr,
+                                      uint64_t *rng_states,
+                                      int32_t (*out_accepted)[8],
+                                      int *out_accepted_counts,
+                                      int32_t *out_bonus_tokens,
+                                      int *out_drafted_counts,
+                                      int *out_used_ext) {
+    (void)slots; (void)cur_tokens; (void)n_slots; (void)draft_k;
+    (void)ext_drafts; (void)ext_draft_lens; (void)exec_close_cb; (void)exec_close_ctx;
+    (void)sample_params_arr; (void)rng_states; (void)out_accepted;
+    (void)out_accepted_counts; (void)out_bonus_tokens;
+    (void)out_drafted_counts; (void)out_used_ext;
+    return -1;
+}
+
+Q4_WEAK_HOOK int qwen4_calibrate_spec_roofline(Qwen4Session *s, double *out_base_ms, double *out_gamma_ms) {
+    (void)s; (void)out_base_ms; (void)out_gamma_ms;
+    return -1;
 }
 
 Q4_WEAK_HOOK void qwen4_session_set_cache_policy(Qwen4Session *s, uint64_t req_salt_id, int64_t now_ms, int64_t ttl_ms, int zdr_mode) {
@@ -1259,12 +1356,78 @@ static void q4_metrics_obs_prefix_tokens(ServerState *sv, int prompt_toks, int c
     }
 }
 
-static void q4_metrics_obs_spec(ServerState *sv, int drafted, int accepted) {
-    if (!sv || drafted <= 0) return;
+static void q4_metrics_obs_spec_drafter(ServerState *sv, int drafter_idx, int drafted, int accepted, int active_k) {
+    if (!sv) return;
+    if (active_k >= 0) q4_atomic_store_int(&sv->prom.spec_active_k, active_k);
+    if (drafted <= 0) return;
     if (accepted < 0) accepted = 0;
     if (accepted > drafted) accepted = drafted;
     q4_atomic_add_i64(&sv->prom.spec_drafted_total, (int64_t)drafted);
     q4_atomic_add_i64(&sv->prom.spec_accepted_total, (int64_t)accepted);
+    if (drafter_idx >= 1 && drafter_idx <= 4) {
+        q4_atomic_add_i64(&sv->prom.spec_drafter_drafted[drafter_idx], (int64_t)drafted);
+        q4_atomic_add_i64(&sv->prom.spec_drafter_accepted[drafter_idx], (int64_t)accepted);
+    }
+    if (drafter_idx == 4) {
+        int trials = (accepted < drafted) ? (accepted + 1) : drafted;
+        if (trials < 1) trials = 1;
+        sv->ema_mtp_hits   = 0.85 * sv->ema_mtp_hits + 0.15 * (double)accepted;
+        sv->ema_mtp_trials = 0.85 * sv->ema_mtp_trials + 0.15 * (double)trials;
+        if (sv->ema_mtp_trials > 1e-6) {
+            double est = sv->ema_mtp_hits / sv->ema_mtp_trials;
+            if (est < 0.0) est = 0.0;
+            if (est > 1.0) est = 1.0;
+            sv->ema_accept_mtp = est;
+        }
+    } else if (drafter_idx == 3) {
+        sv->ema_tau_dflash = 0.90 * sv->ema_tau_dflash + 0.10 * (1.0 + (double)accepted);
+    }
+}
+
+PSIONIC_SEC_UNUSED static void q4_metrics_obs_spec(ServerState *sv, int drafted, int accepted) {
+    q4_metrics_obs_spec_drafter(sv, (sv && sv->dflash_ready) ? 3 : 4, drafted, accepted, drafted);
+}
+
+#define Q4_NG_AUTH_CAP 16384
+
+static void q4_ng_auth_rebuild_locked(ServerState *sv) {
+    if (!sv || !sv->ng_keys || !sv->ng_refs || sv->ng_cap <= 0) return;
+    memset(sv->ng_keys, 0, (size_t)(3 * sv->ng_cap) * sizeof(uint64_t));
+    memset(sv->ng_refs, 0, (size_t)(3 * sv->ng_cap) * sizeof(uint32_t));
+    coax_v_u64 vk = { sv->ng_keys, (int64_t)(3 * sv->ng_cap) };
+    coax_v_u32 vr = { sv->ng_refs, (int64_t)(3 * sv->ng_cap) };
+    coax_rv_s32 vws = { sv->ws_drafter.ws_tokens, (int64_t)sv->ws_drafter.ws_len };
+    coax_rv_s32 vse = { sv->ws_drafter.session_tokens, (int64_t)sv->ws_drafter.session_len };
+    if (sv->ws_drafter.ws_tokens && sv->ws_drafter.ws_len > 3) {
+        (void)q4_ngram_index_span(vws, vse, 0, sv->ws_drafter.ws_len, true, vk, vr, sv->ng_cap);
+    }
+    if (sv->ws_drafter.session_tokens && sv->ws_drafter.session_len > 3) {
+        (void)q4_ngram_index_span(vse, vws, 0, sv->ws_drafter.session_len, false, vk, vr, sv->ng_cap);
+    }
+}
+
+static int q4_ng_auth_propose_locked(const ServerState *sv,
+                                     const int32_t *ctx_tokens,
+                                     int n_ctx,
+                                     int max_k,
+                                     int32_t *out_draft,
+                                     int *out_unique) {
+    if (out_unique) *out_unique = 0;
+    if (!sv || !sv->ng_keys || !sv->ng_refs || sv->ng_cap <= 0 || !ctx_tokens || n_ctx < 3 || !out_draft || max_k < 1) {
+        return 0;
+    }
+    if (max_k > 8) max_k = 8;
+    coax_rv_s32 vctx = { ctx_tokens, (int64_t)n_ctx };
+    coax_rv_s32 vws  = { sv->ws_drafter.ws_tokens, (int64_t)sv->ws_drafter.ws_len };
+    coax_rv_u64 vk   = { sv->ng_keys, (int64_t)(3 * sv->ng_cap) };
+    coax_rv_u32 vr   = { sv->ng_refs, (int64_t)(3 * sv->ng_cap) };
+    coax_v_s32  vout = { out_draft, (int64_t)max_k };
+    coax_t_Q4NgramProposal prop = q4_ngram_propose(vctx, vws, vk, vr, sv->ng_cap, max_k, true, vout);
+    if (prop.status == COAX_Q4NgramStatus_ok && prop.count > 0) {
+        if (out_unique) *out_unique = prop.unique ? 1 : 0;
+        return (int)prop.count;
+    }
+    return 0;
 }
 
 static void q4_refresh_pool_snaps_locked(ServerState *sv) {
@@ -2902,6 +3065,15 @@ static void handle_metrics(ServerState *sv, int fd, const char *hdr, size_t hdr_
     int64_t drafted = q4_atomic_load_i64(&sv->prom.spec_drafted_total);
     int64_t accepted = q4_atomic_load_i64(&sv->prom.spec_accepted_total);
     double spec_rate = drafted > 0 ? ((double)accepted / (double)drafted) : 0.0;
+    static const char *const k_dr_lbl[4] = { "tool_scaffold", "ngram_ast", "dflash2", "mtp" };
+    int64_t dr_drafted[4], dr_accepted[4];
+    double dr_rate[4];
+    for (int di = 0; di < 4; di++) {
+        dr_drafted[di]  = q4_atomic_load_i64(&sv->prom.spec_drafter_drafted[di + 1]);
+        dr_accepted[di] = q4_atomic_load_i64(&sv->prom.spec_drafter_accepted[di + 1]);
+        dr_rate[di]     = dr_drafted[di] > 0 ? ((double)dr_accepted[di] / (double)dr_drafted[di]) : 0.0;
+    }
+    int active_spec_k = q4_atomic_load_int(&sv->prom.spec_active_k);
 
     int64_t alloc_bytes = q4_atomic_load_i64(&sv->allocated_mb) * 1024LL * 1024LL;
     int64_t g1_bytes = q4_atomic_load_i64(&sv->g1_used_bytes_snap);
@@ -2956,6 +3128,25 @@ static void handle_metrics(ServerState *sv, int fd, const char *hdr, size_t hdr_
              "# HELP psionic_spec_accept_rate Speculative decoding draft token acceptance ratio.\n"
              "# TYPE psionic_spec_accept_rate gauge\n"
              "psionic_spec_accept_rate %.6f\n"
+             "psionic_spec_accept_rate{drafter=\"%s\"} %.6f\n"
+             "psionic_spec_accept_rate{drafter=\"%s\"} %.6f\n"
+             "psionic_spec_accept_rate{drafter=\"%s\"} %.6f\n"
+             "psionic_spec_accept_rate{drafter=\"%s\"} %.6f\n"
+             "# HELP psionic_spec_drafted_total Total speculative draft tokens proposed by drafter.\n"
+             "# TYPE psionic_spec_drafted_total counter\n"
+             "psionic_spec_drafted_total{drafter=\"%s\"} %" PRId64 "\n"
+             "psionic_spec_drafted_total{drafter=\"%s\"} %" PRId64 "\n"
+             "psionic_spec_drafted_total{drafter=\"%s\"} %" PRId64 "\n"
+             "psionic_spec_drafted_total{drafter=\"%s\"} %" PRId64 "\n"
+             "# HELP psionic_spec_accepted_total Total speculative draft tokens accepted by drafter.\n"
+             "# TYPE psionic_spec_accepted_total counter\n"
+             "psionic_spec_accepted_total{drafter=\"%s\"} %" PRId64 "\n"
+             "psionic_spec_accepted_total{drafter=\"%s\"} %" PRId64 "\n"
+             "psionic_spec_accepted_total{drafter=\"%s\"} %" PRId64 "\n"
+             "psionic_spec_accepted_total{drafter=\"%s\"} %" PRId64 "\n"
+             "# HELP psionic_spec_active_k Active speculation draft length K selected by K(C, accept_rate) controller.\n"
+             "# TYPE psionic_spec_active_k gauge\n"
+             "psionic_spec_active_k %d\n"
              "# HELP psionic_accelerator_mem_used_bytes Accelerator device memory allocated in bytes.\n"
              "# TYPE psionic_accelerator_mem_used_bytes gauge\n"
              "psionic_accelerator_mem_used_bytes %" PRId64 "\n"
@@ -2988,6 +3179,10 @@ static void handle_metrics(ServerState *sv, int fd, const char *hdr, size_t hdr_
              q_reqs,
              pf_chunk,
              spec_rate,
+             k_dr_lbl[0], dr_rate[0], k_dr_lbl[1], dr_rate[1], k_dr_lbl[2], dr_rate[2], k_dr_lbl[3], dr_rate[3],
+             k_dr_lbl[0], dr_drafted[0], k_dr_lbl[1], dr_drafted[1], k_dr_lbl[2], dr_drafted[2], k_dr_lbl[3], dr_drafted[3],
+             k_dr_lbl[0], dr_accepted[0], k_dr_lbl[1], dr_accepted[1], k_dr_lbl[2], dr_accepted[2], k_dr_lbl[3], dr_accepted[3],
+             active_spec_k,
              alloc_bytes,
              g1_bytes,
              g2_bytes,
@@ -3672,6 +3867,200 @@ static int plan_xml_skip_tokens(const Qwen4StreamParser *sp,
     return total_add;
 }
 
+/* Unified deterministic scaffolding planner (IE-11 + OO-12):
+   1. Qwen4 XML <tool_call><function=...> via plan_xml_skip_tokens (#authority q4_xml_skip_plan)
+   2. JSON <tool_call>\n{"name":"...","arguments":{"...": via #authority q4_json_tool_skip_plan
+   3. Deterministic <exec_call name="..."></exec_call> via #authority q4_exec_xml_skip_plan */
+static int q4_plan_unified_scaffold_tokens(const Qwen4StreamParser *sp,
+                                           const Qwen4Tokenizer *tok,
+                                           const char *tools_json,
+                                           size_t tools_len,
+                                           int parallel_tool_calls,
+                                           int exec_vm_en,
+                                           const int32_t *gen_ids,
+                                           int n_gen,
+                                           int32_t *out_inj,
+                                           int max_inj) {
+    if (!sp || !tok || !out_inj || max_inj <= 0 || sp->utf8.pending_len != 0) return 0;
+    if (tools_json && tools_len > 0 && sp->phase == 3) {
+        int n_xml = plan_xml_skip_tokens(sp, tok, tools_json, tools_len,
+                                         parallel_tool_calls, gen_ids, n_gen,
+                                         out_inj, max_inj);
+        if (n_xml > 0) return n_xml;
+
+        size_t jcap = (tools_len + sp->acc_len) / 2u + 256u;
+        coax_t_JvNode *jnodes = (coax_t_JvNode *)malloc(jcap * sizeof(coax_t_JvNode));
+        if (jnodes) {
+            coax_string c_acc = { sp->acc ? sp->acc : "", (int64_t)sp->acc_len };
+            coax_string c_tools = { tools_json, (int64_t)tools_len };
+            coax_v_t_JvNode vjn = { jnodes, (int64_t)jcap };
+            uint8_t plan_buf[512];
+            coax_v_u8 vout = { plan_buf, (int64_t)sizeof(plan_buf) };
+            int64_t jlen = q4_json_tool_skip_plan(c_acc, c_tools, vjn, vout);
+            free(jnodes);
+            if (jlen > 0 && (size_t)jlen <= sizeof(plan_buf)) {
+                size_t n_sub = 0;
+                int32_t *sub = NULL;
+                if (qwen4_tokenize_segment_alloc(tok, (const char *)plan_buf, (size_t)jlen, 0, &sub, &n_sub) == QWEN4_OK &&
+                    sub && n_sub > 0 && (int)n_sub <= max_inj) {
+                    memcpy(out_inj, sub, n_sub * sizeof(int32_t));
+                    free(sub);
+                    return (int)n_sub;
+                }
+                free(sub);
+            }
+        }
+    }
+    if (exec_vm_en && sp->acc && sp->acc_len > 0) {
+        coax_string c_acc = { sp->acc, (int64_t)sp->acc_len };
+        uint8_t plan_buf[128];
+        coax_v_u8 vout = { plan_buf, (int64_t)sizeof(plan_buf) };
+        int64_t elen = q4_exec_xml_skip_plan(c_acc, vout);
+        if (elen > 0 && (size_t)elen <= sizeof(plan_buf)) {
+            size_t n_sub = 0;
+            int32_t *sub = NULL;
+            if (qwen4_tokenize_segment_alloc(tok, (const char *)plan_buf, (size_t)elen, 0, &sub, &n_sub) == QWEN4_OK &&
+                sub && n_sub > 0 && (int)n_sub <= max_inj) {
+                memcpy(out_inj, sub, n_sub * sizeof(int32_t));
+                free(sub);
+                return (int)n_sub;
+            }
+            free(sub);
+        }
+    }
+    return 0;
+}
+
+/* Optional per-request `speculation_corpus_hints` (JSON string or array of strings):
+   tokenizes into the zero-VRAM workspace AST/N-gram buffer under sv->mu and rebuilds
+   the #authority 3-tier rolling-hash table in < 1 ms (zero GPU VRAM). */
+static void q4_ingest_spec_corpus_hints_locked(ServerState *sv, const char *body, const char *end) {
+    if (!sv || !sv->sess || !body || !end || sv->zdr_mode) return;
+    const char *h0 = NULL, *h1 = NULL;
+    if (!js_obj_get(body, end, "speculation_corpus_hints", &h0, &h1) || !h0 || h1 <= h0) return;
+    const Qwen4Tokenizer *tok = qwen4_session_tokenizer(sv->sess);
+    if (!tok) return;
+    const char *p = js_skip_ws(h0, h1);
+    int ingested = 0;
+    int budget_toks = 16384;
+    if (p < h1 && *p == '"') {
+        const char *s_end = js_skip_string(p, h1);
+        size_t slen = 0;
+        char *sval = (s_end > p + 1) ? js_unescape_string(p, s_end, &slen) : NULL;
+        if (sval && slen > 0) {
+            int32_t *ids = NULL;
+            size_t n_ids = 0;
+            if (qwen4_tokenize_segment_alloc(tok, sval, slen, 0, &ids, &n_ids) == QWEN4_OK && ids && n_ids > 0) {
+                int take = ((int)n_ids > budget_toks) ? budget_toks : (int)n_ids;
+                qwen4_ws_drafter_ingest_workspace_tokens(&sv->ws_drafter, ids, take);
+                ingested = 1;
+            }
+            free(ids);
+        }
+        free(sval);
+    } else if (p < h1 && *p == '[') {
+        p++;
+        while (p < h1 && budget_toks > 0) {
+            p = js_skip_ws(p, h1);
+            if (p >= h1 || *p == ']') break;
+            if (*p == ',') { p++; continue; }
+            const char *v_end = js_skip_value(p, h1);
+            if (!v_end || v_end <= p) break;
+            if (*p == '"') {
+                size_t slen = 0;
+                char *sval = js_unescape_string(p, v_end, &slen);
+                if (sval && slen > 0) {
+                    int32_t *ids = NULL;
+                    size_t n_ids = 0;
+                    if (qwen4_tokenize_segment_alloc(tok, sval, slen, 0, &ids, &n_ids) == QWEN4_OK && ids && n_ids > 0) {
+                        int take = ((int)n_ids > budget_toks) ? budget_toks : (int)n_ids;
+                        qwen4_ws_drafter_ingest_workspace_tokens(&sv->ws_drafter, ids, take);
+                        budget_toks -= take;
+                        ingested = 1;
+                    }
+                    free(ids);
+                }
+                free(sval);
+            } else if (*p == '{') {
+                char *txt = js_get_str_alloc(p, v_end, "content");
+                if (!txt) txt = js_get_str_alloc(p, v_end, "text");
+                if (txt && txt[0]) {
+                    int32_t *ids = NULL;
+                    size_t n_ids = 0;
+                    if (qwen4_tokenize_segment_alloc(tok, txt, strlen(txt), 0, &ids, &n_ids) == QWEN4_OK && ids && n_ids > 0) {
+                        int take = ((int)n_ids > budget_toks) ? budget_toks : (int)n_ids;
+                        qwen4_ws_drafter_ingest_workspace_tokens(&sv->ws_drafter, ids, take);
+                        budget_toks -= take;
+                        ingested = 1;
+                    }
+                    free(ids);
+                }
+                free(txt);
+            }
+            p = v_end;
+        }
+    }
+    if (ingested) {
+        q4_ng_auth_rebuild_locked(sv);
+    }
+}
+
+typedef struct {
+    const Qwen4Tokenizer *tok;
+    PsExecSlotCtx *const *exec_ctxs;
+    int                   n_slots;
+} Q4ExecCloseCbCtx;
+
+/* Non-mutating lookahead check for lossless </exec_call> truncation inside speculative verify.
+   Returns first index i in [0, accepted_count) that closes </exec_call>, or -1 if none. */
+static int q4_exec_spec_close_check(void *vctx, int slot_idx,
+                                    const int32_t *accepted_toks, int accepted_count,
+                                    int32_t bonus_tok) {
+    (void)bonus_tok;
+    const Q4ExecCloseCbCtx *c = (const Q4ExecCloseCbCtx *)vctx;
+    if (!c || !c->tok || !c->exec_ctxs || slot_idx < 0 || slot_idx >= c->n_slots) return -1;
+    const PsExecSlotCtx *ec = c->exec_ctxs[slot_idx];
+    if (!ec || !ec->policy.enable_exec_vm || !accepted_toks || accepted_count <= 0) return -1;
+    PsExecSlotCtx *snap = (PsExecSlotCtx *)malloc(sizeof(*snap));
+    if (!snap) return -1;
+    snap->policy      = ec->policy;
+    snap->scanner     = ec->scanner;
+    snap->slot_status = ec->slot_status;
+    snap->slot_id     = ec->slot_id;
+    snap->req_id      = ec->req_id;
+    snap->job_gen     = ec->job_gen;
+    snap->call_len    = ec->call_len;
+    if (ec->call_len > 0 && ec->call_len <= PS_EXEC_HARD_CALL_BYTES) {
+        memcpy(snap->call_buf, ec->call_buf, ec->call_len);
+    }
+    snap->call_buf[snap->call_len < PS_EXEC_HARD_CALL_BYTES ? snap->call_len : PS_EXEC_HARD_CALL_BYTES] = '\0';
+    int found = -1;
+    for (int i = 0; i < accepted_count; i++) {
+        PsExecScanEvent ev = q4_exec_feed_token(c->tok, snap, accepted_toks[i]);
+        if (q4_exec_event_triggers_vm(ev)) {
+            found = i;
+            break;
+        }
+    }
+    free(snap);
+    return found;
+}
+
+#ifdef QWEN4_HAS_BATCH_SCHEDULER
+static void q4_slot_free_parser_and_tools(ServerState *sv, int sl) {
+    if (!sv || sl < 0 || sl >= PS_BATCH_MAX_SLOTS) return;
+    if (sv->slot_parser_active[sl]) {
+        qwen4_stream_parser_free(&sv->slot_parsers[sl]);
+        sv->slot_parser_active[sl] = 0;
+    }
+    free(sv->slot_tools_json[sl]);
+    sv->slot_tools_json[sl] = NULL;
+    sv->slot_tools_len[sl] = 0;
+    sv->slot_xml_skip[sl] = 0;
+    sv->slot_parallel_tc[sl] = 0;
+}
+#endif
+
 static void record_parsed_delta(const Qwen4ParseDelta *d, int phase, uint64_t seq, int base_tool_idx,
                                 int *io_reasoning_toks, Buf *full_reason, Buf *full_content, Buf *full_tools) {
     if (d->reasoning_len > 0 || phase == 1) (*io_reasoning_toks)++;
@@ -3783,6 +4172,7 @@ static void q4_reclaim_aborted_slot(ServerState *sv, int sl, int64_t ttl_ms) {
         ps_exec_slot_reset(sv->slot_exec_ctx[sl]);
     }
     sv->slot_exec_emitted[sl] = 0;
+    q4_slot_free_parser_and_tools(sv, sl);
     q4_reset_slot_session(sv, ss);
     if (sv->zdr_mode && sv->slot_tokens[sl] && sv->slot_tokens_len[sl] > 0) {
         psionic_secure_zero(sv->slot_tokens[sl], (size_t)sv->slot_tokens_len[sl] * sizeof(int32_t));
@@ -3980,87 +4370,375 @@ static void q4_batch_worker_step(ServerState *sv) {
     }
 
     if (n_dec > 0) {
-        int32_t ng_drafts[PS_BATCH_SPEC_MAX_K];
-        double ng_conf = 0.0;
-        int ng_k = (n_dec == 1) ? ps_batch_propose_ngram(sv->batch_sched, dec_items[0]->req_id, 4, ng_drafts, &ng_conf) : 0;
-        PsSpecChoice sc = ps_batch_spec_choose(sv->batch_sched, n_dec, ng_k, ng_conf);
-        q4_atomic_store_int(&sv->last_spec_source, (int)sc.source);
-        q4_atomic_store_int(&sv->last_spec_k, sc.k);
+        /* Wave R4-L1: #authority batch-adaptive GPU speculation controller (IE-10 / IE-11).
+           Priority: tool/exec scaffold -> N-gram/AST -> DFlash2 (C=1) -> multi-slot MTP (C=1..4) -> K=0 dense. */
+        int ran_spec = 0;
+        int can_spec_batch = (sv->drafter_mode != 4 && sv->default_draft_k > 0 && n_dec >= 1 && n_dec <= 4);
+        Qwen4SampleParams sp_arr[4];
+        uint64_t rng_arr[4];
+        int32_t ext_drafts[4][8];
+        int ext_lens[4];
+        int ext_is_scaf[4];
+        PsExecSlotCtx *exec_ptrs[4];
+        double max_temp = 0.0;
+        int any_dflash = 0;
+        int all_mtp = 1;
+        int min_scaf_k = 8;
+        int min_ng_k = 8;
+        int all_ng_unique = 1;
+        int any_scaf = 0;
+        int any_ng = 0;
 
-        int ran_mtp = 0;
-        int slot0_exec_vm = (sv->slot_exec_ctx[dec_items[0]->slot] &&
-                             sv->slot_exec_ctx[dec_items[0]->slot]->policy.enable_exec_vm) ? 1 : 0;
-        if (n_dec == 1 && !slot0_exec_vm && sv->mtp_ready && sv->default_draft_k > 0 &&
-            qwen4_session_mtp_ready(dec_sess[0])) {
-            PsBatchWorkItem *it = dec_items[0];
-            uintptr_t uflags = (uintptr_t)it->user_ctx;
-            int suppress_tc = (uflags & 2u) ? 1 : 0;
-            float s_temp = 0.0f, s_topp = 1.0f, s_minp = 0.0f, s_rep = 1.0f, s_pres = 0.0f;
-            int s_topk = 0;
-            uint64_t s_rng = 0;
-            if (!suppress_tc &&
-                ps_batch_get_sample_cfg(sv->batch_sched, it->req_id,
-                                        &s_temp, &s_topp, &s_topk, &s_minp, &s_rep, &s_pres, &s_rng) &&
-                s_minp <= 0.0f && (s_rep == 1.0f || s_rep <= 0.0f) && s_pres == 0.0f) {
-                Qwen4SampleParams sp;
-                memset(&sp, 0, sizeof(sp));
-                sp.temperature = s_temp;
-                sp.top_p = s_topp;
-                sp.top_k = (s_temp > 0.0f && s_topk <= 0) ? 64 : s_topk;
-                int dk = sv->default_draft_k;
-                if (dk > PS_BATCH_SPEC_MAX_K) dk = PS_BATCH_SPEC_MAX_K;
-                int32_t acc_toks[PS_BATCH_SPEC_MAX_K];
-                int32_t bonus_tok = QWEN4_TOK_IM_END;
-                int64_t t_ns0 = ps_batch_now_ns();
-                int acc = qwen4_step_mtp(dec_sess[0], dec_toks[0], dk, &sp, &s_rng, acc_toks, &bonus_tok);
-                dec_elapsed_ns = ps_batch_now_ns() - t_ns0;
-                double step_ms = (double)dec_elapsed_ns * 1e-6;
-                ran_mtp = 1;
-                if (acc < 0) {
-                    q4_reset_slot_session(sv, dec_sess[0]);
-                    sv->slot_req_ids[it->slot] = 0;
-                    ps_batch_fail_request(sv->batch_sched, it->req_id);
+        if (can_spec_batch) {
+            for (int j = 0; j < n_dec; j++) {
+                PsBatchWorkItem *it = dec_items[j];
+                int sl = it->slot;
+                uintptr_t uflags = (uintptr_t)it->user_ctx;
+                int suppress_tc = (uflags & 2u) ? 1 : 0;
+                float s_temp = 0.0f, s_topp = 1.0f, s_minp = 0.0f, s_rep = 1.0f, s_pres = 0.0f;
+                int s_topk = 0;
+                uint64_t s_rng = 0;
+                if (suppress_tc ||
+                    !ps_batch_get_sample_cfg(sv->batch_sched, it->req_id,
+                                             &s_temp, &s_topp, &s_topk, &s_minp, &s_rep, &s_pres, &s_rng) ||
+                    s_minp > 0.0f || (s_rep != 1.0f && s_rep > 0.0f) || s_pres != 0.0f) {
+                    can_spec_batch = 0;
+                    break;
+                }
+                memset(&sp_arr[j], 0, sizeof(sp_arr[j]));
+                sp_arr[j].temperature = s_temp;
+                sp_arr[j].top_p = s_topp;
+                sp_arr[j].top_k = (s_temp > 0.0f && s_topk <= 0) ? 64 : s_topk;
+                rng_arr[j] = s_rng;
+                if ((double)s_temp > max_temp) max_temp = (double)s_temp;
+                if (qwen4_session_dflash_ready(dec_sess[j])) any_dflash = 1;
+                if (!qwen4_session_mtp_ready(dec_sess[j])) all_mtp = 0;
+                exec_ptrs[j] = sv->slot_exec_ctx[sl];
+                ext_lens[j] = 0;
+                ext_is_scaf[j] = 0;
+
+                int sk = 0;
+                int exec_en_j = (exec_ptrs[j] && exec_ptrs[j]->policy.enable_exec_vm) ? 1 : 0;
+                int p_off_j = sv->slot_prompt_len[sl];
+                if (sv->slot_parser_active[sl] && sv->slot_xml_skip[sl] &&
+                    sv->slot_tokens[sl] && sv->slot_tokens_len[sl] > p_off_j) {
+                    int max_inj = (n_dec == 1) ? 8 : 3;
+                    sk = q4_plan_unified_scaffold_tokens(&sv->slot_parsers[sl], batch_tok,
+                                                         sv->slot_tools_json[sl], sv->slot_tools_len[sl],
+                                                         sv->slot_parallel_tc[sl], exec_en_j,
+                                                         sv->slot_tokens[sl] + p_off_j,
+                                                         sv->slot_tokens_len[sl] - p_off_j,
+                                                         ext_drafts[j], max_inj);
+                }
+                if (sk > 0) {
+                    ext_lens[j] = sk;
+                    ext_is_scaf[j] = 1;
+                    any_scaf = 1;
+                    if (sk < min_scaf_k) min_scaf_k = sk;
                 } else {
-                    ps_batch_set_rng(sv->batch_sched, it->req_id, s_rng);
-                    ps_batch_spec_observe(sv->batch_sched, 1, PS_SPEC_MTP, dk, acc, step_ms, 0.0);
-                    q4_metrics_obs_spec(sv, dk, acc);
-                    q4_atomic_store_int(&sv->last_spec_source, (int)PS_SPEC_MTP);
-                    q4_atomic_store_int(&sv->last_spec_k, dk);
-                    bool finished = false;
-                    for (int m = 0; m < acc && !finished; m++) {
-                        q4_slot_append_token(sv, it->slot, acc_toks[m]);
-                        (void)ps_batch_publish_token(sv->batch_sched, it->req_id, acc_toks[m], m > 0, &finished);
+                    min_scaf_k = 0;
+                    int ng_u = 0;
+                    int max_nk = (n_dec == 1) ? 6 : 3;
+                    int nk = 0;
+                    if (sv->slot_tokens[sl] && sv->slot_tokens_len[sl] >= 3) {
+                        nk = q4_ng_auth_propose_locked(sv, sv->slot_tokens[sl], sv->slot_tokens_len[sl],
+                                                       max_nk, ext_drafts[j], &ng_u);
                     }
-                    if (!finished) {
-                        q4_slot_append_token(sv, it->slot, bonus_tok);
-                        (void)ps_batch_publish_token(sv->batch_sched, it->req_id, bonus_tok, acc > 0, &finished);
-                    }
-                    if (finished) {
-                        if (sv->slot_cache_prompt[it->slot] && sv->prefix_slots > 0 &&
-                            sv->slot_tokens[it->slot] && qwen4_session_pos(dec_sess[0]) >= 64) {
-                            int spos = qwen4_session_pos(dec_sess[0]);
-                            if (spos <= sv->slot_tokens_len[it->slot]) {
-                                q4_prefix_save_slot(sv, dec_sess[0], sv->slot_salt_ids[it->slot], ttl_ms, sv->slot_tokens[it->slot], spos);
-                            }
-                        }
-                        q4_reset_slot_session(sv, dec_sess[0]);
-                        sv->slot_req_ids[it->slot] = 0;
-                        sv->slot_tokens_len[it->slot] = 0;
+                    if (nk > 0) {
+                        ext_lens[j] = nk;
+                        any_ng = 1;
+                        if (nk < min_ng_k) min_ng_k = nk;
+                        if (!ng_u) all_ng_unique = 0;
+                    } else {
+                        min_ng_k = 0;
+                        all_ng_unique = 0;
                     }
                 }
             }
         }
 
-        if (!ran_mtp) {
+        coax_t_ScGpuPolicy gpol = sc_gpu_default_policy();
+        if (sv->default_draft_k > 0) {
+            if (sv->default_draft_k < gpol.max_k_dflash) gpol.max_k_dflash = sv->default_draft_k;
+            if (sv->default_draft_k < gpol.max_k_mtp_c1) gpol.max_k_mtp_c1 = sv->default_draft_k;
+            if (sv->default_draft_k < gpol.max_k_mtp_multi) gpol.max_k_mtp_multi = sv->default_draft_k;
+        }
+        int act_slots = 0, qd_slots = 0;
+        ps_batch_stats(sv->batch_sched, &act_slots, &qd_slots, NULL);
+        int eff_c = (act_slots > n_dec) ? act_slots : n_dec;
+        coax_t_ScGpuQuery gq;
+        memset(&gq, 0, sizeof(gq));
+        gq.concurrency       = eff_c;
+        gq.forced_mode       = (uint8_t)sv->drafter_mode;
+        gq.scaffold_k        = any_scaf ? min_scaf_k : 0;
+        gq.ngram_k           = any_ng ? min_ng_k : 0;
+        gq.ngram_unique      = (any_ng && all_ng_unique) ? true : false;
+        gq.dflash_loaded     = (can_spec_batch && n_dec == 1 && any_dflash) ? true : false;
+        gq.mtp_loaded        = (can_spec_batch && all_mtp) ? true : false;
+        gq.ema_tau_dflash    = (sv->ema_tau_dflash > 0.0) ? sv->ema_tau_dflash : 4.5;
+        gq.ema_accept_mtp    = (sv->ema_accept_mtp > 0.0) ? sv->ema_accept_mtp : 0.72;
+        gq.temperature       = max_temp;
+        gq.base_decode_ms    = (sv->calib_base_ms > 0.05) ? sv->calib_base_ms : 11.0;
+        gq.verify_per_tok_ms = (sv->calib_gamma_ms >= 0.0) ? sv->calib_gamma_ms : 0.70;
+        gq.dflash_draft_ms   = 1.20;
+        gq.mtp_draft_ms      = 0.55;
+        coax_t_ScGpuDecision gdec = sc_gpu_select(gpol, gq);
+
+        if (!can_spec_batch || gdec.status != COAX_ScStatus_ok ||
+            gdec.drafter == COAX_ScGpuDrafter_off || gdec.k <= 0) {
+            q4_metrics_obs_spec_drafter(sv, 0, 0, 0, 0);
+            q4_atomic_store_int(&sv->last_spec_source, (int)PS_SPEC_NONE);
+            q4_atomic_store_int(&sv->last_spec_k, 0);
+        } else if (n_dec == 1) {
+            PsBatchWorkItem *it = dec_items[0];
+            int sl = it->slot;
+            uintptr_t uflags = (uintptr_t)it->user_ctx;
+            uint64_t rtag = (uint64_t)(uflags >> 4);
+            int dk = (int)gdec.k;
+            if (dk > 8) dk = 8;
+            const int32_t *use_ext = NULL;
+            int use_ext_len = 0;
+            int use_scaf = 0;
+            int call_mode = sv->drafter_mode;
+            if (gdec.drafter == COAX_ScGpuDrafter_tool_scaffold && ext_is_scaf[0] && ext_lens[0] > 0) {
+                use_ext = ext_drafts[0];
+                use_ext_len = (ext_lens[0] < dk) ? ext_lens[0] : dk;
+                use_scaf = 1;
+            } else if (gdec.drafter == COAX_ScGpuDrafter_ngram_ast && !ext_is_scaf[0] && ext_lens[0] > 0) {
+                use_ext = ext_drafts[0];
+                use_ext_len = (ext_lens[0] < dk) ? ext_lens[0] : dk;
+                call_mode = 3;
+            } else if (gdec.drafter == COAX_ScGpuDrafter_dflash2) {
+                call_mode = 2;
+            } else if (gdec.drafter == COAX_ScGpuDrafter_mtp) {
+                call_mode = 1;
+            }
+
+            Q4ExecCloseCbCtx ecb = { batch_tok, exec_ptrs, 1 };
+            Qwen4ExecCloseCheckFn ecb_fn = (exec_ptrs[0] && exec_ptrs[0]->policy.enable_exec_vm)
+                                               ? q4_exec_spec_close_check : NULL;
+            int32_t acc_toks[8];
+            int32_t bonus_tok = QWEN4_TOK_IM_END;
+            int drafted_k = dk;
+            int used_dr = (int)gdec.drafter;
+            int64_t t_ns0 = ps_batch_now_ns();
+            int acc = qwen4_step_mtp_ext(dec_sess[0], dec_toks[0], dk, call_mode,
+                                         use_ext, use_ext_len, use_scaf,
+                                         ecb_fn, &ecb, &sp_arr[0], &rng_arr[0],
+                                         acc_toks, &bonus_tok, &drafted_k, &used_dr);
+            dec_elapsed_ns = ps_batch_now_ns() - t_ns0;
+            double step_ms = (double)dec_elapsed_ns * 1e-6;
+            ran_spec = 1;
+            if (acc < 0) {
+                if (exec_ptrs[0]) {
+                    q4_exec_sync_spans_to_ring(sv, rtag, exec_ptrs[0]);
+                    ps_exec_pool_drain_slot(sv->exec_pool, exec_ptrs[0]);
+                    ps_exec_slot_reset(exec_ptrs[0]);
+                }
+                q4_slot_free_parser_and_tools(sv, sl);
+                q4_reset_slot_session(sv, dec_sess[0]);
+                sv->slot_req_ids[sl] = 0;
+                sv->slot_tokens_len[sl] = 0;
+                sv->slot_exec_emitted[sl] = 0;
+                ps_batch_fail_request(sv->batch_sched, it->req_id);
+            } else {
+                ps_batch_set_rng(sv->batch_sched, it->req_id, rng_arr[0]);
+                PsSpecSource psrc = (used_dr == 3) ? PS_SPEC_DFLASH2
+                                  : (used_dr == 2 || used_dr == 1) ? PS_SPEC_NGRAM_LOOKUP
+                                  : PS_SPEC_MTP;
+                ps_batch_spec_observe(sv->batch_sched, 1, psrc, drafted_k, acc, step_ms, 0.0);
+                q4_atomic_store_int(&sv->last_spec_source, (int)psrc);
+                q4_atomic_store_int(&sv->last_spec_k, drafted_k);
+
+                bool finished = false;
+                int triggered_vm = 0;
+                char perr_s[128] = {0};
+                for (int m = 0; m < acc && !finished; m++) {
+                    q4_slot_append_token(sv, sl, acc_toks[m]);
+                    sv->slot_exec_emitted[sl]++;
+                    if (sv->slot_parser_active[sl]) {
+                        Qwen4ParseDelta pd = {0};
+                        qwen4_stream_parser_push_token(&sv->slot_parsers[sl], batch_tok, acc_toks[m], &pd, perr_s, sizeof(perr_s));
+                    }
+                    if (exec_ptrs[0] && exec_ptrs[0]->policy.enable_exec_vm) {
+                        PsExecScanEvent evm = q4_exec_feed_token(batch_tok, exec_ptrs[0], acc_toks[m]);
+                        (void)ps_batch_publish_token(sv->batch_sched, it->req_id, acc_toks[m], m > 0, &finished);
+                        if (!finished && q4_exec_event_triggers_vm(evm)) {
+                            (void)ps_exec_pool_submit(sv->exec_pool, exec_ptrs[0], acc_toks[m], sv->slot_exec_emitted[sl],
+                                                      q4_exec_forced_trap_for_event(evm));
+                            triggered_vm = 1;
+                            break;
+                        }
+                    } else {
+                        (void)ps_batch_publish_token(sv->batch_sched, it->req_id, acc_toks[m], m > 0, &finished);
+                    }
+                }
+                if (!finished && !triggered_vm) {
+                    q4_slot_append_token(sv, sl, bonus_tok);
+                    sv->slot_exec_emitted[sl]++;
+                    if (sv->slot_parser_active[sl]) {
+                        Qwen4ParseDelta pd = {0};
+                        qwen4_stream_parser_push_token(&sv->slot_parsers[sl], batch_tok, bonus_tok, &pd, perr_s, sizeof(perr_s));
+                    }
+                    PsExecScanEvent evb = (exec_ptrs[0] && exec_ptrs[0]->policy.enable_exec_vm)
+                                              ? q4_exec_feed_token(batch_tok, exec_ptrs[0], bonus_tok)
+                                              : PS_EXEC_EV_NONE;
+                    (void)ps_batch_publish_token(sv->batch_sched, it->req_id, bonus_tok, acc > 0, &finished);
+                    if (!finished && exec_ptrs[0] && exec_ptrs[0]->policy.enable_exec_vm && q4_exec_event_triggers_vm(evb)) {
+                        (void)ps_exec_pool_submit(sv->exec_pool, exec_ptrs[0], bonus_tok, sv->slot_exec_emitted[sl],
+                                                  q4_exec_forced_trap_for_event(evb));
+                    }
+                }
+                /* Record metrics; skip penalizing ema_tau_dflash on EOS-truncated final step */
+                if (finished && used_dr == 3 && acc < drafted_k) {
+                    double prev_tau = sv->ema_tau_dflash;
+                    q4_metrics_obs_spec_drafter(sv, used_dr, drafted_k, acc, drafted_k);
+                    sv->ema_tau_dflash = prev_tau;
+                } else {
+                    q4_metrics_obs_spec_drafter(sv, used_dr, drafted_k, acc, drafted_k);
+                }
+                if (finished) {
+                    if (exec_ptrs[0]) {
+                        q4_exec_sync_spans_to_ring(sv, rtag, exec_ptrs[0]);
+                        ps_exec_pool_drain_slot(sv->exec_pool, exec_ptrs[0]);
+                        ps_exec_slot_reset(exec_ptrs[0]);
+                    }
+                    if (sv->slot_cache_prompt[sl] && sv->prefix_slots > 0 &&
+                        sv->slot_tokens[sl] && qwen4_session_pos(dec_sess[0]) >= 64) {
+                        int spos = qwen4_session_pos(dec_sess[0]);
+                        if (spos <= sv->slot_tokens_len[sl]) {
+                            q4_prefix_save_slot(sv, dec_sess[0], sv->slot_salt_ids[sl], ttl_ms, sv->slot_tokens[sl], spos);
+                        }
+                    }
+                    q4_slot_free_parser_and_tools(sv, sl);
+                    q4_reset_slot_session(sv, dec_sess[0]);
+                    sv->slot_req_ids[sl] = 0;
+                    sv->slot_tokens_len[sl] = 0;
+                    sv->slot_exec_emitted[sl] = 0;
+                }
+            }
+        } else if (n_dec >= 2 && n_dec <= 4) {
+            int dk = (int)gdec.k;
+            if (dk > 3) dk = 3;
+            int has_any_exec = 0;
+            for (int j = 0; j < n_dec; j++) {
+                if (exec_ptrs[j] && exec_ptrs[j]->policy.enable_exec_vm) has_any_exec = 1;
+                if (gdec.drafter == COAX_ScGpuDrafter_mtp) {
+                    ext_lens[j] = 0;
+                } else if (ext_lens[j] > dk) {
+                    ext_lens[j] = dk;
+                }
+            }
+            Q4ExecCloseCbCtx ecb = { batch_tok, exec_ptrs, n_dec };
+            Qwen4ExecCloseCheckFn ecb_fn = has_any_exec ? q4_exec_spec_close_check : NULL;
+            int32_t out_acc[4][8];
+            int out_acc_cnt[4] = {0, 0, 0, 0};
+            int32_t out_bonus[4] = {0, 0, 0, 0};
+            int out_dk[4] = {0, 0, 0, 0};
+            int out_ext[4] = {0, 0, 0, 0};
+            int64_t t_ns0 = ps_batch_now_ns();
+            int mrc = qwen4_step_mtp_slots(dec_sess, dec_toks, n_dec, dk,
+                                           (const int32_t (*)[8])ext_drafts, ext_lens,
+                                           ecb_fn, &ecb, sp_arr, rng_arr,
+                                           out_acc, out_acc_cnt, out_bonus, out_dk, out_ext);
+            dec_elapsed_ns = ps_batch_now_ns() - t_ns0;
+            if (mrc == 0) {
+                ran_spec = 1;
+                double step_ms = (double)dec_elapsed_ns * 1e-6;
+                int sum_dk = 0, sum_acc = 0;
+                char perr_s[128] = {0};
+                for (int j = 0; j < n_dec; j++) {
+                    PsBatchWorkItem *it = dec_items[j];
+                    int sl = it->slot;
+                    uintptr_t uflags = (uintptr_t)it->user_ctx;
+                    uint64_t rtag = (uint64_t)(uflags >> 4);
+                    int acc_j = out_acc_cnt[j];
+                    int dk_j = out_dk[j] > 0 ? out_dk[j] : dk;
+                    sum_dk += dk_j;
+                    sum_acc += acc_j;
+                    int dr_j = out_ext[j] ? (ext_is_scaf[j] ? 1 : 2) : 4;
+                    q4_metrics_obs_spec_drafter(sv, dr_j, dk_j, acc_j, dk);
+                    ps_batch_set_rng(sv->batch_sched, it->req_id, rng_arr[j]);
+
+                    bool finished = false;
+                    int triggered_vm = 0;
+                    for (int m = 0; m < acc_j && !finished; m++) {
+                        q4_slot_append_token(sv, sl, out_acc[j][m]);
+                        sv->slot_exec_emitted[sl]++;
+                        if (sv->slot_parser_active[sl]) {
+                            Qwen4ParseDelta pd = {0};
+                            qwen4_stream_parser_push_token(&sv->slot_parsers[sl], batch_tok, out_acc[j][m], &pd, perr_s, sizeof(perr_s));
+                        }
+                        if (exec_ptrs[j] && exec_ptrs[j]->policy.enable_exec_vm) {
+                            PsExecScanEvent evm = q4_exec_feed_token(batch_tok, exec_ptrs[j], out_acc[j][m]);
+                            (void)ps_batch_publish_token(sv->batch_sched, it->req_id, out_acc[j][m], m > 0, &finished);
+                            if (!finished && q4_exec_event_triggers_vm(evm)) {
+                                (void)ps_exec_pool_submit(sv->exec_pool, exec_ptrs[j], out_acc[j][m], sv->slot_exec_emitted[sl],
+                                                          q4_exec_forced_trap_for_event(evm));
+                                triggered_vm = 1;
+                                break;
+                            }
+                        } else {
+                            (void)ps_batch_publish_token(sv->batch_sched, it->req_id, out_acc[j][m], m > 0, &finished);
+                        }
+                    }
+                    if (!finished && !triggered_vm) {
+                        q4_slot_append_token(sv, sl, out_bonus[j]);
+                        sv->slot_exec_emitted[sl]++;
+                        if (sv->slot_parser_active[sl]) {
+                            Qwen4ParseDelta pd = {0};
+                            qwen4_stream_parser_push_token(&sv->slot_parsers[sl], batch_tok, out_bonus[j], &pd, perr_s, sizeof(perr_s));
+                        }
+                        PsExecScanEvent evb = (exec_ptrs[j] && exec_ptrs[j]->policy.enable_exec_vm)
+                                                  ? q4_exec_feed_token(batch_tok, exec_ptrs[j], out_bonus[j])
+                                                  : PS_EXEC_EV_NONE;
+                        (void)ps_batch_publish_token(sv->batch_sched, it->req_id, out_bonus[j], acc_j > 0, &finished);
+                        if (!finished && exec_ptrs[j] && exec_ptrs[j]->policy.enable_exec_vm && q4_exec_event_triggers_vm(evb)) {
+                            (void)ps_exec_pool_submit(sv->exec_pool, exec_ptrs[j], out_bonus[j], sv->slot_exec_emitted[sl],
+                                                      q4_exec_forced_trap_for_event(evb));
+                        }
+                    }
+                    if (finished) {
+                        if (exec_ptrs[j]) {
+                            q4_exec_sync_spans_to_ring(sv, rtag, exec_ptrs[j]);
+                            ps_exec_pool_drain_slot(sv->exec_pool, exec_ptrs[j]);
+                            ps_exec_slot_reset(exec_ptrs[j]);
+                        }
+                        if (sv->slot_cache_prompt[sl] && sv->prefix_slots > 0 &&
+                            sv->slot_tokens[sl] && qwen4_session_pos(dec_sess[j]) >= 64) {
+                            int spos = qwen4_session_pos(dec_sess[j]);
+                            if (spos <= sv->slot_tokens_len[sl]) {
+                                q4_prefix_save_slot(sv, dec_sess[j], sv->slot_salt_ids[sl], ttl_ms, sv->slot_tokens[sl], spos);
+                            }
+                        }
+                        q4_slot_free_parser_and_tools(sv, sl);
+                        q4_reset_slot_session(sv, dec_sess[j]);
+                        sv->slot_req_ids[sl] = 0;
+                        sv->slot_tokens_len[sl] = 0;
+                        sv->slot_exec_emitted[sl] = 0;
+                    }
+                }
+                int mean_acc = (n_dec > 0) ? (sum_acc / n_dec) : 0;
+                int mean_dk  = (n_dec > 0) ? (sum_dk / n_dec) : dk;
+                ps_batch_spec_observe(sv->batch_sched, n_dec, PS_SPEC_MTP, mean_dk, mean_acc, step_ms, 0.0);
+                q4_atomic_store_int(&sv->last_spec_source, (int)PS_SPEC_MTP);
+                q4_atomic_store_int(&sv->last_spec_k, dk);
+            }
+        }
+
+        if (!ran_spec) {
+            q4_metrics_obs_spec_drafter(sv, 0, 0, 0, 0);
             int64_t t_ns0 = ps_batch_now_ns();
             int drc = qwen4_step_slots(dec_sess, dec_toks, n_dec);
             dec_elapsed_ns = ps_batch_now_ns() - t_ns0;
             double step_ms = (double)dec_elapsed_ns * 1e-6;
             ps_batch_spec_observe(sv->batch_sched, n_dec, PS_SPEC_NONE, 0, 0, step_ms, 0.0);
 
+            char perr_s[128] = {0};
             for (int j = 0; j < n_dec; j++) {
                 PsBatchWorkItem *it = dec_items[j];
                 if (drc != 0) {
+                    q4_slot_free_parser_and_tools(sv, it->slot);
                     q4_reset_slot_session(sv, dec_sess[j]);
                     sv->slot_req_ids[it->slot] = 0;
                     sv->slot_tokens_len[it->slot] = 0;
@@ -4073,6 +4751,10 @@ static void q4_batch_worker_step(ServerState *sv) {
                 int32_t tok_id = q4_batch_sample_filtered(sv->batch_sched, it->req_id, dec_sess[j], suppress_tc);
                 q4_slot_append_token(sv, it->slot, tok_id);
                 sv->slot_exec_emitted[it->slot]++;
+                if (sv->slot_parser_active[it->slot]) {
+                    Qwen4ParseDelta pd = {0};
+                    qwen4_stream_parser_push_token(&sv->slot_parsers[it->slot], batch_tok, tok_id, &pd, perr_s, sizeof(perr_s));
+                }
                 PsExecSlotCtx *ec = sv->slot_exec_ctx[it->slot];
                 PsExecScanEvent ev_ec = (ec && ec->policy.enable_exec_vm)
                                             ? q4_exec_feed_token(batch_tok, ec, tok_id)
@@ -4096,6 +4778,7 @@ static void q4_batch_worker_step(ServerState *sv) {
                             q4_prefix_save_slot(sv, dec_sess[j], sv->slot_salt_ids[it->slot], ttl_ms, sv->slot_tokens[it->slot], spos);
                         }
                     }
+                    q4_slot_free_parser_and_tools(sv, it->slot);
                     q4_reset_slot_session(sv, dec_sess[j]);
                     sv->slot_req_ids[it->slot] = 0;
                     sv->slot_tokens_len[it->slot] = 0;
@@ -4160,7 +4843,27 @@ static void q4_batch_worker_step(ServerState *sv) {
                 ps_exec_slot_init(sv->slot_exec_ctx[sl], sl, it->req_id, &epol);
             }
             sv->slot_exec_emitted[sl] = 0;
+            q4_slot_free_parser_and_tools(sv, sl);
+            if (rtag != 0 && sv->req_tools_ring[rtag & 127u].tag == rtag) {
+                sv->slot_xml_skip[sl] = sv->req_tools_ring[rtag & 127u].enable_xml_skip;
+                sv->slot_parallel_tc[sl] = sv->req_tools_ring[rtag & 127u].parallel_tool_calls;
+                size_t tlen_r = sv->req_tools_ring[rtag & 127u].tools_len;
+                const char *tptr_r = sv->req_tools_ring[rtag & 127u].tools_json;
+                if (tptr_r && tlen_r > 0) {
+                    sv->slot_tools_json[sl] = (char *)malloc(tlen_r + 1u);
+                    if (sv->slot_tools_json[sl]) {
+                        memcpy(sv->slot_tools_json[sl], tptr_r, tlen_r);
+                        sv->slot_tools_json[sl][tlen_r] = '\0';
+                        sv->slot_tools_len[sl] = tlen_r;
+                    }
+                }
+                int pm_sl = suppress_tc ? QWEN4_PARSE_NO_TOOLS : 0;
+                qwen4_stream_parser_init(&sv->slot_parsers[sl], pm_sl,
+                                         sv->slot_tools_json[sl], sv->slot_tools_len[sl]);
+                sv->slot_parser_active[sl] = 1;
+            }
             sv->slot_req_ids[sl] = it->req_id;
+            sv->slot_prompt_len[sl] = it->prompt_len;
             sv->slot_salt_ids[sl] = it->salt_id;
             sv->slot_cache_prompt[sl] = cache_prompt;
             q4_slot_ensure_tokens(sv, sl, it->prompt_ptr, it->prompt_len, it->max_tokens);
@@ -4258,6 +4961,11 @@ static void q4_batch_worker_step(ServerState *sv) {
         uintptr_t uflags = (uintptr_t)it->user_ctx;
         uint64_t rtag = (uint64_t)(uflags >> 4);
         sv->slot_exec_emitted[it->slot]++;
+        if (sv->slot_parser_active[it->slot]) {
+            Qwen4ParseDelta pd = {0};
+            char perr_pf[128] = {0};
+            qwen4_stream_parser_push_token(&sv->slot_parsers[it->slot], batch_tok, pf_emit_toks[j], &pd, perr_pf, sizeof(perr_pf));
+        }
         PsExecSlotCtx *ec = sv->slot_exec_ctx[it->slot];
         PsExecScanEvent ev_ec = (ec && ec->policy.enable_exec_vm)
                                     ? q4_exec_feed_token(batch_tok, ec, pf_emit_toks[j])
@@ -4274,6 +4982,7 @@ static void q4_batch_worker_step(ServerState *sv) {
                 ps_exec_pool_drain_slot(sv->exec_pool, ec);
                 ps_exec_slot_reset(ec);
             }
+            q4_slot_free_parser_and_tools(sv, it->slot);
             q4_reset_slot_session(sv, ss);
             sv->slot_req_ids[it->slot] = 0;
             sv->slot_tokens_len[it->slot] = 0;
@@ -4290,6 +4999,7 @@ static void q4_batch_worker_step(ServerState *sv) {
                 ps_exec_slot_reset(sv->slot_exec_ctx[sl]);
             }
             (void)ps_batch_abort_request(sv->batch_sched, retired_rid);
+            q4_slot_free_parser_and_tools(sv, sl);
             q4_reset_slot_session(sv, sv->slot_sessions[sl]);
             sv->slot_req_ids[sl] = 0;
             sv->slot_tokens_len[sl] = 0;
@@ -4428,11 +5138,41 @@ static void handle_inference_batched(ServerState *sv, int fd,
         sv->req_lora_ring[rtag & 127u].scale = req_lora_scale;
         snprintf(sv->req_lora_ring[rtag & 127u].lora_id, PS_LORA_ID_MAX, "%s", req_lora_id);
     }
+    if (sv->ema_accept_mtp < 0.55) {
+        sv->ema_accept_mtp = 0.65;
+        sv->ema_mtp_hits   = 6.5;
+        sv->ema_mtp_trials = 10.0;
+    }
+    if (sv->ema_tau_dflash < 3.8) {
+        sv->ema_tau_dflash = 4.2;
+    }
     sv->req_exec_ring[rtag & 127u].tag            = rtag;
     sv->req_exec_ring[rtag & 127u].enable_exec_vm = exec_vm_en ? 1 : 0;
     sv->req_exec_ring[rtag & 127u].fuel_max       = exec_vm_fuel;
     sv->req_exec_ring[rtag & 127u].max_calls      = exec_vm_calls;
     sv->req_exec_ring[rtag & 127u].n_spans        = 0;
+    {
+        size_t ridx = (size_t)(rtag & 127u);
+        free(sv->req_tools_ring[ridx].tools_json);
+        sv->req_tools_ring[ridx].tools_json = NULL;
+        sv->req_tools_ring[ridx].tools_len = 0;
+        sv->req_tools_ring[ridx].tag = rtag;
+        sv->req_tools_ring[ridx].enable_xml_skip = js_get_bool(body, end, "xml_skip", 1);
+        sv->req_tools_ring[ridx].parallel_tool_calls = js_get_bool(body, end, "parallel_tool_calls", 0);
+        if (tools_buf && tools_buf->data && tools_buf->len > 0) {
+            sv->req_tools_ring[ridx].tools_json = (char *)malloc(tools_buf->len + 1u);
+            if (sv->req_tools_ring[ridx].tools_json) {
+                memcpy(sv->req_tools_ring[ridx].tools_json, tools_buf->data, tools_buf->len);
+                sv->req_tools_ring[ridx].tools_json[tools_buf->len] = '\0';
+                sv->req_tools_ring[ridx].tools_len = tools_buf->len;
+            }
+        }
+        if (pp && pp->ids && pp->n_ids > 0 && !sv->zdr_mode) {
+            qwen4_ws_drafter_ingest_session(&sv->ws_drafter, pp->ids, pp->n_ids);
+            q4_ng_auth_rebuild_locked(sv);
+        }
+        q4_ingest_spec_corpus_hints_locked(sv, body, end);
+    }
     q4_mutex_unlock(&sv->mu);
 
     PsBatchRequest breq;
@@ -5196,7 +5936,9 @@ static void handle_inference(ServerState *sv, int fd,
 
     if (imgs.count == 0) {
         qwen4_ws_drafter_ingest_session(&sv->ws_drafter, pp.ids, pp.n_ids);
+        q4_ng_auth_rebuild_locked(sv);
     }
+    q4_ingest_spec_corpus_hints_locked(sv, body, end);
     if (!sv->zdr_mode) {
         const char *dump_lg_path = getenv("PSIONIC_TEST_DUMP_LOGITS_PATH");
         if (dump_lg_path && dump_lg_path[0]) {
@@ -5286,7 +6028,9 @@ static void handle_inference(ServerState *sv, int fd,
     double t_prev_tok_ms = t_dec0;
     q4_metrics_obs_ttft_ms(sv, ttft_ms);
 
-    int use_mtp = (draft_k > 0 && qwen4_session_mtp_ready(sv->sess) && !suppress_tool_call && !exec_vm_en);
+    int use_mtp = (draft_k > 0 &&
+                   (qwen4_session_mtp_ready(sv->sess) || qwen4_session_dflash_ready(sv->sess) || sv->drafter_mode == 3) &&
+                   !suppress_tool_call && !exec_vm_en);
     int mtp_steps = 0, mtp_accepted_sum = 0;
     int sess_max_ctx = qwen4_session_max_ctx(sv->sess);
 
@@ -5473,15 +6217,15 @@ static void handle_inference(ServerState *sv, int fd,
            When `sp` is inside `<tool_call>` and active `tools[]` schema uniquely determines
            the next XML scaffolding tokens, batch `[cur_tok, inj_ids...]` through `qwen4_prefill`
            with zero model guesswork while preserving 100% Snapshot-B BPE parity! */
-        if (enable_xml_skip && !suppress_tool_call && tools_buf.len > 0 && sp.phase == 3) {
+        if (enable_xml_skip && !suppress_tool_call && ((tools_buf.len > 0 && sp.phase == 3) || exec_vm_en)) {
             int32_t inj_ids[64];
             int max_inj = max_tok - n_gen;
             if (max_inj > 48) max_inj = 48;
             int rem_ctx = sess_max_ctx - qwen4_session_pos(sv->sess) - 2;
             if (rem_ctx < max_inj) max_inj = rem_ctx;
-            int n_inj = (max_inj > 0) ? plan_xml_skip_tokens(&sp, tok, tools_buf.data, tools_buf.len,
-                                                             parallel_tool_calls, gen_ids, n_gen,
-                                                             inj_ids, max_inj)
+            int n_inj = (max_inj > 0) ? q4_plan_unified_scaffold_tokens(&sp, tok, tools_buf.data, tools_buf.len,
+                                                                        parallel_tool_calls, exec_vm_en,
+                                                                        gen_ids, n_gen, inj_ids, max_inj)
                                       : 0;
             if (n_inj > 0) {
                 int32_t batch[65];
@@ -5536,47 +6280,98 @@ static void handle_inference(ServerState *sv, int fd,
         sp_cfg.recent_tokens = gen_ids;
         sp_cfg.n_recent_tokens = n_gen;
 
-        int step_mtp_ok = use_mtp && !cur_is_forced && tool_choice_satisfied;
+        int step_mtp_ok = use_mtp && !cur_is_forced && tool_choice_satisfied && sv->drafter_mode != 4;
         if (step_mtp_ok && sp.phase == 1 && think_budget >= 0 && reasoning_toks + draft_k + 1 >= think_budget) {
             step_mtp_ok = 0;
         }
 
         if (step_mtp_ok) {
-            int32_t acc[16];
-            int32_t bonus = 0;
-            int na = qwen4_step_mtp(sv->sess, cur_tok, draft_k, &sp_cfg, active_rng, acc, &bonus);
-            if (na < 0) break;
-            if (stepped_ids && (size_t)(n_stepped + 1 + na) <= step_cap) {
-                stepped_ids[n_stepped++] = cur_tok;
-                for (int k = 0; k < na; k++) stepped_ids[n_stepped++] = acc[k];
+            int32_t ng_cand[8];
+            int ng_unique = 0;
+            int ng_k = (stepped_ids && n_stepped >= 3)
+                           ? q4_ng_auth_propose_locked(sv, stepped_ids, n_stepped, 6, ng_cand, &ng_unique)
+                           : 0;
+            coax_t_ScGpuPolicy gpol = sc_gpu_default_policy();
+            if (draft_k > 0) {
+                if (draft_k < gpol.max_k_dflash) gpol.max_k_dflash = draft_k;
+                if (draft_k < gpol.max_k_mtp_c1) gpol.max_k_mtp_c1 = draft_k;
             }
-            mtp_steps++;
-            mtp_accepted_sum += na;
-            q4_metrics_obs_spec(sv, draft_k, na);
-            int stop_in_acc = 0;
-            for (int a = 0; a < na && n_gen < max_tok; a++) {
-                if (qwen4_tokenizer_is_stop(tok, acc[a])) { hit_stop = 1; stop_in_acc = 1; break; }
-                gen_ids[n_gen] = acc[a];
-                if (gen_lps) { gen_lps[n_gen] = 0.0f; gen_has_lp[n_gen] = 0; }
-                n_gen++;
-                Qwen4ParseDelta da = {0};
-                qwen4_stream_parser_push_token(&sp, tok, acc[a], &da, err, sizeof(err));
-                record_parsed_delta(&da, (int)sp.phase, seq, tool_idx, &reasoning_toks,
-                                    &full_reason, &full_content, &full_tools);
-                if (stream) {
-                    int er = is_responses ? emit_resp_sse_delta(fd, req_id, &da, &tool_idx)
-                                          : emit_chat_sse_delta(fd, req_id, sv->model_id, created, &da, &tool_idx);
-                    if (er < 0 || q4_sock_disconnected(fd)) { client_aborted = 1; break; }
-                } else {
-                    tool_idx += (int)da.n_calls;
+            coax_t_ScGpuQuery gq;
+            memset(&gq, 0, sizeof(gq));
+            gq.concurrency       = 1;
+            gq.forced_mode       = (uint8_t)sv->drafter_mode;
+            gq.scaffold_k        = 0;
+            gq.ngram_k           = ng_k;
+            gq.ngram_unique      = ng_unique ? true : false;
+            gq.dflash_loaded     = qwen4_session_dflash_ready(sv->sess) ? true : false;
+            gq.mtp_loaded        = qwen4_session_mtp_ready(sv->sess) ? true : false;
+            gq.ema_tau_dflash    = (sv->ema_tau_dflash > 0.0) ? sv->ema_tau_dflash : 4.5;
+            gq.ema_accept_mtp    = (sv->ema_accept_mtp > 0.0) ? sv->ema_accept_mtp : 0.72;
+            gq.temperature       = (double)sp_cfg.temperature;
+            gq.base_decode_ms    = (sv->calib_base_ms > 0.05) ? sv->calib_base_ms : 11.0;
+            gq.verify_per_tok_ms = (sv->calib_gamma_ms >= 0.0) ? sv->calib_gamma_ms : 0.70;
+            gq.dflash_draft_ms   = 1.20;
+            gq.mtp_draft_ms      = 0.55;
+            coax_t_ScGpuDecision gdec = sc_gpu_select(gpol, gq);
+
+            if (gdec.status == COAX_ScStatus_ok && gdec.drafter != COAX_ScGpuDrafter_off && gdec.k > 0) {
+                int dk_use = (int)gdec.k;
+                if (dk_use > 8) dk_use = 8;
+                const int32_t *ext_p = NULL;
+                int ext_n = 0;
+                int call_mode = sv->drafter_mode;
+                if (gdec.drafter == COAX_ScGpuDrafter_ngram_ast && ng_k > 0) {
+                    ext_p = ng_cand;
+                    ext_n = (ng_k < dk_use) ? ng_k : dk_use;
+                    call_mode = 3;
+                } else if (gdec.drafter == COAX_ScGpuDrafter_dflash2) {
+                    call_mode = 2;
+                } else if (gdec.drafter == COAX_ScGpuDrafter_mtp) {
+                    call_mode = 1;
                 }
+                int32_t acc[16];
+                int32_t bonus = 0;
+                int drafted_k = dk_use;
+                int used_dr = (int)gdec.drafter;
+                int na = qwen4_step_mtp_ext(sv->sess, cur_tok, dk_use, call_mode,
+                                            ext_p, ext_n, 0, NULL, NULL,
+                                            &sp_cfg, active_rng, acc, &bonus, &drafted_k, &used_dr);
+                if (na < 0) break;
+                if (stepped_ids && (size_t)(n_stepped + 1 + na) <= step_cap) {
+                    stepped_ids[n_stepped++] = cur_tok;
+                    for (int k = 0; k < na; k++) stepped_ids[n_stepped++] = acc[k];
+                }
+                mtp_steps++;
+                mtp_accepted_sum += na;
+                q4_metrics_obs_spec_drafter(sv, used_dr, drafted_k, na, drafted_k);
+                int stop_in_acc = 0;
+                for (int a = 0; a < na && n_gen < max_tok; a++) {
+                    if (qwen4_tokenizer_is_stop(tok, acc[a])) { hit_stop = 1; stop_in_acc = 1; break; }
+                    gen_ids[n_gen] = acc[a];
+                    if (gen_lps) { gen_lps[n_gen] = 0.0f; gen_has_lp[n_gen] = 0; }
+                    n_gen++;
+                    Qwen4ParseDelta da = {0};
+                    qwen4_stream_parser_push_token(&sp, tok, acc[a], &da, err, sizeof(err));
+                    record_parsed_delta(&da, (int)sp.phase, seq, tool_idx, &reasoning_toks,
+                                        &full_reason, &full_content, &full_tools);
+                    if (stream) {
+                        int er = is_responses ? emit_resp_sse_delta(fd, req_id, &da, &tool_idx)
+                                              : emit_chat_sse_delta(fd, req_id, sv->model_id, created, &da, &tool_idx);
+                        if (er < 0 || q4_sock_disconnected(fd)) { client_aborted = 1; break; }
+                    } else {
+                        tool_idx += (int)da.n_calls;
+                    }
+                }
+                if (client_aborted || stop_in_acc || n_gen >= max_tok) break;
+                cur_tok = bonus;
+                cur_is_forced = 0;
+                cur_lp = (gen_lps != NULL) ? compute_sampled_logprob(sv->sess, cur_tok) : 0.0f;
+                cur_has_lp = (gen_lps != NULL) ? 1 : 0;
+                continue;
             }
-            if (client_aborted || stop_in_acc || n_gen >= max_tok) break;
-            cur_tok = bonus;
-            cur_is_forced = 0;
-            cur_lp = (gen_lps != NULL) ? compute_sampled_logprob(sv->sess, cur_tok) : 0.0f;
-            cur_has_lp = (gen_lps != NULL) ? 1 : 0;
-        } else {
+            q4_metrics_obs_spec_drafter(sv, 0, 0, 0, 0);
+        }
+        {
             forced_head = 0;
             forced_len = 0;
             cur_is_forced = 0;
@@ -7653,6 +8448,17 @@ static int q4_server_init_state(ServerState *sv, Qwen4Session *sess,
     sv->model_id = model_id;
     sv->backend_name = qwen4_backend_name(sess);
     sv->mtp_ready = qwen4_session_mtp_ready(sess);
+    sv->dflash_ready = qwen4_session_dflash_ready(sess);
+    sv->drafter_mode = 0;
+    sv->calib_base_ms = 11.0;
+    sv->calib_gamma_ms = 0.70;
+    sv->ema_accept_mtp = 0.75;
+    sv->ema_mtp_hits = 7.5;
+    sv->ema_mtp_trials = 10.0;
+    sv->ema_tau_dflash = 4.5;
+    sv->ng_cap = Q4_NG_AUTH_CAP;
+    sv->ng_keys = (uint64_t *)calloc((size_t)(3 * sv->ng_cap), sizeof(uint64_t));
+    sv->ng_refs = (uint32_t *)calloc((size_t)(3 * sv->ng_cap), sizeof(uint32_t));
     sv->vision_ready = qwen4_session_vision_ready(sess);
     sv->vision_cache_mb = 512;
     sv->vision_cache_max_bytes = vc_budget_bytes_from_mb(512);
@@ -7932,6 +8738,7 @@ static void q4_server_destroy_state(ServerState *sv) {
         sv->batch_sched = NULL;
     }
     for (int i = 0; i < PS_BATCH_MAX_SLOTS; i++) {
+        q4_slot_free_parser_and_tools(sv, i);
         if (sv->slot_exec_ctx[i]) {
             ps_exec_pool_drain_slot(sv->exec_pool, sv->slot_exec_ctx[i]);
             free(sv->slot_exec_ctx[i]);
@@ -7946,7 +8753,17 @@ static void q4_server_destroy_state(ServerState *sv) {
             sv->slot_sessions[i] = NULL;
         }
     }
+    for (int r = 0; r < 128; r++) {
+        free(sv->req_tools_ring[r].tools_json);
+        sv->req_tools_ring[r].tools_json = NULL;
+        sv->req_tools_ring[r].tools_len = 0;
+    }
 #endif
+    free(sv->ng_keys);
+    sv->ng_keys = NULL;
+    free(sv->ng_refs);
+    sv->ng_refs = NULL;
+    sv->ng_cap = 0;
     if (sv->exec_pool) {
         ps_exec_pool_destroy(sv->exec_pool);
         sv->exec_pool = NULL;
@@ -8099,6 +8916,7 @@ int main(int argc, char **argv) {
     int draft_k_set = 0;
     int no_mtp = 0;
     int no_dflash = 0;
+    int drafter_mode = 0; /* 0=auto, 1=mtp, 2=dflash2, 3=ngram, 4=off */
     int disable_qsa = 0;
     int prefix_slots = 4;
     int prefix_max_tokens = 0;
@@ -8139,9 +8957,21 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_path = argv[++i];
         else if (strcmp(argv[i], "--kernels") == 0 && i + 1 < argc) kernel_path = argv[++i];
         else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) mtp_path = argv[++i];
-        else if (strcmp(argv[i], "--no-mtp") == 0) { mtp_path = NULL; dflash_dir = NULL; no_mtp = 1; no_dflash = 1; draft_k = 0; }
+        else if (strcmp(argv[i], "--no-mtp") == 0) { mtp_path = NULL; dflash_dir = NULL; no_mtp = 1; no_dflash = 1; draft_k = 0; drafter_mode = 4; }
         else if (strcmp(argv[i], "--dflash-dir") == 0 && i + 1 < argc) dflash_dir = argv[++i];
         else if (strcmp(argv[i], "--no-dflash") == 0) no_dflash = 1;
+        else if (strcmp(argv[i], "--drafter") == 0 && i + 1 < argc) {
+            const char *dm = argv[++i];
+            if (strcmp(dm, "auto") == 0)         drafter_mode = 0;
+            else if (strcmp(dm, "mtp") == 0)     { drafter_mode = 1; no_dflash = 1; }
+            else if (strcmp(dm, "dflash2") == 0) drafter_mode = 2;
+            else if (strcmp(dm, "ngram") == 0)   { drafter_mode = 3; no_dflash = 1; }
+            else if (strcmp(dm, "off") == 0)     { drafter_mode = 4; no_mtp = 1; no_dflash = 1; draft_k = 0; }
+            else {
+                fprintf(stderr, "psionic-qwen4-serve: invalid --drafter '%s' (must be auto|mtp|dflash2|ngram|off)\n", dm);
+                return 2;
+            }
+        }
         else if (strcmp(argv[i], "--mmproj") == 0 && i + 1 < argc) mmproj_path = argv[++i];
         else if (strcmp(argv[i], "--lora") == 0 && i + 1 < argc) lora_path = argv[++i];
         else if (strcmp(argv[i], "--verify-signer") == 0 && i + 1 < argc) verify_signer = argv[++i];
@@ -8213,7 +9043,7 @@ int main(int argc, char **argv) {
                             "[--qualify-json <out.json>] [--inspect-gguf <path.gguf>] [--host 127.0.0.1] [--port 8091] "
                             "[--allow-host <host>] [--allow-origin <origin>] [--zdr] [--cache-ttl-sec <N>] "
                             "[--encrypt-disk-cache] [--cache-master-key-file <path>] "
-                            "[--ctx-size N] [--draft-k 2] [--prefix-slots 4] [--reject-when-busy] [--capture-jsonl <dir>] "
+                            "[--ctx-size N] [--draft-k 2] [--drafter auto|mtp|dflash2|ngram|off] [--prefix-slots 4] [--reject-when-busy] [--capture-jsonl <dir>] "
                             "[--no-mtp] [--no-qsa] [--prefix-cache-dir <dir>] [--auto-prefix-cache] "
                             "[--l3-cache-dir <dir>] [--l3-max-gib <N>] [--l3-max-write-gib-per-day <N>] "
                             "[--prefix-snapshot-save <path>] [--prefix-snapshot-load <path>] [--probe-hw]\n", argv[0]);
@@ -8477,6 +9307,21 @@ int main(int argc, char **argv) {
         WSACleanup();
 #endif
         return 1;
+    }
+    if (drafter_mode == 3 && !draft_k_set) {
+        draft_k = 6;
+        sv.default_draft_k = draft_k;
+    }
+    sv.drafter_mode = drafter_mode;
+    if (drafter_mode != 4 && draft_k > 0) {
+        double c_base = 0.0, c_gamma = 0.0;
+        double tc0 = now_ms();
+        if (qwen4_calibrate_spec_roofline(sv.sess, &c_base, &c_gamma) == 0 && c_base > 0.05) {
+            sv.calib_base_ms = c_base;
+            sv.calib_gamma_ms = (c_gamma >= 0.0) ? c_gamma : 0.0;
+            fprintf(stderr, "[psionic-qwen4-serve] spec roofline boot-calibrated in %.1f ms: base=%.2f ms, gamma=%.2f ms/tok\n",
+                    now_ms() - tc0, sv.calib_base_ms, sv.calib_gamma_ms);
+        }
     }
     sv.prefix_snapshot_save = prefix_snapshot_save;
     sv.prefix_snapshot_load = prefix_snapshot_load;

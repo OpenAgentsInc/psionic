@@ -1006,6 +1006,126 @@ q4_xml_skip_plan :: (
   return 0;
 }
 
+// Deterministic JSON <tool_call>\n{"name":"...","arguments":{" scaffolding completion (IE-11, #authority).
+// Completes fixed JSON tool-call boilerplate when active tools_json uniquely determines the next suffix.
+q4_json_tool_skip_plan :: (
+  acc: string,
+  tools_json: string,
+  jnodes: [] JvNode,
+  out_buf: [] u8
+) -> int #export_c #effects(all) {
+  if tools_json.count == 0 { return 0; }
+  td: [1] Jv;
+  if !jv_parse(td[..], tools_json, jnodes) { return -Q4P_ERR_JSON; }
+  if jv_kind(td[0], 0) != JV_ARRAY { return -Q4P_ERR_JSON; }
+
+  // Locate the last unclosed "<tool_call>\n{" in acc.
+  marker := "<tool_call>\n{";
+  last_pos := -1;
+  scan := 0;
+  while true {
+    p := q4p_find(acc, scan, marker);
+    if p < 0 { break; }
+    last_pos = p;
+    scan = p + marker.count;
+  }
+  if last_pos < 0 { return 0; }
+  after_open := last_pos + marker.count;
+  if q4p_find(acc, after_open, "</tool_call>") != -1 { return 0; }
+
+  tail := acc[after_open..<acc.count];
+  name_hdr := "\"name\":\"";
+  w: [1] int;
+  if tail.count < name_hdr.count { // mutant: equivalent (when tail.count == name_hdr.count, name_hdr[8..<8] writes 0 bytes and returns 0, identical to prefix.count == 0 below)
+    if name_hdr[0..<tail.count] != tail { return 0; }
+    if !q4p_put_out(out_buf, w[..], name_hdr[tail.count..<name_hdr.count]) { return -Q4P_ERR_CAP; }
+    return w[0];
+  }
+  if tail[0..<name_hdr.count] != name_hdr { return 0; }
+
+  after_nm := name_hdr.count;
+  if q4p_find(tail, after_nm, "\"") != -1 { return 0; }
+  prefix := tail[after_nm..<tail.count];
+  if prefix.count == 0 { return 0; }
+
+  matches := 0;
+  matched_fn: int;
+  fn_slot: [1] int;
+  rem_buf: [256] u8;
+  rem_len: int;
+  ti := td[0].nodes[0].first;
+  while ti != -1 {
+    if q4p_tool_fn_obj(td[0], ti, fn_slot[..]) {
+      nm := jv_get(td[0], fn_slot[0], "name");
+      nbuf: [256] u8;
+      nlen := jv_str(td[0], nm, nbuf[..]);
+      if nlen >= prefix.count && cast(string) nbuf[0..<prefix.count] == prefix {
+        matches += 1;
+        matched_fn = fn_slot[0];
+        rem_len = nlen - prefix.count;
+        for i: 0..<rem_len { rem_buf[i] = nbuf[prefix.count + i]; }
+      }
+    }
+    ti = td[0].nodes[ti].next;
+  }
+  if matches != 1 { return 0; }
+
+  if !q4p_put_out(out_buf, w[..], cast(string) rem_buf[0..<rem_len]) { return -Q4P_ERR_CAP; }
+  params := jv_get(td[0], matched_fn, "parameters");
+  props := jv_get(td[0], params, "properties");
+  if jv_kind(td[0], props) == JV_OBJECT && jv_len(td[0], props) > 0 {
+    if !q4p_put_out(out_buf, w[..], "\",\"arguments\":{\"") { return -Q4P_ERR_CAP; }
+    if jv_len(td[0], props) == 1 {
+      p0 := td[0].nodes[props].first;
+      pbuf: [256] u8;
+      plen := jv_unescape(jv_key(td[0], p0), pbuf[..]);
+      if plen > 0 {
+        if !q4p_put_out(out_buf, w[..], cast(string) pbuf[0..<plen]) { return -Q4P_ERR_CAP; }
+        if !q4p_put_out(out_buf, w[..], "\":") { return -Q4P_ERR_CAP; }
+      }
+    }
+    return w[0];
+  }
+  if !q4p_put_out(out_buf, w[..], "\",\"arguments\":{}}") { return -Q4P_ERR_CAP; }
+  return w[0];
+}
+
+// Deterministic XML <exec_call name=...> & </exec_call> wrapper scaffolding skip (OO-12 / IE-11, #authority).
+q4_exec_xml_skip_plan :: (acc: string, out_buf: [] u8) -> int #export_c #effects(all) {
+  w: [1] int;
+
+  // 1. Opening <exec_call -> complete " name=\"" (or remaining suffix of " name=\"").
+  open_tag := "<exec_call";
+  open_scaff := " name=\"";
+  last_open := -1;
+  scan := 0;
+  while true {
+    p := q4p_find(acc, scan, open_tag);
+    if p < 0 { break; }
+    last_open = p;
+    scan = p + open_tag.count;
+  }
+  if last_open >= 0 {
+    after_op := last_open + open_tag.count;
+    if q4p_find(acc, after_op, "</exec_call>") == -1 {
+      tail := acc[after_op..<acc.count];
+      if tail.count < open_scaff.count && open_scaff[0..<tail.count] == tail { // mutant: equivalent (when tail.count == open_scaff.count, writing empty slice returns 0, identical to falling through)
+        if !q4p_put_out(out_buf, w[..], open_scaff[tail.count..<open_scaff.count]) { return -Q4P_ERR_CAP; }
+        return w[0];
+      }
+      // 2. Closing partial "</exec_".."</exec_call" -> complete exact "</exec_call>".
+      close_full := "</exec_call>";
+      for k: 6..<close_full.count {
+        if tail.count >= k && tail[tail.count - k..<tail.count] == close_full[0..<k] {
+          if !q4p_put_out(out_buf, w[..], close_full[k..<close_full.count]) { return -Q4P_ERR_CAP; }
+          return w[0];
+        }
+      }
+    }
+  }
+  return 0;
+}
+
 // ---------------------------------------------------------------------------
 // #test and #forall authority checks
 // ---------------------------------------------------------------------------
@@ -1656,4 +1776,79 @@ q4_xml_skip_plan :: (
   #assert q4_parse_tool_choice("\"auto\"", "{", jnodes[..], fnbuf[..]).status == Q4P_ERR_JSON;
   #assert q4_parse_tool_choice("\"auto\"", "false", jnodes[..], fnbuf[..]).status == Q4P_ERR_JSON;
   #assert q4_parse_tool_choice("\"auto\"", "{}", jnodes[..], fnbuf[..]).status == Q4P_ERR_JSON;
+}
+
+#test "q4_json_tool_skip_plan and q4_exec_xml_skip_plan deterministic scaffolding skip" {
+  jnodes: [256] JvNode;
+  out: [128] u8;
+  tools := "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"properties\":{\"path\":{\"type\":\"string\"}}}}},{\"name\":\"read_pdf\",\"parameters\":{\"properties\":{\"path\":{\"type\":\"string\"},\"page\":{\"type\":\"integer\"}}}},{\"name\":\"ping\"}]";
+
+  // JSON tool skip refusals & empty cases
+  #assert q4_json_tool_skip_plan("", tools, jnodes[..], out[..]) == 0;
+  #assert q4_json_tool_skip_plan("<tool_call>\n{", "", jnodes[..], out[..]) == 0;
+  #assert q4_json_tool_skip_plan("<tool_call>\n{", "{bad", jnodes[..], out[..]) == -Q4P_ERR_JSON;
+  #assert q4_json_tool_skip_plan("<tool_call>\n{", "{}", jnodes[..], out[..]) == -Q4P_ERR_JSON;
+  #assert q4_json_tool_skip_plan("plain text", tools, jnodes[..], out[..]) == 0;
+  #assert q4_json_tool_skip_plan("<tool_call>\n{\"name\":\"ping\"}</tool_call>", tools, jnodes[..], out[..]) == 0;
+
+  // Opening "{" -> "\"name\":\""
+  n := q4_json_tool_skip_plan("<tool_call>\n{", tools, jnodes[..], out[..]);
+  #assert n == 8 && cast(string) out[0..<n] == "\"name\":\"";
+  #assert q4_json_tool_skip_plan("<tool_call>\n{", tools, jnodes[..], out[0..<7]) == -Q4P_ERR_CAP;
+  #assert q4_json_tool_skip_plan("<tool_call>\n{x", tools, jnodes[..], out[..]) == 0;
+  #assert q4_json_tool_skip_plan("<tool_call>\n{\"wrong\":\"", tools, jnodes[..], out[..]) == 0;
+  #assert q4_json_tool_skip_plan("<tool_call>\n{\"name\":\"", tools, jnodes[..], out[..]) == 0;
+  #assert q4_json_tool_skip_plan("<tool_call>\n{\"name\":\"read_", tools, jnodes[..], out[..]) == 0;
+  #assert q4_json_tool_skip_plan("<tool_call>\n{\"name\":\"read_f\"", tools, jnodes[..], out[..]) == 0;
+
+  // Unique 1-param tool: "read_f" -> "ile\",\"arguments\":{\"path\":"
+  n = q4_json_tool_skip_plan("<tool_call>\n{\"name\":\"read_f", tools, jnodes[..], out[..]);
+  #assert n == 25 && cast(string) out[0..<n] == "ile\",\"arguments\":{\"path\":";
+  #assert q4_json_tool_skip_plan("<tool_call>\n{\"name\":\"read_f", tools, jnodes[..], out[0..<2]) == -Q4P_ERR_CAP;
+  #assert q4_json_tool_skip_plan("<tool_call>\n{\"name\":\"read_f", tools, jnodes[..], out[0..<10]) == -Q4P_ERR_CAP;
+  #assert q4_json_tool_skip_plan("<tool_call>\n{\"name\":\"read_f", tools, jnodes[..], out[0..<22]) == -Q4P_ERR_CAP;
+  #assert q4_json_tool_skip_plan("<tool_call>\n{\"name\":\"read_f", tools, jnodes[..], out[0..<24]) == -Q4P_ERR_CAP;
+
+  // Unique 2-param tool: "read_p" -> "df\",\"arguments\":{\""
+  n = q4_json_tool_skip_plan("<tool_call>\n{\"name\":\"read_p", tools, jnodes[..], out[..]);
+  #assert n == 18 && cast(string) out[0..<n] == "df\",\"arguments\":{\"";
+
+  // Zero-param tool: "pi" -> "ng\",\"arguments\":{}}", exact full name "ping", 1-char prefix "p", empty props, empty key, 1-char key
+  n = q4_json_tool_skip_plan("<tool_call>\n{\"name\":\"pi", tools, jnodes[..], out[..]);
+  #assert n == 19 && cast(string) out[0..<n] == "ng\",\"arguments\":{}}";
+  #assert q4_json_tool_skip_plan("<tool_call>\n{\"name\":\"pi", tools, jnodes[..], out[0..<18]) == -Q4P_ERR_CAP;
+  n = q4_json_tool_skip_plan("<tool_call>\n{\"name\":\"ping", tools, jnodes[..], out[..]);
+  #assert n == 17 && cast(string) out[0..<n] == "\",\"arguments\":{}}";
+  n = q4_json_tool_skip_plan("<tool_call>\n{\"name\":\"p", tools, jnodes[..], out[..]);
+  #assert n == 20 && cast(string) out[0..<n] == "ing\",\"arguments\":{}}";
+
+  edge_tools := "[{\"name\":\"emp\",\"parameters\":{\"properties\":{}}},{\"name\":\"k0\",\"parameters\":{\"properties\":{\"\":{\"type\":\"string\"}}}},{\"name\":\"k1\",\"parameters\":{\"properties\":{\"x\":{\"type\":\"string\"}}}}]";
+  n = q4_json_tool_skip_plan("<tool_call>\n{\"name\":\"emp", edge_tools, jnodes[..], out[..]);
+  #assert n == 17 && cast(string) out[0..<n] == "\",\"arguments\":{}}";
+  n = q4_json_tool_skip_plan("<tool_call>\n{\"name\":\"k0", edge_tools, jnodes[..], out[..]);
+  #assert n == 16 && cast(string) out[0..<n] == "\",\"arguments\":{\"";
+  n = q4_json_tool_skip_plan("<tool_call>\n{\"name\":\"k1", edge_tools, jnodes[..], out[..]);
+  #assert n == 19 && cast(string) out[0..<n] == "\",\"arguments\":{\"x\":";
+
+  // Second unclosed <tool_call>\n{ after a closed one
+  n = q4_json_tool_skip_plan("<tool_call>\n{\"name\":\"ping\"}</tool_call><tool_call>\n{\"name\":\"pi", tools, jnodes[..], out[..]);
+  #assert n == 19 && cast(string) out[0..<n] == "ng\",\"arguments\":{}}";
+
+  // <exec_call> opening & closing skip (including exact 6-byte "</exec" tail boundary)
+  #assert q4_exec_xml_skip_plan("", out[..]) == 0;
+  #assert q4_exec_xml_skip_plan("hello", out[..]) == 0;
+  #assert q4_exec_xml_skip_plan("<exec_call name=\"a\">1</exec_call>", out[..]) == 0;
+  n = q4_exec_xml_skip_plan("prefix <exec_call", out[..]);
+  #assert n == 7 && cast(string) out[0..<n] == " name=\"";
+  #assert q4_exec_xml_skip_plan("<exec_call", out[0..<6]) == -Q4P_ERR_CAP;
+  n = q4_exec_xml_skip_plan("<exec_call name=", out[..]);
+  #assert n == 1 && cast(string) out[0..<n] == "\"";
+  #assert q4_exec_xml_skip_plan("<exec_call name=\"", out[..]) == 0;
+  n = q4_exec_xml_skip_plan("<exec_call</exec", out[..]);
+  #assert n == 6 && cast(string) out[0..<n] == "_call>";
+  n = q4_exec_xml_skip_plan("<exec_call name=\"sum\">1+2</exec_", out[..]);
+  #assert n == 5 && cast(string) out[0..<n] == "call>";
+  #assert q4_exec_xml_skip_plan("<exec_call name=\"sum\">1+2</exec_", out[0..<4]) == -Q4P_ERR_CAP;
+  n = q4_exec_xml_skip_plan("<exec_call name=\"a\">1</exec_call><exec_call", out[..]);
+  #assert n == 7 && cast(string) out[0..<n] == " name=\"";
 }

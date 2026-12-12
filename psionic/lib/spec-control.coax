@@ -559,3 +559,409 @@ sc_observe :: (ctrl:ScController,concurrency:int,source:ScSource,drafted_k:int,a
     }
     return out;
 }
+
+// ---- Wave R4-L1 Roofline-Aware Batch-Adaptive GPU Drafter Selector (IE-10 / IE-11 / OO-13) ----
+// 5-tier priority cascade:
+//   (1) Deterministic <tool_call>/<exec_call> grammar scaffold (accept_rate == 1.0, 0 draft FLOPs)
+//   (2) Unique Prompt + Workspace AST N-gram suffix match (K <= 6, 0 draft FLOPs)
+//   (3) DFlash2 B=8 parallel block drafter at C <= c_max_dflash when ema_tau >= tau_dflash_min
+//   (4) Multi-slot blk.40 MTP at C <= c_max_mtp (C=1..4) when ema_accept >= alpha_min
+//   (5) Dense batched decode K = 0 (>= 1.00x throughput floor at high C or low acceptance!)
+
+SC_MODE_AUTO    :: 0;
+SC_MODE_MTP     :: 1;
+SC_MODE_DFLASH2 :: 2;
+SC_MODE_NGRAM   :: 3;
+SC_MODE_OFF     :: 4;
+
+ScGpuDrafter :: enum u8 {
+    off;
+    tool_scaffold;
+    ngram_ast;
+    dflash2;
+    mtp;
+}
+
+ScGpuPolicy :: struct {
+    tau_dflash_min:f64;
+    alpha_c1_min:f64;
+    alpha_mtp_min:f64;
+    high_temp_threshold:f64;
+    high_temp_alpha_min:f64;
+    c_max_dflash:int;
+    c_max_mtp:int;
+    c_cutoff:int;
+    max_k_scaffold:int;
+    max_k_ngram:int;
+    max_k_dflash:int;
+    max_k_mtp_c1:int;
+    max_k_mtp_multi:int;
+}
+
+ScGpuQuery :: struct {
+    concurrency:int;
+    forced_mode:u8;
+    scaffold_k:int;
+    ngram_k:int;
+    ngram_unique:bool;
+    dflash_loaded:bool;
+    mtp_loaded:bool;
+    ema_tau_dflash:f64;
+    ema_accept_mtp:f64;
+    temperature:f64;
+    base_decode_ms:f64;
+    verify_per_tok_ms:f64;
+    dflash_draft_ms:f64;
+    mtp_draft_ms:f64;
+}
+
+ScGpuDecision :: struct {
+    status:ScStatus;
+    drafter:ScGpuDrafter;
+    k:int;
+    expected_speedup:f64;
+}
+
+ScRooflineFit :: struct {
+    status:ScStatus;
+    base_ms:f64;
+    gamma_ms:f64;
+    breakeven_alpha:f64;
+}
+
+sc_gpu_default_policy :: ()->ScGpuPolicy #export_c #effects(all) {
+    return ScGpuPolicy.{
+        tau_dflash_min=3.5,
+        alpha_c1_min=0.45,
+        alpha_mtp_min=0.55,
+        high_temp_threshold=0.80,
+        high_temp_alpha_min=0.35,
+        c_max_dflash=1,
+        c_max_mtp=4,
+        c_cutoff=5,
+        max_k_scaffold=8,
+        max_k_ngram=6,
+        max_k_dflash=7,
+        max_k_mtp_c1=3,
+        max_k_mtp_multi=2
+    };
+}
+
+sc_gpu_drafter_name :: (d:ScGpuDrafter)->string #export_c #effects(all) {
+    names:=[5]string.["off","tool_scaffold","ngram_ast","dflash2","mtp"];
+    return names[cast(int)d];
+}
+
+sc_gpu_geom_expected :: (alpha:f64,k:int)->f64 #effects(all) {
+    tot:=1.0;
+    p:=1.0;
+    for i:0..<k {
+        p*=alpha;
+        tot+=p;
+    }
+    return tot;
+}
+
+// Boot micro-probe roofline calibration: fits base_ms = t_decode(C) and
+// marginal per-draft-token verify cost gamma_ms = max(0, (t_verify - t_decode) / k_probe).
+sc_gpu_calibrate_roofline :: (t_decode_ms:f64,t_verify_ms:f64,k_probe:int)->ScRooflineFit #export_c #effects(all) {
+    if !sc_pos_time(t_decode_ms) || !sc_pos_time(t_verify_ms) {
+        return ScRooflineFit.{status=ScStatus.timing};
+    }
+    if k_probe<1 || k_probe>SC_MAX_K {
+        return ScRooflineFit.{status=ScStatus.draft_k};
+    }
+    g:=(t_verify_ms-t_decode_ms)/cast(f64)k_probe;
+    if g<0.0 {g=0.0;} // mutant: equivalent (at g == 0.0 clamping keeps 0.0)
+    be:=g/t_decode_ms;
+    return ScRooflineFit.{status=ScStatus.ok,base_ms=t_decode_ms,gamma_ms=g,breakeven_alpha=be};
+}
+
+// OO-13 Law 4 Speculative IR7 Witness Binding: exact count of target-verifier logit slices
+// already computed in the verification pass that IR7 must hash (0 extra forward passes).
+sc_gpu_ir7_witness_count :: (accepted_k:int,drafted_k:int,truncated_by_exec:bool,trunc_emit_len:int)->int #export_c #effects(all) {
+    if drafted_k<0 || drafted_k>SC_MAX_K || accepted_k<0 || accepted_k>drafted_k {
+        return -1;
+    }
+    full_m:=accepted_k+1;
+    if !truncated_by_exec {
+        return full_m;
+    }
+    if trunc_emit_len<1 || trunc_emit_len>full_m {
+        return -1;
+    }
+    return trunc_emit_len;
+}
+
+sc_gpu_select :: (pol:ScGpuPolicy,q:ScGpuQuery)->ScGpuDecision #export_c #effects(all) {
+    if q.concurrency<1 || q.concurrency>SC_MAX_CONCURRENCY {
+        return ScGpuDecision.{status=ScStatus.concurrency};
+    }
+    if q.forced_mode>SC_MODE_OFF {
+        return ScGpuDecision.{status=ScStatus.source};
+    }
+    if q.scaffold_k<0 || q.ngram_k<0 || pol.c_max_dflash<1 || pol.c_max_mtp<1 || pol.c_cutoff<1 {
+        return ScGpuDecision.{status=ScStatus.config};
+    }
+    if !sc_prob(q.ema_accept_mtp) || !(q.ema_tau_dflash>=1.0 && q.ema_tau_dflash-q.ema_tau_dflash==0.0) || !(q.temperature>=0.0 && q.temperature-q.temperature==0.0) {
+        return ScGpuDecision.{status=ScStatus.probability};
+    }
+    if !sc_pos_time(q.base_decode_ms) || !sc_nonneg_time(q.verify_per_tok_ms) || !sc_nonneg_time(q.dflash_draft_ms) || !sc_nonneg_time(q.mtp_draft_ms) {
+        return ScGpuDecision.{status=ScStatus.timing};
+    }
+
+    off_dec:=ScGpuDecision.{status=ScStatus.ok,drafter=ScGpuDrafter.off,k=0,expected_speedup=1.0};
+
+    // Hard concurrency cutoff: when C > c_cutoff, dense batched decode always wins (>= 1.00x floor).
+    if q.concurrency>pol.c_cutoff {
+        return off_dec;
+    }
+
+    // Priority (1): Deterministic <tool_call>/<exec_call> scaffold (accept == 1.0, 0 draft FLOPs).
+    if q.forced_mode==SC_MODE_AUTO && q.scaffold_k>0 && pol.max_k_scaffold>0 { // mutant: equivalent (at ks == 0, sp_s == 1.0 fails sp_s > 1.0 and falls through identically)
+        ks:=q.scaffold_k;
+        if ks>pol.max_k_scaffold {ks=pol.max_k_scaffold;} // mutant: equivalent (at ks == max_k_scaffold assignment is no-op)
+        if ks>SC_MAX_K {ks=SC_MAX_K;} // mutant: equivalent (at ks == SC_MAX_K assignment is no-op)
+        cost_s:=q.base_decode_ms+cast(f64)ks*q.verify_per_tok_ms;
+        sp_s:=(cast(f64)(1+ks)/cost_s)*q.base_decode_ms;
+        if sp_s>1.0 {
+            return ScGpuDecision.{status=ScStatus.ok,drafter=ScGpuDrafter.tool_scaffold,k=ks,expected_speedup=sp_s};
+        }
+    }
+
+    // Priority (2): Unique Prompt + Workspace AST N-gram suffix match (K <= 6, 0 draft FLOPs).
+    if (q.forced_mode==SC_MODE_AUTO || q.forced_mode==SC_MODE_NGRAM) && q.ngram_unique && q.ngram_k>0 && pol.max_k_ngram>0 { // mutant: equivalent (at kn == 0, en == 1.0 and sp_n == 1.0 fails sp_n > 1.0 identically)
+        kn:=q.ngram_k;
+        if kn>pol.max_k_ngram {kn=pol.max_k_ngram;} // mutant: equivalent (at kn == max_k_ngram assignment is no-op)
+        if kn>SC_MAX_K {kn=SC_MAX_K;} // mutant: equivalent (at kn == SC_MAX_K assignment is no-op)
+        // Expected accepted tokens on unique AST/file-edit span (conservative 0.85 conditional survival).
+        en:=sc_gpu_geom_expected(0.85,kn);
+        cost_n:=q.base_decode_ms+cast(f64)kn*q.verify_per_tok_ms;
+        sp_n:=(en/cost_n)*q.base_decode_ms;
+        if sp_n>1.0 {
+            return ScGpuDecision.{status=ScStatus.ok,drafter=ScGpuDrafter.ngram_ast,k=kn,expected_speedup=sp_n};
+        }
+    }
+
+    // Priority (3): DFlash2 B=8 at C <= c_max_dflash when ema_tau >= tau_dflash_min & roofline > 1.0x.
+    if (q.forced_mode==SC_MODE_AUTO || q.forced_mode==SC_MODE_DFLASH2) && q.dflash_loaded && q.concurrency<=pol.c_max_dflash && pol.max_k_dflash>0 {
+        if q.forced_mode!=SC_MODE_AUTO || q.ema_tau_dflash>=pol.tau_dflash_min {
+            kd:=pol.max_k_dflash;
+            if kd>SC_MAX_K {kd=SC_MAX_K;} // mutant: equivalent (at kd == SC_MAX_K assignment is no-op)
+            cost_d:=q.base_decode_ms+cast(f64)kd*q.verify_per_tok_ms+q.dflash_draft_ms;
+            sp_d:=(q.ema_tau_dflash/cost_d)*q.base_decode_ms;
+            if q.forced_mode!=SC_MODE_AUTO || sp_d>1.0 {
+                return ScGpuDecision.{status=ScStatus.ok,drafter=ScGpuDrafter.dflash2,k=kd,expected_speedup=sp_d};
+            }
+        }
+    }
+
+    // Priority (4): Multi-slot blk.40 MTP at C <= c_max_mtp (C=1..4) with temperature & acceptance gating.
+    if (q.forced_mode==SC_MODE_AUTO || q.forced_mode==SC_MODE_MTP) && q.mtp_loaded && q.concurrency<=pol.c_max_mtp {
+        if q.temperature>=pol.high_temp_threshold && q.ema_accept_mtp<pol.high_temp_alpha_min {
+            return off_dec;
+        }
+        k_cap:=ifx q.concurrency==1 then pol.max_k_mtp_c1 else (ifx q.ema_accept_mtp>=pol.alpha_mtp_min then pol.max_k_mtp_multi else 1);
+        if k_cap>SC_MAX_K {k_cap=SC_MAX_K;} // mutant: equivalent (at k_cap == SC_MAX_K assignment is no-op)
+        if q.ema_accept_mtp>=pol.alpha_c1_min && k_cap>0 { // mutant: equivalent (at k_cap == 0, loop 1..<1 runs 0 times and returns off_dec identically)
+            best_k:=0;
+            best_sp:=1.0;
+            for k:1..<k_cap+1 {
+                em:=sc_gpu_geom_expected(q.ema_accept_mtp,k);
+                cm:=q.base_decode_ms+cast(f64)k*q.verify_per_tok_ms+cast(f64)k*q.mtp_draft_ms;
+                spm:=(em/cm)*q.base_decode_ms;
+                if spm>best_sp {
+                    best_sp=spm;
+                    best_k=k;
+                }
+            }
+            if best_k>0 {
+                return ScGpuDecision.{status=ScStatus.ok,drafter=ScGpuDrafter.mtp,k=best_k,expected_speedup=best_sp};
+            }
+        }
+    }
+
+    // Priority (5): Safe K=0 fallback (never negative speedup!).
+    return off_dec;
+}
+
+#test "sc_gpu_select 5-tier priority cascade, concurrency cutoff, high-temp throttling, calibration, and IR7 witness" {
+    pol:=sc_gpu_default_policy();
+    #assert pol.c_max_dflash==1 && pol.c_max_mtp==4 && pol.c_cutoff==5 && pol.max_k_scaffold==8 && pol.max_k_ngram==6 && pol.max_k_dflash==7 && pol.max_k_mtp_c1==3 && pol.max_k_mtp_multi==2;
+    base_q:=ScGpuQuery.{
+        concurrency=1,
+        forced_mode=SC_MODE_AUTO,
+        scaffold_k=0,
+        ngram_k=0,
+        ngram_unique=false,
+        dflash_loaded=true,
+        mtp_loaded=true,
+        ema_tau_dflash=4.2,
+        ema_accept_mtp=0.75,
+        temperature=0.0,
+        base_decode_ms=10.0,
+        verify_per_tok_ms=1.0,
+        dflash_draft_ms=2.0,
+        mtp_draft_ms=1.0
+    };
+
+    // Tier 1: Deterministic <tool_call> scaffold wins above everything at C=1..5 (and exact speedup math)
+    q1:=base_q;q1.scaffold_k=10;q1.ngram_k=6;q1.ngram_unique=true;
+    d1:=sc_gpu_select(pol,q1);
+    #assert d1.status==ScStatus.ok && d1.drafter==ScGpuDrafter.tool_scaffold && d1.k==8 && abs(d1.expected_speedup-(9.0/18.0)*10.0)<1e-12;
+    // scaffold_k=1 works; max_k_scaffold=0 skips scaffold; exact 1.0x tie (gamma==base) skips scaffold!
+    q1_one:=base_q;q1_one.scaffold_k=1;
+    #assert sc_gpu_select(pol,q1_one).drafter==ScGpuDrafter.tool_scaffold && sc_gpu_select(pol,q1_one).k==1;
+    p_nosc:=pol;p_nosc.max_k_scaffold=0;#assert sc_gpu_select(p_nosc,q1_one).drafter==ScGpuDrafter.dflash2;
+    p_sc1:=pol;p_sc1.max_k_scaffold=1;#assert sc_gpu_select(p_sc1,q1).k==1;
+    q1_tie:=q1_one;q1_tie.dflash_loaded=false;q1_tie.mtp_loaded=false;q1_tie.verify_per_tok_ms=10.0;
+    #assert sc_gpu_select(pol,q1_tie).drafter==ScGpuDrafter.off;
+    // At exact c_cutoff=5, scaffold still runs; at 6, hard cutoff to off!
+    q1_c5:=q1_one;q1_c5.concurrency=5;#assert sc_gpu_select(pol,q1_c5).drafter==ScGpuDrafter.tool_scaffold;
+    q1_c6:=q1_one;q1_c6.concurrency=6;#assert sc_gpu_select(pol,q1_c6).drafter==ScGpuDrafter.off;
+
+    // Tier 2: Unique Workspace AST N-gram wins when no scaffold is active (exact geometric expected speedup + boundaries)
+    q2:=base_q;q2.ngram_k=8;q2.ngram_unique=true;
+    d2:=sc_gpu_select(pol,q2);
+    en6:=1.0+0.85+0.85*0.85+0.85*0.85*0.85+0.85*0.85*0.85*0.85+0.85*0.85*0.85*0.85*0.85+0.85*0.85*0.85*0.85*0.85*0.85;
+    #assert d2.status==ScStatus.ok && d2.drafter==ScGpuDrafter.ngram_ast && d2.k==6 && abs(d2.expected_speedup-(en6/16.0)*10.0)<1e-12;
+    q2_one:=base_q;q2_one.ngram_k=1;q2_one.ngram_unique=true;
+    #assert sc_gpu_select(pol,q2_one).drafter==ScGpuDrafter.ngram_ast && sc_gpu_select(pol,q2_one).k==1;
+    p_nong:=pol;p_nong.max_k_ngram=0;#assert sc_gpu_select(p_nong,q2_one).drafter==ScGpuDrafter.dflash2;
+    p_ng1:=pol;p_ng1.max_k_ngram=1;#assert sc_gpu_select(p_ng1,q2).k==1;
+    // Exact 1.0x tie for ngram k=1: en=1.85, base=10.0, gamma=8.5 -> 1.85/18.5*10 = 1.0 -> must NOT select ngram!
+    q2_tie:=q2_one;q2_tie.dflash_loaded=false;q2_tie.mtp_loaded=false;q2_tie.verify_per_tok_ms=8.5;
+    #assert sc_gpu_select(pol,q2_tie).drafter==ScGpuDrafter.off;
+
+    // Non-unique N-gram falls through to Tier 3 (DFlash2 at C=1 with ema_tau >= 3.5; exact boundary & exact speedup!)
+    q3:=base_q;q3.ngram_k=6;q3.ngram_unique=false;
+    d3:=sc_gpu_select(pol,q3);
+    #assert d3.status==ScStatus.ok && d3.drafter==ScGpuDrafter.dflash2 && d3.k==7 && abs(d3.expected_speedup-(4.2/19.0)*10.0)<1e-12;
+    q3_edge:=base_q;q3_edge.ema_tau_dflash=3.5;#assert sc_gpu_select(pol,q3_edge).drafter==ScGpuDrafter.dflash2;
+    q3_below:=base_q;q3_below.ema_tau_dflash=3.4;#assert sc_gpu_select(pol,q3_below).drafter==ScGpuDrafter.mtp;
+    p_nodf:=pol;p_nodf.max_k_dflash=0;#assert sc_gpu_select(p_nodf,base_q).drafter==ScGpuDrafter.mtp;
+    p_df1:=pol;p_df1.max_k_dflash=1;#assert sc_gpu_select(p_df1,base_q).drafter==ScGpuDrafter.dflash2 && sc_gpu_select(p_df1,base_q).k==1;
+    // Exact 1.0x tie for DFlash2 (tau=3.5, base=10, cost=35 -> sp=1.0) falls through to MTP!
+    q3_tie:=base_q;q3_tie.ema_tau_dflash=3.5;q3_tie.verify_per_tok_ms=3.0;q3_tie.dflash_draft_ms=4.0;q3_tie.mtp_loaded=false;
+    #assert sc_gpu_select(pol,q3_tie).drafter==ScGpuDrafter.off;
+    // Slow verify DFlash2 falls through to MTP
+    q3b:=base_q;q3b.ema_tau_dflash=3.6;q3b.verify_per_tok_ms=3.0;q3b.dflash_draft_ms=7.0;q3b.mtp_draft_ms=0.5;
+    d3b:=sc_gpu_select(pol,q3b);
+    #assert d3b.status==ScStatus.ok && d3b.drafter==ScGpuDrafter.mtp && d3b.k>=1 && d3b.k<=3;
+
+    // Tier 4: C=1..4 multi-slot MTP (exact boundaries C=4 ok, C=5 off, mtp_loaded=false off, exact speedup!)
+    q_m1:=base_q;q_m1.dflash_loaded=false;
+    d_m1:=sc_gpu_select(pol,q_m1);
+    em3:=1.0+0.75+0.75*0.75+0.75*0.75*0.75;
+    #assert d_m1.drafter==ScGpuDrafter.mtp && d_m1.k==3 && abs(d_m1.expected_speedup-(em3/16.0)*10.0)<1e-12;
+    p_nomtp:=pol;p_nomtp.max_k_mtp_c1=0;#assert sc_gpu_select(p_nomtp,q_m1).drafter==ScGpuDrafter.off;
+    q_m_un:=q_m1;q_m_un.mtp_loaded=false;#assert sc_gpu_select(pol,q_m_un).drafter==ScGpuDrafter.off;
+    q_m1_min:=q_m1;q_m1_min.ema_accept_mtp=0.45;#assert sc_gpu_select(pol,q_m1_min).drafter==ScGpuDrafter.mtp;
+    // Exact 1.0x tie for MTP k=1 (alpha=0.5, base=10, gamma+draft=5 -> 1.5/15*10 = 1.0 -> off!)
+    q_m_tie:=q_m1;q_m_tie.ema_accept_mtp=0.50;q_m_tie.verify_per_tok_ms=4.0;q_m_tie.mtp_draft_ms=1.0;
+    #assert sc_gpu_select(pol,q_m_tie).drafter==ScGpuDrafter.off;
+    // Tie between k=1 and k=2 keeps smaller k=1 (em1=1.5, cost1=12 -> 1.25; em2=1.75, cost2=14 -> 1.25!)
+    q_k12:=q_m1;q_k12.ema_accept_mtp=0.50;q_k12.verify_per_tok_ms=1.0;q_k12.mtp_draft_ms=1.0;
+    #assert sc_gpu_select(pol,q_k12).drafter==ScGpuDrafter.mtp && sc_gpu_select(pol,q_k12).k==1;
+
+    q4:=base_q;q4.concurrency=2;
+    d4:=sc_gpu_select(pol,q4);
+    #assert d4.status==ScStatus.ok && d4.drafter==ScGpuDrafter.mtp && d4.k==2 && d4.expected_speedup>1.0;
+    q4_at4:=base_q;q4_at4.concurrency=4;#assert sc_gpu_select(pol,q4_at4).drafter==ScGpuDrafter.mtp && sc_gpu_select(pol,q4_at4).k==2;
+    q4_at5:=base_q;q4_at5.concurrency=5;#assert sc_gpu_select(pol,q4_at5).drafter==ScGpuDrafter.off;
+    q4_e55:=q4;q4_e55.ema_accept_mtp=0.55;#assert sc_gpu_select(pol,q4_e55).drafter==ScGpuDrafter.mtp && sc_gpu_select(pol,q4_e55).k==2;
+    q4_low:=q4;q4_low.ema_accept_mtp=0.54;#assert sc_gpu_select(pol,q4_low).drafter==ScGpuDrafter.mtp && sc_gpu_select(pol,q4_low).k==1;
+    q4_zero:=q4;q4_zero.ema_accept_mtp=0.40;#assert sc_gpu_select(pol,q4_zero).drafter==ScGpuDrafter.off && sc_gpu_select(pol,q4_zero).k==0;
+
+    // High-temperature creative throttling boundaries: temp=0.80 & alpha=0.34 -> off; temp=0.79 & alpha=0.34 -> off by alpha_c1_min;
+    // use custom policy with alpha_c1_min=0.30 to test exact temp==0.80 and alpha==0.35 boundary!
+    p_ht:=pol;p_ht.alpha_c1_min=0.30;
+    q_ht:=q_m1;q_ht.temperature=0.80;q_ht.ema_accept_mtp=0.34;#assert sc_gpu_select(p_ht,q_ht).drafter==ScGpuDrafter.off;
+    q_ht.ema_accept_mtp=0.35;#assert sc_gpu_select(p_ht,q_ht).drafter==ScGpuDrafter.mtp;
+    q_ht.temperature=0.79;q_ht.ema_accept_mtp=0.34;#assert sc_gpu_select(p_ht,q_ht).drafter==ScGpuDrafter.mtp;
+
+    // Tier 5: High concurrency C=8, 16 -> K=0
+    q_c8:=q1;q_c8.concurrency=8;#assert sc_gpu_select(pol,q_c8).drafter==ScGpuDrafter.off && sc_gpu_select(pol,q_c8).k==0;
+    q_c16:=q1;q_c16.concurrency=16;#assert sc_gpu_select(pol,q_c16).drafter==ScGpuDrafter.off && sc_gpu_select(pol,q_c16).k==0;
+
+    // Forced modes: off, ngram, dflash2, mtp
+    qf:=q1;qf.forced_mode=SC_MODE_OFF;#assert sc_gpu_select(pol,qf).drafter==ScGpuDrafter.off;
+    qf=base_q;qf.forced_mode=SC_MODE_NGRAM;#assert sc_gpu_select(pol,qf).drafter==ScGpuDrafter.off;
+    qf=base_q;qf.forced_mode=SC_MODE_NGRAM;qf.ngram_k=4;qf.ngram_unique=true;#assert sc_gpu_select(pol,qf).drafter==ScGpuDrafter.ngram_ast && sc_gpu_select(pol,qf).k==4;
+    qf=base_q;qf.forced_mode=SC_MODE_DFLASH2;qf.ema_tau_dflash=2.0;#assert sc_gpu_select(pol,qf).drafter==ScGpuDrafter.dflash2 && sc_gpu_select(pol,qf).k==7;
+    qf.concurrency=2;#assert sc_gpu_select(pol,qf).drafter==ScGpuDrafter.off;
+    qf=q1;qf.forced_mode=SC_MODE_MTP;#assert sc_gpu_select(pol,qf).drafter==ScGpuDrafter.mtp && sc_gpu_select(pol,qf).k==3;
+
+    // Roofline calibration & exact boundaries (k_probe == 1, 8)
+    fit:=sc_gpu_calibrate_roofline(10.0,14.0,2);
+    #assert fit.status==ScStatus.ok && fit.base_ms==10.0 && fit.gamma_ms==2.0 && abs(fit.breakeven_alpha-0.2)<1e-12;
+    #assert sc_gpu_calibrate_roofline(10.0,12.0,1).status==ScStatus.ok && sc_gpu_calibrate_roofline(10.0,18.0,8).status==ScStatus.ok;
+    fit_cl:=sc_gpu_calibrate_roofline(10.0,9.0,2);
+    #assert fit_cl.status==ScStatus.ok && fit_cl.gamma_ms==0.0 && fit_cl.breakeven_alpha==0.0;
+    #assert sc_gpu_calibrate_roofline(0.0,14.0,2).status==ScStatus.timing;
+    #assert sc_gpu_calibrate_roofline(10.0,0.0,2).status==ScStatus.timing;
+    #assert sc_gpu_calibrate_roofline(10.0,14.0,0).status==ScStatus.draft_k;
+    #assert sc_gpu_calibrate_roofline(10.0,14.0,9).status==ScStatus.draft_k;
+
+    // IR7 witness binding exact boundaries (0, 8, trunc 1, trunc full_m)
+    #assert sc_gpu_ir7_witness_count(0,0,false,0)==1;
+    #assert sc_gpu_ir7_witness_count(8,8,false,0)==9;
+    #assert sc_gpu_ir7_witness_count(2,3,false,0)==3;
+    #assert sc_gpu_ir7_witness_count(0,3,false,0)==1;
+    #assert sc_gpu_ir7_witness_count(3,3,true,1)==1;
+    #assert sc_gpu_ir7_witness_count(3,3,true,4)==4;
+    #assert sc_gpu_ir7_witness_count(3,3,true,0)== -1;
+    #assert sc_gpu_ir7_witness_count(3,3,true,5)== -1;
+    #assert sc_gpu_ir7_witness_count(4,3,false,0)== -1;
+    #assert sc_gpu_ir7_witness_count(-1,3,false,0)== -1;
+    #assert sc_gpu_ir7_witness_count(0,-1,false,0)== -1;
+    #assert sc_gpu_ir7_witness_count(0,9,false,0)== -1;
+
+    // Validation refusals & exact 1-boundaries on sc_gpu_select
+    qb:=base_q;qb.concurrency=0;#assert sc_gpu_select(pol,qb).status==ScStatus.concurrency;
+    qb=base_q;qb.concurrency=33;#assert sc_gpu_select(pol,qb).status==ScStatus.concurrency;
+    qb=base_q;qb.forced_mode=4;#assert sc_gpu_select(pol,qb).status==ScStatus.ok;
+    qb=base_q;qb.forced_mode=5;#assert sc_gpu_select(pol,qb).status==ScStatus.source;
+    qb=base_q;qb.scaffold_k=-1;#assert sc_gpu_select(pol,qb).status==ScStatus.config;
+    qb=base_q;qb.ngram_k=-1;#assert sc_gpu_select(pol,qb).status==ScStatus.config;
+    p1:=pol;p1.c_max_dflash=1;p1.c_max_mtp=1;p1.c_cutoff=1;#assert sc_gpu_select(p1,base_q).status==ScStatus.ok;
+    pbad:=pol;pbad.c_cutoff=0;#assert sc_gpu_select(pbad,base_q).status==ScStatus.config;
+    pbad=pol;pbad.c_max_dflash=0;#assert sc_gpu_select(pbad,base_q).status==ScStatus.config;
+    pbad=pol;pbad.c_max_mtp=0;#assert sc_gpu_select(pbad,base_q).status==ScStatus.config;
+    qb=base_q;qb.ema_accept_mtp=1.1;#assert sc_gpu_select(pol,qb).status==ScStatus.probability;
+    qb=base_q;qb.ema_tau_dflash=0.9;#assert sc_gpu_select(pol,qb).status==ScStatus.probability;
+    qb=base_q;qb.temperature=-0.1;#assert sc_gpu_select(pol,qb).status==ScStatus.probability;
+    qb=base_q;qb.base_decode_ms=0.0;#assert sc_gpu_select(pol,qb).status==ScStatus.timing;
+    qb=base_q;qb.verify_per_tok_ms=-0.1;#assert sc_gpu_select(pol,qb).status==ScStatus.timing;
+    qb=base_q;qb.dflash_draft_ms=-0.1;#assert sc_gpu_select(pol,qb).status==ScStatus.timing;
+    qb=base_q;qb.mtp_draft_ms=-0.1;#assert sc_gpu_select(pol,qb).status==ScStatus.timing;
+
+    #assert sc_gpu_drafter_name(ScGpuDrafter.off)=="off" && sc_gpu_drafter_name(ScGpuDrafter.tool_scaffold)=="tool_scaffold";
+    #assert sc_gpu_drafter_name(ScGpuDrafter.ngram_ast)=="ngram_ast" && sc_gpu_drafter_name(ScGpuDrafter.dflash2)=="dflash2" && sc_gpu_drafter_name(ScGpuDrafter.mtp)=="mtp";
+}
+
+#forall "sc_gpu_select never chooses negative-speedup speculation in auto mode across C=1..32" conc:1..<33, alpha_i:0..<9 {
+    pol:=sc_gpu_default_policy();
+    q:=ScGpuQuery.{
+        concurrency=conc,
+        forced_mode=SC_MODE_AUTO,
+        scaffold_k=ifx conc%3==0 then 4 else 0,
+        ngram_k=ifx conc%2==0 then 5 else 0,
+        ngram_unique=(conc%2==0),
+        dflash_loaded=true,
+        mtp_loaded=true,
+        ema_tau_dflash=1.0+cast(f64)alpha_i*0.5,
+        ema_accept_mtp=cast(f64)alpha_i/8.0,
+        temperature=0.0,
+        base_decode_ms=10.0,
+        verify_per_tok_ms=1.0+cast(f64)(conc/4)*3.0,
+        dflash_draft_ms=3.0,
+        mtp_draft_ms=1.0
+    };
+    d:=sc_gpu_select(pol,q);
+    #assert d.status==ScStatus.ok;
+    #assert d.expected_speedup>=1.0;
+    if conc>pol.c_cutoff {#assert d.drafter==ScGpuDrafter.off && d.k==0;}
+    if d.drafter==ScGpuDrafter.off {#assert d.k==0 && d.expected_speedup==1.0;}
+    else {#assert d.k>=1 && d.k<=SC_MAX_K && d.expected_speedup>1.0;}
+}
