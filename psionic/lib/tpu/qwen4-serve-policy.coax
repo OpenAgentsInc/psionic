@@ -1,8 +1,12 @@
-// Coax #authority Cloud TPU serving policy for IE-18 (psionic#1238):
+// Coax #authority Cloud TPU serving policy for IE-18 (psionic#1238) & IE-17 (psionic#1237):
 //   1. Per-slot graceful <think> budget cap with deterministic post-</think> token reserve
 //      so long derivations never hit finish_reason="length" inside unclosed <think>.
 //   2. ITL-fair adaptive prefill chunk pacing (T = 128 -> 64 -> 32) so concurrent uncached
 //      long prefills never starve active decode streams (preserving P99 ITL < 35 ms).
+//   3. Salted G1/G2 prefix snapshot admission, 64-token chunk alignment, zero cross-salt
+//      reuse, tier placement/demotion/eviction, and --zdr TTL expiry.
+//   4. Per-slot dynamic LoRA cartridge bounds validation, scale clamp [0.0, 2.0], and
+//      any_nonzero_lora fast-skip predicate.
 //
 // Checks:
 //   ./vendor/coax/coax/bin/coax test psionic/lib/tpu/qwen4-serve-policy.coax
@@ -12,6 +16,20 @@
 TpuQ4PrefillPace :: struct {
     chunks_this_step: int;
     max_chunk_tokens: int;
+}
+
+TpuPrefixAlign :: struct {
+    aligned_tokens: int;
+    chunk_count:    int;
+    admissible:     bool;
+}
+
+TpuPrefixTierAction :: enum u8 {
+    reject;
+    place_g1;
+    demote_g1_to_g2;
+    place_g2;
+    evict_g2;
 }
 
 // Compute effective <think> token cap before deterministic `\n</think>\n\n` injection.
@@ -63,6 +81,128 @@ tpu_q4_prefill_pacing :: (
     even_step := (step_seq % 2) == 0;
     chunks := ifx even_step then 1 else 0;
     return TpuQ4PrefillPace.{ chunks_this_step = chunks, max_chunk_tokens = s_short };
+}
+
+// Align prompt token count down to a chunk_size (default 64) boundary for HMAC-SHA256 prefix
+// snapshot admission. Returns admissible=false when prompt_tokens < max(chunk_size, min_tokens).
+tpu_q4_prefix_align :: (
+    prompt_tokens: int,
+    min_tokens: int,
+    chunk_size: int
+) -> TpuPrefixAlign #export_c #effects(all) {
+    cs := ifx chunk_size > 0 then chunk_size else 64;
+    mt := ifx min_tokens > cs then min_tokens else cs; // mutant: equivalent (min_tokens == cs yields cs in both branches)
+    if prompt_tokens < mt {
+        return TpuPrefixAlign.{ aligned_tokens = 0, chunk_count = 0, admissible = false };
+    }
+    chunks := prompt_tokens / cs;
+    aligned := chunks * cs;
+    return TpuPrefixAlign.{ aligned_tokens = aligned, chunk_count = chunks, admissible = true };
+}
+
+// Compute longest chunk-aligned reusable prefix length for a prompt of prompt_tokens tokens
+// against a cached snapshot of cached_tokens tokens, strictly preserving >= 1 trailing token
+// so final logits are always produced by prefill/decode.
+tpu_q4_prefix_match_len :: (
+    prompt_tokens: int,
+    cached_tokens: int,
+    chunk_size: int
+) -> int #export_c #effects(all) {
+    if prompt_tokens < 2 || cached_tokens < 1 {
+        return 0;
+    }
+    cs := ifx chunk_size > 0 then chunk_size else 64;
+    cap := prompt_tokens - 1;
+    raw := ifx cached_tokens < cap then cached_tokens else cap; // mutant: equivalent (equal values yield same length)
+    return (raw / cs) * cs;
+}
+
+// Strict multi-tenant isolation & --zdr TTL expiry gate: zero cross-salt reuse.
+tpu_q4_prefix_salt_match :: (
+    req_salt_lo: u64,
+    req_salt_hi: u64,
+    entry_salt_lo: u64,
+    entry_salt_hi: u64,
+    entry_valid: bool,
+    now_ms: int,
+    expires_ms: int
+) -> bool #export_c #effects(all) {
+    if !entry_valid {
+        return false;
+    }
+    if expires_ms > 0 && now_ms >= expires_ms {
+        return false;
+    }
+    return req_salt_lo == entry_salt_lo && req_salt_hi == entry_salt_hi;
+}
+
+// Decide G1 (TPU HBM ring) -> G2 (host RAM LRU) placement, demotion, or eviction action.
+tpu_q4_prefix_placement :: (
+    entry_bytes: int,
+    g1_used: int,
+    g1_cap: int,
+    g1_slots: int,
+    g1_max_slots: int,
+    g2_used: int,
+    g2_cap: int
+) -> TpuPrefixTierAction #export_c #effects(all) {
+    if entry_bytes <= 0 {
+        return TpuPrefixTierAction.reject;
+    }
+    if g1_max_slots > 0 && entry_bytes <= g1_cap {
+        if g1_used + entry_bytes <= g1_cap && g1_slots < g1_max_slots {
+            return TpuPrefixTierAction.place_g1;
+        }
+        return TpuPrefixTierAction.demote_g1_to_g2;
+    }
+    if entry_bytes <= g2_cap {
+        if g2_used + entry_bytes <= g2_cap {
+            return TpuPrefixTierAction.place_g2;
+        }
+        return TpuPrefixTierAction.evict_g2;
+    }
+    return TpuPrefixTierAction.reject;
+}
+
+// Effective prefix TTL in milliseconds under --zdr (defaults to 900s = 15 min, caps at 1800s = 30 min).
+tpu_q4_prefix_zdr_ttl_ms :: (zdr_enabled: bool, req_ttl_sec: int) -> int #export_c #effects(all) {
+    if req_ttl_sec > 0 {
+        eff_sec := ifx zdr_enabled && req_ttl_sec > 1800 then 1800 else req_ttl_sec; // mutant: equivalent (req_ttl_sec == 1800 yields 1800 in both branches)
+        return eff_sec * 1000;
+    }
+    if zdr_enabled {
+        return 900 * 1000;
+    }
+    return 0;
+}
+
+// Validate per-slot dynamic LoRA cartridge ID against configured bank size K_max (0 = base/flagship).
+tpu_q4_lora_slot_valid :: (lora_id: int, k_max: int) -> bool #export_c #effects(all) {
+    eff_k := ifx k_max > 1 then k_max else 1; // mutant: equivalent (k_max == 1 yields 1 in both branches)
+    return lora_id >= 0 && lora_id < eff_k;
+}
+
+// Clamp per-slot dynamic LoRA scale in milli-units to [0, 2000] (i.e. [0.0, 2.0]).
+tpu_q4_lora_clamp_scale_milli :: (scale_milli: int) -> int #export_c #effects(all) {
+    if scale_milli < 0 { return 0; } // mutant: equivalent (scale_milli == 0 yields 0 in both branches)
+    if scale_milli > 2000 { return 2000; } // mutant: equivalent (scale_milli == 2000 yields 2000 in both branches)
+    return scale_milli;
+}
+
+// Fast-skip predicate: returns true iff at least one active slot in slot_ids[0..count) selects
+// a valid non-zero dynamic LoRA cartridge (1 <= slot_lora_id < k_max).
+tpu_q4_lora_any_nonzero :: (slot_ids: [] int, count: int, k_max: int) -> bool #export_c #effects(all) {
+    if count <= 0 { // mutant: equivalent (when count == 0, lim == 0 so loop 0..<0 executes 0 times and returns false)
+        return false;
+    }
+    lim := ifx count < slot_ids.count then count else slot_ids.count; // mutant: equivalent (equal values yield same bound)
+    for i: 0..<lim {
+        id := slot_ids[i];
+        if id > 0 && id < k_max {
+            return true;
+        }
+    }
+    return false;
 }
 
 #test "tpu_q4_effective_think_budget disables on non-positive inputs and clamps to max_tokens & ctx_rem reserves" {
@@ -131,4 +271,140 @@ tpu_q4_prefill_pacing :: (
     #assert eb >= 1 && eb <= req_b;
     #assert eb + 3 + 32 <= mt;
     #assert eb + 3 + 32 <= ctx;
+}
+
+#test "tpu_q4_prefix_align and match_len enforce 64-token boundaries and trailing token reserve" {
+    a0 := tpu_q4_prefix_align(63, 64, 64);
+    #assert !a0.admissible && a0.aligned_tokens == 0 && a0.chunk_count == 0;
+
+    a1 := tpu_q4_prefix_align(64, 64, 64);
+    #assert a1.admissible && a1.aligned_tokens == 64 && a1.chunk_count == 1;
+
+    a2 := tpu_q4_prefix_align(191, 64, 64);
+    #assert a2.admissible && a2.aligned_tokens == 128 && a2.chunk_count == 2;
+
+    a_def := tpu_q4_prefix_align(130, 0, 0);
+    #assert a_def.admissible && a_def.aligned_tokens == 128 && a_def.chunk_count == 2;
+
+    a_min := tpu_q4_prefix_align(127, 128, 64);
+    #assert !a_min.admissible;
+    a_min_ok := tpu_q4_prefix_align(128, 128, 64);
+    #assert a_min_ok.admissible && a_min_ok.aligned_tokens == 128 && a_min_ok.chunk_count == 2;
+
+    a_cs1 := tpu_q4_prefix_align(1, 1, 1);
+    #assert a_cs1.admissible && a_cs1.aligned_tokens == 1 && a_cs1.chunk_count == 1;
+
+    #assert tpu_q4_prefix_match_len(1, 64, 64) == 0;
+    #assert tpu_q4_prefix_match_len(0, 64, 64) == 0;
+    #assert tpu_q4_prefix_match_len(-10, -5, 1) == 0;
+    #assert tpu_q4_prefix_match_len(128, 0, 64) == 0;
+    #assert tpu_q4_prefix_match_len(128, -5, 1) == 0;
+    #assert tpu_q4_prefix_match_len(1, 5, 1) == 0;
+    // Prompt=128 with cached=128 must leave >=1 trailing token -> cap=127 -> aligned 64
+    #assert tpu_q4_prefix_match_len(128, 128, 64) == 64;
+    // Prompt=129 with cached=128 -> cap=128 -> aligned 128
+    #assert tpu_q4_prefix_match_len(129, 128, 64) == 128;
+    // Prompt=200 with cached=128 -> aligned 128
+    #assert tpu_q4_prefix_match_len(200, 128, 64) == 128;
+    // Default chunk_size=0 -> 64
+    #assert tpu_q4_prefix_match_len(200, 192, 0) == 192;
+    // Custom chunk_size=1
+    #assert tpu_q4_prefix_match_len(2, 1, 1) == 1;
+}
+
+#test "tpu_q4_prefix_salt_match, placement, and zdr_ttl_ms enforce strict tenant isolation and tier rules" {
+    // Exact salt match + valid + unexpired
+    #assert tpu_q4_prefix_salt_match(11, 22, 11, 22, true, 1000, 5000);
+    // No TTL (expires_ms == 0) never expires
+    #assert tpu_q4_prefix_salt_match(11, 22, 11, 22, true, 999999, 0);
+    // Exact expires_ms == 1 boundary
+    #assert !tpu_q4_prefix_salt_match(11, 22, 11, 22, true, 1, 1);
+    #assert tpu_q4_prefix_salt_match(11, 22, 11, 22, true, 0, 1);
+    // Invalid entry rejected
+    #assert !tpu_q4_prefix_salt_match(11, 22, 11, 22, false, 1000, 5000);
+    // Expired at exact boundary now_ms == expires_ms
+    #assert !tpu_q4_prefix_salt_match(11, 22, 11, 22, true, 5000, 5000);
+    #assert tpu_q4_prefix_salt_match(11, 22, 11, 22, true, 4999, 5000);
+    // Cross-salt mismatch (lo or hi) rejected
+    #assert !tpu_q4_prefix_salt_match(12, 22, 11, 22, true, 1000, 5000);
+    #assert !tpu_q4_prefix_salt_match(11, 23, 11, 22, true, 1000, 5000);
+
+    // Placement: invalid size rejected, exact 1-byte and full-cap boundaries
+    #assert tpu_q4_prefix_placement(0, 0, 1000, 0, 8, 0, 4000) == TpuPrefixTierAction.reject;
+    #assert tpu_q4_prefix_placement(-10, 0, 1000, 0, 8, 0, 4000) == TpuPrefixTierAction.reject;
+    #assert tpu_q4_prefix_placement(1, 0, 1, 0, 1, 0, 1) == TpuPrefixTierAction.place_g1;
+    #assert tpu_q4_prefix_placement(1000, 0, 1000, 0, 1, 0, 4000) == TpuPrefixTierAction.place_g1;
+    // Fits in G1 (exact byte boundary & slot headroom)
+    #assert tpu_q4_prefix_placement(100, 900, 1000, 7, 8, 0, 4000) == TpuPrefixTierAction.place_g1;
+    // G1 slot full -> demote G1 to G2
+    #assert tpu_q4_prefix_placement(100, 500, 1000, 8, 8, 0, 4000) == TpuPrefixTierAction.demote_g1_to_g2;
+    // G1 bytes full -> demote G1 to G2
+    #assert tpu_q4_prefix_placement(101, 900, 1000, 2, 8, 0, 4000) == TpuPrefixTierAction.demote_g1_to_g2;
+    // Entry larger than G1 cap -> goes to G2 directly if fits (including exact == g2_cap)
+    #assert tpu_q4_prefix_placement(1500, 0, 1000, 0, 8, 2500, 4000) == TpuPrefixTierAction.place_g2;
+    #assert tpu_q4_prefix_placement(4000, 0, 1000, 0, 8, 0, 4000) == TpuPrefixTierAction.place_g2;
+    // G1 disabled (g1_cap=0 or g1_max_slots=0) -> goes to G2
+    #assert tpu_q4_prefix_placement(500, 0, 0, 0, 8, 0, 4000) == TpuPrefixTierAction.place_g2;
+    #assert tpu_q4_prefix_placement(500, 0, 1000, 0, 0, 0, 4000) == TpuPrefixTierAction.place_g2;
+    // G2 full -> evict_g2
+    #assert tpu_q4_prefix_placement(1500, 0, 1000, 0, 8, 2501, 4000) == TpuPrefixTierAction.evict_g2;
+    // Too big for both G1 and G2 -> reject
+    #assert tpu_q4_prefix_placement(5000, 0, 1000, 0, 8, 0, 4000) == TpuPrefixTierAction.reject;
+    #assert tpu_q4_prefix_placement(500, 0, 0, 0, 0, 0, 0) == TpuPrefixTierAction.reject;
+
+    // ZDR TTL
+    #assert tpu_q4_prefix_zdr_ttl_ms(false, 0) == 0;
+    #assert tpu_q4_prefix_zdr_ttl_ms(true, 0) == 900000;
+    #assert tpu_q4_prefix_zdr_ttl_ms(false, 1) == 1000;
+    #assert tpu_q4_prefix_zdr_ttl_ms(false, 3600) == 3600000;
+    #assert tpu_q4_prefix_zdr_ttl_ms(true, 1800) == 1800000;
+    #assert tpu_q4_prefix_zdr_ttl_ms(true, 1801) == 1800000;
+    #assert tpu_q4_prefix_zdr_ttl_ms(true, 600) == 600000;
+}
+
+#test "tpu_q4_lora slot validation, scale clamp, and any_nonzero fast-skip predicate" {
+    // Bank disabled (k_max < 1): only lora_id == 0 is valid
+    #assert tpu_q4_lora_slot_valid(0, 0);
+    #assert !tpu_q4_lora_slot_valid(1, 0);
+    #assert !tpu_q4_lora_slot_valid(-1, 0);
+
+    // Bank enabled (k_max = 8): 0..7 valid, <0 or >=8 invalid
+    #assert tpu_q4_lora_slot_valid(0, 8);
+    #assert tpu_q4_lora_slot_valid(7, 8);
+    #assert !tpu_q4_lora_slot_valid(-1, 8);
+    #assert !tpu_q4_lora_slot_valid(8, 8);
+    #assert tpu_q4_lora_slot_valid(0, 1);
+    #assert !tpu_q4_lora_slot_valid(1, 1);
+    #assert tpu_q4_lora_slot_valid(1, 2);
+
+    // Scale clamp [0, 2000]
+    #assert tpu_q4_lora_clamp_scale_milli(-50) == 0;
+    #assert tpu_q4_lora_clamp_scale_milli(0) == 0;
+    #assert tpu_q4_lora_clamp_scale_milli(1000) == 1000;
+    #assert tpu_q4_lora_clamp_scale_milli(2000) == 2000;
+    #assert tpu_q4_lora_clamp_scale_milli(2500) == 2000;
+
+    // Fast-skip predicate
+    ids_zero: [4] int;
+    ids_mix:  [4] int; ids_mix[1] = 2; ids_mix[3] = 1;
+    ids_first: [4] int; ids_first[0] = 1;
+    ids_oob:  [4] int; ids_oob[1] = 8; ids_oob[2] = -1; ids_oob[3] = 99;
+    #assert !tpu_q4_lora_any_nonzero(ids_zero[..], 4, 8);
+    #assert tpu_q4_lora_any_nonzero(ids_mix[..], 4, 8);
+    #assert tpu_q4_lora_any_nonzero(ids_first[..], 1, 2); // index 0 with id == 1, k_max == 2
+    #assert !tpu_q4_lora_any_nonzero(ids_first[..], -1, 2);
+    #assert !tpu_q4_lora_any_nonzero(ids_mix[..], 1, 8); // only inspects ids_mix[0] == 0
+    #assert tpu_q4_lora_any_nonzero(ids_mix[..], 2, 8);  // inspects ids_mix[1] == 2
+    #assert !tpu_q4_lora_any_nonzero(ids_mix[..], 0, 8);
+    #assert !tpu_q4_lora_any_nonzero(ids_mix[..], 4, 1); // k_max <= 1 => no non-zero cartridges
+    #assert !tpu_q4_lora_any_nonzero(ids_oob[..], 4, 8);
+    #assert tpu_q4_lora_any_nonzero(ids_mix[..], 10, 8); // count > len safely clamped
+}
+
+#forall "tpu_q4_prefix_match_len is 64-aligned and strictly less than prompt_tokens" k: 1..<64 {
+    pt := k * 64 + (k % 17);
+    ct := k * 64;
+    m := tpu_q4_prefix_match_len(pt, ct, 64);
+    #assert m >= 0 && m < pt;
+    #assert (m % 64) == 0;
 }

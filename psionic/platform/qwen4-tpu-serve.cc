@@ -12,11 +12,17 @@
 #include "tpu-qwen4-loader.h"
 #include "qwen4-tokenizer.h"
 #include "qwen4-serve-tpu-coax.h"
+#include "psionic-exec-call.h"
+#ifndef PSIONIC_EXEC_CALL_EMBEDDED
+#define PSIONIC_EXEC_CALL_EMBEDDED 1
+#include "psionic-exec-call.c"
+#endif
 
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -71,6 +77,697 @@ static double now_sec() {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
+
+static int64_t now_mono_ms() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+/* Explicit volatile zeroization barrier (immune to dead-store elimination, --zdr safe). */
+static void tpu_secure_bzero(void *ptr, size_t len) {
+    if (!ptr || len == 0) return;
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len--) *p++ = 0;
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ __volatile__("" : : "r"(ptr) : "memory");
+#endif
+}
+
+/* FIPS 180-4 SHA-256 & RFC 2104 HMAC-SHA256 using psionic-exec-call's verified PsecSha256 core. */
+static void tpu_sha256_bytes(const void *data, size_t len, uint8_t out32[32]) {
+    PsecSha256 st;
+    psec_sha_init(&st);
+    if (data && len > 0) psec_sha_update(&st, (const uint8_t *)data, len);
+    psec_sha_final(&st, out32);
+}
+
+static void tpu_hmac_sha256(const uint8_t *key, size_t key_len,
+                            const uint8_t *msg, size_t msg_len,
+                            uint8_t out32[32]) {
+    uint8_t kblock[64];
+    memset(kblock, 0, sizeof(kblock));
+    if (key && key_len > 64) {
+        tpu_sha256_bytes(key, key_len, kblock);
+    } else if (key && key_len > 0) {
+        memcpy(kblock, key, key_len);
+    }
+    uint8_t ipad[64], opad[64];
+    for (int i = 0; i < 64; i++) {
+        ipad[i] = (uint8_t)(kblock[i] ^ 0x36u);
+        opad[i] = (uint8_t)(kblock[i] ^ 0x5cu);
+    }
+    uint8_t inner[32];
+    PsecSha256 st;
+    psec_sha_init(&st);
+    psec_sha_update(&st, ipad, 64);
+    if (msg && msg_len > 0) psec_sha_update(&st, msg, msg_len);
+    psec_sha_final(&st, inner);
+
+    psec_sha_init(&st);
+    psec_sha_update(&st, opad, 64);
+    psec_sha_update(&st, inner, 32);
+    psec_sha_final(&st, out32);
+
+    tpu_secure_bzero(kblock, sizeof(kblock));
+    tpu_secure_bzero(ipad, sizeof(ipad));
+    tpu_secure_bzero(opad, sizeof(opad));
+    tpu_secure_bzero(inner, sizeof(inner));
+}
+
+static void tpu_derive_salt_ids(const std::string &tenant_salt, uint64_t &salt_lo, uint64_t &salt_hi) {
+    static const char kPfx[] = "PSIONIC_TPU_SALT_V1:";
+    PsecSha256 st;
+    psec_sha_init(&st);
+    psec_sha_update(&st, (const uint8_t *)kPfx, sizeof(kPfx) - 1);
+    if (!tenant_salt.empty()) {
+        psec_sha_update(&st, (const uint8_t *)tenant_salt.data(), tenant_salt.size());
+    }
+    uint8_t dig[32];
+    psec_sha_final(&st, dig);
+    memcpy(&salt_lo, dig, 8);
+    memcpy(&salt_hi, dig + 8, 8);
+}
+
+static void tpu_compute_prefix_hmac(const std::string &tenant_salt,
+                                    int lora_id, int lora_scale_milli,
+                                    const int32_t *tokens, int n_tokens,
+                                    uint8_t out32[32]) {
+    uint8_t kblock[64];
+    memset(kblock, 0, sizeof(kblock));
+    if (tenant_salt.size() > 64) {
+        tpu_sha256_bytes(tenant_salt.data(), tenant_salt.size(), kblock);
+    } else if (!tenant_salt.empty()) {
+        memcpy(kblock, tenant_salt.data(), tenant_salt.size());
+    }
+    uint8_t ipad[64], opad[64];
+    for (int i = 0; i < 64; i++) {
+        ipad[i] = (uint8_t)(kblock[i] ^ 0x36u);
+        opad[i] = (uint8_t)(kblock[i] ^ 0x5cu);
+    }
+    int32_t meta[3] = { (int32_t)lora_id, (int32_t)lora_scale_milli, (int32_t)n_tokens };
+    uint8_t inner[32];
+    PsecSha256 st;
+    psec_sha_init(&st);
+    psec_sha_update(&st, ipad, 64);
+    psec_sha_update(&st, (const uint8_t *)meta, sizeof(meta));
+    if (tokens && n_tokens > 0) {
+        psec_sha_update(&st, (const uint8_t *)tokens, (size_t)n_tokens * sizeof(int32_t));
+    }
+    psec_sha_final(&st, inner);
+
+    psec_sha_init(&st);
+    psec_sha_update(&st, opad, 64);
+    psec_sha_update(&st, inner, 32);
+    psec_sha_final(&st, out32);
+
+    tpu_secure_bzero(kblock, sizeof(kblock));
+    tpu_secure_bzero(ipad, sizeof(ipad));
+    tpu_secure_bzero(opad, sizeof(opad));
+    tpu_secure_bzero(inner, sizeof(inner));
+}
+
+static bool tpu_extract_http_header(const std::string &hdrs, const char *name, std::string &out) {
+    out.clear();
+    if (!name || !*name) return false;
+    size_t nlen = strlen(name);
+    size_t pos = 0;
+    while (pos < hdrs.size()) {
+        size_t eol = hdrs.find("\r\n", pos);
+        if (eol == std::string::npos) eol = hdrs.size();
+        if (eol > pos + nlen && hdrs[pos + nlen] == ':' &&
+            strncasecmp(hdrs.c_str() + pos, name, nlen) == 0) {
+            size_t v0 = pos + nlen + 1;
+            while (v0 < eol && (hdrs[v0] == ' ' || hdrs[v0] == '\t')) v0++;
+            size_t v1 = eol;
+            while (v1 > v0 && (hdrs[v1 - 1] == ' ' || hdrs[v1 - 1] == '\t')) v1--;
+            out = hdrs.substr(v0, v1 - v0);
+            return true;
+        }
+        if (eol == hdrs.size()) break;
+        pos = eol + 2;
+    }
+    return false;
+}
+
+/* ==========================================================================
+   Lock-Free Prometheus 0.0.4 Metrics (Matches qwen4-serve.c be1b7d06 100%)
+   ========================================================================== */
+
+enum {
+    TPU_PROM_ISL_BINS  = 14,
+    TPU_PROM_OSL_BINS  = 10,
+    TPU_PROM_TTFT_BINS = 14,
+    TPU_PROM_ITL_BINS  = 15,
+    TPU_PROM_E2E_BINS  = 12
+};
+
+static const int64_t k_tpu_isl_bounds[TPU_PROM_ISL_BINS - 1] = {
+    64, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 1048576
+};
+static const int64_t k_tpu_osl_bounds[TPU_PROM_OSL_BINS - 1] = {
+    16, 64, 128, 256, 512, 1024, 2048, 4096, 8192
+};
+static const double k_tpu_ttft_bounds[TPU_PROM_TTFT_BINS - 1] = {
+    10.0, 25.0, 50.0, 100.0, 200.0, 350.0, 500.0, 1000.0, 2000.0, 3000.0, 5000.0, 10000.0, 30000.0
+};
+static const double k_tpu_itl_bounds[TPU_PROM_ITL_BINS - 1] = {
+    5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 45.0, 50.0, 75.0, 100.0, 200.0, 500.0, 1000.0
+};
+static const double k_tpu_e2e_bounds[TPU_PROM_E2E_BINS - 1] = {
+    50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0, 30000.0, 60000.0, 120000.0
+};
+
+struct TpuPromMetrics {
+    std::atomic<int64_t> req_total[4]; /* 0=2xx, 1=4xx, 2=5xx, 3=aborted */
+    std::atomic<int64_t> isl_bins[TPU_PROM_ISL_BINS];
+    std::atomic<int64_t> isl_sum{0};
+    std::atomic<int64_t> osl_bins[TPU_PROM_OSL_BINS];
+    std::atomic<int64_t> osl_sum{0};
+    std::atomic<int64_t> ttft_bins[TPU_PROM_TTFT_BINS];
+    std::atomic<int64_t> ttft_sum_us{0};
+    std::atomic<int64_t> itl_bins[TPU_PROM_ITL_BINS];
+    std::atomic<int64_t> itl_sum_us{0};
+    std::atomic<int64_t> e2e_bins[TPU_PROM_E2E_BINS];
+    std::atomic<int64_t> e2e_sum_us{0};
+
+    std::atomic<int64_t> prefix_toks_g1{0};
+    std::atomic<int64_t> prefix_toks_g2{0};
+    std::atomic<int64_t> prefix_toks_miss{0};
+    std::atomic<int64_t> g1_used_bytes{0};
+    std::atomic<int64_t> g2_used_bytes{0};
+    std::atomic<int64_t> zdr_zeroings_total{0};
+    std::atomic<int64_t> aborted_requests_total{0};
+    std::atomic<int64_t> hbm_used_bytes_snap{0};
+    std::atomic<int64_t> prefill_chunk_tokens{64};
+    std::atomic<int64_t> spec_drafted_total{0};
+    std::atomic<int64_t> spec_accepted_total{0};
+    std::atomic<int64_t> supervisor_mode_code{0}; /* 0=SERVE_PRIMARY, 1=SERVE_SPILLOVER, 2=TRAIN_PRIMARY, 3=TRAIN_BACKFILL */
+    std::atomic<int64_t> supervisor_flips_total{0};
+
+    TpuPromMetrics() {
+        for (int i = 0; i < 4; i++) req_total[i].store(0, std::memory_order_relaxed);
+        for (int i = 0; i < TPU_PROM_ISL_BINS; i++) isl_bins[i].store(0, std::memory_order_relaxed);
+        for (int i = 0; i < TPU_PROM_OSL_BINS; i++) osl_bins[i].store(0, std::memory_order_relaxed);
+        for (int i = 0; i < TPU_PROM_TTFT_BINS; i++) ttft_bins[i].store(0, std::memory_order_relaxed);
+        for (int i = 0; i < TPU_PROM_ITL_BINS; i++) itl_bins[i].store(0, std::memory_order_relaxed);
+        for (int i = 0; i < TPU_PROM_E2E_BINS; i++) e2e_bins[i].store(0, std::memory_order_relaxed);
+    }
+
+    void inc_req(int status_idx) {
+        if (status_idx < 0 || status_idx >= 4) return;
+        req_total[status_idx].fetch_add(1, std::memory_order_relaxed);
+        if (status_idx == 3) aborted_requests_total.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    static void obs_int_hist(std::atomic<int64_t> *bins, std::atomic<int64_t> &sum,
+                             const int64_t *bounds, int n_bounds, int64_t val) {
+        if (val < 0) val = 0;
+        int b = n_bounds;
+        for (int i = 0; i < n_bounds; i++) {
+            if (val <= bounds[i]) { b = i; break; }
+        }
+        bins[b].fetch_add(1, std::memory_order_relaxed);
+        sum.fetch_add(val, std::memory_order_relaxed);
+    }
+
+    static void obs_ms_hist(std::atomic<int64_t> *bins, std::atomic<int64_t> &sum_us,
+                            const double *bounds, int n_bounds, double ms) {
+        if (!(ms >= 0.0)) ms = 0.0;
+        int b = n_bounds;
+        for (int i = 0; i < n_bounds; i++) {
+            if (ms <= bounds[i]) { b = i; break; }
+        }
+        bins[b].fetch_add(1, std::memory_order_relaxed);
+        sum_us.fetch_add((int64_t)llround(ms * 1000.0), std::memory_order_relaxed);
+    }
+
+    void obs_isl(int64_t n) { obs_int_hist(isl_bins, isl_sum, k_tpu_isl_bounds, TPU_PROM_ISL_BINS - 1, n); }
+    void obs_osl(int64_t n) { obs_int_hist(osl_bins, osl_sum, k_tpu_osl_bounds, TPU_PROM_OSL_BINS - 1, n); }
+    void obs_ttft_ms(double ms) { obs_ms_hist(ttft_bins, ttft_sum_us, k_tpu_ttft_bounds, TPU_PROM_TTFT_BINS - 1, ms); }
+    void obs_itl_ms(double ms) { obs_ms_hist(itl_bins, itl_sum_us, k_tpu_itl_bounds, TPU_PROM_ITL_BINS - 1, ms); }
+    void obs_e2e_ms(double ms) { obs_ms_hist(e2e_bins, e2e_sum_us, k_tpu_e2e_bounds, TPU_PROM_E2E_BINS - 1, ms); }
+
+    static std::string prom_escape(const std::string &s) {
+        std::string out;
+        out.reserve(s.size() + 8);
+        for (unsigned char c : s) {
+            if (c == '\\') out += "\\\\";
+            else if (c == '"') out += "\\\"";
+            else if (c == '\n') out += "\\n";
+            else if (c >= 0x20 && c < 0x7f) out.push_back((char)c);
+        }
+        return out;
+    }
+
+    static void emit_int_hist(std::string &out, const char *name, const char *help,
+                              const std::atomic<int64_t> *bins, const std::atomic<int64_t> &sum,
+                              const int64_t *bounds, int n_bounds) {
+        char line[256];
+        snprintf(line, sizeof(line), "# HELP %s %s\n# TYPE %s histogram\n", name, help, name);
+        out += line;
+        int64_t cum = 0;
+        for (int i = 0; i < n_bounds; i++) {
+            cum += bins[i].load(std::memory_order_relaxed);
+            snprintf(line, sizeof(line), "%s_bucket{le=\"%" PRId64 "\"} %" PRId64 "\n", name, bounds[i], cum);
+            out += line;
+        }
+        cum += bins[n_bounds].load(std::memory_order_relaxed);
+        snprintf(line, sizeof(line), "%s_bucket{le=\"+Inf\"} %" PRId64 "\n%s_sum %" PRId64 "\n%s_count %" PRId64 "\n",
+                 name, cum, name, sum.load(std::memory_order_relaxed), name, cum);
+        out += line;
+    }
+
+    static void emit_ms_hist(std::string &out, const char *name, const char *help,
+                             const std::atomic<int64_t> *bins, const std::atomic<int64_t> &sum_us,
+                             const double *bounds, int n_bounds) {
+        char line[256];
+        snprintf(line, sizeof(line), "# HELP %s %s\n# TYPE %s histogram\n", name, help, name);
+        out += line;
+        int64_t cum = 0;
+        for (int i = 0; i < n_bounds; i++) {
+            cum += bins[i].load(std::memory_order_relaxed);
+            snprintf(line, sizeof(line), "%s_bucket{le=\"%.0f\"} %" PRId64 "\n", name, bounds[i], cum);
+            out += line;
+        }
+        cum += bins[n_bounds].load(std::memory_order_relaxed);
+        double sum_ms = (double)sum_us.load(std::memory_order_relaxed) * 1e-3;
+        snprintf(line, sizeof(line), "%s_bucket{le=\"+Inf\"} %" PRId64 "\n%s_sum %.3f\n%s_count %" PRId64 "\n",
+                 name, cum, name, sum_ms, name, cum);
+        out += line;
+    }
+
+    void refresh_supervisor_status(const std::string &status_json_path) {
+        if (status_json_path.empty()) return;
+        FILE *f = fopen(status_json_path.c_str(), "rb");
+        if (!f) return;
+        char buf[2048];
+        size_t nr = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        buf[nr] = '\0';
+        std::string s(buf, nr);
+        if (s.find("\"SERVE_SPILLOVER\"") != std::string::npos) supervisor_mode_code.store(1, std::memory_order_relaxed);
+        else if (s.find("\"TRAIN_PRIMARY\"") != std::string::npos) supervisor_mode_code.store(2, std::memory_order_relaxed);
+        else if (s.find("\"TRAIN_BACKFILL\"") != std::string::npos) supervisor_mode_code.store(3, std::memory_order_relaxed);
+        else supervisor_mode_code.store(0, std::memory_order_relaxed);
+        size_t tp = s.find("\"transitions\"");
+        if (tp != std::string::npos) {
+            size_t cl = s.find(':', tp);
+            if (cl != std::string::npos) {
+                long long tr = strtoll(s.c_str() + cl + 1, nullptr, 10);
+                if (tr >= 0) supervisor_flips_total.store((int64_t)tr, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    std::string format_prometheus(const std::string &model_name, const std::string &backend_name,
+                                  int active_slots, int max_slots, int queue_depth) const {
+        std::string out;
+        out.reserve(6144);
+        std::string m_esc = prom_escape(model_name.empty() ? "qwen4-tpu" : model_name);
+        std::string b_esc = prom_escape(backend_name.empty() ? "tpu" : backend_name);
+        char line[384];
+
+        static const char *const k_st[4] = { "2xx", "4xx", "5xx", "aborted" };
+        out += "# HELP psionic_requests_total Total inference requests by HTTP/lifecycle status.\n"
+               "# TYPE psionic_requests_total counter\n";
+        for (int s = 0; s < 4; s++) {
+            snprintf(line, sizeof(line),
+                     "psionic_requests_total{status=\"%s\",model=\"%s\",backend=\"%s\"} %" PRId64 "\n",
+                     k_st[s], m_esc.c_str(), b_esc.c_str(), req_total[s].load(std::memory_order_relaxed));
+            out += line;
+        }
+
+        emit_int_hist(out, "psionic_isl_tokens", "Input sequence length in tokens.",
+                      isl_bins, isl_sum, k_tpu_isl_bounds, TPU_PROM_ISL_BINS - 1);
+        emit_int_hist(out, "psionic_osl_tokens", "Output sequence length in tokens.",
+                      osl_bins, osl_sum, k_tpu_osl_bounds, TPU_PROM_OSL_BINS - 1);
+        emit_ms_hist(out, "psionic_ttft_ms", "Time to first token in milliseconds.",
+                     ttft_bins, ttft_sum_us, k_tpu_ttft_bounds, TPU_PROM_TTFT_BINS - 1);
+        emit_ms_hist(out, "psionic_itl_ms", "Inter-token latency in milliseconds.",
+                     itl_bins, itl_sum_us, k_tpu_itl_bounds, TPU_PROM_ITL_BINS - 1);
+        emit_ms_hist(out, "psionic_e2e_ms", "End-to-end request duration in milliseconds.",
+                     e2e_bins, e2e_sum_us, k_tpu_e2e_bounds, TPU_PROM_E2E_BINS - 1);
+
+        int64_t drafted = spec_drafted_total.load(std::memory_order_relaxed);
+        int64_t accepted = spec_accepted_total.load(std::memory_order_relaxed);
+        double spec_rate = (drafted > 0) ? ((double)accepted / (double)drafted) : 0.0;
+        int64_t g1_b = g1_used_bytes.load(std::memory_order_relaxed);
+        int64_t g2_b = g2_used_bytes.load(std::memory_order_relaxed);
+        int64_t smode = supervisor_mode_code.load(std::memory_order_relaxed);
+
+        char tail[2560];
+        snprintf(tail, sizeof(tail),
+                 "# HELP psionic_prefix_cache_tokens_total Prompt tokens served by prefix cache tier.\n"
+                 "# TYPE psionic_prefix_cache_tokens_total counter\n"
+                 "psionic_prefix_cache_tokens_total{tier=\"g1\"} %" PRId64 "\n"
+                 "psionic_prefix_cache_tokens_total{tier=\"g2\"} %" PRId64 "\n"
+                 "psionic_prefix_cache_tokens_total{tier=\"miss\"} %" PRId64 "\n"
+                 "# HELP psionic_active_slots Currently active inference batch slots.\n"
+                 "# TYPE psionic_active_slots gauge\n"
+                 "psionic_active_slots %d\n"
+                 "# HELP psionic_max_slots Configured maximum inference batch slots.\n"
+                 "# TYPE psionic_max_slots gauge\n"
+                 "psionic_max_slots %d\n"
+                 "# HELP psionic_queue_depth Requests currently queued waiting for an inference slot.\n"
+                 "# TYPE psionic_queue_depth gauge\n"
+                 "psionic_queue_depth %d\n"
+                 "# HELP psionic_prefill_chunk_tokens Current adaptive prefill chunk token budget.\n"
+                 "# TYPE psionic_prefill_chunk_tokens gauge\n"
+                 "psionic_prefill_chunk_tokens %" PRId64 "\n"
+                 "# HELP psionic_spec_accept_rate Speculative decoding draft token acceptance ratio.\n"
+                 "# TYPE psionic_spec_accept_rate gauge\n"
+                 "psionic_spec_accept_rate %.6f\n"
+                 "# HELP psionic_accelerator_mem_used_bytes Accelerator device memory allocated in bytes.\n"
+                 "# TYPE psionic_accelerator_mem_used_bytes gauge\n"
+                 "psionic_accelerator_mem_used_bytes %" PRId64 "\n"
+                 "# HELP psionic_g1_used_bytes Tier-G1 accelerator prefix cache bytes in use.\n"
+                 "# TYPE psionic_g1_used_bytes gauge\n"
+                 "psionic_g1_used_bytes %" PRId64 "\n"
+                 "# HELP psionic_g2_used_bytes Tier-G2 host RAM prefix cache bytes in use.\n"
+                 "# TYPE psionic_g2_used_bytes gauge\n"
+                 "psionic_g2_used_bytes %" PRId64 "\n"
+                 "# HELP psionic_g2_ram_used_bytes Tier-G2 host RAM prefix cache bytes in use.\n"
+                 "# TYPE psionic_g2_ram_used_bytes gauge\n"
+                 "psionic_g2_ram_used_bytes %" PRId64 "\n"
+                 "# HELP psionic_zdr_zeroings_total Zero-data-retention memory zeroing operations completed.\n"
+                 "# TYPE psionic_zdr_zeroings_total counter\n"
+                 "psionic_zdr_zeroings_total %" PRId64 "\n"
+                 "# HELP psionic_aborted_requests_total Total client-aborted or cancelled inference requests.\n"
+                 "# TYPE psionic_aborted_requests_total counter\n"
+                 "psionic_aborted_requests_total %" PRId64 "\n"
+                 "# HELP psionic_tpu_supervisor_mode Active dual-mode Cloud TPU supervisor state.\n"
+                 "# TYPE psionic_tpu_supervisor_mode gauge\n"
+                 "psionic_tpu_supervisor_mode{state=\"SERVE_PRIMARY\"} %d\n"
+                 "psionic_tpu_supervisor_mode{state=\"SERVE_SPILLOVER\"} %d\n"
+                 "psionic_tpu_supervisor_mode{state=\"TRAIN_PRIMARY\"} %d\n"
+                 "psionic_tpu_supervisor_mode{state=\"TRAIN_BACKFILL\"} %d\n"
+                 "# HELP psionic_tpu_mode_flips_total Total dual-mode Cloud TPU supervisor state transitions.\n"
+                 "# TYPE psionic_tpu_mode_flips_total counter\n"
+                 "psionic_tpu_mode_flips_total %" PRId64 "\n",
+                 prefix_toks_g1.load(std::memory_order_relaxed),
+                 prefix_toks_g2.load(std::memory_order_relaxed),
+                 prefix_toks_miss.load(std::memory_order_relaxed),
+                 active_slots,
+                 max_slots > 0 ? max_slots : 1,
+                 queue_depth,
+                 prefill_chunk_tokens.load(std::memory_order_relaxed),
+                 spec_rate,
+                 hbm_used_bytes_snap.load(std::memory_order_relaxed),
+                 g1_b, g2_b, g2_b,
+                 zdr_zeroings_total.load(std::memory_order_relaxed),
+                 aborted_requests_total.load(std::memory_order_relaxed),
+                 smode == 0 ? 1 : 0,
+                 smode == 1 ? 1 : 0,
+                 smode == 2 ? 1 : 0,
+                 smode == 3 ? 1 : 0,
+                 supervisor_flips_total.load(std::memory_order_relaxed));
+        out += tail;
+        return out;
+    }
+};
+
+static bool tpu_is_metrics_authorized(int fd, const std::string &hdrs, const std::string &metrics_token) {
+    if (!metrics_token.empty()) {
+        std::string auth;
+        if (tpu_extract_http_header(hdrs, "Authorization", auth)) {
+            if (auth.size() >= 7 && strncasecmp(auth.c_str(), "Bearer ", 7) == 0) {
+                size_t p = 7;
+                while (p < auth.size() && (auth[p] == ' ' || auth[p] == '\t')) p++;
+                std::string got = auth.substr(p);
+                size_t want_n = metrics_token.size();
+                size_t got_n = got.size();
+                unsigned char diff = (want_n == got_n) ? 0u : 1u;
+                size_t cmp_n = std::min(want_n, got_n);
+                for (size_t i = 0; i < cmp_n; i++) {
+                    diff |= (unsigned char)metrics_token[i] ^ (unsigned char)got[i];
+                }
+                if (diff == 0u && want_n > 0u) return true;
+            }
+        }
+        return false;
+    }
+    struct sockaddr_storage ss{};
+    socklen_t slen = sizeof(ss);
+    if (getpeername(fd, (struct sockaddr *)&ss, &slen) != 0) return false;
+    if (ss.ss_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)&ss;
+        return ((ntohl(sin->sin_addr.s_addr) >> 24) & 0xFFu) == 127u;
+    }
+    if (ss.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)&ss;
+        const uint8_t *a = sin6->sin6_addr.s6_addr;
+        bool is_v6_lo = true;
+        for (int i = 0; i < 15; i++) { if (a[i] != 0) { is_v6_lo = false; break; } }
+        if (is_v6_lo && a[15] == 1) return true;
+        if (a[10] == 0xFF && a[11] == 0xFF && a[12] == 127) {
+            bool zeros = true;
+            for (int i = 0; i < 10; i++) { if (a[i] != 0) { zeros = false; break; } }
+            if (zeros) return true;
+        }
+    }
+    return false;
+}
+
+/* ==========================================================================
+   Two-Tier G1 (TPU HBM Ring) + G2 (Host RAM LRU) Salted Prefix Snapshot Pool
+   ========================================================================== */
+
+enum TpuPrefixTier {
+    TPU_PFX_NONE = 0,
+    TPU_PFX_G1   = 1,
+    TPU_PFX_G2   = 2
+};
+
+struct TpuPrefixG2Blob {
+    int kv_bucket = 0;
+    size_t total_bytes = 0;
+    std::vector<float> ple;                         /* [PH * HD] (replicated -> 1 copy) */
+    std::vector<std::vector<float>> gc;             /* [exec_devs][LG * GH * CD_loc] */
+    std::vector<std::vector<float>> gs;             /* [exec_devs][LG * HV_loc * GD * GD] */
+    std::vector<std::vector<int8_t>> qk_q8;         /* [kv_unique][LQ * HKV_loc * kv_bucket * AD] */
+    std::vector<std::vector<float>> qk_sc;          /* [kv_unique][LQ * HKV_loc * kv_bucket] */
+    std::vector<std::vector<int8_t>> qv_q8;         /* [kv_unique][LQ * HKV_loc * kv_bucket * AD] */
+    std::vector<std::vector<float>> qv_sc;          /* [kv_unique][LQ * HKV_loc * kv_bucket] */
+    std::vector<uint8_t> opaque_test_blob;          /* Used in host-only unit tests */
+
+    void zero_and_clear() {
+        if (!ple.empty()) tpu_secure_bzero(ple.data(), ple.size() * sizeof(float));
+        for (auto &v : gc) if (!v.empty()) tpu_secure_bzero(v.data(), v.size() * sizeof(float));
+        for (auto &v : gs) if (!v.empty()) tpu_secure_bzero(v.data(), v.size() * sizeof(float));
+        for (auto &v : qk_q8) if (!v.empty()) tpu_secure_bzero(v.data(), v.size() * sizeof(int8_t));
+        for (auto &v : qk_sc) if (!v.empty()) tpu_secure_bzero(v.data(), v.size() * sizeof(float));
+        for (auto &v : qv_q8) if (!v.empty()) tpu_secure_bzero(v.data(), v.size() * sizeof(int8_t));
+        for (auto &v : qv_sc) if (!v.empty()) tpu_secure_bzero(v.data(), v.size() * sizeof(float));
+        if (!opaque_test_blob.empty()) tpu_secure_bzero(opaque_test_blob.data(), opaque_test_blob.size());
+        ple.clear(); gc.clear(); gs.clear();
+        qk_q8.clear(); qk_sc.clear(); qv_q8.clear(); qv_sc.clear();
+        opaque_test_blob.clear();
+        total_bytes = 0;
+    }
+};
+
+struct TpuPrefixEntry {
+    bool valid = false;
+    TpuPrefixTier tier = TPU_PFX_NONE;
+    int g1_idx = -1;
+    uint64_t salt_lo = 0;
+    uint64_t salt_hi = 0;
+    uint8_t hmac32[32] = {0};
+    int lora_id = 0;
+    int lora_scale_milli = 1000;
+    int n_tokens = 0;
+    std::vector<int32_t> tokens;
+    int64_t entry_bytes = 0;
+    int64_t created_ms = 0;
+    int64_t last_access_ms = 0;
+    int64_t expires_ms = 0;
+    std::shared_ptr<TpuPrefixG2Blob> g2;
+
+    void zero_and_reset(bool zdr_zero, uint64_t &zdr_count_out) {
+        if (g2) {
+            if (zdr_zero) {
+                g2->zero_and_clear();
+                zdr_count_out++;
+            }
+            g2.reset();
+        }
+        if (!tokens.empty()) {
+            if (zdr_zero) tpu_secure_bzero(tokens.data(), tokens.size() * sizeof(int32_t));
+            tokens.clear();
+        }
+        tpu_secure_bzero(hmac32, sizeof(hmac32));
+        valid = false;
+        tier = TPU_PFX_NONE;
+        g1_idx = -1;
+        entry_bytes = 0;
+        n_tokens = 0;
+    }
+};
+
+struct TpuPrefixPool {
+    int g1_max_slots = 0;
+    int64_t g1_slot_bytes = 0;
+    int64_t g1_cap_bytes = 0;
+    int64_t g2_cap_bytes = 0;
+    bool zdr_mode = false;
+    int ttl_sec = 0;
+
+    int64_t g1_used_bytes = 0;
+    int64_t g2_used_bytes = 0;
+    int g1_active = 0;
+    uint64_t g1_hits = 0;
+    uint64_t g2_hits = 0;
+    uint64_t misses = 0;
+    uint64_t g1_demotions = 0;
+    uint64_t g2_evictions = 0;
+    uint64_t ttl_sweeps = 0;
+    uint64_t zdr_zeroings = 0;
+    double last_g1_restore_ms = 0.0;
+    double last_g2_restore_ms = 0.0;
+
+    std::vector<bool> g1_occupied;
+    std::vector<TpuPrefixEntry> entries;
+
+    void configure(int g1_slots, int64_t per_g1_slot_bytes, int64_t g2_mb, bool zdr, int ttl_s) {
+        clear();
+        g1_max_slots = std::max(0, std::min(64, g1_slots));
+        g1_slot_bytes = std::max<int64_t>(0, per_g1_slot_bytes);
+        g1_cap_bytes = (int64_t)g1_max_slots * g1_slot_bytes;
+        g2_cap_bytes = (g2_mb > 0) ? (g2_mb * 1024LL * 1024LL) : 0;
+        zdr_mode = zdr;
+        ttl_sec = ttl_s;
+        g1_occupied.assign((size_t)g1_max_slots, false);
+    }
+
+    int64_t effective_ttl_ms() const {
+        return (int64_t)tpu_q4_prefix_zdr_ttl_ms(zdr_mode, ttl_sec);
+    }
+
+    int alloc_free_g1_slot() {
+        for (int i = 0; i < g1_max_slots; i++) {
+            if (!g1_occupied[(size_t)i]) {
+                g1_occupied[(size_t)i] = true;
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    int find_lru_entry(TpuPrefixTier tier) const {
+        int best = -1;
+        int64_t best_t = INT64_MAX;
+        for (size_t i = 0; i < entries.size(); i++) {
+            if (!entries[i].valid || entries[i].tier != tier) continue;
+            if (entries[i].last_access_ms < best_t) {
+                best_t = entries[i].last_access_ms;
+                best = (int)i;
+            }
+        }
+        return best;
+    }
+
+    int sweep_expired(int64_t now_ms) {
+        int swept = 0;
+        for (auto &e : entries) {
+            if (!e.valid) continue;
+            if (e.expires_ms > 0 && now_ms >= e.expires_ms) {
+                if (e.tier == TPU_PFX_G1) {
+                    if (e.g1_idx >= 0 && e.g1_idx < g1_max_slots) g1_occupied[(size_t)e.g1_idx] = false;
+                    g1_used_bytes = std::max<int64_t>(0, g1_used_bytes - e.entry_bytes);
+                    g1_active = std::max(0, g1_active - 1);
+                } else if (e.tier == TPU_PFX_G2) {
+                    g2_used_bytes = std::max<int64_t>(0, g2_used_bytes - e.entry_bytes);
+                }
+                e.zero_and_reset(true, zdr_zeroings);
+                ttl_sweeps++;
+                swept++;
+            }
+        }
+        return swept;
+    }
+
+    /* Lookup longest 64-token aligned matching prefix strictly under the EXACT same tenant salt & LoRA! */
+    int lookup_index(const std::string &tenant_salt, int lora_id, int lora_scale_milli,
+                     const int32_t *tokens, int n_tokens, int64_t now_ms, int &out_matched_tokens) {
+        out_matched_tokens = 0;
+        sweep_expired(now_ms);
+        if (!tokens || n_tokens <= 64) { misses++; return -1; }
+        uint64_t slo = 0, shi = 0;
+        tpu_derive_salt_ids(tenant_salt, slo, shi);
+
+        int best_idx = -1;
+        int best_len = 0;
+        for (size_t i = 0; i < entries.size(); i++) {
+            const TpuPrefixEntry &e = entries[i];
+            if (!tpu_q4_prefix_salt_match(slo, shi, e.salt_lo, e.salt_hi, e.valid, now_ms, e.expires_ms)) {
+                continue;
+            }
+            if (e.lora_id != lora_id || e.lora_scale_milli != lora_scale_milli) continue;
+            int cand = (int)tpu_q4_prefix_match_len(n_tokens, e.n_tokens, 64);
+            if (cand != e.n_tokens || cand <= best_len) continue;
+            if ((int)e.tokens.size() != cand) continue;
+            uint8_t h[32];
+            tpu_compute_prefix_hmac(tenant_salt, lora_id, lora_scale_milli, tokens, cand, h);
+            if (memcmp(h, e.hmac32, 32) != 0) continue;
+            if (memcmp(e.tokens.data(), tokens, (size_t)cand * sizeof(int32_t)) != 0) continue;
+            best_idx = (int)i;
+            best_len = cand;
+        }
+        if (best_idx >= 0) {
+            entries[(size_t)best_idx].last_access_ms = now_ms;
+            out_matched_tokens = best_len;
+            if (entries[(size_t)best_idx].tier == TPU_PFX_G1) g1_hits++;
+            else g2_hits++;
+            return best_idx;
+        }
+        misses++;
+        return -1;
+    }
+
+    bool evict_one_g2() {
+        int vi = find_lru_entry(TPU_PFX_G2);
+        if (vi < 0) return false;
+        TpuPrefixEntry &e = entries[(size_t)vi];
+        g2_used_bytes = std::max<int64_t>(0, g2_used_bytes - e.entry_bytes);
+        e.zero_and_reset(true, zdr_zeroings);
+        g2_evictions++;
+        return true;
+    }
+
+    int find_exact_entry(uint64_t slo, uint64_t shi, const uint8_t hmac32[32],
+                         int lora_id, int lora_scale_milli, int n_aligned) const {
+        for (size_t i = 0; i < entries.size(); i++) {
+            const TpuPrefixEntry &e = entries[i];
+            if (!e.valid) continue;
+            if (e.salt_lo == slo && e.salt_hi == shi &&
+                e.lora_id == lora_id && e.lora_scale_milli == lora_scale_milli &&
+                e.n_tokens == n_aligned && memcmp(e.hmac32, hmac32, 32) == 0) {
+                return (int)i;
+            }
+        }
+        return -1;
+    }
+
+    int alloc_entry_slot() {
+        for (size_t i = 0; i < entries.size(); i++) {
+            if (!entries[i].valid) return (int)i;
+        }
+        entries.emplace_back();
+        return (int)entries.size() - 1;
+    }
+
+    void clear() {
+        for (auto &e : entries) {
+            if (e.valid) e.zero_and_reset(true, zdr_zeroings);
+        }
+        entries.clear();
+        g1_occupied.assign((size_t)g1_max_slots, false);
+        g1_used_bytes = 0;
+        g2_used_bytes = 0;
+        g1_active = 0;
+    }
+};
 
 static inline float q4_bf16_to_f32(uint16_t u) {
     uint32_t w = (uint32_t)u << 16;
@@ -438,6 +1135,18 @@ struct ServeCliConfig {
     int moe_dense_min_n = 24;
     bool tp_attn = true;
     int kv_tile = 512;
+    int prefix_g1_slots = 8;        /* On-device TPU HBM G1 prefix ring (0=off) */
+    int64_t prefix_g2_mb = 131072;  /* Host RAM G2 prefix LRU cap in MiB (default 128 GiB; 0=off) */
+    int prefix_ttl_sec = 0;         /* Prefix TTL in sec (0 => off, or 900s under --zdr) */
+    bool zdr_mode = false;          /* --zdr: strict TTL + explicit_bzero on eviction/shutdown */
+    int lora_bank_k = 8;            /* Dynamic per-slot LoRA cartridge bank size K_max (0=off, 2..16) */
+    int lora_bank_rank = 0;         /* 0=auto (32 without pre-fused --lora, 64 with pre-fused --lora) */
+    std::vector<std::pair<std::string, std::string>> lora_cartridges; /* name -> path */
+    std::string metrics_token;      /* Bearer token for non-loopback GET /metrics */
+    std::string supervisor_status_json = "/tmp/oa-tpu-supervisor-status.json";
+    bool enable_exec_vm = false;    /* OO-06: inline <exec_call> exec-vm-v1 decode loop */
+    int exec_vm_fuel_max = PS_EXEC_DEFAULT_FUEL_MAX;
+    std::string exec_modules_dir;
     bool verify_parity = false;
     bool run_bench = false;
     int bench_decode_steps = 64;
@@ -548,6 +1257,47 @@ struct Qwen4TpuEngine {
     PtExecutable exe_dec_b64 = nullptr;
     PtExecutable exe_dec_b128 = nullptr;
 
+    /* G1/G2 Salted Prefix Snapshot Pool executables & on-device G1 HBM ring */
+    TpuPrefixPool prefix_pool;
+    int g1_slots = 0;
+    PtExecutable exe_pf_save_g1 = nullptr;
+    PtExecutable exe_pf_load_g1 = nullptr;
+    std::vector<int> pf_kv_buckets;
+    std::vector<PtExecutable> exe_pf_extract_g1;
+    std::vector<PtExecutable> exe_pf_inject_slot;
+    PtReplicatedBuffer g1_ple{};
+    PtReplicatedBuffer g1_gc{};
+    PtReplicatedBuffer g1_gs{};
+    PtReplicatedBuffer g1_qk_q8{};
+    PtReplicatedBuffer g1_qk_sc{};
+    PtReplicatedBuffer g1_qv_q8{};
+    PtReplicatedBuffer g1_qv_sc{};
+
+    /* Dynamic Per-Slot LoRA Cartridge Bank (K_max x R, TP=8 sharded, 0.0 ms skip when id==0) */
+    struct LoraBankSlot {
+        bool active = false;
+        std::string name;
+        std::string path;
+        double scale = 1.0;
+        int pairs = 0;
+        int rank = 0;
+    };
+    std::vector<LoraBankSlot> lora_bank_slots;
+    PtReplicatedBuffer lb[12]{};
+    /* Host shadow buffers for instant incremental cartridge slot updates (no graph recompile) */
+    std::vector<uint16_t> h_lb_gdn_qkv_a;
+    std::vector<std::vector<uint16_t>> h_lb_gdn_qkv_b;
+    std::vector<std::vector<uint16_t>> h_lb_gdn_out_a;
+    std::vector<uint16_t> h_lb_gdn_out_b;
+    std::vector<uint16_t> h_lb_qsa_q_a;
+    std::vector<std::vector<uint16_t>> h_lb_qsa_q_b;
+    std::vector<uint16_t> h_lb_qsa_k_a;
+    std::vector<std::vector<uint16_t>> h_lb_qsa_k_b;
+    std::vector<uint16_t> h_lb_qsa_v_a;
+    std::vector<std::vector<uint16_t>> h_lb_qsa_v_b;
+    std::vector<std::vector<uint16_t>> h_lb_qsa_o_a;
+    std::vector<uint16_t> h_lb_qsa_o_b;
+
     /* 5 In-place donated state buffers resident in HBM */
     PtReplicatedBuffer st_ple_hist{};
     PtReplicatedBuffer st_gdn_conv{};
@@ -562,8 +1312,730 @@ struct Qwen4TpuEngine {
     std::vector<uint16_t> dec_x_scratch;
     std::vector<uint16_t> dec_p_scratch;
     std::vector<int32_t> dec_pos_scratch;
+    std::vector<int32_t> dec_lid_scratch;
+    std::vector<float> dec_lsc_scratch;
 
     std::atomic<uint64_t> launch_seq{1};
+
+    /* Parallel multi-device H2D/D2H helpers (8x PCIe throughput across v5e-8/v6e-8 chips) */
+    bool upload_replicated_parallel(const void *host_data, PJRT_Buffer_Type dtype,
+                                    const int64_t *dims, size_t nd, PtReplicatedBuffer *out) const {
+        if (pt_replicated_alloc(exec_devs, out) != PT_OK) return false;
+        std::atomic<bool> ok{true};
+        #pragma omp parallel for num_threads((int)exec_devs) if(exec_devs > 1)
+        for (int d = 0; d < (int)exec_devs; d++) {
+            if (pt_upload_buffer(d, host_data, dtype, dims, nd, &out->dev[d]) != PT_OK) ok.store(false);
+        }
+        if (!ok.load()) { pt_replicated_destroy(out); return false; }
+        return true;
+    }
+
+    bool upload_sharded_parallel(const void *const *host_shards, PJRT_Buffer_Type dtype,
+                                 const int64_t *dims, size_t nd, PtReplicatedBuffer *out) const {
+        if (pt_replicated_alloc(exec_devs, out) != PT_OK) return false;
+        std::atomic<bool> ok{true};
+        #pragma omp parallel for num_threads((int)exec_devs) if(exec_devs > 1)
+        for (int d = 0; d < (int)exec_devs; d++) {
+            if (pt_upload_buffer(d, host_shards[d], dtype, dims, nd, &out->dev[d]) != PT_OK) ok.store(false);
+        }
+        if (!ok.load()) { pt_replicated_destroy(out); return false; }
+        return true;
+    }
+
+    int resolve_lora_name(const std::string &name) const {
+        if (name.empty() || name == "default" || name == "flagship") return 0;
+        for (size_t i = 0; i < lora_bank_slots.size(); i++) {
+            if (lora_bank_slots[i].active && lora_bank_slots[i].name == name) return (int)i;
+        }
+        return -1;
+    }
+
+    bool upload_lora_bank_buffers() {
+        if (cfg.lora_bank_k <= 0) return true;
+        const int KB = (int)cfg.lora_bank_k, LRK = (int)cfg.lora_rank;
+        const int LG = 30, LQ = 10, D = (int)cfg.n_embd;
+        const int GD = (int)cfg.gdn_head_dim, AD = (int)cfg.qsa_head_dim;
+        const bool use_tp = cfg.tp_attn && exec_devs > 1;
+        const int R_ATTN = use_tp ? (int)exec_devs : 1;
+        const int HK_loc = (int)cfg.gdn_k_heads / R_ATTN, HV_loc = (int)cfg.gdn_v_heads / R_ATTN;
+        const int VD_loc = HV_loc * GD, CD_loc = 2 * HK_loc * GD + VD_loc;
+        const int HQ_loc = (int)cfg.qsa_heads / R_ATTN;
+        const int HKV_full = (int)cfg.qsa_kv_heads;
+        const int HKV_loc = use_tp ? ((HKV_full >= R_ATTN) ? (HKV_full / R_ATTN) : 1) : HKV_full;
+        const int QD_loc = HQ_loc * AD, KVD_loc = HKV_loc * AD;
+
+        auto repl_up = [&](int bi, const std::vector<uint16_t> &v, const int64_t dims[4]) -> bool {
+            if (lb[bi].dev) { pt_replicated_destroy(&lb[bi]); lb[bi] = {0, nullptr}; }
+            return upload_replicated_parallel(v.data(), PJRT_Buffer_Type_BF16, dims, 4, &lb[bi]);
+        };
+        auto shard_up = [&](int bi, const std::vector<std::vector<uint16_t>> &sh, const int64_t dims[4]) -> bool {
+            if (lb[bi].dev) { pt_replicated_destroy(&lb[bi]); lb[bi] = {0, nullptr}; }
+            if (!use_tp) return upload_replicated_parallel(sh[0].data(), PJRT_Buffer_Type_BF16, dims, 4, &lb[bi]);
+            std::vector<const void *> ptrs(exec_devs);
+            for (size_t r = 0; r < exec_devs; r++) ptrs[r] = sh[r].data();
+            return upload_sharded_parallel(ptrs.data(), PJRT_Buffer_Type_BF16, dims, 4, &lb[bi]);
+        };
+
+        int64_t d0[4]  = { KB, LG, LRK, D };
+        int64_t d1[4]  = { KB, LG, CD_loc, LRK };
+        int64_t d2[4]  = { KB, LG, LRK, VD_loc };
+        int64_t d3[4]  = { KB, LG, D, LRK };
+        int64_t d4[4]  = { KB, LQ, LRK, D };
+        int64_t d5[4]  = { KB, LQ, 2 * QD_loc, LRK };
+        int64_t d6[4]  = { KB, LQ, LRK, D };
+        int64_t d7[4]  = { KB, LQ, KVD_loc, LRK };
+        int64_t d8[4]  = { KB, LQ, LRK, D };
+        int64_t d9[4]  = { KB, LQ, KVD_loc, LRK };
+        int64_t d10[4] = { KB, LQ, LRK, QD_loc };
+        int64_t d11[4] = { KB, LQ, D, LRK };
+
+        return repl_up(0, h_lb_gdn_qkv_a, d0) &&
+               shard_up(1, h_lb_gdn_qkv_b, d1) &&
+               shard_up(2, h_lb_gdn_out_a, d2) &&
+               repl_up(3, h_lb_gdn_out_b, d3) &&
+               repl_up(4, h_lb_qsa_q_a, d4) &&
+               shard_up(5, h_lb_qsa_q_b, d5) &&
+               repl_up(6, h_lb_qsa_k_a, d6) &&
+               shard_up(7, h_lb_qsa_k_b, d7) &&
+               repl_up(8, h_lb_qsa_v_a, d8) &&
+               shard_up(9, h_lb_qsa_v_b, d9) &&
+               shard_up(10, h_lb_qsa_o_a, d10) &&
+               repl_up(11, h_lb_qsa_o_b, d11);
+    }
+
+    void init_lora_bank_host_storage() {
+        if (cfg.lora_bank_k <= 0) return;
+        const int KB = (int)cfg.lora_bank_k, LRK = (int)cfg.lora_rank;
+        const int LG = 30, LQ = 10, D = (int)cfg.n_embd;
+        const int GD = (int)cfg.gdn_head_dim, AD = (int)cfg.qsa_head_dim;
+        const bool use_tp = cfg.tp_attn && exec_devs > 1;
+        const int R_ATTN = use_tp ? (int)exec_devs : 1;
+        const int HK_loc = (int)cfg.gdn_k_heads / R_ATTN, HV_loc = (int)cfg.gdn_v_heads / R_ATTN;
+        const int VD_loc = HV_loc * GD, CD_loc = 2 * HK_loc * GD + VD_loc;
+        const int HQ_loc = (int)cfg.qsa_heads / R_ATTN;
+        const int HKV_full = (int)cfg.qsa_kv_heads;
+        const int HKV_loc = use_tp ? ((HKV_full >= R_ATTN) ? (HKV_full / R_ATTN) : 1) : HKV_full;
+        const int QD_loc = HQ_loc * AD, KVD_loc = HKV_loc * AD;
+
+        h_lb_gdn_qkv_a.assign((size_t)KB * LG * LRK * D, 0);
+        h_lb_gdn_out_b.assign((size_t)KB * LG * D * LRK, 0);
+        h_lb_qsa_q_a.assign((size_t)KB * LQ * LRK * D, 0);
+        h_lb_qsa_k_a.assign((size_t)KB * LQ * LRK * D, 0);
+        h_lb_qsa_v_a.assign((size_t)KB * LQ * LRK * D, 0);
+        h_lb_qsa_o_b.assign((size_t)KB * LQ * D * LRK, 0);
+
+        h_lb_gdn_qkv_b.assign((size_t)R_ATTN, std::vector<uint16_t>((size_t)KB * LG * CD_loc * LRK, 0));
+        h_lb_gdn_out_a.assign((size_t)R_ATTN, std::vector<uint16_t>((size_t)KB * LG * LRK * VD_loc, 0));
+        h_lb_qsa_q_b.assign((size_t)R_ATTN, std::vector<uint16_t>((size_t)KB * LQ * (2 * QD_loc) * LRK, 0));
+        h_lb_qsa_k_b.assign((size_t)R_ATTN, std::vector<uint16_t>((size_t)KB * LQ * KVD_loc * LRK, 0));
+        h_lb_qsa_v_b.assign((size_t)R_ATTN, std::vector<uint16_t>((size_t)KB * LQ * KVD_loc * LRK, 0));
+        h_lb_qsa_o_a.assign((size_t)R_ATTN, std::vector<uint16_t>((size_t)KB * LQ * LRK * QD_loc, 0));
+
+        lora_bank_slots.assign((size_t)KB, LoraBankSlot{});
+        lora_bank_slots[0].active = true;
+        lora_bank_slots[0].name = lora.path.empty() ? "base" : "flagship";
+        lora_bank_slots[0].path = lora.path;
+        lora_bank_slots[0].scale = lora.scale;
+        lora_bank_slots[0].pairs = fused_lora_count;
+        lora_bank_slots[0].rank = lora.r;
+    }
+
+    /* Pack a PEFT cartridge into bank slot_k (1..K_max-1). When a flagship LoRA is pre-fused
+       into base HBM weights, automatically packs (-flagship) into upper rank lanes so every
+       cartridge (including "base" / empty path) matches standalone fused weights bit-accurately! */
+    bool register_lora_cartridge(int slot_k, const std::string &name, const std::string &path,
+                                 double override_scale, std::string &err, bool do_upload = true) {
+        if (cfg.lora_bank_k <= 0) { err = "dynamic LoRA bank is disabled (--lora-bank-k 0)"; return false; }
+        if (slot_k < 1 || slot_k >= (int)cfg.lora_bank_k) {
+            err = "slot_k out of range (must be 1..K_max-1)";
+            return false;
+        }
+        const bool is_base_req = path.empty() || path == "base" || path == "none";
+        PeftLoraBundle cand;
+        if (!is_base_req) {
+            if (!cand.load(path, override_scale, err)) return false;
+        }
+        const int LRK = (int)cfg.lora_rank;
+        const int LG = 30, LQ = 10, D = (int)cfg.n_embd;
+        const int GD = (int)cfg.gdn_head_dim, AD = (int)cfg.qsa_head_dim;
+        const int HK_full = (int)cfg.gdn_k_heads, HV_full = (int)cfg.gdn_v_heads;
+        const int KD_full = HK_full * GD, VD_full = HV_full * GD, CD_full = 2 * KD_full + VD_full;
+        const int HQ_full = (int)cfg.qsa_heads, HKV_full = (int)cfg.qsa_kv_heads;
+        const int QD_full = HQ_full * AD, KVD_full = HKV_full * AD;
+        const bool use_tp = cfg.tp_attn && exec_devs > 1;
+        const int R_ATTN = use_tp ? (int)exec_devs : 1;
+        const int HK_loc = HK_full / R_ATTN, HV_loc = HV_full / R_ATTN;
+        const int KD_loc = HK_loc * GD, VD_loc = HV_loc * GD, CD_loc = 2 * KD_loc + VD_loc;
+        const int HQ_loc = HQ_full / R_ATTN;
+        const int HKV_loc = use_tp ? ((HKV_full >= R_ATTN) ? (HKV_full / R_ATTN) : 1) : HKV_full;
+        const int QD_loc = HQ_loc * AD, KVD_loc = HKV_loc * AD;
+
+        const bool subtract_fused = !lora.pairs.empty();
+        int cand_r = is_base_req ? 0 : cand.r;
+        if (cand_r == 0 && !is_base_req && !cand.pairs.empty()) cand_r = (int)cand.pairs.begin()->second.A.rows;
+        int fused_r = subtract_fused ? (lora.r > 0 ? lora.r : (int)lora.pairs.begin()->second.A.rows) : 0;
+        if (cand_r + fused_r > LRK) {
+            char ebuf[192];
+            snprintf(ebuf, sizeof(ebuf), "combined rank %d + %d exceeds lora_bank_rank=%d", cand_r, fused_r, LRK);
+            err = ebuf;
+            return false;
+        }
+
+        /* Zero out slot_k across all 12 host shadow tensors first */
+        auto zero_slice_repl = [&](std::vector<uint16_t> &v, size_t per_k) {
+            memset(v.data() + (size_t)slot_k * per_k, 0, per_k * sizeof(uint16_t));
+        };
+        auto zero_slice_sh = [&](std::vector<std::vector<uint16_t>> &sh, size_t per_k) {
+            for (int r = 0; r < R_ATTN; r++) memset(sh[r].data() + (size_t)slot_k * per_k, 0, per_k * sizeof(uint16_t));
+        };
+        zero_slice_repl(h_lb_gdn_qkv_a, (size_t)LG * LRK * D);
+        zero_slice_sh(h_lb_gdn_qkv_b, (size_t)LG * CD_loc * LRK);
+        zero_slice_sh(h_lb_gdn_out_a, (size_t)LG * LRK * VD_loc);
+        zero_slice_repl(h_lb_gdn_out_b, (size_t)LG * D * LRK);
+        zero_slice_repl(h_lb_qsa_q_a, (size_t)LQ * LRK * D);
+        zero_slice_sh(h_lb_qsa_q_b, (size_t)LQ * (2 * QD_loc) * LRK);
+        zero_slice_repl(h_lb_qsa_k_a, (size_t)LQ * LRK * D);
+        zero_slice_sh(h_lb_qsa_k_b, (size_t)LQ * KVD_loc * LRK);
+        zero_slice_repl(h_lb_qsa_v_a, (size_t)LQ * LRK * D);
+        zero_slice_sh(h_lb_qsa_v_b, (size_t)LQ * KVD_loc * LRK);
+        zero_slice_sh(h_lb_qsa_o_a, (size_t)LQ * LRK * QD_loc);
+        zero_slice_repl(h_lb_qsa_o_b, (size_t)LQ * D * LRK);
+
+        int loaded_pairs = 0;
+        auto pack_bundle = [&](const PeftLoraBundle &b, int r_off, double sign_mult, bool count_pairs) {
+            if (b.pairs.empty()) return;
+            const float sc = (float)(b.scale * sign_mult);
+            int gi = 0, qi = 0;
+            char lkey[256];
+            for (int il = 0; il < 40; il++) {
+                bool is_qsa = ((il % 4) == 3);
+                if (!is_qsa) {
+                    /* GDN in_proj_qkv: A[R, D] repl, B[CD_full, R] -> TP-sharded [CD_loc, LRK] */
+                    snprintf(lkey, sizeof(lkey), "layers.%d.linear_attn.in_proj_qkv", il);
+                    auto it = b.pairs.find(lkey);
+                    if (it != b.pairs.end() && it->second.has_a && it->second.has_b &&
+                        it->second.A.cols == D && it->second.B.rows == CD_full && it->second.A.rows == it->second.B.cols) {
+                        int R = (int)it->second.A.rows;
+                        uint16_t *da = h_lb_gdn_qkv_a.data() + ((size_t)slot_k * LG + (size_t)gi) * LRK * D;
+                        for (int rr = 0; rr < R && (r_off + rr) < LRK; rr++) {
+                            for (int d = 0; d < D; d++) {
+                                da[(size_t)(r_off + rr) * D + d] = q4_f32_to_bf16(PeftLoraBundle::read_elem(it->second.A, (size_t)rr * D + d));
+                            }
+                        }
+                        for (int r = 0; r < R_ATTN; r++) {
+                            uint16_t *db = h_lb_gdn_qkv_b[r].data() + ((size_t)slot_k * LG + (size_t)gi) * CD_loc * LRK;
+                            auto copy_b_rows = [&](int dst_row0, int src_row0, int nrows) {
+                                for (int row = 0; row < nrows; row++) {
+                                    for (int rr = 0; rr < R && (r_off + rr) < LRK; rr++) {
+                                        float v = PeftLoraBundle::read_elem(it->second.B, (size_t)(src_row0 + row) * R + rr) * sc;
+                                        db[(size_t)(dst_row0 + row) * LRK + (r_off + rr)] = q4_f32_to_bf16(v);
+                                    }
+                                }
+                            };
+                            copy_b_rows(0, r * KD_loc, KD_loc);
+                            copy_b_rows(KD_loc, KD_full + r * KD_loc, KD_loc);
+                            copy_b_rows(2 * KD_loc, 2 * KD_full + r * VD_loc, VD_loc);
+                        }
+                        if (count_pairs) loaded_pairs++;
+                    }
+                    /* GDN out_proj: A[R, VD_full] -> TP-sharded [LRK, VD_loc], B[D, R] repl */
+                    snprintf(lkey, sizeof(lkey), "layers.%d.linear_attn.out_proj", il);
+                    it = b.pairs.find(lkey);
+                    if (it != b.pairs.end() && it->second.has_a && it->second.has_b &&
+                        it->second.A.cols == VD_full && it->second.B.rows == D && it->second.A.rows == it->second.B.cols) {
+                        int R = (int)it->second.A.rows;
+                        for (int r = 0; r < R_ATTN; r++) {
+                            uint16_t *da = h_lb_gdn_out_a[r].data() + ((size_t)slot_k * LG + (size_t)gi) * LRK * VD_loc;
+                            for (int rr = 0; rr < R && (r_off + rr) < LRK; rr++) {
+                                for (int c = 0; c < VD_loc; c++) {
+                                    da[(size_t)(r_off + rr) * VD_loc + c] =
+                                        q4_f32_to_bf16(PeftLoraBundle::read_elem(it->second.A, (size_t)rr * VD_full + (r * VD_loc + c)));
+                                }
+                            }
+                        }
+                        uint16_t *db = h_lb_gdn_out_b.data() + ((size_t)slot_k * LG + (size_t)gi) * D * LRK;
+                        for (int d = 0; d < D; d++) {
+                            for (int rr = 0; rr < R && (r_off + rr) < LRK; rr++) {
+                                float v = PeftLoraBundle::read_elem(it->second.B, (size_t)d * R + rr) * sc;
+                                db[(size_t)d * LRK + (r_off + rr)] = q4_f32_to_bf16(v);
+                            }
+                        }
+                        if (count_pairs) loaded_pairs++;
+                    }
+                    gi++;
+                } else {
+                    auto pack_qsa_in = [&](const char *mod, int full_out, int loc_out, bool is_kv,
+                                           std::vector<uint16_t> &va, std::vector<std::vector<uint16_t>> &vb) {
+                        snprintf(lkey, sizeof(lkey), "layers.%d.self_attn.%s", il, mod);
+                        auto it = b.pairs.find(lkey);
+                        if (it == b.pairs.end() || !it->second.has_a || !it->second.has_b) return;
+                        if (it->second.A.cols != D || it->second.B.rows != full_out || it->second.A.rows != it->second.B.cols) return;
+                        int R = (int)it->second.A.rows;
+                        uint16_t *da = va.data() + ((size_t)slot_k * LQ + (size_t)qi) * LRK * D;
+                        for (int rr = 0; rr < R && (r_off + rr) < LRK; rr++) {
+                            for (int d = 0; d < D; d++) {
+                                da[(size_t)(r_off + rr) * D + d] = q4_f32_to_bf16(PeftLoraBundle::read_elem(it->second.A, (size_t)rr * D + d));
+                            }
+                        }
+                        for (int r = 0; r < R_ATTN; r++) {
+                            int src_row0 = is_kv
+                                ? (((HKV_full >= R_ATTN) ? (r * HKV_loc) : (r / (R_ATTN / HKV_full))) * AD)
+                                : (r * loc_out);
+                            uint16_t *db = vb[r].data() + ((size_t)slot_k * LQ + (size_t)qi) * loc_out * LRK;
+                            for (int row = 0; row < loc_out; row++) {
+                                for (int rr = 0; rr < R && (r_off + rr) < LRK; rr++) {
+                                    float v = PeftLoraBundle::read_elem(it->second.B, (size_t)(src_row0 + row) * R + rr) * sc;
+                                    db[(size_t)row * LRK + (r_off + rr)] = q4_f32_to_bf16(v);
+                                }
+                            }
+                        }
+                        if (count_pairs) loaded_pairs++;
+                    };
+                    pack_qsa_in("q_proj", 2 * QD_full, 2 * QD_loc, false, h_lb_qsa_q_a, h_lb_qsa_q_b);
+                    pack_qsa_in("k_proj", KVD_full, KVD_loc, true, h_lb_qsa_k_a, h_lb_qsa_k_b);
+                    pack_qsa_in("v_proj", KVD_full, KVD_loc, true, h_lb_qsa_v_a, h_lb_qsa_v_b);
+
+                    snprintf(lkey, sizeof(lkey), "layers.%d.self_attn.o_proj", il);
+                    auto it = b.pairs.find(lkey);
+                    if (it != b.pairs.end() && it->second.has_a && it->second.has_b &&
+                        it->second.A.cols == QD_full && it->second.B.rows == D && it->second.A.rows == it->second.B.cols) {
+                        int R = (int)it->second.A.rows;
+                        for (int r = 0; r < R_ATTN; r++) {
+                            uint16_t *da = h_lb_qsa_o_a[r].data() + ((size_t)slot_k * LQ + (size_t)qi) * LRK * QD_loc;
+                            for (int rr = 0; rr < R && (r_off + rr) < LRK; rr++) {
+                                for (int c = 0; c < QD_loc; c++) {
+                                    da[(size_t)(r_off + rr) * QD_loc + c] =
+                                        q4_f32_to_bf16(PeftLoraBundle::read_elem(it->second.A, (size_t)rr * QD_full + (r * QD_loc + c)));
+                                }
+                            }
+                        }
+                        uint16_t *db = h_lb_qsa_o_b.data() + ((size_t)slot_k * LQ + (size_t)qi) * D * LRK;
+                        for (int d = 0; d < D; d++) {
+                            for (int rr = 0; rr < R && (r_off + rr) < LRK; rr++) {
+                                float v = PeftLoraBundle::read_elem(it->second.B, (size_t)d * R + rr) * sc;
+                                db[(size_t)d * LRK + (r_off + rr)] = q4_f32_to_bf16(v);
+                            }
+                        }
+                        if (count_pairs) loaded_pairs++;
+                    }
+                    qi++;
+                }
+            }
+        };
+
+        if (!is_base_req) pack_bundle(cand, 0, 1.0, true);
+        if (subtract_fused) pack_bundle(lora, cand_r, -1.0, is_base_req);
+
+        lora_bank_slots[(size_t)slot_k].active = true;
+        lora_bank_slots[(size_t)slot_k].name = name.empty() ? ("lora_" + std::to_string(slot_k)) : name;
+        lora_bank_slots[(size_t)slot_k].path = is_base_req ? "base" : cand.path;
+        lora_bank_slots[(size_t)slot_k].scale = is_base_req ? 1.0 : cand.scale;
+        lora_bank_slots[(size_t)slot_k].pairs = loaded_pairs;
+        lora_bank_slots[(size_t)slot_k].rank = cand_r + fused_r;
+
+        if (do_upload) {
+            if (!upload_lora_bank_buffers()) {
+                err = "failed uploading LoRA bank buffers to TPU HBM";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    int select_kv_bucket_index(int n_tokens) const {
+        for (size_t i = 0; i < pf_kv_buckets.size(); i++) {
+            if (pf_kv_buckets[i] >= n_tokens) return (int)i;
+        }
+        return pf_kv_buckets.empty() ? -1 : (int)pf_kv_buckets.size() - 1;
+    }
+
+    bool tpu_g1_save_exec(int slot_id, int g1_idx) {
+        if (!exe_pf_save_g1) return false;
+        int32_t s_i = slot_id, g_i = g1_idx;
+        PtReplicatedBuffer bs{}, bg{};
+        if (pt_upload_replicated(exec_devs, &s_i, PJRT_Buffer_Type_S32, nullptr, 0, &bs) != PT_OK ||
+            pt_upload_replicated(exec_devs, &g_i, PJRT_Buffer_Type_S32, nullptr, 0, &bg) != PT_OK) {
+            pt_replicated_destroy(&bs); pt_replicated_destroy(&bg);
+            return false;
+        }
+        PtReplicatedBuffer *args[14] = {
+            &bs, &bg, &st_ple_hist, &st_gdn_conv, &st_gdn_s, &st_qsa_k, &st_qsa_v,
+            &g1_ple, &g1_gc, &g1_gs, &g1_qk_q8, &g1_qk_sc, &g1_qv_q8, &g1_qv_sc
+        };
+        PtReplicatedBuffer d0{}, d1{}, d2{}, d3{}, d4{}, d5{}, d6{};
+        PtReplicatedBuffer *outs[7] = { &d0, &d1, &d2, &d3, &d4, &d5, &d6 };
+        PtDonationPair dons[7] = { {7, 0}, {8, 1}, {9, 2}, {10, 3}, {11, 4}, {12, 5}, {13, 6} };
+        double sec = 0.0;
+        PtStatus st = pt_execute_replicated(exe_pf_save_g1, exec_devs, 14, args, 7, outs, dons, 7,
+                                            nullptr, 0, (int)launch_seq.fetch_add(1), &sec);
+        pt_replicated_destroy(&bs); pt_replicated_destroy(&bg);
+        pt_replicated_destroy(&d0); pt_replicated_destroy(&d1); pt_replicated_destroy(&d2);
+        pt_replicated_destroy(&d3); pt_replicated_destroy(&d4); pt_replicated_destroy(&d5); pt_replicated_destroy(&d6);
+        return st == PT_OK;
+    }
+
+    bool tpu_g1_load_exec(int slot_id, int g1_idx, double *out_ms) {
+        if (!exe_pf_load_g1) return false;
+        double t0 = now_sec();
+        int32_t s_i = slot_id, g_i = g1_idx;
+        PtReplicatedBuffer bs{}, bg{};
+        if (pt_upload_replicated(exec_devs, &s_i, PJRT_Buffer_Type_S32, nullptr, 0, &bs) != PT_OK ||
+            pt_upload_replicated(exec_devs, &g_i, PJRT_Buffer_Type_S32, nullptr, 0, &bg) != PT_OK) {
+            pt_replicated_destroy(&bs); pt_replicated_destroy(&bg);
+            return false;
+        }
+        PtReplicatedBuffer *args[14] = {
+            &bs, &bg, &st_ple_hist, &st_gdn_conv, &st_gdn_s, &st_qsa_k, &st_qsa_v,
+            &g1_ple, &g1_gc, &g1_gs, &g1_qk_q8, &g1_qk_sc, &g1_qv_q8, &g1_qv_sc
+        };
+        PtReplicatedBuffer d0{}, d1{}, d2{}, d3{}, d4{};
+        PtReplicatedBuffer *outs[5] = { &d0, &d1, &d2, &d3, &d4 };
+        PtDonationPair dons[5] = { {2, 0}, {3, 1}, {4, 2}, {5, 3}, {6, 4} };
+        double sec = 0.0;
+        PtStatus st = pt_execute_replicated(exe_pf_load_g1, exec_devs, 14, args, 5, outs, dons, 5,
+                                            nullptr, 0, (int)launch_seq.fetch_add(1), &sec);
+        pt_replicated_destroy(&bs); pt_replicated_destroy(&bg);
+        pt_replicated_destroy(&d0); pt_replicated_destroy(&d1); pt_replicated_destroy(&d2);
+        pt_replicated_destroy(&d3); pt_replicated_destroy(&d4);
+        if (out_ms) *out_ms = (now_sec() - t0) * 1000.0;
+        return st == PT_OK;
+    }
+
+    std::shared_ptr<TpuPrefixG2Blob> tpu_g1_extract_to_g2(int g1_idx, int n_tokens) {
+        int bi = select_kv_bucket_index(n_tokens);
+        if (bi < 0 || !exe_pf_extract_g1[(size_t)bi]) return nullptr;
+        const int KV = pf_kv_buckets[(size_t)bi];
+        const int LG = 30, LQ = 10;
+        const int H = (int)cfg.hc_count, D = (int)cfg.n_embd, HD = H * D;
+        const int PH = ((int)cfg.ple_conv_k - 1) * (int)cfg.ple_ngram;
+        const int GH = (int)cfg.gdn_conv_k - 1, GD = (int)cfg.gdn_head_dim, AD = (int)cfg.qsa_head_dim;
+        const bool use_tp = cfg.tp_attn && exec_devs > 1;
+        const int R_ATTN = use_tp ? (int)exec_devs : 1;
+        const int HK_loc = (int)cfg.gdn_k_heads / R_ATTN, HV_loc = (int)cfg.gdn_v_heads / R_ATTN;
+        const int VD_loc = HV_loc * GD, CD_loc = 2 * HK_loc * GD + VD_loc;
+        const int HKV_full = (int)cfg.qsa_kv_heads;
+        const int HKV_loc = use_tp ? ((HKV_full >= R_ATTN) ? (HKV_full / R_ATTN) : 1) : HKV_full;
+        const int kv_unique = (use_tp && HKV_full < R_ATTN) ? HKV_full : (use_tp ? R_ATTN : 1);
+        const int kv_rep_stride = (use_tp && HKV_full < R_ATTN) ? (R_ATTN / HKV_full) : 1;
+
+        int32_t g_i = g1_idx;
+        PtReplicatedBuffer bg{};
+        if (pt_upload_replicated(exec_devs, &g_i, PJRT_Buffer_Type_S32, nullptr, 0, &bg) != PT_OK) return nullptr;
+        PtReplicatedBuffer *args[8] = {
+            &bg, &g1_ple, &g1_gc, &g1_gs, &g1_qk_q8, &g1_qk_sc, &g1_qv_q8, &g1_qv_sc
+        };
+        PtReplicatedBuffer o_ple{}, o_gc{}, o_gs{}, o_kq{}, o_ks{}, o_vq{}, o_vs{};
+        PtReplicatedBuffer *outs[7] = { &o_ple, &o_gc, &o_gs, &o_kq, &o_ks, &o_vq, &o_vs };
+        double sec = 0.0;
+        PtStatus st = pt_execute_replicated(exe_pf_extract_g1[(size_t)bi], exec_devs, 8, args, 7, outs, nullptr, 0,
+                                            nullptr, 0, (int)launch_seq.fetch_add(1), &sec);
+        pt_replicated_destroy(&bg);
+        if (st != PT_OK) {
+            pt_replicated_destroy(&o_ple); pt_replicated_destroy(&o_gc); pt_replicated_destroy(&o_gs);
+            pt_replicated_destroy(&o_kq); pt_replicated_destroy(&o_ks); pt_replicated_destroy(&o_vq); pt_replicated_destroy(&o_vs);
+            return nullptr;
+        }
+
+        auto blob = std::make_shared<TpuPrefixG2Blob>();
+        blob->kv_bucket = KV;
+        blob->ple.resize((size_t)PH * HD);
+        blob->gc.resize(exec_devs);
+        blob->gs.resize(exec_devs);
+        for (size_t d = 0; d < exec_devs; d++) {
+            blob->gc[d].resize((size_t)LG * GH * CD_loc);
+            blob->gs[d].resize((size_t)LG * HV_loc * GD * GD);
+        }
+        const int kv_rep = (use_tp && R_ATTN > HKV_full && (R_ATTN % HKV_full == 0) && (KV % (R_ATTN / HKV_full) == 0))
+            ? (R_ATTN / HKV_full) : 1;
+        const int KV_IN = KV / kv_rep;
+        std::vector<std::vector<int8_t>> tmp_kq((size_t)kv_unique), tmp_vq((size_t)kv_unique);
+        std::vector<std::vector<float>> tmp_ks((size_t)kv_unique), tmp_vs((size_t)kv_unique);
+        for (int u = 0; u < kv_unique; u++) {
+            tmp_kq[(size_t)u].resize((size_t)LQ * HKV_loc * KV * AD);
+            tmp_ks[(size_t)u].resize((size_t)LQ * HKV_loc * KV);
+            tmp_vq[(size_t)u].resize((size_t)LQ * HKV_loc * KV * AD);
+            tmp_vs[(size_t)u].resize((size_t)LQ * HKV_loc * KV);
+        }
+
+        std::atomic<bool> ok{true};
+        if (pt_download_buffer(o_ple.dev[0], blob->ple.data(), blob->ple.size() * sizeof(float)) != PT_OK) ok.store(false);
+        #pragma omp parallel for num_threads((int)exec_devs) if(exec_devs > 1)
+        for (int d = 0; d < (int)exec_devs; d++) {
+            if (pt_download_buffer(o_gc.dev[d], blob->gc[(size_t)d].data(), blob->gc[(size_t)d].size() * sizeof(float)) != PT_OK) ok.store(false);
+            if (pt_download_buffer(o_gs.dev[d], blob->gs[(size_t)d].data(), blob->gs[(size_t)d].size() * sizeof(float)) != PT_OK) ok.store(false);
+        }
+        #pragma omp parallel for num_threads(kv_unique) if(kv_unique > 1)
+        for (int u = 0; u < kv_unique; u++) {
+            int dev = u * kv_rep_stride;
+            if (pt_download_buffer(o_kq.dev[dev], tmp_kq[(size_t)u].data(), tmp_kq[(size_t)u].size() * sizeof(int8_t)) != PT_OK) ok.store(false);
+            if (pt_download_buffer(o_ks.dev[dev], tmp_ks[(size_t)u].data(), tmp_ks[(size_t)u].size() * sizeof(float)) != PT_OK) ok.store(false);
+            if (pt_download_buffer(o_vq.dev[dev], tmp_vq[(size_t)u].data(), tmp_vq[(size_t)u].size() * sizeof(int8_t)) != PT_OK) ok.store(false);
+            if (pt_download_buffer(o_vs.dev[dev], tmp_vs[(size_t)u].data(), tmp_vs[(size_t)u].size() * sizeof(float)) != PT_OK) ok.store(false);
+        }
+        pt_replicated_destroy(&o_ple); pt_replicated_destroy(&o_gc); pt_replicated_destroy(&o_gs);
+        pt_replicated_destroy(&o_kq); pt_replicated_destroy(&o_ks); pt_replicated_destroy(&o_vq); pt_replicated_destroy(&o_vs);
+
+        if (!ok.load()) {
+            for (auto &v : tmp_kq) if (!v.empty()) tpu_secure_bzero(v.data(), v.size());
+            for (auto &v : tmp_vq) if (!v.empty()) tpu_secure_bzero(v.data(), v.size());
+            blob->zero_and_clear();
+            return nullptr;
+        }
+        if (kv_rep > 1) {
+            /* Pre-shard KV into exec_devs contiguous [LQ, HKV_loc, KV_IN, AD] chunks for zero-copy 4x ICI all_gather restore */
+            blob->qk_q8.resize(exec_devs);
+            blob->qk_sc.resize(exec_devs);
+            blob->qv_q8.resize(exec_devs);
+            blob->qv_sc.resize(exec_devs);
+            for (size_t d = 0; d < exec_devs; d++) {
+                blob->qk_q8[d].resize((size_t)LQ * HKV_loc * KV_IN * AD);
+                blob->qk_sc[d].resize((size_t)LQ * HKV_loc * KV_IN);
+                blob->qv_q8[d].resize((size_t)LQ * HKV_loc * KV_IN * AD);
+                blob->qv_sc[d].resize((size_t)LQ * HKV_loc * KV_IN);
+            }
+            #pragma omp parallel for num_threads((int)exec_devs) if(exec_devs > 1)
+            for (int d = 0; d < (int)exec_devs; d++) {
+                int u = d / kv_rep;
+                int sub = d % kv_rep;
+                for (int q = 0; q < LQ * HKV_loc; q++) {
+                    size_t src_off_q = ((size_t)q * KV + (size_t)sub * KV_IN) * AD;
+                    size_t dst_off_q = (size_t)q * KV_IN * AD;
+                    memcpy(blob->qk_q8[(size_t)d].data() + dst_off_q, tmp_kq[(size_t)u].data() + src_off_q, (size_t)KV_IN * AD);
+                    memcpy(blob->qv_q8[(size_t)d].data() + dst_off_q, tmp_vq[(size_t)u].data() + src_off_q, (size_t)KV_IN * AD);
+                    size_t src_off_s = (size_t)q * KV + (size_t)sub * KV_IN;
+                    size_t dst_off_s = (size_t)q * KV_IN;
+                    memcpy(blob->qk_sc[(size_t)d].data() + dst_off_s, tmp_ks[(size_t)u].data() + src_off_s, (size_t)KV_IN * sizeof(float));
+                    memcpy(blob->qv_sc[(size_t)d].data() + dst_off_s, tmp_vs[(size_t)u].data() + src_off_s, (size_t)KV_IN * sizeof(float));
+                }
+            }
+            for (auto &v : tmp_kq) if (!v.empty()) tpu_secure_bzero(v.data(), v.size());
+            for (auto &v : tmp_vq) if (!v.empty()) tpu_secure_bzero(v.data(), v.size());
+            for (auto &v : tmp_ks) if (!v.empty()) tpu_secure_bzero(v.data(), v.size() * sizeof(float));
+            for (auto &v : tmp_vs) if (!v.empty()) tpu_secure_bzero(v.data(), v.size() * sizeof(float));
+        } else {
+            blob->qk_q8 = std::move(tmp_kq);
+            blob->qk_sc = std::move(tmp_ks);
+            blob->qv_q8 = std::move(tmp_vq);
+            blob->qv_sc = std::move(tmp_vs);
+        }
+        blob->total_bytes = blob->ple.size() * sizeof(float) +
+            exec_devs * (blob->gc[0].size() + blob->gs[0].size()) * sizeof(float) +
+            blob->qk_q8.size() * (blob->qk_q8[0].size() * 2 + blob->qk_sc[0].size() * 2 * sizeof(float));
+        return blob;
+    }
+
+    bool tpu_g2_inject_into_slot(int slot_id, const TpuPrefixG2Blob &blob, double *out_ms) {
+        int bi = select_kv_bucket_index(blob.kv_bucket);
+        if (bi < 0 || !exe_pf_inject_slot[(size_t)bi] || pf_kv_buckets[(size_t)bi] != blob.kv_bucket) return false;
+        double t0 = now_sec();
+        const int KV = blob.kv_bucket;
+        const int LG = 30, LQ = 10;
+        const int H = (int)cfg.hc_count, D = (int)cfg.n_embd, HD = H * D;
+        const int PH = ((int)cfg.ple_conv_k - 1) * (int)cfg.ple_ngram;
+        const int GH = (int)cfg.gdn_conv_k - 1, GD = (int)cfg.gdn_head_dim, AD = (int)cfg.qsa_head_dim;
+        const bool use_tp = cfg.tp_attn && exec_devs > 1;
+        const int R_ATTN = use_tp ? (int)exec_devs : 1;
+        const int HK_loc = (int)cfg.gdn_k_heads / R_ATTN, HV_loc = (int)cfg.gdn_v_heads / R_ATTN;
+        const int VD_loc = HV_loc * GD, CD_loc = 2 * HK_loc * GD + VD_loc;
+        const int HKV_full = (int)cfg.qsa_kv_heads;
+        const int HKV_loc = use_tp ? ((HKV_full >= R_ATTN) ? (HKV_full / R_ATTN) : 1) : HKV_full;
+        const int kv_rep = (use_tp && R_ATTN > HKV_full && (R_ATTN % HKV_full == 0) && (KV % (R_ATTN / HKV_full) == 0))
+            ? (R_ATTN / HKV_full) : 1;
+        const int KV_IN = KV / kv_rep;
+
+        int64_t d_ple[2] = { PH, HD };
+        int64_t d_gc[3]  = { LG, GH, CD_loc };
+        int64_t d_gs[4]  = { LG, HV_loc, GD, GD };
+        int64_t d_kq[4]  = { LQ, HKV_loc, KV_IN, AD };
+        int64_t d_ks[3]  = { LQ, HKV_loc, KV_IN };
+
+        int32_t s_i = slot_id;
+        PtReplicatedBuffer b_s{}, b_ple{}, b_gc{}, b_gs{}, b_kq{}, b_ks{}, b_vq{}, b_vs{};
+        PtReplicatedBuffer *bufs[8] = { &b_s, &b_ple, &b_gc, &b_gs, &b_kq, &b_ks, &b_vq, &b_vs };
+        for (int bi_u = 0; bi_u < 8; bi_u++) {
+            bufs[bi_u]->num_devices = exec_devs;
+            bufs[bi_u]->dev = (PJRT_Buffer **)calloc(exec_devs, sizeof(PJRT_Buffer *));
+            if (!bufs[bi_u]->dev) {
+                for (int j = 0; j < 8; j++) pt_replicated_destroy(bufs[j]);
+                return false;
+            }
+        }
+
+        /* Overlap ALL 8 tensors across ALL exec_devs in a single parallel OpenMP region! */
+        std::atomic<bool> up_ok{true};
+        const int n_tasks = 8 * (int)exec_devs;
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(n_tasks > 32 ? 32 : n_tasks) if(n_tasks > 1)
+        for (int tid = 0; tid < n_tasks; tid++) {
+            int t = tid / (int)exec_devs;
+            int d = tid % (int)exec_devs;
+            size_t kv_idx = (kv_rep > 1) ? (size_t)d : ((use_tp && d < (int)blob.qk_q8.size()) ? (size_t)d : 0u);
+            PtStatus ust = PT_OK;
+            switch (t) {
+                case 0: ust = pt_upload_buffer((size_t)d, &s_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_s.dev[d]); break;
+                case 1: ust = pt_upload_buffer((size_t)d, blob.ple.data(), PJRT_Buffer_Type_F32, d_ple, 2, &b_ple.dev[d]); break;
+                case 2: ust = pt_upload_buffer((size_t)d, blob.gc[(size_t)d].data(), PJRT_Buffer_Type_F32, d_gc, 3, &b_gc.dev[d]); break;
+                case 3: ust = pt_upload_buffer((size_t)d, blob.gs[(size_t)d].data(), PJRT_Buffer_Type_F32, d_gs, 4, &b_gs.dev[d]); break;
+                case 4: ust = pt_upload_buffer((size_t)d, blob.qk_q8[kv_idx].data(), PJRT_Buffer_Type_S8, d_kq, 4, &b_kq.dev[d]); break;
+                case 5: ust = pt_upload_buffer((size_t)d, blob.qk_sc[kv_idx].data(), PJRT_Buffer_Type_F32, d_ks, 3, &b_ks.dev[d]); break;
+                case 6: ust = pt_upload_buffer((size_t)d, blob.qv_q8[kv_idx].data(), PJRT_Buffer_Type_S8, d_kq, 4, &b_vq.dev[d]); break;
+                case 7: ust = pt_upload_buffer((size_t)d, blob.qv_sc[kv_idx].data(), PJRT_Buffer_Type_F32, d_ks, 3, &b_vs.dev[d]); break;
+            }
+            if (ust != PT_OK) up_ok.store(false);
+        }
+
+        bool ex_ok = false;
+        if (up_ok.load()) {
+            PtReplicatedBuffer *args[13] = {
+                &b_s, &st_ple_hist, &st_gdn_conv, &st_gdn_s, &st_qsa_k, &st_qsa_v,
+                &b_ple, &b_gc, &b_gs, &b_kq, &b_ks, &b_vq, &b_vs
+            };
+            PtReplicatedBuffer d0{}, d1{}, d2{}, d3{}, d4{};
+            PtReplicatedBuffer *outs[5] = { &d0, &d1, &d2, &d3, &d4 };
+            PtDonationPair dons[5] = { {1, 0}, {2, 1}, {3, 2}, {4, 3}, {5, 4} };
+            double sec = 0.0;
+            ex_ok = (pt_execute_replicated(exe_pf_inject_slot[(size_t)bi], exec_devs, 13, args, 5, outs, dons, 5,
+                                           nullptr, 0, (int)launch_seq.fetch_add(1), &sec) == PT_OK);
+            pt_replicated_destroy(&d0); pt_replicated_destroy(&d1); pt_replicated_destroy(&d2);
+            pt_replicated_destroy(&d3); pt_replicated_destroy(&d4);
+        }
+        pt_replicated_destroy(&b_s); pt_replicated_destroy(&b_ple);
+        pt_replicated_destroy(&b_gc); pt_replicated_destroy(&b_gs);
+        pt_replicated_destroy(&b_kq); pt_replicated_destroy(&b_ks);
+        pt_replicated_destroy(&b_vq); pt_replicated_destroy(&b_vs);
+        if (out_ms) *out_ms = (now_sec() - t0) * 1000.0;
+        return ex_ok;
+    }
+
+    bool prefix_save_from_slot(int slot_id, const std::string &tenant_salt,
+                               int lora_id, int lora_scale_milli,
+                               const int32_t *tokens, int n_tokens, int64_t now_ms,
+                               TpuPromMetrics *prom = nullptr) {
+        if (g1_slots <= 0 || !exe_pf_save_g1 || !tokens) return false;
+        coax_t_TpuPrefixAlign al = tpu_q4_prefix_align(n_tokens, 64, 64);
+        if (!al.admissible || al.aligned_tokens < 64) return false;
+        int n_al = (int)al.aligned_tokens;
+        prefix_pool.sweep_expired(now_ms);
+
+        uint64_t slo = 0, shi = 0;
+        tpu_derive_salt_ids(tenant_salt, slo, shi);
+        uint8_t hmac32[32];
+        tpu_compute_prefix_hmac(tenant_salt, lora_id, lora_scale_milli, tokens, n_al, hmac32);
+        int existing = prefix_pool.find_exact_entry(slo, shi, hmac32, lora_id, lora_scale_milli, n_al);
+        if (existing >= 0 && prefix_pool.entries[(size_t)existing].tier == TPU_PFX_G1) {
+            prefix_pool.entries[(size_t)existing].last_access_ms = now_ms;
+            return true;
+        }
+
+        coax_t_TpuPrefixTierAction act = tpu_q4_prefix_placement(
+            prefix_pool.g1_slot_bytes, prefix_pool.g1_used_bytes, prefix_pool.g1_cap_bytes,
+            prefix_pool.g1_active, prefix_pool.g1_max_slots,
+            prefix_pool.g2_used_bytes, prefix_pool.g2_cap_bytes);
+        if (act == COAX_TpuPrefixTierAction_reject) return false;
+
+        int dst_g1 = -1;
+        if (act == COAX_TpuPrefixTierAction_place_g1) {
+            dst_g1 = prefix_pool.alloc_free_g1_slot();
+        }
+        if (dst_g1 < 0) {
+            /* Demote LRU G1 entry to G2 host RAM (or evict if G2 disabled) */
+            int vi = prefix_pool.find_lru_entry(TPU_PFX_G1);
+            if (vi < 0) return false;
+            TpuPrefixEntry &v = prefix_pool.entries[(size_t)vi];
+            dst_g1 = v.g1_idx;
+            prefix_pool.g1_used_bytes = std::max<int64_t>(0, prefix_pool.g1_used_bytes - v.entry_bytes);
+            prefix_pool.g1_active = std::max(0, prefix_pool.g1_active - 1);
+            if (prefix_pool.g2_cap_bytes > 0) {
+                auto g2blob = tpu_g1_extract_to_g2(dst_g1, v.n_tokens);
+                if (g2blob && (int64_t)g2blob->total_bytes <= prefix_pool.g2_cap_bytes) {
+                    while (prefix_pool.g2_used_bytes + (int64_t)g2blob->total_bytes > prefix_pool.g2_cap_bytes) {
+                        if (!prefix_pool.evict_one_g2()) break;
+                    }
+                    if (prefix_pool.g2_used_bytes + (int64_t)g2blob->total_bytes <= prefix_pool.g2_cap_bytes) {
+                        v.tier = TPU_PFX_G2;
+                        v.g1_idx = -1;
+                        v.g2 = g2blob;
+                        v.entry_bytes = (int64_t)g2blob->total_bytes;
+                        prefix_pool.g2_used_bytes += v.entry_bytes;
+                        prefix_pool.g1_demotions++;
+                    } else {
+                        g2blob->zero_and_clear();
+                        v.zero_and_reset(true, prefix_pool.zdr_zeroings);
+                    }
+                } else {
+                    if (g2blob) g2blob->zero_and_clear();
+                    v.zero_and_reset(true, prefix_pool.zdr_zeroings);
+                }
+            } else {
+                v.zero_and_reset(true, prefix_pool.zdr_zeroings);
+            }
+        }
+
+        if (!tpu_g1_save_exec(slot_id, dst_g1)) {
+            if (dst_g1 >= 0 && dst_g1 < prefix_pool.g1_max_slots) prefix_pool.g1_occupied[(size_t)dst_g1] = false;
+            return false;
+        }
+        int ei = (existing >= 0) ? existing : prefix_pool.alloc_entry_slot();
+        TpuPrefixEntry &e = prefix_pool.entries[(size_t)ei];
+        if (existing >= 0 && e.tier == TPU_PFX_G2) {
+            prefix_pool.g2_used_bytes = std::max<int64_t>(0, prefix_pool.g2_used_bytes - e.entry_bytes);
+            e.zero_and_reset(true, prefix_pool.zdr_zeroings);
+        }
+        e.valid = true;
+        e.tier = TPU_PFX_G1;
+        e.g1_idx = dst_g1;
+        e.salt_lo = slo;
+        e.salt_hi = shi;
+        memcpy(e.hmac32, hmac32, 32);
+        e.lora_id = lora_id;
+        e.lora_scale_milli = lora_scale_milli;
+        e.n_tokens = n_al;
+        e.tokens.assign(tokens, tokens + n_al);
+        e.entry_bytes = prefix_pool.g1_slot_bytes;
+        e.created_ms = now_ms;
+        e.last_access_ms = now_ms;
+        int64_t ttl_ms = prefix_pool.effective_ttl_ms();
+        e.expires_ms = (ttl_ms > 0) ? (now_ms + ttl_ms) : 0;
+        prefix_pool.g1_used_bytes += e.entry_bytes;
+        prefix_pool.g1_active++;
+        if (prom) {
+            prom->g1_used_bytes.store(prefix_pool.g1_used_bytes, std::memory_order_relaxed);
+            prom->g2_used_bytes.store(prefix_pool.g2_used_bytes, std::memory_order_relaxed);
+            prom->zdr_zeroings_total.store((int64_t)prefix_pool.zdr_zeroings, std::memory_order_relaxed);
+        }
+        return true;
+    }
+
+    int prefix_restore_into_slot(int slot_id, const std::string &tenant_salt,
+                                 int lora_id, int lora_scale_milli,
+                                 const int32_t *tokens, int n_tokens, int64_t now_ms,
+                                 TpuPrefixTier &out_tier, double &out_restore_ms,
+                                 TpuPromMetrics *prom = nullptr) {
+        out_tier = TPU_PFX_NONE;
+        out_restore_ms = 0.0;
+        if (g1_slots <= 0 && prefix_pool.g2_cap_bytes <= 0) return 0;
+        int matched = 0;
+        int idx_e = prefix_pool.lookup_index(tenant_salt, lora_id, lora_scale_milli, tokens, n_tokens, now_ms, matched);
+        if (prom) {
+            prom->g1_used_bytes.store(prefix_pool.g1_used_bytes, std::memory_order_relaxed);
+            prom->g2_used_bytes.store(prefix_pool.g2_used_bytes, std::memory_order_relaxed);
+            prom->zdr_zeroings_total.store((int64_t)prefix_pool.zdr_zeroings, std::memory_order_relaxed);
+        }
+        if (idx_e < 0 || matched <= 0) return 0;
+        TpuPrefixEntry &e = prefix_pool.entries[(size_t)idx_e];
+        if (e.tier == TPU_PFX_G1 && e.g1_idx >= 0) {
+            if (!tpu_g1_load_exec(slot_id, e.g1_idx, &out_restore_ms)) return 0;
+            prefix_pool.last_g1_restore_ms = out_restore_ms;
+            out_tier = TPU_PFX_G1;
+            return matched;
+        }
+        if (e.tier == TPU_PFX_G2 && e.g2) {
+            if (!tpu_g2_inject_into_slot(slot_id, *e.g2, &out_restore_ms)) return 0;
+            prefix_pool.last_g2_restore_ms = out_restore_ms;
+            out_tier = TPU_PFX_G2;
+            return matched;
+        }
+        return 0;
+    }
 
     static bool load_tensor_f32_into(const PtQwen4Index &idx, const char *name, size_t expected, float *dst, float add_bias) {
         const void *ptr = nullptr;
@@ -878,17 +2350,26 @@ struct Qwen4TpuEngine {
         cfg.moe_dense_min_n = cli.moe_dense_min_n;
         cfg.tp_attn = cli.tp_attn && (exec_devs > 1);
         cfg.kv_tile = (cli.kv_tile > 0 && cli.max_ctx > cli.kv_tile && (cli.max_ctx % cli.kv_tile == 0)) ? cli.kv_tile : 0;
+        cfg.lora_bank_k = cli.lora_bank_k;
+        if (cfg.lora_bank_k > 0) {
+            if (cli.lora_bank_rank > 0) cfg.lora_rank = cli.lora_bank_rank;
+            else cfg.lora_rank = lora.pairs.empty() ? 32 : 64;
+        } else {
+            cfg.lora_rank = 32;
+        }
         num_wt = cfg.moe_int8 ? 44 : 42;
         if (!tpu_q4_serve_cfg_valid(cfg)) {
-            fprintf(stderr, "[q4-serve] Invalid ServeCfg (slots=%d, pf=%d, ctx=%d, devs=%zu, i8=%d, tp=%d, kvt=%lld)\n",
+            fprintf(stderr, "[q4-serve] Invalid ServeCfg (slots=%d, pf=%d, ctx=%d, devs=%zu, i8=%d, tp=%d, kvt=%lld, lbk=%lld, lbr=%lld)\n",
                     cli.max_slots, cli.prefill_chunk, cli.max_ctx, exec_devs,
-                    (int)cfg.moe_int8, (int)cfg.tp_attn, (long long)cfg.kv_tile);
+                    (int)cfg.moe_int8, (int)cfg.tp_attn, (long long)cfg.kv_tile,
+                    (long long)cfg.lora_bank_k, (long long)cfg.lora_rank);
             return false;
         }
-        fprintf(stderr, "[q4-serve] Graph config: max_slots=%lld prefill=%d/%d max_ctx=%lld moe_int8=%d dense_min_n=%lld tp_attn=%d kv_tile=%lld\n",
+        fprintf(stderr, "[q4-serve] Graph config: max_slots=%lld prefill=%d/%d max_ctx=%lld moe_int8=%d dense_min_n=%lld tp_attn=%d kv_tile=%lld lora_bank=%lldx%lld\n",
                 (long long)cfg.max_slots, cli.short_prefill_chunk, (int)cfg.prefill_chunk,
                 (long long)cfg.max_ctx, (int)cfg.moe_int8, (long long)cfg.moe_dense_min_n,
-                (int)cfg.tp_attn, (long long)cfg.kv_tile);
+                (int)cfg.tp_attn, (long long)cfg.kv_tile,
+                (long long)cfg.lora_bank_k, (long long)cfg.lora_rank);
 
         /* 4. Auto-detect HF RMSNorm 1+w convention */
         const char *pfx = idx.cfg.vlm_hf_prefix ? "model.language_model." : "model.";
@@ -945,6 +2426,51 @@ struct Qwen4TpuEngine {
         if (cfg.max_slots >= 64 && !compile_serve_mod("q4s_decode_b64", false, 64, 0, &exe_dec_b64)) return false;
         if (cfg.max_slots >= 128 && !compile_serve_mod("q4s_decode_b128", false, 128, 0, &exe_dec_b128)) return false;
 
+        /* 5b. Compile G1/G2 salted prefix snapshot/restore executables (s8 KV) */
+        g1_slots = std::max(0, std::min(64, cli.prefix_g1_slots));
+        if (g1_slots > 0) {
+            int64_t h_ctx = cfg.max_ctx;
+            pf_kv_buckets.clear();
+            const int cands[5] = { 4096, 16384, 24576, 32768, 65536 };
+            for (int ci = 0; ci < 5; ci++) {
+                if (cands[ci] < (int)h_ctx) pf_kv_buckets.push_back(cands[ci]);
+            }
+            pf_kv_buckets.push_back((int)h_ctx);
+
+            coax_t_TpuEmitResult er_sv = tpu_q4_emit_prefix_save_g1_module(mv, cfg, g1_slots);
+            coax_t_TpuEmitResult er_ld = tpu_q4_emit_prefix_load_g1_module(mv, cfg, g1_slots);
+            if (er_sv.status != COAX_TpuEmitStatus_ok || er_ld.status != COAX_TpuEmitStatus_ok) {
+                fprintf(stderr, "[q4-serve] Prefix G1 MLIR emit failed\n"); return false;
+            }
+            {
+                coax_t_TpuEmitResult e1 = tpu_q4_emit_prefix_save_g1_module(mv, cfg, g1_slots);
+                std::string m1((const char *)mbuf.data(), (size_t)e1.written);
+                if (!compile_cached("q4s_pfx_save_g1", m1, &exe_pf_save_g1)) return false;
+            }
+            {
+                coax_t_TpuEmitResult e2 = tpu_q4_emit_prefix_load_g1_module(mv, cfg, g1_slots);
+                std::string m2((const char *)mbuf.data(), (size_t)e2.written);
+                if (!compile_cached("q4s_pfx_load_g1", m2, &exe_pf_load_g1)) return false;
+            }
+            exe_pf_extract_g1.assign(pf_kv_buckets.size(), nullptr);
+            exe_pf_inject_slot.assign(pf_kv_buckets.size(), nullptr);
+            for (size_t bi = 0; bi < pf_kv_buckets.size(); bi++) {
+                int kvb = pf_kv_buckets[bi];
+                char t_ex[64], t_in[64];
+                snprintf(t_ex, sizeof(t_ex), "q4s_pfx_ext_g1_kv%d", kvb);
+                snprintf(t_in, sizeof(t_in), "q4s_pfx_inj_kv%d", kvb);
+                coax_t_TpuEmitResult e_ex = tpu_q4_emit_prefix_extract_g1_module(mv, cfg, g1_slots, kvb);
+                if (e_ex.status != COAX_TpuEmitStatus_ok) return false;
+                std::string m_ex((const char *)mbuf.data(), (size_t)e_ex.written);
+                if (!compile_cached(t_ex, m_ex, &exe_pf_extract_g1[bi])) return false;
+
+                coax_t_TpuEmitResult e_in = tpu_q4_emit_prefix_inject_slot_module(mv, cfg, kvb);
+                if (e_in.status != COAX_TpuEmitStatus_ok) return false;
+                std::string m_in((const char *)mbuf.data(), (size_t)e_in.written);
+                if (!compile_cached(t_in, m_in, &exe_pf_inject_slot[bi])) return false;
+            }
+        }
+
         /* 6. Upload all stacked weights + fuse PEFT LoRA */
         double tu0 = now_sec();
         const int L = 40, LG = 30, LQ = 10;
@@ -964,6 +2490,8 @@ struct Qwen4TpuEngine {
         dec_x_scratch.resize((size_t)cfg.max_slots * H * D);
         dec_p_scratch.resize((size_t)cfg.max_slots * PD);
         dec_pos_scratch.resize((size_t)cfg.max_slots);
+        dec_lid_scratch.assign((size_t)cfg.max_slots, 0);
+        dec_lsc_scratch.assign((size_t)cfg.max_slots, 1.0f);
 
         /* Token embedding host view */
         {
@@ -1332,6 +2860,62 @@ struct Qwen4TpuEngine {
             if (pt_upload_replicated(exec_devs, z_gs.data(), PJRT_Buffer_Type_F32, d_gs, 5, &st_gdn_s) != PT_OK) return false;
             if (pt_upload_replicated(exec_devs, z_kv.data(), PJRT_Buffer_Type_BF16, d_kv, 5, &st_qsa_k) != PT_OK) return false;
             if (pt_upload_replicated(exec_devs, z_kv.data(), PJRT_Buffer_Type_BF16, d_kv, 5, &st_qsa_v) != PT_OK) return false;
+
+            /* 7b. Allocate G1 on-device s8 prefix ring buffers in spare HBM */
+            if (g1_slots > 0) {
+                int64_t dg_ple[3] = { g1_slots, PH, HD };
+                int64_t dg_gc[4]  = { g1_slots, LG, GH, CD_loc };
+                int64_t dg_gs[5]  = { g1_slots, LG, HV_loc, GD, GD };
+                int64_t dg_kq[5]  = { g1_slots, LQ, HKV_loc, CTX, AD };
+                int64_t dg_ks[4]  = { g1_slots, LQ, HKV_loc, CTX };
+                std::vector<float> gp((size_t)g1_slots * PH * HD, 0.0f);
+                std::vector<float> ggc((size_t)g1_slots * LG * GH * CD_loc, 0.0f);
+                std::vector<float> ggs((size_t)g1_slots * LG * HV_loc * GD * GD, 0.0f);
+                std::vector<int8_t> gkq((size_t)g1_slots * LQ * HKV_loc * CTX * AD, 0);
+                std::vector<float> gks((size_t)g1_slots * LQ * HKV_loc * CTX, 1e-8f);
+                if (!upload_replicated_parallel(gp.data(), PJRT_Buffer_Type_F32, dg_ple, 3, &g1_ple) ||
+                    !upload_replicated_parallel(ggc.data(), PJRT_Buffer_Type_F32, dg_gc, 4, &g1_gc) ||
+                    !upload_replicated_parallel(ggs.data(), PJRT_Buffer_Type_F32, dg_gs, 5, &g1_gs) ||
+                    !upload_replicated_parallel(gkq.data(), PJRT_Buffer_Type_S8, dg_kq, 5, &g1_qk_q8) ||
+                    !upload_replicated_parallel(gks.data(), PJRT_Buffer_Type_F32, dg_ks, 4, &g1_qk_sc) ||
+                    !upload_replicated_parallel(gkq.data(), PJRT_Buffer_Type_S8, dg_kq, 5, &g1_qv_q8) ||
+                    !upload_replicated_parallel(gks.data(), PJRT_Buffer_Type_F32, dg_ks, 4, &g1_qv_sc)) {
+                    fprintf(stderr, "[q4-serve] Failed allocating G1 prefix ring (%d slots): %s\n", g1_slots, pt_log());
+                    return false;
+                }
+                int64_t per_g1_bytes = (int64_t)PH * HD * 4LL +
+                    (int64_t)LG * GH * CD_loc * 4LL +
+                    (int64_t)LG * HV_loc * GD * GD * 4LL +
+                    2LL * ((int64_t)LQ * HKV_loc * CTX * AD * 1LL + (int64_t)LQ * HKV_loc * CTX * 4LL);
+                prefix_pool.configure(g1_slots, per_g1_bytes, cli.prefix_g2_mb, cli.zdr_mode, cli.prefix_ttl_sec);
+                fprintf(stderr, "[q4-serve] Initialized G1/G2 salted prefix pool: G1=%d slots (%.1f MiB/slot/chip), G2=%lld MiB RAM, zdr=%d, ttl=%ds\n",
+                        g1_slots, (double)per_g1_bytes / 1048576.0, (long long)cli.prefix_g2_mb,
+                        (int)cli.zdr_mode, (int)(prefix_pool.effective_ttl_ms() / 1000LL));
+            }
+        }
+
+        /* 7c. Initialize Dynamic Per-Slot LoRA Cartridge Bank in HBM */
+        if (cfg.lora_bank_k > 0) {
+            init_lora_bank_host_storage();
+            int next_slot = 1;
+            for (const auto &kv : cli.lora_cartridges) {
+                if (next_slot >= (int)cfg.lora_bank_k) break;
+                std::string cerr;
+                if (!register_lora_cartridge(next_slot, kv.first, kv.second, -1.0, cerr, false)) {
+                    fprintf(stderr, "[q4-serve] Failed preloading --lora-cartridge %s=%s: %s\n",
+                            kv.first.c_str(), kv.second.c_str(), cerr.c_str());
+                    return false;
+                }
+                fprintf(stderr, "[q4-serve] Preloaded LoRA cartridge slot %d: name=%s path=%s pairs=%d rank=%d\n",
+                        next_slot, lora_bank_slots[(size_t)next_slot].name.c_str(),
+                        lora_bank_slots[(size_t)next_slot].path.c_str(),
+                        lora_bank_slots[(size_t)next_slot].pairs, lora_bank_slots[(size_t)next_slot].rank);
+                next_slot++;
+            }
+            if (!upload_lora_bank_buffers()) {
+                fprintf(stderr, "[q4-serve] Failed uploading LoRA cartridge bank to TPU HBM: %s\n", pt_log());
+                return false;
+            }
         }
 
         int64_t hbm_u = 0, hbm_l = 0;
@@ -1391,35 +2975,60 @@ struct Qwen4TpuEngine {
         return true;
     }
 
-    bool prepare_prompt_ple(const std::vector<int32_t> &prompt_ids, int n_tot, std::vector<uint16_t> &all_ple) {
+    /* Gather PLE ONLY for suffix [pos_start .. n_tot) using exact 3-gram context from [max(0, pos_start-2) .. n_tot).
+       Output all_ple has length (n_tot - pos_start) * PD (so index 0 corresponds to token pos_start). */
+    bool prepare_prompt_ple_slice(const int32_t *prompt_ids, int pos_start, int n_tot,
+                                  int32_t ctx_prev2, int32_t ctx_prev1, bool has_explicit_ctx,
+                                  std::vector<uint16_t> &out_ple) {
         const int PD = (int)cfg.ple_dim;
-        std::vector<int64_t> seg((size_t)n_tot, 1);
-        std::vector<uint8_t> ise((size_t)n_tot, 0);
-        bool *rst = (bool *)calloc((size_t)n_tot, sizeof(bool));
+        int count = n_tot - pos_start;
+        if (count <= 0) { out_ple.clear(); return true; }
+        int lead = 0;
+        std::vector<int32_t> wtok;
+        if (has_explicit_ctx) {
+            if (pos_start >= 2) { wtok.push_back(ctx_prev2); wtok.push_back(ctx_prev1); lead = 2; }
+            else if (pos_start == 1) { wtok.push_back(ctx_prev1); lead = 1; }
+            wtok.insert(wtok.end(), prompt_ids, prompt_ids + count);
+        } else {
+            lead = std::min(pos_start, 2);
+            wtok.assign(prompt_ids + (pos_start - lead), prompt_ids + n_tot);
+        }
+        int wn = (int)wtok.size();
+        std::vector<int64_t> seg((size_t)wn, 1);
+        std::vector<uint8_t> ise((size_t)wn, 0);
+        bool *rst = (bool *)calloc((size_t)wn, sizeof(bool));
         if (!rst) return false;
-        rst[0] = true;
-        all_ple.resize((size_t)n_tot * PD);
-        std::vector<int32_t> rids((size_t)n_tot * (size_t)ple_host.n_heads);
+        rst[0] = (pos_start - lead == 0);
+        std::vector<uint16_t> tmp((size_t)wn * PD);
+        std::vector<int32_t> rids((size_t)wn * (size_t)ple_host.n_heads);
         char perr[256] = {0};
-        PtStatus pst = pt_qwen4_ple_gather_host(&ple_host, prompt_ids.data(), seg.data(), rst, ise.data(),
-                                                n_tot, rids.data(), all_ple.data(), nullptr, perr, sizeof(perr));
+        PtStatus pst = pt_qwen4_ple_gather_host(&ple_host, wtok.data(), seg.data(), rst, ise.data(),
+                                                wn, rids.data(), tmp.data(), nullptr, perr, sizeof(perr));
         free(rst);
-        if (pst != PT_OK) { fprintf(stderr, "[q4-serve] PLE prompt gather failed: %s\n", perr); return false; }
+        if (pst != PT_OK) { fprintf(stderr, "[q4-serve] PLE slice gather failed: %s\n", perr); return false; }
+        out_ple.resize((size_t)count * PD);
+        memcpy(out_ple.data(), tmp.data() + (size_t)lead * PD, (size_t)count * PD * sizeof(uint16_t));
         if (cli.weight_quant == "nvfp4") {
-            const size_t tot = all_ple.size();
+            const size_t tot = out_ple.size();
             for (size_t i = 0; i < tot; i++) {
-                float v = q4_bf16_to_f32(all_ple[i]);
-                all_ple[i] = q4_f32_to_bf16(copysignf(quant_dequant_e4m3_pos(fabsf(v)), v));
+                float v = q4_bf16_to_f32(out_ple[i]);
+                out_ple[i] = q4_f32_to_bf16(copysignf(quant_dequant_e4m3_pos(fabsf(v)), v));
             }
         }
         return true;
     }
 
-    /* Execute a single prefill chunk [pos .. pos + vlen) into `slot_id`, up to `max_T_allowed` */
+    bool prepare_prompt_ple(const std::vector<int32_t> &prompt_ids, int n_tot, std::vector<uint16_t> &all_ple) {
+        return prepare_prompt_ple_slice(prompt_ids.data(), 0, n_tot, QWEN4_TOK_ENDOFTEXT, QWEN4_TOK_ENDOFTEXT, false, all_ple);
+    }
+
+    /* Execute a single prefill chunk [pos .. pos + vlen) into `slot_id`, up to `max_T_allowed`.
+       `ple_base_pos` is the token offset corresponding to `all_ple[0]` (0 for full PLE, or `pos_start` for suffix PLE). */
     bool execute_prefill_chunk(
         int slot_id, const int32_t *prompt_ids, const uint16_t *all_ple,
         int pos, int n_tot, int max_T_allowed, int &out_vlen,
-        std::vector<int32_t> *out_top_ids, std::vector<float> *out_top_logits
+        std::vector<int32_t> *out_top_ids, std::vector<float> *out_top_logits,
+        int lora_id = 0, float lora_scale = 1.0f, int ple_base_pos = 0, int ids_base_pos = 0
     ) {
         const int T_full = (int)cfg.prefill_chunk;
         const int T_short = (exe_prefill_short != nullptr) ? cli.short_prefill_chunk : T_full;
@@ -1441,37 +3050,52 @@ struct Qwen4TpuEngine {
         std::vector<uint16_t> x_chunk((size_t)T * H * D, 0);
         std::vector<uint16_t> ple_chunk((size_t)T * PD, 0);
         for (int t = 0; t < vlen; t++) {
-            embed_token_hc(prompt_ids[pos + t], x_chunk.data() + (size_t)t * H * D);
-            memcpy(ple_chunk.data() + (size_t)t * PD, all_ple + (size_t)(pos + t) * PD, (size_t)PD * sizeof(uint16_t));
+            embed_token_hc(prompt_ids[(pos - ids_base_pos) + t], x_chunk.data() + (size_t)t * H * D);
+            memcpy(ple_chunk.data() + (size_t)t * PD, all_ple + (size_t)((pos - ple_base_pos) + t) * PD, (size_t)PD * sizeof(uint16_t));
         }
         int32_t pos0_i = pos;
         if (pos0_i + T > (int)cfg.max_ctx) pos0_i = (int)cfg.max_ctx - T;
         int32_t slot_i = slot_id;
         int32_t vlen_i = vlen;
+        int32_t lid_i = (cfg.lora_bank_k > 0 && lora_id >= 0 && lora_id < (int)cfg.lora_bank_k) ? lora_id : 0;
+        float lsc_f = lora_scale;
 
-        PtReplicatedBuffer b_x{}, b_p{}, b_slot{}, b_pos0{}, b_vlen{};
+        PtReplicatedBuffer b_x{}, b_p{}, b_slot{}, b_pos0{}, b_vlen{}, b_lid{}, b_lsc{};
         int64_t dx[3] = { T, H, D }, dp[2] = { T, PD };
-        if (pt_upload_replicated(exec_devs, x_chunk.data(), PJRT_Buffer_Type_BF16, dx, 3, &b_x) != PT_OK ||
-            pt_upload_replicated(exec_devs, ple_chunk.data(), PJRT_Buffer_Type_BF16, dp, 2, &b_p) != PT_OK ||
-            pt_upload_replicated(exec_devs, &slot_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_slot) != PT_OK ||
-            pt_upload_replicated(exec_devs, &pos0_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_pos0) != PT_OK ||
-            pt_upload_replicated(exec_devs, &vlen_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_vlen) != PT_OK) {
+        bool up_ok =
+            pt_upload_replicated(exec_devs, x_chunk.data(), PJRT_Buffer_Type_BF16, dx, 3, &b_x) == PT_OK &&
+            pt_upload_replicated(exec_devs, ple_chunk.data(), PJRT_Buffer_Type_BF16, dp, 2, &b_p) == PT_OK &&
+            pt_upload_replicated(exec_devs, &slot_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_slot) == PT_OK &&
+            pt_upload_replicated(exec_devs, &pos0_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_pos0) == PT_OK &&
+            pt_upload_replicated(exec_devs, &vlen_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_vlen) == PT_OK;
+        if (up_ok && cfg.lora_bank_k > 0) {
+            up_ok = pt_upload_replicated(exec_devs, &lid_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_lid) == PT_OK &&
+                    pt_upload_replicated(exec_devs, &lsc_f, PJRT_Buffer_Type_F32, nullptr, 0, &b_lsc) == PT_OK;
+        }
+        if (!up_ok) {
             pt_replicated_destroy(&b_x); pt_replicated_destroy(&b_p);
             pt_replicated_destroy(&b_slot); pt_replicated_destroy(&b_pos0); pt_replicated_destroy(&b_vlen);
+            pt_replicated_destroy(&b_lid); pt_replicated_destroy(&b_lsc);
             return false;
         }
 
-        PtReplicatedBuffer *args[54];
-        args[0] = &b_x; args[1] = &b_p; args[2] = &b_slot; args[3] = &b_pos0; args[4] = &b_vlen;
-        args[5] = &st_ple_hist; args[6] = &st_gdn_conv; args[7] = &st_gdn_s; args[8] = &st_qsa_k; args[9] = &st_qsa_v;
-        for (int w = 0; w < num_wt; w++) args[10 + w] = &wt[w];
+        PtReplicatedBuffer *args[72];
+        int ai = 0;
+        args[ai++] = &b_x; args[ai++] = &b_p; args[ai++] = &b_slot; args[ai++] = &b_pos0; args[ai++] = &b_vlen;
+        if (cfg.lora_bank_k > 0) { args[ai++] = &b_lid; args[ai++] = &b_lsc; }
+        int st0 = ai;
+        args[ai++] = &st_ple_hist; args[ai++] = &st_gdn_conv; args[ai++] = &st_gdn_s; args[ai++] = &st_qsa_k; args[ai++] = &st_qsa_v;
+        for (int w = 0; w < num_wt; w++) args[ai++] = &wt[w];
+        if (cfg.lora_bank_k > 0) {
+            for (int bi = 0; bi < 12; bi++) args[ai++] = &lb[bi];
+        }
 
         PtReplicatedBuffer b_tids{}, b_tlog{}, d2{}, d3{}, d4{}, d5{}, d6{};
         PtReplicatedBuffer *outs[7] = { &b_tids, &b_tlog, &d2, &d3, &d4, &d5, &d6 };
-        PtDonationPair dons[5] = { {5, 2}, {6, 3}, {7, 4}, {8, 5}, {9, 6} };
+        PtDonationPair dons[5] = { {st0, 2}, {st0 + 1, 3}, {st0 + 2, 4}, {st0 + 3, 5}, {st0 + 4, 6} };
 
         double sec = 0.0;
-        PtStatus st = pt_execute_replicated(exe_pf, exec_devs, (size_t)(10 + num_wt), args, 7, outs, dons, 5,
+        PtStatus st = pt_execute_replicated(exe_pf, exec_devs, (size_t)ai, args, 7, outs, dons, 5,
                                             nullptr, 0, (int)launch_seq.fetch_add(1), &sec);
         bool ok = (st == PT_OK);
         if (ok && pos + vlen >= n_tot && out_top_ids && out_top_logits) {
@@ -1482,6 +3106,7 @@ struct Qwen4TpuEngine {
         }
         pt_replicated_destroy(&b_x); pt_replicated_destroy(&b_p);
         pt_replicated_destroy(&b_slot); pt_replicated_destroy(&b_pos0); pt_replicated_destroy(&b_vlen);
+        pt_replicated_destroy(&b_lid); pt_replicated_destroy(&b_lsc);
         pt_replicated_destroy(&b_tids); pt_replicated_destroy(&b_tlog);
         pt_replicated_destroy(&d2); pt_replicated_destroy(&d3); pt_replicated_destroy(&d4);
         pt_replicated_destroy(&d5); pt_replicated_destroy(&d6);
@@ -1489,24 +3114,26 @@ struct Qwen4TpuEngine {
         return true;
     }
 
-    /* Run full prompt prefill into `slot_id` using T=32/64/128 buckets, returning top-K! */
+    /* Run prompt prefill from `pos_start` to `n_tot` into `slot_id` using T=32/64/128 buckets, returning top-K! */
     bool prefill_prompt(
         int slot_id, const std::vector<int32_t> &prompt_ids,
         std::vector<int32_t> &out_top_ids, std::vector<float> &out_top_logits,
-        double *out_sec = nullptr
+        double *out_sec = nullptr, int pos_start = 0, int lora_id = 0, float lora_scale = 1.0f
     ) {
         if (prompt_ids.empty()) return false;
         double t0 = now_sec();
         int n_tot = std::min<int>((int)prompt_ids.size(), (int)cfg.max_ctx - 1);
-        std::vector<uint16_t> all_ple;
-        if (!prepare_prompt_ple(prompt_ids, n_tot, all_ple)) return false;
+        if (pos_start < 0 || pos_start >= n_tot) pos_start = 0;
+        std::vector<uint16_t> slice_ple;
+        if (!prepare_prompt_ple_slice(prompt_ids.data(), pos_start, n_tot,
+                                      QWEN4_TOK_ENDOFTEXT, QWEN4_TOK_ENDOFTEXT, false, slice_ple)) return false;
 
         int max_T = (exe_prefill_long != nullptr) ? cli.long_prefill_chunk : (int)cfg.prefill_chunk;
-        int pos = 0;
+        int pos = pos_start;
         while (pos < n_tot) {
             int vlen = 0;
-            if (!execute_prefill_chunk(slot_id, prompt_ids.data(), all_ple.data(), pos, n_tot, max_T, vlen,
-                                       &out_top_ids, &out_top_logits)) {
+            if (!execute_prefill_chunk(slot_id, prompt_ids.data(), slice_ple.data(), pos, n_tot, max_T, vlen,
+                                       &out_top_ids, &out_top_logits, lora_id, lora_scale, pos_start, 0)) {
                 return false;
             }
             pos += vlen;
@@ -1534,7 +3161,8 @@ struct Qwen4TpuEngine {
         const int32_t *cur_toks, const int32_t *prev1_toks, const int32_t *prev2_toks,
         const int32_t *pos_vec,
         std::vector<int32_t> &out_top_ids, std::vector<float> &out_top_logits,
-        double *out_sec = nullptr
+        double *out_sec = nullptr,
+        const int32_t *slot_lora_ids = nullptr, const float *slot_lora_scales = nullptr
     ) {
         PtExecutable exe = executable_for_batch(B);
         if (!exe) return false;
@@ -1544,6 +3172,8 @@ struct Qwen4TpuEngine {
         if (dec_x_scratch.size() < (size_t)B * H * D) dec_x_scratch.resize((size_t)B * H * D);
         if (dec_p_scratch.size() < (size_t)B * PD) dec_p_scratch.resize((size_t)B * PD);
         if (dec_pos_scratch.size() < (size_t)B) dec_pos_scratch.resize((size_t)B);
+        if (dec_lid_scratch.size() < (size_t)B) dec_lid_scratch.resize((size_t)B);
+        if (dec_lsc_scratch.size() < (size_t)B) dec_lsc_scratch.resize((size_t)B);
 
         std::atomic<bool> ple_ok{true};
         #pragma omp parallel for schedule(static) if(B >= 4)
@@ -1553,6 +3183,10 @@ struct Qwen4TpuEngine {
             if (p < 0) p = 0;
             if (p >= max_c) p = max_c - 1;
             dec_pos_scratch[b] = p;
+            int lid = (slot_lora_ids && cfg.lora_bank_k > 0) ? slot_lora_ids[b] : 0;
+            if (lid < 0 || lid >= (int)cfg.lora_bank_k) lid = 0;
+            dec_lid_scratch[b] = lid;
+            dec_lsc_scratch[b] = slot_lora_scales ? slot_lora_scales[b] : 1.0f;
             if (!gather_ple_single(prev2_toks[b], prev1_toks[b], cur_toks[b], p, dec_p_scratch.data() + (size_t)b * PD)) {
                 ple_ok.store(false);
             }
@@ -1560,28 +3194,41 @@ struct Qwen4TpuEngine {
         if (!ple_ok.load()) return false;
 
         int32_t sbase_i = slot_base;
-        PtReplicatedBuffer b_x{}, b_p{}, b_sb{}, b_pos{};
+        PtReplicatedBuffer b_x{}, b_p{}, b_sb{}, b_pos{}, b_lid{}, b_lsc{};
         int64_t dx[3] = { B, H, D }, dp[2] = { B, PD }, dpos[1] = { B };
-        if (pt_upload_replicated(exec_devs, dec_x_scratch.data(), PJRT_Buffer_Type_BF16, dx, 3, &b_x) != PT_OK ||
-            pt_upload_replicated(exec_devs, dec_p_scratch.data(), PJRT_Buffer_Type_BF16, dp, 2, &b_p) != PT_OK ||
-            pt_upload_replicated(exec_devs, &sbase_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_sb) != PT_OK ||
-            pt_upload_replicated(exec_devs, dec_pos_scratch.data(), PJRT_Buffer_Type_S32, dpos, 1, &b_pos) != PT_OK) {
+        bool up_ok =
+            pt_upload_replicated(exec_devs, dec_x_scratch.data(), PJRT_Buffer_Type_BF16, dx, 3, &b_x) == PT_OK &&
+            pt_upload_replicated(exec_devs, dec_p_scratch.data(), PJRT_Buffer_Type_BF16, dp, 2, &b_p) == PT_OK &&
+            pt_upload_replicated(exec_devs, &sbase_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_sb) == PT_OK &&
+            pt_upload_replicated(exec_devs, dec_pos_scratch.data(), PJRT_Buffer_Type_S32, dpos, 1, &b_pos) == PT_OK;
+        if (up_ok && cfg.lora_bank_k > 0) {
+            up_ok = pt_upload_replicated(exec_devs, dec_lid_scratch.data(), PJRT_Buffer_Type_S32, dpos, 1, &b_lid) == PT_OK &&
+                    pt_upload_replicated(exec_devs, dec_lsc_scratch.data(), PJRT_Buffer_Type_F32, dpos, 1, &b_lsc) == PT_OK;
+        }
+        if (!up_ok) {
             pt_replicated_destroy(&b_x); pt_replicated_destroy(&b_p);
             pt_replicated_destroy(&b_sb); pt_replicated_destroy(&b_pos);
+            pt_replicated_destroy(&b_lid); pt_replicated_destroy(&b_lsc);
             return false;
         }
 
-        PtReplicatedBuffer *args[53];
-        args[0] = &b_x; args[1] = &b_p; args[2] = &b_sb; args[3] = &b_pos;
-        args[4] = &st_ple_hist; args[5] = &st_gdn_conv; args[6] = &st_gdn_s; args[7] = &st_qsa_k; args[8] = &st_qsa_v;
-        for (int w = 0; w < num_wt; w++) args[9 + w] = &wt[w];
+        PtReplicatedBuffer *args[71];
+        int ai = 0;
+        args[ai++] = &b_x; args[ai++] = &b_p; args[ai++] = &b_sb; args[ai++] = &b_pos;
+        if (cfg.lora_bank_k > 0) { args[ai++] = &b_lid; args[ai++] = &b_lsc; }
+        int st0 = ai;
+        args[ai++] = &st_ple_hist; args[ai++] = &st_gdn_conv; args[ai++] = &st_gdn_s; args[ai++] = &st_qsa_k; args[ai++] = &st_qsa_v;
+        for (int w = 0; w < num_wt; w++) args[ai++] = &wt[w];
+        if (cfg.lora_bank_k > 0) {
+            for (int bi = 0; bi < 12; bi++) args[ai++] = &lb[bi];
+        }
 
         PtReplicatedBuffer b_tids{}, b_tlog{}, d2{}, d3{}, d4{}, d5{}, d6{};
         PtReplicatedBuffer *outs[7] = { &b_tids, &b_tlog, &d2, &d3, &d4, &d5, &d6 };
-        PtDonationPair dons[5] = { {4, 2}, {5, 3}, {6, 4}, {7, 5}, {8, 6} };
+        PtDonationPair dons[5] = { {st0, 2}, {st0 + 1, 3}, {st0 + 2, 4}, {st0 + 3, 5}, {st0 + 4, 6} };
 
         double sec = 0.0;
-        PtStatus st = pt_execute_replicated(exe, exec_devs, (size_t)(9 + num_wt), args, 7, outs, dons, 5,
+        PtStatus st = pt_execute_replicated(exe, exec_devs, (size_t)ai, args, 7, outs, dons, 5,
                                             nullptr, 0, (int)launch_seq.fetch_add(1), &sec);
         out_top_ids.resize((size_t)B * K);
         out_top_logits.resize((size_t)B * K);
@@ -1590,6 +3237,7 @@ struct Qwen4TpuEngine {
                    pt_download_buffer(b_tlog.dev[0], out_top_logits.data(), (size_t)B * K * sizeof(float)) == PT_OK);
         pt_replicated_destroy(&b_x); pt_replicated_destroy(&b_p);
         pt_replicated_destroy(&b_sb); pt_replicated_destroy(&b_pos);
+        pt_replicated_destroy(&b_lid); pt_replicated_destroy(&b_lsc);
         pt_replicated_destroy(&b_tids); pt_replicated_destroy(&b_tlog);
         pt_replicated_destroy(&d2); pt_replicated_destroy(&d3); pt_replicated_destroy(&d4);
         pt_replicated_destroy(&d5); pt_replicated_destroy(&d6);
@@ -1643,6 +3291,17 @@ struct Qwen4TpuEngine {
         if (exe_dec_b32) { pt_executable_destroy(exe_dec_b32); exe_dec_b32 = nullptr; }
         if (exe_dec_b64) { pt_executable_destroy(exe_dec_b64); exe_dec_b64 = nullptr; }
         if (exe_dec_b128) { pt_executable_destroy(exe_dec_b128); exe_dec_b128 = nullptr; }
+        if (exe_pf_save_g1) { pt_executable_destroy(exe_pf_save_g1); exe_pf_save_g1 = nullptr; }
+        if (exe_pf_load_g1) { pt_executable_destroy(exe_pf_load_g1); exe_pf_load_g1 = nullptr; }
+        for (auto &ex : exe_pf_extract_g1) { if (ex) pt_executable_destroy(ex); }
+        exe_pf_extract_g1.clear();
+        for (auto &ex : exe_pf_inject_slot) { if (ex) pt_executable_destroy(ex); }
+        exe_pf_inject_slot.clear();
+        prefix_pool.clear();
+        pt_replicated_destroy(&g1_ple); pt_replicated_destroy(&g1_gc); pt_replicated_destroy(&g1_gs);
+        pt_replicated_destroy(&g1_qk_q8); pt_replicated_destroy(&g1_qk_sc);
+        pt_replicated_destroy(&g1_qv_q8); pt_replicated_destroy(&g1_qv_sc);
+        for (int i = 0; i < 12; i++) pt_replicated_destroy(&lb[i]);
         pt_replicated_destroy(&st_ple_hist);
         pt_replicated_destroy(&st_gdn_conv);
         pt_replicated_destroy(&st_gdn_s);
@@ -1662,6 +3321,10 @@ struct Qwen4TpuEngine {
 struct InferRequest {
     std::string req_id;
     std::vector<int32_t> prompt_ids;
+    std::string cache_salt;
+    int lora_id = 0;
+    float lora_scale = 1.0f;
+    int lora_scale_milli = 1000;
     int max_tokens = 256;
     int think_budget = 0; /* >0: per-slot <think> token cap before forced \n</think>\n\n */
     double temperature = 0.0;
@@ -1670,12 +3333,19 @@ struct InferRequest {
     int parse_mode = QWEN4_PARSE_ADAPTIVE;
     std::string tools_json;
     bool stream = false;
+    bool exec_vm = false;
+    int exec_vm_fuel_max = PS_EXEC_DEFAULT_FUEL_MAX;
+    int exec_vm_max_calls = PS_EXEC_MAX_CALLS_PER_TURN;
     uint64_t rng = 0x9e3779b97f4a7c15ULL;
 
     double submit_sec = 0.0;
     double first_tok_sec = 0.0;
+    double last_tok_sec = 0.0;
     double finish_sec = 0.0;
     double prefill_sec = 0.0;
+    double prefix_restore_ms = 0.0;
+    int cached_tokens = 0;
+    TpuPrefixTier prefix_tier = TPU_PFX_NONE;
     int peak_batch = 1;
     int think_tokens = 0;
     bool think_budget_triggered = false;
@@ -1683,6 +3353,7 @@ struct InferRequest {
     std::mutex mu;
     std::condition_variable cv;
     std::deque<int32_t> out_tokens;
+    std::vector<PsExecSpan> exec_spans;
     bool finished = false;
     bool failed = false;
     bool cancelled = false;
@@ -1695,6 +3366,10 @@ struct ActiveSlot {
     bool in_chunk_prefill = false;
     std::shared_ptr<InferRequest> req;
     std::vector<uint16_t> all_ple;
+    int ple_base_pos = 0;
+    int prefix_save_target = 0;
+    bool prefix_saved = false;
+    std::vector<int32_t> full_tokens;
     int32_t cur_tok = 0;
     int32_t prev1 = QWEN4_TOK_ENDOFTEXT;
     int32_t prev2 = QWEN4_TOK_ENDOFTEXT;
@@ -1711,9 +3386,17 @@ struct ActiveSlot {
     int32_t forced_q[16] = {0};
     int forced_head = 0;
     int forced_len = 0;
+
+    /* OO-06: Per-slot inline <exec_call> exec-vm-v1 state */
+    bool exec_enabled = false;
+    int exec_emitted = 0;
+    PsExecSlotCtx exec_ctx{};
 };
 
 struct LoraReloadJob {
+    bool is_bank_slot = false;
+    int bank_slot_id = 0;
+    std::string name;
     std::string path;
     double scale = -1.0;
     std::mutex mu;
@@ -1721,16 +3404,81 @@ struct LoraReloadJob {
     bool done = false;
     bool ok = false;
     int fused = 0;
+    int rank = 0;
     double max_rel_delta = 0.0;
     std::string err;
 };
 
+/* Helpers mirroring qwen4-serve.c OO-06 <exec_call> BPE-merged injection & trap mapping */
+static bool tpu_exec_event_triggers_vm(PsExecScanEvent ev) {
+    return ev == PS_EXEC_EV_EXEC_CALL_READY ||
+           ev == PS_EXEC_EV_CALL_OVERFLOW ||
+           ev == PS_EXEC_EV_CALL_LIMIT_HIT;
+}
+
+static PsExecTrapKind tpu_exec_forced_trap(PsExecScanEvent ev) {
+    if (ev == PS_EXEC_EV_CALL_OVERFLOW) return PS_EXEC_TRAP_PAYLOAD_LIMIT;
+    if (ev == PS_EXEC_EV_CALL_LIMIT_HIT) return PS_EXEC_TRAP_CALL_LIMIT;
+    return PS_EXEC_TRAP_OK;
+}
+
+static PsExecScanEvent tpu_exec_feed_token(const Qwen4Tokenizer *tok, PsExecSlotCtx *ec, int32_t tok_id) {
+    if (!tok || !ec || !ec->policy.enable_exec_vm) return PS_EXEC_EV_NONE;
+    char bytes[256];
+    size_t len = 0;
+    if (qwen4_tokenizer_decode(tok, &tok_id, 1, 0, bytes, sizeof(bytes) - 1, &len) != QWEN4_OK || len == 0) {
+        return PS_EXEC_EV_NONE;
+    }
+    return ps_exec_slot_feed(ec, bytes, len);
+}
+
+static size_t tpu_exec_tokenize_merged_inject(const Qwen4Tokenizer *tok,
+                                              int32_t last_tok,
+                                              const char *result_xml,
+                                              size_t result_xml_len,
+                                              int32_t *out_sse_ids,
+                                              size_t out_sse_cap,
+                                              size_t *out_n_sse,
+                                              int32_t *out_ebatch,
+                                              size_t out_cap) {
+    *out_n_sse = 0;
+    if (!tok || !result_xml || result_xml_len == 0 || out_sse_cap == 0 || out_cap == 0) return 0;
+    size_t n_sse = 0;
+    if (qwen4_tokenize_segment(tok, result_xml, result_xml_len, 0,
+                               out_sse_ids, out_sse_cap, &n_sse) != QWEN4_OK || n_sse == 0) {
+        return 0;
+    }
+    *out_n_sse = n_sse;
+    char piece[256];
+    size_t plen = 0;
+    if (qwen4_tokenizer_decode(tok, &last_tok, 1, 0, piece, sizeof(piece) - 1, &plen) == QWEN4_OK &&
+        plen > 0 && plen + result_xml_len < PS_EXEC_MAX_RESULT_XML + 256) {
+        size_t xml_off = (piece[plen - 1] == '\n' && result_xml[0] == '\n') ? 1u : 0u;
+        std::string comb;
+        comb.reserve(plen + (result_xml_len - xml_off));
+        comb.append(piece, plen);
+        comb.append(result_xml + xml_off, result_xml_len - xml_off);
+        size_t n_merged = 0;
+        if (qwen4_tokenize_segment(tok, comb.data(), comb.size(), 0,
+                                   out_ebatch, out_cap, &n_merged) == QWEN4_OK && n_merged > 0) {
+            return n_merged;
+        }
+    }
+    if (out_cap < 1u + n_sse) return 0;
+    out_ebatch[0] = last_tok;
+    for (size_t rk = 0; rk < n_sse; rk++) out_ebatch[1u + rk] = out_sse_ids[rk];
+    return 1u + n_sse;
+}
+
 struct ServeRuntime {
     Qwen4TpuEngine *eng = nullptr;
+    TpuPromMetrics prom;
+    PsExecCallPool *exec_pool = nullptr;
     std::mutex q_mu;
     std::condition_variable q_cv;
     std::deque<std::shared_ptr<InferRequest>> pending;
     std::shared_ptr<LoraReloadJob> pending_lora;
+    std::atomic<bool> sweep_requested{false};
 
     std::atomic<uint64_t> total_requests{0};
     std::atomic<uint64_t> total_prompt_tokens{0};
@@ -1747,6 +3495,7 @@ struct ServeRuntime {
     size_t ttft_cnt = 0;
 
     void record_ttft(double ms) {
+        prom.obs_ttft_ms(ms);
         std::lock_guard<std::mutex> lk(ttft_mu);
         ttft_ring[ttft_head] = ms;
         ttft_head = (ttft_head + 1) & 63u;
@@ -1762,8 +3511,19 @@ struct ServeRuntime {
         return v[idx];
     }
 
+    void refresh_hbm_and_supervisor() {
+        int64_t hu = 0, hl = 0;
+        if (pt_device_memory_stats(0, &hu, &hl) == PT_OK && hu >= 0) {
+            prom.hbm_used_bytes_snap.store(hu, std::memory_order_relaxed);
+        }
+        if (eng) prom.refresh_supervisor_status(eng->cli.supervisor_status_json);
+    }
+
     void start(Qwen4TpuEngine *e) {
         eng = e;
+        if (!exec_pool) (void)ps_exec_pool_create(2, &exec_pool);
+        refresh_hbm_and_supervisor();
+        if (eng) prom.prefill_chunk_tokens.store(eng->cfg.prefill_chunk, std::memory_order_relaxed);
         stop_worker.store(false);
         worker_thr = std::thread([this]() { this->worker_loop(); });
     }
@@ -1772,6 +3532,7 @@ struct ServeRuntime {
         stop_worker.store(true);
         q_cv.notify_all();
         if (worker_thr.joinable()) worker_thr.join();
+        if (exec_pool) { ps_exec_pool_destroy(exec_pool); exec_pool = nullptr; }
     }
 
     void enqueue(const std::shared_ptr<InferRequest> &r) {
@@ -1785,6 +3546,7 @@ struct ServeRuntime {
 
     bool reload_lora_sync(const std::string &path, double scale, int &fused_out, double &delta_out, std::string &err_out) {
         auto job = std::make_shared<LoraReloadJob>();
+        job->is_bank_slot = false;
         job->path = path;
         job->scale = scale;
         {
@@ -1800,34 +3562,86 @@ struct ServeRuntime {
         return job->ok;
     }
 
+    bool register_lora_bank_sync(int slot_id, const std::string &name, const std::string &path, double scale,
+                                 int &pairs_out, int &rank_out, std::string &err_out) {
+        auto job = std::make_shared<LoraReloadJob>();
+        job->is_bank_slot = true;
+        job->bank_slot_id = slot_id;
+        job->name = name;
+        job->path = path;
+        job->scale = scale;
+        {
+            std::lock_guard<std::mutex> lk(q_mu);
+            pending_lora = job;
+        }
+        q_cv.notify_one();
+        std::unique_lock<std::mutex> lk(job->mu);
+        job->cv.wait(lk, [&]() { return job->done; });
+        pairs_out = job->fused;
+        rank_out = job->rank;
+        err_out = job->err;
+        return job->ok;
+    }
+
     void finish_slot(ActiveSlot &s, const char *reason, bool failed = false, const char *err = "") {
         if (!s.busy || !s.req) return;
+        if (s.exec_enabled && exec_pool) {
+            ps_exec_pool_drain_slot(exec_pool, &s.exec_ctx);
+        }
+        double fin_t = now_sec();
         {
             std::lock_guard<std::mutex> lk(s.req->mu);
-            s.req->finish_sec = now_sec();
+            s.req->finish_sec = fin_t;
             s.req->finish_reason = reason;
             s.req->think_tokens = s.think_tokens;
             s.req->failed = failed;
             if (err && *err) s.req->error_msg = err;
+            if (s.exec_enabled && s.exec_ctx.n_spans > 0) {
+                s.req->exec_spans.assign(s.exec_ctx.spans, s.exec_ctx.spans + s.exec_ctx.n_spans);
+            }
             s.req->finished = true;
         }
         s.req->cv.notify_all();
         total_requests.fetch_add(1);
         total_output_tokens.fetch_add((uint64_t)s.gen_count);
+        prom.obs_osl((int64_t)s.gen_count);
+        if (s.req->submit_sec > 0.0) prom.obs_e2e_ms((fin_t - s.req->submit_sec) * 1000.0);
+        if (s.exec_enabled) ps_exec_slot_reset(&s.exec_ctx);
+        s.exec_enabled = false;
+        s.exec_emitted = 0;
         s.busy = false;
         s.in_chunk_prefill = false;
         s.all_ple.clear();
         s.all_ple.shrink_to_fit();
+        s.full_tokens.clear();
+        s.full_tokens.shrink_to_fit();
         s.req.reset();
     }
 
-    void activate_decoded_first_token(ActiveSlot &sl, const std::shared_ptr<InferRequest> &req, int plen, int32_t tok1, double pf_sec, int &n_active_inout, bool already_counted) {
+    void init_slot_exec_vm(ActiveSlot &sl, int slot_idx, const std::shared_ptr<InferRequest> &req) {
+        sl.exec_enabled = req->exec_vm;
+        sl.exec_emitted = 0;
+        if (sl.exec_enabled) {
+            const char *mdir = eng->cli.exec_modules_dir.empty() ? nullptr : eng->cli.exec_modules_dir.c_str();
+            PsExecPolicy epol = ps_exec_default_policy(true, mdir);
+            if (req->exec_vm_fuel_max > 0) epol.fuel_max = req->exec_vm_fuel_max;
+            if (req->exec_vm_max_calls > 0) epol.max_calls_per_turn = req->exec_vm_max_calls;
+            ps_exec_slot_init(&sl.exec_ctx, slot_idx, (int64_t)total_requests.load() + 1, &epol);
+        } else {
+            ps_exec_slot_reset(&sl.exec_ctx);
+        }
+    }
+
+    void activate_decoded_first_token(ActiveSlot &sl, int slot_idx, const std::shared_ptr<InferRequest> &req,
+                                      int plen, int32_t tok1, double pf_sec, int &n_active_inout, bool already_counted) {
         total_prompt_tokens.fetch_add((uint64_t)plen);
+        prom.obs_isl((int64_t)plen);
         sl.busy = true;
         sl.in_chunk_prefill = false;
         sl.all_ple.clear();
         sl.all_ple.shrink_to_fit();
         sl.req = req;
+        sl.full_tokens.assign(req->prompt_ids.begin(), req->prompt_ids.begin() + plen);
         sl.pos = plen;
         sl.prev1 = req->prompt_ids[plen - 1];
         sl.prev2 = (plen >= 2) ? req->prompt_ids[plen - 2] : QWEN4_TOK_ENDOFTEXT;
@@ -1844,17 +3658,30 @@ struct ServeRuntime {
         else if (tok1 == QWEN4_TOK_THINK_OPEN) sl.in_think = true;
         else if (sl.in_think) sl.think_tokens = 1;
 
+        init_slot_exec_vm(sl, slot_idx, req);
+
         req->prefill_sec = pf_sec;
-        req->first_tok_sec = now_sec();
-        record_ttft((req->first_tok_sec - req->submit_sec) * 1000.0);
+        double tnow = now_sec();
+        req->first_tok_sec = tnow;
+        req->last_tok_sec = tnow;
+        record_ttft((tnow - req->submit_sec) * 1000.0);
         if (!already_counted) n_active_inout++;
 
         bool is_stop = (qwen4_tokenizer_is_stop(&eng->tok, tok1) != 0);
+        PsExecScanEvent ev1 = PS_EXEC_EV_NONE;
+        if (sl.exec_enabled && !is_stop) {
+            sl.exec_emitted = 1;
+            ev1 = tpu_exec_feed_token(&eng->tok, &sl.exec_ctx, tok1);
+        }
         {
             std::lock_guard<std::mutex> lk(req->mu);
             req->out_tokens.push_back(tok1);
         }
         req->cv.notify_one();
+
+        if (!is_stop && sl.exec_enabled && exec_pool && tpu_exec_event_triggers_vm(ev1)) {
+            (void)ps_exec_pool_submit(exec_pool, &sl.exec_ctx, tok1, sl.exec_emitted, tpu_exec_forced_trap(ev1));
+        }
 
         if (is_stop) {
             finish_slot(sl, "stop");
@@ -1872,11 +3699,18 @@ struct ServeRuntime {
         std::vector<int32_t> top_ids;
         std::vector<float> top_logits;
         uint64_t decode_step_seq = 0;
+        double last_stat_sec = now_sec();
+        double last_sweep_sec = last_stat_sec;
+
+        auto is_slot_exec_waiting = [&](int idx) -> bool {
+            if (!slots[idx].busy || slots[idx].in_chunk_prefill || !slots[idx].exec_enabled || !exec_pool) return false;
+            return ps_exec_slot_poll(exec_pool, &slots[idx].exec_ctx) == PS_EXEC_SLOT_WAIT;
+        };
 
         auto compute_decode_window = [&](int &first_dec, int &last_dec, int &cnt_dec, int &dec_B, int &dec_base) {
             first_dec = -1; last_dec = -1; cnt_dec = 0;
             for (int i = 0; i < BM; i++) {
-                if (slots[i].busy && !slots[i].in_chunk_prefill) {
+                if (slots[i].busy && !slots[i].in_chunk_prefill && !is_slot_exec_waiting(i)) {
                     if (first_dec < 0) first_dec = i;
                     last_dec = i;
                     cnt_dec++;
@@ -1902,6 +3736,21 @@ struct ServeRuntime {
         };
 
         while (!stop_worker.load()) {
+            double t_loop = now_sec();
+            if (t_loop - last_stat_sec >= 1.0) {
+                refresh_hbm_and_supervisor();
+                last_stat_sec = t_loop;
+            }
+            if (sweep_requested.exchange(false) || (t_loop - last_sweep_sec >= 5.0)) {
+                int sw = eng->prefix_pool.sweep_expired(now_mono_ms());
+                if (sw > 0) {
+                    prom.g1_used_bytes.store(eng->prefix_pool.g1_used_bytes, std::memory_order_relaxed);
+                    prom.g2_used_bytes.store(eng->prefix_pool.g2_used_bytes, std::memory_order_relaxed);
+                    prom.zdr_zeroings_total.store((int64_t)eng->prefix_pool.zdr_zeroings, std::memory_order_relaxed);
+                }
+                last_sweep_sec = t_loop;
+            }
+
             /* Immediately sweep any client-cancelled slots (< 1 step abort!) */
             int n_active = 0;
             int chunk_pf_slot = -1;
@@ -1913,6 +3762,7 @@ struct ServeRuntime {
                     canc = slots[i].req->cancelled;
                 }
                 if (canc) {
+                    prom.inc_req(3);
                     finish_slot(slots[i], "stop");
                     continue;
                 }
@@ -1921,7 +3771,7 @@ struct ServeRuntime {
             }
             active_slot_count.store(n_active);
 
-            /* Handle pending LoRA hot-reload only when idle (drain active slots first) */
+            /* Handle pending LoRA hot-reload or dynamic bank cartridge registration when idle */
             std::shared_ptr<LoraReloadJob> ljob;
             if (n_active == 0) {
                 std::lock_guard<std::mutex> lk(q_mu);
@@ -1929,14 +3779,34 @@ struct ServeRuntime {
             }
             if (ljob) {
                 std::string lerr;
-                bool ok = eng->lora.load(ljob->path, ljob->scale, lerr);
-                if (ok) ok = eng->upload_lora_targeted_weights();
-                if (!ok && lerr.empty()) lerr = "failed uploading fused weights to TPU";
+                bool ok = false;
+                int pairs_n = 0, rnk = 0;
+                double rdelta = 0.0;
+                if (ljob->is_bank_slot) {
+                    ok = eng->register_lora_cartridge(ljob->bank_slot_id, ljob->name, ljob->path, ljob->scale, lerr, true);
+                    if (ok && ljob->bank_slot_id >= 0 && ljob->bank_slot_id < (int)eng->lora_bank_slots.size()) {
+                        pairs_n = eng->lora_bank_slots[(size_t)ljob->bank_slot_id].pairs;
+                        rnk = eng->lora_bank_slots[(size_t)ljob->bank_slot_id].rank;
+                    }
+                } else {
+                    ok = eng->lora.load(ljob->path, ljob->scale, lerr);
+                    if (ok) ok = eng->upload_lora_targeted_weights();
+                    if (ok) {
+                        eng->prefix_pool.clear();
+                        prom.g1_used_bytes.store(0, std::memory_order_relaxed);
+                        prom.g2_used_bytes.store(0, std::memory_order_relaxed);
+                        prom.zdr_zeroings_total.store((int64_t)eng->prefix_pool.zdr_zeroings, std::memory_order_relaxed);
+                    }
+                    if (!ok && lerr.empty()) lerr = "failed uploading fused weights to TPU";
+                    pairs_n = eng->fused_lora_count;
+                    rdelta = eng->max_lora_rel_delta;
+                }
                 {
                     std::lock_guard<std::mutex> lk(ljob->mu);
                     ljob->ok = ok;
-                    ljob->fused = eng->fused_lora_count;
-                    ljob->max_rel_delta = eng->max_lora_rel_delta;
+                    ljob->fused = pairs_n;
+                    ljob->rank = rnk;
+                    ljob->max_rel_delta = rdelta;
                     ljob->err = lerr;
                     ljob->done = true;
                 }
@@ -1944,10 +3814,7 @@ struct ServeRuntime {
                 continue;
             }
 
-            /* Admit pending requests:
-               - When active decode streams are running (cnt_dec >= 4), cap new synchronous prefill admissions
-                 per loop AND route long prompts (> 256 toks) into ITL-fair interleaved chunked prefill
-                 outside [dec_base .. dec_base + dec_B - 1] so P99 decode ITL stays < 35 ms! */
+            /* Admit pending requests: restore G1/G2 salted prefix snapshot before prefill! */
             int sync_pf_admitted = 0;
             while (!stop_worker.load()) {
                 int first_dec = -1, last_dec = -1, cnt_dec = 0, dec_B = 1, dec_base = 0;
@@ -1966,7 +3833,7 @@ struct ServeRuntime {
                     if (pending.empty()) {
                         if (n_active == 0 && !pending_lora) {
                             q_cv.wait_for(lk, std::chrono::milliseconds(15), [&]() {
-                                return stop_worker.load() || !pending.empty() || pending_lora != nullptr;
+                                return stop_worker.load() || !pending.empty() || pending_lora != nullptr || sweep_requested.load();
                             });
                         }
                         if (pending.empty()) { queued_req_count.store(0); break; }
@@ -1974,7 +3841,6 @@ struct ServeRuntime {
                     if (pending_lora && n_active > 0) break; /* drain before LoRA swap */
                     const int peek_plen = std::min<int>((int)pending.front()->prompt_ids.size(), (int)eng->cfg.max_ctx - 1);
                     if (cnt_dec > 0 && peek_plen > 256 && chunk_pf_slot >= 0) {
-                        /* Already running an interleaved long prefill; yield to active decodes first */
                         queued_req_count.store((int)pending.size());
                         break;
                     }
@@ -1991,6 +3857,7 @@ struct ServeRuntime {
                     canc = next_req->cancelled;
                 }
                 if (canc) {
+                    prom.inc_req(3);
                     std::lock_guard<std::mutex> lk(next_req->mu);
                     next_req->finish_sec = now_sec();
                     next_req->finish_reason = "stop";
@@ -2000,7 +3867,39 @@ struct ServeRuntime {
                 }
 
                 const int plen = std::min<int>((int)next_req->prompt_ids.size(), (int)eng->cfg.max_ctx - 1);
-                const bool use_batched_pf = (eng->cli.batched_prefill_max_toks > 0) &&
+
+                /* Step A: Attempt salted G1/G2 prefix snapshot restore into candidate slot */
+                int matched = 0;
+                TpuPrefixTier ptier = TPU_PFX_NONE;
+                double restore_ms = 0.0;
+                int target_slot = free_slot;
+                if (cnt_dec > 0 && plen > 256 && chunk_pf_slot < 0) {
+                    for (int i = 0; i < BM; i++) {
+                        if (!slots[i].busy && (i < dec_base || i >= dec_base + dec_B)) {
+                            target_slot = i;
+                            break;
+                        }
+                    }
+                }
+                if (eng->g1_slots > 0 && plen > 64) {
+                    matched = eng->prefix_restore_into_slot(
+                        target_slot, next_req->cache_salt, next_req->lora_id, next_req->lora_scale_milli,
+                        next_req->prompt_ids.data(), plen, now_mono_ms(), ptier, restore_ms, &prom);
+                    next_req->cached_tokens = matched;
+                    next_req->prefix_tier = ptier;
+                    next_req->prefix_restore_ms = restore_ms;
+                    if (matched > 0) {
+                        if (ptier == TPU_PFX_G1) prom.prefix_toks_g1.fetch_add(matched, std::memory_order_relaxed);
+                        else if (ptier == TPU_PFX_G2) prom.prefix_toks_g2.fetch_add(matched, std::memory_order_relaxed);
+                    }
+                    prom.prefix_toks_miss.fetch_add(plen - matched, std::memory_order_relaxed);
+                } else {
+                    prom.prefix_toks_miss.fetch_add(plen, std::memory_order_relaxed);
+                }
+
+                const int uncached_rem = plen - matched;
+                const bool use_batched_pf = (matched == 0) &&
+                                            (eng->cli.batched_prefill_max_toks > 0) &&
                                             (plen <= eng->cli.batched_prefill_max_toks) &&
                                             ((n_active + 1 + rem_pending) >= 3) &&
                                             (BM >= 4);
@@ -2009,6 +3908,7 @@ struct ServeRuntime {
                     sl.busy = true;
                     sl.in_chunk_prefill = false;
                     sl.req = next_req;
+                    sl.full_tokens.assign(next_req->prompt_ids.begin(), next_req->prompt_ids.begin() + plen);
                     sl.cur_tok = next_req->prompt_ids[0];
                     sl.prev1 = QWEN4_TOK_ENDOFTEXT;
                     sl.prev2 = QWEN4_TOK_ENDOFTEXT;
@@ -2022,45 +3922,81 @@ struct ServeRuntime {
                     sl.think_close_forced = false;
                     sl.forced_head = 0;
                     sl.forced_len = 0;
+                    init_slot_exec_vm(sl, free_slot, next_req);
                     n_active++;
                     continue;
                 }
 
-                /* ITL-fair interleaved chunked prefill when active decodes exist and prompt > 256 tokens */
-                if (cnt_dec > 0 && plen > 256 && chunk_pf_slot < 0) {
-                    int safe_slot = -1;
-                    for (int i = 0; i < BM; i++) {
-                        if (!slots[i].busy && (i < dec_base || i >= dec_base + dec_B)) {
-                            safe_slot = i;
-                            break;
-                        }
+                const int save_target = (int)tpu_q4_prefix_align(plen, 64, 64).aligned_tokens;
+
+                /* ITL-fair interleaved chunked prefill when active decodes exist and uncached suffix > 256 tokens */
+                if (cnt_dec > 0 && uncached_rem > 256 && chunk_pf_slot < 0 &&
+                    (target_slot < dec_base || target_slot >= dec_base + dec_B)) {
+                    ActiveSlot &sl = slots[target_slot];
+                    if (!eng->prepare_prompt_ple_slice(next_req->prompt_ids.data(), matched, plen,
+                                                       QWEN4_TOK_ENDOFTEXT, QWEN4_TOK_ENDOFTEXT, false, sl.all_ple)) {
+                        std::lock_guard<std::mutex> lk(next_req->mu);
+                        next_req->failed = true;
+                        next_req->error_msg = "TPU PLE gather failed";
+                        next_req->finished = true;
+                        next_req->cv.notify_all();
+                        continue;
                     }
-                    if (safe_slot >= 0) {
-                        ActiveSlot &sl = slots[safe_slot];
-                        if (!eng->prepare_prompt_ple(next_req->prompt_ids, plen, sl.all_ple)) {
-                            std::lock_guard<std::mutex> lk(next_req->mu);
-                            next_req->failed = true;
-                            next_req->error_msg = "TPU PLE gather failed";
-                            next_req->finished = true;
-                            next_req->cv.notify_all();
-                            continue;
-                        }
-                        sl.busy = true;
-                        sl.in_chunk_prefill = true;
-                        sl.req = next_req;
-                        sl.prompt_cursor = 0;
-                        sl.prompt_limit = plen;
-                        sl.gen_count = 0;
-                        sl.step_pf_start = now_sec();
-                        sl.step_pf_accum_sec = 0.0;
-                        chunk_pf_slot = safe_slot;
-                        n_active++;
-                        break;
-                    }
+                    sl.busy = true;
+                    sl.in_chunk_prefill = true;
+                    sl.req = next_req;
+                    sl.ple_base_pos = matched;
+                    sl.prompt_cursor = matched;
+                    sl.prompt_limit = plen;
+                    sl.prefix_save_target = save_target;
+                    sl.prefix_saved = (save_target <= matched);
+                    sl.gen_count = 0;
+                    sl.step_pf_start = now_sec();
+                    sl.step_pf_accum_sec = restore_ms * 1e-3;
+                    chunk_pf_slot = target_slot;
+                    n_active++;
+                    break;
                 }
 
-                double pf_sec = 0.0;
-                if (!eng->prefill_prompt(free_slot, next_req->prompt_ids, top_ids, top_logits, &pf_sec)) {
+                /* Synchronous prefill of uncached suffix [matched .. plen), saving exact 64-aligned snapshot at save_target */
+                double pf_t0 = now_sec();
+                bool pf_ok = true;
+                if (uncached_rem == 1 && matched > 0) {
+                    /* Ultra-fast 1-token suffix after prefix restore via single B=1 decode step (~10 ms)! */
+                    int32_t c_t = next_req->prompt_ids[plen - 1];
+                    int32_t p1_t = (plen >= 2) ? next_req->prompt_ids[plen - 2] : QWEN4_TOK_ENDOFTEXT;
+                    int32_t p2_t = (plen >= 3) ? next_req->prompt_ids[plen - 3] : QWEN4_TOK_ENDOFTEXT;
+                    int32_t ps_t = plen - 1;
+                    int32_t lid_t = next_req->lora_id;
+                    float lsc_t = next_req->lora_scale;
+                    pf_ok = eng->decode_step_batch(1, target_slot, &c_t, &p1_t, &p2_t, &ps_t,
+                                                   top_ids, top_logits, nullptr, &lid_t, &lsc_t);
+                } else {
+                    std::vector<uint16_t> slice_ple;
+                    pf_ok = eng->prepare_prompt_ple_slice(next_req->prompt_ids.data(), matched, plen,
+                                                          QWEN4_TOK_ENDOFTEXT, QWEN4_TOK_ENDOFTEXT, false, slice_ple);
+                    int max_T = (eng->exe_prefill_long != nullptr) ? eng->cli.long_prefill_chunk : (int)eng->cfg.prefill_chunk;
+                    int pos = matched;
+                    bool saved_now = (save_target <= matched);
+                    while (pf_ok && pos < plen) {
+                        int lim = (!saved_now && save_target > pos) ? save_target : plen;
+                        int vlen = 0;
+                        pf_ok = eng->execute_prefill_chunk(
+                            target_slot, next_req->prompt_ids.data(), slice_ple.data(), pos, lim, max_T, vlen,
+                            (lim == plen) ? &top_ids : nullptr, (lim == plen) ? &top_logits : nullptr,
+                            next_req->lora_id, next_req->lora_scale, matched, 0);
+                        if (!pf_ok) break;
+                        pos += vlen;
+                        if (!saved_now && pos == save_target && eng->g1_slots > 0) {
+                            (void)eng->prefix_save_from_slot(
+                                target_slot, next_req->cache_salt, next_req->lora_id, next_req->lora_scale_milli,
+                                next_req->prompt_ids.data(), save_target, now_mono_ms(), &prom);
+                            saved_now = true;
+                        }
+                    }
+                }
+                double pf_sec = (now_sec() - pf_t0) + restore_ms * 1e-3;
+                if (!pf_ok) {
                     std::lock_guard<std::mutex> lk(next_req->mu);
                     next_req->failed = true;
                     next_req->error_msg = "TPU prefill failed";
@@ -2072,137 +4008,317 @@ struct ServeRuntime {
                 int32_t tok1 = Qwen4TpuEngine::sample_topk(top_ids.data(), top_logits.data(), K,
                                                            next_req->temperature, next_req->top_p,
                                                            next_req->top_k, next_req->rng);
-                activate_decoded_first_token(slots[free_slot], next_req, plen, tok1, pf_sec, n_active, false);
+                activate_decoded_first_token(slots[target_slot], target_slot, next_req, plen, tok1, pf_sec, n_active, false);
             }
 
             if (n_active == 0) continue;
 
-            /* 1. Run ONE batched decode step across all active decode-ready slots FIRST (protects ITL!) */
-            int first_act = -1, last_act = -1, cnt_act = 0, B = 1, slot_base = 0;
-            compute_decode_window(first_act, last_act, cnt_act, B, slot_base);
-            active_slot_count.store(cnt_act + (chunk_pf_slot >= 0 && slots[chunk_pf_slot].busy ? 1 : 0));
+            /* 0. OO-06: Handle any active slot whose background <exec_call> VM job completed (RESULT_READY) */
+            for (int i = 0; i < BM; i++) {
+                ActiveSlot &sl = slots[i];
+                if (!sl.busy || sl.in_chunk_prefill || !sl.exec_enabled || !exec_pool) continue;
+                if (ps_exec_slot_poll(exec_pool, &sl.exec_ctx) != PS_EXEC_SLOT_RESULT_READY) continue;
 
-            if (cnt_act > 0) {
-                int32_t cur_t[128] = {0}, p1_t[128] = {0}, p2_t[128] = {0}, pos_t[128] = {0};
-                for (int b = 0; b < B; b++) {
-                    const ActiveSlot &sl = slots[slot_base + b];
-                    if (sl.busy && !sl.in_chunk_prefill) {
-                        cur_t[b] = sl.cur_tok;
-                        p1_t[b]  = sl.prev1;
-                        p2_t[b]  = sl.prev2;
-                        pos_t[b] = sl.pos;
-                        if (cnt_act > sl.req->peak_batch) sl.req->peak_batch = cnt_act;
-                    } else {
-                        cur_t[b] = QWEN4_TOK_ENDOFTEXT;
-                        p1_t[b]  = QWEN4_TOK_ENDOFTEXT;
-                        p2_t[b]  = QWEN4_TOK_ENDOFTEXT;
-                        pos_t[b] = 0;
+                int32_t ret_ids[512];
+                int32_t ebatch[513];
+                size_t n_ret_ids = 0;
+                size_t n_ebatch = tpu_exec_tokenize_merged_inject(
+                    &eng->tok, sl.exec_ctx.pending_last_tok,
+                    sl.exec_ctx.last_result.result_xml, sl.exec_ctx.last_result.result_xml_len,
+                    ret_ids, 512, &n_ret_ids, ebatch, 513);
+
+                if (n_ret_ids > 0 && n_ebatch > 0 && sl.pos + (int)n_ebatch + 2 <= (int)eng->cfg.max_ctx) {
+                    std::vector<uint16_t> inj_ple;
+                    bool inj_ok = eng->prepare_prompt_ple_slice(
+                        ebatch, sl.pos, sl.pos + (int)n_ebatch, sl.prev2, sl.prev1, true, inj_ple);
+                    int max_T = (eng->exe_prefill_short != nullptr) ? eng->cli.short_prefill_chunk : (int)eng->cfg.prefill_chunk;
+                    int ipos = sl.pos;
+                    int ilim = sl.pos + (int)n_ebatch;
+                    while (inj_ok && ipos < ilim) {
+                        int vlen = 0;
+                        inj_ok = eng->execute_prefill_chunk(
+                            i, ebatch, inj_ple.data(), ipos, ilim, max_T, vlen,
+                            &top_ids, &top_logits, sl.req->lora_id, sl.req->lora_scale, sl.pos, sl.pos);
+                        ipos += vlen;
                     }
-                }
-
-                double dsec = 0.0;
-                if (!eng->decode_step_batch(B, slot_base, cur_t, p1_t, p2_t, pos_t, top_ids, top_logits, &dsec)) {
-                    for (int b = 0; b < B; b++) {
-                        if (slots[slot_base + b].busy && !slots[slot_base + b].in_chunk_prefill) {
-                            finish_slot(slots[slot_base + b], "error", true, "TPU decode step failed");
-                        }
-                    }
-                    continue;
-                }
-                decode_step_seq++;
-
-                for (int b = 0; b < B; b++) {
-                    ActiveSlot &sl = slots[slot_base + b];
-                    if (!sl.busy || sl.in_chunk_prefill) continue;
-                    bool cancelled = false;
-                    {
-                        std::lock_guard<std::mutex> lk(sl.req->mu);
-                        cancelled = sl.req->cancelled;
-                    }
-                    if (cancelled) { finish_slot(sl, "stop"); continue; }
-
-                    if (sl.gen_count == 0 && sl.prompt_cursor + 1 < sl.prompt_limit) {
-                        /* Advance teacher-forced batched prompt token */
-                        sl.prompt_cursor += 1;
-                        sl.prev2 = sl.prev1;
-                        sl.prev1 = sl.cur_tok;
-                        sl.cur_tok = sl.req->prompt_ids[sl.prompt_cursor];
-                        sl.pos += 1;
+                    if (!inj_ok) {
+                        finish_slot(sl, "error", true, "TPU exec_result micro-prefill failed");
                         continue;
                     }
-
-                    int32_t next_tok = 0;
-                    if (sl.forced_head < sl.forced_len) {
-                        next_tok = sl.forced_q[sl.forced_head++];
-                        if (next_tok == QWEN4_TOK_THINK_CLOSE) sl.in_think = false;
+                    for (size_t ek = 0; ek < n_ebatch; ek++) sl.full_tokens.push_back(ebatch[ek]);
+                    sl.pos = ilim;
+                    if (n_ebatch >= 2) {
+                        sl.prev2 = ebatch[n_ebatch - 2];
+                        sl.prev1 = ebatch[n_ebatch - 1];
                     } else {
-                        next_tok = Qwen4TpuEngine::sample_topk(
-                            top_ids.data() + (size_t)b * K,
-                            top_logits.data() + (size_t)b * K,
-                            K, sl.req->temperature, sl.req->top_p, sl.req->top_k, sl.req->rng);
-                        if (next_tok == QWEN4_TOK_THINK_CLOSE) {
-                            sl.in_think = false;
-                        } else if (next_tok == QWEN4_TOK_THINK_OPEN) {
-                            sl.in_think = true;
-                        } else if (sl.in_think) {
-                            if (!sl.think_close_forced && sl.req->think_budget > 0 && sl.gen_count > 0) {
-                                int close_n = (int)eng->think_close_seq.size();
-                                int ctx_rem = (int)eng->cfg.max_ctx - 1 - sl.prompt_limit;
-                                int eff_budget = (int)tpu_q4_effective_think_budget(
-                                    sl.req->think_budget, sl.req->max_tokens, ctx_rem, close_n);
-                                if (eff_budget > 0 && sl.think_tokens >= eff_budget) {
-                                    sl.think_close_forced = true;
-                                    sl.req->think_budget_triggered = true;
-                                    total_think_budget_hits.fetch_add(1);
-                                    sl.forced_len = 0;
-                                    for (int32_t ft : eng->think_close_seq) {
-                                        if (sl.forced_len < 16) sl.forced_q[sl.forced_len++] = ft;
-                                    }
-                                    sl.forced_head = 0;
-                                    if (sl.forced_len >= 2 && sl.cur_tok == sl.forced_q[0] && sl.forced_q[1] == QWEN4_TOK_THINK_CLOSE) {
-                                        sl.forced_head = 1;
-                                    }
-                                    next_tok = sl.forced_q[sl.forced_head++];
-                                    if (next_tok == QWEN4_TOK_THINK_CLOSE) sl.in_think = false;
-                                }
-                            }
-                            if (sl.in_think && !sl.think_close_forced) {
-                                sl.think_tokens += 1;
-                            }
-                        }
+                        sl.prev2 = sl.prev1;
+                        sl.prev1 = ebatch[0];
                     }
+                    int sp_start = sl.exec_ctx.pending_start_tok;
+                    int sp_end = sp_start + (int)n_ret_ids;
+                    (void)ps_exec_slot_finish_inject(&sl.exec_ctx, sp_start, sp_end);
+                    {
+                        std::lock_guard<std::mutex> lk(sl.req->mu);
+                        sl.req->exec_spans.assign(sl.exec_ctx.spans, sl.exec_ctx.spans + sl.exec_ctx.n_spans);
+                        for (size_t rk = 0; rk < n_ret_ids; rk++) sl.req->out_tokens.push_back(ret_ids[rk]);
+                    }
+                    sl.req->cv.notify_one();
+                    sl.exec_emitted += (int)n_ret_ids;
+                    sl.gen_count += (int)n_ret_ids;
 
-                    if (sl.gen_count == 0) {
-                        total_prompt_tokens.fetch_add((uint64_t)sl.prompt_limit);
-                        sl.req->first_tok_sec = now_sec();
-                        sl.req->prefill_sec = sl.req->first_tok_sec - sl.step_pf_start;
-                        sl.prompt_cursor = sl.prompt_limit;
-                        record_ttft((sl.req->first_tok_sec - sl.req->submit_sec) * 1000.0);
-                    }
-                    sl.prev2 = sl.prev1;
-                    sl.prev1 = sl.cur_tok;
+                    /* Sample next token after </exec_result> and continue seamlessly */
+                    int32_t next_tok = Qwen4TpuEngine::sample_topk(
+                        top_ids.data(), top_logits.data(), K,
+                        sl.req->temperature, sl.req->top_p, sl.req->top_k, sl.req->rng);
+                    double tnow = now_sec();
+                    if (sl.req->last_tok_sec > 0.0) prom.obs_itl_ms((tnow - sl.req->last_tok_sec) * 1000.0);
+                    sl.req->last_tok_sec = tnow;
                     sl.cur_tok = next_tok;
-                    sl.pos += 1;
                     sl.gen_count += 1;
+                    sl.exec_emitted += 1;
 
                     bool is_stop = (qwen4_tokenizer_is_stop(&eng->tok, next_tok) != 0);
+                    PsExecScanEvent ev2 = is_stop ? PS_EXEC_EV_NONE : tpu_exec_feed_token(&eng->tok, &sl.exec_ctx, next_tok);
                     {
                         std::lock_guard<std::mutex> lk(sl.req->mu);
                         sl.req->out_tokens.push_back(next_tok);
                     }
                     sl.req->cv.notify_one();
-
+                    if (!is_stop && tpu_exec_event_triggers_vm(ev2)) {
+                        (void)ps_exec_pool_submit(exec_pool, &sl.exec_ctx, next_tok, sl.exec_emitted, tpu_exec_forced_trap(ev2));
+                    }
                     if (is_stop) finish_slot(sl, "stop");
                     else if (sl.gen_count >= sl.req->max_tokens || sl.pos >= (int32_t)eng->cfg.max_ctx - 1) {
                         finish_slot(sl, "length");
                     }
+                } else {
+                    (void)ps_exec_slot_finish_inject(&sl.exec_ctx, sl.exec_ctx.pending_start_tok, sl.exec_ctx.pending_start_tok + 1);
                 }
             }
 
-            /* 2. Advance interleaved chunked prefill (Part B adaptive schedule:
-                  cnt_act == 0: up to 4 chunks of T=128;
-                  1 <= cnt_act <= 4: 1 chunk of T=64 per decode step;
-                  cnt_act >= 5: 1 chunk of T=32 every 2nd decode step -> P99 ITL < 35 ms!) */
+            /* 1. Run ONE batched decode step across all active decode-ready slots FIRST (protects ITL!)
+               Partition around any PS_EXEC_SLOT_WAIT slots so paused slot state is NEVER overwritten
+               while sibling slots decode continuously with 0.0 ms stall! */
+            std::vector<std::pair<int, int>> dec_runs; /* (start_slot, end_slot inclusive) */
+            int total_ready_dec = 0;
+            int total_wait_dec = 0;
+            {
+                int r_start = -1, r_end = -1;
+                for (int i = 0; i < BM; i++) {
+                    if (is_slot_exec_waiting(i)) {
+                        total_wait_dec++;
+                        if (r_start >= 0) { dec_runs.emplace_back(r_start, r_end); r_start = -1; r_end = -1; }
+                        continue;
+                    }
+                    if (slots[i].busy && !slots[i].in_chunk_prefill) {
+                        if (r_start < 0) r_start = i;
+                        r_end = i;
+                        total_ready_dec++;
+                    }
+                }
+                if (r_start >= 0) dec_runs.emplace_back(r_start, r_end);
+            }
+            active_slot_count.store(total_ready_dec + total_wait_dec + (chunk_pf_slot >= 0 && slots[chunk_pf_slot].busy ? 1 : 0));
+
+            for (const auto &run : dec_runs) {
+                int first_act = run.first, last_act = run.second;
+                int cnt_act = 0;
+                for (int i = first_act; i <= last_act; i++) {
+                    if (slots[i].busy && !slots[i].in_chunk_prefill) cnt_act++;
+                }
+                if (cnt_act <= 0) continue;
+
+                /* Select smallest compiled batch bucket B that covers [first_act..last_act] without touching any WAIT slot */
+                int B = 1, slot_base = first_act;
+                bool picked = false;
+                if (cnt_act > 1) {
+                    const int buckets[6] = { 4, 8, 16, 32, 64, 128 };
+                    for (int bi = 0; bi < 6; bi++) {
+                        int cand = buckets[bi];
+                        if (cand > BM || !eng->executable_for_batch(cand)) continue;
+                        if (last_act - first_act + 1 <= cand) {
+                            int sb = std::min(first_act, BM - cand);
+                            if (sb < 0) sb = 0;
+                            bool overlaps_wait = false;
+                            for (int j = sb; j < sb + cand; j++) {
+                                if (is_slot_exec_waiting(j) || (slots[j].busy && slots[j].in_chunk_prefill)) {
+                                    overlaps_wait = true; break;
+                                }
+                            }
+                            if (!overlaps_wait) {
+                                B = cand; slot_base = sb; picked = true; break;
+                            }
+                        }
+                    }
+                }
+                /* If a WAIT slot prevented a single multi-slot window, step each ready slot in this run at B=1 */
+                std::vector<std::pair<int, int>> sub_batches;
+                if (picked || cnt_act == 1) {
+                    sub_batches.emplace_back(B, slot_base);
+                } else {
+                    for (int i = first_act; i <= last_act; i++) {
+                        if (slots[i].busy && !slots[i].in_chunk_prefill) sub_batches.emplace_back(1, i);
+                    }
+                }
+
+                for (const auto &sb_pair : sub_batches) {
+                    int sB = sb_pair.first;
+                    int sBase = sb_pair.second;
+                    int32_t cur_t[128] = {0}, p1_t[128] = {0}, p2_t[128] = {0}, pos_t[128] = {0}, lid_t[128] = {0};
+                    float lsc_t[128];
+                    for (int b = 0; b < sB; b++) {
+                        const ActiveSlot &sl = slots[sBase + b];
+                        if (sl.busy && !sl.in_chunk_prefill) {
+                            cur_t[b] = sl.cur_tok;
+                            p1_t[b]  = sl.prev1;
+                            p2_t[b]  = sl.prev2;
+                            pos_t[b] = sl.pos;
+                            lid_t[b] = sl.req->lora_id;
+                            lsc_t[b] = sl.req->lora_scale;
+                            if (total_ready_dec > sl.req->peak_batch) sl.req->peak_batch = total_ready_dec;
+                        } else {
+                            cur_t[b] = QWEN4_TOK_ENDOFTEXT;
+                            p1_t[b]  = QWEN4_TOK_ENDOFTEXT;
+                            p2_t[b]  = QWEN4_TOK_ENDOFTEXT;
+                            pos_t[b] = 0;
+                            lid_t[b] = 0;
+                            lsc_t[b] = 1.0f;
+                        }
+                    }
+
+                    double dsec = 0.0;
+                    if (!eng->decode_step_batch(sB, sBase, cur_t, p1_t, p2_t, pos_t, top_ids, top_logits, &dsec, lid_t, lsc_t)) {
+                        for (int b = 0; b < sB; b++) {
+                            if (slots[sBase + b].busy && !slots[sBase + b].in_chunk_prefill) {
+                                finish_slot(slots[sBase + b], "error", true, "TPU decode step failed");
+                            }
+                        }
+                        continue;
+                    }
+                    decode_step_seq++;
+                    double t_after = now_sec();
+
+                    for (int b = 0; b < sB; b++) {
+                        ActiveSlot &sl = slots[sBase + b];
+                        if (!sl.busy || sl.in_chunk_prefill) continue;
+                        bool cancelled = false;
+                        {
+                            std::lock_guard<std::mutex> lk(sl.req->mu);
+                            cancelled = sl.req->cancelled;
+                        }
+                        if (cancelled) { prom.inc_req(3); finish_slot(sl, "stop"); continue; }
+
+                        if (sl.gen_count == 0 && sl.prompt_cursor + 1 < sl.prompt_limit) {
+                            sl.prompt_cursor += 1;
+                            sl.prev2 = sl.prev1;
+                            sl.prev1 = sl.cur_tok;
+                            sl.cur_tok = sl.req->prompt_ids[sl.prompt_cursor];
+                            sl.pos += 1;
+                            continue;
+                        }
+
+                        /* Record token that was just processed by TPU into full_tokens (exact position sl.pos) */
+                        if (sl.gen_count > 0) {
+                            sl.full_tokens.push_back(sl.cur_tok);
+                        }
+
+                        int32_t next_tok = 0;
+                        if (sl.forced_head < sl.forced_len) {
+                            next_tok = sl.forced_q[sl.forced_head++];
+                            if (next_tok == QWEN4_TOK_THINK_CLOSE) sl.in_think = false;
+                        } else {
+                            next_tok = Qwen4TpuEngine::sample_topk(
+                                top_ids.data() + (size_t)b * K,
+                                top_logits.data() + (size_t)b * K,
+                                K, sl.req->temperature, sl.req->top_p, sl.req->top_k, sl.req->rng);
+                            if (next_tok == QWEN4_TOK_THINK_CLOSE) {
+                                sl.in_think = false;
+                            } else if (next_tok == QWEN4_TOK_THINK_OPEN) {
+                                sl.in_think = true;
+                            } else if (sl.in_think) {
+                                if (!sl.think_close_forced && sl.req->think_budget > 0 && sl.gen_count > 0) {
+                                    int close_n = (int)eng->think_close_seq.size();
+                                    int ctx_rem = (int)eng->cfg.max_ctx - 1 - sl.prompt_limit;
+                                    int eff_budget = (int)tpu_q4_effective_think_budget(
+                                        sl.req->think_budget, sl.req->max_tokens, ctx_rem, close_n);
+                                    if (eff_budget > 0 && sl.think_tokens >= eff_budget) {
+                                        sl.think_close_forced = true;
+                                        sl.req->think_budget_triggered = true;
+                                        total_think_budget_hits.fetch_add(1);
+                                        sl.forced_len = 0;
+                                        for (int32_t ft : eng->think_close_seq) {
+                                            if (sl.forced_len < 16) sl.forced_q[sl.forced_len++] = ft;
+                                        }
+                                        sl.forced_head = 0;
+                                        if (sl.forced_len >= 2 && sl.cur_tok == sl.forced_q[0] && sl.forced_q[1] == QWEN4_TOK_THINK_CLOSE) {
+                                            sl.forced_head = 1;
+                                        }
+                                        next_tok = sl.forced_q[sl.forced_head++];
+                                        if (next_tok == QWEN4_TOK_THINK_CLOSE) sl.in_think = false;
+                                    }
+                                }
+                                if (sl.in_think && !sl.think_close_forced) {
+                                    sl.think_tokens += 1;
+                                }
+                            }
+                        }
+
+                        if (sl.gen_count == 0) {
+                            total_prompt_tokens.fetch_add((uint64_t)sl.prompt_limit);
+                            prom.obs_isl((int64_t)sl.prompt_limit);
+                            sl.req->first_tok_sec = t_after;
+                            sl.req->last_tok_sec = t_after;
+                            sl.req->prefill_sec = t_after - sl.step_pf_start;
+                            sl.prompt_cursor = sl.prompt_limit;
+                            record_ttft((t_after - sl.req->submit_sec) * 1000.0);
+                        } else {
+                            if (sl.req->last_tok_sec > 0.0) prom.obs_itl_ms((t_after - sl.req->last_tok_sec) * 1000.0);
+                            sl.req->last_tok_sec = t_after;
+                        }
+                        sl.prev2 = sl.prev1;
+                        sl.prev1 = sl.cur_tok;
+                        sl.cur_tok = next_tok;
+                        sl.pos += 1;
+                        sl.gen_count += 1;
+
+                        /* Snapshot B: save exact 64-token aligned multi-turn state into G1 (< 0.8 ms) */
+                        if (eng->g1_slots > 0 && sl.pos >= 64 && (sl.pos % 64) == 0 && (int)sl.full_tokens.size() == sl.pos) {
+                            (void)eng->prefix_save_from_slot(
+                                sBase + b, sl.req->cache_salt, sl.req->lora_id, sl.req->lora_scale_milli,
+                                sl.full_tokens.data(), sl.pos, now_mono_ms(), &prom);
+                        }
+
+                        bool is_stop = (qwen4_tokenizer_is_stop(&eng->tok, next_tok) != 0);
+                        PsExecScanEvent ev_ec = PS_EXEC_EV_NONE;
+                        if (sl.exec_enabled && !is_stop) {
+                            sl.exec_emitted += 1;
+                            ev_ec = tpu_exec_feed_token(&eng->tok, &sl.exec_ctx, next_tok);
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(sl.req->mu);
+                            sl.req->out_tokens.push_back(next_tok);
+                        }
+                        sl.req->cv.notify_one();
+
+                        if (!is_stop && sl.exec_enabled && exec_pool && tpu_exec_event_triggers_vm(ev_ec)) {
+                            (void)ps_exec_pool_submit(exec_pool, &sl.exec_ctx, next_tok, sl.exec_emitted, tpu_exec_forced_trap(ev_ec));
+                        }
+
+                        if (is_stop) finish_slot(sl, "stop");
+                        else if (sl.gen_count >= sl.req->max_tokens || sl.pos >= (int32_t)eng->cfg.max_ctx - 1) {
+                            finish_slot(sl, "length");
+                        }
+                    }
+                }
+            }
+
+            /* If all active slots are waiting on fast CPU exec-vm jobs, yield briefly (0.1 ms) instead of spinning */
+            if (total_ready_dec == 0 && total_wait_dec > 0 && chunk_pf_slot < 0) {
+                struct timespec ts_w{}; ts_w.tv_nsec = 100000L;
+                nanosleep(&ts_w, nullptr);
+            }
+
+            /* 2. Advance interleaved chunked prefill (Part B adaptive schedule) */
             if (chunk_pf_slot >= 0 && slots[chunk_pf_slot].busy && slots[chunk_pf_slot].in_chunk_prefill) {
                 ActiveSlot &psl = slots[chunk_pf_slot];
                 bool canc = false;
@@ -2211,27 +4327,39 @@ struct ServeRuntime {
                     canc = psl.req->cancelled;
                 }
                 if (canc) {
+                    prom.inc_req(3);
                     finish_slot(psl, "stop");
                 } else {
                     int short_t = (eng->exe_prefill_short != nullptr) ? eng->cli.short_prefill_chunk : 0;
                     int long_t = (eng->exe_prefill_long != nullptr) ? eng->cli.long_prefill_chunk : 0;
                     coax_t_TpuQ4PrefillPace pace = tpu_q4_prefill_pacing(
-                        cnt_act, (int64_t)(decode_step_seq & 1ULL),
+                        total_ready_dec, (int64_t)(decode_step_seq & 1ULL),
                         short_t, (int)eng->cfg.prefill_chunk, long_t);
                     int chunks_this_turn = (int)pace.chunks_this_step;
                     int max_T_allow = (int)pace.max_chunk_tokens;
+                    prom.prefill_chunk_tokens.store(max_T_allow, std::memory_order_relaxed);
                     for (int ci = 0; ci < chunks_this_turn && psl.prompt_cursor < psl.prompt_limit; ci++) {
                         double t_c0 = now_sec();
+                        int lim = (!psl.prefix_saved && psl.prefix_save_target > psl.prompt_cursor)
+                                  ? psl.prefix_save_target : psl.prompt_limit;
                         int vlen = 0;
                         if (!eng->execute_prefill_chunk(
                                 chunk_pf_slot, psl.req->prompt_ids.data(), psl.all_ple.data(),
-                                psl.prompt_cursor, psl.prompt_limit, max_T_allow, vlen,
-                                &top_ids, &top_logits)) {
+                                psl.prompt_cursor, lim, max_T_allow, vlen,
+                                (lim == psl.prompt_limit) ? &top_ids : nullptr,
+                                (lim == psl.prompt_limit) ? &top_logits : nullptr,
+                                psl.req->lora_id, psl.req->lora_scale, psl.ple_base_pos, 0)) {
                             finish_slot(psl, "error", true, "TPU chunked prefill failed");
                             break;
                         }
                         psl.step_pf_accum_sec += (now_sec() - t_c0);
                         psl.prompt_cursor += vlen;
+                        if (!psl.prefix_saved && psl.prompt_cursor == psl.prefix_save_target && eng->g1_slots > 0) {
+                            (void)eng->prefix_save_from_slot(
+                                chunk_pf_slot, psl.req->cache_salt, psl.req->lora_id, psl.req->lora_scale_milli,
+                                psl.req->prompt_ids.data(), psl.prefix_save_target, now_mono_ms(), &prom);
+                            psl.prefix_saved = true;
+                        }
                         if (psl.prompt_cursor >= psl.prompt_limit) {
                             int32_t tok1 = Qwen4TpuEngine::sample_topk(
                                 top_ids.data(), top_logits.data(), K,
@@ -2239,7 +4367,7 @@ struct ServeRuntime {
                             std::shared_ptr<InferRequest> r_done = psl.req;
                             int plen_done = psl.prompt_limit;
                             double pf_tot = psl.step_pf_accum_sec;
-                            activate_decoded_first_token(psl, r_done, plen_done, tok1, pf_tot, n_active, true);
+                            activate_decoded_first_token(psl, chunk_pf_slot, r_done, plen_done, tok1, pf_tot, n_active, true);
                             break;
                         }
                     }
@@ -2444,6 +4572,7 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
     std::string path = raw.substr(sp1 + 1, sp2 - sp1 - 1);
     size_t qpos = path.find('?');
     if (qpos != std::string::npos) path = path.substr(0, qpos);
+    std::string raw_hdrs = raw.substr(0, hdr_end);
     std::string body = (raw.size() > hdr_end + 4) ? raw.substr(hdr_end + 4, content_len) : "";
 
     if (method == "OPTIONS") {
@@ -2451,9 +4580,34 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
             "HTTP/1.1 204 No Content\r\n"
             "Access-Control-Allow-Origin: *\r\n"
             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+            "Access-Control-Allow-Headers: Content-Type, Authorization, X-Psionic-Cache-Salt\r\n"
             "Connection: close\r\n\r\n";
         send_all(cfd, opt_resp, strlen(opt_resp));
+        ::close(cfd);
+        return;
+    }
+
+    if (method == "GET" && path == "/metrics") {
+        if (!tpu_is_metrics_authorized(cfd, raw_hdrs, rt->eng->cli.metrics_token)) {
+            rt->prom.inc_req(1);
+            send_http_json(cfd, 403, "Forbidden", "{\"error\":\"metrics endpoint restricted to loopback or authenticated scraper\"}");
+            ::close(cfd);
+            return;
+        }
+        std::string prom_body = rt->prom.format_prometheus(
+            rt->eng->cli.served_model_name, "tpu",
+            rt->active_slot_count.load(std::memory_order_relaxed),
+            (int)rt->eng->cfg.max_slots,
+            rt->queued_req_count.load(std::memory_order_relaxed));
+        char rhdr[512];
+        int hl = snprintf(rhdr, sizeof(rhdr),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"
+            "Cache-Control: no-store\r\n"
+            "Content-Length: %zu\r\n"
+            "Connection: close\r\n\r\n", prom_body.size());
+        if (hl > 0) send_all(cfd, rhdr, (size_t)hl);
+        if (!prom_body.empty()) send_all(cfd, prom_body.data(), prom_body.size());
         ::close(cfd);
         return;
     }
@@ -2461,24 +4615,39 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
     if (method == "GET" && path == "/health") {
         int64_t hu = 0, hl = 0;
         (void)pt_device_memory_stats(0, &hu, &hl);
-        char jbuf[1600];
+        if (hu >= 0) rt->prom.hbm_used_bytes_snap.store(hu, std::memory_order_relaxed);
+        char jbuf[2400];
         snprintf(jbuf, sizeof(jbuf),
             "{\"status\":\"ok\",\"engine\":\"psionic-qwen4-tpu-serve\",\"zero_python\":true,"
             "\"model\":\"%s\",\"lora\":\"%s\",\"lora_fused_pairs\":%d,\"lora_scale\":%.6f,"
+            "\"lora_bank_k\":%d,\"lora_bank_rank\":%d,"
             "\"devices\":%zu,\"device_kind\":\"%s\",\"max_slots\":%d,\"max_ctx\":%d,"
             "\"weight_quant\":\"%s\",\"moe_int8\":%s,\"tp_attn\":%s,\"kv_tile\":%d,\"think_budget\":%d,"
+            "\"prefix_g1_slots\":%d,\"prefix_g1_used_bytes\":%lld,\"prefix_g2_used_bytes\":%lld,"
+            "\"prefix_g1_hits\":%llu,\"prefix_g2_hits\":%llu,\"prefix_misses\":%llu,"
+            "\"zdr\":%s,\"zdr_zeroings\":%llu,\"exec_vm_enabled\":%s,"
             "\"active_slots\":%d,\"queued_requests\":%d,\"ttft_p95_ms\":%.2f,"
             "\"hbm_used_gib\":%.3f,\"hbm_limit_gib\":%.3f,"
             "\"requests_completed\":%llu,\"total_prompt_tokens\":%llu,\"total_output_tokens\":%llu,\"think_budget_hits\":%llu}",
             json_escape(rt->eng->cli.served_model_name.c_str(), rt->eng->cli.served_model_name.size()).c_str(),
             json_escape(rt->eng->lora.path.c_str(), rt->eng->lora.path.size()).c_str(),
             rt->eng->fused_lora_count, rt->eng->lora.scale,
+            (int)rt->eng->cfg.lora_bank_k, (int)rt->eng->cfg.lora_rank,
             rt->eng->exec_devs, rt->eng->dinfo.device_kind,
             (int)rt->eng->cfg.max_slots, (int)rt->eng->cfg.max_ctx,
             rt->eng->cli.weight_quant.c_str(),
             rt->eng->cfg.moe_int8 ? "true" : "false",
             rt->eng->cfg.tp_attn ? "true" : "false",
             (int)rt->eng->cfg.kv_tile, rt->eng->cli.think_budget,
+            rt->eng->g1_slots,
+            (long long)rt->prom.g1_used_bytes.load(std::memory_order_relaxed),
+            (long long)rt->prom.g2_used_bytes.load(std::memory_order_relaxed),
+            (unsigned long long)rt->eng->prefix_pool.g1_hits,
+            (unsigned long long)rt->eng->prefix_pool.g2_hits,
+            (unsigned long long)rt->eng->prefix_pool.misses,
+            rt->eng->cli.zdr_mode ? "true" : "false",
+            (unsigned long long)rt->prom.zdr_zeroings_total.load(std::memory_order_relaxed),
+            (rt->eng->cli.enable_exec_vm || !rt->eng->cli.exec_modules_dir.empty()) ? "true" : "false",
             rt->active_slot_count.load(), rt->queued_req_count.load(), rt->ttft_p95_ms(),
             (double)hu / 1073741824.0, (double)hl / 1073741824.0,
             (unsigned long long)rt->total_requests.load(),
@@ -2486,6 +4655,61 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
             (unsigned long long)rt->total_output_tokens.load(),
             (unsigned long long)rt->total_think_budget_hits.load());
         send_http_json(cfd, 200, "OK", jbuf);
+        ::close(cfd);
+        return;
+    }
+
+    if (method == "POST" && path == "/v1/prefix/sweep") {
+        rt->sweep_requested.store(true);
+        rt->q_cv.notify_one();
+        send_http_json(cfd, 200, "OK", "{\"status\":\"ok\",\"sweep_scheduled\":true}");
+        ::close(cfd);
+        return;
+    }
+
+    if (method == "GET" && path == "/v1/lora/bank") {
+        std::string j = "{\"k_max\":" + std::to_string((int)rt->eng->cfg.lora_bank_k) +
+                        ",\"rank\":" + std::to_string((int)rt->eng->cfg.lora_rank) + ",\"slots\":[";
+        for (size_t i = 0; i < rt->eng->lora_bank_slots.size(); i++) {
+            const auto &sl = rt->eng->lora_bank_slots[i];
+            if (i > 0) j += ",";
+            char sb[512];
+            snprintf(sb, sizeof(sb),
+                "{\"id\":%zu,\"active\":%s,\"name\":\"%s\",\"path\":\"%s\",\"scale\":%.6f,\"pairs\":%d,\"rank\":%d}",
+                i, sl.active ? "true" : "false",
+                json_escape(sl.name.c_str(), sl.name.size()).c_str(),
+                json_escape(sl.path.c_str(), sl.path.size()).c_str(),
+                sl.scale, sl.pairs, sl.rank);
+            j += sb;
+        }
+        j += "]}";
+        send_http_json(cfd, 200, "OK", j);
+        ::close(cfd);
+        return;
+    }
+
+    if (method == "POST" && path == "/v1/lora/bank") {
+        std::string ival, nval, pval, sval;
+        int slot_id = 1;
+        std::string cname, cpath;
+        double cscale = -1.0;
+        if (json_find_top_field(body, "id", ival)) slot_id = atoi(ival.c_str());
+        if (json_find_top_field(body, "name", nval)) cname = unquote_json_str(nval);
+        if (json_find_top_field(body, "path", pval)) cpath = unquote_json_str(pval);
+        if (json_find_top_field(body, "scale", sval)) cscale = strtod(sval.c_str(), nullptr);
+        int pairs_n = 0, rnk = 0; std::string lerr;
+        double t0 = now_sec();
+        if (!rt->register_lora_bank_sync(slot_id, cname, cpath, cscale, pairs_n, rnk, lerr)) {
+            rt->prom.inc_req(1);
+            send_http_json(cfd, 400, "Bad Request", "{\"error\":\"" + json_escape(lerr.c_str(), lerr.size()) + "\"}");
+        } else {
+            char jbuf[512];
+            snprintf(jbuf, sizeof(jbuf),
+                "{\"status\":\"ok\",\"id\":%d,\"name\":\"%s\",\"path\":\"%s\",\"pairs\":%d,\"rank\":%d,\"load_sec\":%.3f}",
+                slot_id, json_escape(cname.c_str(), cname.size()).c_str(),
+                json_escape(cpath.c_str(), cpath.size()).c_str(), pairs_n, rnk, now_sec() - t0);
+            send_http_json(cfd, 200, "OK", jbuf);
+        }
         ::close(cfd);
         return;
     }
@@ -2525,6 +4749,7 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
     if (method == "POST" && path == "/v1/chat/completions") {
         std::string msgs_json, tools_json, val;
         if (!json_find_top_field(body, "messages", msgs_json)) {
+            rt->prom.inc_req(1);
             send_http_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"missing messages\"}}");
             ::close(cfd);
             return;
@@ -2546,6 +4771,45 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
         if (json_find_top_field(body, "think_budget", val)) req_think_budget = atoi(val.c_str());
         else if (json_find_top_field(body, "thinking_budget_tokens", val)) req_think_budget = atoi(val.c_str());
         else if (json_find_top_field(body, "max_thinking_tokens", val)) req_think_budget = atoi(val.c_str());
+
+        /* Per-request dynamic LoRA cartridge selection (lora_id or lora name + scale in [0.0, 2.0]) */
+        int req_lora_id = 0;
+        if (json_find_top_field(body, "lora_id", val)) {
+            req_lora_id = atoi(val.c_str());
+        } else if (json_find_top_field(body, "lora", val)) {
+            std::string lname = unquote_json_str(val);
+            req_lora_id = rt->eng->resolve_lora_name(lname);
+            if (req_lora_id < 0) {
+                rt->prom.inc_req(1);
+                send_http_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"unknown lora cartridge\"}}");
+                ::close(cfd);
+                return;
+            }
+        }
+        if (!tpu_q4_lora_slot_valid(req_lora_id, rt->eng->cfg.lora_bank_k)) {
+            rt->prom.inc_req(1);
+            send_http_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"lora_id out of range\"}}");
+            ::close(cfd);
+            return;
+        }
+        int req_lora_scale_milli = 1000;
+        if (json_find_top_field(body, "lora_scale", val)) {
+            req_lora_scale_milli = (int)tpu_q4_lora_clamp_scale_milli((int64_t)llround(strtod(val.c_str(), nullptr) * 1000.0));
+        }
+
+        /* OO-06: Per-request exec_vm toggle & caps */
+        bool req_exec_vm = rt->eng->cli.enable_exec_vm || !rt->eng->cli.exec_modules_dir.empty();
+        if (json_find_top_field(body, "exec_vm", val)) {
+            req_exec_vm = (val == "true");
+        }
+        int req_exec_fuel = rt->eng->cli.exec_vm_fuel_max;
+        if (json_find_top_field(body, "exec_vm_fuel_max", val)) req_exec_fuel = atoi(val.c_str());
+        int req_exec_calls = PS_EXEC_MAX_CALLS_PER_TURN;
+        if (json_find_top_field(body, "exec_vm_max_calls", val)) req_exec_calls = atoi(val.c_str());
+
+        /* X-Psionic-Cache-Salt tenant isolation header */
+        std::string cache_salt;
+        (void)tpu_extract_http_header(raw_hdrs, "X-Psionic-Cache-Salt", cache_salt);
 
         Qwen4ChatOptions copts = qwen4_chat_options_default();
         std::string effort_str;
@@ -2572,6 +4836,7 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
             &copts, &ids_raw, nullptr, &ids_len, &eff_code, terr, sizeof(terr));
         if (erc != QWEN4_OK || !ids_raw || ids_len == 0) {
             if (ids_raw) free(ids_raw);
+            rt->prom.inc_req(1);
             send_http_json(cfd, 400, "Bad Request",
                 "{\"error\":{\"message\":\"chat encode failed: " + json_escape(terr, strlen(terr)) + "\"}}");
             ::close(cfd);
@@ -2579,6 +4844,7 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
         }
         if ((int)ids_len >= (int)rt->eng->cfg.max_ctx - 2) {
             free(ids_raw);
+            rt->prom.inc_req(1);
             send_http_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"prompt exceeds max_ctx\"}}");
             ::close(cfd);
             return;
@@ -2591,6 +4857,13 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
         req->req_id = ridbuf;
         req->prompt_ids.assign(ids_raw, ids_raw + ids_len);
         free(ids_raw);
+        req->cache_salt = cache_salt;
+        req->lora_id = req_lora_id;
+        req->lora_scale_milli = req_lora_scale_milli;
+        req->lora_scale = (float)req_lora_scale_milli * 0.001f;
+        req->exec_vm = req_exec_vm;
+        req->exec_vm_fuel_max = req_exec_fuel;
+        req->exec_vm_max_calls = req_exec_calls;
         req->max_tokens = std::min(max_tokens, (int)rt->eng->cfg.max_ctx - (int)ids_len - 1);
         int eff_tb = rt->eng->cli.think_budget;
         if (eff_code == QWEN4_EFFORT_LOW && rt->eng->cli.think_budget_low > 0) eff_tb = rt->eng->cli.think_budget_low;
@@ -2730,24 +5003,48 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
         double dec_tps = (out_tok_count > 1 && dec_sec > 1e-6) ? (double)(out_tok_count - 1) / dec_sec : 0.0;
         double pf_tps = (req->prefill_sec > 1e-6) ? (double)req->prompt_ids.size() / req->prefill_sec : 0.0;
 
+        const char *tier_str = (req->prefix_tier == TPU_PFX_G1) ? "g1" : ((req->prefix_tier == TPU_PFX_G2) ? "g2" : "miss");
+        std::string exec_spans_field;
+        {
+            std::vector<PsExecSpan> spans_copy;
+            {
+                std::lock_guard<std::mutex> lk(req->mu);
+                spans_copy = req->exec_spans;
+            }
+            if (req->exec_vm || !spans_copy.empty()) {
+                char ebuf[16384];
+                int en = ps_exec_format_spans_json(
+                    spans_copy.empty() ? nullptr : spans_copy.data(),
+                    (int)spans_copy.size(), ebuf, sizeof(ebuf));
+                if (en > 0) {
+                    exec_spans_field = ",\"exec_spans\":";
+                    exec_spans_field.append(ebuf, (size_t)en);
+                }
+            }
+        }
+
         if (stream && client_ok) {
-            char endbuf[640];
+            rt->prom.inc_req(req->failed ? 2 : 0);
+            char endbuf[1024];
             snprintf(endbuf, sizeof(endbuf),
                 "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%lld,\"model\":\"%s\","
                 "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
-                "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu},"
-                "\"psionic_metrics\":{\"ttft_ms\":%.2f,\"prefill_tok_s\":%.1f,\"decode_tok_s\":%.1f,\"peak_batch\":%d,\"think_tokens\":%d,\"think_budget_triggered\":%s}}\n\n"
-                "data: [DONE]\n\n",
+                "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu,\"prompt_tokens_details\":{\"cached_tokens\":%d}},"
+                "\"psionic_metrics\":{\"ttft_ms\":%.2f,\"prefill_tok_s\":%.1f,\"decode_tok_s\":%.1f,\"peak_batch\":%d,\"think_tokens\":%d,\"think_budget_triggered\":%s,\"cached_tokens\":%d,\"prefix_cache_tier\":\"%s\",\"prefix_restore_ms\":%.3f,\"lora_id\":%d}",
                 req->req_id.c_str(), created, model_esc.c_str(), fin.c_str(),
-                req->prompt_ids.size(), out_tok_count, req->prompt_ids.size() + (size_t)out_tok_count,
+                req->prompt_ids.size(), out_tok_count, req->prompt_ids.size() + (size_t)out_tok_count, req->cached_tokens,
                 ttft_ms, pf_tps, dec_tps, req->peak_batch, req->think_tokens,
-                req->think_budget_triggered ? "true" : "false");
-            send_all(cfd, endbuf, strlen(endbuf));
+                req->think_budget_triggered ? "true" : "false",
+                req->cached_tokens, tier_str, req->prefix_restore_ms, req->lora_id);
+            std::string tail = std::string(endbuf) + exec_spans_field + "}\n\ndata: [DONE]\n\n";
+            send_all(cfd, tail.data(), tail.size());
         } else if (!stream && client_ok) {
             if (req->failed) {
+                rt->prom.inc_req(2);
                 send_http_json(cfd, 500, "Internal Server Error",
                     "{\"error\":{\"message\":\"" + json_escape(req->error_msg.c_str(), req->error_msg.size()) + "\"}}");
             } else {
+                rt->prom.inc_req(0);
                 std::string msg_json = "{\"role\":\"assistant\",\"content\":\"" +
                     json_escape(all_content.data(), all_content.size()) + "\"";
                 if (!all_reasoning.empty()) {
@@ -2764,17 +5061,18 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
                     msg_json += "]";
                 }
                 msg_json += "}";
-                char metrics_buf[640];
+                char metrics_buf[1024];
                 snprintf(metrics_buf, sizeof(metrics_buf),
-                    "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu},"
-                    "\"psionic_metrics\":{\"ttft_ms\":%.2f,\"prefill_tok_s\":%.1f,\"decode_tok_s\":%.1f,\"peak_batch\":%d,\"think_tokens\":%d,\"think_budget_triggered\":%s}}",
-                    req->prompt_ids.size(), out_tok_count, req->prompt_ids.size() + (size_t)out_tok_count,
+                    "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu,\"prompt_tokens_details\":{\"cached_tokens\":%d}},"
+                    "\"psionic_metrics\":{\"ttft_ms\":%.2f,\"prefill_tok_s\":%.1f,\"decode_tok_s\":%.1f,\"peak_batch\":%d,\"think_tokens\":%d,\"think_budget_triggered\":%s,\"cached_tokens\":%d,\"prefix_cache_tier\":\"%s\",\"prefix_restore_ms\":%.3f,\"lora_id\":%d}",
+                    req->prompt_ids.size(), out_tok_count, req->prompt_ids.size() + (size_t)out_tok_count, req->cached_tokens,
                     ttft_ms, pf_tps, dec_tps, req->peak_batch, req->think_tokens,
-                    req->think_budget_triggered ? "true" : "false");
+                    req->think_budget_triggered ? "true" : "false",
+                    req->cached_tokens, tier_str, req->prefix_restore_ms, req->lora_id);
                 std::string full_resp = "{\"id\":\"" + req->req_id +
                     "\",\"object\":\"chat.completion\",\"created\":" + std::to_string(created) +
                     ",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"message\":" +
-                    msg_json + ",\"finish_reason\":\"" + fin + "\"}]," + metrics_buf;
+                    msg_json + ",\"finish_reason\":\"" + fin + "\"}]," + metrics_buf + exec_spans_field + "}";
                 send_http_json(cfd, 200, "OK", full_resp);
             }
         }
@@ -2914,6 +5212,18 @@ static void print_usage() {
         "  --moe-dense-min-n N    Vectorized 3D MoE GEMM threshold N, 0=off (default: 24)\n"
         "  --tp-attn / --no-tp-attn TP=8 head-sharded GDN + QSA weights & state (default: on)\n"
         "  --kv-tile N            Online-softmax KV tile length, 0=full CTX (default: 512)\n"
+        "  --prefix-g1-slots N    On-device HBM G1 salted prefix ring slots, 0=off (default: 8)\n"
+        "  --prefix-g2-mb N       Host RAM G2 salted prefix LRU budget in MiB, 0=off (default: 131072)\n"
+        "  --prefix-ttl-sec N     Salted prefix snapshot TTL in seconds, 0=off (default: 0; 900 under --zdr)\n"
+        "  --zdr                  Zero-data-retention mode: enforce TTL + explicit_bzero on eviction/shutdown\n"
+        "  --lora-bank-k N        Dynamic per-slot LoRA cartridge bank size K_max (0=off, 2..16; default: 8)\n"
+        "  --lora-bank-rank N     Dynamic LoRA bank rank R (0=auto 32/64, 4..128; default: 0)\n"
+        "  --lora-cartridge N=P   Preload dynamic LoRA cartridge NAME=PATH into bank slot 1..K-1 (repeatable)\n"
+        "  --metrics-token TOK    Bearer token for non-loopback GET /metrics (or PSIONIC_METRICS_TOKEN)\n"
+        "  --supervisor-status P  Path to oa-tpu-mode-supervisor status JSON\n"
+        "  --enable-exec-vm       Enable OO-06 inline <exec_call> exec-vm-v1 deterministic decode loop\n"
+        "  --exec-vm-fuel-max N   Max exec-vm-v1 instruction fuel per call (default: 4096)\n"
+        "  --exec-modules-dir DIR Directory of Class-E exec-vm-v1 F64 safetensors modules\n"
         "  --tpu-hourly-usd F     TPU $/hr for bench cost table (default: 11.33)\n"
         "  --verify-parity        Run greedy parity check on 'The capital of France is'\n"
         "  --bench                Run B=1..max_slots throughput benchmark and exit\n"
@@ -2963,6 +5273,27 @@ static bool parse_serve_cli(int argc, char **argv, ServeCliConfig &cli, bool &sh
         else if (strcmp(argv[i], "--tp-attn") == 0) cli.tp_attn = true;
         else if (strcmp(argv[i], "--no-tp-attn") == 0) cli.tp_attn = false;
         else if (strcmp(argv[i], "--kv-tile") == 0) { const char *v = need("--kv-tile", ok); if (!ok) return false; cli.kv_tile = atoi(v); }
+        else if (strcmp(argv[i], "--prefix-g1-slots") == 0) { const char *v = need("--prefix-g1-slots", ok); if (!ok) return false; cli.prefix_g1_slots = atoi(v); }
+        else if (strcmp(argv[i], "--prefix-g2-mb") == 0) { const char *v = need("--prefix-g2-mb", ok); if (!ok) return false; cli.prefix_g2_mb = strtoll(v, nullptr, 10); }
+        else if (strcmp(argv[i], "--prefix-ttl-sec") == 0) { const char *v = need("--prefix-ttl-sec", ok); if (!ok) return false; cli.prefix_ttl_sec = atoi(v); }
+        else if (strcmp(argv[i], "--zdr") == 0) cli.zdr_mode = true;
+        else if (strcmp(argv[i], "--lora-bank-k") == 0) { const char *v = need("--lora-bank-k", ok); if (!ok) return false; cli.lora_bank_k = atoi(v); }
+        else if (strcmp(argv[i], "--lora-bank-rank") == 0) { const char *v = need("--lora-bank-rank", ok); if (!ok) return false; cli.lora_bank_rank = atoi(v); }
+        else if (strcmp(argv[i], "--lora-cartridge") == 0) {
+            const char *v = need("--lora-cartridge", ok); if (!ok) return false;
+            std::string s(v);
+            size_t eq = s.find('=');
+            if (eq == std::string::npos || eq == 0) {
+                fprintf(stderr, "invalid --lora-cartridge (expected NAME=PATH): %s\n", v);
+                return false;
+            }
+            cli.lora_cartridges.emplace_back(s.substr(0, eq), s.substr(eq + 1));
+        }
+        else if (strcmp(argv[i], "--metrics-token") == 0) { cli.metrics_token = need("--metrics-token", ok); if (!ok) return false; }
+        else if (strcmp(argv[i], "--supervisor-status") == 0) { cli.supervisor_status_json = need("--supervisor-status", ok); if (!ok) return false; }
+        else if (strcmp(argv[i], "--enable-exec-vm") == 0) cli.enable_exec_vm = true;
+        else if (strcmp(argv[i], "--exec-vm-fuel-max") == 0) { const char *v = need("--exec-vm-fuel-max", ok); if (!ok) return false; cli.exec_vm_fuel_max = atoi(v); }
+        else if (strcmp(argv[i], "--exec-modules-dir") == 0) { cli.exec_modules_dir = need("--exec-modules-dir", ok); if (!ok) return false; }
         else if (strcmp(argv[i], "--norm-add-one") == 0) { const char *v = need("--norm-add-one", ok); if (!ok) return false; cli.norm_add_one = atoi(v); }
         else if (strcmp(argv[i], "--tpu-hourly-usd") == 0) { const char *v = need("--tpu-hourly-usd", ok); if (!ok) return false; cli.tpu_hourly_usd = strtod(v, nullptr); }
         else if (strcmp(argv[i], "--verify-parity") == 0) cli.verify_parity = true;
@@ -2985,6 +5316,11 @@ int main(int argc, char **argv) {
     if (!parse_serve_cli(argc, argv, cli, show_help)) { print_usage(); return 1; }
     if (show_help) { print_usage(); return 0; }
     if (cli.model_dir.empty()) { print_usage(); return 1; }
+
+    if (cli.metrics_token.empty()) {
+        const char *env_tok = getenv("PSIONIC_METRICS_TOKEN");
+        if (env_tok && *env_tok) cli.metrics_token = env_tok;
+    }
 
     Qwen4TpuEngine eng;
     if (!eng.init(cli)) return 1;
@@ -3017,7 +5353,7 @@ int main(int argc, char **argv) {
 
     ServeRuntime rt;
     rt.start(&eng);
-    fprintf(stderr, "[q4-serve] Listening on http://%s:%d (GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/lora)\n",
+    fprintf(stderr, "[q4-serve] Listening on http://%s:%d (GET /health, GET /metrics, GET /v1/models, GET/POST /v1/lora/bank, POST /v1/chat/completions, POST /v1/lora)\n",
             cli.host.c_str(), cli.port);
     fflush(stderr);
 
@@ -3035,6 +5371,8 @@ int main(int argc, char **argv) {
 
     ::close(lfd);
     rt.stop();
+    /* Explicitly zero all G2 host-RAM prefix buffers before exit (--zdr hygiene) */
+    eng.prefix_pool.clear();
     if (g_shutdown.load()) {
         /* Fast exit on SIGTERM/SIGINT: OS kernel releases /dev/vfio fds immediately (<50ms)
            without blocking 10+ seconds in libtpu global C++ atexit destructors! */
