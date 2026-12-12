@@ -1450,3 +1450,435 @@ q4_dflash_marginal_k :: (k_max:int,slot_conf:[]f32,gamma:f64) -> int #export_c #
     #assert q4_dflash_marginal_k(4,hi8[0..<3],0.2)==4;
     #assert q4_dflash_marginal_k(4,hi8[..],-0.5)==4;
 }
+
+// ============================================================================
+// Warp-Ballot `T = 1..8` Target MoE `512`-Bit Expert Deduplication Oracle
+// (`16 x u32` active-expert bitmask + CSR token-gather / slot-scatter plan)
+// ============================================================================
+
+Q4_DFLASH_MOE_MAX_EXPERTS :: 512;
+Q4_DFLASH_MOE_MASK_WORDS :: 16;
+Q4_DFLASH_MOE_MAX_TOPK :: 8;
+Q4_DFLASH_MOE_MAX_SLOTS :: 64;
+Q4_DFLASH_MOE_MAX_REF_DIM :: 64;
+
+Q4DFlashMoeDedupPlan :: struct {
+    status:Q4DFlashStatus;
+    n_tokens:int;
+    top_k:int;
+    num_experts:int;
+    total_assignments:int;
+    unique_experts:int;
+    max_expert_fanout:int;
+    expert_mask:[16]u32;
+    unique_expert_ids:[64]s32;
+    expert_offsets:[65]s32;
+    expert_counts:[64]s32;
+    expert_tok_mask:[64]u8;
+    gather_tok:[64]s32;
+    scatter_slot:[64]s32;
+}
+
+q4_dflash_moe_dedup_512 :: (
+    n_tokens:int,
+    top_k:int,
+    num_experts:int,
+    route_ids:[]s32
+)->Q4DFlashMoeDedupPlan #export_c #effects(all) {
+    if n_tokens<1 || n_tokens>Q4_DFLASH_BLOCK_SIZE ||
+       top_k<1 || top_k>Q4_DFLASH_MOE_MAX_TOPK ||
+       num_experts<1 || num_experts>Q4_DFLASH_MOE_MAX_EXPERTS ||
+       top_k>num_experts {
+        return Q4DFlashMoeDedupPlan.{status=Q4DFlashStatus.shape};
+    }
+    total:=n_tokens*top_k;
+    if route_ids.count<total {
+        return Q4DFlashMoeDedupPlan.{status=Q4DFlashStatus.capacity};
+    }
+    res:=Q4DFlashMoeDedupPlan.{
+        status=Q4DFlashStatus.ok,
+        n_tokens=n_tokens,
+        top_k=top_k,
+        num_experts=num_experts,
+        total_assignments=total
+    };
+    for t:0..<n_tokens {
+        base:=t*top_k;
+        for k:0..<top_k {
+            eid:=int(route_ids[base+k]);
+            if eid<0 || eid>=num_experts {
+                return Q4DFlashMoeDedupPlan.{status=Q4DFlashStatus.token_range};
+            }
+            for p:0..<k {
+                if int(route_ids[base+p])==eid {
+                    return Q4DFlashMoeDedupPlan.{status=Q4DFlashStatus.shape};
+                }
+            }
+            w:=eid>>5;
+            bit:=cast(u32)(eid&31);
+            res.expert_mask[w]|=(cast(u32)1<<bit);
+        }
+    }
+    cursor:=0;
+    max_fo:=0; // mutant: equivalent (n_tokens >= 1 and top_k >= 1 guarantee at least one unique expert with cnt >= 1)
+    for w:0..<Q4_DFLASH_MOE_MASK_WORDS {
+        word:=res.expert_mask[w];
+        if word!=0 { // mutant: equivalent (when word == 0, inner 32-bit loop tests ((0 >> b) & 1) != 0 which is always false)
+            for b:0..<32 {
+                if ((word>>cast(u32)b)&1)!=0 {
+                    eid:=w*32+b;
+                    u:=res.unique_experts;
+                    res.unique_expert_ids[u]=cast(s32)eid;
+                    res.expert_offsets[u]=cast(s32)cursor;
+                    cnt:=0;
+                    tmask:u32=0;
+                    for t:0..<n_tokens {
+                        base:=t*top_k;
+                        for k:0..<top_k {
+                            if int(route_ids[base+k])==eid {
+                                res.gather_tok[cursor]=cast(s32)t;
+                                res.scatter_slot[cursor]=cast(s32)(base+k);
+                                cursor+=1;
+                                cnt+=1;
+                                tmask|=(cast(u32)1<<cast(u32)t);
+                                break; // mutant: equivalent (intra-token expert IDs are validated distinct above)
+                            }
+                        }
+                    }
+                    res.expert_counts[u]=cast(s32)cnt;
+                    res.expert_tok_mask[u]=cast,trunc(u8)tmask;
+                    if cnt>max_fo {max_fo=cnt;} // mutant: equivalent (when cnt == max_fo, assigning max_fo = cnt is a no-op)
+                    res.unique_experts=u+1;
+                }
+            }
+        }
+    }
+    res.expert_offsets[res.unique_experts]=cast(s32)cursor;
+    res.max_expert_fanout=max_fo;
+    return res;
+}
+
+q4_dflash_moe_sweep_undeduplicated_ref :: (
+    n_tokens:int,
+    top_k:int,
+    num_experts:int,
+    dim:int,
+    route_ids:[]s32,
+    route_wts:[]f32,
+    x_in:[]f32,
+    expert_w:[]f32,
+    y_out:[]f32
+)->Q4DFlashStatus #export_c #effects(all) {
+    if n_tokens<1 || n_tokens>Q4_DFLASH_BLOCK_SIZE ||
+       top_k<1 || top_k>Q4_DFLASH_MOE_MAX_TOPK ||
+       num_experts<1 || num_experts>Q4_DFLASH_MOE_MAX_EXPERTS ||
+       top_k>num_experts ||
+       dim<1 || dim>Q4_DFLASH_MOE_MAX_REF_DIM {
+        return Q4DFlashStatus.shape;
+    }
+    total:=n_tokens*top_k;
+    need_xy:=n_tokens*dim;
+    need_ew:=num_experts*dim;
+    if route_ids.count<total || route_wts.count<total ||
+       x_in.count<need_xy || expert_w.count<need_ew || y_out.count<need_xy {
+        return Q4DFlashStatus.capacity;
+    }
+    for i:0..<total {
+        eid:=int(route_ids[i]);
+        if eid<0 || eid>=num_experts {
+            return Q4DFlashStatus.token_range;
+        }
+        if !q4_df_f32_finite(route_wts[i]) {
+            return Q4DFlashStatus.number;
+        }
+    }
+    for t:0..<n_tokens {
+        base:=t*top_k;
+        for d:0..<dim {
+            xv:=x_in[t*dim+d];
+            if !q4_df_f32_finite(xv) {
+                return Q4DFlashStatus.number;
+            }
+            acc:f32=0.0f32;
+            for k:0..<top_k {
+                slot:=base+k;
+                eid:=int(route_ids[slot]);
+                wv:=expert_w[eid*dim+d];
+                if !q4_df_f32_finite(wv) {
+                    return Q4DFlashStatus.number;
+                }
+                acc+=route_wts[slot]*(wv*xv);
+            }
+            y_out[t*dim+d]=acc;
+        }
+    }
+    return Q4DFlashStatus.ok;
+}
+
+q4_dflash_moe_sweep_deduplicated_ref :: (
+    plan:Q4DFlashMoeDedupPlan,
+    dim:int,
+    route_wts:[]f32,
+    x_in:[]f32,
+    expert_w:[]f32,
+    y_out:[]f32
+)->Q4DFlashStatus #export_c #effects(all) {
+    if plan.status!=Q4DFlashStatus.ok ||
+       plan.n_tokens<1 || plan.n_tokens>Q4_DFLASH_BLOCK_SIZE ||
+       plan.top_k<1 || plan.top_k>Q4_DFLASH_MOE_MAX_TOPK ||
+       plan.num_experts<1 || plan.num_experts>Q4_DFLASH_MOE_MAX_EXPERTS ||
+       plan.total_assignments!=plan.n_tokens*plan.top_k ||
+       plan.unique_experts<1 || plan.unique_experts>plan.total_assignments ||
+       plan.unique_experts>plan.num_experts ||
+       dim<1 || dim>Q4_DFLASH_MOE_MAX_REF_DIM {
+        return Q4DFlashStatus.shape;
+    }
+    total:=plan.total_assignments;
+    need_xy:=plan.n_tokens*dim;
+    need_ew:=plan.num_experts*dim;
+    if route_wts.count<total || x_in.count<need_xy ||
+       expert_w.count<need_ew || y_out.count<need_xy {
+        return Q4DFlashStatus.capacity;
+    }
+    for i:0..<total {
+        if !q4_df_f32_finite(route_wts[i]) {
+            return Q4DFlashStatus.number;
+        }
+    }
+    for i:0..<need_xy {
+        if !q4_df_f32_finite(x_in[i]) {
+            return Q4DFlashStatus.number;
+        }
+    }
+    slot_out:[4096]f32;
+    w_cache:[64]f32;
+    for u:0..<plan.unique_experts {
+        eid:=int(plan.unique_expert_ids[u]);
+        if eid<0 || eid>=plan.num_experts {
+            return Q4DFlashStatus.token_range;
+        }
+        lo:=int(plan.expert_offsets[u]);
+        hi:=int(plan.expert_offsets[u+1]);
+        if lo<0 || hi<=lo || hi>total {
+            return Q4DFlashStatus.shape;
+        }
+        for d:0..<dim {
+            wv:=expert_w[eid*dim+d];
+            if !q4_df_f32_finite(wv) {
+                return Q4DFlashStatus.number;
+            }
+            w_cache[d]=wv;
+        }
+        for j:lo..<hi {
+            t:=int(plan.gather_tok[j]);
+            sc:=int(plan.scatter_slot[j]);
+            if t<0 || t>=plan.n_tokens || sc<0 || sc>=total {
+                return Q4DFlashStatus.shape;
+            }
+            for d:0..<dim {
+                slot_out[sc*dim+d]=w_cache[d]*x_in[t*dim+d];
+            }
+        }
+    }
+    for t:0..<plan.n_tokens {
+        base:=t*plan.top_k;
+        for d:0..<dim {
+            acc:f32=0.0f32;
+            for k:0..<plan.top_k {
+                slot:=base+k;
+                acc+=route_wts[slot]*slot_out[slot*dim+d];
+            }
+            y_out[t*dim+d]=acc;
+        }
+    }
+    return Q4DFlashStatus.ok;
+}
+
+#test "Warp-ballot 512-bit MoE expert deduplication oracle and bit-exact B=8 sweep parity" {
+    inf32:=1e38f32;inf32=inf32*100.0f32;
+    nan32:=inf32-inf32;
+
+    // Coding-like B=8, top_k=8 across 512 experts (word 0 bit 0, word 0 bit 31, word 1 bit 0, word 7 bit 31, word 8 bit 0, word 15 bit 31!):
+    // Experts {0, 31, 32, 255, 256, 511} are shared across multiple tokens; remaining slots vary -> 64 assignments collapse to 26 unique experts!
+    rids:=[64]s32.[
+        0,  31,  32, 255, 256, 511,  10,  20,
+        0,  31,  32, 255, 256, 511,  10,  21,
+        0,  31,  32, 255, 256, 511,  11,  22,
+        0,  31,  32, 255, 256, 511,  12,  23,
+        0,  31,  32, 255, 256, 511,  13,  24,
+        0,  31,  32, 255, 256, 511,  14,  25,
+        0,  31,  32, 255, 256, 511,  15,  26,
+        0,  31,  32, 255, 256, 511,  16,  27
+    ];
+    p:=q4_dflash_moe_dedup_512(8,8,512,rids[..]);
+    #assert p.status==Q4DFlashStatus.ok && p.n_tokens==8 && p.top_k==8 && p.num_experts==512;
+    #assert p.total_assignments==64 && p.unique_experts==21 && p.max_expert_fanout==8;
+    // Verify 512-bit mask word boundaries:
+    // word 0 has bits {0, 10..16, 20..27, 31}; word 1 has bit 0 (eid=32); word 7 has bit 31 (eid=255); word 8 has bit 0 (eid=256); word 15 has bit 31 (eid=511):
+    #assert (p.expert_mask[0]&1)==1 && ((p.expert_mask[0]>>31)&1)==1;
+    #assert p.expert_mask[1]==1;
+    #assert p.expert_mask[2]==0 && p.expert_mask[7]==0x80000000 && p.expert_mask[8]==1 && p.expert_mask[15]==0x80000000;
+    // First unique expert is 0 (fanout 8, tok_mask 0xff); second is 10 (fanout 2, tok_mask 0x03); last is 511 (fanout 8, tok_mask 0xff):
+    #assert p.unique_expert_ids[0]==0 && p.expert_counts[0]==8 && p.expert_tok_mask[0]==0xff && p.expert_offsets[0]==0 && p.expert_offsets[1]==8;
+    #assert p.unique_expert_ids[1]==10 && p.expert_counts[1]==2 && p.expert_tok_mask[1]==0x03 && p.gather_tok[8]==0 && p.gather_tok[9]==1;
+    #assert p.unique_expert_ids[2]==11 && p.expert_counts[2]==1 && p.expert_tok_mask[2]==0x04;
+    #assert p.scatter_slot[8]==6 && p.scatter_slot[9]==14;
+    #assert p.unique_expert_ids[20]==511 && p.expert_counts[20]==8 && p.expert_tok_mask[20]==0xff && p.expert_offsets[21]==64;
+
+    // Bit-exact B=8 sweep parity against un-deduplicated reference (dim = 4, 512 experts):
+    rwts:[64]f32;
+    for i:0..<64 {rwts[i]=0.0625f32*f32((i%7)+1);}
+    xin:[32]f32;
+    for i:0..<32 {xin[i]=0.125f32*f32(i-15);}
+    ew:[2048]f32;
+    for e:0..<512 {
+        for d:0..<4 {
+            ew[e*4+d]=0.03125f32*f32(((e*5+d*3)%19)-9);
+        }
+    }
+    y_ref:[32]f32;
+    y_ded:[32]f32;
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(8,8,512,4,rids[..],rwts[..],xin[..],ew[..],y_ref[..])==Q4DFlashStatus.ok;
+    #assert q4_dflash_moe_sweep_deduplicated_ref(p,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.ok;
+    for i:0..<32 {
+        #assert f32_bits(y_ded[i])==f32_bits(y_ref[i]);
+    }
+
+    // Minimal boundary (n_tokens=1, top_k=1, num_experts=1, dim=1) & dim=64 boundary:
+    r1:=[1]s32.[0];w1:=[1]f32.[1.5f32];x1:=[1]f32.[2.0f32];ew1:=[1]f32.[-3.0f32];y1r:[1]f32;y1d:[1]f32;
+    p1:=q4_dflash_moe_dedup_512(1,1,1,r1[..]);
+    #assert p1.status==Q4DFlashStatus.ok && p1.unique_experts==1 && p1.max_expert_fanout==1 && p1.expert_tok_mask[0]==1;
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(1,1,1,1,r1[..],w1[..],x1[..],ew1[..],y1r[..])==Q4DFlashStatus.ok;
+    #assert q4_dflash_moe_sweep_deduplicated_ref(p1,1,w1[..],x1[..],ew1[..],y1d[..])==Q4DFlashStatus.ok;
+    #assert y1d[0]==-9.0f32 && f32_bits(y1d[0])==f32_bits(y1r[0]);
+    x64:[64]f32;ew64:[64]f32;y64:[64]f32;
+    for i:0..<64 {x64[i]=1.0f32;ew64[i]=2.0f32;}
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(1,1,1,64,r1[..],w1[..],x64[..],ew64[..],y64[..])==Q4DFlashStatus.ok;
+    #assert q4_dflash_moe_sweep_deduplicated_ref(p1,64,w1[..],x64[..],ew64[..],y64[..])==Q4DFlashStatus.ok && y64[63]==3.0f32;
+
+    // Refusals for q4_dflash_moe_dedup_512:
+    #assert q4_dflash_moe_dedup_512(0,8,512,rids[..]).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_moe_dedup_512(9,8,512,rids[..]).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_moe_dedup_512(8,0,512,rids[..]).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_moe_dedup_512(8,9,512,rids[..]).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_moe_dedup_512(8,8,0,rids[..]).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_moe_dedup_512(8,8,513,rids[..]).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_moe_dedup_512(1,2,1,rids[..]).status==Q4DFlashStatus.shape;
+    #assert q4_dflash_moe_dedup_512(8,8,512,rids[0..<63]).status==Q4DFlashStatus.capacity;
+    rb:=rids;rb[0]=-1;
+    #assert q4_dflash_moe_dedup_512(8,8,512,rb[..]).status==Q4DFlashStatus.token_range;
+    rb=rids;rb[63]=512;
+    #assert q4_dflash_moe_dedup_512(8,8,512,rb[..]).status==Q4DFlashStatus.token_range;
+    rb=rids;rb[1]=0; // duplicate expert within token 0!
+    #assert q4_dflash_moe_dedup_512(8,8,512,rb[..]).status==Q4DFlashStatus.shape;
+
+    // Refusals for undeduplicated sweep:
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(0,8,512,4,rids[..],rwts[..],xin[..],ew[..],y_ref[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(9,8,512,4,rids[..],rwts[..],xin[..],ew[..],y_ref[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(8,0,512,4,rids[..],rwts[..],xin[..],ew[..],y_ref[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(8,9,512,4,rids[..],rwts[..],xin[..],ew[..],y_ref[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(8,8,0,4,rids[..],rwts[..],xin[..],ew[..],y_ref[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(8,8,513,4,rids[..],rwts[..],xin[..],ew[..],y_ref[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(1,2,1,1,r1[..],w1[..],x1[..],ew1[..],y1r[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(8,8,512,0,rids[..],rwts[..],xin[..],ew[..],y_ref[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(8,8,512,65,rids[..],rwts[..],xin[..],ew[..],y_ref[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(8,8,512,4,rids[0..<63],rwts[..],xin[..],ew[..],y_ref[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(8,8,512,4,rids[..],rwts[0..<63],xin[..],ew[..],y_ref[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(8,8,512,4,rids[..],rwts[..],xin[0..<31],ew[..],y_ref[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(8,8,512,4,rids[..],rwts[..],xin[..],ew[0..<2047],y_ref[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(8,8,512,4,rids[..],rwts[..],xin[..],ew[..],y_ref[0..<31])==Q4DFlashStatus.capacity;
+    rb=rids;rb[0]=-1;
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(8,8,512,4,rb[..],rwts[..],xin[..],ew[..],y_ref[..])==Q4DFlashStatus.token_range;
+    rb=rids;rb[0]=512;
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(8,8,512,4,rb[..],rwts[..],xin[..],ew[..],y_ref[..])==Q4DFlashStatus.token_range;
+    wb:=rwts;wb[0]=nan32;
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(8,8,512,4,rids[..],wb[..],xin[..],ew[..],y_ref[..])==Q4DFlashStatus.number;
+    xb:=xin;xb[0]=inf32;
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(8,8,512,4,rids[..],rwts[..],xb[..],ew[..],y_ref[..])==Q4DFlashStatus.number;
+    eb:=ew;eb[0]=nan32;
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(8,8,512,4,rids[..],rwts[..],xin[..],eb[..],y_ref[..])==Q4DFlashStatus.number;
+
+    // Refusals for deduplicated sweep (tampered plan fields & invalid buffers/numbers):
+    pb:=p;pb.status=Q4DFlashStatus.shape;
+    #assert q4_dflash_moe_sweep_deduplicated_ref(pb,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+    pb=p;pb.n_tokens=0;#assert q4_dflash_moe_sweep_deduplicated_ref(pb,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+    pb=p;pb.n_tokens=9;pb.total_assignments=72;#assert q4_dflash_moe_sweep_deduplicated_ref(pb,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+    pb=p;pb.top_k=0;#assert q4_dflash_moe_sweep_deduplicated_ref(pb,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+    pb=p;pb.top_k=9;pb.total_assignments=72;#assert q4_dflash_moe_sweep_deduplicated_ref(pb,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+    pb=p;pb.num_experts=0;#assert q4_dflash_moe_sweep_deduplicated_ref(pb,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+    pb=p;pb.num_experts=513;#assert q4_dflash_moe_sweep_deduplicated_ref(pb,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+    pb=p;pb.total_assignments=63;#assert q4_dflash_moe_sweep_deduplicated_ref(pb,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+    pb=p;pb.unique_experts=0;#assert q4_dflash_moe_sweep_deduplicated_ref(pb,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+    pb=p;pb.unique_experts=65;#assert q4_dflash_moe_sweep_deduplicated_ref(pb,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+    pb=p1;pb.num_experts=1;pb.n_tokens=2;pb.total_assignments=2;pb.unique_experts=2;
+    #assert q4_dflash_moe_sweep_deduplicated_ref(pb,1,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_moe_sweep_deduplicated_ref(p,0,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_moe_sweep_deduplicated_ref(p,65,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+    #assert q4_dflash_moe_sweep_deduplicated_ref(p,4,rwts[0..<63],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_moe_sweep_deduplicated_ref(p,4,rwts[..],xin[0..<31],ew[..],y_ded[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_moe_sweep_deduplicated_ref(p,4,rwts[..],xin[..],ew[0..<2047],y_ded[..])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_moe_sweep_deduplicated_ref(p,4,rwts[..],xin[..],ew[..],y_ded[0..<31])==Q4DFlashStatus.capacity;
+    #assert q4_dflash_moe_sweep_deduplicated_ref(p,4,wb[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.number;
+    #assert q4_dflash_moe_sweep_deduplicated_ref(p,4,rwts[..],xb[..],ew[..],y_ded[..])==Q4DFlashStatus.number;
+    #assert q4_dflash_moe_sweep_deduplicated_ref(p,4,rwts[..],xin[..],eb[..],y_ded[..])==Q4DFlashStatus.number;
+    pb=p;pb.unique_expert_ids[0]=-1;#assert q4_dflash_moe_sweep_deduplicated_ref(pb,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.token_range;
+    pb=p;pb.unique_expert_ids[0]=512;#assert q4_dflash_moe_sweep_deduplicated_ref(pb,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.token_range;
+    pb=p;pb.expert_offsets[0]=-1;#assert q4_dflash_moe_sweep_deduplicated_ref(pb,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+    pb=p;pb.expert_offsets[1]=0;pb.expert_offsets[0]=1;#assert q4_dflash_moe_sweep_deduplicated_ref(pb,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+    pb=p;pb.expert_offsets[1]=0;pb.expert_offsets[0]=0;#assert q4_dflash_moe_sweep_deduplicated_ref(pb,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+    pb=p;pb.expert_offsets[1]=65;#assert q4_dflash_moe_sweep_deduplicated_ref(pb,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+    pb=p;pb.gather_tok[0]=-1;#assert q4_dflash_moe_sweep_deduplicated_ref(pb,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+    pb=p;pb.gather_tok[0]=8;#assert q4_dflash_moe_sweep_deduplicated_ref(pb,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+    pb=p;pb.scatter_slot[0]=-1;#assert q4_dflash_moe_sweep_deduplicated_ref(pb,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+    pb=p;pb.scatter_slot[0]=64;#assert q4_dflash_moe_sweep_deduplicated_ref(pb,4,rwts[..],xin[..],ew[..],y_ded[..])==Q4DFlashStatus.shape;
+}
+
+#forall "512-bit MoE expert dedup satisfies unique <= min(E, B*K), bijection, and bit-exact sweep" nt:1..<9, stride:1..<5, offset:0..<4 {
+    num_e:=512;
+    tk:=4;
+    rids:[32]s32;
+    rwts:[32]f32;
+    xin:[16]f32;
+    ew:[1024]f32;
+    y_ref:[16]f32;
+    y_ded:[16]f32;
+    for t:0..<nt {
+        for k:0..<tk {
+            eid:=((t*stride+k*127+offset*31)%num_e);
+            rids[t*tk+k]=cast(s32)eid;
+            rwts[t*tk+k]=0.125f32*f32(k+1);
+        }
+        xin[t*2+0]=0.25f32*f32(t+1);
+        xin[t*2+1]=-0.5f32*f32(t+2);
+    }
+    for e:0..<num_e {
+        ew[e*2+0]=0.0625f32*f32((e%11)-5);
+        ew[e*2+1]=0.0625f32*f32(((e*3)%13)-6);
+    }
+    pl:=q4_dflash_moe_dedup_512(nt,tk,num_e,rids[0..<nt*tk]);
+    #assert pl.status==Q4DFlashStatus.ok;
+    cap_u:=ifx nt*tk<num_e then nt*tk else num_e;
+    #assert pl.unique_experts>=1 && pl.unique_experts<=cap_u;
+    #assert pl.expert_offsets[0]==0 && int(pl.expert_offsets[pl.unique_experts])==nt*tk;
+    #assert pl.max_expert_fanout>=1 && pl.max_expert_fanout<=nt;
+    seen:[32]u8;
+    for u:0..<pl.unique_experts {
+        if u>0 {#assert pl.unique_expert_ids[u]>pl.unique_expert_ids[u-1];}
+        eid:=int(pl.unique_expert_ids[u]);
+        #assert ((pl.expert_mask[eid>>5]>>cast(u32)(eid&31))&1)==1;
+        lo:=int(pl.expert_offsets[u]);
+        hi:=int(pl.expert_offsets[u+1]);
+        #assert hi-lo==int(pl.expert_counts[u]);
+        for j:lo..<hi {
+            sc:=int(pl.scatter_slot[j]);
+            gt:=int(pl.gather_tok[j]);
+            #assert sc/tk==gt && int(rids[sc])==eid && seen[sc]==0;
+            #assert ((cast(u32)pl.expert_tok_mask[u]>>cast(u32)gt)&1)==1;
+            seen[sc]=1;
+        }
+    }
+    for s:0..<nt*tk {#assert seen[s]==1;}
+    #assert q4_dflash_moe_sweep_undeduplicated_ref(nt,tk,num_e,2,rids[0..<nt*tk],rwts[0..<nt*tk],xin[0..<nt*2],ew[..],y_ref[0..<nt*2])==Q4DFlashStatus.ok;
+    #assert q4_dflash_moe_sweep_deduplicated_ref(pl,2,rwts[0..<nt*tk],xin[0..<nt*2],ew[..],y_ded[0..<nt*2])==Q4DFlashStatus.ok;
+    for i:0..<nt*2 {#assert f32_bits(y_ded[i])==f32_bits(y_ref[i]);}
+}
