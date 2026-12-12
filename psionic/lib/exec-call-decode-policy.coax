@@ -1,0 +1,889 @@
+// #authority In-Engine Deterministic `exec-vm-v1` `<exec_call>` Decode Policy & Ch 234 Span Commitments
+// (`psionic/lib/exec-call-decode-policy.coax`, OO-06 / OpenAgentsInc/psionic#1241).
+//
+// Reuses existing `exec-vm.coax` (`exec-vm-core.coax` + `trace-machine.coax`) and
+// `mesh/bep52-row-audit.coax` (`pa_compute_exec_span_digest` / `pa_verify_exec_span_digest`)
+// to enforce:
+//   1. Streaming UTF-8/BPE-boundary-safe tag scanner state machine:
+//      `normal -> in_think -> in_exec_call -> await_vm -> inject_result`
+//      with zero false triggers when `enable_exec_vm == false`.
+//   2. Per-call fuel/memory/payload/output caps and `max_calls_per_turn <= 8`.
+//   3. Deterministic trap & result XML formatting (`<exec_result status="trap:out_of_fuel" ...>`).
+//   4. Ch 234 `(start_tok, end_tok, loss_mask = 0, span_sha256, vm_commit_sha256)` span records
+//      with bit-exact `pa_verify_exec_span_digest` agreement and 1-bit tamper rejection.
+//   5. Bounded dense-weight `exec-vm-v1` program execution (`ec_execute_ch226_program`).
+#load "@coax/crypto/bytes.coax";
+#load "@coax/crypto/sha256.coax";
+#load "@coax/encoding/json.coax";
+#load "exec-vm.coax";
+#load "mesh/bep52-row-audit.coax";
+#authority;
+
+EC_MAX_CALLS_HARD       :: 8;
+EC_DEFAULT_FUEL_MAX     :: 4096;
+EC_HARD_FUEL_MAX        :: TM_STEPS_MAX;
+EC_DEFAULT_MEM_PAGES    :: 1;
+EC_HARD_MEM_PAGES       :: 16;
+EC_DEFAULT_CALL_BYTES   :: 4096;
+EC_HARD_CALL_BYTES      :: 16384;
+EC_DEFAULT_OUTPUT_BYTES :: 4096;
+EC_HARD_OUTPUT_BYTES    :: 16384;
+EC_MIN_BUF_BYTES        :: 16;
+
+EcScanState :: enum u8 {
+  normal;
+  in_think;
+  in_exec_call;
+  await_vm;
+  inject_result;
+}
+
+EcScanEvent :: enum u8 {
+  none;
+  entered_think;
+  exited_think;
+  exec_call_opened;
+  exec_call_ready;
+  call_overflow;
+  call_limit_hit;
+}
+
+EcTrapKind :: enum u8 {
+  ok;
+  disabled;
+  out_of_fuel;
+  mem_limit;
+  call_limit;
+  payload_limit;
+  output_limit;
+  stack_underflow;
+  stack_overflow;
+  arithmetic;
+  address;
+  branch;
+  bad_opcode;
+  fell;
+  malformed;
+  digest_mismatch;
+  unknown_module;
+  arity_mismatch;
+}
+
+EcPolicy :: struct {
+  enable_exec_vm: bool;
+  fuel_max: int;
+  mem_pages_max: int;
+  max_calls_per_turn: int;
+  max_call_bytes: int;
+  max_output_bytes: int;
+}
+
+EcScanner :: struct {
+  state: EcScanState;
+  in_think: bool;
+  calls_used: int;
+  open_match: int;
+  close_match: int;
+  think_open_match: int;
+  think_close_match: int;
+  payload_len: int;
+  payload_overflow: bool;
+  open_tag_closed: bool;
+}
+
+EcSpanRecord :: struct {
+  valid: bool;
+  call_index: int;
+  start_tok: int;
+  end_tok: int;
+  loss_mask: int;
+  exit_code: int;
+  fuel_used: int;
+  trap: EcTrapKind;
+  core_module_sha32: [32] u8;
+  span_sha256: [32] u8;
+  vm_commit_sha256: [32] u8;
+}
+
+EcVmExecOutcome :: struct {
+  trap: EcTrapKind;
+  exit_code: int;
+  fuel_used: int;
+  n_outputs: int;
+  trace_digest: [32] u8;
+}
+
+// ---------------------------------------------------------------------------
+// Checks first (#forall + #test)
+// ---------------------------------------------------------------------------
+
+#forall "exec-call-policy: streaming scanner is invariant across every 1..N byte BPE split point" split:1..<78 {
+  pol := ec_default_policy(true);
+  full := "<think>plan<exec_call mod=\"add\">[12,30]</exec_call>tail</think>done";
+  buf: [78] u8;
+  for i: 0..<full.count { buf[i] = full[i]; }
+  n := full.count;
+  cut := ifx split < n then split else n - 1;
+
+  sc: [1] EcScanner;
+  sc[0] = ec_scanner_init();
+  pay: [128] u8;
+
+  ev1 := ec_scanner_feed_bytes(sc[..], pol, buf[0..<cut], pay[..]);
+  ev2 := EcScanEvent.none;
+  if sc[0].state != EcScanState.await_vm {
+    ev2 = ec_scanner_feed_bytes(sc[..], pol, buf[cut..<n], pay[..]);
+  }
+  #assert sc[0].state == EcScanState.await_vm;
+  #assert sc[0].in_think;
+  #assert ev1 == EcScanEvent.exec_call_ready || ev2 == EcScanEvent.exec_call_ready;
+  want := "<exec_call mod=\"add\">[12,30]</exec_call>";
+  #assert sc[0].payload_len == want.count;
+  for i: 0..<want.count { #assert pay[i] == want[i]; }
+
+  // Transition await_vm -> inject_result -> in_think, verifying all counters reset cleanly
+  #assert ec_scanner_begin_inject(sc[..]) && sc[0].state == EcScanState.inject_result;
+  #assert ec_scanner_finish_inject(sc[..]) && sc[0].state == EcScanState.in_think && sc[0].calls_used == 1;
+  #assert sc[0].open_match == 0 && sc[0].close_match == 0 && sc[0].think_open_match == 0 && sc[0].think_close_match == 0;
+  #assert sc[0].payload_len == 0 && !sc[0].payload_overflow && !sc[0].open_tag_closed;
+}
+
+#test "exec-call-policy: policy bounds, admission boundaries, and trap/status mapping" {
+  p := ec_default_policy(true);
+  #assert p.enable_exec_vm && ec_policy_valid(p);
+  #assert p.fuel_max == EC_DEFAULT_FUEL_MAX && p.mem_pages_max == EC_DEFAULT_MEM_PAGES;
+  #assert p.max_calls_per_turn == EC_MAX_CALLS_HARD;
+  #assert p.max_call_bytes == EC_DEFAULT_CALL_BYTES && p.max_output_bytes == EC_DEFAULT_OUTPUT_BYTES;
+
+  // Direct ec_advance_tag KMP failure boundary checks
+  #assert ec_advance_tag(0, "<think>", '<') == 1;
+  #assert ec_advance_tag(0, "<think>", 't') == 0;
+  #assert ec_advance_tag(1, "<think>", 't') == 2;
+  #assert ec_advance_tag(1, "<think>", '<') == 1;
+  #assert ec_advance_tag(1, "<think>", 'x') == 0;
+  #assert ec_advance_tag(7, "<think>", 'x') == 0;
+  #assert ec_advance_tag(7, "<think>", '<') == 1;
+
+  // Every policy boundary (min, max, min-1, max+1)
+  b := p; b.fuel_max = 0; #assert !ec_policy_valid(b);
+  b = p; b.fuel_max = 1; #assert ec_policy_valid(b);
+  b = p; b.fuel_max = EC_HARD_FUEL_MAX; #assert ec_policy_valid(b);
+  b = p; b.fuel_max = EC_HARD_FUEL_MAX + 1; #assert !ec_policy_valid(b);
+
+  b = p; b.mem_pages_max = 0; #assert !ec_policy_valid(b);
+  b = p; b.mem_pages_max = 1; #assert ec_policy_valid(b);
+  b = p; b.mem_pages_max = EC_HARD_MEM_PAGES; #assert ec_policy_valid(b);
+  b = p; b.mem_pages_max = EC_HARD_MEM_PAGES + 1; #assert !ec_policy_valid(b);
+
+  b = p; b.max_calls_per_turn = 0; #assert !ec_policy_valid(b);
+  b = p; b.max_calls_per_turn = 1; #assert ec_policy_valid(b);
+  b = p; b.max_calls_per_turn = EC_MAX_CALLS_HARD; #assert ec_policy_valid(b);
+  b = p; b.max_calls_per_turn = EC_MAX_CALLS_HARD + 1; #assert !ec_policy_valid(b);
+
+  b = p; b.max_call_bytes = EC_MIN_BUF_BYTES - 1; #assert !ec_policy_valid(b);
+  b = p; b.max_call_bytes = EC_MIN_BUF_BYTES; #assert ec_policy_valid(b);
+  b = p; b.max_call_bytes = EC_HARD_CALL_BYTES; #assert ec_policy_valid(b);
+  b = p; b.max_call_bytes = EC_HARD_CALL_BYTES + 1; #assert !ec_policy_valid(b);
+
+  b = p; b.max_output_bytes = EC_MIN_BUF_BYTES - 1; #assert !ec_policy_valid(b);
+  b = p; b.max_output_bytes = EC_MIN_BUF_BYTES; #assert ec_policy_valid(b);
+  b = p; b.max_output_bytes = EC_HARD_OUTPUT_BYTES; #assert ec_policy_valid(b);
+  b = p; b.max_output_bytes = EC_HARD_OUTPUT_BYTES + 1; #assert !ec_policy_valid(b);
+
+  // Admission rules
+  p_off := ec_default_policy(false);
+  #assert ec_admit_call(p_off, 0, 32, 64, 1) == EcTrapKind.disabled;
+  b = p; b.fuel_max = 0;
+  #assert ec_admit_call(b, 0, 32, 64, 1) == EcTrapKind.disabled;
+  #assert ec_admit_call(p, 0, 1, 1, 1) == EcTrapKind.ok;
+  #assert ec_admit_call(p, 7, p.max_call_bytes, p.fuel_max, p.mem_pages_max) == EcTrapKind.ok;
+  #assert ec_admit_call(p, -1, 32, 64, 1) == EcTrapKind.call_limit;
+  #assert ec_admit_call(p, 8, 32, 64, 1) == EcTrapKind.call_limit;
+  #assert ec_admit_call(p, 0, 0, 64, 1) == EcTrapKind.payload_limit;
+  #assert ec_admit_call(p, 0, p.max_call_bytes + 1, 64, 1) == EcTrapKind.payload_limit;
+  #assert ec_admit_call(p, 0, 32, 0, 1) == EcTrapKind.out_of_fuel;
+  #assert ec_admit_call(p, 0, 32, p.fuel_max + 1, 1) == EcTrapKind.out_of_fuel;
+  #assert ec_admit_call(p, 0, 32, 64, 0) == EcTrapKind.mem_limit;
+  #assert ec_admit_call(p, 0, 32, 64, p.mem_pages_max + 1) == EcTrapKind.mem_limit;
+
+  // Complete TmStatus -> EcTrapKind mapping & exit codes
+  #assert ec_tm_status_to_trap(TmStatus.ok) == EcTrapKind.ok;
+  #assert ec_tm_status_to_trap(TmStatus.budget) == EcTrapKind.out_of_fuel;
+  #assert ec_tm_status_to_trap(TmStatus.underflow) == EcTrapKind.stack_underflow;
+  #assert ec_tm_status_to_trap(TmStatus.overflow) == EcTrapKind.stack_overflow;
+  #assert ec_tm_status_to_trap(TmStatus.arithmetic) == EcTrapKind.arithmetic;
+  #assert ec_tm_status_to_trap(TmStatus.address) == EcTrapKind.address;
+  #assert ec_tm_status_to_trap(TmStatus.branch) == EcTrapKind.branch;
+  #assert ec_tm_status_to_trap(TmStatus.code) == EcTrapKind.bad_opcode;
+  #assert ec_tm_status_to_trap(TmStatus.fell) == EcTrapKind.fell;
+  #assert ec_tm_status_to_trap(TmStatus.capacity) == EcTrapKind.output_limit;
+  #assert ec_tm_status_to_trap(TmStatus.digest) == EcTrapKind.digest_mismatch;
+  #assert ec_tm_status_to_trap(TmStatus.shape) == EcTrapKind.malformed;
+  #assert ec_trap_exit_code(EcTrapKind.ok) == 0;
+  #assert ec_trap_exit_code(EcTrapKind.out_of_fuel) == cast(int) EcTrapKind.out_of_fuel;
+}
+
+#test "exec-call-policy: scanner disabled mode, false tags, nested think, overflow, and call limit" {
+  // 1. Disabled mode NEVER triggers on <exec_call>, even with valid XML; think counters reset to 0
+  pol_off := ec_default_policy(false);
+  sc: [1] EcScanner;
+  sc[0] = ec_scanner_init();
+  pay: [128] u8;
+  s_dis := "<think>hi</think><exec_call>[1]</exec_call>";
+  b_dis: [64] u8;
+  for i: 0..<s_dis.count { b_dis[i] = s_dis[i]; }
+  #assert ec_scanner_feed_bytes(sc[..], pol_off, b_dis[0..<7], pay[..]) == EcScanEvent.entered_think;
+  #assert sc[0].state == EcScanState.in_think && sc[0].think_open_match == 0 && sc[0].think_close_match == 0;
+  #assert ec_scanner_feed_bytes(sc[..], pol_off, b_dis[7..<s_dis.count], pay[..]) == EcScanEvent.exited_think;
+  #assert sc[0].state == EcScanState.normal && !sc[0].in_think && sc[0].calls_used == 0;
+  #assert sc[0].think_open_match == 0 && sc[0].think_close_match == 0;
+
+  // 2. False-prefix tags (<exec_caller>, <exec_call<exec_call>, <<<think>, </exec_callx>)
+  pol := ec_default_policy(true);
+  sc[0] = ec_scanner_init();
+  s_fp := "<<<think>text <exec_caller>x</think><exec_call<exec_call>a</exec_callx>b</exec_call>";
+  b_fp: [128] u8;
+  for i: 0..<s_fp.count { b_fp[i] = s_fp[i]; }
+  ev_fp := ec_scanner_feed_bytes(sc[..], pol, b_fp[0..<s_fp.count], pay[..]);
+  #assert ev_fp == EcScanEvent.exec_call_ready;
+  #assert sc[0].state == EcScanState.await_vm && !sc[0].in_think && sc[0].open_match == 0 && sc[0].close_match == 0;
+  want_fp := "<exec_call>a</exec_callx>b</exec_call>";
+  #assert sc[0].payload_len == want_fp.count;
+  for i: 0..<want_fp.count { #assert pay[i] == want_fp[i]; }
+
+  // Feed <think> and </think> in BOTH await_vm and inject_result -> must stay unchanged and return none!
+  s_tclose := "<think></think>";
+  b_tc: [16] u8;
+  for i: 0..<s_tclose.count { b_tc[i] = s_tclose[i]; }
+  #assert ec_scanner_feed_bytes(sc[..], pol, b_tc[0..<s_tclose.count], pay[..]) == EcScanEvent.none;
+  #assert sc[0].state == EcScanState.await_vm;
+  #assert !ec_scanner_finish_inject(sc[..]);
+  #assert ec_scanner_begin_inject(sc[..]);
+  #assert !ec_scanner_begin_inject(sc[..]);
+  #assert ec_scanner_feed_bytes(sc[..], pol, b_tc[0..<s_tclose.count], pay[..]) == EcScanEvent.none;
+  #assert sc[0].state == EcScanState.inject_result;
+  // Dirty counters before finish_inject to prove finish_inject zeroes every single field
+  sc[0].open_match = 3;
+  sc[0].close_match = 4;
+  sc[0].think_open_match = 2;
+  sc[0].think_close_match = 2;
+  sc[0].payload_len = 9;
+  sc[0].payload_overflow = true;
+  sc[0].open_tag_closed = true;
+  #assert ec_scanner_finish_inject(sc[..]);
+  #assert sc[0].state == EcScanState.normal && sc[0].calls_used == 1;
+  #assert sc[0].open_match == 0 && sc[0].close_match == 0 && sc[0].think_open_match == 0 && sc[0].think_close_match == 0;
+  #assert sc[0].payload_len == 0 && !sc[0].payload_overflow && !sc[0].open_tag_closed;
+  #assert !ec_scanner_begin_inject(sc[..]);
+  #assert !ec_scanner_finish_inject(sc[..]);
+
+  // Empty scanner slice fails closed cleanly
+  #assert ec_scanner_feed_bytes(sc[0..<0], pol, b_fp[0..<4], pay[..]) == EcScanEvent.none;
+  #assert !ec_scanner_begin_inject(sc[0..<0]);
+  #assert !ec_scanner_finish_inject(sc[0..<0]);
+
+  // 3. Attribute separators (\t, \n, \r, ' ', '>') and exact open_tag_closed transition
+  seps := [5] u8.['>', ' ', '\t', '\n', '\r'];
+  for si: 0..<5 {
+    sc[0] = ec_scanner_init();
+    hdr_s := "<exec_call";
+    msg: [32] u8;
+    for i: 0..<10 { msg[i] = hdr_s[i]; }
+    msg[10] = seps[si];
+    ev_o := ec_scanner_feed_bytes(sc[..], pol, msg[0..<11], pay[..]);
+    #assert ev_o == EcScanEvent.exec_call_opened && sc[0].state == EcScanState.in_exec_call;
+    #assert sc[0].open_match == 0 && sc[0].close_match == 0 && sc[0].payload_len == 11 && !sc[0].payload_overflow;
+    if seps[si] == '>' {
+      #assert sc[0].open_tag_closed;
+      tail0 := "x</exec_call>";
+      for i: 0..<tail0.count { msg[i] = tail0[i]; }
+      #assert ec_scanner_feed_bytes(sc[..], pol, msg[0..<tail0.count], pay[..]) == EcScanEvent.exec_call_ready;
+    } else {
+      #assert !sc[0].open_tag_closed;
+      // Feed attribute name without '>' -> open_tag_closed stays false!
+      attr_s := "a=\"1\"";
+      for i: 0..<attr_s.count { msg[i] = attr_s[i]; }
+      #assert ec_scanner_feed_bytes(sc[..], pol, msg[0..<attr_s.count], pay[..]) == EcScanEvent.none;
+      #assert !sc[0].open_tag_closed;
+      // Feed '>' -> open_tag_closed becomes true!
+      gt_b := [1] u8.['>'];
+      #assert ec_scanner_feed_bytes(sc[..], pol, gt_b[..], pay[..]) == EcScanEvent.none;
+      #assert sc[0].open_tag_closed;
+      tail1 := "x</exec_call>";
+      for i: 0..<tail1.count { msg[i] = tail1[i]; }
+      #assert ec_scanner_feed_bytes(sc[..], pol, msg[0..<tail1.count], pay[..]) == EcScanEvent.exec_call_ready;
+    }
+  }
+
+  // 4. Payload overflow boundaries: tiny buf (5 bytes < 10-byte open_tag), exact 10-byte buf (overflows on sep),
+  //    exact 11-byte buf (fits open_tag+sep, overflows on body), and policy max_call_bytes < payload_buf.count
+  s_ov := "<exec_call>0123456789abcdef</exec_call>";
+  b_ov: [48] u8;
+  for i: 0..<s_ov.count { b_ov[i] = s_ov[i]; }
+  sc[0] = ec_scanner_init();
+  #assert ec_scanner_feed_bytes(sc[..], pol, b_ov[0..<11], pay[0..<5]) == EcScanEvent.exec_call_opened;
+  #assert sc[0].payload_len == 5 && sc[0].payload_overflow;
+  #assert ec_scanner_feed_bytes(sc[..], pol, b_ov[11..<s_ov.count], pay[0..<5]) == EcScanEvent.call_overflow;
+
+  sc[0] = ec_scanner_init();
+  #assert ec_scanner_feed_bytes(sc[..], pol, b_ov[0..<11], pay[0..<10]) == EcScanEvent.exec_call_opened;
+  #assert sc[0].payload_len == 10 && sc[0].payload_overflow;
+
+  sc[0] = ec_scanner_init();
+  #assert ec_scanner_feed_bytes(sc[..], pol, b_ov[0..<11], pay[0..<11]) == EcScanEvent.exec_call_opened;
+  #assert sc[0].payload_len == 11 && !sc[0].payload_overflow;
+  #assert ec_scanner_feed_bytes(sc[..], pol, b_ov[11..<s_ov.count], pay[0..<11]) == EcScanEvent.call_overflow;
+
+  pol_small := pol;
+  pol_small.max_call_bytes = 24;
+  sc[0] = ec_scanner_init();
+  #assert ec_scanner_feed_bytes(sc[..], pol_small, b_ov[0..<s_ov.count], pay[..]) == EcScanEvent.call_overflow;
+  #assert sc[0].payload_len == 24 && sc[0].payload_overflow;
+
+  // 5. Dirty state before opening <exec_call> (without finish_inject) verifies open clears payload_len/overflow/close_match
+  sc[0] = ec_scanner_init();
+  sc[0].payload_len = 5;
+  sc[0].payload_overflow = true;
+  sc[0].close_match = 7; // prefix "</exec_" length: "call>" right after '>' must NOT close early!
+  s_ok := "<exec_call>call></exec_call>";
+  b_ok: [32] u8;
+  for i: 0..<s_ok.count { b_ok[i] = s_ok[i]; }
+  #assert ec_scanner_feed_bytes(sc[..], pol, b_ok[0..<16], pay[..]) == EcScanEvent.exec_call_opened;
+  #assert sc[0].state == EcScanState.in_exec_call;
+  #assert ec_scanner_feed_bytes(sc[..], pol, b_ok[16..<s_ok.count], pay[..]) == EcScanEvent.exec_call_ready;
+  #assert sc[0].payload_len == s_ok.count && !sc[0].payload_overflow;
+
+  // 6. max_calls_per_turn enforcement (1 allowed, 2nd triggers call_limit_hit)
+  pol_1 := pol;
+  pol_1.max_calls_per_turn = 1;
+  sc[0] = ec_scanner_init();
+  #assert ec_scanner_feed_bytes(sc[..], pol_1, b_ok[0..<s_ok.count], pay[..]) == EcScanEvent.exec_call_ready;
+  #assert ec_scanner_begin_inject(sc[..]) && ec_scanner_finish_inject(sc[..]);
+  #assert sc[0].calls_used == 1;
+  #assert ec_scanner_feed_bytes(sc[..], pol_1, b_ok[0..<s_ok.count], pay[..]) == EcScanEvent.call_limit_hit;
+  #assert sc[0].state == EcScanState.await_vm;
+
+  // 7. Partial <exec_call followed by non-delim non-'<' resets open_match to 0 (and not 1, so "exec_call>" doesn't open!)
+  sc[0] = ec_scanner_init();
+  s_no := "<exec_callxexec_call>1</exec_call>";
+  b_no: [40] u8;
+  for i: 0..<s_no.count { b_no[i] = s_no[i]; }
+  #assert ec_scanner_feed_bytes(sc[..], pol, b_no[0..<s_no.count], pay[..]) == EcScanEvent.none;
+  #assert sc[0].state == EcScanState.normal;
+
+  // Invalid policy refuses to trigger exec_call
+  pol_bad := pol; pol_bad.fuel_max = 0;
+  sc[0] = ec_scanner_init();
+  #assert ec_scanner_feed_bytes(sc[..], pol_bad, b_ok[0..<s_ok.count], pay[..]) == EcScanEvent.none;
+  #assert sc[0].state == EcScanState.normal;
+}
+
+#test "exec-call-policy: deterministic result/trap formatting and Ch 234 span digest agreement with pa_verify_exec_span_digest" {
+  // Format ok result (including fuel_used == 0 boundary!)
+  out_buf: [256] u8;
+  stdout_b := [2] u8.['4', '2'];
+  n_ok := ec_format_result_tag(EcTrapKind.ok, stdout_b[..], 7, 0, out_buf[..]);
+  want_ok := "<exec_result status=\"ok\" fuel=\"7\" exit_code=\"0\">42</exec_result>";
+  #assert n_ok == want_ok.count;
+  for i: 0..<want_ok.count { #assert out_buf[i] == want_ok[i]; }
+
+  n_z := ec_format_result_tag(EcTrapKind.ok, stdout_b[..], 0, 0, out_buf[..]);
+  #assert n_z == want_ok.count;
+
+  // Format trap:out_of_fuel
+  empty_u8: [1] u8;
+  n_oof := ec_format_result_tag(EcTrapKind.out_of_fuel, empty_u8[0..<0], 64, 2, out_buf[..]);
+  want_oof := "<exec_result status=\"trap:out_of_fuel\" fuel=\"64\" exit_code=\"2\"></exec_result>";
+  #assert n_oof == want_oof.count;
+  for i: 0..<want_oof.count { #assert out_buf[i] == want_oof[i]; }
+
+  // Cover all trap names + every buffer capacity & negative argument refusal
+  #assert ec_trap_label(EcTrapKind.ok) == "ok";
+  #assert ec_trap_label(EcTrapKind.disabled) == "trap:disabled";
+  #assert ec_trap_label(EcTrapKind.out_of_fuel) == "trap:out_of_fuel";
+  #assert ec_trap_label(EcTrapKind.mem_limit) == "trap:mem_limit";
+  #assert ec_trap_label(EcTrapKind.call_limit) == "trap:call_limit";
+  #assert ec_trap_label(EcTrapKind.payload_limit) == "trap:payload_limit";
+  #assert ec_trap_label(EcTrapKind.output_limit) == "trap:output_limit";
+  #assert ec_trap_label(EcTrapKind.stack_underflow) == "trap:stack_underflow";
+  #assert ec_trap_label(EcTrapKind.stack_overflow) == "trap:stack_overflow";
+  #assert ec_trap_label(EcTrapKind.arithmetic) == "trap:arithmetic";
+  #assert ec_trap_label(EcTrapKind.address) == "trap:address";
+  #assert ec_trap_label(EcTrapKind.branch) == "trap:branch";
+  #assert ec_trap_label(EcTrapKind.bad_opcode) == "trap:bad_opcode";
+  #assert ec_trap_label(EcTrapKind.fell) == "trap:fell";
+  #assert ec_trap_label(EcTrapKind.malformed) == "trap:malformed";
+  #assert ec_trap_label(EcTrapKind.digest_mismatch) == "trap:digest_mismatch";
+  #assert ec_trap_label(EcTrapKind.unknown_module) == "trap:unknown_module";
+  #assert ec_trap_label(EcTrapKind.arity_mismatch) == "trap:arity_mismatch";
+
+  // Buffer overflow at header stage (< 49 bytes), stdout stage (exact at+1 < at+2), and closing tag stage
+  #assert ec_format_result_tag(EcTrapKind.ok, stdout_b[..], 7, 0, out_buf[0..<10]) == -1;
+  #assert ec_format_result_tag(EcTrapKind.ok, stdout_b[..], 7, 0, out_buf[0..<49]) == -1;
+  #assert ec_format_result_tag(EcTrapKind.ok, stdout_b[..], 7, 0, out_buf[0..<50]) == -1;
+  #assert ec_format_result_tag(EcTrapKind.ok, stdout_b[..], 7, 0, out_buf[0..<want_ok.count - 1]) == -1;
+  #assert ec_format_result_tag(EcTrapKind.ok, stdout_b[..], 7, 0, out_buf[0..<want_ok.count]) == want_ok.count;
+  #assert ec_format_result_tag(EcTrapKind.ok, stdout_b[..], -1, 0, out_buf[..]) == -1;
+  #assert ec_format_result_tag(EcTrapKind.ok, stdout_b[..], 0, -1, out_buf[..]) == -1;
+
+  // Exact vm_commit_sha256 KAT with NON-ZERO exit_code=2 and 1-byte slices + empty slices
+  bc := [4] u8.[0x01, 0x02, 0x03, 0x04];
+  si := [2] u8.[0x31, 0x32];
+  so := [2] u8.['4', '2'];
+  vm_dig: [32] u8;
+  #assert ec_compute_vm_commit_digest(bc[..], si[..], so[..], 2, 7, vm_dig[..]);
+
+  cat: [20] u8;
+  for i: 0..<4 { cat[i] = bc[i]; }
+  for i: 0..<2 { cat[4 + i] = si[i]; }
+  for i: 0..<2 { cat[6 + i] = so[i]; }
+  _ = cb_store_le32(cat[..], 8, 2);
+  _ = cb_store_le64(cat[..], 12, 7);
+  want_vm: [32] u8;
+  #assert sha256_hash_checked(cat[..], want_vm[..], false) == SHA_OK;
+  #assert cb_ct_equal(vm_dig[..], want_vm[..]) == CB_MAX64;
+
+  // Empty & 1-byte slice boundaries for vm_commit_sha256
+  vm_e: [32] u8;
+  #assert ec_compute_vm_commit_digest(bc[0..<0], si[0..<0], so[0..<0], 0, 0, vm_e[..]);
+  vm_1: [32] u8;
+  #assert ec_compute_vm_commit_digest(bc[0..<1], si[0..<1], so[0..<1], 0, 0, vm_1[..]);
+  #assert cb_ct_equal(vm_e[..], vm_1[..]) == 0;
+  // Refusals on bad digest length or negative fuel
+  #assert !ec_compute_vm_commit_digest(bc[..], si[..], so[..], 0, 7, vm_dig[0..<31]);
+  #assert !ec_compute_vm_commit_digest(bc[..], si[..], so[..], 0, -1, vm_dig[..]);
+
+  // Ch 234 Span Record + exact pa_verify_exec_span_digest agreement (non-zero call_index & trap!)
+  core_sha: [32] u8;
+  #assert sha256_hash_checked(bc[..], core_sha[..], false) == SHA_OK;
+  call_s := "<exec_call mod=\"add\">[12,30]</exec_call>";
+  call_b: [41] u8;
+  for i: 0..<call_s.count { call_b[i] = call_s[i]; }
+  rep_b := out_buf[0..<n_oof];
+  #assert ec_format_result_tag(EcTrapKind.out_of_fuel, empty_u8[0..<0], 64, 2, out_buf[..]) == n_oof;
+
+  rec := ec_build_span_record(3, 10, 22, core_sha[..], bc[..], si[..], call_b[..], so[..], rep_b, EcTrapKind.out_of_fuel, 7);
+  #assert rec.valid && rec.call_index == 3 && rec.start_tok == 10 && rec.end_tok == 22;
+  #assert rec.loss_mask == 0 && rec.exit_code == 2 && rec.fuel_used == 7 && rec.trap == EcTrapKind.out_of_fuel;
+  #assert cb_ct_equal(rec.vm_commit_sha256[..], want_vm[..]) == CB_MAX64;
+  #assert ec_verify_span_record(rec, call_b[..], rep_b) == B52_VERDICT_PASS;
+  #assert pa_verify_exec_span_digest(rec.core_module_sha32[..], call_b[..], rep_b, rec.span_sha256[..]) == B52_VERDICT_PASS;
+
+  // 1-bit tamper in span_sha256, core_module_sha32, call_payload, replay_output, or loss_mask != 0 -> STRIKE!
+  bad_rec := rec; bad_rec.span_sha256[0] ^= 1;
+  #assert ec_verify_span_record(bad_rec, call_b[..], rep_b) == B52_VERDICT_STRIKE;
+  bad_rec = rec; bad_rec.core_module_sha32[31] ^= 1;
+  #assert ec_verify_span_record(bad_rec, call_b[..], rep_b) == B52_VERDICT_STRIKE;
+  bad_rec = rec; bad_rec.loss_mask = 1;
+  #assert ec_verify_span_record(bad_rec, call_b[..], rep_b) == B52_VERDICT_STRIKE;
+  bad_rec = rec; bad_rec.valid = false;
+  #assert ec_verify_span_record(bad_rec, call_b[..], rep_b) == B52_VERDICT_STRIKE;
+  bad_rec = rec; bad_rec.start_tok = -1;
+  #assert ec_verify_span_record(bad_rec, call_b[..], rep_b) == B52_VERDICT_STRIKE;
+  bad_rec = rec; bad_rec.end_tok = 10;
+  #assert ec_verify_span_record(bad_rec, call_b[..], rep_b) == B52_VERDICT_STRIKE;
+  bad_call := call_b; bad_call[5] ^= 1;
+  #assert ec_verify_span_record(rec, bad_call[..], rep_b) == B52_VERDICT_STRIKE;
+  bad_rep: [256] u8;
+  for i: 0..<n_oof { bad_rep[i] = rep_b[i]; }
+  bad_rep[n_oof - 1] ^= 1;
+  #assert ec_verify_span_record(rec, call_b[..], bad_rep[0..<n_oof]) == B52_VERDICT_STRIKE;
+
+  // Span builder boundary refusals
+  #assert !ec_build_span_record(-1, 0, 1, core_sha[..], bc[..], si[..], call_b[..], so[..], rep_b, EcTrapKind.ok, 0).valid;
+  #assert !ec_build_span_record(EC_MAX_CALLS_HARD, 0, 1, core_sha[..], bc[..], si[..], call_b[..], so[..], rep_b, EcTrapKind.ok, 0).valid;
+  #assert !ec_build_span_record(0, -1, 1, core_sha[..], bc[..], si[..], call_b[..], so[..], rep_b, EcTrapKind.ok, 0).valid;
+  #assert !ec_build_span_record(0, 5, 5, core_sha[..], bc[..], si[..], call_b[..], so[..], rep_b, EcTrapKind.ok, 0).valid;
+  #assert !ec_build_span_record(0, 0, 1, core_sha[0..<31], bc[..], si[..], call_b[..], so[..], rep_b, EcTrapKind.ok, 0).valid;
+  #assert !ec_build_span_record(0, 0, 1, core_sha[..], bc[..], si[..], call_b[0..<0], so[..], rep_b, EcTrapKind.ok, 0).valid;
+  #assert !ec_build_span_record(0, 0, 1, core_sha[..], bc[..], si[..], call_b[..], so[..], rep_b[0..<0], EcTrapKind.ok, 0).valid;
+  #assert !ec_build_span_record(0, 0, 1, core_sha[..], bc[..], si[..], call_b[..], so[..], rep_b, EcTrapKind.ok, -1).valid;
+  // Exact boundaries call_index == 0 and call_index == 7, start_tok == 0, end_tok == 1, 1-byte call & replay, fuel_used == 0 succeed!
+  rec_0 := ec_build_span_record(0, 0, 1, core_sha[..], bc[..], si[..], call_b[0..<1], so[..], rep_b[0..<1], EcTrapKind.ok, 0);
+  #assert rec_0.valid && rec_0.call_index == 0 && rec_0.loss_mask == 0;
+  #assert ec_verify_span_record(rec_0, call_b[0..<1], rep_b[0..<1]) == B52_VERDICT_PASS;
+  rec_b := ec_build_span_record(7, 0, 1, core_sha[..], bc[..], si[..], call_b[0..<1], so[..], rep_b[0..<1], EcTrapKind.ok, 0);
+  #assert rec_b.valid && rec_b.call_index == 7 && rec_b.loss_mask == 0;
+  #assert ec_verify_span_record(rec_b, call_b[0..<1], rep_b[0..<1]) == B52_VERDICT_PASS;
+}
+
+#test "exec-call-policy: executes Ch 226 program through exec-vm-v1 weights and traps infinite loop deterministically" #steps 40000000 {
+  layers: [EV_VM_MAX_LAYERS] EvLayerDesc;
+  heads: [EV_VM_MAX_HEADS] EvHeadDesc;
+  weights: [EV_VM_MAX_WEIGHTS] f64;
+  vm := ev_ch226_compile(TM_CELLS, layers[..], heads[..], weights[..]);
+  #assert vm.status == EvStatus.ok;
+
+  kv_ctx: [16384] f64;
+  ex_x: [EV_VM_MAX_WIDTH] f64;
+  ex_st: [EV_VM_MAX_WIDTH] f64;
+  ex_h: [EV_VM_MAX_UNITS] f64;
+  exec := EvExecArena.{x = ex_x[..], stage = ex_st[..], hidden = ex_h[..]};
+  trace: [256] int;
+  outs: [TM_OUTPUTS] int;
+
+  pol := ec_default_policy(true);
+  pol.fuel_max = 16;
+
+  // 1. Exact arithmetic: 12 + 30 = 42 via dense exec-vm-v1 weights
+  prog_add := [5] TmOp.[
+    TmOp.{code = TmCode.push, arg = 12},
+    TmOp.{code = TmCode.push, arg = 30},
+    TmOp.{code = TmCode.add},
+    TmOp.{code = TmCode.out},
+    TmOp.{code = TmCode.ret}
+  ];
+  r_ok := ec_execute_ch226_program(vm, pol, prog_add[..], 16, trace[..], outs[..], kv_ctx[..], exec);
+  #assert r_ok.trap == EcTrapKind.ok && r_ok.exit_code == 0 && r_ok.fuel_used == 5 && r_ok.n_outputs == 1 && outs[0] == 42;
+
+  // Exact fuel_req == 1 boundary on [ret]
+  prog_ret := [1] TmOp.[TmOp.{code = TmCode.ret}];
+  r_one := ec_execute_ch226_program(vm, pol, prog_ret[..], 1, trace[..], outs[..], kv_ctx[..], exec);
+  #assert r_one.trap == EcTrapKind.ok && r_one.fuel_used == 1;
+
+  // 2. Infinite loop traps deterministically with trap:out_of_fuel at exact fuel budget
+  prog_inf := [3] TmOp.[
+    TmOp.{code = TmCode.push, arg = 1},
+    TmOp.{code = TmCode.brif, arg = 0},
+    TmOp.{code = TmCode.ret}
+  ];
+  r_inf := ec_execute_ch226_program(vm, pol, prog_inf[..], 8, trace[..], outs[..], kv_ctx[..], exec);
+  #assert r_inf.trap == EcTrapKind.out_of_fuel && r_inf.exit_code == cast(int) EcTrapKind.out_of_fuel && r_inf.fuel_used == 8;
+
+  // 3. Policy disabled / fuel_req out of bounds refused before running VM
+  #assert ec_execute_ch226_program(vm, ec_default_policy(false), prog_add[..], 8, trace[..], outs[..], kv_ctx[..], exec).trap == EcTrapKind.disabled;
+  #assert ec_execute_ch226_program(vm, pol, prog_add[..], 0, trace[..], outs[..], kv_ctx[..], exec).trap == EcTrapKind.out_of_fuel;
+  #assert ec_execute_ch226_program(vm, pol, prog_add[..], 17, trace[..], outs[..], kv_ctx[..], exec).trap == EcTrapKind.out_of_fuel;
+}
+
+// ---------------------------------------------------------------------------
+// Implementation
+// ---------------------------------------------------------------------------
+
+ec_default_policy :: (enable_exec_vm: bool) -> EcPolicy #export_c #effects(all) {
+  return EcPolicy.{
+    enable_exec_vm = enable_exec_vm,
+    fuel_max = EC_DEFAULT_FUEL_MAX,
+    mem_pages_max = EC_DEFAULT_MEM_PAGES,
+    max_calls_per_turn = EC_MAX_CALLS_HARD,
+    max_call_bytes = EC_DEFAULT_CALL_BYTES,
+    max_output_bytes = EC_DEFAULT_OUTPUT_BYTES
+  };
+}
+
+ec_policy_valid :: (p: EcPolicy) -> bool #export_c #effects(all) {
+  if p.fuel_max < 1 || p.fuel_max > EC_HARD_FUEL_MAX { return false; }
+  if p.mem_pages_max < 1 || p.mem_pages_max > EC_HARD_MEM_PAGES { return false; }
+  if p.max_calls_per_turn < 1 || p.max_calls_per_turn > EC_MAX_CALLS_HARD { return false; }
+  if p.max_call_bytes < EC_MIN_BUF_BYTES || p.max_call_bytes > EC_HARD_CALL_BYTES { return false; }
+  if p.max_output_bytes < EC_MIN_BUF_BYTES || p.max_output_bytes > EC_HARD_OUTPUT_BYTES { return false; }
+  return true;
+}
+
+ec_admit_call :: (
+  p: EcPolicy,
+  calls_used: int,
+  payload_len: int,
+  fuel_req: int,
+  mem_pages_req: int
+) -> EcTrapKind #export_c #effects(all) {
+  if !ec_policy_valid(p) || !p.enable_exec_vm { return EcTrapKind.disabled; }
+  if calls_used < 0 || calls_used >= p.max_calls_per_turn { return EcTrapKind.call_limit; }
+  if payload_len < 1 || payload_len > p.max_call_bytes { return EcTrapKind.payload_limit; }
+  if fuel_req < 1 || fuel_req > p.fuel_max { return EcTrapKind.out_of_fuel; }
+  if mem_pages_req < 1 || mem_pages_req > p.mem_pages_max { return EcTrapKind.mem_limit; }
+  return EcTrapKind.ok;
+}
+
+ec_tm_status_to_trap :: (st: TmStatus) -> EcTrapKind #export_c #effects(all) {
+  if st == TmStatus.ok         { return EcTrapKind.ok; }
+  if st == TmStatus.budget     { return EcTrapKind.out_of_fuel; }
+  if st == TmStatus.underflow  { return EcTrapKind.stack_underflow; }
+  if st == TmStatus.overflow   { return EcTrapKind.stack_overflow; }
+  if st == TmStatus.arithmetic { return EcTrapKind.arithmetic; }
+  if st == TmStatus.address    { return EcTrapKind.address; }
+  if st == TmStatus.branch     { return EcTrapKind.branch; }
+  if st == TmStatus.code       { return EcTrapKind.bad_opcode; }
+  if st == TmStatus.fell       { return EcTrapKind.fell; }
+  if st == TmStatus.capacity   { return EcTrapKind.output_limit; }
+  if st == TmStatus.digest     { return EcTrapKind.digest_mismatch; }
+  return EcTrapKind.malformed;
+}
+
+ec_trap_exit_code :: (trap: EcTrapKind) -> int #export_c #effects(all) {
+  return cast(int) trap;
+}
+
+ec_trap_label :: (trap: EcTrapKind) -> string #effects(all) {
+  if trap == EcTrapKind.ok              { return "ok"; }
+  if trap == EcTrapKind.disabled        { return "trap:disabled"; }
+  if trap == EcTrapKind.out_of_fuel     { return "trap:out_of_fuel"; }
+  if trap == EcTrapKind.mem_limit       { return "trap:mem_limit"; }
+  if trap == EcTrapKind.call_limit      { return "trap:call_limit"; }
+  if trap == EcTrapKind.payload_limit   { return "trap:payload_limit"; }
+  if trap == EcTrapKind.output_limit    { return "trap:output_limit"; }
+  if trap == EcTrapKind.stack_underflow { return "trap:stack_underflow"; }
+  if trap == EcTrapKind.stack_overflow  { return "trap:stack_overflow"; }
+  if trap == EcTrapKind.arithmetic      { return "trap:arithmetic"; }
+  if trap == EcTrapKind.address         { return "trap:address"; }
+  if trap == EcTrapKind.branch          { return "trap:branch"; }
+  if trap == EcTrapKind.bad_opcode      { return "trap:bad_opcode"; }
+  if trap == EcTrapKind.fell            { return "trap:fell"; }
+  if trap == EcTrapKind.malformed       { return "trap:malformed"; }
+  if trap == EcTrapKind.digest_mismatch { return "trap:digest_mismatch"; }
+  if trap == EcTrapKind.unknown_module  { return "trap:unknown_module"; }
+  return "trap:arity_mismatch";
+}
+
+ec_scanner_init :: () -> EcScanner #export_c #effects(all) {
+  return EcScanner.{state = EcScanState.normal};
+}
+
+ec_advance_tag :: (matched: int, tag: string, b: u8) -> int #effects(all) {
+  if matched < tag.count && b == tag[matched] { return matched + 1; }
+  if b == tag[0] { return 1; }
+  return 0;
+}
+
+ec_is_open_delim :: (b: u8) -> bool #effects(all) {
+  return b == '>' || b == ' ' || b == '\t' || b == '\n' || b == '\r';
+}
+
+ec_scanner_feed_bytes :: (
+  st: [] EcScanner,
+  policy: EcPolicy,
+  chunk: [] u8,
+  payload_buf: [] u8
+) -> EcScanEvent #export_c #effects(all) {
+  if st.count < 1 { return EcScanEvent.none; }
+  s := st[0];
+  if s.state == EcScanState.await_vm || s.state == EcScanState.inject_result {
+    return EcScanEvent.none;
+  }
+  exec_on := policy.enable_exec_vm && ec_policy_valid(policy);
+  cap := payload_buf.count;
+  if exec_on && policy.max_call_bytes < cap { cap = policy.max_call_bytes; } // mutant: equivalent (when equal, cap is unchanged)
+  ev := EcScanEvent.none;
+  open_tag := "<exec_call";
+  close_tag := "</exec_call>";
+  think_open := "<think>";
+  think_close := "</think>";
+
+  for i: 0..<chunk.count {
+    b := chunk[i];
+    if s.state == EcScanState.in_exec_call {
+      if b == '>' { s.open_tag_closed = true; }
+      if s.payload_len < cap {
+        payload_buf[s.payload_len] = b;
+        s.payload_len += 1;
+      } else {
+        s.payload_overflow = true;
+      }
+      s.close_match = ec_advance_tag(s.close_match, close_tag, b);
+      if s.close_match == close_tag.count {
+        s.state = EcScanState.await_vm;
+        s.close_match = 0;
+        if s.calls_used >= policy.max_calls_per_turn {
+          ev = EcScanEvent.call_limit_hit;
+        } else if s.payload_overflow {
+          ev = EcScanEvent.call_overflow;
+        } else {
+          ev = EcScanEvent.exec_call_ready;
+        }
+        break;
+      }
+      continue;
+    }
+
+    // Track <think> / </think> outside <exec_call>
+    if s.state == EcScanState.normal {
+      s.think_open_match = ec_advance_tag(s.think_open_match, think_open, b);
+      if s.think_open_match == think_open.count {
+        s.state = EcScanState.in_think;
+        s.in_think = true;
+        s.think_open_match = 0;
+        ev = EcScanEvent.entered_think;
+      }
+    } else {
+      s.think_close_match = ec_advance_tag(s.think_close_match, think_close, b);
+      if s.think_close_match == think_close.count {
+        s.state = EcScanState.normal;
+        s.in_think = false;
+        s.think_close_match = 0;
+        ev = EcScanEvent.exited_think;
+      }
+    }
+
+    if !exec_on { continue; }
+
+    if s.open_match == open_tag.count {
+      if ec_is_open_delim(b) {
+        s.state = EcScanState.in_exec_call;
+        s.open_match = 0;
+        s.close_match = 0;
+        s.payload_len = 0;
+        s.payload_overflow = false;
+        s.open_tag_closed = (b == '>');
+        for k: 0..<open_tag.count {
+          if s.payload_len < cap {
+            payload_buf[s.payload_len] = open_tag[k];
+            s.payload_len += 1;
+          }
+        }
+        if s.payload_len < cap {
+          payload_buf[s.payload_len] = b;
+          s.payload_len += 1;
+        } else {
+          s.payload_overflow = true;
+        }
+        ev = EcScanEvent.exec_call_opened;
+        continue;
+      }
+      s.open_match = ifx b == open_tag[0] then 1 else 0;
+    } else {
+      s.open_match = ec_advance_tag(s.open_match, open_tag, b);
+    }
+  }
+  st[0] = s;
+  return ev;
+}
+
+ec_scanner_begin_inject :: (st: [] EcScanner) -> bool #export_c #effects(all) {
+  if st.count < 1 || st[0].state != EcScanState.await_vm { return false; }
+  st[0].state = EcScanState.inject_result;
+  return true;
+}
+
+ec_scanner_finish_inject :: (st: [] EcScanner) -> bool #export_c #effects(all) {
+  if st.count < 1 || st[0].state != EcScanState.inject_result { return false; }
+  st[0].state = ifx st[0].in_think then EcScanState.in_think else EcScanState.normal;
+  st[0].calls_used += 1;
+  st[0].open_match = 0;
+  st[0].close_match = 0;
+  st[0].think_open_match = 0;
+  st[0].think_close_match = 0;
+  st[0].payload_len = 0;
+  st[0].payload_overflow = false;
+  st[0].open_tag_closed = false;
+  return true;
+}
+
+ec_format_result_tag :: (
+  trap: EcTrapKind,
+  stdout_bytes: [] u8,
+  fuel_used: int,
+  exit_code: int,
+  out_buf: [] u8
+) -> int #export_c #effects(all) {
+  if fuel_used < 0 || exit_code < 0 { return -1; }
+  at := json_raw(out_buf, 0, "<exec_result status=\"");
+  at = json_raw(out_buf, at, ec_trap_label(trap));
+  at = json_raw(out_buf, at, "\" fuel=\"");
+  at = json_write_int(out_buf, at, fuel_used);
+  at = json_raw(out_buf, at, "\" exit_code=\"");
+  at = json_write_int(out_buf, at, exit_code);
+  at = json_raw(out_buf, at, "\">");
+  if at < 0 { return -1; } // mutant: equivalent (json_raw returns -1 on overflow or >= 48 on success)
+  if at + stdout_bytes.count > out_buf.count { return -1; } // mutant: equivalent (closing </exec_result> needs 14 more bytes so equality also returns -1 from json_raw)
+  for i: 0..<stdout_bytes.count {
+    out_buf[at + i] = stdout_bytes[i];
+  }
+  at += stdout_bytes.count;
+  at = json_raw(out_buf, at, "</exec_result>");
+  return at;
+}
+
+ec_compute_vm_commit_digest :: (
+  bytecode: [] u8,
+  stdin_bytes: [] u8,
+  stdout_bytes: [] u8,
+  exit_code: int,
+  fuel_used: int,
+  out_digest32: [] u8
+) -> bool #export_c #effects(all) {
+  if out_digest32.count != 32 || fuel_used < 0 { return false; }
+  st: [112] u8;
+  _ = sha256_init(st[..]);
+  _ = sha256_update_checked(st[..], bytecode, false);
+  _ = sha256_update_checked(st[..], stdin_bytes, false);
+  _ = sha256_update_checked(st[..], stdout_bytes, false);
+  tail: [12] u8;
+  _ = cb_store_le32(tail[..], 0, cast,trunc(u32) exit_code);
+  _ = cb_store_le64(tail[..], 4, cast(u64) fuel_used);
+  _ = sha256_update_checked(st[..], tail[..], false);
+  return sha256_final_checked(st[..], out_digest32, false) == SHA_OK;
+}
+
+ec_build_span_record :: (
+  call_index: int,
+  start_tok: int,
+  end_tok: int,
+  core_module_sha32: [] u8,
+  bytecode: [] u8,
+  stdin_bytes: [] u8,
+  call_payload: [] u8,
+  stdout_bytes: [] u8,
+  replay_output: [] u8,
+  trap: EcTrapKind,
+  fuel_used: int
+) -> EcSpanRecord #export_c #effects(all) {
+  rec: EcSpanRecord;
+  if call_index < 0 || call_index >= EC_MAX_CALLS_HARD { return rec; }
+  if start_tok < 0 || end_tok <= start_tok || fuel_used < 0 { return rec; }
+  ec := ec_trap_exit_code(trap);
+  if !pa_compute_exec_span_digest(core_module_sha32, call_payload, replay_output, rec.span_sha256[..]) {
+    return EcSpanRecord.{};
+  }
+  if !ec_compute_vm_commit_digest(bytecode, stdin_bytes, stdout_bytes, ec, fuel_used, rec.vm_commit_sha256[..]) {
+    return EcSpanRecord.{};
+  }
+  for i: 0..<32 { rec.core_module_sha32[i] = core_module_sha32[i]; }
+  rec.valid = true;
+  rec.call_index = call_index;
+  rec.start_tok = start_tok;
+  rec.end_tok = end_tok;
+  rec.loss_mask = 0; // mutant: equivalent (default-initialized EcSpanRecord.loss_mask is already 0)
+  rec.exit_code = ec;
+  rec.fuel_used = fuel_used;
+  rec.trap = trap;
+  return rec;
+}
+
+ec_verify_span_record :: (
+  rec: EcSpanRecord,
+  call_payload: [] u8,
+  replay_output: [] u8
+) -> int #export_c #effects(all) {
+  if !rec.valid || rec.loss_mask != 0 || rec.start_tok < 0 || rec.end_tok <= rec.start_tok {
+    return B52_VERDICT_STRIKE;
+  }
+  r := rec;
+  return pa_verify_exec_span_digest(r.core_module_sha32[..], call_payload, replay_output, r.span_sha256[..]);
+}
+
+ec_execute_ch226_program :: (
+  m: EvModel,
+  policy: EcPolicy,
+  program: [] TmOp,
+  fuel_req: int,
+  trace: [] int,
+  outputs: [] int,
+  kv_ctx: [] f64,
+  exec: EvExecArena
+) -> EcVmExecOutcome #export_c #effects(all) {
+  if !ec_policy_valid(policy) || !policy.enable_exec_vm {
+    return EcVmExecOutcome.{trap = EcTrapKind.disabled, exit_code = ec_trap_exit_code(EcTrapKind.disabled)};
+  }
+  if fuel_req < 1 || fuel_req > policy.fuel_max {
+    return EcVmExecOutcome.{trap = EcTrapKind.out_of_fuel, exit_code = ec_trap_exit_code(EcTrapKind.out_of_fuel)};
+  }
+  r := ev_ch226_run(m, program, fuel_req, trace, outputs, kv_ctx, exec, false);
+  tr := ec_tm_status_to_trap(r.status);
+  return EcVmExecOutcome.{
+    trap = tr,
+    exit_code = ec_trap_exit_code(tr),
+    fuel_used = r.steps,
+    n_outputs = r.outputs,
+    trace_digest = r.digest
+  };
+}

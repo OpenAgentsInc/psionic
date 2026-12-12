@@ -91,6 +91,7 @@ pids=()
 "$coax" lib "$bundle_src" "${coax_pkg[@]}" --release -o "$out/obj/qwen4-coax-bundle.o" & pids+=($!)
 "$coax" header "$bundle_src" "${coax_pkg[@]}" > "$out/obj/qwen4-coax-bundle.h" & pids+=($!)
 "$coax" c "$repo/psionic/lib/batch-coax.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/batch-coax.h" > "$out/obj/batch-coax.c" & pids+=($!)
+"$coax" c "$repo/psionic/lib/exec-call-decode-policy.coax" "${coax_pkg[@]}" --release --library --header "$out/obj/exec_call_decode_policy.h" > "$out/obj/exec_call_decode_policy.c" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
@@ -104,15 +105,17 @@ if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
   fi
 fi
 
-cflags=(-mmacosx-version-min=14.0 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DQWEN4_HAS_COAX_BUNDLE=1 -DQWEN4_HAS_BATCH_SCHEDULER=1 -DPSIONIC_HAS_OACI_COAX=1 -DPSIONIC_TM_HAS_PQ=1 -I"$here" -I"$out/obj")
+cflags=(-mmacosx-version-min=14.0 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DQWEN4_HAS_COAX_BUNDLE=1 -DQWEN4_HAS_BATCH_SCHEDULER=1 -DPSIONIC_HAS_OACI_COAX=1 -DPSIONIC_TM_HAS_PQ=1 -DPSIONIC_HAS_EXEC_CALL_COAX=1 -DPSIONIC_EXEC_CALL_STANDALONE_HDR=1 -DPSIONIC_EXEC_CALL_LINKED=1 -I"$here" -I"$out/obj")
 extra_objs=()
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 pids=()
 /usr/bin/clang -fobjc-arc -mmacosx-version-min=14.0 -O2 -Wall -Wextra -I"$here" -c "$here/metal-host.m" -o "$out/obj/metal-host.o" & pids+=($!)
 /usr/bin/clang -std=c11 -mmacosx-version-min=14.0 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/batch-coax.c" -o "$out/obj/batch-coax.o" & pids+=($!)
+/usr/bin/clang -std=c11 -mmacosx-version-min=14.0 -O2 -Wno-unused-function -Wno-unused-variable -c "$out/obj/exec_call_decode_policy.c" -o "$out/obj/exec_call_decode_policy.raw.o" && ld -r -exported_symbol '_ec_*' -exported_symbol '_ev_*' -exported_symbol '_pa_*' "$out/obj/exec_call_decode_policy.raw.o" -o "$out/obj/exec_call_decode_policy.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/batch-scheduler.c" -o "$out/obj/batch-scheduler.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/psionic-prefix-pool.c" -o "$out/obj/psionic-prefix-pool.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/psionic-http-serve.c" -o "$out/obj/psionic-http-serve.o" & pids+=($!)
+/usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/psionic-exec-call.c" -o "$out/obj/psionic-exec-call.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-gguf.c" -o "$out/obj/qwen4-gguf.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-tokenizer.c" -o "$out/obj/qwen4-tokenizer.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/l3-cache.c" -o "$out/obj/l3-cache.o" & pids+=($!)
@@ -146,7 +149,7 @@ fi
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 pids=()
 /usr/bin/clang -mmacosx-version-min=14.0 -O2 \
-  "${common_objs[@]}" "$out/obj/psionic-prefix-pool.o" "$out/obj/psionic-http-serve.o" "$out/obj/qwen4-serve.o" \
+  "${common_objs[@]}" "$out/obj/psionic-prefix-pool.o" "$out/obj/psionic-http-serve.o" "$out/obj/exec_call_decode_policy.o" "$out/obj/psionic-exec-call.o" "$out/obj/qwen4-serve.o" \
   -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics -framework Accelerate -lm -lpthread -o "$out/psionic-qwen4-serve" & pids+=($!)
 /usr/bin/clang -mmacosx-version-min=14.0 -O2 \
   "${common_objs[@]}" "$out/obj/qwen4-cli.o" \
