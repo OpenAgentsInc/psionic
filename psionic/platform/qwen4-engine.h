@@ -32,6 +32,8 @@ typedef struct {
     int         prefix_max_tokens;/* Max tokens per KV prefix snapshot (<=0 -> auto up to 262144) */
     int         prefix_vram_mb;   /* G1 VRAM prefix pool budget in MiB (0 = auto, <0 = disable G1) */
     int         prefix_ram_mb;    /* G2 pinned host-RAM prefix pool budget in MiB (0 = auto, <0 = disable G2) */
+    int         layer_start;      /* Mode S2 partial-layer split start [0..n_layer), 0 = start */
+    int         layer_end;        /* Mode S2 partial-layer split end (0 = full n_layer) */
 } Qwen4SessionOpts;
 
 typedef struct {
@@ -142,6 +144,8 @@ const char              *qwen4_session_error(const Qwen4Session *s);
 int                      qwen4_session_pos(const Qwen4Session *s);
 int                      qwen4_session_max_ctx(const Qwen4Session *s);
 int                      qwen4_session_vocab_size(const Qwen4Session *s);
+int                      qwen4_session_hc_dim(const Qwen4Session *s);
+int                      qwen4_session_n_layers(const Qwen4Session *s);
 int                      qwen4_session_mtp_ready(const Qwen4Session *s);
 int                      qwen4_session_dflash_ready(const Qwen4Session *s);
 int                      qwen4_session_vision_ready(const Qwen4Session *s);
@@ -185,6 +189,9 @@ void qwen4_set_prefill_progress_cb(Qwen4Session *s, Qwen4PrefillProgressFn cb, v
 
 int  qwen4_prefill(Qwen4Session *s, const int32_t *tokens, int n_tokens, int compute_last_logits);
 int  qwen4_step(Qwen4Session *s, int32_t token_id, int compute_logits);
+int  qwen4_forward_stage(Qwen4Session *s, const int32_t *tokens, const float *in_res_hc,
+                         int seq_pos, int n_tokens, int compute_last_logits, float *out_res_hc);
+int  qwen4_set_external_logits(Qwen4Session *s, const float *logits, int n_vocab);
 
 /* IR3 (#1195) multi-slot continuous batching (B = 1..8) over shared trunk weights:
    - qwen4_session_open_slot allocates a lightweight per-slot state replica borrowing primary's

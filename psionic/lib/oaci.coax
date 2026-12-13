@@ -129,6 +129,10 @@ OACI_BOX768_OVERHEAD      :: 1231;
 // 39(hdr) + 32(eph_x25519) + 1568(mlkem1024_ct) + 32(key_commit) + 24(nonce) + 16(tag) = 1711
 OACI_BOX1024_OVERHEAD     :: 1711;
 OACI_P256_PUB_BYTES       :: 65;
+OACI_OA3E_KID_BYTES         :: 8;
+OACI_OA3E_WRAPPED_DEK_BYTES :: 48;
+OACI_OA3E_MIN_CHUNK_BYTES   :: 4096;
+OACI_OA3E_MAX_CHUNK_BYTES   :: 1048576;
 
 OACI_CLOCK_SKEW_MS        :: 300000;
 OACI_REPLAY_WINDOW_MS     :: 600000;
@@ -766,6 +770,116 @@ oaci_admit_crypto_family :: (
 // 14-Step Fail-Closed Blind Admission State Machine
 // ---------------------------------------------------------------------------
 
+oaci_step7_layout_b_ok :: (
+  at_level: int,
+  suite: u16,
+  flags: u16,
+  policy: OaciCryptoPolicy,
+  oa3e_box: [] const u8,
+  out_mk: [] u16
+) -> bool #effects(all) {
+  has_hw := (flags & OACI_FLAG_HW_PSK) != 0;
+  if suite == OACI_SUITE_ORTHOGONAL_XCP {
+    if oa3e_box.count < OACI_OA3E_HDR_BYTES + 6 { // mutant: equivalent (min_box check below enforces >= 14570; early guard prevents OOB on box[39..44])
+      return false;
+    }
+    mk_suite := (cast(u16) oa3e_box[39] << 8) | cast(u16) oa3e_box[40];
+    if !oaci_admit_crypto_family(at_level, suite, mk_suite, flags, policy) {
+      return false;
+    }
+    want_cap := oaci_mk_capsule_len(mk_suite);
+    cap_hdr: [4] u8;
+    for i: 0..<4 { cap_hdr[i] = oa3e_box[41 + i]; }
+    if cb_load_be32(cap_hdr[..], 0).value != cast(u32) want_cap {
+      return false;
+    }
+    min_box := OACI_BOX_ORTHO_FIXED_OVERHEAD + want_cap;
+    if has_hw { min_box += OACI_P256_PUB_BYTES; }
+    if oa3e_box.count < min_box || !oaci_x25519_pk_ok(oa3e_box[45..<77]) {
+      return false;
+    }
+    if has_hw {
+      p256_off := 45 + want_cap;
+      if !oaci_p256_pk_ok(oa3e_box[p256_off ..< p256_off + OACI_P256_PUB_BYTES]) {
+        return false;
+      }
+    }
+    out_mk[0] = mk_suite;
+    return true;
+  }
+  if !oaci_admit_crypto_family(at_level, suite, out_mk[0], flags, policy) {
+    return false;
+  }
+  min_box := ifx suite == OACI_SUITE_MLKEM768_XCP then OACI_BOX768_OVERHEAD else OACI_BOX1024_OVERHEAD;
+  if has_hw { min_box += OACI_P256_PUB_BYTES; }
+  if oa3e_box.count < min_box || !oaci_x25519_pk_ok(oa3e_box[OACI_OA3E_HDR_BYTES ..< OACI_OA3E_HDR_BYTES + 32]) {
+    return false;
+  }
+  if has_hw {
+    ct_len := ifx suite == OACI_SUITE_MLKEM768_XCP then OACI_MLKEM768_CT_BYTES else OACI_MLKEM1024_CT_BYTES;
+    p256_off := OACI_OA3E_HDR_BYTES + 32 + ct_len;
+    if !oaci_p256_pk_ok(oa3e_box[p256_off ..< p256_off + OACI_P256_PUB_BYTES]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+oaci_step7_layout_a_ok :: (
+  at_level: int,
+  suite: u16,
+  flags: u16,
+  policy: OaciCryptoPolicy,
+  oa3e_box: [] const u8,
+  out_mk: [] u16
+) -> bool #effects(all) {
+  chunk_hdr: [4] u8;
+  for i: 0..<4 { chunk_hdr[i] = oa3e_box[31 + i]; }
+  chunk_sz := cast(int) cb_load_be32(chunk_hdr[..], 0).value;
+  if chunk_sz < OACI_OA3E_MIN_CHUNK_BYTES || chunk_sz > OACI_OA3E_MAX_CHUNK_BYTES {
+    return false;
+  }
+  if (flags & OACI_FLAG_EPOCH_DERIVED) != 0 { return false; }
+  if suite == OACI_SUITE_MLKEM768_XCP && (flags & OACI_FLAG_OOB_PSK) != 0 { return false; }
+  has_hw := (flags & OACI_FLAG_HW_PSK) != 0;
+  tail_len := ifx has_hw then OACI_P256_PUB_BYTES else OACI_OA3E_WRAPPED_DEK_BYTES;
+  cap_off := OACI_OA3E_HDR_BYTES + OACI_OA3E_KID_BYTES;
+  cap_len: int;
+  if suite == OACI_SUITE_ORTHOGONAL_XCP {
+    if oa3e_box.count < cap_off + 6 { // mutant: equivalent (min_env check below enforces >= 14597; early guard prevents OOB on box[47..52])
+      return false;
+    }
+    mk_suite := (cast(u16) oa3e_box[47] << 8) | cast(u16) oa3e_box[48];
+    if !oaci_admit_crypto_family(at_level, suite, mk_suite, flags, policy) {
+      return false;
+    }
+    cap_len = oaci_mk_capsule_len(mk_suite);
+    cap_hdr: [4] u8;
+    for i: 0..<4 { cap_hdr[i] = oa3e_box[49 + i]; }
+    if cb_load_be32(cap_hdr[..], 0).value != cast(u32) cap_len {
+      return false;
+    }
+    cap_off = 53;
+    out_mk[0] = mk_suite;
+  } else {
+    if !oaci_admit_crypto_family(at_level, suite, out_mk[0], flags, policy) {
+      return false;
+    }
+    cap_len = ifx suite == OACI_SUITE_MLKEM768_XCP then (32 + OACI_MLKEM768_CT_BYTES) else (32 + OACI_MLKEM1024_CT_BYTES);
+  }
+  tail_off := cap_off + cap_len;
+  min_env := tail_off + tail_len + 48;
+  if oa3e_box.count < min_env || !oaci_x25519_pk_ok(oa3e_box[cap_off ..< cap_off + 32]) {
+    return false;
+  }
+  if has_hw {
+    return oaci_p256_pk_ok(oa3e_box[tail_off ..< tail_off + OACI_P256_PUB_BYTES]);
+  }
+  z_or: u8 = 0;
+  for i: 0..<OACI_OA3E_WRAPPED_DEK_BYTES { z_or |= oa3e_box[tail_off + i]; }
+  return z_or == 0;
+}
+
 // Steps 1..8: strictly pre-decryption, never touches any private key!
 oaci_admit_pre_decrypt :: (
   cfg: OaciProviderConfig,
@@ -820,8 +934,9 @@ oaci_admit_pre_decrypt :: (
     return OaciAdmitResult.{status = OACI_STATUS_BOUND_EXCEEDED, http_status = 400};
   }
 
-  // Step 7: OA3E header, suite 0x0201/0x0202/0x0301, crypto-family floor, HW_PSK on Tier >= 2, X25519 & P-256 checks
-  if oa3e_box.count < OACI_OA3E_HDR_BYTES { return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400}; } // mutant: equivalent (min_box check below enforces >= 1231; early guard prevents OOB on box[0..38])
+  // Step 7: OA3E header, suite 0x0201/0x0202/0x0301 (Layout B box or Layout A envelope),
+  // crypto-family floor, HW_PSK on Tier >= 2, X25519 & P-256 checks
+  if oa3e_box.count < OACI_OA3E_HDR_BYTES { return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400}; } // mutant: equivalent (min_box/min_env checks below enforce >= 1231; early guard prevents OOB on box[0..38])
   if oa3e_box[0] != OACI_OA3E_MAGIC_0 || oa3e_box[1] != OACI_OA3E_MAGIC_1 ||
      oa3e_box[2] != OACI_OA3E_MAGIC_2 || oa3e_box[3] != OACI_OA3E_MAGIC_3 ||
      oa3e_box[4] != OACI_OA3E_VERSION {
@@ -835,57 +950,12 @@ oaci_admit_pre_decrypt :: (
      (flags & (cast(u16) 0xFFFF ^ OACI_FLAGS_KNOWN_MASK)) != 0 {
     return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400};
   }
-  has_hw := (flags & OACI_FLAG_HW_PSK) != 0;
-  mk_suite: u16 = 0;
-  if suite == OACI_SUITE_ORTHOGONAL_XCP {
-    if oa3e_box.count < OACI_OA3E_HDR_BYTES + 6 { // mutant: equivalent (min_box check below enforces >= 14570; early guard prevents OOB on box[39..44])
-      return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400};
-    }
-    mk_suite = (cast(u16) oa3e_box[39] << 8) | cast(u16) oa3e_box[40];
-    if !oaci_admit_crypto_family(cfg.local_at_level, suite, mk_suite, flags, meta.crypto_policy) {
-      return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400};
-    }
-    want_cap := oaci_mk_capsule_len(mk_suite);
-    cap_hdr: [4] u8;
-    for i: 0..<4 { cap_hdr[i] = oa3e_box[41 + i]; }
-    decl_cap := cb_load_be32(cap_hdr[..], 0).value;
-    if decl_cap != cast(u32) want_cap {
-      return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400};
-    }
-    min_box := OACI_BOX_ORTHO_FIXED_OVERHEAD + want_cap;
-    if has_hw { min_box += OACI_P256_PUB_BYTES; }
-    if oa3e_box.count < min_box {
-      return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400};
-    }
-    if !oaci_x25519_pk_ok(oa3e_box[45..<77]) {
-      return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400};
-    }
-    if has_hw {
-      p256_off := 45 + want_cap;
-      if !oaci_p256_pk_ok(oa3e_box[p256_off ..< p256_off + OACI_P256_PUB_BYTES]) {
-        return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400};
-      }
-    }
-  } else {
-    if !oaci_admit_crypto_family(cfg.local_at_level, suite, mk_suite, flags, meta.crypto_policy) {
-      return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400};
-    }
-    min_box := ifx suite == OACI_SUITE_MLKEM768_XCP then OACI_BOX768_OVERHEAD else OACI_BOX1024_OVERHEAD;
-    if has_hw { min_box += OACI_P256_PUB_BYTES; }
-    if oa3e_box.count < min_box {
-      return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400};
-    }
-    if !oaci_x25519_pk_ok(oa3e_box[OACI_OA3E_HDR_BYTES ..< OACI_OA3E_HDR_BYTES + 32]) {
-      return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400};
-    }
-    if has_hw {
-      ct_len := ifx suite == OACI_SUITE_MLKEM768_XCP then OACI_MLKEM768_CT_BYTES else OACI_MLKEM1024_CT_BYTES;
-      p256_off := OACI_OA3E_HDR_BYTES + 32 + ct_len;
-      if !oaci_p256_pk_ok(oa3e_box[p256_off ..< p256_off + OACI_P256_PUB_BYTES]) {
-        return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400};
-      }
-    }
+  mk_arr: [1] u16;
+  if !oaci_step7_layout_b_ok(cfg.local_at_level, suite, flags, meta.crypto_policy, oa3e_box, mk_arr[..]) &&
+     !oaci_step7_layout_a_ok(cfg.local_at_level, suite, flags, meta.crypto_policy, oa3e_box, mk_arr[..]) {
+    return OaciAdmitResult.{status = OACI_STATUS_INVALID_KEM, http_status = 400};
   }
+  mk_suite := mk_arr[0];
   fam_mask := oaci_suite_family_mask(suite, mk_suite, flags);
 
   // Step 8: Request AAD SHA-256 matches authenticated OA3E AAD bytes
@@ -2235,4 +2305,93 @@ oaci_binding_v2_digest :: (
   #assert oaci_bytes_eq32(ko.k_resp[..], rsp_ref[..]);
   #assert oaci_bytes_eq32(ko.k_commit[..], cmt_ref[..]);
   for i: 0..<16 { #assert ko.n_resp_prefix[i] == non_ref[i]; }
+
+  // Layout A (oa3e_envelope_b64) pre-decrypt admission across 0x0201, 0x0202, and 0x0301
+  #assert oaci_replay_init(rcache[..]);
+  m_la := meta;
+  m_la.min_tier = OACI_TIER_OPEN;
+  m_la.crypto_policy = OaciCryptoPolicy.{};
+
+  // 0x0201 Layout A without HW_PSK: bytes 39..<71 are zero so Layout B rejects, isolating Layout A checks
+  env768: [47 + 32 + OACI_MLKEM768_CT_BYTES + OACI_OA3E_WRAPPED_DEK_BYTES + 48] u8;
+  #assert oaci_write_oa3e_header(OACI_SUITE_MLKEM768_XCP, 1, obj16[..], OACI_OA3E_MIN_CHUNK_BYTES, 0, env768[0..<39]);
+  env768[78] = 9; // last byte of Layout A eph_x25519[47..<79]
+  env768[79 + OACI_MLKEM768_CT_BYTES + 48] = 0xFF; // non-zero commit_tag[0] right after wrapped_dek[0..<48]
+  m_la.request_id[0] = 97;
+  r_la768 := oaci_admit_pre_decrypt(cfg_t1, m_la, rcache[..], now_ms, env768[..], aad_b[..]);
+  #assert r_la768.status == OACI_STATUS_OK && r_la768.suite_id == OACI_SUITE_MLKEM768_XCP && r_la768.mk_suite_id == 0;
+
+  // Max chunk_size (1048576) accepted; < 4096 and > 1048576 and MSB overflow rejected
+  e7 := env768;
+  #assert oaci_write_oa3e_header(OACI_SUITE_MLKEM768_XCP, 1, obj16[..], OACI_OA3E_MAX_CHUNK_BYTES, 0, e7[0..<39]);
+  m_la.request_id[0] = 98;
+  #assert oaci_admit_pre_decrypt(cfg_t1, m_la, rcache[..], now_ms, e7[..], aad_b[..]).status == OACI_STATUS_OK;
+  m_la.request_id[0] = 99;
+  #assert oaci_write_oa3e_header(OACI_SUITE_MLKEM768_XCP, 1, obj16[..], OACI_OA3E_MIN_CHUNK_BYTES - 1, 0, e7[0..<39]);
+  #assert oaci_admit_pre_decrypt(cfg_t1, m_la, rcache[..], now_ms, e7[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  #assert oaci_write_oa3e_header(OACI_SUITE_MLKEM768_XCP, 1, obj16[..], OACI_OA3E_MAX_CHUNK_BYTES + 1, 0, e7[0..<39]);
+  #assert oaci_admit_pre_decrypt(cfg_t1, m_la, rcache[..], now_ms, e7[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  e7 = env768; e7[31] = 0x01;
+  #assert oaci_admit_pre_decrypt(cfg_t1, m_la, rcache[..], now_ms, e7[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+
+  // EPOCH_DERIVED forbidden; OOB_PSK forbidden on 0x0201; Tier 2 without HW_PSK forbidden; truncated / bad X25519 / non-zero wrapped_dek forbidden
+  e7 = env768; e7[36] = cast(u8) OACI_FLAG_EPOCH_DERIVED;
+  #assert oaci_admit_pre_decrypt(cfg_t1, m_la, rcache[..], now_ms, e7[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  e7 = env768; e7[36] = cast(u8) OACI_FLAG_OOB_PSK;
+  #assert oaci_admit_pre_decrypt(cfg_t1, m_la, rcache[..], now_ms, e7[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  #assert oaci_admit_pre_decrypt(cfg, m_la, rcache[..], now_ms, env768[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  #assert oaci_admit_pre_decrypt(cfg_t1, m_la, rcache[..], now_ms, env768[0 ..< env768.count - 1], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  e7 = env768; e7[78] = 0; e7[79] = 9;
+  #assert oaci_admit_pre_decrypt(cfg_t1, m_la, rcache[..], now_ms, e7[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  e7 = env768; e7[79 + OACI_MLKEM768_CT_BYTES] = 1;
+  #assert oaci_admit_pre_decrypt(cfg_t1, m_la, rcache[..], now_ms, e7[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  e7 = env768; e7[79 + OACI_MLKEM768_CT_BYTES + 47] = 1;
+  #assert oaci_admit_pre_decrypt(cfg_t1, m_la, rcache[..], now_ms, e7[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+
+  // 0x0202 Layout A with HW_PSK + OOB_PSK on Tier 2
+  env1024: [47 + 32 + OACI_MLKEM1024_CT_BYTES + OACI_P256_PUB_BYTES + 48] u8;
+  #assert oaci_write_oa3e_header(OACI_SUITE_MLKEM1024_XCP, 1, obj16[..], 65536, OACI_FLAG_HW_PSK | OACI_FLAG_OOB_PSK, env1024[0..<39]);
+  env1024[78] = 9;
+  for i: 0..<65 { env1024[79 + OACI_MLKEM1024_CT_BYTES + i] = p256_g[i]; }
+  #assert oaci_admit_pre_decrypt(cfg, m_la, rcache[..], now_ms, env1024[0 ..< env1024.count - 1], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  e10 := env1024; e10[79 + OACI_MLKEM1024_CT_BYTES + 64] ^= 1;
+  #assert oaci_admit_pre_decrypt(cfg, m_la, rcache[..], now_ms, e10[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  r_la1024 := oaci_admit_pre_decrypt(cfg, m_la, rcache[..], now_ms, env1024[..], aad_b[..]);
+  #assert r_la1024.status == OACI_STATUS_OK && r_la1024.suite_id == OACI_SUITE_MLKEM1024_XCP;
+
+  // 0x0301 Layout A with and without HW_PSK
+  env_o: [53 + OACI_MK_HQC256_CAPSULE_BYTES + OACI_P256_PUB_BYTES + 48] u8;
+  #assert oaci_write_oa3e_header(OACI_SUITE_ORTHOGONAL_XCP, 1, obj16[..], 262144, fl, env_o[0..<39]);
+  env_o[47] = cast,trunc(u8) (OACI_MK_SUITE_MLKEM1024_HQC256 >> 8);
+  env_o[48] = cast,trunc(u8) (OACI_MK_SUITE_MLKEM1024_HQC256 & 0xFF);
+  #assert cb_store_be32(env_o[..], 49, cast(u32) OACI_MK_HQC256_CAPSULE_BYTES);
+  env_o[84] = 9;
+  for i: 0..<65 { env_o[53 + OACI_MK_HQC256_CAPSULE_BYTES + i] = p256_g[i]; }
+  m_lo := meta; m_lo.request_id[0] = 105;
+  #assert oaci_admit_pre_decrypt(cfg, m_lo, rcache[..], now_ms, env_o[0..<52], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  eo := env_o; eo[47] = 0x02;
+  #assert oaci_admit_pre_decrypt(cfg, m_lo, rcache[..], now_ms, eo[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  eo = env_o; eo[48] = 0x99;
+  #assert oaci_admit_pre_decrypt(cfg, m_lo, rcache[..], now_ms, eo[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  eo = env_o; eo[49] = 1;
+  #assert oaci_admit_pre_decrypt(cfg, m_lo, rcache[..], now_ms, eo[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  eo = env_o; eo[52] ^= 1;
+  #assert oaci_admit_pre_decrypt(cfg, m_lo, rcache[..], now_ms, eo[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  eo = env_o; eo[36] = cast(u8) OACI_FLAG_HW_PSK;
+  #assert oaci_admit_pre_decrypt(cfg, m_lo, rcache[..], now_ms, eo[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  #assert oaci_admit_pre_decrypt(cfg, m_lo, rcache[..], now_ms, env_o[0 ..< env_o.count - 1], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  eo = env_o; eo[84] = 0; eo[85] = 9;
+  #assert oaci_admit_pre_decrypt(cfg, m_lo, rcache[..], now_ms, eo[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  eo = env_o; eo[53 + OACI_MK_HQC256_CAPSULE_BYTES + 64] ^= 1;
+  #assert oaci_admit_pre_decrypt(cfg, m_lo, rcache[..], now_ms, eo[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  r_lo := oaci_admit_pre_decrypt(cfg, m_lo, rcache[..], now_ms, env_o[..], aad_b[..]);
+  #assert r_lo.status == OACI_STATUS_OK && r_lo.suite_id == OACI_SUITE_ORTHOGONAL_XCP && r_lo.mk_suite_id == OACI_MK_SUITE_MLKEM1024_HQC256 && r_lo.kem_family_mask == 0x1B;
+
+  env_o_t1: [53 + OACI_MK_HQC256_CAPSULE_BYTES + OACI_OA3E_WRAPPED_DEK_BYTES + 48] u8;
+  for i: 0..<(53 + OACI_MK_HQC256_CAPSULE_BYTES) { env_o_t1[i] = env_o[i]; }
+  #assert oaci_write_oa3e_header(OACI_SUITE_ORTHOGONAL_XCP, 1, obj16[..], 4096, OACI_FLAG_OOB_PSK, env_o_t1[0..<39]);
+  m_lo_t1 := meta; m_lo_t1.min_tier = OACI_TIER_OPEN; m_lo_t1.request_id[0] = 106;
+  eo_t1 := env_o_t1; eo_t1[53 + OACI_MK_HQC256_CAPSULE_BYTES + 47] = 1;
+  #assert oaci_admit_pre_decrypt(cfg_t1, m_lo_t1, rcache[..], now_ms, eo_t1[..], aad_b[..]).status == OACI_STATUS_INVALID_KEM;
+  #assert oaci_admit_pre_decrypt(cfg_t1, m_lo_t1, rcache[..], now_ms, env_o_t1[..], aad_b[..]).status == OACI_STATUS_OK;
 }

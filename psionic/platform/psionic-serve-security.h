@@ -898,12 +898,29 @@ PSIONIC_SEC_UNUSED static int psionic_file_has_enc_v2_magic(const char *path) {
 
 typedef struct {
     int                        initialized;
+    uint16_t                   default_suite_id;
     coax_t_OaciProviderConfig  cfg;
     coax_t_OaciReplayCache     replay;
+    uint8_t                    kem_ortho_pub[8837];
+    uint8_t                    kem_ortho_sk[128];
+    uint8_t                    kem1024_pub[1600];
+    uint8_t                    kem1024_dk[3200];
     uint8_t                    kem_pub[1216];
     uint8_t                    kem_dk[2432];
+    uint8_t                    hw_psk_sk[32];
+    uint8_t                    hw_psk_pk[65];
+    uint8_t                    shrincs_pk[32];
+    uint8_t                    shrincs_sk[80];
+    coax_t_ShrincsState        shrincs_st;
+    coax_t_SlhDsaWork          slh_ws;
     uint8_t                    sig_sk[32];
     uint8_t                    sig_pk[65];
+    uint8_t                    endpoint_id_pk[32];
+    uint8_t                    release_event_id[32];
+    uint8_t                    binding_sig[4321];
+    size_t                     binding_sig_len;
+    char                      *attestation_evidence_json;
+    size_t                     attestation_evidence_len;
 } PsionicOaciCtx;
 
 PSIONIC_SEC_UNUSED static void psionic_hex_encode_bytes(const uint8_t *src, size_t len, char *out) {
@@ -984,28 +1001,110 @@ PSIONIC_SEC_UNUSED static int psionic_b64_decode_buf(const char *b64, size_t b64
     return 0;
 }
 
-PSIONIC_SEC_UNUSED static int psionic_oaci_init(PsionicOaciCtx *ctx,
-                                                int local_at_level,
-                                                const uint8_t model_merkle_root[32],
-                                                const uint8_t *lora_sha256_opt,
-                                                int max_tokens_limit,
-                                                int max_prompt_bound) {
+PSIONIC_SEC_UNUSED static void psionic_oaci_destroy(PsionicOaciCtx *ctx) {
+    if (!ctx) return;
+    if (ctx->attestation_evidence_json) {
+        free(ctx->attestation_evidence_json);
+        ctx->attestation_evidence_json = NULL;
+    }
+    psionic_secure_zero(ctx, sizeof(*ctx));
+}
+
+PSIONIC_SEC_UNUSED static int psionic_oaci_init_ex(PsionicOaciCtx *ctx,
+                                                   int local_at_level,
+                                                   uint16_t default_suite_id,
+                                                   const uint8_t model_merkle_root[32],
+                                                   const uint8_t *lora_sha256_opt,
+                                                   const uint8_t *release_event_id_opt,
+                                                   const char *attestation_evidence_json_opt,
+                                                   int max_tokens_limit,
+                                                   int max_prompt_bound) {
     if (!ctx || !model_merkle_root) return -1;
+    if (ctx->attestation_evidence_json) {
+        free(ctx->attestation_evidence_json);
+    }
     memset(ctx, 0, sizeof(*ctx));
 
+    uint16_t suite = (default_suite_id == 0x0201u || default_suite_id == 0x0202u || default_suite_id == 0x0301u)
+                   ? default_suite_id : 0x0301u;
+    ctx->default_suite_id = suite;
+
+    /* 1. Generate 0x0301 Orthogonal PQ KEM (X25519 + ML-KEM-1024 + HQC-256) */
+    uint8_t ortho_seed[128];
+    if (psionic_csprng_bytes(ortho_seed, sizeof(ortho_seed)) != 0) return -1;
+    coax_rv_u8 c_oseed = { ortho_seed, 128 };
+    coax_v_u8  c_opub  = { ctx->kem_ortho_pub, 8837 };
+    coax_v_u8  c_osk   = { ctx->kem_ortho_sk, 128 };
+    int ok_ortho = oaci_ortho_xmh_keygen(c_oseed, c_opub, c_osk) ? 1 : 0;
+    psionic_secure_zero(ortho_seed, sizeof(ortho_seed));
+    if (!ok_ortho) {
+        psionic_oaci_destroy(ctx);
+        return -1;
+    }
+
+    /* 2. Generate 0x0202 Hybrid ML-KEM-1024 keypair */
+    uint8_t kem1024_seed[96];
+    if (psionic_csprng_bytes(kem1024_seed, sizeof(kem1024_seed)) != 0) {
+        psionic_oaci_destroy(ctx);
+        return -1;
+    }
+    coax_rv_u8 c_s1024 = { kem1024_seed, 96 };
+    coax_v_u8  c_p1024 = { ctx->kem1024_pub, 1600 };
+    coax_v_u8  c_d1024 = { ctx->kem1024_dk, 3200 };
+    int ok_k1024 = oaci_kem1024_keygen(c_s1024, c_p1024, c_d1024) ? 1 : 0;
+    psionic_secure_zero(kem1024_seed, sizeof(kem1024_seed));
+    if (!ok_k1024) {
+        psionic_oaci_destroy(ctx);
+        return -1;
+    }
+
+    /* 3. Generate 0x0201 Hybrid ML-KEM-768 keypair */
     uint8_t kem_seed[96];
-    if (psionic_csprng_bytes(kem_seed, sizeof(kem_seed)) != 0) return -1;
+    if (psionic_csprng_bytes(kem_seed, sizeof(kem_seed)) != 0) {
+        psionic_oaci_destroy(ctx);
+        return -1;
+    }
     coax_rv_u8 c_seed = { kem_seed, 96 };
     coax_v_u8  c_pub  = { ctx->kem_pub, 1216 };
     coax_v_u8  c_dk   = { ctx->kem_dk, 2432 };
     int ok_kem = oaci_kem768_keygen(c_seed, c_pub, c_dk) ? 1 : 0;
     psionic_secure_zero(kem_seed, sizeof(kem_seed));
     if (!ok_kem) {
-        psionic_secure_zero(ctx, sizeof(*ctx));
+        psionic_oaci_destroy(ctx);
         return -1;
     }
 
-    /* Generate P-256 signing keypair for blind_usage receipts */
+    /* 4. Generate HW_PSK P-256 ECDH keypair (advertised & enforced when AtLevel >= 2) */
+    int ok_hw = 0;
+    for (int attempt = 0; attempt < 8 && !ok_hw; attempt++) {
+        if (psionic_csprng_bytes(ctx->hw_psk_sk, 32u) != 0) break;
+        coax_v_u8 c_hsk = { ctx->hw_psk_sk, 32 };
+        coax_v_u8 c_hpk = { ctx->hw_psk_pk, 65 };
+        if (p256_public_key(c_hsk, c_hpk)) ok_hw = 1;
+    }
+    if (!ok_hw) {
+        psionic_oaci_destroy(ctx);
+        return -1;
+    }
+
+    /* 5. Generate SHRINCS (0x02) hash-only receipt & attestation binding keypair */
+    uint8_t sh_seed[48];
+    if (psionic_csprng_bytes(sh_seed, sizeof(sh_seed)) != 0) {
+        psionic_oaci_destroy(ctx);
+        return -1;
+    }
+    coax_rv_u8 c_sh_seed = { sh_seed, 48 };
+    coax_v_u8  c_sh_pk   = { ctx->shrincs_pk, 32 };
+    coax_v_u8  c_sh_sk   = { ctx->shrincs_sk, 80 };
+    coax_v_t_ShrincsState c_sh_st = { &ctx->shrincs_st, 1 };
+    int ok_sh = (oaci_shrincs_keygen(c_sh_seed, c_sh_pk, c_sh_sk) && oaci_shrincs_state_init(c_sh_st)) ? 1 : 0;
+    psionic_secure_zero(sh_seed, sizeof(sh_seed));
+    if (!ok_sh) {
+        psionic_oaci_destroy(ctx);
+        return -1;
+    }
+
+    /* 6. Generate legacy P-256 (0x00) receipt keypair */
     int ok_sig = 0;
     for (int attempt = 0; attempt < 8 && !ok_sig; attempt++) {
         if (psionic_csprng_bytes(ctx->sig_sk, 32u) != 0) break;
@@ -1014,17 +1113,18 @@ PSIONIC_SEC_UNUSED static int psionic_oaci_init(PsionicOaciCtx *ctx,
         if (p256_public_key(c_sk, c_pk)) ok_sig = 1;
     }
     if (!ok_sig) {
-        psionic_secure_zero(ctx, sizeof(*ctx));
+        psionic_oaci_destroy(ctx);
         return -1;
     }
 
     coax_v_t_OaciReplayCache c_rc = { &ctx->replay, 1 };
     if (!oaci_replay_init(c_rc)) {
-        psionic_secure_zero(ctx, sizeof(*ctx));
+        psionic_oaci_destroy(ctx);
         return -1;
     }
 
-    ctx->cfg.local_at_level = (int64_t)((local_at_level >= 1 && local_at_level <= 6) ? local_at_level : 1);
+    int eff_tier = (local_at_level >= 1 && local_at_level <= 6) ? local_at_level : 1;
+    ctx->cfg.local_at_level = (int64_t)eff_tier;
     ctx->cfg.posture_intact = 1;
     memcpy(ctx->cfg.loaded_model_merkle_root.e, model_merkle_root, 32u);
     if (lora_sha256_opt) {
@@ -1035,13 +1135,75 @@ PSIONIC_SEC_UNUSED static int psionic_oaci_init(PsionicOaciCtx *ctx,
     }
     ctx->cfg.max_tokens_limit = (int64_t)((max_tokens_limit > 0) ? max_tokens_limit : 4096);
     ctx->cfg.max_prompt_bound = (int64_t)((max_prompt_bound > 0) ? max_prompt_bound : 32768);
+
+    const uint8_t *active_pk = (suite == 0x0301u) ? ctx->kem_ortho_pub
+                             : ((suite == 0x0202u) ? ctx->kem1024_pub : ctx->kem_pub);
+    int64_t active_pk_len    = (suite == 0x0301u) ? 8837
+                             : ((suite == 0x0202u) ? 1600 : 1216);
+    coax_rv_u8 c_act_pk = { active_pk, active_pk_len };
+    coax_string cs_act  = { (const char *)active_pk, active_pk_len };
+    coax_t_S_Digest dg_ep = S_hash(cs_act);
+    if (dg_ep.error != 0) {
+        psionic_oaci_destroy(ctx);
+        return -1;
+    }
+    for (size_t i = 0; i < 8u; i++) {
+        uint32_t w = dg_ep.words.e[i];
+        ctx->endpoint_id_pk[i * 4u + 0u] = (uint8_t)(w >> 24);
+        ctx->endpoint_id_pk[i * 4u + 1u] = (uint8_t)(w >> 16);
+        ctx->endpoint_id_pk[i * 4u + 2u] = (uint8_t)(w >> 8);
+        ctx->endpoint_id_pk[i * 4u + 3u] = (uint8_t)w;
+    }
+
+    if (release_event_id_opt) {
+        memcpy(ctx->release_event_id, release_event_id_opt, 32u);
+    } else if (psionic_csprng_bytes(ctx->release_event_id, 32u) != 0) {
+        psionic_oaci_destroy(ctx);
+        return -1;
+    }
+
+    /* Pre-sign openagents.att.v2 binding under SHRINCS (sig_alg = 2) */
+    coax_rv_u8 c_ep_rv  = { ctx->endpoint_id_pk, 32 };
+    coax_rv_u8 c_hw_rv  = { (eff_tier >= 2) ? ctx->hw_psk_pk : NULL, (eff_tier >= 2) ? 65 : 0 };
+    coax_rv_u8 c_rel_rv = { ctx->release_event_id, 32 };
+    coax_rv_u8 c_mmr_rv = { ctx->cfg.loaded_model_merkle_root.e, 32 };
+    coax_rv_u8 c_lor_rv = { ctx->cfg.loaded_lora_sha256.e, 32 };
+    coax_v_t_SlhDsaWork c_ws = { &ctx->slh_ws, 1 };
+    coax_rv_u8 c_sh_sk_rv = { ctx->shrincs_sk, 80 };
+    coax_v_u8  c_bsig     = { ctx->binding_sig, 4321 };
+    int64_t bsig_n = oaci_sign_binding_v2_shrincs(
+        c_ep_rv, c_act_pk, c_hw_rv, c_rel_rv, c_mmr_rv, c_lor_rv,
+        c_ws, c_sh_st, c_sh_sk_rv, c_bsig);
+    if (bsig_n <= 0) {
+        psionic_oaci_destroy(ctx);
+        return -1;
+    }
+    ctx->binding_sig_len = (size_t)bsig_n;
+
+    if (attestation_evidence_json_opt && attestation_evidence_json_opt[0]) {
+        size_t ev_len = strlen(attestation_evidence_json_opt);
+        ctx->attestation_evidence_json = (char *)malloc(ev_len + 1u);
+        if (!ctx->attestation_evidence_json) {
+            psionic_oaci_destroy(ctx);
+            return -1;
+        }
+        memcpy(ctx->attestation_evidence_json, attestation_evidence_json_opt, ev_len + 1u);
+        ctx->attestation_evidence_len = ev_len;
+    }
+
     ctx->initialized = 1;
     return 0;
 }
 
-PSIONIC_SEC_UNUSED static void psionic_oaci_destroy(PsionicOaciCtx *ctx) {
-    if (!ctx) return;
-    psionic_secure_zero(ctx, sizeof(*ctx));
+PSIONIC_SEC_UNUSED static int psionic_oaci_init(PsionicOaciCtx *ctx,
+                                                int local_at_level,
+                                                const uint8_t model_merkle_root[32],
+                                                const uint8_t *lora_sha256_opt,
+                                                int max_tokens_limit,
+                                                int max_prompt_bound) {
+    return psionic_oaci_init_ex(ctx, local_at_level, 0x0201u,
+                                model_merkle_root, lora_sha256_opt, NULL, NULL,
+                                max_tokens_limit, max_prompt_bound);
 }
 #endif /* PSIONIC_HAS_OACI_COAX */
 

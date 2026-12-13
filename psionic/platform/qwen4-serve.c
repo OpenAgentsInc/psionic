@@ -127,6 +127,7 @@ static int64_t wall_epoch_ms(void) {
 #else
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -651,7 +652,27 @@ static int write_all(int fd, const void *buf, size_t len) {
 static Q4_THREAD_LOCAL char g_tls_cors_origin[256];
 
 #define Q4_CORS_ALLOW_HEADERS \
-    "Content-Type, Authorization, X-Psionic-Cache-Salt, X-OpenAgents-Fail-Fast, X-Psionic-Wait, X-OpenCode-Session-Id, X-Psionic-Parent-Call-Id, X-Psionic-Turn-Index, X-Psionic-Anchor-Effort, X-Mesh-Request-Tier, X-Mesh-Scope"
+    "Content-Type, Authorization, X-Psionic-Cache-Salt, X-OpenAgents-Fail-Fast, X-Psionic-Wait, X-OpenCode-Session-Id, X-Psionic-Parent-Call-Id, X-Psionic-Turn-Index, X-Psionic-Anchor-Effort, X-Mesh-Request-Tier, X-Mesh-Scope, X-Oaci-Version, X-Oaci-Request-Id, X-Oaci-Blind-Route, X-Psionic-Compute-Logits, X-Psionic-Hsm-Receipt"
+
+static int send_bin_resp_ex(int fd, int status, const char *reason, const char *extra_hdrs,
+                            const void *data, size_t data_len) {
+    char cors_hdr[320];
+    psionic_format_cors_headers(g_tls_cors_origin, cors_hdr, sizeof(cors_hdr));
+    char hdr[1280];
+    int hn = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 %d %s\r\n"
+                      "Content-Type: application/octet-stream\r\n"
+                      "%s"
+                      "Access-Control-Allow-Headers: " Q4_CORS_ALLOW_HEADERS "\r\n"
+                      "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                      "%s"
+                      "Content-Length: %zu\r\n"
+                      "Connection: close\r\n\r\n",
+                      status, reason, cors_hdr, extra_hdrs ? extra_hdrs : "", data_len);
+    if (hn < 0 || (size_t)hn >= sizeof(hdr)) return -1;
+    if (write_all(fd, hdr, (size_t)hn) != 0) return -1;
+    return (data_len > 0 && data) ? write_all(fd, data, data_len) : 0;
+}
 
 static int send_json_resp_ex(int fd, int status, const char *reason, const char *extra_hdrs,
                              const char *json, size_t json_len) {
@@ -915,6 +936,11 @@ typedef struct {
     Q4AtomicI64           g2_used_bytes_snap;
     Q4AtomicI64           pool_zdr_zeroings_snap;
     Q4AtomicInt           last_prefill_chunk_toks;
+    int                   layer_start;
+    int                   layer_end;
+    int                   stage_index;
+    uint32_t              topology_gen;
+    char                  next_stage_url[512];
 #ifdef QWEN4_HAS_BATCH_SCHEDULER
     Qwen4Session         *slot_sessions[PS_BATCH_MAX_SLOTS];
     int64_t               slot_req_ids[PS_BATCH_MAX_SLOTS];
@@ -1034,13 +1060,20 @@ Q4_WEAK_HOOK int qwen4_vision_worker_encode_rgb(Qwen4VisionWorker *wk, const uin
     (void)wk; (void)rgb; (void)w; (void)h; (void)minp; (void)maxp; (void)out_e; (void)out_g; (void)err; (void)cap;
     return QWEN4_VISION_BAD_MMPROJ;
 }
-#endif
-
-#ifndef QWEN4_CUSTOM_CACHE_HOOKS
-Q4_WEAK_HOOK void qwen4_session_set_ws_drafter(Qwen4Session *s, const Qwen4WorkspaceDrafter *d) {
-    (void)s;
-    (void)d;
+#ifndef QWEN4_CUSTOM_STAGE_HOOKS
+Q4_WEAK_HOOK int qwen4_session_hc_dim(const Qwen4Session *s) { (void)s; return 8192; }
+Q4_WEAK_HOOK int qwen4_session_n_layers(const Qwen4Session *s) { (void)s; return 40; }
+Q4_WEAK_HOOK int qwen4_forward_stage(Qwen4Session *s, const int32_t *tokens, const float *in_res_hc,
+                                     int seq_pos, int n_tokens, int compute_last_logits, float *out_res_hc) {
+    (void)s; (void)tokens; (void)in_res_hc; (void)seq_pos; (void)n_tokens; (void)compute_last_logits; (void)out_res_hc;
+    return -1;
 }
+Q4_WEAK_HOOK int qwen4_set_external_logits(Qwen4Session *s, const float *logits, int n_vocab) {
+    (void)s; (void)logits; (void)n_vocab;
+    return -1;
+}
+#endif
+#endif
 
 typedef int (*Qwen4ExecCloseCheckFn)(void *ctx, int slot_idx,
                                      const int32_t *accepted_toks, int accepted_count,
@@ -1107,6 +1140,12 @@ Q4_WEAK_HOOK int qwen4_step_mtp_slots(Qwen4Session **slots,
 Q4_WEAK_HOOK int qwen4_calibrate_spec_roofline(Qwen4Session *s, double *out_base_ms, double *out_gamma_ms) {
     (void)s; (void)out_base_ms; (void)out_gamma_ms;
     return -1;
+}
+
+#ifndef QWEN4_CUSTOM_CACHE_HOOKS
+Q4_WEAK_HOOK void qwen4_session_set_ws_drafter(Qwen4Session *s, const Qwen4WorkspaceDrafter *d) {
+    (void)s;
+    (void)d;
 }
 
 Q4_WEAK_HOOK void qwen4_session_set_cache_policy(Qwen4Session *s, uint64_t req_salt_id, int64_t now_ms, int64_t ttl_ms, int zdr_mode) {
@@ -4016,7 +4055,7 @@ typedef struct {
 
 /* Non-mutating lookahead check for lossless </exec_call> truncation inside speculative verify.
    Returns first index i in [0, accepted_count) that closes </exec_call>, or -1 if none. */
-static int q4_exec_spec_close_check(void *vctx, int slot_idx,
+PSIONIC_SEC_UNUSED static int q4_exec_spec_close_check(void *vctx, int slot_idx,
                                     const int32_t *accepted_toks, int accepted_count,
                                     int32_t bonus_tok) {
     (void)bonus_tok;
@@ -5462,6 +5501,456 @@ static void handle_inference_batched(ServerState *sv, int fd,
 }
 #endif /* QWEN4_HAS_BATCH_SCHEDULER */
 
+/* ---- Mode S2 Partial-Layer GPU Split (`HSM1`) Client & Stage Handlers ---- */
+
+static int q4_parse_hsm1_url(const char *url, char *host_out, size_t host_cap,
+                             int *port_out, char *path_out, size_t path_cap) {
+    if (!url || !url[0] || !host_out || host_cap < 4 || !port_out || !path_out || path_cap < 32) return -1;
+    const char *p = url;
+    if (strncmp(p, "http://", 7) == 0) p += 7;
+    else if (strncmp(p, "https://", 8) == 0) return -1;
+
+    const char *slash = strchr(p, '/');
+    const char *authority_end = slash ? slash : (p + strlen(p));
+    if (authority_end <= p) return -1;
+
+    const char *host_beg = p;
+    const char *host_end = authority_end;
+    int port = 80;
+    if (*p == '[') {
+        const char *rb = memchr(p, ']', (size_t)(authority_end - p));
+        if (!rb) return -1;
+        host_beg = p + 1;
+        host_end = rb;
+        if (rb + 1 < authority_end && *(rb + 1) == ':') {
+            port = atoi(rb + 2);
+        }
+    } else {
+        const char *colon = memchr(p, ':', (size_t)(authority_end - p));
+        if (colon) {
+            host_end = colon;
+            port = atoi(colon + 1);
+        }
+    }
+    size_t hlen = (size_t)(host_end - host_beg);
+    if (hlen == 0 || hlen >= host_cap || port <= 0 || port > 65535) return -1;
+    memcpy(host_out, host_beg, hlen);
+    host_out[hlen] = '\0';
+    *port_out = port;
+
+    if (!slash || strcmp(slash, "/") == 0) {
+        snprintf(path_out, path_cap, "/v1/internal/hsm1/forward");
+    } else {
+        size_t slen = strlen(slash);
+        if (slen >= path_cap) return -1;
+        if (slash[slen - 1u] == '/') {
+            snprintf(path_out, path_cap, "%.*s/v1/internal/hsm1/forward", (int)(slen - 1u), slash);
+        } else {
+            memcpy(path_out, slash, slen + 1u);
+        }
+    }
+    return 0;
+}
+
+static int q4_post_hsm1_stage(const char *next_stage_url,
+                              const uint8_t *frame, size_t frame_len,
+                              int compute_logits,
+                              float *out_logits, int n_vocab,
+                              char *out_receipt_hdr, size_t receipt_cap) {
+    if (out_receipt_hdr && receipt_cap > 0) out_receipt_hdr[0] = '\0';
+    char host[256] = {0}, path[256] = {0}, port_str[16] = {0};
+    int port = 0;
+    if (q4_parse_hsm1_url(next_stage_url, host, sizeof(host), &port, path, sizeof(path)) != 0) return -1;
+    snprintf(port_str, sizeof(port_str), "%d", port);
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) return -1;
+
+    int sfd = -1;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+#ifdef _WIN32
+        SOCKET ws = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (ws == INVALID_SOCKET) continue;
+        int cand = (int)ws;
+#else
+        int cand = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (cand < 0) continue;
+#endif
+        int nd = 1;
+        setsockopt(Q4_SOCK(cand), IPPROTO_TCP, TCP_NODELAY, (const char *)&nd, (int)sizeof(nd));
+#ifdef _WIN32
+        DWORD tmo_ms = 60000;
+        setsockopt(Q4_SOCK(cand), SOL_SOCKET, SO_RCVTIMEO, (const char *)&tmo_ms, (int)sizeof(tmo_ms));
+        setsockopt(Q4_SOCK(cand), SOL_SOCKET, SO_SNDTIMEO, (const char *)&tmo_ms, (int)sizeof(tmo_ms));
+#else
+        struct timeval tv;
+        tv.tv_sec = 60;
+        tv.tv_usec = 0;
+        setsockopt(cand, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(cand, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+        if (connect(Q4_SOCK(cand), ai->ai_addr, (int)ai->ai_addrlen) == 0) {
+            sfd = cand;
+            break;
+        }
+        q4_sock_close(cand);
+    }
+    freeaddrinfo(res);
+    if (sfd < 0) return -1;
+
+    char req_hdr[768];
+    int hn = snprintf(req_hdr, sizeof(req_hdr),
+                      "POST %s HTTP/1.1\r\n"
+                      "Host: %s:%d\r\n"
+                      "Content-Type: application/octet-stream\r\n"
+                      "X-Psionic-Compute-Logits: %d\r\n"
+                      "Content-Length: %zu\r\n"
+                      "Connection: close\r\n\r\n",
+                      path, host, port, compute_logits ? 1 : 0, frame_len);
+    if (hn < 0 || (size_t)hn >= sizeof(req_hdr) ||
+        write_all(sfd, req_hdr, (size_t)hn) != 0 ||
+        write_all(sfd, frame, frame_len) != 0) {
+        q4_sock_close(sfd);
+        return -1;
+    }
+
+    Buf rb = {0};
+    char tmp[16384];
+    size_t rhdr_end = 0;
+    while (rhdr_end == 0 && rb.len < (32u * 1024u * 1024u)) {
+#ifdef _WIN32
+        int n = recv(Q4_SOCK(sfd), tmp, (int)sizeof(tmp), 0);
+#else
+        ssize_t n = recv(sfd, tmp, sizeof(tmp), 0);
+#endif
+        if (n <= 0) { buf_free(&rb); q4_sock_close(sfd); return -1; }
+        if (buf_add(&rb, tmp, (size_t)n) != 0) { buf_free(&rb); q4_sock_close(sfd); return -1; }
+        const char *sep = strstr(rb.data, "\r\n\r\n");
+        if (sep) rhdr_end = (size_t)(sep - rb.data) + 4u;
+    }
+    if (rhdr_end == 0) {
+        buf_free(&rb);
+        q4_sock_close(sfd);
+        return -1;
+    }
+    int status_code = 0;
+    if (sscanf(rb.data, "HTTP/%*d.%*d %d", &status_code) != 1 || status_code != 200) {
+        buf_free(&rb);
+        q4_sock_close(sfd);
+        return -1;
+    }
+    if (out_receipt_hdr && receipt_cap > 0) {
+        (void)psionic_extract_http_header(rb.data, rhdr_end, "X-Psionic-Hsm-Receipt", out_receipt_hdr, receipt_cap);
+    }
+    size_t rclen = parse_content_length(rb.data, rhdr_end);
+    if (rclen > (32u * 1024u * 1024u)) {
+        buf_free(&rb);
+        q4_sock_close(sfd);
+        return -1;
+    }
+    while (rb.len < rhdr_end + rclen) {
+#ifdef _WIN32
+        int n = recv(Q4_SOCK(sfd), tmp, (int)sizeof(tmp), 0);
+#else
+        ssize_t n = recv(sfd, tmp, sizeof(tmp), 0);
+#endif
+        if (n <= 0) { buf_free(&rb); q4_sock_close(sfd); return -1; }
+        if (buf_add(&rb, tmp, (size_t)n) != 0) { buf_free(&rb); q4_sock_close(sfd); return -1; }
+    }
+    q4_sock_close(sfd);
+
+    if (compute_logits) {
+        size_t want_bytes = (size_t)n_vocab * sizeof(float);
+        if (!out_logits || n_vocab <= 0 || rclen != want_bytes) {
+            buf_free(&rb);
+            return -1;
+        }
+        memcpy(out_logits, rb.data + rhdr_end, want_bytes);
+    }
+    buf_free(&rb);
+    return 0;
+}
+
+static int q4_exec_prefill(ServerState *sv, const int32_t *ids, int n_ids,
+                           int compute_last_logits, uint64_t req_id) {
+    if (!sv || !sv->sess) return -1;
+    if (sv->next_stage_url[0] == '\0') {
+        return qwen4_prefill(sv->sess, ids, n_ids, compute_last_logits);
+    }
+    if (!ids || n_ids <= 0) return -1;
+    int hc_dim = qwen4_session_hc_dim(sv->sess);
+    int n_vocab = qwen4_session_vocab_size(sv->sess);
+    if (hc_dim <= 0 || hc_dim > 32768 || n_vocab <= 0) return -1;
+
+    uint32_t tgen = sv->topology_gen ? sv->topology_gen : 1u;
+    int next_layer = (sv->layer_end > 0) ? sv->layer_end : qwen4_session_n_layers(sv->sess);
+    size_t max_rows = 64u;
+    size_t res_cap_floats = max_rows * (size_t)hc_dim;
+    size_t frame_cap = 48u + res_cap_floats * sizeof(float) + 4u;
+
+    float *res_buf = (float *)malloc(res_cap_floats * sizeof(float));
+    uint8_t *frame_buf = (uint8_t *)malloc(frame_cap);
+    float *ext_logits = compute_last_logits ? (float *)malloc((size_t)n_vocab * sizeof(float)) : NULL;
+    if (!res_buf || !frame_buf || (compute_last_logits && !ext_logits)) {
+        free(res_buf);
+        free(frame_buf);
+        free(ext_logits);
+        return -1;
+    }
+
+    int rc = 0;
+    for (int off = 0; off < n_ids; off += 64) {
+        int chunk = n_ids - off;
+        if (chunk > 64) chunk = 64;
+        int is_last = (off + chunk == n_ids) ? 1 : 0;
+        int want_lg = (is_last && compute_last_logits) ? 1 : 0;
+        int seq_pos = qwen4_session_pos(sv->sess);
+
+        if (qwen4_forward_stage(sv->sess, ids + off, NULL, seq_pos, chunk, 0, res_buf) != 0) {
+            rc = -1;
+            break;
+        }
+
+        coax_t_HsmFrameHeader fh;
+        memset(&fh, 0, sizeof(fh));
+        fh.topology_gen = tgen;
+        fh.seq_pos = (int64_t)seq_pos;
+        fh.req_id = req_id ? req_id : 1ULL;
+        fh.stage_from = (int64_t)sv->stage_index;
+        fh.stage_to = (int64_t)(sv->stage_index + 1);
+        fh.layer_next = (int64_t)next_layer;
+        fh.rows = (int64_t)chunk;
+        fh.hidden_dim = (int64_t)hc_dim;
+        fh.kv_dim = 0;
+
+        float dummy_kv = 0.0f;
+        coax_v_f32 c_res = { res_buf, (int64_t)chunk * (int64_t)hc_dim };
+        coax_v_f32 c_kv  = { &dummy_kv, 0 };
+        coax_v_u8  c_out = { frame_buf, (int64_t)frame_cap };
+        int64_t flen = hsm_frame_encode(fh, c_res, c_kv, c_out);
+        if (flen <= 0) {
+            rc = -1;
+            break;
+        }
+        if (q4_post_hsm1_stage(sv->next_stage_url, frame_buf, (size_t)flen,
+                               want_lg, want_lg ? ext_logits : NULL, n_vocab, NULL, 0) != 0) {
+            rc = -1;
+            break;
+        }
+        if (want_lg) {
+            if (qwen4_set_external_logits(sv->sess, ext_logits, n_vocab) != 0) {
+                rc = -1;
+                break;
+            }
+        }
+    }
+
+    free(res_buf);
+    free(frame_buf);
+    free(ext_logits);
+    return rc;
+}
+
+static int q4_exec_step(ServerState *sv, int32_t tok, int compute_logits, uint64_t req_id) {
+    if (!sv || !sv->sess) return -1;
+    if (sv->next_stage_url[0] == '\0') {
+        return qwen4_step(sv->sess, tok, compute_logits);
+    }
+    return q4_exec_prefill(sv, &tok, 1, compute_logits, req_id);
+}
+
+static uint32_t q4_read_le32_raw(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void handle_hsm1_forward(ServerState *sv, int fd,
+                                const char *hdr, size_t hdr_len,
+                                const uint8_t *body, size_t body_len) {
+    if (!sv || !sv->sess) {
+        send_error_json(fd, 503, "Service Unavailable", "session not initialized");
+        return;
+    }
+    char cl_hdr[32] = {0};
+    int want_logits = 0;
+    if (hdr && hdr_len > 0 && psionic_extract_http_header(hdr, hdr_len, "X-Psionic-Compute-Logits", cl_hdr, sizeof(cl_hdr))) {
+        want_logits = (atoi(cl_hdr) != 0) ? 1 : 0;
+    }
+
+    q4_mutex_lock(&sv->mu);
+    q4_atomic_store_int(&sv->sv_mu_held, 1);
+    q4_atomic_store_int(&sv->engine_busy, 1);
+
+    int hc_dim = qwen4_session_hc_dim(sv->sess);
+    int n_vocab = qwen4_session_vocab_size(sv->sess);
+    uint32_t tgen = sv->topology_gen ? sv->topology_gen : 1u;
+    int exp_stage = sv->stage_index;
+    int exp_layer = sv->layer_start;
+
+    if (hc_dim <= 0 || hc_dim > 32768 || n_vocab <= 0) {
+        q4_atomic_store_int(&sv->engine_busy, 0);
+        q4_atomic_store_int(&sv->sv_mu_held, 0);
+        q4_mutex_unlock(&sv->mu);
+        send_error_json(fd, 500, "Internal Server Error", "invalid session geometry");
+        return;
+    }
+
+    /* Reset stage-local KV/GDN state when an authenticated turn begins at seq_pos == 0 */
+    if (body && body_len >= 52u &&
+        q4_read_le32_raw(body + 0) == 0x314D5348u &&
+        q4_read_le32_raw(body + 4) == 1u &&
+        q4_read_le32_raw(body + 8) == tgen &&
+        q4_read_le32_raw(body + 12) == 0u &&
+        (int)q4_read_le32_raw(body + 28) == exp_stage &&
+        (int)q4_read_le32_raw(body + 32) == exp_layer &&
+        qwen4_session_pos(sv->sess) != 0) {
+        qwen4_session_reset(sv->sess);
+    }
+
+    int cur_pos = qwen4_session_pos(sv->sess);
+    size_t max_floats = 64u * (size_t)hc_dim;
+    float *in_res = (float *)malloc(max_floats * sizeof(float));
+    float *out_res = (float *)malloc(max_floats * sizeof(float));
+    if (!in_res || !out_res) {
+        free(in_res);
+        free(out_res);
+        q4_atomic_store_int(&sv->engine_busy, 0);
+        q4_atomic_store_int(&sv->sv_mu_held, 0);
+        q4_mutex_unlock(&sv->mu);
+        send_error_json(fd, 500, "Internal Server Error", "out of memory");
+        return;
+    }
+
+    float dummy_kv = 0.0f;
+    coax_v_u8  c_frame = { (uint8_t *)(uintptr_t)body, (int64_t)body_len };
+    coax_v_f32 c_in    = { in_res, (int64_t)max_floats };
+    coax_v_f32 c_kv    = { &dummy_kv, 0 };
+    coax_t_HsmFrameHeader dec = hsm_frame_decode(
+        c_frame, tgen, (int64_t)exp_stage, (int64_t)exp_layer,
+        (int64_t)cur_pos, (int64_t)hc_dim, 0, c_in, c_kv);
+
+    if (dec.status != 0) {
+        free(in_res);
+        free(out_res);
+        q4_atomic_store_int(&sv->engine_busy, 0);
+        q4_atomic_store_int(&sv->sv_mu_held, 0);
+        q4_mutex_unlock(&sv->mu);
+        int http_st = (dec.status == 3 || dec.status == 4) ? 409 : 400;
+        send_error_json(fd, http_st, (http_st == 409) ? "Conflict" : "Bad Request", "HSM1 frame rejected");
+        return;
+    }
+
+    int is_final_stage = (sv->next_stage_url[0] == '\0') ? 1 : 0;
+    int stage_rc = qwen4_forward_stage(
+        sv->sess, NULL, in_res, (int)dec.seq_pos, (int)dec.rows,
+        is_final_stage ? want_logits : 0, out_res);
+    if (stage_rc != 0) {
+        free(in_res);
+        free(out_res);
+        q4_atomic_store_int(&sv->engine_busy, 0);
+        q4_atomic_store_int(&sv->sv_mu_held, 0);
+        q4_mutex_unlock(&sv->mu);
+        send_error_json(fd, 500, "Internal Server Error", "qwen4_forward_stage failed");
+        return;
+    }
+
+    int64_t n_el = dec.rows * (int64_t)hc_dim;
+    int64_t wb = qwen4_allocated_bytes(sv->sess);
+    if (wb <= 0) wb = 1;
+    coax_v_f32 c_rin  = { in_res, n_el };
+    coax_v_f32 c_rout = { out_res, n_el };
+    coax_t_HsmStageReceipt rcpt = hsm_build_stage_receipt(
+        (int64_t)sv->stage_index, (int64_t)tgen, dec.req_id, dec.seq_pos,
+        wb, 0, c_rin, c_rout);
+
+    char in_hex[65] = {0}, out_hex[65] = {0}, extra_hdr[384] = {0};
+    if (rcpt.valid) {
+        for (int i = 0; i < 32; i++) {
+            snprintf(in_hex + i * 2, 3, "%02x", rcpt.input_sha256.e[i]);
+            snprintf(out_hex + i * 2, 3, "%02x", rcpt.output_sha256.e[i]);
+        }
+        snprintf(extra_hdr, sizeof(extra_hdr),
+                 "X-Psionic-Hsm-Receipt: stage=%d;gen=%u;pos=%d;in=%s;out=%s\r\n",
+                 sv->stage_index, tgen, (int)dec.seq_pos, in_hex, out_hex);
+    }
+
+    float *resp_logits = want_logits ? (float *)malloc((size_t)n_vocab * sizeof(float)) : NULL;
+    if (want_logits && !resp_logits) {
+        free(in_res);
+        free(out_res);
+        q4_atomic_store_int(&sv->engine_busy, 0);
+        q4_atomic_store_int(&sv->sv_mu_held, 0);
+        q4_mutex_unlock(&sv->mu);
+        send_error_json(fd, 500, "Internal Server Error", "out of memory");
+        return;
+    }
+
+    if (!is_final_stage) {
+        int next_layer = (sv->layer_end > 0) ? sv->layer_end : qwen4_session_n_layers(sv->sess);
+        size_t fcap = 48u + (size_t)n_el * sizeof(float) + 4u;
+        uint8_t *fbuf = (uint8_t *)malloc(fcap);
+        coax_t_HsmFrameHeader nh;
+        memset(&nh, 0, sizeof(nh));
+        nh.topology_gen = tgen;
+        nh.seq_pos = dec.seq_pos;
+        nh.req_id = dec.req_id;
+        nh.stage_from = (int64_t)sv->stage_index;
+        nh.stage_to = (int64_t)(sv->stage_index + 1);
+        nh.layer_next = (int64_t)next_layer;
+        nh.rows = dec.rows;
+        nh.hidden_dim = (int64_t)hc_dim;
+        nh.kv_dim = 0;
+        coax_v_u8 c_fout = { fbuf, (int64_t)fcap };
+        int64_t flen = fbuf ? hsm_frame_encode(nh, c_rout, c_kv, c_fout) : 0;
+        int fwd_rc = (flen > 0)
+            ? q4_post_hsm1_stage(sv->next_stage_url, fbuf, (size_t)flen,
+                                 want_logits, resp_logits, n_vocab, NULL, 0)
+            : -1;
+        free(fbuf);
+        free(in_res);
+        free(out_res);
+        q4_atomic_store_int(&sv->engine_busy, 0);
+        q4_atomic_store_int(&sv->sv_mu_held, 0);
+        q4_mutex_unlock(&sv->mu);
+        if (fwd_rc != 0) {
+            free(resp_logits);
+            send_error_json(fd, 502, "Bad Gateway", "downstream HSM1 stage failed");
+            return;
+        }
+    } else {
+        if (want_logits) {
+            const float *lg = qwen4_logits(sv->sess);
+            if (!lg) {
+                free(resp_logits);
+                free(in_res);
+                free(out_res);
+                q4_atomic_store_int(&sv->engine_busy, 0);
+                q4_atomic_store_int(&sv->sv_mu_held, 0);
+                q4_mutex_unlock(&sv->mu);
+                send_error_json(fd, 500, "Internal Server Error", "missing stage logits");
+                return;
+            }
+            memcpy(resp_logits, lg, (size_t)n_vocab * sizeof(float));
+        }
+        free(in_res);
+        free(out_res);
+        q4_atomic_store_int(&sv->engine_busy, 0);
+        q4_atomic_store_int(&sv->sv_mu_held, 0);
+        q4_mutex_unlock(&sv->mu);
+    }
+
+    if (want_logits) {
+        (void)send_bin_resp_ex(fd, 200, "OK", extra_hdr[0] ? extra_hdr : NULL,
+                               resp_logits, (size_t)n_vocab * sizeof(float));
+    } else {
+        (void)send_json_resp_ex(fd, 200, "OK", extra_hdr[0] ? extra_hdr : NULL, "{}", 2u);
+    }
+    free(resp_logits);
+}
+
 static void handle_inference(ServerState *sv, int fd,
                              const char *hdr, size_t hdr_len,
                              const char *body, size_t body_len, int is_responses) {
@@ -5478,6 +5967,7 @@ static void handle_inference(ServerState *sv, int fd,
 
     int stream = js_get_bool(body, end, "stream", 0);
     int cache_prompt = js_get_bool(body, end, "cache_prompt", 1);
+    if (sv->next_stage_url[0] != '\0') cache_prompt = 0;
     int parallel_tool_calls = js_get_bool(body, end, "parallel_tool_calls", 0);
     int enable_xml_skip = js_get_bool(body, end, "xml_skip", 1);
     int default_exec_vm = (sv->enable_exec_vm || (sv->exec_modules_dir && sv->exec_modules_dir[0])) ? 1 : 0;
@@ -5855,7 +6345,7 @@ static void handle_inference(ServerState *sv, int fd,
         } else if (cached_toks < pp.n_ids) {
             int sys_len = (cache_prompt && cached_toks == 0) ? find_system_prefix_len(pp.ids, pp.n_ids) : 0;
             if (sys_len >= 32 && sys_len < pp.n_ids) {
-                pf_rc = qwen4_prefill(sv->sess, pp.ids, sys_len, 1);
+                pf_rc = q4_exec_prefill(sv, pp.ids, sys_len, 1, seq);
                 if (pf_rc == 0) {
                     qwen4_prefix_save(sv->sess, pp.ids, sys_len);
                     (void)persist_prefix_snapshot_for_tenant(sv, &req_tc, pp.ids, sys_len);
@@ -5868,10 +6358,10 @@ static void handle_inference(ServerState *sv, int fd,
                                                       req_tc.salt_id, sv->encrypt_disk_cache ? req_tc.enc_key : NULL,
                                                       cache_prompt, pp.ids, sys_len, prev_l3, 1);
                     }
-                    pf_rc = qwen4_prefill(sv->sess, pp.ids + sys_len, pp.n_ids - sys_len, 1);
+                    pf_rc = q4_exec_prefill(sv, pp.ids + sys_len, pp.n_ids - sys_len, 1, seq);
                 }
             } else {
-                pf_rc = qwen4_prefill(sv->sess, pp.ids + cached_toks, pp.n_ids - cached_toks, 1);
+                pf_rc = q4_exec_prefill(sv, pp.ids + cached_toks, pp.n_ids - cached_toks, 1, seq);
             }
             if (pf_rc == 0 && cache_prompt && sv->prefix_cache_dir[0] && !sv->zdr_mode) {
                 (void)persist_prefix_snapshot_for_tenant(sv, &req_tc, pp.ids, pp.n_ids);
@@ -6040,7 +6530,7 @@ static void handle_inference(ServerState *sv, int fd,
     double t_prev_tok_ms = t_dec0;
     q4_metrics_obs_ttft_ms(sv, ttft_ms);
 
-    int use_mtp = (draft_k > 0 &&
+    int use_mtp = (sv->next_stage_url[0] == '\0' && draft_k > 0 &&
                    (qwen4_session_mtp_ready(sv->sess) || qwen4_session_dflash_ready(sv->sess) || sv->drafter_mode == 3) &&
                    !suppress_tool_call && !exec_vm_en);
     int mtp_steps = 0, mtp_accepted_sum = 0;
@@ -6195,7 +6685,7 @@ static void handle_inference(ServerState *sv, int fd,
                     }
                     (void)ps_exec_slot_finish_inject(single_ec, sp_start, n_gen);
                     if (client_aborted || ebatch_n <= 0) break;
-                    if (qwen4_prefill(sv->sess, ebatch, ebatch_n, 1) != 0) break;
+                    if (q4_exec_prefill(sv, ebatch, ebatch_n, 1, seq) != 0) break;
                     if (stepped_ids && (size_t)(n_stepped + ebatch_n) <= step_cap) {
                         memcpy(stepped_ids + n_stepped, ebatch, (size_t)ebatch_n * sizeof(int32_t));
                         n_stepped += ebatch_n;
@@ -6214,7 +6704,7 @@ static void handle_inference(ServerState *sv, int fd,
         }
 
         if (forced_head < forced_len) {
-            if (qwen4_step(sv->sess, cur_tok, 0) != 0) break;
+            if (q4_exec_step(sv, cur_tok, 0, seq) != 0) break;
             if (stepped_ids && (size_t)(n_stepped + 1) <= step_cap) {
                 stepped_ids[n_stepped++] = cur_tok;
             }
@@ -6269,7 +6759,7 @@ static void handle_inference(ServerState *sv, int fd,
                     }
                 }
                 if (client_aborted) break;
-                if (qwen4_prefill(sv->sess, batch, batch_n, 1) != 0) break;
+                if (q4_exec_prefill(sv, batch, batch_n, 1, seq) != 0) break;
                 if (stepped_ids && (size_t)(n_stepped + batch_n) <= step_cap) {
                     memcpy(stepped_ids + n_stepped, batch, (size_t)batch_n * sizeof(int32_t));
                     n_stepped += batch_n;
@@ -6387,7 +6877,7 @@ static void handle_inference(ServerState *sv, int fd,
             forced_head = 0;
             forced_len = 0;
             cur_is_forced = 0;
-            if (qwen4_step(sv->sess, cur_tok, 1) != 0) break;
+            if (q4_exec_step(sv, cur_tok, 1, seq) != 0) break;
             if (stepped_ids && (size_t)(n_stepped + 1) <= step_cap) {
                 stepped_ids[n_stepped++] = cur_tok;
             }
@@ -7373,23 +7863,60 @@ static void handle_oaci_keys(ServerState *sv, int fd) {
         send_error_json(fd, 503, "Service Unavailable", "OACI confidential inference not enabled");
         return;
     }
-    char kem_b64[1800];
+    uint16_t suite_id = sv->oaci.default_suite_id ? sv->oaci.default_suite_id : 0x0201u;
+    const uint8_t *act_pk = (suite_id == 0x0301u) ? sv->oaci.kem_ortho_pub
+                          : ((suite_id == 0x0202u) ? sv->oaci.kem1024_pub : sv->oaci.kem_pub);
+    size_t act_pk_len = (suite_id == 0x0301u) ? sizeof(sv->oaci.kem_ortho_pub)
+                      : ((suite_id == 0x0202u) ? sizeof(sv->oaci.kem1024_pub) : sizeof(sv->oaci.kem_pub));
+
+    char *kem_b64 = (char *)malloc(12288u);
+    char *bsig_b64 = (char *)malloc(6144u);
+    if (!kem_b64 || !bsig_b64) {
+        free(kem_b64);
+        free(bsig_b64);
+        send_error_json(fd, 500, "Internal Server Error", "out of memory");
+        return;
+    }
+    char kem768_b64[1800];
+    char hw_b64[128];
+    char sh_b64[64];
     char sig_b64[128];
+    char ep_hex[65];
+    char rel_hex[65];
     char mmr_hex[65];
     char lora_hex[65];
-    psionic_b64_encode_buf(sv->oaci.kem_pub, sizeof(sv->oaci.kem_pub), kem_b64, sizeof(kem_b64));
+
+    psionic_b64_encode_buf(act_pk, act_pk_len, kem_b64, 12288u);
+    psionic_b64_encode_buf(sv->oaci.kem_pub, sizeof(sv->oaci.kem_pub), kem768_b64, sizeof(kem768_b64));
+    psionic_b64_encode_buf(sv->oaci.hw_psk_pk, sizeof(sv->oaci.hw_psk_pk), hw_b64, sizeof(hw_b64));
+    psionic_b64_encode_buf(sv->oaci.shrincs_pk, sizeof(sv->oaci.shrincs_pk), sh_b64, sizeof(sh_b64));
     psionic_b64_encode_buf(sv->oaci.sig_pk, sizeof(sv->oaci.sig_pk), sig_b64, sizeof(sig_b64));
+    if (sv->oaci.binding_sig_len > 0) {
+        psionic_b64_encode_buf(sv->oaci.binding_sig, sv->oaci.binding_sig_len, bsig_b64, 6144u);
+    } else {
+        bsig_b64[0] = '\0';
+    }
+    psionic_hex_encode_bytes(sv->oaci.endpoint_id_pk, 32u, ep_hex);
+    psionic_hex_encode_bytes(sv->oaci.release_event_id, 32u, rel_hex);
     psionic_hex_encode_bytes(sv->oaci.cfg.loaded_model_merkle_root.e, 32u, mmr_hex);
     psionic_hex_encode_bytes(sv->oaci.cfg.loaded_lora_sha256.e, 32u, lora_hex);
     coax_string tn = oaci_tier_name(sv->oaci.cfg.local_at_level);
 
     Buf b = {0};
-    buf_adds(&b, "{\"v\":\"openagents.oaci.v1\",\"at_level\":");
+    buf_addf(&b, "{\"v\":\"openagents.oaci.v1\",\"suite_id\":%u,\"at_level\":", (unsigned)suite_id);
     buf_add_json_str(&b, tn.data, (size_t)tn.count);
     buf_adds(&b, ",\"oa3e_kem_pk_b64\":");
     buf_add_json_str(&b, kem_b64, strlen(kem_b64));
-    buf_adds(&b, ",\"receipt_sig_pk_b64\":");
-    buf_add_json_str(&b, sig_b64, strlen(sig_b64));
+    buf_adds(&b, ",\"oa3e_kem768_pk_b64\":");
+    buf_add_json_str(&b, kem768_b64, strlen(kem768_b64));
+    if (sv->oaci.cfg.local_at_level >= 2) {
+        buf_adds(&b, ",\"hw_psk_pk_b64\":");
+        buf_add_json_str(&b, hw_b64, strlen(hw_b64));
+    }
+    buf_adds(&b, ",\"endpoint_id_pk\":");
+    buf_add_json_str(&b, ep_hex, 64u);
+    buf_adds(&b, ",\"release_event_id\":");
+    buf_add_json_str(&b, rel_hex, 64u);
     buf_adds(&b, ",\"model_merkle_root\":");
     buf_add_json_str(&b, mmr_hex, 64u);
     buf_adds(&b, ",\"manifest_root\":");
@@ -7410,9 +7937,23 @@ static void handle_oaci_keys(ServerState *sv, int fd) {
     } else {
         buf_adds(&b, "null");
     }
+    buf_adds(&b, ",\"receipt_verifier_keys\":{\"shrincs_pk_b64\":");
+    buf_add_json_str(&b, sh_b64, strlen(sh_b64));
+    buf_adds(&b, ",\"p256_pk_b64\":");
+    buf_add_json_str(&b, sig_b64, strlen(sig_b64));
+    buf_adds(&b, "},\"receipt_sig_pk_b64\":");
+    buf_add_json_str(&b, sig_b64, strlen(sig_b64));
+    buf_adds(&b, ",\"binding_sig_alg\":2,\"binding_signature_b64\":");
+    buf_add_json_str(&b, bsig_b64, strlen(bsig_b64));
+    if (sv->oaci.attestation_evidence_json && sv->oaci.attestation_evidence_len > 0) {
+        buf_adds(&b, ",\"attestation_evidence\":");
+        buf_add(&b, sv->oaci.attestation_evidence_json, sv->oaci.attestation_evidence_len);
+    }
     buf_adds(&b, "}");
     send_json_resp(fd, 200, "OK", b.data, b.len);
     buf_free(&b);
+    free(kem_b64);
+    free(bsig_b64);
 }
 
 static void send_oaci_refusal(int fd, int http_status, const char *code_str, const char *reason_str) {
@@ -7429,7 +7970,115 @@ static void send_oaci_refusal(int fd, int http_status, const char *code_str, con
     buf_free(&b);
 }
 
-static void handle_oaci_chat_completions(ServerState *sv, int fd, const char *body, size_t body_len) {
+static uint16_t q4_f32_to_bf16_rne(float x) {
+    uint32_t u = 0;
+    memcpy(&u, &x, sizeof(u));
+    if ((u & 0x7FFFFFFFu) == 0u) return 0u;
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return (uint16_t)(u >> 16);
+}
+
+static double q4_bf16_to_f64_exact(uint16_t bits) {
+    uint32_t u = (uint32_t)bits << 16;
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(f));
+    return (double)f;
+}
+
+static int q4_pack_ir7_top128_record(const float *logits, int vocab_size, uint8_t out_rec768[768]) {
+    if (!logits || vocab_size < 128 || !out_rec768) return -1;
+
+    double max_l = -1e30;
+    for (int v = 0; v < vocab_size; v++) {
+        double lv = isfinite((double)logits[v]) ? (double)logits[v] : -1e30;
+        if (lv > max_l) max_l = lv;
+    }
+    double sum_exp = 0.0;
+    for (int v = 0; v < vocab_size; v++) {
+        double lv = isfinite((double)logits[v]) ? (double)logits[v] : -1e30;
+        sum_exp += exp(lv - max_l);
+    }
+    double lse = max_l + log(sum_exp > 0.0 ? sum_exp : 1.0);
+
+    int32_t top_ids[128];
+    double top_vals[128];
+    int filled = 0;
+    for (int v = 0; v < vocab_size; v++) {
+        double lv = isfinite((double)logits[v]) ? (double)logits[v] : -1e30;
+        if (filled == 128 && lv <= top_vals[127]) continue;
+        int pos = filled;
+        if (filled < 128) filled++;
+        else pos = 127;
+        while (pos > 0 && (lv > top_vals[pos - 1] || (lv == top_vals[pos - 1] && v < top_ids[pos - 1]))) {
+            top_vals[pos] = top_vals[pos - 1];
+            top_ids[pos] = top_ids[pos - 1];
+            pos--;
+        }
+        top_vals[pos] = lv;
+        top_ids[pos] = (int32_t)v;
+    }
+    if (filled < 128) return -1;
+
+    uint16_t bf[128];
+    double sum_p = 0.0;
+    for (int k = 0; k < 128; k++) {
+        uint32_t id_u = (uint32_t)top_ids[k];
+        out_rec768[4 * k + 0] = (uint8_t)(id_u & 0xFFu);
+        out_rec768[4 * k + 1] = (uint8_t)((id_u >> 8) & 0xFFu);
+        out_rec768[4 * k + 2] = (uint8_t)((id_u >> 16) & 0xFFu);
+        out_rec768[4 * k + 3] = (uint8_t)((id_u >> 24) & 0xFFu);
+
+        double lp_d = top_vals[k] - lse;
+        float lp_f = (lp_d >= 0.0) ? 0.0f : ((lp_d < -86.5) ? -86.5f : (float)lp_d);
+        bf[k] = q4_f32_to_bf16_rne(lp_f);
+        sum_p += exp(q4_bf16_to_f64_exact(bf[k]));
+    }
+
+    /* Nudge BF16 mantissa -1 ULP toward -inf if RNE rounding pushed probability sum above 1.0 */
+    for (int guard = 0; guard < 16 && sum_p > 1.0; guard++) {
+        for (int k = 0; k < 128 && sum_p > 1.0; k++) {
+            double old_p = exp(q4_bf16_to_f64_exact(bf[k]));
+            uint16_t nb = bf[k];
+            if (nb == 0x0000u || nb == 0x8000u) {
+                double lp_d = top_vals[k] - lse;
+                if (lp_d < 0.0) {
+                    float lf = (lp_d < -86.5) ? -86.5f : (float)lp_d;
+                    uint32_t u = 0;
+                    memcpy(&u, &lf, sizeof(u));
+                    nb = (uint16_t)((u + 0xFFFFu) >> 16);
+                    if (nb == 0x8000u || nb == 0x0000u) nb = 0x8080u;
+                }
+            } else if (nb > 0x8000u && nb < 0xC2AEu) {
+                nb = (uint16_t)(nb + 1u);
+            }
+            if (nb != bf[k]) {
+                bf[k] = nb;
+                sum_p = sum_p - old_p + exp(q4_bf16_to_f64_exact(nb));
+            }
+        }
+    }
+
+    for (int k = 0; k < 128; k++) {
+        out_rec768[512 + 2 * k + 0] = (uint8_t)(bf[k] & 0xFFu);
+        out_rec768[512 + 2 * k + 1] = (uint8_t)((bf[k] >> 8) & 0xFFu);
+    }
+    return 0;
+}
+
+static size_t q4_utf8_safe_chunk_len(const char *s, size_t rem, size_t max_chunk) {
+    if (rem <= max_chunk) return rem;
+    size_t n = max_chunk;
+    while (n > 0 && (((unsigned char)s[n] & 0xC0u) == 0x80u) && (max_chunk - n) < 4u) {
+        n--;
+    }
+    return (n > 0) ? n : max_chunk;
+}
+
+static void handle_oaci_inference(ServerState *sv, int fd,
+                                  const char *req_hdr, size_t req_hdr_len,
+                                  const char *body, size_t body_len,
+                                  int is_completions) {
     if (!sv->oaci.initialized) {
         send_oaci_refusal(fd, 503, "posture_insufficient", "OACI endpoint not initialized");
         return;
@@ -7441,49 +8090,80 @@ static void handle_oaci_chat_completions(ServerState *sv, int fd, const char *bo
         return;
     }
 
-    /* Extract exact AAD bytes (either routing_aad_raw_b64 if supplied or raw routing_aad JSON slice) */
+    /* Extract exact AAD bytes: routing_aad_jcs -> routing_aad_raw_b64 -> raw routing_aad slice */
     uint8_t *aad_bytes = NULL;
     size_t aad_len = 0u;
-    char *aad_raw_b64 = js_get_str_alloc(body, end, "routing_aad_raw_b64");
-    if (aad_raw_b64 && aad_raw_b64[0]) {
-        size_t bl = strlen(aad_raw_b64);
-        aad_bytes = (uint8_t *)malloc(bl + 4u);
-        if (!aad_bytes || psionic_b64_decode_buf(aad_raw_b64, bl, aad_bytes, bl + 4u, &aad_len) != 0) {
-            free(aad_raw_b64);
-            free(aad_bytes);
-            send_oaci_refusal(fd, 400, "bad_envelope", "invalid routing_aad_raw_b64");
-            return;
-        }
-        free(aad_raw_b64);
+    char *aad_jcs = js_get_str_alloc(body, end, "routing_aad_jcs");
+    if (aad_jcs && aad_jcs[0]) {
+        aad_len = strlen(aad_jcs);
+        aad_bytes = (uint8_t *)aad_jcs;
+        aad_jcs = NULL;
     } else {
-        free(aad_raw_b64);
-        aad_len = (size_t)(aad1 - aad0);
-        aad_bytes = (uint8_t *)malloc(aad_len + 1u);
-        if (!aad_bytes) {
-            send_oaci_refusal(fd, 503, "posture_insufficient", "oom");
-            return;
+        free(aad_jcs);
+        char *aad_raw_b64 = js_get_str_alloc(body, end, "routing_aad_raw_b64");
+        if (aad_raw_b64 && aad_raw_b64[0]) {
+            size_t bl = strlen(aad_raw_b64);
+            aad_bytes = (uint8_t *)malloc(bl + 4u);
+            if (!aad_bytes || psionic_b64_decode_buf(aad_raw_b64, bl, aad_bytes, bl + 4u, &aad_len) != 0) {
+                free(aad_raw_b64);
+                free(aad_bytes);
+                send_oaci_refusal(fd, 400, "bad_envelope", "invalid routing_aad_raw_b64");
+                return;
+            }
+            free(aad_raw_b64);
+        } else {
+            free(aad_raw_b64);
+            aad_len = (size_t)(aad1 - aad0);
+            aad_bytes = (uint8_t *)malloc(aad_len + 1u);
+            if (!aad_bytes) {
+                send_oaci_refusal(fd, 503, "posture_insufficient", "oom");
+                return;
+            }
+            memcpy(aad_bytes, aad0, aad_len);
         }
-        memcpy(aad_bytes, aad0, aad_len);
     }
 
-    char *box_b64 = js_get_str_alloc(body, end, "oa3e_box_b64");
+    int is_layout_a = 0;
+    char *box_b64 = js_get_str_alloc(body, end, "oa3e_envelope_b64");
+    if (box_b64 && box_b64[0]) {
+        is_layout_a = 1;
+    } else {
+        free(box_b64);
+        box_b64 = js_get_str_alloc(body, end, "oa3e_box_b64");
+    }
     if (!box_b64 || !box_b64[0]) {
         free(box_b64);
         free(aad_bytes);
-        send_oaci_refusal(fd, 400, "bad_envelope", "missing oa3e_box_b64");
+        send_oaci_refusal(fd, 400, "bad_envelope", "missing oa3e_envelope_b64 / oa3e_box_b64");
         return;
     }
     size_t box_b64_len = strlen(box_b64);
+    if (box_b64_len > (2u * 1024u * 1024u)) {
+        free(box_b64);
+        free(aad_bytes);
+        send_oaci_refusal(fd, 400, "bound_exceeded", "envelope exceeds max limit");
+        return;
+    }
     uint8_t *box_bytes = (uint8_t *)malloc(box_b64_len + 4u);
     size_t box_len = 0u;
     if (!box_bytes || psionic_b64_decode_buf(box_b64, box_b64_len, box_bytes, box_b64_len + 4u, &box_len) != 0) {
         free(box_b64);
         free(box_bytes);
         free(aad_bytes);
-        send_oaci_refusal(fd, 400, "bad_envelope", "invalid oa3e_box_b64");
+        send_oaci_refusal(fd, 400, "bad_envelope", "invalid base64 envelope");
         return;
     }
     free(box_b64);
+
+    int accept_sse = 0;
+    if (req_hdr && req_hdr_len > 0) {
+        char acc_buf[256] = {0};
+        if (psionic_extract_http_header(req_hdr, req_hdr_len, "Accept", acc_buf, sizeof(acc_buf)) &&
+            strstr(acc_buf, "text/event-stream") != NULL) {
+            accept_sse = 1;
+        }
+    }
+    int use_sse = (accept_sse || is_layout_a) ? 1 : 0;
 
     /* Populate OaciRoutingMeta from plaintext RoutingAAD (strictly BEFORE touching private keys) */
     coax_t_OaciRoutingMeta meta;
@@ -7540,7 +8220,14 @@ static void handle_oaci_chat_completions(ServerState *sv, int fd, const char *bo
     meta.issued_at_ms = (int64_t)js_get_num(aad0, aad1, "issued_at_ms", 0.0);
     meta.expires_at_ms = (int64_t)js_get_num(aad0, aad1, "expires_at_ms", 0.0);
 
-    /* Declared AAD SHA-256: from optional top-level `routing_aad_sha256` field, else SHA-256 of raw routing_aad slice */
+    const char *cpol0 = NULL, *cpol1 = NULL;
+    if (js_obj_get(aad0, aad1, "crypto_policy", &cpol0, &cpol1) && cpol0 && cpol1 > cpol0 && *cpol0 == '{') {
+        meta.crypto_policy.require_orthogonal_pq = js_get_bool(cpol0, cpol1, "require_orthogonal_pq", 0) ? 1 : 0;
+        meta.crypto_policy.banned_family_mask = (uint32_t)js_get_num(cpol0, cpol1, "banned_family_mask", 0.0);
+        meta.crypto_policy.require_pq_receipt = js_get_bool(cpol0, cpol1, "require_pq_receipt", 0) ? 1 : 0;
+    }
+
+    /* Declared AAD SHA-256: from optional top-level `routing_aad_sha256` field, else SHA-256 of AAD bytes */
     char *decl_aad_hex = js_get_str_alloc(body, end, "routing_aad_sha256");
     int aad_hex_ok = 1;
     if (decl_aad_hex && decl_aad_hex[0]) {
@@ -7573,19 +8260,50 @@ static void handle_oaci_chat_completions(ServerState *sv, int fd, const char *bo
         return;
     }
 
-    /* Step 9: Decrypt OA3E envelope strictly into scoped plaintext arena (zeroized on EVERY exit!) */
-    uint8_t plain_arena[4096 + 1];
-    memset(plain_arena, 0, sizeof(plain_arena));
+    /* Step 9: Decrypt OA3E envelope into heap-allocated scoped plaintext arena (supports 256 KiB+ prompts!) */
+    size_t plain_cap = (box_len > 4096u) ? box_len : 4096u;
+    uint8_t *plain_arena = (uint8_t *)calloc(plain_cap + 1u, 1u);
+    if (!plain_arena) {
+        free(box_bytes);
+        free(aad_bytes);
+        send_oaci_refusal(fd, 503, "posture_insufficient", "oom");
+        return;
+    }
     coax_t_OaciSessionKeys sess_keys;
     memset(&sess_keys, 0, sizeof(sess_keys));
-    coax_rv_u8 c_dk = { sv->oaci.kem_dk, 2432 };
-    coax_v_u8  c_pl = { plain_arena, 4096 };
+    coax_v_u8  c_pl = { plain_arena, (int64_t)plain_cap };
     coax_v_t_OaciSessionKeys c_sk = { &sess_keys, 1 };
-    int64_t plain_len = oaci_open_request_tier1(c_dk, c_aad, c_box, c_pl, c_sk);
+
+    uint16_t box_suite = admit.suite_id;
+    int has_hw = (admit.flags & 0x0004u) != 0;
+    coax_rv_u8 c_hw_sk = { has_hw ? sv->oaci.hw_psk_sk : NULL, has_hw ? 32 : 0 };
+    coax_rv_u8 c_oob_empty = { NULL, 0 };
+
+    int64_t plain_len = -1;
+    if (is_layout_a) {
+        const uint8_t *rx_sk_ptr = (box_suite == 0x0301u) ? sv->oaci.kem_ortho_sk
+                                 : ((box_suite == 0x0202u) ? sv->oaci.kem1024_dk : sv->oaci.kem_dk);
+        int64_t rx_sk_len = (box_suite == 0x0301u) ? 128
+                          : ((box_suite == 0x0202u) ? 3200 : 2432);
+        coax_rv_u8 c_rx_sk = { rx_sk_ptr, rx_sk_len };
+        coax_v_u8  c_aad_mut = { aad_bytes, (int64_t)aad_len };
+        coax_v_u8  c_env_mut = { box_bytes, (int64_t)box_len };
+        plain_len = oaci_open_envelope(c_rx_sk, c_hw_sk, c_oob_empty, c_aad_mut, c_env_mut, c_pl, c_sk);
+    } else if (box_suite == 0x0301u) {
+        coax_rv_u8 c_osk = { sv->oaci.kem_ortho_sk, 128 };
+        plain_len = oaci_open_request_ortho_xmh(c_osk, c_hw_sk, c_oob_empty, c_aad, c_box, c_pl, c_sk);
+    } else if (box_suite == 0x0202u) {
+        coax_rv_u8 c_dk10 = { sv->oaci.kem1024_dk, 3200 };
+        plain_len = oaci_open_request_1024(c_dk10, c_hw_sk, c_oob_empty, c_aad, c_box, c_pl, c_sk);
+    } else {
+        coax_rv_u8 c_dk = { sv->oaci.kem_dk, 2432 };
+        plain_len = oaci_open_request_tier1(c_dk, c_aad, c_box, c_pl, c_sk);
+    }
     free(box_bytes);
 
     if (plain_len < 0 || !sess_keys.ok) {
-        psionic_secure_zero(plain_arena, sizeof(plain_arena));
+        psionic_secure_zero(plain_arena, plain_cap + 1u);
+        free(plain_arena);
         psionic_secure_zero(&sess_keys, sizeof(sess_keys));
         free(aad_bytes);
         send_oaci_refusal(fd, 400, "seal_unopenable", "seal_unopenable");
@@ -7626,20 +8344,31 @@ static void handle_oaci_chat_completions(ServerState *sv, int fd, const char *bo
         free(bcp);
     }
 
-    inner.body_max_tokens = (int64_t)js_get_num(p_beg, p_end, "max_tokens", (double)meta.max_tokens);
+    inner.body_max_tokens = (int64_t)js_get_num(p_beg, p_end, "max_tokens",
+                                                js_get_num(p_beg, p_end, "max_completion_tokens", (double)meta.max_tokens));
     const char *t0 = NULL, *t1 = NULL;
     if (js_obj_get(p_beg, p_end, "tools", &t0, &t1) && js_array_is_nonempty(t0, t1)) {
         inner.inner_has_tools = 1;
     }
 
+    float req_temp = (float)js_get_num(p_beg, p_end, "temperature", 0.0);
+    float req_top_p = (float)js_get_num(p_beg, p_end, "top_p", 1.0);
+    int req_top_k = (int)js_get_num(p_beg, p_end, "top_k", 0.0);
+
     Buf msgs_buf = {0}, tools_buf = {0};
     ImageList imgs = {0};
     char perr[256] = {0};
-    const char *m0 = NULL, *m1 = NULL;
     int msgs_ok = 0;
-    if (js_obj_get(p_beg, p_end, "messages", &m0, &m1) &&
-        normalize_chat_messages(m0, m1, &msgs_buf, &imgs, perr, sizeof(perr)) == 0) {
-        msgs_ok = 1;
+    char *raw_prompt_str = NULL;
+    if (is_completions) {
+        raw_prompt_str = js_get_str_alloc(p_beg, p_end, "prompt");
+        if (raw_prompt_str != NULL) msgs_ok = 1;
+    } else {
+        const char *m0 = NULL, *m1 = NULL;
+        if (js_obj_get(p_beg, p_end, "messages", &m0, &m1) &&
+            normalize_chat_messages(m0, m1, &msgs_buf, &imgs, perr, sizeof(perr)) == 0) {
+            msgs_ok = 1;
+        }
     }
     if (imgs.count > 0 || js_get_bool(p_beg, p_end, "has_vision", 0)) {
         inner.inner_has_vision = 1;
@@ -7658,17 +8387,40 @@ static void handle_oaci_chat_completions(ServerState *sv, int fd, const char *bo
     q4_atomic_store_int(&sv->engine_busy, 1);
 
     if (bind_ok && msgs_ok) {
-        prep_rc = build_prepared_prompt(sv->sess, sv->chat_template_override_src,
-                                        msgs_buf.data, msgs_buf.len,
-                                        tools_buf.data, tools_buf.len,
-                                        &copts, &imgs, &pp, perr, sizeof(perr));
+        if (is_completions) {
+            const Qwen4Tokenizer *ctok = qwen4_session_tokenizer(sv->sess);
+            size_t plen_str = strlen(raw_prompt_str);
+            size_t tok_cnt = 0u;
+            if (plen_str > 0u) {
+                if (qwen4_tokenize_segment_alloc(ctok, raw_prompt_str, plen_str, 1, &pp.ids, &tok_cnt) == QWEN4_OK) {
+                    pp.n_ids = (int)tok_cnt;
+                    prep_rc = 0;
+                }
+            } else {
+                pp.ids = (int32_t *)malloc(sizeof(int32_t));
+                if (pp.ids) {
+                    pp.ids[0] = QWEN4_TOK_ENDOFTEXT;
+                    pp.n_ids = 1;
+                    prep_rc = 0;
+                }
+            }
+        } else {
+            prep_rc = build_prepared_prompt(sv->sess, sv->chat_template_override_src,
+                                            msgs_buf.data, msgs_buf.len,
+                                            tools_buf.data, tools_buf.len,
+                                            &copts, &imgs, &pp, perr, sizeof(perr));
+        }
+    }
+    if (raw_prompt_str) {
+        psionic_secure_zero(raw_prompt_str, strlen(raw_prompt_str));
+        free(raw_prompt_str);
+        raw_prompt_str = NULL;
     }
     inner.parse_ok = (bind_ok && msgs_ok && prep_rc == 0) ? 1 : 0;
     inner.actual_prompt_tokens = (prep_rc == 0) ? (int64_t)pp.n_ids : 0;
 
     coax_t_OaciPostResult post = oaci_admit_post_decrypt(meta, inner);
     if (post.status != 0) {
-        /* Step 14 epilogue + Oracle-collapsed content_unsupported (HTTP 400) */
         ps_zero_slot_kv_and_act(sv->sess);
         q4_atomic_store_int(&sv->engine_busy, 0);
         q4_mutex_unlock(&sv->mu);
@@ -7678,37 +8430,60 @@ static void handle_oaci_chat_completions(ServerState *sv, int fd, const char *bo
         buf_free(&msgs_buf);
         buf_free(&tools_buf);
         image_list_free(&imgs);
-        psionic_secure_zero(plain_arena, sizeof(plain_arena));
+        psionic_secure_zero(plain_arena, plain_cap + 1u);
+        free(plain_arena);
         psionic_secure_zero(&sess_keys, sizeof(sess_keys));
         free(aad_bytes);
         send_oaci_refusal(fd, 400, "content_unsupported", "content_unsupported");
         return;
     }
 
-    /* Execute inference with isolated zeroized slot */
+    /* Execute inference with isolated zeroized slot (+ real IR7 top-128 logit commitment!) */
     qwen4_session_reset(sv->sess);
     int gen_cap = (int)post.generation_cap;
-    if (gen_cap > 256) gen_cap = 256;
+    int max_lim = (sv->oaci.cfg.max_tokens_limit > 0) ? (int)sv->oaci.cfg.max_tokens_limit : 4096;
+    if (gen_cap > max_lim) gen_cap = max_lim;
     int32_t *gen_ids = (int32_t *)calloc((size_t)(gen_cap > 0 ? gen_cap : 1), sizeof(int32_t));
+    uint8_t *ir7_recs = use_sse ? (uint8_t *)calloc(256u, 768u) : NULL;
+    int ir7_count = 0;
+    int ir7_ok = 1;
     int n_gen = 0;
     int finish_code = 0; /* OACI_FINISH_STOP */
     int inf_ok = 0;
-    if (gen_ids && qwen4_prefill(sv->sess, pp.ids, pp.n_ids, 1) == 0) {
+    uint64_t oaci_seq = ++sv->req_seq;
+    const Qwen4Tokenizer *tk_stop = qwen4_session_tokenizer(sv->sess);
+
+    if (gen_ids && q4_exec_prefill(sv, pp.ids, pp.n_ids, 1, oaci_seq) == 0) {
         inf_ok = 1;
         Qwen4SampleParams sp;
         memset(&sp, 0, sizeof(sp));
-        sp.temperature = 0.0f;
-        sp.top_p = 1.0f;
+        sp.temperature = req_temp;
+        sp.top_p = req_top_p;
+        sp.top_k = req_top_k;
         uint64_t local_rng = sv->rng_state ^ 0x51A7C3E9ULL;
+        int vocab_sz = qwen4_session_vocab_size(sv->sess);
+
         for (int g = 0; g < gen_cap; g++) {
+            sp.recent_tokens = gen_ids;
+            sp.n_recent_tokens = n_gen;
             int32_t tok = qwen4_sample(sv->sess, &sp, &local_rng);
-            if (tok == QWEN4_TOK_IM_END || tok == QWEN4_TOK_ENDOFTEXT || tok < 0) {
+            int is_eos = (tok < 0 || tok == QWEN4_TOK_ENDOFTEXT || (tk_stop && tok == tk_stop->eos_id) ||
+                          (!is_completions && (tok == QWEN4_TOK_IM_END || (tk_stop && qwen4_tokenizer_is_stop(tk_stop, tok)))));
+            if (is_eos) {
                 finish_code = 0;
                 break;
             }
+            if (ir7_recs && ir7_ok && ir7_count < 256) {
+                const float *lg = qwen4_logits(sv->sess);
+                if (lg && vocab_sz >= 128 && q4_pack_ir7_top128_record(lg, vocab_sz, ir7_recs + (size_t)ir7_count * 768u) == 0) {
+                    ir7_count++;
+                } else {
+                    ir7_ok = 0;
+                }
+            }
             gen_ids[n_gen++] = tok;
             if (g + 1 < gen_cap) {
-                if (qwen4_step(sv->sess, tok, 1) != 0) {
+                if (q4_exec_step(sv, tok, 1, oaci_seq) != 0) {
                     finish_code = 3;
                     break;
                 }
@@ -7726,7 +8501,7 @@ static void handle_oaci_chat_completions(ServerState *sv, int fd, const char *bo
         for (int g = 0; g < n_gen; g++) {
             char piece[256];
             size_t pl = 0u;
-            if (qwen4_tokenizer_decode_step(tk, &udec, gen_ids[g], 1, piece, sizeof(piece), &pl) == QWEN4_OK && pl > 0u) {
+            if (qwen4_tokenizer_decode_step(tk, &udec, gen_ids[g], is_completions ? 0 : 1, piece, sizeof(piece), &pl) == QWEN4_OK && pl > 0u) {
                 buf_add(&decoded_text, piece, pl);
             }
         }
@@ -7742,34 +8517,13 @@ static void handle_oaci_chat_completions(ServerState *sv, int fd, const char *bo
     q4_atomic_store_int(&sv->engine_busy, 0);
     q4_mutex_unlock(&sv->mu);
 
-    /* Seal padded response chunk 0 + terminal encrypted_usage chunk 1 + signed blind_usage */
-    Buf chunk0_plain = {0};
-    buf_adds(&chunk0_plain, "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-    buf_add_json_str(&chunk0_plain, decoded_text.data ? decoded_text.data : "", decoded_text.len);
-    buf_adds(&chunk0_plain, "},\"finish_reason\":\"");
-    buf_adds(&chunk0_plain, (finish_code == 1) ? "length" : ((finish_code == 3) ? "error" : "stop"));
-    buf_adds(&chunk0_plain, "\"}]}");
-
+    const char *fin_str = (finish_code == 1) ? "length" : ((finish_code == 3) ? "error" : "stop");
     Buf usage_plain = {0};
     buf_addf(&usage_plain, "{\"finish_reason\":\"%s\",\"prompt_tokens\":%d,\"completion_tokens\":%d,\"cached_tokens\":0}",
-             (finish_code == 1) ? "length" : ((finish_code == 3) ? "error" : "stop"),
-             pp.n_ids, n_gen);
+             fin_str, pp.n_ids, n_gen);
 
     int bucket = (int)admit.effective_pad_bucket;
     if (bucket != 256 && bucket != 1024) bucket = 256;
-
-    uint8_t frame0[24 + 4096 + 16];
-    uint8_t frame_usage[24 + 4096 + 16];
-    coax_rv_u8 c_kr = { sess_keys.k_resp.e, 32 };
-    coax_rv_u8 c_np = { sess_keys.n_resp_prefix.e, 16 };
-    coax_rv_u8 c_id = { meta.request_id.e, meta.request_id_len };
-    coax_rv_u8 c_p0 = { (const uint8_t *)chunk0_plain.data, (int64_t)chunk0_plain.len };
-    coax_v_u8  c_f0 = { frame0, (int64_t)sizeof(frame0) };
-    int64_t f0_len = oaci_seal_resp_chunk(c_kr, c_np, c_id, 0, 0, (int64_t)bucket, c_p0, c_f0);
-
-    coax_rv_u8 c_pu = { (const uint8_t *)usage_plain.data, (int64_t)usage_plain.len };
-    coax_v_u8  c_fu = { frame_usage, (int64_t)sizeof(frame_usage) };
-    int64_t fu_len = oaci_seal_resp_chunk(c_kr, c_np, c_id, 1, 1, (int64_t)bucket, c_pu, c_fu);
 
     coax_t_OaciBlindUsage bu;
     memset(&bu, 0, sizeof(bu));
@@ -7784,11 +8538,195 @@ static void handle_oaci_chat_completions(ServerState *sv, int fd, const char *bo
     bu.completion_tokens = (uint64_t)n_gen;
     bu.cached_tokens = 0;
     bu.finish_reason = (int64_t)finish_code;
+    bu.issued_at_ms = (uint64_t)wall_epoch_ms();
+
+    if (use_sse && ir7_recs && ir7_ok && ir7_count > 0) {
+        coax_v_u8 c_jctx = { bu.routing_aad_sha256.e, 32 };
+        coax_v_u8 c_recs = { ir7_recs, (int64_t)ir7_count * 768 };
+        coax_v_u8 c_root = { bu.logit_commit_sha256.e, 32 };
+        if (pqp_top128_cpu_commit((int64_t)ir7_count, (uint32_t)pp.n_ids, c_jctx, c_recs, c_root)) {
+            bu.has_logit_commit = 1;
+        }
+    }
+    if (ir7_recs) {
+        psionic_secure_zero(ir7_recs, 256u * 768u);
+        free(ir7_recs);
+        ir7_recs = NULL;
+    }
+
+    coax_rv_u8 c_kr = { sess_keys.k_resp.e, 32 };
+    coax_rv_u8 c_np = { sess_keys.n_resp_prefix.e, 16 };
+    coax_rv_u8 c_id = { meta.request_id.e, meta.request_id_len };
+
+    if (use_sse) {
+        /* SSE OACI mode: seal raw UTF-8 delta frames (<= 3800 B each) + encrypted_usage + ir7_commit + SHRINCS blind_usage */
+        Buf all_raw_frames = {0};
+        Buf sse_out = {0};
+        uint8_t frame_buf[24 + 4096 + 16];
+        uint8_t frame_usage[24 + 4096 + 16];
+        char fb64[6000];
+        int seal_ok = 1;
+        uint64_t k_idx = 0;
+
+        size_t text_off = 0u;
+        size_t text_total = decoded_text.len;
+        do {
+            size_trem: ;
+            size_t rem = (text_total > text_off) ? (text_total - text_off) : 0u;
+            size_t clen = q4_utf8_safe_chunk_len(decoded_text.data ? (decoded_text.data + text_off) : "", rem, 3800u);
+            const uint8_t *pptr = (clen > 0 && decoded_text.data) ? (const uint8_t *)(decoded_text.data + text_off) : (const uint8_t *)"";
+            coax_rv_u8 c_pc = { pptr, (int64_t)clen };
+            coax_v_u8  c_fc = { frame_buf, (int64_t)sizeof(frame_buf) };
+            int64_t fl = oaci_seal_resp_chunk(c_kr, c_np, c_id, k_idx, 0, (int64_t)bucket, c_pc, c_fc);
+            if (fl <= 0) { seal_ok = 0; break; }
+            buf_add(&all_raw_frames, (const char *)frame_buf, (size_t)fl);
+            psionic_b64_encode_buf(frame_buf, (size_t)fl, fb64, sizeof(fb64));
+            buf_addf(&sse_out, "data: {\"type\":\"chunk\",\"k\":%" PRIu64 ",\"is_final\":false,\"frame_b64\":\"%s\"}\n\n",
+                     k_idx, fb64);
+            k_idx++;
+            text_off += clen;
+            (void)sizeof(int);
+            goto check_more_text;
+        check_more_text:
+            if (text_off < text_total) goto size_trem;
+        } while (0);
+
+        coax_rv_u8 c_pu = { (const uint8_t *)(usage_plain.data ? usage_plain.data : ""), (int64_t)usage_plain.len };
+        coax_v_u8  c_fu = { frame_usage, (int64_t)sizeof(frame_usage) };
+        int64_t fu_len = seal_ok ? oaci_seal_resp_chunk(c_kr, c_np, c_id, k_idx, 1, (int64_t)bucket, c_pu, c_fu) : -1;
+        if (fu_len <= 0) seal_ok = 0;
+
+        if (seal_ok) {
+            psionic_b64_encode_buf(frame_usage, (size_t)fu_len, fb64, sizeof(fb64));
+            buf_addf(&sse_out, "data: {\"type\":\"encrypted_usage\",\"k\":%" PRIu64 ",\"is_final\":true,\"frame_b64\":\"%s\"}\n\n",
+                     k_idx, fb64);
+        }
+
+        bu.chunk_count = k_idx;
+        if (seal_ok) {
+            (void)oaci_sha256_raw((const uint8_t *)(all_raw_frames.data ? all_raw_frames.data : ""), all_raw_frames.len, bu.frames_sha256.e);
+            (void)oaci_sha256_raw(frame_usage, (size_t)fu_len, bu.sealed_usage_sha256.e);
+        }
+        buf_free(&all_raw_frames);
+
+        uint8_t *sh_sig = (uint8_t *)malloc(4321u);
+        int64_t sh_sig_len = 0;
+        uint8_t p256_sig[64];
+        int used_sig_alg = 2;
+        int sig_ok = 0;
+        if (seal_ok && sh_sig) {
+            q4_mutex_lock(&sv->mu);
+            coax_v_t_SlhDsaWork c_ws = { &sv->oaci.slh_ws, 1 };
+            coax_v_t_ShrincsState c_st = { &sv->oaci.shrincs_st, 1 };
+            coax_rv_u8 c_sh_sk = { sv->oaci.shrincs_sk, 80 };
+            coax_v_u8  c_sh_out = { sh_sig, 4321 };
+            sh_sig_len = oaci_sign_blind_usage_shrincs(bu, c_ws, c_st, c_sh_sk, c_sh_out);
+            q4_mutex_unlock(&sv->mu);
+            if (sh_sig_len > 0) {
+                sig_ok = 1;
+            } else {
+                coax_rv_u8 c_p256_sk = { sv->oaci.sig_sk, 32 };
+                coax_v_u8  c_p256_out = { p256_sig, 64 };
+                if (oaci_sign_blind_usage(bu, c_p256_sk, c_p256_out)) {
+                    used_sig_alg = 0;
+                    sig_ok = 1;
+                }
+            }
+        }
+
+        /* Wipe ALL plaintext arenas and ephemeral session keys before writing network response */
+        if (pp.ids && pp.n_ids > 0) psionic_secure_zero(pp.ids, (size_t)pp.n_ids * sizeof(int32_t));
+        prepared_prompt_free(&pp);
+        if (gen_ids) { psionic_secure_zero(gen_ids, (size_t)(gen_cap > 0 ? gen_cap : 1) * sizeof(int32_t)); free(gen_ids); }
+        if (decoded_text.data && decoded_text.len > 0) psionic_secure_zero(decoded_text.data, decoded_text.len);
+        buf_free(&decoded_text);
+        if (usage_plain.data && usage_plain.len > 0) psionic_secure_zero(usage_plain.data, usage_plain.len);
+        buf_free(&usage_plain);
+        if (msgs_buf.data && msgs_buf.len > 0) psionic_secure_zero(msgs_buf.data, msgs_buf.len);
+        buf_free(&msgs_buf);
+        buf_free(&tools_buf);
+        image_list_free(&imgs);
+        psionic_secure_zero(plain_arena, plain_cap + 1u);
+        free(plain_arena);
+        psionic_secure_zero(&sess_keys, sizeof(sess_keys));
+        free(aad_bytes);
+
+        if (!sig_ok) {
+            free(sh_sig);
+            buf_free(&sse_out);
+            send_oaci_refusal(fd, 503, "posture_insufficient", "failed sealing OACI SSE response");
+            return;
+        }
+
+        char aad_hex[65], mmr_hex[65], lora_hex[65], fr_hex[65], su_hex[65], lc_hex[65];
+        psionic_hex_encode_bytes(bu.routing_aad_sha256.e, 32u, aad_hex);
+        psionic_hex_encode_bytes(bu.model_merkle_root.e, 32u, mmr_hex);
+        psionic_hex_encode_bytes(bu.lora_sha256.e, 32u, lora_hex);
+        psionic_hex_encode_bytes(bu.frames_sha256.e, 32u, fr_hex);
+        psionic_hex_encode_bytes(bu.sealed_usage_sha256.e, 32u, su_hex);
+        psionic_hex_encode_bytes(bu.logit_commit_sha256.e, 32u, lc_hex);
+        coax_string at_s = oaci_tier_name(bu.at_level);
+
+        if (bu.has_logit_commit) {
+            buf_addf(&sse_out, "data: {\"type\":\"ir7_commit\",\"logit_commit_sha256\":\"%s\"}\n\n", lc_hex);
+        }
+
+        char *sig_b64_dyn = (char *)malloc(6144u);
+        if (sig_b64_dyn) {
+            if (used_sig_alg == 2) psionic_b64_encode_buf(sh_sig, (size_t)sh_sig_len, sig_b64_dyn, 6144u);
+            else psionic_b64_encode_buf(p256_sig, 64u, sig_b64_dyn, 6144u);
+        }
+        free(sh_sig);
+
+        buf_adds(&sse_out, "data: {\"type\":\"blind_usage\",\"receipt\":{\"request_id\":");
+        buf_add_json_str(&sse_out, (const char *)bu.request_id.e, (size_t)bu.request_id_len);
+        buf_addf(&sse_out, ",\"routing_aad_sha256\":\"%s\",\"at_level\":", aad_hex);
+        buf_add_json_str(&sse_out, at_s.data, (size_t)at_s.count);
+        buf_addf(&sse_out, ",\"model_merkle_root\":\"%s\",\"lora_sha256\":", mmr_hex);
+        if (bu.has_lora) buf_add_json_str(&sse_out, lora_hex, 64u);
+        else buf_adds(&sse_out, "null");
+        buf_addf(&sse_out, ",\"prompt_tokens\":%" PRIu64 ",\"completion_tokens\":%" PRIu64
+                           ",\"cached_tokens\":%" PRIu64 ",\"finish_reason\":\"%s\",\"chunk_count\":%" PRIu64
+                           ",\"frames_sha256\":\"%s\",\"sealed_usage_sha256\":\"%s\",\"logit_commit_sha256\":",
+                 bu.prompt_tokens, bu.completion_tokens, bu.cached_tokens, fin_str,
+                 bu.chunk_count, fr_hex, su_hex);
+        if (bu.has_logit_commit) buf_add_json_str(&sse_out, lc_hex, 64u);
+        else buf_adds(&sse_out, "null");
+        buf_addf(&sse_out, ",\"issued_at_ms\":%" PRIu64 "},\"sig_alg\":%d,\"signature_b64\":",
+                 bu.issued_at_ms, used_sig_alg);
+        buf_add_json_str(&sse_out, sig_b64_dyn ? sig_b64_dyn : "", sig_b64_dyn ? strlen(sig_b64_dyn) : 0u);
+        buf_adds(&sse_out, "}\n\n");
+        free(sig_b64_dyn);
+
+        if (send_sse_headers(fd) == 0 && sse_out.data && sse_out.len > 0) {
+            (void)write_all(fd, sse_out.data, sse_out.len);
+        }
+        buf_free(&sse_out);
+        return;
+    }
+
+    /* Legacy non-SSE JSON fallback (ONLY when oa3e_box_b64 sent without Accept: text/event-stream) */
+    Buf chunk0_plain = {0};
+    buf_adds(&chunk0_plain, "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+    buf_add_json_str(&chunk0_plain, decoded_text.data ? decoded_text.data : "", decoded_text.len);
+    buf_adds(&chunk0_plain, "},\"finish_reason\":\"");
+    buf_adds(&chunk0_plain, fin_str);
+    buf_adds(&chunk0_plain, "\"}]}");
+
+    uint8_t frame0[24 + 4096 + 16];
+    uint8_t frame_usage[24 + 4096 + 16];
+    coax_rv_u8 c_p0 = { (const uint8_t *)chunk0_plain.data, (int64_t)chunk0_plain.len };
+    coax_v_u8  c_f0 = { frame0, (int64_t)sizeof(frame0) };
+    int64_t f0_len = oaci_seal_resp_chunk(c_kr, c_np, c_id, 0, 0, (int64_t)bucket, c_p0, c_f0);
+
+    coax_rv_u8 c_pu = { (const uint8_t *)usage_plain.data, (int64_t)usage_plain.len };
+    coax_v_u8  c_fu = { frame_usage, (int64_t)sizeof(frame_usage) };
+    int64_t fu_len = oaci_seal_resp_chunk(c_kr, c_np, c_id, 1, 1, (int64_t)bucket, c_pu, c_fu);
+
     bu.chunk_count = 1;
     if (f0_len > 0) (void)oaci_sha256_raw(frame0, (size_t)f0_len, bu.frames_sha256.e);
     if (fu_len > 0) (void)oaci_sha256_raw(frame_usage, (size_t)fu_len, bu.sealed_usage_sha256.e);
     bu.has_logit_commit = 0;
-    bu.issued_at_ms = (uint64_t)wall_epoch_ms();
 
     uint8_t sig64[64];
     memset(sig64, 0, sizeof(sig64));
@@ -7810,7 +8748,8 @@ static void handle_oaci_chat_completions(ServerState *sv, int fd, const char *bo
     buf_free(&msgs_buf);
     buf_free(&tools_buf);
     image_list_free(&imgs);
-    psionic_secure_zero(plain_arena, sizeof(plain_arena));
+    psionic_secure_zero(plain_arena, plain_cap + 1u);
+    free(plain_arena);
     psionic_secure_zero(&sess_keys, sizeof(sess_keys));
     free(aad_bytes);
 
@@ -7822,12 +8761,13 @@ static void handle_oaci_chat_completions(ServerState *sv, int fd, const char *bo
     char f0_b64[6000];
     char fu_b64[6000];
     char sig_b64[128];
-    char aad_hex[65], mmr_hex[65], fr_hex[65], su_hex[65];
+    char aad_hex[65], mmr_hex[65], lora_hex[65], fr_hex[65], su_hex[65];
     psionic_b64_encode_buf(frame0, (size_t)f0_len, f0_b64, sizeof(f0_b64));
     psionic_b64_encode_buf(frame_usage, (size_t)fu_len, fu_b64, sizeof(fu_b64));
     psionic_b64_encode_buf(sig64, 64u, sig_b64, sizeof(sig_b64));
     psionic_hex_encode_bytes(bu.routing_aad_sha256.e, 32u, aad_hex);
     psionic_hex_encode_bytes(bu.model_merkle_root.e, 32u, mmr_hex);
+    psionic_hex_encode_bytes(bu.lora_sha256.e, 32u, lora_hex);
     psionic_hex_encode_bytes(bu.frames_sha256.e, 32u, fr_hex);
     psionic_hex_encode_bytes(bu.sealed_usage_sha256.e, 32u, su_hex);
     coax_string at_s = oaci_tier_name(bu.at_level);
@@ -7847,17 +8787,23 @@ static void handle_oaci_chat_completions(ServerState *sv, int fd, const char *bo
     buf_add_json_str(&resp, at_s.data, (size_t)at_s.count);
     buf_adds(&resp, ",\"model_merkle_root\":");
     buf_add_json_str(&resp, mmr_hex, 64u);
-    buf_addf(&resp, ",\"lora_sha256\":null,\"prompt_tokens\":%" PRIu64 ",\"completion_tokens\":%" PRIu64
+    buf_adds(&resp, ",\"lora_sha256\":");
+    if (bu.has_lora) buf_add_json_str(&resp, lora_hex, 64u);
+    else buf_adds(&resp, "null");
+    buf_addf(&resp, ",\"prompt_tokens\":%" PRIu64 ",\"completion_tokens\":%" PRIu64
                     ",\"cached_tokens\":%" PRIu64 ",\"finish_reason\":\"%s\",\"chunk_count\":%" PRIu64
                     ",\"frames_sha256\":\"%s\",\"sealed_usage_sha256\":\"%s\",\"logit_commit_sha256\":null"
                     ",\"issued_at_ms\":%" PRIu64 "},\"blind_usage_sig_b64\":",
              bu.prompt_tokens, bu.completion_tokens, bu.cached_tokens,
-             (finish_code == 1) ? "length" : ((finish_code == 3) ? "error" : "stop"),
-             bu.chunk_count, fr_hex, su_hex, bu.issued_at_ms);
+             fin_str, bu.chunk_count, fr_hex, su_hex, bu.issued_at_ms);
     buf_add_json_str(&resp, sig_b64, strlen(sig_b64));
     buf_adds(&resp, "}");
     send_json_resp(fd, 200, "OK", resp.data, resp.len);
     buf_free(&resp);
+}
+
+PSIONIC_SEC_UNUSED static void handle_oaci_chat_completions(ServerState *sv, int fd, const char *body, size_t body_len) {
+    handle_oaci_inference(sv, fd, NULL, 0u, body, body_len, 0);
 }
 #endif /* PSIONIC_HAS_OACI_COAX */
 
@@ -7883,6 +8829,7 @@ static void handle_completions(ServerState *sv, int fd,
         send_error_json(fd, 400, "Bad Request", perr[0] ? perr : "invalid /v1/completions JSON");
         return;
     }
+    if (sv->next_stage_url[0] != '\0') creq.cache_prompt = 0;
 
     PsionicTenantCtx req_tc;
     (void)psionic_derive_tenant_from_http(sv->cache_master_key, hdr, hdr_len,
@@ -8041,7 +8988,7 @@ static void handle_completions(ServerState *sv, int fd,
                 if (send_sse_event(fd, NULL, ev.data ? ev.data : "{}") < 0) client_gone = 1;
                 ps_jbuf_free(&ev);
             }
-            if (qwen4_step(sv->sess, ids[i], 1) != 0) { pf_rc = -1; break; }
+            if (q4_exec_step(sv, ids[i], 1, seq) != 0) { pf_rc = -1; break; }
             if (client_gone || g_stop) break;
         }
     } else {
@@ -8050,11 +8997,11 @@ static void handle_completions(ServerState *sv, int fd,
         }
         if (cached < n_prompt) {
             if (cached == 0) qwen4_session_reset(sv->sess);
-            pf_rc = qwen4_prefill(sv->sess, ids + cached, n_prompt - cached, 1);
+            pf_rc = q4_exec_prefill(sv, ids + cached, n_prompt - cached, 1, seq);
         } else if (cached == n_prompt && !qwen4_logits(sv->sess)) {
             qwen4_session_reset(sv->sess);
             cached = 0;
-            pf_rc = qwen4_prefill(sv->sess, ids, n_prompt, 1);
+            pf_rc = q4_exec_prefill(sv, ids, n_prompt, 1, seq);
         }
         if (pf_rc == 0 && creq.cache_prompt) {
             qwen4_prefix_save(sv->sess, ids, n_prompt);
@@ -8195,7 +9142,7 @@ static void handle_completions(ServerState *sv, int fd,
         }
 
         if (g + 1 < max_gen) {
-            if (qwen4_step(sv->sess, next_tok, 1) != 0) break;
+            if (q4_exec_step(sv, next_tok, 1, seq) != 0) break;
         }
     }
 
@@ -8361,11 +9308,15 @@ static void handle_client(ServerState *sv, int fd) {
         handle_inference(sv, fd, req.data, hdr_end, req.data + hdr_end, clen, 0);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/responses") == 0) {
         handle_inference(sv, fd, req.data, hdr_end, req.data + hdr_end, clen, 1);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/internal/hsm1/forward") == 0) {
+        handle_hsm1_forward(sv, fd, req.data, hdr_end, (const uint8_t *)(req.data + hdr_end), clen);
 #ifdef PSIONIC_HAS_OACI_COAX
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/oaci/keys") == 0) {
         handle_oaci_keys(sv, fd);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/oaci/chat/completions") == 0) {
-        handle_oaci_chat_completions(sv, fd, req.data + hdr_end, clen);
+        handle_oaci_inference(sv, fd, req.data, hdr_end, req.data + hdr_end, clen, 0);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/oaci/completions") == 0) {
+        handle_oaci_inference(sv, fd, req.data, hdr_end, req.data + hdr_end, clen, 1);
 #endif
     } else if (strcmp(method, "POST") == 0 &&
                (strcmp(path, "/v1/prefix-prewarm") == 0 || strcmp(path, "/v1/prefix/prewarm") == 0)) {
@@ -8614,6 +9565,21 @@ PSIONIC_SEC_UNUSED static void q4_server_configure_tiers(ServerState *sv,
 }
 
 #ifdef PSIONIC_HAS_OACI_COAX
+PSIONIC_SEC_UNUSED static int q4_server_enable_oaci_ex(ServerState *sv,
+                                                       int local_at_level,
+                                                       uint16_t default_suite_id,
+                                                       const uint8_t model_merkle_root[32],
+                                                       const uint8_t *lora_sha256_opt,
+                                                       const uint8_t *release_event_id_opt,
+                                                       const char *attestation_evidence_json_opt) {
+    if (!sv || !model_merkle_root) return -1;
+    sv->confidential_mode = 1;
+    return psionic_oaci_init_ex(&sv->oaci, local_at_level, default_suite_id,
+                                model_merkle_root, lora_sha256_opt, release_event_id_opt,
+                                attestation_evidence_json_opt,
+                                4096, sv->max_ctx > 0 ? sv->max_ctx : 32768);
+}
+
 PSIONIC_SEC_UNUSED static int q4_server_enable_oaci(ServerState *sv,
                                                     int local_at_level,
                                                     const uint8_t model_merkle_root[32],
@@ -8960,6 +9926,15 @@ int main(int argc, char **argv) {
     int64_t l3_max_write_gib_day = -1;
     int vision_cache_mb = 512;
     int confidential_mode = 0;
+    int enable_oaci = 1;
+    uint16_t oaci_suite_id = 0x0301u;
+    int oaci_at_level = 1;
+    const char *attestation_evidence_file = NULL;
+    int layer_start = 0;
+    int layer_end = 0;
+    int stage_index = 0;
+    uint32_t topology_gen = 1u;
+    const char *next_stage_url = NULL;
     int local_kv_reserve_percent = 0;
     int host_request_tier = PSIONIC_REQ_TIER_LOCAL;
     int tier_cfg_set = 0;
@@ -9044,7 +10019,41 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--l3-max-gib") == 0 && i + 1 < argc) l3_max_gib = strtoll(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--l3-max-write-gib-per-day") == 0 && i + 1 < argc) l3_max_write_gib_day = strtoll(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--vision-cache-mb") == 0 && i + 1 < argc) vision_cache_mb = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--confidential") == 0) { confidential_mode = 1; zdr_mode = 1; }
+        else if (strcmp(argv[i], "--confidential") == 0) { confidential_mode = 1; enable_oaci = 1; zdr_mode = 1; }
+        else if (strcmp(argv[i], "--oaci") == 0) { enable_oaci = 1; }
+        else if (strcmp(argv[i], "--no-oaci") == 0) { enable_oaci = 0; }
+        else if (strcmp(argv[i], "--oaci-suite") == 0 && i + 1 < argc) {
+            const char *sv_arg = argv[++i];
+            if (strcmp(sv_arg, "0x0301") == 0 || strcmp(sv_arg, "769") == 0) oaci_suite_id = 0x0301u;
+            else if (strcmp(sv_arg, "0x0202") == 0 || strcmp(sv_arg, "514") == 0) oaci_suite_id = 0x0202u;
+            else if (strcmp(sv_arg, "0x0201") == 0 || strcmp(sv_arg, "513") == 0) oaci_suite_id = 0x0201u;
+            else {
+                fprintf(stderr, "psionic-qwen4-serve: invalid --oaci-suite '%s' (must be 0x0301|0x0202|0x0201)\n", sv_arg);
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--oaci-at-level") == 0 && i + 1 < argc) {
+            const char *at_arg = argv[++i];
+#ifdef PSIONIC_HAS_OACI_COAX
+            coax_string cs_at = { at_arg, (int64_t)strlen(at_arg) };
+            int parsed_tier = (int)oaci_parse_tier(cs_at);
+            if (parsed_tier < 1 || parsed_tier > 6) {
+                fprintf(stderr, "psionic-qwen4-serve: invalid --oaci-at-level '%s'\n", at_arg);
+                return 2;
+            }
+            oaci_at_level = parsed_tier;
+#else
+            (void)at_arg;
+#endif
+        }
+        else if (strcmp(argv[i], "--attestation-evidence-file") == 0 && i + 1 < argc) {
+            attestation_evidence_file = argv[++i];
+        }
+        else if (strcmp(argv[i], "--layer-start") == 0 && i + 1 < argc) layer_start = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--layer-end") == 0 && i + 1 < argc) layer_end = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--next-stage-url") == 0 && i + 1 < argc) next_stage_url = argv[++i];
+        else if (strcmp(argv[i], "--stage-index") == 0 && i + 1 < argc) stage_index = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--topology-gen") == 0 && i + 1 < argc) topology_gen = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--local-kv-reserve-percent") == 0 && i + 1 < argc) { local_kv_reserve_percent = atoi(argv[++i]); tier_cfg_set = 1; }
         else if (strcmp(argv[i], "--membership-scope") == 0 && i + 1 < argc) { membership_scope_id = argv[++i]; tier_cfg_set = 1; }
         else if (strcmp(argv[i], "--host-request-tier") == 0 && i + 1 < argc) { host_request_tier = psionic_parse_request_tier_str(argv[++i], PSIONIC_REQ_TIER_LOCAL); tier_cfg_set = 1; }
@@ -9296,6 +10305,16 @@ int main(int argc, char **argv) {
     }
 #endif
 
+    if (layer_start > 0 || layer_end > 0 || (next_stage_url && next_stage_url[0])) {
+        mtp_path = NULL;
+        dflash_dir = NULL;
+        no_mtp = 1;
+        no_dflash = 1;
+        draft_k = 0;
+        drafter_mode = 4;
+        max_slots = 1;
+    }
+
     Qwen4SessionOpts opts;
     memset(&opts, 0, sizeof(opts));
     opts.gguf_path = model_path;
@@ -9311,6 +10330,8 @@ int main(int argc, char **argv) {
     opts.prefix_max_tokens = prefix_max_tokens;
     opts.prefix_vram_mb = prefix_vram_mb;
     opts.prefix_ram_mb = prefix_ram_mb;
+    opts.layer_start = layer_start;
+    opts.layer_end = layer_end;
 
 #ifdef _WIN32
     if (!getenv("PSIONIC_QWEN4_STATUS")) _putenv_s("PSIONIC_QWEN4_STATUS", "1");
@@ -9344,6 +10365,13 @@ int main(int argc, char **argv) {
         sv.default_draft_k = draft_k;
     }
     sv.drafter_mode = drafter_mode;
+    sv.layer_start = layer_start;
+    sv.layer_end = (layer_end > 0) ? layer_end : qwen4_session_n_layers(sess);
+    sv.stage_index = stage_index;
+    sv.topology_gen = topology_gen ? topology_gen : 1u;
+    if (next_stage_url && next_stage_url[0]) {
+        snprintf(sv.next_stage_url, sizeof(sv.next_stage_url), "%s", next_stage_url);
+    }
     if (drafter_mode != 4 && draft_k > 0) {
         double c_base = 0.0, c_gamma = 0.0;
         double tc0 = now_ms();
@@ -9459,11 +10487,71 @@ int main(int argc, char **argv) {
         q4_server_configure_tiers(&sv, host_request_tier, local_kv_reserve_percent, membership_scope_id);
     }
 #ifdef PSIONIC_HAS_OACI_COAX
-    if (confidential_mode) {
-        (void)q4_server_enable_oaci(&sv, 1 /* open Tier 1 */, sv.l3_model_sha32, NULL);
+    if (enable_oaci || confidential_mode) {
+        char *att_ev_json = NULL;
+        uint8_t rel_ev_bytes[32];
+        int has_rel_ev = 0;
+        if (attestation_evidence_file && attestation_evidence_file[0]) {
+            FILE *ef = fopen(attestation_evidence_file, "rb");
+            if (!ef) {
+                fprintf(stderr, "psionic-qwen4-serve: cannot open --attestation-evidence-file '%s': %s\n",
+                        attestation_evidence_file, strerror(errno));
+                free(tpl_override_buf);
+                q4_server_destroy_state(&sv);
+                qwen4_session_close(sess);
+                return 1;
+            }
+            if (fseek(ef, 0, SEEK_END) == 0) {
+                long esz = ftell(ef);
+                if (esz > 0 && esz <= (2L << 20) && fseek(ef, 0, SEEK_SET) == 0) {
+                    att_ev_json = (char *)malloc((size_t)esz + 1u);
+                    if (att_ev_json && fread(att_ev_json, 1, (size_t)esz, ef) == (size_t)esz) {
+                        att_ev_json[esz] = '\0';
+                        const char *eb0 = NULL, *eb1 = NULL;
+                        if (js_obj_get(att_ev_json, att_ev_json + esz, "binding", &eb0, &eb1)) {
+                            char *rid = js_get_str_alloc(eb0, eb1, "releaseEventId");
+                            if (!rid) rid = js_get_str_alloc(eb0, eb1, "release_event_id");
+                            if (rid && psionic_hex_decode_exact(rid, rel_ev_bytes, 32u) == 0) has_rel_ev = 1;
+                            free(rid);
+                        }
+                    } else {
+                        free(att_ev_json);
+                        att_ev_json = NULL;
+                    }
+                }
+            }
+            fclose(ef);
+            if (!att_ev_json) {
+                fprintf(stderr, "psionic-qwen4-serve: invalid or empty --attestation-evidence-file '%s'\n",
+                        attestation_evidence_file);
+                free(tpl_override_buf);
+                q4_server_destroy_state(&sv);
+                qwen4_session_close(sess);
+                return 1;
+            }
+        }
+        uint8_t lora_sha32[32];
+        const uint8_t *lora_sha_opt = NULL;
+        if (lora_path && lora_path[0]) {
+            if (sv.lora_manifest_verified) {
+                memcpy(lora_sha32, sv.lora_manifest_root32, 32u);
+            } else {
+                char lhex[65];
+                sha256_hex_bytes(lora_path, strlen(lora_path), lhex);
+                psionic_l3_model_sha256_from_str(lhex, lora_sha32);
+            }
+            lora_sha_opt = lora_sha32;
+        }
+        (void)q4_server_enable_oaci_ex(&sv, oaci_at_level, oaci_suite_id, sv.l3_model_sha32,
+                                       lora_sha_opt, has_rel_ev ? rel_ev_bytes : NULL, att_ev_json);
+        free(att_ev_json);
     }
 #else
     (void)confidential_mode;
+    (void)enable_oaci;
+    (void)oaci_suite_id;
+    (void)oaci_at_level;
+    (void)attestation_evidence_file;
 #endif
     if (l3_cache_dir && l3_cache_dir[0]) {
         PsionicL3Config l3_cfg;

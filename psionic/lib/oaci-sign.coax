@@ -226,6 +226,25 @@ oaci_verify_binding_v2_slhdsa :: (
 // Hash-Only SHRINCS Sign & Verify (`OACI_SIG_HASH_SHRINCS = 0x02`)
 // ---------------------------------------------------------------------------
 
+oaci_shrincs_keygen :: (
+  seed48: [] const u8,
+  out_pk32: [] u8,
+  out_sk80: [] u8
+) -> bool #export_c #effects(all) {
+  if seed48.count != SHRINCS_SEED_BYTES || out_pk32.count != SHRINCS_PK_BYTES || out_sk80.count != SHRINCS_SK_BYTES {
+    return false;
+  }
+  ws: [1] SlhDsaWork;
+  s_c: [SHRINCS_SEED_BYTES] u8;
+  defer { secure_zero(s_c[..]); } // mutant: equivalent (dead stack key wipe)
+  for i: 0..<SHRINCS_SEED_BYTES { s_c[i] = seed48[i]; }
+  return shrincs_keygen(ws[..], s_c[..], out_pk32, out_sk80);
+}
+
+oaci_shrincs_state_init :: (out_st: [] ShrincsState) -> bool #export_c #effects(all) {
+  return shrincs_state_init_fresh(out_st);
+}
+
 oaci_sign_digest_shrincs :: (
   ws: [] SlhDsaWork,
   st: [] ShrincsState,
@@ -543,7 +562,13 @@ oaci_verify_binding_v2_hybrid_mldsa87 :: (
   #assert !oaci_verify_digest_slhdsa(SLH_ALG_SHA2_128F, sws[..], slh_pk[..], dig32[..], big_ctx[0..<4], slh_sig[0..<SLH_128F_SIG_BYTES - 1]);
   #assert !oaci_verify_blind_usage_slhdsa(ub, SLH_ALG_SHA2_128F, sws[..], slh_pk[..], slh_sig[..]);
 
+  sh_seed: [SHRINCS_SEED_BYTES] u8;
   sh_pk: [SHRINCS_PK_BYTES] u8; sh_sk: [SHRINCS_SK_BYTES] u8; sh_sig: [SHRINCS_STATELESS_SIG_BYTES] u8;
+  #assert !oaci_shrincs_keygen(sh_seed[0..<47], sh_pk[..], sh_sk[..]);
+  #assert !oaci_shrincs_keygen(sh_seed[..], sh_pk[0..<31], sh_sk[..]);
+  #assert !oaci_shrincs_keygen(sh_seed[..], sh_pk[..], sh_sk[0..<79]);
+  #assert !oaci_shrincs_state_init(sst[0..<0]);
+  #assert oaci_shrincs_state_init(sst[..]) && sst[0].initialized && !sst[0].tainted && sst[0].next_leaf == 0;
   #assert oaci_sign_digest_shrincs(sws[0..<0], sst[..], sh_sk[..], dig32[..], big_ctx[0..<4], sh_sig[..]) == 0;
   #assert oaci_sign_digest_shrincs(sws[..], sst[0..<0], sh_sk[..], dig32[..], big_ctx[0..<4], sh_sig[..]) == 0;
   #assert oaci_sign_digest_shrincs(sws[..], sst[..], sh_sk[0..<79], dig32[..], big_ctx[0..<4], sh_sig[..]) == 0;
@@ -626,8 +651,13 @@ oaci_verify_binding_v2_hybrid_mldsa87 :: (
   for i: 0..<SHRINCS_SEED_BYTES { seed48[i] = cast,trunc(u8) (i * 7 + 3); }
   pk32: [SHRINCS_PK_BYTES] u8;
   sk80: [SHRINCS_SK_BYTES] u8;
-  #assert shrincs_keygen(ws[..], seed48[..], pk32[..], sk80[..]);
-  #assert shrincs_state_init_fresh(st[..]);
+  pk_ref: [SHRINCS_PK_BYTES] u8;
+  sk_ref: [SHRINCS_SK_BYTES] u8;
+  #assert oaci_shrincs_keygen(seed48[..], pk32[..], sk80[..]);
+  #assert shrincs_keygen(ws[..], seed48[..], pk_ref[..], sk_ref[..]);
+  #assert oaci_bytes_eq32(pk32[..], pk_ref[..]);
+  for i: 0..<SHRINCS_SK_BYTES { #assert sk80[i] == sk_ref[i]; }
+  #assert oaci_shrincs_state_init(st[..]);
 
   u: OaciBlindUsage;
   u.request_id_len = 5; for i: 0..<5 { u.request_id[i] = cast(u8) (70 + i); }

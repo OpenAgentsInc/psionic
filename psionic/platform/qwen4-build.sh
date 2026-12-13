@@ -83,6 +83,8 @@ cat > "$bundle_src" <<EOF
 #load "$repo/psionic/lib/vision-cache.coax";
 #load "$repo/psionic/lib/oaci-kem.coax";
 #load "$repo/psionic/lib/oaci-sign.coax";
+#load "$repo/psionic/lib/device/pq-top128-commit.coax";
+#load "$repo/psionic/lib/mesh/hybrid-split-moa.coax";
 #load "$repo/psionic/lib/tensor-manifest-pq.coax";
 EOF
 
