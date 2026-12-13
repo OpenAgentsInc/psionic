@@ -1375,6 +1375,9 @@ struct ServeCliConfig {
     std::string v2_train_data;         /* Optional text/JSONL training corpus path */
     std::string v2_checkpoint_dir;     /* Optional async background resume_state.bin dir */
     int v2_checkpoint_every = 25;      /* Async checkpoint flush interval in steps */
+    std::string v2_quarantine_ed25519_pk_hex;  /* #1255 (SEC-04): 64-hex Ed25519 Quarantine verifier pubkey */
+    std::string v2_quarantine_mldsa65_pk_hex;  /* #1255 (SEC-04): 3904-hex ML-DSA-65 Quarantine verifier pubkey */
+    std::string v2_quarantine_mldsa65_pk_file; /* #1255 (SEC-04): Optional path to ML-DSA-65 Quarantine pubkey hex */
     bool verify_parity = false;
     bool run_bench = false;
     int bench_decode_steps = 64;
@@ -4576,13 +4579,79 @@ struct Qwen4TpuEngine {
         return true;
     }
 
-    bool promote_v2_staging_to_slot(int target_slot, bool quarantine_passed, const std::string &name,
-                                    double &promote_ms_out, std::string &err) {
+    bool verify_v2_quarantine_receipt(int target_slot, const coax_t_DqpV2PromoteClaim &claim,
+                                      const std::vector<uint8_t> &ed_sig64,
+                                      const std::vector<uint8_t> &ml_sig3309,
+                                      const std::vector<uint8_t> &trusted_ed_pk32,
+                                      const std::vector<uint8_t> &trusted_ml_pk1952,
+                                      int64_t now_s,
+                                      const uint8_t *actual_staged_sha32,
+                                      std::string &err) const {
+        if (ed_sig64.size() != 64u || ml_sig3309.size() != 3309u ||
+            trusted_ed_pk32.size() != 32u || trusted_ml_pk1952.size() != 1952u || !actual_staged_sha32) {
+            err = "unverified_ch274_quarantine_receipt: missing or malformed hybrid Ed25519+ML-DSA-65 signature/pubkey";
+            return false;
+        }
+        coax_v_u8 ed_sv{ const_cast<uint8_t *>(ed_sig64.data()), 64 };
+        coax_v_u8 ml_sv{ const_cast<uint8_t *>(ml_sig3309.data()), 3309 };
+        coax_v_u8 ed_pv{ const_cast<uint8_t *>(trusted_ed_pk32.data()), 32 };
+        coax_v_u8 ml_pv{ const_cast<uint8_t *>(trusted_ml_pk1952.data()), 1952 };
+        coax_v_u8 sh_v{ const_cast<uint8_t *>(actual_staged_sha32), 32 };
+        uint8_t st = dqs_verify_v2_promote_receipt(
+            claim, ed_sv, ml_sv, ed_pv, ml_pv,
+            (int64_t)target_slot, (int64_t)v2_staging_slot,
+            (int64_t)v2_step_num, now_s, sh_v);
+        if (st != (uint8_t)COAX_DqpStatus_ok) {
+            err = "unverified_ch274_quarantine_receipt: rejected by #authority dqs_verify_v2_promote_receipt (code=" +
+                  std::to_string((int)st) + ")";
+            return false;
+        }
+        return true;
+    }
+
+    bool promote_v2_staging_to_slot(int target_slot,
+                                    const coax_t_DqpV2PromoteClaim &claim,
+                                    const std::vector<uint8_t> &ed_sig64,
+                                    const std::vector<uint8_t> &ml_sig3309,
+                                    const std::vector<uint8_t> &trusted_ed_pk32,
+                                    const std::vector<uint8_t> &trusted_ml_pk1952,
+                                    int64_t now_s,
+                                    const std::string &name,
+                                    double &promote_ms_out,
+                                    int &http_status_out,
+                                    std::string &err) {
         promote_ms_out = 0.0;
+        http_status_out = 400;
         if (!v2_ready || !exe_v2_promote_slot) { err = "V2 interleave is not enabled"; return false; }
+
+        /* #1255 (SEC-04): Hash live v2_theta_f32 staging weights and cryptographically verify signed Ch 274 receipt */
+        std::vector<float> staged_host((size_t)v2_n_params);
+        if (pt_download_buffer(v2_theta_f32.dev[0], staged_host.data(),
+                               (size_t)v2_n_params * sizeof(float)) != PT_OK) {
+            http_status_out = 500;
+            err = "failed reading staged V2 theta buffer for Ch 274 digest check";
+            return false;
+        }
+        uint8_t actual_sha32[32] = {0};
+        {
+            coax_v_u8 sv{ reinterpret_cast<uint8_t *>(staged_host.data()),
+                          (int64_t)(staged_host.size() * sizeof(float)) };
+            coax_v_u8 outv{ actual_sha32, 32 };
+            if (!tm_sha256_bytes(sv, outv)) {
+                http_status_out = 500;
+                err = "failed computing SHA-256 of staged V2 theta";
+                return false;
+            }
+        }
+        if (!verify_v2_quarantine_receipt(target_slot, claim, ed_sig64, ml_sig3309,
+                                          trusted_ed_pk32, trusted_ml_pk1952, now_s, actual_sha32, err)) {
+            http_status_out = 403;
+            return false;
+        }
+
         coax_t_TpuV2PromoteDecision dec = tpu_v2_promote_staging(
             v2_policy_cfg, (int64_t)v2_active_promoted_slot, (int64_t)target_slot,
-            quarantine_passed, (int64_t)v2_step_num);
+            /*quarantine_passed=*/true, (int64_t)v2_step_num);
         if (!dec.allowed) {
             err = "promotion denied by #authority tpu_v2_promote_staging (requires quarantine_passed=true, train_steps>=1, target_slot in 1..K_train-1)";
             return false;
@@ -4790,12 +4859,18 @@ struct LoraReloadJob {
 
 struct V2PromoteJob {
     int target_slot = 1;
-    bool quarantine_passed = false;
+    coax_t_DqpV2PromoteClaim claim{};
+    std::vector<uint8_t> ed_sig64;
+    std::vector<uint8_t> ml_sig3309;
+    std::vector<uint8_t> trusted_ed_pk32;
+    std::vector<uint8_t> trusted_ml_pk1952;
+    int64_t now_s = 0;
     std::string name;
     std::mutex mu;
     std::condition_variable cv;
     bool done = false;
     bool ok = false;
+    int http_status = 400;
     double promote_ms = 0.0;
     uint64_t train_steps = 0;
     double last_loss = 0.0;
@@ -4980,11 +5055,24 @@ struct ServeRuntime {
         return job->ok;
     }
 
-    bool promote_v2_staging_sync(int target_slot, bool quarantine_passed, const std::string &name,
-                                 double &promote_ms_out, uint64_t &steps_out, double &loss_out, std::string &err_out) {
+    bool promote_v2_staging_sync(int target_slot,
+                                 const coax_t_DqpV2PromoteClaim &claim,
+                                 const std::vector<uint8_t> &ed_sig64,
+                                 const std::vector<uint8_t> &ml_sig3309,
+                                 const std::vector<uint8_t> &trusted_ed_pk32,
+                                 const std::vector<uint8_t> &trusted_ml_pk1952,
+                                 int64_t now_s,
+                                 const std::string &name,
+                                 double &promote_ms_out, uint64_t &steps_out, double &loss_out,
+                                 int &http_status_out, std::string &err_out) {
         auto job = std::make_shared<V2PromoteJob>();
         job->target_slot = target_slot;
-        job->quarantine_passed = quarantine_passed;
+        job->claim = claim;
+        job->ed_sig64 = ed_sig64;
+        job->ml_sig3309 = ml_sig3309;
+        job->trusted_ed_pk32 = trusted_ed_pk32;
+        job->trusted_ml_pk1952 = trusted_ml_pk1952;
+        job->now_s = now_s;
         job->name = name;
         {
             std::lock_guard<std::mutex> lk(q_mu);
@@ -4996,6 +5084,7 @@ struct ServeRuntime {
         promote_ms_out = job->promote_ms;
         steps_out = job->train_steps;
         loss_out = job->last_loss;
+        http_status_out = job->http_status;
         err_out = job->err;
         return job->ok;
     }
@@ -5209,11 +5298,16 @@ struct ServeRuntime {
             if (pjob) {
                 std::string perr;
                 double pms = 0.0;
-                bool ok = eng->promote_v2_staging_to_slot(pjob->target_slot, pjob->quarantine_passed, pjob->name, pms, perr);
+                int pstatus = 400;
+                bool ok = eng->promote_v2_staging_to_slot(
+                    pjob->target_slot, pjob->claim, pjob->ed_sig64, pjob->ml_sig3309,
+                    pjob->trusted_ed_pk32, pjob->trusted_ml_pk1952, pjob->now_s,
+                    pjob->name, pms, pstatus, perr);
                 if (ok) prom.v2_promotions_total.fetch_add(1, std::memory_order_relaxed);
                 {
                     std::lock_guard<std::mutex> lk(pjob->mu);
                     pjob->ok = ok;
+                    pjob->http_status = ok ? 200 : pstatus;
                     pjob->promote_ms = pms;
                     pjob->train_steps = eng->v2_step_num;
                     pjob->last_loss = eng->v2_last_loss;
@@ -6209,7 +6303,6 @@ struct ServeRuntime {
 };
 
 /* ---- Minimal Safe JSON Helpers for OpenAI HTTP API ---- */
-#ifndef PSIONIC_QWEN4_TPU_SERVE_NO_MAIN
 
 static std::string json_escape(const char *s, size_t len) {
     std::string out;
@@ -6324,6 +6417,107 @@ static std::string unquote_json_str(const std::string &raw) {
     return out;
 }
 
+/* #1255 (SEC-04): Parse & preflight Ch 274 dual-signed Quarantine promotion receipt (never trust raw quarantine_passed=true) */
+struct ParsedV2PromoteHttpReq {
+    int target_slot = 1;
+    std::string name;
+    coax_t_DqpV2PromoteClaim claim{};
+    std::vector<uint8_t> ed_sig64;
+    std::vector<uint8_t> ml_sig3309;
+    std::vector<uint8_t> trusted_ed_pk32;
+    std::vector<uint8_t> trusted_ml_pk1952;
+};
+
+static bool decode_lower_hex_exact(const std::string &hex_in, size_t want_bytes, std::vector<uint8_t> &out) {
+    std::string s;
+    s.reserve(hex_in.size());
+    for (char c : hex_in) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        s.push_back((c >= 'A' && c <= 'F') ? (char)(c - 'A' + 'a') : c);
+    }
+    if (s.size() != want_bytes * 2u) return false;
+    out.assign(want_bytes, 0);
+    coax_string cs{ s.data(), (int64_t)s.size() };
+    coax_v_u8 ov{ out.data(), (int64_t)out.size() };
+    return tm_hex_decode(cs, ov);
+}
+
+static bool parse_v2_promote_http_body(const std::string &body, const ServeCliConfig &cli,
+                                       ParsedV2PromoteHttpReq &out, int &http_code_out, std::string &err_out) {
+    out = ParsedV2PromoteHttpReq{};
+    http_code_out = 403;
+
+    std::string ml_pk_hex = cli.v2_quarantine_mldsa65_pk_hex;
+    if (ml_pk_hex.empty() && !cli.v2_quarantine_mldsa65_pk_file.empty()) {
+        FILE *fp = fopen(cli.v2_quarantine_mldsa65_pk_file.c_str(), "rb");
+        if (fp) {
+            if (fseek(fp, 0, SEEK_END) == 0) {
+                long sz = ftell(fp);
+                if (sz > 0 && sz <= 16384 && fseek(fp, 0, SEEK_SET) == 0) {
+                    ml_pk_hex.resize((size_t)sz);
+                    if (fread(&ml_pk_hex[0], 1, (size_t)sz, fp) != (size_t)sz) ml_pk_hex.clear();
+                }
+            }
+            fclose(fp);
+        }
+    }
+    if (!decode_lower_hex_exact(cli.v2_quarantine_ed25519_pk_hex, 32u, out.trusted_ed_pk32) ||
+        !decode_lower_hex_exact(ml_pk_hex, 1952u, out.trusted_ml_pk1952)) {
+        err_out = "quarantine_verifier_pubkey_unconfigured: server requires --v2-quarantine-ed25519-pk and --v2-quarantine-mldsa65-pk";
+        return false;
+    }
+
+    std::string tval, nval, rjson;
+    if (json_find_top_field(body, "target_slot", tval)) out.target_slot = atoi(tval.c_str());
+    if (json_find_top_field(body, "name", nval)) out.name = unquote_json_str(nval);
+
+    const std::string &src = json_find_top_field(body, "quarantine_receipt", rjson) ? rjson : body;
+    auto req_i64 = [&](const char *k, int64_t &dst) -> bool {
+        std::string v;
+        if (!json_find_top_field(src, k, v) || v.empty()) return false;
+        char *endp = nullptr;
+        long long parsed = strtoll(v.c_str(), &endp, 10);
+        if (endp == v.c_str()) return false;
+        dst = (int64_t)parsed;
+        return true;
+    };
+    int64_t r_slot = out.target_slot, gates = 0;
+    (void)req_i64("target_slot", r_slot);
+    out.claim.target_slot = (int)r_slot;
+    if (!req_i64("min_train_steps", out.claim.min_train_steps) ||
+        !req_i64("max_train_steps", out.claim.max_train_steps) ||
+        !req_i64("issued_at_s", out.claim.issued_at_s) ||
+        !req_i64("expires_at_s", out.claim.expires_at_s) ||
+        !req_i64("gates_mask", gates) ||
+        !req_i64("kl_nats_x1e6", out.claim.kl_nats_x1e6) ||
+        !req_i64("top1_agree_x1e6", out.claim.top1_agree_x1e6) ||
+        !req_i64("mtp_accept_x1e6", out.claim.mtp_accept_x1e6)) {
+        err_out = "unverified_ch274_quarantine_receipt: caller boolean quarantine_passed is rejected; signed Ch 274 quarantine_receipt required (#1255 SEC-04)";
+        return false;
+    }
+    if (gates < 0 || gates > 0xFFFFFFFFLL) {
+        err_out = "unverified_ch274_quarantine_receipt: invalid gates_mask";
+        return false;
+    }
+    out.claim.gates_mask = (uint32_t)gates;
+
+    std::string sha_v, ed_v, ml_v;
+    std::vector<uint8_t> sha_b;
+    if (!json_find_top_field(src, "staged_sha256", sha_v) ||
+        !decode_lower_hex_exact(unquote_json_str(sha_v), 32u, sha_b) ||
+        !json_find_top_field(src, "ed25519_sig_hex", ed_v) ||
+        !decode_lower_hex_exact(unquote_json_str(ed_v), 64u, out.ed_sig64) ||
+        !json_find_top_field(src, "mldsa65_sig_hex", ml_v) ||
+        !decode_lower_hex_exact(unquote_json_str(ml_v), 3309u, out.ml_sig3309)) {
+        err_out = "unverified_ch274_quarantine_receipt: missing or malformed staged_sha256 / ed25519_sig_hex / mldsa65_sig_hex";
+        return false;
+    }
+    memcpy(&out.claim.staged_sha256, sha_b.data(), 32u);
+    http_code_out = 200;
+    return true;
+}
+
+#ifndef PSIONIC_QWEN4_TPU_SERVE_NO_MAIN
 static bool is_sock_disconnected(int fd) {
     if (fd < 0) return false;
     struct pollfd pfd{};
@@ -6538,25 +6732,32 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
     }
 
     if (method == "POST" && path == "/v1/v2/promote") {
-        std::string tval, qval, nval;
-        int target_slot = 1;
-        bool quarantine_passed = false;
-        std::string pname;
-        if (json_find_top_field(body, "target_slot", tval)) target_slot = atoi(tval.c_str());
-        if (json_find_top_field(body, "quarantine_passed", qval)) quarantine_passed = (qval == "true");
-        if (json_find_top_field(body, "name", nval)) pname = unquote_json_str(nval);
+        ParsedV2PromoteHttpReq preq;
+        int hcode = 403;
+        std::string perr;
+        if (!parse_v2_promote_http_body(body, rt->eng->cli, preq, hcode, perr)) {
+            rt->prom.inc_req(1);
+            send_http_json(cfd, hcode, (hcode == 403 ? "Forbidden" : "Bad Request"),
+                           "{\"error\":\"" + json_escape(perr.c_str(), perr.size()) + "\"}");
+            ::close(cfd);
+            return;
+        }
         double pms = 0.0, lloss = 0.0;
         uint64_t tsteps = 0;
-        std::string perr;
-        if (!rt->promote_v2_staging_sync(target_slot, quarantine_passed, pname, pms, tsteps, lloss, perr)) {
+        int64_t now_s = (int64_t)time(nullptr);
+        if (!rt->promote_v2_staging_sync(
+                preq.target_slot, preq.claim, preq.ed_sig64, preq.ml_sig3309,
+                preq.trusted_ed_pk32, preq.trusted_ml_pk1952, now_s, preq.name,
+                pms, tsteps, lloss, hcode, perr)) {
             rt->prom.inc_req(1);
-            send_http_json(cfd, 400, "Bad Request", "{\"error\":\"" + json_escape(perr.c_str(), perr.size()) + "\"}");
+            send_http_json(cfd, hcode, (hcode == 403 ? "Forbidden" : "Bad Request"),
+                           "{\"error\":\"" + json_escape(perr.c_str(), perr.size()) + "\"}");
         } else {
             char jbuf[512];
             snprintf(jbuf, sizeof(jbuf),
                 "{\"status\":\"ok\",\"target_slot\":%d,\"active_promoted_slot\":%d,"
                 "\"train_steps\":%llu,\"last_loss\":%.4f,\"promote_ms\":%.3f}",
-                target_slot, rt->eng->v2_active_promoted_slot,
+                preq.target_slot, rt->eng->v2_active_promoted_slot,
                 (unsigned long long)tsteps, lloss, pms);
             send_http_json(cfd, 200, "OK", jbuf);
         }
@@ -7539,6 +7740,9 @@ static void print_usage() {
         "  --v2-train-data PATH   Optional text/JSONL corpus for V2 background micro-steps\n"
         "  --v2-checkpoint-dir D  Optional directory for async background resume_state.bin flushes\n"
         "  --v2-checkpoint-every N Async checkpoint flush cadence in steps (default: 25)\n"
+        "  --v2-quarantine-ed25519-pk HEX 64-hex Ed25519 pubkey required for POST /v1/v2/promote (#1255)\n"
+        "  --v2-quarantine-mldsa65-pk HEX 3904-hex ML-DSA-65 pubkey required for POST /v1/v2/promote (#1255)\n"
+        "  --v2-quarantine-mldsa65-pk-file F Path to ML-DSA-65 pubkey hex file for POST /v1/v2/promote\n"
         "  --tpu-hourly-usd F     TPU $/hr for bench cost table (default: 11.33)\n"
         "  --verify-parity        Run greedy parity check on 'The capital of France is'\n"
         "  --bench                Run B=1..max_slots throughput benchmark and exit\n"
@@ -7677,6 +7881,18 @@ static bool parse_serve_cli(int argc, char **argv, ServeCliConfig &cli, bool &sh
                 fprintf(stderr, "invalid --v2-checkpoint-every: %d (expected >= 1)\n", cli.v2_checkpoint_every);
                 return false;
             }
+        }
+        else if (strcmp(argv[i], "--v2-quarantine-ed25519-pk") == 0) {
+            cli.v2_quarantine_ed25519_pk_hex = need("--v2-quarantine-ed25519-pk", ok);
+            if (!ok) return false;
+        }
+        else if (strcmp(argv[i], "--v2-quarantine-mldsa65-pk") == 0) {
+            cli.v2_quarantine_mldsa65_pk_hex = need("--v2-quarantine-mldsa65-pk", ok);
+            if (!ok) return false;
+        }
+        else if (strcmp(argv[i], "--v2-quarantine-mldsa65-pk-file") == 0) {
+            cli.v2_quarantine_mldsa65_pk_file = need("--v2-quarantine-mldsa65-pk-file", ok);
+            if (!ok) return false;
         }
         else if (strcmp(argv[i], "--norm-add-one") == 0) { const char *v = need("--norm-add-one", ok); if (!ok) return false; cli.norm_add_one = atoi(v); }
         else if (strcmp(argv[i], "--tpu-hourly-usd") == 0) { const char *v = need("--tpu-hourly-usd", ok); if (!ok) return false; cli.tpu_hourly_usd = strtod(v, nullptr); }

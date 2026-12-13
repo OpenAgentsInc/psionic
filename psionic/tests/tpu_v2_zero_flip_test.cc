@@ -222,11 +222,100 @@ static int test_v2_prometheus_and_100_cycle_interleave_schedule(void) {
     return 0;
 }
 
+static std::string bytes_to_hex(const uint8_t *p, size_t n) {
+    static const char *kHex = "0123456789abcdef";
+    std::string s;
+    s.reserve(n * 2u);
+    for (size_t i = 0; i < n; i++) {
+        s.push_back(kHex[p[i] >> 4]);
+        s.push_back(kHex[p[i] & 15]);
+    }
+    return s;
+}
+
+static int test_v2_sec04_signed_quarantine_promote_receipt(void) {
+    uint8_t ed_seed[32], ml_seed[32];
+    for (int i = 0; i < 32; i++) { ed_seed[i] = (uint8_t)(0x12 + i); ml_seed[i] = (uint8_t)(0x44 + i * 3); }
+    uint8_t ed_pk[32] = {0};
+    std::vector<uint8_t> ml_pk(1952, 0), ml_sk(4032, 0);
+    coax_v_u8 v_eds{ ed_seed, 32 }, v_mls{ ml_seed, 32 }, v_edp{ ed_pk, 32 };
+    coax_v_u8 v_mlp{ ml_pk.data(), 1952 }, v_mlk{ ml_sk.data(), 4032 };
+    CHECK(dqs_keygen_hybrid_mldsa65(v_eds, v_mls, v_edp, v_mlp, v_mlk), "keygen hybrid");
+
+    ServeCliConfig cli_unconf;
+    ParsedV2PromoteHttpReq preq;
+    int hcode = 0;
+    std::string perr;
+    /* 1. Unconfigured server pubkeys fail closed with 403 */
+    CHECK(!parse_v2_promote_http_body("{\"target_slot\":1,\"quarantine_passed\":true}", cli_unconf, preq, hcode, perr) && hcode == 403,
+          "must reject 403 when quarantine pubkeys are unconfigured");
+
+    ServeCliConfig cli;
+    cli.v2_quarantine_ed25519_pk_hex = bytes_to_hex(ed_pk, 32);
+    cli.v2_quarantine_mldsa65_pk_hex = bytes_to_hex(ml_pk.data(), ml_pk.size());
+
+    /* 2. Raw caller boolean quarantine_passed=true without signed Ch 274 receipt fails closed with 403! */
+    CHECK(!parse_v2_promote_http_body("{\"target_slot\":1,\"quarantine_passed\":true}", cli, preq, hcode, perr) && hcode == 403,
+          "must reject raw quarantine_passed=true with 403");
+
+    /* 3. Dual-sign valid Ch 274 receipt and verify through Qwen4TpuEngine::verify_v2_quarantine_receipt */
+    uint8_t staged_sha[32];
+    for (int i = 0; i < 32; i++) staged_sha[i] = (uint8_t)(0x90 + i);
+    coax_t_DqpV2PromoteClaim claim{};
+    claim.target_slot = 2;
+    claim.min_train_steps = 5;
+    claim.max_train_steps = 25;
+    claim.issued_at_s = 1765000000;
+    claim.expires_at_s = 1765003600;
+    claim.gates_mask = 63u;
+    claim.kl_nats_x1e6 = 3100;
+    claim.top1_agree_x1e6 = 995000;
+    claim.mtp_accept_x1e6 = 785000;
+    memcpy(&claim.staged_sha256, staged_sha, 32);
+
+    uint8_t ed_sig[64] = {0};
+    std::vector<uint8_t> ml_sig(3309, 0);
+    coax_v_u8 v_edsig{ ed_sig, 64 }, v_mlsig{ ml_sig.data(), 3309 };
+    CHECK(dqs_sign_v2_promote_receipt(claim, v_eds, v_mlk, v_edsig, v_mlsig), "sign Ch 274 receipt");
+
+    std::string body = std::string("{\"target_slot\":2,\"name\":\"v2_cand\",\"quarantine_receipt\":{") +
+        "\"target_slot\":2,\"min_train_steps\":5,\"max_train_steps\":25," +
+        "\"issued_at_s\":1765000000,\"expires_at_s\":1765003600,\"gates_mask\":63," +
+        "\"kl_nats_x1e6\":3100,\"top1_agree_x1e6\":995000,\"mtp_accept_x1e6\":785000," +
+        "\"staged_sha256\":\"" + bytes_to_hex(staged_sha, 32) + "\"," +
+        "\"ed25519_sig_hex\":\"" + bytes_to_hex(ed_sig, 64) + "\"," +
+        "\"mldsa65_sig_hex\":\"" + bytes_to_hex(ml_sig.data(), ml_sig.size()) + "\"}}";
+
+    CHECK(parse_v2_promote_http_body(body, cli, preq, hcode, perr) && hcode == 200, "parse signed receipt JSON: %s", perr.c_str());
+
+    Qwen4TpuEngine eng;
+    eng.v2_staging_slot = 7;
+    eng.v2_step_num = 12;
+    CHECK(eng.verify_v2_quarantine_receipt(preq.target_slot, preq.claim, preq.ed_sig64, preq.ml_sig3309,
+                                           preq.trusted_ed_pk32, preq.trusted_ml_pk1952,
+                                           1765000200, staged_sha, perr),
+          "valid dual-signed Ch 274 receipt must verify: %s", perr.c_str());
+
+    /* 4. Tampered staged_sha256 or tampered ML-DSA-65 sig or wrong slot fails closed */
+    uint8_t wrong_sha[32]; memcpy(wrong_sha, staged_sha, 32); wrong_sha[0] ^= 0xff;
+    CHECK(!eng.verify_v2_quarantine_receipt(preq.target_slot, preq.claim, preq.ed_sig64, preq.ml_sig3309,
+                                            preq.trusted_ed_pk32, preq.trusted_ml_pk1952,
+                                            1765000200, wrong_sha, perr),
+          "mismatched staged_sha256 must fail closed");
+    std::vector<uint8_t> bad_ml = preq.ml_sig3309; bad_ml[500] ^= 0x01;
+    CHECK(!eng.verify_v2_quarantine_receipt(preq.target_slot, preq.claim, preq.ed_sig64, bad_ml,
+                                            preq.trusted_ed_pk32, preq.trusted_ml_pk1952,
+                                            1765000200, staged_sha, perr),
+          "tampered ML-DSA-65 signature must fail closed");
+    return 0;
+}
+
 int main(void) {
     if (test_v2_authority_c_abi_policy() != 0) return 1;
     if (test_v2_cli_parsing_and_fail_closed() != 0) return 1;
     if (test_v2_stablehlo_emission_and_param_counts() != 0) return 1;
     if (test_v2_prometheus_and_100_cycle_interleave_schedule() != 0) return 1;
-    printf("ok tpu_v2_zero_flip_test (4/4 suites passed: #authority C-ABI, CLI fail-closed, StableHLO V2 emit, 100-cycle zero-flip schedule + /metrics)\n");
+    if (test_v2_sec04_signed_quarantine_promote_receipt() != 0) return 1;
+    printf("ok tpu_v2_zero_flip_test (5/5 suites passed: #authority C-ABI, CLI fail-closed, StableHLO V2 emit, 100-cycle zero-flip schedule + /metrics, SEC-04 signed Ch 274 promote receipt)\n");
     return 0;
 }

@@ -1,0 +1,304 @@
+// Composite Ed25519 + FIPS-204 ML-DSA-65 Signing & Verification Wrappers for
+// W5 DiLoCo `#1216` Safetensors `.psig` Manifests, VRF Micro-Batch Proofs, and
+// `Ch 274` V2 Quarantine Promotion Receipts (psionic#1255, SEC-04).
+//
+// Composes `#authority diloco-quarantine-policy.coax` and `#authority tensor-manifest-pq.coax`
+// into clean `#export_c` entrypoints consumed by `qwen4-tpu-train.cc` and `qwen4-tpu-serve.cc`.
+#load "diloco-quarantine-policy.coax";
+#load "../tensor-manifest-pq.coax";
+
+DQS_VRF_PROOF_BYTES :: 192; // 128-byte PSIONIC_W5_VRF1\0 message + 64-byte Ed25519 signature
+
+// Generate a hybrid Ed25519 + ML-DSA-65 keypair from two 32-byte seeds.
+dqs_keygen_hybrid_mldsa65 :: (
+  ed_seed32: [] u8,
+  ml_seed32: [] u8,
+  out_ed_pk32: [] u8,
+  out_ml_pk1952: [] u8,
+  out_ml_sk4032: [] u8
+) -> bool #export_c #effects(all) {
+  if ed_seed32.count != 32 || ml_seed32.count != 32 ||
+     out_ed_pk32.count != 32 || out_ml_pk1952.count != MLDSA65_PK_BYTES ||
+     out_ml_sk4032.count != MLDSA65_SK_BYTES {
+    return false;
+  }
+  if !ed25519_public_key(ed_seed32, out_ed_pk32) { return false; }
+  ml_ws: [1] MlDsaWork;
+  return mldsa65_keygen(ml_ws[..], ml_seed32, out_ml_pk1952, out_ml_sk4032);
+}
+
+// Build & dual-sign a `#1216` `psionic-tensor-manifest-v1` `.psig` sidecar (Ed25519 + ML-DSA-65)
+// over an in-memory Safetensors adapter file. Returns total bytes written (> 0) or -1 on error.
+dqs_sign_safetensors_mldsa65 :: (
+  st_file: [] u8,
+  ed_seed32: [] u8,
+  ml_pk1952: [] u8,
+  ml_sk4032: [] u8,
+  work_tensors: [] TmTensor,
+  out_psig: [] u8,
+  out_root32: [] u8
+) -> int #export_c #effects(all) {
+  if ed_seed32.count != 32 || ml_pk1952.count != MLDSA65_PK_BYTES ||
+     ml_sk4032.count != MLDSA65_SK_BYTES || out_root32.count != 32 {
+    return -1;
+  }
+  meta_sha: [32] u8;
+  insp := tm_inspect_safetensors_header(st_file, st_file.count, work_tensors, meta_sha[..]);
+  if insp.status != TmStatus.ok { return -1; }
+  if tm_hash_tensors_mem(st_file, work_tensors, insp.tensor_count) != TmStatus.ok { return -1; }
+
+  ser := tm_serialize_body(TM_FMT_SAFETENSORS, meta_sha[..], work_tensors, insp.tensor_count, out_psig, out_root32);
+  if ser.status != TmStatus.ok { return -1; }
+
+  ed_pk: [32] u8;
+  ed_sig: [64] u8;
+  if !tm_sign_ed25519(out_root32, ed_seed32, ed_pk[..], ed_sig[..]) { return -1; }
+
+  ml_ws: [1] MlDsaWork;
+  ml_sig: [MLDSA65_SIG_BYTES] u8;
+  if !tm_sign_mldsa65(ml_ws[..], out_root32, ml_sk4032, ml_sig[..]) { return -1; }
+
+  pos := tm_append_sig_line(TM_ALG_ED25519, ed_pk[..], ed_sig[..], out_psig, ser.total_len);
+  if pos < 0 { return -1; }
+  pos = tm_append_sig_line(TM_ALG_MLDSA65, ml_pk1952, ml_sig[..], out_psig, pos);
+  return pos;
+}
+
+// Fail-closed `#1216` hybrid Ed25519 + PQ (`ML-DSA-65` / `SLH-DSA`) verification of an in-memory
+// Safetensors worker adapter against its detached `.psig` manifest and trusted signer keys.
+dqs_verify_safetensors_pq :: (
+  st_file: [] u8,
+  psig_text: [] u8,
+  expected_pq_alg: u8,
+  trusted_ed_pk32: [] u8,
+  trusted_pq_pk: [] u8,
+  parsed_tensors: [] TmTensor,
+  actual_tensors: [] TmTensor,
+  out_root32: [] u8
+) -> TmStatus #export_c #effects(all) {
+  if trusted_ed_pk32.count != 32 || out_root32.count != 32 || psig_text.count == 0 {
+    return TmStatus.invalid_arg;
+  }
+  actual_meta: [32] u8;
+  insp := tm_inspect_safetensors_header(st_file, st_file.count, actual_tensors, actual_meta[..]);
+  if insp.status != TmStatus.ok { return insp.status; }
+
+  parsed := tm_verify_manifest_ed25519(psig_text, trusted_ed_pk32, parsed_tensors);
+  if parsed.status != TmStatus.ok { return parsed.status; }
+  if parsed.format != TM_FMT_SAFETENSORS { return TmStatus.format; }
+  if parsed.tensor_count != insp.tensor_count { return TmStatus.tensor_mismatch; }
+
+  ml_ws: [1] MlDsaWork;
+  slh_ws: [1] SlhDsaWork;
+  pq_st := tm_verify_manifest_pq(psig_text, parsed, expected_pq_alg, trusted_pq_pk, ml_ws[..], slh_ws[..]);
+  if pq_st != TmStatus.ok { return pq_st; }
+
+  hs := tm_hash_tensors_mem(st_file, actual_tensors, insp.tensor_count);
+  if hs != TmStatus.ok { return hs; }
+
+  p_meta := parsed.metadata_sha256;
+  cs := tm_compare_tensors(p_meta[..], actual_meta[..], parsed_tensors, actual_tensors, insp.tensor_count);
+  if cs != TmStatus.ok { return cs; }
+
+  for i: 0..<32 { out_root32[i] = parsed.manifest_root[i]; }
+  return TmStatus.ok;
+}
+
+// Sign a 192-byte W5 DiLoCo VRF micro-batch opening (`PSIONIC_W5_VRF1\0` + Ed25519 signature).
+dqs_sign_vrf_proof :: (
+  manifest_root32: [] u8,
+  parent_sha32: [] u8,
+  vrf_seed32: [] u8,
+  worker_gen: s64,
+  n_elems: s64,
+  deltas4: [] f64,
+  ed_seed32: [] u8,
+  out_proof192: [] u8
+) -> bool #export_c #effects(all) {
+  if ed_seed32.count != 32 || out_proof192.count != DQS_VRF_PROOF_BYTES { return false; }
+  idx4: [4] s64;
+  dr := dqp_vrf_draw_4(parent_sha32, vrf_seed32, worker_gen, n_elems, idx4[..]);
+  if !dr.ok { return false; }
+  if !dqp_encode_vrf_msg(manifest_root32, parent_sha32, worker_gen, dr.vrf_u64, deltas4, out_proof192[0..<DQP_VRF_MSG_BYTES]) {
+    return false;
+  }
+  return ed25519_sign(ed_seed32, out_proof192[0..<DQP_VRF_MSG_BYTES], out_proof192[DQP_VRF_MSG_BYTES..<DQS_VRF_PROOF_BYTES]);
+}
+
+// Verify a 192-byte W5 DiLoCo VRF micro-batch opening against `trusted_ed_pk32` and actual
+// `parent_f32[idx] - worker_f32[idx]` deltas at the 4 VRF-drawn coordinates.
+dqs_verify_vrf_proof :: (
+  proof192: [] u8,
+  expected_root32: [] u8,
+  expected_parent_sha32: [] u8,
+  vrf_seed32: [] u8,
+  expected_worker_gen: s64,
+  n_elems: s64,
+  actual_deltas4: [] f64,
+  max_tol: f64,
+  trusted_ed_pk32: [] u8
+) -> DqpStatus #export_c #effects(all) {
+  if proof192.count != DQS_VRF_PROOF_BYTES || expected_root32.count != 32 ||
+     expected_parent_sha32.count != 32 || trusted_ed_pk32.count != 32 {
+    return DqpStatus.invalid_arg;
+  }
+  idx4: [4] s64;
+  dr := dqp_vrf_draw_4(expected_parent_sha32, vrf_seed32, expected_worker_gen, n_elems, idx4[..]);
+  if !dr.ok { return DqpStatus.invalid_arg; }
+
+  // Verify domain header & bound manifest_root + parent_sha + worker_gen inside signed bytes
+  if cast(string) proof192[0..<15] != "PSIONIC_W5_VRF1" || proof192[15] != 0 {
+    return DqpStatus.vrf_mismatch;
+  }
+  if cb_ct_equal(proof192[16..<48], expected_root32) != CB_MAX64 ||
+     cb_ct_equal(proof192[48..<80], expected_parent_sha32) != CB_MAX64 {
+    return DqpStatus.digest_mismatch;
+  }
+  claimed_gen := cast(s64) cb_load_le64(proof192, 80).value;
+  if claimed_gen != expected_worker_gen { return DqpStatus.vrf_mismatch; }
+  claimed_vrf := cb_load_le64(proof192, 88).value;
+
+  claimed_deltas: [4] f64;
+  for k: 0..<4 {
+    claimed_deltas[k] = f64_from_bits(cb_load_le64(proof192, 96 + k * 8).value);
+  }
+
+  sig_ok := ed25519_verify(
+    proof192[DQP_VRF_MSG_BYTES..<DQS_VRF_PROOF_BYTES],
+    proof192[0..<DQP_VRF_MSG_BYTES],
+    trusted_ed_pk32
+  );
+  return dqp_admit_vrf_replay(sig_ok, dr.vrf_u64, claimed_vrf, claimed_deltas[..], actual_deltas4, max_tol);
+}
+
+// Dual-sign a Ch 274 V2 Quarantine Promotion Receipt with Ed25519 + ML-DSA-65.
+dqs_sign_v2_promote_receipt :: (
+  claim: DqpV2PromoteClaim,
+  ed_seed32: [] u8,
+  ml_sk4032: [] u8,
+  out_ed_sig64: [] u8,
+  out_ml_sig3309: [] u8
+) -> bool #export_c #effects(all) {
+  if ed_seed32.count != 32 || ml_sk4032.count != MLDSA65_SK_BYTES ||
+     out_ed_sig64.count != 64 || out_ml_sig3309.count != MLDSA65_SIG_BYTES {
+    return false;
+  }
+  msg: [DQP_PROMOTE_MSG_BYTES] u8;
+  if !dqp_encode_v2_promote_msg(claim, msg[..]) { return false; }
+  if !ed25519_sign(ed_seed32, msg[..], out_ed_sig64) { return false; }
+  ctx_s := "PSIONIC_CH274_PROMOTE_V1";
+  ctx: [24] u8;
+  for i: 0..<24 { ctx[i] = ctx_s[i]; }
+  ml_ws: [1] MlDsaWork;
+  return mldsa65_sign_det(ml_ws[..], ml_sk4032, msg[..], ctx[..], out_ml_sig3309);
+}
+
+// Verify a hybrid Ed25519 + ML-DSA-65 signed Ch 274 V2 Quarantine Promotion Receipt and
+// enforce all `#authority dqp_admit_v2_promote` invariants.
+dqs_verify_v2_promote_receipt :: (
+  claim: DqpV2PromoteClaim,
+  ed_sig64: [] u8,
+  ml_sig3309: [] u8,
+  trusted_ed_pk32: [] u8,
+  trusted_ml_pk1952: [] u8,
+  req_target_slot: int,
+  staging_slot: int,
+  cur_train_steps: s64,
+  now_s: s64,
+  actual_staged_sha32: [] u8
+) -> DqpStatus #export_c #effects(all) {
+  if ed_sig64.count != 64 || ml_sig3309.count != MLDSA65_SIG_BYTES ||
+     trusted_ed_pk32.count != 32 || trusted_ml_pk1952.count != MLDSA65_PK_BYTES ||
+     actual_staged_sha32.count != 32 {
+    return DqpStatus.invalid_arg;
+  }
+  msg: [DQP_PROMOTE_MSG_BYTES] u8;
+  if !dqp_encode_v2_promote_msg(claim, msg[..]) { return DqpStatus.invalid_arg; }
+  ed_ok := ed25519_verify(ed_sig64, msg[..], trusted_ed_pk32);
+  ml_ok := false;
+  if ed_ok {
+    ctx_s := "PSIONIC_CH274_PROMOTE_V1";
+    ctx: [24] u8;
+    for i: 0..<24 { ctx[i] = ctx_s[i]; }
+    ml_ws: [1] MlDsaWork;
+    ml_ok = mldsa65_verify(ml_ws[..], trusted_ml_pk1952, msg[..], ctx[..], ml_sig3309);
+  }
+  return dqp_admit_v2_promote(ed_ok, ml_ok, claim, req_target_slot, staging_slot, cur_train_steps, now_s, actual_staged_sha32);
+}
+
+#test "diloco-quarantine-sign: hybrid Ed25519 + ML-DSA-65 safetensors .psig, VRF proof, and Ch 274 V2 promote round-trip and tamper rejection" #steps 3000000000 {
+  ed_seed: [32] u8; ml_seed: [32] u8;
+  for i: 0..<32 {
+    ed_seed[i] = cast,trunc(u8) (0x21 + i);
+    ml_seed[i] = cast,trunc(u8) (0x61 + i * 3);
+  }
+  ed_pk: [32] u8;
+  ml_pk: [MLDSA65_PK_BYTES] u8;
+  ml_sk: [MLDSA65_SK_BYTES] u8;
+  #assert dqs_keygen_hybrid_mldsa65(ed_seed[..], ml_seed[..], ed_pk[..], ml_pk[..], ml_sk[..]);
+
+  // Build minimal valid 1-tensor F32 [4] Safetensors image in memory
+  hdr := "{\"lora_a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]}}";
+  st_buf: [8 + 60 + 16] u8;
+  _ = cb_store_le64(st_buf[..], 0, cast(u64) hdr.count);
+  for i: 0..<hdr.count { st_buf[8 + i] = hdr[i]; }
+  // 4 F32 values = [1.0, 2.0, 3.0, 4.0]
+  _ = cb_store_le32(st_buf[..], 68 + 0,  f32_bits(1.0f32));
+  _ = cb_store_le32(st_buf[..], 68 + 4,  f32_bits(2.0f32));
+  _ = cb_store_le32(st_buf[..], 68 + 8,  f32_bits(3.0f32));
+  _ = cb_store_le32(st_buf[..], 68 + 12, f32_bits(4.0f32));
+
+  wt: [4] TmTensor; pt: [4] TmTensor; at: [4] TmTensor;
+  psig: [16384] u8;
+  root: [32] u8;
+  plen := dqs_sign_safetensors_mldsa65(st_buf[..], ed_seed[..], ml_pk[..], ml_sk[..], wt[..], psig[..], root[..]);
+  #assert plen > 256;
+
+  v_root: [32] u8;
+  #assert dqs_verify_safetensors_pq(st_buf[..], psig[0..<plen], TM_ALG_MLDSA65, ed_pk[..], ml_pk[..], pt[..], at[..], v_root[..]) == TmStatus.ok;
+  #assert cb_ct_equal(root[..], v_root[..]) == CB_MAX64;
+
+  // Tamper 1 weight bit -> tensor_mismatch!
+  st_bad := st_buf;
+  st_bad[70] ^= 1;
+  #assert dqs_verify_safetensors_pq(st_bad[..], psig[0..<plen], TM_ALG_MLDSA65, ed_pk[..], ml_pk[..], pt[..], at[..], v_root[..]) == TmStatus.tensor_mismatch;
+
+  // Tamper ML-DSA-65 signature -> bad_sig!
+  psig_bad := psig;
+  psig_bad[plen - 4] = ifx psig_bad[plen - 4] == 'a' then 'b' else 'a';
+  #assert dqs_verify_safetensors_pq(st_buf[..], psig_bad[0..<plen], TM_ALG_MLDSA65, ed_pk[..], ml_pk[..], pt[..], at[..], v_root[..]) == TmStatus.bad_sig;
+
+  // VRF proof round-trip & tamper rejection
+  parent_sha: [32] u8; vrf_seed: [32] u8;
+  for i: 0..<32 { parent_sha[i] = cast,trunc(u8) (i + 9); vrf_seed[i] = cast,trunc(u8) (0x90 + i); }
+  deltas := [4] f64.[0.1, -0.2, 0.3, -0.4];
+  proof: [DQS_VRF_PROOF_BYTES] u8;
+  #assert dqs_sign_vrf_proof(root[..], parent_sha[..], vrf_seed[..], 3, 4, deltas[..], ed_seed[..], proof[..]);
+  #assert dqs_verify_vrf_proof(proof[..], root[..], parent_sha[..], vrf_seed[..], 3, 4, deltas[..], 1.0e-6, ed_pk[..]) == DqpStatus.ok;
+
+  bad_deltas := deltas; bad_deltas[2] += 0.01;
+  #assert dqs_verify_vrf_proof(proof[..], root[..], parent_sha[..], vrf_seed[..], 3, 4, bad_deltas[..], 1.0e-6, ed_pk[..]) == DqpStatus.vrf_mismatch;
+  proof_tampered := proof; proof_tampered[180] ^= 1;
+  #assert dqs_verify_vrf_proof(proof_tampered[..], root[..], parent_sha[..], vrf_seed[..], 3, 4, deltas[..], 1.0e-6, ed_pk[..]) == DqpStatus.bad_signature;
+
+  // Ch 274 V2 promote receipt dual-sign & verify
+  claim := DqpV2PromoteClaim.{
+    target_slot     = 1,
+    min_train_steps = 5,
+    max_train_steps = 15,
+    issued_at_s     = 1765000000,
+    expires_at_s    = 1765003600,
+    gates_mask      = DQP_CH274_ALL_GATES_MASK,
+    kl_nats_x1e6    = 2500,
+    top1_agree_x1e6 = 995000,
+    mtp_accept_x1e6 = 780000,
+    staged_sha256   = root,
+  };
+  ed_sig: [64] u8;
+  ml_sig: [MLDSA65_SIG_BYTES] u8;
+  #assert dqs_sign_v2_promote_receipt(claim, ed_seed[..], ml_sk[..], ed_sig[..], ml_sig[..]);
+  #assert dqs_verify_v2_promote_receipt(claim, ed_sig[..], ml_sig[..], ed_pk[..], ml_pk[..], 1, 7, 10, 1765000100, root[..]) == DqpStatus.ok;
+
+  ml_sig_bad := ml_sig; ml_sig_bad[100] ^= 1;
+  #assert dqs_verify_v2_promote_receipt(claim, ed_sig[..], ml_sig_bad[..], ed_pk[..], ml_pk[..], 1, 7, 10, 1765000100, root[..]) == DqpStatus.bad_signature;
+}

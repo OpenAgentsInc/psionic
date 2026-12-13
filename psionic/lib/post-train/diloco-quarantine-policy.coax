@@ -1,0 +1,480 @@
+// #authority Cryptographic Admission Policy for W5 DiLoCo VRF Spot-Check Replay
+// & Ch 274 Signed V2 Quarantine Promotion Receipts (psionic#1255, SEC-04).
+//
+// Enforces:
+//   1. Unpredictable deterministic 4-index VRF coordinate draw (`dqp_vrf_draw_4`)
+//      from `(parent_sha256, vrf_seed, worker_gen)` and canonical 128-byte
+//      `PSIONIC_W5_VRF1\0` signed opening message encoding + fail-closed replay
+//      tolerance check (`dqp_admit_vrf_replay`).
+//   2. Canonical 120-byte `PSIONIC_CH274_PROMOTE_V1` signed Quarantine promotion
+//      receipt encoding and fail-closed admission (`dqp_admit_v2_promote`) requiring:
+//      - BOTH Ed25519 AND FIPS-204 ML-DSA-65 signatures verified,
+//      - exact `target_slot` in `1..<staging_slot`,
+//      - `1 <= min_train_steps <= cur_train_steps <= max_train_steps`,
+//      - fresh `issued_at_s` / `expires_at_s` within `DQP_MAX_PROMOTE_TTL_S` (`86400s`)
+//        and `60s` clock-skew allowance,
+//      - all 6 Ch 274 Quarantine Gates passed (`gates_mask == 0x3F`),
+//      - MoE-LoRA Gate 2 & Gate 3 floors (`kl_nats_x1e6 in 0..10000`,
+//        `top1_agree_x1e6 in 990000..1000000`, `mtp_accept_x1e6 in 720000..1000000`),
+//      - non-zero `actual_staged_sha32` matching `claim.staged_sha256` in constant time.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/post-train/diloco-quarantine-policy.coax --pkg coax=coax/lib
+//   ./coax/bin/coax mutate psionic/lib/post-train/diloco-quarantine-policy.coax --pkg coax=coax/lib --changed origin/main
+#load "@coax/crypto/bytes.coax";
+#load "@coax/crypto/sha256.coax";
+#authority;
+
+DQP_VRF_K                 :: 4;
+DQP_VRF_MSG_BYTES         :: 128;
+DQP_PROMOTE_MSG_BYTES     :: 120;
+DQP_CH274_ALL_GATES_MASK  :: cast(u32) 63;
+DQP_MAX_PROMOTE_TTL_S     :: 86400;
+DQP_MAX_CLOCK_SKEW_S      :: 60;
+DQP_KL_MAX_X1E6           :: 10000;
+DQP_TOP1_MIN_X1E6         :: 990000;
+DQP_MTP_MIN_X1E6          :: 720000;
+DQP_UNIT_X1E6             :: 1000000;
+DQP_DELTA_MAX_ABS         :: 1000000000.0;
+
+DqpStatus :: enum u8 {
+  ok;
+  invalid_arg;
+  bad_signature;
+  vrf_mismatch;
+  slot_mismatch;
+  step_mismatch;
+  expired;
+  quarantine_gate_failed;
+  digest_mismatch;
+}
+
+DqpVrfDraw :: struct {
+  ok: bool;
+  vrf_u64: u64;
+}
+
+DqpV2PromoteClaim :: struct {
+  target_slot: int;
+  min_train_steps: s64;
+  max_train_steps: s64;
+  issued_at_s: s64;
+  expires_at_s: s64;
+  gates_mask: u32;
+  kl_nats_x1e6: s64;
+  top1_agree_x1e6: s64;
+  mtp_accept_x1e6: s64;
+  staged_sha256: [32] u8;
+}
+
+// ---------------------------------------------------------------------------
+// Checks first (#test)
+// ---------------------------------------------------------------------------
+
+#test "diloco-quarantine-policy: deterministic 4-index VRF draw, collision handling, message encoding, and replay admission" {
+  parent_sha: [32] u8;
+  seed: [32] u8;
+  root: [32] u8;
+  for i: 0..<32 {
+    parent_sha[i] = cast,trunc(u8) (0x11 + i * 3);
+    seed[i]       = cast,trunc(u8) (0x73 + i * 5);
+    root[i]       = cast,trunc(u8) (0xa5 + i);
+  }
+
+  idx: [4] s64;
+  dr := dqp_vrf_draw_4(parent_sha[..], seed[..], 1, 4, idx[..]);
+  #assert dr.ok && dr.vrf_u64 != 0;
+  // With n_elems == 4, the 4 drawn indices must be a permutation of {0, 1, 2, 3} (exercises wrap-around collision resolution).
+  seen: [4] bool;
+  for k: 0..<4 {
+    #assert idx[k] >= 0 && idx[k] < 4;
+    #assert !seen[idx[k]];
+    seen[idx[k]] = true;
+  }
+
+  // Determinism & sensitivity to parent_sha, seed, and worker_gen
+  idx2: [4] s64;
+  dr2 := dqp_vrf_draw_4(parent_sha[..], seed[..], 1, 100000, idx2[..]);
+  idx3: [4] s64;
+  dr3 := dqp_vrf_draw_4(parent_sha[..], seed[..], 1, 100000, idx3[..]);
+  #assert dr2.ok && dr3.ok && dr2.vrf_u64 == dr3.vrf_u64;
+  for k: 0..<4 { #assert idx2[k] == idx3[k] && idx2[k] >= 0 && idx2[k] < 100000; }
+
+  // Exact SHA-256 KAT for dqp_vrf_hash_u64 (counter=0..3) and dqp_vrf_draw_4
+  kat_buf: [100] u8;
+  kat_tag := "PSIONIC_DILOCO_W5_VRF_V1";
+  for i: 0..<24 { kat_buf[i] = kat_tag[i]; }
+  for i: 0..<32 { kat_buf[24 + i] = parent_sha[i]; kat_buf[56 + i] = seed[i]; }
+  _ = cb_store_le64(kat_buf[..], 88, 1);
+  _ = cb_store_le32(kat_buf[..], 96, 0);
+  kat_dig0: [32] u8;
+  #assert sha256_hash_checked(kat_buf[..], kat_dig0[..], false) == SHA_OK;
+  kat_u0 := cb_load_le64(kat_dig0[..], 0).value;
+  #assert dr2.vrf_u64 == kat_u0 && idx2[0] == cast(s64) (kat_u0 % 100000);
+  _ = cb_store_le32(kat_buf[..], 96, 1);
+  kat_dig1: [32] u8;
+  #assert sha256_hash_checked(kat_buf[..], kat_dig1[..], false) == SHA_OK;
+  kat_u1 := cb_load_le64(kat_dig1[..], 0).value;
+  #assert idx2[1] == cast(s64) (kat_u1 % 100000);
+
+  // Direct unit check on dqp_dedup_vrf_idx wrap-around, step +1, and j=0 collision
+  prev3 := [4] s64.[3, 0, 1, -1];
+  #assert dqp_dedup_vrf_idx(prev3[..], 3, 3, 4) == 2;
+  prev1 := [4] s64.[3, -1, -1, -1];
+  #assert dqp_dedup_vrf_idx(prev1[..], 1, 3, 4) == 0;
+  prev1b := [4] s64.[1, -1, -1, -1];
+  #assert dqp_dedup_vrf_idx(prev1b[..], 1, 1, 4) == 2;
+
+  dr_gen2 := dqp_vrf_draw_4(parent_sha[..], seed[..], 2, 100000, idx3[..]);
+  #assert dr_gen2.ok && dr_gen2.vrf_u64 != dr2.vrf_u64;
+  p_alt := parent_sha; p_alt[31] ^= 1;
+  #assert dqp_vrf_draw_4(p_alt[..], seed[..], 1, 100000, idx3[..]).vrf_u64 != dr2.vrf_u64;
+  s_alt := seed; s_alt[0] ^= 1;
+  #assert dqp_vrf_draw_4(parent_sha[..], s_alt[..], 1, 100000, idx3[..]).vrf_u64 != dr2.vrf_u64;
+
+  // Argument boundary refusals on dqp_vrf_draw_4
+  #assert !dqp_vrf_draw_4(parent_sha[0..<31], seed[..], 1, 4, idx[..]).ok;
+  #assert !dqp_vrf_draw_4(parent_sha[..], seed[0..<31], 1, 4, idx[..]).ok;
+  #assert !dqp_vrf_draw_4(parent_sha[..], seed[..], 0, 4, idx[..]).ok;
+  #assert !dqp_vrf_draw_4(parent_sha[..], seed[..], -1, 4, idx[..]).ok;
+  #assert !dqp_vrf_draw_4(parent_sha[..], seed[..], 1, 3, idx[..]).ok;
+  #assert !dqp_vrf_draw_4(parent_sha[..], seed[..], 1, 4, idx[0..<3]).ok;
+
+  // Canonical 128-byte VRF message encoding & boundaries (pre-fill non-zero to verify byte 15 NUL write and worker_gen=1)
+  claimed := [4] f64.[0.125, -0.25, 0.5, -1.0];
+  msg: [DQP_VRF_MSG_BYTES] u8;
+  for i: 0..<DQP_VRF_MSG_BYTES { msg[i] = 0xff; }
+  #assert dqp_encode_vrf_msg(root[..], parent_sha[..], 1, dr2.vrf_u64, claimed[..], msg[..]);
+  #assert cast(string) msg[0..<15] == "PSIONIC_W5_VRF1" && msg[15] == 0;
+  #assert msg[16] == root[0] && msg[47] == root[31];
+  #assert msg[48] == parent_sha[0] && msg[79] == parent_sha[31];
+  #assert cb_load_le64(msg[..], 80).value == 1;
+  #assert cb_load_le64(msg[..], 88).value == dr2.vrf_u64;
+  #assert cb_load_le64(msg[..], 96).value == f64_bits(claimed[0]);
+  #assert cb_load_le64(msg[..], 120).value == f64_bits(claimed[3]);
+
+  #assert !dqp_encode_vrf_msg(root[0..<31], parent_sha[..], 7, dr2.vrf_u64, claimed[..], msg[..]);
+  #assert !dqp_encode_vrf_msg(root[..], parent_sha[0..<31], 7, dr2.vrf_u64, claimed[..], msg[..]);
+  #assert !dqp_encode_vrf_msg(root[..], parent_sha[..], 0, dr2.vrf_u64, claimed[..], msg[..]);
+  #assert !dqp_encode_vrf_msg(root[..], parent_sha[..], 1, dr2.vrf_u64, claimed[0..<3], msg[..]);
+  #assert !dqp_encode_vrf_msg(root[..], parent_sha[..], 1, dr2.vrf_u64, claimed[..], msg[0..<127]);
+
+  // VRF replay admission & exact boundary falsifiers
+  actual := [4] f64.[0.1250005, -0.2500005, 0.5, -1.0];
+  #assert dqp_admit_vrf_replay(true, dr2.vrf_u64, dr2.vrf_u64, claimed[..], actual[..], 1.0e-5) == DqpStatus.ok;
+  #assert dqp_admit_vrf_replay(true, dr2.vrf_u64, dr2.vrf_u64, claimed[..], claimed[..], 0.0) == DqpStatus.ok;
+  #assert dqp_admit_vrf_replay(true, dr2.vrf_u64, dr2.vrf_u64, claimed[..], claimed[..], 1.0) == DqpStatus.ok;
+
+  #assert dqp_admit_vrf_replay(false, dr2.vrf_u64, dr2.vrf_u64, claimed[..], actual[..], 1.0e-5) == DqpStatus.bad_signature;
+  #assert dqp_admit_vrf_replay(true, dr2.vrf_u64, dr2.vrf_u64 ^ 1, claimed[..], actual[..], 1.0e-5) == DqpStatus.vrf_mismatch;
+  #assert dqp_admit_vrf_replay(true, dr2.vrf_u64, dr2.vrf_u64, claimed[..], actual[..], 1.0e-7) == DqpStatus.vrf_mismatch;
+
+  nan := 0.0 / 0.0;
+  #assert dqp_admit_vrf_replay(true, dr2.vrf_u64, dr2.vrf_u64, claimed[0..<3], actual[..], 1.0e-5) == DqpStatus.invalid_arg;
+  #assert dqp_admit_vrf_replay(true, dr2.vrf_u64, dr2.vrf_u64, claimed[..], actual[0..<3], 1.0e-5) == DqpStatus.invalid_arg;
+  #assert dqp_admit_vrf_replay(true, dr2.vrf_u64, dr2.vrf_u64, claimed[..], actual[..], -1.0e-9) == DqpStatus.invalid_arg;
+  #assert dqp_admit_vrf_replay(true, dr2.vrf_u64, dr2.vrf_u64, claimed[..], actual[..], 1.000001) == DqpStatus.invalid_arg;
+  #assert dqp_admit_vrf_replay(true, dr2.vrf_u64, dr2.vrf_u64, claimed[..], actual[..], nan) == DqpStatus.invalid_arg;
+
+  bad_c := claimed; bad_c[0] = nan;
+  #assert dqp_admit_vrf_replay(true, dr2.vrf_u64, dr2.vrf_u64, bad_c[..], bad_c[..], 0.0) == DqpStatus.vrf_mismatch;
+  bad_c = claimed; bad_c[3] = 2000000000.0;
+  #assert dqp_admit_vrf_replay(true, dr2.vrf_u64, dr2.vrf_u64, bad_c[..], bad_c[..], 0.0) == DqpStatus.vrf_mismatch;
+  bad_c = claimed; bad_c[2] = -2000000000.0;
+  #assert dqp_admit_vrf_replay(true, dr2.vrf_u64, dr2.vrf_u64, bad_c[..], bad_c[..], 0.0) == DqpStatus.vrf_mismatch;
+  mx_c := [4] f64.[DQP_DELTA_MAX_ABS, -DQP_DELTA_MAX_ABS, 0.0, 0.0];
+  #assert dqp_admit_vrf_replay(true, dr2.vrf_u64, dr2.vrf_u64, mx_c[..], mx_c[..], 0.0) == DqpStatus.ok;
+
+  bad_a := actual; bad_a[1] = nan;
+  #assert dqp_admit_vrf_replay(true, dr2.vrf_u64, dr2.vrf_u64, claimed[..], bad_a[..], 1.0e-5) == DqpStatus.vrf_mismatch;
+  bad_a = actual; bad_a[3] = 2000000000.0;
+  #assert dqp_admit_vrf_replay(true, dr2.vrf_u64, dr2.vrf_u64, claimed[..], bad_a[..], 1.0e-5) == DqpStatus.vrf_mismatch;
+  bad_a = actual; bad_a[0] = -2000000000.0;
+  #assert dqp_admit_vrf_replay(true, dr2.vrf_u64, dr2.vrf_u64, claimed[..], bad_a[..], 1.0e-5) == DqpStatus.vrf_mismatch;
+  bad_a = claimed; bad_a[3] = -1.0002;
+  #assert dqp_admit_vrf_replay(true, dr2.vrf_u64, dr2.vrf_u64, claimed[..], bad_a[..], 1.0e-4) == DqpStatus.vrf_mismatch;
+}
+
+#test "diloco-quarantine-policy: Ch 274 V2 promote receipt encoding and fail-closed admission" {
+  sha: [32] u8;
+  for i: 0..<32 { sha[i] = cast,trunc(u8) (i + 1); }
+
+  claim := DqpV2PromoteClaim.{
+    target_slot     = 2,
+    min_train_steps = 10,
+    max_train_steps = 20,
+    issued_at_s     = 1765000000,
+    expires_at_s    = 1765003600,
+    gates_mask      = DQP_CH274_ALL_GATES_MASK,
+    kl_nats_x1e6    = 3200,
+    top1_agree_x1e6 = 996000,
+    mtp_accept_x1e6 = 790000,
+    staged_sha256   = sha,
+  };
+
+  pmsg: [DQP_PROMOTE_MSG_BYTES] u8;
+  #assert dqp_encode_v2_promote_msg(claim, pmsg[..]);
+  #assert cast(string) pmsg[0..<24] == "PSIONIC_CH274_PROMOTE_V1";
+  #assert cb_load_le32(pmsg[..], 24).value == 2;
+  #assert cb_load_le32(pmsg[..], 28).value == 63;
+  #assert cb_load_le64(pmsg[..], 32).value == 10;
+  #assert cb_load_le64(pmsg[..], 40).value == 20;
+  #assert cb_load_le64(pmsg[..], 48).value == 1765000000;
+  #assert cb_load_le64(pmsg[..], 56).value == 1765003600;
+  #assert cb_load_le64(pmsg[..], 64).value == 3200;
+  #assert cb_load_le64(pmsg[..], 72).value == 996000;
+  #assert cb_load_le64(pmsg[..], 80).value == 790000;
+  #assert pmsg[88] == sha[0] && pmsg[119] == sha[31];
+  #assert !dqp_encode_v2_promote_msg(claim, pmsg[0..<119]);
+
+  // Happy path + exact lower/upper boundaries
+  #assert dqp_admit_v2_promote(true, true, claim, 2, 7, 10, 1765000000, sha[..]) == DqpStatus.ok;
+  #assert dqp_admit_v2_promote(true, true, claim, 2, 7, 20, 1765003600, sha[..]) == DqpStatus.ok;
+  #assert dqp_admit_v2_promote(true, true, claim, 2, 7, 15, 1765000000 - DQP_MAX_CLOCK_SKEW_S, sha[..]) == DqpStatus.ok;
+
+  c_edge := claim;
+  c_edge.target_slot = 1;
+  c_edge.min_train_steps = 1;
+  c_edge.max_train_steps = 1;
+  c_edge.expires_at_s = c_edge.issued_at_s;
+  c_edge.kl_nats_x1e6 = 0;
+  c_edge.top1_agree_x1e6 = DQP_TOP1_MIN_X1E6;
+  c_edge.mtp_accept_x1e6 = DQP_MTP_MIN_X1E6;
+  #assert dqp_admit_v2_promote(true, true, c_edge, 1, 2, 1, c_edge.issued_at_s, sha[..]) == DqpStatus.ok;
+
+  c_hi := claim;
+  c_hi.target_slot = 6;
+  c_hi.expires_at_s = c_hi.issued_at_s + DQP_MAX_PROMOTE_TTL_S;
+  c_hi.kl_nats_x1e6 = DQP_KL_MAX_X1E6;
+  c_hi.top1_agree_x1e6 = DQP_UNIT_X1E6;
+  c_hi.mtp_accept_x1e6 = DQP_UNIT_X1E6;
+  #assert dqp_admit_v2_promote(true, true, c_hi, 6, 7, 15, c_hi.expires_at_s, sha[..]) == DqpStatus.ok;
+
+  // Invalid slice length
+  #assert dqp_admit_v2_promote(true, true, claim, 2, 7, 15, 1765000100, sha[0..<31]) == DqpStatus.invalid_arg;
+
+  // Signature failures (either Ed25519 or ML-DSA-65 failing MUST reject!)
+  #assert dqp_admit_v2_promote(false, true, claim, 2, 7, 15, 1765000100, sha[..]) == DqpStatus.bad_signature;
+  #assert dqp_admit_v2_promote(true, false, claim, 2, 7, 15, 1765000100, sha[..]) == DqpStatus.bad_signature;
+
+  // Slot boundaries (slot 0 base trunk & staging_slot protected; claim.target_slot must match req_target_slot)
+  c_s := claim; c_s.target_slot = 0;
+  #assert dqp_admit_v2_promote(true, true, c_s, 0, 7, 15, 1765000100, sha[..]) == DqpStatus.slot_mismatch;
+  c_s = claim; c_s.target_slot = 7;
+  #assert dqp_admit_v2_promote(true, true, c_s, 7, 7, 15, 1765000100, sha[..]) == DqpStatus.slot_mismatch;
+  #assert dqp_admit_v2_promote(true, true, claim, 3, 7, 15, 1765000100, sha[..]) == DqpStatus.slot_mismatch;
+
+  // Step window boundaries
+  c_st := claim; c_st.min_train_steps = 0;
+  #assert dqp_admit_v2_promote(true, true, c_st, 2, 7, 15, 1765000100, sha[..]) == DqpStatus.step_mismatch;
+  c_st = claim; c_st.min_train_steps = 20; c_st.max_train_steps = 19;
+  #assert dqp_admit_v2_promote(true, true, c_st, 2, 7, 20, 1765000100, sha[..]) == DqpStatus.step_mismatch;
+  #assert dqp_admit_v2_promote(true, true, claim, 2, 7, 9, 1765000100, sha[..]) == DqpStatus.step_mismatch;
+  #assert dqp_admit_v2_promote(true, true, claim, 2, 7, 21, 1765000100, sha[..]) == DqpStatus.step_mismatch;
+
+  // Time / expiry / TTL boundaries (isolate issued_at_s <= 0 vs issued_at_s == 1)
+  c_tm := claim; c_tm.issued_at_s = 0; c_tm.expires_at_s = 100;
+  #assert dqp_admit_v2_promote(true, true, c_tm, 2, 7, 15, 50, sha[..]) == DqpStatus.expired;
+  c_tm = claim; c_tm.issued_at_s = 1; c_tm.expires_at_s = 100;
+  #assert dqp_admit_v2_promote(true, true, c_tm, 2, 7, 15, 50, sha[..]) == DqpStatus.ok;
+  c_tm = claim; c_tm.expires_at_s = c_tm.issued_at_s - 1;
+  #assert dqp_admit_v2_promote(true, true, c_tm, 2, 7, 15, c_tm.issued_at_s, sha[..]) == DqpStatus.expired;
+  c_tm = claim; c_tm.expires_at_s = c_tm.issued_at_s + DQP_MAX_PROMOTE_TTL_S + 1;
+  #assert dqp_admit_v2_promote(true, true, c_tm, 2, 7, 15, c_tm.issued_at_s, sha[..]) == DqpStatus.expired;
+  #assert dqp_admit_v2_promote(true, true, claim, 2, 7, 15, claim.issued_at_s - DQP_MAX_CLOCK_SKEW_S - 1, sha[..]) == DqpStatus.expired;
+  #assert dqp_admit_v2_promote(true, true, claim, 2, 7, 15, claim.expires_at_s + 1, sha[..]) == DqpStatus.expired;
+
+  // Ch 274 Gates 1-6 mask & metric thresholds
+  c_g := claim; c_g.gates_mask = 62;
+  #assert dqp_admit_v2_promote(true, true, c_g, 2, 7, 15, 1765000100, sha[..]) == DqpStatus.quarantine_gate_failed;
+  c_g = claim; c_g.gates_mask = 64;
+  #assert dqp_admit_v2_promote(true, true, c_g, 2, 7, 15, 1765000100, sha[..]) == DqpStatus.quarantine_gate_failed;
+  c_g = claim; c_g.kl_nats_x1e6 = -1;
+  #assert dqp_admit_v2_promote(true, true, c_g, 2, 7, 15, 1765000100, sha[..]) == DqpStatus.quarantine_gate_failed;
+  c_g = claim; c_g.kl_nats_x1e6 = DQP_KL_MAX_X1E6 + 1;
+  #assert dqp_admit_v2_promote(true, true, c_g, 2, 7, 15, 1765000100, sha[..]) == DqpStatus.quarantine_gate_failed;
+  c_g = claim; c_g.top1_agree_x1e6 = DQP_TOP1_MIN_X1E6 - 1;
+  #assert dqp_admit_v2_promote(true, true, c_g, 2, 7, 15, 1765000100, sha[..]) == DqpStatus.quarantine_gate_failed;
+  c_g = claim; c_g.top1_agree_x1e6 = DQP_UNIT_X1E6 + 1;
+  #assert dqp_admit_v2_promote(true, true, c_g, 2, 7, 15, 1765000100, sha[..]) == DqpStatus.quarantine_gate_failed;
+  c_g = claim; c_g.mtp_accept_x1e6 = DQP_MTP_MIN_X1E6 - 1;
+  #assert dqp_admit_v2_promote(true, true, c_g, 2, 7, 15, 1765000100, sha[..]) == DqpStatus.quarantine_gate_failed;
+  c_g = claim; c_g.mtp_accept_x1e6 = DQP_UNIT_X1E6 + 1;
+  #assert dqp_admit_v2_promote(true, true, c_g, 2, 7, 15, 1765000100, sha[..]) == DqpStatus.quarantine_gate_failed;
+
+  // Staged SHA-256 non-zero & exact match (single-byte bit flip at byte 0 and byte 31)
+  zeros: [32] u8;
+  c_z := claim; c_z.staged_sha256 = zeros;
+  #assert dqp_admit_v2_promote(true, true, c_z, 2, 7, 15, 1765000100, zeros[..]) == DqpStatus.digest_mismatch;
+  sha_nz0: [32] u8; sha_nz0[0] = 1;
+  c_nz0 := claim; c_nz0.staged_sha256 = sha_nz0;
+  #assert dqp_admit_v2_promote(true, true, c_nz0, 2, 7, 15, 1765000100, sha_nz0[..]) == DqpStatus.ok;
+  sha_nz1: [32] u8; sha_nz1[31] = 1;
+  c_nz1 := claim; c_nz1.staged_sha256 = sha_nz1;
+  #assert dqp_admit_v2_promote(true, true, c_nz1, 2, 7, 15, 1765000100, sha_nz1[..]) == DqpStatus.ok;
+  sha_bad := sha; sha_bad[31] ^= 1;
+  #assert dqp_admit_v2_promote(true, true, claim, 2, 7, 15, 1765000100, sha_bad[..]) == DqpStatus.digest_mismatch;
+}
+
+// ---------------------------------------------------------------------------
+// Implementation
+// ---------------------------------------------------------------------------
+
+dqp_finite_delta :: (x: f64) -> bool #effects(all) {
+  return !(x != x) && x >= -DQP_DELTA_MAX_ABS && x <= DQP_DELTA_MAX_ABS;
+}
+
+dqp_vrf_hash_u64 :: (parent_sha32: [] u8, vrf_seed32: [] u8, worker_gen: s64, counter: int) -> u64 #effects(all) {
+  buf: [100] u8;
+  tag := "PSIONIC_DILOCO_W5_VRF_V1";
+  for i: 0..<24 { buf[i] = tag[i]; }
+  for i: 0..<32 {
+    buf[24 + i] = parent_sha32[i];
+    buf[56 + i] = vrf_seed32[i];
+  }
+  _ = cb_store_le64(buf[..], 88, cast(u64) worker_gen);
+  _ = cb_store_le32(buf[..], 96, cast,trunc(u32) counter);
+  dig: [32] u8;
+  _ = sha256_hash_checked(buf[..], dig[..], false);
+  return cb_load_le64(dig[..], 0).value;
+}
+
+dqp_dedup_vrf_idx :: (chosen: [] s64, k: int, init_cand: s64, n_elems: s64) -> s64 #effects(all) {
+  cand := init_cand;
+  for _: 0..<k {
+    dup := false;
+    for j: 0..<k {
+      if chosen[j] == cand { dup = true; }
+    }
+    if !dup { break; }
+    cand += 1;
+    if cand >= n_elems { cand = 0; }
+  }
+  return cand;
+}
+
+dqp_vrf_draw_4 :: (
+  parent_sha32: [] u8,
+  vrf_seed32: [] u8,
+  worker_gen: s64,
+  n_elems: s64,
+  out_idx4: [] s64
+) -> DqpVrfDraw #export_c #effects(all) {
+  if parent_sha32.count != 32 || vrf_seed32.count != 32 || worker_gen < 1 || n_elems < DQP_VRF_K || out_idx4.count != DQP_VRF_K {
+    return DqpVrfDraw.{};
+  }
+  u0 := dqp_vrf_hash_u64(parent_sha32, vrf_seed32, worker_gen, 0);
+  un := cast(u64) n_elems;
+  for k: 0..<DQP_VRF_K {
+    hk := ifx k == 0 then u0 else dqp_vrf_hash_u64(parent_sha32, vrf_seed32, worker_gen, k);
+    out_idx4[k] = dqp_dedup_vrf_idx(out_idx4, k, cast(s64) (hk % un), n_elems);
+  }
+  return DqpVrfDraw.{ ok = true, vrf_u64 = u0 };
+}
+
+dqp_encode_vrf_msg :: (
+  manifest_root32: [] u8,
+  parent_sha32: [] u8,
+  worker_gen: s64,
+  vrf_u64: u64,
+  claimed_deltas4: [] f64,
+  out_msg128: [] u8
+) -> bool #export_c #effects(all) {
+  if manifest_root32.count != 32 || parent_sha32.count != 32 || worker_gen < 1 ||
+     claimed_deltas4.count != DQP_VRF_K || out_msg128.count != DQP_VRF_MSG_BYTES {
+    return false;
+  }
+  dom := "PSIONIC_W5_VRF1";
+  for i: 0..<15 { out_msg128[i] = dom[i]; }
+  out_msg128[15] = 0;
+  for i: 0..<32 {
+    out_msg128[16 + i] = manifest_root32[i];
+    out_msg128[48 + i] = parent_sha32[i];
+  }
+  _ = cb_store_le64(out_msg128, 80, cast(u64) worker_gen);
+  _ = cb_store_le64(out_msg128, 88, vrf_u64);
+  for k: 0..<DQP_VRF_K {
+    _ = cb_store_le64(out_msg128, 96 + k * 8, f64_bits(claimed_deltas4[k]));
+  }
+  return true;
+}
+
+dqp_admit_vrf_replay :: (
+  sig_ok: bool,
+  expected_vrf_u64: u64,
+  claimed_vrf_u64: u64,
+  claimed_deltas4: [] f64,
+  actual_deltas4: [] f64,
+  max_tol: f64
+) -> DqpStatus #export_c #effects(all) {
+  if claimed_deltas4.count != DQP_VRF_K || actual_deltas4.count != DQP_VRF_K ||
+     (max_tol != max_tol) || max_tol < 0.0 || max_tol > 1.0 {
+    return DqpStatus.invalid_arg;
+  }
+  if !sig_ok { return DqpStatus.bad_signature; }
+  if expected_vrf_u64 != claimed_vrf_u64 { return DqpStatus.vrf_mismatch; }
+  for k: 0..<DQP_VRF_K {
+    c := claimed_deltas4[k];
+    a := actual_deltas4[k];
+    if !dqp_finite_delta(c) || !dqp_finite_delta(a) { return DqpStatus.vrf_mismatch; }
+    diff := ifx c >= a then c - a else a - c; // mutant: equivalent (c == a gives 0.0 in both branches)
+    if diff > max_tol { return DqpStatus.vrf_mismatch; }
+  }
+  return DqpStatus.ok;
+}
+
+dqp_encode_v2_promote_msg :: (claim: DqpV2PromoteClaim, out_msg120: [] u8) -> bool #export_c #effects(all) {
+  if out_msg120.count != DQP_PROMOTE_MSG_BYTES { return false; }
+  dom := "PSIONIC_CH274_PROMOTE_V1";
+  for i: 0..<24 { out_msg120[i] = dom[i]; }
+  _ = cb_store_le32(out_msg120, 24, cast,trunc(u32) claim.target_slot);
+  _ = cb_store_le32(out_msg120, 28, claim.gates_mask);
+  _ = cb_store_le64(out_msg120, 32, cast(u64) claim.min_train_steps);
+  _ = cb_store_le64(out_msg120, 40, cast(u64) claim.max_train_steps);
+  _ = cb_store_le64(out_msg120, 48, cast(u64) claim.issued_at_s);
+  _ = cb_store_le64(out_msg120, 56, cast(u64) claim.expires_at_s);
+  _ = cb_store_le64(out_msg120, 64, cast(u64) claim.kl_nats_x1e6);
+  _ = cb_store_le64(out_msg120, 72, cast(u64) claim.top1_agree_x1e6);
+  _ = cb_store_le64(out_msg120, 80, cast(u64) claim.mtp_accept_x1e6);
+  for i: 0..<32 { out_msg120[88 + i] = claim.staged_sha256[i]; }
+  return true;
+}
+
+dqp_admit_v2_promote :: (
+  ed25519_ok: bool,
+  mldsa65_ok: bool,
+  claim: DqpV2PromoteClaim,
+  req_target_slot: int,
+  staging_slot: int,
+  cur_train_steps: s64,
+  now_s: s64,
+  actual_staged_sha32: [] u8
+) -> DqpStatus #export_c #effects(all) {
+  if actual_staged_sha32.count != 32 { return DqpStatus.invalid_arg; }
+  if !ed25519_ok || !mldsa65_ok { return DqpStatus.bad_signature; }
+  if req_target_slot < 1 || req_target_slot >= staging_slot || claim.target_slot != req_target_slot {
+    return DqpStatus.slot_mismatch;
+  }
+  if claim.min_train_steps < 1 || claim.max_train_steps < claim.min_train_steps ||
+     cur_train_steps < claim.min_train_steps || cur_train_steps > claim.max_train_steps {
+    return DqpStatus.step_mismatch;
+  }
+  if claim.issued_at_s <= 0 || claim.expires_at_s < claim.issued_at_s ||
+     claim.expires_at_s - claim.issued_at_s > DQP_MAX_PROMOTE_TTL_S ||
+     now_s < claim.issued_at_s - DQP_MAX_CLOCK_SKEW_S || now_s > claim.expires_at_s {
+    return DqpStatus.expired;
+  }
+  if claim.gates_mask != DQP_CH274_ALL_GATES_MASK ||
+     claim.kl_nats_x1e6 < 0 || claim.kl_nats_x1e6 > DQP_KL_MAX_X1E6 ||
+     claim.top1_agree_x1e6 < DQP_TOP1_MIN_X1E6 || claim.top1_agree_x1e6 > DQP_UNIT_X1E6 ||
+     claim.mtp_accept_x1e6 < DQP_MTP_MIN_X1E6 || claim.mtp_accept_x1e6 > DQP_UNIT_X1E6 {
+    return DqpStatus.quarantine_gate_failed;
+  }
+  nz: u8 = 0;
+  for i: 0..<32 { nz |= actual_staged_sha32[i]; }
+  c_sha := claim.staged_sha256;
+  if nz == 0 || cb_ct_equal(c_sha[..], actual_staged_sha32) != CB_MAX64 {
+    return DqpStatus.digest_mismatch;
+  }
+  return DqpStatus.ok;
+}

@@ -287,10 +287,111 @@ static void test_suite3_and_4_quarantine_hotswap_and_k3_settlement(double ns_res
     printf("[suite3+4] Ch 274 Gates 1-6 + falsifiers + slot_lora_id=1 hot-swap + K=3 OO-17 settlement: OK\n");
 }
 
+/* Suite 5 (#1255 SEC-04): Cryptographic #1216 Ed25519 + ML-DSA-65 Safetensors .psig, VRF proof & Ch 274 receipt */
+static void test_suite5_sec04_pq_manifest_vrf_and_quarantine_receipt(void) {
+    uint8_t ed_seed[32], ml_seed[32];
+    for (int i = 0; i < 32; i++) {
+        ed_seed[i] = (uint8_t)(0x31 + i);
+        ml_seed[i] = (uint8_t)(0x77 + i * 5);
+    }
+    uint8_t ed_pk[32] = {0};
+    uint8_t *ml_pk = (uint8_t *)calloc(1952, 1);
+    uint8_t *ml_sk = (uint8_t *)calloc(4032, 1);
+    CHECK(ml_pk != NULL && ml_sk != NULL, "alloc ML-DSA-65 keys");
+
+    coax_v_u8 v_eds = { ed_seed, 32 }, v_mls = { ml_seed, 32 };
+    coax_v_u8 v_edp = { ed_pk, 32 }, v_mlp = { ml_pk, 1952 }, v_mlk = { ml_sk, 4032 };
+    CHECK(dqs_keygen_hybrid_mldsa65(v_eds, v_mls, v_edp, v_mlp, v_mlk), "hybrid Ed25519+ML-DSA-65 keygen");
+
+    /* Build valid 4-element F32 Safetensors worker adapter in memory */
+    const char *hdr = "{\"lora_a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]}}";
+    size_t hlen = strlen(hdr);
+    uint8_t st_raw[8 + 60 + 16];
+    memset(st_raw, 0, sizeof(st_raw));
+    uint64_t hlen_le = (uint64_t)hlen;
+    memcpy(st_raw, &hlen_le, 8);
+    memcpy(st_raw + 8, hdr, hlen);
+    float w_vals[4] = { 0.8f, 1.6f, -0.8f, 0.4f };
+    float p_vals[4] = { 1.0f, 2.0f, -1.0f, 0.5f };
+    memcpy(st_raw + 8 + hlen, w_vals, sizeof(w_vals));
+
+    coax_t_TmTensor wt[4], pt[4], at[4];
+    memset(wt, 0, sizeof(wt)); memset(pt, 0, sizeof(pt)); memset(at, 0, sizeof(at));
+    uint8_t *psig = (uint8_t *)calloc(16384, 1);
+    uint8_t root32[32] = {0};
+    coax_v_u8 v_st = { st_raw, (int64_t)(8 + hlen + 16) };
+    coax_v_t_TmTensor v_wt = { wt, 4 }, v_pt = { pt, 4 }, v_at = { at, 4 };
+    coax_v_u8 v_psig_cap = { psig, 16384 }, v_root = { root32, 32 };
+
+    int64_t plen = dqs_sign_safetensors_mldsa65(v_st, v_eds, v_mlp, v_mlk, v_wt, v_psig_cap, v_root);
+    CHECK(plen > 512, "dual-sign Safetensors .psig with Ed25519 + ML-DSA-65");
+
+    uint8_t vroot[32] = {0};
+    coax_v_u8 v_psig = { psig, plen }, v_vroot = { vroot, 32 };
+    CHECK(dqs_verify_safetensors_pq(v_st, v_psig, 2 /* TM_ALG_MLDSA65 */, v_edp, v_mlp, v_pt, v_at, v_vroot) == COAX_TmStatus_ok,
+          "verify Safetensors .psig ok");
+    CHECK(memcmp(root32, vroot, 32) == 0, "manifest_root matches");
+
+    /* Falsifier 1: 1-bit weight tamper fails closed with tensor_mismatch */
+    st_raw[8 + hlen + 2] ^= 0x01;
+    CHECK(dqs_verify_safetensors_pq(v_st, v_psig, 2, v_edp, v_mlp, v_pt, v_at, v_vroot) == COAX_TmStatus_tensor_mismatch,
+          "tampered Safetensors tensor rejected");
+    st_raw[8 + hlen + 2] ^= 0x01;
+
+    /* VRF 4-coordinate micro-batch opening sign & verify */
+    uint8_t p_sha[32], vrf_seed[32];
+    for (int i = 0; i < 32; i++) { p_sha[i] = (uint8_t)(0xa0 + i); vrf_seed[i] = (uint8_t)(0x50 + i); }
+    int64_t idx4[4] = {0};
+    coax_v_u8 v_psha = { p_sha, 32 }, v_seed = { vrf_seed, 32 };
+    coax_v_s64 v_idx = { idx4, 4 };
+    coax_t_DqpVrfDraw dr = dqp_vrf_draw_4(v_psha, v_seed, 10, 4, v_idx);
+    CHECK(dr.ok, "VRF draw ok");
+    double d4[4];
+    for (int k = 0; k < 4; k++) d4[k] = (double)p_vals[idx4[k]] - (double)w_vals[idx4[k]];
+    uint8_t vrf_proof[192] = {0};
+    coax_v_f64 v_d4 = { d4, 4 };
+    coax_v_u8 v_proof = { vrf_proof, 192 };
+    CHECK(dqs_sign_vrf_proof(v_root, v_psha, v_seed, 10, 4, v_d4, v_eds, v_proof), "sign VRF proof");
+    CHECK(dqs_verify_vrf_proof(v_proof, v_root, v_psha, v_seed, 10, 4, v_d4, 1.0e-5, v_edp) == COAX_DqpStatus_ok,
+          "verify VRF proof ok");
+    double bad_d4[4] = { d4[0] + 0.05, d4[1], d4[2], d4[3] };
+    coax_v_f64 v_bad_d4 = { bad_d4, 4 };
+    CHECK(dqs_verify_vrf_proof(v_proof, v_root, v_psha, v_seed, 10, 4, v_bad_d4, 1.0e-5, v_edp) == COAX_DqpStatus_vrf_mismatch,
+          "divergent VRF replay rejected");
+
+    /* Ch 274 V2 Quarantine Promotion Receipt sign & verify */
+    coax_t_DqpV2PromoteClaim claim;
+    memset(&claim, 0, sizeof(claim));
+    claim.target_slot = 1;
+    claim.min_train_steps = 8;
+    claim.max_train_steps = 16;
+    claim.issued_at_s = 1765000000;
+    claim.expires_at_s = 1765003600;
+    claim.gates_mask = 63u;
+    claim.kl_nats_x1e6 = 2800;
+    claim.top1_agree_x1e6 = 996000;
+    claim.mtp_accept_x1e6 = 790000;
+    memcpy(&claim.staged_sha256, root32, 32);
+
+    uint8_t ed_sig[64] = {0};
+    uint8_t *ml_sig = (uint8_t *)calloc(3309, 1);
+    coax_v_u8 v_edsig = { ed_sig, 64 }, v_mlsig = { ml_sig, 3309 };
+    CHECK(dqs_sign_v2_promote_receipt(claim, v_eds, v_mlk, v_edsig, v_mlsig), "dual-sign Ch 274 promote receipt");
+    CHECK(dqs_verify_v2_promote_receipt(claim, v_edsig, v_mlsig, v_edp, v_mlp, 1, 7, 12, 1765000100, v_root) == COAX_DqpStatus_ok,
+          "verify Ch 274 promote receipt ok");
+    ml_sig[17] ^= 0x80;
+    CHECK(dqs_verify_v2_promote_receipt(claim, v_edsig, v_mlsig, v_edp, v_mlp, 1, 7, 12, 1765000100, v_root) == COAX_DqpStatus_bad_signature,
+          "tampered ML-DSA-65 Ch 274 promote receipt rejected");
+
+    free(psig); free(ml_pk); free(ml_sk); free(ml_sig);
+    printf("[suite5] SEC-04 #1216 Ed25519+ML-DSA-65 .psig + VRF proof + Ch 274 promote receipt: OK\n");
+}
+
 int main(void) {
     test_suite1_byzantine_async_diloco();
     double ns_resid = test_suite2_nullspace_80_sites();
     test_suite3_and_4_quarantine_hotswap_and_k3_settlement(ns_resid);
+    test_suite5_sec04_pq_manifest_vrf_and_quarantine_receipt();
     printf("PASS diloco_w5_quarantine_test (%d assertions)\n", g_checks);
     return 0;
 }

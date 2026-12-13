@@ -120,12 +120,18 @@ struct Qwen4TrainCliConfig {
     bool full_40_layer = false;
     q4f::Full40Opts full40;
 
-    /* #1243 (OO-16) W5 Asynchronous DiLoCo Outer-Momentum + Ch 273 Byzantine + 80-Site Null-Space Aggregator */
+    /* #1243 (OO-16) + #1255 (SEC-04) W5 Asynchronous DiLoCo Outer-Momentum + #1216 PQ Sig + VRF Replay */
     std::string diloco_parent_peft;
     std::vector<std::string> diloco_workers;
+    std::vector<std::string> diloco_worker_psigs;
+    std::vector<std::string> diloco_worker_vrf_proofs;
     std::vector<int64_t> diloco_worker_gens;
-    std::vector<int32_t> diloco_worker_vrf_ok;
-    std::vector<int32_t> diloco_worker_sig_ok;
+    std::string diloco_trusted_ed25519_pk_hex;
+    std::string diloco_trusted_pq_pk_hex;
+    std::string diloco_trusted_pq_pk_file;
+    std::string diloco_pq_alg = "ml-dsa-65";
+    std::string diloco_vrf_seed_hex;
+    double diloco_vrf_max_tol = 1.0e-5;
     int64_t diloco_cur_gen = 1;
     int64_t diloco_max_staleness = 2;
     int64_t diloco_trim_k = 0;
@@ -4509,6 +4515,73 @@ static PtStatus run_diloco_outer(const Qwen4TrainCliConfig &cli, Qwen4TrainSumma
         sum.status = PT_ARGUMENT; sum.exit_code = (int)PT_ARGUMENT;
         return PT_ARGUMENT;
     }
+
+    auto read_raw_file_bytes = [](const std::string &fpath, std::vector<uint8_t> &out) -> bool {
+        out.clear();
+        FILE *fp = fopen(fpath.c_str(), "rb");
+        if (!fp) return false;
+        if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return false; }
+        long sz = ftell(fp);
+        if (sz <= 0 || sz > (long)(32 * 1024 * 1024) || fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return false; }
+        out.resize((size_t)sz);
+        if (fread(out.data(), 1, (size_t)sz, fp) != (size_t)sz) { fclose(fp); out.clear(); return false; }
+        fclose(fp);
+        return true;
+    };
+    auto decode_hex_exact = [](const std::string &hex_in, size_t want_bytes, std::vector<uint8_t> &out) -> bool {
+        std::string s;
+        s.reserve(hex_in.size());
+        for (char c : hex_in) {
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+            s.push_back((c >= 'A' && c <= 'F') ? (char)(c - 'A' + 'a') : c);
+        }
+        if (s.size() != want_bytes * 2u) return false;
+        out.assign(want_bytes, 0);
+        coax_string cs{ s.data(), (int64_t)s.size() };
+        coax_v_u8 ov{ out.data(), (int64_t)out.size() };
+        return tm_hex_decode(cs, ov);
+    };
+
+    uint8_t expected_pq_alg = 2u; /* TM_ALG_MLDSA65 */
+    size_t want_pq_pk_bytes = 1952u;
+    if (cli.diloco_pq_alg == "ml-dsa-65") { expected_pq_alg = 2u; want_pq_pk_bytes = 1952u; }
+    else if (cli.diloco_pq_alg == "slh-dsa-sha2-128s" || cli.diloco_pq_alg == "slh-dsa-sha2-128f") {
+        expected_pq_alg = (cli.diloco_pq_alg == "slh-dsa-sha2-128s") ? 3u : 4u;
+        want_pq_pk_bytes = 32u;
+    } else {
+        sum.error = "unsupported --diloco-pq-alg (expected ml-dsa-65|slh-dsa-sha2-128s|slh-dsa-sha2-128f)";
+        sum.status = PT_ARGUMENT; sum.exit_code = (int)PT_ARGUMENT;
+        return PT_ARGUMENT;
+    }
+
+    std::string pq_pk_hex = cli.diloco_trusted_pq_pk_hex;
+    if (pq_pk_hex.empty() && !cli.diloco_trusted_pq_pk_file.empty()) {
+        std::vector<uint8_t> fbytes;
+        if (!read_raw_file_bytes(cli.diloco_trusted_pq_pk_file, fbytes)) {
+            sum.error = "cannot read --diloco-trusted-pq-pk-file: " + cli.diloco_trusted_pq_pk_file;
+            sum.status = PT_ARGUMENT; sum.exit_code = (int)PT_ARGUMENT;
+            return PT_ARGUMENT;
+        }
+        pq_pk_hex.assign((const char *)fbytes.data(), fbytes.size());
+    }
+
+    std::vector<uint8_t> trusted_ed_pk, trusted_pq_pk, vrf_seed_bytes;
+    if (!decode_hex_exact(cli.diloco_trusted_ed25519_pk_hex, 32u, trusted_ed_pk)) {
+        sum.error = "--mode diloco-outer requires valid 64-hex --diloco-trusted-ed25519-pk (#1255 SEC-04)";
+        sum.status = PT_ARGUMENT; sum.exit_code = (int)PT_ARGUMENT;
+        return PT_ARGUMENT;
+    }
+    if (!decode_hex_exact(pq_pk_hex, want_pq_pk_bytes, trusted_pq_pk)) {
+        sum.error = "--mode diloco-outer requires valid --diloco-trusted-pq-pk / --diloco-trusted-pq-pk-file (#1255 SEC-04)";
+        sum.status = PT_ARGUMENT; sum.exit_code = (int)PT_ARGUMENT;
+        return PT_ARGUMENT;
+    }
+    if (!decode_hex_exact(cli.diloco_vrf_seed_hex, 32u, vrf_seed_bytes)) {
+        sum.error = "--mode diloco-outer requires valid 64-hex --diloco-vrf-seed (#1255 SEC-04)";
+        sum.status = PT_ARGUMENT; sum.exit_code = (int)PT_ARGUMENT;
+        return PT_ARGUMENT;
+    }
+
     StFile parent;
     std::string err;
     if (!parse_safetensors_file(cli.diloco_parent_peft, parent, err)) {
@@ -4519,10 +4592,19 @@ static PtStatus run_diloco_outer(const Qwen4TrainCliConfig &cli, Qwen4TrainSumma
         sum.status = PT_ARGUMENT; sum.exit_code = (int)PT_ARGUMENT; return PT_ARGUMENT;
     }
     (void)sha256_bytes_hex(parent.raw.data(), parent.raw.size(), sum.base_sha256);
+    uint8_t parent_sha32[32] = {0};
+    {
+        coax_v_u8 pv{ parent.raw.data(), (int64_t)parent.raw.size() };
+        coax_v_u8 sv{ parent_sha32, 32 };
+        if (!tm_sha256_bytes(pv, sv)) {
+            sum.error = "failed hashing parent safetensors";
+            sum.status = PT_DEVICE; sum.exit_code = (int)PT_DEVICE; return PT_DEVICE;
+        }
+    }
 
     const size_t total_data_bytes = parent.raw.size() - (size_t)parent.data_base;
-    if ((total_data_bytes % 4u) != 0u) {
-        sum.error = "parent safetensors payload not F32-aligned";
+    if ((total_data_bytes % 4u) != 0u || total_data_bytes < 16u) {
+        sum.error = "parent safetensors payload not F32-aligned (min 4 elems)";
         sum.status = PT_DEVICE; sum.exit_code = (int)PT_DEVICE; return PT_DEVICE;
     }
     const size_t n_elems = total_data_bytes / 4u;
@@ -4559,26 +4641,82 @@ static PtStatus run_diloco_outer(const Qwen4TrainCliConfig &cli, Qwen4TrainSumma
         we.path = cli.diloco_workers[(size_t)w];
         we.gen = (w < (int)cli.diloco_worker_gens.size()) ? cli.diloco_worker_gens[(size_t)w] : cli.diloco_cur_gen;
         we.staleness = cli.diloco_cur_gen - we.gen;
-        bool sig_ok = (w < (int)cli.diloco_worker_sig_ok.size()) ? (cli.diloco_worker_sig_ok[(size_t)w] != 0) : true;
-        bool vrf_ok = (w < (int)cli.diloco_worker_vrf_ok.size()) ? (cli.diloco_worker_vrf_ok[(size_t)w] != 0) : true;
-        if (!sig_ok) { we.reason = "bad_signature"; continue; }
-        if (we.gen < 1 || we.staleness < 0 || we.staleness > cli.diloco_max_staleness) {
-            we.reason = "stale_checkpoint"; continue;
-        }
-        we.damp = 1.0 / (double)(1 + we.staleness);
-        if (!vrf_ok) { we.reason = "vrf_replay_mismatch"; continue; }
         if (!parse_safetensors_file(we.path, wfiles[(size_t)w], err)) {
             we.reason = "io_or_corrupt"; continue;
         }
         we.bytes = (int64_t)wfiles[(size_t)w].raw.size();
+
+        /* #1255 (SEC-04): Cryptographic #1216 hybrid Ed25519 + PQ (.psig) manifest & tensor SHA-256 verification */
+        std::string psig_path = (w < (int)cli.diloco_worker_psigs.size() && !cli.diloco_worker_psigs[(size_t)w].empty())
+                                    ? cli.diloco_worker_psigs[(size_t)w]
+                                    : (wfiles[(size_t)w].path + ".psig");
+        std::vector<uint8_t> psig_bytes;
+        if (!read_raw_file_bytes(psig_path, psig_bytes)) {
+            we.reason = "bad_signature"; continue;
+        }
+        const size_t tcap = std::max<size_t>(16u, wfiles[(size_t)w].tensors.size() + 8u);
+        std::vector<coax_t_TmTensor> parsed_tm(tcap), actual_tm(tcap);
+        uint8_t worker_manifest_root32[32] = {0};
+        {
+            coax_v_u8 st_v{ wfiles[(size_t)w].raw.data(), (int64_t)wfiles[(size_t)w].raw.size() };
+            coax_v_u8 ps_v{ psig_bytes.data(), (int64_t)psig_bytes.size() };
+            coax_v_u8 ed_v{ trusted_ed_pk.data(), (int64_t)trusted_ed_pk.size() };
+            coax_v_u8 pq_v{ trusted_pq_pk.data(), (int64_t)trusted_pq_pk.size() };
+            coax_v_t_TmTensor pt_v{ parsed_tm.data(), (int64_t)parsed_tm.size() };
+            coax_v_t_TmTensor at_v{ actual_tm.data(), (int64_t)actual_tm.size() };
+            coax_v_u8 rt_v{ worker_manifest_root32, 32 };
+            uint8_t mst = dqs_verify_safetensors_pq(st_v, ps_v, expected_pq_alg, ed_v, pq_v, pt_v, at_v, rt_v);
+            if (mst != (uint8_t)COAX_TmStatus_ok) {
+                we.reason = "bad_signature"; continue;
+            }
+        }
+
+        if (we.gen < 1 || we.staleness < 0 || we.staleness > cli.diloco_max_staleness) {
+            we.reason = "stale_checkpoint"; continue;
+        }
+        we.damp = 1.0 / (double)(1 + we.staleness);
         if (we.bytes < 1 || we.bytes > 90500000LL ||
             wfiles[(size_t)w].raw.size() != parent.raw.size() ||
             wfiles[(size_t)w].data_base != parent.data_base ||
             wfiles[(size_t)w].tensors.size() != parent.tensors.size()) {
             we.reason = "binding_mismatch"; continue;
         }
-        wdeltas[(size_t)w].resize(n_elems);
         const float *wf = (const float *)(wfiles[(size_t)w].raw.data() + wfiles[(size_t)w].data_base);
+
+        /* #1255 (SEC-04): Deterministic VRF 4-coordinate micro-batch opening & Ed25519 replay verification */
+        std::string vrf_path = (w < (int)cli.diloco_worker_vrf_proofs.size() && !cli.diloco_worker_vrf_proofs[(size_t)w].empty())
+                                   ? cli.diloco_worker_vrf_proofs[(size_t)w]
+                                   : (wfiles[(size_t)w].path + ".vrf");
+        std::vector<uint8_t> vrf_bytes;
+        if (!read_raw_file_bytes(vrf_path, vrf_bytes)) {
+            we.reason = "vrf_replay_mismatch"; continue;
+        }
+        {
+            int64_t spot_idx[4] = {0, 0, 0, 0};
+            coax_v_u8 psha_v{ parent_sha32, 32 };
+            coax_v_u8 seed_v{ vrf_seed_bytes.data(), (int64_t)vrf_seed_bytes.size() };
+            coax_v_s64 idx_v{ spot_idx, 4 };
+            coax_t_DqpVrfDraw dr = dqp_vrf_draw_4(psha_v, seed_v, we.gen, (int64_t)n_elems, idx_v);
+            if (!dr.ok) {
+                we.reason = "vrf_replay_mismatch"; continue;
+            }
+            double actual_d4[4];
+            for (int k = 0; k < 4; k++) {
+                size_t ix = (size_t)spot_idx[k];
+                actual_d4[k] = (double)parent_f32[ix] - (double)wf[ix];
+            }
+            coax_v_u8 pr_v{ vrf_bytes.data(), (int64_t)vrf_bytes.size() };
+            coax_v_u8 rt_v{ worker_manifest_root32, 32 };
+            coax_v_f64 ad_v{ actual_d4, 4 };
+            coax_v_u8 ed_v{ trusted_ed_pk.data(), (int64_t)trusted_ed_pk.size() };
+            uint8_t vst = dqs_verify_vrf_proof(pr_v, rt_v, psha_v, seed_v, we.gen, (int64_t)n_elems,
+                                               ad_v, cli.diloco_vrf_max_tol, ed_v);
+            if (vst != (uint8_t)COAX_DqpStatus_ok) {
+                we.reason = "vrf_replay_mismatch"; continue;
+            }
+        }
+
+        wdeltas[(size_t)w].resize(n_elems);
         double l2_sq = 0.0;
         int bad_nf = 0;
         #pragma omp parallel for reduction(+:l2_sq) reduction(|:bad_nf)
@@ -5950,9 +6088,15 @@ static void qwen4_tpu_train_usage(FILE *fp) {
         "  --mode sft|mopd|gspo|bounded-ipo|mtp-stage6|diloco-outer Training stage/objective (default: sft)\n"
         "  --diloco-parent <peft>            Parent champion PEFT dir/safetensors for --mode diloco-outer\n"
         "  --diloco-worker <peft>            Worker PEFT dir/safetensors (repeatable) for --mode diloco-outer\n"
+        "  --diloco-worker-psig <file>       Detached #1216 .psig PQ manifest per worker (default: <worker>.psig)\n"
+        "  --diloco-worker-vrf-proof <file>  Signed 192B W5 VRF opening per worker (default: <worker>.vrf)\n"
         "  --diloco-worker-gen <N>           Worker parent generation (repeatable, default: --diloco-cur-gen)\n"
-        "  --diloco-worker-vrf <0|1>         Worker VRF micro-batch replay result (repeatable, default: 1)\n"
-        "  --diloco-worker-sig <0|1>         Worker PQ signature verification result (repeatable, default: 1)\n"
+        "  --diloco-trusted-ed25519-pk <hex> Trusted 64-hex Ed25519 signer pubkey (required for diloco-outer)\n"
+        "  --diloco-trusted-pq-pk <hex>      Trusted PQ signer pubkey hex (ML-DSA-65 / SLH-DSA)\n"
+        "  --diloco-trusted-pq-pk-file <f>   Path to file containing trusted PQ signer pubkey hex\n"
+        "  --diloco-pq-alg <alg>             ml-dsa-65 (default) | slh-dsa-sha2-128s | slh-dsa-sha2-128f\n"
+        "  --diloco-vrf-seed <hex>           64-hex round VRF seed (required for diloco-outer)\n"
+        "  --diloco-vrf-max-tol <float>      Max VRF coordinate replay tolerance (default: 1e-5)\n"
         "  --diloco-cur-gen <N>              Current canonical champion generation (default: 1)\n"
         "  --diloco-max-staleness <N>        Max async staleness lag (default: 2)\n"
         "  --diloco-trim-k <N>               Coordinate-wise trimmed-mean tail trim count (default: 0)\n"
@@ -6313,12 +6457,27 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             const char *v = need_val(a); if (!v) return false; cli.diloco_parent_peft = v;
         } else if (strcmp(a, "--diloco-worker") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.diloco_workers.push_back(v);
+        } else if (strcmp(a, "--diloco-worker-psig") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_worker_psigs.push_back(v);
+        } else if (strcmp(a, "--diloco-worker-vrf-proof") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_worker_vrf_proofs.push_back(v);
         } else if (strcmp(a, "--diloco-worker-gen") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.diloco_worker_gens.push_back(atoll(v));
-        } else if (strcmp(a, "--diloco-worker-vrf") == 0) {
-            const char *v = need_val(a); if (!v) return false; cli.diloco_worker_vrf_ok.push_back(atoi(v));
-        } else if (strcmp(a, "--diloco-worker-sig") == 0) {
-            const char *v = need_val(a); if (!v) return false; cli.diloco_worker_sig_ok.push_back(atoi(v));
+        } else if (strcmp(a, "--diloco-trusted-ed25519-pk") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_trusted_ed25519_pk_hex = v;
+        } else if (strcmp(a, "--diloco-trusted-pq-pk") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_trusted_pq_pk_hex = v;
+        } else if (strcmp(a, "--diloco-trusted-pq-pk-file") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_trusted_pq_pk_file = v;
+        } else if (strcmp(a, "--diloco-pq-alg") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_pq_alg = v;
+        } else if (strcmp(a, "--diloco-vrf-seed") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_vrf_seed_hex = v;
+        } else if (strcmp(a, "--diloco-vrf-max-tol") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_vrf_max_tol = atof(v);
+        } else if (strcmp(a, "--diloco-worker-vrf") == 0 || strcmp(a, "--diloco-worker-sig") == 0) {
+            fprintf(stderr, "error: unverified boolean flag %s was removed in #1255 (SEC-04); supply cryptographic .psig + .vrf proofs\n", a);
+            return false;
         } else if (strcmp(a, "--diloco-cur-gen") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.diloco_cur_gen = atoll(v);
         } else if (strcmp(a, "--diloco-max-staleness") == 0) {
