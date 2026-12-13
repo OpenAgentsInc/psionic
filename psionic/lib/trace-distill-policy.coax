@@ -1093,3 +1093,201 @@ tdp_filter_rollout_group :: (
     out.admit_gspo = (n_pass >= 1 && n_pass < group_size);
     return out;
 }
+
+// ---- DFlash2 v15_L11_24 Alignment Distillation Policy & Acceptance Gate (IE-12, #1236) ----
+
+TdDFlashDistillCfg :: struct {
+    block_size: int;
+    num_taps: int;
+    abliterate_lo: int;
+    abliterate_hi: int;
+    train_traces: int;
+    eval_traces: int;
+    steps: int;
+    lr: f64;
+    kl_temp: f64;
+    pos_decay_gamma: f64;
+}
+
+#test "DFlash2 v15_L11_24 alignment distillation config, disjoint split, slot weights, and acceptance gate" {
+    cfg := TdDFlashDistillCfg.{
+        block_size = 8,
+        num_taps = 5,
+        abliterate_lo = 11,
+        abliterate_hi = 24,
+        train_traces = 64,
+        eval_traces = 10,
+        steps = 600,
+        lr = 0.0001,
+        kl_temp = 1.0,
+        pos_decay_gamma = 3.5
+    };
+    taps := [5]int.[19, 23, 27, 31, 35];
+    #assert tdp_admit_dflash_distill(cfg, taps[..]) == TdStatus.ok;
+
+    // Exact boundary values pass (including abliterate_lo==0, abliterate_lo==abliterate_hi, tap on exact lo/hi)
+    cfg_lo := TdDFlashDistillCfg.{
+        block_size = 8, num_taps = 5, abliterate_lo = 0, abliterate_hi = 0,
+        train_traces = 16, eval_traces = 10, steps = 100, lr = 0.000001, kl_temp = 0.5, pos_decay_gamma = 0.5
+    };
+    taps_lo := [5]int.[0, 11, 24, 30, 39];
+    #assert tdp_admit_dflash_distill(cfg_lo, taps_lo[..]) == TdStatus.ok;
+    cfg_hi := TdDFlashDistillCfg.{
+        block_size = 8, num_taps = 5, abliterate_lo = 11, abliterate_hi = 24,
+        train_traces = 16, eval_traces = 10, steps = 20000, lr = 0.01, kl_temp = 4.0, pos_decay_gamma = 16.0
+    };
+    #assert tdp_admit_dflash_distill(cfg_hi, taps[..]) == TdStatus.ok;
+    // Tap hitting ONLY exact abliterate_lo or ONLY exact abliterate_hi
+    t_only_lo := [5]int.[1, 2, 11, 25, 35];
+    #assert tdp_admit_dflash_distill(cfg, t_only_lo[..]) == TdStatus.ok;
+    t_only_hi := [5]int.[1, 2, 10, 24, 35];
+    #assert tdp_admit_dflash_distill(cfg, t_only_hi[..]) == TdStatus.ok;
+
+    // Config shape/budget/number refusals
+    bad := cfg; bad.block_size = 7; #assert tdp_admit_dflash_distill(bad, taps[..]) == TdStatus.shape;
+    bad = cfg; bad.num_taps = 4; #assert tdp_admit_dflash_distill(bad, taps[..]) == TdStatus.shape;
+    #assert tdp_admit_dflash_distill(cfg, taps[0..<4]) == TdStatus.shape;
+    bad = cfg; bad.abliterate_lo = -1; #assert tdp_admit_dflash_distill(bad, taps[..]) == TdStatus.shape;
+    bad = cfg; bad.abliterate_lo = 25; #assert tdp_admit_dflash_distill(bad, taps[..]) == TdStatus.shape;
+    bad = cfg; bad.abliterate_hi = 40; #assert tdp_admit_dflash_distill(bad, taps[..]) == TdStatus.shape;
+    bad = cfg; bad.train_traces = 15; #assert tdp_admit_dflash_distill(bad, taps[..]) == TdStatus.budget;
+    bad = cfg; bad.eval_traces = 9; #assert tdp_admit_dflash_distill(bad, taps[..]) == TdStatus.budget;
+    bad = cfg; bad.steps = 99; #assert tdp_admit_dflash_distill(bad, taps[..]) == TdStatus.budget;
+    bad = cfg; bad.steps = 20001; #assert tdp_admit_dflash_distill(bad, taps[..]) == TdStatus.budget;
+    bad = cfg; bad.lr = 0.0; #assert tdp_admit_dflash_distill(bad, taps[..]) == TdStatus.number;
+    bad = cfg; bad.lr = 0.011; #assert tdp_admit_dflash_distill(bad, taps[..]) == TdStatus.number;
+    bad = cfg; bad.kl_temp = 0.49; #assert tdp_admit_dflash_distill(bad, taps[..]) == TdStatus.number;
+    bad = cfg; bad.kl_temp = 4.01; #assert tdp_admit_dflash_distill(bad, taps[..]) == TdStatus.number;
+    bad = cfg; bad.pos_decay_gamma = 0.49; #assert tdp_admit_dflash_distill(bad, taps[..]) == TdStatus.number;
+    bad = cfg; bad.pos_decay_gamma = 16.01; #assert tdp_admit_dflash_distill(bad, taps[..]) == TdStatus.number;
+    inf64 := 1e308; inf64 = inf64 * 10.0;
+    nan64 := inf64 - inf64;
+    bad = cfg; bad.lr = nan64; #assert tdp_admit_dflash_distill(bad, taps[..]) == TdStatus.number;
+    bad = cfg; bad.kl_temp = nan64; #assert tdp_admit_dflash_distill(bad, taps[..]) == TdStatus.number;
+    bad = cfg; bad.pos_decay_gamma = nan64; #assert tdp_admit_dflash_distill(bad, taps[..]) == TdStatus.number;
+
+    // Tap range, ordering, and abliteration-band intersection checks
+    t_neg := [5]int.[-1, 19, 23, 27, 31];
+    #assert tdp_admit_dflash_distill(cfg, t_neg[..]) == TdStatus.shape;
+    t_hi := [5]int.[19, 23, 27, 31, 40];
+    #assert tdp_admit_dflash_distill(cfg, t_hi[..]) == TdStatus.shape;
+    t_ord := [5]int.[19, 19, 27, 31, 35];
+    #assert tdp_admit_dflash_distill(cfg, t_ord[..]) == TdStatus.order;
+    t_miss := [5]int.[1, 5, 10, 25, 35];
+    #assert tdp_admit_dflash_distill(cfg, t_miss[..]) == TdStatus.shape;
+
+    // Disjoint train/eval split check (including len==1 and index-0 collision!)
+    tr_h := [3]u64.[101, 202, 303];
+    ev_h := [2]u64.[404, 505];
+    #assert tdp_dflash_split_disjoint(tr_h[..], ev_h[..]) == TdStatus.ok;
+    #assert tdp_dflash_split_disjoint(tr_h[0..<1], ev_h[0..<1]) == TdStatus.ok;
+    ev_dup0 := [2]u64.[101, 505];
+    #assert tdp_dflash_split_disjoint(tr_h[..], ev_dup0[..]) == TdStatus.leak;
+    ev_dup := [2]u64.[404, 202];
+    #assert tdp_dflash_split_disjoint(tr_h[..], ev_dup[..]) == TdStatus.leak;
+    #assert tdp_dflash_split_disjoint(tr_h[0..<0], ev_h[..]) == TdStatus.shape;
+    #assert tdp_dflash_split_disjoint(tr_h[..], ev_h[0..<0]) == TdStatus.shape;
+
+    // Position-decay slot weights (k = 1..7, gamma = 0.5..16.0, exact exp(-j/gamma) ratio)
+    w8: [8]f64;
+    #assert tdp_dflash_slot_weights(7, 3.5, w8[..]) == TdStatus.ok;
+    wsum := 0.0;
+    for j: 0..<7 {
+        wsum += w8[j];
+        if j > 0 { #assert w8[j] < w8[j - 1]; }
+    }
+    #assert abs(wsum - 1.0) < 1e-12;
+    #assert abs((w8[1] / w8[0]) - exp(-1.0 / 3.5)) < 1e-12;
+    w1: [1]f64;
+    #assert tdp_dflash_slot_weights(1, 0.5, w1[..]) == TdStatus.ok && abs(w1[0] - 1.0) < 1e-12;
+    #assert tdp_dflash_slot_weights(7, 16.0, w8[..]) == TdStatus.ok;
+    #assert tdp_dflash_slot_weights(0, 3.5, w8[..]) == TdStatus.shape;
+    #assert tdp_dflash_slot_weights(8, 3.5, w8[..]) == TdStatus.shape;
+    #assert tdp_dflash_slot_weights(7, 3.5, w8[0..<6]) == TdStatus.shape;
+    #assert tdp_dflash_slot_weights(7, 0.49, w8[..]) == TdStatus.number;
+    #assert tdp_dflash_slot_weights(7, 16.01, w8[..]) == TdStatus.number;
+    #assert tdp_dflash_slot_weights(7, nan64, w8[..]) == TdStatus.number;
+
+    // Acceptance & lossless parity gate (all exact endpoints and refusals)
+    #assert tdp_admit_dflash_accept_gate(2.75, 4.35, 4.2, 1.0) == TdStatus.ok;
+    #assert tdp_admit_dflash_accept_gate(2.75, 4.2, 4.2, 1.0) == TdStatus.ok;
+    #assert tdp_admit_dflash_accept_gate(0.0, 7.0, 7.0, 1.0) == TdStatus.ok;
+    #assert tdp_admit_dflash_accept_gate(7.0, 7.0, 7.0, 1.0) == TdStatus.checkpoint;
+    #assert tdp_admit_dflash_accept_gate(0.0, 0.0, 4.2, 1.0) == TdStatus.checkpoint;
+    #assert tdp_admit_dflash_accept_gate(2.75, 4.19, 4.2, 1.0) == TdStatus.checkpoint;
+    #assert tdp_admit_dflash_accept_gate(4.2, 4.2, 4.2, 1.0) == TdStatus.checkpoint;
+    #assert tdp_admit_dflash_accept_gate(2.75, 4.5, 4.2, 0.999) == TdStatus.replay;
+    #assert tdp_admit_dflash_accept_gate(2.75, 4.5, 4.2, 0.0) == TdStatus.replay;
+    #assert tdp_admit_dflash_accept_gate(2.75, 4.5, 4.2, -0.01) == TdStatus.number;
+    #assert tdp_admit_dflash_accept_gate(2.75, 4.5, 4.2, 1.01) == TdStatus.number;
+    #assert tdp_admit_dflash_accept_gate(-0.1, 4.2, 4.2, 1.0) == TdStatus.number;
+    #assert tdp_admit_dflash_accept_gate(7.01, 4.2, 4.2, 1.0) == TdStatus.number;
+    #assert tdp_admit_dflash_accept_gate(2.75, -0.01, 4.2, 1.0) == TdStatus.number;
+    #assert tdp_admit_dflash_accept_gate(2.75, 7.01, 4.2, 1.0) == TdStatus.number;
+    #assert tdp_admit_dflash_accept_gate(2.75, 4.5, 0.0, 1.0) == TdStatus.number;
+    #assert tdp_admit_dflash_accept_gate(2.75, 4.5, 7.01, 1.0) == TdStatus.number;
+    #assert tdp_admit_dflash_accept_gate(nan64, 4.5, 4.2, 1.0) == TdStatus.number;
+    #assert tdp_admit_dflash_accept_gate(2.75, nan64, 4.2, 1.0) == TdStatus.number;
+    #assert tdp_admit_dflash_accept_gate(2.75, 4.5, nan64, 1.0) == TdStatus.number;
+    #assert tdp_admit_dflash_accept_gate(2.75, 4.5, 4.2, nan64) == TdStatus.number;
+}
+
+tdp_admit_dflash_distill :: (cfg: TdDFlashDistillCfg, tap_layers: []int) -> TdStatus #export_c #effects(all) {
+    if cfg.block_size != 8 || cfg.num_taps != 5 || tap_layers.count != 5 { return TdStatus.shape; }
+    if cfg.abliterate_lo < 0 || cfg.abliterate_lo > cfg.abliterate_hi || cfg.abliterate_hi >= 40 { return TdStatus.shape; }
+    if cfg.train_traces < 16 || cfg.eval_traces < 10 || cfg.steps < 100 || cfg.steps > 20000 { return TdStatus.budget; }
+    if !(cfg.lr > 0.0 && cfg.lr <= 0.01) { return TdStatus.number; }
+    if !(cfg.kl_temp >= 0.5 && cfg.kl_temp <= 4.0) { return TdStatus.number; }
+    if !(cfg.pos_decay_gamma >= 0.5 && cfg.pos_decay_gamma <= 16.0) { return TdStatus.number; }
+    hits_band := false;
+    for i: 0..<5 {
+        tl := tap_layers[i];
+        if tl < 0 || tl >= 40 { return TdStatus.shape; }
+        if i > 0 && tl <= tap_layers[i - 1] { return TdStatus.order; }
+        if tl >= cfg.abliterate_lo && tl <= cfg.abliterate_hi { hits_band = true; }
+    }
+    if !hits_band { return TdStatus.shape; }
+    return TdStatus.ok;
+}
+
+tdp_dflash_split_disjoint :: (train_hashes: []u64, eval_hashes: []u64) -> TdStatus #export_c #effects(all) {
+    if train_hashes.count < 1 || eval_hashes.count < 1 { return TdStatus.shape; }
+    for i: 0..<train_hashes.count {
+        th := train_hashes[i];
+        for j: 0..<eval_hashes.count {
+            if th == eval_hashes[j] { return TdStatus.leak; }
+        }
+    }
+    return TdStatus.ok;
+}
+
+tdp_dflash_slot_weights :: (k: int, gamma: f64, out_w: []f64) -> TdStatus #export_c #effects(all) {
+    if k < 1 || k > 7 || out_w.count < k { return TdStatus.shape; }
+    if !(gamma >= 0.5 && gamma <= 16.0) { return TdStatus.number; }
+    sum := 0.0;
+    for j: 0..<k {
+        w := exp(-f64(j) / gamma);
+        out_w[j] = w;
+        sum += w;
+    }
+    inv := 1.0 / sum;
+    for j: 0..<k {
+        out_w[j] *= inv;
+    }
+    return TdStatus.ok;
+}
+
+tdp_admit_dflash_accept_gate :: (
+    baseline_accept: f64,
+    aligned_accept: f64,
+    target_accept: f64,
+    greedy_exact_ratio: f64
+) -> TdStatus #export_c #effects(all) {
+    if !(baseline_accept >= 0.0 && baseline_accept <= 7.0) { return TdStatus.number; }
+    if !(aligned_accept >= 0.0 && aligned_accept <= 7.0) { return TdStatus.number; }
+    if !(target_accept > 0.0 && target_accept <= 7.0) { return TdStatus.number; }
+    if !(greedy_exact_ratio >= 0.0 && greedy_exact_ratio <= 1.0) { return TdStatus.number; }
+    if greedy_exact_ratio != 1.0 { return TdStatus.replay; }
+    if aligned_accept < target_accept || aligned_accept <= baseline_accept { return TdStatus.checkpoint; }
+    return TdStatus.ok;
+}

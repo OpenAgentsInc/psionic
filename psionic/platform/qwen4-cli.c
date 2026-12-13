@@ -1162,7 +1162,7 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--kernels") == 0 && i + 1 < argc) kernel_path = argv[++i];
         else if (strcmp(a, "--mtp") == 0 && i + 1 < argc) mtp_path = argv[++i];
         else if (strcmp(a, "--no-mtp") == 0) no_mtp = 1;
-        else if (strcmp(a, "--dflash-dir") == 0 && i + 1 < argc) dflash_dir = argv[++i];
+        else if ((strcmp(a, "--dflash-dir") == 0 || strcmp(a, "--dflash2") == 0) && i + 1 < argc) dflash_dir = argv[++i];
         else if (strcmp(a, "--no-dflash") == 0) no_dflash = 1;
         else if (strcmp(a, "--mmproj") == 0 && i + 1 < argc) mmproj_path = argv[++i];
         else if (strcmp(a, "--lora") == 0 && i + 1 < argc) lora_path = argv[++i];

@@ -21,6 +21,9 @@
 #include "psionic-sgmv-lora.h"
 #include "psionic-http-serve.h"
 #include "psionic-exec-call.h"
+#ifdef PSIONIC_HAS_DFLASH2
+#include "psionic-dflash2.h"
+#endif
 #ifndef PSIONIC_EXEC_CALL_LINKED
 #include "psionic-exec-call.c"
 #endif
@@ -4478,6 +4481,15 @@ static void q4_batch_worker_step(ServerState *sv) {
         gq.ema_tau_dflash    = (sv->ema_tau_dflash > 0.0) ? sv->ema_tau_dflash : 4.5;
         gq.ema_accept_mtp    = (sv->ema_accept_mtp > 0.0) ? sv->ema_accept_mtp : 0.72;
         gq.temperature       = max_temp;
+#ifdef PSIONIC_HAS_DFLASH2
+        if (sv->drafter_mode == 0 && gq.dflash_loaded) {
+            double df_rate = (gq.ema_tau_dflash > 1.0) ? ((gq.ema_tau_dflash - 1.0) / 7.0) : 0.0;
+            if (df_rate > 1.0) df_rate = 1.0;
+            int rec_k = psionic_dflash2_recommend_k(eff_c, df_rate, max_temp, 1, gq.mtp_loaded ? 1 : 0, 1, 4);
+            if (eff_c == 1 && rec_k > 0 && rec_k < gpol.max_k_dflash) gpol.max_k_dflash = rec_k;
+            else if (eff_c > 1 && rec_k == 0) gq.dflash_loaded = false;
+        }
+#endif
         gq.base_decode_ms    = (sv->calib_base_ms > 0.05) ? sv->calib_base_ms : 11.0;
         gq.verify_per_tok_ms = (sv->calib_gamma_ms >= 0.0) ? sv->calib_gamma_ms : 0.70;
         gq.dflash_draft_ms   = 1.20;
@@ -8958,7 +8970,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--kernels") == 0 && i + 1 < argc) kernel_path = argv[++i];
         else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) mtp_path = argv[++i];
         else if (strcmp(argv[i], "--no-mtp") == 0) { mtp_path = NULL; dflash_dir = NULL; no_mtp = 1; no_dflash = 1; draft_k = 0; drafter_mode = 4; }
-        else if (strcmp(argv[i], "--dflash-dir") == 0 && i + 1 < argc) dflash_dir = argv[++i];
+        else if ((strcmp(argv[i], "--dflash-dir") == 0 || strcmp(argv[i], "--dflash2") == 0) && i + 1 < argc) dflash_dir = argv[++i];
         else if (strcmp(argv[i], "--no-dflash") == 0) no_dflash = 1;
         else if (strcmp(argv[i], "--drafter") == 0 && i + 1 < argc) {
             const char *dm = argv[++i];
@@ -9043,7 +9055,7 @@ int main(int argc, char **argv) {
                             "[--qualify-json <out.json>] [--inspect-gguf <path.gguf>] [--host 127.0.0.1] [--port 8091] "
                             "[--allow-host <host>] [--allow-origin <origin>] [--zdr] [--cache-ttl-sec <N>] "
                             "[--encrypt-disk-cache] [--cache-master-key-file <path>] "
-                            "[--ctx-size N] [--draft-k 2] [--drafter auto|mtp|dflash2|ngram|off] [--prefix-slots 4] [--reject-when-busy] [--capture-jsonl <dir>] "
+                            "[--ctx-size N] [--draft-k 2] [--dflash2 <dir>] [--drafter auto|mtp|dflash2|ngram|off] [--prefix-slots 4] [--reject-when-busy] [--capture-jsonl <dir>] "
                             "[--no-mtp] [--no-qsa] [--prefix-cache-dir <dir>] [--auto-prefix-cache] "
                             "[--l3-cache-dir <dir>] [--l3-max-gib <N>] [--l3-max-write-gib-per-day <N>] "
                             "[--prefix-snapshot-save <path>] [--prefix-snapshot-load <path>] [--probe-hw]\n", argv[0]);
@@ -9260,10 +9272,29 @@ int main(int argc, char **argv) {
 #endif
 
     char resolved_df[1024] = {0};
-    if (!no_mtp && !draft_k_set &&
-        qwen4_dflash_resolve_dir(model_path, dflash_dir, no_dflash || (mtp_path && mtp_path[0]), resolved_df, sizeof(resolved_df))) {
+    int df_resolved = qwen4_dflash_resolve_dir(
+        model_path, dflash_dir,
+        no_dflash || (!(dflash_dir && dflash_dir[0]) && drafter_mode != 2 && (mtp_path && mtp_path[0])),
+        resolved_df, sizeof(resolved_df));
+    if (!no_mtp && !draft_k_set && (df_resolved || drafter_mode == 2)) {
         draft_k = 7;
     }
+#ifdef PSIONIC_HAS_DFLASH2
+    if (df_resolved) {
+        PsionicDFlash2CheckpointInfo dfi;
+        char df_err[256] = {0};
+        if (psionic_dflash2_inspect_checkpoint(resolved_df, 40, 248320, &dfi, df_err, sizeof(df_err)) == 0) {
+            fprintf(stderr,
+                    "[psionic-qwen4-serve] DFlash2 checkpoint admitted: %s (H=%d L=%d I=%d B=%d taps=[%d,%d,%d,%d,%d] %.1f MiB)\n",
+                    resolved_df, dfi.hidden_size, dfi.num_layers, dfi.intermediate_size, dfi.block_size,
+                    dfi.tap_trunk_layers[0], dfi.tap_trunk_layers[1], dfi.tap_trunk_layers[2],
+                    dfi.tap_trunk_layers[3], dfi.tap_trunk_layers[4],
+                    (double)dfi.safetensors_bytes / (1024.0 * 1024.0));
+        } else {
+            fprintf(stderr, "[psionic-qwen4-serve] DFlash2 checkpoint warning (%s): %s\n", resolved_df, df_err);
+        }
+    }
+#endif
 
     Qwen4SessionOpts opts;
     memset(&opts, 0, sizeof(opts));

@@ -641,6 +641,131 @@ q4_sm90_fp8_moe_dn_small :: (
     }
 }
 
+// Warp-ballot deduplicated FP8 E4M3FN MoE Gate+Up+SwiGLU taking FP32 activations directly (`OA_LB(128, 8)`).
+// Matches `ps_wb_moe_dedup_512` CSR layout `(eid << 20) | (off << 6) | ce` (`ce <= 8`, unsplit).
+// Launch groups = max_act * ceil(n_ff_exp / 4), threads = 128 (4 warps = 4 rows per CTA).
+ps_wb_moe_gu_fp8 :: (
+    item:int,n_embd:int,n_ff_exp:int,merged_gu:int,
+    gate_fp8:[]u32,gate_scales:[]f32,up_fp8:[]u32,up_scales:[]f32,
+    active_exp:[]u32,n_active_in:[]s32,gather_tok:[]u32,
+    x_f32:[]f32,swiglu_out:[]f32
+) #export_c #effects(all) {
+    sm_g:[128]f32 = ---;
+    sm_u:[128]f32 = ---;
+    if n_embd<=0 || n_ff_exp<=0 || (n_embd&127)!=0 {return;}
+    rtiles:=(n_ff_exp+3)>>2;
+    act_idx:=item/rtiles;
+    if act_idx>=cast(int)n_active_in[0] {return;}
+    r0:=(item%rtiles)*4;
+
+    pack:=active_exp[act_idx];
+    exp_id:=cast(int)(pack>>20);
+    off:=cast(int)((pack>>6)&16383);
+    ce:=cast(int)(pack&63);
+    if ce<1 {ce=1;}
+
+    n_kb:=n_embd>>7;
+    qwords:=n_embd>>2;
+    g_base:=ifx merged_gu!=0 then exp_id*(2*n_ff_exp) else exp_id*n_ff_exp;
+    u_base:=ifx merged_gu!=0 then g_base+n_ff_exp else exp_id*n_ff_exp;
+
+    for tk:0..<ce {
+        ti:=cast(int)gather_tok[off+tk];
+        for thread:0..<Q4_T128 {
+            warp:=thread>>5;
+            lane:=thread&31;
+            r:=r0+warp;
+            pg:f32=0.0f32;
+            pu:f32=0.0f32;
+            if r<n_ff_exp {
+                for kb:0..<n_kb {
+                    sg:=gate_scales[(g_base+r)*n_kb+kb];
+                    su:=ifx merged_gu!=0 then gate_scales[(u_base+r)*n_kb+kb] else up_scales[(u_base+r)*n_kb+kb];
+                    ko:=kb*32+lane;
+                    gw:=gate_fp8[(g_base+r)*qwords+ko];
+                    uw:=ifx merged_gu!=0 then gate_fp8[(u_base+r)*qwords+ko] else up_fp8[(u_base+r)*qwords+ko];
+                    xb:=ti*n_embd+ko*4;
+                    x0:=x_f32[xb+0];x1:=x_f32[xb+1];x2:=x_f32[xb+2];x3:=x_f32[xb+3];
+                    pg+=(q4_fp8_e4m3_to_f32(gw)*sg)*x0+(q4_fp8_e4m3_to_f32(gw>>8)*sg)*x1+
+                        (q4_fp8_e4m3_to_f32(gw>>16)*sg)*x2+(q4_fp8_e4m3_to_f32(gw>>24)*sg)*x3;
+                    pu+=(q4_fp8_e4m3_to_f32(uw)*su)*x0+(q4_fp8_e4m3_to_f32(uw>>8)*su)*x1+
+                        (q4_fp8_e4m3_to_f32(uw>>16)*su)*x2+(q4_fp8_e4m3_to_f32(uw>>24)*su)*x3;
+                }
+            }
+            sm_g[thread]=pg;
+            sm_u[thread]=pu;
+        }
+        for thread:0..<Q4_T128 {
+            warp:=thread>>5;
+            lane:=thread&31;
+            r:=r0+warp;
+            if lane==0 && r<n_ff_exp {
+                tg:f32=0.0f32;
+                tu:f32=0.0f32;
+                for l:0..<32 {tg+=sm_g[warp*32+l];tu+=sm_u[warp*32+l];}
+                swiglu_out[(off+tk)*n_ff_exp+r]=q4_silu(tg)*tu;
+            }
+        }
+    }
+}
+
+// Warp-ballot deduplicated FP8 E4M3FN MoE Down projection taking FP32 hidden activations directly (`OA_LB(128, 8)`).
+// Launch groups = max_act * ceil(n_embd / 4), threads = 128 (4 warps = 4 rows per CTA).
+ps_wb_moe_dn_fp8 :: (
+    item:int,n_embd:int,n_ff_exp:int,
+    down_fp8:[]u32,down_scales:[]f32,
+    active_exp:[]u32,n_active_in:[]s32,scatter_slot:[]u32,
+    h_f32:[]f32,moe_slot_out:[]f32
+) #export_c #effects(all) {
+    sm_d:[128]f32 = ---;
+    if n_embd<=0 || n_ff_exp<=0 || (n_ff_exp&127)!=0 {return;}
+    rtiles:=(n_embd+3)>>2;
+    act_idx:=item/rtiles;
+    if act_idx>=cast(int)n_active_in[0] {return;}
+    r0:=(item%rtiles)*4;
+
+    pack:=active_exp[act_idx];
+    exp_id:=cast(int)(pack>>20);
+    off:=cast(int)((pack>>6)&16383);
+    ce:=cast(int)(pack&63);
+    if ce<1 {ce=1;}
+
+    n_kb:=n_ff_exp>>7;
+    qwords:=n_ff_exp>>2;
+    d_base:=exp_id*n_embd;
+
+    for tk:0..<ce {
+        for thread:0..<Q4_T128 {
+            warp:=thread>>5;
+            lane:=thread&31;
+            r:=r0+warp;
+            p:f32=0.0f32;
+            if r<n_embd {
+                for kb:0..<n_kb {
+                    sd:=down_scales[(d_base+r)*n_kb+kb];
+                    ko:=kb*32+lane;
+                    dw:=down_fp8[(d_base+r)*qwords+ko];
+                    hb:=(off+tk)*n_ff_exp+ko*4;
+                    p+=(q4_fp8_e4m3_to_f32(dw)*sd)*h_f32[hb+0]+(q4_fp8_e4m3_to_f32(dw>>8)*sd)*h_f32[hb+1]+
+                       (q4_fp8_e4m3_to_f32(dw>>16)*sd)*h_f32[hb+2]+(q4_fp8_e4m3_to_f32(dw>>24)*sd)*h_f32[hb+3];
+                }
+            }
+            sm_d[thread]=p;
+        }
+        for thread:0..<Q4_T128 {
+            warp:=thread>>5;
+            lane:=thread&31;
+            r:=r0+warp;
+            if lane==0 && r<n_embd {
+                tot:f32=0.0f32;
+                for l:0..<32 {tot+=sm_d[warp*32+l];}
+                dst_sl:=cast(int)scatter_slot[off+tk];
+                moe_slot_out[dst_sl*n_embd+r]=tot;
+            }
+        }
+    }
+}
+
 // =========================================================================
 // 4. Hopper sm_90a Warp-Specialized FlashAttention-3 (`head_dim = 256` & `128`)
 //    Async TMA Producer + wgmma Consumer Ping-Pong + Online Softmax + Gate
@@ -878,4 +1003,51 @@ q4_sm90_fa3_qsa :: (
             #assert abs(got-vv0*0.5f32)<1e-4f32;
         }
     }
+}
+
+#test "ps_wb_moe_gu_fp8 and ps_wb_moe_dn_fp8 match ce=1 bit-exactly across ce=4 deduplicated tokens" {
+    w_bf16:[512]u16;
+    grids:[1]u32;qs_d:[1]u32;ds_d:[1]u16;
+    w_fp8:[128]u32;w_sc:[4]f32;
+    x_f32:[512]f32;
+    for r:0..<4 {
+        for c:0..<128 {
+            v:=f32(((r*19+c*7)%11)-5)*0.25f32;
+            w_bf16[r*128+c]=cast(u16)(f32_bits(v)>>16);
+        }
+    }
+    for t:0..<4 {
+        for c:0..<128 {
+            x_f32[t*128+c]=f32(((t*13+c*5)%9)-4)*0.25f32;
+        }
+    }
+    for r:0..<4 {
+        q4_fp8_quantize_weights_rows(r,4,128,Q4_TYPE_BF16,256,0,w_bf16[..],grids[..],qs_d[..],ds_d[..],w_fp8[..],w_sc[..]);
+    }
+    // Single-token (ce=1) vs 4-token deduplicated (ce=4) on expert 0
+    act1:[4]u32;na1:[1]s32;gt1:[4]u32;sc1:[4]u32;
+    hid1:[16]f32;out1:[16]f32;
+    for t:0..<4 {
+        act1[t]=(cast(u32)t<<6)|1;
+        gt1[t]=cast(u32)t;
+        sc1[t]=cast(u32)t;
+    }
+    na1[0]=4;
+    for i:0..<4 {
+        ps_wb_moe_gu_fp8(i,128,4,0,w_fp8[..],w_sc[..],w_fp8[..],w_sc[..],act1[..],na1[..],gt1[..],x_f32[..],hid1[..]);
+    }
+
+    act4:[1]u32;na4:[1]s32;
+    hid4:[16]f32;out4:[16]f32;
+    act4[0]=4; // eid=0, off=0, ce=4
+    na4[0]=1;
+    ps_wb_moe_gu_fp8(0,128,4,0,w_fp8[..],w_sc[..],w_fp8[..],w_sc[..],act4[..],na4[..],gt1[..],x_f32[..],hid4[..]);
+    for i:0..<16 { #assert hid1[i]==hid4[i]; }
+
+    // Down projection: n_embd=4, n_ff_exp=128
+    for i:0..<4 {
+        ps_wb_moe_dn_fp8(i,4,128,w_fp8[..],w_sc[..],act1[..],na1[..],sc1[..],x_f32[..],out1[..]);
+    }
+    ps_wb_moe_dn_fp8(0,4,128,w_fp8[..],w_sc[..],act4[..],na4[..],sc1[..],x_f32[..],out4[..]);
+    for i:0..<16 { #assert out1[i]==out4[i]; }
 }

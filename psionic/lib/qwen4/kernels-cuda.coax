@@ -3711,6 +3711,54 @@ q4_moe_route_nb :: (item:int,n_tok:int,r_stride:int,scale:f32,router_logits:[]f3
     }
 }
 
+// 1-CTA (256-thread, 8-warp) 512-bit Warp-Ballot MoE Expert Deduplicator (`T = 1..8`, `E = 1..512`, `K = 1..8`).
+// Matches `#authority q4_dflash_moe_dedup_512` bit-for-bit and packs each unique expert `u` into
+// `active_exp_out[u] = (eid << 20) | (off << 6) | cnt` with full `cnt <= 8` (never splitting hot experts at 5).
+// Launch groups = 1, threads = 256.
+ps_wb_moe_dedup_512 :: (item:int,n_tokens:int,top_k:int,num_experts:int,route_ids:[]s32,gather_tok_out:[]u32,scatter_slot_out:[]u32,active_exp_out:[]u32,n_active_out:[]s32) #export_c #effects(all) {
+    if item==0 && n_tokens>=1 && n_tokens<=8 && top_k>=1 && top_k<=8 && num_experts>=1 && num_experts<=512 {
+        total:=n_tokens*top_k;
+        for thread:0..<Q4_T256 {
+            if thread==0 {
+                mask:[16]u32;
+                rids:[64]s32;
+                for s:0..<total {
+                    eid:=cast(int)route_ids[s];
+                    rids[s]=cast(s32)eid;
+                    if eid>=0 && eid<num_experts && eid<512 {
+                        mask[eid>>5]|=(cast(u32)1<<cast(u32)(eid&31));
+                    }
+                }
+                cursor:u32=0;
+                n_uniq:s32=0;
+                for w:0..<16 {
+                    bits:=mask[w];
+                    if bits!=0 {
+                        for b:0..<32 {
+                            if ((bits>>cast(u32)b)&1)!=0 {
+                                eid:=w*32+b;
+                                off:=cursor;
+                                cnt:u32=0;
+                                for s:0..<total {
+                                    if cast(int)rids[s]==eid {
+                                        gather_tok_out[cast(int)cursor]=cast(u32)(s/top_k);
+                                        scatter_slot_out[cast(int)cursor]=cast(u32)s;
+                                        cursor+=1;
+                                        cnt+=1;
+                                    }
+                                }
+                                active_exp_out[cast(int)n_uniq]=(cast(u32)eid<<20)|(off<<6)|cnt;
+                                n_uniq+=1;
+                            }
+                        }
+                    }
+                }
+                n_active_out[0]=n_uniq;
+            }
+        }
+    }
+}
+
 // Multi-token deduplicated (`ce = 1..5`) routed-expert `gate` + `up` + `SwiGLU` (`4` rows/CTA = `1` row/warp).
 // Exits immediately when `act_idx >= n_active_in[0]`.
 // Launch groups = max_active * ceil(n_ff_exp / 4), threads = 128.
@@ -10700,6 +10748,32 @@ q4_qsa_flash_tile4 :: (item:int,n_tokens:int,past_len:int,dense:int,union_stride
     }
 }
 
+#test "ps_wb_moe_dedup_512 deduplicates 512 experts across B=8 without splitting fanout=8" {
+    rids:=[64]s32.[
+        0,  31,  32, 255, 256, 511,  10,  20,
+        0,  31,  32, 255, 256, 511,  10,  21,
+        0,  31,  32, 255, 256, 511,  11,  22,
+        0,  31,  32, 255, 256, 511,  12,  23,
+        0,  31,  32, 255, 256, 511,  13,  24,
+        0,  31,  32, 255, 256, 511,  14,  25,
+        0,  31,  32, 255, 256, 511,  15,  26,
+        0,  31,  32, 255, 256, 511,  16,  27
+    ];
+    gt:[64]u32;
+    ss:[64]u32;
+    ae:[64]u32;
+    na:[1]s32;
+    ps_wb_moe_dedup_512(0,8,8,512,rids[..],gt[..],ss[..],ae[..],na[..]);
+    #assert na[0]==21;
+    // First entry: eid=0, off=0, cnt=8 (single unsplit entry!)
+    #assert (ae[0]>>20)==0 && ((ae[0]>>6)&16383)==0 && (ae[0]&63)==8;
+    // Second entry: eid=10, off=8, cnt=2
+    #assert (ae[1]>>20)==10 && ((ae[1]>>6)&16383)==8 && (ae[1]&63)==2;
+    #assert gt[8]==0 && ss[8]==6 && gt[9]==1 && ss[9]==14;
+    // Last entry: eid=511, off=56, cnt=8
+    #assert (ae[20]>>20)==511 && ((ae[20]>>6)&16383)==56 && (ae[20]&63)==8;
+}
+
 #test "q4_argmax_conf_s1/s2 and q4_topk64_s1/s2 + sparse penalty restore + q4_mtp_commit_state" {
     v_len:=500;
     lg:[500]f32 = ---;
@@ -14547,9 +14621,10 @@ q4_gdn_wy_apply64_mma :: (item:int,n_k_heads:int,n_v_heads:int,n_chunks:int,conv
 // Zero-barrier, zero-SMEM, chunk-invariant warp-synchronous GDN prefill scan (`256` CTAs x `128` threads = `1,024` warps, `4` `jv`-cols/warp!).
 // Exact per-token `q4_bf16_round_f32` recurrence (`max_abs_diff == 0` across arbitrary prefix-cache chunk splits!).
 // Launch groups = n_v_heads * 8 (`256`), threads = 128.
-q4_gdn_scan_warp4 :: (item:int,n_k_heads:int,n_v_heads:int,n_tokens:int,conv_stride:int,ba_stride:int,alpha_off:int,has_split_alpha:int,use_bf16:int,conv_buf:[]f32,ba_buf:[]f32,alpha_buf:[]f32,ssm_a:[]f32,ssm_dt_bias:[]f32,state_bf16:[]u16,state_f32:[]f32,raw_ho_out:[]f32) #export_c #effects(all) {
+q4_gdn_scan_warp4 :: (item:int,n_k_heads:int,n_v_heads:int,n_tokens:int,conv_stride:int,ba_stride:int,alpha_off:int,has_split_alpha:int,use_bf16:int,save_rank1:int,rank1_layer_off:int,conv_buf:[]f32,ba_buf:[]f32,alpha_buf:[]f32,ssm_a:[]f32,ssm_dt_bias:[]f32,state_bf16:[]u16,state_f32:[]f32,rank1_log:[]f32,raw_ho_out:[]f32) #export_c #effects(all) {
     hv:=item>>3;
-    jv_cta:=(item&7)*16;
+    jv_tile:=item&7;
+    jv_cta:=jv_tile*16;
     hk:=hv%n_k_heads;
     key_dim:=n_k_heads*128;
     val_dim:=n_v_heads*128;
@@ -14610,6 +14685,23 @@ q4_gdn_scan_warp4 :: (item:int,n_k_heads:int,n_v_heads:int,n_tokens:int,conv_str
             dv2:=(conv_buf[vb+2]-sk2)*b_val;
             dv3:=(conv_buf[vb+3]-sk3)*b_val;
 
+            if save_rank1!=0 && t>=1 {
+                rec_base:=rank1_layer_off+(t-1)*8224;
+                if jv_tile==0 && warp==0 {
+                    if lane==0 {rank1_log[rec_base+hv]=dec;}
+                    rank1_log[rec_base+32+hv*128+ik0+0]=k0;
+                    rank1_log[rec_base+32+hv*128+ik0+1]=k1;
+                    rank1_log[rec_base+32+hv*128+ik0+2]=k2;
+                    rank1_log[rec_base+32+hv*128+ik0+3]=k3;
+                }
+                if lane==0 {
+                    rank1_log[rec_base+4128+hv*128+jv0+0]=dv0;
+                    rank1_log[rec_base+4128+hv*128+jv0+1]=dv1;
+                    rank1_log[rec_base+4128+hv*128+jv0+2]=dv2;
+                    rank1_log[rec_base+4128+hv*128+jv0+3]=dv3;
+                }
+            }
+
             s00+=dv0*k0;s01+=dv1*k0;s02+=dv2*k0;s03+=dv3*k0;
             s10+=dv0*k1;s11+=dv1*k1;s12+=dv2*k1;s13+=dv3*k1;
             s20+=dv0*k2;s21+=dv1*k2;s22+=dv2*k2;s23+=dv3*k2;
@@ -14626,26 +14718,45 @@ q4_gdn_scan_warp4 :: (item:int,n_k_heads:int,n_v_heads:int,n_tokens:int,conv_str
                 s20=q4_bf16_round_f32(s20);s21=q4_bf16_round_f32(s21);s22=q4_bf16_round_f32(s22);s23=q4_bf16_round_f32(s23);
                 s30=q4_bf16_round_f32(s30);s31=q4_bf16_round_f32(s31);s32=q4_bf16_round_f32(s32);s33=q4_bf16_round_f32(s33);
             }
+            if save_rank1!=0 && t==0 {
+                if use_bf16!=0 {
+                    state_bf16[sb+0*128+0]=q4_f32_to_bf16(s00);state_bf16[sb+0*128+1]=q4_f32_to_bf16(s01);
+                    state_bf16[sb+0*128+2]=q4_f32_to_bf16(s02);state_bf16[sb+0*128+3]=q4_f32_to_bf16(s03);
+                    state_bf16[sb+1*128+0]=q4_f32_to_bf16(s10);state_bf16[sb+1*128+1]=q4_f32_to_bf16(s11);
+                    state_bf16[sb+1*128+2]=q4_f32_to_bf16(s12);state_bf16[sb+1*128+3]=q4_f32_to_bf16(s13);
+                    state_bf16[sb+2*128+0]=q4_f32_to_bf16(s20);state_bf16[sb+2*128+1]=q4_f32_to_bf16(s21);
+                    state_bf16[sb+2*128+2]=q4_f32_to_bf16(s22);state_bf16[sb+2*128+3]=q4_f32_to_bf16(s23);
+                    state_bf16[sb+3*128+0]=q4_f32_to_bf16(s30);state_bf16[sb+3*128+1]=q4_f32_to_bf16(s31);
+                    state_bf16[sb+3*128+2]=q4_f32_to_bf16(s32);state_bf16[sb+3*128+3]=q4_f32_to_bf16(s33);
+                } else {
+                    state_f32[sb+0*128+0]=s00;state_f32[sb+0*128+1]=s01;state_f32[sb+0*128+2]=s02;state_f32[sb+0*128+3]=s03;
+                    state_f32[sb+1*128+0]=s10;state_f32[sb+1*128+1]=s11;state_f32[sb+1*128+2]=s12;state_f32[sb+1*128+3]=s13;
+                    state_f32[sb+2*128+0]=s20;state_f32[sb+2*128+1]=s21;state_f32[sb+2*128+2]=s22;state_f32[sb+2*128+3]=s23;
+                    state_f32[sb+3*128+0]=s30;state_f32[sb+3*128+1]=s31;state_f32[sb+3*128+2]=s32;state_f32[sb+3*128+3]=s33;
+                }
+            }
             if lane==0 {
                 ob:=t*val_dim+hv*128+jv0;
                 raw_ho_out[ob+0]=o0;raw_ho_out[ob+1]=o1;raw_ho_out[ob+2]=o2;raw_ho_out[ob+3]=o3;
             }
         }
 
-        if use_bf16!=0 {
-            state_bf16[sb+0*128+0]=q4_f32_to_bf16(s00);state_bf16[sb+0*128+1]=q4_f32_to_bf16(s01);
-            state_bf16[sb+0*128+2]=q4_f32_to_bf16(s02);state_bf16[sb+0*128+3]=q4_f32_to_bf16(s03);
-            state_bf16[sb+1*128+0]=q4_f32_to_bf16(s10);state_bf16[sb+1*128+1]=q4_f32_to_bf16(s11);
-            state_bf16[sb+1*128+2]=q4_f32_to_bf16(s12);state_bf16[sb+1*128+3]=q4_f32_to_bf16(s13);
-            state_bf16[sb+2*128+0]=q4_f32_to_bf16(s20);state_bf16[sb+2*128+1]=q4_f32_to_bf16(s21);
-            state_bf16[sb+2*128+2]=q4_f32_to_bf16(s22);state_bf16[sb+2*128+3]=q4_f32_to_bf16(s23);
-            state_bf16[sb+3*128+0]=q4_f32_to_bf16(s30);state_bf16[sb+3*128+1]=q4_f32_to_bf16(s31);
-            state_bf16[sb+3*128+2]=q4_f32_to_bf16(s32);state_bf16[sb+3*128+3]=q4_f32_to_bf16(s33);
-        } else {
-            state_f32[sb+0*128+0]=s00;state_f32[sb+0*128+1]=s01;state_f32[sb+0*128+2]=s02;state_f32[sb+0*128+3]=s03;
-            state_f32[sb+1*128+0]=s10;state_f32[sb+1*128+1]=s11;state_f32[sb+1*128+2]=s12;state_f32[sb+1*128+3]=s13;
-            state_f32[sb+2*128+0]=s20;state_f32[sb+2*128+1]=s21;state_f32[sb+2*128+2]=s22;state_f32[sb+2*128+3]=s23;
-            state_f32[sb+3*128+0]=s30;state_f32[sb+3*128+1]=s31;state_f32[sb+3*128+2]=s32;state_f32[sb+3*128+3]=s33;
+        if save_rank1==0 {
+            if use_bf16!=0 {
+                state_bf16[sb+0*128+0]=q4_f32_to_bf16(s00);state_bf16[sb+0*128+1]=q4_f32_to_bf16(s01);
+                state_bf16[sb+0*128+2]=q4_f32_to_bf16(s02);state_bf16[sb+0*128+3]=q4_f32_to_bf16(s03);
+                state_bf16[sb+1*128+0]=q4_f32_to_bf16(s10);state_bf16[sb+1*128+1]=q4_f32_to_bf16(s11);
+                state_bf16[sb+1*128+2]=q4_f32_to_bf16(s12);state_bf16[sb+1*128+3]=q4_f32_to_bf16(s13);
+                state_bf16[sb+2*128+0]=q4_f32_to_bf16(s20);state_bf16[sb+2*128+1]=q4_f32_to_bf16(s21);
+                state_bf16[sb+2*128+2]=q4_f32_to_bf16(s22);state_bf16[sb+2*128+3]=q4_f32_to_bf16(s23);
+                state_bf16[sb+3*128+0]=q4_f32_to_bf16(s30);state_bf16[sb+3*128+1]=q4_f32_to_bf16(s31);
+                state_bf16[sb+3*128+2]=q4_f32_to_bf16(s32);state_bf16[sb+3*128+3]=q4_f32_to_bf16(s33);
+            } else {
+                state_f32[sb+0*128+0]=s00;state_f32[sb+0*128+1]=s01;state_f32[sb+0*128+2]=s02;state_f32[sb+0*128+3]=s03;
+                state_f32[sb+1*128+0]=s10;state_f32[sb+1*128+1]=s11;state_f32[sb+1*128+2]=s12;state_f32[sb+1*128+3]=s13;
+                state_f32[sb+2*128+0]=s20;state_f32[sb+2*128+1]=s21;state_f32[sb+2*128+2]=s22;state_f32[sb+2*128+3]=s23;
+                state_f32[sb+3*128+0]=s30;state_f32[sb+3*128+1]=s31;state_f32[sb+3*128+2]=s32;state_f32[sb+3*128+3]=s33;
+            }
         }
     }
 }

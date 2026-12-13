@@ -935,7 +935,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc)        model_gguf    = argv[++i];
         else if (strcmp(argv[i], "--kernels") == 0 && i + 1 < argc) kernel_path   = argv[++i];
         else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc)     mtp_path      = argv[++i];
-        else if (strcmp(argv[i], "--dflash") == 0 && i + 1 < argc)  dflash_dir    = argv[++i];
+        else if ((strcmp(argv[i], "--dflash") == 0 || strcmp(argv[i], "--dflash2") == 0) && i + 1 < argc) dflash_dir = argv[++i];
         else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc)    mode          = argv[++i];
         else if (strcmp(argv[i], "--prompts") == 0 && i + 1 < argc) n_prompts     = atoi(argv[++i]);
         else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) max_tokens = atoi(argv[++i]);

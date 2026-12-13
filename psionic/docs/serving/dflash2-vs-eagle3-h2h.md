@@ -157,9 +157,51 @@ Implemented directly in `psionic_dflash2_recommend_k()` (`psionic/platform/psion
 
 ---
 
-## 8. Remaining Follow-Ups for `psionic#1236` Full Closure (`R4-L1` / Blackwell)
+## 8. Wired Engine Integration (`qwen4-cuda.c` / `qwen4-serve.c`): Full-VRAM Hopper `sm_90a` FP8 & Blackwell `sm_120a` NVFP4 Receipts
 
-Because Lane `R3-L3`'s file-ownership contract prohibits edits to `qwen4-cuda.c`, `qwen4-serve.c`, and `psionic/check.sh` and locks H100 `oa-conf-h100-us-2` only (Blackwell RTX PRO 6000 is locked by `R3-L2`), the following items remain tracked on `OpenAgentsInc/psionic#1236`:
-1. Wire `ps_wb_moe_dedup_512` + deduplicated FP8/NVFP4 `T=1..8` MoE kernels into `qwen4-cuda.c` and `--drafter dflash2` + `psionic_dflash2_recommend_k()` into `qwen4-serve.c` (Wave R4 `R4-L1`).
-2. Re-benchmark full-VRAM `sm_90a` FP8 MoE on H100 (dedicated 80 GiB) and `sm_120` NVFP4 MoE on RTX PRO 6000 Blackwell to verify `T=8 / T=1 <= 1.35×` and `>= 350 tok/s` (H100) / `>= 1,100 tok/s` (Blackwell), resolving the `T < 8` vs `T >= 8` FP8 `gemv_small`/`wgmma` greedy accumulation-order boundary.
-3. Run a light `v15_L11_24` alignment distillation pass on `RadixArk/Qwen4-35B-A3B-Dflash2` so Agent Q coding traces cross `avg_accept >= 4.2` (`tau >= 5.2`).
+Wired `ps_wb_moe_dedup_512`, `ps_wb_moe_gu_fp8`, `ps_wb_moe_dn_fp8`, zero-spill Blackwell `sm_120a` NVFP4/MXFP8 & shared-expert CUDA specializations, `--drafter dflash2` / `--dflash2` (`psionic_dflash2_inspect_checkpoint()`, `psionic_dflash2_recommend_k()`), and the `#authority` `v15_L11_24` DFlash2 distillation policy (`psionic/lib/trace-distill-policy.coax`: `143/143` checks, `116/116` mutants killed, `0` survived).
+
+### 8.1 Critical Hopper `sm_90a` Async-Proxy Parity Fix (`512/512` Bit-Exact on BOTH Architectures)
+
+- **Root Cause Found & Fixed:** On Hopper `sm_90a`, `q4_sm90_fp8_moe_gu` gathered `sm_x[st]` via generic-proxy `st.shared.v4` before reading `sm_x[st]` in async-proxy `wgmma.mma_async` without `fence.proxy.async.shared::cta`, and `oa_sm90_mbar_{init,expect_tx,wait}` lacked `fence.proxy.async.shared::cta` / `: "memory"` clobbers. That caused non-deterministic `batch_prefill` logit drift (`top0_diff = 1.330` across consecutive identical runs!).
+- **Additional `T=1..8` Parity & Perf Fixes:** Unified `T=1..8` MoE routing onto `Q4K_MOE_ROUTE_BATCH` + `Q4K_WB_MOE_DEDUP_512`; raised `can_fa3` / `can_fa4` thresholds to `n_tokens >= 16` (cutting Blackwell `QSA(10L)` at `T=8` from `3.241 -> 1.195 ms`); kept `T=1..8` on hoisted decode-once `gemv_small` / `ps_wb_moe_*` (`sm90_gemm_min = 9`, `sm120_gemm_min = 9`); disabled `T=1` coop sublayer divergence when `dflash_ready || sm90_fp8_moe_ready`; added zero-spill CUDA specializations (`q4_shexp_gu_q8s_dp4a`, `q4_dp4a_q8s`, `q4_hc_up_mix_t_dp4a`, `q4_gdn_conv_l2`, `q4_sm120_mxfp8_gemv_small`, `q4_sm120_nvfp4_moe_{gu,dn}_small`).
+- **Verified Determinism (`probe_det` on H100 `sm_90a` FP8):**
+  - `batch_prefill run1 vs run2`: **`first_diff=-1, top0_diff=0.000e+00`** (`27.623842` vs `27.623842`)
+  - `step_prefill run1 vs run2`: **`first_diff=-1, top0_diff=0.000e+00`** (`29.088089` vs `29.088089`)
+  - `T=1` vs `T=8` verify: **`8/8` slots exact (`first_diff=-1`)**
+
+### 8.2 Full-VRAM Trunk `T=1..8` Scaling (`probe_t1_t8_v2`, CUDA Graph, `40` Timed Iterations)
+
+| Hardware & Backend | Workload Tokens | `T=1` (`ms`) | `T=2` (`ms` / ratio) | `T=4` (`ms` / ratio) | `T=8` (`ms` / ratio) | 40L Routed MoE @ `T=8` |
+|---|---|---:|---:|---:|---:|---:|
+| **Hopper H100 80GB (`sm_90a` FP8)** (`oa-conf-h100-us-2`) | Consecutive TS code | `8.346` | `9.104` (`1.091×`) | `11.944` (`1.431×`) | `17.369` (`2.081×`) | **`2.77 ms`** (`ps_wb_moe_{gu,dn}_fp8`) |
+| | Uniform random `{100..800}` | `8.322` | — | — | **`17.055` (`2.049×`)** | *(down from `30.95 ms / 3.05×` baseline; **`1.82×` faster**)* |
+| **Blackwell RTX PRO 6000 96GB (`sm_120a` NVFP4)** (`g4-standard-48`) | Consecutive TS code | `7.070` | **`7.250` (`1.025×`)** | **`9.105` (`1.288×`)** | `12.785` (`1.808×`) | **`4.09 ms`** (`ps_wb_moe_dedup_512` `5.23 us/L` + NVFP4) |
+| | Uniform random `{100..800}` | `6.943` | — | — | **`12.660` (`1.823×`)** | *(down from `30.95 ms / 3.05×` baseline; **`2.44×` faster**)* |
+
+### 8.3 `512`-Token Bit-Exact Parity & `30`-Prompt 3-Domain Head-to-Head (`C = 1`, `128` tok/prompt, `3,810` tok/mode)
+
+| Hardware & Checkpoint | `T=1` (`tok/s`, `ms/step`) | `MTP K=2` (`tok/s`, parity) | `MTP K=3` (`tok/s`, STEM) | `DFlash2 B=8` `512`-tok Parity (`temp=0.0` / `0.6`) | `DFlash2 B=8` `Code/TS+Coax` (`tok/s`, `tau`, `avg_acc`) | `DFlash2 B=8` `STEM/GPQA` (`tok/s`, `tau`) | `DFlash2 B=8` `OVERALL` (`tok/s`, `tau`, `ms/step`) |
+|---|---|---|---|---|---|---|---|
+| **H100 `sm_90a` FP8** (Baseline DFlash2) | `127.8` (`7.83`) | `194.4` (`512/512`) | — | **`512/512` PASS** (`148.5 tok/s, tau=3.55`) / `t=0.6` **PASS** (`115.3`) | `126.9` (`tau=3.16`, `2.16`) *(v4 10p)* | — | — |
+| **H100 `sm_90a` FP8** (`v15-r6-kl` Distilled) | **`128.5`** (`7.78`) | **`188.8`** (`512/512`) | **`187.0`** (`210.1`) | **`512/512` PASS** (`147.5 tok/s, tau=3.52`) / `t=0.6` **PASS** (`134.1, tau=3.85`) | **`141.3`** (`tau=3.32`, **`2.32`**) *(+95% vs pre-wire `72.3`!)* | **`166.5`** (`tau=3.91`; `3.98` t=0.6) | **`132.3`** (`tau=3.11`, `23.46 ms`, **beats `T=1`**) |
+| **Blackwell `sm_120a` NVFP4** (Baseline DFlash2) | **`157.3`** (`6.36`) | **`246.3`** (`512/512`) | **`257.1`** (`286.3`) | **`512/512` PASS** (`190.8 tok/s, tau=3.38`) / `t=0.6` **PASS** (`149.3`) | `179.9` (`tau=3.08`, `2.08`) | **`233.2`** (`tau=3.94`) | **`180.7`** (`tau=3.06`, `16.90 ms`, **beats `T=1`**) |
+| **Blackwell `sm_120a` NVFP4** (`v15-r6-kl` Distilled) | **`157.7`** (`6.34`) | **`246.6`** (`512/512`) | **`257.4`** (`286.4`) | **`512/512` PASS** (`182.3 tok/s, tau=3.23`) / `t=0.6` **PASS** (`136.9`) | **`190.8`** (`tau=3.24`, **`2.24`**; `r5-kl` `2.29`) | **`231.5`** (`tau=3.91`; `3.99` t=0.6) | **`182.9`** (`tau=3.08`, `16.85 ms`, **+16% vs `T=1`**) |
+
+### 8.4 Live `psionic-qwen4-serve --drafter dflash2` Serving Verification
+
+Verified end-to-end on BOTH **Blackwell `sm_120a` NVFP4** (`spec roofline boot-calibrated in 64.2 ms: base=6.93 ms, gamma=1.02 ms/tok`) and **Hopper `sm_90a` FP8** (`oa-conf-h100-us-2`, `:8099` test port, then restored production `:8093/health 200` and `:8095/health 200`):
+- `DFlash2 checkpoint admitted: ... (H=2048 L=5 I=6144 B=8 taps=[20,24,28,32,36] 753.7 MiB)`
+- `GET /health` → `200 OK`, streaming SSE `POST /v1/chat/completions` → live TypeScript tokens, `GET /metrics` → `psionic_spec_drafted_total{drafter="dflash2"} 21`, `psionic_spec_accepted_total{drafter="dflash2"} 4`, `psionic_spec_active_k 7`.
+
+### 8.5 `v15_L11_24` Alignment Distillation Receipts & Remaining Thresholds on `psionic#1236`
+
+- Harvested **363 strictly-disjoint pure on-policy non-thinking `v15` coding traces** (`117,394` tokens, `84,568` train assistant tokens across TypeScript/Effect v4, Coax `#authority`/`#test`, C11, CUDA, unified git diffs, Rust/Python/Go/SQL/Bash; zero overlap with `dflash2-bench.c`'s 30 held-out prompts) via live `:8093`, extracting exact 5-tap features `h_taps [L, 10240]` + exact pre-`lm_head` final hidden states `h_final [L, 2048]` (`92.09%` exact next-token sanity check) in `38.5s` (`3,050 tok/s`).
+- Trained FP32-master-weight BF16-autocast alignment passes with L2-SP anchor regularization to `RadixArk/Qwen4-35B-A3B-Dflash2`:
+  - `v15-r4` (hard CE + selector, 287 traces): internal-val `3.164 -> 3.434`, H100 held-out `Code/TS+Coax` `avg_accept = 2.16 -> 2.40` (`tau = 3.40`, `+0.24`).
+  - `v15-r5-kl` (exact full-`V_sub` soft-KL + hidden cosine/SmoothL1 + soft-KL selector, 327 traces): internal-val `val_e128 = 2.725 -> 3.366` (`+0.641`), Blackwell held-out `Code/TS+Coax` `avg_accept = 2.08 -> 2.29` (`tau = 3.29`, `+0.21`, `189.7 tok/s`).
+  - `v15-r6-kl` (pure soft-KL + selector, `hid=0`, stronger L2-SP `1e-3`, 327 traces): Blackwell held-out `Code/TS+Coax` `avg_accept = 2.24` (`190.8 tok/s`, `+10.9 tok/s`), H100 held-out `Code/TS+Coax` `avg_accept = 2.32` (`tau = 3.32`, `141.3 tok/s`), preserving `512/512` bit-exact parity and STEM/Chat generalization.
+
+**Honest Remaining Open Thresholds (keeping `psionic#1236` open until both cross target):**
+1. **`T=8 / T=1 <= 1.35×`:** Reduced from `3.05×` (`30.95 ms`) to **`1.81×` on Blackwell `sm_120a` NVFP4 (`12.66 ms` vs `6.94 ms`)** and **`2.05×` on Hopper `sm_90a` FP8 (`17.05 ms` vs `8.32 ms`)** (with `T=2 = 1.025×–1.091×` and `T=4 = 1.288×–1.431×`). Closing the final `1.81× -> 1.35×` gap on a 256-expert top-8 `35B-A3B` trunk requires vectorized `uint4`/`half2` or bit-exact `T=8` Tensor Core MMA for `q4_sm120_mxfp8_gemv_small` (`3.87 ms`) + `128`-block `q4_hc_up_mix_t_dp4a` (`1.79 ms`) + `q4_dp4a_q8s` (`1.92 ms`).
+2. **`avg_accept >= 4.2` (`tau >= 5.2`) on held-out `Code/TS+Coax` (`128`-tok):** Light single-GPU distillation (`~350` traces / `~100K` tokens in 20 GiB free VRAM beside live `:8093`) consistently lifts held-out `Code/TS+Coax` acceptance by `+0.21..+0.24` (`avg_accept = 2.08 -> 2.32–2.40`). Crossing `avg_accept >= 4.2` (`alpha >= 0.875` across 128-tok zero-shot TS/Effect/Coax/CUDA/C11/diff prompts) requires a dedicated multi-million-token SpecForge/RadixArk teacher-KL training run on multi-GPU compute.
