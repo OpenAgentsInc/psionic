@@ -259,6 +259,7 @@ struct TpuPromMetrics {
     std::atomic<int64_t> zdr_zeroings_total{0};
     std::atomic<int64_t> aborted_requests_total{0};
     std::atomic<int64_t> hbm_used_bytes_snap{0};
+    std::atomic<int64_t> hbm_limit_bytes_snap{0};
     std::atomic<int64_t> prefill_chunk_tokens{64};
     std::atomic<int64_t> spec_drafted_total{0};
     std::atomic<int64_t> spec_accepted_total{0};
@@ -267,6 +268,11 @@ struct TpuPromMetrics {
     std::atomic<int64_t> spec_rounds_tool{0};
     std::atomic<int64_t> supervisor_mode_code{0}; /* 0=SERVE_PRIMARY, 1=SERVE_SPILLOVER, 2=TRAIN_PRIMARY, 3=TRAIN_BACKFILL */
     std::atomic<int64_t> supervisor_flips_total{0};
+    std::atomic<int64_t> v2_train_steps_total{0};
+    std::atomic<int64_t> v2_train_steps_skipped_nonfinite{0};
+    std::atomic<int64_t> v2_promotions_total{0};
+    std::atomic<int64_t> v2_last_step_us{0};
+    std::atomic<int64_t> v2_last_loss_milli{0};
 
     TpuPromMetrics() {
         for (int i = 0; i < 4; i++) req_total[i].store(0, std::memory_order_relaxed);
@@ -472,7 +478,19 @@ struct TpuPromMetrics {
                  "psionic_tpu_supervisor_mode{state=\"TRAIN_BACKFILL\"} %d\n"
                  "# HELP psionic_tpu_mode_flips_total Total dual-mode Cloud TPU supervisor state transitions.\n"
                  "# TYPE psionic_tpu_mode_flips_total counter\n"
-                 "psionic_tpu_mode_flips_total %" PRId64 "\n",
+                 "psionic_tpu_mode_flips_total %" PRId64 "\n"
+                 "# HELP psionic_tpu_v2_train_steps_total Total V2 zero-flip co-resident background LoRA training micro-steps completed.\n"
+                 "# TYPE psionic_tpu_v2_train_steps_total counter\n"
+                 "psionic_tpu_v2_train_steps_total %" PRId64 "\n"
+                 "# HELP psionic_tpu_v2_promotions_total Total Quarantine-Gated atomic staging-to-live LoRA promotions.\n"
+                 "# TYPE psionic_tpu_v2_promotions_total counter\n"
+                 "psionic_tpu_v2_promotions_total %" PRId64 "\n"
+                 "# HELP psionic_tpu_v2_last_step_ms Duration of the most recent V2 co-resident training micro-step in milliseconds.\n"
+                 "# TYPE psionic_tpu_v2_last_step_ms gauge\n"
+                 "psionic_tpu_v2_last_step_ms %.3f\n"
+                 "# HELP psionic_tpu_v2_last_loss Cross-entropy loss of the most recent V2 co-resident training micro-step.\n"
+                 "# TYPE psionic_tpu_v2_last_loss gauge\n"
+                 "psionic_tpu_v2_last_loss %.4f\n",
                  prefix_toks_g1.load(std::memory_order_relaxed),
                  prefix_toks_g2.load(std::memory_order_relaxed),
                  prefix_toks_miss.load(std::memory_order_relaxed),
@@ -492,7 +510,11 @@ struct TpuPromMetrics {
                  smode == 1 ? 1 : 0,
                  smode == 2 ? 1 : 0,
                  smode == 3 ? 1 : 0,
-                 supervisor_flips_total.load(std::memory_order_relaxed));
+                 supervisor_flips_total.load(std::memory_order_relaxed),
+                 v2_train_steps_total.load(std::memory_order_relaxed),
+                 v2_promotions_total.load(std::memory_order_relaxed),
+                 (double)v2_last_step_us.load(std::memory_order_relaxed) * 1e-3,
+                 (double)v2_last_loss_milli.load(std::memory_order_relaxed) * 1e-3);
         out += tail;
         return out;
     }
@@ -1345,6 +1367,14 @@ struct ServeCliConfig {
     std::string spec_mode = "auto"; /* IE-19: auto | mtp | ngram | off */
     int spec_max_slots = 4;         /* Max concurrent decode batch B eligible for speculation (0..4) */
     int spec_k = 2;                 /* Default MTP draft horizon K (1..3; N-gram/tool uses up to 3 at B=1) */
+    bool enable_v2_interleave = false; /* IE-20: V2 single-process zero-flip co-resident SERVE+TRAIN */
+    int v2_train_seq_len = 32;         /* Micro-step sequence length T (4..128) */
+    int64_t v2_cooldown_ms = 250;      /* Idle cooldown after most recent serve turn (ms) */
+    int64_t v2_hbm_floor_mb = 1024;    /* Free HBM safety floor per chip (MiB) */
+    double v2_lr = 1e-4;               /* Surgical L11-L24 AdamW learning rate */
+    std::string v2_train_data;         /* Optional text/JSONL training corpus path */
+    std::string v2_checkpoint_dir;     /* Optional async background resume_state.bin dir */
+    int v2_checkpoint_every = 25;      /* Async checkpoint flush interval in steps */
     bool verify_parity = false;
     bool run_bench = false;
     int bench_decode_steps = 64;
@@ -1546,6 +1576,25 @@ struct Qwen4TpuEngine {
     PtReplicatedBuffer spec_gc{};      /* [LG, spec_slots*4, GH, CD] f32 */
     PtReplicatedBuffer spec_gs{};      /* [LG, spec_slots*4, HV, GD, GD] f32 */
     PtReplicatedBuffer spec_h{};       /* [spec_slots*4, H, D] bf16 */
+
+    /* IE-20: V2 Single-Process Zero-Flip Co-Resident L11-L24 LoRA Training State */
+    bool v2_ready = false;
+    int v2_train_seq_len = 32;
+    int v2_staging_slot = -1;
+    int v2_active_promoted_slot = 0;
+    int64_t v2_n_params = 0;
+    coax_t_TpuV2InterleaveCfg v2_policy_cfg{};
+    PtExecutable exe_v2_train_step = nullptr;
+    PtExecutable exe_v2_promote_slot = nullptr;
+    PtReplicatedBuffer v2_theta_f32{};
+    PtReplicatedBuffer v2_adam_m{};
+    PtReplicatedBuffer v2_adam_v{};
+    std::vector<std::vector<int32_t>> v2_train_batches;
+    uint64_t v2_step_num = 0;
+    double v2_last_loss = 0.0;
+    double v2_last_grad_norm = 0.0;
+    double v2_last_step_ms = 0.0;
+    std::thread v2_ckpt_thr;
 
     /* Pre-allocated host scratch for zero-malloc decode_step_batch() & verify_step_batch() */
     std::vector<uint16_t> dec_x_scratch;
@@ -2812,6 +2861,53 @@ struct Qwen4TpuEngine {
             }
         }
 
+        /* 5d. IE-20: Compile V2 zero-flip co-resident L11-L24 LoRA train-step & atomic promote executables */
+        if (cli.enable_v2_interleave) {
+            if (cfg.lora_bank_k < 2) {
+                fprintf(stderr, "[q4-serve] --enable-v2-interleave requires --lora-bank-k >= 2\n");
+                return false;
+            }
+            v2_train_seq_len = std::max(4, std::min(128, cli.v2_train_seq_len));
+            v2_staging_slot = (int)cfg.lora_bank_k - 1;
+            v2_active_promoted_slot = 0;
+            v2_policy_cfg = tpu_v2_interleave_default_cfg();
+            v2_policy_cfg.cooldown_ms = cli.v2_cooldown_ms;
+            v2_policy_cfg.hbm_safety_floor = cli.v2_hbm_floor_mb * 1048576LL;
+            v2_policy_cfg.lora_bank_k = cfg.lora_bank_k;
+            v2_policy_cfg.staging_lora_slot = v2_staging_slot;
+            if (!tpu_v2_interleave_cfg_valid(v2_policy_cfg)) {
+                fprintf(stderr, "[q4-serve] Invalid V2 interleave policy config (cooldown=%lld floor_mb=%lld k=%lld staging=%d)\n",
+                        (long long)v2_policy_cfg.cooldown_ms, (long long)cli.v2_hbm_floor_mb,
+                        (long long)cfg.lora_bank_k, v2_staging_slot);
+                return false;
+            }
+            v2_n_params = tpu_q4_v2_train_param_count(cfg);
+            if (v2_n_params <= 0) {
+                fprintf(stderr, "[q4-serve] Invalid V2 L11-L24 train param count\n");
+                return false;
+            }
+            char t_tr[64];
+            snprintf(t_tr, sizeof(t_tr), "q4s_v2_lora_train_t%d", v2_train_seq_len);
+            coax_t_TpuEmitResult e_tr = tpu_q4_emit_v2_lora_train_step_module(mv, cfg, v2_train_seq_len);
+            if (e_tr.status != COAX_TpuEmitStatus_ok || e_tr.written <= 0) {
+                fprintf(stderr, "[q4-serve] V2 train-step MLIR emit failed (status=%d)\n", (int)e_tr.status);
+                return false;
+            }
+            std::string m_tr((const char *)mbuf.data(), (size_t)e_tr.written);
+            if (!compile_cached(t_tr, m_tr, &exe_v2_train_step)) return false;
+
+            coax_t_TpuEmitResult e_pr = tpu_q4_emit_v2_promote_slot_module(mv, cfg);
+            if (e_pr.status != COAX_TpuEmitStatus_ok || e_pr.written <= 0) {
+                fprintf(stderr, "[q4-serve] V2 promote-slot MLIR emit failed (status=%d)\n", (int)e_pr.status);
+                return false;
+            }
+            std::string m_pr((const char *)mbuf.data(), (size_t)e_pr.written);
+            if (!compile_cached("q4s_v2_promote_slot", m_pr, &exe_v2_promote_slot)) return false;
+            fprintf(stderr, "[q4-serve] Compiled IE-20 V2 co-resident executables (T=%d, L11-L24 params=%lld/chip, staging_slot=%d, cooldown=%lldms, hbm_floor=%lldMiB)\n",
+                    v2_train_seq_len, (long long)v2_n_params, v2_staging_slot,
+                    (long long)v2_policy_cfg.cooldown_ms, (long long)cli.v2_hbm_floor_mb);
+        }
+
         /* 6. Upload all stacked weights + fuse PEFT LoRA */
         double tu0 = now_sec();
         const int L = 40, LG = 30, LQ = 10;
@@ -3238,9 +3334,10 @@ struct Qwen4TpuEngine {
         /* 7c. Initialize Dynamic Per-Slot LoRA Cartridge Bank in HBM */
         if (cfg.lora_bank_k > 0) {
             init_lora_bank_host_storage();
+            int max_live_slot = (cli.enable_v2_interleave && v2_staging_slot > 0) ? v2_staging_slot : (int)cfg.lora_bank_k;
             int next_slot = 1;
             for (const auto &kv : cli.lora_cartridges) {
-                if (next_slot >= (int)cfg.lora_bank_k) break;
+                if (next_slot >= max_live_slot) break;
                 std::string cerr;
                 if (!register_lora_cartridge(next_slot, kv.first, kv.second, -1.0, cerr, false)) {
                     fprintf(stderr, "[q4-serve] Failed preloading --lora-cartridge %s=%s: %s\n",
@@ -3252,6 +3349,12 @@ struct Qwen4TpuEngine {
                         lora_bank_slots[(size_t)next_slot].path.c_str(),
                         lora_bank_slots[(size_t)next_slot].pairs, lora_bank_slots[(size_t)next_slot].rank);
                 next_slot++;
+            }
+            if (cli.enable_v2_interleave && v2_staging_slot > 0) {
+                if (!init_v2_interleave_buffers_and_data()) {
+                    fprintf(stderr, "[q4-serve] Failed initializing IE-20 V2 co-resident LoRA AdamW buffers: %s\n", pt_log());
+                    return false;
+                }
             }
             if (!upload_lora_bank_buffers()) {
                 fprintf(stderr, "[q4-serve] Failed uploading LoRA cartridge bank to TPU HBM: %s\n", pt_log());
@@ -4215,7 +4318,318 @@ struct Qwen4TpuEngine {
                                     K, temperature, top_p, top_k, rng);
     }
 
+    /* IE-20: Initialize co-resident L11-L24 surgical LoRA FP32 master + AdamW state & training micro-batches */
+    bool init_v2_interleave_buffers_and_data() {
+        if (!cli.enable_v2_interleave || v2_n_params <= 0 || v2_staging_slot <= 0) return true;
+        const int LG = 30, LQ = 10, D = (int)cfg.n_embd, LRK = (int)cfg.lora_rank;
+        const int NG = 10, G_ST = 9, NQ = 4, Q_ST = 2;
+        const bool use_tp = cfg.tp_attn && exec_devs > 1;
+        const int R_ATTN = use_tp ? (int)exec_devs : 1;
+        const int HK_loc = (int)cfg.gdn_k_heads / R_ATTN, HV_loc = (int)cfg.gdn_v_heads / R_ATTN;
+        const int GD = (int)cfg.gdn_head_dim, AD = (int)cfg.qsa_head_dim;
+        const int VD_loc = HV_loc * GD, CD_loc = 2 * HK_loc * GD + VD_loc;
+        const int HQ_loc = (int)cfg.qsa_heads / R_ATTN;
+        const int HKV_full = (int)cfg.qsa_kv_heads;
+        const int HKV_loc = use_tp ? ((HKV_full >= R_ATTN) ? (HKV_full / R_ATTN) : 1) : HKV_full;
+        const int QD_loc = HQ_loc * AD, KVD_loc = HKV_loc * AD;
+
+        /* Standard LoRA init: small deterministic Kaiming A, exact 0.0f B -> exact 0.0 delta at step 0! */
+        std::vector<float> h_theta((size_t)v2_n_params, 0.0f);
+        std::vector<float> h_zeros((size_t)v2_n_params, 0.0f);
+        uint64_t rng = 0x51a0c0de1240ULL;
+        auto next_small = [&](float scale) -> float {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            float u = (float)((rng >> 40) & 0xFFFFFFu) / 16777216.0f;
+            return (u * 2.0f - 1.0f) * scale;
+        };
+        auto fill_a = [&](size_t off, size_t cnt, float scale) {
+            for (size_t i = 0; i < cnt; i++) h_theta[off + i] = next_small(scale);
+        };
+        size_t off = 0;
+        const float sc_d = 1.0f / sqrtf((float)D);
+        const float sc_vd = 1.0f / sqrtf((float)VD_loc);
+        const float sc_qd = 1.0f / sqrtf((float)QD_loc);
+        size_t c0 = (size_t)NG * LRK * D;         fill_a(off, c0, sc_d);  off += c0;
+        size_t c1 = (size_t)NG * CD_loc * LRK;                            off += c1; /* B = 0 */
+        size_t c2 = (size_t)NG * LRK * VD_loc;    fill_a(off, c2, sc_vd); off += c2;
+        size_t c3 = (size_t)NG * D * LRK;                                 off += c3; /* B = 0 */
+        size_t c4 = (size_t)NQ * LRK * D;         fill_a(off, c4, sc_d);  off += c4;
+        size_t c5 = (size_t)NQ * (2 * QD_loc) * LRK;                      off += c5; /* B = 0 */
+        size_t c6 = (size_t)NQ * LRK * D;         fill_a(off, c6, sc_d);  off += c6;
+        size_t c7 = (size_t)NQ * KVD_loc * LRK;                           off += c7; /* B = 0 */
+        size_t c8 = (size_t)NQ * LRK * D;         fill_a(off, c8, sc_d);  off += c8;
+        size_t c9 = (size_t)NQ * KVD_loc * LRK;                           off += c9; /* B = 0 */
+        size_t c10 = (size_t)NQ * LRK * QD_loc;   fill_a(off, c10, sc_qd);off += c10;
+        size_t c11 = (size_t)NQ * D * LRK;                                off += c11; /* B = 0 */
+
+        /* Mirror initial staging A into host lb[staging_slot] before upload (B=0 => zero delta at step 0) */
+        const size_t ks = (size_t)v2_staging_slot;
+        size_t roff = 0;
+        auto write_repl_slot = [&](std::vector<uint16_t> &dst, int NL, int st, int M, int d1, int d2) {
+            for (int m = 0; m < M; m++) {
+                size_t base = ((ks * (size_t)NL + (size_t)(st + m)) * (size_t)d1) * (size_t)d2;
+                size_t n = (size_t)d1 * (size_t)d2;
+                for (size_t i = 0; i < n; i++) dst[base + i] = q4_f32_to_bf16(h_theta[roff + (size_t)m * n + i]);
+            }
+            roff += (size_t)M * (size_t)d1 * (size_t)d2;
+        };
+        auto write_shard_slot = [&](std::vector<std::vector<uint16_t>> &dst, int NL, int st, int M, int d1, int d2) {
+            for (int r = 0; r < R_ATTN; r++) {
+                for (int m = 0; m < M; m++) {
+                    size_t base = ((ks * (size_t)NL + (size_t)(st + m)) * (size_t)d1) * (size_t)d2;
+                    size_t n = (size_t)d1 * (size_t)d2;
+                    for (size_t i = 0; i < n; i++) dst[(size_t)r][base + i] = q4_f32_to_bf16(h_theta[roff + (size_t)m * n + i]);
+                }
+            }
+            roff += (size_t)M * (size_t)d1 * (size_t)d2;
+        };
+        write_repl_slot(h_lb_gdn_qkv_a, LG, G_ST, NG, LRK, D);
+        write_shard_slot(h_lb_gdn_qkv_b, LG, G_ST, NG, CD_loc, LRK);
+        write_shard_slot(h_lb_gdn_out_a, LG, G_ST, NG, LRK, VD_loc);
+        write_repl_slot(h_lb_gdn_out_b, LG, G_ST, NG, D, LRK);
+        write_repl_slot(h_lb_qsa_q_a,   LQ, Q_ST, NQ, LRK, D);
+        write_shard_slot(h_lb_qsa_q_b,   LQ, Q_ST, NQ, 2 * QD_loc, LRK);
+        write_repl_slot(h_lb_qsa_k_a,   LQ, Q_ST, NQ, LRK, D);
+        write_shard_slot(h_lb_qsa_k_b,   LQ, Q_ST, NQ, KVD_loc, LRK);
+        write_repl_slot(h_lb_qsa_v_a,   LQ, Q_ST, NQ, LRK, D);
+        write_shard_slot(h_lb_qsa_v_b,   LQ, Q_ST, NQ, KVD_loc, LRK);
+        write_shard_slot(h_lb_qsa_o_a,   LQ, Q_ST, NQ, LRK, QD_loc);
+        write_repl_slot(h_lb_qsa_o_b,   LQ, Q_ST, NQ, D, LRK);
+
+        int64_t dp[1] = { v2_n_params };
+        if (!upload_replicated_parallel(h_theta.data(), PJRT_Buffer_Type_F32, dp, 1, &v2_theta_f32) ||
+            !upload_replicated_parallel(h_zeros.data(), PJRT_Buffer_Type_F32, dp, 1, &v2_adam_m) ||
+            !upload_replicated_parallel(h_zeros.data(), PJRT_Buffer_Type_F32, dp, 1, &v2_adam_v)) {
+            return false;
+        }
+
+        lora_bank_slots[ks].active = true;
+        lora_bank_slots[ks].name = "lora_staging";
+        lora_bank_slots[ks].path = "v2_interleave_staging";
+        lora_bank_slots[ks].scale = 1.0;
+        lora_bank_slots[ks].pairs = 10 * 2 + 4 * 4;
+        lora_bank_slots[ks].rank = LRK;
+
+        /* Build tokenized T+1 training micro-batches (from --v2-train-data or built-in deterministic corpus) */
+        v2_train_batches.clear();
+        auto add_text_batch = [&](const std::string &txt) {
+            std::vector<int32_t> ids(4096);
+            size_t n_tok = 0;
+            if (qwen4_tokenize_segment(&tok, txt.data(), txt.size(), 0, ids.data(), ids.size(), &n_tok) != 0 || n_tok < 4u) return;
+            ids.resize(n_tok);
+            std::vector<int32_t> seq((size_t)(v2_train_seq_len + 1));
+            for (int i = 0; i <= v2_train_seq_len; i++) seq[(size_t)i] = ids[(size_t)i % n_tok];
+            v2_train_batches.push_back(std::move(seq));
+        };
+        if (!cli.v2_train_data.empty()) {
+            FILE *f = fopen(cli.v2_train_data.c_str(), "rb");
+            if (f) {
+                char lbuf[4096];
+                while (fgets(lbuf, sizeof(lbuf), f) && v2_train_batches.size() < 256) {
+                    std::string line(lbuf);
+                    if (line.size() >= 16) add_text_batch(line);
+                }
+                fclose(f);
+            }
+        }
+        if (v2_train_batches.empty()) {
+            static const char *const k_default_samples[4] = {
+                "The capital of France is Paris. Paris sits along the Seine river and is known for deterministic reasoning and precision engineering.",
+                "In Cloud TPU tensor parallelism, sharing immutable trunk weights across serving and background surgical LoRA steps eliminates mode-switch reload latency.",
+                "def binary_search(arr, target):\n    lo, hi = 0, len(arr) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if arr[mid] == target:\n            return mid\n",
+                "Zero-flip interleaving isolates training updates strictly to staging slot K_train so live serving slots experience zero logit drift prior to quarantine promotion."
+            };
+            for (int si = 0; si < 4; si++) add_text_batch(k_default_samples[si]);
+        }
+        v2_ready = (exe_v2_train_step != nullptr && exe_v2_promote_slot != nullptr && !v2_train_batches.empty());
+        fprintf(stderr, "[q4-serve] Initialized IE-20 V2 co-resident staging slot %d: %.1f MiB/chip FP32 AdamW, %zu micro-batches (T=%d), ready=%d\n",
+                v2_staging_slot, (double)(v2_n_params * 12LL) / 1048576.0, v2_train_batches.size(), v2_train_seq_len, (int)v2_ready);
+        return v2_ready;
+    }
+
+    void maybe_flush_v2_checkpoint_async() {
+        if (cli.v2_checkpoint_dir.empty() || cli.v2_checkpoint_every <= 0) return;
+        if (v2_step_num == 0 || (v2_step_num % (uint64_t)cli.v2_checkpoint_every) != 0) return;
+        if (v2_ckpt_thr.joinable()) v2_ckpt_thr.join();
+        std::shared_ptr<std::vector<float>> snap = std::make_shared<std::vector<float>>((size_t)v2_n_params);
+        if (pt_download_buffer(v2_theta_f32.dev[0], snap->data(), (size_t)v2_n_params * sizeof(float)) != PT_OK) return;
+        std::string dir = cli.v2_checkpoint_dir;
+        uint64_t step_s = v2_step_num;
+        double loss_s = v2_last_loss;
+        v2_ckpt_thr = std::thread([dir, snap, step_s, loss_s]() {
+            (void)mkdir(dir.c_str(), 0755);
+            std::string tmp = dir + "/resume_state.bin.tmp";
+            std::string dst = dir + "/resume_state.bin";
+            FILE *f = fopen(tmp.c_str(), "wb");
+            if (!f) return;
+            uint64_t hdr[4] = { 0x5632545055434b50ULL, step_s, (uint64_t)snap->size(), 0 };
+            (void)fwrite(hdr, sizeof(uint64_t), 4, f);
+            (void)fwrite(&loss_s, sizeof(double), 1, f);
+            (void)fwrite(snap->data(), sizeof(float), snap->size(), f);
+            fclose(f);
+            (void)rename(tmp.c_str(), dst.c_str());
+        });
+    }
+
+    bool run_v2_train_microstep(double &loss_out, double &gnorm_out, int &finite_out, double &step_ms_out) {
+        loss_out = 0.0; gnorm_out = 0.0; finite_out = 0; step_ms_out = 0.0;
+        if (!v2_ready || !exe_v2_train_step || v2_train_batches.empty()) return false;
+        double t0 = now_sec();
+        const int T = v2_train_seq_len;
+        const int H = (int)cfg.hc_count, D = (int)cfg.n_embd, PD = (int)cfg.ple_dim;
+        const auto &seq = v2_train_batches[(size_t)(v2_step_num % v2_train_batches.size())];
+
+        std::vector<uint16_t> x_chunk((size_t)T * H * D, 0);
+        for (int t = 0; t < T; t++) embed_token_hc(seq[(size_t)t], x_chunk.data() + (size_t)t * H * D);
+        std::vector<uint16_t> ple_chunk;
+        if (!prepare_prompt_ple_slice(seq.data(), 0, T, QWEN4_TOK_ENDOFTEXT, QWEN4_TOK_ENDOFTEXT, false, ple_chunk)) {
+            return false;
+        }
+        std::vector<int32_t> tgt((size_t)T);
+        std::vector<float> msk((size_t)T, 1.0f);
+        for (int t = 0; t < T; t++) tgt[(size_t)t] = seq[(size_t)(t + 1)];
+
+        int32_t lid_i = v2_staging_slot;
+        float lsc_f = 1.0f;
+        float hp[6] = { (float)cli.v2_lr, 0.9f, 0.999f, 1e-8f, 0.01f, 1.0f };
+        double step_d = (double)(v2_step_num + 1ULL);
+        float bc[2] = {
+            (float)(1.0 / (1.0 - pow(0.9, step_d))),
+            (float)(1.0 / (1.0 - pow(0.999, step_d)))
+        };
+
+        PtReplicatedBuffer b_x{}, b_p{}, b_tgt{}, b_msk{}, b_lid{}, b_lsc{}, b_hp{}, b_bc{};
+        int64_t dx[3] = { T, H, D }, dp[2] = { T, PD }, dt[1] = { T }, d6[1] = { 6 }, d2[1] = { 2 };
+        bool up_ok =
+            pt_upload_replicated(exec_devs, x_chunk.data(), PJRT_Buffer_Type_BF16, dx, 3, &b_x) == PT_OK &&
+            pt_upload_replicated(exec_devs, ple_chunk.data(), PJRT_Buffer_Type_BF16, dp, 2, &b_p) == PT_OK &&
+            pt_upload_replicated(exec_devs, tgt.data(), PJRT_Buffer_Type_S32, dt, 1, &b_tgt) == PT_OK &&
+            pt_upload_replicated(exec_devs, msk.data(), PJRT_Buffer_Type_F32, dt, 1, &b_msk) == PT_OK &&
+            pt_upload_replicated(exec_devs, &lid_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_lid) == PT_OK &&
+            pt_upload_replicated(exec_devs, &lsc_f, PJRT_Buffer_Type_F32, nullptr, 0, &b_lsc) == PT_OK &&
+            pt_upload_replicated(exec_devs, hp, PJRT_Buffer_Type_F32, d6, 1, &b_hp) == PT_OK &&
+            pt_upload_replicated(exec_devs, bc, PJRT_Buffer_Type_F32, d2, 1, &b_bc) == PT_OK;
+        if (!up_ok) {
+            pt_replicated_destroy(&b_x); pt_replicated_destroy(&b_p); pt_replicated_destroy(&b_tgt);
+            pt_replicated_destroy(&b_msk); pt_replicated_destroy(&b_lid); pt_replicated_destroy(&b_lsc);
+            pt_replicated_destroy(&b_hp); pt_replicated_destroy(&b_bc);
+            return false;
+        }
+
+        PtReplicatedBuffer *args[72];
+        int ai = 0;
+        args[ai++] = &b_x; args[ai++] = &b_p; args[ai++] = &b_tgt; args[ai++] = &b_msk;
+        args[ai++] = &b_lid; args[ai++] = &b_lsc; args[ai++] = &b_hp; args[ai++] = &b_bc;
+        int ad0 = ai;
+        args[ai++] = &v2_theta_f32; args[ai++] = &v2_adam_m; args[ai++] = &v2_adam_v;
+        for (int w = 0; w < num_wt; w++) args[ai++] = &wt[w];
+        int lb0 = ai;
+        for (int bi = 0; bi < 12; bi++) args[ai++] = &lb[bi];
+
+        PtReplicatedBuffer b_loss{}, b_gn{}, b_fin{}, d_ad[3]{}, d_lb[12]{};
+        PtReplicatedBuffer *outs[18] = {
+            &b_loss, &b_gn, &b_fin,
+            &d_ad[0], &d_ad[1], &d_ad[2],
+            &d_lb[0], &d_lb[1], &d_lb[2], &d_lb[3], &d_lb[4], &d_lb[5],
+            &d_lb[6], &d_lb[7], &d_lb[8], &d_lb[9], &d_lb[10], &d_lb[11]
+        };
+        PtDonationPair dons[15] = {
+            {ad0 + 0, 3}, {ad0 + 1, 4}, {ad0 + 2, 5},
+            {lb0 + 0, 6}, {lb0 + 1, 7}, {lb0 + 2, 8}, {lb0 + 3, 9},
+            {lb0 + 4, 10}, {lb0 + 5, 11}, {lb0 + 6, 12}, {lb0 + 7, 13},
+            {lb0 + 8, 14}, {lb0 + 9, 15}, {lb0 + 10, 16}, {lb0 + 11, 17}
+        };
+
+        double sec = 0.0;
+        PtStatus st = pt_execute_replicated(exe_v2_train_step, exec_devs, (size_t)ai, args, 18, outs, dons, 15,
+                                            nullptr, 0, (int)launch_seq.fetch_add(1), &sec);
+        bool ok = (st == PT_OK);
+        float lf = 0.0f, gnf = 0.0f;
+        int32_t fin_i = 0;
+        if (ok) {
+            ok = (pt_download_buffer(b_loss.dev[0], &lf, sizeof(float)) == PT_OK &&
+                  pt_download_buffer(b_gn.dev[0], &gnf, sizeof(float)) == PT_OK &&
+                  pt_download_buffer(b_fin.dev[0], &fin_i, sizeof(int32_t)) == PT_OK);
+        }
+        pt_replicated_destroy(&b_x); pt_replicated_destroy(&b_p); pt_replicated_destroy(&b_tgt);
+        pt_replicated_destroy(&b_msk); pt_replicated_destroy(&b_lid); pt_replicated_destroy(&b_lsc);
+        pt_replicated_destroy(&b_hp); pt_replicated_destroy(&b_bc);
+        pt_replicated_destroy(&b_loss); pt_replicated_destroy(&b_gn); pt_replicated_destroy(&b_fin);
+        for (int i = 0; i < 3; i++) pt_replicated_destroy(&d_ad[i]);
+        for (int i = 0; i < 12; i++) pt_replicated_destroy(&d_lb[i]);
+        if (!ok) {
+            fprintf(stderr, "[q4-serve] V2 train micro-step execute failed: %s\n", pt_log());
+            return false;
+        }
+        double elapsed_ms = (now_sec() - t0) * 1000.0;
+        loss_out = (double)lf;
+        gnorm_out = (double)gnf;
+        finite_out = (int)fin_i;
+        step_ms_out = elapsed_ms;
+        v2_last_loss = loss_out;
+        v2_last_grad_norm = gnorm_out;
+        v2_last_step_ms = elapsed_ms;
+        if (fin_i != 0) {
+            v2_step_num++;
+            maybe_flush_v2_checkpoint_async();
+        }
+        return true;
+    }
+
+    bool promote_v2_staging_to_slot(int target_slot, bool quarantine_passed, const std::string &name,
+                                    double &promote_ms_out, std::string &err) {
+        promote_ms_out = 0.0;
+        if (!v2_ready || !exe_v2_promote_slot) { err = "V2 interleave is not enabled"; return false; }
+        coax_t_TpuV2PromoteDecision dec = tpu_v2_promote_staging(
+            v2_policy_cfg, (int64_t)v2_active_promoted_slot, (int64_t)target_slot,
+            quarantine_passed, (int64_t)v2_step_num);
+        if (!dec.allowed) {
+            err = "promotion denied by #authority tpu_v2_promote_staging (requires quarantine_passed=true, train_steps>=1, target_slot in 1..K_train-1)";
+            return false;
+        }
+        double t0 = now_sec();
+        int32_t src_i = v2_staging_slot;
+        int32_t dst_i = (int32_t)dec.next_active_slot;
+        PtReplicatedBuffer b_src{}, b_dst{};
+        if (pt_upload_replicated(exec_devs, &src_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_src) != PT_OK ||
+            pt_upload_replicated(exec_devs, &dst_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_dst) != PT_OK) {
+            pt_replicated_destroy(&b_src); pt_replicated_destroy(&b_dst);
+            err = "failed uploading promotion slot indices";
+            return false;
+        }
+        PtReplicatedBuffer *args[14];
+        args[0] = &b_src; args[1] = &b_dst;
+        for (int i = 0; i < 12; i++) args[2 + i] = &lb[i];
+        PtReplicatedBuffer d_lb[12]{};
+        PtReplicatedBuffer *outs[12];
+        PtDonationPair dons[12];
+        for (int i = 0; i < 12; i++) { outs[i] = &d_lb[i]; dons[i] = { 2 + i, i }; }
+        double sec = 0.0;
+        PtStatus st = pt_execute_replicated(exe_v2_promote_slot, exec_devs, 14, args, 12, outs, dons, 12,
+                                            nullptr, 0, (int)launch_seq.fetch_add(1), &sec);
+        pt_replicated_destroy(&b_src); pt_replicated_destroy(&b_dst);
+        for (int i = 0; i < 12; i++) pt_replicated_destroy(&d_lb[i]);
+        if (st != PT_OK) { err = pt_log(); return false; }
+
+        promote_ms_out = (now_sec() - t0) * 1000.0;
+        v2_active_promoted_slot = (int)dec.next_active_slot;
+        auto &sl = lora_bank_slots[(size_t)v2_active_promoted_slot];
+        sl.active = true;
+        sl.name = name.empty() ? ("v2_promoted_s" + std::to_string(v2_step_num)) : name;
+        sl.path = "v2_promoted_step_" + std::to_string(v2_step_num);
+        sl.scale = 1.0;
+        sl.pairs = 10 * 2 + 4 * 4;
+        sl.rank = (int)cfg.lora_rank;
+        return true;
+    }
+
     void shutdown() {
+        if (v2_ckpt_thr.joinable()) v2_ckpt_thr.join();
+        if (exe_v2_train_step) { pt_executable_destroy(exe_v2_train_step); exe_v2_train_step = nullptr; }
+        if (exe_v2_promote_slot) { pt_executable_destroy(exe_v2_promote_slot); exe_v2_promote_slot = nullptr; }
+        pt_replicated_destroy(&v2_theta_f32);
+        pt_replicated_destroy(&v2_adam_m);
+        pt_replicated_destroy(&v2_adam_v);
         if (exe_prefill_short) { pt_executable_destroy(exe_prefill_short); exe_prefill_short = nullptr; }
         if (exe_prefill) { pt_executable_destroy(exe_prefill); exe_prefill = nullptr; }
         if (exe_prefill_long) { pt_executable_destroy(exe_prefill_long); exe_prefill_long = nullptr; }
@@ -4374,6 +4788,20 @@ struct LoraReloadJob {
     std::string err;
 };
 
+struct V2PromoteJob {
+    int target_slot = 1;
+    bool quarantine_passed = false;
+    std::string name;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool ok = false;
+    double promote_ms = 0.0;
+    uint64_t train_steps = 0;
+    double last_loss = 0.0;
+    std::string err;
+};
+
 /* Helpers mirroring qwen4-serve.c OO-06 <exec_call> BPE-merged injection & trap mapping */
 static bool tpu_exec_event_triggers_vm(PsExecScanEvent ev) {
     return ev == PS_EXEC_EV_EXEC_CALL_READY ||
@@ -4443,7 +4871,9 @@ struct ServeRuntime {
     std::condition_variable q_cv;
     std::deque<std::shared_ptr<InferRequest>> pending;
     std::shared_ptr<LoraReloadJob> pending_lora;
+    std::shared_ptr<V2PromoteJob> pending_v2_promote;
     std::atomic<bool> sweep_requested{false};
+    std::atomic<int64_t> last_serve_mono_ms{0};
 
     std::atomic<uint64_t> total_requests{0};
     std::atomic<uint64_t> total_prompt_tokens{0};
@@ -4480,6 +4910,7 @@ struct ServeRuntime {
         int64_t hu = 0, hl = 0;
         if (pt_device_memory_stats(0, &hu, &hl) == PT_OK && hu >= 0) {
             prom.hbm_used_bytes_snap.store(hu, std::memory_order_relaxed);
+            if (hl > 0) prom.hbm_limit_bytes_snap.store(hl, std::memory_order_relaxed);
         }
         if (eng) prom.refresh_supervisor_status(eng->cli.supervisor_status_json);
     }
@@ -4489,6 +4920,7 @@ struct ServeRuntime {
         if (!exec_pool) (void)ps_exec_pool_create(2, &exec_pool);
         refresh_hbm_and_supervisor();
         if (eng) prom.prefill_chunk_tokens.store(eng->cfg.prefill_chunk, std::memory_order_relaxed);
+        last_serve_mono_ms.store(now_mono_ms(), std::memory_order_relaxed);
         stop_worker.store(false);
         worker_thr = std::thread([this]() { this->worker_loop(); });
     }
@@ -4544,6 +4976,26 @@ struct ServeRuntime {
         job->cv.wait(lk, [&]() { return job->done; });
         pairs_out = job->fused;
         rank_out = job->rank;
+        err_out = job->err;
+        return job->ok;
+    }
+
+    bool promote_v2_staging_sync(int target_slot, bool quarantine_passed, const std::string &name,
+                                 double &promote_ms_out, uint64_t &steps_out, double &loss_out, std::string &err_out) {
+        auto job = std::make_shared<V2PromoteJob>();
+        job->target_slot = target_slot;
+        job->quarantine_passed = quarantine_passed;
+        job->name = name;
+        {
+            std::lock_guard<std::mutex> lk(q_mu);
+            pending_v2_promote = job;
+        }
+        q_cv.notify_one();
+        std::unique_lock<std::mutex> lk(job->mu);
+        job->cv.wait(lk, [&]() { return job->done; });
+        promote_ms_out = job->promote_ms;
+        steps_out = job->train_steps;
+        loss_out = job->last_loss;
         err_out = job->err;
         return job->ok;
     }
@@ -4715,10 +5167,6 @@ struct ServeRuntime {
 
         while (!stop_worker.load()) {
             double t_loop = now_sec();
-            if (t_loop - last_stat_sec >= 1.0) {
-                refresh_hbm_and_supervisor();
-                last_stat_sec = t_loop;
-            }
             if (sweep_requested.exchange(false) || (t_loop - last_sweep_sec >= 5.0)) {
                 int sw = eng->prefix_pool.sweep_expired(now_mono_ms());
                 if (sw > 0) {
@@ -4748,6 +5196,33 @@ struct ServeRuntime {
                 if (slots[i].in_chunk_prefill) chunk_pf_slot = i;
             }
             active_slot_count.store(n_active);
+            if (n_active > 0) {
+                last_serve_mono_ms.store(now_mono_ms(), std::memory_order_relaxed);
+            }
+
+            /* Handle pending Quarantine-Gated V2 staging promotion when idle (< 0.5 ms on-device copy) */
+            std::shared_ptr<V2PromoteJob> pjob;
+            if (n_active == 0) {
+                std::lock_guard<std::mutex> lk(q_mu);
+                if (pending_v2_promote) { pjob = pending_v2_promote; pending_v2_promote.reset(); }
+            }
+            if (pjob) {
+                std::string perr;
+                double pms = 0.0;
+                bool ok = eng->promote_v2_staging_to_slot(pjob->target_slot, pjob->quarantine_passed, pjob->name, pms, perr);
+                if (ok) prom.v2_promotions_total.fetch_add(1, std::memory_order_relaxed);
+                {
+                    std::lock_guard<std::mutex> lk(pjob->mu);
+                    pjob->ok = ok;
+                    pjob->promote_ms = pms;
+                    pjob->train_steps = eng->v2_step_num;
+                    pjob->last_loss = eng->v2_last_loss;
+                    pjob->err = perr;
+                    pjob->done = true;
+                }
+                pjob->cv.notify_all();
+                continue;
+            }
 
             /* Handle pending LoRA hot-reload or dynamic bank cartridge registration when idle */
             std::shared_ptr<LoraReloadJob> ljob;
@@ -4809,14 +5284,16 @@ struct ServeRuntime {
                 {
                     std::unique_lock<std::mutex> lk(q_mu);
                     if (pending.empty()) {
-                        if (n_active == 0 && !pending_lora) {
-                            q_cv.wait_for(lk, std::chrono::milliseconds(15), [&]() {
-                                return stop_worker.load() || !pending.empty() || pending_lora != nullptr || sweep_requested.load();
+                        if (n_active == 0 && !pending_lora && !pending_v2_promote) {
+                            int wait_ms = (eng->cli.enable_v2_interleave && eng->v2_ready) ? 5 : 15;
+                            q_cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
+                                return stop_worker.load() || !pending.empty() || pending_lora != nullptr ||
+                                       pending_v2_promote != nullptr || sweep_requested.load();
                             });
                         }
                         if (pending.empty()) { queued_req_count.store(0); break; }
                     }
-                    if (pending_lora && n_active > 0) break; /* drain before LoRA swap */
+                    if ((pending_lora || pending_v2_promote) && n_active > 0) break; /* drain before LoRA swap/promote */
                     const int peek_plen = std::min<int>((int)pending.front()->prompt_ids.size(), (int)eng->cfg.max_ctx - 1);
                     if (cnt_dec > 0 && peek_plen > 256 && chunk_pf_slot >= 0) {
                         queued_req_count.store((int)pending.size());
@@ -4828,6 +5305,7 @@ struct ServeRuntime {
                     queued_req_count.store(rem_pending);
                 }
                 if (!next_req) break;
+                last_serve_mono_ms.store(now_mono_ms(), std::memory_order_relaxed);
 
                 bool canc = false;
                 {
@@ -4995,7 +5473,50 @@ struct ServeRuntime {
                 activate_decoded_first_token(slots[target_slot], target_slot, next_req, plen, tok1, pf_sec, n_active, false);
             }
 
-            if (n_active == 0) continue;
+            if (n_active == 0) {
+                if (t_loop - last_stat_sec >= 1.0) {
+                    refresh_hbm_and_supervisor();
+                    last_stat_sec = t_loop;
+                }
+                /* IE-20: #authority V2 Zero-Flip Idle-Gap Background LoRA Training Micro-Step */
+                if (eng->cli.enable_v2_interleave && eng->v2_ready) {
+                    int q_now = 0;
+                    bool has_admin = false;
+                    {
+                        std::lock_guard<std::mutex> lk(q_mu);
+                        q_now = (int)pending.size();
+                        has_admin = (pending_lora != nullptr || pending_v2_promote != nullptr);
+                    }
+                    if (q_now == 0 && !has_admin) {
+                        int64_t hu = prom.hbm_used_bytes_snap.load(std::memory_order_relaxed);
+                        int64_t hl = prom.hbm_limit_bytes_snap.load(std::memory_order_relaxed);
+                        int64_t hbm_free = (hl > hu) ? (hl - hu) : 0;
+                        int64_t since_ms = now_mono_ms() - last_serve_mono_ms.load(std::memory_order_relaxed);
+                        if (since_ms < 0) since_ms = 0;
+                        coax_t_TpuV2InterleaveInput vinp{};
+                        vinp.enabled = eng->cli.enable_v2_interleave;
+                        vinp.train_ready = eng->v2_ready;
+                        vinp.active_serve_slots = n_active;
+                        vinp.queued_serve_reqs = q_now;
+                        vinp.chip_hbm_free_bytes = hbm_free;
+                        vinp.since_last_serve_ms = since_ms;
+                        vinp.target_train_slot = eng->v2_staging_slot;
+                        vinp.active_serve_lora_id = eng->v2_active_promoted_slot;
+                        uint8_t vact = tpu_v2_interleave_decide(eng->v2_policy_cfg, vinp);
+                        if (vact == (uint8_t)COAX_TpuV2InterleaveAction_run_train_microstep) {
+                            double vloss = 0.0, vgn = 0.0, vms = 0.0;
+                            int vfin = 0;
+                            if (eng->run_v2_train_microstep(vloss, vgn, vfin, vms)) {
+                                prom.v2_last_step_us.store((int64_t)llround(vms * 1000.0), std::memory_order_relaxed);
+                                prom.v2_last_loss_milli.store((int64_t)llround(vloss * 1000.0), std::memory_order_relaxed);
+                                if (vfin != 0) prom.v2_train_steps_total.fetch_add(1, std::memory_order_relaxed);
+                                else prom.v2_train_steps_skipped_nonfinite.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
 
             /* 0. OO-06: Handle any active slot whose background <exec_call> VM job completed (RESULT_READY) */
             for (int i = 0; i < BM; i++) {
@@ -5590,8 +6111,9 @@ struct ServeRuntime {
                         sl.mtp_ready = false; /* regular decode does not update st_h_nextn */
                         tpu_append_xml_tail(&eng->tok, sl.xml_tail, next_tok);
 
-                        /* Snapshot B: save exact 64-token aligned multi-turn state into G1 (< 0.8 ms) */
-                        if (eng->g1_slots > 0 && sl.pos >= 64 && (sl.pos % 64) == 0 && (int)sl.full_tokens.size() == sl.pos) {
+                        /* Snapshot B: save exact 64-token aligned multi-turn state into G1 when B <= 4
+                           (avoids synchronous G1->G2 PCIe D2H thrashing & P99 ITL spikes during high-B bursts) */
+                        if (cnt_act <= 4 && eng->g1_slots > 0 && sl.pos >= 64 && (sl.pos % 64) == 0 && (int)sl.full_tokens.size() == sl.pos) {
                             (void)eng->prefix_save_from_slot(
                                 sBase + b, sl.req->cache_salt, sl.req->lora_id, sl.req->lora_scale_milli,
                                 sl.full_tokens.data(), sl.pos, now_mono_ms(), &prom);
@@ -5937,6 +6459,8 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
             "\"zdr\":%s,\"zdr_zeroings\":%llu,\"exec_vm_enabled\":%s,"
             "\"active_slots\":%d,\"queued_requests\":%d,\"ttft_p95_ms\":%.2f,"
             "\"hbm_used_gib\":%.3f,\"hbm_limit_gib\":%.3f,"
+            "\"v2_interleave\":%s,\"v2_staging_slot\":%d,\"v2_active_promoted_slot\":%d,"
+            "\"v2_train_steps\":%lld,\"v2_promotions\":%lld,\"v2_last_loss\":%.4f,\"v2_last_step_ms\":%.2f,\"v2_mode_flips\":%lld,"
             "\"requests_completed\":%llu,\"total_prompt_tokens\":%llu,\"total_output_tokens\":%llu,\"think_budget_hits\":%llu}",
             json_escape(rt->eng->cli.served_model_name.c_str(), rt->eng->cli.served_model_name.size()).c_str(),
             json_escape(rt->eng->lora.path.c_str(), rt->eng->lora.path.size()).c_str(),
@@ -5959,6 +6483,13 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
             (rt->eng->cli.enable_exec_vm || !rt->eng->cli.exec_modules_dir.empty()) ? "true" : "false",
             rt->active_slot_count.load(), rt->queued_req_count.load(), rt->ttft_p95_ms(),
             (double)hu / 1073741824.0, (double)hl / 1073741824.0,
+            (rt->eng->cli.enable_v2_interleave && rt->eng->v2_ready) ? "true" : "false",
+            rt->eng->v2_staging_slot, rt->eng->v2_active_promoted_slot,
+            (long long)rt->prom.v2_train_steps_total.load(std::memory_order_relaxed),
+            (long long)rt->prom.v2_promotions_total.load(std::memory_order_relaxed),
+            (double)rt->prom.v2_last_loss_milli.load(std::memory_order_relaxed) * 1e-3,
+            (double)rt->prom.v2_last_step_us.load(std::memory_order_relaxed) * 1e-3,
+            (long long)rt->prom.supervisor_flips_total.load(std::memory_order_relaxed),
             (unsigned long long)rt->total_requests.load(),
             (unsigned long long)rt->total_prompt_tokens.load(),
             (unsigned long long)rt->total_output_tokens.load(),
@@ -5972,6 +6503,63 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
         rt->sweep_requested.store(true);
         rt->q_cv.notify_one();
         send_http_json(cfd, 200, "OK", "{\"status\":\"ok\",\"sweep_scheduled\":true}");
+        ::close(cfd);
+        return;
+    }
+
+    if (method == "GET" && path == "/v1/v2/status") {
+        int64_t hu = 0, hl = 0;
+        (void)pt_device_memory_stats(0, &hu, &hl);
+        int64_t hf = (hl > hu) ? (hl - hu) : 0;
+        char jbuf[1024];
+        snprintf(jbuf, sizeof(jbuf),
+            "{\"enabled\":%s,\"ready\":%s,\"staging_slot\":%d,\"active_promoted_slot\":%d,"
+            "\"train_seq_len\":%d,\"train_params_per_chip\":%lld,"
+            "\"train_steps\":%lld,\"skipped_nonfinite\":%lld,\"promotions\":%lld,"
+            "\"last_loss\":%.4f,\"last_step_ms\":%.3f,\"mode_flips\":%lld,"
+            "\"cooldown_ms\":%lld,\"hbm_safety_floor_bytes\":%lld,"
+            "\"hbm_used_bytes\":%lld,\"hbm_limit_bytes\":%lld,\"hbm_free_bytes\":%lld}",
+            rt->eng->cli.enable_v2_interleave ? "true" : "false",
+            rt->eng->v2_ready ? "true" : "false",
+            rt->eng->v2_staging_slot, rt->eng->v2_active_promoted_slot,
+            rt->eng->v2_train_seq_len, (long long)rt->eng->v2_n_params,
+            (long long)rt->prom.v2_train_steps_total.load(std::memory_order_relaxed),
+            (long long)rt->prom.v2_train_steps_skipped_nonfinite.load(std::memory_order_relaxed),
+            (long long)rt->prom.v2_promotions_total.load(std::memory_order_relaxed),
+            (double)rt->prom.v2_last_loss_milli.load(std::memory_order_relaxed) * 1e-3,
+            (double)rt->prom.v2_last_step_us.load(std::memory_order_relaxed) * 1e-3,
+            (long long)rt->prom.supervisor_flips_total.load(std::memory_order_relaxed),
+            (long long)rt->eng->v2_policy_cfg.cooldown_ms,
+            (long long)rt->eng->v2_policy_cfg.hbm_safety_floor,
+            (long long)hu, (long long)hl, (long long)hf);
+        send_http_json(cfd, 200, "OK", jbuf);
+        ::close(cfd);
+        return;
+    }
+
+    if (method == "POST" && path == "/v1/v2/promote") {
+        std::string tval, qval, nval;
+        int target_slot = 1;
+        bool quarantine_passed = false;
+        std::string pname;
+        if (json_find_top_field(body, "target_slot", tval)) target_slot = atoi(tval.c_str());
+        if (json_find_top_field(body, "quarantine_passed", qval)) quarantine_passed = (qval == "true");
+        if (json_find_top_field(body, "name", nval)) pname = unquote_json_str(nval);
+        double pms = 0.0, lloss = 0.0;
+        uint64_t tsteps = 0;
+        std::string perr;
+        if (!rt->promote_v2_staging_sync(target_slot, quarantine_passed, pname, pms, tsteps, lloss, perr)) {
+            rt->prom.inc_req(1);
+            send_http_json(cfd, 400, "Bad Request", "{\"error\":\"" + json_escape(perr.c_str(), perr.size()) + "\"}");
+        } else {
+            char jbuf[512];
+            snprintf(jbuf, sizeof(jbuf),
+                "{\"status\":\"ok\",\"target_slot\":%d,\"active_promoted_slot\":%d,"
+                "\"train_steps\":%llu,\"last_loss\":%.4f,\"promote_ms\":%.3f}",
+                target_slot, rt->eng->v2_active_promoted_slot,
+                (unsigned long long)tsteps, lloss, pms);
+            send_http_json(cfd, 200, "OK", jbuf);
+        }
         ::close(cfd);
         return;
     }
@@ -6006,6 +6594,12 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
         if (json_find_top_field(body, "name", nval)) cname = unquote_json_str(nval);
         if (json_find_top_field(body, "path", pval)) cpath = unquote_json_str(pval);
         if (json_find_top_field(body, "scale", sval)) cscale = strtod(sval.c_str(), nullptr);
+        if (rt->eng->cli.enable_v2_interleave && rt->eng->v2_ready && slot_id == rt->eng->v2_staging_slot) {
+            rt->prom.inc_req(1);
+            send_http_json(cfd, 400, "Bad Request", "{\"error\":\"slot is reserved for V2 training staging (lora_staging)\"}");
+            ::close(cfd);
+            return;
+        }
         int pairs_n = 0, rnk = 0; std::string lerr;
         double t0 = now_sec();
         if (!rt->register_lora_bank_sync(slot_id, cname, cpath, cscale, pairs_n, rnk, lerr)) {
@@ -6098,6 +6692,13 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
         if (!tpu_q4_lora_slot_valid(req_lora_id, rt->eng->cfg.lora_bank_k)) {
             rt->prom.inc_req(1);
             send_http_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"lora_id out of range\"}}");
+            ::close(cfd);
+            return;
+        }
+        if (rt->eng->cli.enable_v2_interleave && rt->eng->v2_ready &&
+            !tpu_v2_serve_lora_slot_allowed(rt->eng->v2_policy_cfg, req_lora_id)) {
+            rt->prom.inc_req(1);
+            send_http_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"lora_id targets reserved V2 staging slot\"}}");
             ::close(cfd);
             return;
         }
@@ -6930,6 +7531,14 @@ static void print_usage() {
         "  --spec-mode MODE       Speculative decoding mode: auto | mtp | ngram | off (default: auto)\n"
         "  --spec-max-slots N     Max batch size B for speculation 0..4 (default: 4; strict K=0 above)\n"
         "  --spec-k N             Default MTP draft count K 1..3 (default: 2; N-gram uses up to 3 at B=1)\n"
+        "  --enable-v2-interleave Enable IE-20 V2 single-process zero-flip co-resident SERVE+TRAIN interleaving\n"
+        "  --v2-train-seq-len N   V2 background training micro-step sequence length 4..128 (default: 32)\n"
+        "  --v2-cooldown-ms N     V2 idle cooldown after serve turn in ms 0..60000 (default: 250)\n"
+        "  --v2-hbm-floor-mb N    V2 free HBM safety floor per chip in MiB (default: 1024)\n"
+        "  --v2-lr F              V2 surgical L11-L24 LoRA AdamW learning rate (default: 1e-4)\n"
+        "  --v2-train-data PATH   Optional text/JSONL corpus for V2 background micro-steps\n"
+        "  --v2-checkpoint-dir D  Optional directory for async background resume_state.bin flushes\n"
+        "  --v2-checkpoint-every N Async checkpoint flush cadence in steps (default: 25)\n"
         "  --tpu-hourly-usd F     TPU $/hr for bench cost table (default: 11.33)\n"
         "  --verify-parity        Run greedy parity check on 'The capital of France is'\n"
         "  --bench                Run B=1..max_slots throughput benchmark and exit\n"
@@ -7026,6 +7635,49 @@ static bool parse_serve_cli(int argc, char **argv, ServeCliConfig &cli, bool &sh
                 return false;
             }
         }
+        else if (strcmp(argv[i], "--enable-v2-interleave") == 0) cli.enable_v2_interleave = true;
+        else if (strcmp(argv[i], "--v2-train-seq-len") == 0) {
+            const char *v = need("--v2-train-seq-len", ok); if (!ok) return false;
+            cli.v2_train_seq_len = atoi(v);
+            if (cli.v2_train_seq_len < 4 || cli.v2_train_seq_len > 128) {
+                fprintf(stderr, "invalid --v2-train-seq-len: %d (expected 4..128)\n", cli.v2_train_seq_len);
+                return false;
+            }
+        }
+        else if (strcmp(argv[i], "--v2-cooldown-ms") == 0) {
+            const char *v = need("--v2-cooldown-ms", ok); if (!ok) return false;
+            cli.v2_cooldown_ms = strtoll(v, nullptr, 10);
+            if (cli.v2_cooldown_ms < 0 || cli.v2_cooldown_ms > 60000) {
+                fprintf(stderr, "invalid --v2-cooldown-ms: %lld (expected 0..60000)\n", (long long)cli.v2_cooldown_ms);
+                return false;
+            }
+        }
+        else if (strcmp(argv[i], "--v2-hbm-floor-mb") == 0) {
+            const char *v = need("--v2-hbm-floor-mb", ok); if (!ok) return false;
+            cli.v2_hbm_floor_mb = strtoll(v, nullptr, 10);
+            if (cli.v2_hbm_floor_mb < 0) {
+                fprintf(stderr, "invalid --v2-hbm-floor-mb: %lld (expected >= 0)\n", (long long)cli.v2_hbm_floor_mb);
+                return false;
+            }
+        }
+        else if (strcmp(argv[i], "--v2-lr") == 0) {
+            const char *v = need("--v2-lr", ok); if (!ok) return false;
+            cli.v2_lr = strtod(v, nullptr);
+            if (!(cli.v2_lr > 0.0) || cli.v2_lr > 1.0) {
+                fprintf(stderr, "invalid --v2-lr: %g (expected (0, 1])\n", cli.v2_lr);
+                return false;
+            }
+        }
+        else if (strcmp(argv[i], "--v2-train-data") == 0) { cli.v2_train_data = need("--v2-train-data", ok); if (!ok) return false; }
+        else if (strcmp(argv[i], "--v2-checkpoint-dir") == 0) { cli.v2_checkpoint_dir = need("--v2-checkpoint-dir", ok); if (!ok) return false; }
+        else if (strcmp(argv[i], "--v2-checkpoint-every") == 0) {
+            const char *v = need("--v2-checkpoint-every", ok); if (!ok) return false;
+            cli.v2_checkpoint_every = atoi(v);
+            if (cli.v2_checkpoint_every < 1) {
+                fprintf(stderr, "invalid --v2-checkpoint-every: %d (expected >= 1)\n", cli.v2_checkpoint_every);
+                return false;
+            }
+        }
         else if (strcmp(argv[i], "--norm-add-one") == 0) { const char *v = need("--norm-add-one", ok); if (!ok) return false; cli.norm_add_one = atoi(v); }
         else if (strcmp(argv[i], "--tpu-hourly-usd") == 0) { const char *v = need("--tpu-hourly-usd", ok); if (!ok) return false; cli.tpu_hourly_usd = strtod(v, nullptr); }
         else if (strcmp(argv[i], "--verify-parity") == 0) cli.verify_parity = true;
@@ -7033,6 +7685,10 @@ static bool parse_serve_cli(int argc, char **argv, ServeCliConfig &cli, bool &sh
         else if (strcmp(argv[i], "--bench-steps") == 0) { const char *v = need("--bench-steps", ok); if (!ok) return false; cli.bench_decode_steps = atoi(v); }
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { show_help = true; return true; }
         else { fprintf(stderr, "unknown option: %s\n", argv[i]); return false; }
+    }
+    if (cli.enable_v2_interleave && cli.lora_bank_k < 2) {
+        fprintf(stderr, "--enable-v2-interleave requires --lora-bank-k >= 2 (got %d)\n", cli.lora_bank_k);
+        return false;
     }
     return true;
 }

@@ -5333,3 +5333,878 @@ tpu_q4_emit_spec_commit_module :: (out: [] u8, c: TpuQ4ServeCfg, spec_slots: int
     edbf := tpu_q4_emit_serve_decode_module(buf[..], cbf);
     #assert edbf.status == TpuEmitStatus.ok && edbf.written > 4096;
 }
+
+// ============================================================================
+// IE-20 (psionic#1240): V2 Single-Process Zero-Flip Co-Resident LoRA Training
+// ============================================================================
+// Shares the immutable TP=8 trunk weight PJRT buffers wt[0..num_wt-1] directly
+// with q4s_prefill / q4s_decode (0 B weight reload, 0 G1/G2 prefix eviction),
+// runs a 40-layer forward pass + exact vocab-sharded CE loss + batched L11-L24
+// surgical LoRA VJP + fused FP32 AdamW update, and scatters updated bf16 weights
+// exclusively into staging cartridge slot K_train (never touching live slots
+// 0..K_train-1 until Quarantine Gate atomic promotion via q4s_v2_promote_slot).
+
+q4s_v2_surgical_gdn_start :: (LG: int) -> int #effects(all) { return ifx LG >= 19 then 9 else 0; }
+q4s_v2_surgical_gdn_count :: (LG: int) -> int #effects(all) { return ifx LG >= 19 then 10 else LG; }
+q4s_v2_surgical_qsa_start :: (LQ: int) -> int #effects(all) { return ifx LQ >= 6 then 2 else 0; }
+q4s_v2_surgical_qsa_count :: (LQ: int) -> int #effects(all) { return ifx LQ >= 6 then 4 else LQ; }
+
+tpu_q4_v2_train_param_count :: (c: TpuQ4ServeCfg) -> s64 #export_c #effects(all) {
+    if !tpu_q4_serve_cfg_valid(c) || c.lora_bank_k < 2 { return 0; }
+    L := c.n_layer; LG := (L / 4) * 3; LQ := L / 4;
+    NG := q4s_v2_surgical_gdn_count(LG);
+    NQ := q4s_v2_surgical_qsa_count(LQ);
+    R_ATTN := ifx c.tp_attn then c.num_replicas else 1;
+    D := c.n_embd; LRK := c.lora_rank;
+    HK := c.gdn_k_heads / R_ATTN; HV := c.gdn_v_heads / R_ATTN; GD := c.gdn_head_dim;
+    VD := HV * GD; CD := 2 * HK * GD + VD;
+    HQ := c.qsa_heads / R_ATTN;
+    HKV := ifx c.tp_attn then (ifx c.qsa_kv_heads >= c.num_replicas then c.qsa_kv_heads / c.num_replicas else 1) else c.qsa_kv_heads;
+    AD := c.qsa_head_dim; QD := HQ * AD; KVD := HKV * AD;
+    g_n := cast(s64) NG * cast(s64) LRK * cast(s64) (D + CD + VD + D);
+    q_n := cast(s64) NQ * cast(s64) LRK * cast(s64) (D + 2 * QD + D + KVD + D + KVD + QD + D);
+    return g_n + q_n;
+}
+
+// Helper: emit batched LoRA A & B gradient for [M, T, InD] -> [M, T, OutD] with A:[M, LRK, InD], B:[M, OutD, LRK]
+q4s_v2_emit_lora_pair_grad :: (
+    out: [] u8, w: [] TpuMlirWriter, pfx: string,
+    x_bf: string, dy_f32: string, a_bf: string, b_bf: string,
+    M: int, T: int, LRK: int, InD: int, OutD: int,
+    allreduce_a: bool, allreduce_b: bool, num_replicas: int
+) #effects(all) {
+    tpu_w_str(out, w, "    %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_h = stablehlo.dot_general ");
+    tpu_w_str(out, w, x_bf); tpu_w_str(out, w, ", "); tpu_w_str(out, w, a_bf);
+    tpu_w_str(out, w, ", batching_dims = [0] x [0], contracting_dims = [2] x [2], precision = [DEFAULT, DEFAULT] : (");
+    tpu_w_tensor3(out, w, M, T, InD, "bf16"); tpu_w_str(out, w, ", "); tpu_w_tensor3(out, w, M, LRK, InD, "bf16");
+    tpu_w_str(out, w, ") -> "); tpu_w_tensor3(out, w, M, T, LRK, "f32"); tpu_w_str(out, w, "\n");
+    tpu_w_str(out, w, "    %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_hb = stablehlo.convert %");
+    tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_h : ("); tpu_w_tensor3(out, w, M, T, LRK, "f32");
+    tpu_w_str(out, w, ") -> "); tpu_w_tensor3(out, w, M, T, LRK, "bf16"); tpu_w_str(out, w, "\n");
+
+    tpu_w_str(out, w, "    %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_dyb = stablehlo.convert ");
+    tpu_w_str(out, w, dy_f32); tpu_w_str(out, w, " : ("); tpu_w_tensor3(out, w, M, T, OutD, "f32");
+    tpu_w_str(out, w, ") -> "); tpu_w_tensor3(out, w, M, T, OutD, "bf16"); tpu_w_str(out, w, "\n");
+
+    tpu_w_str(out, w, "    %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_gb0 = stablehlo.dot_general %");
+    tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_dyb, %"); tpu_w_str(out, w, pfx);
+    tpu_w_str(out, w, "_hb, batching_dims = [0] x [0], contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (");
+    tpu_w_tensor3(out, w, M, T, OutD, "bf16"); tpu_w_str(out, w, ", "); tpu_w_tensor3(out, w, M, T, LRK, "bf16");
+    tpu_w_str(out, w, ") -> "); tpu_w_tensor3(out, w, M, OutD, LRK, "f32"); tpu_w_str(out, w, "\n");
+    tpu_w_str(out, w, "    %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_scb = stablehlo.broadcast_in_dim %slot_lora_scale, dims = [] : (tensor<f32>) -> ");
+    tpu_w_tensor3(out, w, M, OutD, LRK, "f32"); tpu_w_str(out, w, "\n");
+    tpu_w_str(out, w, "    %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_gb1 = stablehlo.multiply %");
+    tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_gb0, %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_scb : ");
+    tpu_w_tensor3(out, w, M, OutD, LRK, "f32"); tpu_w_str(out, w, "\n");
+    if allreduce_b && num_replicas > 1 {
+        tpu_w_str(out, w, "    %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_gb2 = \"stablehlo.all_reduce\"(%");
+        tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_gb1) ({\n    ^bb0(%a0: tensor<f32>, %a1: tensor<f32>):\n      %as = stablehlo.add %a0, %a1 : tensor<f32>\n      stablehlo.return %as : tensor<f32>\n    }) {");
+        tpu_w_replica_groups(out, w, num_replicas); tpu_w_str(out, w, "} : (");
+        tpu_w_tensor3(out, w, M, OutD, LRK, "f32"); tpu_w_str(out, w, ") -> "); tpu_w_tensor3(out, w, M, OutD, LRK, "f32"); tpu_w_str(out, w, "\n");
+        tpu_w_str(out, w, "    %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_gb_f = stablehlo.reshape %");
+        tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_gb2 : ("); tpu_w_tensor3(out, w, M, OutD, LRK, "f32");
+        tpu_w_str(out, w, ") -> "); tpu_w_tensor1(out, w, M * OutD * LRK, "f32"); tpu_w_str(out, w, "\n");
+    } else {
+        tpu_w_str(out, w, "    %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_gb_f = stablehlo.reshape %");
+        tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_gb1 : ("); tpu_w_tensor3(out, w, M, OutD, LRK, "f32");
+        tpu_w_str(out, w, ") -> "); tpu_w_tensor1(out, w, M * OutD * LRK, "f32"); tpu_w_str(out, w, "\n");
+    }
+
+    tpu_w_str(out, w, "    %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_dh = stablehlo.dot_general %");
+    tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_dyb, "); tpu_w_str(out, w, b_bf);
+    tpu_w_str(out, w, ", batching_dims = [0] x [0], contracting_dims = [2] x [1], precision = [DEFAULT, DEFAULT] : (");
+    tpu_w_tensor3(out, w, M, T, OutD, "bf16"); tpu_w_str(out, w, ", "); tpu_w_tensor3(out, w, M, OutD, LRK, "bf16");
+    tpu_w_str(out, w, ") -> "); tpu_w_tensor3(out, w, M, T, LRK, "f32"); tpu_w_str(out, w, "\n");
+    tpu_w_str(out, w, "    %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_dhb = stablehlo.convert %");
+    tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_dh : ("); tpu_w_tensor3(out, w, M, T, LRK, "f32");
+    tpu_w_str(out, w, ") -> "); tpu_w_tensor3(out, w, M, T, LRK, "bf16"); tpu_w_str(out, w, "\n");
+    tpu_w_str(out, w, "    %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_ga0 = stablehlo.dot_general %");
+    tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_dhb, "); tpu_w_str(out, w, x_bf);
+    tpu_w_str(out, w, ", batching_dims = [0] x [0], contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (");
+    tpu_w_tensor3(out, w, M, T, LRK, "bf16"); tpu_w_str(out, w, ", "); tpu_w_tensor3(out, w, M, T, InD, "bf16");
+    tpu_w_str(out, w, ") -> "); tpu_w_tensor3(out, w, M, LRK, InD, "f32"); tpu_w_str(out, w, "\n");
+    tpu_w_str(out, w, "    %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_sca = stablehlo.broadcast_in_dim %slot_lora_scale, dims = [] : (tensor<f32>) -> ");
+    tpu_w_tensor3(out, w, M, LRK, InD, "f32"); tpu_w_str(out, w, "\n");
+    tpu_w_str(out, w, "    %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_ga1 = stablehlo.multiply %");
+    tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_ga0, %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_sca : ");
+    tpu_w_tensor3(out, w, M, LRK, InD, "f32"); tpu_w_str(out, w, "\n");
+    if allreduce_a && num_replicas > 1 {
+        tpu_w_str(out, w, "    %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_ga2 = \"stablehlo.all_reduce\"(%");
+        tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_ga1) ({\n    ^bb0(%a0: tensor<f32>, %a1: tensor<f32>):\n      %as = stablehlo.add %a0, %a1 : tensor<f32>\n      stablehlo.return %as : tensor<f32>\n    }) {");
+        tpu_w_replica_groups(out, w, num_replicas); tpu_w_str(out, w, "} : (");
+        tpu_w_tensor3(out, w, M, LRK, InD, "f32"); tpu_w_str(out, w, ") -> "); tpu_w_tensor3(out, w, M, LRK, InD, "f32"); tpu_w_str(out, w, "\n");
+        tpu_w_str(out, w, "    %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_ga_f = stablehlo.reshape %");
+        tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_ga2 : ("); tpu_w_tensor3(out, w, M, LRK, InD, "f32");
+        tpu_w_str(out, w, ") -> "); tpu_w_tensor1(out, w, M * LRK * InD, "f32"); tpu_w_str(out, w, "\n");
+    } else {
+        tpu_w_str(out, w, "    %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_ga_f = stablehlo.reshape %");
+        tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_ga1 : ("); tpu_w_tensor3(out, w, M, LRK, InD, "f32");
+        tpu_w_str(out, w, ") -> "); tpu_w_tensor1(out, w, M * LRK * InD, "f32"); tpu_w_str(out, w, "\n");
+    }
+}
+
+q4s_v2_emit_unpack_bf16 :: (
+    out: [] u8, w: [] TpuMlirWriter, src_name: string, dst_name: string,
+    total_n: s64, off: s64, M: int, D1: int, D2: int
+) #effects(all) {
+    cnt := cast(s64) M * cast(s64) D1 * cast(s64) D2;
+    tpu_w_str(out, w, "    %"); tpu_w_str(out, w, dst_name); tpu_w_str(out, w, "_s = \"stablehlo.slice\"(");
+    tpu_w_str(out, w, src_name); tpu_w_str(out, w, ") {start_indices = array<i64: "); tpu_w_int(out, w, cast(int) off);
+    tpu_w_str(out, w, ">, limit_indices = array<i64: "); tpu_w_int(out, w, cast(int) (off + cnt));
+    tpu_w_str(out, w, ">, strides = array<i64: 1>} : ("); tpu_w_tensor1(out, w, cast(int) total_n, "f32");
+    tpu_w_str(out, w, ") -> "); tpu_w_tensor1(out, w, cast(int) cnt, "f32"); tpu_w_str(out, w, "\n");
+    tpu_w_str(out, w, "    %"); tpu_w_str(out, w, dst_name); tpu_w_str(out, w, "_r = stablehlo.reshape %");
+    tpu_w_str(out, w, dst_name); tpu_w_str(out, w, "_s : ("); tpu_w_tensor1(out, w, cast(int) cnt, "f32");
+    tpu_w_str(out, w, ") -> "); tpu_w_tensor3(out, w, M, D1, D2, "f32"); tpu_w_str(out, w, "\n");
+    tpu_w_str(out, w, "    %"); tpu_w_str(out, w, dst_name); tpu_w_str(out, w, " = stablehlo.convert %");
+    tpu_w_str(out, w, dst_name); tpu_w_str(out, w, "_r : ("); tpu_w_tensor3(out, w, M, D1, D2, "f32");
+    tpu_w_str(out, w, ") -> "); tpu_w_tensor3(out, w, M, D1, D2, "bf16"); tpu_w_str(out, w, "\n");
+}
+
+q4s_v2_emit_scatter_lb :: (
+    out: [] u8, w: [] TpuMlirWriter, lb_in: string, lb_out: string,
+    src_3d: string, KB: int, NL: int, M: int, D1: int, D2: int, layer_start_ssa: string
+) #effects(all) {
+    tpu_w_str(out, w, "    %"); tpu_w_str(out, w, lb_out); tpu_w_str(out, w, "_4 = stablehlo.reshape %");
+    tpu_w_str(out, w, src_3d); tpu_w_str(out, w, " : ("); tpu_w_tensor3(out, w, M, D1, D2, "bf16");
+    tpu_w_str(out, w, ") -> "); tpu_q4_w_tensor4(out, w, 1, M, D1, D2, "bf16"); tpu_w_str(out, w, "\n");
+    tpu_w_str(out, w, "    %"); tpu_w_str(out, w, lb_out); tpu_w_str(out, w, " = \"stablehlo.dynamic_update_slice\"(");
+    tpu_w_str(out, w, lb_in); tpu_w_str(out, w, ", %"); tpu_w_str(out, w, lb_out);
+    tpu_w_str(out, w, "_4, %slot_lora_id, "); tpu_w_str(out, w, layer_start_ssa);
+    tpu_w_str(out, w, ", %c0, %c0) : ("); tpu_q4_w_tensor4(out, w, KB, NL, D1, D2, "bf16");
+    tpu_w_str(out, w, ", "); tpu_q4_w_tensor4(out, w, 1, M, D1, D2, "bf16");
+    tpu_w_str(out, w, ", tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> ");
+    tpu_q4_w_tensor4(out, w, KB, NL, D1, D2, "bf16"); tpu_w_str(out, w, "\n");
+}
+
+q4s_v2_emit_save_act :: (
+    out: [] u8, w: [] TpuMlirWriter, pfx: string, x_in: string, act_in: string,
+    idx_ssa: string, start_val: int, M: int, T: int, H: int, D: int
+) #effects(all) {
+    tpu_w_str(out, w, "      %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_st = stablehlo.constant dense<");
+    tpu_w_int(out, w, start_val); tpu_w_str(out, w, "> : tensor<i32>\n");
+    tpu_w_str(out, w, "      %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_cnt = stablehlo.constant dense<");
+    tpu_w_int(out, w, M); tpu_w_str(out, w, "> : tensor<i32>\n");
+    tpu_w_str(out, w, "      %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_rel = stablehlo.subtract ");
+    tpu_w_str(out, w, idx_ssa); tpu_w_str(out, w, ", %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_st : tensor<i32>\n");
+    tpu_w_str(out, w, "      %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_ge = stablehlo.compare GE, %");
+    tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_rel, %c0 : (tensor<i32>, tensor<i32>) -> tensor<i1>\n");
+    tpu_w_str(out, w, "      %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_lt = stablehlo.compare LT, %");
+    tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_rel, %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_cnt : (tensor<i32>, tensor<i32>) -> tensor<i1>\n");
+    tpu_w_str(out, w, "      %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_in = stablehlo.and %");
+    tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_ge, %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_lt : tensor<i1>\n");
+    tpu_w_str(out, w, "      %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_act = \"stablehlo.if\"(%");
+    tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_in) ({\n");
+    tpu_w_str(out, w, "        %xs = \"stablehlo.slice\"("); tpu_w_str(out, w, x_in);
+    tpu_w_str(out, w, ") {start_indices = array<i64: 0, 0, 0>, limit_indices = array<i64: ");
+    tpu_w_int(out, w, T); tpu_w_str(out, w, ", 1, "); tpu_w_int(out, w, D);
+    tpu_w_str(out, w, ">, strides = array<i64: 1, 1, 1>} : ("); tpu_w_tensor3(out, w, T, H, D, "bf16");
+    tpu_w_str(out, w, ") -> "); tpu_w_tensor3(out, w, T, 1, D, "bf16"); tpu_w_str(out, w, "\n");
+    tpu_w_str(out, w, "        %xr = stablehlo.reshape %xs : ("); tpu_w_tensor3(out, w, T, 1, D, "bf16");
+    tpu_w_str(out, w, ") -> "); tpu_w_tensor3(out, w, 1, T, D, "bf16"); tpu_w_str(out, w, "\n");
+    tpu_w_str(out, w, "        %an = \"stablehlo.dynamic_update_slice\"("); tpu_w_str(out, w, act_in);
+    tpu_w_str(out, w, ", %xr, %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_rel, %c0, %c0) : (");
+    tpu_w_tensor3(out, w, M, T, D, "bf16"); tpu_w_str(out, w, ", "); tpu_w_tensor3(out, w, 1, T, D, "bf16");
+    tpu_w_str(out, w, ", tensor<i32>, tensor<i32>, tensor<i32>) -> "); tpu_w_tensor3(out, w, M, T, D, "bf16"); tpu_w_str(out, w, "\n");
+    tpu_w_str(out, w, "        stablehlo.return %an : "); tpu_w_tensor3(out, w, M, T, D, "bf16"); tpu_w_str(out, w, "\n      }, {\n");
+    tpu_w_str(out, w, "        stablehlo.return "); tpu_w_str(out, w, act_in); tpu_w_str(out, w, " : ");
+    tpu_w_tensor3(out, w, M, T, D, "bf16"); tpu_w_str(out, w, "\n      }) : (tensor<i1>) -> ");
+    tpu_w_tensor3(out, w, M, T, D, "bf16"); tpu_w_str(out, w, "\n");
+}
+
+q4s_v2_emit_gdn_call :: (
+    out: [] u8, w: [] TpuMlirWriter, c: TpuQ4ServeCfg, T: int,
+    pfx: string, x_in: string, gi: string, li: string
+) #effects(all) {
+    L := c.n_layer; LG := (L / 4) * 3;
+    H := c.hc_count; D := c.n_embd; LR := c.hc_lowrank; HD := H * D;
+    R_ATTN := ifx c.tp_attn then c.num_replicas else 1;
+    HK := c.gdn_k_heads / R_ATTN; HV := c.gdn_v_heads / R_ATTN; GD := c.gdn_head_dim; VD := HV * GD; CD := 2 * HK * GD + VD;
+    GK := c.gdn_conv_k; GH := GK - 1;
+    E := c.n_expert; EL := E / c.num_replicas; FF := c.n_ff_exp; SF := c.n_ff_shexp;
+    KB := c.lora_bank_k; LRK := c.lora_rank;
+    wdt := ifx c.moe_int8 then "i8" else "bf16";
+
+    tpu_w_str(out, w, "      %"); tpu_w_str(out, w, pfx); tpu_w_str(out, w, "_res:3 = func.call @q4s_gdn_layer(");
+    tpu_w_str(out, w, x_in); tpu_w_str(out, w, ", "); tpu_w_str(out, w, gi); tpu_w_str(out, w, ", "); tpu_w_str(out, w, li);
+    tpu_w_str(out, w, ", %cT, %gdn_conv_z, %gdn_s_z, ");
+    tpu_w_str(out, w, "%ahc_norm, %ahc_dn, %ahc_up, %ahc_inj, %mhc_norm, %mhc_dn, %mhc_up, %mhc_inj, ");
+    tpu_w_str(out, w, "%gdn_w_qkv, %gdn_w_z, %gdn_w_a, %gdn_w_b, %gdn_w_conv, %gdn_ssm_a, %gdn_dt_bias, %gdn_ssm_norm, %gdn_w_out, ");
+    tpu_w_str(out, w, "%router_w, %w_exp_gu, %w_exp_dn, ");
+    if c.moe_int8 { tpu_w_str(out, w, "%w_exp_gu_sc, %w_exp_dn_sc, "); }
+    tpu_w_str(out, w, "%w_sh_gate, %w_sh_g, %w_sh_u, %w_sh_d, %any_lora, %slot_lora_id, %slot_lora_scale, %lb_gdn_qkv_a, %lb_gdn_qkv_b, %lb_gdn_out_a, %lb_gdn_out_b) : (");
+    tpu_w_tensor3(out, w, T, H, D, "bf16"); tpu_w_str(out, w, ", tensor<i32>, tensor<i32>, tensor<i32>, ");
+    tpu_w_tensor2(out, w, GH, CD, "f32"); tpu_w_str(out, w, ", "); tpu_w_tensor3(out, w, HV, GD, GD, "f32"); tpu_w_str(out, w, ", ");
+    tpu_w_tensor3(out, w, L, H, D, "f32"); tpu_w_str(out, w, ", "); tpu_w_tensor3(out, w, L, LR, HD, "bf16"); tpu_w_str(out, w, ", ");
+    tpu_w_tensor3(out, w, L, HD, LR, "bf16"); tpu_w_str(out, w, ", "); tpu_w_tensor3(out, w, L, H, HD, "bf16"); tpu_w_str(out, w, ", ");
+    tpu_w_tensor3(out, w, L, H, D, "f32"); tpu_w_str(out, w, ", "); tpu_w_tensor3(out, w, L, LR, HD, "bf16"); tpu_w_str(out, w, ", ");
+    tpu_w_tensor3(out, w, L, HD, LR, "bf16"); tpu_w_str(out, w, ", "); tpu_w_tensor3(out, w, L, H, HD, "bf16"); tpu_w_str(out, w, ", ");
+    tpu_w_tensor3(out, w, LG, CD, D, "bf16"); tpu_w_str(out, w, ", "); tpu_w_tensor3(out, w, LG, VD, D, "bf16"); tpu_w_str(out, w, ", ");
+    tpu_w_tensor3(out, w, LG, HV, D, "bf16"); tpu_w_str(out, w, ", "); tpu_w_tensor3(out, w, LG, HV, D, "bf16"); tpu_w_str(out, w, ", ");
+    tpu_w_tensor3(out, w, LG, CD, GK, "f32"); tpu_w_str(out, w, ", "); tpu_w_tensor2(out, w, LG, HV, "f32"); tpu_w_str(out, w, ", ");
+    tpu_w_tensor2(out, w, LG, HV, "f32"); tpu_w_str(out, w, ", "); tpu_w_tensor2(out, w, LG, GD, "f32"); tpu_w_str(out, w, ", ");
+    tpu_w_tensor3(out, w, LG, D, VD, "bf16"); tpu_w_str(out, w, ", ");
+    tpu_w_tensor3(out, w, L, E, D, "f32"); tpu_w_str(out, w, ", "); tpu_q4_w_tensor4(out, w, L, EL, 2 * FF, D, wdt); tpu_w_str(out, w, ", ");
+    tpu_q4_w_tensor4(out, w, L, EL, D, FF, wdt); tpu_w_str(out, w, ", ");
+    if c.moe_int8 {
+        tpu_w_tensor3(out, w, L, EL, 2 * FF, "f32"); tpu_w_str(out, w, ", ");
+        tpu_w_tensor3(out, w, L, EL, D, "f32"); tpu_w_str(out, w, ", ");
+    }
+    tpu_w_tensor3(out, w, L, 1, D, "bf16"); tpu_w_str(out, w, ", ");
+    tpu_w_tensor3(out, w, L, SF, D, "bf16"); tpu_w_str(out, w, ", "); tpu_w_tensor3(out, w, L, SF, D, "bf16"); tpu_w_str(out, w, ", ");
+    tpu_w_tensor3(out, w, L, D, SF, "bf16"); tpu_w_str(out, w, ", tensor<i1>, tensor<i32>, tensor<f32>, ");
+    tpu_q4_w_tensor4(out, w, KB, LG, LRK, D, "bf16"); tpu_w_str(out, w, ", ");
+    tpu_q4_w_tensor4(out, w, KB, LG, CD, LRK, "bf16"); tpu_w_str(out, w, ", ");
+    tpu_q4_w_tensor4(out, w, KB, LG, LRK, VD, "bf16"); tpu_w_str(out, w, ", ");
+    tpu_q4_w_tensor4(out, w, KB, LG, D, LRK, "bf16");
+    tpu_w_str(out, w, ") -> ("); tpu_w_tensor3(out, w, T, H, D, "bf16"); tpu_w_str(out, w, ", ");
+    tpu_w_tensor2(out, w, GH, CD, "f32"); tpu_w_str(out, w, ", "); tpu_w_tensor3(out, w, HV, GD, GD, "f32"); tpu_w_str(out, w, ")\n");
+}
+
+tpu_q4_emit_v2_lora_train_step_module :: (out: [] u8, c: TpuQ4ServeCfg, train_seq_len: int) -> TpuEmitResult #export_c #effects(all) {
+    if !tpu_q4_serve_cfg_valid(c) || c.lora_bank_k < 2 || train_seq_len < 4 || train_seq_len > 128 || train_seq_len > c.max_ctx {
+        return TpuEmitResult.{status = TpuEmitStatus.shape};
+    }
+    T := train_seq_len;
+    L := c.n_layer; NBLK := L / 4; LG := NBLK * 3; LQ := NBLK;
+    G_ST := q4s_v2_surgical_gdn_start(LG); NG := q4s_v2_surgical_gdn_count(LG);
+    Q_ST := q4s_v2_surgical_qsa_start(LQ); NQ := q4s_v2_surgical_qsa_count(LQ);
+    H := c.hc_count; D := c.n_embd; LR := c.hc_lowrank; HD := H * D; PD := c.ple_dim; PK := c.ple_conv_k;
+    PH := (PK - 1) * c.ple_ngram;
+    R_ATTN := ifx c.tp_attn then c.num_replicas else 1;
+    HK := c.gdn_k_heads / R_ATTN; HV := c.gdn_v_heads / R_ATTN; GD := c.gdn_head_dim; VD := HV * GD; CD := 2 * HK * GD + VD; GH := c.gdn_conv_k - 1;
+    HQ := c.qsa_heads / R_ATTN;
+    HKV := ifx c.tp_attn then (ifx c.qsa_kv_heads >= c.num_replicas then c.qsa_kv_heads / c.num_replicas else 1) else c.qsa_kv_heads;
+    AD := c.qsa_head_dim; HALF := c.qsa_rotary_dim / 2; QD := HQ * AD; KVD := HKV * AD;
+    E := c.n_expert; EL := E / c.num_replicas; FF := c.n_ff_exp; SF := c.n_ff_shexp; VL := c.n_vocab / c.num_replicas;
+    KB := c.lora_bank_k; LRK := c.lora_rank;
+    wdt := ifx c.moe_int8 then "i8" else "bf16";
+    NP := tpu_q4_v2_train_param_count(c);
+    NP_I := cast(int) NP;
+
+    ct := c;
+    ct.prefill_chunk = T;
+    ct.max_ctx = T;
+    ct.kv_tile = 0;
+    ct.batch_size = 1;
+    ct.max_slots = 1;
+
+    w: [1] TpuMlirWriter;
+    tpu_w_module_open(out, w[..], "psionic_q4_v2_lora_train_step", c.num_replicas);
+
+    q4s_emit_moe_fn(out, w[..], ct, T);
+    q4s_emit_ple_fn(out, w[..], ct, T, true);
+    q4s_emit_gdn_fn(out, w[..], ct, T, true);
+    q4s_emit_qsa_fn(out, w[..], ct, T, true);
+
+    b0: [24] u8; b1: [24] u8;
+    tpu_w_str(out, w[..], "  func.func private @q4s_v2_ce_head(\n");
+    tpu_w_str(out, w[..], "      %x_hc: "); tpu_w_tensor3(out, w[..], T, H, D, "bf16"); tpu_w_str(out, w[..], ",\n");
+    tpu_w_str(out, w[..], "      %target_ids: "); tpu_w_tensor1(out, w[..], T, "i32"); tpu_w_str(out, w[..], ",\n");
+    tpu_w_str(out, w[..], "      %loss_mask: "); tpu_w_tensor1(out, w[..], T, "f32"); tpu_w_str(out, w[..], ",\n");
+    tpu_w_str(out, w[..], "      %ohc_norm: "); tpu_w_tensor2(out, w[..], H, D, "f32"); tpu_w_str(out, w[..], ",\n");
+    tpu_w_str(out, w[..], "      %ohc_dn: "); tpu_w_tensor2(out, w[..], LR, HD, "bf16"); tpu_w_str(out, w[..], ",\n");
+    tpu_w_str(out, w[..], "      %ohc_up: "); tpu_w_tensor2(out, w[..], HD, LR, "bf16"); tpu_w_str(out, w[..], ",\n");
+    tpu_w_str(out, w[..], "      %lm_head: "); tpu_w_tensor2(out, w[..], VL, D, "bf16"); tpu_w_str(out, w[..], ") -> (tensor<f32>, ");
+    tpu_w_tensor2(out, w[..], T, D, "f32"); tpu_w_str(out, w[..], ") {\n");
+    w[0].next_id = 0;
+
+    ohc: [6] int;
+    q4f_hc_mix_fwd(out, w[..], "%x_hc", "%ohc_norm", "%ohc_dn", "%ohc_up", "", false, T, H, D, LR, ohc[..]);
+    head_bf := q4f_convert_2d(out, w[..], q4f_ssa(b0[..], ohc[0]), T, D, "f32", "bf16");
+    logits := q4f_dot_nt_f32(out, w[..], q4f_ssa(b1[..], head_bf), "%lm_head", T, D, VL, "bf16");
+
+    tpu_w_str(out, w[..], "    %neg_inf = stablehlo.constant dense<-1.0e30> : tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %z0f = stablehlo.constant dense<0.0> : tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %onef = stablehlo.constant dense<1.0> : tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %eps_ce = stablehlo.constant dense<1.0e-12> : tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %mloc = stablehlo.reduce("); tpu_w_ssa(out, w[..], logits);
+    tpu_w_str(out, w[..], " init: %neg_inf) applies stablehlo.maximum across dimensions = [1] : (");
+    tpu_w_tensor2(out, w[..], T, VL, "f32"); tpu_w_str(out, w[..], ", tensor<f32>) -> "); tpu_w_tensor1(out, w[..], T, "f32"); tpu_w_str(out, w[..], "\n");
+    if c.num_replicas > 1 {
+        tpu_w_str(out, w[..], "    %mglob = \"stablehlo.all_reduce\"(%mloc) ({\n    ^bb0(%a0: tensor<f32>, %a1: tensor<f32>):\n      %am = stablehlo.maximum %a0, %a1 : tensor<f32>\n      stablehlo.return %am : tensor<f32>\n    }) {");
+        tpu_w_replica_groups(out, w[..], c.num_replicas); tpu_w_str(out, w[..], "} : (");
+        tpu_w_tensor1(out, w[..], T, "f32"); tpu_w_str(out, w[..], ") -> "); tpu_w_tensor1(out, w[..], T, "f32"); tpu_w_str(out, w[..], "\n");
+    } else {
+        tpu_w_str(out, w[..], "    %mglob = stablehlo.maximum %mloc, %mloc : "); tpu_w_tensor1(out, w[..], T, "f32"); tpu_w_str(out, w[..], "\n");
+    }
+    tpu_w_str(out, w[..], "    %mb = stablehlo.broadcast_in_dim %mglob, dims = [0] : ("); tpu_w_tensor1(out, w[..], T, "f32");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor2(out, w[..], T, VL, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %lsh = stablehlo.subtract "); tpu_w_ssa(out, w[..], logits); tpu_w_str(out, w[..], ", %mb : "); tpu_w_tensor2(out, w[..], T, VL, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %lexp = stablehlo.exponential %lsh : "); tpu_w_tensor2(out, w[..], T, VL, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %sloc = stablehlo.reduce(%lexp init: %z0f) applies stablehlo.add across dimensions = [1] : (");
+    tpu_w_tensor2(out, w[..], T, VL, "f32"); tpu_w_str(out, w[..], ", tensor<f32>) -> "); tpu_w_tensor1(out, w[..], T, "f32"); tpu_w_str(out, w[..], "\n");
+    if c.num_replicas > 1 {
+        tpu_w_str(out, w[..], "    %sglob = \"stablehlo.all_reduce\"(%sloc) ({\n    ^bb0(%a0: tensor<f32>, %a1: tensor<f32>):\n      %as = stablehlo.add %a0, %a1 : tensor<f32>\n      stablehlo.return %as : tensor<f32>\n    }) {");
+        tpu_w_replica_groups(out, w[..], c.num_replicas); tpu_w_str(out, w[..], "} : (");
+        tpu_w_tensor1(out, w[..], T, "f32"); tpu_w_str(out, w[..], ") -> "); tpu_w_tensor1(out, w[..], T, "f32"); tpu_w_str(out, w[..], "\n");
+    } else {
+        tpu_w_str(out, w[..], "    %sglob = stablehlo.maximum %sloc, %sloc : "); tpu_w_tensor1(out, w[..], T, "f32"); tpu_w_str(out, w[..], "\n");
+    }
+    tpu_w_str(out, w[..], "    %sb = stablehlo.broadcast_in_dim %sglob, dims = [0] : ("); tpu_w_tensor1(out, w[..], T, "f32");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor2(out, w[..], T, VL, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %probs = stablehlo.divide %lexp, %sb : "); tpu_w_tensor2(out, w[..], T, VL, "f32"); tpu_w_str(out, w[..], "\n");
+
+    tpu_w_str(out, w[..], "    %rid_u = \"stablehlo.replica_id\"() : () -> tensor<ui32>\n");
+    tpu_w_str(out, w[..], "    %rid = stablehlo.convert %rid_u : (tensor<ui32>) -> tensor<i32>\n");
+    tpu_w_str(out, w[..], "    %cvl = stablehlo.constant dense<"); tpu_w_int(out, w[..], VL); tpu_w_str(out, w[..], "> : tensor<i32>\n");
+    tpu_w_str(out, w[..], "    %vlo = stablehlo.multiply %rid, %cvl : tensor<i32>\n");
+    tpu_w_str(out, w[..], "    %vio = \"stablehlo.iota\"() {iota_dimension = 1 : i64} : () -> "); tpu_w_tensor2(out, w[..], T, VL, "i32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %vlo2 = stablehlo.broadcast_in_dim %vlo, dims = [] : (tensor<i32>) -> "); tpu_w_tensor2(out, w[..], T, VL, "i32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %gids = stablehlo.add %vio, %vlo2 : "); tpu_w_tensor2(out, w[..], T, VL, "i32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %tgt2 = stablehlo.broadcast_in_dim %target_ids, dims = [0] : ("); tpu_w_tensor1(out, w[..], T, "i32");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor2(out, w[..], T, VL, "i32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %istgt = stablehlo.compare EQ, %gids, %tgt2 : ("); tpu_w_tensor2(out, w[..], T, VL, "i32");
+    tpu_w_str(out, w[..], ", "); tpu_w_tensor2(out, w[..], T, VL, "i32"); tpu_w_str(out, w[..], ") -> "); tpu_w_tensor2(out, w[..], T, VL, "i1"); tpu_w_str(out, w[..], "\n");
+
+    tpu_w_str(out, w[..], "    %z2 = stablehlo.broadcast_in_dim %z0f, dims = [] : (tensor<f32>) -> "); tpu_w_tensor2(out, w[..], T, VL, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %o2 = stablehlo.broadcast_in_dim %onef, dims = [] : (tensor<f32>) -> "); tpu_w_tensor2(out, w[..], T, VL, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %ep2 = stablehlo.broadcast_in_dim %eps_ce, dims = [] : (tensor<f32>) -> "); tpu_w_tensor2(out, w[..], T, VL, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %pe = stablehlo.add %probs, %ep2 : "); tpu_w_tensor2(out, w[..], T, VL, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %logp = stablehlo.log %pe : "); tpu_w_tensor2(out, w[..], T, VL, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %nll_all = stablehlo.negate %logp : "); tpu_w_tensor2(out, w[..], T, VL, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %nll_sel = stablehlo.select %istgt, %nll_all, %z2 : "); tpu_w_tensor2(out, w[..], T, VL, "i1");
+    tpu_w_str(out, w[..], ", "); tpu_w_tensor2(out, w[..], T, VL, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %nll_loc = stablehlo.reduce(%nll_sel init: %z0f) applies stablehlo.add across dimensions = [1] : (");
+    tpu_w_tensor2(out, w[..], T, VL, "f32"); tpu_w_str(out, w[..], ", tensor<f32>) -> "); tpu_w_tensor1(out, w[..], T, "f32"); tpu_w_str(out, w[..], "\n");
+    if c.num_replicas > 1 {
+        tpu_w_str(out, w[..], "    %nll_g = \"stablehlo.all_reduce\"(%nll_loc) ({\n    ^bb0(%a0: tensor<f32>, %a1: tensor<f32>):\n      %as = stablehlo.add %a0, %a1 : tensor<f32>\n      stablehlo.return %as : tensor<f32>\n    }) {");
+        tpu_w_replica_groups(out, w[..], c.num_replicas); tpu_w_str(out, w[..], "} : (");
+        tpu_w_tensor1(out, w[..], T, "f32"); tpu_w_str(out, w[..], ") -> "); tpu_w_tensor1(out, w[..], T, "f32"); tpu_w_str(out, w[..], "\n");
+    } else {
+        tpu_w_str(out, w[..], "    %nll_g = stablehlo.maximum %nll_loc, %nll_loc : "); tpu_w_tensor1(out, w[..], T, "f32"); tpu_w_str(out, w[..], "\n");
+    }
+    tpu_w_str(out, w[..], "    %msum0 = stablehlo.reduce(%loss_mask init: %z0f) applies stablehlo.add across dimensions = [0] : (");
+    tpu_w_tensor1(out, w[..], T, "f32"); tpu_w_str(out, w[..], ", tensor<f32>) -> tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %msum = stablehlo.maximum %msum0, %onef : tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %nll_m = stablehlo.multiply %nll_g, %loss_mask : "); tpu_w_tensor1(out, w[..], T, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %lsum = stablehlo.reduce(%nll_m init: %z0f) applies stablehlo.add across dimensions = [0] : (");
+    tpu_w_tensor1(out, w[..], T, "f32"); tpu_w_str(out, w[..], ", tensor<f32>) -> tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %loss = stablehlo.divide %lsum, %msum : tensor<f32>\n");
+
+    tpu_w_str(out, w[..], "    %oh = stablehlo.select %istgt, %o2, %z2 : "); tpu_w_tensor2(out, w[..], T, VL, "i1");
+    tpu_w_str(out, w[..], ", "); tpu_w_tensor2(out, w[..], T, VL, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %dp0 = stablehlo.subtract %probs, %oh : "); tpu_w_tensor2(out, w[..], T, VL, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %ms_t = stablehlo.broadcast_in_dim %msum, dims = [] : (tensor<f32>) -> "); tpu_w_tensor1(out, w[..], T, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %mw = stablehlo.divide %loss_mask, %ms_t : "); tpu_w_tensor1(out, w[..], T, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %mw2 = stablehlo.broadcast_in_dim %mw, dims = [0] : ("); tpu_w_tensor1(out, w[..], T, "f32");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor2(out, w[..], T, VL, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %dp = stablehlo.multiply %dp0, %mw2 : "); tpu_w_tensor2(out, w[..], T, VL, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %dp_bf = stablehlo.convert %dp : ("); tpu_w_tensor2(out, w[..], T, VL, "f32");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor2(out, w[..], T, VL, "bf16"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %dh_loc = stablehlo.dot_general %dp_bf, %lm_head, contracting_dims = [1] x [0], precision = [DEFAULT, DEFAULT] : (");
+    tpu_w_tensor2(out, w[..], T, VL, "bf16"); tpu_w_str(out, w[..], ", "); tpu_w_tensor2(out, w[..], VL, D, "bf16");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor2(out, w[..], T, D, "f32"); tpu_w_str(out, w[..], "\n");
+    if c.num_replicas > 1 {
+        tpu_w_str(out, w[..], "    %dh = \"stablehlo.all_reduce\"(%dh_loc) ({\n    ^bb0(%a0: tensor<f32>, %a1: tensor<f32>):\n      %as = stablehlo.add %a0, %a1 : tensor<f32>\n      stablehlo.return %as : tensor<f32>\n    }) {");
+        tpu_w_replica_groups(out, w[..], c.num_replicas); tpu_w_str(out, w[..], "} : (");
+        tpu_w_tensor2(out, w[..], T, D, "f32"); tpu_w_str(out, w[..], ") -> "); tpu_w_tensor2(out, w[..], T, D, "f32"); tpu_w_str(out, w[..], "\n");
+    } else {
+        tpu_w_str(out, w[..], "    %dh = stablehlo.maximum %dh_loc, %dh_loc : "); tpu_w_tensor2(out, w[..], T, D, "f32"); tpu_w_str(out, w[..], "\n");
+    }
+    tpu_w_str(out, w[..], "    return %loss, %dh : tensor<f32>, "); tpu_w_tensor2(out, w[..], T, D, "f32"); tpu_w_str(out, w[..], "\n  }\n");
+
+    tpu_w_str(out, w[..], "  func.func @main(\n");
+    tpu_w_str(out, w[..], "      %x_hc_0: "); tpu_w_tensor3(out, w[..], T, H, D, "bf16"); tpu_w_str(out, w[..], ",\n");
+    tpu_w_str(out, w[..], "      %ple_emb: "); tpu_w_tensor2(out, w[..], T, PD, "bf16"); tpu_w_str(out, w[..], ",\n");
+    tpu_w_str(out, w[..], "      %target_ids: "); tpu_w_tensor1(out, w[..], T, "i32"); tpu_w_str(out, w[..], ",\n");
+    tpu_w_str(out, w[..], "      %loss_mask: "); tpu_w_tensor1(out, w[..], T, "f32"); tpu_w_str(out, w[..], ",\n");
+    tpu_w_str(out, w[..], "      %slot_lora_id: tensor<i32>,\n");
+    tpu_w_str(out, w[..], "      %slot_lora_scale: tensor<f32>,\n");
+    tpu_w_str(out, w[..], "      %hparams: tensor<6xf32>,\n");
+    tpu_w_str(out, w[..], "      %adam_bc: tensor<2xf32>,\n");
+    tpu_w_str(out, w[..], "      %theta_f32: "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], " {tf.aliasing_output = 3 : i32},\n");
+    tpu_w_str(out, w[..], "      %adam_m: "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], " {tf.aliasing_output = 4 : i32},\n");
+    tpu_w_str(out, w[..], "      %adam_v: "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], " {tf.aliasing_output = 5 : i32},\n");
+    c_no_lb := c; c_no_lb.lora_bank_k = 0;
+    q4s_w_static_weight_params(out, w[..], c_no_lb);
+    tpu_w_str(out, w[..], ",\n      %lb_gdn_qkv_a: "); tpu_q4_w_tensor4(out, w[..], KB, LG, LRK, D, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 6 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb_gdn_qkv_b: "); tpu_q4_w_tensor4(out, w[..], KB, LG, CD, LRK, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 7 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb_gdn_out_a: "); tpu_q4_w_tensor4(out, w[..], KB, LG, LRK, VD, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 8 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb_gdn_out_b: "); tpu_q4_w_tensor4(out, w[..], KB, LG, D, LRK, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 9 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb_qsa_q_a: "); tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 10 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb_qsa_q_b: "); tpu_q4_w_tensor4(out, w[..], KB, LQ, 2 * QD, LRK, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 11 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb_qsa_k_a: "); tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 12 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb_qsa_k_b: "); tpu_q4_w_tensor4(out, w[..], KB, LQ, KVD, LRK, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 13 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb_qsa_v_a: "); tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 14 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb_qsa_v_b: "); tpu_q4_w_tensor4(out, w[..], KB, LQ, KVD, LRK, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 15 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb_qsa_o_a: "); tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, QD, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 16 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb_qsa_o_b: "); tpu_q4_w_tensor4(out, w[..], KB, LQ, D, LRK, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 17 : i32}");
+    tpu_w_str(out, w[..], ") -> (\n      tensor<f32>, tensor<f32>, tensor<i32>, ");
+    tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], ",\n      ");
+    tpu_q4_w_tensor4(out, w[..], KB, LG, LRK, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LG, CD, LRK, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LG, LRK, VD, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LG, D, LRK, "bf16"); tpu_w_str(out, w[..], ",\n      ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, 2 * QD, LRK, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, KVD, LRK, "bf16"); tpu_w_str(out, w[..], ",\n      ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, KVD, LRK, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, QD, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, D, LRK, "bf16"); tpu_w_str(out, w[..], ") {\n");
+    w[0].next_id = 0;
+
+    tpu_w_str(out, w[..], "    %c0 = stablehlo.constant dense<0> : tensor<i32>\n");
+    tpu_w_str(out, w[..], "    %c1 = stablehlo.constant dense<1> : tensor<i32>\n");
+    tpu_w_str(out, w[..], "    %c2 = stablehlo.constant dense<2> : tensor<i32>\n");
+    tpu_w_str(out, w[..], "    %c3 = stablehlo.constant dense<3> : tensor<i32>\n");
+    tpu_w_str(out, w[..], "    %c4 = stablehlo.constant dense<4> : tensor<i32>\n");
+    tpu_w_str(out, w[..], "    %cT = stablehlo.constant dense<"); tpu_w_int(out, w[..], T); tpu_w_str(out, w[..], "> : tensor<i32>\n");
+    tpu_w_str(out, w[..], "    %nblk = stablehlo.constant dense<"); tpu_w_int(out, w[..], NBLK); tpu_w_str(out, w[..], "> : tensor<i32>\n");
+    tpu_w_str(out, w[..], "    %g_st = stablehlo.constant dense<"); tpu_w_int(out, w[..], G_ST); tpu_w_str(out, w[..], "> : tensor<i32>\n");
+    tpu_w_str(out, w[..], "    %q_st = stablehlo.constant dense<"); tpu_w_int(out, w[..], Q_ST); tpu_w_str(out, w[..], "> : tensor<i32>\n");
+    tpu_w_str(out, w[..], "    %any_lora = stablehlo.compare GT, %slot_lora_id, %c0 : (tensor<i32>, tensor<i32>) -> tensor<i1>\n");
+    tpu_w_str(out, w[..], "    %z0f = stablehlo.constant dense<0.0> : tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %z0b = stablehlo.constant dense<0.0> : tensor<bf16>\n");
+    tpu_w_str(out, w[..], "    %ple_hist_z = stablehlo.broadcast_in_dim %z0f, dims = [] : (tensor<f32>) -> "); tpu_w_tensor2(out, w[..], PH, HD, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %gdn_conv_z = stablehlo.broadcast_in_dim %z0f, dims = [] : (tensor<f32>) -> "); tpu_w_tensor2(out, w[..], GH, CD, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %gdn_s_z = stablehlo.broadcast_in_dim %z0f, dims = [] : (tensor<f32>) -> "); tpu_w_tensor3(out, w[..], HV, GD, GD, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %qsa_kv_z = stablehlo.broadcast_in_dim %z0b, dims = [] : (tensor<bf16>) -> "); tpu_w_tensor3(out, w[..], HKV, T, AD, "bf16"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %g_act_0 = stablehlo.broadcast_in_dim %z0b, dims = [] : (tensor<bf16>) -> "); tpu_w_tensor3(out, w[..], NG, T, D, "bf16"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %q_act_0 = stablehlo.broadcast_in_dim %z0b, dims = [] : (tensor<bf16>) -> "); tpu_w_tensor3(out, w[..], NQ, T, D, "bf16"); tpu_w_str(out, w[..], "\n");
+
+    tpu_w_str(out, w[..], "    %rc_t = \"stablehlo.slice\"(%rope_cos) {start_indices = array<i64: 0, 0>, limit_indices = array<i64: ");
+    tpu_w_int(out, w[..], T); tpu_w_str(out, w[..], ", "); tpu_w_int(out, w[..], HALF);
+    tpu_w_str(out, w[..], ">, strides = array<i64: 1, 1>} : ("); tpu_w_tensor2(out, w[..], c.max_ctx, HALF, "f32");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor2(out, w[..], T, HALF, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %rs_t = \"stablehlo.slice\"(%rope_sin) {start_indices = array<i64: 0, 0>, limit_indices = array<i64: ");
+    tpu_w_int(out, w[..], T); tpu_w_str(out, w[..], ", "); tpu_w_int(out, w[..], HALF);
+    tpu_w_str(out, w[..], ">, strides = array<i64: 1, 1>} : ("); tpu_w_tensor2(out, w[..], c.max_ctx, HALF, "f32");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor2(out, w[..], T, HALF, "f32"); tpu_w_str(out, w[..], "\n");
+
+    tpu_w_str(out, w[..], "    %floop:4 = \"stablehlo.while\"(%c0, %x_hc_0, %g_act_0, %q_act_0) ({\n");
+    tpu_w_str(out, w[..], "    ^bb0(%bi: tensor<i32>, %bx: "); tpu_w_tensor3(out, w[..], T, H, D, "bf16");
+    tpu_w_str(out, w[..], ", %bga: "); tpu_w_tensor3(out, w[..], NG, T, D, "bf16");
+    tpu_w_str(out, w[..], ", %bqa: "); tpu_w_tensor3(out, w[..], NQ, T, D, "bf16"); tpu_w_str(out, w[..], "):\n");
+    tpu_w_str(out, w[..], "      %ok = stablehlo.compare LT, %bi, %nblk : (tensor<i32>, tensor<i32>) -> tensor<i1>\n");
+    tpu_w_str(out, w[..], "      stablehlo.return %ok : tensor<i1>\n    }, {\n");
+    tpu_w_str(out, w[..], "    ^bb0(%blk: tensor<i32>, %x0: "); tpu_w_tensor3(out, w[..], T, H, D, "bf16");
+    tpu_w_str(out, w[..], ", %ga0: "); tpu_w_tensor3(out, w[..], NG, T, D, "bf16");
+    tpu_w_str(out, w[..], ", %qa0: "); tpu_w_tensor3(out, w[..], NQ, T, D, "bf16"); tpu_w_str(out, w[..], "):\n");
+    tpu_w_str(out, w[..], "      %g0 = stablehlo.multiply %blk, %c3 : tensor<i32>\n");
+    tpu_w_str(out, w[..], "      %g1 = stablehlo.add %g0, %c1 : tensor<i32>\n");
+    tpu_w_str(out, w[..], "      %g2 = stablehlo.add %g0, %c2 : tensor<i32>\n");
+    tpu_w_str(out, w[..], "      %l0 = stablehlo.multiply %blk, %c4 : tensor<i32>\n");
+    tpu_w_str(out, w[..], "      %l1 = stablehlo.add %l0, %c1 : tensor<i32>\n");
+    tpu_w_str(out, w[..], "      %l2 = stablehlo.add %l0, %c2 : tensor<i32>\n");
+    tpu_w_str(out, w[..], "      %l3 = stablehlo.add %l0, %c3 : tensor<i32>\n");
+
+    q4s_v2_emit_save_act(out, w[..], "sg0", "%x0", "%ga0", "%g0", G_ST, NG, T, H, D);
+    q4s_v2_emit_gdn_call(out, w[..], ct, T, "s0", "%x0", "%g0", "%l0");
+
+    tpu_w_str(out, w[..], "      %is_b0 = stablehlo.compare EQ, %blk, %c0 : (tensor<i32>, tensor<i32>) -> tensor<i1>\n");
+    tpu_w_str(out, w[..], "      %x_ple = \"stablehlo.if\"(%is_b0) ({\n");
+    tpu_w_str(out, w[..], "        %pr:2 = func.call @q4s_ple(%s0_res#0, %ple_emb, %ple_hist_z, %cT, %ple_w_key, %ple_w_val, %ple_w_conv, %ple_w_nkey, %ple_w_nq, %ple_w_nc) : (");
+    tpu_w_tensor3(out, w[..], T, H, D, "bf16"); tpu_w_str(out, w[..], ", "); tpu_w_tensor2(out, w[..], T, PD, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor2(out, w[..], PH, HD, "f32"); tpu_w_str(out, w[..], ", tensor<i32>, ");
+    tpu_w_tensor2(out, w[..], HD, PD, "bf16"); tpu_w_str(out, w[..], ", "); tpu_w_tensor2(out, w[..], D, PD, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor2(out, w[..], HD, PK, "f32"); tpu_w_str(out, w[..], ", "); tpu_w_tensor2(out, w[..], H, D, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor2(out, w[..], H, D, "f32"); tpu_w_str(out, w[..], ", "); tpu_w_tensor2(out, w[..], H, D, "f32"); tpu_w_str(out, w[..], ") -> (");
+    tpu_w_tensor3(out, w[..], T, H, D, "bf16"); tpu_w_str(out, w[..], ", "); tpu_w_tensor2(out, w[..], PH, HD, "f32"); tpu_w_str(out, w[..], ")\n");
+    tpu_w_str(out, w[..], "        stablehlo.return %pr#0 : "); tpu_w_tensor3(out, w[..], T, H, D, "bf16"); tpu_w_str(out, w[..], "\n      }, {\n");
+    tpu_w_str(out, w[..], "        stablehlo.return %s0_res#0 : "); tpu_w_tensor3(out, w[..], T, H, D, "bf16"); tpu_w_str(out, w[..], "\n      }) : (tensor<i1>) -> ");
+    tpu_w_tensor3(out, w[..], T, H, D, "bf16"); tpu_w_str(out, w[..], "\n");
+
+    q4s_v2_emit_save_act(out, w[..], "sg1", "%x_ple", "%sg0_act", "%g1", G_ST, NG, T, H, D);
+    q4s_v2_emit_gdn_call(out, w[..], ct, T, "s1", "%x_ple", "%g1", "%l1");
+
+    q4s_v2_emit_save_act(out, w[..], "sg2", "%s1_res#0", "%sg1_act", "%g2", G_ST, NG, T, H, D);
+    q4s_v2_emit_gdn_call(out, w[..], ct, T, "s2", "%s1_res#0", "%g2", "%l2");
+
+    q4s_v2_emit_save_act(out, w[..], "sq3", "%s2_res#0", "%qa0", "%blk", Q_ST, NQ, T, H, D);
+    tpu_w_str(out, w[..], "      %qres:3 = func.call @q4s_qsa_layer(%s2_res#0, %blk, %l3, %c0, %qsa_kv_z, %qsa_kv_z, %rc_t, %rs_t, ");
+    tpu_w_str(out, w[..], "%ahc_norm, %ahc_dn, %ahc_up, %ahc_inj, %mhc_norm, %mhc_dn, %mhc_up, %mhc_inj, ");
+    tpu_w_str(out, w[..], "%qsa_w_q, %qsa_w_k, %qsa_w_v, %qsa_w_o, %qsa_q_norm, %qsa_k_norm, %router_w, %w_exp_gu, %w_exp_dn, ");
+    if c.moe_int8 { tpu_w_str(out, w[..], "%w_exp_gu_sc, %w_exp_dn_sc, "); }
+    tpu_w_str(out, w[..], "%w_sh_gate, %w_sh_g, %w_sh_u, %w_sh_d, %any_lora, %slot_lora_id, %slot_lora_scale, ");
+    tpu_w_str(out, w[..], "%lb_qsa_q_a, %lb_qsa_q_b, %lb_qsa_k_a, %lb_qsa_k_b, %lb_qsa_v_a, %lb_qsa_v_b, %lb_qsa_o_a, %lb_qsa_o_b) : (");
+    tpu_w_tensor3(out, w[..], T, H, D, "bf16"); tpu_w_str(out, w[..], ", tensor<i32>, tensor<i32>, tensor<i32>, ");
+    tpu_w_tensor3(out, w[..], HKV, T, AD, "bf16"); tpu_w_str(out, w[..], ", "); tpu_w_tensor3(out, w[..], HKV, T, AD, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor2(out, w[..], T, HALF, "f32"); tpu_w_str(out, w[..], ", "); tpu_w_tensor2(out, w[..], T, HALF, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor3(out, w[..], L, H, D, "f32"); tpu_w_str(out, w[..], ", "); tpu_w_tensor3(out, w[..], L, LR, HD, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor3(out, w[..], L, HD, LR, "bf16"); tpu_w_str(out, w[..], ", "); tpu_w_tensor3(out, w[..], L, H, HD, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor3(out, w[..], L, H, D, "f32"); tpu_w_str(out, w[..], ", "); tpu_w_tensor3(out, w[..], L, LR, HD, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor3(out, w[..], L, HD, LR, "bf16"); tpu_w_str(out, w[..], ", "); tpu_w_tensor3(out, w[..], L, H, HD, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor3(out, w[..], LQ, 2 * QD, D, "bf16"); tpu_w_str(out, w[..], ", "); tpu_w_tensor3(out, w[..], LQ, KVD, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor3(out, w[..], LQ, KVD, D, "bf16"); tpu_w_str(out, w[..], ", "); tpu_w_tensor3(out, w[..], LQ, D, QD, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor2(out, w[..], LQ, AD, "f32"); tpu_w_str(out, w[..], ", "); tpu_w_tensor2(out, w[..], LQ, AD, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor3(out, w[..], L, E, D, "f32"); tpu_w_str(out, w[..], ", "); tpu_q4_w_tensor4(out, w[..], L, EL, 2 * FF, D, wdt); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], L, EL, D, FF, wdt); tpu_w_str(out, w[..], ", ");
+    if c.moe_int8 {
+        tpu_w_tensor3(out, w[..], L, EL, 2 * FF, "f32"); tpu_w_str(out, w[..], ", ");
+        tpu_w_tensor3(out, w[..], L, EL, D, "f32"); tpu_w_str(out, w[..], ", ");
+    }
+    tpu_w_tensor3(out, w[..], L, 1, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor3(out, w[..], L, SF, D, "bf16"); tpu_w_str(out, w[..], ", "); tpu_w_tensor3(out, w[..], L, SF, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor3(out, w[..], L, D, SF, "bf16"); tpu_w_str(out, w[..], ", tensor<i1>, tensor<i32>, tensor<f32>, ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, 2 * QD, LRK, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, KVD, LRK, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, KVD, LRK, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, QD, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, D, LRK, "bf16");
+    tpu_w_str(out, w[..], ") -> ("); tpu_w_tensor3(out, w[..], T, H, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor3(out, w[..], HKV, T, AD, "bf16"); tpu_w_str(out, w[..], ", "); tpu_w_tensor3(out, w[..], HKV, T, AD, "bf16"); tpu_w_str(out, w[..], ")\n");
+
+    tpu_w_str(out, w[..], "      %bn = stablehlo.add %blk, %c1 : tensor<i32>\n");
+    tpu_w_str(out, w[..], "      stablehlo.return %bn, %qres#0, %sg2_act, %sq3_act : tensor<i32>, ");
+    tpu_w_tensor3(out, w[..], T, H, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor3(out, w[..], NG, T, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor3(out, w[..], NQ, T, D, "bf16"); tpu_w_str(out, w[..], "\n    }) : (tensor<i32>, ");
+    tpu_w_tensor3(out, w[..], T, H, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor3(out, w[..], NG, T, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor3(out, w[..], NQ, T, D, "bf16"); tpu_w_str(out, w[..], ") -> (tensor<i32>, ");
+    tpu_w_tensor3(out, w[..], T, H, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor3(out, w[..], NG, T, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor3(out, w[..], NQ, T, D, "bf16"); tpu_w_str(out, w[..], ")\n");
+
+    tpu_w_str(out, w[..], "    %ce:2 = func.call @q4s_v2_ce_head(%floop#1, %target_ids, %loss_mask, %ohc_norm, %ohc_dn, %ohc_up, %lm_head) : (");
+    tpu_w_tensor3(out, w[..], T, H, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor1(out, w[..], T, "i32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor1(out, w[..], T, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor2(out, w[..], H, D, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor2(out, w[..], LR, HD, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor2(out, w[..], HD, LR, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor2(out, w[..], VL, D, "bf16"); tpu_w_str(out, w[..], ") -> (tensor<f32>, ");
+    tpu_w_tensor2(out, w[..], T, D, "f32"); tpu_w_str(out, w[..], ")\n");
+
+    off: s64 = 0;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%theta_f32", "w_gq_a", NP, off, NG, LRK, D); off += cast(s64) NG * LRK * D;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%theta_f32", "w_gq_b", NP, off, NG, CD, LRK); off += cast(s64) NG * CD * LRK;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%theta_f32", "w_go_a", NP, off, NG, LRK, VD); off += cast(s64) NG * LRK * VD;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%theta_f32", "w_go_b", NP, off, NG, D, LRK); off += cast(s64) NG * D * LRK;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%theta_f32", "w_qq_a", NP, off, NQ, LRK, D); off += cast(s64) NQ * LRK * D;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%theta_f32", "w_qq_b", NP, off, NQ, 2 * QD, LRK); off += cast(s64) NQ * (2 * QD) * LRK;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%theta_f32", "w_qk_a", NP, off, NQ, LRK, D); off += cast(s64) NQ * LRK * D;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%theta_f32", "w_qk_b", NP, off, NQ, KVD, LRK); off += cast(s64) NQ * KVD * LRK;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%theta_f32", "w_qv_a", NP, off, NQ, LRK, D); off += cast(s64) NQ * LRK * D;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%theta_f32", "w_qv_b", NP, off, NQ, KVD, LRK); off += cast(s64) NQ * KVD * LRK;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%theta_f32", "w_qo_a", NP, off, NQ, LRK, QD); off += cast(s64) NQ * LRK * QD;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%theta_f32", "w_qo_b", NP, off, NQ, D, LRK); off += cast(s64) NQ * D * LRK;
+
+    tpu_w_str(out, w[..], "    %dh_g = stablehlo.broadcast_in_dim %ce#1, dims = [1, 2] : ("); tpu_w_tensor2(out, w[..], T, D, "f32");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor3(out, w[..], NG, T, D, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %dh_q = stablehlo.broadcast_in_dim %ce#1, dims = [1, 2] : ("); tpu_w_tensor2(out, w[..], T, D, "f32");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor3(out, w[..], NQ, T, D, "f32"); tpu_w_str(out, w[..], "\n");
+
+    tpu_w_str(out, w[..], "    %wz_tr = \"stablehlo.slice\"(%gdn_w_z) {start_indices = array<i64: "); tpu_w_int(out, w[..], G_ST);
+    tpu_w_str(out, w[..], ", 0, 0>, limit_indices = array<i64: "); tpu_w_int(out, w[..], G_ST + NG);
+    tpu_w_str(out, w[..], ", "); tpu_w_int(out, w[..], VD); tpu_w_str(out, w[..], ", "); tpu_w_int(out, w[..], D);
+    tpu_w_str(out, w[..], ">, strides = array<i64: 1, 1, 1>} : ("); tpu_w_tensor3(out, w[..], LG, VD, D, "bf16");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor3(out, w[..], NG, VD, D, "bf16"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %wo_g_tr = \"stablehlo.slice\"(%gdn_w_out) {start_indices = array<i64: "); tpu_w_int(out, w[..], G_ST);
+    tpu_w_str(out, w[..], ", 0, 0>, limit_indices = array<i64: "); tpu_w_int(out, w[..], G_ST + NG);
+    tpu_w_str(out, w[..], ", "); tpu_w_int(out, w[..], D); tpu_w_str(out, w[..], ", "); tpu_w_int(out, w[..], VD);
+    tpu_w_str(out, w[..], ">, strides = array<i64: 1, 1, 1>} : ("); tpu_w_tensor3(out, w[..], LG, D, VD, "bf16");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor3(out, w[..], NG, D, VD, "bf16"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %wq_tr = \"stablehlo.slice\"(%qsa_w_q) {start_indices = array<i64: "); tpu_w_int(out, w[..], Q_ST);
+    tpu_w_str(out, w[..], ", 0, 0>, limit_indices = array<i64: "); tpu_w_int(out, w[..], Q_ST + NQ);
+    tpu_w_str(out, w[..], ", "); tpu_w_int(out, w[..], QD); tpu_w_str(out, w[..], ", "); tpu_w_int(out, w[..], D);
+    tpu_w_str(out, w[..], ">, strides = array<i64: 1, 1, 1>} : ("); tpu_w_tensor3(out, w[..], LQ, 2 * QD, D, "bf16");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor3(out, w[..], NQ, QD, D, "bf16"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %wo_q_tr = \"stablehlo.slice\"(%qsa_w_o) {start_indices = array<i64: "); tpu_w_int(out, w[..], Q_ST);
+    tpu_w_str(out, w[..], ", 0, 0>, limit_indices = array<i64: "); tpu_w_int(out, w[..], Q_ST + NQ);
+    tpu_w_str(out, w[..], ", "); tpu_w_int(out, w[..], D); tpu_w_str(out, w[..], ", "); tpu_w_int(out, w[..], QD);
+    tpu_w_str(out, w[..], ">, strides = array<i64: 1, 1, 1>} : ("); tpu_w_tensor3(out, w[..], LQ, D, QD, "bf16");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor3(out, w[..], NQ, D, QD, "bf16"); tpu_w_str(out, w[..], "\n");
+
+    tpu_w_str(out, w[..], "    %yg_f = stablehlo.dot_general %floop#2, %wz_tr, batching_dims = [0] x [0], contracting_dims = [2] x [2], precision = [DEFAULT, DEFAULT] : (");
+    tpu_w_tensor3(out, w[..], NG, T, D, "bf16"); tpu_w_str(out, w[..], ", "); tpu_w_tensor3(out, w[..], NG, VD, D, "bf16");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor3(out, w[..], NG, T, VD, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %yg_b = stablehlo.convert %yg_f : ("); tpu_w_tensor3(out, w[..], NG, T, VD, "f32");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor3(out, w[..], NG, T, VD, "bf16"); tpu_w_str(out, w[..], "\n");
+    q4s_v2_emit_lora_pair_grad(out, w[..], "go", "%yg_b", "%dh_g", "%w_go_a", "%w_go_b", NG, T, LRK, VD, D, false, c.tp_attn, c.num_replicas);
+
+    tpu_w_str(out, w[..], "    %dh_gb = stablehlo.convert %dh_g : ("); tpu_w_tensor3(out, w[..], NG, T, D, "f32");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor3(out, w[..], NG, T, D, "bf16"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %dy_v = stablehlo.dot_general %dh_gb, %wo_g_tr, batching_dims = [0] x [0], contracting_dims = [2] x [1], precision = [DEFAULT, DEFAULT] : (");
+    tpu_w_tensor3(out, w[..], NG, T, D, "bf16"); tpu_w_str(out, w[..], ", "); tpu_w_tensor3(out, w[..], NG, D, VD, "bf16");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor3(out, w[..], NG, T, VD, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %z_kq = stablehlo.broadcast_in_dim %z0f, dims = [] : (tensor<f32>) -> "); tpu_w_tensor3(out, w[..], NG, T, 2 * HK * GD, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %dy_qkv = stablehlo.concatenate %z_kq, %dy_v, dim = 2 : (");
+    tpu_w_tensor3(out, w[..], NG, T, 2 * HK * GD, "f32"); tpu_w_str(out, w[..], ", "); tpu_w_tensor3(out, w[..], NG, T, VD, "f32");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor3(out, w[..], NG, T, CD, "f32"); tpu_w_str(out, w[..], "\n");
+    q4s_v2_emit_lora_pair_grad(out, w[..], "gq", "%floop#2", "%dy_qkv", "%w_gq_a", "%w_gq_b", NG, T, LRK, D, CD, c.tp_attn, false, c.num_replicas);
+
+    tpu_w_str(out, w[..], "    %yq_f = stablehlo.dot_general %floop#3, %wq_tr, batching_dims = [0] x [0], contracting_dims = [2] x [2], precision = [DEFAULT, DEFAULT] : (");
+    tpu_w_tensor3(out, w[..], NQ, T, D, "bf16"); tpu_w_str(out, w[..], ", "); tpu_w_tensor3(out, w[..], NQ, QD, D, "bf16");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor3(out, w[..], NQ, T, QD, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %yq_b = stablehlo.convert %yq_f : ("); tpu_w_tensor3(out, w[..], NQ, T, QD, "f32");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor3(out, w[..], NQ, T, QD, "bf16"); tpu_w_str(out, w[..], "\n");
+    q4s_v2_emit_lora_pair_grad(out, w[..], "qo", "%yq_b", "%dh_q", "%w_qo_a", "%w_qo_b", NQ, T, LRK, QD, D, false, c.tp_attn, c.num_replicas);
+
+    tpu_w_str(out, w[..], "    %dh_qb = stablehlo.convert %dh_q : ("); tpu_w_tensor3(out, w[..], NQ, T, D, "f32");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor3(out, w[..], NQ, T, D, "bf16"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %dy_q0 = stablehlo.dot_general %dh_qb, %wo_q_tr, batching_dims = [0] x [0], contracting_dims = [2] x [1], precision = [DEFAULT, DEFAULT] : (");
+    tpu_w_tensor3(out, w[..], NQ, T, D, "bf16"); tpu_w_str(out, w[..], ", "); tpu_w_tensor3(out, w[..], NQ, D, QD, "bf16");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor3(out, w[..], NQ, T, QD, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %z_qg = stablehlo.broadcast_in_dim %z0f, dims = [] : (tensor<f32>) -> "); tpu_w_tensor3(out, w[..], NQ, T, QD, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %dy_q2 = stablehlo.concatenate %dy_q0, %z_qg, dim = 2 : (");
+    tpu_w_tensor3(out, w[..], NQ, T, QD, "f32"); tpu_w_str(out, w[..], ", "); tpu_w_tensor3(out, w[..], NQ, T, QD, "f32");
+    tpu_w_str(out, w[..], ") -> "); tpu_w_tensor3(out, w[..], NQ, T, 2 * QD, "f32"); tpu_w_str(out, w[..], "\n");
+    q4s_v2_emit_lora_pair_grad(out, w[..], "qq", "%floop#3", "%dy_q2", "%w_qq_a", "%w_qq_b", NQ, T, LRK, D, 2 * QD, c.tp_attn, false, c.num_replicas);
+
+    GRP := HQ / HKV;
+    tpu_w_str(out, w[..], "    %dy_g4 = stablehlo.reshape %dy_q0 : ("); tpu_w_tensor3(out, w[..], NQ, T, QD, "f32");
+    tpu_w_str(out, w[..], ") -> "); tpu_q4_w_tensor4(out, w[..], NQ, T, GRP, KVD, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %dy_kv = stablehlo.reduce(%dy_g4 init: %z0f) applies stablehlo.add across dimensions = [2] : (");
+    tpu_q4_w_tensor4(out, w[..], NQ, T, GRP, KVD, "f32"); tpu_w_str(out, w[..], ", tensor<f32>) -> ");
+    tpu_w_tensor3(out, w[..], NQ, T, KVD, "f32"); tpu_w_str(out, w[..], "\n");
+    q4s_v2_emit_lora_pair_grad(out, w[..], "qk", "%floop#3", "%dy_kv", "%w_qk_a", "%w_qk_b", NQ, T, LRK, D, KVD, c.tp_attn, false, c.num_replicas);
+    q4s_v2_emit_lora_pair_grad(out, w[..], "qv", "%floop#3", "%dy_kv", "%w_qv_a", "%w_qv_b", NQ, T, LRK, D, KVD, c.tp_attn, false, c.num_replicas);
+
+    tpu_w_str(out, w[..], "    %g_flat = stablehlo.concatenate %gq_ga_f, %gq_gb_f, %go_ga_f, %go_gb_f, %qq_ga_f, %qq_gb_f, %qk_ga_f, %qk_gb_f, %qv_ga_f, %qv_gb_f, %qo_ga_f, %qo_gb_f, dim = 0 : (");
+    tpu_w_tensor1(out, w[..], NG * LRK * D, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor1(out, w[..], NG * CD * LRK, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor1(out, w[..], NG * LRK * VD, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor1(out, w[..], NG * D * LRK, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor1(out, w[..], NQ * LRK * D, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor1(out, w[..], NQ * (2 * QD) * LRK, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor1(out, w[..], NQ * LRK * D, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor1(out, w[..], NQ * KVD * LRK, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor1(out, w[..], NQ * LRK * D, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor1(out, w[..], NQ * KVD * LRK, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor1(out, w[..], NQ * LRK * QD, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor1(out, w[..], NQ * D * LRK, "f32"); tpu_w_str(out, w[..], ") -> ");
+    tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+
+    tpu_w_str(out, w[..], "    %g_sq = stablehlo.multiply %g_flat, %g_flat : "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %gn_sq_loc = stablehlo.reduce(%g_sq init: %z0f) applies stablehlo.add across dimensions = [0] : (");
+    tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], ", tensor<f32>) -> tensor<f32>\n");
+    if c.num_replicas > 1 {
+        tpu_w_str(out, w[..], "    %gn_sq = \"stablehlo.all_reduce\"(%gn_sq_loc) ({\n    ^bb0(%a0: tensor<f32>, %a1: tensor<f32>):\n      %as = stablehlo.add %a0, %a1 : tensor<f32>\n      stablehlo.return %as : tensor<f32>\n    }) {");
+        tpu_w_replica_groups(out, w[..], c.num_replicas); tpu_w_str(out, w[..], "} : (tensor<f32>) -> tensor<f32>\n");
+    } else {
+        tpu_w_str(out, w[..], "    %gn_sq = stablehlo.maximum %gn_sq_loc, %gn_sq_loc : tensor<f32>\n");
+    }
+    tpu_w_str(out, w[..], "    %gnorm = stablehlo.sqrt %gn_sq : tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %fin_l = stablehlo.is_finite %ce#0 : (tensor<f32>) -> tensor<i1>\n");
+    tpu_w_str(out, w[..], "    %fin_g = stablehlo.is_finite %gnorm : (tensor<f32>) -> tensor<i1>\n");
+    tpu_w_str(out, w[..], "    %step_fin = stablehlo.and %fin_l, %fin_g : tensor<i1>\n");
+    tpu_w_str(out, w[..], "    %step_fin_i32 = stablehlo.select %step_fin, %c1, %c0 : tensor<i1>, tensor<i32>\n");
+
+    tpu_w_str(out, w[..], "    %hp0 = \"stablehlo.slice\"(%hparams) {start_indices = array<i64: 0>, limit_indices = array<i64: 1>, strides = array<i64: 1>} : (tensor<6xf32>) -> tensor<1xf32>\n");
+    tpu_w_str(out, w[..], "    %lr = stablehlo.reshape %hp0 : (tensor<1xf32>) -> tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %hp1 = \"stablehlo.slice\"(%hparams) {start_indices = array<i64: 1>, limit_indices = array<i64: 2>, strides = array<i64: 1>} : (tensor<6xf32>) -> tensor<1xf32>\n");
+    tpu_w_str(out, w[..], "    %b1 = stablehlo.reshape %hp1 : (tensor<1xf32>) -> tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %hp2 = \"stablehlo.slice\"(%hparams) {start_indices = array<i64: 2>, limit_indices = array<i64: 3>, strides = array<i64: 1>} : (tensor<6xf32>) -> tensor<1xf32>\n");
+    tpu_w_str(out, w[..], "    %b2 = stablehlo.reshape %hp2 : (tensor<1xf32>) -> tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %hp3 = \"stablehlo.slice\"(%hparams) {start_indices = array<i64: 3>, limit_indices = array<i64: 4>, strides = array<i64: 1>} : (tensor<6xf32>) -> tensor<1xf32>\n");
+    tpu_w_str(out, w[..], "    %eps = stablehlo.reshape %hp3 : (tensor<1xf32>) -> tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %hp4 = \"stablehlo.slice\"(%hparams) {start_indices = array<i64: 4>, limit_indices = array<i64: 5>, strides = array<i64: 1>} : (tensor<6xf32>) -> tensor<1xf32>\n");
+    tpu_w_str(out, w[..], "    %wd = stablehlo.reshape %hp4 : (tensor<1xf32>) -> tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %hp5 = \"stablehlo.slice\"(%hparams) {start_indices = array<i64: 5>, limit_indices = array<i64: 6>, strides = array<i64: 1>} : (tensor<6xf32>) -> tensor<1xf32>\n");
+    tpu_w_str(out, w[..], "    %mgn = stablehlo.reshape %hp5 : (tensor<1xf32>) -> tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %bc0s = \"stablehlo.slice\"(%adam_bc) {start_indices = array<i64: 0>, limit_indices = array<i64: 1>, strides = array<i64: 1>} : (tensor<2xf32>) -> tensor<1xf32>\n");
+    tpu_w_str(out, w[..], "    %bc1 = stablehlo.reshape %bc0s : (tensor<1xf32>) -> tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %bc1s = \"stablehlo.slice\"(%adam_bc) {start_indices = array<i64: 1>, limit_indices = array<i64: 2>, strides = array<i64: 1>} : (tensor<2xf32>) -> tensor<1xf32>\n");
+    tpu_w_str(out, w[..], "    %bc2 = stablehlo.reshape %bc1s : (tensor<1xf32>) -> tensor<f32>\n");
+
+    tpu_w_str(out, w[..], "    %onef = stablehlo.constant dense<1.0> : tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %ceps = stablehlo.constant dense<1.0e-6> : tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %gn_den = stablehlo.add %gnorm, %ceps : tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %clip_r = stablehlo.divide %mgn, %gn_den : tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %clip_s = stablehlo.minimum %onef, %clip_r : tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %clip_v = stablehlo.broadcast_in_dim %clip_s, dims = [] : (tensor<f32>) -> "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %gc = stablehlo.multiply %g_flat, %clip_v : "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+
+    tpu_w_str(out, w[..], "    %om_b1 = stablehlo.subtract %onef, %b1 : tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %om_b2 = stablehlo.subtract %onef, %b2 : tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %lr_wd = stablehlo.multiply %lr, %wd : tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %dec_s = stablehlo.subtract %onef, %lr_wd : tensor<f32>\n");
+    tpu_w_str(out, w[..], "    %b1_v = stablehlo.broadcast_in_dim %b1, dims = [] : (tensor<f32>) -> "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %omb1_v = stablehlo.broadcast_in_dim %om_b1, dims = [] : (tensor<f32>) -> "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %b2_v = stablehlo.broadcast_in_dim %b2, dims = [] : (tensor<f32>) -> "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %omb2_v = stablehlo.broadcast_in_dim %om_b2, dims = [] : (tensor<f32>) -> "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %bc1_v = stablehlo.broadcast_in_dim %bc1, dims = [] : (tensor<f32>) -> "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %bc2_v = stablehlo.broadcast_in_dim %bc2, dims = [] : (tensor<f32>) -> "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %lr_v = stablehlo.broadcast_in_dim %lr, dims = [] : (tensor<f32>) -> "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %eps_v = stablehlo.broadcast_in_dim %eps, dims = [] : (tensor<f32>) -> "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %dec_v = stablehlo.broadcast_in_dim %dec_s, dims = [] : (tensor<f32>) -> "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %fin_v = stablehlo.broadcast_in_dim %step_fin, dims = [] : (tensor<i1>) -> "); tpu_w_tensor1(out, w[..], NP_I, "i1"); tpu_w_str(out, w[..], "\n");
+
+    tpu_w_str(out, w[..], "    %m0 = stablehlo.multiply %adam_m, %b1_v : "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %m1 = stablehlo.multiply %gc, %omb1_v : "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %m_cand = stablehlo.add %m0, %m1 : "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %gc2 = stablehlo.multiply %gc, %gc : "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %v0 = stablehlo.multiply %adam_v, %b2_v : "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %v1 = stablehlo.multiply %gc2, %omb2_v : "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %v_cand = stablehlo.add %v0, %v1 : "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %m_hat = stablehlo.multiply %m_cand, %bc1_v : "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %v_hat = stablehlo.multiply %v_cand, %bc2_v : "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %v_rt = stablehlo.sqrt %v_hat : "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %den = stablehlo.add %v_rt, %eps_v : "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %upd0 = stablehlo.divide %m_hat, %den : "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %upd = stablehlo.multiply %upd0, %lr_v : "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %th_dec = stablehlo.multiply %theta_f32, %dec_v : "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %th_cand = stablehlo.subtract %th_dec, %upd : "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %th_new = stablehlo.select %fin_v, %th_cand, %theta_f32 : "); tpu_w_tensor1(out, w[..], NP_I, "i1"); tpu_w_str(out, w[..], ", "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %m_new = stablehlo.select %fin_v, %m_cand, %adam_m : "); tpu_w_tensor1(out, w[..], NP_I, "i1"); tpu_w_str(out, w[..], ", "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+    tpu_w_str(out, w[..], "    %v_new = stablehlo.select %fin_v, %v_cand, %adam_v : "); tpu_w_tensor1(out, w[..], NP_I, "i1"); tpu_w_str(out, w[..], ", "); tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], "\n");
+
+    off = 0;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%th_new", "n_gq_a", NP, off, NG, LRK, D); off += cast(s64) NG * LRK * D;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%th_new", "n_gq_b", NP, off, NG, CD, LRK); off += cast(s64) NG * CD * LRK;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%th_new", "n_go_a", NP, off, NG, LRK, VD); off += cast(s64) NG * LRK * VD;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%th_new", "n_go_b", NP, off, NG, D, LRK); off += cast(s64) NG * D * LRK;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%th_new", "n_qq_a", NP, off, NQ, LRK, D); off += cast(s64) NQ * LRK * D;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%th_new", "n_qq_b", NP, off, NQ, 2 * QD, LRK); off += cast(s64) NQ * (2 * QD) * LRK;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%th_new", "n_qk_a", NP, off, NQ, LRK, D); off += cast(s64) NQ * LRK * D;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%th_new", "n_qk_b", NP, off, NQ, KVD, LRK); off += cast(s64) NQ * KVD * LRK;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%th_new", "n_qv_a", NP, off, NQ, LRK, D); off += cast(s64) NQ * LRK * D;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%th_new", "n_qv_b", NP, off, NQ, KVD, LRK); off += cast(s64) NQ * KVD * LRK;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%th_new", "n_qo_a", NP, off, NQ, LRK, QD); off += cast(s64) NQ * LRK * QD;
+    q4s_v2_emit_unpack_bf16(out, w[..], "%th_new", "n_qo_b", NP, off, NQ, D, LRK); off += cast(s64) NQ * D * LRK;
+
+    q4s_v2_emit_scatter_lb(out, w[..], "%lb_gdn_qkv_a", "lb0_n", "n_gq_a", KB, LG, NG, LRK, D, "%g_st");
+    q4s_v2_emit_scatter_lb(out, w[..], "%lb_gdn_qkv_b", "lb1_n", "n_gq_b", KB, LG, NG, CD, LRK, "%g_st");
+    q4s_v2_emit_scatter_lb(out, w[..], "%lb_gdn_out_a", "lb2_n", "n_go_a", KB, LG, NG, LRK, VD, "%g_st");
+    q4s_v2_emit_scatter_lb(out, w[..], "%lb_gdn_out_b", "lb3_n", "n_go_b", KB, LG, NG, D, LRK, "%g_st");
+    q4s_v2_emit_scatter_lb(out, w[..], "%lb_qsa_q_a",   "lb4_n", "n_qq_a", KB, LQ, NQ, LRK, D, "%q_st");
+    q4s_v2_emit_scatter_lb(out, w[..], "%lb_qsa_q_b",   "lb5_n", "n_qq_b", KB, LQ, NQ, 2 * QD, LRK, "%q_st");
+    q4s_v2_emit_scatter_lb(out, w[..], "%lb_qsa_k_a",   "lb6_n", "n_qk_a", KB, LQ, NQ, LRK, D, "%q_st");
+    q4s_v2_emit_scatter_lb(out, w[..], "%lb_qsa_k_b",   "lb7_n", "n_qk_b", KB, LQ, NQ, KVD, LRK, "%q_st");
+    q4s_v2_emit_scatter_lb(out, w[..], "%lb_qsa_v_a",   "lb8_n", "n_qv_a", KB, LQ, NQ, LRK, D, "%q_st");
+    q4s_v2_emit_scatter_lb(out, w[..], "%lb_qsa_v_b",   "lb9_n", "n_qv_b", KB, LQ, NQ, KVD, LRK, "%q_st");
+    q4s_v2_emit_scatter_lb(out, w[..], "%lb_qsa_o_a",   "lb10_n", "n_qo_a", KB, LQ, NQ, LRK, QD, "%q_st");
+    q4s_v2_emit_scatter_lb(out, w[..], "%lb_qsa_o_b",   "lb11_n", "n_qo_b", KB, LQ, NQ, D, LRK, "%q_st");
+
+    tpu_w_str(out, w[..], "    return %ce#0, %gnorm, %step_fin_i32, %th_new, %m_new, %v_new, %lb0_n, %lb1_n, %lb2_n, %lb3_n, %lb4_n, %lb5_n, %lb6_n, %lb7_n, %lb8_n, %lb9_n, %lb10_n, %lb11_n : tensor<f32>, tensor<f32>, tensor<i32>, ");
+    tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_w_tensor1(out, w[..], NP_I, "f32"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LG, LRK, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LG, CD, LRK, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LG, LRK, VD, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LG, D, LRK, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, 2 * QD, LRK, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, KVD, LRK, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, KVD, LRK, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, QD, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, D, LRK, "bf16"); tpu_w_str(out, w[..], "\n  }\n}\n");
+    if w[0].overflow { return TpuEmitResult.{status = TpuEmitStatus.capacity}; }
+    return TpuEmitResult.{status = TpuEmitStatus.ok, written = w[0].pos};
+}
+
+q4s_v2_emit_copy_slot :: (
+    out: [] u8, w: [] TpuMlirWriter, lb_in: string, lb_out: string,
+    KB: int, NL: int, D1: int, D2: int
+) #effects(all) {
+    tpu_w_str(out, w, "    %"); tpu_w_str(out, w, lb_out); tpu_w_str(out, w, "_sl = \"stablehlo.dynamic_slice\"(");
+    tpu_w_str(out, w, lb_in); tpu_w_str(out, w, ", %src_slot, %c0, %c0, %c0) {slice_sizes = array<i64: 1, ");
+    tpu_w_int(out, w, NL); tpu_w_str(out, w, ", "); tpu_w_int(out, w, D1); tpu_w_str(out, w, ", "); tpu_w_int(out, w, D2);
+    tpu_w_str(out, w, ">} : ("); tpu_q4_w_tensor4(out, w, KB, NL, D1, D2, "bf16");
+    tpu_w_str(out, w, ", tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> ");
+    tpu_q4_w_tensor4(out, w, 1, NL, D1, D2, "bf16"); tpu_w_str(out, w, "\n");
+    tpu_w_str(out, w, "    %"); tpu_w_str(out, w, lb_out); tpu_w_str(out, w, " = \"stablehlo.dynamic_update_slice\"(");
+    tpu_w_str(out, w, lb_in); tpu_w_str(out, w, ", %"); tpu_w_str(out, w, lb_out);
+    tpu_w_str(out, w, "_sl, %dst_slot, %c0, %c0, %c0) : ("); tpu_q4_w_tensor4(out, w, KB, NL, D1, D2, "bf16");
+    tpu_w_str(out, w, ", "); tpu_q4_w_tensor4(out, w, 1, NL, D1, D2, "bf16");
+    tpu_w_str(out, w, ", tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> ");
+    tpu_q4_w_tensor4(out, w, KB, NL, D1, D2, "bf16"); tpu_w_str(out, w, "\n");
+}
+
+tpu_q4_emit_v2_promote_slot_module :: (out: [] u8, c: TpuQ4ServeCfg) -> TpuEmitResult #export_c #effects(all) {
+    if !tpu_q4_serve_cfg_valid(c) || c.lora_bank_k < 2 {
+        return TpuEmitResult.{status = TpuEmitStatus.shape};
+    }
+    L := c.n_layer; LG := (L / 4) * 3; LQ := L / 4;
+    R_ATTN := ifx c.tp_attn then c.num_replicas else 1;
+    D := c.n_embd; KB := c.lora_bank_k; LRK := c.lora_rank;
+    HK := c.gdn_k_heads / R_ATTN; HV := c.gdn_v_heads / R_ATTN; GD := c.gdn_head_dim; VD := HV * GD; CD := 2 * HK * GD + VD;
+    HQ := c.qsa_heads / R_ATTN;
+    HKV := ifx c.tp_attn then (ifx c.qsa_kv_heads >= c.num_replicas then c.qsa_kv_heads / c.num_replicas else 1) else c.qsa_kv_heads;
+    AD := c.qsa_head_dim; QD := HQ * AD; KVD := HKV * AD;
+
+    w: [1] TpuMlirWriter;
+    tpu_w_module_open(out, w[..], "psionic_q4_v2_promote_slot", c.num_replicas);
+    tpu_w_str(out, w[..], "  func.func @main(\n      %src_slot: tensor<i32>,\n      %dst_slot: tensor<i32>");
+    tpu_w_str(out, w[..], ",\n      %lb0: "); tpu_q4_w_tensor4(out, w[..], KB, LG, LRK, D, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 0 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb1: "); tpu_q4_w_tensor4(out, w[..], KB, LG, CD, LRK, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 1 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb2: "); tpu_q4_w_tensor4(out, w[..], KB, LG, LRK, VD, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 2 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb3: "); tpu_q4_w_tensor4(out, w[..], KB, LG, D, LRK, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 3 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb4: "); tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 4 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb5: "); tpu_q4_w_tensor4(out, w[..], KB, LQ, 2 * QD, LRK, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 5 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb6: "); tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 6 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb7: "); tpu_q4_w_tensor4(out, w[..], KB, LQ, KVD, LRK, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 7 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb8: "); tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 8 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb9: "); tpu_q4_w_tensor4(out, w[..], KB, LQ, KVD, LRK, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 9 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb10: "); tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, QD, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 10 : i32}");
+    tpu_w_str(out, w[..], ",\n      %lb11: "); tpu_q4_w_tensor4(out, w[..], KB, LQ, D, LRK, "bf16"); tpu_w_str(out, w[..], " {tf.aliasing_output = 11 : i32}) -> (\n      ");
+    tpu_q4_w_tensor4(out, w[..], KB, LG, LRK, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LG, CD, LRK, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LG, LRK, VD, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LG, D, LRK, "bf16"); tpu_w_str(out, w[..], ",\n      ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, 2 * QD, LRK, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, KVD, LRK, "bf16"); tpu_w_str(out, w[..], ",\n      ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, KVD, LRK, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, QD, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, D, LRK, "bf16"); tpu_w_str(out, w[..], ") {\n");
+    tpu_w_str(out, w[..], "    %c0 = stablehlo.constant dense<0> : tensor<i32>\n");
+    q4s_v2_emit_copy_slot(out, w[..], "%lb0", "o0", KB, LG, LRK, D);
+    q4s_v2_emit_copy_slot(out, w[..], "%lb1", "o1", KB, LG, CD, LRK);
+    q4s_v2_emit_copy_slot(out, w[..], "%lb2", "o2", KB, LG, LRK, VD);
+    q4s_v2_emit_copy_slot(out, w[..], "%lb3", "o3", KB, LG, D, LRK);
+    q4s_v2_emit_copy_slot(out, w[..], "%lb4", "o4", KB, LQ, LRK, D);
+    q4s_v2_emit_copy_slot(out, w[..], "%lb5", "o5", KB, LQ, 2 * QD, LRK);
+    q4s_v2_emit_copy_slot(out, w[..], "%lb6", "o6", KB, LQ, LRK, D);
+    q4s_v2_emit_copy_slot(out, w[..], "%lb7", "o7", KB, LQ, KVD, LRK);
+    q4s_v2_emit_copy_slot(out, w[..], "%lb8", "o8", KB, LQ, LRK, D);
+    q4s_v2_emit_copy_slot(out, w[..], "%lb9", "o9", KB, LQ, KVD, LRK);
+    q4s_v2_emit_copy_slot(out, w[..], "%lb10", "o10", KB, LQ, LRK, QD);
+    q4s_v2_emit_copy_slot(out, w[..], "%lb11", "o11", KB, LQ, D, LRK);
+    tpu_w_str(out, w[..], "    return %o0, %o1, %o2, %o3, %o4, %o5, %o6, %o7, %o8, %o9, %o10, %o11 : ");
+    tpu_q4_w_tensor4(out, w[..], KB, LG, LRK, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LG, CD, LRK, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LG, LRK, VD, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LG, D, LRK, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, 2 * QD, LRK, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, KVD, LRK, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, D, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, KVD, LRK, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, LRK, QD, "bf16"); tpu_w_str(out, w[..], ", ");
+    tpu_q4_w_tensor4(out, w[..], KB, LQ, D, LRK, "bf16"); tpu_w_str(out, w[..], "\n  }\n}\n");
+    if w[0].overflow { return TpuEmitResult.{status = TpuEmitStatus.capacity}; }
+    return TpuEmitResult.{status = TpuEmitStatus.ok, written = w[0].pos};
+}
+
+#test "qwen4-serve-graph emits valid IE-20 V2 zero-flip co-resident L11-L24 LoRA train-step and promote modules" #steps 200000000 {
+    c := tpu_q4_serve_default_cfg();
+    c.max_slots = 16;
+    c.max_ctx = 32768;
+    c.lora_bank_k = 8;
+    c.lora_rank = 64;
+    #assert tpu_q4_serve_cfg_valid(c);
+    np := tpu_q4_v2_train_param_count(c);
+    #assert np == 6225920;
+
+    buf: [524288] u8;
+    et := tpu_q4_emit_v2_lora_train_step_module(buf[..], c, 32);
+    #assert et.status == TpuEmitStatus.ok && et.written > 8192;
+    #assert tpu_q4_verify_mlir_ssa(cast(string) buf[0..<et.written]);
+
+    ep := tpu_q4_emit_v2_promote_slot_module(buf[..], c);
+    #assert ep.status == TpuEmitStatus.ok && ep.written > 1024;
+    #assert tpu_q4_verify_mlir_ssa(cast(string) buf[0..<ep.written]);
+
+    c_no := c; c_no.lora_bank_k = 0;
+    #assert tpu_q4_v2_train_param_count(c_no) == 0;
+    #assert tpu_q4_emit_v2_lora_train_step_module(buf[..], c_no, 32).status == TpuEmitStatus.shape;
+    #assert tpu_q4_emit_v2_promote_slot_module(buf[..], c_no).status == TpuEmitStatus.shape;
+    #assert tpu_q4_emit_v2_lora_train_step_module(buf[..], c, 2).status == TpuEmitStatus.shape;
+    #assert tpu_q4_emit_v2_lora_train_step_module(buf[..], c, 256).status == TpuEmitStatus.shape;
+}

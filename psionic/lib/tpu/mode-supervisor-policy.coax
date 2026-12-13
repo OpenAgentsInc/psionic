@@ -145,6 +145,107 @@ tpu_supervisor_step :: (c: TpuSupervisorPolicyCfg, inp: TpuSupervisorStepInput) 
     };
 }
 
+// ============================================================================
+// V2 Single-Process Zero-Flip Interleave Policy (IE-20 / psionic#1240)
+// ============================================================================
+// Governs intra-process SERVE <-> TRAIN micro-step admission when the frozen
+// TP=8 trunk weights and L11-L24 surgical LoRA AdamW state co-reside in a
+// single PJRT client process (0.0 ms mode flip, 0 weight reload, 0 G1/G2 loss).
+//
+// Two #authority laws:
+//   1. Zero-Starvation & Zero-ITL-Regression Law:
+//      Forbid launching a train micro-step whenever active_serve_slots > 0,
+//      queued_serve_reqs > 0, chip_hbm_free_bytes < hbm_safety_floor, or
+//      since_last_serve_ms < cooldown_ms (default 250 ms).
+//   2. Weight Isolation Law:
+//      Training mutates ONLY staging cartridge slot K_train (lora_staging =
+//      lora_bank_k - 1), never live serving slots 0..K_train-1, until
+//      Quarantine Gate promotion atomically flips a live serving slot.
+
+TpuV2InterleaveAction :: enum u8 {
+    idle_wait;
+    serve_priority;
+    run_train_microstep;
+    deny_hbm_floor;
+    deny_cooldown;
+    deny_weight_isolation;
+}
+
+TpuV2InterleaveCfg :: struct {
+    cooldown_ms:       s64;
+    hbm_safety_floor:  s64;
+    lora_bank_k:       int;
+    staging_lora_slot: int;
+}
+
+TpuV2InterleaveInput :: struct {
+    enabled:              bool;
+    train_ready:          bool;
+    active_serve_slots:   int;
+    queued_serve_reqs:    int;
+    chip_hbm_free_bytes:  s64;
+    since_last_serve_ms:  s64;
+    target_train_slot:    int;
+    active_serve_lora_id: int;
+}
+
+TpuV2PromoteDecision :: struct {
+    allowed:          bool;
+    next_active_slot: int;
+}
+
+tpu_v2_interleave_default_cfg :: () -> TpuV2InterleaveCfg #export_c #effects(all) {
+    return TpuV2InterleaveCfg.{
+        cooldown_ms       = 250,
+        hbm_safety_floor  = 1073741824,
+        lora_bank_k       = 8,
+        staging_lora_slot = 7
+    };
+}
+
+tpu_v2_interleave_cfg_valid :: (c: TpuV2InterleaveCfg) -> bool #export_c #effects(all) {
+    if c.cooldown_ms < 0 || c.cooldown_ms > 60000 { return false; }
+    if c.hbm_safety_floor < 0 { return false; }
+    if c.lora_bank_k < 2 || c.lora_bank_k > 16 { return false; }
+    if c.staging_lora_slot != c.lora_bank_k - 1 { return false; }
+    return true;
+}
+
+tpu_v2_serve_lora_slot_allowed :: (c: TpuV2InterleaveCfg, req_lora_id: int) -> bool #export_c #effects(all) {
+    if !tpu_v2_interleave_cfg_valid(c) { return false; }
+    return req_lora_id >= 0 && req_lora_id < c.staging_lora_slot;
+}
+
+tpu_v2_interleave_decide :: (c: TpuV2InterleaveCfg, inp: TpuV2InterleaveInput) -> TpuV2InterleaveAction #export_c #effects(all) {
+    if !tpu_v2_interleave_cfg_valid(c) { return TpuV2InterleaveAction.deny_weight_isolation; }
+    if inp.active_serve_slots > 0 || inp.queued_serve_reqs > 0 { return TpuV2InterleaveAction.serve_priority; }
+    if !inp.enabled || !inp.train_ready { return TpuV2InterleaveAction.idle_wait; }
+    if inp.target_train_slot != c.staging_lora_slot { return TpuV2InterleaveAction.deny_weight_isolation; }
+    if inp.active_serve_lora_id < 0 || inp.active_serve_lora_id >= c.staging_lora_slot { return TpuV2InterleaveAction.deny_weight_isolation; }
+    if inp.chip_hbm_free_bytes < c.hbm_safety_floor { return TpuV2InterleaveAction.deny_hbm_floor; }
+    if inp.since_last_serve_ms < c.cooldown_ms { return TpuV2InterleaveAction.deny_cooldown; }
+    return TpuV2InterleaveAction.run_train_microstep;
+}
+
+tpu_v2_promote_staging :: (
+    c: TpuV2InterleaveCfg,
+    cur_active_slot: int,
+    target_serve_slot: int,
+    quarantine_passed: bool,
+    train_steps: int
+) -> TpuV2PromoteDecision #export_c #effects(all) {
+    if !tpu_v2_interleave_cfg_valid(c) {
+        return TpuV2PromoteDecision.{ allowed = false, next_active_slot = cur_active_slot };
+    }
+    if !quarantine_passed || train_steps < 1 {
+        return TpuV2PromoteDecision.{ allowed = false, next_active_slot = cur_active_slot };
+    }
+    if target_serve_slot < 1 || target_serve_slot >= c.staging_lora_slot {
+        return TpuV2PromoteDecision.{ allowed = false, next_active_slot = cur_active_slot };
+    }
+    return TpuV2PromoteDecision.{ allowed = true, next_active_slot = target_serve_slot };
+}
+
 #test "mode-supervisor-policy exact defaults, boundary validation, saturation, calm, and transitions" {
     cfg := tpu_supervisor_default_cfg();
     #assert cfg.saturate_polls == 3;
@@ -298,4 +399,142 @@ tpu_supervisor_step :: (c: TpuSupervisorPolicyCfg, inp: TpuSupervisorStepInput) 
     };
     dec := tpu_supervisor_step(cfg, inp);
     #assert dec.action != TpuFleetAction.flip_to_train && dec.next_calm_streak == 0;
+}
+
+#test "v2 zero-flip interleave policy defaults, boundaries, isolation, and quarantine promotion" {
+    cfg := tpu_v2_interleave_default_cfg();
+    #assert cfg.cooldown_ms == 250;
+    #assert cfg.hbm_safety_floor == 1073741824;
+    #assert cfg.lora_bank_k == 8;
+    #assert cfg.staging_lora_slot == 7;
+    #assert tpu_v2_interleave_cfg_valid(cfg);
+
+    // Exact boundary checks on tpu_v2_interleave_cfg_valid
+    c_cd_neg := cfg; c_cd_neg.cooldown_ms = -1; #assert !tpu_v2_interleave_cfg_valid(c_cd_neg);
+    c_cd0 := cfg; c_cd0.cooldown_ms = 0; #assert tpu_v2_interleave_cfg_valid(c_cd0);
+    c_cd60k := cfg; c_cd60k.cooldown_ms = 60000; #assert tpu_v2_interleave_cfg_valid(c_cd60k);
+    c_cd60k1 := cfg; c_cd60k1.cooldown_ms = 60001; #assert !tpu_v2_interleave_cfg_valid(c_cd60k1);
+
+    c_hbm_neg := cfg; c_hbm_neg.hbm_safety_floor = -1; #assert !tpu_v2_interleave_cfg_valid(c_hbm_neg);
+    c_hbm0 := cfg; c_hbm0.hbm_safety_floor = 0; #assert tpu_v2_interleave_cfg_valid(c_hbm0);
+
+    c_k1 := cfg; c_k1.lora_bank_k = 1; c_k1.staging_lora_slot = 0; #assert !tpu_v2_interleave_cfg_valid(c_k1);
+    c_k2 := cfg; c_k2.lora_bank_k = 2; c_k2.staging_lora_slot = 1; #assert tpu_v2_interleave_cfg_valid(c_k2);
+    c_k16 := cfg; c_k16.lora_bank_k = 16; c_k16.staging_lora_slot = 15; #assert tpu_v2_interleave_cfg_valid(c_k16);
+    c_k17 := cfg; c_k17.lora_bank_k = 17; c_k17.staging_lora_slot = 16; #assert !tpu_v2_interleave_cfg_valid(c_k17);
+
+    c_st_bad := cfg; c_st_bad.staging_lora_slot = 6; #assert !tpu_v2_interleave_cfg_valid(c_st_bad);
+
+    // Live serving LoRA slot access strictly excludes staging slot K_train
+    #assert !tpu_v2_serve_lora_slot_allowed(c_st_bad, 0);
+    #assert !tpu_v2_serve_lora_slot_allowed(cfg, -1);
+    #assert tpu_v2_serve_lora_slot_allowed(cfg, 0);
+    #assert tpu_v2_serve_lora_slot_allowed(cfg, 6);
+    #assert !tpu_v2_serve_lora_slot_allowed(cfg, 7);
+
+    // Exact decision boundaries on tpu_v2_interleave_decide
+    ok_in := TpuV2InterleaveInput.{
+        enabled              = true,
+        train_ready          = true,
+        active_serve_slots   = 0,
+        queued_serve_reqs    = 0,
+        chip_hbm_free_bytes  = 1073741824,
+        since_last_serve_ms  = 250,
+        target_train_slot    = 7,
+        active_serve_lora_id = 0
+    };
+    #assert tpu_v2_interleave_decide(cfg, ok_in) == TpuV2InterleaveAction.run_train_microstep;
+    #assert tpu_v2_interleave_decide(c_st_bad, ok_in) == TpuV2InterleaveAction.deny_weight_isolation;
+
+    i_act := ok_in; i_act.active_serve_slots = 1;
+    #assert tpu_v2_interleave_decide(cfg, i_act) == TpuV2InterleaveAction.serve_priority;
+
+    i_q := ok_in; i_q.queued_serve_reqs = 1;
+    #assert tpu_v2_interleave_decide(cfg, i_q) == TpuV2InterleaveAction.serve_priority;
+
+    i_dis := ok_in; i_dis.enabled = false;
+    #assert tpu_v2_interleave_decide(cfg, i_dis) == TpuV2InterleaveAction.idle_wait;
+
+    i_unr := ok_in; i_unr.train_ready = false;
+    #assert tpu_v2_interleave_decide(cfg, i_unr) == TpuV2InterleaveAction.idle_wait;
+
+    i_wt := ok_in; i_wt.target_train_slot = 6;
+    #assert tpu_v2_interleave_decide(cfg, i_wt) == TpuV2InterleaveAction.deny_weight_isolation;
+
+    i_as_neg := ok_in; i_as_neg.active_serve_lora_id = -1;
+    #assert tpu_v2_interleave_decide(cfg, i_as_neg) == TpuV2InterleaveAction.deny_weight_isolation;
+
+    i_as_6 := ok_in; i_as_6.active_serve_lora_id = 6;
+    #assert tpu_v2_interleave_decide(cfg, i_as_6) == TpuV2InterleaveAction.run_train_microstep;
+
+    i_as_7 := ok_in; i_as_7.active_serve_lora_id = 7;
+    #assert tpu_v2_interleave_decide(cfg, i_as_7) == TpuV2InterleaveAction.deny_weight_isolation;
+
+    i_hbm := ok_in; i_hbm.chip_hbm_free_bytes = 1073741823;
+    #assert tpu_v2_interleave_decide(cfg, i_hbm) == TpuV2InterleaveAction.deny_hbm_floor;
+
+    i_cd := ok_in; i_cd.since_last_serve_ms = 249;
+    #assert tpu_v2_interleave_decide(cfg, i_cd) == TpuV2InterleaveAction.deny_cooldown;
+
+    // Atomic Quarantine-Gated promotion boundaries
+    p_bad_cfg := tpu_v2_promote_staging(c_st_bad, 0, 1, true, 5);
+    #assert !p_bad_cfg.allowed && p_bad_cfg.next_active_slot == 0;
+
+    p_no_q := tpu_v2_promote_staging(cfg, 2, 3, false, 5);
+    #assert !p_no_q.allowed && p_no_q.next_active_slot == 2;
+
+    p_zero_s := tpu_v2_promote_staging(cfg, 2, 3, true, 0);
+    #assert !p_zero_s.allowed && p_zero_s.next_active_slot == 2;
+
+    p_slot0 := tpu_v2_promote_staging(cfg, 2, 0, true, 1);
+    #assert !p_slot0.allowed && p_slot0.next_active_slot == 2;
+
+    p_slot7 := tpu_v2_promote_staging(cfg, 2, 7, true, 1);
+    #assert !p_slot7.allowed && p_slot7.next_active_slot == 2;
+
+    p_ok1 := tpu_v2_promote_staging(cfg, 0, 1, true, 1);
+    #assert p_ok1.allowed && p_ok1.next_active_slot == 1;
+
+    p_ok6 := tpu_v2_promote_staging(cfg, 1, 6, true, 10);
+    #assert p_ok6.allowed && p_ok6.next_active_slot == 6;
+}
+
+#forall "v2 zero-starvation: never runs train micro-step with active or queued inference" act:0..<5,q:0..<5 {
+    cfg := tpu_v2_interleave_default_cfg();
+    inp := TpuV2InterleaveInput.{
+        enabled              = true,
+        train_ready          = true,
+        active_serve_slots   = act,
+        queued_serve_reqs    = q,
+        chip_hbm_free_bytes  = 4294967296,
+        since_last_serve_ms  = 5000,
+        target_train_slot    = 7,
+        active_serve_lora_id = 0
+    };
+    dec := tpu_v2_interleave_decide(cfg, inp);
+    if act > 0 || q > 0 {
+        #assert dec == TpuV2InterleaveAction.serve_priority;
+    } else {
+        #assert dec == TpuV2InterleaveAction.run_train_microstep;
+    }
+}
+
+#forall "v2 weight isolation: training never mutates live serving slots 0..K_train-1" tgt:0..<8,live:0..<8 {
+    cfg := tpu_v2_interleave_default_cfg();
+    inp := TpuV2InterleaveInput.{
+        enabled              = true,
+        train_ready          = true,
+        active_serve_slots   = 0,
+        queued_serve_reqs    = 0,
+        chip_hbm_free_bytes  = 4294967296,
+        since_last_serve_ms  = 5000,
+        target_train_slot    = tgt,
+        active_serve_lora_id = live
+    };
+    dec := tpu_v2_interleave_decide(cfg, inp);
+    if tgt != cfg.staging_lora_slot || live >= cfg.staging_lora_slot {
+        #assert dec == TpuV2InterleaveAction.deny_weight_isolation;
+    } else {
+        #assert dec == TpuV2InterleaveAction.run_train_microstep;
+    }
 }
