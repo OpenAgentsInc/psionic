@@ -59,11 +59,38 @@ typedef struct {
     PcEvent ev_stop;
 } PcProfRec;
 
+typedef struct {
+    void   *base_ptr;
+    size_t  num_bytes;
+    float   hitRatio;
+    int     hitProp;
+    int     missProp;
+} PcAccessPolicyWindow;
+typedef union {
+    PcAccessPolicyWindow accessPolicyWindow;
+    int                  programmaticStreamSerializationAllowed;
+    char                 pad[64];
+} PcAttrValue;
+typedef struct {
+    int         id;
+    char        pad[4];
+    PcAttrValue value;
+} PcLaunchAttribute;
+typedef struct {
+    unsigned           gridDimX, gridDimY, gridDimZ;
+    unsigned           blockDimX, blockDimY, blockDimZ;
+    unsigned           sharedMemBytes;
+    PcStream           hStream;
+    PcLaunchAttribute *attrs;
+    unsigned           numAttrs;
+} PcLaunchConfig;
+
 static struct {
     void *cuda, *nvrtc;
     CUcontext context;
     CUdevice device;
     int major, minor, sms, coop_launch, driver_version, ready;
+    int pdl_enabled;
     char log[16384];
     int prof_mode;
     int prof_target_step;
@@ -118,6 +145,9 @@ static struct {
     CUresult (*cuEventRecord)(PcEvent, PcStream);
     CUresult (*cuEventElapsedTime)(float *, PcEvent, PcEvent);
     CUresult (*cuLaunchKernel)(PcKernel, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, PcStream, void **, void **);
+    CUresult (*cuLaunchKernelEx)(const PcLaunchConfig *, PcKernel, void **, void **);
+    CUresult (*cuStreamSetAttribute)(PcStream, int, const PcAttrValue *);
+    void     *cuGraphConditionalHandleCreate_fn;
     CUresult (*cuLaunchCooperativeKernel)(PcKernel, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, PcStream, void **);
     CUresult (*cuOccupancyMaxActiveBlocksPerMultiprocessor)(int *, PcKernel, int, size_t);
     CUresult (*cuCtxSetLimit)(int, size_t);
@@ -219,6 +249,12 @@ static int load_cuda(void) {
     *(void **)&g.cuLaunchCooperativeKernel = pc_lib_symbol(g.cuda, "cuLaunchCooperativeKernel");
     *(void **)&g.cuOccupancyMaxActiveBlocksPerMultiprocessor = pc_lib_symbol(g.cuda, "cuOccupancyMaxActiveBlocksPerMultiprocessor");
     *(void **)&g.cuCtxSetLimit = pc_lib_symbol(g.cuda, "cuCtxSetLimit");
+    *(void **)&g.cuLaunchKernelEx = pc_lib_symbol(g.cuda, "cuLaunchKernelEx");
+    *(void **)&g.cuStreamSetAttribute = pc_lib_symbol(g.cuda, "cuStreamSetAttribute");
+    g.cuGraphConditionalHandleCreate_fn = pc_lib_symbol(g.cuda, "cuGraphConditionalHandleCreate");
+    if (!g.cuGraphConditionalHandleCreate_fn) {
+        g.cuGraphConditionalHandleCreate_fn = pc_lib_symbol(g.cuda, "cuGraphConditionalHandleCreate_v2");
+    }
     return 1;
 }
 
@@ -1080,11 +1116,30 @@ static PcStatus pack(int64_t items,const PcArg *args,int count,PcSlot *slot,void
     return PC_OK;
 }
 
+static CUresult pc_raw_launch(PcKernel kernel, unsigned blocks, unsigned block, PcStream stream, void **pointers) {
+    if (g.pdl_enabled && g.cuLaunchKernelEx && g.major >= 9) {
+        PcLaunchAttribute attr;
+        memset(&attr, 0, sizeof(attr));
+        attr.id = 6; /* CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION */
+        attr.value.programmaticStreamSerializationAllowed = 1;
+        PcLaunchConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.gridDimX = blocks; cfg.gridDimY = 1; cfg.gridDimZ = 1;
+        cfg.blockDimX = block; cfg.blockDimY = 1; cfg.blockDimZ = 1;
+        cfg.sharedMemBytes = 0;
+        cfg.hStream = stream;
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+        return g.cuLaunchKernelEx(&cfg, kernel, pointers, NULL);
+    }
+    return g.cuLaunchKernel(kernel, blocks, 1, 1, block, 1, 1, 0, stream, pointers, NULL);
+}
+
 static PcStatus launch(PcKernel kernel, int64_t items, int64_t threads, int block, const PcArg *args, int count, PcStream stream) {
     if (!g.ready) return PC_ABSENT;
     pc_ensure_ctx();
-    if (!kernel || items < 0 || block < 1 || block > 1024 || count < 0 || count > 79 || (count && !args)) return PC_ARGUMENT;
-    if (items == 0) return PC_OK;
+    if (!kernel || threads < 0 || block < 1 || block > 1024 || count < 0 || count > 79 || (count && !args)) return PC_ARGUMENT;
+    if (items == 0 || threads == 0) return PC_OK;
     int64_t blocks = (threads + block - 1) / block;
     if (blocks > 2147483647) return PC_ARGUMENT;
     PcSlot slot[80];void *pointers[80];
@@ -1111,7 +1166,7 @@ static PcStatus launch(PcKernel kernel, int64_t items, int64_t threads, int bloc
                     rec->items = items;
                     rec->block = block;
                     g.cuEventRecord(rec->ev_start, stream);
-                    PcStatus ls = check(g.cuLaunchKernel(kernel, (unsigned)blocks, 1, 1, (unsigned)block, 1, 1, 0, stream, pointers, NULL), "cuLaunchKernel");
+                    PcStatus ls = check(pc_raw_launch(kernel, (unsigned)blocks, (unsigned)block, stream, pointers), "cuLaunchKernel");
                     g.cuEventRecord(rec->ev_stop, stream);
                     if (ls == PC_OK) g.prof_count++;
                     return ls;
@@ -1121,17 +1176,26 @@ static PcStatus launch(PcKernel kernel, int64_t items, int64_t threads, int bloc
             g.prof_unprofiled_launches++;
         }
     }
-    return check(g.cuLaunchKernel(kernel, (unsigned)blocks, 1, 1, (unsigned)block, 1, 1, 0, stream, pointers, NULL), "cuLaunchKernel");
+    return check(pc_raw_launch(kernel, (unsigned)blocks, (unsigned)block, stream, pointers), "cuLaunchKernel");
 }
 PcStatus pc_launch(PcKernel kernel, int64_t items, int block, const PcArg *args, int count, PcStream stream) {
+    if (items < 0) return PC_ARGUMENT;
     return launch(kernel, items, items, block, args, count, stream);
 }
 PcStatus pc_launch_warps(PcKernel kernel, int64_t warps, int block, const PcArg *args, int count, PcStream stream) {
-    if (block % 32 != 0 || warps > INT64_MAX / 32) return PC_ARGUMENT;
+    if (warps < 0 || block % 32 != 0 || warps > INT64_MAX / 32) return PC_ARGUMENT;
     return launch(kernel, warps, warps * 32, block, args, count, stream);
 }
 PcStatus pc_launch_groups(PcKernel kernel, int64_t groups, int threads, const PcArg *args, int count, PcStream stream) {
-    if (threads < 32 || threads > 1024 || threads % 32 != 0 || groups > INT64_MAX / threads) return PC_ARGUMENT;
+    if (threads < 32 || threads > 1024 || threads % 32 != 0) return PC_ARGUMENT;
+    if (groups < 0) {
+        int64_t max_tiles = -groups;
+        int64_t persist_ctas = (g.sms > 0) ? ((int64_t)g.sms * 2) : 256;
+        if (persist_ctas > max_tiles) persist_ctas = max_tiles;
+        if (persist_ctas > INT64_MAX / threads) return PC_ARGUMENT;
+        return launch(kernel, groups, persist_ctas * threads, threads, args, count, stream);
+    }
+    if (groups > INT64_MAX / threads) return PC_ARGUMENT;
     return launch(kernel, groups, groups * threads, threads, args, count, stream);
 }
 int pc_max_coop_groups(PcKernel kernel, int threads) {
@@ -1278,4 +1342,40 @@ PcStatus pc_graph_free(PcGraph graph) {
     if (!g.ready) return PC_ABSENT;
     pc_ensure_ctx();
     return check(g.cuGraphExecDestroy(graph), "cuGraphExecDestroy");
+}
+
+void pc_set_pdl(int enabled) {
+    const char *env = getenv("QWEN4_NO_PDL");
+    if (env && env[0] && strcmp(env, "0") != 0) {
+        g.pdl_enabled = 0;
+        return;
+    }
+    g.pdl_enabled = (enabled && g.cuLaunchKernelEx && g.major >= 9) ? 1 : 0;
+}
+
+int pc_pdl_enabled(void) {
+    return g.pdl_enabled;
+}
+
+PcStatus pc_stream_pin_l2(PcStream stream, PcBuffer base, size_t bytes, float hit_ratio) {
+    if (!g.ready) return PC_ABSENT;
+    if (!g.cuStreamSetAttribute) return PC_OK;
+    pc_ensure_ctx();
+    int max_win = 0;
+    g.cuDeviceGetAttribute(&max_win, 109, g.device); /* CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_BYTES */
+    if (max_win > 0 && bytes > (size_t)max_win) bytes = (size_t)max_win;
+    PcAttrValue val;
+    memset(&val, 0, sizeof(val));
+    val.accessPolicyWindow.base_ptr  = (void *)(uintptr_t)base;
+    val.accessPolicyWindow.num_bytes = bytes;
+    val.accessPolicyWindow.hitRatio  = (bytes > 0) ? (hit_ratio > 1.0f ? 1.0f : (hit_ratio < 0.0f ? 0.0f : hit_ratio)) : 0.0f;
+    val.accessPolicyWindow.hitProp   = (bytes > 0) ? 2 : 0; /* CU_ACCESS_PROPERTY_PERSISTING = 2 */
+    val.accessPolicyWindow.missProp  = 1;                   /* CU_ACCESS_PROPERTY_STREAMING = 1 */
+    /* Ignore non-fatal unsupported attribute errors on virtualized/MIG slices */
+    (void)g.cuStreamSetAttribute(stream, 1 /* CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW */, &val);
+    return PC_OK;
+}
+
+int pc_has_conditional_graph(void) {
+    return (g.ready && g.driver_version >= 12040 && g.cuGraphConditionalHandleCreate_fn != NULL) ? 1 : 0;
 }

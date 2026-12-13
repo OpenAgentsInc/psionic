@@ -20,7 +20,7 @@ extern "C" {
 
 #define PS_LORA_POOL_MAX      64
 #ifndef PS_BATCH_MAX_SLOTS
-#define PS_BATCH_MAX_SLOTS    32
+#define PS_BATCH_MAX_SLOTS    96
 #endif
 #define PS_LORA_ID_MAX        128
 #define PS_LORA_PATH_MAX      512

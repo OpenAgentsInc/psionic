@@ -292,6 +292,41 @@ int                qwen4_vision_worker_encode_rgb(Qwen4VisionWorker *wk,
                                                   char *err,
                                                   size_t err_bytes);
 
+/* OO-19: Server-side VLM Spatial Tile Patch Embedding Cache (40x40 screen region reuse). */
+#define QWEN4_VLM_MAX_TILES 4096
+
+typedef struct {
+    int            n_tiles;
+    int            tile_px;
+    const uint8_t *tile_keys32;    /* [n_tiles * 32] 32-byte keys decoded from tile_keys_hex */
+    const uint8_t *dirty_mask;     /* [n_tiles]: 1 = dirty (must re-encode), 0 = clean (reuse cache) */
+    int            has_dirty_list; /* 1 if dirty_tile_indices was explicitly provided */
+    uint64_t       salt_id;
+    int            zdr_mode;
+} Qwen4VlmTileCacheSpec;
+
+typedef struct Qwen4VlmTileCache Qwen4VlmTileCache;
+
+Qwen4VlmTileCache *qwen4_vlm_tile_cache_create(size_t max_bytes);
+void               qwen4_vlm_tile_cache_destroy(Qwen4VlmTileCache *tc, int zdr_zeroize);
+void               qwen4_vlm_tile_cache_stats(const Qwen4VlmTileCache *tc,
+                                              uint64_t *out_hits,
+                                              uint64_t *out_misses,
+                                              size_t *out_used_bytes);
+int                qwen4_vision_encode_rgb_tiled(const Qwen4VisionEncoder *enc,
+                                                 Qwen4VisionWorker *opt_worker,
+                                                 Qwen4VlmTileCache *tc,
+                                                 const Qwen4VlmTileCacheSpec *spec,
+                                                 const uint8_t *rgb,
+                                                 int width,
+                                                 int height,
+                                                 float **out_embd,
+                                                 Qwen4VisionGrid *out_grid,
+                                                 int *out_tile_hits,
+                                                 int *out_tile_misses,
+                                                 char *err,
+                                                 size_t err_bytes);
+
 #ifdef __cplusplus
 }
 #endif

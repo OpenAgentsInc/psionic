@@ -138,6 +138,7 @@ static int64_t wall_epoch_ms(void) {
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <unistd.h>
 typedef pthread_mutex_t Q4Mutex;
 static void q4_mutex_init(Q4Mutex *m)    { pthread_mutex_init(m, NULL); }
@@ -715,6 +716,237 @@ static int send_busy_503(int fd) {
                              k_busy_json, sizeof(k_busy_json) - 1u);
 }
 
+/* ---- RC-11: Lock-Free SPSC Ring-Buffer Async SSE UTF-8 Detokenizer & Coalesced writev() Thread ---- */
+#ifndef _WIN32
+#define Q4_ASYNC_SSE_RING_CAP   512u
+#define Q4_ASYNC_SSE_RING_MASK  (Q4_ASYNC_SSE_RING_CAP - 1u)
+#define Q4_ASYNC_SSE_INLINE_CAP 3072u
+
+typedef struct {
+    uint8_t  kind;       /* 0 = raw SSE frame, 1 = raw BPE token ID for async UTF-8 detokenization */
+    int32_t  token_id;
+    uint32_t len;
+    char    *heap_buf;
+    char     inline_buf[Q4_ASYNC_SSE_INLINE_CAP];
+} Q4AsyncSseSlot;
+
+typedef struct {
+    int                    fd;
+    const Qwen4Tokenizer  *tok;
+    Qwen4Utf8Decoder       utf8_dec;
+    _Atomic uint32_t       head;
+    _Atomic uint32_t       tail;
+    _Atomic int            eof_flag;
+    _Atomic int            err_flag;
+    pthread_mutex_t        wake_mu;
+    pthread_cond_t         wake_cv;
+    pthread_t              th;
+    int                    started;
+    Q4AsyncSseSlot         slots[Q4_ASYNC_SSE_RING_CAP];
+} Q4AsyncSseWriter;
+
+static _Thread_local Q4AsyncSseWriter *g_tls_sse_writer = NULL;
+
+static int q4_writev_all(int fd, struct iovec *iov, int iovcnt) {
+    int cur = 0;
+    while (cur < iovcnt) {
+        ssize_t w = writev(fd, iov + cur, iovcnt - cur);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                struct pollfd pfd = { fd, POLLOUT, 0 };
+                (void)poll(&pfd, 1, 10);
+                continue;
+            }
+            return -1;
+        }
+        if (w == 0) return -1;
+        size_t rem = (size_t)w;
+        while (cur < iovcnt && rem >= iov[cur].iov_len) {
+            rem -= iov[cur].iov_len;
+            cur++;
+        }
+        if (cur < iovcnt && rem > 0) {
+            iov[cur].iov_base = (char *)iov[cur].iov_base + rem;
+            iov[cur].iov_len -= rem;
+        }
+    }
+    return 0;
+}
+
+static void *q4_async_sse_thread_main(void *arg) {
+    Q4AsyncSseWriter *w = (Q4AsyncSseWriter *)arg;
+    char detok_frames[32][512];
+    for (;;) {
+        uint32_t t = atomic_load_explicit(&w->tail, memory_order_relaxed);
+        uint32_t h = atomic_load_explicit(&w->head, memory_order_acquire);
+        if (t == h) {
+            if (atomic_load_explicit(&w->eof_flag, memory_order_acquire)) break;
+            pthread_mutex_lock(&w->wake_mu);
+            h = atomic_load_explicit(&w->head, memory_order_acquire);
+            if (t == h && !atomic_load_explicit(&w->eof_flag, memory_order_acquire)) {
+                pthread_cond_wait(&w->wake_cv, &w->wake_mu);
+            }
+            pthread_mutex_unlock(&w->wake_mu);
+            continue;
+        }
+        uint32_t avail = h - t;
+        if (avail > 32u) avail = 32u;
+        struct iovec iov[32];
+        int niov = 0;
+        for (uint32_t k = 0; k < avail; k++) {
+            Q4AsyncSseSlot *sl = &w->slots[(t + k) & Q4_ASYNC_SSE_RING_MASK];
+            if (sl->kind == 1 && w->tok) {
+                char piece[256];
+                size_t plen = 0;
+                (void)qwen4_tokenizer_decode_step(w->tok, &w->utf8_dec, sl->token_id, 1, piece, sizeof(piece), &plen);
+                if (plen > 0) {
+                    Buf jb = {0};
+                    buf_adds(&jb, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":");
+                    buf_add_json_str(&jb, piece, plen);
+                    buf_adds(&jb, "}}]}\n\n");
+                    if (jb.len > 0 && jb.len < sizeof(detok_frames[k])) {
+                        memcpy(detok_frames[k], jb.data, jb.len);
+                        iov[niov].iov_base = detok_frames[k];
+                        iov[niov].iov_len  = jb.len;
+                        niov++;
+                    }
+                    buf_free(&jb);
+                }
+            } else if (sl->len > 0) {
+                iov[niov].iov_base = sl->heap_buf ? sl->heap_buf : sl->inline_buf;
+                iov[niov].iov_len  = sl->len;
+                niov++;
+            }
+        }
+        if (niov > 0 && atomic_load_explicit(&w->err_flag, memory_order_relaxed) == 0) {
+            if (q4_writev_all(w->fd, iov, niov) != 0) {
+                atomic_store_explicit(&w->err_flag, 1, memory_order_release);
+            }
+        }
+        for (uint32_t k = 0; k < avail; k++) {
+            Q4AsyncSseSlot *sl = &w->slots[(t + k) & Q4_ASYNC_SSE_RING_MASK];
+            free(sl->heap_buf);
+            sl->heap_buf = NULL;
+            sl->len      = 0;
+            sl->kind     = 0;
+        }
+        atomic_store_explicit(&w->tail, t + avail, memory_order_release);
+        pthread_cond_signal(&w->wake_cv);
+    }
+    return NULL;
+}
+
+static void q4_async_sse_start(int fd, const Qwen4Tokenizer *opt_tok) {
+    static int async_on = -1;
+    if (async_on < 0) {
+        const char *ev = getenv("PSIONIC_ASYNC_SSE");
+        async_on = (!ev || atoi(ev) != 0) ? 1 : 0;
+    }
+    if (!async_on || g_tls_sse_writer != NULL) return;
+    Q4AsyncSseWriter *w = (Q4AsyncSseWriter *)calloc(1, sizeof(*w));
+    if (!w) return;
+    w->fd  = fd;
+    w->tok = opt_tok;
+    qwen4_utf8_decoder_init(&w->utf8_dec);
+    pthread_mutex_init(&w->wake_mu, NULL);
+    pthread_cond_init(&w->wake_cv, NULL);
+    if (pthread_create(&w->th, NULL, q4_async_sse_thread_main, w) != 0) {
+        pthread_cond_destroy(&w->wake_cv);
+        pthread_mutex_destroy(&w->wake_mu);
+        free(w);
+        return;
+    }
+    w->started = 1;
+    g_tls_sse_writer = w;
+}
+
+static int q4_async_sse_enqueue_raw(Q4AsyncSseWriter *w, const char *data, size_t len) {
+    if (!w || !data || len == 0) return 0;
+    if (atomic_load_explicit(&w->err_flag, memory_order_acquire)) return -1;
+    uint32_t h = atomic_load_explicit(&w->head, memory_order_relaxed);
+    uint32_t t = atomic_load_explicit(&w->tail, memory_order_acquire);
+    if (h - t >= Q4_ASYNC_SSE_RING_CAP) {
+        pthread_mutex_lock(&w->wake_mu);
+        while (h - atomic_load_explicit(&w->tail, memory_order_acquire) >= Q4_ASYNC_SSE_RING_CAP &&
+               !atomic_load_explicit(&w->err_flag, memory_order_acquire)) {
+            pthread_cond_wait(&w->wake_cv, &w->wake_mu);
+        }
+        pthread_mutex_unlock(&w->wake_mu);
+        if (atomic_load_explicit(&w->err_flag, memory_order_acquire)) return -1;
+        t = atomic_load_explicit(&w->tail, memory_order_acquire);
+    }
+    Q4AsyncSseSlot *sl = &w->slots[h & Q4_ASYNC_SSE_RING_MASK];
+    sl->kind = 0;
+    sl->len  = (uint32_t)len;
+    if (len <= Q4_ASYNC_SSE_INLINE_CAP) {
+        sl->heap_buf = NULL;
+        memcpy(sl->inline_buf, data, len);
+    } else {
+        sl->heap_buf = (char *)malloc(len);
+        if (!sl->heap_buf) return -1;
+        memcpy(sl->heap_buf, data, len);
+    }
+    int was_empty = (h == t) ? 1 : 0;
+    atomic_store_explicit(&w->head, h + 1u, memory_order_release);
+    if (was_empty) {
+        pthread_mutex_lock(&w->wake_mu);
+        pthread_cond_signal(&w->wake_cv);
+        pthread_mutex_unlock(&w->wake_mu);
+    }
+    return 0;
+}
+
+PSIONIC_SEC_UNUSED static int q4_async_sse_push_token(int fd, int32_t token_id) {
+    Q4AsyncSseWriter *w = g_tls_sse_writer;
+    if (!w || w->fd != fd || !w->tok) return -1;
+    if (atomic_load_explicit(&w->err_flag, memory_order_acquire)) return -1;
+    uint32_t h = atomic_load_explicit(&w->head, memory_order_relaxed);
+    uint32_t t = atomic_load_explicit(&w->tail, memory_order_acquire);
+    if (h - t >= Q4_ASYNC_SSE_RING_CAP) return -1;
+    Q4AsyncSseSlot *sl = &w->slots[h & Q4_ASYNC_SSE_RING_MASK];
+    sl->kind     = 1;
+    sl->token_id = token_id;
+    sl->len      = 0;
+    sl->heap_buf = NULL;
+    int was_empty = (h == t) ? 1 : 0;
+    atomic_store_explicit(&w->head, h + 1u, memory_order_release);
+    if (was_empty) {
+        pthread_mutex_lock(&w->wake_mu);
+        pthread_cond_signal(&w->wake_cv);
+        pthread_mutex_unlock(&w->wake_mu);
+    }
+    return 0;
+}
+
+static int q4_async_sse_finish_and_stop(int fd, int send_done_marker) {
+    Q4AsyncSseWriter *w = g_tls_sse_writer;
+    if (!w || w->fd != fd) {
+        return send_done_marker ? write_all(fd, "data: [DONE]\n\n", 14) : 0;
+    }
+    if (send_done_marker) {
+        (void)q4_async_sse_enqueue_raw(w, "data: [DONE]\n\n", 14u);
+    }
+    atomic_store_explicit(&w->eof_flag, 1, memory_order_release);
+    pthread_mutex_lock(&w->wake_mu);
+    pthread_cond_signal(&w->wake_cv);
+    pthread_mutex_unlock(&w->wake_mu);
+    if (w->started) pthread_join(w->th, NULL);
+    int had_err = atomic_load_explicit(&w->err_flag, memory_order_acquire);
+    for (uint32_t i = 0; i < Q4_ASYNC_SSE_RING_CAP; i++) free(w->slots[i].heap_buf);
+    pthread_cond_destroy(&w->wake_cv);
+    pthread_mutex_destroy(&w->wake_mu);
+    free(w);
+    g_tls_sse_writer = NULL;
+    return had_err ? -1 : 0;
+}
+#else
+static void q4_async_sse_start(int fd, const Qwen4Tokenizer *opt_tok) { (void)fd; (void)opt_tok; }
+static int  q4_async_sse_finish_and_stop(int fd, int send_done_marker) {
+    return send_done_marker ? write_all(fd, "data: [DONE]\n\n", 14) : 0;
+}
+#endif
+
 static int send_sse_headers(int fd) {
     char cors_hdr[320];
     psionic_format_cors_headers(g_tls_cors_origin, cors_hdr, sizeof(cors_hdr));
@@ -728,13 +960,22 @@ static int send_sse_headers(int fd) {
                       "Connection: close\r\n\r\n",
                       cors_hdr);
     if (hn < 0 || (size_t)hn >= sizeof(hdr)) return -1;
-    return write_all(fd, hdr, (size_t)hn);
+    int rc = write_all(fd, hdr, (size_t)hn);
+    if (rc == 0) q4_async_sse_start(fd, NULL);
+    return rc;
 }
 
 static int send_sse_event(int fd, const char *event_name, const char *json_data) {
     Buf b = {0};
     if (event_name && event_name[0]) buf_addf(&b, "event: %s\n", event_name);
     buf_addf(&b, "data: %s\n\n", json_data);
+#ifndef _WIN32
+    if (g_tls_sse_writer && g_tls_sse_writer->fd == fd) {
+        int rc = q4_async_sse_enqueue_raw(g_tls_sse_writer, b.data, b.len);
+        buf_free(&b);
+        return rc;
+    }
+#endif
     int rc = write_all(fd, b.data, b.len);
     buf_free(&b);
     return rc;
@@ -922,6 +1163,9 @@ typedef struct {
     float                *vision_cache_data[256];
     Q4AtomicI64           vision_cache_hits;
     Q4AtomicI64           vision_cache_misses;
+    Qwen4VlmTileCache    *vlm_tile_cache;
+    Q4AtomicI64           vlm_tile_cache_hits;
+    Q4AtomicI64           vlm_tile_cache_misses;
     Q4AtomicI64           prefill_queue_toks;
     Q4AtomicInt           epd_encode_inflight;
     Q4AtomicInt           sv_mu_held;
@@ -1058,6 +1302,18 @@ Q4_WEAK_HOOK int qwen4_vision_worker_encode_rgb(Qwen4VisionWorker *wk, const uin
                                                 int64_t minp, int64_t maxp, float **out_e, Qwen4VisionGrid *out_g,
                                                 char *err, size_t cap) {
     (void)wk; (void)rgb; (void)w; (void)h; (void)minp; (void)maxp; (void)out_e; (void)out_g; (void)err; (void)cap;
+    return QWEN4_VISION_BAD_MMPROJ;
+}
+Q4_WEAK_HOOK Qwen4VlmTileCache *qwen4_vlm_tile_cache_create(size_t max_b) { (void)max_b; return NULL; }
+Q4_WEAK_HOOK void qwen4_vlm_tile_cache_destroy(Qwen4VlmTileCache *tc, int zdr) { (void)tc; (void)zdr; }
+Q4_WEAK_HOOK void qwen4_vlm_tile_cache_stats(const Qwen4VlmTileCache *tc, uint64_t *h, uint64_t *m, size_t *u) {
+    (void)tc; if (h) *h = 0; if (m) *m = 0; if (u) *u = 0;
+}
+Q4_WEAK_HOOK int qwen4_vision_encode_rgb_tiled(const Qwen4VisionEncoder *enc, Qwen4VisionWorker *wk,
+                                               Qwen4VlmTileCache *tc, const Qwen4VlmTileCacheSpec *sp,
+                                               const uint8_t *rgb, int w, int h, float **oe, Qwen4VisionGrid *og,
+                                               int *oh, int *om, char *err, size_t cap) {
+    (void)enc; (void)wk; (void)tc; (void)sp; (void)rgb; (void)w; (void)h; (void)oe; (void)og; (void)oh; (void)om; (void)err; (void)cap;
     return QWEN4_VISION_BAD_MMPROJ;
 }
 #ifndef QWEN4_CUSTOM_STAGE_HOOKS
@@ -2195,17 +2451,118 @@ static int try_render_simple_override_template(const char *tpl,
     return 0;
 }
 
+typedef struct {
+    int      present;
+    int      n_tiles;
+    int      tile_px;
+    int      has_dirty_list;
+    uint8_t *keys32;
+    uint8_t *dirty_mask;
+} ParsedVlmTileMeta;
+
+static void parsed_vlm_tile_meta_free(ParsedVlmTileMeta *m) {
+    if (!m) return;
+    free(m->keys32);
+    free(m->dirty_mask);
+    memset(m, 0, sizeof(*m));
+}
+
+/* OO-19: Parses optional `"psionic_vlm_tile_cache": {"tile_keys_hex":[...], "dirty_tile_indices":[...], "tile_px":40}`. */
+static int parse_vlm_tile_cache_json(const char *obj_beg, const char *obj_end,
+                                     ParsedVlmTileMeta *out, char *err, size_t err_cap) {
+    memset(out, 0, sizeof(*out));
+    const char *tc0 = NULL, *tc1 = NULL;
+    if (!obj_beg || !obj_end || !js_obj_get(obj_beg, obj_end, "psionic_vlm_tile_cache", &tc0, &tc1) ||
+        !tc0 || tc1 <= tc0 || *tc0 != '{') {
+        return 0;
+    }
+    const char *k0 = NULL, *k1 = NULL;
+    if (!js_obj_get(tc0, tc1, "tile_keys_hex", &k0, &k1) || !k0 || k1 <= k0 || *k0 != '[') {
+        if (err && err_cap) snprintf(err, err_cap, "psionic_vlm_tile_cache requires tile_keys_hex array");
+        return -1;
+    }
+    int tile_px = (int)js_get_num(tc0, tc1, "tile_px", 40.0);
+    if (tile_px < 16 || tile_px > 1024) {
+        if (err && err_cap) snprintf(err, err_cap, "psionic_vlm_tile_cache invalid tile_px %d", tile_px);
+        return -1;
+    }
+    uint8_t *keys32 = (uint8_t *)calloc(QWEN4_VLM_MAX_TILES, 32u);
+    uint8_t *dmask  = (uint8_t *)calloc(QWEN4_VLM_MAX_TILES, 1u);
+    if (!keys32 || !dmask) {
+        free(keys32); free(dmask);
+        return -1;
+    }
+    int n_tiles = 0;
+    const char *p = k0 + 1;
+    while (p < k1) {
+        p = js_skip_ws(p, k1);
+        if (p >= k1 || *p == ']') break;
+        if (*p == ',') { p++; continue; }
+        if (*p != '"') { free(keys32); free(dmask); if (err && err_cap) snprintf(err, err_cap, "invalid tile_keys_hex element"); return -1; }
+        const char *s_end = js_skip_string(p, k1);
+        size_t slen = (size_t)(s_end - p);
+        if (slen != 66u || n_tiles >= QWEN4_VLM_MAX_TILES) {
+            free(keys32); free(dmask);
+            if (err && err_cap) snprintf(err, err_cap, "tile_keys_hex entries must be 64-char SHA-256 hex (<= %d tiles)", QWEN4_VLM_MAX_TILES);
+            return -1;
+        }
+        char hex65[65];
+        memcpy(hex65, p + 1, 64u);
+        hex65[64] = '\0';
+        if (psionic_hex_decode_exact(hex65, keys32 + (size_t)n_tiles * 32u, 32u) != 0) {
+            free(keys32); free(dmask);
+            if (err && err_cap) snprintf(err, err_cap, "invalid hex in tile_keys_hex[%d]", n_tiles);
+            return -1;
+        }
+        n_tiles++;
+        p = s_end;
+    }
+    if (n_tiles <= 0) {
+        free(keys32); free(dmask);
+        if (err && err_cap) snprintf(err, err_cap, "psionic_vlm_tile_cache tile_keys_hex must be non-empty");
+        return -1;
+    }
+    int has_dirty = 0;
+    const char *d0 = NULL, *d1 = NULL;
+    if (js_obj_get(tc0, tc1, "dirty_tile_indices", &d0, &d1) && d0 && d1 > d0 && *d0 == '[') {
+        has_dirty = 1;
+        const char *dp = d0 + 1;
+        while (dp < d1) {
+            dp = js_skip_ws(dp, d1);
+            if (dp >= d1 || *dp == ']') break;
+            if (*dp == ',') { dp++; continue; }
+            char *endp = NULL;
+            long idx = strtol(dp, &endp, 10);
+            if (endp == dp || idx < 0 || idx >= n_tiles) {
+                free(keys32); free(dmask);
+                if (err && err_cap) snprintf(err, err_cap, "dirty_tile_indices index out of range [0, %d)", n_tiles);
+                return -1;
+            }
+            dmask[idx] = 1u;
+            dp = endp;
+        }
+    }
+    out->present        = 1;
+    out->n_tiles        = n_tiles;
+    out->tile_px        = tile_px;
+    out->has_dirty_list = has_dirty;
+    out->keys32         = keys32;
+    out->dirty_mask     = dmask;
+    return 0;
+}
+
 /* Decodes image pixels, computes decoded-pixel SHA-256 `img_key`, consults the bounded LRU
-   visual cache, and dispatches cache misses onto the dedicated EPD encoder worker queue
-   completely OUTSIDE `sv->mu` (#1199). */
-static int encode_or_lookup_vision_epd(ServerState *sv,
-                                       const Qwen4VisionEncoder *venc,
-                                       uint64_t salt_id,
-                                       int cache_prompt,
-                                       const char *url,
-                                       float **out_embd,
-                                       Qwen4VisionGrid *out_grid,
-                                       char *err, size_t err_cap) {
+   visual cache (or OO-19 spatial tile cache when `tile_meta && tile_meta->present`), and dispatches
+   cache misses onto the dedicated EPD encoder worker queue completely OUTSIDE `sv->mu` (#1199). */
+static int encode_or_lookup_vision_epd_ex(ServerState *sv,
+                                          const Qwen4VisionEncoder *venc,
+                                          uint64_t salt_id,
+                                          int cache_prompt,
+                                          const ParsedVlmTileMeta *tile_meta,
+                                          const char *url,
+                                          float **out_embd,
+                                          Qwen4VisionGrid *out_grid,
+                                          char *err, size_t err_cap) {
     if (!sv || !venc->weight_arena) {
         return qwen4_vision_encode_image(venc, url, 0, 0, out_embd, out_grid, err, err_cap);
     }
@@ -2213,6 +2570,30 @@ static int encode_or_lookup_vision_epd(ServerState *sv,
     memset(&img, 0, sizeof(img));
     int rc = qwen4_vision_load_image(url, &img, err, err_cap);
     if (rc != QWEN4_VISION_OK) return rc;
+
+    if (tile_meta && tile_meta->present) {
+        Qwen4VlmTileCacheSpec tspec;
+        memset(&tspec, 0, sizeof(tspec));
+        tspec.n_tiles        = tile_meta->n_tiles;
+        tspec.tile_px        = tile_meta->tile_px;
+        tspec.tile_keys32    = tile_meta->keys32;
+        tspec.dirty_mask     = tile_meta->dirty_mask;
+        tspec.has_dirty_list = tile_meta->has_dirty_list;
+        tspec.salt_id        = salt_id;
+        tspec.zdr_mode       = (!cache_prompt || sv->zdr_mode != 0) ? 1 : 0;
+        int thits = 0, tmisses = 0;
+        q4_atomic_add_int(&sv->epd_encode_inflight, 1);
+        rc = qwen4_vision_encode_rgb_tiled(venc, sv->vision_worker, sv->vlm_tile_cache, &tspec,
+                                           img.rgb, img.width, img.height, out_embd, out_grid,
+                                           &thits, &tmisses, err, err_cap);
+        q4_atomic_add_int(&sv->epd_encode_inflight, -1);
+        qwen4_image_free(&img);
+        if (rc == QWEN4_VISION_OK) {
+            if (thits > 0)   q4_atomic_add_i64(&sv->vlm_tile_cache_hits,   (int64_t)thits);
+            if (tmisses > 0) q4_atomic_add_i64(&sv->vlm_tile_cache_misses, (int64_t)tmisses);
+        }
+        return rc;
+    }
 
     rc = qwen4_vision_smart_resize(img.height, img.width, 1,
                                    venc->hp.patch_size, venc->temporal_patch_size, venc->hp.spatial_merge_size,
@@ -2362,17 +2743,18 @@ static int encode_or_lookup_vision_epd(ServerState *sv,
     return QWEN4_VISION_OK;
 }
 
-static int build_prepared_prompt_epd(ServerState *sv,
-                                     Qwen4Session *s,
-                                     uint64_t salt_id,
-                                     int cache_prompt,
-                                     const char *opt_tpl_override,
-                                     const char *msgs_json, size_t msgs_len,
-                                     const char *tools_json, size_t tools_len,
-                                     const Qwen4ChatOptions *copts,
-                                     const ImageList *imgs,
-                                     PreparedPrompt *out,
-                                     char *err, size_t err_cap) {
+static int build_prepared_prompt_epd_ex(ServerState *sv,
+                                        Qwen4Session *s,
+                                        uint64_t salt_id,
+                                        int cache_prompt,
+                                        const ParsedVlmTileMeta *tile_meta,
+                                        const char *opt_tpl_override,
+                                        const char *msgs_json, size_t msgs_len,
+                                        const char *tools_json, size_t tools_len,
+                                        const Qwen4ChatOptions *copts,
+                                        const ImageList *imgs,
+                                        PreparedPrompt *out,
+                                        char *err, size_t err_cap) {
     memset(out, 0, sizeof(*out));
     const Qwen4Tokenizer *tok = qwen4_session_tokenizer(s);
 
@@ -2421,8 +2803,9 @@ static int build_prepared_prompt_epd(ServerState *sv,
     size_t total_vis_toks = 0;
 
     for (int i = 0; i < imgs->count; i++) {
-        if (encode_or_lookup_vision_epd(sv, venc, salt_id, cache_prompt, imgs->urls[i],
-                                        &img_embds[i], &grids[i], err, err_cap) != QWEN4_VISION_OK) {
+        if (encode_or_lookup_vision_epd_ex(sv, venc, salt_id, cache_prompt,
+                                           (i == 0) ? tile_meta : NULL, imgs->urls[i],
+                                           &img_embds[i], &grids[i], err, err_cap) != QWEN4_VISION_OK) {
             for (int k = 0; k < i; k++) free(img_embds[k]);
             return -2;
         }
@@ -2533,9 +2916,25 @@ static int build_prepared_prompt(Qwen4Session *s,
                                  const ImageList *imgs,
                                  PreparedPrompt *out,
                                  char *err, size_t err_cap) {
-    return build_prepared_prompt_epd(NULL, s, 0, 0, opt_tpl_override,
-                                     msgs_json, msgs_len, tools_json, tools_len,
-                                     copts, imgs, out, err, err_cap);
+    return build_prepared_prompt_epd_ex(NULL, s, 0, 0, NULL, opt_tpl_override,
+                                        msgs_json, msgs_len, tools_json, tools_len,
+                                        copts, imgs, out, err, err_cap);
+}
+
+PSIONIC_SEC_UNUSED static int build_prepared_prompt_epd(ServerState *sv,
+                                                        Qwen4Session *s,
+                                                        uint64_t salt_id,
+                                                        int cache_prompt,
+                                                        const char *opt_tpl_override,
+                                                        const char *msgs_json, size_t msgs_len,
+                                                        const char *tools_json, size_t tools_len,
+                                                        const Qwen4ChatOptions *copts,
+                                                        const ImageList *imgs,
+                                                        PreparedPrompt *out,
+                                                        char *err, size_t err_cap) {
+    return build_prepared_prompt_epd_ex(sv, s, salt_id, cache_prompt, NULL, opt_tpl_override,
+                                        msgs_json, msgs_len, tools_json, tools_len,
+                                        copts, imgs, out, err, err_cap);
 }
 
 /* ---- HTTP Header Extraction, Tool-Choice, & TrainingTrace Helpers ---- */
@@ -2879,6 +3278,7 @@ static void handle_health(ServerState *sv, int fd) {
                  ",\"prefix_slots\":%d,\"mtp_ready\":%s,\"vision_ready\":%s,"
                  "\"vision_cache_mb\":%d,\"vision_cache_used_bytes\":%" PRId64
                  ",\"vision_cache_hits\":%" PRId64 ",\"vision_cache_misses\":%" PRId64
+                 ",\"vlm_tile_cache_hits\":%" PRId64 ",\"vlm_tile_cache_misses\":%" PRId64
                  ",\"vision_encodes_total\":%" PRIu64 ",\"epd_encode_inflight\":%d,"
                  "\"max_ctx\":%d,\"allocated_mb\":%" PRId64 ",\"ple_mmap_mb\":%" PRId64
                  ",\"aborted_requests\":%" PRId64 ",\"workspace_files\":%d,\"workspace_tokens\":%d"
@@ -2903,6 +3303,8 @@ static void handle_health(ServerState *sv, int fd) {
              vc_used,
              vc_hits,
              vc_misses,
+             q4_atomic_load_i64(&sv->vlm_tile_cache_hits),
+             q4_atomic_load_i64(&sv->vlm_tile_cache_misses),
              (uint64_t)qwen4_vision_encode_count(),
              epd_act,
              sv->max_ctx,
@@ -5377,7 +5779,10 @@ static void handle_inference_batched(ServerState *sv, int fd,
 
     if (exec_err) {
         q4_metrics_inc_req(sv, Q4_REQ_STATUS_5XX);
-        if (stream) send_sse_event(fd, "error", "{\"error\":{\"message\":\"batched slot execution failed\",\"type\":\"server_error\"}}");
+        if (stream) {
+            send_sse_event(fd, "error", "{\"error\":{\"message\":\"batched slot execution failed\",\"type\":\"server_error\"}}");
+            (void)q4_async_sse_finish_and_stop(fd, 0);
+        }
         else send_error_json(fd, 500, "Internal Server Error", "batched slot execution failed");
         qwen4_stream_parser_free(&sp);
         buf_free(&full_reason); buf_free(&full_content); buf_free(&full_tools); free(gen_ids);
@@ -5396,6 +5801,7 @@ static void handle_inference_batched(ServerState *sv, int fd,
         }
     }
     if (client_aborted) {
+        if (stream) (void)q4_async_sse_finish_and_stop(fd, 0);
         q4_atomic_add_i64(&sv->aborted_requests, 1);
         q4_metrics_inc_req(sv, Q4_REQ_STATUS_ABORTED);
     } else {
@@ -5444,7 +5850,7 @@ static void handle_inference_batched(ServerState *sv, int fd,
                 send_sse_event(fd, NULL, fin.data);
             }
             buf_free(&fin);
-            write_all(fd, "data: [DONE]\n\n", 14);
+            (void)q4_async_sse_finish_and_stop(fd, 1);
         } else {
             Buf out = {0};
             if (is_responses) {
@@ -6110,10 +6516,18 @@ static void handle_inference(ServerState *sv, int fd,
 
     /* EPD stage (#1199): decode images, compute `img_key` SHA-256, consult visual LRU cache,
        dispatch cache misses onto `sv->vision_worker`, and tokenize chat segments OUTSIDE `sv->mu`! */
+    ParsedVlmTileMeta req_tile_meta = {0};
+    if (imgs.count > 0 && parse_vlm_tile_cache_json(body, end, &req_tile_meta, err, sizeof(err)) != 0) {
+        q4_metrics_inc_req(sv, Q4_REQ_STATUS_4XX);
+        send_error_json(fd, 400, "Bad Request", err[0] ? err : "invalid psionic_vlm_tile_cache");
+        buf_free(&msgs_buf); buf_free(&tools_buf); image_list_free(&imgs); free(anchor_effort);
+        return;
+    }
     PreparedPrompt pp;
-    int prep_rc = build_prepared_prompt_epd(sv, sv->sess, req_tc.salt_id, cache_prompt,
-                                            sv->chat_template_override_src, msgs_buf.data, msgs_buf.len,
-                                            tools_buf.data, tools_buf.len, &copts, &imgs, &pp, err, sizeof(err));
+    int prep_rc = build_prepared_prompt_epd_ex(sv, sv->sess, req_tc.salt_id, cache_prompt, &req_tile_meta,
+                                               sv->chat_template_override_src, msgs_buf.data, msgs_buf.len,
+                                               tools_buf.data, tools_buf.len, &copts, &imgs, &pp, err, sizeof(err));
+    parsed_vlm_tile_meta_free(&req_tile_meta);
     if (prep_rc == 0 && anchor_effort && anchor_effort[0] && imgs.count == 0 && cache_prompt &&
         !sv->chat_template_override_src && pp.effort_code != QWEN4_EFFORT_OFF) {
         Qwen4ChatOptions copts_anch = copts;
@@ -6429,6 +6843,7 @@ static void handle_inference(ServerState *sv, int fd,
             buf_add_json_str(&eb, msg, strlen(msg));
             buf_adds(&eb, ",\"type\":\"server_error\"}}");
             send_sse_event(fd, "error", eb.data ? eb.data : "{}");
+            (void)q4_async_sse_finish_and_stop(fd, 0);
             buf_free(&eb);
         } else {
             send_error_json(fd, 500, "Internal Server Error", msg);
@@ -7040,6 +7455,7 @@ static void handle_inference(ServerState *sv, int fd,
     q4_refresh_pool_snaps_locked(sv);
 
     if (client_aborted) {
+        if (stream) (void)q4_async_sse_finish_and_stop(fd, 0);
         q4_atomic_add_i64(&sv->aborted_requests, 1);
         q4_metrics_inc_req(sv, Q4_REQ_STATUS_ABORTED);
     } else {
@@ -7098,7 +7514,7 @@ static void handle_inference(ServerState *sv, int fd,
                 send_sse_event(fd, NULL, fin.data);
             }
             buf_free(&fin);
-            write_all(fd, "data: [DONE]\n\n", 14);
+            (void)q4_async_sse_finish_and_stop(fd, 1);
         } else {
             Buf out = {0};
             if (is_responses) {
@@ -8405,10 +8821,20 @@ static void handle_oaci_inference(ServerState *sv, int fd,
                 }
             }
         } else {
-            prep_rc = build_prepared_prompt(sv->sess, sv->chat_template_override_src,
-                                            msgs_buf.data, msgs_buf.len,
-                                            tools_buf.data, tools_buf.len,
-                                            &copts, &imgs, &pp, perr, sizeof(perr));
+            ParsedVlmTileMeta oaci_tile_meta = {0};
+            if (imgs.count > 0 && parse_vlm_tile_cache_json(p_beg, p_end, &oaci_tile_meta, perr, sizeof(perr)) != 0) {
+                prep_rc = -2;
+            } else {
+                int oaci_allow_cache = (!sv->zdr_mode && meta.cache_policy != 0) ? 1 : 0;
+                uint64_t oaci_salt = 0;
+                memcpy(&oaci_salt, inner.model_merkle_root.e, sizeof(oaci_salt));
+                prep_rc = build_prepared_prompt_epd_ex(sv, sv->sess, oaci_salt, oaci_allow_cache, &oaci_tile_meta,
+                                                       sv->chat_template_override_src,
+                                                       msgs_buf.data, msgs_buf.len,
+                                                       tools_buf.data, tools_buf.len,
+                                                       &copts, &imgs, &pp, perr, sizeof(perr));
+            }
+            parsed_vlm_tile_meta_free(&oaci_tile_meta);
         }
     }
     if (raw_prompt_str) {
@@ -8453,7 +8879,10 @@ static void handle_oaci_inference(ServerState *sv, int fd,
     uint64_t oaci_seq = ++sv->req_seq;
     const Qwen4Tokenizer *tk_stop = qwen4_session_tokenizer(sv->sess);
 
-    if (gen_ids && q4_exec_prefill(sv, pp.ids, pp.n_ids, 1, oaci_seq) == 0) {
+    int oaci_pf_rc = (pp.ov_embd && pp.ov_mask && pp.mrope)
+                   ? qwen4_prefill_multimodal(sv->sess, pp.ids, pp.ov_mask, pp.ov_embd, pp.mrope, pp.n_ids, 1)
+                   : q4_exec_prefill(sv, pp.ids, pp.n_ids, 1, oaci_seq);
+    if (gen_ids && oaci_pf_rc == 0) {
         inf_ok = 1;
         Qwen4SampleParams sp;
         memset(&sp, 0, sizeof(sp));
@@ -9039,6 +9468,7 @@ static void handle_completions(ServerState *sv, int fd,
             ps_jbuf_add_json_str(&eb, msg, strlen(msg));
             ps_jbuf_adds(&eb, ",\"type\":\"server_error\"}}");
             send_sse_event(fd, "error", eb.data ? eb.data : "{}");
+            (void)q4_async_sse_finish_and_stop(fd, 0);
             ps_jbuf_free(&eb);
         } else {
             send_error_json(fd, 500, "Internal Server Error", msg);
@@ -9426,7 +9856,8 @@ static int q4_server_init_state(ServerState *sv, Qwen4Session *sess,
     sv->vision_cache_mb = 512;
     sv->vision_cache_max_bytes = vc_budget_bytes_from_mb(512);
     if (sv->vision_ready && qwen4_session_vision(sess)) {
-        sv->vision_worker = qwen4_vision_worker_create(qwen4_session_vision(sess));
+        sv->vision_worker  = qwen4_vision_worker_create(qwen4_session_vision(sess));
+        sv->vlm_tile_cache = qwen4_vlm_tile_cache_create(128ULL << 20); /* 128 MiB bounded tile cache */
     }
     sv->max_ctx = qwen4_session_max_ctx(sess);
     sv->max_slots = 1;
@@ -9634,7 +10065,12 @@ PSIONIC_SEC_UNUSED static int q4_server_enable_batch_slots(ServerState *sv, int 
     bcfg.max_slots = opened;
     bcfg.max_step_tokens = 1024;
     if (opened * 32 > bcfg.max_step_tokens) bcfg.max_step_tokens = opened * 32;
-    bcfg.prefill_chunk = 1024;
+    Qwen4HwProbe b_hw;
+    memset(&b_hw, 0, sizeof(b_hw));
+    (void)qwen4_probe_hw(&b_hw);
+    bcfg.high_vram_idle = (b_hw.gpu_vram_free_mb >= 24576 || b_hw.gpu_vram_total_mb >= 48000);
+    if (bcfg.high_vram_idle && bcfg.max_step_tokens < 8192) bcfg.max_step_tokens = 8192;
+    bcfg.prefill_chunk = bcfg.high_vram_idle ? 4096 : 1024;
     bcfg.prefill_chunk_min = (sv->prefill_chunk_min > 0) ? sv->prefill_chunk_min : 128;
     if (bcfg.prefill_chunk_min > bcfg.prefill_chunk) bcfg.prefill_chunk_min = bcfg.prefill_chunk;
     bcfg.adaptive_prefill = true;
@@ -9764,6 +10200,8 @@ static void q4_server_destroy_state(ServerState *sv) {
     }
     qwen4_vision_worker_destroy(sv->vision_worker);
     sv->vision_worker = NULL;
+    qwen4_vlm_tile_cache_destroy(sv->vlm_tile_cache, sv->zdr_mode != 0);
+    sv->vlm_tile_cache = NULL;
     for (int s = 0; s < 256; s++) {
         if (sv->vision_cache_data[s]) {
             if (sv->zdr_mode) psionic_secure_zero(sv->vision_cache_data[s], (size_t)sv->vision_cache_meta[s].byte_size);
@@ -9869,6 +10307,7 @@ static void q4_server_run_loop(ServerState *sv, int lfd) {
 #ifndef QWEN4_SERVE_NO_MAIN
 int main(int argc, char **argv) {
     const char *model_path = NULL;
+    const char *bundle_dir = NULL;
 #ifdef __APPLE__
     const char *kernel_path = "psionic/build/qwen4-kernels.metal";
 #else
@@ -9942,6 +10381,7 @@ int main(int argc, char **argv) {
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_path = argv[++i];
+        else if (strcmp(argv[i], "--safetensors-bundle") == 0 && i + 1 < argc) bundle_dir = argv[++i];
         else if (strcmp(argv[i], "--kernels") == 0 && i + 1 < argc) kernel_path = argv[++i];
         else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) mtp_path = argv[++i];
         else if (strcmp(argv[i], "--no-mtp") == 0) { mtp_path = NULL; dflash_dir = NULL; no_mtp = 1; no_dflash = 1; draft_k = 0; drafter_mode = 4; }
@@ -10072,8 +10512,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (max_slots < 1 || max_slots > 32) {
-        fprintf(stderr, "psionic-qwen4-serve: invalid --max-slots %d (must be 1..32)\n", max_slots);
+    if (max_slots < 1 || max_slots > PS_BATCH_MAX_SLOTS) {
+        fprintf(stderr, "psionic-qwen4-serve: invalid --max-slots %d (must be 1..%d)\n", max_slots, PS_BATCH_MAX_SLOTS);
         return 2;
     }
     if (zdr_mode && capture_dir && capture_dir[0]) {
@@ -10194,8 +10634,9 @@ int main(int argc, char **argv) {
         return hp.ok ? 0 : 1;
     }
 
+    if (!model_path && bundle_dir) model_path = bundle_dir;
     if (!model_path) {
-        fprintf(stderr, "psionic-qwen4-serve: --model <path.gguf> is required\n");
+        fprintf(stderr, "psionic-qwen4-serve: --model <path.gguf> or --safetensors-bundle <dir> is required\n");
         return 2;
     }
 
@@ -10318,6 +10759,7 @@ int main(int argc, char **argv) {
     Qwen4SessionOpts opts;
     memset(&opts, 0, sizeof(opts));
     opts.gguf_path = model_path;
+    opts.safetensors_bundle_dir = bundle_dir;
     opts.kernel_path = kernel_path;
     opts.mtp_path = mtp_path;
     opts.dflash_dir = dflash_dir;

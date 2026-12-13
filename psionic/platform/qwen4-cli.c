@@ -1116,6 +1116,7 @@ static int run_qz_eval(const char *model_path, const char *kernel_path,
 
 int main(int argc, char **argv) {
     const char *model_path = NULL;
+    const char *bundle_dir = NULL;
 #ifdef __APPLE__
     const char *kernel_path = "psionic/build/qwen4-kernels.metal";
 #else
@@ -1155,10 +1156,15 @@ int main(int argc, char **argv) {
     const char *bench_suite_out = NULL;
     int do_qz_eval = 0;
     const char *qz_eval_out = NULL;
+    int bench_batch = 0;
+    int bench_pp = 0;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (strcmp(a, "--model") == 0 && i + 1 < argc) model_path = argv[++i];
+        else if (strcmp(a, "--safetensors-bundle") == 0 && i + 1 < argc) bundle_dir = argv[++i];
+        else if (strcmp(a, "--bench-batch") == 0 && i + 1 < argc) bench_batch = atoi(argv[++i]);
+        else if (strcmp(a, "--bench-pp") == 0 && i + 1 < argc) bench_pp = atoi(argv[++i]);
         else if (strcmp(a, "--kernels") == 0 && i + 1 < argc) kernel_path = argv[++i];
         else if (strcmp(a, "--mtp") == 0 && i + 1 < argc) mtp_path = argv[++i];
         else if (strcmp(a, "--no-mtp") == 0) no_mtp = 1;
@@ -1235,8 +1241,9 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (!model_path && bundle_dir) model_path = bundle_dir;
     if (!model_path) {
-        fprintf(stderr, "error: --model <path.gguf> is required\n");
+        fprintf(stderr, "error: --model <path.gguf> or --safetensors-bundle <dir> is required\n");
         return 2;
     }
 
@@ -1257,6 +1264,7 @@ int main(int argc, char **argv) {
 
     Qwen4SessionOpts opts = {0};
     opts.gguf_path = model_path;
+    opts.safetensors_bundle_dir = bundle_dir;
     opts.kernel_path = kernel_path;
     opts.mtp_path = mtp_path;
     opts.dflash_dir = dflash_dir;
@@ -1285,6 +1293,112 @@ int main(int argc, char **argv) {
     const Qwen4EngineBudget *bg = qwen4_session_budget(s);
     const Qwen4Tokenizer *tok = qwen4_session_tokenizer(s);
     double alloc_gib = (double)qwen4_allocated_bytes(s) / (1024.0 * 1024.0 * 1024.0);
+
+    if (bench_pp > 0) {
+        int32_t *pp_ids = (int32_t *)malloc((size_t)bench_pp * sizeof(int32_t));
+        int32_t *seed_ids = NULL;
+        int n_seed = 0;
+        const char *seed_txt =
+            "In linear recurrent Gated DeltaNet attention, chunkwise WY Householder composition "
+            "reduces sequential token state updates into dense [64 x 64] Tensor Core matrix multiplies. ";
+        if (!pp_ids || encode_prompt_tokens(tok, seed_txt, 1, 0, &seed_ids, &n_seed) != 0 || n_seed <= 0) {
+            free(pp_ids); free(seed_ids);
+            qwen4_session_close(s);
+            return 1;
+        }
+        for (int k = 0; k < bench_pp; k++) pp_ids[k] = seed_ids[k % n_seed];
+        free(seed_ids);
+        Qwen4SampleParams gsp = {0};
+        (void)qwen4_prefill(s, pp_ids, bench_pp < 256 ? bench_pp : 256, 1);
+        (void)qwen4_sample(s, &gsp, &seed);
+        qwen4_session_reset(s);
+        double tp0 = now_ms();
+        if (qwen4_prefill(s, pp_ids, bench_pp, 1) != 0) {
+            fprintf(stderr, "bench-pp prefill failed: %s\n", qwen4_session_error(s));
+            free(pp_ids);
+            qwen4_session_close(s);
+            return 1;
+        }
+        int32_t ftok = qwen4_sample(s, &gsp, &seed);
+        double tp1 = now_ms();
+        double pms = tp1 - tp0;
+        printf("{\"pp_tokens\":%d,\"prefill_ms\":%.2f,\"prefill_tok_s\":%.2f,\"open_ms\":%.1f,\"first_tok\":%d}\n",
+               bench_pp, pms, pms > 0.0 ? ((double)bench_pp * 1000.0 / pms) : 0.0, t_open1 - t_open0, ftok);
+        free(pp_ids);
+        qwen4_session_close(s);
+        return 0;
+    }
+
+    if (bench_batch >= 1 && bench_batch <= 96) {
+        Qwen4Session *slots[96] = {0};
+        slots[0] = s;
+        int slot_ctx = (max_ctx > 0 && max_ctx < 4096) ? max_ctx : 2048;
+        for (int j = 1; j < bench_batch; j++) {
+            if (qwen4_session_open_slot(s, slot_ctx, &slots[j], err, sizeof(err)) != 0) {
+                fprintf(stderr, "bench-batch open_slot %d failed: %s\n", j, err);
+                for (int k = 1; k < j; k++) qwen4_session_close(slots[k]);
+                qwen4_session_close(s);
+                return 1;
+            }
+        }
+        int32_t *p_ids = NULL;
+        int n_p = 0;
+        if (encode_prompt_tokens(tok, prompt, raw_mode, enable_thinking, &p_ids, &n_p) != 0) {
+            for (int k = 1; k < bench_batch; k++) qwen4_session_close(slots[k]);
+            qwen4_session_close(s);
+            return 1;
+        }
+        Qwen4SampleParams gsp = {0};
+        gsp.temperature = temp;
+        gsp.top_p = top_p;
+        gsp.top_k = top_k;
+        int32_t cur_toks[96] = {0};
+        for (int j = 0; j < bench_batch; j++) {
+            if (qwen4_prefill(slots[j], p_ids, n_p, 1) != 0) {
+                fprintf(stderr, "bench-batch prefill slot %d failed\n", j);
+                free(p_ids);
+                for (int k = 1; k < bench_batch; k++) qwen4_session_close(slots[k]);
+                qwen4_session_close(s);
+                return 1;
+            }
+            cur_toks[j] = qwen4_sample(slots[j], &gsp, &seed);
+        }
+        free(p_ids);
+        int warm = 3;
+        for (int w = 0; w < warm; w++) {
+            if (qwen4_step_slots(slots, cur_toks, bench_batch) != 0) {
+                fprintf(stderr, "bench-batch warmup step_slots failed\n");
+                for (int k = 1; k < bench_batch; k++) qwen4_session_close(slots[k]);
+                qwen4_session_close(s);
+                return 1;
+            }
+            for (int j = 0; j < bench_batch; j++) cur_toks[j] = qwen4_sample(slots[j], &gsp, &seed);
+        }
+        int steps = n_predict > 0 ? n_predict : 32;
+        double tb0 = now_ms();
+        for (int st = 0; st < steps; st++) {
+            if (qwen4_step_slots(slots, cur_toks, bench_batch) != 0) {
+                fprintf(stderr, "bench-batch step_slots failed at step %d\n", st);
+                for (int k = 1; k < bench_batch; k++) qwen4_session_close(slots[k]);
+                qwen4_session_close(s);
+                return 1;
+            }
+            for (int j = 0; j < bench_batch; j++) cur_toks[j] = qwen4_sample(slots[j], &gsp, &seed);
+        }
+        double tb1 = now_ms();
+        double bms = tb1 - tb0;
+        int tot_toks = bench_batch * steps;
+        printf("{\"batch\":%d,\"steps\":%d,\"total_tokens\":%d,\"elapsed_ms\":%.2f,"
+               "\"ms_per_step\":%.2f,\"agg_tok_s\":%.2f,\"per_slot_tok_s\":%.2f,\"open_ms\":%.1f}\n",
+               bench_batch, steps, tot_toks, bms,
+               steps > 0 ? (bms / (double)steps) : 0.0,
+               bms > 0.0 ? ((double)tot_toks * 1000.0 / bms) : 0.0,
+               bms > 0.0 ? ((double)steps * 1000.0 / bms) : 0.0,
+               t_open1 - t_open0);
+        for (int k = 1; k < bench_batch; k++) qwen4_session_close(slots[k]);
+        qwen4_session_close(s);
+        return 0;
+    }
 
     if (do_logit_probe) {
         printf("open_ms=%.1f backend=%s max_ctx=%" PRId64 " gpu_weights_mb=%" PRId64

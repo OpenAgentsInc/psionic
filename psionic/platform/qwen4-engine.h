@@ -34,6 +34,7 @@ typedef struct {
     int         prefix_ram_mb;    /* G2 pinned host-RAM prefix pool budget in MiB (0 = auto, <0 = disable G2) */
     int         layer_start;      /* Mode S2 partial-layer split start [0..n_layer), 0 = start */
     int         layer_end;        /* Mode S2 partial-layer split end (0 = full n_layer) */
+    const char *safetensors_bundle_dir; /* RC-06 pre-swizzled Hopper-FP8 / Blackwell-NVFP4 bundle dir */
 } Qwen4SessionOpts;
 
 typedef struct {
@@ -256,7 +257,7 @@ int                       qwen4_debug_qsa_last_q(const Qwen4Session *s, int qsa_
 #define QWEN4_WS_DRAFTER_MASK        (QWEN4_WS_DRAFTER_BUCKETS - 1u)
 #define QWEN4_WS_DRAFTER_PROBES      8u
 #define QWEN4_WS_DRAFTER_MAX_TOKENS  262144
-#define QWEN4_WS_DRAFTER_MAX_K       8
+#define QWEN4_WS_DRAFTER_MAX_K       12
 #define QWEN4_WS_REF_WORKSPACE_BIT   0x80000000u
 #define QWEN4_WS_REF_POS_MASK        0x7FFFFFFFu
 

@@ -293,15 +293,18 @@ int ps_batch_create(const PsBatchConfig *cfg, PsBatchScheduler **out_sched) {
     coax_t_CbLiveConfig lcfg;
     memset(&lcfg, 0, sizeof(lcfg));
     lcfg.max_slots = cfg->max_slots;
-    int def_chunk = cfg->adaptive_prefill ? 1024 : (int)cb_live_default_chunk((int64_t)cfg->max_slots);
+    int def_chunk = cfg->adaptive_prefill
+                    ? (cfg->high_vram_idle ? 8192 : 4096)
+                    : (int)cb_live_default_chunk((int64_t)cfg->max_slots);
     int chunk = cfg->prefill_chunk > 0 ? cfg->prefill_chunk : def_chunk;
     int step_tok = cfg->max_step_tokens > 0 ? cfg->max_step_tokens : (chunk > cfg->max_slots * 64 ? chunk : cfg->max_slots * 64);
-    if (step_tok > 4096) step_tok = 4096;
+    if (step_tok > 8192) step_tok = 8192;
     if (step_tok < cfg->max_slots) step_tok = cfg->max_slots;
     if (chunk > step_tok) chunk = step_tok;
     lcfg.max_step_tokens = step_tok;
     lcfg.prefill_chunk = chunk;
     lcfg.adaptive_prefill = cfg->adaptive_prefill;
+    lcfg.high_vram_idle = cfg->high_vram_idle;
     if (cfg->prefill_chunk_min > 0) {
         lcfg.prefill_chunk_min = cfg->prefill_chunk_min > chunk ? chunk : cfg->prefill_chunk_min;
     } else {
@@ -330,10 +333,10 @@ int ps_batch_create(const PsBatchConfig *cfg, PsBatchScheduler **out_sched) {
     scfg.enabled.e[2] = cfg->enable_mtp;
     scfg.enabled.e[3] = cfg->enable_dspark;
     scfg.enabled.e[4] = cfg->enable_dflash2;
-    scfg.max_k.e[1] = cfg->max_k_ngram > 0 ? cfg->max_k_ngram : 4;
-    scfg.max_k.e[2] = cfg->max_k_mtp > 0 ? cfg->max_k_mtp : 2;
-    scfg.max_k.e[3] = cfg->max_k_dspark > 0 ? cfg->max_k_dspark : 5;
-    scfg.max_k.e[4] = cfg->max_k_dflash2 > 0 ? cfg->max_k_dflash2 : 6;
+    scfg.max_k.e[1] = cfg->max_k_ngram > 0 ? (cfg->max_k_ngram > 8 ? 8 : cfg->max_k_ngram) : 4;
+    scfg.max_k.e[2] = cfg->max_k_mtp > 0 ? (cfg->max_k_mtp > 8 ? 8 : cfg->max_k_mtp) : 2;
+    scfg.max_k.e[3] = cfg->max_k_dspark > 0 ? (cfg->max_k_dspark > 8 ? 8 : cfg->max_k_dspark) : 5;
+    scfg.max_k.e[4] = cfg->max_k_dflash2 > 0 ? (cfg->max_k_dflash2 > 8 ? 8 : cfg->max_k_dflash2) : 6;
     scfg.init_draft_ms.e[1] = 0.0;
     scfg.init_draft_ms.e[2] = cfg->draft_ms_mtp >= 0.0 ? cfg->draft_ms_mtp : 1.5;
     scfg.init_draft_ms.e[3] = cfg->draft_ms_dspark >= 0.0 ? cfg->draft_ms_dspark : 2.5;
@@ -1188,7 +1191,7 @@ PsSpecChoice ps_batch_spec_choose(PsBatchScheduler *s, int concurrency,
     if (!s || concurrency < 1) return out;
     if (concurrency > 32) concurrency = 32;
     if (ngram_avail_k < 0) ngram_avail_k = 0;
-    if (ngram_avail_k > PS_BATCH_SPEC_MAX_K) ngram_avail_k = PS_BATCH_SPEC_MAX_K;
+    if (ngram_avail_k > 8) ngram_avail_k = 8;
     if (ngram_conf < 0.0) ngram_conf = 0.0;
     if (ngram_conf > 1.0) ngram_conf = 1.0;
 
@@ -1213,6 +1216,8 @@ void ps_batch_spec_observe(PsBatchScheduler *s, int concurrency, PsSpecSource so
     if (!s || concurrency < 1 || verify_ms <= 0.0) return;
     if (concurrency > 32) concurrency = 32;
     if (draft_ms < 0.0) draft_ms = 0.0;
+    if (drafted_k > 8) drafted_k = 8;
+    if (accepted_k > drafted_k) accepted_k = drafted_k;
 
     bs_lock(s);
     coax_t_ScController next = sc_observe_raw(

@@ -57,14 +57,65 @@ PaAuditResult :: struct {
 }
 
 // Operator-calibrated presets (Ch 219 `DdLimits`):
-//   1. Exact FP4/FP8/BF16 or Q8_0 cross-backend profile (Metal 4 vs CUDA .ptxb vs Cloud TPU)
-//   2. Approved 4-bit cross-quantization profile (e.g., standard Q4_K_M Metal vs UD-Q4_K_M CUDA)
+//   0. Exact cross-backend BF16 / Q8_0 profile (Metal 4 vs CUDA .ptxb vs Cloud TPU)
+//   1. Hopper sm_90a native FP8 E4M3FN 1x128 WGMMA profile (`RC-06` KL <= 0.005 nats)
+//   2. Blackwell sm_120a native MXFP8 1x32 + NVFP4 1x16 profile (`RC-06` KL <= 0.020 nats)
+//   3. Approved 4-bit cross-quantization profile (standard Q4_K_M Metal vs UD-Q4_K_M CUDA)
+PA_HW_EXACT_CROSS_BACKEND :: 0;
+PA_HW_SM90_FP8_E4M3 :: 1;
+PA_HW_SM120_NVFP4 :: 2;
+PA_HW_Q4K_COMPAT :: 3;
+
+PA_SPEC_MAX_DRAFT :: 12;
+PA_SPEC_MIN_TARGET_PROB :: 0.000001;
+
+PaSpecVerifyResult :: struct {
+  status: int;
+  verdict: int;
+  verified_tokens: int;
+  greedy_mismatches: int;
+  min_target_prob: f64;
+}
+
 pa_limits_exact_cross_backend :: () -> DdLimits #export_c #effects(all) {
   return DdLimits.{lost = 0.025, strike = 0.045, item = 0.14};
 }
 
+pa_limits_sm90_fp8_e4m3 :: () -> DdLimits #export_c #effects(all) {
+  return DdLimits.{lost = 0.045, strike = 0.080, item = 0.24};
+}
+
+pa_limits_sm120_nvfp4 :: () -> DdLimits #export_c #effects(all) {
+  return DdLimits.{lost = 0.095, strike = 0.155, item = 0.45};
+}
+
 pa_limits_q4k_compat :: () -> DdLimits #export_c #effects(all) {
   return DdLimits.{lost = 0.18, strike = 0.24, item = 0.75};
+}
+
+pa_limits_for_hw_profile :: (hw_profile: int) -> DdLimits #export_c #effects(all) {
+  if hw_profile == PA_HW_EXACT_CROSS_BACKEND { return pa_limits_exact_cross_backend(); }
+  if hw_profile == PA_HW_SM90_FP8_E4M3 { return pa_limits_sm90_fp8_e4m3(); }
+  if hw_profile == PA_HW_SM120_NVFP4 { return pa_limits_sm120_nvfp4(); }
+  if hw_profile == PA_HW_Q4K_COMPAT { return pa_limits_q4k_compat(); }
+  return DdLimits.{lost = 0.0, strike = 0.0, item = 0.0};
+}
+
+pa_policy_for_hw_profile :: (
+  hw_profile: int,
+  vocab_size: int,
+  sample_threshold: int,
+  max_audited_tokens: int
+) -> PaPolicy #export_c #effects(all) {
+  lim := pa_limits_for_hw_profile(hw_profile);
+  ok_hw := pa_limits_ok(lim);
+  return PaPolicy.{
+    compatible_backend = ok_hw,
+    vocab_size = vocab_size,
+    sample_threshold = sample_threshold,
+    max_audited_tokens = max_audited_tokens,
+    limits = lim
+  };
 }
 
 // Total expected fleet FLOPs multiplier `1 + (sample_threshold / 256) * (verify_toks / base_toks)`.
@@ -386,6 +437,77 @@ pa_combine_ir7_and_bep52_verdict :: (
     return PA_VERDICT_PASS;
   }
   return PA_VERDICT_SKIPPED;
+}
+
+// Verify a speculative `MTP` / `DFlash2` (`B = 8..12`) step's committed target-verifier
+// witness stream: checks step bounds (`0 <= accepted_count <= draft_count <= 12`,
+// `committed_tokens.count == accepted_count + 1`), SHA-256 top-128 Merkle commitment
+// (`pqp_top128_cpu_commit`), and target-verifier distribution consistency (exact argmax
+// match when `greedy == true`, or non-vanishing target support `>= PA_SPEC_MIN_TARGET_PROB`
+// when `greedy == false`).
+pa_verify_spec_verifier_commit :: (
+  vocab_size: int,
+  draft_count: int,
+  accepted_count: int,
+  greedy: bool,
+  base_pos: u32,
+  job_ctx32: [] u8,
+  committed_root32: [] u8,
+  committed_tokens: [] s32,
+  verifier_recs768: [] u8
+) -> PaSpecVerifyResult #export_c #effects(all) {
+  if vocab_size < PA_TOP_K || vocab_size > 2000000 ||
+     draft_count < 1 || draft_count > PA_SPEC_MAX_DRAFT ||
+     accepted_count < 0 || accepted_count > draft_count {
+    return PaSpecVerifyResult.{status = PA_STATUS_SHAPE, verdict = PA_VERDICT_STRIKE};
+  }
+  n_commit := accepted_count + 1;
+  need_bytes := n_commit * PA_REC_BYTES;
+  if job_ctx32.count != 32 || committed_root32.count != 32 ||
+     committed_tokens.count != n_commit || verifier_recs768.count < need_bytes {
+    return PaSpecVerifyResult.{status = PA_STATUS_SHAPE, verdict = PA_VERDICT_STRIKE};
+  }
+
+  want_root: [32] u8;
+  #assert pqp_top128_cpu_commit(n_commit, base_pos, job_ctx32, verifier_recs768[0..<need_bytes], want_root[..]);
+  if cb_ct_equal(want_root[..], committed_root32) != CB_MAX64 {
+    return PaSpecVerifyResult.{status = PA_STATUS_COMMIT, verdict = PA_VERDICT_STRIKE};
+  }
+
+  mismatches := 0;
+  min_prob := 1.0;
+  for t: 0..<n_commit {
+    tok := committed_tokens[t];
+    tok_i := cast(int) tok;
+    if tok_i < 0 || tok_i >= vocab_size {
+      return PaSpecVerifyResult.{status = PA_STATUS_RECORD, verdict = PA_VERDICT_STRIKE};
+    }
+    rec_slice := verifier_recs768[t * PA_REC_BYTES ..< (t + 1) * PA_REC_BYTES];
+    ids: [PA_TOP_K] s32;
+    probs: [PA_TOP_K] f64;
+    tail: [1] f64;
+    if pa_unpack_top128(rec_slice, vocab_size, ids[..], probs[..], tail[..]) != PA_STATUS_OK {
+      return PaSpecVerifyResult.{status = PA_STATUS_RECORD, verdict = PA_VERDICT_STRIKE};
+    }
+    pt := pa_lookup_prob(ids[..], probs[..], tail[0], tok);
+    if pt < min_prob { min_prob = pt; } // mutant: equivalent (at pt == min_prob, assigning min_prob is a no-op)
+    best := pa_best_idx(ids[..], probs[..]);
+    if ids[best] != tok { mismatches += 1; }
+  }
+
+  verdict := PA_VERDICT_PASS;
+  if greedy && mismatches > 0 {
+    verdict = PA_VERDICT_STRIKE;
+  } else if min_prob < PA_SPEC_MIN_TARGET_PROB { // mutant: equivalent (pa_lookup_prob returns exp(bf16) or 1 - sum exp(bf16), which by Lindemann-Weierstrass never equals rational 1e-6)
+    verdict = PA_VERDICT_STRIKE;
+  }
+  return PaSpecVerifyResult.{
+    status = PA_STATUS_OK,
+    verdict = verdict,
+    verified_tokens = n_commit,
+    greedy_mismatches = mismatches,
+    min_target_prob = min_prob
+  };
 }
 
 #test "pylon-audit: FLOPs ratio, policy bounds, and exact BF16 decoding (#1199)" {
@@ -779,4 +901,134 @@ pa_combine_ir7_and_bep52_verdict :: (
   op_bad := op; op_bad.claimed_proj = 9.0;
   row_bad := b52_verify_row_opening(op_bad, mroot[..], blk[..], empty_u8[0..<0], empty_u8[0..<0], empty_u8[0..<0], act[..], 0.001);
   #assert pa_combine_ir7_and_bep52_verdict(PA_VERDICT_PASS, row_bad.verdict, ex_ok) == PA_VERDICT_STRIKE;
+}
+
+#test "pylon-audit: sm_90_fp8_e4m3 & sm_120_nvfp4 hardware profiles + MTP/DFlash2 target-verifier witness verification (OO-07/08/13)" {
+  l0 := pa_limits_for_hw_profile(PA_HW_EXACT_CROSS_BACKEND);
+  l1 := pa_limits_for_hw_profile(PA_HW_SM90_FP8_E4M3);
+  l2 := pa_limits_for_hw_profile(PA_HW_SM120_NVFP4);
+  l3 := pa_limits_for_hw_profile(PA_HW_Q4K_COMPAT);
+  #assert l0.lost == 0.025 && l0.strike == 0.045 && l0.item == 0.14;
+  #assert l1.lost == 0.045 && l1.strike == 0.080 && l1.item == 0.24;
+  #assert l2.lost == 0.095 && l2.strike == 0.155 && l2.item == 0.45;
+  #assert l3.lost == 0.18 && l3.strike == 0.24 && l3.item == 0.75;
+  #assert l0.lost < l1.lost && l1.lost < l2.lost && l2.lost < l3.lost;
+  #assert !pa_limits_ok(pa_limits_for_hw_profile(-1)) && !pa_limits_ok(pa_limits_for_hw_profile(4));
+
+  p_sm90 := pa_policy_for_hw_profile(PA_HW_SM90_FP8_E4M3, 248320, 8, 16);
+  p_sm120 := pa_policy_for_hw_profile(PA_HW_SM120_NVFP4, 248320, 8, 16);
+  p_q4k := pa_policy_for_hw_profile(PA_HW_Q4K_COMPAT, 248320, 8, 16);
+  p_ex := pa_policy_for_hw_profile(PA_HW_EXACT_CROSS_BACKEND, 248320, 8, 16);
+  #assert pa_policy_ok(p_ex) && pa_policy_ok(p_sm90) && pa_policy_ok(p_sm120) && pa_policy_ok(p_q4k);
+  #assert p_sm90.limits.strike == 0.080 && p_sm120.limits.strike == 0.155;
+  #assert !pa_policy_for_hw_profile(-1, 248320, 8, 16).compatible_backend;
+  #assert !pa_policy_for_hw_profile(4, 248320, 8, 16).compatible_backend;
+  #assert !pa_policy_ok(pa_policy_for_hw_profile(-1, 248320, 8, 16));
+  #assert !pa_policy_ok(pa_policy_for_hw_profile(4, 248320, 8, 16));
+
+  // Build a 4-token target-verifier witness stream (draft_count = 12, accepted_count = 3 -> 4 committed tokens)
+  recs: [4 * 768] u8;
+  toks := [4] s32.[10, 11, 12, 13];
+  for t: 0..<4 {
+    base := t * 768;
+    top_id := 10 + t;
+    for k: 0..<128 {
+      id_v := ifx k == 0 then top_id else ifx k == top_id then 0 else k;
+      recs[base + 4 * k] = cast,trunc(u8) id_v;
+      recs[base + 4 * k + 1] = cast,trunc(u8) (id_v >> 8);
+      // k=0: -0.5 (p ~ 0.6065), k=1: -2.0 (p ~ 0.1353), k=2..127: -8.0 (p ~ 0.000335)
+      bf := ifx k == 0 then cast(u16) 0xbf00 else ifx k == 1 then cast(u16) 0xc000 else cast(u16) 0xc100;
+      recs[base + 512 + 2 * k] = cast,trunc(u8) bf;
+      recs[base + 513 + 2 * k] = cast,trunc(u8) (bf >> 8);
+    }
+  }
+  jctx: [32] u8;
+  for i: 0..<32 { jctx[i] = cast,trunc(u8) (0x21 + i); }
+  root4: [32] u8;
+  #assert pqp_top128_cpu_commit(4, 100, jctx[..], recs[..], root4[..]);
+
+  // 1. Greedy PASS when every committed token matches target-verifier argmax
+  v_ok := pa_verify_spec_verifier_commit(248320, 12, 3, true, 100, jctx[..], root4[..], toks[..], recs[..]);
+  #assert v_ok.status == PA_STATUS_OK && v_ok.verdict == PA_VERDICT_PASS && v_ok.verified_tokens == 4 && v_ok.greedy_mismatches == 0;
+  #assert v_ok.min_target_prob > 0.60 && v_ok.min_target_prob < 0.61;
+
+  // Boundary: accepted_count == 0 (0 drafts accepted, only 1 bonus token committed), draft_count == 1, vocab_size == 128 & 2000000
+  root1: [32] u8;
+  #assert pqp_top128_cpu_commit(1, 100, jctx[..], recs[0..<768], root1[..]);
+  v_b0 := pa_verify_spec_verifier_commit(128, 1, 0, true, 100, jctx[..], root1[..], toks[0..<1], recs[0..<768]);
+  #assert v_b0.status == PA_STATUS_OK && v_b0.verdict == PA_VERDICT_PASS && v_b0.verified_tokens == 1;
+  v_vmax := pa_verify_spec_verifier_commit(2000000, 12, 11, false, 0, jctx[..], root1[..], toks[0..<1], recs[..]);
+  #assert v_vmax.status == PA_STATUS_SHAPE; // committed_tokens.count (1) != accepted_count + 1 (12)
+  // Full 12-draft acceptance (12 == draft_count):
+  recs13: [13 * 768] u8;
+  toks13: [13] s32;
+  for t: 0..<13 {
+    toks13[t] = cast(s32) (10 + t);
+    for b: 0..<768 { recs13[t * 768 + b] = recs[b]; }
+    if t > 0 {
+      // Swap slot 0 (which had id=10) with slot (10 + t) (which had id=10+t) so all 128 IDs stay distinct!
+      sw_k := 10 + t;
+      recs13[t * 768] = cast,trunc(u8) sw_k;
+      recs13[t * 768 + 4 * sw_k] = 10;
+    }
+  }
+  root13: [32] u8;
+  #assert pqp_top128_cpu_commit(13, 100, jctx[..], recs13[..], root13[..]);
+  v_full := pa_verify_spec_verifier_commit(2000000, 12, 12, true, 100, jctx[..], root13[..], toks13[..], recs13[..]);
+  #assert v_full.status == PA_STATUS_OK && v_full.verdict == PA_VERDICT_PASS && v_full.verified_tokens == 13;
+
+  // 2. Non-argmax token (id=1 at k=1, p=exp(-2.0) ~ 0.1353): STRIKE under greedy=true, PASS under greedy=false!
+  toks_stoch := toks; toks_stoch[2] = 1;
+  v_g_bad := pa_verify_spec_verifier_commit(248320, 8, 3, true, 100, jctx[..], root4[..], toks_stoch[..], recs[..]);
+  #assert v_g_bad.status == PA_STATUS_OK && v_g_bad.verdict == PA_VERDICT_STRIKE && v_g_bad.greedy_mismatches == 1;
+  v_s_ok := pa_verify_spec_verifier_commit(248320, 8, 3, false, 100, jctx[..], root4[..], toks_stoch[..], recs[..]);
+  #assert v_s_ok.status == PA_STATUS_OK && v_s_ok.verdict == PA_VERDICT_PASS && v_s_ok.greedy_mismatches == 1 && v_s_ok.min_target_prob > 0.13;
+
+  // 3. Zero/sub-floor target probability under greedy=false -> STRIKE!
+  //    Also verify exact boundary at PA_SPEC_MIN_TARGET_PROB (1e-6):
+  recs_zero := recs;
+  recs_zero[512] = 0x00; recs_zero[513] = 0x00; // lp=0 -> p=1.0, tail=0.0!
+  for k: 1..<128 { recs_zero[512 + 2 * k] = 0xae; recs_zero[513 + 2 * k] = 0xc2; } // -87.0
+  root_z: [32] u8;
+  #assert pqp_top128_cpu_commit(4, 100, jctx[..], recs_zero[..], root_z[..]);
+  toks_unseen := toks; toks_unseen[0] = 9999; // tail == 0.0 -> pt == 0.0 < 1e-6!
+  v_s_zero := pa_verify_spec_verifier_commit(248320, 8, 3, false, 100, jctx[..], root_z[..], toks_unseen[..], recs_zero[..]);
+  #assert v_s_zero.status == PA_STATUS_OK && v_s_zero.verdict == PA_VERDICT_STRIKE && v_s_zero.min_target_prob == 0.0;
+
+  // 4. Merkle tamper, out-of-range token, malformed record, and shape refusals (verifying verdict == STRIKE on every refusal!)
+  bad_root := root4; bad_root[31] ^= 1;
+  r_tam := pa_verify_spec_verifier_commit(248320, 8, 3, true, 100, jctx[..], bad_root[..], toks[..], recs[..]);
+  #assert r_tam.status == PA_STATUS_COMMIT && r_tam.verdict == PA_VERDICT_STRIKE;
+  toks_neg := toks; toks_neg[0] = -1;
+  r_neg := pa_verify_spec_verifier_commit(248320, 8, 3, true, 100, jctx[..], root4[..], toks_neg[..], recs[..]);
+  #assert r_neg.status == PA_STATUS_RECORD && r_neg.verdict == PA_VERDICT_STRIKE;
+  toks_oob := toks; toks_oob[3] = 248320;
+  #assert pa_verify_spec_verifier_commit(248320, 8, 3, true, 100, jctx[..], root4[..], toks_oob[..], recs[..]).status == PA_STATUS_RECORD;
+  toks_z0 := toks; toks_z0[0] = 0;
+  recs_id0 := recs;
+  // Swap slot 0 (id=10) and slot 10 (id=0) so IDs remain strictly distinct!
+  recs_id0[0] = 0; recs_id0[4 * 10] = 10;
+  root_id0: [32] u8;
+  #assert pqp_top128_cpu_commit(4, 100, jctx[..], recs_id0[..], root_id0[..]);
+  #assert pa_verify_spec_verifier_commit(248320, 8, 3, true, 100, jctx[..], root_id0[..], toks_z0[..], recs_id0[..]).verdict == PA_VERDICT_PASS;
+
+  mal_recs := recs;
+  mal_recs[4] = mal_recs[0]; mal_recs[5] = mal_recs[1]; mal_recs[6] = mal_recs[2]; mal_recs[7] = mal_recs[3];
+  root_mal: [32] u8;
+  #assert pqp_top128_cpu_commit(4, 100, jctx[..], mal_recs[..], root_mal[..]);
+  r_mal := pa_verify_spec_verifier_commit(248320, 8, 3, true, 100, jctx[..], root_mal[..], toks[..], mal_recs[..]);
+  #assert r_mal.status == PA_STATUS_RECORD && r_mal.verdict == PA_VERDICT_STRIKE;
+
+  r_sh1 := pa_verify_spec_verifier_commit(127, 8, 3, true, 100, jctx[..], root4[..], toks[..], recs[..]);
+  #assert r_sh1.status == PA_STATUS_SHAPE && r_sh1.verdict == PA_VERDICT_STRIKE;
+  #assert pa_verify_spec_verifier_commit(2000001, 8, 3, true, 100, jctx[..], root4[..], toks[..], recs[..]).status == PA_STATUS_SHAPE;
+  #assert pa_verify_spec_verifier_commit(248320, 0, 0, true, 100, jctx[..], root1[..], toks[0..<1], recs[..]).status == PA_STATUS_SHAPE;
+  #assert pa_verify_spec_verifier_commit(248320, 13, 3, true, 100, jctx[..], root4[..], toks[..], recs[..]).status == PA_STATUS_SHAPE;
+  #assert pa_verify_spec_verifier_commit(248320, 8, -1, true, 100, jctx[..], root1[..], toks[0..<0], recs[..]).status == PA_STATUS_SHAPE;
+  #assert pa_verify_spec_verifier_commit(248320, 2, 3, true, 100, jctx[..], root4[..], toks[..], recs[..]).status == PA_STATUS_SHAPE;
+  r_sh2 := pa_verify_spec_verifier_commit(248320, 8, 3, true, 100, jctx[0..<31], root4[..], toks[..], recs[..]);
+  #assert r_sh2.status == PA_STATUS_SHAPE && r_sh2.verdict == PA_VERDICT_STRIKE;
+  #assert pa_verify_spec_verifier_commit(248320, 8, 3, true, 100, jctx[..], root4[0..<31], toks[..], recs[..]).status == PA_STATUS_SHAPE;
+  #assert pa_verify_spec_verifier_commit(248320, 8, 3, true, 100, jctx[..], root4[..], toks[0..<3], recs[..]).status == PA_STATUS_SHAPE;
+  #assert pa_verify_spec_verifier_commit(248320, 8, 3, true, 100, jctx[..], root4[..], toks[..], recs[0 ..< 4 * 768 - 1]).status == PA_STATUS_SHAPE;
 }

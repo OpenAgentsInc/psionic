@@ -3830,3 +3830,344 @@ int qwen4_vision_worker_encode_rgb(Qwen4VisionWorker *wk, const uint8_t *rgb, in
                                    min_pixels, max_pixels, out_embd, out_grid, err, err_bytes);
 }
 #endif
+
+/* ---- OO-19: Bounded Server-Side VLM Spatial Tile Patch Embedding Cache ---- */
+
+#define Q4V_TILE_CACHE_SLOTS 2048
+
+typedef struct {
+    uint8_t  valid;
+    uint8_t  key32[32];
+    uint8_t  mmproj_sha256[32];
+    uint64_t salt_id;
+    int32_t  toks_per_tile;
+    int32_t  proj_dim;
+    size_t   byte_size;
+    uint64_t last_tick;
+    float   *embd;
+} Q4vTileEntry;
+
+struct Qwen4VlmTileCache {
+#ifndef _WIN32
+    pthread_mutex_t mu;
+#endif
+    size_t          max_bytes;
+    size_t          used_bytes;
+    uint64_t        tick;
+    uint64_t        hits;
+    uint64_t        misses;
+    Q4vTileEntry    entries[Q4V_TILE_CACHE_SLOTS];
+};
+
+static void q4v_secure_zero(void *ptr, size_t len) {
+    if (!ptr || len == 0) return;
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    while (len--) *p++ = 0;
+}
+
+static inline void q4v_tc_lock(Qwen4VlmTileCache *tc) {
+#ifndef _WIN32
+    if (tc) pthread_mutex_lock(&tc->mu);
+#else
+    (void)tc;
+#endif
+}
+
+static inline void q4v_tc_unlock(Qwen4VlmTileCache *tc) {
+#ifndef _WIN32
+    if (tc) pthread_mutex_unlock(&tc->mu);
+#else
+    (void)tc;
+#endif
+}
+
+Qwen4VlmTileCache *qwen4_vlm_tile_cache_create(size_t max_bytes) {
+    if (max_bytes == 0) return NULL;
+    Qwen4VlmTileCache *tc = (Qwen4VlmTileCache *)calloc(1, sizeof(*tc));
+    if (!tc) return NULL;
+#ifndef _WIN32
+    pthread_mutex_init(&tc->mu, NULL);
+#endif
+    tc->max_bytes = max_bytes;
+    return tc;
+}
+
+void qwen4_vlm_tile_cache_destroy(Qwen4VlmTileCache *tc, int zdr_zeroize) {
+    if (!tc) return;
+    for (int i = 0; i < Q4V_TILE_CACHE_SLOTS; i++) {
+        if (tc->entries[i].embd) {
+            if (zdr_zeroize && tc->entries[i].byte_size > 0) {
+                q4v_secure_zero(tc->entries[i].embd, tc->entries[i].byte_size);
+            }
+            free(tc->entries[i].embd);
+            tc->entries[i].embd = NULL;
+        }
+    }
+    if (zdr_zeroize) q4v_secure_zero(tc->entries, sizeof(tc->entries));
+#ifndef _WIN32
+    pthread_mutex_destroy(&tc->mu);
+#endif
+    free(tc);
+}
+
+void qwen4_vlm_tile_cache_stats(const Qwen4VlmTileCache *tc,
+                                uint64_t *out_hits,
+                                uint64_t *out_misses,
+                                size_t *out_used_bytes) {
+    if (!tc) {
+        if (out_hits)       *out_hits       = 0;
+        if (out_misses)     *out_misses     = 0;
+        if (out_used_bytes) *out_used_bytes = 0;
+        return;
+    }
+    Qwen4VlmTileCache *mtc = (Qwen4VlmTileCache *)tc;
+    q4v_tc_lock(mtc);
+    if (out_hits)       *out_hits       = mtc->hits;
+    if (out_misses)     *out_misses     = mtc->misses;
+    if (out_used_bytes) *out_used_bytes = mtc->used_bytes;
+    q4v_tc_unlock(mtc);
+}
+
+static int q4v_tc_lookup(Qwen4VlmTileCache *tc,
+                         const uint8_t mmproj_sha[32],
+                         uint64_t salt_id,
+                         const uint8_t key32[32],
+                         int32_t toks_per_tile,
+                         int32_t proj_dim,
+                         float *dst_out) {
+    if (!tc || tc->max_bytes == 0) return 0;
+    size_t want_b = (size_t)toks_per_tile * (size_t)proj_dim * sizeof(float);
+    q4v_tc_lock(tc);
+    for (int i = 0; i < Q4V_TILE_CACHE_SLOTS; i++) {
+        Q4vTileEntry *e = &tc->entries[i];
+        if (!e->valid || !e->embd) continue;
+        if (e->salt_id == salt_id &&
+            e->toks_per_tile == toks_per_tile &&
+            e->proj_dim == proj_dim &&
+            e->byte_size == want_b &&
+            memcmp(e->key32, key32, 32u) == 0 &&
+            memcmp(e->mmproj_sha256, mmproj_sha, 32u) == 0) {
+            e->last_tick = ++tc->tick;
+            tc->hits++;
+            memcpy(dst_out, e->embd, want_b);
+            q4v_tc_unlock(tc);
+            return 1;
+        }
+    }
+    tc->misses++;
+    q4v_tc_unlock(tc);
+    return 0;
+}
+
+static void q4v_tc_insert(Qwen4VlmTileCache *tc,
+                          const uint8_t mmproj_sha[32],
+                          uint64_t salt_id,
+                          const uint8_t key32[32],
+                          int32_t toks_per_tile,
+                          int32_t proj_dim,
+                          const float *src_embd,
+                          int zdr_zeroize) {
+    if (!tc || !src_embd) return;
+    size_t want_b = (size_t)toks_per_tile * (size_t)proj_dim * sizeof(float);
+    if (want_b == 0 || want_b > tc->max_bytes) return;
+
+    float *copy_e = (float *)malloc(want_b);
+    if (!copy_e) return;
+    memcpy(copy_e, src_embd, want_b);
+
+    q4v_tc_lock(tc);
+    /* Update existing entry if key already resides in cache */
+    for (int i = 0; i < Q4V_TILE_CACHE_SLOTS; i++) {
+        Q4vTileEntry *e = &tc->entries[i];
+        if (e->valid && e->salt_id == salt_id &&
+            memcmp(e->key32, key32, 32u) == 0 &&
+            memcmp(e->mmproj_sha256, mmproj_sha, 32u) == 0) {
+            if (tc->used_bytes >= e->byte_size) tc->used_bytes -= e->byte_size;
+            if (zdr_zeroize && e->embd && e->byte_size > 0) q4v_secure_zero(e->embd, e->byte_size);
+            free(e->embd);
+            e->embd = copy_e;
+            e->toks_per_tile = toks_per_tile;
+            e->proj_dim = proj_dim;
+            e->byte_size = want_b;
+            e->last_tick = ++tc->tick;
+            tc->used_bytes += want_b;
+            q4v_tc_unlock(tc);
+            return;
+        }
+    }
+    /* Evict LRU entries until byte budget + 1 free slot are available */
+    for (;;) {
+        int free_idx = -1;
+        int lru_idx  = -1;
+        uint64_t lru_tick = UINT64_MAX;
+        for (int i = 0; i < Q4V_TILE_CACHE_SLOTS; i++) {
+            if (!tc->entries[i].valid) {
+                if (free_idx < 0) free_idx = i;
+            } else if (tc->entries[i].last_tick < lru_tick) {
+                lru_tick = tc->entries[i].last_tick;
+                lru_idx  = i;
+            }
+        }
+        if (free_idx >= 0 && tc->used_bytes + want_b <= tc->max_bytes) {
+            Q4vTileEntry *dst = &tc->entries[free_idx];
+            dst->valid         = 1;
+            memcpy(dst->key32, key32, 32u);
+            memcpy(dst->mmproj_sha256, mmproj_sha, 32u);
+            dst->salt_id       = salt_id;
+            dst->toks_per_tile = toks_per_tile;
+            dst->proj_dim      = proj_dim;
+            dst->byte_size     = want_b;
+            dst->last_tick     = ++tc->tick;
+            dst->embd          = copy_e;
+            tc->used_bytes    += want_b;
+            q4v_tc_unlock(tc);
+            return;
+        }
+        if (lru_idx < 0) break;
+        Q4vTileEntry *ev = &tc->entries[lru_idx];
+        if (tc->used_bytes >= ev->byte_size) tc->used_bytes -= ev->byte_size;
+        if (zdr_zeroize && ev->embd && ev->byte_size > 0) q4v_secure_zero(ev->embd, ev->byte_size);
+        free(ev->embd);
+        memset(ev, 0, sizeof(*ev));
+    }
+    q4v_tc_unlock(tc);
+    free(copy_e);
+}
+
+int qwen4_vision_encode_rgb_tiled(const Qwen4VisionEncoder *enc,
+                                  Qwen4VisionWorker *opt_worker,
+                                  Qwen4VlmTileCache *tc,
+                                  const Qwen4VlmTileCacheSpec *spec,
+                                  const uint8_t *rgb,
+                                  int width,
+                                  int height,
+                                  float **out_embd,
+                                  Qwen4VisionGrid *out_grid,
+                                  int *out_tile_hits,
+                                  int *out_tile_misses,
+                                  char *err,
+                                  size_t err_bytes) {
+    if (out_embd)        *out_embd        = NULL;
+    if (out_tile_hits)   *out_tile_hits   = 0;
+    if (out_tile_misses) *out_tile_misses = 0;
+    if (!enc || !spec || !rgb || width <= 0 || height <= 0 || !out_embd || !out_grid ||
+        spec->n_tiles <= 0 || spec->n_tiles > QWEN4_VLM_MAX_TILES || !spec->tile_keys32) {
+        q4v_set_err(err, err_bytes, "invalid arguments to qwen4_vision_encode_rgb_tiled");
+        return QWEN4_VISION_BAD_DIMS;
+    }
+
+    const int tile_px = (spec->tile_px > 0) ? spec->tile_px : 40;
+    const int tiles_x = (width  + tile_px - 1) / tile_px;
+    const int tiles_y = (height + tile_px - 1) / tile_px;
+    if (tiles_x <= 0 || tiles_y <= 0 || tiles_x * tiles_y != spec->n_tiles) {
+        q4v_set_err(err, err_bytes,
+                    "psionic_vlm_tile_cache tile_keys_hex count (%d) != spatial grid (%dx%d=%d at tile_px=%d)",
+                    spec->n_tiles, tiles_x, tiles_y, tiles_x * tiles_y, tile_px);
+        return QWEN4_VISION_GRID_MISMATCH;
+    }
+
+    const int cell_px = (int)(enc->hp.patch_size * enc->hp.spatial_merge_size);
+    if (cell_px <= 0) {
+        q4v_set_err(err, err_bytes, "invalid vision encoder patch/merge parameters");
+        return QWEN4_VISION_BAD_MMPROJ;
+    }
+    int tile_rw = ((tile_px + cell_px / 2) / cell_px) * cell_px;
+    if (tile_rw < cell_px) tile_rw = cell_px;
+    const int tmw = tile_rw / cell_px;
+    const int tmh = tile_rw / cell_px;
+    const int toks_per_tile = tmw * tmh;
+    const int proj_dim = (int)enc->hp.projection_dim;
+
+    Qwen4VisionGrid grid;
+    memset(&grid, 0, sizeof(grid));
+    grid.resized_height = (int64_t)tiles_y * tile_rw;
+    grid.resized_width  = (int64_t)tiles_x * tile_rw;
+    grid.padded_frames  = enc->temporal_patch_size > 0 ? enc->temporal_patch_size : 2;
+    grid.grid_t         = 1;
+    grid.merged_h       = (int64_t)tiles_y * tmh;
+    grid.merged_w       = (int64_t)tiles_x * tmw;
+    grid.grid_h         = grid.merged_h * enc->hp.spatial_merge_size;
+    grid.grid_w         = grid.merged_w * enc->hp.spatial_merge_size;
+    grid.n_patches      = grid.grid_t * grid.grid_h * grid.grid_w;
+    grid.n_vis_tokens   = grid.merged_h * grid.merged_w;
+
+    float *full_embd = (float *)malloc((size_t)grid.n_vis_tokens * (size_t)proj_dim * sizeof(float));
+    float *tile_buf  = (float *)malloc((size_t)toks_per_tile * (size_t)proj_dim * sizeof(float));
+    uint8_t *crop    = (uint8_t *)malloc((size_t)tile_px * (size_t)tile_px * 3u);
+    if (!full_embd || !tile_buf || !crop) {
+        free(full_embd); free(tile_buf); free(crop);
+        q4v_set_err(err, err_bytes, "out of host memory in qwen4_vision_encode_rgb_tiled");
+        return QWEN4_VISION_IO;
+    }
+
+    int hits = 0, misses = 0;
+    const int64_t fixed_px = (int64_t)tile_rw * (int64_t)tile_rw;
+
+    for (int ti = 0; ti < spec->n_tiles; ti++) {
+        const int ty = ti / tiles_x;
+        const int tx = ti % tiles_x;
+        const uint8_t *tkey = spec->tile_keys32 + (size_t)ti * 32u;
+        const int is_dirty  = (spec->has_dirty_list && spec->dirty_mask) ? (spec->dirty_mask[ti] != 0) : 0;
+
+        int got_cached = 0;
+        if (!is_dirty && !spec->zdr_mode && tc) {
+            got_cached = q4v_tc_lookup(tc, enc->mmproj_sha256, spec->salt_id, tkey,
+                                       toks_per_tile, proj_dim, tile_buf);
+        }
+        if (got_cached) {
+            hits++;
+        } else {
+            misses++;
+            const int x0 = tx * tile_px;
+            const int y0 = ty * tile_px;
+            for (int py = 0; py < tile_px; py++) {
+                int sy = y0 + py;
+                if (sy >= height) sy = height - 1;
+                for (int px = 0; px < tile_px; px++) {
+                    int sx = x0 + px;
+                    if (sx >= width) sx = width - 1;
+                    const uint8_t *sp = rgb + ((size_t)sy * (size_t)width + (size_t)sx) * 3u;
+                    uint8_t *dp       = crop + ((size_t)py * (size_t)tile_px + (size_t)px) * 3u;
+                    dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
+                }
+            }
+            float *enc_tile = NULL;
+            Qwen4VisionGrid tgrid;
+            int rc = opt_worker
+                   ? qwen4_vision_worker_encode_rgb(opt_worker, crop, tile_px, tile_px, fixed_px, fixed_px,
+                                                    &enc_tile, &tgrid, err, err_bytes)
+                   : qwen4_vision_encode_rgb(enc, crop, tile_px, tile_px, fixed_px, fixed_px,
+                                             &enc_tile, &tgrid, err, err_bytes);
+            if (rc != QWEN4_VISION_OK || !enc_tile || tgrid.n_vis_tokens != toks_per_tile) {
+                free(enc_tile); free(full_embd); free(tile_buf); free(crop);
+                if (rc == QWEN4_VISION_OK) {
+                    q4v_set_err(err, err_bytes, "unexpected tile token count %lld != %d",
+                                (long long)tgrid.n_vis_tokens, toks_per_tile);
+                    rc = QWEN4_VISION_GRID_MISMATCH;
+                }
+                return rc;
+            }
+            memcpy(tile_buf, enc_tile, (size_t)toks_per_tile * (size_t)proj_dim * sizeof(float));
+            free(enc_tile);
+            if (!spec->zdr_mode && tc) {
+                q4v_tc_insert(tc, enc->mmproj_sha256, spec->salt_id, tkey,
+                              toks_per_tile, proj_dim, tile_buf, spec->zdr_mode);
+            }
+        }
+
+        /* Scatter tile's tmh x tmw merged tokens into row-major [merged_h, merged_w, proj_dim] */
+        for (int r = 0; r < tmh; r++) {
+            float *dst_row = full_embd + (((size_t)(ty * tmh + r) * (size_t)grid.merged_w + (size_t)(tx * tmw)) * (size_t)proj_dim);
+            const float *src_row = tile_buf + ((size_t)(r * tmw) * (size_t)proj_dim);
+            memcpy(dst_row, src_row, (size_t)tmw * (size_t)proj_dim * sizeof(float));
+        }
+    }
+
+    free(tile_buf);
+    free(crop);
+    *out_embd = full_embd;
+    *out_grid = grid;
+    if (out_tile_hits)   *out_tile_hits   = hits;
+    if (out_tile_misses) *out_tile_misses = misses;
+    return QWEN4_VISION_OK;
+}

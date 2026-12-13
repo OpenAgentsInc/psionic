@@ -16,11 +16,11 @@
 extern "C" {
 #endif
 
-#define PS_BATCH_MAX_SLOTS      32
-#define PS_BATCH_MAX_POOL       64
-#define PS_BATCH_RING_CAP       4096
+#define PS_BATCH_MAX_SLOTS      96
+#define PS_BATCH_MAX_POOL       192
+#define PS_BATCH_RING_CAP       8192
 #define PS_BATCH_MAX_STOP_IDS   8
-#define PS_BATCH_SPEC_MAX_K     8
+#define PS_BATCH_SPEC_MAX_K     12
 
 typedef enum {
     PS_SPEC_NONE         = 0,
@@ -66,8 +66,9 @@ typedef struct {
     double init_base_ms;      /* 0 => default 14.0 ms */
     double init_gamma_ms;     /* 0 => default 1.2 ms */
     int prefill_chunk_min;    /* 0 => auto 128 when adaptive_prefill enabled */
-    bool adaptive_prefill;    /* true => dynamic 1024/512/256/128 chunking by active decode slots */
+    bool adaptive_prefill;    /* true => dynamic 4096..8192/512/256/128 chunking by active decode slots */
     int max_dec_burst;        /* max pure-decode steps between prefill chunks when over target_tpot_ns */
+    bool high_vram_idle;      /* true => allow 8192-token idle prefill chunk when VRAM permits */
 } PsBatchConfig;
 
 typedef struct {

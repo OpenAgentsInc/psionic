@@ -139,5 +139,12 @@ PcStatus pc_launch_coop_groups(PcKernel kernel, int64_t groups, int threads, con
 double pc_seconds(void);
 /* Returns 1 when PC_PASS_PROF=1 is capturing CUevent kernel timings on the current pass. */
 int pc_prof_active(void);
+/* RC-04: Programmatic Dependent Launch (PDL) via cuLaunchKernelEx (sm_90a / sm_120a, CUDA 12+). */
+void pc_set_pdl(int enabled);
+int  pc_pdl_enabled(void);
+/* RC-02: Pin [base, base + bytes) in persisting L2 window on stream (CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW). */
+PcStatus pc_stream_pin_l2(PcStream stream, PcBuffer base, size_t bytes, float hit_ratio);
+/* RC-04: Returns 1 when driver exports CUDA 12.4+/12.8+ conditional graph handles (cuGraphConditionalHandleCreate). */
+int  pc_has_conditional_graph(void);
 
 #endif
