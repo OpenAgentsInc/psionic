@@ -40,6 +40,24 @@ TpuSpecSource :: enum u8 {
     mtp;
     ngram;
     tool_scaffold;
+    dflash2;
+}
+
+TpuAccelGen :: enum u8 {
+    unknown;
+    v5e;
+    v5p;
+    v6e;
+    tpu7x;
+}
+
+TpuWeightQuant :: enum u8 {
+    bf16;
+    moe_int8;
+    moe_int4;
+    fp8;
+    nvfp4;
+    invalid;
 }
 
 TpuSpecDecision :: struct {
@@ -347,6 +365,251 @@ tpu_q4_spec_ema_update_milli :: (
     p_lo := ifx prev_ema_milli < 0 then 0 else prev_ema_milli; // mutant: equivalent (prev_ema_milli == 0 yields 0 in both branches)
     p_c := ifx p_lo > 1000 then 1000 else p_lo; // mutant: equivalent (p_lo == 1000 yields 1000 in both branches)
     return (p_c * 7 + obs) / 8;
+}
+
+// RC-07 (psionic#1250): Compute bounded token-compacted MoE expert bucket capacity
+// Cap = min(N, max(16, ceil(1.75 * N * top_k / n_expert))) = min(N, max(16, ceil(7 * N * top_k / (4 * n_expert)))).
+tpu_q4_moe_bucket_cap :: (
+    n_tokens: int,
+    top_k: int,
+    n_expert: int
+) -> int #export_c #effects(all) {
+    if n_tokens < 1 || top_k < 1 || n_expert < 1 {
+        return 0;
+    }
+    denom := 4 * n_expert;
+    numer := 7 * n_tokens * top_k + denom - 1;
+    raw := numer / denom;
+    floored := ifx raw > 16 then raw else 16; // mutant: equivalent (raw == 16 yields 16 in both branches)
+    return ifx floored < n_tokens then floored else n_tokens; // mutant: equivalent (floored == n_tokens yields n_tokens in both branches)
+}
+
+// RC-07 (psionic#1250): Exact number of overflow tail passes required when max_expert_load > bucket_cap
+// so 0 routed tokens are ever dropped even under 100% single-expert adversarial routing.
+tpu_q4_moe_overflow_passes :: (
+    max_expert_load: int,
+    bucket_cap: int
+) -> int #export_c #effects(all) {
+    if bucket_cap < 1 || max_expert_load <= bucket_cap { // mutant: equivalent (when max_expert_load == bucket_cap, rem == 0 yields 0)
+        return 0;
+    }
+    rem := max_expert_load - bucket_cap;
+    return (rem + bucket_cap - 1) / bucket_cap;
+}
+
+// RC-07 (psionic#1250): #authority reference evaluator for token-compacted bucketed MoE with lossless
+// chunked overflow tail, proving 0-dropped-token equivalence against dense [EL, N] accumulation.
+// Returns total overflow passes executed (>= 0), or -1 on invalid shape/capacity.
+tpu_q4_moe_bucket_eval_ref :: (
+    n_tokens: int,
+    n_local_exp: int,
+    bucket_cap: int,
+    mw_flat: [] f32,
+    tok_vals: [] f32,
+    exp_scales: [] f32,
+    out_acc: [] f32
+) -> int #export_c #effects(all) {
+    if n_tokens < 1 || n_tokens > 128 || n_local_exp < 1 || n_local_exp > 32 ||
+       bucket_cap < 1 || bucket_cap > n_tokens {
+        return -1;
+    }
+    need_mw := n_local_exp * n_tokens;
+    if mw_flat.count < need_mw || tok_vals.count < n_tokens ||
+       exp_scales.count < n_local_exp || out_acc.count < n_tokens {
+        return -1;
+    }
+    for t: 0..<n_tokens {
+        out_acc[t] = 0.0f32;
+    }
+
+    packed_w: [4096] f32;
+    packed_t: [4096] int;
+    max_cnt := 0; // mutant: equivalent (bucket_cap >= 1 so off < max_cnt is false for both 0 and 1)
+    for e: 0..<n_local_exp {
+        base := e * n_tokens;
+        cnt := 0;
+        for t: 0..<n_tokens {
+            w := mw_flat[base + t];
+            if w > 0.0f32 {
+                packed_w[base + cnt] = w;
+                packed_t[base + cnt] = t;
+                cnt += 1;
+            }
+        }
+        if cnt > max_cnt { max_cnt = cnt; } // mutant: equivalent (equal cnt leaves max_cnt unchanged)
+    }
+
+    // Fast path: primary [EL, bucket_cap] compacted slice
+    for e: 0..<n_local_exp {
+        base := e * n_tokens;
+        sc := exp_scales[e];
+        for c: 0..<bucket_cap {
+            w := packed_w[base + c];
+            tok := packed_t[base + c];
+            out_acc[tok] += w * (tok_vals[tok] * sc);
+        }
+    }
+
+    // Lossless overflow fallback: chunked [EL, bucket_cap] tail while max_cnt > off
+    overflow_passes := 0;
+    off := bucket_cap;
+    while off < max_cnt {
+        overflow_passes += 1;
+        for e: 0..<n_local_exp {
+            base := e * n_tokens;
+            sc := exp_scales[e];
+            for c: 0..<bucket_cap {
+                col := off + c;
+                if col < n_tokens {
+                    w := packed_w[base + col];
+                    tok := packed_t[base + col];
+                    out_acc[tok] += w * (tok_vals[tok] * sc);
+                }
+            }
+        }
+        off += bucket_cap;
+    }
+    return overflow_passes;
+}
+
+// RC-08 (psionic#1251): Validate weight quantization mode against Cloud TPU topology & generation.
+// Rejects unsupported formats cleanly (e.g. nvfp4 on any TPU, moe_int4 on v5e/v5p, fp8 on v5e).
+tpu_q4_weight_quant_admit :: (
+    quant: TpuWeightQuant,
+    accel: TpuAccelGen,
+    num_replicas: int,
+    n_embd: int,
+    n_ff_exp: int,
+    group_size: int
+) -> bool #export_c #effects(all) {
+    if num_replicas < 1 || n_embd < 128 || n_ff_exp < 128 ||
+       (n_embd % 128) != 0 || (n_ff_exp % 128) != 0 {
+        return false;
+    }
+    if accel == TpuAccelGen.unknown {
+        return false;
+    }
+    if quant == TpuWeightQuant.bf16 || quant == TpuWeightQuant.moe_int8 {
+        return true;
+    }
+    if quant == TpuWeightQuant.moe_int4 {
+        if group_size != 128 {
+            return false;
+        }
+        return accel == TpuAccelGen.v6e || accel == TpuAccelGen.tpu7x;
+    }
+    if quant == TpuWeightQuant.fp8 {
+        return accel == TpuAccelGen.v5p || accel == TpuAccelGen.v6e || accel == TpuAccelGen.tpu7x;
+    }
+    return false;
+}
+
+// RC-08 (psionic#1251): Select default long prefill chunk size when active_decode == 0:
+// 2048 on Trillium v6e / TPU7x (>= 31 GiB/chip), 1024 on v5e / v5p (15.75 GiB/chip), clamped to 64-aligned max_ctx.
+tpu_q4_default_long_prefill_chunk :: (
+    accel: TpuAccelGen,
+    max_ctx: int
+) -> int #export_c #effects(all) {
+    if max_ctx < 64 {
+        return 0;
+    }
+    target := ifx accel == TpuAccelGen.v6e || accel == TpuAccelGen.tpu7x then 2048 else 1024;
+    aligned_ctx := (max_ctx / 64) * 64;
+    return ifx aligned_ctx < target then aligned_ctx else target; // mutant: equivalent (equal values yield target)
+}
+
+// RC-08 (psionic#1251): Admit chunkwise UT-transform WY GDN prefill scan iff wy_chunk == 64 and N >= 64 is 64-aligned.
+tpu_q4_wy_chunk_admit :: (prefill_tokens: int, wy_chunk: int) -> bool #export_c #effects(all) {
+    return wy_chunk == 64 && prefill_tokens >= 64 && (prefill_tokens % 64) == 0;
+}
+
+// RC-08 (psionic#1251): Batch-adaptive TPU speculation controller v2 with DFlash2 B=8 (K=7):
+//   - active_slots < 1 || active_slots > 4 : strictly K=0 (none), protecting B=8..256 decode
+//   - active_slots == 1 && dflash_ready :
+//       has_tool_scaffold && ngram_len >= 7 -> tool_scaffold, K=7 (0 drafter overhead)
+//       has_ngram_hit && ngram_len >= 7     -> ngram, K=7 (0 drafter overhead)
+//       otherwise                           -> dflash2, K=7 (5-layer TP=8 block drafter)
+//   - otherwise : delegates to IE-19 MTP/N-gram/tool_scaffold policy (K=2..3 at B=1..4)
+tpu_q4_select_spec_mode_v2 :: (
+    active_slots: int,
+    ema_accept_rate: int,
+    has_ngram_hit: bool,
+    has_tool_scaffold: bool,
+    dflash_ready: bool,
+    ngram_len: int
+) -> TpuSpecDecision #export_c #effects(all) {
+    if active_slots == 1 && dflash_ready {
+        if has_tool_scaffold && ngram_len >= 7 {
+            return TpuSpecDecision.{ source = TpuSpecSource.tool_scaffold, k_draft = 7 };
+        }
+        if has_ngram_hit && ngram_len >= 7 {
+            return TpuSpecDecision.{ source = TpuSpecSource.ngram, k_draft = 7 };
+        }
+        return TpuSpecDecision.{ source = TpuSpecSource.dflash2, k_draft = 7 };
+    }
+    return tpu_q4_select_spec_mode(active_slots, ema_accept_rate, has_ngram_hit, has_tool_scaffold);
+}
+
+// RC-08 (psionic#1251): Speculative commit & rollback planner supporting up to K=7 (8 committed tokens) for DFlash2.
+tpu_q4_spec_commit_plan_v2 :: (
+    pos: int,
+    max_ctx: int,
+    rem_max_tokens: int,
+    k_draft: int,
+    max_k_draft: int,
+    raw_accepted: int,
+    boundary_idx: int
+) -> TpuSpecCommitPlan #export_c #effects(all) {
+    if pos < 0 || max_ctx < 2 || rem_max_tokens < 1 ||
+       max_k_draft < 1 || max_k_draft > 7 || k_draft < 1 || k_draft > max_k_draft {
+        return TpuSpecCommitPlan.{
+            accepted_drafts = 0,
+            committed_tokens = 0,
+            next_pos = pos,
+            state_commit_idx = 0,
+            rollback_needed = false,
+            truncated_boundary = false
+        };
+    }
+    a := raw_accepted;
+    if a < 0 { a = 0; } // mutant: equivalent (a == 0 yields 0 in both branches)
+    if a > k_draft { a = k_draft; } // mutant: equivalent (a == k_draft yields k_draft in both branches)
+
+    trunc := false;
+    if boundary_idx >= 0 && boundary_idx < a {
+        a = boundary_idx;
+        trunc = true;
+    }
+    max_by_req := rem_max_tokens - 1;
+    if a > max_by_req {
+        a = max_by_req;
+        trunc = true;
+    }
+    ctx_avail := max_ctx - 1 - pos;
+    if ctx_avail < 1 {
+        return TpuSpecCommitPlan.{
+            accepted_drafts = 0,
+            committed_tokens = 0,
+            next_pos = pos,
+            state_commit_idx = 0,
+            rollback_needed = true,
+            truncated_boundary = true
+        };
+    }
+    max_by_ctx := ctx_avail - 1;
+    if a > max_by_ctx {
+        a = max_by_ctx;
+        trunc = true;
+    }
+    committed := a + 1;
+    return TpuSpecCommitPlan.{
+        accepted_drafts = a,
+        committed_tokens = committed,
+        next_pos = pos + committed,
+        state_commit_idx = a,
+        rollback_needed = a < k_draft,
+        truncated_boundary = trunc
+    };
 }
 
 #test "tpu_q4_effective_think_budget disables on non-positive inputs and clamps to max_tokens & ctx_rem reserves" {
@@ -662,4 +925,211 @@ tpu_q4_spec_ema_update_milli :: (
 #forall "tpu_q4_select_spec_mode never speculates above B=4 and tpu_q4_spec_commit_plan stays within bounds" b: 5..<130 {
     dec := tpu_q4_select_spec_mode(b, 1000, true, true);
     #assert dec.source == TpuSpecSource.none && dec.k_draft == 0;
+}
+
+#test "RC-07 tpu_q4_moe_bucket_cap and overflow_passes match roofline bounds and zero-drop adversarial routing" {
+    #assert tpu_q4_moe_bucket_cap(0, 8, 256) == 0;
+    #assert tpu_q4_moe_bucket_cap(-4, 8, 256) == 0;
+    #assert tpu_q4_moe_bucket_cap(128, 0, 256) == 0;
+    #assert tpu_q4_moe_bucket_cap(128, 8, 0) == 0;
+    #assert tpu_q4_moe_bucket_cap(1, 1, 1) == 1;
+    #assert tpu_q4_moe_bucket_cap(8, 8, 256) == 8;
+    #assert tpu_q4_moe_bucket_cap(16, 8, 256) == 16;
+    #assert tpu_q4_moe_bucket_cap(128, 8, 256) == 16;   // 8x MXU FLOP reduction at B=128
+    #assert tpu_q4_moe_bucket_cap(256, 8, 256) == 16;   // 16x MXU FLOP reduction at B=256
+    #assert tpu_q4_moe_bucket_cap(293, 8, 256) == 17;   // exact ceil(7*293*8 / 1024) = ceil(16408/1024) = 17
+    #assert tpu_q4_moe_bucket_cap(292, 8, 256) == 16;   // exact 16352/1024 = 15.968 -> ceil = 16
+    #assert tpu_q4_moe_bucket_cap(39, 1, 4) == 18;      // exact rem=1 boundary: (273 + 15) / 16 == 18 (vs -2 -> 17)
+    #assert tpu_q4_moe_bucket_cap(1024, 8, 256) == 56;  // 18.3x MXU FLOP reduction at T=1024
+    #assert tpu_q4_moe_bucket_cap(2048, 8, 256) == 112; // 18.3x MXU FLOP reduction at T=2048
+
+    #assert tpu_q4_moe_overflow_passes(0, 16) == 0;
+    #assert tpu_q4_moe_overflow_passes(-5, 16) == 0;
+    #assert tpu_q4_moe_overflow_passes(32, 0) == 0;
+    #assert tpu_q4_moe_overflow_passes(32, -1) == 0;
+    #assert tpu_q4_moe_overflow_passes(16, 16) == 0;
+    #assert tpu_q4_moe_overflow_passes(17, 16) == 1;
+    #assert tpu_q4_moe_overflow_passes(32, 16) == 1;
+    #assert tpu_q4_moe_overflow_passes(33, 16) == 2;
+    #assert tpu_q4_moe_overflow_passes(128, 16) == 7;
+    #assert tpu_q4_moe_overflow_passes(2, 1) == 1;
+
+    // Shape & capacity rejections on tpu_q4_moe_bucket_eval_ref (with buffers larger than max bounds)
+    mw_huge: [4500] f32;
+    tv_huge: [140] f32;
+    es_huge: [40] f32;
+    oa_huge: [140] f32;
+    #assert tpu_q4_moe_bucket_eval_ref(0, 4, 1, mw_huge[..], tv_huge[..], es_huge[..], oa_huge[..]) == -1;
+    #assert tpu_q4_moe_bucket_eval_ref(129, 4, 4, mw_huge[..], tv_huge[..], es_huge[..], oa_huge[..]) == -1;
+    #assert tpu_q4_moe_bucket_eval_ref(8, 0, 4, mw_huge[..], tv_huge[..], es_huge[..], oa_huge[..]) == -1;
+    #assert tpu_q4_moe_bucket_eval_ref(8, 33, 4, mw_huge[..], tv_huge[..], es_huge[..], oa_huge[..]) == -1;
+    #assert tpu_q4_moe_bucket_eval_ref(8, 4, 0, mw_huge[..], tv_huge[..], es_huge[..], oa_huge[..]) == -1;
+    #assert tpu_q4_moe_bucket_eval_ref(8, 4, 9, mw_huge[..], tv_huge[..], es_huge[..], oa_huge[..]) == -1;
+    mw: [256] f32;
+    tv: [32] f32;
+    es: [8] f32;
+    oa: [32] f32;
+    #assert tpu_q4_moe_bucket_eval_ref(8, 4, 4, mw[0..<31], tv[..], es[..], oa[..]) == -1;
+    #assert tpu_q4_moe_bucket_eval_ref(8, 4, 4, mw[..], tv[0..<7], es[..], oa[..]) == -1;
+    #assert tpu_q4_moe_bucket_eval_ref(8, 4, 4, mw[..], tv[..], es[0..<3], oa[..]) == -1;
+    #assert tpu_q4_moe_bucket_eval_ref(8, 4, 4, mw[..], tv[..], es[..], oa[0..<7]) == -1;
+
+    // Minimal 1x1x1 acceptance
+    mw1: [1] f32; mw1[0] = 0.5f32;
+    tv1: [1] f32; tv1[0] = 4.0f32;
+    es1: [1] f32; es1[0] = 3.0f32;
+    oa1: [1] f32;
+    #assert tpu_q4_moe_bucket_eval_ref(1, 1, 1, mw1[..], tv1[..], es1[..], oa1[..]) == 0;
+    #assert oa1[0] == 6.0f32;
+
+    // Max boundary N=128, EL=32 acceptance (zero active -> 0 overflow passes)
+    mw_big: [4096] f32;
+    tv_big: [128] f32;
+    es_big: [32] f32;
+    oa_big: [128] f32; oa_big[0] = 99.0f32;
+    #assert tpu_q4_moe_bucket_eval_ref(128, 32, 16, mw_big[..], tv_big[..], es_big[..], oa_big[..]) == 0;
+    #assert oa_big[0] == 0.0f32;
+
+    // Adversarial 100% single-expert routing on expert 0: all N=20 tokens route to expert 0 with cap=6 -> 3 overflow passes (6+6+6+2), exact parity!
+    for t: 0..<20 {
+        tv[t] = f32(t + 1) * 0.5f32;
+        for e: 0..<4 {
+            mw[e * 20 + t] = 0.0f32;
+        }
+    }
+    for e: 0..<4 {
+        es[e] = f32(e + 2) * 0.25f32;
+    }
+    for t: 0..<20 {
+        mw[0 * 20 + t] = f32(t + 1) * 0.03125f32;
+        if (t % 5) == 0 {
+            mw[2 * 20 + t] = 0.25f32;
+        }
+    }
+    ov_p := tpu_q4_moe_bucket_eval_ref(20, 4, 6, mw[..], tv[..], es[..], oa[..]);
+    #assert ov_p == 3;
+    for t: 0..<20 {
+        ref_v: f32 = 0.0f32;
+        for e: 0..<4 {
+            ref_v += mw[e * 20 + t] * (tv[t] * es[e]);
+        }
+        diff := ifx oa[t] >= ref_v then oa[t] - ref_v else ref_v - oa[t];
+        #assert diff <= 1.0e-6f32;
+    }
+
+    // Uniform routing within cap=6 -> 0 overflow passes, exact parity
+    for i: 0..<80 { mw[i] = 0.0f32; }
+    for t: 0..<20 {
+        e_dst := t % 4;
+        mw[e_dst * 20 + t] = 0.75f32;
+    }
+    ov_u := tpu_q4_moe_bucket_eval_ref(20, 4, 6, mw[..], tv[..], es[..], oa[..]);
+    #assert ov_u == 0;
+    for t: 0..<20 {
+        e_dst := t % 4;
+        ref_u := 0.75f32 * (tv[t] * es[e_dst]);
+        #assert oa[t] == ref_u;
+    }
+}
+
+#test "RC-08 weight quant admission, idle prefill chunk, WY alignment, and DFlash2 spec policy" {
+    // Weight quant admission across generations & dimensions
+    #assert !tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int8, TpuAccelGen.unknown, 8, 2048, 1024, 128);
+    #assert !tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int8, TpuAccelGen.v5e, 0, 2048, 1024, 128);
+    #assert !tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int8, TpuAccelGen.v5e, 8, 64, 1024, 128);
+    #assert !tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int8, TpuAccelGen.v5e, 8, 2048, 64, 128);
+    #assert !tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int8, TpuAccelGen.v5e, 8, 2050, 1024, 128);
+    #assert !tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int8, TpuAccelGen.v5e, 8, 2048, 1030, 128);
+    #assert tpu_q4_weight_quant_admit(TpuWeightQuant.bf16, TpuAccelGen.v5e, 1, 128, 128, 0);
+    #assert tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int8, TpuAccelGen.v5e, 8, 2048, 1024, 0);
+    #assert tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int8, TpuAccelGen.v6e, 8, 2048, 1024, 128);
+
+    // moe_int4: allowed ONLY on v6e and tpu7x with group_size == 128
+    #assert !tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int4, TpuAccelGen.v5e, 8, 2048, 1024, 128);
+    #assert !tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int4, TpuAccelGen.v5p, 8, 2048, 1024, 128);
+    #assert !tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int4, TpuAccelGen.v6e, 8, 2048, 1024, 64);
+    #assert tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int4, TpuAccelGen.v6e, 8, 2048, 1024, 128);
+    #assert tpu_q4_weight_quant_admit(TpuWeightQuant.moe_int4, TpuAccelGen.tpu7x, 8, 2048, 1024, 128);
+
+    // fp8: allowed on v5p, v6e, tpu7x; rejected on v5e
+    #assert !tpu_q4_weight_quant_admit(TpuWeightQuant.fp8, TpuAccelGen.v5e, 8, 2048, 1024, 0);
+    #assert tpu_q4_weight_quant_admit(TpuWeightQuant.fp8, TpuAccelGen.v5p, 8, 2048, 1024, 0);
+    #assert tpu_q4_weight_quant_admit(TpuWeightQuant.fp8, TpuAccelGen.v6e, 8, 2048, 1024, 0);
+    #assert tpu_q4_weight_quant_admit(TpuWeightQuant.fp8, TpuAccelGen.tpu7x, 8, 2048, 1024, 0);
+
+    // nvfp4 & invalid: always rejected on TPU
+    #assert !tpu_q4_weight_quant_admit(TpuWeightQuant.nvfp4, TpuAccelGen.v6e, 8, 2048, 1024, 16);
+    #assert !tpu_q4_weight_quant_admit(TpuWeightQuant.nvfp4, TpuAccelGen.tpu7x, 8, 2048, 1024, 16);
+    #assert !tpu_q4_weight_quant_admit(TpuWeightQuant.invalid, TpuAccelGen.v6e, 8, 2048, 1024, 128);
+
+    // Default long prefill chunk
+    #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.v5e, 63) == 0;
+    #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.v5e, 64) == 64;
+    #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.v5e, 300) == 256;
+    #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.v5e, 32768) == 1024;
+    #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.v5p, 32768) == 1024;
+    #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.v6e, 32768) == 2048;
+    #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.tpu7x, 32768) == 2048;
+    #assert tpu_q4_default_long_prefill_chunk(TpuAccelGen.v6e, 1500) == 1472;
+
+    // WY chunk admission
+    #assert !tpu_q4_wy_chunk_admit(32, 64);
+    #assert !tpu_q4_wy_chunk_admit(64, 32);
+    #assert !tpu_q4_wy_chunk_admit(96, 64);
+    #assert tpu_q4_wy_chunk_admit(64, 64);
+    #assert tpu_q4_wy_chunk_admit(256, 64);
+    #assert tpu_q4_wy_chunk_admit(1024, 64);
+    #assert tpu_q4_wy_chunk_admit(2048, 64);
+
+    // DFlash2 spec controller v2
+    #assert tpu_q4_select_spec_mode_v2(0, 900, true, true, true, 8).source == TpuSpecSource.none;
+    #assert tpu_q4_select_spec_mode_v2(5, 900, true, true, true, 8).source == TpuSpecSource.none;
+    s_df := tpu_q4_select_spec_mode_v2(1, 200, false, false, true, 0);
+    #assert s_df.source == TpuSpecSource.dflash2 && s_df.k_draft == 7;
+    s_df_short := tpu_q4_select_spec_mode_v2(1, 200, true, true, true, 6);
+    #assert s_df_short.source == TpuSpecSource.dflash2 && s_df.k_draft == 7;
+    s_tool7 := tpu_q4_select_spec_mode_v2(1, 200, true, true, true, 7);
+    #assert s_tool7.source == TpuSpecSource.tool_scaffold && s_tool7.k_draft == 7;
+    s_ng7 := tpu_q4_select_spec_mode_v2(1, 200, true, false, true, 7);
+    #assert s_ng7.source == TpuSpecSource.ngram && s_ng7.k_draft == 7;
+    s_nodf := tpu_q4_select_spec_mode_v2(1, 200, false, false, false, 0);
+    #assert s_nodf.source == TpuSpecSource.mtp && s_nodf.k_draft == 2;
+    s_b2 := tpu_q4_select_spec_mode_v2(2, 600, false, false, true, 8);
+    #assert s_b2.source == TpuSpecSource.mtp && s_b2.k_draft == 2;
+    s_b4 := tpu_q4_select_spec_mode_v2(4, 550, true, false, true, 8);
+    #assert s_b4.source == TpuSpecSource.ngram && s_b4.k_draft == 2;
+
+    // Spec commit planner v2 up to K=7 (8 committed tokens)
+    p_v2_bad := tpu_q4_spec_commit_plan_v2(-1, 4096, 64, 7, 7, 7, -1);
+    #assert p_v2_bad.accepted_drafts == 0 && p_v2_bad.committed_tokens == 0 && p_v2_bad.next_pos == -1 && p_v2_bad.state_commit_idx == 0 && !p_v2_bad.rollback_needed && !p_v2_bad.truncated_boundary;
+    #assert tpu_q4_spec_commit_plan_v2(0, 1, 64, 7, 7, 7, -1).committed_tokens == 0;
+    #assert tpu_q4_spec_commit_plan_v2(0, 4096, 0, 7, 7, 7, -1).committed_tokens == 0;
+    #assert tpu_q4_spec_commit_plan_v2(0, 4096, 64, 7, 0, 7, -1).committed_tokens == 0;
+    #assert tpu_q4_spec_commit_plan_v2(0, 4096, 64, 7, 8, 7, -1).committed_tokens == 0;
+    #assert tpu_q4_spec_commit_plan_v2(0, 4096, 64, 0, 7, 0, -1).committed_tokens == 0;
+    #assert tpu_q4_spec_commit_plan_v2(0, 4096, 64, 4, 3, 4, -1).committed_tokens == 0;
+    p_v2_min := tpu_q4_spec_commit_plan_v2(0, 2, 1, 1, 1, 0, -1);
+    #assert p_v2_min.committed_tokens == 1 && p_v2_min.next_pos == 1 && p_v2_min.rollback_needed && !p_v2_min.truncated_boundary;
+    p_v2_full := tpu_q4_spec_commit_plan_v2(100, 4096, 64, 7, 7, 7, -1);
+    #assert p_v2_full.accepted_drafts == 7 && p_v2_full.committed_tokens == 8 && p_v2_full.next_pos == 108 && p_v2_full.state_commit_idx == 7 && !p_v2_full.rollback_needed && !p_v2_full.truncated_boundary;
+    p_v2_clamp := tpu_q4_spec_commit_plan_v2(10, 4096, 64, 7, 7, -2, -1);
+    #assert p_v2_clamp.accepted_drafts == 0 && p_v2_clamp.committed_tokens == 1 && p_v2_clamp.rollback_needed;
+    p_v2_hi := tpu_q4_spec_commit_plan_v2(10, 4096, 64, 7, 7, 12, -1);
+    #assert p_v2_hi.accepted_drafts == 7 && p_v2_hi.committed_tokens == 8 && !p_v2_hi.rollback_needed;
+    p_v2_b := tpu_q4_spec_commit_plan_v2(50, 4096, 64, 7, 7, 6, 3);
+    #assert p_v2_b.accepted_drafts == 3 && p_v2_b.committed_tokens == 4 && p_v2_b.state_commit_idx == 3 && p_v2_b.rollback_needed && p_v2_b.truncated_boundary;
+    p_v2_b0 := tpu_q4_spec_commit_plan_v2(50, 4096, 64, 7, 7, 5, 0);
+    #assert p_v2_b0.accepted_drafts == 0 && p_v2_b0.committed_tokens == 1 && p_v2_b0.truncated_boundary;
+    p_v2_beq := tpu_q4_spec_commit_plan_v2(50, 4096, 64, 7, 7, 5, 5);
+    #assert p_v2_beq.accepted_drafts == 5 && !p_v2_beq.truncated_boundary;
+    p_v2_rem := tpu_q4_spec_commit_plan_v2(50, 4096, 4, 7, 7, 7, -1);
+    #assert p_v2_rem.accepted_drafts == 3 && p_v2_rem.committed_tokens == 4 && p_v2_rem.truncated_boundary;
+    p_v2_remeq := tpu_q4_spec_commit_plan_v2(50, 4096, 8, 7, 7, 7, -1);
+    #assert p_v2_remeq.accepted_drafts == 7 && !p_v2_remeq.truncated_boundary;
+    p_v2_ctx := tpu_q4_spec_commit_plan_v2(4090, 4096, 64, 7, 7, 7, -1);
+    #assert p_v2_ctx.accepted_drafts == 4 && p_v2_ctx.committed_tokens == 5 && p_v2_ctx.next_pos == 4095 && p_v2_ctx.truncated_boundary;
+    p_v2_ctxeq := tpu_q4_spec_commit_plan_v2(4087, 4096, 64, 7, 7, 7, -1);
+    #assert p_v2_ctxeq.accepted_drafts == 7 && p_v2_ctxeq.next_pos == 4095 && !p_v2_ctxeq.truncated_boundary;
+    p_v2_fullctx := tpu_q4_spec_commit_plan_v2(4095, 4096, 64, 7, 7, 7, -1);
+    #assert p_v2_fullctx.accepted_drafts == 0 && p_v2_fullctx.committed_tokens == 0 && p_v2_fullctx.next_pos == 4095 && p_v2_fullctx.state_commit_idx == 0 && p_v2_fullctx.rollback_needed && p_v2_fullctx.truncated_boundary;
 }

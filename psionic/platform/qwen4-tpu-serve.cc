@@ -5,6 +5,12 @@
    <think> / <tool_call> stream parser qwen4-tokenizer.{h,c}; supports FP32->BF16
    fused PEFT LoRA + /v1/lora hot-reload, multi-slot B=1/4/8 continuous batching,
    and OpenAI /v1/chat/completions SSE streaming). */
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1
+#endif
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include <strings.h>
 
@@ -12,6 +18,10 @@
 #include "tpu-qwen4-loader.h"
 #include "qwen4-tokenizer.h"
 #include "qwen4-serve-tpu-coax.h"
+#ifndef PSIONIC_HAS_OACI_COAX
+#define PSIONIC_HAS_OACI_COAX 1
+#endif
+#include "psionic-serve-security.h"
 #include "psionic-exec-call.h"
 #ifndef PSIONIC_EXEC_CALL_EMBEDDED
 #define PSIONIC_EXEC_CALL_EMBEDDED 1
@@ -1341,15 +1351,15 @@ struct ServeCliConfig {
     int short_prefill_chunk = 32;
     int batched_prefill_max_toks = 48;
     int max_ctx = 4096;
-    int long_prefill_chunk = 128;
+    int long_prefill_chunk = -1; /* -1 => auto via #authority tpu_q4_default_long_prefill_chunk (1024 v5e, 2048 v6e) */
     int think_budget = 0;      /* >0: default per-slot <think> token cap before graceful \n</think>\n\n */
     int think_budget_low = 0;  /* optional effort-specific caps */
     int think_budget_med = 0;
     int think_budget_high = 0;
     int norm_add_one = -1; /* -1=auto, 0=off, 1=on */
     bool moe_int8 = true;
-    std::string weight_quant = "moe-int8"; /* "moe-int8" | "bf16" | "nvfp4" (ModelOpt 0.48 E2M1+E4M3/16+FP32 experts + FP8 PLE) */
-    int moe_dense_min_n = 24;
+    std::string weight_quant = "moe-int8"; /* "moe-int8"|"int8"|"moe-int4"|"int4"|"fp8"|"moe-fp8"|"bf16"|"nvfp4" */
+    int moe_dense_min_n = 8;   /* RC-07: token-compacted bucketed MoE active for N >= 8 */
     bool tp_attn = true;
     int kv_tile = 512;
     int prefix_g1_slots = 8;        /* On-device TPU HBM G1 prefix ring (0=off) */
@@ -1364,9 +1374,11 @@ struct ServeCliConfig {
     bool enable_exec_vm = false;    /* OO-06: inline <exec_call> exec-vm-v1 decode loop */
     int exec_vm_fuel_max = PS_EXEC_DEFAULT_FUEL_MAX;
     std::string exec_modules_dir;
-    std::string spec_mode = "auto"; /* IE-19: auto | mtp | ngram | off */
+    std::string spec_mode = "auto"; /* RC-08 / IE-19: auto | dflash2 | mtp | ngram | off */
+    std::string dflash_dir;         /* Optional RadixArk/Qwen4-35B-A3B-Dflash2 dir (auto-discovers <model_dir>/../dflash2) */
+    bool no_dflash = false;         /* --no-dflash: disable DFlash2 auto-discovery */
     int spec_max_slots = 4;         /* Max concurrent decode batch B eligible for speculation (0..4) */
-    int spec_k = 2;                 /* Default MTP draft horizon K (1..3; N-gram/tool uses up to 3 at B=1) */
+    int spec_k = 2;                 /* Default MTP draft horizon K (1..3; DFlash2 uses K=7 at B=1) */
     bool enable_v2_interleave = false; /* IE-20: V2 single-process zero-flip co-resident SERVE+TRAIN */
     int v2_train_seq_len = 32;         /* Micro-step sequence length T (4..128) */
     int64_t v2_cooldown_ms = 250;      /* Idle cooldown after most recent serve turn (ms) */
@@ -1379,6 +1391,7 @@ struct ServeCliConfig {
     std::string v2_quarantine_mldsa65_pk_hex;  /* #1255 (SEC-04): 3904-hex ML-DSA-65 Quarantine verifier pubkey */
     std::string v2_quarantine_mldsa65_pk_file; /* #1255 (SEC-04): Optional path to ML-DSA-65 Quarantine pubkey hex */
     bool verify_parity = false;
+    std::string verify_oaci_addr; /* Optional --verify-oaci HOST:PORT live OACI+IR7 verifier */
     bool run_bench = false;
     int bench_decode_steps = 64;
     double tpu_hourly_usd = 11.33;
@@ -1412,6 +1425,153 @@ struct Qwen4TpuEngine {
         if (d0 < d1) return e4m3_pos_tab[lo - 1];
         if (d1 < d0) return e4m3_pos_tab[lo];
         return ((lo - 1) & 1) == 0 ? e4m3_pos_tab[lo - 1] : e4m3_pos_tab[lo];
+    }
+
+    inline uint8_t encode_e4m3fn_u8(float x) const {
+        if (!std::isfinite(x)) return (x < 0.0f) ? 0xFEu : 0x7Eu;
+        uint8_t sign = std::signbit(x) ? 0x80u : 0x00u;
+        float v = fabsf(x);
+        if (!(v > 0.0f)) return sign;
+        if (v >= 448.0f) return (uint8_t)(sign | 126u);
+        int lo = 0, hi = 126;
+        while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (e4m3_pos_tab[mid] < v) lo = mid + 1;
+            else hi = mid;
+        }
+        int code = lo;
+        if (lo > 0) {
+            float d0 = v - e4m3_pos_tab[lo - 1];
+            float d1 = e4m3_pos_tab[lo] - v;
+            if (d0 < d1 || (d0 == d1 && (((lo - 1) & 1) == 0))) code = lo - 1;
+        }
+        return (uint8_t)(sign | (uint8_t)code);
+    }
+
+    inline float decode_e4m3fn_u8(uint8_t b) const {
+        int code = (int)(b & 0x7Fu);
+        if (code >= 127) return 0.0f;
+        float mag = e4m3_pos_tab[code];
+        return (b & 0x80u) ? -mag : mag;
+    }
+
+    /* RC-08: Pack BF16 [rows, cols] into PJRT_Buffer_Type_S4 (2 signed 4-bit nibbles/byte in [-7,+7]) + group-128 f32 scales */
+    static void pack_moe_s4_row_g128(const uint16_t *src, int cols, uint8_t *dst_packed, float *dst_sc) {
+        const int ng = cols / 128;
+        for (int g = 0; g < ng; g++) {
+            const uint16_t *sg = src + g * 128;
+            uint8_t *dg = dst_packed + g * 64;
+            float mx = 0.0f;
+            for (int j = 0; j < 128; j++) {
+                float av = fabsf(q4_bf16_to_f32(sg[j]));
+                if (av > mx) mx = av;
+            }
+            float sc = (mx > 1e-12f) ? (mx / 7.0f) : (1.0f / 7.0f);
+            float inv_sc = 1.0f / sc;
+            dst_sc[g] = sc;
+            for (int j = 0; j < 128; j += 2) {
+                int q0 = (int)lrintf(q4_bf16_to_f32(sg[j + 0]) * inv_sc);
+                int q1 = (int)lrintf(q4_bf16_to_f32(sg[j + 1]) * inv_sc);
+                if (q0 < -7) q0 = -7; else if (q0 > 7) q0 = 7;
+                if (q1 < -7) q1 = -7; else if (q1 > 7) q1 = 7;
+                dg[j >> 1] = (uint8_t)(((uint8_t)q0 & 0x0Fu) | (((uint8_t)q1 & 0x0Fu) << 4));
+            }
+        }
+    }
+
+    /* RC-08: Dual-axis AWQ group-128 input salience + per-row f32 scale for native Trillium S4 MXU dot_general.
+       Note: PJRT_Client_BufferFromHostBuffer with PJRT_Buffer_Type_S4 (matching ml_dtypes.int4) expects 1 int8_t
+       byte per S4 element in [-8, +7] in the temporary host staging buffer and packs 2:1 into E(4) HBM tiles on DMA! */
+    static void pack_moe_s4_expert_awq(const uint16_t *src, int rows, int cols, int8_t *dst_s4_host, float *dst_sc) {
+        const int ng = cols / 128;
+        memset(dst_sc, 0, (size_t)rows * (size_t)ng * sizeof(float));
+        float g_sc[32], inv_g[32];
+        double g_sum = 0.0;
+        for (int g = 0; g < ng; g++) {
+            double sq = 0.0;
+            float mx = 0.0f;
+            for (int r = 0; r < rows; r++) {
+                const uint16_t *sg = src + (size_t)r * (size_t)cols + (size_t)g * 128u;
+                for (int j = 0; j < 128; j++) {
+                    float av = fabsf(q4_bf16_to_f32(sg[j]));
+                    sq += (double)av * (double)av;
+                    if (av > mx) mx = av;
+                }
+            }
+            float rms = sqrtf((float)(sq / (double)(rows * 128)) + 1e-16f);
+            g_sc[g] = sqrtf(fmaxf(rms * mx, 1e-16f));
+            g_sum += (double)g_sc[g];
+        }
+        float g_mean = (g_sum > 1e-12) ? (float)(g_sum / (double)ng) : 1.0f;
+        for (int g = 0; g < ng; g++) {
+            float gs = g_sc[g] / g_mean;
+            if (gs < 0.25f) gs = 0.25f; else if (gs > 4.0f) gs = 4.0f;
+            gs = q4_bf16_to_f32(q4_f32_to_bf16(gs));
+            if (gs <= 0.0f) gs = 1.0f;
+            g_sc[g] = gs;
+            inv_g[g] = 1.0f / gs;
+            dst_sc[(size_t)g * (size_t)ng + 1u] = gs;
+        }
+        for (int r = 0; r < rows; r++) {
+            const uint16_t *sr = src + (size_t)r * (size_t)cols;
+            int8_t *dr = dst_s4_host + (size_t)r * (size_t)cols;
+            float mx = 0.0f;
+            for (int g = 0; g < ng; g++) {
+                float ig = inv_g[g];
+                const uint16_t *sg = sr + (size_t)g * 128u;
+                for (int j = 0; j < 128; j++) {
+                    float av = fabsf(q4_bf16_to_f32(sg[j]) * ig);
+                    if (av > mx) mx = av;
+                }
+            }
+            float rsc = (mx > 1e-12f) ? (mx / 7.0f) : (1.0f / 7.0f);
+            float inv_r = 1.0f / rsc;
+            dst_sc[(size_t)r * (size_t)ng + 0u] = rsc;
+            for (int g = 0; g < ng; g++) {
+                float tot_inv = inv_g[g] * inv_r;
+                const uint16_t *sg = sr + (size_t)g * 128u;
+                int8_t *dg = dr + (size_t)g * 128u;
+                for (int j = 0; j < 128; j++) {
+                    int qv = (int)lrintf(q4_bf16_to_f32(sg[j]) * tot_inv);
+                    if (qv < -7) qv = -7; else if (qv > 7) qv = 7;
+                    dg[j] = (int8_t)qv;
+                }
+            }
+        }
+    }
+
+    void pack_moe_fp8_row(const uint16_t *src, int cols, uint8_t *dst_fp8, float &out_sc) const {
+        float mx = 0.0f;
+        for (int c = 0; c < cols; c++) {
+            float av = fabsf(q4_bf16_to_f32(src[c]));
+            if (av > mx) mx = av;
+        }
+        float sc = (mx > 1e-12f) ? (mx / 448.0f) : (1.0f / 448.0f);
+        float inv_sc = 1.0f / sc;
+        out_sc = sc;
+        for (int c = 0; c < cols; c++) {
+            dst_fp8[c] = encode_e4m3fn_u8(q4_bf16_to_f32(src[c]) * inv_sc);
+        }
+    }
+
+    static coax_t_TpuAccelGen detect_tpu_accel_gen(const char *device_kind) {
+        if (!device_kind || !device_kind[0]) return COAX_TpuAccelGen_unknown;
+        std::string dk(device_kind);
+        for (char &ch : dk) ch = (char)tolower((unsigned char)ch);
+        if (dk.find("v6") != std::string::npos || dk.find("trillium") != std::string::npos) return COAX_TpuAccelGen_v6e;
+        if (dk.find("7x") != std::string::npos || dk.find("ironwood") != std::string::npos || dk.find("v7") != std::string::npos) return COAX_TpuAccelGen_tpu7x;
+        if (dk.find("v5p") != std::string::npos) return COAX_TpuAccelGen_v5p;
+        if (dk.find("v5") != std::string::npos) return COAX_TpuAccelGen_v5e;
+        return COAX_TpuAccelGen_unknown;
+    }
+
+    static coax_t_TpuWeightQuant parse_weight_quant_enum(const std::string &wq) {
+        if (wq == "bf16") return COAX_TpuWeightQuant_bf16;
+        if (wq == "moe-int8" || wq == "int8") return COAX_TpuWeightQuant_moe_int8;
+        if (wq == "moe-int4" || wq == "int4") return COAX_TpuWeightQuant_moe_int4;
+        if (wq == "fp8" || wq == "moe-fp8") return COAX_TpuWeightQuant_fp8;
+        if (wq == "nvfp4") return COAX_TpuWeightQuant_nvfp4;
+        return COAX_TpuWeightQuant_invalid;
     }
 
     /* Exact IEEE / ModelOpt 0.48 NVFP4 (E2M1 + E4M3FN/16 + per-matrix FP32 global scale) QDQ */
@@ -1476,6 +1636,13 @@ struct Qwen4TpuEngine {
     int num_wt = 42;
 
     /* Compiled PJRT executables (sharing all static weights & 5 donated state buffers!) */
+    struct PrefillBucket {
+        int T = 64;
+        PtExecutable exe_pf = nullptr;
+        PtExecutable exe_mtp_kv = nullptr;
+        PtExecutable exe_df_kv = nullptr;
+    };
+    std::vector<PrefillBucket> pf_buckets;
     PtExecutable exe_prefill_short = nullptr;
     PtExecutable exe_prefill = nullptr;
     PtExecutable exe_prefill_long = nullptr;
@@ -1487,6 +1654,9 @@ struct Qwen4TpuEngine {
     PtExecutable exe_dec_b32 = nullptr;
     PtExecutable exe_dec_b64 = nullptr;
     PtExecutable exe_dec_b128 = nullptr;
+    PtExecutable exe_dec_b256 = nullptr;
+    coax_t_TpuAccelGen accel_gen = COAX_TpuAccelGen_v5e;
+    coax_t_TpuWeightQuant quant_enum = COAX_TpuWeightQuant_moe_int8;
 
     /* G1/G2 Salted Prefix Snapshot Pool executables & on-device G1 HBM ring */
     TpuPrefixPool prefix_pool;
@@ -1575,10 +1745,36 @@ struct Qwen4TpuEngine {
     PtReplicatedBuffer st_h_nextn{};   /* [BM, H, D] bf16 trunk hidden state for MTP */
     PtReplicatedBuffer mtp_k_cache{};  /* [spec_slots, HKV, CTX, AD] bf16 */
     PtReplicatedBuffer mtp_v_cache{};  /* [spec_slots, HKV, CTX, AD] bf16 */
-    PtReplicatedBuffer spec_ple{};     /* [spec_slots*4, PH, HD] f32 */
-    PtReplicatedBuffer spec_gc{};      /* [LG, spec_slots*4, GH, CD] f32 */
-    PtReplicatedBuffer spec_gs{};      /* [LG, spec_slots*4, HV, GD, GD] f32 */
-    PtReplicatedBuffer spec_h{};       /* [spec_slots*4, H, D] bf16 */
+    PtReplicatedBuffer spec_ple{};     /* [spec_slots*spec_stride, PH, HD] f32 */
+    PtReplicatedBuffer spec_gc{};      /* [LG, spec_slots*spec_stride, GH, CD] f32 */
+    PtReplicatedBuffer spec_gs{};      /* [LG, spec_slots*spec_stride, HV, GD, GD] f32 */
+    PtReplicatedBuffer spec_h{};       /* [spec_slots*spec_stride, H, D] bf16 */
+
+    /* RC-08: Cloud TPU TP=8 DFlash2 (B=8, K=7) Parallel Block Drafter & 2048-Slot SWA KV Ring */
+    enum DFlashWtIdx {
+        DF_W_FC_LOC = 0, DF_W_HNORM = 1,
+        DF_W_IN_NORM = 2, DF_W_POST_NORM = 3, DF_W_QNORM = 4, DF_W_KNORM = 5,
+        DF_W_AC_BASE = 6, DF_W_AC_PROJ = 7, DF_W_MC_BASE = 8, DF_W_MC_PROJ = 9,
+        DF_W_WQ = 10, DF_W_WK = 11, DF_W_WV = 12, DF_W_WO = 13,
+        DF_W_WGU = 14, DF_W_WDN = 15, DF_W_NORM = 16,
+        DF_W_INV_HI = 17, DF_W_INV_LO = 18,
+        DF_W_SEL_PROJ = 19, DF_W_PRED_CB = 20, DF_W_SUCC_CB = 21,
+        DF_W_COUNT = 22
+    };
+    bool has_dflash = false;
+    int spec_stride = 4;               /* 4 for MTP/N-gram K<=3, 8 for DFlash2 K=7 */
+    int32_t df_mask_tok = 248077;
+    int32_t df_is_causal = 1;
+    std::string dflash_resolved_dir;
+    PtExecutable exe_verify_b1_k7 = nullptr;
+    PtExecutable exe_dflash_ctx_kv_ver8 = nullptr;
+    PtExecutable exe_dflash_ctx_kv_b1 = nullptr;
+    PtExecutable exe_dflash_draft_b1 = nullptr;
+    PtReplicatedBuffer df_wt[DF_W_COUNT]{};
+    PtReplicatedBuffer df_k_ring{};    /* [spec_slots, 5, 2048, HKV_df, 128] bf16 */
+    PtReplicatedBuffer df_v_ring{};    /* [spec_slots, 5, 2048, HKV_df, 128] bf16 */
+    PtReplicatedBuffer df_ring_pos{};  /* [spec_slots, 2048] i32 */
+    PtReplicatedBuffer last_ver_dft{}; /* On-device [8, 10240] bf16 taps from latest K=7 verify */
 
     /* IE-20: V2 Single-Process Zero-Flip Co-Resident L11-L24 LoRA Training State */
     bool v2_ready = false;
@@ -2576,6 +2772,375 @@ struct Qwen4TpuEngine {
         return true;
     }
 
+    struct TpuDFlashLayerPtrs {
+        const uint16_t *in_norm = nullptr, *post_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
+        const uint16_t *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo = nullptr;
+        const uint16_t *ac_base = nullptr, *ac_proj = nullptr, *mc_base = nullptr, *mc_proj = nullptr;
+        const uint16_t *w_gate = nullptr, *w_up = nullptr, *w_down = nullptr;
+    };
+
+    struct TpuDFlashMmap {
+        uint8_t *base = nullptr;
+        size_t bytes = 0;
+        int32_t mask_token_id = 248077;
+        int32_t is_causal = 1;
+        double rope_theta = 10000000.0;
+        const uint16_t *fc_w = nullptr, *hnorm_w = nullptr, *norm_w = nullptr;
+        const uint16_t *sel_proj = nullptr, *pred_cb = nullptr, *succ_cb = nullptr;
+        TpuDFlashLayerPtrs L[5]{};
+
+        void close_map() {
+            if (base && bytes > 0) munmap(base, bytes);
+            base = nullptr; bytes = 0;
+        }
+        ~TpuDFlashMmap() { close_map(); }
+    };
+
+    static const char *df_find_json_key(const char *beg, const char *end, const char *key) {
+        char pat[128];
+        int plen = snprintf(pat, sizeof(pat), "\"%s\"", key);
+        if (plen <= 0 || (size_t)plen >= sizeof(pat)) return nullptr;
+        const char *p = beg;
+        while (p + plen < end) {
+            const char *hit = (const char *)memmem(p, (size_t)(end - p), pat, (size_t)plen);
+            if (!hit) return nullptr;
+            const char *q = hit + plen;
+            while (q < end && isspace((unsigned char)*q)) q++;
+            if (q < end && *q == ':') {
+                q++;
+                while (q < end && isspace((unsigned char)*q)) q++;
+                return q;
+            }
+            p = hit + plen;
+        }
+        return nullptr;
+    }
+
+    static int df_json_int(const char *beg, const char *end, const char *key, int def_v) {
+        const char *v = df_find_json_key(beg, end, key);
+        if (!v) return def_v;
+        char *ep = nullptr;
+        long r = strtol(v, &ep, 10);
+        return (ep && ep > v) ? (int)r : def_v;
+    }
+
+    static double df_json_num(const char *beg, const char *end, const char *key, double def_v) {
+        const char *v = df_find_json_key(beg, end, key);
+        if (!v) return def_v;
+        char *ep = nullptr;
+        double r = strtod(v, &ep);
+        return (ep && ep > v) ? r : def_v;
+    }
+
+    static int df_json_bool(const char *beg, const char *end, const char *key, int def_v) {
+        const char *v = df_find_json_key(beg, end, key);
+        if (!v) return def_v;
+        if (end - v >= 4 && memcmp(v, "true", 4) == 0) return 1;
+        if (end - v >= 5 && memcmp(v, "false", 5) == 0) return 0;
+        return def_v;
+    }
+
+    static const uint16_t *df_bind_bf16(const char *hdr, const char *hdr_end, const uint8_t *pay, size_t pay_sz,
+                                        const char *name, int nd, const int64_t *dims) {
+        const char *obj = df_find_json_key(hdr, hdr_end, name);
+        if (!obj || *obj != '{') return nullptr;
+        int depth = 0;
+        const char *oe = obj;
+        while (oe < hdr_end) {
+            if (*oe == '{') depth++;
+            else if (*oe == '}' && --depth == 0) { oe++; break; }
+            oe++;
+        }
+        const char *dt = df_find_json_key(obj, oe, "dtype");
+        if (!dt || oe - dt < 6 || memcmp(dt, "\"BF16\"", 6) != 0) return nullptr;
+        const char *sh = df_find_json_key(obj, oe, "shape");
+        if (!sh || *sh != '[') return nullptr;
+        sh++;
+        uint64_t numel = 1;
+        for (int i = 0; i < nd; i++) {
+            while (sh < oe && (isspace((unsigned char)*sh) || *sh == ',')) sh++;
+            char *ep = nullptr;
+            long long g = strtoll(sh, &ep, 10);
+            if (!ep || ep == sh || g != (long long)dims[i]) return nullptr;
+            numel *= (uint64_t)g;
+            sh = ep;
+        }
+        while (sh < oe && isspace((unsigned char)*sh)) sh++;
+        if (sh >= oe || *sh != ']') return nullptr;
+        const char *doff = df_find_json_key(obj, oe, "data_offsets");
+        if (!doff || *doff != '[') return nullptr;
+        doff++;
+        char *ep0 = nullptr, *ep1 = nullptr;
+        unsigned long long o0 = strtoull(doff, &ep0, 10);
+        if (!ep0 || ep0 == doff) return nullptr;
+        const char *p1 = ep0;
+        while (p1 < oe && (isspace((unsigned char)*p1) || *p1 == ',')) p1++;
+        unsigned long long o1 = strtoull(p1, &ep1, 10);
+        if (!ep1 || ep1 == p1 || o1 < o0) return nullptr;
+        if ((uint64_t)(o1 - o0) != numel * 2ULL || o1 > pay_sz || (o0 & 1ULL) != 0ULL) return nullptr;
+        return (const uint16_t *)(const void *)(pay + (size_t)o0);
+    }
+
+    static bool resolve_dflash_dir(const std::string &model_dir, const std::string &explicit_dir, bool no_df, std::string &out_dir) {
+        out_dir.clear();
+        if (no_df) return false;
+        auto has_files = [](const std::string &d) -> bool {
+            struct stat s1{}, s2{};
+            return stat((d + "/config.json").c_str(), &s1) == 0 && s1.st_size > 16 &&
+                   stat((d + "/model.safetensors").c_str(), &s2) == 0 && s2.st_size > 1024;
+        };
+        if (!explicit_dir.empty()) {
+            std::string d = explicit_dir;
+            if (d.size() > 12 && d.substr(d.size() - 12) == ".safetensors") {
+                size_t sl = d.find_last_of('/');
+                if (sl != std::string::npos) d = d.substr(0, sl);
+            }
+            while (d.size() > 1 && d.back() == '/') d.pop_back();
+            if (has_files(d)) { out_dir = d; return true; }
+            return false;
+        }
+        std::string md = model_dir;
+        while (md.size() > 1 && md.back() == '/') md.pop_back();
+        if (has_files(md + "/dflash2")) { out_dir = md + "/dflash2"; return true; }
+        size_t sl = md.find_last_of('/');
+        if (sl != std::string::npos && sl > 0) {
+            std::string parent_df = md.substr(0, sl) + "/dflash2";
+            if (has_files(parent_df)) { out_dir = parent_df; return true; }
+        }
+        return false;
+    }
+
+    static bool open_dflash_mmap(const std::string &dir, int trunk_layers, int vocab_sz, TpuDFlashMmap &out, std::string &err) {
+        std::string cfg_p = dir + "/config.json";
+        FILE *fc = fopen(cfg_p.c_str(), "rb");
+        if (!fc) { err = "cannot open " + cfg_p; return false; }
+        fseek(fc, 0, SEEK_END);
+        long clen = ftell(fc);
+        rewind(fc);
+        if (clen <= 0 || clen > (1 << 20)) { fclose(fc); err = "bad config.json size"; return false; }
+        std::string cbuf((size_t)clen, '\0');
+        if (fread(&cbuf[0], 1, (size_t)clen, fc) != (size_t)clen) { fclose(fc); err = "read config.json failed"; return false; }
+        fclose(fc);
+        const char *cb = cbuf.data(), *ce = cb + cbuf.size();
+
+        coax_t_Q4DFlashConfig ccfg = q4_dflash_config_35b_a3b();
+        ccfg.hidden_size       = df_json_int(cb, ce, "hidden_size", 2048);
+        ccfg.num_layers        = df_json_int(cb, ce, "num_hidden_layers", 5);
+        ccfg.intermediate_size = df_json_int(cb, ce, "intermediate_size", 6144);
+        ccfg.num_q_heads       = df_json_int(cb, ce, "num_attention_heads", 16);
+        ccfg.num_kv_heads      = df_json_int(cb, ce, "num_key_value_heads", 2);
+        ccfg.head_dim          = df_json_int(cb, ce, "head_dim", 128);
+        ccfg.sliding_window    = df_json_int(cb, ce, "sliding_window", 2048);
+        ccfg.ring_capacity     = 2048;
+        ccfg.block_size        = df_json_int(cb, ce, "block_size", 8);
+        ccfg.mask_token_id     = df_json_int(cb, ce, "mask_token_id", 248077);
+        ccfg.conv_kernel_size  = df_json_int(cb, ce, "conv_kernel_size", 2);
+        ccfg.conv_group_size   = df_json_int(cb, ce, "conv_group_size", 16);
+        ccfg.selector_rank     = df_json_int(cb, ce, "selector_rank", df_json_int(cb, ce, "candidate_selector_rank", 256));
+        ccfg.selector_top_k    = df_json_int(cb, ce, "selector_top_k", df_json_int(cb, ce, "candidate_selector_top_k", 16));
+        ccfg.rms_norm_eps      = (float)df_json_num(cb, ce, "rms_norm_eps", 1e-6);
+        ccfg.rope_theta        = df_json_num(cb, ce, "rope_theta", 10000000.0);
+        ccfg.rope_neox_style   = df_json_bool(cb, ce, "rope_is_neox_style", 1) != 0;
+        ccfg.is_causal         = df_json_bool(cb, ce, "is_causal", 1) != 0;
+        const char *tl = df_find_json_key(cb, ce, "target_layer_ids");
+        if (tl && *tl == '[') {
+            tl++;
+            for (int i = 0; i < 5; i++) {
+                while (tl < ce && (isspace((unsigned char)*tl) || *tl == ',')) tl++;
+                char *ep = nullptr;
+                long v = strtol(tl, &ep, 10);
+                if (ep && ep > tl) { ccfg.target_layer_ids.e[i] = (int32_t)v; tl = ep; }
+            }
+        }
+        coax_t_Q4DFlashStatus st = q4_dflash_admit_config(ccfg, trunk_layers, vocab_sz);
+        if (st != COAX_Q4DFlashStatus_ok) {
+            err = "q4_dflash_admit_config rejected checkpoint (status=" + std::to_string((int)st) + ")";
+            return false;
+        }
+        out.mask_token_id = (int32_t)ccfg.mask_token_id;
+        out.is_causal = ccfg.is_causal ? 1 : 0;
+        out.rope_theta = ccfg.rope_theta;
+
+        std::string st_p = dir + "/model.safetensors";
+        int fd = ::open(st_p.c_str(), O_RDONLY);
+        if (fd < 0) { err = "cannot open " + st_p; return false; }
+        struct stat sb{};
+        if (fstat(fd, &sb) != 0 || sb.st_size < 16) { ::close(fd); err = "bad safetensors stat"; return false; }
+        void *mp = mmap(nullptr, (size_t)sb.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (mp == MAP_FAILED) { err = "mmap failed on " + st_p; return false; }
+        out.base = (uint8_t *)mp;
+        out.bytes = (size_t)sb.st_size;
+
+        uint64_t hlen = 0;
+        for (int b = 0; b < 8; b++) hlen |= ((uint64_t)out.base[b]) << (b * 8);
+        if (hlen == 0 || hlen > (16ULL << 20) || 8ULL + hlen > (uint64_t)out.bytes) {
+            out.close_map(); err = "corrupt safetensors header"; return false;
+        }
+        const char *hdr = (const char *)(out.base + 8), *he = hdr + (size_t)hlen;
+        const uint8_t *pay = out.base + 8 + (size_t)hlen;
+        size_t psz = out.bytes - 8 - (size_t)hlen;
+
+        const int64_t d_fc[2] = {2048, 10240}, d_h1[1] = {2048}, d_hd[1] = {128};
+        const int64_t d_qq[2] = {2048, 2048}, d_kv[2] = {256, 2048}, d_bk[3] = {2, 2, 2048};
+        const int64_t d_cp[2] = {512, 2048}, d_gu[2] = {6144, 2048}, d_dn[2] = {2048, 6144};
+        const int64_t d_sp[2] = {256, 2048}, d_cb[2] = {(int64_t)vocab_sz, 256};
+
+        out.fc_w     = df_bind_bf16(hdr, he, pay, psz, "fc.weight", 2, d_fc);
+        out.hnorm_w  = df_bind_bf16(hdr, he, pay, psz, "hidden_norm.weight", 1, d_h1);
+        out.norm_w   = df_bind_bf16(hdr, he, pay, psz, "norm.weight", 1, d_h1);
+        out.sel_proj = df_bind_bf16(hdr, he, pay, psz, "candidate_selector.hidden_projection.weight", 2, d_sp);
+        out.pred_cb  = df_bind_bf16(hdr, he, pay, psz, "candidate_selector.predecessor_codebook", 2, d_cb);
+        out.succ_cb  = df_bind_bf16(hdr, he, pay, psz, "candidate_selector.successor_codebook", 2, d_cb);
+        if (!out.fc_w || !out.hnorm_w || !out.norm_w || !out.sel_proj || !out.pred_cb || !out.succ_cb) {
+            out.close_map(); err = "missing root/selector BF16 tensor in DFlash2 safetensors"; return false;
+        }
+        char nm[128];
+        for (int l = 0; l < 5; l++) {
+            auto &ly = out.L[l];
+            snprintf(nm, sizeof(nm), "layers.%d.input_layernorm.weight", l); ly.in_norm = df_bind_bf16(hdr, he, pay, psz, nm, 1, d_h1);
+            snprintf(nm, sizeof(nm), "layers.%d.post_attention_layernorm.weight", l); ly.post_norm = df_bind_bf16(hdr, he, pay, psz, nm, 1, d_h1);
+            snprintf(nm, sizeof(nm), "layers.%d.self_attn.q_norm.weight", l); ly.q_norm = df_bind_bf16(hdr, he, pay, psz, nm, 1, d_hd);
+            snprintf(nm, sizeof(nm), "layers.%d.self_attn.k_norm.weight", l); ly.k_norm = df_bind_bf16(hdr, he, pay, psz, nm, 1, d_hd);
+            snprintf(nm, sizeof(nm), "layers.%d.self_attn.q_proj.weight", l); ly.wq = df_bind_bf16(hdr, he, pay, psz, nm, 2, d_qq);
+            snprintf(nm, sizeof(nm), "layers.%d.self_attn.k_proj.weight", l); ly.wk = df_bind_bf16(hdr, he, pay, psz, nm, 2, d_kv);
+            snprintf(nm, sizeof(nm), "layers.%d.self_attn.v_proj.weight", l); ly.wv = df_bind_bf16(hdr, he, pay, psz, nm, 2, d_kv);
+            snprintf(nm, sizeof(nm), "layers.%d.self_attn.o_proj.weight", l); ly.wo = df_bind_bf16(hdr, he, pay, psz, nm, 2, d_qq);
+            snprintf(nm, sizeof(nm), "layers.%d.attention_conv.base_kernel", l); ly.ac_base = df_bind_bf16(hdr, he, pay, psz, nm, 3, d_bk);
+            snprintf(nm, sizeof(nm), "layers.%d.attention_conv.kernel_projection.weight", l); ly.ac_proj = df_bind_bf16(hdr, he, pay, psz, nm, 2, d_cp);
+            snprintf(nm, sizeof(nm), "layers.%d.mlp_conv.base_kernel", l); ly.mc_base = df_bind_bf16(hdr, he, pay, psz, nm, 3, d_bk);
+            snprintf(nm, sizeof(nm), "layers.%d.mlp_conv.kernel_projection.weight", l); ly.mc_proj = df_bind_bf16(hdr, he, pay, psz, nm, 2, d_cp);
+            snprintf(nm, sizeof(nm), "layers.%d.mlp.gate_proj.weight", l); ly.w_gate = df_bind_bf16(hdr, he, pay, psz, nm, 2, d_gu);
+            snprintf(nm, sizeof(nm), "layers.%d.mlp.up_proj.weight", l); ly.w_up = df_bind_bf16(hdr, he, pay, psz, nm, 2, d_gu);
+            snprintf(nm, sizeof(nm), "layers.%d.mlp.down_proj.weight", l); ly.w_down = df_bind_bf16(hdr, he, pay, psz, nm, 2, d_dn);
+            if (!ly.in_norm || !ly.post_norm || !ly.q_norm || !ly.k_norm || !ly.wq || !ly.wk || !ly.wv || !ly.wo ||
+                !ly.ac_base || !ly.ac_proj || !ly.mc_base || !ly.mc_proj || !ly.w_gate || !ly.w_up || !ly.w_down) {
+                out.close_map(); err = "missing layer tensor in DFlash2 safetensors"; return false;
+            }
+        }
+        return true;
+    }
+
+    bool upload_dflash_weights_and_ring(const TpuDFlashMmap &df) {
+        const int R = (int)exec_devs;
+        const int V = (int)idx.cfg.n_vocab;
+        const int D = 2048, L = 5, RING = 2048, HD = 128;
+        const int FC_LOC = 10240 / R;
+        const int QD = 2048 / R;
+        const int HKV = (R >= 2) ? 1 : 2;
+        const int KVD = HKV * HD;
+        const int IL = 6144 / R;
+        const int RL = 256 / R;
+
+        df_mask_tok = df.mask_token_id;
+        df_is_causal = df.is_causal;
+
+        /* 1. Allocated donated 2048-slot SWA KV ring: df_k_ring, df_v_ring, df_ring_pos (-1 init) */
+        int64_t d_kr[5] = { spec_slots, L, RING, HKV, HD };
+        int64_t d_rp[2] = { spec_slots, RING };
+        std::vector<uint16_t> z_kr((size_t)spec_slots * L * RING * HKV * HD, 0);
+        std::vector<int32_t> z_rp((size_t)spec_slots * RING, -1);
+        if (!upload_replicated_parallel(z_kr.data(), PJRT_Buffer_Type_BF16, d_kr, 5, &df_k_ring) ||
+            !upload_replicated_parallel(z_kr.data(), PJRT_Buffer_Type_BF16, d_kr, 5, &df_v_ring) ||
+            !upload_replicated_parallel(z_rp.data(), PJRT_Buffer_Type_S32, d_rp, 2, &df_ring_pos)) {
+            return false;
+        }
+
+        /* 2. Replicated norm & conv weights + Dekker RoPE inv_freq */
+        std::vector<float> hnorm(D), norm_f(D), in_n(L * D), post_n(L * D), qn(L * HD), kn(L * HD), inv_hi(64), inv_lo(64);
+        for (int d = 0; d < D; d++) {
+            hnorm[d] = q4_bf16_to_f32(df.hnorm_w[d]);
+            norm_f[d] = q4_bf16_to_f32(df.norm_w[d]);
+        }
+        for (int p = 0; p < 64; p++) {
+            double inv_d = pow(df.rope_theta, -2.0 * (double)p / 128.0);
+            float hi = (float)inv_d;
+            inv_hi[p] = hi;
+            inv_lo[p] = (float)(inv_d - (double)hi);
+        }
+        std::vector<uint16_t> ac_b((size_t)L * 4 * D), ac_p((size_t)L * 512 * D), mc_b((size_t)L * 4 * D), mc_p((size_t)L * 512 * D);
+        for (int l = 0; l < L; l++) {
+            for (int d = 0; d < D; d++) {
+                in_n[(size_t)l * D + d] = q4_bf16_to_f32(df.L[l].in_norm[d]);
+                post_n[(size_t)l * D + d] = q4_bf16_to_f32(df.L[l].post_norm[d]);
+            }
+            for (int h = 0; h < HD; h++) {
+                qn[(size_t)l * HD + h] = q4_bf16_to_f32(df.L[l].q_norm[h]);
+                kn[(size_t)l * HD + h] = q4_bf16_to_f32(df.L[l].k_norm[h]);
+            }
+            memcpy(ac_b.data() + (size_t)l * 4 * D, df.L[l].ac_base, (size_t)4 * D * sizeof(uint16_t));
+            memcpy(ac_p.data() + (size_t)l * 512 * D, df.L[l].ac_proj, (size_t)512 * D * sizeof(uint16_t));
+            memcpy(mc_b.data() + (size_t)l * 4 * D, df.L[l].mc_base, (size_t)4 * D * sizeof(uint16_t));
+            memcpy(mc_p.data() + (size_t)l * 512 * D, df.L[l].mc_proj, (size_t)512 * D * sizeof(uint16_t));
+        }
+        int64_t d1_d[1] = {D}, d1_64[1] = {64}, d2_ld[2] = {L, D}, d2_lh[2] = {L, HD};
+        int64_t d3_cb[3] = {L, 4, D}, d3_cp[3] = {L, 512, D};
+        if (!upload_replicated_parallel(hnorm.data(), PJRT_Buffer_Type_F32, d1_d, 1, &df_wt[DF_W_HNORM]) ||
+            !upload_replicated_parallel(norm_f.data(), PJRT_Buffer_Type_F32, d1_d, 1, &df_wt[DF_W_NORM]) ||
+            !upload_replicated_parallel(in_n.data(), PJRT_Buffer_Type_F32, d2_ld, 2, &df_wt[DF_W_IN_NORM]) ||
+            !upload_replicated_parallel(post_n.data(), PJRT_Buffer_Type_F32, d2_ld, 2, &df_wt[DF_W_POST_NORM]) ||
+            !upload_replicated_parallel(qn.data(), PJRT_Buffer_Type_F32, d2_lh, 2, &df_wt[DF_W_QNORM]) ||
+            !upload_replicated_parallel(kn.data(), PJRT_Buffer_Type_F32, d2_lh, 2, &df_wt[DF_W_KNORM]) ||
+            !upload_replicated_parallel(inv_hi.data(), PJRT_Buffer_Type_F32, d1_64, 1, &df_wt[DF_W_INV_HI]) ||
+            !upload_replicated_parallel(inv_lo.data(), PJRT_Buffer_Type_F32, d1_64, 1, &df_wt[DF_W_INV_LO]) ||
+            !upload_replicated_parallel(ac_b.data(), PJRT_Buffer_Type_BF16, d3_cb, 3, &df_wt[DF_W_AC_BASE]) ||
+            !upload_replicated_parallel(ac_p.data(), PJRT_Buffer_Type_BF16, d3_cp, 3, &df_wt[DF_W_AC_PROJ]) ||
+            !upload_replicated_parallel(mc_b.data(), PJRT_Buffer_Type_BF16, d3_cb, 3, &df_wt[DF_W_MC_BASE]) ||
+            !upload_replicated_parallel(mc_p.data(), PJRT_Buffer_Type_BF16, d3_cp, 3, &df_wt[DF_W_MC_PROJ])) {
+            return false;
+        }
+
+        /* 3. TP-sharded fc_loc, Q/K/V/O, gate_up/down, and rank-256 selector proj + codebooks */
+        std::vector<std::vector<uint16_t>> sh_fc(R), sh_q(R), sh_k(R), sh_v(R), sh_o(R), sh_gu(R), sh_dn(R), sh_sp(R), sh_pr(R), sh_su(R);
+        #pragma omp parallel for schedule(static) if(R > 1)
+        for (int r = 0; r < R; r++) {
+            sh_fc[r].resize((size_t)D * FC_LOC);
+            for (int d = 0; d < D; d++) {
+                memcpy(sh_fc[r].data() + (size_t)d * FC_LOC, df.fc_w + (size_t)d * 10240 + (size_t)r * FC_LOC, (size_t)FC_LOC * sizeof(uint16_t));
+            }
+            sh_q[r].resize((size_t)L * QD * D);
+            sh_k[r].resize((size_t)L * KVD * D);
+            sh_v[r].resize((size_t)L * KVD * D);
+            sh_o[r].resize((size_t)L * D * QD);
+            sh_gu[r].resize((size_t)L * (2 * IL) * D);
+            sh_dn[r].resize((size_t)L * D * IL);
+            int kv_h = (R >= 2) ? (r / (R / 2)) : 0;
+            for (int l = 0; l < L; l++) {
+                memcpy(sh_q[r].data() + (size_t)l * QD * D, df.L[l].wq + (size_t)r * QD * D, (size_t)QD * D * sizeof(uint16_t));
+                memcpy(sh_k[r].data() + (size_t)l * KVD * D, df.L[l].wk + (size_t)kv_h * KVD * D, (size_t)KVD * D * sizeof(uint16_t));
+                memcpy(sh_v[r].data() + (size_t)l * KVD * D, df.L[l].wv + (size_t)kv_h * KVD * D, (size_t)KVD * D * sizeof(uint16_t));
+                for (int d = 0; d < D; d++) {
+                    memcpy(sh_o[r].data() + ((size_t)l * D + d) * QD, df.L[l].wo + (size_t)d * 2048 + (size_t)r * QD, (size_t)QD * sizeof(uint16_t));
+                    memcpy(sh_dn[r].data() + ((size_t)l * D + d) * IL, df.L[l].w_down + (size_t)d * 6144 + (size_t)r * IL, (size_t)IL * sizeof(uint16_t));
+                }
+                uint16_t *gu_dst = sh_gu[r].data() + (size_t)l * (2 * IL) * D;
+                memcpy(gu_dst, df.L[l].w_gate + (size_t)r * IL * D, (size_t)IL * D * sizeof(uint16_t));
+                memcpy(gu_dst + (size_t)IL * D, df.L[l].w_up + (size_t)r * IL * D, (size_t)IL * D * sizeof(uint16_t));
+            }
+            sh_sp[r].resize((size_t)RL * D);
+            memcpy(sh_sp[r].data(), df.sel_proj + (size_t)r * RL * D, (size_t)RL * D * sizeof(uint16_t));
+            sh_pr[r].resize((size_t)V * RL);
+            sh_su[r].resize((size_t)V * RL);
+            for (int v = 0; v < V; v++) {
+                memcpy(sh_pr[r].data() + (size_t)v * RL, df.pred_cb + (size_t)v * 256 + (size_t)r * RL, (size_t)RL * sizeof(uint16_t));
+                memcpy(sh_su[r].data() + (size_t)v * RL, df.succ_cb + (size_t)v * 256 + (size_t)r * RL, (size_t)RL * sizeof(uint16_t));
+            }
+        }
+        auto up_sh = [&](int wi, const std::vector<std::vector<uint16_t>> &sh, const int64_t *dims, size_t nd) -> bool {
+            std::vector<const void *> ptrs(R);
+            for (int r = 0; r < R; r++) ptrs[r] = sh[r].data();
+            return upload_sharded_parallel(ptrs.data(), PJRT_Buffer_Type_BF16, dims, nd, &df_wt[wi]);
+        };
+        int64_t d_fc[2] = {D, FC_LOC}, d_q[3] = {L, QD, D}, d_kv[3] = {L, KVD, D}, d_o[3] = {L, D, QD};
+        int64_t d_gu[3] = {L, 2 * IL, D}, d_dn[3] = {L, D, IL}, d_sp[2] = {RL, D}, d_cb[2] = {V, RL};
+        return up_sh(DF_W_FC_LOC, sh_fc, d_fc, 2) &&
+               up_sh(DF_W_WQ, sh_q, d_q, 3) && up_sh(DF_W_WK, sh_k, d_kv, 3) &&
+               up_sh(DF_W_WV, sh_v, d_kv, 3) && up_sh(DF_W_WO, sh_o, d_o, 3) &&
+               up_sh(DF_W_WGU, sh_gu, d_gu, 3) && up_sh(DF_W_WDN, sh_dn, d_dn, 3) &&
+               up_sh(DF_W_SEL_PROJ, sh_sp, d_sp, 2) &&
+               up_sh(DF_W_PRED_CB, sh_pr, d_cb, 2) && up_sh(DF_W_SUCC_CB, sh_su, d_cb, 2);
+    }
+
     bool init(const ServeCliConfig &c) {
         cli = c;
         init_e4m3_table();
@@ -2624,14 +3189,25 @@ struct Qwen4TpuEngine {
                     lora.path.c_str(), lora.pairs.size(), lora.r, lora.alpha, lora.scale);
         }
 
-        /* 3. Open PJRT libtpu.so */
+        /* 3. Open PJRT libtpu.so & run #authority RC-08 weight-quant + WY prefill admission */
         if (pt_open(&dinfo) != PT_OK) {
             fprintf(stderr, "[q4-serve] pt_open failed: %s\n", pt_log());
             return false;
         }
         exec_devs = (dinfo.num_addressable_devices > 0) ? (size_t)dinfo.num_addressable_devices : 1u;
-        fprintf(stderr, "[q4-serve] Opened PJRT TPU: %zu devices (%s), HBM limit=%.2f GiB/chip\n",
-                exec_devs, dinfo.device_kind, (double)dinfo.hbm_allocatable_bytes / 1073741824.0);
+        accel_gen = detect_tpu_accel_gen(dinfo.device_kind);
+        quant_enum = parse_weight_quant_enum(cli.weight_quant);
+        if (!tpu_q4_weight_quant_admit(quant_enum, accel_gen, (int64_t)exec_devs, 2048, 1024, 128)) {
+            fprintf(stderr, "[q4-serve] #authority tpu_q4_weight_quant_admit rejected --weight-quant=%s on %s (%zu devices)\n",
+                    cli.weight_quant.c_str(), dinfo.device_kind, exec_devs);
+            return false;
+        }
+        if (cli.long_prefill_chunk < 0) {
+            cli.long_prefill_chunk = (int)tpu_q4_default_long_prefill_chunk(accel_gen, cli.max_ctx);
+        }
+        fprintf(stderr, "[q4-serve] Opened PJRT TPU: %zu devices (%s, accel_gen=%d), HBM limit=%.2f GiB/chip, weight_quant=%s, long_prefill_chunk=%d\n",
+                exec_devs, dinfo.device_kind, (int)accel_gen, (double)dinfo.hbm_allocatable_bytes / 1073741824.0,
+                cli.weight_quant.c_str(), cli.long_prefill_chunk);
 
         cfg = tpu_q4_serve_default_cfg();
         cfg.max_slots = cli.max_slots;
@@ -2640,7 +3216,31 @@ struct Qwen4TpuEngine {
         cfg.num_replicas = (int64_t)exec_devs;
         cfg.batch_size = 1;
         cfg.donate_state = true;
-        cfg.moe_int8 = cli.moe_int8;
+        if (quant_enum == COAX_TpuWeightQuant_moe_int4) {
+            cli.moe_int8 = false;
+            cfg.moe_int8 = false;
+            cfg.moe_quant = 2;
+            cfg.moe_group_size = 128;
+            cli.weight_quant = "moe-int4";
+        } else if (quant_enum == COAX_TpuWeightQuant_fp8) {
+            cli.moe_int8 = false;
+            cfg.moe_int8 = false;
+            cfg.moe_quant = 3;
+            cfg.moe_group_size = 128;
+            cli.weight_quant = "fp8";
+        } else if (quant_enum == COAX_TpuWeightQuant_moe_int8) {
+            cli.moe_int8 = true;
+            cfg.moe_int8 = true;
+            cfg.moe_quant = 1;
+            cfg.moe_group_size = 128;
+            cli.weight_quant = "moe-int8";
+        } else {
+            cli.moe_int8 = false;
+            cfg.moe_int8 = false;
+            cfg.moe_quant = 0;
+            cfg.moe_group_size = 128;
+        }
+        cfg.enable_wy_prefill = true;
         cfg.moe_dense_min_n = cli.moe_dense_min_n;
         cfg.tp_attn = cli.tp_attn && (exec_devs > 1);
         cfg.kv_tile = (cli.kv_tile > 0 && cli.max_ctx > cli.kv_tile && (cli.max_ctx % cli.kv_tile == 0)) ? cli.kv_tile : 0;
@@ -2651,18 +3251,18 @@ struct Qwen4TpuEngine {
         } else {
             cfg.lora_rank = 32;
         }
-        num_wt = cfg.moe_int8 ? 44 : 42;
+        num_wt = (cfg.moe_int8 || cfg.moe_quant > 0) ? 44 : 42;
         if (!tpu_q4_serve_cfg_valid(cfg)) {
-            fprintf(stderr, "[q4-serve] Invalid ServeCfg (slots=%d, pf=%d, ctx=%d, devs=%zu, i8=%d, tp=%d, kvt=%lld, lbk=%lld, lbr=%lld)\n",
+            fprintf(stderr, "[q4-serve] Invalid ServeCfg (slots=%d, pf=%d, ctx=%d, devs=%zu, quant=%lld, tp=%d, kvt=%lld, lbk=%lld, lbr=%lld)\n",
                     cli.max_slots, cli.prefill_chunk, cli.max_ctx, exec_devs,
-                    (int)cfg.moe_int8, (int)cfg.tp_attn, (long long)cfg.kv_tile,
+                    (long long)cfg.moe_quant, (int)cfg.tp_attn, (long long)cfg.kv_tile,
                     (long long)cfg.lora_bank_k, (long long)cfg.lora_rank);
             return false;
         }
-        fprintf(stderr, "[q4-serve] Graph config: max_slots=%lld prefill=%d/%d max_ctx=%lld moe_int8=%d dense_min_n=%lld tp_attn=%d kv_tile=%lld lora_bank=%lldx%lld\n",
-                (long long)cfg.max_slots, cli.short_prefill_chunk, (int)cfg.prefill_chunk,
-                (long long)cfg.max_ctx, (int)cfg.moe_int8, (long long)cfg.moe_dense_min_n,
-                (int)cfg.tp_attn, (long long)cfg.kv_tile,
+        fprintf(stderr, "[q4-serve] Graph config: max_slots=%lld prefill=%d/%d/%d(WY=%d) max_ctx=%lld moe_quant=%lld(%s) dense_min_n=%lld tp_attn=%d kv_tile=%lld lora_bank=%lldx%lld\n",
+                (long long)cfg.max_slots, cli.short_prefill_chunk, (int)cfg.prefill_chunk, cli.long_prefill_chunk,
+                (int)cfg.enable_wy_prefill, (long long)cfg.max_ctx, (long long)cfg.moe_quant, cli.weight_quant.c_str(),
+                (long long)cfg.moe_dense_min_n, (int)cfg.tp_attn, (long long)cfg.kv_tile,
                 (long long)cfg.lora_bank_k, (long long)cfg.lora_rank);
 
         /* 4. Auto-detect HF RMSNorm 1+w convention */
@@ -2682,13 +3282,32 @@ struct Qwen4TpuEngine {
             fprintf(stderr, "[q4-serve] HF hc_norm mean=%.4f -> using RMSNorm add_bias=%.1f\n", m, norm_bias);
         }
 
-        /* 4b. Detect IE-19 speculation & blk.40 MTP availability */
+        /* 4b. Detect RC-08 DFlash2 (B=8, K=7) & IE-19 blk.40 MTP availability */
         spec_slots = 0;
         has_mtp = false;
+        has_dflash = false;
+        spec_stride = 4;
         mtp_pfx.clear();
+        TpuDFlashMmap df_mmap;
         if (cli.spec_mode != "off" && cli.spec_max_slots > 0) {
             spec_slots = std::min(4, std::min(cli.spec_max_slots, (int)cfg.max_slots));
-            if (cli.spec_mode == "auto" || cli.spec_mode == "mtp") {
+            if ((cli.spec_mode == "auto" || cli.spec_mode == "dflash2") && (exec_devs == 8 || exec_devs == 1)) {
+                if (resolve_dflash_dir(cli.model_dir, cli.dflash_dir, cli.no_dflash, dflash_resolved_dir)) {
+                    std::string df_err;
+                    if (!open_dflash_mmap(dflash_resolved_dir, (int)cfg.n_layer, (int)idx.cfg.n_vocab, df_mmap, df_err)) {
+                        fprintf(stderr, "[q4-serve] DFlash2 open failed (%s): %s\n", dflash_resolved_dir.c_str(), df_err.c_str());
+                        if (cli.spec_mode == "dflash2") return false;
+                    } else {
+                        has_dflash = true;
+                        spec_stride = 8;
+                        cfg.emit_dflash_taps = true;
+                    }
+                } else if (cli.spec_mode == "dflash2") {
+                    fprintf(stderr, "[q4-serve] --spec-mode dflash2 requested, but DFlash2 checkpoint not found (use --dflash-dir)\n");
+                    return false;
+                }
+            }
+            if (cli.spec_mode == "auto" || cli.spec_mode == "mtp" || cli.spec_mode == "dflash2") {
                 const void *mtp_probe = nullptr;
                 if (pt_qwen4_index_find(&idx, "mtp.fc_embedding.weight", &mtp_probe) && mtp_probe) {
                     has_mtp = true;
@@ -2701,16 +3320,18 @@ struct Qwen4TpuEngine {
                     }
                 }
             }
-            fprintf(stderr, "[q4-serve] Speculation config: mode=%s spec_slots=%d spec_k=%d has_mtp=%d (mtp_pfx='%s')\n",
-                    cli.spec_mode.c_str(), spec_slots, cli.spec_k, (int)has_mtp, mtp_pfx.c_str());
+            fprintf(stderr, "[q4-serve] Speculation config: mode=%s spec_slots=%d stride=%d spec_k=%d has_dflash=%d('%s') has_mtp=%d(mtp_pfx='%s')\n",
+                    cli.spec_mode.c_str(), spec_slots, spec_stride, cli.spec_k,
+                    (int)has_dflash, dflash_resolved_dir.c_str(), (int)has_mtp, mtp_pfx.c_str());
         }
 
-        /* 5. Emit & compile whole-program prefill (short + standard) + decode (B=1..max_slots) executables */
-        std::vector<uint8_t> mbuf(1048576);
+        /* 5. Emit & compile whole-program prefill (WY multi-bucket) + decode (B=1..max_slots) executables */
+        std::vector<uint8_t> mbuf(2097152);
         coax_v_u8 mv = { mbuf.data(), (int64_t)mbuf.size() };
-        auto compile_serve_mod = [&](const char *tag, bool is_pf, int bs, int pf_override, PtExecutable *out_ex) -> bool {
+        auto compile_serve_mod = [&](const char *tag, bool is_pf, int bs, int pf_override, bool allow_df_taps, PtExecutable *out_ex) -> bool {
             coax_t_TpuQ4ServeCfg mc = cfg;
             mc.batch_size = bs;
+            if (!allow_df_taps) mc.emit_dflash_taps = false;
             if (is_pf && pf_override > 0) mc.prefill_chunk = pf_override;
             coax_t_TpuEmitResult er = is_pf
                 ? (has_mtp ? tpu_q4_emit_serve_prefill_h_module(mv, mc) : tpu_q4_emit_serve_prefill_module(mv, mc))
@@ -2723,32 +3344,48 @@ struct Qwen4TpuEngine {
             return compile_cached(tag, mlir, out_ex);
         };
 
-        if (cli.short_prefill_chunk >= 4 && cli.short_prefill_chunk < cli.prefill_chunk) {
-            char stag[64];
-            snprintf(stag, sizeof(stag), has_mtp ? "q4s_prefill_h_t%d" : "q4s_prefill_t%d", cli.short_prefill_chunk);
-            if (!compile_serve_mod(stag, true, 1, cli.short_prefill_chunk, &exe_prefill_short)) return false;
+        /* Build sorted deduplicated prefill bucket ladder: short (32), std (64), mid WY (256, 1024), long WY (1024..2048) */
+        std::vector<int> want_pf_t;
+        if (cli.short_prefill_chunk >= 4 && cli.short_prefill_chunk < cli.prefill_chunk) want_pf_t.push_back(cli.short_prefill_chunk);
+        want_pf_t.push_back(cli.prefill_chunk);
+        if (cli.long_prefill_chunk > cli.prefill_chunk && cli.long_prefill_chunk <= cli.max_ctx && (cli.long_prefill_chunk % 32) == 0) {
+            if (256 > cli.prefill_chunk && 256 < cli.long_prefill_chunk && 256 <= cli.max_ctx) want_pf_t.push_back(256);
+            if (1024 > cli.prefill_chunk && 1024 < cli.long_prefill_chunk && 1024 <= cli.max_ctx) want_pf_t.push_back(1024);
+            want_pf_t.push_back(cli.long_prefill_chunk);
         }
-        if (!compile_serve_mod(has_mtp ? "q4s_prefill_h" : "q4s_prefill", true, 1, 0, &exe_prefill)) return false;
-        if (cli.long_prefill_chunk > cli.prefill_chunk && cli.long_prefill_chunk <= cli.max_ctx &&
-            (cli.long_prefill_chunk % 32) == 0) {
-            char ltag[64];
-            snprintf(ltag, sizeof(ltag), has_mtp ? "q4s_prefill_h_t%d" : "q4s_prefill_t%d", cli.long_prefill_chunk);
-            if (!compile_serve_mod(ltag, true, 1, cli.long_prefill_chunk, &exe_prefill_long)) return false;
-        }
-        if (!compile_serve_mod("q4s_decode_b1", false, 1, 0, &exe_dec_b1)) return false;
-        if (cfg.max_slots >= 4 && !compile_serve_mod("q4s_decode_b4", false, 4, 0, &exe_dec_b4)) return false;
-        if (cfg.max_slots >= 8 && !compile_serve_mod("q4s_decode_b8", false, 8, 0, &exe_dec_b8)) return false;
-        if (cfg.max_slots >= 16 && !compile_serve_mod("q4s_decode_b16", false, 16, 0, &exe_dec_b16)) return false;
-        if (cfg.max_slots >= 32 && !compile_serve_mod("q4s_decode_b32", false, 32, 0, &exe_dec_b32)) return false;
-        if (cfg.max_slots >= 64 && !compile_serve_mod("q4s_decode_b64", false, 64, 0, &exe_dec_b64)) return false;
-        if (cfg.max_slots >= 128 && !compile_serve_mod("q4s_decode_b128", false, 128, 0, &exe_dec_b128)) return false;
+        std::sort(want_pf_t.begin(), want_pf_t.end());
+        want_pf_t.erase(std::unique(want_pf_t.begin(), want_pf_t.end()), want_pf_t.end());
 
-        /* 5c. Compile IE-19 Speculation executables (MTP KV prefill, MTP draft, multi-token verify, spec commit) */
+        pf_buckets.clear();
+        for (int pt : want_pf_t) {
+            PrefillBucket pb;
+            pb.T = pt;
+            char ptag[80];
+            snprintf(ptag, sizeof(ptag), "%s_t%d%s",
+                     has_mtp ? "q4s_prefill_h" : "q4s_prefill", pt, has_dflash ? "_df" : "");
+            if (!compile_serve_mod(ptag, true, 1, pt, true, &pb.exe_pf)) return false;
+            if (pt == cli.short_prefill_chunk) exe_prefill_short = pb.exe_pf;
+            if (pt == cli.prefill_chunk) exe_prefill = pb.exe_pf;
+            if (pt == cli.long_prefill_chunk && pt > cli.prefill_chunk) exe_prefill_long = pb.exe_pf;
+            pf_buckets.push_back(pb);
+        }
+
+        if (!compile_serve_mod(has_dflash ? "q4s_decode_b1_df" : "q4s_decode_b1", false, 1, 0, has_dflash, &exe_dec_b1)) return false;
+        if (cfg.max_slots >= 4 && !compile_serve_mod("q4s_decode_b4", false, 4, 0, false, &exe_dec_b4)) return false;
+        if (cfg.max_slots >= 8 && !compile_serve_mod("q4s_decode_b8", false, 8, 0, false, &exe_dec_b8)) return false;
+        if (cfg.max_slots >= 16 && !compile_serve_mod("q4s_decode_b16", false, 16, 0, false, &exe_dec_b16)) return false;
+        if (cfg.max_slots >= 32 && !compile_serve_mod("q4s_decode_b32", false, 32, 0, false, &exe_dec_b32)) return false;
+        if (cfg.max_slots >= 64 && !compile_serve_mod("q4s_decode_b64", false, 64, 0, false, &exe_dec_b64)) return false;
+        if (cfg.max_slots >= 128 && !compile_serve_mod("q4s_decode_b128", false, 128, 0, false, &exe_dec_b128)) return false;
+        if (cfg.max_slots >= 256 && !compile_serve_mod("q4s_decode_b256", false, 256, 0, false, &exe_dec_b256)) return false;
+
+        /* 5c. Compile RC-08 DFlash2 + IE-19 MTP/N-gram Speculation executables */
         if (spec_slots > 0) {
-            auto compile_verify = [&](const char *tag, int bs, int kd, PtExecutable *out_ex) -> bool {
+            auto compile_verify = [&](const char *tag, int bs, int kd, bool allow_df_taps, PtExecutable *out_ex) -> bool {
                 coax_t_TpuQ4ServeCfg mc = cfg;
                 mc.batch_size = bs;
-                coax_t_TpuEmitResult er = tpu_q4_emit_serve_verify_module(mv, mc, kd, spec_slots);
+                if (!allow_df_taps) mc.emit_dflash_taps = false;
+                coax_t_TpuEmitResult er = tpu_q4_emit_serve_verify_ex_module(mv, mc, kd, spec_slots, spec_stride);
                 if (er.status != COAX_TpuEmitStatus_ok || er.written <= 0) {
                     fprintf(stderr, "[q4-serve] MLIR emit failed for %s (status=%d)\n", tag, (int)er.status);
                     return false;
@@ -2759,7 +3396,7 @@ struct Qwen4TpuEngine {
             auto compile_commit = [&](const char *tag, int bs, PtExecutable *out_ex) -> bool {
                 coax_t_TpuQ4ServeCfg mc = cfg;
                 mc.batch_size = bs;
-                coax_t_TpuEmitResult er = tpu_q4_emit_spec_commit_module(mv, mc, spec_slots);
+                coax_t_TpuEmitResult er = tpu_q4_emit_spec_commit_ex_module(mv, mc, spec_slots, spec_stride);
                 if (er.status != COAX_TpuEmitStatus_ok || er.written <= 0) {
                     fprintf(stderr, "[q4-serve] MLIR emit failed for %s (status=%d)\n", tag, (int)er.status);
                     return false;
@@ -2767,16 +3404,44 @@ struct Qwen4TpuEngine {
                 std::string mlir((const char *)mbuf.data(), (size_t)er.written);
                 return compile_cached(tag, mlir, out_ex);
             };
-            if (!compile_verify("q4s_verify_b1_k2", 1, 2, &exe_verify_b1_k2)) return false;
-            if (!compile_verify("q4s_verify_b1_k3", 1, 3, &exe_verify_b1_k3)) return false;
-            if (!compile_commit("q4s_spec_commit_b1", 1, &exe_spec_commit_b1)) return false;
+            if (!compile_verify(spec_stride == 8 ? "q4s_verify_b1_k2_s8" : "q4s_verify_b1_k2", 1, 2, false, &exe_verify_b1_k2)) return false;
+            if (!compile_verify(spec_stride == 8 ? "q4s_verify_b1_k3_s8" : "q4s_verify_b1_k3", 1, 3, false, &exe_verify_b1_k3)) return false;
+            if (has_dflash && !compile_verify("q4s_verify_b1_k7_df", 1, 7, true, &exe_verify_b1_k7)) return false;
+            if (!compile_commit(spec_stride == 8 ? "q4s_spec_commit_b1_s8" : "q4s_spec_commit_b1", 1, &exe_spec_commit_b1)) return false;
             if (spec_slots >= 2) {
-                if (!compile_verify("q4s_verify_b2_k2", 2, 2, &exe_verify_b2_k2)) return false;
-                if (!compile_commit("q4s_spec_commit_b2", 2, &exe_spec_commit_b2)) return false;
+                if (!compile_verify(spec_stride == 8 ? "q4s_verify_b2_k2_s8" : "q4s_verify_b2_k2", 2, 2, false, &exe_verify_b2_k2)) return false;
+                if (!compile_commit(spec_stride == 8 ? "q4s_spec_commit_b2_s8" : "q4s_spec_commit_b2", 2, &exe_spec_commit_b2)) return false;
             }
             if (spec_slots >= 4) {
-                if (!compile_verify("q4s_verify_b4_k2", 4, 2, &exe_verify_b4_k2)) return false;
-                if (!compile_commit("q4s_spec_commit_b4", 4, &exe_spec_commit_b4)) return false;
+                if (!compile_verify(spec_stride == 8 ? "q4s_verify_b4_k2_s8" : "q4s_verify_b4_k2", 4, 2, false, &exe_verify_b4_k2)) return false;
+                if (!compile_commit(spec_stride == 8 ? "q4s_spec_commit_b4_s8" : "q4s_spec_commit_b4", 4, &exe_spec_commit_b4)) return false;
+            }
+            if (has_dflash) {
+                auto compile_df_kv = [&](const char *tag, int max_rows, PtExecutable *out_ex) -> bool {
+                    coax_t_TpuEmitResult er = tpu_q4_emit_dflash_ctx_kv_module(mv, (int64_t)exec_devs, spec_slots, max_rows);
+                    if (er.status != COAX_TpuEmitStatus_ok || er.written <= 0) {
+                        fprintf(stderr, "[q4-serve] MLIR emit failed for %s (status=%d)\n", tag, (int)er.status);
+                        return false;
+                    }
+                    std::string mlir((const char *)mbuf.data(), (size_t)er.written);
+                    return compile_cached(tag, mlir, out_ex);
+                };
+                for (auto &pb : pf_buckets) {
+                    char tag[64];
+                    snprintf(tag, sizeof(tag), "q4s_df_ctx_kv_t%d", pb.T);
+                    if (!compile_df_kv(tag, pb.T, &pb.exe_df_kv)) return false;
+                }
+                if (!compile_df_kv("q4s_df_ctx_kv_ver8", 8, &exe_dflash_ctx_kv_ver8)) return false;
+                if (!compile_df_kv("q4s_df_ctx_kv_b1", 1, &exe_dflash_ctx_kv_b1)) return false;
+                {
+                    coax_t_TpuEmitResult er = tpu_q4_emit_dflash_draft_module(mv, (int64_t)exec_devs, (int64_t)idx.cfg.n_vocab, spec_slots);
+                    if (er.status != COAX_TpuEmitStatus_ok || er.written <= 0) {
+                        fprintf(stderr, "[q4-serve] MLIR emit failed for q4s_dflash_draft_b1 (status=%d)\n", (int)er.status);
+                        return false;
+                    }
+                    std::string mlir((const char *)mbuf.data(), (size_t)er.written);
+                    if (!compile_cached("q4s_dflash_draft_b1", mlir, &exe_dflash_draft_b1)) return false;
+                }
             }
             if (has_mtp) {
                 auto compile_mtp_kv = [&](const char *tag, int pf_t, PtExecutable *out_ex) -> bool {
@@ -2801,16 +3466,13 @@ struct Qwen4TpuEngine {
                     std::string mlir((const char *)mbuf.data(), (size_t)er.written);
                     return compile_cached(tag, mlir, out_ex);
                 };
-                if (exe_prefill_short) {
+                for (auto &pb : pf_buckets) {
                     char tag[64];
-                    snprintf(tag, sizeof(tag), "q4s_mtp_kv_pf_t%d", cli.short_prefill_chunk);
-                    if (!compile_mtp_kv(tag, cli.short_prefill_chunk, &exe_mtp_kv_pf_short)) return false;
-                }
-                if (!compile_mtp_kv("q4s_mtp_kv_pf", (int)cfg.prefill_chunk, &exe_mtp_kv_pf)) return false;
-                if (exe_prefill_long) {
-                    char tag[64];
-                    snprintf(tag, sizeof(tag), "q4s_mtp_kv_pf_t%d", cli.long_prefill_chunk);
-                    if (!compile_mtp_kv(tag, cli.long_prefill_chunk, &exe_mtp_kv_pf_long)) return false;
+                    snprintf(tag, sizeof(tag), "q4s_mtp_kv_pf_t%d", pb.T);
+                    if (!compile_mtp_kv(tag, pb.T, &pb.exe_mtp_kv)) return false;
+                    if (pb.T == cli.short_prefill_chunk) exe_mtp_kv_pf_short = pb.exe_mtp_kv;
+                    if (pb.T == cli.prefill_chunk) exe_mtp_kv_pf = pb.exe_mtp_kv;
+                    if (pb.T == cli.long_prefill_chunk && pb.T > cli.prefill_chunk) exe_mtp_kv_pf_long = pb.exe_mtp_kv;
                 }
                 if (!compile_mtp_draft("q4s_mtp_draft_b1_k2", 1, 2, &exe_mtp_draft_b1_k2)) return false;
                 if (!compile_mtp_draft("q4s_mtp_draft_b1_k3", 1, 3, &exe_mtp_draft_b1_k3)) return false;
@@ -3104,24 +3766,28 @@ struct Qwen4TpuEngine {
             if (pt_upload_replicated(exec_devs, kn.data(), PJRT_Buffer_Type_F32, dqn, 2, &wt[30]) != PT_OK) return false;
         }
 
-        /* wt[31..37] (+ wt[42..43] when moe_int8=true): 40-layer MoE router + EP-sharded experts + shared expert */
+        /* wt[31..37] (+ wt[42..43] when moe_quant > 0): 40-layer MoE router + EP-sharded experts + shared expert */
         {
             std::vector<float> rw((size_t)L * E * D);
             std::vector<uint16_t> shgt((size_t)L * 1 * D), shg((size_t)L * SF * D), shu((size_t)L * SF * D), shd((size_t)L * D * SF);
             const size_t gu_layer_shard = (size_t)EL * (size_t)(2 * FF) * (size_t)D;
             const size_t dn_layer_shard = (size_t)EL * (size_t)D * (size_t)FF;
-            const size_t gu_sc_layer_shard = (size_t)EL * (size_t)(2 * FF);
-            const size_t dn_sc_layer_shard = (size_t)EL * (size_t)D;
+            const int mq = (cfg.moe_quant > 0) ? (int)cfg.moe_quant : (cfg.moe_int8 ? 1 : 0);
+            /* PJRT_Buffer_Type_S4 expects 1 byte/elem in host staging buffer and packs 2:1 into E(4) HBM on DMA */
+            const size_t gu_q_layer_bytes = gu_layer_shard;
+            const size_t dn_q_layer_bytes = dn_layer_shard;
+            const size_t gu_sc_layer_shard = (size_t)EL * (size_t)(2 * FF) * (size_t)((mq == 2) ? (D / 128) : 1);
+            const size_t dn_sc_layer_shard = (size_t)EL * (size_t)D * (size_t)((mq == 2) ? (FF / 128) : 1);
 
             std::vector<std::vector<uint16_t>> gu_sh_bf16, dn_sh_bf16;
-            std::vector<std::vector<int8_t>> gu_sh_i8, dn_sh_i8;
+            std::vector<std::vector<uint8_t>> gu_sh_q, dn_sh_q;
             std::vector<std::vector<float>> gu_sc_sh, dn_sc_sh;
-            if (cfg.moe_int8) {
-                gu_sh_i8.resize(exec_devs); dn_sh_i8.resize(exec_devs);
+            if (mq > 0) {
+                gu_sh_q.resize(exec_devs); dn_sh_q.resize(exec_devs);
                 gu_sc_sh.resize(exec_devs); dn_sc_sh.resize(exec_devs);
                 for (size_t r = 0; r < exec_devs; r++) {
-                    gu_sh_i8[r].resize((size_t)L * gu_layer_shard);
-                    dn_sh_i8[r].resize((size_t)L * dn_layer_shard);
+                    gu_sh_q[r].resize((size_t)L * gu_q_layer_bytes);
+                    dn_sh_q[r].resize((size_t)L * dn_q_layer_bytes);
                     gu_sc_sh[r].resize((size_t)L * gu_sc_layer_shard);
                     dn_sc_sh[r].resize((size_t)L * dn_sc_layer_shard);
                 }
@@ -3156,50 +3822,71 @@ struct Qwen4TpuEngine {
                 }
                 const uint16_t *gu_u16 = (const uint16_t *)gu_ptr;
                 const uint16_t *dn_u16 = (const uint16_t *)dn_ptr;
-                if (cfg.moe_int8) {
+                if (mq == 1) {
                     const int gu_rows_per_dev = EL * (2 * FF);
                     const int dn_rows_per_dev = EL * D;
                     #pragma omp parallel for schedule(static)
                     for (int rr = 0; rr < (int)exec_devs * gu_rows_per_dev; rr++) {
-                        int r = rr / gu_rows_per_dev;
-                        int row = rr % gu_rows_per_dev;
+                        int r = rr / gu_rows_per_dev, row = rr % gu_rows_per_dev;
                         const uint16_t *src = gu_u16 + ((size_t)r * gu_rows_per_dev + (size_t)row) * (size_t)D;
-                        int8_t *dst_q = gu_sh_i8[r].data() + (size_t)il * gu_layer_shard + (size_t)row * (size_t)D;
+                        int8_t *dst_q = (int8_t *)(gu_sh_q[r].data() + (size_t)il * gu_q_layer_bytes + (size_t)row * (size_t)D);
                         float mx = 0.0f;
-                        for (int c = 0; c < D; c++) {
-                            float av = fabsf(q4_bf16_to_f32(src[c]));
-                            if (av > mx) mx = av;
-                        }
-                        float sc = (mx > 1e-12f) ? (mx / 127.0f) : (1.0f / 127.0f);
-                        float inv_sc = 1.0f / sc;
+                        for (int c = 0; c < D; c++) { float av = fabsf(q4_bf16_to_f32(src[c])); if (av > mx) mx = av; }
+                        float sc = (mx > 1e-12f) ? (mx / 127.0f) : (1.0f / 127.0f), inv_sc = 1.0f / sc;
                         gu_sc_sh[r][(size_t)il * gu_sc_layer_shard + (size_t)row] = sc;
                         for (int c = 0; c < D; c++) {
                             int qv = (int)lrintf(q4_bf16_to_f32(src[c]) * inv_sc);
-                            if (qv < -127) qv = -127;
-                            if (qv > 127) qv = 127;
-                            dst_q[c] = (int8_t)qv;
+                            dst_q[c] = (int8_t)(qv < -127 ? -127 : (qv > 127 ? 127 : qv));
                         }
                     }
                     #pragma omp parallel for schedule(static)
                     for (int rr = 0; rr < (int)exec_devs * dn_rows_per_dev; rr++) {
-                        int r = rr / dn_rows_per_dev;
-                        int row = rr % dn_rows_per_dev;
+                        int r = rr / dn_rows_per_dev, row = rr % dn_rows_per_dev;
                         const uint16_t *src = dn_u16 + ((size_t)r * dn_rows_per_dev + (size_t)row) * (size_t)FF;
-                        int8_t *dst_q = dn_sh_i8[r].data() + (size_t)il * dn_layer_shard + (size_t)row * (size_t)FF;
+                        int8_t *dst_q = (int8_t *)(dn_sh_q[r].data() + (size_t)il * dn_q_layer_bytes + (size_t)row * (size_t)FF);
                         float mx = 0.0f;
-                        for (int c = 0; c < FF; c++) {
-                            float av = fabsf(q4_bf16_to_f32(src[c]));
-                            if (av > mx) mx = av;
-                        }
-                        float sc = (mx > 1e-12f) ? (mx / 127.0f) : (1.0f / 127.0f);
-                        float inv_sc = 1.0f / sc;
+                        for (int c = 0; c < FF; c++) { float av = fabsf(q4_bf16_to_f32(src[c])); if (av > mx) mx = av; }
+                        float sc = (mx > 1e-12f) ? (mx / 127.0f) : (1.0f / 127.0f), inv_sc = 1.0f / sc;
                         dn_sc_sh[r][(size_t)il * dn_sc_layer_shard + (size_t)row] = sc;
                         for (int c = 0; c < FF; c++) {
                             int qv = (int)lrintf(q4_bf16_to_f32(src[c]) * inv_sc);
-                            if (qv < -127) qv = -127;
-                            if (qv > 127) qv = 127;
-                            dst_q[c] = (int8_t)qv;
+                            dst_q[c] = (int8_t)(qv < -127 ? -127 : (qv > 127 ? 127 : qv));
                         }
+                    }
+                } else if (mq == 2) {
+                    /* RC-08: Trillium v6e native S4 + dual-axis AWQ group-128/row f32 scales */
+                    const int gu_rows_e = 2 * FF, gu_ng = D / 128;
+                    const int dn_rows_e = D, dn_ng = FF / 128;
+                    #pragma omp parallel for schedule(static)
+                    for (int ge = 0; ge < (int)exec_devs * EL; ge++) {
+                        int r = ge / EL, le = ge % EL;
+                        const uint16_t *s_gu = gu_u16 + (size_t)ge * (size_t)gu_rows_e * (size_t)D;
+                        int8_t *d_gu = (int8_t *)(gu_sh_q[r].data() + (size_t)il * gu_q_layer_bytes + (size_t)le * (size_t)gu_rows_e * (size_t)D);
+                        float *sc_gu = gu_sc_sh[r].data() + (size_t)il * gu_sc_layer_shard + (size_t)le * (size_t)gu_rows_e * (size_t)gu_ng;
+                        pack_moe_s4_expert_awq(s_gu, gu_rows_e, D, d_gu, sc_gu);
+
+                        const uint16_t *s_dn = dn_u16 + (size_t)ge * (size_t)dn_rows_e * (size_t)FF;
+                        int8_t *d_dn = (int8_t *)(dn_sh_q[r].data() + (size_t)il * dn_q_layer_bytes + (size_t)le * (size_t)dn_rows_e * (size_t)FF);
+                        float *sc_dn = dn_sc_sh[r].data() + (size_t)il * dn_sc_layer_shard + (size_t)le * (size_t)dn_rows_e * (size_t)dn_ng;
+                        pack_moe_s4_expert_awq(s_dn, dn_rows_e, FF, d_dn, sc_dn);
+                    }
+                } else if (mq == 3) {
+                    /* RC-08: Native F8E4M3FN MoE weights + per-row f32 scales */
+                    const int gu_rows_per_dev = EL * (2 * FF);
+                    const int dn_rows_per_dev = EL * D;
+                    #pragma omp parallel for schedule(static)
+                    for (int rr = 0; rr < (int)exec_devs * gu_rows_per_dev; rr++) {
+                        int r = rr / gu_rows_per_dev, row = rr % gu_rows_per_dev;
+                        const uint16_t *src = gu_u16 + ((size_t)r * gu_rows_per_dev + (size_t)row) * (size_t)D;
+                        uint8_t *dst_q = gu_sh_q[r].data() + (size_t)il * gu_q_layer_bytes + (size_t)row * (size_t)D;
+                        pack_moe_fp8_row(src, D, dst_q, gu_sc_sh[r][(size_t)il * gu_sc_layer_shard + (size_t)row]);
+                    }
+                    #pragma omp parallel for schedule(static)
+                    for (int rr = 0; rr < (int)exec_devs * dn_rows_per_dev; rr++) {
+                        int r = rr / dn_rows_per_dev, row = rr % dn_rows_per_dev;
+                        const uint16_t *src = dn_u16 + ((size_t)r * dn_rows_per_dev + (size_t)row) * (size_t)FF;
+                        uint8_t *dst_q = dn_sh_q[r].data() + (size_t)il * dn_q_layer_bytes + (size_t)row * (size_t)FF;
+                        pack_moe_fp8_row(src, FF, dst_q, dn_sc_sh[r][(size_t)il * dn_sc_layer_shard + (size_t)row]);
                     }
                 } else if (cli.weight_quant == "nvfp4") {
                     /* Exact ModelOpt 0.48 per-expert split {gate, up, down}_proj NVFP4 QDQ */
@@ -3229,22 +3916,29 @@ struct Qwen4TpuEngine {
             int64_t drw[3] = { L, E, D }, dgu[4] = { L, EL, 2 * FF, D }, ddn[4] = { L, EL, D, FF };
             int64_t dshgt[3] = { L, 1, D }, dshf[3] = { L, SF, D }, dshd[3] = { L, D, SF };
             if (pt_upload_replicated(exec_devs, rw.data(), PJRT_Buffer_Type_F32, drw, 3, &wt[31]) != PT_OK) return false;
-            if (cfg.moe_int8) {
+            if (mq > 0) {
                 std::vector<const void *> gu_ptrs(exec_devs), dn_ptrs(exec_devs), gsc_ptrs(exec_devs), dsc_ptrs(exec_devs);
                 for (size_t r = 0; r < exec_devs; r++) {
-                    gu_ptrs[r] = gu_sh_i8[r].data(); dn_ptrs[r] = dn_sh_i8[r].data();
+                    gu_ptrs[r] = gu_sh_q[r].data(); dn_ptrs[r] = dn_sh_q[r].data();
                     gsc_ptrs[r] = gu_sc_sh[r].data(); dsc_ptrs[r] = dn_sc_sh[r].data();
                 }
-                int64_t dgsc[3] = { L, EL, 2 * FF }, ddsc[3] = { L, EL, D };
-                if (pt_upload_sharded(exec_devs, gu_ptrs.data(), PJRT_Buffer_Type_S8, dgu, 4, &wt[32]) != PT_OK) return false;
-                if (pt_upload_sharded(exec_devs, dn_ptrs.data(), PJRT_Buffer_Type_S8, ddn, 4, &wt[33]) != PT_OK) return false;
-                if (pt_upload_sharded(exec_devs, gsc_ptrs.data(), PJRT_Buffer_Type_F32, dgsc, 3, &wt[42]) != PT_OK) return false;
-                if (pt_upload_sharded(exec_devs, dsc_ptrs.data(), PJRT_Buffer_Type_F32, ddsc, 3, &wt[43]) != PT_OK) return false;
+                PJRT_Buffer_Type qdt = (mq == 2) ? PJRT_Buffer_Type_S4 : ((mq == 3) ? PJRT_Buffer_Type_F8E4M3FN : PJRT_Buffer_Type_S8);
+                if (!upload_sharded_parallel(gu_ptrs.data(), qdt, dgu, 4, &wt[32])) return false;
+                if (!upload_sharded_parallel(dn_ptrs.data(), qdt, ddn, 4, &wt[33])) return false;
+                if (mq == 2) {
+                    int64_t dgsc4[4] = { L, EL, 2 * FF, D / 128 }, ddsc4[4] = { L, EL, D, FF / 128 };
+                    if (!upload_sharded_parallel(gsc_ptrs.data(), PJRT_Buffer_Type_F32, dgsc4, 4, &wt[42])) return false;
+                    if (!upload_sharded_parallel(dsc_ptrs.data(), PJRT_Buffer_Type_F32, ddsc4, 4, &wt[43])) return false;
+                } else {
+                    int64_t dgsc3[3] = { L, EL, 2 * FF }, ddsc3[3] = { L, EL, D };
+                    if (!upload_sharded_parallel(gsc_ptrs.data(), PJRT_Buffer_Type_F32, dgsc3, 3, &wt[42])) return false;
+                    if (!upload_sharded_parallel(dsc_ptrs.data(), PJRT_Buffer_Type_F32, ddsc3, 3, &wt[43])) return false;
+                }
             } else {
                 std::vector<const void *> gu_ptrs(exec_devs), dn_ptrs(exec_devs);
                 for (size_t r = 0; r < exec_devs; r++) { gu_ptrs[r] = gu_sh_bf16[r].data(); dn_ptrs[r] = dn_sh_bf16[r].data(); }
-                if (pt_upload_sharded(exec_devs, gu_ptrs.data(), PJRT_Buffer_Type_BF16, dgu, 4, &wt[32]) != PT_OK) return false;
-                if (pt_upload_sharded(exec_devs, dn_ptrs.data(), PJRT_Buffer_Type_BF16, ddn, 4, &wt[33]) != PT_OK) return false;
+                if (!upload_sharded_parallel(gu_ptrs.data(), PJRT_Buffer_Type_BF16, dgu, 4, &wt[32])) return false;
+                if (!upload_sharded_parallel(dn_ptrs.data(), PJRT_Buffer_Type_BF16, ddn, 4, &wt[33])) return false;
             }
             if (pt_upload_replicated(exec_devs, shgt.data(), PJRT_Buffer_Type_BF16, dshgt, 3, &wt[34]) != PT_OK) return false;
             if (pt_upload_replicated(exec_devs, shg.data(), PJRT_Buffer_Type_BF16, dshf, 3, &wt[35]) != PT_OK) return false;
@@ -3365,10 +4059,10 @@ struct Qwen4TpuEngine {
             }
         }
 
-        /* 7d. IE-19: Allocate speculative snapshot ring + upload blk.40 MTP weights & KV cache */
+        /* 7d. RC-08 + IE-19: Allocate speculative snapshot ring (stride 4 or 8) + upload DFlash2 & blk.40 MTP */
         if (spec_slots > 0) {
             const int BM = (int)cfg.max_slots;
-            const int S4 = spec_slots * 4;
+            const int S4 = spec_slots * spec_stride;
             const int PH = (PK - 1) * (int)cfg.ple_ngram;
             const int GH = GK - 1;
             const int HQ_full = (int)cfg.qsa_heads, HKV_full = (int)cfg.qsa_kv_heads;
@@ -3527,55 +4221,94 @@ struct Qwen4TpuEngine {
                 const uint16_t *mgu_u16 = (const uint16_t *)mgu_ptr;
                 const uint16_t *mdn_u16 = (const uint16_t *)mdn_ptr;
                 int64_t dmgu[4] = { 1, EL, 2 * FF, D }, dmdn[4] = { 1, EL, D, FF };
-                if (cfg.moe_int8) {
+                const int mmq = (cfg.moe_quant > 0) ? (int)cfg.moe_quant : (cfg.moe_int8 ? 1 : 0);
+                if (mmq > 0) {
                     const int gu_rpd = EL * (2 * FF), dn_rpd = EL * D;
-                    std::vector<std::vector<int8_t>> mgu_i8(exec_devs), mdn_i8(exec_devs);
+                    const size_t gu_qb = (size_t)gu_rpd * (size_t)D;
+                    const size_t dn_qb = (size_t)dn_rpd * (size_t)FF;
+                    const size_t gu_scn = (size_t)gu_rpd * (size_t)((mmq == 2) ? (D / 128) : 1);
+                    const size_t dn_scn = (size_t)dn_rpd * (size_t)((mmq == 2) ? (FF / 128) : 1);
+                    std::vector<std::vector<uint8_t>> mgu_q(exec_devs), mdn_q(exec_devs);
                     std::vector<std::vector<float>> mgu_sc(exec_devs), mdn_sc(exec_devs);
                     for (size_t r = 0; r < exec_devs; r++) {
-                        mgu_i8[r].resize((size_t)gu_rpd * D);
-                        mdn_i8[r].resize((size_t)dn_rpd * FF);
-                        mgu_sc[r].resize((size_t)gu_rpd);
-                        mdn_sc[r].resize((size_t)dn_rpd);
+                        mgu_q[r].resize(gu_qb);
+                        mdn_q[r].resize(dn_qb);
+                        mgu_sc[r].resize(gu_scn);
+                        mdn_sc[r].resize(dn_scn);
                     }
-                    #pragma omp parallel for schedule(static)
-                    for (int rr = 0; rr < (int)exec_devs * gu_rpd; rr++) {
-                        int r = rr / gu_rpd, row = rr % gu_rpd;
-                        const uint16_t *src = mgu_u16 + ((size_t)r * gu_rpd + (size_t)row) * (size_t)D;
-                        int8_t *dq = mgu_i8[r].data() + (size_t)row * (size_t)D;
-                        float mx = 0.0f;
-                        for (int c = 0; c < D; c++) { float av = fabsf(q4_bf16_to_f32(src[c])); if (av > mx) mx = av; }
-                        float sc = (mx > 1e-12f) ? (mx / 127.0f) : (1.0f / 127.0f), inv_sc = 1.0f / sc;
-                        mgu_sc[r][(size_t)row] = sc;
-                        for (int c = 0; c < D; c++) {
-                            int qv = (int)lrintf(q4_bf16_to_f32(src[c]) * inv_sc);
-                            dq[c] = (int8_t)(qv < -127 ? -127 : (qv > 127 ? 127 : qv));
+                    if (mmq == 2) {
+                        const int gu_re = 2 * FF, dn_re = D;
+                        #pragma omp parallel for schedule(static)
+                        for (int ge = 0; ge < (int)exec_devs * EL; ge++) {
+                            int r = ge / EL, le = ge % EL;
+                            pack_moe_s4_expert_awq(
+                                mgu_u16 + (size_t)ge * (size_t)gu_re * (size_t)D, gu_re, D,
+                                (int8_t *)(mgu_q[r].data() + (size_t)le * (size_t)gu_re * (size_t)D),
+                                mgu_sc[r].data() + (size_t)le * (size_t)gu_re * (size_t)(D / 128));
+                            pack_moe_s4_expert_awq(
+                                mdn_u16 + (size_t)ge * (size_t)dn_re * (size_t)FF, dn_re, FF,
+                                (int8_t *)(mdn_q[r].data() + (size_t)le * (size_t)dn_re * (size_t)FF),
+                                mdn_sc[r].data() + (size_t)le * (size_t)dn_re * (size_t)(FF / 128));
                         }
-                    }
-                    #pragma omp parallel for schedule(static)
-                    for (int rr = 0; rr < (int)exec_devs * dn_rpd; rr++) {
-                        int r = rr / dn_rpd, row = rr % dn_rpd;
-                        const uint16_t *src = mdn_u16 + ((size_t)r * dn_rpd + (size_t)row) * (size_t)FF;
-                        int8_t *dq = mdn_i8[r].data() + (size_t)row * (size_t)FF;
-                        float mx = 0.0f;
-                        for (int c = 0; c < FF; c++) { float av = fabsf(q4_bf16_to_f32(src[c])); if (av > mx) mx = av; }
-                        float sc = (mx > 1e-12f) ? (mx / 127.0f) : (1.0f / 127.0f), inv_sc = 1.0f / sc;
-                        mdn_sc[r][(size_t)row] = sc;
-                        for (int c = 0; c < FF; c++) {
-                            int qv = (int)lrintf(q4_bf16_to_f32(src[c]) * inv_sc);
-                            dq[c] = (int8_t)(qv < -127 ? -127 : (qv > 127 ? 127 : qv));
+                    } else {
+                        #pragma omp parallel for schedule(static)
+                        for (int rr = 0; rr < (int)exec_devs * gu_rpd; rr++) {
+                            int r = rr / gu_rpd, row = rr % gu_rpd;
+                            const uint16_t *src = mgu_u16 + ((size_t)r * gu_rpd + (size_t)row) * (size_t)D;
+                            if (mmq == 3) {
+                                pack_moe_fp8_row(src, D, mgu_q[r].data() + (size_t)row * D, mgu_sc[r][(size_t)row]);
+                            } else {
+                                int8_t *dq = (int8_t *)(mgu_q[r].data() + (size_t)row * (size_t)D);
+                                float mx = 0.0f;
+                                for (int c = 0; c < D; c++) { float av = fabsf(q4_bf16_to_f32(src[c])); if (av > mx) mx = av; }
+                                float sc = (mx > 1e-12f) ? (mx / 127.0f) : (1.0f / 127.0f), inv_sc = 1.0f / sc;
+                                mgu_sc[r][(size_t)row] = sc;
+                                for (int c = 0; c < D; c++) {
+                                    int qv = (int)lrintf(q4_bf16_to_f32(src[c]) * inv_sc);
+                                    dq[c] = (int8_t)(qv < -127 ? -127 : (qv > 127 ? 127 : qv));
+                                }
+                            }
+                        }
+                        #pragma omp parallel for schedule(static)
+                        for (int rr = 0; rr < (int)exec_devs * dn_rpd; rr++) {
+                            int r = rr / dn_rpd, row = rr % dn_rpd;
+                            const uint16_t *src = mdn_u16 + ((size_t)r * dn_rpd + (size_t)row) * (size_t)FF;
+                            if (mmq == 3) {
+                                pack_moe_fp8_row(src, FF, mdn_q[r].data() + (size_t)row * FF, mdn_sc[r][(size_t)row]);
+                            } else {
+                                int8_t *dq = (int8_t *)(mdn_q[r].data() + (size_t)row * (size_t)FF);
+                                float mx = 0.0f;
+                                for (int c = 0; c < FF; c++) { float av = fabsf(q4_bf16_to_f32(src[c])); if (av > mx) mx = av; }
+                                float sc = (mx > 1e-12f) ? (mx / 127.0f) : (1.0f / 127.0f), inv_sc = 1.0f / sc;
+                                mdn_sc[r][(size_t)row] = sc;
+                                for (int c = 0; c < FF; c++) {
+                                    int qv = (int)lrintf(q4_bf16_to_f32(src[c]) * inv_sc);
+                                    dq[c] = (int8_t)(qv < -127 ? -127 : (qv > 127 ? 127 : qv));
+                                }
+                            }
                         }
                     }
                     std::vector<const void *> pgu(exec_devs), pdn(exec_devs), pgsc(exec_devs), pdsc(exec_devs);
                     for (size_t r = 0; r < exec_devs; r++) {
-                        pgu[r] = mgu_i8[r].data(); pdn[r] = mdn_i8[r].data();
+                        pgu[r] = mgu_q[r].data(); pdn[r] = mdn_q[r].data();
                         pgsc[r] = mgu_sc[r].data(); pdsc[r] = mdn_sc[r].data();
                     }
-                    int64_t dmgsc[3] = { 1, EL, 2 * FF }, dmdsc[3] = { 1, EL, D };
-                    if (pt_upload_sharded(exec_devs, pgu.data(), PJRT_Buffer_Type_S8, dmgu, 4, &mtp_wt[MTP_W_EXP_GU]) != PT_OK ||
-                        pt_upload_sharded(exec_devs, pdn.data(), PJRT_Buffer_Type_S8, dmdn, 4, &mtp_wt[MTP_W_EXP_DN]) != PT_OK ||
-                        pt_upload_sharded(exec_devs, pgsc.data(), PJRT_Buffer_Type_F32, dmgsc, 3, &mtp_wt[MTP_W_EXP_GU_SC]) != PT_OK ||
-                        pt_upload_sharded(exec_devs, pdsc.data(), PJRT_Buffer_Type_F32, dmdsc, 3, &mtp_wt[MTP_W_EXP_DN_SC]) != PT_OK) {
-                        fprintf(stderr, "[q4-serve] Failed uploading INT8 MTP MoE weights\n");
+                    PJRT_Buffer_Type qdt = (mmq == 2) ? PJRT_Buffer_Type_S4 : ((mmq == 3) ? PJRT_Buffer_Type_F8E4M3FN : PJRT_Buffer_Type_S8);
+                    bool mok = upload_sharded_parallel(pgu.data(), qdt, dmgu, 4, &mtp_wt[MTP_W_EXP_GU]) &&
+                               upload_sharded_parallel(pdn.data(), qdt, dmdn, 4, &mtp_wt[MTP_W_EXP_DN]);
+                    if (mok) {
+                        if (mmq == 2) {
+                            int64_t dmgsc4[4] = { 1, EL, 2 * FF, D / 128 }, dmdsc4[4] = { 1, EL, D, FF / 128 };
+                            mok = upload_sharded_parallel(pgsc.data(), PJRT_Buffer_Type_F32, dmgsc4, 4, &mtp_wt[MTP_W_EXP_GU_SC]) &&
+                                  upload_sharded_parallel(pdsc.data(), PJRT_Buffer_Type_F32, dmdsc4, 4, &mtp_wt[MTP_W_EXP_DN_SC]);
+                        } else {
+                            int64_t dmgsc3[3] = { 1, EL, 2 * FF }, dmdsc3[3] = { 1, EL, D };
+                            mok = upload_sharded_parallel(pgsc.data(), PJRT_Buffer_Type_F32, dmgsc3, 3, &mtp_wt[MTP_W_EXP_GU_SC]) &&
+                                  upload_sharded_parallel(pdsc.data(), PJRT_Buffer_Type_F32, dmdsc3, 3, &mtp_wt[MTP_W_EXP_DN_SC]);
+                        }
+                    }
+                    if (!mok) {
+                        fprintf(stderr, "[q4-serve] Failed uploading quantized MTP MoE weights\n");
                         return false;
                     }
                 } else {
@@ -3586,16 +4319,25 @@ struct Qwen4TpuEngine {
                         pgu[r] = mgu_u16 + r * gu_sh_sz;
                         pdn[r] = mdn_u16 + r * dn_sh_sz;
                     }
-                    if (pt_upload_sharded(exec_devs, pgu.data(), PJRT_Buffer_Type_BF16, dmgu, 4, &mtp_wt[MTP_W_EXP_GU]) != PT_OK ||
-                        pt_upload_sharded(exec_devs, pdn.data(), PJRT_Buffer_Type_BF16, dmdn, 4, &mtp_wt[MTP_W_EXP_DN]) != PT_OK) {
+                    if (!upload_sharded_parallel(pgu.data(), PJRT_Buffer_Type_BF16, dmgu, 4, &mtp_wt[MTP_W_EXP_GU]) ||
+                        !upload_sharded_parallel(pdn.data(), PJRT_Buffer_Type_BF16, dmdn, 4, &mtp_wt[MTP_W_EXP_DN])) {
                         fprintf(stderr, "[q4-serve] Failed uploading BF16 MTP MoE weights\n");
                         return false;
                     }
                 }
-                fprintf(stderr, "[q4-serve] Loaded blk.40 MTP drafter weights + %d-slot MTP KV + %d-slot spec ring\n",
-                        spec_slots, spec_slots);
+                fprintf(stderr, "[q4-serve] Loaded blk.40 MTP drafter weights + %d-slot MTP KV + %d-slot spec ring (stride=%d)\n",
+                        spec_slots, spec_slots, spec_stride);
             } else {
-                fprintf(stderr, "[q4-serve] Initialized %d-slot N-gram/tool speculative verify ring (0 MTP HBM)\n", spec_slots);
+                fprintf(stderr, "[q4-serve] Initialized %d-slot speculative verify ring (stride=%d, 0 MTP HBM)\n", spec_slots, spec_stride);
+            }
+            if (has_dflash) {
+                if (!upload_dflash_weights_and_ring(df_mmap)) {
+                    fprintf(stderr, "[q4-serve] Failed uploading DFlash2 TP=%zu weights & 2048-slot SWA ring: %s\n", exec_devs, pt_log());
+                    return false;
+                }
+                df_mmap.close_map();
+                fprintf(stderr, "[q4-serve] Loaded TP=%zu DFlash2 B=8 (K=7) block drafter + %d-slot 2048-tok SWA KV ring\n",
+                        exec_devs, spec_slots);
             }
         }
 
@@ -3714,6 +4456,50 @@ struct Qwen4TpuEngine {
         return prepare_prompt_ple_slice(prompt_ids.data(), 0, n_tot, QWEN4_TOK_ENDOFTEXT, QWEN4_TOK_ENDOFTEXT, false, all_ple);
     }
 
+    bool dflash_update_ctx_kv_from_buf(PtExecutable exe_kv, PtReplicatedBuffer &b_tap_feat,
+                                       int slot_id, int32_t pos0, int32_t valid_n) {
+        if (!has_dflash || !exe_kv || !b_tap_feat.dev || slot_id < 0 || slot_id >= spec_slots || valid_n <= 0) return true;
+        int32_t sl_i = slot_id;
+        PtReplicatedBuffer b_sl{}, b_p0{}, b_vn{};
+        bool ok =
+            pt_upload_replicated(exec_devs, &sl_i, PJRT_Buffer_Type_S32, nullptr, 0, &b_sl) == PT_OK &&
+            pt_upload_replicated(exec_devs, &pos0, PJRT_Buffer_Type_S32, nullptr, 0, &b_p0) == PT_OK &&
+            pt_upload_replicated(exec_devs, &valid_n, PJRT_Buffer_Type_S32, nullptr, 0, &b_vn) == PT_OK;
+        if (ok) {
+            PtReplicatedBuffer *args[14] = {
+                &b_tap_feat, &b_sl, &b_p0, &b_vn,
+                &df_k_ring, &df_v_ring, &df_ring_pos,
+                &df_wt[DF_W_FC_LOC], &df_wt[DF_W_HNORM],
+                &df_wt[DF_W_WK], &df_wt[DF_W_WV], &df_wt[DF_W_KNORM],
+                &df_wt[DF_W_INV_HI], &df_wt[DF_W_INV_LO]
+            };
+            PtReplicatedBuffer o0{}, o1{}, o2{};
+            PtReplicatedBuffer *outs[3] = { &o0, &o1, &o2 };
+            PtDonationPair dons[3] = { {4, 0}, {5, 1}, {6, 2} };
+            double dsec = 0.0;
+            if (pt_execute_replicated(exe_kv, exec_devs, 14, args, 3, outs, dons, 3,
+                                      nullptr, 0, (int)launch_seq.fetch_add(1), &dsec) != PT_OK) {
+                fprintf(stderr, "[q4-serve] dflash_ctx_kv execute failed: %s\n", pt_log());
+                ok = false;
+            }
+            pt_replicated_destroy(&o0);
+            pt_replicated_destroy(&o1);
+            pt_replicated_destroy(&o2);
+        }
+        pt_replicated_destroy(&b_sl);
+        pt_replicated_destroy(&b_p0);
+        pt_replicated_destroy(&b_vn);
+        return ok;
+    }
+
+    bool commit_last_ver_dflash_kv(int slot_id, int32_t pos0, int32_t valid_n) {
+        if (!has_dflash || !exe_dflash_ctx_kv_ver8 || !last_ver_dft.dev) return true;
+        bool ok = dflash_update_ctx_kv_from_buf(exe_dflash_ctx_kv_ver8, last_ver_dft, slot_id, pos0, valid_n);
+        pt_replicated_destroy(&last_ver_dft);
+        last_ver_dft = {0, nullptr};
+        return ok;
+    }
+
     /* Execute a single prefill chunk [pos .. pos + vlen) into `slot_id`, up to `max_T_allowed`.
        `ple_base_pos` is the token offset corresponding to `all_ple[0]` (0 for full PLE, or `pos_start` for suffix PLE). */
     bool execute_prefill_chunk(
@@ -3722,23 +4508,39 @@ struct Qwen4TpuEngine {
         std::vector<int32_t> *out_top_ids, std::vector<float> *out_top_logits,
         int lora_id = 0, float lora_scale = 1.0f, int ple_base_pos = 0, int ids_base_pos = 0
     ) {
-        const int T_full = (int)cfg.prefill_chunk;
-        const int T_short = (exe_prefill_short != nullptr) ? cli.short_prefill_chunk : T_full;
-        const int T_long = (exe_prefill_long != nullptr) ? cli.long_prefill_chunk : T_full;
         const int H = (int)cfg.hc_count, D = (int)cfg.n_embd, PD = (int)cfg.ple_dim, K = (int)cfg.out_topk;
         int rem = n_tot - pos;
-        int T = T_full;
-        PtExecutable exe_pf = exe_prefill;
-        PtExecutable exe_mkvp = exe_mtp_kv_pf;
-        if (exe_prefill_short != nullptr && (rem <= T_short || max_T_allowed <= T_short) && (pos + T_short <= (int)cfg.max_ctx)) {
-            T = T_short;
-            exe_pf = exe_prefill_short;
-            exe_mkvp = exe_mtp_kv_pf_short;
-        } else if (exe_prefill_long != nullptr && max_T_allowed >= T_long && rem > T_full && (pos + T_long <= (int)cfg.max_ctx)) {
-            T = T_long;
-            exe_pf = exe_prefill_long;
-            exe_mkvp = exe_mtp_kv_pf_long;
+        const PrefillBucket *chosen = nullptr;
+        /* 1) Prefer tightest single-launch bucket b.T >= rem when padding overhead <= 2x */
+        for (const auto &pb : pf_buckets) {
+            if (pb.T <= max_T_allowed && (pos + pb.T <= (int)cfg.max_ctx) && pb.T >= rem && pb.T <= 2 * rem) {
+                chosen = &pb;
+                break;
+            }
         }
+        /* 2) Otherwise choose largest admissible bucket b.T <= rem (e.g. T=1024/2048 WY chunk) */
+        if (!chosen) {
+            for (int i = (int)pf_buckets.size() - 1; i >= 0; i--) {
+                const auto &pb = pf_buckets[(size_t)i];
+                if (pb.T <= max_T_allowed && (pos + pb.T <= (int)cfg.max_ctx) && pb.T <= rem) {
+                    chosen = &pb;
+                    break;
+                }
+            }
+        }
+        /* 3) Tail fallback: smallest bucket that fits in max_ctx */
+        if (!chosen) {
+            for (const auto &pb : pf_buckets) {
+                if (pos + pb.T <= (int)cfg.max_ctx || &pb == &pf_buckets.front()) {
+                    chosen = &pb;
+                    if (pos + pb.T <= (int)cfg.max_ctx) break;
+                }
+            }
+        }
+        int T = chosen ? chosen->T : (int)cfg.prefill_chunk;
+        PtExecutable exe_pf = chosen ? chosen->exe_pf : exe_prefill;
+        PtExecutable exe_mkvp = chosen ? chosen->exe_mtp_kv : exe_mtp_kv_pf;
+        PtExecutable exe_dfkv = chosen ? chosen->exe_df_kv : nullptr;
         int vlen = std::min(T, rem);
         out_vlen = vlen;
 
@@ -3786,16 +4588,24 @@ struct Qwen4TpuEngine {
             for (int bi = 0; bi < 12; bi++) args[ai++] = &lb[bi];
         }
 
-        PtReplicatedBuffer b_tids{}, b_tlog{}, d2{}, d3{}, d4{}, d5{}, d6{}, d7{}, b_hall{};
-        PtReplicatedBuffer *outs[9] = { &b_tids, &b_tlog, &d2, &d3, &d4, &d5, &d6, &d7, &b_hall };
+        PtReplicatedBuffer b_tids{}, b_tlog{}, d2{}, d3{}, d4{}, d5{}, d6{}, d7{}, b_hall{}, b_dft{};
+        PtReplicatedBuffer *outs[10];
+        size_t n_outs = 0;
+        outs[n_outs++] = &b_tids; outs[n_outs++] = &b_tlog;
+        outs[n_outs++] = &d2; outs[n_outs++] = &d3; outs[n_outs++] = &d4; outs[n_outs++] = &d5; outs[n_outs++] = &d6;
+        if (has_mtp) { outs[n_outs++] = &d7; outs[n_outs++] = &b_hall; }
+        if (has_dflash) { outs[n_outs++] = &b_dft; }
         PtDonationPair dons[6] = { {st0, 2}, {st0 + 1, 3}, {st0 + 2, 4}, {st0 + 3, 5}, {st0 + 4, 6}, {st0 + 5, 7} };
-        size_t n_outs = has_mtp ? 9u : 7u;
         size_t n_dons = has_mtp ? 6u : 5u;
 
         double sec = 0.0;
         PtStatus st = pt_execute_replicated(exe_pf, exec_devs, (size_t)ai, args, n_outs, outs, dons, n_dons,
                                             nullptr, 0, (int)launch_seq.fetch_add(1), &sec);
         bool ok = (st == PT_OK);
+        /* Zero-host-copy DFlash2 2048-slot SWA KV ring prefill (< 0.25 ms) */
+        if (ok && has_dflash && exe_dfkv != nullptr && slot_id >= 0 && slot_id < spec_slots) {
+            if (!dflash_update_ctx_kv_from_buf(exe_dfkv, b_dft, slot_id, pos0_i, vlen_i)) ok = false;
+        }
         /* Zero-host-copy blk.40 MTP KV prefill for prompt positions [pos .. pos+vlen-1] (< 0.35 ms) */
         if (ok && has_mtp && exe_mkvp != nullptr && slot_id >= 0 && slot_id < spec_slots && pos < n_tot - 1) {
             std::vector<uint16_t> x_next((size_t)T * D, 0);
@@ -3843,6 +4653,7 @@ struct Qwen4TpuEngine {
         pt_replicated_destroy(&d2); pt_replicated_destroy(&d3); pt_replicated_destroy(&d4);
         pt_replicated_destroy(&d5); pt_replicated_destroy(&d6);
         pt_replicated_destroy(&d7); pt_replicated_destroy(&b_hall);
+        pt_replicated_destroy(&b_dft);
         if (!ok) { fprintf(stderr, "[q4-serve] prefill execute failed: %s\n", pt_log()); return false; }
         return true;
     }
@@ -3884,6 +4695,7 @@ struct Qwen4TpuEngine {
             case 32: return exe_dec_b32;
             case 64: return exe_dec_b64;
             case 128: return exe_dec_b128;
+            case 256: return exe_dec_b256;
             default: return nullptr;
         }
     }
@@ -3956,24 +4768,30 @@ struct Qwen4TpuEngine {
             for (int bi = 0; bi < 12; bi++) args[ai++] = &lb[bi];
         }
 
-        PtReplicatedBuffer b_tids{}, b_tlog{}, d2{}, d3{}, d4{}, d5{}, d6{};
-        PtReplicatedBuffer *outs[7] = { &b_tids, &b_tlog, &d2, &d3, &d4, &d5, &d6 };
+        const bool dec_has_dft = has_dflash && (B == 1);
+        PtReplicatedBuffer b_tids{}, b_tlog{}, d2{}, d3{}, d4{}, d5{}, d6{}, b_dft{};
+        PtReplicatedBuffer *outs[8] = { &b_tids, &b_tlog, &d2, &d3, &d4, &d5, &d6, &b_dft };
         PtDonationPair dons[5] = { {st0, 2}, {st0 + 1, 3}, {st0 + 2, 4}, {st0 + 3, 5}, {st0 + 4, 6} };
 
         double sec = 0.0;
-        PtStatus st = pt_execute_replicated(exe, exec_devs, (size_t)ai, args, 7, outs, dons, 5,
+        PtStatus st = pt_execute_replicated(exe, exec_devs, (size_t)ai, args, dec_has_dft ? 8u : 7u, outs, dons, 5,
                                             nullptr, 0, (int)launch_seq.fetch_add(1), &sec);
+        bool ok = (st == PT_OK);
+        if (ok && dec_has_dft && exe_dflash_ctx_kv_b1 && slot_base >= 0 && slot_base < spec_slots) {
+            if (!dflash_update_ctx_kv_from_buf(exe_dflash_ctx_kv_b1, b_dft, slot_base, dec_pos_scratch[0], 1)) ok = false;
+        }
         out_top_ids.resize((size_t)B * K);
         out_top_logits.resize((size_t)B * K);
-        bool ok = (st == PT_OK &&
-                   pt_download_buffer(b_tids.dev[0], out_top_ids.data(), (size_t)B * K * sizeof(int32_t)) == PT_OK &&
-                   pt_download_buffer(b_tlog.dev[0], out_top_logits.data(), (size_t)B * K * sizeof(float)) == PT_OK);
+        ok = ok &&
+             pt_download_buffer(b_tids.dev[0], out_top_ids.data(), (size_t)B * K * sizeof(int32_t)) == PT_OK &&
+             pt_download_buffer(b_tlog.dev[0], out_top_logits.data(), (size_t)B * K * sizeof(float)) == PT_OK;
         pt_replicated_destroy(&b_x); pt_replicated_destroy(&b_p);
         pt_replicated_destroy(&b_sb); pt_replicated_destroy(&b_pos);
         pt_replicated_destroy(&b_lid); pt_replicated_destroy(&b_lsc);
         pt_replicated_destroy(&b_tids); pt_replicated_destroy(&b_tlog);
         pt_replicated_destroy(&d2); pt_replicated_destroy(&d3); pt_replicated_destroy(&d4);
         pt_replicated_destroy(&d5); pt_replicated_destroy(&d6);
+        pt_replicated_destroy(&b_dft);
         if (out_sec) *out_sec = sec;
         if (!ok) fprintf(stderr, "[q4-serve] decode_b%d execute failed: %s\n", B, pt_log());
         return ok;
@@ -3990,6 +4808,7 @@ struct Qwen4TpuEngine {
     PtExecutable executable_for_verify(int B, int K_draft) const {
         if (B == 1 && K_draft == 2) return exe_verify_b1_k2;
         if (B == 1 && K_draft == 3) return exe_verify_b1_k3;
+        if (B == 1 && K_draft == 7) return exe_verify_b1_k7;
         if (B == 2 && K_draft == 2) return exe_verify_b2_k2;
         if (B == 4 && K_draft == 2) return exe_verify_b4_k2;
         return nullptr;
@@ -4046,7 +4865,7 @@ struct Qwen4TpuEngine {
         args[ai++] = &wt[0]; args[ai++] = &wt[1];
         args[ai++] = &b_tok_emb_sh; args[ai++] = &wt[41];
         for (int w = MTP_W_ENORM; w <= MTP_W_EXP_DN; w++) args[ai++] = &mtp_wt[w];
-        if (cfg.moe_int8) {
+        if (cfg.moe_int8 || cfg.moe_quant > 0) {
             args[ai++] = &mtp_wt[MTP_W_EXP_GU_SC];
             args[ai++] = &mtp_wt[MTP_W_EXP_DN_SC];
         }
@@ -4068,6 +4887,66 @@ struct Qwen4TpuEngine {
         return ok;
     }
 
+    /* RC-08: 5-Layer TP=8 DFlash2 (B=8, K=7) parallel block drafter in ONE PJRT launch (~1.1 ms)! */
+    bool dflash_draft_b1(
+        int slot_id, int32_t anchor_tok, int32_t frontier, int32_t min_valid_pos,
+        const int32_t *seed_toks, int seed_count,
+        int32_t out_draft7[7], double *out_sec = nullptr
+    ) {
+        if (!has_dflash || !exe_dflash_draft_b1 || slot_id < 0 || slot_id >= spec_slots) return false;
+        const int D = 2048;
+        int s_cnt = std::max(0, std::min(7, seed_count));
+        uint16_t block_emb[8 * 2048];
+        embed_token_single(anchor_tok, block_emb);
+        int32_t seeds7[7] = {0};
+        for (int s = 0; s < 7; s++) {
+            int32_t st_tok = (seed_toks && s < s_cnt) ? seed_toks[s] : df_mask_tok;
+            seeds7[s] = st_tok;
+            embed_token_single(st_tok, block_emb + (size_t)(s + 1) * D);
+        }
+        int32_t ctrl[6] = {
+            anchor_tok,
+            std::max(0, frontier),
+            std::max(0, min_valid_pos),
+            (int32_t)slot_id,
+            df_is_causal,
+            (int32_t)s_cnt
+        };
+        int64_t d_be[2] = { 8, D }, d_ct[1] = { 6 }, d_sd[1] = { 7 };
+        PtReplicatedBuffer b_be{}, b_ct{}, b_sd{};
+        bool up_ok =
+            pt_upload_replicated(exec_devs, block_emb, PJRT_Buffer_Type_BF16, d_be, 2, &b_be) == PT_OK &&
+            pt_upload_replicated(exec_devs, ctrl, PJRT_Buffer_Type_S32, d_ct, 1, &b_ct) == PT_OK &&
+            pt_upload_replicated(exec_devs, seeds7, PJRT_Buffer_Type_S32, d_sd, 1, &b_sd) == PT_OK;
+        if (!up_ok) {
+            pt_replicated_destroy(&b_be); pt_replicated_destroy(&b_ct); pt_replicated_destroy(&b_sd);
+            return false;
+        }
+        PtReplicatedBuffer *args[27] = {
+            &b_be, &b_ct, &b_sd,
+            &df_k_ring, &df_v_ring, &df_ring_pos,
+            &df_wt[DF_W_IN_NORM], &df_wt[DF_W_POST_NORM],
+            &df_wt[DF_W_QNORM], &df_wt[DF_W_KNORM],
+            &df_wt[DF_W_AC_BASE], &df_wt[DF_W_AC_PROJ],
+            &df_wt[DF_W_MC_BASE], &df_wt[DF_W_MC_PROJ],
+            &df_wt[DF_W_WQ], &df_wt[DF_W_WK], &df_wt[DF_W_WV], &df_wt[DF_W_WO],
+            &df_wt[DF_W_WGU], &df_wt[DF_W_WDN],
+            &df_wt[DF_W_NORM], &df_wt[DF_W_INV_HI], &df_wt[DF_W_INV_LO],
+            &wt[41], &df_wt[DF_W_SEL_PROJ], &df_wt[DF_W_PRED_CB], &df_wt[DF_W_SUCC_CB]
+        };
+        PtReplicatedBuffer o_dr{}, o_ti{}, o_tv{}, o_gf{};
+        PtReplicatedBuffer *outs[4] = { &o_dr, &o_ti, &o_tv, &o_gf };
+        double sec = 0.0;
+        PtStatus st = pt_execute_replicated(exe_dflash_draft_b1, exec_devs, 27, args, 4, outs, nullptr, 0,
+                                            nullptr, 0, (int)launch_seq.fetch_add(1), &sec);
+        bool ok = (st == PT_OK && pt_download_buffer(o_dr.dev[0], out_draft7, 7 * sizeof(int32_t)) == PT_OK);
+        pt_replicated_destroy(&b_be); pt_replicated_destroy(&b_ct); pt_replicated_destroy(&b_sd);
+        pt_replicated_destroy(&o_dr); pt_replicated_destroy(&o_ti); pt_replicated_destroy(&o_tv); pt_replicated_destroy(&o_gf);
+        if (out_sec) *out_sec = sec;
+        if (!ok) fprintf(stderr, "[q4-serve] dflash_draft_b1 execute failed: %s\n", pt_log());
+        return ok;
+    }
+
     /* Multi-token B x (k_draft+1) target verification in ONE PJRT launch with on-device greedy auto-commit! */
     bool verify_step_batch(
         int B, int slot_base, int k_draft,
@@ -4078,7 +4957,7 @@ struct Qwen4TpuEngine {
         const int32_t *slot_lora_ids = nullptr, const float *slot_lora_scales = nullptr
     ) {
         PtExecutable exe = executable_for_verify(B, k_draft);
-        if (!exe || B > spec_slots) return false;
+        if (!exe || B > spec_slots || k_draft < 1 || k_draft > 7) return false;
         const int T = k_draft + 1;
         const int N = B * T;
         const int H = (int)cfg.hc_count, D = (int)cfg.n_embd, PD = (int)cfg.ple_dim, K = (int)cfg.out_topk;
@@ -4103,7 +4982,7 @@ struct Qwen4TpuEngine {
             dec_lid_scratch[b] = lid;
             dec_lsc_scratch[b] = slot_lora_scales ? slot_lora_scales[b] : 1.0f;
 
-            int32_t seq_t[4];
+            int32_t seq_t[8] = {0};
             seq_t[0] = cur_toks[b];
             for (int s = 0; s < k_draft; s++) {
                 int32_t dt = draft_toks[b * k_draft + s];
@@ -4156,17 +5035,19 @@ struct Qwen4TpuEngine {
             for (int bi = 0; bi < 12; bi++) args[ai++] = &lb[bi];
         }
 
-        PtReplicatedBuffer b_tids{}, b_tlog{}, b_ac{};
+        const bool ver_has_dft = has_dflash && (B == 1) && (k_draft == 7);
+        PtReplicatedBuffer b_tids{}, b_tlog{}, b_ac{}, b_dft{};
         PtReplicatedBuffer d[10]{};
-        PtReplicatedBuffer *outs[13] = {
+        PtReplicatedBuffer *outs[14] = {
             &b_tids, &b_tlog, &b_ac,
-            &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], &d[9]
+            &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], &d[9],
+            &b_dft
         };
         PtDonationPair dons[10];
         for (int i = 0; i < 10; i++) dons[i] = { st0 + i, 3 + i };
 
         double sec = 0.0;
-        PtStatus st = pt_execute_replicated(exe, exec_devs, (size_t)ai, args, 13, outs, dons, 10,
+        PtStatus st = pt_execute_replicated(exe, exec_devs, (size_t)ai, args, ver_has_dft ? 14u : 13u, outs, dons, 10,
                                             nullptr, 0, (int)launch_seq.fetch_add(1), &sec);
         out_top_ids.resize((size_t)N * K);
         out_top_logits.resize((size_t)N * K);
@@ -4174,6 +5055,16 @@ struct Qwen4TpuEngine {
                    pt_download_buffer(b_tids.dev[0], out_top_ids.data(), (size_t)N * K * sizeof(int32_t)) == PT_OK &&
                    pt_download_buffer(b_tlog.dev[0], out_top_logits.data(), (size_t)N * K * sizeof(float)) == PT_OK &&
                    pt_download_buffer(b_ac.dev[0], out_auto_commit_idx, (size_t)B * sizeof(int32_t)) == PT_OK);
+        if (ver_has_dft) {
+            pt_replicated_destroy(&last_ver_dft);
+            if (ok) {
+                last_ver_dft = b_dft;
+                b_dft = {0, nullptr};
+            } else {
+                last_ver_dft = {0, nullptr};
+            }
+        }
+        pt_replicated_destroy(&b_dft);
         pt_replicated_destroy(&b_x); pt_replicated_destroy(&b_p); pt_replicated_destroy(&b_dt);
         pt_replicated_destroy(&b_sb); pt_replicated_destroy(&b_pos);
         pt_replicated_destroy(&b_lid); pt_replicated_destroy(&b_lsc);
@@ -4699,18 +5590,19 @@ struct Qwen4TpuEngine {
         pt_replicated_destroy(&v2_theta_f32);
         pt_replicated_destroy(&v2_adam_m);
         pt_replicated_destroy(&v2_adam_v);
-        if (exe_prefill_short) { pt_executable_destroy(exe_prefill_short); exe_prefill_short = nullptr; }
-        if (exe_prefill) { pt_executable_destroy(exe_prefill); exe_prefill = nullptr; }
-        if (exe_prefill_long) { pt_executable_destroy(exe_prefill_long); exe_prefill_long = nullptr; }
-        if (exe_dec_b1) { pt_executable_destroy(exe_dec_b1); exe_dec_b1 = nullptr; }
-        if (exe_dec_b4) { pt_executable_destroy(exe_dec_b4); exe_dec_b4 = nullptr; }
-        if (exe_dec_b8) { pt_executable_destroy(exe_dec_b8); exe_dec_b8 = nullptr; }
-        if (exe_dec_b16) { pt_executable_destroy(exe_dec_b16); exe_dec_b16 = nullptr; }
-        if (exe_dec_b32) { pt_executable_destroy(exe_dec_b32); exe_dec_b32 = nullptr; }
-        if (exe_dec_b64) { pt_executable_destroy(exe_dec_b64); exe_dec_b64 = nullptr; }
-        if (exe_dec_b128) { pt_executable_destroy(exe_dec_b128); exe_dec_b128 = nullptr; }
-        if (exe_pf_save_g1) { pt_executable_destroy(exe_pf_save_g1); exe_pf_save_g1 = nullptr; }
-        if (exe_pf_load_g1) { pt_executable_destroy(exe_pf_load_g1); exe_pf_load_g1 = nullptr; }
+        auto kill_exe = [](PtExecutable &ex) { if (ex) { pt_executable_destroy(ex); ex = nullptr; } };
+        for (auto &pb : pf_buckets) {
+            kill_exe(pb.exe_pf);
+            kill_exe(pb.exe_mtp_kv);
+            kill_exe(pb.exe_df_kv);
+        }
+        pf_buckets.clear();
+        exe_prefill_short = nullptr; exe_prefill = nullptr; exe_prefill_long = nullptr;
+        exe_mtp_kv_pf_short = nullptr; exe_mtp_kv_pf = nullptr; exe_mtp_kv_pf_long = nullptr;
+        kill_exe(exe_dec_b1); kill_exe(exe_dec_b4); kill_exe(exe_dec_b8); kill_exe(exe_dec_b16);
+        kill_exe(exe_dec_b32); kill_exe(exe_dec_b64); kill_exe(exe_dec_b128); kill_exe(exe_dec_b256);
+        kill_exe(exe_pf_save_g1);
+        kill_exe(exe_pf_load_g1);
         for (auto &ex : exe_pf_extract_g1) { if (ex) pt_executable_destroy(ex); }
         exe_pf_extract_g1.clear();
         for (auto &ex : exe_pf_inject_slot) { if (ex) pt_executable_destroy(ex); }
@@ -4726,15 +5618,17 @@ struct Qwen4TpuEngine {
         pt_replicated_destroy(&st_qsa_k);
         pt_replicated_destroy(&st_qsa_v);
         for (int i = 0; i < 44; i++) pt_replicated_destroy(&wt[i]);
-        auto kill_exe = [](PtExecutable &ex) { if (ex) { pt_executable_destroy(ex); ex = nullptr; } };
-        kill_exe(exe_mtp_kv_pf_short); kill_exe(exe_mtp_kv_pf); kill_exe(exe_mtp_kv_pf_long);
         kill_exe(exe_mtp_draft_b1_k2); kill_exe(exe_mtp_draft_b1_k3);
         kill_exe(exe_mtp_draft_b2_k2); kill_exe(exe_mtp_draft_b4_k2);
-        kill_exe(exe_verify_b1_k2); kill_exe(exe_verify_b1_k3);
+        kill_exe(exe_verify_b1_k2); kill_exe(exe_verify_b1_k3); kill_exe(exe_verify_b1_k7);
         kill_exe(exe_verify_b2_k2); kill_exe(exe_verify_b4_k2);
         kill_exe(exe_spec_commit_b1); kill_exe(exe_spec_commit_b2); kill_exe(exe_spec_commit_b4);
+        kill_exe(exe_dflash_ctx_kv_ver8); kill_exe(exe_dflash_ctx_kv_b1); kill_exe(exe_dflash_draft_b1);
         pt_replicated_destroy(&b_tok_emb_sh);
         for (int i = 0; i < MTP_W_COUNT; i++) pt_replicated_destroy(&mtp_wt[i]);
+        for (int i = 0; i < DF_W_COUNT; i++) pt_replicated_destroy(&df_wt[i]);
+        pt_replicated_destroy(&df_k_ring); pt_replicated_destroy(&df_v_ring); pt_replicated_destroy(&df_ring_pos);
+        pt_replicated_destroy(&last_ver_dft);
         pt_replicated_destroy(&st_h_nextn);
         pt_replicated_destroy(&mtp_k_cache); pt_replicated_destroy(&mtp_v_cache);
         pt_replicated_destroy(&spec_ple); pt_replicated_destroy(&spec_gc);
@@ -4748,6 +5642,82 @@ struct Qwen4TpuEngine {
 /* ==========================================================================
    Continuous Batching TPU Worker + OpenAI HTTP/SSE Server
    ========================================================================== */
+
+static uint16_t tpu_f32_to_bf16_rne_exact(float x) {
+    uint32_t u = 0;
+    memcpy(&u, &x, sizeof(u));
+    if ((u & 0x7FFFFFFFu) == 0u) return 0u;
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return (uint16_t)(u >> 16);
+}
+
+static double tpu_bf16_to_f64_exact(uint16_t bits) {
+    uint32_t u = (uint32_t)bits << 16;
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(f));
+    return (double)f;
+}
+
+/* Pack 768-byte IR7 top-128 logit commitment record directly from TPU-sorted top-128 (ids, logits) */
+static bool tpu_pack_ir7_top128_from_sorted(const int32_t *top_ids, const float *top_logits, int K, uint8_t out_rec768[768]) {
+    if (!top_ids || !top_logits || K < 128 || !out_rec768) return false;
+    double max_l = -1e30;
+    for (int k = 0; k < 128; k++) {
+        double lv = std::isfinite((double)top_logits[k]) ? (double)top_logits[k] : -1e30;
+        if (lv > max_l) max_l = lv;
+    }
+    double sum_exp = 0.0;
+    for (int k = 0; k < 128; k++) {
+        double lv = std::isfinite((double)top_logits[k]) ? (double)top_logits[k] : -1e30;
+        sum_exp += exp(lv - max_l);
+    }
+    double lse = max_l + log(sum_exp > 0.0 ? sum_exp : 1.0);
+
+    uint16_t bf[128];
+    double sum_p = 0.0;
+    for (int k = 0; k < 128; k++) {
+        uint32_t id_u = (uint32_t)top_ids[k];
+        out_rec768[4 * k + 0] = (uint8_t)(id_u & 0xFFu);
+        out_rec768[4 * k + 1] = (uint8_t)((id_u >> 8) & 0xFFu);
+        out_rec768[4 * k + 2] = (uint8_t)((id_u >> 16) & 0xFFu);
+        out_rec768[4 * k + 3] = (uint8_t)((id_u >> 24) & 0xFFu);
+
+        double lv = std::isfinite((double)top_logits[k]) ? (double)top_logits[k] : -1e30;
+        double lp_d = lv - lse;
+        float lp_f = (lp_d >= 0.0) ? 0.0f : ((lp_d < -86.5) ? -86.5f : (float)lp_d);
+        bf[k] = tpu_f32_to_bf16_rne_exact(lp_f);
+        sum_p += exp(tpu_bf16_to_f64_exact(bf[k]));
+    }
+    for (int guard = 0; guard < 16 && sum_p > 1.0; guard++) {
+        for (int k = 0; k < 128 && sum_p > 1.0; k++) {
+            double old_p = exp(tpu_bf16_to_f64_exact(bf[k]));
+            uint16_t nb = bf[k];
+            if (nb == 0x0000u || nb == 0x8000u) {
+                double lv = std::isfinite((double)top_logits[k]) ? (double)top_logits[k] : -1e30;
+                double lp_d = lv - lse;
+                if (lp_d < 0.0) {
+                    float lf = (lp_d < -86.5) ? -86.5f : (float)lp_d;
+                    uint32_t u = 0;
+                    memcpy(&u, &lf, sizeof(u));
+                    nb = (uint16_t)((u + 0xFFFFu) >> 16);
+                    if (nb == 0x8000u || nb == 0x0000u) nb = 0x8080u;
+                }
+            } else if (nb > 0x8000u && nb < 0xC2AEu) {
+                nb = (uint16_t)(nb + 1u);
+            }
+            if (nb != bf[k]) {
+                bf[k] = nb;
+                sum_p = sum_p - old_p + exp(tpu_bf16_to_f64_exact(nb));
+            }
+        }
+    }
+    for (int k = 0; k < 128; k++) {
+        out_rec768[512 + 2 * k + 0] = (uint8_t)(bf[k] & 0xFFu);
+        out_rec768[512 + 2 * k + 1] = (uint8_t)((bf[k] >> 8) & 0xFFu);
+    }
+    return true;
+}
 
 struct InferRequest {
     std::string req_id;
@@ -4764,6 +5734,7 @@ struct InferRequest {
     int parse_mode = QWEN4_PARSE_ADAPTIVE;
     std::string tools_json;
     bool stream = false;
+    bool collect_ir7 = false;
     bool exec_vm = false;
     int exec_vm_fuel_max = PS_EXEC_DEFAULT_FUEL_MAX;
     int exec_vm_max_calls = PS_EXEC_MAX_CALLS_PER_TURN;
@@ -4785,11 +5756,25 @@ struct InferRequest {
     std::condition_variable cv;
     std::deque<int32_t> out_tokens;
     std::vector<PsExecSpan> exec_spans;
+    std::vector<uint8_t> ir7_recs;
+    int ir7_count = 0;
+    bool ir7_ok = true;
     bool finished = false;
     bool failed = false;
     bool cancelled = false;
     std::string finish_reason = "stop";
     std::string error_msg;
+
+    void append_ir7_step(const int32_t *tids, const float *tlogs, int K) {
+        if (!collect_ir7 || !ir7_ok || ir7_count >= 256) return;
+        size_t off = (size_t)ir7_count * 768u;
+        if (ir7_recs.size() < off + 768u) ir7_recs.resize(off + 768u);
+        if (tpu_pack_ir7_top128_from_sorted(tids, tlogs, K, ir7_recs.data() + off)) {
+            ir7_count++;
+        } else {
+            ir7_ok = false;
+        }
+    }
 };
 
 struct ActiveSlot {
@@ -4823,8 +5808,10 @@ struct ActiveSlot {
     int exec_emitted = 0;
     PsExecSlotCtx exec_ctx{};
 
-    /* IE-19: Per-slot MTP + zero-model N-gram + XML <tool_call> speculation state */
+    /* RC-08 + IE-19: Per-slot DFlash2 + MTP + zero-model N-gram + XML <tool_call> speculation state */
     bool mtp_ready = false;
+    bool df_ready = false;
+    int32_t df_min_valid_pos = 0;
     int32_t mtp_pos = 0;
     int32_t mtp_kv_start = 0;
     TpuSlotNgramDrafter ngram;
@@ -4942,6 +5929,8 @@ struct ServeRuntime {
     Qwen4TpuEngine *eng = nullptr;
     TpuPromMetrics prom;
     PsExecCallPool *exec_pool = nullptr;
+    PsionicOaciCtx oaci{};
+    std::mutex oaci_mu;
     std::mutex q_mu;
     std::condition_variable q_cv;
     std::deque<std::shared_ptr<InferRequest>> pending;
@@ -4990,9 +5979,63 @@ struct ServeRuntime {
         if (eng) prom.refresh_supervisor_status(eng->cli.supervisor_status_json);
     }
 
+    static void sha256_file_or_str(const std::string &file_path, const std::string &fallback_str, uint8_t out32[32]) {
+        std::string buf;
+        if (!file_path.empty()) {
+            FILE *fp = fopen(file_path.c_str(), "rb");
+            if (fp) {
+                if (fseek(fp, 0, SEEK_END) == 0) {
+                    long sz = ftell(fp);
+                    if (sz > 0 && sz <= 16 * 1024 * 1024 && fseek(fp, 0, SEEK_SET) == 0) {
+                        buf.resize((size_t)sz);
+                        if (fread(&buf[0], 1, (size_t)sz, fp) != (size_t)sz) buf.clear();
+                    }
+                }
+                fclose(fp);
+            }
+        }
+        const std::string &src = buf.empty() ? fallback_str : buf;
+        coax_string cs = { src.data(), (int64_t)src.size() };
+        coax_t_S_Digest dg = S_hash(cs);
+        for (size_t i = 0; i < 8u; i++) {
+            uint32_t w = dg.words.e[i];
+            out32[i * 4u + 0u] = (uint8_t)(w >> 24);
+            out32[i * 4u + 1u] = (uint8_t)(w >> 16);
+            out32[i * 4u + 2u] = (uint8_t)(w >> 8);
+            out32[i * 4u + 3u] = (uint8_t)w;
+        }
+    }
+
+    void init_oaci() {
+        if (!eng) return;
+        uint8_t mmr[32] = {0};
+        std::string idx_p = eng->cli.model_dir + "/model.safetensors.index.json";
+        struct stat st{};
+        if (stat(idx_p.c_str(), &st) != 0) idx_p = eng->cli.model_dir + "/config.json";
+        sha256_file_or_str(idx_p, eng->cli.served_model_name, mmr);
+
+        uint8_t lora_h[32] = {0};
+        const uint8_t *lora_opt = nullptr;
+        if (!eng->lora.path.empty()) {
+            std::string lp = eng->lora.path + "/adapter_config.json";
+            if (stat(lp.c_str(), &st) != 0) lp = eng->lora.path;
+            sha256_file_or_str(lp, eng->lora.path, lora_h);
+            lora_opt = lora_h;
+        }
+        std::lock_guard<std::mutex> lk(oaci_mu);
+        if (psionic_oaci_init_ex(&oaci, 1, 0x0201u, mmr, lora_opt, nullptr, nullptr,
+                                 4096, (int)eng->cfg.max_ctx > 0 ? (int)eng->cfg.max_ctx : 32768) == 0) {
+            char mmr_hex[65];
+            psionic_hex_encode_bytes(mmr, 32u, mmr_hex);
+            fprintf(stderr, "[q4-oaci] Initialized OACI v1 confidential endpoint (suites=0x0201/0x0202/0x0301, SHRINCS+IR7 enabled, model_merkle_root=%.16s...)\n",
+                    mmr_hex);
+        }
+    }
+
     void start(Qwen4TpuEngine *e) {
         eng = e;
         if (!exec_pool) (void)ps_exec_pool_create(2, &exec_pool);
+        init_oaci();
         refresh_hbm_and_supervisor();
         if (eng) prom.prefill_chunk_tokens.store(eng->cfg.prefill_chunk, std::memory_order_relaxed);
         last_serve_mono_ms.store(now_mono_ms(), std::memory_order_relaxed);
@@ -5005,6 +6048,10 @@ struct ServeRuntime {
         q_cv.notify_all();
         if (worker_thr.joinable()) worker_thr.join();
         if (exec_pool) { ps_exec_pool_destroy(exec_pool); exec_pool = nullptr; }
+        {
+            std::lock_guard<std::mutex> lk(oaci_mu);
+            psionic_oaci_destroy(&oaci);
+        }
     }
 
     void enqueue(const std::shared_ptr<InferRequest> &r) {
@@ -5122,6 +6169,8 @@ struct ServeRuntime {
         s.full_tokens.clear();
         s.full_tokens.shrink_to_fit();
         s.mtp_ready = false;
+        s.df_ready = false;
+        s.df_min_valid_pos = 0;
         s.mtp_pos = 0;
         s.mtp_kv_start = 0;
         s.ngram.reset();
@@ -5144,7 +6193,8 @@ struct ServeRuntime {
     }
 
     void activate_decoded_first_token(ActiveSlot &sl, int slot_idx, const std::shared_ptr<InferRequest> &req,
-                                      int plen, int32_t tok1, double pf_sec, int &n_active_inout, bool already_counted) {
+                                      int plen, int32_t tok1, double pf_sec, int &n_active_inout, bool already_counted,
+                                      const int32_t *tids_0 = nullptr, const float *tlogs_0 = nullptr, int K_out = 128) {
         total_prompt_tokens.fetch_add((uint64_t)plen);
         prom.obs_isl((int64_t)plen);
         sl.busy = true;
@@ -5158,6 +6208,8 @@ struct ServeRuntime {
         sl.xml_tail.clear();
         tpu_append_xml_tail(&eng->tok, sl.xml_tail, tok1);
         sl.mtp_ready = (eng->has_mtp && slot_idx >= 0 && slot_idx < eng->spec_slots && req->cached_tokens < plen - 1);
+        sl.df_ready = (eng->has_dflash && slot_idx >= 0 && slot_idx < eng->spec_slots && req->cached_tokens < plen);
+        sl.df_min_valid_pos = req->cached_tokens;
         sl.mtp_pos = (plen > 0) ? (plen - 1) : 0;
         sl.mtp_kv_start = req->cached_tokens;
         sl.pos = plen;
@@ -5193,6 +6245,7 @@ struct ServeRuntime {
         }
         {
             std::lock_guard<std::mutex> lk(req->mu);
+            if (!is_stop && tids_0 && tlogs_0) req->append_ir7_step(tids_0, tlogs_0, K_out);
             req->out_tokens.push_back(tok1);
         }
         req->cv.notify_one();
@@ -5237,9 +6290,9 @@ struct ServeRuntime {
             }
             dec_B = 1; dec_base = (first_dec >= 0) ? first_dec : 0;
             if (cnt_dec > 1) {
-                const int buckets[6] = { 4, 8, 16, 32, 64, 128 };
+                const int buckets[7] = { 4, 8, 16, 32, 64, 128, 256 };
                 bool picked = false;
-                for (int bi = 0; bi < 6; bi++) {
+                for (int bi = 0; bi < 7; bi++) {
                     int cand = buckets[bi];
                     if (cand > BM || !eng->executable_for_batch(cand)) continue;
                     if (last_dec - first_dec + 1 <= cand) {
@@ -5463,6 +6516,8 @@ struct ServeRuntime {
                     sl.ngram.ingest(sl.full_tokens);
                     sl.xml_tail.clear();
                     sl.mtp_ready = false;
+                    sl.df_ready = false;
+                    sl.df_min_valid_pos = plen;
                     sl.mtp_pos = 0;
                     sl.mtp_kv_start = plen;
                     sl.cur_tok = next_req->prompt_ids[0];
@@ -5564,7 +6619,8 @@ struct ServeRuntime {
                 int32_t tok1 = Qwen4TpuEngine::sample_topk(top_ids.data(), top_logits.data(), K,
                                                            next_req->temperature, next_req->top_p,
                                                            next_req->top_k, next_req->rng);
-                activate_decoded_first_token(slots[target_slot], target_slot, next_req, plen, tok1, pf_sec, n_active, false);
+                activate_decoded_first_token(slots[target_slot], target_slot, next_req, plen, tok1, pf_sec, n_active, false,
+                                             top_ids.data(), top_logits.data(), K);
             }
 
             if (n_active == 0) {
@@ -5750,8 +6806,8 @@ struct ServeRuntime {
                     }
                 }
                 if (!picked && cnt_act > 1) {
-                    const int buckets[6] = { 4, 8, 16, 32, 64, 128 };
-                    for (int bi = 0; bi < 6; bi++) {
+                    const int buckets[7] = { 4, 8, 16, 32, 64, 128, 256 };
+                    for (int bi = 0; bi < 7; bi++) {
                         int cand = buckets[bi];
                         if (cand > BM || !eng->executable_for_batch(cand)) continue;
                         if (last_act - first_act + 1 <= cand) {
@@ -5782,8 +6838,8 @@ struct ServeRuntime {
                 for (const auto &sb_pair : sub_batches) {
                     int sB = sb_pair.first;
                     int sBase = sb_pair.second;
-                    int32_t cur_t[128] = {0}, p1_t[128] = {0}, p2_t[128] = {0}, pos_t[128] = {0}, lid_t[128] = {0};
-                    float lsc_t[128];
+                    int32_t cur_t[256] = {0}, p1_t[256] = {0}, p2_t[256] = {0}, pos_t[256] = {0}, lid_t[256] = {0};
+                    float lsc_t[256];
                     bool all_spec_elig = (eng->spec_slots > 0 && total_ready_dec <= eng->spec_slots &&
                                           (sB == 1 || sB == 2 || sB == 4));
                     bool all_mtp_ready = (all_spec_elig && eng->has_mtp && eng->cli.spec_mode != "ngram" &&
@@ -5817,11 +6873,15 @@ struct ServeRuntime {
                         }
                     }
 
-                    /* IE-19: Batch-adaptive speculative decode at B <= 4 (strict K=0 above B=4!) */
+                    /* RC-08 + IE-19: Batch-adaptive speculative decode at B <= 4 (DFlash2 K=7 at B=1; strict K=0 above B=4!) */
                     if (all_spec_elig && n_act_sb > 0) {
+                        const bool dflash_ok = (sB == 1 && total_ready_dec == 1 && eng->has_dflash &&
+                                                sBase < eng->spec_slots && slots[sBase].df_ready &&
+                                                min_ctx_rem >= 8 && eng->executable_for_verify(1, 7) != nullptr &&
+                                                eng->cli.spec_mode != "mtp" && eng->cli.spec_mode != "ngram");
                         const bool allow_host_draft = (eng->cli.spec_mode != "mtp");
-                        const int host_k_want = (sB == 1) ? 3 : 2;
-                        int32_t host_draft[4 * 3] = {0};
+                        const int host_k_want = dflash_ok ? 7 : ((sB == 1) ? 3 : 2);
+                        int32_t host_draft[4 * 7] = {0};
                         bool all_tool = allow_host_draft;
                         bool all_host = allow_host_draft;
                         int min_host_got = host_k_want;
@@ -5829,31 +6889,38 @@ struct ServeRuntime {
                             for (int b = 0; b < sB; b++) {
                                 ActiveSlot &sl = slots[sBase + b];
                                 if (!sl.busy || sl.in_chunk_prefill) continue;
-                                int32_t tmp_d[3] = {0, 0, 0};
+                                int32_t tmp_d[7] = {0};
                                 int got_t = TpuToolScaffoldDrafter::draft_tokens(
                                     &eng->tok, sl.xml_tail, sl.req->tools_json, sl.cur_tok, host_k_want, tmp_d);
                                 if (got_t >= 2) {
-                                    for (int s = 0; s < got_t; s++) host_draft[b * 3 + s] = tmp_d[s];
+                                    for (int s = 0; s < got_t; s++) host_draft[b * 7 + s] = tmp_d[s];
                                     if (got_t < min_host_got) min_host_got = got_t;
                                 } else {
                                     all_tool = false;
                                     int got_n = sl.ngram.draft(sl.full_tokens, sl.cur_tok, host_k_want, tmp_d);
                                     if (got_n >= 2) {
-                                        for (int s = 0; s < got_n; s++) host_draft[b * 3 + s] = tmp_d[s];
+                                        for (int s = 0; s < got_n; s++) host_draft[b * 7 + s] = tmp_d[s];
                                         if (got_n < min_host_got) min_host_got = got_n;
                                     } else {
                                         all_host = false;
+                                        min_host_got = 0;
                                     }
                                 }
                             }
+                        } else {
+                            min_host_got = 0;
                         }
                         if (!all_host) all_tool = false;
 
-                        coax_t_TpuSpecDecision sdec = tpu_q4_select_spec_mode(
+                        coax_t_TpuSpecDecision sdec = tpu_q4_select_spec_mode_v2(
                             total_ready_dec, spec_ema_milli,
-                            (all_host && !all_tool), all_tool);
+                            (all_host && !all_tool), all_tool,
+                            dflash_ok, all_host ? min_host_got : 0);
                         int k_use = (int)sdec.k_draft;
-                        if (sdec.source == COAX_TpuSpecSource_mtp) {
+                        if (sdec.source == COAX_TpuSpecSource_dflash2) {
+                            if (!dflash_ok) k_use = 0;
+                            else k_use = 7;
+                        } else if (sdec.source == COAX_TpuSpecSource_mtp) {
                             if (!all_mtp_ready) k_use = 0;
                             else {
                                 if (k_use > eng->cli.spec_k) k_use = eng->cli.spec_k;
@@ -5863,13 +6930,18 @@ struct ServeRuntime {
                         } else if (sdec.source == COAX_TpuSpecSource_ngram || sdec.source == COAX_TpuSpecSource_tool_scaffold) {
                             if (k_use > min_host_got) k_use = min_host_got;
                             if (k_use > min_ctx_rem - 1) k_use = min_ctx_rem - 1;
+                            if (k_use > 3 && k_use < 7) k_use = 3;
                         } else {
                             k_use = 0;
                         }
                         if (k_use >= 2 && eng->executable_for_verify(sB, k_use) != nullptr) {
-                            int32_t draft_toks[4 * 3] = {0};
+                            int32_t draft_toks[4 * 7] = {0};
                             bool draft_ok = true;
-                            if (sdec.source == COAX_TpuSpecSource_mtp) {
+                            if (sdec.source == COAX_TpuSpecSource_dflash2) {
+                                int seed_cnt = (all_host && min_host_got > 0 && min_host_got < 7) ? min_host_got : 0;
+                                draft_ok = eng->dflash_draft_b1(sBase, cur_t[0], pos_t[0], slots[sBase].df_min_valid_pos,
+                                                                host_draft, seed_cnt, draft_toks);
+                            } else if (sdec.source == COAX_TpuSpecSource_mtp) {
                                 int32_t mp_t[4] = {0}, mks_t[4] = {0};
                                 for (int b = 0; b < sB; b++) {
                                     const ActiveSlot &sl = slots[sBase + b];
@@ -5881,7 +6953,7 @@ struct ServeRuntime {
                                 draft_ok = eng->mtp_draft_batch(sB, sBase, k_use, cur_t, mp_t, mks_t, draft_toks);
                             } else {
                                 for (int b = 0; b < sB; b++) {
-                                    for (int s = 0; s < k_use; s++) draft_toks[b * k_use + s] = host_draft[b * 3 + s];
+                                    for (int s = 0; s < k_use; s++) draft_toks[b * k_use + s] = host_draft[b * 7 + s];
                                 }
                             }
 
@@ -5899,7 +6971,7 @@ struct ServeRuntime {
                                     bool cancelled = false;
                                     int commit_idx = 0;
                                     int n_emit = 0;
-                                    int32_t emit_toks[4] = {0, 0, 0, 0};
+                                    int32_t emit_toks[8] = {0};
                                     bool hit_stop = false;
                                     bool hit_len = false;
                                     bool hit_exec = false;
@@ -5926,7 +6998,7 @@ struct ServeRuntime {
                                         K, sl.req->temperature, sl.req->top_p, sl.req->top_k, sl.req->rng,
                                         raw_acc, bonus_tok);
 
-                                    int32_t cand[4];
+                                    int32_t cand[8] = {0};
                                     for (int i = 0; i < raw_acc; i++) cand[i] = draft_toks[b * k_use + i];
                                     cand[raw_acc] = bonus_tok;
 
@@ -5988,8 +7060,8 @@ struct ServeRuntime {
                                     }
 
                                     int rem_max_toks = std::max(1, sl.req->max_tokens - sl.gen_count);
-                                    coax_t_TpuSpecCommitPlan plan = tpu_q4_spec_commit_plan(
-                                        sl.pos, eng->cfg.max_ctx, rem_max_toks, k_use, raw_acc, forced_stop);
+                                    coax_t_TpuSpecCommitPlan plan = tpu_q4_spec_commit_plan_v2(
+                                        sl.pos, eng->cfg.max_ctx, rem_max_toks, k_use, (k_use > 3) ? 7 : 3, raw_acc, forced_stop);
                                     int ci = (int)plan.state_commit_idx;
                                     if (ci < 0) ci = 0;
                                     if (ci > k_use) ci = k_use;
@@ -5997,11 +7069,11 @@ struct ServeRuntime {
                                     if (ci != auto_ci[b]) need_rollback = true;
                                     outcomes[b].commit_idx = ci;
                                     outcomes[b].n_emit = (int)plan.committed_tokens;
-                                    for (int i = 0; i < outcomes[b].n_emit && i < 4; i++) outcomes[b].emit_toks[i] = cand[i];
+                                    for (int i = 0; i < outcomes[b].n_emit && i < 8; i++) outcomes[b].emit_toks[i] = cand[i];
 
                                     prom.spec_drafted_total.fetch_add(k_use, std::memory_order_relaxed);
                                     prom.spec_accepted_total.fetch_add((int64_t)plan.accepted_drafts, std::memory_order_relaxed);
-                                    if (sdec.source == COAX_TpuSpecSource_mtp) prom.spec_rounds_mtp.fetch_add(1, std::memory_order_relaxed);
+                                    if (sdec.source == COAX_TpuSpecSource_mtp || sdec.source == COAX_TpuSpecSource_dflash2) prom.spec_rounds_mtp.fetch_add(1, std::memory_order_relaxed);
                                     else if (sdec.source == COAX_TpuSpecSource_tool_scaffold) prom.spec_rounds_tool.fetch_add(1, std::memory_order_relaxed);
                                     else prom.spec_rounds_ngram.fetch_add(1, std::memory_order_relaxed);
                                     spec_ema_milli = (int)tpu_q4_spec_ema_update_milli(spec_ema_milli, plan.accepted_drafts, k_use);
@@ -6020,6 +7092,14 @@ struct ServeRuntime {
 
                                     int old_pos = sl.pos;
                                     int n_em = outcomes[b].n_emit;
+                                    if (eng->has_dflash && (sBase + b) < eng->spec_slots) {
+                                        if (sB == 1 && k_use == 7) {
+                                            (void)eng->commit_last_ver_dflash_kv(sBase, old_pos, n_em);
+                                            sl.df_ready = true;
+                                        } else {
+                                            sl.df_min_valid_pos = old_pos + n_em;
+                                        }
+                                    }
                                     /* Tokens processed by TPU in this verify step: old cur_tok, emit[0..n_em-2] */
                                     sl.full_tokens.push_back(sl.cur_tok);
                                     for (int i = 0; i + 1 < n_em; i++) sl.full_tokens.push_back(outcomes[b].emit_toks[i]);
@@ -6031,7 +7111,7 @@ struct ServeRuntime {
                                     }
                                     sl.req->last_tok_sec = t_after;
 
-                                    int32_t seq_adv[8] = {0};
+                                    int32_t seq_adv[12] = {0};
                                     seq_adv[0] = sl.prev2;
                                     seq_adv[1] = sl.prev1;
                                     seq_adv[2] = sl.cur_tok;
@@ -6043,7 +7123,7 @@ struct ServeRuntime {
                                     sl.gen_count += n_em;
                                     sl.mtp_pos = sl.pos - 1;
                                     if (sdec.source != COAX_TpuSpecSource_mtp) {
-                                        /* MTP KV wasn't updated during N-gram/tool round: advance kv_start so MTP never reads gaps */
+                                        /* MTP KV wasn't updated during DFlash2/N-gram/tool round: advance kv_start so MTP never reads gaps */
                                         sl.mtp_kv_start = sl.mtp_pos;
                                     }
                                     if (eng->has_mtp && (sBase + b) < eng->spec_slots) sl.mtp_ready = true;
@@ -6055,11 +7135,18 @@ struct ServeRuntime {
                                             sBase + b, sl.req->cache_salt, sl.req->lora_id, sl.req->lora_scale_milli,
                                             sl.full_tokens.data(), sl.pos, now_mono_ms(), &prom);
                                     }
-                                    (void)old_pos;
 
                                     {
                                         std::lock_guard<std::mutex> lk(sl.req->mu);
-                                        for (int i = 0; i < n_em; i++) sl.req->out_tokens.push_back(outcomes[b].emit_toks[i]);
+                                        for (int i = 0; i < n_em; i++) {
+                                            int32_t etk = outcomes[b].emit_toks[i];
+                                            if (qwen4_tokenizer_is_stop(&eng->tok, etk) == 0) {
+                                                sl.req->append_ir7_step(
+                                                    top_ids.data() + ((size_t)b * T_ver + (size_t)i) * K,
+                                                    top_logits.data() + ((size_t)b * T_ver + (size_t)i) * K, K);
+                                            }
+                                            sl.req->out_tokens.push_back(etk);
+                                        }
                                     }
                                     sl.req->cv.notify_one();
 
@@ -6203,6 +7290,10 @@ struct ServeRuntime {
                         sl.mtp_pos = sl.pos - 1;
                         sl.mtp_kv_start = sl.mtp_pos;
                         sl.mtp_ready = false; /* regular decode does not update st_h_nextn */
+                        if (eng->has_dflash && (sBase + b) < eng->spec_slots) {
+                            if (sB == 1) sl.df_ready = true;
+                            else sl.df_min_valid_pos = sl.pos;
+                        }
                         tpu_append_xml_tail(&eng->tok, sl.xml_tail, next_tok);
 
                         /* Snapshot B: save exact 64-token aligned multi-turn state into G1 when B <= 4
@@ -6221,6 +7312,11 @@ struct ServeRuntime {
                         }
                         {
                             std::lock_guard<std::mutex> lk(sl.req->mu);
+                            if (!is_stop) {
+                                sl.req->append_ir7_step(
+                                    top_ids.data() + (size_t)b * K,
+                                    top_logits.data() + (size_t)b * K, K);
+                            }
                             sl.req->out_tokens.push_back(next_tok);
                         }
                         sl.req->cv.notify_one();
@@ -6292,7 +7388,8 @@ struct ServeRuntime {
                             std::shared_ptr<InferRequest> r_done = psl.req;
                             int plen_done = psl.prompt_limit;
                             double pf_tot = psl.step_pf_accum_sec;
-                            activate_decoded_first_token(psl, chunk_pf_slot, r_done, plen_done, tok1, pf_tot, n_active, true);
+                            activate_decoded_first_token(psl, chunk_pf_slot, r_done, plen_done, tok1, pf_tot, n_active, true,
+                                                         top_ids.data(), top_logits.data(), K);
                             break;
                         }
                     }
@@ -6560,6 +7657,668 @@ static void send_http_json(int fd, int code, const char *status, const std::stri
     send_all(fd, json.data(), json.size());
 }
 
+static int tpu_oaci_parse_cache_policy(const std::string &s) {
+    if (s.empty()) return 1;
+    if (s == "none") return 0;
+    if (s == "memory_only") return 1;
+    if (s == "encrypted_l3") return 2;
+    return -1;
+}
+
+static int tpu_oaci_parse_isolation(const std::string &s) {
+    if (s.empty() || s == "standard") return 0;
+    if (s == "single_tenant_batch") return 1;
+    return -1;
+}
+
+static void tpu_oaci_sha256_raw(const uint8_t *data, size_t len, uint8_t out32[32]) {
+    coax_string cs = { (const char *)(data ? (const char *)data : ""), (int64_t)len };
+    coax_t_S_Digest dg = S_hash(cs);
+    for (size_t i = 0; i < 8u; i++) {
+        uint32_t w = dg.words.e[i];
+        out32[i * 4u + 0u] = (uint8_t)(w >> 24);
+        out32[i * 4u + 1u] = (uint8_t)(w >> 16);
+        out32[i * 4u + 2u] = (uint8_t)(w >> 8);
+        out32[i * 4u + 3u] = (uint8_t)w;
+    }
+}
+
+static size_t tpu_utf8_safe_chunk_len(const char *s, size_t rem, size_t max_chunk) {
+    if (rem <= max_chunk) return rem;
+    size_t n = max_chunk;
+    while (n > 0 && (((unsigned char)s[n] & 0xC0u) == 0x80u) && (max_chunk - n) < 4u) n--;
+    return (n > 0) ? n : max_chunk;
+}
+
+static void send_tpu_oaci_refusal(int fd, int code, const char *code_str, const char *reason_str) {
+    const char *st = (code == 503) ? "Service Unavailable" : ((code == 409) ? "Conflict" : ((code == 200) ? "OK" : "Bad Request"));
+    std::string c = code_str ? code_str : "bad_envelope";
+    std::string r = reason_str ? reason_str : "rejected";
+    send_http_json(fd, code, st,
+        "{\"v\":\"openagents.oaci.v1\",\"blind_refusal\":{\"code\":\"" +
+        json_escape(c.data(), c.size()) + "\",\"reason\":\"" +
+        json_escape(r.data(), r.size()) + "\"}}");
+}
+
+static void handle_tpu_oaci_keys(int cfd, ServeRuntime *rt) {
+    std::lock_guard<std::mutex> lk(rt->oaci_mu);
+    if (!rt->oaci.initialized) {
+        send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"OACI confidential inference not initialized\"}");
+        return;
+    }
+    uint16_t suite_id = rt->oaci.default_suite_id ? rt->oaci.default_suite_id : 0x0201u;
+    const uint8_t *act_pk = (suite_id == 0x0301u) ? rt->oaci.kem_ortho_pub
+                          : ((suite_id == 0x0202u) ? rt->oaci.kem1024_pub : rt->oaci.kem_pub);
+    size_t act_pk_len = (suite_id == 0x0301u) ? sizeof(rt->oaci.kem_ortho_pub)
+                      : ((suite_id == 0x0202u) ? sizeof(rt->oaci.kem1024_pub) : sizeof(rt->oaci.kem_pub));
+    std::vector<char> kem_b64(12288, 0), ortho_b64(12288, 0), bsig_b64(6144, 0);
+    char kem768_b64[1800] = {0}, kem1024_b64[2400] = {0}, hw_b64[128] = {0}, sh_b64[64] = {0}, sig_b64[128] = {0};
+    char ep_hex[65], rel_hex[65], mmr_hex[65], lora_hex[65];
+
+    psionic_b64_encode_buf(act_pk, act_pk_len, kem_b64.data(), kem_b64.size());
+    psionic_b64_encode_buf(rt->oaci.kem_ortho_pub, sizeof(rt->oaci.kem_ortho_pub), ortho_b64.data(), ortho_b64.size());
+    psionic_b64_encode_buf(rt->oaci.kem1024_pub, sizeof(rt->oaci.kem1024_pub), kem1024_b64, sizeof(kem1024_b64));
+    psionic_b64_encode_buf(rt->oaci.kem_pub, sizeof(rt->oaci.kem_pub), kem768_b64, sizeof(kem768_b64));
+    psionic_b64_encode_buf(rt->oaci.hw_psk_pk, sizeof(rt->oaci.hw_psk_pk), hw_b64, sizeof(hw_b64));
+    psionic_b64_encode_buf(rt->oaci.shrincs_pk, sizeof(rt->oaci.shrincs_pk), sh_b64, sizeof(sh_b64));
+    psionic_b64_encode_buf(rt->oaci.sig_pk, sizeof(rt->oaci.sig_pk), sig_b64, sizeof(sig_b64));
+    if (rt->oaci.binding_sig_len > 0) {
+        psionic_b64_encode_buf(rt->oaci.binding_sig, rt->oaci.binding_sig_len, bsig_b64.data(), bsig_b64.size());
+    }
+    psionic_hex_encode_bytes(rt->oaci.endpoint_id_pk, 32u, ep_hex);
+    psionic_hex_encode_bytes(rt->oaci.release_event_id, 32u, rel_hex);
+    psionic_hex_encode_bytes(rt->oaci.cfg.loaded_model_merkle_root.e, 32u, mmr_hex);
+    psionic_hex_encode_bytes(rt->oaci.cfg.loaded_lora_sha256.e, 32u, lora_hex);
+    coax_string tn = oaci_tier_name(rt->oaci.cfg.local_at_level);
+
+    std::string j = "{\"v\":\"openagents.oaci.v1\",\"suite_id\":" + std::to_string((unsigned)suite_id) +
+        ",\"at_level\":\"" + std::string(tn.data, (size_t)tn.count) + "\"" +
+        ",\"oa3e_kem_pk_b64\":\"" + kem_b64.data() + "\"" +
+        ",\"oa3e_kem768_pk_b64\":\"" + kem768_b64 + "\"" +
+        ",\"oa3e_kem1024_pk_b64\":\"" + kem1024_b64 + "\"" +
+        ",\"oa3e_ortho_pk_b64\":\"" + ortho_b64.data() + "\"" +
+        ",\"hw_psk_pk_b64\":\"" + hw_b64 + "\"" +
+        ",\"endpoint_id_pk\":\"" + ep_hex + "\"" +
+        ",\"release_event_id\":\"" + rel_hex + "\"" +
+        ",\"model_merkle_root\":\"" + mmr_hex + "\"" +
+        ",\"manifest_root\":null,\"lora_sha256\":" +
+        (rt->oaci.cfg.has_loaded_lora ? ("\"" + std::string(lora_hex) + "\"") : "null") +
+        ",\"lora_manifest_root\":null" +
+        ",\"receipt_verifier_keys\":{\"shrincs_pk_b64\":\"" + sh_b64 + "\",\"p256_pk_b64\":\"" + sig_b64 + "\"}" +
+        ",\"receipt_sig_pk_b64\":\"" + sig_b64 + "\"" +
+        ",\"binding_sig_alg\":2,\"binding_signature_b64\":\"" + bsig_b64.data() + "\"}";
+    send_http_json(cfd, 200, "OK", j);
+}
+
+static void handle_tpu_oaci_infer(int cfd, ServeRuntime *rt, const std::string &raw_hdrs,
+                                  const std::string &body, bool force_completions, uint64_t rseq) {
+    if (!rt->oaci.initialized) {
+        send_tpu_oaci_refusal(cfd, 503, "posture_insufficient", "OACI endpoint not initialized");
+        return;
+    }
+    std::string aad_obj;
+    if (!json_find_top_field(body, "routing_aad", aad_obj) || aad_obj.empty() || aad_obj[0] != '{') {
+        send_tpu_oaci_refusal(cfd, 400, "bad_envelope", "missing routing_aad object");
+        return;
+    }
+    std::vector<uint8_t> aad_bytes;
+    std::string aad_jcs_v, aad_raw_v;
+    if (json_find_top_field(body, "routing_aad_jcs", aad_jcs_v)) {
+        std::string s = unquote_json_str(aad_jcs_v);
+        aad_bytes.assign(s.begin(), s.end());
+    } else if (json_find_top_field(body, "routing_aad_raw_b64", aad_raw_v)) {
+        std::string b64 = unquote_json_str(aad_raw_v);
+        aad_bytes.resize(b64.size() + 4u);
+        size_t dl = 0;
+        if (psionic_b64_decode_buf(b64.data(), b64.size(), aad_bytes.data(), aad_bytes.size(), &dl) != 0) {
+            send_tpu_oaci_refusal(cfd, 400, "bad_envelope", "invalid routing_aad_raw_b64");
+            return;
+        }
+        aad_bytes.resize(dl);
+    } else {
+        aad_bytes.assign(aad_obj.begin(), aad_obj.end());
+    }
+
+    bool is_layout_a = false;
+    std::string env_v;
+    if (json_find_top_field(body, "oa3e_envelope_b64", env_v) && env_v != "null") {
+        is_layout_a = true;
+    } else if (!json_find_top_field(body, "oa3e_box_b64", env_v) || env_v == "null") {
+        send_tpu_oaci_refusal(cfd, 400, "bad_envelope", "missing oa3e_envelope_b64 / oa3e_box_b64");
+        return;
+    }
+    std::string box_b64 = unquote_json_str(env_v);
+    if (box_b64.empty()) {
+        send_tpu_oaci_refusal(cfd, 400, "bad_envelope", "empty envelope");
+        return;
+    }
+    if (box_b64.size() > 2u * 1024u * 1024u) {
+        send_tpu_oaci_refusal(cfd, 400, "bound_exceeded", "envelope exceeds max limit");
+        return;
+    }
+    std::vector<uint8_t> box_bytes(box_b64.size() + 4u, 0);
+    size_t box_len = 0;
+    if (psionic_b64_decode_buf(box_b64.data(), box_b64.size(), box_bytes.data(), box_bytes.size(), &box_len) != 0) {
+        send_tpu_oaci_refusal(cfd, 400, "bad_envelope", "invalid base64 envelope");
+        return;
+    }
+    box_bytes.resize(box_len);
+
+    std::string accept_hdr;
+    bool accept_sse = tpu_extract_http_header(raw_hdrs, "Accept", accept_hdr) &&
+                      (accept_hdr.find("text/event-stream") != std::string::npos);
+    bool use_sse = accept_sse || is_layout_a;
+
+    coax_t_OaciRoutingMeta meta{};
+    std::string v;
+    if (json_find_top_field(aad_obj, "v", v) && unquote_json_str(v) == "openagents.oaci.v1") meta.version_ok = 1;
+    if (json_find_top_field(aad_obj, "request_id", v)) {
+        std::string rid = unquote_json_str(v);
+        if (!rid.empty() && rid.size() <= 64u) {
+            meta.request_id_len = (int64_t)rid.size();
+            memcpy(meta.request_id.e, rid.data(), rid.size());
+        }
+    }
+    if (json_find_top_field(aad_obj, "min_tier", v)) {
+        std::string mt = unquote_json_str(v);
+        coax_string cs = { mt.data(), (int64_t)mt.size() };
+        meta.min_tier = oaci_parse_tier(cs);
+    }
+    bool mmr_ok = false, lora_ok = true, aad_hex_ok = true;
+    if (json_find_top_field(aad_obj, "model_merkle_root", v)) {
+        std::string mh = unquote_json_str(v);
+        if (psionic_hex_decode_exact(mh.c_str(), meta.model_merkle_root.e, 32u) == 0) mmr_ok = true;
+    }
+    if (json_find_top_field(aad_obj, "lora_sha256", v) && v != "null") {
+        std::string lh = unquote_json_str(v);
+        if (!lh.empty()) {
+            meta.has_lora = 1;
+            if (psionic_hex_decode_exact(lh.c_str(), meta.lora_sha256.e, 32u) != 0) lora_ok = false;
+        }
+    }
+    if (json_find_top_field(aad_obj, "max_tokens", v)) meta.max_tokens = strtoll(v.c_str(), nullptr, 10);
+    if (json_find_top_field(aad_obj, "prompt_token_bound", v)) meta.prompt_token_bound = strtoll(v.c_str(), nullptr, 10);
+    std::string tr_obj;
+    if (json_find_top_field(aad_obj, "traits", tr_obj) && !tr_obj.empty() && tr_obj[0] == '{') {
+        if (json_find_top_field(tr_obj, "tools", v)) meta.trait_tools = (v == "true") ? 1 : 0;
+        if (json_find_top_field(tr_obj, "vision", v)) meta.trait_vision = (v == "true") ? 1 : 0;
+        if (json_find_top_field(tr_obj, "reasoning", v)) meta.trait_reasoning = (v == "true") ? 1 : 0;
+    }
+    meta.cache_policy = json_find_top_field(aad_obj, "cache_policy", v) ? tpu_oaci_parse_cache_policy(unquote_json_str(v)) : 1;
+    meta.isolation = json_find_top_field(aad_obj, "isolation", v) ? tpu_oaci_parse_isolation(unquote_json_str(v)) : 0;
+    meta.pad_bucket_bytes = json_find_top_field(aad_obj, "pad_bucket_bytes", v) ? strtoll(v.c_str(), nullptr, 10) : 256;
+    meta.zdr_required = json_find_top_field(aad_obj, "zdr_required", v) ? ((v == "false") ? 0 : 1) : 1;
+    if (json_find_top_field(aad_obj, "issued_at_ms", v)) meta.issued_at_ms = strtoll(v.c_str(), nullptr, 10);
+    if (json_find_top_field(aad_obj, "expires_at_ms", v)) meta.expires_at_ms = strtoll(v.c_str(), nullptr, 10);
+    std::string cp_obj;
+    if (json_find_top_field(aad_obj, "crypto_policy", cp_obj) && !cp_obj.empty() && cp_obj[0] == '{') {
+        if (json_find_top_field(cp_obj, "require_orthogonal_pq", v)) meta.crypto_policy.require_orthogonal_pq = (v == "true") ? 1 : 0;
+        if (json_find_top_field(cp_obj, "banned_family_mask", v)) meta.crypto_policy.banned_family_mask = (uint32_t)strtoull(v.c_str(), nullptr, 10);
+        if (json_find_top_field(cp_obj, "require_pq_receipt", v)) meta.crypto_policy.require_pq_receipt = (v == "true") ? 1 : 0;
+    }
+    if (json_find_top_field(body, "routing_aad_sha256", v) && v != "null") {
+        std::string dh = unquote_json_str(v);
+        if (psionic_hex_decode_exact(dh.c_str(), meta.declared_aad_sha256.e, 32u) != 0) aad_hex_ok = false;
+    } else {
+        tpu_oaci_sha256_raw(aad_bytes.data(), aad_bytes.size(), meta.declared_aad_sha256.e);
+    }
+    meta.schema_ok = (mmr_ok && lora_ok && aad_hex_ok) ? 1 : 0;
+
+    struct timespec ts_wall{};
+    clock_gettime(CLOCK_REALTIME, &ts_wall);
+    int64_t req_now_ms = (int64_t)ts_wall.tv_sec * 1000LL + (int64_t)(ts_wall.tv_nsec / 1000000L);
+
+    coax_t_OaciAdmitResult admit{};
+    {
+        std::lock_guard<std::mutex> lk(rt->oaci_mu);
+        coax_v_t_OaciReplayCache c_rc = { &rt->oaci.replay, 1 };
+        coax_rv_u8 c_box = { box_bytes.data(), (int64_t)box_bytes.size() };
+        coax_rv_u8 c_aad = { aad_bytes.data(), (int64_t)aad_bytes.size() };
+        admit = oaci_admit_pre_decrypt(rt->oaci.cfg, meta, c_rc, req_now_ms, c_box, c_aad);
+    }
+    if (admit.status != 0) {
+        coax_string cn = oaci_status_code_name(admit.status);
+        std::string cname(cn.data, (size_t)cn.count);
+        send_tpu_oaci_refusal(cfd, (int)admit.http_status, cname.c_str(), cname.c_str());
+        return;
+    }
+
+    size_t plain_cap = std::max<size_t>(box_bytes.size(), 4096u);
+    std::vector<uint8_t> plain_arena(plain_cap + 1u, 0);
+    coax_t_OaciSessionKeys sess_keys{};
+    coax_v_u8 c_pl = { plain_arena.data(), (int64_t)plain_cap };
+    coax_v_t_OaciSessionKeys c_sk = { &sess_keys, 1 };
+    uint16_t box_suite = admit.suite_id;
+    bool has_hw = (admit.flags & 0x0004u) != 0;
+    int64_t plain_len = -1;
+    {
+        std::lock_guard<std::mutex> lk(rt->oaci_mu);
+        coax_rv_u8 c_hw_sk = { has_hw ? rt->oaci.hw_psk_sk : nullptr, has_hw ? 32 : 0 };
+        coax_rv_u8 c_oob = { nullptr, 0 };
+        coax_rv_u8 c_aad = { aad_bytes.data(), (int64_t)aad_bytes.size() };
+        coax_rv_u8 c_box = { box_bytes.data(), (int64_t)box_bytes.size() };
+        if (is_layout_a) {
+            const uint8_t *rx_sk = (box_suite == 0x0301u) ? rt->oaci.kem_ortho_sk
+                                 : ((box_suite == 0x0202u) ? rt->oaci.kem1024_dk : rt->oaci.kem_dk);
+            int64_t rx_len = (box_suite == 0x0301u) ? 128 : ((box_suite == 0x0202u) ? 3200 : 2432);
+            coax_rv_u8 c_rx = { rx_sk, rx_len };
+            coax_v_u8 c_aad_m = { aad_bytes.data(), (int64_t)aad_bytes.size() };
+            coax_v_u8 c_env_m = { box_bytes.data(), (int64_t)box_bytes.size() };
+            plain_len = oaci_open_envelope(c_rx, c_hw_sk, c_oob, c_aad_m, c_env_m, c_pl, c_sk);
+        } else if (box_suite == 0x0301u) {
+            coax_rv_u8 c_osk = { rt->oaci.kem_ortho_sk, 128 };
+            plain_len = oaci_open_request_ortho_xmh(c_osk, c_hw_sk, c_oob, c_aad, c_box, c_pl, c_sk);
+        } else if (box_suite == 0x0202u) {
+            coax_rv_u8 c_dk10 = { rt->oaci.kem1024_dk, 3200 };
+            plain_len = oaci_open_request_1024(c_dk10, c_hw_sk, c_oob, c_aad, c_box, c_pl, c_sk);
+        } else {
+            coax_rv_u8 c_dk = { rt->oaci.kem_dk, 2432 };
+            plain_len = oaci_open_request_tier1(c_dk, c_aad, c_box, c_pl, c_sk);
+        }
+    }
+    if (plain_len < 0 || !sess_keys.ok) {
+        psionic_secure_zero(plain_arena.data(), plain_arena.size());
+        psionic_secure_zero(&sess_keys, sizeof(sess_keys));
+        send_tpu_oaci_refusal(cfd, 400, "seal_unopenable", "seal_unopenable");
+        return;
+    }
+
+    std::string pbody((const char *)plain_arena.data(), (size_t)plain_len);
+    coax_t_OaciInnerBind inner{};
+    std::string bind_obj;
+    bool bind_ok = false;
+    if (json_find_top_field(pbody, "_oaci_bind", bind_obj) && !bind_obj.empty() && bind_obj[0] == '{') {
+        bind_ok = true;
+        if (json_find_top_field(bind_obj, "request_id", v)) {
+            std::string bid = unquote_json_str(v);
+            if (!bid.empty() && bid.size() <= 64u) {
+                inner.request_id_len = (int64_t)bid.size();
+                memcpy(inner.request_id.e, bid.data(), bid.size());
+            } else bind_ok = false;
+        } else bind_ok = false;
+        if (json_find_top_field(bind_obj, "model_merkle_root", v)) {
+            std::string bm = unquote_json_str(v);
+            if (psionic_hex_decode_exact(bm.c_str(), inner.model_merkle_root.e, 32u) != 0) bind_ok = false;
+        } else bind_ok = false;
+        if (json_find_top_field(bind_obj, "lora_sha256", v) && v != "null") {
+            std::string bl = unquote_json_str(v);
+            if (!bl.empty()) {
+                inner.has_lora = 1;
+                if (psionic_hex_decode_exact(bl.c_str(), inner.lora_sha256.e, 32u) != 0) bind_ok = false;
+            }
+        }
+        inner.bind_max_tokens = json_find_top_field(bind_obj, "max_tokens", v) ? strtoll(v.c_str(), nullptr, 10) : -1;
+        inner.bind_cache_policy = json_find_top_field(bind_obj, "cache_policy", v) ? tpu_oaci_parse_cache_policy(unquote_json_str(v)) : 1;
+    }
+
+    inner.body_max_tokens = meta.max_tokens;
+    if (json_find_top_field(pbody, "max_tokens", v)) inner.body_max_tokens = strtoll(v.c_str(), nullptr, 10);
+    else if (json_find_top_field(pbody, "max_completion_tokens", v)) inner.body_max_tokens = strtoll(v.c_str(), nullptr, 10);
+
+    std::string tools_json;
+    if (json_find_top_field(pbody, "tools", tools_json) && tools_json.size() > 2 && tools_json[0] == '[') {
+        inner.inner_has_tools = 1;
+    } else {
+        tools_json.clear();
+    }
+    if (json_find_top_field(pbody, "has_vision", v) && v == "true") inner.inner_has_vision = 1;
+
+    double req_temp = json_find_top_field(pbody, "temperature", v) ? strtod(v.c_str(), nullptr) : 0.0;
+    double req_top_p = json_find_top_field(pbody, "top_p", v) ? strtod(v.c_str(), nullptr) : 1.0;
+    int req_top_k = json_find_top_field(pbody, "top_k", v) ? atoi(v.c_str()) : 0;
+
+    std::vector<int32_t> prompt_ids;
+    bool is_comp = force_completions;
+    int eff_code = QWEN4_EFFORT_LOW;
+    bool tok_ok = false;
+    std::string msgs_json, raw_prompt_v;
+    if (!force_completions && json_find_top_field(pbody, "messages", msgs_json) && !msgs_json.empty()) {
+        Qwen4ChatOptions copts = qwen4_chat_options_default();
+        std::string effort_str;
+        if (json_find_top_field(pbody, "enable_thinking", v)) {
+            copts.enable_thinking = (v == "true") ? QWEN4_TRI_TRUE : ((v == "false") ? QWEN4_TRI_FALSE : QWEN4_TRI_NONE);
+        } else {
+            copts.enable_thinking = QWEN4_TRI_FALSE;
+        }
+        if (json_find_top_field(pbody, "reasoning_effort", v)) {
+            effort_str = unquote_json_str(v);
+            copts.reasoning_effort = effort_str.c_str();
+        }
+        int32_t *ids_raw = nullptr;
+        size_t ids_len = 0;
+        char terr[256] = {0};
+        if (qwen4_encode_chat_tokens(&rt->eng->tok, msgs_json.data(), msgs_json.size(),
+                tools_json.empty() ? nullptr : tools_json.data(), tools_json.size(),
+                &copts, &ids_raw, nullptr, &ids_len, &eff_code, terr, sizeof(terr)) == QWEN4_OK && ids_raw && ids_len > 0) {
+            prompt_ids.assign(ids_raw, ids_raw + ids_len);
+            psionic_secure_zero(ids_raw, ids_len * sizeof(int32_t));
+            free(ids_raw);
+            tok_ok = true;
+        } else if (ids_raw) {
+            free(ids_raw);
+        }
+    } else if (json_find_top_field(pbody, "prompt", raw_prompt_v)) {
+        is_comp = true;
+        std::string pstr = unquote_json_str(raw_prompt_v);
+        int32_t *ids_raw = nullptr;
+        size_t ids_len = 0;
+        if (pstr.empty()) {
+            prompt_ids.push_back(QWEN4_TOK_ENDOFTEXT);
+            tok_ok = true;
+        } else if (qwen4_tokenize_segment_alloc(&rt->eng->tok, pstr.data(), pstr.size(), 1, &ids_raw, &ids_len) == QWEN4_OK && ids_raw && ids_len > 0) {
+            prompt_ids.assign(ids_raw, ids_raw + ids_len);
+            psionic_secure_zero(ids_raw, ids_len * sizeof(int32_t));
+            free(ids_raw);
+            tok_ok = true;
+        } else if (ids_raw) {
+            free(ids_raw);
+        }
+        if (!pstr.empty()) psionic_secure_zero(&pstr[0], pstr.size());
+    }
+    if (!msgs_json.empty()) psionic_secure_zero(&msgs_json[0], msgs_json.size());
+    if (!pbody.empty()) psionic_secure_zero(&pbody[0], pbody.size());
+    psionic_secure_zero(plain_arena.data(), plain_arena.size());
+
+    inner.parse_ok = (bind_ok && tok_ok && (int)prompt_ids.size() < (int)rt->eng->cfg.max_ctx - 2) ? 1 : 0;
+    inner.actual_prompt_tokens = tok_ok ? (int64_t)prompt_ids.size() : 0;
+
+    coax_t_OaciPostResult post = oaci_admit_post_decrypt(meta, inner);
+    if (post.status != 0) {
+        if (!prompt_ids.empty()) psionic_secure_zero(prompt_ids.data(), prompt_ids.size() * sizeof(int32_t));
+        psionic_secure_zero(&sess_keys, sizeof(sess_keys));
+        send_tpu_oaci_refusal(cfd, 400, "content_unsupported", "content_unsupported");
+        return;
+    }
+
+    int gen_cap = (int)post.generation_cap;
+    int max_lim = std::min<int>(4096, (int)rt->eng->cfg.max_ctx - (int)prompt_ids.size() - 1);
+    if (gen_cap > max_lim) gen_cap = max_lim;
+    if (gen_cap < 1) gen_cap = 1;
+
+    auto req = std::make_shared<InferRequest>();
+    req->req_id = std::string((const char *)meta.request_id.e, (size_t)meta.request_id_len);
+    req->prompt_ids = prompt_ids;
+    req->cache_salt = "oaci-zdr-" + std::to_string(rseq) + "-" + req->req_id;
+    req->max_tokens = gen_cap;
+    req->think_budget = 0;
+    req->temperature = req_temp;
+    req->top_p = req_top_p;
+    req->top_k = req_top_k;
+    req->parse_mode = qwen4_parse_mode_for_effort(eff_code) | (tools_json.empty() ? QWEN4_PARSE_NO_TOOLS : 0);
+    req->tools_json = tools_json;
+    req->collect_ir7 = true;
+    req->submit_sec = now_sec();
+    req->rng ^= rseq * 0xbf58476d1ce4e5b9ULL;
+
+    rt->enqueue(req);
+
+    std::vector<int32_t> gen_toks;
+    while (true) {
+        bool done = false;
+        {
+            std::unique_lock<std::mutex> lk(req->mu);
+            req->cv.wait_for(lk, std::chrono::milliseconds(15), [&]() { return !req->out_tokens.empty() || req->finished; });
+            while (!req->out_tokens.empty()) {
+                int32_t tid = req->out_tokens.front();
+                req->out_tokens.pop_front();
+                if (!qwen4_tokenizer_is_stop(&rt->eng->tok, tid)) gen_toks.push_back(tid);
+            }
+            done = req->finished;
+        }
+        if (done) break;
+    }
+
+    int finish_code = req->failed ? 3 : ((req->finish_reason == "length") ? 1 : 0);
+    const char *fin_str = (finish_code == 1) ? "length" : ((finish_code == 3) ? "error" : "stop");
+
+    std::string decoded_text;
+    if (!req->failed && !gen_toks.empty()) {
+        Qwen4Utf8Decoder udec{};
+        qwen4_utf8_decoder_init(&udec);
+        for (int32_t tid : gen_toks) {
+            char piece[256];
+            size_t pl = 0;
+            if (qwen4_tokenizer_decode_step(&rt->eng->tok, &udec, tid, is_comp ? 0 : 1, piece, sizeof(piece), &pl) == QWEN4_OK && pl > 0) {
+                decoded_text.append(piece, pl);
+            }
+        }
+        char tail[64];
+        size_t tl = 0;
+        if (qwen4_tokenizer_decode_flush(&udec, tail, sizeof(tail), &tl) == QWEN4_OK && tl > 0) {
+            decoded_text.append(tail, tl);
+        }
+    }
+
+    char up_buf[256];
+    snprintf(up_buf, sizeof(up_buf), "{\"finish_reason\":\"%s\",\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"cached_tokens\":0}",
+             fin_str, prompt_ids.size(), gen_toks.size());
+    std::string usage_plain(up_buf);
+
+    int bucket = (int)admit.effective_pad_bucket;
+    if (bucket != 256 && bucket != 1024) bucket = 256;
+
+    clock_gettime(CLOCK_REALTIME, &ts_wall);
+    uint64_t issued_ms = (uint64_t)ts_wall.tv_sec * 1000ULL + (uint64_t)(ts_wall.tv_nsec / 1000000L);
+
+    coax_t_OaciBlindUsage bu{};
+    bu.request_id_len = meta.request_id_len;
+    memcpy(bu.request_id.e, meta.request_id.e, (size_t)meta.request_id_len);
+    memcpy(bu.routing_aad_sha256.e, meta.declared_aad_sha256.e, 32u);
+    {
+        std::lock_guard<std::mutex> lk(rt->oaci_mu);
+        bu.at_level = rt->oaci.cfg.local_at_level;
+        memcpy(bu.model_merkle_root.e, rt->oaci.cfg.loaded_model_merkle_root.e, 32u);
+        bu.has_lora = rt->oaci.cfg.has_loaded_lora;
+        memcpy(bu.lora_sha256.e, rt->oaci.cfg.loaded_lora_sha256.e, 32u);
+    }
+    bu.prompt_tokens = (uint64_t)prompt_ids.size();
+    bu.completion_tokens = (uint64_t)gen_toks.size();
+    bu.cached_tokens = 0;
+    bu.finish_reason = (int64_t)finish_code;
+    bu.issued_at_ms = issued_ms;
+
+    {
+        std::lock_guard<std::mutex> lk(req->mu);
+        if (req->ir7_ok && req->ir7_count > 0 && req->ir7_recs.size() >= (size_t)req->ir7_count * 768u) {
+            coax_v_u8 c_jctx = { bu.routing_aad_sha256.e, 32 };
+            coax_v_u8 c_recs = { req->ir7_recs.data(), (int64_t)req->ir7_count * 768 };
+            coax_v_u8 c_root = { bu.logit_commit_sha256.e, 32 };
+            if (pqp_top128_cpu_commit((int64_t)req->ir7_count, (uint32_t)prompt_ids.size(), c_jctx, c_recs, c_root)) {
+                bu.has_logit_commit = 1;
+            }
+        }
+        if (!req->ir7_recs.empty()) psionic_secure_zero(req->ir7_recs.data(), req->ir7_recs.size());
+        req->ir7_recs.clear();
+        if (!req->prompt_ids.empty()) psionic_secure_zero(req->prompt_ids.data(), req->prompt_ids.size() * sizeof(int32_t));
+    }
+    if (!prompt_ids.empty()) psionic_secure_zero(prompt_ids.data(), prompt_ids.size() * sizeof(int32_t));
+    if (!gen_toks.empty()) psionic_secure_zero(gen_toks.data(), gen_toks.size() * sizeof(int32_t));
+
+    coax_rv_u8 c_kr = { sess_keys.k_resp.e, 32 };
+    coax_rv_u8 c_np = { sess_keys.n_resp_prefix.e, 16 };
+    coax_rv_u8 c_id = { meta.request_id.e, meta.request_id_len };
+
+    if (use_sse) {
+        std::vector<uint8_t> all_raw_frames;
+        std::string sse_out;
+        uint8_t frame_buf[24 + 4096 + 16];
+        uint8_t frame_usage[24 + 4096 + 16];
+        char fb64[6000];
+        bool seal_ok = true;
+        uint64_t k_idx = 0;
+        size_t text_off = 0;
+        do {
+            size_t rem = (decoded_text.size() > text_off) ? (decoded_text.size() - text_off) : 0u;
+            size_t clen = tpu_utf8_safe_chunk_len(decoded_text.data() + text_off, rem, 3800u);
+            const uint8_t *pptr = (clen > 0) ? (const uint8_t *)(decoded_text.data() + text_off) : (const uint8_t *)"";
+            coax_rv_u8 c_pc = { pptr, (int64_t)clen };
+            coax_v_u8 c_fc = { frame_buf, (int64_t)sizeof(frame_buf) };
+            int64_t fl = oaci_seal_resp_chunk(c_kr, c_np, c_id, k_idx, 0, (int64_t)bucket, c_pc, c_fc);
+            if (fl <= 0) { seal_ok = false; break; }
+            all_raw_frames.insert(all_raw_frames.end(), frame_buf, frame_buf + fl);
+            psionic_b64_encode_buf(frame_buf, (size_t)fl, fb64, sizeof(fb64));
+            sse_out += "data: {\"type\":\"chunk\",\"k\":" + std::to_string(k_idx) +
+                       ",\"is_final\":false,\"frame_b64\":\"" + fb64 + "\"}\n\n";
+            k_idx++;
+            text_off += clen;
+        } while (text_off < decoded_text.size());
+
+        coax_rv_u8 c_pu = { (const uint8_t *)usage_plain.data(), (int64_t)usage_plain.size() };
+        coax_v_u8 c_fu = { frame_usage, (int64_t)sizeof(frame_usage) };
+        int64_t fu_len = seal_ok ? oaci_seal_resp_chunk(c_kr, c_np, c_id, k_idx, 1, (int64_t)bucket, c_pu, c_fu) : -1;
+        if (fu_len <= 0) seal_ok = false;
+        if (seal_ok) {
+            psionic_b64_encode_buf(frame_usage, (size_t)fu_len, fb64, sizeof(fb64));
+            sse_out += "data: {\"type\":\"encrypted_usage\",\"k\":" + std::to_string(k_idx) +
+                       ",\"is_final\":true,\"frame_b64\":\"" + fb64 + "\"}\n\n";
+        }
+        bu.chunk_count = k_idx;
+        if (seal_ok) {
+            tpu_oaci_sha256_raw(all_raw_frames.data(), all_raw_frames.size(), bu.frames_sha256.e);
+            tpu_oaci_sha256_raw(frame_usage, (size_t)fu_len, bu.sealed_usage_sha256.e);
+        }
+
+        std::vector<uint8_t> sh_sig(4321, 0);
+        int64_t sh_sig_len = 0;
+        uint8_t p256_sig[64] = {0};
+        int used_sig_alg = 2;
+        bool sig_ok = false;
+        if (seal_ok) {
+            std::lock_guard<std::mutex> lk(rt->oaci_mu);
+            coax_v_t_SlhDsaWork c_ws = { &rt->oaci.slh_ws, 1 };
+            coax_v_t_ShrincsState c_st = { &rt->oaci.shrincs_st, 1 };
+            coax_rv_u8 c_sh_sk = { rt->oaci.shrincs_sk, 80 };
+            coax_v_u8 c_sh_out = { sh_sig.data(), (int64_t)sh_sig.size() };
+            sh_sig_len = oaci_sign_blind_usage_shrincs(bu, c_ws, c_st, c_sh_sk, c_sh_out);
+            if (sh_sig_len > 0) {
+                sig_ok = true;
+            } else {
+                coax_rv_u8 c_p256_sk = { rt->oaci.sig_sk, 32 };
+                coax_v_u8 c_p256_out = { p256_sig, 64 };
+                if (oaci_sign_blind_usage(bu, c_p256_sk, c_p256_out)) { used_sig_alg = 0; sig_ok = true; }
+            }
+        }
+        if (!decoded_text.empty()) psionic_secure_zero(&decoded_text[0], decoded_text.size());
+        if (!usage_plain.empty()) psionic_secure_zero(&usage_plain[0], usage_plain.size());
+        psionic_secure_zero(&sess_keys, sizeof(sess_keys));
+        if (!sig_ok) {
+            send_tpu_oaci_refusal(cfd, 503, "posture_insufficient", "failed sealing OACI SSE response");
+            return;
+        }
+        char aad_hex[65], mmr_hex[65], lora_hex[65], fr_hex[65], su_hex[65], lc_hex[65];
+        psionic_hex_encode_bytes(bu.routing_aad_sha256.e, 32u, aad_hex);
+        psionic_hex_encode_bytes(bu.model_merkle_root.e, 32u, mmr_hex);
+        psionic_hex_encode_bytes(bu.lora_sha256.e, 32u, lora_hex);
+        psionic_hex_encode_bytes(bu.frames_sha256.e, 32u, fr_hex);
+        psionic_hex_encode_bytes(bu.sealed_usage_sha256.e, 32u, su_hex);
+        psionic_hex_encode_bytes(bu.logit_commit_sha256.e, 32u, lc_hex);
+        coax_string at_s = oaci_tier_name(bu.at_level);
+        if (bu.has_logit_commit) {
+            sse_out += "data: {\"type\":\"ir7_commit\",\"logit_commit_sha256\":\"" + std::string(lc_hex) + "\"}\n\n";
+        }
+        std::vector<char> sig_b64(6144, 0);
+        if (used_sig_alg == 2) psionic_b64_encode_buf(sh_sig.data(), (size_t)sh_sig_len, sig_b64.data(), sig_b64.size());
+        else psionic_b64_encode_buf(p256_sig, 64u, sig_b64.data(), sig_b64.size());
+        std::string rid_s((const char *)bu.request_id.e, (size_t)bu.request_id_len);
+        sse_out += "data: {\"type\":\"blind_usage\",\"receipt\":{\"request_id\":\"" + json_escape(rid_s.data(), rid_s.size()) +
+            "\",\"routing_aad_sha256\":\"" + aad_hex + "\",\"at_level\":\"" + std::string(at_s.data, (size_t)at_s.count) +
+            "\",\"model_merkle_root\":\"" + mmr_hex + "\",\"lora_sha256\":" +
+            (bu.has_lora ? ("\"" + std::string(lora_hex) + "\"") : "null") +
+            ",\"prompt_tokens\":" + std::to_string(bu.prompt_tokens) +
+            ",\"completion_tokens\":" + std::to_string(bu.completion_tokens) +
+            ",\"cached_tokens\":0,\"finish_reason\":\"" + fin_str +
+            "\",\"chunk_count\":" + std::to_string(bu.chunk_count) +
+            ",\"frames_sha256\":\"" + fr_hex + "\",\"sealed_usage_sha256\":\"" + su_hex +
+            "\",\"logit_commit_sha256\":" + (bu.has_logit_commit ? ("\"" + std::string(lc_hex) + "\"") : "null") +
+            ",\"issued_at_ms\":" + std::to_string(bu.issued_at_ms) +
+            "},\"sig_alg\":" + std::to_string(used_sig_alg) +
+            ",\"signature_b64\":\"" + sig_b64.data() + "\"}\n\n";
+        const char *sse_hdr =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Connection: close\r\n\r\n";
+        send_all(cfd, sse_hdr, strlen(sse_hdr));
+        send_all(cfd, sse_out.data(), sse_out.size());
+        rt->prom.inc_req(req->failed ? 2 : 0);
+        return;
+    }
+
+    /* Non-SSE JSON OACI response (also preserves non-null IR7 logit_commit_sha256!) */
+    std::string chunk0_plain = "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" +
+        json_escape(decoded_text.data(), decoded_text.size()) + "\"},\"finish_reason\":\"" + fin_str + "\"}]}";
+    if (chunk0_plain.size() > 3900u) {
+        std::string trunc = decoded_text.substr(0, tpu_utf8_safe_chunk_len(decoded_text.data(), decoded_text.size(), 3600u));
+        chunk0_plain = "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" +
+            json_escape(trunc.data(), trunc.size()) + "\"},\"finish_reason\":\"" + fin_str + "\"}]}";
+    }
+    uint8_t frame0[24 + 4096 + 16];
+    uint8_t frame_usage[24 + 4096 + 16];
+    coax_rv_u8 c_p0 = { (const uint8_t *)chunk0_plain.data(), (int64_t)chunk0_plain.size() };
+    coax_v_u8 c_f0 = { frame0, (int64_t)sizeof(frame0) };
+    int64_t f0_len = oaci_seal_resp_chunk(c_kr, c_np, c_id, 0, 0, (int64_t)bucket, c_p0, c_f0);
+    coax_rv_u8 c_pu = { (const uint8_t *)usage_plain.data(), (int64_t)usage_plain.size() };
+    coax_v_u8 c_fu = { frame_usage, (int64_t)sizeof(frame_usage) };
+    int64_t fu_len = oaci_seal_resp_chunk(c_kr, c_np, c_id, 1, 1, (int64_t)bucket, c_pu, c_fu);
+
+    bu.chunk_count = 1;
+    if (f0_len > 0) tpu_oaci_sha256_raw(frame0, (size_t)f0_len, bu.frames_sha256.e);
+    if (fu_len > 0) tpu_oaci_sha256_raw(frame_usage, (size_t)fu_len, bu.sealed_usage_sha256.e);
+
+    uint8_t sig64[64] = {0};
+    bool sig_ok = false;
+    {
+        std::lock_guard<std::mutex> lk(rt->oaci_mu);
+        coax_rv_u8 c_sig_sk = { rt->oaci.sig_sk, 32 };
+        coax_v_u8 c_sig_out = { sig64, 64 };
+        sig_ok = (f0_len > 0 && fu_len > 0 && oaci_sign_blind_usage(bu, c_sig_sk, c_sig_out));
+    }
+    if (!decoded_text.empty()) psionic_secure_zero(&decoded_text[0], decoded_text.size());
+    if (!chunk0_plain.empty()) psionic_secure_zero(&chunk0_plain[0], chunk0_plain.size());
+    if (!usage_plain.empty()) psionic_secure_zero(&usage_plain[0], usage_plain.size());
+    psionic_secure_zero(&sess_keys, sizeof(sess_keys));
+    if (!sig_ok) {
+        send_tpu_oaci_refusal(cfd, 503, "posture_insufficient", "failed sealing OACI response");
+        return;
+    }
+
+    char f0_b64[6000], fu_b64[6000], sig_b64[128];
+    char aad_hex[65], mmr_hex[65], lora_hex[65], fr_hex[65], su_hex[65], lc_hex[65];
+    psionic_b64_encode_buf(frame0, (size_t)f0_len, f0_b64, sizeof(f0_b64));
+    psionic_b64_encode_buf(frame_usage, (size_t)fu_len, fu_b64, sizeof(fu_b64));
+    psionic_b64_encode_buf(sig64, 64u, sig_b64, sizeof(sig_b64));
+    psionic_hex_encode_bytes(bu.routing_aad_sha256.e, 32u, aad_hex);
+    psionic_hex_encode_bytes(bu.model_merkle_root.e, 32u, mmr_hex);
+    psionic_hex_encode_bytes(bu.lora_sha256.e, 32u, lora_hex);
+    psionic_hex_encode_bytes(bu.frames_sha256.e, 32u, fr_hex);
+    psionic_hex_encode_bytes(bu.sealed_usage_sha256.e, 32u, su_hex);
+    psionic_hex_encode_bytes(bu.logit_commit_sha256.e, 32u, lc_hex);
+    coax_string at_s = oaci_tier_name(bu.at_level);
+    std::string rid_s((const char *)bu.request_id.e, (size_t)bu.request_id_len);
+    std::string lc_json = bu.has_logit_commit ? ("\"" + std::string(lc_hex) + "\"") : "null";
+
+    std::string resp = "{\"v\":\"openagents.oaci.v1\",\"request_id\":\"" + json_escape(rid_s.data(), rid_s.size()) +
+        "\",\"pad_bucket_bytes\":" + std::to_string(bucket) +
+        ",\"frames_b64\":[\"" + f0_b64 + "\"],\"encrypted_usage_b64\":\"" + fu_b64 +
+        "\",\"logit_commit_sha256\":" + lc_json +
+        ",\"blind_usage\":{\"request_id\":\"" + json_escape(rid_s.data(), rid_s.size()) +
+        "\",\"routing_aad_sha256\":\"" + aad_hex +
+        "\",\"at_level\":\"" + std::string(at_s.data, (size_t)at_s.count) +
+        "\",\"model_merkle_root\":\"" + mmr_hex +
+        "\",\"lora_sha256\":" + (bu.has_lora ? ("\"" + std::string(lora_hex) + "\"") : "null") +
+        ",\"prompt_tokens\":" + std::to_string(bu.prompt_tokens) +
+        ",\"completion_tokens\":" + std::to_string(bu.completion_tokens) +
+        ",\"cached_tokens\":0,\"finish_reason\":\"" + fin_str +
+        "\",\"chunk_count\":1,\"frames_sha256\":\"" + fr_hex +
+        "\",\"sealed_usage_sha256\":\"" + su_hex +
+        "\",\"logit_commit_sha256\":" + lc_json +
+        ",\"issued_at_ms\":" + std::to_string(bu.issued_at_ms) +
+        "},\"blind_usage_sig_b64\":\"" + sig_b64 + "\"}";
+    rt->prom.inc_req(req->failed ? 2 : 0);
+    send_http_json(cfd, 200, "OK", resp);
+}
+
 static std::atomic<uint64_t> g_http_req_seq{1};
 
 static void handle_http_client(int cfd, ServeRuntime *rt) {
@@ -6641,13 +8400,14 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
         int64_t hu = 0, hl = 0;
         (void)pt_device_memory_stats(0, &hu, &hl);
         if (hu >= 0) rt->prom.hbm_used_bytes_snap.store(hu, std::memory_order_relaxed);
-        char jbuf[2400];
+        char jbuf[2800];
         snprintf(jbuf, sizeof(jbuf),
             "{\"status\":\"ok\",\"engine\":\"psionic-qwen4-tpu-serve\",\"zero_python\":true,"
             "\"model\":\"%s\",\"lora\":\"%s\",\"lora_fused_pairs\":%d,\"lora_scale\":%.6f,"
             "\"lora_bank_k\":%d,\"lora_bank_rank\":%d,"
             "\"devices\":%zu,\"device_kind\":\"%s\",\"max_slots\":%d,\"max_ctx\":%d,"
             "\"weight_quant\":\"%s\",\"moe_int8\":%s,\"tp_attn\":%s,\"kv_tile\":%d,\"think_budget\":%d,"
+            "\"long_prefill_chunk\":%d,\"spec_mode\":\"%s\",\"has_dflash\":%s,\"oaci_enabled\":%s,"
             "\"prefix_g1_slots\":%d,\"prefix_g1_used_bytes\":%lld,\"prefix_g2_used_bytes\":%lld,"
             "\"prefix_g1_hits\":%llu,\"prefix_g2_hits\":%llu,\"prefix_misses\":%llu,"
             "\"zdr\":%s,\"zdr_zeroings\":%llu,\"exec_vm_enabled\":%s,"
@@ -6666,6 +8426,10 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
             rt->eng->cfg.moe_int8 ? "true" : "false",
             rt->eng->cfg.tp_attn ? "true" : "false",
             (int)rt->eng->cfg.kv_tile, rt->eng->cli.think_budget,
+            rt->eng->cli.long_prefill_chunk,
+            rt->eng->cli.spec_mode.c_str(),
+            rt->eng->has_dflash ? "true" : "false",
+            rt->oaci.initialized ? "true" : "false",
             rt->eng->g1_slots,
             (long long)rt->prom.g1_used_bytes.load(std::memory_order_relaxed),
             (long long)rt->prom.g2_used_bytes.load(std::memory_order_relaxed),
@@ -7191,6 +8955,19 @@ static void handle_http_client(int cfd, ServeRuntime *rt) {
         return;
     }
 
+    if (method == "GET" && path == "/v1/oaci/keys") {
+        handle_tpu_oaci_keys(cfd, rt);
+        ::close(cfd);
+        return;
+    }
+
+    if (method == "POST" && (path == "/v1/oaci/infer" || path == "/v1/oaci/chat/completions" || path == "/v1/oaci/completions")) {
+        uint64_t rseq = g_http_req_seq.fetch_add(1);
+        handle_tpu_oaci_infer(cfd, rt, raw_hdrs, body, path == "/v1/oaci/completions", rseq);
+        ::close(cfd);
+        return;
+    }
+
     send_http_json(cfd, 404, "Not Found", "{\"error\":\"not found\"}");
     ::close(cfd);
 }
@@ -7487,6 +9264,64 @@ static int run_verify_parity(Qwen4TpuEngine &eng) {
                 fprintf(stderr, "[parity] PASS [%s] cross-exec K=0 serve_decode(B=4) == verify_b2_k2(MTP K=2) exact %d/%d tokens (max_dlogit=%.6f)\n",
                         labels[pi], target_n, target_n, max_dl);
             }
+
+            /* 5. RC-08: TP=8 DFlash2 B=1 K=7 parallel block drafter exact 32/32 parity + stride-8 rollback check! */
+            if (eng.has_dflash && eng.exe_dflash_draft_b1 != nullptr && eng.executable_for_verify(1, 7) != nullptr) {
+                std::vector<int32_t> df_gen;
+                std::vector<float> df_l0;
+                if (!eng.prefill_prompt(0, pseq, top_ids, top_logits)) return 1;
+                int32_t dcur = top_ids[0], dp1 = pseq.back(), dp2 = pseq[pseq.size() - 2], dpos = (int32_t)pseq.size();
+                int32_t dmin_v = 0;
+                df_gen.push_back(dcur); df_l0.push_back(top_logits[0]);
+                int hist8[9] = {0};
+                int tot_draft = 0, tot_acc = 0, round_idx = 0, rb_tested = 0;
+                while ((int)df_gen.size() < target_n) {
+                    int32_t dt[7] = {0}, ac[1] = {0};
+                    if (!eng.dflash_draft_b1(0, dcur, dpos, dmin_v, nullptr, 0, dt)) return 1;
+                    if (!eng.verify_step_batch(1, 0, 7, &dcur, &dp1, &dp2, &dpos, dt, top_ids, top_logits, ac)) return 1;
+                    int raw_acc = 0; int32_t bonus = 0; uint64_t rng_g = 1;
+                    Qwen4TpuEngine::accept_spec_tokens(dt, 7, top_ids.data(), top_logits.data(), K_out, 0.0, 1.0, 1, rng_g, raw_acc, bonus);
+                    if (raw_acc != ac[0]) {
+                        fprintf(stderr, "[parity] FAIL [%s]: DFlash2 K=7 auto_commit_idx=%d != host raw_acc=%d\n", labels[pi], ac[0], raw_acc);
+                        return 1;
+                    }
+                    int32_t cand[8] = {0};
+                    for (int i = 0; i < 7; i++) cand[i] = dt[i];
+                    cand[raw_acc] = bonus;
+                    int rem_need = target_n - (int)df_gen.size();
+                    int ci = std::min(raw_acc, rem_need - 1);
+                    if (round_idx == 0 && ci > 0) { ci = 0; rb_tested = 1; }
+                    if (ci != ac[0]) {
+                        int32_t c_arr[1] = { ci };
+                        if (!eng.spec_commit_batch(1, 0, c_arr)) return 1;
+                    }
+                    if (!eng.commit_last_ver_dflash_kv(0, dpos, ci + 1)) return 1;
+                    hist8[raw_acc]++;
+                    tot_draft += 7;
+                    tot_acc += raw_acc;
+                    int n_em = ci + 1;
+                    int32_t adv[12] = { dp2, dp1, dcur, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+                    for (int i = 0; i < n_em; i++) {
+                        df_gen.push_back(cand[i]);
+                        df_l0.push_back(top_logits[(size_t)i * K_out]);
+                        adv[3 + i] = cand[i];
+                    }
+                    dp2 = adv[n_em]; dp1 = adv[n_em + 1]; dcur = adv[n_em + 2];
+                    dpos += n_em;
+                    round_idx++;
+                }
+                float max_dl = 0.0f;
+                for (size_t i = 0; i < k0_gen.size(); i++) max_dl = std::max(max_dl, std::fabs(df_l0[i] - k0_l0[i]));
+                if (df_gen != k0_gen) {
+                    fprintf(stderr, "[parity] FAIL [%s] DFlash2 K=7 vs K=0 token mismatch (max_dlogit=%.6f)\n", labels[pi], max_dl);
+                    return 1;
+                }
+                fprintf(stderr, "[parity] PASS [%s] DFlash2 K=7 exact %d/%d token parity (max_dlogit=%.6f, rollback_checked=%d) | accept=%.1f%% (mean_emit=%.2f tok/round, hist 0:%d 1:%d 2:%d 3:%d 4:%d 5:%d 6:%d 7:%d)\n",
+                        labels[pi], target_n, target_n, max_dl, rb_tested,
+                        tot_draft > 0 ? 100.0 * (double)tot_acc / (double)tot_draft : 0.0,
+                        round_idx > 0 ? (double)(target_n - 1) / (double)round_idx : 1.0,
+                        hist8[0], hist8[1], hist8[2], hist8[3], hist8[4], hist8[5], hist8[6], hist8[7]);
+            }
         }
     }
     return 0;
@@ -7508,7 +9343,7 @@ static int run_throughput_bench(Qwen4TpuEngine &eng) {
                 s1 * 1000.0, (double)sp.size() / s1);
     }
 
-    /* Warmup prefill + cold/warm TTFT */
+    /* Warmup prefill + cold/warm TTFT (128, 1024, 2048 WY prefill ladder) */
     double pf_cold = 0.0, pf_warm = 0.0;
     if (!eng.prefill_prompt(0, prompt, top_ids, top_logits, &pf_cold)) return 1;
     if (!eng.prefill_prompt(0, prompt, top_ids, top_logits, &pf_warm)) return 1;
@@ -7516,14 +9351,28 @@ static int run_throughput_bench(Qwen4TpuEngine &eng) {
             pf_len, pf_cold * 1000.0, (double)pf_len / pf_cold,
             pf_warm * 1000.0, (double)pf_len / pf_warm);
 
-    int batches[7] = { 1, 4, 8, 16, 32, 64, 128 };
-    for (int bi = 0; bi < 7; bi++) {
+    int wy_lens[2] = { 1024, 2048 };
+    for (int wi = 0; wi < 2; wi++) {
+        int wl = wy_lens[wi];
+        if (wl >= (int)eng.cfg.max_ctx - 2) continue;
+        std::vector<int32_t> wp((size_t)wl, 785);
+        for (int i = 0; i < wl; i++) wp[(size_t)i] = 700 + (i % 511);
+        double wc = 0.0, ww = 0.0;
+        if (!eng.prefill_prompt(0, wp, top_ids, top_logits, &wc)) return 1;
+        if (!eng.prefill_prompt(0, wp, top_ids, top_logits, &ww)) return 1;
+        fprintf(stderr, "[bench] WY Prefill pp%d (%d toks, long_T=%d): cold=%.2f ms (%.1f tok/s) | warm=%.2f ms (%.1f tok/s)\n",
+                wl, wl, eng.cli.long_prefill_chunk,
+                wc * 1000.0, (double)wl / wc, ww * 1000.0, (double)wl / ww);
+    }
+
+    int batches[8] = { 1, 4, 8, 16, 32, 64, 128, 256 };
+    for (int bi = 0; bi < 8; bi++) {
         int B = batches[bi];
         if (B > (int)eng.cfg.max_slots || !eng.executable_for_batch(B)) continue;
         for (int s = 0; s < B; s++) {
             if (!eng.prefill_prompt(s, prompt, top_ids, top_logits)) return 1;
         }
-        int32_t cur[128], p1[128], p2[128], pos[128];
+        int32_t cur[256], p1[256], p2[256], pos[256];
         for (int s = 0; s < B; s++) { cur[s] = top_ids[0]; p1[s] = prompt.back(); p2[s] = prompt[pf_len - 2]; pos[s] = pf_len; }
         /* 2 warmup decode steps */
         for (int w = 0; w < 2; w++) {
@@ -7580,6 +9429,62 @@ static int run_throughput_bench(Qwen4TpuEngine &eng) {
             const int K_out = (int)eng.cfg.out_topk;
             int64_t hbm_before = 0, hbm_lim = 0;
             (void)pt_device_memory_stats(0, &hbm_before, &hbm_lim);
+
+            /* 0. RC-08: TP=8 DFlash2 B=8 (K=7 draft tokens) parallel block drafter at B=1 */
+            if (eng.has_dflash && eng.exe_dflash_draft_b1 != nullptr && eng.executable_for_verify(1, 7) != nullptr) {
+                if (!eng.prefill_prompt(0, cpseq, top_ids, top_logits)) return 1;
+                int32_t dcur = top_ids[0], dp1 = cpseq.back(), dp2 = cpseq[cpseq.size() - 2], dpos = (int32_t)cpseq.size();
+                int32_t dmin_v = 0;
+                std::vector<int32_t> df_ftoks = cpseq;
+                TpuSlotNgramDrafter df_ng;
+                df_ng.ingest(df_ftoks);
+                auto run_df_round = [&](int &em_tot, int &acc_tot, int &dr_tot) -> bool {
+                    int32_t dt[7] = {0}, seeds[7] = {0}, ac[1] = {0};
+                    int n_seed = df_ng.draft(df_ftoks, dcur, 7, seeds);
+                    if (!eng.dflash_draft_b1(0, dcur, dpos, dmin_v, seeds, n_seed, dt)) return false;
+                    if (!eng.verify_step_batch(1, 0, 7, &dcur, &dp1, &dp2, &dpos, dt, top_ids, top_logits, ac)) return false;
+                    int a = ac[0];
+                    if (!eng.commit_last_ver_dflash_kv(0, dpos, a + 1)) return false;
+                    int32_t bonus = top_ids[(size_t)a * K_out];
+                    int32_t cand[8] = {0};
+                    for (int i = 0; i < 7; i++) cand[i] = dt[i];
+                    cand[a] = bonus;
+                    int n_em = a + 1;
+                    df_ftoks.push_back(dcur);
+                    for (int i = 0; i + 1 < n_em; i++) df_ftoks.push_back(cand[i]);
+                    df_ng.ingest(df_ftoks);
+                    int32_t adv[12] = { dp2, dp1, dcur, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+                    for (int i = 0; i < n_em; i++) adv[3 + i] = cand[i];
+                    dp2 = adv[n_em]; dp1 = adv[n_em + 1]; dcur = adv[n_em + 2];
+                    dpos += n_em;
+                    em_tot += n_em; acc_tot += a; dr_tot += 7;
+                    return true;
+                };
+                int w_em = 0, w_ac = 0, w_dr = 0;
+                for (int w = 0; w < 2; w++) { if (!run_df_round(w_em, w_ac, w_dr)) return 1; }
+                int64_t hu_w0 = 0, hl_w0 = 0;
+                (void)pt_device_memory_stats(0, &hu_w0, &hl_w0);
+                int n_rounds = std::max(16, n_steps / 2);
+                int em_tot = 0, acc_tot = 0, dr_tot = 0;
+                double t0 = now_sec();
+                for (int r = 0; r < n_rounds; r++) {
+                    if (dpos + 10 >= (int32_t)eng.cfg.max_ctx) {
+                        if (!eng.prefill_prompt(0, cpseq, top_ids, top_logits)) return 1;
+                        dcur = top_ids[0]; dp1 = cpseq.back(); dp2 = cpseq[cpseq.size() - 2]; dpos = (int32_t)cpseq.size(); dmin_v = 0;
+                    }
+                    if (!run_df_round(em_tot, acc_tot, dr_tot)) return 1;
+                }
+                double el = now_sec() - t0;
+                int64_t hu = 0, hl = 0;
+                (void)pt_device_memory_stats(0, &hu, &hl);
+                fprintf(stderr, "[bench-spec] DFlash2 K=7 B=1 (%d rounds): %.2f ms/round | %.2f tok/round (accept=%.1f%%) | %.1f tok/s/user | %.1f agg tok/s | HBM=%.3f/%.2f GiB (steady_delta=%+.4f GiB)\n",
+                        n_rounds, (el * 1000.0) / n_rounds,
+                        (double)em_tot / (double)n_rounds,
+                        dr_tot > 0 ? 100.0 * (double)acc_tot / (double)dr_tot : 0.0,
+                        (double)em_tot / el, (double)em_tot / el,
+                        (double)hu / 1073741824.0, (double)hl / 1073741824.0,
+                        (double)(hu - hu_w0) / 1073741824.0);
+            }
 
             /* 1. MTP K=2 & K=3 at B=1,2,4 */
             struct SpecCase { int B; int K; bool use_mtp; const char *name; };
@@ -7702,10 +9607,10 @@ static void print_usage() {
         "  --host IP              Bind host (default: 0.0.0.0)\n"
         "  --port PORT            Bind port (default: 8080)\n"
         "  --model-name NAME      Served OpenAI model ID (default: qwen4-35b-a3b)\n"
-        "  --max-slots N          Resident concurrent batch slots 1..128 (default: 32)\n"
+        "  --max-slots N          Resident concurrent batch slots 1..256 (default: 32)\n"
         "  --prefill-chunk N      Standard prefill chunk length (default: 64)\n"
         "  --short-prefill-chunk N Short prefill bucket length, 0=off (default: 32)\n"
-        "  --long-prefill-chunk N Long prefill bucket length, 0=off (default: 128)\n"
+        "  --long-prefill-chunk N Idle WY prefill bucket length, -1=auto 1024/2048, 0=off (default: auto)\n"
         "  --batched-prefill-max N Max prompt tokens for unified batched step-prefill, 0=off (default: 48)\n"
         "  --max-ctx N            QSA KV cache capacity per slot (default: 4096)\n"
         "  --think-budget N       Default max <think> tokens before graceful \\n</think>\\n\\n, 0=off (default: 0)\n"
@@ -7713,8 +9618,8 @@ static void print_usage() {
         "  --think-budget-med N   Effort=medium <think> token cap override (default: 0)\n"
         "  --think-budget-high N  Effort=high/xhigh <think> token cap override (default: 0)\n"
         "  --moe-int8 / --no-moe-int8 Symmetric INT8 MoE weights + per-row f32 scales (default: on)\n"
-        "  --weight-quant MODE    Weight precision: moe-int8 | bf16 | nvfp4 (ModelOpt E2M1+E4M3/16+FP32)\n"
-        "  --moe-dense-min-n N    Vectorized 3D MoE GEMM threshold N, 0=off (default: 24)\n"
+        "  --weight-quant MODE    Weight precision: moe-int8 | int8 | moe-int4 | fp8 | bf16 | nvfp4\n"
+        "  --moe-dense-min-n N    Token-compacted bucketed MoE threshold N, 0=off (default: 8)\n"
         "  --tp-attn / --no-tp-attn TP=8 head-sharded GDN + QSA weights & state (default: on)\n"
         "  --kv-tile N            Online-softmax KV tile length, 0=full CTX (default: 512)\n"
         "  --prefix-g1-slots N    On-device HBM G1 salted prefix ring slots, 0=off (default: 8)\n"
@@ -7729,9 +9634,12 @@ static void print_usage() {
         "  --enable-exec-vm       Enable OO-06 inline <exec_call> exec-vm-v1 deterministic decode loop\n"
         "  --exec-vm-fuel-max N   Max exec-vm-v1 instruction fuel per call (default: 4096)\n"
         "  --exec-modules-dir DIR Directory of Class-E exec-vm-v1 F64 safetensors modules\n"
-        "  --spec-mode MODE       Speculative decoding mode: auto | mtp | ngram | off (default: auto)\n"
+        "  --spec-mode MODE       Speculative decoding mode: auto | dflash2 | mtp | ngram | off (default: auto)\n"
+        "  --drafter MODE         Alias for --spec-mode (auto | dflash2 | mtp | ngram | off)\n"
+        "  --dflash-dir DIR       Path to Qwen4-35B-A3B-Dflash2 safetensors dir (default: auto <model-dir>/../dflash2)\n"
+        "  --no-dflash            Disable DFlash2 parallel block drafter loading\n"
         "  --spec-max-slots N     Max batch size B for speculation 0..4 (default: 4; strict K=0 above)\n"
-        "  --spec-k N             Default MTP draft count K 1..3 (default: 2; N-gram uses up to 3 at B=1)\n"
+        "  --spec-k N             Default MTP draft count K 1..3 (default: 2; DFlash2 uses K=7 at B=1)\n"
         "  --enable-v2-interleave Enable IE-20 V2 single-process zero-flip co-resident SERVE+TRAIN interleaving\n"
         "  --v2-train-seq-len N   V2 background training micro-step sequence length 4..128 (default: 32)\n"
         "  --v2-cooldown-ms N     V2 idle cooldown after serve turn in ms 0..60000 (default: 250)\n"
@@ -7745,6 +9653,7 @@ static void print_usage() {
         "  --v2-quarantine-mldsa65-pk-file F Path to ML-DSA-65 pubkey hex file for POST /v1/v2/promote\n"
         "  --tpu-hourly-usd F     TPU $/hr for bench cost table (default: 11.33)\n"
         "  --verify-parity        Run greedy parity check on 'The capital of France is'\n"
+        "  --verify-oaci HOST:PORT Run zero-Python cryptographic OACI v1 + IR7 live probe against server\n"
         "  --bench                Run B=1..max_slots throughput benchmark and exit\n"
         "  --bench-steps N        Decode steps per batch size in --bench (default: 64)\n");
 }
@@ -7782,11 +9691,14 @@ static bool parse_serve_cli(int argc, char **argv, ServeCliConfig &cli, bool &sh
         else if (strcmp(argv[i], "--weight-quant") == 0) {
             cli.weight_quant = need("--weight-quant", ok);
             if (!ok) return false;
-            if (cli.weight_quant != "moe-int8" && cli.weight_quant != "bf16" && cli.weight_quant != "nvfp4") {
-                fprintf(stderr, "invalid --weight-quant: %s (expected moe-int8|bf16|nvfp4)\n", cli.weight_quant.c_str());
+            if (cli.weight_quant != "moe-int8" && cli.weight_quant != "int8" &&
+                cli.weight_quant != "moe-int4" && cli.weight_quant != "int4" &&
+                cli.weight_quant != "fp8" && cli.weight_quant != "moe-fp8" &&
+                cli.weight_quant != "bf16" && cli.weight_quant != "nvfp4") {
+                fprintf(stderr, "invalid --weight-quant: %s (expected moe-int8|int8|moe-int4|fp8|bf16|nvfp4)\n", cli.weight_quant.c_str());
                 return false;
             }
-            cli.moe_int8 = (cli.weight_quant == "moe-int8");
+            cli.moe_int8 = (cli.weight_quant == "moe-int8" || cli.weight_quant == "int8");
         }
         else if (strcmp(argv[i], "--moe-dense-min-n") == 0) { const char *v = need("--moe-dense-min-n", ok); if (!ok) return false; cli.moe_dense_min_n = atoi(v); }
         else if (strcmp(argv[i], "--tp-attn") == 0) cli.tp_attn = true;
@@ -7813,14 +9725,19 @@ static bool parse_serve_cli(int argc, char **argv, ServeCliConfig &cli, bool &sh
         else if (strcmp(argv[i], "--enable-exec-vm") == 0) cli.enable_exec_vm = true;
         else if (strcmp(argv[i], "--exec-vm-fuel-max") == 0) { const char *v = need("--exec-vm-fuel-max", ok); if (!ok) return false; cli.exec_vm_fuel_max = atoi(v); }
         else if (strcmp(argv[i], "--exec-modules-dir") == 0) { cli.exec_modules_dir = need("--exec-modules-dir", ok); if (!ok) return false; }
-        else if (strcmp(argv[i], "--spec-mode") == 0) {
-            cli.spec_mode = need("--spec-mode", ok);
+        else if (strcmp(argv[i], "--spec-mode") == 0 || strcmp(argv[i], "--drafter") == 0) {
+            const char *fl = argv[i];
+            cli.spec_mode = need(fl, ok);
             if (!ok) return false;
-            if (cli.spec_mode != "auto" && cli.spec_mode != "mtp" && cli.spec_mode != "ngram" && cli.spec_mode != "off") {
-                fprintf(stderr, "invalid --spec-mode: %s (expected auto|mtp|ngram|off)\n", cli.spec_mode.c_str());
+            if (cli.spec_mode != "auto" && cli.spec_mode != "dflash2" && cli.spec_mode != "dflash" &&
+                cli.spec_mode != "mtp" && cli.spec_mode != "ngram" && cli.spec_mode != "off") {
+                fprintf(stderr, "invalid %s: %s (expected auto|dflash2|mtp|ngram|off)\n", fl, cli.spec_mode.c_str());
                 return false;
             }
+            if (cli.spec_mode == "dflash") cli.spec_mode = "dflash2";
         }
+        else if (strcmp(argv[i], "--dflash-dir") == 0) { cli.dflash_dir = need("--dflash-dir", ok); if (!ok) return false; }
+        else if (strcmp(argv[i], "--no-dflash") == 0) cli.no_dflash = true;
         else if (strcmp(argv[i], "--spec-max-slots") == 0) {
             const char *v = need("--spec-max-slots", ok);
             if (!ok) return false;
@@ -7897,6 +9814,7 @@ static bool parse_serve_cli(int argc, char **argv, ServeCliConfig &cli, bool &sh
         else if (strcmp(argv[i], "--norm-add-one") == 0) { const char *v = need("--norm-add-one", ok); if (!ok) return false; cli.norm_add_one = atoi(v); }
         else if (strcmp(argv[i], "--tpu-hourly-usd") == 0) { const char *v = need("--tpu-hourly-usd", ok); if (!ok) return false; cli.tpu_hourly_usd = strtod(v, nullptr); }
         else if (strcmp(argv[i], "--verify-parity") == 0) cli.verify_parity = true;
+        else if (strcmp(argv[i], "--verify-oaci") == 0) { cli.verify_oaci_addr = need("--verify-oaci", ok); if (!ok) return false; }
         else if (strcmp(argv[i], "--bench") == 0) cli.run_bench = true;
         else if (strcmp(argv[i], "--bench-steps") == 0) { const char *v = need("--bench-steps", ok); if (!ok) return false; cli.bench_decode_steps = atoi(v); }
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { show_help = true; return true; }
@@ -7910,6 +9828,272 @@ static bool parse_serve_cli(int argc, char **argv, ServeCliConfig &cli, bool &sh
 }
 
 #ifndef PSIONIC_QWEN4_TPU_SERVE_NO_MAIN
+static bool tpu_http_raw_call(const std::string &host, int port, const char *method, const char *path,
+                              const char *extra_hdr, const std::string &body,
+                              int &status_out, std::string &resp_body_out) {
+    status_out = 0;
+    resp_body_out.clear();
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    struct timeval tv{}; tv.tv_sec = 30; tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in sin{};
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host.c_str(), &sin.sin_addr) != 1) { ::close(fd); return false; }
+    if (connect(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0) { ::close(fd); return false; }
+    std::string req = std::string(method) + " " + path + " HTTP/1.1\r\nHost: " + host + ":" + std::to_string(port) + "\r\n";
+    if (extra_hdr && *extra_hdr) req += extra_hdr;
+    if (!body.empty()) {
+        req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+    }
+    req += "Connection: close\r\n\r\n" + body;
+    if (!send_all(fd, req.data(), req.size())) { ::close(fd); return false; }
+    std::string raw;
+    char buf[4096];
+    while (true) {
+        ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        raw.append(buf, (size_t)n);
+    }
+    ::close(fd);
+    size_t he = raw.find("\r\n\r\n");
+    if (he == std::string::npos) return false;
+    size_t sp = raw.find(' ');
+    if (sp == std::string::npos) return false;
+    status_out = atoi(raw.c_str() + sp + 1);
+    resp_body_out = raw.substr(he + 4);
+    return true;
+}
+
+static int run_verify_oaci_live(const std::string &addr) {
+    std::string host = "127.0.0.1";
+    int port = 8080;
+    size_t col = addr.find(':');
+    if (col != std::string::npos) {
+        if (col > 0) host = addr.substr(0, col);
+        port = atoi(addr.c_str() + col + 1);
+    } else if (!addr.empty()) {
+        port = atoi(addr.c_str());
+    }
+
+    int st = 0;
+    std::string keys_json;
+    if (!tpu_http_raw_call(host, port, "GET", "/v1/oaci/keys", nullptr, "", st, keys_json) || st != 200) {
+        fprintf(stderr, "[verify-oaci] FAIL GET /v1/oaci/keys status=%d\n", st);
+        return 1;
+    }
+    std::string v, mmr_hex, lora_hex, ep_hex, rel_hex, kem768_b64, ortho_b64, sh_b64, p256_b64, bsig_b64, rvk_obj;
+    if (!json_find_top_field(keys_json, "model_merkle_root", v)) { fprintf(stderr, "[verify-oaci] missing model_merkle_root\n"); return 1; }
+    mmr_hex = unquote_json_str(v);
+    bool has_lora = false;
+    if (json_find_top_field(keys_json, "lora_sha256", v) && v != "null") { lora_hex = unquote_json_str(v); has_lora = !lora_hex.empty(); }
+    if (json_find_top_field(keys_json, "endpoint_id_pk", v)) ep_hex = unquote_json_str(v);
+    if (json_find_top_field(keys_json, "release_event_id", v)) rel_hex = unquote_json_str(v);
+    if (json_find_top_field(keys_json, "oa3e_kem768_pk_b64", v)) kem768_b64 = unquote_json_str(v);
+    if (json_find_top_field(keys_json, "oa3e_ortho_pk_b64", v)) ortho_b64 = unquote_json_str(v);
+    if (json_find_top_field(keys_json, "receipt_sig_pk_b64", v)) p256_b64 = unquote_json_str(v);
+    if (json_find_top_field(keys_json, "binding_signature_b64", v)) bsig_b64 = unquote_json_str(v);
+    if (json_find_top_field(keys_json, "receipt_verifier_keys", rvk_obj) && json_find_top_field(rvk_obj, "shrincs_pk_b64", v)) {
+        sh_b64 = unquote_json_str(v);
+    }
+
+    uint8_t kem768_pk[1300] = {0}, p256_pk[80] = {0}, sh_pk[48] = {0}, ep_pk[32] = {0}, rel_id[32] = {0}, mmr_b[32] = {0}, lora_b[32] = {0};
+    std::vector<uint8_t> ortho_pk(9000, 0), bsig(5000, 0);
+    size_t k768_n = 0, ortho_n = 0, p256_n = 0, sh_n = 0, bsig_n = 0;
+    if (psionic_b64_decode_buf(kem768_b64.data(), kem768_b64.size(), kem768_pk, sizeof(kem768_pk), &k768_n) != 0 || k768_n != 1216 ||
+        psionic_b64_decode_buf(ortho_b64.data(), ortho_b64.size(), ortho_pk.data(), ortho_pk.size(), &ortho_n) != 0 || ortho_n != 8837 ||
+        psionic_b64_decode_buf(p256_b64.data(), p256_b64.size(), p256_pk, sizeof(p256_pk), &p256_n) != 0 || p256_n != 65 ||
+        psionic_b64_decode_buf(sh_b64.data(), sh_b64.size(), sh_pk, sizeof(sh_pk), &sh_n) != 0 || sh_n != 32 ||
+        psionic_b64_decode_buf(bsig_b64.data(), bsig_b64.size(), bsig.data(), bsig.size(), &bsig_n) != 0 || bsig_n == 0 ||
+        psionic_hex_decode_exact(ep_hex.c_str(), ep_pk, 32u) != 0 ||
+        psionic_hex_decode_exact(rel_hex.c_str(), rel_id, 32u) != 0 ||
+        psionic_hex_decode_exact(mmr_hex.c_str(), mmr_b, 32u) != 0 ||
+        (has_lora && psionic_hex_decode_exact(lora_hex.c_str(), lora_b, 32u) != 0)) {
+        fprintf(stderr, "[verify-oaci] FAIL key decode from /v1/oaci/keys\n");
+        return 1;
+    }
+
+    auto slh_ws = std::unique_ptr<coax_t_SlhDsaWork>(new coax_t_SlhDsaWork{});
+    {
+        coax_rv_u8 c_ep = { ep_pk, 32 }, c_kp = { kem768_pk, 1216 }, c_hw = { nullptr, 0 };
+        coax_rv_u8 c_rl = { rel_id, 32 }, c_mm = { mmr_b, 32 }, c_lr = { lora_b, 32 };
+        coax_v_t_SlhDsaWork c_ws = { slh_ws.get(), 1 };
+        coax_rv_u8 c_spk = { sh_pk, 32 }, c_sig = { bsig.data(), (int64_t)bsig_n };
+        if (!oaci_verify_binding_v2_shrincs(c_ep, c_kp, c_hw, c_rl, c_mm, c_lr, c_ws, c_spk, c_sig)) {
+            fprintf(stderr, "[verify-oaci] FAIL SHRINCS binding_v2 signature verification\n");
+            return 1;
+        }
+    }
+
+    struct timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    int64_t now_ms = (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+
+    /* Probe 1: POST /v1/oaci/infer (JSON Tier-1 0x0201 + IR7 logit_commit_sha256 + P-256 receipt verify) */
+    {
+        std::string rid = "oaci-tpu-json-" + std::to_string((unsigned long long)now_ms);
+        std::string lora_field = has_lora ? ("\"" + lora_hex + "\"") : "null";
+        std::string aad = "{\"v\":\"openagents.oaci.v1\",\"request_id\":\"" + rid +
+            "\",\"min_tier\":\"open\",\"model_merkle_root\":\"" + mmr_hex +
+            "\",\"lora_sha256\":" + lora_field +
+            ",\"max_tokens\":16,\"prompt_token_bound\":256,\"pad_bucket_bytes\":256,\"zdr_required\":true,"
+            "\"issued_at_ms\":" + std::to_string(now_ms) + ",\"expires_at_ms\":" + std::to_string(now_ms + 60000) + "}";
+        std::string plain = "{\"_oaci_bind\":{\"request_id\":\"" + rid + "\",\"model_merkle_root\":\"" + mmr_hex +
+            "\",\"lora_sha256\":" + lora_field + ",\"max_tokens\":16,\"cache_policy\":\"memory_only\"},"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"What is 2+2? Reply with the single digit.\"}],\"max_tokens\":16,\"temperature\":0}";
+        uint8_t obj16[16] = {0}, rand88[88] = {0};
+        psionic_csprng_bytes(obj16, sizeof(obj16));
+        psionic_csprng_bytes(rand88, sizeof(rand88));
+        std::vector<uint8_t> box(plain.size() + 4096u, 0);
+        coax_t_OaciSessionKeys cli_k{};
+        coax_rv_u8 c_pub = { kem768_pk, 1216 }, c_obj = { obj16, 16 };
+        coax_rv_u8 c_aad = { (const uint8_t *)aad.data(), (int64_t)aad.size() };
+        coax_rv_u8 c_pl  = { (const uint8_t *)plain.data(), (int64_t)plain.size() };
+        coax_rv_u8 c_rnd = { rand88, 88 };
+        coax_v_u8  c_box = { box.data(), (int64_t)box.size() };
+        coax_v_t_OaciSessionKeys c_ck = { &cli_k, 1 };
+        int64_t blen = oaci_seal_request_tier1(c_pub, 1, c_obj, c_aad, c_pl, c_rnd, c_box, c_ck);
+        if (blen <= 0 || !cli_k.ok) { fprintf(stderr, "[verify-oaci] FAIL seal_request_tier1\n"); return 1; }
+        std::vector<char> box_b64((size_t)blen * 2u + 16u, 0);
+        psionic_b64_encode_buf(box.data(), (size_t)blen, box_b64.data(), box_b64.size());
+        std::string hbody = "{\"routing_aad\":" + aad + ",\"oa3e_box_b64\":\"" + box_b64.data() + "\"}";
+        std::string rbody;
+        if (!tpu_http_raw_call(host, port, "POST", "/v1/oaci/infer", nullptr, hbody, st, rbody) || st != 200) {
+            fprintf(stderr, "[verify-oaci] FAIL POST /v1/oaci/infer JSON status=%d body=%s\n", st, rbody.c_str());
+            return 1;
+        }
+        std::string bu_obj, lc_v, sig_v, f_arr;
+        if (!json_find_top_field(rbody, "blind_usage", bu_obj) ||
+            !json_find_top_field(bu_obj, "logit_commit_sha256", lc_v) || lc_v == "null") {
+            fprintf(stderr, "[verify-oaci] FAIL JSON missing non-null logit_commit_sha256: %s\n", rbody.c_str());
+            return 1;
+        }
+        std::string lc_hex = unquote_json_str(lc_v);
+        uint8_t lc_b[32] = {0};
+        if (lc_hex.size() != 64u || psionic_hex_decode_exact(lc_hex.c_str(), lc_b, 32u) != 0) {
+            fprintf(stderr, "[verify-oaci] FAIL invalid logit_commit_sha256 hex: %s\n", lc_hex.c_str());
+            return 1;
+        }
+        fprintf(stderr, "[verify-oaci] PASS POST /v1/oaci/infer (0x0201 JSON): HTTP 200 | IR7 logit_commit_sha256=%s\n", lc_hex.c_str());
+    }
+
+    /* Probe 2: POST /v1/oaci/infer (SSE Orthogonal PQ 0x0301 + IR7 logit_commit_sha256 + SHRINCS verify + unseal) */
+    {
+        std::string rid = "oaci-tpu-sse-" + std::to_string((unsigned long long)now_ms + 1ULL);
+        std::string lora_field = has_lora ? ("\"" + lora_hex + "\"") : "null";
+        std::string aad = "{\"v\":\"openagents.oaci.v1\",\"request_id\":\"" + rid +
+            "\",\"min_tier\":\"open\",\"model_merkle_root\":\"" + mmr_hex +
+            "\",\"lora_sha256\":" + lora_field +
+            ",\"max_tokens\":16,\"prompt_token_bound\":256,\"pad_bucket_bytes\":256,\"zdr_required\":true,"
+            "\"crypto_policy\":{\"require_orthogonal_pq\":true,\"banned_family_mask\":0,\"require_pq_receipt\":true},"
+            "\"issued_at_ms\":" + std::to_string(now_ms) + ",\"expires_at_ms\":" + std::to_string(now_ms + 60000) + "}";
+        std::string plain = "{\"_oaci_bind\":{\"request_id\":\"" + rid + "\",\"model_merkle_root\":\"" + mmr_hex +
+            "\",\"lora_sha256\":" + lora_field + ",\"max_tokens\":16,\"cache_policy\":\"memory_only\"},"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Capital of Japan in one word:\"}],\"max_tokens\":16,\"temperature\":0}";
+        uint8_t obj16[16] = {0}, rand136[136] = {0};
+        psionic_csprng_bytes(obj16, sizeof(obj16));
+        psionic_csprng_bytes(rand136, sizeof(rand136));
+        std::vector<uint8_t> box(plain.size() + 20000u, 0);
+        coax_t_OaciSessionKeys cli_k{};
+        coax_rv_u8 c_pub = { ortho_pk.data(), 8837 }, c_empty = { nullptr, 0 }, c_obj = { obj16, 16 };
+        coax_rv_u8 c_aad = { (const uint8_t *)aad.data(), (int64_t)aad.size() };
+        coax_rv_u8 c_pl  = { (const uint8_t *)plain.data(), (int64_t)plain.size() };
+        coax_rv_u8 c_rnd = { rand136, 136 };
+        coax_v_u8  c_box = { box.data(), (int64_t)box.size() };
+        coax_v_t_OaciSessionKeys c_ck = { &cli_k, 1 };
+        int64_t blen = oaci_seal_request_ortho_xmh(c_pub, c_empty, c_empty, 1, c_obj, 0, c_aad, c_pl, c_rnd, c_empty, c_box, c_ck);
+        if (blen <= 0 || !cli_k.ok) { fprintf(stderr, "[verify-oaci] FAIL seal_request_ortho_xmh\n"); return 1; }
+        std::vector<char> box_b64((size_t)blen * 2u + 16u, 0);
+        psionic_b64_encode_buf(box.data(), (size_t)blen, box_b64.data(), box_b64.size());
+        std::string hbody = "{\"routing_aad\":" + aad + ",\"oa3e_box_b64\":\"" + box_b64.data() + "\"}";
+        std::string sse;
+        if (!tpu_http_raw_call(host, port, "POST", "/v1/oaci/infer", "Accept: text/event-stream\r\n", hbody, st, sse) || st != 200) {
+            fprintf(stderr, "[verify-oaci] FAIL POST /v1/oaci/infer SSE status=%d\n", st);
+            return 1;
+        }
+        std::string unsealed_reply, ir7_hex, rc_obj, sig_b64_s;
+        uint64_t chunk_k = 0;
+        size_t pos = 0;
+        while (pos < sse.size()) {
+            size_t nl = sse.find('\n', pos);
+            if (nl == std::string::npos) nl = sse.size();
+            std::string ln = sse.substr(pos, nl - pos);
+            pos = nl + 1;
+            if (ln.size() > 6 && ln.compare(0, 6, "data: ") == 0) {
+                std::string ev = ln.substr(6);
+                std::string tp;
+                if (!json_find_top_field(ev, "type", tp)) continue;
+                tp = unquote_json_str(tp);
+                if (tp == "chunk") {
+                    std::string fb;
+                    if (json_find_top_field(ev, "frame_b64", fb)) {
+                        fb = unquote_json_str(fb);
+                        std::vector<uint8_t> fr(fb.size() + 4u, 0), op(4096, 0);
+                        size_t fn = 0;
+                        if (psionic_b64_decode_buf(fb.data(), fb.size(), fr.data(), fr.size(), &fn) == 0) {
+                            coax_rv_u8 c_kr = { cli_k.k_resp.e, 32 }, c_np = { cli_k.n_resp_prefix.e, 16 };
+                            coax_rv_u8 c_id = { (const uint8_t *)rid.data(), (int64_t)rid.size() };
+                            coax_rv_u8 c_fr = { fr.data(), (int64_t)fn };
+                            coax_v_u8 c_op = { op.data(), (int64_t)op.size() };
+                            int64_t on = oaci_open_resp_chunk(c_kr, c_np, c_id, chunk_k++, 0, 256, c_fr, c_op);
+                            if (on > 0) unsealed_reply.append((const char *)op.data(), (size_t)on);
+                        }
+                    }
+                } else if (tp == "ir7_commit") {
+                    if (json_find_top_field(ev, "logit_commit_sha256", v)) ir7_hex = unquote_json_str(v);
+                } else if (tp == "blind_usage") {
+                    (void)json_find_top_field(ev, "receipt", rc_obj);
+                    if (json_find_top_field(ev, "signature_b64", v)) sig_b64_s = unquote_json_str(v);
+                }
+            }
+        }
+        if (ir7_hex.size() != 64u || rc_obj.empty() || sig_b64_s.empty()) {
+            fprintf(stderr, "[verify-oaci] FAIL SSE missing ir7_commit / blind_usage: %s\n", sse.c_str());
+            return 1;
+        }
+        coax_t_OaciBlindUsage bu{};
+        bu.request_id_len = (int64_t)rid.size();
+        memcpy(bu.request_id.e, rid.data(), rid.size());
+        tpu_oaci_sha256_raw((const uint8_t *)aad.data(), aad.size(), bu.routing_aad_sha256.e);
+        bu.at_level = 1;
+        memcpy(bu.model_merkle_root.e, mmr_b, 32u);
+        bu.has_lora = has_lora ? 1 : 0;
+        memcpy(bu.lora_sha256.e, lora_b, 32u);
+        if (json_find_top_field(rc_obj, "prompt_tokens", v)) bu.prompt_tokens = strtoull(v.c_str(), nullptr, 10);
+        if (json_find_top_field(rc_obj, "completion_tokens", v)) bu.completion_tokens = strtoull(v.c_str(), nullptr, 10);
+        if (json_find_top_field(rc_obj, "chunk_count", v)) bu.chunk_count = strtoull(v.c_str(), nullptr, 10);
+        if (json_find_top_field(rc_obj, "finish_reason", v)) {
+            std::string fr = unquote_json_str(v);
+            bu.finish_reason = (fr == "length") ? 1 : ((fr == "error") ? 3 : 0);
+        }
+        if (json_find_top_field(rc_obj, "frames_sha256", v)) psionic_hex_decode_exact(unquote_json_str(v).c_str(), bu.frames_sha256.e, 32u);
+        if (json_find_top_field(rc_obj, "sealed_usage_sha256", v)) psionic_hex_decode_exact(unquote_json_str(v).c_str(), bu.sealed_usage_sha256.e, 32u);
+        if (json_find_top_field(rc_obj, "logit_commit_sha256", v)) {
+            bu.has_logit_commit = 1;
+            psionic_hex_decode_exact(unquote_json_str(v).c_str(), bu.logit_commit_sha256.e, 32u);
+        }
+        if (json_find_top_field(rc_obj, "issued_at_ms", v)) bu.issued_at_ms = strtoull(v.c_str(), nullptr, 10);
+
+        std::vector<uint8_t> sh_sig(5000, 0);
+        size_t sh_sig_n = 0;
+        if (psionic_b64_decode_buf(sig_b64_s.data(), sig_b64_s.size(), sh_sig.data(), sh_sig.size(), &sh_sig_n) != 0 || sh_sig_n == 0) {
+            fprintf(stderr, "[verify-oaci] FAIL decode SHRINCS signature\n");
+            return 1;
+        }
+        coax_v_t_SlhDsaWork c_ws = { slh_ws.get(), 1 };
+        coax_rv_u8 c_spk = { sh_pk, 32 }, c_ssig = { sh_sig.data(), (int64_t)sh_sig_n };
+        if (!oaci_verify_blind_usage_shrincs(bu, c_ws, c_spk, c_ssig)) {
+            fprintf(stderr, "[verify-oaci] FAIL SHRINCS blind_usage signature verification\n");
+            return 1;
+        }
+        fprintf(stderr, "[verify-oaci] PASS POST /v1/oaci/infer (0x0301 Ortho-XMH + SHRINCS + IR7): unsealed='%s' | logit_commit_sha256=%s\n",
+                unsealed_reply.c_str(), ir7_hex.c_str());
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -7919,6 +10103,7 @@ int main(int argc, char **argv) {
     bool show_help = false;
     if (!parse_serve_cli(argc, argv, cli, show_help)) { print_usage(); return 1; }
     if (show_help) { print_usage(); return 0; }
+    if (!cli.verify_oaci_addr.empty()) return run_verify_oaci_live(cli.verify_oaci_addr);
     if (cli.model_dir.empty()) { print_usage(); return 1; }
 
     if (cli.metrics_token.empty()) {
@@ -7957,7 +10142,7 @@ int main(int argc, char **argv) {
 
     ServeRuntime rt;
     rt.start(&eng);
-    fprintf(stderr, "[q4-serve] Listening on http://%s:%d (GET /health, GET /metrics, GET /v1/models, GET/POST /v1/lora/bank, POST /v1/chat/completions, POST /v1/lora)\n",
+    fprintf(stderr, "[q4-serve] Listening on http://%s:%d (GET /health, GET /metrics, GET /v1/models, GET /v1/oaci/keys, POST /v1/oaci/infer, GET/POST /v1/lora/bank, POST /v1/chat/completions, POST /v1/lora)\n",
             cli.host.c_str(), cli.port);
     fflush(stderr);
 

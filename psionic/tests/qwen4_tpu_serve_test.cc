@@ -349,6 +349,271 @@ static int test_oo06_exec_vm_tpu_hook_and_span_digest(void) {
     return 0;
 }
 
+static int test_rc07_token_compacted_moe_and_adversarial_overflow(void) {
+    CHECK(tpu_q4_moe_bucket_cap(128, 8, 256) == 16, "N=128 -> Cap=16 (8x FLOP reduction)");
+    CHECK(tpu_q4_moe_bucket_cap(1024, 8, 256) == 56, "N=1024 -> Cap=56 (18.3x FLOP reduction)");
+    CHECK(tpu_q4_moe_bucket_cap(2048, 8, 256) == 112, "N=2048 -> Cap=112 (18.3x FLOP reduction)");
+
+    /* Adversarial 100% single-expert routing: all N=64 tokens route to expert 7 with Cap=16 (3 overflow passes!) */
+    const int N = 64, EL = 32, CAP = 16;
+    std::vector<float> mw((size_t)(N * EL), 0.0f), tv((size_t)N), es((size_t)EL), out_b((size_t)N, 0.0f), out_d((size_t)N, 0.0f);
+    for (int i = 0; i < N; i++) {
+        tv[(size_t)i] = 0.25f * (float)(i + 1);
+        mw[(size_t)(7 * N + i)] = 0.6f;
+        mw[(size_t)((i % EL) * N + i)] += 0.4f;
+    }
+    for (int e = 0; e < EL; e++) es[(size_t)e] = 1.1f + 0.05f * (float)e;
+    for (int i = 0; i < N; i++) {
+        float acc = 0.0f;
+        for (int e = 0; e < EL; e++) acc += mw[(size_t)(e * N + i)] * (tv[(size_t)i] * es[(size_t)e]);
+        out_d[(size_t)i] = acc;
+    }
+    coax_v_f32 c_mw{ mw.data(), (int64_t)mw.size() };
+    coax_v_f32 c_tv{ tv.data(), (int64_t)tv.size() };
+    coax_v_f32 c_es{ es.data(), (int64_t)es.size() };
+    coax_v_f32 c_ob{ out_b.data(), (int64_t)out_b.size() };
+    int64_t ov = tpu_q4_moe_bucket_eval_ref(N, EL, CAP, c_mw, c_tv, c_es, c_ob);
+    CHECK(ov == 3, "expected 3 overflow passes (64 tokens / Cap=16 - 1), got %lld", (long long)ov);
+    for (int i = 0; i < N; i++) {
+        CHECK(fabsf(out_b[(size_t)i] - out_d[(size_t)i]) < 1e-4f,
+              "overflow parity mismatch at tok %d: bucket=%g dense=%g", i, out_b[(size_t)i], out_d[(size_t)i]);
+    }
+    return 0;
+}
+
+static int test_rc08_s4_fp8_quant_and_authority_admit(void) {
+    /* 1. #authority tpu_q4_weight_quant_admit hardware/precision matrix */
+    CHECK(tpu_q4_weight_quant_admit(COAX_TpuWeightQuant_moe_int8, COAX_TpuAccelGen_v5e, 8, 2048, 1024, 128), "v5e admits moe-int8");
+    CHECK(!tpu_q4_weight_quant_admit(COAX_TpuWeightQuant_moe_int4, COAX_TpuAccelGen_v5e, 8, 2048, 1024, 128), "v5e rejects moe-int4");
+    CHECK(tpu_q4_weight_quant_admit(COAX_TpuWeightQuant_moe_int4, COAX_TpuAccelGen_v6e, 8, 2048, 1024, 128), "v6e admits native s4 moe-int4");
+    CHECK(tpu_q4_weight_quant_admit(COAX_TpuWeightQuant_fp8, COAX_TpuAccelGen_v6e, 8, 2048, 1024, 128), "v6e admits fp8");
+    CHECK(!tpu_q4_weight_quant_admit(COAX_TpuWeightQuant_nvfp4, COAX_TpuAccelGen_v6e, 8, 2048, 1024, 128), "TPU rejects CUDA nvfp4");
+    CHECK(tpu_q4_default_long_prefill_chunk(COAX_TpuAccelGen_v5e, 32768) == 1024, "v5e default WY long_T=1024");
+    CHECK(tpu_q4_default_long_prefill_chunk(COAX_TpuAccelGen_v6e, 32768) == 2048, "v6e default WY long_T=2048");
+
+    /* 2. Native S4 (2-nibble [-7, +7] + group-128 f32 scales) & FP8 E4M3FN row packing accuracy */
+    Qwen4TpuEngine eng;
+    eng.init_e4m3_table();
+    const int K = 2048, NG = K / 128;
+    std::vector<uint16_t> row_bf16((size_t)K);
+    uint32_t st = 0xCAFEBABEu;
+    for (int j = 0; j < K; j++) {
+        st = st * 1664525u + 1013904223u;
+        float u = ((float)(st >> 8) / 16777216.0f) * 2.0f - 1.0f;
+        row_bf16[(size_t)j] = q4_f32_to_bf16(u * ((j & 128) ? 0.06f : 0.015f));
+    }
+    std::vector<uint8_t> s4_packed((size_t)(K / 2), 0);
+    std::vector<float> s4_sc((size_t)NG, 0.0f);
+    Qwen4TpuEngine::pack_moe_s4_row_g128(row_bf16.data(), K, s4_packed.data(), s4_sc.data());
+    double s4_err2 = 0.0, ref2 = 0.0;
+    for (int j = 0; j < K; j++) {
+        uint8_t byte = s4_packed[(size_t)(j >> 1)];
+        uint8_t nib = (j & 1) ? ((byte >> 4) & 0x0Fu) : (byte & 0x0Fu);
+        int q = (nib & 8u) ? ((int)nib - 16) : (int)nib;
+        float dq = (float)q * s4_sc[(size_t)(j / 128)];
+        float rf = q4_bf16_to_f32(row_bf16[(size_t)j]);
+        s4_err2 += (double)(dq - rf) * (double)(dq - rf);
+        ref2 += (double)rf * (double)rf;
+    }
+    CHECK(sqrt(s4_err2 / ref2) < 0.09, "S4 group-128 relative error too high: %.4f", sqrt(s4_err2 / ref2));
+
+    std::vector<uint8_t> fp8_row((size_t)K, 0);
+    float fp8_sc = 0.0f;
+    eng.pack_moe_fp8_row(row_bf16.data(), K, fp8_row.data(), fp8_sc);
+    double fp8_err2 = 0.0;
+    for (int j = 0; j < K; j++) {
+        float dq = eng.decode_e4m3fn_u8(fp8_row[(size_t)j]) * fp8_sc;
+        float rf = q4_bf16_to_f32(row_bf16[(size_t)j]);
+        fp8_err2 += (double)(dq - rf) * (double)(dq - rf);
+    }
+    CHECK(sqrt(fp8_err2 / ref2) < 0.04, "FP8 E4M3FN relative error too high: %.4f", sqrt(fp8_err2 / ref2));
+
+    /* 3. CLI flags: --weight-quant moe-int4 | fp8, --drafter dflash2, --dflash-dir, --no-dflash */
+    const char *argv_rc8[] = {
+        "psionic-qwen4-tpu-serve", "--model-dir", "/mnt/q4/model",
+        "--weight-quant", "moe-int4", "--drafter", "dflash2",
+        "--dflash-dir", "/mnt/q4/dflash2", "--max-slots", "256"
+    };
+    ServeCliConfig cli;
+    bool help = false;
+    CHECK(parse_serve_cli((int)(sizeof(argv_rc8) / sizeof(argv_rc8[0])), (char **)argv_rc8, cli, help) && !help,
+          "parse RC-08 CLI flags");
+    CHECK(cli.weight_quant == "moe-int4" && !cli.moe_int8 && cli.spec_mode == "dflash2" &&
+          cli.dflash_dir == "/mnt/q4/dflash2" && cli.max_slots == 256, "RC-08 CLI values");
+    return 0;
+}
+
+static bool check_mlir_func_unique_ssa_defs(const std::string &mlir, const char *mod_name) {
+    size_t pos = 0;
+    while (true) {
+        size_t f0 = mlir.find("func.func ", pos);
+        if (f0 == std::string::npos) break;
+        size_t f1 = mlir.find("func.func ", f0 + 10);
+        if (f1 == std::string::npos) f1 = mlir.size();
+        std::string fn = mlir.substr(f0, f1 - f0);
+        size_t at = fn.find('@');
+        std::string fname = (at != std::string::npos) ? fn.substr(at, fn.find('(', at) - at) : "@unknown";
+
+        std::vector<std::map<std::string, int>> scopes(1);
+        auto check_def = [&](const std::string &nm, int lno) -> bool {
+            for (const auto &sc : scopes) {
+                auto it = sc.find(nm);
+                if (it != sc.end()) {
+                    fprintf(stderr, "SSA SHADOW/REDEF in %s %s: %s at line %d (in-scope from line %d)\n",
+                            mod_name, fname.c_str(), nm.c_str(), lno, it->second);
+                    return false;
+                }
+            }
+            scopes.back()[nm] = lno;
+            return true;
+        };
+
+        int line_no = 1;
+        size_t lp = 0;
+        while (lp < fn.size()) {
+            size_t nl = fn.find('\n', lp);
+            if (nl == std::string::npos) nl = fn.size();
+            std::string ln = fn.substr(lp, nl - lp);
+            lp = nl + 1;
+
+            /* 1. LHS SSA def: whitespace + %name (:N)? = */
+            size_t i = 0;
+            while (i < ln.size() && (ln[i] == ' ' || ln[i] == '\t')) i++;
+            if (i < ln.size() && ln[i] == '%') {
+                size_t j = i + 1;
+                while (j < ln.size() && (isalnum((unsigned char)ln[j]) || ln[j] == '_')) j++;
+                size_t k = j;
+                if (k < ln.size() && ln[k] == ':') { k++; while (k < ln.size() && isdigit((unsigned char)ln[k])) k++; }
+                while (k < ln.size() && ln[k] == ' ') k++;
+                if (k < ln.size() && ln[k] == '=' && (k + 1 >= ln.size() || ln[k + 1] != '=')) {
+                    if (!check_def(ln.substr(i, j - i), line_no)) return false;
+                }
+            }
+            /* 2. Function signature or ^bb0 block arguments: %name: tensor< */
+            size_t p = 0;
+            while ((p = ln.find('%', p)) != std::string::npos) {
+                size_t j = p + 1;
+                while (j < ln.size() && (isalnum((unsigned char)ln[j]) || ln[j] == '_')) j++;
+                if (j < ln.size() && ln[j] == ':' && j + 1 < ln.size() && ln[j + 1] == ' ') {
+                    if (!check_def(ln.substr(p, j - p), line_no)) return false;
+                }
+                p = j;
+            }
+            /* 3. Track region braces { ... } outside quotes */
+            bool in_q = false;
+            for (size_t bi = 0; bi < ln.size(); bi++) {
+                char ch = ln[bi];
+                if (ch == '"') in_q = !in_q;
+                else if (!in_q && ch == '{') scopes.emplace_back();
+                else if (!in_q && ch == '}' && scopes.size() > 1) scopes.pop_back();
+            }
+            line_no++;
+        }
+        pos = f1;
+    }
+    return true;
+}
+
+static int test_rc08_dflash2_wy_mlir_and_ir7_oaci_commit(void) {
+    /* 1. Emit & verify StableHLO modules for WY prefill (T=1024 + moe_int4), DFlash2 ctx_kv + draft, K=7 verify, stride-8 commit */
+    std::vector<uint8_t> mlir(4 * 1024 * 1024, 0);
+    coax_v_u8 out{ mlir.data(), (int64_t)mlir.size() };
+
+    coax_t_TpuQ4ServeCfg cfg = tpu_q4_serve_default_cfg();
+    cfg.max_slots = 16;
+    cfg.prefill_chunk = 1024;
+    cfg.moe_int8 = false;
+    cfg.moe_quant = 2; /* moe_int4 */
+    cfg.moe_group_size = 128;
+    cfg.enable_wy_prefill = true;
+    cfg.emit_dflash_taps = true;
+    cfg.moe_dense_min_n = 8;
+    CHECK(tpu_q4_serve_cfg_valid(cfg), "WY + moe_int4 + DFlash2 config valid");
+
+    coax_t_TpuEmitResult r_pf = tpu_q4_emit_serve_prefill_module(out, cfg);
+    CHECK(r_pf.status == COAX_TpuEmitStatus_ok && r_pf.written > 10000, "emit WY T=1024 moe_int4 prefill");
+    std::string pf_s((const char *)mlir.data(), (size_t)r_pf.written);
+    CHECK(pf_s.find("i4>") != std::string::npos && pf_s.find("tensor<16x4x64x64xf32>") != std::string::npos,
+          "WY 16x4x64x64 chunk tensor + i4 weights present in StableHLO");
+    CHECK(check_mlir_func_unique_ssa_defs(pf_s, "prefill_wy_t1024_int4"), "unique SSA in WY T=1024 prefill");
+
+    cfg.prefill_chunk = 32;
+    cfg.moe_int8 = true;
+    cfg.moe_quant = 1;
+    coax_t_TpuEmitResult r_pfh = tpu_q4_emit_serve_prefill_h_module(out, cfg);
+    CHECK(r_pfh.status == COAX_TpuEmitStatus_ok && check_mlir_func_unique_ssa_defs(std::string((const char *)mlir.data(), (size_t)r_pfh.written), "prefill_h_t32_df"),
+          "unique SSA in prefill_h_t32_df");
+
+    cfg.batch_size = 16;
+    coax_t_TpuEmitResult r_dec = tpu_q4_emit_serve_decode_module(out, cfg);
+    CHECK(r_dec.status == COAX_TpuEmitStatus_ok && check_mlir_func_unique_ssa_defs(std::string((const char *)mlir.data(), (size_t)r_dec.written), "decode_b16_df"),
+          "unique SSA in decode_b16_df");
+
+    coax_t_TpuEmitResult r_df_kv = tpu_q4_emit_dflash_ctx_kv_module(out, 8, 4, 1024);
+    CHECK(r_df_kv.status == COAX_TpuEmitStatus_ok && r_df_kv.written > 1000 &&
+          check_mlir_func_unique_ssa_defs(std::string((const char *)mlir.data(), (size_t)r_df_kv.written), "dflash_ctx_kv"), "emit DFlash2 ctx_kv module");
+
+    coax_t_TpuEmitResult r_df = tpu_q4_emit_dflash_draft_module(out, 8, 248320, 4);
+    CHECK(r_df.status == COAX_TpuEmitStatus_ok && r_df.written > 5000 &&
+          check_mlir_func_unique_ssa_defs(std::string((const char *)mlir.data(), (size_t)r_df.written), "dflash_draft"), "emit DFlash2 5-layer TP=8 draft module");
+
+    cfg.batch_size = 1;
+    cfg.prefill_chunk = 64;
+    coax_t_TpuEmitResult r_v7 = tpu_q4_emit_serve_verify_module(out, cfg, 7, 4);
+    CHECK(r_v7.status == COAX_TpuEmitStatus_ok && r_v7.written > 10000 &&
+          check_mlir_func_unique_ssa_defs(std::string((const char *)mlir.data(), (size_t)r_v7.written), "verify_k7"), "emit K=7 verify module");
+
+    coax_t_TpuEmitResult r_sc8 = tpu_q4_emit_spec_commit_ex_module(out, cfg, 4, 8);
+    CHECK(r_sc8.status == COAX_TpuEmitStatus_ok && r_sc8.written > 500 &&
+          check_mlir_func_unique_ssa_defs(std::string((const char *)mlir.data(), (size_t)r_sc8.written), "spec_commit_8"), "emit stride-8 spec_commit module");
+
+    /* 2. IR7 top-128 record packing + Merkle root + OACI v1 SHRINCS blind_usage roundtrip */
+    int32_t tids[128];
+    float tlogs[128];
+    for (int k = 0; k < 128; k++) { tids[k] = 100 + k; tlogs[k] = 18.5f - 0.125f * (float)k; }
+    InferRequest req;
+    req.collect_ir7 = true;
+    req.append_ir7_step(tids, tlogs, 128);
+    req.append_ir7_step(tids, tlogs, 128);
+    CHECK(req.ir7_count == 2 && req.ir7_recs.size() == 2u * 768u, "2 IR7 768-byte records packed");
+
+    uint8_t jctx[32], root32[32] = {0}, mmr[32];
+    memset(jctx, 0x42, 32);
+    memset(mmr, 0x77, 32);
+    coax_v_u8 c_jc{ jctx, 32 }, c_rc{ req.ir7_recs.data(), (int64_t)req.ir7_recs.size() }, c_rt{ root32, 32 };
+    CHECK(pqp_top128_cpu_commit(2, 16u, c_jc, c_rc, c_rt), "pqp_top128_cpu_commit succeeded");
+    bool non_zero = false;
+    for (int i = 0; i < 32; i++) if (root32[i] != 0) non_zero = true;
+    CHECK(non_zero, "logit_commit_sha256 must be non-zero");
+
+    PsionicOaciCtx oaci{};
+    CHECK(psionic_oaci_init_ex(&oaci, 1, 0x0201u, mmr, nullptr, nullptr, nullptr, 4096, 32768) == 0, "psionic_oaci_init_ex");
+    coax_t_OaciBlindUsage bu{};
+    bu.request_id_len = 8;
+    memcpy(bu.request_id.e, "req-ir71", 8);
+    memcpy(bu.routing_aad_sha256.e, jctx, 32);
+    bu.at_level = 1;
+    memcpy(bu.model_merkle_root.e, mmr, 32);
+    bu.prompt_tokens = 16;
+    bu.completion_tokens = 2;
+    bu.chunk_count = 1;
+    bu.has_logit_commit = 1;
+    memcpy(bu.logit_commit_sha256.e, root32, 32);
+    bu.issued_at_ms = 1700000000000ULL;
+
+    std::vector<uint8_t> sh_sig(4321, 0);
+    coax_v_t_SlhDsaWork c_ws{ &oaci.slh_ws, 1 };
+    coax_v_t_ShrincsState c_st{ &oaci.shrincs_st, 1 };
+    coax_rv_u8 c_sk{ oaci.shrincs_sk, 80 }, c_pk{ oaci.shrincs_pk, 32 };
+    coax_v_u8 c_out{ sh_sig.data(), (int64_t)sh_sig.size() };
+    int64_t slen = oaci_sign_blind_usage_shrincs(bu, c_ws, c_st, c_sk, c_out);
+    CHECK(slen > 0, "SHRINCS blind_usage signed");
+    coax_rv_u8 c_sig{ sh_sig.data(), slen };
+    CHECK(oaci_verify_blind_usage_shrincs(bu, c_ws, c_pk, c_sig), "SHRINCS blind_usage verified with IR7 logit_commit_sha256");
+    psionic_oaci_destroy(&oaci);
+    return 0;
+}
+
 int main(void) {
     if (test_fp8_e4m3_table_and_rne() != 0) return 1;
     if (test_nvfp4_qdq_rne_and_blocks() != 0) return 1;
@@ -356,6 +621,9 @@ int main(void) {
     if (test_salted_prefix_pool_c16_isolation_and_zdr_zeroing() != 0) return 1;
     if (test_prometheus_metrics_and_supervisor_status() != 0) return 1;
     if (test_oo06_exec_vm_tpu_hook_and_span_digest() != 0) return 1;
-    printf("PASS: qwen4_tpu_serve_test (FP8/NVFP4 + C=16 Salted Prefix/ZDR + Prometheus /metrics + OO-06 exec-vm green)\n");
+    if (test_rc07_token_compacted_moe_and_adversarial_overflow() != 0) return 1;
+    if (test_rc08_s4_fp8_quant_and_authority_admit() != 0) return 1;
+    if (test_rc08_dflash2_wy_mlir_and_ir7_oaci_commit() != 0) return 1;
+    printf("PASS: qwen4_tpu_serve_test (RC-07 Bucketed MoE + RC-08 WY/S4/FP8/DFlash2 + OACI/IR7 + Prefix/ZDR + Metrics + exec-vm green)\n");
     return 0;
 }
