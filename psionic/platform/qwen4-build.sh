@@ -72,6 +72,7 @@ cat > "$bundle_src" <<EOF
 #load "$repo/psionic/lib/qwen4/mtp.coax";
 #load "$repo/psionic/lib/qwen4/ngram-ast-draft.coax";
 #load "$repo/psionic/lib/qwen4/dflash.coax";
+#load "$repo/psionic/lib/qwen4/gdn-wy.coax";
 #load "$repo/psionic/lib/qwen4/vision.coax";
 #load "$repo/psionic/lib/qwen4/hw-policy.coax";
 #load "$repo/psionic/lib/qwen4/memory-budget.coax";
@@ -122,7 +123,7 @@ pids=()
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-gguf.c" -o "$out/obj/qwen4-gguf.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-tokenizer.c" -o "$out/obj/qwen4-tokenizer.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/l3-cache.c" -o "$out/obj/l3-cache.o" & pids+=($!)
-/usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-metal.c" -o "$out/obj/qwen4-metal.o" & pids+=($!)
+/usr/bin/clang -x objective-c -fobjc-arc "${cflags[@]}" -Wno-deprecated-declarations -c "$here/qwen4-metal.c" -o "$out/obj/qwen4-metal.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-serve.c" -o "$out/obj/qwen4-serve.o" & pids+=($!)
 /usr/bin/clang -std=c11 "${cflags[@]}" -c "$here/qwen4-cli.c" -o "$out/obj/qwen4-cli.o" & pids+=($!)
 if [[ -f "$here/qwen4-vision.c" ]]; then

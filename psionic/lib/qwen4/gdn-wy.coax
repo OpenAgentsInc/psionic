@@ -1,0 +1,773 @@
+// Hardware-exact 64-token chunkwise UT-transform WY Gated DeltaNet mathematical oracle
+// (RC-01 / RC-09, Yang et al. ICLR 2025): 6-step parallel block-doubling unit-lower-triangular
+// inversion (I + A)^{-1}, FP32 & BF16-MMA two-stage WY prep + inter-chunk state/output scan,
+// and bit-bounded equivalence checks against sequential `q4_deltanet_step_scan`.
+#load "deltanet.coax";
+#authority;
+
+Q4_GDN_WY_CHUNK :: 64;
+Q4_GDN_WY_UT_STEPS :: 6;
+
+// IEEE 754 round-to-nearest-even FP32 -> BF16 (stored in upper 16 bits of f32).
+q4_gdn_wy_round_bf16 :: (x: f32) -> f32 #export_c #effects(all) {
+    bits := f32_bits(x);
+    lsb := (bits >> 16) & 1;
+    rounded := bits + 0x7fff + lsb;
+    return f32_from_bits(rounded & 0xffff0000);
+}
+
+// Per-chunk f32 scratch required by `q4_gdn_wy64_scan`:
+//   gamma [64] + A [4096] + T [4096] + M [4096] + P_tmp [1024]
+//   + Q_op [64*D] + K_op [64*D] + W [64*D] + U [64*D] + U_act [64*D].
+q4_gdn_wy64_chunk_scratch_count :: (head_dim: int) -> int #export_c #effects(all) {
+    return Q4_GDN_WY_CHUNK + 3 * Q4_GDN_WY_CHUNK * Q4_GDN_WY_CHUNK + 1024 + 5 * Q4_GDN_WY_CHUNK * head_dim;
+}
+
+q4_gdn_wy64_work_count :: (s: Q4DeltaWyShape, tokens: int) -> int #export_c #effects(all) {
+    return q4_delta_wy_scan_work_count(s, tokens) + q4_gdn_wy64_chunk_scratch_count(s.head_dim);
+}
+
+// 6-step parallel block-doubling inversion of unit lower-triangular `I + A` (`1 <= l <= 64`).
+// At doubling step `p in 0..<6` (`blk = 2^p in {1, 2, 4, 8, 16, 32}`), every aligned `blk x blk`
+// diagonal block of `t_mat` already holds `(I + A_diag)^{-1}`, and adjacent block pairs merge via:
+//   P      = T_{11} @ A_{10}           ([h1 x blk])
+//   T_{10} = -P @ T_{00}               ([h1 x blk])
+q4_gdn_wy_invert_ut64_f32 :: (
+    a_mat: [] const f32, l: int, t_mat: [] f32, p_tmp: [] f32
+) #export_c #effects(all) {
+    for i: 0..<l {
+        for j: 0..<l {
+            t_mat[i * l + j] = ifx i == j then 1.0f32 else 0.0f32;
+        }
+    }
+    blk := 1;
+    while blk < l { // mutant: equivalent // when blk == l, b0 < l - blk is 0 < 0 (false)
+        b0 := 0;
+        while b0 < l - blk { // mutant: equivalent // when b0 == l - blk, rem == 0 and h1 == 0 so inner loops run 0 times
+            b1 := b0 + blk;
+            r_end := ifx b1 + blk < l then b1 + blk else l; // mutant: equivalent // b1 + blk == l yields identical r_end
+            t11 := t_mat[b1 * l ..< r_end * l];
+            h1 := r_end - b1;
+            for r: 0..<h1 {
+                for k: 0..<blk {
+                    sum_p: f32 = 0.0f32;
+                    for m: 0..<h1 {
+                        sum_p += t11[r * l + (b1 + m)] * a_mat[(b1 + m) * l + (b0 + k)];
+                    }
+                    p_tmp[r * blk + k] = sum_p;
+                }
+            }
+            for r: 0..<h1 {
+                row_b1 := (b1 + r) * l;
+                for c: 0..<blk {
+                    sum_t: f32 = 0.0f32;
+                    for k: 0..<blk {
+                        sum_t += p_tmp[r * blk + k] * t_mat[(b0 + k) * l + (b0 + c)];
+                    }
+                    t_mat[row_b1 + (b0 + c)] = -sum_t;
+                }
+            }
+            b0 += 2 * blk;
+        }
+        blk *= 2;
+    }
+}
+
+// Stage 1 (mirrors `q4k_gdn_wy_prep64_mma` / `q4_gdn_wy_prep64_tc`):
+// Computes cumulative log-decay `gamma`, strictly lower-triangular `A`, 6-step UT inverse `T = (I + A)^{-1}`,
+// WY factors `W [l, D]`, `U [l, D]`, and causal decayed query-key matrix `M [l, l]`.
+q4_gdn_wy_prep_chunk64 :: (
+    head_dim: int, chunk_len: int,
+    k_stride: int, v_stride: int, gb_stride: int,
+    qk_head_off: int, v_head_off: int, hv: int, use_bf16: bool,
+    q: [] const f32, k: [] const f32, v: [] const f32,
+    g: [] const f32, beta: [] const f32,
+    gamma: [] f32, a_mat: [] f32, t_mat: [] f32, m_mat: [] f32, p_tmp: [] f32,
+    q_op: [] f32, k_op: [] f32, w_wy: [] f32, u_wy: [] f32
+) #effects(all) {
+    l := chunk_len;
+    d := head_dim;
+
+    cum_g: f64 = 0.0;
+    for i: 0..<l {
+        cum_g += f64(g[i * gb_stride + hv]);
+        gamma[i] = f32(cum_g);
+        qi_off := i * k_stride + qk_head_off;
+        row_d := i * d;
+        if use_bf16 {
+            for ik: 0..<d {
+                q_op[row_d + ik] = q4_gdn_wy_round_bf16(q[qi_off + ik]);
+                k_op[row_d + ik] = q4_gdn_wy_round_bf16(k[qi_off + ik]);
+            }
+        } else {
+            for ik: 0..<d {
+                q_op[row_d + ik] = q[qi_off + ik];
+                k_op[row_d + ik] = k[qi_off + ik];
+            }
+        }
+    }
+
+    for i: 0..<l {
+        b_i := beta[i * gb_stride + hv];
+        ri := i * d;
+        for j: 0..<l {
+            rj := j * d;
+            if j < i {
+                kk_sum: f32 = 0.0f32;
+                for ik: 0..<d { kk_sum += k_op[ri + ik] * k_op[rj + ik]; }
+                dec_ij := f32(exp(f64(gamma[i]) - f64(gamma[j])));
+                a_mat[i * l + j] = b_i * dec_ij * kk_sum;
+            } else {
+                a_mat[i * l + j] = 0.0f32;
+            }
+
+            if j <= i {
+                qk_sum: f32 = 0.0f32;
+                for ik: 0..<d { qk_sum += q_op[ri + ik] * k_op[rj + ik]; }
+                dec_ij := f32(exp(f64(gamma[i]) - f64(gamma[j])));
+                m_mat[i * l + j] = dec_ij * qk_sum;
+            } else {
+                m_mat[i * l + j] = 0.0f32;
+            }
+        }
+    }
+
+    q4_gdn_wy_invert_ut64_f32(a_mat[0 ..< l * l], l, t_mat[0 ..< l * l], p_tmp);
+
+    for j: 0..<l {
+        bj := beta[j * gb_stride + hv];
+        bg := bj * f32(exp(f64(gamma[j])));
+        kj_off := j * k_stride + qk_head_off;
+        row_d := j * d;
+        if use_bf16 {
+            for ik: 0..<d { q_op[row_d + ik] = q4_gdn_wy_round_bf16(bg * k[kj_off + ik]); }
+        } else {
+            for ik: 0..<d { q_op[row_d + ik] = bg * k[kj_off + ik]; }
+        }
+    }
+    if use_bf16 {
+        for i: 1..<l {
+            for j: 0..<i {
+                t_mat[i * l + j] = q4_gdn_wy_round_bf16(t_mat[i * l + j]);
+            }
+        }
+    }
+    for i: 0..<l {
+        t_row := i * l;
+        for ik: 0..<d {
+            sum_w: f32 = 0.0f32;
+            for j: 0..<l { sum_w += t_mat[t_row + j] * q_op[j * d + ik]; }
+            w_wy[i * d + ik] = sum_w;
+        }
+    }
+
+    for j: 0..<l {
+        bj := beta[j * gb_stride + hv];
+        vj_off := j * v_stride + v_head_off;
+        row_d := j * d;
+        if use_bf16 {
+            for jv: 0..<d { q_op[row_d + jv] = q4_gdn_wy_round_bf16(bj * v[vj_off + jv]); }
+        } else {
+            for jv: 0..<d { q_op[row_d + jv] = bj * v[vj_off + jv]; }
+        }
+    }
+    for i: 0..<l {
+        t_row := i * l;
+        for jv: 0..<d {
+            sum_u: f32 = 0.0f32;
+            for j: 0..<l { sum_u += t_mat[t_row + j] * q_op[j * d + jv]; }
+            u_wy[i * d + jv] = sum_u;
+        }
+    }
+}
+
+// Stage 2 (mirrors `q4k_gdn_wy_scan64_mma` / `q4_gdn_wy_scan_out64_tc`):
+// Updates per-head `[D, D]` state `state_head` across one `1..64` chunk without inter-step global round-trips:
+//   U_act  = U - W @ S_0^T
+//   O      = scale * ((diag(exp(gamma)) @ Q) @ S_0^T + M @ U_act)
+//   S_next = exp(gamma_{L-1}) * S_0 + U_act^T @ K_bar
+q4_gdn_wy_apply_chunk64 :: (
+    head_dim: int, chunk_len: int,
+    k_stride: int, v_stride: int,
+    qk_head_off: int, v_head_off: int, scale: f64, use_bf16: bool,
+    q: [] const f32, k: [] const f32,
+    gamma: [] const f32, m_mat: [] f32,
+    q_op: [] f32, k_op: [] f32,
+    w_wy: [] f32, u_wy: [] const f32, u_act: [] f32,
+    state_head: [] f32, out_chunk: [] f32
+) -> bool #effects(all) {
+    l := chunk_len;
+    d := head_dim;
+
+    if use_bf16 {
+        for idx: 0 ..< l * d { w_wy[idx] = q4_gdn_wy_round_bf16(w_wy[idx]); }
+        for idx: 0 ..< l * l { m_mat[idx] = q4_gdn_wy_round_bf16(m_mat[idx]); }
+    }
+
+    for i: 0..<l {
+        qi_off := i * k_stride + qk_head_off;
+        exp_gi := f32(exp(f64(gamma[i])));
+        row_d := i * d;
+        if use_bf16 {
+            for ik: 0..<d { q_op[row_d + ik] = q4_gdn_wy_round_bf16(exp_gi * q[qi_off + ik]); }
+        } else {
+            for ik: 0..<d { q_op[row_d + ik] = exp_gi * q[qi_off + ik]; }
+        }
+    }
+
+    for i: 0..<l {
+        w_row := i * d;
+        for jv: 0..<d {
+            ws_sum: f64 = 0.0;
+            s_row := jv * d;
+            if use_bf16 {
+                for ik: 0..<d {
+                    s_v := q4_gdn_wy_round_bf16(state_head[s_row + ik]);
+                    ws_sum += f64(w_wy[w_row + ik]) * f64(s_v);
+                }
+            } else {
+                for ik: 0..<d {
+                    ws_sum += f64(w_wy[w_row + ik]) * f64(state_head[s_row + ik]);
+                }
+            }
+            if !q4_delta_put(f64(u_wy[w_row + jv]) - ws_sum, u_act, w_row + jv) { return false; }
+        }
+    }
+
+    if use_bf16 {
+        for idx: 0 ..< l * d { k_op[idx] = q4_gdn_wy_round_bf16(u_act[idx]); }
+    } else {
+        for idx: 0 ..< l * d { k_op[idx] = u_act[idx]; }
+    }
+
+    for i: 0..<l {
+        q_row := i * d;
+        m_row := i * l;
+        out_off := i * v_stride + v_head_off;
+        for jv: 0..<d {
+            cross_sum: f64 = 0.0;
+            s_row := jv * d;
+            if use_bf16 {
+                for ik: 0..<d {
+                    s_v := q4_gdn_wy_round_bf16(state_head[s_row + ik]);
+                    cross_sum += f64(q_op[q_row + ik]) * f64(s_v);
+                }
+            } else {
+                for ik: 0..<d {
+                    cross_sum += f64(q_op[q_row + ik]) * f64(state_head[s_row + ik]);
+                }
+            }
+            intra_sum: f64 = 0.0;
+            for j: 0..<l {
+                intra_sum += f64(m_mat[m_row + j]) * f64(k_op[j * d + jv]);
+            }
+            if !q4_delta_put((cross_sum + intra_sum) * scale, out_chunk, out_off + jv) { return false; }
+        }
+    }
+
+    gamma_end := f64(gamma[l - 1]);
+    exp_gend := exp(gamma_end);
+    for j: 0..<l {
+        dec_end := f32(exp(gamma_end - f64(gamma[j])));
+        kj_off := j * k_stride + qk_head_off;
+        row_d := j * d;
+        if use_bf16 {
+            for ik: 0..<d { q_op[row_d + ik] = q4_gdn_wy_round_bf16(dec_end * k[kj_off + ik]); }
+        } else {
+            for ik: 0..<d { q_op[row_d + ik] = dec_end * k[kj_off + ik]; }
+        }
+    }
+    for jv: 0..<d {
+        s_row := jv * d;
+        for ik: 0..<d {
+            upd_sum: f64 = 0.0;
+            for j: 0..<l {
+                upd_sum += f64(k_op[j * d + jv]) * f64(q_op[j * d + ik]);
+            }
+            s_end := exp_gend * f64(state_head[s_row + ik]) + upd_sum;
+            if !q4_delta_put(s_end, state_head, s_row + ik) { return false; }
+        }
+    }
+    return true;
+}
+
+// Multi-chunk (`B_chunk = 64`) UT-transform WY Gated DeltaNet scan in FP32 (`use_bf16 = false`)
+// or BF16-MMA (`use_bf16 = true`) mode.
+q4_gdn_wy64_scan :: (
+    s: Q4DeltaWyShape, tokens: int, use_bf16: bool,
+    q: [] const f32, k: [] const f32, v: [] const f32,
+    g: [] const f32, beta: [] const f32,
+    ssm_state: [] f32, out: [] f32, work: [] f32, overlap: bool
+) -> Q4DeltaResult #export_c #effects(all) {
+    admit := q4_delta_scan_admit(s, tokens, q, k, v, g, beta, ssm_state, out, work, overlap);
+    if admit != Q4DeltaStatus.ok { return Q4DeltaResult.{status = admit}; }
+    if work.count < q4_gdn_wy64_work_count(s, tokens) {
+        return Q4DeltaResult.{status = Q4DeltaStatus.capacity};
+    }
+
+    d := s.head_dim;
+    k_stride := s.n_k_heads * d;
+    v_stride := s.n_v_heads * d;
+    gb_stride := s.n_v_heads;
+    state_len := q4_delta_wy_state_count(s);
+    v_len := tokens * v_stride;
+
+    o_st := state_len;
+    o_out := o_st + v_len;
+    o_gm := o_out + Q4_GDN_WY_CHUNK;
+    o_am := o_gm + Q4_GDN_WY_CHUNK * Q4_GDN_WY_CHUNK;
+    o_tm := o_am + Q4_GDN_WY_CHUNK * Q4_GDN_WY_CHUNK;
+    o_mm := o_tm + Q4_GDN_WY_CHUNK * Q4_GDN_WY_CHUNK;
+    o_pt := o_mm + 1024;
+    o_qo := o_pt + Q4_GDN_WY_CHUNK * d;
+    o_ko := o_qo + Q4_GDN_WY_CHUNK * d;
+    o_ww := o_ko + Q4_GDN_WY_CHUNK * d;
+    o_uw := o_ww + Q4_GDN_WY_CHUNK * d;
+    o_ua := o_uw + Q4_GDN_WY_CHUNK * d;
+
+    next_state := work[0 ..< o_st];
+    out_stage := work[o_st ..< o_out];
+    gamma := work[o_out ..< o_gm];
+    a_mat := work[o_gm ..< o_am];
+    t_mat := work[o_am ..< o_tm];
+    m_mat := work[o_tm ..< o_mm];
+    p_tmp := work[o_mm ..< o_pt];
+    q_op := work[o_pt ..< o_qo];
+    k_op := work[o_qo ..< o_ko];
+    w_wy := work[o_ko ..< o_ww];
+    u_wy := work[o_ww ..< o_uw];
+    u_act := work[o_uw ..< o_ua];
+
+    for i: 0..<state_len { next_state[i] = ssm_state[i]; }
+
+    scale := 1.0 / sqrt(f64(d));
+    group := s.n_v_heads / s.n_k_heads;
+    n_chunks := (tokens + Q4_GDN_WY_CHUNK - 1) / Q4_GDN_WY_CHUNK;
+
+    for c_idx: 0..<n_chunks {
+        c_start := c_idx * Q4_GDN_WY_CHUNK;
+        c_len := ifx c_idx == n_chunks - 1 then tokens - c_start else Q4_GDN_WY_CHUNK;
+
+        q_c := q[c_start * k_stride ..< (c_start + c_len) * k_stride];
+        k_c := k[c_start * k_stride ..< (c_start + c_len) * k_stride];
+        v_c := v[c_start * v_stride ..< (c_start + c_len) * v_stride];
+        g_c := g[c_start * gb_stride ..< (c_start + c_len) * gb_stride];
+        b_c := beta[c_start * gb_stride ..< (c_start + c_len) * gb_stride];
+        o_c := out_stage[c_start * v_stride ..< (c_start + c_len) * v_stride];
+
+        for hv: 0..<s.n_v_heads {
+            hk := ifx s.tiled_v then hv % s.n_k_heads else hv / group;
+            s_head := next_state[hv * d * d ..< (hv + 1) * d * d];
+
+            q4_gdn_wy_prep_chunk64(
+                d, c_len, k_stride, v_stride, gb_stride, hk * d, hv * d, hv, use_bf16,
+                q_c, k_c, v_c, g_c, b_c,
+                gamma[0 ..< c_len], a_mat[0 ..< c_len * c_len], t_mat[0 ..< c_len * c_len],
+                m_mat[0 ..< c_len * c_len], p_tmp,
+                q_op[0 ..< c_len * d], k_op[0 ..< c_len * d],
+                w_wy[0 ..< c_len * d], u_wy[0 ..< c_len * d]
+            );
+            if !q4_gdn_wy_apply_chunk64(
+                d, c_len, k_stride, v_stride, hk * d, hv * d, scale, use_bf16,
+                q_c, k_c, gamma[0 ..< c_len], m_mat[0 ..< c_len * c_len],
+                q_op[0 ..< c_len * d], k_op[0 ..< c_len * d],
+                w_wy[0 ..< c_len * d], u_wy[0 ..< c_len * d], u_act[0 ..< c_len * d],
+                s_head, o_c
+            ) {
+                return Q4DeltaResult.{status = Q4DeltaStatus.arithmetic};
+            }
+        }
+    }
+
+    for i: 0..<state_len { ssm_state[i] = next_state[i]; }
+    for i: 0..<v_len { out[i] = out_stage[i]; }
+    return Q4DeltaResult.{written = v_len};
+}
+
+q4_gdn_wy64_max_abs_err :: (a: [] const f32, b: [] const f32) -> f32 #export_c #effects(all) {
+    if a.count != b.count { return f32_from_bits(0x7f800000); }
+    max_e: f32 = 0.0f32;
+    for i: 0..<a.count {
+        av := a[i];
+        bv := b[i];
+        if !psionic_tensor_finite_bits(f32_bits(av)) || !psionic_tensor_finite_bits(f32_bits(bv)) {
+            return f32_from_bits(0x7f800000);
+        }
+        diff := abs(av - bv);
+        if diff > max_e { max_e = diff; } // mutant: equivalent // diff == max_e assigns identical value
+    }
+    return max_e;
+}
+
+// ============================================================================
+// #authority Verification Suite (`#test` + `#forall`)
+// ============================================================================
+
+#test "BF16 round-to-nearest-even, scratch sizing, and max_abs_err guards are exact" {
+    #assert Q4_GDN_WY_CHUNK == 64 && Q4_GDN_WY_UT_STEPS == 6;
+    #assert q4_gdn_wy64_chunk_scratch_count(128) == 54336;
+    sw := Q4DeltaWyShape.{n_k_heads = 16, n_v_heads = 32, head_dim = 128, tiled_v = true};
+    #assert q4_gdn_wy64_work_count(sw, 64) == (32 * 128 * 128) + (64 * 32 * 128) + 54336;
+
+    // Exact IEEE 754 BF16 round-to-nearest-even boundary checks:
+    // below halfway -> down; exact halfway w/ even LSB -> down; exact halfway w/ odd LSB -> up; above halfway -> up.
+    #assert f32_bits(q4_gdn_wy_round_bf16(f32_from_bits(0x3f807fff))) == 0x3f800000;
+    #assert f32_bits(q4_gdn_wy_round_bf16(f32_from_bits(0x3f808000))) == 0x3f800000;
+    #assert f32_bits(q4_gdn_wy_round_bf16(f32_from_bits(0x3f808001))) == 0x3f810000;
+    #assert f32_bits(q4_gdn_wy_round_bf16(f32_from_bits(0x3f818000))) == 0x3f820000;
+    #assert f32_bits(q4_gdn_wy_round_bf16(f32_from_bits(0xbf818000))) == 0xbf820000;
+
+    // max_abs_err checks: length mismatch, index-0 max & non-finite inputs, and exact finite difference.
+    a3 := [3] f32.[1.0f32, -2.5f32, 0.25f32];
+    b3 := [3] f32.[1.125f32, -2.0f32, 0.5f32];
+    b3_idx0 := [3] f32.[1.75f32, -2.5f32, 0.25f32];
+    #assert q4_gdn_wy64_max_abs_err(a3[..], b3[..]) == 0.5f32;
+    #assert q4_gdn_wy64_max_abs_err(a3[..], b3_idx0[..]) == 0.75f32;
+    #assert q4_gdn_wy64_max_abs_err(a3[0..<2], b3[..]) == f32_from_bits(0x7f800000);
+    huge := f32_from_bits(0x7f7fffff);
+    inf_f := huge * 2.0f32;
+    nan_f := inf_f - inf_f;
+    bad_a := [3] f32.[nan_f, -2.5f32, 0.0f32];
+    bad_b := [3] f32.[1.0f32, 0.0f32, inf_f];
+    #assert q4_gdn_wy64_max_abs_err(bad_a[..], b3[..]) == f32_from_bits(0x7f800000);
+    #assert q4_gdn_wy64_max_abs_err(a3[..], bad_b[..]) == f32_from_bits(0x7f800000);
+
+    // Direct Stage 1 & Stage 2 check: strictly lower-triangular A (`A[i, j] == 0` for `j >= i`) and BF16 operand rounding on `w_wy`/`m_mat`/`t_mat`.
+    qp := [2] f32.[0.7f32, 0.6f32];
+    kp := [2] f32.[0.8f32, 0.7f32];
+    vp := [2] f32.[0.9f32, -0.5f32];
+    gp := [2] f32.[-0.11f32, -0.23f32];
+    bp := [2] f32.[0.85f32, 0.65f32];
+    gam_p: [2] f32;
+    am_p := [4] f32.[-9.0f32, -9.0f32, -9.0f32, -9.0f32];
+    tm_p: [4] f32;
+    mm_p := [4] f32.[-9.0f32, -9.0f32, -9.0f32, -9.0f32];
+    pt_p: [16] f32;
+    qo_p: [2] f32;
+    ko_p: [2] f32;
+    ww_p: [2] f32;
+    uw_p: [2] f32;
+    ua_p: [2] f32;
+    st_p := [1] f32.[0.35f32];
+    oc_p: [2] f32;
+    q4_gdn_wy_prep_chunk64(1, 2, 1, 1, 1, 0, 0, 0, true, qp[..], kp[..], vp[..], gp[..], bp[..],
+        gam_p[..], am_p[..], tm_p[..], mm_p[..], pt_p[..], qo_p[..], ko_p[..], ww_p[..], uw_p[..]);
+    #assert am_p[0] == 0.0f32 && am_p[1] == 0.0f32 && am_p[3] == 0.0f32 && am_p[2] > 0.0f32;
+    #assert mm_p[1] == 0.0f32 && (f32_bits(tm_p[2]) & 0xffff) == 0;
+    // Inject non-BF16 low mantissa bits into ww_p and mm_p to verify Stage 2 rounds every index `0..<N` to BF16 in `use_bf16 = true` mode.
+    ww_p[0] = f32_from_bits(0x3f008001);
+    ww_p[1] = f32_from_bits(0x3e808001);
+    mm_p[0] = f32_from_bits(0x3f008001);
+    mm_p[3] = f32_from_bits(0x3e808001);
+    #assert q4_gdn_wy_apply_chunk64(1, 2, 1, 1, 0, 0, 1.0, true, qp[..], kp[..], gam_p[..], mm_p[..],
+        qo_p[..], ko_p[..], ww_p[..], uw_p[..], ua_p[..], st_p[..], oc_p[..]);
+    #assert f32_bits(ww_p[0]) == 0x3f010000 && f32_bits(ww_p[1]) == 0x3e810000;
+    #assert f32_bits(mm_p[0]) == 0x3f010000 && f32_bits(mm_p[3]) == 0x3e810000;
+}
+
+#test "6-step parallel block-doubling UT inversion solves (I + A) * T = I up to L = 64" #steps 50000000 {
+    a_mat: [4096] f32;
+    t_mat: [4096] f32;
+    p_tmp: [1024] f32;
+
+    lens := [5] int.[1, 3, 17, 33, 64];
+    for li: 0..<5 {
+        l := lens[li];
+        for i: 0..<l {
+            for j: 0..<l {
+                if j < i {
+                    raw := f32(((i * 13 + j * 29 + 5) % 19) - 9) * 0.025f32;
+                    dec := f32(exp(-0.08 * f64(i - j)));
+                    a_mat[i * l + j] = raw * dec;
+                } else {
+                    a_mat[i * l + j] = 99.0f32; // upper triangle must be ignored by UT solver!
+                }
+            }
+        }
+        q4_gdn_wy_invert_ut64_f32(a_mat[0 ..< l * l], l, t_mat[0 ..< l * l], p_tmp[..]);
+        for i: 0..<l {
+            for j: 0..<l {
+                if j > i {
+                    #assert t_mat[i * l + j] == 0.0f32;
+                } else if j == i {
+                    #assert t_mat[i * l + j] == 1.0f32;
+                } else {
+                    // Check ((I + A) @ T)[i, j] == 0
+                    prod: f32 = t_mat[i * l + j];
+                    for m: j..<i {
+                        prod += a_mat[i * l + m] * t_mat[m * l + j];
+                    }
+                    #assert abs(prod) <= 0.000005f32;
+                }
+            }
+        }
+    }
+}
+
+#test "Multi-chunk B=64 WY Gated DeltaNet matches sequential deltanet within 1e-4 FP32 and 2e-3 BF16" #steps 500000000 {
+    // Multi-chunk T = 192 (3 full 64-token chunks) and T = 131 (2 full chunks + 3-token tail),
+    // testing both `tiled_v = true` and `tiled_v = false` with GQA (`n_k_heads = 2, n_v_heads = 4, D = 8`).
+    for tv_mode: 0..<2 {
+        s := Q4DeltaWyShape.{n_k_heads = 2, n_v_heads = 4, head_dim = 8, tiled_v = tv_mode == 0};
+        tok_cases := [2] int.[131, 192];
+        for tc: 0..<2 {
+            tokens := tok_cases[tc];
+            qk_len := tokens * 16;
+            v_len := tokens * 32;
+            gb_len := tokens * 4;
+            st_len := 4 * 64;
+
+            q: [3072] f32;
+            k: [3072] f32;
+            v: [6144] f32;
+            g: [768] f32;
+            b: [768] f32;
+            st_ref: [256] f32;
+            st_f32: [256] f32;
+            st_bf16: [256] f32;
+            out_ref: [6144] f32;
+            out_f32: [6144] f32;
+            out_bf16: [6144] f32;
+            work_ref: [6400] f32;
+            work_wy: [24000] f32;
+
+            for i: 0..<st_len {
+                sv := f32(((i * 17 + 3) % 23) - 11) * 0.02f32;
+                st_ref[i] = sv;
+                st_f32[i] = sv;
+                st_bf16[i] = sv;
+            }
+            for t: 0..<tokens {
+                for hk: 0..<2 {
+                    q_sq: f64 = 0.0;
+                    k_sq: f64 = 0.0;
+                    base := t * 16 + hk * 8;
+                    for d: 0..<8 {
+                        qv := f32(((t * 11 + hk * 7 + d * 5 + 1) % 19) - 9) * 0.125f32 + 0.0009765625f32;
+                        kv := f32(((t * 13 + hk * 3 + d * 9 + 2) % 17) - 8) * 0.125f32 + 0.0009765625f32;
+                        q[base + d] = qv;
+                        k[base + d] = kv;
+                        q_sq += f64(qv) * f64(qv);
+                        k_sq += f64(kv) * f64(kv);
+                    }
+                    qi := f32(1.0 / sqrt(q_sq + 0.000001));
+                    ki := f32(1.0 / sqrt(k_sq + 0.000001));
+                    for d: 0..<8 {
+                        q[base + d] *= qi;
+                        k[base + d] *= ki;
+                    }
+                }
+                for hv: 0..<4 {
+                    v_base := t * 32 + hv * 8;
+                    for d: 0..<8 {
+                        v[v_base + d] = f32(((t * 7 + hv * 11 + d * 3 + 4) % 21) - 10) * 0.03f32 + 0.0009765625f32;
+                    }
+                    // Include strong decay, mild decay, zero decay (`g = 0`), and extreme decay (`g = -100`)!
+                    g_sel := (t + hv) % 8;
+                    g[t * 4 + hv] = ifx g_sel == 0 then 0.0f32 else ifx g_sel == 7 then -100.0f32 else -0.05f32 * f32(g_sel);
+                    b[t * 4 + hv] = f32(((t * 5 + hv * 3 + 1) % 9)) * 0.125f32;
+                }
+            }
+
+            need_ref := q4_delta_wy_scan_work_count(s, tokens);
+            need_wy := q4_gdn_wy64_work_count(s, tokens);
+            r_ref := q4_deltanet_step_scan(
+                s, tokens, q[0..<qk_len], k[0..<qk_len], v[0..<v_len], g[0..<gb_len], b[0..<gb_len],
+                st_ref[0..<st_len], out_ref[0..<v_len], work_ref[0..<need_ref], false
+            );
+            r_f32 := q4_gdn_wy64_scan(
+                s, tokens, false, q[0..<qk_len], k[0..<qk_len], v[0..<v_len], g[0..<gb_len], b[0..<gb_len],
+                st_f32[0..<st_len], out_f32[0..<v_len], work_wy[0..<need_wy], false
+            );
+            r_bf16 := q4_gdn_wy64_scan(
+                s, tokens, true, q[0..<qk_len], k[0..<qk_len], v[0..<v_len], g[0..<gb_len], b[0..<gb_len],
+                st_bf16[0..<st_len], out_bf16[0..<v_len], work_wy[0..<need_wy], false
+            );
+            #assert r_ref.status == Q4DeltaStatus.ok && r_ref.written == v_len;
+            #assert r_f32.status == Q4DeltaStatus.ok && r_f32.written == v_len;
+            #assert r_bf16.status == Q4DeltaStatus.ok && r_bf16.written == v_len;
+
+            err_out_f32 := q4_gdn_wy64_max_abs_err(out_ref[0..<v_len], out_f32[0..<v_len]);
+            err_st_f32 := q4_gdn_wy64_max_abs_err(st_ref[0..<st_len], st_f32[0..<st_len]);
+            err_out_bf16 := q4_gdn_wy64_max_abs_err(out_ref[0..<v_len], out_bf16[0..<v_len]);
+            err_st_bf16 := q4_gdn_wy64_max_abs_err(st_ref[0..<st_len], st_bf16[0..<st_len]);
+            diff_modes := q4_gdn_wy64_max_abs_err(out_f32[0..<v_len], out_bf16[0..<v_len]);
+
+            #assert err_out_f32 <= 0.0001f32 && err_st_f32 <= 0.0001f32;
+            #assert err_out_bf16 <= 0.002f32 && err_st_bf16 <= 0.002f32;
+            #assert diff_modes > 0.0f32;
+        }
+    }
+}
+
+#test "Qwen4 head_dim=128 B=64 WY chunk and refusal/rollback contracts hold" #steps 500000000 {
+    // 1. Canonical Qwen4 `head_dim = 128` full 64-token chunk (`H_k = 1, H_v = 1, D = 128`).
+    s128 := Q4DeltaWyShape.{n_k_heads = 1, n_v_heads = 1, head_dim = 128, tiled_v = true};
+    q128: [8192] f32;
+    k128: [8192] f32;
+    v128: [8192] f32;
+    g128: [64] f32;
+    b128: [64] f32;
+    st_r: [16384] f32;
+    st_w: [16384] f32;
+    st_b: [16384] f32;
+    o_r: [8192] f32;
+    o_w: [8192] f32;
+    o_b: [8192] f32;
+    wk_r: [24576] f32;
+    wk_w: [80000] f32;
+
+    for i: 0..<16384 {
+        sv := f32(((i * 19 + 5) % 17) - 8) * 0.01f32;
+        st_r[i] = sv;
+        st_w[i] = sv;
+        st_b[i] = sv;
+    }
+    for t: 0..<64 {
+        qs: f64 = 0.0;
+        ks: f64 = 0.0;
+        base := t * 128;
+        for d: 0..<128 {
+            qv := f32(((t * 13 + d * 7 + 3) % 23) - 11) * 0.05f32;
+            kv := f32(((t * 17 + d * 5 + 1) % 19) - 9) * 0.05f32;
+            q128[base + d] = qv;
+            k128[base + d] = kv;
+            v128[base + d] = f32(((t * 7 + d * 11 + 2) % 21) - 10) * 0.04f32;
+            qs += f64(qv) * f64(qv);
+            ks += f64(kv) * f64(kv);
+        }
+        qi := f32(1.0 / sqrt(qs + 0.000001));
+        ki := f32(1.0 / sqrt(ks + 0.000001));
+        for d: 0..<128 {
+            q128[base + d] *= qi;
+            k128[base + d] *= ki;
+        }
+        g128[t] = -0.03f32 * f32((t % 7) + 1);
+        b128[t] = 0.1f32 * f32((t % 9) + 1);
+    }
+
+    #assert q4_deltanet_step_scan(s128, 64, q128[..], k128[..], v128[..], g128[..], b128[..], st_r[..], o_r[..], wk_r[..], false).status == Q4DeltaStatus.ok;
+    #assert q4_gdn_wy64_scan(s128, 64, false, q128[..], k128[..], v128[..], g128[..], b128[..], st_w[..], o_w[..], wk_w[..], false).status == Q4DeltaStatus.ok;
+    #assert q4_gdn_wy64_scan(s128, 64, true, q128[..], k128[..], v128[..], g128[..], b128[..], st_b[..], o_b[..], wk_w[..], false).status == Q4DeltaStatus.ok;
+    #assert q4_gdn_wy64_max_abs_err(o_r[..], o_w[..]) <= 0.0001f32;
+    #assert q4_gdn_wy64_max_abs_err(st_r[..], st_w[..]) <= 0.0001f32;
+    #assert q4_gdn_wy64_max_abs_err(o_r[..], o_b[..]) <= 0.002f32;
+    #assert q4_gdn_wy64_max_abs_err(st_r[..], st_b[..]) <= 0.002f32;
+
+    // 2. Admission, exact work capacity boundary, alias, and arithmetic overflow refusals without clobbering state/out.
+    sw := Q4DeltaWyShape.{n_k_heads = 1, n_v_heads = 1, head_dim = 2, tiled_v = true};
+    q2 := [4] f32.[0.6f32, 0.8f32, 0.8f32, -0.6f32];
+    k2 := [4] f32.[0.6f32, 0.8f32, 0.8f32, -0.6f32];
+    v2 := [4] f32.[1.0f32, -1.0f32, 0.5f32, 2.0f32];
+    g2 := [2] f32.[0.0f32, -0.5f32];
+    b2 := [2] f32.[0.0f32, 1.0f32];
+    st2 := [4] f32.[3.0f32, 3.0f32, 3.0f32, 3.0f32];
+    out2 := [5] f32.[-7.0f32, -7.0f32, -7.0f32, -7.0f32, -7.0f32];
+    need2 := q4_gdn_wy64_work_count(sw, 2);
+    wk2: [15000] f32;
+
+    #assert q4_gdn_wy64_scan(Q4DeltaWyShape.{}, 2, false, q2[..], k2[..], v2[..], g2[..], b2[..], st2[..], out2[0..<4], wk2[0..<need2], false).status == Q4DeltaStatus.shape;
+    #assert q4_gdn_wy64_scan(sw, 2, false, q2[..], k2[..], v2[..], g2[..], b2[..], st2[..], out2[0..<4], wk2[0..<need2 - 1], false).status == Q4DeltaStatus.capacity;
+    #assert q4_gdn_wy64_scan(sw, 2, false, q2[..], k2[..], v2[..], g2[..], b2[..], st2[..], out2[0..<4], wk2[0..<need2], true).status == Q4DeltaStatus.alias;
+
+    huge := f32_from_bits(0x7f7fffff);
+    // Overflow in U_act (`u_wy - W @ S_0^T` exceeds f32_max): S_0 = [-huge, -huge; 0, 0], k = [1, 1], beta = 1, g = 0, v = [huge, 0].
+    st_uov := [4] f32.[-huge, -huge, 0.0f32, 0.0f32];
+    k_uov := [2] f32.[1.0f32, 1.0f32];
+    q_z1 := [2] f32.[0.0f32, 0.0f32];
+    v_uov := [2] f32.[huge, 0.0f32];
+    g_z1 := [1] f32.[0.0f32];
+    b_1 := [1] f32.[1.0f32];
+    need1 := q4_gdn_wy64_work_count(sw, 1);
+    #assert q4_gdn_wy64_scan(sw, 1, false, q_z1[..], k_uov[..], v_uov[..], g_z1[..], b_1[..], st_uov[..], out2[0..<2], wk2[0..<need1], false).status == Q4DeltaStatus.arithmetic;
+
+    // Overflow in O (`scale * Q @ S_0^T` exceeds f32_max when beta = 0):
+    q_big := [4] f32.[4.0f32, 0.0f32, 4.0f32, 0.0f32];
+    st_max := [4] f32.[huge, -huge, 0.0f32, 0.0f32];
+    b_z2 := [2] f32.[0.0f32, 0.0f32];
+    #assert q4_gdn_wy64_scan(sw, 2, false, q_big[..], k2[..], v2[..], g2[..], b_z2[..], st_max[..], out2[0..<4], wk2[0..<need2], false).status == Q4DeltaStatus.arithmetic;
+
+    // Overflow in S_next (`exp_gend * S_0 + U_act^T @ K_bar` exceeds f32_max while U_act = 0.45*huge and O = 0 stay finite):
+    k_sov := [2] f32.[0.5f32, 0.0f32];
+    v_sov := [2] f32.[0.9f32 * huge, 0.0f32];
+    st_sov := [4] f32.[0.9f32 * huge, 0.0f32, 0.0f32, 0.0f32];
+    #assert q4_gdn_wy64_scan(sw, 1, false, q_z1[..], k_sov[..], v_sov[..], g_z1[..], b_1[..], st_sov[..], out2[0..<2], wk2[0..<need1], false).status == Q4DeltaStatus.arithmetic;
+    #assert st_sov[0] == 0.9f32 * huge && out2[0] == -7.0f32 && out2[4] == -7.0f32;
+
+    // Valid call commits exact written count and leaves trailing sentinel untouched.
+    #assert q4_gdn_wy64_scan(sw, 2, false, q2[..], k2[..], v2[..], g2[..], b2[..], st2[..], out2[0..<4], wk2[0..<need2], false).written == 4;
+    #assert out2[4] == -7.0f32;
+}
+
+#forall "Chunkwise WY B=64 equivalence holds across chunk boundaries, GQA modes, and gate regimes"
+    len_idx: 0..<6, seed: 0..<8 {
+    lens := [6] int.[1, 7, 32, 64, 65, 128];
+    tokens := lens[len_idx];
+    s := Q4DeltaWyShape.{n_k_heads = 2, n_v_heads = 4, head_dim = 4, tiled_v = (seed & 1) == 0};
+    qk_len := tokens * 8;
+    v_len := tokens * 16;
+    gb_len := tokens * 4;
+    st_len := 64;
+
+    q: [1024] f32;
+    k: [1024] f32;
+    v: [2048] f32;
+    g: [512] f32;
+    b: [512] f32;
+    st_ref: [64] f32;
+    st_f32: [64] f32;
+    st_bf16: [64] f32;
+    out_ref: [2048] f32;
+    out_f32: [2048] f32;
+    out_bf16: [2048] f32;
+    wk_ref: [2200] f32;
+    wk_wy: [17500] f32;
+
+    for i: 0..<st_len {
+        sv := f32(((i * 7 + seed * 13 + 3) % 15) - 7) * 0.025f32;
+        st_ref[i] = sv;
+        st_f32[i] = sv;
+        st_bf16[i] = sv;
+    }
+    for t: 0..<tokens {
+        for hk: 0..<2 {
+            qs: f64 = 0.0;
+            ks: f64 = 0.0;
+            base := t * 8 + hk * 4;
+            for d: 0..<4 {
+                qv := f32(((t * 9 + hk * 5 + d * 3 + seed * 7) % 17) - 8) * 0.1f32;
+                kv := f32(((t * 11 + hk * 7 + d * 5 + seed * 3) % 19) - 9) * 0.1f32;
+                q[base + d] = qv;
+                k[base + d] = kv;
+                qs += f64(qv) * f64(qv);
+                ks += f64(kv) * f64(kv);
+            }
+            qi := f32(1.0 / sqrt(qs + 0.00001));
+            ki := f32(1.0 / sqrt(ks + 0.00001));
+            for d: 0..<4 {
+                q[base + d] *= qi;
+                k[base + d] *= ki;
+            }
+        }
+        for hv: 0..<4 {
+            vb := t * 16 + hv * 4;
+            for d: 0..<4 {
+                v[vb + d] = f32(((t * 5 + hv * 9 + d * 7 + seed * 11) % 21) - 10) * 0.03f32;
+            }
+            gm := (t + hv + seed) % 6;
+            g[t * 4 + hv] = ifx gm == 0 then 0.0f32 else ifx gm == 5 then -60.0f32 else -0.07f32 * f32(gm);
+            b[t * 4 + hv] = f32(((t * 3 + hv * 5 + seed) % 9)) * 0.125f32;
+        }
+    }
+
+    nr := q4_delta_wy_scan_work_count(s, tokens);
+    nw := q4_gdn_wy64_work_count(s, tokens);
+    #assert q4_deltanet_step_scan(s, tokens, q[0..<qk_len], k[0..<qk_len], v[0..<v_len], g[0..<gb_len], b[0..<gb_len], st_ref[..], out_ref[0..<v_len], wk_ref[0..<nr], false).status == Q4DeltaStatus.ok;
+    #assert q4_gdn_wy64_scan(s, tokens, false, q[0..<qk_len], k[0..<qk_len], v[0..<v_len], g[0..<gb_len], b[0..<gb_len], st_f32[..], out_f32[0..<v_len], wk_wy[0..<nw], false).status == Q4DeltaStatus.ok;
+    #assert q4_gdn_wy64_scan(s, tokens, true, q[0..<qk_len], k[0..<qk_len], v[0..<v_len], g[0..<gb_len], b[0..<gb_len], st_bf16[..], out_bf16[0..<v_len], wk_wy[0..<nw], false).status == Q4DeltaStatus.ok;
+
+    #assert q4_gdn_wy64_max_abs_err(out_ref[0..<v_len], out_f32[0..<v_len]) <= 0.0001f32;
+    #assert q4_gdn_wy64_max_abs_err(st_ref[..], st_f32[..]) <= 0.0001f32;
+    #assert q4_gdn_wy64_max_abs_err(out_ref[0..<v_len], out_bf16[0..<v_len]) <= 0.002f32;
+    #assert q4_gdn_wy64_max_abs_err(st_ref[..], st_bf16[..]) <= 0.002f32;
+}
