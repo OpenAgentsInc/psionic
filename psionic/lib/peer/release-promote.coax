@@ -5,6 +5,25 @@
 // and automatic canary rollback on divergence or crash-rate breach.
 #authority;
 
+RP_DEFAULT_SURVIVAL_K :: 3;
+RP_MAX_ADAPTER_BYTES :: 90_500_000;
+RP_MAX_NULLSPACE_RESID :: 1.0e-7;
+RP_ES_VERDICT_TRAINING_ACCEPTED :: 2;
+RP_ES_VERDICT_FAILED :: 3;
+RP_ES_VERDICT_UNVERIFIED :: 4;
+
+RpSurvivalEvent :: struct {
+  ready: bool;
+  worker_key: int;
+  window_id: int;
+  release_sha: int;
+  promoted_gen: int;
+  current_gen: int;
+  survived_gens: int;
+  required_k: int;
+  settlement_verdict: int;
+}
+
 RpChannel :: enum u8 {
   shadow;
   canary;
@@ -41,12 +60,12 @@ RpQual :: struct {
   max_crash_bps: int;
 }
 
-rp_init :: (current_active_sha: int) -> RpRelease #effects(all) {
+rp_init :: (current_active_sha: int) -> RpRelease #export_c #effects(all) {
   return RpRelease.{channel = RpChannel.shadow, active_sha = current_active_sha};
 }
 
 // Stage a signed release manifest into shadow -> canary (1..100%) after H7 qualification passes.
-rp_enter_canary :: (r: [] RpRelease, release_sha: int, rollback_sha: int, canary_pct: int, q: RpQual) -> RpStatus #effects(all) {
+rp_enter_canary :: (r: [] RpRelease, release_sha: int, rollback_sha: int, canary_pct: int, q: RpQual) -> RpStatus #export_c #effects(all) {
   if !q.sig_ok { return RpStatus.bad_signature; }
   if !q.digest_ok || release_sha == 0 || rollback_sha == 0 || release_sha == rollback_sha { return RpStatus.bad_manifest; }
   if canary_pct < 1 || canary_pct > 100 { return RpStatus.bad_manifest; }
@@ -63,7 +82,7 @@ rp_enter_canary :: (r: [] RpRelease, release_sha: int, rollback_sha: int, canary
 }
 
 // Evaluate live canary health: promote to 100% if healthy, else auto-rollback to pinned rollback_target_sha.
-rp_finalize_canary :: (r: [] RpRelease, canary_samples: int, min_samples: int, divergences: int, crash_bps: int, max_crash_bps: int) -> RpStatus #effects(all) {
+rp_finalize_canary :: (r: [] RpRelease, canary_samples: int, min_samples: int, divergences: int, crash_bps: int, max_crash_bps: int) -> RpStatus #export_c #effects(all) {
   if r[0].channel != RpChannel.canary { return RpStatus.invalid_transition; }
   if divergences > 0 || crash_bps > max_crash_bps {
     r[0].active_sha = r[0].rollback_target_sha;
@@ -76,6 +95,106 @@ rp_finalize_canary :: (r: [] RpRelease, canary_samples: int, min_samples: int, d
   r[0].canary_pct = 100;
   r[0].channel = RpChannel.promoted;
   return RpStatus.ok;
+}
+
+// #authority gate before zero-reload hot-swap into TPU slot_lora_id (1..max_slots-1)
+// or GPU PsLoraAdapterPool: requires promoted channel, <= 86.3 MiB adapter, and nullspace residual <= 1e-7.
+rp_admit_slot_hotswap :: (
+  r: RpRelease,
+  target_slot_id: int,
+  max_slots: int,
+  adapter_bytes: int,
+  nullspace_resid_frob: f64
+) -> RpStatus #export_c #effects(all) {
+  if r.channel != RpChannel.promoted || r.active_sha == 0 || r.active_sha != r.release_sha {
+    return RpStatus.invalid_transition;
+  }
+  if max_slots < 2 || target_slot_id < 1 || target_slot_id >= max_slots {
+    return RpStatus.bad_manifest;
+  }
+  if adapter_bytes < 1 || adapter_bytes > RP_MAX_ADAPTER_BYTES {
+    return RpStatus.bad_manifest;
+  }
+  if !(nullspace_resid_frob == nullspace_resid_frob) || nullspace_resid_frob < 0.0 || nullspace_resid_frob > RP_MAX_NULLSPACE_RESID {
+    return RpStatus.exactness_failed;
+  }
+  return RpStatus.ok;
+}
+
+// Deterministic Ch 273 K=3 survival release event emitted from release promotion for OO-17 settlement.
+rp_emit_survival_event :: (
+  r: RpRelease,
+  worker_key: int,
+  window_id: int,
+  promoted_gen: int,
+  current_gen: int,
+  required_k: int,
+  rolled_back_since: bool
+) -> RpSurvivalEvent #export_c #effects(all) {
+  if worker_key <= 0 || window_id <= 0 || promoted_gen < 1 || required_k < 1 || current_gen < promoted_gen {
+    return RpSurvivalEvent.{
+      ready = false,
+      worker_key = worker_key,
+      window_id = window_id,
+      release_sha = r.release_sha,
+      promoted_gen = promoted_gen,
+      current_gen = current_gen,
+      survived_gens = 0,
+      required_k = required_k,
+      settlement_verdict = RP_ES_VERDICT_FAILED,
+    };
+  }
+  if rolled_back_since || r.channel == RpChannel.rolled_back {
+    return RpSurvivalEvent.{
+      ready = false,
+      worker_key = worker_key,
+      window_id = window_id,
+      release_sha = r.release_sha,
+      promoted_gen = promoted_gen,
+      current_gen = current_gen,
+      survived_gens = 0,
+      required_k = required_k,
+      settlement_verdict = RP_ES_VERDICT_FAILED,
+    };
+  }
+  if r.channel != RpChannel.promoted {
+    return RpSurvivalEvent.{
+      ready = false,
+      worker_key = worker_key,
+      window_id = window_id,
+      release_sha = r.release_sha,
+      promoted_gen = promoted_gen,
+      current_gen = current_gen,
+      survived_gens = 0,
+      required_k = required_k,
+      settlement_verdict = RP_ES_VERDICT_UNVERIFIED,
+    };
+  }
+  survived := current_gen - promoted_gen;
+  if survived >= required_k {
+    return RpSurvivalEvent.{
+      ready = true,
+      worker_key = worker_key,
+      window_id = window_id,
+      release_sha = r.release_sha,
+      promoted_gen = promoted_gen,
+      current_gen = current_gen,
+      survived_gens = survived,
+      required_k = required_k,
+      settlement_verdict = RP_ES_VERDICT_TRAINING_ACCEPTED,
+    };
+  }
+  return RpSurvivalEvent.{
+    ready = false,
+    worker_key = worker_key,
+    window_id = window_id,
+    release_sha = r.release_sha,
+    promoted_gen = promoted_gen,
+    current_gen = current_gen,
+    survived_gens = survived,
+    required_k = required_k,
+    settlement_verdict = RP_ES_VERDICT_UNVERIFIED,
+  };
 }
 
 #test "release-promote: signed H7 qualification, shadow->canary->promoted, and auto-rollback (#13928)" {
@@ -125,4 +244,70 @@ rp_finalize_canary :: (r: [] RpRelease, canary_samples: int, min_samples: int, d
   #assert rp_enter_canary(r3[..], 3001, 2000, 25, q) == RpStatus.ok;
   #assert rp_finalize_canary(r3[..], 100, 100, 0, 11, 10) == RpStatus.canary_unhealthy;
   #assert r3[0].channel == RpChannel.rolled_back && r3[0].active_sha == 2000 && r3[0].canary_pct == 0;
+}
+
+#test "release-promote: W5 slot_lora_id hot-swap admission and K=3 survival event (psionic#1243)" {
+  r: [1] RpRelease;
+  r[0] = rp_init(1000);
+  q := RpQual.{
+    sig_ok = true, digest_ok = true,
+    base_pass_bps = 6800, cand_pass_bps = 7300, min_lift_bps = 500,
+    exact_replay_bps = 10000, crash_rate_bps = 5, max_crash_bps = 10,
+  };
+  // Before promotion -> hot-swap rejected and survival event unverified
+  #assert rp_admit_slot_hotswap(r[0], 1, 8, 90470232, 3.7e-8) == RpStatus.invalid_transition;
+  ev_pre := rp_emit_survival_event(r[0], 10, 42, 2, 5, 3, false);
+  #assert !ev_pre.ready && ev_pre.survived_gens == 0 && ev_pre.settlement_verdict == RP_ES_VERDICT_UNVERIFIED;
+
+  // Promote release 2000
+  #assert rp_enter_canary(r[..], 2000, 1000, 10, q) == RpStatus.ok;
+  #assert rp_finalize_canary(r[..], 100, 100, 0, 5, 10) == RpStatus.ok;
+
+  // Valid hot-swap into slot_lora_id = 1..7, exact boundaries (including active_sha == release_sha == 1)
+  #assert rp_admit_slot_hotswap(r[0], 1, 8, 90470232, 3.7e-8) == RpStatus.ok;
+  #assert rp_admit_slot_hotswap(r[0], 1, 2, 1, 0.0) == RpStatus.ok;
+  #assert rp_admit_slot_hotswap(r[0], 7, 8, RP_MAX_ADAPTER_BYTES, RP_MAX_NULLSPACE_RESID) == RpStatus.ok;
+  r_sha1 := r[0]; r_sha1.active_sha = 1; r_sha1.release_sha = 1;
+  #assert rp_admit_slot_hotswap(r_sha1, 1, 8, 90470232, 0.0) == RpStatus.ok;
+
+  // Hot-swap refusals: slot 0 protected, out-of-range slot, bad max_slots, bad bytes, nullspace resid > 1e-7 / NaN / neg
+  #assert rp_admit_slot_hotswap(r[0], 0, 8, 90470232, 0.0) == RpStatus.bad_manifest;
+  #assert rp_admit_slot_hotswap(r[0], 8, 8, 90470232, 0.0) == RpStatus.bad_manifest;
+  #assert rp_admit_slot_hotswap(r[0], 1, 1, 90470232, 0.0) == RpStatus.bad_manifest;
+  #assert rp_admit_slot_hotswap(r[0], 1, 8, 0, 0.0) == RpStatus.bad_manifest;
+  #assert rp_admit_slot_hotswap(r[0], 1, 8, RP_MAX_ADAPTER_BYTES + 1, 0.0) == RpStatus.bad_manifest;
+  nan := 0.0 / 0.0;
+  #assert rp_admit_slot_hotswap(r[0], 1, 8, 90470232, nan) == RpStatus.exactness_failed;
+  #assert rp_admit_slot_hotswap(r[0], 1, 8, 90470232, -1.0e-9) == RpStatus.exactness_failed;
+  #assert rp_admit_slot_hotswap(r[0], 1, 8, 90470232, 1.01e-7) == RpStatus.exactness_failed;
+  r_bad_sha := r[0]; r_bad_sha.active_sha = 0; r_bad_sha.release_sha = 0;
+  #assert rp_admit_slot_hotswap(r_bad_sha, 1, 8, 90470232, 0.0) == RpStatus.invalid_transition;
+  r_mis := r[0]; r_mis.active_sha = 1999;
+  #assert rp_admit_slot_hotswap(r_mis, 1, 8, 90470232, 0.0) == RpStatus.invalid_transition;
+  r_sh_eq := r[0]; r_sh_eq.channel = RpChannel.canary;
+  #assert rp_admit_slot_hotswap(r_sh_eq, 1, 8, 90470232, 0.0) == RpStatus.invalid_transition;
+
+  // K=3 survival event emission (including current_gen == promoted_gen -> UNVERIFIED, survived=0)
+  ev_eq := rp_emit_survival_event(r[0], 10, 42, 2, 2, RP_DEFAULT_SURVIVAL_K, false);
+  #assert !ev_eq.ready && ev_eq.survived_gens == 0 && ev_eq.settlement_verdict == RP_ES_VERDICT_UNVERIFIED;
+  ev_wait := rp_emit_survival_event(r[0], 10, 42, 2, 4, RP_DEFAULT_SURVIVAL_K, false);
+  #assert !ev_wait.ready && ev_wait.survived_gens == 2 && ev_wait.settlement_verdict == RP_ES_VERDICT_UNVERIFIED;
+  ev_go := rp_emit_survival_event(r[0], 10, 42, 2, 5, RP_DEFAULT_SURVIVAL_K, false);
+  #assert ev_go.ready && ev_go.worker_key == 10 && ev_go.window_id == 42 && ev_go.release_sha == 2000 && ev_go.survived_gens == 3 && ev_go.settlement_verdict == RP_ES_VERDICT_TRAINING_ACCEPTED;
+  // Exact boundary promoted_gen==1, required_k==1
+  ev_b := rp_emit_survival_event(r[0], 1, 1, 1, 2, 1, false);
+  #assert ev_b.ready && ev_b.settlement_verdict == RP_ES_VERDICT_TRAINING_ACCEPTED;
+  // Rollback flag or rolled_back channel -> ES_VERDICT_FAILED
+  ev_r1 := rp_emit_survival_event(r[0], 10, 42, 2, 5, 3, true);
+  #assert !ev_r1.ready && ev_r1.survived_gens == 0 && ev_r1.settlement_verdict == RP_ES_VERDICT_FAILED;
+  r_rb := r[0]; r_rb.channel = RpChannel.rolled_back;
+  ev_r2 := rp_emit_survival_event(r_rb, 10, 42, 2, 5, 3, false);
+  #assert !ev_r2.ready && ev_r2.survived_gens == 0 && ev_r2.settlement_verdict == RP_ES_VERDICT_FAILED;
+  // Invalid inputs -> ES_VERDICT_FAILED
+  e_inv := rp_emit_survival_event(r[0], 0, 42, 2, 5, 3, false);
+  #assert !e_inv.ready && e_inv.survived_gens == 0 && e_inv.settlement_verdict == RP_ES_VERDICT_FAILED;
+  #assert rp_emit_survival_event(r[0], 10, 0, 2, 5, 3, false).settlement_verdict == RP_ES_VERDICT_FAILED;
+  #assert rp_emit_survival_event(r[0], 10, 42, 0, 5, 3, false).settlement_verdict == RP_ES_VERDICT_FAILED;
+  #assert rp_emit_survival_event(r[0], 10, 42, 2, 5, 0, false).settlement_verdict == RP_ES_VERDICT_FAILED;
+  #assert rp_emit_survival_event(r[0], 10, 42, 6, 5, 3, false).settlement_verdict == RP_ES_VERDICT_FAILED;
 }

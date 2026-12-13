@@ -5,6 +5,21 @@
 #authority;
 
 QO_EXCLUDED_MAX :: 32;
+QO_DEFAULT_SURVIVAL_K :: 3;
+QO_ES_VERDICT_TRAINING_ACCEPTED :: 2;
+QO_ES_VERDICT_FAILED :: 3;
+QO_ES_VERDICT_UNVERIFIED :: 4;
+
+QoSurvivalRelease :: struct {
+  ready: bool;
+  window_id: int;
+  worker_key: int;
+  promoted_gen: int;
+  current_gen: int;
+  survived_gens: int;
+  required_k: int;
+  settlement_verdict: int;
+}
 
 QoStatus :: enum u8 {
   promoted;
@@ -45,11 +60,11 @@ QoMetrics :: struct {
   max_mem_mb: int;
 }
 
-qo_init :: (initial_canonical_sha: int) -> QoState #effects(all) {
+qo_init :: (initial_canonical_sha: int) -> QoState #export_c #effects(all) {
   return QoState.{canonical_sha = initial_canonical_sha, generation = 1};
 }
 
-qo_window_is_excluded :: (s: [] QoState, win_id: int) -> bool #effects(all) {
+qo_window_is_excluded :: (s: [] QoState, win_id: int) -> bool #export_c #effects(all) {
   for i: 0..<s[0].n_excluded {
     if s[0].excluded_windows[i] == win_id { return true; }
   }
@@ -58,7 +73,7 @@ qo_window_is_excluded :: (s: [] QoState, win_id: int) -> bool #effects(all) {
 
 // book:begin promote
 // Stage a candidate checkpoint in quarantine (NEVER mutates canonical_sha).
-qo_stage_quarantine :: (s: [] QoState, candidate_sha: int, window_id: int) -> QoStatus #effects(all) {
+qo_stage_quarantine :: (s: [] QoState, candidate_sha: int, window_id: int) -> QoStatus #export_c #effects(all) {
   if candidate_sha == 0 || candidate_sha == s[0].canonical_sha { return QoStatus.no_candidate; }
   if qo_window_is_excluded(s, window_id) { return QoStatus.window_excluded; }
   s[0].quarantine_sha = candidate_sha;
@@ -67,7 +82,7 @@ qo_stage_quarantine :: (s: [] QoState, candidate_sha: int, window_id: int) -> Qo
 
 // Multi-gate promotion: canonical <- quarantine ONLY when all 4 gates pass.
 // Any failing gate discards quarantine and leaves canonical byte-identical.
-qo_try_promote :: (s: [] QoState, m: QoMetrics) -> QoStatus #effects(all) {
+qo_try_promote :: (s: [] QoState, m: QoMetrics) -> QoStatus #export_c #effects(all) {
   if s[0].quarantine_sha == 0 { return QoStatus.no_candidate; }
   // Gate 1 (decision-v1): improvement strictly exceeds 2-sigma noise floor & zero retained regression
   if (m.cand_pass_bps - m.base_pass_bps) <= m.noise_2sigma_bps || m.retained_drop_bps > 0 {
@@ -100,7 +115,7 @@ qo_try_promote :: (s: [] QoState, m: QoMetrics) -> QoStatus #effects(all) {
 
 // book:begin rollback
 // Atomic rollback to prior canonical SHA, excluding suspect window IDs from future rounds.
-qo_rollback :: (s: [] QoState, target_sha: int, suspect_window_id: int) -> QoStatus #effects(all) {
+qo_rollback :: (s: [] QoState, target_sha: int, suspect_window_id: int) -> QoStatus #export_c #effects(all) {
   if target_sha == 0 || target_sha != s[0].prior_canonical_sha { return QoStatus.bad_rollback_target; }
   if suspect_window_id != 0 && !qo_window_is_excluded(s, suspect_window_id) {
     if s[0].n_excluded >= QO_EXCLUDED_MAX { return QoStatus.capacity; }
@@ -113,6 +128,69 @@ qo_rollback :: (s: [] QoState, target_sha: int, suspect_window_id: int) -> QoSta
   return QoStatus.promoted;
 }
 // book:end rollback
+
+// Deterministic Ch 273 K=3 un-rolled-back survival release event consumed by OO-17
+// (executor-settlement.coax). Emits ES_VERDICT_TRAINING_ACCEPTED (2) once the window's
+// promoted generation has survived >= required_k subsequent promotions with 0 rollbacks
+// and without exclusion; emits ES_VERDICT_FAILED (3) if rolled back/excluded, else UNVERIFIED (4).
+qo_eval_survival_release :: (
+  s: QoState,
+  window_id: int,
+  worker_key: int,
+  promoted_gen: int,
+  rollbacks_at_promo: int,
+  required_k: int
+) -> QoSurvivalRelease #export_c #effects(all) {
+  if window_id <= 0 || worker_key <= 0 || promoted_gen < 1 || rollbacks_at_promo < 0 ||
+     required_k < 1 || s.generation < promoted_gen || s.rollbacks < rollbacks_at_promo {
+    return QoSurvivalRelease.{
+      ready = false,
+      window_id = window_id,
+      worker_key = worker_key,
+      promoted_gen = promoted_gen,
+      current_gen = s.generation,
+      survived_gens = 0,
+      required_k = required_k,
+      settlement_verdict = QO_ES_VERDICT_FAILED,
+    };
+  }
+  arr := [1] QoState.[s];
+  if s.rollbacks > rollbacks_at_promo || qo_window_is_excluded(arr[..], window_id) {
+    return QoSurvivalRelease.{
+      ready = false,
+      window_id = window_id,
+      worker_key = worker_key,
+      promoted_gen = promoted_gen,
+      current_gen = s.generation,
+      survived_gens = 0,
+      required_k = required_k,
+      settlement_verdict = QO_ES_VERDICT_FAILED,
+    };
+  }
+  survived := s.generation - promoted_gen;
+  if survived >= required_k {
+    return QoSurvivalRelease.{
+      ready = true,
+      window_id = window_id,
+      worker_key = worker_key,
+      promoted_gen = promoted_gen,
+      current_gen = s.generation,
+      survived_gens = survived,
+      required_k = required_k,
+      settlement_verdict = QO_ES_VERDICT_TRAINING_ACCEPTED,
+    };
+  }
+  return QoSurvivalRelease.{
+    ready = false,
+    window_id = window_id,
+    worker_key = worker_key,
+    promoted_gen = promoted_gen,
+    current_gen = s.generation,
+    survived_gens = survived,
+    required_k = required_k,
+    settlement_verdict = QO_ES_VERDICT_UNVERIFIED,
+  };
+}
 
 #test "quarantine-opt: 3-checkpoint promotion, all 3 regression falsifiers, and atomic rollback (#13927)" {
   s: [1] QoState;
@@ -194,4 +272,59 @@ qo_rollback :: (s: [] QoState, target_sha: int, suspect_window_id: int) -> QoSta
     #assert qo_rollback(s[..], 1001, k) == QoStatus.promoted;
   }
   #assert qo_rollback(s[..], 1001, 9999) == QoStatus.capacity;
+}
+
+#test "quarantine-opt: Ch 273 K=3 un-rolled-back survival release hook for OO-17 settlement (psionic#1243)" {
+  s: [1] QoState;
+  s[0] = qo_init(1000);
+  good := QoMetrics.{
+    base_pass_bps = 7500, cand_pass_bps = 7900, noise_2sigma_bps = 150, retained_drop_bps = 0,
+    base_logloss_milli = 1950, cand_logloss_milli = 1880, base_conferr_bps = 200, cand_conferr_bps = 180,
+    exact_replay_ok = true, typed_refusal_ok = true,
+    cand_latency_us = 1200, max_latency_us = 1500, cand_mem_mb = 512, max_mem_mb = 1024,
+  };
+
+  // Promote window 42 at generation 2 (0 rollbacks)
+  #assert qo_stage_quarantine(s[..], 2001, 42) == QoStatus.promoted && qo_try_promote(s[..], good) == QoStatus.promoted;
+  #assert s[0].generation == 2;
+  ev0 := qo_eval_survival_release(s[0], 42, 7, 2, 0, QO_DEFAULT_SURVIVAL_K);
+  #assert !ev0.ready && ev0.survived_gens == 0 && ev0.settlement_verdict == QO_ES_VERDICT_UNVERIFIED;
+
+  // Survive 2 more promotions (gen 3, gen 4) -> still pending (survived=2 < K=3)
+  #assert qo_stage_quarantine(s[..], 2002, 43) == QoStatus.promoted && qo_try_promote(s[..], good) == QoStatus.promoted;
+  #assert qo_stage_quarantine(s[..], 2003, 44) == QoStatus.promoted && qo_try_promote(s[..], good) == QoStatus.promoted;
+  ev2 := qo_eval_survival_release(s[0], 42, 7, 2, 0, QO_DEFAULT_SURVIVAL_K);
+  #assert !ev2.ready && ev2.survived_gens == 2 && ev2.settlement_verdict == QO_ES_VERDICT_UNVERIFIED;
+
+  // 3rd un-rolled-back promotion (gen 5) -> K=3 survival reached -> ES_VERDICT_TRAINING_ACCEPTED!
+  #assert qo_stage_quarantine(s[..], 2004, 45) == QoStatus.promoted && qo_try_promote(s[..], good) == QoStatus.promoted;
+  ev3 := qo_eval_survival_release(s[0], 42, 7, 2, 0, QO_DEFAULT_SURVIVAL_K);
+  #assert ev3.ready && ev3.window_id == 42 && ev3.worker_key == 7 && ev3.promoted_gen == 2 && ev3.current_gen == 5 && ev3.survived_gens == 3 && ev3.required_k == 3 && ev3.settlement_verdict == QO_ES_VERDICT_TRAINING_ACCEPTED;
+
+  // Rollback after promotion withholds survival bonus with ES_VERDICT_FAILED
+  #assert qo_rollback(s[..], 2003, 45) == QoStatus.promoted;
+  ev_rb := qo_eval_survival_release(s[0], 42, 7, 2, 0, QO_DEFAULT_SURVIVAL_K);
+  #assert !ev_rb.ready && ev_rb.survived_gens == 0 && ev_rb.settlement_verdict == QO_ES_VERDICT_FAILED;
+  // Excluded window fails even when rollbacks_at_promo matches current rollbacks
+  ev_ex := qo_eval_survival_release(s[0], 45, 7, 2, s[0].rollbacks, QO_DEFAULT_SURVIVAL_K);
+  #assert !ev_ex.ready && ev_ex.survived_gens == 0 && ev_ex.settlement_verdict == QO_ES_VERDICT_FAILED;
+
+  // Boundary & invalid input checks (use clean rollbacks_at_promo = s[0].rollbacks so each guard is isolated!)
+  rb_now := s[0].rollbacks;
+  ev_k1 := qo_eval_survival_release(s[0], 1, 1, 1, rb_now, 1);
+  #assert ev_k1.ready && ev_k1.settlement_verdict == QO_ES_VERDICT_TRAINING_ACCEPTED;
+  b0 := qo_eval_survival_release(s[0], 0, 7, 2, rb_now, 3);
+  #assert !b0.ready && b0.survived_gens == 0 && b0.settlement_verdict == QO_ES_VERDICT_FAILED;
+  b1 := qo_eval_survival_release(s[0], 42, 0, 2, rb_now, 3);
+  #assert !b1.ready && b1.survived_gens == 0 && b1.settlement_verdict == QO_ES_VERDICT_FAILED;
+  b2 := qo_eval_survival_release(s[0], 42, 7, 0, rb_now, 3);
+  #assert !b2.ready && b2.survived_gens == 0 && b2.settlement_verdict == QO_ES_VERDICT_FAILED;
+  b3 := qo_eval_survival_release(s[0], 42, 7, 2, -1, 3);
+  #assert !b3.ready && b3.survived_gens == 0 && b3.settlement_verdict == QO_ES_VERDICT_FAILED;
+  b4 := qo_eval_survival_release(s[0], 42, 7, 2, rb_now, 0);
+  #assert !b4.ready && b4.survived_gens == 0 && b4.settlement_verdict == QO_ES_VERDICT_FAILED;
+  b5 := qo_eval_survival_release(s[0], 42, 7, 6, rb_now, 3);
+  #assert !b5.ready && b5.survived_gens == 0 && b5.settlement_verdict == QO_ES_VERDICT_FAILED;
+  b6 := qo_eval_survival_release(s[0], 42, 7, 2, rb_now + 1, 3);
+  #assert !b6.ready && b6.survived_gens == 0 && b6.settlement_verdict == QO_ES_VERDICT_FAILED;
 }

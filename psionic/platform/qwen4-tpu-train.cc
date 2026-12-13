@@ -37,11 +37,12 @@
 #include "qwen4-full40-driver.h"
 
 enum Qwen4TrainMode {
-    Q4_TRAIN_SFT         = 0,
-    Q4_TRAIN_MOPD        = 1,
-    Q4_TRAIN_GSPO        = 2,
-    Q4_TRAIN_MTP_STAGE6  = 3,
-    Q4_TRAIN_BOUNDED_IPO = 4
+    Q4_TRAIN_SFT          = 0,
+    Q4_TRAIN_MOPD         = 1,
+    Q4_TRAIN_GSPO         = 2,
+    Q4_TRAIN_MTP_STAGE6   = 3,
+    Q4_TRAIN_BOUNDED_IPO  = 4,
+    Q4_TRAIN_DILOCO_OUTER = 5
 };
 
 enum Qwen4GraphTier {
@@ -118,6 +119,22 @@ struct Qwen4TrainCliConfig {
     /* Full 40-Layer Qwen4-35B-A3B TPU Surgical LoRA Driver (zero-Python Coax -> StableHLO) */
     bool full_40_layer = false;
     q4f::Full40Opts full40;
+
+    /* #1243 (OO-16) W5 Asynchronous DiLoCo Outer-Momentum + Ch 273 Byzantine + 80-Site Null-Space Aggregator */
+    std::string diloco_parent_peft;
+    std::vector<std::string> diloco_workers;
+    std::vector<int64_t> diloco_worker_gens;
+    std::vector<int32_t> diloco_worker_vrf_ok;
+    std::vector<int32_t> diloco_worker_sig_ok;
+    int64_t diloco_cur_gen = 1;
+    int64_t diloco_max_staleness = 2;
+    int64_t diloco_trim_k = 0;
+    double diloco_outer_lr = 0.7;
+    double diloco_nesterov_mu = 0.9;
+    double diloco_max_rel_delta = 0.05;
+    double diloco_nullspace_var_keep = 0.88;
+    std::string diloco_velocity_in;
+    std::string diloco_velocity_out;
 
     int64_t steps = 8;
     int64_t save_every = 0;
@@ -236,6 +253,12 @@ struct Qwen4TrainSummary {
     double nullspace_max_residual_frob = 0.0;
     std::string beacon_json;
     std::string beacon_digest;
+    int64_t diloco_workers_total = 0;
+    int64_t diloco_workers_honest = 0;
+    int64_t diloco_workers_rejected = 0;
+    int64_t diloco_adapter_bytes = 0;
+    double diloco_outer_rel_delta = 0.0;
+    double diloco_elapsed_ms = 0.0;
     std::string error;
 };
 
@@ -4220,10 +4243,674 @@ static PtStatus q4_run_live_tpu_wp_steps(
 
 /* ---- End-to-End PJRT Donated-AdamW Trainer + Spot Preemption Runtime ----- */
 
+namespace q4_diloco {
+
+struct StTensorDesc {
+    std::string name;
+    std::string dtype;
+    std::vector<int64_t> shape;
+    uint64_t off0 = 0;
+    uint64_t off1 = 0;
+    int layer = -1;
+    bool is_lora_a = false;
+    bool is_out_proj = false;
+};
+
+struct StFile {
+    std::string path;
+    std::string header_json;
+    std::vector<uint8_t> raw;
+    uint64_t data_base = 0;
+    std::vector<StTensorDesc> tensors;
+};
+
+static double now_ms() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1.0e-6;
+}
+
+static bool sha256_bytes_hex(const uint8_t *buf, size_t len, std::string &out_hex) {
+    uint8_t hex[64];
+    coax_v_u8 dv = {const_cast<uint8_t *>(buf), (int64_t)len};
+    coax_v_u8 hv = {hex, 64};
+    if (!tpu_sha256_hex(dv, hv)) return false;
+    out_hex.assign((const char *)hex, 64);
+    return true;
+}
+
+static std::string resolve_peft_safetensors_path(const std::string &p) {
+    struct stat st;
+    if (stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        return p + "/adapter_model.safetensors";
+    }
+    return p;
+}
+
+static std::string resolve_peft_config_path(const std::string &p) {
+    struct stat st;
+    if (stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        return p + "/adapter_config.json";
+    }
+    size_t slash = p.find_last_of('/');
+    if (slash != std::string::npos) return p.substr(0, slash) + "/adapter_config.json";
+    return "adapter_config.json";
+}
+
+static bool parse_safetensors_file(const std::string &in_path, StFile &out, std::string &err) {
+    out = StFile();
+    out.path = resolve_peft_safetensors_path(in_path);
+    FILE *fp = fopen(out.path.c_str(), "rb");
+    if (!fp) { err = "cannot open safetensors: " + out.path; return false; }
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); err = "fseek failed: " + out.path; return false; }
+    long sz = ftell(fp);
+    if (sz < 16 || fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); err = "invalid safetensors size: " + out.path; return false; }
+    out.raw.resize((size_t)sz);
+    if (fread(out.raw.data(), 1, (size_t)sz, fp) != (size_t)sz) {
+        fclose(fp); err = "short read: " + out.path; return false;
+    }
+    fclose(fp);
+    uint64_t hlen = 0;
+    memcpy(&hlen, out.raw.data(), 8);
+    if (hlen < 2 || 8u + hlen > (uint64_t)out.raw.size()) {
+        err = "corrupt safetensors header length: " + out.path; return false;
+    }
+    out.data_base = 8u + hlen;
+    out.header_json.assign((const char *)(out.raw.data() + 8), (size_t)hlen);
+
+    const std::string &h = out.header_json;
+    size_t pos = 0;
+    while (pos < h.size()) {
+        size_t q1 = h.find('"', pos);
+        if (q1 == std::string::npos) break;
+        size_t q2 = h.find('"', q1 + 1);
+        if (q2 == std::string::npos) break;
+        std::string key = h.substr(q1 + 1, q2 - q1 - 1);
+        size_t col = h.find(':', q2 + 1);
+        if (col == std::string::npos) break;
+        size_t ob = col + 1;
+        while (ob < h.size() && (h[ob] == ' ' || h[ob] == '\t' || h[ob] == '\n' || h[ob] == '\r')) ob++;
+        if (ob >= h.size() || h[ob] != '{') { pos = ob + 1; continue; }
+        int depth = 0;
+        size_t cb = ob;
+        for (; cb < h.size(); cb++) {
+            if (h[cb] == '{') depth++;
+            else if (h[cb] == '}') { depth--; if (depth == 0) break; }
+        }
+        if (cb >= h.size()) break;
+        std::string obj = h.substr(ob, cb - ob + 1);
+        pos = cb + 1;
+        if (key == "__metadata__") continue;
+
+        StTensorDesc td;
+        td.name = key;
+        size_t dt_k = obj.find("\"dtype\"");
+        size_t sh_k = obj.find("\"shape\"");
+        size_t of_k = obj.find("\"data_offsets\"");
+        if (dt_k == std::string::npos || sh_k == std::string::npos || of_k == std::string::npos) continue;
+        size_t dq1 = obj.find('"', obj.find(':', dt_k) + 1);
+        size_t dq2 = (dq1 != std::string::npos) ? obj.find('"', dq1 + 1) : std::string::npos;
+        if (dq1 == std::string::npos || dq2 == std::string::npos) continue;
+        td.dtype = obj.substr(dq1 + 1, dq2 - dq1 - 1);
+
+        size_t sb1 = obj.find('[', sh_k);
+        size_t sb2 = (sb1 != std::string::npos) ? obj.find(']', sb1) : std::string::npos;
+        if (sb1 != std::string::npos && sb2 != std::string::npos) {
+            const char *sp = obj.c_str() + sb1 + 1;
+            const char *se = obj.c_str() + sb2;
+            while (sp < se) {
+                while (sp < se && (*sp == ' ' || *sp == ',')) sp++;
+                if (sp >= se) break;
+                char *ep = nullptr;
+                long long v = strtoll(sp, &ep, 10);
+                if (ep == sp) break;
+                td.shape.push_back((int64_t)v);
+                sp = ep;
+            }
+        }
+        size_t ob1 = obj.find('[', of_k);
+        size_t ob2 = (ob1 != std::string::npos) ? obj.find(']', ob1) : std::string::npos;
+        if (ob1 != std::string::npos && ob2 != std::string::npos) {
+            unsigned long long a = 0, b = 0;
+            if (sscanf(obj.c_str() + ob1 + 1, "%llu , %llu", &a, &b) == 2) {
+                td.off0 = (uint64_t)a;
+                td.off1 = (uint64_t)b;
+            }
+        }
+        if (td.dtype != "F32" || td.off1 < td.off0 || out.data_base + td.off1 > (uint64_t)out.raw.size()) {
+            err = "unsupported dtype or corrupt offsets in " + out.path + " tensor " + td.name;
+            return false;
+        }
+        td.is_lora_a = (td.name.find("lora_A") != std::string::npos);
+        td.is_out_proj = (td.name.find("out_proj") != std::string::npos || td.name.find("o_proj") != std::string::npos);
+        size_t lp = td.name.find("layers.");
+        if (lp != std::string::npos) {
+            td.layer = atoi(td.name.c_str() + lp + 7);
+        }
+        out.tensors.push_back(td);
+    }
+    if (out.tensors.empty()) { err = "no tensors parsed from " + out.path; return false; }
+    std::sort(out.tensors.begin(), out.tensors.end(),
+              [](const StTensorDesc &a, const StTensorDesc &b) { return a.off0 < b.off0; });
+    return true;
+}
+
+static bool st_is_finite(double x) {
+    return (x == x) && x <= 1.0e9 && x >= -1.0e9;
+}
+
+static double trimmed_mean_small(double *vals, int n, int trim_k) {
+    for (int i = 1; i < n; i++) {
+        double key = vals[i];
+        int j = i - 1;
+        while (j >= 0 && vals[j] > key) {
+            vals[j + 1] = vals[j];
+            j--;
+        }
+        vals[j + 1] = key;
+    }
+    double sum = 0.0;
+    int kept = n - 2 * trim_k;
+    for (int i = trim_k; i < n - trim_k; i++) sum += vals[i];
+    return sum / (double)kept;
+}
+
+struct NsBasis80 {
+    int layer = 0;
+    bool is_out_proj = false;
+    int d_in = 0;
+    int k = 0;
+    std::vector<double> u_f64; /* [d_in, k] orthonormalized in FP64 */
+    double ortho_err = 0.0;
+};
+
+static bool load_nullspace_80_fp64(const std::string &path, std::vector<NsBasis80> &out, double &max_ortho_err, std::string &err) {
+    FILE *nf = fopen(path.c_str(), "rb");
+    if (!nf) { err = "cannot open --full40-nullspace-in: " + path; return false; }
+    uint32_t cnt = 0;
+    if (fread(&cnt, 4, 1, nf) != 1 || cnt != 80) {
+        fclose(nf); err = "expected 80 null-space sites in " + path; return false;
+    }
+    out.assign(80, NsBasis80());
+    std::vector<std::vector<float>> raw_u(80);
+    for (int s = 0; s < 80; s++) {
+        int32_t hdr[4] = {0, 0, 0, 0};
+        if (fread(hdr, 4, 4, nf) != 4 || hdr[2] <= 0 || hdr[3] <= 0) {
+            fclose(nf); err = "corrupt null-space header at site " + std::to_string(s); return false;
+        }
+        out[s].layer = hdr[0];
+        out[s].is_out_proj = (hdr[1] != 0);
+        out[s].d_in = hdr[2];
+        out[s].k = hdr[3];
+        raw_u[s].resize((size_t)hdr[2] * (size_t)hdr[3]);
+        if (fread(raw_u[s].data(), 4, raw_u[s].size(), nf) != raw_u[s].size()) {
+            fclose(nf); err = "truncated null-space basis at site " + std::to_string(s); return false;
+        }
+    }
+    fclose(nf);
+
+    /* Promote FP32 cached bases to FP64 and apply 1-pass Modified Gram-Schmidt for < 1e-14 orthonormality */
+    max_ortho_err = 0.0;
+    #pragma omp parallel for reduction(max:max_ortho_err) schedule(dynamic, 1)
+    for (int s = 0; s < 80; s++) {
+        int d_in = out[s].d_in;
+        int k = out[s].k;
+        out[s].u_f64.resize((size_t)d_in * (size_t)k);
+        for (size_t idx = 0; idx < raw_u[s].size(); idx++) {
+            out[s].u_f64[idx] = (double)raw_u[s][idx];
+        }
+        for (int c = 0; c < k; c++) {
+            for (int prev = 0; prev < c; prev++) {
+                double dot = 0.0;
+                for (int r = 0; r < d_in; r++) {
+                    dot += out[s].u_f64[(size_t)r * k + prev] * out[s].u_f64[(size_t)r * k + c];
+                }
+                for (int r = 0; r < d_in; r++) {
+                    out[s].u_f64[(size_t)r * k + c] -= dot * out[s].u_f64[(size_t)r * k + prev];
+                }
+            }
+            double n2 = 0.0;
+            for (int r = 0; r < d_in; r++) {
+                double v = out[s].u_f64[(size_t)r * k + c];
+                n2 += v * v;
+            }
+            double inv = (n2 > 1.0e-30) ? (1.0 / sqrt(n2)) : 0.0;
+            for (int r = 0; r < d_in; r++) {
+                out[s].u_f64[(size_t)r * k + c] *= inv;
+            }
+        }
+        double site_err = 0.0;
+        for (int c1 = 0; c1 < k; c1++) {
+            for (int c2 = c1; c2 < k; c2++) {
+                double dot = 0.0;
+                for (int r = 0; r < d_in; r++) {
+                    dot += out[s].u_f64[(size_t)r * k + c1] * out[s].u_f64[(size_t)r * k + c2];
+                }
+                double e = fabs(dot - (c1 == c2 ? 1.0 : 0.0));
+                if (e > site_err) site_err = e;
+            }
+        }
+        out[s].ortho_err = site_err;
+        if (site_err > max_ortho_err) max_ortho_err = site_err;
+    }
+    return true;
+}
+
+static PtStatus run_diloco_outer(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &sum) {
+    double t0 = now_ms();
+    if (cli.diloco_parent_peft.empty() || cli.diloco_workers.empty()) {
+        sum.error = "--mode diloco-outer requires --diloco-parent and at least one --diloco-worker";
+        sum.status = PT_ARGUMENT; sum.exit_code = (int)PT_ARGUMENT;
+        return PT_ARGUMENT;
+    }
+    const int n_workers = (int)cli.diloco_workers.size();
+    if (n_workers > 32) {
+        sum.error = "max 32 DiLoCo workers per outer round";
+        sum.status = PT_ARGUMENT; sum.exit_code = (int)PT_ARGUMENT;
+        return PT_ARGUMENT;
+    }
+    StFile parent;
+    std::string err;
+    if (!parse_safetensors_file(cli.diloco_parent_peft, parent, err)) {
+        sum.error = err; sum.status = PT_DEVICE; sum.exit_code = (int)PT_DEVICE; return PT_DEVICE;
+    }
+    if ((int64_t)parent.raw.size() > 90500000LL) {
+        sum.error = "parent adapter exceeds 86.3 MiB W5 DiLoCo budget";
+        sum.status = PT_ARGUMENT; sum.exit_code = (int)PT_ARGUMENT; return PT_ARGUMENT;
+    }
+    (void)sha256_bytes_hex(parent.raw.data(), parent.raw.size(), sum.base_sha256);
+
+    const size_t total_data_bytes = parent.raw.size() - (size_t)parent.data_base;
+    if ((total_data_bytes % 4u) != 0u) {
+        sum.error = "parent safetensors payload not F32-aligned";
+        sum.status = PT_DEVICE; sum.exit_code = (int)PT_DEVICE; return PT_DEVICE;
+    }
+    const size_t n_elems = total_data_bytes / 4u;
+    const float *parent_f32 = (const float *)(parent.raw.data() + parent.data_base);
+
+    struct WorkerEval {
+        std::string path;
+        int64_t gen = 0;
+        int64_t staleness = 0;
+        double damp = 0.0;
+        bool accepted = false;
+        int pa_verdict = 3; /* PA_VERDICT_STRIKE */
+        std::string reason;
+        double l2_sq = 0.0;
+        double cos_ref = 0.0;
+        double krum_score = 0.0;
+        int64_t bytes = 0;
+    };
+    std::vector<WorkerEval> wevals((size_t)n_workers);
+    std::vector<StFile> wfiles((size_t)n_workers);
+    std::vector<std::vector<float>> wdeltas((size_t)n_workers);
+
+    double parent_l2_sq = 0.0;
+    #pragma omp parallel for reduction(+:parent_l2_sq)
+    for (size_t i = 0; i < n_elems; i++) {
+        double v = (double)parent_f32[i];
+        parent_l2_sq += v * v;
+    }
+    double parent_norm = sqrt(parent_l2_sq);
+    if (parent_norm < 1.0e-12) parent_norm = 1.0e-12;
+
+    for (int w = 0; w < n_workers; w++) {
+        WorkerEval &we = wevals[(size_t)w];
+        we.path = cli.diloco_workers[(size_t)w];
+        we.gen = (w < (int)cli.diloco_worker_gens.size()) ? cli.diloco_worker_gens[(size_t)w] : cli.diloco_cur_gen;
+        we.staleness = cli.diloco_cur_gen - we.gen;
+        bool sig_ok = (w < (int)cli.diloco_worker_sig_ok.size()) ? (cli.diloco_worker_sig_ok[(size_t)w] != 0) : true;
+        bool vrf_ok = (w < (int)cli.diloco_worker_vrf_ok.size()) ? (cli.diloco_worker_vrf_ok[(size_t)w] != 0) : true;
+        if (!sig_ok) { we.reason = "bad_signature"; continue; }
+        if (we.gen < 1 || we.staleness < 0 || we.staleness > cli.diloco_max_staleness) {
+            we.reason = "stale_checkpoint"; continue;
+        }
+        we.damp = 1.0 / (double)(1 + we.staleness);
+        if (!vrf_ok) { we.reason = "vrf_replay_mismatch"; continue; }
+        if (!parse_safetensors_file(we.path, wfiles[(size_t)w], err)) {
+            we.reason = "io_or_corrupt"; continue;
+        }
+        we.bytes = (int64_t)wfiles[(size_t)w].raw.size();
+        if (we.bytes < 1 || we.bytes > 90500000LL ||
+            wfiles[(size_t)w].raw.size() != parent.raw.size() ||
+            wfiles[(size_t)w].data_base != parent.data_base ||
+            wfiles[(size_t)w].tensors.size() != parent.tensors.size()) {
+            we.reason = "binding_mismatch"; continue;
+        }
+        wdeltas[(size_t)w].resize(n_elems);
+        const float *wf = (const float *)(wfiles[(size_t)w].raw.data() + wfiles[(size_t)w].data_base);
+        double l2_sq = 0.0;
+        int bad_nf = 0;
+        #pragma omp parallel for reduction(+:l2_sq) reduction(|:bad_nf)
+        for (size_t i = 0; i < n_elems; i++) {
+            double dv = (double)parent_f32[i] - (double)wf[i];
+            if (!st_is_finite(dv)) { bad_nf = 1; dv = 0.0; }
+            wdeltas[(size_t)w][i] = (float)dv;
+            l2_sq += dv * dv;
+        }
+        we.l2_sq = l2_sq;
+        if (bad_nf) { we.reason = "non_finite"; continue; }
+        if (l2_sq < 1.0e-18) { we.reason = "zero_delta"; continue; }
+        if (sqrt(l2_sq) / parent_norm > 1.0) { we.reason = "norm_exceeded"; continue; }
+        we.accepted = true;
+        we.pa_verdict = 1; /* provisionally passed Tier 0-1 */
+        we.reason = "provisional";
+    }
+
+    /* Cohort coordinate-wise median reference + cosine/sign-poison check + Multi-Krum score */
+    std::vector<int> prov_idx;
+    for (int w = 0; w < n_workers; w++) {
+        if (wevals[(size_t)w].accepted) prov_idx.push_back(w);
+    }
+    if (!prov_idx.empty()) {
+        std::vector<float> cohort_ref(n_elems, 0.0f);
+        const int np = (int)prov_idx.size();
+        #pragma omp parallel for
+        for (size_t i = 0; i < n_elems; i++) {
+            double buf[32];
+            for (int k = 0; k < np; k++) buf[k] = (double)wdeltas[(size_t)prov_idx[(size_t)k]][i];
+            for (int a = 1; a < np; a++) {
+                double key = buf[a];
+                int b = a - 1;
+                while (b >= 0 && buf[b] > key) { buf[b + 1] = buf[b]; b--; }
+                buf[b + 1] = key;
+            }
+            cohort_ref[i] = (float)((np % 2 == 1) ? buf[np / 2] : 0.5 * (buf[np / 2 - 1] + buf[np / 2]));
+        }
+        double ref_sq = 0.0;
+        #pragma omp parallel for reduction(+:ref_sq)
+        for (size_t i = 0; i < n_elems; i++) {
+            double rv = (double)cohort_ref[i];
+            ref_sq += rv * rv;
+        }
+        double ref_norm = sqrt(ref_sq);
+        for (int k = 0; k < np; k++) {
+            int w = prov_idx[(size_t)k];
+            double dot = 0.0;
+            #pragma omp parallel for reduction(+:dot)
+            for (size_t i = 0; i < n_elems; i++) {
+                dot += (double)wdeltas[(size_t)w][i] * (double)cohort_ref[i];
+            }
+            double wn = sqrt(wevals[(size_t)w].l2_sq);
+            wevals[(size_t)w].cos_ref = (wn > 1.0e-18 && ref_norm > 1.0e-18) ? (dot / (wn * ref_norm)) : 0.0;
+            if (dot <= 0.0) {
+                wevals[(size_t)w].accepted = false;
+                wevals[(size_t)w].pa_verdict = 3; /* PA_VERDICT_STRIKE */
+                wevals[(size_t)w].reason = "sign_poison";
+            } else {
+                wevals[(size_t)w].reason = "accepted";
+            }
+        }
+        /* Multi-Krum pairwise distance scores across provisional workers (diagnostic & outlier check) */
+        if (np >= 4) {
+            int f_byz = (np - 1) / 3;
+            int keep_nb = np - f_byz - 2;
+            if (keep_nb < 1) keep_nb = 1;
+            std::vector<double> dmat((size_t)np * (size_t)np, 0.0);
+            for (int a = 0; a < np; a++) {
+                for (int b = a + 1; b < np; b++) {
+                    int wa = prov_idx[(size_t)a], wb = prov_idx[(size_t)b];
+                    double d2 = 0.0;
+                    #pragma omp parallel for reduction(+:d2)
+                    for (size_t i = 0; i < n_elems; i++) {
+                        double df = (double)wdeltas[(size_t)wa][i] - (double)wdeltas[(size_t)wb][i];
+                        d2 += df * df;
+                    }
+                    dmat[(size_t)a * np + b] = d2;
+                    dmat[(size_t)b * np + a] = d2;
+                }
+            }
+            for (int a = 0; a < np; a++) {
+                double ds[32];
+                int c = 0;
+                for (int b = 0; b < np; b++) {
+                    if (b == a) continue;
+                    ds[c++] = dmat[(size_t)a * np + b];
+                }
+                for (int x = 1; x < c; x++) {
+                    double key = ds[x]; int y = x - 1;
+                    while (y >= 0 && ds[y] > key) { ds[y + 1] = ds[y]; y--; }
+                    ds[y + 1] = key;
+                }
+                double sc = 0.0;
+                for (int z = 0; z < keep_nb; z++) sc += ds[z];
+                wevals[(size_t)prov_idx[(size_t)a]].krum_score = sc;
+            }
+        }
+    }
+
+    std::vector<int> honest_idx;
+    for (int w = 0; w < n_workers; w++) {
+        if (wevals[(size_t)w].accepted) honest_idx.push_back(w);
+    }
+    int n_honest = (int)honest_idx.size();
+    int n_rejected = n_workers - n_honest;
+    sum.diloco_workers_total = n_workers;
+    sum.diloco_workers_honest = n_honest;
+    sum.diloco_workers_rejected = n_rejected;
+    if (3 * n_rejected >= n_workers || n_honest < 1 || 2 * cli.diloco_trim_k >= n_honest) {
+        sum.error = "Byzantine quorum failed (f >= N/3 or insufficient honest workers for trim_k)";
+        sum.status = PT_ARGUMENT; sum.exit_code = (int)PT_ARGUMENT;
+        return PT_ARGUMENT;
+    }
+
+    /* Load optional outer Nesterov velocity buffer */
+    std::vector<float> vel_f32(n_elems, 0.0f);
+    if (!cli.diloco_velocity_in.empty()) {
+        FILE *vf = fopen(cli.diloco_velocity_in.c_str(), "rb");
+        if (vf) {
+            size_t got = fread(vel_f32.data(), sizeof(float), n_elems, vf);
+            fclose(vf);
+            if (got != n_elems) std::fill(vel_f32.begin(), vel_f32.end(), 0.0f);
+        }
+    }
+
+    /* Coordinate-wise trimmed mean + Nesterov outer momentum step + atomic max_rel_delta <= 0.05 guard */
+    std::vector<uint8_t> cand_raw = parent.raw;
+    float *cand_f32 = (float *)(cand_raw.data() + parent.data_base);
+    std::vector<float> next_vel(n_elems, 0.0f);
+    const double outer_lr = cli.diloco_outer_lr;
+    const double mu = cli.diloco_nesterov_mu;
+    const int trim_k = (int)cli.diloco_trim_k;
+    double step_sq = 0.0;
+    #pragma omp parallel for reduction(+:step_sq)
+    for (size_t i = 0; i < n_elems; i++) {
+        double vals[32];
+        for (int h = 0; h < n_honest; h++) {
+            int w = honest_idx[(size_t)h];
+            vals[h] = (double)wdeltas[(size_t)w][i] * wevals[(size_t)w].damp;
+        }
+        double agg = trimmed_mean_small(vals, n_honest, trim_k);
+        double v_new = mu * (double)vel_f32[i] + agg;
+        double step = outer_lr * (mu * v_new + agg);
+        next_vel[i] = (float)v_new;
+        cand_f32[i] = (float)((double)parent_f32[i] - step);
+        step_sq += step * step;
+    }
+    double rel_delta = sqrt(step_sq) / parent_norm;
+    sum.diloco_outer_rel_delta = rel_delta;
+    if (!st_is_finite(rel_delta) || rel_delta > cli.diloco_max_rel_delta) {
+        sum.error = "DiLoCo outer step breached max_rel_delta (" + std::to_string(rel_delta) + " > " + std::to_string(cli.diloco_max_rel_delta) + ")";
+        sum.status = PT_ARGUMENT; sum.exit_code = (int)PT_ARGUMENT;
+        return PT_ARGUMENT;
+    }
+
+    /* 80-Site FP64 Benign Null-Space Projection on all lora_A tensors + #authority ns_verify_80_site_summary */
+    if (!cli.full40.nullspace_in_path.empty()) {
+        std::vector<NsBasis80> ns_bases;
+        double max_ortho_err = 0.0;
+        if (!load_nullspace_80_fp64(cli.full40.nullspace_in_path, ns_bases, max_ortho_err, err)) {
+            sum.error = err; sum.status = PT_DEVICE; sum.exit_code = (int)PT_DEVICE; return PT_DEVICE;
+        }
+        double max_res = 0.0;
+        int64_t max_k = 0;
+        for (int s = 0; s < 80; s++) if (ns_bases[(size_t)s].k > max_k) max_k = ns_bases[(size_t)s].k;
+        #pragma omp parallel for reduction(max:max_res) schedule(dynamic, 1)
+        for (size_t ti = 0; ti < parent.tensors.size(); ti++) {
+            const StTensorDesc &td = parent.tensors[ti];
+            if (!td.is_lora_a || td.layer < 0 || td.layer >= 40 || td.shape.size() != 2) continue;
+            const NsBasis80 &B = ns_bases[(size_t)(td.layer * 2 + (td.is_out_proj ? 1 : 0))];
+            int R = (int)td.shape[0];
+            int d_in = (int)td.shape[1];
+            if (d_in != B.d_in) continue;
+            int k = B.k;
+            float *A = cand_f32 + (td.off0 / 4u);
+            std::vector<double> au((size_t)R * (size_t)k, 0.0);
+            for (int r = 0; r < R; r++) {
+                for (int j = 0; j < d_in; j++) {
+                    double av = (double)A[(size_t)r * d_in + j];
+                    const double *ur = B.u_f64.data() + (size_t)j * k;
+                    for (int c = 0; c < k; c++) au[(size_t)r * k + c] += av * ur[c];
+                }
+            }
+            for (int r = 0; r < R; r++) {
+                for (int j = 0; j < d_in; j++) {
+                    double proj = 0.0;
+                    const double *ur = B.u_f64.data() + (size_t)j * k;
+                    for (int c = 0; c < k; c++) proj += au[(size_t)r * k + c] * ur[c];
+                    A[(size_t)r * d_in + j] = (float)((double)A[(size_t)r * d_in + j] - proj);
+                }
+            }
+            double res2 = 0.0;
+            for (int r = 0; r < R; r++) {
+                for (int c = 0; c < k; c++) {
+                    double acc = 0.0;
+                    for (int j = 0; j < d_in; j++) {
+                        acc += (double)A[(size_t)r * d_in + j] * B.u_f64[(size_t)j * k + c];
+                    }
+                    res2 += acc * acc;
+                }
+            }
+            double res = sqrt(res2);
+            if (res > max_res) max_res = res;
+        }
+        int64_t vk_bps = (int64_t)llround(cli.diloco_nullspace_var_keep * 10000.0);
+        coax_t_NullspaceStatus ns_st = ns_verify_80_site_summary(80, vk_bps, max_ortho_err, max_res);
+        sum.nullspace_basis_sites = 80;
+        sum.nullspace_max_k = max_k;
+        sum.nullspace_max_ortho_err = max_ortho_err;
+        sum.nullspace_max_residual_frob = max_res;
+        sum.nullspace_cache_hit = true;
+        if (ns_st != COAX_NullspaceStatus_ok) {
+            sum.error = "80-site FP64 nullspace guard failed (max||AU||_F=" + std::to_string(max_res) + ")";
+            sum.status = PT_ARGUMENT; sum.exit_code = (int)PT_ARGUMENT;
+            return PT_ARGUMENT;
+        }
+    }
+
+    (void)sha256_bytes_hex(cand_raw.data(), cand_raw.size(), sum.lora_sha256);
+    sum.peft_lora_sha256 = sum.lora_sha256;
+    sum.diloco_adapter_bytes = (int64_t)cand_raw.size();
+    sum.completed_steps = 1;
+    sum.model_version = cli.diloco_cur_gen + 1;
+
+    if (!cli.export_peft_dir.empty()) {
+        (void)mkdir(cli.export_peft_dir.c_str(), 0755);
+        std::string out_st = cli.export_peft_dir + "/adapter_model.safetensors";
+        std::string tmp_st = out_st + ".tmp";
+        FILE *of = fopen(tmp_st.c_str(), "wb");
+        if (!of || fwrite(cand_raw.data(), 1, cand_raw.size(), of) != cand_raw.size()) {
+            if (of) fclose(of);
+            sum.error = "failed writing promoted adapter: " + out_st;
+            sum.status = PT_DEVICE; sum.exit_code = (int)PT_DEVICE; return PT_DEVICE;
+        }
+        fclose(of);
+        if (rename(tmp_st.c_str(), out_st.c_str()) != 0) {
+            sum.error = "atomic rename failed for " + out_st;
+            sum.status = PT_DEVICE; sum.exit_code = (int)PT_DEVICE; return PT_DEVICE;
+        }
+        /* Copy adapter_config.json alongside adapter_model.safetensors */
+        std::string cfg_in = resolve_peft_config_path(cli.diloco_parent_peft);
+        FILE *cf = fopen(cfg_in.c_str(), "rb");
+        if (cf) {
+            std::vector<char> cbuf;
+            char tmp[4096];
+            size_t nr = 0;
+            while ((nr = fread(tmp, 1, sizeof(tmp), cf)) > 0) cbuf.insert(cbuf.end(), tmp, tmp + nr);
+            fclose(cf);
+            FILE *co = fopen((cli.export_peft_dir + "/adapter_config.json").c_str(), "wb");
+            if (co) { (void)fwrite(cbuf.data(), 1, cbuf.size(), co); fclose(co); }
+        }
+    }
+
+    if (!cli.diloco_velocity_out.empty()) {
+        FILE *vf = fopen(cli.diloco_velocity_out.c_str(), "wb");
+        if (vf) { (void)fwrite(next_vel.data(), sizeof(float), next_vel.size(), vf); fclose(vf); }
+    }
+
+    sum.diloco_elapsed_ms = now_ms() - t0;
+
+    if (!cli.receipt_json.empty()) {
+        FILE *rf = fopen(cli.receipt_json.c_str(), "wb");
+        if (rf) {
+            fprintf(rf,
+                "{\n"
+                "  \"schema\": \"psionic.diloco_w5_outer_receipt.v1\",\n"
+                "  \"parent_gen\": %lld,\n"
+                "  \"next_gen\": %lld,\n"
+                "  \"parent_sha256\": \"%s\",\n"
+                "  \"candidate_sha256\": \"%s\",\n"
+                "  \"adapter_bytes\": %lld,\n"
+                "  \"workers_total\": %d,\n"
+                "  \"workers_honest\": %d,\n"
+                "  \"workers_rejected\": %d,\n"
+                "  \"trim_k\": %d,\n"
+                "  \"outer_lr\": %.6f,\n"
+                "  \"nesterov_mu\": %.6f,\n"
+                "  \"outer_rel_delta\": %.8f,\n"
+                "  \"max_rel_delta\": %.6f,\n"
+                "  \"nullspace_var_keep\": %.4f,\n"
+                "  \"nullspace_sites\": %lld,\n"
+                "  \"nullspace_max_k\": %lld,\n"
+                "  \"nullspace_max_ortho_err\": %.6e,\n"
+                "  \"nullspace_max_residual_frob\": %.6e,\n"
+                "  \"elapsed_ms\": %.2f,\n"
+                "  \"workers\": [",
+                (long long)cli.diloco_cur_gen,
+                (long long)sum.model_version,
+                sum.base_sha256.c_str(),
+                sum.lora_sha256.c_str(),
+                (long long)sum.diloco_adapter_bytes,
+                n_workers, n_honest, n_rejected, trim_k,
+                outer_lr, mu, rel_delta, cli.diloco_max_rel_delta,
+                cli.diloco_nullspace_var_keep,
+                (long long)sum.nullspace_basis_sites,
+                (long long)sum.nullspace_max_k,
+                sum.nullspace_max_ortho_err,
+                sum.nullspace_max_residual_frob,
+                sum.diloco_elapsed_ms
+            );
+            for (int w = 0; w < n_workers; w++) {
+                const WorkerEval &we = wevals[(size_t)w];
+                fprintf(rf,
+                    "%s{\"idx\":%d,\"gen\":%lld,\"staleness\":%lld,\"damp\":%.6f,"
+                    "\"accepted\":%s,\"pa_verdict\":%d,\"reason\":\"%s\","
+                    "\"l2_sq\":%.6e,\"cos_ref\":%.6f,\"krum_score\":%.6e,\"bytes\":%lld}",
+                    w ? "," : "", w, (long long)we.gen, (long long)we.staleness, we.damp,
+                    we.accepted ? "true" : "false", we.pa_verdict, we.reason.c_str(),
+                    we.l2_sq, we.cos_ref, we.krum_score, (long long)we.bytes
+                );
+            }
+            fprintf(rf, "]\n}\n");
+            fclose(rf);
+        }
+    }
+
+    sum.status = PT_OK;
+    sum.exit_code = 0;
+    return PT_OK;
+}
+
+} /* namespace q4_diloco */
+
 PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &sum) {
     sum = Qwen4TrainSummary();
     sum.graph_tier = cli.graph_tier;
     qwen4_tpu_install_signal_handlers();
+
+    if (cli.mode == Q4_TRAIN_DILOCO_OUTER) {
+        return q4_diloco::run_diloco_outer(cli, sum);
+    }
 
     if (cli.model_dir.empty() || (!cli.full_40_layer && !cli.nullspace_collect_only && cli.traces_jsonl.empty())) {
         sum.status = PT_ARGUMENT;
@@ -5260,7 +5947,20 @@ PtStatus qwen4_tpu_train_run(const Qwen4TrainCliConfig &cli, Qwen4TrainSummary &
 static void qwen4_tpu_train_usage(FILE *fp) {
     fprintf(fp,
         "usage: psionic-qwen4-tpu-train [options]\n"
-        "  --mode sft|mopd|gspo|bounded-ipo|mtp-stage6 Training stage/objective (default: sft)\n"
+        "  --mode sft|mopd|gspo|bounded-ipo|mtp-stage6|diloco-outer Training stage/objective (default: sft)\n"
+        "  --diloco-parent <peft>            Parent champion PEFT dir/safetensors for --mode diloco-outer\n"
+        "  --diloco-worker <peft>            Worker PEFT dir/safetensors (repeatable) for --mode diloco-outer\n"
+        "  --diloco-worker-gen <N>           Worker parent generation (repeatable, default: --diloco-cur-gen)\n"
+        "  --diloco-worker-vrf <0|1>         Worker VRF micro-batch replay result (repeatable, default: 1)\n"
+        "  --diloco-worker-sig <0|1>         Worker PQ signature verification result (repeatable, default: 1)\n"
+        "  --diloco-cur-gen <N>              Current canonical champion generation (default: 1)\n"
+        "  --diloco-max-staleness <N>        Max async staleness lag (default: 2)\n"
+        "  --diloco-trim-k <N>               Coordinate-wise trimmed-mean tail trim count (default: 0)\n"
+        "  --diloco-outer-lr <float>         DiLoCo Nesterov outer learning rate (default: 0.7)\n"
+        "  --diloco-nesterov-mu <float>      DiLoCo Nesterov outer momentum (default: 0.9)\n"
+        "  --diloco-max-rel-delta <float>    Atomic outer step rel-delta cap (default: 0.05)\n"
+        "  --diloco-velocity-in <file>       Optional persisted outer Nesterov velocity input\n"
+        "  --diloco-velocity-out <file>      Optional persisted outer Nesterov velocity output\n"
         "  --regime moe-lora|full-bf16|mtp-stage6|attn-only-lora #authority HBM/DDR5 admission regime\n"
         "  --attn-only                       Enable attention-only LoRA (GDN qkv/out + QSA q/k/v/o, r_exp=0)\n"
         "  --exclude-gate                    Exclude GDN gate (in_proj_z / attn_gate.weight)\n"
@@ -5362,6 +6062,7 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             else if (strcmp(v, "gspo") == 0) cli.mode = Q4_TRAIN_GSPO;
             else if (strcmp(v, "mtp-stage6") == 0) cli.mode = Q4_TRAIN_MTP_STAGE6;
             else if (strcmp(v, "bounded-ipo") == 0) cli.mode = Q4_TRAIN_BOUNDED_IPO;
+            else if (strcmp(v, "diloco-outer") == 0) cli.mode = Q4_TRAIN_DILOCO_OUTER;
             else { fprintf(stderr, "unknown --mode: %s\n", v); return false; }
         } else if (strcmp(a, "--regime") == 0) {
             const char *v = need_val(a);
@@ -5608,6 +6309,32 @@ bool qwen4_tpu_train_parse_cli(int argc, char **argv, Qwen4TrainCliConfig &cli, 
             const char *v = need_val(a); if (!v) return false; cli.max_staleness_tau = atoll(v);
         } else if (strcmp(a, "--budget-usd-cents") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.budget_usd_cents = atoll(v);
+        } else if (strcmp(a, "--diloco-parent") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_parent_peft = v;
+        } else if (strcmp(a, "--diloco-worker") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_workers.push_back(v);
+        } else if (strcmp(a, "--diloco-worker-gen") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_worker_gens.push_back(atoll(v));
+        } else if (strcmp(a, "--diloco-worker-vrf") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_worker_vrf_ok.push_back(atoi(v));
+        } else if (strcmp(a, "--diloco-worker-sig") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_worker_sig_ok.push_back(atoi(v));
+        } else if (strcmp(a, "--diloco-cur-gen") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_cur_gen = atoll(v);
+        } else if (strcmp(a, "--diloco-max-staleness") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_max_staleness = atoll(v);
+        } else if (strcmp(a, "--diloco-trim-k") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_trim_k = atoll(v);
+        } else if (strcmp(a, "--diloco-outer-lr") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_outer_lr = atof(v);
+        } else if (strcmp(a, "--diloco-nesterov-mu") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_nesterov_mu = atof(v);
+        } else if (strcmp(a, "--diloco-max-rel-delta") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_max_rel_delta = atof(v);
+        } else if (strcmp(a, "--diloco-velocity-in") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_velocity_in = v;
+        } else if (strcmp(a, "--diloco-velocity-out") == 0) {
+            const char *v = need_val(a); if (!v) return false; cli.diloco_velocity_out = v;
         } else if (strcmp(a, "--chip-hourly-cents") == 0) {
             const char *v = need_val(a); if (!v) return false; cli.chip_hourly_cents = atoll(v);
         } else {

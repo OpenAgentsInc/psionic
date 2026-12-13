@@ -108,6 +108,29 @@ EOF
         ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 "$fr_tmp/family_registry_san"
         exit 0
     fi
+    if [[ $hsm_req == diloco-w5-quarantine ]]; then
+        for mf in psionic/lib/peer/train-verify.coax psionic/lib/peer/quarantine-opt.coax psionic/lib/peer/release-promote.coax psionic/lib/post-train/nullspace.coax psionic/lib/post-train/quarantine-gate.coax; do
+            "$coax" test "$mf" --pkg coax=coax/lib
+            "$coax" test "$mf" --pkg coax=coax/lib --release
+            "$coax" mutate "$mf" --pkg coax=coax/lib --changed origin/main --jobs "$jobs"
+        done
+        dw_tmp=$(mktemp -d "${TMPDIR:-/tmp}/psionic-diloco-w5-check.XXXXXX")
+        trap 'rm -rf "$dw_tmp"' EXIT
+        cat > "$dw_tmp/diloco_w5_bundle.coax" <<EOF
+#load "$root/psionic/lib/peer/train-verify.coax";
+#load "$root/psionic/lib/peer/quarantine-opt.coax";
+#load "$root/psionic/lib/peer/release-promote.coax";
+#load "$root/psionic/lib/peer/executor-settlement.coax";
+#load "$root/psionic/lib/post-train/nullspace.coax";
+#load "$root/psionic/lib/post-train/quarantine-gate.coax";
+EOF
+        "$coax" c "$dw_tmp/diloco_w5_bundle.coax" --pkg coax=coax/lib --library --release --header "$dw_tmp/diloco_w5_bundle.h" > "$dw_tmp/diloco_w5_bundle.c"
+        "$cc" -std=c11 -O2 -g -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -Wno-unknown-pragmas -I"$dw_tmp" "$dw_tmp/diloco_w5_bundle.c" psionic/tests/diloco_w5_quarantine_test.c -lm -o "$dw_tmp/diloco_w5_plain"
+        "$dw_tmp/diloco_w5_plain"
+        "$cc" -std=c11 -O1 -g -ffp-contract=off -fno-fast-math -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -Wno-unknown-pragmas -I"$dw_tmp" "$dw_tmp/diloco_w5_bundle.c" psionic/tests/diloco_w5_quarantine_test.c -lm -o "$dw_tmp/diloco_w5_san"
+        ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 "$dw_tmp/diloco_w5_san"
+        exit 0
+    fi
 fi
 # A mesh-only request skips unrelated weight/text oracle provisioning.
 if [[ ${#only[@]} -gt 0 ]]; then

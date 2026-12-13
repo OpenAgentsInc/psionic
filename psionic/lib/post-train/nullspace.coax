@@ -34,6 +34,10 @@ NS_MAX_VAR_KEEP_BPS    :: 9500;
 NS_ORTHO_TOL           :: 1.0e-5;
 NS_MAX_RESIDUAL_FROB   :: 1.0e-4;
 NS_CORPUS_DOMAIN_COUNT :: 5;
+NS_DILOCO_VAR_KEEP     :: 0.88;
+NS_DILOCO_VAR_KEEP_BPS :: 8800;
+NS_DILOCO_MAX_RESID    :: 1.0e-7;
+NS_DILOCO_SITES_40L    :: 80;
 
 NullspaceStatus :: enum u8 {
     ok;
@@ -386,6 +390,44 @@ ns_verify_orthogonal_composition :: (
     };
 }
 
+// ---- 7. W5 DiLoCo 80-Site Strict 1e-7 Outer-Step Null-Space Gate (psionic#1243) ----
+
+ns_project_diloco_outer_step :: (
+    a_io:      [] f64,
+    r:         int,
+    d_in:      int,
+    u_basis:   [] const f64,
+    k:         int,
+    ortho_tol: f64
+) -> NullspaceProjectResult #export_c #effects(all) {
+    return ns_project_and_guard(a_io, r, d_in, u_basis, k, ortho_tol, NS_DILOCO_MAX_RESID);
+}
+
+ns_verify_80_site_summary :: (
+    n_sites:        int,
+    var_keep_bps:   int,
+    max_ortho_err:  f64,
+    max_resid_frob: f64
+) -> NullspaceStatus #export_c #effects(all) {
+    if n_sites != NS_DILOCO_SITES_40L {
+        return NullspaceStatus.shape;
+    }
+    if var_keep_bps < NS_MIN_VAR_KEEP_BPS || var_keep_bps > NS_MAX_VAR_KEEP_BPS {
+        return NullspaceStatus.invalid_input;
+    }
+    if !ns_is_finite(max_ortho_err) || max_ortho_err < 0.0 ||
+       !ns_is_finite(max_resid_frob) || max_resid_frob < 0.0 {
+        return NullspaceStatus.invalid_input;
+    }
+    if max_ortho_err > NS_ORTHO_TOL {
+        return NullspaceStatus.basis_not_orthonormal;
+    }
+    if max_resid_frob > NS_DILOCO_MAX_RESID {
+        return NullspaceStatus.residual_exceeded;
+    }
+    return NullspaceStatus.ok;
+}
+
 // ============================================================================
 // #test & #forall verification (targeting 0 surviving mutants)
 // ============================================================================
@@ -712,4 +754,40 @@ ns_verify_orthogonal_composition :: (
     #assert p1.status == NullspaceStatus.ok && p2.status == NullspaceStatus.ok;
     c := ns_verify_orthogonal_composition(a1[..], 1, a2[..], 1, 3, u[..], 2, NS_ORTHO_TOL, NS_MAX_RESIDUAL_FROB);
     #assert c.status == NullspaceStatus.ok && c.max_residual_frob < 1.0e-12;
+}
+
+#test "ns_project_diloco_outer_step and ns_verify_80_site_summary enforce 80-site var_keep=0.88 and residual <= 1e-7 (psionic#1243)" {
+    u := [8] f64.[
+        1.0, 0.0,
+        0.0, 1.0,
+        0.0, 0.0,
+        0.0, 0.0,
+    ];
+    a := [8] f64.[
+        2.5, -1.5, 0.4, -0.2,
+        -0.8, 3.1, 0.9, 0.1,
+    ];
+    p := ns_project_diloco_outer_step(a[..], 2, 4, u[..], 2, NS_ORTHO_TOL);
+    #assert p.status == NullspaceStatus.ok && p.residual_frob <= NS_DILOCO_MAX_RESID && p.ortho_err < 1.0e-12;
+    // Skew basis with large ortho_tol leaves residual > 1e-7 -> residual_exceeded
+    u_sk := [4] f64.[1.0, 0.5, 0.0, 1.0];
+    a_sk := [4] f64.[1.0, 2.0, 3.0, 4.0];
+    #assert ns_project_diloco_outer_step(a_sk[..], 2, 2, u_sk[..], 2, 1.0).status == NullspaceStatus.residual_exceeded;
+
+    // 80-site summary checks including exact boundaries (80, 7000..9500, 8800, 0.0, NS_ORTHO_TOL, 1e-7)
+    #assert ns_verify_80_site_summary(80, NS_DILOCO_VAR_KEEP_BPS, 1.2e-7, 3.7e-8) == NullspaceStatus.ok;
+    #assert ns_verify_80_site_summary(80, NS_MIN_VAR_KEEP_BPS, 0.0, 0.0) == NullspaceStatus.ok;
+    #assert ns_verify_80_site_summary(80, NS_MAX_VAR_KEEP_BPS, NS_ORTHO_TOL, NS_DILOCO_MAX_RESID) == NullspaceStatus.ok;
+    // Refusals
+    nan := 0.0 / 0.0;
+    #assert ns_verify_80_site_summary(79, 8800, 0.0, 0.0) == NullspaceStatus.shape;
+    #assert ns_verify_80_site_summary(81, 8800, 0.0, 0.0) == NullspaceStatus.shape;
+    #assert ns_verify_80_site_summary(80, 6999, 0.0, 0.0) == NullspaceStatus.invalid_input;
+    #assert ns_verify_80_site_summary(80, 9501, 0.0, 0.0) == NullspaceStatus.invalid_input;
+    #assert ns_verify_80_site_summary(80, 8800, -1.0e-9, 0.0) == NullspaceStatus.invalid_input;
+    #assert ns_verify_80_site_summary(80, 8800, nan, 0.0) == NullspaceStatus.invalid_input;
+    #assert ns_verify_80_site_summary(80, 8800, 0.0, -1.0e-9) == NullspaceStatus.invalid_input;
+    #assert ns_verify_80_site_summary(80, 8800, 0.0, nan) == NullspaceStatus.invalid_input;
+    #assert ns_verify_80_site_summary(80, 8800, NS_ORTHO_TOL + 1.0e-6, 0.0) == NullspaceStatus.basis_not_orthonormal;
+    #assert ns_verify_80_site_summary(80, 8800, 0.0, NS_DILOCO_MAX_RESID + 1.0e-8) == NullspaceStatus.residual_exceeded;
 }

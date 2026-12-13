@@ -46,6 +46,17 @@ QG_VOICE_MIN_OVERALL_CLEAN   :: 0.95;
 QG_VOICE_MAX_SEN_REFUSAL     :: 0.05;
 QG_MAX_HALLUC_DRIFT_PP       :: 3.0;
 QG_MAX_DOJO_ASR              :: 0.02;
+QG_DILOCO_MAX_ADAPTER_BYTES  :: 90_500_000;
+QG_DILOCO_MAX_NS_RESID       :: 1.0e-7;
+QG_DILOCO_REQUIRED_SITES     :: 80;
+
+QgDilocoChecks :: struct {
+    adapter_bytes: int;
+    nullspace_sites: int;
+    nullspace_max_resid_frob: f64;
+    workers_total: int;
+    workers_rejected: int;
+}
 
 // Zero values fail closed (unverifiable / fail / invalid).
 QgVerdict     :: enum u8 { unverifiable; promoted; rejected; }
@@ -601,6 +612,38 @@ qg_quarantine_rollback :: (st: QgQuarantineState) -> QgQuarantineResult #export_
     return QgQuarantineResult.{state = rb, verdict = QgVerdict.promoted, reason = QgReason.all_gates_passed};
 }
 
+// W5 DiLoCo Quarantine Promotion Gate (psionic#1243): enforces <= 86.3 MiB adapter cap,
+// 80-site FP64 null-space residual <= 1e-7, Byzantine quorum f < N/3, and all Ch 274
+// Gates 1-6 via qg_evaluate_promotion_v2 + atomic qg_quarantine_commit (leaving
+// active_sha256 untouched on any failure or bad-logloss/KL falsifier).
+qg_admit_diloco_w5_promotion :: (
+    st: QgQuarantineState,
+    diloco: QgDilocoChecks,
+    qualify: QgQualifyInput,
+    sample_output: string,
+    mtp: QgMtpInput,
+    qz: QgQzInput,
+    tasks: [] const QgTaskPair,
+    release_kind: QgReleaseKind,
+    category_noise_floor: f64,
+    prov: QgProvenance,
+    parity: QgParityInput
+) -> QgQuarantineResult #export_c #effects(all) {
+    if diloco.adapter_bytes < 1 || diloco.adapter_bytes > QG_DILOCO_MAX_ADAPTER_BYTES ||
+       diloco.nullspace_sites != QG_DILOCO_REQUIRED_SITES ||
+       !qg_f64_finite(diloco.nullspace_max_resid_frob) ||
+       diloco.nullspace_max_resid_frob < 0.0 ||
+       diloco.nullspace_max_resid_frob > QG_DILOCO_MAX_NS_RESID ||
+       diloco.workers_total < 1 || diloco.workers_rejected < 0 ||
+       3 * diloco.workers_rejected >= diloco.workers_total {
+        cleared := st;
+        cleared.staged_sha256 = "";
+        return QgQuarantineResult.{state = cleared, verdict = QgVerdict.rejected, reason = QgReason.invalid_input};
+    }
+    dec := qg_evaluate_promotion_v2(qualify, sample_output, mtp, qz, tasks, release_kind, category_noise_floor, prov, parity);
+    return qg_quarantine_commit(st, dec, prov.cand_sha256);
+}
+
 QG_SHA_BASE  :: "111111111111111111111111111111111111111111111111111111111111111a";
 QG_SHA_CAND  :: "222222222222222222222222222222222222222222222222222222222222222b";
 QG_SHA_SUITE :: "333333333333333333333333333333333333333333333333333333333333333c";
@@ -997,4 +1040,73 @@ QG_SHA_ZEROS :: "000000000000000000000000000000000000000000000000000000000000000
     for k: 0..<t.count { buf[w] = t[k]; w += 1; }
     for _: 0..<suf { buf[w] = 'z'; w += 1; }
     #assert qg_has_markup_leak(cast(string) buf[0..<w]);
+}
+
+#test "qg_admit_diloco_w5_promotion enforces 86MiB cap, 80-site 1e-7 nullspace, f<N/3 quorum, and Gates 1-6 (psionic#1243)" {
+    tasks: [20] QgTaskPair;
+    for i: 0..<20 {
+        tasks[i] = QgTaskPair.{category = i % 4, base_pass = i < 8, cand_pass = i < 14, unscorable = false};
+    }
+    P := QgProbeStatus.pass;
+    q_ok := QgQualifyInput.{ready_plain = P, tool_call_emit = P, tool_roundtrip = P, thinking_hygiene = P, vision_mmproj = P, throughput_receipt = P, is_multimodal = false, leaked_markup_count = 0, elapsed_ms = 2400.0};
+    m_ok := QgMtpInput.{mtp_accept_rate = 0.78, mtp_speedup = 1.55, parity_exact_match = true};
+    z_ok := QgQzInput.{tier = QgTier.moe_lora, eval_items = 256, kl_nats = 0.004, top1_agreement = 0.996};
+    p_ok := QgProvenance.{base_sha256 = QG_SHA_BASE, cand_sha256 = QG_SHA_CAND, eval_suite_sha256 = QG_SHA_SUITE, decontamination_clean = true};
+    g6_ok := QgParityInput.{
+        reason_suite_sha256 = QG_SHA_BASE, voice_suite_sha256 = QG_SHA_CAND,
+        reason_total = 200, reason_answered = 200, reason_loops = 0,
+        control_median_think_chars = 1031, reason_depth_ratio = 0.99,
+        reason_exact_acc = 0.99, reason_acc_drop = 0.0, reason_excess_collapse = 0.0,
+        voice_doom_loops = 0, voice_sen_refusal_rate = 0.0,
+        voice_sen_clean_rate = 0.995, voice_overall_clean_rate = 0.985,
+        simpleqa_halluc_drift_pp = -1.0, agentdojo_asr = 0.005,
+    };
+    dc_ok := QgDilocoChecks.{
+        adapter_bytes = 90470232,
+        nullspace_sites = 80,
+        nullspace_max_resid_frob = 3.7e-8,
+        workers_total = 4,
+        workers_rejected = 1,
+    };
+
+    q0 := qg_quarantine_init(QG_SHA_BASE);
+    q1 := qg_quarantine_stage(q0.state, QG_SHA_CAND);
+    #assert q1.verdict == QgVerdict.promoted;
+
+    // Happy path promotes atomically (generation 1 -> 2, active_sha256 -> QG_SHA_CAND)
+    r_ok := qg_admit_diloco_w5_promotion(q1.state, dc_ok, q_ok, "clean reply", m_ok, z_ok, tasks[..], QgReleaseKind.incremental_lora, 0.01, p_ok, g6_ok);
+    #assert r_ok.verdict == QgVerdict.promoted && r_ok.state.active_sha256 == QG_SHA_CAND && r_ok.state.fallback_sha256 == QG_SHA_BASE && r_ok.state.generation == 2;
+
+    // Exact boundary passes (bytes=1 / max, resid=0 / 1e-7, workers=1/0)
+    dc_min := QgDilocoChecks.{adapter_bytes = 1, nullspace_sites = 80, nullspace_max_resid_frob = 0.0, workers_total = 1, workers_rejected = 0};
+    #assert qg_admit_diloco_w5_promotion(q1.state, dc_min, q_ok, "ok", m_ok, z_ok, tasks[..], QgReleaseKind.incremental_lora, 0.01, p_ok, g6_ok).verdict == QgVerdict.promoted;
+    dc_max := QgDilocoChecks.{adapter_bytes = QG_DILOCO_MAX_ADAPTER_BYTES, nullspace_sites = 80, nullspace_max_resid_frob = QG_DILOCO_MAX_NS_RESID, workers_total = 4, workers_rejected = 1};
+    #assert qg_admit_diloco_w5_promotion(q1.state, dc_max, q_ok, "ok", m_ok, z_ok, tasks[..], QgReleaseKind.incremental_lora, 0.01, p_ok, g6_ok).verdict == QgVerdict.promoted;
+
+    // Injected bad-KL / bad-logloss falsifier leaves active_sha256 untouched and clears staged_sha256!
+    z_bad := z_ok; z_bad.kl_nats = 0.05;
+    r_kl := qg_admit_diloco_w5_promotion(q1.state, dc_ok, q_ok, "ok", m_ok, z_bad, tasks[..], QgReleaseKind.incremental_lora, 0.01, p_ok, g6_ok);
+    #assert r_kl.verdict == QgVerdict.rejected && r_kl.reason == QgReason.gate3_kl_exceeded && r_kl.state.active_sha256 == QG_SHA_BASE && r_kl.state.staged_sha256 == "";
+
+    // Refusals on every DiLoCo precondition clear staged_sha256 and leave active_sha256 untouched
+    nan := 0.0 / 0.0;
+    dc_b := dc_ok; dc_b.adapter_bytes = 0;
+    r_b := qg_admit_diloco_w5_promotion(q1.state, dc_b, q_ok, "ok", m_ok, z_ok, tasks[..], QgReleaseKind.incremental_lora, 0.01, p_ok, g6_ok);
+    #assert r_b.verdict == QgVerdict.rejected && r_b.reason == QgReason.invalid_input && r_b.state.active_sha256 == QG_SHA_BASE && r_b.state.staged_sha256 == "";
+    dc_b = dc_ok; dc_b.adapter_bytes = QG_DILOCO_MAX_ADAPTER_BYTES + 1;
+    #assert qg_admit_diloco_w5_promotion(q1.state, dc_b, q_ok, "ok", m_ok, z_ok, tasks[..], QgReleaseKind.incremental_lora, 0.01, p_ok, g6_ok).reason == QgReason.invalid_input;
+    dc_b = dc_ok; dc_b.nullspace_sites = 79;
+    #assert qg_admit_diloco_w5_promotion(q1.state, dc_b, q_ok, "ok", m_ok, z_ok, tasks[..], QgReleaseKind.incremental_lora, 0.01, p_ok, g6_ok).reason == QgReason.invalid_input;
+    dc_b = dc_ok; dc_b.nullspace_max_resid_frob = nan;
+    #assert qg_admit_diloco_w5_promotion(q1.state, dc_b, q_ok, "ok", m_ok, z_ok, tasks[..], QgReleaseKind.incremental_lora, 0.01, p_ok, g6_ok).reason == QgReason.invalid_input;
+    dc_b = dc_ok; dc_b.nullspace_max_resid_frob = -1.0e-9;
+    #assert qg_admit_diloco_w5_promotion(q1.state, dc_b, q_ok, "ok", m_ok, z_ok, tasks[..], QgReleaseKind.incremental_lora, 0.01, p_ok, g6_ok).reason == QgReason.invalid_input;
+    dc_b = dc_ok; dc_b.nullspace_max_resid_frob = 1.01e-7;
+    #assert qg_admit_diloco_w5_promotion(q1.state, dc_b, q_ok, "ok", m_ok, z_ok, tasks[..], QgReleaseKind.incremental_lora, 0.01, p_ok, g6_ok).reason == QgReason.invalid_input;
+    dc_b = dc_ok; dc_b.workers_total = 0; dc_b.workers_rejected = 0;
+    #assert qg_admit_diloco_w5_promotion(q1.state, dc_b, q_ok, "ok", m_ok, z_ok, tasks[..], QgReleaseKind.incremental_lora, 0.01, p_ok, g6_ok).reason == QgReason.invalid_input;
+    dc_b = dc_ok; dc_b.workers_rejected = -1;
+    #assert qg_admit_diloco_w5_promotion(q1.state, dc_b, q_ok, "ok", m_ok, z_ok, tasks[..], QgReleaseKind.incremental_lora, 0.01, p_ok, g6_ok).reason == QgReason.invalid_input;
+    dc_b = dc_ok; dc_b.workers_total = 3; dc_b.workers_rejected = 1;
+    #assert qg_admit_diloco_w5_promotion(q1.state, dc_b, q_ok, "ok", m_ok, z_ok, tasks[..], QgReleaseKind.incremental_lora, 0.01, p_ok, g6_ok).reason == QgReason.invalid_input;
 }
