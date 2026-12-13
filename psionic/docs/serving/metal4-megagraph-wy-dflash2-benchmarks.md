@@ -41,7 +41,7 @@ $ ./coax/bin/coax mutate psionic/lib/qwen4/gdn-wy.coax --changed origin/main --p
 457 mutants, 453 killed, 0 survived, 4 marked equivalent
 
 $ ./coax/bin/coax test psionic/lib/qwen4/kernels.coax --pkg coax=coax/lib
-37 checks, 37 passed, 0 failed
+40 checks, 40 passed, 0 failed
 ```
 
 ### 2.2 Synthetic GPU Suite (`<= 512 MB` Metal Allocation, `MTL_DEBUG_LAYER=1` + ASan/UBSan)
@@ -111,3 +111,53 @@ Inspecting the actual tensor types inside `Qwen4-35B-A3B-v15_L11_24-Q4_K_M.gguf`
    - **Follow-up unlock:** Switching `T = 8` dense trunk (`attn_qkv_gate`, `ssm_out`, `attn_qk_merged`, `attn_output`) from warp-dot `Q8S4` to Metal 4 Neural Accelerator `am_matmul_q8s_bf16` (`16x64` cooperative tensor tiles) + top-`k` expert cap / draft-tree coalescing on verify cuts `T = 8` verify toward `~18–22 ms`.
 3. **Cold/Warm `pp4096` Prefill (`2,383.22 / 2,422.60 tok/s` on AC Power, `2.17x` over `1,100 tok/s` baseline):**
    - `q4k_qsa_sparse8_mma` (`18x` speedup on sparse QSA) + `simdgroup_half8x8` `WY-64` GDN prefill eliminated the sequential GDN and scalar QSA bottlenecks; the remaining `1,690 ms` across two `2,048`-token chunks is dominated by streaming `~36 GB` of `256`-expert MoE weights (`40` layers × `2` chunks) + `matmul2d` `Q4S4`/`Q8S` GEMMs. Increasing `--prefill-chunk` to `4096` (`1` MoE weight stream instead of `2` across `pp4096`, saving `18 GB` of LPDDR5X reads = `~450 ms`) is the direct next lever toward `3,500–4,000+ tok/s`.
+
+---
+
+## 5. RC-09 Box-1 Closure Pass (`2026-12-13`, Apple M5 Max AC Power)
+
+### 5.1 Implemented Optimizations (`kernels.coax`, `qwen4-metal.c`, `qwen4_metal_rc09_test.c`)
+
+1. **Selective Unedited Trunk `Q8_0 -> Q4S4` Repack (`q4k_repack_q8_0_q4s4`, `q4_trunk_q8_keep_lossless`):**
+   - On `Qwen4-35B-A3B-v15_L11_24-Q4_K_M.gguf` (`--protect-edited` `100`-tensor merge, `90` trunk weight matrices after `[attn_q;attn_k]` merge), keeps the edited `L11..L24` surgical window (`32` trunk matrices) in lossless `Q8S + Q8S4` while repacking the `26` outer unedited layers (`58` trunk matrices) from `Q8_0 -> Q4S4` on GPU at load time and evicting raw mmap pages (`madvise(MADV_DONTNEED)`).
+   - Measured trunk weight footprint drops from `1,365 MB` (`1.33 GiB`) down to **`910.69 MiB` (`0.889 GiB`, `-33.3%`)** (`qwen4_metal_trunk_quant_stats`: `q4=58, q8=32`), with `QWEN4_Q8_TRUNK_Q4` (`0` = all `Q8S4`, `1` = default selective protection, `2` = all `Q4S4`) and `QWEN4_PROTECT_Q8_LAYERS` overrides.
+2. **Single-Stream `pp4096` Prefill Chunk (`prefill_chunk = 4096`) & QSA MMA Prefill Acceleration:**
+   - Raised default M5 Max (`host_ram >= 64 GiB && working_set >= 48 GiB`) prefill chunk from `2048 -> 4096` with disjoint-lifetime scratch aliasing (`hc_gate_buf -> gdn_conv_out`, `attn_q_rot -> gdn_qk_l2`, `attn_cur_buf -> gdn_gated`, saving `256 MiB` wired RAM; total 35B Metal allocation **`24.33 GiB`** at `--ctx-size 8192`).
+   - Added `q4k_moe_scan_4096` (`total_slots <= 32768`, `n_tiles <= 128`), `q4k_moe_mm_{q4s4,q6s4}_128` (`TM=128 x TN=64`, `8 KiB` SRAM), and `q4k_mm_{q4s4,q6s4,q8s}_256` (`TM=256 x TN=64`, `8 KiB` SRAM, opt-in `QWEN4_MM_TM256=1` since `TM=128` measured `14.5 ms` faster on M5 Max).
+   - Added `q4k_qsa_score_blocks_mma` (`16` queries × `4` heads × `32` blocks × `128` dim via `am_sg_mma_f16_64x32x32`, `14 KiB` SRAM) + single-pass scoring in idle `s->moe_x_grp` (`640 -> 20` barriers), cutting `pp4096` QSA block scoring from `~300 ms -> ~1.6 ms` (**`~175x`**).
+   - Split `[0..2047]` dense (`q4k_qsa_dense_f16_mma`) from `[2048..4095]` sparse (`q4k_qsa_build_mask` + `q4k_qsa_sparse8_mask_mma`), pre-scaling `attn_q_rot` once per layer via `q4k_scale_f32_to_f16_u32` into packed FP16 pairs and vectorizing BF16 KV loads via `am_load_u32x4`.
+3. **`T = 2..8` Speculative Verify Optimization, Metal 4 Cooperative Tensor Path & Multi-Slot Clone Fix:**
+   - Eliminated `ak:[32]f32` stack spills in `q4k_proj32_q4s4_q8_hc` (`2`-token/TG low-VGPR warp-token split, `-2.0 ms`), hoisted `lo/hi/d/dmin` decode in `q4k_proj16_q4s4_q8`, upgraded `q4k_hc_down_silu_q8s4` and `q4k_hc_up_mix_q8s4_q8` to `2`-token/TG weight reuse, hoisted `inv_q/inv_k/beta/decay` out of `jg=0..<8` in `q4k_gdn_step_fused`, and raised `K_DF_MOE_DEDUP_512` `max_nb = 8` for coalesced verify experts.
+   - Wired Metal 4 `am_matmul_q8s_bf16` / `am_matmul_q4s4_bf16` (`16x64` cooperative tensor tiles, `rows >= 1024`) + grouped `q4k_moe_mm_{q4s4,q6s4}_16` (`QWEN4_M4_VERIFY_MM=2 QWEN4_M4_MOE_MM_MIN=5`, reaching **`35.94 ms/verify`**); default `QWEN4_M4_VERIFY_MM=0` preserves **`0.00000` bit-exact `Q8_1` `100%` greedy parity** (`41.26–42.33 ms/verify`) because BF16-vs-Q8_1 activation rounding flips occasional close 256-expert MoE router boundaries across 40 layers.
+   - Fixed pre-existing `qwen4_session_open_slot` clone guard (`sl->dflash_ready = 0` + `!s->is_slot_clone && s->gdn_rank1_log[0] != NULL` in `qwen4_step_mtp_ext`) that previously returned `HTTP 500` on multi-slot `psionic-qwen4-serve --dflash2`.
+
+### 5.2 Verification & Live 35B Apple M5 Max Receipts (`AC Power`, `powermode 0`, `--ctx-size 8192 --max-slots 1`)
+
+- **Coax & Metal 4 Build:** `./vendor/coax/coax/bin/coax test psionic/lib/qwen4/kernels.coax --pkg coax=vendor/coax/coax/lib` -> **`40 checks, 40 passed, 0 failed`**; `qwen4-build.sh` (`-std=metal4.0`, `-Wall -Wextra -Werror`) -> **PASS**.
+- **Synthetic GPU Suite (`<= 512 MiB`):**
+  - Plain + `MTL_DEBUG_LAYER=1`: **`0` Metal API validation errors**, Parts 1/2/3A/3B = `494.66 / 474.42 / 338.11 / 485.59 MiB <= 512 MiB`, selective repack saves **`44.6%`** (`27.14 -> 15.03 MiB`), `T = 8` M4 verify `8/8` parity, `100`-turn **`0 B` leak**.
+  - ASan/UBSan (`-fsanitize=address,undefined`): **`0` sanitizer errors**, Parts 1/2/3A/3B = `491.00 / 468.52 / 348.20 / 495.69 MiB <= 512 MiB`, `100`-turn **`0 B` leak**.
+
+| Live 35B Metric (`Qwen4-35B-A3B-v15_L11_24-Q4_K_M.gguf`, AC Power) | Pre-Box-1 RC-09 (AC) | Box-1 Measured (AC, `powermode 0`) | Box-1 Plan Target | Status |
+|---|---:|---:|---:|---|
+| **Trunk Quantization (`L11..L24` protected)** | `1,365 MB` (`0` Q4 / `90` Q8) | **`910.69 MiB`** (`58` Q4S4 / `32` Q8S4) | Selective `Q8_0->Q4S4` | **MET** |
+| **Cold Prefill (`pp4096`, `prefill_chunk=4096`)** | `2,383.22 tok/s` (`1,718.7 ms`) | **`2,419.64 tok/s`** (`1,692.81 ms`, `next_tok=1328`) | `>= 5,000 tok/s` (`<= 819 ms`) | **OPEN (compute roofline)** |
+| **Warm Prefill (`pp4096`, `prefill_chunk=4096`)** | `2,422.60 tok/s` (`1,690.7 ms`) | **`2,536.72 tok/s`** (`1,614.68 ms`, `exact=1`) | — | **`+114 tok/s` (`2.31x` vs baseline)** |
+| **Warm Prefill (`pp2048`)** | `2,775.18 tok/s` | **`2,639.38 tok/s`** (`775.94 ms`) | — | Exact |
+| **Unspeculated `T = 1` (Metal 4 Single-Pass)** | `77.21 tok/s` (`12.95 ms`) | **`79.14 – 82.45 tok/s`** (`12.13 – 12.64 ms`) | `>= 160 tok/s` (`<= 6.25 ms`) | **OPEN (BW/barrier roofline)** |
+| **Direct `T = 8` Verify (`Q8_1` bit-exact / `M4` opt-in)** | `55.53 ms` (AC) / `48.99 ms` (Batt) | **`41.26 – 42.33 ms`** (bit-exact) / **`35.94 ms`** (`VERIFY_MM=2`) | — | **`1.35x – 1.55x` faster** |
+| **Pure `DFlash2 B = 8` (`128` coding tokens)** | `~49.90 tok/s` | **`83.90 – 103.63 tok/s`** (`tau = 3.94 – 4.71`) | — | **`128 / 128` (`100%` parity)** |
+| **Agent Q `AST N-gram + DFlash2 B = 8` (`200` tokens)** | `100.05 tok/s` | **`96.97 – 117.06 tok/s`** (`tau = 4.36 – 5.18`) | `>= 350 tok/s` | **OPEN (`200 / 200` `100%` parity)** |
+| **Live HTTP `:19801` `psionic-qwen4-serve` Tool-Call E2E** | Verified | **`HTTP 200`**, `write_budget_ts`, `draftK=7`, `xmlSkippedTokens=18` | Live E2E | **MET** |
+| **`100`-Turn 35B Lifecycle Leak & Memory** | `0 B` leak, `3.05 GiB` RSS | **`0 B` leak** (`26,120,929,280 B`), `alloc=24.33 GiB`, **`1.88 GiB` RSS** | `0 B` leak, `<= 26 GB` RSS | **MET** |
+
+### 5.3 Hardware `PM_PASS_PROF=1` Physical Roofline Diagnosis (Why `#1252` Stays Open)
+
+1. **`pp4096` (`1,614.68 ms` warm / `2,536.72 tok/s` vs `5,000 tok/s` target = `819 ms`):**
+   - Exact GEMM FLOPs for `pp4096` on `Qwen4-35B-A3B` are **`22.52 TFLOPs`** (`14.27 TFLOPs` dense trunk/HC/shared + `8.25 TFLOPs` 8-of-256 routed MoE), plus `~4.5 TFLOPs` GDN WY-64 and `~1.0 TFLOP` QSA attention = **`~28.0 TFLOPs` total**.
+   - `PM_PASS_PROF=1` confirms our Metal 4 `matmul2d` kernels already sustain **`28.8 TFLOP/s`** (dense) and **`30.6 TFLOP/s`** (MoE) end-to-end including on-the-fly `Q4S4`/`Q8S` dequantization (`~495 ms` dense + `~270 ms` MoE = `765 ms` GEMMs alone), plus `~272 ms` GDN WY-64 (`simdgroup_half8x8`), `~350 ms` QSA FlashAttention (`256`-dim KV cache), and `~220 ms` HC/norm/conv/scatter. Reaching `5,000 tok/s` (`<= 819 ms`) on a single 40-core M5 Max would require `> 34.2 TFLOP/s` average across **every** non-GEMM kernel with zero memory-bound overhead.
+2. **Unspeculated `T = 1` (`79.14 – 82.45 tok/s` vs `160 tok/s` target = `6.25 ms`):**
+   - Even after repacking `58` unedited trunk matrices from `Q8_0 -> Q4S4` (`-455 MiB`, total active payload `~2.33 GB/step`), `T = 1` executes `580` dependent intra-step dispatches (`40` layers × HC + GDN/QSA + MoE + LM head). At `12.13 ms`, effective sustained bandwidth is `~192 GB/s` (`~31%` of `614 GB/s` peak); hitting `160 tok/s` (`6.25 ms`) requires sustaining `373 GB/s` (`61%` of peak) across `580` serial barrier waves, including `30` GDN state scans (`32` heads) and `80` small HC projections (`368 MB` `Q8S4`).
+   - Empirical ablation (`QWEN4_Q8_TRUNK_Q4=2`: all `90` trunk matrices `Q4S4`) confirmed `Q4S4` warp-dot (`q4k_proj16_q4s4_q8`) is ALU-limited vs `Q8S4` (`q4k_proj16_q8s4_q8`), making `T = 8` verify `+13 ms` slower (`54.28 ms` vs `41.26 ms`) and `T = 1` flat (`80.52 tok/s`).
+3. **Agent Q Coding Loop (`96.97 – 117.06 tok/s`, `100%` greedy parity vs `350 tok/s` target):**
+   - At `T = 8` verify (`~41.3 ms` bit-exact `Q8_1`, `~35.9 ms` opt-in `BF16` Metal 4 `matmul2d`), `350 tok/s` at `tau = 5.2 – 6.2` requires `T = 8` verify `<= 14.8 – 17.7 ms` across `~5.4 GB` of active weights (`~48` unique routed experts/layer × `40` layers = `~3.8 GB` MoE + `~1.6 GB` trunk/HC/LM head -> `~310–365 GB/s` sustained plus `~1.8 ms` DFlash2 draft). Reaching `350+ tok/s` requires either a smaller active-expert count / draft-tree expert cap (which changes target distribution unless exact rejection-verified) or next-generation Metal 4 `int4` native hardware tensor-op instructions eliminating `Q4S4` dequant ALU.

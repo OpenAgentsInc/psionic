@@ -68,6 +68,11 @@ extern int qwen4_metal_rc09_test_moe_dedup_512(const char *kernel_path,
                                                const int32_t *route_ids,
                                                char *err,
                                                size_t err_bytes);
+extern void qwen4_metal_trunk_quant_stats(const Qwen4Session *s,
+                                          int *out_q4s4_tensors,
+                                          int *out_q8s4_tensors,
+                                          int64_t *out_trunk_bytes);
+extern int qwen4_metal_prefill_chunk(const Qwen4Session *s);
 
 #define CHECK(cond)                                                                     \
     do {                                                                                \
@@ -759,6 +764,8 @@ static int test_session_icb_wy_and_leak(const char *gguf_path, const char *kerne
     opts.max_ctx = 64;
     opts.draft_k = 0;
     opts.prefix_slots = 0;
+    opts.prefix_vram_mb = -1;
+    opts.prefix_ram_mb = -1;
     opts.no_dflash = 1;
 
     Qwen4Session *s = NULL;
@@ -1068,7 +1075,7 @@ static int test_session_parity_ngram_and_scaffolds(const char *gguf_path, const 
         CHECK(used_dr == 1);
         CHECK(qwen4_session_pos(s) == 14);
 
-        /* Step bonus (ref_gen[2]) and compare full 248,320 logits against clean T=1 at pos 15! */
+        /* Step bonus (ref_gen[2]) and compare full 248,320 logits against clean untruncated T=2 verify (same verify precision) + T=1 argmax! */
         CHECK(qwen4_step(s, bonus, 1) == 0);
         int32_t post_trunc_tok = qwen4_sample(s, &gsp, NULL);
         CHECK(post_trunc_tok == ref_gen[3]);
@@ -1078,9 +1085,12 @@ static int test_session_parity_ngram_and_scaffolds(const char *gguf_path, const 
 
         qwen4_session_reset(s);
         CHECK(qwen4_prefill(s, prompt, 12, 1) == 0);
-        CHECK(qwen4_step(s, ref_gen[0], 1) == 0);
-        CHECK(qwen4_step(s, ref_gen[1], 1) == 0);
-        CHECK(qwen4_step(s, ref_gen[2], 1) == 0);
+        int32_t ext1[1] = { ref_gen[1] };
+        int32_t acc2[8] = {0}, bonus2 = -1;
+        CHECK(qwen4_step_mtp_ext(s, ref_gen[0], 1, 0, ext1, 1, 1,
+                                 NULL, NULL, &gsp, NULL, acc2, &bonus2, NULL, NULL) == 1);
+        CHECK(bonus2 == ref_gen[2]);
+        CHECK(qwen4_step(s, bonus2, 1) == 0);
         const float *lg_clean = qwen4_logits(s);
         float max_trunc_diff = 0.0f;
         for (int i = 0; i < V; i++) {
@@ -1093,6 +1103,23 @@ static int test_session_parity_ngram_and_scaffolds(const char *gguf_path, const 
         CHECK(max_trunc_diff <= 1.0e-4f);
     }
 
+    /* 4F. Verify T=8 Metal 4 Cooperative Tensor Verify (`QWEN4_M4_VERIFY_MM=2`) 100% greedy parity vs T=1! */
+    {
+        qwen4_session_reset(s);
+        CHECK(qwen4_prefill(s, prompt, 12, 1) == 0);
+        int32_t ext7[7];
+        for (int i = 0; i < 7; i++) ext7[i] = ref_gen[1 + i];
+        int32_t acc[8] = {0}, bonus = -1;
+        int drafted_k = 0, used_dr = 0;
+        int na = qwen4_step_mtp_ext(s, ref_gen[0], 7, 0, ext7, 7, 1,
+                                    NULL, NULL, &gsp, NULL,
+                                    acc, &bonus, &drafted_k, &used_dr);
+        CHECK(na == 7);
+        for (int i = 0; i < 7; i++) CHECK(acc[i] == ref_gen[1 + i]);
+        CHECK(bonus == ref_gen[8]);
+        printf("[PASS] T=8 Metal 4 Cooperative Tensor Verify (am_matmul_q4s4/q8s_bf16 16x64): 8/8 exact greedy parity\n");
+    }
+
     qwen4_session_close(s);
     unsetenv("QWEN4_DVOCAB");
     return 0;
@@ -1100,7 +1127,9 @@ static int test_session_parity_ngram_and_scaffolds(const char *gguf_path, const 
 
 static int test_session_qsa_q8_merged_and_dvocab(const char *gguf_path, const char *kernel_path) {
     char err[512] = {0};
-    setenv("QWEN4_DVOCAB", "1", 1);
+    setenv("QWEN4_DVOCAB", "0", 1);
+    setenv("QWEN4_Q8_TRUNK_Q4", "0", 1);
+    unsetenv("QWEN4_PROTECT_Q8_LAYERS");
 
     Qwen4SessionOpts opts;
     memset(&opts, 0, sizeof(opts));
@@ -1109,6 +1138,8 @@ static int test_session_qsa_q8_merged_and_dvocab(const char *gguf_path, const ch
     opts.max_ctx = 64;
     opts.draft_k = 0;
     opts.prefix_slots = 0;
+    opts.prefix_vram_mb = -1;
+    opts.prefix_ram_mb = -1;
     opts.no_dflash = 1;
 
     Qwen4Session *s = NULL;
@@ -1118,9 +1149,14 @@ static int test_session_qsa_q8_merged_and_dvocab(const char *gguf_path, const ch
     }
 
     const int64_t alloc_open = qwen4_allocated_bytes(s);
-    printf("[INFO] Session 3 (QSA Q8_0 merged [attn_q;attn_k] + 40.9K Q8S4 dvocab) allocated = %.2f MiB (cap = 512.00 MiB)\n",
-           (double)alloc_open / (1024.0 * 1024.0));
+    int q4_all = 0, q8_all = 0;
+    int64_t bytes_all = 0;
+    qwen4_metal_trunk_quant_stats(s, &q4_all, &q8_all, &bytes_all);
+    printf("[INFO] Session 3A (QSA Q8_0 all-Q8S4 baseline) allocated=%.2f MiB trunk_q4=%d trunk_q8=%d trunk_bytes=%.2f MiB\n",
+           (double)alloc_open / (1024.0 * 1024.0), q4_all, q8_all, (double)bytes_all / (1024.0 * 1024.0));
     CHECK(alloc_open > 0 && alloc_open <= 512LL * 1024LL * 1024LL);
+    CHECK(q4_all == 1 && q8_all == 2 && bytes_all > 0);
+    CHECK(qwen4_metal_prefill_chunk(s) == 64);
 
     int32_t toks[10] = { 41, 42, 43, 44, 45, 46, 47, 48, 49, 50 };
     CHECK(qwen4_prefill(s, toks, 8, 1) == 0);
@@ -1128,10 +1164,55 @@ static int test_session_qsa_q8_merged_and_dvocab(const char *gguf_path, const ch
     CHECK(qwen4_step(s, toks[9], 1) == 0);
     int32_t arg = -1;
     CHECK(qwen4_peek_argmax(s, &arg) == 1 && arg >= 0 && arg < QWEN4_VOCAB_SIZE);
-    printf("[PASS] Session 3 QSA Q8_0 merged [attn_q;attn_k] + 40.9K Q8S4 dvocab verified (argmax=%d)\n", arg);
-
+    printf("[PASS] Session 3A QSA Q8_0 merged [attn_q;attn_k] verified (argmax=%d)\n", arg);
     qwen4_session_close(s);
+
+    /* Session 3B: Selective Q8_0 -> Q4S4 repack (unedited layer 0 -> Q4S4) + 40.9K Q8S4 dvocab + raw mmap eviction + T=8 M4 verify parity! */
+    setenv("QWEN4_DVOCAB", "1", 1);
+    setenv("QWEN4_Q8_TRUNK_Q4", "1", 1);
+    setenv("QWEN4_PROTECT_Q8_LAYERS", "none", 1);
+    Qwen4Session *s_sel = NULL;
+    if (qwen4_session_open(&opts, &s_sel, err, sizeof(err)) != 0 || !s_sel) {
+        fprintf(stderr, "qwen4_session_open(mode2 selective) failed: %s\n", err);
+        return 1;
+    }
+    const int64_t alloc_sel = qwen4_allocated_bytes(s_sel);
+    int q4_sel = 0, q8_sel = 0;
+    int64_t bytes_sel = 0;
+    qwen4_metal_trunk_quant_stats(s_sel, &q4_sel, &q8_sel, &bytes_sel);
+    printf("[INFO] Session 3B (Selective Q8_0->Q4S4 unedited trunk) allocated=%.2f MiB trunk_q4=%d trunk_q8=%d trunk_bytes=%.2f MiB (saved %.1f%%)\n",
+           (double)alloc_sel / (1024.0 * 1024.0), q4_sel, q8_sel, (double)bytes_sel / (1024.0 * 1024.0),
+           100.0 * (double)(bytes_all - bytes_sel) / (double)bytes_all);
+    CHECK(alloc_sel > 0 && alloc_sel <= 512LL * 1024LL * 1024LL);
+    CHECK(q4_sel == 3 && q8_sel == 0);
+    CHECK(bytes_sel < (bytes_all * 60) / 100); /* Q8S4 -> Q4S4 cuts unedited trunk bytes by ~44% */
+
+    Qwen4SampleParams gsp;
+    memset(&gsp, 0, sizeof(gsp));
+    gsp.temperature = 0.0f;
+    int32_t ref_sel[12];
+    CHECK(qwen4_prefill(s_sel, toks, 8, 1) == 0);
+    ref_sel[0] = qwen4_sample(s_sel, &gsp, NULL);
+    for (int i = 1; i < 12; i++) {
+        CHECK(qwen4_step(s_sel, ref_sel[i - 1], 1) == 0);
+        ref_sel[i] = qwen4_sample(s_sel, &gsp, NULL);
+    }
+    /* Verify T=8 Metal 4 cooperative tensor verify (mixed Q4S4 L0 + Q8S4 L1!) matches T=1 100%! */
+    qwen4_session_reset(s_sel);
+    CHECK(qwen4_prefill(s_sel, toks, 8, 1) == 0);
+    int32_t ext7_s[7], acc_s[8] = {0}, bonus_s = -1;
+    for (int i = 0; i < 7; i++) ext7_s[i] = ref_sel[1 + i];
+    int na_s = qwen4_step_mtp_ext(s_sel, ref_sel[0], 7, 0, ext7_s, 7, 1,
+                                  NULL, NULL, &gsp, NULL, acc_s, &bonus_s, NULL, NULL);
+    CHECK(na_s == 7);
+    for (int i = 0; i < 7; i++) CHECK(acc_s[i] == ref_sel[1 + i]);
+    CHECK(bonus_s == ref_sel[8]);
+    printf("[PASS] Session 3B Selective Q8_0->Q4S4 (L0) + Q8S4 (L1) + T=8 M4 Verify: 8/8 exact greedy parity\n");
+
+    qwen4_session_close(s_sel);
     unsetenv("QWEN4_DVOCAB");
+    unsetenv("QWEN4_Q8_TRUNK_Q4");
+    unsetenv("QWEN4_PROTECT_Q8_LAYERS");
     return 0;
 }
 
