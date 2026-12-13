@@ -15552,11 +15552,12 @@ q4_df_topk16_s1 :: (item:int,n_vocab:int,logits:[]f32,dvocab_ids:[]u32,s1_vals:[
         bi0:s32=2147483647;bi1:s32=2147483647;bi2:s32=2147483647;bi3:s32=2147483647;
         if row<7 {
             rbase:=row*n_vocab;
+            has_dv:=ifx dvocab_ids.count>=n_vocab then 1 else 0;
             for st:0..<steps {
                 v:=st*stride+blk*256+thread;
                 if v<n_vocab {
                     lv:=logits[rbase+v];
-                    gi:=cast(s32)dvocab_ids[v];
+                    gi:=ifx has_dv!=0 then cast(s32)dvocab_ids[v] else cast(s32)v;
                     if lv>bv3 || (lv==bv3 && gi<bi3) {
                         if lv>bv0 || (lv==bv0 && gi<bi0) {
                             bv3=bv2;bi3=bi2;bv2=bv1;bi2=bi1;bv1=bv0;bi1=bi0;bv0=lv;bi0=gi;
