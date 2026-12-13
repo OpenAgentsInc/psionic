@@ -12,34 +12,43 @@ extern "C" {
 #endif
 
 typedef struct {
-    float *ln1_w;  /* [d] */
-    float *ln1_b;  /* [d] */
-    float *qkv_w;  /* [3*d, d] */
-    float *qkv_b;  /* [3*d] */
-    float *out_w;  /* [d, d] */
-    float *out_b;  /* [d] */
-    float *ln2_w;  /* [d] */
-    float *ln2_b;  /* [d] */
-    float *fc1_w;  /* [ff, d] */
-    float *fc1_b;  /* [ff] */
-    float *fc2_w;  /* [d, ff] */
-    float *fc2_b;  /* [d] */
+    float *ln1_w;     /* [d] */
+    float *ln1_b;     /* [d] */
+    float *qkv_w;     /* [3*d, d] */
+    float *qkv_b;     /* [3*d] */
+    float *out_w;     /* [d, d] */
+    float *out_b;     /* [d] */
+    float *ls1_gamma; /* [d] LayerScale 1 (1.0 when absent) */
+    float *ln2_w;     /* [d] */
+    float *ln2_b;     /* [d] */
+    float *fc1_w;     /* [ff, d] */
+    float *fc1_b;     /* [ff] */
+    float *fc2_w;     /* [d, ff] */
+    float *fc2_b;     /* [d] */
+    float *ls2_gamma; /* [d] LayerScale 2 (1.0 when absent) */
 } InkVisionLayer;
 
 typedef struct {
     InkVisionConfig  cfg;
-    float           *patch_w;    /* [d, patch * patch * 3] */
-    float           *patch_b;    /* [d] */
-    float           *pos_embd;   /* [posemb_grid_size * posemb_grid_size, d] */
-    InkVisionLayer  *layers;     /* [num_hidden_layers] */
-    float           *post_ln_w;  /* [d] */
-    float           *post_ln_b;  /* [d] */
-    float           *proj_fc1_w; /* [projection_hidden_dim, merge*merge*d] */
-    float           *proj_fc1_b; /* [projection_hidden_dim] */
-    float           *proj_fc2_w; /* [text_hidden_size, projection_hidden_dim] */
-    float           *proj_fc2_b; /* [text_hidden_size] */
+    float           *cls_embd;     /* [d] optional CLS token */
+    float           *cls_pos_embd; /* [d] optional CLS position embedding */
+    float           *patch_w;      /* [d, patch * patch * 3] */
+    float           *patch_b;      /* [d] */
+    float           *pos_embd;     /* [posemb_grid_size * posemb_grid_size, d] */
+    float           *pre_ln_w;     /* [d] ln_pre weight */
+    float           *pre_ln_b;     /* [d] ln_pre bias */
+    InkVisionLayer  *layers;       /* [num_hidden_layers] */
+    float           *post_ln_w;    /* [d] */
+    float           *post_ln_b;    /* [d] */
+    float           *proj_fc1_w;   /* [projection_hidden_dim, merge*merge*d] */
+    float           *proj_fc1_b;   /* [projection_hidden_dim] */
+    float           *proj_fc2_w;   /* [text_hidden_size, projection_hidden_dim] */
+    float           *proj_fc2_b;   /* [text_hidden_size] */
     float            img_mean[3];
     float            img_std[3];
+    int              has_cls_token;
+    int              has_pre_ln;
+    int              has_post_ln;
     int              initialized;
 } InkVisionEncoder;
 
@@ -54,6 +63,11 @@ int  ink_vision_init_empty(const InkVisionConfig *cfg, InkVisionEncoder *enc,
 /* Load inkling2_vision ViT + projector weights directly from an open InkSafetensors archive. */
 int  ink_vision_init_from_safetensors(const InkSafetensors *st, InkVisionEncoder *enc,
                                       char *err, size_t err_cap);
+
+/* Load inkling2_vision ViT + projector weights from a GGUF mmproj archive
+   (e.g. mmproj-Inkling-2-Mini-BF16.gguf or mmproj-Inkling-2-Mini-Q8_0.gguf; supports F32/F16/BF16/Q8_0). */
+int  ink_vision_init_from_mmproj_gguf(const char *gguf_path, int text_hidden_size,
+                                      InkVisionEncoder *enc, char *err, size_t err_cap);
 
 void ink_vision_free(InkVisionEncoder *enc);
 

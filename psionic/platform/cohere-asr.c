@@ -8,11 +8,9 @@
 
 #include "cohere-asr.h"
 #include "cohere-asr-coax.h"
-
+#include "metal-host.h"
 #ifdef PSIONIC_COHERE_CUDA
 #include "cuda-host.h"
-#else
-#include "metal-host.h"
 #endif
 
 #include <ctype.h>

@@ -348,6 +348,55 @@ static int parse_multipart(
     return (*out_file != NULL && *out_file_len > 0) ? 0 : -1;
 }
 
+static int b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+}
+
+static uint8_t *decode_json_audio_base64(const uint8_t *body, size_t body_len, size_t *out_len, int *out_is_f32) {
+    *out_len = 0;
+    if (out_is_f32) *out_is_f32 = 0;
+    const char *s = (const char *)body;
+    const char *end = s + body_len;
+    if (out_is_f32 && memmem(body, body_len, "f32", 3) != NULL) *out_is_f32 = 1;
+    const char *k = (const char *)memmem(body, body_len, "\"audio_base64\"", 14);
+    if (!k) k = (const char *)memmem(body, body_len, "\"audio\"", 7);
+    if (!k) return NULL;
+    const char *p = strchr(k, ':');
+    if (!p || p >= end) return NULL;
+    p++;
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    if (p >= end || *p != '"') return NULL;
+    p++;
+    const char *comma = (const char *)memmem(p, (size_t)(end - p), "base64,", 7);
+    if (comma && comma < p + 64) p = comma + 7;
+    size_t cap = (size_t)(end - p) + 4;
+    uint8_t *dst = (uint8_t *)malloc(cap);
+    if (!dst) return NULL;
+    size_t di = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    while (p < end && *p != '"') {
+        unsigned char ch = (unsigned char)*p++;
+        if (ch == '\\' && p < end) { ch = (unsigned char)*p++; }
+        if (ch == '=' || ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') continue;
+        int v = b64_val(ch);
+        if (v < 0) continue;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            dst[di++] = (uint8_t)((acc >> bits) & 0xffu);
+        }
+    }
+    *out_len = di;
+    return dst;
+}
+
 static void handle_client(ServerCtx *ctx, int cfd) {
     struct timeval tv = { 30, 0 };
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -430,7 +479,9 @@ static void handle_client(ServerCtx *ctx, int cfd) {
         cohere_asr_unload(ctx->eng);
         const char *ok = "{\"ok\":true,\"loaded\":false}";
         send_http(cfd, 200, "OK", "application/json", ok, strlen(ok));
-    } else if (strcmp(method, "POST") == 0 && strncmp(path, "/v1/audio/transcriptions", 23) == 0) {
+    } else if (strcmp(method, "POST") == 0 &&
+               (strncmp(path, "/v1/audio/transcriptions", 24) == 0 ||
+                strncmp(path, "/v1/transcribe", 14) == 0)) {
         touch_activity(ctx);
         char ctype[256] = {0};
         find_header_ci((const char *)req, "Content-Type", ctype, sizeof(ctype));
@@ -453,6 +504,8 @@ static void handle_client(ServerCtx *ctx, int cfd) {
         size_t audio_len = body_len;
         int is_raw_pcm = (strstr(ctype, "audio/pcm") != NULL || strstr(ctype, "application/octet-stream") != NULL);
 
+        uint8_t *json_decoded = NULL;
+        int json_pcm16 = 0;
         if (strstr(ctype, "multipart/form-data") != NULL) {
             const char *bp = strstr(ctype, "boundary=");
             if (!bp) {
@@ -483,26 +536,53 @@ static void handle_client(ServerCtx *ctx, int cfd) {
             audio_bytes = fbytes;
             audio_len = flen;
             is_raw_pcm = 0;
+        } else if (strstr(ctype, "application/json") != NULL) {
+            int is_f32 = 0;
+            json_decoded = decode_json_audio_base64(body, body_len, &audio_len, &is_f32);
+            if (!json_decoded || audio_len == 0) {
+                free(json_decoded);
+                send_json_err(cfd, 400, "Bad Request", "JSON request missing non-empty audio_base64");
+                free(req); close(cfd); return;
+            }
+            audio_bytes = json_decoded;
+            if (audio_len >= 4 && memcmp(audio_bytes, "RIFF", 4) == 0) {
+                is_raw_pcm = 0;
+            } else if (!is_f32 && (audio_len % 2) == 0) {
+                json_pcm16 = 1;
+            } else {
+                is_raw_pcm = 1;
+            }
         }
 
         float *samples = NULL;
         size_t sample_count = 0;
         char err[512] = {0};
-        if (is_raw_pcm || (audio_len >= 4 && memcmp(audio_bytes, "RIFF", 4) != 0)) {
+        if (json_pcm16) {
+            sample_count = audio_len / 2;
+            samples = (float *)malloc(sample_count * sizeof(float));
+            if (!samples) { free(json_decoded); send_json_err(cfd, 500, "Internal Server Error", "oom"); free(req); close(cfd); return; }
+            const int16_t *s16 = (const int16_t *)audio_bytes;
+            for (size_t si = 0; si < sample_count; si++) {
+                samples[si] = (float)s16[si] * (1.0f / 32768.0f);
+            }
+        } else if (is_raw_pcm || (audio_len >= 4 && memcmp(audio_bytes, "RIFF", 4) != 0)) {
             if ((audio_len % 4) != 0 || audio_len == 0) {
+                free(json_decoded);
                 send_json_err(cfd, 400, "Bad Request", "raw PCM must be non-empty 16kHz mono float32 (multiple of 4 bytes)");
                 free(req); close(cfd); return;
             }
             sample_count = audio_len / 4;
             samples = (float *)malloc(audio_len);
-            if (!samples) { send_json_err(cfd, 500, "Internal Server Error", "oom"); free(req); close(cfd); return; }
+            if (!samples) { free(json_decoded); send_json_err(cfd, 500, "Internal Server Error", "oom"); free(req); close(cfd); return; }
             memcpy(samples, audio_bytes, audio_len);
         } else {
             if (cohere_asr_decode_wav(audio_bytes, audio_len, &samples, &sample_count, err, sizeof(err)) != 0) {
+                free(json_decoded);
                 send_json_err(cfd, 400, "Bad Request", err);
                 free(req); close(cfd); return;
             }
         }
+        free(json_decoded);
 
         CohereAsrOptions opts = {
             .clean_mode = (strcmp(mode, "verbatim") == 0) ? 0 : 1,

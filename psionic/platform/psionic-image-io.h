@@ -69,6 +69,20 @@ int ps_image_resize_bilinear_rgb_f32(const uint8_t *src_rgb, int src_w, int src_
 int ps_image_extract_patches_f32(const float *img_hwc, int h, int w, int patch_size,
                                  float *out_patches, int *out_grid_h, int *out_grid_w);
 
+/* Decode PNG (8/16-bit Grayscale/RGB/Indexed/GrayAlpha/RGBA via pure-C11 RFC 1950/1951 inflate),
+   Baseline JPEG (SOF0), uncompressed 24/32-bit BMP, or Netpbm P6/P5/P3 bytes into RGB888.
+   Enforces max_dim (defaults to PS_IMG_INKLING_MAX_DIM when max_dim <= 0).
+   Caller owns out_img->rgb and must free() via ps_image_rgb_free(). Returns 0 on success. */
+int ps_image_decode_bytes_rgb(const uint8_t *bytes, size_t len, int max_dim,
+                              PsImageRGB *out_img, char *err, size_t err_cap);
+
+/* Decode a "data:image/<subtype>;base64,<payload>" URI directly into RGB888.
+   Caller owns out_img->rgb and must free() via ps_image_rgb_free(). Returns 0 on success. */
+int ps_image_decode_data_uri_rgb(const char *uri, size_t uri_len, int max_dim,
+                                 PsImageRGB *out_img, char *err, size_t err_cap);
+
+void ps_image_rgb_free(PsImageRGB *img);
+
 #ifdef __cplusplus
 }
 #endif

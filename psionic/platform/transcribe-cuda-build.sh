@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Firm reason: 5 (thin wrapper around coax cuda, coax lib, and cc for Linux/Windows NVIDIA CUDA; holds no product logic)
-# Emits cohere-asr-kernels-cuda.cu (and compiles cohere-asr-coax.o) from pure-Coax sources.
+# Builds the native Psionic NVIDIA CUDA runtime for Cohere Transcribe 2 (Nano 450M & 2B):
+#   - cohere-asr-kernels-cuda.cu (emitted from psionic/lib/cohere-asr/kernels-cuda.coax)
+#   - psionic-transcribe-serve   (local HTTP /v1/transcribe + /v1/audio/transcriptions sidecar)
+#   - libpsionic-cohere-asr.a    (embeddable C library)
 # Usage: psionic/platform/transcribe-cuda-build.sh [OUT_DIR]
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd -P)"
@@ -31,6 +34,32 @@ coax_pkg=(--pkg "coax=$coax_lib")
 out="${1:-$repo/psionic/build}"
 mkdir -p "$out/obj"
 
-"$coax" cuda "$repo/psionic/lib/cohere-asr/kernels-cuda.coax" "${coax_pkg[@]}" --release > "$out/cohere-asr-kernels-cuda.cu"
-"$coax" header "$repo/psionic/lib/cohere-asr/bundle.coax" "${coax_pkg[@]}" > "$out/obj/cohere-asr-coax.h"
-echo "Emitted CUDA kernels: $out/cohere-asr-kernels-cuda.cu"
+pids=()
+"$coax" cuda "$repo/psionic/lib/cohere-asr/kernels-cuda.coax" "${coax_pkg[@]}" --release > "$out/cohere-asr-kernels-cuda.cu" & pids+=($!)
+"$coax" lib "$repo/psionic/lib/cohere-asr/bundle.coax" "${coax_pkg[@]}" --release -o "$out/obj/cohere-asr-coax.o" & pids+=($!)
+"$coax" header "$repo/psionic/lib/cohere-asr/bundle.coax" "${coax_pkg[@]}" > "$out/obj/cohere-asr-coax.h" & pids+=($!)
+for p in "${pids[@]}"; do wait "$p"; done
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  cc_bin="${CC:-cc}"
+  pids=()
+  "$cc_bin" -std=c11 -O3 -c "$here/cuda-host.c" -o "$out/obj/cohere-cuda-host.o" -I"$here" & pids+=($!)
+  "$cc_bin" -std=c11 -O3 -c "$here/pm-cuda-shim.c" -o "$out/obj/cohere-pm-cuda-shim.o" -I"$here" & pids+=($!)
+  "$cc_bin" -std=c11 -O3 -DPSIONIC_COHERE_CUDA=1 -D_GNU_SOURCE -c "$here/cohere-asr.c" -o "$out/obj/cohere-asr.o" \
+    -I"$out/obj" -I"$here" -Wno-unused-function -Wno-unused-parameter & pids+=($!)
+  "$cc_bin" -std=c11 -O3 -DPSIONIC_COHERE_CUDA=1 -D_GNU_SOURCE -c "$here/transcribe-serve.c" -o "$out/obj/transcribe-serve.o" \
+    -I"$out/obj" -I"$here" -Wno-unused-function -Wno-unused-parameter & pids+=($!)
+  for p in "${pids[@]}"; do wait "$p"; done
+
+  rm -f "$out/libpsionic-cohere-asr.a"
+  ar rcs "$out/libpsionic-cohere-asr.a" \
+    "$out/obj/cohere-asr.o" "$out/obj/cohere-asr-coax.o" "$out/obj/cohere-cuda-host.o" "$out/obj/cohere-pm-cuda-shim.o"
+
+  "$cc_bin" -O3 "$out/obj/transcribe-serve.o" "$out/libpsionic-cohere-asr.a" \
+    -ldl -lm -lpthread \
+    -o "$out/psionic-transcribe-serve"
+
+  echo "Built (Linux CUDA): $out/psionic-transcribe-serve and $out/cohere-asr-kernels-cuda.cu"
+else
+  echo "Emitted CUDA kernels: $out/cohere-asr-kernels-cuda.cu"
+fi

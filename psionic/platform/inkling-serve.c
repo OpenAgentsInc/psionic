@@ -14,6 +14,7 @@
 #endif
 
 #include "inkling-engine.h"
+#include "inkling-vision-serve.h"
 #include "json-schema.h"
 #include "psionic-serve-security.h"
 #include "psionic-tensor-manifest.h"
@@ -937,7 +938,8 @@ typedef struct {
     Buf      stops[4];          /* up to 4 OpenAI stop sequences */
     int      n_stops;
     size_t   max_stop_len;
-    int      has_unsupported_media; /* 1 when image_url/input_audio/video content part seen */
+    int      has_unsupported_media; /* 1 when input_audio/video content part seen */
+    int      has_image_media;       /* 1 when image_url/input_image/image content part seen */
     int      has_explicit_effort;   /* 1 when reasoning_effort or reasoning.effort was sent */
     int      has_enable_thinking;   /* 1 when chat_template_kwargs.enable_thinking was sent */
     int      enable_thinking;       /* 0 or 1 */
@@ -1013,7 +1015,10 @@ static ChatMsg *req_add_msg(Req *r) {
     return m;
 }
 
-static int parse_content_value(JScan *j, Buf *out, int *unsupported_media) {
+#define INK_MSG_IMAGE_MARKER "\x1eINK_IMG\x1f"
+#define INK_MSG_IMAGE_MARKER_LEN 9
+
+static int parse_content_value(JScan *j, Buf *out, int *unsupported_media, int *has_image_media) {
     j_ws(j);
     if (j->pos >= j->len) return 1;
     if (j->s[j->pos] == '"') return j_string(j, out);
@@ -1026,51 +1031,65 @@ static int parse_content_value(JScan *j, Buf *out, int *unsupported_media) {
             if (j->s[j->pos] == '"') {
                 if (j_string(j, out)) return 1;
             } else if (j->s[j->pos] == '{') {
+                int part_is_image = 0;
+                Buf part_text = {0};
                 j->pos++;
                 j_ws(j);
                 while (j->pos < j->len && j->s[j->pos] != '}') {
                     Buf k = {0};
-                    if (j_string(j, &k)) { buf_free(&k); return 1; }
+                    if (j_string(j, &k)) { buf_free(&k); buf_free(&part_text); return 1; }
                     j_ws(j);
-                    if (j->pos >= j->len || j->s[j->pos] != ':') { buf_free(&k); return 1; }
+                    if (j->pos >= j->len || j->s[j->pos] != ':') { buf_free(&k); buf_free(&part_text); return 1; }
                     j->pos++;
                     const char *ks = k.data ? k.data : "";
                     if (!strcmp(ks, "text") || !strcmp(ks, "input_text")) {
                         j_ws(j);
                         if (j->pos < j->len && j->s[j->pos] == '"') {
-                            if (j_string(j, out)) { buf_free(&k); return 1; }
-                        } else if (j_skip(j)) { buf_free(&k); return 1; }
+                            if (j_string(j, &part_text)) { buf_free(&k); buf_free(&part_text); return 1; }
+                        } else if (j_skip(j)) { buf_free(&k); buf_free(&part_text); return 1; }
                     } else if (!strcmp(ks, "type")) {
                         Buf tv = {0};
                         j_ws(j);
                         if (j->pos < j->len && j->s[j->pos] == '"') {
-                            if (j_string(j, &tv)) { buf_free(&tv); buf_free(&k); return 1; }
+                            if (j_string(j, &tv)) { buf_free(&tv); buf_free(&k); buf_free(&part_text); return 1; }
                             if (tv.data && strcmp(tv.data, "text") != 0 &&
                                 strcmp(tv.data, "input_text") != 0 &&
                                 strcmp(tv.data, "output_text") != 0) {
                                 if (!strcmp(tv.data, "image_url") || !strcmp(tv.data, "input_image") ||
-                                    !strcmp(tv.data, "image") || !strcmp(tv.data, "input_audio") ||
-                                    !strcmp(tv.data, "audio_url") || !strcmp(tv.data, "audio") ||
-                                    !strcmp(tv.data, "video_url") || !strcmp(tv.data, "input_video") ||
-                                    !strcmp(tv.data, "video")) {
+                                    !strcmp(tv.data, "image")) {
+                                    part_is_image = 1;
+                                } else if (!strcmp(tv.data, "input_audio") ||
+                                           !strcmp(tv.data, "audio_url") || !strcmp(tv.data, "audio") ||
+                                           !strcmp(tv.data, "video_url") || !strcmp(tv.data, "input_video") ||
+                                           !strcmp(tv.data, "video")) {
                                     if (unsupported_media) *unsupported_media = 1;
                                 }
                             }
-                        } else if (j_skip(j)) { buf_free(&tv); buf_free(&k); return 1; }
+                        } else if (j_skip(j)) { buf_free(&tv); buf_free(&k); buf_free(&part_text); return 1; }
                         buf_free(&tv);
-                    } else if (!strcmp(ks, "image_url") || !strcmp(ks, "input_audio") ||
+                    } else if (!strcmp(ks, "image_url") || !strcmp(ks, "image")) {
+                        part_is_image = 1;
+                        if (j_skip(j)) { buf_free(&k); buf_free(&part_text); return 1; }
+                    } else if (!strcmp(ks, "input_audio") ||
                                !strcmp(ks, "audio_url") || !strcmp(ks, "video_url") ||
-                               !strcmp(ks, "image") || !strcmp(ks, "audio") || !strcmp(ks, "video")) {
+                               !strcmp(ks, "audio") || !strcmp(ks, "video")) {
                         if (unsupported_media) *unsupported_media = 1;
-                        if (j_skip(j)) { buf_free(&k); return 1; }
+                        if (j_skip(j)) { buf_free(&k); buf_free(&part_text); return 1; }
                     } else {
-                        if (j_skip(j)) { buf_free(&k); return 1; }
+                        if (j_skip(j)) { buf_free(&k); buf_free(&part_text); return 1; }
                     }
                     buf_free(&k);
                     j_ws(j);
                     if (j->pos < j->len && j->s[j->pos] == ',') j->pos++;
                 }
                 if (j->pos < j->len && j->s[j->pos] == '}') j->pos++;
+                if (part_is_image) {
+                    if (has_image_media) *has_image_media = 1;
+                    buf_append(out, INK_MSG_IMAGE_MARKER, INK_MSG_IMAGE_MARKER_LEN);
+                } else if (part_text.len > 0) {
+                    buf_append(out, part_text.data, part_text.len);
+                }
+                buf_free(&part_text);
             } else {
                 if (j_skip(j)) return 1;
             }
@@ -1257,7 +1276,7 @@ static int parse_message_obj(JScan *j, Req *r) {
             if (j->pos < j->len && j->s[j->pos] == '"') j_string(j, &m->tool_call_id);
             else j_skip(j);
         } else if (k.data && (!strcmp(k.data, "content") || !strcmp(k.data, "output"))) {
-            parse_content_value(j, &m->content, &r->has_unsupported_media);
+            parse_content_value(j, &m->content, &r->has_unsupported_media, &r->has_image_media);
         } else if (k.data && !strcmp(k.data, "arguments")) {
             j_ws(j);
             if (j->pos < j->len && j->s[j->pos] == '"') j_string(j, &fc_args);
@@ -1716,7 +1735,7 @@ static int parse_request_json(const char *body, size_t body_len, Req *r) {
             ChatMsg *m = req_add_msg(r);
             if (m) {
                 buf_adds(&m->role, "system");
-                parse_content_value(&j, &m->content, &r->has_unsupported_media);
+                parse_content_value(&j, &m->content, &r->has_unsupported_media, &r->has_image_media);
             } else {
                 j_skip(&j);
             }
@@ -1888,7 +1907,29 @@ found_tname:;
             buf_adds(out, "<|end_message|>");
         }
         int is_cont_final = (r->continue_final_message && i == r->n_msgs - 1 && !strcmp(role, "assistant"));
-        if (m->content.len > 0 || strcmp(role, "assistant") != 0 || (m->reasoning.len == 0 && m->n_tcs == 0)) {
+        if (m->content.data && m->content.len >= INK_MSG_IMAGE_MARKER_LEN &&
+            strstr(m->content.data, INK_MSG_IMAGE_MARKER) != NULL) {
+            const char *cur = m->content.data;
+            const char *end = m->content.data + m->content.len;
+            while (cur < end) {
+                const char *mk = strstr(cur, INK_MSG_IMAGE_MARKER);
+                if (!mk || mk > end) mk = end;
+                if (mk > cur) {
+                    buf_append(out, rtok.data, rtok.len);
+                    if (!strcmp(role, "tool") && m->is_error) buf_adds(out, "<|content_tool_error|>");
+                    else buf_adds(out, "<|content_text|>");
+                    buf_append(out, cur, (size_t)(mk - cur));
+                    if (!(is_cont_final && mk == end)) buf_adds(out, "<|end_message|>");
+                }
+                if (mk < end) {
+                    buf_append(out, rtok.data, rtok.len);
+                    buf_adds(out, "<|content_image|><|unused_200054|><|end_message|>");
+                    cur = mk + INK_MSG_IMAGE_MARKER_LEN;
+                } else {
+                    break;
+                }
+            }
+        } else if (m->content.len > 0 || strcmp(role, "assistant") != 0 || (m->reasoning.len == 0 && m->n_tcs == 0)) {
             buf_append(out, rtok.data, rtok.len);
             if (!strcmp(role, "tool") && m->is_error) {
                 buf_adds(out, "<|content_tool_error|>");
@@ -2021,6 +2062,7 @@ typedef struct {
     uint64_t        m_slot_zdr_zeroings;
     InkWarmLora     warm_loras[INK_MAX_WARM_LORAS];
     int             n_warm_loras;
+    int             startup_has_lora;
     size_t          max_body_bytes;
     /* Prometheus /metrics counters (protected by state_mu) */
     uint64_t        m_prompt_tokens;
@@ -2042,6 +2084,8 @@ typedef struct {
     int32_t         tok_end_msg;
     int32_t         tok_eog;
     int32_t         tok_endoftext_raw;
+    int32_t         tok_image_placeholder;
+    InkServeVision  vision;
     uint64_t        rng;
     int             req_seq;
     /* Pre-decoded vocabulary table for zero-alloc JSON Schema constrained decoding */
@@ -4215,9 +4259,40 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
                          : ((r.cache_salt.data && r.cache_salt.len > 0) ? r.cache_salt.data : "");
     (void)psionic_derive_tenant_from_parts(sv->cache_master_key, auth_hdr ? auth_hdr : "", eff_salt, &req_tc);
 
+    InkServeVisionPlan vplan;
+    memset(&vplan, 0, sizeof(vplan));
+    if (r.has_image_media) {
+        if (!sv->vision.loaded) {
+            const char *e = "{\"error\":{\"message\":\"Multimodal image input requires --mmproj / --vision weights loaded on psionic-inkling-serve\",\"type\":\"invalid_request_error\",\"code\":\"unsupported_media_type\"}}";
+            send_http_json_ex(fd, 400, "Bad Request", origin, e, strlen(e), keep_alive);
+            psionic_secure_zero(&req_tc, sizeof(req_tc));
+            buf_free(&prompt); free(js_sc); req_free(&r);
+            return keep_alive;
+        }
+        char verr[256] = {0};
+        int64_t vnow_ms = (int64_t)(now_sec() * 1000.0);
+        int vrc = ink_serve_vision_prepare_json(&sv->vision, body, body_len,
+                                                (const uint8_t *)&req_tc.salt_id, sizeof(req_tc.salt_id),
+                                                vnow_ms, r.cache_prompt, &vplan, verr, sizeof(verr));
+        if (vrc != 0) {
+            PsJsonBuf eb = {0};
+            ps_jbuf_adds(&eb, "{\"error\":{\"message\":");
+            const char *em = verr[0] ? verr : "failed to decode multimodal image input";
+            ps_jbuf_add_json_str(&eb, em, strlen(em));
+            ps_jbuf_adds(&eb, ",\"type\":\"invalid_request_error\",\"code\":\"invalid_image\"}}");
+            send_http_json_ex(fd, 400, "Bad Request", origin, eb.data ? eb.data : "{}", eb.len, keep_alive);
+            ps_jbuf_free(&eb);
+            ink_serve_vision_plan_free(&vplan);
+            psionic_secure_zero(&req_tc, sizeof(req_tc));
+            buf_free(&prompt); free(js_sc); req_free(&r);
+            return keep_alive;
+        }
+    }
+
     int take_single_fast = 1;
 #ifdef INKLING_HAS_BATCH_SCHEDULER
     if (sv->max_slots > 1 && sv->batch_sched && !use_js && !r.return_token_ids &&
+        !r.has_image_media && vplan.n_images == 0 &&
         r.prediction.len == 0 && r.lora_id.len == 0 && r.spec_corpus_hints.len == 0 &&
         fabsf(r.frequency_penalty) <= 1e-6f &&
         (r.tool_choice_mode == 0 || r.tool_choice_mode == 1)) {
@@ -4263,6 +4338,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
     if (sock_disconnected(fd)) {
         ink_mutex_unlock(&sv->sess_mu);
         ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
+        ink_serve_vision_plan_free(&vplan);
         psionic_secure_zero(&req_tc, sizeof(req_tc));
         buf_free(&prompt); free(js_sc); req_free(&r);
         return 0;
@@ -4280,6 +4356,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
         }
     }
     (void)ink_prefix_sweep_expired(sv->sess, now_epoch_ms);
+    (void)ink_serve_vision_sweep_expired(&sv->vision, now_epoch_ms);
     if (sv->prefix_pool) (void)ps_prefix_pool_sweep_expired(sv->prefix_pool, now_epoch_ms);
     if (r.lora_id.data && r.lora_id.len > 0) {
         char lerr[256] = {0};
@@ -4293,9 +4370,16 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
             ps_jbuf_free(&eb);
             ink_mutex_unlock(&sv->sess_mu);
             ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
+            ink_serve_vision_plan_free(&vplan);
             psionic_secure_zero(&req_tc, sizeof(req_tc));
             buf_free(&prompt); free(js_sc); req_free(&r);
             return keep_alive;
+        }
+    } else if (!sv->startup_has_lora) {
+        const char *cur_lid = ink_session_active_lora_id(sv->sess);
+        if (cur_lid && cur_lid[0]) {
+            ink_session_unload_lora(sv->sess);
+            ink_warm_lora_clear_active(sv);
         }
     }
 
@@ -4306,17 +4390,49 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
         send_http_json(fd, 500, "Internal Server Error", origin, e, strlen(e));
         ink_mutex_unlock(&sv->sess_mu);
         ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
+        ink_serve_vision_plan_free(&vplan);
         psionic_secure_zero(&req_tc, sizeof(req_tc));
         buf_free(&prompt); free(js_sc); req_free(&r);
         return 0;
     }
     int n_prompt = ink_encode(sv->sess, prompt.data ? prompt.data : "", prompt.len, toks, max_ctx, 1);
+    float *vis_embd_overrides = NULL;
+    uint8_t *vis_has_embd_mask = NULL;
+    int vis_hidden_dim = ink_hparams(sv->sess) ? ink_hparams(sv->sess)->n_embd : 2048;
+    if (n_prompt > 0 && vplan.n_images > 0) {
+        int32_t *exp_toks = NULL;
+        int exp_n = 0;
+        char verr[256] = {0};
+        if (ink_serve_vision_expand_tokens(&vplan, vis_hidden_dim, sv->tok_image_placeholder, max_ctx - 1,
+                                           toks, n_prompt, &exp_toks, &exp_n,
+                                           &vis_embd_overrides, &vis_has_embd_mask,
+                                           verr, sizeof(verr)) != 0) {
+            PsJsonBuf eb = {0};
+            ps_jbuf_adds(&eb, "{\"error\":{\"message\":");
+            const char *em = verr[0] ? verr : "failed to expand vision tokens";
+            ps_jbuf_add_json_str(&eb, em, strlen(em));
+            ps_jbuf_adds(&eb, ",\"type\":\"invalid_request_error\"}}");
+            send_http_json_ex(fd, 400, "Bad Request", origin, eb.data ? eb.data : "{}", eb.len, keep_alive);
+            ps_jbuf_free(&eb);
+            ink_mutex_unlock(&sv->sess_mu);
+            ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
+            ink_serve_vision_plan_free(&vplan);
+            psionic_secure_zero(&req_tc, sizeof(req_tc));
+            free(toks); buf_free(&prompt); free(js_sc); req_free(&r);
+            return keep_alive;
+        }
+        memcpy(toks, exp_toks, (size_t)exp_n * sizeof(int32_t));
+        n_prompt = exp_n;
+        free(exp_toks);
+    }
+    ink_serve_vision_plan_free(&vplan);
     if (n_prompt <= 0) {
         const char *e = "{\"error\":{\"message\":\"empty prompt\",\"type\":\"invalid_request_error\"}}";
         send_http_json_ex(fd, 400, "Bad Request", origin, e, strlen(e), keep_alive);
         ink_mutex_unlock(&sv->sess_mu);
         ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
         psionic_secure_zero(&req_tc, sizeof(req_tc));
+        free(vis_embd_overrides); free(vis_has_embd_mask);
         free(toks); buf_free(&prompt); free(js_sc); req_free(&r);
         return keep_alive;
     }
@@ -4329,6 +4445,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
         ink_mutex_unlock(&sv->sess_mu);
         ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
         psionic_secure_zero(&req_tc, sizeof(req_tc));
+        free(vis_embd_overrides); free(vis_has_embd_mask);
         free(toks); buf_free(&prompt); free(js_sc); req_free(&r);
         return keep_alive;
     }
@@ -4352,6 +4469,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
             ink_mutex_unlock(&sv->sess_mu);
             ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
             psionic_secure_zero(&req_tc, sizeof(req_tc));
+            free(vis_embd_overrides); free(vis_has_embd_mask);
             free(toks); buf_free(&prompt); free(js_sc); req_free(&r);
             return 0;
         }
@@ -4361,7 +4479,8 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
     sv_sync_telemetry_state(sv);
     int cached = 0;
     int client_gone = 0;
-    if (r.cache_prompt) {
+    int use_vis_override = (vis_embd_overrides != NULL);
+    if (r.cache_prompt && !use_vis_override) {
         cached = ink_prefix_restore(sv->sess, toks, n_prompt);
         if (cached == 0 && sv->l3_store) {
             int l3_restored = 0;
@@ -4406,7 +4525,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
         if (tool_end >= sys_end) tool_end = 0;
     }
     int pre_end = n_prompt;
-    if (r.cache_prompt && n_prompt >= 16 && sv->tok_end_msg >= 0 &&
+    if (r.cache_prompt && !use_vis_override && n_prompt >= 16 && sv->tok_end_msg >= 0 &&
         toks[n_prompt - 1] == sv->tok_end_msg && cached < n_prompt) {
         pre_end = n_prompt - 1;
     }
@@ -4418,16 +4537,22 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
             break;
         }
         int chunk = pre_end - i;
-        if (tool_end > 0 && i < tool_end && i + chunk > tool_end) {
+        if (!use_vis_override && tool_end > 0 && i < tool_end && i + chunk > tool_end) {
             chunk = tool_end - i;
-        } else if (sys_end > 0 && i < sys_end && i + chunk > sys_end) {
+        } else if (!use_vis_override && sys_end > 0 && i < sys_end && i + chunk > sys_end) {
             chunk = sys_end - i;
         }
         if (chunk > 3072) chunk = 3072;
         int need_logits = (i + chunk == n_prompt);
         int t_on = sv_telemetry_active(sv);
         double t_pre_c0 = t_on ? now_sec() : 0.0;
-        if (ink_prefill(sv->sess, toks + i, chunk, need_logits) != 0) {
+        int pf_err = use_vis_override
+            ? ink_prefill_embd_override(sv->sess, toks + i,
+                                        vis_has_embd_mask ? (vis_has_embd_mask + i) : NULL,
+                                        vis_embd_overrides + (size_t)i * (size_t)vis_hidden_dim,
+                                        chunk, need_logits)
+            : ink_prefill(sv->sess, toks + i, chunk, need_logits);
+        if (pf_err != 0) {
             if (!r.stream) {
                 char ebuf[512];
                 snprintf(ebuf, sizeof ebuf, "{\"error\":{\"message\":\"prefill failed: %s\"}}", ink_error(sv->sess));
@@ -4436,6 +4561,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
             ink_mutex_unlock(&sv->sess_mu);
             ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
             psionic_secure_zero(&req_tc, sizeof(req_tc));
+            free(vis_embd_overrides); free(vis_has_embd_mask);
             free(toks); buf_free(&prompt); free(js_sc); req_free(&r);
             return 0;
         }
@@ -4450,7 +4576,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
             telem_prefill_emitted = 1;
         }
         i += chunk;
-        if (r.cache_prompt && !g_stop && i < n_prompt) {
+        if (r.cache_prompt && !use_vis_override && !g_stop && i < n_prompt) {
             if ((tool_end > 0 && i == tool_end) || (sys_end > 0 && i == sys_end)) {
                 ink_prefix_save(sv->sess, toks, i, 2);
                 if (sv->l3_store && i >= PSIONIC_L3_SYS_MIN_TOKENS) {
@@ -4491,6 +4617,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
             ink_mutex_unlock(&sv->sess_mu);
             ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
             psionic_secure_zero(&req_tc, sizeof(req_tc));
+            free(vis_embd_overrides); free(vis_has_embd_mask);
             free(toks); buf_free(&prompt); free(js_sc); req_free(&r);
             return 0;
         }
@@ -4519,12 +4646,15 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
         ink_mutex_unlock(&sv->sess_mu);
         ink_mutex_lock(&sv->state_mu); sv->running--; sv->in_flight--; sv->last_active = now_sec(); ink_mutex_unlock(&sv->state_mu);
         psionic_secure_zero(&req_tc, sizeof(req_tc));
+        free(vis_embd_overrides); free(vis_has_embd_mask);
         free(toks); buf_free(&prompt); free(js_sc); req_free(&r);
         return 0;
     }
-    if (r.cache_prompt && !g_stop && cached < n_prompt) {
+    if (r.cache_prompt && !use_vis_override && !g_stop && cached < n_prompt) {
         ink_prefix_save(sv->sess, toks, n_prompt, 1);
     }
+    free(vis_embd_overrides);
+    free(vis_has_embd_mask);
     if (!sv->zdr_mode) {
         const char *dump_lg_path = getenv("PSIONIC_TEST_DUMP_LOGITS_PATH");
         if (dump_lg_path && dump_lg_path[0]) {
@@ -6624,7 +6754,7 @@ static void conn_thread(void *arg) {
                 hcap.model_family          = (sv->model_family && sv->model_family[0]) ? sv->model_family : "inkling2_mini";
                 hcap.base_model            = sv->base_model;
                 hcap.supports_completions  = 1;
-                hcap.supports_vision       = 0;
+                hcap.supports_vision       = sv->vision.loaded ? 1 : 0;
                 hcap.supports_dynamic_lora = 1;
                 hcap.warm_loras            = warm_ptrs;
                 hcap.n_warm_loras          = n_warm;
@@ -6634,6 +6764,14 @@ static void conn_thread(void *arg) {
                     buf_append(&ok, cbuf.data, cbuf.len);
                 }
                 ps_jbuf_free(&cbuf);
+                char vstats[256];
+                snprintf(vstats, sizeof vstats,
+                         ",\"vision_ready\":%s,\"vision_tile_hits\":%llu,\"vision_tile_misses\":%llu,\"vision_tile_evictions\":%llu",
+                         sv->vision.loaded ? "true" : "false",
+                         (unsigned long long)sv->vision.tile_cache.total_hits,
+                         (unsigned long long)sv->vision.tile_cache.total_misses,
+                         (unsigned long long)sv->vision.tile_cache.total_evictions);
+                buf_adds(&ok, vstats);
             }
             buf_adds(&ok, "}");
             if (!ok.data || send_http_json_ex(cfd, 200, "OK", cors_origin, ok.data, ok.len, ka) != 0) keep = 0;
@@ -6787,6 +6925,8 @@ int main(int argc, char **argv) {
     const char *gguf = NULL;
     const char *metal = NULL;
     const char *lora = getenv("INK_LORA");
+    const char *vision_path = getenv("INK_MMPROJ");
+    if (!vision_path || !vision_path[0]) vision_path = getenv("INK_VISION");
     const char *verify_signer = getenv("PSIONIC_VERIFY_SIGNER");
     const char *verify_pq_signer = getenv("PSIONIC_VERIFY_PQ_SIGNER");
     const char *manifest_path = NULL;
@@ -6836,6 +6976,7 @@ int main(int argc, char **argv) {
         if ((!strcmp(argv[i], "--model") || !strcmp(argv[i], "-m")) && i + 1 < argc) gguf = argv[++i];
         else if ((!strcmp(argv[i], "--kernels") || !strcmp(argv[i], "--metal")) && i + 1 < argc) metal = argv[++i];
         else if (!strcmp(argv[i], "--lora") && i + 1 < argc) lora = argv[++i];
+        else if ((!strcmp(argv[i], "--mmproj") || !strcmp(argv[i], "--vision")) && i + 1 < argc) vision_path = argv[++i];
         else if (!strcmp(argv[i], "--verify-signer") && i + 1 < argc) verify_signer = argv[++i];
         else if (!strcmp(argv[i], "--verify-pq-signer") && i + 1 < argc) verify_pq_signer = argv[++i];
         else if (!strcmp(argv[i], "--manifest") && i + 1 < argc) manifest_path = argv[++i];
@@ -6964,6 +7105,7 @@ int main(int argc, char **argv) {
     sv.idle_exit_s = idle_exit_s;
     sv.max_ctx = max_ctx;
     sv.has_lora = (lora && lora[0]) ? 1 : 0;
+    sv.startup_has_lora = sv.has_lora;
     sv.model_id = model_id;
     sv.model_name = path_basename(gguf);
     sv.model_family = model_family;
@@ -7065,6 +7207,27 @@ int main(int argc, char **argv) {
     sv.tok_end_msg     = ink_find_token(sv.sess, "<|end_message|>");
     sv.tok_eog         = ink_eos_token(sv.sess);
     sv.tok_endoftext_raw = ink_find_token(sv.sess, "<|endoftext|>");
+    sv.tok_image_placeholder = ink_find_token(sv.sess, "<|unused_200054|>");
+    if (sv.tok_image_placeholder < 0) sv.tok_image_placeholder = ink_find_token(sv.sess, "<|image_pad|>");
+    {
+        int text_hidden = ink_hparams(sv.sess) ? ink_hparams(sv.sess)->n_embd : 2048;
+        int64_t vis_ttl_ms = (sv.cache_ttl_sec > 0) ? ((int64_t)sv.cache_ttl_sec * 1000LL) : 0LL;
+        char verr[512] = {0};
+        if (ink_serve_vision_init(&sv.vision, vision_path, gguf, text_hidden, sv.zdr_mode, vis_ttl_ms, verr, sizeof verr) != 0) {
+            fprintf(stderr, "[psionic-inkling-serve] vision init failed: %s\n", verr[0] ? verr : "invalid --mmproj/--vision");
+            vocab_table_free(&sv);
+            ink_close(sv.sess);
+            ink_cond_destroy(&sv.telem_cv);
+            ink_mutex_destroy(&sv.telem_mu);
+            ink_mutex_destroy(&sv.sess_mu);
+            ink_mutex_destroy(&sv.state_mu);
+            psionic_secure_zero(sv.cache_master_key, sizeof sv.cache_master_key);
+            return 1;
+        }
+        if (sv.vision.loaded) {
+            fprintf(stderr, "[psionic-inkling-serve] loaded vision encoder: %s\n", sv.vision.source_path);
+        }
+    }
     {
         PsPrefixPoolConfig pcfg;
         ps_prefix_pool_config_default(&pcfg);
@@ -7247,6 +7410,7 @@ int main(int argc, char **argv) {
         sv.l3_store = NULL;
     }
     vocab_table_free(&sv);
+    ink_serve_vision_free(&sv.vision);
     ink_close(sv.sess);
     sv.sess = NULL;
     ink_mutex_unlock(&sv.sess_mu);

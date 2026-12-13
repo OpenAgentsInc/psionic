@@ -66,18 +66,26 @@ int ink_vision_init_empty(const InkVisionConfig *cfg_in, InkVisionEncoder *enc,
     enc->img_mean[0] = enc->img_mean[1] = enc->img_mean[2] = 0.5f;
     enc->img_std[0]  = enc->img_std[1]  = enc->img_std[2]  = 0.5f;
 
-    enc->patch_w    = alloc_f32_zero(d * pdim);
-    enc->patch_b    = alloc_f32_zero(d);
-    enc->pos_embd   = alloc_f32_zero(pgrid * d);
-    enc->post_ln_w  = alloc_f32_ones(d);
-    enc->post_ln_b  = alloc_f32_zero(d);
-    enc->proj_fc1_w = alloc_f32_zero(proj_h * mdim);
-    enc->proj_fc1_b = alloc_f32_zero(proj_h);
-    enc->proj_fc2_w = alloc_f32_zero(text_d * proj_h);
-    enc->proj_fc2_b = alloc_f32_zero(text_d);
-    enc->layers     = (InkVisionLayer *)calloc((size_t)c->num_hidden_layers, sizeof(InkVisionLayer));
+    enc->cls_embd     = alloc_f32_zero(d);
+    enc->cls_pos_embd = alloc_f32_zero(d);
+    enc->patch_w      = alloc_f32_zero(d * pdim);
+    enc->patch_b      = alloc_f32_zero(d);
+    enc->pos_embd     = alloc_f32_zero(pgrid * d);
+    enc->pre_ln_w     = alloc_f32_ones(d);
+    enc->pre_ln_b     = alloc_f32_zero(d);
+    enc->post_ln_w    = alloc_f32_ones(d);
+    enc->post_ln_b    = alloc_f32_zero(d);
+    enc->proj_fc1_w   = alloc_f32_zero(proj_h * mdim);
+    enc->proj_fc1_b   = alloc_f32_zero(proj_h);
+    enc->proj_fc2_w   = alloc_f32_zero(text_d * proj_h);
+    enc->proj_fc2_b   = alloc_f32_zero(text_d);
+    enc->layers       = (InkVisionLayer *)calloc((size_t)c->num_hidden_layers, sizeof(InkVisionLayer));
+    enc->has_cls_token = 0;
+    enc->has_pre_ln    = 0;
+    enc->has_post_ln   = 1;
 
-    if (!enc->patch_w || !enc->patch_b || !enc->pos_embd || !enc->post_ln_w || !enc->post_ln_b ||
+    if (!enc->cls_embd || !enc->cls_pos_embd || !enc->patch_w || !enc->patch_b || !enc->pos_embd ||
+        !enc->pre_ln_w || !enc->pre_ln_b || !enc->post_ln_w || !enc->post_ln_b ||
         !enc->proj_fc1_w || !enc->proj_fc1_b || !enc->proj_fc2_w || !enc->proj_fc2_b || !enc->layers) {
         ink_vision_free(enc);
         if (err && err_cap) snprintf(err, err_cap, "oom allocating InkVisionEncoder");
@@ -86,20 +94,23 @@ int ink_vision_init_empty(const InkVisionConfig *cfg_in, InkVisionEncoder *enc,
 
     for (int l = 0; l < c->num_hidden_layers; l++) {
         InkVisionLayer *L = &enc->layers[l];
-        L->ln1_w = alloc_f32_ones(d);
-        L->ln1_b = alloc_f32_zero(d);
-        L->qkv_w = alloc_f32_zero(3u * d * d);
-        L->qkv_b = alloc_f32_zero(3u * d);
-        L->out_w = alloc_f32_zero(d * d);
-        L->out_b = alloc_f32_zero(d);
-        L->ln2_w = alloc_f32_ones(d);
-        L->ln2_b = alloc_f32_zero(d);
-        L->fc1_w = alloc_f32_zero(ff * d);
-        L->fc1_b = alloc_f32_zero(ff);
-        L->fc2_w = alloc_f32_zero(d * ff);
-        L->fc2_b = alloc_f32_zero(d);
+        L->ln1_w     = alloc_f32_ones(d);
+        L->ln1_b     = alloc_f32_zero(d);
+        L->qkv_w     = alloc_f32_zero(3u * d * d);
+        L->qkv_b     = alloc_f32_zero(3u * d);
+        L->out_w     = alloc_f32_zero(d * d);
+        L->out_b     = alloc_f32_zero(d);
+        L->ls1_gamma = alloc_f32_ones(d);
+        L->ln2_w     = alloc_f32_ones(d);
+        L->ln2_b     = alloc_f32_zero(d);
+        L->fc1_w     = alloc_f32_zero(ff * d);
+        L->fc1_b     = alloc_f32_zero(ff);
+        L->fc2_w     = alloc_f32_zero(d * ff);
+        L->fc2_b     = alloc_f32_zero(d);
+        L->ls2_gamma = alloc_f32_ones(d);
         if (!L->ln1_w || !L->ln1_b || !L->qkv_w || !L->qkv_b || !L->out_w || !L->out_b ||
-            !L->ln2_w || !L->ln2_b || !L->fc1_w || !L->fc1_b || !L->fc2_w || !L->fc2_b) {
+            !L->ls1_gamma || !L->ln2_w || !L->ln2_b || !L->fc1_w || !L->fc1_b ||
+            !L->fc2_w || !L->fc2_b || !L->ls2_gamma) {
             ink_vision_free(enc);
             if (err && err_cap) snprintf(err, err_cap, "oom allocating ViT layer %d", l);
             return 1;
@@ -144,154 +155,218 @@ int ink_vision_init_from_safetensors(const InkSafetensors *st, InkVisionEncoder 
     size_t proj_h = (size_t)cfg.projection_hidden_dim;
     size_t text_d = (size_t)cfg.text_hidden_size;
 
+    static const char *const cls_names[] = {
+        "model.visual.backbone.embeddings.class_embedding",
+        "vision_model.embeddings.class_embedding",
+        "visual.class_embedding"
+    };
+    static const char *const cls_pos_names[] = {
+        "model.visual.backbone.embeddings.cls_position_embedding",
+        "vision_model.embeddings.cls_position_embedding",
+        "visual.cls_pos_embed"
+    };
     static const char *const patch_w_names[] = {
+        "model.visual.backbone.embeddings.patch_embedding.weight",
         "vision_model.embeddings.patch_embedding.weight",
         "model.vision_tower.embeddings.patch_embedding.weight",
         "visual.patch_embed.proj.weight",
         "vision.patch_embed.weight"
     };
     static const char *const patch_b_names[] = {
+        "model.visual.backbone.embeddings.patch_embedding.bias",
         "vision_model.embeddings.patch_embedding.bias",
         "model.vision_tower.embeddings.patch_embedding.bias",
         "visual.patch_embed.proj.bias",
         "vision.patch_embed.bias"
     };
     static const char *const posemb_names[] = {
+        "model.visual.backbone.embeddings.position_embedding",
         "vision_model.embeddings.position_embedding.weight",
         "model.vision_tower.embeddings.position_embedding.weight",
         "visual.pos_embed.weight",
         "vision.pos_embd"
     };
+    static const char *const pre_ln_w_names[] = {
+        "model.visual.backbone.ln_pre.weight",
+        "vision_model.pre_layrnorm.weight",
+        "visual.ln_pre.weight"
+    };
+    static const char *const pre_ln_b_names[] = {
+        "model.visual.backbone.ln_pre.bias",
+        "vision_model.pre_layrnorm.bias",
+        "visual.ln_pre.bias"
+    };
     static const char *const post_ln_w_names[] = {
+        "model.visual.backbone.ln_post.weight",
         "vision_model.post_layernorm.weight",
         "model.vision_tower.post_layernorm.weight",
         "visual.post_ln.weight",
         "vision.post_ln.weight"
     };
     static const char *const post_ln_b_names[] = {
+        "model.visual.backbone.ln_post.bias",
         "vision_model.post_layernorm.bias",
         "model.vision_tower.post_layernorm.bias",
         "visual.post_ln.bias",
         "vision.post_ln.bias"
     };
     static const char *const proj1_w_names[] = {
+        "model.visual.proj_in.weight",
         "multi_modal_projector.linear_1.weight",
         "model.multi_modal_projector.linear_1.weight",
         "visual.merger.mlp.0.weight",
         "vision.proj_fc1.weight"
     };
     static const char *const proj1_b_names[] = {
+        "model.visual.proj_in.bias",
         "multi_modal_projector.linear_1.bias",
         "model.multi_modal_projector.linear_1.bias",
         "visual.merger.mlp.0.bias",
         "vision.proj_fc1.bias"
     };
     static const char *const proj2_w_names[] = {
+        "model.visual.proj_out.weight",
         "multi_modal_projector.linear_2.weight",
         "model.multi_modal_projector.linear_2.weight",
         "visual.merger.mlp.2.weight",
         "vision.proj_fc2.weight"
     };
     static const char *const proj2_b_names[] = {
+        "model.visual.proj_out.bias",
         "multi_modal_projector.linear_2.bias",
         "model.multi_modal_projector.linear_2.bias",
         "visual.merger.mlp.2.bias",
         "vision.proj_fc2.bias"
     };
 
-    if (try_load_f32(st, patch_w_names, 4, enc->patch_w, d * pdim) < 0 ||
-        try_load_f32(st, patch_b_names, 4, enc->patch_b, d) < 0 ||
-        try_load_f32(st, posemb_names, 4, enc->pos_embd, pgrid * d) < 0 ||
-        try_load_f32(st, post_ln_w_names, 4, enc->post_ln_w, d) < 0 ||
-        try_load_f32(st, post_ln_b_names, 4, enc->post_ln_b, d) < 0 ||
-        try_load_f32(st, proj1_w_names, 4, enc->proj_fc1_w, proj_h * mdim) < 0 ||
-        try_load_f32(st, proj1_b_names, 4, enc->proj_fc1_b, proj_h) < 0 ||
-        try_load_f32(st, proj2_w_names, 4, enc->proj_fc2_w, text_d * proj_h) < 0 ||
-        try_load_f32(st, proj2_b_names, 4, enc->proj_fc2_b, text_d) < 0) {
+    int cls_r = try_load_f32(st, cls_names, 3, enc->cls_embd, d);
+    int cls_pos_r = try_load_f32(st, cls_pos_names, 3, enc->cls_pos_embd, d);
+    int pre_ln_w_r = try_load_f32(st, pre_ln_w_names, 3, enc->pre_ln_w, d);
+    int pre_ln_b_r = try_load_f32(st, pre_ln_b_names, 3, enc->pre_ln_b, d);
+    int post_ln_w_r = try_load_f32(st, post_ln_w_names, 5, enc->post_ln_w, d);
+    int post_ln_b_r = try_load_f32(st, post_ln_b_names, 5, enc->post_ln_b, d);
+
+    if (cls_r < 0 || cls_pos_r < 0 || pre_ln_w_r < 0 || pre_ln_b_r < 0 ||
+        post_ln_w_r < 0 || post_ln_b_r < 0 ||
+        try_load_f32(st, patch_w_names, 5, enc->patch_w, d * pdim) < 0 ||
+        try_load_f32(st, patch_b_names, 5, enc->patch_b, d) < 0 ||
+        try_load_f32(st, posemb_names, 5, enc->pos_embd, pgrid * d) < 0 ||
+        try_load_f32(st, proj1_w_names, 5, enc->proj_fc1_w, proj_h * mdim) < 0 ||
+        try_load_f32(st, proj1_b_names, 5, enc->proj_fc1_b, proj_h) < 0 ||
+        try_load_f32(st, proj2_w_names, 5, enc->proj_fc2_w, text_d * proj_h) < 0 ||
+        try_load_f32(st, proj2_b_names, 5, enc->proj_fc2_b, text_d) < 0) {
         ink_vision_free(enc);
         if (err && err_cap) snprintf(err, err_cap, "failed loading top-level vision tensors from safetensors");
         return 1;
     }
+    enc->has_cls_token = (cls_r > 0) ? 1 : 0;
+    enc->has_pre_ln    = (pre_ln_w_r > 0) ? 1 : 0;
+    enc->has_post_ln   = (post_ln_w_r > 0) ? 1 : (enc->has_pre_ln ? 0 : 1);
 
     for (int l = 0; l < cfg.num_hidden_layers; l++) {
         InkVisionLayer *L = &enc->layers[l];
-        char n0[192], n1[192], n2[192];
-        const char *cands[3] = { n0, n1, n2 };
+        char n0[192], n1[192], n2[192], n3[192];
+        const char *cands[4] = { n0, n1, n2, n3 };
 
-        snprintf(n0, sizeof n0, "vision_model.encoder.layers.%d.layer_norm1.weight", l);
-        snprintf(n1, sizeof n1, "visual.blocks.%d.norm1.weight", l);
-        snprintf(n2, sizeof n2, "vision.layers.%d.ln1.weight", l);
-        if (try_load_f32(st, cands, 3, L->ln1_w, d) < 0) goto fail_layer;
+        snprintf(n0, sizeof n0, "model.visual.backbone.layers.%d.ln_1.weight", l);
+        snprintf(n1, sizeof n1, "vision_model.encoder.layers.%d.layer_norm1.weight", l);
+        snprintf(n2, sizeof n2, "visual.blocks.%d.norm1.weight", l);
+        snprintf(n3, sizeof n3, "vision.layers.%d.ln1.weight", l);
+        if (try_load_f32(st, cands, 4, L->ln1_w, d) < 0) goto fail_layer;
 
-        snprintf(n0, sizeof n0, "vision_model.encoder.layers.%d.layer_norm1.bias", l);
-        snprintf(n1, sizeof n1, "visual.blocks.%d.norm1.bias", l);
-        snprintf(n2, sizeof n2, "vision.layers.%d.ln1.bias", l);
-        if (try_load_f32(st, cands, 3, L->ln1_b, d) < 0) goto fail_layer;
+        snprintf(n0, sizeof n0, "model.visual.backbone.layers.%d.ln_1.bias", l);
+        snprintf(n1, sizeof n1, "vision_model.encoder.layers.%d.layer_norm1.bias", l);
+        snprintf(n2, sizeof n2, "visual.blocks.%d.norm1.bias", l);
+        snprintf(n3, sizeof n3, "vision.layers.%d.ln1.bias", l);
+        if (try_load_f32(st, cands, 4, L->ln1_b, d) < 0) goto fail_layer;
 
-        snprintf(n0, sizeof n0, "vision_model.encoder.layers.%d.self_attn.qkv.weight", l);
-        snprintf(n1, sizeof n1, "visual.blocks.%d.attn.qkv.weight", l);
-        snprintf(n2, sizeof n2, "vision.layers.%d.qkv.weight", l);
-        int qkv_r = try_load_f32(st, cands, 3, L->qkv_w, 3u * d * d);
+        snprintf(n0, sizeof n0, "model.visual.backbone.layers.%d.self_attn.qkv.weight", l);
+        snprintf(n1, sizeof n1, "vision_model.encoder.layers.%d.self_attn.qkv.weight", l);
+        snprintf(n2, sizeof n2, "visual.blocks.%d.attn.qkv.weight", l);
+        snprintf(n3, sizeof n3, "vision.layers.%d.qkv.weight", l);
+        int qkv_r = try_load_f32(st, cands, 4, L->qkv_w, 3u * d * d);
         if (qkv_r < 0) goto fail_layer;
         if (qkv_r == 0) {
-            /* Try split q_proj, k_proj, v_proj */
             static const char *const qkv_parts[3] = { "q_proj", "k_proj", "v_proj" };
             for (int p = 0; p < 3; p++) {
-                snprintf(n0, sizeof n0, "vision_model.encoder.layers.%d.self_attn.%s.weight", l, qkv_parts[p]);
-                snprintf(n1, sizeof n1, "visual.blocks.%d.attn.%s.weight", l, qkv_parts[p]);
-                snprintf(n2, sizeof n2, "vision.layers.%d.%s.weight", l, qkv_parts[p]);
-                if (try_load_f32(st, cands, 3, L->qkv_w + (size_t)p * d * d, d * d) < 0) goto fail_layer;
-                snprintf(n0, sizeof n0, "vision_model.encoder.layers.%d.self_attn.%s.bias", l, qkv_parts[p]);
-                snprintf(n1, sizeof n1, "visual.blocks.%d.attn.%s.bias", l, qkv_parts[p]);
-                snprintf(n2, sizeof n2, "vision.layers.%d.%s.bias", l, qkv_parts[p]);
-                if (try_load_f32(st, cands, 3, L->qkv_b + (size_t)p * d, d) < 0) goto fail_layer;
+                snprintf(n0, sizeof n0, "model.visual.backbone.layers.%d.self_attn.%s.weight", l, qkv_parts[p]);
+                snprintf(n1, sizeof n1, "vision_model.encoder.layers.%d.self_attn.%s.weight", l, qkv_parts[p]);
+                snprintf(n2, sizeof n2, "visual.blocks.%d.attn.%s.weight", l, qkv_parts[p]);
+                snprintf(n3, sizeof n3, "vision.layers.%d.%s.weight", l, qkv_parts[p]);
+                if (try_load_f32(st, cands, 4, L->qkv_w + (size_t)p * d * d, d * d) < 0) goto fail_layer;
+                snprintf(n0, sizeof n0, "model.visual.backbone.layers.%d.self_attn.%s.bias", l, qkv_parts[p]);
+                snprintf(n1, sizeof n1, "vision_model.encoder.layers.%d.self_attn.%s.bias", l, qkv_parts[p]);
+                snprintf(n2, sizeof n2, "visual.blocks.%d.attn.%s.bias", l, qkv_parts[p]);
+                snprintf(n3, sizeof n3, "vision.layers.%d.%s.bias", l, qkv_parts[p]);
+                if (try_load_f32(st, cands, 4, L->qkv_b + (size_t)p * d, d) < 0) goto fail_layer;
             }
         } else {
-            snprintf(n0, sizeof n0, "vision_model.encoder.layers.%d.self_attn.qkv.bias", l);
-            snprintf(n1, sizeof n1, "visual.blocks.%d.attn.qkv.bias", l);
-            snprintf(n2, sizeof n2, "vision.layers.%d.qkv.bias", l);
-            if (try_load_f32(st, cands, 3, L->qkv_b, 3u * d) < 0) goto fail_layer;
+            snprintf(n0, sizeof n0, "model.visual.backbone.layers.%d.self_attn.qkv.bias", l);
+            snprintf(n1, sizeof n1, "vision_model.encoder.layers.%d.self_attn.qkv.bias", l);
+            snprintf(n2, sizeof n2, "visual.blocks.%d.attn.qkv.bias", l);
+            snprintf(n3, sizeof n3, "vision.layers.%d.qkv.bias", l);
+            if (try_load_f32(st, cands, 4, L->qkv_b, 3u * d) < 0) goto fail_layer;
         }
 
-        snprintf(n0, sizeof n0, "vision_model.encoder.layers.%d.self_attn.out_proj.weight", l);
-        snprintf(n1, sizeof n1, "visual.blocks.%d.attn.proj.weight", l);
-        snprintf(n2, sizeof n2, "vision.layers.%d.out.weight", l);
-        if (try_load_f32(st, cands, 3, L->out_w, d * d) < 0) goto fail_layer;
+        snprintf(n0, sizeof n0, "model.visual.backbone.layers.%d.self_attn.out_proj.weight", l);
+        snprintf(n1, sizeof n1, "vision_model.encoder.layers.%d.self_attn.out_proj.weight", l);
+        snprintf(n2, sizeof n2, "visual.blocks.%d.attn.proj.weight", l);
+        snprintf(n3, sizeof n3, "vision.layers.%d.out.weight", l);
+        if (try_load_f32(st, cands, 4, L->out_w, d * d) < 0) goto fail_layer;
 
-        snprintf(n0, sizeof n0, "vision_model.encoder.layers.%d.self_attn.out_proj.bias", l);
-        snprintf(n1, sizeof n1, "visual.blocks.%d.attn.proj.bias", l);
-        snprintf(n2, sizeof n2, "vision.layers.%d.out.bias", l);
-        if (try_load_f32(st, cands, 3, L->out_b, d) < 0) goto fail_layer;
+        snprintf(n0, sizeof n0, "model.visual.backbone.layers.%d.self_attn.out_proj.bias", l);
+        snprintf(n1, sizeof n1, "vision_model.encoder.layers.%d.self_attn.out_proj.bias", l);
+        snprintf(n2, sizeof n2, "visual.blocks.%d.attn.proj.bias", l);
+        snprintf(n3, sizeof n3, "vision.layers.%d.out.bias", l);
+        if (try_load_f32(st, cands, 4, L->out_b, d) < 0) goto fail_layer;
 
-        snprintf(n0, sizeof n0, "vision_model.encoder.layers.%d.layer_norm2.weight", l);
-        snprintf(n1, sizeof n1, "visual.blocks.%d.norm2.weight", l);
-        snprintf(n2, sizeof n2, "vision.layers.%d.ln2.weight", l);
-        if (try_load_f32(st, cands, 3, L->ln2_w, d) < 0) goto fail_layer;
+        snprintf(n0, sizeof n0, "model.visual.backbone.layers.%d.ls_1.gamma", l);
+        snprintf(n1, sizeof n1, "vision_model.encoder.layers.%d.ls1.weight", l);
+        snprintf(n2, sizeof n2, "visual.blocks.%d.ls1.gamma", l);
+        snprintf(n3, sizeof n3, "vision.layers.%d.ls1.gamma", l);
+        if (try_load_f32(st, cands, 4, L->ls1_gamma, d) < 0) goto fail_layer;
 
-        snprintf(n0, sizeof n0, "vision_model.encoder.layers.%d.layer_norm2.bias", l);
-        snprintf(n1, sizeof n1, "visual.blocks.%d.norm2.bias", l);
-        snprintf(n2, sizeof n2, "vision.layers.%d.ln2.bias", l);
-        if (try_load_f32(st, cands, 3, L->ln2_b, d) < 0) goto fail_layer;
+        snprintf(n0, sizeof n0, "model.visual.backbone.layers.%d.ln_2.weight", l);
+        snprintf(n1, sizeof n1, "vision_model.encoder.layers.%d.layer_norm2.weight", l);
+        snprintf(n2, sizeof n2, "visual.blocks.%d.norm2.weight", l);
+        snprintf(n3, sizeof n3, "vision.layers.%d.ln2.weight", l);
+        if (try_load_f32(st, cands, 4, L->ln2_w, d) < 0) goto fail_layer;
 
-        snprintf(n0, sizeof n0, "vision_model.encoder.layers.%d.mlp.fc1.weight", l);
-        snprintf(n1, sizeof n1, "visual.blocks.%d.mlp.fc1.weight", l);
-        snprintf(n2, sizeof n2, "vision.layers.%d.fc1.weight", l);
-        if (try_load_f32(st, cands, 3, L->fc1_w, ff * d) < 0) goto fail_layer;
+        snprintf(n0, sizeof n0, "model.visual.backbone.layers.%d.ln_2.bias", l);
+        snprintf(n1, sizeof n1, "vision_model.encoder.layers.%d.layer_norm2.bias", l);
+        snprintf(n2, sizeof n2, "visual.blocks.%d.norm2.bias", l);
+        snprintf(n3, sizeof n3, "vision.layers.%d.ln2.bias", l);
+        if (try_load_f32(st, cands, 4, L->ln2_b, d) < 0) goto fail_layer;
 
-        snprintf(n0, sizeof n0, "vision_model.encoder.layers.%d.mlp.fc1.bias", l);
-        snprintf(n1, sizeof n1, "visual.blocks.%d.mlp.fc1.bias", l);
-        snprintf(n2, sizeof n2, "vision.layers.%d.fc1.bias", l);
-        if (try_load_f32(st, cands, 3, L->fc1_b, ff) < 0) goto fail_layer;
+        snprintf(n0, sizeof n0, "model.visual.backbone.layers.%d.mlp.c_fc.weight", l);
+        snprintf(n1, sizeof n1, "vision_model.encoder.layers.%d.mlp.fc1.weight", l);
+        snprintf(n2, sizeof n2, "visual.blocks.%d.mlp.fc1.weight", l);
+        snprintf(n3, sizeof n3, "vision.layers.%d.fc1.weight", l);
+        if (try_load_f32(st, cands, 4, L->fc1_w, ff * d) < 0) goto fail_layer;
 
-        snprintf(n0, sizeof n0, "vision_model.encoder.layers.%d.mlp.fc2.weight", l);
-        snprintf(n1, sizeof n1, "visual.blocks.%d.mlp.fc2.weight", l);
-        snprintf(n2, sizeof n2, "vision.layers.%d.fc2.weight", l);
-        if (try_load_f32(st, cands, 3, L->fc2_w, d * ff) < 0) goto fail_layer;
+        snprintf(n0, sizeof n0, "model.visual.backbone.layers.%d.mlp.c_fc.bias", l);
+        snprintf(n1, sizeof n1, "vision_model.encoder.layers.%d.mlp.fc1.bias", l);
+        snprintf(n2, sizeof n2, "visual.blocks.%d.mlp.fc1.bias", l);
+        snprintf(n3, sizeof n3, "vision.layers.%d.fc1.bias", l);
+        if (try_load_f32(st, cands, 4, L->fc1_b, ff) < 0) goto fail_layer;
 
-        snprintf(n0, sizeof n0, "vision_model.encoder.layers.%d.mlp.fc2.bias", l);
-        snprintf(n1, sizeof n1, "visual.blocks.%d.mlp.fc2.bias", l);
-        snprintf(n2, sizeof n2, "vision.layers.%d.fc2.bias", l);
-        if (try_load_f32(st, cands, 3, L->fc2_b, d) < 0) goto fail_layer;
+        snprintf(n0, sizeof n0, "model.visual.backbone.layers.%d.mlp.c_proj.weight", l);
+        snprintf(n1, sizeof n1, "vision_model.encoder.layers.%d.mlp.fc2.weight", l);
+        snprintf(n2, sizeof n2, "visual.blocks.%d.mlp.fc2.weight", l);
+        snprintf(n3, sizeof n3, "vision.layers.%d.fc2.weight", l);
+        if (try_load_f32(st, cands, 4, L->fc2_w, d * ff) < 0) goto fail_layer;
+
+        snprintf(n0, sizeof n0, "model.visual.backbone.layers.%d.mlp.c_proj.bias", l);
+        snprintf(n1, sizeof n1, "vision_model.encoder.layers.%d.mlp.fc2.bias", l);
+        snprintf(n2, sizeof n2, "visual.blocks.%d.mlp.fc2.bias", l);
+        snprintf(n3, sizeof n3, "vision.layers.%d.fc2.bias", l);
+        if (try_load_f32(st, cands, 4, L->fc2_b, d) < 0) goto fail_layer;
+
+        snprintf(n0, sizeof n0, "model.visual.backbone.layers.%d.ls_2.gamma", l);
+        snprintf(n1, sizeof n1, "vision_model.encoder.layers.%d.ls2.weight", l);
+        snprintf(n2, sizeof n2, "visual.blocks.%d.ls2.gamma", l);
+        snprintf(n3, sizeof n3, "vision.layers.%d.ls2.gamma", l);
+        if (try_load_f32(st, cands, 4, L->ls2_gamma, d) < 0) goto fail_layer;
         continue;
 
     fail_layer:
@@ -300,6 +375,315 @@ int ink_vision_init_from_safetensors(const InkSafetensors *st, InkVisionEncoder 
         return 1;
     }
 
+    return 0;
+}
+
+/* ---- Direct GGUF mmproj Loader (mmproj-Inkling-2-Mini-BF16/Q8_0.gguf) ---- */
+
+static inline uint32_t mm_rd_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static inline uint64_t mm_rd_u64(const uint8_t *p) {
+    return (uint64_t)mm_rd_u32(p) | ((uint64_t)mm_rd_u32(p + 4) << 32);
+}
+static inline uint16_t mm_rd_u16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+static float mm_fp16_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t exp  = (h >> 10) & 0x1fu;
+    uint32_t mant = h & 0x03ffu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) bits = sign;
+        else {
+            exp = 1;
+            while ((mant & 0x0400u) == 0) { mant <<= 1; exp--; }
+            mant &= 0x03ffu;
+            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    memcpy(&out, &bits, 4);
+    return out;
+}
+static float mm_bf16_to_f32(uint16_t b) {
+    uint32_t bits = ((uint32_t)b) << 16;
+    float out = 0.0f;
+    memcpy(&out, &bits, 4);
+    return out;
+}
+
+typedef struct {
+    char     name[128];
+    uint32_t type;
+    uint64_t elems;
+    uint64_t offset;
+} MmTensorEntry;
+
+static int mm_skip_val(const uint8_t *buf, size_t sz, size_t *pos, uint32_t vtype) {
+    if (*pos >= sz) return 1;
+    switch (vtype) {
+        case 0: case 1: case 7: if (*pos + 1 > sz) return 1; *pos += 1; return 0;
+        case 2: case 3:         if (*pos + 2 > sz) return 1; *pos += 2; return 0;
+        case 4: case 5: case 6: if (*pos + 4 > sz) return 1; *pos += 4; return 0;
+        case 10: case 11: case 12: if (*pos + 8 > sz) return 1; *pos += 8; return 0;
+        case 8: {
+            if (*pos + 8 > sz) return 1;
+            uint64_t sl = mm_rd_u64(buf + *pos);
+            *pos += 8;
+            if (sl > sz - *pos) return 1;
+            *pos += (size_t)sl;
+            return 0;
+        }
+        case 9: {
+            if (*pos + 12 > sz) return 1;
+            uint32_t at = mm_rd_u32(buf + *pos);
+            uint64_t an = mm_rd_u64(buf + *pos + 4);
+            *pos += 12;
+            for (uint64_t i = 0; i < an; i++) {
+                if (mm_skip_val(buf, sz, pos, at) != 0) return 1;
+            }
+            return 0;
+        }
+        default: return 1;
+    }
+}
+
+static int mm_dequant_tensor(const uint8_t *data, size_t avail, uint32_t type,
+                             float *dst, size_t elems) {
+    if (type == 0) { /* F32 */
+        if (avail < elems * 4u) return 1;
+        memcpy(dst, data, elems * 4u);
+        return 0;
+    }
+    if (type == 1) { /* F16 */
+        if (avail < elems * 2u) return 1;
+        for (size_t i = 0; i < elems; i++) dst[i] = mm_fp16_to_f32(mm_rd_u16(data + i * 2u));
+        return 0;
+    }
+    if (type == 30) { /* BF16 */
+        if (avail < elems * 2u) return 1;
+        for (size_t i = 0; i < elems; i++) dst[i] = mm_bf16_to_f32(mm_rd_u16(data + i * 2u));
+        return 0;
+    }
+    if (type == 8) { /* Q8_0: 34 bytes per 32 elems (fp16 d + 32 int8) */
+        if ((elems % 32u) != 0u) return 1;
+        size_t nblk = elems / 32u;
+        if (avail < nblk * 34u) return 1;
+        for (size_t b = 0; b < nblk; b++) {
+            const uint8_t *bp = data + b * 34u;
+            float sc = mm_fp16_to_f32(mm_rd_u16(bp));
+            const int8_t *qs = (const int8_t *)(bp + 2u);
+            float *out = dst + b * 32u;
+            for (int j = 0; j < 32; j++) out[j] = sc * (float)qs[j];
+        }
+        return 0;
+    }
+    return 1;
+}
+
+static const MmTensorEntry *mm_find(const MmTensorEntry *ents, size_t n, const char *name) {
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(ents[i].name, name) == 0) return &ents[i];
+    }
+    return NULL;
+}
+
+static int mm_load_req(const uint8_t *data_base, size_t data_avail,
+                       const MmTensorEntry *ents, size_t n_ents,
+                       const char *name, float *dst, size_t elems) {
+    const MmTensorEntry *e = mm_find(ents, n_ents, name);
+    if (!e || e->elems != elems || e->offset > data_avail) return 1;
+    return mm_dequant_tensor(data_base + e->offset, data_avail - (size_t)e->offset, e->type, dst, elems);
+}
+
+int ink_vision_init_from_mmproj_gguf(const char *gguf_path, int text_hidden_size,
+                                     InkVisionEncoder *enc, char *err, size_t err_cap) {
+    if (!gguf_path || !enc) {
+        if (err && err_cap) snprintf(err, err_cap, "invalid arguments to ink_vision_init_from_mmproj_gguf");
+        return 1;
+    }
+    FILE *fp = fopen(gguf_path, "rb");
+    if (!fp) {
+        if (err && err_cap) snprintf(err, err_cap, "cannot open mmproj GGUF: %s", gguf_path);
+        return 1;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return 1; }
+    long fsz_l = ftell(fp);
+    if (fsz_l < 64) { fclose(fp); return 1; }
+    size_t fsz = (size_t)fsz_l;
+    rewind(fp);
+    uint8_t *buf = (uint8_t *)malloc(fsz);
+    if (!buf) {
+        fclose(fp);
+        if (err && err_cap) snprintf(err, err_cap, "oom reading mmproj GGUF");
+        return 1;
+    }
+    if (fread(buf, 1, fsz, fp) != fsz) {
+        free(buf); fclose(fp);
+        if (err && err_cap) snprintf(err, err_cap, "short read on mmproj GGUF");
+        return 1;
+    }
+    fclose(fp);
+
+    if (memcmp(buf, "GGUF", 4) != 0) {
+        free(buf);
+        if (err && err_cap) snprintf(err, err_cap, "not a GGUF file: %s", gguf_path);
+        return 1;
+    }
+    uint32_t ver = mm_rd_u32(buf + 4);
+    if (ver < 2 || ver > 3) {
+        free(buf);
+        if (err && err_cap) snprintf(err, err_cap, "unsupported GGUF version %u", ver);
+        return 1;
+    }
+    uint64_t n_tensors = mm_rd_u64(buf + 8);
+    uint64_t n_kv      = mm_rd_u64(buf + 16);
+    if (n_tensors == 0 || n_tensors > 16384) {
+        free(buf);
+        if (err && err_cap) snprintf(err, err_cap, "invalid mmproj tensor count");
+        return 1;
+    }
+
+    InkVisionConfig cfg;
+    ink_vision_default_config(&cfg);
+    if (text_hidden_size > 0) cfg.text_hidden_size = text_hidden_size;
+    size_t align = 32u;
+    size_t pos = 24u;
+
+    for (uint64_t k = 0; k < n_kv; k++) {
+        if (pos + 12u > fsz) { free(buf); return 1; }
+        uint64_t klen = mm_rd_u64(buf + pos); pos += 8u;
+        if (klen > fsz - pos || pos + klen + 4u > fsz) { free(buf); return 1; }
+        char key[128];
+        size_t cp = klen < sizeof(key) - 1 ? (size_t)klen : sizeof(key) - 1;
+        memcpy(key, buf + pos, cp); key[cp] = '\0';
+        pos += (size_t)klen;
+        uint32_t vt = mm_rd_u32(buf + pos); pos += 4u;
+        if (!strcmp(key, "general.alignment") && vt == 4 && pos + 4u <= fsz) {
+            uint32_t a = mm_rd_u32(buf + pos);
+            if (a > 0 && (a & (a - 1u)) == 0) align = a;
+        } else if (!strcmp(key, "clip.vision.embedding_length") && vt == 4 && pos + 4u <= fsz) {
+            cfg.hidden_size = (int32_t)mm_rd_u32(buf + pos);
+        } else if (!strcmp(key, "clip.vision.feed_forward_length") && vt == 4 && pos + 4u <= fsz) {
+            cfg.intermediate_size = (int32_t)mm_rd_u32(buf + pos);
+        } else if (!strcmp(key, "clip.vision.block_count") && vt == 4 && pos + 4u <= fsz) {
+            cfg.num_hidden_layers = (int32_t)mm_rd_u32(buf + pos);
+        } else if (!strcmp(key, "clip.vision.attention.head_count") && vt == 4 && pos + 4u <= fsz) {
+            cfg.num_attention_heads = (int32_t)mm_rd_u32(buf + pos);
+        } else if (!strcmp(key, "clip.vision.patch_size") && vt == 4 && pos + 4u <= fsz) {
+            cfg.native_patch_size = (int32_t)mm_rd_u32(buf + pos);
+        } else if (!strcmp(key, "clip.vision.spatial_merge_size") && vt == 4 && pos + 4u <= fsz) {
+            cfg.adapter_merge_size = (int32_t)mm_rd_u32(buf + pos);
+        } else if (!strcmp(key, "clip.vision.projection_dim") && vt == 4 && pos + 4u <= fsz) {
+            int32_t pd = (int32_t)mm_rd_u32(buf + pos);
+            if (pd > 0) cfg.text_hidden_size = pd;
+        } else if (!strcmp(key, "clip.vision.attention.layer_norm_epsilon") && vt == 6 && pos + 4u <= fsz) {
+            float eps = 0.0f; memcpy(&eps, buf + pos, 4);
+            if (eps > 0.0f) cfg.layer_norm_eps = eps;
+        }
+        if (mm_skip_val(buf, fsz, &pos, vt) != 0) { free(buf); return 1; }
+    }
+
+    MmTensorEntry *ents = (MmTensorEntry *)calloc((size_t)n_tensors, sizeof(MmTensorEntry));
+    if (!ents) { free(buf); return 1; }
+    for (uint64_t t = 0; t < n_tensors; t++) {
+        if (pos + 12u > fsz) { free(ents); free(buf); return 1; }
+        uint64_t nlen = mm_rd_u64(buf + pos); pos += 8u;
+        if (nlen > fsz - pos) { free(ents); free(buf); return 1; }
+        size_t cp = nlen < sizeof(ents[t].name) - 1 ? (size_t)nlen : sizeof(ents[t].name) - 1;
+        memcpy(ents[t].name, buf + pos, cp); ents[t].name[cp] = '\0';
+        pos += (size_t)nlen;
+        if (pos + 4u > fsz) { free(ents); free(buf); return 1; }
+        uint32_t nd = mm_rd_u32(buf + pos); pos += 4u;
+        if (nd == 0 || nd > 5 || pos + (size_t)nd * 8u + 12u > fsz) { free(ents); free(buf); return 1; }
+        uint64_t elems = 1;
+        for (uint32_t d_i = 0; d_i < nd; d_i++) {
+            elems *= mm_rd_u64(buf + pos); pos += 8u;
+        }
+        ents[t].type   = mm_rd_u32(buf + pos); pos += 4u;
+        ents[t].offset = mm_rd_u64(buf + pos); pos += 8u;
+        ents[t].elems  = elems;
+    }
+
+    size_t data_off = (pos + align - 1u) & ~(align - 1u);
+    if (data_off > fsz) { free(ents); free(buf); return 1; }
+    const uint8_t *data_base = buf + data_off;
+    size_t data_avail = fsz - data_off;
+
+    if (ink_vision_init_empty(&cfg, enc, err, err_cap) != 0) {
+        free(ents); free(buf);
+        return 1;
+    }
+    size_t d      = (size_t)cfg.hidden_size;
+    size_t ff     = (size_t)cfg.intermediate_size;
+    size_t pdim   = (size_t)cfg.native_patch_size * (size_t)cfg.native_patch_size * 3u;
+    size_t pgrid  = (size_t)cfg.posemb_grid_size * (size_t)cfg.posemb_grid_size;
+    size_t mdim   = (size_t)cfg.adapter_merge_size * (size_t)cfg.adapter_merge_size * d;
+    size_t proj_h = (size_t)cfg.projection_hidden_dim;
+    size_t text_d = (size_t)cfg.text_hidden_size;
+
+    if (mm_load_req(data_base, data_avail, ents, (size_t)n_tensors, "v.patch_embd.weight", enc->patch_w, d * pdim) != 0 ||
+        mm_load_req(data_base, data_avail, ents, (size_t)n_tensors, "v.position_embd.weight", enc->pos_embd, pgrid * d) != 0 ||
+        mm_load_req(data_base, data_avail, ents, (size_t)n_tensors, "mm.1.weight", enc->proj_fc1_w, proj_h * mdim) != 0 ||
+        mm_load_req(data_base, data_avail, ents, (size_t)n_tensors, "mm.2.weight", enc->proj_fc2_w, text_d * proj_h) != 0) {
+        if (err && err_cap) snprintf(err, err_cap, "missing required mmproj tensors in %s", gguf_path);
+        ink_vision_free(enc); free(ents); free(buf);
+        return 1;
+    }
+    if (mm_load_req(data_base, data_avail, ents, (size_t)n_tensors, "v.class_embd", enc->cls_embd, d) == 0) {
+        enc->has_cls_token = 1;
+        (void)mm_load_req(data_base, data_avail, ents, (size_t)n_tensors, "v.class_position_embd.weight", enc->cls_pos_embd, d);
+    }
+    if (mm_load_req(data_base, data_avail, ents, (size_t)n_tensors, "v.pre_ln.weight", enc->pre_ln_w, d) == 0 &&
+        mm_load_req(data_base, data_avail, ents, (size_t)n_tensors, "v.pre_ln.bias", enc->pre_ln_b, d) == 0) {
+        enc->has_pre_ln  = 1;
+        enc->has_post_ln = 0;
+    }
+    (void)mm_load_req(data_base, data_avail, ents, (size_t)n_tensors, "v.patch_embd.bias", enc->patch_b, d);
+    (void)mm_load_req(data_base, data_avail, ents, (size_t)n_tensors, "mm.1.bias", enc->proj_fc1_b, proj_h);
+    (void)mm_load_req(data_base, data_avail, ents, (size_t)n_tensors, "mm.2.bias", enc->proj_fc2_b, text_d);
+
+    for (int l = 0; l < cfg.num_hidden_layers; l++) {
+        InkVisionLayer *L = &enc->layers[l];
+        char nm[96];
+        #define MM_REQ(fmt, dst, cnt) do { \
+            snprintf(nm, sizeof nm, fmt, l); \
+            if (mm_load_req(data_base, data_avail, ents, (size_t)n_tensors, nm, (dst), (cnt)) != 0) { \
+                if (err && err_cap) snprintf(err, err_cap, "missing mmproj tensor %s", nm); \
+                ink_vision_free(enc); free(ents); free(buf); return 1; \
+            } \
+        } while (0)
+        MM_REQ("v.blk.%d.ln1.weight",      L->ln1_w, d);
+        MM_REQ("v.blk.%d.ln1.bias",        L->ln1_b, d);
+        MM_REQ("v.blk.%d.attn_q.weight",   L->qkv_w + 0u * d * d, d * d);
+        MM_REQ("v.blk.%d.attn_q.bias",     L->qkv_b + 0u * d,     d);
+        MM_REQ("v.blk.%d.attn_k.weight",   L->qkv_w + 1u * d * d, d * d);
+        MM_REQ("v.blk.%d.attn_k.bias",     L->qkv_b + 1u * d,     d);
+        MM_REQ("v.blk.%d.attn_v.weight",   L->qkv_w + 2u * d * d, d * d);
+        MM_REQ("v.blk.%d.attn_v.bias",     L->qkv_b + 2u * d,     d);
+        MM_REQ("v.blk.%d.attn_out.weight", L->out_w, d * d);
+        MM_REQ("v.blk.%d.attn_out.bias",   L->out_b, d);
+        MM_REQ("v.blk.%d.ln2.weight",      L->ln2_w, d);
+        MM_REQ("v.blk.%d.ln2.bias",        L->ln2_b, d);
+        MM_REQ("v.blk.%d.ffn_up.weight",   L->fc1_w, ff * d);
+        MM_REQ("v.blk.%d.ffn_up.bias",     L->fc1_b, ff);
+        MM_REQ("v.blk.%d.ffn_down.weight", L->fc2_w, d * ff);
+        MM_REQ("v.blk.%d.ffn_down.bias",   L->fc2_b, d);
+        #undef MM_REQ
+        snprintf(nm, sizeof nm, "v.blk.%d.ls1.weight", l);
+        (void)mm_load_req(data_base, data_avail, ents, (size_t)n_tensors, nm, L->ls1_gamma, d);
+        snprintf(nm, sizeof nm, "v.blk.%d.ls2.weight", l);
+        (void)mm_load_req(data_base, data_avail, ents, (size_t)n_tensors, nm, L->ls2_gamma, d);
+    }
+
+    free(ents);
+    free(buf);
     return 0;
 }
 
@@ -313,18 +697,24 @@ void ink_vision_free(InkVisionEncoder *enc) {
             free(enc->layers[l].qkv_b);
             free(enc->layers[l].out_w);
             free(enc->layers[l].out_b);
+            free(enc->layers[l].ls1_gamma);
             free(enc->layers[l].ln2_w);
             free(enc->layers[l].ln2_b);
             free(enc->layers[l].fc1_w);
             free(enc->layers[l].fc1_b);
             free(enc->layers[l].fc2_w);
             free(enc->layers[l].fc2_b);
+            free(enc->layers[l].ls2_gamma);
         }
         free(enc->layers);
     }
+    free(enc->cls_embd);
+    free(enc->cls_pos_embd);
     free(enc->patch_w);
     free(enc->patch_b);
     free(enc->pos_embd);
+    free(enc->pre_ln_w);
+    free(enc->pre_ln_b);
     free(enc->post_ln_w);
     free(enc->post_ln_b);
     free(enc->proj_fc1_w);
@@ -423,6 +813,39 @@ static inline float vit_gelu(float x) {
     return (float)(0.5 * (double)x * (1.0 + erf((double)x * 0.7071067811865475244)));
 }
 
+static void vit_apply_rope_2d_qk(float *qkv, int n_seq, int d, int n_head,
+                                 const int *pos_w, const int *pos_h) {
+    int hd = d / n_head;
+    int half = hd / 2;
+    if (half < 2 || (half & 1) != 0) return;
+    int pairs = half / 2;
+    for (int ti = 0; ti < n_seq; ti++) {
+        float pw = (float)pos_w[ti];
+        float ph = (float)pos_h[ti];
+        if (pw == 0.0f && ph == 0.0f) continue;
+        for (int qk = 0; qk < 2; qk++) {
+            float *vec_all = qkv + (size_t)ti * (size_t)(3 * d) + (size_t)(qk * d);
+            for (int h = 0; h < n_head; h++) {
+                float *vh = vec_all + (size_t)(h * hd);
+                for (int i = 0; i < pairs; i++) {
+                    float inv_freq = powf(10000.0f, -2.0f * (float)i / (float)half);
+                    float ang_w = pw * inv_freq;
+                    float cw = cosf(ang_w), sw = sinf(ang_w);
+                    float x0 = vh[2 * i], x1 = vh[2 * i + 1];
+                    vh[2 * i]     = x0 * cw - x1 * sw;
+                    vh[2 * i + 1] = x0 * sw + x1 * cw;
+
+                    float ang_h = ph * inv_freq;
+                    float ch = cosf(ang_h), sh = sinf(ang_h);
+                    float y0 = vh[half + 2 * i], y1 = vh[half + 2 * i + 1];
+                    vh[half + 2 * i]     = y0 * ch - y1 * sh;
+                    vh[half + 2 * i + 1] = y0 * sh + y1 * ch;
+                }
+            }
+        }
+    }
+}
+
 /* ---- End-to-End Inkling Vision Forward ---- */
 
 int ink_vision_encode_rgb(const InkVisionEncoder *enc,
@@ -450,6 +873,8 @@ int ink_vision_encode_rgb(const InkVisionEncoder *enc,
     int gh = dst_h / c->native_patch_size;
     int gw = dst_w / c->native_patch_size;
     int n_patch = gh * gw;
+    int cls_off = enc->has_cls_token ? 1 : 0;
+    int n_seq = n_patch + cls_off;
     int merge = c->adapter_merge_size;
     int mh = gh / merge;
     int mw = gw / merge;
@@ -465,25 +890,34 @@ int ink_vision_encode_rgb(const InkVisionEncoder *enc,
 
     float *img_f32    = (float *)malloc((size_t)dst_h * (size_t)dst_w * 3u * sizeof(float));
     float *patches    = (float *)malloc((size_t)n_patch * (size_t)pdim * sizeof(float));
-    float *x          = (float *)malloc((size_t)n_patch * (size_t)d * sizeof(float));
+    float *x          = (float *)malloc((size_t)n_seq * (size_t)d * sizeof(float));
     float *pos        = (float *)malloc((size_t)n_patch * (size_t)d * sizeof(float));
-    float *norm       = (float *)malloc((size_t)n_patch * (size_t)d * sizeof(float));
-    float *qkv        = (float *)malloc((size_t)n_patch * 3u * (size_t)d * sizeof(float));
-    float *attn_out   = (float *)malloc((size_t)n_patch * (size_t)d * sizeof(float));
-    float *proj_out   = (float *)malloc((size_t)n_patch * (size_t)d * sizeof(float));
-    float *mlp_hid    = (float *)malloc((size_t)n_patch * (size_t)ff * sizeof(float));
-    float *scores     = (float *)malloc((size_t)n_patch * sizeof(float));
+    float *norm       = (float *)malloc((size_t)n_seq * (size_t)d * sizeof(float));
+    float *qkv        = (float *)malloc((size_t)n_seq * 3u * (size_t)d * sizeof(float));
+    float *attn_out   = (float *)malloc((size_t)n_seq * (size_t)d * sizeof(float));
+    float *proj_out   = (float *)malloc((size_t)n_seq * (size_t)d * sizeof(float));
+    float *mlp_hid    = (float *)malloc((size_t)n_seq * (size_t)ff * sizeof(float));
+    float *scores     = (float *)malloc((size_t)n_seq * sizeof(float));
     float *merged     = (float *)malloc((size_t)n_merged * (size_t)mdim * sizeof(float));
     float *proj_mid   = (float *)malloc((size_t)n_merged * (size_t)proj_h * sizeof(float));
     float *result     = (float *)malloc((size_t)n_merged * (size_t)text_d * sizeof(float));
+    int   *rope_pw    = (int *)calloc((size_t)n_seq, sizeof(int));
+    int   *rope_ph    = (int *)calloc((size_t)n_seq, sizeof(int));
 
     if (!img_f32 || !patches || !x || !pos || !norm || !qkv || !attn_out || !proj_out ||
-        !mlp_hid || !scores || !merged || !proj_mid || !result) {
+        !mlp_hid || !scores || !merged || !proj_mid || !result || !rope_pw || !rope_ph) {
         free(img_f32); free(patches); free(x); free(pos); free(norm); free(qkv);
         free(attn_out); free(proj_out); free(mlp_hid); free(scores);
-        free(merged); free(proj_mid); free(result);
+        free(merged); free(proj_mid); free(result); free(rope_pw); free(rope_ph);
         if (err && err_cap) snprintf(err, err_cap, "oom in ink_vision_encode_rgb");
         return 1;
+    }
+    for (int py = 0; py < gh; py++) {
+        for (int px = 0; px < gw; px++) {
+            int idx = cls_off + py * gw + px;
+            rope_pw[idx] = px + 1;
+            rope_ph[idx] = py + 1;
+        }
     }
 
     int rc = 1;
@@ -496,25 +930,37 @@ int ink_vision_encode_rgb(const InkVisionEncoder *enc,
         goto cleanup;
     }
 
-    /* 1. Patch embedding + 2D interpolated positional embedding */
-    vit_linear(patches, enc->patch_w, enc->patch_b, n_patch, pdim, d, x);
-    for (size_t i = 0; i < (size_t)n_patch * (size_t)d; i++) x[i] += pos[i];
+    /* 1. Optional CLS token + Patch embedding + 2D interpolated positional embedding + ln_pre */
+    if (cls_off) {
+        for (int i = 0; i < d; i++) x[i] = enc->cls_embd[i] + enc->cls_pos_embd[i];
+    }
+    vit_linear(patches, enc->patch_w, enc->patch_b, n_patch, pdim, d, x + (size_t)cls_off * (size_t)d);
+    for (size_t i = 0; i < (size_t)n_patch * (size_t)d; i++) {
+        x[(size_t)cls_off * (size_t)d + i] += pos[i];
+    }
+    if (enc->has_pre_ln) {
+        vit_layernorm(x, enc->pre_ln_w, enc->pre_ln_b, n_seq, d, c->layer_norm_eps, norm);
+        memcpy(x, norm, (size_t)n_seq * (size_t)d * sizeof(float));
+    }
 
     /* 2. ViT transformer blocks (23 layers in full Inkling 2 Mini) */
     float attn_scale = 1.0f / sqrtf((float)hd);
     for (int l = 0; l < c->num_hidden_layers; l++) {
         const InkVisionLayer *L = &enc->layers[l];
 
-        /* Pre-LN + Multi-Head Self-Attention */
-        vit_layernorm(x, L->ln1_w, L->ln1_b, n_patch, d, c->layer_norm_eps, norm);
-        vit_linear(norm, L->qkv_w, L->qkv_b, n_patch, d, 3 * d, qkv);
+        /* Pre-LN + Multi-Head Self-Attention + 2D RoPE + LayerScale 1 */
+        vit_layernorm(x, L->ln1_w, L->ln1_b, n_seq, d, c->layer_norm_eps, norm);
+        vit_linear(norm, L->qkv_w, L->qkv_b, n_seq, d, 3 * d, qkv);
+        if (enc->has_cls_token) {
+            vit_apply_rope_2d_qk(qkv, n_seq, d, n_head, rope_pw, rope_ph);
+        }
 
         for (int h = 0; h < n_head; h++) {
             int hoff = h * hd;
-            for (int qi = 0; qi < n_patch; qi++) {
+            for (int qi = 0; qi < n_seq; qi++) {
                 const float *qv = qkv + (size_t)qi * (size_t)(3 * d) + (size_t)hoff;
                 float mx = -1e30f;
-                for (int ki = 0; ki < n_patch; ki++) {
+                for (int ki = 0; ki < n_seq; ki++) {
                     const float *kv = qkv + (size_t)ki * (size_t)(3 * d) + (size_t)(d + hoff);
                     double dot = 0.0;
                     for (int j = 0; j < hd; j++) dot += (double)qv[j] * (double)kv[j];
@@ -523,35 +969,47 @@ int ink_vision_encode_rgb(const InkVisionEncoder *enc,
                     if (sc > mx) mx = sc;
                 }
                 double sum = 0.0;
-                for (int ki = 0; ki < n_patch; ki++) {
+                for (int ki = 0; ki < n_seq; ki++) {
                     scores[ki] = expf(scores[ki] - mx);
                     sum += (double)scores[ki];
                 }
                 float inv_sum = (sum > 0.0) ? (float)(1.0 / sum) : 0.0f;
-                for (int ki = 0; ki < n_patch; ki++) scores[ki] *= inv_sum;
+                for (int ki = 0; ki < n_seq; ki++) scores[ki] *= inv_sum;
 
                 float *ao = attn_out + (size_t)qi * (size_t)d + (size_t)hoff;
                 for (int j = 0; j < hd; j++) ao[j] = 0.0f;
-                for (int ki = 0; ki < n_patch; ki++) {
+                for (int ki = 0; ki < n_seq; ki++) {
                     float w = scores[ki];
                     const float *vv = qkv + (size_t)ki * (size_t)(3 * d) + (size_t)(2 * d + hoff);
                     for (int j = 0; j < hd; j++) ao[j] += w * vv[j];
                 }
             }
         }
-        vit_linear(attn_out, L->out_w, L->out_b, n_patch, d, d, proj_out);
-        for (size_t i = 0; i < (size_t)n_patch * (size_t)d; i++) x[i] += proj_out[i];
+        vit_linear(attn_out, L->out_w, L->out_b, n_seq, d, d, proj_out);
+        for (int ti = 0; ti < n_seq; ti++) {
+            for (int i = 0; i < d; i++) {
+                x[(size_t)ti * (size_t)d + (size_t)i] += proj_out[(size_t)ti * (size_t)d + (size_t)i] * L->ls1_gamma[i];
+            }
+        }
 
-        /* Pre-LN + GELU MLP */
-        vit_layernorm(x, L->ln2_w, L->ln2_b, n_patch, d, c->layer_norm_eps, norm);
-        vit_linear(norm, L->fc1_w, L->fc1_b, n_patch, d, ff, mlp_hid);
-        for (size_t i = 0; i < (size_t)n_patch * (size_t)ff; i++) mlp_hid[i] = vit_gelu(mlp_hid[i]);
-        vit_linear(mlp_hid, L->fc2_w, L->fc2_b, n_patch, ff, d, proj_out);
-        for (size_t i = 0; i < (size_t)n_patch * (size_t)d; i++) x[i] += proj_out[i];
+        /* Pre-LN + GELU MLP + LayerScale 2 */
+        vit_layernorm(x, L->ln2_w, L->ln2_b, n_seq, d, c->layer_norm_eps, norm);
+        vit_linear(norm, L->fc1_w, L->fc1_b, n_seq, d, ff, mlp_hid);
+        for (size_t i = 0; i < (size_t)n_seq * (size_t)ff; i++) mlp_hid[i] = vit_gelu(mlp_hid[i]);
+        vit_linear(mlp_hid, L->fc2_w, L->fc2_b, n_seq, ff, d, proj_out);
+        for (int ti = 0; ti < n_seq; ti++) {
+            for (int i = 0; i < d; i++) {
+                x[(size_t)ti * (size_t)d + (size_t)i] += proj_out[(size_t)ti * (size_t)d + (size_t)i] * L->ls2_gamma[i];
+            }
+        }
     }
 
-    /* 3. Post LayerNorm */
-    vit_layernorm(x, enc->post_ln_w, enc->post_ln_b, n_patch, d, c->layer_norm_eps, norm);
+    /* 3. Optional Post LayerNorm (skip CLS token 0 when merging spatial patches) */
+    const float *spatial_feats = x + (size_t)cls_off * (size_t)d;
+    if (enc->has_post_ln) {
+        vit_layernorm(spatial_feats, enc->post_ln_w, enc->post_ln_b, n_patch, d, c->layer_norm_eps, norm);
+        spatial_feats = norm;
+    }
 
     /* 4. 2x2 Spatial Token Merger: [mh, mw, merge, merge, d] -> [mh * mw, merge*merge*d] */
     for (int my = 0; my < mh; my++) {
@@ -562,7 +1020,7 @@ int ink_vision_encode_rgb(const InkVisionEncoder *enc,
                 for (int sx = 0; sx < merge; sx++) {
                     int gy = my * merge + sy;
                     int gx = mx * merge + sx;
-                    const float *src = norm + ((size_t)gy * (size_t)gw + (size_t)gx) * (size_t)d;
+                    const float *src = spatial_feats + ((size_t)gy * (size_t)gw + (size_t)gx) * (size_t)d;
                     memcpy(dst + off, src, (size_t)d * sizeof(float));
                     off += (size_t)d;
                 }
@@ -583,7 +1041,7 @@ int ink_vision_encode_rgb(const InkVisionEncoder *enc,
 cleanup:
     free(img_f32); free(patches); free(x); free(pos); free(norm); free(qkv);
     free(attn_out); free(proj_out); free(mlp_hid); free(scores);
-    free(merged); free(proj_mid); free(result);
+    free(merged); free(proj_mid); free(result); free(rope_pw); free(rope_ph);
     return rc;
 }
 
@@ -948,6 +1406,8 @@ static void vit_encode_single_tile(const InkVisionEncoder *enc,
     const InkVisionConfig *c = &enc->cfg;
     int merge = c->adapter_merge_size;
     int n_tp = merge * merge;
+    int cls_off = enc->has_cls_token ? 1 : 0;
+    int n_seq = n_tp + cls_off;
     int d = c->hidden_size;
     int ff = c->intermediate_size;
     int n_head = c->num_attention_heads;
@@ -957,21 +1417,30 @@ static void vit_encode_single_tile(const InkVisionEncoder *enc,
     int proj_h = c->projection_hidden_dim;
     int text_d = c->text_hidden_size;
 
-    vit_linear(tile_patches, enc->patch_w, enc->patch_b, n_tp, pdim, d, x);
-    for (size_t i = 0; i < (size_t)n_tp * (size_t)d; i++) x[i] += tile_pos[i];
+    if (cls_off) {
+        for (int i = 0; i < d; i++) x[i] = enc->cls_embd[i] + enc->cls_pos_embd[i];
+    }
+    vit_linear(tile_patches, enc->patch_w, enc->patch_b, n_tp, pdim, d, x + (size_t)cls_off * (size_t)d);
+    for (size_t i = 0; i < (size_t)n_tp * (size_t)d; i++) {
+        x[(size_t)cls_off * (size_t)d + i] += tile_pos[i];
+    }
+    if (enc->has_pre_ln) {
+        vit_layernorm(x, enc->pre_ln_w, enc->pre_ln_b, n_seq, d, c->layer_norm_eps, norm);
+        memcpy(x, norm, (size_t)n_seq * (size_t)d * sizeof(float));
+    }
 
     float attn_scale = 1.0f / sqrtf((float)hd);
     for (int l = 0; l < c->num_hidden_layers; l++) {
         const InkVisionLayer *L = &enc->layers[l];
-        vit_layernorm(x, L->ln1_w, L->ln1_b, n_tp, d, c->layer_norm_eps, norm);
-        vit_linear(norm, L->qkv_w, L->qkv_b, n_tp, d, 3 * d, qkv);
+        vit_layernorm(x, L->ln1_w, L->ln1_b, n_seq, d, c->layer_norm_eps, norm);
+        vit_linear(norm, L->qkv_w, L->qkv_b, n_seq, d, 3 * d, qkv);
 
         for (int h = 0; h < n_head; h++) {
             int hoff = h * hd;
-            for (int qi = 0; qi < n_tp; qi++) {
+            for (int qi = 0; qi < n_seq; qi++) {
                 const float *qv = qkv + (size_t)qi * (size_t)(3 * d) + (size_t)hoff;
                 float mx = -1e30f;
-                for (int ki = 0; ki < n_tp; ki++) {
+                for (int ki = 0; ki < n_seq; ki++) {
                     const float *kv = qkv + (size_t)ki * (size_t)(3 * d) + (size_t)(d + hoff);
                     double dot = 0.0;
                     for (int j = 0; j < hd; j++) dot += (double)qv[j] * (double)kv[j];
@@ -980,34 +1449,46 @@ static void vit_encode_single_tile(const InkVisionEncoder *enc,
                     if (sc > mx) mx = sc;
                 }
                 double sum = 0.0;
-                for (int ki = 0; ki < n_tp; ki++) {
+                for (int ki = 0; ki < n_seq; ki++) {
                     scores[ki] = expf(scores[ki] - mx);
                     sum += (double)scores[ki];
                 }
                 float inv_sum = (sum > 0.0) ? (float)(1.0 / sum) : 0.0f;
-                for (int ki = 0; ki < n_tp; ki++) scores[ki] *= inv_sum;
+                for (int ki = 0; ki < n_seq; ki++) scores[ki] *= inv_sum;
 
                 float *ao = attn_out + (size_t)qi * (size_t)d + (size_t)hoff;
                 for (int j = 0; j < hd; j++) ao[j] = 0.0f;
-                for (int ki = 0; ki < n_tp; ki++) {
+                for (int ki = 0; ki < n_seq; ki++) {
                     float w = scores[ki];
                     const float *vv = qkv + (size_t)ki * (size_t)(3 * d) + (size_t)(2 * d + hoff);
                     for (int j = 0; j < hd; j++) ao[j] += w * vv[j];
                 }
             }
         }
-        vit_linear(attn_out, L->out_w, L->out_b, n_tp, d, d, proj_out);
-        for (size_t i = 0; i < (size_t)n_tp * (size_t)d; i++) x[i] += proj_out[i];
+        vit_linear(attn_out, L->out_w, L->out_b, n_seq, d, d, proj_out);
+        for (int ti = 0; ti < n_seq; ti++) {
+            for (int i = 0; i < d; i++) {
+                x[(size_t)ti * (size_t)d + (size_t)i] += proj_out[(size_t)ti * (size_t)d + (size_t)i] * L->ls1_gamma[i];
+            }
+        }
 
-        vit_layernorm(x, L->ln2_w, L->ln2_b, n_tp, d, c->layer_norm_eps, norm);
-        vit_linear(norm, L->fc1_w, L->fc1_b, n_tp, d, ff, mlp_hid);
-        for (size_t i = 0; i < (size_t)n_tp * (size_t)ff; i++) mlp_hid[i] = vit_gelu(mlp_hid[i]);
-        vit_linear(mlp_hid, L->fc2_w, L->fc2_b, n_tp, ff, d, proj_out);
-        for (size_t i = 0; i < (size_t)n_tp * (size_t)d; i++) x[i] += proj_out[i];
+        vit_layernorm(x, L->ln2_w, L->ln2_b, n_seq, d, c->layer_norm_eps, norm);
+        vit_linear(norm, L->fc1_w, L->fc1_b, n_seq, d, ff, mlp_hid);
+        for (size_t i = 0; i < (size_t)n_seq * (size_t)ff; i++) mlp_hid[i] = vit_gelu(mlp_hid[i]);
+        vit_linear(mlp_hid, L->fc2_w, L->fc2_b, n_seq, ff, d, proj_out);
+        for (int ti = 0; ti < n_seq; ti++) {
+            for (int i = 0; i < d; i++) {
+                x[(size_t)ti * (size_t)d + (size_t)i] += proj_out[(size_t)ti * (size_t)d + (size_t)i] * L->ls2_gamma[i];
+            }
+        }
     }
 
-    vit_layernorm(x, enc->post_ln_w, enc->post_ln_b, n_tp, d, c->layer_norm_eps, norm);
-    memcpy(merged_buf, norm, (size_t)mdim * sizeof(float));
+    const float *spatial = x + (size_t)cls_off * (size_t)d;
+    if (enc->has_post_ln) {
+        vit_layernorm(spatial, enc->post_ln_w, enc->post_ln_b, n_tp, d, c->layer_norm_eps, norm);
+        spatial = norm;
+    }
+    memcpy(merged_buf, spatial, (size_t)mdim * sizeof(float));
     vit_linear(merged_buf, enc->proj_fc1_w, enc->proj_fc1_b, 1, mdim, proj_h, proj_mid);
     for (int i = 0; i < proj_h; i++) proj_mid[i] = vit_gelu(proj_mid[i]);
     vit_linear(proj_mid, enc->proj_fc2_w, enc->proj_fc2_b, 1, proj_h, text_d, out_tile_embd);
@@ -1053,6 +1534,7 @@ int ink_vision_encode_rgb_cached(const InkVisionEncoder *enc,
     int mw = gw / merge;
     int n_merged = mh * mw;
     int n_tp = merge * merge;
+    int n_seq_tile = n_tp + (enc->has_cls_token ? 1 : 0);
     int d = c->hidden_size;
     int ff = c->intermediate_size;
     int pdim = c->native_patch_size * c->native_patch_size * 3;
@@ -1065,13 +1547,13 @@ int ink_vision_encode_rgb_cached(const InkVisionEncoder *enc,
     float *pos         = (float *)malloc((size_t)n_patch * (size_t)d * sizeof(float));
     float *tile_patch  = (float *)malloc((size_t)n_tp * (size_t)pdim * sizeof(float));
     float *tile_pos    = (float *)malloc((size_t)n_tp * (size_t)d * sizeof(float));
-    float *x           = (float *)malloc((size_t)n_tp * (size_t)d * sizeof(float));
-    float *norm        = (float *)malloc((size_t)n_tp * (size_t)d * sizeof(float));
-    float *qkv         = (float *)malloc((size_t)n_tp * 3u * (size_t)d * sizeof(float));
-    float *attn_out    = (float *)malloc((size_t)n_tp * (size_t)d * sizeof(float));
-    float *proj_out    = (float *)malloc((size_t)n_tp * (size_t)d * sizeof(float));
-    float *mlp_hid     = (float *)malloc((size_t)n_tp * (size_t)ff * sizeof(float));
-    float *scores      = (float *)malloc((size_t)n_tp * sizeof(float));
+    float *x           = (float *)malloc((size_t)n_seq_tile * (size_t)d * sizeof(float));
+    float *norm        = (float *)malloc((size_t)n_seq_tile * (size_t)d * sizeof(float));
+    float *qkv         = (float *)malloc((size_t)n_seq_tile * 3u * (size_t)d * sizeof(float));
+    float *attn_out    = (float *)malloc((size_t)n_seq_tile * (size_t)d * sizeof(float));
+    float *proj_out    = (float *)malloc((size_t)n_seq_tile * (size_t)d * sizeof(float));
+    float *mlp_hid     = (float *)malloc((size_t)n_seq_tile * (size_t)ff * sizeof(float));
+    float *scores      = (float *)malloc((size_t)n_seq_tile * sizeof(float));
     float *merged_buf  = (float *)malloc((size_t)mdim * sizeof(float));
     float *proj_mid    = (float *)malloc((size_t)proj_h * sizeof(float));
     float *result      = (float *)malloc((size_t)n_merged * (size_t)text_d * sizeof(float));
@@ -1098,55 +1580,102 @@ int ink_vision_encode_rgb_cached(const InkVisionEncoder *enc,
     int use_cache = (cache != NULL && cache_prompt != 0);
     int hit_tiles = 0;
     int dirty_tiles = 0;
+    uint8_t *tile_keys = (uint8_t *)calloc((size_t)n_merged, 32u);
+    uint8_t *tile_is_hit = (uint8_t *)calloc((size_t)n_merged, 1u);
+    if (!tile_keys || !tile_is_hit) {
+        free(tile_keys); free(tile_is_hit);
+        goto cleanup;
+    }
 
-    for (int my = 0; my < mh; my++) {
-        for (int mx = 0; mx < mw; mx++) {
-            int tile_idx = my * mw + mx;
-            float *dst_embd = result + (size_t)tile_idx * (size_t)text_d;
-
-            /* Gather 2x2 block of native 20x20 patches */
-            int tp = 0;
-            for (int sy = 0; sy < merge; sy++) {
-                for (int sx = 0; sx < merge; sx++) {
-                    int gy = my * merge + sy;
-                    int gx = mx * merge + sx;
-                    int p_idx = gy * gw + gx;
-                    memcpy(tile_patch + (size_t)tp * (size_t)pdim,
-                           patches + (size_t)p_idx * (size_t)pdim,
-                           (size_t)pdim * sizeof(float));
-                    memcpy(tile_pos + (size_t)tp * (size_t)d,
-                           pos + (size_t)p_idx * (size_t)d,
-                           (size_t)d * sizeof(float));
-                    tp++;
+    if (use_cache) {
+        for (int my = 0; my < mh; my++) {
+            for (int mx = 0; mx < mw; mx++) {
+                int tile_idx = my * mw + mx;
+                int tp = 0;
+                for (int sy = 0; sy < merge; sy++) {
+                    for (int sx = 0; sx < merge; sx++) {
+                        int p_idx = (my * merge + sy) * gw + (mx * merge + sx);
+                        memcpy(tile_patch + (size_t)tp * (size_t)pdim,
+                               patches + (size_t)p_idx * (size_t)pdim,
+                               (size_t)pdim * sizeof(float));
+                        tp++;
+                    }
                 }
-            }
-
-            uint8_t tile_key[32];
-            if (use_cache) {
+                uint8_t *tkey = tile_keys + (size_t)tile_idx * 32u;
                 if (ink_vision_compute_tile_key(tenant_salt, salt_len,
                                                 tile_patch, (size_t)n_tp * (size_t)pdim * sizeof(float),
-                                                my, mx, mh, mw, tile_key) == 0) {
-                    const float *cached = tile_cache_lookup(cache, tile_key, text_d, now_ms);
+                                                my, mx, mh, mw, tkey) == 0) {
+                    const float *cached = tile_cache_lookup(cache, tkey, text_d, now_ms);
                     if (cached) {
-                        memcpy(dst_embd, cached, (size_t)text_d * sizeof(float));
+                        memcpy(result + (size_t)tile_idx * (size_t)text_d, cached, (size_t)text_d * sizeof(float));
+                        tile_is_hit[tile_idx] = 1u;
                         hit_tiles++;
                         continue;
                     }
                 }
-            }
-
-            /* Dirty tile: run ViT layers + 2x2 merger + 2-layer GELU MLP projector only on this 2x2 block */
-            dirty_tiles++;
-            vit_encode_single_tile(enc, tile_patch, tile_pos,
-                                   x, norm, qkv, attn_out, proj_out, mlp_hid, scores,
-                                   merged_buf, proj_mid, dst_embd);
-
-            if (use_cache) {
-                (void)tile_cache_insert(cache, tile_key, dst_embd, text_d, now_ms);
-                secure_zero_mem(tile_key, sizeof tile_key);
+                dirty_tiles++;
             }
         }
+    } else {
+        dirty_tiles = n_merged;
     }
+
+    if (dirty_tiles == 0) {
+        /* 100% spatial tile cache hit — zero ViT layers run! */
+    } else if (hit_tiles > 0 && dirty_tiles * 4 <= n_merged) {
+        /* Incremental screenshot edit (>= 75% tile cache reuse): recompute only dirty 2x2 tiles */
+        for (int my = 0; my < mh; my++) {
+            for (int mx = 0; mx < mw; mx++) {
+                int tile_idx = my * mw + mx;
+                if (tile_is_hit[tile_idx]) continue;
+                float *dst_embd = result + (size_t)tile_idx * (size_t)text_d;
+                int tp = 0;
+                for (int sy = 0; sy < merge; sy++) {
+                    for (int sx = 0; sx < merge; sx++) {
+                        int p_idx = (my * merge + sy) * gw + (mx * merge + sx);
+                        memcpy(tile_patch + (size_t)tp * (size_t)pdim,
+                               patches + (size_t)p_idx * (size_t)pdim,
+                               (size_t)pdim * sizeof(float));
+                        memcpy(tile_pos + (size_t)tp * (size_t)d,
+                               pos + (size_t)p_idx * (size_t)d,
+                               (size_t)d * sizeof(float));
+                        tp++;
+                    }
+                }
+                vit_encode_single_tile(enc, tile_patch, tile_pos,
+                                       x, norm, qkv, attn_out, proj_out, mlp_hid, scores,
+                                       merged_buf, proj_mid, dst_embd);
+                if (use_cache) {
+                    (void)tile_cache_insert(cache, tile_keys + (size_t)tile_idx * 32u, dst_embd, text_d, now_ms);
+                }
+            }
+        }
+    } else {
+        /* Cold frame or major screen transition: run full-image global 2D-RoPE ViT self-attention once
+           and seed all spatial tiles into the tenant-salted LRU cache. */
+        float *full_embd = NULL;
+        int full_n = 0;
+        if (ink_vision_encode_rgb(enc, rgb, width, height, &full_embd, &full_n, err, err_cap) != 0 ||
+            full_n != n_merged) {
+            free(full_embd);
+            secure_zero_mem(tile_keys, (size_t)n_merged * 32u);
+            free(tile_keys); free(tile_is_hit);
+            goto cleanup;
+        }
+        for (int tile_idx = 0; tile_idx < n_merged; tile_idx++) {
+            if (!tile_is_hit[tile_idx]) {
+                const float *src_e = full_embd + (size_t)tile_idx * (size_t)text_d;
+                memcpy(result + (size_t)tile_idx * (size_t)text_d, src_e, (size_t)text_d * sizeof(float));
+                if (use_cache) {
+                    (void)tile_cache_insert(cache, tile_keys + (size_t)tile_idx * 32u, src_e, text_d, now_ms);
+                }
+            }
+        }
+        free(full_embd);
+    }
+    secure_zero_mem(tile_keys, (size_t)n_merged * 32u);
+    free(tile_keys);
+    free(tile_is_hit);
 
     if (out_stats) {
         out_stats->n_tiles = n_merged;
