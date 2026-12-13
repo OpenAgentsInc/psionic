@@ -2,8 +2,16 @@
    Build with -fobjc-arc -framework Metal -framework Foundation. */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <crt_externs.h>
 #include <dispatch/dispatch.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <mach/mach.h>
+#include <pthread.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include "metal-host.h"
 #include <stdarg.h>
@@ -11,6 +19,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#include "metal-guard.generated.c"
 
 static char log_text[8192];
 static void note(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vsnprintf(log_text, sizeof log_text, fmt, ap); va_end(ap); }
@@ -257,6 +267,7 @@ typedef struct {
     uint64_t gpu_addr;
     NSUInteger length;
     void *contents;
+    int pinned_m4;
 } PmBufImpl;
 
 typedef struct {
@@ -431,18 +442,232 @@ PmStatus pm_unload(PmModule module) {
     return PM_OK;
 }
 
-static PmStatus wrap_buf_impl(id<MTLBuffer> b, int ro, PmBuffer *buffer) {
+static pthread_mutex_t pm_guard_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t pm_proc_allocated_bytes = 0;
+static int64_t pm_proc_pinned_bytes = 0;
+static int64_t pm_cached_host_ram_bytes = 0;
+static int pm_heavy_master_fd = -1;
+static int pm_heavy_slot_fd = -1;
+static int pm_heavy_locked_slots = 0;
+
+static int64_t pm_env_i64(const char *name, int64_t fallback) {
+    const char *v = getenv(name);
+    if (!v || !v[0]) return fallback;
+    char *end = NULL;
+    long long parsed = strtoll(v, &end, 10);
+    if (end == v) return fallback;
+    return (int64_t)parsed;
+}
+
+static void pm_lock_dir(char *out, size_t cap) {
+    const char *d = getenv("PSIONIC_METAL_LOCK_DIR");
+    if (!d || !d[0]) d = "/tmp";
+    snprintf(out, cap, "%s", d);
+}
+
+static void pm_read_lock_holder(const char *path, char *out, size_t cap) {
+    out[0] = '\0';
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    ssize_t n = read(fd, out, cap - 1);
+    close(fd);
+    if (n <= 0) { out[0] = '\0'; return; }
+    out[n] = '\0';
+    for (ssize_t i = 0; i < n; i++) {
+        if (out[i] == '\n' || out[i] == '\r') { out[i] = '\0'; break; }
+    }
+}
+
+static void pm_write_lock_holder(int fd, int64_t req_bytes, int slots, int slot_idx) {
+    if (fd < 0) return;
+    const char *prog = "psionic-metal";
+    char ***argvp = _NSGetArgv();
+    if (argvp && *argvp && (*argvp)[0]) prog = (*argvp)[0];
+    char buf[512];
+    int len = snprintf(buf, sizeof buf, "pid=%d slots=%d slot=%d proc_mb=%lld req_mb=%lld cmd=%s\n",
+                       (int)getpid(), slots, slot_idx,
+                       (long long)(pm_proc_allocated_bytes / (1024LL * 1024LL)),
+                       (long long)(req_bytes / (1024LL * 1024LL)),
+                       prog);
+    if (len > 0) {
+        (void)ftruncate(fd, 0);
+        (void)lseek(fd, 0, SEEK_SET);
+        (void)write(fd, buf, (size_t)len);
+    }
+}
+
+static void pm_release_heavy_locks_locked(void) {
+    if (pm_heavy_slot_fd >= 0) { close(pm_heavy_slot_fd); pm_heavy_slot_fd = -1; }
+    if (pm_heavy_master_fd >= 0) { close(pm_heavy_master_fd); pm_heavy_master_fd = -1; }
+    pm_heavy_locked_slots = 0;
+}
+
+static int pm_ensure_heavy_lock_locked(int64_t req_bytes, int64_t eff_slots, char *holder, size_t holder_cap) {
+    holder[0] = '\0';
+    if (!mg_needs_heavy_lock(pm_proc_allocated_bytes, req_bytes)) return 1;
+    if (pm_heavy_master_fd >= 0 && pm_heavy_locked_slots == (int)eff_slots) return 1;
+    /* Upgrading/changing slot mode requires re-acquiring cleanly. */
+    pm_release_heavy_locks_locked();
+
+    char dir[384], master_path[448];
+    pm_lock_dir(dir, sizeof dir);
+    snprintf(master_path, sizeof master_path, "%s/psionic-metal-heavy.lock", dir);
+
+    int mfd = open(master_path, O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+    if (mfd < 0) {
+        snprintf(holder, holder_cap, "open(%s) errno=%d", master_path, errno);
+        return 0;
+    }
+    (void)fchmod(mfd, 0666);
+    int m_op = (eff_slots <= 1) ? (LOCK_EX | LOCK_NB) : (LOCK_SH | LOCK_NB);
+    if (flock(mfd, m_op) != 0) {
+        close(mfd);
+        pm_read_lock_holder(master_path, holder, holder_cap);
+        if (!holder[0]) snprintf(holder, holder_cap, "%s contended", master_path);
+        return 0;
+    }
+
+    if (eff_slots <= 1) {
+        pm_write_lock_holder(mfd, req_bytes, 1, 0);
+        pm_heavy_master_fd = mfd;
+        pm_heavy_locked_slots = 1;
+        return 1;
+    }
+
+    for (int i = 0; i < (int)eff_slots; i++) {
+        char spath[464];
+        snprintf(spath, sizeof spath, "%s/psionic-metal-heavy-slot-%d.lock", dir, i);
+        int sfd = open(spath, O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+        if (sfd < 0) continue;
+        (void)fchmod(sfd, 0666);
+        if (flock(sfd, LOCK_EX | LOCK_NB) == 0) {
+            pm_write_lock_holder(sfd, req_bytes, (int)eff_slots, i);
+            pm_heavy_master_fd = mfd;
+            pm_heavy_slot_fd = sfd;
+            pm_heavy_locked_slots = (int)eff_slots;
+            return 1;
+        }
+        if (!holder[0]) pm_read_lock_holder(spath, holder, holder_cap);
+        close(sfd);
+    }
+    close(mfd);
+    if (!holder[0]) snprintf(holder, holder_cap, "all %lld stage slots busy in %s", (long long)eff_slots, dir);
+    return 0;
+}
+
+static void pm_query_host_metrics(int64_t *out_ram, int64_t *out_wired, int64_t *out_comp, int64_t *out_disk_free) {
+    if (pm_cached_host_ram_bytes <= 0) {
+        uint64_t mem = 0;
+        size_t len = sizeof mem;
+        if (sysctlbyname("hw.memsize", &mem, &len, NULL, 0) == 0 && mem > 0) {
+            pm_cached_host_ram_bytes = (int64_t)mem;
+        }
+    }
+    *out_ram = pm_cached_host_ram_bytes;
+    *out_wired = 0;
+    *out_comp = 0;
+    mach_port_t hp = mach_host_self();
+    if (hp != MACH_PORT_NULL) {
+        vm_statistics64_data_t vms;
+        mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+        if (host_statistics64(hp, HOST_VM_INFO64, (host_info64_t)&vms, &cnt) == KERN_SUCCESS) {
+            int64_t psz = (int64_t)vm_kernel_page_size;
+            if (psz <= 0) psz = (int64_t)getpagesize();
+            *out_wired = (int64_t)vms.wire_count * psz;
+            *out_comp = (int64_t)vms.compressor_page_count * psz;
+        }
+        mach_port_deallocate(mach_task_self(), hp);
+    }
+    struct statvfs vfs;
+    if (statvfs("/System/Volumes/Data", &vfs) == 0 || statvfs("/", &vfs) == 0) {
+        *out_disk_free = (int64_t)vfs.f_bavail * (int64_t)vfs.f_frsize;
+    } else {
+        *out_disk_free = 0;
+    }
+}
+
+static PmStatus pm_check_admission_locked(size_t req_size) {
+    int64_t req = (int64_t)(req_size == 0 ? 16 : req_size);
+    int64_t ram_pct = pm_env_i64("PSIONIC_METAL_MAX_RAM_PCT", 0);
+    int64_t min_swap_gb = pm_env_i64("PSIONIC_METAL_MIN_SWAP_GB", 0);
+    int64_t min_swap_bytes = (min_swap_gb > 0) ? (min_swap_gb * 1073741824LL) : 0;
+    int64_t req_slots = pm_env_i64("PSIONIC_METAL_STAGE_SLOTS", 1);
+    int64_t eff_slots = mg_clamp_stage_slots(req_slots);
+
+    char holder[512];
+    _Bool holds_lock = pm_ensure_heavy_lock_locked(req, eff_slots, holder, sizeof holder) ? 1 : 0;
+
+    int64_t host_ram = 0, host_wired = 0, host_comp = 0, disk_free = 0;
+    pm_query_host_metrics(&host_ram, &host_wired, &host_comp, &disk_free);
+
+    int64_t verdict = mg_admit_alloc(host_ram, host_wired, host_comp, disk_free,
+                                     pm_proc_allocated_bytes, req,
+                                     ram_pct, min_swap_bytes, eff_slots, holds_lock);
+    if (verdict == 0) return PM_OK;
+
+    if (pm_proc_allocated_bytes < 4294967296LL) {
+        pm_release_heavy_locks_locked();
+    }
+    double gib = 1073741824.0;
+    if (verdict == 2) {
+        note("Metal admission refused (%0.2f GiB req, %0.2f GiB proc): heavy Metal lock busy (%s); "
+             "only 1 >=4 GiB local Metal model may run at once (or set PSIONIC_METAL_STAGE_SLOTS=2 for Mode S2 splits)",
+             (double)req / gib, (double)pm_proc_allocated_bytes / gib, holder[0] ? holder : "contended");
+    } else if (verdict == 3) {
+        int64_t req_floor = mg_clamp_min_swap_bytes(min_swap_bytes);
+        note("Metal admission refused (%0.2f GiB req): swap disk low on /System/Volumes/Data "
+             "(%0.2f GiB free < %0.2f GiB safety floor)",
+             (double)req / gib, (double)disk_free / gib, (double)req_floor / gib);
+    } else if (verdict == 4) {
+        int64_t eff_pct = mg_clamp_ram_pct(ram_pct);
+        note("Metal admission refused (%0.2f GiB req): Unified RAM watermark exceeded "
+             "(wired=%0.2f GiB + compressed=%0.2f GiB + req=%0.2f GiB > %lld%% of %0.0f GiB)",
+             (double)req / gib, (double)host_wired / gib, (double)host_comp / gib,
+             (double)req / gib, (long long)eff_pct, (double)host_ram / gib);
+    } else if (verdict == 5) {
+        int64_t eff_pct = mg_clamp_ram_pct(ram_pct);
+        double stage_cap_gib = ((double)((host_ram * eff_pct) / 100) / (double)eff_slots) / gib;
+        note("Metal admission refused (%0.2f GiB req, %0.2f GiB proc): exceeds stage share cap %0.2f GiB (slots=%lld)",
+             (double)req / gib, (double)pm_proc_allocated_bytes / gib, stage_cap_gib, (long long)eff_slots);
+    } else {
+        note("Metal admission refused (verdict=%lld, req=%zu)", (long long)verdict, req_size);
+    }
+    return PM_MEMORY;
+}
+
+static PmStatus wrap_buf_impl_locked(id<MTLBuffer> b, int ro, PmBuffer *buffer) {
     PmBufImpl *bi = (PmBufImpl *)malloc(sizeof *bi);
     if (!bi) return PM_MEMORY;
     bi->gpu_addr = b.gpuAddress;
     bi->length = b.length;
     bi->contents = b.contents;
+    bi->pinned_m4 = 0;
     if (ro) [live_ro addObject:b];
     else [live addObject:b];
     live_dirty = 1;
+    int64_t b_len = (int64_t)b.length;
 #if defined(__MAC_26_0)
-    if (@available(macOS 26.0, *)) { if (m4_enabled) { [m4_res addAllocation:b]; m4_res_dirty = 1; } }
+    if (@available(macOS 26.0, *)) {
+        if (m4_enabled) {
+            int64_t ws = (int64_t)device.recommendedMaxWorkingSetSize;
+            int64_t dev_cur = (int64_t)device.currentAllocatedSize;
+            int64_t dev_prior = (dev_cur >= b_len) ? (dev_cur - b_len) : 0;
+            if (mg_should_pin_residency(pm_proc_pinned_bytes, dev_prior, b_len, ws)) {
+                [m4_res addAllocation:b];
+                m4_res_dirty = 1;
+                bi->pinned_m4 = 1;
+                pm_proc_pinned_bytes += b_len;
+            } else {
+                /* Exceeded 60% working-set pin cap: detach persistent m4_res so Metal 3
+                   per-batch useResources keeps buffers pageable instead of wiring RAM. */
+                [m4_queue removeResidencySet:m4_res];
+                [queue removeResidencySet:m4_res];
+                m4_enabled = 0;
+            }
+        }
+    }
 #endif
+    pm_proc_allocated_bytes += b_len;
     bi->buf = (__bridge_retained void *)b;
     *buffer = bi;
     return PM_OK;
@@ -452,10 +677,23 @@ static PmStatus alloc_buffer(size_t bytes, PmBuffer *buffer, int zero) {
     @autoreleasepool {
         if (!device) return PM_ABSENT;
         if (bytes == 0) bytes = 16;
+        pthread_mutex_lock(&pm_guard_mu);
+        PmStatus adm = pm_check_admission_locked(bytes);
+        if (adm != PM_OK) {
+            pthread_mutex_unlock(&pm_guard_mu);
+            return adm;
+        }
         id<MTLBuffer> b = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-        if (!b) { note("cannot allocate %zu bytes", bytes); return PM_MEMORY; }
+        if (!b) {
+            if (pm_proc_allocated_bytes < 4294967296LL) pm_release_heavy_locks_locked();
+            pthread_mutex_unlock(&pm_guard_mu);
+            note("cannot allocate %zu bytes", bytes);
+            return PM_MEMORY;
+        }
         if (zero) memset(b.contents, 0, bytes);
-        return wrap_buf_impl(b, 0, buffer);
+        PmStatus ws = wrap_buf_impl_locked(b, 0, buffer);
+        pthread_mutex_unlock(&pm_guard_mu);
+        return ws;
     }
 }
 PmStatus pm_alloc(size_t bytes, PmBuffer *buffer) { return alloc_buffer(bytes, buffer, 1); }
@@ -464,9 +702,22 @@ PmStatus pm_wrap(void *bytes, size_t length, PmBuffer *buffer) {
         if (!device) return PM_ABSENT;
         size_t page = (size_t)getpagesize();
         if (!bytes || length == 0 || (uintptr_t)bytes % page || length % page) { note("pm_wrap needs page-aligned memory"); return PM_ARGUMENT; }
+        pthread_mutex_lock(&pm_guard_mu);
+        PmStatus adm = pm_check_admission_locked(length);
+        if (adm != PM_OK) {
+            pthread_mutex_unlock(&pm_guard_mu);
+            return adm;
+        }
         id<MTLBuffer> b = [device newBufferWithBytesNoCopy:bytes length:length options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked deallocator:nil];
-        if (!b) { note("cannot wrap %zu bytes", length); return PM_MEMORY; }
-        return wrap_buf_impl(b, 1, buffer);
+        if (!b) {
+            if (pm_proc_allocated_bytes < 4294967296LL) pm_release_heavy_locks_locked();
+            pthread_mutex_unlock(&pm_guard_mu);
+            note("cannot wrap %zu bytes", length);
+            return PM_MEMORY;
+        }
+        PmStatus ws = wrap_buf_impl_locked(b, 1, buffer);
+        pthread_mutex_unlock(&pm_guard_mu);
+        return ws;
     }
 }
 PmStatus pm_alloc_unset(size_t bytes, PmBuffer *buffer) { return alloc_buffer(bytes, buffer, 0); }
@@ -517,15 +768,30 @@ PmStatus pm_zero_buffer(PmBuffer buffer, size_t offset, size_t bytes) {
 
 PmStatus pm_free(PmBuffer buffer) {
     if (!buffer) return PM_OK;
+    pthread_mutex_lock(&pm_guard_mu);
     PmBufImpl *bi = (PmBufImpl *)buffer;
+    int64_t b_len = (int64_t)bi->length;
     id<MTLBuffer> b = (__bridge_transfer id<MTLBuffer>)bi->buf;
     [live removeObjectIdenticalTo:b];
     [live_ro removeObjectIdenticalTo:b];
     live_dirty = 1;
 #if defined(__MAC_26_0)
-    if (@available(macOS 26.0, *)) { if (m4_enabled) { [m4_res removeAllocation:b]; m4_res_dirty = 1; } }
+    if (@available(macOS 26.0, *)) {
+        if (bi->pinned_m4 && m4_res) {
+            [m4_res removeAllocation:b];
+            m4_res_dirty = 1;
+            if (pm_proc_pinned_bytes >= b_len) pm_proc_pinned_bytes -= b_len;
+            else pm_proc_pinned_bytes = 0;
+        }
+    }
 #endif
+    if (pm_proc_allocated_bytes >= b_len) pm_proc_allocated_bytes -= b_len;
+    else pm_proc_allocated_bytes = 0;
+    if (pm_proc_allocated_bytes < 4294967296LL) {
+        pm_release_heavy_locks_locked();
+    }
     free(bi);
+    pthread_mutex_unlock(&pm_guard_mu);
     return PM_OK;
 }
 

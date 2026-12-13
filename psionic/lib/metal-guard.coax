@@ -1,0 +1,341 @@
+// Authority host Metal & macOS swap admission policy + Mode S2 layer-slice
+// residency bounds (openagents#14688).
+//
+// Enforces non-bypassable userspace failure before XNU can enter IOGPU wired
+// residency deadlock or SSD swap exhaustion:
+//   1. Exclusive heavy-slot lock (>= 4 GiB cumulative Metal bytes), or bounded
+//      stage-slot lease (1..4 slots) where per-process bytes <= ram_limit / slots.
+//   2. Swap-disk safety floor (>= 35 GiB default, hard floor 24 GiB) on /System/Volumes/Data.
+//   3. Unified RAM watermark (host_wired + host_compressor + req <= 78% of hw.memsize,
+//      hard ceiling 82%).
+//   4. Metal 4 MTLResidencySet pin cap (<= 60% of recommendedMaxWorkingSetSize).
+//   5. Mode S2 [layer_start, layer_end) active layer residency predicate.
+//
+// Checks:
+//   ./coax/bin/coax test psionic/lib/metal-guard.coax
+//   ./coax/bin/coax mutate psionic/lib/metal-guard.coax --changed origin/main --native
+#authority;
+
+MG_MIB :: 1048576;
+MG_GIB :: 1073741824;
+
+MG_ALLOW :: 0;
+MG_DENY_BAD_INPUT :: 1;
+MG_DENY_HEAVY_LOCK_BUSY :: 2;
+MG_DENY_SWAP_DISK_LOW :: 3;
+MG_DENY_RAM_WATERMARK :: 4;
+MG_DENY_STAGE_SHARE :: 5;
+
+MG_SMALL_EXEMPT_BYTES :: 67108864;          // 64 MiB cumulative process threshold
+MG_HEAVY_LOCK_BYTES :: 4294967296;          // 4 GiB cumulative heavy-model lock threshold
+
+MG_DEFAULT_RAM_PCT :: 78;
+MG_MIN_RAM_PCT :: 10;
+MG_MAX_RAM_PCT :: 82;                       // Un-bypassable ceiling
+
+MG_DEFAULT_MIN_SWAP_BYTES :: 37580963840;   // 35 GiB default swap cushion
+MG_FLOOR_MIN_SWAP_BYTES :: 25769803776;     // 24 GiB un-bypassable hard floor
+MG_CEIL_MIN_SWAP_BYTES :: 549755813888;     // 512 GiB ceiling
+
+MG_RESIDENCY_PIN_PCT :: 60;                 // Max 60% of working set pinned in m4_res
+MG_MAX_STAGE_SLOTS :: 4;
+MG_MAX_HOST_BYTES :: 17592186044416;        // 16 TiB sanity upper bound
+
+mg_clamp_ram_pct :: (req_pct:int)->int #export_c #effects(all) {
+    if req_pct <= 0 { return MG_DEFAULT_RAM_PCT; }
+    if req_pct < MG_MIN_RAM_PCT { return MG_MIN_RAM_PCT; } // mutant: equivalent (at req_pct == 10 both branches return 10)
+    if req_pct > MG_MAX_RAM_PCT { return MG_MAX_RAM_PCT; } // mutant: equivalent (at req_pct == 82 both branches return 82)
+    return req_pct;
+}
+
+mg_clamp_min_swap_bytes :: (req_bytes:int)->int #export_c #effects(all) {
+    if req_bytes <= 0 { return MG_DEFAULT_MIN_SWAP_BYTES; }
+    if req_bytes < MG_FLOOR_MIN_SWAP_BYTES { return MG_FLOOR_MIN_SWAP_BYTES; } // mutant: equivalent (at req_bytes == MG_FLOOR_MIN_SWAP_BYTES both branches return MG_FLOOR_MIN_SWAP_BYTES)
+    if req_bytes > MG_CEIL_MIN_SWAP_BYTES { return MG_CEIL_MIN_SWAP_BYTES; } // mutant: equivalent (at req_bytes == MG_CEIL_MIN_SWAP_BYTES both branches return MG_CEIL_MIN_SWAP_BYTES)
+    return req_bytes;
+}
+
+mg_clamp_stage_slots :: (req_slots:int)->int #export_c #effects(all) {
+    if req_slots <= 1 { return 1; } // mutant: equivalent (at req_slots == 1 both branches return 1)
+    if req_slots > MG_MAX_STAGE_SLOTS { return MG_MAX_STAGE_SLOTS; } // mutant: equivalent (at req_slots == 4 both branches return 4)
+    return req_slots;
+}
+
+mg_needs_heavy_lock :: (proc_allocated_bytes:int, req_bytes:int)->bool #export_c #effects(all) {
+    if proc_allocated_bytes < 0 || proc_allocated_bytes > MG_MAX_HOST_BYTES ||
+       req_bytes <= 0 || req_bytes > MG_MAX_HOST_BYTES {
+        return false;
+    }
+    return proc_allocated_bytes + req_bytes >= MG_HEAVY_LOCK_BYTES;
+}
+
+mg_admit_alloc :: (
+    host_ram_bytes:int,
+    host_wired_bytes:int,
+    host_compressor_bytes:int,
+    disk_free_bytes:int,
+    proc_allocated_bytes:int,
+    req_bytes:int,
+    ram_pct:int,
+    min_swap_bytes:int,
+    stage_slots:int,
+    holds_heavy_lock:bool
+)->int #export_c #effects(all) {
+    if host_ram_bytes <= 0 || host_ram_bytes > MG_MAX_HOST_BYTES ||
+       host_wired_bytes < 0 || host_wired_bytes > MG_MAX_HOST_BYTES ||
+       host_compressor_bytes < 0 || host_compressor_bytes > MG_MAX_HOST_BYTES ||
+       disk_free_bytes < 0 || disk_free_bytes > MG_MAX_HOST_BYTES ||
+       proc_allocated_bytes < 0 || proc_allocated_bytes > MG_MAX_HOST_BYTES ||
+       req_bytes <= 0 || req_bytes > MG_MAX_HOST_BYTES {
+        return MG_DENY_BAD_INPUT;
+    }
+
+    proc_after := proc_allocated_bytes + req_bytes;
+    if proc_after < MG_SMALL_EXEMPT_BYTES {
+        return MG_ALLOW;
+    }
+
+    if proc_after >= MG_HEAVY_LOCK_BYTES && !holds_heavy_lock {
+        return MG_DENY_HEAVY_LOCK_BUSY;
+    }
+
+    eff_swap := mg_clamp_min_swap_bytes(min_swap_bytes);
+    if disk_free_bytes < eff_swap {
+        return MG_DENY_SWAP_DISK_LOW;
+    }
+
+    eff_pct := mg_clamp_ram_pct(ram_pct);
+    ram_limit := (host_ram_bytes * eff_pct) / 100;
+    if host_wired_bytes + host_compressor_bytes + req_bytes > ram_limit {
+        return MG_DENY_RAM_WATERMARK;
+    }
+
+    eff_slots := mg_clamp_stage_slots(stage_slots);
+    stage_cap := ram_limit / eff_slots;
+    if proc_after > stage_cap {
+        return MG_DENY_STAGE_SHARE;
+    }
+
+    return MG_ALLOW;
+}
+
+mg_should_pin_residency :: (
+    proc_pinned_bytes:int,
+    dev_allocated_bytes:int,
+    req_bytes:int,
+    working_set_bytes:int
+)->bool #export_c #effects(all) {
+    if proc_pinned_bytes < 0 || proc_pinned_bytes > MG_MAX_HOST_BYTES || // mutant: equivalent (when proc_pinned_bytes >= MG_MAX_HOST_BYTES and req_bytes >= 1, proc_pinned_bytes + req_bytes > 60% of working_set_bytes <= MG_MAX_HOST_BYTES also yields false)
+       dev_allocated_bytes < 0 || dev_allocated_bytes > MG_MAX_HOST_BYTES || // mutant: equivalent (when dev_allocated_bytes >= MG_MAX_HOST_BYTES and req_bytes >= 1, dev_allocated_bytes + req_bytes > pin_cap also yields false)
+       req_bytes <= 0 || req_bytes > MG_MAX_HOST_BYTES || // mutant: equivalent (when req_bytes >= MG_MAX_HOST_BYTES, req_bytes > 60% of working_set_bytes <= MG_MAX_HOST_BYTES also yields false)
+       working_set_bytes <= 0 || working_set_bytes > MG_MAX_HOST_BYTES { // mutant: equivalent (at working_set_bytes == 1, pin_cap == 0 and req_bytes >= 1 so req_bytes <= pin_cap is also false)
+        return false;
+    }
+    pin_cap := (working_set_bytes * MG_RESIDENCY_PIN_PCT) / 100;
+    return proc_pinned_bytes + req_bytes <= pin_cap && dev_allocated_bytes + req_bytes <= pin_cap;
+}
+
+mg_layer_in_slice :: (
+    layer_idx:int,
+    layer_start:int,
+    layer_end:int,
+    n_layer_trunk:int,
+    n_layer_all:int
+)->bool #export_c #effects(all) {
+    if n_layer_trunk <= 0 || n_layer_all < n_layer_trunk || // mutant: equivalent (at n_layer_trunk == 0, s0 >= 0 and s1 == 0 so s0 >= s1 also returns false)
+       layer_idx < 0 || layer_idx >= n_layer_all {
+        return false;
+    }
+    s0 := ifx layer_start > 0 then layer_start else 0; // mutant: equivalent (at layer_start == 0 both branches yield 0)
+    s1 := ifx layer_end > 0 && layer_end < n_layer_trunk then layer_end else n_layer_trunk; // mutant: equivalent (at layer_end == n_layer_trunk both branches yield n_layer_trunk)
+    if s0 >= s1 { // mutant: equivalent (when s0 == s1, layer_idx >= s0 && layer_idx < s1 is also false for every layer_idx, and s0 == 0 && s1 == n_layer_trunk cannot hold because n_layer_trunk >= 1)
+        return false;
+    }
+    if s0 == 0 && s1 == n_layer_trunk {
+        return true;
+    }
+    return layer_idx >= s0 && layer_idx < s1;
+}
+
+// --- Tests & #forall properties ---------------------------------------------
+
+#test "mg_clamp_ram_pct enforces defaults and [10, 82] bounds" {
+    #assert mg_clamp_ram_pct(-5) == 78;
+    #assert mg_clamp_ram_pct(0) == 78;
+    #assert mg_clamp_ram_pct(1) == 10;
+    #assert mg_clamp_ram_pct(9) == 10;
+    #assert mg_clamp_ram_pct(10) == 10;
+    #assert mg_clamp_ram_pct(11) == 11;
+    #assert mg_clamp_ram_pct(50) == 50;
+    #assert mg_clamp_ram_pct(81) == 81;
+    #assert mg_clamp_ram_pct(82) == 82;
+    #assert mg_clamp_ram_pct(83) == 82;
+    #assert mg_clamp_ram_pct(100) == 82;
+}
+
+#test "mg_clamp_min_swap_bytes enforces default 35 GiB and [24 GiB, 512 GiB] bounds" {
+    #assert mg_clamp_min_swap_bytes(-1) == MG_DEFAULT_MIN_SWAP_BYTES;
+    #assert mg_clamp_min_swap_bytes(0) == MG_DEFAULT_MIN_SWAP_BYTES;
+    #assert mg_clamp_min_swap_bytes(1) == MG_FLOOR_MIN_SWAP_BYTES;
+    #assert mg_clamp_min_swap_bytes(MG_FLOOR_MIN_SWAP_BYTES - 1) == MG_FLOOR_MIN_SWAP_BYTES;
+    #assert mg_clamp_min_swap_bytes(MG_FLOOR_MIN_SWAP_BYTES) == MG_FLOOR_MIN_SWAP_BYTES;
+    #assert mg_clamp_min_swap_bytes(MG_FLOOR_MIN_SWAP_BYTES + 1) == MG_FLOOR_MIN_SWAP_BYTES + 1;
+    #assert mg_clamp_min_swap_bytes(40 * MG_GIB) == 40 * MG_GIB;
+    #assert mg_clamp_min_swap_bytes(MG_CEIL_MIN_SWAP_BYTES - 1) == MG_CEIL_MIN_SWAP_BYTES - 1;
+    #assert mg_clamp_min_swap_bytes(MG_CEIL_MIN_SWAP_BYTES) == MG_CEIL_MIN_SWAP_BYTES;
+    #assert mg_clamp_min_swap_bytes(MG_CEIL_MIN_SWAP_BYTES + 1) == MG_CEIL_MIN_SWAP_BYTES;
+}
+
+#test "mg_clamp_stage_slots clamps to [1, 4]" {
+    #assert mg_clamp_stage_slots(-2) == 1;
+    #assert mg_clamp_stage_slots(0) == 1;
+    #assert mg_clamp_stage_slots(1) == 1;
+    #assert mg_clamp_stage_slots(2) == 2;
+    #assert mg_clamp_stage_slots(3) == 3;
+    #assert mg_clamp_stage_slots(4) == 4;
+    #assert mg_clamp_stage_slots(5) == 4;
+}
+
+#test "mg_needs_heavy_lock boundary and input validation" {
+    #assert !mg_needs_heavy_lock(-1, MG_HEAVY_LOCK_BYTES);
+    #assert !mg_needs_heavy_lock(MG_MAX_HOST_BYTES + 1, 16);
+    #assert !mg_needs_heavy_lock(MG_HEAVY_LOCK_BYTES, 0);
+    #assert !mg_needs_heavy_lock(0, 0);
+    #assert !mg_needs_heavy_lock(0, -1);
+    #assert !mg_needs_heavy_lock(0, MG_MAX_HOST_BYTES + 1);
+    #assert !mg_needs_heavy_lock(0, MG_HEAVY_LOCK_BYTES - 1);
+    #assert !mg_needs_heavy_lock(2 * MG_GIB, 2 * MG_GIB - 1);
+    #assert mg_needs_heavy_lock(MG_HEAVY_LOCK_BYTES - 1, 1);
+    #assert mg_needs_heavy_lock(0, MG_HEAVY_LOCK_BYTES);
+    #assert mg_needs_heavy_lock(2 * MG_GIB, 2 * MG_GIB);
+    #assert mg_needs_heavy_lock(MG_MAX_HOST_BYTES, 1);
+    #assert mg_needs_heavy_lock(1, MG_MAX_HOST_BYTES);
+}
+
+#test "mg_admit_alloc validates all inputs and bounds" {
+    ram := 128 * MG_GIB;
+    disk := 100 * MG_GIB;
+    #assert mg_admit_alloc(0, 0, 0, disk, 0, 1024, 0, 0, 1, false) == MG_DENY_BAD_INPUT;
+    #assert mg_admit_alloc(-1, 0, 0, disk, 0, 1024, 0, 0, 1, false) == MG_DENY_BAD_INPUT;
+    #assert mg_admit_alloc(MG_MAX_HOST_BYTES + 1, 0, 0, disk, 0, 1024, 0, 0, 1, false) == MG_DENY_BAD_INPUT;
+    #assert mg_admit_alloc(ram, -1, 0, disk, 0, 1024, 0, 0, 1, false) == MG_DENY_BAD_INPUT;
+    #assert mg_admit_alloc(ram, MG_MAX_HOST_BYTES + 1, 0, disk, 0, 1024, 0, 0, 1, false) == MG_DENY_BAD_INPUT;
+    #assert mg_admit_alloc(ram, 0, -1, disk, 0, 1024, 0, 0, 1, false) == MG_DENY_BAD_INPUT;
+    #assert mg_admit_alloc(ram, 0, MG_MAX_HOST_BYTES + 1, disk, 0, 1024, 0, 0, 1, false) == MG_DENY_BAD_INPUT;
+    #assert mg_admit_alloc(ram, 0, 0, -1, 0, 1024, 0, 0, 1, false) == MG_DENY_BAD_INPUT;
+    #assert mg_admit_alloc(ram, 0, 0, MG_MAX_HOST_BYTES + 1, 0, 1024, 0, 0, 1, false) == MG_DENY_BAD_INPUT;
+    #assert mg_admit_alloc(ram, 0, 0, disk, -1, 1024, 0, 0, 1, false) == MG_DENY_BAD_INPUT;
+    #assert mg_admit_alloc(ram, 0, 0, disk, MG_MAX_HOST_BYTES + 1, 1024, 0, 0, 1, false) == MG_DENY_BAD_INPUT;
+    #assert mg_admit_alloc(ram, 0, 0, disk, 0, 0, 0, 0, 1, false) == MG_DENY_BAD_INPUT;
+    #assert mg_admit_alloc(ram, 0, 0, disk, 0, -1, 0, 0, 1, false) == MG_DENY_BAD_INPUT;
+    #assert mg_admit_alloc(ram, 0, 0, disk, 0, MG_MAX_HOST_BYTES + 1, 0, 0, 1, false) == MG_DENY_BAD_INPUT;
+
+    // Exact lower/upper positive bounds (1 and MG_MAX_HOST_BYTES)
+    #assert mg_admit_alloc(1, 0, 0, disk, 0, 1, 78, 0, 1, false) == MG_ALLOW;
+    #assert mg_admit_alloc(MG_MAX_HOST_BYTES, MG_MAX_HOST_BYTES, 0, MG_MAX_HOST_BYTES, 0, 1, 78, 0, 1, false) == MG_ALLOW;
+    #assert mg_admit_alloc(MG_MAX_HOST_BYTES, 0, MG_MAX_HOST_BYTES, MG_MAX_HOST_BYTES, 0, 1, 78, 0, 1, false) == MG_ALLOW;
+    #assert mg_admit_alloc(MG_MAX_HOST_BYTES, 0, 0, MG_MAX_HOST_BYTES, 0, MG_MAX_HOST_BYTES, 80, 0, 1, true) == MG_DENY_RAM_WATERMARK;
+    #assert mg_admit_alloc(MG_MAX_HOST_BYTES, 0, 0, MG_MAX_HOST_BYTES, MG_MAX_HOST_BYTES, 64 * MG_MIB, 80, 0, 1, true) == MG_DENY_STAGE_SHARE;
+}
+
+#test "mg_admit_alloc small exemption, heavy lock, swap floor, RAM watermark, and stage share" {
+    ram := 128 * MG_GIB;
+    ram_lim := (ram * 78) / 100;
+
+    // < 64 MiB cumulative allowed even when swap is 0 or RAM full
+    #assert mg_admit_alloc(ram, ram, ram, 0, 0, MG_SMALL_EXEMPT_BYTES - 1, 78, 0, 1, false) == MG_ALLOW;
+    #assert mg_admit_alloc(ram, ram, ram, 0, 32 * MG_MIB, 32 * MG_MIB - 1, 78, 0, 1, false) == MG_ALLOW;
+
+    // Exact 64 MiB triggers swap-disk floor check
+    #assert mg_admit_alloc(ram, 0, 0, MG_DEFAULT_MIN_SWAP_BYTES - 1, 32 * MG_MIB, 32 * MG_MIB, 78, 0, 1, false) == MG_DENY_SWAP_DISK_LOW;
+    #assert mg_admit_alloc(ram, 0, 0, MG_DEFAULT_MIN_SWAP_BYTES, 32 * MG_MIB, 32 * MG_MIB, 78, 0, 1, false) == MG_ALLOW;
+
+    // Exact 4 GiB requires heavy lock
+    #assert mg_admit_alloc(ram, 0, 0, 100 * MG_GIB, 2 * MG_GIB, 2 * MG_GIB - 1, 78, 0, 1, false) == MG_ALLOW;
+    #assert mg_admit_alloc(ram, 0, 0, 100 * MG_GIB, 2 * MG_GIB, 2 * MG_GIB, 78, 0, 1, false) == MG_DENY_HEAVY_LOCK_BUSY;
+    #assert mg_admit_alloc(ram, 0, 0, 100 * MG_GIB, 2 * MG_GIB, 2 * MG_GIB, 78, 0, 1, true) == MG_ALLOW;
+
+    // Exact RAM watermark boundary: overnight crash scenario (81 GiB compressed + 25 GiB wired + 23 GiB req > 99.8 GiB)
+    #assert mg_admit_alloc(ram, 25 * MG_GIB, 81 * MG_GIB, 100 * MG_GIB, 0, 23 * MG_GIB, 78, 0, 1, true) == MG_DENY_RAM_WATERMARK;
+    #assert mg_admit_alloc(ram, ram_lim - 4 * MG_GIB, 0, 100 * MG_GIB, 0, 4 * MG_GIB, 78, 0, 1, true) == MG_ALLOW;
+    #assert mg_admit_alloc(ram, ram_lim - 4 * MG_GIB + 1, 0, 100 * MG_GIB, 0, 4 * MG_GIB, 78, 0, 1, true) == MG_DENY_RAM_WATERMARK;
+    #assert mg_admit_alloc(ram, 0, ram_lim - 4 * MG_GIB + 1, 100 * MG_GIB, 0, 4 * MG_GIB, 78, 0, 1, true) == MG_DENY_RAM_WATERMARK;
+
+    // Stage share boundary: 2-stage Mode S2 caps each process at ram_lim / 2
+    half_cap := ram_lim / 2;
+    #assert mg_admit_alloc(ram, 0, 0, 100 * MG_GIB, half_cap - 4 * MG_GIB, 4 * MG_GIB, 78, 0, 2, true) == MG_ALLOW;
+    #assert mg_admit_alloc(ram, 0, 0, 100 * MG_GIB, half_cap - 4 * MG_GIB + 1, 4 * MG_GIB, 78, 0, 2, true) == MG_DENY_STAGE_SHARE;
+}
+
+#test "mg_should_pin_residency caps m4_res at 60 percent of working set" {
+    ws := 100 * MG_GIB;
+    cap := 60 * MG_GIB;
+    #assert !mg_should_pin_residency(-1, 0, 1024, ws);
+    #assert !mg_should_pin_residency(0, -1, 1024, ws);
+    #assert !mg_should_pin_residency(1024, 1024, 0, ws);
+    #assert !mg_should_pin_residency(0, 0, -1, ws);
+    #assert !mg_should_pin_residency(0, 0, 1, 0);
+    #assert !mg_should_pin_residency(0, 0, 1, -1);
+    #assert !mg_should_pin_residency(0, 0, 1, MG_MAX_HOST_BYTES + 1);
+
+    #assert mg_should_pin_residency(0, 0, 1, 2);
+    #assert mg_should_pin_residency(0, 0, cap, ws);
+    #assert !mg_should_pin_residency(0, 0, cap + 1, ws);
+    #assert mg_should_pin_residency(cap - 1024, cap - 1024, 1024, ws);
+    #assert !mg_should_pin_residency(cap - 1023, 0, 1024, ws);
+    #assert !mg_should_pin_residency(0, cap - 1023, 1024, ws);
+    #assert mg_should_pin_residency(0, 0, 1, MG_MAX_HOST_BYTES);
+}
+
+#test "mg_layer_in_slice handles full-trunk, NextN, and Mode S2 partial slices" {
+    #assert !mg_layer_in_slice(0, 0, 1, 0, 1);
+    #assert !mg_layer_in_slice(0, 0, 40, -1, 40);
+    #assert !mg_layer_in_slice(0, 0, 40, 40, 39);
+    #assert !mg_layer_in_slice(-1, 0, 40, 40, 41);
+    #assert !mg_layer_in_slice(41, 0, 40, 40, 41);
+    #assert !mg_layer_in_slice(0, 20, 20, 40, 41);
+    #assert !mg_layer_in_slice(0, 25, 20, 40, 41);
+    #assert !mg_layer_in_slice(0, 40, 41, 40, 41);
+
+    // 1-layer and exact-trunk-count edge cases
+    #assert mg_layer_in_slice(0, 0, 1, 1, 1);
+    #assert !mg_layer_in_slice(0, 1, 2, 4, 4);
+    #assert mg_layer_in_slice(1, 1, 2, 4, 4);
+    #assert mg_layer_in_slice(0, 0, 1, 4, 4);
+    #assert !mg_layer_in_slice(1, 0, 1, 4, 4);
+
+    // Full trunk [0..40) with NextN layer 40 (n_layer_all = 41) keeps all 41 layers
+    #assert mg_layer_in_slice(0, 0, 0, 40, 41);
+    #assert mg_layer_in_slice(39, 0, 40, 40, 41);
+    #assert mg_layer_in_slice(40, 0, 40, 40, 41);
+    #assert mg_layer_in_slice(40, -1, 45, 40, 41);
+
+    // Partial stage [0..20) keeps 0..19 and drops 20..40
+    #assert mg_layer_in_slice(0, 0, 20, 40, 41);
+    #assert mg_layer_in_slice(19, 0, 20, 40, 41);
+    #assert !mg_layer_in_slice(20, 0, 20, 40, 41);
+    #assert !mg_layer_in_slice(40, 0, 20, 40, 41);
+
+    // Partial stage [20..40) keeps 20..39 and drops 0..19 and NextN 40
+    #assert !mg_layer_in_slice(0, 20, 40, 40, 41);
+    #assert !mg_layer_in_slice(19, 20, 40, 40, 41);
+    #assert mg_layer_in_slice(20, 20, 40, 40, 41);
+    #assert mg_layer_in_slice(39, 20, 40, 40, 41);
+    #assert !mg_layer_in_slice(40, 20, 40, 40, 41);
+}
+
+#forall "admitted >= 64 MiB allocations never violate ceiling, swap floor, or lock invariants" w_i:0..<5, d_i:0..<4, r_i:0..<5, lk:0..<2 {
+    ram := 128 * MG_GIB;
+    wired := [5]int.[0, 32 * MG_GIB, 64 * MG_GIB, 96 * MG_GIB, 110 * MG_GIB][w_i];
+    disk := [4]int.[0, 23 * MG_GIB, 35 * MG_GIB, 100 * MG_GIB][d_i];
+    req := [5]int.[64 * MG_MIB, 3 * MG_GIB, 4 * MG_GIB, 24 * MG_GIB, 60 * MG_GIB][r_i];
+    locked := lk == 1;
+    verdict := mg_admit_alloc(ram, wired, 8 * MG_GIB, disk, 0, req, 95, 0, 2, locked);
+    if verdict == MG_ALLOW {
+        #assert disk >= MG_DEFAULT_MIN_SWAP_BYTES;
+        #assert wired + 8 * MG_GIB + req <= (ram * MG_MAX_RAM_PCT) / 100;
+        if req >= MG_HEAVY_LOCK_BYTES {
+            #assert locked;
+        }
+    }
+}

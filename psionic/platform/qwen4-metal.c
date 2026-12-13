@@ -7,6 +7,7 @@
 
 #include "qwen4-engine.h"
 #include "metal-host.h"
+#include "metal-guard.h"
 #include "qwen4-coax-bundle.h"
 #include "psionic-serve-security.h"
 
@@ -1524,12 +1525,21 @@ static int wrap_gpu_weight_regions(Qwen4Session *s, char *err, size_t err_bytes)
     } while (0)
     #define COLLECT_S4_DENSE(tp) COLLECT_WT((tp), is_q4s4_candidate_tensor((tp), q4_on) || is_q6s4_candidate_tensor((tp), q6_on))
 
-    collect_span_if_gpu(&g->tok_embd, g, spans, &n, cap);
-    COLLECT_S4_DENSE(&g->output);
-    COLLECT_WT(&g->output_hc_down, is_hc_q8_candidate_tensor(&g->output_hc_down, hc_q8_on));
-    COLLECT_WT(&g->output_hc_up,   is_hc_q8_candidate_tensor(&g->output_hc_up, hc_q8_on));
+    const int need_embd = (s->layer_start <= 0);
+    const int need_head = (s->layer_end <= 0 || s->layer_end >= (int)g->hp.n_layer);
+    if (need_embd) {
+        collect_span_if_gpu(&g->tok_embd, g, spans, &n, cap);
+    }
+    if (need_head) {
+        COLLECT_S4_DENSE(&g->output);
+        COLLECT_WT(&g->output_hc_down, is_hc_q8_candidate_tensor(&g->output_hc_down, hc_q8_on));
+        COLLECT_WT(&g->output_hc_up,   is_hc_q8_candidate_tensor(&g->output_hc_up, hc_q8_on));
+    }
 
     for (int64_t il = 0; il < g->hp.n_layer_all; il++) {
+        if (!mg_layer_in_slice(il, s->layer_start, s->layer_end, g->hp.n_layer, g->hp.n_layer_all)) {
+            continue;
+        }
         const Qwen4LayerTensors *L = &g->layers[il];
         COLLECT_WT(&L->hc_attn_down_inject, is_hc_q8_candidate_tensor(&L->hc_attn_down_inject, hc_q8_on));
         COLLECT_WT(&L->hc_attn_down,        is_hc_q8_candidate_tensor(&L->hc_attn_down, hc_q8_on));
@@ -5974,10 +5984,17 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
         return -1;
     }
 
-    /* Pre-dequantize all 1D / conv weights to F32 once */
+    /* Pre-dequantize active slice 1D / conv weights to F32 once */
+    const int need_embd = (s->layer_start <= 0);
+    const int need_head = (s->layer_end <= 0 || s->layer_end >= (int)s->gguf.hp.n_layer);
     size_t f32_bytes = 64;
-    reserve_f32_vec(&s->gguf.output_hc_norm, &f32_bytes);
+    if (need_head) {
+        reserve_f32_vec(&s->gguf.output_hc_norm, &f32_bytes);
+    }
     for (int64_t il = 0; il < s->gguf.hp.n_layer_all; il++) {
+        if (!mg_layer_in_slice(il, s->layer_start, s->layer_end, s->gguf.hp.n_layer, s->gguf.hp.n_layer_all)) {
+            continue;
+        }
         const Qwen4LayerTensors *LT = &s->gguf.layers[il];
         reserve_f32_vec(&LT->hc_attn_norm, &f32_bytes);
         reserve_f32_vec(&LT->hc_ffn_norm, &f32_bytes);
@@ -6012,11 +6029,15 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
 
     size_t fcur = 0;
     int bind_err = 0;
-    bind_err |= bind_gpu_weight(s, &s->gguf.tok_embd, &s->w_tok_embd);
-    bind_err |= bind_gpu_weight(s, &s->gguf.output, &s->w_output);
-    bind_err |= fill_f32_vec(s, &s->gguf.output_hc_norm, &fcur, &s->w_output_hc_norm);
-    bind_err |= bind_gpu_weight(s, &s->gguf.output_hc_down, &s->w_output_hc_down);
-    bind_err |= bind_gpu_weight(s, &s->gguf.output_hc_up, &s->w_output_hc_up);
+    if (need_embd) {
+        bind_err |= bind_gpu_weight(s, &s->gguf.tok_embd, &s->w_tok_embd);
+    }
+    if (need_head) {
+        bind_err |= bind_gpu_weight(s, &s->gguf.output, &s->w_output);
+        bind_err |= fill_f32_vec(s, &s->gguf.output_hc_norm, &fcur, &s->w_output_hc_norm);
+        bind_err |= bind_gpu_weight(s, &s->gguf.output_hc_down, &s->w_output_hc_down);
+        bind_err |= bind_gpu_weight(s, &s->gguf.output_hc_up, &s->w_output_hc_up);
+    }
 
     s->n_qsa_trunk = 0;
     s->n_qsa_all = 0;
@@ -6024,6 +6045,11 @@ int qwen4_session_open(const Qwen4SessionOpts *opts, Qwen4Session **out, char *e
     for (int il = 0; il < (int)s->gguf.hp.n_layer_all; il++) {
         const Qwen4LayerTensors *LT = &s->gguf.layers[il];
         Q4LayerGpu *L = &s->layers[il];
+        if (!mg_layer_in_slice(il, s->layer_start, s->layer_end, s->gguf.hp.n_layer, s->gguf.hp.n_layer_all)) {
+            L->gdn_slot = -1;
+            L->qsa_slot = -1;
+            continue;
+        }
         L->is_recurrent = s->gguf.hp.is_recurrent[il] ? 1 : 0;
         L->is_ple = (il == (int)s->gguf.hp.ple_layer && s->gguf.hp.n_ple == 1) ? 1 : 0;
         if (L->is_recurrent) {

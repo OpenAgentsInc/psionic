@@ -7,7 +7,11 @@ cd "$(dirname "$0")/../.."
 coax=${COAX:-$PWD/coax/bin/coax};cc=${COAX_CC:-cc}
 if [[ $(uname) != Darwin ]]; then echo "SKIP: Metal needs macOS"; exit 0; fi
 out=$(mktemp -d "${TMPDIR:-/tmp}/psionic-metal-host.XXXXXX");trap 'rm -rf "$out"' EXIT
-"$coax" metal-compute psionic/fixtures/compute/consumer.coax --release > "$out/consumer.metal"
+"$coax" test psionic/lib/metal-guard.coax
+"$coax" c psionic/lib/metal-guard.coax --release --library --header "$out/metal-guard.h" > "$out/metal-guard.generated.c"
+cmp "$out/metal-guard.h" psionic/platform/metal-guard.h
+cmp "$out/metal-guard.generated.c" psionic/platform/metal-guard.generated.c
+"$coax" metal-compute psionic/fixtures/compute/consumer.coax --release | sed '/^#define COAX_METAL_FAST_MATH 1$/d' > "$out/consumer.metal"
 "$coax" c psionic/fixtures/compute/consumer.coax --library --release --header "$out/consumer.h" > "$out/consumer.c"
 flags=(-std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -Wno-unknown-pragmas -Wno-unused-function -Wno-unused-parameter -Wno-missing-field-initializers -I"$out" -Ipsionic/platform)
 "$cc" "${flags[@]}" -c "$out/consumer.c" -o "$out/consumer.o"
