@@ -23,8 +23,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -60,14 +62,25 @@ static CsmMicroBatcher g_microbatch = {
 };
 
 /* Accumulate up to g_max_batch (8) concurrent codec frames or flush at g_batch_wait_ms (<= 15 ms).
-   Returns the effective batch size flushed and writes elapsed wait time into *out_wait_ms. */
-static int csm_microbatch_acquire(double *out_wait_ms) {
+   Skips artificial timer wait on chunk 0 (TTFB critical path) or when <= 1 WebSocket stream is active. */
+static int csm_microbatch_acquire(int is_first_chunk, double *out_wait_ms) {
     double t0 = mono_ms();
+    if (is_first_chunk || atomic_load_explicit(&g_active_ws, memory_order_relaxed) <= 1) {
+        pthread_mutex_lock(&g_microbatch.mu);
+        g_microbatch.total_flushes++;
+        g_microbatch.total_batched_frames++;
+        g_microbatch.last_wait_ms = 0.0;
+        pthread_mutex_unlock(&g_microbatch.mu);
+        if (out_wait_ms) *out_wait_ms = 0.0;
+        return 1;
+    }
     pthread_mutex_lock(&g_microbatch.mu);
     uint64_t my_epoch = g_microbatch.epoch;
     g_microbatch.queued++;
     int batch_sz = g_microbatch.queued;
-    if (g_microbatch.queued >= g_max_batch) {
+    int target_b = atomic_load_explicit(&g_active_ws, memory_order_relaxed);
+    if (target_b > g_max_batch) target_b = g_max_batch;
+    if (g_microbatch.queued >= target_b) {
         g_microbatch.epoch++;
         g_microbatch.total_flushes++;
         g_microbatch.total_batched_frames += (uint64_t)g_microbatch.queued;
@@ -81,7 +94,7 @@ static int csm_microbatch_acquire(double *out_wait_ms) {
 
     int wait_ms = g_batch_wait_ms;
     if (wait_ms < 1) wait_ms = 1;
-    if (wait_ms > 15) wait_ms = 15;
+    if (wait_ms > 4) wait_ms = 4;
 
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -599,11 +612,18 @@ static void handle_health(CsmEngine *eng, int fd) {
     CsmEngineInfo info;
     csm_engine_get_info(eng, &info);
     StrBuf sb = {0};
-    sb_adds(&sb, "{\"ok\":true,\"status\":\"ready\",\"model\":\"csm-1b\",\"backend\":\"metal\",\"device\":");
+    sb_adds(&sb, "{\"ok\":true,\"status\":\"ready\",\"model\":\"csm-1b\",\"backend\":");
+    sb_json_str(&sb, info.backend[0] ? info.backend : "metal");
+    sb_adds(&sb, ",\"device\":");
     sb_json_str(&sb, info.device_name);
+    sb_adds(&sb, ",\"weight_dtype\":");
+    sb_json_str(&sb, info.weight_dtype[0] ? info.weight_dtype : "q8_0");
+    sb_adds(&sb, ",\"kv_dtype\":");
+    sb_json_str(&sb, info.kv_dtype[0] ? info.kv_dtype : "f32");
     sb_addf(&sb,
         ",\"loaded\":%s,\"mimi_loaded\":%s,\"smart_turn_loaded\":%s"
         ",\"weight_bytes\":%zu,\"resident_bytes\":%zu,\"mem_mb\":%.2f"
+        ",\"kv_slot_bytes\":%zu,\"max_slots\":%d,\"active_slots\":%d,\"underruns_total\":%llu"
         ",\"ttfa_ms\":%.2f,\"rtf\":%.4f"
         ",\"completed_speaks\":%llu,\"aborted_speaks\":%llu"
         ",\"active_lora_id\":",
@@ -611,6 +631,8 @@ static void handle_health(CsmEngine *eng, int fd) {
         info.mimi_loaded ? "true" : "false",
         info.smart_turn_loaded ? "true" : "false",
         info.weight_bytes, info.resident_bytes, info.mem_mb,
+        info.kv_slot_bytes, info.max_slots, info.active_slots,
+        (unsigned long long)info.underruns_total,
         info.ttfa_ms, info.rtf,
         (unsigned long long)info.completed_speaks,
         (unsigned long long)info.aborted_speaks);
@@ -642,6 +664,45 @@ static void handle_health(CsmEngine *eng, int fd) {
         atomic_load_explicit(&g_active_ws, memory_order_acquire), g_max_ws,
         mb_flushes, mb_frames, mb_wait);
     send_json(fd, 200, "OK", sb.data, sb.len);
+    free(sb.data);
+}
+
+static void handle_metrics(CsmEngine *eng, int fd) {
+    CsmEngineInfo info;
+    csm_engine_get_info(eng, &info);
+    StrBuf sb = {0};
+    sb_addf(&sb,
+        "# TYPE psionic_csm_weight_bytes gauge\n"
+        "psionic_csm_weight_bytes{weight_dtype=\"%s\"} %zu\n"
+        "# TYPE psionic_csm_kv_slot_bytes gauge\n"
+        "psionic_csm_kv_slot_bytes{kv_dtype=\"%s\"} %zu\n"
+        "# TYPE psionic_csm_max_slots gauge\n"
+        "psionic_csm_max_slots %d\n"
+        "# TYPE psionic_csm_active_slots gauge\n"
+        "psionic_csm_active_slots %d\n"
+        "# TYPE psionic_csm_active_ws gauge\n"
+        "psionic_csm_active_ws %d\n"
+        "# TYPE psionic_csm_completed_speaks_total counter\n"
+        "psionic_csm_completed_speaks_total %llu\n"
+        "# TYPE psionic_csm_underruns_total counter\n"
+        "psionic_csm_underruns_total %llu\n"
+        "# TYPE psionic_csm_last_ttfa_ms gauge\n"
+        "psionic_csm_last_ttfa_ms %.3f\n"
+        "# TYPE psionic_csm_last_rtf gauge\n"
+        "psionic_csm_last_rtf %.4f\n",
+        info.weight_dtype[0] ? info.weight_dtype : "q8_0", info.weight_bytes,
+        info.kv_dtype[0] ? info.kv_dtype : "f32", info.kv_slot_bytes,
+        info.max_slots, info.active_slots,
+        atomic_load_explicit(&g_active_ws, memory_order_relaxed),
+        (unsigned long long)info.completed_speaks,
+        (unsigned long long)info.underruns_total,
+        info.ttfa_ms, info.rtf);
+    char hdr[256];
+    int hl = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+        sb.len);
+    write_all(fd, hdr, (size_t)hl);
+    write_all(fd, sb.data, sb.len);
     free(sb.data);
 }
 
@@ -1234,7 +1295,7 @@ static int ws_speak_chunk_cb(const float *pcm, size_t n, int frame_idx, void *ct
     WsSpeakCtx *wc = (WsSpeakCtx *)ctx_v;
     if (ws_check_barge_in(wc)) return 1;
     double wait_ms = 0.0;
-    (void)csm_microbatch_acquire(&wait_ms);
+    (void)csm_microbatch_acquire(!wc->sent_first, &wait_ms);
     if (!wc->sent_first) {
         wc->ttfb_ms = mono_ms() - wc->t_start_ms;
         wc->batch_wait_ms = wait_ms;
@@ -1369,6 +1430,7 @@ static void handle_ws_speak(CsmEngine *eng, int fd, const char *req_hdrs, size_t
                 if (opts.max_audio_length_ms > 30000) opts.max_audio_length_ms = 30000;
                 opts.stream_chunk_frames = (int)j_get_num(body, end, "stream_chunk_frames", 2.0);
                 opts.use_default_prompt = j_get_bool(body, end, "use_default_prompt", 1);
+                opts.seed = (uint64_t)j_get_num(body, end, "seed", 0.0);
 
                 WsSpeakCtx wc = {
                     .fd = fd,
@@ -1394,8 +1456,10 @@ static void handle_ws_speak(CsmEngine *eng, int fd, const char *req_hdrs, size_t
                     turn_seq);
                 sb_json_str(&sb, wc.codec_id == 1u ? "opus" : "pcm16");
                 sb_addf(&sb,
-                    ",\"frames\":%d,\"ttfb_ms\":%.2f,\"batch_wait_ms\":%.2f,\"aborted\":%s}",
-                    wc.frames_sent, wc.ttfb_ms, wc.batch_wait_ms,
+                    ",\"frames\":%d,\"audio_frames\":%d,\"ttfb_ms\":%.2f,\"batch_wait_ms\":%.2f"
+                    ",\"rtf\":%.4f,\"underruns\":%d,\"slot_id\":%d,\"aborted\":%s}",
+                    wc.frames_sent, res.num_frames, wc.ttfb_ms, wc.batch_wait_ms,
+                    res.rtf, res.underruns, res.slot_id,
                     (res.aborted || wc.barge_in_aborted) ? "true" : "false");
                 ws_send_frame(fd, 0x01u, (const uint8_t *)sb.data, sb.len);
                 free(sb.data);
@@ -1466,6 +1530,8 @@ static void handle_client(CsmEngine *eng, int fd) {
         write_all(fd, opt, strlen(opt));
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
         handle_health(eng, fd);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/metrics") == 0) {
+        handle_metrics(eng, fd);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/ws/speak") == 0) {
         handle_ws_speak(eng, fd, req, hdr_off);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/speak") == 0) {
@@ -1534,6 +1600,16 @@ int main(int argc, char **argv) {
     const char *steer_bundle = NULL;
     const char *rt_in = NULL, *rt_out = NULL;
     int warmup = 1;
+    int has_open_opts = 0;
+    CsmOpenOptions open_opts;
+    memset(&open_opts, 0, sizeof(open_opts));
+#if !defined(__APPLE__)
+    open_opts.quant_mode = CSM_QUANT_FP8_E4M3;
+    open_opts.kv_fp8 = 1;
+#else
+    open_opts.quant_mode = CSM_QUANT_Q8_0;
+    open_opts.kv_fp8 = 0;
+#endif
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
@@ -1550,6 +1626,35 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) speak_out = argv[++i];
         else if (strcmp(argv[i], "--voice") == 0 && i + 1 < argc) speak_voice = argv[++i];
         else if (strcmp(argv[i], "--zone") == 0 && i + 1 < argc) snprintf(g_zone, sizeof g_zone, "%s", argv[++i]);
+        else if (strcmp(argv[i], "--quant") == 0 && i + 1 < argc) {
+            const char *qv = argv[++i];
+            has_open_opts = 1;
+            if (strcasecmp(qv, "fp8") == 0 || strcasecmp(qv, "fp8_e4m3") == 0) {
+                open_opts.quant_mode = CSM_QUANT_FP8_E4M3;
+                if (open_opts.kv_fp8 == 0) open_opts.kv_fp8 = 1;
+            } else if (strcasecmp(qv, "bf16") == 0) {
+                open_opts.quant_mode = CSM_QUANT_BF16;
+                if (open_opts.kv_fp8 == 1) open_opts.kv_fp8 = 2;
+            } else {
+                open_opts.quant_mode = CSM_QUANT_Q8_0;
+            }
+        }
+        else if (strcmp(argv[i], "--kv-dtype") == 0 && i + 1 < argc) {
+            const char *kv = argv[++i];
+            has_open_opts = 1;
+            if (strcasecmp(kv, "fp8") == 0 || strcasecmp(kv, "fp8_e4m3") == 0) open_opts.kv_fp8 = 1;
+            else if (strcasecmp(kv, "bf16") == 0) open_opts.kv_fp8 = 2;
+            else open_opts.kv_fp8 = 0;
+        }
+        else if (strcmp(argv[i], "--max-slots") == 0 && i + 1 < argc) {
+            has_open_opts = 1;
+            open_opts.max_slots = atoi(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--synthetic-layers") == 0 && i + 1 < argc) {
+            has_open_opts = 1;
+            open_opts.synthetic_layers = atoi(argv[++i]);
+            warmup = 0;
+        }
         else if (strcmp(argv[i], "--batch-wait-ms") == 0 && i + 1 < argc) {
             int bw = atoi(argv[++i]);
             g_batch_wait_ms = (bw < 1) ? 1 : (bw > 15 ? 15 : bw);
@@ -1567,7 +1672,7 @@ int main(int argc, char **argv) {
 
     double t0 = mono_ms();
     char err[512] = {0};
-    CsmEngine *eng = csm_engine_open(csm_dir, mimi_dir, st_path, tok_path, kpath, err, sizeof(err));
+    CsmEngine *eng = csm_engine_open_ex(csm_dir, mimi_dir, st_path, tok_path, kpath, has_open_opts ? &open_opts : NULL, err, sizeof(err));
     if (!eng) {
         fprintf(stderr, "psionic-csm-serve: init failed: %s\n", err);
         return 1;
@@ -1581,7 +1686,10 @@ int main(int argc, char **argv) {
     }
     CsmEngineInfo info;
     csm_engine_get_info(eng, &info);
-    fprintf(stderr, "psionic-csm-serve: loaded CSM-1B + Mimi%s on %s in %.1f ms (weights %.1f MB, GPU %.1f MB)\n",
+    fprintf(stderr, "psionic-csm-serve: loaded CSM-1B (%s weights, %s KV, %d slots, %.1f MB/slot)%s%s on %s in %.1f ms (weights %.1f MB, GPU %.1f MB)\n",
+            info.weight_dtype, info.kv_dtype, info.max_slots,
+            (double)info.kv_slot_bytes / (1024.0 * 1024.0),
+            info.mimi_loaded ? " + Mimi" : " (synthetic-mimi)",
             info.smart_turn_loaded ? " + Smart Turn v3.2" : "",
             info.device_name, mono_ms() - t0,
             (double)info.weight_bytes / (1024.0 * 1024.0),
@@ -1693,7 +1801,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "bind %s:%d failed: %s\n", host, port, strerror(errno));
         close(srv); csm_engine_close(eng); return 1;
     }
-    if (listen(srv, 16) != 0) {
+    if (listen(srv, 128) != 0) {
         perror("listen");
         close(srv); csm_engine_close(eng); return 1;
     }

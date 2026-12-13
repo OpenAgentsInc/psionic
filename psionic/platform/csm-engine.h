@@ -23,6 +23,19 @@ typedef struct {
 #define CSM_BACKBONE_DIM 2048
 #define CSM_AUDIO_VOCAB 2051
 
+typedef enum {
+    CSM_QUANT_Q8_0     = 0,
+    CSM_QUANT_FP8_E4M3 = 1,
+    CSM_QUANT_BF16     = 2
+} CsmQuantMode;
+
+typedef struct {
+    int quant_mode;       /* CsmQuantMode: CSM_QUANT_FP8_E4M3 (1), CSM_QUANT_BF16 (2), CSM_QUANT_Q8_0 (0) */
+    int kv_fp8;           /* 1 = FP8 E4M3 KV cache (~2x VRAM savings vs BF16, ~4x vs F32), 0 = F32/BF16 KV */
+    int max_slots;        /* concurrent stream KV slots (1..32; 0 = auto: 16 for FP8 KV, 8 for non-FP8 KV) */
+    int synthetic_layers; /* >0 = fast in-memory CSM+Mimi fixture for offline unit tests */
+} CsmOpenOptions;
+
 typedef struct {
     int speaker_id;             /* 0 (conversational_a / female) or 1 (conversational_b / male) */
     const char *voice;          /* optional voice alias ("sarah", "conversational_a", "conversational_b", "none", ...) */
@@ -58,6 +71,8 @@ typedef struct {
     int hit_eos;
     int aborted;                /* 1 if cancelled early via barge-in / client disconnect */
     int evicted_segments;       /* oldest Segment[] turns evicted by #authority ring policy */
+    int underruns;              /* 0 when every streamed audio chunk met its real-time playback deadline */
+    int slot_id;                /* concurrent KV cache slot assigned to this utterance */
 } CsmSpeakResult;
 
 typedef struct {
@@ -92,17 +107,34 @@ typedef struct {
     float abliterate_scale;
     int abliterate_loaded;
     char steering_bundle_id[128];
+    char weight_dtype[16];      /* "fp8_e4m3", "bf16", or "q8_0" */
+    char kv_dtype[16];          /* "fp8_e4m3", "bf16", or "f32" */
+    int max_slots;
+    int active_slots;
+    size_t kv_slot_bytes;
+    uint64_t underruns_total;
 } CsmEngineInfo;
 
 typedef struct CsmEngine CsmEngine;
 
-/* Open and initialize CSM-1B + Mimi + optional Smart Turn v3.2 on Apple Metal. */
+/* Open and initialize CSM-1B + Mimi + optional Smart Turn v3.2 on Apple Metal or Linux CUDA. */
 CsmEngine *csm_engine_open(
     const char *csm_dir,
     const char *mimi_dir,
     const char *smart_turn_path,  /* optional ONNX file or dir; NULL disables Smart Turn */
     const char *tokenizer_path,   /* optional explicit tokenizer.json; NULL auto-discovers */
-    const char *kernel_path,      /* path to csm-kernels.metal */
+    const char *kernel_path,      /* path to csm-kernels.metal (unused on Linux CUDA) */
+    char *err,
+    size_t errcap
+);
+
+CsmEngine *csm_engine_open_ex(
+    const char *csm_dir,
+    const char *mimi_dir,
+    const char *smart_turn_path,
+    const char *tokenizer_path,
+    const char *kernel_path,
+    const CsmOpenOptions *open_opts,
     char *err,
     size_t errcap
 );

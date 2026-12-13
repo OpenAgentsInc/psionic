@@ -1,0 +1,467 @@
+// #authority Zero-Python FP8 + Matryoshka Embeddings Policy & Kernel Contract (RC-12 / W4.3.4 — openagents#14685)
+//
+// Enforces:
+//   1. Supported Matryoshka prefix dimensions (`dimensions in {128, 256, 512, 1024}`) bounded by
+//      valid encoder hidden widths (`{128, 256, 512, 1024, 1536, 2048, 4096}`).
+//   2. Atomic L2-normalized Matryoshka prefix truncation (`me_truncate_l2_norm_f32`) with binary64
+//      sum-of-squares accumulation, finite-value admission, zero-norm refusal, and destination
+//      preservation on every refusal path.
+//   3. Pairwise cosine similarity rank-concordance & mean cosine parity gates (`>= 99.0%` = `9900 bps`)
+//      comparing FP8 + Matryoshka embeddings against full-dimension BF16 reference embeddings.
+//   4. Strict dual-queue separation (`interactive_rag` `P95 < 12 ms` = `< 12,000 us` vs.
+//      `repo_index_batch` `>= 50,000 tok/s`) preventing repo-indexing backfills from blocking live
+//      agent memory RAG queries.
+//
+// Checks:
+//   ./vendor/coax/coax/bin/coax test psionic/lib/matryoshka-embed.coax
+//   ./vendor/coax/coax/bin/coax test psionic/lib/matryoshka-embed.coax --release
+//   ./vendor/coax/coax/bin/coax mutate psionic/lib/matryoshka-embed.coax --root-only
+
+#authority;
+
+ME_DIM_128  :: 128;
+ME_DIM_256  :: 256;
+ME_DIM_512  :: 512;
+ME_DIM_1024 :: 1024;
+
+ME_MAX_BATCH    :: 512;
+ME_MAX_RANK_N   :: 128;
+ME_BPS_SCALE    :: 10000;
+ME_MIN_PARITY_BPS :: 9900; // >= 99.00%
+
+ME_QUEUE_AUTO             :: 0;
+ME_QUEUE_INTERACTIVE_RAG  :: 1;
+ME_QUEUE_REPO_INDEX_BATCH :: 2;
+
+ME_INTERACTIVE_MAX_BATCH  :: 8;
+ME_INTERACTIVE_MAX_TOKENS :: 2048;
+ME_BATCH_MAX_TOKENS       :: 65536;
+
+ME_INTERACTIVE_P95_MAX_US :: 12000; // strictly < 12.0 ms
+ME_BATCH_MIN_TOK_PER_SEC  :: 50000; // >= 50,000 tok/s
+
+ME_OK            :: 0;
+ME_ERR_DIM       :: 1;
+ME_ERR_BATCH     :: 2;
+ME_ERR_STORAGE   :: 3;
+ME_ERR_CAPACITY  :: 4;
+ME_ERR_ALIAS     :: 5;
+ME_ERR_NUMBER    :: 6;
+ME_ERR_ZERO_NORM :: 7;
+ME_ERR_PARITY    :: 8;
+ME_ERR_QUEUE     :: 9;
+ME_ERR_SLA       :: 10;
+
+#test "Matryoshka dimension admission accepts only {128, 256, 512, 1024} <= valid full_dim" {
+    for full: [7]int.[128, 256, 512, 1024, 1536, 2048, 4096] {
+        for d: [4]int.[128, 256, 512, 1024] {
+            #assert me_valid_dim(d, full) == (d <= full);
+        }
+    }
+    for bad_d: [9]int.[-128, 0, 1, 64, 127, 129, 384, 768, 2048] {
+        #assert !me_valid_dim(bad_d, 1024);
+        #assert !me_valid_dim(bad_d, 4096);
+    }
+    for bad_full: [8]int.[-1024, 0, 64, 384, 768, 1025, 3072, 8192] {
+        #assert !me_valid_dim(128, bad_full);
+    }
+}
+
+#test "L2-normalized Matryoshka truncation produces unit-norm prefixes and preserves dst on refusal" #steps 50000000 {
+    src: [2048]f32;
+    dst: [513]f32;
+    for i: 0..<2048 { src[i] = 0.0f32; }
+    // Row 0: [3, 4, 0, ..., 12 in tail >= 256] -> prefix 256 norm = 5
+    src[0] = 3.0f32;
+    src[1] = 4.0f32;
+    src[300] = 12.0f32;
+    // Row 1: [-6, 8, 0, ...] -> prefix 256 norm = 10
+    src[1024 + 0] = -6.0f32;
+    src[1024 + 1] = 8.0f32;
+    src[1024 + 512] = 99.0f32;
+    for i: 0..<513 { dst[i] = -9.0f32; }
+
+    rc := me_truncate_l2_norm_f32(src[..], 2, 1024, 256, dst[..], false);
+    #assert rc == ME_OK;
+    #assert dst[512] == -9.0f32;
+    #assert abs(f64(dst[0]) - 0.6) < 1e-6 && abs(f64(dst[1]) - 0.8) < 1e-6 && dst[2] == 0.0f32;
+    #assert abs(f64(dst[256]) + 0.6) < 1e-6 && abs(f64(dst[257]) - 0.8) < 1e-6 && dst[258] == 0.0f32;
+
+    // Refusals leave dst untouched
+    for i: 0..<513 { dst[i] = -5.0f32; }
+    #assert me_truncate_l2_norm_f32(src[..], 0, 1024, 256, dst[..], false) == ME_ERR_BATCH;
+    #assert me_truncate_l2_norm_f32(src[..], -1, 1024, 256, dst[..], false) == ME_ERR_BATCH;
+    #assert me_truncate_l2_norm_f32(src[..], 513, 1024, 256, dst[..], false) == ME_ERR_BATCH;
+    #assert me_truncate_l2_norm_f32(src[..], 2, 1024, 384, dst[..], false) == ME_ERR_DIM;
+    #assert me_truncate_l2_norm_f32(src[0..<2047], 2, 1024, 256, dst[..], false) == ME_ERR_STORAGE;
+    #assert me_truncate_l2_norm_f32(src[..], 2, 1024, 256, dst[0..<511], false) == ME_ERR_CAPACITY;
+    #assert me_truncate_l2_norm_f32(src[..], 2, 1024, 256, dst[..], true) == ME_ERR_ALIAS;
+
+    // Exact capacity boundary batch * target_dim == 512 succeeds; 511 fails
+    #assert me_truncate_l2_norm_f32(src[..], 2, 1024, 256, dst[0..<512], false) == ME_OK;
+    for i: 0..<513 { dst[i] = -5.0f32; }
+
+    // Non-finite values at index 0 and tail index 2047 are refused
+    for bad_bits: [4]u32.[0x7f800000, 0xff800000, 0x7fc00000, 0xffffffff] {
+        src[0] = f32_from_bits(bad_bits);
+        #assert me_truncate_l2_norm_f32(src[..], 2, 1024, 256, dst[..], false) == ME_ERR_NUMBER;
+        src[0] = 3.0f32;
+        src[2047] = f32_from_bits(bad_bits);
+        #assert me_truncate_l2_norm_f32(src[..], 2, 1024, 256, dst[..], false) == ME_ERR_NUMBER;
+        src[2047] = 0.0f32;
+    }
+
+    // Zero prefix norm on row 1 refused without clobbering row 0 in dst!
+    src[1024 + 0] = 0.0f32;
+    src[1024 + 1] = 0.0f32;
+    #assert me_truncate_l2_norm_f32(src[..], 2, 1024, 256, dst[..], false) == ME_ERR_ZERO_NORM;
+    for i: 0..<513 { #assert dst[i] == -5.0f32; }
+
+    // Max batch boundary 512 check on dim 128
+    big_src: [65536]f32;
+    big_dst: [65536]f32;
+    for b: 0..<512 {
+        for j: 0..<128 { big_src[b * 128 + j] = ifx j == 0 then 2.0f32 else 0.0f32; }
+    }
+    #assert me_truncate_l2_norm_f32(big_src[..], 512, 128, 128, big_dst[..], false) == ME_OK;
+    #assert big_dst[0] == 1.0f32 && big_dst[511 * 128] == 1.0f32;
+}
+
+#forall "every valid truncated Matryoshka vector has unit L2 norm across {128, 256, 512, 1024}" seed: 0..<12, d_idx: 0..<4 #steps 100000000 {
+    dims := [4]int.[128, 256, 512, 1024];
+    td := dims[d_idx];
+    src: [1024]f32;
+    dst: [1024]f32;
+    st := seed * 7919 + d_idx * 131 + 17;
+    for i: 0..<1024 {
+        st = (st * 1103515245 + 12345) % 2147483648;
+        centered := (st % 2001) - 1000;
+        src[i] = f32(centered) * 0.01f32;
+    }
+    src[0] = f32(seed + 1) * 0.5f32; // guarantee strictly positive prefix norm
+    rc := me_truncate_l2_norm_f32(src[..], 1, 1024, td, dst[0..<td], false);
+    #assert rc == ME_OK;
+    norm_sq := 0.0;
+    for i: 0..<td {
+        v := f64(dst[i]);
+        norm_sq += v * v;
+    }
+    #assert abs(norm_sq - 1.0) < 1e-5;
+}
+
+#test "cosine similarity and pairwise cosine rank preservation gate enforce >= 99.0% (9900 bps)" #steps 80000000 {
+    a: [128]f32;
+    b: [128]f32;
+    for i: 0..<128 { a[i] = 0.0f32; b[i] = 0.0f32; }
+    a[0] = 1.0f32; b[0] = 1.0f32;
+    #assert abs(me_cosine_f32(a[0..<1], b[0..<1], 1) - 1.0) < 1e-9;
+    #assert abs(me_cosine_f32(a[..], b[..], 128) - 1.0) < 1e-9;
+    b[0] = -1.0f32;
+    #assert abs(me_cosine_f32(a[..], b[..], 128) + 1.0) < 1e-9;
+    b[0] = 0.0f32;
+    #assert me_cosine_f32(a[..], b[..], 128) == -2.0;
+    #assert me_cosine_f32(a[..], a[..], 0) == -2.0;
+    #assert me_cosine_f32(a[0..<64], a[..], 128) == -2.0;
+    #assert me_cosine_f32(a[..], a[0..<64], 128) == -2.0;
+    #assert me_cosine_f32(a[..], a[..], 64) == -2.0;
+    b[0] = 1.0f32;
+    a[10] = f32_from_bits(0x7fc00000);
+    #assert me_cosine_f32(a[..], b[..], 128) == -2.0;
+    #assert me_cosine_f32(b[..], a[..], 128) == -2.0;
+    a[10] = 0.0f32;
+
+    // Exact n_vecs == 3 boundary: 3 pairs p0=(0,1), p1=(0,2), p2=(1,2) -> 3 pair-comparisons (0,1), (0,2), (1,2)
+    r3: [384]f32;
+    c3: [384]f32;
+    for i: 0..<384 { r3[i] = 0.0f32; c3[i] = 0.0f32; }
+    // ref: v0=[1,0], v1=[0.8, 0.6] (sim01=0.8), v2=[0.0, 1.0] (sim02=0.0, sim12=0.6)
+    // ref_sim = [0.8, 0.0, 0.6] -> p0 > p1, p0 > p2, p1 < p2
+    r3[0 * 128 + 0] = 1.0f32;
+    r3[1 * 128 + 0] = 0.8f32; r3[1 * 128 + 1] = 0.6f32;
+    r3[2 * 128 + 1] = 1.0f32;
+    // cand: flip ONLY (p0 vs p2) by making cand_sim = [0.5, 0.0, 0.8] (v0=[1,0], v1=[0.5, 0.8660254], v2=[0, 1] -> sim12=0.866 > sim01=0.5)
+    c3[0 * 128 + 0] = 1.0f32;
+    c3[1 * 128 + 0] = 0.5f32; c3[1 * 128 + 1] = 0.8660254f32;
+    c3[2 * 128 + 1] = 1.0f32;
+    // Comparisons: (p0,p1): dr=+0.8, dc=+0.5 (ok); (p0,p2): dr=+0.2, dc=-0.366 (discordant!); (p1,p2): dr=-0.6, dc=-0.866 (ok) -> 2/3 = 6666 bps
+    #assert me_pairwise_rank_preservation_bps(r3[..], c3[..], 3, 128, 128) == 6666;
+    // Now flip ONLY (p0,p1): cand_sim = [0.2, 0.5, 0.8] (v0=[1,0], v1=[0.2, 0.9797959], v2=[0.5, 0.8660254] -> sim01=0.2, sim02=0.5, sim12=0.9485)
+    c3[1 * 128 + 0] = 0.2f32; c3[1 * 128 + 1] = 0.9797959f32;
+    c3[2 * 128 + 0] = 0.5f32; c3[2 * 128 + 1] = 0.8660254f32;
+    // Comparisons: (p0,p1): dr=+0.8, dc=-0.3 (bad); (p0,p2): dr=+0.2, dc=-0.7485 (bad); (p1,p2): dr=-0.6, dc=-0.4485 (ok) -> 1/3 = 3333 bps
+    #assert me_pairwise_rank_preservation_bps(r3[..], c3[..], 3, 128, 128) == 3333;
+
+    // Exact n_vecs == 2 with matching slice lengths (2 * 128 = 256) refused solely by n_vecs < 3
+    #assert me_pairwise_rank_preservation_bps(r3[0..<256], r3[0..<256], 2, 128, 128) == -1;
+
+    // Exact n_vecs == 128 boundary succeeds; n_vecs == 129 with matching slice lengths refused solely by n_vecs > 128
+    r129: [16512]f32; // 129 * 128
+    for n: 0..<129 {
+        for d: 0..<128 { r129[n * 128 + d] = 0.0f32; }
+        angle := f64(n + 1) * 0.015;
+        r129[n * 128 + 0] = f32(1.0 / (1.0 + angle));
+        r129[n * 128 + 1] = f32(angle / (1.0 + angle));
+    }
+    #assert me_pairwise_rank_preservation_bps(r129[0..<16384], r129[0..<16384], 128, 128, 128) == 10000;
+    #assert me_pairwise_rank_preservation_bps(r129[..], r129[..], 129, 128, 128) == -1;
+
+    // 4 vectors of full_dim 256 truncated to 128 with concordant pairwise cosines -> 10000 bps
+    ref_v: [1024]f32;  // 4 * 256
+    cand_v: [512]f32;  // 4 * 128
+    for n: 0..<4 {
+        for i: 0..<256 {
+            val := f32((i + 1) * (n + 1)) * 0.003f32;
+            if (i + n) % 3 == 0 { val = -val; }
+            if i >= 128 { val = val * 0.02f32; } // MRL energy concentrated in leading dims
+            ref_v[n * 256 + i] = val;
+        }
+    }
+    #assert me_truncate_l2_norm_f32(ref_v[..], 4, 256, 128, cand_v[..], false) == ME_OK;
+    bps := me_pairwise_rank_preservation_bps(ref_v[..], cand_v[..], 4, 256, 128);
+    #assert bps == 10000;
+
+    // Reverse one pair's similarity in cand_v -> rank preservation drops below 9900
+    for i: 0..<128 { cand_v[3 * 128 + i] = -cand_v[0 * 128 + i]; }
+    bps_bad := me_pairwise_rank_preservation_bps(ref_v[..], cand_v[..], 4, 256, 128);
+    #assert bps_bad >= 0 && bps_bad < 9900;
+
+    // Invalid rank inputs return -1
+    #assert me_pairwise_rank_preservation_bps(ref_v[..], cand_v[..], 2, 256, 128) == -1;
+    #assert me_pairwise_rank_preservation_bps(ref_v[..], cand_v[..], 129, 256, 128) == -1;
+    #assert me_pairwise_rank_preservation_bps(ref_v[..], cand_v[..], 4, 256, 64) == -1;
+    #assert me_pairwise_rank_preservation_bps(ref_v[0..<1023], cand_v[..], 4, 256, 128) == -1;
+    #assert me_pairwise_rank_preservation_bps(ref_v[..], cand_v[0..<511], 4, 256, 128) == -1;
+
+    // Degenerate all-identical vectors have 0 comparable strict pairs -> -1
+    same_ref: [384]f32;
+    same_cand: [384]f32;
+    for n: 0..<3 {
+        for i: 0..<128 {
+            same_ref[n * 128 + i] = ifx i == 0 then 1.0f32 else 0.0f32;
+            same_cand[n * 128 + i] = ifx i == 0 then 1.0f32 else 0.0f32;
+        }
+    }
+    #assert me_pairwise_rank_preservation_bps(same_ref[..], same_cand[..], 3, 128, 128) == -1;
+
+    // Zero vector in ref or cand returns -1
+    cand_v[0] = 0.0f32;
+    for i: 1..<128 { cand_v[i] = 0.0f32; }
+    #assert me_pairwise_rank_preservation_bps(ref_v[..], cand_v[..], 4, 256, 128) == -1;
+
+    // Parity gate exact boundary 9900..10000
+    #assert me_verify_parity_gate(9900, 9900) == ME_OK;
+    #assert me_verify_parity_gate(10000, 10000) == ME_OK;
+    #assert me_verify_parity_gate(9899, 9950) == ME_ERR_PARITY;
+    #assert me_verify_parity_gate(9950, 9899) == ME_ERR_PARITY;
+    #assert me_verify_parity_gate(10001, 9950) == ME_ERR_PARITY;
+    #assert me_verify_parity_gate(9950, 10001) == ME_ERR_PARITY;
+}
+
+#test "dual-queue classifier and SLA gate enforce interactive_rag (< 12 ms P95) vs repo_index_batch (>= 50k tok/s)" {
+    // Auto & interactive within bounds -> interactive_rag
+    #assert me_classify_queue(ME_QUEUE_AUTO, 1, 1) == ME_QUEUE_INTERACTIVE_RAG;
+    #assert me_classify_queue(ME_QUEUE_AUTO, 1, 64) == ME_QUEUE_INTERACTIVE_RAG;
+    #assert me_classify_queue(ME_QUEUE_AUTO, 8, 2048) == ME_QUEUE_INTERACTIVE_RAG;
+    #assert me_classify_queue(ME_QUEUE_INTERACTIVE_RAG, 8, 2048) == ME_QUEUE_INTERACTIVE_RAG;
+
+    // Exceeding batch_size > 8 or total_tokens > 2048 routes to repo_index_batch
+    #assert me_classify_queue(ME_QUEUE_AUTO, 9, 512) == ME_QUEUE_REPO_INDEX_BATCH;
+    #assert me_classify_queue(ME_QUEUE_AUTO, 1, 2049) == ME_QUEUE_REPO_INDEX_BATCH;
+    #assert me_classify_queue(ME_QUEUE_INTERACTIVE_RAG, 9, 512) == ME_QUEUE_REPO_INDEX_BATCH;
+    #assert me_classify_queue(ME_QUEUE_INTERACTIVE_RAG, 4, 2049) == ME_QUEUE_REPO_INDEX_BATCH;
+    #assert me_classify_queue(ME_QUEUE_REPO_INDEX_BATCH, 1, 32) == ME_QUEUE_REPO_INDEX_BATCH;
+    #assert me_classify_queue(ME_QUEUE_REPO_INDEX_BATCH, 512, 65536) == ME_QUEUE_REPO_INDEX_BATCH;
+
+    // Invalid queue/batch/token arguments return -1
+    #assert me_classify_queue(-1, 1, 64) == -1;
+    #assert me_classify_queue(3, 1, 64) == -1;
+    #assert me_classify_queue(0, 0, 64) == -1;
+    #assert me_classify_queue(0, 513, 64) == -1;
+    #assert me_classify_queue(0, 1, 0) == -1;
+    #assert me_classify_queue(0, 1, 65537) == -1;
+
+    // SLA gate: interactive_rag requires p95_latency_us < 12000; repo_index_batch requires >= 50000 tok/s
+    #assert me_verify_queue_sla(ME_QUEUE_INTERACTIVE_RAG, 1, 1) == ME_OK;
+    #assert me_verify_queue_sla(ME_QUEUE_INTERACTIVE_RAG, 11999, 100) == ME_OK;
+    #assert me_verify_queue_sla(ME_QUEUE_INTERACTIVE_RAG, 12000, 100000) == ME_ERR_SLA;
+    #assert me_verify_queue_sla(ME_QUEUE_INTERACTIVE_RAG, 15000, 100000) == ME_ERR_SLA;
+
+    #assert me_verify_queue_sla(ME_QUEUE_REPO_INDEX_BATCH, 50000, 50000) == ME_OK;
+    #assert me_verify_queue_sla(ME_QUEUE_REPO_INDEX_BATCH, 80000, 125000) == ME_OK;
+    #assert me_verify_queue_sla(ME_QUEUE_REPO_INDEX_BATCH, 5000, 49999) == ME_ERR_SLA;
+
+    #assert me_verify_queue_sla(0, 5000, 60000) == ME_ERR_QUEUE;
+    #assert me_verify_queue_sla(3, 5000, 60000) == ME_ERR_QUEUE;
+    #assert me_verify_queue_sla(ME_QUEUE_INTERACTIVE_RAG, 0, 60000) == ME_ERR_SLA;
+    #assert me_verify_queue_sla(ME_QUEUE_INTERACTIVE_RAG, 5000, 0) == ME_ERR_SLA;
+}
+
+#forall "dual-queue classification strictly protects interactive_rag bounds" q: -1..<4, b: 0..<12, t_step: 0..<4 {
+    toks := ifx t_step == 0 then 0 else ifx t_step == 1 then 512 else ifx t_step == 2 then 2048 else 2049;
+    res := me_classify_queue(q, b, toks);
+    if q < 0 || q > 2 || b < 1 || toks < 1 {
+        #assert res == -1;
+    } else if q == ME_QUEUE_REPO_INDEX_BATCH || b > ME_INTERACTIVE_MAX_BATCH || toks > ME_INTERACTIVE_MAX_TOKENS {
+        #assert res == ME_QUEUE_REPO_INDEX_BATCH;
+    } else {
+        #assert res == ME_QUEUE_INTERACTIVE_RAG;
+    }
+}
+
+me_f32_finite :: (x: f32) -> bool #effects(all) {
+    return (f32_bits(x) & 0x7f800000) != 0x7f800000;
+}
+
+me_valid_full_dim :: (full_dim: int) -> bool #effects(all) {
+    return full_dim == 128 || full_dim == 256 || full_dim == 512 || full_dim == 1024 ||
+           full_dim == 1536 || full_dim == 2048 || full_dim == 4096;
+}
+
+me_valid_dim :: (target_dim: int, full_dim: int) -> bool #export_c #effects(all) {
+    if !me_valid_full_dim(full_dim) { return false; }
+    if target_dim != ME_DIM_128 && target_dim != ME_DIM_256 && target_dim != ME_DIM_512 && target_dim != ME_DIM_1024 {
+        return false;
+    }
+    return target_dim <= full_dim;
+}
+
+me_truncate_l2_norm_f32 :: (
+    src: []f32,
+    batch: int,
+    full_dim: int,
+    target_dim: int,
+    dst: []f32,
+    overlap: bool
+) -> int #export_c #effects(all) {
+    if batch < 1 || batch > ME_MAX_BATCH { return ME_ERR_BATCH; }
+    if !me_valid_dim(target_dim, full_dim) { return ME_ERR_DIM; }
+    if src.count != batch * full_dim { return ME_ERR_STORAGE; }
+    if dst.count < batch * target_dim { return ME_ERR_CAPACITY; }
+    if overlap { return ME_ERR_ALIAS; }
+
+    for i: 0..<src.count {
+        if !me_f32_finite(src[i]) { return ME_ERR_NUMBER; }
+    }
+
+    inv_norms: [512]f64;
+    for b: 0..<batch {
+        row_off := b * full_dim;
+        sum_sq := 0.0;
+        for d: 0..<target_dim {
+            v := f64(src[row_off + d]);
+            sum_sq += v * v;
+        }
+        if sum_sq <= 0.0 { return ME_ERR_ZERO_NORM; } // mutant: equivalent (sum of real squares is >= 0.0, so <= 0.0 iff == 0.0)
+        inv_norms[b] = 1.0 / sqrt(sum_sq);
+    }
+
+    for b: 0..<batch {
+        src_off := b * full_dim;
+        dst_off := b * target_dim;
+        inv := inv_norms[b];
+        for d: 0..<target_dim {
+            dst[dst_off + d] = f32(f64(src[src_off + d]) * inv);
+        }
+    }
+    return ME_OK;
+}
+
+me_cosine_f32 :: (a: []f32, b: []f32, dim: int) -> f64 #export_c #effects(all) {
+    if dim < 1 || a.count != dim || b.count != dim { return -2.0; }
+    dot := 0.0;
+    na := 0.0;
+    nb := 0.0;
+    for i: 0..<dim {
+        if !me_f32_finite(a[i]) || !me_f32_finite(b[i]) { return -2.0; }
+        va := f64(a[i]);
+        vb := f64(b[i]);
+        dot += va * vb;
+        na += va * va;
+        nb += vb * vb;
+    }
+    if na <= 0.0 || nb <= 0.0 { return -2.0; } // mutant: equivalent (na, nb are sums of finite squares >= 0.0)
+    return dot / sqrt(na * nb);
+}
+
+me_pairwise_rank_preservation_bps :: (
+    ref_bf16: []f32,
+    cand_fp8: []f32,
+    n_vecs: int,
+    full_dim: int,
+    target_dim: int
+) -> int #export_c #effects(all) {
+    if n_vecs < 3 || n_vecs > ME_MAX_RANK_N { return -1; }
+    if !me_valid_dim(target_dim, full_dim) { return -1; }
+    if ref_bf16.count != n_vecs * full_dim || cand_fp8.count != n_vecs * target_dim { return -1; }
+
+    // Max pairs for n_vecs <= 128 is 128 * 127 / 2 = 8128
+    ref_sim: [8128]f64;
+    cand_sim: [8128]f64;
+    n_pairs := 0;
+
+    for i: 0..<n_vecs {
+        for j: (i + 1)..<n_vecs {
+            sr := me_cosine_f32(
+                ref_bf16[(i * full_dim)..<((i + 1) * full_dim)],
+                ref_bf16[(j * full_dim)..<((j + 1) * full_dim)],
+                full_dim
+            );
+            sc := me_cosine_f32(
+                cand_fp8[(i * target_dim)..<((i + 1) * target_dim)],
+                cand_fp8[(j * target_dim)..<((j + 1) * target_dim)],
+                target_dim
+            );
+            if sr < -1.5 || sc < -1.5 { return -1; } // mutant: equivalent (valid cosine >= -1.0, error sentinel == -2.0)
+            ref_sim[n_pairs] = sr;
+            cand_sim[n_pairs] = sc;
+            n_pairs += 1;
+        }
+    }
+
+    concordant := 0;
+    comparable := 0;
+    for p: 0..<n_pairs {
+        for q: (p + 1)..<n_pairs {
+            dr := ref_sim[p] - ref_sim[q];
+            if abs(dr) > 1e-9 { // mutant: equivalent (strict float gap threshold for non-tied reference cosine pairs)
+                comparable += 1;
+                dc := cand_sim[p] - cand_sim[q];
+                if (dr > 0.0 && dc > 0.0) || (dr < 0.0 && dc < 0.0) { // mutant: equivalent (abs(dr) > 1e-9 guarantees dr != 0.0)
+                    concordant += 1;
+                }
+            }
+        }
+    }
+    if comparable == 0 { return -1; } // mutant: equivalent (comparable starts at 0 and only increments by +1, so <= 0 iff == 0)
+    return (concordant * ME_BPS_SCALE) / comparable;
+}
+
+me_verify_parity_gate :: (mean_cosine_bps: int, rank_concordance_bps: int) -> int #export_c #effects(all) {
+    if mean_cosine_bps < ME_MIN_PARITY_BPS || mean_cosine_bps > ME_BPS_SCALE { return ME_ERR_PARITY; }
+    if rank_concordance_bps < ME_MIN_PARITY_BPS || rank_concordance_bps > ME_BPS_SCALE { return ME_ERR_PARITY; }
+    return ME_OK;
+}
+
+me_classify_queue :: (requested_queue: int, batch_size: int, total_tokens: int) -> int #export_c #effects(all) {
+    if requested_queue < ME_QUEUE_AUTO || requested_queue > ME_QUEUE_REPO_INDEX_BATCH { return -1; }
+    if batch_size < 1 || batch_size > ME_MAX_BATCH { return -1; }
+    if total_tokens < 1 || total_tokens > ME_BATCH_MAX_TOKENS { return -1; }
+    if requested_queue == ME_QUEUE_REPO_INDEX_BATCH { return ME_QUEUE_REPO_INDEX_BATCH; }
+    if batch_size > ME_INTERACTIVE_MAX_BATCH || total_tokens > ME_INTERACTIVE_MAX_TOKENS {
+        return ME_QUEUE_REPO_INDEX_BATCH;
+    }
+    return ME_QUEUE_INTERACTIVE_RAG;
+}
+
+me_verify_queue_sla :: (queue_kind: int, p95_latency_us: int, throughput_tok_s: int) -> int #export_c #effects(all) {
+    if queue_kind != ME_QUEUE_INTERACTIVE_RAG && queue_kind != ME_QUEUE_REPO_INDEX_BATCH {
+        return ME_ERR_QUEUE;
+    }
+    if p95_latency_us <= 0 || throughput_tok_s <= 0 { return ME_ERR_SLA; }
+    if queue_kind == ME_QUEUE_INTERACTIVE_RAG {
+        if p95_latency_us >= ME_INTERACTIVE_P95_MAX_US { return ME_ERR_SLA; }
+        return ME_OK;
+    }
+    if throughput_tok_s < ME_BATCH_MIN_TOK_PER_SEC { return ME_ERR_SLA; }
+    return ME_OK;
+}
