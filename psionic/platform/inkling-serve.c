@@ -949,6 +949,7 @@ typedef struct {
     int      has_raw_prompt;
     Buf      cache_salt;            /* optional "cache_salt" string for per-tenant isolation */
     Buf      lora_id;               /* optional explicit "lora_id" or extracted from "ckpt:<id>" */
+    Buf      spec_corpus_hints;     /* optional "speculation_corpus_hints" workspace AST hints */
 } Req;
 
 static void tc_free(ToolCall *tc) {
@@ -992,6 +993,7 @@ static void req_free(Req *r) {
     for (int i = 0; i < 4; i++) buf_free(&r->stops[i]);
     buf_free(&r->raw_prompt);
     buf_free(&r->lora_id);
+    buf_free(&r->spec_corpus_hints);
     if (r->cache_salt.data && r->cache_salt.len > 0) {
         psionic_secure_zero(r->cache_salt.data, r->cache_salt.len);
     }
@@ -1746,6 +1748,64 @@ static int parse_request_json(const char *body, size_t body_len, Req *r) {
         } else if (!strcmp(ks, "lora_id")) {
             r->lora_id.len = 0;
             j_string(&j, &r->lora_id);
+        } else if (!strcmp(ks, "speculation_corpus_hints")) {
+            r->spec_corpus_hints.len = 0;
+            j_ws(&j);
+            if (j.pos < j.len && j.s[j.pos] == '"') {
+                j_string(&j, &r->spec_corpus_hints);
+            } else if (j.pos < j.len && j.s[j.pos] == '[') {
+                j.pos++;
+                j_ws(&j);
+                while (j.pos < j.len && j.s[j.pos] != ']') {
+                    j_ws(&j);
+                    if (j.pos < j.len && j.s[j.pos] == '"') {
+                        Buf item = {0};
+                        if (!j_string(&j, &item) && item.len > 0) {
+                            if (r->spec_corpus_hints.len > 0) buf_addc(&r->spec_corpus_hints, '\n');
+                            if (r->spec_corpus_hints.len + item.len <= 262144) {
+                                buf_append(&r->spec_corpus_hints, item.data, item.len);
+                            }
+                        }
+                        buf_free(&item);
+                    } else if (j.pos < j.len && j.s[j.pos] == '{') {
+                        j.pos++;
+                        j_ws(&j);
+                        while (j.pos < j.len && j.s[j.pos] != '}') {
+                            Buf hk = {0};
+                            if (j_string(&j, &hk)) { buf_free(&hk); break; }
+                            j_ws(&j);
+                            if (j.pos >= j.len || j.s[j.pos] != ':') { buf_free(&hk); break; }
+                            j.pos++;
+                            if (hk.data && (!strcmp(hk.data, "content") || !strcmp(hk.data, "text"))) {
+                                Buf hv = {0};
+                                j_ws(&j);
+                                if (j.pos < j.len && j.s[j.pos] == '"' && !j_string(&j, &hv) && hv.len > 0) {
+                                    if (r->spec_corpus_hints.len > 0) buf_addc(&r->spec_corpus_hints, '\n');
+                                    if (r->spec_corpus_hints.len + hv.len <= 262144) {
+                                        buf_append(&r->spec_corpus_hints, hv.data, hv.len);
+                                    }
+                                } else {
+                                    j_skip(&j);
+                                }
+                                buf_free(&hv);
+                            } else {
+                                j_skip(&j);
+                            }
+                            buf_free(&hk);
+                            j_ws(&j);
+                            if (j.pos < j.len && j.s[j.pos] == ',') j.pos++;
+                        }
+                        if (j.pos < j.len && j.s[j.pos] == '}') j.pos++;
+                    } else {
+                        j_skip(&j);
+                    }
+                    j_ws(&j);
+                    if (j.pos < j.len && j.s[j.pos] == ',') j.pos++;
+                }
+                if (j.pos < j.len && j.s[j.pos] == ']') j.pos++;
+            } else {
+                j_skip(&j);
+            }
         } else {
             j_skip(&j);
         }
@@ -2006,6 +2066,9 @@ typedef struct {
     uint64_t        m_prefix_fork_saved_toks;
     uint64_t        m_aborted_requests;
 #endif
+    uint64_t        m_scaffold_skip_drafted;
+    uint64_t        m_scaffold_skip_accepted;
+    InkRc10Stats    last_rc10;
 } Server;
 
 static void ink_retire_slot(Server *sv, InkSession *ss) {
@@ -3954,6 +4017,140 @@ static int handle_inference_batched_ink(Server *sv, int fd, int is_responses, co
 }
 #endif /* INKLING_HAS_BATCH_SCHEDULER */
 
+static int ink_plan_scaffold_skip(const Server *sv, const Req *r, int channel, int in_header,
+                                  const Buf *header_buf, const Buf *tool_json,
+                                  const Buf *full_text, const Buf *pending,
+                                  int32_t *out_drafts, int max_draft, int *out_in_exec) {
+    if (out_in_exec) *out_in_exec = 0;
+    if (!sv || !sv->sess || !r || !out_drafts || max_draft <= 0 || in_header) return 0;
+    if (max_draft > 7) max_draft = 7;
+
+    /* 1. Native Inkling channel 3: <|content_invoke_tool_json|>{"name":"<fn>","args":{...}} */
+    if (channel == 3 && r->tools_json.data && r->tools_json.len > 0) {
+        Buf qacc = {0};
+        if (!tool_json || tool_json->len == 0) {
+            if (header_buf && header_buf->len > 0 && header_buf->len < 128) {
+                buf_adds(&qacc, "<tool_call>\n{\"name\":\"");
+                buf_append(&qacc, header_buf->data, header_buf->len);
+            } else {
+                buf_free(&qacc);
+                return 0;
+            }
+        } else {
+            Buf raw_chk = {0};
+            buf_adds(&raw_chk, "<|content_invoke_tool_json|>");
+            buf_append(&raw_chk, tool_json->data, tool_json->len);
+            coax_string cs_chk = { raw_chk.data ? raw_chk.data : "", (int64_t)raw_chk.len };
+            int64_t open_end = inkling_invoke_tool_open_end(cs_chk);
+            buf_free(&raw_chk);
+            if (open_end <= 0 || strstr(tool_json->data, "\"args\"") != NULL || strstr(tool_json->data, "\"arguments\"") != NULL) {
+                return 0;
+            }
+            buf_adds(&qacc, "<tool_call>\n");
+            buf_append(&qacc, tool_json->data, tool_json->len);
+        }
+        size_t jcap = (r->tools_json.len + qacc.len) / 2u + 256u;
+        coax_t_JvNode *jnodes = (coax_t_JvNode *)malloc(jcap * sizeof(coax_t_JvNode));
+        if (!jnodes) { buf_free(&qacc); return 0; }
+        coax_string c_acc   = { qacc.data ? qacc.data : "", (int64_t)qacc.len };
+        coax_string c_tools = { r->tools_json.data, (int64_t)r->tools_json.len };
+        coax_v_t_JvNode vjn = { jnodes, (int64_t)jcap };
+        uint8_t plan_buf[512];
+        coax_v_u8 vout = { plan_buf, (int64_t)sizeof(plan_buf) };
+        int64_t jlen = q4_json_tool_skip_plan(c_acc, c_tools, vjn, vout);
+        free(jnodes);
+        buf_free(&qacc);
+        if (jlen > 0 && (size_t)jlen < sizeof(plan_buf)) {
+            plan_buf[jlen] = '\0';
+            Buf inj = {0};
+            if (!tool_json || tool_json->len == 0) {
+                buf_adds(&inj, "{\"name\":\"");
+                buf_append(&inj, header_buf->data, header_buf->len);
+            }
+            const char *arg_pat = ",\"arguments\":";
+            const char *hit = strstr((const char *)plan_buf, arg_pat);
+            if (hit) {
+                buf_append(&inj, (const char *)plan_buf, (size_t)(hit - (const char *)plan_buf));
+                buf_adds(&inj, ",\"args\":");
+                size_t past = (size_t)(hit - (const char *)plan_buf) + strlen(arg_pat);
+                if (past < (size_t)jlen) buf_append(&inj, (const char *)plan_buf + past, (size_t)jlen - past);
+            } else {
+                buf_append(&inj, (const char *)plan_buf, (size_t)jlen);
+            }
+            int32_t sub[32];
+            int n_sub = (inj.data && inj.len > 0) ? ink_encode(sv->sess, inj.data, inj.len, sub, 32, 0) : 0;
+            buf_free(&inj);
+            if (n_sub > 0) {
+                if (n_sub > max_draft) n_sub = max_draft;
+                memcpy(out_drafts, sub, (size_t)n_sub * sizeof(int32_t));
+                return n_sub;
+            }
+        }
+        return 0;
+    }
+
+    /* 2. Channel 2 text: <tool_call>\n{...} JSON scaffold OR <exec_call ...>...</exec_call> XML scaffold */
+    if (channel == 2) {
+        size_t ft_len = full_text ? full_text->len : 0;
+        size_t pd_len = pending ? pending->len : 0;
+        if (ft_len + pd_len == 0) return 0;
+        char tail_buf[768];
+        size_t tlen = 0;
+        size_t keep_ft = ft_len > 512 ? 512 : ft_len;
+        if (keep_ft > 0 && full_text && full_text->data) {
+            memcpy(tail_buf, full_text->data + (ft_len - keep_ft), keep_ft);
+            tlen += keep_ft;
+        }
+        size_t keep_pd = (pd_len > sizeof(tail_buf) - 1 - tlen) ? (sizeof(tail_buf) - 1 - tlen) : pd_len;
+        if (keep_pd > 0 && pending && pending->data) {
+            memcpy(tail_buf + tlen, pending->data, keep_pd);
+            tlen += keep_pd;
+        }
+        tail_buf[tlen] = '\0';
+        const char *ex_open = strstr(tail_buf, "<exec_call");
+        if (ex_open && strstr(ex_open, "</exec_call>") == NULL && out_in_exec) {
+            *out_in_exec = 1;
+        }
+        coax_string c_tail = { tail_buf, (int64_t)tlen };
+        if (r->tools_json.data && r->tools_json.len > 0 && strstr(tail_buf, "<tool_call>") != NULL) {
+            size_t jcap = (r->tools_json.len + tlen) / 2u + 256u;
+            coax_t_JvNode *jnodes = (coax_t_JvNode *)malloc(jcap * sizeof(coax_t_JvNode));
+            if (jnodes) {
+                coax_string c_tools = { r->tools_json.data, (int64_t)r->tools_json.len };
+                coax_v_t_JvNode vjn = { jnodes, (int64_t)jcap };
+                uint8_t plan_buf[512];
+                coax_v_u8 vout = { plan_buf, (int64_t)sizeof(plan_buf) };
+                int64_t jlen = q4_json_tool_skip_plan(c_tail, c_tools, vjn, vout);
+                free(jnodes);
+                if (jlen > 0 && (size_t)jlen <= sizeof(plan_buf)) {
+                    int32_t sub[32];
+                    int n_sub = ink_encode(sv->sess, (const char *)plan_buf, (size_t)jlen, sub, 32, 0);
+                    if (n_sub > 0) {
+                        if (n_sub > max_draft) n_sub = max_draft;
+                        memcpy(out_drafts, sub, (size_t)n_sub * sizeof(int32_t));
+                        return n_sub;
+                    }
+                }
+            }
+        }
+        if (ex_open != NULL) {
+            uint8_t ebuf[128];
+            coax_v_u8 eout = { ebuf, (int64_t)sizeof(ebuf) };
+            int64_t elen = q4_exec_xml_skip_plan(c_tail, eout);
+            if (elen > 0 && (size_t)elen <= sizeof(ebuf)) {
+                int32_t sub[16];
+                int n_sub = ink_encode(sv->sess, (const char *)ebuf, (size_t)elen, sub, 16, 0);
+                if (n_sub > 0) {
+                    if (n_sub > max_draft) n_sub = max_draft;
+                    memcpy(out_drafts, sub, (size_t)n_sub * sizeof(int32_t));
+                    return n_sub;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 static int handle_inference(Server *sv, int fd, int is_responses, const char *origin,
                             const char *auth_hdr, const char *salt_hdr,
                             const char *body, size_t body_len, int keep_alive, int want_chunked_sse) {
@@ -4018,25 +4215,45 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
                          : ((r.cache_salt.data && r.cache_salt.len > 0) ? r.cache_salt.data : "");
     (void)psionic_derive_tenant_from_parts(sv->cache_master_key, auth_hdr ? auth_hdr : "", eff_salt, &req_tc);
 
+    int take_single_fast = 1;
 #ifdef INKLING_HAS_BATCH_SCHEDULER
     if (sv->max_slots > 1 && sv->batch_sched && !use_js && !r.return_token_ids &&
-        r.prediction.len == 0 && r.lora_id.len == 0 && fabsf(r.frequency_penalty) <= 1e-6f &&
+        r.prediction.len == 0 && r.lora_id.len == 0 && r.spec_corpus_hints.len == 0 &&
+        fabsf(r.frequency_penalty) <= 1e-6f &&
         (r.tool_choice_mode == 0 || r.tool_choice_mode == 1)) {
-        int brc = handle_inference_batched_ink(sv, fd, is_responses, origin, &r, no_think,
-                                               prefill_text_hdr, &prompt, &req_tc,
-                                               keep_alive, want_chunked_sse);
-        if (brc != -2) {
-            psionic_secure_zero(&req_tc, sizeof(req_tc));
-            buf_free(&prompt); free(js_sc); req_free(&r);
-            return brc;
+        int busy_multi = (getenv("INK_FORCE_BATCH_SCHED") != NULL) ? 1 : 0;
+        ink_mutex_lock(&sv->state_mu);
+        if (sv->in_flight > 0) busy_multi = 1;
+        if (!busy_multi) {
+            int act = 0, qd = 0;
+            ps_batch_stats(sv->batch_sched, &act, &qd, NULL);
+            if (act > 0 || qd > 0) busy_multi = 1;
+        }
+        if (!busy_multi) {
+            sv->in_flight++;
+            sv->last_active = now_sec();
+            take_single_fast = 2;
+        }
+        ink_mutex_unlock(&sv->state_mu);
+        if (busy_multi) {
+            int brc = handle_inference_batched_ink(sv, fd, is_responses, origin, &r, no_think,
+                                                   prefill_text_hdr, &prompt, &req_tc,
+                                                   keep_alive, want_chunked_sse);
+            if (brc != -2) {
+                psionic_secure_zero(&req_tc, sizeof(req_tc));
+                buf_free(&prompt); free(js_sc); req_free(&r);
+                return brc;
+            }
         }
     }
 #endif
 
-    ink_mutex_lock(&sv->state_mu);
-    sv->in_flight++;
-    sv->last_active = now_sec();
-    ink_mutex_unlock(&sv->state_mu);
+    if (take_single_fast != 2) {
+        ink_mutex_lock(&sv->state_mu);
+        sv->in_flight++;
+        sv->last_active = now_sec();
+        ink_mutex_unlock(&sv->state_mu);
+    }
 
     ink_mutex_lock(&sv->sess_mu);
     ink_mutex_lock(&sv->state_mu);
@@ -4054,6 +4271,14 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
     int64_t now_epoch_ms = (int64_t)(now_sec() * 1000.0);
     int64_t ttl_ms = (sv->cache_ttl_sec > 0) ? ((int64_t)sv->cache_ttl_sec * 1000LL) : 0LL;
     ink_session_set_cache_policy(sv->sess, req_tc.salt_id, now_epoch_ms, ttl_ms, sv->zdr_mode);
+    if (!sv->zdr_mode && r.spec_corpus_hints.data && r.spec_corpus_hints.len > 0) {
+        int32_t *ws_ids = (int32_t *)malloc(32768u * sizeof(int32_t));
+        if (ws_ids) {
+            int n_ws = ink_encode(sv->sess, r.spec_corpus_hints.data, r.spec_corpus_hints.len, ws_ids, 32768, 0);
+            if (n_ws > 0) (void)ink_session_feed_workspace_tokens(sv->sess, ws_ids, n_ws);
+            free(ws_ids);
+        }
+    }
     (void)ink_prefix_sweep_expired(sv->sess, now_epoch_ms);
     if (sv->prefix_pool) (void)ps_prefix_pool_sweep_expired(sv->prefix_pool, now_epoch_ms);
     if (r.lora_id.data && r.lora_id.len > 0) {
@@ -4778,7 +5003,66 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
         if (i + 1 < max_gen && !client_gone) {
             if (!tok_already_stepped) {
                 int used_spec = 0;
-                if (spec_enabled && !in_header && (channel == 1 || channel == 2 || channel == 3 || channel == 4)) {
+                int scaf_allowed = (!use_js) && (!pen_active) && !in_header && (channel == 2 || channel == 3) &&
+                                   getenv("INK_NO_SPEC") == NULL;
+                if (scaf_allowed) {
+                    int max_sc = 7;
+                    int rem_gen = max_gen - (i + 2);
+                    int rem_ctx = max_ctx - (n_all + 2);
+                    if (max_sc > rem_gen) max_sc = rem_gen;
+                    if (max_sc > rem_ctx) max_sc = rem_ctx;
+                    int in_exec = 0;
+                    int32_t sc_drafts[8];
+                    int n_sc = (max_sc >= 1) ? ink_plan_scaffold_skip(sv, &r, channel, in_header,
+                                                                      &header_buf, &tool_json, &full_text, &pending,
+                                                                      sc_drafts, max_sc, &in_exec) : 0;
+                    if (n_sc >= 1) {
+                        int32_t vtoks[8];
+                        vtoks[0] = tok;
+                        memcpy(vtoks + 1, sc_drafts, (size_t)n_sc * sizeof(int32_t));
+                        int pos_before = ink_pos(sv->sess);
+                        int32_t next_t = -1;
+                        int acc = ink_verify_draft(sv->sess, vtoks, 1 + n_sc, &sp, &sv->rng, &next_t);
+                        if (acc < 0) {
+                            fprintf(stderr, "[psionic-inkling-serve] scaffold verify error: %s\n", ink_error(sv->sess));
+                            break;
+                        }
+                        if (in_exec && acc > 0) {
+                            int close_idx = -1;
+                            Buf chk = {0};
+                            size_t ft_l = full_text.len > 128 ? 128 : full_text.len;
+                            if (ft_l > 0) buf_append(&chk, full_text.data + (full_text.len - ft_l), ft_l);
+                            if (pending.len > 0) buf_append(&chk, pending.data, pending.len);
+                            for (int k = 0; k < acc; k++) {
+                                char pc[256];
+                                int pl = ink_decode_piece(sv->sess, sc_drafts[k], pc, sizeof pc);
+                                if (pl > 0) buf_append(&chk, pc, (size_t)pl);
+                                if (chk.data && strstr(chk.data, "</exec_call>") != NULL) { close_idx = k; break; }
+                            }
+                            buf_free(&chk);
+                            if (close_idx >= 0) {
+                                coax_t_Q4ExecTruncPlan tp = q4_spec_exec_truncate(pos_before, acc, 1, close_idx);
+                                if (tp.status == COAX_Q4NgramStatus_ok && tp.closed_exec && tp.emit_count <= acc) {
+                                    acc = (int)tp.emit_count;
+                                }
+                            }
+                        }
+                        spec_calls++;
+                        spec_drafted += n_sc;
+                        spec_accepted += acc;
+                        ink_mutex_lock(&sv->state_mu);
+                        sv->m_scaffold_skip_drafted += (uint64_t)n_sc;
+                        sv->m_scaffold_skip_accepted += (uint64_t)acc;
+                        ink_mutex_unlock(&sv->state_mu);
+                        v_head = 0;
+                        v_tail = acc;
+                        for (int k = 0; k < acc; k++) verified_buf[k] = sc_drafts[k];
+                        prefetched_tok = next_t;
+                        has_prefetched = 1;
+                        used_spec = 1;
+                    }
+                }
+                if (!used_spec && spec_enabled && !in_header && (channel == 1 || channel == 2 || channel == 3 || channel == 4)) {
                     int max_d = spec_max_draft;
                     int rem_gen = max_gen - (i + 2);
                     int rem_ctx = max_ctx - (n_all + 2);
@@ -4970,6 +5254,13 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
         finish_reason = "tool_calls";
     }
     double t_decode = now_sec() - td0;
+    {
+        InkRc10Stats snap_rc10;
+        ink_session_get_rc10_stats(sv->sess, &snap_rc10);
+        ink_mutex_lock(&sv->state_mu);
+        sv->last_rc10 = snap_rc10;
+        ink_mutex_unlock(&sv->state_mu);
+    }
     char spec_msg[64] = "";
     if (spec_calls > 0) {
         snprintf(spec_msg, sizeof spec_msg, " spec=%d/%d(%d)", spec_accepted, spec_drafted, spec_calls);
@@ -5901,7 +6192,7 @@ static int handle_metrics(Server *sv, int fd, const char *origin, int keep_alive
 
     const char *mid = (sv->model_id && sv->model_id[0]) ? sv->model_id : "inkling-2-mini";
     Buf out = {0};
-    char line[2048];
+    char line[4096];
     snprintf(line, sizeof line,
              "# TYPE vllm:prompt_tokens_total counter\n"
              "vllm:prompt_tokens_total{model_name=\"%s\"} %llu\n"
@@ -5949,6 +6240,71 @@ static int handle_metrics(Server *sv, int fd, const char *origin, int keep_alive
              mid, itl_sum,
              mid, ink_atomic_load(&sv->telemetry_clients));
     buf_adds(&out, line);
+    {
+        InkRc10Stats rc10;
+        uint64_t sc_dr = 0, sc_ac = 0;
+        ink_mutex_lock(&sv->state_mu);
+        rc10 = sv->last_rc10;
+        sc_dr = sv->m_scaffold_skip_drafted;
+        sc_ac = sv->m_scaffold_skip_accepted;
+        ink_mutex_unlock(&sv->state_mu);
+        snprintf(line, sizeof line,
+                 "# TYPE psionic_rc10_l2_pinned_bytes gauge\n"
+                 "psionic_rc10_l2_pinned_bytes{model_name=\"%s\"} %lld\n"
+                 "# TYPE psionic_rc10_l2_persist_limit_bytes gauge\n"
+                 "psionic_rc10_l2_persist_limit_bytes{model_name=\"%s\"} %lld\n"
+                 "# TYPE psionic_rc10_graph_captures_total counter\n"
+                 "psionic_rc10_graph_captures_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_graph_replays_total counter\n"
+                 "psionic_rc10_graph_replays_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_graph_recapture_stalls_total counter\n"
+                 "psionic_rc10_graph_recapture_stalls_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_varloop_enabled gauge\n"
+                 "psionic_rc10_varloop_enabled{model_name=\"%s\",lossless=\"%d\"} %d\n"
+                 "# TYPE psionic_rc10_varloop_fast_steps_total counter\n"
+                 "psionic_rc10_varloop_fast_steps_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_varloop_full_steps_total counter\n"
+                 "psionic_rc10_varloop_full_steps_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_varloop_drafted_total counter\n"
+                 "psionic_rc10_varloop_drafted_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_varloop_accepted_total counter\n"
+                 "psionic_rc10_varloop_accepted_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_spec_rounds_total counter\n"
+                 "psionic_rc10_spec_rounds_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_spec_drafted_total counter\n"
+                 "psionic_rc10_spec_drafted_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_spec_accepted_total counter\n"
+                 "psionic_rc10_spec_accepted_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_ngram_proposals_total counter\n"
+                 "psionic_rc10_ngram_proposals_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_ngram_drafted_total counter\n"
+                 "psionic_rc10_ngram_drafted_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_scaffold_skip_drafted_total counter\n"
+                 "psionic_rc10_scaffold_skip_drafted_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_scaffold_skip_accepted_total counter\n"
+                 "psionic_rc10_scaffold_skip_accepted_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_sm120_fp4_fp8_active gauge\n"
+                 "psionic_rc10_sm120_fp4_fp8_active{model_name=\"%s\"} %d\n",
+                 mid, (long long)rc10.l2_pinned_bytes,
+                 mid, (long long)rc10.l2_persist_limit_bytes,
+                 mid, (unsigned long long)rc10.graph_captures,
+                 mid, (unsigned long long)rc10.graph_replays,
+                 mid, (unsigned long long)rc10.graph_recapture_stalls,
+                 mid, rc10.varloop_lossless, rc10.varloop_enabled,
+                 mid, (unsigned long long)rc10.varloop_fast_steps,
+                 mid, (unsigned long long)rc10.varloop_full_steps,
+                 mid, (unsigned long long)rc10.varloop_drafted,
+                 mid, (unsigned long long)rc10.varloop_accepted,
+                 mid, (unsigned long long)rc10.spec_rounds,
+                 mid, (unsigned long long)rc10.spec_drafted,
+                 mid, (unsigned long long)rc10.spec_accepted,
+                 mid, (unsigned long long)rc10.ngram_proposals,
+                 mid, (unsigned long long)rc10.ngram_drafted,
+                 mid, (unsigned long long)sc_dr,
+                 mid, (unsigned long long)sc_ac,
+                 mid, rc10.sm120_fp4_fp8_active);
+        buf_adds(&out, line);
+    }
 #ifdef INKLING_HAS_BATCH_SCHEDULER
     {
         int m_slots = sv->max_slots > 0 ? sv->max_slots : 1;
@@ -6458,6 +6814,18 @@ int main(int argc, char **argv) {
     int64_t l3_max_write_gib_day = -1;
     int max_body_mb = 4;
     int probe_hw = 0;
+    int varloop_en = 0;
+    int varloop_lossless = 0;
+    float varloop_margin = 1.5f;
+    float varloop_entropy = 0.65f;
+    {
+        const char *vl_env = getenv("INK_VARLOOP_LOSSLESS");
+        if (vl_env && vl_env[0] && vl_env[0] != '0') { varloop_en = 1; varloop_lossless = 1; }
+        else {
+            const char *v2 = getenv("INK_VARLOOP");
+            if (v2 && v2[0] && v2[0] != '0') { varloop_en = 1; varloop_lossless = 0; }
+        }
+    }
     int max_slots = 4;
     {
         const char *ms_env = getenv("PSIONIC_MAX_SLOTS");
@@ -6512,6 +6880,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--l3-max-gib") && i + 1 < argc) l3_max_gib = strtoll(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--l3-max-write-gib-per-day") && i + 1 < argc) l3_max_write_gib_day = strtoll(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--max-body-mb") && i + 1 < argc) max_body_mb = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--varloop")) { varloop_en = 1; varloop_lossless = 0; }
+        else if (!strcmp(argv[i], "--varloop-lossless")) { varloop_en = 1; varloop_lossless = 1; }
+        else if (!strcmp(argv[i], "--varloop-margin") && i + 1 < argc) varloop_margin = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--varloop-entropy") && i + 1 < argc) varloop_entropy = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--probe-hw")) probe_hw = 1;
     }
     if (probe_hw) {
@@ -6628,6 +7000,18 @@ int main(int argc, char **argv) {
         ink_mutex_destroy(&sv.state_mu);
         return 1;
     }
+    if (varloop_en) {
+        if (ink_session_set_varloop(sv.sess, 1, varloop_lossless, varloop_margin, varloop_entropy) != 0) {
+            fprintf(stderr, "[psionic-inkling-serve] ink_session_set_varloop failed\n");
+            ink_close(sv.sess);
+            ink_cond_destroy(&sv.telem_cv);
+            ink_mutex_destroy(&sv.telem_mu);
+            ink_mutex_destroy(&sv.sess_mu);
+            ink_mutex_destroy(&sv.state_mu);
+            return 1;
+        }
+    }
+    ink_session_get_rc10_stats(sv.sess, &sv.last_rc10);
     if (vocab_table_build(&sv) != 0) {
         fprintf(stderr, "[psionic-inkling-serve] failed to build vocab table\n");
         ink_close(sv.sess);

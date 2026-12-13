@@ -768,3 +768,945 @@ il_test_fill :: (dst:[]f32, seed:int, scale:f32) #effects(all) {
     #assert inkling_loop_decode_token(cfg, 1, inp[4..<8], rw[..], es[..], kv2[..], o2[4..<8]) == InklingLoopStatus.ok;
     for i: 0..<8 { d := o1[i] - o2[i]; if d < 0.0f32 { d = -d; } #assert d < 0.000001f32; }
 }
+
+// ============================================================================
+// RC-10 (psionic#1253): Margin/Entropy-Gated Varloop (K=2 vs K=3), Lossless
+// 3-Loop Target Verification, 128-Expert Warp-Ballot MoE Dedup, & Tool Skip
+// ============================================================================
+
+INKLING_VARLOOP_MAX_DRAFT :: 8;
+INKLING_MOE_MAX_BATCH     :: 8;
+INKLING_MOE_EXPERTS_128   :: 128;
+INKLING_MOE_TOPK_8        :: 8;
+INKLING_REF_MAX_VOCAB     :: 16;
+
+InklingVarloopPolicy :: struct {
+    min_loops: int;
+    max_loops: int;
+    tau_margin: f32;
+    max_entropy: f32;
+    lossless_verify: bool;
+    max_draft_tokens: int;
+}
+
+InklingVarloopDecision :: struct {
+    status: InklingLoopStatus;
+    selected_loops: int;
+    fast_exit: bool;
+    requires_target_verify: bool;
+    top1_id: int;
+    top2_id: int;
+    margin: f32;
+    norm_entropy: f32;
+}
+
+InklingVarloopVerifyResult :: struct {
+    status: InklingLoopStatus;
+    accepted_count: int;
+    emitted_count: int;
+    final_token: s32;
+    all_accepted: bool;
+    kv_rollback: int;
+    next_pos: int;
+}
+
+InklingVarloopDecodeStats :: struct {
+    status: InklingLoopStatus;
+    emitted_tokens: int;
+    draft_proposals: int;
+    draft_accepted: int;
+    verify_batches: int;
+    full_single_steps: int;
+}
+
+InklingMoeDedupSummary :: struct {
+    status: InklingLoopStatus;
+    n_unique: int;
+    total_assignments: int;
+    word_mask: [4] u32;
+}
+
+il_finite_nonneg :: (x: f32) -> bool #effects(all) {
+    return x >= 0.0f32 && x <= 1000000.0f32;
+}
+
+il_finite_logit :: (x: f32) -> bool #effects(all) {
+    return x >= -1000000.0f32 && x <= 1000000.0f32;
+}
+
+inkling_varloop_admit_policy :: (cfg: InklingLoopConfig, pol: InklingVarloopPolicy) -> InklingLoopStatus #export_c #effects(all) {
+    p := inkling_loop_plan(cfg);
+    if p.status != InklingLoopStatus.ok { return p.status; }
+    if pol.min_loops < 1 || pol.min_loops > pol.max_loops || pol.max_loops != cfg.loop_count {
+        return InklingLoopStatus.pass;
+    }
+    if !il_finite_nonneg(pol.tau_margin) || !il_finite_nonneg(pol.max_entropy) {
+        return InklingLoopStatus.shape;
+    }
+    if pol.max_draft_tokens < 1 || pol.max_draft_tokens > INKLING_VARLOOP_MAX_DRAFT {
+        return InklingLoopStatus.limit;
+    }
+    return InklingLoopStatus.ok;
+}
+
+// O(1) GPU-readback varloop gate from top-2 logits (with exact 2-candidate normalized Shannon entropy).
+inkling_varloop_decide_top2 :: (
+    min_loops: int,
+    max_loops: int,
+    tau_margin: f32,
+    max_entropy: f32,
+    lossless_verify: bool,
+    top1_logit: f32,
+    top1_id: int,
+    top2_logit: f32,
+    top2_id: int
+) -> InklingVarloopDecision #export_c #effects(all) {
+    if min_loops < 1 || min_loops > max_loops || max_loops > INKLING_LOOP_MAX_PASSES {
+        return InklingVarloopDecision.{status=InklingLoopStatus.pass};
+    }
+    if !il_finite_nonneg(tau_margin) || !il_finite_nonneg(max_entropy) {
+        return InklingVarloopDecision.{status=InklingLoopStatus.shape};
+    }
+    if !il_finite_logit(top1_logit) || !il_finite_logit(top2_logit) {
+        return InklingVarloopDecision.{status=InklingLoopStatus.shape};
+    }
+    if top1_id < 0 || top2_id < 0 || top1_id == top2_id || top1_logit < top2_logit {
+        return InklingVarloopDecision.{status=InklingLoopStatus.shape};
+    }
+    margin := top1_logit - top2_logit;
+    m := cast(f64) margin;
+    em := exp(-m);
+    // Exact binary normalized Shannon entropy H_2(margin) in [0, 1] without 0*log(0) singularities.
+    h2 := cast(f32) ((log(1.0 + em) + (m * em) / (1.0 + em)) / 0.6931471805599453);
+    fast := margin >= tau_margin && h2 <= max_entropy;
+    sel := ifx fast then min_loops else max_loops;
+    verify := fast && lossless_verify && (min_loops < max_loops);
+    return InklingVarloopDecision.{
+        status=InklingLoopStatus.ok,
+        selected_loops=sel,
+        fast_exit=fast,
+        requires_target_verify=verify,
+        top1_id=top1_id,
+        top2_id=top2_id,
+        margin=margin,
+        norm_entropy=h2
+    };
+}
+
+// Full-vocabulary margin + normalized Shannon entropy H(p)/ln(V) varloop decision.
+inkling_varloop_decide_logits :: (
+    cfg: InklingLoopConfig,
+    pol: InklingVarloopPolicy,
+    logits: [] const f32
+) -> InklingVarloopDecision #export_c #effects(all) {
+    st := inkling_varloop_admit_policy(cfg, pol);
+    if st != InklingLoopStatus.ok {
+        return InklingVarloopDecision.{status=st};
+    }
+    if logits.count < 2 {
+        return InklingVarloopDecision.{status=InklingLoopStatus.shape};
+    }
+    for i: 0..<logits.count {
+        if !il_finite_logit(logits[i]) {
+            return InklingVarloopDecision.{status=InklingLoopStatus.shape};
+        }
+    }
+    top1_id := 0;
+    top1_val := logits[0];
+    top2_id := 1;
+    top2_val := logits[1];
+    if logits[1] > logits[0] {
+        top1_id = 1;
+        top1_val = logits[1];
+        top2_id = 0;
+        top2_val = logits[0];
+    }
+    for i: 2..<logits.count {
+        v := logits[i];
+        if v > top1_val {
+            top2_id = top1_id;
+            top2_val = top1_val;
+            top1_id = i;
+            top1_val = v;
+        } else if v > top2_val {
+            top2_id = i;
+            top2_val = v;
+        }
+    }
+    zsum: f64 = 0.0;
+    wdsum: f64 = 0.0;
+    for i: 0..<logits.count {
+        d := cast(f64) (logits[i] - top1_val);
+        w := exp(d);
+        zsum += w;
+        wdsum += w * d;
+    }
+    hn := cast(f32) ((log(zsum) - wdsum / zsum) / log(cast(f64) logits.count));
+    margin := top1_val - top2_val;
+    fast := margin >= pol.tau_margin && hn <= pol.max_entropy;
+    sel := ifx fast then pol.min_loops else pol.max_loops;
+    verify := fast && pol.lossless_verify && (pol.min_loops < pol.max_loops);
+    return InklingVarloopDecision.{
+        status=InklingLoopStatus.ok,
+        selected_loops=sel,
+        fast_exit=fast,
+        requires_target_verify=verify,
+        top1_id=top1_id,
+        top2_id=top2_id,
+        margin=margin,
+        norm_entropy=hn
+    };
+}
+
+// Lossless greedy target verification for 2-loop varloop / dspark / N-gram draft batches:
+// Given `draft_count` proposed tokens at positions `pos_before + 1 .. pos_before + draft_count`
+// and `draft_count + 1` target argmax predictions from a single K=3 verification pass over
+// `[cur_tok, draft_0, ..., draft_{draft_count-1}]`, commits the longest matching prefix plus
+// the exact K=3 correction/bonus token `target_argmax[accepted_count]`.
+inkling_varloop_verify_greedy :: (
+    pos_before: int,
+    max_seq: int,
+    draft_tokens: [] const s32,
+    draft_count: int,
+    target_argmax: [] const s32,
+    out_committed: [] s32
+) -> InklingVarloopVerifyResult #export_c #effects(all) {
+    if draft_count < 1 || draft_count > INKLING_VARLOOP_MAX_DRAFT {
+        return InklingVarloopVerifyResult.{status=InklingLoopStatus.limit};
+    }
+    if pos_before < 0 || pos_before + draft_count >= max_seq {
+        return InklingVarloopVerifyResult.{status=InklingLoopStatus.shape};
+    }
+    if draft_tokens.count < draft_count || target_argmax.count < draft_count + 1 || out_committed.count < draft_count + 1 {
+        return InklingVarloopVerifyResult.{status=InklingLoopStatus.capacity};
+    }
+    for i: 0..<draft_count {
+        if draft_tokens[i] < 0 { return InklingVarloopVerifyResult.{status=InklingLoopStatus.shape}; }
+    }
+    for i: 0..<(draft_count + 1) {
+        if target_argmax[i] < 0 { return InklingVarloopVerifyResult.{status=InklingLoopStatus.shape}; }
+    }
+    accepted := 0;
+    while accepted < draft_count && draft_tokens[accepted] == target_argmax[accepted] {
+        out_committed[accepted] = target_argmax[accepted];
+        accepted += 1;
+    }
+    final_tok := target_argmax[accepted];
+    out_committed[accepted] = final_tok;
+    emitted := accepted + 1;
+    return InklingVarloopVerifyResult.{
+        status=InklingLoopStatus.ok,
+        accepted_count=accepted,
+        emitted_count=emitted,
+        final_token=final_tok,
+        all_accepted=(accepted == draft_count),
+        kv_rollback=draft_count - accepted,
+        next_pos=pos_before + emitted
+    };
+}
+
+il_argmax_logits :: (logits: [] const f32, vocab: int) -> s32 #effects(all) {
+    best_i := 0;
+    best_v := logits[0];
+    for i: 1..<vocab {
+        if logits[i] > best_v {
+            best_v = logits[i];
+            best_i = i;
+        }
+    }
+    return cast(s32) best_i;
+}
+
+il_project_head :: (w: [] const f32, x: [] const f32, out: [] f32, vocab: int, dim: int) #effects(all) {
+    for r: 0..<vocab {
+        acc: f32 = 0.0f32;
+        base := r * dim;
+        for c: 0..<dim { acc += w[base + c] * x[c]; }
+        out[r] = acc;
+    }
+}
+
+// Reference end-to-end lossless varloop autoregressive decoder on the full-math Looped MoE
+// transformer: starting at `start_pos` (e.g. after prefilling `0..<start_pos` into k_cache/v_cache),
+// drafts up to `pol.max_draft_tokens` tokens using `pol.min_loops` (e.g. K=2) whenever
+// `inkling_varloop_decide_logits` gates fast_exit, then verifies in a K=max_loops target pass
+// so emitted tokens and committed KV state match pure K=max_loops 100% bit-for-bit.
+inkling_moe_decode_varloop_lossless :: (
+    cfg: InklingLoopConfig,
+    pol: InklingVarloopPolicy,
+    w: InklingMoEWeights,
+    embed_table: [] const f32,   // [vocab * dim]
+    lm_head: [] const f32,       // [vocab * dim]
+    vocab: int,
+    start_pos: int,
+    seed_token: s32,
+    n_generate: int,
+    k_cache: [] f32,
+    v_cache: [] f32,
+    out_tokens: [] s32
+) -> InklingVarloopDecodeStats #export_c #effects(all) {
+    st := inkling_varloop_admit_policy(cfg, pol);
+    if st != InklingLoopStatus.ok { return InklingVarloopDecodeStats.{status=st}; }
+    if !pol.lossless_verify { return InklingVarloopDecodeStats.{status=InklingLoopStatus.pass}; }
+    p := inkling_loop_plan(cfg);
+    vst := il_moe_validate(cfg, w, p.kv_slots, k_cache.count, v_cache.count);
+    if vst != InklingLoopStatus.ok { return InklingVarloopDecodeStats.{status=vst}; }
+    if vocab < 2 || vocab > INKLING_REF_MAX_VOCAB { return InklingVarloopDecodeStats.{status=InklingLoopStatus.limit}; }
+    if seed_token < 0 || cast(int) seed_token >= vocab { return InklingVarloopDecodeStats.{status=InklingLoopStatus.shape}; }
+    if start_pos < 0 || n_generate < 1 || start_pos + n_generate > cfg.max_seq {
+        return InklingVarloopDecodeStats.{status=InklingLoopStatus.shape};
+    }
+    if embed_table.count < vocab * cfg.dim || lm_head.count < vocab * cfg.dim || out_tokens.count < n_generate {
+        return InklingVarloopDecodeStats.{status=InklingLoopStatus.capacity};
+    }
+
+    d := cfg.dim;
+    fast_cfg := cfg;
+    fast_cfg.loop_count = pol.min_loops;
+    fast_p := inkling_loop_plan(fast_cfg);
+    fast_kv_len := fast_p.kv_slots * d;
+
+    // Scratch KV copy for min_loops draft lookahead (exact K=min_loops logical slot prefix).
+    k_draft: [INKLING_LOOP_MAX_PASSES * 4 * INKLING_REF_MAX_SEQ * INKLING_REF_MAX_DIM] f32;
+    v_draft: [INKLING_LOOP_MAX_PASSES * 4 * INKLING_REF_MAX_SEQ * INKLING_REF_MAX_DIM] f32;
+
+    pos := start_pos;
+    cur_tok := seed_token;
+    emitted := 0;
+    proposals := 0;
+    accepted_sum := 0;
+    verify_batches := 0;
+    single_steps := 0;
+
+    h_in: [INKLING_REF_MAX_DIM] f32;
+    h_out: [INKLING_REF_MAX_DIM] f32;
+    logits: [INKLING_REF_MAX_VOCAB] f32;
+    draft_toks: [INKLING_VARLOOP_MAX_DRAFT] s32;
+    targ_toks: [INKLING_VARLOOP_MAX_DRAFT + 1] s32;
+    committed: [INKLING_VARLOOP_MAX_DRAFT + 1] s32;
+
+    while emitted < n_generate {
+        rem := n_generate - emitted;
+        max_k := pol.max_draft_tokens;
+        if max_k > rem - 1 { max_k = rem - 1; } // mutant: equivalent (max_k >= rem - 1 assigns identical rem - 1 on equality)
+
+        draft_n := 0;
+        if pol.min_loops < pol.max_loops && max_k > 0 { // mutant: equivalent (at max_k == 0, step loop 0..<0 runs 0 times and draft_n stays 0)
+            for i: 0..<fast_kv_len { k_draft[i] = k_cache[i]; v_draft[i] = v_cache[i]; }
+            dtok := cur_tok;
+            for step: 0..<max_k {
+                eoff := cast(int) dtok * d;
+                for c: 0..<d { h_in[c] = embed_table[eoff + c]; }
+                st_f := inkling_moe_decode_token(fast_cfg, w, pos + step, h_in[0..<d], k_draft[0..<fast_kv_len], v_draft[0..<fast_kv_len], h_out[0..<d]);
+                if st_f != InklingLoopStatus.ok { return InklingVarloopDecodeStats.{status=st_f}; }
+                il_project_head(lm_head, h_out[0..<d], logits[0..<vocab], vocab, d);
+                dec := inkling_varloop_decide_logits(cfg, pol, logits[0..<vocab]);
+                if dec.status != InklingLoopStatus.ok { return InklingVarloopDecodeStats.{status=dec.status}; }
+                if !dec.fast_exit { break; }
+                dtok = cast(s32) dec.top1_id;
+                draft_toks[draft_n] = dtok;
+                draft_n += 1;
+            }
+        }
+
+        if draft_n == 0 {
+            eoff := cast(int) cur_tok * d;
+            for c: 0..<d { h_in[c] = embed_table[eoff + c]; }
+            st_s := inkling_moe_decode_token(cfg, w, pos, h_in[0..<d], k_cache, v_cache, h_out[0..<d]);
+            if st_s != InklingLoopStatus.ok { return InklingVarloopDecodeStats.{status=st_s}; }
+            il_project_head(lm_head, h_out[0..<d], logits[0..<vocab], vocab, d);
+            nxt := il_argmax_logits(logits[0..<vocab], vocab);
+            out_tokens[emitted] = nxt;
+            cur_tok = nxt;
+            pos += 1;
+            emitted += 1;
+            single_steps += 1;
+        } else {
+            proposals += draft_n;
+            verify_batches += 1;
+            for j: 0..<(draft_n + 1) {
+                in_tok := ifx j == 0 then cur_tok else draft_toks[j - 1];
+                eoff := cast(int) in_tok * d;
+                for c: 0..<d { h_in[c] = embed_table[eoff + c]; }
+                st_v := inkling_moe_decode_token(cfg, w, pos + j, h_in[0..<d], k_cache, v_cache, h_out[0..<d]);
+                if st_v != InklingLoopStatus.ok { return InklingVarloopDecodeStats.{status=st_v}; }
+                il_project_head(lm_head, h_out[0..<d], logits[0..<vocab], vocab, d);
+                targ_toks[j] = il_argmax_logits(logits[0..<vocab], vocab);
+            }
+            vr := inkling_varloop_verify_greedy(pos, cfg.max_seq, draft_toks[0..<draft_n], draft_n, targ_toks[0..<draft_n + 1], committed[0..<draft_n + 1]);
+            if vr.status != InklingLoopStatus.ok { return InklingVarloopDecodeStats.{status=vr.status}; }
+            accepted_sum += vr.accepted_count;
+            for j: 0..<vr.emitted_count {
+                out_tokens[emitted + j] = committed[j];
+            }
+            cur_tok = vr.final_token;
+            pos = vr.next_pos;
+            emitted += vr.emitted_count;
+        }
+    }
+
+    return InklingVarloopDecodeStats.{
+        status=InklingLoopStatus.ok,
+        emitted_tokens=emitted,
+        draft_proposals=proposals,
+        draft_accepted=accepted_sum,
+        verify_batches=verify_batches,
+        full_single_steps=single_steps
+    };
+}
+
+// 128-expert warp-ballot (4 x u32) T = 1..8 MoE deduplication oracle matching CUDA & Metal 4.
+inkling_moe_dedup_128 :: (
+    topk_ids: [] const s32,
+    n_tokens: int,
+    top_k: int,
+    n_experts: int,
+    unique_experts: [] s32,
+    expert_tok_mask: [] u8,
+    expert_assign_off: [] s32,
+    gather_tok: [] s32,
+    scatter_slot: [] s32
+) -> InklingMoeDedupSummary #export_c #effects(all) {
+    if n_tokens < 1 || n_tokens > INKLING_MOE_MAX_BATCH || top_k < 1 || top_k > INKLING_MOE_TOPK_8 {
+        return InklingMoeDedupSummary.{status=InklingLoopStatus.shape};
+    }
+    if n_experts < 1 || n_experts > INKLING_MOE_EXPERTS_128 || top_k > n_experts {
+        return InklingMoeDedupSummary.{status=InklingLoopStatus.limit};
+    }
+    total := n_tokens * top_k;
+    if topk_ids.count < total || gather_tok.count < total || scatter_slot.count < total {
+        return InklingMoeDedupSummary.{status=InklingLoopStatus.capacity};
+    }
+
+    word_mask: [4] u32;
+    tok_bits: [INKLING_MOE_EXPERTS_128] u8;
+    counts: [INKLING_MOE_EXPERTS_128] s32;
+
+    for t: 0..<n_tokens {
+        tbit := cast(u8) (1 << t);
+        for k: 0..<top_k {
+            e := cast(int) topk_ids[t * top_k + k];
+            if e < 0 || e >= n_experts {
+                return InklingMoeDedupSummary.{status=InklingLoopStatus.shape};
+            }
+            word_mask[e >> 5] = word_mask[e >> 5] | (cast(u32) 1 << cast(u32) (e & 31));
+            tok_bits[e] = tok_bits[e] | tbit;
+            counts[e] += 1;
+        }
+    }
+
+    n_unique := 0;
+    for e: 0..<n_experts {
+        if counts[e] > 0 { n_unique += 1; } // mutant: equivalent (counts[e] >= 0 so != 0 is identical to > 0)
+    }
+    if unique_experts.count < n_unique || expert_tok_mask.count < n_unique || expert_assign_off.count < n_unique + 1 {
+        return InklingMoeDedupSummary.{status=InklingLoopStatus.capacity};
+    }
+
+    write_cur: [INKLING_MOE_EXPERTS_128] s32;
+    running: s32 = 0;
+    u := 0;
+    for e: 0..<n_experts {
+        if counts[e] > 0 { // mutant: equivalent (counts[e] >= 0 so != 0 is identical to > 0)
+            unique_experts[u] = cast(s32) e;
+            expert_tok_mask[u] = tok_bits[e];
+            expert_assign_off[u] = running;
+            write_cur[e] = running;
+            running += counts[e];
+            u += 1;
+        }
+    }
+    expert_assign_off[n_unique] = running;
+
+    for t: 0..<n_tokens {
+        for k: 0..<top_k {
+            slot := t * top_k + k;
+            e := cast(int) topk_ids[slot];
+            dst := cast(int) write_cur[e];
+            gather_tok[dst] = cast(s32) t;
+            scatter_slot[dst] = cast(s32) slot;
+            write_cur[e] = cast(s32) (dst + 1);
+        }
+    }
+
+    return InklingMoeDedupSummary.{
+        status=InklingLoopStatus.ok,
+        n_unique=n_unique,
+        total_assignments=total,
+        word_mask=word_mask
+    };
+}
+
+il_find_sub :: (s: string, from: int, needle: string) -> int #effects(all) {
+    if needle.count == 0 || from < 0 { return -1; }
+    i := from;
+    while i + needle.count <= s.count {
+        if s[i..<i + needle.count] == needle { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+// Returns the byte offset immediately after the last unclosed "<|content_invoke_tool_json|>{"
+// marker in `acc`, or -1 if none is open (closed by "<|content_end|>").
+inkling_invoke_tool_open_end :: (acc: string) -> int #export_c #effects(all) {
+    open_tag := "<|content_invoke_tool_json|>{";
+    close_tag := "<|content_end|>";
+    last_pos := -1;
+    scan := 0;
+    while true {
+        p := il_find_sub(acc, scan, open_tag);
+        if p < 0 { break; }
+        last_pos = p;
+        scan = p + open_tag.count;
+    }
+    if last_pos < 0 { return -1; }
+    after_open := last_pos + open_tag.count;
+    if il_find_sub(acc, after_open, close_tag) != -1 { return -1; }
+    return after_open;
+}
+
+#test "varloop policy admission, top2 binary entropy gate, full-vocab logits gate, and refusals" {
+    ink3 := InklingLoopConfig.{prelude_layers=6, loop_layers=12, postlude_layers=6, loop_count=3, dim=2304, experts=128, top_k=8, max_seq=32768};
+    pol_ok := InklingVarloopPolicy.{min_loops=2, max_loops=3, tau_margin=2.0f32, max_entropy=0.5f32, lossless_verify=true, max_draft_tokens=4};
+    #assert inkling_varloop_admit_policy(ink3, pol_ok) == InklingLoopStatus.ok;
+
+    // Exact boundary admissions: min_loops=1, min_loops=max_loops=3, tau_margin=0, tau_margin=1e6, max_entropy=0, max_entropy=1e6, draft=1, draft=8.
+    p_min := InklingVarloopPolicy.{min_loops=1, max_loops=3, tau_margin=0.0f32, max_entropy=0.0f32, lossless_verify=false, max_draft_tokens=1};
+    p_max := InklingVarloopPolicy.{min_loops=3, max_loops=3, tau_margin=1000000.0f32, max_entropy=1000000.0f32, lossless_verify=true, max_draft_tokens=INKLING_VARLOOP_MAX_DRAFT};
+    #assert inkling_varloop_admit_policy(ink3, p_min) == InklingLoopStatus.ok;
+    #assert inkling_varloop_admit_policy(ink3, p_max) == InklingLoopStatus.ok;
+
+    // Admission refusals across every boundary.
+    bad_cfg := ink3; bad_cfg.loop_count = 0;
+    #assert inkling_varloop_admit_policy(bad_cfg, pol_ok) == InklingLoopStatus.pass;
+    p_ml0 := pol_ok; p_ml0.min_loops = 0;
+    p_mgt := pol_ok; p_mgt.min_loops = 4;
+    p_mx2 := pol_ok; p_mx2.max_loops = 2;
+    p_mx4 := pol_ok; p_mx4.max_loops = 4;
+    #assert inkling_varloop_admit_policy(ink3, p_ml0) == InklingLoopStatus.pass;
+    #assert inkling_varloop_admit_policy(ink3, p_mgt) == InklingLoopStatus.pass;
+    #assert inkling_varloop_admit_policy(ink3, p_mx2) == InklingLoopStatus.pass;
+    #assert inkling_varloop_admit_policy(ink3, p_mx4) == InklingLoopStatus.pass;
+
+    nan_v: f32 = 0.0f32 / 0.0f32;
+    p_ntau := pol_ok; p_ntau.tau_margin = -0.001f32;
+    p_htau := pol_ok; p_htau.tau_margin = 1000001.0f32;
+    p_qtau := pol_ok; p_qtau.tau_margin = nan_v;
+    p_nent := pol_ok; p_nent.max_entropy = -0.001f32;
+    p_hent := pol_ok; p_hent.max_entropy = 1000001.0f32;
+    p_qent := pol_ok; p_qent.max_entropy = nan_v;
+    #assert inkling_varloop_admit_policy(ink3, p_ntau) == InklingLoopStatus.shape;
+    #assert inkling_varloop_admit_policy(ink3, p_htau) == InklingLoopStatus.shape;
+    #assert inkling_varloop_admit_policy(ink3, p_qtau) == InklingLoopStatus.shape;
+    #assert inkling_varloop_admit_policy(ink3, p_nent) == InklingLoopStatus.shape;
+    #assert inkling_varloop_admit_policy(ink3, p_hent) == InklingLoopStatus.shape;
+    #assert inkling_varloop_admit_policy(ink3, p_qent) == InklingLoopStatus.shape;
+
+    p_d0 := pol_ok; p_d0.max_draft_tokens = 0;
+    p_d9 := pol_ok; p_d9.max_draft_tokens = INKLING_VARLOOP_MAX_DRAFT + 1;
+    #assert inkling_varloop_admit_policy(ink3, p_d0) == InklingLoopStatus.limit;
+    #assert inkling_varloop_admit_policy(ink3, p_d9) == InklingLoopStatus.limit;
+
+    // Top-2 binary entropy exact math & boundary checks:
+    // At equal logits (margin == 0), binary normalized entropy is exactly 1.0.
+    d_eq := inkling_varloop_decide_top2(2, 3, 0.0f32, 1.0f32, true, 5.0f32, 10, 5.0f32, 20);
+    #assert d_eq.status == InklingLoopStatus.ok && d_eq.fast_exit && d_eq.selected_loops == 2 && d_eq.requires_target_verify;
+    #assert d_eq.margin == 0.0f32 && d_eq.norm_entropy > 0.99999f32 && d_eq.norm_entropy <= 1.00001f32;
+
+    // At margin = ln(3) = 1.0986123, p1 = 0.75, p2 = 0.25 -> H_2 = 2 - 0.75*log2(3) = 0.81127812 (kills +,-,*,/ mutants in h2!).
+    d_ln3 := inkling_varloop_decide_top2(2, 3, 1.0986123f32, 0.82f32, true, 2.0986123f32, 4, 1.0f32, 7);
+    eh_diff := d_ln3.norm_entropy - 0.81127812f32;
+    if eh_diff < 0.0f32 { eh_diff = -eh_diff; }
+    #assert d_ln3.status == InklingLoopStatus.ok && eh_diff < 0.0001f32 && d_ln3.fast_exit && d_ln3.selected_loops == 2;
+
+    // Margin passed, entropy failed -> selects max_loops = 3, requires_target_verify = false.
+    d_efail := inkling_varloop_decide_top2(2, 3, 1.0f32, 0.80f32, true, 2.0986123f32, 4, 1.0f32, 7);
+    #assert d_efail.status == InklingLoopStatus.ok && !d_efail.fast_exit && d_efail.selected_loops == 3 && !d_efail.requires_target_verify;
+
+    // Entropy passed, margin failed -> selects max_loops = 3.
+    d_mfail := inkling_varloop_decide_top2(2, 3, 2.5f32, 0.95f32, true, 3.0f32, 4, 1.0f32, 7);
+    #assert d_mfail.status == InklingLoopStatus.ok && !d_mfail.fast_exit && d_mfail.selected_loops == 3 && !d_mfail.requires_target_verify;
+
+    // Exact equality on tau_margin and max_entropy passes; lossless_verify=false or min==max disables requires_target_verify.
+    d_exact := inkling_varloop_decide_top2(2, 3, 2.0f32, d_ln3.norm_entropy, false, 3.0f32, 0, 1.0f32, 1);
+    #assert d_exact.fast_exit && !d_exact.requires_target_verify && d_exact.selected_loops == 2;
+    d_samek := inkling_varloop_decide_top2(3, 3, 0.0f32, 1.0f32, true, 4.0f32, 1, 1.0f32, 0);
+    #assert d_samek.fast_exit && !d_samek.requires_target_verify && d_samek.selected_loops == 3;
+    d_maxk := inkling_varloop_decide_top2(1, INKLING_LOOP_MAX_PASSES, 0.0f32, 1.0f32, true, 100.0f32, 2, 0.0f32, 3);
+    #assert d_maxk.status == InklingLoopStatus.ok && d_maxk.norm_entropy < 0.00001f32 && d_maxk.selected_loops == 1;
+
+    // Top-2 refusals.
+    #assert inkling_varloop_decide_top2(0, 3, 1.0f32, 1.0f32, true, 2.0f32, 0, 1.0f32, 1).status == InklingLoopStatus.pass;
+    #assert inkling_varloop_decide_top2(4, 3, 1.0f32, 1.0f32, true, 2.0f32, 0, 1.0f32, 1).status == InklingLoopStatus.pass;
+    #assert inkling_varloop_decide_top2(2, 17, 1.0f32, 1.0f32, true, 2.0f32, 0, 1.0f32, 1).status == InklingLoopStatus.pass;
+    #assert inkling_varloop_decide_top2(2, 3, -0.1f32, 1.0f32, true, 2.0f32, 0, 1.0f32, 1).status == InklingLoopStatus.shape;
+    #assert inkling_varloop_decide_top2(2, 3, 1.0f32, -0.1f32, true, 2.0f32, 0, 1.0f32, 1).status == InklingLoopStatus.shape;
+    #assert inkling_varloop_decide_top2(2, 3, 1.0f32, 1.0f32, true, -1000001.0f32, 0, -1000002.0f32, 1).status == InklingLoopStatus.shape;
+    #assert inkling_varloop_decide_top2(2, 3, 1.0f32, 1.0f32, true, 1000001.0f32, 0, 1.0f32, 1).status == InklingLoopStatus.shape;
+    #assert inkling_varloop_decide_top2(2, 3, 1.0f32, 1.0f32, true, 2.0f32, 0, nan_v, 1).status == InklingLoopStatus.shape;
+    #assert inkling_varloop_decide_top2(2, 3, 1.0f32, 1.0f32, true, 2.0f32, -1, 1.0f32, 1).status == InklingLoopStatus.shape;
+    #assert inkling_varloop_decide_top2(2, 3, 1.0f32, 1.0f32, true, 2.0f32, 0, 1.0f32, -1).status == InklingLoopStatus.shape;
+    #assert inkling_varloop_decide_top2(2, 3, 1.0f32, 1.0f32, true, 2.0f32, 2, 1.0f32, 2).status == InklingLoopStatus.shape;
+    #assert inkling_varloop_decide_top2(2, 3, 1.0f32, 1.0f32, true, 1.0f32, 0, 2.0f32, 1).status == InklingLoopStatus.shape;
+
+    // Full-vocabulary decide_logits: tie-breaking, exact entropy, and refusals.
+    unif4 := [4] f32.[2.5f32, 2.5f32, 2.5f32, 2.5f32];
+    pol_all := InklingVarloopPolicy.{min_loops=2, max_loops=3, tau_margin=0.0f32, max_entropy=1.0f32, lossless_verify=true, max_draft_tokens=4};
+    du := inkling_varloop_decide_logits(ink3, pol_all, unif4[..]);
+    #assert du.status == InklingLoopStatus.ok && du.top1_id == 0 && du.top2_id == 1 && du.margin == 0.0f32;
+    #assert du.norm_entropy > 0.99999f32 && du.norm_entropy <= 1.00001f32 && du.fast_exit && du.requires_target_verify;
+
+    // Peak at index 2 with runner-up tie at indices 1 and 3 -> top1=2, top2=1 (lowest index wins tie!).
+    skew4 := [4] f32.[-1.0f32, 1.0f32, 4.0f32, 1.0f32];
+    ds := inkling_varloop_decide_logits(ink3, pol_ok, skew4[..]);
+    #assert ds.status == InklingLoopStatus.ok && ds.top1_id == 2 && ds.top2_id == 1 && ds.margin == 3.0f32;
+    #assert ds.fast_exit && ds.selected_loops == 2 && ds.norm_entropy > 0.15f32 && ds.norm_entropy < 0.35f32;
+
+    // Peak at index 1 > index 0, then higher peak at index 3 -> exercises swap in [0,1] and top1->top2 shift at i=3!
+    climb4 := [4] f32.[0.5f32, 2.0f32, 1.0f32, 5.0f32];
+    dc := inkling_varloop_decide_logits(ink3, pol_ok, climb4[..]);
+    #assert dc.top1_id == 3 && dc.top2_id == 1 && dc.margin == 3.0f32;
+    // Two-element [5, 2] and [2, 5] verify exact [0, 1] initialization and swap (top2_id == 0 vs 1).
+    pair01 := [2] f32.[5.0f32, 2.0f32];
+    dp01 := inkling_varloop_decide_logits(ink3, pol_ok, pair01[..]);
+    #assert dp01.top1_id == 0 && dp01.top2_id == 1 && dp01.margin == 3.0f32;
+    pair10 := [2] f32.[2.0f32, 5.0f32];
+    dp10 := inkling_varloop_decide_logits(ink3, pol_ok, pair10[..]);
+    #assert dp10.top1_id == 1 && dp10.top2_id == 0 && dp10.margin == 3.0f32;
+    // Tie with top1 at later index -> top1 stays 1, top2 becomes 2!
+    tie_top := [3] f32.[0.0f32, 3.0f32, 3.0f32];
+    dt := inkling_varloop_decide_logits(ink3, pol_ok, tie_top[..]);
+    #assert dt.top1_id == 1 && dt.top2_id == 2 && dt.margin == 0.0f32 && !dt.fast_exit && dt.selected_loops == 3;
+
+    // Direct il_argmax_logits boundary & tie checks.
+    #assert il_argmax_logits(pair01[..], 2) == 0 && il_argmax_logits(pair10[..], 2) == 1;
+    tie2 := [2] f32.[4.0f32, 4.0f32];
+    #assert il_argmax_logits(tie2[..], 2) == 0 && il_argmax_logits(climb4[..], 4) == 3;
+
+    // Non-lossless and min==max (with fast_exit == true!) branches in decide_logits, plus refusals (len<2, non-finite at idx 0 & 1, bad policy).
+    pol_nl := pol_ok; pol_nl.lossless_verify = false;
+    #assert !inkling_varloop_decide_logits(ink3, pol_nl, skew4[..]).requires_target_verify;
+    pol_eqk := InklingVarloopPolicy.{min_loops=3, max_loops=3, tau_margin=0.0f32, max_entropy=1.0f32, lossless_verify=true, max_draft_tokens=4};
+    deqk := inkling_varloop_decide_logits(ink3, pol_eqk, skew4[..]);
+    #assert deqk.fast_exit && !deqk.requires_target_verify && deqk.selected_loops == 3;
+    one1 := [1] f32.[1.0f32];
+    #assert inkling_varloop_decide_logits(ink3, pol_ok, one1[..]).status == InklingLoopStatus.shape;
+    #assert inkling_varloop_decide_logits(ink3, p_d0, skew4[..]).status == InklingLoopStatus.limit;
+    bad_l0 := [3] f32.[nan_v, 1.0f32, 0.0f32];
+    bad_l1 := [3] f32.[1.0f32, nan_v, 0.0f32];
+    #assert inkling_varloop_decide_logits(ink3, pol_ok, bad_l0[..]).status == InklingLoopStatus.shape;
+    #assert inkling_varloop_decide_logits(ink3, pol_ok, bad_l1[..]).status == InklingLoopStatus.shape;
+    lim_l := [2] f32.[-1000000.0f32, 1000000.0f32];
+    #assert inkling_varloop_decide_logits(ink3, pol_all, lim_l[..]).status == InklingLoopStatus.ok;
+}
+
+#test "varloop greedy verification, invoke-tool prefix scanner, and 128-expert warp-ballot dedup" {
+    draft := [4] s32.[10, 20, 30, 40];
+    targ_all := [5] s32.[10, 20, 30, 40, 99];
+    targ_m0 := [5] s32.[77, 20, 30, 40, 99];
+    targ_m2 := [5] s32.[10, 20, 88, 40, 99];
+    comm: [5] s32;
+
+    // All 4 draft tokens accepted -> emits 5 tokens (including bonus 99), rollback 0, pos advances by 5.
+    va := inkling_varloop_verify_greedy(10, 15, draft[..], 4, targ_all[..], comm[..]);
+    #assert va.status == InklingLoopStatus.ok && va.accepted_count == 4 && va.emitted_count == 5;
+    #assert va.all_accepted && va.final_token == 99 && va.kv_rollback == 0 && va.next_pos == 15;
+    #assert comm[0] == 10 && comm[1] == 20 && comm[2] == 30 && comm[3] == 40 && comm[4] == 99;
+
+    // Mismatch at index 0 -> accepted 0, emits 1 correction token (77), rollback 4.
+    vm0 := inkling_varloop_verify_greedy(0, 16, draft[..], 4, targ_m0[..], comm[..]);
+    #assert vm0.status == InklingLoopStatus.ok && vm0.accepted_count == 0 && vm0.emitted_count == 1;
+    #assert !vm0.all_accepted && vm0.final_token == 77 && vm0.kv_rollback == 4 && vm0.next_pos == 1 && comm[0] == 77;
+
+    // Mismatch at index 2 -> accepted 2, emits [10, 20, 88], rollback 2.
+    vm2 := inkling_varloop_verify_greedy(3, 16, draft[..], 4, targ_m2[..], comm[..]);
+    #assert vm2.status == InklingLoopStatus.ok && vm2.accepted_count == 2 && vm2.emitted_count == 3;
+    #assert !vm2.all_accepted && vm2.final_token == 88 && vm2.kv_rollback == 2 && vm2.next_pos == 6;
+    #assert comm[0] == 10 && comm[1] == 20 && comm[2] == 88;
+
+    // Max draft = 8 and min draft = 1 exact boundary + refusals.
+    d8 := [8] s32.[0, 1, 2, 3, 4, 5, 6, 7];
+    t9 := [9] s32.[0, 1, 2, 3, 4, 5, 6, 7, 8];
+    c9: [9] s32;
+    #assert inkling_varloop_verify_greedy(0, 9, d8[..], 8, t9[..], c9[..]).status == InklingLoopStatus.ok;
+    #assert inkling_varloop_verify_greedy(0, 2, d8[0..<1], 1, t9[0..<2], c9[0..<2]).status == InklingLoopStatus.ok;
+    #assert inkling_varloop_verify_greedy(0, 16, d8[..], 0, t9[..], c9[..]).status == InklingLoopStatus.limit;
+    #assert inkling_varloop_verify_greedy(0, 16, d8[..], 9, t9[..], c9[..]).status == InklingLoopStatus.limit;
+    #assert inkling_varloop_verify_greedy(-1, 16, draft[..], 4, targ_all[..], comm[..]).status == InklingLoopStatus.shape;
+    #assert inkling_varloop_verify_greedy(11, 15, draft[..], 4, targ_all[..], comm[..]).status == InklingLoopStatus.shape;
+    #assert inkling_varloop_verify_greedy(0, 0, draft[..], 1, targ_all[..], comm[..]).status == InklingLoopStatus.shape;
+    #assert inkling_varloop_verify_greedy(0, 16, draft[0..<3], 4, targ_all[..], comm[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_varloop_verify_greedy(0, 16, draft[..], 4, targ_all[0..<4], comm[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_varloop_verify_greedy(0, 16, draft[..], 4, targ_all[..], comm[0..<4]).status == InklingLoopStatus.capacity;
+    d_neg0 := [2] s32.[-1, 1]; d_neg1 := [2] s32.[1, -1];
+    t_neg0 := [3] s32.[-1, 2, 3]; t_neg2 := [3] s32.[1, 2, -1];
+    #assert inkling_varloop_verify_greedy(0, 8, d_neg0[..], 2, targ_all[..], comm[..]).status == InklingLoopStatus.shape;
+    #assert inkling_varloop_verify_greedy(0, 8, d_neg1[..], 2, targ_all[..], comm[..]).status == InklingLoopStatus.shape;
+    #assert inkling_varloop_verify_greedy(0, 8, draft[0..<2], 2, t_neg0[..], comm[..]).status == InklingLoopStatus.shape;
+    #assert inkling_varloop_verify_greedy(0, 8, draft[0..<2], 2, t_neg2[..], comm[..]).status == InklingLoopStatus.shape;
+
+    // 128-expert warp-ballot MoE dedup across all 4 u32 words (0, 31, 32, 63, 64, 95, 96, 127).
+    ids := [12] s32.[
+        127, 0, 64, 32,
+        32, 95, 0, 63,
+        96, 31, 127, 64
+    ];
+    uexp: [12] s32;
+    tmask: [12] u8;
+    aoff: [13] s32;
+    gtok: [12] s32;
+    sslot: [12] s32;
+    ms := inkling_moe_dedup_128(ids[..], 3, 4, 128, uexp[..], tmask[..], aoff[..], gtok[..], sslot[..]);
+    #assert ms.status == InklingLoopStatus.ok && ms.n_unique == 8 && ms.total_assignments == 12;
+    #assert ms.word_mask[0] == 0x80000001 && ms.word_mask[1] == 0x80000001;
+    #assert ms.word_mask[2] == 0x80000001 && ms.word_mask[3] == 0x80000001;
+    // Ascending unique experts: [0, 31, 32, 63, 64, 95, 96, 127]
+    #assert uexp[0] == 0 && uexp[1] == 31 && uexp[2] == 32 && uexp[3] == 63;
+    #assert uexp[4] == 64 && uexp[5] == 95 && uexp[6] == 96 && uexp[7] == 127;
+    // Expert 0 active on tokens 0 and 1 (mask 0b011 == 3); expert 127 active on tokens 0 and 2 (mask 0b101 == 5).
+    #assert tmask[0] == 3 && tmask[1] == 4 && tmask[2] == 3 && tmask[7] == 5;
+    #assert aoff[0] == 0 && aoff[1] == 2 && aoff[8] == 12;
+    #assert gtok[0] == 0 && sslot[0] == 1 && gtok[1] == 1 && sslot[1] == 6;
+
+    // Boundary & refusal checks for inkling_moe_dedup_128 (T=1, T=8, top_k=1, top_k=8, experts=1, 128).
+    id1 := [1] s32.[0];
+    #assert inkling_moe_dedup_128(id1[..], 1, 1, 1, uexp[0..<1], tmask[0..<1], aoff[0..<2], gtok[0..<1], sslot[0..<1]).status == InklingLoopStatus.ok;
+    id64: [64] s32;
+    for i: 0..<64 { id64[i] = cast(s32) (i % 8); }
+    u8b: [8] s32; tm8: [8] u8; ao9: [9] s32; gt64: [64] s32; ss64: [64] s32;
+    #assert inkling_moe_dedup_128(id64[..], 8, 8, 8, u8b[..], tm8[..], ao9[..], gt64[..], ss64[..]).status == InklingLoopStatus.ok;
+    #assert inkling_moe_dedup_128(ids[..], 0, 4, 128, uexp[..], tmask[..], aoff[..], gtok[..], sslot[..]).status == InklingLoopStatus.shape;
+    #assert inkling_moe_dedup_128(ids[..], 9, 1, 128, uexp[..], tmask[..], aoff[..], gtok[..], sslot[..]).status == InklingLoopStatus.shape;
+    #assert inkling_moe_dedup_128(ids[..], 1, 0, 128, uexp[..], tmask[..], aoff[..], gtok[..], sslot[..]).status == InklingLoopStatus.shape;
+    #assert inkling_moe_dedup_128(ids[..], 1, 9, 128, uexp[..], tmask[..], aoff[..], gtok[..], sslot[..]).status == InklingLoopStatus.shape;
+    #assert inkling_moe_dedup_128(ids[..], 1, 1, 0, uexp[..], tmask[..], aoff[..], gtok[..], sslot[..]).status == InklingLoopStatus.limit;
+    #assert inkling_moe_dedup_128(ids[..], 1, 1, 129, uexp[..], tmask[..], aoff[..], gtok[..], sslot[..]).status == InklingLoopStatus.limit;
+    #assert inkling_moe_dedup_128(ids[..], 1, 4, 3, uexp[..], tmask[..], aoff[..], gtok[..], sslot[..]).status == InklingLoopStatus.limit;
+    #assert inkling_moe_dedup_128(ids[0..<11], 3, 4, 128, uexp[..], tmask[..], aoff[..], gtok[..], sslot[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_moe_dedup_128(ids[..], 3, 4, 128, uexp[..], tmask[..], aoff[..], gtok[0..<11], sslot[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_moe_dedup_128(ids[..], 3, 4, 128, uexp[..], tmask[..], aoff[..], gtok[..], sslot[0..<11]).status == InklingLoopStatus.capacity;
+    #assert inkling_moe_dedup_128(ids[..], 3, 4, 128, uexp[0..<7], tmask[..], aoff[..], gtok[..], sslot[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_moe_dedup_128(ids[..], 3, 4, 128, uexp[..], tmask[0..<7], aoff[..], gtok[..], sslot[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_moe_dedup_128(ids[..], 3, 4, 128, uexp[..], tmask[..], aoff[0..<8], gtok[..], sslot[..]).status == InklingLoopStatus.capacity;
+    bad_em1 := [2] s32.[-1, 0]; bad_ehi := [2] s32.[0, 8];
+    #assert inkling_moe_dedup_128(bad_em1[..], 1, 2, 8, uexp[..], tmask[..], aoff[..], gtok[..], sslot[..]).status == InklingLoopStatus.shape;
+    #assert inkling_moe_dedup_128(bad_ehi[..], 1, 2, 8, uexp[..], tmask[..], aoff[..], gtok[..], sslot[..]).status == InklingLoopStatus.shape;
+
+    // Invoke-tool open-tag scanner checks.
+    #assert inkling_invoke_tool_open_end("") == -1;
+    #assert inkling_invoke_tool_open_end("plain text") == -1;
+    #assert inkling_invoke_tool_open_end("<|content_invoke_tool_json|>{\"name\"") == 29;
+    #assert inkling_invoke_tool_open_end("<|content_invoke_tool_json|>{") == 29;
+    #assert inkling_invoke_tool_open_end("<|content_invoke_tool_json|>{\"name\":\"a\"}<|content_end|>") == -1;
+    #assert inkling_invoke_tool_open_end("<|content_invoke_tool_json|>{}<|content_end|>hi<|content_invoke_tool_json|>{\"na") == 76;
+    #assert il_find_sub("abc", -1, "a") == -1 && il_find_sub("abc", 0, "") == -1;
+
+    // Decode varloop lossless validation refusals.
+    cfg_v := InklingLoopConfig.{prelude_layers=1, loop_layers=2, postlude_layers=1, loop_count=3, dim=4, experts=4, top_k=2, max_seq=8};
+    wq: [64]f32; wk: [64]f32; wv: [64]f32; wo: [64]f32;
+    wr: [64]f32; wup: [384]f32; wdn: [384]f32; wlg: [8]f32;
+    emb: [32]f32; lmh: [32]f32; kvc: [256]f32; vvc: [256]f32; ot: [8]s32;
+    w_v := InklingMoEWeights.{hidden=6, wq=wq[..], wk=wk[..], wv=wv[..], wo=wo[..], w_router=wr[..], w_up=wup[..], w_down=wdn[..], w_loop_gate=wlg[..]};
+    pv := InklingVarloopPolicy.{min_loops=2, max_loops=3, tau_margin=0.0f32, max_entropy=1.0f32, lossless_verify=true, max_draft_tokens=3};
+    pv_nl := pv; pv_nl.lossless_verify = false;
+    pv_bad := pv; pv_bad.min_loops = 0;
+    w_bad := w_v; w_bad.hidden = 0;
+    #assert inkling_moe_decode_varloop_lossless(cfg_v, pv_bad, w_v, emb[..], lmh[..], 8, 0, 0, 3, kvc[..], vvc[..], ot[..]).status == InklingLoopStatus.pass;
+    #assert inkling_moe_decode_varloop_lossless(cfg_v, pv_nl, w_v, emb[..], lmh[..], 8, 0, 0, 3, kvc[..], vvc[..], ot[..]).status == InklingLoopStatus.pass;
+    #assert inkling_moe_decode_varloop_lossless(cfg_v, pv, w_bad, emb[..], lmh[..], 8, 0, 0, 3, kvc[..], vvc[..], ot[..]).status == InklingLoopStatus.shape;
+    #assert inkling_moe_decode_varloop_lossless(cfg_v, pv, w_v, emb[..], lmh[..], 1, 0, 0, 3, kvc[..], vvc[..], ot[..]).status == InklingLoopStatus.limit;
+    #assert inkling_moe_decode_varloop_lossless(cfg_v, pv, w_v, emb[..], lmh[..], 17, 0, 0, 3, kvc[..], vvc[..], ot[..]).status == InklingLoopStatus.limit;
+    #assert inkling_moe_decode_varloop_lossless(cfg_v, pv, w_v, emb[..], lmh[..], 8, -1, 0, 3, kvc[..], vvc[..], ot[..]).status == InklingLoopStatus.shape;
+    #assert inkling_moe_decode_varloop_lossless(cfg_v, pv, w_v, emb[..], lmh[..], 8, 0, -1, 3, kvc[..], vvc[..], ot[..]).status == InklingLoopStatus.shape;
+    #assert inkling_moe_decode_varloop_lossless(cfg_v, pv, w_v, emb[..], lmh[..], 8, 0, 8, 3, kvc[..], vvc[..], ot[..]).status == InklingLoopStatus.shape;
+    #assert inkling_moe_decode_varloop_lossless(cfg_v, pv, w_v, emb[..], lmh[..], 8, 0, 0, 0, kvc[..], vvc[..], ot[..]).status == InklingLoopStatus.shape;
+    // Refusal when start_pos + n_generate > max_seq must reject upfront without mutating k_cache (kills + -> - on start_pos + n_generate).
+    wk_nz: [64]f32; wk_nz[0] = 5.0f32; emb_nz: [32]f32; emb_nz[0] = 1.0f32; kvc_chk: [256]f32;
+    w_nz := w_v; w_nz.wk = wk_nz[..];
+    #assert inkling_moe_decode_varloop_lossless(cfg_v, pv, w_nz, emb_nz[..], lmh[..], 8, 5, 0, 4, kvc_chk[..], vvc[..], ot[..]).status == InklingLoopStatus.shape;
+    #assert kvc_chk[20] == 0.0f32;
+    #assert inkling_moe_decode_varloop_lossless(cfg_v, pv, w_v, emb[0..<31], lmh[..], 8, 0, 0, 3, kvc[..], vvc[..], ot[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_moe_decode_varloop_lossless(cfg_v, pv, w_v, emb[..], lmh[0..<31], 8, 0, 0, 3, kvc[..], vvc[..], ot[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_moe_decode_varloop_lossless(cfg_v, pv, w_v, emb[..], lmh[..], 8, 0, 0, 3, kvc[..], vvc[..], ot[0..<2]).status == InklingLoopStatus.capacity;
+    // Exact boundary: vocab == 2, vocab == 16, n_generate == 1, start_pos + n_generate == max_seq (1 + 7 == 8), seed_token == vocab - 1.
+    emb64: [64]f32; lmh64: [64]f32;
+    #assert inkling_moe_decode_varloop_lossless(cfg_v, pv, w_v, emb[0..<8], lmh[0..<8], 2, 0, 1, 1, kvc[..], vvc[..], ot[0..<1]).status == InklingLoopStatus.ok;
+    #assert inkling_moe_decode_varloop_lossless(cfg_v, pv, w_v, emb64[..], lmh64[..], 16, 1, 15, 7, kvc[..], vvc[..], ot[0..<7]).status == InklingLoopStatus.ok;
+    #assert inkling_moe_decode_varloop_lossless(cfg_v, pv, w_v, emb[..], lmh[..], 8, 0, 0, 3, kvc[0..<255], vvc[..], ot[..]).status == InklingLoopStatus.capacity;
+
+    // Exact 4-token cyclic permutation check verifying draft_proposals, draft_accepted, verify_batches, and full_single_steps.
+    cfg_cyc := InklingLoopConfig.{prelude_layers=0, loop_layers=1, postlude_layers=0, loop_count=3, dim=2, experts=1, top_k=1, max_seq=9};
+    z_cyc: [8]f32;
+    w_cyc := InklingMoEWeights.{hidden=1, wq=z_cyc[..], wk=z_cyc[..], wv=z_cyc[..], wo=z_cyc[..], w_router=z_cyc[..], w_up=z_cyc[..], w_down=z_cyc[..], w_loop_gate=z_cyc[..]};
+    emb_cyc := [8]f32.[1.0f32, 0.0f32, 0.0f32, 1.0f32, -1.0f32, 0.0f32, 0.0f32, -1.0f32];
+    lmh_cyc := [8]f32.[0.0f32, 5.0f32, -5.0f32, 0.0f32, 0.0f32, -5.0f32, 5.0f32, 0.0f32];
+    pol_cyc := InklingVarloopPolicy.{min_loops=2, max_loops=3, tau_margin=2.0f32, max_entropy=1.0f32, lossless_verify=true, max_draft_tokens=2};
+    kc6: [54]f32; vc6: [54]f32; oc6: [6]s32;
+    sc6 := inkling_moe_decode_varloop_lossless(cfg_cyc, pol_cyc, w_cyc, emb_cyc[..], lmh_cyc[..], 4, 0, 0, 6, kc6[..], vc6[..], oc6[..]);
+    #assert sc6.status == InklingLoopStatus.ok && sc6.emitted_tokens == 6;
+    #assert sc6.draft_proposals == 4 && sc6.draft_accepted == 4 && sc6.verify_batches == 2 && sc6.full_single_steps == 0;
+    #assert oc6[0] == 3 && oc6[1] == 2 && oc6[2] == 1 && oc6[3] == 0 && oc6[4] == 3 && oc6[5] == 2;
+
+    // rem == 2 boundary (n_generate = 5 -> batch 1 emits 3, batch 2 has rem=2, max_k=1 -> drafts 1, emits 2!).
+    kc5: [54]f32; vc5: [54]f32; oc5: [5]s32;
+    sc5 := inkling_moe_decode_varloop_lossless(cfg_cyc, pol_cyc, w_cyc, emb_cyc[..], lmh_cyc[..], 4, 0, 0, 5, kc5[..], vc5[..], oc5[..]);
+    #assert sc5.status == InklingLoopStatus.ok && sc5.draft_proposals == 3 && sc5.draft_accepted == 3 && sc5.verify_batches == 2 && sc5.full_single_steps == 0;
+
+    // Max draft = 8 at exact max_seq = 9 (draft_n == 8 -> 9-token verify batch [0..8]).
+    pol_cyc8 := InklingVarloopPolicy.{min_loops=2, max_loops=3, tau_margin=2.0f32, max_entropy=1.0f32, lossless_verify=true, max_draft_tokens=8};
+    kc9: [54]f32; vc9: [54]f32; oc9: [9]s32;
+    sc9 := inkling_moe_decode_varloop_lossless(cfg_cyc, pol_cyc8, w_cyc, emb_cyc[..], lmh_cyc[..], 4, 0, 0, 9, kc9[..], vc9[..], oc9[..]);
+    #assert sc9.status == InklingLoopStatus.ok && sc9.draft_proposals == 8 && sc9.draft_accepted == 8 && sc9.verify_batches == 1;
+
+    // rem == 1 boundary (n_generate = 4: batch 1 emits 3, then rem=1 executes 1 single step) and min_loops == max_loops.
+    kc4: [54]f32; vc4: [54]f32; oc4: [4]s32;
+    sc4 := inkling_moe_decode_varloop_lossless(cfg_cyc, pol_cyc, w_cyc, emb_cyc[..], lmh_cyc[..], 4, 0, 0, 4, kc4[..], vc4[..], oc4[..]);
+    #assert sc4.status == InklingLoopStatus.ok && sc4.draft_proposals == 2 && sc4.draft_accepted == 2 && sc4.verify_batches == 1 && sc4.full_single_steps == 1;
+    pol_cyc3 := pol_cyc; pol_cyc3.min_loops = 3;
+    kc3: [54]f32; vc3: [54]f32; oc3: [4]s32;
+    sc3 := inkling_moe_decode_varloop_lossless(cfg_cyc, pol_cyc3, w_cyc, emb_cyc[..], lmh_cyc[..], 4, 0, 0, 4, kc3[..], vc3[..], oc3[..]);
+    #assert sc3.status == InklingLoopStatus.ok && sc3.draft_proposals == 0 && sc3.draft_accepted == 0 && sc3.verify_batches == 0 && sc3.full_single_steps == 4;
+
+    // Prefilled start_pos = 1 test: k_cache[0] & v_cache[0] (slot 0, pos 0, dim 0) determine K=2 draft acceptance!
+    cfg_pre := InklingLoopConfig.{prelude_layers=1, loop_layers=1, postlude_layers=0, loop_count=3, dim=2, experts=1, top_k=1, max_seq=4};
+    wq_p := [8]f32.[16.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32];
+    wo_p := [8]f32.[1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32];
+    w_pre := InklingMoEWeights.{hidden=1, wq=wq_p[..], wk=wq_p[..], wv=wq_p[..], wo=wo_p[..], w_router=z_cyc[..], w_up=z_cyc[..], w_down=z_cyc[..], w_loop_gate=z_cyc[..]};
+    emb_pre := [8]f32.[1.0f32, 0.0f32, 0.5f32, -7.0f32, -1.0f32, 0.0f32, 0.0f32, -1.0f32];
+    kp_pre: [32]f32; vp_pre: [32]f32; hp_pre: [2]f32; op_pre: [2]s32;
+    p_in := [2]f32.[1.0f32, 0.0f32];
+    #assert inkling_moe_decode_token(cfg_pre, w_pre, 0, p_in[..], kp_pre[..], vp_pre[..], hp_pre[..]) == InklingLoopStatus.ok;
+    pol_pre := InklingVarloopPolicy.{min_loops=2, max_loops=3, tau_margin=0.0f32, max_entropy=1.0f32, lossless_verify=true, max_draft_tokens=1};
+    sp_pre := inkling_moe_decode_varloop_lossless(cfg_pre, pol_pre, w_pre, emb_pre[..], lmh_cyc[..], 4, 1, 1, 2, kp_pre[..], vp_pre[..], op_pre[..]);
+    #assert sp_pre.status == InklingLoopStatus.ok && sp_pre.draft_proposals == 1 && sp_pre.draft_accepted == 1 && op_pre[0] == 3;
+
+    // Sign-oscillating recurrence gate: K=2 ends at +X (token 3) while K=3 flips to -X (token 1), forcing rejection + lossless recovery!
+    wq_d := [4]f32.[2.0f32, 0.0f32, 0.0f32, 2.0f32];
+    wk_d := [4]f32.[2.0f32, 0.0f32, 0.0f32, 2.0f32];
+    wv_d := [4]f32.[1.0f32, 0.0f32, 0.0f32, 1.0f32];
+    wo_d := [4]f32.[-3.0f32, 0.0f32, 0.0f32, -3.0f32];
+    wlg_d := [2]f32.[-5.0f32, -5.0f32];
+    w_div := InklingMoEWeights.{hidden=1, wq=wq_d[..], wk=wk_d[..], wv=wv_d[..], wo=wo_d[..], w_router=z_cyc[..], w_up=z_cyc[..], w_down=z_cyc[..], w_loop_gate=wlg_d[..]};
+    pol_div := InklingVarloopPolicy.{min_loops=2, max_loops=3, tau_margin=0.0f32, max_entropy=1.0f32, lossless_verify=true, max_draft_tokens=2};
+    kd6: [54]f32; vd6: [54]f32; od6: [6]s32;
+    sd6 := inkling_moe_decode_varloop_lossless(cfg_cyc, pol_div, w_div, emb_cyc[..], lmh_cyc[..], 4, 0, 0, 6, kd6[..], vd6[..], od6[..]);
+    #assert sd6.status == InklingLoopStatus.ok && sd6.draft_proposals > 0 && sd6.draft_accepted < sd6.draft_proposals;
+}
+
+#forall "lossless varloop (K=2 draft + K=3 verify) matches pure K=3 greedy tokens & committed KV 100%" trial: 0..<24 {
+    cfg := InklingLoopConfig.{prelude_layers=1, loop_layers=2, postlude_layers=1, loop_count=3, dim=4, experts=4, top_k=2, max_seq=12};
+    wq: [64]f32; wk: [64]f32; wv: [64]f32; wo: [64]f32;
+    wr: [64]f32; wup: [256]f32; wdn: [256]f32; wlg: [8]f32;
+    emb: [32]f32; lmh: [32]f32;
+    base := 17 + trial * 31;
+    il_test_fill(wq[..], base + 1, 0.45f32);
+    il_test_fill(wk[..], base + 3, 0.45f32);
+    il_test_fill(wv[..], base + 5, 0.45f32);
+    il_test_fill(wo[..], base + 7, 0.40f32);
+    il_test_fill(wr[..], base + 11, 0.70f32);
+    il_test_fill(wup[..], base + 13, 0.50f32);
+    il_test_fill(wdn[..], base + 17, 0.45f32);
+    // Strong cross-pass gate scale so K=2 and K=3 differ on multiple tokens, exercising both acceptance and rejection!
+    il_test_fill(wlg[..], base + 19, 1.80f32);
+    il_test_fill(emb[..], base + 23, 0.90f32);
+    il_test_fill(lmh[..], base + 29, 1.60f32);
+    w := InklingMoEWeights.{hidden=4, wq=wq[..], wk=wk[..], wv=wv[..], wo=wo[..], w_router=wr[..], w_up=wup[..], w_down=wdn[..], w_loop_gate=wlg[..]};
+
+    // Sweep aggressive (tau=0 -> always draft K=2), moderate, and conservative thresholds.
+    mode := trial % 3;
+    tau := ifx mode == 0 then 0.0f32 else ifx mode == 1 then 0.15f32 else 100.0f32;
+    pol := InklingVarloopPolicy.{min_loops=2, max_loops=3, tau_margin=tau, max_entropy=1.0f32, lossless_verify=true, max_draft_tokens=3};
+
+    n_gen := 7;
+    seed_tok := cast(s32) (trial % 8);
+    k_ref: [384]f32; v_ref: [384]f32;
+    k_var: [384]f32; v_var: [384]f32;
+    ref_toks: [8]s32;
+    var_toks: [8]s32;
+    h_out: [4]f32;
+    logits: [8]f32;
+
+    // Prefill 2 prompt tokens first so start_pos == 2 exercises live prompt KV inheritance!
+    #assert inkling_moe_prefill(cfg, w, 2, emb[0..<8], k_ref[..], v_ref[..], logits[0..<8]) == InklingLoopStatus.ok;
+    for i: 0..<384 { k_var[i] = k_ref[i]; v_var[i] = v_ref[i]; }
+
+    cur := seed_tok;
+    for pos: 0..<n_gen {
+        eoff := cast(int) cur * 4;
+        #assert inkling_moe_decode_token(cfg, w, 2 + pos, emb[eoff..<eoff + 4], k_ref[..], v_ref[..], h_out[..]) == InklingLoopStatus.ok;
+        il_matvec(lmh[..], 0, h_out[..], logits[..], 8, 4);
+        nxt := il_argmax_logits(logits[..], 8);
+        ref_toks[pos] = nxt;
+        cur = nxt;
+    }
+
+    st := inkling_moe_decode_varloop_lossless(cfg, pol, w, emb[..], lmh[..], 8, 2, seed_tok, n_gen, k_var[..], v_var[..], var_toks[..]);
+    #assert st.status == InklingLoopStatus.ok && st.emitted_tokens == n_gen;
+    if mode == 0 {
+        #assert st.draft_proposals > 0 && st.verify_batches > 0;
+    } else if mode == 2 {
+        #assert st.draft_proposals == 0 && st.verify_batches == 0 && st.full_single_steps == n_gen;
+    }
+
+    for i: 0..<n_gen {
+        #assert var_toks[i] == ref_toks[i];
+    }
+    // Verify committed KV cache across all 8 logical slots for committed positions 0..<2+n_gen matches 100%!
+    for slot: 0..<8 {
+        for pos: 0..<(2 + n_gen) {
+            for d: 0..<4 {
+                idx := (slot * 12 + pos) * 4 + d;
+                dk := k_var[idx] - k_ref[idx]; if dk < 0.0f32 { dk = -dk; }
+                dv := v_var[idx] - v_ref[idx]; if dv < 0.0f32 { dv = -dv; }
+                #assert dk < 0.000001f32 && dv < 0.000001f32;
+            }
+        }
+    }
+}
+
+#forall "128-expert warp-ballot MoE dedup forms an exact CSR bijection across T=1..8" seed: 0..<32 {
+    ntok := (seed % 8) + 1;
+    topk := ((seed / 4) % 8) + 1;
+    ids: [64] s32;
+    st := 101 + seed * 37;
+    for t: 0..<ntok {
+        for k: 0..<topk {
+            st = (st * 1103515245 + 12345) & 0x7fffffff;
+            ids[t * topk + k] = cast(s32) (st % 128);
+        }
+    }
+    uexp: [64] s32;
+    tmask: [64] u8;
+    aoff: [65] s32;
+    gtok: [64] s32;
+    sslot: [64] s32;
+    seen_slot: [64] bool;
+
+    ms := inkling_moe_dedup_128(ids[0..<ntok * topk], ntok, topk, 128, uexp[..], tmask[..], aoff[..], gtok[..], sslot[..]);
+    #assert ms.status == InklingLoopStatus.ok;
+    #assert ms.total_assignments == ntok * topk;
+    #assert ms.n_unique >= 1 && ms.n_unique <= ntok * topk;
+    #assert aoff[0] == 0 && cast(int) aoff[ms.n_unique] == ntok * topk;
+
+    for u: 0..<ms.n_unique {
+        e := cast(int) uexp[u];
+        #assert e >= 0 && e < 128;
+        if u > 0 { #assert uexp[u] > uexp[u - 1]; }
+        #assert (ms.word_mask[e >> 5] & (cast(u32) 1 << cast(u32) (e & 31))) != 0;
+        rebuilt_mask: u8 = 0;
+        s0 := cast(int) aoff[u];
+        s1 := cast(int) aoff[u + 1];
+        #assert s1 > s0;
+        for m: s0..<s1 {
+            sl := cast(int) sslot[m];
+            tk := cast(int) gtok[m];
+            #assert sl >= 0 && sl < ntok * topk && !seen_slot[sl];
+            #assert sl / topk == tk && cast(int) ids[sl] == e;
+            seen_slot[sl] = true;
+            rebuilt_mask = rebuilt_mask | cast(u8) (1 << tk);
+        }
+        #assert tmask[u] == rebuilt_mask;
+    }
+    for sl: 0..<(ntok * topk) { #assert seen_slot[sl]; }
+}

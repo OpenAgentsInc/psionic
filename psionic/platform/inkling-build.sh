@@ -51,6 +51,9 @@ ink_bundle="$out/obj/inkling-coax-bundle.coax"
 cat > "$ink_bundle" <<EOF
 #load "$repo/psionic/lib/inkling/json-schema.coax";
 #load "$repo/psionic/lib/tensor-manifest-pq.coax";
+#load "$repo/psionic/lib/inkling-loop.coax";
+#load "$repo/psionic/lib/qwen4/ngram-ast-draft.coax";
+#load "$repo/psionic/lib/qwen4/tool-parse.coax";
 EOF
 
 pids=()

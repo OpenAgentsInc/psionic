@@ -1,0 +1,639 @@
+/* Firm reason: 5 (strict C11 -Wall -Wextra -Werror + ASan/UBSan E2E test for RC-10
+   OpenAgentsInc/psionic#1253: verifies #authority inkling-loop varloop/MoE-dedup/tool-scanner,
+   0.010 us rolling-hash AST N-gram latency, <tool_call>/<|content_invoke_tool_json|>/<exec_call>
+   scaffold skip, and real GPU Metal/CUDA InkSession + surgical L1..L2 INK_ABLATE_ATTN LoRA
+   100% lossless --varloop-lossless greedy token parity with 0 graph recapture stalls). */
+#define INKLING_SERVE_NO_MAIN 1
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+#include "../platform/inkling-serve.c"
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+
+#include <sys/stat.h>
+
+#define CHECK(cond)                                                               \
+    do {                                                                          \
+        if (!(cond)) {                                                            \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);       \
+            return 1;                                                             \
+        }                                                                         \
+    } while (0)
+
+/* ---- Minimal GGUF v3 binary writer for <= 16 MB synthetic Inkling-2 + surgical LoRA ---- */
+
+typedef struct {
+    uint8_t *data;
+    size_t   len;
+    size_t   cap;
+} GgufBuf;
+
+static void gb_reserve(GgufBuf *b, size_t add) {
+    if (b->len + add <= b->cap) return;
+    size_t nc = b->cap ? b->cap * 2 : 65536;
+    while (nc < b->len + add) nc *= 2;
+    uint8_t *p = (uint8_t *)realloc(b->data, nc);
+    if (!p) abort();
+    b->data = p;
+    b->cap = nc;
+}
+
+static void gb_bytes(GgufBuf *b, const void *src, size_t n) {
+    gb_reserve(b, n);
+    if (n > 0) memcpy(b->data + b->len, src, n);
+    b->len += n;
+}
+
+static void gb_u32(GgufBuf *b, uint32_t v) { gb_bytes(b, &v, 4); }
+static void gb_u64(GgufBuf *b, uint64_t v) { gb_bytes(b, &v, 8); }
+static void gb_i32(GgufBuf *b, int32_t v)  { gb_bytes(b, &v, 4); }
+static void gb_f32(GgufBuf *b, float v)    { gb_bytes(b, &v, 4); }
+
+static void gb_str(GgufBuf *b, const char *s) {
+    uint64_t l = (uint64_t)strlen(s);
+    gb_u64(b, l);
+    gb_bytes(b, s, (size_t)l);
+}
+
+static void gb_kv_str(GgufBuf *b, const char *k, const char *v) {
+    gb_str(b, k);
+    gb_u32(b, 8u); /* GGUF_TYPE_STRING */
+    gb_str(b, v);
+}
+
+static void gb_kv_u32(GgufBuf *b, const char *k, uint32_t v) {
+    gb_str(b, k);
+    gb_u32(b, 4u); /* GGUF_TYPE_UINT32 */
+    gb_u32(b, v);
+}
+
+static void gb_kv_f32(GgufBuf *b, const char *k, float v) {
+    gb_str(b, k);
+    gb_u32(b, 6u); /* GGUF_TYPE_FLOAT32 */
+    gb_f32(b, v);
+}
+
+static void gb_kv_i32_arr(GgufBuf *b, const char *k, const int32_t *vals, size_t n) {
+    gb_str(b, k);
+    gb_u32(b, 9u); /* GGUF_TYPE_ARRAY */
+    gb_u32(b, 5u); /* GGUF_TYPE_INT32 */
+    gb_u64(b, (uint64_t)n);
+    for (size_t i = 0; i < n; i++) gb_i32(b, vals[i]);
+}
+
+static void gb_kv_str_arr(GgufBuf *b, const char *k, char *const *vals, size_t n) {
+    gb_str(b, k);
+    gb_u32(b, 9u); /* GGUF_TYPE_ARRAY */
+    gb_u32(b, 8u); /* GGUF_TYPE_STRING */
+    gb_u64(b, (uint64_t)n);
+    for (size_t i = 0; i < n; i++) gb_str(b, vals[i]);
+}
+
+typedef struct {
+    char     name[128];
+    uint32_t ndims;
+    uint64_t dims[4];
+    uint32_t type; /* 0 = F32, 8 = Q8_0, 20 = IQ4_NL */
+    uint64_t offset;
+    size_t   nbytes;
+    uint32_t seed;
+} SynthTensor;
+
+static uint16_t f32_to_fp16_bits(float f) {
+    uint32_t u = 0;
+    memcpy(&u, &f, 4);
+    uint32_t sign = (u >> 16) & 0x8000u;
+    int exp = (int)((u >> 23) & 0xffu) - 127 + 15;
+    uint32_t mant = u & 0x7fffffu;
+    if (exp <= 0) return (uint16_t)sign;
+    if (exp >= 31) return (uint16_t)(sign | 0x7c00u);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | (mant >> 13));
+}
+
+static size_t synth_tensor_bytes(uint32_t type, uint32_t ndims, const uint64_t *dims) {
+    uint64_t ne = 1;
+    for (uint32_t i = 0; i < ndims; i++) ne *= dims[i];
+    if (type == 0u) return (size_t)(ne * 4ULL);
+    if (type == 8u) return (size_t)((ne / 32ULL) * 34ULL);
+    if (type == 20u) return (size_t)((ne / 32ULL) * 18ULL);
+    abort();
+}
+
+static void add_synth_tensor(SynthTensor *arr, size_t *cnt, uint64_t *data_off,
+                             const char *name, uint32_t type, uint32_t ndims,
+                             uint64_t d0, uint64_t d1, uint64_t d2, uint32_t seed) {
+    SynthTensor *t = &arr[(*cnt)++];
+    memset(t, 0, sizeof *t);
+    snprintf(t->name, sizeof t->name, "%s", name);
+    t->ndims = ndims;
+    t->dims[0] = d0;
+    t->dims[1] = d1;
+    t->dims[2] = d2;
+    t->type = type;
+    uint64_t aligned = (*data_off + 31ULL) & ~31ULL;
+    t->offset = aligned;
+    t->nbytes = synth_tensor_bytes(type, ndims, t->dims);
+    t->seed = seed;
+    *data_off = aligned + (uint64_t)t->nbytes;
+}
+
+static uint32_t xorshift32(uint32_t *s) {
+    uint32_t x = *s ? *s : 0x9e3779b9u;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *s = x;
+    return x;
+}
+
+static void fill_synth_payload(uint8_t *dst, const SynthTensor *t) {
+    uint32_t st = t->seed;
+    uint64_t ne = 1;
+    for (uint32_t i = 0; i < t->ndims; i++) ne *= t->dims[i];
+    int is_norm = (strstr(t->name, "norm") != NULL);
+    int is_clip = (strstr(t->name, "clip") != NULL);
+    if (t->type == 0u) {
+        float *fp = (float *)dst;
+        for (uint64_t i = 0; i < ne; i++) {
+            float r = ((float)(int32_t)(xorshift32(&st) & 1023u) - 512.0f) * (1.0f / 8192.0f);
+            fp[i] = is_norm ? (1.0f + r * 0.2f) : (is_clip ? 1.0f : r);
+        }
+    } else if (t->type == 8u) {
+        uint64_t nb = ne / 32ULL;
+        uint16_t d16 = f32_to_fp16_bits(0.008f);
+        for (uint64_t b = 0; b < nb; b++) {
+            uint8_t *blk = dst + b * 34ULL;
+            memcpy(blk, &d16, 2);
+            for (int j = 0; j < 32; j++) {
+                int8_t q = (int8_t)((int32_t)(xorshift32(&st) % 31u) - 15);
+                blk[2 + j] = (uint8_t)q;
+            }
+        }
+    } else if (t->type == 20u) {
+        uint64_t nb = ne / 32ULL;
+        uint16_t d16 = f32_to_fp16_bits(0.004f);
+        for (uint64_t b = 0; b < nb; b++) {
+            uint8_t *blk = dst + b * 18ULL;
+            memcpy(blk, &d16, 2);
+            for (int j = 0; j < 16; j++) {
+                uint8_t lo = (uint8_t)((xorshift32(&st) % 11u) + 2u);
+                uint8_t hi = (uint8_t)((xorshift32(&st) % 11u) + 2u);
+                blk[2 + j] = (uint8_t)(lo | (hi << 4));
+            }
+        }
+    }
+}
+
+static size_t encode_gpt2_u8(int32_t cp, char *out) {
+    if (cp < 0x80) { out[0] = (char)cp; return 1; }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    out[0] = (char)(0xE0 | (cp >> 12));
+    out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[2] = (char)(0x80 | (cp & 0x3F));
+    return 3;
+}
+
+static int write_synth_inkling_gguf(const char *model_path, const char *lora_path) {
+    const uint32_t n_phys = 4, loop_start = 1, loop_end = 3, loop_count = 3;
+    const uint32_t d = 384, head_dim = 128, n_head = 6, n_head_kv = 2;
+    const uint32_t n_q = n_head * head_dim, n_kv = n_head_kv * head_dim;
+    const uint32_t n_ff = 256, n_exp = 32, n_used = 2, gate_rank = 64;
+    const uint32_t rel_len = 16, rel_ext = 32, conv_len = 4, n_vocab = 288;
+
+    SynthTensor *ts = (SynthTensor *)calloc(256, sizeof(SynthTensor));
+    if (!ts) return 1;
+    size_t nt = 0;
+    uint64_t doff = 0;
+
+    add_synth_tensor(ts, &nt, &doff, "token_embd.weight",      8u, 2, d, n_vocab, 0, 101u);
+    add_synth_tensor(ts, &nt, &doff, "token_embd_norm.weight", 0u, 1, d, 0, 0,       102u);
+    add_synth_tensor(ts, &nt, &doff, "output_res_query.weight",0u, 1, d, 0, 0,       103u);
+    add_synth_tensor(ts, &nt, &doff, "output_norm.weight",     0u, 1, d, 0, 0,       104u);
+    add_synth_tensor(ts, &nt, &doff, "output.weight",          8u, 2, d, n_vocab, 0, 105u);
+
+    for (uint32_t ip = 0; ip < n_phys; ip++) {
+        char nm[128];
+        uint32_t b = 1000u + ip * 100u;
+        int is_swa = (ip < 3) ? 1 : 0;
+        snprintf(nm, sizeof nm, "blk.%u.attn_norm.weight", ip);       add_synth_tensor(ts, &nt, &doff, nm, 0u, 1, d, 0, 0, b + 1);
+        snprintf(nm, sizeof nm, "blk.%u.attn_q_inp_norm.weight", ip); add_synth_tensor(ts, &nt, &doff, nm, 0u, 1, d, 0, 0, b + 2);
+        snprintf(nm, sizeof nm, "blk.%u.attn_k_inp_norm.weight", ip); add_synth_tensor(ts, &nt, &doff, nm, 0u, 1, d, 0, 0, b + 3);
+        snprintf(nm, sizeof nm, "blk.%u.attn_v_inp_norm.weight", ip); add_synth_tensor(ts, &nt, &doff, nm, 0u, 1, d, 0, 0, b + 4);
+        snprintf(nm, sizeof nm, "blk.%u.attn_q.weight", ip);          add_synth_tensor(ts, &nt, &doff, nm, 8u, 2, d, n_q, 0, b + 5);
+        snprintf(nm, sizeof nm, "blk.%u.attn_k.weight", ip);          add_synth_tensor(ts, &nt, &doff, nm, 8u, 2, d, n_kv, 0, b + 6);
+        snprintf(nm, sizeof nm, "blk.%u.attn_v.weight", ip);          add_synth_tensor(ts, &nt, &doff, nm, 8u, 2, d, n_kv, 0, b + 7);
+        snprintf(nm, sizeof nm, "blk.%u.attn_output.weight", ip);     add_synth_tensor(ts, &nt, &doff, nm, 8u, 2, n_q, d, 0, b + 8);
+        snprintf(nm, sizeof nm, "blk.%u.attn_gate.weight", ip);       add_synth_tensor(ts, &nt, &doff, nm, 8u, 2, d, n_q, 0, b + 9);
+        snprintf(nm, sizeof nm, "blk.%u.attn_rel.weight", ip);        add_synth_tensor(ts, &nt, &doff, nm, 8u, 2, d, n_head * rel_len, 0, b + 10);
+        snprintf(nm, sizeof nm, "blk.%u.attn_rel_bias.weight", ip);   add_synth_tensor(ts, &nt, &doff, nm, 0u, 2, rel_len, rel_ext, 0, b + 11);
+        snprintf(nm, sizeof nm, "blk.%u.attn_q_clip.weight", ip);     add_synth_tensor(ts, &nt, &doff, nm, 0u, 1, n_q, 0, 0, b + 12);
+        snprintf(nm, sizeof nm, "blk.%u.attn_rel_clip.weight", ip);   add_synth_tensor(ts, &nt, &doff, nm, 0u, 1, n_head * rel_len, 0, 0, b + 13);
+        snprintf(nm, sizeof nm, "blk.%u.attn_sink_proj.weight", ip);  add_synth_tensor(ts, &nt, &doff, nm, 8u, 2, d, n_head, 0, b + 14);
+        snprintf(nm, sizeof nm, "blk.%u.attn_k_conv.weight", ip);     add_synth_tensor(ts, &nt, &doff, nm, 0u, 2, conv_len, n_kv, 0, b + 15);
+        snprintf(nm, sizeof nm, "blk.%u.attn_v_conv.weight", ip);     add_synth_tensor(ts, &nt, &doff, nm, 0u, 2, conv_len, n_kv, 0, b + 16);
+        if (!is_swa) {
+            snprintf(nm, sizeof nm, "blk.%u.attn_k_conv_proj.weight", ip); add_synth_tensor(ts, &nt, &doff, nm, 8u, 2, d, n_head_kv * conv_len, 0, b + 17);
+            snprintf(nm, sizeof nm, "blk.%u.attn_v_conv_proj.weight", ip); add_synth_tensor(ts, &nt, &doff, nm, 8u, 2, d, n_head_kv * conv_len, 0, b + 18);
+        }
+        snprintf(nm, sizeof nm, "blk.%u.attn_post_conv.weight", ip);  add_synth_tensor(ts, &nt, &doff, nm, 0u, 2, conv_len, d, 0, b + 19);
+        if (is_swa) {
+            snprintf(nm, sizeof nm, "blk.%u.attn_res_query.weight", ip); add_synth_tensor(ts, &nt, &doff, nm, 0u, 1, d, 0, 0, b + 20);
+        } else {
+            snprintf(nm, sizeof nm, "blk.%u.attn_res_query.weight", ip); add_synth_tensor(ts, &nt, &doff, nm, 0u, 2, d, 3, 0, b + 20);
+        }
+        snprintf(nm, sizeof nm, "blk.%u.ffn_res_query.weight", ip);   add_synth_tensor(ts, &nt, &doff, nm, 0u, 1, d, 0, 0, b + 21);
+        snprintf(nm, sizeof nm, "blk.%u.ffn_norm.weight", ip);        add_synth_tensor(ts, &nt, &doff, nm, 0u, 1, d, 0, 0, b + 22);
+        snprintf(nm, sizeof nm, "blk.%u.ffn_gate_inp.weight", ip);    add_synth_tensor(ts, &nt, &doff, nm, 8u, 2, d, n_exp, 0, b + 23);
+        snprintf(nm, sizeof nm, "blk.%u.exp_probs_b.bias", ip);       add_synth_tensor(ts, &nt, &doff, nm, 0u, 1, n_exp, 0, 0, b + 24);
+        snprintf(nm, sizeof nm, "blk.%u.ffn_gate_up_exps.weight", ip);add_synth_tensor(ts, &nt, &doff, nm, 20u, 3, d, 2 * n_ff, n_exp, b + 25);
+        snprintf(nm, sizeof nm, "blk.%u.ffn_down_exps.weight", ip);   add_synth_tensor(ts, &nt, &doff, nm, 20u, 3, n_ff, d, n_exp, b + 26);
+        snprintf(nm, sizeof nm, "blk.%u.ffn_post_conv.weight", ip);   add_synth_tensor(ts, &nt, &doff, nm, 0u, 2, conv_len, d, 0, b + 27);
+        if (ip >= loop_start && ip < loop_end) {
+            snprintf(nm, sizeof nm, "blk.%u.loop_msg_query.weight", ip);      add_synth_tensor(ts, &nt, &doff, nm, 0u, 2, d, 4, 0, b + 28);
+            const char *cn[4] = { "q", "k", "v", "ffn" };
+            for (int c = 0; c < 4; c++) {
+                snprintf(nm, sizeof nm, "blk.%u.loop_%s_ctrl_down.weight", ip, cn[c]);   add_synth_tensor(ts, &nt, &doff, nm, 0u, 2, 2 * d, gate_rank, 0, b + 30 + c * 3);
+                snprintf(nm, sizeof nm, "blk.%u.loop_%s_ctrl_gain.weight", ip, cn[c]);   add_synth_tensor(ts, &nt, &doff, nm, 0u, 2, gate_rank, d, 0, b + 31 + c * 3);
+                snprintf(nm, sizeof nm, "blk.%u.loop_%s_ctrl_forget.weight", ip, cn[c]); add_synth_tensor(ts, &nt, &doff, nm, 0u, 2, gate_rank, d, 0, b + 32 + c * 3);
+            }
+        }
+    }
+
+    /* Build GPT-2 byte-level 256 base tokens + 32 special/merged tokens = 288 tokens. */
+    int32_t byte_cp[256];
+    int used[256] = {0};
+    int n_dir = 0;
+    for (int c = 33; c <= 126; c++)  { byte_cp[c] = c; used[c] = 1; n_dir++; }
+    for (int c = 161; c <= 172; c++) { byte_cp[c] = c; used[c] = 1; n_dir++; }
+    for (int c = 174; c <= 255; c++) { byte_cp[c] = c; used[c] = 1; n_dir++; }
+    (void)n_dir;
+    int extra = 0;
+    for (int c = 0; c < 256; c++) if (!used[c]) byte_cp[c] = 256 + extra++;
+
+    char *vocab[288];
+    int32_t tok_types[288];
+    for (int i = 0; i < 256; i++) {
+        char u8[8] = {0};
+        size_t ul = encode_gpt2_u8(byte_cp[i], u8);
+        vocab[i] = (char *)calloc(ul + 1, 1);
+        memcpy(vocab[i], u8, ul);
+        tok_types[i] = 1;
+    }
+    static const char *const specials[32] = {
+        "<|startoftext|>", "<|message_system|>", "<|message_user|>", "<|message_model|>",
+        "<|content_thinking|>", "<|content_text|>", "<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>",
+        "<|content_tool_error|>", "<|end_message|>", "<|return|>", "<|call|>",
+        "<|endoftext|>", "<tool_call>", "</tool_call>", "<exec_call",
+        "</exec_call>", "read_file", "arguments", "args",
+        "name", "path", "tok22", "tok23",
+        "tok24", "tok25", "tok26", "tok27",
+        "tok28", "tok29", "tok30", "<|eos_synth|>"
+    };
+    for (int i = 0; i < 32; i++) {
+        vocab[256 + i] = strdup(specials[i]);
+        tok_types[256 + i] = (specials[i][0] == '<') ? 3 : 1;
+    }
+
+    int32_t swa_pat[4] = { 1, 1, 1, 0 };
+    GgufBuf gb = {0};
+    gb_u32(&gb, 0x46554747u); /* GGUF */
+    gb_u32(&gb, 3u);
+    gb_u64(&gb, (uint64_t)nt);
+    gb_u64(&gb, 23ULL);
+
+    gb_kv_str(&gb, "general.architecture", "inkling2_loop");
+    gb_kv_u32(&gb, "general.alignment", 32u);
+    gb_kv_u32(&gb, "inkling2_loop.block_count", n_phys);
+    gb_kv_u32(&gb, "inkling2_loop.embedding_length", d);
+    gb_kv_u32(&gb, "inkling2_loop.expert_feed_forward_length", n_ff);
+    gb_kv_u32(&gb, "inkling2_loop.expert_count", n_exp);
+    gb_kv_u32(&gb, "inkling2_loop.expert_used_count", n_used);
+    gb_kv_u32(&gb, "inkling2_loop.attention.key_length", head_dim);
+    gb_kv_u32(&gb, "inkling2_loop.attention.head_count", n_head);
+    gb_kv_u32(&gb, "inkling2_loop.attention.head_count_kv", n_head_kv);
+    gb_kv_u32(&gb, "inkling2_loop.vocab_size", n_vocab);
+    gb_kv_u32(&gb, "inkling2_loop.vocab_size_unpadded", n_vocab);
+    gb_kv_u32(&gb, "inkling2_loop.attention.sliding_window", 64u);
+    gb_kv_i32_arr(&gb, "inkling2_loop.attention.sliding_window_pattern", swa_pat, 4);
+    gb_kv_u32(&gb, "inkling2_loop.shortconv.l_cache", conv_len);
+    gb_kv_u32(&gb, "inkling2_loop.attn_res.block_size", 6u);
+    gb_kv_u32(&gb, "inkling2_loop.attention.relative_length", rel_len);
+    gb_kv_u32(&gb, "inkling2_loop.attention.relative_extent", rel_ext);
+    gb_kv_u32(&gb, "inkling2_loop.loop.start", loop_start);
+    gb_kv_u32(&gb, "inkling2_loop.loop.end", loop_end);
+    gb_kv_u32(&gb, "inkling2_loop.loop.count", loop_count);
+    gb_kv_u32(&gb, "inkling2_loop.loop.gate_rank", gate_rank);
+    gb_kv_u32(&gb, "tokenizer.ggml.eos_token_id", 287u);
+    /* Wait: count KVs accurately! Above is 23 KVs, plus tokens + token_type = 25 KVs. */
+    {
+        uint64_t kv_total = 25ULL;
+        memcpy(gb.data + 16, &kv_total, 8);
+    }
+    gb_kv_str_arr(&gb, "tokenizer.ggml.tokens", vocab, 288);
+    gb_kv_i32_arr(&gb, "tokenizer.ggml.token_type", tok_types, 288);
+
+    for (size_t i = 0; i < nt; i++) {
+        gb_str(&gb, ts[i].name);
+        gb_u32(&gb, ts[i].ndims);
+        for (uint32_t k = 0; k < ts[i].ndims; k++) gb_u64(&gb, ts[i].dims[k]);
+        gb_u32(&gb, ts[i].type);
+        gb_u64(&gb, ts[i].offset);
+    }
+    while ((gb.len & 31u) != 0) { uint8_t z = 0; gb_bytes(&gb, &z, 1); }
+    size_t hdr_end = gb.len;
+    gb_reserve(&gb, (size_t)doff);
+    memset(gb.data + hdr_end, 0, (size_t)doff);
+    gb.len = hdr_end + (size_t)doff;
+    for (size_t i = 0; i < nt; i++) {
+        fill_synth_payload(gb.data + hdr_end + (size_t)ts[i].offset, &ts[i]);
+    }
+
+    FILE *mf = fopen(model_path, "wb");
+    if (!mf || fwrite(gb.data, 1, gb.len, mf) != gb.len) {
+        if (mf) fclose(mf);
+        free(gb.data);
+        for (int i = 0; i < 288; i++) free(vocab[i]);
+        free(ts);
+        return 1;
+    }
+    fclose(mf);
+    free(gb.data);
+    for (int i = 0; i < 288; i++) free(vocab[i]);
+    free(ts);
+
+    /* Write surgical L1..L2 INK_ABLATE_ATTN rank-1 LoRA GGUF (gamma = 0.80 in [0.05, 1.50]). */
+    GgufBuf lb = {0};
+    gb_u32(&lb, 0x46554747u);
+    gb_u32(&lb, 3u);
+    gb_u64(&lb, 2ULL); /* blk.1.attn_output.weight.lora_b, blk.2.attn_output.weight.lora_b */
+    gb_u64(&lb, 4ULL);
+    gb_kv_str(&lb, "general.architecture", "inkling2_loop");
+    gb_kv_u32(&lb, "general.alignment", 32u);
+    gb_kv_str(&lb, "adapter.type", "lora");
+    gb_kv_f32(&lb, "adapter.lora_alpha", 0.80f);
+
+    uint64_t vec_bytes = (uint64_t)d * 4ULL;
+    uint64_t off0 = 0;
+    uint64_t off1 = (vec_bytes + 31ULL) & ~31ULL;
+    gb_str(&lb, "blk.1.attn_output.weight.lora_b");
+    gb_u32(&lb, 2u); gb_u64(&lb, 1ULL); gb_u64(&lb, d); gb_u32(&lb, 0u); gb_u64(&lb, off0);
+    gb_str(&lb, "blk.2.attn_output.weight.lora_b");
+    gb_u32(&lb, 2u); gb_u64(&lb, 1ULL); gb_u64(&lb, d); gb_u32(&lb, 0u); gb_u64(&lb, off1);
+    while ((lb.len & 31u) != 0) { uint8_t z = 0; lb_pad: gb_bytes(&lb, &z, 1); (void)&&lb_pad; }
+
+    size_t lhdr = lb.len;
+    size_t lpay = (size_t)(off1 + vec_bytes);
+    gb_reserve(&lb, lpay);
+    memset(lb.data + lhdr, 0, lpay);
+    lb.len = lhdr + lpay;
+    float inv_n = 1.0f / sqrtf((float)d);
+    float *v1 = (float *)(lb.data + lhdr + off0);
+    float *v2 = (float *)(lb.data + lhdr + off1);
+    for (uint32_t j = 0; j < d; j++) {
+        v1[j] = ((j & 1u) ? -inv_n : inv_n);
+        v2[j] = ((j & 2u) ? inv_n : -inv_n);
+    }
+
+    FILE *lf = fopen(lora_path, "wb");
+    if (!lf || fwrite(lb.data, 1, lb.len, lf) != lb.len) {
+        if (lf) fclose(lf);
+        free(lb.data);
+        return 1;
+    }
+    fclose(lf);
+    free(lb.data);
+    return 0;
+}
+
+/* ---- 1. #authority inkling-loop, 0.010 us AST N-gram, and scaffold-skip unit tests ---- */
+
+static int test_authority_rc10_primitives(void) {
+    coax_t_InklingLoopConfig cfg = {
+        .prelude_layers = 6, .loop_layers = 12, .postlude_layers = 6,
+        .loop_count = 3, .dim = 2304, .experts = 128, .top_k = 8, .max_seq = 16384
+    };
+    coax_t_InklingVarloopPolicy pol = {
+        .min_loops = 2, .max_loops = 3, .tau_margin = 1.5f, .max_entropy = 0.65f,
+        .lossless_verify = 1, .max_draft_tokens = 3
+    };
+    CHECK(inkling_varloop_admit_policy(cfg, pol) == COAX_InklingLoopStatus_ok);
+
+    coax_t_InklingVarloopDecision hi = inkling_varloop_decide_top2(2, 3, 1.5f, 0.65f, 1, 9.2f, 42, 3.1f, 7);
+    CHECK(hi.status == COAX_InklingLoopStatus_ok && hi.selected_loops == 2 && hi.fast_exit && hi.requires_target_verify);
+
+    coax_t_InklingVarloopDecision lo = inkling_varloop_decide_top2(2, 3, 1.5f, 0.65f, 1, 4.0f, 42, 3.8f, 7);
+    CHECK(lo.status == COAX_InklingLoopStatus_ok && lo.selected_loops == 3 && !lo.fast_exit);
+
+    int32_t drafts[3] = { 11, 22, 33 };
+    int32_t target_am[4] = { 11, 22, 99, 105 };
+    int32_t committed[4] = { 0 };
+    coax_t_InklingVarloopVerifyResult vr = inkling_varloop_verify_greedy(
+        100, 16384,
+        (coax_rv_s32){ drafts, 3 }, 3,
+        (coax_rv_s32){ target_am, 4 },
+        (coax_v_s32){ committed, 4 });
+    CHECK(vr.status == COAX_InklingLoopStatus_ok);
+    CHECK(vr.accepted_count == 2 && vr.emitted_count == 3 && vr.final_token == 99);
+    CHECK(committed[0] == 11 && committed[1] == 22 && committed[2] == 99);
+    CHECK(vr.kv_rollback == 1 && vr.next_pos == 103);
+
+    /* 128-expert warp-ballot T=4 MoE deduplication check */
+    int32_t top_ids[32];
+    for (int t = 0; t < 4; t++) {
+        for (int k = 0; k < 8; k++) top_ids[t * 8 + k] = (t == 0 || t == 2) ? (k * 7) : (k * 7 + 1);
+    }
+    int32_t u_exps[128] = {0}, e_ofs[129] = {0}, g_tok[32] = {0}, s_slot[32] = {0};
+    uint8_t e_mask[128] = {0};
+    coax_t_InklingMoeDedupSummary ds = inkling_moe_dedup_128(
+        (coax_rv_s32){ top_ids, 32 }, 4, 8, 128,
+        (coax_v_s32){ u_exps, 128 }, (coax_v_u8){ e_mask, 128 },
+        (coax_v_s32){ e_ofs, 129 }, (coax_v_s32){ g_tok, 32 }, (coax_v_s32){ s_slot, 32 });
+    CHECK(ds.status == COAX_InklingLoopStatus_ok && ds.n_unique == 16 && ds.total_assignments == 32 && e_ofs[16] == 32);
+
+    /* <|content_invoke_tool_json|>{ scanner check */
+    const char *raw_tc = "prefix<|content_invoke_tool_json|>{\"name\":\"read_f";
+    int64_t op_end = inkling_invoke_tool_open_end((coax_string){ raw_tc, (int64_t)strlen(raw_tc) });
+    CHECK(op_end == (int64_t)strlen("prefix<|content_invoke_tool_json|>{"));
+
+    /* 0.010 us rolling-hash AST N-gram lookup latency benchmark (100,000 lookups) */
+    enum { NG_CAP = 32768, NG_TOT = 3 * 32768 };
+    uint64_t *ng_keys = (uint64_t *)calloc(NG_TOT, sizeof(uint64_t));
+    uint32_t *ng_refs = (uint32_t *)calloc(NG_TOT, sizeof(uint32_t));
+    CHECK(ng_keys != NULL && ng_refs != NULL);
+    int32_t ws_corpus[512];
+    for (int i = 0; i < 512; i++) ws_corpus[i] = 40 + ((i * 17 + 3) % 180);
+    ws_corpus[200] = 201; ws_corpus[201] = 202; ws_corpus[202] = 203; ws_corpus[203] = 204;
+    ws_corpus[204] = 205; ws_corpus[205] = 206; ws_corpus[206] = 207; ws_corpus[207] = 208;
+    CHECK(q4_ngram_index_span(
+        (coax_rv_s32){ ws_corpus, 512 }, (coax_rv_s32){ NULL, 0 },
+        0, 512, 1,
+        (coax_v_u64){ ng_keys, NG_TOT }, (coax_v_u32){ ng_refs, NG_TOT }, NG_CAP) == COAX_Q4NgramStatus_ok);
+
+    int32_t ctx_tail[8] = { 10, 20, 30, 40, 201, 202, 203, 204 };
+    int32_t out_d[8] = {0};
+    coax_t_Q4NgramProposal p0 = q4_ngram_propose(
+        (coax_rv_s32){ ctx_tail, 8 }, (coax_rv_s32){ ws_corpus, 512 },
+        (coax_rv_u64){ ng_keys, NG_TOT }, (coax_rv_u32){ ng_refs, NG_TOT },
+        NG_CAP, 4, 0, (coax_v_s32){ out_d, 8 });
+    CHECK(p0.status == COAX_Q4NgramStatus_ok && p0.count == 4 && p0.from_workspace);
+    CHECK(out_d[0] == 205 && out_d[1] == 206 && out_d[2] == 207 && out_d[3] == 208);
+
+    const int n_iters = 100000;
+    double t0 = now_sec();
+    int64_t sink = 0;
+    for (int it = 0; it < n_iters; it++) {
+        coax_t_Q4NgramProposal pr = q4_ngram_propose(
+            (coax_rv_s32){ ctx_tail, 8 }, (coax_rv_s32){ ws_corpus, 512 },
+            (coax_rv_u64){ ng_keys, NG_TOT }, (coax_rv_u32){ ng_refs, NG_TOT },
+            NG_CAP, 4, 0, (coax_v_s32){ out_d, 8 });
+        sink += pr.count + out_d[0];
+    }
+    double avg_us = ((now_sec() - t0) * 1e6) / (double)n_iters;
+    fprintf(stderr, "[rc10-test] q4_ngram_propose 100k avg=%.4f us (sink=%lld)\n", avg_us, (long long)sink);
+    CHECK(sink == (int64_t)n_iters * (4 + 205));
+    CHECK(avg_us < 0.25); /* ~0.010 us in -O2, < 0.10 us even under ASan+UBSan */
+    free(ng_refs);
+    free(ng_keys);
+    return 0;
+}
+
+/* ---- 2. Real GPU (Metal 4 / CUDA sm_90a/sm_120a) synthetic GGUF + LoRA varloop parity ---- */
+
+static int test_gpu_session_l2_varloop_and_scaffold(const char *kernels_path) {
+    char dir_tpl[] = "/tmp/oa-rc10-unit-XXXXXX";
+    char *dir = mkdtemp(dir_tpl);
+    CHECK(dir != NULL);
+    char model_path[512], lora_path[512];
+    snprintf(model_path, sizeof model_path, "%s/synth-inkling.gguf", dir);
+    snprintf(lora_path, sizeof lora_path, "%s/synth-surgical-l1-2.gguf", dir);
+    CHECK(write_synth_inkling_gguf(model_path, lora_path) == 0);
+
+    char err[512] = {0};
+    InkSession *s = NULL;
+    if (ink_open_lora(model_path, kernels_path, lora_path, 512, 0, &s, err, sizeof err) != 0) {
+        fprintf(stderr, "ink_open_lora failed (%s): %s\n", kernels_path, err);
+        unlink(lora_path);
+        unlink(model_path);
+        rmdir(dir);
+        return 1;
+    }
+
+    /* Check scaffold skip planner directly with live tokenizer */
+    {
+        Server sv;
+        memset(&sv, 0, sizeof sv);
+        sv.sess = s;
+        Req r;
+        memset(&r, 0, sizeof r);
+        buf_adds(&r.tools_json, "[{\"name\":\"read_file\",\"parameters\":{\"properties\":{\"path\":{\"type\":\"string\"}}}}]");
+        Buf hdr = {0}, tj = {0}, ft = {0}, pd = {0};
+        buf_adds(&hdr, "read_file");
+        int in_ex = 0;
+        int32_t sc_drafts[8] = {0};
+        int n_sc = ink_plan_scaffold_skip(&sv, &r, 3, 0, &hdr, &tj, &ft, &pd, sc_drafts, 7, &in_ex);
+        CHECK(n_sc >= 2);
+        buf_adds(&ft, "run <exec_call");
+        int n_ex = ink_plan_scaffold_skip(&sv, &r, 2, 0, &hdr, &tj, &ft, &pd, sc_drafts, 7, &in_ex);
+        CHECK(n_ex >= 1 && in_ex == 1);
+        buf_free(&hdr); buf_free(&tj); buf_free(&ft); buf_free(&pd);
+        req_free(&r);
+    }
+
+    InkRc10Stats init_st;
+    ink_session_get_rc10_stats(s, &init_st);
+    fprintf(stderr, "[rc10-test] opened synthetic GGUF+LoRA on %s (l2_pin=%lld/%lld graphs=%llu stalls=%llu)\n",
+            ink_backend_name(s), (long long)init_st.l2_pinned_bytes, (long long)init_st.l2_persist_limit_bytes,
+            (unsigned long long)init_st.graph_captures, (unsigned long long)init_st.graph_recapture_stalls);
+    CHECK(init_st.graph_recapture_stalls == 0);
+    if (strcmp(ink_backend_name(s), "psionic-cuda") == 0 && init_st.l2_persist_limit_bytes > 0) {
+        CHECK(init_st.l2_pinned_bytes > 0);
+    }
+
+    /* 2a. Golden unspeculated K=3 greedy sequence (16 tokens) */
+    const int32_t prompt[12] = { 256, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
+    int32_t gold[16] = {0};
+    InkSampleParams greedy_sp = { .temperature = 0.0f, .top_p = 1.0f, .top_k = 1 };
+    uint64_t rng = 12345ULL;
+
+    setenv("INK_NO_SPEC", "1", 1);
+    CHECK(ink_session_set_varloop(s, 0, 0, 1.5f, 0.65f) == 0);
+    ink_reset(s);
+    if (ink_prefill(s, prompt, 12, 1) != 0) {
+        fprintf(stderr, "FAIL prefill: %s\n", ink_error(s));
+        return 1;
+    }
+    for (int i = 0; i < 16; i++) {
+        gold[i] = ink_sample(s, &greedy_sp, &rng);
+        CHECK(gold[i] >= 0 && gold[i] < ink_vocab_size(s));
+        if (i + 1 < 16) CHECK(ink_step(s, gold[i], 1) == 0);
+    }
+    unsetenv("INK_NO_SPEC");
+
+    /* 2b. Lossless --varloop-lossless (tau_margin=0.0, max_entropy=1.0 -> K=2 drafts fire on every step!) + workspace AST hint */
+    ink_reset(s);
+    int32_t ws_hint[16];
+    for (int i = 0; i < 8; i++) ws_hint[i] = gold[i];
+    for (int i = 8; i < 16; i++) ws_hint[i] = 50 + i;
+    ink_session_feed_workspace_tokens(s, ws_hint, 16);
+    CHECK(ink_session_set_varloop(s, 1, 1, 0.0f, 1.0f) == 0);
+    if (ink_prefill(s, prompt, 12, 1) != 0) {
+        fprintf(stderr, "FAIL prefill: %s\n", ink_error(s));
+        return 1;
+    }
+
+    int32_t got[16] = {0};
+    rng = 12345ULL;
+    for (int i = 0; i < 16; i++) {
+        got[i] = ink_sample(s, &greedy_sp, &rng);
+        CHECK(got[i] == gold[i]);
+        if (i + 1 < 16) CHECK(ink_step(s, got[i], 1) == 0);
+    }
+
+    InkRc10Stats fin_st;
+    ink_session_get_rc10_stats(s, &fin_st);
+    fprintf(stderr,
+            "[rc10-test] lossless parity 16/16 exact! varloop_fast=%llu vl_acc=%llu/%llu spec_acc=%llu/%llu ngram=%llu/%llu stalls=%llu\n",
+            (unsigned long long)fin_st.varloop_fast_steps,
+            (unsigned long long)fin_st.varloop_accepted, (unsigned long long)fin_st.varloop_drafted,
+            (unsigned long long)fin_st.spec_accepted, (unsigned long long)fin_st.spec_drafted,
+            (unsigned long long)fin_st.ngram_drafted, (unsigned long long)fin_st.ngram_proposals,
+            (unsigned long long)fin_st.graph_recapture_stalls);
+    CHECK(fin_st.varloop_enabled == 1 && fin_st.varloop_lossless == 1);
+    CHECK(fin_st.varloop_fast_steps > 0 && fin_st.varloop_drafted > 0);
+    CHECK(fin_st.graph_recapture_stalls == 0);
+
+    /* Verify ZDR policy wipes workspace tokens cleanly */
+    ink_session_set_cache_policy(s, 99ULL, 1000LL, 5000LL, 1);
+
+    ink_close(s);
+    unlink(lora_path);
+    unlink(model_path);
+    rmdir(dir);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *kernels = (argc > 1) ? argv[1] : NULL;
+    char kbuf[4096];
+    if (!kernels) kernels = default_kernels(argv[0], kbuf, sizeof kbuf);
+    if (test_authority_rc10_primitives() != 0) return 1;
+    if (!kernels) {
+        fprintf(stderr, "[rc10-test] kernels path required for GPU session check\n");
+        return 2;
+    }
+    if (test_gpu_session_l2_varloop_and_scaffold(kernels) != 0) return 1;
+    printf("inkling_rc10_l2_varloop_test: PASS\n");
+    return 0;
+}

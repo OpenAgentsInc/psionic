@@ -108,6 +108,11 @@ int main(int argc, char **argv) {
     int verify_prefill_decode = 0;
     int test_quant_kernels = 0;
     int raw = 0;
+    int varloop_en = 0;
+    int varloop_lossless = 0;
+    float varloop_margin = 1.5f;
+    float varloop_entropy = 0.65f;
+    const char *spec_ws_path = NULL;
     float temp = 0.0f;
     const char *token_list = NULL;
     const char *dump_logits = NULL;
@@ -120,8 +125,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--dump-logits") && i + 1 < argc) dump_logits = argv[++i];
         else if (!strcmp(argv[i], "--prompt") && i + 1 < argc) prompt = argv[++i];
         else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) max_tokens = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) max_ctx = atoi(argv[++i]);
+        else if ((!strcmp(argv[i], "--ctx") || !strcmp(argv[i], "--ctx-size")) && i + 1 < argc) max_ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--loops") && i + 1 < argc) loops = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--varloop")) { varloop_en = 1; varloop_lossless = 0; }
+        else if (!strcmp(argv[i], "--varloop-lossless")) { varloop_en = 1; varloop_lossless = 1; }
+        else if (!strcmp(argv[i], "--varloop-margin") && i + 1 < argc) varloop_margin = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--varloop-entropy") && i + 1 < argc) varloop_entropy = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--spec-workspace") && i + 1 < argc) spec_ws_path = argv[++i];
         else if (!strcmp(argv[i], "--verify-prefill-decode")) verify_prefill_decode = 1;
         else if (!strcmp(argv[i], "--test-quant-kernels")) test_quant_kernels = 1;
         else if (!strcmp(argv[i], "--temp") && i + 1 < argc) temp = (float)atof(argv[++i]);
@@ -150,6 +160,34 @@ int main(int argc, char **argv) {
     if (ink_open_lora(gguf, metal, (lora && lora[0]) ? lora : NULL, max_ctx, loops, &s, err, sizeof err) != 0) {
         fprintf(stderr, "ink_open failed: %s\n", err);
         return 1;
+    }
+    if (varloop_en) {
+        if (ink_session_set_varloop(s, 1, varloop_lossless, varloop_margin, varloop_entropy) != 0) {
+            fprintf(stderr, "ink_session_set_varloop failed\n");
+            ink_close(s);
+            return 1;
+        }
+    }
+    if (spec_ws_path && spec_ws_path[0]) {
+        FILE *wf = fopen(spec_ws_path, "rb");
+        if (wf) {
+            if (fseek(wf, 0, SEEK_END) == 0) {
+                long wsz = ftell(wf);
+                if (wsz > 0 && wsz <= (1L << 20) && fseek(wf, 0, SEEK_SET) == 0) {
+                    char *wbuf = (char *)malloc((size_t)wsz + 1u);
+                    int32_t *wtoks = (int32_t *)malloc(65536u * sizeof(int32_t));
+                    if (wbuf && wtoks) {
+                        size_t nr = fread(wbuf, 1, (size_t)wsz, wf);
+                        wbuf[nr] = '\0';
+                        int nw = ink_encode(s, wbuf, nr, wtoks, 65536, 0);
+                        if (nw > 0) (void)ink_session_feed_workspace_tokens(s, wtoks, nw);
+                    }
+                    free(wtoks);
+                    free(wbuf);
+                }
+            }
+            fclose(wf);
+        }
     }
     const InkHParams *hp = ink_hparams(s);
     const InkMemoryBudget *mb = ink_memory_budget(s);
@@ -296,6 +334,24 @@ int main(int argc, char **argv) {
     printf("\n");
     fprintf(stderr, "generated %d tok in %.3fs (%.2f tok/s, total gpu=%.3fs)\n",
             gen, td1 - td0, gen / (td1 - td0 + 1e-9), ink_last_gpu_seconds(s));
+    {
+        InkRc10Stats st;
+        ink_session_get_rc10_stats(s, &st);
+        if (varloop_en || spec_ws_path || getenv("INK_RC10_STATS") != NULL || st.l2_pinned_bytes > 0) {
+            fprintf(stderr,
+                    "[rc10 varloop=%d lossless=%d loops=%d..%d fast=%llu full=%llu vl_acc=%llu/%llu "
+                    "spec_acc=%llu/%llu(%llu) ngram=%llu/%llu l2_pin=%lld/%lld graphs=%llu/%llu stalls=%llu sm120=%d]\n",
+                    st.varloop_enabled, st.varloop_lossless, st.min_loops, st.max_loops,
+                    (unsigned long long)st.varloop_fast_steps, (unsigned long long)st.varloop_full_steps,
+                    (unsigned long long)st.varloop_accepted, (unsigned long long)st.varloop_drafted,
+                    (unsigned long long)st.spec_accepted, (unsigned long long)st.spec_drafted,
+                    (unsigned long long)st.spec_rounds,
+                    (unsigned long long)st.ngram_drafted, (unsigned long long)st.ngram_proposals,
+                    (long long)st.l2_pinned_bytes, (long long)st.l2_persist_limit_bytes,
+                    (unsigned long long)st.graph_captures, (unsigned long long)st.graph_replays,
+                    (unsigned long long)st.graph_recapture_stalls, st.sm120_fp4_fp8_active);
+        }
+    }
     ink_close(s);
     return 0;
 }

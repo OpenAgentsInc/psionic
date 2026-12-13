@@ -246,4 +246,40 @@ typedef struct {
    returns 0 when out->ok == 1, non-zero otherwise. */
 int ink_probe_hw(InkHwProbe *out);
 
+/* RC-10 (psionic#1253): Margin/entropy-gated varloop (K=2 vs K=3), lossless 3-loop
+   target verification (--varloop-lossless), 128 MB L2 persistence window, and
+   CUDA Graph / Metal 4 ICB telemetry. */
+typedef struct {
+    int      varloop_enabled;
+    int      varloop_lossless;
+    int      min_loops;
+    int      max_loops;
+    float    tau_margin;
+    float    max_entropy;
+    uint64_t varloop_fast_steps;
+    uint64_t varloop_full_steps;
+    uint64_t varloop_drafted;
+    uint64_t varloop_accepted;
+    uint64_t spec_rounds;
+    uint64_t spec_drafted;
+    uint64_t spec_accepted;
+    uint64_t ngram_proposals;
+    uint64_t ngram_drafted;
+    uint64_t l2_pinned_bytes;
+    uint64_t l2_persist_limit_bytes;
+    uint64_t graph_captures;
+    uint64_t graph_replays;
+    uint64_t graph_recapture_stalls;
+    int      sm120_fp4_fp8_active;
+} InkRc10Stats;
+
+/* Configure dynamic varloop (K=min_loops vs K=loop_count) via #authority inkling_varloop_admit_policy.
+   When lossless != 0 (--varloop-lossless), K=2 drafts are verified by a K=3 target batch so greedy
+   token parity is guaranteed 100%. Returns 0 on admission, non-zero on invalid policy. */
+int  ink_session_set_varloop(InkSession *s, int enabled, int lossless,
+                             float tau_margin, float max_entropy);
+void ink_session_get_rc10_stats(const InkSession *s, InkRc10Stats *out);
+/* Feed tokenized workspace AST / corpus hints into the 0.010 us rolling-hash N-gram index (no-op in ZDR mode). */
+void ink_session_feed_workspace_tokens(InkSession *s, const int32_t *tokens, int n_tokens);
+
 #endif

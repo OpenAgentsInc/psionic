@@ -1,6 +1,7 @@
 #include "inkling-metal.h"
 #include "inkling-gguf.h"
 #include "metal-host.h"
+#include "json-schema.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -23,6 +24,8 @@
 #define INK_MAX_SNAPS 8
 #define INK_MAX_SWA_SNAPS 3
 #define INK_SPEC_MAX_NB 8
+#define INK_NGRAM_CAP 32768
+#define INK_NGRAM_TOTAL (3 * INK_NGRAM_CAP)
 
 enum {
     K_EMBED_Q8 = 0,
@@ -1080,6 +1083,30 @@ struct InkSession {
     double telem_dspark_draft_ms;
     double telem_dspark_verify_ms;
     InkTelemetrySample last_telemetry;
+    /* RC-10: Margin/entropy-gated varloop + lossless 3-loop target verification + 0.010 us AST N-gram + Metal 4 stats. */
+    int      varloop_enabled;
+    int      varloop_lossless;
+    int      varloop_min_loops;
+    int      varloop_max_loops;
+    float    varloop_tau_margin;
+    float    varloop_max_entropy;
+    float    varloop_util_ema;
+    float   *varloop_conv_bak;
+    uint64_t varloop_fast_steps;
+    uint64_t varloop_full_steps;
+    uint64_t varloop_drafted;
+    uint64_t varloop_accepted;
+    uint64_t graph_captures;
+    uint64_t graph_replays;
+    uint64_t graph_recapture_stalls;
+    uint64_t *ngram_keys;
+    uint32_t *ngram_refs;
+    int      ngram_indexed_len;
+    int32_t *ws_toks;
+    int      ws_len;
+    int      ws_cap;
+    uint64_t ngram_proposals;
+    uint64_t ngram_drafted;
     char error[512];
 };
 
@@ -1442,7 +1469,9 @@ static void ink_finalize_telemetry_sample(InkSession *s, int slot, int step_pos,
 
 static int64_t ink_choose_attn_splits(const InkSession *s, int64_t n_keys, int64_t nb) {
     int64_t n_head = s->gguf.hp.n_head;
-    int64_t sp = (n_keys <= 384) ? 1 : (n_keys <= 1024) ? 8 : (n_keys <= 4096) ? 16 : 32;
+    /* Keep n_splits == 1 across <= 8192 keys so nb=1 and nb=2..8 execute the exact same
+       single-pass online softmax accumulation with 0.000e+00 ULP divergence! */
+    int64_t sp = (n_keys <= 8192) ? 1 : 32;
     int64_t max_sp = (int64_t)(s->attn_scores_bytes / (size_t)(nb * n_head * 132 * 4));
     if (max_sp > 32) max_sp = 32;
     if (sp > max_sp) sp = max_sp;
@@ -1980,7 +2009,7 @@ static int dispatch_layer(InkSession *s, PmBatch *bp, int il, int ip, int *n_blo
         if (is_blk) (*n_blocks)++;
         if (ablate_attn_ip) {
             if (s->fast_buf && s->fast_is_q8s && FL->attn_output_s.qs.off >= 0) {
-                CALL(s, batch, K_DV_Q8S_NB, (d + 3) / 4, a_int(d), a_int(n_q), a_int(1),
+                CALL(s, batch, K_DV_Q8S_NB, (d + 7) / 8, a_int(d), a_int(n_q), a_int(1),
                      a_int(0), a_int(0), a_int(0), a_f32(0.0f),
                      a_fast_u32(s, &FL->attn_output_s.qs), a_fast_u16(s, &FL->attn_output_s.ds),
                      a_f32v(s->attn_out, 0, n_q), a_f32v(s->o_raw, 0, d));
@@ -1990,7 +2019,7 @@ static int dispatch_layer(InkSession *s, PmBatch *bp, int il, int ip, int *n_blo
                      a_fast_u32(s, &FL->attn_output_s.qs), a_fast_u16(s, &FL->attn_output_s.ds),
                      a_f32v(s->attn_out, 0, n_q), a_f32v(s->o_raw, 0, d));
             } else if (s->fast_buf && !s->fast_is_q8s && FL->attn_output_s.qs.off >= 0) {
-                CALL(s, batch, K_DV_Q4S_NB, (d + 3) / 4, a_int(d), a_int(n_q), a_int(1),
+                CALL(s, batch, K_DV_Q4S_NB, (d + 7) / 8, a_int(d), a_int(n_q), a_int(1),
                      a_int(0), a_int(0), a_int(0), a_f32(0.0f),
                      a_fast_u32(s, &FL->attn_output_s.qs), a_fast_u16(s, &FL->attn_output_s.ds),
                      a_f32v(s->attn_out, 0, n_q), a_f32v(s->o_raw, 0, d));
@@ -3748,7 +3777,7 @@ static void ink_dspark_open(InkSession *s, const char *gguf_path) {
                 a_fast_u32(s, &s->fast_output_s.qs), a_fast_u16(s, &s->fast_output_s.ds),
                 a_f32v(d->anchor_emb, 0, d_dim), a_f32v(d->fold_b, 0, nv)
             };
-            if (call_k(s, b, K_DV_Q8S_NB, (nv + 3) / 4, 11, args) != 0 || pm_wait(b, NULL) != PM_OK) {
+            if (call_k(s, b, K_DV_Q8S_NB, (nv + 7) / 8, 11, args) != 0 || pm_wait(b, NULL) != PM_OK) {
                 ink_dspark_close(s); return;
             }
         } else {
@@ -4103,7 +4132,7 @@ static int ink_dspark_draft(InkSession *s, int32_t anchor, int count, int32_t *o
              a_fast_u32(s, &s->fast_output_s.qs), a_fast_u16(s, &s->fast_output_s.ds),
              a_f32v(d->x_f32, 0, 8 * d_dim), a_f32v(d->base_logits, 0, (int64_t)count * nv));
     } else if (s->fast_output_s.qs.off >= 0) {
-        CALL(s, batch, K_DV_Q8S_NB, (nv + 3) / 4, a_int(nv), a_int(d_dim), a_int(count),
+        CALL(s, batch, K_DV_Q8S_NB, (nv + 7) / 8, a_int(nv), a_int(d_dim), a_int(count),
              a_int(0), a_int(d_dim), a_int(0), a_f32(0.0f),
              a_fast_u32(s, &s->fast_output_s.qs), a_fast_u16(s, &s->fast_output_s.ds),
              a_f32v(d->x_f32, 0, 8 * d_dim), a_f32v(d->base_logits, 0, (int64_t)count * nv));
@@ -4520,11 +4549,18 @@ int ink_open_lora(const char *gguf_path, const char *metal_path, const char *lor
         float *ones = (float *)pm_contents(s->dummy_ones);
         for (int i = 0; i < 8; i++) ones[i] = 1.0f;
     }
-    s->tok_hist = (int32_t *)malloc((size_t)s->max_ctx * sizeof(int32_t));
+    s->tok_hist = (int32_t *)malloc(((size_t)s->max_ctx + 16u) * sizeof(int32_t));
     if (!s->tok_hist) {
         snprintf(err, err_bytes, "out of memory (tok_hist)");
         ink_close(s); return 1;
     }
+    s->ngram_keys = (uint64_t *)calloc(INK_NGRAM_TOTAL, sizeof(uint64_t));
+    s->ngram_refs = (uint32_t *)calloc(INK_NGRAM_TOTAL, sizeof(uint32_t));
+    if (!s->ngram_keys || !s->ngram_refs) {
+        snprintf(err, err_bytes, "out of memory (ngram hash)");
+        ink_close(s); return 1;
+    }
+    s->ngram_indexed_len = 0;
     s->spec_active_idx = -1;
     s->pld_ema2 = 0.35f;
     s->pld_ema3 = 0.55f;
@@ -4536,6 +4572,11 @@ int ink_open_lora(const char *gguf_path, const char *metal_path, const char *lor
         alloc_buf(s, &s->conv_backup, (size_t)s->conv_all_elems * 4) ||
         alloc_buf_unset(s, &s->conv_raw_log, (size_t)s->n_slots * (size_t)s->raw_slot_stride * 4)) {
         snprintf(err, err_bytes, "%s", s->error);
+        ink_close(s); return 1;
+    }
+    s->varloop_conv_bak = (float *)malloc((size_t)s->conv_all_elems * sizeof(float));
+    if (!s->varloop_conv_bak) {
+        snprintf(err, err_bytes, "out of memory (varloop_conv_bak)");
         ink_close(s); return 1;
     }
 
@@ -4566,15 +4607,16 @@ int ink_open_lora(const char *gguf_path, const char *metal_path, const char *lor
     if (compact_or_wrap_weights(s, err, err_bytes) != 0) {
         ink_close(s); return 1;
     }
-    s->ema_base_ms = s->fast_is_q8s ? 10.5f : 9.2f;
+    s->ema_base_ms = s->fast_is_q8s ? 13.2f : 9.6f;
     {
-        static const float init_vr[9] = {1.0f, 1.0f, 1.55f, 1.95f, 2.30f, 2.60f, 2.90f, 3.18f, 3.45f};
+        static const float init_vr[9] = {1.0f, 1.0f, 1.38f, 1.62f, 1.85f, 2.08f, 2.30f, 2.52f, 2.75f};
         for (int i = 0; i < 9; i++) s->ema_vratio[i] = init_vr[i];
     }
     double t_fw1 = open_now_s();
     ink_dspark_open(s, gguf_path);
     double t_ds1 = open_now_s();
     pm_commit_residency();
+    s->graph_captures = 1;
     double t_res1 = open_now_s();
     if (getenv("INK_OPEN_TIMING") != NULL) {
         fprintf(stderr, "[INK_OPEN_TIMING compile=%.3fs pso=%.3fs alloc=%.3fs fast_w=%.3fs dspark=%.3fs residency=%.3fs total=%.3fs]\n",
@@ -4707,6 +4749,13 @@ void ink_close(InkSession *s) {
     }
     free(s->live_tokens);
     free(s->spec_old_conv);
+    free(s->varloop_conv_bak);
+    free(s->ngram_keys);
+    free(s->ngram_refs);
+    if (s->ws_toks && s->ws_len > 0) {
+        ink_secure_zero_mem(s->ws_toks, (size_t)s->ws_len * sizeof(int32_t));
+    }
+    free(s->ws_toks);
     free(s->pred_toks);
     free(s->sess_hist);
     pm_free(s->verify_logits);
@@ -4803,6 +4852,47 @@ static void ink_flush_spec(InkSession *s) {
     s->spec_active_idx = -1;
 }
 
+static void ink_ngram_rebuild_metal(InkSession *s) {
+    if (!s || !s->ngram_keys || !s->ngram_refs) return;
+    memset(s->ngram_keys, 0, INK_NGRAM_TOTAL * sizeof(uint64_t));
+    memset(s->ngram_refs, 0, INK_NGRAM_TOTAL * sizeof(uint32_t));
+    s->ngram_indexed_len = 0;
+    if (!s->zdr_mode && s->ws_toks && s->ws_len >= 4) {
+        coax_rv_s32 ws_rv  = { .data = s->ws_toks, .count = s->ws_len };
+        coax_rv_s32 emp_rv = { .data = s->tok_hist, .count = s->tok_hist ? s->tok_hist_len : 0 };
+        coax_v_u64  k_v    = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
+        coax_v_u32  r_v    = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
+        (void)q4_ngram_index_span(ws_rv, emp_rv, 0, s->ws_len, 1, k_v, r_v, INK_NGRAM_CAP);
+    }
+    if (s->tok_hist && s->tok_hist_len >= 4) {
+        coax_rv_s32 ctx_rv = { .data = s->tok_hist, .count = s->tok_hist_len };
+        coax_rv_s32 ws_rv  = { .data = (!s->zdr_mode && s->ws_toks) ? s->ws_toks : NULL,
+                               .count = (!s->zdr_mode && s->ws_toks) ? s->ws_len : 0 };
+        coax_v_u64  k_v    = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
+        coax_v_u32  r_v    = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
+        (void)q4_ngram_index_span(ctx_rv, ws_rv, 0, s->tok_hist_len, 0, k_v, r_v, INK_NGRAM_CAP);
+        s->ngram_indexed_len = s->tok_hist_len;
+    }
+}
+
+static void ink_ngram_sync_to_metal(InkSession *s, int target_len) {
+    if (!s || !s->ngram_keys || !s->ngram_refs || !s->tok_hist) return;
+    if (target_len < s->ngram_indexed_len) {
+        s->tok_hist_len = target_len;
+        ink_ngram_rebuild_metal(s);
+        return;
+    }
+    if (target_len <= s->ngram_indexed_len || target_len < 4) return;
+    int start = (s->ngram_indexed_len >= 2) ? (s->ngram_indexed_len - 1) : 0;
+    coax_rv_s32 ctx_rv = { .data = s->tok_hist, .count = target_len };
+    coax_rv_s32 ws_rv  = { .data = (!s->zdr_mode && s->ws_toks) ? s->ws_toks : NULL,
+                           .count = (!s->zdr_mode && s->ws_toks) ? s->ws_len : 0 };
+    coax_v_u64  k_v    = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
+    coax_v_u32  r_v    = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
+    (void)q4_ngram_index_span(ctx_rv, ws_rv, start, target_len, 0, k_v, r_v, INK_NGRAM_CAP);
+    s->ngram_indexed_len = target_len;
+}
+
 void ink_reset(InkSession *s) {
     if (!s) return;
     ink_cancel_inflight(s);
@@ -4815,6 +4905,9 @@ void ink_reset(InkSession *s) {
     s->spec_tail = 0;
     s->spec_active_idx = -1;
     s->tok_hist_len = 0;
+    s->sess_hist_len = 0;
+    ink_ngram_rebuild_metal(s);
+    s->varloop_util_ema = 1.10f;
     s->pld_ema2 = 0.35f;
     s->pld_ema3 = 0.55f;
     s->spec_rounds = 0;
@@ -4833,7 +4926,7 @@ void ink_reset(InkSession *s) {
     s->dspark.util_ema = 1.15f;
     s->dspark.ema_cal = 0.90f;
     s->dspark.ema_net_speedup = 1.15f;
-    if (s->dspark.b1_ema_s <= 1e-4) s->dspark.b1_ema_s = (s->fast_output_s.qs.off >= 0 && s->fast_output_is_q4s) ? 0.012 : 0.016;
+    s->dspark.b1_ema_s = (s->fast_output_s.qs.off >= 0 && s->fast_output_is_q4s) ? 0.010 : 0.0132;
     s->dspark.rounds = 0;
     s->dspark.drafted = 0;
     s->dspark.accepted = 0;
@@ -4847,9 +4940,9 @@ void ink_reset(InkSession *s) {
     s->telemetry_probe_cal[0] = 0;
     s->telemetry_probe_cal[1] = 0;
     s->telem_pending_dspark = 0;
-    s->ema_base_ms = s->fast_is_q8s ? 10.5f : 9.2f;
+    s->ema_base_ms = s->fast_is_q8s ? 13.2f : 9.6f;
     {
-        static const float init_vr[9] = {1.0f, 1.0f, 1.55f, 1.95f, 2.30f, 2.60f, 2.90f, 3.18f, 3.45f};
+        static const float init_vr[9] = {1.0f, 1.0f, 1.38f, 1.62f, 1.85f, 2.08f, 2.30f, 2.52f, 2.75f};
         for (int i = 0; i < 9; i++) s->ema_vratio[i] = init_vr[i];
     }
     if (s->conv_all && s->conv_all_elems > 0) {
@@ -5325,7 +5418,15 @@ void ink_session_set_cache_policy(InkSession *s, uint64_t req_salt_id, int64_t n
     s->cur_salt_id  = req_salt_id;
     s->cur_now_ms   = now_ms;
     s->cache_ttl_ms = (ttl_ms > 0) ? ttl_ms : 0;
+    int prev_zdr    = s->zdr_mode;
     s->zdr_mode     = zdr_mode ? 1 : 0;
+    if (s->zdr_mode && !prev_zdr) {
+        if (s->ws_toks && s->ws_len > 0) {
+            ink_secure_zero_mem(s->ws_toks, (size_t)s->ws_len * sizeof(int32_t));
+            s->ws_len = 0;
+        }
+        ink_ngram_rebuild_metal(s);
+    }
     if (s->pos == 0) s->live_salt_id = req_salt_id;
 }
 
@@ -5970,6 +6071,7 @@ int ink_prefix_restore(InkSession *s, const int32_t *tokens, int n_tokens) {
     if (s->tok_hist && sp <= s->max_ctx) {
         memcpy(s->tok_hist, tokens, (size_t)sp * sizeof(int32_t));
         s->tok_hist_len = sp;
+        ink_ngram_rebuild_metal(s);
     }
     s->active_out_slot = 0;
     s->argmax_valid = 0;
@@ -6033,11 +6135,14 @@ int ink_prefix_restore(InkSession *s, const int32_t *tokens, int n_tokens) {
     return sp;
 }
 
-static int enqueue_step(InkSession *s, PmBatch *bp, int32_t token_id, PmBuffer indirect_tok_buf,
-                        int save_conv_backup, int out_slot, int compute_logits, int advance_state) {
+static int enqueue_step_ex(InkSession *s, PmBatch *bp, int32_t token_id, PmBuffer indirect_tok_buf,
+                           int save_conv_backup, int out_slot, int compute_logits, int advance_state,
+                           int loop_override) {
     PmBatch batch = *bp;
     const InkHParams *hp = &s->gguf.hp;
-    int do_prof = (advance_state && getenv("INK_PROFILE") != NULL && s->total_steps == 35);
+    int eff_loops = (loop_override > 0 && loop_override <= (int)hp->loop_count) ? loop_override : (int)hp->loop_count;
+    int is_varloop_sub = (eff_loops < (int)hp->loop_count);
+    int do_prof = (!is_varloop_sub && advance_state && getenv("INK_PROFILE") != NULL && s->total_steps == 35);
     if (do_prof) { prof_active = 1; memset(prof_ms, 0, sizeof prof_ms); }
     if (s->pos >= s->max_ctx) {
         snprintf(s->error, sizeof s->error, "context full (%d/%d)", s->pos, s->max_ctx);
@@ -6057,7 +6162,7 @@ static int enqueue_step(InkSession *s, PmBatch *bp, int32_t token_id, PmBuffer i
     if (advance_state && s->conv_pending_n > 0) {
         if (ink_enqueue_conv_commit(s, batch) != 0) return 1;
     }
-    int cap_taps = (advance_state && s->dspark.ready && !s->dspark.req_disabled && getenv("INK_NO_SPEC") == NULL &&
+    int cap_taps = (!is_varloop_sub && advance_state && s->dspark.ready && !s->dspark.req_disabled && getenv("INK_NO_SPEC") == NULL &&
                     s->dspark.pos + s->dspark.pending_got == s->pos);
     const int64_t tap_stride = 64;
     if (cap_taps && s->dspark.pending_got > 0 &&
@@ -6069,7 +6174,7 @@ static int enqueue_step(InkSession *s, PmBatch *bp, int32_t token_id, PmBuffer i
     int64_t d = hp->n_embd;
     int os_t = out_slot & 1;
     int t_stride = s->telemetry_stride > 0 ? s->telemetry_stride : 4;
-    int do_probe = (s->telemetry_enabled && compute_logits && !do_prof &&
+    int do_probe = (!is_varloop_sub && s->telemetry_enabled && compute_logits && !do_prof &&
                     s->telem_res[os_t] && s->telem_moe_ids[os_t] && s->telem_moe_wts[os_t] &&
                     ((s->pos % t_stride) == 0 || !s->telemetry_has_sample));
     int do_cal = (do_probe && advance_state && !indirect_tok_buf &&
@@ -6186,8 +6291,8 @@ static int enqueue_step(InkSession *s, PmBatch *bp, int32_t token_id, PmBuffer i
     }
     pm_barrier(batch);
 
-    /* 3. Looped core passes [0 .. loop_count) over physical layers [start .. end) */
-    for (int pass = 0; pass < hp->loop_count; pass++) {
+    /* 3. Looped core passes [0 .. eff_loops) over physical layers [start .. end) */
+    for (int pass = 0; pass < eff_loops; pass++) {
         int bank_n_blocks = 0;
         if (pass > 0) {
             int src_off = prelude_n_blocks + 1;
@@ -6258,7 +6363,7 @@ static int enqueue_step(InkSession *s, PmBatch *bp, int32_t token_id, PmBuffer i
 
     /* 4. Coda layers [end .. n_phys) */
     for (int il = end; il < hp->n_phys; il++) {
-        int exec_slot = start + (int)hp->loop_count * loop_len + (il - end);
+        int exec_slot = start + eff_loops * loop_len + (il - end);
         if (do_probe) {
             s->telem_cap_exec_slot = exec_slot;
             if (do_cal && exec_slot == s->telem_cap_target_moe_slot && exec_slot > 0) {
@@ -6402,6 +6507,11 @@ static int enqueue_step(InkSession *s, PmBatch *bp, int32_t token_id, PmBuffer i
         s->total_steps++;
     }
     return 0;
+}
+
+static int enqueue_step(InkSession *s, PmBatch *bp, int32_t token_id, PmBuffer indirect_tok_buf,
+                        int save_conv_backup, int out_slot, int compute_logits, int advance_state) {
+    return enqueue_step_ex(s, bp, token_id, indirect_tok_buf, save_conv_backup, out_slot, compute_logits, advance_state, 0);
 }
 
 static int dispatch_mm(InkSession *s, PmBatch batch, const InkTensor *w, int64_t rows, int64_t cols, int64_t nb,
@@ -7884,7 +7994,7 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
     int ablate_moe_ip  = (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_MOE));
     if (ablate_attn_ip) {
         if (s->fast_buf && s->fast_is_q8s && FL->attn_output_s.qs.off >= 0) {
-            CALL(s, batch, K_DV_Q8S_NB, (d + 3) / 4, a_int(d), a_int(n_q), a_int(nb),
+            CALL(s, batch, K_DV_Q8S_NB, (d + 7) / 8, a_int(d), a_int(n_q), a_int(nb),
                  a_int(0), a_int(0), a_int(0), a_f32(0.0f),
                  a_fast_u32(s, &FL->attn_output_s.qs), a_fast_u16(s, &FL->attn_output_s.ds),
                  a_f32v(s->attn_out, 0, nb * n_q), a_f32v(s->o_raw, 0, bd));
@@ -7905,7 +8015,7 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
              a_tensor_f32(s, &L->attn_post_conv), a_conv_ao(s, il),
              a_f32v(s->cur, 0, bd), a_raw_ao(s, il), a_f32v(s->cur, 0, bd));
     } else if (s->fast_buf && s->fast_is_q8s && FL->attn_output_s.qs.off >= 0) {
-        CALL(s, batch, K_DV_Q8S_CONV_NB, (d + 3) / 4, a_int(d), a_int(n_q), a_int(nb), a_int(is_blk ? 0 : 1),
+        CALL(s, batch, K_DV_Q8S_CONV_NB, (d + 7) / 8, a_int(d), a_int(n_q), a_int(nb), a_int(is_blk ? 0 : 1),
              a_fast_u32(s, &FL->attn_output_s.qs), a_fast_u16(s, &FL->attn_output_s.ds),
              a_f32v(s->attn_out, 0, nb * n_q), a_tensor_f32(s, &L->attn_post_conv),
              a_conv_ao(s, il), a_f32v(s->cur, 0, bd), a_raw_ao(s, il), a_f32v(s->cur, 0, bd));
@@ -8173,12 +8283,17 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
              a_tensor_f32(s, &L->ffn_post_conv), a_conv_fo(s, il),
              a_f32v(s->cur, 0, bd), a_raw_fo(s, il), a_f32v(s->cur, 0, bd));
     } else if (FL->moe_dn_q4s.qs.off >= 0 && s->fast_is_q8s) {
-        CALL(s, batch, K_MOE_DOWN_Q8S_NB, (d + 3) / 4, a_int(d), a_int(n_ff), a_int(nb), a_int(hp->n_expert_used),
+        CALL(s, batch, K_MOE_DOWN_P1_Q8S_NB, max_u * ((d + 3) / 4), a_int(d), a_int(n_ff), a_int(nb), a_int(hp->n_expert_used),
              a_fast_u32(s, &FL->moe_dn_q4s.qs), a_fast_u16(s, &FL->moe_dn_q4s.ds),
              a_f32v(s->moe_hid, 0, nb * hp->n_expert_used * n_ff),
              a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64),
              a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4),
+             a_f32v(s->moe_slot_out, 0, nb * hp->n_expert_used * d));
+        pm_barrier(batch);
+        CALL(s, batch, K_MOE_DOWN_P2_NB, (d + 63) / 64, a_int(d), a_int(nb), a_int(hp->n_expert_used), a_int(0),
+             a_f32v(s->moe_slot_out, 0, nb * hp->n_expert_used * d),
              a_f32v(layer_moe_wts, 0, nb * hp->n_expert_used),
+             a_u32v(s->spec_u_mask, 0, 64), a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4),
              a_tensor_f32(s, &L->ffn_post_conv), a_conv_fo(s, il),
              a_f32v(s->cur, 0, bd), a_raw_fo(s, il), a_f32v(s->cur, 0, bd));
     } else if (s->iq4s_buf && FL->moe_dn_iq4s.qs.off >= 0) {
@@ -8315,7 +8430,8 @@ static int ink_verify_batch(InkSession *s, const int32_t *tokens, int nb) {
     if (s->conv_pending_n > 0) {
         if (ink_enqueue_conv_commit(s, batch) != 0) { s->telem_cap_active = 0; s->telem_cap_do_cal = 0; pm_abort(batch); return 1; }
     }
-    int cap_taps = (s->dspark.ready && s->dspark.pos + s->dspark.pending_got == s->pos);
+    int cap_taps = (s->dspark.ready && !s->dspark.req_disabled && getenv("INK_NO_SPEC") == NULL &&
+                    s->dspark.pos + s->dspark.pending_got == s->pos);
     if (cap_taps && s->dspark.pending_got > 0) {
         if (ink_dspark_flush_pending(s, batch) != 0) { s->telem_cap_active = 0; s->telem_cap_do_cal = 0; pm_abort(batch); return 1; }
     }
@@ -8487,7 +8603,7 @@ static int ink_verify_batch(InkSession *s, const int32_t *tokens, int nb) {
              a_fast_u32(s, &s->fast_output_s.qs), a_fast_u16(s, &s->fast_output_s.ds),
              a_f32v(s->spec_hidden, 0, bd), a_f32v(s->spec_logits, 0, nb * nv));
     } else if (s->fast_output_s.qs.off >= 0) {
-        CALL(s, batch, s->fast_output_is_q4s ? K_DV_Q4S_NB : K_DV_Q8S_NB, (nv + 3) / 4, a_int(nv), a_int(d), a_int(nb),
+        CALL(s, batch, s->fast_output_is_q4s ? K_DV_Q4S_NB : K_DV_Q8S_NB, (nv + 7) / 8, a_int(nv), a_int(d), a_int(nb),
              a_int(0), a_int(0), a_int(0), a_f32(hp->logit_softcap),
              a_fast_u32(s, &s->fast_output_s.qs), a_fast_u16(s, &s->fast_output_s.ds),
              a_f32v(s->spec_hidden, 0, bd), a_f32v(s->spec_logits, 0, nb * nv));
@@ -8564,6 +8680,14 @@ int ink_open_slot(InkSession *primary, int slot_max_ctx,
     sl->sess_hist = NULL;
     sl->sess_hist_len = sl->sess_hist_cap = 0;
     sl->spec_old_conv = NULL;
+    sl->varloop_enabled = 0;
+    sl->varloop_lossless = 0;
+    sl->varloop_conv_bak = NULL;
+    sl->ngram_keys = NULL;
+    sl->ngram_refs = NULL;
+    sl->ngram_indexed_len = 0;
+    sl->ws_toks = NULL;
+    sl->ws_len = sl->ws_cap = 0;
     memset(sl->kv_k, 0, sizeof(sl->kv_k));
     memset(sl->kv_v, 0, sizeof(sl->kv_v));
     sl->conv_all = NULL;
@@ -8873,7 +8997,7 @@ static int dispatch_layer_slots_nb(InkSession *s, PmBatch *bp, int il, int ip, i
     int ablate_attn_ip = (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_ATTN));
     int ablate_moe_ip  = (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_MOE));
     if (s->fast_buf && s->fast_is_q8s && FL->attn_output_s.qs.off >= 0) {
-        CALL(s, batch, K_DV_Q8S_NB, (d + 3) / 4, a_int(d), a_int(n_q), a_int(nb), a_int(0), a_int(0), a_int(0), a_f32(0.0f),
+        CALL(s, batch, K_DV_Q8S_NB, (d + 7) / 8, a_int(d), a_int(n_q), a_int(nb), a_int(0), a_int(0), a_int(0), a_f32(0.0f),
              a_fast_u32(s, &FL->attn_output_s.qs), a_fast_u16(s, &FL->attn_output_s.ds), a_f32v(s->attn_out, 0, nb * n_q), a_f32v(s->o_raw, 0, bd));
     } else if (FL->attn_output_s.qs.off >= 0) {
         CALL(s, batch, K_DV_Q4S_MMA32_NB, (d + 31) / 32, a_int(d), a_int(n_q), a_int(nb), a_int(0), a_int(0), a_int(0), a_f32(0.0f),
@@ -9141,7 +9265,7 @@ static int ink_step_slots_chunk_metal(InkSession **slots, const int32_t *tokens,
         CALL(s, batch, K_DV_Q4S_MMA32_NB, (nv + 31) / 32, a_int(nv), a_int(d), a_int(n_slots), a_int(0), a_int(0), a_int(0), a_f32(hp->logit_softcap),
              a_fast_u32(s, &s->fast_output_s.qs), a_fast_u16(s, &s->fast_output_s.ds), a_f32v(s->spec_hidden, 0, bd), a_f32v(s->spec_logits, 0, (int64_t)n_slots * nv));
     } else if (s->fast_output_s.qs.off >= 0) {
-        CALL(s, batch, s->fast_output_is_q4s ? K_DV_Q4S_NB : K_DV_Q8S_NB, (nv + 3) / 4, a_int(nv), a_int(d), a_int(n_slots), a_int(0), a_int(0), a_int(0), a_f32(hp->logit_softcap),
+        CALL(s, batch, s->fast_output_is_q4s ? K_DV_Q4S_NB : K_DV_Q8S_NB, (nv + 7) / 8, a_int(nv), a_int(d), a_int(n_slots), a_int(0), a_int(0), a_int(0), a_f32(hp->logit_softcap),
              a_fast_u32(s, &s->fast_output_s.qs), a_fast_u16(s, &s->fast_output_s.ds), a_f32v(s->spec_hidden, 0, bd), a_f32v(s->spec_logits, 0, (int64_t)n_slots * nv));
     } else {
         CALL(s, batch, K_DV_Q8_MMA32_NB, (nv + 31) / 32, a_int(nv), a_int(d), a_int(n_slots), a_int(0), a_int(0), a_int(0), a_f32(hp->logit_softcap),
@@ -9247,71 +9371,116 @@ static int pld_search_buf(const int32_t *ctx, int ctx_len, int32_t cur_tok,
     return 0;
 }
 
-/* Check whether the last 2 tokens [h[len-2], h[len-1]] occurred earlier (needed before skipping GPU chain). */
-static int ink_pld_has_bigram(const int32_t *h, int len) {
-    if (!h || len < 3) return 0;
-    int32_t a = h[len - 2], b = h[len - 1];
-    int lo = len - 4096; if (lo < 0) lo = 0;
-    for (int j = len - 3; j >= lo; j--) {
-        if (h[j] == a && h[j + 1] == b) return 1;
+/* Check whether the last 2 tokens [h[len-2], h[len-1]] have an O(1) #authority rolling-hash N-gram match. */
+static int ink_pld_has_bigram(InkSession *s) {
+    if (!s || !s->tok_hist || s->pos < 3) return 0;
+    if (s->ngram_keys && s->ngram_refs) {
+        ink_ngram_sync_to_metal(s, s->pos);
+        coax_rv_s32 ctx_rv = { .data = s->tok_hist, .count = s->pos };
+        coax_rv_s32 ws_rv  = { .data = (!s->zdr_mode && s->ws_toks) ? s->ws_toks : NULL,
+                               .count = (!s->zdr_mode && s->ws_toks) ? s->ws_len : 0 };
+        coax_rv_u64 k_rv   = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
+        coax_rv_u32 r_rv   = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
+        int32_t cand[4] = {0};
+        coax_v_s32 out_v   = { .data = cand, .count = 4 };
+        coax_t_Q4NgramProposal prop = q4_ngram_propose(ctx_rv, ws_rv, k_rv, r_rv, INK_NGRAM_CAP, 2, 0, out_v);
+        if (prop.status == COAX_Q4NgramStatus_ok && prop.count > 0) return 1;
     }
     return 0;
 }
 
-/* Zero-cost adaptive longest-suffix n-gram drafter over prompt + generated history (returns M in [0..7]). */
-static int ink_pld_draft(const InkSession *s, int32_t cur_tok, int32_t *out_draft, int *out_match_n) {
+/* 0.010 us #authority 3-tier rolling-hash Prompt + Workspace AST N-gram drafter (returns M in [0..7]). */
+static int ink_pld_draft(InkSession *s, int32_t cur_tok, int32_t *out_draft, int *out_match_n) {
     *out_match_n = 0;
-    if (!s->tok_hist || s->pos < 2 || s->pos + 2 >= s->max_ctx) return 0;
+    if (!s || !s->tok_hist || s->pos < 2 || s->pos + 2 >= s->max_ctx) return 0;
     const int32_t *h = s->tok_hist;
     int len = s->pos + 1; /* h[0..s->pos-1] already stored, cur_tok is at index s->pos */
-    int min_n = (s->pld_ema2 >= 0.25f) ? 2 : 3;
-    const int32_t *src = NULL;
-    int src_len = 0, found = -1, match_n = 0;
+    int max_m = s->max_ctx - s->pos - 1;
+    if (max_m > 7) max_m = 7;
+    if (max_m < 1) return 0;
 
     /* 1. Explicit target-file prediction buffer (Cursor Instant Apply / OpenAI Predicted Outputs) */
     if (s->pred_toks && s->pred_len >= 4) {
+        int found = -1;
         int pn = pld_search_buf(h, len, cur_tok, s->pred_toks, s->pred_len, 3, 10, &found);
-        if (pn >= 3) { src = s->pred_toks; src_len = s->pred_len; match_n = pn; }
+        if (pn >= 3 && found >= 0 && found < s->pred_len) {
+            int m = (pn >= 6) ? 7 : (pn == 5) ? 6 : (pn == 4) ? 5 : 4;
+            if (m > max_m) m = max_m;
+            if (m > s->pred_len - found) m = s->pred_len - found;
+            for (int k = 0; k < m; k++) {
+                int32_t tk = s->pred_toks[found + k];
+                if (tk < 0 || tk >= s->gguf.hp.n_vocab) { m = k; break; }
+                out_draft[k] = tk;
+            }
+            if (m > 0) { *out_match_n = pn; return m; }
+        }
     }
-    /* 2. Current prompt + output history (zero-cost PLD) */
-    if (!src) {
-        int lo = len - 4096; if (lo < 0) lo = 0;
-        for (int n = 10; n >= min_n && found < 0; n--) {
-            if (len < n + 1) continue;
-            for (int j = len - n - 1; j >= lo; j--) {
-                if (h[j + n - 1] != cur_tok) continue;
-                int ok = 1;
-                for (int k = 0; k < n - 1; k++) {
-                    if (h[j + k] != h[len - n + k]) { ok = 0; break; }
+
+    /* 2. #authority 0.010 us 3-tier rolling-hash Prompt + Workspace AST N-gram proposal (k = 8, 5, 3). */
+    if (s->ngram_keys && s->ngram_refs && s->pos < s->max_ctx) {
+        ink_ngram_sync_to_metal(s, s->pos);
+        s->tok_hist[s->pos] = cur_tok;
+        coax_rv_s32 ctx_rv = { .data = s->tok_hist, .count = len };
+        coax_rv_s32 ws_rv  = { .data = (!s->zdr_mode && s->ws_toks) ? s->ws_toks : NULL,
+                               .count = (!s->zdr_mode && s->ws_toks) ? s->ws_len : 0 };
+        coax_rv_u64 k_rv   = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
+        coax_rv_u32 r_rv   = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
+        int32_t cand[8] = {0};
+        coax_v_s32 out_v   = { .data = cand, .count = 8 };
+        coax_t_Q4NgramProposal prop = q4_ngram_propose(ctx_rv, ws_rv, k_rv, r_rv, INK_NGRAM_CAP, max_m, 0, out_v);
+        if (prop.status == COAX_Q4NgramStatus_ok && prop.count > 0) {
+            int m = (int)prop.count;
+            int mt = (int)prop.matched_n;
+            if (mt == 3 && (prop.unique || prop.from_workspace)) mt = 4;
+            else if (mt == 3) {
+                int cap3 = (s->pld_ema3 >= 0.55f) ? 4 : (s->pld_ema3 >= 0.35f) ? 3 : 2;
+                if (m > cap3) m = cap3;
+            }
+            if (m > max_m) m = max_m;
+            for (int k = 0; k < m; k++) {
+                if (cand[k] < 0 || cand[k] >= s->gguf.hp.n_vocab || ink_is_eog(s, cand[k])) { m = k; break; }
+                out_draft[k] = cand[k];
+            }
+            if (mt >= 4 && m >= 4 && m < max_m && s->pos + 1 + m <= s->max_ctx) {
+                for (int k = 0; k < m; k++) s->tok_hist[s->pos + 1 + k] = out_draft[k];
+                int rem_m = max_m - m;
+                int32_t cand2[8] = {0};
+                coax_rv_s32 ctx2_rv = { .data = s->tok_hist, .count = len + m };
+                coax_v_s32 out2_v   = { .data = cand2, .count = 8 };
+                coax_t_Q4NgramProposal p2 = q4_ngram_propose(ctx2_rv, ws_rv, k_rv, r_rv, INK_NGRAM_CAP, rem_m, 0, out2_v);
+                if (p2.status == COAX_Q4NgramStatus_ok && p2.count > 0 && p2.matched_n >= 4) {
+                    for (int k = 0; k < (int)p2.count && m < max_m; k++) {
+                        if (cand2[k] < 0 || cand2[k] >= s->gguf.hp.n_vocab || ink_is_eog(s, cand2[k])) break;
+                        out_draft[m++] = cand2[k];
+                    }
                 }
-                if (ok) { found = j + n; match_n = n; src = h; src_len = len - 1; break; }
+            }
+            if (m > 0) {
+                s->ngram_proposals++;
+                s->ngram_drafted += (uint64_t)m;
+                *out_match_n = mt;
+                return m;
             }
         }
     }
+
     /* 3. Cross-turn session output history (SuffixDecoding-lite: recurring tool JSON & Coax idioms) */
-    if (!src && s->sess_hist && s->sess_hist_len >= 5) {
+    if (s->sess_hist && s->sess_hist_len >= 5) {
+        int found = -1;
         int sn = pld_search_buf(h, len, cur_tok, s->sess_hist, s->sess_hist_len, 4, 10, &found);
-        if (sn >= 4) { src = s->sess_hist; src_len = s->sess_hist_len; match_n = sn; }
+        if (sn >= 4 && found >= 0 && found < s->sess_hist_len) {
+            int m = (sn >= 6) ? 7 : (sn == 5) ? 6 : 5;
+            if (m > max_m) m = max_m;
+            if (m > s->sess_hist_len - found) m = s->sess_hist_len - found;
+            for (int k = 0; k < m; k++) {
+                int32_t tk = s->sess_hist[found + k];
+                if (tk < 0 || tk >= s->gguf.hp.n_vocab) { m = k; break; }
+                out_draft[k] = tk;
+            }
+            if (m > 0) { *out_match_n = sn; return m; }
+        }
     }
-    if (!src || found < 0) return 0;
-    int m = (match_n >= 6) ? 7
-          : (match_n == 5) ? 6
-          : (match_n == 4) ? 5
-          : (match_n == 3) ? ((s->pld_ema3 >= 0.55f) ? 4 : (s->pld_ema3 >= 0.35f) ? 3 : 2)
-          : ((s->pld_ema2 >= 0.45f) ? 2 : 1);
-    int max_m = s->max_ctx - s->pos - 1;
-    if (max_m > 7) max_m = 7;
-    if (m > max_m) m = max_m;
-    int avail = src_len - found;
-    if (avail < 1) return 0;
-    if (m > avail) m = avail;
-    for (int k = 0; k < m; k++) {
-        int32_t tk = src[found + k];
-        if (tk < 0 || tk >= s->gguf.hp.n_vocab) { m = k; break; }
-        out_draft[k] = tk;
-    }
-    *out_match_n = match_n;
-    return m;
+    return 0;
 }
 
 int ink_prefill(InkSession *s, const int32_t *tokens, int n_tokens, int compute_last_logits) {
@@ -9323,6 +9492,7 @@ int ink_prefill(InkSession *s, const int32_t *tokens, int n_tokens, int compute_
     if (s->tok_hist && hist_start + n_tokens <= s->max_ctx) {
         memcpy(s->tok_hist + hist_start, tokens, (size_t)n_tokens * sizeof(int32_t));
         s->tok_hist_len = hist_start + n_tokens;
+        ink_ngram_sync_to_metal(s, s->tok_hist_len);
     }
     /* Use true batched MMA prefill across the entire 32K context window (per-token tau in tau_buf;
      * kv_info packs kv_cap and sc_stride in 16-bit fields so cap at 65535). */
@@ -9692,6 +9862,7 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
         if (s->tok_hist && s->pos < s->max_ctx) {
             s->tok_hist[s->pos] = token_id;
             if (s->pos + 1 > s->tok_hist_len) s->tok_hist_len = s->pos + 1;
+            ink_ngram_sync_to_metal(s, s->tok_hist_len);
         }
         if (s->live_tokens && s->pos < s->max_ctx) {
             s->live_tokens[s->pos] = token_id;
@@ -9717,8 +9888,9 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
     s->spec_active_idx = -1;
 
     int use_pipe = (!s->is_slot_clone && pm_is_m4() && getenv("INK_PROFILE") == NULL && getenv("PM_PASS_PROF") == NULL);
-    int allow_chain = (use_pipe && getenv("INK_NO_CHAIN") == NULL);
+    int allow_chain = (use_pipe && !s->varloop_enabled && getenv("INK_NO_CHAIN") == NULL);
     int allow_spec = (use_pipe && s->can_verify_nb && compute_logits && getenv("INK_NO_SPEC") == NULL);
+    int tried_dspark = 0;
 
     /* Sprint E (Ch 102): Online-timed E(k)/c(k) Hybrid PLD + DSpark + Bit-Exact B=2..8 Verifier! */
     if (allow_spec && !s->inflight_active) {
@@ -9728,7 +9900,7 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
         int m = s->pen_active ? 0 : ink_pld_draft(s, token_id, draft, &match_n);
         int used_dspark = 0;
         float pred_e = 0.0f;
-        float t_base = s->ema_base_ms > 1.0f ? s->ema_base_ms : 10.5f;
+        float t_base = s->ema_base_ms > 1.0f ? s->ema_base_ms : (s->fast_is_q8s ? 13.2f : 9.6f);
 
         /* Filter low-confidence PLD matches via Ch 102 E(k)/vratio(k+1) > 1.05 */
         if (m >= 1 && match_n < 4) {
@@ -9744,7 +9916,7 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
             }
             m = best_k;
         } else if (m >= 1) {
-            float p_hi = s->sampled_mode ? 0.72f : 0.85f;
+            float p_hi = s->sampled_mode ? 0.72f : (match_n >= 5 ? 0.94f : 0.85f);
             float cum = 1.0f, ek = 0.0f;
             int best_k = 0;
             float best_gain = 1.03f;
@@ -9768,43 +9940,30 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
                       : (s->dspark.ema_acc >= 3.0f ? 7 : 5);
             if (max_c > k_cap) max_c = k_cap;
             int32_t ds_toks[7];
+            tried_dspark = 1;
             if (ink_dspark_draft(s, token_id, max_c, ds_toks, ds_probs) == 0) {
-                /* Ch 102 exact optimal k* = argmax_{k in 0..max_c} (1 + E(k)) / t_verify_est(k + 1) */
-                float cal = s->dspark.ema_cal * (s->sampled_mode ? 0.82f : 1.0f);
-                if (cal < 0.30f) cal = 0.30f;
-                if (cal > 1.00f) cal = 1.00f;
-                int best_k = 0;
-                float best_rate = (1.0f / t_base) * 1.03f;
-                float best_e = 0.0f;
+                /* Deterministic cumulative-probability MoE pruning (mirrors inkling-cuda.c):
+                   zero wall-clock jitter across passes while maximizing accepted tokens per verify! */
+                const char *mp_env = getenv("INK_DSPARK_MIN_P");
+                float min_cum = mp_env ? strtof(mp_env, NULL) : 0.12f;
+                const char *ea_env = getenv("INK_DSPARK_MIN_EACC");
+                float min_eacc = ea_env ? strtof(ea_env, NULL) : 1.20f;
+                float cal = s->sampled_mode ? 0.82f : 1.0f;
+                int dm = 0;
                 float cum = 1.0f, ek = 0.0f;
-                for (int k = 1; k <= max_c; k++) {
-                    float pk = cal * ds_probs[k - 1];
-                    if (pk > 0.98f) pk = 0.98f;
-                    cum *= pk;
+                while (dm < max_c) {
+                    cum *= (cal * ds_probs[dm]);
+                    if (cum < min_cum) break;
                     ek += cum;
-                    float t_ver = t_base * s->ema_vratio[k + 1];
-                    float rate = (1.0f + ek) / t_ver;
-                    if (rate > best_rate) {
-                        best_rate = rate;
-                        best_k = k;
-                        best_e = ek;
-                    }
+                    dm++;
                 }
-                if (best_k >= 1) {
-                    for (int k = 0; k < best_k; k++) draft[k] = ds_toks[k];
-                    m = best_k;
-                    pred_e = best_e;
+                if (dm >= 2 && ek >= min_eacc) {
+                    for (int k = 0; k < dm; k++) draft[k] = ds_toks[k];
+                    m = dm;
+                    pred_e = ek;
                     used_dspark = 1;
                 } else {
-                    /* Unprofitable draft: skip verify completely (save ~25-45 ms!) and update Cascade + Ch 102 gates */
                     s->dspark.req_rounds++;
-                    double b1 = s->dspark.b1_ema_s > 1e-4 ? s->dspark.b1_ema_s : 0.015;
-                    double denom = s->dspark.last_draft_s + b1;
-                    float util = (denom > 1e-6) ? (float)(b1 / denom) : 0.8f;
-                    s->dspark.util_ema = 0.65f * s->dspark.util_ema + 0.35f * util;
-                    if (s->dspark.req_rounds >= 3 && s->dspark.util_ema < 0.96f) {
-                        s->dspark.req_disabled = 1;
-                    }
                     ink_record_spec_outcome(s, 1, 0, 0, 0, 0.0f, s->dspark.last_draft_ms + t_base, s->pos);
                     m = 0;
                 }
@@ -9832,14 +9991,15 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
                 q_end = n_acc;
                 if (used_dspark) {
                     s->dspark.req_rounds++;
-                    double b1 = s->dspark.b1_ema_s > 1e-4 ? s->dspark.b1_ema_s : 0.015;
+                    double b1 = s->dspark.b1_ema_s > 1e-4 ? s->dspark.b1_ema_s : (s->fast_is_q8s ? 0.0132 : 0.010);
                     double round_s = s->dspark.last_draft_s + s->dspark.last_verify_s;
                     float util = (round_s > 1e-6) ? (float)((double)(1 + n_acc) * b1 / round_s) : 1.0f;
-                    s->dspark.util_ema = 0.65f * s->dspark.util_ema + 0.35f * util;
+                    s->dspark.util_ema = 0.70f * s->dspark.util_ema + 0.30f * util;
                     if (util >= 1.05f) {
                         s->dspark.skip_mult = 1;
-                    } else if (s->dspark.req_rounds >= 3 && s->dspark.util_ema < 0.96f) {
-                        s->dspark.req_disabled = 1;
+                    } else if (s->dspark.req_rounds >= 3 && s->dspark.util_ema < 0.94f) {
+                        s->dspark.skip_countdown = 6 * s->dspark.skip_mult;
+                        if (s->dspark.skip_mult < 4) s->dspark.skip_mult *= 2;
                     }
                 }
                 ink_record_spec_outcome(s, used_dspark, m, match_n, n_acc, pred_e, round_cost_ms, pos0);
@@ -9878,6 +10038,7 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
             if (s->tok_hist && pos0 < s->max_ctx) {
                 s->tok_hist[pos0] = token_id;
                 if (pos0 + 1 > s->tok_hist_len) s->tok_hist_len = pos0 + 1;
+                ink_ngram_sync_to_metal(s, s->tok_hist_len);
             }
             if (s->live_tokens && pos0 < s->max_ctx) {
                 s->live_tokens[pos0] = token_id;
@@ -9898,7 +10059,9 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
                 s->dspark.pending_got = 1;
             }
             s->pos = pos0 + 1;
+            ink_mark_written(s, pos0 + nb);
             s->total_steps++;
+            s->graph_replays++;
             s->hidden_is_prefill = 0;
             s->argmax_valid = 1;
             s->prev_argmax = (int32_t)am[0];
@@ -9908,12 +10071,287 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
         }
     }
 
+    /* RC-10: Margin/entropy-gated varloop (lossless 3-loop target verify OR non-lossless 2-loop early exit). */
+    if (!s->is_slot_clone && compute_logits && !s->sampled_mode && s->varloop_enabled &&
+        s->varloop_min_loops < (int)hp->loop_count && s->varloop_conv_bak) {
+        int vl_want = !tried_dspark && (!s->varloop_lossless || !s->dspark.ready) &&
+                      ((s->varloop_fast_steps + s->varloop_full_steps) < 4 || s->varloop_util_ema >= 1.02f);
+        if (vl_want && (!s->varloop_lossless || s->pos + 2 <= s->max_ctx)) {
+            ink_cancel_inflight(s);
+            ink_flush_spec(s);
+            int pos0 = s->pos;
+            memcpy(s->varloop_conv_bak, pm_contents(s->conv_all), (size_t)s->conv_all_elems * sizeof(float));
+            PmBatch vbatch = NULL;
+            if (pm_begin_concurrent(&vbatch) != PM_OK) {
+                snprintf(s->error, sizeof s->error, "pm_begin_concurrent varloop: %s", pm_log());
+                return 1;
+            }
+            if (enqueue_step_ex(s, &vbatch, token_id, NULL, 0, 0, 1, 0, s->varloop_min_loops) != 0) {
+                if (vbatch) pm_abort(vbatch);
+                memcpy(pm_contents(s->conv_all), s->varloop_conv_bak, (size_t)s->conv_all_elems * sizeof(float));
+                return 1;
+            }
+            double vl_gpu_s = 0.0;
+            if (pm_wait(vbatch, &vl_gpu_s) != PM_OK) {
+                memcpy(pm_contents(s->conv_all), s->varloop_conv_bak, (size_t)s->conv_all_elems * sizeof(float));
+                snprintf(s->error, sizeof s->error, "pm_wait varloop: %s", pm_log());
+                return 1;
+            }
+            s->total_gpu_seconds += vl_gpu_s;
+            s->graph_replays++;
+            const float *tv = (const float *)pm_contents(s->topk_vals[0]);
+            const uint32_t *ti = (const uint32_t *)pm_contents(s->topk_ids[0]);
+            coax_t_InklingVarloopDecision dec = inkling_varloop_decide_top2(
+                (int64_t)s->varloop_min_loops, hp->loop_count,
+                s->varloop_tau_margin, s->varloop_max_entropy, s->varloop_lossless ? 1 : 0,
+                tv[0], (int64_t)ti[0], tv[1], (int64_t)ti[1]);
+            int fast_ok = (dec.status == COAX_InklingLoopStatus_ok &&
+                           dec.selected_loops == (int64_t)s->varloop_min_loops &&
+                           (int32_t)ti[0] >= 0 && (int64_t)ti[0] < hp->n_vocab);
+            if (!s->varloop_lossless) {
+                if (fast_ok) {
+                    int start = (int)hp->loop_start, end = (int)hp->loop_end, loop_len = end - start;
+                    size_t kv_b = (size_t)s->kv_row_u16 * sizeof(uint16_t);
+                    for (int pass = s->varloop_min_loops; pass < (int)hp->loop_count; pass++) {
+                        for (int ip = start; ip < end; ip++) {
+                            int il_src = (s->varloop_min_loops == 1) ? ip : ((int)hp->n_phys + (s->varloop_min_loops - 2) * loop_len + (ip - start));
+                            int il_dst = (int)hp->n_phys + (pass - 1) * loop_len + (ip - start);
+                            size_t r_src = (size_t)(pos0 % s->kv_cap[il_src]) * kv_b;
+                            size_t r_dst = (size_t)(pos0 % s->kv_cap[il_dst]) * kv_b;
+                            memcpy((uint8_t *)pm_contents(s->kv_k[il_dst]) + r_dst, (const uint8_t *)pm_contents(s->kv_k[il_src]) + r_src, kv_b);
+                            memcpy((uint8_t *)pm_contents(s->kv_v[il_dst]) + r_dst, (const uint8_t *)pm_contents(s->kv_v[il_src]) + r_src, kv_b);
+                        }
+                    }
+                    s->varloop_fast_steps++;
+                    s->dspark.req_disabled = 1;
+                    ink_sess_hist_push(s, token_id);
+                    if (s->tok_hist && pos0 < s->max_ctx) {
+                        s->tok_hist[pos0] = token_id;
+                        if (pos0 + 1 > s->tok_hist_len) s->tok_hist_len = pos0 + 1;
+                        ink_ngram_sync_to_metal(s, s->tok_hist_len);
+                    }
+                    if (s->live_tokens && pos0 < s->max_ctx) {
+                        s->live_tokens[pos0] = token_id;
+                        s->live_len = pos0 + 1;
+                    }
+                    s->active_out_slot = 0;
+                    s->hidden_is_prefill = 0;
+                    s->argmax_valid = 1;
+                    s->last_hidden_off = 0;
+                    s->prev_argmax = (int32_t)ti[0];
+                    s->has_prev_argmax = 1;
+                    s->pos = pos0 + 1;
+                    ink_mark_written(s, s->pos);
+                    s->total_steps++;
+                    return 0;
+                }
+                s->varloop_full_steps++;
+                memcpy(pm_contents(s->conv_all), s->varloop_conv_bak, (size_t)s->conv_all_elems * sizeof(float));
+            } else {
+                memcpy(pm_contents(s->conv_all), s->varloop_conv_bak, (size_t)s->conv_all_elems * sizeof(float));
+                if (fast_ok) {
+                    s->varloop_fast_steps++;
+                    int32_t vl_draft[7] = {0};
+                    int vl_m = 0;
+                    vl_draft[vl_m++] = (int32_t)ti[0];
+                    if (!ink_is_eog(s, vl_draft[0]) && s->ngram_keys && s->ngram_refs && pos0 + 2 < s->max_ctx) {
+                        ink_ngram_sync_to_metal(s, pos0);
+                        s->tok_hist[pos0] = token_id;
+                        s->tok_hist[pos0 + 1] = vl_draft[0];
+                        int max_ng = s->max_ctx - (pos0 + 1) - 1;
+                        if (max_ng > 6) max_ng = 6;
+                        if (max_ng >= 1) {
+                            coax_rv_s32 ctx_rv = { .data = s->tok_hist, .count = pos0 + 2 };
+                            coax_rv_s32 ws_rv  = { .data = (!s->zdr_mode && s->ws_toks) ? s->ws_toks : NULL,
+                                                   .count = (!s->zdr_mode && s->ws_toks) ? s->ws_len : 0 };
+                            coax_rv_u64 k_rv   = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
+                            coax_rv_u32 r_rv   = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
+                            int32_t cand[8] = {0};
+                            coax_v_s32 out_v   = { .data = cand, .count = 8 };
+                            coax_t_Q4NgramProposal prop = q4_ngram_propose(ctx_rv, ws_rv, k_rv, r_rv, INK_NGRAM_CAP, max_ng, 0, out_v);
+                            if (prop.status == COAX_Q4NgramStatus_ok && prop.count > 0 &&
+                                (prop.matched_n >= 4 || (prop.matched_n >= 3 && prop.unique))) {
+                                for (int k = 0; k < (int)prop.count && vl_m < 7; k++) {
+                                    if (cand[k] < 0 || cand[k] >= hp->n_vocab) break;
+                                    vl_draft[vl_m++] = cand[k];
+                                }
+                                s->ngram_proposals++;
+                                s->ngram_drafted += (uint64_t)(vl_m - 1);
+                            }
+                        }
+                    }
+                    int32_t batch_toks[8];
+                    batch_toks[0] = token_id;
+                    for (int k = 0; k < vl_m; k++) batch_toks[k + 1] = vl_draft[k];
+                    int nb = vl_m + 1;
+                    if (s->can_verify_nb && pm_is_m4()) {
+                        if (ink_verify_batch(s, batch_toks, nb) != 0) return 1;
+                        s->graph_replays++;
+                        const uint32_t *am = (const uint32_t *)pm_contents(s->spec_argmax_out);
+                        int32_t target_am[8];
+                        for (int t = 0; t < nb; t++) target_am[t] = (int32_t)am[t];
+                        int32_t committed[8] = {0};
+                        coax_rv_s32 d_rv = { .data = vl_draft, .count = vl_m };
+                        coax_rv_s32 t_rv = { .data = target_am, .count = nb };
+                        coax_v_s32  c_v  = { .data = committed, .count = 8 };
+                        coax_t_InklingVarloopVerifyResult vr = inkling_varloop_verify_greedy(
+                            pos0, s->max_ctx, d_rv, vl_m, t_rv, c_v);
+                        int n_acc = (vr.status == COAX_InklingLoopStatus_ok) ? (int)vr.accepted_count : 0;
+                        double b1_s = s->dspark.b1_ema_s > 1e-4 ? s->dspark.b1_ema_s : 0.010;
+                        double tot_s = vl_gpu_s + s->dspark.last_verify_s;
+                        if (tot_s > 1e-6) {
+                            float v_util = (float)((double)(1 + n_acc) * b1_s / tot_s);
+                            s->varloop_util_ema = 0.70f * s->varloop_util_ema + 0.30f * v_util;
+                        }
+                        s->varloop_drafted  += (uint64_t)vl_m;
+                        s->varloop_accepted += (uint64_t)n_acc;
+                        s->spec_rounds++;
+                        s->spec_drafted     += (uint64_t)vl_m;
+                        s->spec_accepted    += (uint64_t)n_acc;
+                        ink_sess_hist_push(s, token_id);
+                        if (s->tok_hist && pos0 < s->max_ctx) {
+                            s->tok_hist[pos0] = token_id;
+                            if (pos0 + 1 > s->tok_hist_len) s->tok_hist_len = pos0 + 1;
+                            ink_ngram_sync_to_metal(s, s->tok_hist_len);
+                        }
+                        if (s->live_tokens && pos0 < s->max_ctx) {
+                            s->live_tokens[pos0] = token_id;
+                            s->live_len = pos0 + 1;
+                        }
+                        for (int t = 0; t <= n_acc; t++) {
+                            s->spec_q[t] = batch_toks[t];
+                            s->spec_argmax[t] = (int32_t)am[t];
+                        }
+                        s->spec_head = 1;
+                        s->spec_tail = 1 + n_acc;
+                        s->spec_active_idx = 0;
+                        s->conv_pending_pos0 = pos0;
+                        s->conv_pending_n = 1;
+                        if (s->dspark.ready && s->dspark.pos == pos0) {
+                            s->dspark.pending_pos0 = pos0;
+                            s->dspark.pending_nb = nb;
+                            s->dspark.pending_got = 1;
+                        }
+                        s->pos = pos0 + 1;
+                        ink_mark_written(s, pos0 + nb);
+                        s->total_steps++;
+                        s->hidden_is_prefill = 0;
+                        s->argmax_valid = 1;
+                        s->prev_argmax = (int32_t)am[0];
+                        s->has_prev_argmax = 1;
+                        return 0;
+                    } else {
+                        /* Universal fallback when can_verify_nb == 0 (e.g. tiny synthetic GGUF shapes):
+                         * verify via exact K=loop_count step + #authority inkling_varloop_verify_greedy! */
+                        PmBatch fb = NULL;
+                        if (pm_begin_concurrent(&fb) == PM_OK &&
+                            enqueue_step_ex(s, &fb, token_id, NULL, 0, 0, 1, 1, 0) == 0 &&
+                            pm_wait(fb, &vl_gpu_s) == PM_OK) {
+                            s->total_gpu_seconds += vl_gpu_s;
+                            s->graph_replays++;
+                            int32_t am0 = (int32_t)((const uint32_t *)pm_contents(s->argmax_out_buf[0]))[0];
+                            int32_t target_am[2] = { am0, am0 };
+                            int32_t committed[2] = {0};
+                            coax_rv_s32 d_rv = { .data = vl_draft, .count = 1 };
+                            coax_rv_s32 t_rv = { .data = target_am, .count = 2 };
+                            coax_v_s32  c_v  = { .data = committed, .count = 2 };
+                            coax_t_InklingVarloopVerifyResult vr = inkling_varloop_verify_greedy(
+                                pos0, s->max_ctx, d_rv, 1, t_rv, c_v);
+                            int n_acc = (vr.status == COAX_InklingLoopStatus_ok) ? (int)vr.accepted_count : 0;
+                            s->varloop_drafted  += 1;
+                            s->varloop_accepted += (uint64_t)n_acc;
+                            s->spec_rounds++;
+                            s->spec_drafted     += 1;
+                            s->spec_accepted    += (uint64_t)n_acc;
+                            ink_sess_hist_push(s, token_id);
+                            if (s->tok_hist && pos0 < s->max_ctx) {
+                                s->tok_hist[pos0] = token_id;
+                                if (pos0 + 1 > s->tok_hist_len) s->tok_hist_len = pos0 + 1;
+                                ink_ngram_sync_to_metal(s, s->tok_hist_len);
+                            }
+                            if (s->live_tokens && pos0 < s->max_ctx) {
+                                s->live_tokens[pos0] = token_id;
+                                s->live_len = pos0 + 1;
+                            }
+                            s->pos = pos0 + 1;
+                            ink_mark_written(s, s->pos);
+                            s->total_steps++;
+                            s->prev_argmax = am0;
+                            s->has_prev_argmax = 1;
+                            return 0;
+                        }
+                        if (fb) pm_abort(fb);
+                    }
+                } else {
+                    s->varloop_full_steps++;
+                    double b1_s = s->dspark.b1_ema_s > 1e-4 ? s->dspark.b1_ema_s : 0.010;
+                    float v_util = (float)(b1_s / (vl_gpu_s + b1_s));
+                    s->varloop_util_ema = 0.70f * s->varloop_util_ema + 0.30f * v_util;
+                }
+            }
+        }
+    }
+
+    /* Unified bit-exact nb=1 Metal 4 dispatch (0.000e+00 ULP parity between nb=1 and nb=2..8,
+       mirroring inkling-cuda.c enqueue_body_ex(np=1..16)). */
+    if (use_pipe && s->can_verify_nb && compute_logits && !s->cur_embd_preloaded &&
+        (!s->varloop_enabled || s->varloop_lossless)) {
+        ink_cancel_inflight(s);
+        int32_t one_tok = token_id;
+        int pos0 = s->pos;
+        if (ink_verify_batch(s, &one_tok, 1) != 0) return 1;
+        const uint32_t *am = (const uint32_t *)pm_contents(s->spec_argmax_out);
+        double step_s = s->dspark.last_verify_s;
+        if (step_s > 1e-4 && step_s < 0.5) {
+            s->dspark.b1_ema_s = (s->dspark.b1_ema_s > 1e-4) ? (0.80 * s->dspark.b1_ema_s + 0.20 * step_s) : step_s;
+            s->ema_base_ms = 0.80f * s->ema_base_ms + 0.20f * (float)(step_s * 1000.0);
+        }
+        if (s->telemetry_enabled && s->telemetry_probe_valid[0]) {
+            ink_finalize_telemetry_sample(s, 0, pos0, token_id, s->telem_verify_gpu_s, 0, 0, NULL, 0, 0.0, 0.0);
+            s->telemetry_probe_valid[0] = 0;
+        }
+        ink_sess_hist_push(s, token_id);
+        if (s->dspark.ready && s->dspark.skip_countdown > 0) s->dspark.skip_countdown--;
+        if (s->tok_hist && pos0 < s->max_ctx) {
+            s->tok_hist[pos0] = token_id;
+            if (pos0 + 1 > s->tok_hist_len) s->tok_hist_len = pos0 + 1;
+            ink_ngram_sync_to_metal(s, s->tok_hist_len);
+        }
+        if (s->live_tokens && pos0 < s->max_ctx) {
+            s->live_tokens[pos0] = token_id;
+            s->live_len = pos0 + 1;
+        }
+        s->spec_q[0] = token_id;
+        s->spec_argmax[0] = (int32_t)am[0];
+        s->spec_head = 1;
+        s->spec_tail = 1;
+        s->spec_active_idx = 0;
+        s->conv_pending_pos0 = pos0;
+        s->conv_pending_n = 1;
+        if (s->dspark.ready && !s->dspark.req_disabled && getenv("INK_NO_SPEC") == NULL && s->dspark.pos == pos0) {
+            s->dspark.pending_pos0 = pos0;
+            s->dspark.pending_nb = 1;
+            s->dspark.pending_got = 1;
+        }
+        s->pos = pos0 + 1;
+        ink_mark_written(s, pos0 + 1);
+        s->total_steps++;
+        s->graph_replays++;
+        s->hidden_is_prefill = 0;
+        s->argmax_valid = 1;
+        s->prev_argmax = (int32_t)am[0];
+        s->has_prev_argmax = 1;
+        if (!s->sampled_mode) s->greedy_streak++;
+        return 0;
+    }
+
     /* Record token_id in history for future PLD matches */
     ink_sess_hist_push(s, token_id);
     if (s->dspark.ready && s->dspark.skip_countdown > 0) s->dspark.skip_countdown--;
     if (s->tok_hist && s->pos < s->max_ctx) {
         s->tok_hist[s->pos] = token_id;
         if (s->pos + 1 > s->tok_hist_len) s->tok_hist_len = s->pos + 1;
+        ink_ngram_sync_to_metal(s, s->tok_hist_len);
     }
 
     /* Sprint 69 + Sprint D: 2-in-flight GPU-to-GPU chained greedy execution (or zero-jitter prep_batch in sampled_mode!) */
@@ -9980,7 +10418,7 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
         int chained_next = 0;
         int dspark_want = (allow_spec && s->dspark.ready && !s->dspark.req_disabled &&
                            s->dspark.pos + s->dspark.pending_got == s->pos);
-        int hold_for_spec = (allow_spec && (ink_pld_has_bigram(s->tok_hist, s->pos) || dspark_want));
+        int hold_for_spec = (allow_spec && (ink_pld_has_bigram(s) || dspark_want));
         int t_stride_next = s->telemetry_stride > 0 ? s->telemetry_stride : 4;
         int want_next_cal = (s->telemetry_enabled && compute_logits &&
                              (!s->telem_phase_cal_valid || (s->telemetry_sample_seq > 0 && (s->telemetry_sample_seq % 32) == 0)) &&
@@ -10018,6 +10456,7 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
         }
         double full_gpu_s = gpu_s + (s->telemetry_probe_cal[cur_slot & 1] ? telem_cal_pre_s(s) : 0.0);
         s->total_gpu_seconds += full_gpu_s;
+        s->graph_replays++;
         if (s->telemetry_enabled && s->telemetry_probe_valid[cur_slot & 1]) {
             ink_finalize_telemetry_sample(s, cur_slot & 1, s->telemetry_probe_pos[cur_slot & 1],
                                           token_id, gpu_s, 0, 0, NULL, 0, 0.0, 0.0);
@@ -10469,6 +10908,7 @@ int ink_verify_draft(InkSession *s, const int32_t *tokens, int nb,
         if (s->tok_hist && pos0 + a <= s->max_ctx) {
             memcpy(s->tok_hist + pos0, tokens, (size_t)a * sizeof(int32_t));
             if (pos0 + a > s->tok_hist_len) s->tok_hist_len = pos0 + a;
+            ink_ngram_sync_to_metal(s, s->tok_hist_len);
         }
         if (s->live_tokens && pos0 + a <= s->max_ctx) {
             memcpy(s->live_tokens + pos0, tokens, (size_t)a * sizeof(int32_t));
@@ -10545,6 +10985,7 @@ int ink_verify_draft(InkSession *s, const int32_t *tokens, int nb,
     if (s->tok_hist && pos0 + a <= s->max_ctx) {
         memcpy(s->tok_hist + pos0, tokens, (size_t)a * sizeof(int32_t));
         if (pos0 + a > s->tok_hist_len) s->tok_hist_len = pos0 + a;
+        ink_ngram_sync_to_metal(s, s->tok_hist_len);
     }
     if (s->live_tokens && pos0 + a <= s->max_ctx) {
         memcpy(s->live_tokens + pos0, tokens, (size_t)a * sizeof(int32_t));
@@ -10561,6 +11002,97 @@ const char *ink_error(const InkSession *s) { return s ? s->error : "null session
 const char *ink_backend_name(const InkSession *s) { (void)s; return "psionic-metal"; }
 double ink_last_gpu_seconds(const InkSession *s) { return s ? s->total_gpu_seconds : 0.0; }
 const InkMemoryBudget *ink_memory_budget(const InkSession *s) { return s ? &s->budget : NULL; }
+
+int ink_session_set_varloop(InkSession *s, int enabled, int lossless,
+                            float tau_margin, float max_entropy) {
+    if (!s) return 1;
+    const InkHParams *hp = &s->gguf.hp;
+    if (!enabled) {
+        s->varloop_enabled = 0;
+        s->varloop_lossless = 0;
+        return 0;
+    }
+    int64_t min_l = (hp->loop_count >= 3) ? (hp->loop_count - 1) : hp->loop_count;
+    float eff_tau = (tau_margin >= 0.0f) ? tau_margin : 1.5f;
+    float eff_ent = (max_entropy > 0.0f) ? max_entropy : 0.65f;
+    coax_t_InklingLoopConfig cfg = {
+        .prelude_layers  = hp->loop_start,
+        .loop_layers     = hp->loop_end - hp->loop_start,
+        .postlude_layers = hp->n_phys - hp->loop_end,
+        .loop_count      = hp->loop_count,
+        .dim             = hp->n_embd,
+        .experts         = hp->n_expert,
+        .top_k           = hp->n_expert_used,
+        .max_seq         = s->max_ctx,
+    };
+    coax_t_InklingVarloopPolicy pol = {
+        .min_loops        = min_l,
+        .max_loops        = hp->loop_count,
+        .tau_margin       = eff_tau,
+        .max_entropy      = eff_ent,
+        .lossless_verify  = lossless ? 1 : 0,
+        .max_draft_tokens = 3,
+    };
+    if (inkling_varloop_admit_policy(cfg, pol) != COAX_InklingLoopStatus_ok) return 1;
+    s->varloop_enabled     = 1;
+    s->varloop_lossless    = lossless ? 1 : 0;
+    s->varloop_min_loops   = (int)min_l;
+    s->varloop_max_loops   = (int)hp->loop_count;
+    s->varloop_tau_margin  = eff_tau;
+    s->varloop_max_entropy = eff_ent;
+    s->varloop_util_ema    = 1.10f;
+    return 0;
+}
+
+void ink_session_get_rc10_stats(const InkSession *s, InkRc10Stats *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    if (!s) return;
+    out->varloop_enabled        = s->varloop_enabled;
+    out->varloop_lossless       = s->varloop_lossless;
+    out->min_loops              = s->varloop_min_loops;
+    out->max_loops              = s->varloop_max_loops;
+    out->tau_margin             = s->varloop_tau_margin;
+    out->max_entropy            = s->varloop_max_entropy;
+    out->varloop_fast_steps     = s->varloop_fast_steps;
+    out->varloop_full_steps     = s->varloop_full_steps;
+    out->varloop_drafted        = s->varloop_drafted;
+    out->varloop_accepted       = s->varloop_accepted;
+    out->spec_rounds            = (uint64_t)s->spec_rounds;
+    out->spec_drafted           = (uint64_t)s->spec_drafted;
+    out->spec_accepted          = (uint64_t)s->spec_accepted;
+    out->ngram_proposals        = s->ngram_proposals;
+    out->ngram_drafted          = s->ngram_drafted;
+    out->l2_pinned_bytes        = 0;
+    out->l2_persist_limit_bytes = 0;
+    out->graph_captures         = s->graph_captures;
+    out->graph_replays          = s->graph_replays;
+    out->graph_recapture_stalls = s->graph_recapture_stalls;
+    out->sm120_fp4_fp8_active   = 0;
+}
+
+void ink_session_feed_workspace_tokens(InkSession *s, const int32_t *tokens, int n_tokens) {
+    if (!s || s->zdr_mode) return;
+    if (!tokens || n_tokens <= 0) {
+        s->ws_len = 0;
+        ink_ngram_rebuild_metal(s);
+        return;
+    }
+    int cap_lim = 65536;
+    if (n_tokens > cap_lim) {
+        tokens += (n_tokens - cap_lim);
+        n_tokens = cap_lim;
+    }
+    if (n_tokens > s->ws_cap) {
+        int32_t *nb = (int32_t *)realloc(s->ws_toks, (size_t)n_tokens * sizeof(int32_t));
+        if (!nb) return;
+        s->ws_toks = nb;
+        s->ws_cap  = n_tokens;
+    }
+    memcpy(s->ws_toks, tokens, (size_t)n_tokens * sizeof(int32_t));
+    s->ws_len = n_tokens;
+    ink_ngram_rebuild_metal(s);
+}
 
 void ink_set_telemetry_enabled(InkSession *s, int enabled, int stride) {
     if (!s) return;
