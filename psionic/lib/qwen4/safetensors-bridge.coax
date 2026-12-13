@@ -2613,3 +2613,411 @@ q4_checkpoint_inventory :: (hp: Qwen4Hparams) -> Q4CheckpointInventory #export_c
         ple_mmap_bf16_bytes = ple_lookup_p[0] * 2
     };
 }
+
+// ---- RC-06 (#1249): Native Pre-Swizzled Hopper FP8 (`SWIZZLE_64B`) & Blackwell NVFP4 Bundle Planning ----
+
+Q4_RC06_FP8_MAX_MEAN_KL   :: 0.005;
+Q4_RC06_NVFP4_MAX_MEAN_KL :: 0.020;
+
+Q4QuantBundleProfile :: enum u8 {
+    hopper_fp8_v15;
+    blackwell_nvfp4_v15;
+}
+
+Q4NativeStorageFormat :: enum u8 {
+    invalid;
+    bf16_exact;
+    fp8_1x128_swizzle64b;
+    mxfp8_block32;
+    nvfp4_block16_calibrated;
+}
+
+Q4SurgicalLoraReport :: struct {
+    status: Q4BridgeStatus;
+    active_layers: int;
+    frozen_outer_layers: int;
+    max_outer_abs_delta: f64;
+    max_active_abs_delta: f64;
+}
+
+Q4NativeExportPlan :: struct {
+    status: Q4BridgeStatus;
+    profile: Q4QuantBundleProfile;
+    dvocab_rows: int;
+    dense_quant_params: int;
+    routed_moe_quant_params: int;
+    bf16_sensitive_params: int;
+    dvocab_quant_params: int;
+    data_payload_bytes: int;
+    scale_payload_bytes: int;
+    total_bundle_bytes: int;
+}
+
+q4_hparams_35b_a3b_default :: (with_mtp: bool) -> Qwen4Hparams #export_c #effects(all) {
+    hp := qwen4_hparams_35b_a3b();
+    if with_mtp {
+        hp.n_layer_nextn = 1;
+        hp.compress_ratios[40] = 4;
+    }
+    return hp;
+}
+
+q4_is_surgical_v15_target :: (kind: Q4TensorKind) -> bool #export_c #effects(all) {
+    return kind == Q4TensorKind.gdn_wqkv || kind == Q4TensorKind.gdn_out ||
+           kind == Q4TensorKind.qsa_wq   || kind == Q4TensorKind.qsa_wk  ||
+           kind == Q4TensorKind.qsa_wv   || kind == Q4TensorKind.qsa_wo;
+}
+
+q4_admit_surgical_lora_window :: (
+    n_layer: int, active_lo: int, active_hi: int, eval_6gram_overlaps: int,
+    layer_max_abs_delta: [] const f64
+) -> Q4SurgicalLoraReport #export_c #effects(all) {
+    if n_layer < 1 || active_lo < 0 || active_hi < active_lo || active_hi >= n_layer {
+        return Q4SurgicalLoraReport.{status = Q4BridgeStatus.bad_layer};
+    }
+    if eval_6gram_overlaps != 0 {
+        return Q4SurgicalLoraReport.{status = Q4BridgeStatus.bad_lora};
+    }
+    if layer_max_abs_delta.count != n_layer {
+        return Q4SurgicalLoraReport.{status = Q4BridgeStatus.bad_capacity};
+    }
+    active_cnt := 0;
+    outer_cnt := 0;
+    max_act := 0.0;
+    for il: 0..<n_layer {
+        d := layer_max_abs_delta[il];
+        if !(d >= 0.0 && d <= 1e300) {
+            return Q4SurgicalLoraReport.{status = Q4BridgeStatus.bad_value};
+        }
+        if il < active_lo || il > active_hi {
+            if d != 0.0 {
+                return Q4SurgicalLoraReport.{
+                    status = Q4BridgeStatus.bad_lora,
+                    max_outer_abs_delta = d
+                };
+            }
+            outer_cnt += 1;
+        } else {
+            active_cnt += 1;
+            if d > max_act { max_act = d; } // mutant: equivalent // d == max_act leaves max_act unchanged
+        }
+    }
+    if max_act == 0.0 {
+        return Q4SurgicalLoraReport.{status = Q4BridgeStatus.bad_lora};
+    }
+    return Q4SurgicalLoraReport.{
+        status = Q4BridgeStatus.ok,
+        active_layers = active_cnt,
+        frozen_outer_layers = outer_cnt,
+        max_outer_abs_delta = 0.0,
+        max_active_abs_delta = max_act
+    };
+}
+
+q4_is_dense_quant_proj :: (kind: Q4TensorKind) -> bool #effects(all) {
+    return kind == Q4TensorKind.gdn_wqkv        || kind == Q4TensorKind.gdn_wz          ||
+           kind == Q4TensorKind.gdn_wqkv_gate   || kind == Q4TensorKind.gdn_out         ||
+           kind == Q4TensorKind.qsa_wq          || kind == Q4TensorKind.qsa_wk          ||
+           kind == Q4TensorKind.qsa_wv          || kind == Q4TensorKind.qsa_wo          ||
+           kind == Q4TensorKind.moe_gate_shexp  || kind == Q4TensorKind.moe_up_shexp    ||
+           kind == Q4TensorKind.moe_down_shexp  || kind == Q4TensorKind.nextn_eh_proj   ||
+           kind == Q4TensorKind.nextn_fc_embedding || kind == Q4TensorKind.nextn_fc_hidden;
+}
+
+q4_is_routed_moe_proj :: (kind: Q4TensorKind) -> bool #effects(all) {
+    return kind == Q4TensorKind.moe_gate_exps    || kind == Q4TensorKind.moe_up_exps ||
+           kind == Q4TensorKind.moe_gate_up_exps || kind == Q4TensorKind.moe_down_exps;
+}
+
+q4_classify_native_export_tensor :: (profile: Q4QuantBundleProfile, kind: Q4TensorKind) -> Q4NativeStorageFormat #export_c #effects(all) {
+    if kind == Q4TensorKind.invalid {
+        return Q4NativeStorageFormat.invalid;
+    }
+    if q4_is_dense_quant_proj(kind) {
+        return ifx profile == Q4QuantBundleProfile.hopper_fp8_v15
+               then Q4NativeStorageFormat.fp8_1x128_swizzle64b
+               else Q4NativeStorageFormat.mxfp8_block32;
+    }
+    if q4_is_routed_moe_proj(kind) {
+        return ifx profile == Q4QuantBundleProfile.hopper_fp8_v15
+               then Q4NativeStorageFormat.fp8_1x128_swizzle64b
+               else Q4NativeStorageFormat.nvfp4_block16_calibrated;
+    }
+    return Q4NativeStorageFormat.bf16_exact;
+}
+
+q4_admit_rc06_kl_gate :: (profile: Q4QuantBundleProfile, mean_kl_nats: f64, eval_6gram_overlaps: int) -> Q4BridgeStatus #export_c #effects(all) {
+    if eval_6gram_overlaps != 0 {
+        return Q4BridgeStatus.bad_lora;
+    }
+    limit := ifx profile == Q4QuantBundleProfile.hopper_fp8_v15
+             then Q4_RC06_FP8_MAX_MEAN_KL
+             else Q4_RC06_NVFP4_MAX_MEAN_KL;
+    if !(mean_kl_nats >= 0.0 && mean_kl_nats <= limit) {
+        return Q4BridgeStatus.bad_value;
+    }
+    return Q4BridgeStatus.ok;
+}
+
+q4_plan_native_export_bundle :: (
+    hp: Qwen4Hparams, profile: Q4QuantBundleProfile, dvocab_rows: int
+) -> Q4NativeExportPlan #export_c #effects(all) {
+    inv := q4_checkpoint_inventory(hp);
+    if inv.status != Q4BridgeStatus.ok {
+        return Q4NativeExportPlan.{status = inv.status};
+    }
+    if dvocab_rows < 64 || dvocab_rows > hp.n_vocab || dvocab_rows % 64 != 0 || hp.n_embd % 128 != 0 {
+        return Q4NativeExportPlan.{status = Q4BridgeStatus.bad_shape};
+    }
+
+    dense_q: [1] int;
+    dummy_b: [1] int;
+    dummy_c: [1] int;
+    gdn_q_kinds := [2] Q4TensorKind.[Q4TensorKind.gdn_wqkv_gate, Q4TensorKind.gdn_out];
+    qsa_q_kinds := [4] Q4TensorKind.[Q4TensorKind.qsa_wq, Q4TensorKind.qsa_wk, Q4TensorKind.qsa_wv, Q4TensorKind.qsa_wo];
+    mtp_q_kinds := [1] Q4TensorKind.[Q4TensorKind.nextn_eh_proj];
+
+    for il: 0..<hp.n_layer {
+        if hp.is_recurrent[il] {
+            q4_add_gguf_kinds(hp, gdn_q_kinds[..], il, dense_q[..], dummy_b[..], dummy_c[..]);
+        } else {
+            q4_add_gguf_kinds(hp, qsa_q_kinds[..], il, dense_q[..], dummy_b[..], dummy_c[..]);
+        }
+    }
+    dense_q[0] += inv.shared_moe_params;
+
+    if hp.n_layer_nextn == 1 {
+        ml := hp.n_layer;
+        q4_add_gguf_kinds(hp, mtp_q_kinds[..], ml, dense_q[..], dummy_b[..], dummy_c[..]);
+        q4_add_gguf_kinds(hp, qsa_q_kinds[..], ml, dense_q[..], dummy_b[..], dummy_c[..]);
+        q4_add_gguf_kinds(hp, Q4_INV_MOE_SHEXP[..], ml, dense_q[..], dummy_b[..], dummy_c[..]);
+    }
+
+    mtp_routed: [1] int;
+    q4_add_gguf_kinds(hp, Q4_INV_MOE_ROUTED[..], hp.n_layer, mtp_routed[..], dummy_b[..], dummy_c[..]);
+    routed_q := inv.routed_moe_params + mtp_routed[0];
+    n_moe_layers := ifx hp.n_expert != 0 then hp.n_layer + hp.n_layer_nextn else 0;
+
+    bf16_sens := inv.total_params - dense_q[0] - routed_q;
+    dvocab_q := dvocab_rows * hp.n_embd;
+    dvocab_ids_bytes := dvocab_rows * 4;
+
+    if profile == Q4QuantBundleProfile.hopper_fp8_v15 {
+        q_all := dense_q[0] + routed_q + dvocab_q;
+        data_b := q_all + bf16_sens * 2 + dvocab_ids_bytes;
+        scale_b := (q_all / 128) * 4;
+        return Q4NativeExportPlan.{
+            status = Q4BridgeStatus.ok,
+            profile = profile,
+            dvocab_rows = dvocab_rows,
+            dense_quant_params = dense_q[0],
+            routed_moe_quant_params = routed_q,
+            bf16_sensitive_params = bf16_sens,
+            dvocab_quant_params = dvocab_q,
+            data_payload_bytes = data_b,
+            scale_payload_bytes = scale_b,
+            total_bundle_bytes = data_b + scale_b
+        };
+    }
+
+    nv4_all := routed_q + dvocab_q;
+    data_bw := dense_q[0] + (nv4_all / 2) + bf16_sens * 2 + dvocab_ids_bytes;
+    global_sc_b := (n_moe_layers * 2 + 1) * 4;
+    prescale_b := (n_moe_layers * (hp.n_embd + hp.n_ff_exp) + hp.n_embd) * 4;
+    scale_bw := (dense_q[0] / 32) + (nv4_all / 16) + global_sc_b + prescale_b;
+    return Q4NativeExportPlan.{
+        status = Q4BridgeStatus.ok,
+        profile = profile,
+        dvocab_rows = dvocab_rows,
+        dense_quant_params = dense_q[0],
+        routed_moe_quant_params = routed_q,
+        bf16_sensitive_params = bf16_sens,
+        dvocab_quant_params = dvocab_q,
+        data_payload_bytes = data_bw,
+        scale_payload_bytes = scale_bw,
+        total_bundle_bytes = data_bw + scale_bw
+    };
+}
+
+#test "RC-06 surgical v15_L11_24 LoRA window admission, KL gates, and Hopper-FP8 / Blackwell-NVFP4 native bundle plans" #steps 100000000 {
+    nan := 0.0 / 0.0;
+    inf := 1.0 / 0.0;
+
+    // 1. Surgical v15_L11_24 target classification (exact 6 kinds = 200 A/B tensors across 30 GDN + 10 QSA layers):
+    surg_cnt := 0;
+    for k: Q4_ALL_KINDS {
+        if q4_is_surgical_v15_target(k) { surg_cnt += 1; }
+    }
+    #assert surg_cnt == 6;
+    #assert q4_is_surgical_v15_target(Q4TensorKind.gdn_wqkv) && !q4_is_surgical_v15_target(Q4TensorKind.gdn_wz);
+    #assert q4_is_surgical_v15_target(Q4TensorKind.gdn_out)  && !q4_is_surgical_v15_target(Q4TensorKind.moe_router_gate);
+    #assert q4_is_surgical_v15_target(Q4TensorKind.qsa_wq)   && q4_is_surgical_v15_target(Q4TensorKind.qsa_wk);
+    #assert q4_is_surgical_v15_target(Q4TensorKind.qsa_wv)   && q4_is_surgical_v15_target(Q4TensorKind.qsa_wo);
+
+    // 2. Surgical L11..L24 window admission (14 active layers, 26 outer layers bit-exact 0.0 in FP64):
+    deltas: [40] f64;
+    for il: 11..<25 { deltas[il] = 0.001 * f64(il - 10); }
+    rep := q4_admit_surgical_lora_window(40, 11, 24, 0, deltas[..]);
+    #assert rep.status == Q4BridgeStatus.ok;
+    #assert rep.active_layers == 14 && rep.frozen_outer_layers == 26;
+    #assert rep.max_outer_abs_delta == 0.0 && rep.max_active_abs_delta == 0.014;
+
+    // Boundary windows (single layer [0, 0] and [39, 39]):
+    d1 := [1] f64.[1e300];
+    #assert q4_admit_surgical_lora_window(1, 0, 0, 0, d1[..]).status == Q4BridgeStatus.ok;
+    d40_hi: [40] f64;
+    d40_hi[39] = 0.5;
+    #assert q4_admit_surgical_lora_window(40, 39, 39, 0, d40_hi[..]).status == Q4BridgeStatus.ok;
+
+    // Refusals on surgical window:
+    #assert q4_admit_surgical_lora_window(0, 0, 0, 0, deltas[0..<0]).status == Q4BridgeStatus.bad_layer;
+    #assert q4_admit_surgical_lora_window(40, -1, 24, 0, deltas[..]).status == Q4BridgeStatus.bad_layer;
+    #assert q4_admit_surgical_lora_window(40, 25, 24, 0, deltas[..]).status == Q4BridgeStatus.bad_layer;
+    #assert q4_admit_surgical_lora_window(40, 11, 40, 0, deltas[..]).status == Q4BridgeStatus.bad_layer;
+    #assert q4_admit_surgical_lora_window(40, 11, 24, 1, deltas[..]).status == Q4BridgeStatus.bad_lora;
+    #assert q4_admit_surgical_lora_window(40, 11, 24, -1, deltas[..]).status == Q4BridgeStatus.bad_lora;
+    #assert q4_admit_surgical_lora_window(40, 11, 24, 0, deltas[0..<39]).status == Q4BridgeStatus.bad_capacity;
+
+    deltas[10] = 1e-16;
+    bad_lo := q4_admit_surgical_lora_window(40, 11, 24, 0, deltas[..]);
+    #assert bad_lo.status == Q4BridgeStatus.bad_lora && bad_lo.max_outer_abs_delta == 1e-16;
+    deltas[10] = 0.0;
+    deltas[25] = 2e-16;
+    bad_hi := q4_admit_surgical_lora_window(40, 11, 24, 0, deltas[..]);
+    #assert bad_hi.status == Q4BridgeStatus.bad_lora && bad_hi.max_outer_abs_delta == 2e-16;
+    deltas[25] = 0.0;
+
+    deltas[0] = -0.001;
+    #assert q4_admit_surgical_lora_window(40, 11, 24, 0, deltas[..]).status == Q4BridgeStatus.bad_value;
+    deltas[0] = nan;
+    #assert q4_admit_surgical_lora_window(40, 11, 24, 0, deltas[..]).status == Q4BridgeStatus.bad_value;
+    deltas[0] = inf;
+    #assert q4_admit_surgical_lora_window(40, 11, 24, 0, deltas[..]).status == Q4BridgeStatus.bad_value;
+    deltas[0] = 0.0;
+
+    zero_d: [40] f64;
+    #assert q4_admit_surgical_lora_window(40, 11, 24, 0, zero_d[..]).status == Q4BridgeStatus.bad_lora;
+
+    // 3. RC-06 KL gate admission (<= 0.005 nats Hopper FP8, <= 0.020 nats Blackwell NVFP4, 0 6-gram overlaps):
+    #assert q4_admit_rc06_kl_gate(Q4QuantBundleProfile.hopper_fp8_v15, 0.0, 0) == Q4BridgeStatus.ok;
+    #assert q4_admit_rc06_kl_gate(Q4QuantBundleProfile.hopper_fp8_v15, 0.005, 0) == Q4BridgeStatus.ok;
+    #assert q4_admit_rc06_kl_gate(Q4QuantBundleProfile.hopper_fp8_v15, 0.005001, 0) == Q4BridgeStatus.bad_value;
+    #assert q4_admit_rc06_kl_gate(Q4QuantBundleProfile.hopper_fp8_v15, -0.0001, 0) == Q4BridgeStatus.bad_value;
+    #assert q4_admit_rc06_kl_gate(Q4QuantBundleProfile.hopper_fp8_v15, nan, 0) == Q4BridgeStatus.bad_value;
+    #assert q4_admit_rc06_kl_gate(Q4QuantBundleProfile.hopper_fp8_v15, 0.001, 1) == Q4BridgeStatus.bad_lora;
+    #assert q4_admit_rc06_kl_gate(Q4QuantBundleProfile.blackwell_nvfp4_v15, 0.020, 0) == Q4BridgeStatus.ok;
+    #assert q4_admit_rc06_kl_gate(Q4QuantBundleProfile.blackwell_nvfp4_v15, 0.020001, 0) == Q4BridgeStatus.bad_value;
+    #assert q4_admit_rc06_kl_gate(Q4QuantBundleProfile.blackwell_nvfp4_v15, 0.010, -1) == Q4BridgeStatus.bad_lora;
+
+    // 4. Native export tensor format classification & full Qwen4-35B-A3B (+MTP, dvocab=40960) bundle planning:
+    #assert q4_classify_native_export_tensor(Q4QuantBundleProfile.hopper_fp8_v15, Q4TensorKind.invalid) == Q4NativeStorageFormat.invalid;
+    dense_kinds := [14] Q4TensorKind.[
+        Q4TensorKind.gdn_wqkv, Q4TensorKind.gdn_wz, Q4TensorKind.gdn_wqkv_gate, Q4TensorKind.gdn_out,
+        Q4TensorKind.qsa_wq, Q4TensorKind.qsa_wk, Q4TensorKind.qsa_wv, Q4TensorKind.qsa_wo,
+        Q4TensorKind.moe_gate_shexp, Q4TensorKind.moe_up_shexp, Q4TensorKind.moe_down_shexp,
+        Q4TensorKind.nextn_eh_proj, Q4TensorKind.nextn_fc_embedding, Q4TensorKind.nextn_fc_hidden
+    ];
+    for dk: dense_kinds {
+        #assert q4_classify_native_export_tensor(Q4QuantBundleProfile.hopper_fp8_v15, dk) == Q4NativeStorageFormat.fp8_1x128_swizzle64b;
+        #assert q4_classify_native_export_tensor(Q4QuantBundleProfile.blackwell_nvfp4_v15, dk) == Q4NativeStorageFormat.mxfp8_block32;
+    }
+    routed_kinds := [4] Q4TensorKind.[
+        Q4TensorKind.moe_gate_exps, Q4TensorKind.moe_up_exps,
+        Q4TensorKind.moe_gate_up_exps, Q4TensorKind.moe_down_exps
+    ];
+    for rk: routed_kinds {
+        #assert q4_classify_native_export_tensor(Q4QuantBundleProfile.hopper_fp8_v15, rk) == Q4NativeStorageFormat.fp8_1x128_swizzle64b;
+        #assert q4_classify_native_export_tensor(Q4QuantBundleProfile.blackwell_nvfp4_v15, rk) == Q4NativeStorageFormat.nvfp4_block16_calibrated;
+    }
+    #assert q4_classify_native_export_tensor(Q4QuantBundleProfile.blackwell_nvfp4_v15, Q4TensorKind.lm_head) == Q4NativeStorageFormat.bf16_exact;
+    #assert q4_classify_native_export_tensor(Q4QuantBundleProfile.hopper_fp8_v15, Q4TensorKind.moe_router_gate) == Q4NativeStorageFormat.bf16_exact;
+
+    hp := q4_hparams_35b_a3b_default(false);
+    hp_mtp := q4_hparams_35b_a3b_default(true);
+    #assert hp.n_layer_nextn == 0 && hp_mtp.n_layer_nextn == 1 && !hp_mtp.is_recurrent[40] && hp_mtp.compress_ratios[40] == 4;
+
+    p_fp8 := q4_plan_native_export_bundle(hp_mtp, Q4QuantBundleProfile.hopper_fp8_v15, 40960);
+    #assert p_fp8.status == Q4BridgeStatus.ok && p_fp8.dvocab_rows == 40960;
+    #assert p_fp8.dense_quant_params == 1443889152;
+    #assert p_fp8.routed_moe_quant_params == 33017561088;
+    #assert p_fp8.bf16_sensitive_params == 21915240320;
+    #assert p_fp8.dvocab_quant_params == 83886080;
+    #assert p_fp8.data_payload_bytes == 78375980800;
+    #assert p_fp8.scale_payload_bytes == 1079541760;
+    #assert p_fp8.total_bundle_bytes == 79455522560;
+
+    p_nv4 := q4_plan_native_export_bundle(hp_mtp, Q4QuantBundleProfile.blackwell_nvfp4_v15, 40960);
+    #assert p_nv4.status == Q4BridgeStatus.ok && p_nv4.dvocab_rows == 40960;
+    #assert p_nv4.dense_quant_params == 1443889152;
+    #assert p_nv4.routed_moe_quant_params == 33017561088;
+    #assert p_nv4.bf16_sensitive_params == 21915240320;
+    #assert p_nv4.data_payload_bytes == 61825257216;
+    #assert p_nv4.scale_payload_bytes == 2114390348;
+    #assert p_nv4.total_bundle_bytes == 63939647564;
+
+    // Trunk-only (n_layer_nextn=0), MoE-without-shexp (n_ff_shexp=0), dense-only (n_expert=0), & 1-expert MoE:
+    p_trunk := q4_plan_native_export_bundle(hp, Q4QuantBundleProfile.blackwell_nvfp4_v15, 64);
+    #assert p_trunk.status == Q4BridgeStatus.ok && p_trunk.routed_moe_quant_params == 32212254720;
+
+    hp_l0q := hp;
+    hp_l0q.is_recurrent[0] = false;
+    hp_l0q.compress_ratios[0] = 4;
+    #assert q4_plan_native_export_bundle(hp_l0q, Q4QuantBundleProfile.hopper_fp8_v15, 64).status == Q4BridgeStatus.ok;
+    #assert q4_plan_native_export_bundle(hp_l0q, Q4QuantBundleProfile.hopper_fp8_v15, hp.n_vocab).status == Q4BridgeStatus.ok;
+
+    hp_noshexp := hp_mtp;
+    hp_noshexp.n_ple = 0;
+    hp_noshexp.n_ff_shexp = 0;
+    for i: 0..<41 { hp_noshexp.compress_ratios[i] = 0; }
+    p_nsh := q4_plan_native_export_bundle(hp_noshexp, Q4QuantBundleProfile.blackwell_nvfp4_v15, 64);
+    #assert p_nsh.status == Q4BridgeStatus.ok;
+    #assert p_nsh.dense_quant_params == 1443889152 - 41 * 3145728;
+    #assert p_nsh.routed_moe_quant_params == 33017561088;
+
+    hp_1exp := hp_noshexp;
+    hp_1exp.n_expert = 1;
+    hp_1exp.n_expert_used = 1;
+    hp_1exp.n_ff_shexp = 512;
+    p_1e := q4_plan_native_export_bundle(hp_1exp, Q4QuantBundleProfile.blackwell_nvfp4_v15, 64);
+    #assert p_1e.status == Q4BridgeStatus.ok && p_1e.dense_quant_params == 1443889152;
+    #assert p_1e.routed_moe_quant_params == 41 * 3145728;
+
+    hp_dense := hp_noshexp;
+    hp_dense.n_expert = 0;
+    hp_dense.n_expert_used = 0;
+    pd := q4_plan_native_export_bundle(hp_dense, Q4QuantBundleProfile.blackwell_nvfp4_v15, 64);
+    #assert pd.status == Q4BridgeStatus.ok && pd.routed_moe_quant_params == 0;
+    #assert pd.dense_quant_params == 1314914304;
+    // scale_bw for n_expert=0, dvocab_rows=64: dense_q/32 + (64*2048)/16 + 1*4 + 2048*4 = 41091072 + 8192 + 4 + 8192 = 41107460:
+    #assert pd.scale_payload_bytes == 41107460;
+
+    hp_bad := hp;
+    hp_bad.n_embd = 0;
+    #assert q4_plan_native_export_bundle(hp_bad, Q4QuantBundleProfile.hopper_fp8_v15, 40960).status == Q4BridgeStatus.bad_hparams;
+    #assert q4_plan_native_export_bundle(hp, Q4QuantBundleProfile.hopper_fp8_v15, 63).status == Q4BridgeStatus.bad_shape;
+    #assert q4_plan_native_export_bundle(hp, Q4QuantBundleProfile.hopper_fp8_v15, 0).status == Q4BridgeStatus.bad_shape;
+    #assert q4_plan_native_export_bundle(hp, Q4QuantBundleProfile.hopper_fp8_v15, 129).status == Q4BridgeStatus.bad_shape;
+    #assert q4_plan_native_export_bundle(hp, Q4QuantBundleProfile.hopper_fp8_v15, hp.n_vocab + 64).status == Q4BridgeStatus.bad_shape;
+
+    hp_embd64 := hp;
+    hp_embd64.n_embd = 64;
+    #assert q4_plan_native_export_bundle(hp_embd64, Q4QuantBundleProfile.hopper_fp8_v15, 64).status == Q4BridgeStatus.bad_shape;
+}
+
+#forall "every Qwen4 tensor kind has consistent native FP8 / NVFP4 sensitivity ladder classification" kid: 0..<Q4_KIND_COUNT {
+    k := Q4_ALL_KINDS[kid];
+    fh := q4_classify_native_export_tensor(Q4QuantBundleProfile.hopper_fp8_v15, k);
+    fb := q4_classify_native_export_tensor(Q4QuantBundleProfile.blackwell_nvfp4_v15, k);
+    if kid == 0 {
+        #assert fh == Q4NativeStorageFormat.invalid && fb == Q4NativeStorageFormat.invalid;
+    } else if q4_is_dense_quant_proj(k) {
+        #assert fh == Q4NativeStorageFormat.fp8_1x128_swizzle64b;
+        #assert fb == Q4NativeStorageFormat.mxfp8_block32;
+    } else if q4_is_routed_moe_proj(k) {
+        #assert fh == Q4NativeStorageFormat.fp8_1x128_swizzle64b;
+        #assert fb == Q4NativeStorageFormat.nvfp4_block16_calibrated;
+    } else {
+        #assert fh == Q4NativeStorageFormat.bf16_exact && fb == Q4NativeStorageFormat.bf16_exact;
+        #assert !q4_is_surgical_v15_target(k);
+    }
+}

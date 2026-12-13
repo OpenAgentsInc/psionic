@@ -133,6 +133,35 @@ EOF
         ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 "$dw_tmp/diloco_w5_san"
         exit 0
     fi
+    if [[ $hsm_req == quantize-safetensors ]]; then
+        "$coax" test psionic/lib/fp8.coax --library
+        "$coax" test psionic/lib/fp8.coax --library --release
+        "$coax" mutate psionic/lib/fp8.coax --changed origin/main --jobs "$jobs"
+        "$coax" test psionic/lib/mxfp4.coax --library
+        "$coax" test psionic/lib/mxfp4.coax --library --release
+        "$coax" mutate psionic/lib/mxfp4.coax --changed origin/main --jobs "$jobs"
+        "$coax" test psionic/lib/qwen4/safetensors-bridge.coax --pkg coax=coax/lib --library
+        "$coax" test psionic/lib/qwen4/safetensors-bridge.coax --pkg coax=coax/lib --library --release
+        "$coax" mutate psionic/lib/qwen4/safetensors-bridge.coax --pkg coax=coax/lib --changed origin/main --jobs "$jobs"
+        qs_tmp=$(mktemp -d "${TMPDIR:-/tmp}/psionic-quantize-st-check.XXXXXX")
+        trap 'rm -rf "$qs_tmp"' EXIT
+        cat > "$qs_tmp/psionic_quantize_bundle.coax" <<EOF
+#load "$root/psionic/lib/fp8.coax";
+#load "$root/psionic/lib/mxfp4.coax";
+#load "$root/psionic/lib/qwen4/safetensors-bridge.coax";
+#load "$root/psionic/lib/tensor-manifest-pq.coax";
+EOF
+        "$coax" c "$qs_tmp/psionic_quantize_bundle.coax" --pkg coax=coax/lib --library --release --header "$qs_tmp/psionic-quantize-coax.h" > "$qs_tmp/psionic-quantize-coax.c"
+        "$cc" -std=c11 -O2 -g -Wno-unused-function -Wno-unused-variable -c "$qs_tmp/psionic-quantize-coax.c" -o "$qs_tmp/psionic-quantize-coax.o"
+        "$cc" -std=c11 -O3 -Wall -Wextra -Werror -pthread -I"$qs_tmp" -Ipsionic/platform psionic/tools/psionic-quantize-safetensors.c "$qs_tmp/psionic-quantize-coax.o" -lm -o "$qs_tmp/psionic-quantize-safetensors"
+        "$qs_tmp/psionic-quantize-safetensors" --help >/dev/null
+        "$cc" -std=c11 -O2 -g -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -pthread -I"$qs_tmp" -Ipsionic/platform psionic/tests/quantize_safetensors_rc06_test.c "$qs_tmp/psionic-quantize-coax.o" -lm -o "$qs_tmp/quantize_safetensors_rc06_plain"
+        TMPDIR="$qs_tmp" "$qs_tmp/quantize_safetensors_rc06_plain"
+        "$cc" -std=c11 -O1 -g -Wno-unused-function -Wno-unused-variable -fsanitize=address,undefined -fno-omit-frame-pointer -c "$qs_tmp/psionic-quantize-coax.c" -o "$qs_tmp/psionic-quantize-coax-san.o"
+        "$cc" -std=c11 -O1 -g -ffp-contract=off -fno-fast-math -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -pthread -I"$qs_tmp" -Ipsionic/platform psionic/tests/quantize_safetensors_rc06_test.c "$qs_tmp/psionic-quantize-coax-san.o" -lm -o "$qs_tmp/quantize_safetensors_rc06_san"
+        TMPDIR="$qs_tmp" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 "$qs_tmp/quantize_safetensors_rc06_san"
+        exit 0
+    fi
 fi
 # A mesh-only request skips unrelated weight/text oracle provisioning.
 if [[ ${#only[@]} -gt 0 ]]; then

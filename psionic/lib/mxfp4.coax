@@ -228,3 +228,538 @@ mxfp8_block32_scale_ue8m0 :: (block_amax:f32)->u8 #export_c #effects(all) {
     if exp_u8>246 {return 246;} // mutant: equivalent (exp_u8==246 returns 246 either way)
     return cast(u8)exp_u8;
 }
+
+// ---- RC-06 (#1249): Blackwell sm_120a Pre-Swizzled 64B TMA Byte Offset Oracle,
+//      Clean-Room Activation-Calibrated ModelOpt Per-Channel Pre-Scale Admission,
+//      and Weighted-MSE Block-16 NVFP4 / Block-32 MXFP8 Row Encoders ----
+
+NVFP4_PRESCALE_MIN_BITS :: cast(u32)0x3c800000; // 0.015625f32 = 2^-6
+NVFP4_PRESCALE_MAX_BITS :: cast(u32)0x42800000; // 64.0f32     = 2^+6
+NVFP4_PRESCALE_MAX_BLKS :: 4096;                // columns / 16 <= 4096 <=> columns <= 65,536
+NVFP4_MIN_CALIB_TOKENS  :: 64;
+MXFP4_SWIZZLE64B_MAX_TILES :: 262144;           // (rows/64) * (row_bytes/64) <= 262144 <=> bytes <= 1 GiB
+
+MxCalibStatus :: enum u8 {ok;shape;limit;contaminated;calibration;storage;capacity;alias;scale;}
+MxCalibResult :: struct {status:MxCalibStatus;written:int;}
+
+mxfp4_swizzle64b_shape_ok :: (rows:int,row_bytes:int)->bool #effects(all) {
+    return rows>=64 && row_bytes>=64 && rows%64==0 && row_bytes%64==0;
+}
+
+mxfp4_swizzle64b_limit_ok :: (rows:int,row_bytes:int)->bool #effects(all) {
+    return (rows/64)<=MXFP4_SWIZZLE64B_MAX_TILES/(row_bytes/64);
+}
+
+mxfp4_swizzle64b_byte_offset_2d :: (rows:int,row_bytes:int,row:int,byte_col:int)->int #export_c #effects(all) {
+    if !mxfp4_swizzle64b_shape_ok(rows,row_bytes) {return -1;}
+    if !mxfp4_swizzle64b_limit_ok(rows,row_bytes) {return -1;}
+    if row<0 || row>=rows || byte_col<0 || byte_col>=row_bytes {return -1;}
+    ctiles:=row_bytes>>6;
+    tile_idx:=(row>>6)*ctiles+(byte_col>>6);
+    rl:=row&63;
+    cl:=byte_col&63;
+    xor_mask:=((rl>>1)&3)<<4;
+    return (tile_idx<<12)|(rl<<6)|(cl^xor_mask);
+}
+
+mxfp4_swizzle64b_pack_bytes_2d :: (rows:int,row_bytes:int,row_major:[]const u8,swizzled_out:[]u8,overlap:bool)->MxCalibResult #export_c #effects(all) {
+    if !mxfp4_swizzle64b_shape_ok(rows,row_bytes) {return MxCalibResult.{status=MxCalibStatus.shape};}
+    if !mxfp4_swizzle64b_limit_ok(rows,row_bytes) {return MxCalibResult.{status=MxCalibStatus.limit};}
+    total:=rows*row_bytes;
+    if row_major.count!=total {return MxCalibResult.{status=MxCalibStatus.storage};}
+    if swizzled_out.count<total {return MxCalibResult.{status=MxCalibStatus.capacity};}
+    if overlap {return MxCalibResult.{status=MxCalibStatus.alias};}
+    ctiles:=row_bytes>>6;
+    for r:0..<rows {
+        rt:=r>>6;
+        rl:=r&63;
+        xor_mask:=((rl>>1)&3)<<4;
+        row_base:=r*row_bytes;
+        for ct:0..<ctiles {
+            tile_base:=((rt*ctiles+ct)<<12)+(rl<<6);
+            col_base:=ct<<6;
+            for cl:0..<64 {
+                swizzled_out[tile_base+(cl^xor_mask)]=row_major[row_base+col_base+cl];
+            }
+        }
+    }
+    return MxCalibResult.{written=total};
+}
+
+mxfp4_swizzle64b_unpack_bytes_2d :: (rows:int,row_bytes:int,swizzled:[]const u8,row_major_out:[]u8,overlap:bool)->MxCalibResult #export_c #effects(all) {
+    if !mxfp4_swizzle64b_shape_ok(rows,row_bytes) {return MxCalibResult.{status=MxCalibStatus.shape};}
+    if !mxfp4_swizzle64b_limit_ok(rows,row_bytes) {return MxCalibResult.{status=MxCalibStatus.limit};}
+    total:=rows*row_bytes;
+    if swizzled.count!=total {return MxCalibResult.{status=MxCalibStatus.storage};}
+    if row_major_out.count<total {return MxCalibResult.{status=MxCalibStatus.capacity};}
+    if overlap {return MxCalibResult.{status=MxCalibStatus.alias};}
+    ctiles:=row_bytes>>6;
+    for r:0..<rows {
+        rt:=r>>6;
+        rl:=r&63;
+        xor_mask:=((rl>>1)&3)<<4;
+        row_base:=r*row_bytes;
+        for ct:0..<ctiles {
+            tile_base:=((rt*ctiles+ct)<<12)+(rl<<6);
+            col_base:=ct<<6;
+            for cl:0..<64 {
+                row_major_out[row_base+col_base+cl]=swizzled[tile_base+(cl^xor_mask)];
+            }
+        }
+    }
+    return MxCalibResult.{written=total};
+}
+
+nvfp4_admit_prescale :: (columns:int,calib_tokens:int,eval_6gram_overlaps:int,pre_scale:[]const f32)->MxCalibStatus #export_c #effects(all) {
+    if columns<16 || columns/16>NVFP4_PRESCALE_MAX_BLKS || columns%16!=0 {
+        return MxCalibStatus.shape;
+    }
+    if eval_6gram_overlaps!=0 {return MxCalibStatus.contaminated;}
+    if calib_tokens<NVFP4_MIN_CALIB_TOKENS {return MxCalibStatus.calibration;}
+    if pre_scale.count!=columns {return MxCalibStatus.storage;}
+    for s:pre_scale {
+        bits:=f32_bits(s);
+        if bits<NVFP4_PRESCALE_MIN_BITS || bits>NVFP4_PRESCALE_MAX_BITS {
+            return MxCalibStatus.scale;
+        }
+    }
+    return MxCalibStatus.ok;
+}
+
+nvfp4_derive_modelopt_prescale :: (
+    columns:int,calib_tokens:int,eval_6gram_overlaps:int,
+    act_rms:[]const f32,w_col_amax:[]const f32,out_prescale:[]f32,overlap:bool
+)->MxCalibResult #export_c #effects(all) {
+    if columns<16 || columns/16>NVFP4_PRESCALE_MAX_BLKS || columns%16!=0 {
+        return MxCalibResult.{status=MxCalibStatus.shape};
+    }
+    if eval_6gram_overlaps!=0 {return MxCalibResult.{status=MxCalibStatus.contaminated};}
+    if calib_tokens<NVFP4_MIN_CALIB_TOKENS {return MxCalibResult.{status=MxCalibStatus.calibration};}
+    if act_rms.count!=columns || w_col_amax.count!=columns {
+        return MxCalibResult.{status=MxCalibStatus.storage};
+    }
+    if out_prescale.count<columns {return MxCalibResult.{status=MxCalibStatus.capacity};}
+    if overlap {return MxCalibResult.{status=MxCalibStatus.alias};}
+    for i:0..<columns {
+        abits:=f32_bits(act_rms[i]);
+        wbits:=f32_bits(w_col_amax[i]);
+        if abits>=0x7f800000 || wbits>=0x7f800000 {
+            return MxCalibResult.{status=MxCalibStatus.scale};
+        }
+    }
+    mean_raw:=0.0;
+    for i:0..<columns {
+        a:=f64(act_rms[i]);
+        w:=f64(w_col_amax[i]);
+        a_clamped:=ifx a<0.000001 then 0.000001 else a; // mutant: equivalent // a == 1e-6 gives 1e-6 either way
+        w_clamped:=ifx w<0.000001 then 0.000001 else w; // mutant: equivalent // w == 1e-6 gives 1e-6 either way
+        mean_raw+=sqrt(a_clamped/w_clamped);
+    }
+    mean_raw/=f64(columns);
+    for i:0..<columns {
+        a:=f64(act_rms[i]);
+        w:=f64(w_col_amax[i]);
+        a_clamped:=ifx a<0.000001 then 0.000001 else a; // mutant: equivalent // a == 1e-6 gives 1e-6 either way
+        w_clamped:=ifx w<0.000001 then 0.000001 else w; // mutant: equivalent // w == 1e-6 gives 1e-6 either way
+        s:=f32(sqrt(a_clamped/w_clamped)/mean_raw);
+        if s<0.015625f32 {s=0.015625f32;} // mutant: equivalent // s == 0.015625 returns 0.015625
+        if s>64.0f32 {s=64.0f32;}         // mutant: equivalent // s == 64.0 returns 64.0
+        out_prescale[i]=s;
+    }
+    return MxCalibResult.{written=columns};
+}
+
+nvfp4_ue4m3_mag_f64 :: (code:u8)->f64 #export_c #effects(all) {
+    if code>=0x7f {return 0.0;}
+    exponent:=cast(u64)(code>>3)&15;
+    fraction:=f64(code&7);
+    if exponent==0 {return fraction*f64_from_bits(1014<<52);}
+    return (8.0+fraction)*f64_from_bits((exponent+1013)<<52);
+}
+
+nvfp4_dequant_f64 :: (nib:u8,sb:u8,global_scale:f64)->f64 #export_c #effects(all) {
+    mag:=MX_E2M1[cast(int)(nib&7)]*nvfp4_ue4m3_mag_f64(sb)*global_scale;
+    return ifx (nib&8)!=0 then -mag else mag;
+}
+
+nvfp4_block16_weighted_err :: (row_w:[]const f32,pre_scale:[]const f32,base:int,sb:u8,gs64:f64)->f64 #effects(all) {
+    err:=0.0;
+    if sb==0 {
+        for j:0..<16 {
+            d:=f64(row_w[base+j])*f64(pre_scale[base+j]);
+            err+=d*d;
+        }
+        return err;
+    }
+    sc64:=nvfp4_ue4m3_mag_f64(sb)*gs64;
+    for j:0..<16 {
+        q:=nvfp4_e2m1_encode_f32(f32(f64(row_w[base+j])/sc64));
+        d:=(nvfp4_dequant_f64(q,sb,gs64)-f64(row_w[base+j]))*f64(pre_scale[base+j]);
+        err+=d*d;
+    }
+    return err;
+}
+
+nvfp4_encode_calibrated_row :: (
+    columns:int,calib_tokens:int,eval_6gram_overlaps:int,global_scale:f32,
+    row_w:[]const f32,pre_scale:[]const f32,out_packed:[]u8,out_scales:[]u8,overlap:bool
+)->MxCalibResult #export_c #effects(all) {
+    st:=nvfp4_admit_prescale(columns,calib_tokens,eval_6gram_overlaps,pre_scale);
+    if st!=MxCalibStatus.ok {return MxCalibResult.{status=st};}
+    gbits:=f32_bits(global_scale);
+    if gbits==0 || gbits>=0x7f800000 {return MxCalibResult.{status=MxCalibStatus.scale};}
+    if row_w.count!=columns {return MxCalibResult.{status=MxCalibStatus.storage};}
+    blocks:=columns/16;
+    if out_packed.count<blocks*8 || out_scales.count<blocks {
+        return MxCalibResult.{status=MxCalibStatus.capacity};
+    }
+    if overlap {return MxCalibResult.{status=MxCalibStatus.alias};}
+    for v:row_w {
+        if (f32_bits(v)&0x7fffffff)>=0x7f800000 {return MxCalibResult.{status=MxCalibStatus.scale};}
+    }
+    gs64:=f64(global_scale);
+    for b:0..<blocks {
+        base:=b*16;
+        bmax:=0.0f32;
+        for j:0..<16 {
+            av:=f32_from_bits(f32_bits(row_w[base+j])&0x7fffffff);
+            if av>bmax {bmax=av;} // mutant: equivalent // av == bmax leaves bmax unchanged
+        }
+        sb0:=cast(int)nvfp4_block16_scale_e4m3(bmax,global_scale);
+        best_sb:=sb0;
+        best_err:=nvfp4_block16_weighted_err(row_w,pre_scale,base,cast(u8)sb0,gs64);
+        lo:=ifx sb0>3 then sb0-3 else 0; // mutant: equivalent // sb0 == 3 gives 0 either way
+        hi:=ifx sb0<126 then sb0+1 else 126; // mutant: equivalent // sb0 == 125..126 gives min(sb0+1, 126)
+        for cand:lo..<(hi+1) {
+            if cand!=sb0 { // mutant: equivalent // cand == sb0 yields err == best_err so err < best_err is false
+                err:=nvfp4_block16_weighted_err(row_w,pre_scale,base,cast(u8)cand,gs64);
+                if err<best_err {
+                    best_err=err;
+                    best_sb=cand;
+                }
+            }
+        }
+        out_scales[b]=cast(u8)best_sb;
+        if best_sb==0 {
+            for p:0..<8 {
+                w0:=row_w[base+2*p];
+                w1:=row_w[base+2*p+1];
+                n0:=ifx f32_bits(w0)>=0x80000000 then cast(u8)8 else cast(u8)0;
+                n1:=ifx f32_bits(w1)>=0x80000000 then cast(u8)8 else cast(u8)0;
+                out_packed[b*8+p]=n0|(n1<<4);
+            }
+        } else {
+            sc64:=nvfp4_ue4m3_mag_f64(cast(u8)best_sb)*gs64;
+            for p:0..<8 {
+                w0:=row_w[base+2*p];
+                w1:=row_w[base+2*p+1];
+                n0:=nvfp4_e2m1_encode_f32(f32(f64(w0)/sc64));
+                n1:=nvfp4_e2m1_encode_f32(f32(f64(w1)/sc64));
+                out_packed[b*8+p]=n0|(n1<<4);
+            }
+        }
+    }
+    return MxCalibResult.{written=columns};
+}
+
+mxfp8_encode_row_block32 :: (
+    columns:int,row_w:[]const f32,out_e4m3:[]u8,out_ue8m0:[]u8,overlap:bool
+)->MxCalibResult #export_c #effects(all) {
+    if columns<32 || columns/32>(NVFP4_PRESCALE_MAX_BLKS/2) || columns%32!=0 {
+        return MxCalibResult.{status=MxCalibStatus.shape};
+    }
+    if row_w.count!=columns {return MxCalibResult.{status=MxCalibStatus.storage};}
+    blocks:=columns/32;
+    if out_e4m3.count<columns || out_ue8m0.count<blocks {
+        return MxCalibResult.{status=MxCalibStatus.capacity};
+    }
+    if overlap {return MxCalibResult.{status=MxCalibStatus.alias};}
+    for v:row_w {
+        if (f32_bits(v)&0x7fffffff)>=0x7f800000 {return MxCalibResult.{status=MxCalibStatus.scale};}
+    }
+    for b:0..<blocks {
+        base:=b*32;
+        bmax:=0.0f32;
+        for j:0..<32 {
+            av:=f32_from_bits(f32_bits(row_w[base+j])&0x7fffffff);
+            if av>bmax {bmax=av;} // mutant: equivalent // av == bmax leaves bmax unchanged
+        }
+        ue:=mxfp8_block32_scale_ue8m0(bmax);
+        out_ue8m0[b]=ue;
+        sc:=ifx ue==0 then f32_from_bits(0x00400000) else f32_from_bits(cast(u32)ue<<23);
+        for j:0..<32 {
+            bits:=f32_bits(row_w[base+j]);
+            sign:=ifx bits>=0x80000000 then cast(u8)0x80 else cast(u8)0;
+            mag:=f32_from_bits(bits&0x7fffffff);
+            out_e4m3[base+j]=sign|nvfp4_e4m3_encode_pos_f32(mag/sc);
+        }
+    }
+    return MxCalibResult.{written=columns};
+}
+
+#test "Blackwell 64B TMA byte offset oracle, ModelOpt clean-room pre-scale admission, and calibrated NVFP4 / MXFP8 encoders" #steps 100000000 {
+    // 1. 64B TMA byte offset oracle & pack/unpack (64B = 64 MXFP8 elems or 128 NVFP4 nibbles):
+    #assert mxfp4_swizzle64b_byte_offset_2d(64,64,0,0)==0 && mxfp4_swizzle64b_byte_offset_2d(64,64,63,63)==4047;
+    #assert mxfp4_swizzle64b_byte_offset_2d(128,128,66,66)==(3<<12)+146;
+    #assert mxfp4_swizzle64b_byte_offset_2d(-64,64,0,0)==-1 && mxfp4_swizzle64b_byte_offset_2d(64,-64,0,0)==-1;
+    #assert mxfp4_swizzle64b_byte_offset_2d(0,64,0,0)==-1 && mxfp4_swizzle64b_byte_offset_2d(64,0,0,0)==-1;
+    #assert mxfp4_swizzle64b_byte_offset_2d(63,64,0,0)==-1 && mxfp4_swizzle64b_byte_offset_2d(65,64,0,0)==-1;
+    #assert mxfp4_swizzle64b_byte_offset_2d(64,63,0,0)==-1 && mxfp4_swizzle64b_byte_offset_2d(64,65,0,0)==-1;
+    #assert mxfp4_swizzle64b_byte_offset_2d(16777216,64,16777215,63)==1073741775;
+    #assert mxfp4_swizzle64b_byte_offset_2d(16777280,64,0,0)==-1;
+    #assert mxfp4_swizzle64b_byte_offset_2d(8388672,128,0,0)==-1;
+    #assert mxfp4_swizzle64b_byte_offset_2d(64,64,-1,0)==-1 && mxfp4_swizzle64b_byte_offset_2d(64,64,64,0)==-1;
+    #assert mxfp4_swizzle64b_byte_offset_2d(64,64,0,-1)==-1 && mxfp4_swizzle64b_byte_offset_2d(64,64,0,64)==-1;
+
+    bsrc:[16384]u8;
+    bswz:[16385]u8;
+    brt:[16385]u8;
+    for i:0..<16384 {bsrc[i]=cast(u8)(((i*53)^(i>>8)+7)&255);}
+    bswz[16384]=0x5a;brt[16384]=0xa5;
+    bp:=mxfp4_swizzle64b_pack_bytes_2d(128,128,bsrc[..],bswz[..],false);
+    #assert bp.status==MxCalibStatus.ok && bp.written==16384 && bswz[16384]==0x5a;
+    for r:[4]int.[0,2,66,127] {
+        for c:[4]int.[0,16,66,127] {
+            #assert bswz[mxfp4_swizzle64b_byte_offset_2d(128,128,r,c)]==bsrc[r*128+c];
+        }
+    }
+    bu:=mxfp4_swizzle64b_unpack_bytes_2d(128,128,bswz[0..<16384],brt[..],false);
+    #assert bu.status==MxCalibStatus.ok && bu.written==16384 && brt[16384]==0xa5;
+    for i:0..<16384 {#assert brt[i]==bsrc[i];}
+    #assert mxfp4_swizzle64b_pack_bytes_2d(64,64,bsrc[0..<4096],bswz[0..<4096],false).status==MxCalibStatus.ok;
+    #assert mxfp4_swizzle64b_unpack_bytes_2d(64,64,bswz[0..<4096],brt[0..<4096],false).status==MxCalibStatus.ok;
+    #assert mxfp4_swizzle64b_pack_bytes_2d(-64,64,bsrc[..],bswz[..],false).status==MxCalibStatus.shape;
+    #assert mxfp4_swizzle64b_pack_bytes_2d(64,-64,bsrc[..],bswz[..],false).status==MxCalibStatus.shape;
+    #assert mxfp4_swizzle64b_pack_bytes_2d(0,64,bsrc[..],bswz[..],false).status==MxCalibStatus.shape;
+    #assert mxfp4_swizzle64b_pack_bytes_2d(64,0,bsrc[..],bswz[..],false).status==MxCalibStatus.shape;
+    #assert mxfp4_swizzle64b_pack_bytes_2d(63,64,bsrc[..],bswz[..],false).status==MxCalibStatus.shape;
+    #assert mxfp4_swizzle64b_pack_bytes_2d(64,65,bsrc[..],bswz[..],false).status==MxCalibStatus.shape;
+    #assert mxfp4_swizzle64b_pack_bytes_2d(16777280,64,bsrc[..],bswz[..],false).status==MxCalibStatus.limit;
+    #assert mxfp4_swizzle64b_pack_bytes_2d(16777216,64,bsrc[..],bswz[..],false).status==MxCalibStatus.storage;
+    #assert mxfp4_swizzle64b_pack_bytes_2d(128,128,bsrc[0..<16383],bswz[..],false).status==MxCalibStatus.storage;
+    #assert mxfp4_swizzle64b_pack_bytes_2d(128,128,bsrc[..],bswz[0..<16383],false).status==MxCalibStatus.capacity;
+    #assert mxfp4_swizzle64b_pack_bytes_2d(128,128,bsrc[..],bswz[..],true).status==MxCalibStatus.alias;
+    #assert mxfp4_swizzle64b_unpack_bytes_2d(-64,64,bswz[0..<16384],brt[..],false).status==MxCalibStatus.shape;
+    #assert mxfp4_swizzle64b_unpack_bytes_2d(64,-64,bswz[0..<16384],brt[..],false).status==MxCalibStatus.shape;
+    #assert mxfp4_swizzle64b_unpack_bytes_2d(65,64,bswz[0..<16384],brt[..],false).status==MxCalibStatus.shape;
+    #assert mxfp4_swizzle64b_unpack_bytes_2d(64,63,bswz[0..<16384],brt[..],false).status==MxCalibStatus.shape;
+    #assert mxfp4_swizzle64b_unpack_bytes_2d(16777280,64,bswz[0..<16384],brt[..],false).status==MxCalibStatus.limit;
+    #assert mxfp4_swizzle64b_unpack_bytes_2d(16777216,64,bswz[0..<16384],brt[..],false).status==MxCalibStatus.storage;
+    #assert mxfp4_swizzle64b_unpack_bytes_2d(128,128,bswz[0..<16383],brt[..],false).status==MxCalibStatus.storage;
+    #assert mxfp4_swizzle64b_unpack_bytes_2d(128,128,bswz[0..<16384],brt[0..<16383],false).status==MxCalibStatus.capacity;
+    #assert mxfp4_swizzle64b_unpack_bytes_2d(128,128,bswz[0..<16384],brt[..],true).status==MxCalibStatus.alias;
+
+    // 1b. Exact UE4M3 scale and NVFP4 scalar dequantization oracle:
+    #assert nvfp4_ue4m3_mag_f64(0x00)==0.0;
+    #assert nvfp4_ue4m3_mag_f64(0x01)==0.001953125;   // 2^-9 subnormal
+    #assert nvfp4_ue4m3_mag_f64(0x07)==0.013671875;   // 7 * 2^-9 subnormal
+    #assert nvfp4_ue4m3_mag_f64(0x08)==0.015625;      // 2^-6 min normal
+    #assert nvfp4_ue4m3_mag_f64(0x38)==1.0;
+    #assert nvfp4_ue4m3_mag_f64(0x7e)==448.0;
+    #assert nvfp4_ue4m3_mag_f64(0x7f)==0.0 && nvfp4_ue4m3_mag_f64(0xff)==0.0;
+    #assert nvfp4_dequant_f64(0,0x38,1.0)==0.0 && nvfp4_dequant_f64(8,0x38,1.0)==0.0;
+    #assert nvfp4_dequant_f64(1,0x38,2.0)==1.0 && nvfp4_dequant_f64(9,0x38,2.0)==-1.0;
+    #assert nvfp4_dequant_f64(7,0x01,512.0)==6.0 && nvfp4_dequant_f64(15,0x01,512.0)==-6.0;
+
+    // 2. Clean-room ModelOpt pre-scale admission & exact numerical derivation (0 eval 6-gram overlap):
+    nan:=0.0f32/0.0f32;
+    inf:=1.0f32/0.0f32;
+    act:[16]f32;
+    wmax:[16]f32;
+    ps:[17]f32;
+    // Exact check: 8 cols with sqrt(4/1)=2.0, 8 cols with sqrt(1/4)=0.5 -> mean_raw=1.25 -> ps=1.6 and 0.4:
+    for i:0..<8 {act[i]=4.0f32;wmax[i]=1.0f32;}
+    for i:8..<16 {act[i]=1.0f32;wmax[i]=4.0f32;}
+    ps[16]=-9.0f32;
+    dr:=nvfp4_derive_modelopt_prescale(16,64,0,act[..],wmax[..],ps[..],false);
+    #assert dr.status==MxCalibStatus.ok && dr.written==16 && ps[16]==-9.0f32;
+    #assert ps[0]==1.6f32 && ps[7]==1.6f32 && ps[8]==0.4f32 && ps[15]==0.4f32;
+    #assert nvfp4_admit_prescale(16,64,0,ps[0..<16])==MxCalibStatus.ok;
+
+    // Exact boundary admission at MIN_BITS (0.015625) and MAX_BITS (64.0):
+    ps[0]=f32_from_bits(NVFP4_PRESCALE_MIN_BITS);
+    ps[15]=f32_from_bits(NVFP4_PRESCALE_MAX_BITS);
+    #assert nvfp4_admit_prescale(16,64,0,ps[0..<16])==MxCalibStatus.ok;
+
+    // Clamping extremes [0.015625, 64.0] & zero weight/act floors (80 cols so max/mean = 80 > 64):
+    act80:[80]f32;
+    wmax80:[80]f32;
+    ps80:[80]f32;
+    for i:0..<79 {act80[i]=0.0f32;wmax80[i]=100000000.0f32;}
+    act80[79]=100000000.0f32;wmax80[79]=0.0f32;
+    #assert nvfp4_derive_modelopt_prescale(80,64,0,act80[..],wmax80[..],ps80[..],false).status==MxCalibStatus.ok;
+    #assert ps80[0]==0.015625f32 && ps80[79]==64.0f32;
+    #assert nvfp4_admit_prescale(80,64,0,ps80[..])==MxCalibStatus.ok;
+
+    // Admission & derivation refusals (including index 0 and max finite f32):
+    for i:0..<16 {act[i]=f32_from_bits(0x7f7fffff);wmax[i]=f32_from_bits(0x7f7fffff);ps[i]=1.0f32;}
+    #assert nvfp4_derive_modelopt_prescale(16,64,0,act[..],wmax[..],ps[0..<16],false).status==MxCalibStatus.ok;
+    for i:0..<16 {act[i]=1.0f32;wmax[i]=1.0f32;}
+    #assert nvfp4_admit_prescale(15,64,0,ps[0..<15])==MxCalibStatus.shape;
+    #assert nvfp4_admit_prescale(0,64,0,ps[0..<0])==MxCalibStatus.shape;
+    #assert nvfp4_admit_prescale(-16,64,0,ps[0..<0])==MxCalibStatus.shape;
+    #assert nvfp4_admit_prescale(65536,64,0,ps[0..<16])==MxCalibStatus.storage;
+    #assert nvfp4_admit_prescale(65552,64,0,ps[0..<16])==MxCalibStatus.shape;
+    #assert nvfp4_admit_prescale(16,63,0,ps[0..<16])==MxCalibStatus.calibration;
+    #assert nvfp4_admit_prescale(16,64,1,ps[0..<16])==MxCalibStatus.contaminated;
+    #assert nvfp4_admit_prescale(16,64,-1,ps[0..<16])==MxCalibStatus.contaminated;
+    #assert nvfp4_admit_prescale(16,64,0,ps[0..<15])==MxCalibStatus.storage;
+    ps[0]=f32_from_bits(NVFP4_PRESCALE_MIN_BITS-1);
+    #assert nvfp4_admit_prescale(16,64,0,ps[0..<16])==MxCalibStatus.scale;
+    ps[0]=f32_from_bits(NVFP4_PRESCALE_MAX_BITS+1);
+    #assert nvfp4_admit_prescale(16,64,0,ps[0..<16])==MxCalibStatus.scale;
+    ps[0]=1.0f32;
+
+    #assert nvfp4_derive_modelopt_prescale(15,64,0,act[..],wmax[..],ps[..],false).status==MxCalibStatus.shape;
+    #assert nvfp4_derive_modelopt_prescale(-16,64,0,act[..],wmax[..],ps[..],false).status==MxCalibStatus.shape;
+    #assert nvfp4_derive_modelopt_prescale(65552,64,0,act[..],wmax[..],ps[..],false).status==MxCalibStatus.shape;
+    #assert nvfp4_derive_modelopt_prescale(65536,64,0,act[..],wmax[..],ps[..],false).status==MxCalibStatus.storage;
+    #assert nvfp4_derive_modelopt_prescale(16,63,0,act[..],wmax[..],ps[..],false).status==MxCalibStatus.calibration;
+    #assert nvfp4_derive_modelopt_prescale(16,64,2,act[..],wmax[..],ps[..],false).status==MxCalibStatus.contaminated;
+    #assert nvfp4_derive_modelopt_prescale(16,64,0,act[0..<15],wmax[..],ps[..],false).status==MxCalibStatus.storage;
+    #assert nvfp4_derive_modelopt_prescale(16,64,0,act[..],wmax[0..<15],ps[..],false).status==MxCalibStatus.storage;
+    #assert nvfp4_derive_modelopt_prescale(16,64,0,act[..],wmax[..],ps[0..<15],false).status==MxCalibStatus.capacity;
+    #assert nvfp4_derive_modelopt_prescale(16,64,0,act[..],wmax[..],ps[..],true).status==MxCalibStatus.alias;
+    act[0]=-0.5f32;#assert nvfp4_derive_modelopt_prescale(16,64,0,act[..],wmax[..],ps[..],false).status==MxCalibStatus.scale;
+    act[0]=inf;#assert nvfp4_derive_modelopt_prescale(16,64,0,act[..],wmax[..],ps[..],false).status==MxCalibStatus.scale;
+    act[0]=nan;#assert nvfp4_derive_modelopt_prescale(16,64,0,act[..],wmax[..],ps[..],false).status==MxCalibStatus.scale;
+    act[0]=1.0f32;
+    wmax[0]=inf;#assert nvfp4_derive_modelopt_prescale(16,64,0,act[..],wmax[..],ps[..],false).status==MxCalibStatus.scale;
+    wmax[0]=nan;#assert nvfp4_derive_modelopt_prescale(16,64,0,act[..],wmax[..],ps[..],false).status==MxCalibStatus.scale;
+    wmax[0]=-1.0f32;#assert nvfp4_derive_modelopt_prescale(16,64,0,act[..],wmax[..],ps[..],false).status==MxCalibStatus.scale;
+
+    // 3. Calibrated NVFP4 row encoder across 4 distinct block regimes (64 columns = 4 blocks):
+    //   Block 0: two candidates (sb0-2=0x38 and sb0-1=0x39) beat sb0=0x3a, with 0x38 strictly winning over 0x39!
+    //            bmax at j=0 (-7.4 -> sb0 = round(7.4/6)=0x3a=1.25), j=1..15 at 1.0 with high pre_scale=32.0:
+    //            at 0x3a (1.25): 1.0/1.25=0.8 -> q=2 (1.0*1.25=1.25, err=0.25);
+    //            at 0x39 (1.125): 1.0/1.125=0.888 -> q=2 (1.125, err=0.125);
+    //            at 0x38 (1.0): 1.0/1.0=1.0 -> q=2 (1.0, err=0.0)!
+    //   Block 1: sb0+1 (0x39=1.125) strictly beats sb0 (0x38=1.0):
+    //            j=0 at 6.30 (6.30/6=1.05 -> sb0=0x38), j=1..15 at 3.375 with pre_scale=32.0 -> exact at 0x39!
+    //   Block 2: sb0 (0x38=1.0) strictly beats sb0+1 (0x39=1.125), whereas sb0+2 (0x3a=1.25) would win if searched:
+    //            j=0 at 6.30 (sb0=0x38), j=1..15 at 3.75 with pre_scale=32.0 -> err(0x38)=0.25 < err(0x39)=0.375!
+    //   Block 3: tiny sub-threshold values where sb==0, preserving -0.0 and negative tiny sign bits:
+    rw:[64]f32;
+    cps:[64]f32;
+    pk:[33]u8;
+    sc:[5]u8;
+    rw[0]=-7.4f32;cps[0]=0.03125f32;
+    for j:1..<16 {rw[j]=1.0f32;cps[j]=32.0f32;}
+    rw[16]=6.30f32;cps[16]=1.0f32;
+    for j:17..<32 {rw[j]=3.375f32;cps[j]=32.0f32;}
+    rw[32]=6.30f32;cps[32]=0.015625f32;
+    for j:33..<48 {rw[j]=2.5f32;cps[j]=32.0f32;}
+    for j:48..<64 {rw[j]=0.0f32;cps[j]=1.0f32;}
+    rw[48]=-0.0f32;
+    rw[49]=-0.0f32;
+    rw[50]=0.00001f32;
+    rw[51]=-0.00001f32;
+    pk[32]=0x77;sc[4]=0x66;
+    er:=nvfp4_encode_calibrated_row(64,64,0,1.0f32,rw[..],cps[..],pk[..],sc[..],false);
+    #assert er.status==MxCalibStatus.ok && er.written==64 && pk[32]==0x77 && sc[4]==0x66;
+    #assert sc[0]==0x38 && sc[1]==0x39 && sc[2]==0x35 && sc[3]==0x00;
+    #assert (pk[0]&15)==15 && (pk[0]>>4)==2;
+    #assert (pk[8]&15)==7 && (pk[8]>>4)==5;
+    #assert (pk[24]&15)==8 && (pk[24]>>4)==8;
+    #assert (pk[25]&15)==0 && (pk[25]>>4)==8 && pk[26]==0;
+
+    // Test j==0 decisive channel in weighted_err + negative rw[0] when sb0==1 vs cand==0:
+    for j:0..<16 {rw[j]=0.0f32;cps[j]=0.015625f32;}
+    rw[0]=1.0f32;cps[0]=64.0f32;
+    rw[1]=6.7f32;cps[1]=0.015625f32;
+    #assert nvfp4_encode_calibrated_row(16,64,0,1.0f32,rw[0..<16],cps[0..<16],pk[0..<8],sc[0..<1],false).status==MxCalibStatus.ok;
+    #assert sc[0]==0x38 && (pk[0]&15)==2;
+
+    for j:0..<16 {rw[j]=0.0f32;cps[j]=0.015625f32;}
+    rw[0]=-0.006f32;cps[0]=32.0f32; // bmax=0.006 -> sb0=1, negative d at cand=0 kills d*d -> d+d
+    #assert nvfp4_encode_calibrated_row(16,64,0,1.0f32,rw[0..<16],cps[0..<16],pk[0..<8],sc[0..<1],false).status==MxCalibStatus.ok;
+    #assert sc[0]==0x01 && (pk[0]&15)==13;
+
+    // Refusals on calibrated NVFP4 row encoder:
+    rw[0]=1.0f32;cps[0]=1.0f32;
+    #assert nvfp4_encode_calibrated_row(64,64,1,1.0f32,rw[..],cps[..],pk[..],sc[..],false).status==MxCalibStatus.contaminated;
+    #assert nvfp4_encode_calibrated_row(64,64,0,0.0f32,rw[..],cps[..],pk[..],sc[..],false).status==MxCalibStatus.scale;
+    #assert nvfp4_encode_calibrated_row(64,64,0,f32_from_bits(0x80000000),rw[..],cps[..],pk[..],sc[..],false).status==MxCalibStatus.scale;
+    #assert nvfp4_encode_calibrated_row(64,64,0,-1.0f32,rw[..],cps[..],pk[..],sc[..],false).status==MxCalibStatus.scale;
+    #assert nvfp4_encode_calibrated_row(64,64,0,inf,rw[..],cps[..],pk[..],sc[..],false).status==MxCalibStatus.scale;
+    #assert nvfp4_encode_calibrated_row(64,64,0,f32_from_bits(0x7f7fffff),rw[..],cps[..],pk[..],sc[..],false).status==MxCalibStatus.ok;
+    #assert nvfp4_encode_calibrated_row(64,64,0,1.0f32,rw[0..<63],cps[..],pk[..],sc[..],false).status==MxCalibStatus.storage;
+    #assert nvfp4_encode_calibrated_row(64,64,0,1.0f32,rw[..],cps[..],pk[0..<31],sc[..],false).status==MxCalibStatus.capacity;
+    #assert nvfp4_encode_calibrated_row(64,64,0,1.0f32,rw[..],cps[..],pk[..],sc[0..<3],false).status==MxCalibStatus.capacity;
+    #assert nvfp4_encode_calibrated_row(64,64,0,1.0f32,rw[..],cps[..],pk[..],sc[..],true).status==MxCalibStatus.alias;
+    rw[0]=f32_from_bits(0x7f7fffff);
+    #assert nvfp4_encode_calibrated_row(64,64,0,1.0f32,rw[..],cps[..],pk[..],sc[..],false).status==MxCalibStatus.ok;
+    rw[0]=inf;#assert nvfp4_encode_calibrated_row(64,64,0,1.0f32,rw[..],cps[..],pk[..],sc[..],false).status==MxCalibStatus.scale;
+    rw[0]=-inf;#assert nvfp4_encode_calibrated_row(64,64,0,1.0f32,rw[..],cps[..],pk[..],sc[..],false).status==MxCalibStatus.scale;
+    rw[0]=nan;#assert nvfp4_encode_calibrated_row(64,64,0,1.0f32,rw[..],cps[..],pk[..],sc[..],false).status==MxCalibStatus.scale;
+    rw[0]=1.0f32;
+
+    // 4. MXFP8 block-32 row encoder (block 0 subnormal ue==0 with tie-to-even, block 1 ue==128 scale=2.0):
+    mx_w:[64]f32;
+    mx_d:[65]u8;
+    mx_s:[3]u8;
+    for i:0..<64 {mx_w[i]=0.0f32;}
+    mx_w[0]=f32_from_bits(0x004c0000); // 1.1875 * 2^-127 -> ue=0, sc=2^-127 (0x00400000), mag/sc=1.1875 -> tie-to-even 0x3a!
+    mx_w[1]=-f32_from_bits(0x00400000); // -1.0 * 2^-127 -> 0xb8
+    mx_w[2]=-0.0f32;                    // -0.0 -> 0x80
+    mx_w[32]=640.0f32; // 640 / 448 > 1.0 -> ue=128 (scale=2.0), 640/2 = 320 -> exact 0x7a
+    mx_w[33]=-3.0f32;  // mag/sc = 1.5 -> 0xbc (whereas mag*sc = 6.0 -> 0xc6)
+    mx_d[64]=0x99;mx_s[2]=0x88;
+    mr:=mxfp8_encode_row_block32(64,mx_w[..],mx_d[..],mx_s[..],false);
+    #assert mr.status==MxCalibStatus.ok && mr.written==64 && mx_d[64]==0x99 && mx_s[2]==0x88;
+    #assert mx_s[0]==0 && mx_d[0]==0x3a && mx_d[1]==0xb8 && mx_d[2]==0x80 && mx_d[3]==0x00;
+    #assert mx_s[1]==128 && mx_d[32]==0x7a && mx_d[33]==0xbc;
+    #assert mxfp8_encode_row_block32(32,mx_w[0..<32],mx_d[0..<32],mx_s[0..<1],false).status==MxCalibStatus.ok;
+    #assert mxfp8_encode_row_block32(31,mx_w[..],mx_d[..],mx_s[..],false).status==MxCalibStatus.shape;
+    #assert mxfp8_encode_row_block32(33,mx_w[..],mx_d[..],mx_s[..],false).status==MxCalibStatus.shape;
+    #assert mxfp8_encode_row_block32(0,mx_w[..],mx_d[..],mx_s[..],false).status==MxCalibStatus.shape;
+    #assert mxfp8_encode_row_block32(-32,mx_w[..],mx_d[..],mx_s[..],false).status==MxCalibStatus.shape;
+    #assert mxfp8_encode_row_block32(65568,mx_w[..],mx_d[..],mx_s[..],false).status==MxCalibStatus.shape;
+    #assert mxfp8_encode_row_block32(65536,mx_w[..],mx_d[..],mx_s[..],false).status==MxCalibStatus.storage;
+    #assert mxfp8_encode_row_block32(64,mx_w[0..<63],mx_d[..],mx_s[..],false).status==MxCalibStatus.storage;
+    #assert mxfp8_encode_row_block32(64,mx_w[..],mx_d[0..<63],mx_s[..],false).status==MxCalibStatus.capacity;
+    #assert mxfp8_encode_row_block32(64,mx_w[..],mx_d[..],mx_s[0..<1],false).status==MxCalibStatus.capacity;
+    #assert mxfp8_encode_row_block32(64,mx_w[..],mx_d[..],mx_s[..],true).status==MxCalibStatus.alias;
+    mx_w[0]=f32_from_bits(0x7f7fffff);
+    #assert mxfp8_encode_row_block32(64,mx_w[..],mx_d[..],mx_s[..],false).status==MxCalibStatus.ok;
+    mx_w[0]=inf;#assert mxfp8_encode_row_block32(64,mx_w[..],mx_d[..],mx_s[..],false).status==MxCalibStatus.scale;
+    mx_w[0]=-inf;#assert mxfp8_encode_row_block32(64,mx_w[..],mx_d[..],mx_s[..],false).status==MxCalibStatus.scale;
+    mx_w[0]=nan;#assert mxfp8_encode_row_block32(64,mx_w[..],mx_d[..],mx_s[..],false).status==MxCalibStatus.scale;
+}
+
+#forall "calibrated NVFP4 weighted MSE never exceeds naive amax NVFP4 weighted MSE and never emits invalid UE4M3 scales" seed:0..<32 #steps 100000000 {
+    rw:[16]f32;
+    ps:[16]f32;
+    pk:[8]u8;
+    sc:[1]u8;
+    st:=seed*69069+13;
+    amax:=0.0f32;
+    for j:0..<16 {
+        st=(st*1103515245+12345)%2147483648;
+        v:=(f32((st%2001)-1000)/250.0f32);
+        if j==15 && (seed&1)==0 {v*=4.5f32;}
+        rw[j]=v;
+        av:=ifx v<0.0f32 then -v else v;
+        if av>amax {amax=av;}
+        st=(st*1103515245+12345)%2147483648;
+        ps[j]=0.25f32+f32(st%64)*0.25f32;
+    }
+    gs:=nvfp4_tensor_global_scale(amax*4.0f32+0.5f32);
+    r:=nvfp4_encode_calibrated_row(16,64,0,gs,rw[..],ps[..],pk[..],sc[..],false);
+    #assert r.status==MxCalibStatus.ok && sc[0]<0x7f;
+
+    sb_naive:=nvfp4_block16_scale_e4m3(amax,gs);
+    sc_naive:=nvfp4_ue4m3_mag_f64(sb_naive)*f64(gs);
+    err_cal:=0.0;
+    err_naive:=0.0;
+    for j:0..<16 {
+        byte:=pk[j/2];
+        nib:=ifx (j&1)==0 then (byte&15) else (byte>>4);
+        d_cal:=(nvfp4_dequant_f64(nib,sc[0],f64(gs))-f64(rw[j]))*f64(ps[j]);
+        err_cal+=d_cal*d_cal;
+        qn:=ifx sc_naive>0.0 then nvfp4_e2m1_encode_f32(f32(f64(rw[j])/sc_naive)) else cast(u8)0;
+        d_n:=(nvfp4_dequant_f64(qn,sb_naive,f64(gs))-f64(rw[j]))*f64(ps[j]);
+        err_naive+=d_n*d_n;
+    }
+    #assert err_cal<=err_naive+1e-12;
+}

@@ -314,3 +314,232 @@ fp8_e4m3_encode_f32 :: (x:f32)->u8 #export_c #effects(all) {
         #assert !fp8_nan(enc) && enc==c;
     }
 }
+
+// ---- RC-06 (#1249): Hopper sm_90a Pre-Swizzled CU_TENSOR_MAP_SWIZZLE_64B TMA Tile Layout
+//      & Clean-Room ModelOpt Per-Channel Pre-Scale Admission ----
+
+FP8_SWIZZLE64B_TILE_ROWS  :: 64;
+FP8_SWIZZLE64B_TILE_COLS  :: 64;
+FP8_SWIZZLE64B_TILE_BYTES :: 4096;
+FP8_SWIZZLE64B_MAX_BLOCKS :: 131072; // (rows/64) * (columns/128) <= 131072 <=> rows * columns <= 1,073,741,824
+FP8_PRESCALE_MIN_BITS     :: cast(u32)0x3c800000; // 0.015625f32 = 2^-6
+FP8_PRESCALE_MAX_BITS     :: cast(u32)0x42800000; // 64.0f32     = 2^+6
+FP8_PRESCALE_MAX_GROUPS   :: 512; // columns / 128 <= 512 <=> columns <= 65,536
+
+Fp8CalibStatus :: enum u8 {ok;shape;contaminated;storage;scale;}
+
+fp8_swizzle64b_tile_offset :: (row_in_tile:int,col_in_tile:int)->int #export_c #effects(all) {
+    if row_in_tile<0 || row_in_tile>=FP8_SWIZZLE64B_TILE_ROWS || col_in_tile<0 || col_in_tile>=FP8_SWIZZLE64B_TILE_COLS {
+        return -1;
+    }
+    xor_mask:=((row_in_tile>>1)&3)<<4;
+    return (row_in_tile<<6)|(col_in_tile^xor_mask);
+}
+
+fp8_swizzle64b_shape_ok :: (rows:int,columns:int)->bool #effects(all) {
+    return rows>=FP8_SWIZZLE64B_TILE_ROWS && columns>=FP8_BLOCK &&
+           rows%FP8_SWIZZLE64B_TILE_ROWS==0 && columns%FP8_BLOCK==0;
+}
+
+fp8_swizzle64b_limit_ok :: (rows:int,columns:int)->bool #effects(all) {
+    return (rows/FP8_SWIZZLE64B_TILE_ROWS)<=FP8_SWIZZLE64B_MAX_BLOCKS/(columns/FP8_BLOCK);
+}
+
+fp8_swizzle64b_offset_2d :: (rows:int,columns:int,row:int,col:int)->int #export_c #effects(all) {
+    if !fp8_swizzle64b_shape_ok(rows,columns) {return -1;}
+    if !fp8_swizzle64b_limit_ok(rows,columns) {return -1;}
+    if row<0 || row>=rows || col<0 || col>=columns {return -1;}
+    ctiles:=columns>>6;
+    tile_idx:=(row>>6)*ctiles+(col>>6);
+    in_tile:=fp8_swizzle64b_tile_offset(row&63,col&63);
+    return (tile_idx<<12)+in_tile;
+}
+
+fp8_swizzle64b_pack_2d :: (rows:int,columns:int,row_major:[]const u8,swizzled_out:[]u8,overlap:bool)->Fp8Result #export_c #effects(all) {
+    if !fp8_swizzle64b_shape_ok(rows,columns) {return Fp8Result.{status=Fp8Status.shape};}
+    if !fp8_swizzle64b_limit_ok(rows,columns) {return Fp8Result.{status=Fp8Status.limit};}
+    total:=rows*columns;
+    if row_major.count!=total {return Fp8Result.{status=Fp8Status.storage};}
+    if swizzled_out.count<total {return Fp8Result.{status=Fp8Status.capacity};}
+    if overlap {return Fp8Result.{status=Fp8Status.alias};}
+    for code:row_major {if fp8_nan(code) {return Fp8Result.{status=Fp8Status.code};}}
+    ctiles:=columns>>6;
+    for r:0..<rows {
+        rt:=r>>6;
+        rl:=r&63;
+        xor_mask:=((rl>>1)&3)<<4;
+        row_base:=r*columns;
+        for ct:0..<ctiles {
+            tile_base:=((rt*ctiles+ct)<<12)+(rl<<6);
+            col_base:=ct<<6;
+            for cl:0..<64 {
+                swizzled_out[tile_base+(cl^xor_mask)]=row_major[row_base+col_base+cl];
+            }
+        }
+    }
+    return Fp8Result.{written=total};
+}
+
+fp8_swizzle64b_unpack_2d :: (rows:int,columns:int,swizzled:[]const u8,row_major_out:[]u8,overlap:bool)->Fp8Result #export_c #effects(all) {
+    if !fp8_swizzle64b_shape_ok(rows,columns) {return Fp8Result.{status=Fp8Status.shape};}
+    if !fp8_swizzle64b_limit_ok(rows,columns) {return Fp8Result.{status=Fp8Status.limit};}
+    total:=rows*columns;
+    if swizzled.count!=total {return Fp8Result.{status=Fp8Status.storage};}
+    if row_major_out.count<total {return Fp8Result.{status=Fp8Status.capacity};}
+    if overlap {return Fp8Result.{status=Fp8Status.alias};}
+    for code:swizzled {if fp8_nan(code) {return Fp8Result.{status=Fp8Status.code};}}
+    ctiles:=columns>>6;
+    for r:0..<rows {
+        rt:=r>>6;
+        rl:=r&63;
+        xor_mask:=((rl>>1)&3)<<4;
+        row_base:=r*columns;
+        for ct:0..<ctiles {
+            tile_base:=((rt*ctiles+ct)<<12)+(rl<<6);
+            col_base:=ct<<6;
+            for cl:0..<64 {
+                row_major_out[row_base+col_base+cl]=swizzled[tile_base+(cl^xor_mask)];
+            }
+        }
+    }
+    return Fp8Result.{written=total};
+}
+
+fp8_admit_prescale :: (columns:int,eval_6gram_overlaps:int,pre_scale:[]const f32)->Fp8CalibStatus #export_c #effects(all) {
+    if columns<FP8_BLOCK || columns/FP8_BLOCK>FP8_PRESCALE_MAX_GROUPS || columns%FP8_BLOCK!=0 {
+        return Fp8CalibStatus.shape;
+    }
+    if eval_6gram_overlaps!=0 {return Fp8CalibStatus.contaminated;}
+    if pre_scale.count!=columns {return Fp8CalibStatus.storage;}
+    for s:pre_scale {
+        bits:=f32_bits(s);
+        if bits<FP8_PRESCALE_MIN_BITS || bits>FP8_PRESCALE_MAX_BITS {
+            return Fp8CalibStatus.scale;
+        }
+    }
+    return Fp8CalibStatus.ok;
+}
+
+#test "CU_TENSOR_MAP_SWIZZLE_64B tile & 2D offset oracles, pack/unpack refusals, and ModelOpt pre-scale admission" #steps 100000000 {
+    // Tile-local boundary & XOR bank-group checks (Swizzle<2, 4, 3> matching sm_90a wgmma):
+    #assert fp8_swizzle64b_tile_offset(-1,0)==-1 && fp8_swizzle64b_tile_offset(64,0)==-1;
+    #assert fp8_swizzle64b_tile_offset(0,-1)==-1 && fp8_swizzle64b_tile_offset(0,64)==-1;
+    #assert fp8_swizzle64b_tile_offset(0,0)==0 && fp8_swizzle64b_tile_offset(0,63)==63;
+    #assert fp8_swizzle64b_tile_offset(1,16)==80 && fp8_swizzle64b_tile_offset(2,0)==144 && fp8_swizzle64b_tile_offset(2,16)==128;
+    #assert fp8_swizzle64b_tile_offset(3,16)==192 && fp8_swizzle64b_tile_offset(4,0)==288 && fp8_swizzle64b_tile_offset(6,0)==432;
+    #assert fp8_swizzle64b_tile_offset(8,0)==512 && fp8_swizzle64b_tile_offset(63,63)==4047;
+
+    // 2D shape, limit, and coordinate boundary checks (including exact 64x128 minimal valid shape & negative shapes):
+    #assert fp8_swizzle64b_offset_2d(64,128,0,0)==0 && fp8_swizzle64b_offset_2d(64,128,63,127)==(1<<12)+4047;
+    #assert fp8_swizzle64b_offset_2d(-64,128,0,0)==-1 && fp8_swizzle64b_offset_2d(64,-128,0,0)==-1;
+    #assert fp8_swizzle64b_offset_2d(0,128,0,0)==-1 && fp8_swizzle64b_offset_2d(63,128,0,0)==-1 && fp8_swizzle64b_offset_2d(65,128,0,0)==-1;
+    #assert fp8_swizzle64b_offset_2d(64,64,0,0)==-1 && fp8_swizzle64b_offset_2d(64,127,0,0)==-1 && fp8_swizzle64b_offset_2d(64,192,0,0)==-1;
+    #assert fp8_swizzle64b_offset_2d(8388608,128,8388607,127)==1073741775;
+    #assert fp8_swizzle64b_offset_2d(8388672,128,0,0)==-1;
+    #assert fp8_swizzle64b_offset_2d(4194368,256,0,0)==-1;
+    #assert fp8_swizzle64b_offset_2d(128,256,-1,0)==-1 && fp8_swizzle64b_offset_2d(128,256,128,0)==-1;
+    #assert fp8_swizzle64b_offset_2d(128,256,0,-1)==-1 && fp8_swizzle64b_offset_2d(128,256,0,256)==-1;
+    #assert fp8_swizzle64b_offset_2d(128,256,127,255)==(7<<12)+4047;
+    #assert fp8_swizzle64b_offset_2d(128,256,66,130)==(6<<12)+146;
+
+    // Pack <-> Unpack round-trip on 128x256 (8 tiles of 64x64) + tail preservation + fail-closed refusals:
+    src:[32768]u8;
+    swz:[32769]u8;
+    rt:[32769]u8;
+    for i:0..<32768 {src[i]=cast(u8)((i*37+11)%126)|(ifx (i&1)!=0 then cast(u8)0x80 else cast(u8)0);}
+    swz[32768]=0x5a;rt[32768]=0xa5;
+    rp:=fp8_swizzle64b_pack_2d(128,256,src[..],swz[..],false);
+    #assert rp.status==Fp8Status.ok && rp.written==32768 && swz[32768]==0x5a;
+    for r:0..<128 {
+        for c:[4]int.[0,19,130,255] {
+            off:=fp8_swizzle64b_offset_2d(128,256,r,c);
+            #assert swz[off]==src[r*256+c];
+        }
+    }
+    ru:=fp8_swizzle64b_unpack_2d(128,256,swz[0..<32768],rt[..],false);
+    #assert ru.status==Fp8Status.ok && ru.written==32768 && rt[32768]==0xa5;
+    for i:0..<32768 {#assert rt[i]==src[i];}
+
+    // Exact capacity fit:
+    #assert fp8_swizzle64b_pack_2d(128,256,src[..],swz[0..<32768],false).status==Fp8Status.ok;
+    #assert fp8_swizzle64b_unpack_2d(128,256,swz[0..<32768],rt[0..<32768],false).status==Fp8Status.ok;
+
+    // Refusals leave destination untouched on both pack and unpack:
+    for i:0..<16 {swz[i]=0x33;rt[i]=0x44;}
+    #assert fp8_swizzle64b_pack_2d(-64,128,src[..],swz[..],false).status==Fp8Status.shape;
+    #assert fp8_swizzle64b_pack_2d(64,-128,src[..],swz[..],false).status==Fp8Status.shape;
+    #assert fp8_swizzle64b_pack_2d(63,256,src[..],swz[..],false).status==Fp8Status.shape;
+    #assert fp8_swizzle64b_pack_2d(8388672,128,src[..],swz[..],false).status==Fp8Status.limit;
+    #assert fp8_swizzle64b_pack_2d(8388608,128,src[..],swz[..],false).status==Fp8Status.storage;
+    #assert fp8_swizzle64b_pack_2d(128,256,src[0..<32767],swz[..],false).status==Fp8Status.storage;
+    #assert fp8_swizzle64b_pack_2d(128,256,src[..],swz[0..<32767],false).status==Fp8Status.capacity;
+    #assert fp8_swizzle64b_pack_2d(128,256,src[..],swz[..],true).status==Fp8Status.alias;
+    src[32767]=0x7f;
+    #assert fp8_swizzle64b_pack_2d(128,256,src[..],swz[..],false).status==Fp8Status.code;
+    src[32767]=0xff;
+    #assert fp8_swizzle64b_pack_2d(128,256,src[..],swz[..],false).status==Fp8Status.code;
+    src[32767]=0x00;
+
+    #assert fp8_swizzle64b_unpack_2d(-64,128,swz[0..<32768],rt[..],false).status==Fp8Status.shape;
+    #assert fp8_swizzle64b_unpack_2d(64,-128,swz[0..<32768],rt[..],false).status==Fp8Status.shape;
+    #assert fp8_swizzle64b_unpack_2d(128,192,swz[0..<32768],rt[..],false).status==Fp8Status.shape;
+    #assert fp8_swizzle64b_unpack_2d(8388672,128,swz[0..<32768],rt[..],false).status==Fp8Status.limit;
+    #assert fp8_swizzle64b_unpack_2d(8388608,128,swz[0..<32768],rt[..],false).status==Fp8Status.storage;
+    #assert fp8_swizzle64b_unpack_2d(128,256,swz[0..<32767],rt[..],false).status==Fp8Status.storage;
+    #assert fp8_swizzle64b_unpack_2d(128,256,swz[0..<32768],rt[0..<32767],false).status==Fp8Status.capacity;
+    #assert fp8_swizzle64b_unpack_2d(128,256,swz[0..<32768],rt[..],true).status==Fp8Status.alias;
+    swz[32767]=0x7f;
+    #assert fp8_swizzle64b_unpack_2d(128,256,swz[0..<32768],rt[..],false).status==Fp8Status.code;
+    for i:0..<16 {#assert swz[i]==0x33 && rt[i]==0x44;}
+
+    // ModelOpt per-channel pre-scale admission & 0 eval 6-gram overlap enforcement:
+    nan:=0.0f32/0.0f32;
+    ps:[128]f32;
+    for i:0..<128 {ps[i]=1.0f32;}
+    ps[0]=f32_from_bits(FP8_PRESCALE_MIN_BITS);
+    ps[127]=f32_from_bits(FP8_PRESCALE_MAX_BITS);
+    #assert fp8_admit_prescale(128,0,ps[..])==Fp8CalibStatus.ok;
+    #assert fp8_admit_prescale(0,0,ps[..])==Fp8CalibStatus.shape;
+    #assert fp8_admit_prescale(-128,0,ps[..])==Fp8CalibStatus.shape;
+    #assert fp8_admit_prescale(127,0,ps[..])==Fp8CalibStatus.shape;
+    #assert fp8_admit_prescale(256,0,ps[..])==Fp8CalibStatus.storage;
+    #assert fp8_admit_prescale(65536,0,ps[..])==Fp8CalibStatus.storage;
+    #assert fp8_admit_prescale(65664,0,ps[..])==Fp8CalibStatus.shape;
+    #assert fp8_admit_prescale(128,1,ps[..])==Fp8CalibStatus.contaminated;
+    #assert fp8_admit_prescale(128,-1,ps[..])==Fp8CalibStatus.contaminated;
+    #assert fp8_admit_prescale(128,0,ps[0..<127])==Fp8CalibStatus.storage;
+    ps[10]=f32_from_bits(FP8_PRESCALE_MIN_BITS-1);
+    #assert fp8_admit_prescale(128,0,ps[..])==Fp8CalibStatus.scale;
+    ps[10]=f32_from_bits(FP8_PRESCALE_MAX_BITS+1);
+    #assert fp8_admit_prescale(128,0,ps[..])==Fp8CalibStatus.scale;
+    ps[10]=nan;
+    #assert fp8_admit_prescale(128,0,ps[..])==Fp8CalibStatus.scale;
+    ps[10]=-1.0f32;
+    #assert fp8_admit_prescale(128,0,ps[..])==Fp8CalibStatus.scale;
+}
+
+#forall "fp8_swizzle64b_tile_offset is a bank-conflict-free bijection and self-inverse across all 64x64 cells" r:0..<64 #steps 50000000 {
+    seen:[64]u8;
+    for c:0..<64 {
+        off:=fp8_swizzle64b_tile_offset(r,c);
+        #assert off>=r*64 && off<(r+1)*64;
+        sw_c:=off-r*64;
+        #assert seen[sw_c]==0;
+        seen[sw_c]=1;
+        // Applying swizzle twice in the column recovers c:
+        re_off:=fp8_swizzle64b_tile_offset(r,sw_c);
+        #assert re_off-r*64==c;
+    }
+    // Every 4-row pair group across 8 rows hits all 4 16B shared-memory bank groups in every column chunk:
+    if (r&7)==0 {
+        for c4:0..<4 {
+            banks:u32=0;
+            for g:0..<4 {
+                off_g:=fp8_swizzle64b_tile_offset(r+g*2,c4*16);
+                bank_g:=((off_g&63)>>4)&3;
+                banks|=(cast(u32)1<<cast(u32)bank_g);
+            }
+            #assert banks==15;
+        }
+    }
+}
