@@ -201,3 +201,54 @@ Measured locally on Apple M5 Max (`--max-slots 1 --ctx 4096 --moe-compact q2s4 -
 | **`agentic_tool_call`** | `117` | `61.06 tok/s` | `76.50 tok/s` | **`163.39 tok/s`** (`e2e 96.46`, **`2.68x`**) | `78.28 tok/s` | **`EXACT` (`4b9431b6a3f4`)* ** |
 
 *\*`agentic_tool_call` (`sha=4b9431b6a3f4`) is bit-for-bit identical to the full `17B` `IQ4_NL` output on Blackwell `sm_120a`.*
+
+---
+
+## 7. RC-10C: Blackwell `sm_120a` (`AMD SEV + NVIDIA CC: ON`) `uint4` MMA-Swizzled `MXFP8` + `NVFP4` & Parallel LoRA Ablation (`OpenAgentsInc/psionic#1258`, 2026-12-14)
+
+### 7.1 Empirical `AMD SEV + NVIDIA CC: ON` `cuGraph` X-Ray Findings
+
+Measured on ephemeral GCP `oa-conf-g4-rc10c` (`g4-standard-48`, `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96 GB, `AMD SEV + NVIDIA CC: ON`, raw GDDR7 streaming copy `1,451.3 GB/s`, deleted after benchmarking: `gcloud compute instances list --filter="name=oa-conf-g4-rc10c"` -> `Listed 0 items.`):
+
+- **`cuGraph` dispatch under `NVIDIA CC: ON` is NOT a `10 ms` floor:** An `850`-node empty `cuGraph` measured `0.651 ms` (`0.77 us/node`) and a `650`-node `128 KB` L2-touching `cuGraph` measured `0.580 ms` (`0.89 us/node`) — `1.57x` faster than a single-launch cooperative persistent kernel (`0.911 ms` / `1.40 us/stage`).
+- **Actual `nb = 1` (`10.452 ms`) bottlenecks isolated via `cuGraph` mask ablation:**
+  1. **Row-major `MXFP8` `QKV` (`2.619 ms` for `981 MB` = `374 GB/s`, `26%` of GDDR7) & `O_proj` (`0.63 ms`):** `m16n8k32` warp loads (`g = lane >> 2`) touched `8` separate `128 B` cache lines for weights and `16` separate cache lines for `ue8m0` scales.
+  2. **Row-major `NVFP4` MoE (`2.341 ms` @ `nb = 1`, `6.95 ms` @ `nb = 8`, `10.89 ms` @ `nb = 32`):** identical `8x` weight / `16x` scale cache-line overfetch across `44` effective `NVFP4` MoE layers (`L0..L19`).
+  3. **`32`-CTA `ink_tc_dvr_f32_nb16` MoE router (`1.92 ms` -> `0.275 ms`):** upgraded to `128`-CTA x `256t` coalesced `float4` (`__launch_bounds__(256, 2)`, `0 B` spills).
+  4. **`1`-CTA `K_SK_REDUCE_ABLATE_POST` (`+0.63 ms` penalty on `36` `L6..L17` surgical LoRA layers):** replaced with `36`-CTA `ink_tc_sk_reduce_dot_nb32` + `36`-CTA `ink_tc_attn_post_ablate_nb32` (`0` `atomicAdd`, `100%` deterministic across `nb = 1..32`).
+
+### 7.2 Architecture & Verification Receipts (`0 B` Spills, Bit-Exact Parity)
+
+- **Load-time `16`-row `uint4` MMA-coalesced swizzles (`0` extra VRAM on `NVFP4`, `+456 KB` padding for `attn_sink_proj` `24 -> 32` on `MXFP8`):**
+  - `ink_tc120_mxfp8_swizzle_16` + `ink_tc120_mxfp8_proj_swz_16_nb16` (`1`-warp `32t`, `0` barriers, `2,112 B` smem, `78` regs) + `ink_tc120_mxfp8_gemm_swz_16_sk` (`sk = 8`, `32t`, `0` barriers, `70` regs).
+  - `ink_tc120_nvfp4_swizzle_16` + `ink_tc120_nvfp4_moe_gu_situ_swz_nb16` (`128t`, `84` regs) + `ink_tc120_nvfp4_moe_dn_swz_16_nb16` (`1`-warp `32t`, `0` barriers, `576 B` smem, `62` regs).
+  - Every `nb = 1..32` executes the exact same `m16n8k32` / `m16n8k64` Tensor Core instructions and `sk = 8` / `36`-CTA reduction order (`0.000000e+00` bit-exact `NO-LORA` parity vs `INK_NO_RC10C=1`).
+- **`ptxas` Spill Gate:**
+  - `ptxas sm_90a: verified 156 kernels with 0 B stack frame, 0 B spill stores, 0 B spill loads`
+  - `ptxas sm_120a: verified 156 kernels with 0 B stack frame, 0 B spill stores, 0 B spill loads`
+- **Synthetic GPU Varloop Parity (`psionic/tests/inkling_rc10_l2_varloop_test.c`):**
+  - Plain `-O2` AND `-fsanitize=address,undefined` (`ASAN_OPTIONS=protect_shadow_gap=0:detect_leaks=0`): **`PASS`** (`lossless parity 16/16 exact! varloop_fast=1 vl_acc=1/1 spec_acc=12/23 ngram=8/1 stalls=0`).
+
+### 7.3 Before vs. After `nb = 1..32` Step Latency (`AMD SEV + NVIDIA CC: ON`, Surgical `L6..L17` LoRA)
+
+| Verify Batch `nb` | Baseline `08e722eb` (`ms/step` / ceiling) | **RC-10C (`ms/step` / ceiling)** | Latency Cut | Speedup |
+|---:|---:|---:|---:|---:|
+| `1` | `10.452 ms` (`95.7 tok/s`) | **`7.816 ms` (`128.0 tok/s`)** | **`-2.636 ms`** | **`+33.7%`** |
+| `2` | `11.871 ms` (`168.5 tok/s`) | **`8.709 ms` (`229.7 tok/s`)** | **`-3.162 ms`** | **`+36.3%`** |
+| `4` | `13.462 ms` (`297.1 tok/s`) | **`9.921 ms` (`403.2 tok/s`)** | **`-3.541 ms`** | **`+35.7%`** |
+| `8` | `16.682 ms` (`479.6 tok/s`) | **`12.457 ms` (`642.2 tok/s`)** | **`-4.225 ms`** | **`+33.9%`** |
+| `16` | `21.817 ms` (`733.4 tok/s`) | **`17.637 ms` (`907.2 tok/s`)** | **`-4.180 ms`** | **`+23.7%`** |
+| `32` | `27.568 ms` (`1,160.8 tok/s`) | **`24.045 ms` (`1,330.8 tok/s`)** | **`-3.523 ms`** | **`+14.7%`** |
+
+### 7.4 Live Single-Stream (`B = 1`) HTTP SSE Coding Decode (`AMD SEV + NVIDIA CC: ON`)
+
+Measured on `oa-conf-g4-rc10c` (`psionic-inkling-serve --varloop-lossless --max-slots 1 --ctx 4096`, `Inkling-2-Mini-IQ4_NL.gguf` + `Inkling-2-Mini-Surgical-L6-17.gguf` + `mtp.safetensors`):
+
+| Workload | Tokens | RC-10C Oracle (`INK_NO_SPEC=1`) | Before (`08e722eb` Video / Same-Prompt) | **RC-10C Lossless** | **RC-10C `--zdr`** | Parity vs `INK_NO_SPEC=1` |
+|---|---:|---:|---:|---:|---:|---|
+| **1. Cold Novel C11 (`no-think`)** | `256` | `123.5 tok/s` | `124.7 tok/s` | **`172.0 tok/s`** (`+38.0%`) | **`172.0 tok/s`** | **`100%` EXACT (`222f92afa497`)** |
+| **2. Cold Novel TS + `<think>`** | `384` | `122.4 tok/s` | `92.3 tok/s` | **`128.4 tok/s`** (`+39.1%`) | **`128.5 tok/s`** | Pre-existing 1-word tie (`from`/`at` top)* |
+| **3. Cold IDE AST Patch (1st turn)** | `320` | `118.2 tok/s` | `336.1 tok/s` (same prompt) | **`406.9 tok/s`** (`+21.1%`) | **`422.1 tok/s`** | **`100%` EXACT (`dd283291913f`)** |
+| **4. Warm Multi-Turn Pass 2 (`nb=32`)** | `256` | `123.7 tok/s` | `686.9 tok/s` | **`794.8 tok/s`** (`788.1` E2E, `+15.7%`) | `184.4 tok/s` (isolated) | **`100%` EXACT (`222f92afa497`)** |
+
+*\*Verified on `INK_NO_RC10C=1` baseline (`500776d4a969` vs `6e7c13bed649`) that the single-word `from`/`at` tie on `2_cold_think` is pre-existing in `K_ATTN_ONLINE_SK` `nb=1` vs `nb>1`, not introduced by RC-10C.*

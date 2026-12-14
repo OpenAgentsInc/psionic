@@ -1811,18 +1811,16 @@ static __device__ __forceinline__ void ink_tc_mma_bf16_16x8x16(
 #endif
 }
 
-extern "C" __global__ __launch_bounds__(128, 4) void ink_tc_dvr_f32_nb16(
+extern "C" __global__ __launch_bounds__(256, 2) void ink_tc_dvr_f32_nb16(
     int64_t coax_items, int64_t l_rows, int64_t l_cols, int64_t l_nb, int64_t l_add,
     coax_v_f32 l_w, coax_v_f32 l_x, coax_v_f32 l_out) {
   int64_t item = (int64_t)blockIdx.x;
   if (item >= coax_items || l_rows <= 0 || l_cols <= 0 || l_nb <= 0 || l_nb > 32) return;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  __align__(16) __shared__ float sm_x[16][132];
+  __shared__ float sm_red[8][16];
   int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  int64_t rg_rows = (l_rows + 3) >> 2;
-  int64_t t_tile = item / rg_rows;
-  int64_t r_grp = item % rg_rows;
-  int64_t r = r_grp * 4 + warp;
+  int64_t t_tile = item / l_rows;
+  int64_t r = item % l_rows;
   int64_t t0 = t_tile * 16;
   int n_nb = (int)((l_nb - t0 > 16) ? 16 : (l_nb - t0));
   if (n_nb <= 0) return;
@@ -1830,55 +1828,57 @@ extern "C" __global__ __launch_bounds__(128, 4) void ink_tc_dvr_f32_nb16(
 #if INK_SM120A_ENABLED
   ink_sm120_pdl_wait();
 #endif
-  int64_t rb = r * l_cols;
-  for (int64_t tile0 = 0; tile0 < l_cols; tile0 += 128) {
-    int tot = n_nb * 128;
-    for (int idx = tid; idx < tot; idx += 128) {
-      int t = idx >> 7, ki = idx & 127;
-      int64_t gi = tile0 + ki;
-      sm_x[t][ki] = (gi < l_cols) ? __ldg(&l_x.data[(t0 + (int64_t)t) * l_cols + gi]) : 0.0f;
-    }
-    __syncthreads();
-    if (r < l_rows) {
-      int ki0 = lane * 4;
-      int64_t gi0 = tile0 + ki0;
-      float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f;
-      const float *wp = l_w.data + rb + gi0;
-      if (gi0 + 3 < l_cols && (((uintptr_t)wp) & 15u) == 0u) {
-        float4 wv = __ldg((const float4 *)wp);
-        w0 = wv.x; w1 = wv.y; w2 = wv.z; w3 = wv.w;
-      } else {
-        if (gi0 + 0 < l_cols) w0 = __ldg(wp + 0);
-        if (gi0 + 1 < l_cols) w1 = __ldg(wp + 1);
-        if (gi0 + 2 < l_cols) w2 = __ldg(wp + 2);
-        if (gi0 + 3 < l_cols) w3 = __ldg(wp + 3);
-      }
+  const float *wp_row = l_w.data + r * l_cols;
+  int aligned4 = (((l_cols & 3) == 0) && ((((uintptr_t)wp_row) & 15u) == 0u) && ((((uintptr_t)l_x.data) & 15u) == 0u)) ? 1 : 0;
+  for (int64_t gi0 = (int64_t)tid * 4; gi0 < l_cols; gi0 += 1024) {
+    float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f;
+    if (aligned4 && gi0 + 3 < l_cols) {
+      float4 wv = __ldg((const float4 *)(wp_row + gi0));
+      w0 = wv.x; w1 = wv.y; w2 = wv.z; w3 = wv.w;
       #pragma unroll
       for (int t = 0; t < 16; t++) {
         if (t < n_nb) {
-          float4 xv = *(const float4 *)&sm_x[t][ki0];
+          float4 xv = __ldg((const float4 *)(l_x.data + (t0 + (int64_t)t) * l_cols + gi0));
           acc[t] += __fmaf_rn(w0, xv.x, w1 * xv.y) + __fmaf_rn(w2, xv.z, w3 * xv.w);
         }
       }
-    }
-    __syncthreads();
-  }
-  if (r < l_rows) {
-    #pragma unroll
-    for (int t = 0; t < 16; t++) {
-      if (t < n_nb) {
-        float v = acc[t];
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
-        if (lane == 0) {
-          int64_t oi = (t0 + (int64_t)t) * l_rows + r;
-          l_out.data[oi] = (l_add != 0) ? (l_out.data[oi] + v) : v;
+    } else {
+      if (gi0 + 0 < l_cols) w0 = __ldg(wp_row + gi0 + 0);
+      if (gi0 + 1 < l_cols) w1 = __ldg(wp_row + gi0 + 1);
+      if (gi0 + 2 < l_cols) w2 = __ldg(wp_row + gi0 + 2);
+      if (gi0 + 3 < l_cols) w3 = __ldg(wp_row + gi0 + 3);
+      #pragma unroll
+      for (int t = 0; t < 16; t++) {
+        if (t < n_nb) {
+          const float *xp = l_x.data + (t0 + (int64_t)t) * l_cols + gi0;
+          float s = 0.0f;
+          if (gi0 + 0 < l_cols) s = __fmaf_rn(w0, __ldg(xp + 0), s);
+          if (gi0 + 1 < l_cols) s = __fmaf_rn(w1, __ldg(xp + 1), s);
+          if (gi0 + 2 < l_cols) s = __fmaf_rn(w2, __ldg(xp + 2), s);
+          if (gi0 + 3 < l_cols) s = __fmaf_rn(w3, __ldg(xp + 3), s);
+          acc[t] += s;
         }
       }
     }
+  }
+  #pragma unroll
+  for (int t = 0; t < 16; t++) {
+    if (t < n_nb) {
+      float v = acc[t];
+      v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+      v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+      v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+      v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+      v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+      if (lane == 0) sm_red[warp][t] = v;
+    }
+  }
+  __syncthreads();
+  if (tid < n_nb) {
+    float v = ((sm_red[0][tid] + sm_red[1][tid]) + (sm_red[2][tid] + sm_red[3][tid])) +
+              ((sm_red[4][tid] + sm_red[5][tid]) + (sm_red[6][tid] + sm_red[7][tid]));
+    int64_t oi = (t0 + (int64_t)tid) * l_rows + r;
+    l_out.data[oi] = (l_add != 0) ? (l_out.data[oi] + v) : v;
   }
 #if INK_SM120A_ENABLED
   ink_sm120_pdl_launch();
@@ -2339,7 +2339,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void ink_tc_ctrl_gate_nb16_bf16(
 #endif
 }
 
-extern "C" __global__ __launch_bounds__(256, 4) void ink_tc_attn_post_nb16(
+extern "C" __global__ __launch_bounds__(64, 8) void ink_tc_attn_post_nb16(
     int64_t coax_items, int64_t l_d, int64_t l_nb, int64_t l_sk,
     int64_t l_block_start, int64_t l_log_raw,
     coax_v_f32 l_src, coax_v_f32 l_w, coax_v_f32 l_hist,
@@ -2350,7 +2350,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void ink_tc_attn_post_nb16(
 #if INK_SM120A_ENABLED
   ink_sm120_pdl_wait();
 #endif
-  int64_t c = item * 256 + (int64_t)threadIdx.x;
+  int64_t c = item * 64 + (int64_t)threadIdx.x;
   if (c < l_d) {
     float x0 = l_hist.data[c * 3 + 0], x1 = l_hist.data[c * 3 + 1], x2 = l_hist.data[c * 3 + 2];
     float w0 = l_w.data[c * 4 + 0], w1 = l_w.data[c * 4 + 1], w2 = l_w.data[c * 4 + 2], w3 = l_w.data[c * 4 + 3];
@@ -2388,7 +2388,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void ink_tc_attn_post_nb16(
 #endif
 }
 
-extern "C" __global__ __launch_bounds__(256, 4) void ink_tc_moe_reduce_post_nb16(
+extern "C" __global__ __launch_bounds__(64, 8) void ink_tc_moe_reduce_post_nb16(
     int64_t coax_items, int64_t l_d, int64_t l_nb, int64_t l_nu, int64_t l_log_raw,
     coax_v_f32 l_down_out, coax_v_f32 l_w, coax_v_f32 l_hist,
     coax_v_f32 l_bak, coax_v_f32 l_raw_log, coax_v_f32 l_cur) {
@@ -2398,7 +2398,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void ink_tc_moe_reduce_post_nb16
 #if INK_SM120A_ENABLED
   ink_sm120_pdl_wait();
 #endif
-  int64_t c = item * 256 + (int64_t)threadIdx.x;
+  int64_t c = item * 64 + (int64_t)threadIdx.x;
   if (c < l_d) {
     float x0 = l_hist.data[c * 3 + 0], x1 = l_hist.data[c * 3 + 1], x2 = l_hist.data[c * 3 + 2];
     if (l_log_raw != 0) {
@@ -5132,6 +5132,931 @@ extern "C" __global__ __launch_bounds__(256, 4) void ink_tc_conv_rewind_all_32(
   }
 #else
   (void)l_got; (void)l_log_cap; (void)l_bak; (void)l_raw_log; (void)l_conv_all;
+#endif
+}
+
+// ============================================================================
+// RC-10C (psionic#1258): High-Occupancy sm_120a Half-Tile & 1-Warp Kernels
+//   1. ink_tc120_nvfp4_moe_gu_situ_32_nb16 : 32-pair (64-row) MoE GU+SiTU+NVFP4 (2x CTAs, 1/2 regs, 0 syncthreads in epilogue)
+//   2. ink_tc120_nvfp4_moe_dn_32_nb16      : 32-row (2-warp, 64t) NVFP4 MoE Down (2x CTAs)
+//   3. ink_tc120_mxfp8_proj_32_nb16        : 32-row (2-warp, 64t) MXFP8 QKV multi-proj (row-major fallback)
+//   4. ink_tc120_mxfp8_swizzle_16          : Load-time 16-row MMA-coalesced uint4 MXFP8 weight + scale swizzle
+//   5. ink_tc120_mxfp8_proj_swz_16_nb16    : 16-row (1-warp, 32t) uint4-coalesced MMA MXFP8 QKV multi-proj (nb = 1..128+)
+//   6. ink_tc120_mxfp8_gemm_swz_16_sk      : 16-row (1-warp, 32t) uint4-coalesced MMA MXFP8 split-K O_proj (nb = 1..128+)
+//   7. ink_tc_sk_reduce_dot_nb32           : 36-CTA parallel split-K reduce + partial ablate dot (nb = 1..32)
+//   8. ink_tc_attn_post_ablate_nb32        : 36-CTA parallel ablate_attn + post_conv + residual (nb = 1..32)
+//   9. ink_tc120_nvfp4_swizzle_16          : Load-time 16-row MMA-coalesced uint4 NVFP4 expert weight + scale swizzle
+//  10. ink_tc120_nvfp4_moe_gu_situ_swz_nb16: 32-pair (128t) uint4-coalesced NVFP4 MoE GU+SiTU+NVFP4-pack
+//  11. ink_tc120_nvfp4_moe_dn_swz_16_nb16  : 16-row (1-warp, 32t) uint4-coalesced NVFP4 MoE Down (0 syncthreads)
+// ============================================================================
+
+extern "C" __global__ __launch_bounds__(128, 4) void ink_tc120_nvfp4_moe_gu_situ_32_nb16(
+    int64_t coax_items, int64_t l_n_ff, int64_t l_cols,
+    float l_eff_scale, float l_beta, float l_lb, float l_gscale,
+    int64_t l_exp_nv_words, int64_t l_exp_sc_words,
+    coax_v_u32 l_w_nv, coax_v_u32 l_w_sc, coax_v_u32 l_x_nv, coax_v_u32 l_x_sc,
+    coax_v_u32 l_task_slot, coax_v_u32 l_task_base, coax_v_u32 l_task_cnt,
+    coax_v_u32 l_sorted_tok, coax_v_u32 l_sorted_pair, coax_v_f32 l_wts,
+    coax_v_u32 l_out_nv, coax_v_u32 l_out_sc) {
+  int64_t item = (int64_t)blockIdx.x;
+  int64_t rows = 2 * l_n_ff;
+  if (item >= coax_items || l_n_ff <= 0 || (l_n_ff & 63) != 0 || (l_cols & 63) != 0) return;
+#if INK_SM120A_ENABLED
+  int64_t n_k32_ff = l_n_ff >> 5;
+  int64_t t_idx = item / n_k32_ff, k32_ff = item % n_k32_ff;
+  int cnt = (int)__ldg(&l_task_cnt.data[t_idx]);
+  if (cnt <= 0) return;
+  if (cnt > 16) cnt = 16;
+  int64_t slot = (int64_t)__ldg(&l_task_slot.data[t_idx]);
+  int64_t tbase = (int64_t)__ldg(&l_task_base.data[t_idx]);
+  int64_t n_k64 = l_cols >> 6, qwords = l_cols >> 3;
+  int64_t r_base = k32_ff * 64;
+
+  int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, lt = lane & 3;
+  __shared__ int64_t sm_tok[16];
+  __shared__ union {
+    struct {
+      uint32_t sm_x[8 * 16 * 8];
+      uint32_t sm_xs[8 * 16];
+    } gemm;
+    float sm_gu[16][64];
+  } sm;
+
+  if (tid < 16) sm_tok[tid] = (tid < cnt) ? (int64_t)__ldg(&l_sorted_tok.data[tbase + tid]) : -1;
+  __syncthreads();
+
+  float acc0[4] = {0,0,0,0}, acc1[4] = {0,0,0,0};
+  int has1 = (cnt > 8) ? 1 : 0;
+  int64_t ar0 = r_base + warp * 16 + g, ar1 = ar0 + 8, ars = ar0 + ((lt & 1) << 3);
+  const uint32_t * __restrict__ wp = l_w_nv.data + slot * l_exp_nv_words;
+  const uint32_t * __restrict__ wsp = l_w_sc.data + slot * l_exp_sc_words;
+
+  ink_sm120_pdl_wait();
+  for (int64_t kt = 0; kt < n_k64; kt += 8) {
+    int n_kb = (int)((n_k64 - kt < 8) ? (n_k64 - kt) : 8);
+    int step_w = has1 ? 128 : 64;
+    int tot_x = n_kb * step_w;
+    for (int idx = tid; idx < tot_x; idx += 128) {
+      int kl = idx / step_w, rem = idx % step_w;
+      int c = rem >> 3, w = rem & 7;
+      int64_t tk = sm_tok[c];
+      sm.gemm.sm_x[kl * 128 + c * 8 + w] = (tk >= 0) ? __ldg(&l_x_nv.data[tk * qwords + (kt + kl) * 8 + w]) : 0u;
+    }
+    int tot_s = n_kb * 16;
+    if (tid < tot_s) {
+      int kl = tid >> 4, c = tid & 15;
+      int64_t tk = sm_tok[c];
+      sm.gemm.sm_xs[kl * 16 + c] = (tk >= 0) ? __ldg(&l_x_sc.data[tk * n_k64 + kt + kl]) : 0u;
+    }
+    __syncthreads();
+    #pragma unroll 4
+    for (int kl = 0; kl < n_kb; kl++) {
+      int64_t k64 = kt + kl;
+      uint32_t a0 = 0u, a2 = 0u, a1 = 0u, a3 = 0u;
+      if (ar0 < rows) { a0 = __ldg(&wp[ar0 * qwords + k64 * 8 + lt]); a2 = __ldg(&wp[ar0 * qwords + k64 * 8 + 4 + lt]); }
+      if (ar1 < rows) { a1 = __ldg(&wp[ar1 * qwords + k64 * 8 + lt]); a3 = __ldg(&wp[ar1 * qwords + k64 * 8 + 4 + lt]); }
+      uint32_t sfa = (ars < rows) ? __ldg(&wsp[ars * n_k64 + k64]) : 0u;
+      ink_sm120_mma_nvfp4(acc0, a0, a1, a2, a3,
+                          sm.gemm.sm_x[kl * 128 + g * 8 + lt], sm.gemm.sm_x[kl * 128 + g * 8 + 4 + lt],
+                          sfa, sm.gemm.sm_xs[kl * 16 + g]);
+      if (has1) {
+        ink_sm120_mma_nvfp4(acc1, a0, a1, a2, a3,
+                            sm.gemm.sm_x[kl * 128 + (8 + g) * 8 + lt], sm.gemm.sm_x[kl * 128 + (8 + g) * 8 + 4 + lt],
+                            sfa, sm.gemm.sm_xs[kl * 16 + 8 + g]);
+      }
+    }
+    __syncthreads();
+  }
+  int c0 = lt * 2, c1 = c0 + 1;
+  int rl0 = warp * 16 + g, rl1 = rl0 + 8;
+  if (c0 < cnt) { sm.sm_gu[c0][rl0] = acc0[0] * l_eff_scale; sm.sm_gu[c0][rl1] = acc0[2] * l_eff_scale; }
+  if (c1 < cnt) { sm.sm_gu[c1][rl0] = acc0[1] * l_eff_scale; sm.sm_gu[c1][rl1] = acc0[3] * l_eff_scale; }
+  if (has1) {
+    int c2 = 8 + c0, c3 = c2 + 1;
+    if (c2 < cnt) { sm.sm_gu[c2][rl0] = acc1[0] * l_eff_scale; sm.sm_gu[c2][rl1] = acc1[2] * l_eff_scale; }
+    if (c3 < cnt) { sm.sm_gu[c3][rl0] = acc1[1] * l_eff_scale; sm.sm_gu[c3][rl1] = acc1[3] * l_eff_scale; }
+  }
+  __syncthreads();
+
+  float gs = (l_gscale > 0.0f) ? l_gscale : 1.0f;
+  uint16_t *sc16 = (uint16_t *)l_out_sc.data;
+  for (int cb = 0; cb < cnt; cb += 4) {
+    int c = cb + warp;
+    if (c < cnt) {
+      int64_t ent = tbase + c;
+      float ew = __ldg(&l_wts.data[__ldg(&l_sorted_pair.data[ent])]);
+      float gv = sm.sm_gu[c][lane * 2 + 0];
+      float uv = sm.sm_gu[c][lane * 2 + 1];
+      float sig = (gv >= 0.0f) ? (1.0f / (1.0f + expf(-gv))) : (expf(gv) / (1.0f + expf(gv)));
+      float act = l_beta * tanhf(gv / l_beta) * sig;
+      float up  = (l_lb > 0.0f) ? (l_lb * tanhf(uv / l_lb)) : uv;
+      float yv  = act * up * ew;
+      float amax = fabsf(yv);
+      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 8));
+      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+      uint32_t sb = ink_sm120_f32_to_ue4m3(amax / (6.0f * gs));
+      float sc = ink_sm120_ue4m3_to_f32(sb) * gs;
+      float vs = (sc > 0.0f) ? (yv / sc) : 0.0f;
+      float vs_hi = __shfl_down_sync(0xFFFFFFFFu, vs, 1);
+      uint32_t e2 = ink_sm120_cvt_f32x2_e2m1x2(vs, vs_hi);
+      uint32_t e4 = e2 | (__shfl_down_sync(0xFFFFFFFFu, e2, 2) << 8);
+      uint32_t e8 = e4 | (__shfl_down_sync(0xFFFFFFFFu, e4, 4) << 16);
+      int64_t sub32 = ent * n_k32_ff + k32_ff;
+      if ((lane & 7) == 0) l_out_nv.data[sub32 * 4 + (lane >> 3)] = e8;
+      uint32_t sb_hi = __shfl_down_sync(0xFFFFFFFFu, sb, 16);
+      if (lane == 0) sc16[sub32] = (uint16_t)((sb & 0xFFu) | ((sb_hi & 0xFFu) << 8));
+    }
+  }
+  ink_sm120_pdl_launch();
+#else
+  (void)l_eff_scale; (void)l_beta; (void)l_lb; (void)l_gscale;
+  (void)l_exp_nv_words; (void)l_exp_sc_words;
+  (void)l_w_nv; (void)l_w_sc; (void)l_x_nv; (void)l_x_sc;
+  (void)l_task_slot; (void)l_task_base; (void)l_task_cnt;
+  (void)l_sorted_tok; (void)l_sorted_pair; (void)l_wts;
+  (void)l_out_nv; (void)l_out_sc;
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(64, 8) void ink_tc120_nvfp4_moe_dn_32_nb16(
+    int64_t coax_items, int64_t l_rows, int64_t l_cols, float l_eff_scale,
+    int64_t l_exp_nv_words, int64_t l_exp_sc_words,
+    coax_v_u32 l_w_nv, coax_v_u32 l_w_sc, coax_v_u32 l_h_nv, coax_v_u32 l_h_sc,
+    coax_v_u32 l_task_slot, coax_v_u32 l_task_base, coax_v_u32 l_task_cnt,
+    coax_v_u32 l_sorted_pair, coax_v_f32 l_out) {
+  int64_t item = (int64_t)blockIdx.x;
+  if (item >= coax_items || l_rows <= 0 || (l_cols & 63) != 0) return;
+#if INK_SM120A_ENABLED
+  int64_t rtiles = (l_rows + 31) >> 5;
+  int64_t t_idx = item / rtiles, r0 = (item % rtiles) * 32;
+  int cnt = (int)__ldg(&l_task_cnt.data[t_idx]);
+  if (cnt <= 0) return;
+  if (cnt > 16) cnt = 16;
+  int64_t slot = (int64_t)__ldg(&l_task_slot.data[t_idx]);
+  int64_t tbase = (int64_t)__ldg(&l_task_base.data[t_idx]);
+  int64_t n_k64 = l_cols >> 6, qwords = l_cols >> 3;
+  int64_t w_off = slot * l_exp_nv_words, s_off = slot * l_exp_sc_words;
+
+  int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, lt = lane & 3;
+  __shared__ uint32_t sm_h[8 * 16 * 8];
+  __shared__ uint32_t sm_hs[8 * 16];
+  float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  int has1 = (cnt > 8) ? 1 : 0;
+  int64_t gr0 = r0 + warp * 16 + g, gr1 = gr0 + 8, grs = r0 + warp * 16 + g + ((lt & 1) << 3);
+  const uint32_t * __restrict__ wp = l_w_nv.data + w_off;
+  const uint32_t * __restrict__ wsp = l_w_sc.data + s_off;
+
+  ink_sm120_pdl_wait();
+  for (int64_t kt = 0; kt < n_k64; kt += 8) {
+    int n_kb = (int)((n_k64 - kt < 8) ? (n_k64 - kt) : 8);
+    int step_w = has1 ? 128 : 64;
+    int tot_h = n_kb * step_w;
+    for (int idx = tid; idx < tot_h; idx += 64) {
+      int kl = idx / step_w, rem = idx % step_w;
+      int c = rem >> 3, w = rem & 7;
+      sm_h[kl * 128 + c * 8 + w] = (c < cnt) ? __ldg(&l_h_nv.data[(tbase + c) * qwords + (kt + kl) * 8 + w]) : 0u;
+    }
+    int tot_s = n_kb * 16;
+    for (int idx = tid; idx < tot_s; idx += 64) {
+      int kl = idx >> 4, c = idx & 15;
+      sm_hs[kl * 16 + c] = (c < cnt) ? __ldg(&l_h_sc.data[(tbase + c) * n_k64 + kt + kl]) : 0u;
+    }
+    __syncthreads();
+    #pragma unroll 4
+    for (int kl = 0; kl < n_kb; kl++) {
+      int64_t k64 = kt + kl;
+      uint32_t a0 = 0u, a2 = 0u, a1 = 0u, a3 = 0u;
+      if (gr0 < l_rows) { a0 = __ldg(&wp[gr0 * qwords + k64 * 8 + lt]); a2 = __ldg(&wp[gr0 * qwords + k64 * 8 + 4 + lt]); }
+      if (gr1 < l_rows) { a1 = __ldg(&wp[gr1 * qwords + k64 * 8 + lt]); a3 = __ldg(&wp[gr1 * qwords + k64 * 8 + 4 + lt]); }
+      uint32_t sfa = (grs < l_rows) ? __ldg(&wsp[grs * n_k64 + k64]) : 0u;
+      ink_sm120_mma_nvfp4(acc0, a0, a1, a2, a3,
+                          sm_h[kl * 128 + g * 8 + lt], sm_h[kl * 128 + g * 8 + 4 + lt],
+                          sfa, sm_hs[kl * 16 + g]);
+      if (has1) {
+        ink_sm120_mma_nvfp4(acc1, a0, a1, a2, a3,
+                            sm_h[kl * 128 + (8 + g) * 8 + lt], sm_h[kl * 128 + (8 + g) * 8 + 4 + lt],
+                            sfa, sm_hs[kl * 16 + 8 + g]);
+      }
+    }
+    __syncthreads();
+  }
+  int c0 = lt * 2, c1 = c0 + 1;
+  if (gr0 < l_rows && c0 < cnt) l_out.data[(int64_t)__ldg(&l_sorted_pair.data[tbase + c0]) * l_rows + gr0] = acc0[0] * l_eff_scale;
+  if (gr0 < l_rows && c1 < cnt) l_out.data[(int64_t)__ldg(&l_sorted_pair.data[tbase + c1]) * l_rows + gr0] = acc0[1] * l_eff_scale;
+  if (gr1 < l_rows && c0 < cnt) l_out.data[(int64_t)__ldg(&l_sorted_pair.data[tbase + c0]) * l_rows + gr1] = acc0[2] * l_eff_scale;
+  if (gr1 < l_rows && c1 < cnt) l_out.data[(int64_t)__ldg(&l_sorted_pair.data[tbase + c1]) * l_rows + gr1] = acc0[3] * l_eff_scale;
+  if (has1) {
+    int c2 = 8 + c0, c3 = c2 + 1;
+    if (gr0 < l_rows && c2 < cnt) l_out.data[(int64_t)__ldg(&l_sorted_pair.data[tbase + c2]) * l_rows + gr0] = acc1[0] * l_eff_scale;
+    if (gr0 < l_rows && c3 < cnt) l_out.data[(int64_t)__ldg(&l_sorted_pair.data[tbase + c3]) * l_rows + gr0] = acc1[1] * l_eff_scale;
+    if (gr1 < l_rows && c2 < cnt) l_out.data[(int64_t)__ldg(&l_sorted_pair.data[tbase + c2]) * l_rows + gr1] = acc1[2] * l_eff_scale;
+    if (gr1 < l_rows && c3 < cnt) l_out.data[(int64_t)__ldg(&l_sorted_pair.data[tbase + c3]) * l_rows + gr1] = acc1[3] * l_eff_scale;
+  }
+  ink_sm120_pdl_launch();
+#else
+  (void)l_eff_scale; (void)l_exp_nv_words; (void)l_exp_sc_words;
+  (void)l_w_nv; (void)l_w_sc; (void)l_h_nv; (void)l_h_sc;
+  (void)l_task_slot; (void)l_task_base; (void)l_task_cnt; (void)l_sorted_pair; (void)l_out;
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(64, 8) void ink_tc120_mxfp8_proj_32_nb16(
+    int64_t coax_items, int64_t l_n_mats, int64_t l_rtiles_total, int64_t l_rows_all,
+    int64_t l_cols, int64_t l_tokens, int64_t l_stack_mx, int64_t l_stack_sc,
+    coax_v_u32 l_desc, coax_v_u32 l_w_words, coax_v_u32 l_x_mx, coax_v_u32 l_x_sc, coax_v_f32 l_out) {
+  int64_t item = (int64_t)blockIdx.x;
+  if (item >= coax_items || l_rtiles_total <= 0 || l_tokens <= 0 || l_tokens > 32 || (l_cols & 127) != 0) return;
+#if INK_SM120A_ENABLED
+  (void)l_rows_all;
+  int64_t rtiles2 = l_rtiles_total * 2;
+  int64_t t_tile = item / rtiles2;
+  uint32_t sub = (uint32_t)(item % rtiles2);
+  uint32_t rt = sub >> 1;
+  int64_t half = (int64_t)(sub & 1u);
+  int64_t t0 = t_tile * 16;
+  int64_t tn = l_tokens - t0;
+  if (tn > 16) tn = 16;
+  if (tn <= 0) return;
+  uint32_t m = 0u, first = 0u;
+  for (uint32_t i = 0u; i < (uint32_t)l_n_mats; i++) {
+    uint32_t e = __ldg(&l_desc.data[i * 10u + 9u]);
+    if (rt >= e) { m = i + 1u; first = e; }
+  }
+  if (m >= (uint32_t)l_n_mats) return;
+  uint32_t at = m * 10u;
+  int64_t w_off = (int64_t)__ldg(&l_desc.data[at + 0u]);
+  int64_t s_off = (int64_t)__ldg(&l_desc.data[at + 1u]);
+  int64_t nr    = (int64_t)__ldg(&l_desc.data[at + 2u]);
+  int64_t sel   = (int64_t)__ldg(&l_desc.data[at + 4u]);
+  int64_t out0  = (int64_t)__ldg(&l_desc.data[at + 5u]);
+  int64_t r0    = (int64_t)(rt - first) * 64 + half * 32;
+  if (r0 >= nr) return;
+  int64_t n_k128 = l_cols >> 7, qwords = l_cols >> 2;
+
+  int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, lt = lane & 3;
+  __shared__ uint32_t sm_x[2 * 16 * 32];
+  __shared__ uint32_t sm_xs[2 * 16];
+  float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  int has1 = (tn > 8) ? 1 : 0;
+  int64_t gr0 = r0 + warp * 16 + g, gr1 = gr0 + 8, grs = r0 + warp * 16 + g + ((lt & 1) << 3);
+  int64_t xmb = sel * l_stack_mx, xsb = sel * l_stack_sc;
+  const uint32_t * __restrict__ wp = l_w_words.data;
+
+  ink_sm120_pdl_wait();
+  for (int64_t kt = 0; kt < n_k128; kt += 2) {
+    int n_kb = (int)((n_k128 - kt < 2) ? (n_k128 - kt) : 2);
+    int step_w = has1 ? 512 : 256;
+    int tot_x = n_kb * step_w;
+    for (int idx = tid; idx < tot_x; idx += 64) {
+      int kl = idx / step_w, rem = idx % step_w;
+      int tk = rem >> 5, w = rem & 31;
+      sm_x[kl * 512 + tk * 32 + w] = (tk < tn) ? __ldg(&l_x_mx.data[xmb + (t0 + tk) * qwords + (kt + kl) * 32 + w]) : 0u;
+    }
+    int tot_s = n_kb * 16;
+    if (tid < tot_s) {
+      int kl = tid >> 4, tk = tid & 15;
+      sm_xs[kl * 16 + tk] = (tk < tn) ? __ldg(&l_x_sc.data[xsb + (t0 + tk) * n_k128 + kt + kl]) : 0u;
+    }
+    __syncthreads();
+    for (int kl = 0; kl < n_kb; kl++) {
+      int64_t kb = kt + kl;
+      uint32_t sfa = (grs < nr) ? __ldg(&wp[s_off + grs * n_k128 + kb]) : 0u;
+      uint32_t sfb0 = sm_xs[kl * 16 + g];
+      uint32_t sfb1 = has1 ? sm_xs[kl * 16 + 8 + g] : 0u;
+      auto step_k32 = [&](int sid) {
+        int wo = sid * 8;
+        uint32_t a0 = (gr0 < nr) ? __ldg(&wp[w_off + gr0 * qwords + kb * 32 + wo + lt]) : 0u;
+        uint32_t a1 = (gr1 < nr) ? __ldg(&wp[w_off + gr1 * qwords + kb * 32 + wo + lt]) : 0u;
+        uint32_t a2 = (gr0 < nr) ? __ldg(&wp[w_off + gr0 * qwords + kb * 32 + wo + 4 + lt]) : 0u;
+        uint32_t a3 = (gr1 < nr) ? __ldg(&wp[w_off + gr1 * qwords + kb * 32 + wo + 4 + lt]) : 0u;
+        uint32_t b0 = sm_x[kl * 512 + g * 32 + wo + lt], b1 = sm_x[kl * 512 + g * 32 + wo + 4 + lt];
+        if (sid == 0) ink_sm120_mma_mxfp8<0>(acc0, a0, a1, a2, a3, b0, b1, sfa, sfb0);
+        else if (sid == 1) ink_sm120_mma_mxfp8<1>(acc0, a0, a1, a2, a3, b0, b1, sfa, sfb0);
+        else if (sid == 2) ink_sm120_mma_mxfp8<2>(acc0, a0, a1, a2, a3, b0, b1, sfa, sfb0);
+        else ink_sm120_mma_mxfp8<3>(acc0, a0, a1, a2, a3, b0, b1, sfa, sfb0);
+        if (has1) {
+          uint32_t b2 = sm_x[kl * 512 + (8 + g) * 32 + wo + lt], b3 = sm_x[kl * 512 + (8 + g) * 32 + wo + 4 + lt];
+          if (sid == 0) ink_sm120_mma_mxfp8<0>(acc1, a0, a1, a2, a3, b2, b3, sfa, sfb1);
+          else if (sid == 1) ink_sm120_mma_mxfp8<1>(acc1, a0, a1, a2, a3, b2, b3, sfa, sfb1);
+          else if (sid == 2) ink_sm120_mma_mxfp8<2>(acc1, a0, a1, a2, a3, b2, b3, sfa, sfb1);
+          else ink_sm120_mma_mxfp8<3>(acc1, a0, a1, a2, a3, b2, b3, sfa, sfb1);
+        }
+      };
+      step_k32(0); step_k32(1); step_k32(2); step_k32(3);
+    }
+    __syncthreads();
+  }
+  int64_t tk0 = t0 + lt * 2, tk1 = tk0 + 1;
+  if (gr0 < nr && tk0 < l_tokens) l_out.data[out0 + tk0 * nr + gr0] = acc0[0];
+  if (gr0 < nr && tk1 < l_tokens) l_out.data[out0 + tk1 * nr + gr0] = acc0[1];
+  if (gr1 < nr && tk0 < l_tokens) l_out.data[out0 + tk0 * nr + gr1] = acc0[2];
+  if (gr1 < nr && tk1 < l_tokens) l_out.data[out0 + tk1 * nr + gr1] = acc0[3];
+  if (has1) {
+    int64_t tk2 = 8 + tk0, tk3 = tk2 + 1;
+    if (gr0 < nr && tk2 < l_tokens) l_out.data[out0 + tk2 * nr + gr0] = acc1[0];
+    if (gr0 < nr && tk3 < l_tokens) l_out.data[out0 + tk3 * nr + gr0] = acc1[1];
+    if (gr1 < nr && tk2 < l_tokens) l_out.data[out0 + tk2 * nr + gr1] = acc1[2];
+    if (gr1 < nr && tk3 < l_tokens) l_out.data[out0 + tk3 * nr + gr1] = acc1[3];
+  }
+  ink_sm120_pdl_launch();
+#else
+  (void)l_n_mats; (void)l_rows_all; (void)l_stack_mx; (void)l_stack_sc;
+  (void)l_desc; (void)l_w_words; (void)l_x_mx; (void)l_x_sc; (void)l_out;
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void ink_tc120_mxfp8_swizzle_16(
+    int64_t coax_items, int64_t l_rows, int64_t l_cols,
+    coax_v_u32 l_src_mx, coax_v_u32 l_src_sc, coax_v_u32 l_dst_mx, coax_v_u32 l_dst_sc) {
+  int64_t item = (int64_t)blockIdx.x;
+  if (item >= coax_items || l_rows <= 0 || (l_cols & 127) != 0) return;
+#if INK_SM120A_ENABLED
+  int64_t n_k128 = l_cols >> 7, qwords = l_cols >> 2;
+  int64_t r16 = item / n_k128, kb = item % n_k128;
+  int tid = (int)threadIdx.x, sid = tid >> 5, lane = tid & 31, g = lane >> 2, lt = lane & 3;
+  int64_t r0 = r16 * 16;
+  int64_t gr0 = r0 + g, gr1 = gr0 + 8;
+  int wo = sid * 8;
+  uint32_t a0 = (gr0 < l_rows) ? l_src_mx.data[gr0 * qwords + kb * 32 + wo + lt]     : 0u;
+  uint32_t a1 = (gr1 < l_rows) ? l_src_mx.data[gr1 * qwords + kb * 32 + wo + lt]     : 0u;
+  uint32_t a2 = (gr0 < l_rows) ? l_src_mx.data[gr0 * qwords + kb * 32 + wo + 4 + lt] : 0u;
+  uint32_t a3 = (gr1 < l_rows) ? l_src_mx.data[gr1 * qwords + kb * 32 + wo + 4 + lt] : 0u;
+  uint4 *dst4 = (uint4 *)l_dst_mx.data;
+  dst4[((r16 * n_k128 + kb) * 4 + sid) * 32 + lane] = make_uint4(a0, a1, a2, a3);
+  if (sid == 0 && lane < 16) {
+    int64_t gr = r0 + lane;
+    l_dst_sc.data[(r16 * n_k128 + kb) * 16 + lane] = (gr < l_rows) ? l_src_sc.data[gr * n_k128 + kb] : 0u;
+  }
+#else
+  (void)l_src_mx; (void)l_src_sc; (void)l_dst_mx; (void)l_dst_sc;
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(32, 16) void ink_tc120_mxfp8_proj_swz_16_nb16(
+    int64_t coax_items, int64_t l_n_mats, int64_t l_rtiles_total, int64_t l_rows_all,
+    int64_t l_cols, int64_t l_tokens, int64_t l_stack_mx, int64_t l_stack_sc,
+    coax_v_u32 l_desc, coax_v_u32 l_w_words, coax_v_u32 l_x_mx, coax_v_u32 l_x_sc, coax_v_f32 l_out) {
+  int64_t item = (int64_t)blockIdx.x;
+  if (item >= coax_items || l_rtiles_total <= 0 || l_tokens <= 0 || (l_cols & 127) != 0) return;
+#if INK_SM120A_ENABLED
+  (void)l_rows_all;
+  __shared__ uint32_t sm_x[16 * 32];
+  __shared__ uint32_t sm_xs[16];
+  int64_t rtiles4 = l_rtiles_total * 4;
+  int64_t t_tile = item / rtiles4;
+  uint32_t sub = (uint32_t)(item % rtiles4);
+  uint32_t rt = sub >> 2;
+  int64_t qtr = (int64_t)(sub & 3u);
+  int64_t t0 = t_tile * 16;
+  int64_t tn = l_tokens - t0;
+  if (tn > 16) tn = 16;
+  if (tn <= 0) return;
+  uint32_t m = 0u, first = 0u;
+  for (uint32_t i = 0u; i < (uint32_t)l_n_mats; i++) {
+    uint32_t e = __ldg(&l_desc.data[i * 10u + 9u]);
+    if (rt >= e) { m = i + 1u; first = e; }
+  }
+  if (m >= (uint32_t)l_n_mats) return;
+  uint32_t at = m * 10u;
+  int64_t w_off = (int64_t)__ldg(&l_desc.data[at + 0u]);
+  int64_t s_off = (int64_t)__ldg(&l_desc.data[at + 1u]);
+  int64_t nr    = (int64_t)__ldg(&l_desc.data[at + 2u]);
+  int64_t sel   = (int64_t)__ldg(&l_desc.data[at + 4u]);
+  int64_t out0  = (int64_t)__ldg(&l_desc.data[at + 5u]);
+  int64_t r16   = (int64_t)(rt - first) * 4 + qtr;
+  int64_t r0    = r16 * 16;
+  if (r0 >= nr) return;
+
+  int64_t n_k128 = l_cols >> 7, qwords = l_cols >> 2;
+  int lane = (int)threadIdx.x, g = lane >> 2, lt = lane & 3;
+  int has1 = (tn > 8) ? 1 : 0;
+  int64_t gr0 = r0 + g, gr1 = gr0 + 8;
+  int s_lane = g + ((lt & 1) << 3);
+  int64_t xmb = sel * l_stack_mx, xsb = sel * l_stack_sc;
+  const uint4 * __restrict__ wp4 = (const uint4 *)(l_w_words.data + w_off);
+  const uint32_t * __restrict__ wsp = l_w_words.data + s_off;
+  const uint32_t * __restrict__ xp = l_x_mx.data + xmb;
+  const uint32_t * __restrict__ xsp = l_x_sc.data + xsb;
+
+  float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  ink_sm120_pdl_wait();
+  for (int64_t kb = 0; kb < n_k128; kb++) {
+    int64_t wb = (r16 * n_k128 + kb) * 128;
+    uint32_t sfa = __ldg(&wsp[(r16 * n_k128 + kb) * 16 + s_lane]);
+    uint4 a0 = __ldg(&wp4[wb +  0 + lane]);
+    uint4 a1 = __ldg(&wp4[wb + 32 + lane]);
+    uint4 a2 = __ldg(&wp4[wb + 64 + lane]);
+    uint4 a3 = __ldg(&wp4[wb + 96 + lane]);
+    for (int tk = 0; tk < (int)tn; tk++) {
+      sm_x[tk * 32 + lane] = __ldg(&xp[(t0 + tk) * qwords + kb * 32 + lane]);
+    }
+    if (lane < (int)tn) sm_xs[lane] = __ldg(&xsp[(t0 + lane) * n_k128 + kb]);
+    __syncwarp();
+    uint32_t sfb0 = (g < (int)tn) ? sm_xs[g] : 0u;
+    uint32_t b0_0 = (g < (int)tn) ? sm_x[g * 32 +  0 + lt] : 0u;
+    uint32_t b0_1 = (g < (int)tn) ? sm_x[g * 32 +  4 + lt] : 0u;
+    ink_sm120_mma_mxfp8<0>(acc0, a0.x, a0.y, a0.z, a0.w, b0_0, b0_1, sfa, sfb0);
+    uint32_t b1_0 = (g < (int)tn) ? sm_x[g * 32 +  8 + lt] : 0u;
+    uint32_t b1_1 = (g < (int)tn) ? sm_x[g * 32 + 12 + lt] : 0u;
+    ink_sm120_mma_mxfp8<1>(acc0, a1.x, a1.y, a1.z, a1.w, b1_0, b1_1, sfa, sfb0);
+    uint32_t b2_0 = (g < (int)tn) ? sm_x[g * 32 + 16 + lt] : 0u;
+    uint32_t b2_1 = (g < (int)tn) ? sm_x[g * 32 + 20 + lt] : 0u;
+    ink_sm120_mma_mxfp8<2>(acc0, a2.x, a2.y, a2.z, a2.w, b2_0, b2_1, sfa, sfb0);
+    uint32_t b3_0 = (g < (int)tn) ? sm_x[g * 32 + 24 + lt] : 0u;
+    uint32_t b3_1 = (g < (int)tn) ? sm_x[g * 32 + 28 + lt] : 0u;
+    ink_sm120_mma_mxfp8<3>(acc0, a3.x, a3.y, a3.z, a3.w, b3_0, b3_1, sfa, sfb0);
+    if (has1) {
+      int g8 = 8 + g;
+      uint32_t sfb1 = (g8 < (int)tn) ? sm_xs[g8] : 0u;
+      uint32_t c0_0 = (g8 < (int)tn) ? sm_x[g8 * 32 +  0 + lt] : 0u;
+      uint32_t c0_1 = (g8 < (int)tn) ? sm_x[g8 * 32 +  4 + lt] : 0u;
+      ink_sm120_mma_mxfp8<0>(acc1, a0.x, a0.y, a0.z, a0.w, c0_0, c0_1, sfa, sfb1);
+      uint32_t c1_0 = (g8 < (int)tn) ? sm_x[g8 * 32 +  8 + lt] : 0u;
+      uint32_t c1_1 = (g8 < (int)tn) ? sm_x[g8 * 32 + 12 + lt] : 0u;
+      ink_sm120_mma_mxfp8<1>(acc1, a1.x, a1.y, a1.z, a1.w, c1_0, c1_1, sfa, sfb1);
+      uint32_t c2_0 = (g8 < (int)tn) ? sm_x[g8 * 32 + 16 + lt] : 0u;
+      uint32_t c2_1 = (g8 < (int)tn) ? sm_x[g8 * 32 + 20 + lt] : 0u;
+      ink_sm120_mma_mxfp8<2>(acc1, a2.x, a2.y, a2.z, a2.w, c2_0, c2_1, sfa, sfb1);
+      uint32_t c3_0 = (g8 < (int)tn) ? sm_x[g8 * 32 + 24 + lt] : 0u;
+      uint32_t c3_1 = (g8 < (int)tn) ? sm_x[g8 * 32 + 28 + lt] : 0u;
+      ink_sm120_mma_mxfp8<3>(acc1, a3.x, a3.y, a3.z, a3.w, c3_0, c3_1, sfa, sfb1);
+    }
+    __syncwarp();
+  }
+  int64_t tk0 = t0 + lt * 2, tk1 = tk0 + 1;
+  if (gr0 < nr && tk0 < l_tokens) l_out.data[out0 + tk0 * nr + gr0] = acc0[0];
+  if (gr0 < nr && tk1 < l_tokens) l_out.data[out0 + tk1 * nr + gr0] = acc0[1];
+  if (gr1 < nr && tk0 < l_tokens) l_out.data[out0 + tk0 * nr + gr1] = acc0[2];
+  if (gr1 < nr && tk1 < l_tokens) l_out.data[out0 + tk1 * nr + gr1] = acc0[3];
+  if (has1) {
+    int64_t tk2 = 8 + tk0, tk3 = tk2 + 1;
+    if (gr0 < nr && tk2 < l_tokens) l_out.data[out0 + tk2 * nr + gr0] = acc1[0];
+    if (gr0 < nr && tk3 < l_tokens) l_out.data[out0 + tk3 * nr + gr0] = acc1[1];
+    if (gr1 < nr && tk2 < l_tokens) l_out.data[out0 + tk2 * nr + gr1] = acc1[2];
+    if (gr1 < nr && tk3 < l_tokens) l_out.data[out0 + tk3 * nr + gr1] = acc1[3];
+  }
+  ink_sm120_pdl_launch();
+#else
+  (void)l_n_mats; (void)l_rows_all; (void)l_stack_mx; (void)l_stack_sc;
+  (void)l_desc; (void)l_w_words; (void)l_x_mx; (void)l_x_sc; (void)l_out;
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(32, 16) void ink_tc120_mxfp8_gemm_swz_16_sk(
+    int64_t coax_items, int64_t l_rows, int64_t l_cols, int64_t l_tokens, int64_t l_sk, int64_t l_add,
+    coax_v_u32 l_w_mx, coax_v_u32 l_w_sc, coax_v_u32 l_x_mx, coax_v_u32 l_x_sc, coax_v_f32 l_part) {
+  int64_t item = (int64_t)blockIdx.x;
+  if (item >= coax_items || l_rows <= 0 || l_tokens <= 0 || l_sk <= 0 || (l_cols & 127) != 0) return;
+#if INK_SM120A_ENABLED
+  __shared__ uint32_t sm_x[16 * 32];
+  __shared__ uint32_t sm_xs[16];
+  int64_t rtiles16 = (l_rows + 15) >> 4;
+  int64_t per_t = rtiles16 * l_sk;
+  int64_t t_tile = item / per_t;
+  int64_t rem_it = item % per_t;
+  int64_t r16 = rem_it % rtiles16, k_idx = rem_it / rtiles16;
+  int64_t t0 = t_tile * 16;
+  int64_t tn = l_tokens - t0;
+  if (tn > 16) tn = 16;
+  if (tn <= 0) return;
+  int64_t n_k128 = l_cols >> 7, qwords = l_cols >> 2;
+  int64_t chunk = (n_k128 + l_sk - 1) / l_sk;
+  int64_t k0 = k_idx * chunk, k1 = k0 + chunk;
+  if (k1 > n_k128) k1 = n_k128;
+
+  int lane = (int)threadIdx.x, g = lane >> 2, lt = lane & 3;
+  int has1 = (tn > 8) ? 1 : 0;
+  int64_t r0 = r16 * 16;
+  int64_t gr0 = r0 + g, gr1 = gr0 + 8;
+  int s_lane = g + ((lt & 1) << 3);
+  const uint4 * __restrict__ wp4 = (const uint4 *)l_w_mx.data;
+  const uint32_t * __restrict__ wsp = l_w_sc.data;
+
+  float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  ink_sm120_pdl_wait();
+  for (int64_t kb = k0; kb < k1; kb++) {
+    int64_t wb = (r16 * n_k128 + kb) * 128;
+    uint32_t sfa = __ldg(&wsp[(r16 * n_k128 + kb) * 16 + s_lane]);
+    uint4 a0 = __ldg(&wp4[wb +  0 + lane]);
+    uint4 a1 = __ldg(&wp4[wb + 32 + lane]);
+    uint4 a2 = __ldg(&wp4[wb + 64 + lane]);
+    uint4 a3 = __ldg(&wp4[wb + 96 + lane]);
+    for (int tk = 0; tk < (int)tn; tk++) {
+      sm_x[tk * 32 + lane] = __ldg(&l_x_mx.data[(t0 + tk) * qwords + kb * 32 + lane]);
+    }
+    if (lane < (int)tn) sm_xs[lane] = __ldg(&l_x_sc.data[(t0 + lane) * n_k128 + kb]);
+    __syncwarp();
+    uint32_t sfb0 = (g < (int)tn) ? sm_xs[g] : 0u;
+    uint32_t b0_0 = (g < (int)tn) ? sm_x[g * 32 +  0 + lt] : 0u;
+    uint32_t b0_1 = (g < (int)tn) ? sm_x[g * 32 +  4 + lt] : 0u;
+    ink_sm120_mma_mxfp8<0>(acc0, a0.x, a0.y, a0.z, a0.w, b0_0, b0_1, sfa, sfb0);
+    uint32_t b1_0 = (g < (int)tn) ? sm_x[g * 32 +  8 + lt] : 0u;
+    uint32_t b1_1 = (g < (int)tn) ? sm_x[g * 32 + 12 + lt] : 0u;
+    ink_sm120_mma_mxfp8<1>(acc0, a1.x, a1.y, a1.z, a1.w, b1_0, b1_1, sfa, sfb0);
+    uint32_t b2_0 = (g < (int)tn) ? sm_x[g * 32 + 16 + lt] : 0u;
+    uint32_t b2_1 = (g < (int)tn) ? sm_x[g * 32 + 20 + lt] : 0u;
+    ink_sm120_mma_mxfp8<2>(acc0, a2.x, a2.y, a2.z, a2.w, b2_0, b2_1, sfa, sfb0);
+    uint32_t b3_0 = (g < (int)tn) ? sm_x[g * 32 + 24 + lt] : 0u;
+    uint32_t b3_1 = (g < (int)tn) ? sm_x[g * 32 + 28 + lt] : 0u;
+    ink_sm120_mma_mxfp8<3>(acc0, a3.x, a3.y, a3.z, a3.w, b3_0, b3_1, sfa, sfb0);
+    if (has1) {
+      int g8 = 8 + g;
+      uint32_t sfb1 = (g8 < (int)tn) ? sm_xs[g8] : 0u;
+      uint32_t c0_0 = (g8 < (int)tn) ? sm_x[g8 * 32 +  0 + lt] : 0u;
+      uint32_t c0_1 = (g8 < (int)tn) ? sm_x[g8 * 32 +  4 + lt] : 0u;
+      ink_sm120_mma_mxfp8<0>(acc1, a0.x, a0.y, a0.z, a0.w, c0_0, c0_1, sfa, sfb1);
+      uint32_t c1_0 = (g8 < (int)tn) ? sm_x[g8 * 32 +  8 + lt] : 0u;
+      uint32_t c1_1 = (g8 < (int)tn) ? sm_x[g8 * 32 + 12 + lt] : 0u;
+      ink_sm120_mma_mxfp8<1>(acc1, a1.x, a1.y, a1.z, a1.w, c1_0, c1_1, sfa, sfb1);
+      uint32_t c2_0 = (g8 < (int)tn) ? sm_x[g8 * 32 + 16 + lt] : 0u;
+      uint32_t c2_1 = (g8 < (int)tn) ? sm_x[g8 * 32 + 20 + lt] : 0u;
+      ink_sm120_mma_mxfp8<2>(acc1, a2.x, a2.y, a2.z, a2.w, c2_0, c2_1, sfa, sfb1);
+      uint32_t c3_0 = (g8 < (int)tn) ? sm_x[g8 * 32 + 24 + lt] : 0u;
+      uint32_t c3_1 = (g8 < (int)tn) ? sm_x[g8 * 32 + 28 + lt] : 0u;
+      ink_sm120_mma_mxfp8<3>(acc1, a3.x, a3.y, a3.z, a3.w, c3_0, c3_1, sfa, sfb1);
+    }
+    __syncwarp();
+  }
+  int64_t pbase = k_idx * l_tokens * l_rows;
+  int64_t tk0 = t0 + lt * 2, tk1 = tk0 + 1;
+  if (l_sk == 1 && l_add != 0) {
+    if (gr0 < l_rows && tk0 < l_tokens) l_part.data[pbase + tk0 * l_rows + gr0] += acc0[0];
+    if (gr0 < l_rows && tk1 < l_tokens) l_part.data[pbase + tk1 * l_rows + gr0] += acc0[1];
+    if (gr1 < l_rows && tk0 < l_tokens) l_part.data[pbase + tk0 * l_rows + gr1] += acc0[2];
+    if (gr1 < l_rows && tk1 < l_tokens) l_part.data[pbase + tk1 * l_rows + gr1] += acc0[3];
+    if (has1) {
+      int64_t tk2 = 8 + tk0, tk3 = tk2 + 1;
+      if (gr0 < l_rows && tk2 < l_tokens) l_part.data[pbase + tk2 * l_rows + gr0] += acc1[0];
+      if (gr0 < l_rows && tk3 < l_tokens) l_part.data[pbase + tk3 * l_rows + gr0] += acc1[1];
+      if (gr1 < l_rows && tk2 < l_tokens) l_part.data[pbase + tk2 * l_rows + gr1] += acc1[2];
+      if (gr1 < l_rows && tk3 < l_tokens) l_part.data[pbase + tk3 * l_rows + gr1] += acc1[3];
+    }
+  } else {
+    if (gr0 < l_rows && tk0 < l_tokens) l_part.data[pbase + tk0 * l_rows + gr0] = acc0[0];
+    if (gr0 < l_rows && tk1 < l_tokens) l_part.data[pbase + tk1 * l_rows + gr0] = acc0[1];
+    if (gr1 < l_rows && tk0 < l_tokens) l_part.data[pbase + tk0 * l_rows + gr1] = acc0[2];
+    if (gr1 < l_rows && tk1 < l_tokens) l_part.data[pbase + tk1 * l_rows + gr1] = acc0[3];
+    if (has1) {
+      int64_t tk2 = 8 + tk0, tk3 = tk2 + 1;
+      if (gr0 < l_rows && tk2 < l_tokens) l_part.data[pbase + tk2 * l_rows + gr0] = acc1[0];
+      if (gr0 < l_rows && tk3 < l_tokens) l_part.data[pbase + tk3 * l_rows + gr0] = acc1[1];
+      if (gr1 < l_rows && tk2 < l_tokens) l_part.data[pbase + tk2 * l_rows + gr1] = acc1[2];
+      if (gr1 < l_rows && tk3 < l_tokens) l_part.data[pbase + tk3 * l_rows + gr1] = acc1[3];
+    }
+  }
+  ink_sm120_pdl_launch();
+#else
+  (void)l_sk; (void)l_add; (void)l_w_mx; (void)l_w_sc; (void)l_x_mx; (void)l_x_sc; (void)l_part;
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(64, 8) void ink_tc_sk_reduce_dot_nb32(
+    int64_t coax_items, int64_t l_d, int64_t l_nb, int64_t l_sk, int64_t l_dir_off,
+    coax_v_f32 l_part, coax_v_f32 l_dirs, coax_v_f32 l_o_raw, coax_v_f32 l_part_dot) {
+  int64_t item = (int64_t)blockIdx.x;
+  if (item >= coax_items) return;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  __shared__ float sm_w[2];
+#if INK_SM120A_ENABLED
+  ink_sm120_pdl_wait();
+#endif
+  int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  int64_t c = item * 64 + (int64_t)tid;
+  float dir_c = (c < l_d) ? __ldg(&l_dirs.data[l_dir_off + c]) : 0.0f;
+  int64_t n_out = l_nb * l_d;
+  for (int64_t b = 0; b < l_nb; b++) {
+    int64_t idx = b * l_d + c;
+    float x3 = 0.0f;
+    if (c < l_d) {
+      for (int64_t k = 0; k < l_sk; k++) x3 += l_part.data[k * n_out + idx];
+      l_o_raw.data[idx] = x3;
+    }
+    float p = (c < l_d) ? (x3 * dir_c) : 0.0f;
+    p += __shfl_xor_sync(0xFFFFFFFFu, p, 16);
+    p += __shfl_xor_sync(0xFFFFFFFFu, p, 8);
+    p += __shfl_xor_sync(0xFFFFFFFFu, p, 4);
+    p += __shfl_xor_sync(0xFFFFFFFFu, p, 2);
+    p += __shfl_xor_sync(0xFFFFFFFFu, p, 1);
+    if (lane == 0) sm_w[warp] = p;
+    __syncthreads();
+    if (tid == 0) l_part_dot.data[b * coax_items + item] = sm_w[0] + sm_w[1];
+    __syncthreads();
+  }
+#if INK_SM120A_ENABLED
+  ink_sm120_pdl_launch();
+#endif
+#else
+  (void)l_d; (void)l_nb; (void)l_sk; (void)l_dir_off;
+  (void)l_part; (void)l_dirs; (void)l_o_raw; (void)l_part_dot;
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(64, 8) void ink_tc_attn_post_ablate_nb32(
+    int64_t coax_items, int64_t l_d, int64_t l_nb, int64_t l_n_part,
+    int64_t l_block_start, int64_t l_log_raw, int64_t l_dir_off,
+    coax_v_f32 l_src, coax_v_f32 l_part_dot, coax_v_f32 l_dirs,
+    coax_v_f32 l_w, coax_v_f32 l_hist, coax_v_f32 l_raw_log,
+    coax_v_f32 l_cur, coax_v_f32 l_blk) {
+  int64_t item = (int64_t)blockIdx.x;
+  if (item >= coax_items) return;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  __shared__ float sm_w[2];
+#if INK_SM120A_ENABLED
+  ink_sm120_pdl_wait();
+#endif
+  int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  int64_t c = item * 64 + (int64_t)tid;
+  float x0 = 0.0f, x1 = 0.0f, x2 = 0.0f;
+  float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f;
+  float dir_c = 0.0f;
+  if (c < l_d) {
+    x0 = l_hist.data[c * 3 + 0]; x1 = l_hist.data[c * 3 + 1]; x2 = l_hist.data[c * 3 + 2];
+    w0 = l_w.data[c * 4 + 0]; w1 = l_w.data[c * 4 + 1]; w2 = l_w.data[c * 4 + 2]; w3 = l_w.data[c * 4 + 3];
+    dir_c = __ldg(&l_dirs.data[l_dir_off + c]);
+  }
+  float inv_s5 = 1.0f / sqrtf(5.0f);
+  for (int64_t b = 0; b < l_nb; b++) {
+    float sdot = 0.0f;
+    const float *pdp = l_part_dot.data + b * l_n_part;
+    for (int64_t i = tid; i < l_n_part; i += 64) sdot += __ldg(&pdp[i]);
+    sdot += __shfl_xor_sync(0xFFFFFFFFu, sdot, 16);
+    sdot += __shfl_xor_sync(0xFFFFFFFFu, sdot, 8);
+    sdot += __shfl_xor_sync(0xFFFFFFFFu, sdot, 4);
+    sdot += __shfl_xor_sync(0xFFFFFFFFu, sdot, 2);
+    sdot += __shfl_xor_sync(0xFFFFFFFFu, sdot, 1);
+    if (lane == 0) sm_w[warp] = sdot;
+    __syncthreads();
+    float along = sm_w[0] + sm_w[1];
+    __syncthreads();
+    if (c < l_d) {
+      int64_t idx = b * l_d + c;
+      float x3 = l_src.data[idx] - along * dir_c;
+      if (l_log_raw != 0) l_raw_log.data[idx] = x3;
+      float acc = x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3;
+      float y = (x3 + acc) * inv_s5;
+      if (l_block_start != 0) {
+        l_blk.data[idx] = l_cur.data[idx];
+        l_cur.data[idx] = y;
+      } else {
+        l_cur.data[idx] = l_cur.data[idx] + y;
+      }
+      x0 = x1; x1 = x2; x2 = x3;
+    }
+  }
+  if (c < l_d) {
+    l_hist.data[c * 3 + 0] = x0;
+    l_hist.data[c * 3 + 1] = x1;
+    l_hist.data[c * 3 + 2] = x2;
+  }
+#if INK_SM120A_ENABLED
+  ink_sm120_pdl_launch();
+#endif
+#else
+  (void)l_d; (void)l_nb; (void)l_n_part; (void)l_block_start; (void)l_log_raw; (void)l_dir_off;
+  (void)l_src; (void)l_part_dot; (void)l_dirs; (void)l_w; (void)l_hist; (void)l_raw_log; (void)l_cur; (void)l_blk;
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(32, 16) void ink_tc120_nvfp4_swizzle_16(
+    int64_t coax_items, int64_t l_rows, int64_t l_cols,
+    coax_v_u32 l_src_nv, coax_v_u32 l_src_sc, coax_v_u32 l_dst_nv, coax_v_u32 l_dst_sc) {
+  int64_t item = (int64_t)blockIdx.x;
+  if (item >= coax_items || l_rows <= 0 || (l_rows & 15) != 0 || (l_cols & 63) != 0) return;
+#if INK_SM120A_ENABLED
+  int64_t n_k64 = l_cols >> 6, qwords = l_cols >> 3;
+  int64_t r16 = item / n_k64, k64 = item % n_k64;
+  int lane = (int)threadIdx.x, g = lane >> 2, lt = lane & 3;
+  int64_t gr0 = r16 * 16 + g, gr1 = gr0 + 8;
+  uint32_t a0 = l_src_nv.data[gr0 * qwords + k64 * 8 + lt];
+  uint32_t a1 = l_src_nv.data[gr1 * qwords + k64 * 8 + lt];
+  uint32_t a2 = l_src_nv.data[gr0 * qwords + k64 * 8 + 4 + lt];
+  uint32_t a3 = l_src_nv.data[gr1 * qwords + k64 * 8 + 4 + lt];
+  uint4 *dst4 = (uint4 *)l_dst_nv.data;
+  dst4[(r16 * n_k64 + k64) * 32 + lane] = make_uint4(a0, a1, a2, a3);
+  if (lane < 16) {
+    l_dst_sc.data[(r16 * n_k64 + k64) * 16 + lane] = l_src_sc.data[(r16 * 16 + lane) * n_k64 + k64];
+  }
+#else
+  (void)l_src_nv; (void)l_src_sc; (void)l_dst_nv; (void)l_dst_sc;
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void ink_tc120_nvfp4_moe_gu_situ_swz_nb16(
+    int64_t coax_items, int64_t l_n_ff, int64_t l_cols,
+    float l_eff_scale, float l_beta, float l_lb, float l_gscale,
+    int64_t l_exp_nv_words, int64_t l_exp_sc_words,
+    coax_v_u32 l_w_nv, coax_v_u32 l_w_sc, coax_v_u32 l_x_nv, coax_v_u32 l_x_sc,
+    coax_v_u32 l_task_slot, coax_v_u32 l_task_base, coax_v_u32 l_task_cnt,
+    coax_v_u32 l_sorted_tok, coax_v_u32 l_sorted_pair, coax_v_f32 l_wts,
+    coax_v_u32 l_out_nv, coax_v_u32 l_out_sc) {
+  int64_t item = (int64_t)blockIdx.x;
+  if (item >= coax_items || l_n_ff <= 0 || (l_n_ff & 63) != 0 || (l_cols & 63) != 0) return;
+#if INK_SM120A_ENABLED
+  int64_t n_k32_ff = l_n_ff >> 5;
+  int64_t t_idx = item / n_k32_ff, k32_ff = item % n_k32_ff;
+  int cnt = (int)__ldg(&l_task_cnt.data[t_idx]);
+  if (cnt <= 0) return;
+  if (cnt > 16) cnt = 16;
+  int64_t slot = (int64_t)__ldg(&l_task_slot.data[t_idx]);
+  int64_t tbase = (int64_t)__ldg(&l_task_base.data[t_idx]);
+  int64_t n_k64 = l_cols >> 6, qwords = l_cols >> 3;
+
+  int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, lt = lane & 3;
+  __shared__ int64_t sm_tok[16];
+  __shared__ union {
+    struct {
+      uint32_t sm_x[8 * 16 * 8];
+      uint32_t sm_xs[8 * 16];
+    } gemm;
+    float sm_gu[16][64];
+  } sm;
+
+  if (tid < 16) sm_tok[tid] = (tid < cnt) ? (int64_t)__ldg(&l_sorted_tok.data[tbase + tid]) : -1;
+  __syncthreads();
+
+  float acc0[4] = {0,0,0,0}, acc1[4] = {0,0,0,0};
+  int has1 = (cnt > 8) ? 1 : 0;
+  int64_t r16 = k32_ff * 4 + warp;
+  int s_lane = g + ((lt & 1) << 3);
+  const uint4 * __restrict__ wp4 = (const uint4 *)(l_w_nv.data + slot * l_exp_nv_words);
+  const uint32_t * __restrict__ wsp = l_w_sc.data + slot * l_exp_sc_words;
+
+  ink_sm120_pdl_wait();
+  for (int64_t kt = 0; kt < n_k64; kt += 8) {
+    int n_kb = (int)((n_k64 - kt < 8) ? (n_k64 - kt) : 8);
+    int step_w = has1 ? 128 : 64;
+    int tot_x = n_kb * step_w;
+    for (int idx = tid; idx < tot_x; idx += 128) {
+      int kl = idx / step_w, rem = idx % step_w;
+      int c = rem >> 3, w = rem & 7;
+      int64_t tk = sm_tok[c];
+      sm.gemm.sm_x[kl * 128 + c * 8 + w] = (tk >= 0) ? __ldg(&l_x_nv.data[tk * qwords + (kt + kl) * 8 + w]) : 0u;
+    }
+    int tot_s = n_kb * 16;
+    if (tid < tot_s) {
+      int kl = tid >> 4, c = tid & 15;
+      int64_t tk = sm_tok[c];
+      sm.gemm.sm_xs[kl * 16 + c] = (tk >= 0) ? __ldg(&l_x_sc.data[tk * n_k64 + kt + kl]) : 0u;
+    }
+    __syncthreads();
+    #pragma unroll 4
+    for (int kl = 0; kl < n_kb; kl++) {
+      int64_t k64 = kt + kl;
+      uint4 a = __ldg(&wp4[(r16 * n_k64 + k64) * 32 + lane]);
+      uint32_t sfa = __ldg(&wsp[(r16 * n_k64 + k64) * 16 + s_lane]);
+      ink_sm120_mma_nvfp4(acc0, a.x, a.y, a.z, a.w,
+                          sm.gemm.sm_x[kl * 128 + g * 8 + lt], sm.gemm.sm_x[kl * 128 + g * 8 + 4 + lt],
+                          sfa, sm.gemm.sm_xs[kl * 16 + g]);
+      if (has1) {
+        ink_sm120_mma_nvfp4(acc1, a.x, a.y, a.z, a.w,
+                            sm.gemm.sm_x[kl * 128 + (8 + g) * 8 + lt], sm.gemm.sm_x[kl * 128 + (8 + g) * 8 + 4 + lt],
+                            sfa, sm.gemm.sm_xs[kl * 16 + 8 + g]);
+      }
+    }
+    __syncthreads();
+  }
+  int c0 = lt * 2, c1 = c0 + 1;
+  int rl0 = warp * 16 + g, rl1 = rl0 + 8;
+  if (c0 < cnt) { sm.sm_gu[c0][rl0] = acc0[0] * l_eff_scale; sm.sm_gu[c0][rl1] = acc0[2] * l_eff_scale; }
+  if (c1 < cnt) { sm.sm_gu[c1][rl0] = acc0[1] * l_eff_scale; sm.sm_gu[c1][rl1] = acc0[3] * l_eff_scale; }
+  if (has1) {
+    int c2 = 8 + c0, c3 = c2 + 1;
+    if (c2 < cnt) { sm.sm_gu[c2][rl0] = acc1[0] * l_eff_scale; sm.sm_gu[c2][rl1] = acc1[2] * l_eff_scale; }
+    if (c3 < cnt) { sm.sm_gu[c3][rl0] = acc1[1] * l_eff_scale; sm.sm_gu[c3][rl1] = acc1[3] * l_eff_scale; }
+  }
+  __syncthreads();
+
+  float gs = (l_gscale > 0.0f) ? l_gscale : 1.0f;
+  uint16_t *sc16 = (uint16_t *)l_out_sc.data;
+  for (int cb = 0; cb < cnt; cb += 4) {
+    int c = cb + warp;
+    if (c < cnt) {
+      int64_t ent = tbase + c;
+      float ew = __ldg(&l_wts.data[__ldg(&l_sorted_pair.data[ent])]);
+      float gv = sm.sm_gu[c][lane * 2 + 0];
+      float uv = sm.sm_gu[c][lane * 2 + 1];
+      float sig = (gv >= 0.0f) ? (1.0f / (1.0f + expf(-gv))) : (expf(gv) / (1.0f + expf(gv)));
+      float act = l_beta * tanhf(gv / l_beta) * sig;
+      float up  = (l_lb > 0.0f) ? (l_lb * tanhf(uv / l_lb)) : uv;
+      float yv  = act * up * ew;
+      float amax = fabsf(yv);
+      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 8));
+      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+      uint32_t sb = ink_sm120_f32_to_ue4m3(amax / (6.0f * gs));
+      float sc = ink_sm120_ue4m3_to_f32(sb) * gs;
+      float vs = (sc > 0.0f) ? (yv / sc) : 0.0f;
+      float vs_hi = __shfl_down_sync(0xFFFFFFFFu, vs, 1);
+      uint32_t e2 = ink_sm120_cvt_f32x2_e2m1x2(vs, vs_hi);
+      uint32_t e4 = e2 | (__shfl_down_sync(0xFFFFFFFFu, e2, 2) << 8);
+      uint32_t e8 = e4 | (__shfl_down_sync(0xFFFFFFFFu, e4, 4) << 16);
+      int64_t sub32 = ent * n_k32_ff + k32_ff;
+      if ((lane & 7) == 0) l_out_nv.data[sub32 * 4 + (lane >> 3)] = e8;
+      uint32_t sb_hi = __shfl_down_sync(0xFFFFFFFFu, sb, 16);
+      if (lane == 0) sc16[sub32] = (uint16_t)((sb & 0xFFu) | ((sb_hi & 0xFFu) << 8));
+    }
+  }
+  ink_sm120_pdl_launch();
+#else
+  (void)l_eff_scale; (void)l_beta; (void)l_lb; (void)l_gscale;
+  (void)l_exp_nv_words; (void)l_exp_sc_words;
+  (void)l_w_nv; (void)l_w_sc; (void)l_x_nv; (void)l_x_sc;
+  (void)l_task_slot; (void)l_task_base; (void)l_task_cnt;
+  (void)l_sorted_tok; (void)l_sorted_pair; (void)l_wts;
+  (void)l_out_nv; (void)l_out_sc;
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(32, 16) void ink_tc120_nvfp4_moe_dn_swz_16_nb16(
+    int64_t coax_items, int64_t l_rows, int64_t l_cols, float l_eff_scale,
+    int64_t l_exp_nv_words, int64_t l_exp_sc_words,
+    coax_v_u32 l_w_nv, coax_v_u32 l_w_sc, coax_v_u32 l_h_nv, coax_v_u32 l_h_sc,
+    coax_v_u32 l_task_slot, coax_v_u32 l_task_base, coax_v_u32 l_task_cnt,
+    coax_v_u32 l_sorted_pair, coax_v_f32 l_out) {
+  int64_t item = (int64_t)blockIdx.x;
+  if (item >= coax_items || l_rows <= 0 || (l_rows & 15) != 0 || (l_cols & 63) != 0) return;
+#if INK_SM120A_ENABLED
+  int64_t rtiles16 = l_rows >> 4;
+  int64_t t_idx = item / rtiles16, r16 = item % rtiles16;
+  int cnt = (int)__ldg(&l_task_cnt.data[t_idx]);
+  if (cnt <= 0) return;
+  if (cnt > 16) cnt = 16;
+  int64_t slot = (int64_t)__ldg(&l_task_slot.data[t_idx]);
+  int64_t tbase = (int64_t)__ldg(&l_task_base.data[t_idx]);
+  int64_t n_k64 = l_cols >> 6, qwords = l_cols >> 3;
+
+  int lane = (int)threadIdx.x, g = lane >> 2, lt = lane & 3;
+  __shared__ uint32_t sm_h[16 * 8];
+  __shared__ uint32_t sm_hs[16];
+  float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  int has1 = (cnt > 8) ? 1 : 0;
+  int64_t gr0 = r16 * 16 + g, gr1 = gr0 + 8;
+  int s_lane = g + ((lt & 1) << 3);
+  const uint4 * __restrict__ wp4 = (const uint4 *)(l_w_nv.data + slot * l_exp_nv_words);
+  const uint32_t * __restrict__ wsp = l_w_sc.data + slot * l_exp_sc_words;
+  int tot_h = cnt * 8;
+
+  ink_sm120_pdl_wait();
+  for (int64_t k64 = 0; k64 < n_k64; k64++) {
+    uint4 a = __ldg(&wp4[(r16 * n_k64 + k64) * 32 + lane]);
+    uint32_t sfa = __ldg(&wsp[(r16 * n_k64 + k64) * 16 + s_lane]);
+    for (int idx = lane; idx < tot_h; idx += 32) {
+      sm_h[idx] = __ldg(&l_h_nv.data[(tbase + (idx >> 3)) * qwords + k64 * 8 + (idx & 7)]);
+    }
+    if (lane < cnt) sm_hs[lane] = __ldg(&l_h_sc.data[(tbase + lane) * n_k64 + k64]);
+    __syncwarp();
+    uint32_t b0 = (g < cnt) ? sm_h[g * 8 + lt] : 0u;
+    uint32_t b1 = (g < cnt) ? sm_h[g * 8 + 4 + lt] : 0u;
+    uint32_t sfb0 = (g < cnt) ? sm_hs[g] : 0u;
+    ink_sm120_mma_nvfp4(acc0, a.x, a.y, a.z, a.w, b0, b1, sfa, sfb0);
+    if (has1) {
+      int g8 = 8 + g;
+      uint32_t b2 = (g8 < cnt) ? sm_h[g8 * 8 + lt] : 0u;
+      uint32_t b3 = (g8 < cnt) ? sm_h[g8 * 8 + 4 + lt] : 0u;
+      uint32_t sfb1 = (g8 < cnt) ? sm_hs[g8] : 0u;
+      ink_sm120_mma_nvfp4(acc1, a.x, a.y, a.z, a.w, b2, b3, sfa, sfb1);
+    }
+    __syncwarp();
+  }
+  int c0 = lt * 2, c1 = c0 + 1;
+  if (c0 < cnt) {
+    int64_t p0 = (int64_t)__ldg(&l_sorted_pair.data[tbase + c0]) * l_rows;
+    l_out.data[p0 + gr0] = acc0[0] * l_eff_scale;
+    l_out.data[p0 + gr1] = acc0[2] * l_eff_scale;
+  }
+  if (c1 < cnt) {
+    int64_t p1 = (int64_t)__ldg(&l_sorted_pair.data[tbase + c1]) * l_rows;
+    l_out.data[p1 + gr0] = acc0[1] * l_eff_scale;
+    l_out.data[p1 + gr1] = acc0[3] * l_eff_scale;
+  }
+  if (has1) {
+    int c2 = 8 + c0, c3 = c2 + 1;
+    if (c2 < cnt) {
+      int64_t p2 = (int64_t)__ldg(&l_sorted_pair.data[tbase + c2]) * l_rows;
+      l_out.data[p2 + gr0] = acc1[0] * l_eff_scale;
+      l_out.data[p2 + gr1] = acc1[2] * l_eff_scale;
+    }
+    if (c3 < cnt) {
+      int64_t p3 = (int64_t)__ldg(&l_sorted_pair.data[tbase + c3]) * l_rows;
+      l_out.data[p3 + gr0] = acc1[1] * l_eff_scale;
+      l_out.data[p3 + gr1] = acc1[3] * l_eff_scale;
+    }
+  }
+  ink_sm120_pdl_launch();
+#else
+  (void)l_eff_scale; (void)l_exp_nv_words; (void)l_exp_sc_words;
+  (void)l_w_nv; (void)l_w_sc; (void)l_h_nv; (void)l_h_sc;
+  (void)l_task_slot; (void)l_task_base; (void)l_task_cnt; (void)l_sorted_pair; (void)l_out;
 #endif
 }
 """
