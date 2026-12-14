@@ -740,7 +740,7 @@ static int l3_write_block_spans(const char *dst_path,
     l3_put_u64_le(bhdr + 24, quant_profile);
     memcpy(bhdr + 32, block_id, 32);
 
-    char tmp_path[1400];
+    char tmp_path[1536];
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", dst_path, (int)getpid());
     FILE *fp = psionic_fopen_0600_write(tmp_path);
     if (!fp) return -1;

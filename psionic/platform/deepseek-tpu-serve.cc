@@ -980,6 +980,17 @@ static PtStatus ds41_plan_shards_cb(int n_hosts, int local_devs_per_host, int tp
     coax_t_SpPlanStatus st = sp_plan_shards(
         (int64_t)n_hosts, (int64_t)local_devs_per_host, (int64_t)tp_ways, (int64_t)ep_ways,
         sb, sr, seed, ow, hb);
+    if (st != COAX_SpPlanStatus_ok) {
+        fprintf(stderr, "[psionic-deepseek-tpu] sp_plan_shards status=%d (n_hosts=%d local=%d tp=%d ep=%d n_shards=%zu seed0=%lld)\n",
+                (int)st, n_hosts, local_devs_per_host, tp_ways, ep_ways, n_shards,
+                (long long)(seed_host_bytes ? seed_host_bytes[0] : -1));
+        for (size_t i = 0; i < n_shards; i++) {
+            if (shard_bytes[i] <= 0 || shard_roles[i] > 3) {
+                fprintf(stderr, "  bad shard[%zu]: role=%u bytes=%lld\n", i, (unsigned)shard_roles[i], (long long)shard_bytes[i]);
+            }
+        }
+        fflush(stderr);
+    }
     return (st == COAX_SpPlanStatus_ok) ? PT_OK : PT_ARGUMENT;
 }
 
@@ -1429,8 +1440,13 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
         ? eng.cfg.engram_shard48_path : (eng.cfg.model_dir + "/model-00048-of-00048.safetensors");
 
     const bool remote_eng = pt_gcs_is_remote_uri(s47.c_str()) || pt_gcs_is_remote_uri(s48.c_str());
-    const bool want_sharded_eng = (eng.cfg.sharded_engram > 0) ||
-        (eng.cfg.sharded_engram < 0 && eng.cfg.num_nodes >= 2 && eng.gcfg.engram_ici_sum && remote_eng);
+    /* Concurrent sharded Engram requires >= 2 hosts; on single-host slices (e.g. v5p-8 with
+       440 GiB DDR5), overlapping 189 GiB Engram with 285 GiB shard staging exceeds host RAM,
+       so sequential post-upload Engram load keeps peak host RAM <= 285 GiB. */
+    const bool want_sharded_eng =
+        (eng.cfg.num_nodes >= 2) &&
+        ((eng.cfg.sharded_engram > 0) ||
+         (eng.cfg.sharded_engram < 0 && eng.gcfg.engram_ici_sum && remote_eng));
 
     int64_t eng_host_load[64] = {0};
     uint32_t my_eng_mask[2] = {0, 0};
@@ -1517,7 +1533,7 @@ static PtStatus init_ds41_real_weights(Ds41TpuEngine &eng) {
                            ? std::max(12, (eng.cfg.io_threads * 3) / 4)
                            : eng.cfg.io_threads;
     lopts.bearer_token = bearer_ptr;
-    lopts.seed_host_bytes = eng.sharded_engram ? eng_host_load : nullptr;
+    lopts.seed_host_bytes = eng_host_load;
     lopts.coax_ops = &coax_ops;
 
     st = pt_deepseek_tpu_stream_load(eng.cfg.model_dir.c_str(), &lcfg, &lopts, &eng.weights, err_buf, sizeof(err_buf));
@@ -3068,6 +3084,15 @@ static void *ds41_batch_worker_main(void *varg) {
                         eng.prom.spec_rounds_dspark.fetch_add(1, std::memory_order_relaxed);
                         eng.prom.obs_itl_ms((verify_ms + draft_ms) / (double)(n_acc + 1));
                         ps_batch_spec_observe(eng.batch_sched, 1, PS_SPEC_DSPARK, draft_k, n_acc, verify_ms, draft_ms);
+                        {
+                            uint64_t rds = eng.prom.spec_rounds_dspark.load(std::memory_order_relaxed);
+                            uint64_t acc = eng.prom.spec_accepted_total.load(std::memory_order_relaxed);
+                            pthread_mutex_lock(&eng.telem_mu);
+                            eng.last_spec_source = PS_SPEC_DSPARK;
+                            eng.last_spec_k = draft_k;
+                            eng.last_avg_accept = (rds > 0) ? (1.0 + (double)acc / (double)rds) : 1.0;
+                            pthread_mutex_unlock(&eng.telem_mu);
+                        }
                         if (n_acc > 0) {
                             (void)run_real_dspark_seed(eng, vtaps.data(), p, n_acc);
                         }

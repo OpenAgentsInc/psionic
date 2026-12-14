@@ -6218,9 +6218,11 @@ static PtStatus ds_stream_load_distributed(const char *model_dir,
                 plan_bytes[si] = (raw_sizes[si] > 0) ? (int64_t)raw_sizes[si] : 1;
             }
         }
+        int64_t zero_seed[64] = {0};
+        const int64_t *seed_ptr = opts->seed_host_bytes ? opts->seed_host_bytes : zero_seed;
         PtStatus pst = opts->coax_ops->plan_shards(
             eff_nodes, (int)stg->n_local, stg->tp_ways, stg->ep_ways,
-            plan_bytes, plan_roles, opts->seed_host_bytes, s_cnt,
+            plan_bytes, plan_roles, seed_ptr, s_cnt,
             shard_owners, host_planned_bytes);
         if (pst != PT_OK) {
             ds_loader_err(err_buf, err_cap, "sp_plan_shards failed (%d)", (int)pst);

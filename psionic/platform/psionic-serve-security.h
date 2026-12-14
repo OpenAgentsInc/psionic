@@ -634,7 +634,7 @@ PSIONIC_SEC_UNUSED static int psionic_seal_buf_to_file_v2(const void *plain_buf,
         return -1;
     }
 
-    char tmp_path[1152];
+    char tmp_path[1536];
 #ifdef _WIN32
     int pid_num = (int)GetCurrentProcessId();
 #else
