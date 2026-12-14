@@ -462,6 +462,38 @@ static int test_authority_rc10_primitives(void) {
         (coax_v_s32){ e_ofs, 129 }, (coax_v_s32){ g_tok, 32 }, (coax_v_s32){ s_slot, 32 });
     CHECK(ds.status == COAX_InklingLoopStatus_ok && ds.n_unique == 16 && ds.total_assignments == 32 && e_ofs[16] == 32);
 
+    /* RC-10 Box-2: #authority inkling_draft_tree_coalesce & inkling_moe_compact_budget */
+    {
+        int32_t ng[4]  = { 10, 11, 12, 13 };
+        int32_t ds[4]  = { 20, 21, 22, 23 };
+        float   dsp[4] = { 0.90f, 0.85f, 0.70f, 0.05f };
+        int32_t suf[3] = { 30, 31, 32 };
+        int32_t out_c[15] = {0};
+        coax_t_InklingDraftCoalesceResult c1 = inkling_draft_tree_coalesce(
+            (coax_rv_s32){ ng, 4 }, 4, 5,
+            (coax_rv_s32){ ds, 4 }, (coax_rv_f32){ dsp, 4 }, 4,
+            (coax_rv_s32){ suf, 3 }, 3, 15, 0.12f, 1.35f, (coax_v_s32){ out_c, 15 });
+        CHECK(c1.status == COAX_InklingLoopStatus_ok && c1.source == 1 && c1.count == 4 && out_c[0] == 10);
+
+        coax_t_InklingDraftCoalesceResult c2 = inkling_draft_tree_coalesce(
+            (coax_rv_s32){ ng, 4 }, 2, 2,
+            (coax_rv_s32){ ds, 4 }, (coax_rv_f32){ dsp, 4 }, 4,
+            (coax_rv_s32){ suf, 3 }, 3, 15, 0.12f, 1.35f, (coax_v_s32){ out_c, 15 });
+        CHECK(c2.status == COAX_InklingLoopStatus_ok && c2.source == 3 &&
+              c2.dspark_kept == 3 && c2.suffix_kept == 3 && c2.count == 6 &&
+              out_c[0] == 20 && out_c[2] == 22 && out_c[3] == 30 && out_c[5] == 32);
+
+        coax_t_InklingMoeCompactBudget b_q2 = inkling_moe_compact_budget(cfg, 1152, 2, 4, 8, 1);
+        CHECK(b_q2.status == COAX_InklingLoopStatus_ok && b_q2.quant_bits == 2 &&
+              b_q2.effective_loop_topk == 4 && b_q2.dense_and_lora_preserved &&
+              b_q2.active_bytes_per_step < 4000000000LL);
+        coax_t_InklingMoeCompactBudget b_q3 = inkling_moe_compact_budget(cfg, 1152, 3, 8, 8, 1);
+        CHECK(b_q3.status == COAX_InklingLoopStatus_ok && b_q3.quant_bits == 3 &&
+              b_q3.effective_loop_topk == 8 && b_q3.dense_and_lora_preserved);
+        coax_t_InklingMoeCompactBudget b_bad = inkling_moe_compact_budget(cfg, 1152, 2, 4, 8, 0);
+        CHECK(b_bad.status == COAX_InklingLoopStatus_shape);
+    }
+
     /* <|content_invoke_tool_json|>{ scanner check */
     const char *raw_tc = "prefix<|content_invoke_tool_json|>{\"name\":\"read_f";
     int64_t op_end = inkling_invoke_tool_open_end((coax_string){ raw_tc, (int64_t)strlen(raw_tc) });
@@ -618,6 +650,53 @@ static int test_gpu_session_l2_varloop_and_scaffold(const char *kernels_path) {
     ink_session_set_cache_policy(s, 99ULL, 1000LL, 5000LL, 1);
 
     ink_close(s);
+
+    /* 2c. RC-10 Box-2 Metal 4 Compact Recurrent MoE (Q2S4 2.25 bpw & Q3S4 3.25 bpw + loop_topk) lossless parity! */
+    if (strstr(kernels_path, ".metal") != NULL) {
+        const char *modes[2] = { "q2s4", "q3s4" };
+        for (int mi = 0; mi < 2; mi++) {
+            setenv("INK_MOE_COMPACT", modes[mi], 1);
+            setenv("INK_MOE_LOOP_TOPK", (mi == 0) ? "1" : "2", 1);
+            InkSession *cs = NULL;
+            if (ink_open_lora(model_path, kernels_path, lora_path, 512, 0, &cs, err, sizeof err) != 0) {
+                fprintf(stderr, "FAIL compact %s open: %s\n", modes[mi], err);
+                unsetenv("INK_MOE_COMPACT"); unsetenv("INK_MOE_LOOP_TOPK");
+                unlink(lora_path); unlink(model_path); rmdir(dir);
+                return 1;
+            }
+            int32_t c_gold[16] = {0}, c_got[16] = {0};
+            setenv("INK_NO_SPEC", "1", 1);
+            CHECK(ink_session_set_varloop(cs, 0, 0, 1.5f, 0.65f) == 0);
+            ink_reset(cs);
+            CHECK(ink_prefill(cs, prompt, 12, 1) == 0);
+            rng = 12345ULL;
+            for (int i = 0; i < 16; i++) {
+                c_gold[i] = ink_sample(cs, &greedy_sp, &rng);
+                CHECK(c_gold[i] >= 0 && c_gold[i] < ink_vocab_size(cs));
+                if (i + 1 < 16) CHECK(ink_step(cs, c_gold[i], 1) == 0);
+            }
+            unsetenv("INK_NO_SPEC");
+
+            ink_reset(cs);
+            int32_t c_ws[16];
+            for (int i = 0; i < 8; i++) c_ws[i] = c_gold[i];
+            for (int i = 8; i < 16; i++) c_ws[i] = 60 + i;
+            ink_session_feed_workspace_tokens(cs, c_ws, 16);
+            CHECK(ink_session_set_varloop(cs, 1, 1, 0.0f, 1.0f) == 0);
+            CHECK(ink_prefill(cs, prompt, 12, 1) == 0);
+            rng = 12345ULL;
+            for (int i = 0; i < 16; i++) {
+                c_got[i] = ink_sample(cs, &greedy_sp, &rng);
+                CHECK(c_got[i] == c_gold[i]);
+                if (i + 1 < 16) CHECK(ink_step(cs, c_got[i], 1) == 0);
+            }
+            fprintf(stderr, "[rc10-test] Metal 4 compact MoE %s lossless parity 16/16 exact!\n", modes[mi]);
+            ink_close(cs);
+        }
+        unsetenv("INK_MOE_COMPACT");
+        unsetenv("INK_MOE_LOOP_TOPK");
+    }
+
     unlink(lora_path);
     unlink(model_path);
     rmdir(dir);

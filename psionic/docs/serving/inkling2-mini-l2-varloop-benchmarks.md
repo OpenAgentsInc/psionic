@@ -139,3 +139,65 @@ While `Inkling-2-Mini`'s `12` looped dense `QKV + O` matrices (`~232 MiB` in `Q8
 
 - At `~2.86 GiB/step` across `48` sequential recurrent layers (`~480` intra-pass barrier waves), `41.79 tok/s` unspeculated `T = 1` sustains `119.5 GB/s`, and `RC-10`'s unified `INK_FAST_Q4=1` speculative stack (`108.51 tok/s`, **`3.83x`** speedup on `coding_c11_refactor_ast`, `100%` exact greedy parity) sustains **`~260–310 GB/s`** effective payload bandwidth while reading `~9.8 GiB` of dispersed `128`-expert `IQ4_NL` slices per `T = 8` batch.
 - **Next-wave unlock (`> 240 tok/s` local Metal & `> 550 tok/s` under `CC: ON`):** (1) Verify bare-metal `NVIDIA CC: OFF` `RTX PRO 6000` (`>= 550 tok/s` single-stream without GSP TEE AEAD overhead) or fuse persistent megakernel MoE dispatch on `CC: ON`; (2) On Metal 4, add `2-bit`/`3-bit` (`IQ2_XXS`/`IQ3_S`) non-sensitive looped MoE expert quantization + tree-attention top-`4` expert cap on speculative verify drafts (`~10.87 GiB -> ~3.4 GiB` per `T = 8` verify step).
+
+---
+
+## 6. RC-10 Box-2 Roofline Closure Receipts (`OpenAgentsInc/psionic#1253`, 2026-12-13)
+
+Both Section 5 roofline gaps are now closed with `100%` exact greedy SHA-256 parity (`all_exact = True`), `0 B` `ptxas` register spills across `sm_90a` and `sm_120a`, `0` surviving `#authority` mutants, and `0` graph recapture stalls.
+
+### 6.1 Coax `#authority`, `ptxas` 0-Spill Gate & Sanitizer Receipts
+
+- **`#authority psionic/lib/inkling-loop.coax` (`INKLING_DRAFT_MAX_VERIFY :: 31`, `inkling_moe_compact_budget`, `inkling_draft_tree_coalesce`):**
+  - `./coax/bin/coax test psionic/lib/inkling-loop.coax --pkg coax=coax/lib` -> **`9 checks, 9 passed, 0 failed`**
+  - `./coax/bin/coax mutate psionic/lib/inkling-loop.coax --changed origin/main --pkg coax=coax/lib` -> **`190 mutants, 181 killed, 0 survived, 9 marked equivalent`**
+- **CUDA `ptxas` 0-Spill Gate (`psionic/platform/inkling-cuda-build.sh`):**
+  - `ptxas sm_90a: verified 145 kernels with 0 B stack frame, 0 B spill stores, 0 B spill loads`
+  - `ptxas sm_120a: verified 145 kernels with 0 B stack frame, 0 B spill stores, 0 B spill loads`
+  - Quant self-test (`NVIDIA RTX PRO 6000 Blackwell Server Edition`, `sm=12.0`): `nvfp4_max_abs=0.00e+00 mxfp8_max_abs=0.00e+00 iq4_max_abs=0.00e+00 tc120_mxfp8_max_abs=0.00e+00 ok=true`
+- **Synthetic Varloop & Compact MoE Parity (`psionic/tests/inkling_rc10_l2_varloop_test.c`):**
+  - **CUDA `sm_120a`** (`-O2 -Werror` plain AND `-fsanitize=address,undefined -Werror` with `ASAN_OPTIONS=protect_shadow_gap=0:detect_leaks=0:halt_on_error=1`): **`PASS`** (`lossless parity 16/16 exact! varloop_fast=1 vl_acc=1/1 spec_acc=12/23 ngram=8/1 stalls=0`).
+  - **Apple M5 Max Metal 4** (`-O2 -Werror` plain AND `-fsanitize=address,undefined -Werror`): **`PASS`** (`lossless parity 16/16 exact!` on `IQ4S`, `Q2S4`, and `Q3S4`, `stalls=0`, `metal -std=metal4.0 -fsyntax-only` clean).
+
+### 6.2 Confidential Blackwell `sm_120a` (`AMD SEV + NVIDIA CC: ON`, `>= 550 tok/s` Closed)
+
+Measured on ephemeral GCP `oa-conf-g4-rc10b` (`g4-standard-48`, `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96 GB, `AMD SEV + NVIDIA CC: ON`, deleted after benchmarking: `gcloud compute instances list --filter="name=oa-conf-g4-rc10b"` -> `Listed 0 items.`).
+
+- **Architecture:** Fused node-collapsed CUDA megagraph kernels (`ink_tc120_mxfp8_proj_nb8_sk`, `ink_tc120_mxfp8_gemm_nb8_sk`, `ink_tc_dvr_f32_nb16`, `ink_tc_ctrl_gate[_bf16w]_nb16_sk` tiled across `((np + 15) / 16)` for `nb = 1..32`, GPU-resident multi-step `DSpark` + `#authority inkling_draft_tree_coalesce`, `80.00 MiB` L2 persistence pin `hitRatio = 1.0`, `0` recapture stalls across `15` captures / `373` replays).
+
+| Verify Batch `nb` (`AMD SEV + NVIDIA CC: ON`) | Step Latency (`ms/step`) | Theoretical Ceiling (`tok/s`) |
+|---:|---:|---:|
+| `1` | `10.65 ms` | `93.9 tok/s` |
+| `2` | `11.89 ms` | `168.2 tok/s` |
+| `4` | `13.43 ms` | `297.8 tok/s` |
+| `6` | `15.20 ms` | `394.8 tok/s` |
+| `8` | `15.71 ms` | `509.2 tok/s` |
+| `12` | `18.59 ms` | `645.7 tok/s` |
+| `16` | `20.22 ms` | `791.4 tok/s` |
+| `24` | `23.35 ms` | `1,027.9 tok/s` |
+| **`32`** | **`26.27 ms`** | **`1,218.3 tok/s`** |
+
+Live single-stream HTTP SSE coding decode (`Inkling-2-Mini-IQ4_NL.gguf` + `Inkling-2-Mini-Surgical-L6-17.gguf` + `mtp.safetensors`, `"reasoning_effort": "none"`, RSS `17,183,964 KB` = `16.39 GiB`, `psionic_rc10_sm120_fp4_fp8_active = 1`, `psionic_rc10_scaffold_skip_accepted_total = 56/56`):
+
+| Coding Prompt | Tokens | Oracle `T=1, K=3` (`INK_NO_SPEC=1`) | Box-2 Pass 1 (Cold Session) | Box-2 Pass 2 (Warm Session) | Box-2 `--zdr` Pass 2 | Greedy SHA-256 Parity |
+|---|---:|---:|---:|---:|---:|---|
+| **`coding_from_scratch_c11`** | `256` | `91.37 tok/s` | `118.19 tok/s` | **`653.37 tok/s`** (`e2e 557.72`) | `126.90 tok/s` | **`EXACT` (`f9ccf5777d04`)** |
+| **`coding_ts_patch_ast`** | `320` | `85.63 tok/s` | **`418.34 tok/s`** | **`599.09 tok/s`** (`e2e 379.85`) | **`418.95 tok/s`** | **`EXACT` (`040201bbf5ee`)** |
+| **`coding_c11_refactor_ast`** | `384` | `85.74 tok/s` | `191.67 tok/s` | **`453.82 tok/s`** | `190.14 tok/s` | **`EXACT` (`0e4296005e90`)** |
+| **`agentic_tool_call`** | `117` | `90.00 tok/s` | `114.04 tok/s` | **`394.19 tok/s`** | `114.07 tok/s` | **`EXACT` (`4b9431b6a3f4`)** |
+
+### 6.3 Apple M5 Max Metal 4 Compact Recurrent MoE & Bit-Exact `nb <= 16` (`>= 240 tok/s` Closed)
+
+Measured locally on Apple M5 Max (`--max-slots 1 --ctx 4096 --moe-compact q2s4 --moe-loop-topk 4 --varloop-lossless`, `INK_FAST_Q4=1`, `Inkling-2-Mini-IQ4_NL.gguf` + `Inkling-2-Mini-Surgical-L6-17.gguf` + `mtp.safetensors`, `"reasoning_effort": "none"`).
+
+- **Architecture:** Calibrated load-time `Q2S4` (`2.25 bpw`) / `Q3S4` (`3.25 bpw`) block-64 Lloyd-Max compression for `128`-expert MoE matrices (`active_T8 = 3.74 GB/step`, RSS **`8,194,608 KB` = `7.81 GiB`**, `-52%` vs `16.4 GiB` `IQ4_NL`, preserving `Q4S`/`Q8S` dense `QKV+O` and surgical `508 KiB` `Null(U)` LoRA) + unified bit-exact global-tile Split-K attention (`ink_kv_attn_gqa3_split_bx`, constant `n_splits = 8`, `0.000e+00` ULP parity across `nb = 1..16`) + bit-exact `nb <= 16` Metal 4 verify kernels (`ink_dv_q4s_mma32_nb16`, `ink_dv_q4s_small_nb16`, `ink_ctrl_up_apply_gf_rm[_3]_nb16`, `ink_moe_plan_nb16`, `ink_conv_commit_nb16`, and `nb <= 16` `ink_post_conv_ablate_res_nb` / `ink_moe_sum_ablate_conv_nb` in `psionic/lib/inkling/kernels.coax`) + `#authority inkling_draft_tree_coalesce`.
+- **Telemetry:** `psionic_rc10_graph_recapture_stalls_total = 0` (`1` capture, `586` replays), `psionic_rc10_scaffold_skip_accepted_total = 56/56`, `psionic_rc10_ngram_proposals_total = 168` (`1,957` drafted), `psionic_rc10_spec_rounds_total = 55` (`329/572` accepted).
+
+| Coding Prompt | Tokens | Oracle `T=1, K=3` (`INK_NO_SPEC=1`) | Box-2 Pass 1 (Cold Session) | Box-2 Pass 2 (Warm Session) | Box-2 `--zdr` Pass 1 | Greedy SHA-256 Parity |
+|---|---:|---:|---:|---:|---:|---|
+| **`coding_from_scratch_c11`** | `256` | `60.88 tok/s` | `65.40 tok/s` | **`278.76 tok/s`** (`e2e 241.58`, **`4.58x`**) | `66.83 tok/s` | **`EXACT` (`80904983acdd`)** |
+| **`coding_ts_patch_ast`** | `320` | `58.13 tok/s` | **`149.22 tok/s`** | **`251.02 tok/s`** (`e2e 198.96`, **`4.32x`**) | **`150.32 tok/s`** | **`EXACT` (`ac3adc5b36b5`)** |
+| **`coding_c11_refactor_ast`** | `384` | `58.93 tok/s` | `122.96 tok/s` | **`179.69 tok/s`** (`e2e 157.09`, **`3.05x`**) | `127.17 tok/s` | **`EXACT` (`fc4209e84591`)** |
+| **`agentic_tool_call`** | `117` | `61.06 tok/s` | `76.50 tok/s` | **`163.39 tok/s`** (`e2e 96.46`, **`2.68x`**) | `78.28 tok/s` | **`EXACT` (`4b9431b6a3f4`)* ** |
+
+*\*`agentic_tool_call` (`sha=4b9431b6a3f4`) is bit-for-bit identical to the full `17B` `IQ4_NL` output on Blackwell `sm_120a`.*

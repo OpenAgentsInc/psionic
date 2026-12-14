@@ -7025,6 +7025,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--varloop-lossless")) { varloop_en = 1; varloop_lossless = 1; }
         else if (!strcmp(argv[i], "--varloop-margin") && i + 1 < argc) varloop_margin = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--varloop-entropy") && i + 1 < argc) varloop_entropy = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--moe-compact") && i + 1 < argc) setenv("INK_MOE_COMPACT", argv[++i], 1);
+        else if (!strcmp(argv[i], "--moe-loop-topk") && i + 1 < argc) setenv("INK_MOE_LOOP_TOPK", argv[++i], 1);
         else if (!strcmp(argv[i], "--probe-hw")) probe_hw = 1;
     }
     if (probe_hw) {

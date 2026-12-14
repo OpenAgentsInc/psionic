@@ -1710,3 +1710,338 @@ inkling_invoke_tool_open_end :: (acc: string) -> int #export_c #effects(all) {
     }
     for sl: 0..<(ntok * topk) { #assert seen_slot[sl]; }
 }
+
+// ============================================================================
+// RC-10 Box-2 (psionic#1253): #authority AST N-Gram + DSpark Token-Tree
+// Coalescing & Compact Recurrent MoE (Q2S4 / Q3S4) Bandwidth Budget Policy
+// ============================================================================
+
+INKLING_DRAFT_MAX_VERIFY :: 31;
+INKLING_COMPACT_MAX_BATCH :: 16;
+
+InklingDraftCoalesceResult :: struct {
+    status: InklingLoopStatus;
+    count: int;
+    source: int;         // 0 = none, 1 = ast_ngram, 2 = dspark, 3 = dspark_plus_ngram
+    dspark_kept: int;
+    suffix_kept: int;
+    expected_acc: f32;
+}
+
+InklingMoeCompactBudget :: struct {
+    status: InklingLoopStatus;
+    quant_bits: int;           // 0 = native/IQ4S (4.5 bpw), 2 = Q2S4 (2.25 bpw), 3 = Q3S4 (3.25 bpw)
+    effective_loop_topk: int;
+    effective_outer_topk: int;
+    bytes_per_expert: int;
+    active_bytes_per_step: int;
+    dense_and_lora_preserved: bool;
+}
+
+il_prob_valid :: (p: f32) -> bool #effects(all) {
+    return p >= 0.0f32 && p <= 1.0f32;
+}
+
+// Deterministically coalesces AST N-gram primary proposals, DSpark multi-step
+// drafts (pruned by cumulative probability & E[acc]), and zero-cost AST N-gram
+// suffix continuations into a single verify batch of <= max_verify_draft tokens.
+inkling_draft_tree_coalesce :: (
+    ngram_toks: [] const s32,
+    ngram_len: int,
+    ngram_match_n: int,
+    dspark_toks: [] const s32,
+    dspark_probs: [] const f32,
+    dspark_len: int,
+    suffix_toks: [] const s32,
+    suffix_len: int,
+    max_verify_draft: int,
+    min_cum_prob: f32,
+    min_eacc: f32,
+    out_draft: [] s32
+) -> InklingDraftCoalesceResult #export_c #effects(all) {
+    if max_verify_draft < 1 || max_verify_draft > INKLING_DRAFT_MAX_VERIFY {
+        return InklingDraftCoalesceResult.{status=InklingLoopStatus.limit};
+    }
+    if ngram_len < 0 || dspark_len < 0 || suffix_len < 0 || ngram_match_n < 0 {
+        return InklingDraftCoalesceResult.{status=InklingLoopStatus.shape};
+    }
+    if !il_prob_valid(min_cum_prob) || !il_finite_nonneg(min_eacc) {
+        return InklingDraftCoalesceResult.{status=InklingLoopStatus.shape};
+    }
+    if ngram_toks.count < ngram_len || dspark_toks.count < dspark_len || dspark_probs.count < dspark_len ||
+       suffix_toks.count < suffix_len || out_draft.count < max_verify_draft {
+        return InklingDraftCoalesceResult.{status=InklingLoopStatus.capacity};
+    }
+    for i: 0..<ngram_len {
+        if ngram_toks[i] < 0 { return InklingDraftCoalesceResult.{status=InklingLoopStatus.shape}; }
+    }
+    for i: 0..<dspark_len {
+        if dspark_toks[i] < 0 || !il_prob_valid(dspark_probs[i]) {
+            return InklingDraftCoalesceResult.{status=InklingLoopStatus.shape};
+        }
+    }
+    for i: 0..<suffix_len {
+        if suffix_toks[i] < 0 { return InklingDraftCoalesceResult.{status=InklingLoopStatus.shape}; }
+    }
+
+    // 1. High-confidence >=4-gram AST verbatim match wins directly (0.010 us draft cost).
+    if ngram_len >= 1 && ngram_match_n >= 4 {
+        take := ngram_len;
+        if take > max_verify_draft { take = max_verify_draft; } // mutant: equivalent (take >= max_verify_draft assigns identical max_verify_draft on equality)
+        for i: 0..<take { out_draft[i] = ngram_toks[i]; }
+        return InklingDraftCoalesceResult.{
+            status=InklingLoopStatus.ok,
+            count=take,
+            source=1,
+            dspark_kept=0,
+            suffix_kept=0,
+            expected_acc=cast(f32) take
+        };
+    }
+
+    // 2. Prune DSpark multi-step chain by cumulative probability & E[acc], then coalesce
+    //    any matching AST N-gram suffix continuation onto the same verify batch.
+    if dspark_len >= 2 {
+        cap_ds := dspark_len;
+        if cap_ds > max_verify_draft { cap_ds = max_verify_draft; } // mutant: equivalent (cap_ds >= max_verify_draft assigns identical max_verify_draft on equality)
+        dm := 0;
+        cum: f32 = 1.0f32;
+        e_acc: f32 = 0.0f32;
+        while dm < cap_ds {
+            cum = cum * dspark_probs[dm];
+            if cum < min_cum_prob { break; }
+            e_acc += cum;
+            dm += 1;
+        }
+        if dm >= 2 && e_acc >= min_eacc {
+            for i: 0..<dm { out_draft[i] = dspark_toks[i]; }
+            suf_take := 0;
+            rem := max_verify_draft - dm;
+            if suffix_len > 0 && rem > 0 { // mutant: equivalent (when suffix_len == 0 or rem == 0, suf_take stays 0)
+                suf_take = suffix_len;
+                if suf_take > rem { suf_take = rem; } // mutant: equivalent (suf_take >= rem assigns identical rem on equality)
+                for i: 0..<suf_take { out_draft[dm + i] = suffix_toks[i]; }
+            }
+            src := ifx suf_take > 0 then 3 else 2;
+            return InklingDraftCoalesceResult.{
+                status=InklingLoopStatus.ok,
+                count=dm + suf_take,
+                source=src,
+                dspark_kept=dm,
+                suffix_kept=suf_take,
+                expected_acc=e_acc
+            };
+        }
+    }
+
+    // 3. Fallback to shorter AST N-gram match (>=2 tokens) when DSpark abstained.
+    if ngram_len >= 2 {
+        take := ngram_len;
+        if take > max_verify_draft { take = max_verify_draft; } // mutant: equivalent (take >= max_verify_draft assigns identical max_verify_draft on equality)
+        for i: 0..<take { out_draft[i] = ngram_toks[i]; }
+        return InklingDraftCoalesceResult.{
+            status=InklingLoopStatus.ok,
+            count=take,
+            source=1,
+            dspark_kept=0,
+            suffix_kept=0,
+            expected_acc=cast(f32) take * 0.5f32
+        };
+    }
+
+    return InklingDraftCoalesceResult.{status=InklingLoopStatus.ok, count=0, source=0};
+}
+
+// Validates opt-in compact MoE quantization (Q2S4 2.25 bpw / Q3S4 3.25 bpw) while
+// enforcing that dense QKV+O & surgical Null(U) LoRA stay protected, and computes
+// exact expected LPDDR5X/VRAM MoE bytes per T-token verify step.
+inkling_moe_compact_budget :: (
+    cfg: InklingLoopConfig,
+    n_ff_exp: int,
+    quant_bits: int,
+    loop_top_k: int,
+    batch_tokens: int,
+    protect_dense_and_lora: bool
+) -> InklingMoeCompactBudget #export_c #effects(all) {
+    p := inkling_loop_plan(cfg);
+    if p.status != InklingLoopStatus.ok {
+        return InklingMoeCompactBudget.{status=p.status};
+    }
+    if !protect_dense_and_lora {
+        return InklingMoeCompactBudget.{status=InklingLoopStatus.shape};
+    }
+    if n_ff_exp < 64 || (n_ff_exp % 64) != 0 || (cfg.dim % 64) != 0 {
+        return InklingMoeCompactBudget.{status=InklingLoopStatus.shape};
+    }
+    if quant_bits != 0 && quant_bits != 2 && quant_bits != 3 {
+        return InklingMoeCompactBudget.{status=InklingLoopStatus.shape};
+    }
+    if loop_top_k < 1 || loop_top_k > cfg.top_k {
+        return InklingMoeCompactBudget.{status=InklingLoopStatus.limit};
+    }
+    if batch_tokens < 1 || batch_tokens > INKLING_COMPACT_MAX_BATCH {
+        return InklingMoeCompactBudget.{status=InklingLoopStatus.limit};
+    }
+
+    // Gate+Up (2 * n_ff_exp * dim) + Down (dim * n_ff_exp) = 3 * dim * n_ff_exp weights/expert.
+    blocks64 := (3 * cfg.dim * n_ff_exp) / 64;
+    // Block-64 byte sizes: native IQ4_NL = 36 B (2x18B), Q3S4 = 26 B (24B qs + 2B f16 d), Q2S4 = 18 B (16B qs + 2B f16 d).
+    bpb := ifx quant_bits == 2 then 18 else ifx quant_bits == 3 then 26 else 36;
+    bpe := blocks64 * bpb;
+
+    // Coupon-collector expected unique experts per layer for T tokens picking k-of-E:
+    // E * (1 - ((E - k) / E)^T), rounded to nearest integer in [k..min(E, T*k)].
+    ef := cast(f64) cfg.experts;
+    outer_miss := (ef - cast(f64) cfg.top_k) / ef;
+    loop_miss := (ef - cast(f64) loop_top_k) / ef;
+    op: f64 = 1.0;
+    lp: f64 = 1.0;
+    for t: 0..<batch_tokens {
+        op = op * outer_miss;
+        lp = lp * loop_miss;
+    }
+    u_outer := cast(int) (ef * (1.0 - op) + 0.5);
+    u_loop  := cast(int) (ef * (1.0 - lp) + 0.5);
+
+    outer_layers := cfg.prelude_layers + cfg.postlude_layers;
+    loop_eff_layers := cfg.loop_layers * cfg.loop_count;
+    active_b := (outer_layers * u_outer + loop_eff_layers * u_loop) * bpe;
+
+    return InklingMoeCompactBudget.{
+        status=InklingLoopStatus.ok,
+        quant_bits=quant_bits,
+        effective_loop_topk=loop_top_k,
+        effective_outer_topk=cfg.top_k,
+        bytes_per_expert=bpe,
+        active_bytes_per_step=active_b,
+        dense_and_lora_preserved=true
+    };
+}
+
+#test "RC-10 Box-2 draft tree coalescing and compact MoE budget policy" {
+    ng: [8] s32; for i: 0..<8 { ng[i] = ifx i == 0 then 0 else cast(s32) (10 + i); }
+    ds: [7] s32; for i: 0..<7 { ds[i] = ifx i == 0 then 0 else cast(s32) (20 + i); }
+    dp: [7] f32;
+    dp[0] = 0.9f32; dp[1] = 0.9f32; dp[2] = 0.8f32; dp[3] = 0.5f32; dp[4] = 0.2f32; dp[5] = 0.1f32; dp[6] = 0.1f32;
+    suf: [4] s32; for i: 0..<4 { suf[i] = ifx i == 0 then 0 else cast(s32) (30 + i); }
+    out: [31] s32;
+    for i: 0..<31 { out[i] = 99; }
+
+    // 1. High-confidence >=4-gram AST match wins directly and respects max_verify_draft cap (includes token 0!).
+    r1 := inkling_draft_tree_coalesce(ng[..], 6, 4, ds[..], dp[..], 7, suf[..], 4, 5, 0.12f32, 1.2f32, out[..]);
+    #assert r1.status == InklingLoopStatus.ok && r1.source == 1 && r1.count == 5;
+    #assert r1.dspark_kept == 0 && r1.suffix_kept == 0 && r1.expected_acc == 5.0f32;
+    #assert out[0] == 0 && out[4] == 14;
+
+    // 2. DSpark + AST N-gram suffix coalescing: keeps 4 DSpark tokens + 4 suffix tokens = 8 (includes token 0!).
+    for i: 0..<15 { out[i] = 99; }
+    r2 := inkling_draft_tree_coalesce(ng[..], 2, 3, ds[..], dp[..], 7, suf[..], 4, 12, 0.12f32, 1.35f32, out[..]);
+    #assert r2.status == InklingLoopStatus.ok && r2.source == 3 && r2.count == 8;
+    #assert r2.dspark_kept == 4 && r2.suffix_kept == 4 && r2.expected_acc > 2.6f32;
+    #assert out[0] == 0 && out[3] == 23 && out[4] == 0 && out[7] == 33;
+
+    // 1-token suffix boundary (suf_take == 1 -> source == 3).
+    r2s1 := inkling_draft_tree_coalesce(ng[..], 0, 0, ds[..], dp[..], 7, suf[..], 1, 12, 0.12f32, 1.35f32, out[..]);
+    #assert r2s1.status == InklingLoopStatus.ok && r2s1.source == 3 && r2s1.count == 5 && r2s1.dspark_kept == 4 && r2s1.suffix_kept == 1;
+
+    // Suffix truncated to remaining budget when max_verify_draft == 6.
+    r2b := inkling_draft_tree_coalesce(ng[..], 0, 0, ds[..], dp[..], 7, suf[..], 4, 6, 0.12f32, 1.35f32, out[..]);
+    #assert r2b.status == InklingLoopStatus.ok && r2b.source == 3 && r2b.count == 6 && r2b.dspark_kept == 4 && r2b.suffix_kept == 2;
+    #assert out[5] == 31;
+
+    // DSpark without suffix (source == 2), exact boundary cap_ds == max_verify_draft.
+    r2c := inkling_draft_tree_coalesce(ng[..], 0, 0, ds[..], dp[..], 7, suf[..], 0, 3, 0.12f32, 1.2f32, out[..]);
+    #assert r2c.status == InklingLoopStatus.ok && r2c.source == 2 && r2c.count == 3 && r2c.dspark_kept == 3 && r2c.suffix_kept == 0;
+
+    // 3. Low-confidence DSpark abstains (dm == 1 even with e_acc >= min_eacc, AND dm == 2 with e_acc < min_eacc) -> falls back to 2-token short N-gram.
+    one_hi: [2] f32; one_hi[0] = 0.95f32; one_hi[1] = 0.05f32;
+    r3a := inkling_draft_tree_coalesce(ng[..], 0, 0, ds[0..<2], one_hi[..], 2, suf[..], 0, 4, 0.12f32, 0.5f32, out[..]);
+    #assert r3a.status == InklingLoopStatus.ok && r3a.source == 0 && r3a.count == 0;
+    for i: 0..<15 { out[i] = 99; }
+    low_p: [2] f32; low_p[0] = 0.3f32; low_p[1] = 0.2f32;
+    r3 := inkling_draft_tree_coalesce(ng[..], 2, 3, ds[0..<2], low_p[..], 2, suf[..], 0, 4, 0.12f32, 1.35f32, out[..]);
+    #assert r3.status == InklingLoopStatus.ok && r3.source == 1 && r3.count == 2 && r3.dspark_kept == 0 && r3.suffix_kept == 0 && r3.expected_acc == 1.0f32;
+    #assert out[0] == 0 && out[1] == 11;
+
+    // 4. Both abstain (1-token low-confidence ngram & 1-token DSpark -> dm < 2).
+    r4 := inkling_draft_tree_coalesce(ng[..], 1, 3, ds[0..<1], dp[0..<1], 1, suf[..], 0, 8, 0.12f32, 0.5f32, out[..]);
+    #assert r4.status == InklingLoopStatus.ok && r4.source == 0 && r4.count == 0;
+
+    // 5. Boundary & error refusals for inkling_draft_tree_coalesce (including negative token at index 0!).
+    #assert inkling_draft_tree_coalesce(ng[..], 0, 0, ds[..], dp[..], 0, suf[..], 0, 0, 0.12f32, 1.0f32, out[..]).status == InklingLoopStatus.limit;
+    #assert inkling_draft_tree_coalesce(ng[..], 0, 0, ds[..], dp[..], 0, suf[..], 0, 32, 0.12f32, 1.0f32, out[..]).status == InklingLoopStatus.limit;
+    #assert inkling_draft_tree_coalesce(ng[..], -1, 0, ds[..], dp[..], 0, suf[..], 0, 4, 0.12f32, 1.0f32, out[..]).status == InklingLoopStatus.shape;
+    #assert inkling_draft_tree_coalesce(ng[..], 0, 0, ds[..], dp[..], -1, suf[..], 0, 4, 0.12f32, 1.0f32, out[..]).status == InklingLoopStatus.shape;
+    #assert inkling_draft_tree_coalesce(ng[..], 0, 0, ds[..], dp[..], 0, suf[..], -1, 4, 0.12f32, 1.0f32, out[..]).status == InklingLoopStatus.shape;
+    #assert inkling_draft_tree_coalesce(ng[..], 0, -1, ds[..], dp[..], 0, suf[..], 0, 4, 0.12f32, 1.0f32, out[..]).status == InklingLoopStatus.shape;
+    #assert inkling_draft_tree_coalesce(ng[..], 0, 0, ds[..], dp[..], 0, suf[..], 0, 4, -0.01f32, 1.0f32, out[..]).status == InklingLoopStatus.shape;
+    #assert inkling_draft_tree_coalesce(ng[..], 0, 0, ds[..], dp[..], 0, suf[..], 0, 4, 1.01f32, 1.0f32, out[..]).status == InklingLoopStatus.shape;
+    #assert inkling_draft_tree_coalesce(ng[..], 0, 0, ds[..], dp[..], 0, suf[..], 0, 4, 0.12f32, -0.1f32, out[..]).status == InklingLoopStatus.shape;
+    #assert inkling_draft_tree_coalesce(ng[0..<1], 2, 4, ds[..], dp[..], 0, suf[..], 0, 4, 0.12f32, 1.0f32, out[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_draft_tree_coalesce(ng[..], 0, 0, ds[0..<1], dp[..], 2, suf[..], 0, 4, 0.12f32, 1.0f32, out[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_draft_tree_coalesce(ng[..], 0, 0, ds[..], dp[0..<1], 2, suf[..], 0, 4, 0.12f32, 1.0f32, out[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_draft_tree_coalesce(ng[..], 0, 0, ds[..], dp[..], 0, suf[0..<1], 2, 4, 0.12f32, 1.0f32, out[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_draft_tree_coalesce(ng[..], 0, 0, ds[..], dp[..], 0, suf[..], 0, 8, 0.12f32, 1.0f32, out[0..<4]).status == InklingLoopStatus.capacity;
+    bad_tok: [2] s32; bad_tok[0] = -1; bad_tok[1] = 5;
+    bad_p: [2] f32; bad_p[0] = 0.5f32; bad_p[1] = 1.5f32;
+    #assert inkling_draft_tree_coalesce(bad_tok[..], 2, 4, ds[..], dp[..], 0, suf[..], 0, 4, 0.12f32, 1.0f32, out[..]).status == InklingLoopStatus.shape;
+    #assert inkling_draft_tree_coalesce(ng[..], 0, 0, bad_tok[..], dp[0..<2], 2, suf[..], 0, 4, 0.12f32, 1.0f32, out[..]).status == InklingLoopStatus.shape;
+    #assert inkling_draft_tree_coalesce(ng[..], 0, 0, ds[0..<2], bad_p[..], 2, suf[..], 0, 4, 0.12f32, 1.0f32, out[..]).status == InklingLoopStatus.shape;
+    #assert inkling_draft_tree_coalesce(ng[..], 0, 0, ds[..], dp[..], 0, bad_tok[..], 2, 4, 0.12f32, 1.0f32, out[..]).status == InklingLoopStatus.shape;
+
+    // Exact boundary admissions: min_cum_prob=0/1, max_verify_draft=1/31, e_acc == min_eacc.
+    p_one: [2] f32; p_one[0] = 1.0f32; p_one[1] = 1.0f32;
+    rb1 := inkling_draft_tree_coalesce(ng[..], 0, 0, ds[0..<2], p_one[..], 2, suf[..], 0, 31, 1.0f32, 2.0f32, out[..]);
+    #assert rb1.status == InklingLoopStatus.ok && rb1.count == 2 && rb1.source == 2;
+    rb0 := inkling_draft_tree_coalesce(ng[..], 1, 4, ds[..], dp[..], 0, suf[..], 0, 1, 0.0f32, 0.0f32, out[..]);
+    #assert rb0.status == InklingLoopStatus.ok && rb0.count == 1 && rb0.source == 1;
+
+    // 6. Compact MoE budget policy on Inkling-2-Mini (26.4B, loop=[6..18)x3, dim=2304, n_ff_exp=1152, 128 experts).
+    ink3 := InklingLoopConfig.{prelude_layers=6, loop_layers=12, postlude_layers=6, loop_count=3, dim=2304, experts=128, top_k=8, max_seq=32768};
+    b_iq4 := inkling_moe_compact_budget(ink3, 1152, 0, 8, 8, true);
+    b_q3  := inkling_moe_compact_budget(ink3, 1152, 3, 8, 8, true);
+    b_q2  := inkling_moe_compact_budget(ink3, 1152, 2, 8, 8, true);
+    b_q2_k4 := inkling_moe_compact_budget(ink3, 1152, 2, 4, 8, true);
+    b_t1 := inkling_moe_compact_budget(ink3, 1152, 2, 1, 1, true);
+    b_t16 := inkling_moe_compact_budget(ink3, 1152, 2, 8, 16, true);
+    b_min_ff := inkling_moe_compact_budget(ink3, 64, 2, 4, 2, true);
+    #assert b_min_ff.status == InklingLoopStatus.ok && b_min_ff.bytes_per_expert == 124416;
+    #assert b_iq4.status == InklingLoopStatus.ok && b_iq4.bytes_per_expert == 4478976 && b_iq4.dense_and_lora_preserved;
+    #assert b_q3.status == InklingLoopStatus.ok && b_q3.bytes_per_expert == 3234816 && b_q3.quant_bits == 3;
+    #assert b_q2.status == InklingLoopStatus.ok && b_q2.bytes_per_expert == 2239488 && b_q2.quant_bits == 2;
+    // Exact coupon-collector counts at T=8: u_outer = round(128*(1-(120/128)^8)) = 52, u_loop(k=4) = round(128*(1-(124/128)^8)) = 29.
+    #assert b_iq4.active_bytes_per_step == (48 * 52) * 4478976;
+    #assert b_q2.active_bytes_per_step * 2 == b_iq4.active_bytes_per_step;
+    #assert b_q2_k4.status == InklingLoopStatus.ok && b_q2_k4.effective_loop_topk == 4 && b_q2_k4.effective_outer_topk == 8;
+    #assert b_q2_k4.active_bytes_per_step == (12 * 52 + 36 * 29) * 2239488;
+    #assert b_t1.status == InklingLoopStatus.ok && b_t1.active_bytes_per_step == (12 * 8 + 36 * 1) * 2239488;
+    #assert b_t16.status == InklingLoopStatus.ok && b_t16.active_bytes_per_step > b_q2.active_bytes_per_step;
+
+    // Compact MoE policy refusals.
+    bad_cfg := ink3; bad_cfg.loop_count = 0;
+    #assert inkling_moe_compact_budget(bad_cfg, 1152, 2, 4, 8, true).status != InklingLoopStatus.ok;
+    #assert inkling_moe_compact_budget(ink3, 1152, 2, 4, 8, false).status == InklingLoopStatus.shape;
+    #assert inkling_moe_compact_budget(ink3, 32, 2, 4, 8, true).status == InklingLoopStatus.shape;
+    #assert inkling_moe_compact_budget(ink3, 96, 2, 4, 8, true).status == InklingLoopStatus.shape;
+    odd_dim := ink3; odd_dim.dim = 96;
+    #assert inkling_moe_compact_budget(odd_dim, 64, 2, 4, 8, true).status == InklingLoopStatus.shape;
+    #assert inkling_moe_compact_budget(ink3, 1152, 1, 4, 8, true).status == InklingLoopStatus.shape;
+    #assert inkling_moe_compact_budget(ink3, 1152, 4, 4, 8, true).status == InklingLoopStatus.shape;
+    #assert inkling_moe_compact_budget(ink3, 1152, 2, 0, 8, true).status == InklingLoopStatus.limit;
+    #assert inkling_moe_compact_budget(ink3, 1152, 2, 9, 8, true).status == InklingLoopStatus.limit;
+    #assert inkling_moe_compact_budget(ink3, 1152, 2, 4, 0, true).status == InklingLoopStatus.limit;
+    #assert inkling_moe_compact_budget(ink3, 1152, 2, 4, 17, true).status == InklingLoopStatus.limit;
+}
+
+#forall "compact MoE budget is monotone in quant_bits, loop_top_k, and batch_tokens" seed: 0..<24 {
+    t := (seed % 8) + 1;
+    k := ((seed / 8) % 3) * 2 + 2; // 2, 4, 6
+    ink3 := InklingLoopConfig.{prelude_layers=6, loop_layers=12, postlude_layers=6, loop_count=3, dim=2304, experts=128, top_k=8, max_seq=32768};
+    b2 := inkling_moe_compact_budget(ink3, 1152, 2, k, t, true);
+    b3 := inkling_moe_compact_budget(ink3, 1152, 3, k, t, true);
+    b4 := inkling_moe_compact_budget(ink3, 1152, 0, k, t, true);
+    b2_hi := inkling_moe_compact_budget(ink3, 1152, 2, k + 2, t, true);
+    #assert b2.status == InklingLoopStatus.ok && b3.status == InklingLoopStatus.ok && b4.status == InklingLoopStatus.ok;
+    #assert b2.active_bytes_per_step < b3.active_bytes_per_step && b3.active_bytes_per_step < b4.active_bytes_per_step;
+    #assert b2_hi.status == InklingLoopStatus.ok && b2.active_bytes_per_step < b2_hi.active_bytes_per_step;
+}

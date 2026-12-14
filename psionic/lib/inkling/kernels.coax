@@ -5885,13 +5885,15 @@ ink_ablate_dir :: (item:int,dim:int,dir_off:int,dirs:[]f32,x:[]f32) #export_c #e
 }
 
 // Single-TG fused direction ablation + 4-tap post-shortconv + optional residual for nb=1..8 tokens (1 barrier, am_simd_sum).
-// items = 1, 256 threads. Preserves exact sequential conv state and raw_log for verify rewind.
+// items = 1, 256 threads. Preserves exact sequential conv state and raw_log for verify rewind (nb=1..16).
 ink_post_conv_ablate_res_nb :: (item:int,dim:int,nb:int,add_res:int,update_hist:int,raw_in:[]f32,dir_off:int,dirs:[]f32,cw:[]f32,hist:[]f32,res:[]f32,raw_log:[]f32,out:[]f32) #export_c #effects(all) {
     p0:[256]f32;p1:[256]f32;p2:[256]f32;p3:[256]f32;
     p4:[256]f32;p5:[256]f32;p6:[256]f32;p7:[256]f32;
+    p8:[256]f32;p9:[256]f32;p10:[256]f32;p11:[256]f32;
+    p12:[256]f32;p13:[256]f32;p14:[256]f32;p15:[256]f32;
     for thread:0..<INK_NT {
-        s0:f32=0;s1:f32=0;s2:f32=0;s3:f32=0;
-        s4:f32=0;s5:f32=0;s6:f32=0;s7:f32=0;
+        s0:f32=0;s1:f32=0;s2:f32=0;s3:f32=0;s4:f32=0;s5:f32=0;s6:f32=0;s7:f32=0;
+        s8:f32=0;s9:f32=0;s10:f32=0;s11:f32=0;s12:f32=0;s13:f32=0;s14:f32=0;s15:f32=0;
         for k:0..<(dim+255)/256 {
             r:=k*256+thread;
             if r<dim {
@@ -5904,12 +5906,20 @@ ink_post_conv_ablate_res_nb :: (item:int,dim:int,nb:int,add_res:int,update_hist:
                 if nb>5 { s5+=raw_in[5*dim+r]*dv; }
                 if nb>6 { s6+=raw_in[6*dim+r]*dv; }
                 if nb>7 { s7+=raw_in[7*dim+r]*dv; }
+                if nb>8 { s8+=raw_in[8*dim+r]*dv; }
+                if nb>9 { s9+=raw_in[9*dim+r]*dv; }
+                if nb>10 { s10+=raw_in[10*dim+r]*dv; }
+                if nb>11 { s11+=raw_in[11*dim+r]*dv; }
+                if nb>12 { s12+=raw_in[12*dim+r]*dv; }
+                if nb>13 { s13+=raw_in[13*dim+r]*dv; }
+                if nb>14 { s14+=raw_in[14*dim+r]*dv; }
+                if nb>15 { s15+=raw_in[15*dim+r]*dv; }
             }
         }
-        p0[thread]=am_simd_sum(s0);p1[thread]=am_simd_sum(s1);
-        p2[thread]=am_simd_sum(s2);p3[thread]=am_simd_sum(s3);
-        p4[thread]=am_simd_sum(s4);p5[thread]=am_simd_sum(s5);
-        p6[thread]=am_simd_sum(s6);p7[thread]=am_simd_sum(s7);
+        p0[thread]=am_simd_sum(s0);p1[thread]=am_simd_sum(s1);p2[thread]=am_simd_sum(s2);p3[thread]=am_simd_sum(s3);
+        p4[thread]=am_simd_sum(s4);p5[thread]=am_simd_sum(s5);p6[thread]=am_simd_sum(s6);p7[thread]=am_simd_sum(s7);
+        p8[thread]=am_simd_sum(s8);p9[thread]=am_simd_sum(s9);p10[thread]=am_simd_sum(s10);p11[thread]=am_simd_sum(s11);
+        p12[thread]=am_simd_sum(s12);p13[thread]=am_simd_sum(s13);p14[thread]=am_simd_sum(s14);p15[thread]=am_simd_sum(s15);
     }
     for thread:0..<INK_NT {
         al0:=p0[0]+p0[32]+p0[64]+p0[96]+p0[128]+p0[160]+p0[192]+p0[224];
@@ -5920,6 +5930,14 @@ ink_post_conv_ablate_res_nb :: (item:int,dim:int,nb:int,add_res:int,update_hist:
         al5:=p5[0]+p5[32]+p5[64]+p5[96]+p5[128]+p5[160]+p5[192]+p5[224];
         al6:=p6[0]+p6[32]+p6[64]+p6[96]+p6[128]+p6[160]+p6[192]+p6[224];
         al7:=p7[0]+p7[32]+p7[64]+p7[96]+p7[128]+p7[160]+p7[192]+p7[224];
+        al8:=p8[0]+p8[32]+p8[64]+p8[96]+p8[128]+p8[160]+p8[192]+p8[224];
+        al9:=p9[0]+p9[32]+p9[64]+p9[96]+p9[128]+p9[160]+p9[192]+p9[224];
+        al10:=p10[0]+p10[32]+p10[64]+p10[96]+p10[128]+p10[160]+p10[192]+p10[224];
+        al11:=p11[0]+p11[32]+p11[64]+p11[96]+p11[128]+p11[160]+p11[192]+p11[224];
+        al12:=p12[0]+p12[32]+p12[64]+p12[96]+p12[128]+p12[160]+p12[192]+p12[224];
+        al13:=p13[0]+p13[32]+p13[64]+p13[96]+p13[128]+p13[160]+p13[192]+p13[224];
+        al14:=p14[0]+p14[32]+p14[64]+p14[96]+p14[128]+p14[160]+p14[192]+p14[224];
+        al15:=p15[0]+p15[32]+p15[64]+p15[96]+p15[128]+p15[160]+p15[192]+p15[224];
         for k:0..<(dim+255)/256 {
             r:=k*256+thread;
             if r<dim {
@@ -5928,7 +5946,7 @@ ink_post_conv_ablate_res_nb :: (item:int,dim:int,nb:int,add_res:int,update_hist:
                 c0:=cw[r*4];c1:=cw[r*4+1];c2:=cw[r*4+2];c3:=cw[r*4+3];
                 for t:0..<nb {
                     tr:=t*dim+r;
-                    at:=ifx t==0 then al0 else ifx t==1 then al1 else ifx t==2 then al2 else ifx t==3 then al3 else ifx t==4 then al4 else ifx t==5 then al5 else ifx t==6 then al6 else al7;
+                    at:=ifx t==0 then al0 else ifx t==1 then al1 else ifx t==2 then al2 else ifx t==3 then al3 else ifx t==4 then al4 else ifx t==5 then al5 else ifx t==6 then al6 else ifx t==7 then al7 else ifx t==8 then al8 else ifx t==9 then al9 else ifx t==10 then al10 else ifx t==11 then al11 else ifx t==12 then al12 else ifx t==13 then al13 else ifx t==14 then al14 else al15;
                     d0:=raw_in[tr]-at*dv;
                     raw_log[tr]=d0;
                     y:=(d0+u0*c0+u1*c1+u2*c2+d0*c3)*0.4472135954999579f32;
@@ -5943,14 +5961,16 @@ ink_post_conv_ablate_res_nb :: (item:int,dim:int,nb:int,add_res:int,update_hist:
     }
 }
 
-// Single-TG fused MoE slot-sum + direction ablation + 4-tap ffn_post_conv + residual for nb=1..8 tokens (1 barrier, am_simd_sum).
+// Single-TG fused MoE slot-sum + direction ablation + 4-tap ffn_post_conv + residual for nb=1..16 tokens (1 barrier, am_simd_sum).
 // items = 1, 256 threads. Reads slot_out[(t*n_used+sl)*dim+r] and wts[t*n_used+sl].
 ink_moe_sum_ablate_conv_nb :: (item:int,dim:int,nb:int,n_used:int,update_hist:int,slot_out:[]f32,wts:[]f32,dir_off:int,dirs:[]f32,cw:[]f32,hist:[]f32,res:[]f32,raw_log:[]f32,out:[]f32) #export_c #effects(all) {
     p0:[256]f32;p1:[256]f32;p2:[256]f32;p3:[256]f32;
     p4:[256]f32;p5:[256]f32;p6:[256]f32;p7:[256]f32;
+    p8:[256]f32;p9:[256]f32;p10:[256]f32;p11:[256]f32;
+    p12:[256]f32;p13:[256]f32;p14:[256]f32;p15:[256]f32;
     for thread:0..<INK_NT {
-        s0:f32=0;s1:f32=0;s2:f32=0;s3:f32=0;
-        s4:f32=0;s5:f32=0;s6:f32=0;s7:f32=0;
+        s0:f32=0;s1:f32=0;s2:f32=0;s3:f32=0;s4:f32=0;s5:f32=0;s6:f32=0;s7:f32=0;
+        s8:f32=0;s9:f32=0;s10:f32=0;s11:f32=0;s12:f32=0;s13:f32=0;s14:f32=0;s15:f32=0;
         for k:0..<(dim+255)/256 {
             r:=k*256+thread;
             if r<dim {
@@ -5960,21 +5980,17 @@ ink_moe_sum_ablate_conv_nb :: (item:int,dim:int,nb:int,n_used:int,update_hist:in
                     for sl:0..<n_used { v+=slot_out[(t*n_used+sl)*dim+r]*wts[t*n_used+sl]; }
                     raw_log[t*dim+r]=v;
                     vp:=v*dv;
-                    if t==0 { s0+=vp; }
-                    else if t==1 { s1+=vp; }
-                    else if t==2 { s2+=vp; }
-                    else if t==3 { s3+=vp; }
-                    else if t==4 { s4+=vp; }
-                    else if t==5 { s5+=vp; }
-                    else if t==6 { s6+=vp; }
-                    else { s7+=vp; }
+                    if t==0 { s0+=vp; } else if t==1 { s1+=vp; } else if t==2 { s2+=vp; } else if t==3 { s3+=vp; }
+                    else if t==4 { s4+=vp; } else if t==5 { s5+=vp; } else if t==6 { s6+=vp; } else if t==7 { s7+=vp; }
+                    else if t==8 { s8+=vp; } else if t==9 { s9+=vp; } else if t==10 { s10+=vp; } else if t==11 { s11+=vp; }
+                    else if t==12 { s12+=vp; } else if t==13 { s13+=vp; } else if t==14 { s14+=vp; } else { s15+=vp; }
                 }
             }
         }
-        p0[thread]=am_simd_sum(s0);p1[thread]=am_simd_sum(s1);
-        p2[thread]=am_simd_sum(s2);p3[thread]=am_simd_sum(s3);
-        p4[thread]=am_simd_sum(s4);p5[thread]=am_simd_sum(s5);
-        p6[thread]=am_simd_sum(s6);p7[thread]=am_simd_sum(s7);
+        p0[thread]=am_simd_sum(s0);p1[thread]=am_simd_sum(s1);p2[thread]=am_simd_sum(s2);p3[thread]=am_simd_sum(s3);
+        p4[thread]=am_simd_sum(s4);p5[thread]=am_simd_sum(s5);p6[thread]=am_simd_sum(s6);p7[thread]=am_simd_sum(s7);
+        p8[thread]=am_simd_sum(s8);p9[thread]=am_simd_sum(s9);p10[thread]=am_simd_sum(s10);p11[thread]=am_simd_sum(s11);
+        p12[thread]=am_simd_sum(s12);p13[thread]=am_simd_sum(s13);p14[thread]=am_simd_sum(s14);p15[thread]=am_simd_sum(s15);
     }
     for thread:0..<INK_NT {
         al0:=p0[0]+p0[32]+p0[64]+p0[96]+p0[128]+p0[160]+p0[192]+p0[224];
@@ -5985,6 +6001,14 @@ ink_moe_sum_ablate_conv_nb :: (item:int,dim:int,nb:int,n_used:int,update_hist:in
         al5:=p5[0]+p5[32]+p5[64]+p5[96]+p5[128]+p5[160]+p5[192]+p5[224];
         al6:=p6[0]+p6[32]+p6[64]+p6[96]+p6[128]+p6[160]+p6[192]+p6[224];
         al7:=p7[0]+p7[32]+p7[64]+p7[96]+p7[128]+p7[160]+p7[192]+p7[224];
+        al8:=p8[0]+p8[32]+p8[64]+p8[96]+p8[128]+p8[160]+p8[192]+p8[224];
+        al9:=p9[0]+p9[32]+p9[64]+p9[96]+p9[128]+p9[160]+p9[192]+p9[224];
+        al10:=p10[0]+p10[32]+p10[64]+p10[96]+p10[128]+p10[160]+p10[192]+p10[224];
+        al11:=p11[0]+p11[32]+p11[64]+p11[96]+p11[128]+p11[160]+p11[192]+p11[224];
+        al12:=p12[0]+p12[32]+p12[64]+p12[96]+p12[128]+p12[160]+p12[192]+p12[224];
+        al13:=p13[0]+p13[32]+p13[64]+p13[96]+p13[128]+p13[160]+p13[192]+p13[224];
+        al14:=p14[0]+p14[32]+p14[64]+p14[96]+p14[128]+p14[160]+p14[192]+p14[224];
+        al15:=p15[0]+p15[32]+p15[64]+p15[96]+p15[128]+p15[160]+p15[192]+p15[224];
         for k:0..<(dim+255)/256 {
             r:=k*256+thread;
             if r<dim {
@@ -5993,7 +6017,7 @@ ink_moe_sum_ablate_conv_nb :: (item:int,dim:int,nb:int,n_used:int,update_hist:in
                 c0:=cw[r*4];c1:=cw[r*4+1];c2:=cw[r*4+2];c3:=cw[r*4+3];
                 for t:0..<nb {
                     tr:=t*dim+r;
-                    at:=ifx t==0 then al0 else ifx t==1 then al1 else ifx t==2 then al2 else ifx t==3 then al3 else ifx t==4 then al4 else ifx t==5 then al5 else ifx t==6 then al6 else al7;
+                    at:=ifx t==0 then al0 else ifx t==1 then al1 else ifx t==2 then al2 else ifx t==3 then al3 else ifx t==4 then al4 else ifx t==5 then al5 else ifx t==6 then al6 else ifx t==7 then al7 else ifx t==8 then al8 else ifx t==9 then al9 else ifx t==10 then al10 else ifx t==11 then al11 else ifx t==12 then al12 else ifx t==13 then al13 else ifx t==14 then al14 else al15;
                     d0:=raw_log[tr]-at*dv;
                     raw_log[tr]=d0;
                     y:=(d0+u0*c0+u1*c1+u2*c2+d0*c3)*0.4472135954999579f32;

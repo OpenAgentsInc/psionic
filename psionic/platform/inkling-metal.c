@@ -23,7 +23,7 @@
 #define INK_PREFILL_B 3072
 #define INK_MAX_SNAPS 8
 #define INK_MAX_SWA_SNAPS 3
-#define INK_SPEC_MAX_NB 8
+#define INK_SPEC_MAX_NB 16
 #define INK_NGRAM_CAP 32768
 #define INK_NGRAM_TOTAL (3 * INK_NGRAM_CAP)
 
@@ -241,6 +241,23 @@ enum {
     K_ABLATE_DIR,
     K_POST_CONV_ABLATE_RES_NB,
     K_MOE_SUM_ABLATE_CONV_NB,
+    K_MOE_GU_Q2S4,
+    K_MOE_DOWN_Q2S4,
+    K_MOE_GU_Q2S4_NB,
+    K_MOE_DOWN_P1_Q2S4_NB,
+    K_MOE_MM_Q2S4_16,
+    K_MOE_GU_Q3S4,
+    K_MOE_DOWN_Q3S4,
+    K_MOE_GU_Q3S4_NB,
+    K_MOE_DOWN_P1_Q3S4_NB,
+    K_MOE_MM_Q3S4_16,
+    K_KV_ATTN_GQA3_SPLIT_BX,
+    K_DV_Q4S_MMA32_NB16,
+    K_DV_Q4S_SMALL_NB16,
+    K_CTRL_UP_APPLY_GF_RM_NB16,
+    K_CTRL_UP_APPLY_GF_RM_3_NB16,
+    K_MOE_PLAN_NB16,
+    K_CONV_COMMIT_NB16,
     K_COUNT
 };
 
@@ -457,6 +474,23 @@ static const char *const k_names[K_COUNT] = {
     "ink_ablate_dir",
     "ink_post_conv_ablate_res_nb",
     "ink_moe_sum_ablate_conv_nb",
+    "ink_moe_gu_q2s4",
+    "ink_moe_down_q2s4",
+    "ink_moe_gu_q2s4_nb",
+    "ink_moe_down_p1_q2s4_nb",
+    "ink_moe_mm_q2s4_16",
+    "ink_moe_gu_q3s4",
+    "ink_moe_down_q3s4",
+    "ink_moe_gu_q3s4_nb",
+    "ink_moe_down_p1_q3s4_nb",
+    "ink_moe_mm_q3s4_16",
+    "ink_kv_attn_gqa3_split_bx",
+    "ink_dv_q4s_mma32_nb16",
+    "ink_dv_q4s_small_nb16",
+    "ink_ctrl_up_apply_gf_rm_nb16",
+    "ink_ctrl_up_apply_gf_rm_3_nb16",
+    "ink_moe_plan_nb16",
+    "ink_conv_commit_nb16",
 };
 
 static const int64_t k_lanes[K_COUNT] = {
@@ -672,6 +706,23 @@ static const int64_t k_lanes[K_COUNT] = {
     INK_NT, /* K_ABLATE_DIR */
     INK_NT, /* K_POST_CONV_ABLATE_RES_NB */
     INK_NT, /* K_MOE_SUM_ABLATE_CONV_NB */
+    128,    /* K_MOE_GU_Q2S4 */
+    128,    /* K_MOE_DOWN_Q2S4 */
+    128,    /* K_MOE_GU_Q2S4_NB */
+    128,    /* K_MOE_DOWN_P1_Q2S4_NB */
+    128,    /* K_MOE_MM_Q2S4_16 */
+    128,    /* K_MOE_GU_Q3S4 */
+    128,    /* K_MOE_DOWN_Q3S4 */
+    128,    /* K_MOE_GU_Q3S4_NB */
+    128,    /* K_MOE_DOWN_P1_Q3S4_NB */
+    128,    /* K_MOE_MM_Q3S4_16 */
+    256,    /* K_KV_ATTN_GQA3_SPLIT_BX */
+    128,    /* K_DV_Q4S_MMA32_NB16 */
+    128,    /* K_DV_Q4S_SMALL_NB16 */
+    128,    /* K_CTRL_UP_APPLY_GF_RM_NB16 */
+    128,    /* K_CTRL_UP_APPLY_GF_RM_3_NB16 */
+    256,    /* K_MOE_PLAN_NB16 */
+    INK_NT, /* K_CONV_COMMIT_NB16 */
 };
 
 typedef struct {
@@ -837,7 +888,9 @@ struct InkSession {
     PmKernel kernels[K_COUNT];
     PmBuffer weights_buf;
     PmBuffer fast_buf;
-    PmBuffer iq4s_buf;     /* Sprint 71C: 100% lossless aligned IQ4S MoE weights */
+    PmBuffer iq4s_buf;     /* Sprint 71C + RC-10 Box-2: IQ4S / Q2S4 / Q3S4 aligned MoE weights */
+    int moe_compact_bits;  /* 0 = lossless IQ4S, 2 = Q2S4 (2.25 bpw), 3 = Q3S4 (3.25 bpw) */
+    int moe_loop_topk;     /* 0 = full n_expert_used, else calibrated recurrent-core top-k */
     FastLayer fast_layers[INK_MAX_SLOTS];
     FastSpan fast_output;
     FastQ4S fast_output_s;
@@ -909,7 +962,7 @@ struct InkSession {
     int sampled_mode;           /* 1 when ink_sample called with temp > 1e-6f */
     int pen_active;             /* 1 when presence/frequency penalty active (disables PLD prompt-copying) */
     float ema_base_ms;          /* Ch 102 online EMA of B=1 decode step GPU time (ms) */
-    float ema_vratio[9];        /* Ch 102 online EMA of t_verify(nb) / ema_base_ms for nb=2..8 */
+    float ema_vratio[INK_SPEC_MAX_NB + 1]; /* Ch 102 online EMA of t_verify(nb) / ema_base_ms for nb=2..8 */
     float last_verify_ms;
     int spec_round_open;        /* sampled-mode deferred telemetry for open spec_q */
     int spec_round_dspark;
@@ -960,13 +1013,14 @@ struct InkSession {
     int32_t *sess_hist;         /* cross-turn output history ring buffer (SuffixDecoding-lite, 16K tokens) */
     int sess_hist_len;
     int sess_hist_cap;
-    int32_t spec_q[8];          /* pre-verified draft tokens (indices 1..spec_tail-1) */
-    int32_t spec_argmax[8];     /* exact argmax for verified slots 0..spec_tail-1 */
+    int32_t spec_q[INK_SPEC_MAX_NB];      /* pre-verified draft tokens (indices 1..spec_tail-1) */
+    int32_t spec_argmax[INK_SPEC_MAX_NB]; /* exact argmax for verified slots 0..spec_tail-1 */
     int spec_head;              /* next slot in spec_q to consume on ink_step */
     int spec_tail;              /* number of verified tokens in this batch (1..8) */
     int spec_active_idx;        /* -1 = normal logits_buf; 0..7 = index into spec_logits/hidden/argmax */
     int conv_pending_pos0;      /* starting pos0 of uncommitted conv_raw_log */
-    int conv_pending_n;         /* number of consumed tokens (0..8) pending K_CONV_COMMIT_NB */
+    int conv_pending_n;         /* number of consumed tokens (0..8) pending conv commit */
+    int conv_pending_nb;        /* verified batch size nb of the pending spec round */
     float pld_ema2;             /* EMA acceptance rate for n=2 bigram matches */
     float pld_ema3;             /* EMA acceptance rate for n=3 trigram matches */
     int spec_rounds;
@@ -1163,21 +1217,21 @@ static PmArg a_conv_fo(const InkSession *s, int il) {
 }
 static PmArg a_raw_k(const InkSession *s, int il) {
     int64_t n_kv = s->gguf.hp.n_head_kv * s->gguf.hp.head_dim;
-    return a_f32v(s->conv_raw_log, (int64_t)il * s->raw_slot_stride, 8 * n_kv);
+    return a_f32v(s->conv_raw_log, (int64_t)il * s->raw_slot_stride, 16 * n_kv);
 }
 static PmArg a_raw_v(const InkSession *s, int il) {
     int64_t n_kv = s->gguf.hp.n_head_kv * s->gguf.hp.head_dim;
-    return a_f32v(s->conv_raw_log, (int64_t)il * s->raw_slot_stride + 8 * n_kv, 8 * n_kv);
+    return a_f32v(s->conv_raw_log, (int64_t)il * s->raw_slot_stride + 16 * n_kv, 16 * n_kv);
 }
 static PmArg a_raw_ao(const InkSession *s, int il) {
     int64_t n_kv = s->gguf.hp.n_head_kv * s->gguf.hp.head_dim;
     int64_t d = s->gguf.hp.n_embd;
-    return a_f32v(s->conv_raw_log, (int64_t)il * s->raw_slot_stride + 16 * n_kv, 8 * d);
+    return a_f32v(s->conv_raw_log, (int64_t)il * s->raw_slot_stride + 32 * n_kv, 16 * d);
 }
 static PmArg a_raw_fo(const InkSession *s, int il) {
     int64_t n_kv = s->gguf.hp.n_head_kv * s->gguf.hp.head_dim;
     int64_t d = s->gguf.hp.n_embd;
-    return a_f32v(s->conv_raw_log, (int64_t)il * s->raw_slot_stride + 16 * n_kv + 8 * d, 8 * d);
+    return a_f32v(s->conv_raw_log, (int64_t)il * s->raw_slot_stride + 32 * n_kv + 16 * d, 16 * d);
 }
 
 static int call_k(InkSession *s, PmBatch batch, int k, int64_t items, int count, const PmArg *args) {
@@ -1231,6 +1285,15 @@ static PmArg a_iq4s_u16(InkSession *s, const FastSpan *fs) {
 }
 static PmArg a_iq4s_u32(InkSession *s, const FastSpan *fs) {
     return a_buf(s->iq4s_buf, fs->off, fs->words / 2);
+}
+
+static inline int64_t ink_layer_topk(const InkSession *s, int ip) {
+    const InkHParams *hp = &s->gguf.hp;
+    if (s->moe_loop_topk > 0 && s->moe_loop_topk < (int)hp->n_expert_used &&
+        ip >= (int)hp->loop_start && ip < (int)hp->loop_end) {
+        return (int64_t)s->moe_loop_topk;
+    }
+    return hp->n_expert_used;
 }
 
 static int dispatch_mv_q4(InkSession *s, PmBatch batch, const InkTensor *w, const FastSpan *fs, int64_t rows, int64_t cols, int add,
@@ -1468,11 +1531,15 @@ static void ink_finalize_telemetry_sample(InkSession *s, int slot, int step_pos,
 }
 
 static int64_t ink_choose_attn_splits(const InkSession *s, int64_t n_keys, int64_t nb) {
+    (void)n_keys;
+    (void)nb;
     int64_t n_head = s->gguf.hp.n_head;
-    /* Keep n_splits == 1 across <= 8192 keys so nb=1 and nb=2..8 execute the exact same
-       single-pass online softmax accumulation with 0.000e+00 ULP divergence! */
-    int64_t sp = (n_keys <= 8192) ? 1 : 32;
-    int64_t max_sp = (int64_t)(s->attn_scores_bytes / (size_t)(nb * n_head * 132 * 4));
+    /* Constant global-tile Split-K (default 16 -> 128 TGs saturating all 40 M5 Max GPU cores)
+       independent of nb & n_keys so ink_kv_attn_gqa3_split_bx produces 0.000e+00 ULP divergence
+       between nb=1 and nb=2..8! */
+    const char *env_sp = getenv("INK_ATTN_SPLITS");
+    int64_t sp = (env_sp && atoi(env_sp) >= 1 && atoi(env_sp) <= 32) ? atoi(env_sp) : 8;
+    int64_t max_sp = (int64_t)(s->attn_scores_bytes / (size_t)(INK_SPEC_MAX_NB * n_head * 132 * 4));
     if (max_sp > 32) max_sp = 32;
     if (sp > max_sp) sp = max_sp;
     if (sp < 1) sp = 1;
@@ -1869,10 +1936,12 @@ static int dispatch_layer(InkSession *s, PmBatch *bp, int il, int ip, int *n_blo
                          | ((uint32_t)(L->attn_rel_clip.present ? 1 : 0) << 17)
                          | ((uint32_t)(has_k_dyn ? 1 : 0) << 18)
                          | ((uint32_t)(s->kv_q8 ? 1 : 0) << 19)
-                         | ((uint32_t)n_splits << 20);
-        CALL(s, batch, K_KV_ATTN_GQA3_SPLIT, n_head_kv * n_splits,
-             a_u32(dims0), a_u32(dims1), a_u32(kv_info), a_int(s->pos), a_int(slot_pos),
-             a_f32(hp->qk_clip), a_f32(hp->rel_clip), a_f32(q_tau), a_f32(hp->rms_eps),
+                         | ((uint32_t)1u << 20)
+                         | ((uint32_t)n_splits << 25);
+        CALL(s, batch, K_KV_ATTN_GQA3_SPLIT_BX, n_head_kv * n_splits,
+             a_u32(dims0), a_u32(dims1), a_u32(kv_info), a_int(s->pos),
+             a_f32(hp->qk_clip), a_f32(hp->rel_clip), a_f32(hp->rms_eps), a_f32(q_tau),
+             a_f32v(s->dummy_ones, 0, 16),
              a_f32v(s->k_raw, 0, n_kv), a_f32v(s->v_raw, 0, n_kv),
              a_tensor_f32(s, &L->attn_k_conv), a_tensor_f32(s, &L->attn_v_conv),
              has_k_dyn ? a_f32v(s->dyn_buf, 0, 2 * dyn_sz) : a_f32v(s->dummy_f32, 0, 64),
@@ -1886,6 +1955,7 @@ static int dispatch_layer(InkSession *s, PmBatch *bp, int il, int ip, int *n_blo
              a_f32v(s->gate_buf, 0, n_q),
              a_u16v(s->kv_k[il], 0, kv_cap * s->kv_row_u16),
              a_u16v(s->kv_v[il], 0, kv_cap * s->kv_row_u16),
+             a_f32v(s->dummy_f32, 0, 64), a_f32v(s->dummy_f32, 0, 64),
              a_f32v(s->attn_scores, 0, split_elems),
              a_f32v(s->attn_out, 0, n_q));
         if (n_splits > 1) {
@@ -2247,17 +2317,18 @@ static int dispatch_layer(InkSession *s, PmBatch *bp, int il, int ip, int *n_blo
         pm_barrier(batch);
     }
     int64_t n_ff = hp->n_ff_exp;
-    int64_t gu_items_2r = (int64_t)hp->n_expert_used * ((n_ff + 7) / 8);
-    int64_t gu_items_q8 = (int64_t)hp->n_expert_used * ((n_ff + 3) / 4);
+    int64_t n_used = ink_layer_topk(s, ip);
+    int64_t gu_items_2r = n_used * ((n_ff + 7) / 8);
+    int64_t gu_items_q8 = n_used * ((n_ff + 3) / 4);
     PmBuffer layer_moe_ids = (cap_moe && s->telem_moe_ids[s->telem_cap_slot]) ? s->telem_moe_ids[s->telem_cap_slot] : s->moe_ids;
     PmBuffer layer_moe_wts = (cap_moe && s->telem_moe_wts[s->telem_cap_slot]) ? s->telem_moe_wts[s->telem_cap_slot] : s->moe_wts;
     if (!use_fused_rtr) {
-        CALL(s, batch, K_ROUTER, 1, a_int(hp->n_expert), a_int(hp->n_expert_used),
+        CALL(s, batch, K_ROUTER, 1, a_int(hp->n_expert), a_int(n_used),
              a_int(L->ffn_exp_probs_b.present ? 1 : 0), a_f32(hp->expert_weights_scale),
              a_f32v(s->router_logits, 0, hp->n_expert),
              L->ffn_exp_probs_b.present ? a_tensor_f32(s, &L->ffn_exp_probs_b) : a_f32v(s->dummy_f32, 0, 64),
-             a_u32v(layer_moe_ids, 0, hp->n_expert_used),
-             a_f32v(layer_moe_wts, 0, hp->n_expert_used));
+             a_u32v(layer_moe_ids, 0, n_used),
+             a_f32v(layer_moe_wts, 0, n_used));
         pm_barrier(batch);
     }
     prof_mark(bp, 4); batch = *bp; /* 4: moe prep (mix+norm+router_gemv) */
@@ -2299,8 +2370,9 @@ static int dispatch_layer(InkSession *s, PmBatch *bp, int il, int ip, int *n_blo
              a_f32v(layer_moe_wts, 0, hp->n_expert_used),
              a_f32v(s->moe_hid, 0, hp->n_expert_used * n_ff));
     } else if (s->iq4s_buf && FL->moe_gu_iq4s.qs.off >= 0) {
-        CALL(s, batch, K_MOE_GU_IQ4S, gu_items_2r, a_int(n_ff), a_int(d),
-             a_int(hp->n_expert), a_int(hp->n_expert_used),
+        int k_gu_1 = (s->moe_compact_bits == 2) ? K_MOE_GU_Q2S4 : ((s->moe_compact_bits == 3) ? K_MOE_GU_Q3S4 : K_MOE_GU_IQ4S);
+        CALL(s, batch, k_gu_1, gu_items_2r, a_int(n_ff), a_int(d),
+             a_int(hp->n_expert), a_int(n_used),
              a_int(L->ffn_exp_probs_b.present ? 1 : 0), a_f32(hp->expert_weights_scale),
              a_f32(hp->situ_beta), a_f32(hp->situ_linear_beta),
              a_int(ffn_n_parts), a_f32(hp->rms_eps),
@@ -2309,9 +2381,9 @@ static int dispatch_layer(InkSession *s, PmBatch *bp, int il, int ip, int *n_blo
              a_f32v(s->rms_parts, 0, 3 * 128),
              a_f32v(s->router_logits, 0, hp->n_expert),
              L->ffn_exp_probs_b.present ? a_tensor_f32(s, &L->ffn_exp_probs_b) : a_f32v(s->dummy_f32, 0, 64),
-             a_u32v(layer_moe_ids, 0, hp->n_expert_used),
-             a_f32v(layer_moe_wts, 0, hp->n_expert_used),
-             a_f32v(s->moe_hid, 0, hp->n_expert_used * n_ff));
+             a_u32v(layer_moe_ids, 0, n_used),
+             a_f32v(layer_moe_wts, 0, n_used),
+             a_f32v(s->moe_hid, 0, n_used * n_ff));
     } else if (L->ffn_gate_up_exps.type == INK_GGML_IQ4_NL) {
         CALL(s, batch, K_MOE_GU_IQ4, gu_items_2r, a_int(n_ff), a_int(d),
              a_int(hp->n_expert), a_int(hp->n_expert_used),
@@ -2371,40 +2443,41 @@ static int dispatch_layer(InkSession *s, PmBatch *bp, int il, int ip, int *n_blo
                            (s->iq4s_buf && FL->moe_dn_iq4s.qs.off >= 0));
         if (has_p1_fast) {
             int64_t dn_gpe = (d + 15) / 16;
-            CALL(s, batch, K_MOE_PLAN_NB, 1, a_int(hp->n_expert), a_int(hp->n_expert_used), a_int(1), a_int(dn_gpe),
+            CALL(s, batch, K_MOE_PLAN_NB, 1, a_int(hp->n_expert), a_int(n_used), a_int(1), a_int(dn_gpe),
                  a_int(L->ffn_exp_probs_b.present ? 1 : 0), a_f32(hp->expert_weights_scale),
                  a_f32v(s->router_logits, 0, hp->n_expert),
                  L->ffn_exp_probs_b.present ? a_tensor_f32(s, &L->ffn_exp_probs_b) : a_f32v(s->dummy_f32, 0, 64),
-                 a_u32v(layer_moe_ids, 0, hp->n_expert_used), a_f32v(layer_moe_wts, 0, hp->n_expert_used),
+                 a_u32v(layer_moe_ids, 0, n_used), a_f32v(layer_moe_wts, 0, n_used),
                  a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64),
                  a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4));
             pm_barrier(batch);
             if (s->fast_buf && FL->moe_dn_q4s.qs.off >= 0 && s->fast_is_q8s) {
-                CALL(s, batch, K_MOE_DOWN_P1_Q8S_NB, hp->n_expert_used * ((d + 3) / 4), a_int(d), a_int(n_ff), a_int(1), a_int(hp->n_expert_used),
+                CALL(s, batch, K_MOE_DOWN_P1_Q8S_NB, n_used * ((d + 3) / 4), a_int(d), a_int(n_ff), a_int(1), a_int(n_used),
                      a_fast_u32(s, &FL->moe_dn_q4s.qs), a_fast_u16(s, &FL->moe_dn_q4s.ds),
-                     a_f32v(s->moe_hid, 0, hp->n_expert_used * n_ff),
+                     a_f32v(s->moe_hid, 0, n_used * n_ff),
                      a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64),
                      a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4),
-                     a_f32v(s->moe_slot_out, 0, hp->n_expert_used * d));
+                     a_f32v(s->moe_slot_out, 0, n_used * d));
             } else if (s->fast_buf && FL->moe_dn_q4s.qs.off >= 0) {
-                CALL(s, batch, K_MOE_DOWN_P1_Q4S_NB, hp->n_expert_used * dn_gpe, a_int(d), a_int(n_ff), a_int(1), a_int(hp->n_expert_used),
+                CALL(s, batch, K_MOE_DOWN_P1_Q4S_NB, n_used * dn_gpe, a_int(d), a_int(n_ff), a_int(1), a_int(n_used),
                      a_fast_u32(s, &FL->moe_dn_q4s.qs), a_fast_u16(s, &FL->moe_dn_q4s.ds),
-                     a_f32v(s->moe_hid, 0, hp->n_expert_used * n_ff),
+                     a_f32v(s->moe_hid, 0, n_used * n_ff),
                      a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64),
                      a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4),
-                     a_f32v(s->moe_slot_out, 0, hp->n_expert_used * d));
+                     a_f32v(s->moe_slot_out, 0, n_used * d));
             } else {
-                CALL(s, batch, K_MOE_DOWN_P1_IQ4S_NB, hp->n_expert_used * dn_gpe, a_int(d), a_int(n_ff), a_int(1), a_int(hp->n_expert_used),
+                int k_dn_p1 = (s->moe_compact_bits == 2) ? K_MOE_DOWN_P1_Q2S4_NB : ((s->moe_compact_bits == 3) ? K_MOE_DOWN_P1_Q3S4_NB : K_MOE_DOWN_P1_IQ4S_NB);
+                CALL(s, batch, k_dn_p1, n_used * dn_gpe, a_int(d), a_int(n_ff), a_int(1), a_int(n_used),
                      a_iq4s_u32(s, &FL->moe_dn_iq4s.qs), a_iq4s_u16(s, &FL->moe_dn_iq4s.ds),
-                     a_f32v(s->moe_hid, 0, hp->n_expert_used * n_ff),
+                     a_f32v(s->moe_hid, 0, n_used * n_ff),
                      a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64),
                      a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4),
-                     a_f32v(s->moe_slot_out, 0, hp->n_expert_used * d));
+                     a_f32v(s->moe_slot_out, 0, n_used * d));
             }
             pm_barrier(batch);
-            CALL(s, batch, K_MOE_SUM_ABLATE_CONV_NB, 1, a_int(d), a_int(1), a_int(hp->n_expert_used), a_int(1),
-                 a_f32v(s->moe_slot_out, 0, hp->n_expert_used * d),
-                 a_f32v(layer_moe_wts, 0, hp->n_expert_used),
+            CALL(s, batch, K_MOE_SUM_ABLATE_CONV_NB, 1, a_int(d), a_int(1), a_int(n_used), a_int(1),
+                 a_f32v(s->moe_slot_out, 0, n_used * d),
+                 a_f32v(layer_moe_wts, 0, n_used),
                  a_int((int64_t)(1 + ip) * d), a_ablate_dirs(s),
                  a_tensor_f32(s, &L->ffn_post_conv), a_conv_fo(s, il),
                  a_f32v(ffn_res, 0, d), a_raw_fo(s, il), a_f32v(s->cur, 0, d));
@@ -2453,11 +2526,12 @@ static int dispatch_layer(InkSession *s, PmBatch *bp, int il, int ip, int *n_blo
         pm_barrier(batch);
         prof_mark(bp, (L->ffn_down_exps.type == INK_GGML_IQ4_NL) ? 7 : 8); batch = *bp;
     } else if (s->iq4s_buf && FL->moe_dn_iq4s.qs.off >= 0) {
-        CALL(s, batch, K_MOE_DOWN_IQ4S, (d + 7) / 8, a_int(d), a_int(n_ff), a_int(hp->n_expert_used),
+        int k_dn_1 = (s->moe_compact_bits == 2) ? K_MOE_DOWN_Q2S4 : ((s->moe_compact_bits == 3) ? K_MOE_DOWN_Q3S4 : K_MOE_DOWN_IQ4S);
+        CALL(s, batch, k_dn_1, (d + 7) / 8, a_int(d), a_int(n_ff), a_int(n_used),
              a_iq4s_u32(s, &FL->moe_dn_iq4s.qs), a_iq4s_u16(s, &FL->moe_dn_iq4s.ds),
-             a_f32v(s->moe_hid, 0, hp->n_expert_used * n_ff),
-             a_u32v(layer_moe_ids, 0, hp->n_expert_used),
-             a_f32v(layer_moe_wts, 0, hp->n_expert_used),
+             a_f32v(s->moe_hid, 0, n_used * n_ff),
+             a_u32v(layer_moe_ids, 0, n_used),
+             a_f32v(layer_moe_wts, 0, n_used),
              a_tensor_f32(s, &L->ffn_post_conv),
              a_conv_fo(s, il),
              a_f32v(s->cur, 0, d),
@@ -2920,6 +2994,139 @@ typedef struct {
     int n_threads;
 } FastWorkerArg;
 
+/* RC-10 Box-2 (psionic#1253): Calibrated block-64 Lloyd-Max 2-bit (Q2S4, 2.25 bpw) &
+   3-bit (Q3S4, 3.25 bpw) load-time compression for unedited recurrent MoE expert weights. */
+static void quantize_blk64_q2s4(const float w[64], uint8_t *dst_q16, uint16_t *dst_d) {
+    static const float k_c[4] = { -1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f };
+    float ss = 0.0f;
+    for (int i = 0; i < 64; i++) ss += w[i] * w[i];
+    float d = sqrtf(ss * (1.0f / 64.0f));
+    if (d < 1e-12f) {
+        memset(dst_q16, 0, 16);
+        *dst_d = 0u;
+        return;
+    }
+    for (int it = 0; it < 2; it++) {
+        float thr = 0.9815988f * d;
+        float num = 0.0f, den = 0.0f;
+        for (int i = 0; i < 64; i++) {
+            float v = w[i];
+            int q = (v < -thr) ? 0 : (v < 0.0f) ? 1 : (v < thr) ? 2 : 3;
+            float c = k_c[q];
+            num += v * c;
+            den += c * c;
+        }
+        if (den > 0.0f) d = num / den;
+    }
+    uint16_t dh = f32_to_f16_host(d);
+    *dst_d = dh;
+    float df = f16_to_f32_host(dh);
+    float thr = 0.9815988f * df;
+    for (int i = 0; i < 16; i++) {
+        uint8_t byte = 0u;
+        for (int j = 0; j < 4; j++) {
+            float v = w[i * 4 + j];
+            uint8_t q = (v < -thr) ? 0u : (v < 0.0f) ? 1u : (v < thr) ? 2u : 3u;
+            byte |= (uint8_t)(q << (j * 2));
+        }
+        dst_q16[i] = byte;
+    }
+}
+
+static void quantize_blk64_q3s4(const float w[64], uint8_t *dst_q24, uint16_t *dst_d) {
+    static const float k_c[8] = {
+        -2.1519927f, -1.3439093f, -0.7560052f, -0.2450942f,
+         0.2450942f,  0.7560052f,  1.3439093f,  2.1519927f
+    };
+    static const float k_t[7] = {
+        -1.7479510f, -1.0499572f, -0.5005497f, 0.0f,
+         0.5005497f,  1.0499572f,  1.7479510f
+    };
+    float ss = 0.0f;
+    for (int i = 0; i < 64; i++) ss += w[i] * w[i];
+    float d = sqrtf(ss * (1.0f / 64.0f));
+    if (d < 1e-12f) {
+        memset(dst_q24, 0, 24);
+        *dst_d = 0u;
+        return;
+    }
+    for (int it = 0; it < 2; it++) {
+        float num = 0.0f, den = 0.0f;
+        for (int i = 0; i < 64; i++) {
+            float v = w[i];
+            int q = (v < k_t[3] * d)
+                ? ((v < k_t[1] * d) ? ((v < k_t[0] * d) ? 0 : 1) : ((v < k_t[2] * d) ? 2 : 3))
+                : ((v < k_t[5] * d) ? ((v < k_t[4] * d) ? 4 : 5) : ((v < k_t[6] * d) ? 6 : 7));
+            float c = k_c[q];
+            num += v * c;
+            den += c * c;
+        }
+        if (den > 0.0f) d = num / den;
+    }
+    uint16_t dh = f32_to_f16_host(d);
+    *dst_d = dh;
+    float df = f16_to_f32_host(dh);
+    uint32_t hi0 = 0u, hi1 = 0u;
+    for (int i = 0; i < 16; i++) {
+        uint8_t lo = 0u;
+        for (int j = 0; j < 4; j++) {
+            int idx = i * 4 + j;
+            float v = w[idx];
+            uint32_t q = (v < k_t[3] * df)
+                ? ((v < k_t[1] * df) ? ((v < k_t[0] * df) ? 0u : 1u) : ((v < k_t[2] * df) ? 2u : 3u))
+                : ((v < k_t[5] * df) ? ((v < k_t[4] * df) ? 4u : 5u) : ((v < k_t[6] * df) ? 6u : 7u));
+            lo |= (uint8_t)((q & 3u) << (j * 2));
+            if (q >= 4u) {
+                if (idx < 32) hi0 |= (1u << (uint32_t)idx);
+                else hi1 |= (1u << (uint32_t)(idx - 32));
+            }
+        }
+        dst_q24[i] = lo;
+    }
+    memcpy(dst_q24 + 16, &hi0, 4);
+    memcpy(dst_q24 + 20, &hi1, 4);
+}
+
+static void convert_iq4_to_q2s4(const uint8_t *src, size_t nbytes, uint8_t *dst_qs, uint8_t *dst_ds) {
+    size_t nb64 = nbytes / 36;
+    uint16_t *ds = (uint16_t *)dst_ds;
+    float tmp[64];
+    for (size_t b = 0; b < nb64; b++) {
+        ink_ggml_dequant_row(INK_GGML_IQ4_NL, src + b * 36, tmp, 64);
+        quantize_blk64_q2s4(tmp, dst_qs + b * 16, &ds[b]);
+    }
+}
+
+static void convert_q8_to_q2s4(const uint8_t *src, size_t nbytes, uint8_t *dst_qs, uint8_t *dst_ds) {
+    size_t nb64 = nbytes / 68;
+    uint16_t *ds = (uint16_t *)dst_ds;
+    float tmp[64];
+    for (size_t b = 0; b < nb64; b++) {
+        ink_ggml_dequant_row(INK_GGML_Q8_0, src + b * 68, tmp, 64);
+        quantize_blk64_q2s4(tmp, dst_qs + b * 16, &ds[b]);
+    }
+}
+
+static void convert_iq4_to_q3s4(const uint8_t *src, size_t nbytes, uint8_t *dst_qs, uint8_t *dst_ds) {
+    size_t nb64 = nbytes / 36;
+    uint16_t *ds = (uint16_t *)dst_ds;
+    float tmp[64];
+    for (size_t b = 0; b < nb64; b++) {
+        ink_ggml_dequant_row(INK_GGML_IQ4_NL, src + b * 36, tmp, 64);
+        quantize_blk64_q3s4(tmp, dst_qs + b * 24, &ds[b]);
+    }
+}
+
+static void convert_q8_to_q3s4(const uint8_t *src, size_t nbytes, uint8_t *dst_qs, uint8_t *dst_ds) {
+    size_t nb64 = nbytes / 68;
+    uint16_t *ds = (uint16_t *)dst_ds;
+    float tmp[64];
+    for (size_t b = 0; b < nb64; b++) {
+        ink_ggml_dequant_row(INK_GGML_Q8_0, src + b * 68, tmp, 64);
+        quantize_blk64_q3s4(tmp, dst_qs + b * 24, &ds[b]);
+    }
+}
+
 static void *fast_worker(void *arg) {
     FastWorkerArg *a = (FastWorkerArg *)arg;
     for (int i = a->tid; i < a->n_jobs; i += a->n_threads) {
@@ -2939,9 +3146,13 @@ static void *fast_worker(void *arg) {
         else if (j->kind == 13) convert_ggml_gf_transpose(j->src, j->wtype1, (const uint8_t *)j->norm_w, j->wtype2, j->rows, j->cols, j->dst);
         else if (j->kind == 14) convert_ggml_gf_rowmaj(j->src, j->wtype1, (const uint8_t *)j->norm_w, j->wtype2, j->rows, j->cols, j->dst);
         else if (j->kind == 15) convert_ggml_to_f16(j->src, j->wtype1, j->rows, j->cols, j->dst);
+        else if (j->kind == 16) convert_iq4_to_q2s4(j->src, j->src_bytes, j->dst, j->dst2);
+        else if (j->kind == 17) convert_q8_to_q2s4(j->src, j->src_bytes, j->dst, j->dst2);
+        else if (j->kind == 18) convert_iq4_to_q3s4(j->src, j->src_bytes, j->dst, j->dst2);
+        else if (j->kind == 19) convert_q8_to_q3s4(j->src, j->src_bytes, j->dst, j->dst2);
         else convert_f32_to_f16(j->src, j->src_bytes, j->dst);
         /* Streamingly drop finished large repacked mmap pages so peak ru_maxrss stays ~18 GB instead of 32.7 GB! */
-        if (j->src_bytes >= 262144 && (j->kind == 7 || j->kind == 10 || j->kind == 11)) {
+        if (j->src_bytes >= 262144 && (j->kind == 7 || j->kind == 10 || j->kind == 11 || j->kind >= 16)) {
             size_t ps = (size_t)getpagesize();
             uintptr_t lo = ((uintptr_t)j->src + ps - 1) & ~(uintptr_t)(ps - 1);
             uintptr_t hi = ((uintptr_t)j->src + j->src_bytes) & ~(uintptr_t)(ps - 1);
@@ -2958,6 +3169,45 @@ static void build_fast_weights(InkSession *s) {
     const char *q4_env = getenv("INK_FAST_Q4");
     int do_q4 = (q4_env != NULL && q4_env[0] != '0');
     const char *q8s_env = getenv("INK_FAST_Q8S");
+    /* RC-10 Box-2: Opt-in calibrated compact recurrent MoE (Q2S4 2.25 bpw / Q3S4 3.25 bpw) + optional loop top-k,
+       validated by #authority inkling_moe_compact_budget with dense QKV+O and surgical Null(U) LoRA preserved! */
+    s->moe_compact_bits = 0;
+    s->moe_loop_topk = 0;
+    {
+        int want_bits = 0;
+        const char *mc_env = getenv("INK_MOE_COMPACT");
+        if (mc_env && mc_env[0]) {
+            if (!strcmp(mc_env, "q2s4") || !strcmp(mc_env, "Q2S4") || !strcmp(mc_env, "2")) want_bits = 2;
+            else if (!strcmp(mc_env, "q3s4") || !strcmp(mc_env, "Q3S4") || !strcmp(mc_env, "3")) want_bits = 3;
+        }
+        int want_lk = 0;
+        const char *lk_env = getenv("INK_MOE_LOOP_TOPK");
+        if (lk_env && lk_env[0]) want_lk = atoi(lk_env);
+        if ((want_bits > 0 || want_lk > 0) && (hp->n_embd % 64) == 0 && (hp->n_ff_exp % 64) == 0 &&
+            hp->n_expert > 0 && hp->n_expert_used > 0) {
+            coax_t_InklingLoopConfig lcfg = {
+                .prelude_layers = hp->loop_start,
+                .loop_layers = hp->loop_end - hp->loop_start,
+                .postlude_layers = hp->n_phys - hp->loop_end,
+                .loop_count = hp->loop_count,
+                .max_seq = s->max_ctx,
+                .dim = hp->n_embd,
+                .experts = hp->n_expert,
+                .top_k = hp->n_expert_used,
+            };
+            int eff_want_lk = (want_lk > 0) ? want_lk : (int)hp->n_expert_used;
+            coax_t_InklingMoeCompactBudget bdg = inkling_moe_compact_budget(
+                lcfg, hp->n_ff_exp, (int64_t)want_bits, (int64_t)eff_want_lk, 8, 1);
+            if (bdg.status == COAX_InklingLoopStatus_ok && bdg.dense_and_lora_preserved) {
+                s->moe_compact_bits = (int)bdg.quant_bits;
+                s->moe_loop_topk = (bdg.effective_loop_topk < hp->n_expert_used) ? (int)bdg.effective_loop_topk : 0;
+                fprintf(stderr, "psionic-metal: RC-10 Box-2 compact recurrent MoE validated (%s, loop_topk=%d, outer_topk=%d, active_T8=%.2f GB/step, dense+LoRA preserved)\n",
+                        s->moe_compact_bits == 2 ? "Q2S4 2.25bpw" : (s->moe_compact_bits == 3 ? "Q3S4 3.25bpw" : "IQ4S 4.5bpw"),
+                        (int)bdg.effective_loop_topk, (int)bdg.effective_outer_topk,
+                        (double)bdg.active_bytes_per_step / 1e9);
+            }
+        }
+    }
     int do_q8s = (!do_q4) && (q8s_env ? (q8s_env[0] != '0') : (s->budget.headroom_mb >= 8192));
     int do_fast_s = (do_q4 || do_q8s);
     int64_t qblk_bytes = do_q8s ? 32 : 16;
@@ -3189,8 +3439,10 @@ static void build_fast_weights(InkSession *s) {
             ADD_FAST_Q4(L->attn_v, FL->attn_v);
         }
         ADD_FAST_Q4S(L->attn_output, FL->attn_output_s);
-        ADD_FAST_Q4S(L->ffn_gate_up_exps, FL->moe_gu_q4s);
-        ADD_FAST_Q4S(L->ffn_down_exps, FL->moe_dn_q4s);
+        if (s->moe_compact_bits == 0) {
+            ADD_FAST_Q4S(L->ffn_gate_up_exps, FL->moe_gu_q4s);
+            ADD_FAST_Q4S(L->ffn_down_exps, FL->moe_dn_q4s);
+        }
     }
     {
         const char *qlm_env = getenv("INK_Q4_LM_HEAD");
@@ -3260,27 +3512,53 @@ static void build_fast_weights(InkSession *s) {
         }
     }
 
-    /* Sprint 71C: 100% lossless aligned IQ4S MoE repack into dedicated iq4s_buf (2.21x SLC hit BW, +11-21% DRAM BW!). */
-    if (do_iq4s) {
+    /* Sprint 71C + RC-10 Box-2: Aligned IQ4S (4.5 bpw) or calibrated Q2S4 (2.25 bpw) / Q3S4 (3.25 bpw) MoE repack into dedicated iq4s_buf. */
+    if (do_iq4s || s->moe_compact_bits > 0) {
         FastJob iq_jobs[512];
         int n_iq = 0;
         int64_t iq_bytes = 0;
+        int cbits = s->moe_compact_bits;
 #define ADD_IQ4S(T, Q4S) do { \
-    if ((T).present && (T).type == INK_GGML_IQ4_NL && ((T).nbytes % 18) == 0 && n_iq + 8 <= 512) { \
-        int64_t nb = (int64_t)((T).nbytes / 18); \
-        int64_t qbytes = nb * 16, dbytes = nb * 2; \
-        int64_t qoff = iq_bytes; iq_bytes = (iq_bytes + qbytes + 63) & ~63LL; \
-        int64_t doff = iq_bytes; iq_bytes = (iq_bytes + dbytes + 63) & ~63LL; \
-        (Q4S).qs.off = qoff; (Q4S).qs.words = qbytes / 2; \
-        (Q4S).ds.off = doff; (Q4S).ds.words = dbytes / 2; \
-        int chunks = (nb >= 65536) ? 8 : 1; \
-        int64_t per = (nb + chunks - 1) / chunks; \
-        for (int _c = 0; _c < chunks; _c++) { \
-            int64_t _b0 = (int64_t)_c * per; \
-            if (_b0 >= nb) break; \
-            int64_t _bc = (_b0 + per <= nb) ? per : (nb - _b0); \
-            iq_jobs[n_iq++] = (FastJob){ base + (T).offset + _b0 * 18, (size_t)(_bc * 18), \
-                                         (uint8_t *)(uintptr_t)(qoff + _b0 * 16), (uint8_t *)(uintptr_t)(doff + _b0 * 2), 10, 0, 0, NULL, 0, 0 }; \
+    if ((T).present && n_iq + 8 <= 512) { \
+        if (cbits == 2 || cbits == 3) { \
+            int is_iq4 = ((T).type == INK_GGML_IQ4_NL && ((T).nbytes % 36) == 0); \
+            int is_q8  = ((T).type == INK_GGML_Q8_0   && ((T).nbytes % 68) == 0); \
+            if (is_iq4 || is_q8) { \
+                int64_t sblk = is_iq4 ? 36 : 68; \
+                int64_t qblk = (cbits == 2) ? 16 : 24; \
+                int kind = (cbits == 2) ? (is_iq4 ? 16 : 17) : (is_iq4 ? 18 : 19); \
+                int64_t nb = (int64_t)((T).nbytes / (uint64_t)sblk); \
+                int64_t qbytes = nb * qblk, dbytes = nb * 2; \
+                int64_t qoff = iq_bytes; iq_bytes = (iq_bytes + qbytes + 63) & ~63LL; \
+                int64_t doff = iq_bytes; iq_bytes = (iq_bytes + dbytes + 63) & ~63LL; \
+                (Q4S).qs.off = qoff; (Q4S).qs.words = qbytes / 2; \
+                (Q4S).ds.off = doff; (Q4S).ds.words = dbytes / 2; \
+                int chunks = (nb >= 32768) ? 8 : 1; \
+                int64_t per = (nb + chunks - 1) / chunks; \
+                for (int _c = 0; _c < chunks; _c++) { \
+                    int64_t _b0 = (int64_t)_c * per; \
+                    if (_b0 >= nb) break; \
+                    int64_t _bc = (_b0 + per <= nb) ? per : (nb - _b0); \
+                    iq_jobs[n_iq++] = (FastJob){ base + (T).offset + _b0 * sblk, (size_t)(_bc * sblk), \
+                                                 (uint8_t *)(uintptr_t)(qoff + _b0 * qblk), (uint8_t *)(uintptr_t)(doff + _b0 * 2), kind, 0, 0, NULL, 0, 0 }; \
+                } \
+            } \
+        } else if ((T).type == INK_GGML_IQ4_NL && ((T).nbytes % 18) == 0) { \
+            int64_t nb = (int64_t)((T).nbytes / 18); \
+            int64_t qbytes = nb * 16, dbytes = nb * 2; \
+            int64_t qoff = iq_bytes; iq_bytes = (iq_bytes + qbytes + 63) & ~63LL; \
+            int64_t doff = iq_bytes; iq_bytes = (iq_bytes + dbytes + 63) & ~63LL; \
+            (Q4S).qs.off = qoff; (Q4S).qs.words = qbytes / 2; \
+            (Q4S).ds.off = doff; (Q4S).ds.words = dbytes / 2; \
+            int chunks = (nb >= 65536) ? 8 : 1; \
+            int64_t per = (nb + chunks - 1) / chunks; \
+            for (int _c = 0; _c < chunks; _c++) { \
+                int64_t _b0 = (int64_t)_c * per; \
+                if (_b0 >= nb) break; \
+                int64_t _bc = (_b0 + per <= nb) ? per : (nb - _b0); \
+                iq_jobs[n_iq++] = (FastJob){ base + (T).offset + _b0 * 18, (size_t)(_bc * 18), \
+                                             (uint8_t *)(uintptr_t)(qoff + _b0 * 16), (uint8_t *)(uintptr_t)(doff + _b0 * 2), 10, 0, 0, NULL, 0, 0 }; \
+            } \
         } \
     } \
 } while (0)
@@ -4374,7 +4652,7 @@ int ink_open_lora(const char *gguf_path, const char *metal_path, const char *lor
     }
     size_t attn_prefill_bytes = use_flash_attn ? 0 : (B * (size_t)hp->n_head * (size_t)s->max_ctx * 2);
     size_t attn_decode_bytes = (size_t)hp->n_head * (size_t)s->max_ctx * 4;
-    size_t attn_split_min = (size_t)8 * (size_t)hp->n_head * 32 * 132 * 4;
+    size_t attn_split_min = (size_t)INK_SPEC_MAX_NB * (size_t)hp->n_head * 32 * 132 * 4;
     size_t attn_bytes = attn_prefill_bytes > attn_decode_bytes ? attn_prefill_bytes : attn_decode_bytes;
     if (attn_bytes < attn_split_min) attn_bytes = attn_split_min;
     s->attn_scores_bytes = attn_bytes;
@@ -4475,11 +4753,11 @@ int ink_open_lora(const char *gguf_path, const char *metal_path, const char *lor
         alloc_buf_unset(s, &s->prelude_blk, INK_MAX_BLOCKS * B * d * 4) ||
         alloc_buf_unset(s, &s->bank_blk, INK_MAX_BLOCKS * B * d * 4) ||
         alloc_buf_unset(s, &s->mix_out, 4 * B * d * 4) ||
-        alloc_buf_unset(s, &s->messages, ((4 * B > (size_t)(hp->loop_end - hp->loop_start) * 4 * 8) ? (4 * B) : ((size_t)(hp->loop_end - hp->loop_start) * 4 * 8)) * d * 4) ||
+        alloc_buf_unset(s, &s->messages, ((4 * B > (size_t)(hp->loop_end - hp->loop_start) * 4 * (size_t)INK_SPEC_MAX_NB) ? (4 * B) : ((size_t)(hp->loop_end - hp->loop_start) * 4 * (size_t)INK_SPEC_MAX_NB)) * d * 4) ||
         alloc_buf_unset(s, &s->inp_q, B * d * 4) ||
         alloc_buf_unset(s, &s->inp_k, B * d * 4) ||
         alloc_buf_unset(s, &s->inp_v, B * d * 4) ||
-        alloc_buf_unset(s, &s->ctrl_cat, 3 * 2 * B * d * 4) ||
+        alloc_buf_unset(s, &s->ctrl_cat, ((3 * 2 * B > (size_t)(hp->loop_end - hp->loop_start) * 8 * (size_t)INK_SPEC_MAX_NB) ? (3 * 2 * B) : ((size_t)(hp->loop_end - hp->loop_start) * 8 * (size_t)INK_SPEC_MAX_NB)) * d * 4) ||
         alloc_buf_unset(s, &s->ctrl_gate, 3 * B * (size_t)hp->gate_rank * 4) ||
         alloc_buf_unset(s, &s->ctrl_gain, d * 4) ||
         alloc_buf_unset(s, &s->ctrl_forget, d * 4) ||
@@ -4524,30 +4802,30 @@ int ink_open_lora(const char *gguf_path, const char *metal_path, const char *lor
         alloc_buf_unset(s, &s->argmax_ids, 8 * 64 * 4) ||
         alloc_buf(s, &s->argmax_out_buf[0], 4) ||
         alloc_buf(s, &s->argmax_out_buf[1], 4) ||
-        alloc_buf_unset(s, &s->topk_s1_vals, 8 * 32 * 64 * 4) ||
-        alloc_buf_unset(s, &s->topk_s1_ids, 8 * 32 * 64 * 4) ||
+        alloc_buf_unset(s, &s->topk_s1_vals, (size_t)INK_SPEC_MAX_NB * 32 * 64 * 4) ||
+        alloc_buf_unset(s, &s->topk_s1_ids, (size_t)INK_SPEC_MAX_NB * 32 * 64 * 4) ||
         alloc_buf_unset(s, &s->topk_vals[0], 64 * 4) ||
         alloc_buf_unset(s, &s->topk_vals[1], 64 * 4) ||
         alloc_buf_unset(s, &s->topk_ids[0], 64 * 4) ||
         alloc_buf_unset(s, &s->topk_ids[1], 64 * 4) ||
-        alloc_buf_unset(s, &s->spec_topk_vals, 8 * 64 * 4) ||
-        alloc_buf_unset(s, &s->spec_topk_ids, 8 * 64 * 4) ||
+        alloc_buf_unset(s, &s->spec_topk_vals, (size_t)INK_SPEC_MAX_NB * 64 * 4) ||
+        alloc_buf_unset(s, &s->spec_topk_ids, (size_t)INK_SPEC_MAX_NB * 64 * 4) ||
         alloc_buf(s, &s->dummy_f32, 64 * 4) ||
-        alloc_buf(s, &s->dummy_ones, 8 * 4) ||
-        alloc_buf(s, &s->rms_parts, 8 * 3 * 128 * 4) ||
-        alloc_buf_unset(s, &s->spec_u_eids, 64 * 4) ||
-        alloc_buf_unset(s, &s->spec_u_mask, 64 * 4) ||
-        alloc_buf_unset(s, &s->spec_u_slot, 64 * 8 * 4) ||
+        alloc_buf(s, &s->dummy_ones, 16 * 4) ||
+        alloc_buf(s, &s->rms_parts, 16 * 3 * 128 * 4) ||
+        alloc_buf_unset(s, &s->spec_u_eids, 128 * 4) ||
+        alloc_buf_unset(s, &s->spec_u_mask, 128 * 4) ||
+        alloc_buf_unset(s, &s->spec_u_slot, 128 * 16 * 4) ||
         alloc_buf(s, &s->spec_u_cnt, 4 * 4) ||
-        alloc_buf_unset(s, &s->spec_logits, (size_t)8 * (size_t)hp->n_vocab * 4) ||
-        alloc_buf_unset(s, &s->spec_hidden, (size_t)8 * d * 4) ||
-        alloc_buf(s, &s->spec_argmax_out, 8 * 4)) {
+        alloc_buf_unset(s, &s->spec_logits, (size_t)INK_SPEC_MAX_NB * (size_t)hp->n_vocab * 4) ||
+        alloc_buf_unset(s, &s->spec_hidden, (size_t)INK_SPEC_MAX_NB * d * 4) ||
+        alloc_buf(s, &s->spec_argmax_out, (size_t)INK_SPEC_MAX_NB * 4)) {
         snprintf(err, err_bytes, "%s", s->error);
         ink_close(s); return 1;
     }
     {
         float *ones = (float *)pm_contents(s->dummy_ones);
-        for (int i = 0; i < 8; i++) ones[i] = 1.0f;
+        for (int i = 0; i < 16; i++) ones[i] = 1.0f;
     }
     s->tok_hist = (int32_t *)malloc(((size_t)s->max_ctx + 16u) * sizeof(int32_t));
     if (!s->tok_hist) {
@@ -4567,7 +4845,7 @@ int ink_open_lora(const char *gguf_path, const char *metal_path, const char *lor
 
     s->conv_slot_stride = (int64_t)2 * n_kv * 4 + (int64_t)2 * d * 3;
     s->conv_all_elems = (int64_t)s->n_slots * s->conv_slot_stride;
-    s->raw_slot_stride = (int64_t)8 * ((int64_t)2 * n_kv + (int64_t)2 * d);
+    s->raw_slot_stride = (int64_t)16 * ((int64_t)2 * n_kv + (int64_t)2 * d);
     if (alloc_buf(s, &s->conv_all, (size_t)s->conv_all_elems * 4) ||
         alloc_buf(s, &s->conv_backup, (size_t)s->conv_all_elems * 4) ||
         alloc_buf_unset(s, &s->conv_raw_log, (size_t)s->n_slots * (size_t)s->raw_slot_stride * 4)) {
@@ -4609,8 +4887,12 @@ int ink_open_lora(const char *gguf_path, const char *metal_path, const char *lor
     }
     s->ema_base_ms = s->fast_is_q8s ? 13.2f : 9.6f;
     {
-        static const float init_vr[9] = {1.0f, 1.0f, 1.38f, 1.62f, 1.85f, 2.08f, 2.30f, 2.52f, 2.75f};
-        for (int i = 0; i < 9; i++) s->ema_vratio[i] = init_vr[i];
+        static const float init_vr_std[9] = {1.0f, 1.0f, 1.38f, 1.62f, 1.85f, 2.08f, 2.30f, 2.52f, 2.75f};
+        static const float init_vr_cmp[9] = {1.0f, 1.0f, 1.15f, 1.24f, 1.32f, 1.40f, 1.48f, 1.56f, 1.64f};
+        const float *iv = (s->moe_compact_bits > 0) ? init_vr_cmp : init_vr_std;
+        for (int i = 0; i < 9; i++) s->ema_vratio[i] = iv[i];
+        float slope = (s->moe_compact_bits > 0) ? 0.045f : 0.09f;
+        for (int i = 9; i <= INK_SPEC_MAX_NB; i++) s->ema_vratio[i] = iv[8] + slope * (float)(i - 8);
     }
     double t_fw1 = open_now_s();
     ink_dspark_open(s, gguf_path);
@@ -4822,13 +5104,14 @@ static int ink_enqueue_conv_commit(InkSession *s, PmBatch batch) {
     int64_t n_kv = hp->n_head_kv * hp->head_dim;
     int64_t d = hp->n_embd;
     int64_t total_ch = (int64_t)s->n_slots * (2 * n_kv + 2 * d);
-    CALL(s, batch, K_CONV_COMMIT_NB, total_ch,
+    CALL(s, batch, K_CONV_COMMIT_NB16, total_ch,
          a_int(s->n_slots), a_int(n_kv), a_int(d),
          a_int(s->conv_pending_pos0), a_int(s->conv_pending_n),
          a_f32v(s->conv_all, 0, s->conv_all_elems),
          a_f32v(s->conv_raw_log, 0, (int64_t)s->n_slots * s->raw_slot_stride));
     pm_barrier(batch);
     s->conv_pending_n = 0;
+    s->conv_pending_nb = 0;
     return 0;
 }
 
@@ -4901,11 +5184,12 @@ void ink_reset(InkSession *s) {
     }
     s->live_salt_id = s->cur_salt_id;
     s->conv_pending_n = 0;
+    s->conv_pending_nb = 0;
     s->spec_head = 0;
     s->spec_tail = 0;
     s->spec_active_idx = -1;
     s->tok_hist_len = 0;
-    s->sess_hist_len = 0;
+    if (s->zdr_mode) s->sess_hist_len = 0;
     ink_ngram_rebuild_metal(s);
     s->varloop_util_ema = 1.10f;
     s->pld_ema2 = 0.35f;
@@ -4942,8 +5226,12 @@ void ink_reset(InkSession *s) {
     s->telem_pending_dspark = 0;
     s->ema_base_ms = s->fast_is_q8s ? 13.2f : 9.6f;
     {
-        static const float init_vr[9] = {1.0f, 1.0f, 1.38f, 1.62f, 1.85f, 2.08f, 2.30f, 2.52f, 2.75f};
-        for (int i = 0; i < 9; i++) s->ema_vratio[i] = init_vr[i];
+        static const float init_vr_std[9] = {1.0f, 1.0f, 1.38f, 1.62f, 1.85f, 2.08f, 2.30f, 2.52f, 2.75f};
+        static const float init_vr_cmp[9] = {1.0f, 1.0f, 1.15f, 1.24f, 1.32f, 1.40f, 1.48f, 1.56f, 1.64f};
+        const float *iv = (s->moe_compact_bits > 0) ? init_vr_cmp : init_vr_std;
+        for (int i = 0; i < 9; i++) s->ema_vratio[i] = iv[i];
+        float slope = (s->moe_compact_bits > 0) ? 0.045f : 0.09f;
+        for (int i = 9; i <= INK_SPEC_MAX_NB; i++) s->ema_vratio[i] = iv[8] + slope * (float)(i - 8);
     }
     if (s->conv_all && s->conv_all_elems > 0) {
         memset(pm_contents(s->conv_all), 0, (size_t)s->conv_all_elems * sizeof(float));
@@ -7067,16 +7355,17 @@ static int dispatch_layer_batch(InkSession *s, PmBatch *bp, int il, int ip, int 
         if (dispatch_mm(s, batch, &L->ffn_gate_inp, hp->n_expert, d, nb, s->norm_buf, 0, s->router_logits, 0)) return 1;
     }
     pm_barrier(batch);
-    CALL(s, batch, K_ROUTER_BATCH, nb, a_int(hp->n_expert), a_int(hp->n_expert_used),
+    int64_t n_used = ink_layer_topk(s, ip);
+    CALL(s, batch, K_ROUTER_BATCH, nb, a_int(hp->n_expert), a_int(n_used),
          a_int(L->ffn_exp_probs_b.present ? 1 : 0), a_f32(hp->expert_weights_scale),
          a_f32v(s->router_logits, 0, nb * hp->n_expert),
          L->ffn_exp_probs_b.present ? a_tensor_f32(s, &L->ffn_exp_probs_b) : a_f32v(s->dummy_f32, 0, 64),
-         a_u32v(s->moe_ids, 0, nb * hp->n_expert_used),
-         a_f32v(s->moe_wts, 0, nb * hp->n_expert_used));
+         a_u32v(s->moe_ids, 0, nb * n_used),
+         a_f32v(s->moe_wts, 0, nb * n_used));
     pm_barrier(batch);
-    CALL(s, batch, K_MOE_GROUP_BATCH, hp->n_expert, a_int(nb), a_int(hp->n_expert_used),
-         a_u32v(s->moe_ids, 0, nb * hp->n_expert_used),
-         a_f32v(s->moe_wts, 0, nb * hp->n_expert_used),
+    CALL(s, batch, K_MOE_GROUP_BATCH, hp->n_expert, a_int(nb), a_int(n_used),
+         a_u32v(s->moe_ids, 0, nb * n_used),
+         a_f32v(s->moe_wts, 0, nb * n_used),
          a_u32v(s->exp_toks, 0, hp->n_expert * INK_PREFILL_B),
          a_u32v(s->exp_slots, 0, hp->n_expert * INK_PREFILL_B),
          a_f32v(s->exp_wts, 0, hp->n_expert * INK_PREFILL_B),
@@ -7095,16 +7384,19 @@ static int dispatch_layer_batch(InkSession *s, PmBatch *bp, int il, int ip, int 
     int use_iq4s_moe = (!force_fp32 && s->iq4s_buf && FL->moe_gu_iq4s.qs.off >= 0 && FL->moe_dn_iq4s.qs.off >= 0);
     int use_q8s_moe = (!force_fp32 && !use_iq4s_moe && s->fast_buf && s->fast_is_q8s && FL->moe_gu_q4s.qs.off >= 0 && FL->moe_dn_q4s.qs.off >= 0);
     if (use_iq4s_moe || use_q8s_moe) {
-        /* Sprint F: Aligned in-tile IQ4S/Q8S Metal 4 MoE + vectorized gather/SITU + zero-scatter direct sum-gather! */
-        int64_t tot_rows = nb * hp->n_expert_used;
+        /* Sprint F + RC-10 Box-2: Aligned in-tile IQ4S/Q2S4/Q3S4/Q8S Metal 4 MoE + vectorized gather/SITU + direct sum-gather! */
+        int64_t tot_rows = nb * n_used;
+        int is_compact = (use_iq4s_moe && (s->moe_compact_bits == 2 || s->moe_compact_bits == 3));
         int use_256 = 0; /* TM=128 (64 regs/thread) beats TM=256 (128 regs, spills) by 13% on M5 Max! */
-        int use_128 = (nb >= 768 && !use_256);
-        int use_64 = (nb >= 384 && !use_128 && !use_256);
+        int use_128 = (!is_compact && nb >= 768 && !use_256);
+        int use_64 = (!is_compact && nb >= 384 && !use_128 && !use_256);
         int64_t tm = use_256 ? 256 : (use_128 ? 128 : (use_64 ? 64 : 16));
         int64_t tn = 64;
-        int moe_mm_k = use_iq4s_moe
-            ? (use_256 ? K_MOE_MM_IQ4S_256 : (use_128 ? K_MOE_MM_IQ4S_128 : (use_64 ? K_MOE_MM_IQ4S_64 : K_MOE_MM_IQ4S_16)))
-            : (use_128 ? K_MOE_MM_Q8S_128 : (use_64 ? K_MOE_MM_Q8S_64 : K_MOE_MM_Q8S_16));
+        int moe_mm_k = is_compact
+            ? (s->moe_compact_bits == 2 ? K_MOE_MM_Q2S4_16 : K_MOE_MM_Q3S4_16)
+            : (use_iq4s_moe
+                ? (use_256 ? K_MOE_MM_IQ4S_256 : (use_128 ? K_MOE_MM_IQ4S_128 : (use_64 ? K_MOE_MM_IQ4S_64 : K_MOE_MM_IQ4S_16)))
+                : (use_128 ? K_MOE_MM_Q8S_128 : (use_64 ? K_MOE_MM_Q8S_64 : K_MOE_MM_Q8S_16)));
         int64_t gu_rows = 2 * n_ff;
         int64_t gu_r_tiles = (gu_rows + tn - 1) / tn;
         int64_t dn_r_tiles = (d + tn - 1) / tn;
@@ -7117,7 +7409,7 @@ static int dispatch_layer_batch(InkSession *s, PmBatch *bp, int il, int ip, int 
              a_u32v(s->exp_cnt, 0, hp->n_expert),
              a_u32v(s->tile_exp, 0, tile_cap), a_u32v(s->tile_m0, 0, tile_cap), a_u32v(s->tile_cnt, 0, 16));
         pm_barrier(batch);
-        CALL(s, batch, K_MOE_GATHER_BF16_V2, hp->n_expert * 8, a_int(d), a_int(hp->n_expert_used), a_int(INK_PREFILL_B),
+        CALL(s, batch, K_MOE_GATHER_BF16_V2, hp->n_expert * 8, a_int(d), a_int(n_used), a_int(INK_PREFILL_B),
              a_f32v(s->norm_buf, 0, bd),
              a_u32v(s->exp_toks, 0, hp->n_expert * INK_PREFILL_B),
              a_u32v(s->exp_slots, 0, hp->n_expert * INK_PREFILL_B),
@@ -7464,15 +7756,15 @@ static int dispatch_layer_batch(InkSession *s, PmBatch *bp, int il, int ip, int 
         pm_barrier(batch);
     }
     if (used_sum_gather) {
-        CALL(s, batch, K_MOE_SUM_GATHER_BATCH, nb * ((d + 511) / 512), a_int(d), a_int(hp->n_expert_used),
-             a_f32v(s->moe_gu, 0, nb * hp->n_expert_used * d),
-             a_u32v(s->row_dst, 0, nb * hp->n_expert_used),
-             a_f32v(s->moe_wts, 0, nb * hp->n_expert_used),
+        CALL(s, batch, K_MOE_SUM_GATHER_BATCH, nb * ((d + 511) / 512), a_int(d), a_int(n_used),
+             a_f32v(s->moe_gu, 0, nb * n_used * d),
+             a_u32v(s->row_dst, 0, nb * n_used),
+             a_f32v(s->moe_wts, 0, nb * n_used),
              a_f32v(s->moe_out, 0, bd));
     } else {
         /* Sprint 30: Parallel coalesced MoE slot sum + coalesced post shortconv & residual add (446ms -> ~30ms on 2.4K prefill!) */
-        CALL(s, batch, K_MOE_SUM_BATCH, nb * ((d + 127) / 128), a_int(d), a_int(hp->n_expert_used),
-             a_f32v(s->moe_slot_out, 0, nb * hp->n_expert_used * d),
+        CALL(s, batch, K_MOE_SUM_BATCH, nb * ((d + 127) / 128), a_int(d), a_int(n_used),
+             a_f32v(s->moe_slot_out, 0, nb * n_used * d),
              a_f32v(s->moe_out, 0, bd));
     }
     pm_barrier(batch);
@@ -7550,7 +7842,8 @@ static int run_chunk_ex(InkSession *s, const int32_t *tokens, int nb, int comput
 
     int do_pprof = (!save_spec_hist && getenv("INK_PREFILL_PROF") != NULL);
     if (do_pprof) { prof_active = 1; memset(prof_ms, 0, sizeof prof_ms); }
-    int cap_taps = (!save_spec_hist && s->dspark.ready && s->dspark.pos == s->pos);
+    int cap_taps = (!save_spec_hist && s->dspark.ready &&
+                    !s->dspark.req_disabled && getenv("INK_NO_SPEC") == NULL && s->dspark.pos == s->pos);
 
     /* 2. Prelude layers [0 .. start) */
     for (int il = 0; il < start; il++) {
@@ -7838,7 +8131,7 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
              a_f32v(s->mix_out, 0, 3 * bd), a_f32v(s->ctrl_cat, 0, 6 * bd));
         pm_barrier(batch);
         if (FL->ctrl_down_qkv_s.qs.off >= 0) {
-            CALL(s, batch, s->fast_is_q8s ? K_DV_Q8S_SMALL_NB : K_DV_Q4S_SMALL_NB, 3 * rank, a_int(3 * rank), a_int(rank), a_int(2 * d), a_int(nb),
+            CALL(s, batch, s->fast_is_q8s ? K_DV_Q8S_SMALL_NB : K_DV_Q4S_SMALL_NB16, 3 * rank, a_int(3 * rank), a_int(rank), a_int(2 * d), a_int(nb),
                  a_int(0), a_f32(hp->rms_eps),
                  a_fast_u32(s, &FL->ctrl_down_qkv_s.qs), a_fast_u16(s, &FL->ctrl_down_qkv_s.ds),
                  a_f32v(s->ctrl_cat, 0, 6 * bd), a_f32v(s->dummy_f32, 0, 64), a_f32v(s->ctrl_gate, 0, 3 * nb * rank));
@@ -7848,18 +8141,18 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
                  a_f32v(s->ctrl_cat, 0, 6 * bd), a_f32v(s->ctrl_gate, 0, 3 * nb * rank));
         }
         pm_barrier(batch);
-        CALL(s, batch, K_CTRL_UP_APPLY_GF_RM_3_NB, 3 * citems, a_int(d), a_int(rank), a_int(nb),
+        CALL(s, batch, K_CTRL_UP_APPLY_GF_RM_3_NB16, 3 * citems, a_int(d), a_int(rank), a_int(nb),
              a_fast_u32(s, &FL->ctrl_gf_rm_qkv), a_f32v(s->ctrl_gate, 0, 3 * nb * rank),
              a_f32v(s->mix_out, 0, 3 * bd), a_f32v(s->messages, msg_base, 3 * bd),
              is_swa ? a_tensor_f32(s, &L->attn_norm) : a_tensor_f32(s, &L->attn_q_inp_norm),
              is_swa ? a_tensor_f32(s, &L->attn_norm) : a_tensor_f32(s, &L->attn_k_inp_norm),
              is_swa ? a_tensor_f32(s, &L->attn_norm) : a_tensor_f32(s, &L->attn_v_inp_norm),
              a_f32v(s->inp_q, 0, bd), a_f32v(s->inp_k, 0, bd), a_f32v(s->inp_v, 0, bd),
-             a_f32v(s->rms_parts, 0, 8 * 3 * 128));
+             a_f32v(s->rms_parts, 0, 16 * 3 * 128));
         pm_barrier(batch);
         if (!use_q8s_attn && (use_mma || !use_q4s_attn)) {
             CALL(s, batch, K_SCALE_RMS_PARTS_NB, 3 * nb, a_int(d), a_int(nb), a_int(citems), a_f32(hp->rms_eps),
-                 a_f32v(s->rms_parts, 0, 8 * 3 * 128),
+                 a_f32v(s->rms_parts, 0, 16 * 3 * 128),
                  a_f32v(s->inp_q, 0, bd), a_f32v(s->inp_k, 0, bd), a_f32v(s->inp_v, 0, bd));
             pm_barrier(batch);
             qkv_n_parts = 0;
@@ -7885,36 +8178,36 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
              a_f32v(s->sinks_buf, 0, nb * n_head),
              has_k_dyn ? a_f32v(s->dyn_buf, 0, nb * 2 * dyn_sz) : a_f32v(s->dummy_f32, 0, 64));
     } else if (use_q4s_attn) {
-        CALL(s, batch, K_DV_Q4S_MMA32_NB, (n_q + 31) / 32, a_int(n_q), a_int(d), a_int(nb),
+        CALL(s, batch, K_DV_Q4S_MMA32_NB16, (n_q + 31) / 32, a_int(n_q), a_int(d), a_int(nb),
              a_int(0), a_int(0), a_int(0), a_f32(0.0f),
              a_fast_u32(s, &FL->attn_q_s.qs), a_fast_u16(s, &FL->attn_q_s.ds),
              a_f32v(q_in, 0, bd), a_f32v(s->q_buf, 0, nb * n_q));
-        CALL(s, batch, K_DV_Q4S_MMA32_NB, (n_head * n_rel + 31) / 32, a_int(n_head * n_rel), a_int(d), a_int(nb),
+        CALL(s, batch, K_DV_Q4S_MMA32_NB16, (n_head * n_rel + 31) / 32, a_int(n_head * n_rel), a_int(d), a_int(nb),
              a_int(0), a_int(0), a_int(0), a_f32(0.0f),
              a_fast_u32(s, &FL->attn_rel_s.qs), a_fast_u16(s, &FL->attn_rel_s.ds),
              a_f32v(q_in, 0, bd), a_f32v(s->r_buf, 0, nb * n_head * n_rel));
-        CALL(s, batch, K_DV_Q4S_MMA32_NB, (n_q + 31) / 32, a_int(n_q), a_int(d), a_int(nb),
+        CALL(s, batch, K_DV_Q4S_MMA32_NB16, (n_q + 31) / 32, a_int(n_q), a_int(d), a_int(nb),
              a_int(0), a_int(0), a_int(0), a_f32(0.0f),
              a_fast_u32(s, &FL->attn_gate_s.qs), a_fast_u16(s, &FL->attn_gate_s.ds),
              a_f32v(q_in, 0, bd), a_f32v(s->gate_buf, 0, nb * n_q));
-        CALL(s, batch, K_DV_Q4S_MMA32_NB, (n_kv + 31) / 32, a_int(n_kv), a_int(d), a_int(nb),
+        CALL(s, batch, K_DV_Q4S_MMA32_NB16, (n_kv + 31) / 32, a_int(n_kv), a_int(d), a_int(nb),
              a_int(0), a_int(0), a_int(0), a_f32(0.0f),
              a_fast_u32(s, &FL->attn_k_s.qs), a_fast_u16(s, &FL->attn_k_s.ds),
              a_f32v(k_in, 0, bd), a_f32v(s->k_raw, 0, nb * n_kv));
-        CALL(s, batch, K_DV_Q4S_MMA32_NB, (n_kv + 31) / 32, a_int(n_kv), a_int(d), a_int(nb),
+        CALL(s, batch, K_DV_Q4S_MMA32_NB16, (n_kv + 31) / 32, a_int(n_kv), a_int(d), a_int(nb),
              a_int(0), a_int(0), a_int(0), a_f32(0.0f),
              a_fast_u32(s, &FL->attn_v_s.qs), a_fast_u16(s, &FL->attn_v_s.ds),
              a_f32v(v_in, 0, bd), a_f32v(s->v_raw, 0, nb * n_kv));
-        CALL(s, batch, K_DV_Q4S_SMALL_NB, n_head, a_int(n_head), a_int(n_head), a_int(d), a_int(nb),
+        CALL(s, batch, K_DV_Q4S_SMALL_NB16, n_head, a_int(n_head), a_int(n_head), a_int(d), a_int(nb),
              a_int(0), a_f32(hp->rms_eps),
              a_fast_u32(s, &FL->attn_sink_s.qs), a_fast_u16(s, &FL->attn_sink_s.ds),
              a_f32v(q_in, 0, bd), a_f32v(s->dummy_f32, 0, 64), a_f32v(s->sinks_buf, 0, nb * n_head));
         if (has_k_dyn) {
-            CALL(s, batch, K_DV_Q4S_SMALL_NB, dyn_sz, a_int(dyn_sz), a_int(2 * dyn_sz), a_int(d), a_int(nb),
+            CALL(s, batch, K_DV_Q4S_SMALL_NB16, dyn_sz, a_int(dyn_sz), a_int(2 * dyn_sz), a_int(d), a_int(nb),
                  a_int(0), a_f32(hp->rms_eps),
                  a_fast_u32(s, &FL->attn_k_dyn_s.qs), a_fast_u16(s, &FL->attn_k_dyn_s.ds),
                  a_f32v(k_in, 0, bd), a_f32v(s->dummy_f32, 0, 64), a_f32v(s->dyn_buf, 0, nb * 2 * dyn_sz));
-            CALL(s, batch, K_DV_Q4S_SMALL_NB, dyn_sz, a_int(dyn_sz), a_int(2 * dyn_sz), a_int(d), a_int(nb),
+            CALL(s, batch, K_DV_Q4S_SMALL_NB16, dyn_sz, a_int(dyn_sz), a_int(2 * dyn_sz), a_int(d), a_int(nb),
                  a_int(0), a_f32(hp->rms_eps),
                  a_fast_u32(s, &FL->attn_v_dyn_s.qs), a_fast_u16(s, &FL->attn_v_dyn_s.ds),
                  a_f32v(v_in, 0, bd), a_f32v(s->dummy_f32, 0, 64), a_f32v(s->dyn_buf, dyn_sz, nb * 2 * dyn_sz));
@@ -7959,11 +8252,11 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
                      | ((uint32_t)(has_k_dyn ? 1 : 0) << 18)
                      | ((uint32_t)(s->kv_q8 ? 1 : 0) << 19)
                      | ((uint32_t)nb << 20)
-                     | ((uint32_t)n_splits << 24);
-    CALL(s, batch, K_KV_ATTN_GQA3_SPLIT_NB, n_head_kv * n_splits,
+                     | ((uint32_t)n_splits << 25);
+    CALL(s, batch, K_KV_ATTN_GQA3_SPLIT_BX, n_head_kv * n_splits,
          a_u32(dims0), a_u32(dims1), a_u32(kv_info), a_int(s->pos),
-         a_f32(hp->qk_clip), a_f32(hp->rel_clip), a_f32(hp->rms_eps),
-         is_swa ? a_f32v(s->dummy_ones, 0, 8) : a_f32v(s->tau_buf, 0, nb),
+         a_f32(hp->qk_clip), a_f32(hp->rel_clip), a_f32(hp->rms_eps), a_f32(0.0f),
+         is_swa ? a_f32v(s->dummy_ones, 0, 16) : a_f32v(s->tau_buf, 0, nb),
          a_f32v(s->k_raw, 0, nb * n_kv), a_f32v(s->v_raw, 0, nb * n_kv),
          a_tensor_f32(s, &L->attn_k_conv), a_tensor_f32(s, &L->attn_v_conv),
          has_k_dyn ? a_f32v(s->dyn_buf, 0, nb * 2 * dyn_sz) : a_f32v(s->dummy_f32, 0, 64),
@@ -7999,7 +8292,7 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
                  a_fast_u32(s, &FL->attn_output_s.qs), a_fast_u16(s, &FL->attn_output_s.ds),
                  a_f32v(s->attn_out, 0, nb * n_q), a_f32v(s->o_raw, 0, bd));
         } else if (FL->attn_output_s.qs.off >= 0) {
-            CALL(s, batch, K_DV_Q4S_MMA32_NB, (d + 31) / 32, a_int(d), a_int(n_q), a_int(nb),
+            CALL(s, batch, K_DV_Q4S_MMA32_NB16, (d + 31) / 32, a_int(d), a_int(n_q), a_int(nb),
                  a_int(0), a_int(0), a_int(0), a_f32(0.0f),
                  a_fast_u32(s, &FL->attn_output_s.qs), a_fast_u16(s, &FL->attn_output_s.ds),
                  a_f32v(s->attn_out, 0, nb * n_q), a_f32v(s->o_raw, 0, bd));
@@ -8026,7 +8319,7 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
              a_conv_ao(s, il), a_f32v(s->cur, 0, bd), a_raw_ao(s, il), a_f32v(s->cur, 0, bd));
     } else {
         if (FL->attn_output_s.qs.off >= 0) {
-            CALL(s, batch, K_DV_Q4S_MMA32_NB, (d + 31) / 32, a_int(d), a_int(n_q), a_int(nb),
+            CALL(s, batch, K_DV_Q4S_MMA32_NB16, (d + 31) / 32, a_int(d), a_int(n_q), a_int(nb),
                  a_int(0), a_int(0), a_int(0), a_f32(0.0f),
                  a_fast_u32(s, &FL->attn_output_s.qs), a_fast_u16(s, &FL->attn_output_s.ds),
                  a_f32v(s->attn_out, 0, nb * n_q), a_f32v(s->o_raw, 0, bd));
@@ -8071,7 +8364,7 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
              a_f32v(s->mix_out, 0, bd), a_f32v(s->ctrl_cat, 0, 2 * bd));
         pm_barrier(batch);
         if (FL->ctrl_down3_s.qs.off >= 0) {
-            CALL(s, batch, s->fast_is_q8s ? K_DV_Q8S_SMALL_NB : K_DV_Q4S_SMALL_NB, rank, a_int(rank), a_int(rank), a_int(2 * d), a_int(nb),
+            CALL(s, batch, s->fast_is_q8s ? K_DV_Q8S_SMALL_NB : K_DV_Q4S_SMALL_NB16, rank, a_int(rank), a_int(rank), a_int(2 * d), a_int(nb),
                  a_int(0), a_f32(hp->rms_eps),
                  a_fast_u32(s, &FL->ctrl_down3_s.qs), a_fast_u16(s, &FL->ctrl_down3_s.ds),
                  a_f32v(s->ctrl_cat, 0, 2 * bd), a_f32v(s->dummy_f32, 0, 64), a_f32v(s->ctrl_gate, 0, nb * rank));
@@ -8081,16 +8374,16 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
                  a_f32v(s->ctrl_cat, 0, 2 * bd), a_f32v(s->ctrl_gate, 0, nb * rank));
         }
         pm_barrier(batch);
-        CALL(s, batch, K_CTRL_UP_APPLY_GF_RM_NB, citems, a_int(d), a_int(rank), a_int(nb),
+        CALL(s, batch, K_CTRL_UP_APPLY_GF_RM_NB16, citems, a_int(d), a_int(rank), a_int(nb),
              a_fast_u32(s, &FL->ctrl_gf_rm3), a_f32v(s->ctrl_gate, 0, nb * rank),
              a_f32v(s->mix_out, 0, bd), a_f32v(s->messages, msg_base + 3 * bd, bd),
              a_tensor_f32(s, &L->ffn_norm), a_f32v(s->o_raw, 0, bd),
-             a_f32v(s->rms_parts, 0, 8 * 3 * 128));
+             a_f32v(s->rms_parts, 0, 16 * 3 * 128));
         pm_barrier(batch);
         if (FL->ffn_gate_inp_s.qs.off < 0 ||
             (FL->moe_gu_q4s.qs.off < 0 && !(s->iq4s_buf && FL->moe_gu_iq4s.qs.off >= 0) && L->ffn_gate_up_exps.type != INK_GGML_IQ4_NL)) {
             CALL(s, batch, K_SCALE_RMS_PARTS_NB, nb, a_int(d), a_int(nb), a_int(citems), a_f32(hp->rms_eps),
-                 a_f32v(s->rms_parts, 0, 8 * 3 * 128),
+                 a_f32v(s->rms_parts, 0, 16 * 3 * 128),
                  a_f32v(s->o_raw, 0, bd), a_f32v(s->o_raw, 0, bd), a_f32v(s->o_raw, 0, bd));
             pm_barrier(batch);
             ffn_n_parts = 0;
@@ -8101,25 +8394,27 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
     int64_t n_ff = hp->n_ff_exp;
     int64_t gpe = (n_ff + 7) / 8;
     if (FL->ffn_gate_inp_s.qs.off >= 0) {
-        CALL(s, batch, s->fast_is_q8s ? K_DV_Q8S_SMALL_NB : K_DV_Q4S_SMALL_NB, hp->n_expert, a_int(hp->n_expert), a_int(hp->n_expert), a_int(d), a_int(nb),
+        CALL(s, batch, s->fast_is_q8s ? K_DV_Q8S_SMALL_NB : K_DV_Q4S_SMALL_NB16, hp->n_expert, a_int(hp->n_expert), a_int(hp->n_expert), a_int(d), a_int(nb),
              a_int(ffn_n_parts), a_f32(hp->rms_eps),
              a_fast_u32(s, &FL->ffn_gate_inp_s.qs), a_fast_u16(s, &FL->ffn_gate_inp_s.ds),
-             a_f32v(s->o_raw, 0, bd), a_f32v(s->rms_parts, 0, 8 * 3 * 128), a_f32v(s->router_logits, 0, nb * hp->n_expert));
+             a_f32v(s->o_raw, 0, bd), a_f32v(s->rms_parts, 0, 16 * 3 * 128), a_f32v(s->router_logits, 0, nb * hp->n_expert));
     } else {
         CALL(s, batch, K_DV_F16_SMALL_NB, hp->n_expert, a_int(hp->n_expert), a_int(hp->n_expert), a_int(d), a_int(nb),
              a_fast_u16(s, &FL->ffn_gate_inp),
              a_f32v(s->o_raw, 0, bd), a_f32v(s->router_logits, 0, nb * hp->n_expert));
     }
     pm_barrier(batch);
+    int64_t n_used = ink_layer_topk(s, ip);
     PmBuffer layer_moe_ids = (cap_moe && s->telem_moe_ids[s->telem_cap_slot]) ? s->telem_moe_ids[s->telem_cap_slot] : s->moe_ids;
     PmBuffer layer_moe_wts = (cap_moe && s->telem_moe_wts[s->telem_cap_slot]) ? s->telem_moe_wts[s->telem_cap_slot] : s->moe_wts;
-    CALL(s, batch, K_MOE_PLAN_NB, 1, a_int(hp->n_expert), a_int(hp->n_expert_used), a_int(nb), a_int(gpe),
+    int use_plan16 = (s->moe_compact_bits > 0 && s->iq4s_buf && FL->moe_gu_iq4s.qs.off >= 0);
+    CALL(s, batch, use_plan16 ? K_MOE_PLAN_NB16 : K_MOE_PLAN_NB, 1, a_int(hp->n_expert), a_int(n_used), a_int(nb), a_int(gpe),
          a_int(L->ffn_exp_probs_b.present ? 1 : 0), a_f32(hp->expert_weights_scale),
          a_f32v(s->router_logits, 0, nb * hp->n_expert),
          L->ffn_exp_probs_b.present ? a_tensor_f32(s, &L->ffn_exp_probs_b) : a_f32v(s->dummy_f32, 0, 64),
-         a_u32v(layer_moe_ids, 0, nb * hp->n_expert_used), a_f32v(layer_moe_wts, 0, nb * hp->n_expert_used),
-         a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64),
-         a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4));
+         a_u32v(layer_moe_ids, 0, nb * n_used), a_f32v(layer_moe_wts, 0, nb * n_used),
+         a_u32v(s->spec_u_eids, 0, use_plan16 ? 128 : 64), a_u32v(s->spec_u_mask, 0, use_plan16 ? 128 : 64),
+         a_u32v(s->spec_u_slot, 0, use_plan16 ? (128 * 16) : (64 * 8)), a_u32v(s->spec_u_cnt, 0, 4));
     pm_barrier(batch);
     if (cap_moe && s->telem_cap_do_cal) {
         double dt = telem_split_wait(s, bp, s->telem_cap_slot);
@@ -8128,38 +8423,40 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
         s->telem_cal_router_s = dt;
     }
 
-    /* Wave 9: Indirect grouped unique-expert MoE GU (dequant-ONCE + aligned Q8S/Q4S/IQ4S + deferred rms_parts!) */
-    int64_t max_u = nb * hp->n_expert_used;
+    /* Wave 9: Indirect grouped unique-expert MoE GU (dequant-ONCE + aligned Q8S/Q4S/IQ4S/Q2S4/Q3S4 + deferred rms_parts!) */
+    int64_t max_u = nb * n_used;
+    if (max_u > hp->n_expert) max_u = hp->n_expert;
     int64_t gu_max = max_u * gpe;
     if (FL->moe_gu_q4s.qs.off >= 0) {
         int k_gu = s->fast_is_q8s ? K_MOE_GU_Q8S_NB : K_MOE_GU_Q4S_NB;
         PmArg ga[] = {
-            a_int(n_ff), a_int(d), a_int(nb), a_int(hp->n_expert_used),
+            a_int(n_ff), a_int(d), a_int(nb), a_int(n_used),
             a_f32(hp->situ_beta), a_f32(hp->situ_linear_beta),
             a_int(ffn_n_parts), a_f32(hp->rms_eps),
             a_fast_u32(s, &FL->moe_gu_q4s.qs), a_fast_u16(s, &FL->moe_gu_q4s.ds),
             a_f32v(s->o_raw, 0, bd), a_f32v(s->rms_parts, 0, 8 * 3 * 128),
             a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64),
             a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4),
-            a_f32v(s->moe_hid, 0, nb * hp->n_expert_used * n_ff)
+            a_f32v(s->moe_hid, 0, nb * n_used * n_ff)
         };
         if (pm_launch_indirect(batch, s->kernels[k_gu], gu_max, s->spec_u_cnt, 4, 128, ga, 17) != PM_OK) {
             snprintf(s->error, sizeof s->error, "kernel %s: %s", k_names[k_gu], pm_log());
             return 1;
         }
     } else if (s->iq4s_buf && FL->moe_gu_iq4s.qs.off >= 0) {
+        int k_gu_nb = (s->moe_compact_bits == 2) ? K_MOE_GU_Q2S4_NB : ((s->moe_compact_bits == 3) ? K_MOE_GU_Q3S4_NB : K_MOE_GU_IQ4S_NB);
         PmArg ga[] = {
-            a_int(n_ff), a_int(d), a_int(nb), a_int(hp->n_expert_used),
+            a_int(n_ff), a_int(d), a_int(nb), a_int(n_used),
             a_f32(hp->situ_beta), a_f32(hp->situ_linear_beta),
             a_int(ffn_n_parts), a_f32(hp->rms_eps),
             a_iq4s_u32(s, &FL->moe_gu_iq4s.qs), a_iq4s_u16(s, &FL->moe_gu_iq4s.ds),
-            a_f32v(s->o_raw, 0, bd), a_f32v(s->rms_parts, 0, 8 * 3 * 128),
-            a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64),
-            a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4),
-            a_f32v(s->moe_hid, 0, nb * hp->n_expert_used * n_ff)
+            a_f32v(s->o_raw, 0, bd), a_f32v(s->rms_parts, 0, 16 * 3 * 128),
+            a_u32v(s->spec_u_eids, 0, use_plan16 ? 128 : 64), a_u32v(s->spec_u_mask, 0, use_plan16 ? 128 : 64),
+            a_u32v(s->spec_u_slot, 0, use_plan16 ? (128 * 16) : (64 * 8)), a_u32v(s->spec_u_cnt, 0, 4),
+            a_f32v(s->moe_hid, 0, nb * n_used * n_ff)
         };
-        if (pm_launch_indirect(batch, s->kernels[K_MOE_GU_IQ4S_NB], gu_max, s->spec_u_cnt, 4, 128, ga, 17) != PM_OK) {
-            snprintf(s->error, sizeof s->error, "kernel %s: %s", k_names[K_MOE_GU_IQ4S_NB], pm_log());
+        if (pm_launch_indirect(batch, s->kernels[k_gu_nb], gu_max, s->spec_u_cnt, 4, 128, ga, 17) != PM_OK) {
+            snprintf(s->error, sizeof s->error, "kernel %s: %s", k_names[k_gu_nb], pm_log());
             return 1;
         }
     } else if (L->ffn_gate_up_exps.type == INK_GGML_Q8_0) {
@@ -8224,15 +8521,16 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
                  a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4),
                  a_f32v(s->moe_slot_out, 0, nb * hp->n_expert_used * d));
         } else if (s->iq4s_buf && FL->moe_dn_iq4s.qs.off >= 0) {
+            int k_dn_p1 = (s->moe_compact_bits == 2) ? K_MOE_DOWN_P1_Q2S4_NB : ((s->moe_compact_bits == 3) ? K_MOE_DOWN_P1_Q3S4_NB : K_MOE_DOWN_P1_IQ4S_NB);
             PmArg da[] = {
-                a_int(d), a_int(n_ff), a_int(nb), a_int(hp->n_expert_used),
+                a_int(d), a_int(n_ff), a_int(nb), a_int(n_used),
                 a_iq4s_u32(s, &FL->moe_dn_iq4s.qs), a_iq4s_u16(s, &FL->moe_dn_iq4s.ds),
-                a_f32v(s->moe_hid, 0, nb * hp->n_expert_used * n_ff),
-                a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64),
-                a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4),
-                a_f32v(s->moe_slot_out, 0, nb * hp->n_expert_used * d)
+                a_f32v(s->moe_hid, 0, nb * n_used * n_ff),
+                a_u32v(s->spec_u_eids, 0, use_plan16 ? 128 : 64), a_u32v(s->spec_u_mask, 0, use_plan16 ? 128 : 64),
+                a_u32v(s->spec_u_slot, 0, use_plan16 ? (128 * 16) : (64 * 8)), a_u32v(s->spec_u_cnt, 0, 4),
+                a_f32v(s->moe_slot_out, 0, nb * n_used * d)
             };
-            if (call_k(s, batch, K_MOE_DOWN_P1_IQ4S_NB, max_u * dn_gpe, 12, da) != 0) return 1;
+            if (call_k(s, batch, k_dn_p1, max_u * dn_gpe, 12, da) != 0) return 1;
         } else if (L->ffn_down_exps.type == INK_GGML_Q8_0) {
             PmArg da[] = {
                 a_int(d), a_int(n_ff), a_int(nb), a_int(hp->n_expert_used),
@@ -8252,9 +8550,9 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
                  a_f32v(s->moe_slot_out, 0, nb * hp->n_expert_used * d));
         }
         pm_barrier(batch);
-        CALL(s, batch, K_MOE_SUM_ABLATE_CONV_NB, 1, a_int(d), a_int(nb), a_int(hp->n_expert_used), a_int(0),
-             a_f32v(s->moe_slot_out, 0, nb * hp->n_expert_used * d),
-             a_f32v(layer_moe_wts, 0, nb * hp->n_expert_used),
+        CALL(s, batch, K_MOE_SUM_ABLATE_CONV_NB, 1, a_int(d), a_int(nb), a_int(n_used), a_int(0),
+             a_f32v(s->moe_slot_out, 0, nb * n_used * d),
+             a_f32v(layer_moe_wts, 0, nb * n_used),
              a_int((int64_t)(1 + ip) * d), a_ablate_dirs(s),
              a_tensor_f32(s, &L->ffn_post_conv), a_conv_fo(s, il),
              a_f32v(s->cur, 0, bd), a_raw_fo(s, il), a_f32v(s->cur, 0, bd));
@@ -8297,27 +8595,28 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
              a_tensor_f32(s, &L->ffn_post_conv), a_conv_fo(s, il),
              a_f32v(s->cur, 0, bd), a_raw_fo(s, il), a_f32v(s->cur, 0, bd));
     } else if (s->iq4s_buf && FL->moe_dn_iq4s.qs.off >= 0) {
+        int k_dn_p1 = (s->moe_compact_bits == 2) ? K_MOE_DOWN_P1_Q2S4_NB : ((s->moe_compact_bits == 3) ? K_MOE_DOWN_P1_Q3S4_NB : K_MOE_DOWN_P1_IQ4S_NB);
         PmArg da[] = {
-            a_int(d), a_int(n_ff), a_int(nb), a_int(hp->n_expert_used),
+            a_int(d), a_int(n_ff), a_int(nb), a_int(n_used),
             a_iq4s_u32(s, &FL->moe_dn_iq4s.qs), a_iq4s_u16(s, &FL->moe_dn_iq4s.ds),
-            a_f32v(s->moe_hid, 0, nb * hp->n_expert_used * n_ff),
-            a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64),
-            a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4),
-            a_f32v(s->moe_slot_out, 0, nb * hp->n_expert_used * d)
+            a_f32v(s->moe_hid, 0, nb * n_used * n_ff),
+            a_u32v(s->spec_u_eids, 0, use_plan16 ? 128 : 64), a_u32v(s->spec_u_mask, 0, use_plan16 ? 128 : 64),
+            a_u32v(s->spec_u_slot, 0, use_plan16 ? (128 * 16) : (64 * 8)), a_u32v(s->spec_u_cnt, 0, 4),
+            a_f32v(s->moe_slot_out, 0, nb * n_used * d)
         };
         if (dn_gpe == gpe) {
-            if (pm_launch_indirect(batch, s->kernels[K_MOE_DOWN_P1_IQ4S_NB], max_u * dn_gpe, s->spec_u_cnt, 4, 128, da, 12) != PM_OK) {
-                snprintf(s->error, sizeof s->error, "kernel %s: %s", k_names[K_MOE_DOWN_P1_IQ4S_NB], pm_log());
+            if (pm_launch_indirect(batch, s->kernels[k_dn_p1], max_u * dn_gpe, s->spec_u_cnt, 4, 128, da, 12) != PM_OK) {
+                snprintf(s->error, sizeof s->error, "kernel %s: %s", k_names[k_dn_p1], pm_log());
                 return 1;
             }
         } else {
-            if (call_k(s, batch, K_MOE_DOWN_P1_IQ4S_NB, max_u * dn_gpe, 12, da) != 0) return 1;
+            if (call_k(s, batch, k_dn_p1, max_u * dn_gpe, 12, da) != 0) return 1;
         }
         pm_barrier(batch);
-        CALL(s, batch, K_MOE_DOWN_P2_NB, (d + 63) / 64, a_int(d), a_int(nb), a_int(hp->n_expert_used), a_int(0),
-             a_f32v(s->moe_slot_out, 0, nb * hp->n_expert_used * d),
-             a_f32v(layer_moe_wts, 0, nb * hp->n_expert_used),
-             a_u32v(s->spec_u_mask, 0, 64), a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4),
+        CALL(s, batch, K_MOE_DOWN_P2_NB, (d + 63) / 64, a_int(d), a_int(nb), a_int(n_used), a_int(0),
+             a_f32v(s->moe_slot_out, 0, nb * n_used * d),
+             a_f32v(layer_moe_wts, 0, nb * n_used),
+             a_u32v(s->spec_u_mask, 0, use_plan16 ? 128 : 64), a_u32v(s->spec_u_slot, 0, use_plan16 ? (128 * 16) : (64 * 8)), a_u32v(s->spec_u_cnt, 0, 4),
              a_tensor_f32(s, &L->ffn_post_conv), a_conv_fo(s, il),
              a_f32v(s->cur, 0, bd), a_raw_fo(s, il), a_f32v(s->cur, 0, bd));
     } else if (L->ffn_down_exps.type == INK_GGML_Q8_0) {
@@ -8598,7 +8897,7 @@ static int ink_verify_batch(InkSession *s, const int32_t *tokens, int nb) {
              a_f32v(s->spec_hidden, 0, bd), a_f32v(s->dspark.taps, 3 * bd, bd));
     }
     if (s->fast_output_s.qs.off >= 0 && s->fast_output_is_q4s && getenv("INK_NO_MMA32") == NULL) {
-        CALL(s, batch, K_DV_Q4S_MMA32_NB, (nv + 31) / 32, a_int(nv), a_int(d), a_int(nb),
+        CALL(s, batch, K_DV_Q4S_MMA32_NB16, (nv + 31) / 32, a_int(nv), a_int(d), a_int(nb),
              a_int(0), a_int(0), a_int(0), a_f32(hp->logit_softcap),
              a_fast_u32(s, &s->fast_output_s.qs), a_fast_u16(s, &s->fast_output_s.ds),
              a_f32v(s->spec_hidden, 0, bd), a_f32v(s->spec_logits, 0, nb * nv));
@@ -8640,13 +8939,14 @@ static int ink_verify_batch(InkSession *s, const int32_t *tokens, int nb) {
     s->telem_verify_gpu_s = gpu_s;
     s->dspark.last_verify_s = full_gpu_s;
     s->last_verify_ms = (float)(full_gpu_s * 1000.0);
-    if (nb >= 2 && nb <= 8 && s->last_verify_ms > 0.5f && s->last_verify_ms < 500.0f && s->ema_base_ms > 1.0f) {
+    if (nb >= 2 && nb <= INK_SPEC_MAX_NB && s->last_verify_ms > 0.5f && s->last_verify_ms < 500.0f && s->ema_base_ms > 1.0f) {
         float vr = s->last_verify_ms / s->ema_base_ms;
         if (vr < 1.0f) vr = 1.0f;
         if (vr > 6.0f) vr = 6.0f;
         s->ema_vratio[nb] = 0.70f * s->ema_vratio[nb] + 0.30f * vr;
     }
     ink_mark_written(s, s->pos + nb);
+    s->conv_pending_nb = nb;
     return 0;
 }
 
@@ -9071,28 +9371,30 @@ static int dispatch_layer_slots_nb(InkSession *s, PmBatch *bp, int il, int ip, i
              a_fast_u16(s, &FL->ffn_gate_inp), a_f32v(s->o_raw, 0, bd), a_f32v(s->router_logits, 0, nb * hp->n_expert));
     }
     pm_barrier(batch);
-    CALL(s, batch, K_MOE_PLAN_NB, 1, a_int(hp->n_expert), a_int(hp->n_expert_used), a_int(nb), a_int(gpe),
+    int64_t n_used = ink_layer_topk(s, ip);
+    CALL(s, batch, K_MOE_PLAN_NB, 1, a_int(hp->n_expert), a_int(n_used), a_int(nb), a_int(gpe),
          a_int(L->ffn_exp_probs_b.present ? 1 : 0), a_f32(hp->expert_weights_scale),
          a_f32v(s->router_logits, 0, nb * hp->n_expert),
          L->ffn_exp_probs_b.present ? a_tensor_f32(s, &L->ffn_exp_probs_b) : a_f32v(s->dummy_f32, 0, 64),
-         a_u32v(s->moe_ids, 0, nb * hp->n_expert_used), a_f32v(s->moe_wts, 0, nb * hp->n_expert_used),
+         a_u32v(s->moe_ids, 0, nb * n_used), a_f32v(s->moe_wts, 0, nb * n_used),
          a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64), a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4));
     pm_barrier(batch);
 
-    int64_t max_u = nb * hp->n_expert_used, gu_max = max_u * gpe;
+    int64_t max_u = nb * n_used, gu_max = max_u * gpe;
     if (FL->moe_gu_q4s.qs.off >= 0) {
         int k_gu = s->fast_is_q8s ? K_MOE_GU_Q8S_NB : K_MOE_GU_Q4S_NB;
-        PmArg ga[] = { a_int(n_ff), a_int(d), a_int(nb), a_int(hp->n_expert_used), a_f32(hp->situ_beta), a_f32(hp->situ_linear_beta),
+        PmArg ga[] = { a_int(n_ff), a_int(d), a_int(nb), a_int(n_used), a_f32(hp->situ_beta), a_f32(hp->situ_linear_beta),
                        a_int(ffn_n_parts), a_f32(hp->rms_eps), a_fast_u32(s, &FL->moe_gu_q4s.qs), a_fast_u16(s, &FL->moe_gu_q4s.ds),
                        a_f32v(s->o_raw, 0, bd), a_f32v(s->rms_parts, 0, 8 * 3 * 128), a_u32v(s->spec_u_eids, 0, 64),
                        a_u32v(s->spec_u_mask, 0, 64), a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4), a_f32v(s->moe_hid, 0, max_u * n_ff) };
         if (pm_launch_indirect(batch, s->kernels[k_gu], gu_max, s->spec_u_cnt, 4, 128, ga, 17) != PM_OK) return 1;
     } else if (s->iq4s_buf && FL->moe_gu_iq4s.qs.off >= 0) {
-        PmArg ga[] = { a_int(n_ff), a_int(d), a_int(nb), a_int(hp->n_expert_used), a_f32(hp->situ_beta), a_f32(hp->situ_linear_beta),
+        int k_gu_nb = (s->moe_compact_bits == 2) ? K_MOE_GU_Q2S4_NB : ((s->moe_compact_bits == 3) ? K_MOE_GU_Q3S4_NB : K_MOE_GU_IQ4S_NB);
+        PmArg ga[] = { a_int(n_ff), a_int(d), a_int(nb), a_int(n_used), a_f32(hp->situ_beta), a_f32(hp->situ_linear_beta),
                        a_int(ffn_n_parts), a_f32(hp->rms_eps), a_iq4s_u32(s, &FL->moe_gu_iq4s.qs), a_iq4s_u16(s, &FL->moe_gu_iq4s.ds),
                        a_f32v(s->o_raw, 0, bd), a_f32v(s->rms_parts, 0, 8 * 3 * 128), a_u32v(s->spec_u_eids, 0, 64),
                        a_u32v(s->spec_u_mask, 0, 64), a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4), a_f32v(s->moe_hid, 0, max_u * n_ff) };
-        if (pm_launch_indirect(batch, s->kernels[K_MOE_GU_IQ4S_NB], gu_max, s->spec_u_cnt, 4, 128, ga, 17) != PM_OK) return 1;
+        if (pm_launch_indirect(batch, s->kernels[k_gu_nb], gu_max, s->spec_u_cnt, 4, 128, ga, 17) != PM_OK) return 1;
     } else if (L->ffn_gate_up_exps.type == INK_GGML_Q8_0) {
         PmArg ga[] = { a_int(n_ff), a_int(d), a_int(nb), a_int(hp->n_expert_used), a_f32(hp->situ_beta), a_f32(hp->situ_linear_beta),
                        a_tensor_u16(s, &L->ffn_gate_up_exps), a_f32v(s->o_raw, 0, bd), a_u32v(s->spec_u_eids, 0, 64),
@@ -9125,10 +9427,11 @@ static int dispatch_layer_slots_nb(InkSession *s, PmBatch *bp, int il, int ip, i
              a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64), a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4),
              a_f32v(s->moe_slot_out, 0, max_u * d));
     } else if (s->iq4s_buf && FL->moe_dn_iq4s.qs.off >= 0) {
-        PmArg da[] = { a_int(d), a_int(n_ff), a_int(nb), a_int(hp->n_expert_used), a_iq4s_u32(s, &FL->moe_dn_iq4s.qs), a_iq4s_u16(s, &FL->moe_dn_iq4s.ds),
+        int k_dn_p1 = (s->moe_compact_bits == 2) ? K_MOE_DOWN_P1_Q2S4_NB : ((s->moe_compact_bits == 3) ? K_MOE_DOWN_P1_Q3S4_NB : K_MOE_DOWN_P1_IQ4S_NB);
+        PmArg da[] = { a_int(d), a_int(n_ff), a_int(nb), a_int(n_used), a_iq4s_u32(s, &FL->moe_dn_iq4s.qs), a_iq4s_u16(s, &FL->moe_dn_iq4s.ds),
                        a_f32v(s->moe_hid, 0, max_u * n_ff), a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64),
                        a_u32v(s->spec_u_slot, 0, 64 * 8), a_u32v(s->spec_u_cnt, 0, 4), a_f32v(s->moe_slot_out, 0, max_u * d) };
-        if (call_k(s, batch, K_MOE_DOWN_P1_IQ4S_NB, max_u * dn_gpe, 12, da) != 0) return 1;
+        if (call_k(s, batch, k_dn_p1, max_u * dn_gpe, 12, da) != 0) return 1;
     } else if (L->ffn_down_exps.type == INK_GGML_Q8_0) {
         PmArg da[] = { a_int(d), a_int(n_ff), a_int(nb), a_int(hp->n_expert_used), a_tensor_u16(s, &L->ffn_down_exps),
                        a_f32v(s->moe_hid, 0, max_u * n_ff), a_u32v(s->spec_u_eids, 0, 64), a_u32v(s->spec_u_mask, 0, 64),
@@ -9396,7 +9699,7 @@ static int ink_pld_draft(InkSession *s, int32_t cur_tok, int32_t *out_draft, int
     const int32_t *h = s->tok_hist;
     int len = s->pos + 1; /* h[0..s->pos-1] already stored, cur_tok is at index s->pos */
     int max_m = s->max_ctx - s->pos - 1;
-    if (max_m > 7) max_m = 7;
+    if (max_m > INK_SPEC_MAX_NB - 1) max_m = INK_SPEC_MAX_NB - 1;
     if (max_m < 1) return 0;
 
     /* 1. Explicit target-file prediction buffer (Cursor Instant Apply / OpenAI Predicted Outputs) */
@@ -9404,7 +9707,7 @@ static int ink_pld_draft(InkSession *s, int32_t cur_tok, int32_t *out_draft, int
         int found = -1;
         int pn = pld_search_buf(h, len, cur_tok, s->pred_toks, s->pred_len, 3, 10, &found);
         if (pn >= 3 && found >= 0 && found < s->pred_len) {
-            int m = (pn >= 6) ? 7 : (pn == 5) ? 6 : (pn == 4) ? 5 : 4;
+            int m = (pn >= 6) ? 31 : (pn == 5) ? 20 : (pn == 4) ? 12 : 6;
             if (m > max_m) m = max_m;
             if (m > s->pred_len - found) m = s->pred_len - found;
             for (int k = 0; k < m; k++) {
@@ -9416,7 +9719,7 @@ static int ink_pld_draft(InkSession *s, int32_t cur_tok, int32_t *out_draft, int
         }
     }
 
-    /* 2. #authority 0.010 us 3-tier rolling-hash Prompt + Workspace AST N-gram proposal (k = 8, 5, 3). */
+    /* 2. #authority 0.010 us 3-tier rolling-hash Prompt + Workspace AST N-gram proposal (k = 8, 5, 3), chained up to m <= 31. */
     if (s->ngram_keys && s->ngram_refs && s->pos < s->max_ctx) {
         ink_ngram_sync_to_metal(s, s->pos);
         s->tok_hist[s->pos] = cur_tok;
@@ -9425,35 +9728,44 @@ static int ink_pld_draft(InkSession *s, int32_t cur_tok, int32_t *out_draft, int
                                .count = (!s->zdr_mode && s->ws_toks) ? s->ws_len : 0 };
         coax_rv_u64 k_rv   = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
         coax_rv_u32 r_rv   = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
-        int32_t cand[8] = {0};
-        coax_v_s32 out_v   = { .data = cand, .count = 8 };
-        coax_t_Q4NgramProposal prop = q4_ngram_propose(ctx_rv, ws_rv, k_rv, r_rv, INK_NGRAM_CAP, max_m, 0, out_v);
+        int32_t cand[16] = {0};
+        coax_v_s32 out_v   = { .data = cand, .count = 16 };
+        int step1_cap = max_m < 8 ? max_m : 8;
+        coax_t_Q4NgramProposal prop = q4_ngram_propose(ctx_rv, ws_rv, k_rv, r_rv, INK_NGRAM_CAP, step1_cap, 0, out_v);
         if (prop.status == COAX_Q4NgramStatus_ok && prop.count > 0) {
             int m = (int)prop.count;
             int mt = (int)prop.matched_n;
             if (mt == 3 && (prop.unique || prop.from_workspace)) mt = 4;
             else if (mt == 3) {
-                int cap3 = (s->pld_ema3 >= 0.55f) ? 4 : (s->pld_ema3 >= 0.35f) ? 3 : 2;
+                int cap3 = (s->pld_ema3 >= 0.55f) ? 6 : (s->pld_ema3 >= 0.35f) ? 4 : 2;
                 if (m > cap3) m = cap3;
+                if (s->pld_ema3 >= 0.45f) mt = 4;
             }
             if (m > max_m) m = max_m;
             for (int k = 0; k < m; k++) {
                 if (cand[k] < 0 || cand[k] >= s->gguf.hp.n_vocab || ink_is_eog(s, cand[k])) { m = k; break; }
                 out_draft[k] = cand[k];
             }
-            if (mt >= 4 && m >= 4 && m < max_m && s->pos + 1 + m <= s->max_ctx) {
+            int prev_matched = (int)prop.matched_n;
+            int hops = 0;
+            while (prev_matched >= 5 && m >= 5 && m < max_m && hops < 4 && s->pos + 1 + m <= s->max_ctx) {
+                hops++;
                 for (int k = 0; k < m; k++) s->tok_hist[s->pos + 1 + k] = out_draft[k];
                 int rem_m = max_m - m;
+                if (rem_m > 8) rem_m = 8;
                 int32_t cand2[8] = {0};
                 coax_rv_s32 ctx2_rv = { .data = s->tok_hist, .count = len + m };
                 coax_v_s32 out2_v   = { .data = cand2, .count = 8 };
                 coax_t_Q4NgramProposal p2 = q4_ngram_propose(ctx2_rv, ws_rv, k_rv, r_rv, INK_NGRAM_CAP, rem_m, 0, out2_v);
-                if (p2.status == COAX_Q4NgramStatus_ok && p2.count > 0 && p2.matched_n >= 4) {
-                    for (int k = 0; k < (int)p2.count && m < max_m; k++) {
-                        if (cand2[k] < 0 || cand2[k] >= s->gguf.hp.n_vocab || ink_is_eog(s, cand2[k])) break;
-                        out_draft[m++] = cand2[k];
-                    }
+                if (p2.status != COAX_Q4NgramStatus_ok || p2.count <= 0 || p2.matched_n < 5) break;
+                int added = 0;
+                for (int k = 0; k < (int)p2.count && m < max_m; k++) {
+                    if (cand2[k] < 0 || cand2[k] >= s->gguf.hp.n_vocab || ink_is_eog(s, cand2[k])) { added = 0; break; }
+                    out_draft[m++] = cand2[k];
+                    added++;
                 }
+                if (added < 4) break;
+                prev_matched = (int)p2.matched_n;
             }
             if (m > 0) {
                 s->ngram_proposals++;
@@ -9464,12 +9776,12 @@ static int ink_pld_draft(InkSession *s, int32_t cur_tok, int32_t *out_draft, int
         }
     }
 
-    /* 3. Cross-turn session output history (SuffixDecoding-lite: recurring tool JSON & Coax idioms) */
-    if (s->sess_hist && s->sess_hist_len >= 5) {
+    /* 3. Cross-turn session output history (SuffixDecoding-lite: recurring tool JSON & Coax idioms; disabled in ZDR mode) */
+    if (!s->zdr_mode && s->sess_hist && s->sess_hist_len >= 5) {
         int found = -1;
         int sn = pld_search_buf(h, len, cur_tok, s->sess_hist, s->sess_hist_len, 4, 10, &found);
         if (sn >= 4 && found >= 0 && found < s->sess_hist_len) {
-            int m = (sn >= 6) ? 7 : (sn == 5) ? 6 : 5;
+            int m = (sn >= 6) ? 24 : (sn == 5) ? 14 : 8;
             if (m > max_m) m = max_m;
             if (m > s->sess_hist_len - found) m = s->sess_hist_len - found;
             for (int k = 0; k < m; k++) {
@@ -9892,9 +10204,9 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
     int allow_spec = (use_pipe && s->can_verify_nb && compute_logits && getenv("INK_NO_SPEC") == NULL);
     int tried_dspark = 0;
 
-    /* Sprint E (Ch 102): Online-timed E(k)/c(k) Hybrid PLD + DSpark + Bit-Exact B=2..8 Verifier! */
+    /* Sprint E + RC-10 Box-2: Online-timed E(k)/c(k) Hybrid PLD + DSpark + Bit-Exact B=2..32 Verifier! */
     if (allow_spec && !s->inflight_active) {
-        int32_t draft[7];
+        int32_t draft[INK_SPEC_MAX_NB - 1];
         float ds_probs[7] = {0};
         int match_n = 0;
         int m = s->pen_active ? 0 : ink_pld_draft(s, token_id, draft, &match_n);
@@ -9916,7 +10228,7 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
             }
             m = best_k;
         } else if (m >= 1) {
-            float p_hi = s->sampled_mode ? 0.72f : (match_n >= 5 ? 0.94f : 0.85f);
+            float p_hi = s->sampled_mode ? 0.72f : (match_n >= 6 ? 0.97f : (match_n >= 5 ? 0.95f : 0.85f));
             float cum = 1.0f, ek = 0.0f;
             int best_k = 0;
             float best_gain = 1.03f;
@@ -9929,8 +10241,29 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
             m = best_k;
         }
 
-        /* Prefer PLD only on high-confidence >=4-gram verbatim matches (0.0 ms draft); otherwise run DSpark! */
-        if (!(m >= 1 && match_n >= 4) &&
+        /* Prefer PLD only on high-confidence >=4-gram verbatim matches (0.0 ms draft); otherwise run DSpark
+           and coalesce with zero-cost AST N-gram suffix continuation via #authority inkling_draft_tree_coalesce! */
+        int32_t ng_draft[INK_SPEC_MAX_NB - 1] = {0};
+        int ng_len = m;
+        for (int k = 0; k < ng_len && k < INK_SPEC_MAX_NB - 1; k++) ng_draft[k] = draft[k];
+        int32_t ds_toks[7] = {0};
+        float ds_probs_cal[7] = {0};
+        int32_t suf_toks[24] = {0};
+        int ds_len = 0, suf_len = 0;
+        const char *mp_env = getenv("INK_DSPARK_MIN_P");
+        float min_cum = mp_env ? strtof(mp_env, NULL) : 0.12f;
+        const char *ea_env = getenv("INK_DSPARK_MIN_EACC");
+        float min_eacc = ea_env ? strtof(ea_env, NULL) : 1.20f;
+        int use_nb16_fast = (s->moe_compact_bits > 0 && s->fast_buf && !s->fast_is_q8s &&
+                             s->fast_output_s.qs.off >= 0 && s->fast_output_is_q4s &&
+                             s->fast_layers[0].attn_q_s.qs.off >= 0 &&
+                             s->fast_layers[0].ffn_gate_inp_s.qs.off >= 0 &&
+                             getenv("INK_NO_MMA32") == NULL);
+        int max_v_draft = use_nb16_fast ? 15 : 7;
+        if (s->pos + 1 + max_v_draft > s->max_ctx) max_v_draft = s->max_ctx - s->pos - 1;
+        if (max_v_draft > (use_nb16_fast ? 15 : 7)) max_v_draft = use_nb16_fast ? 15 : 7;
+
+        if (!(ng_len >= 1 && match_n >= 4) &&
             s->dspark.ready && !s->dspark.req_disabled &&
             s->dspark.pos + s->dspark.pending_got == s->pos &&
             s->pos >= 1 && s->pos + 1 < s->max_ctx && s->dspark.skip_countdown == 0) {
@@ -9939,40 +10272,83 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
             int k_cap = (k_env && atoi(k_env) >= 1 && atoi(k_env) <= 7) ? atoi(k_env)
                       : (s->dspark.ema_acc >= 3.0f ? 7 : 5);
             if (max_c > k_cap) max_c = k_cap;
-            int32_t ds_toks[7];
             tried_dspark = 1;
             if (ink_dspark_draft(s, token_id, max_c, ds_toks, ds_probs) == 0) {
-                /* Deterministic cumulative-probability MoE pruning (mirrors inkling-cuda.c):
-                   zero wall-clock jitter across passes while maximizing accepted tokens per verify! */
-                const char *mp_env = getenv("INK_DSPARK_MIN_P");
-                float min_cum = mp_env ? strtof(mp_env, NULL) : 0.12f;
-                const char *ea_env = getenv("INK_DSPARK_MIN_EACC");
-                float min_eacc = ea_env ? strtof(ea_env, NULL) : 1.20f;
                 float cal = s->sampled_mode ? 0.82f : 1.0f;
-                int dm = 0;
+                ds_len = max_c;
+                int dm_pre = 0;
                 float cum = 1.0f, ek = 0.0f;
-                while (dm < max_c) {
-                    cum *= (cal * ds_probs[dm]);
+                for (int k = 0; k < ds_len; k++) {
+                    float cp = cal * ds_probs[k];
+                    if (cp < 0.0f) cp = 0.0f; else if (cp > 1.0f) cp = 1.0f;
+                    ds_probs_cal[k] = cp;
+                }
+                while (dm_pre < ds_len) {
+                    cum *= ds_probs_cal[dm_pre];
                     if (cum < min_cum) break;
                     ek += cum;
-                    dm++;
+                    dm_pre++;
                 }
-                if (dm >= 2 && ek >= min_eacc) {
-                    for (int k = 0; k < dm; k++) draft[k] = ds_toks[k];
-                    m = dm;
-                    pred_e = ek;
-                    used_dspark = 1;
-                } else {
-                    s->dspark.req_rounds++;
-                    ink_record_spec_outcome(s, 1, 0, 0, 0, 0.0f, s->dspark.last_draft_ms + t_base, s->pos);
-                    m = 0;
+                if (dm_pre >= 2 && ek >= min_eacc && dm_pre < max_v_draft &&
+                    !s->pen_active && s->ngram_keys && s->ngram_refs && s->tok_hist &&
+                    s->pos + 1 + dm_pre <= s->max_ctx) {
+                    ink_ngram_sync_to_metal(s, s->pos);
+                    s->tok_hist[s->pos] = token_id;
+                    for (int k = 0; k < dm_pre; k++) s->tok_hist[s->pos + 1 + k] = ds_toks[k];
+                    coax_rv_s32 ws_rv  = { .data = (!s->zdr_mode && s->ws_toks) ? s->ws_toks : NULL,
+                                           .count = (!s->zdr_mode && s->ws_toks) ? s->ws_len : 0 };
+                    coax_rv_u64 k_rv   = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
+                    coax_rv_u32 r_rv   = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
+                    for (int shop = 0; shop < 3 && dm_pre + suf_len < max_v_draft && suf_len < 24 &&
+                         s->pos + 1 + dm_pre + suf_len <= s->max_ctx; shop++) {
+                        int rem_m = max_v_draft - dm_pre - suf_len;
+                        if (rem_m > 24 - suf_len) rem_m = 24 - suf_len;
+                        if (rem_m > 8) rem_m = 8;
+                        int32_t cand_s[8] = {0};
+                        coax_rv_s32 ctx_rv = { .data = s->tok_hist, .count = s->pos + 1 + dm_pre + suf_len };
+                        coax_v_s32 out_sv  = { .data = cand_s, .count = 8 };
+                        coax_t_Q4NgramProposal ps = q4_ngram_propose(ctx_rv, ws_rv, k_rv, r_rv, INK_NGRAM_CAP, rem_m, 0, out_sv);
+                        int min_mn = (shop == 0) ? 4 : 5;
+                        if (ps.status != COAX_Q4NgramStatus_ok || ps.count <= 0 || ps.matched_n < min_mn) break;
+                        int added = 0;
+                        for (int k = 0; k < (int)ps.count && added < rem_m && suf_len < 24; k++) {
+                            if (cand_s[k] < 0 || cand_s[k] >= hp->n_vocab || ink_is_eog(s, cand_s[k])) { added = 0; break; }
+                            s->tok_hist[s->pos + 1 + dm_pre + suf_len] = cand_s[k];
+                            suf_toks[suf_len++] = cand_s[k];
+                            added++;
+                        }
+                        if (added < 4) break;
+                    }
                 }
             }
+        }
+        if (max_v_draft >= 1 && (ng_len > 0 || ds_len > 0)) {
+            coax_rv_s32 ng_rv  = { .data = ng_draft, .count = ng_len };
+            coax_rv_s32 ds_rv  = { .data = ds_toks,  .count = ds_len };
+            coax_rv_f32 dsp_rv = { .data = ds_probs_cal, .count = ds_len };
+            coax_rv_s32 suf_rv = { .data = suf_toks, .count = suf_len };
+            coax_v_s32  out_v  = { .data = draft,    .count = max_v_draft };
+            coax_t_InklingDraftCoalesceResult cr = inkling_draft_tree_coalesce(
+                ng_rv, ng_len, match_n, ds_rv, dsp_rv, ds_len, suf_rv, suf_len,
+                max_v_draft, min_cum, min_eacc, out_v);
+            if (cr.status == COAX_InklingLoopStatus_ok && cr.count > 0) {
+                m = (int)cr.count;
+                used_dspark = (cr.source == 2 || cr.source == 3) ? 1 : 0;
+                if (used_dspark) pred_e = cr.expected_acc;
+            } else {
+                m = 0;
+                used_dspark = 0;
+            }
+        }
+        if (tried_dspark && ds_len > 0 && !used_dspark) {
+            s->dspark.req_rounds++;
+            ink_record_spec_outcome(s, 1, 0, 0, 0, 0.0f, s->dspark.last_draft_ms + t_base, s->pos);
+            if (ng_len < 2) m = 0;
         }
 
         if (m >= 1) {
             ink_discard_prep(s);
-            int32_t batch_toks[8];
+            int32_t batch_toks[INK_SPEC_MAX_NB];
             batch_toks[0] = token_id;
             for (int k = 0; k < m; k++) batch_toks[k + 1] = draft[k];
             int nb = m + 1;
