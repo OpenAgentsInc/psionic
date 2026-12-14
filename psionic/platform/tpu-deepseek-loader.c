@@ -1,6 +1,6 @@
 /* Firm reason: 5 (pure-C11 model.safetensors.index.json + multi-shard safetensors header
    parser, exact F8_E4M3/UE8M0/FP4/BF16/F32 tensor validator, and zero-copy mmap Host 4-Gram
-   Engram gather routine for deepseek-ai/DeepSeek-V4.1-Flash-1017; zero Python). */
+   Engram gather routine for deepseek-ai/DeepSeek-V4.1-Flash-1214 (and 1017); zero Python). */
 #define _POSIX_C_SOURCE 200809L
 #include "tpu-deepseek-loader.h"
 #include "tpu-gcs-peer.h"
@@ -18,7 +18,7 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Pinned DeepSeek-V4.1-Flash-1017 Engram hash multipliers (from inference/engram.py &
+/* Pinned DeepSeek-V4.1-Flash-1214 Engram hash multipliers (from inference/engram.py &
    psionic/fixtures/deepseek/engram-constants.coax for layers {1, 14}, compressed_vocab=99092). */
 static const uint64_t kV41EngramMult[2][4] = {
     {76632096046245ULL, 4839876093313ULL, 35959672319349ULL, 73987337458391ULL},

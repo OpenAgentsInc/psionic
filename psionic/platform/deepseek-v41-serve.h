@@ -1,6 +1,6 @@
-/* Firm reason: 5 (zero-dependency C++14 header implementing exact DeepSeek-V4.1-Flash-1017
-   prompt encoding, incremental streaming and non-streaming <think> + DSML tool-call parsing,
-   HuggingFace BPE tokenizer, and OpenAI HTTP SSE helpers modeled after ergo-serve.h). */
+/* Firm reason: 5 (zero-dependency C++14 header implementing exact DeepSeek-V4.1-Flash-1214
+   (and 1017) prompt encoding with control-token special_spans, incremental streaming and
+   non-streaming <think> + DSML tool-call parsing, HuggingFace BPE tokenizer, and OpenAI HTTP SSE helpers). */
 #ifndef PSIONIC_DEEPSEEK_V41_SERVE_H
 #define PSIONIC_DEEPSEEK_V41_SERVE_H
 
@@ -30,7 +30,7 @@
 #define MSG_NOSIGNAL 0
 #endif
 
-/* ---- DeepSeek-V4.1-Flash-1017 Special Token IDs & Exact UTF-8 Strings ---- */
+/* ---- DeepSeek-V4.1-Flash-1214 Special Token IDs & Exact UTF-8 Strings ---- */
 #define DS_V41_TOK_BOS        0
 #define DS_V41_TOK_EOS        1
 #define DS_V41_TOK_PAD        2
@@ -568,7 +568,69 @@ static inline void ds_serialize_compact_json(std::string &out, const DsJsonVal &
     }
 }
 
-/* ---- Exact DeepSeek-V4.1-Flash-1017 Prompt Encoding (`encoding.py`) ------ */
+/* ---- Exact DeepSeek-V4.1-Flash-1214 Prompt Encoding (`encoding.py`) ------ */
+
+/* Tracks control-token byte spans [start, end) matching 1214 encoding.py `_Prompt`. */
+struct DsV41PromptBuf {
+    std::string text;
+    std::vector<std::pair<size_t, size_t> > spans;
+
+    void clear() {
+        text.clear();
+        spans.clear();
+    }
+
+    void append_plain(const std::string &s) { text += s; }
+    void append_plain_c(const char *s) { if (s) text += s; }
+
+    void append_special(const std::string &sp) {
+        if (sp.empty()) return;
+        size_t s = text.size();
+        text += sp;
+        spans.push_back(std::make_pair(s, text.size()));
+    }
+
+    void append_buf(const DsV41PromptBuf &o) {
+        size_t off = text.size();
+        text += o.text;
+        for (size_t i = 0; i < o.spans.size(); i++) {
+            spans.push_back(std::make_pair(o.spans[i].first + off, o.spans[i].second + off));
+        }
+    }
+
+    void append_assistant_content(const std::string &s) {
+        static const char *const kGrounding[8] = {
+            "<\xEF\xBD\x9C" "/polygon\xEF\xBD\x9C>",
+            "<\xEF\xBD\x9C" "polygon\xEF\xBD\x9C>",
+            "<\xEF\xBD\x9C" "/point\xEF\xBD\x9C>",
+            "<\xEF\xBD\x9C" "point\xEF\xBD\x9C>",
+            "<\xEF\xBD\x9C" "/box\xEF\xBD\x9C>",
+            "<\xEF\xBD\x9C" "box\xEF\xBD\x9C>",
+            "<\xEF\xBD\x9C" "/ref\xEF\xBD\x9C>",
+            "<\xEF\xBD\x9C" "ref\xEF\xBD\x9C>"
+        };
+        size_t pos = 0;
+        while (pos < s.size()) {
+            size_t best_at = std::string::npos;
+            size_t best_len = 0;
+            for (int gi = 0; gi < 8; gi++) {
+                size_t len = strlen(kGrounding[gi]);
+                size_t at = s.find(kGrounding[gi], pos);
+                if (at != std::string::npos && (at < best_at || (at == best_at && len > best_len))) {
+                    best_at = at;
+                    best_len = len;
+                }
+            }
+            if (best_at == std::string::npos) {
+                text.append(s, pos, s.size() - pos);
+                break;
+            }
+            if (best_at > pos) text.append(s, pos, best_at - pos);
+            append_special(s.substr(best_at, best_len));
+            pos = best_at + best_len;
+        }
+    }
+};
 
 struct DsV41ImageRecord {
     std::string url;
@@ -738,37 +800,57 @@ static inline bool ds_v41_tools_from_openai(
     return true;
 }
 
-static inline std::string ds_v41_render_tools(const std::vector<DsJsonVal> &funcs) {
+static inline void ds_v41_render_tools_buf(const std::vector<DsJsonVal> &funcs, DsV41PromptBuf &out) {
     std::string schemas;
     for (size_t i = 0; i < funcs.size(); i++) {
         if (i) schemas.push_back('\n');
         ds_serialize_py_json(schemas, funcs[i]);
     }
-    std::string out;
-    out.reserve(schemas.size() + 1024);
-    out += "## Tools\n\n"
-           "You have access to a set of tools to help answer the user's question. "
-           "You can invoke tools by writing a \"" DS_V41_DSML_CALLS_OPEN "\" block like the following:\n\n"
-           DS_V41_DSML_CALLS_OPEN "\n"
-           "<" DS_V41_SP_DSML " invoke name=\"$TOOL_NAME\">\n"
-           "<" DS_V41_SP_DSML " parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</" DS_V41_SP_DSML " parameter>\n"
-           "...\n"
-           DS_V41_DSML_INVOKE_CLOSE "\n"
-           "<" DS_V41_SP_DSML " invoke name=\"$TOOL_NAME2\">\n"
-           "...\n"
-           DS_V41_DSML_INVOKE_CLOSE "\n"
-           DS_V41_DSML_CALLS_CLOSE "\n\n"
-           "String parameters should be specified as is and set `string=\"true\"`. "
-           "For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n"
-           "If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n"
-           "Otherwise, output directly after </think> with tool calls or final response.\n\n"
-           "### Available Tool Schemas\n\n";
-    out += schemas;
-    out += "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
-    return out;
+    out.append_plain(
+        "## Tools\n\n"
+        "You have access to a set of tools to help answer the user's question. "
+        "You can invoke tools by writing a \"<");
+    out.append_special(DS_V41_SP_DSML);
+    out.append_plain(" calls>\" block like the following:\n\n<");
+    out.append_special(DS_V41_SP_DSML);
+    out.append_plain(" calls>\n<");
+    out.append_special(DS_V41_SP_DSML);
+    out.append_plain(" invoke name=\"$TOOL_NAME\">\n<");
+    out.append_special(DS_V41_SP_DSML);
+    out.append_plain(" parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</");
+    out.append_special(DS_V41_SP_DSML);
+    out.append_plain(" parameter>\n...\n</");
+    out.append_special(DS_V41_SP_DSML);
+    out.append_plain(" invoke>\n<");
+    out.append_special(DS_V41_SP_DSML);
+    out.append_plain(" invoke name=\"$TOOL_NAME2\">\n...\n</");
+    out.append_special(DS_V41_SP_DSML);
+    out.append_plain(" invoke>\n</");
+    out.append_special(DS_V41_SP_DSML);
+    out.append_plain(
+        " calls>\n\n"
+        "String parameters should be specified as is and set `string=\"true\"`. "
+        "For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n"
+        "If thinking_mode is enabled (triggered by ");
+    out.append_special(DS_V41_SP_THINK_START);
+    out.append_plain("), you MUST output your complete reasoning inside ");
+    out.append_special(DS_V41_SP_THINK_START);
+    out.append_plain("...");
+    out.append_special(DS_V41_SP_THINK_END);
+    out.append_plain(" BEFORE any tool calls or final response.\n\nOtherwise, output directly after ");
+    out.append_special(DS_V41_SP_THINK_END);
+    out.append_plain(" with tool calls or final response.\n\n### Available Tool Schemas\n\n");
+    out.append_plain(schemas);
+    out.append_plain("\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
 }
 
-static inline std::string ds_v41_encode_arguments_to_dsml(const DsJsonVal *args_ptr) {
+static inline std::string ds_v41_render_tools(const std::vector<DsJsonVal> &funcs) {
+    DsV41PromptBuf b;
+    ds_v41_render_tools_buf(funcs, b);
+    return b.text;
+}
+
+static inline void ds_v41_encode_arguments_to_dsml_buf(const DsJsonVal *args_ptr, DsV41PromptBuf &out) {
     DsJsonVal parsed;
     if (args_ptr) parsed = *args_ptr;
     if (parsed.type != DSJ_OBJ) {
@@ -791,22 +873,35 @@ static inline std::string ds_v41_encode_arguments_to_dsml(const DsJsonVal *args_
         }
     }
 
-    std::string out;
     for (size_t i = 0; i < parsed.obj.size(); i++) {
-        if (i) out.push_back('\n');
+        if (i) out.append_plain("\n");
         const std::string &k = parsed.obj[i].first;
         const DsJsonVal &v = parsed.obj[i].second;
         bool is_str = (v.type == DSJ_STR);
-        out += "<" DS_V41_SP_DSML " parameter name=\"";
-        out += k;
-        out += "\" string=\"";
-        out += (is_str ? "true" : "false");
-        out += "\">";
-        if (is_str) out += v.sval;
-        else ds_serialize_py_json(out, v);
-        out += DS_V41_DSML_PARAM_CLOSE;
+        out.append_plain("<");
+        out.append_special(DS_V41_SP_DSML);
+        out.append_plain(" parameter name=\"");
+        out.append_assistant_content(k);
+        out.append_plain("\" string=\"");
+        out.append_plain(is_str ? "true" : "false");
+        out.append_plain("\">");
+        if (is_str) {
+            out.append_assistant_content(v.sval);
+        } else {
+            std::string jv;
+            ds_serialize_py_json(jv, v);
+            out.append_assistant_content(jv);
+        }
+        out.append_plain("</");
+        out.append_special(DS_V41_SP_DSML);
+        out.append_plain(" parameter>");
     }
-    return out;
+}
+
+static inline std::string ds_v41_encode_arguments_to_dsml(const DsJsonVal *args_ptr) {
+    DsV41PromptBuf b;
+    ds_v41_encode_arguments_to_dsml_buf(args_ptr, b);
+    return b.text;
 }
 
 /* Convert compact `<image>path</image>` tagged text into standard content blocks (`encoding.py`). */
@@ -1062,6 +1157,7 @@ static inline bool ds_v41_process_image_blocks(
             DsJsonVal ph = DsJsonVal::make_obj();
             ph.set_key("type", DsJsonVal::make_str("text"));
             ph.set_key("text", DsJsonVal::make_str(DS_V41_SP_IMAGE));
+            ph.set_key("_sp_img", DsJsonVal::make_bool(true));
             out_blocks.push_back(ph);
             out_images.push_back(rec);
         } else if (btype == "tool_result") {
@@ -1084,7 +1180,9 @@ static inline bool ds_v41_process_image_blocks(
                 ds_set_err(err, "Text block contains image placeholder '<｜deepseek_image｜>'");
                 return false;
             }
-            out_blocks.push_back(b);
+            DsJsonVal nb = b;
+            nb.erase_key("_sp_img");
+            out_blocks.push_back(nb);
         } else {
             out_blocks.push_back(b);
         }
@@ -1182,16 +1280,16 @@ static inline std::vector<DsJsonVal> ds_v41_drop_thinking_messages(const std::ve
     return out;
 }
 
-static inline bool ds_v41_render_message(
+static inline bool ds_v41_render_message_buf(
     size_t index,
     const std::vector<DsJsonVal> &messages,
     const std::string &thinking_mode,
     bool drop_thinking,
     const DsJsonVal *reasoning_effort,
-    std::string &out_rendered,
+    DsV41PromptBuf &prompt,
     std::string *err = nullptr
 ) {
-    out_rendered.clear();
+    prompt.clear();
     if (index >= messages.size()) {
         ds_set_err(err, "Message index out of range");
         return false;
@@ -1224,73 +1322,86 @@ static inline bool ds_v41_render_message(
         return false;
     }
 
-    std::string prompt;
     if (index == 0 && (!effort_prefix.empty() || role == "system")) {
-        prompt += DS_V41_SP_SYSTEM;
+        prompt.append_special(DS_V41_SP_SYSTEM);
     }
-    prompt += effort_prefix;
+    prompt.append_plain(effort_prefix);
 
     if (role == "system") {
-        if (index > 0) prompt += DS_V41_SP_SYSTEM;
-        prompt += content_str;
+        if (index > 0) prompt.append_special(DS_V41_SP_SYSTEM);
+        prompt.append_plain(content_str);
         if (!rendered_tools.empty()) {
-            prompt += "\n\n";
-            prompt += ds_v41_render_tools(rendered_tools);
+            prompt.append_plain("\n\n");
+            ds_v41_render_tools_buf(rendered_tools, prompt);
         }
         if (resp_fmt && resp_fmt->type != DSJ_NULL) {
-            prompt += "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n";
-            ds_serialize_py_json(prompt, *resp_fmt);
+            prompt.append_plain("\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
+            std::string rjson;
+            ds_serialize_py_json(rjson, *resp_fmt);
+            prompt.append_plain(rjson);
         }
     } else if (role == "user") {
-        prompt += DS_V41_SP_USER;
+        prompt.append_special(DS_V41_SP_USER);
         const DsJsonVal *cb = msg.get("content_blocks");
         if (cb && cb->type == DSJ_ARR && !cb->arr.empty()) {
             for (size_t bi = 0; bi < cb->arr.size(); bi++) {
-                if (bi) prompt += "\n\n";
+                if (bi) prompt.append_plain("\n\n");
                 const DsJsonVal &block = cb->arr[bi];
                 const DsJsonVal *bt = block.get("type");
                 std::string btype = (bt && bt->type == DSJ_STR) ? bt->sval : "";
                 if (btype == "text") {
                     const DsJsonVal *tv = block.get("text");
-                    if (tv && tv->type == DSJ_STR) prompt += tv->sval;
+                    const DsJsonVal *spi = block.get("_sp_img");
+                    if (spi && spi->type == DSJ_BOOL && spi->bval && tv && tv->type == DSJ_STR) {
+                        prompt.append_special(tv->sval);
+                    } else if (tv && tv->type == DSJ_STR) {
+                        prompt.append_plain(tv->sval);
+                    }
                 } else if (btype == "tool_result") {
-                    std::string tcontent;
+                    prompt.append_plain("<tool_result>");
                     const DsJsonVal *tc = block.get("content");
                     if (tc && tc->type == DSJ_STR) {
-                        tcontent = tc->sval;
+                        prompt.append_plain(tc->sval);
                     } else if (tc && tc->type == DSJ_ARR) {
                         for (size_t nb = 0; nb < tc->arr.size(); nb++) {
-                            if (nb) tcontent += "\n\n";
+                            if (nb) prompt.append_plain("\n\n");
                             const DsJsonVal *nbt = tc->arr[nb].get("type");
                             std::string nbtype = (nbt && nbt->type == DSJ_STR) ? nbt->sval : "";
                             if (nbtype == "text") {
                                 const DsJsonVal *ntv = tc->arr[nb].get("text");
-                                if (ntv && ntv->type == DSJ_STR) tcontent += ntv->sval;
+                                const DsJsonVal *nspi = tc->arr[nb].get("_sp_img");
+                                if (nspi && nspi->type == DSJ_BOOL && nspi->bval && ntv && ntv->type == DSJ_STR) {
+                                    prompt.append_special(ntv->sval);
+                                } else if (ntv && ntv->type == DSJ_STR) {
+                                    prompt.append_plain(ntv->sval);
+                                }
                             } else {
-                                tcontent += "[Unsupported " + nbtype + "]";
+                                prompt.append_plain("[Unsupported " + nbtype + "]");
                             }
                         }
                     }
-                    prompt += "<tool_result>" + tcontent + "</tool_result>";
+                    prompt.append_plain("</tool_result>");
                 } else {
-                    prompt += "[Unsupported " + btype + "]";
+                    prompt.append_plain("[Unsupported " + btype + "]");
                 }
             }
         } else {
-            prompt += content_str;
+            prompt.append_plain(content_str);
         }
     } else if (role == "latest_reminder") {
-        prompt += DS_V41_SP_LATEST_REMINDER;
-        prompt += content_str;
+        prompt.append_special(DS_V41_SP_LATEST_REMINDER);
+        prompt.append_plain(content_str);
     } else if (role == "tool") {
         ds_set_err(err, "deepseek_v41 merges tool messages into user via merge_tool_messages()");
         return false;
     } else if (role == "assistant") {
-        std::string tc_content;
+        DsV41PromptBuf tc_buf;
         if (tcs_val && tcs_val->type == DSJ_ARR && !tcs_val->arr.empty()) {
-            std::string invokes;
+            tc_buf.append_plain("\n\n<");
+            tc_buf.append_special(DS_V41_SP_DSML);
+            tc_buf.append_plain(" calls>\n");
             for (size_t ti = 0; ti < tcs_val->arr.size(); ti++) {
-                if (ti) invokes.push_back('\n');
+                if (ti) tc_buf.append_plain("\n");
                 const DsJsonVal &tc = tcs_val->arr[ti];
                 const DsJsonVal *fn = tc.get("function");
                 if (!fn || fn->type != DSJ_OBJ) {
@@ -1312,15 +1423,20 @@ static inline bool ds_v41_render_message(
                 bool has_ns = false;
                 if (!ds_v41_split_tool_name(nm->sval, ns_ptr, resolved_ns, has_ns, bare, err)) return false;
                 std::string enc_name = has_ns ? (resolved_ns + "::" + bare) : bare;
-                std::string enc_args = ds_v41_encode_arguments_to_dsml(fn->get("arguments"));
 
-                invokes += "<" DS_V41_SP_DSML " invoke name=\"";
-                invokes += enc_name;
-                invokes += "\">\n";
-                invokes += enc_args;
-                invokes += "\n" DS_V41_DSML_INVOKE_CLOSE;
+                tc_buf.append_plain("<");
+                tc_buf.append_special(DS_V41_SP_DSML);
+                tc_buf.append_plain(" invoke name=\"");
+                tc_buf.append_plain(enc_name);
+                tc_buf.append_plain("\">\n");
+                ds_v41_encode_arguments_to_dsml_buf(fn->get("arguments"), tc_buf);
+                tc_buf.append_plain("\n</");
+                tc_buf.append_special(DS_V41_SP_DSML);
+                tc_buf.append_plain(" invoke>");
             }
-            tc_content = "\n\n" DS_V41_DSML_CALLS_OPEN "\n" + invokes + "\n" DS_V41_DSML_CALLS_CLOSE;
+            tc_buf.append_plain("\n</");
+            tc_buf.append_special(DS_V41_SP_DSML);
+            tc_buf.append_plain(" calls>");
         }
 
         std::string rc = (rc_val && rc_val->type == DSJ_STR) ? rc_val->sval : "";
@@ -1330,16 +1446,15 @@ static inline bool ds_v41_render_message(
             prev_has_task = (pt && pt->type != DSJ_NULL);
         }
 
-        std::string thinking_part;
         if (thinking_mode == "thinking" && !prev_has_task) {
             if (!drop_thinking || (int)index > last_user_idx) {
-                thinking_part = rc + DS_V41_SP_THINK_END;
+                prompt.append_assistant_content(rc);
+                prompt.append_special(DS_V41_SP_THINK_END);
             }
         }
-        prompt += thinking_part;
-        prompt += content_str;
-        prompt += tc_content;
-        if (!wo_eos) prompt += DS_V41_SP_EOS;
+        prompt.append_assistant_content(content_str);
+        prompt.append_buf(tc_buf);
+        if (!wo_eos) prompt.append_special(DS_V41_SP_EOS);
     } else {
         ds_set_err(err, "Unknown role: " + role);
         return false;
@@ -1349,7 +1464,6 @@ static inline bool ds_v41_render_message(
         const DsJsonVal *nrv = messages[index + 1].get("role");
         std::string next_role = (nrv && nrv->type == DSJ_STR) ? nrv->sval : "";
         if (next_role != "assistant" && next_role != "latest_reminder") {
-            out_rendered = prompt;
             return true;
         }
     }
@@ -1366,24 +1480,40 @@ static inline bool ds_v41_render_message(
             return false;
         }
         if (task_val->sval != "action") {
-            prompt += task_sp;
+            prompt.append_special(task_sp);
         } else {
-            prompt += DS_V41_SP_ASSISTANT;
-            prompt += (thinking_mode != "thinking") ? DS_V41_SP_THINK_END : DS_V41_SP_THINK_START;
-            prompt += task_sp;
+            prompt.append_special(DS_V41_SP_ASSISTANT);
+            prompt.append_special((thinking_mode != "thinking") ? DS_V41_SP_THINK_END : DS_V41_SP_THINK_START);
+            prompt.append_special(task_sp);
         }
     } else if (role == "user" || (role == "system" && index > 0)) {
-        prompt += DS_V41_SP_ASSISTANT;
+        prompt.append_special(DS_V41_SP_ASSISTANT);
         if (!drop_thinking && thinking_mode == "thinking") {
-            prompt += DS_V41_SP_THINK_START;
+            prompt.append_special(DS_V41_SP_THINK_START);
         } else if (drop_thinking && thinking_mode == "thinking" && (int)index >= last_user_idx) {
-            prompt += DS_V41_SP_THINK_START;
+            prompt.append_special(DS_V41_SP_THINK_START);
         } else {
-            prompt += DS_V41_SP_THINK_END;
+            prompt.append_special(DS_V41_SP_THINK_END);
         }
     }
+    return true;
+}
 
-    out_rendered = prompt;
+static inline bool ds_v41_render_message(
+    size_t index,
+    const std::vector<DsJsonVal> &messages,
+    const std::string &thinking_mode,
+    bool drop_thinking,
+    const DsJsonVal *reasoning_effort,
+    std::string &out_rendered,
+    std::string *err = nullptr
+) {
+    DsV41PromptBuf b;
+    if (!ds_v41_render_message_buf(index, messages, thinking_mode, drop_thinking, reasoning_effort, b, err)) {
+        out_rendered.clear();
+        return false;
+    }
+    out_rendered = b.text;
     return true;
 }
 
@@ -1397,10 +1527,12 @@ static inline bool ds_v41_encode_messages(
     const DsJsonVal *reasoning_effort = nullptr,
     const DsJsonVal *top_level_tools = nullptr,
     std::vector<DsV41ImageRecord> *out_images = nullptr,
-    std::string *err = nullptr
+    std::string *err = nullptr,
+    std::vector<std::pair<size_t, size_t> > *out_special_spans = nullptr
 ) {
     out_prompt.clear();
     if (out_images) out_images->clear();
+    if (out_special_spans) out_special_spans->clear();
 
     std::vector<DsJsonVal> msgs_in = messages;
     if (top_level_tools && top_level_tools->type == DSJ_ARR && !top_level_tools->arr.empty()) {
@@ -1438,7 +1570,10 @@ static inline bool ds_v41_encode_messages(
     std::vector<DsJsonVal> full_messages = proc_ctx;
     full_messages.insert(full_messages.end(), proc_msgs.begin(), proc_msgs.end());
 
-    std::string prompt = (add_default_bos_token && proc_ctx.empty()) ? DS_V41_SP_BOS : "";
+    DsV41PromptBuf prompt_buf;
+    if (add_default_bos_token && proc_ctx.empty()) {
+        prompt_buf.append_special(DS_V41_SP_BOS);
+    }
 
     bool effective_drop = drop_thinking;
     for (size_t i = 0; i < full_messages.size(); i++) {
@@ -1468,15 +1603,16 @@ static inline bool ds_v41_encode_messages(
     const std::string eff_thinking_mode = (effort_budget == 0) ? std::string("chat") : thinking_mode;
 
     for (size_t i = 0; i < num_to_render; i++) {
-        std::string piece;
-        if (!ds_v41_render_message(i + context_len, full_messages, eff_thinking_mode,
-                                   effective_drop, reasoning_effort, piece, err)) {
+        DsV41PromptBuf piece;
+        if (!ds_v41_render_message_buf(i + context_len, full_messages, eff_thinking_mode,
+                                       effective_drop, reasoning_effort, piece, err)) {
             return false;
         }
-        prompt += piece;
+        prompt_buf.append_buf(piece);
     }
 
-    out_prompt = prompt;
+    out_prompt = prompt_buf.text;
+    if (out_special_spans) *out_special_spans = prompt_buf.spans;
     return true;
 }
 
@@ -1486,7 +1622,8 @@ static inline bool ds_v41_encode_case_json(
     const std::string &default_thinking_mode,
     std::string &out_prompt,
     std::vector<DsV41ImageRecord> *out_images = nullptr,
-    std::string *err = nullptr
+    std::string *err = nullptr,
+    std::vector<std::pair<size_t, size_t> > *out_special_spans = nullptr
 ) {
     DsJsonVal root;
     if (!ds_parse_json_strict(json_text, root)) {
@@ -1528,7 +1665,7 @@ static inline bool ds_v41_encode_case_json(
         msgs_v->arr, tm, out_prompt, ctx_ptr,
         /*drop_thinking=*/true, /*add_default_bos_token=*/true,
         case_obj.get("reasoning_effort"), case_obj.get("tools"),
-        out_images, err
+        out_images, err, out_special_spans
     );
 }
 
@@ -2553,6 +2690,38 @@ struct DsV41Tokenizer {
             }
         }
         if (n > gap_start) bpe_raw_piece(text.data() + gap_start, n - gap_start, out);
+    }
+
+    /* Prompt-injection-safe tokenizer matching DeepSeek-V4.1-Flash-1214 encoding.py `tokenize_prompt`:
+       ONLY spans in `special_spans` resolve via `added_tokens`; user/tool text with literal control
+       markers (`<｜User｜>`, `</think>`, `｜DSML｜`, etc.) is encoded purely via `bpe_raw_piece`. */
+    bool encode_with_spans(
+        const std::string &text,
+        const std::vector<std::pair<size_t, size_t> > &special_spans,
+        std::vector<int> &out,
+        bool add_bos = false
+    ) const {
+        if (add_bos) out.push_back(DS_V41_TOK_BOS);
+        size_t cursor = 0, n = text.size();
+        for (size_t i = 0; i < special_spans.size(); i++) {
+            size_t sp_start = special_spans[i].first;
+            size_t sp_end = special_spans[i].second;
+            if (sp_start < cursor || sp_end < sp_start || sp_end > n) return false;
+            if (sp_start > cursor) {
+                bpe_raw_piece(text.data() + cursor, sp_start - cursor, out);
+            }
+            if (sp_end > sp_start) {
+                int mid = -1;
+                size_t mlen = trie_raw.match_longest(text.data() + sp_start, sp_end - sp_start, mid);
+                if (mlen != (sp_end - sp_start) || mid < 0) return false;
+                out.push_back(mid);
+            }
+            cursor = sp_end;
+        }
+        if (n > cursor) {
+            bpe_raw_piece(text.data() + cursor, n - cursor, out);
+        }
+        return true;
     }
 
     const std::string &decode_piece(int id) const {

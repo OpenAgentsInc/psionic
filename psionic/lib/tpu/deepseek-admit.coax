@@ -1,5 +1,5 @@
 // Authority Cloud TPU + Host-RAM admission and TP/EP sharding planner for
-// deepseek-ai/DeepSeek-V4.1-Flash-1017 (510.3 GB total across 48 shards):
+// deepseek-ai/DeepSeek-V4.1-Flash-1214 (pinned 8108c1f477ea07125394e8be834696f6f9b13cfe; compatible with 1017, 510.3 GB across 48 shards):
 //   - Models exact V4.1 Flash architecture: vocab=129280, hidden=5120, n_layers=40,
 //     q_heads=64, kv_heads=1, head_dim=512, qk_rope_dim=64, q_lora=1280, o_lora=1024,
 //     o_groups=8, experts=384, top_k=6, moe_inter=2304, hc_mult=4, engram_layers=[1,14],
@@ -35,7 +35,7 @@ TpuDsAdmitStatus :: enum u8 {
     hbm_exceeded;
 }
 
-// Pinned deepseek-ai/DeepSeek-V4.1-Flash-1017 architecture constants (config.json).
+// Pinned deepseek-ai/DeepSeek-V4.1-Flash-1214 architecture constants (config.json, 8108c1f4).
 TPU_DS_VOCAB :: 129280;
 TPU_DS_HIDDEN :: 5120;
 TPU_DS_N_LAYERS :: 40;
@@ -167,7 +167,7 @@ tpu_ds_test_req :: (topo:TpuTopology,ep:int,mode:TpuDsEngramMode,kv:int,dspark:i
     };
 }
 
-#test "DeepSeek-V4.1-Flash-1017 pinned constants match 510.3 GB checkpoint and 307.5 GB HostMmapEngram split" {
+#test "DeepSeek-V4.1-Flash-1214 pinned constants match 510.3 GB checkpoint and 307.5 GB HostMmapEngram split" {
     s:=tpu_ds_v41_shape();
     #assert s.vocab==129280 && s.hidden==5120 && s.n_layers==40 && s.q_heads==64 && s.kv_heads==1;
     #assert s.head_dim==512 && s.qk_rope_dim==64 && s.q_lora==1280 && s.o_lora==1024 && s.o_groups==8;

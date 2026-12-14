@@ -567,17 +567,21 @@ static void ds_handle_chat_completions(DsServerCtx &srv, int fd, const DsHttpReq
     const DsJsonVal *reff_v = doc.get("reasoning_effort");
 
     std::string prompt_str, enc_err;
+    std::vector<std::pair<size_t, size_t> > sp_spans;
     if (!ds_v41_encode_messages(
             msgs_v->arr,
             enable_thinking ? "thinking" : "chat",
             prompt_str,
-            NULL, true, true, reff_v, tools_v, NULL, &enc_err)) {
+            NULL, true, true, reff_v, tools_v, NULL, &enc_err, &sp_spans)) {
         ds_http_send_json(fd, 400, "Bad Request", "{\"error\":{\"message\":\"prompt encoding failed\"}}");
         return;
     }
 
     std::vector<int> prompt_i;
-    srv.tok.encode(prompt_str, prompt_i, false);
+    if (!srv.tok.encode_with_spans(prompt_str, sp_spans, prompt_i, false)) {
+        prompt_i.clear();
+        srv.tok.encode(prompt_str, prompt_i, false);
+    }
     if (prompt_i.empty()) prompt_i.push_back(DS_V41_TOK_BOS);
     std::vector<int32_t> prompt_ids(prompt_i.size());
     for (size_t i = 0; i < prompt_i.size(); i++) prompt_ids[i] = (int32_t)prompt_i[i];

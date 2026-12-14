@@ -21,11 +21,11 @@ Psionic claims.
 
 ## The model
 
-`deepseek-ai/DeepSeek-V4.1-Flash-1017` at `08c8657f02291e11b6f6b63e0e16014f8e748518` (**official MIT License**; pre-reset captures used `1bae0e10…`): 510.3 GB (`510,286,023,000` payload bytes across `96,085` tensors) in 48
+`deepseek-ai/DeepSeek-V4.1-Flash-1214` at `8108c1f477ea07125394e8be834696f6f9b13cfe` (**official MIT License**; backward-compatible with `DeepSeek-V4.1-Flash-1017` at `08c8657f…`): 510.3 GB (`510,286,023,000` payload bytes across `96,085` tensors) in 48
 shards. It has 40 decoder layers of one block type, plus 3 draft layers (`mtp.0..2`, DSpark).
 Width is 5,120 and the vocabulary is 129,280.
 
-> **Active Target Policy:** Psionic's Cloud TPU, Metal 4, CUDA, and post-training teacher stacks strictly target **`deepseek-ai/DeepSeek-V4.1-Flash-1017`** (`08c8657f02291e11b6f6b63e0e16014f8e748518`, **MIT License**) — **never `DeepSeek-V3.2`**.
+> **Active Target Policy:** Psionic's Cloud TPU, Metal 4, CUDA, and post-training teacher stacks strictly target **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (`8108c1f477ea07125394e8be834696f6f9b13cfe`, **MIT License**, backward-compatible with `1017`) — **never `DeepSeek-V3.2`**.
 
 - **Attention.** There are 64 query heads and one shared 512-wide KV head
   (64 rotary dimensions), with a sink in the softmax. Layers 0–1 use only a

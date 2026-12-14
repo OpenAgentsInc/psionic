@@ -13,7 +13,16 @@ OUT_BIN="${OUT_BIN:-$OUT_DIR/psionic-deepseek-tpu-serve}"
 
 mkdir -p "$OUT_DIR"
 
+NEED_EMIT=0
 if [ "${EMIT_ONLY:-0}" = "1" ] || [ "${FORCE_EMIT:-0}" = "1" ] || [ ! -f "$OUT_DIR/deepseek-serve-tpu-coax.c" ]; then
+  NEED_EMIT=1
+elif [ "$SCRIPT_DIR/deepseek-serve-tpu-coax.coax" -nt "$OUT_DIR/deepseek-serve-tpu-coax.c" ] || \
+     [ "$REPO_ROOT/psionic/lib/tpu/deepseek-v41-graph.coax" -nt "$OUT_DIR/deepseek-serve-tpu-coax.c" ] || \
+     [ "$REPO_ROOT/psionic/lib/tpu/deepseek-admit.coax" -nt "$OUT_DIR/deepseek-serve-tpu-coax.c" ]; then
+  NEED_EMIT=1
+fi
+
+if [ "$NEED_EMIT" = "1" ]; then
   echo "[build] Emitting C + header from deepseek-serve-tpu-coax.coax..."
   "$COAX_BIN" c "$SCRIPT_DIR/deepseek-serve-tpu-coax.coax" \
     --pkg "coax=$COAX_LIB" \

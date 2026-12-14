@@ -1,4 +1,4 @@
-// Zero-Python C-ABI bundle for psionic-deepseek-tpu-serve (40-layer DeepSeek-V4.1-Flash-1017 Cloud TPU server).
+// Zero-Python C-ABI bundle for psionic-deepseek-tpu-serve (40-layer DeepSeek-V4.1-Flash-1214 Cloud TPU server).
 // Combines:
 //   - tpu/deepseek-v41-graph.coax : 40-layer decode/prefill/DEP/target-verify + 3-layer DSpark StableHLO,
 //                                   beacon, shard-plan, peer-seed, http-guard, cache-security, l3-cache,

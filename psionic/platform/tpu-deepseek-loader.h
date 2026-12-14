@@ -1,6 +1,6 @@
 /* Firm reason: 5 (pure-C11 model.safetensors.index.json + multi-shard safetensors header
    parser, exact F8_E4M3/UE8M0/FP4/BF16/F32 tensor validator, and zero-copy mmap Host 4-Gram
-   Engram gather routine for deepseek-ai/DeepSeek-V4.1-Flash-1017; zero Python). */
+   Engram gather routine for deepseek-ai/DeepSeek-V4.1-Flash-1214 (and 1017); zero Python). */
 #ifndef PSIONIC_TPU_DEEPSEEK_LOADER_H
 #define PSIONIC_TPU_DEEPSEEK_LOADER_H
 
@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-/* Safetensors dtype codes recognized in DeepSeek-V4.1-Flash-1017 shards. */
+/* Safetensors dtype codes recognized in DeepSeek-V4.1-Flash-1214 shards. */
 typedef enum {
     PT_DS_DTYPE_UNKNOWN = 0,
     PT_DS_DTYPE_F32 = 1,      /* "F32"     (4 B/elem: attn_sink, gate.bias*, hc_*) */
@@ -42,7 +42,7 @@ typedef enum {
     PT_DS_ROLE_VISION            /* BF16 vision.*, aligner.*, image_* */
 } PtDeepseekTensorRole;
 
-/* Architecture configuration for DeepSeek-V4.1-Flash-1017 (or scaled synthetic tests). */
+/* Architecture configuration for DeepSeek-V4.1-Flash-1214 (or scaled synthetic tests). */
 typedef struct {
     int64_t vocab;                   /* 129280 */
     int64_t hidden;                  /* 5120 */
@@ -141,7 +141,7 @@ typedef struct {
     uint8_t *owned_bucket_allocs[4]; /* heap allocations owned by this handle (freed in pt_deepseek_engram_close) */
 } PtDeepseekEngramHost;
 
-/* Populate pinned DeepSeek-V4.1-Flash-1017 architecture defaults. */
+/* Populate pinned DeepSeek-V4.1-Flash-1214 architecture defaults. */
 void pt_deepseek_v41_default_config(PtDeepseekLoaderConfig *cfg);
 
 /* Derive the 48 disjoint prime bucket sizes, cumulative offsets, row counts, and
