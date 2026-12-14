@@ -252,3 +252,65 @@ Measured on `oa-conf-g4-rc10c` (`psionic-inkling-serve --varloop-lossless --max-
 | **4. Warm Multi-Turn Pass 2 (`nb=32`)** | `256` | `123.7 tok/s` | `686.9 tok/s` | **`794.8 tok/s`** (`788.1` E2E, `+15.7%`) | `184.4 tok/s` (isolated) | **`100%` EXACT (`222f92afa497`)** |
 
 *\*Verified on `INK_NO_RC10C=1` baseline (`500776d4a969` vs `6e7c13bed649`) that the single-word `from`/`at` tie on `2_cold_think` is pre-existing in `K_ATTN_ONLINE_SK` `nb=1` vs `nb>1`, not introduced by RC-10C.*
+
+---
+
+## 8. RC-10C Wave 2 (`#1258`), RC-10E Branching Tree Verification (`#1261`), & RC-10F Workspace/Prediction N-Gram (`#1260`) — Closed Receipts (2026-12-14)
+
+Measured on ephemeral GCP Confidential Blackwell VM `oa-goal-g4-inkling` (`g4-standard-48`, `us-central1-b`, `AMD SEV` + `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96 GB `CC status: ON`, `maxRunDuration: 7200s`, deleted immediately after verification -> `Listed 0 items.`) and locally on Apple M5 Max (`Metal 4`).
+
+### 8.1 `#authority` Policy, `ptxas` 0-Spill, & Sanitizer Verification
+
+- **`#authority psionic/lib/inkling-loop.coax` (`inkling_rc10c_dispatch_policy`, `inkling_rc10f_plan_draft`, `inkling_tree_build_confidence`, `inkling_tree_verify_lossless`):**
+  - `./coax/bin/coax test psionic/lib/inkling-loop.coax --pkg coax=coax/lib`: **`12/12` checks passed** (`#test` + `#forall`).
+  - `./coax/bin/coax mutate psionic/lib/inkling-loop.coax --changed origin/main --pkg coax=coax/lib`: **`375` mutants, `369` killed, `0` survived, `6` marked equivalent**.
+- **CUDA `ptxas` Zero-Spill Gate (`PTX_ARCHES="90 120" PTX_BUNDLE=1 psionic/platform/inkling-cuda-build.sh`):**
+  - `ptxas sm_90a: verified 179 kernels with 0 B stack frame, 0 B spill stores, 0 B spill loads`
+  - `ptxas sm_120a: verified 179 kernels with 0 B stack frame, 0 B spill stores, 0 B spill loads`
+- **Plain `-O2` & `-fsanitize=address,undefined` (`-Wall -Wextra -Werror`) `inkling_rc10_l2_varloop_test`:**
+  - **Linux Blackwell `sm_120a` (`AMD SEV + NVIDIA CC: ON`):** Plain `-O2` (`q4_ngram_propose = 0.0294 us`) & ASan+UBSan **PASS** (`GPU 8-node tree verify accepted=3/3 (nodes=[0,3,5,7]) term_diff=(logits=0.000000e+00, hidden=0.000000e+00)`, `post-compaction diff=0.000000e+00`, `ZDR prediction+snippets parity 16/16 exact, 0 prompt overhead, wipes=1, 0 leaked bytes!`).
+  - **macOS Apple M5 Max (`Metal 4`):** Plain `-O2` (`q4_ngram_propose = 0.0114 us`) & ASan+UBSan **PASS** (`0.000000e+00`-ULP tree-vs-`T=1` parity + `--zdr` zero cross-request leakage).
+
+### 8.2 RC-10C Wave 2 (`psionic#1258`): `N`-Node CC Launch Sweep, Per-Stage Breakdown, & `nb = 1 <= 6.5 ms` (`5.677 ms` / `176.2 tok/s`)
+
+- **`N`-Node `cuGraph` Launch Sweep (`AMD SEV + NVIDIA CC: ON`):**
+  - `N = 1`: `empty = 0.0014 ms`, `L2_kern = 0.0171 ms` (`17.12 us/node`)
+  - `N = 48`: `empty = 0.0013 ms`, `L2_kern = 0.0551 ms` (`1.15 us/node`)
+  - `N = 144`: `empty = 0.0013 ms`, `L2_kern = 0.1379 ms` (`0.96 us/node`)
+  - `N = 550`: `empty = 0.0013 ms`, `L2_kern = 0.4588 ms` (`0.83 us/node`)
+  - `N = 850`: `empty = 0.0014 ms`, `L2_kern = 0.6923 ms` (`0.81 us/node`)
+- **In-Graph Marginal Per-Stage Breakdown (Pre-Wave-2 `7.605 ms` -> Wave-2 `5.677 ms`, `-1.928 ms`):**
+  - Pre-Wave-2 stage attribution: `QKV = 1.213 ms`, `KV = 0.065 ms`, `ATTN_GQA3 = 0.219 ms`, `SK_REDUCE = 0.343 ms`, `O_PROJ = 0.453 ms`, `FFN_PREP = 1.082 ms`, `CTRL = 0.536 ms`, `ROUTER = 0.173 ms`, `NVFP4_GU = 0.879 ms`, `NVFP4_DN = 0.581 ms`, `MXFP8_CODA_GU = 0.137 ms`, `MXFP8_CODA_DN = 0.072 ms`, `MOE_POST = 0.091 ms`, `LM_HEAD = 0.323 ms`, non-PDL RMSNorm/shell barriers = `1.438 ms`.
+  - Wave-2 kernel fusions & PDL completions: high-occupancy PDL `ink_tc_attn_gqa3_sk` (`__launch_bounds__(128, 6)`), `16`-row `uint4` MMA-swizzled `MXFP8` coda MoE (`L20..L23`: `ink_tc120_mxfp8_moe_gu_situ_swz_nb16` + `ink_tc120_mxfp8_moe_dn_swz_16_nb16`), zero-loop-barrier `ink_tc120_attn_post_ffn_prep_b1` + `16x16` parallel `ctrl_rms`, hardware-PTX PDL `ink_tc120_rmsn_mxfp8_pdl` / `ink_tc120_rmsn_nvfp4_pdl` + PDL `ink_tc_pass_boundary_copy` (`100%` end-to-end PDL coverage), fused `ink_tc_softcap_top2_s1` + `ink_tc_top2_s2`, and zero-barrier warp-shuffle `tn == 1` / `cnt == 1` unrolled `swz_16` fast paths (`0.000000e+00`-ULP `step_vs_vb1` & `post_rewind` parity).
+
+| Verify Batch `nb` | Baseline `08e722eb` | Wave 1 `7205e6e8` | **Wave 2 (`#1258` Closed)** | Total Cut vs `08e722eb` |
+|---:|---:|---:|---:|---:|
+| **`1` (consecutive `T=1`, `INK_NO_SPEC=1`)** | `10.650 ms` (`93.9 tok/s`) | `7.816 ms` (`128.0 tok/s`) | **`5.677 ms` (`176.2 tok/s`)** | **`-4.973 ms` (`1.88x`)** |
+| `1` (isolated w/ `prefix_restore` sync) | `10.452 ms` (`95.7 tok/s`) | `7.816 ms` (`128.0 tok/s`) | **`6.850 ms` (`146.0 tok/s`)** | **`-3.602 ms` (`1.53x`)** |
+| `2` | `11.871 ms` (`168.5 tok/s`) | `8.709 ms` (`229.7 tok/s`) | **`7.533 ms` (`265.5 tok/s`)** | **`-4.338 ms` (`1.58x`)** |
+| `4` | `13.462 ms` (`297.1 tok/s`) | `9.921 ms` (`403.2 tok/s`) | **`8.766 ms` (`456.3 tok/s`)** | **`-4.696 ms` (`1.54x`)** |
+| `8` | `16.682 ms` (`479.6 tok/s`) | `12.457 ms` (`642.2 tok/s`) | **`10.802 ms` (`740.6 tok/s`)** | **`-5.880 ms` (`1.54x`)** |
+| `16` | `21.817 ms` (`733.4 tok/s`) | `17.637 ms` (`907.2 tok/s`) | **`14.756 ms` (`1,084.3 tok/s`)** | **`-7.061 ms` (`1.48x`)** |
+| **`32`** | `27.568 ms` (`1,160.8 tok/s`) | `24.045 ms` (`1,330.8 tok/s`) | **`20.644 ms` (`1,550.1 tok/s`)** | **`-6.924 ms` (`1.34x`)** |
+
+### 8.3 Live `batch = 1` HTTP SSE Decode on Confidential Blackwell (`#1258` + `#1261` Closed, `100%` Exact SHA-256 Parity)
+
+Measured on `oa-goal-g4-inkling` (`psionic-inkling-serve --varloop-lossless --max-slots 1 --ctx 4096`, `Inkling-2-Mini-IQ4_NL.gguf` + `Inkling-2-Mini-Surgical-L6-17.gguf` + `mtp.safetensors` zero-retraining Top-3 confidence tree `nb <= 32`, `psionic_rc10_graph_recapture_stalls_total = 0`, `psionic_rc10_tree_rounds_total = 75`, `psionic_rc10_tree_nodes_verified_total = 671`, `psionic_rc10_tree_accepted_total = 208`):
+
+| Workload (`batch = 1`, `AMD SEV + NVIDIA CC: ON`) | Tokens | `08e722eb` Baseline | Wave-2 `INK_NO_SPEC=1` Oracle | **Wave-2 + Tree Lossless** | **Wave-2 + Tree `--zdr`** | Speedup vs `08e722eb` | Greedy SHA-256 Parity |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **1. Cold Novel C11 (`no-think`)** | `256` | `124.7 tok/s` | **`154.01 tok/s`** | **`248.26 tok/s`** (`204.04` E2E) | **`248.37 tok/s`** | **`1.99x` (`+99.1%`)** | **`EXACT` (`0855a31ffa36`)** |
+| **2. Cold Novel TypeScript + `<think>`** | `384` | `92.3 tok/s` | **`148.29 tok/s`** | **`391.79 tok/s`** (`327.67` E2E) | **`392.39 tok/s`** | **`4.24x` (`+324.5%`)** | **`EXACT` (`52123996d013`)** |
+| **3. Cold IDE AST Patch (Turn 1)** | `320` | `411.4 tok/s` | **`138.28 tok/s`** | **`670.80 tok/s`** (`373.68` E2E) | **`677.44 tok/s`** | **`1.65x` (`+64.7%`)** | **`EXACT` (`d1fc9c814667`)** |
+| **4. Warm Multi-Turn Pass 2 (`nb=32`)** | `256` | `686.9 tok/s` | `154.01 tok/s` | **`828.56 tok/s`** (`561.83` E2E) | — | **`1.21x` (`+20.6%`)** | **`EXACT` (`0855a31ffa36`)** |
+
+### 8.4 RC-10F (`psionic#1260`): Turn-1 `--zdr` File Edit / Refactor with `prediction` + `spec_context_snippets`
+
+Measured with `POST /v1/chat/completions` `"prediction": {"type": "content", "content": ...}` + `"spec_context_snippets": [...]` under `--zdr` (cold Turn-1 `cached = 0`, `prompt_tokens = 507` across all runs -> **`0` extra prompt tokens**, `psionic_rc10_zdr_ngram_wipes_total` incremented on every `--zdr` request, `@openagentsinc/agent` integration verified via `packages/agent/tests/psionic-inkling-prediction-context.test.ts`):
+
+| Platform (`batch = 1`, Turn-1 `--zdr`) | `INK_NO_SPEC=1` Oracle | Turn-1 `--zdr` (No `prediction`) | **Turn-1 `--zdr` + Original-File `prediction`** | **Turn-1 `--zdr` + Stale-Edit `prediction` (`1`-line diff)** | Prompt Tokens | Greedy SHA-256 Parity |
+|---|---:|---:|---:|---:|---:|---|
+| **Confidential Blackwell (`sm_120a`, `AMD SEV + NVIDIA CC: ON`, target `>= 500 tok/s`)** | `138.28 tok/s` | `677.44 tok/s` | **`760.06 tok/s`** (`5.50x`) | **`1,128.19 tok/s`** (`8.16x`) | `507` (`+0`) | **`EXACT` (`d1fc9c814667`)** |
+| **Apple M5 Max (`Metal 4`, `--moe-compact q2s4`, target `>= 220 tok/s`)** | `60.70 tok/s` | `241.25 tok/s` | **`272.78 tok/s`** (`4.49x`) | **`361.21 tok/s`** (`5.95x`) | `507` (`+0`) | **`EXACT` (`d1fc9c814667`)** |
+
+*\*Note: Both Blackwell `sm_120a` (`IQ4_NL` -> `MXFP8` + `NVFP4`) and Apple M5 Max (`Metal 4` `Q2S4` compact MoE) converge to the exact same `320`-token SHA-256 (`d1fc9c814667`).*

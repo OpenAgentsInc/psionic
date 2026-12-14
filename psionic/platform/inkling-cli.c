@@ -113,6 +113,7 @@ int main(int argc, char **argv) {
     float varloop_margin = 1.5f;
     float varloop_entropy = 0.65f;
     const char *spec_ws_path = NULL;
+    const char *workspace_index_dir = NULL;
     float temp = 0.0f;
     const char *token_list = NULL;
     const char *dump_logits = NULL;
@@ -134,6 +135,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--moe-compact") && i + 1 < argc) setenv("INK_MOE_COMPACT", argv[++i], 1);
         else if (!strcmp(argv[i], "--moe-loop-topk") && i + 1 < argc) setenv("INK_MOE_LOOP_TOPK", argv[++i], 1);
         else if (!strcmp(argv[i], "--spec-workspace") && i + 1 < argc) spec_ws_path = argv[++i];
+        else if (!strcmp(argv[i], "--workspace-index") && i + 1 < argc) workspace_index_dir = argv[++i];
         else if (!strcmp(argv[i], "--verify-prefill-decode")) verify_prefill_decode = 1;
         else if (!strcmp(argv[i], "--test-quant-kernels")) test_quant_kernels = 1;
         else if (!strcmp(argv[i], "--temp") && i + 1 < argc) temp = (float)atof(argv[++i]);
@@ -166,6 +168,15 @@ int main(int argc, char **argv) {
     if (varloop_en) {
         if (ink_session_set_varloop(s, 1, varloop_lossless, varloop_margin, varloop_entropy) != 0) {
             fprintf(stderr, "ink_session_set_varloop failed\n");
+            ink_close(s);
+            return 1;
+        }
+    }
+    if (workspace_index_dir && workspace_index_dir[0]) {
+        char werr[512] = "";
+        int nw = ink_load_workspace_index_dir(s, workspace_index_dir, 16LL * 1024LL * 1024LL, werr, sizeof werr);
+        if (nw < 0) {
+            fprintf(stderr, "workspace-index failed: %s\n", werr);
             ink_close(s);
             return 1;
         }

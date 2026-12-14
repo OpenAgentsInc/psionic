@@ -15,6 +15,7 @@
 
 #include "inkling-engine.h"
 #include "inkling-vision-serve.h"
+#include "inkling-workspace.h"
 #include "json-schema.h"
 #include "psionic-serve-security.h"
 #include "psionic-tensor-manifest.h"
@@ -951,7 +952,9 @@ typedef struct {
     int      has_raw_prompt;
     Buf      cache_salt;            /* optional "cache_salt" string for per-tenant isolation */
     Buf      lora_id;               /* optional explicit "lora_id" or extracted from "ckpt:<id>" */
-    Buf      spec_corpus_hints;     /* optional "speculation_corpus_hints" workspace AST hints */
+    Buf      spec_corpus_hints;     /* optional "spec_context_snippets" / "speculation_corpus_hints" */
+    Buf      spec_context_files[16];/* optional "spec_context_files" (non-ZDR confined local paths) */
+    int      n_spec_files;
 } Req;
 
 static void tc_free(ToolCall *tc) {
@@ -990,12 +993,19 @@ static void req_free(Req *r) {
     buf_free(&r->json_schema_name);
     buf_free(&r->json_schema_raw);
     buf_free(&r->resp_schema_json);
+    if (r->prediction.data && r->prediction.len > 0) {
+        psionic_secure_zero(r->prediction.data, r->prediction.len);
+    }
     buf_free(&r->prediction);
     buf_free(&r->tool_choice_name);
     for (int i = 0; i < 4; i++) buf_free(&r->stops[i]);
     buf_free(&r->raw_prompt);
     buf_free(&r->lora_id);
+    if (r->spec_corpus_hints.data && r->spec_corpus_hints.len > 0) {
+        psionic_secure_zero(r->spec_corpus_hints.data, r->spec_corpus_hints.len);
+    }
     buf_free(&r->spec_corpus_hints);
+    for (int i = 0; i < 16; i++) buf_free(&r->spec_context_files[i]);
     if (r->cache_salt.data && r->cache_salt.len > 0) {
         psionic_secure_zero(r->cache_salt.data, r->cache_salt.len);
     }
@@ -1493,8 +1503,9 @@ static int parse_request_json(const char *body, size_t body_len, Req *r) {
         } else if (!strcmp(ks, "prediction")) {
             j_ws(&j);
             r->prediction.len = 0;
-            if (j.pos < j.len && j.s[j.pos] == '"') {
-                j_string(&j, &r->prediction);
+            int ign_u = 0, ign_img = 0;
+            if (j.pos < j.len && (j.s[j.pos] == '"' || j.s[j.pos] == '[')) {
+                (void)parse_content_value(&j, &r->prediction, &ign_u, &ign_img);
             } else if (j.pos < j.len && j.s[j.pos] == '{') {
                 j.pos++; j_ws(&j);
                 while (j.pos < j.len && j.s[j.pos] != '}') {
@@ -1504,12 +1515,7 @@ static int parse_request_json(const char *body, size_t body_len, Req *r) {
                     if (j.pos >= j.len || j.s[j.pos] != ':') { buf_free(&pk); break; }
                     j.pos++;
                     if (pk.data && !strcmp(pk.data, "content")) {
-                        j_ws(&j);
-                        if (j.pos < j.len && j.s[j.pos] == '"') {
-                            j_string(&j, &r->prediction);
-                        } else {
-                            j_skip(&j);
-                        }
+                        (void)parse_content_value(&j, &r->prediction, &ign_u, &ign_img);
                     } else {
                         j_skip(&j);
                     }
@@ -1767,11 +1773,17 @@ static int parse_request_json(const char *body, size_t body_len, Req *r) {
         } else if (!strcmp(ks, "lora_id")) {
             r->lora_id.len = 0;
             j_string(&j, &r->lora_id);
-        } else if (!strcmp(ks, "speculation_corpus_hints")) {
-            r->spec_corpus_hints.len = 0;
+        } else if (!strcmp(ks, "speculation_corpus_hints") || !strcmp(ks, "spec_context_snippets")) {
             j_ws(&j);
             if (j.pos < j.len && j.s[j.pos] == '"') {
-                j_string(&j, &r->spec_corpus_hints);
+                Buf one = {0};
+                if (!j_string(&j, &one) && one.len > 0) {
+                    if (r->spec_corpus_hints.len > 0) buf_adds(&r->spec_corpus_hints, "\n\x1e\n");
+                    if (r->spec_corpus_hints.len + one.len <= 262144) {
+                        buf_append(&r->spec_corpus_hints, one.data, one.len);
+                    }
+                }
+                buf_free(&one);
             } else if (j.pos < j.len && j.s[j.pos] == '[') {
                 j.pos++;
                 j_ws(&j);
@@ -1780,7 +1792,7 @@ static int parse_request_json(const char *body, size_t body_len, Req *r) {
                     if (j.pos < j.len && j.s[j.pos] == '"') {
                         Buf item = {0};
                         if (!j_string(&j, &item) && item.len > 0) {
-                            if (r->spec_corpus_hints.len > 0) buf_addc(&r->spec_corpus_hints, '\n');
+                            if (r->spec_corpus_hints.len > 0) buf_adds(&r->spec_corpus_hints, "\n\x1e\n");
                             if (r->spec_corpus_hints.len + item.len <= 262144) {
                                 buf_append(&r->spec_corpus_hints, item.data, item.len);
                             }
@@ -1799,7 +1811,7 @@ static int parse_request_json(const char *body, size_t body_len, Req *r) {
                                 Buf hv = {0};
                                 j_ws(&j);
                                 if (j.pos < j.len && j.s[j.pos] == '"' && !j_string(&j, &hv) && hv.len > 0) {
-                                    if (r->spec_corpus_hints.len > 0) buf_addc(&r->spec_corpus_hints, '\n');
+                                    if (r->spec_corpus_hints.len > 0) buf_adds(&r->spec_corpus_hints, "\n\x1e\n");
                                     if (r->spec_corpus_hints.len + hv.len <= 262144) {
                                         buf_append(&r->spec_corpus_hints, hv.data, hv.len);
                                     }
@@ -1815,6 +1827,33 @@ static int parse_request_json(const char *body, size_t body_len, Req *r) {
                             if (j.pos < j.len && j.s[j.pos] == ',') j.pos++;
                         }
                         if (j.pos < j.len && j.s[j.pos] == '}') j.pos++;
+                    } else {
+                        j_skip(&j);
+                    }
+                    j_ws(&j);
+                    if (j.pos < j.len && j.s[j.pos] == ',') j.pos++;
+                }
+                if (j.pos < j.len && j.s[j.pos] == ']') j.pos++;
+            } else {
+                j_skip(&j);
+            }
+        } else if (!strcmp(ks, "spec_context_files")) {
+            j_ws(&j);
+            for (int fi = 0; fi < 16; fi++) r->spec_context_files[fi].len = 0;
+            r->n_spec_files = 0;
+            if (j.pos < j.len && j.s[j.pos] == '"') {
+                if (!j_string(&j, &r->spec_context_files[0]) && r->spec_context_files[0].len > 0) {
+                    r->n_spec_files = 1;
+                }
+            } else if (j.pos < j.len && j.s[j.pos] == '[') {
+                j.pos++;
+                j_ws(&j);
+                while (j.pos < j.len && j.s[j.pos] != ']') {
+                    j_ws(&j);
+                    if (j.pos < j.len && j.s[j.pos] == '"' && r->n_spec_files < 16) {
+                        Buf *fb = &r->spec_context_files[r->n_spec_files];
+                        fb->len = 0;
+                        if (!j_string(&j, fb) && fb->len > 0) r->n_spec_files++;
                     } else {
                         j_skip(&j);
                     }
@@ -2112,11 +2151,13 @@ typedef struct {
 #endif
     uint64_t        m_scaffold_skip_drafted;
     uint64_t        m_scaffold_skip_accepted;
+    char            workspace_root_canon[4096];
     InkRc10Stats    last_rc10;
 } Server;
 
 static void ink_retire_slot(Server *sv, InkSession *ss) {
     if (!ss) return;
+    ink_clear_request_spec_context(ss);
     if (sv && sv->zdr_mode) {
         ink_zero_slot_kv_and_act(ss);
         ink_mutex_lock(&sv->state_mu);
@@ -4293,7 +4334,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
 #ifdef INKLING_HAS_BATCH_SCHEDULER
     if (sv->max_slots > 1 && sv->batch_sched && !use_js && !r.return_token_ids &&
         !r.has_image_media && vplan.n_images == 0 &&
-        r.prediction.len == 0 && r.lora_id.len == 0 && r.spec_corpus_hints.len == 0 &&
+        r.prediction.len == 0 && r.lora_id.len == 0 && r.spec_corpus_hints.len == 0 && r.n_spec_files == 0 &&
         fabsf(r.frequency_penalty) <= 1e-6f &&
         (r.tool_choice_mode == 0 || r.tool_choice_mode == 1)) {
         int busy_multi = (getenv("INK_FORCE_BATCH_SCHED") != NULL) ? 1 : 0;
@@ -4347,14 +4388,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
     int64_t now_epoch_ms = (int64_t)(now_sec() * 1000.0);
     int64_t ttl_ms = (sv->cache_ttl_sec > 0) ? ((int64_t)sv->cache_ttl_sec * 1000LL) : 0LL;
     ink_session_set_cache_policy(sv->sess, req_tc.salt_id, now_epoch_ms, ttl_ms, sv->zdr_mode);
-    if (!sv->zdr_mode && r.spec_corpus_hints.data && r.spec_corpus_hints.len > 0) {
-        int32_t *ws_ids = (int32_t *)malloc(32768u * sizeof(int32_t));
-        if (ws_ids) {
-            int n_ws = ink_encode(sv->sess, r.spec_corpus_hints.data, r.spec_corpus_hints.len, ws_ids, 32768, 0);
-            if (n_ws > 0) (void)ink_session_feed_workspace_tokens(sv->sess, ws_ids, n_ws);
-            free(ws_ids);
-        }
-    }
+    ink_clear_request_spec_context(sv->sess);
     (void)ink_prefix_sweep_expired(sv->sess, now_epoch_ms);
     (void)ink_serve_vision_sweep_expired(&sv->vision, now_epoch_ms);
     if (sv->prefix_pool) (void)ps_prefix_pool_sweep_expired(sv->prefix_pool, now_epoch_ms);
@@ -4795,10 +4829,58 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
         if (ptoks) {
             int pn = ink_encode(sv->sess, r.prediction.data, r.prediction.len, ptoks, 16384, 0);
             if (pn > 0) ink_set_prediction(sv->sess, ptoks, pn);
+            psionic_secure_zero(ptoks, 16384 * sizeof(int32_t));
             free(ptoks);
         }
     } else {
         ink_set_prediction(sv->sess, NULL, 0);
+    }
+    if ((r.spec_corpus_hints.data && r.spec_corpus_hints.len > 0) ||
+        (!sv->zdr_mode && sv->workspace_root_canon[0] && r.n_spec_files > 0)) {
+        int32_t *rws_buf = NULL;
+        int rws_len = 0, rws_cap = 0;
+        if (r.spec_corpus_hints.data && r.spec_corpus_hints.len > 0) {
+            const char *cur_s = r.spec_corpus_hints.data;
+            const char *end_s = r.spec_corpus_hints.data + r.spec_corpus_hints.len;
+            while (cur_s < end_s && rws_len < INK_REQ_WS_MAX_TOKS - 8) {
+                const char *sep = (const char *)memchr(cur_s, '\x1e', (size_t)(end_s - cur_s));
+                size_t slen = sep ? (size_t)(sep - cur_s) : (size_t)(end_s - cur_s);
+                if (slen > 0) {
+                    int need = rws_len + (int)slen + 16;
+                    if (need > INK_REQ_WS_MAX_TOKS) need = INK_REQ_WS_MAX_TOKS;
+                    if (need > rws_cap) {
+                        int ncap = rws_cap > 0 ? rws_cap * 2 : 16384;
+                        while (ncap < need) ncap *= 2;
+                        if (ncap > INK_REQ_WS_MAX_TOKS) ncap = INK_REQ_WS_MAX_TOKS;
+                        int32_t *nb = (int32_t *)realloc(rws_buf, (size_t)ncap * sizeof(int32_t));
+                        if (nb) { rws_buf = nb; rws_cap = ncap; }
+                    }
+                    if (rws_buf && rws_cap - rws_len > 4) {
+                        int ne = ink_encode(sv->sess, cur_s, slen, rws_buf + rws_len, rws_cap - rws_len - 1, 0);
+                        if (ne > 0) {
+                            rws_len += ne;
+                            rws_buf[rws_len++] = -1;
+                        }
+                    }
+                }
+                if (!sep) break;
+                cur_s = sep + 1;
+            }
+        }
+        if (!sv->zdr_mode && sv->workspace_root_canon[0] && r.n_spec_files > 0) {
+            for (int fi = 0; fi < r.n_spec_files && rws_len < INK_REQ_WS_MAX_TOKS - 8; fi++) {
+                if (r.spec_context_files[fi].data && r.spec_context_files[fi].len > 0) {
+                    (void)ink_ws_append_confined_file(sv->sess, sv->workspace_root_canon,
+                                                      r.spec_context_files[fi].data, 0,
+                                                      &rws_buf, &rws_len, &rws_cap, INK_REQ_WS_MAX_TOKS);
+                }
+            }
+        }
+        if (rws_buf && rws_len > 0) {
+            ink_set_request_workspace_tokens(sv->sess, rws_buf, rws_len);
+            psionic_secure_zero(rws_buf, (size_t)rws_cap * sizeof(int32_t));
+        }
+        free(rws_buf);
     }
     int32_t verified_buf[8];
     int v_head = 0, v_tail = 0;
@@ -5296,7 +5378,7 @@ static int handle_inference(Server *sv, int fd, int is_responses, const char *or
         }
     }
     if (r.has_seed) sv->rng = saved_rng;
-    ink_set_prediction(sv->sess, NULL, 0);
+    ink_clear_request_spec_context(sv->sess);
     if (r.cache_prompt && !g_stop && !client_gone && !out_loop_broken && !stop_hit && n_all > n_prompt && n_all == ink_pos(sv->sess)) {
         ink_prefix_save(sv->sess, all_toks, n_all, 3);
         if (sv->l3_store) {
@@ -6434,6 +6516,27 @@ static int handle_metrics(Server *sv, int fd, const char *origin, int keep_alive
                  mid, (unsigned long long)sc_ac,
                  mid, rc10.sm120_fp4_fp8_active);
         buf_adds(&out, line);
+        char rc10_ext[2048];
+        snprintf(rc10_ext, sizeof rc10_ext,
+                 "# TYPE psionic_rc10_tree_rounds_total counter\n"
+                 "psionic_rc10_tree_rounds_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_tree_nodes_verified_total counter\n"
+                 "psionic_rc10_tree_nodes_verified_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_tree_accepted_total counter\n"
+                 "psionic_rc10_tree_accepted_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_zdr_ngram_wipes_total counter\n"
+                 "psionic_rc10_zdr_ngram_wipes_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_workspace_index_bytes gauge\n"
+                 "psionic_rc10_workspace_index_bytes{model_name=\"%s\"} %lld\n"
+                 "# TYPE psionic_rc10_exec_mode gauge\n"
+                 "psionic_rc10_exec_mode{model_name=\"%s\"} %d\n",
+                 mid, (unsigned long long)rc10.tree_rounds,
+                 mid, (unsigned long long)rc10.tree_nodes_verified,
+                 mid, (unsigned long long)rc10.tree_accepted,
+                 mid, (unsigned long long)rc10.zdr_ngram_wipes,
+                 mid, (long long)rc10.workspace_index_bytes,
+                 mid, rc10.rc10c_exec_mode);
+        buf_adds(&out, rc10_ext);
     }
 #ifdef INKLING_HAS_BATCH_SCHEDULER
     {
@@ -6954,6 +7057,7 @@ int main(int argc, char **argv) {
     int64_t l3_max_write_gib_day = -1;
     int max_body_mb = 4;
     int probe_hw = 0;
+    const char *workspace_index_dir = NULL;
     int varloop_en = 0;
     int varloop_lossless = 0;
     float varloop_margin = 1.5f;
@@ -7027,10 +7131,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--varloop-entropy") && i + 1 < argc) varloop_entropy = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--moe-compact") && i + 1 < argc) setenv("INK_MOE_COMPACT", argv[++i], 1);
         else if (!strcmp(argv[i], "--moe-loop-topk") && i + 1 < argc) setenv("INK_MOE_LOOP_TOPK", argv[++i], 1);
+        else if (!strcmp(argv[i], "--workspace-index") && i + 1 < argc) workspace_index_dir = argv[++i];
         else if (!strcmp(argv[i], "--probe-hw")) probe_hw = 1;
     }
     if (probe_hw) {
         return run_probe_hw();
+    }
+    if (zdr_mode && workspace_index_dir && workspace_index_dir[0]) {
+        fprintf(stderr, "[psionic-inkling-serve] REFUSED: --workspace-index cannot be combined with --zdr\n");
+        return 2;
     }
     if (max_body_mb < 1) max_body_mb = 1;
     if (max_body_mb > 64) max_body_mb = 64;
@@ -7170,6 +7279,23 @@ int main(int argc, char **argv) {
     {
         int64_t init_ttl_ms = (sv.cache_ttl_sec > 0) ? ((int64_t)sv.cache_ttl_sec * 1000LL) : 0LL;
         ink_session_set_cache_policy(sv.sess, 0, (int64_t)(now_sec() * 1000.0), init_ttl_ms, sv.zdr_mode);
+        if (!sv.zdr_mode && workspace_index_dir && workspace_index_dir[0]) {
+            char werr[512] = "";
+            if (!realpath(workspace_index_dir, sv.workspace_root_canon)) {
+                fprintf(stderr, "[psionic-inkling-serve] invalid --workspace-index '%s'\n", workspace_index_dir);
+                ink_close(sv.sess);
+                return 1;
+            }
+            int nw_toks = ink_load_workspace_index_dir(sv.sess, sv.workspace_root_canon, 16LL * 1024LL * 1024LL, werr, sizeof werr);
+            if (nw_toks < 0) {
+                fprintf(stderr, "[psionic-inkling-serve] --workspace-index failed: %s\n", werr);
+                ink_close(sv.sess);
+                return 1;
+            }
+            ink_session_get_rc10_stats(sv.sess, &sv.last_rc10);
+            fprintf(stderr, "[psionic-inkling-serve] workspace-index loaded %d AST tokens from '%s' (%lld KiB <= 16384 KiB)\n",
+                    nw_toks, sv.workspace_root_canon, (long long)(sv.last_rc10.workspace_index_bytes / 1024LL));
+        }
         psionic_l3_model_sha256_from_str(gguf, sv.l3_model_sha32);
         if (l3_cache_dir && l3_cache_dir[0]) {
             PsionicL3Config l3_cfg;

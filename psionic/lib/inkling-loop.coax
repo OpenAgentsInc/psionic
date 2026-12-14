@@ -2045,3 +2045,658 @@ inkling_moe_compact_budget :: (
     #assert b2.active_bytes_per_step < b3.active_bytes_per_step && b3.active_bytes_per_step < b4.active_bytes_per_step;
     #assert b2_hi.status == InklingLoopStatus.ok && b2.active_bytes_per_step < b2_hi.active_bytes_per_step;
 }
+
+// ---- RC-10C / RC-10E / RC-10F (#1258, #1261, #1260): Roofline Dispatch, ZDR N-Gram Priority, and Confidence-Guided Tree Speculation ----
+
+INKLING_RC10C_CUGRAPH_SM120 :: 1;
+INKLING_RC10C_COOP_MEGA     :: 2;
+INKLING_RC10C_CUGRAPH_DP4A  :: 3;
+
+INKLING_DRAFT_SRC_NONE       :: 0;
+INKLING_DRAFT_SRC_PREDICTION :: 1;
+INKLING_DRAFT_SRC_PROMPT_AST :: 2;
+INKLING_DRAFT_SRC_WORKSPACE  :: 3;
+INKLING_DRAFT_SRC_SESSION    :: 4;
+INKLING_DRAFT_SRC_NEURAL     :: 5;
+
+INKLING_TREE_MAX_NODES :: 32;
+INKLING_TREE_MAX_CANDS :: 64;
+
+InklingRc10cDispatchPlan :: struct {
+    status: InklingLoopStatus;
+    exec_mode: int;
+    use_pdl: bool;
+    use_mxfp8_moe_swz: bool;
+    use_fused_post_mix: bool;
+    attn_split_k: int;
+}
+
+InklingRc10fDraftPlan :: struct {
+    status: InklingLoopStatus;
+    source: int;
+    draft_count: int;
+    allow_session_ngram: bool;
+    allow_global_workspace: bool;
+    require_slot_wipe: bool;
+}
+
+InklingTreeBuildResult :: struct {
+    status: InklingLoopStatus;
+    nb: int;
+    max_depth_built: int;
+    branch_nodes: int;
+    expected_acc: f32;
+}
+
+InklingTreeVerifyResult :: struct {
+    status: InklingLoopStatus;
+    accepted_draft: int;
+    committed_count: int;
+    terminal_node: int;
+    next_token: s32;
+    needs_kv_compact: bool;
+}
+
+il_clamp_hi :: (v: int, hi: int) -> int #effects(all) {
+    if v > hi { return hi; } // mutant: equivalent (v >= hi returns identical hi on equality)
+    return v;
+}
+
+// Selects Blackwell / Hopper execution strategy by (sm_arch, cc_enabled, nb, max_coop_ctas):
+// under NVIDIA Confidential Computing (cc_enabled) or insufficient cooperative CTA residency (< 376 CTAs),
+// selects the swizzled PDL cuGraph path so wide 504..1,548-CTA MXFP8/NVFP4 GEMMs are never occupancy-throttled.
+inkling_rc10c_dispatch_policy :: (
+    sm_arch: int,
+    cc_enabled: bool,
+    nb: int,
+    max_coop_ctas: int,
+    allow_coop_override: bool
+) -> InklingRc10cDispatchPlan #export_c #effects(all) {
+    if sm_arch < 80 || sm_arch > 200 {
+        return InklingRc10cDispatchPlan.{status=InklingLoopStatus.shape};
+    }
+    if nb < 1 || nb > INKLING_TREE_MAX_NODES {
+        return InklingRc10cDispatchPlan.{status=InklingLoopStatus.limit};
+    }
+    if max_coop_ctas < 0 || max_coop_ctas > 2048 {
+        return InklingRc10cDispatchPlan.{status=InklingLoopStatus.shape};
+    }
+    if sm_arch >= 120 {
+        mode := ifx (!cc_enabled && allow_coop_override && nb == 1 && max_coop_ctas >= 376)
+                then INKLING_RC10C_COOP_MEGA
+                else INKLING_RC10C_CUGRAPH_SM120;
+        return InklingRc10cDispatchPlan.{
+            status=InklingLoopStatus.ok,
+            exec_mode=mode,
+            use_pdl=true,
+            use_mxfp8_moe_swz=true,
+            use_fused_post_mix=true,
+            attn_split_k=16
+        };
+    }
+    return InklingRc10cDispatchPlan.{
+        status=InklingLoopStatus.ok,
+        exec_mode=INKLING_RC10C_CUGRAPH_DP4A,
+        use_pdl=(sm_arch >= 90),
+        use_mxfp8_moe_swz=false,
+        use_fused_post_mix=true,
+        attn_split_k=16
+    };
+}
+
+// Deterministic RC-10F (#1260) drafter priority cascade and ZDR isolation admission:
+//   1. Request prediction (OpenAI Predicted Outputs, nb <= 32)
+//   2. Current-request prompt AST N-gram (nb <= 32)
+//   3. Request-scoped workspace snippets (allowed in ZDR, wiped on exit) or local --workspace-index (non-ZDR only, nb <= 24)
+//   4. Cross-turn session output N-gram (disabled in ZDR, nb <= 24)
+//   5. Neural drafter (DSpark / DFlash)
+inkling_rc10f_plan_draft :: (
+    zdr_mode: bool,
+    max_verify_nb: int,
+    pred_len: int,
+    pred_match_n: int,
+    prompt_len: int,
+    prompt_match_n: int,
+    req_ws_len: int,
+    req_ws_match_n: int,
+    global_ws_len: int,
+    global_ws_match_n: int,
+    sess_len: int,
+    sess_match_n: int,
+    neural_ready: bool
+) -> InklingRc10fDraftPlan #export_c #effects(all) {
+    if max_verify_nb < 2 || max_verify_nb > INKLING_TREE_MAX_NODES {
+        return InklingRc10fDraftPlan.{status=InklingLoopStatus.limit};
+    }
+    if pred_len < 0 || pred_match_n < 0 || prompt_len < 0 || prompt_match_n < 0 ||
+       req_ws_len < 0 || req_ws_match_n < 0 || global_ws_len < 0 || global_ws_match_n < 0 ||
+       sess_len < 0 || sess_match_n < 0 {
+        return InklingRc10fDraftPlan.{status=InklingLoopStatus.shape};
+    }
+    allow_sess := !zdr_mode;
+    allow_gws  := !zdr_mode;
+    req_wipe   := zdr_mode || pred_len > 0 || req_ws_len > 0;
+    max_draft  := max_verify_nb - 1;
+
+    if pred_len >= 1 && pred_match_n >= 3 {
+        return InklingRc10fDraftPlan.{
+            status=InklingLoopStatus.ok,
+            source=INKLING_DRAFT_SRC_PREDICTION,
+            draft_count=il_clamp_hi(pred_len, max_draft),
+            allow_session_ngram=allow_sess,
+            allow_global_workspace=allow_gws,
+            require_slot_wipe=req_wipe
+        };
+    }
+    if prompt_len >= 1 && prompt_match_n >= 4 {
+        return InklingRc10fDraftPlan.{
+            status=InklingLoopStatus.ok,
+            source=INKLING_DRAFT_SRC_PROMPT_AST,
+            draft_count=il_clamp_hi(prompt_len, max_draft),
+            allow_session_ngram=allow_sess,
+            allow_global_workspace=allow_gws,
+            require_slot_wipe=req_wipe
+        };
+    }
+    ws_cap := il_clamp_hi(max_draft, 23);
+    if req_ws_len >= 1 && req_ws_match_n >= 3 {
+        return InklingRc10fDraftPlan.{
+            status=InklingLoopStatus.ok,
+            source=INKLING_DRAFT_SRC_WORKSPACE,
+            draft_count=il_clamp_hi(req_ws_len, ws_cap),
+            allow_session_ngram=allow_sess,
+            allow_global_workspace=allow_gws,
+            require_slot_wipe=req_wipe
+        };
+    }
+    if allow_gws && global_ws_len >= 1 && global_ws_match_n >= 3 {
+        return InklingRc10fDraftPlan.{
+            status=InklingLoopStatus.ok,
+            source=INKLING_DRAFT_SRC_WORKSPACE,
+            draft_count=il_clamp_hi(global_ws_len, ws_cap),
+            allow_session_ngram=allow_sess,
+            allow_global_workspace=allow_gws,
+            require_slot_wipe=req_wipe
+        };
+    }
+    if allow_sess && sess_len >= 1 && sess_match_n >= 4 {
+        return InklingRc10fDraftPlan.{
+            status=InklingLoopStatus.ok,
+            source=INKLING_DRAFT_SRC_SESSION,
+            draft_count=il_clamp_hi(sess_len, ws_cap),
+            allow_session_ngram=allow_sess,
+            allow_global_workspace=allow_gws,
+            require_slot_wipe=req_wipe
+        };
+    }
+    if neural_ready {
+        return InklingRc10fDraftPlan.{
+            status=InklingLoopStatus.ok,
+            source=INKLING_DRAFT_SRC_NEURAL,
+            draft_count=0,
+            allow_session_ngram=allow_sess,
+            allow_global_workspace=allow_gws,
+            require_slot_wipe=req_wipe
+        };
+    }
+    if prompt_len >= 2 && prompt_match_n >= 2 {
+        short_cap := il_clamp_hi(max_draft, 4);
+        return InklingRc10fDraftPlan.{
+            status=InklingLoopStatus.ok,
+            source=INKLING_DRAFT_SRC_PROMPT_AST,
+            draft_count=il_clamp_hi(prompt_len, short_cap),
+            allow_session_ngram=allow_sess,
+            allow_global_workspace=allow_gws,
+            require_slot_wipe=req_wipe
+        };
+    }
+    return InklingRc10fDraftPlan.{
+        status=InklingLoopStatus.ok,
+        source=INKLING_DRAFT_SRC_NONE,
+        draft_count=0,
+        allow_session_ngram=allow_sess,
+        allow_global_workspace=allow_gws,
+        require_slot_wipe=req_wipe
+    };
+}
+
+// RC-10E (#1261): Greedy-optimal confidence-guided prefix tree builder (OPT-Tree / Sequoia).
+// Admits up to max_nodes (<= 32) nodes in topological order (0 <= parent[t] < t), deduplicating
+// identical (parent, token) siblings and populating exact ancestor bitmasks and 4-tap shortconv ancestors.
+inkling_tree_build_confidence :: (
+    anchor_tok: s32,
+    cand_parent: [] const s32,
+    cand_tok: [] const s32,
+    cand_prob: [] const f32,
+    n_cands: int,
+    max_nodes: int,
+    max_depth: int,
+    min_cum_prob: f32,
+    out_tokens: [] s32,
+    out_parent: [] s8,
+    out_depth: [] u8,
+    out_attn_mask: [] u32,
+    out_conv_anc: [] s8
+) -> InklingTreeBuildResult #export_c #effects(all) {
+    if anchor_tok < 0 || n_cands < 0 || n_cands > INKLING_TREE_MAX_CANDS {
+        return InklingTreeBuildResult.{status=InklingLoopStatus.shape};
+    }
+    if max_nodes < 2 || max_nodes > INKLING_TREE_MAX_NODES || max_depth < 1 || max_depth > (INKLING_TREE_MAX_NODES - 1) {
+        return InklingTreeBuildResult.{status=InklingLoopStatus.limit};
+    }
+    if !il_prob_valid(min_cum_prob) {
+        return InklingTreeBuildResult.{status=InklingLoopStatus.shape};
+    }
+    if cand_parent.count < n_cands || cand_tok.count < n_cands || cand_prob.count < n_cands ||
+       out_tokens.count < max_nodes || out_parent.count < max_nodes || out_depth.count < max_nodes ||
+       out_attn_mask.count < max_nodes || out_conv_anc.count < max_nodes * 3 {
+        return InklingTreeBuildResult.{status=InklingLoopStatus.capacity};
+    }
+    for c: 0..<n_cands {
+        if cand_parent[c] < -1 || cast(int) cand_parent[c] >= c || cand_tok[c] < 0 || !il_prob_valid(cand_prob[c]) {
+            return InklingTreeBuildResult.{status=InklingLoopStatus.shape};
+        }
+    }
+
+    out_tokens[0] = anchor_tok;
+    out_parent[0] = -1;
+    out_depth[0] = 0;
+    out_attn_mask[0] = 1;
+    out_conv_anc[0] = -1;
+    out_conv_anc[1] = -2;
+    out_conv_anc[2] = -3;
+
+    node_cp: [INKLING_TREE_MAX_NODES] f32;
+    has_child: [INKLING_TREE_MAX_NODES] bool;
+    cand_map: [INKLING_TREE_MAX_CANDS] int;
+    node_cp[0] = 1.0f32;
+    for c: 0..<n_cands { cand_map[c] = -1; }
+
+    nb := 1;
+    max_d := 0;
+    branches := 0;
+    e_acc: f32 = 0.0f32;
+
+    while nb < max_nodes {
+        best_c := -1;
+        best_p := 0; // mutant: equivalent (only read after best_c >= 0, which always overwrites best_p)
+        best_cp: f32 = -1.0f32;
+        for c: 0..<n_cands {
+            if cand_map[c] == -1 {
+                cp_idx := cast(int) cand_parent[c];
+                p_node := ifx cp_idx == -1 then 0 else cand_map[cp_idx];
+                if p_node >= 0 {
+                    p_dep := cast(int) out_depth[p_node];
+                    if p_dep < max_depth {
+                        dup := false;
+                        for ex: 1..<nb {
+                            if cast(int) out_parent[ex] == p_node && out_tokens[ex] == cand_tok[c] {
+                                dup = true;
+                            }
+                        }
+                        if !dup {
+                            cp := node_cp[p_node] * cand_prob[c];
+                            if cp >= min_cum_prob && cp > best_cp {
+                                best_c = c;
+                                best_p = p_node;
+                                best_cp = cp;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if best_c < 0 { break; } // mutant: equivalent (best_c is -1 or in 0..<n_cands so <= -1 is identical)
+        t := nb;
+        nb += 1;
+        cand_map[best_c] = t;
+        dep := cast(int) out_depth[best_p] + 1;
+        out_tokens[t] = cand_tok[best_c];
+        out_parent[t] = cast(s8) best_p;
+        out_depth[t] = cast(u8) dep;
+        out_attn_mask[t] = out_attn_mask[best_p] | (cast(u32) 1 << cast(u32) t);
+        out_conv_anc[t * 3]     = cast(s8) best_p;
+        out_conv_anc[t * 3 + 1] = out_conv_anc[best_p * 3];
+        out_conv_anc[t * 3 + 2] = out_conv_anc[best_p * 3 + 1];
+        node_cp[t] = best_cp;
+        if has_child[best_p] { branches += 1; } else { has_child[best_p] = true; }
+        if dep > max_d { max_d = dep; } // mutant: equivalent (dep >= max_d assigns identical max_d on equality)
+        e_acc += best_cp;
+    }
+
+    return InklingTreeBuildResult.{
+        status=InklingLoopStatus.ok,
+        nb=nb,
+        max_depth_built=max_d,
+        branch_nodes=branches,
+        expected_acc=e_acc
+    };
+}
+
+// RC-10E (#1261): Lossless greedy tree verification walk from root 0.
+// Follows the unique matching child at each accepted node and emits the bonus token from the terminal node.
+inkling_tree_verify_lossless :: (
+    nb: int,
+    tree_tokens: [] const s32,
+    parent: [] const s8,
+    target_argmax: [] const s32,
+    out_accepted_path: [] s32,
+    out_committed_tokens: [] s32
+) -> InklingTreeVerifyResult #export_c #effects(all) {
+    if nb < 1 || nb > INKLING_TREE_MAX_NODES {
+        return InklingTreeVerifyResult.{status=InklingLoopStatus.limit};
+    }
+    if tree_tokens.count < nb || parent.count < nb || target_argmax.count < nb ||
+       out_accepted_path.count < nb || out_committed_tokens.count < nb {
+        return InklingTreeVerifyResult.{status=InklingLoopStatus.capacity};
+    }
+    if cast(int) parent[0] != -1 || tree_tokens[0] < 0 || target_argmax[0] < 0 {
+        return InklingTreeVerifyResult.{status=InklingLoopStatus.shape};
+    }
+    for t: 1..<nb {
+        pt := cast(int) parent[t];
+        if pt < 0 || pt >= t || tree_tokens[t] < 0 || target_argmax[t] < 0 {
+            return InklingTreeVerifyResult.{status=InklingLoopStatus.shape};
+        }
+        for prev: 1..<t {
+            if cast(int) parent[prev] == pt && tree_tokens[prev] == tree_tokens[t] {
+                return InklingTreeVerifyResult.{status=InklingLoopStatus.shape};
+            }
+        }
+    }
+
+    cur := 0;
+    acc := 0;
+    compact := false;
+    out_accepted_path[0] = 0;
+    out_committed_tokens[0] = tree_tokens[0];
+
+    for step: 0..<(nb - 1) { // mutant: equivalent (if nb - 1 mutates to nb, on step == nb - 1 cur >= nb - 1 so (cur + 1)..<nb is empty and found < 0 breaks immediately)
+        want := target_argmax[cur];
+        found := -1;
+        for t: (cur + 1)..<nb {
+            if cast(int) parent[t] == cur && tree_tokens[t] == want {
+                found = t;
+            }
+        }
+        if found < 0 { break; } // mutant: equivalent (found is -1 or >= 1 so <= -1 is identical)
+        cur = found;
+        acc += 1;
+        out_accepted_path[acc] = cast(s32) cur;
+        out_committed_tokens[acc] = tree_tokens[cur];
+        if cur != acc { compact = true; }
+    }
+
+    return InklingTreeVerifyResult.{
+        status=InklingLoopStatus.ok,
+        accepted_draft=acc,
+        committed_count=acc + 1,
+        terminal_node=cur,
+        next_token=target_argmax[cur],
+        needs_kv_compact=compact
+    };
+}
+
+#test "RC-10C dispatch policy, RC-10F ZDR priority cascade, and RC-10E tree speculation" {
+    // 1. RC-10C dispatch policy boundaries across sm_arch, cc_enabled, nb, max_coop_ctas, allow_coop_override.
+    d_cc := inkling_rc10c_dispatch_policy(120, true, 1, 512, true);
+    #assert d_cc.status == InklingLoopStatus.ok && d_cc.exec_mode == INKLING_RC10C_CUGRAPH_SM120;
+    #assert d_cc.use_pdl && d_cc.use_mxfp8_moe_swz && d_cc.use_fused_post_mix && d_cc.attn_split_k == 16;
+
+    d_coop := inkling_rc10c_dispatch_policy(120, false, 1, 376, true);
+    #assert d_coop.status == InklingLoopStatus.ok && d_coop.exec_mode == INKLING_RC10C_COOP_MEGA;
+    #assert inkling_rc10c_dispatch_policy(120, false, 1, 375, true).exec_mode == INKLING_RC10C_CUGRAPH_SM120;
+    #assert inkling_rc10c_dispatch_policy(120, false, 2, 376, true).exec_mode == INKLING_RC10C_CUGRAPH_SM120;
+    #assert inkling_rc10c_dispatch_policy(120, false, 1, 376, false).exec_mode == INKLING_RC10C_CUGRAPH_SM120;
+    #assert inkling_rc10c_dispatch_policy(200, true, 32, 2048, false).status == InklingLoopStatus.ok;
+
+    d_h90 := inkling_rc10c_dispatch_policy(90, false, 8, 0, false);
+    #assert d_h90.status == InklingLoopStatus.ok && d_h90.exec_mode == INKLING_RC10C_CUGRAPH_DP4A;
+    #assert d_h90.use_pdl && !d_h90.use_mxfp8_moe_swz && d_h90.use_fused_post_mix && d_h90.attn_split_k == 16;
+    d_a89 := inkling_rc10c_dispatch_policy(89, false, 1, 0, false);
+    #assert d_a89.status == InklingLoopStatus.ok && !d_a89.use_pdl && d_a89.exec_mode == INKLING_RC10C_CUGRAPH_DP4A;
+    #assert inkling_rc10c_dispatch_policy(80, false, 1, 0, false).status == InklingLoopStatus.ok;
+    #assert inkling_rc10c_dispatch_policy(119, false, 1, 512, true).exec_mode == INKLING_RC10C_CUGRAPH_DP4A;
+
+    #assert inkling_rc10c_dispatch_policy(79, false, 1, 0, false).status == InklingLoopStatus.shape;
+    #assert inkling_rc10c_dispatch_policy(201, false, 1, 0, false).status == InklingLoopStatus.shape;
+    #assert inkling_rc10c_dispatch_policy(120, false, 0, 0, false).status == InklingLoopStatus.limit;
+    #assert inkling_rc10c_dispatch_policy(120, false, 33, 0, false).status == InklingLoopStatus.limit;
+    #assert inkling_rc10c_dispatch_policy(120, false, 1, -1, false).status == InklingLoopStatus.shape;
+    #assert inkling_rc10c_dispatch_policy(120, false, 1, 2049, false).status == InklingLoopStatus.shape;
+
+    // 2. RC-10F priority cascade & strict ZDR isolation.
+    // Prediction beats everything (up to nb=32 -> draft=31) and marks require_slot_wipe=true even when !zdr_mode.
+    fp_pred := inkling_rc10f_plan_draft(false, 32, 40, 3, 20, 6, 20, 5, 20, 5, 20, 6, true);
+    #assert fp_pred.status == InklingLoopStatus.ok && fp_pred.source == INKLING_DRAFT_SRC_PREDICTION && fp_pred.draft_count == 31;
+    #assert fp_pred.allow_session_ngram && fp_pred.allow_global_workspace && fp_pred.require_slot_wipe;
+    fp_pred1 := inkling_rc10f_plan_draft(false, 32, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, false);
+    #assert fp_pred1.draft_count == 1 && fp_pred1.require_slot_wipe;
+    // pred_match_n == 2 does not trigger prediction -> falls through to prompt AST (>=4).
+    fp_pr := inkling_rc10f_plan_draft(false, 32, 10, 2, 35, 4, 20, 5, 20, 5, 20, 6, true);
+    #assert fp_pr.status == InklingLoopStatus.ok && fp_pr.source == INKLING_DRAFT_SRC_PROMPT_AST && fp_pr.draft_count == 31;
+    #assert inkling_rc10f_plan_draft(false, 32, 0, 0, 1, 4, 0, 0, 0, 0, 0, 0, false).draft_count == 1 && !inkling_rc10f_plan_draft(false, 32, 0, 0, 1, 4, 0, 0, 0, 0, 0, 0, false).require_slot_wipe;
+
+    // Request workspace snippet works in ZDR, caps at 23 (nb=24), sets require_slot_wipe=true.
+    fp_rws := inkling_rc10f_plan_draft(true, 32, 0, 0, 10, 3, 30, 3, 30, 5, 20, 6, true);
+    #assert fp_rws.status == InklingLoopStatus.ok && fp_rws.source == INKLING_DRAFT_SRC_WORKSPACE && fp_rws.draft_count == 23;
+    #assert !fp_rws.allow_session_ngram && !fp_rws.allow_global_workspace && fp_rws.require_slot_wipe;
+    fp_rws1 := inkling_rc10f_plan_draft(false, 32, 0, 0, 0, 0, 1, 3, 0, 0, 0, 0, false);
+    #assert fp_rws1.source == INKLING_DRAFT_SRC_WORKSPACE && fp_rws1.draft_count == 1 && fp_rws1.require_slot_wipe;
+    #assert inkling_rc10f_plan_draft(false, 16, 0, 0, 0, 0, 20, 3, 0, 0, 0, 0, false).draft_count == 15;
+
+    // Global workspace index works in non-ZDR (match >= 3, cap 23), but is BLOCKED in ZDR!
+    fp_gws := inkling_rc10f_plan_draft(false, 32, 0, 0, 0, 0, 10, 2, 25, 3, 20, 6, true);
+    #assert fp_gws.status == InklingLoopStatus.ok && fp_gws.source == INKLING_DRAFT_SRC_WORKSPACE && fp_gws.draft_count == 23;
+    #assert inkling_rc10f_plan_draft(false, 32, 0, 0, 0, 0, 0, 0, 1, 3, 0, 0, false).draft_count == 1;
+    fp_gws_zdr := inkling_rc10f_plan_draft(true, 32, 0, 0, 0, 0, 0, 0, 25, 6, 20, 6, true);
+    #assert fp_gws_zdr.status == InklingLoopStatus.ok && fp_gws_zdr.source == INKLING_DRAFT_SRC_NEURAL && fp_gws_zdr.draft_count == 0 && fp_gws_zdr.require_slot_wipe;
+
+    // Session N-gram works in non-ZDR (match >= 4, cap 23), blocked in ZDR and blocked at match == 3.
+    fp_sess := inkling_rc10f_plan_draft(false, 32, 0, 0, 0, 0, 0, 0, 10, 2, 28, 4, true);
+    #assert fp_sess.status == InklingLoopStatus.ok && fp_sess.source == INKLING_DRAFT_SRC_SESSION && fp_sess.draft_count == 23;
+    #assert inkling_rc10f_plan_draft(false, 32, 0, 0, 0, 0, 0, 0, 0, 0, 1, 4, false).draft_count == 1;
+    #assert inkling_rc10f_plan_draft(false, 32, 0, 0, 0, 0, 0, 0, 0, 0, 10, 3, true).source == INKLING_DRAFT_SRC_NEURAL;
+
+    // Short prompt fallback (len >= 2, match >= 2, cap 4) when neural_ready == false; abstains on len == 1 or match == 1.
+    fp_sh := inkling_rc10f_plan_draft(false, 32, 0, 0, 6, 2, 0, 0, 0, 0, 0, 0, false);
+    #assert fp_sh.status == InklingLoopStatus.ok && fp_sh.source == INKLING_DRAFT_SRC_PROMPT_AST && fp_sh.draft_count == 4;
+    #assert inkling_rc10f_plan_draft(false, 2, 0, 0, 2, 2, 0, 0, 0, 0, 0, 0, false).draft_count == 1;
+    fp_none := inkling_rc10f_plan_draft(false, 32, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, false);
+    #assert fp_none.source == INKLING_DRAFT_SRC_NONE && fp_none.draft_count == 0;
+    #assert inkling_rc10f_plan_draft(false, 32, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, false).source == INKLING_DRAFT_SRC_NONE;
+
+    // RC-10F error refusals.
+    #assert inkling_rc10f_plan_draft(false, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false).status == InklingLoopStatus.limit;
+    #assert inkling_rc10f_plan_draft(false, 33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false).status == InklingLoopStatus.limit;
+    #assert inkling_rc10f_plan_draft(false, 8, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, false).status == InklingLoopStatus.shape;
+    #assert inkling_rc10f_plan_draft(false, 8, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, false).status == InklingLoopStatus.shape;
+    #assert inkling_rc10f_plan_draft(false, 8, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, false).status == InklingLoopStatus.shape;
+    #assert inkling_rc10f_plan_draft(false, 8, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, false).status == InklingLoopStatus.shape;
+    #assert inkling_rc10f_plan_draft(false, 8, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, false).status == InklingLoopStatus.shape;
+    #assert inkling_rc10f_plan_draft(false, 8, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, false).status == InklingLoopStatus.shape;
+    #assert inkling_rc10f_plan_draft(false, 8, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, false).status == InklingLoopStatus.shape;
+    #assert inkling_rc10f_plan_draft(false, 8, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, false).status == InklingLoopStatus.shape;
+    #assert inkling_rc10f_plan_draft(false, 8, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, false).status == InklingLoopStatus.shape;
+    #assert inkling_rc10f_plan_draft(false, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, false).status == InklingLoopStatus.shape;
+
+    // 3. RC-10E confidence-guided branching tree construction & lossless verification.
+    // Candidates:
+    //   c0: root -> 100 (p=0.60)
+    //   c1: root -> 200 (p=0.35)
+    //   c2: root -> 100 (p=0.20, duplicate sibling under root -> deduplicated!)
+    //   c3: c0   -> 101 (p=0.80 -> cum=0.48)
+    //   c4: c1   -> 201 (p=0.90 -> cum=0.315)
+    //   c5: c3   -> 102 (p=0.90 -> cum=0.432)
+    //   c6: c5   -> 103 (p=0.90 -> cum=0.3888)
+    //   c7: c4   -> 202 (p=0.10 -> cum=0.0315, below min_cum_prob=0.10 -> pruned!)
+    cp_arr := [8] s32.[-1, -1, -1, 0, 1, 3, 5, 4];
+    ct_arr := [8] s32.[100, 200, 100, 101, 201, 102, 103, 202];
+    pr_arr := [8] f32.[0.60f32, 0.35f32, 0.20f32, 0.80f32, 0.90f32, 0.90f32, 0.90f32, 0.10f32];
+    ot: [32] s32; op: [32] s8; od: [32] u8; om: [32] u32; oc: [96] s8;
+    od[0] = 77;
+    tb := inkling_tree_build_confidence(50, cp_arr[..], ct_arr[..], pr_arr[..], 8, 16, 4, 0.10f32,
+                                        ot[..], op[..], od[..], om[..], oc[..]);
+    // Expected admission order by cum_prob:
+    //   node 0: 50 (root, d=0, mask=1, conv=[-1,-2,-3])
+    //   node 1: 100 (p=0, cp=0.60, d=1, mask=0b11, conv=[0,-1,-2])
+    //   node 2: 101 (p=1, cp=0.48, d=2, mask=0b111, conv=[1,0,-1])
+    //   node 3: 102 (p=2, cp=0.432, d=3, mask=0b1111, conv=[2,1,0])
+    //   node 4: 103 (p=3, cp=0.3888, d=4, mask=0b11111, conv=[3,2,1])
+    //   node 5: 200 (p=0, cp=0.35, d=1, mask=0b100001, conv=[0,-1,-2]) -> branch_nodes=1!
+    //   node 6: 201 (p=5, cp=0.315, d=2, mask=0b1100001, conv=[5,0,-1])
+    #assert tb.status == InklingLoopStatus.ok && tb.nb == 7 && tb.max_depth_built == 4 && tb.branch_nodes == 1;
+    #assert ot[0] == 50 && ot[1] == 100 && ot[2] == 101 && ot[3] == 102 && ot[4] == 103 && ot[5] == 200 && ot[6] == 201;
+    #assert cast(int) op[0] == -1 && cast(int) op[5] == 0 && cast(int) op[6] == 5;
+    #assert cast(int) od[4] == 4 && cast(int) od[5] == 1 && cast(int) od[6] == 2;
+    #assert om[0] == 1 && om[4] == 31 && om[5] == 33 && om[6] == 97;
+    #assert cast(int) oc[0] == -1 && cast(int) oc[1] == -2 && cast(int) oc[2] == -3;
+    #assert cast(int) oc[4 * 3] == 3 && cast(int) oc[4 * 3 + 1] == 2 && cast(int) oc[4 * 3 + 2] == 1;
+    #assert cast(int) oc[6 * 3] == 5 && cast(int) oc[6 * 3 + 1] == 0 && cast(int) oc[6 * 3 + 2] == -1;
+    #assert tb.expected_acc > 2.56f32 && tb.expected_acc < 2.57f32;
+
+    // Tie-break preserves earlier candidate index (kills cp > best_cp vs cp >= best_cp), cand_tok == 0 valid, n_cands == 0 -> max_depth_built == 0, n_cands == 64 valid, and max_depth=1 blocks depth 2.
+    tie_p := [2] s32.[-1, -1]; tie_t := [2] s32.[0, 22]; tie_pr := [2] f32.[0.5f32, 0.5f32];
+    tb_tie := inkling_tree_build_confidence(0, tie_p[..], tie_t[..], tie_pr[..], 2, 2, 1, 0.5f32, ot[..], op[..], od[..], om[..], oc[..]);
+    #assert tb_tie.status == InklingLoopStatus.ok && tb_tie.nb == 2 && cast(int) od[0] == 0 && ot[1] == 0 && tb_tie.branch_nodes == 0;
+    tb_emp := inkling_tree_build_confidence(0, tie_p[..], tie_t[..], tie_pr[..], 0, 2, 1, 0.5f32, ot[..], op[..], od[..], om[..], oc[..]);
+    #assert tb_emp.status == InklingLoopStatus.ok && tb_emp.nb == 1 && tb_emp.max_depth_built == 0;
+    c64_p: [64] s32; c64_t: [64] s32; c64_pr: [64] f32;
+    for i: 0..<64 { c64_p[i] = -1; c64_t[i] = cast(s32) i; c64_pr[i] = 0.01f32; }
+    #assert inkling_tree_build_confidence(0, c64_p[..], c64_t[..], c64_pr[..], 64, 2, 1, 0.5f32, ot[..], op[..], od[..], om[..], oc[..]).status == InklingLoopStatus.ok;
+    tb_d1 := inkling_tree_build_confidence(50, cp_arr[..], ct_arr[..], pr_arr[..], 8, 32, 1, 0.0f32, ot[..], op[..], od[..], om[..], oc[..]);
+    #assert tb_d1.status == InklingLoopStatus.ok && tb_d1.nb == 3 && tb_d1.max_depth_built == 1 && tb_d1.branch_nodes == 1;
+
+    // Re-build the 7-node tree and verify both primary path (no KV compact) and alt branch 0->5->6 (needs_kv_compact=true).
+    _ := inkling_tree_build_confidence(50, cp_arr[..], ct_arr[..], pr_arr[..], 8, 16, 4, 0.10f32,
+                                       ot[..], op[..], od[..], om[..], oc[..]);
+    vpath: [32] s32; vcomm: [32] s32;
+    vpath[0] = 99;
+    // Alt branch wins: target at 0 wants 200 (node 5), at 5 wants 201 (node 6), at 6 wants 999 (bonus).
+    targ_alt := [7] s32.[200, 101, 102, 103, 777, 201, 999];
+    vr_alt := inkling_tree_verify_lossless(7, ot[0..<7], op[0..<7], targ_alt[..], vpath[0..<7], vcomm[0..<7]);
+    #assert vr_alt.status == InklingLoopStatus.ok && vr_alt.accepted_draft == 2 && vr_alt.committed_count == 3;
+    #assert vr_alt.terminal_node == 6 && vr_alt.next_token == 999 && vr_alt.needs_kv_compact;
+    #assert vpath[0] == 0 && vpath[1] == 5 && vpath[2] == 6;
+    #assert vcomm[0] == 50 && vcomm[1] == 200 && vcomm[2] == 201;
+
+    // Zero token IDs valid at both root (index 0) and child (index 1) in tree_tokens and target_argmax!
+    zt_toks := [2] s32.[0, 0]; zt_par := [2] s8.[-1, 0]; zt_targ := [2] s32.[0, 0];
+    vr_zero := inkling_tree_verify_lossless(2, zt_toks[..], zt_par[..], zt_targ[..], vpath[0..<2], vcomm[0..<2]);
+    #assert vr_zero.status == InklingLoopStatus.ok && vr_zero.accepted_draft == 1 && vr_zero.next_token == 0;
+
+    // Primary chain wins all 4 steps: 0->1->2->3->4, bonus 888, needs_kv_compact == false!
+    targ_pri := [7] s32.[100, 101, 102, 103, 888, 201, 999];
+    vr_pri := inkling_tree_verify_lossless(7, ot[..], op[..], targ_pri[..], vpath[..], vcomm[..]);
+    #assert vr_pri.status == InklingLoopStatus.ok && vr_pri.accepted_draft == 4 && vr_pri.committed_count == 5;
+    #assert vr_pri.terminal_node == 4 && vr_pri.next_token == 888 && !vr_pri.needs_kv_compact;
+
+    // Full linear chain nb=4 accepting all 3 draft tokens (kills nb - 1 -> nb - 2) and nb=1 single-node verify.
+    vr_lin := inkling_tree_verify_lossless(4, ot[..], op[..], targ_pri[..], vpath[..], vcomm[..]);
+    #assert vr_lin.status == InklingLoopStatus.ok && vr_lin.accepted_draft == 3 && vr_lin.committed_count == 4 && vr_lin.next_token == 103 && !vr_lin.needs_kv_compact;
+    vr_one := inkling_tree_verify_lossless(1, ot[..], op[..], targ_pri[..], vpath[..], vcomm[..]);
+    #assert vr_one.status == InklingLoopStatus.ok && vr_one.accepted_draft == 0 && vr_one.committed_count == 1 && vr_one.next_token == 100 && !vr_one.needs_kv_compact;
+
+    // Tree build & verify error refusals.
+    #assert inkling_tree_build_confidence(-1, cp_arr[..], ct_arr[..], pr_arr[..], 0, 4, 2, 0.1f32, ot[..], op[..], od[..], om[..], oc[..]).status == InklingLoopStatus.shape;
+    #assert inkling_tree_build_confidence(0, cp_arr[..], ct_arr[..], pr_arr[..], -1, 4, 2, 0.1f32, ot[..], op[..], od[..], om[..], oc[..]).status == InklingLoopStatus.shape;
+    #assert inkling_tree_build_confidence(0, cp_arr[..], ct_arr[..], pr_arr[..], 65, 4, 2, 0.1f32, ot[..], op[..], od[..], om[..], oc[..]).status == InklingLoopStatus.shape;
+    #assert inkling_tree_build_confidence(0, cp_arr[..], ct_arr[..], pr_arr[..], 0, 1, 1, 0.1f32, ot[..], op[..], od[..], om[..], oc[..]).status == InklingLoopStatus.limit;
+    #assert inkling_tree_build_confidence(0, cp_arr[..], ct_arr[..], pr_arr[..], 0, 33, 1, 0.1f32, ot[..], op[..], od[..], om[..], oc[..]).status == InklingLoopStatus.limit;
+    #assert inkling_tree_build_confidence(0, cp_arr[..], ct_arr[..], pr_arr[..], 0, 4, 0, 0.1f32, ot[..], op[..], od[..], om[..], oc[..]).status == InklingLoopStatus.limit;
+    #assert inkling_tree_build_confidence(0, cp_arr[..], ct_arr[..], pr_arr[..], 0, 4, 32, 0.1f32, ot[..], op[..], od[..], om[..], oc[..]).status == InklingLoopStatus.limit;
+    #assert inkling_tree_build_confidence(0, cp_arr[..], ct_arr[..], pr_arr[..], 0, 32, 31, 1.0f32, ot[..], op[..], od[..], om[..], oc[..]).status == InklingLoopStatus.ok;
+    #assert inkling_tree_build_confidence(0, cp_arr[..], ct_arr[..], pr_arr[..], 0, 4, 2, -0.1f32, ot[..], op[..], od[..], om[..], oc[..]).status == InklingLoopStatus.shape;
+    #assert inkling_tree_build_confidence(0, cp_arr[..], ct_arr[..], pr_arr[..], 0, 4, 2, 1.1f32, ot[..], op[..], od[..], om[..], oc[..]).status == InklingLoopStatus.shape;
+    #assert inkling_tree_build_confidence(0, cp_arr[0..<1], ct_arr[..], pr_arr[..], 2, 4, 2, 0.1f32, ot[..], op[..], od[..], om[..], oc[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_tree_build_confidence(0, cp_arr[..], ct_arr[0..<1], pr_arr[..], 2, 4, 2, 0.1f32, ot[..], op[..], od[..], om[..], oc[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_tree_build_confidence(0, cp_arr[..], ct_arr[..], pr_arr[0..<1], 2, 4, 2, 0.1f32, ot[..], op[..], od[..], om[..], oc[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_tree_build_confidence(0, cp_arr[..], ct_arr[..], pr_arr[..], 0, 4, 2, 0.1f32, ot[0..<3], op[..], od[..], om[..], oc[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_tree_build_confidence(0, cp_arr[..], ct_arr[..], pr_arr[..], 0, 4, 2, 0.1f32, ot[..], op[0..<3], od[..], om[..], oc[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_tree_build_confidence(0, cp_arr[..], ct_arr[..], pr_arr[..], 0, 4, 2, 0.1f32, ot[..], op[..], od[0..<3], om[..], oc[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_tree_build_confidence(0, cp_arr[..], ct_arr[..], pr_arr[..], 0, 4, 2, 0.1f32, ot[..], op[..], od[..], om[0..<3], oc[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_tree_build_confidence(0, cp_arr[..], ct_arr[..], pr_arr[..], 0, 4, 2, 0.1f32, ot[..], op[..], od[..], om[..], oc[0..<11]).status == InklingLoopStatus.capacity;
+    bad_cp1 := [1] s32.[-2]; bad_cp2 := [1] s32.[0]; bad_ct := [1] s32.[-1]; bad_cpr := [1] f32.[1.2f32];
+    #assert inkling_tree_build_confidence(0, bad_cp1[..], ct_arr[..], pr_arr[..], 1, 4, 2, 0.1f32, ot[..], op[..], od[..], om[..], oc[..]).status == InklingLoopStatus.shape;
+    #assert inkling_tree_build_confidence(0, bad_cp2[..], ct_arr[..], pr_arr[..], 1, 4, 2, 0.1f32, ot[..], op[..], od[..], om[..], oc[..]).status == InklingLoopStatus.shape;
+    #assert inkling_tree_build_confidence(0, tie_p[..], bad_ct[..], pr_arr[..], 1, 4, 2, 0.1f32, ot[..], op[..], od[..], om[..], oc[..]).status == InklingLoopStatus.shape;
+    #assert inkling_tree_build_confidence(0, tie_p[..], ct_arr[..], bad_cpr[..], 1, 4, 2, 0.1f32, ot[..], op[..], od[..], om[..], oc[..]).status == InklingLoopStatus.shape;
+
+    #assert inkling_tree_verify_lossless(0, ot[..], op[..], targ_pri[..], vpath[..], vcomm[..]).status == InklingLoopStatus.limit;
+    #assert inkling_tree_verify_lossless(33, ot[..], op[..], targ_pri[..], vpath[..], vcomm[..]).status == InklingLoopStatus.limit;
+    #assert inkling_tree_verify_lossless(32, ot[..], op[..], ot[..], vpath[..], vcomm[..]).status != InklingLoopStatus.limit;
+    #assert inkling_tree_verify_lossless(4, ot[0..<3], op[..], targ_pri[..], vpath[..], vcomm[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_tree_verify_lossless(4, ot[..], op[0..<3], targ_pri[..], vpath[..], vcomm[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_tree_verify_lossless(4, ot[..], op[..], targ_pri[0..<3], vpath[..], vcomm[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_tree_verify_lossless(4, ot[..], op[..], targ_pri[..], vpath[0..<3], vcomm[..]).status == InklingLoopStatus.capacity;
+    #assert inkling_tree_verify_lossless(4, ot[..], op[..], targ_pri[..], vpath[..], vcomm[0..<3]).status == InklingLoopStatus.capacity;
+    bad_p0 := [2] s8.[0, 0]; bad_pneg := [2] s8.[-1, -1]; bad_pself := [2] s8.[-1, 1];
+    #assert inkling_tree_verify_lossless(2, ot[..], bad_p0[..], targ_pri[..], vpath[..], vcomm[..]).status == InklingLoopStatus.shape;
+    #assert inkling_tree_verify_lossless(2, ot[..], bad_pneg[..], targ_pri[..], vpath[..], vcomm[..]).status == InklingLoopStatus.shape;
+    #assert inkling_tree_verify_lossless(2, ot[..], bad_pself[..], targ_pri[..], vpath[..], vcomm[..]).status == InklingLoopStatus.shape;
+    dup_toks := [3] s32.[50, 100, 100]; dup_par := [3] s8.[-1, 0, 0];
+    #assert inkling_tree_verify_lossless(3, dup_toks[..], dup_par[..], targ_pri[..], vpath[..], vcomm[..]).status == InklingLoopStatus.shape;
+    neg_t0 := [2] s32.[-1, 10]; neg_t1 := [2] s32.[10, -1]; ok_p2 := [2] s8.[-1, 0];
+    #assert inkling_tree_verify_lossless(2, neg_t0[..], ok_p2[..], targ_pri[..], vpath[..], vcomm[..]).status == InklingLoopStatus.shape;
+    #assert inkling_tree_verify_lossless(2, neg_t1[..], ok_p2[..], targ_pri[..], vpath[..], vcomm[..]).status == InklingLoopStatus.shape;
+    #assert inkling_tree_verify_lossless(2, ot[..], ok_p2[..], neg_t0[..], vpath[..], vcomm[..]).status == InklingLoopStatus.shape;
+    #assert inkling_tree_verify_lossless(2, ot[..], ok_p2[..], neg_t1[..], vpath[..], vcomm[..]).status == InklingLoopStatus.shape;
+}
+
+#forall "RC-10E tree builder preserves topological masks, 4-tap conv ancestors, and exact greedy oracle trajectory" seed: 0..<32 {
+    cp: [12] s32; ct: [12] s32; pr: [12] f32;
+    for i: 0..<12 {
+        cp[i] = ifx i < 3 then -1 else cast(s32) ((i + seed) % i);
+        ct[i] = cast(s32) (10 + ((i * 7 + seed) % 9));
+        pr[i] = 0.25f32 + 0.05f32 * cast(f32) ((i + seed) % 14);
+    }
+    ot: [32] s32; op: [32] s8; od: [32] u8; om: [32] u32; oc: [96] s8;
+    max_n := 4 + (seed % 10);
+    b := inkling_tree_build_confidence(1, cp[..], ct[..], pr[..], 12, max_n, 8, 0.05f32,
+                                       ot[..], op[..], od[..], om[..], oc[..]);
+    #assert b.status == InklingLoopStatus.ok && b.nb >= 1 && b.nb <= max_n;
+    #assert cast(int) op[0] == -1 && cast(int) od[0] == 0 && om[0] == 1;
+    for t: 1..<b.nb {
+        pt := cast(int) op[t];
+        #assert pt >= 0 && pt < t;
+        #assert cast(int) od[t] == cast(int) od[pt] + 1;
+        #assert om[t] == (om[pt] | (cast(u32) 1 << cast(u32) t));
+        #assert cast(int) oc[t * 3] == pt;
+        #assert oc[t * 3 + 1] == oc[pt * 3];
+        #assert oc[t * 3 + 2] == oc[pt * 3 + 1];
+    }
+    // Synthesize an arbitrary greedy oracle mapping each depth/node to a deterministic token:
+    targ: [32] s32;
+    for t: 0..<b.nb {
+        // Pick an existing child half the time, else a novel token 999.
+        picked: s32 = 999;
+        if ((t + seed) % 2) == 0 {
+            for ch: (t + 1)..<b.nb {
+                if cast(int) op[ch] == t { picked = ot[ch]; }
+            }
+        }
+        targ[t] = picked;
+    }
+    vp: [32] s32; vc: [32] s32;
+    vr := inkling_tree_verify_lossless(b.nb, ot[..], op[..], targ[..], vp[..], vc[..]);
+    #assert vr.status == InklingLoopStatus.ok && vr.committed_count == vr.accepted_draft + 1;
+    #assert vp[0] == 0 && vc[0] == 1;
+    for k: 1..<vr.committed_count {
+        n_cur := cast(int) vp[k];
+        n_prev := cast(int) vp[k - 1];
+        #assert n_cur > n_prev && cast(int) op[n_cur] == n_prev;
+        #assert vc[k] == ot[n_cur] && ot[n_cur] == targ[n_prev];
+    }
+    #assert vr.terminal_node == cast(int) vp[vr.accepted_draft] && vr.next_token == targ[vr.terminal_node];
+}
+
+#forall "RC-10F ZDR mode never admits session or cross-tenant workspace N-grams and always requires slot wipe" seed: 0..<32 {
+    pl := seed % 5;
+    pm := (seed / 2) % 6;
+    gws := (seed % 7) + 1;
+    sl := (seed % 9) + 1;
+    r := inkling_rc10f_plan_draft(true, 32, 0, 0, pl, pm, 0, 0, gws, 6, sl, 6, (seed % 2) == 0);
+    #assert r.status == InklingLoopStatus.ok;
+    #assert !r.allow_session_ngram && !r.allow_global_workspace && r.require_slot_wipe;
+    #assert r.source != INKLING_DRAFT_SRC_SESSION && r.source != INKLING_DRAFT_SRC_WORKSPACE;
+}

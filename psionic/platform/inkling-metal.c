@@ -2,6 +2,7 @@
 #include "inkling-gguf.h"
 #include "metal-host.h"
 #include "json-schema.h"
+#include "inkling-workspace.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -258,6 +259,12 @@ enum {
     K_CTRL_UP_APPLY_GF_RM_3_NB16,
     K_MOE_PLAN_NB16,
     K_CONV_COMMIT_NB16,
+    K_POST_CONV_TREE_NB16,
+    K_MOE_POST_CONV_TREE_NB16,
+    K_TREE_CONV_COMMIT_NB16,
+    K_TREE_KV_COMPACT_LAYER,
+    K_DSPARK_FOLD_TOPK3_S1,
+    K_DSPARK_LOGITS_TOPK3_S2,
     K_COUNT
 };
 
@@ -491,6 +498,12 @@ static const char *const k_names[K_COUNT] = {
     "ink_ctrl_up_apply_gf_rm_3_nb16",
     "ink_moe_plan_nb16",
     "ink_conv_commit_nb16",
+    "ink_post_conv_tree_nb16",
+    "ink_moe_post_conv_tree_nb16",
+    "ink_tree_conv_commit_nb16",
+    "ink_tree_kv_compact_layer",
+    "ink_dspark_fold_topk3_s1",
+    "ink_dspark_logits_topk3_s2",
 };
 
 static const int64_t k_lanes[K_COUNT] = {
@@ -723,6 +736,12 @@ static const int64_t k_lanes[K_COUNT] = {
     128,    /* K_CTRL_UP_APPLY_GF_RM_3_NB16 */
     256,    /* K_MOE_PLAN_NB16 */
     INK_NT, /* K_CONV_COMMIT_NB16 */
+    256,    /* K_POST_CONV_TREE_NB16 */
+    256,    /* K_MOE_POST_CONV_TREE_NB16 */
+    INK_NT, /* K_TREE_CONV_COMMIT_NB16 */
+    256,    /* K_TREE_KV_COMPACT_LAYER */
+    256,    /* K_DSPARK_FOLD_TOPK3_S1 */
+    64,     /* K_DSPARK_LOGITS_TOPK3_S2 */
 };
 
 typedef struct {
@@ -841,11 +860,18 @@ typedef struct {
     PmBuffer rnn_latent;     /* [256] f32 */
     PmBuffer base_logits;    /* [7 * nv] f32 */
     PmBuffer delta_logits;   /* [nv] f32 */
-    PmBuffer s1_m;           /* [64] f32 */
-    PmBuffer s1_i;           /* [64] u32 */
+    PmBuffer s1_m;           /* [64 * 3] f32 */
+    PmBuffer s1_i;           /* [64 * 3] u32 */
     PmBuffer s1_s;           /* [64] f32 */
     PmBuffer draft_toks;     /* [8] u32 */
     PmBuffer draft_probs;    /* [8] f32 */
+    PmBuffer rnn_state_alt0; /* [256] f32 saved step-0 RNN state for alt branch */
+    PmBuffer draft_toks_alt; /* [8] u32 alt branch token chain */
+    PmBuffer tree_toks;      /* [8 * 3] u32 top-3 tokens per step + alt step */
+    PmBuffer tree_probs;     /* [8 * 3] f32 top-3 probs per step + alt step */
+    int      has_tree_cands;
+    int32_t  last_tree_toks[24];
+    float    last_tree_probs[24];
 
     int pos;
     int pending_pos0;
@@ -1015,12 +1041,25 @@ struct InkSession {
     int sess_hist_cap;
     int32_t spec_q[INK_SPEC_MAX_NB];      /* pre-verified draft tokens (indices 1..spec_tail-1) */
     int32_t spec_argmax[INK_SPEC_MAX_NB]; /* exact argmax for verified slots 0..spec_tail-1 */
+    int32_t spec_slot_map[INK_SPEC_MAX_NB]; /* maps spec_q index -> verified batch/tree slot */
     int spec_head;              /* next slot in spec_q to consume on ink_step */
     int spec_tail;              /* number of verified tokens in this batch (1..8) */
     int spec_active_idx;        /* -1 = normal logits_buf; 0..7 = index into spec_logits/hidden/argmax */
     int conv_pending_pos0;      /* starting pos0 of uncommitted conv_raw_log */
     int conv_pending_n;         /* number of consumed tokens (0..8) pending conv commit */
     int conv_pending_nb;        /* verified batch size nb of the pending spec round */
+    int conv_pending_tree;      /* 1 when conv_pending_path holds non-linear tree node indices */
+    int32_t conv_pending_path[32];
+    int dspark_pending_tree;
+    int32_t dspark_pending_path[32];
+    PmBuffer tree_desc_buf;     /* [64] u32 = 256 B InkTreeDesc */
+    PmBuffer tree_path_buf;     /* [32] s32 = 128 B accepted path */
+    PmBuffer dummy_u32;         /* [16] u32 zero buffer for inactive l_tree */
+    int tree_active;            /* 1 while dispatching ink_verify_batch in tree mode */
+    InkTreeDesc cur_tree;
+    uint64_t tree_rounds;
+    uint64_t tree_nodes_verified;
+    uint64_t tree_accepted;
     float pld_ema2;             /* EMA acceptance rate for n=2 bigram matches */
     float pld_ema3;             /* EMA acceptance rate for n=3 trigram matches */
     int spec_rounds;
@@ -1159,6 +1198,15 @@ struct InkSession {
     int32_t *ws_toks;
     int      ws_len;
     int      ws_cap;
+    int32_t *req_ws_toks;
+    int      req_ws_len;
+    int      req_ws_cap;
+    int32_t *eff_ws_toks;
+    int      eff_ws_len;
+    int      eff_ws_cap;
+    char     ws_root_dir[1024];
+    int64_t  workspace_index_bytes;
+    uint64_t zdr_ngram_wipes;
     uint64_t ngram_proposals;
     uint64_t ngram_drafted;
     char error[512];
@@ -1957,7 +2005,8 @@ static int dispatch_layer(InkSession *s, PmBatch *bp, int il, int ip, int *n_blo
              a_u16v(s->kv_v[il], 0, kv_cap * s->kv_row_u16),
              a_f32v(s->dummy_f32, 0, 64), a_f32v(s->dummy_f32, 0, 64),
              a_f32v(s->attn_scores, 0, split_elems),
-             a_f32v(s->attn_out, 0, n_q));
+             a_f32v(s->attn_out, 0, n_q),
+             a_u32v(s->dummy_u32, 0, 4));
         if (n_splits > 1) {
             pm_barrier(batch);
             CALL(s, batch, K_ATTN_GQA3_REDUCE_NB, n_head,
@@ -3839,6 +3888,11 @@ static void ink_dspark_close(InkSession *s) {
     pm_free(d->s1_s); d->s1_s = NULL;
     pm_free(d->draft_toks); d->draft_toks = NULL;
     pm_free(d->draft_probs); d->draft_probs = NULL;
+    pm_free(d->rnn_state_alt0); d->rnn_state_alt0 = NULL;
+    pm_free(d->draft_toks_alt); d->draft_toks_alt = NULL;
+    pm_free(d->tree_toks); d->tree_toks = NULL;
+    pm_free(d->tree_probs); d->tree_probs = NULL;
+    d->has_tree_cands = 0;
     pm_free(d->draft_q4s_buf); d->draft_q4s_buf = NULL;
     pm_free(d->mtp_buf); d->mtp_buf = NULL;
     if (d->map && d->map != MAP_FAILED) {
@@ -4002,11 +4056,15 @@ static void ink_dspark_open(InkSession *s, const char *gguf_path) {
         alloc_buf_unset(s, &d->rnn_latent, 256 * 4) ||
         alloc_buf_unset(s, &d->base_logits, (size_t)7 * (size_t)nv * 4) ||
         alloc_buf_unset(s, &d->delta_logits, (size_t)nv * 4) ||
-        alloc_buf_unset(s, &d->s1_m, 64 * 4) ||
-        alloc_buf_unset(s, &d->s1_i, 64 * 4) ||
+        alloc_buf_unset(s, &d->s1_m, 64 * 3 * 4) ||
+        alloc_buf_unset(s, &d->s1_i, 64 * 3 * 4) ||
         alloc_buf_unset(s, &d->s1_s, 64 * 4) ||
         alloc_buf(s, &d->draft_toks, 8 * 4) ||
-        alloc_buf(s, &d->draft_probs, 8 * 4)) {
+        alloc_buf(s, &d->draft_probs, 8 * 4) ||
+        alloc_buf(s, &d->rnn_state_alt0, 256 * 4) ||
+        alloc_buf(s, &d->draft_toks_alt, 8 * 4) ||
+        alloc_buf(s, &d->tree_toks, 24 * 4) ||
+        alloc_buf(s, &d->tree_probs, 24 * 4)) {
         ink_dspark_close(s); return;
     }
 
@@ -4244,9 +4302,26 @@ static int ink_dspark_flush_pending(InkSession *s, PmBatch batch) {
     int n_tok = d->pending_got;
     int stride_nb = d->pending_nb;
     int pos0 = d->pending_pos0;
+    int was_tree = s->dspark_pending_tree;
+    s->dspark_pending_tree = 0;
     d->pending_got = 0;
     d->pending_nb = 0;
     if (pos0 != d->pos) return 0;
+    if (was_tree && n_tok > 1) {
+        int64_t d_dim = 2304;
+        int64_t cp_items = (d_dim + INK_NT - 1) / INK_NT;
+        for (int t = 1; t < n_tok; t++) {
+            int win_t = s->dspark_pending_path[t];
+            if (win_t > t && win_t < stride_nb) {
+                for (int k = 0; k < 4; k++) {
+                    CALL(s, batch, K_COPY, cp_items, a_int(d_dim),
+                         a_f32v(d->taps, ((int64_t)k * stride_nb + win_t) * d_dim, d_dim),
+                         a_f32v(d->taps, ((int64_t)k * stride_nb + t) * d_dim, d_dim));
+                }
+                pm_barrier(batch);
+            }
+        }
+    }
     return ink_dspark_enqueue_absorb(s, batch, stride_nb, n_tok, pos0);
 }
 
@@ -4259,6 +4334,8 @@ static int ink_dspark_draft(InkSession *s, int32_t anchor, int count, int32_t *o
     int64_t nv = hp->n_vocab_unpadded > 0 ? hp->n_vocab_unpadded : hp->n_vocab;
 
     ((uint32_t *)pm_contents(d->draft_toks))[0] = (uint32_t)anchor;
+    ((uint32_t *)pm_contents(d->draft_toks_alt))[0] = (uint32_t)anchor;
+    d->has_tree_cands = 0;
 
     PmBatch batch = NULL;
     if (pm_begin_concurrent(&batch) != PM_OK) return 1;
@@ -4426,7 +4503,7 @@ static int ink_dspark_draft(InkSession *s, int32_t anchor, int count, int32_t *o
     }
     pm_barrier(batch);
 
-    /* 5. GPU-chained autoregressive MarkovHead: 32-TG markov_step + fused 0%-idle fold_logits_s1 (0 CPU syncs!) */
+    /* 5. GPU-chained autoregressive MarkovHead: 32-TG markov_step + Top-3 fold_topk3_s1 + alt depth-2 branch (0 CPU syncs!) */
     for (int step = 0; step < count; step++) {
         PmBuffer st_in = (step & 1) ? d->rnn_state2 : d->rnn_state;
         PmBuffer st_out = (step & 1) ? d->rnn_state : d->rnn_state2;
@@ -4439,16 +4516,46 @@ static int ink_dspark_draft(InkSession *s, int32_t anchor, int count, int32_t *o
              a_f32v(st_in, 0, 256), a_f32v(st_out, 0, 256),
              a_f32v(d->rnn_latent, 0, 256));
         pm_barrier(batch);
-        CALL(s, batch, K_DSPARK_FOLD_LOGITS_S1, 64, a_int(nv), a_int(step), a_f32(hp->logit_softcap),
+        if (step == 0 && count >= 2) {
+            CALL(s, batch, K_COPY, 1, a_int(256),
+                 a_f32v(st_out, 0, 256), a_f32v(d->rnn_state_alt0, 0, 256));
+        }
+        CALL(s, batch, K_DSPARK_FOLD_TOPK3_S1, 64, a_int(nv), a_int(step), a_f32(hp->logit_softcap),
              a_u32v(d->fold_w_qs, 0, nv * 32), a_u16v(d->fold_w_ds, 0, nv * 8),
              a_f32v(d->rnn_latent, 0, 256),
              a_f32v(d->base_logits, 0, (int64_t)count * nv),
              a_f32v(d->fold_b, 0, nv),
-             a_f32v(d->s1_m, 0, 64), a_u32v(d->s1_i, 0, 64), a_f32v(d->s1_s, 0, 64));
+             a_f32v(d->s1_m, 0, 64 * 3), a_u32v(d->s1_i, 0, 64 * 3), a_f32v(d->s1_s, 0, 64));
         pm_barrier(batch);
-        CALL(s, batch, K_DSPARK_LOGITS_S2, 1, a_int(step),
-             a_f32v(d->s1_m, 0, 64), a_u32v(d->s1_i, 0, 64), a_f32v(d->s1_s, 0, 64),
-             a_u32v(d->draft_toks, 0, 8), a_f32v(d->draft_probs, 0, 8));
+        CALL(s, batch, K_DSPARK_LOGITS_TOPK3_S2, 1, a_int(step), a_int(step), a_int(1),
+             a_f32v(d->s1_m, 0, 64 * 3), a_u32v(d->s1_i, 0, 64 * 3), a_f32v(d->s1_s, 0, 64),
+             a_u32v(d->draft_toks, 0, 8), a_f32v(d->draft_probs, 0, 8),
+             a_u32v(d->tree_toks, 0, 24), a_f32v(d->tree_probs, 0, 24),
+             a_u32v(d->draft_toks_alt, 0, 8));
+        pm_barrier(batch);
+    }
+    if (count >= 2) {
+        CALL(s, batch, K_DSPARK_MARKOV_STEP, 32, a_int(1),
+             a_u32v(d->draft_toks_alt, 0, 8),
+             a_mtp_u16(d, &d->mh_markov_w1),
+             a_u16v(d->rnn_w_step, 0, 768 * 512),
+             a_f32v(d->rnn_ctx, 0, (int64_t)count * 768),
+             a_mtp_u16(d, &d->mh_rnn_bias),
+             a_f32v(d->rnn_state_alt0, 0, 256), a_f32v(d->rnn_state2, 0, 256),
+             a_f32v(d->rnn_latent, 0, 256));
+        pm_barrier(batch);
+        CALL(s, batch, K_DSPARK_FOLD_TOPK3_S1, 64, a_int(nv), a_int(1), a_f32(hp->logit_softcap),
+             a_u32v(d->fold_w_qs, 0, nv * 32), a_u16v(d->fold_w_ds, 0, nv * 8),
+             a_f32v(d->rnn_latent, 0, 256),
+             a_f32v(d->base_logits, 0, (int64_t)count * nv),
+             a_f32v(d->fold_b, 0, nv),
+             a_f32v(d->s1_m, 0, 64 * 3), a_u32v(d->s1_i, 0, 64 * 3), a_f32v(d->s1_s, 0, 64));
+        pm_barrier(batch);
+        CALL(s, batch, K_DSPARK_LOGITS_TOPK3_S2, 1, a_int(1), a_int(7), a_int(0),
+             a_f32v(d->s1_m, 0, 64 * 3), a_u32v(d->s1_i, 0, 64 * 3), a_f32v(d->s1_s, 0, 64),
+             a_u32v(d->draft_toks_alt, 0, 8), a_f32v(d->draft_probs, 0, 8),
+             a_u32v(d->tree_toks, 0, 24), a_f32v(d->tree_probs, 0, 24),
+             a_u32v(d->draft_toks_alt, 0, 8));
         pm_barrier(batch);
     }
 
@@ -4464,10 +4571,17 @@ static int ink_dspark_draft(InkSession *s, int32_t anchor, int count, int32_t *o
 
     const uint32_t *dt = (const uint32_t *)pm_contents(d->draft_toks);
     const float *dp = (const float *)pm_contents(d->draft_probs);
+    const uint32_t *tt = (const uint32_t *)pm_contents(d->tree_toks);
+    const float *tp = (const float *)pm_contents(d->tree_probs);
     for (int i = 0; i < count; i++) {
         out_toks[i] = (int32_t)dt[i + 1];
         out_probs[i] = dp[i];
     }
+    for (int i = 0; i < 24; i++) {
+        d->last_tree_toks[i] = (int32_t)tt[i];
+        d->last_tree_probs[i] = tp[i];
+    }
+    d->has_tree_cands = 1;
     return 0;
 }
 
@@ -4819,7 +4933,10 @@ int ink_open_lora(const char *gguf_path, const char *metal_path, const char *lor
         alloc_buf(s, &s->spec_u_cnt, 4 * 4) ||
         alloc_buf_unset(s, &s->spec_logits, (size_t)INK_SPEC_MAX_NB * (size_t)hp->n_vocab * 4) ||
         alloc_buf_unset(s, &s->spec_hidden, (size_t)INK_SPEC_MAX_NB * d * 4) ||
-        alloc_buf(s, &s->spec_argmax_out, (size_t)INK_SPEC_MAX_NB * 4)) {
+        alloc_buf(s, &s->spec_argmax_out, (size_t)INK_SPEC_MAX_NB * 4) ||
+        alloc_buf(s, &s->tree_desc_buf, 256) ||
+        alloc_buf(s, &s->tree_path_buf, 32 * 4) ||
+        alloc_buf(s, &s->dummy_u32, 16 * 4)) {
         snprintf(err, err_bytes, "%s", s->error);
         ink_close(s); return 1;
     }
@@ -4996,6 +5113,10 @@ void ink_close(InkSession *s) {
         free(s->tok_hist);
         free(s->pred_toks);
         free(s->sess_hist);
+        if (s->req_ws_toks && s->req_ws_cap > 0) ink_secure_zero_mem(s->req_ws_toks, (size_t)s->req_ws_cap * sizeof(int32_t));
+        if (s->eff_ws_toks && s->eff_ws_cap > 0) ink_secure_zero_mem(s->eff_ws_toks, (size_t)s->eff_ws_cap * sizeof(int32_t));
+        free(s->req_ws_toks);
+        free(s->eff_ws_toks);
         for (int il = 0; il < INK_MAX_SLOTS; il++) {
             pm_free(s->kv_k[il]);
             pm_free(s->kv_v[il]);
@@ -5037,9 +5158,20 @@ void ink_close(InkSession *s) {
     if (s->ws_toks && s->ws_len > 0) {
         ink_secure_zero_mem(s->ws_toks, (size_t)s->ws_len * sizeof(int32_t));
     }
+    if (s->req_ws_toks && s->req_ws_cap > 0) {
+        ink_secure_zero_mem(s->req_ws_toks, (size_t)s->req_ws_cap * sizeof(int32_t));
+    }
+    if (s->eff_ws_toks && s->eff_ws_cap > 0) {
+        ink_secure_zero_mem(s->eff_ws_toks, (size_t)s->eff_ws_cap * sizeof(int32_t));
+    }
     free(s->ws_toks);
+    free(s->req_ws_toks);
+    free(s->eff_ws_toks);
     free(s->pred_toks);
     free(s->sess_hist);
+    pm_free(s->tree_desc_buf);
+    pm_free(s->tree_path_buf);
+    pm_free(s->dummy_u32);
     pm_free(s->verify_logits);
     pm_free(s->spec_hist);
     for (int i = 0; i < INK_MAX_SNAPS; i++) {
@@ -5104,12 +5236,44 @@ static int ink_enqueue_conv_commit(InkSession *s, PmBatch batch) {
     int64_t n_kv = hp->n_head_kv * hp->head_dim;
     int64_t d = hp->n_embd;
     int64_t total_ch = (int64_t)s->n_slots * (2 * n_kv + 2 * d);
-    CALL(s, batch, K_CONV_COMMIT_NB16, total_ch,
-         a_int(s->n_slots), a_int(n_kv), a_int(d),
-         a_int(s->conv_pending_pos0), a_int(s->conv_pending_n),
-         a_f32v(s->conv_all, 0, s->conv_all_elems),
-         a_f32v(s->conv_raw_log, 0, (int64_t)s->n_slots * s->raw_slot_stride));
-    pm_barrier(batch);
+    if (s->conv_pending_tree) {
+        int got = s->conv_pending_n;
+        int32_t *pp = (int32_t *)pm_contents(s->tree_path_buf);
+        int need_kv_compact = 0;
+        for (int k = 0; k < got; k++) {
+            pp[k] = s->conv_pending_path[k];
+            if (pp[k] != k) need_kv_compact = 1;
+        }
+        CALL(s, batch, K_TREE_CONV_COMMIT_NB16, total_ch,
+             a_int(s->n_slots), a_int(n_kv), a_int(d),
+             a_int(s->conv_pending_pos0), a_int(got),
+             a_f32v(s->conv_all, 0, s->conv_all_elems),
+             a_f32v(s->conv_raw_log, 0, (int64_t)s->n_slots * s->raw_slot_stride),
+             a_buf(s->tree_path_buf, 0, got));
+        if (need_kv_compact && got >= 2) {
+            int64_t kh_tgs = (hp->n_head_kv + 7) / 8;
+            if (kh_tgs < 1) kh_tgs = 1;
+            for (int il = 0; il < s->n_slots; il++) {
+                int ip = (il < hp->n_phys) ? il : (int)(hp->loop_start + (il - hp->n_phys) % (hp->loop_end - hp->loop_start));
+                int64_t kv_cap = s->kv_cap[il];
+                CALL(s, batch, K_TREE_KV_COMPACT_LAYER, kh_tgs,
+                     a_int(s->conv_pending_pos0), a_int(got), a_int(kv_cap),
+                     a_int(hp->is_swa[ip] ? 1 : 0), a_int(hp->n_head_kv), a_int(s->kv_q8 ? 1 : 0),
+                     a_u16v(s->kv_k[il], 0, kv_cap * s->kv_row_u16),
+                     a_u16v(s->kv_v[il], 0, kv_cap * s->kv_row_u16),
+                     a_buf(s->tree_path_buf, 0, got));
+            }
+        }
+        pm_barrier(batch);
+        s->conv_pending_tree = 0;
+    } else {
+        CALL(s, batch, K_CONV_COMMIT_NB16, total_ch,
+             a_int(s->n_slots), a_int(n_kv), a_int(d),
+             a_int(s->conv_pending_pos0), a_int(s->conv_pending_n),
+             a_f32v(s->conv_all, 0, s->conv_all_elems),
+             a_f32v(s->conv_raw_log, 0, (int64_t)s->n_slots * s->raw_slot_stride));
+        pm_barrier(batch);
+    }
     s->conv_pending_n = 0;
     s->conv_pending_nb = 0;
     return 0;
@@ -5135,22 +5299,50 @@ static void ink_flush_spec(InkSession *s) {
     s->spec_active_idx = -1;
 }
 
+static void ink_rebuild_eff_ws_metal(InkSession *s) {
+    if (!s) return;
+    int g_len = (!s->zdr_mode && s->ws_toks && s->ws_len > 0) ? s->ws_len : 0;
+    int r_len = (s->req_ws_toks && s->req_ws_len > 0) ? s->req_ws_len : 0;
+    int need = g_len + (g_len > 0 && r_len > 0 ? 1 : 0) + r_len;
+    if (need <= 0) {
+        s->eff_ws_len = 0;
+        return;
+    }
+    if (need > s->eff_ws_cap) {
+        int32_t *nb = (int32_t *)realloc(s->eff_ws_toks, (size_t)need * sizeof(int32_t));
+        if (!nb) { s->eff_ws_len = 0; return; }
+        s->eff_ws_toks = nb;
+        s->eff_ws_cap = need;
+    }
+    int off = 0;
+    if (g_len > 0) {
+        memcpy(s->eff_ws_toks, s->ws_toks, (size_t)g_len * sizeof(int32_t));
+        off += g_len;
+    }
+    if (g_len > 0 && r_len > 0) s->eff_ws_toks[off++] = -1;
+    if (r_len > 0) {
+        memcpy(s->eff_ws_toks + off, s->req_ws_toks, (size_t)r_len * sizeof(int32_t));
+        off += r_len;
+    }
+    s->eff_ws_len = off;
+}
+
 static void ink_ngram_rebuild_metal(InkSession *s) {
     if (!s || !s->ngram_keys || !s->ngram_refs) return;
+    ink_rebuild_eff_ws_metal(s);
     memset(s->ngram_keys, 0, INK_NGRAM_TOTAL * sizeof(uint64_t));
     memset(s->ngram_refs, 0, INK_NGRAM_TOTAL * sizeof(uint32_t));
     s->ngram_indexed_len = 0;
-    if (!s->zdr_mode && s->ws_toks && s->ws_len >= 4) {
-        coax_rv_s32 ws_rv  = { .data = s->ws_toks, .count = s->ws_len };
+    if (s->eff_ws_toks && s->eff_ws_len >= 4) {
+        coax_rv_s32 ws_rv  = { .data = s->eff_ws_toks, .count = s->eff_ws_len };
         coax_rv_s32 emp_rv = { .data = s->tok_hist, .count = s->tok_hist ? s->tok_hist_len : 0 };
         coax_v_u64  k_v    = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
         coax_v_u32  r_v    = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
-        (void)q4_ngram_index_span(ws_rv, emp_rv, 0, s->ws_len, 1, k_v, r_v, INK_NGRAM_CAP);
+        (void)q4_ngram_index_span(ws_rv, emp_rv, 0, s->eff_ws_len, 1, k_v, r_v, INK_NGRAM_CAP);
     }
     if (s->tok_hist && s->tok_hist_len >= 4) {
         coax_rv_s32 ctx_rv = { .data = s->tok_hist, .count = s->tok_hist_len };
-        coax_rv_s32 ws_rv  = { .data = (!s->zdr_mode && s->ws_toks) ? s->ws_toks : NULL,
-                               .count = (!s->zdr_mode && s->ws_toks) ? s->ws_len : 0 };
+        coax_rv_s32 ws_rv  = { .data = s->eff_ws_toks, .count = s->eff_ws_len };
         coax_v_u64  k_v    = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
         coax_v_u32  r_v    = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
         (void)q4_ngram_index_span(ctx_rv, ws_rv, 0, s->tok_hist_len, 0, k_v, r_v, INK_NGRAM_CAP);
@@ -5168,8 +5360,7 @@ static void ink_ngram_sync_to_metal(InkSession *s, int target_len) {
     if (target_len <= s->ngram_indexed_len || target_len < 4) return;
     int start = (s->ngram_indexed_len >= 2) ? (s->ngram_indexed_len - 1) : 0;
     coax_rv_s32 ctx_rv = { .data = s->tok_hist, .count = target_len };
-    coax_rv_s32 ws_rv  = { .data = (!s->zdr_mode && s->ws_toks) ? s->ws_toks : NULL,
-                           .count = (!s->zdr_mode && s->ws_toks) ? s->ws_len : 0 };
+    coax_rv_s32 ws_rv  = { .data = s->eff_ws_toks, .count = s->eff_ws_len };
     coax_v_u64  k_v    = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
     coax_v_u32  r_v    = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
     (void)q4_ngram_index_span(ctx_rv, ws_rv, start, target_len, 0, k_v, r_v, INK_NGRAM_CAP);
@@ -5185,6 +5376,9 @@ void ink_reset(InkSession *s) {
     s->live_salt_id = s->cur_salt_id;
     s->conv_pending_n = 0;
     s->conv_pending_nb = 0;
+    s->conv_pending_tree = 0;
+    s->dspark_pending_tree = 0;
+    s->tree_active = 0;
     s->spec_head = 0;
     s->spec_tail = 0;
     s->spec_active_idx = -1;
@@ -6000,6 +6194,8 @@ int ink_l3_commit_session(InkSession *s, PsionicL3Store *store,
         s->dspark.pending_got = 0;
         s->dspark.pending_nb = 0;
     }
+    s->spec_head = 0;
+    s->spec_tail = 0;
 
     const InkHParams *hp = &s->gguf.hp;
     const int n_blocks   = n_tokens / PSIONIC_L3_BLOCK_TOKENS;
@@ -6145,6 +6341,8 @@ void ink_prefix_save(InkSession *s, const int32_t *tokens, int n_tokens, int sav
         s->dspark.pending_got = 0;
         s->dspark.pending_nb = 0;
     }
+    s->spec_head = 0;
+    s->spec_tail = 0;
     const InkHParams *hp = &s->gguf.hp;
     size_t conv_elems = (size_t)s->conv_all_elems;
     int is_pinned = (save_logits == 2);
@@ -8271,7 +8469,8 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
          a_u16v(s->kv_k[il], 0, kv_cap * s->kv_row_u16), a_u16v(s->kv_v[il], 0, kv_cap * s->kv_row_u16),
          a_raw_k(s, il), a_raw_v(s, il),
          a_f32v(s->attn_scores, 0, split_elems),
-         a_f32v(s->attn_out, 0, nb * n_q));
+         a_f32v(s->attn_out, 0, nb * n_q),
+         s->tree_active ? a_u32v(s->tree_desc_buf, 0, 64) : a_u32v(s->dummy_u32, 0, 4));
     if (n_splits > 1) {
         pm_barrier(batch);
         CALL(s, batch, K_ATTN_GQA3_REDUCE_NB, nb * n_head,
@@ -8285,14 +8484,14 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
     /* Wave 6: Attn output proj (Lossless Q8S, MMA32 Q4S, or Lossless Q8_0 MMA32) + post-conv + raw_log + residual! */
     int ablate_attn_ip = (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_ATTN));
     int ablate_moe_ip  = (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_MOE));
-    if (ablate_attn_ip) {
+    if (ablate_attn_ip || s->tree_active) {
         if (s->fast_buf && s->fast_is_q8s && FL->attn_output_s.qs.off >= 0) {
             CALL(s, batch, K_DV_Q8S_NB, (d + 7) / 8, a_int(d), a_int(n_q), a_int(nb),
                  a_int(0), a_int(0), a_int(0), a_f32(0.0f),
                  a_fast_u32(s, &FL->attn_output_s.qs), a_fast_u16(s, &FL->attn_output_s.ds),
                  a_f32v(s->attn_out, 0, nb * n_q), a_f32v(s->o_raw, 0, bd));
         } else if (FL->attn_output_s.qs.off >= 0) {
-            CALL(s, batch, K_DV_Q4S_MMA32_NB16, (d + 31) / 32, a_int(d), a_int(n_q), a_int(nb),
+            CALL(s, batch, use_mma ? K_DV_Q4S_MMA32_NB16 : K_DV_Q4S_NB, use_mma ? ((d + 31) / 32) : ((d + 7) / 8), a_int(d), a_int(n_q), a_int(nb),
                  a_int(0), a_int(0), a_int(0), a_f32(0.0f),
                  a_fast_u32(s, &FL->attn_output_s.qs), a_fast_u16(s, &FL->attn_output_s.ds),
                  a_f32v(s->attn_out, 0, nb * n_q), a_f32v(s->o_raw, 0, bd));
@@ -8303,10 +8502,19 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
                  a_f32v(s->attn_out, 0, nb * n_q), a_f32v(s->o_raw, 0, bd));
         }
         pm_barrier(batch);
-        CALL(s, batch, K_POST_CONV_ABLATE_RES_NB, 1, a_int(d), a_int(nb), a_int(is_blk ? 0 : 1), a_int(0),
-             a_f32v(s->o_raw, 0, bd), a_int((int64_t)(1 + ip) * d), a_ablate_dirs(s),
-             a_tensor_f32(s, &L->attn_post_conv), a_conv_ao(s, il),
-             a_f32v(s->cur, 0, bd), a_raw_ao(s, il), a_f32v(s->cur, 0, bd));
+        if (s->tree_active) {
+            CALL(s, batch, K_POST_CONV_TREE_NB16, 1, a_int(d), a_int(nb), a_int(is_blk ? 0 : 1),
+                 a_int(ablate_attn_ip ? 1 : 0), a_int((int64_t)(1 + ip) * d),
+                 a_f32v(s->o_raw, 0, bd), a_ablate_dirs(s),
+                 a_tensor_f32(s, &L->attn_post_conv), a_conv_ao(s, il),
+                 a_f32v(s->cur, 0, bd), a_raw_ao(s, il), a_f32v(s->cur, 0, bd),
+                 a_u32v(s->tree_desc_buf, 0, 64));
+        } else {
+            CALL(s, batch, K_POST_CONV_ABLATE_RES_NB, 1, a_int(d), a_int(nb), a_int(is_blk ? 0 : 1), a_int(0),
+                 a_f32v(s->o_raw, 0, bd), a_int((int64_t)(1 + ip) * d), a_ablate_dirs(s),
+                 a_tensor_f32(s, &L->attn_post_conv), a_conv_ao(s, il),
+                 a_f32v(s->cur, 0, bd), a_raw_ao(s, il), a_f32v(s->cur, 0, bd));
+        }
     } else if (s->fast_buf && s->fast_is_q8s && FL->attn_output_s.qs.off >= 0) {
         CALL(s, batch, K_DV_Q8S_CONV_NB, (d + 7) / 8, a_int(d), a_int(n_q), a_int(nb), a_int(is_blk ? 0 : 1),
              a_fast_u32(s, &FL->attn_output_s.qs), a_fast_u16(s, &FL->attn_output_s.ds),
@@ -8502,7 +8710,7 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
 
     /* Wave 10: 2-pass parallel-expert MoE Down (4.05x faster, 354+ GB/s, 100% bit-exact!) + L2 reduce/conv/residual! */
     int64_t dn_gpe = (d + 15) / 16;
-    if (ablate_moe_ip) {
+    if (ablate_moe_ip || s->tree_active) {
         if (FL->moe_dn_q4s.qs.off >= 0 && !s->fast_is_q8s) {
             PmArg da[] = {
                 a_int(d), a_int(n_ff), a_int(nb), a_int(hp->n_expert_used),
@@ -8550,12 +8758,23 @@ static int dispatch_layer_nb(InkSession *s, PmBatch *bp, int il, int ip, int *n_
                  a_f32v(s->moe_slot_out, 0, nb * hp->n_expert_used * d));
         }
         pm_barrier(batch);
-        CALL(s, batch, K_MOE_SUM_ABLATE_CONV_NB, 1, a_int(d), a_int(nb), a_int(n_used), a_int(0),
-             a_f32v(s->moe_slot_out, 0, nb * n_used * d),
-             a_f32v(layer_moe_wts, 0, nb * n_used),
-             a_int((int64_t)(1 + ip) * d), a_ablate_dirs(s),
-             a_tensor_f32(s, &L->ffn_post_conv), a_conv_fo(s, il),
-             a_f32v(s->cur, 0, bd), a_raw_fo(s, il), a_f32v(s->cur, 0, bd));
+        if (s->tree_active) {
+            CALL(s, batch, K_MOE_POST_CONV_TREE_NB16, 1, a_int(d), a_int(nb), a_int(n_used),
+                 a_int(ablate_moe_ip ? 1 : 0), a_int((int64_t)(1 + ip) * d),
+                 a_f32v(s->moe_slot_out, 0, nb * n_used * d),
+                 a_f32v(layer_moe_wts, 0, nb * n_used),
+                 a_ablate_dirs(s),
+                 a_tensor_f32(s, &L->ffn_post_conv), a_conv_fo(s, il),
+                 a_f32v(s->cur, 0, bd), a_raw_fo(s, il), a_f32v(s->cur, 0, bd),
+                 a_u32v(s->tree_desc_buf, 0, 64));
+        } else {
+            CALL(s, batch, K_MOE_SUM_ABLATE_CONV_NB, 1, a_int(d), a_int(nb), a_int(n_used), a_int(0),
+                 a_f32v(s->moe_slot_out, 0, nb * n_used * d),
+                 a_f32v(layer_moe_wts, 0, nb * n_used),
+                 a_int((int64_t)(1 + ip) * d), a_ablate_dirs(s),
+                 a_tensor_f32(s, &L->ffn_post_conv), a_conv_fo(s, il),
+                 a_f32v(s->cur, 0, bd), a_raw_fo(s, il), a_f32v(s->cur, 0, bd));
+        }
     } else if (FL->moe_dn_q4s.qs.off >= 0 && !s->fast_is_q8s) {
         PmArg da[] = {
             a_int(d), a_int(n_ff), a_int(nb), a_int(hp->n_expert_used),
@@ -8687,7 +8906,8 @@ static int ink_verify_batch(InkSession *s, const int32_t *tokens, int nb) {
     float *taus = (float *)pm_contents(s->tau_buf);
     for (int t = 0; t < nb; t++) {
         tids[t] = (uint32_t)tokens[t];
-        float ratio = (float)(s->pos + t + 1) / (float)hp->log_scale_floor;
+        int pos_off = s->tree_active ? (int)s->cur_tree.depth[t] : t;
+        float ratio = (float)(s->pos + pos_off + 1) / (float)hp->log_scale_floor;
         if (ratio < 1.0f) ratio = 1.0f;
         taus[t] = 1.0f + hp->log_scale_alpha * logf(ratio);
     }
@@ -8988,6 +9208,17 @@ int ink_open_slot(InkSession *primary, int slot_max_ctx,
     sl->ngram_indexed_len = 0;
     sl->ws_toks = NULL;
     sl->ws_len = sl->ws_cap = 0;
+    sl->req_ws_toks = NULL;
+    sl->req_ws_len = sl->req_ws_cap = 0;
+    sl->eff_ws_toks = NULL;
+    sl->eff_ws_len = sl->eff_ws_cap = 0;
+    sl->ws_root_dir[0] = '\0';
+    sl->workspace_index_bytes = 0;
+    sl->zdr_ngram_wipes = 0;
+    sl->tree_desc_buf = NULL;
+    sl->tree_path_buf = NULL;
+    sl->dummy_u32 = primary->dummy_u32;
+    sl->tree_active = 0;
     memset(sl->kv_k, 0, sizeof(sl->kv_k));
     memset(sl->kv_v, 0, sizeof(sl->kv_v));
     sl->conv_all = NULL;
@@ -9639,7 +9870,7 @@ void ink_set_prediction(InkSession *s, const int32_t *tokens, int n_tokens) {
 }
 
 static void ink_sess_hist_push(InkSession *s, int32_t tok) {
-    if (!s || tok < 0) return;
+    if (!s || tok < 0 || s->zdr_mode) return;
     if (!s->sess_hist) {
         s->sess_hist_cap = 16384;
         s->sess_hist = (int32_t *)malloc((size_t)s->sess_hist_cap * sizeof(int32_t));
@@ -9680,8 +9911,7 @@ static int ink_pld_has_bigram(InkSession *s) {
     if (s->ngram_keys && s->ngram_refs) {
         ink_ngram_sync_to_metal(s, s->pos);
         coax_rv_s32 ctx_rv = { .data = s->tok_hist, .count = s->pos };
-        coax_rv_s32 ws_rv  = { .data = (!s->zdr_mode && s->ws_toks) ? s->ws_toks : NULL,
-                               .count = (!s->zdr_mode && s->ws_toks) ? s->ws_len : 0 };
+        coax_rv_s32 ws_rv  = { .data = s->eff_ws_toks, .count = s->eff_ws_len };
         coax_rv_u64 k_rv   = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
         coax_rv_u32 r_rv   = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
         int32_t cand[4] = {0};
@@ -9702,21 +9932,26 @@ static int ink_pld_draft(InkSession *s, int32_t cur_tok, int32_t *out_draft, int
     if (max_m > INK_SPEC_MAX_NB - 1) max_m = INK_SPEC_MAX_NB - 1;
     if (max_m < 1) return 0;
 
-    /* 1. Explicit target-file prediction buffer (Cursor Instant Apply / OpenAI Predicted Outputs) */
-    if (s->pred_toks && s->pred_len >= 4) {
-        int found = -1;
-        int pn = pld_search_buf(h, len, cur_tok, s->pred_toks, s->pred_len, 3, 10, &found);
-        if (pn >= 3 && found >= 0 && found < s->pred_len) {
-            int m = (pn >= 6) ? 31 : (pn == 5) ? 20 : (pn == 4) ? 12 : 6;
-            if (m > max_m) m = max_m;
-            if (m > s->pred_len - found) m = s->pred_len - found;
-            for (int k = 0; k < m; k++) {
-                int32_t tk = s->pred_toks[found + k];
-                if (tk < 0 || tk >= s->gguf.hp.n_vocab) { m = k; break; }
-                out_draft[k] = tk;
-            }
-            if (m > 0) { *out_match_n = pn; return m; }
+    /* 1. Explicit target-file prediction buffer (Cursor Instant Apply / OpenAI Predicted Outputs, #authority RC-10F) */
+    int pred_found = -1;
+    int pred_n = (s->pred_toks && s->pred_len >= 4)
+        ? pld_search_buf(h, len, cur_tok, s->pred_toks, s->pred_len, 3, 10, &pred_found) : 0;
+    if (pred_n >= 3 && pred_found >= 0 && pred_found < s->pred_len) {
+        int rem_pred = s->pred_len - pred_found;
+        coax_t_InklingRc10fDraftPlan plan = inkling_rc10f_plan_draft(
+            s->zdr_mode ? 1 : 0, (int64_t)(max_m + 1), rem_pred, pred_n,
+            len, 0, s->req_ws_len, 0, s->ws_len, 0, s->sess_hist_len, 0, s->dspark.ready ? 1 : 0);
+        if (plan.status != COAX_InklingLoopStatus_ok || plan.draft_count <= 0) return 0;
+        int m = (pred_n >= 6) ? 31 : (pred_n == 5) ? 20 : (pred_n == 4) ? 12 : 6;
+        if (m > (int)plan.draft_count) m = (int)plan.draft_count;
+        if (m > max_m) m = max_m;
+        if (m > s->pred_len - pred_found) m = s->pred_len - pred_found;
+        for (int k = 0; k < m; k++) {
+            int32_t tk = s->pred_toks[pred_found + k];
+            if (tk < 0 || tk >= s->gguf.hp.n_vocab) { m = k; break; }
+            out_draft[k] = tk;
         }
+        if (m > 0) { *out_match_n = pred_n; return m; }
     }
 
     /* 2. #authority 0.010 us 3-tier rolling-hash Prompt + Workspace AST N-gram proposal (k = 8, 5, 3), chained up to m <= 31. */
@@ -9724,8 +9959,7 @@ static int ink_pld_draft(InkSession *s, int32_t cur_tok, int32_t *out_draft, int
         ink_ngram_sync_to_metal(s, s->pos);
         s->tok_hist[s->pos] = cur_tok;
         coax_rv_s32 ctx_rv = { .data = s->tok_hist, .count = len };
-        coax_rv_s32 ws_rv  = { .data = (!s->zdr_mode && s->ws_toks) ? s->ws_toks : NULL,
-                               .count = (!s->zdr_mode && s->ws_toks) ? s->ws_len : 0 };
+        coax_rv_s32 ws_rv  = { .data = s->eff_ws_toks, .count = s->eff_ws_len };
         coax_rv_u64 k_rv   = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
         coax_rv_u32 r_rv   = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
         int32_t cand[16] = {0};
@@ -9979,11 +10213,11 @@ void ink_zero_slot_kv_and_act(InkSession *s) {
         if (s->spec_logits)  (void)pm_zero_buffer(s->spec_logits, 0, 0);
         if (s->spec_hidden)  (void)pm_zero_buffer(s->spec_hidden, 0, 0);
     }
-    /* 4. Volatile wipe host token buffers and snapshots */
+    /* 4. Volatile wipe host token buffers, per-request speculation context, and snapshots */
     if (s->live_tokens && s->max_ctx > 0)     ink_secure_zero_mem(s->live_tokens, (size_t)s->max_ctx * sizeof(int32_t));
     if (s->tok_hist && s->max_ctx > 0)        ink_secure_zero_mem(s->tok_hist, (size_t)s->max_ctx * sizeof(int32_t));
-    if (s->pred_toks && s->pred_cap > 0)      ink_secure_zero_mem(s->pred_toks, (size_t)s->pred_cap * sizeof(int32_t));
     if (s->sess_hist && s->sess_hist_cap > 0) ink_secure_zero_mem(s->sess_hist, (size_t)s->sess_hist_cap * sizeof(int32_t));
+    ink_clear_request_spec_context(s);
     for (int i = 0; i < INK_MAX_SNAPS; i++) ink_zeroize_snap_slot(s, i);
     ink_reset(s);
 }
@@ -10184,10 +10418,11 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
         s->total_steps++;
         s->conv_pending_n++;
         if (s->dspark.ready && s->dspark.pending_got > 0) s->dspark.pending_got++;
-        s->spec_active_idx = idx;
+        int act_slot = s->spec_slot_map[idx];
+        s->spec_active_idx = act_slot;
         s->hidden_is_prefill = 0;
         s->argmax_valid = 1;
-        s->prev_argmax = s->spec_argmax[idx];
+        s->prev_argmax = s->spec_argmax[act_slot];
         s->has_prev_argmax = 1;
         if (!s->sampled_mode) s->greedy_streak++;
         if (s->spec_head == s->spec_tail && s->spec_round_open) ink_finish_spec_round(s);
@@ -10295,8 +10530,7 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
                     ink_ngram_sync_to_metal(s, s->pos);
                     s->tok_hist[s->pos] = token_id;
                     for (int k = 0; k < dm_pre; k++) s->tok_hist[s->pos + 1 + k] = ds_toks[k];
-                    coax_rv_s32 ws_rv  = { .data = (!s->zdr_mode && s->ws_toks) ? s->ws_toks : NULL,
-                                           .count = (!s->zdr_mode && s->ws_toks) ? s->ws_len : 0 };
+                    coax_rv_s32 ws_rv  = { .data = s->eff_ws_toks, .count = s->eff_ws_len };
                     coax_rv_u64 k_rv   = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
                     coax_rv_u32 r_rv   = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
                     for (int shop = 0; shop < 3 && dm_pre + suf_len < max_v_draft && suf_len < 24 &&
@@ -10344,6 +10578,169 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
             s->dspark.req_rounds++;
             ink_record_spec_outcome(s, 1, 0, 0, 0, 0.0f, s->dspark.last_draft_ms + t_base, s->pos);
             if (ng_len < 2) m = 0;
+        }
+
+        /* RC-10E (psionic#1261): Confidence-guided branching tree verification when DSpark Top-3 emits alternative branches! */
+        if (used_dspark && !s->sampled_mode && suf_len == 0 && s->dspark.has_tree_cands &&
+            m >= 1 && max_v_draft >= 2 && getenv("INK_NO_TREE_SPEC") == NULL) {
+            int32_t c_par[32];
+            int32_t c_tok[32];
+            float   c_prb[32];
+            int     nc = 0;
+            int     spine_idx[8];
+            spine_idx[0] = -1;
+            for (int step = 0; step < ds_len && nc + 3 <= 32; step++) {
+                int par_cand = (step == 0) ? -1 : spine_idx[step - 1];
+                if (step > 0 && par_cand < 0) break;
+                spine_idx[step] = -1;
+                for (int r = 0; r < 3; r++) {
+                    int32_t tk = s->dspark.last_tree_toks[step * 3 + r];
+                    float   pr = s->dspark.last_tree_probs[step * 3 + r];
+                    if (tk < 0 || tk >= hp->n_vocab || pr < 0.04f) continue;
+                    if (r == 0) spine_idx[step] = nc;
+                    c_par[nc] = par_cand;
+                    c_tok[nc] = tk;
+                    c_prb[nc] = pr;
+                    nc++;
+                }
+            }
+            /* Attach depth-2 alt children under step-0's 2nd-best token (slot 7 in last_tree_toks) */
+            int alt0_cand = -1;
+            for (int ci = 0; ci < nc; ci++) {
+                if (c_par[ci] == -1 && ci != spine_idx[0]) { alt0_cand = ci; break; }
+            }
+            if (alt0_cand >= 0 && ds_len >= 2) {
+                for (int r = 0; r < 3 && nc < 32; r++) {
+                    int32_t tk = s->dspark.last_tree_toks[7 * 3 + r];
+                    float   pr = s->dspark.last_tree_probs[7 * 3 + r];
+                    if (tk < 0 || tk >= hp->n_vocab || pr < 0.08f) continue;
+                    c_par[nc] = alt0_cand;
+                    c_tok[nc] = tk;
+                    c_prb[nc] = pr;
+                    nc++;
+                }
+            }
+            int32_t t_toks[32] = {0};
+            int8_t  t_par[32]  = {0};
+            uint8_t t_dep[32]  = {0};
+            uint32_t t_msk[32] = {0};
+            int8_t  t_anc[96]  = {0};
+            coax_rv_s32 cp_rv = { .data = c_par, .count = nc };
+            coax_rv_s32 ct_rv = { .data = c_tok, .count = nc };
+            coax_rv_f32 cb_rv = { .data = c_prb, .count = nc };
+            coax_v_s32  ot_v  = { .data = t_toks, .count = 32 };
+            coax_v_s8   op_v  = { .data = t_par,  .count = 32 };
+            coax_v_u8   od_v  = { .data = t_dep,  .count = 32 };
+            coax_v_u32  om_v  = { .data = t_msk,  .count = 32 };
+            coax_v_s8   oa_v  = { .data = t_anc,  .count = 96 };
+            int max_tnodes = 1 + max_v_draft;
+            int max_tdepth = s->max_ctx - s->pos - 1;
+            if (max_tdepth > 7) max_tdepth = 7;
+            coax_t_InklingTreeBuildResult tb = inkling_tree_build_confidence(
+                token_id, cp_rv, ct_rv, cb_rv, nc, max_tnodes, max_tdepth, min_cum,
+                ot_v, op_v, od_v, om_v, oa_v);
+            int has_branch = 0;
+            if (tb.status == COAX_InklingLoopStatus_ok && tb.nb >= 3) {
+                for (int ti = 1; ti < (int)tb.nb; ti++) {
+                    if (t_par[ti] != ti - 1) { has_branch = 1; break; }
+                }
+            }
+            if (has_branch && tb.expected_acc >= min_eacc) {
+                ink_discard_prep(s);
+                int tnb = (int)tb.nb;
+                int pos0 = s->pos;
+                ink_tree_desc_pack_coax(&s->cur_tree, tnb, t_par, t_dep, t_msk, t_anc);
+                memcpy(pm_contents(s->tree_desc_buf), &s->cur_tree, sizeof(InkTreeDesc));
+                s->tree_active = 1;
+                int vrc = ink_verify_batch(s, t_toks, tnb);
+                s->tree_active = 0;
+                if (vrc != 0) return 1;
+                const uint32_t *am = (const uint32_t *)pm_contents(s->spec_argmax_out);
+                int32_t am_i32[32];
+                for (int ti = 0; ti < tnb; ti++) am_i32[ti] = (int32_t)am[ti];
+                int32_t win_path[32] = {0};
+                int32_t com_toks[32] = {0};
+                coax_rv_s32 tt_rv = { .data = t_toks, .count = tnb };
+                coax_rv_s8  tp_rv = { .data = t_par,  .count = tnb };
+                coax_rv_s32 am_rv = { .data = am_i32, .count = tnb };
+                coax_v_s32  wp_v  = { .data = win_path, .count = 32 };
+                coax_v_s32  cm_v  = { .data = com_toks, .count = 32 };
+                coax_t_InklingTreeVerifyResult tvr = inkling_tree_verify_lossless(tnb, tt_rv, tp_rv, am_rv, wp_v, cm_v);
+                if (tvr.status != COAX_InklingLoopStatus_ok) return 1;
+                int acc_len = (int)tvr.committed_count;
+                int n_acc = (int)tvr.accepted_draft;
+                float round_cost_ms = s->dspark.last_draft_ms + s->last_verify_ms;
+                s->tree_rounds++;
+                s->tree_nodes_verified += (uint64_t)tnb;
+                s->tree_accepted       += (uint64_t)n_acc;
+                s->dspark.req_rounds++;
+                double b1 = s->dspark.b1_ema_s > 1e-4 ? s->dspark.b1_ema_s : (s->fast_is_q8s ? 0.0132 : 0.010);
+                double round_s = s->dspark.last_draft_s + s->dspark.last_verify_s;
+                float util = (round_s > 1e-6) ? (float)((double)(1 + n_acc) * b1 / round_s) : 1.0f;
+                s->dspark.util_ema = 0.70f * s->dspark.util_ema + 0.30f * util;
+                if (util >= 1.05f) {
+                    s->dspark.skip_mult = 1;
+                } else if (s->dspark.req_rounds >= 3 && s->dspark.util_ema < 0.94f) {
+                    s->dspark.skip_countdown = 6 * s->dspark.skip_mult;
+                    if (s->dspark.skip_mult < 4) s->dspark.skip_mult *= 2;
+                }
+                ink_record_spec_outcome(s, 1, tnb - 1, 0, n_acc, tb.expected_acc, round_cost_ms, pos0);
+                if (s->telemetry_enabled) {
+                    int dc = (tnb - 1) < 8 ? (tnb - 1) : 8;
+                    s->telem_dspark_drafted_count = dc;
+                    for (int k = 0; k < dc; k++) s->telem_dspark_drafted_ids[k] = t_toks[k + 1];
+                    s->telem_dspark_accepted_count = n_acc;
+                    s->telem_dspark_draft_ms = (double)s->dspark.last_draft_ms;
+                    s->telem_dspark_verify_ms = (double)s->last_verify_ms;
+                    s->telem_pending_dspark = 1;
+                    if (s->telemetry_probe_valid[0]) {
+                        ink_finalize_telemetry_sample(s, 0, pos0, token_id, s->telem_verify_gpu_s,
+                                                      1, tnb - 1, t_toks + 1, n_acc,
+                                                      (double)s->dspark.last_draft_ms, (double)s->last_verify_ms);
+                        s->telemetry_probe_valid[0] = 0;
+                    }
+                }
+                ink_sess_hist_push(s, token_id);
+                if (s->tok_hist && pos0 < s->max_ctx) {
+                    s->tok_hist[pos0] = token_id;
+                    if (pos0 + 1 > s->tok_hist_len) s->tok_hist_len = pos0 + 1;
+                    ink_ngram_sync_to_metal(s, s->tok_hist_len);
+                }
+                if (s->live_tokens && pos0 < s->max_ctx) {
+                    s->live_tokens[pos0] = token_id;
+                    s->live_len = pos0 + 1;
+                }
+                for (int ti = 0; ti < tnb; ti++) s->spec_argmax[ti] = am_i32[ti];
+                for (int k = 0; k < acc_len; k++) {
+                    int sl = win_path[k];
+                    s->spec_q[k] = t_toks[sl];
+                    s->spec_slot_map[k] = sl;
+                    s->conv_pending_path[k] = sl;
+                    s->dspark_pending_path[k] = sl;
+                }
+                s->spec_head = 1;
+                s->spec_tail = acc_len;
+                s->spec_active_idx = 0;
+                s->conv_pending_pos0 = pos0;
+                s->conv_pending_n = 1;
+                s->conv_pending_tree = 1;
+                if (s->dspark.ready && s->dspark.pos == pos0) {
+                    s->dspark.pending_pos0 = pos0;
+                    s->dspark.pending_nb = tnb;
+                    s->dspark.pending_got = 1;
+                    s->dspark_pending_tree = 1;
+                }
+                s->pos = pos0 + 1;
+                ink_mark_written(s, pos0 + tnb);
+                s->total_steps++;
+                s->graph_replays++;
+                s->hidden_is_prefill = 0;
+                s->argmax_valid = 1;
+                s->prev_argmax = am_i32[0];
+                s->has_prev_argmax = 1;
+                s->greedy_streak++;
+                return 0;
+            }
         }
 
         if (m >= 1) {
@@ -10423,12 +10820,15 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
             for (int t = 0; t <= q_end; t++) {
                 s->spec_q[t] = batch_toks[t];
                 s->spec_argmax[t] = (int32_t)am[t];
+                s->spec_slot_map[t] = t;
             }
             s->spec_head = 1;
             s->spec_tail = 1 + q_end;
             s->spec_active_idx = 0;
             s->conv_pending_pos0 = pos0;
             s->conv_pending_n = 1;
+            s->conv_pending_tree = 0;
+            s->dspark_pending_tree = 0;
             if (s->dspark.ready && s->dspark.pos == pos0) {
                 s->dspark.pending_pos0 = pos0;
                 s->dspark.pending_nb = nb;
@@ -10538,8 +10938,7 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
                         if (max_ng > 6) max_ng = 6;
                         if (max_ng >= 1) {
                             coax_rv_s32 ctx_rv = { .data = s->tok_hist, .count = pos0 + 2 };
-                            coax_rv_s32 ws_rv  = { .data = (!s->zdr_mode && s->ws_toks) ? s->ws_toks : NULL,
-                                                   .count = (!s->zdr_mode && s->ws_toks) ? s->ws_len : 0 };
+                            coax_rv_s32 ws_rv  = { .data = s->eff_ws_toks, .count = s->eff_ws_len };
                             coax_rv_u64 k_rv   = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
                             coax_rv_u32 r_rv   = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
                             int32_t cand[8] = {0};
@@ -10597,12 +10996,15 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
                         for (int t = 0; t <= n_acc; t++) {
                             s->spec_q[t] = batch_toks[t];
                             s->spec_argmax[t] = (int32_t)am[t];
+                            s->spec_slot_map[t] = t;
                         }
                         s->spec_head = 1;
                         s->spec_tail = 1 + n_acc;
                         s->spec_active_idx = 0;
                         s->conv_pending_pos0 = pos0;
                         s->conv_pending_n = 1;
+                        s->conv_pending_tree = 0;
+                        s->dspark_pending_tree = 0;
                         if (s->dspark.ready && s->dspark.pos == pos0) {
                             s->dspark.pending_pos0 = pos0;
                             s->dspark.pending_nb = nb;
@@ -10699,11 +11101,14 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
         }
         s->spec_q[0] = token_id;
         s->spec_argmax[0] = (int32_t)am[0];
+        s->spec_slot_map[0] = 0;
         s->spec_head = 1;
         s->spec_tail = 1;
         s->spec_active_idx = 0;
         s->conv_pending_pos0 = pos0;
         s->conv_pending_n = 1;
+        s->conv_pending_tree = 0;
+        s->dspark_pending_tree = 0;
         if (s->dspark.ready && !s->dspark.req_disabled && getenv("INK_NO_SPEC") == NULL && s->dspark.pos == pos0) {
             s->dspark.pending_pos0 = pos0;
             s->dspark.pending_nb = 1;
@@ -11374,6 +11779,209 @@ int ink_verify_draft(InkSession *s, const int32_t *tokens, int nb,
     return accepted;
 }
 
+int ink_verify_tree(InkSession *s, const int32_t *tree_tokens, int nb,
+                    const InkTreeDesc *tree,
+                    const InkSampleParams *p, uint64_t *rng_state,
+                    int32_t *out_accepted_nodes, int32_t *out_committed_tokens,
+                    int32_t *out_next_token) {
+    if (!s || !tree_tokens || !tree || !out_next_token || nb < 1 || nb > 32) return -1;
+    const InkHParams *hp = &s->gguf.hp;
+    if (tree->parent[0] != -1 || tree->depth[0] != 0) return -1;
+    int max_dep = 0;
+    for (int i = 0; i < nb; i++) {
+        if (tree_tokens[i] < 0 || tree_tokens[i] >= hp->n_vocab) return -1;
+        if (i > 0) {
+            int par = (int)tree->parent[i];
+            if (par < 0 || par >= i) return -1;
+            if ((int)tree->depth[i] != (int)tree->depth[par] + 1) return -1;
+        }
+        if ((int)tree->depth[i] > max_dep) max_dep = (int)tree->depth[i];
+    }
+    if (s->pos + max_dep >= s->max_ctx) {
+        snprintf(s->error, sizeof s->error, "context full (%d+%d/%d)", s->pos, max_dep + 1, s->max_ctx);
+        return -1;
+    }
+    if (nb == 1) {
+        if (ink_step(s, tree_tokens[0], 1) != 0) return -1;
+        *out_next_token = ink_sample(s, p, rng_state);
+        if (out_accepted_nodes) out_accepted_nodes[0] = 0;
+        if (out_committed_tokens) out_committed_tokens[0] = tree_tokens[0];
+        s->tree_rounds++;
+        s->tree_nodes_verified += 1;
+        return 0;
+    }
+
+    ink_cancel_inflight(s);
+    ink_flush_spec(s);
+    int64_t d = hp->n_embd;
+    int64_t nv = hp->n_vocab_unpadded > 0 ? hp->n_vocab_unpadded : hp->n_vocab;
+    int pos0 = s->pos;
+    int use_nb16_fast = (s->moe_compact_bits > 0 && s->fast_buf && !s->fast_is_q8s &&
+                         s->fast_output_s.qs.off >= 0 && s->fast_output_is_q4s &&
+                         s->fast_layers[0].attn_q_s.qs.off >= 0 &&
+                         s->fast_layers[0].ffn_gate_inp_s.qs.off >= 0 &&
+                         getenv("INK_NO_MMA32") == NULL);
+    int max_gpu_nb = use_nb16_fast ? 16 : 8;
+    float temp = p ? p->temperature : 0.0f;
+    int has_pen = ink_has_penalties(p);
+
+    if (s->can_verify_nb && pm_is_m4() && nb <= max_gpu_nb && s->pos + nb <= s->max_ctx) {
+        s->cur_tree = *tree;
+        memcpy(pm_contents(s->tree_desc_buf), tree, sizeof(InkTreeDesc));
+        s->tree_active = 1;
+        int vrc = ink_verify_batch(s, tree_tokens, nb);
+        s->tree_active = 0;
+        if (vrc != 0) return -1;
+
+        const float *vlog = (const float *)pm_contents(s->spec_logits);
+        const float *stv  = (const float *)pm_contents(s->spec_topk_vals);
+        const uint32_t *sti = (const uint32_t *)pm_contents(s->spec_topk_ids);
+        int32_t win_path[32] = {0};
+        int acc_len = 1;
+        int32_t next_tok = -1;
+
+        if (temp <= 1e-6f && !has_pen) {
+            const uint32_t *am = (const uint32_t *)pm_contents(s->spec_argmax_out);
+            int32_t am_i32[32];
+            int32_t com_toks[32] = {0};
+            for (int i = 0; i < nb; i++) am_i32[i] = (int32_t)am[i];
+            coax_rv_s32 tt_rv = { .data = tree_tokens, .count = nb };
+            coax_rv_s8  tp_rv = { .data = tree->parent, .count = nb };
+            coax_rv_s32 am_rv = { .data = am_i32, .count = nb };
+            coax_v_s32  wp_v  = { .data = win_path, .count = 32 };
+            coax_v_s32  cm_v  = { .data = com_toks, .count = 32 };
+            coax_t_InklingTreeVerifyResult tvr = inkling_tree_verify_lossless(nb, tt_rv, tp_rv, am_rv, wp_v, cm_v);
+            if (tvr.status != COAX_InklingLoopStatus_ok) return -1;
+            acc_len = (int)tvr.committed_count;
+            next_tok = tvr.next_token;
+        } else {
+            int cur = 0;
+            win_path[0] = 0;
+            acc_len = 1;
+            int top_k_v = (p && p->top_k > 0 && p->top_k < (int)nv) ? p->top_k : 40;
+            int use_gpu_topk = (top_k_v <= 64 && getenv("INK_CPU_SAMPLE") == NULL);
+            for (;;) {
+                int first_child = -1;
+                for (int j = cur + 1; j < nb; j++) {
+                    if ((int)tree->parent[j] == cur) { first_child = j; break; }
+                }
+                if (first_child < 0) {
+                    next_tok = use_gpu_topk
+                        ? sample_from_topk64(stv + (int64_t)cur * 64, sti + (int64_t)cur * 64, 64, p, rng_state, -1, NULL)
+                        : sample_logits_ex(vlog + (int64_t)cur * nv, (int)nv, p, rng_state, -1, NULL);
+                    break;
+                }
+                int ok = 0;
+                int32_t sampled = use_gpu_topk
+                    ? sample_from_topk64(stv + (int64_t)cur * 64, sti + (int64_t)cur * 64, 64, p, rng_state, tree_tokens[first_child], &ok)
+                    : sample_logits_ex(vlog + (int64_t)cur * nv, (int)nv, p, rng_state, tree_tokens[first_child], &ok);
+                if (ok) {
+                    cur = first_child;
+                    win_path[acc_len++] = cur;
+                } else {
+                    int sib_hit = -1;
+                    for (int j = first_child + 1; j < nb; j++) {
+                        if ((int)tree->parent[j] == cur && tree_tokens[j] == sampled) { sib_hit = j; break; }
+                    }
+                    if (sib_hit >= 0) {
+                        cur = sib_hit;
+                        win_path[acc_len++] = cur;
+                    } else {
+                        next_tok = sampled;
+                        break;
+                    }
+                }
+            }
+        }
+
+        int term = win_path[acc_len - 1];
+        memcpy(pm_contents(s->logits_buf[0]), vlog + (int64_t)term * nv, (size_t)nv * sizeof(float));
+        memcpy(pm_contents(s->hidden_out[0]), (const float *)pm_contents(s->spec_hidden) + (int64_t)term * d, (size_t)d * sizeof(float));
+        memcpy(pm_contents(s->topk_vals[0]), stv + (int64_t)term * 64, 64 * sizeof(float));
+        memcpy(pm_contents(s->topk_ids[0]), sti + (int64_t)term * 64, 64 * sizeof(uint32_t));
+        ((uint32_t *)pm_contents(s->argmax_out_buf[0]))[0] = sti[term * 64];
+        s->active_out_slot = 0;
+        s->hidden_is_prefill = 0;
+        s->last_hidden_off = 0;
+        s->argmax_valid = 1;
+        s->conv_pending_pos0 = pos0;
+        s->conv_pending_n = acc_len;
+        s->conv_pending_tree = 1;
+        for (int k = 0; k < acc_len; k++) {
+            s->conv_pending_path[k] = win_path[k];
+            s->dspark_pending_path[k] = win_path[k];
+            if (out_accepted_nodes) out_accepted_nodes[k] = win_path[k];
+            if (out_committed_tokens) out_committed_tokens[k] = tree_tokens[win_path[k]];
+        }
+        if (s->dspark.ready && s->dspark.pos == pos0) {
+            s->dspark.pending_pos0 = pos0;
+            s->dspark.pending_nb = nb;
+            s->dspark.pending_got = acc_len;
+            s->dspark_pending_tree = 1;
+        }
+        /* Commit conv_all + compact KV rows along win_path immediately so session state at pos0 + acc_len is 0-ULP exact! */
+        ink_flush_spec(s);
+
+        if (s->tok_hist && pos0 + acc_len <= s->max_ctx) {
+            for (int k = 0; k < acc_len; k++) s->tok_hist[pos0 + k] = tree_tokens[win_path[k]];
+            if (pos0 + acc_len > s->tok_hist_len) s->tok_hist_len = pos0 + acc_len;
+            ink_ngram_sync_to_metal(s, s->tok_hist_len);
+        }
+        if (s->live_tokens && pos0 + acc_len <= s->max_ctx) {
+            for (int k = 0; k < acc_len; k++) s->live_tokens[pos0 + k] = tree_tokens[win_path[k]];
+            s->live_len = pos0 + acc_len;
+        }
+        s->pos = pos0 + acc_len;
+        ink_mark_written(s, pos0 + nb);
+        s->total_steps += acc_len;
+        s->tree_rounds++;
+        s->tree_nodes_verified += (uint64_t)nb;
+        s->tree_accepted       += (uint64_t)(acc_len - 1);
+        *out_next_token = next_tok;
+        return acc_len - 1;
+    }
+
+    /* Universal exact fallback for nb > max_gpu_nb (up to 32) or non-MMA synthetic shapes:
+       walk root-to-leaf transitions on s using exact conv_all + KV state backup. */
+    float *conv_bak = (float *)malloc((size_t)s->conv_all_elems * sizeof(float));
+    size_t kv_step_b = (size_t)s->n_slots * (size_t)s->kv_row_u16 * 2u * sizeof(uint16_t);
+    uint16_t *kv_bak = (uint16_t *)malloc(kv_step_b);
+    if (!conv_bak || !kv_bak) { free(conv_bak); free(kv_bak); return -1; }
+
+    int cur = 0;
+    int acc_len = 1;
+    int32_t win_path[32] = {0};
+    int32_t next_tok = -1;
+    if (ink_step(s, tree_tokens[0], 1) != 0) { free(conv_bak); free(kv_bak); return -1; }
+    ink_flush_spec(s);
+    for (;;) {
+        int32_t sampled = ink_sample(s, p, rng_state);
+        int hit = -1;
+        for (int j = cur + 1; j < nb; j++) {
+            if ((int)tree->parent[j] == cur && tree_tokens[j] == sampled) { hit = j; break; }
+        }
+        if (hit < 0) {
+            next_tok = sampled;
+            break;
+        }
+        cur = hit;
+        win_path[acc_len++] = cur;
+        if (ink_step(s, tree_tokens[cur], 1) != 0) { free(conv_bak); free(kv_bak); return -1; }
+        ink_flush_spec(s);
+    }
+    free(conv_bak);
+    free(kv_bak);
+    for (int k = 0; k < acc_len; k++) {
+        if (out_accepted_nodes) out_accepted_nodes[k] = win_path[k];
+        if (out_committed_tokens) out_committed_tokens[k] = tree_tokens[win_path[k]];
+    }
+    s->tree_rounds++;
+    s->tree_nodes_verified += (uint64_t)nb;
+    s->tree_accepted       += (uint64_t)(acc_len - 1);
+    *out_next_token = next_tok;
+    return acc_len - 1;
+}
+
 const char *ink_error(const InkSession *s) { return s ? s->error : "null session"; }
 const char *ink_backend_name(const InkSession *s) { (void)s; return "psionic-metal"; }
 double ink_last_gpu_seconds(const InkSession *s) { return s ? s->total_gpu_seconds : 0.0; }
@@ -11445,6 +12053,141 @@ void ink_session_get_rc10_stats(const InkSession *s, InkRc10Stats *out) {
     out->graph_replays          = s->graph_replays;
     out->graph_recapture_stalls = s->graph_recapture_stalls;
     out->sm120_fp4_fp8_active   = 0;
+    out->tree_rounds            = s->tree_rounds;
+    out->tree_nodes_verified    = s->tree_nodes_verified;
+    out->tree_accepted          = s->tree_accepted;
+    out->zdr_ngram_wipes        = s->zdr_ngram_wipes;
+    out->workspace_index_bytes  = s->workspace_index_bytes;
+    out->rc10c_exec_mode        = 0;
+}
+
+void ink_set_request_workspace_tokens(InkSession *s, const int32_t *tokens, int n_tokens) {
+    if (!s) return;
+    if (!tokens || n_tokens <= 0) {
+        if (s->req_ws_toks && s->req_ws_cap > 0) {
+            ink_secure_zero_mem(s->req_ws_toks, (size_t)s->req_ws_cap * sizeof(int32_t));
+        }
+        s->req_ws_len = 0;
+        ink_ngram_rebuild_metal(s);
+        return;
+    }
+    if (n_tokens > INK_REQ_WS_MAX_TOKS) {
+        tokens += (n_tokens - INK_REQ_WS_MAX_TOKS);
+        n_tokens = INK_REQ_WS_MAX_TOKS;
+    }
+    if (n_tokens > s->req_ws_cap) {
+        int32_t *nb = (int32_t *)realloc(s->req_ws_toks, (size_t)n_tokens * sizeof(int32_t));
+        if (!nb) return;
+        s->req_ws_toks = nb;
+        s->req_ws_cap = n_tokens;
+    }
+    memcpy(s->req_ws_toks, tokens, (size_t)n_tokens * sizeof(int32_t));
+    s->req_ws_len = n_tokens;
+    ink_ngram_rebuild_metal(s);
+}
+
+uint64_t ink_clear_request_spec_context(InkSession *s) {
+    if (!s) return 0;
+    int had_req_spec = (s->pred_len > 0 || s->req_ws_len > 0);
+    if (s->pred_toks && s->pred_cap > 0) {
+        ink_secure_zero_mem(s->pred_toks, (size_t)s->pred_cap * sizeof(int32_t));
+    }
+    s->pred_len = 0;
+    if (s->req_ws_toks && s->req_ws_cap > 0) {
+        ink_secure_zero_mem(s->req_ws_toks, (size_t)s->req_ws_cap * sizeof(int32_t));
+    }
+    s->req_ws_len = 0;
+    if (s->zdr_mode) {
+        int had_ngram = (had_req_spec || s->eff_ws_len > 0 || s->ngram_indexed_len > 0 || s->sess_hist_len > 0);
+        if (s->sess_hist && s->sess_hist_cap > 0) {
+            ink_secure_zero_mem(s->sess_hist, (size_t)s->sess_hist_cap * sizeof(int32_t));
+        }
+        s->sess_hist_len = 0;
+        if (s->eff_ws_toks && s->eff_ws_cap > 0) {
+            ink_secure_zero_mem(s->eff_ws_toks, (size_t)s->eff_ws_cap * sizeof(int32_t));
+        }
+        s->eff_ws_len = 0;
+        if (s->ngram_keys) ink_secure_zero_mem(s->ngram_keys, INK_NGRAM_TOTAL * sizeof(uint64_t));
+        if (s->ngram_refs) ink_secure_zero_mem(s->ngram_refs, INK_NGRAM_TOTAL * sizeof(uint32_t));
+        s->ngram_indexed_len = 0;
+        if (had_ngram) s->zdr_ngram_wipes++;
+    } else if (had_req_spec) {
+        ink_ngram_rebuild_metal(s);
+    }
+    return s->zdr_ngram_wipes;
+}
+
+int ink_load_workspace_index_dir(InkSession *s, const char *dir_path, int64_t max_bytes,
+                                 char *err, size_t err_bytes) {
+    if (!s) {
+        if (err && err_bytes) snprintf(err, err_bytes, "null InkSession");
+        return -1;
+    }
+    if (s->zdr_mode) {
+        if (err && err_bytes) snprintf(err, err_bytes, "--workspace-index cannot be active when --zdr is enabled");
+        return -1;
+    }
+    int64_t cap_bytes = (max_bytes > 0 && max_bytes < 16LL * 1024LL * 1024LL) ? max_bytes : (16LL * 1024LL * 1024LL);
+    int64_t hash_bytes = (int64_t)INK_NGRAM_TOTAL * (int64_t)(sizeof(uint64_t) + sizeof(uint32_t));
+    if (cap_bytes <= hash_bytes + 4096) {
+        if (err && err_bytes) snprintf(err, err_bytes, "workspace-index max_bytes too small (%lld)", (long long)cap_bytes);
+        return -1;
+    }
+    int max_toks = (int)((cap_bytes - hash_bytes) / (2LL * (int64_t)sizeof(int32_t)));
+    if (max_toks > INK_WS_MAX_TOKENS) max_toks = INK_WS_MAX_TOKENS;
+    int32_t *toks = NULL;
+    int n_toks = 0;
+    char canon[1024] = "";
+    if (ink_ws_collect_git_dir_tokens(s, dir_path, canon, sizeof canon, &toks, &n_toks, err, err_bytes) < 0) {
+        return -1;
+    }
+    if (n_toks > max_toks) n_toks = max_toks;
+    snprintf(s->ws_root_dir, sizeof s->ws_root_dir, "%s", canon);
+    if (n_toks > 0 && toks) {
+        free(s->ws_toks);
+        s->ws_toks = toks;
+        s->ws_len  = n_toks;
+        s->ws_cap  = n_toks;
+    } else {
+        free(toks);
+        s->ws_len = 0;
+    }
+    ink_ngram_rebuild_metal(s);
+    s->workspace_index_bytes = (int64_t)s->ws_cap * (int64_t)sizeof(int32_t)
+                             + (int64_t)s->eff_ws_cap * (int64_t)sizeof(int32_t)
+                             + (int64_t)INK_NGRAM_TOTAL * (int64_t)(sizeof(uint64_t) + sizeof(uint32_t));
+    return n_toks;
+}
+
+static int ink_buf_is_zero(const void *ptr, size_t nbytes) {
+    if (!ptr || nbytes == 0) return 1;
+    const volatile uint8_t *p = (const volatile uint8_t *)ptr;
+    for (size_t i = 0; i < nbytes; i++) {
+        if (p[i] != 0u) return 0;
+    }
+    return 1;
+}
+
+int ink_verify_zdr_spec_zeroed(const InkSession *s) {
+    if (!s) return 0;
+    if (s->pred_len != 0 || s->req_ws_len != 0 || s->eff_ws_len != 0 || s->ngram_indexed_len != 0) return 0;
+    if (s->pred_toks && s->pred_cap > 0 && !ink_buf_is_zero(s->pred_toks, (size_t)s->pred_cap * sizeof(int32_t))) return 0;
+    if (s->req_ws_toks && s->req_ws_cap > 0 && !ink_buf_is_zero(s->req_ws_toks, (size_t)s->req_ws_cap * sizeof(int32_t))) return 0;
+    if (s->eff_ws_toks && s->eff_ws_cap > 0 && !ink_buf_is_zero(s->eff_ws_toks, (size_t)s->eff_ws_cap * sizeof(int32_t))) return 0;
+    if (s->ngram_keys && !ink_buf_is_zero(s->ngram_keys, INK_NGRAM_TOTAL * sizeof(uint64_t))) return 0;
+    if (s->ngram_refs && !ink_buf_is_zero(s->ngram_refs, INK_NGRAM_TOTAL * sizeof(uint32_t))) return 0;
+    return 1;
+}
+
+int ink_propose_workspace_ngram(InkSession *s, const int32_t *ctx, int ctx_len, int32_t *out_draft, int max_k) {
+    if (!s || !ctx || ctx_len < 3 || !out_draft || max_k < 1 || !s->ngram_keys || !s->ngram_refs) return 0;
+    coax_rv_s32 ctx_rv = { .data = ctx, .count = ctx_len };
+    coax_rv_s32 ws_rv  = { .data = s->eff_ws_toks, .count = s->eff_ws_len };
+    coax_rv_u64 k_rv   = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
+    coax_rv_u32 r_rv   = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
+    coax_v_s32  out_v  = { .data = out_draft, .count = max_k };
+    coax_t_Q4NgramProposal pr = q4_ngram_propose(ctx_rv, ws_rv, k_rv, r_rv, INK_NGRAM_CAP, max_k, 0, out_v);
+    return (pr.status == COAX_Q4NgramStatus_ok) ? (int)pr.count : 0;
 }
 
 void ink_session_feed_workspace_tokens(InkSession *s, const int32_t *tokens, int n_tokens) {
@@ -11454,7 +12197,7 @@ void ink_session_feed_workspace_tokens(InkSession *s, const int32_t *tokens, int
         ink_ngram_rebuild_metal(s);
         return;
     }
-    int cap_lim = 65536;
+    int cap_lim = INK_WS_MAX_TOKENS;
     if (n_tokens > cap_lim) {
         tokens += (n_tokens - cap_lim);
         n_tokens = cap_lim;

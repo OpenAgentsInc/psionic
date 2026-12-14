@@ -538,6 +538,48 @@ static int test_authority_rc10_primitives(void) {
     CHECK(avg_us < 0.25); /* ~0.010 us in -O2, < 0.10 us even under ASan+UBSan */
     free(ng_refs);
     free(ng_keys);
+
+    /* RC-10C (#1258): #authority Blackwell CC vs non-CC dispatch policy */
+    {
+        coax_t_InklingRc10cDispatchPlan p_cc1 = inkling_rc10c_dispatch_policy(120, 1, 1, 512, 1);
+        CHECK(p_cc1.status == COAX_InklingLoopStatus_ok && p_cc1.exec_mode == 1 && p_cc1.use_pdl &&
+              p_cc1.use_mxfp8_moe_swz && p_cc1.use_fused_post_mix && p_cc1.attn_split_k == 16);
+        coax_t_InklingRc10cDispatchPlan p_nocc = inkling_rc10c_dispatch_policy(120, 0, 1, 512, 1);
+        CHECK(p_nocc.status == COAX_InklingLoopStatus_ok && p_nocc.exec_mode == 2);
+    }
+
+    /* RC-10F (#1260): #authority drafter priority & ZDR isolation */
+    {
+        coax_t_InklingRc10fDraftPlan pz = inkling_rc10f_plan_draft(1, 32, 0, 0, 128, 0, 0, 0, 5000, 6, 4000, 6, 0);
+        CHECK(pz.status == COAX_InklingLoopStatus_ok && pz.source == 0 && pz.draft_count == 0 &&
+              !pz.allow_session_ngram && !pz.allow_global_workspace && pz.require_slot_wipe);
+        coax_t_InklingRc10fDraftPlan pr = inkling_rc10f_plan_draft(1, 32, 0, 0, 128, 0, 512, 5, 5000, 6, 4000, 6, 1);
+        CHECK(pr.status == COAX_InklingLoopStatus_ok && pr.source == 3 && pr.draft_count == 23 && pr.require_slot_wipe);
+    }
+
+    /* RC-10E (#1261): #authority confidence-guided tree build & lossless verify */
+    {
+        int32_t cp[4] = { -1, -1, 0, 1 };
+        int32_t ct[4] = { 10, 20, 11, 21 };
+        float   cb[4] = { 0.60f, 0.35f, 0.80f, 0.90f };
+        int32_t ot[32] = {0}, wp[32] = {0}, cm[32] = {0};
+        int8_t  op[32] = {0}, oa[96] = {0};
+        uint8_t od[32] = {0};
+        uint32_t om[32] = {0};
+        coax_t_InklingTreeBuildResult tb = inkling_tree_build_confidence(
+            5, (coax_rv_s32){ cp, 4 }, (coax_rv_s32){ ct, 4 }, (coax_rv_f32){ cb, 4 },
+            4, 8, 4, 0.10f,
+            (coax_v_s32){ ot, 32 }, (coax_v_s8){ op, 32 }, (coax_v_u8){ od, 32 },
+            (coax_v_u32){ om, 32 }, (coax_v_s8){ oa, 96 });
+        CHECK(tb.status == COAX_InklingLoopStatus_ok && tb.nb == 5 && tb.branch_nodes >= 1);
+        int32_t am[5] = { 20, 99, 99, 21, 77 };
+        coax_t_InklingTreeVerifyResult tv = inkling_tree_verify_lossless(
+            5, (coax_rv_s32){ ot, 5 }, (coax_rv_s8){ op, 5 }, (coax_rv_s32){ am, 5 },
+            (coax_v_s32){ wp, 32 }, (coax_v_s32){ cm, 32 });
+        CHECK(tv.status == COAX_InklingLoopStatus_ok && tv.accepted_draft == 2 &&
+              tv.committed_count == 3 && tv.next_token == 77 && tv.needs_kv_compact);
+        CHECK(cm[0] == 5 && cm[1] == 20 && cm[2] == 21);
+    }
     return 0;
 }
 
@@ -703,9 +745,299 @@ static int test_gpu_session_l2_varloop_and_scaffold(const char *kernels_path) {
     return 0;
 }
 
+/* ---- 3. RC-10E (#1261): Real GPU 0-ULP Tree Speculative Verification + KV/Conv Compaction Parity ---- */
+
+static float max_abs_diff_f32(const float *a, const float *b, int n) {
+    float mx = 0.0f;
+    for (int i = 0; i < n; i++) {
+        float d = fabsf(a[i] - b[i]);
+        if (d > mx) mx = d;
+    }
+    return mx;
+}
+
+static int test_gpu_tree_spec_zero_ulp_parity(const char *kernels_path) {
+    char dir_tpl[] = "/tmp/oa-rc10e-tree-XXXXXX";
+    char *dir = mkdtemp(dir_tpl);
+    CHECK(dir != NULL);
+    char model_path[512], lora_path[512];
+    snprintf(model_path, sizeof model_path, "%s/synth-inkling.gguf", dir);
+    snprintf(lora_path, sizeof lora_path, "%s/synth-surgical-l1-2.gguf", dir);
+    CHECK(write_synth_inkling_gguf(model_path, lora_path) == 0);
+
+    char err[512] = {0};
+    InkSession *s_seq = NULL;
+    InkSession *s_tree = NULL;
+    CHECK(ink_open_lora(model_path, kernels_path, lora_path, 512, 0, &s_seq, err, sizeof err) == 0);
+    CHECK(ink_open_lora(model_path, kernels_path, lora_path, 512, 0, &s_tree, err, sizeof err) == 0);
+
+    /* Use a 40-token prefix so pos0=39 exercises conv_len=4 history + multi-split GQA-3 + SWA/full KV */
+    int32_t prompt[40];
+    prompt[0] = 256;
+    for (int i = 1; i < 40; i++) prompt[i] = 10 + ((i * 7) % 120);
+    InkSampleParams greedy_sp = { .temperature = 0.0f, .top_p = 1.0f, .top_k = 1 };
+    uint64_t rng_seq = 777ULL, rng_tree = 777ULL;
+
+    /* 3a. Step sequential T=1 oracle on s_seq through prompt[0..38], then step prompt[39] + 3 accepted drafts */
+    setenv("INK_NO_SPEC", "1", 1);
+    CHECK(ink_prefill(s_seq, prompt, 39, 1) == 0);
+    CHECK(ink_prefill(s_tree, prompt, 39, 1) == 0);
+
+    /* Discover oracle greedy chain starting from anchor = prompt[39] at pos0 = 39 */
+    int32_t anchor = prompt[39];
+    CHECK(ink_step(s_seq, anchor, 1) == 0);
+    int32_t g0 = ink_sample(s_seq, &greedy_sp, &rng_seq);
+    CHECK(ink_step(s_seq, g0, 1) == 0);
+    int32_t g1 = ink_sample(s_seq, &greedy_sp, &rng_seq);
+    CHECK(ink_step(s_seq, g1, 1) == 0);
+    int32_t g2 = ink_sample(s_seq, &greedy_sp, &rng_seq);
+    CHECK(ink_step(s_seq, g2, 1) == 0);
+    int32_t g3 = ink_sample(s_seq, &greedy_sp, &rng_seq);
+    unsetenv("INK_NO_SPEC");
+
+    int nv = ink_vocab_unpadded(s_seq);
+    int d_emb = (int)ink_hparams(s_seq)->n_embd;
+
+    /* 3b. Build an 8-node multi-branch tree where primary spine [0->1->3] is WRONG,
+       sibling branch [0->2->5->7] carries exact oracle [anchor, g0, g1, g2], and nodes 4, 6 are distractors!
+       Candidates:
+         c0: parent=-1 (root 0), tok=(g0+1)%200, prob=0.55 -> node 1 (wrong depth-1)
+         c1: parent=-1 (root 0), tok=g0,         prob=0.40 -> node 2 (WINNING depth-1!)
+         c2: parent=c0 (node 1), tok=(g1+2)%200, prob=0.90 -> node 3 (wrong depth-2 under node 1)
+         c3: parent=c1 (node 2), tok=(g1+3)%200, prob=0.52 -> node 4 (wrong sibling under node 2)
+         c4: parent=c1 (node 2), tok=g1,         prob=0.45 -> node 5 (WINNING depth-2 under node 2!)
+         c5: parent=c4 (node 5), tok=(g2+5)%200, prob=0.51 -> node 6 (wrong sibling under node 5)
+         c6: parent=c4 (node 5), tok=g2,         prob=0.48 -> node 7 (WINNING depth-3 under node 5!) */
+    int32_t bad0 = (g0 == 41) ? 42 : 41;
+    int32_t bad1 = (g1 == 43) ? 44 : 43;
+    int32_t bad2 = (g1 == 45) ? 46 : 45;
+    int32_t bad3 = (g2 == 47) ? 48 : 47;
+    int32_t c_par[7] = { -1,   -1,   0,    1,    1,    4,    4    };
+    int32_t c_tok[7] = { bad0, g0,   bad1, bad2, g1,   bad3, g2   };
+    float   c_prb[7] = { 0.55f,0.40f,0.90f,0.52f,0.45f,0.51f,0.48f };
+
+    int32_t t_toks[32] = {0};
+    int8_t  t_par[32]  = {0};
+    uint8_t t_dep[32]  = {0};
+    uint32_t t_msk[32] = {0};
+    int8_t  t_anc[96]  = {0};
+    coax_t_InklingTreeBuildResult tb = inkling_tree_build_confidence(
+        anchor,
+        (coax_rv_s32){ c_par, 7 }, (coax_rv_s32){ c_tok, 7 }, (coax_rv_f32){ c_prb, 7 },
+        7, 8, 6, 0.05f,
+        (coax_v_s32){ t_toks, 32 }, (coax_v_s8){ t_par, 32 }, (coax_v_u8){ t_dep, 32 },
+        (coax_v_u32){ t_msk, 32 }, (coax_v_s8){ t_anc, 96 });
+    CHECK(tb.status == COAX_InklingLoopStatus_ok && tb.nb == 8);
+
+    InkTreeDesc td;
+    ink_tree_desc_pack_coax(&td, 8, t_par, t_dep, t_msk, t_anc);
+
+    int32_t acc_nodes[32] = {0};
+    int32_t com_toks[32]  = {0};
+    int32_t bonus_tok = -1;
+    int n_acc = ink_verify_tree(s_tree, t_toks, 8, &td, &greedy_sp, &rng_tree, acc_nodes, com_toks, &bonus_tok);
+    CHECK(n_acc == 3);
+    CHECK(bonus_tok == g3);
+    CHECK(com_toks[0] == anchor && com_toks[1] == g0 && com_toks[2] == g1 && com_toks[3] == g2);
+    CHECK(acc_nodes[0] == 0 && acc_nodes[1] > 1 && acc_nodes[3] == 7); /* non-primary branch won & required compaction! */
+    CHECK(ink_pos(s_tree) == ink_pos(s_seq));
+
+    float diff_logits_term = max_abs_diff_f32(ink_logits(s_tree), ink_logits(s_seq), nv);
+    float diff_hidden_term = max_abs_diff_f32(ink_hidden(s_tree), ink_hidden(s_seq), d_emb);
+    fprintf(stderr, "[rc10e-test] GPU 8-node tree verify accepted=%d/3 (nodes=[%d,%d,%d,%d]) term_diff=(logits=%.6e, hidden=%.6e)\n",
+            n_acc, acc_nodes[0], acc_nodes[1], acc_nodes[2], acc_nodes[3],
+            (double)diff_logits_term, (double)diff_hidden_term);
+    CHECK(diff_logits_term == 0.0f);
+    CHECK(diff_hidden_term == 0.0f);
+
+    /* 3c. Step BOTH sessions forward by 2 more tokens after tree compaction to prove KV + conv_all state is 0-ULP identical! */
+    setenv("INK_NO_SPEC", "1", 1);
+    CHECK(ink_step(s_seq, bonus_tok, 1) == 0);
+    CHECK(ink_step(s_tree, bonus_tok, 1) == 0);
+    float diff_post1_logits = max_abs_diff_f32(ink_logits(s_tree), ink_logits(s_seq), nv);
+    float diff_post1_hidden = max_abs_diff_f32(ink_hidden(s_tree), ink_hidden(s_seq), d_emb);
+    int32_t g4 = ink_sample(s_seq, &greedy_sp, &rng_seq);
+    CHECK(ink_sample(s_tree, &greedy_sp, &rng_tree) == g4);
+    CHECK(ink_step(s_seq, g4, 1) == 0);
+    CHECK(ink_step(s_tree, g4, 1) == 0);
+    float diff_post2_logits = max_abs_diff_f32(ink_logits(s_tree), ink_logits(s_seq), nv);
+    unsetenv("INK_NO_SPEC");
+
+    fprintf(stderr, "[rc10e-test] post-compaction T=1 follow-up diff=(step1_logits=%.6e, step1_hid=%.6e, step2_logits=%.6e)\n",
+            (double)diff_post1_logits, (double)diff_post1_hidden, (double)diff_post2_logits);
+    CHECK(diff_post1_logits == 0.0f);
+    CHECK(diff_post1_hidden == 0.0f);
+    CHECK(diff_post2_logits == 0.0f);
+
+    InkRc10Stats tst;
+    ink_session_get_rc10_stats(s_tree, &tst);
+    CHECK(tst.tree_rounds == 1 && tst.tree_nodes_verified == 8 && tst.tree_accepted == 3);
+
+    ink_close(s_tree);
+    ink_close(s_seq);
+    unlink(lora_path);
+    unlink(model_path);
+    rmdir(dir);
+    return 0;
+}
+
+/* ---- 4. RC-10F (#1260): OpenAI prediction (string & array), spec_context_snippets, --workspace-index confinement, and --zdr zero-leakage ---- */
+
+static int test_rc10f_zdr_isolation_and_workspace_index(const char *kernels_path) {
+    /* 4a. HTTP JSON parser check: prediction string, prediction content-part array, spec_context_snippets, spec_context_files */
+    {
+        const char *j1 = "{\"model\":\"inkling-2-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                         "\"prediction\":{\"type\":\"content\",\"content\":[{\"type\":\"text\",\"text\":\"alpha \"},{\"type\":\"text\",\"text\":\"beta\"}]},"
+                         "\"spec_context_snippets\":[\"snip_one\",{\"path\":\"x.ts\",\"content\":\"snip_two\"}],"
+                         "\"spec_context_files\":[\"good.c\",\"../outside.c\"]}";
+        Req r1;
+        CHECK(parse_request_json(j1, strlen(j1), &r1) == 0);
+        CHECK(r1.prediction.data != NULL && strcmp(r1.prediction.data, "alpha beta") == 0);
+        CHECK(r1.spec_corpus_hints.data != NULL &&
+              strstr(r1.spec_corpus_hints.data, "snip_one") != NULL &&
+              strstr(r1.spec_corpus_hints.data, "snip_two") != NULL);
+        CHECK(r1.n_spec_files == 2);
+        req_free(&r1);
+
+        const char *j2 = "{\"model\":\"inkling-2-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                         "\"prediction\":{\"type\":\"content\",\"content\":\"plain_pred_str\"}}";
+        Req r2;
+        CHECK(parse_request_json(j2, strlen(j2), &r2) == 0);
+        CHECK(r2.prediction.data != NULL && strcmp(r2.prediction.data, "plain_pred_str") == 0);
+        req_free(&r2);
+    }
+
+    char dir_tpl[] = "/tmp/oa-rc10f-zdr-XXXXXX";
+    char *dir = mkdtemp(dir_tpl);
+    CHECK(dir != NULL);
+    char model_path[512], lora_path[512], repo_dir[512], outside_path[512];
+    snprintf(model_path, sizeof model_path, "%s/synth-inkling.gguf", dir);
+    snprintf(lora_path, sizeof lora_path, "%s/synth-surgical-l1-2.gguf", dir);
+    snprintf(repo_dir, sizeof repo_dir, "%s/wsrepo", dir);
+    snprintf(outside_path, sizeof outside_path, "%s/outside_secret.c", dir);
+    CHECK(write_synth_inkling_gguf(model_path, lora_path) == 0);
+    CHECK(mkdir(repo_dir, 0700) == 0);
+
+    /* Write tracked file, untracked file, and outside file + symlink inside repo_dir */
+    {
+        FILE *fo = fopen(outside_path, "wb");
+        CHECK(fo != NULL);
+        fprintf(fo, "int XYZZY_OUTSIDE_SECRET_MARKER = 999111;\n");
+        fclose(fo);
+
+        char tracked_p[560], untracked_p[560], link_p[560];
+        snprintf(tracked_p, sizeof tracked_p, "%s/tracked.c", repo_dir);
+        snprintf(untracked_p, sizeof untracked_p, "%s/untracked.c", repo_dir);
+        snprintf(link_p, sizeof link_p, "%s/escape_link.c", repo_dir);
+        FILE *ft = fopen(tracked_p, "wb");
+        CHECK(ft != NULL);
+        fprintf(ft, "int TRACKED_WORKSPACE_SYMBOL_ALPHA = 424242;\n");
+        fclose(ft);
+        FILE *fu = fopen(untracked_p, "wb");
+        CHECK(fu != NULL);
+        fprintf(fu, "int QWQWQ_UNTRACKED_MARKER = 888777;\n");
+        fclose(fu);
+        CHECK(symlink(outside_path, link_p) == 0);
+
+        char cmd[4096];
+        snprintf(cmd, sizeof cmd,
+                 "git -C '%s' init -q && git -C '%s' config user.email t@example.com && git -C '%s' config user.name t && git -C '%s' add tracked.c escape_link.c",
+                 repo_dir, repo_dir, repo_dir, repo_dir);
+        CHECK(system(cmd) == 0);
+    }
+
+    char err[512] = {0};
+    InkSession *s = NULL;
+    CHECK(ink_open_lora(model_path, kernels_path, lora_path, 512, 0, &s, err, sizeof err) == 0);
+
+    /* 4b. Verify --workspace-index loads ONLY git-tracked files strictly within realpath(repo_dir) (rejects escape_link.c & untracked.c!) */
+    int nw = ink_load_workspace_index_dir(s, repo_dir, 16LL * 1024LL * 1024LL, err, sizeof err);
+    CHECK(nw > 8);
+    InkRc10Stats wst;
+    ink_session_get_rc10_stats(s, &wst);
+    CHECK(wst.workspace_index_bytes > 0 && wst.workspace_index_bytes <= 16LL * 1024LL * 1024LL);
+    /* Tokenize "XYZZY_OUTSIDE", "QWQWQ_UNTRACKED", and "TRACKED_WORKSPACE" to verify confinement! */
+    {
+        int32_t out_probe[32] = {0}, unt_probe[32] = {0}, trk_probe[32] = {0};
+        int no = ink_encode(s, "XYZZY_OUTSIDE", 13, out_probe, 32, 0);
+        int nu = ink_encode(s, "QWQWQ_UNTRACKED", 15, unt_probe, 32, 0);
+        int nt_ok = ink_encode(s, "TRACKED_WORKSPACE", 17, trk_probe, 32, 0);
+        CHECK(no >= 6 && nu >= 6 && nt_ok >= 6);
+        int32_t cand[8] = {0};
+        CHECK(ink_propose_workspace_ngram(s, out_probe, 5, cand, 4) == 0);
+        CHECK(ink_propose_workspace_ngram(s, unt_probe, 5, cand, 4) == 0);
+        CHECK(ink_propose_workspace_ngram(s, trk_probe, 5, cand, 4) > 0);
+    }
+
+    /* 4c. Switch to --zdr mode: verify --workspace-index is refused, and verify Turn-1 prediction + spec_context_snippets
+       deliver 100% exact greedy parity with 0 extra prompt tokens and 0 cross-request leakage after wipe! */
+    ink_session_set_cache_policy(s, 1ULL, 1000LL, 5000LL, 1);
+    CHECK(ink_load_workspace_index_dir(s, repo_dir, 16LL * 1024LL * 1024LL, err, sizeof err) < 0);
+
+    const int32_t prompt[12] = { 256, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 };
+    InkSampleParams greedy_sp = { .temperature = 0.0f, .top_p = 1.0f, .top_k = 1 };
+    uint64_t rng = 4242ULL;
+    int32_t gold[16] = {0};
+
+    setenv("INK_NO_SPEC", "1", 1);
+    ink_reset(s);
+    CHECK(ink_prefill(s, prompt, 12, 1) == 0);
+    CHECK(ink_pos(s) == 12);
+    for (int i = 0; i < 16; i++) {
+        gold[i] = ink_sample(s, &greedy_sp, &rng);
+        if (i + 1 < 16) CHECK(ink_step(s, gold[i], 1) == 0);
+    }
+    unsetenv("INK_NO_SPEC");
+
+    /* Request 1 in --zdr WITH prediction + request-scoped workspace tokens:
+       verify 0 extra prompt tokens (ink_pos == 12) + 100% exact greedy parity + spec_drafted > 0! */
+    ink_reset(s);
+    CHECK(ink_prefill(s, prompt, 12, 1) == 0);
+    int32_t pred_seq[20];
+    pred_seq[0] = prompt[9]; pred_seq[1] = prompt[10]; pred_seq[2] = prompt[11];
+    for (int i = 0; i < 16; i++) pred_seq[3 + i] = gold[i];
+    pred_seq[19] = -1;
+    ink_set_prediction(s, pred_seq, 19);
+    ink_set_request_workspace_tokens(s, pred_seq, 20);
+    CHECK(ink_pos(s) == 12); /* 0 extra prompt tokens! */
+
+    int32_t got[16] = {0};
+    rng = 4242ULL;
+    for (int i = 0; i < 16; i++) {
+        got[i] = ink_sample(s, &greedy_sp, &rng);
+        CHECK(got[i] == gold[i]);
+        if (i + 1 < 16) CHECK(ink_step(s, got[i], 1) == 0);
+    }
+    InkRc10Stats st1;
+    ink_session_get_rc10_stats(s, &st1);
+    CHECK(st1.spec_drafted > 0 && st1.spec_accepted > 0);
+
+    /* Slot release / request completion wipe: prove 100% cryptographic zeroization of prediction, req_ws, and ngram table! */
+    uint64_t wipes = ink_clear_request_spec_context(s);
+    CHECK(wipes == 1);
+    CHECK(ink_verify_zdr_spec_zeroed(s) == 1);
+
+    /* Request 2 in --zdr without prediction/snippets: verify 0 leaked N-gram proposals from Request 1! */
+    ink_reset(s);
+    int32_t r2_probe[5] = { prompt[9], prompt[10], prompt[11], gold[0], gold[1] };
+    int32_t r2_cand[8] = {0};
+    CHECK(ink_propose_workspace_ngram(s, r2_probe, 5, r2_cand, 4) == 0);
+
+    fprintf(stderr, "[rc10f-test] ZDR prediction+snippets parity 16/16 exact, 0 prompt overhead, wipes=%llu, 0 leaked bytes!\n",
+            (unsigned long long)wipes);
+
+    ink_close(s);
+    {
+        char cmd[1024];
+        snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
+        if (system(cmd) != 0) {}
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *kernels = (argc > 1) ? argv[1] : NULL;
-    char kbuf[4096];
+    char kbuf[4200];
     if (!kernels) kernels = default_kernels(argv[0], kbuf, sizeof kbuf);
     if (test_authority_rc10_primitives() != 0) return 1;
     if (!kernels) {
@@ -713,6 +1045,8 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (test_gpu_session_l2_varloop_and_scaffold(kernels) != 0) return 1;
+    if (test_gpu_tree_spec_zero_ulp_parity(kernels) != 0) return 1;
+    if (test_rc10f_zdr_isolation_and_workspace_index(kernels) != 0) return 1;
     printf("inkling_rc10_l2_varloop_test: PASS\n");
     return 0;
 }

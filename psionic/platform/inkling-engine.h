@@ -271,7 +271,62 @@ typedef struct {
     uint64_t graph_replays;
     uint64_t graph_recapture_stalls;
     int      sm120_fp4_fp8_active;
+    uint64_t tree_rounds;
+    uint64_t tree_nodes_verified;
+    uint64_t tree_accepted;
+    uint64_t zdr_ngram_wipes;
+    int64_t  workspace_index_bytes;
+    int      rc10c_exec_mode;
 } InkRc10Stats;
+
+/* RC-10E (psionic#1261): Compact 256 B device-resident confidence-guided tree descriptor (nb <= 32).
+   parent[t] doubles as conv_anc(t-1), while conv_anc2[t] / conv_anc3[t] hold conv_anc(t-2) / conv_anc(t-3)
+   (>= 0 for in-tree ancestor node index, or -1/-2/-3 for pre-verify shortconv ring history). */
+typedef struct {
+    uint32_t attn_mask[32];  /* 128 B: bit j set iff node j (0 <= j <= i) is a causal ancestor of node i */
+    int8_t   parent[32];     /*  32 B: parent node index in [0..i-1], -1 for root 0 (also conv_anc t-1) */
+    uint8_t  depth[32];      /*  32 B: causal position offset from pos0 (depth[0] = 0) */
+    int8_t   conv_anc2[32];  /*  32 B: causal shortconv predecessor t-2 (>=0 tree node, -1/-2/-3 ring) */
+    int8_t   conv_anc3[32];  /*  32 B: causal shortconv predecessor t-3 (>=0 tree node, -1/-2/-3 ring) */
+} InkTreeDesc;
+_Static_assert(sizeof(InkTreeDesc) == 256, "InkTreeDesc must be exactly 256 bytes");
+
+static inline int8_t ink_tree_conv_anc(const InkTreeDesc *td, int t, int lag) {
+    if (!td || t < 0 || t >= 32) return -1;
+    if (lag <= 0) return td->parent[t];
+    if (lag == 1) return td->conv_anc2[t];
+    return td->conv_anc3[t];
+}
+
+static inline void ink_tree_desc_pack_coax(InkTreeDesc *dst, int nb,
+                                           const int8_t *parent, const uint8_t *depth,
+                                           const uint32_t *attn_mask, const int8_t *conv_anc3_flat) {
+    if (!dst) return;
+    for (int i = 0; i < 32; i++) {
+        if (i < nb) {
+            dst->attn_mask[i] = attn_mask[i];
+            dst->parent[i]    = parent[i];
+            dst->depth[i]     = depth[i];
+            dst->conv_anc2[i] = conv_anc3_flat[i * 3 + 1];
+            dst->conv_anc3[i] = conv_anc3_flat[i * 3 + 2];
+        } else {
+            dst->attn_mask[i] = 0u;
+            dst->parent[i]    = -1;
+            dst->depth[i]     = 0u;
+            dst->conv_anc2[i] = -2;
+            dst->conv_anc3[i] = -3;
+        }
+    }
+}
+
+/* Verify a branching speculative token tree of nb nodes (1 <= nb <= 32, tokens[0] = anchor) in a single
+   target pass with exact causal ancestor masking + 4-tap shortconv ancestor taps, compacting the winning
+   root-to-terminal branch into KV + shortconv state. Returns accepted_draft (0..nb-1), or -1 on error. */
+int  ink_verify_tree(InkSession *s, const int32_t *tokens, int nb,
+                     const InkTreeDesc *tree,
+                     const InkSampleParams *p, uint64_t *rng_state,
+                     int32_t *out_accepted_path, int32_t *out_committed_tokens,
+                     int32_t *out_next_token);
 
 /* Configure dynamic varloop (K=min_loops vs K=loop_count) via #authority inkling_varloop_admit_policy.
    When lossless != 0 (--varloop-lossless), K=2 drafts are verified by a K=3 target batch so greedy
@@ -281,5 +336,14 @@ int  ink_session_set_varloop(InkSession *s, int enabled, int lossless,
 void ink_session_get_rc10_stats(const InkSession *s, InkRc10Stats *out);
 /* Feed tokenized workspace AST / corpus hints into the 0.010 us rolling-hash N-gram index (no-op in ZDR mode). */
 void ink_session_feed_workspace_tokens(InkSession *s, const int32_t *tokens, int n_tokens);
+
+/* RC-10F (psionic#1260): Request-scoped workspace snippets (active even in --zdr with 0 prompt token overhead,
+   cryptographically wiped on request exit) + bounded (<= 16 MiB) git-tracked --workspace-index <dir> loader. */
+void     ink_set_request_workspace_tokens(InkSession *s, const int32_t *tokens, int n_tokens);
+uint64_t ink_clear_request_spec_context(InkSession *s);
+int      ink_load_workspace_index_dir(InkSession *s, const char *dir_path, int64_t max_bytes,
+                                      char *err, size_t err_bytes);
+int      ink_verify_zdr_spec_zeroed(const InkSession *s);
+int      ink_propose_workspace_ngram(InkSession *s, const int32_t *ctx, int ctx_len, int32_t *out_draft, int max_k);
 
 #endif

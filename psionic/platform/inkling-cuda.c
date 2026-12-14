@@ -22,6 +22,7 @@
    even the smallest cache is refused with a message instead of running out
    of memory. */
 #include "inkling-engine.h"
+#include "inkling-workspace.h"
 #include "inkling-gguf.h"
 #include "inkling-safetensors.h"
 #include "cuda-host.h"
@@ -33,6 +34,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 
 #define INK_CUDA_TYPE_MXFP8  1001u
 #define INK_CUDA_TYPE_NVFP4  1002u
@@ -397,6 +401,10 @@ typedef struct {
     uint32_t dspark_abs_pos;
     uint32_t dspark_toks[8];
     float    dspark_probs[8];
+    uint32_t dspark_tree_toks[24];
+    float    dspark_tree_probs[24];
+    uint32_t tree_desc_u32[64];
+    uint32_t tree_path_u32[32];
     uint8_t  embd_stage[32 * 2304 * 4];
 } InkCudaPinnedDma;
 
@@ -426,7 +434,10 @@ typedef struct {
     PcBuffer q_rot, k_rot, v_blk, attn_sk_o, attn_sk_ms;
     PcBuffer gu_f32, mlp_bf16, markov_in_bf16, rnn_ctx;
     PcBuffer rnn_state, rnn_state2, rnn_latent, base_logits;
-    PcBuffer s1_m, s1_i, s1_s, draft_toks, draft_probs, dev_pos;
+    PcBuffer s1_m, s1_i, s1_s, draft_toks, draft_probs, tree_toks, tree_probs, dev_pos;
+    int32_t  last_tree_toks[24];
+    float    last_tree_probs[24];
+    int      has_tree_cands;
     uint32_t pos_host;
     PcGraph  draft_graph[8];
     PcGraph  absorb_graph[33][33];
@@ -526,9 +537,26 @@ struct InkSession {
     PcKernel k_tc_moe_gu_situ_dp4a_nb16;
     PcKernel k_tc_moe_dn_dp4a_nb16;
     PcKernel k_tc_bf16_to_q8_1;
+    PcKernel k_tc_attn_gqa3_sk;
+    PcKernel k_tc120_mxfp8_moe_gu_situ_swz_nb16;
+    PcKernel k_tc120_mxfp8_moe_dn_swz_16_nb16;
+    PcKernel k_tc120_attn_post_ffn_prep_b1;
+    PcKernel k_tc120_rmsn_mxfp8_pdl;
+    PcKernel k_tc120_rmsn_nvfp4_pdl;
+    PcKernel k_tc_softcap_top2_s1;
+    PcKernel k_tc_top2_s2;
+    PcKernel k_tc_tree_conv_commit_32;
+    PcKernel k_tc_tree_kv_compact_all;
+    PcKernel k_tc_tree_taps_compact;
+    PcKernel k_tc_dspark_markov_step;
+    PcKernel k_tc_dspark_fold_topk3_s1;
+    PcKernel k_tc_dspark_logits_topk3_s2;
     int dp4a_q8_ready;
     int mxfp8_attn_swz;
     int nvfp4_moe_swz;
+    int mxfp8_moe_swz;
+    int rc10c_exec_mode;
+    int topk_gpu_dirty;
     PcBuffer coop_bar;
     PcBuffer coop_ldesc;
     PcBuffer ctrl_bf16_dev;
@@ -613,6 +641,7 @@ struct InkSession {
     PcGraph  decode_graph[2];                        /* full-step resident decode graphs [compute_logits] */
     PcGraph  varloop_fast_graph;                     /* K=min_loops (2) fast decode graph for varloop */
     PcGraph  verify_graph[33];                       /* full-step resident speculative verify graphs [nb = 2..32] */
+    PcGraph  tree_verify_graph[33];                  /* full-step resident tree verify graphs [nb = 2..32] */
     PcGraph  stream_seg[INK_MAX_SLOTS];              /* streaming decode graphs between expert syncs */
     PcGraph  stream_tail[2];                         /* streaming decode final MoE + optional logits [compute_logits] */
     int      seg_ip[INK_MAX_SLOTS];                  /* physical layer ip for each streaming segment */
@@ -658,6 +687,15 @@ struct InkSession {
     int32_t *ws_toks;
     int      ws_len;
     int      ws_cap;
+    int32_t *req_ws_toks;
+    int      req_ws_len;
+    int      req_ws_cap;
+    int32_t *eff_ws_toks;
+    int      eff_ws_len;
+    int      eff_ws_cap;
+    char     ws_root_dir[1024];
+    int64_t  workspace_index_bytes;
+    uint64_t zdr_ngram_wipes;
     uint64_t ngram_proposals;
     uint64_t ngram_drafted;
 
@@ -678,11 +716,25 @@ struct InkSession {
     uint32_t spec_topk_ids_host[32 * 256 * 16];
     float    spec_topk_vals_host[32 * 256 * 16];
     int32_t  spec_q[32];
+    int      spec_slot_map[32];
     int      spec_head;
     int      spec_tail;
     int      spec_active_idx;                        /* >= 0: active logits/hidden live in spec_logits/spec_hidden[idx] */
     int      conv_pending_nb;                        /* total tokens run in last verify batch */
     int      conv_pending_n;                         /* how many of those tokens have been consumed */
+    int      conv_pending_tree;
+    int      conv_pending_pos0;
+    int32_t  conv_pending_path[32];
+    int      dspark_pending_tree;
+    int32_t  dspark_pending_path[32];
+    InkTreeDesc cur_tree;
+    PcBuffer tree_desc_buf;
+    PcBuffer tree_path_buf;
+    PcBuffer tree_kv_ptrs;
+    int      tree_active;
+    uint64_t tree_rounds;
+    uint64_t tree_nodes_verified;
+    uint64_t tree_accepted;
     int32_t *tok_hist;                               /* [max_ctx] prompt + generated tokens for PLD */
     int      tok_hist_len;
     int32_t *pred_toks;                              /* optional OpenAI prediction token buffer */
@@ -817,6 +869,20 @@ static int call_k(InkSession *s, int k, int64_t items, int count, const PcArg *a
             if (st == PC_OK) s->slot_graph_bucket.pdl_launches++;
         } else {
             st = pc_launch_groups(s->k_tc_copy_f32, g, 256, args, 3, s->stream);
+        }
+    } else if (k == K_RMSN_MXFP8 && count == 14 && items > 0 && s->k_tc120_rmsn_mxfp8_pdl && !s->profile && args[0].i <= 2304) {
+        if (s->use_sm120_pdl) {
+            st = ps_cuda_launch_groups_pdl(s->k_tc120_rmsn_mxfp8_pdl, items, 256, args, 14, s->stream, 1);
+            if (st == PC_OK) s->slot_graph_bucket.pdl_launches++;
+        } else {
+            st = pc_launch_groups(s->k_tc120_rmsn_mxfp8_pdl, items, 256, args, 14, s->stream);
+        }
+    } else if (k == K_RMSN_NVFP4 && count == 10 && items > 0 && s->k_tc120_rmsn_nvfp4_pdl && !s->profile && args[0].i <= 2304) {
+        if (s->use_sm120_pdl) {
+            st = ps_cuda_launch_groups_pdl(s->k_tc120_rmsn_nvfp4_pdl, items, 256, args, 10, s->stream, 1);
+            if (st == PC_OK) s->slot_graph_bucket.pdl_launches++;
+        } else {
+            st = pc_launch_groups(s->k_tc120_rmsn_nvfp4_pdl, items, 256, args, 10, s->stream);
         }
     } else if (k_threads[k] > 1) {
         if (s->use_sm120_pdl) {
@@ -1223,8 +1289,8 @@ static int repack_q8_to_mxfp8_dev(InkSession *s, const uint8_t *src, PcBuffer ds
 }
 
 /* Repack Q8_0 -> MXFP8 and swizzle into 16-row uint4 MMA-coalesced layout on device. */
-static int repack_q8_to_mxfp8_swz_dev(InkSession *s, const uint8_t *src, PcBuffer dst, int64_t rows, int64_t cols) {
-    if (repack_q8_to_mxfp8_dev(s, src, dst, rows, cols, 0)) return 1;
+static int repack_q8_to_mxfp8_swz_dev(InkSession *s, const uint8_t *src, PcBuffer dst, int64_t rows, int64_t cols, int64_t pair) {
+    if (repack_q8_to_mxfp8_dev(s, src, dst, rows, cols, pair)) return 1;
     size_t raw_bytes = (size_t)rows * (size_t)(cols / 32) * 33;
     if (raw_bytes > s->stage_bytes) {
         snprintf(s->error, sizeof s->error, "staging buffer too small for MXFP8 swizzle (%zu > %zu)", raw_bytes, s->stage_bytes);
@@ -1307,7 +1373,9 @@ static int load_expert(InkSession *s, int ip, int e, int slot) {
             free(rep);
         }
     } else if (c->gu_type == INK_CUDA_TYPE_MXFP8 && L->ffn_gate_up_exps.type == INK_GGML_Q8_0) {
-        rc_gu = repack_q8_to_mxfp8_dev(s, gu, c->gu + (uint64_t)slot * c->gu_bytes, 2 * hp->n_ff_exp, hp->n_embd, hp->n_ff_exp);
+        rc_gu = s->mxfp8_moe_swz
+            ? repack_q8_to_mxfp8_swz_dev(s, gu, c->gu + (uint64_t)slot * c->gu_bytes, 2 * hp->n_ff_exp, hp->n_embd, hp->n_ff_exp)
+            : repack_q8_to_mxfp8_dev(s, gu, c->gu + (uint64_t)slot * c->gu_bytes, 2 * hp->n_ff_exp, hp->n_embd, hp->n_ff_exp);
     } else if (L->ffn_gate_up_exps.type == INK_GGML_Q8_0 && c->gu_type == INK_GGML_IQ4_NL) {
         rc_gu = relayout_q8_to_iq4(s, gu, c->gu + (uint64_t)slot * c->gu_bytes, 2 * hp->n_ff_exp, hp->n_embd / 32, hp->n_ff_exp);
     } else if (L->ffn_gate_up_exps.type == c->gu_type) {
@@ -1329,7 +1397,9 @@ static int load_expert(InkSession *s, int ip, int e, int slot) {
         free(rep);
         return rc_dn;
     } else if (c->dn_type == INK_CUDA_TYPE_MXFP8 && L->ffn_down_exps.type == INK_GGML_Q8_0) {
-        return repack_q8_to_mxfp8_dev(s, dn, c->dn + (uint64_t)slot * c->dn_bytes, hp->n_embd, hp->n_ff_exp, 0);
+        return s->mxfp8_moe_swz
+            ? repack_q8_to_mxfp8_swz_dev(s, dn, c->dn + (uint64_t)slot * c->dn_bytes, hp->n_embd, hp->n_ff_exp, 0)
+            : repack_q8_to_mxfp8_dev(s, dn, c->dn + (uint64_t)slot * c->dn_bytes, hp->n_embd, hp->n_ff_exp, 0);
     } else if (L->ffn_down_exps.type == INK_GGML_Q8_0 && c->dn_type == INK_GGML_IQ4_NL) {
         return relayout_q8_to_iq4(s, dn, c->dn + (uint64_t)slot * c->dn_bytes, hp->n_embd, hp->n_ff_exp / 32, 0);
     } else if (L->ffn_down_exps.type == c->dn_type) {
@@ -1908,10 +1978,6 @@ static int run_moe_mma_group(InkSession *s, int ip, int64_t gu_q8, int64_t dn_q8
             a_u32v(s->moe_hid_bf16, 0, (int64_t)n_entries * (n_ff / 4)),
             a_u32v(s->moe_hid_sc, 0, (int64_t)n_entries * (n_ff / 128)),
         };
-        PcStatus st1 = s->use_sm120_pdl
-            ? ps_cuda_launch_groups_pdl(s->k_tc120_mxfp8_moe_gu_situ_nb16, (int64_t)n_tasks * (n_ff / 128), 128, gs_args, 18, s->stream, 1)
-            : pc_launch_groups(s->k_tc120_mxfp8_moe_gu_situ_nb16, (int64_t)n_tasks * (n_ff / 128), 128, gs_args, 18, s->stream);
-        if (st1 != PC_OK) return host_fail(s, "ink_tc120_mxfp8_moe_gu_situ_nb16");
         PcArg dn_args[13] = {
             a_int(d), a_int(n_ff), a_int(dn_tot_w), a_int(dn_tot_w),
             a_view(c->dn, 0, (int64_t)c->cap * dn_tot_w), a_view(c->dn, dn_mx_w * 4, (int64_t)c->cap * dn_tot_w),
@@ -1920,6 +1986,21 @@ static int run_moe_mma_group(InkSession *s, int ip, int64_t gu_q8, int64_t dn_q8
             a_slot, a_base, a_cnt, a_pair,
             a_f32v(s->moe_down_out, 0, (int64_t)s->batch * n_used * d),
         };
+        if (s->mxfp8_moe_swz && s->k_tc120_mxfp8_moe_gu_situ_swz_nb16 && s->k_tc120_mxfp8_moe_dn_swz_16_nb16) {
+            PcStatus st1 = s->use_sm120_pdl
+                ? ps_cuda_launch_groups_pdl(s->k_tc120_mxfp8_moe_gu_situ_swz_nb16, (int64_t)n_tasks * (n_ff / 32), 128, gs_args, 18, s->stream, 1)
+                : pc_launch_groups(s->k_tc120_mxfp8_moe_gu_situ_swz_nb16, (int64_t)n_tasks * (n_ff / 32), 128, gs_args, 18, s->stream);
+            if (st1 != PC_OK) return host_fail(s, "ink_tc120_mxfp8_moe_gu_situ_swz_nb16(grp)");
+            PcStatus st2 = s->use_sm120_pdl
+                ? ps_cuda_launch_groups_pdl(s->k_tc120_mxfp8_moe_dn_swz_16_nb16, (int64_t)n_tasks * (d / 16), 32, dn_args, 13, s->stream, 1)
+                : pc_launch_groups(s->k_tc120_mxfp8_moe_dn_swz_16_nb16, (int64_t)n_tasks * (d / 16), 32, dn_args, 13, s->stream);
+            if (st2 != PC_OK) return host_fail(s, "ink_tc120_mxfp8_moe_dn_swz_16_nb16(grp)");
+            return 0;
+        }
+        PcStatus st1 = s->use_sm120_pdl
+            ? ps_cuda_launch_groups_pdl(s->k_tc120_mxfp8_moe_gu_situ_nb16, (int64_t)n_tasks * (n_ff / 128), 128, gs_args, 18, s->stream, 1)
+            : pc_launch_groups(s->k_tc120_mxfp8_moe_gu_situ_nb16, (int64_t)n_tasks * (n_ff / 128), 128, gs_args, 18, s->stream);
+        if (st1 != PC_OK) return host_fail(s, "ink_tc120_mxfp8_moe_gu_situ_nb16");
         PcStatus st2 = s->use_sm120_pdl
             ? ps_cuda_launch_groups_pdl(s->k_tc120_mxfp8_moe_dn_nb16, (int64_t)n_tasks * ((d + 63) / 64), 128, dn_args, 13, s->stream, 1)
             : pc_launch_groups(s->k_tc120_mxfp8_moe_dn_nb16, (int64_t)n_tasks * ((d + 63) / 64), 128, dn_args, 13, s->stream);
@@ -2117,10 +2198,6 @@ static int dispatch_moe_mma(InkSession *s, int il, int ip, int64_t np, int64_t g
                 a_u32v(s->moe_hid_bf16, 0, n_entries * (n_ff / 4)),
                 a_u32v(s->moe_hid_sc, 0, n_entries * (n_ff / 128)),
             };
-            PcStatus st1 = s->use_sm120_pdl
-                ? ps_cuda_launch_groups_pdl(s->k_tc120_mxfp8_moe_gu_situ_nb16, n_entries * (n_ff / 128), 128, gs_args, 18, s->stream, 1)
-                : pc_launch_groups(s->k_tc120_mxfp8_moe_gu_situ_nb16, n_entries * (n_ff / 128), 128, gs_args, 18, s->stream);
-            if (st1 != PC_OK) return host_fail(s, "ink_tc120_mxfp8_moe_gu_situ_nb16");
             PcArg dn_args[13] = {
                 a_int(d), a_int(n_ff), a_int(dn_tot_w), a_int(dn_tot_w),
                 a_view(c->dn, 0, (int64_t)c->cap * dn_tot_w), a_view(c->dn, dn_mx_w * 4, (int64_t)c->cap * dn_tot_w),
@@ -2129,10 +2206,25 @@ static int dispatch_moe_mma(InkSession *s, int il, int ip, int64_t np, int64_t g
                 a_slot, a_base, a_cnt, a_pair,
                 a_f32v(s->moe_down_out, 0, (int64_t)s->batch * n_used * d),
             };
-            PcStatus st2 = s->use_sm120_pdl
-                ? ps_cuda_launch_groups_pdl(s->k_tc120_mxfp8_moe_dn_nb16, n_entries * ((d + 63) / 64), 128, dn_args, 13, s->stream, 1)
-                : pc_launch_groups(s->k_tc120_mxfp8_moe_dn_nb16, n_entries * ((d + 63) / 64), 128, dn_args, 13, s->stream);
-            if (st2 != PC_OK) return host_fail(s, "ink_tc120_mxfp8_moe_dn_nb16");
+            if (s->mxfp8_moe_swz && s->k_tc120_mxfp8_moe_gu_situ_swz_nb16 && s->k_tc120_mxfp8_moe_dn_swz_16_nb16) {
+                PcStatus st1 = s->use_sm120_pdl
+                    ? ps_cuda_launch_groups_pdl(s->k_tc120_mxfp8_moe_gu_situ_swz_nb16, n_entries * (n_ff / 32), 128, gs_args, 18, s->stream, 1)
+                    : pc_launch_groups(s->k_tc120_mxfp8_moe_gu_situ_swz_nb16, n_entries * (n_ff / 32), 128, gs_args, 18, s->stream);
+                if (st1 != PC_OK) return host_fail(s, "ink_tc120_mxfp8_moe_gu_situ_swz_nb16");
+                PcStatus st2 = s->use_sm120_pdl
+                    ? ps_cuda_launch_groups_pdl(s->k_tc120_mxfp8_moe_dn_swz_16_nb16, n_entries * (d / 16), 32, dn_args, 13, s->stream, 1)
+                    : pc_launch_groups(s->k_tc120_mxfp8_moe_dn_swz_16_nb16, n_entries * (d / 16), 32, dn_args, 13, s->stream);
+                if (st2 != PC_OK) return host_fail(s, "ink_tc120_mxfp8_moe_dn_swz_16_nb16");
+            } else {
+                PcStatus st1 = s->use_sm120_pdl
+                    ? ps_cuda_launch_groups_pdl(s->k_tc120_mxfp8_moe_gu_situ_nb16, n_entries * (n_ff / 128), 128, gs_args, 18, s->stream, 1)
+                    : pc_launch_groups(s->k_tc120_mxfp8_moe_gu_situ_nb16, n_entries * (n_ff / 128), 128, gs_args, 18, s->stream);
+                if (st1 != PC_OK) return host_fail(s, "ink_tc120_mxfp8_moe_gu_situ_nb16");
+                PcStatus st2 = s->use_sm120_pdl
+                    ? ps_cuda_launch_groups_pdl(s->k_tc120_mxfp8_moe_dn_nb16, n_entries * ((d + 63) / 64), 128, dn_args, 13, s->stream, 1)
+                    : pc_launch_groups(s->k_tc120_mxfp8_moe_dn_nb16, n_entries * ((d + 63) / 64), 128, dn_args, 13, s->stream);
+                if (st2 != PC_OK) return host_fail(s, "ink_tc120_mxfp8_moe_dn_nb16");
+            }
         } else if (ffn_pq == 2 && s->dp4a_q8_ready && s->k_tc_moe_gu_situ_dp4a_nb16 && s->k_tc_moe_dn_dp4a_nb16) {
             int64_t gu_words = (int64_t)((size_t)c->cap * c->gu_bytes / 4);
             int64_t dn_words = (int64_t)((size_t)c->cap * c->dn_bytes / 4);
@@ -2187,12 +2279,31 @@ static int dispatch_moe_mma(InkSession *s, int il, int ip, int64_t np, int64_t g
                  a_f32v(s->moe_down_out, 0, (int64_t)s->batch * n_used * d));
         }
         int ablate_ip = (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_MOE));
+        PcArg tree_arg = (s->tree_active && s->tree_desc_buf) ? a_u32v(s->tree_desc_buf, 0, 64) : a_u32v(s->dummy_f32, 0, 64);
+        int64_t mr_log_flags = (s->spec_recording ? 1 : 0) | (s->tree_active ? 2 : 0);
         if (ablate_ip) {
             CALL(s, K_MOE_SUM_DOWN, np * d, a_int(d), a_int(np), a_int(n_used),
                  a_f32v(s->moe_down_out, 0, np * n_used * d), a_f32v(s->o_raw, 0, np * d));
             CALL(s, K_ABLATE_DIR, np, a_int(d), a_int((int64_t)(1 + ip) * d),
                  a_f32v(s->ablate_dirs, 0, (1 + hp->n_phys) * d), a_f32v(s->o_raw, 0, np * d));
-            if (s->spec_recording) {
+            if (s->k_tc_attn_post_nb16) {
+                int64_t n_kv = hp->n_head_kv * hp->head_dim;
+                int64_t slot_ch = 2 * n_kv + 2 * d;
+                int64_t lcap = s->spec_log_cap > 0 ? s->spec_log_cap : 16;
+                int64_t log_off = (int64_t)il * lcap * slot_ch + 2 * lcap * n_kv + lcap * d;
+                int64_t rg = (d + 63) / 64;
+                PcArg apa[12] = {
+                    a_int(d), a_int(np), a_int(1), a_int(0), a_int(mr_log_flags),
+                    a_f32v(s->o_raw, 0, np * d),
+                    a_tensor_f32(s, &L->ffn_post_conv), a_f32v(s->conv_fo[il], 0, d * 3),
+                    s->spec_recording ? a_f32v(s->spec_raw_log, log_off, lcap * d) : a_f32v(s->dummy_f32, 0, 64),
+                    a_f32v(s->cur, 0, np * d), a_f32v(s->dummy_f32, 0, 64), tree_arg,
+                };
+                PcStatus apst = s->use_sm120_pdl
+                    ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_nb16, rg, 64, apa, 12, s->stream, 1)
+                    : pc_launch_groups(s->k_tc_attn_post_nb16, rg, 64, apa, 12, s->stream);
+                if (apst != PC_OK) return host_fail(s, "ink_tc_attn_post_nb16(moe_ablate)");
+            } else if (s->spec_recording) {
                 int64_t n_kv = hp->n_head_kv * hp->head_dim;
                 int64_t slot_ch = 2 * n_kv + 2 * d;
                 int64_t lcap = s->spec_log_cap > 0 ? s->spec_log_cap : 16;
@@ -2212,17 +2323,17 @@ static int dispatch_moe_mma(InkSession *s, int il, int ip, int64_t np, int64_t g
             int64_t bak_off = ((int64_t)il * slot_ch + 2 * n_kv + d) * 3;
             int64_t log_off = (int64_t)il * lcap * slot_ch + 2 * lcap * n_kv + lcap * d;
             int64_t rg = (d + 63) / 64;
-            PcArg mra[10] = {
-                a_int(d), a_int(np), a_int(n_used), a_int(s->spec_recording ? 1 : 0),
+            PcArg mra[11] = {
+                a_int(d), a_int(np), a_int(n_used), a_int(mr_log_flags),
                 a_f32v(s->moe_down_out, 0, np * n_used * d),
                 a_tensor_f32(s, &L->ffn_post_conv), a_f32v(s->conv_fo[il], 0, d * 3),
                 s->spec_recording ? a_f32v(s->spec_conv_bak, bak_off, d * 3) : a_f32v(s->dummy_f32, 0, 64),
                 s->spec_recording ? a_f32v(s->spec_raw_log, log_off, lcap * d) : a_f32v(s->dummy_f32, 0, 64),
-                a_f32v(s->cur, 0, np * d),
+                a_f32v(s->cur, 0, np * d), tree_arg,
             };
             PcStatus mrst = s->use_sm120_pdl
-                ? ps_cuda_launch_groups_pdl(s->k_tc_moe_reduce_post_nb16, rg, 64, mra, 10, s->stream, 1)
-                : pc_launch_groups(s->k_tc_moe_reduce_post_nb16, rg, 64, mra, 10, s->stream);
+                ? ps_cuda_launch_groups_pdl(s->k_tc_moe_reduce_post_nb16, rg, 64, mra, 11, s->stream, 1)
+                : pc_launch_groups(s->k_tc_moe_reduce_post_nb16, rg, 64, mra, 11, s->stream);
             if (mrst != PC_OK) return host_fail(s, "ink_tc_moe_reduce_post_nb16");
         } else if (s->spec_recording) {
             int64_t n_kv = hp->n_head_kv * hp->head_dim;
@@ -2655,14 +2766,16 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
     int64_t kv_cap = s->kv_cap[il];
     int64_t kv_u16 = kv_cap * (s->kv_fp8 ? (n_kv / 2) : n_kv);
     int64_t lcap_kv = s->spec_log_cap > 0 ? s->spec_log_cap : 16;
+    PcArg tree_arg = (s->tree_active && s->tree_desc_buf) ? a_u32v(s->tree_desc_buf, 0, 64) : a_u32v(s->dummy_f32, 0, 64);
+    int64_t ap_log_flags = (s->spec_recording ? 1 : 0) | (s->tree_active ? 2 : 0);
     if (np >= 1 && np <= 32 && hd == 128 && k_dyn == v_dyn && s->k_tc_kv_nb32 &&
         (!s->kv_fp8 || s->sm120_tc_ready)) {
-        int64_t kv_flags = k_dyn | (s->kv_fp8 ? 2 : 0) | (s->spec_recording ? 4 : 0);
+        int64_t kv_flags = k_dyn | (s->kv_fp8 ? 2 : 0) | (s->spec_recording ? 4 : 0) | (s->tree_active ? 8 : 0);
         int64_t slot_ch = 2 * n_kv + 2 * d;
         PcArg log_arg = s->spec_recording
             ? a_f32v(s->spec_raw_log, (int64_t)il * lcap_kv * slot_ch, 2 * lcap_kv * n_kv)
             : a_f32v(s->dummy_f32, 0, 64);
-        PcArg kv_args[20] = {
+        PcArg kv_args[21] = {
             a_int(n_kv), a_int(np), a_int(kv_flags), a_int(pos_arg), a_int(kv_cap), a_int(lcap_kv),
             a_f32(hp->qk_clip), a_f32(hp->rms_eps),
             a_f32v(s->k_raw, 0, np * n_kv), a_f32v(s->v_raw, 0, np * n_kv),
@@ -2672,11 +2785,11 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
             a_f32v(s->conv_k[il], 0, n_kv * 3), a_f32v(s->conv_v[il], 0, n_kv * 3),
             log_arg,
             a_u16v(s->kv_k[il], 0, kv_u16), a_u16v(s->kv_v[il], 0, kv_u16),
-            a_u32v(s->dev_pos, 0, 1),
+            a_u32v(s->dev_pos, 0, 1), tree_arg,
         };
         PcStatus kst = s->use_sm120_pdl
-            ? ps_cuda_launch_groups_pdl(s->k_tc_kv_nb32, 2 * n_head_kv, 128, kv_args, 20, s->stream, 1)
-            : pc_launch_groups(s->k_tc_kv_nb32, 2 * n_head_kv, 128, kv_args, 20, s->stream);
+            ? ps_cuda_launch_groups_pdl(s->k_tc_kv_nb32, 2 * n_head_kv, 128, kv_args, 21, s->stream, 1)
+            : pc_launch_groups(s->k_tc_kv_nb32, 2 * n_head_kv, 128, kv_args, 21, s->stream);
         if (kst != PC_OK) return host_fail(s, "ink_tc_kv_nb32");
     } else if (np >= 1 && np <= 16 && hd == 128 && k_dyn == v_dyn && lcap_kv == 16) {
         int64_t kv_flags = k_dyn | (s->kv_fp8 ? 2 : 0) | (s->spec_recording ? 4 : 0);
@@ -2749,26 +2862,51 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
     int64_t dims1 = hp->rel_extent | ((int64_t)is_swa << 24) | (hp->swa << 32) | ((int64_t)s->kv_fp8 << 56);
     if (s->use_online_attn && np >= 1 && np <= 32 && s->attn_sk_o) {
         int64_t gqa = n_head / n_head_kv;
-        int64_t q_in_g = gqa < 8 ? gqa : 8;
-        int64_t t_step = 8 / q_in_g;
-        int64_t g_chunks = (gqa + q_in_g - 1) / q_in_g;
-        int64_t oa_items = ((np + t_step - 1) / t_step) * n_head_kv * g_chunks;
         int64_t sk = 16;
-        CALL(s, K_ATTN_ONLINE_SK, oa_items * sk,
-             a_int(dims0), a_int(dims1), a_int(kv_cap), a_int(pos_arg), a_int(np | (sk << 16)),
-             a_f32v(s->q_buf, 0, np * n_q),
-             a_f32v(s->r_buf, 0, np * n_head * n_rel),
-             a_tensor_f32(s, &L->attn_rel_bias),
-             a_f32v(s->sinks_buf, 0, np * n_head),
-             a_u16v(s->kv_k[il], 0, kv_u16),
-             a_u16v(s->kv_v[il], 0, kv_u16),
-             a_f32v(s->attn_sk_o, 0, np * n_head * sk * hd),
-             a_f32v(s->attn_sk_ms, 0, np * n_head * sk * 2),
-             a_int((L->attn_q_clip.present ? 1 : 0) | (L->attn_rel_clip.present ? 2 : 0)),
-             a_f32(hp->qk_clip), a_f32(hp->rel_clip), a_f32(tau_alpha), a_f32(tau_floor),
-             L->attn_q_clip.present ? a_tensor_f32(s, &L->attn_q_clip) : a_f32v(s->dummy_f32, 0, 64),
-             L->attn_rel_clip.present ? a_tensor_f32(s, &L->attn_rel_clip) : a_f32v(s->dummy_f32, 0, 64),
-             a_u32v(s->dev_pos, 0, 1));
+        if (s->k_tc_attn_gqa3_sk && hd == 128 && n_rel <= 16 && n_head_kv > 0 &&
+            (n_head % n_head_kv) == 0 && gqa >= 1 && gqa <= 4 && !s->profile) {
+            int64_t gflags = (L->attn_q_clip.present ? 1 : 0) | (L->attn_rel_clip.present ? 2 : 0) | (s->tree_active ? 4 : 0);
+            PcArg gargs[22] = {
+                a_int(dims0), a_int(dims1), a_int(kv_cap), a_int(pos_arg), a_int(np | (sk << 16)),
+                a_f32v(s->q_buf, 0, np * n_q),
+                a_f32v(s->r_buf, 0, np * n_head * n_rel),
+                a_tensor_f32(s, &L->attn_rel_bias),
+                a_f32v(s->sinks_buf, 0, np * n_head),
+                a_u16v(s->kv_k[il], 0, kv_u16),
+                a_u16v(s->kv_v[il], 0, kv_u16),
+                a_f32v(s->attn_sk_o, 0, np * n_head * sk * hd),
+                a_f32v(s->attn_sk_ms, 0, np * n_head * sk * 2),
+                a_int(gflags),
+                a_f32(hp->qk_clip), a_f32(hp->rel_clip), a_f32(tau_alpha), a_f32(tau_floor),
+                L->attn_q_clip.present ? a_tensor_f32(s, &L->attn_q_clip) : a_f32v(s->dummy_f32, 0, 64),
+                L->attn_rel_clip.present ? a_tensor_f32(s, &L->attn_rel_clip) : a_f32v(s->dummy_f32, 0, 64),
+                a_u32v(s->dev_pos, 0, 1), tree_arg,
+            };
+            PcStatus gst = s->use_sm120_pdl
+                ? ps_cuda_launch_groups_pdl(s->k_tc_attn_gqa3_sk, np * n_head_kv * sk, 128, gargs, 22, s->stream, 1)
+                : pc_launch_groups(s->k_tc_attn_gqa3_sk, np * n_head_kv * sk, 128, gargs, 22, s->stream);
+            if (gst != PC_OK) return host_fail(s, "ink_tc_attn_gqa3_sk");
+        } else {
+            int64_t q_in_g = gqa < 8 ? gqa : 8;
+            int64_t t_step = 8 / q_in_g;
+            int64_t g_chunks = (gqa + q_in_g - 1) / q_in_g;
+            int64_t oa_items = ((np + t_step - 1) / t_step) * n_head_kv * g_chunks;
+            CALL(s, K_ATTN_ONLINE_SK, oa_items * sk,
+                 a_int(dims0), a_int(dims1), a_int(kv_cap), a_int(pos_arg), a_int(np | (sk << 16)),
+                 a_f32v(s->q_buf, 0, np * n_q),
+                 a_f32v(s->r_buf, 0, np * n_head * n_rel),
+                 a_tensor_f32(s, &L->attn_rel_bias),
+                 a_f32v(s->sinks_buf, 0, np * n_head),
+                 a_u16v(s->kv_k[il], 0, kv_u16),
+                 a_u16v(s->kv_v[il], 0, kv_u16),
+                 a_f32v(s->attn_sk_o, 0, np * n_head * sk * hd),
+                 a_f32v(s->attn_sk_ms, 0, np * n_head * sk * 2),
+                 a_int((L->attn_q_clip.present ? 1 : 0) | (L->attn_rel_clip.present ? 2 : 0)),
+                 a_f32(hp->qk_clip), a_f32(hp->rel_clip), a_f32(tau_alpha), a_f32(tau_floor),
+                 L->attn_q_clip.present ? a_tensor_f32(s, &L->attn_q_clip) : a_f32v(s->dummy_f32, 0, 64),
+                 L->attn_rel_clip.present ? a_tensor_f32(s, &L->attn_rel_clip) : a_f32v(s->dummy_f32, 0, 64),
+                 a_u32v(s->dev_pos, 0, 1));
+        }
         if (use_mma && L->attn_output.type == INK_CUDA_TYPE_MXFP8 && (n_q % 128) == 0 && hd == 128 &&
             s->k_tc120_attn_sk_reduce_mxfp8 && !s->profile) {
             PcArg aargs[8] = {
@@ -2864,11 +3002,15 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
     const InkTensor *wo = &L->attn_output;
     int ablate_ip = (s->has_ablate && ip < 32 && (s->ablate_has_layer[ip] & INK_ABLATE_ATTN));
     int64_t lcap_ao = s->spec_log_cap > 0 ? s->spec_log_cap : 16;
+    int moe_use_mma = (use_mma && (hp->n_ff_exp % 32) == 0);
+    int attn_ffn_fused_b1 = 0;
+    int ffn_norm_done = 0;
     if (use_mma && wo->type == INK_CUDA_TYPE_MXFP8 && (n_q % 128) == 0) {
         if (!attn_out_prequant && dispatch_mxfp8_quant_act(s, np, n_q, s->attn_out, 0, s->x_bf16, 0, s->x_act_sc, 0)) return 1;
         int64_t swz_sk = 8;
         const char *oskz = getenv("INK_O_SWZ_SK");
         if (oskz && *oskz) { int v = atoi(oskz); if (v >= 1 && v <= 8) swz_sk = v; }
+        if (swz_sk > (n_q / 128) && (n_q / 128) >= 1) swz_sk = n_q / 128;
         if (s->mxfp8_attn_swz && s->k_tc120_mxfp8_gemm_swz_16_sk &&
             np <= 32 && d <= 4096 && (n_q / 128) >= swz_sk && (size_t)(swz_sk * np * d) <= s->mv_part_floats) {
             int64_t rpad = (d + 15) & ~(int64_t)15, rtiles16 = rpad / 16, n_k128 = n_q / 128;
@@ -2883,19 +3025,55 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
                 ? ps_cuda_launch_groups_pdl(s->k_tc120_mxfp8_gemm_swz_16_sk, rtiles16 * swz_sk * ((np + 15) / 16), 32, swg, 10, s->stream, 1)
                 : pc_launch_groups(s->k_tc120_mxfp8_gemm_swz_16_sk, rtiles16 * swz_sk * ((np + 15) / 16), 32, swg, 10, s->stream);
             if (ost != PC_OK) return host_fail(s, "ink_tc120_mxfp8_gemm_swz_16_sk");
+            int ffn_mode = 0;
+            if (np == 1 && !s->spec_recording && !s->tree_active && !s->profile && !s->telem_cap_active &&
+                s->k_tc120_attn_post_ffn_prep_b1 && (!ablate_ip || s->ablate_dirs) && d <= 2304 && (d % 64) == 0) {
+                if (!has_messages && moe_use_mma && s->experts[ip].gu_type == INK_CUDA_TYPE_NVFP4 && s->k_tc120_mix_rmsn_nvfp4)
+                    ffn_mode = 1;
+                else if (!has_messages && moe_use_mma && s->experts[ip].gu_type == INK_CUDA_TYPE_MXFP8 && (d % 128) == 0 && s->k_tc120_mix_rmsn_mxfp8)
+                    ffn_mode = 2;
+                else if (has_messages && s->k_tc_mix_ctrl_rms && use_mma && hp->gate_rank == 64 && s->ctrl_inv &&
+                         (size_t)(4 * hp->gate_rank) <= s->mv_part_floats)
+                    ffn_mode = 3;
+            }
             int64_t slot_ch = 2 * n_kv + 2 * d;
             int64_t rg = (d + 63) / 64;
-            if (!ablate_ip && s->k_tc_attn_post_nb16) {
-                PcArg apa[11] = {
-                    a_int(d), a_int(np), a_int(swz_sk), a_int(block_start), a_int(s->spec_recording ? 1 : 0),
+            if (ffn_mode > 0) {
+                int64_t pflags = (block_start ? 1 : 0) | (ablate_ip ? 2 : 0) | ((int64_t)ffn_mode << 2);
+                int64_t nb_after = block_start ? (*n_blocks + 1) : *n_blocks;
+                PcArg fpa[23] = {
+                    a_int(d), a_int(swz_sk), a_int(pflags),
+                    a_int((int64_t)(1 + ip) * d), a_int(nb_after), a_int(stack), a_int(arena_at(s, &L->ffn_norm)),
+                    a_f32(hp->rms_eps), a_f32(INK_NVFP4_GSCALE_X),
+                    a_f32v(s->mv_part, 0, swz_sk * d),
+                    ablate_ip ? a_f32v(s->ablate_dirs, 0, (1 + hp->n_phys) * d) : a_f32v(s->dummy_f32, 0, 64),
+                    a_tensor_f32(s, &L->attn_post_conv), a_f32v(s->conv_ao[il], 0, d * 3),
+                    a_f32v(s->cur, 0, d), blk_arg,
+                    a_f32v(s->blocks, 0, INK_MAX_BLOCKS * stack), a_tensor_f32(s, &L->ffn_res_query),
+                    a_arena(s), has_messages ? a_f32v(s->messages, 0, 4 * stack) : a_f32v(s->dummy_f32, 0, 64),
+                    (ffn_mode == 3) ? a_f32v(s->norm_b2, 0, d) : a_f32v(s->norm_buf, 0, d),
+                    (ffn_mode == 1) ? a_u32v(s->x_bf16, 0, d / 8) : ((ffn_mode == 2) ? a_u32v(s->x_bf16, 0, d / 4) : a_u32v(s->dummy_f32, 0, 64)),
+                    (ffn_mode == 1) ? a_u32v(s->x_act_sc, 0, d / 64) : ((ffn_mode == 2) ? a_u32v(s->x_act_sc, 0, d / 128) : a_u32v(s->dummy_f32, 0, 64)),
+                    (ffn_mode == 3) ? a_f32v(s->ctrl_inv, 0, 2) : a_f32v(s->dummy_f32, 0, 64),
+                };
+                PcStatus fpst = s->use_sm120_pdl
+                    ? ps_cuda_launch_groups_pdl(s->k_tc120_attn_post_ffn_prep_b1, 1, 256, fpa, 23, s->stream, 1)
+                    : pc_launch_groups(s->k_tc120_attn_post_ffn_prep_b1, 1, 256, fpa, 23, s->stream);
+                if (fpst != PC_OK) return host_fail(s, "ink_tc120_attn_post_ffn_prep_b1");
+                attn_ffn_fused_b1 = 1;
+                if (ffn_mode == 1 || ffn_mode == 2) { s->ffn_act_prequant = 1; ffn_norm_done = 1; }
+                else if (ffn_mode == 3) { s->ctrl_rms_precomputed = 1; }
+            } else if (!ablate_ip && s->k_tc_attn_post_nb16) {
+                PcArg apa[12] = {
+                    a_int(d), a_int(np), a_int(swz_sk), a_int(block_start), a_int(ap_log_flags),
                     a_f32v(s->mv_part, 0, swz_sk * np * d),
                     a_tensor_f32(s, &L->attn_post_conv), a_f32v(s->conv_ao[il], 0, d * 3),
                     s->spec_recording ? a_f32v(s->spec_raw_log, (int64_t)il * lcap_ao * slot_ch + 2 * lcap_ao * n_kv, nd) : a_f32v(s->dummy_f32, 0, 64),
-                    a_f32v(s->cur, 0, nd), blk_arg,
+                    a_f32v(s->cur, 0, nd), blk_arg, tree_arg,
                 };
                 PcStatus apst = s->use_sm120_pdl
-                    ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_nb16, rg, 64, apa, 11, s->stream, 1)
-                    : pc_launch_groups(s->k_tc_attn_post_nb16, rg, 64, apa, 11, s->stream);
+                    ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_nb16, rg, 64, apa, 12, s->stream, 1)
+                    : pc_launch_groups(s->k_tc_attn_post_nb16, rg, 64, apa, 12, s->stream);
                 if (apst != PC_OK) return host_fail(s, "ink_tc_attn_post_nb16(swz)");
             } else if (ablate_ip && s->k_tc_sk_reduce_dot_nb32 && s->k_tc_attn_post_ablate_nb32 && s->attn_sk_ms) {
                 PcArg rda[8] = {
@@ -2909,18 +3087,18 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
                     ? ps_cuda_launch_groups_pdl(s->k_tc_sk_reduce_dot_nb32, rg, 64, rda, 8, s->stream, 1)
                     : pc_launch_groups(s->k_tc_sk_reduce_dot_nb32, rg, 64, rda, 8, s->stream);
                 if (rdst != PC_OK) return host_fail(s, "ink_tc_sk_reduce_dot_nb32(swz)");
-                PcArg apa[14] = {
+                PcArg apa[15] = {
                     a_int(d), a_int(np), a_int(rg), a_int(block_start),
-                    a_int(s->spec_recording ? 1 : 0), a_int((int64_t)(1 + ip) * d),
+                    a_int(ap_log_flags), a_int((int64_t)(1 + ip) * d),
                     a_f32v(s->o_raw, 0, nd), a_f32v(s->attn_sk_ms, 0, np * rg),
                     a_f32v(s->ablate_dirs, 0, (1 + hp->n_phys) * d),
                     a_tensor_f32(s, &L->attn_post_conv), a_f32v(s->conv_ao[il], 0, d * 3),
                     s->spec_recording ? a_f32v(s->spec_raw_log, (int64_t)il * lcap_ao * slot_ch + 2 * lcap_ao * n_kv, nd) : a_f32v(s->dummy_f32, 0, 64),
-                    a_f32v(s->cur, 0, nd), blk_arg,
+                    a_f32v(s->cur, 0, nd), blk_arg, tree_arg,
                 };
                 PcStatus apst = s->use_sm120_pdl
-                    ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_ablate_nb32, rg, 64, apa, 14, s->stream, 1)
-                    : pc_launch_groups(s->k_tc_attn_post_ablate_nb32, rg, 64, apa, 14, s->stream);
+                    ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_ablate_nb32, rg, 64, apa, 15, s->stream, 1)
+                    : pc_launch_groups(s->k_tc_attn_post_ablate_nb32, rg, 64, apa, 15, s->stream);
                 if (apst != PC_OK) return host_fail(s, "ink_tc_attn_post_ablate_nb32(swz)");
             } else {
                 int fuse_post = (np == 1 && !s->spec_recording);
@@ -2956,16 +3134,16 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
             if (!ablate_ip && s->k_tc_attn_post_nb16) {
                 int64_t slot_ch = 2 * n_kv + 2 * d;
                 int64_t rg = (d + 63) / 64;
-                PcArg apa[11] = {
-                    a_int(d), a_int(np), a_int(sk), a_int(block_start), a_int(s->spec_recording ? 1 : 0),
+                PcArg apa[12] = {
+                    a_int(d), a_int(np), a_int(sk), a_int(block_start), a_int(ap_log_flags),
                     a_f32v(s->mv_part, 0, sk * np * d),
                     a_tensor_f32(s, &L->attn_post_conv), a_f32v(s->conv_ao[il], 0, d * 3),
                     s->spec_recording ? a_f32v(s->spec_raw_log, (int64_t)il * lcap_ao * slot_ch + 2 * lcap_ao * n_kv, nd) : a_f32v(s->dummy_f32, 0, 64),
-                    a_f32v(s->cur, 0, nd), blk_arg,
+                    a_f32v(s->cur, 0, nd), blk_arg, tree_arg,
                 };
                 PcStatus apst = s->use_sm120_pdl
-                    ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_nb16, rg, 64, apa, 11, s->stream, 1)
-                    : pc_launch_groups(s->k_tc_attn_post_nb16, rg, 64, apa, 11, s->stream);
+                    ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_nb16, rg, 64, apa, 12, s->stream, 1)
+                    : pc_launch_groups(s->k_tc_attn_post_nb16, rg, 64, apa, 12, s->stream);
                 if (apst != PC_OK) return host_fail(s, "ink_tc_attn_post_nb16(sk)");
             } else if (ablate_ip && s->k_tc_sk_reduce_dot_nb32 && s->k_tc_attn_post_ablate_nb32 && s->attn_sk_ms) {
                 int64_t slot_ch = 2 * n_kv + 2 * d;
@@ -2981,18 +3159,18 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
                     ? ps_cuda_launch_groups_pdl(s->k_tc_sk_reduce_dot_nb32, rg, 64, rda, 8, s->stream, 1)
                     : pc_launch_groups(s->k_tc_sk_reduce_dot_nb32, rg, 64, rda, 8, s->stream);
                 if (rdst != PC_OK) return host_fail(s, "ink_tc_sk_reduce_dot_nb32");
-                PcArg apa[14] = {
+                PcArg apa[15] = {
                     a_int(d), a_int(np), a_int(rg), a_int(block_start),
-                    a_int(s->spec_recording ? 1 : 0), a_int((int64_t)(1 + ip) * d),
+                    a_int(ap_log_flags), a_int((int64_t)(1 + ip) * d),
                     a_f32v(s->o_raw, 0, nd), a_f32v(s->attn_sk_ms, 0, np * rg),
                     a_f32v(s->ablate_dirs, 0, (1 + hp->n_phys) * d),
                     a_tensor_f32(s, &L->attn_post_conv), a_f32v(s->conv_ao[il], 0, d * 3),
                     s->spec_recording ? a_f32v(s->spec_raw_log, (int64_t)il * lcap_ao * slot_ch + 2 * lcap_ao * n_kv, nd) : a_f32v(s->dummy_f32, 0, 64),
-                    a_f32v(s->cur, 0, nd), blk_arg,
+                    a_f32v(s->cur, 0, nd), blk_arg, tree_arg,
                 };
                 PcStatus apst = s->use_sm120_pdl
-                    ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_ablate_nb32, rg, 64, apa, 14, s->stream, 1)
-                    : pc_launch_groups(s->k_tc_attn_post_ablate_nb32, rg, 64, apa, 14, s->stream);
+                    ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_ablate_nb32, rg, 64, apa, 15, s->stream, 1)
+                    : pc_launch_groups(s->k_tc_attn_post_ablate_nb32, rg, 64, apa, 15, s->stream);
                 if (apst != PC_OK) return host_fail(s, "ink_tc_attn_post_ablate_nb32(sk)");
             } else {
                 CALL(s, K_SK_REDUCE_ABLATE_POST, np,
@@ -3006,16 +3184,16 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
                     if (s->k_tc_attn_post_nb16) {
                         int64_t slot_ch = 2 * n_kv + 2 * d;
                         int64_t rg = (d + 63) / 64;
-                        PcArg apa[11] = {
-                            a_int(d), a_int(np), a_int(1), a_int(block_start), a_int(s->spec_recording ? 1 : 0),
+                        PcArg apa[12] = {
+                            a_int(d), a_int(np), a_int(1), a_int(block_start), a_int(ap_log_flags),
                             a_f32v(s->o_raw, 0, nd),
                             a_tensor_f32(s, &L->attn_post_conv), a_f32v(s->conv_ao[il], 0, d * 3),
                             s->spec_recording ? a_f32v(s->spec_raw_log, (int64_t)il * lcap_ao * slot_ch + 2 * lcap_ao * n_kv, nd) : a_f32v(s->dummy_f32, 0, 64),
-                            a_f32v(s->cur, 0, nd), blk_arg,
+                            a_f32v(s->cur, 0, nd), blk_arg, tree_arg,
                         };
                         PcStatus apst = s->use_sm120_pdl
-                            ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_nb16, rg, 64, apa, 11, s->stream, 1)
-                            : pc_launch_groups(s->k_tc_attn_post_nb16, rg, 64, apa, 11, s->stream);
+                            ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_nb16, rg, 64, apa, 12, s->stream, 1)
+                            : pc_launch_groups(s->k_tc_attn_post_nb16, rg, 64, apa, 12, s->stream);
                         if (apst != PC_OK) return host_fail(s, "ink_tc_attn_post_nb16");
                     } else if (s->spec_recording) {
                         int64_t slot_ch = 2 * n_kv + 2 * d;
@@ -3036,7 +3214,21 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
                 CALL(s, K_ABLATE_DIR, np, a_int(d), a_int((int64_t)(1 + ip) * d),
                      a_f32v(s->ablate_dirs, 0, (1 + hp->n_phys) * d), a_f32v(s->o_raw, 0, nd));
             }
-            if (s->spec_recording) {
+            if (s->k_tc_attn_post_nb16 && np <= 32) {
+                int64_t slot_ch = 2 * n_kv + 2 * d;
+                int64_t rg = (d + 63) / 64;
+                PcArg apa[12] = {
+                    a_int(d), a_int(np), a_int(1), a_int(block_start), a_int(ap_log_flags),
+                    a_f32v(s->o_raw, 0, nd),
+                    a_tensor_f32(s, &L->attn_post_conv), a_f32v(s->conv_ao[il], 0, d * 3),
+                    s->spec_recording ? a_f32v(s->spec_raw_log, (int64_t)il * lcap_ao * slot_ch + 2 * lcap_ao * n_kv, nd) : a_f32v(s->dummy_f32, 0, 64),
+                    a_f32v(s->cur, 0, nd), blk_arg, tree_arg,
+                };
+                PcStatus apst = s->use_sm120_pdl
+                    ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_nb16, rg, 64, apa, 12, s->stream, 1)
+                    : pc_launch_groups(s->k_tc_attn_post_nb16, rg, 64, apa, 12, s->stream);
+                if (apst != PC_OK) return host_fail(s, "ink_tc_attn_post_nb16(mx)");
+            } else if (s->spec_recording) {
                 int64_t slot_ch = 2 * n_kv + 2 * d;
                 CALL(s, K_ATTN_POST_LOG, d, a_int(d), a_int(np), a_int(block_start),
                      a_f32v(s->o_raw, 0, nd), a_tensor_f32(s, &L->attn_post_conv), a_f32v(s->conv_ao[il], 0, d * 3),
@@ -3066,16 +3258,16 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
         int64_t slot_ch = 2 * n_kv + 2 * d;
         int64_t rg = (d + 63) / 64;
         if (!ablate_ip && s->k_tc_attn_post_nb16) {
-            PcArg apa[11] = {
-                a_int(d), a_int(np), a_int(sk), a_int(block_start), a_int(s->spec_recording ? 1 : 0),
+            PcArg apa[12] = {
+                a_int(d), a_int(np), a_int(sk), a_int(block_start), a_int(ap_log_flags),
                 a_f32v(s->mv_part, 0, sk * np * d),
                 a_tensor_f32(s, &L->attn_post_conv), a_f32v(s->conv_ao[il], 0, d * 3),
                 s->spec_recording ? a_f32v(s->spec_raw_log, (int64_t)il * lcap_ao * slot_ch + 2 * lcap_ao * n_kv, nd) : a_f32v(s->dummy_f32, 0, 64),
-                a_f32v(s->cur, 0, nd), blk_arg,
+                a_f32v(s->cur, 0, nd), blk_arg, tree_arg,
             };
             PcStatus apst = s->use_sm120_pdl
-                ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_nb16, rg, 64, apa, 11, s->stream, 1)
-                : pc_launch_groups(s->k_tc_attn_post_nb16, rg, 64, apa, 11, s->stream);
+                ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_nb16, rg, 64, apa, 12, s->stream, 1)
+                : pc_launch_groups(s->k_tc_attn_post_nb16, rg, 64, apa, 12, s->stream);
             if (apst != PC_OK) return host_fail(s, "ink_tc_attn_post_nb16(dp4a)");
         } else if (ablate_ip && s->k_tc_sk_reduce_dot_nb32 && s->k_tc_attn_post_ablate_nb32 && s->attn_sk_ms) {
             PcArg rda[8] = {
@@ -3089,18 +3281,18 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
                 ? ps_cuda_launch_groups_pdl(s->k_tc_sk_reduce_dot_nb32, rg, 64, rda, 8, s->stream, 1)
                 : pc_launch_groups(s->k_tc_sk_reduce_dot_nb32, rg, 64, rda, 8, s->stream);
             if (rdst != PC_OK) return host_fail(s, "ink_tc_sk_reduce_dot_nb32(dp4a)");
-            PcArg apa[14] = {
+            PcArg apa[15] = {
                 a_int(d), a_int(np), a_int(rg), a_int(block_start),
-                a_int(s->spec_recording ? 1 : 0), a_int((int64_t)(1 + ip) * d),
+                a_int(ap_log_flags), a_int((int64_t)(1 + ip) * d),
                 a_f32v(s->o_raw, 0, nd), a_f32v(s->attn_sk_ms, 0, np * rg),
                 a_f32v(s->ablate_dirs, 0, (1 + hp->n_phys) * d),
                 a_tensor_f32(s, &L->attn_post_conv), a_f32v(s->conv_ao[il], 0, d * 3),
                 s->spec_recording ? a_f32v(s->spec_raw_log, (int64_t)il * lcap_ao * slot_ch + 2 * lcap_ao * n_kv, nd) : a_f32v(s->dummy_f32, 0, 64),
-                a_f32v(s->cur, 0, nd), blk_arg,
+                a_f32v(s->cur, 0, nd), blk_arg, tree_arg,
             };
             PcStatus apst = s->use_sm120_pdl
-                ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_ablate_nb32, rg, 64, apa, 14, s->stream, 1)
-                : pc_launch_groups(s->k_tc_attn_post_ablate_nb32, rg, 64, apa, 14, s->stream);
+                ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_ablate_nb32, rg, 64, apa, 15, s->stream, 1)
+                : pc_launch_groups(s->k_tc_attn_post_ablate_nb32, rg, 64, apa, 15, s->stream);
             if (apst != PC_OK) return host_fail(s, "ink_tc_attn_post_ablate_nb32(dp4a)");
         } else {
             int fuse_post = (np == 1 && !s->spec_recording);
@@ -3138,16 +3330,16 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
             if (!ablate_ip && s->k_tc_attn_post_nb16) {
                 int64_t slot_ch = 2 * n_kv + 2 * d;
                 int64_t rg = (d + 63) / 64;
-                PcArg apa[11] = {
-                    a_int(d), a_int(np), a_int(sk), a_int(block_start), a_int(s->spec_recording ? 1 : 0),
+                PcArg apa[12] = {
+                    a_int(d), a_int(np), a_int(sk), a_int(block_start), a_int(ap_log_flags),
                     a_f32v(s->mv_part, 0, sk * np * d),
                     a_tensor_f32(s, &L->attn_post_conv), a_f32v(s->conv_ao[il], 0, d * 3),
                     s->spec_recording ? a_f32v(s->spec_raw_log, (int64_t)il * lcap_ao * slot_ch + 2 * lcap_ao * n_kv, nd) : a_f32v(s->dummy_f32, 0, 64),
-                    a_f32v(s->cur, 0, nd), blk_arg,
+                    a_f32v(s->cur, 0, nd), blk_arg, tree_arg,
                 };
                 PcStatus apst = s->use_sm120_pdl
-                    ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_nb16, rg, 64, apa, 11, s->stream, 1)
-                    : pc_launch_groups(s->k_tc_attn_post_nb16, rg, 64, apa, 11, s->stream);
+                    ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_nb16, rg, 64, apa, 12, s->stream, 1)
+                    : pc_launch_groups(s->k_tc_attn_post_nb16, rg, 64, apa, 12, s->stream);
                 if (apst != PC_OK) return host_fail(s, "ink_tc_attn_post_nb16(sk)");
             } else {
                 CALL(s, K_SK_REDUCE_ABLATE_POST, np,
@@ -3161,16 +3353,16 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
                     if (s->k_tc_attn_post_nb16) {
                         int64_t slot_ch = 2 * n_kv + 2 * d;
                         int64_t rg = (d + 63) / 64;
-                        PcArg apa[11] = {
-                            a_int(d), a_int(np), a_int(1), a_int(block_start), a_int(s->spec_recording ? 1 : 0),
+                        PcArg apa[12] = {
+                            a_int(d), a_int(np), a_int(1), a_int(block_start), a_int(ap_log_flags),
                             a_f32v(s->o_raw, 0, nd),
                             a_tensor_f32(s, &L->attn_post_conv), a_f32v(s->conv_ao[il], 0, d * 3),
                             s->spec_recording ? a_f32v(s->spec_raw_log, (int64_t)il * lcap_ao * slot_ch + 2 * lcap_ao * n_kv, nd) : a_f32v(s->dummy_f32, 0, 64),
-                            a_f32v(s->cur, 0, nd), blk_arg,
+                            a_f32v(s->cur, 0, nd), blk_arg, tree_arg,
                         };
                         PcStatus apst = s->use_sm120_pdl
-                            ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_nb16, rg, 64, apa, 11, s->stream, 1)
-                            : pc_launch_groups(s->k_tc_attn_post_nb16, rg, 64, apa, 11, s->stream);
+                            ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_nb16, rg, 64, apa, 12, s->stream, 1)
+                            : pc_launch_groups(s->k_tc_attn_post_nb16, rg, 64, apa, 12, s->stream);
                         if (apst != PC_OK) return host_fail(s, "ink_tc_attn_post_nb16");
                     } else if (s->spec_recording) {
                         int64_t slot_ch = 2 * n_kv + 2 * d;
@@ -3195,7 +3387,21 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
                 CALL(s, K_ABLATE_DIR, np, a_int(d), a_int((int64_t)(1 + ip) * d),
                      a_f32v(s->ablate_dirs, 0, (1 + hp->n_phys) * d), a_f32v(s->o_raw, 0, nd));
             }
-            if (s->spec_recording) {
+            if (s->k_tc_attn_post_nb16 && np <= 32) {
+                int64_t slot_ch = 2 * n_kv + 2 * d;
+                int64_t rg = (d + 63) / 64;
+                PcArg apa[12] = {
+                    a_int(d), a_int(np), a_int(1), a_int(block_start), a_int(ap_log_flags),
+                    a_f32v(s->o_raw, 0, nd),
+                    a_tensor_f32(s, &L->attn_post_conv), a_f32v(s->conv_ao[il], 0, d * 3),
+                    s->spec_recording ? a_f32v(s->spec_raw_log, (int64_t)il * lcap_ao * slot_ch + 2 * lcap_ao * n_kv, nd) : a_f32v(s->dummy_f32, 0, 64),
+                    a_f32v(s->cur, 0, nd), blk_arg, tree_arg,
+                };
+                PcStatus apst = s->use_sm120_pdl
+                    ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_nb16, rg, 64, apa, 12, s->stream, 1)
+                    : pc_launch_groups(s->k_tc_attn_post_nb16, rg, 64, apa, 12, s->stream);
+                if (apst != PC_OK) return host_fail(s, "ink_tc_attn_post_nb16(mma)");
+            } else if (s->spec_recording) {
                 int64_t slot_ch = 2 * n_kv + 2 * d;
                 CALL(s, K_ATTN_POST_LOG, d, a_int(d), a_int(np), a_int(block_start),
                      a_f32v(s->o_raw, 0, nd), a_tensor_f32(s, &L->attn_post_conv), a_f32v(s->conv_ao[il], 0, d * 3),
@@ -3213,7 +3419,21 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
             CALL(s, K_ABLATE_DIR, np, a_int(d), a_int((int64_t)(1 + ip) * d),
                  a_f32v(s->ablate_dirs, 0, (1 + hp->n_phys) * d), a_f32v(s->o_raw, 0, nd));
         }
-        if (s->spec_recording) {
+        if (s->k_tc_attn_post_nb16 && np <= 32) {
+            int64_t slot_ch = 2 * n_kv + 2 * d;
+            int64_t rg = (d + 63) / 64;
+            PcArg apa[12] = {
+                a_int(d), a_int(np), a_int(1), a_int(block_start), a_int(ap_log_flags),
+                a_f32v(s->o_raw, 0, nd),
+                a_tensor_f32(s, &L->attn_post_conv), a_f32v(s->conv_ao[il], 0, d * 3),
+                s->spec_recording ? a_f32v(s->spec_raw_log, (int64_t)il * lcap_ao * slot_ch + 2 * lcap_ao * n_kv, nd) : a_f32v(s->dummy_f32, 0, 64),
+                a_f32v(s->cur, 0, nd), blk_arg, tree_arg,
+            };
+            PcStatus apst = s->use_sm120_pdl
+                ? ps_cuda_launch_groups_pdl(s->k_tc_attn_post_nb16, rg, 64, apa, 12, s->stream, 1)
+                : pc_launch_groups(s->k_tc_attn_post_nb16, rg, 64, apa, 12, s->stream);
+            if (apst != PC_OK) return host_fail(s, "ink_tc_attn_post_nb16(mv)");
+        } else if (s->spec_recording) {
             int64_t slot_ch = 2 * n_kv + 2 * d;
             CALL(s, K_ATTN_POST_LOG, d, a_int(d), a_int(np), a_int(block_start),
                  a_f32v(s->o_raw, 0, nd), a_tensor_f32(s, &L->attn_post_conv), a_f32v(s->conv_ao[il], 0, d * 3),
@@ -3231,14 +3451,14 @@ static int dispatch_layer_pre(InkSession *s, int il, int ip, int64_t np, int *n_
     }
 
     /* MoE input: mix -> optional control -> RMSNorm. */
-    int moe_use_mma = (use_mma && (hp->n_ff_exp % 32) == 0);
     int moe_use_dp4a = (moe_use_mma && s->dp4a_q8_ready && np <= 32 &&
                         s->experts[ip].cap >= hp->n_expert && hp->n_expert_used <= 8 && hp->n_expert <= 128 &&
                         (s->experts[ip].gu_type == INK_GGML_IQ4_NL || s->experts[ip].gu_type == INK_GGML_Q8_0) &&
                         (s->experts[ip].dn_type == INK_GGML_IQ4_NL || s->experts[ip].dn_type == INK_GGML_Q8_0) &&
                         (d % 32) == 0 && d <= 2304);
-    int ffn_norm_done = 0;
-    if (!has_messages && moe_use_mma && s->experts[ip].gu_type == INK_CUDA_TYPE_NVFP4 &&
+    if (attn_ffn_fused_b1) {
+        /* FFN mix + norm/quant/ctrl_rms already fused into ink_tc120_attn_post_ffn_prep_b1. */
+    } else if (!has_messages && moe_use_mma && s->experts[ip].gu_type == INK_CUDA_TYPE_NVFP4 &&
         (d % 64) == 0 && d <= 2304 && s->k_tc120_mix_rmsn_nvfp4 && !s->profile) {
         PcArg margs[14] = {
             a_int(d), a_int(*n_blocks), a_int(stack), a_int(1),
@@ -3556,7 +3776,7 @@ static int ink_cuda_upload_coop_ldesc(InkSession *s) {
 }
 
 static int can_coop_layer(const InkSession *s, int ip, int64_t np, int has_messages) {
-    if (!s || !s->coop_megagraph_ready || s->profile || s->telem_cap_active) return 0;
+    if (!s || !s->coop_megagraph_ready || s->profile || s->telem_cap_active || s->tree_active) return 0;
     if (np < 1 || np > 16 || ip < 0 || ip >= 32) return 0;
     const InkHParams *hp = &s->gguf.hp;
     const InkLayerTensors *L = &s->gguf.layers[ip];
@@ -3811,6 +4031,30 @@ static int is_l2_hot_qkv_o_tensor(const InkLayerTensors *L, const InkTensor *t) 
 
 typedef int (*InkCuCtxGetDeviceFn)(int *device);
 typedef int (*InkCuDeviceGetAttrFn)(int *pi, int attrib, int dev);
+
+static int ink_detect_cuda_cc_enabled(void) {
+    const char *env_cc = getenv("INK_CC_MODE");
+    if (env_cc && *env_cc) return atoi(env_cc) != 0;
+#if !defined(_WIN32)
+    void *nvml = dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (nvml) {
+        typedef int (*NvmlInitFn)(void);
+        typedef struct { unsigned int cc_feature; unsigned int dev_tools; unsigned int env; } NvmlCcState;
+        typedef int (*NvmlGetCcFn)(NvmlCcState *);
+        void *s_init = dlsym(nvml, "nvmlInit_v2");
+        void *s_cc   = dlsym(nvml, "nvmlSystemGetConfComputeState");
+        if (s_init && s_cc) {
+            NvmlInitFn fn_init = NULL;
+            NvmlGetCcFn fn_cc = NULL;
+            memcpy(&fn_init, &s_init, sizeof fn_init);
+            memcpy(&fn_cc, &s_cc, sizeof fn_cc);
+            NvmlCcState st = {0, 0, 0};
+            if (fn_init() == 0 && fn_cc(&st) == 0 && st.cc_feature != 0) return 1;
+        }
+    }
+#endif
+    return 0;
+}
 
 static void ink_cuda_pin_l2_persisting_window(InkSession *s, const PcDeviceInfo *info, size_t hot_bytes) {
     if (!s || !s->stream || !s->weights || hot_bytes == 0 || info->major < 8) return;
@@ -4204,11 +4448,13 @@ static void ink_dspark_open(InkSession *s, const char *gguf_path) {
     size_t off_vblk = sc_sz; sc_sz += ALIGN256(8 * 1024 * 4);
     size_t off_asko = sc_sz; sc_sz += ALIGN256(24 * 8 * 8 * 128 * 4);
     size_t off_askm = sc_sz; sc_sz += ALIGN256(24 * 8 * 8 * 2 * 4);
-    size_t off_s1m  = sc_sz; sc_sz += ALIGN256(256 * 4);
-    size_t off_s1i  = sc_sz; sc_sz += ALIGN256(256 * 4);
+    size_t off_s1m  = sc_sz; sc_sz += ALIGN256(256 * 3 * 4);
+    size_t off_s1i  = sc_sz; sc_sz += ALIGN256(256 * 3 * 4);
     size_t off_s1s  = sc_sz; sc_sz += ALIGN256(256 * 4);
     size_t off_dtok = sc_sz; sc_sz += ALIGN256(8 * 4);
     size_t off_dprb = sc_sz; sc_sz += ALIGN256(8 * 4);
+    size_t off_ttok = sc_sz; sc_sz += ALIGN256(24 * 4);
+    size_t off_tprb = sc_sz; sc_sz += ALIGN256(24 * 4);
     size_t off_dpos = sc_sz; sc_sz += ALIGN256(256);
 #undef ALIGN256
 
@@ -4292,6 +4538,8 @@ static void ink_dspark_open(InkSession *s, const char *gguf_path) {
     d->s1_s = d->scratch_buf + off_s1s;
     d->draft_toks = d->scratch_buf + off_dtok;
     d->draft_probs = d->scratch_buf + off_dprb;
+    d->tree_toks = d->scratch_buf + off_ttok;
+    d->tree_probs = d->scratch_buf + off_tprb;
     d->dev_pos = d->scratch_buf + off_dpos;
 
     size_t hbuf_bytes = (size_t)20 << 20;
@@ -4548,6 +4796,8 @@ static int ink_dspark_enqueue_absorb(InkSession *s, int stride_nb, int n_tok, in
 
 static int ink_dspark_flush_pending(InkSession *s) {
     CudaDspark *d = &s->dspark;
+    int was_tree = s->dspark_pending_tree;
+    s->dspark_pending_tree = 0;
     if (!d->ready || d->pending_got <= 0) return 0;
     int n_tok = d->pending_got;
     int stride_nb = d->pending_nb;
@@ -4555,6 +4805,27 @@ static int ink_dspark_flush_pending(InkSession *s) {
     d->pending_got = 0;
     d->pending_nb = 0;
     if (pos0 != d->pos) return 0;
+    if (was_tree && n_tok > 1 && s->k_tc_tree_taps_compact && s->tree_path_buf) {
+        int need_compact = 0;
+        for (int t = 1; t < n_tok; t++) {
+            if (s->dspark_pending_path[t] != t) { need_compact = 1; break; }
+        }
+        if (need_compact) {
+            uint32_t path_stk[32] = {0};
+            uint32_t *p_path = s->dma ? s->dma->tree_path_u32 : path_stk;
+            for (int t = 0; t < n_tok && t < 32; t++) p_path[t] = (uint32_t)s->dspark_pending_path[t];
+            if (pc_upload(s->tree_path_buf, p_path, (size_t)n_tok * 4, s->stream) != PC_OK) return 1;
+            PcArg targs[5] = {
+                a_int(stride_nb), a_int(n_tok), a_int(2304),
+                a_u32v(s->tree_path_buf, 0, n_tok),
+                a_f32v(d->taps, 0, (int64_t)4 * stride_nb * 2304),
+            };
+            PcStatus tst = s->use_sm120_pdl
+                ? ps_cuda_launch_groups_pdl(s->k_tc_tree_taps_compact, 4, 256, targs, 5, s->stream, 1)
+                : pc_launch_groups(s->k_tc_tree_taps_compact, 4, 256, targs, 5, s->stream);
+            if (tst != PC_OK) return 1;
+        }
+    }
     return ink_dspark_enqueue_absorb(s, stride_nb, n_tok, pos0);
 }
 
@@ -4668,6 +4939,87 @@ static int enqueue_dspark_draft_body(InkSession *s, int count) {
     if (dspark_iq4_mm(s, d->rnn_ctx_q, d->rnn_ctx_d, 768, 4608, count, d->markov_in_bf16, 0, d->rnn_ctx, 0) != 0) return 1;
 
     /* 5. GPU-chained autoregressive MarkovHead: 0 CPU syncs across all count steps! */
+    if (s->k_tc_dspark_markov_step && s->k_tc_dspark_fold_topk3_s1 &&
+        s->k_tc_dspark_logits_topk3_s2 && d->tree_toks && d->tree_probs && !s->profile) {
+        for (int step = 0; step < count; step++) {
+            PcBuffer st_in = (step & 1) ? d->rnn_state2 : d->rnn_state;
+            PcBuffer st_out = (step & 1) ? d->rnn_state : d->rnn_state2;
+            PcArg ms_args[12] = {
+                a_int(step), a_int(step), a_int(step == 0 ? 1 : 0),
+                a_u32v(d->draft_toks, 0, 8),
+                a_view(d->mw1_q, 0, 201024LL * 8 * 4), a_view(d->mw1_d, 0, 201024LL * 8),
+                a_u16v(d->rnn_w_step, 0, 768 * 512), a_f32v(d->rnn_ctx, 0, (int64_t)count * 768),
+                a_u16v(d->mh_rnn_bias, 0, 768),
+                a_f32v(st_in, 0, 256), a_f32v(st_out, 0, 256), a_f32v(d->rnn_latent, 0, 256),
+            };
+            PcArg s1_args[11] = {
+                a_int(nv), a_int(step), a_f32(hp->logit_softcap),
+                a_view(d->fold_q, 0, nv * 8 * 4), a_view(d->fold_d, 0, nv * 8),
+                a_f32v(d->rnn_latent, 0, 256),
+                a_f32v(d->base_logits, 0, (int64_t)count * nv), a_f32v(d->fold_b, 0, nv),
+                a_f32v(d->s1_m, 0, 256 * 3), a_u32v(d->s1_i, 0, 256 * 3), a_f32v(d->s1_s, 0, 256),
+            };
+            PcArg s2_args[9] = {
+                a_int(step), a_int(step),
+                a_f32v(d->s1_m, 0, 256 * 3), a_u32v(d->s1_i, 0, 256 * 3), a_f32v(d->s1_s, 0, 256),
+                a_u32v(d->draft_toks, 0, 8), a_f32v(d->draft_probs, 0, 8),
+                a_u32v(d->tree_toks, 0, 24), a_f32v(d->tree_probs, 0, 24),
+            };
+            PcStatus st0 = s->use_sm120_pdl
+                ? ps_cuda_launch_groups_pdl(s->k_tc_dspark_markov_step, 32, 256, ms_args, 12, s->stream, 1)
+                : pc_launch_groups(s->k_tc_dspark_markov_step, 32, 256, ms_args, 12, s->stream);
+            PcStatus st1 = (st0 == PC_OK)
+                ? (s->use_sm120_pdl
+                    ? ps_cuda_launch_groups_pdl(s->k_tc_dspark_fold_topk3_s1, 256, 256, s1_args, 11, s->stream, 1)
+                    : pc_launch_groups(s->k_tc_dspark_fold_topk3_s1, 256, 256, s1_args, 11, s->stream))
+                : st0;
+            PcStatus st2 = (st1 == PC_OK)
+                ? (s->use_sm120_pdl
+                    ? ps_cuda_launch_groups_pdl(s->k_tc_dspark_logits_topk3_s2, 1, 256, s2_args, 9, s->stream, 1)
+                    : pc_launch_groups(s->k_tc_dspark_logits_topk3_s2, 1, 256, s2_args, 9, s->stream))
+                : st1;
+            if (st2 != PC_OK) return host_fail(s, "ink_tc_dspark_topk3");
+            if (step == 0 && count >= 2) {
+                /* Alt depth-2 branch conditioned on step-0's 2nd-best token (tree_toks[1]) -> slot 7. */
+                PcArg alt_ms[12] = {
+                    a_int(1), a_int(1), a_int(0),
+                    a_u32v(d->tree_toks, 0, 24),
+                    a_view(d->mw1_q, 0, 201024LL * 8 * 4), a_view(d->mw1_d, 0, 201024LL * 8),
+                    a_u16v(d->rnn_w_step, 0, 768 * 512), a_f32v(d->rnn_ctx, 0, (int64_t)count * 768),
+                    a_u16v(d->mh_rnn_bias, 0, 768),
+                    a_f32v(d->rnn_state2, 0, 256), a_f32v(d->rnn_state, 0, 256), a_f32v(d->rnn_latent, 0, 256),
+                };
+                PcArg alt_s1[11] = {
+                    a_int(nv), a_int(1), a_f32(hp->logit_softcap),
+                    a_view(d->fold_q, 0, nv * 8 * 4), a_view(d->fold_d, 0, nv * 8),
+                    a_f32v(d->rnn_latent, 0, 256),
+                    a_f32v(d->base_logits, 0, (int64_t)count * nv), a_f32v(d->fold_b, 0, nv),
+                    a_f32v(d->s1_m, 0, 256 * 3), a_u32v(d->s1_i, 0, 256 * 3), a_f32v(d->s1_s, 0, 256),
+                };
+                PcArg alt_s2[9] = {
+                    a_int(-1), a_int(7),
+                    a_f32v(d->s1_m, 0, 256 * 3), a_u32v(d->s1_i, 0, 256 * 3), a_f32v(d->s1_s, 0, 256),
+                    a_u32v(d->draft_toks, 0, 8), a_f32v(d->draft_probs, 0, 8),
+                    a_u32v(d->tree_toks, 0, 24), a_f32v(d->tree_probs, 0, 24),
+                };
+                PcStatus ast0 = s->use_sm120_pdl
+                    ? ps_cuda_launch_groups_pdl(s->k_tc_dspark_markov_step, 32, 256, alt_ms, 12, s->stream, 1)
+                    : pc_launch_groups(s->k_tc_dspark_markov_step, 32, 256, alt_ms, 12, s->stream);
+                PcStatus ast1 = (ast0 == PC_OK)
+                    ? (s->use_sm120_pdl
+                        ? ps_cuda_launch_groups_pdl(s->k_tc_dspark_fold_topk3_s1, 256, 256, alt_s1, 11, s->stream, 1)
+                        : pc_launch_groups(s->k_tc_dspark_fold_topk3_s1, 256, 256, alt_s1, 11, s->stream))
+                    : ast0;
+                PcStatus ast2 = (ast1 == PC_OK)
+                    ? (s->use_sm120_pdl
+                        ? ps_cuda_launch_groups_pdl(s->k_tc_dspark_logits_topk3_s2, 1, 256, alt_s2, 9, s->stream, 1)
+                        : pc_launch_groups(s->k_tc_dspark_logits_topk3_s2, 1, 256, alt_s2, 9, s->stream))
+                    : ast1;
+                if (ast2 != PC_OK) return host_fail(s, "ink_tc_dspark_topk3_alt");
+            }
+        }
+        return 0;
+    }
     if (s->k_tc_coop_dspark_markov_chain && s->coop_bar &&
         s->coop_dspark_ctas >= 32 && s->coop_dspark_ctas <= 256 &&
         !s->profile && getenv("INK_NO_COOP") == NULL) {
@@ -4753,12 +5105,24 @@ static int ink_dspark_draft(InkSession *s, int32_t anchor, int count, int32_t *o
 
     uint32_t h_toks_stk[8] = {0};
     float h_probs_stk[8] = {0};
+    uint32_t h_ttoks_stk[24] = {0};
+    float h_tprobs_stk[24] = {0};
     uint32_t *h_toks = s->dma ? s->dma->dspark_toks : h_toks_stk;
     float *h_probs = s->dma ? s->dma->dspark_probs : h_probs_stk;
+    uint32_t *h_ttoks = s->dma ? s->dma->dspark_tree_toks : h_ttoks_stk;
+    float *h_tprobs = s->dma ? s->dma->dspark_tree_probs : h_tprobs_stk;
+    int has_top3 = (s->k_tc_dspark_markov_step && s->k_tc_dspark_fold_topk3_s1 &&
+                    s->k_tc_dspark_logits_topk3_s2 && d->tree_toks && d->tree_probs && !s->profile);
+    d->has_tree_cands = 0;
     if (pc_download(h_toks, d->draft_toks, 8 * 4, s->stream) != PC_OK ||
-        pc_download(h_probs, d->draft_probs, 8 * 4, s->stream) != PC_OK ||
-        pc_sync_stream(s->stream) != PC_OK)
+        pc_download(h_probs, d->draft_probs, 8 * 4, s->stream) != PC_OK)
         return 1;
+    if (has_top3) {
+        if (pc_download(h_ttoks, d->tree_toks, 24 * 4, s->stream) != PC_OK ||
+            pc_download(h_tprobs, d->tree_probs, 24 * 4, s->stream) != PC_OK)
+            return 1;
+    }
+    if (pc_sync_stream(s->stream) != PC_OK) return 1;
     double dt = pc_seconds() - began;
     s->total_gpu_seconds += dt;
     d->draft_gpu_s += dt;
@@ -4766,6 +5130,13 @@ static int ink_dspark_draft(InkSession *s, int32_t anchor, int count, int32_t *o
     for (int i = 0; i < count; i++) {
         out_toks[i] = (int32_t)h_toks[i + 1];
         out_probs[i] = h_probs[i];
+    }
+    if (has_top3) {
+        for (int i = 0; i < 24; i++) {
+            d->last_tree_toks[i] = (int32_t)h_ttoks[i];
+            d->last_tree_probs[i] = h_tprobs[i];
+        }
+        d->has_tree_cands = 1;
     }
     return 0;
 }
@@ -4944,6 +5315,17 @@ int ink_open_lora(const char *gguf_path, const char *kernel_path, const char *lo
             (void)pc_kernel(s->module, "ink_tc_moe_gu_situ_dp4a_nb16", &s->k_tc_moe_gu_situ_dp4a_nb16);
             (void)pc_kernel(s->module, "ink_tc_moe_dn_dp4a_nb16", &s->k_tc_moe_dn_dp4a_nb16);
             (void)pc_kernel(s->module, "ink_tc_bf16_to_q8_1", &s->k_tc_bf16_to_q8_1);
+            if (getenv("INK_NO_RC10C") == NULL) {
+                (void)pc_kernel(s->module, "ink_tc_attn_gqa3_sk", &s->k_tc_attn_gqa3_sk);
+                (void)pc_kernel(s->module, "ink_tc_softcap_top2_s1", &s->k_tc_softcap_top2_s1);
+                (void)pc_kernel(s->module, "ink_tc_top2_s2", &s->k_tc_top2_s2);
+            }
+            (void)pc_kernel(s->module, "ink_tc_tree_conv_commit_32", &s->k_tc_tree_conv_commit_32);
+            (void)pc_kernel(s->module, "ink_tc_tree_kv_compact_all", &s->k_tc_tree_kv_compact_all);
+            (void)pc_kernel(s->module, "ink_tc_tree_taps_compact", &s->k_tc_tree_taps_compact);
+            (void)pc_kernel(s->module, "ink_tc_dspark_markov_step", &s->k_tc_dspark_markov_step);
+            (void)pc_kernel(s->module, "ink_tc_dspark_fold_topk3_s1", &s->k_tc_dspark_fold_topk3_s1);
+            (void)pc_kernel(s->module, "ink_tc_dspark_logits_topk3_s2", &s->k_tc_dspark_logits_topk3_s2);
             if (getenv("INK_NO_DP4A") == NULL && !s->oracle_q8 && !s->no_mma && !s->no_tables &&
                 s->k_tc_mix_rmsn_q8_1 && s->k_tc_rmsn_q8_1 && s->k_tc_attn_sk_reduce_q8_1 &&
                 s->k_tc_q8_proj_dp4a_nb16 && s->k_tc_q8_gemm_dp4a_nb16_sk &&
@@ -4994,6 +5376,11 @@ int ink_open_lora(const char *gguf_path, const char *kernel_path, const char *lo
                     (void)pc_kernel(s->module, "ink_tc120_nvfp4_swizzle_16", &s->k_tc120_nvfp4_swizzle_16);
                     (void)pc_kernel(s->module, "ink_tc120_nvfp4_moe_gu_situ_swz_nb16", &s->k_tc120_nvfp4_moe_gu_situ_swz_nb16);
                     (void)pc_kernel(s->module, "ink_tc120_nvfp4_moe_dn_swz_16_nb16", &s->k_tc120_nvfp4_moe_dn_swz_16_nb16);
+                    (void)pc_kernel(s->module, "ink_tc120_mxfp8_moe_gu_situ_swz_nb16", &s->k_tc120_mxfp8_moe_gu_situ_swz_nb16);
+                    (void)pc_kernel(s->module, "ink_tc120_mxfp8_moe_dn_swz_16_nb16", &s->k_tc120_mxfp8_moe_dn_swz_16_nb16);
+                    (void)pc_kernel(s->module, "ink_tc120_attn_post_ffn_prep_b1", &s->k_tc120_attn_post_ffn_prep_b1);
+                    (void)pc_kernel(s->module, "ink_tc120_rmsn_mxfp8_pdl", &s->k_tc120_rmsn_mxfp8_pdl);
+                    (void)pc_kernel(s->module, "ink_tc120_rmsn_nvfp4_pdl", &s->k_tc120_rmsn_nvfp4_pdl);
                 }
                 if (env_on("INK_FUSE_GU_SITU"))
                     (void)pc_kernel(s->module, "ink_tc120_nvfp4_moe_gu_situ_nb16", &s->k_tc120_nvfp4_moe_gu_situ_nb16);
@@ -5031,8 +5418,28 @@ int ink_open_lora(const char *gguf_path, const char *kernel_path, const char *lo
     s->nvfp4_moe_swz      = (s->nvfp4_moe_enabled && s->k_tc120_nvfp4_swizzle_16 &&
                              s->k_tc120_nvfp4_moe_gu_situ_swz_nb16 && s->k_tc120_nvfp4_moe_dn_swz_16_nb16 &&
                              !s->profile && !env_on("INK_COOP") && getenv("INK_NO_RC10C") == NULL) ? 1 : 0;
+    int cc_on = ink_detect_cuda_cc_enabled();
+    {
+        int sm_arch = info.major * 10 + info.minor;
+        if (sm_arch < 80) sm_arch = 80;
+        if (sm_arch > 200) sm_arch = 200;
+        int max_coop = (s->coop_ctas >= 0 && s->coop_ctas <= 2048) ? s->coop_ctas : 0;
+        coax_t_InklingRc10cDispatchPlan dplan = inkling_rc10c_dispatch_policy(
+            sm_arch, cc_on ? 1 : 0, 1, max_coop, env_on("INK_COOP") ? 1 : 0);
+        s->rc10c_exec_mode = (dplan.status == COAX_InklingLoopStatus_ok) ? (int)dplan.exec_mode : 1;
+        if (cc_on || s->rc10c_exec_mode != 2) {
+            s->coop_ctas = 0;
+            s->coop_dspark_ctas = 0;
+        }
+    }
     s->mxfp8_moe_enabled  = (s->mxfp8_attn_enabled && s->k_tc120_mxfp8_moe_gu_situ_nb16 && s->k_tc120_mxfp8_moe_dn_nb16 &&
                              (d % 128) == 0 && (hp->n_ff_exp % 128) == 0 && getenv("INK_NO_SM120_MXFP8_MOE") == NULL) ? 1 : 0;
+    s->mxfp8_moe_swz      = (s->mxfp8_moe_enabled && s->k_tc120_mxfp8_swizzle_16 &&
+                             s->k_tc120_mxfp8_moe_gu_situ_swz_nb16 && s->k_tc120_mxfp8_moe_dn_swz_16_nb16 &&
+                             !s->profile && s->rc10c_exec_mode != 2 && getenv("INK_NO_RC10C") == NULL) ? 1 : 0;
+    fprintf(stderr, "psionic-cuda: rc10c dispatch policy sm_%d%d cc=%d exec_mode=%d pdl=%d mxfp8_swz=%d/%d nvfp4_swz=%d\n",
+            info.major, info.minor, cc_on, s->rc10c_exec_mode, s->use_sm120_pdl,
+            s->mxfp8_attn_swz, s->mxfp8_moe_swz, s->nvfp4_moe_swz);
     size_t fast_q4_orig_attn = 0, fast_q4_new_attn = 0;
     size_t mxfp8_orig_attn = 0, mxfp8_new_attn = 0;
     for (int ip = 0; ip < hp->n_phys; ip++) {
@@ -5322,8 +5729,10 @@ int ink_open_lora(const char *gguf_path, const char *kernel_path, const char *lo
     ablate_host = NULL;
 
     s->stage_bytes = (s->kv_fp8 && !s->streaming) ? ((size_t)8 << 20) : ((size_t)32 << 20);
-    for (int ip = 0; ip < hp->n_phys; ip++)
+    for (int ip = 0; ip < hp->n_phys; ip++) {
         if (s->experts[ip].src_gu_bytes > s->stage_bytes) s->stage_bytes = s->experts[ip].src_gu_bytes;
+        if (s->experts[ip].gu_bytes > s->stage_bytes) s->stage_bytes = s->experts[ip].gu_bytes;
+    }
     if (pc_alloc(s->stage_bytes, &s->stage) != PC_OK) {
         snprintf(err, err_bytes, "out of VRAM for the staging buffer: %s", pc_log());
         ink_close(s); return 1;
@@ -5385,7 +5794,7 @@ int ink_open_lora(const char *gguf_path, const char *kernel_path, const char *lo
             (_ti->dims[0] % 128) == 0 && (_ti->nbytes % 34) == 0) { \
             s->layer_dev[(ip_)][(i_)] = s->weights + at; \
             if (s->mxfp8_attn_swz ? repack_q8_to_mxfp8_swz_dev(s, s->gguf.map + _ti->offset, s->layer_dev[(ip_)][(i_)], \
-                                                               (int64_t)_ti->dims[1], (int64_t)_ti->dims[0]) \
+                                                               (int64_t)_ti->dims[1], (int64_t)_ti->dims[0], 0) \
                                   : repack_q8_to_mxfp8_dev(s, s->gguf.map + _ti->offset, s->layer_dev[(ip_)][(i_)], \
                                                            (int64_t)_ti->dims[1], (int64_t)_ti->dims[0], 0)) { \
                 snprintf(err, err_bytes, "%s", s->error); ink_close(s); return 1; \
@@ -5593,6 +6002,18 @@ int ink_open_lora(const char *gguf_path, const char *kernel_path, const char *lo
             alloc_zero(s, &s->spec_topk_ids, sv_cap * 256 * 16 * 4) ||
             alloc_zero(s, &s->spec_topk_vals, sv_cap * 256 * 16 * 4)) {
             s->can_verify_nb = 0;
+            s->error[0] = '\0';
+        } else if (alloc_zero(s, &s->tree_desc_buf, 256) == 0 &&
+                   alloc_zero(s, &s->tree_path_buf, 32 * 4) == 0 &&
+                   alloc_zero(s, &s->tree_kv_ptrs, INK_MAX_SLOTS * 3 * 8) == 0) {
+            uint64_t kv_ptrs_host[INK_MAX_SLOTS * 3] = {0};
+            for (int il = 0; il < s->n_slots; il++) {
+                kv_ptrs_host[il * 3 + 0] = (uint64_t)s->kv_k[il];
+                kv_ptrs_host[il * 3 + 1] = (uint64_t)s->kv_v[il];
+                kv_ptrs_host[il * 3 + 2] = (uint64_t)s->kv_cap[il];
+            }
+            (void)pc_upload(s->tree_kv_ptrs, kv_ptrs_host, sizeof kv_ptrs_host, s->stream);
+        } else {
             s->error[0] = '\0';
         }
     }
@@ -5807,6 +6228,8 @@ int ink_open_lora(const char *gguf_path, const char *kernel_path, const char *lo
     return 0;
 }
 
+static void ink_cuda_secure_zero(void *ptr, size_t len);
+
 void ink_close(InkSession *s) {
     if (!s) return;
     if (s->is_slot_clone) {
@@ -5835,6 +6258,10 @@ void ink_close(InkSession *s) {
         free(s->live_tokens);
         free(s->pred_toks);
         free(s->sess_hist);
+        if (s->req_ws_toks && s->req_ws_cap > 0) ink_cuda_secure_zero(s->req_ws_toks, (size_t)s->req_ws_cap * sizeof(int32_t));
+        if (s->eff_ws_toks && s->eff_ws_cap > 0) ink_cuda_secure_zero(s->eff_ws_toks, (size_t)s->eff_ws_cap * sizeof(int32_t));
+        free(s->req_ws_toks);
+        free(s->eff_ws_toks);
         free(s);
         return;
     }
@@ -5873,6 +6300,7 @@ void ink_close(InkSession *s) {
         if (s->varloop_fast_graph) { pc_graph_free(s->varloop_fast_graph); s->varloop_fast_graph = NULL; }
         for (int i = 0; i < 33; i++) {
             if (s->verify_graph[i]) { pc_graph_free(s->verify_graph[i]); s->verify_graph[i] = NULL; }
+            if (s->tree_verify_graph[i]) { pc_graph_free(s->tree_verify_graph[i]); s->tree_verify_graph[i] = NULL; }
         }
         ps_cuda_graph_bucket_invalidate(&s->slot_graph_bucket, pc_graph_free);
         if (s->l2_pinned_bytes > 0 && s->stream) (void)ps_cuda_unpin_l2_window(s->stream);
@@ -5898,6 +6326,7 @@ void ink_close(InkSession *s) {
             &s->spec_topk_cnt, &s->spec_topk_ids, &s->spec_topk_vals,
             &s->dev_pos, &s->dummy_f32, &s->oracle_x, &s->ablate_dirs,
             &s->coop_bar, &s->coop_ldesc, &s->ctrl_bf16_dev,
+            &s->tree_desc_buf, &s->tree_path_buf, &s->tree_kv_ptrs,
         };
         ink_dspark_close(s);
         for (int i = 0; i < 8; i++) {
@@ -5923,7 +6352,10 @@ void ink_close(InkSession *s) {
     free(s->ablate_emb_dir);
     free(s->logits_host); free(s->hidden_host); free(s->zeros); free(s->moe_tasks_host);
     free(s->tok_hist); free(s->live_tokens); free(s->pred_toks); free(s->sess_hist);
-    free(s->ngram_keys); free(s->ngram_refs); free(s->ws_toks);
+    if (s->ws_toks && s->ws_len > 0) ink_cuda_secure_zero(s->ws_toks, (size_t)s->ws_len * sizeof(int32_t));
+    if (s->req_ws_toks && s->req_ws_cap > 0) ink_cuda_secure_zero(s->req_ws_toks, (size_t)s->req_ws_cap * sizeof(int32_t));
+    if (s->eff_ws_toks && s->eff_ws_cap > 0) ink_cuda_secure_zero(s->eff_ws_toks, (size_t)s->eff_ws_cap * sizeof(int32_t));
+    free(s->ngram_keys); free(s->ngram_refs); free(s->ws_toks); free(s->req_ws_toks); free(s->eff_ws_toks);
     ink_lora_close(&s->lora);
     ink_gguf_close(&s->gguf);
     free(s);
@@ -6002,6 +6434,11 @@ void ink_reset(InkSession *s) {
     s->spec_active_idx = -1;
     s->conv_pending_nb = 0;
     s->conv_pending_n = 0;
+    s->conv_pending_tree = 0;
+    s->conv_pending_pos0 = 0;
+    s->dspark_pending_tree = 0;
+    s->tree_active = 0;
+    s->topk_gpu_dirty = 0;
     s->argmax_valid = 0;
     s->top2_valid = 0;
     s->topk_host_valid = 0;
@@ -6485,6 +6922,34 @@ static int dispatch_output_logits(InkSession *s, int64_t np, int n_blocks) {
             }
         }
     }
+    if (s->k_tc_softcap_top2_s1 && s->k_tc_top2_s2 && !s->profile) {
+        PcArg s1a[5] = {
+            a_int(nv), a_f32(hp->logit_softcap),
+            a_f32v(s->logits, 0, nv),
+            a_f32v(s->argmax_vals, 0, 128),
+            a_u32v(s->argmax_ids, 0, 128),
+        };
+        PcArg s2a[6] = {
+            a_int(64),
+            a_f32v(s->argmax_vals, 0, 128),
+            a_u32v(s->argmax_ids, 0, 128),
+            a_f32v(s->argmax_vals_64, 0, 64),
+            a_u32v(s->argmax_out, 0, 1),
+            a_u32v(s->top2_out, 0, 4),
+        };
+        PcStatus st1 = s->use_sm120_pdl
+            ? ps_cuda_launch_groups_pdl(s->k_tc_softcap_top2_s1, 64, 256, s1a, 5, s->stream, 1)
+            : pc_launch_groups(s->k_tc_softcap_top2_s1, 64, 256, s1a, 5, s->stream);
+        PcStatus st2 = (st1 == PC_OK)
+            ? (s->use_sm120_pdl
+                ? ps_cuda_launch_groups_pdl(s->k_tc_top2_s2, 1, 64, s2a, 6, s->stream, 1)
+                : pc_launch_groups(s->k_tc_top2_s2, 1, 64, s2a, 6, s->stream))
+            : st1;
+        if (st2 != PC_OK) return host_fail(s, "ink_tc_softcap_top2");
+        s->topk_gpu_dirty = 1;
+        return 0;
+    }
+    s->topk_gpu_dirty = 0;
     if (hp->logit_softcap > 0.0f) {
         CALL(s, K_SOFTCAP, nv, a_int(nv), a_f32(hp->logit_softcap), a_f32v(s->logits, 0, nv));
     }
@@ -6885,7 +7350,10 @@ static int enqueue_body_ex(InkSession *s, int64_t np, int compute_logits, int ac
                         a_f32v(s->prelude, 0, nd),
                         a_f32v(s->prelude_blk, 0, INK_MAX_BLOCKS * stack),
                     };
-                    if (pc_launch_groups(s->k_tc_pass_boundary_copy, cgroups, 256, pargs, 10, s->stream) != PC_OK) {
+                    PcStatus pbst = s->use_sm120_pdl
+                        ? ps_cuda_launch_groups_pdl(s->k_tc_pass_boundary_copy, cgroups, 256, pargs, 10, s->stream, 1)
+                        : pc_launch_groups(s->k_tc_pass_boundary_copy, cgroups, 256, pargs, 10, s->stream);
+                    if (pbst != PC_OK) {
                         return host_fail(s, "ink_tc_pass_boundary_copy");
                     }
                 }
@@ -7278,17 +7746,59 @@ static int enqueue_batch(InkSession *s, const int32_t *tokens, int np_tokens, in
 }
 
 static int ink_flush_spec(InkSession *s) {
-    if (!s || s->conv_pending_n <= 0) return 0;
+    if (!s) return 0;
+    s->spec_head = 0;
+    s->spec_tail = 0;
+    if (s->conv_pending_n <= 0) return 0;
     int got = s->conv_pending_n;
     int nb = s->conv_pending_nb;
+    int was_tree = s->conv_pending_tree;
+    int pos0 = s->conv_pending_pos0;
     s->conv_pending_n = 0;
     s->conv_pending_nb = 0;
-    if (got >= nb) return 0;
+    s->conv_pending_tree = 0;
+    if (!was_tree && got >= nb) return 0;
     const InkHParams *hp = &s->gguf.hp;
     int64_t d = hp->n_embd;
     int64_t n_kv = hp->n_head_kv * hp->head_dim;
     int64_t items = (int64_t)s->n_slots * (2 * n_kv + 2 * d);
     int64_t lcap = s->spec_log_cap > 0 ? s->spec_log_cap : 16;
+    if (was_tree) {
+        if (!s->k_tc_tree_conv_commit_32 || !s->tree_path_buf) return host_fail(s, "missing tree conv commit");
+        uint32_t path_stk[32] = {0};
+        uint32_t *p_path = s->dma ? s->dma->tree_path_u32 : path_stk;
+        int need_kv_compact = 0;
+        for (int t = 0; t < got && t < 32; t++) {
+            p_path[t] = (uint32_t)s->conv_pending_path[t];
+            if (t >= 1 && s->conv_pending_path[t] != t) need_kv_compact = 1;
+        }
+        if (pc_upload(s->tree_path_buf, p_path, (size_t)got * 4, s->stream) != PC_OK)
+            return host_fail(s, "upload tree path");
+        PcArg cargs[9] = {
+            a_int(s->n_slots), a_int(n_kv), a_int(d), a_int(got), a_int(lcap),
+            a_u32v(s->tree_path_buf, 0, got),
+            a_f32v(s->spec_conv_bak, 0, (int64_t)s->conv_all_elems),
+            a_f32v(s->spec_raw_log, 0, (int64_t)s->spec_raw_log_elems),
+            a_f32v(s->conv_all, 0, (int64_t)s->conv_all_elems),
+        };
+        PcStatus cst = s->use_sm120_pdl
+            ? ps_cuda_launch_groups_pdl(s->k_tc_tree_conv_commit_32, (items + 255) / 256, 256, cargs, 9, s->stream, 1)
+            : pc_launch_groups(s->k_tc_tree_conv_commit_32, (items + 255) / 256, 256, cargs, 9, s->stream);
+        if (cst != PC_OK) return host_fail(s, "ink_tc_tree_conv_commit_32");
+        if (need_kv_compact && s->k_tc_tree_kv_compact_all && s->tree_kv_ptrs) {
+            int64_t row_u16 = s->kv_fp8 ? (n_kv / 2) : n_kv;
+            PcArg kargs[5] = {
+                a_int(pos0), a_int(got), a_int(row_u16),
+                a_view(s->tree_kv_ptrs, 0, (int64_t)s->n_slots * 3),
+                a_u32v(s->tree_path_buf, 0, got),
+            };
+            PcStatus kst = s->use_sm120_pdl
+                ? ps_cuda_launch_groups_pdl(s->k_tc_tree_kv_compact_all, s->n_slots, 256, kargs, 5, s->stream, 1)
+                : pc_launch_groups(s->k_tc_tree_kv_compact_all, s->n_slots, 256, kargs, 5, s->stream);
+            if (kst != PC_OK) return host_fail(s, "ink_tc_tree_kv_compact_all");
+        }
+        return 0;
+    }
     if (s->k_tc_conv_rewind_all_32) {
         PcArg rargs[8] = {
             a_int(s->n_slots), a_int(n_kv), a_int(d), a_int(got), a_int(lcap),
@@ -7311,7 +7821,7 @@ static int ink_flush_spec(InkSession *s) {
 }
 
 static void ink_sess_hist_push(InkSession *s, int32_t tok) {
-    if (!s || tok < 0) return;
+    if (!s || tok < 0 || s->zdr_mode) return;
     if (!s->sess_hist) {
         s->sess_hist_cap = 16384;
         s->sess_hist = (int32_t *)malloc((size_t)s->sess_hist_cap * sizeof(int32_t));
@@ -7346,21 +7856,49 @@ static int pld_search_buf_cuda(const int32_t *ctx, int ctx_len, int32_t cur_tok,
     return 0;
 }
 
+static void ink_rebuild_eff_ws_cuda(InkSession *s) {
+    if (!s) return;
+    int g_len = (!s->zdr_mode && s->ws_toks && s->ws_len > 0) ? s->ws_len : 0;
+    int r_len = (s->req_ws_toks && s->req_ws_len > 0) ? s->req_ws_len : 0;
+    int need = g_len + (g_len > 0 && r_len > 0 ? 1 : 0) + r_len;
+    if (need <= 0) {
+        s->eff_ws_len = 0;
+        return;
+    }
+    if (need > s->eff_ws_cap) {
+        int32_t *nb = (int32_t *)realloc(s->eff_ws_toks, (size_t)need * sizeof(int32_t));
+        if (!nb) { s->eff_ws_len = 0; return; }
+        s->eff_ws_toks = nb;
+        s->eff_ws_cap = need;
+    }
+    int off = 0;
+    if (g_len > 0) {
+        memcpy(s->eff_ws_toks, s->ws_toks, (size_t)g_len * sizeof(int32_t));
+        off += g_len;
+    }
+    if (g_len > 0 && r_len > 0) s->eff_ws_toks[off++] = -1;
+    if (r_len > 0) {
+        memcpy(s->eff_ws_toks + off, s->req_ws_toks, (size_t)r_len * sizeof(int32_t));
+        off += r_len;
+    }
+    s->eff_ws_len = off;
+}
+
 static void ink_ngram_rebuild(InkSession *s) {
     if (!s || !s->ngram_keys || !s->ngram_refs) return;
+    ink_rebuild_eff_ws_cuda(s);
     memset(s->ngram_keys, 0, INK_NGRAM_TOTAL * sizeof(uint64_t));
     memset(s->ngram_refs, 0, INK_NGRAM_TOTAL * sizeof(uint32_t));
     s->ngram_indexed_len = 0;
     coax_v_u64 kv = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
     coax_v_u32 rv = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
     coax_rv_s32 ctx_rv = { .data = s->tok_hist, .count = s->tok_hist ? s->tok_hist_len : 0 };
-    if (!s->zdr_mode && s->ws_toks && s->ws_len >= 4) {
-        coax_rv_s32 ws_rv = { .data = s->ws_toks, .count = s->ws_len };
-        (void)q4_ngram_index_span(ws_rv, ctx_rv, 0, s->ws_len, 1, kv, rv, INK_NGRAM_CAP);
+    if (s->eff_ws_toks && s->eff_ws_len >= 4) {
+        coax_rv_s32 ws_rv = { .data = s->eff_ws_toks, .count = s->eff_ws_len };
+        (void)q4_ngram_index_span(ws_rv, ctx_rv, 0, s->eff_ws_len, 1, kv, rv, INK_NGRAM_CAP);
     }
     if (s->tok_hist && s->tok_hist_len >= 4) {
-        coax_rv_s32 ws_rv = { .data = (!s->zdr_mode && s->ws_toks) ? s->ws_toks : NULL,
-                              .count = (!s->zdr_mode && s->ws_toks) ? s->ws_len : 0 };
+        coax_rv_s32 ws_rv = { .data = s->eff_ws_toks, .count = s->eff_ws_len };
         (void)q4_ngram_index_span(ctx_rv, ws_rv, 0, s->tok_hist_len, 0, kv, rv, INK_NGRAM_CAP);
         s->ngram_indexed_len = s->tok_hist_len;
     }
@@ -7378,8 +7916,7 @@ static void ink_ngram_sync_to(InkSession *s, int len) {
     coax_v_u64 kv = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
     coax_v_u32 rv = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
     coax_rv_s32 ctx_rv = { .data = s->tok_hist, .count = len };
-    coax_rv_s32 ws_rv  = { .data = (!s->zdr_mode && s->ws_toks) ? s->ws_toks : NULL,
-                           .count = (!s->zdr_mode && s->ws_toks) ? s->ws_len : 0 };
+    coax_rv_s32 ws_rv  = { .data = s->eff_ws_toks, .count = s->eff_ws_len };
     (void)q4_ngram_index_span(ctx_rv, ws_rv, start, len, 0, kv, rv, INK_NGRAM_CAP);
     s->ngram_indexed_len = len;
 }
@@ -7391,7 +7928,7 @@ void ink_session_feed_workspace_tokens(InkSession *s, const int32_t *tokens, int
         ink_ngram_rebuild(s);
         return;
     }
-    if (n_tokens > 65536) n_tokens = 65536;
+    if (n_tokens > INK_WS_MAX_TOKENS) n_tokens = INK_WS_MAX_TOKENS;
     if (n_tokens > s->ws_cap) {
         int32_t *nw = (int32_t *)realloc(s->ws_toks, (size_t)n_tokens * sizeof(int32_t));
         if (!nw) return;
@@ -7412,14 +7949,20 @@ static int ink_pld_draft_cuda(InkSession *s, int32_t cur_tok, int32_t *out_draft
     if (max_m > cap_m) max_m = cap_m;
     if (max_m < 1) return 0;
 
-    /* 1. Predicted Outputs (Cursor Instant Apply / OpenAI prediction) exact rewrite fast path. */
+    /* 1. Predicted Outputs (Cursor Instant Apply / OpenAI prediction, #authority RC-10F) exact rewrite fast path. */
     if (s->pred_toks && s->pred_len >= 4) {
         int found = -1;
         int pn = pld_search_buf_cuda(s->tok_hist, len, cur_tok, s->pred_toks, s->pred_len, 3, 10, &found);
         if (pn >= 3 && found >= 0 && found < s->pred_len) {
+            int rem_pred = s->pred_len - found;
+            coax_t_InklingRc10fDraftPlan plan = inkling_rc10f_plan_draft(
+                s->zdr_mode ? 1 : 0, (int64_t)(max_m + 1), rem_pred, pn,
+                len, 0, s->req_ws_len, 0, s->ws_len, 0, s->sess_hist_len, 0, s->dspark.ready ? 1 : 0);
+            if (plan.status != COAX_InklingLoopStatus_ok || plan.draft_count <= 0) return 0;
             int m = (pn >= 6) ? 31 : (pn == 5) ? 20 : (pn == 4) ? 12 : 6;
+            if (m > (int)plan.draft_count) m = (int)plan.draft_count;
             if (m > max_m) m = max_m;
-            if (m > s->pred_len - found) m = s->pred_len - found;
+            if (m > rem_pred) m = rem_pred;
             for (int k = 0; k < m; k++) {
                 int32_t tk = s->pred_toks[found + k];
                 if (tk < 0 || tk >= s->gguf.hp.n_vocab) { m = k; break; }
@@ -7429,13 +7972,12 @@ static int ink_pld_draft_cuda(InkSession *s, int32_t cur_tok, int32_t *out_draft
         }
     }
 
-    /* 2. #authority 0.010 us 3-tier rolling-hash Prompt + Workspace AST N-gram proposal (k = 8, 5, 3), chained up to m <= 15. */
+    /* 2. #authority 0.010 us 3-tier rolling-hash Prompt + Workspace AST N-gram proposal (k = 8, 5, 3), chained up to m <= 31. */
     if (s->ngram_keys && s->ngram_refs && s->pos < s->max_ctx) {
         ink_ngram_sync_to(s, s->pos);
         s->tok_hist[s->pos] = cur_tok;
         coax_rv_s32 ctx_rv = { .data = s->tok_hist, .count = len };
-        coax_rv_s32 ws_rv  = { .data = (!s->zdr_mode && s->ws_toks) ? s->ws_toks : NULL,
-                               .count = (!s->zdr_mode && s->ws_toks) ? s->ws_len : 0 };
+        coax_rv_s32 ws_rv  = { .data = s->eff_ws_toks, .count = s->eff_ws_len };
         coax_rv_u64 k_rv   = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
         coax_rv_u32 r_rv   = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
         int32_t cand[16] = {0};
@@ -7527,6 +8069,12 @@ static int ink_verify_batch_cuda(InkSession *s, const int32_t *tokens, int nb) {
     *p_vpos = (uint32_t)s->pos;
     if (pc_upload(s->dev_pos, p_vpos, 4, s->stream) != PC_OK)
         return host_fail(s, "upload verify position");
+    if (s->tree_active && s->tree_desc_buf) {
+        uint32_t *p_td = s->dma ? s->dma->tree_desc_u32 : (uint32_t *)(void *)&s->cur_tree;
+        if (s->dma) memcpy(s->dma->tree_desc_u32, &s->cur_tree, sizeof(InkTreeDesc));
+        if (pc_upload(s->tree_desc_buf, p_td, sizeof(InkTreeDesc), s->stream) != PC_OK)
+            return host_fail(s, "upload tree desc");
+    }
 
     int t_stride = s->telemetry_stride > 0 ? s->telemetry_stride : 4;
     int do_probe = (s->telemetry_enabled &&
@@ -7547,7 +8095,8 @@ static int ink_verify_batch_cuda(InkSession *s, const int32_t *tokens, int nb) {
         s->telem_cap_active = 0;
         if (rc != 0) return 1;
     } else if (!s->no_graph && !s->profile) {
-        if (!s->verify_graph[nb]) {
+        PcGraph *vg_slot = s->tree_active ? &s->tree_verify_graph[nb] : &s->verify_graph[nb];
+        if (!*vg_slot) {
             if (pc_capture_begin(s->stream) != PC_OK) return host_fail(s, "capture verify begin");
             s->capturing = 1;
             s->spec_recording = 1;
@@ -7557,10 +8106,10 @@ static int ink_verify_batch_cuda(InkSession *s, const int32_t *tokens, int nb) {
             }
             s->spec_recording = 0;
             s->capturing = 0;
-            if (pc_capture_end(s->stream, &s->verify_graph[nb]) != PC_OK) return host_fail(s, "capture verify end");
+            if (pc_capture_end(s->stream, vg_slot) != PC_OK) return host_fail(s, "capture verify end");
             s->graph_captures++;
         }
-        if (pc_replay(s->verify_graph[nb], s->stream) != PC_OK) return host_fail(s, "replay verify");
+        if (pc_replay(*vg_slot, s->stream) != PC_OK) return host_fail(s, "replay verify");
         s->graph_replays++;
     } else {
         s->spec_recording = 1;
@@ -7612,6 +8161,7 @@ int ink_open_slot(InkSession *primary, int slot_max_ctx,
     memset(sl->decode_graph, 0, sizeof(sl->decode_graph));
     sl->varloop_fast_graph = NULL;
     memset(sl->verify_graph, 0, sizeof(sl->verify_graph));
+    memset(sl->tree_verify_graph, 0, sizeof(sl->tree_verify_graph));
     memset(sl->stream_seg, 0, sizeof(sl->stream_seg));
     memset(sl->stream_tail, 0, sizeof(sl->stream_tail));
     ps_cuda_graph_bucket_init(&sl->slot_graph_bucket);
@@ -7639,6 +8189,14 @@ int ink_open_slot(InkSession *primary, int slot_max_ctx,
     sl->ngram_indexed_len = 0;
     sl->ws_toks = NULL;
     sl->ws_len = sl->ws_cap = 0;
+    sl->req_ws_toks = NULL;
+    sl->req_ws_len = sl->req_ws_cap = 0;
+    sl->eff_ws_toks = NULL;
+    sl->eff_ws_len = sl->eff_ws_cap = 0;
+    sl->tree_desc_buf = 0;
+    sl->tree_path_buf = 0;
+    sl->tree_kv_ptrs = 0;
+    sl->tree_active = 0;
 
     const InkHParams *hp = &sl->gguf.hp;
     int mctx = (slot_max_ctx > 0 && slot_max_ctx <= primary->max_ctx) ? slot_max_ctx : primary->max_ctx;
@@ -8323,6 +8881,7 @@ static void ink_cuda_invalidate_graphs(InkSession *s) {
     if (s->varloop_fast_graph) { pc_graph_free(s->varloop_fast_graph); s->varloop_fast_graph = NULL; had_any = 1; }
     for (int i = 0; i < 33; i++) {
         if (s->verify_graph[i]) { pc_graph_free(s->verify_graph[i]); s->verify_graph[i] = NULL; had_any = 1; }
+        if (s->tree_verify_graph[i]) { pc_graph_free(s->tree_verify_graph[i]); s->tree_verify_graph[i] = NULL; had_any = 1; }
     }
     for (int il = 0; il < INK_MAX_SLOTS; il++) {
         if (s->stream_seg[il]) { pc_graph_free(s->stream_seg[il]); s->stream_seg[il] = NULL; had_any = 1; }
@@ -8472,8 +9031,11 @@ const char *ink_session_active_lora_id(const InkSession *s) {
     return (s && s->lora_loaded && s->active_lora_id[0]) ? s->active_lora_id : NULL;
 }
 
+uint64_t ink_clear_request_spec_context(InkSession *s);
+
 void ink_zero_slot_kv_and_act(InkSession *s) {
     if (!s) return;
+    (void)ink_clear_request_spec_context(s);
     const InkHParams *hp = &s->gguf.hp;
     size_t n_kv = (size_t)(hp->n_head_kv * hp->head_dim);
     size_t kv_b_per_tok = s->kv_fp8 ? n_kv : (n_kv * 2u);
@@ -8708,6 +9270,12 @@ void ink_session_get_rc10_stats(const InkSession *s, InkRc10Stats *out) {
     out->graph_replays          = s->graph_replays;
     out->graph_recapture_stalls = s->graph_recapture_stalls;
     out->sm120_fp4_fp8_active   = (s->mxfp8_attn_enabled || s->nvfp4_moe_enabled) ? 1 : 0;
+    out->tree_rounds            = s->tree_rounds;
+    out->tree_nodes_verified    = s->tree_nodes_verified;
+    out->tree_accepted           = s->tree_accepted;
+    out->zdr_ngram_wipes        = s->zdr_ngram_wipes;
+    out->workspace_index_bytes  = s->workspace_index_bytes;
+    out->rc10c_exec_mode        = s->rc10c_exec_mode;
 }
 
 static int run_varloop_fast_one_cuda(InkSession *s, int32_t tok_id, int pos_at, uint32_t out_top2[4]) {
@@ -8773,7 +9341,7 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
         s->total_steps++;
         s->conv_pending_n++;
         if (s->dspark.ready && s->dspark.pending_got > 0) s->dspark.pending_got++;
-        s->spec_active_idx = idx;
+        s->spec_active_idx = s->spec_slot_map[idx];
         s->argmax_valid = 1;
         s->top2_valid = 0;
         s->logits_host_valid = 0;
@@ -8831,8 +9399,7 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
                     ink_ngram_sync_to(s, s->pos);
                     s->tok_hist[s->pos] = token_id;
                     for (int k = 0; k < dm_pre; k++) s->tok_hist[s->pos + 1 + k] = ds_toks[k];
-                    coax_rv_s32 ws_rv  = { .data = (!s->zdr_mode && s->ws_toks) ? s->ws_toks : NULL,
-                                           .count = (!s->zdr_mode && s->ws_toks) ? s->ws_len : 0 };
+                    coax_rv_s32 ws_rv  = { .data = s->eff_ws_toks, .count = s->eff_ws_len };
                     coax_rv_u64 k_rv   = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
                     coax_rv_u32 r_rv   = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
                     int max_suf = s->sm120_tc_ready ? 24 : 8;
@@ -8887,6 +9454,109 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
             if (s->dspark.req_rounds >= 3 && s->dspark.util_ema < 0.94f) {
                 s->dspark.skip_countdown = 6 * s->dspark.skip_mult;
                 if (s->dspark.skip_mult < 4) s->dspark.skip_mult *= 2;
+            }
+        }
+
+        /* RC-10E (psionic#1261): Confidence-guided branching tree verification when DSpark Top-3 emits alternative branches! */
+        if (used_dspark && suf_len == 0 && s->dspark.has_tree_cands && s->tree_desc_buf && s->tree_path_buf &&
+            m >= 1 && max_v_draft >= 2 && getenv("INK_NO_TREE_SPEC") == NULL) {
+            int32_t c_par[32], c_tok[32], spine_idx[8];
+            float c_prb[32];
+            int nc = 0;
+            spine_idx[0] = -1;
+            for (int step = 0; step < ds_len && nc + 3 <= 32; step++) {
+                int par_cand = (step == 0) ? -1 : spine_idx[step - 1];
+                if (step > 0 && par_cand < 0) break;
+                spine_idx[step] = -1;
+                for (int r = 0; r < 3; r++) {
+                    int32_t tk = s->dspark.last_tree_toks[step * 3 + r];
+                    float pr = s->dspark.last_tree_probs[step * 3 + r];
+                    if (tk < 0 || tk >= hp->n_vocab || pr < 0.04f) continue;
+                    if (r == 0) spine_idx[step] = nc;
+                    c_par[nc] = par_cand; c_tok[nc] = tk; c_prb[nc] = pr; nc++;
+                }
+            }
+            int alt0_cand = -1;
+            for (int ci = 0; ci < nc; ci++) {
+                if (c_par[ci] == -1 && ci != spine_idx[0]) { alt0_cand = ci; break; }
+            }
+            if (alt0_cand >= 0 && ds_len >= 2) {
+                for (int r = 0; r < 3 && nc < 32; r++) {
+                    int32_t tk = s->dspark.last_tree_toks[7 * 3 + r];
+                    float pr = s->dspark.last_tree_probs[7 * 3 + r];
+                    if (tk < 0 || tk >= hp->n_vocab || pr < 0.08f) continue;
+                    c_par[nc] = alt0_cand; c_tok[nc] = tk; c_prb[nc] = pr; nc++;
+                }
+            }
+            int32_t t_toks[32] = {0};
+            int8_t t_par[32] = {0}, t_anc[96] = {0};
+            uint8_t t_dep[32] = {0};
+            uint32_t t_msk[32] = {0};
+            int max_tnodes = 1 + max_v_draft;
+            int max_tdepth = s->max_ctx - s->pos - 1;
+            if (max_tdepth > 7) max_tdepth = 7;
+            coax_t_InklingTreeBuildResult tb = inkling_tree_build_confidence(
+                token_id, (coax_rv_s32){c_par, nc}, (coax_rv_s32){c_tok, nc}, (coax_rv_f32){c_prb, nc},
+                nc, max_tnodes, max_tdepth, min_cum,
+                (coax_v_s32){t_toks, 32}, (coax_v_s8){t_par, 32}, (coax_v_u8){t_dep, 32},
+                (coax_v_u32){t_msk, 32}, (coax_v_s8){t_anc, 96});
+            int has_branch = 0;
+            if (tb.status == COAX_InklingLoopStatus_ok && tb.nb >= 3) {
+                for (int ti = 1; ti < (int)tb.nb; ti++) if (t_par[ti] != ti - 1) { has_branch = 1; break; }
+            }
+            if (has_branch && tb.expected_acc >= min_eacc) {
+                if (s->dspark.ready && s->dspark.pending_got > 0) {
+                    if (ink_dspark_flush_pending(s) != 0) return 1;
+                }
+                int tnb = (int)tb.nb;
+                int pos0 = s->pos;
+                ink_tree_desc_pack_coax(&s->cur_tree, tnb, t_par, t_dep, t_msk, t_anc);
+                s->tree_active = 1;
+                int vrc = ink_verify_batch_cuda(s, t_toks, tnb);
+                s->tree_active = 0;
+                if (vrc != 0) return 1;
+                int32_t am_i32[32], win_path[32] = {0}, com_toks[32] = {0};
+                for (int ti = 0; ti < tnb; ti++) am_i32[ti] = (int32_t)s->spec_argmax_host[ti];
+                coax_t_InklingTreeVerifyResult tvr = inkling_tree_verify_lossless(
+                    tnb, (coax_rv_s32){t_toks, tnb}, (coax_rv_s8){t_par, tnb}, (coax_rv_s32){am_i32, tnb},
+                    (coax_v_s32){win_path, 32}, (coax_v_s32){com_toks, 32});
+                if (tvr.status != COAX_InklingLoopStatus_ok) return 1;
+                int acc_len = (int)tvr.committed_count, n_acc = (int)tvr.accepted_draft;
+                s->tree_rounds++; s->tree_nodes_verified += (uint64_t)tnb; s->tree_accepted += (uint64_t)n_acc;
+                s->dspark.rounds++; s->dspark.req_rounds++;
+                s->dspark.drafted += (uint64_t)(tnb - 1); s->dspark.accepted += (uint64_t)n_acc;
+                s->dspark.ema_acc = 0.75f * s->dspark.ema_acc + 0.25f * (float)n_acc;
+                double b1 = s->dspark.b1_ema_s > 1e-4 ? s->dspark.b1_ema_s : 0.0060;
+                double round_s = s->dspark.last_draft_s + s->dspark.last_verify_s;
+                float util = (round_s > 1e-6) ? (float)((double)(1 + n_acc) * b1 / round_s) : 1.0f;
+                s->dspark.util_ema = 0.70f * s->dspark.util_ema + 0.30f * util;
+                if (util >= 1.05f) s->dspark.skip_mult = 1;
+                else if (s->dspark.req_rounds >= 3 && s->dspark.util_ema < 0.94f) {
+                    s->dspark.skip_countdown = 6 * s->dspark.skip_mult;
+                    if (s->dspark.skip_mult < 4) s->dspark.skip_mult *= 2;
+                }
+                s->spec_rounds++; s->spec_drafted += (uint64_t)(tnb - 1); s->spec_accepted += (uint64_t)n_acc;
+                ink_sess_hist_push(s, token_id);
+                if (s->tok_hist && pos0 < s->max_ctx) {
+                    s->tok_hist[pos0] = token_id;
+                    if (pos0 + 1 > s->tok_hist_len) s->tok_hist_len = pos0 + 1;
+                    ink_ngram_sync_to(s, s->tok_hist_len);
+                }
+                if (s->live_tokens && pos0 < s->max_ctx) { s->live_tokens[pos0] = token_id; s->live_len = pos0 + 1; }
+                for (int k = 0; k < acc_len; k++) {
+                    int sl = win_path[k];
+                    s->spec_q[k] = t_toks[sl]; s->spec_slot_map[k] = sl;
+                    s->conv_pending_path[k] = sl; s->dspark_pending_path[k] = sl;
+                }
+                s->spec_head = 1; s->spec_tail = acc_len; s->spec_active_idx = 0;
+                s->conv_pending_pos0 = pos0; s->conv_pending_nb = tnb; s->conv_pending_n = 1; s->conv_pending_tree = 1;
+                if (s->dspark.ready && s->dspark.pos == pos0) {
+                    s->dspark.pending_pos0 = pos0; s->dspark.pending_nb = tnb;
+                    s->dspark.pending_got = 1; s->dspark_pending_tree = 1;
+                }
+                s->pos = pos0 + 1; s->total_steps++;
+                s->argmax_valid = 1; s->top2_valid = 0; s->logits_host_valid = 0; s->hidden_host_valid = 0;
+                return 0;
             }
         }
 
@@ -8953,12 +9623,15 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
                 s->live_tokens[pos0] = token_id;
                 s->live_len = pos0 + 1;
             }
-            for (int t = 0; t < nb; t++) s->spec_q[t] = batch_toks[t];
+            for (int t = 0; t < nb; t++) { s->spec_q[t] = batch_toks[t]; s->spec_slot_map[t] = t; }
             s->spec_head = 1;
             s->spec_tail = nb; /* Queue ALL verified drafts so temp>0 hits match seamlessly too! */
             s->spec_active_idx = 0;
+            s->conv_pending_pos0 = pos0;
             s->conv_pending_nb = nb;
             s->conv_pending_n = 1;
+            s->conv_pending_tree = 0;
+            s->dspark_pending_tree = 0;
             if (s->dspark.ready && s->dspark.pos == pos0) {
                 s->dspark.pending_pos0 = pos0;
                 s->dspark.pending_nb = nb;
@@ -9009,8 +9682,7 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
                     if (max_ng > 6) max_ng = 6;
                     if (max_ng >= 1) {
                         coax_rv_s32 ctx_rv = { .data = s->tok_hist, .count = pos0 + 2 };
-                        coax_rv_s32 ws_rv  = { .data = (!s->zdr_mode && s->ws_toks) ? s->ws_toks : NULL,
-                                               .count = (!s->zdr_mode && s->ws_toks) ? s->ws_len : 0 };
+                        coax_rv_s32 ws_rv  = { .data = s->eff_ws_toks, .count = s->eff_ws_len };
                         coax_rv_u64 k_rv   = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
                         coax_rv_u32 r_rv   = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
                         int32_t cand[8] = {0};
@@ -9076,12 +9748,15 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
                     s->live_tokens[pos0] = token_id;
                     s->live_len = pos0 + 1;
                 }
-                for (int t = 0; t <= n_acc; t++) s->spec_q[t] = batch_toks[t];
+                for (int t = 0; t <= n_acc; t++) { s->spec_q[t] = batch_toks[t]; s->spec_slot_map[t] = t; }
                 s->spec_head = 1;
                 s->spec_tail = 1 + n_acc;
                 s->spec_active_idx = 0;
+                s->conv_pending_pos0 = pos0;
                 s->conv_pending_nb = nb;
                 s->conv_pending_n = 1;
+                s->conv_pending_tree = 0;
+                s->dspark_pending_tree = 0;
                 if (s->dspark.ready && s->dspark.pos == pos0) {
                     s->dspark.pending_pos0 = pos0;
                     s->dspark.pending_nb = nb;
@@ -9269,8 +9944,11 @@ int ink_verify_draft(InkSession *s, const int32_t *tokens, int n_tokens,
         memcpy(s->live_tokens + pos0, tokens, (size_t)a * sizeof(int32_t));
         s->live_len = pos0 + a;
     }
+    s->conv_pending_pos0 = pos0;
     s->conv_pending_nb = n_tokens;
     s->conv_pending_n = a;
+    s->conv_pending_tree = 0;
+    s->dspark_pending_tree = 0;
     if (s->dspark.ready && s->dspark.pos == pos0) {
         s->dspark.pending_pos0 = pos0;
         s->dspark.pending_nb = n_tokens;
@@ -9290,6 +9968,153 @@ int ink_verify_draft(InkSession *s, const int32_t *tokens, int n_tokens,
     }
     *out_next_token = next_tok;
     return accepted;
+}
+
+int ink_verify_tree(InkSession *s, const int32_t *tree_tokens, int nb,
+                    const InkTreeDesc *tree,
+                    const InkSampleParams *p, uint64_t *rng_state,
+                    int32_t *out_accepted_nodes, int32_t *out_committed_tokens,
+                    int32_t *out_next_token) {
+    if (!s || !tree_tokens || !tree || !out_next_token || nb < 1 || nb > 32) return -1;
+    const InkHParams *hp = &s->gguf.hp;
+    if (tree->parent[0] != -1 || tree->depth[0] != 0) return -1;
+    int max_dep = 0;
+    for (int i = 0; i < nb; i++) {
+        if (tree_tokens[i] < 0 || tree_tokens[i] >= hp->n_vocab) return -1;
+        if (i > 0) {
+            int par = (int)tree->parent[i];
+            if (par < 0 || par >= i || (int)tree->depth[i] != (int)tree->depth[par] + 1) return -1;
+        }
+        if ((int)tree->depth[i] > max_dep) max_dep = (int)tree->depth[i];
+    }
+    if (s->pos + max_dep >= s->max_ctx) {
+        snprintf(s->error, sizeof s->error, "context full (%d+%d/%d)", s->pos, max_dep + 1, s->max_ctx);
+        return -1;
+    }
+    if (nb == 1) {
+        if (ink_step(s, tree_tokens[0], 1) != 0) return -1;
+        *out_next_token = ink_sample(s, p, rng_state);
+        if (out_accepted_nodes) out_accepted_nodes[0] = 0;
+        if (out_committed_tokens) out_committed_tokens[0] = tree_tokens[0];
+        s->tree_rounds++;
+        s->tree_nodes_verified += 1;
+        return 0;
+    }
+    s->spec_head = 0; s->spec_tail = 0; s->spec_active_idx = -1;
+    if (ink_flush_spec(s) != 0) return -1;
+    if (s->dspark.ready && s->dspark.pending_got > 0 && ink_dspark_flush_pending(s) != 0) return -1;
+
+    int max_nb = s->max_verify_nb > 0 ? s->max_verify_nb : 8;
+    int64_t d = hp->n_embd;
+    int64_t nv = hp->n_vocab_unpadded > 0 ? hp->n_vocab_unpadded : hp->n_vocab;
+    float temp = p ? p->temperature : 0.0f;
+    int has_pen = ink_has_penalties_cuda(p);
+
+    if (s->can_verify_nb && s->tree_desc_buf && s->tree_path_buf && nb <= max_nb && s->pos + nb <= s->max_ctx) {
+        int pos0 = s->pos;
+        s->cur_tree = *tree;
+        s->tree_active = 1;
+        int vrc = ink_verify_batch_cuda(s, tree_tokens, nb);
+        s->tree_active = 0;
+        if (vrc != 0) return -1;
+
+        int32_t win_path[32] = {0};
+        int acc_len = 1;
+        int32_t next_tok = -1;
+        if (temp <= 1e-6f && !has_pen) {
+            int32_t am_i32[32], com_toks[32] = {0};
+            for (int i = 0; i < nb; i++) am_i32[i] = (int32_t)s->spec_argmax_host[i];
+            coax_t_InklingTreeVerifyResult tvr = inkling_tree_verify_lossless(
+                nb, (coax_rv_s32){tree_tokens, nb}, (coax_rv_s8){tree->parent, nb}, (coax_rv_s32){am_i32, nb},
+                (coax_v_s32){win_path, 32}, (coax_v_s32){com_toks, 32});
+            if (tvr.status != COAX_InklingLoopStatus_ok) return -1;
+            acc_len = (int)tvr.committed_count;
+            next_tok = tvr.next_token;
+        } else {
+            float *vlog = (float *)malloc((size_t)nb * (size_t)nv * sizeof(float));
+            if (!vlog) return -1;
+            if (pc_download(vlog, s->spec_logits, (size_t)nb * (size_t)nv * 4, s->stream) != PC_OK ||
+                pc_sync_stream(s->stream) != PC_OK) { free(vlog); return -1; }
+            int cur = 0;
+            win_path[0] = 0;
+            for (;;) {
+                int fc = -1;
+                for (int j = cur + 1; j < nb; j++) if ((int)tree->parent[j] == cur) { fc = j; break; }
+                if (fc < 0) {
+                    next_tok = sample_logits_ex_cuda(vlog + (size_t)cur * (size_t)nv, (int)nv, p, rng_state, -1, NULL);
+                    break;
+                }
+                int ok = 0;
+                int32_t sm = sample_logits_ex_cuda(vlog + (size_t)cur * (size_t)nv, (int)nv, p, rng_state, tree_tokens[fc], &ok);
+                if (ok) { cur = fc; win_path[acc_len++] = cur; }
+                else {
+                    int sib = -1;
+                    for (int j = fc + 1; j < nb; j++) if ((int)tree->parent[j] == cur && tree_tokens[j] == sm) { sib = j; break; }
+                    if (sib >= 0) { cur = sib; win_path[acc_len++] = cur; }
+                    else { next_tok = sm; break; }
+                }
+            }
+            free(vlog);
+        }
+
+        int term = win_path[acc_len - 1];
+        if (pc_copy_d2d(s->logits, s->spec_logits + (uint64_t)((size_t)term * (size_t)nv * 4), (size_t)nv * 4, s->stream) != PC_OK ||
+            pc_copy_d2d(s->norm_buf, s->spec_hidden + (uint64_t)((size_t)term * (size_t)d * 4), (size_t)d * 4, s->stream) != PC_OK)
+            return -1;
+        CALL(s, K_TOP2_S1, 64, a_int(nv), a_f32v(s->logits, 0, nv),
+             a_f32v(s->argmax_vals, 0, 128), a_u32v(s->argmax_ids, 0, 128));
+        CALL(s, K_TOP2_S2, 1, a_int(64), a_f32v(s->argmax_vals, 0, 128),
+             a_u32v(s->argmax_ids, 0, 128), a_f32v(s->argmax_vals_64, 0, 64),
+             a_u32v(s->argmax_out, 0, 1), a_u32v(s->top2_out, 0, 4));
+        s->argmax_host = s->spec_argmax_host[term];
+        s->argmax_valid = 1;
+        s->top2_valid = 0; s->topk_host_valid = 0; s->topk_gpu_dirty = 1;
+        s->logits_host_valid = 0; s->hidden_host_valid = 0;
+        s->conv_pending_pos0 = pos0; s->conv_pending_nb = nb; s->conv_pending_n = acc_len; s->conv_pending_tree = 1;
+        for (int k = 0; k < acc_len; k++) {
+            s->conv_pending_path[k] = win_path[k]; s->dspark_pending_path[k] = win_path[k];
+            if (out_accepted_nodes) out_accepted_nodes[k] = win_path[k];
+            if (out_committed_tokens) out_committed_tokens[k] = tree_tokens[win_path[k]];
+            ink_sess_hist_push(s, tree_tokens[win_path[k]]);
+        }
+        if (s->dspark.ready && s->dspark.pos == pos0) {
+            s->dspark.pending_pos0 = pos0; s->dspark.pending_nb = nb;
+            s->dspark.pending_got = acc_len; s->dspark_pending_tree = 1;
+        }
+        if (ink_flush_spec(s) != 0 || pc_sync_stream(s->stream) != PC_OK) return -1;
+        if (s->tok_hist && pos0 + acc_len <= s->max_ctx) {
+            for (int k = 0; k < acc_len; k++) s->tok_hist[pos0 + k] = tree_tokens[win_path[k]];
+            if (pos0 + acc_len > s->tok_hist_len) s->tok_hist_len = pos0 + acc_len;
+            ink_ngram_sync_to(s, s->tok_hist_len);
+        }
+        if (s->live_tokens && pos0 + acc_len <= s->max_ctx) {
+            for (int k = 0; k < acc_len; k++) s->live_tokens[pos0 + k] = tree_tokens[win_path[k]];
+            s->live_len = pos0 + acc_len;
+        }
+        s->pos = pos0 + acc_len; s->total_steps += acc_len;
+        s->tree_rounds++; s->tree_nodes_verified += (uint64_t)nb; s->tree_accepted += (uint64_t)(acc_len - 1);
+        *out_next_token = next_tok;
+        return acc_len - 1;
+    }
+
+    int cur = 0, acc_len = 1, win_path[32] = {0};
+    int32_t next_tok = -1;
+    if (ink_step(s, tree_tokens[0], 1) != 0 || ink_flush_spec(s) != 0) return -1;
+    for (;;) {
+        int32_t sm = ink_sample(s, p, rng_state);
+        int hit = -1;
+        for (int j = cur + 1; j < nb; j++) if ((int)tree->parent[j] == cur && tree_tokens[j] == sm) { hit = j; break; }
+        if (hit < 0) { next_tok = sm; break; }
+        cur = hit; win_path[acc_len++] = cur;
+        if (ink_step(s, tree_tokens[cur], 1) != 0 || ink_flush_spec(s) != 0) return -1;
+    }
+    for (int k = 0; k < acc_len; k++) {
+        if (out_accepted_nodes) out_accepted_nodes[k] = win_path[k];
+        if (out_committed_tokens) out_committed_tokens[k] = tree_tokens[win_path[k]];
+    }
+    s->tree_rounds++; s->tree_nodes_verified += (uint64_t)nb; s->tree_accepted += (uint64_t)(acc_len - 1);
+    *out_next_token = next_tok;
+    return acc_len - 1;
 }
 
 const float *ink_logits(const InkSession *s) {
@@ -9442,7 +10267,16 @@ int32_t ink_sample(const InkSession *s, const InkSampleParams *p, uint64_t *rng_
                 }
             }
         } else if (!s->topk_host_valid) {
-            if (pc_download(ms->topk_cnt_host, s->topk_cnt, 256 * 4, ms->stream) == PC_OK &&
+            if (ms->topk_gpu_dirty) {
+                PcArg tka[7] = {
+                    a_int(n), a_f32(16.0f), a_f32v(s->argmax_vals_64, 0, 64),
+                    a_f32v(s->logits, 0, n), a_u32v(s->topk_cnt, 0, 256),
+                    a_u32v(s->topk_ids, 0, 256 * 16), a_f32v(s->topk_vals, 0, 256 * 16),
+                };
+                if (call_k(ms, K_TOPK_FILTER, 256, 7, tka) == 0) ms->topk_gpu_dirty = 0;
+            }
+            if (!ms->topk_gpu_dirty &&
+                pc_download(ms->topk_cnt_host, s->topk_cnt, 256 * 4, ms->stream) == PC_OK &&
                 pc_download(ms->topk_ids_host, s->topk_ids, 256 * 16 * 4, ms->stream) == PC_OK &&
                 pc_download(ms->topk_vals_host, s->topk_vals, 256 * 16 * 4, ms->stream) == PC_OK &&
                 pc_sync_stream(ms->stream) == PC_OK) {
@@ -9465,6 +10299,114 @@ int32_t ink_sample(const InkSession *s, const InkSampleParams *p, uint64_t *rng_
 
 const char *ink_error(const InkSession *s) { return s ? s->error : "null session"; }
 double ink_last_gpu_seconds(const InkSession *s) { return s ? s->total_gpu_seconds : 0.0; }
+
+void ink_set_request_workspace_tokens(InkSession *s, const int32_t *tokens, int n_tokens) {
+    if (!s) return;
+    if (!tokens || n_tokens <= 0) {
+        if (s->req_ws_toks && s->req_ws_cap > 0) ink_cuda_secure_zero(s->req_ws_toks, (size_t)s->req_ws_cap * sizeof(int32_t));
+        s->req_ws_len = 0;
+        ink_ngram_rebuild(s);
+        return;
+    }
+    if (n_tokens > INK_REQ_WS_MAX_TOKS) {
+        tokens += (n_tokens - INK_REQ_WS_MAX_TOKS);
+        n_tokens = INK_REQ_WS_MAX_TOKS;
+    }
+    if (n_tokens > s->req_ws_cap) {
+        int32_t *nb = (int32_t *)realloc(s->req_ws_toks, (size_t)n_tokens * sizeof(int32_t));
+        if (!nb) return;
+        s->req_ws_toks = nb;
+        s->req_ws_cap = n_tokens;
+    }
+    memcpy(s->req_ws_toks, tokens, (size_t)n_tokens * sizeof(int32_t));
+    s->req_ws_len = n_tokens;
+    ink_ngram_rebuild(s);
+}
+
+uint64_t ink_clear_request_spec_context(InkSession *s) {
+    if (!s) return 0;
+    int had_req_spec = (s->pred_len > 0 || s->req_ws_len > 0);
+    if (s->pred_toks && s->pred_cap > 0) ink_cuda_secure_zero(s->pred_toks, (size_t)s->pred_cap * sizeof(int32_t));
+    s->pred_len = 0;
+    if (s->req_ws_toks && s->req_ws_cap > 0) ink_cuda_secure_zero(s->req_ws_toks, (size_t)s->req_ws_cap * sizeof(int32_t));
+    s->req_ws_len = 0;
+    if (s->zdr_mode) {
+        int had_ngram = (had_req_spec || s->eff_ws_len > 0 || s->ngram_indexed_len > 0 || s->sess_hist_len > 0);
+        if (s->sess_hist && s->sess_hist_cap > 0) ink_cuda_secure_zero(s->sess_hist, (size_t)s->sess_hist_cap * sizeof(int32_t));
+        s->sess_hist_len = 0;
+        if (s->eff_ws_toks && s->eff_ws_cap > 0) ink_cuda_secure_zero(s->eff_ws_toks, (size_t)s->eff_ws_cap * sizeof(int32_t));
+        s->eff_ws_len = 0;
+        if (s->ngram_keys) ink_cuda_secure_zero(s->ngram_keys, INK_NGRAM_TOTAL * sizeof(uint64_t));
+        if (s->ngram_refs) ink_cuda_secure_zero(s->ngram_refs, INK_NGRAM_TOTAL * sizeof(uint32_t));
+        s->ngram_indexed_len = 0;
+        if (had_ngram) s->zdr_ngram_wipes++;
+    } else if (had_req_spec) {
+        ink_ngram_rebuild(s);
+    }
+    return s->zdr_ngram_wipes;
+}
+
+int ink_load_workspace_index_dir(InkSession *s, const char *dir_path, int64_t max_bytes,
+                                 char *err, size_t err_bytes) {
+    if (!s) { if (err && err_bytes) snprintf(err, err_bytes, "null InkSession"); return -1; }
+    if (s->zdr_mode) {
+        if (err && err_bytes) snprintf(err, err_bytes, "--workspace-index cannot be active when --zdr is enabled");
+        return -1;
+    }
+    int64_t cap_bytes = (max_bytes > 0 && max_bytes < 16LL * 1024LL * 1024LL) ? max_bytes : (16LL * 1024LL * 1024LL);
+    int64_t hash_bytes = (int64_t)INK_NGRAM_TOTAL * (int64_t)(sizeof(uint64_t) + sizeof(uint32_t));
+    if (cap_bytes <= hash_bytes + 4096) {
+        if (err && err_bytes) snprintf(err, err_bytes, "workspace-index max_bytes too small (%lld)", (long long)cap_bytes);
+        return -1;
+    }
+    int max_toks = (int)((cap_bytes - hash_bytes) / (2LL * (int64_t)sizeof(int32_t)));
+    if (max_toks > INK_WS_MAX_TOKENS) max_toks = INK_WS_MAX_TOKENS;
+    int32_t *toks = NULL;
+    int n_toks = 0;
+    char canon[1024] = "";
+    if (ink_ws_collect_git_dir_tokens(s, dir_path, canon, sizeof canon, &toks, &n_toks, err, err_bytes) < 0) return -1;
+    if (n_toks > max_toks) n_toks = max_toks;
+    snprintf(s->ws_root_dir, sizeof s->ws_root_dir, "%s", canon);
+    if (n_toks > 0 && toks) {
+        free(s->ws_toks); s->ws_toks = toks; s->ws_len = n_toks; s->ws_cap = n_toks;
+    } else {
+        free(toks); s->ws_len = 0;
+    }
+    ink_ngram_rebuild(s);
+    s->workspace_index_bytes = (int64_t)s->ws_cap * (int64_t)sizeof(int32_t)
+                             + (int64_t)s->eff_ws_cap * (int64_t)sizeof(int32_t)
+                             + hash_bytes;
+    return n_toks;
+}
+
+static int ink_cuda_buf_is_zero(const void *ptr, size_t nbytes) {
+    if (!ptr || nbytes == 0) return 1;
+    const volatile uint8_t *p = (const volatile uint8_t *)ptr;
+    for (size_t i = 0; i < nbytes; i++) if (p[i] != 0u) return 0;
+    return 1;
+}
+
+int ink_verify_zdr_spec_zeroed(const InkSession *s) {
+    if (!s) return 0;
+    if (s->pred_len != 0 || s->req_ws_len != 0 || s->eff_ws_len != 0 || s->ngram_indexed_len != 0) return 0;
+    if (s->pred_toks && s->pred_cap > 0 && !ink_cuda_buf_is_zero(s->pred_toks, (size_t)s->pred_cap * sizeof(int32_t))) return 0;
+    if (s->req_ws_toks && s->req_ws_cap > 0 && !ink_cuda_buf_is_zero(s->req_ws_toks, (size_t)s->req_ws_cap * sizeof(int32_t))) return 0;
+    if (s->eff_ws_toks && s->eff_ws_cap > 0 && !ink_cuda_buf_is_zero(s->eff_ws_toks, (size_t)s->eff_ws_cap * sizeof(int32_t))) return 0;
+    if (s->ngram_keys && !ink_cuda_buf_is_zero(s->ngram_keys, INK_NGRAM_TOTAL * sizeof(uint64_t))) return 0;
+    if (s->ngram_refs && !ink_cuda_buf_is_zero(s->ngram_refs, INK_NGRAM_TOTAL * sizeof(uint32_t))) return 0;
+    return 1;
+}
+
+int ink_propose_workspace_ngram(InkSession *s, const int32_t *ctx, int ctx_len, int32_t *out_draft, int max_k) {
+    if (!s || !ctx || ctx_len < 3 || !out_draft || max_k < 1 || !s->ngram_keys || !s->ngram_refs) return 0;
+    coax_rv_s32 ctx_rv = { .data = ctx, .count = ctx_len };
+    coax_rv_s32 ws_rv  = { .data = s->eff_ws_toks, .count = s->eff_ws_len };
+    coax_rv_u64 k_rv   = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
+    coax_rv_u32 r_rv   = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
+    coax_v_s32  out_v  = { .data = out_draft, .count = max_k };
+    coax_t_Q4NgramProposal pr = q4_ngram_propose(ctx_rv, ws_rv, k_rv, r_rv, INK_NGRAM_CAP, max_k, 0, out_v);
+    return (pr.status == COAX_Q4NgramStatus_ok) ? (int)pr.count : 0;
+}
 
 void ink_set_telemetry_enabled(InkSession *s, int enabled, int stride) {
     if (!s) return;
