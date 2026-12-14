@@ -311,6 +311,59 @@ enum {
     PT_DS41_DECODE_NUM_ARGS    = 57
 };
 
+/* ---- 3-Layer DSpark MTP Drafter PJRT Weight Slots (`@main` 48-Arg Signature) ---- */
+enum {
+    PT_DS41_DSPARK_ARG_TOK_IDS        = 0,
+    PT_DS41_DSPARK_ARG_POS            = 1,
+    PT_DS41_DSPARK_ARG_TAPS           = 2,
+    PT_DS41_DSPARK_ARG_MTP_WIN_KV     = 3,
+    PT_DS41_DSPARK_ARG_TOK_EMB        = 4,  /* shared with slots[PT_DS41_ARG_TOK_EMB] */
+    PT_DS41_DSPARK_ARG_ROPE_WIN_CS    = 5,  /* shared with slots[PT_DS41_ARG_ROPE_WIN_CS] */
+    PT_DS41_DSPARK_ARG_MAIN_PROJ_F8   = 6,
+    PT_DS41_DSPARK_ARG_MAIN_PROJ_SC   = 7,
+    PT_DS41_DSPARK_ARG_MAIN_NORM_W    = 8,
+    PT_DS41_DSPARK_ARG_HC_ATTN_FN     = 9,
+    PT_DS41_DSPARK_ARG_HC_ATTN_SCALE  = 10,
+    PT_DS41_DSPARK_ARG_HC_ATTN_BASE   = 11,
+    PT_DS41_DSPARK_ARG_HC_FFN_FN      = 12,
+    PT_DS41_DSPARK_ARG_HC_FFN_SCALE   = 13,
+    PT_DS41_DSPARK_ARG_HC_FFN_BASE    = 14,
+    PT_DS41_DSPARK_ARG_ATTN_NORM_W    = 15,
+    PT_DS41_DSPARK_ARG_WQ_A_F8        = 16,
+    PT_DS41_DSPARK_ARG_WQ_A_SC        = 17,
+    PT_DS41_DSPARK_ARG_Q_NORM_W       = 18,
+    PT_DS41_DSPARK_ARG_WQ_B_F8        = 19,
+    PT_DS41_DSPARK_ARG_WQ_B_SC        = 20,
+    PT_DS41_DSPARK_ARG_WKV_F8         = 21,
+    PT_DS41_DSPARK_ARG_WKV_SC         = 22,
+    PT_DS41_DSPARK_ARG_KV_NORM_W      = 23,
+    PT_DS41_DSPARK_ARG_ATTN_SINK      = 24,
+    PT_DS41_DSPARK_ARG_WO_A_BF        = 25,
+    PT_DS41_DSPARK_ARG_WO_B_F8        = 26,
+    PT_DS41_DSPARK_ARG_WO_B_SC        = 27,
+    PT_DS41_DSPARK_ARG_FFN_NORM_W     = 28,
+    PT_DS41_DSPARK_ARG_MOE_GATE_W     = 29,
+    PT_DS41_DSPARK_ARG_MOE_GATE_B     = 30,
+    PT_DS41_DSPARK_ARG_MOE_W1_P       = 31,
+    PT_DS41_DSPARK_ARG_MOE_W1_S       = 32,
+    PT_DS41_DSPARK_ARG_MOE_W3_P       = 33,
+    PT_DS41_DSPARK_ARG_MOE_W3_S       = 34,
+    PT_DS41_DSPARK_ARG_MOE_W2_P       = 35,
+    PT_DS41_DSPARK_ARG_MOE_W2_S       = 36,
+    PT_DS41_DSPARK_ARG_SH_W1_F8       = 37,
+    PT_DS41_DSPARK_ARG_SH_W1_SC       = 38,
+    PT_DS41_DSPARK_ARG_SH_W3_F8       = 39,
+    PT_DS41_DSPARK_ARG_SH_W3_SC       = 40,
+    PT_DS41_DSPARK_ARG_SH_W2_F8       = 41,
+    PT_DS41_DSPARK_ARG_SH_W2_SC       = 42,
+    PT_DS41_DSPARK_ARG_MTP_NORM_W     = 43,
+    PT_DS41_DSPARK_ARG_LM_HEAD        = 44, /* shared with slots[PT_DS41_ARG_LM_HEAD] */
+    PT_DS41_DSPARK_ARG_MARKOV_EMB     = 45,
+    PT_DS41_DSPARK_ARG_MARKOV_HEAD    = 46,
+    PT_DS41_DSPARK_ARG_CONF_W         = 47,
+    PT_DS41_DSPARK_NUM_ARGS           = 48
+};
+
 /* Pluggable ICI collective transport for IR2 (#1194) distributed shard broadcast & expert all_to_all.
    When NULL and num_nodes > 1, pt_deepseek_tpu_stream_load compiles and executes the Coax
    StableHLO modules emitted via `mlir_emit_ops` directly on TPU ICI via PJRT! */
@@ -346,6 +399,9 @@ typedef struct {
     size_t num_replica_map;
     const PtMemoryLayout *param_layouts; /* optional [57] compiled XLA parameter layouts */
     size_t num_param_layouts;
+    bool load_dspark;                 /* true => also load 3-layer mtp.0..2 DSpark weights to HBM */
+    const PtMemoryLayout *dspark_param_layouts; /* optional [48] compiled XLA DSpark layouts */
+    size_t num_dspark_param_layouts;
     const char *eng_proj_shard_path;  /* optional compact safetensors holding engram.{wkv,q_weight,k_weight} */
     bool bf16_dense;                  /* true => lossless CPU F8+UE8M0 -> BF16 upload for dense/shared matmuls */
     /* IR2 (#1194) disjoint multi-host GCS shard partitioning + TPU ICI collective distribution: */
@@ -376,6 +432,8 @@ typedef struct {
     double load_seconds;
     PtMemoryLayout kv_layouts[4];     /* layouts for slots 3..6 (win_kv, comp_kv, idx_k, comp_carry) */
     PtReplicatedBuffer slots[PT_DS41_DECODE_NUM_ARGS]; /* slots[3..56] populated on TPU HBM */
+    bool has_dspark;                  /* true when mtp.0..2 DSpark weights are loaded in dspark_slots */
+    PtReplicatedBuffer dspark_slots[PT_DS41_DSPARK_NUM_ARGS]; /* dspark_slots[3,6..43,45..47] on TPU HBM */
 } PtDeepseekTpuWeights;
 
 /* Stream DeepSeek-V4.1 shards one-by-one (honoring OA_WAIT_FOR_SHARD=1 and
@@ -389,6 +447,9 @@ PtStatus pt_deepseek_tpu_stream_load(const char *model_dir,
 
 /* Re-zero donated KV & compressor carry buffers (slots 3..6) on all local devices. */
 PtStatus pt_deepseek_tpu_reset_kv_caches(PtDeepseekTpuWeights *weights);
+
+/* Re-zero donated 3-layer DSpark window KV cache (dspark_slots[3]) on all local devices. */
+PtStatus pt_deepseek_tpu_reset_dspark_kv(PtDeepseekTpuWeights *weights);
 
 /* Release all PJRT device buffers in `weights`. */
 PtStatus pt_deepseek_tpu_weights_destroy(PtDeepseekTpuWeights *weights);

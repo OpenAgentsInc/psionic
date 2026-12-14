@@ -461,20 +461,24 @@ static int test_golden_encoding_parity(void) {
     {
         struct EffortCase { const char *json_lit; int want_budget; bool expect_ok; };
         const EffortCase ecases[] = {
-            {"null",     75,  true},
-            {"\"low\"",  50,  true},
-            {"\"high\"", 75,  true},
-            {"\"max\"",  100, true},
-            {"1",        1,   true},
-            {"42",       42,  true},
-            {"100",      100, true},
-            {"0",        0,   false},
-            {"-1",       0,   false},
-            {"101",      0,   false},
-            {"\"medium\"", 0, false},
-            {"true",     0,   false},
-            {"false",    0,   false},
-            {"1.5",      0,   false},
+            {"null",        75,  true},
+            {"\"none\"",    0,   true},
+            {"\"minimal\"", 25,  true},
+            {"\"low\"",     50,  true},
+            {"\"medium\"",  60,  true},
+            {"\"high\"",    75,  true},
+            {"\"max\"",     100, true},
+            {"\"xhigh\"",   100, true},
+            {"1",           1,   true},
+            {"42",          42,  true},
+            {"100",         100, true},
+            {"0",           0,   false},
+            {"-1",          0,   false},
+            {"101",         0,   false},
+            {"\"ultra\"",   0,   false},
+            {"true",        0,   false},
+            {"false",       0,   false},
+            {"1.5",         0,   false},
         };
         for (size_t i = 0; i < sizeof(ecases) / sizeof(ecases[0]); i++) {
             std::string j = std::string(
@@ -485,10 +489,16 @@ static int test_golden_encoding_parity(void) {
             bool ok = ds_v41_encode_case_json(j, "thinking", got);
             CHECK(ok == ecases[i].expect_ok, "reasoning_effort acceptance mismatch");
             if (ok) {
-                std::string want = std::string(DS_V41_SP_BOS) + DS_V41_SP_SYSTEM +
-                    "Reasoning Effort: " + std::to_string(ecases[i].want_budget) +
-                    " (range 1-100, the higher the value, the more thorough the reasoning)\n\n" +
-                    DS_V41_SP_USER + "q" + DS_V41_SP_ASSISTANT + DS_V41_SP_THINK_START;
+                std::string want;
+                if (ecases[i].want_budget == 0) {
+                    want = std::string(DS_V41_SP_BOS) +
+                           DS_V41_SP_USER + "q" + DS_V41_SP_ASSISTANT + DS_V41_SP_THINK_END;
+                } else {
+                    want = std::string(DS_V41_SP_BOS) + DS_V41_SP_SYSTEM +
+                        "Reasoning Effort: " + std::to_string(ecases[i].want_budget) +
+                        " (range 1-100, the higher the value, the more thorough the reasoning)\n\n" +
+                        DS_V41_SP_USER + "q" + DS_V41_SP_ASSISTANT + DS_V41_SP_THINK_START;
+                }
                 CHECK(got == want, "numeric reasoning_effort prompt mismatch");
             }
         }
@@ -673,6 +683,67 @@ static int test_streaming_and_batch_dsml_parser(void) {
         CHECK(fin_sse.find("\"finish_reason\":\"tool_calls\"") != std::string::npos,
               "expected finish_reason=tool_calls");
         CHECK(fin_sse.find("data: [DONE]\n\n") != std::string::npos, "missing SSE [DONE]");
+    }
+
+    /* 2b. DSML <｜DSML｜ parameter> boundary whitespace reconciliation + stream_options.include_usage */
+    {
+        std::vector<std::string> ctx = {
+            "int add(int a, int b) {\n    int x = a - b;\n    return x;\n}\n"
+        };
+        /* Leading newline drift on old_string + new_string at first line of file */
+        {
+            std::string drifted =
+                "check</think>\n\n" DS_V41_DSML_CALLS_OPEN "\n"
+                "<" DS_V41_SP_DSML " invoke name=\"edit_file\">\n"
+                "<" DS_V41_SP_DSML " parameter name=\"old_string\" string=\"true\">\nint add(int a, int b) {</" DS_V41_SP_DSML " parameter>\n"
+                "<" DS_V41_SP_DSML " parameter name=\"new_string\" string=\"true\">\nint add_v2(int a, int b) {</" DS_V41_SP_DSML " parameter>\n"
+                DS_V41_DSML_INVOKE_CLOSE "\n"
+                DS_V41_DSML_CALLS_CLOSE DS_V41_SP_EOS;
+            DsV41StreamState st;
+            st.init(-1, true, "rec1", 1790000001L, "psionic-deepseek-v41", true, {}, /*include_usage=*/false);
+            st.tool_reconcile_ctx = ctx;
+            st.push_chunk("check");
+            st.push_chunk("</think>");
+            st.push_bytes(drifted.data() + 13, drifted.size() - 13);
+            std::string fin = st.finish(nullptr, 32, 0, 10.0, 20.0, 100.0, 3.0);
+            CHECK(st.all_tools.size() == 1, "reconcile1 tool count");
+            DsJsonVal parsed_args;
+            CHECK(ds_parse_json_strict(st.all_tools[0].arguments, parsed_args), "reconcile1 args JSON");
+            CHECK(parsed_args.get("old_string")->sval == "int add(int a, int b) {", "reconcile1 old_string");
+            CHECK(parsed_args.get("new_string")->sval == "int add_v2(int a, int b) {", "reconcile1 new_string");
+            CHECK(st.reasoning_tokens == 1, "exact reasoning_tokens count");
+            CHECK(fin.find("\"usage\":") == std::string::npos, "include_usage=false must omit usage chunk");
+            CHECK(fin.find("data: [DONE]\n\n") != std::string::npos, "include_usage=false must emit [DONE]");
+        }
+        /* Stray leading BPE space right after DSML parameter tag (e.g. `string="true">     int x...`) */
+        {
+            DsV41ToolCall tc;
+            tc.name = "patch";
+            tc.arguments = "{\"old_string\": \"     int x = a - b;\\n    return x;\", \"new_string\": \"     int x = a + b;\\n    return x;\"}";
+            CHECK(ds_v41_reconcile_dsml_tool_call(tc, ctx), "leading-space reconcile should trigger");
+            DsJsonVal a;
+            CHECK(ds_parse_json_strict(tc.arguments, a), "leading-space reconcile args JSON");
+            CHECK(a.get("old_string")->sval == "    int x = a - b;\n    return x;", "leading-space reconcile old_string");
+            CHECK(a.get("new_string")->sval == "    int x = a + b;\n    return x;", "leading-space reconcile new_string");
+        }
+        /* Stray leading space on column-0 function signature */
+        {
+            DsV41ToolCall tc;
+            tc.name = "patch";
+            tc.arguments = "{\"old_string\": \" int add(int a, int b) {\", \"new_string\": \" int add2(int a, int b) {\"}";
+            CHECK(ds_v41_reconcile_dsml_tool_call(tc, ctx), "col0-space reconcile should trigger");
+            DsJsonVal a;
+            CHECK(ds_parse_json_strict(tc.arguments, a), "col0-space reconcile args JSON");
+            CHECK(a.get("old_string")->sval == "int add(int a, int b) {", "col0-space reconcile old_string");
+            CHECK(a.get("new_string")->sval == "int add2(int a, int b) {", "col0-space reconcile new_string");
+        }
+        /* Already-exact match must NEVER be mutated */
+        {
+            DsV41ToolCall tc;
+            tc.name = "patch";
+            tc.arguments = "{\"old_string\": \"    int x = a - b;\\n    return x;\", \"new_string\": \"    int x = a + b;\\n    return x;\"}";
+            CHECK(!ds_v41_reconcile_dsml_tool_call(tc, ctx), "exact match must not mutate");
+        }
     }
 
     /* 3. Negative parser checks: unspaced V4 tags, duplicate param, invalid JSON for string="false" */

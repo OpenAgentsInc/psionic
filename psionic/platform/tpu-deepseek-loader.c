@@ -2646,11 +2646,39 @@ PtStatus pt_deepseek_tpu_reset_kv_caches(PtDeepseekTpuWeights *w) {
     return st;
 }
 
+PtStatus pt_deepseek_tpu_reset_dspark_kv(PtDeepseekTpuWeights *w) {
+    if (!w || w->num_local_devs == 0) return PT_ARGUMENT;
+    if (!w->has_dspark) return PT_OK;
+    int64_t DL = w->cfg.dspark_layers > 0 ? w->cfg.dspark_layers : 3;
+    int64_t W = w->sliding_window > 0 ? w->sliding_window : 128;
+    int64_t d = w->cfg.head_dim;
+    int64_t d_win[4] = {DL, 1, W, d};
+    size_t sz = (size_t)DL * (size_t)W * (size_t)d * 2u;
+    void *zeros = calloc(1, sz ? sz : 1u);
+    if (!zeros) return PT_MEMORY;
+    (void)pt_replicated_destroy(&w->dspark_slots[PT_DS41_DSPARK_ARG_MTP_WIN_KV]);
+    PtStatus st = pt_upload_replicated_with_layout(
+        w->num_local_devs, zeros, PJRT_Buffer_Type_BF16, d_win, 4, NULL,
+        &w->dspark_slots[PT_DS41_DSPARK_ARG_MTP_WIN_KV]);
+    free(zeros);
+    return st;
+}
+
 PtStatus pt_deepseek_tpu_weights_destroy(PtDeepseekTpuWeights *w) {
     if (!w) return PT_OK;
     PtStatus first = PT_OK;
     for (int i = 0; i < PT_DS41_DECODE_NUM_ARGS; i++) {
         PtStatus st = pt_replicated_destroy(&w->slots[i]);
+        if (first == PT_OK && st != PT_OK) first = st;
+    }
+    for (int i = 0; i < PT_DS41_DSPARK_NUM_ARGS; i++) {
+        if (i == PT_DS41_DSPARK_ARG_TOK_EMB ||
+            i == PT_DS41_DSPARK_ARG_ROPE_WIN_CS ||
+            i == PT_DS41_DSPARK_ARG_LM_HEAD) {
+            memset(&w->dspark_slots[i], 0, sizeof(w->dspark_slots[i]));
+            continue;
+        }
+        PtStatus st = pt_replicated_destroy(&w->dspark_slots[i]);
         if (first == PT_OK && st != PT_OK) first = st;
     }
     memset(w, 0, sizeof(*w));
@@ -2703,6 +2731,28 @@ typedef struct {
     bool seen_eng_wkv[2], seen_eng_sc[2], seen_eng_q[2], seen_eng_k[2];
     uint32_t seen_layer_dense[64]; /* bitmask of 18 per-layer dense tensors */
     uint32_t seen_layer_exp_w1[64], seen_layer_exp_w2[64], seen_layer_exp_w3[64];
+
+    /* Optional 3-layer DSpark MTP staging (allocated iff load_dspark == true) */
+    bool load_dspark;
+    int64_t DL, DE, de_slot, mr, h3, h3_blk;
+    uint8_t  *d_main_proj_f8, *d_main_proj_sc;
+    float    *d_main_norm_w, *d_mtp_norm_w, *d_conf_w;
+    float    *d_hc_attn_fn, *d_hc_attn_scale, *d_hc_attn_base;
+    float    *d_hc_ffn_fn, *d_hc_ffn_scale, *d_hc_ffn_base;
+    float    *d_attn_norm_w, *d_q_norm_w, *d_kv_norm_w, *d_ffn_norm_w;
+    uint8_t  *d_wq_a_f8, *d_wq_a_sc, *d_wkv_f8, *d_wkv_sc;
+    uint16_t *d_moe_gate_w;
+    float    *d_moe_gate_b;
+    uint8_t  *d_wq_b_f8[64], *d_wq_b_sc[64];
+    float    *d_attn_sink[64];
+    uint16_t *d_wo_a_bf[64];
+    uint8_t  *d_wo_b_f8[64], *d_wo_b_sc[64];
+    uint8_t  *d_sh_w1_f8[64], *d_sh_w1_sc[64], *d_sh_w3_f8[64], *d_sh_w3_sc[64], *d_sh_w2_f8[64], *d_sh_w2_sc[64];
+    uint8_t  *d_moe_w1_p[64], *d_moe_w1_s[64], *d_moe_w3_p[64], *d_moe_w3_s[64], *d_moe_w2_p[64], *d_moe_w2_s[64];
+    bool     seen_d_main_proj_w, seen_d_main_proj_s, seen_d_main_norm;
+    bool     seen_d_mtp_norm, seen_d_conf, seen_d_markov_emb, seen_d_markov_head;
+    uint32_t seen_d_dense[8];
+    uint32_t seen_d_exp_w1[8], seen_d_exp_w2[8], seen_d_exp_w3[8];
 } DsStreamStage;
 
 static void ds_copy_col_slice(const uint8_t *src, uint8_t *dst, int64_t rows,
@@ -2749,6 +2799,24 @@ static void ds_free_stage(DsStreamStage *s) {
         free(s->moe_w1_p[d]); free(s->moe_w1_s[d]);
         free(s->moe_w3_p[d]); free(s->moe_w3_s[d]);
         free(s->moe_w2_p[d]); free(s->moe_w2_s[d]);
+    }
+    free(s->d_main_proj_f8); free(s->d_main_proj_sc);
+    free(s->d_main_norm_w); free(s->d_mtp_norm_w); free(s->d_conf_w);
+    free(s->d_hc_attn_fn); free(s->d_hc_attn_scale); free(s->d_hc_attn_base);
+    free(s->d_hc_ffn_fn); free(s->d_hc_ffn_scale); free(s->d_hc_ffn_base);
+    free(s->d_attn_norm_w); free(s->d_q_norm_w); free(s->d_kv_norm_w); free(s->d_ffn_norm_w);
+    free(s->d_wq_a_f8); free(s->d_wq_a_sc); free(s->d_wkv_f8); free(s->d_wkv_sc);
+    free(s->d_moe_gate_w); free(s->d_moe_gate_b);
+    for (size_t u = 0; u < s->n_utp; u++) {
+        free(s->d_wq_b_f8[u]); free(s->d_wq_b_sc[u]);
+        free(s->d_attn_sink[u]); free(s->d_wo_a_bf[u]); free(s->d_wo_b_f8[u]); free(s->d_wo_b_sc[u]);
+        free(s->d_sh_w1_f8[u]); free(s->d_sh_w1_sc[u]); free(s->d_sh_w3_f8[u]);
+        free(s->d_sh_w3_sc[u]); free(s->d_sh_w2_f8[u]); free(s->d_sh_w2_sc[u]);
+    }
+    for (size_t d = 0; d < s->n_local; d++) {
+        free(s->d_moe_w1_p[d]); free(s->d_moe_w1_s[d]);
+        free(s->d_moe_w3_p[d]); free(s->d_moe_w3_s[d]);
+        free(s->d_moe_w2_p[d]); free(s->d_moe_w2_s[d]);
     }
 }
 
@@ -2833,6 +2901,68 @@ static bool ds_alloc_stage(DsStreamStage *s) {
             return false;
         }
     }
+    if (s->load_dspark) {
+        const size_t DL = (size_t)s->DL, DE = (size_t)s->DE, des = (size_t)s->de_slot;
+        const size_t h3 = (size_t)s->h3, mr = (size_t)s->mr;
+        s->d_main_proj_f8  = (uint8_t *)calloc(h * h3, 1u);
+        s->d_main_proj_sc  = (uint8_t *)calloc((size_t)s->h_blk * (size_t)s->h3_blk, 1u);
+        s->d_main_norm_w   = (float *)calloc(h, sizeof(float));
+        s->d_mtp_norm_w    = (float *)calloc(h, sizeof(float));
+        s->d_conf_w        = (float *)calloc(h + mr, sizeof(float));
+        s->d_hc_attn_fn    = (float *)calloc(DL * mix_n * hcd, sizeof(float));
+        s->d_hc_attn_scale = (float *)calloc(DL * 3u, sizeof(float));
+        s->d_hc_attn_base  = (float *)calloc(DL * mix_n, sizeof(float));
+        s->d_hc_ffn_fn     = (float *)calloc(DL * mix_n * hcd, sizeof(float));
+        s->d_hc_ffn_scale  = (float *)calloc(DL * 3u, sizeof(float));
+        s->d_hc_ffn_base   = (float *)calloc(DL * mix_n, sizeof(float));
+        s->d_attn_norm_w   = (float *)calloc(DL * h, sizeof(float));
+        s->d_wq_a_f8       = (uint8_t *)calloc(DL * ql * h, 1u);
+        s->d_wq_a_sc       = (uint8_t *)calloc(DL * (size_t)s->ql_blk * (size_t)s->h_blk, 1u);
+        s->d_q_norm_w      = (float *)calloc(DL * ql, sizeof(float));
+        s->d_wkv_f8        = (uint8_t *)calloc(DL * d * h, 1u);
+        s->d_wkv_sc        = (uint8_t *)calloc(DL * (size_t)s->d_blk * (size_t)s->h_blk, 1u);
+        s->d_kv_norm_w     = (float *)calloc(DL * d, sizeof(float));
+        s->d_ffn_norm_w    = (float *)calloc(DL * h, sizeof(float));
+        s->d_moe_gate_w    = (uint16_t *)calloc(DL * DE * h, sizeof(uint16_t));
+        s->d_moe_gate_b    = (float *)calloc(DL * DE, sizeof(float));
+        if (!s->d_main_proj_f8 || !s->d_main_proj_sc || !s->d_main_norm_w || !s->d_mtp_norm_w || !s->d_conf_w ||
+            !s->d_hc_attn_fn || !s->d_hc_attn_scale || !s->d_hc_attn_base || !s->d_hc_ffn_fn || !s->d_hc_ffn_scale ||
+            !s->d_hc_ffn_base || !s->d_attn_norm_w || !s->d_wq_a_f8 || !s->d_wq_a_sc || !s->d_q_norm_w ||
+            !s->d_wkv_f8 || !s->d_wkv_sc || !s->d_kv_norm_w || !s->d_ffn_norm_w || !s->d_moe_gate_w || !s->d_moe_gate_b) {
+            return false;
+        }
+        for (size_t u = 0; u < s->n_utp; u++) {
+            s->d_wq_b_f8[u]   = (uint8_t *)calloc(DL * (size_t)s->q_dim_loc * ql, 1u);
+            s->d_wq_b_sc[u]   = (uint8_t *)calloc(DL * (size_t)s->q_blk * (size_t)s->ql_blk, 1u);
+            s->d_attn_sink[u] = (float *)calloc(DL * (size_t)s->qh_loc, sizeof(float));
+            s->d_wo_a_bf[u]   = (uint16_t *)calloc(DL * (size_t)s->o_loc * (size_t)s->g_dim, sizeof(uint16_t));
+            s->d_wo_b_f8[u]   = (uint8_t *)calloc(DL * h * (size_t)s->o_loc, 1u);
+            s->d_wo_b_sc[u]   = (uint8_t *)calloc(DL * (size_t)s->h_blk * (size_t)s->ol_blk, 1u);
+            s->d_sh_w1_f8[u]  = (uint8_t *)calloc(DL * (size_t)s->mi_sh * h, 1u);
+            s->d_sh_w1_sc[u]  = (uint8_t *)calloc(DL * (size_t)s->sh_blk * (size_t)s->h_blk, 1u);
+            s->d_sh_w3_f8[u]  = (uint8_t *)calloc(DL * (size_t)s->mi_sh * h, 1u);
+            s->d_sh_w3_sc[u]  = (uint8_t *)calloc(DL * (size_t)s->sh_blk * (size_t)s->h_blk, 1u);
+            s->d_sh_w2_f8[u]  = (uint8_t *)calloc(DL * h * (size_t)s->mi_sh, 1u);
+            s->d_sh_w2_sc[u]  = (uint8_t *)calloc(DL * (size_t)s->h_blk * ((size_t)s->mi_sh / 32u), 1u);
+            if (!s->d_wq_b_f8[u] || !s->d_wq_b_sc[u] || !s->d_attn_sink[u] || !s->d_wo_a_bf[u] ||
+                !s->d_wo_b_f8[u] || !s->d_wo_b_sc[u] || !s->d_sh_w1_f8[u] || !s->d_sh_w1_sc[u] ||
+                !s->d_sh_w3_f8[u] || !s->d_sh_w3_sc[u] || !s->d_sh_w2_f8[u] || !s->d_sh_w2_sc[u]) {
+                return false;
+            }
+        }
+        for (size_t d_i = 0; d_i < s->n_local; d_i++) {
+            s->d_moe_w1_p[d_i] = (uint8_t *)calloc(DL * des * ms * (h / 2u), 1u);
+            s->d_moe_w1_s[d_i] = (uint8_t *)calloc(DL * des * ms * (h / 32u), 1u);
+            s->d_moe_w3_p[d_i] = (uint8_t *)calloc(DL * des * ms * (h / 2u), 1u);
+            s->d_moe_w3_s[d_i] = (uint8_t *)calloc(DL * des * ms * (h / 32u), 1u);
+            s->d_moe_w2_p[d_i] = (uint8_t *)calloc(DL * des * h * (ms / 2u), 1u);
+            s->d_moe_w2_s[d_i] = (uint8_t *)calloc(DL * des * h * (ms / 32u), 1u);
+            if (!s->d_moe_w1_p[d_i] || !s->d_moe_w1_s[d_i] || !s->d_moe_w3_p[d_i] ||
+                !s->d_moe_w3_s[d_i] || !s->d_moe_w2_p[d_i] || !s->d_moe_w2_s[d_i]) {
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -2844,6 +2974,9 @@ static PtStatus ds_process_stream_shard(const PtDeepseekShardMap *sh, DsStreamSt
     const uint8_t *wo_a_w[64] = {0};
     const uint8_t *wo_a_s[64] = {0};
     bool wo_a_bf16[64] = {0};
+    const uint8_t *d_wo_a_w[8] = {0};
+    const uint8_t *d_wo_a_s[8] = {0};
+    bool d_wo_a_bf16[8] = {0};
 
     DsScan sc = {sh->header_json, sh->header_len, 0};
     scan_ws(&sc);
@@ -3212,6 +3345,175 @@ static PtStatus ds_process_stream_shard(const PtDeepseekShardMap *sh, DsStreamSt
                     }
                     (void)nbytes;
                 }
+            } else if (stg->load_dspark && strncmp(canon, "mtp.", 4) == 0) {
+                char *endp = NULL;
+                long ml = strtol(canon + 4, &endp, 10);
+                if (endp && *endp == '.' && ml >= 0 && ml < stg->DL) {
+                    const char *rest = endp + 1;
+                    const size_t li = (size_t)ml;
+                    const size_t mix_n = (size_t)stg->mix_n, hcd = (size_t)stg->hcd;
+                    const size_t DE = (size_t)stg->DE, mr = (size_t)stg->mr;
+                    if (ml == 0 && strcmp(rest, "main_proj.weight") == 0) {
+                        memcpy(stg->d_main_proj_f8, ptr, h * (size_t)stg->h3);
+                        stg->seen_d_main_proj_w = true;
+                    } else if (ml == 0 && strcmp(rest, "main_proj.scale") == 0) {
+                        memcpy(stg->d_main_proj_sc, ptr, (size_t)stg->h_blk * (size_t)stg->h3_blk);
+                        stg->seen_d_main_proj_s = true;
+                    } else if (ml == 0 && strcmp(rest, "main_norm.weight") == 0) {
+                        if (strcmp(dt_str, "F32") == 0) memcpy(stg->d_main_norm_w, ptr, h * 4u);
+                        else ds_bf16_to_f32_vec(ptr, stg->d_main_norm_w, h);
+                        stg->seen_d_main_norm = true;
+                    } else if (ml == stg->DL - 1 && strcmp(rest, "norm.weight") == 0) {
+                        if (strcmp(dt_str, "F32") == 0) memcpy(stg->d_mtp_norm_w, ptr, h * 4u);
+                        else ds_bf16_to_f32_vec(ptr, stg->d_mtp_norm_w, h);
+                        stg->seen_d_mtp_norm = true;
+                    } else if (ml == stg->DL - 1 && strcmp(rest, "confidence_head.proj.weight") == 0) {
+                        if (strcmp(dt_str, "F32") == 0) memcpy(stg->d_conf_w, ptr, (h + mr) * 4u);
+                        else ds_bf16_to_f32_vec(ptr, stg->d_conf_w, h + mr);
+                        stg->seen_d_conf = true;
+                    } else if (ml == stg->DL - 1 && strcmp(rest, "markov_head.embed.weight") == 0) {
+                        size_t slice_elems = (size_t)stg->vl * mr;
+                        void *sh_ptrs[64] = {0};
+                        for (size_t di = 0; di < stg->n_local; di++) {
+                            sh_ptrs[di] = malloc(slice_elems * sizeof(float));
+                            if (!sh_ptrs[di]) { for (size_t j = 0; j < di; j++) free(sh_ptrs[j]); return PT_MEMORY; }
+                            ds_bf16_to_f32_vec(ptr + (size_t)stg->reps[di] * slice_elems * 2u, (float *)sh_ptrs[di], slice_elems);
+                        }
+                        int64_t dims2[2] = {stg->vl, stg->mr};
+                        const PtMemoryLayout *lay = opts ? ds_opt_layout(opts->dspark_param_layouts, opts->num_dspark_param_layouts, PT_DS41_DSPARK_ARG_MARKOV_EMB) : NULL;
+                        PtStatus ust = pt_upload_sharded_with_layout(stg->n_local, (const void *const *)sh_ptrs, PJRT_Buffer_Type_F32, dims2, 2, lay, &out_w->dspark_slots[PT_DS41_DSPARK_ARG_MARKOV_EMB]);
+                        for (size_t di = 0; di < stg->n_local; di++) free(sh_ptrs[di]);
+                        if (ust != PT_OK) { ds_loader_err(err, err_cap, "upload markov_head.embed failed: %s", pt_log()); return ust; }
+                        out_w->bytes_per_device += slice_elems * sizeof(float);
+                        stg->seen_d_markov_emb = true;
+                    } else if (ml == stg->DL - 1 && strcmp(rest, "markov_head.head.weight") == 0) {
+                        size_t slice_b = (size_t)stg->vl * mr * 2u;
+                        const void *sh_ptrs[64];
+                        for (size_t di = 0; di < stg->n_local; di++) sh_ptrs[di] = ptr + (size_t)stg->reps[di] * slice_b;
+                        int64_t dims2[2] = {stg->vl, stg->mr};
+                        const PtMemoryLayout *lay = opts ? ds_opt_layout(opts->dspark_param_layouts, opts->num_dspark_param_layouts, PT_DS41_DSPARK_ARG_MARKOV_HEAD) : NULL;
+                        PtStatus ust = pt_upload_sharded_with_layout(stg->n_local, sh_ptrs, PJRT_Buffer_Type_BF16, dims2, 2, lay, &out_w->dspark_slots[PT_DS41_DSPARK_ARG_MARKOV_HEAD]);
+                        if (ust != PT_OK) { ds_loader_err(err, err_cap, "upload markov_head.head failed: %s", pt_log()); return ust; }
+                        out_w->bytes_per_device += slice_b;
+                        stg->seen_d_markov_head = true;
+                    } else if (strcmp(rest, "hc_attn_fn") == 0) {
+                        memcpy(stg->d_hc_attn_fn + li * mix_n * hcd, ptr, mix_n * hcd * 4u); stg->seen_d_dense[ml] |= (1u << 0);
+                    } else if (strcmp(rest, "hc_attn_scale") == 0) {
+                        memcpy(stg->d_hc_attn_scale + li * 3u, ptr, 3u * 4u); stg->seen_d_dense[ml] |= (1u << 1);
+                    } else if (strcmp(rest, "hc_attn_base") == 0) {
+                        memcpy(stg->d_hc_attn_base + li * mix_n, ptr, mix_n * 4u); stg->seen_d_dense[ml] |= (1u << 2);
+                    } else if (strcmp(rest, "hc_ffn_fn") == 0) {
+                        memcpy(stg->d_hc_ffn_fn + li * mix_n * hcd, ptr, mix_n * hcd * 4u); stg->seen_d_dense[ml] |= (1u << 3);
+                    } else if (strcmp(rest, "hc_ffn_scale") == 0) {
+                        memcpy(stg->d_hc_ffn_scale + li * 3u, ptr, 3u * 4u); stg->seen_d_dense[ml] |= (1u << 4);
+                    } else if (strcmp(rest, "hc_ffn_base") == 0) {
+                        memcpy(stg->d_hc_ffn_base + li * mix_n, ptr, mix_n * 4u); stg->seen_d_dense[ml] |= (1u << 5);
+                    } else if (strcmp(rest, "attn_norm.weight") == 0) {
+                        ds_bf16_to_f32_vec(ptr, stg->d_attn_norm_w + li * h, h); stg->seen_d_dense[ml] |= (1u << 6);
+                    } else if (strcmp(rest, "attn.wq_a.weight") == 0) {
+                        memcpy(stg->d_wq_a_f8 + li * ql * h, ptr, ql * h); stg->seen_d_dense[ml] |= (1u << 7);
+                    } else if (strcmp(rest, "attn.wq_a.scale") == 0) {
+                        size_t sb = (size_t)stg->ql_blk * (size_t)stg->h_blk; memcpy(stg->d_wq_a_sc + li * sb, ptr, sb); stg->seen_d_dense[ml] |= (1u << 8);
+                    } else if (strcmp(rest, "attn.q_norm.weight") == 0) {
+                        ds_bf16_to_f32_vec(ptr, stg->d_q_norm_w + li * ql, ql); stg->seen_d_dense[ml] |= (1u << 9);
+                    } else if (strcmp(rest, "attn.wq_b.weight") == 0) {
+                        size_t sl_b = (size_t)stg->q_dim_loc * ql;
+                        for (size_t u = 0; u < stg->n_utp; u++) memcpy(stg->d_wq_b_f8[u] + li * sl_b, ptr + (size_t)stg->uniq_tp[u] * sl_b, sl_b);
+                        stg->seen_d_dense[ml] |= (1u << 10);
+                    } else if (strcmp(rest, "attn.wq_b.scale") == 0) {
+                        size_t sl_b = (size_t)stg->q_blk * (size_t)stg->ql_blk;
+                        for (size_t u = 0; u < stg->n_utp; u++) memcpy(stg->d_wq_b_sc[u] + li * sl_b, ptr + (size_t)stg->uniq_tp[u] * sl_b, sl_b);
+                        stg->seen_d_dense[ml] |= (1u << 11);
+                    } else if (strcmp(rest, "attn.wkv.weight") == 0) {
+                        memcpy(stg->d_wkv_f8 + li * d * h, ptr, d * h); stg->seen_d_dense[ml] |= (1u << 12);
+                    } else if (strcmp(rest, "attn.wkv.scale") == 0) {
+                        size_t sb = (size_t)stg->d_blk * (size_t)stg->h_blk; memcpy(stg->d_wkv_sc + li * sb, ptr, sb); stg->seen_d_dense[ml] |= (1u << 13);
+                    } else if (strcmp(rest, "attn.kv_norm.weight") == 0) {
+                        ds_bf16_to_f32_vec(ptr, stg->d_kv_norm_w + li * d, d); stg->seen_d_dense[ml] |= (1u << 14);
+                    } else if (strcmp(rest, "attn.attn_sink") == 0) {
+                        size_t qhl = (size_t)stg->qh_loc;
+                        for (size_t u = 0; u < stg->n_utp; u++) memcpy(stg->d_attn_sink[u] + li * qhl, ptr + (size_t)stg->uniq_tp[u] * qhl * 4u, qhl * 4u);
+                        stg->seen_d_dense[ml] |= (1u << 15);
+                    } else if (strcmp(rest, "attn.wo_a.weight") == 0) {
+                        d_wo_a_w[ml] = ptr; d_wo_a_bf16[ml] = (strcmp(dt_str, "BF16") == 0);
+                    } else if (strcmp(rest, "attn.wo_a.scale") == 0) {
+                        d_wo_a_s[ml] = ptr;
+                    } else if (strcmp(rest, "attn.wo_b.weight") == 0) {
+                        int64_t full_c = stg->cfg->o_groups * stg->ol;
+                        for (size_t u = 0; u < stg->n_utp; u++) ds_copy_col_slice(ptr, stg->d_wo_b_f8[u] + li * h * (size_t)stg->o_loc, stg->h, full_c, (int64_t)stg->uniq_tp[u] * stg->o_loc, stg->o_loc);
+                        stg->seen_d_dense[ml] |= (1u << 17);
+                    } else if (strcmp(rest, "attn.wo_b.scale") == 0) {
+                        int64_t full_c = (stg->cfg->o_groups * stg->ol) / 32;
+                        for (size_t u = 0; u < stg->n_utp; u++) ds_copy_col_slice(ptr, stg->d_wo_b_sc[u] + li * (size_t)stg->h_blk * (size_t)stg->ol_blk, stg->h_blk, full_c, (int64_t)stg->uniq_tp[u] * stg->ol_blk, stg->ol_blk);
+                        stg->seen_d_dense[ml] |= (1u << 18);
+                    } else if (strcmp(rest, "ffn_norm.weight") == 0) {
+                        ds_bf16_to_f32_vec(ptr, stg->d_ffn_norm_w + li * h, h); stg->seen_d_dense[ml] |= (1u << 19);
+                    } else if (strcmp(rest, "ffn.gate.weight") == 0) {
+                        memcpy(stg->d_moe_gate_w + li * DE * h, ptr, DE * h * 2u); stg->seen_d_dense[ml] |= (1u << 20);
+                    } else if (strcmp(rest, "ffn.gate.bias") == 0) {
+                        memcpy(stg->d_moe_gate_b + li * DE, ptr, DE * 4u); stg->seen_d_dense[ml] |= (1u << 21);
+                    } else if (strcmp(rest, "ffn.shared_experts.w1.weight") == 0) {
+                        size_t sl_b = (size_t)stg->mi_sh * h;
+                        for (size_t u = 0; u < stg->n_utp; u++) memcpy(stg->d_sh_w1_f8[u] + li * sl_b, ptr + (size_t)stg->uniq_tp[u] * sl_b, sl_b);
+                        stg->seen_d_dense[ml] |= (1u << 22);
+                    } else if (strcmp(rest, "ffn.shared_experts.w1.scale") == 0) {
+                        size_t sl_b = (size_t)stg->sh_blk * (size_t)stg->h_blk;
+                        for (size_t u = 0; u < stg->n_utp; u++) memcpy(stg->d_sh_w1_sc[u] + li * sl_b, ptr + (size_t)stg->uniq_tp[u] * sl_b, sl_b);
+                        stg->seen_d_dense[ml] |= (1u << 23);
+                    } else if (strcmp(rest, "ffn.shared_experts.w3.weight") == 0) {
+                        size_t sl_b = (size_t)stg->mi_sh * h;
+                        for (size_t u = 0; u < stg->n_utp; u++) memcpy(stg->d_sh_w3_f8[u] + li * sl_b, ptr + (size_t)stg->uniq_tp[u] * sl_b, sl_b);
+                        stg->seen_d_dense[ml] |= (1u << 24);
+                    } else if (strcmp(rest, "ffn.shared_experts.w3.scale") == 0) {
+                        size_t sl_b = (size_t)stg->sh_blk * (size_t)stg->h_blk;
+                        for (size_t u = 0; u < stg->n_utp; u++) memcpy(stg->d_sh_w3_sc[u] + li * sl_b, ptr + (size_t)stg->uniq_tp[u] * sl_b, sl_b);
+                        stg->seen_d_dense[ml] |= (1u << 25);
+                    } else if (strcmp(rest, "ffn.shared_experts.w2.weight") == 0) {
+                        int64_t full_c = stg->cfg->moe_inter;
+                        for (size_t u = 0; u < stg->n_utp; u++) ds_copy_col_slice(ptr, stg->d_sh_w2_f8[u] + li * h * (size_t)stg->mi_sh, stg->h, full_c, (int64_t)stg->uniq_tp[u] * stg->mi_sh, stg->mi_sh);
+                        stg->seen_d_dense[ml] |= (1u << 26);
+                    } else if (strcmp(rest, "ffn.shared_experts.w2.scale") == 0) {
+                        int64_t full_c = stg->cfg->moe_inter / 32;
+                        int64_t sl_c = stg->mi_sh / 32;
+                        for (size_t u = 0; u < stg->n_utp; u++) ds_copy_col_slice(ptr, stg->d_sh_w2_sc[u] + li * (size_t)stg->h_blk * (size_t)sl_c, stg->h_blk, full_c, (int64_t)stg->uniq_tp[u] * sl_c, sl_c);
+                        stg->seen_d_dense[ml] |= (1u << 27);
+                    } else if (strncmp(rest, "ffn.experts.", 12) == 0) {
+                        char *eend = NULL;
+                        long e = strtol(rest + 12, &eend, 10);
+                        if (eend && *eend == '.' && e >= 0 && e < stg->DE) {
+                            const char *er = eend + 1;
+                            const size_t es = (size_t)stg->de_slot, ms = (size_t)stg->mi_slot;
+                            if (stg->ep_ways > 1) {
+                                int owner_rep = (int)(e / stg->de_slot);
+                                size_t loc_e = (size_t)(e % stg->de_slot);
+                                for (size_t di = 0; di < stg->n_local; di++) {
+                                    if (stg->reps[di] != owner_rep) continue;
+                                    if (strcmp(er, "w1.weight") == 0)      memcpy(stg->d_moe_w1_p[di] + (li * es + loc_e) * (ms * (h / 2u)), ptr, ms * (h / 2u));
+                                    else if (strcmp(er, "w1.scale") == 0)  memcpy(stg->d_moe_w1_s[di] + (li * es + loc_e) * (ms * (h / 32u)), ptr, ms * (h / 32u));
+                                    else if (strcmp(er, "w3.weight") == 0) memcpy(stg->d_moe_w3_p[di] + (li * es + loc_e) * (ms * (h / 2u)), ptr, ms * (h / 2u));
+                                    else if (strcmp(er, "w3.scale") == 0)  memcpy(stg->d_moe_w3_s[di] + (li * es + loc_e) * (ms * (h / 32u)), ptr, ms * (h / 32u));
+                                    else if (strcmp(er, "w2.weight") == 0) memcpy(stg->d_moe_w2_p[di] + (li * es + loc_e) * (h * (ms / 2u)), ptr, h * (ms / 2u));
+                                    else if (strcmp(er, "w2.scale") == 0)  memcpy(stg->d_moe_w2_s[di] + (li * es + loc_e) * (h * (ms / 32u)), ptr, h * (ms / 32u));
+                                }
+                            } else {
+                                size_t loc_e = (size_t)e;
+                                for (size_t di = 0; di < stg->n_local; di++) {
+                                    int tp = stg->tp_ranks[di];
+                                    if (strcmp(er, "w1.weight") == 0)      memcpy(stg->d_moe_w1_p[di] + (li * es + loc_e) * (ms * (h / 2u)), ptr + (size_t)tp * ms * (h / 2u), ms * (h / 2u));
+                                    else if (strcmp(er, "w1.scale") == 0)  memcpy(stg->d_moe_w1_s[di] + (li * es + loc_e) * (ms * (h / 32u)), ptr + (size_t)tp * ms * (h / 32u), ms * (h / 32u));
+                                    else if (strcmp(er, "w3.weight") == 0) memcpy(stg->d_moe_w3_p[di] + (li * es + loc_e) * (ms * (h / 2u)), ptr + (size_t)tp * ms * (h / 2u), ms * (h / 2u));
+                                    else if (strcmp(er, "w3.scale") == 0)  memcpy(stg->d_moe_w3_s[di] + (li * es + loc_e) * (ms * (h / 32u)), ptr + (size_t)tp * ms * (h / 32u), ms * (h / 32u));
+                                    else if (strcmp(er, "w2.weight") == 0) ds_copy_col_slice(ptr, stg->d_moe_w2_p[di] + (li * es + loc_e) * (h * (ms / 2u)), stg->h, stg->cfg->moe_inter / 2, (int64_t)tp * (stg->mi_slot / 2), stg->mi_slot / 2);
+                                    else if (strcmp(er, "w2.scale") == 0)  ds_copy_col_slice(ptr, stg->d_moe_w2_s[di] + (li * es + loc_e) * (h * (ms / 32u)), stg->h, stg->cfg->moe_inter / 32, (int64_t)tp * (stg->mi_slot / 32), stg->mi_slot / 32);
+                                }
+                            }
+                            if (strcmp(er, "w1.weight") == 0) stg->seen_d_exp_w1[ml]++;
+                            else if (strcmp(er, "w2.weight") == 0) stg->seen_d_exp_w2[ml]++;
+                            else if (strcmp(er, "w3.weight") == 0) stg->seen_d_exp_w3[ml]++;
+                        }
+                    }
+                    (void)nbytes;
+                }
             }
         }
         scan_ws(&sc);
@@ -3254,11 +3556,49 @@ static PtStatus ds_process_stream_shard(const PtDeepseekShardMap *sh, DsStreamSt
         }
         stg->seen_layer_dense[l] |= (1u << 16);
     }
+    if (stg->load_dspark) {
+        for (int64_t ml = 0; ml < stg->DL; ml++) {
+            if (!d_wo_a_w[ml]) continue;
+            if (!d_wo_a_bf16[ml] && !d_wo_a_s[ml]) {
+                ds_loader_err(err, err_cap, "missing mtp.%lld.attn.wo_a.scale in %s", (long long)ml, sh->filename);
+                return PT_ARGUMENT;
+            }
+            const int64_t o_loc = stg->o_loc, g_dim = stg->g_dim, s_cols = g_dim / 32;
+            for (size_t u = 0; u < stg->n_utp; u++) {
+                int tp = stg->uniq_tp[u];
+                int64_t r0 = (int64_t)tp * o_loc;
+                uint16_t *dst = stg->d_wo_a_bf[u] + (size_t)ml * (size_t)o_loc * (size_t)g_dim;
+                if (d_wo_a_bf16[ml]) {
+                    memcpy(dst, d_wo_a_w[ml] + (size_t)r0 * (size_t)g_dim * 2u, (size_t)o_loc * (size_t)g_dim * 2u);
+                } else {
+                    for (int64_t dr = 0; dr < o_loc; dr++) {
+                        int64_t r = r0 + dr;
+                        const uint8_t *w_row = d_wo_a_w[ml] + (size_t)r * (size_t)g_dim;
+                        const uint8_t *s_row = d_wo_a_s[ml] + (size_t)(r / 32) * (size_t)s_cols;
+                        uint16_t *d_row = dst + (size_t)dr * (size_t)g_dim;
+                        for (int64_t bc = 0; bc < s_cols; bc++) {
+                            uint16_t sc_hi = ((uint16_t)s_row[bc]) << 8;
+                            const uint8_t *wp = w_row + bc * 32;
+                            uint16_t *dp = d_row + bc * 32;
+                            for (int k = 0; k < 32; k++) dp[k] = g_f8_ue8m0_bf16[sc_hi | wp[k]];
+                        }
+                    }
+                }
+            }
+            stg->seen_d_dense[ml] |= (1u << 16);
+        }
+    }
     return PT_OK;
 }
-static bool ds_tensor_needed_from_index(const char *canon, int64_t n_layers, bool skip_eng_proj) {
+static bool ds_tensor_needed_from_index(const char *canon, int64_t n_layers, int64_t dspark_layers,
+                                        bool skip_eng_proj, bool load_dspark) {
     if (strcmp(canon, "embed.weight") == 0 || strcmp(canon, "norm.weight") == 0 || strcmp(canon, "head.weight") == 0) {
         return true;
+    }
+    if (load_dspark && strncmp(canon, "mtp.", 4) == 0) {
+        char *endp = NULL;
+        long ml = strtol(canon + 4, &endp, 10);
+        return (endp && *endp == '.' && ml >= 0 && ml < dspark_layers);
     }
     if (strncmp(canon, "layers.", 7) != 0) return false;
     char *endp = NULL;
@@ -3465,6 +3805,186 @@ static PtStatus ds_upload_tp_f8_pair(PtDeepseekTpuWeights *w, const DsStreamStag
     return st;
 }
 
+static PtStatus ds_upload_dspark_rep(PtDeepseekTpuWeights *w, int slot, const void *buf,
+                                     PJRT_Buffer_Type dt, const int64_t *dims, size_t ndims,
+                                     size_t elem_b, const PtDeepseekTpuLoadOptions *opts,
+                                     char *err, size_t err_cap) {
+    const PtMemoryLayout *lay = opts ? ds_opt_layout(opts->dspark_param_layouts, opts->num_dspark_param_layouts, slot) : NULL;
+    PtStatus st = pt_upload_replicated_with_layout(w->num_local_devs, buf, dt, dims, ndims, lay, &w->dspark_slots[slot]);
+    if (st != PT_OK) { ds_loader_err(err, err_cap, "upload dspark rep slot %d failed: %s", slot, pt_log()); return st; }
+    size_t sz = elem_b;
+    for (size_t i = 0; i < ndims; i++) sz *= (size_t)dims[i];
+    w->bytes_per_device += sz;
+    return PT_OK;
+}
+
+static PtStatus ds_upload_dspark_tp(PtDeepseekTpuWeights *w, const DsStreamStage *stg, int slot,
+                                    void *const *utp_bufs, PJRT_Buffer_Type dt,
+                                    const int64_t *dims, size_t ndims, size_t elem_b,
+                                    const PtDeepseekTpuLoadOptions *opts, char *err, size_t err_cap) {
+    const void *dev_ptrs[64];
+    for (size_t d = 0; d < stg->n_local; d++) dev_ptrs[d] = utp_bufs[stg->dev_to_utp[d]];
+    const PtMemoryLayout *lay = opts ? ds_opt_layout(opts->dspark_param_layouts, opts->num_dspark_param_layouts, slot) : NULL;
+    PtStatus st = pt_upload_sharded_with_layout(stg->n_local, dev_ptrs, dt, dims, ndims, lay, &w->dspark_slots[slot]);
+    if (st != PT_OK) { ds_loader_err(err, err_cap, "upload dspark TP slot %d failed: %s", slot, pt_log()); return st; }
+    size_t sz = elem_b;
+    for (size_t i = 0; i < ndims; i++) sz *= (size_t)dims[i];
+    w->bytes_per_device += sz;
+    return PT_OK;
+}
+
+static PtStatus ds_upload_dspark_ep(PtDeepseekTpuWeights *w, const DsStreamStage *stg, int slot,
+                                    uint8_t **dev_bufs, const int64_t *dims, size_t ndims,
+                                    const PtDeepseekTpuLoadOptions *opts, char *err, size_t err_cap) {
+    const PtMemoryLayout *lay = opts ? ds_opt_layout(opts->dspark_param_layouts, opts->num_dspark_param_layouts, slot) : NULL;
+    PtStatus st = pt_upload_sharded_with_layout(stg->n_local, (const void *const *)dev_bufs,
+                                                PJRT_Buffer_Type_U8, dims, ndims, lay, &w->dspark_slots[slot]);
+    for (size_t d = 0; d < stg->n_local; d++) { free(dev_bufs[d]); dev_bufs[d] = NULL; }
+    if (st != PT_OK) { ds_loader_err(err, err_cap, "upload dspark EP slot %d failed: %s", slot, pt_log()); return st; }
+    size_t sz = 1u;
+    for (size_t i = 0; i < ndims; i++) sz *= (size_t)dims[i];
+    w->bytes_per_device += sz;
+    return PT_OK;
+}
+
+static PtStatus ds_upload_dspark_rep_f8_pair(PtDeepseekTpuWeights *w, int slot_f8, int slot_sc,
+                                             uint8_t **f8_ptr, uint8_t **sc_ptr,
+                                             const int64_t *d_f8, const int64_t *d_sc, size_t ndims,
+                                             const PtDeepseekTpuLoadOptions *opts,
+                                             char *err, size_t err_cap) {
+    if (opts && opts->bf16_dense) {
+        int64_t n_sl = (ndims == 3) ? d_f8[0] : 1;
+        int64_t rows = (ndims == 3) ? d_f8[1] : d_f8[0];
+        int64_t cols = (ndims == 3) ? d_f8[2] : d_f8[1];
+        size_t nelem = (size_t)n_sl * (size_t)rows * (size_t)cols;
+        uint16_t *bf = (uint16_t *)malloc(nelem * sizeof(uint16_t));
+        if (!bf) return PT_MEMORY;
+        ds_dequant_f8_3d_to_bf16(*f8_ptr, *sc_ptr, n_sl, rows, cols, bf);
+        free(*f8_ptr); *f8_ptr = NULL;
+        free(*sc_ptr); *sc_ptr = NULL;
+        PtStatus st = ds_upload_dspark_rep(w, slot_f8, bf, PJRT_Buffer_Type_BF16, d_f8, ndims, 2, opts, err, err_cap);
+        free(bf);
+        if (st != PT_OK) return st;
+        uint8_t z = 0;
+        int64_t d1[1] = {1};
+        return ds_upload_dspark_rep(w, slot_sc, &z, PJRT_Buffer_Type_U8, d1, 1, 1, opts, err, err_cap);
+    }
+    PtStatus st = ds_upload_dspark_rep(w, slot_f8, *f8_ptr, PJRT_Buffer_Type_F8E4M3FN, d_f8, ndims, 1, opts, err, err_cap);
+    free(*f8_ptr); *f8_ptr = NULL;
+    if (st == PT_OK) st = ds_upload_dspark_rep(w, slot_sc, *sc_ptr, PJRT_Buffer_Type_U8, d_sc, ndims, 1, opts, err, err_cap);
+    free(*sc_ptr); *sc_ptr = NULL;
+    return st;
+}
+
+static PtStatus ds_upload_dspark_tp_f8_pair(PtDeepseekTpuWeights *w, const DsStreamStage *stg,
+                                            int slot_f8, int slot_sc,
+                                            uint8_t **f8_arr, uint8_t **sc_arr,
+                                            const int64_t d_f8[3], const int64_t d_sc[3],
+                                            const PtDeepseekTpuLoadOptions *opts,
+                                            char *err, size_t err_cap) {
+    if (opts && opts->bf16_dense) {
+        size_t nelem = (size_t)d_f8[0] * (size_t)d_f8[1] * (size_t)d_f8[2];
+        uint16_t *bf_arr[64] = {0};
+        for (size_t u = 0; u < stg->n_utp; u++) {
+            bf_arr[u] = (uint16_t *)malloc(nelem * sizeof(uint16_t));
+            if (!bf_arr[u]) { for (size_t j = 0; j < u; j++) free(bf_arr[j]); return PT_MEMORY; }
+            ds_dequant_f8_3d_to_bf16(f8_arr[u], sc_arr[u], d_f8[0], d_f8[1], d_f8[2], bf_arr[u]);
+            free(f8_arr[u]); f8_arr[u] = NULL;
+            free(sc_arr[u]); sc_arr[u] = NULL;
+        }
+        PtStatus st = ds_upload_dspark_tp(w, stg, slot_f8, (void *const *)bf_arr, PJRT_Buffer_Type_BF16, d_f8, 3, 2, opts, err, err_cap);
+        for (size_t u = 0; u < stg->n_utp; u++) free(bf_arr[u]);
+        if (st != PT_OK) return st;
+        uint8_t z = 0;
+        int64_t d1[1] = {1};
+        return ds_upload_dspark_rep(w, slot_sc, &z, PJRT_Buffer_Type_U8, d1, 1, 1, opts, err, err_cap);
+    }
+    PtStatus st = ds_upload_dspark_tp(w, stg, slot_f8, (void *const *)f8_arr, PJRT_Buffer_Type_F8E4M3FN, d_f8, 3, 1, opts, err, err_cap);
+    for (size_t u = 0; u < stg->n_utp; u++) { free(f8_arr[u]); f8_arr[u] = NULL; }
+    if (st == PT_OK) st = ds_upload_dspark_tp(w, stg, slot_sc, (void *const *)sc_arr, PJRT_Buffer_Type_U8, d_sc, 3, 1, opts, err, err_cap);
+    for (size_t u = 0; u < stg->n_utp; u++) { free(sc_arr[u]); sc_arr[u] = NULL; }
+    return st;
+}
+
+static PtStatus ds_upload_dspark_staged_slots(DsStreamStage *stg,
+                                              PtDeepseekTpuWeights *out_w,
+                                              const PtDeepseekTpuLoadOptions *opts,
+                                              char *err_buf, size_t err_cap) {
+    if (!stg->load_dspark) return PT_OK;
+    PtStatus st = PT_OK;
+    int64_t DL = stg->DL;
+    int64_t d_mp[2]  = {stg->h, stg->h3};
+    int64_t d_mps[2] = {stg->h_blk, stg->h3_blk};
+    int64_t d_h[1]   = {stg->h};
+    int64_t d_cf[2]  = {1, stg->h + stg->mr};
+    int64_t d_hcf[3] = {DL, stg->mix_n, stg->hcd};
+    int64_t d_hcs[2] = {DL, 3};
+    int64_t d_hcb[2] = {DL, stg->mix_n};
+    int64_t d_an[2]  = {DL, stg->h};
+    int64_t d_wqa[3] = {DL, stg->ql, stg->h};
+    int64_t d_wqas[3]= {DL, stg->ql_blk, stg->h_blk};
+    int64_t d_qn[2]  = {DL, stg->ql};
+    int64_t d_wqb[3] = {DL, stg->q_dim_loc, stg->ql};
+    int64_t d_wqbs[3]= {DL, stg->q_blk, stg->ql_blk};
+    int64_t d_wkv[3] = {DL, stg->d, stg->h};
+    int64_t d_wkvs[3]= {DL, stg->d_blk, stg->h_blk};
+    int64_t d_kvn[2] = {DL, stg->d};
+    int64_t d_snk[2] = {DL, stg->qh_loc};
+    int64_t d_woa[4] = {DL, stg->g_loc, stg->ol, stg->g_dim};
+    int64_t d_wob[3] = {DL, stg->h, stg->o_loc};
+    int64_t d_wobs[3]= {DL, stg->h_blk, stg->ol_blk};
+    int64_t d_mgw[3] = {DL, stg->DE, stg->h};
+    int64_t d_mgb[2] = {DL, stg->DE};
+    int64_t d_mw1p[4]= {DL, stg->de_slot, stg->mi_slot, stg->h / 2};
+    int64_t d_mw1s[4]= {DL, stg->de_slot, stg->mi_slot, stg->h / 32};
+    int64_t d_mw2p[4]= {DL, stg->de_slot, stg->h, stg->mi_slot / 2};
+    int64_t d_mw2s[4]= {DL, stg->de_slot, stg->h, stg->mi_slot / 32};
+    int64_t d_sh1[3] = {DL, stg->mi_sh, stg->h};
+    int64_t d_sh1s[3]= {DL, stg->sh_blk, stg->h_blk};
+    int64_t d_sh2[3] = {DL, stg->h, stg->mi_sh};
+    int64_t d_sh2s[3]= {DL, stg->h_blk, stg->mi_sh / 32};
+
+    st = ds_upload_dspark_rep_f8_pair(out_w, PT_DS41_DSPARK_ARG_MAIN_PROJ_F8, PT_DS41_DSPARK_ARG_MAIN_PROJ_SC, &stg->d_main_proj_f8, &stg->d_main_proj_sc, d_mp, d_mps, 2, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_rep(out_w, PT_DS41_DSPARK_ARG_MAIN_NORM_W, stg->d_main_norm_w, PJRT_Buffer_Type_F32, d_h, 1, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_rep(out_w, PT_DS41_DSPARK_ARG_HC_ATTN_FN, stg->d_hc_attn_fn, PJRT_Buffer_Type_F32, d_hcf, 3, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_rep(out_w, PT_DS41_DSPARK_ARG_HC_ATTN_SCALE, stg->d_hc_attn_scale, PJRT_Buffer_Type_F32, d_hcs, 2, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_rep(out_w, PT_DS41_DSPARK_ARG_HC_ATTN_BASE, stg->d_hc_attn_base, PJRT_Buffer_Type_F32, d_hcb, 2, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_rep(out_w, PT_DS41_DSPARK_ARG_HC_FFN_FN, stg->d_hc_ffn_fn, PJRT_Buffer_Type_F32, d_hcf, 3, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_rep(out_w, PT_DS41_DSPARK_ARG_HC_FFN_SCALE, stg->d_hc_ffn_scale, PJRT_Buffer_Type_F32, d_hcs, 2, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_rep(out_w, PT_DS41_DSPARK_ARG_HC_FFN_BASE, stg->d_hc_ffn_base, PJRT_Buffer_Type_F32, d_hcb, 2, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_rep(out_w, PT_DS41_DSPARK_ARG_ATTN_NORM_W, stg->d_attn_norm_w, PJRT_Buffer_Type_F32, d_an, 2, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_rep_f8_pair(out_w, PT_DS41_DSPARK_ARG_WQ_A_F8, PT_DS41_DSPARK_ARG_WQ_A_SC, &stg->d_wq_a_f8, &stg->d_wq_a_sc, d_wqa, d_wqas, 3, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_rep(out_w, PT_DS41_DSPARK_ARG_Q_NORM_W, stg->d_q_norm_w, PJRT_Buffer_Type_F32, d_qn, 2, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_tp_f8_pair(out_w, stg, PT_DS41_DSPARK_ARG_WQ_B_F8, PT_DS41_DSPARK_ARG_WQ_B_SC, stg->d_wq_b_f8, stg->d_wq_b_sc, d_wqb, d_wqbs, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_rep_f8_pair(out_w, PT_DS41_DSPARK_ARG_WKV_F8, PT_DS41_DSPARK_ARG_WKV_SC, &stg->d_wkv_f8, &stg->d_wkv_sc, d_wkv, d_wkvs, 3, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_rep(out_w, PT_DS41_DSPARK_ARG_KV_NORM_W, stg->d_kv_norm_w, PJRT_Buffer_Type_F32, d_kvn, 2, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_tp(out_w, stg, PT_DS41_DSPARK_ARG_ATTN_SINK, (void *const *)stg->d_attn_sink, PJRT_Buffer_Type_F32, d_snk, 2, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_tp(out_w, stg, PT_DS41_DSPARK_ARG_WO_A_BF, (void *const *)stg->d_wo_a_bf, PJRT_Buffer_Type_BF16, d_woa, 4, 2, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_tp_f8_pair(out_w, stg, PT_DS41_DSPARK_ARG_WO_B_F8, PT_DS41_DSPARK_ARG_WO_B_SC, stg->d_wo_b_f8, stg->d_wo_b_sc, d_wob, d_wobs, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_rep(out_w, PT_DS41_DSPARK_ARG_FFN_NORM_W, stg->d_ffn_norm_w, PJRT_Buffer_Type_F32, d_an, 2, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_rep(out_w, PT_DS41_DSPARK_ARG_MOE_GATE_W, stg->d_moe_gate_w, PJRT_Buffer_Type_BF16, d_mgw, 3, 2, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_rep(out_w, PT_DS41_DSPARK_ARG_MOE_GATE_B, stg->d_moe_gate_b, PJRT_Buffer_Type_F32, d_mgb, 2, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_ep(out_w, stg, PT_DS41_DSPARK_ARG_MOE_W1_P, stg->d_moe_w1_p, d_mw1p, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_ep(out_w, stg, PT_DS41_DSPARK_ARG_MOE_W1_S, stg->d_moe_w1_s, d_mw1s, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_ep(out_w, stg, PT_DS41_DSPARK_ARG_MOE_W3_P, stg->d_moe_w3_p, d_mw1p, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_ep(out_w, stg, PT_DS41_DSPARK_ARG_MOE_W3_S, stg->d_moe_w3_s, d_mw1s, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_ep(out_w, stg, PT_DS41_DSPARK_ARG_MOE_W2_P, stg->d_moe_w2_p, d_mw2p, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_ep(out_w, stg, PT_DS41_DSPARK_ARG_MOE_W2_S, stg->d_moe_w2_s, d_mw2s, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_tp_f8_pair(out_w, stg, PT_DS41_DSPARK_ARG_SH_W1_F8, PT_DS41_DSPARK_ARG_SH_W1_SC, stg->d_sh_w1_f8, stg->d_sh_w1_sc, d_sh1, d_sh1s, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_tp_f8_pair(out_w, stg, PT_DS41_DSPARK_ARG_SH_W3_F8, PT_DS41_DSPARK_ARG_SH_W3_SC, stg->d_sh_w3_f8, stg->d_sh_w3_sc, d_sh1, d_sh1s, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_tp_f8_pair(out_w, stg, PT_DS41_DSPARK_ARG_SH_W2_F8, PT_DS41_DSPARK_ARG_SH_W2_SC, stg->d_sh_w2_f8, stg->d_sh_w2_sc, d_sh2, d_sh2s, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_rep(out_w, PT_DS41_DSPARK_ARG_MTP_NORM_W, stg->d_mtp_norm_w, PJRT_Buffer_Type_F32, d_h, 1, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) st = ds_upload_dspark_rep(out_w, PT_DS41_DSPARK_ARG_CONF_W, stg->d_conf_w, PJRT_Buffer_Type_F32, d_cf, 2, 4, opts, err_buf, err_cap);
+    if (st == PT_OK) {
+        out_w->dspark_slots[PT_DS41_DSPARK_ARG_TOK_EMB]     = out_w->slots[PT_DS41_ARG_TOK_EMB];
+        out_w->dspark_slots[PT_DS41_DSPARK_ARG_ROPE_WIN_CS] = out_w->slots[PT_DS41_ARG_ROPE_WIN_CS];
+        out_w->dspark_slots[PT_DS41_DSPARK_ARG_LM_HEAD]     = out_w->slots[PT_DS41_ARG_LM_HEAD];
+        out_w->has_dspark = true;
+        st = pt_deepseek_tpu_reset_dspark_kv(out_w);
+    }
+    return st;
+}
+
 static PtStatus ds_upload_all_staged_slots(DsStreamStage *stg,
                                            PtDeepseekTpuWeights *out_w,
                                            const PtDeepseekTpuLoadOptions *opts,
@@ -3564,6 +4084,7 @@ static PtStatus ds_upload_all_staged_slots(DsStreamStage *stg,
     if (st == PT_OK) st = ds_upload_tp_f8_pair(out_w, stg, PT_DS41_ARG_SH_W3_F8, PT_DS41_ARG_SH_W3_SC, stg->sh_w3_f8, stg->sh_w3_sc, d49, d50, opts, err_buf, err_cap);
     if (st == PT_OK) st = ds_upload_tp_f8_pair(out_w, stg, PT_DS41_ARG_SH_W2_F8, PT_DS41_ARG_SH_W2_SC, stg->sh_w2_f8, stg->sh_w2_sc, d53, d54, opts, err_buf, err_cap);
     if (st == PT_OK) st = pt_deepseek_tpu_reset_kv_caches(out_w);
+    if (st == PT_OK && stg->load_dspark) st = ds_upload_dspark_staged_slots(stg, out_w, opts, err_buf, err_cap);
     return st;
 }
 
@@ -3594,7 +4115,29 @@ typedef enum {
     DS_REC_MOE_W3_P      = 22,
     DS_REC_MOE_W3_S      = 23,
     DS_REC_MOE_W2_P      = 24,
-    DS_REC_MOE_W2_S      = 25
+    DS_REC_MOE_W2_S      = 25,
+    DS_REC_DSP_MKV_EMB   = 26,
+    DS_REC_DSP_MKV_HEAD  = 27,
+    DS_REC_DSP_WQ_B_F8   = 28,
+    DS_REC_DSP_WQ_B_SC   = 29,
+    DS_REC_DSP_ATTN_SINK = 30,
+    DS_REC_DSP_WO_A_BF16 = 31,
+    DS_REC_DSP_WO_A_F8   = 32,
+    DS_REC_DSP_WO_A_SC   = 33,
+    DS_REC_DSP_WO_B_F8   = 34,
+    DS_REC_DSP_WO_B_SC   = 35,
+    DS_REC_DSP_SH_W1_F8  = 36,
+    DS_REC_DSP_SH_W1_SC  = 37,
+    DS_REC_DSP_SH_W3_F8  = 38,
+    DS_REC_DSP_SH_W3_SC  = 39,
+    DS_REC_DSP_SH_W2_F8  = 40,
+    DS_REC_DSP_SH_W2_SC  = 41,
+    DS_REC_DSP_MOE_W1_P  = 42,
+    DS_REC_DSP_MOE_W1_S  = 43,
+    DS_REC_DSP_MOE_W3_P  = 44,
+    DS_REC_DSP_MOE_W3_S  = 45,
+    DS_REC_DSP_MOE_W2_P  = 46,
+    DS_REC_DSP_MOE_W2_S  = 47
 } DsDistRecKind;
 
 typedef struct {
@@ -3635,7 +4178,22 @@ enum {
     DS_REP_META_EXP_W1_0        = 336, /* [64] */
     DS_REP_META_EXP_W2_0        = 400, /* [64] */
     DS_REP_META_EXP_W3_0        = 464, /* [64] */
-    DS_REP_META_WORDS           = 528
+    DS_REP_META_DSP_MAIN_PW     = 528,
+    DS_REP_META_DSP_MAIN_PS     = 529,
+    DS_REP_META_DSP_MAIN_NORM   = 530,
+    DS_REP_META_DSP_MTP_NORM    = 531,
+    DS_REP_META_DSP_CONF        = 532,
+    DS_REP_META_DSP_MKV_EMB     = 533,
+    DS_REP_META_DSP_MKV_HEAD    = 534,
+    DS_REP_META_DSP_DENSE_MASK0 = 536, /* [8] */
+    DS_REP_META_DSP_DENSE_CNT0  = 544, /* [8] */
+    DS_REP_META_DSP_WOA_W0      = 552, /* [8] */
+    DS_REP_META_DSP_WOA_S0      = 560, /* [8] */
+    DS_REP_META_DSP_WOA_BF16_0  = 568, /* [8] */
+    DS_REP_META_DSP_EXP_W1_0    = 576, /* [8] */
+    DS_REP_META_DSP_EXP_W2_0    = 584, /* [8] */
+    DS_REP_META_DSP_EXP_W3_0    = 592, /* [8] */
+    DS_REP_META_WORDS           = 600
 };
 
 typedef struct {
@@ -3651,6 +4209,15 @@ typedef struct {
     uint8_t *wq_a_f8, *wq_a_sc, *wkv_f8, *wkv_sc;
     uint16_t *comp_wkv_bf, *comp_wgate_bf, *idx_wk_bf, *moe_gate_w;
     float   *comp_norm_w, *idx_knorm_w, *moe_gate_b;
+    /* Optional DSpark replicated tensors (allocated iff s->load_dspark) */
+    uint8_t  *d_main_proj_f8, *d_main_proj_sc;
+    float    *d_main_norm_w, *d_mtp_norm_w, *d_conf_w;
+    float    *d_hc_attn_fn, *d_hc_attn_scale, *d_hc_attn_base;
+    float    *d_hc_ffn_fn, *d_hc_ffn_scale, *d_hc_ffn_base;
+    float    *d_attn_norm_w, *d_q_norm_w, *d_kv_norm_w, *d_ffn_norm_w;
+    uint8_t  *d_wq_a_f8, *d_wq_a_sc, *d_wkv_f8, *d_wkv_sc;
+    uint16_t *d_moe_gate_w;
+    float    *d_moe_gate_b;
 } DsRepSlab;
 
 static size_t ds_bump_words(size_t *cur, size_t nbytes) {
@@ -3692,6 +4259,34 @@ static bool ds_rep_slab_init(DsRepSlab *r, const DsStreamStage *s, bool alloc_me
     size_t o_fnorm      = ds_bump_words(&cur, L * h * 4u);
     size_t o_mgw        = ds_bump_words(&cur, L * E * h * 2u);
     size_t o_mgb        = ds_bump_words(&cur, L * E * 4u);
+    size_t o_dmp_f8 = 0, o_dmp_sc = 0, o_dmn = 0, o_dmtn = 0, o_dcf = 0;
+    size_t o_dhca_fn = 0, o_dhca_sc = 0, o_dhca_bs = 0, o_dhcf_fn = 0, o_dhcf_sc = 0, o_dhcf_bs = 0;
+    size_t o_dan = 0, o_dwqa_f8 = 0, o_dwqa_sc = 0, o_dqn = 0, o_dwkv_f8 = 0, o_dwkv_sc = 0, o_dkvn = 0;
+    size_t o_dfn = 0, o_dmgw = 0, o_dmgb = 0;
+    if (s->load_dspark) {
+        const size_t DL = (size_t)s->DL, DE = (size_t)s->DE;
+        o_dmp_f8  = ds_bump_words(&cur, h * (size_t)s->h3);
+        o_dmp_sc  = ds_bump_words(&cur, (size_t)s->h_blk * (size_t)s->h3_blk);
+        o_dmn     = ds_bump_words(&cur, h * 4u);
+        o_dmtn    = ds_bump_words(&cur, h * 4u);
+        o_dcf     = ds_bump_words(&cur, (h + (size_t)s->mr) * 4u);
+        o_dhca_fn = ds_bump_words(&cur, DL * mix_n * hcd * 4u);
+        o_dhca_sc = ds_bump_words(&cur, DL * 3u * 4u);
+        o_dhca_bs = ds_bump_words(&cur, DL * mix_n * 4u);
+        o_dhcf_fn = ds_bump_words(&cur, DL * mix_n * hcd * 4u);
+        o_dhcf_sc = ds_bump_words(&cur, DL * 3u * 4u);
+        o_dhcf_bs = ds_bump_words(&cur, DL * mix_n * 4u);
+        o_dan     = ds_bump_words(&cur, DL * h * 4u);
+        o_dwqa_f8 = ds_bump_words(&cur, DL * ql * h);
+        o_dwqa_sc = ds_bump_words(&cur, DL * (size_t)s->ql_blk * (size_t)s->h_blk);
+        o_dqn     = ds_bump_words(&cur, DL * ql * 4u);
+        o_dwkv_f8 = ds_bump_words(&cur, DL * d * h);
+        o_dwkv_sc = ds_bump_words(&cur, DL * (size_t)s->d_blk * (size_t)s->h_blk);
+        o_dkvn    = ds_bump_words(&cur, DL * d * 4u);
+        o_dfn     = ds_bump_words(&cur, DL * h * 4u);
+        o_dmgw    = ds_bump_words(&cur, DL * DE * h * 2u);
+        o_dmgb    = ds_bump_words(&cur, DL * DE * 4u);
+    }
 
     if (alloc_mem) {
         memset(r, 0, sizeof(*r));
@@ -3726,6 +4321,29 @@ static bool ds_rep_slab_init(DsRepSlab *r, const DsStreamStage *s, bool alloc_me
     r->ffn_norm_w     = (float *)(r->words + o_fnorm);
     r->moe_gate_w     = (uint16_t *)(r->words + o_mgw);
     r->moe_gate_b     = (float *)(r->words + o_mgb);
+    if (s->load_dspark) {
+        r->d_main_proj_f8  = (uint8_t *)(r->words + o_dmp_f8);
+        r->d_main_proj_sc  = (uint8_t *)(r->words + o_dmp_sc);
+        r->d_main_norm_w   = (float *)(r->words + o_dmn);
+        r->d_mtp_norm_w    = (float *)(r->words + o_dmtn);
+        r->d_conf_w        = (float *)(r->words + o_dcf);
+        r->d_hc_attn_fn    = (float *)(r->words + o_dhca_fn);
+        r->d_hc_attn_scale = (float *)(r->words + o_dhca_sc);
+        r->d_hc_attn_base  = (float *)(r->words + o_dhca_bs);
+        r->d_hc_ffn_fn     = (float *)(r->words + o_dhcf_fn);
+        r->d_hc_ffn_scale  = (float *)(r->words + o_dhcf_sc);
+        r->d_hc_ffn_base   = (float *)(r->words + o_dhcf_bs);
+        r->d_attn_norm_w   = (float *)(r->words + o_dan);
+        r->d_wq_a_f8       = (uint8_t *)(r->words + o_dwqa_f8);
+        r->d_wq_a_sc       = (uint8_t *)(r->words + o_dwqa_sc);
+        r->d_q_norm_w      = (float *)(r->words + o_dqn);
+        r->d_wkv_f8        = (uint8_t *)(r->words + o_dwkv_f8);
+        r->d_wkv_sc        = (uint8_t *)(r->words + o_dwkv_sc);
+        r->d_kv_norm_w     = (float *)(r->words + o_dkvn);
+        r->d_ffn_norm_w    = (float *)(r->words + o_dfn);
+        r->d_moe_gate_w    = (uint16_t *)(r->words + o_dmgw);
+        r->d_moe_gate_b    = (float *)(r->words + o_dmgb);
+    }
     return true;
 }
 
@@ -3739,6 +4357,10 @@ typedef struct {
     uint8_t *head_bf16[64];
     uint8_t *wo_a_f8[64];
     uint8_t *wo_a_sc[64];
+    uint8_t *d_markov_emb_bf16[64];
+    uint8_t *d_markov_head_bf16[64];
+    uint8_t *d_wo_a_f8[64];
+    uint8_t *d_wo_a_sc[64];
     DsByteStream *tx_streams; /* [n_local * num_replicas] */
 } DsDistAux;
 
@@ -3747,10 +4369,14 @@ static void ds_dist_aux_free(DsDistAux *a, size_t n_local, size_t n_utp, int rep
     for (size_t d = 0; d < n_local; d++) {
         free(a->embed_bf16[d]);
         free(a->head_bf16[d]);
+        free(a->d_markov_emb_bf16[d]);
+        free(a->d_markov_head_bf16[d]);
     }
     for (size_t u = 0; u < n_utp; u++) {
         free(a->wo_a_f8[u]);
         free(a->wo_a_sc[u]);
+        free(a->d_wo_a_f8[u]);
+        free(a->d_wo_a_sc[u]);
     }
     if (a->tx_streams) {
         size_t tot = n_local * (size_t)reps;
@@ -3789,6 +4415,21 @@ static bool ds_dist_aux_init(DsDistAux *a, const DsStreamStage *s, size_t elems_
         a->wo_a_f8[u] = (uint8_t *)calloc(woa_f8_b ? woa_f8_b : 1u, 1u);
         a->wo_a_sc[u] = (uint8_t *)calloc(woa_sc_b ? woa_sc_b : 1u, 1u);
         if (!a->wo_a_f8[u] || !a->wo_a_sc[u]) return false;
+    }
+    if (s->load_dspark) {
+        size_t mk_b = (size_t)s->vl * (size_t)s->mr * 2u;
+        for (size_t d = 0; d < s->n_local; d++) {
+            a->d_markov_emb_bf16[d]  = (uint8_t *)calloc(mk_b ? mk_b : 1u, 1u);
+            a->d_markov_head_bf16[d] = (uint8_t *)calloc(mk_b ? mk_b : 1u, 1u);
+            if (!a->d_markov_emb_bf16[d] || !a->d_markov_head_bf16[d]) return false;
+        }
+        size_t d_woa_f8_b = (size_t)s->DL * (size_t)s->o_loc * (size_t)s->g_dim;
+        size_t d_woa_sc_b = (size_t)s->DL * a->woa_sc_rows_per_layer * (size_t)(s->g_dim / 32);
+        for (size_t u = 0; u < s->n_utp; u++) {
+            a->d_wo_a_f8[u] = (uint8_t *)calloc(d_woa_f8_b ? d_woa_f8_b : 1u, 1u);
+            a->d_wo_a_sc[u] = (uint8_t *)calloc(d_woa_sc_b ? d_woa_sc_b : 1u, 1u);
+            if (!a->d_wo_a_f8[u] || !a->d_wo_a_sc[u]) return false;
+        }
     }
     a->tx_streams = (DsByteStream *)calloc(s->n_local * (size_t)s->num_replicas, sizeof(DsByteStream));
     return a->tx_streams != NULL;
@@ -3946,6 +4587,130 @@ static bool ds_apply_dist_record(DsStreamStage *stg, DsDistAux *aux, size_t loca
             if (li >= (size_t)stg->L || hdr->loc_e >= es) return false;
             dst_cap = h * (ms / 32u);
             dst_base = stg->moe_w2_s[local_di] + (li * es + (size_t)hdr->loc_e) * dst_cap;
+            break;
+        case DS_REC_DSP_MKV_EMB:
+            if (!stg->load_dspark) return false;
+            dst_cap = (size_t)stg->vl * (size_t)stg->mr * 2u;
+            dst_base = aux->d_markov_emb_bf16[local_di];
+            break;
+        case DS_REC_DSP_MKV_HEAD:
+            if (!stg->load_dspark) return false;
+            dst_cap = (size_t)stg->vl * (size_t)stg->mr * 2u;
+            dst_base = aux->d_markov_head_bf16[local_di];
+            break;
+        case DS_REC_DSP_WQ_B_F8:
+            if (!stg->load_dspark || li >= (size_t)stg->DL) return false;
+            if (!is_tp_primary) return true;
+            dst_cap = (size_t)stg->q_dim_loc * ql;
+            dst_base = stg->d_wq_b_f8[u] + li * dst_cap;
+            break;
+        case DS_REC_DSP_WQ_B_SC:
+            if (!stg->load_dspark || li >= (size_t)stg->DL) return false;
+            if (!is_tp_primary) return true;
+            dst_cap = (size_t)stg->q_blk * (size_t)stg->ql_blk;
+            dst_base = stg->d_wq_b_sc[u] + li * dst_cap;
+            break;
+        case DS_REC_DSP_ATTN_SINK:
+            if (!stg->load_dspark || li >= (size_t)stg->DL) return false;
+            if (!is_tp_primary) return true;
+            dst_cap = (size_t)stg->qh_loc * 4u;
+            dst_base = (uint8_t *)(stg->d_attn_sink[u] + li * (size_t)stg->qh_loc);
+            break;
+        case DS_REC_DSP_WO_A_BF16:
+            if (!stg->load_dspark || li >= (size_t)stg->DL) return false;
+            if (!is_tp_primary) return true;
+            dst_cap = (size_t)stg->o_loc * (size_t)stg->g_dim * 2u;
+            dst_base = (uint8_t *)(stg->d_wo_a_bf[u] + li * (size_t)stg->o_loc * (size_t)stg->g_dim);
+            break;
+        case DS_REC_DSP_WO_A_F8:
+            if (!stg->load_dspark || li >= (size_t)stg->DL) return false;
+            if (!is_tp_primary) return true;
+            dst_cap = (size_t)stg->o_loc * (size_t)stg->g_dim;
+            dst_base = aux->d_wo_a_f8[u] + li * dst_cap;
+            break;
+        case DS_REC_DSP_WO_A_SC:
+            if (!stg->load_dspark || li >= (size_t)stg->DL) return false;
+            if (!is_tp_primary) return true;
+            dst_cap = aux->woa_sc_rows_per_layer * (size_t)(stg->g_dim / 32);
+            dst_base = aux->d_wo_a_sc[u] + li * dst_cap;
+            break;
+        case DS_REC_DSP_WO_B_F8:
+            if (!stg->load_dspark || li >= (size_t)stg->DL) return false;
+            if (!is_tp_primary) return true;
+            dst_cap = h * (size_t)stg->o_loc;
+            dst_base = stg->d_wo_b_f8[u] + li * dst_cap;
+            break;
+        case DS_REC_DSP_WO_B_SC:
+            if (!stg->load_dspark || li >= (size_t)stg->DL) return false;
+            if (!is_tp_primary) return true;
+            dst_cap = (size_t)stg->h_blk * (size_t)stg->ol_blk;
+            dst_base = stg->d_wo_b_sc[u] + li * dst_cap;
+            break;
+        case DS_REC_DSP_SH_W1_F8:
+            if (!stg->load_dspark || li >= (size_t)stg->DL) return false;
+            if (!is_tp_primary) return true;
+            dst_cap = (size_t)stg->mi_sh * h;
+            dst_base = stg->d_sh_w1_f8[u] + li * dst_cap;
+            break;
+        case DS_REC_DSP_SH_W1_SC:
+            if (!stg->load_dspark || li >= (size_t)stg->DL) return false;
+            if (!is_tp_primary) return true;
+            dst_cap = (size_t)stg->sh_blk * (size_t)stg->h_blk;
+            dst_base = stg->d_sh_w1_sc[u] + li * dst_cap;
+            break;
+        case DS_REC_DSP_SH_W3_F8:
+            if (!stg->load_dspark || li >= (size_t)stg->DL) return false;
+            if (!is_tp_primary) return true;
+            dst_cap = (size_t)stg->mi_sh * h;
+            dst_base = stg->d_sh_w3_f8[u] + li * dst_cap;
+            break;
+        case DS_REC_DSP_SH_W3_SC:
+            if (!stg->load_dspark || li >= (size_t)stg->DL) return false;
+            if (!is_tp_primary) return true;
+            dst_cap = (size_t)stg->sh_blk * (size_t)stg->h_blk;
+            dst_base = stg->d_sh_w3_sc[u] + li * dst_cap;
+            break;
+        case DS_REC_DSP_SH_W2_F8:
+            if (!stg->load_dspark || li >= (size_t)stg->DL) return false;
+            if (!is_tp_primary) return true;
+            dst_cap = h * (size_t)stg->mi_sh;
+            dst_base = stg->d_sh_w2_f8[u] + li * dst_cap;
+            break;
+        case DS_REC_DSP_SH_W2_SC:
+            if (!stg->load_dspark || li >= (size_t)stg->DL) return false;
+            if (!is_tp_primary) return true;
+            dst_cap = (size_t)stg->h_blk * ((size_t)stg->mi_sh / 32u);
+            dst_base = stg->d_sh_w2_sc[u] + li * dst_cap;
+            break;
+        case DS_REC_DSP_MOE_W1_P:
+            if (!stg->load_dspark || li >= (size_t)stg->DL || hdr->loc_e >= (size_t)stg->de_slot) return false;
+            dst_cap = ms * (h / 2u);
+            dst_base = stg->d_moe_w1_p[local_di] + (li * (size_t)stg->de_slot + (size_t)hdr->loc_e) * dst_cap;
+            break;
+        case DS_REC_DSP_MOE_W1_S:
+            if (!stg->load_dspark || li >= (size_t)stg->DL || hdr->loc_e >= (size_t)stg->de_slot) return false;
+            dst_cap = ms * (h / 32u);
+            dst_base = stg->d_moe_w1_s[local_di] + (li * (size_t)stg->de_slot + (size_t)hdr->loc_e) * dst_cap;
+            break;
+        case DS_REC_DSP_MOE_W3_P:
+            if (!stg->load_dspark || li >= (size_t)stg->DL || hdr->loc_e >= (size_t)stg->de_slot) return false;
+            dst_cap = ms * (h / 2u);
+            dst_base = stg->d_moe_w3_p[local_di] + (li * (size_t)stg->de_slot + (size_t)hdr->loc_e) * dst_cap;
+            break;
+        case DS_REC_DSP_MOE_W3_S:
+            if (!stg->load_dspark || li >= (size_t)stg->DL || hdr->loc_e >= (size_t)stg->de_slot) return false;
+            dst_cap = ms * (h / 32u);
+            dst_base = stg->d_moe_w3_s[local_di] + (li * (size_t)stg->de_slot + (size_t)hdr->loc_e) * dst_cap;
+            break;
+        case DS_REC_DSP_MOE_W2_P:
+            if (!stg->load_dspark || li >= (size_t)stg->DL || hdr->loc_e >= (size_t)stg->de_slot) return false;
+            dst_cap = h * (ms / 2u);
+            dst_base = stg->d_moe_w2_p[local_di] + (li * (size_t)stg->de_slot + (size_t)hdr->loc_e) * dst_cap;
+            break;
+        case DS_REC_DSP_MOE_W2_S:
+            if (!stg->load_dspark || li >= (size_t)stg->DL || hdr->loc_e >= (size_t)stg->de_slot) return false;
+            dst_cap = h * (ms / 32u);
+            dst_base = stg->d_moe_w2_s[local_di] + (li * (size_t)stg->de_slot + (size_t)hdr->loc_e) * dst_cap;
             break;
         default:
             return false;
@@ -4512,6 +5277,225 @@ static PtStatus ds_process_dist_shard(const PtDeepseekShardMap *sh, DsStreamStag
                                                 free(col_tmp); return PT_MEMORY;
                                             }
                                         }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (stg->load_dspark && strncmp(canon, "mtp.", 4) == 0) {
+                char *endp = NULL;
+                long ml = strtol(canon + 4, &endp, 10);
+                if (endp && *endp == '.' && ml >= 0 && ml < stg->DL) {
+                    const char *rest = endp + 1;
+                    const size_t li = (size_t)ml;
+                    const size_t mix_n = (size_t)stg->mix_n, hcd = (size_t)stg->hcd;
+                    const size_t DE = (size_t)stg->DE, mr = (size_t)stg->mr;
+                    const int tp = stg->tp_ways;
+
+                    if (ml == 0 && strcmp(rest, "main_proj.weight") == 0) {
+                        DS_NEED_BYTES(h * (size_t)stg->h3);
+                        memcpy(rep->d_main_proj_f8, ptr, h * (size_t)stg->h3);
+                        rep->meta[DS_REP_META_DSP_MAIN_PW] += 1;
+                    } else if (ml == 0 && strcmp(rest, "main_proj.scale") == 0) {
+                        size_t sb = (size_t)stg->h_blk * (size_t)stg->h3_blk;
+                        DS_NEED_BYTES(sb);
+                        memcpy(rep->d_main_proj_sc, ptr, sb);
+                        rep->meta[DS_REP_META_DSP_MAIN_PS] += 1;
+                    } else if (ml == 0 && strcmp(rest, "main_norm.weight") == 0) {
+                        if (strcmp(dt_str, "F32") == 0) { DS_NEED_BYTES(h * 4u); memcpy(rep->d_main_norm_w, ptr, h * 4u); }
+                        else { DS_NEED_BYTES(h * 2u); ds_bf16_to_f32_vec(ptr, rep->d_main_norm_w, h); }
+                        rep->meta[DS_REP_META_DSP_MAIN_NORM] += 1;
+                    } else if (ml == stg->DL - 1 && strcmp(rest, "norm.weight") == 0) {
+                        if (strcmp(dt_str, "F32") == 0) { DS_NEED_BYTES(h * 4u); memcpy(rep->d_mtp_norm_w, ptr, h * 4u); }
+                        else { DS_NEED_BYTES(h * 2u); ds_bf16_to_f32_vec(ptr, rep->d_mtp_norm_w, h); }
+                        rep->meta[DS_REP_META_DSP_MTP_NORM] += 1;
+                    } else if (ml == stg->DL - 1 && strcmp(rest, "confidence_head.proj.weight") == 0) {
+                        if (strcmp(dt_str, "F32") == 0) { DS_NEED_BYTES((h + mr) * 4u); memcpy(rep->d_conf_w, ptr, (h + mr) * 4u); }
+                        else { DS_NEED_BYTES((h + mr) * 2u); ds_bf16_to_f32_vec(ptr, rep->d_conf_w, h + mr); }
+                        rep->meta[DS_REP_META_DSP_CONF] += 1;
+                    } else if (ml == stg->DL - 1 && strcmp(rest, "markov_head.embed.weight") == 0) {
+                        size_t sl_b = (size_t)stg->vl * mr * 2u;
+                        DS_NEED_BYTES((size_t)stg->num_replicas * sl_b);
+                        for (int r = 0; r < stg->num_replicas; r++) {
+                            if (!ds_emit_slice_to_rep(stg, aux, r, DS_REC_DSP_MKV_EMB, 0, 0, ptr + (size_t)r * sl_b, sl_b)) { free(col_tmp); return PT_MEMORY; }
+                        }
+                        rep->meta[DS_REP_META_DSP_MKV_EMB] += 1;
+                    } else if (ml == stg->DL - 1 && strcmp(rest, "markov_head.head.weight") == 0) {
+                        size_t sl_b = (size_t)stg->vl * mr * 2u;
+                        DS_NEED_BYTES((size_t)stg->num_replicas * sl_b);
+                        for (int r = 0; r < stg->num_replicas; r++) {
+                            if (!ds_emit_slice_to_rep(stg, aux, r, DS_REC_DSP_MKV_HEAD, 0, 0, ptr + (size_t)r * sl_b, sl_b)) { free(col_tmp); return PT_MEMORY; }
+                        }
+                        rep->meta[DS_REP_META_DSP_MKV_HEAD] += 1;
+                    } else if (strcmp(rest, "hc_attn_fn") == 0) {
+                        DS_NEED_BYTES(mix_n * hcd * 4u); memcpy(rep->d_hc_attn_fn + li * mix_n * hcd, ptr, mix_n * hcd * 4u);
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 0); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "hc_attn_scale") == 0) {
+                        DS_NEED_BYTES(3u * 4u); memcpy(rep->d_hc_attn_scale + li * 3u, ptr, 3u * 4u);
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 1); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "hc_attn_base") == 0) {
+                        DS_NEED_BYTES(mix_n * 4u); memcpy(rep->d_hc_attn_base + li * mix_n, ptr, mix_n * 4u);
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 2); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "hc_ffn_fn") == 0) {
+                        DS_NEED_BYTES(mix_n * hcd * 4u); memcpy(rep->d_hc_ffn_fn + li * mix_n * hcd, ptr, mix_n * hcd * 4u);
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 3); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "hc_ffn_scale") == 0) {
+                        DS_NEED_BYTES(3u * 4u); memcpy(rep->d_hc_ffn_scale + li * 3u, ptr, 3u * 4u);
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 4); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "hc_ffn_base") == 0) {
+                        DS_NEED_BYTES(mix_n * 4u); memcpy(rep->d_hc_ffn_base + li * mix_n, ptr, mix_n * 4u);
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 5); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "attn_norm.weight") == 0) {
+                        DS_NEED_BYTES(h * 2u); ds_bf16_to_f32_vec(ptr, rep->d_attn_norm_w + li * h, h);
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 6); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "attn.wq_a.weight") == 0) {
+                        DS_NEED_BYTES(ql * h); memcpy(rep->d_wq_a_f8 + li * ql * h, ptr, ql * h);
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 7); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "attn.wq_a.scale") == 0) {
+                        size_t sb = (size_t)stg->ql_blk * (size_t)stg->h_blk; DS_NEED_BYTES(sb); memcpy(rep->d_wq_a_sc + li * sb, ptr, sb);
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 8); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "attn.q_norm.weight") == 0) {
+                        DS_NEED_BYTES(ql * 2u); ds_bf16_to_f32_vec(ptr, rep->d_q_norm_w + li * ql, ql);
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 9); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "attn.wq_b.weight") == 0) {
+                        size_t sl_b = (size_t)stg->q_dim_loc * ql; DS_NEED_BYTES((size_t)tp * sl_b);
+                        for (int t = 0; t < tp; t++) if (!ds_emit_tp_slice_all(stg, aux, t, DS_REC_DSP_WQ_B_F8, (uint16_t)ml, ptr + (size_t)t * sl_b, sl_b)) { free(col_tmp); return PT_MEMORY; }
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 10); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "attn.wq_b.scale") == 0) {
+                        size_t sl_b = (size_t)stg->q_blk * (size_t)stg->ql_blk; DS_NEED_BYTES((size_t)tp * sl_b);
+                        for (int t = 0; t < tp; t++) if (!ds_emit_tp_slice_all(stg, aux, t, DS_REC_DSP_WQ_B_SC, (uint16_t)ml, ptr + (size_t)t * sl_b, sl_b)) { free(col_tmp); return PT_MEMORY; }
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 11); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "attn.wkv.weight") == 0) {
+                        DS_NEED_BYTES(d * h); memcpy(rep->d_wkv_f8 + li * d * h, ptr, d * h);
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 12); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "attn.wkv.scale") == 0) {
+                        size_t sb = (size_t)stg->d_blk * (size_t)stg->h_blk; DS_NEED_BYTES(sb); memcpy(rep->d_wkv_sc + li * sb, ptr, sb);
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 13); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "attn.kv_norm.weight") == 0) {
+                        DS_NEED_BYTES(d * 2u); ds_bf16_to_f32_vec(ptr, rep->d_kv_norm_w + li * d, d);
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 14); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "attn.attn_sink") == 0) {
+                        size_t sl_b = (size_t)stg->qh_loc * 4u; DS_NEED_BYTES((size_t)tp * sl_b);
+                        for (int t = 0; t < tp; t++) if (!ds_emit_tp_slice_all(stg, aux, t, DS_REC_DSP_ATTN_SINK, (uint16_t)ml, ptr + (size_t)t * sl_b, sl_b)) { free(col_tmp); return PT_MEMORY; }
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 15); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "attn.wo_a.weight") == 0) {
+                        bool is_bf = (strcmp(dt_str, "BF16") == 0);
+                        size_t sl_b = (size_t)stg->o_loc * (size_t)stg->g_dim * (is_bf ? 2u : 1u);
+                        DS_NEED_BYTES((size_t)tp * sl_b);
+                        for (int t = 0; t < tp; t++) if (!ds_emit_tp_slice_all(stg, aux, t, is_bf ? DS_REC_DSP_WO_A_BF16 : DS_REC_DSP_WO_A_F8, (uint16_t)ml, ptr + (size_t)t * sl_b, sl_b)) { free(col_tmp); return PT_MEMORY; }
+                        rep->meta[DS_REP_META_DSP_WOA_W0 + ml] += 1;
+                        if (is_bf) rep->meta[DS_REP_META_DSP_WOA_BF16_0 + ml] += 1;
+                    } else if (strcmp(rest, "attn.wo_a.scale") == 0) {
+                        size_t s_cols = (size_t)(stg->g_dim / 32), full_sr = (size_t)((tp * stg->o_loc) / 32);
+                        DS_NEED_BYTES(full_sr * s_cols);
+                        for (int t = 0; t < tp; t++) {
+                            size_t r0 = (size_t)t * (size_t)stg->o_loc, sr0 = r0 / 32u, sr1 = (r0 + (size_t)stg->o_loc - 1u) / 32u;
+                            if (!ds_emit_tp_slice_all(stg, aux, t, DS_REC_DSP_WO_A_SC, (uint16_t)ml, ptr + sr0 * s_cols, (sr1 - sr0 + 1u) * s_cols)) { free(col_tmp); return PT_MEMORY; }
+                        }
+                        rep->meta[DS_REP_META_DSP_WOA_S0 + ml] += 1;
+                    } else if (strcmp(rest, "attn.wo_b.weight") == 0) {
+                        int64_t full_c = stg->cfg->o_groups * stg->ol; size_t sl_b = h * (size_t)stg->o_loc;
+                        DS_NEED_BYTES(h * (size_t)full_c); DS_ENSURE_TMP(sl_b);
+                        for (int t = 0; t < tp; t++) {
+                            ds_copy_col_slice(ptr, col_tmp, stg->h, full_c, (int64_t)t * stg->o_loc, stg->o_loc);
+                            if (!ds_emit_tp_slice_all(stg, aux, t, DS_REC_DSP_WO_B_F8, (uint16_t)ml, col_tmp, sl_b)) { free(col_tmp); return PT_MEMORY; }
+                        }
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 17); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "attn.wo_b.scale") == 0) {
+                        int64_t full_c = (stg->cfg->o_groups * stg->ol) / 32; size_t sl_b = (size_t)stg->h_blk * (size_t)stg->ol_blk;
+                        DS_NEED_BYTES((size_t)stg->h_blk * (size_t)full_c); DS_ENSURE_TMP(sl_b);
+                        for (int t = 0; t < tp; t++) {
+                            ds_copy_col_slice(ptr, col_tmp, stg->h_blk, full_c, (int64_t)t * stg->ol_blk, stg->ol_blk);
+                            if (!ds_emit_tp_slice_all(stg, aux, t, DS_REC_DSP_WO_B_SC, (uint16_t)ml, col_tmp, sl_b)) { free(col_tmp); return PT_MEMORY; }
+                        }
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 18); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "ffn_norm.weight") == 0) {
+                        DS_NEED_BYTES(h * 2u); ds_bf16_to_f32_vec(ptr, rep->d_ffn_norm_w + li * h, h);
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 19); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "ffn.gate.weight") == 0) {
+                        DS_NEED_BYTES(DE * h * 2u); memcpy(rep->d_moe_gate_w + li * DE * h, ptr, DE * h * 2u);
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 20); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "ffn.gate.bias") == 0) {
+                        DS_NEED_BYTES(DE * 4u); memcpy(rep->d_moe_gate_b + li * DE, ptr, DE * 4u);
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 21); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "ffn.shared_experts.w1.weight") == 0) {
+                        size_t sl_b = (size_t)stg->mi_sh * h; DS_NEED_BYTES((size_t)tp * sl_b);
+                        for (int t = 0; t < tp; t++) if (!ds_emit_tp_slice_all(stg, aux, t, DS_REC_DSP_SH_W1_F8, (uint16_t)ml, ptr + (size_t)t * sl_b, sl_b)) { free(col_tmp); return PT_MEMORY; }
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 22); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "ffn.shared_experts.w1.scale") == 0) {
+                        size_t sl_b = (size_t)stg->sh_blk * (size_t)stg->h_blk; DS_NEED_BYTES((size_t)tp * sl_b);
+                        for (int t = 0; t < tp; t++) if (!ds_emit_tp_slice_all(stg, aux, t, DS_REC_DSP_SH_W1_SC, (uint16_t)ml, ptr + (size_t)t * sl_b, sl_b)) { free(col_tmp); return PT_MEMORY; }
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 23); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "ffn.shared_experts.w3.weight") == 0) {
+                        size_t sl_b = (size_t)stg->mi_sh * h; DS_NEED_BYTES((size_t)tp * sl_b);
+                        for (int t = 0; t < tp; t++) if (!ds_emit_tp_slice_all(stg, aux, t, DS_REC_DSP_SH_W3_F8, (uint16_t)ml, ptr + (size_t)t * sl_b, sl_b)) { free(col_tmp); return PT_MEMORY; }
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 24); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "ffn.shared_experts.w3.scale") == 0) {
+                        size_t sl_b = (size_t)stg->sh_blk * (size_t)stg->h_blk; DS_NEED_BYTES((size_t)tp * sl_b);
+                        for (int t = 0; t < tp; t++) if (!ds_emit_tp_slice_all(stg, aux, t, DS_REC_DSP_SH_W3_SC, (uint16_t)ml, ptr + (size_t)t * sl_b, sl_b)) { free(col_tmp); return PT_MEMORY; }
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 25); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "ffn.shared_experts.w2.weight") == 0) {
+                        int64_t full_c = stg->cfg->moe_inter; size_t sl_b = h * (size_t)stg->mi_sh;
+                        DS_NEED_BYTES(h * (size_t)full_c); DS_ENSURE_TMP(sl_b);
+                        for (int t = 0; t < tp; t++) {
+                            ds_copy_col_slice(ptr, col_tmp, stg->h, full_c, (int64_t)t * stg->mi_sh, stg->mi_sh);
+                            if (!ds_emit_tp_slice_all(stg, aux, t, DS_REC_DSP_SH_W2_F8, (uint16_t)ml, col_tmp, sl_b)) { free(col_tmp); return PT_MEMORY; }
+                        }
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 26); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strcmp(rest, "ffn.shared_experts.w2.scale") == 0) {
+                        int64_t full_c = stg->cfg->moe_inter / 32, sl_c = stg->mi_sh / 32; size_t sl_b = (size_t)stg->h_blk * (size_t)sl_c;
+                        DS_NEED_BYTES((size_t)stg->h_blk * (size_t)full_c); DS_ENSURE_TMP(sl_b);
+                        for (int t = 0; t < tp; t++) {
+                            ds_copy_col_slice(ptr, col_tmp, stg->h_blk, full_c, (int64_t)t * sl_c, sl_c);
+                            if (!ds_emit_tp_slice_all(stg, aux, t, DS_REC_DSP_SH_W2_SC, (uint16_t)ml, col_tmp, sl_b)) { free(col_tmp); return PT_MEMORY; }
+                        }
+                        rep->meta[DS_REP_META_DSP_DENSE_MASK0 + ml] += (1 << 27); rep->meta[DS_REP_META_DSP_DENSE_CNT0 + ml] += 1;
+                    } else if (strncmp(rest, "ffn.experts.", 12) == 0) {
+                        char *eend = NULL;
+                        long e = strtol(rest + 12, &eend, 10);
+                        if (eend && *eend == '.' && e >= 0 && e < stg->DE) {
+                            const char *er = eend + 1;
+                            const size_t ms = (size_t)stg->mi_slot;
+                            if (stg->ep_ways > 1) {
+                                int owner_rep = (int)(e / stg->de_slot);
+                                uint32_t loc_e = (uint32_t)(e % stg->de_slot);
+                                DsDistRecKind rk = (DsDistRecKind)0;
+                                size_t eb = 0;
+                                if (strcmp(er, "w1.weight") == 0)      { rk = DS_REC_DSP_MOE_W1_P; eb = ms * (h / 2u);  rep->meta[DS_REP_META_DSP_EXP_W1_0 + ml] += 1; }
+                                else if (strcmp(er, "w1.scale") == 0)  { rk = DS_REC_DSP_MOE_W1_S; eb = ms * (h / 32u); }
+                                else if (strcmp(er, "w3.weight") == 0) { rk = DS_REC_DSP_MOE_W3_P; eb = ms * (h / 2u);  rep->meta[DS_REP_META_DSP_EXP_W3_0 + ml] += 1; }
+                                else if (strcmp(er, "w3.scale") == 0)  { rk = DS_REC_DSP_MOE_W3_S; eb = ms * (h / 32u); }
+                                else if (strcmp(er, "w2.weight") == 0) { rk = DS_REC_DSP_MOE_W2_P; eb = h * (ms / 2u);  rep->meta[DS_REP_META_DSP_EXP_W2_0 + ml] += 1; }
+                                else if (strcmp(er, "w2.scale") == 0)  { rk = DS_REC_DSP_MOE_W2_S; eb = h * (ms / 32u); }
+                                if (rk != 0) {
+                                    DS_NEED_BYTES(eb);
+                                    if (!ds_emit_slice_to_rep(stg, aux, owner_rep, rk, (uint16_t)ml, loc_e, ptr, eb)) { free(col_tmp); return PT_MEMORY; }
+                                }
+                            } else {
+                                uint32_t loc_e = (uint32_t)e;
+                                if (strcmp(er, "w1.weight") == 0 || strcmp(er, "w3.weight") == 0) {
+                                    DsDistRecKind rk = (er[1] == '1') ? DS_REC_DSP_MOE_W1_P : DS_REC_DSP_MOE_W3_P;
+                                    size_t eb = ms * (h / 2u); DS_NEED_BYTES((size_t)tp * eb);
+                                    for (int r = 0; r < stg->num_replicas; r++) if (!ds_emit_slice_to_rep(stg, aux, r, rk, (uint16_t)ml, loc_e, ptr + (size_t)(r % tp) * eb, eb)) { free(col_tmp); return PT_MEMORY; }
+                                    if (er[1] == '1') rep->meta[DS_REP_META_DSP_EXP_W1_0 + ml] += 1;
+                                    else rep->meta[DS_REP_META_DSP_EXP_W3_0 + ml] += 1;
+                                } else if (strcmp(er, "w1.scale") == 0 || strcmp(er, "w3.scale") == 0) {
+                                    DsDistRecKind rk = (er[1] == '1') ? DS_REC_DSP_MOE_W1_S : DS_REC_DSP_MOE_W3_S;
+                                    size_t eb = ms * (h / 32u); DS_NEED_BYTES((size_t)tp * eb);
+                                    for (int r = 0; r < stg->num_replicas; r++) if (!ds_emit_slice_to_rep(stg, aux, r, rk, (uint16_t)ml, loc_e, ptr + (size_t)(r % tp) * eb, eb)) { free(col_tmp); return PT_MEMORY; }
+                                } else if (strcmp(er, "w2.weight") == 0) {
+                                    size_t eb = h * (ms / 2u); DS_NEED_BYTES(h * (size_t)(stg->cfg->moe_inter / 2)); DS_ENSURE_TMP(eb);
+                                    for (int t = 0; t < tp; t++) {
+                                        ds_copy_col_slice(ptr, col_tmp, stg->h, stg->cfg->moe_inter / 2, (int64_t)t * (stg->mi_slot / 2), stg->mi_slot / 2);
+                                        for (int r = t; r < stg->num_replicas; r += tp) if (!ds_emit_slice_to_rep(stg, aux, r, DS_REC_DSP_MOE_W2_P, (uint16_t)ml, loc_e, col_tmp, eb)) { free(col_tmp); return PT_MEMORY; }
+                                    }
+                                    rep->meta[DS_REP_META_DSP_EXP_W2_0 + ml] += 1;
+                                } else if (strcmp(er, "w2.scale") == 0) {
+                                    size_t eb = h * (ms / 32u); DS_NEED_BYTES(h * (size_t)(stg->cfg->moe_inter / 32)); DS_ENSURE_TMP(eb);
+                                    for (int t = 0; t < tp; t++) {
+                                        ds_copy_col_slice(ptr, col_tmp, stg->h, stg->cfg->moe_inter / 32, (int64_t)t * (stg->mi_slot / 32), stg->mi_slot / 32);
+                                        for (int r = t; r < stg->num_replicas; r += tp) if (!ds_emit_slice_to_rep(stg, aux, r, DS_REC_DSP_MOE_W2_S, (uint16_t)ml, loc_e, col_tmp, eb)) { free(col_tmp); return PT_MEMORY; }
                                     }
                                 }
                             }
@@ -5113,7 +6097,7 @@ static PtStatus ds_stream_load_distributed(const char *model_dir,
                             snprintf(shard_files[s_cnt], sizeof(shard_files[s_cnt]), "%s", sfile);
                             si = (int)s_cnt++;
                         }
-                        if (ds_tensor_needed_from_index(canon, stg->L, false)) {
+                        if (ds_tensor_needed_from_index(canon, stg->L, stg->DL, false, stg->load_dspark)) {
                             bool is_eng = false;
                             if (strncmp(canon, "layers.", 7) == 0) {
                                 char *ep = NULL;
@@ -5460,6 +6444,36 @@ static PtStatus ds_stream_load_distributed(const char *model_dir,
             local_err = 2;
         }
     }
+    if (local_err == 0 && stg->load_dspark) {
+        if (rep_out.meta[DS_REP_META_DSP_MAIN_PW] != 1 || rep_out.meta[DS_REP_META_DSP_MAIN_PS] != 1 ||
+            rep_out.meta[DS_REP_META_DSP_MAIN_NORM] != 1 || rep_out.meta[DS_REP_META_DSP_MTP_NORM] != 1 ||
+            rep_out.meta[DS_REP_META_DSP_CONF] != 1 || rep_out.meta[DS_REP_META_DSP_MKV_EMB] != 1 ||
+            rep_out.meta[DS_REP_META_DSP_MKV_HEAD] != 1) {
+            ds_loader_err(err_buf, err_cap, "incomplete global DSpark MTP head tensors (%d/%d/%d/%d/%d/%d/%d)",
+                          (int)rep_out.meta[DS_REP_META_DSP_MAIN_PW], (int)rep_out.meta[DS_REP_META_DSP_MAIN_PS],
+                          (int)rep_out.meta[DS_REP_META_DSP_MAIN_NORM], (int)rep_out.meta[DS_REP_META_DSP_MTP_NORM],
+                          (int)rep_out.meta[DS_REP_META_DSP_CONF], (int)rep_out.meta[DS_REP_META_DSP_MKV_EMB],
+                          (int)rep_out.meta[DS_REP_META_DSP_MKV_HEAD]);
+            local_err = 2;
+        }
+        for (int64_t ml = 0; local_err == 0 && ml < stg->DL; ml++) {
+            int32_t woa_w = rep_out.meta[DS_REP_META_DSP_WOA_W0 + ml];
+            int32_t woa_s = rep_out.meta[DS_REP_META_DSP_WOA_S0 + ml];
+            int32_t woa_bf = rep_out.meta[DS_REP_META_DSP_WOA_BF16_0 + ml];
+            bool woa_ok = (woa_w == 1) && ((woa_bf == 1 && woa_s == 0) || (woa_bf == 0 && woa_s == 1));
+            uint32_t dmask = (uint32_t)rep_out.meta[DS_REP_META_DSP_DENSE_MASK0 + ml] | (woa_ok ? (1u << 16) : 0u);
+            if (!woa_ok || rep_out.meta[DS_REP_META_DSP_DENSE_CNT0 + ml] != 27 || dmask != 0x0FFFFFFFu) {
+                ds_loader_err(err_buf, err_cap, "incomplete global DSpark dense tensors on mtp.%lld (mask=0x%08x, cnt=%d)",
+                              (long long)ml, dmask, (int)rep_out.meta[DS_REP_META_DSP_DENSE_CNT0 + ml]);
+                local_err = 2;
+            } else if (rep_out.meta[DS_REP_META_DSP_EXP_W1_0 + ml] != (int32_t)stg->DE ||
+                       rep_out.meta[DS_REP_META_DSP_EXP_W2_0 + ml] != (int32_t)stg->DE ||
+                       rep_out.meta[DS_REP_META_DSP_EXP_W3_0 + ml] != (int32_t)stg->DE) {
+                ds_loader_err(err_buf, err_cap, "incomplete global DSpark experts on mtp.%lld", (long long)ml);
+                local_err = 2;
+            }
+        }
+    }
     for (int es = 0; local_err == 0 && es < 2; es++) {
         if (cfg->engram_layers[es] >= 0 && cfg->engram_layers[es] < stg->L) {
             if (rep_out.meta[DS_REP_META_ENG_WKV0 + es] != 1 ||
@@ -5624,6 +6638,30 @@ static PtStatus ds_stream_load_distributed(const char *model_dir,
     memcpy(stg->ffn_norm_w,    rep_out.ffn_norm_w,    L * h * 4u);
     memcpy(stg->moe_gate_w,    rep_out.moe_gate_w,    L * E * h * 2u);
     memcpy(stg->moe_gate_b,    rep_out.moe_gate_b,    L * E * 4u);
+    if (stg->load_dspark) {
+        const size_t DL = (size_t)stg->DL, DE = (size_t)stg->DE;
+        memcpy(stg->d_main_proj_f8,  rep_out.d_main_proj_f8,  h * (size_t)stg->h3);
+        memcpy(stg->d_main_proj_sc,  rep_out.d_main_proj_sc,  (size_t)stg->h_blk * (size_t)stg->h3_blk);
+        memcpy(stg->d_main_norm_w,   rep_out.d_main_norm_w,   h * 4u);
+        memcpy(stg->d_mtp_norm_w,    rep_out.d_mtp_norm_w,    h * 4u);
+        memcpy(stg->d_conf_w,        rep_out.d_conf_w,        (h + (size_t)stg->mr) * 4u);
+        memcpy(stg->d_hc_attn_fn,    rep_out.d_hc_attn_fn,    DL * mix_n * hcd * 4u);
+        memcpy(stg->d_hc_attn_scale, rep_out.d_hc_attn_scale, DL * 3u * 4u);
+        memcpy(stg->d_hc_attn_base,  rep_out.d_hc_attn_base,  DL * mix_n * 4u);
+        memcpy(stg->d_hc_ffn_fn,     rep_out.d_hc_ffn_fn,     DL * mix_n * hcd * 4u);
+        memcpy(stg->d_hc_ffn_scale,  rep_out.d_hc_ffn_scale,  DL * 3u * 4u);
+        memcpy(stg->d_hc_ffn_base,   rep_out.d_hc_ffn_base,   DL * mix_n * 4u);
+        memcpy(stg->d_attn_norm_w,   rep_out.d_attn_norm_w,   DL * h * 4u);
+        memcpy(stg->d_wq_a_f8,       rep_out.d_wq_a_f8,       DL * ql * h);
+        memcpy(stg->d_wq_a_sc,       rep_out.d_wq_a_sc,       DL * (size_t)stg->ql_blk * (size_t)stg->h_blk);
+        memcpy(stg->d_q_norm_w,      rep_out.d_q_norm_w,      DL * ql * 4u);
+        memcpy(stg->d_wkv_f8,        rep_out.d_wkv_f8,        DL * d * h);
+        memcpy(stg->d_wkv_sc,        rep_out.d_wkv_sc,        DL * (size_t)stg->d_blk * (size_t)stg->h_blk);
+        memcpy(stg->d_kv_norm_w,     rep_out.d_kv_norm_w,     DL * d * 4u);
+        memcpy(stg->d_ffn_norm_w,    rep_out.d_ffn_norm_w,    DL * h * 4u);
+        memcpy(stg->d_moe_gate_w,    rep_out.d_moe_gate_w,    DL * DE * h * 2u);
+        memcpy(stg->d_moe_gate_b,    rep_out.d_moe_gate_b,    DL * DE * 4u);
+    }
 
     for (int is = 0; is < 8; is++) {
         if ((rep_out.meta[DS_REP_META_IDX_WQB_SC_MASK] & (1 << is)) == 0) {
@@ -5656,6 +6694,29 @@ static PtStatus ds_stream_load_distributed(const char *model_dir,
                     uint16_t *dp = d_row + bc * 32u;
                     for (int k = 0; k < 32; k++) {
                         dp[k] = g_f8_ue8m0_bf16[sc_hi | wp[k]];
+                    }
+                }
+            }
+        }
+    }
+    if (stg->load_dspark) {
+        for (int64_t ml = 0; ml < stg->DL; ml++) {
+            if (rep_out.meta[DS_REP_META_DSP_WOA_BF16_0 + ml]) continue;
+            const size_t o_loc = (size_t)stg->o_loc, g_dim = (size_t)stg->g_dim, s_cols = g_dim / 32u;
+            for (size_t u = 0; u < stg->n_utp; u++) {
+                size_t r0 = (size_t)stg->uniq_tp[u] * o_loc, sr0 = r0 / 32u;
+                const uint8_t *w_base = aux.d_wo_a_f8[u] + (size_t)ml * o_loc * g_dim;
+                const uint8_t *s_base = aux.d_wo_a_sc[u] + (size_t)ml * aux.woa_sc_rows_per_layer * s_cols;
+                uint16_t *dst = stg->d_wo_a_bf[u] + (size_t)ml * o_loc * g_dim;
+                for (size_t dr = 0; dr < o_loc; dr++) {
+                    const uint8_t *w_row = w_base + dr * g_dim;
+                    const uint8_t *s_row = s_base + (((r0 + dr) / 32u) - sr0) * s_cols;
+                    uint16_t *d_row = dst + dr * g_dim;
+                    for (size_t bc = 0; bc < s_cols; bc++) {
+                        uint16_t sc_hi = ((uint16_t)s_row[bc]) << 8;
+                        const uint8_t *wp = w_row + bc * 32u;
+                        uint16_t *dp = d_row + bc * 32u;
+                        for (int k = 0; k < 32; k++) dp[k] = g_f8_ue8m0_bf16[sc_hi | wp[k]];
                     }
                 }
             }
@@ -5696,6 +6757,30 @@ static PtStatus ds_stream_load_distributed(const char *model_dir,
                                            dims2, 2, lay, &out_w->slots[PT_DS41_ARG_LM_HEAD]);
         if (st == PT_OK) out_w->bytes_per_device += (size_t)stg->vl * h * 2u;
     }
+    if (st == PT_OK && stg->load_dspark) {
+        size_t slice_elems = (size_t)stg->vl * (size_t)stg->mr;
+        void *mk_f32[64] = {0};
+        for (size_t di = 0; di < stg->n_local; di++) {
+            mk_f32[di] = malloc(slice_elems * sizeof(float));
+            if (!mk_f32[di]) { st = PT_MEMORY; break; }
+            ds_bf16_to_f32_vec(aux.d_markov_emb_bf16[di], (float *)mk_f32[di], slice_elems);
+        }
+        if (st == PT_OK) {
+            int64_t dims2[2] = {stg->vl, stg->mr};
+            const PtMemoryLayout *lay = ds_opt_layout(opts->dspark_param_layouts, opts->num_dspark_param_layouts, PT_DS41_DSPARK_ARG_MARKOV_EMB);
+            st = pt_upload_sharded_with_layout(stg->n_local, (const void *const *)mk_f32, PJRT_Buffer_Type_F32, dims2, 2, lay, &out_w->dspark_slots[PT_DS41_DSPARK_ARG_MARKOV_EMB]);
+            if (st == PT_OK) out_w->bytes_per_device += slice_elems * sizeof(float);
+        }
+        for (size_t di = 0; di < stg->n_local; di++) free(mk_f32[di]);
+        if (st == PT_OK) {
+            int64_t dims2[2] = {stg->vl, stg->mr};
+            const void *mh_ptrs[64];
+            for (size_t di = 0; di < stg->n_local; di++) mh_ptrs[di] = aux.d_markov_head_bf16[di];
+            const PtMemoryLayout *lay = ds_opt_layout(opts->dspark_param_layouts, opts->num_dspark_param_layouts, PT_DS41_DSPARK_ARG_MARKOV_HEAD);
+            st = pt_upload_sharded_with_layout(stg->n_local, mh_ptrs, PJRT_Buffer_Type_BF16, dims2, 2, lay, &out_w->dspark_slots[PT_DS41_DSPARK_ARG_MARKOV_HEAD]);
+            if (st == PT_OK) out_w->bytes_per_device += slice_elems * 2u;
+        }
+    }
 
     free(rep_out.words);
     ds_dist_aux_free(&aux, stg->n_local, stg->n_utp, stg->num_replicas);
@@ -5730,7 +6815,8 @@ PtStatus pt_deepseek_tpu_stream_load(const char *model_dir,
     int reps = (ep > 1) ? ep : tp;
     if (cfg->vocab % reps != 0 || cfg->q_heads % tp != 0 || cfg->o_groups % tp != 0 ||
         cfg->index_heads % tp != 0 || cfg->hidden % tp != 0 || cfg->moe_inter % tp != 0 ||
-        (ep > 1 && (ep % tp != 0 || cfg->experts % ep != 0))) {
+        (ep > 1 && (ep % tp != 0 || cfg->experts % ep != 0)) ||
+        (opts->load_dspark && ep > 1 && (cfg->dspark_experts % ep != 0))) {
         ds_loader_err(err_buf, err_cap, "incompatible TP=%d / EP=%d sharding for DeepSeek-V4.1 dims", tp, ep);
         return PT_ARGUMENT;
     }
@@ -5793,6 +6879,13 @@ PtStatus pt_deepseek_tpu_stream_load(const char *model_dir,
     stg->ekv_out = (stg->hc + 1) * stg->h;
     stg->ekv_blk = (stg->ekv_out + 31) / 32;
     stg->ef_blk = stg->eflat / 32;
+    stg->load_dspark = opts->load_dspark;
+    stg->DL = cfg->dspark_layers > 0 ? cfg->dspark_layers : 3;
+    stg->DE = cfg->dspark_experts > 0 ? cfg->dspark_experts : 128;
+    stg->de_slot = (ep > 1) ? (stg->DE / ep) : stg->DE;
+    stg->mr = cfg->dspark_markov_rank > 0 ? cfg->dspark_markov_rank : 256;
+    stg->h3 = (cfg->dspark_targets > 0 ? cfg->dspark_targets : 3) * stg->h;
+    stg->h3_blk = stg->h3 / 32;
 
     if (!ds_alloc_stage(stg)) {
         ds_free_stage(stg);
@@ -5892,7 +6985,7 @@ PtStatus pt_deepseek_tpu_stream_load(const char *model_dir,
                             snprintf(shard_files[s_cnt], sizeof(shard_files[s_cnt]), "%s", sfile);
                             si = (int)s_cnt++;
                         }
-                        if (si >= 0 && ds_tensor_needed_from_index(canon, stg->L, skip_eng_proj)) {
+                        if (si >= 0 && ds_tensor_needed_from_index(canon, stg->L, stg->DL, skip_eng_proj, stg->load_dspark)) {
                             shard_needed[si] = true;
                         }
                         scan_ws(&sc);
@@ -5987,6 +7080,30 @@ PtStatus pt_deepseek_tpu_stream_load(const char *model_dir,
                 if (!stg->seen_eng_wkv[es] || !stg->seen_eng_sc[es] || !stg->seen_eng_q[es] || !stg->seen_eng_k[es]) {
                     ds_loader_err(err_buf, err_cap, "missing Engram projection weights for layer %lld",
                                   (long long)cfg->engram_layers[es]);
+                    st = PT_ARGUMENT;
+                }
+            }
+        }
+        if (st == PT_OK && stg->load_dspark) {
+            if (!stg->seen_d_main_proj_w || !stg->seen_d_main_proj_s || !stg->seen_d_main_norm ||
+                !stg->seen_d_mtp_norm || !stg->seen_d_conf || !stg->seen_d_markov_emb || !stg->seen_d_markov_head) {
+                ds_loader_err(err_buf, err_cap, "missing DSpark MTP head tensors (%d/%d/%d/%d/%d/%d/%d)",
+                              (int)stg->seen_d_main_proj_w, (int)stg->seen_d_main_proj_s, (int)stg->seen_d_main_norm,
+                              (int)stg->seen_d_mtp_norm, (int)stg->seen_d_conf, (int)stg->seen_d_markov_emb,
+                              (int)stg->seen_d_markov_head);
+                st = PT_ARGUMENT;
+            }
+            for (int64_t ml = 0; st == PT_OK && ml < stg->DL; ml++) {
+                if (stg->seen_d_dense[ml] != 0x0FFFFFFFu) {
+                    ds_loader_err(err_buf, err_cap, "incomplete DSpark dense tensors on mtp.%lld (mask=0x%08x)",
+                                  (long long)ml, stg->seen_d_dense[ml]);
+                    st = PT_ARGUMENT;
+                } else if ((int64_t)stg->seen_d_exp_w1[ml] != stg->DE ||
+                           (int64_t)stg->seen_d_exp_w2[ml] != stg->DE ||
+                           (int64_t)stg->seen_d_exp_w3[ml] != stg->DE) {
+                    ds_loader_err(err_buf, err_cap, "incomplete DSpark routed experts on mtp.%lld (%u/%u/%u vs %lld)",
+                                  (long long)ml, stg->seen_d_exp_w1[ml], stg->seen_d_exp_w2[ml],
+                                  stg->seen_d_exp_w3[ml], (long long)stg->DE);
                     st = PT_ARGUMENT;
                 }
             }

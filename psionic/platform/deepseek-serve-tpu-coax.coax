@@ -1,0 +1,22 @@
+// Zero-Python C-ABI bundle for psionic-deepseek-tpu-serve (40-layer DeepSeek-V4.1-Flash-1017 Cloud TPU server).
+// Combines:
+//   - tpu/deepseek-v41-graph.coax : 40-layer decode/prefill/DEP/target-verify + 3-layer DSpark StableHLO,
+//                                   beacon, shard-plan, peer-seed, http-guard, cache-security, l3-cache,
+//                                   deepseek-admit, serve-split, spec-control
+//   - serve-batch.coax            : Continuous batching live scheduler for batch-scheduler.c
+#load "../lib/tpu/deepseek-v41-graph.coax";
+#load "../lib/serve-batch.coax";
+
+#test "deepseek-serve-tpu-coax exports decode, target_verify, dspark, and continuous batch scheduler" #steps 120000000 {
+    c := TpuDs41Config.{n_layers=40, batch=1, tp_ways=4, ep_ways=4, max_comp_seq=4096, max_seq=4096, donate_kv=true, bf16_dense=true};
+    #assert tpu_ds41_config_valid(c);
+    buf: [1048576] u8;
+    r_dec := tpu_ds41_emit_decode_step_module(buf[..], c, "auto");
+    #assert r_dec.status == TpuEmitStatus.ok && r_dec.written > 4096;
+    r_ver := tpu_ds41_emit_target_verify_module(buf[..], c, 6, 1, "auto");
+    #assert r_ver.status == TpuEmitStatus.ok && r_ver.written > 4096;
+    r_dsp := tpu_ds41_emit_dspark_verify_module(buf[..], c, "auto");
+    #assert r_dsp.status == TpuEmitStatus.ok && r_dsp.written > 4096;
+    r_sd := tpu_ds41_emit_dspark_kv_seed_module(buf[..], c, 5);
+    #assert r_sd.status == TpuEmitStatus.ok && r_sd.written > 512;
+}

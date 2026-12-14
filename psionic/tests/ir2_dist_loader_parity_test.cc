@@ -696,6 +696,8 @@ struct ShmIciSwitchboard {
     /* Captured per-(replica, slot) SHA-256 digests + byte lengths from distributed workers: */
     uint64_t dist_slot_len[TEST_NUM_REPS][PT_DS41_DECODE_NUM_ARGS];
     uint8_t  dist_slot_sha[TEST_NUM_REPS][PT_DS41_DECODE_NUM_ARGS][32];
+    uint64_t dist_dspark_len[TEST_NUM_REPS][PT_DS41_DSPARK_NUM_ARGS];
+    uint8_t  dist_dspark_sha[TEST_NUM_REPS][PT_DS41_DSPARK_NUM_ARGS][32];
 
     /* Captured sharded Host Engram [6, 2, 24, 256] BF16 outputs from each of the 16 hosts: */
     uint16_t host_engram_bf16[TEST_NUM_HOSTS][6 * 2 * 24 * 256];
@@ -813,6 +815,7 @@ static int run_16host_distributed_trial(ShmIciSwitchboard *sw,
                                         const std::vector<uint32_t> &tmap,
                                         const int32_t ng_toks[24],
                                         bool bf16_dense,
+                                        bool load_dspark,
                                         bool test_engram,
                                         bool expect_fail) {
     memset(sw, 0, sizeof(*sw));
@@ -896,6 +899,7 @@ static int run_16host_distributed_trial(ShmIciSwitchboard *sw,
             lopts.replica_map = wctx.reps;
             lopts.num_replica_map = 4;
             lopts.bf16_dense = bf16_dense;
+            lopts.load_dspark = load_dspark;
             lopts.node_id = h;
             lopts.num_nodes = TEST_NUM_HOSTS;
             lopts.io_threads = 4;
@@ -932,6 +936,17 @@ static int run_16host_distributed_trial(ShmIciSwitchboard *sw,
                     if (pt_download_buffer(weights.slots[s].dev[d], dl.data(), bsz) != PT_OK) _exit(23);
                     sw->dist_slot_len[r][s] = (uint64_t)bsz;
                     pt_sha256_bytes(dl.data(), bsz, sw->dist_slot_sha[r][s]);
+                }
+                if (load_dspark) {
+                    if (!weights.has_dspark) _exit(24);
+                    for (int s = 3; s < PT_DS41_DSPARK_NUM_ARGS; s++) {
+                        size_t bsz = 0;
+                        if (pt_buffer_size_bytes(weights.dspark_slots[s].dev[d], &bsz) != PT_OK || bsz == 0) _exit(25);
+                        dl.resize(bsz);
+                        if (pt_download_buffer(weights.dspark_slots[s].dev[d], dl.data(), bsz) != PT_OK) _exit(26);
+                        sw->dist_dspark_len[r][s] = (uint64_t)bsz;
+                        pt_sha256_bytes(dl.data(), bsz, sw->dist_dspark_sha[r][s]);
+                    }
                 }
             }
             (void)pt_deepseek_tpu_weights_destroy(&weights);
@@ -1046,15 +1061,18 @@ int main(void) {
     CHECK(shm_mem != MAP_FAILED);
     ShmIciSwitchboard *sw = (ShmIciSwitchboard *)shm_mem;
 
-    /* 3. Verify 0-differing-byte parity across ALL 54 slots x 64 replicas (3,456 buffers)
-          for BOTH bf16_dense=false AND bf16_dense=true! */
-    for (int mode = 0; mode < 2; mode++) {
-        const bool bf16_dense = (mode == 1);
+    /* 3. Verify 0-differing-byte parity across ALL 54 backbone slots (+ 45 DSpark slots when load_dspark=true)
+          x 64 replicas for BOTH bf16_dense=false AND bf16_dense=true! */
+    for (int mode = 0; mode < 4; mode++) {
+        const bool bf16_dense = ((mode & 1) != 0);
+        const bool load_dspark = (mode >= 2);
         srv.bytes_served_by_file.clear();
 
         /* Compute single-host serial reference across all 64 replicas (8 passes x 8 mock devices) */
         uint64_t ref_len[TEST_NUM_REPS][PT_DS41_DECODE_NUM_ARGS] = {{0}};
         uint8_t  ref_sha[TEST_NUM_REPS][PT_DS41_DECODE_NUM_ARGS][32] = {{{0}}};
+        uint64_t ref_dlen[TEST_NUM_REPS][PT_DS41_DSPARK_NUM_ARGS] = {{0}};
+        uint8_t  ref_dsha[TEST_NUM_REPS][PT_DS41_DSPARK_NUM_ARGS][32] = {{{0}}};
         {
             PtDeviceInfo dinfo;
             CHECK(pt_open(&dinfo) == PT_OK);
@@ -1074,6 +1092,7 @@ int main(void) {
                 lopts.replica_map = rmap;
                 lopts.num_replica_map = 8;
                 lopts.bf16_dense = bf16_dense;
+                lopts.load_dspark = load_dspark;
 
                 PtDeepseekTpuWeights w;
                 char err[512] = {0};
@@ -1088,6 +1107,17 @@ int main(void) {
                         ref_len[r][s] = (uint64_t)bsz;
                         pt_sha256_bytes(dl.data(), bsz, ref_sha[r][s]);
                     }
+                    if (load_dspark) {
+                        CHECK(w.has_dspark);
+                        for (int s = 3; s < PT_DS41_DSPARK_NUM_ARGS; s++) {
+                            size_t bsz = 0;
+                            CHECK(pt_buffer_size_bytes(w.dspark_slots[s].dev[d], &bsz) == PT_OK && bsz > 0);
+                            dl.resize(bsz);
+                            CHECK(pt_download_buffer(w.dspark_slots[s].dev[d], dl.data(), bsz) == PT_OK);
+                            ref_dlen[r][s] = (uint64_t)bsz;
+                            pt_sha256_bytes(dl.data(), bsz, ref_dsha[r][s]);
+                        }
+                    }
                 }
                 CHECK(pt_deepseek_tpu_weights_destroy(&w) == PT_OK);
             }
@@ -1096,7 +1126,7 @@ int main(void) {
 
         /* Run 16 concurrent host workers over HTTP Range + multi-round ICI collectives! */
         CHECK(run_16host_distributed_trial(sw, base_url, cfg, tmap, ng_toks,
-                                           bf16_dense, mode == 0, false) == 0);
+                                           bf16_dense, load_dspark, mode == 0, false) == 0);
 
         for (int r = 0; r < TEST_NUM_REPS; r++) {
             for (int s = 3; s < PT_DS41_DECODE_NUM_ARGS; s++) {
@@ -1109,6 +1139,19 @@ int main(void) {
                 }
                 CHECK(sw->dist_slot_len[r][s] == ref_len[r][s]);
                 CHECK(memcmp(sw->dist_slot_sha[r][s], ref_sha[r][s], 32) == 0);
+            }
+            if (load_dspark) {
+                for (int s = 3; s < PT_DS41_DSPARK_NUM_ARGS; s++) {
+                    if (sw->dist_dspark_len[r][s] != ref_dlen[r][s] ||
+                        memcmp(sw->dist_dspark_sha[r][s], ref_dsha[r][s], 32) != 0) {
+                        fprintf(stderr, "DSPARK MISMATCH mode=%d replica=%d dspark_slot=%d (dist_len=%llu ref_len=%llu)\n",
+                                mode, r, s,
+                                (unsigned long long)sw->dist_dspark_len[r][s],
+                                (unsigned long long)ref_dlen[r][s]);
+                    }
+                    CHECK(sw->dist_dspark_len[r][s] == ref_dlen[r][s]);
+                    CHECK(memcmp(sw->dist_dspark_sha[r][s], ref_dsha[r][s], 32) == 0);
+                }
             }
         }
 
@@ -1140,15 +1183,24 @@ int main(void) {
                 snprintf(sname, sizeof(sname), "model-%05d-of-00048.safetensors", si);
                 CHECK(srv.bytes_served_by_file[sname] == shard_file_sizes[sname]);
             }
+        } else if (mode == 2) {
+            /* With load_dspark=true: Vision (00001) still 0 bytes; backbone + MTP (00002..00046) read ONCE each! */
+            CHECK(srv.bytes_served_by_file["model-00001-of-00048.safetensors"] == 0ULL);
+            for (int si = 2; si <= 46; si++) {
+                char sname[64];
+                snprintf(sname, sizeof(sname), "model-%05d-of-00048.safetensors", si);
+                CHECK(srv.bytes_served_by_file[sname] == shard_file_sizes[sname]);
+            }
         }
-        printf("[ir2-test] 16-host x 4-chip (64-replica) parity PASS (bf16_dense=%d, 3,456/3,456 buffers bit-exact)\n",
-               bf16_dense ? 1 : 0);
+        printf("[ir2-test] 16-host x 4-chip (64-replica) parity PASS (bf16_dense=%d, dspark=%d, %d/%d buffers bit-exact)\n",
+               bf16_dense ? 1 : 0, load_dspark ? 1 : 0,
+               load_dspark ? 6336 : 3456, load_dspark ? 6336 : 3456);
     }
 
     /* 4. Verify atomic fail-closed ICI abort across ALL 16 hosts when 1 shard is truncated! */
     srv.truncate_filename = "model-00020-of-00048.safetensors";
     srv.truncate_to_bytes = 512;
-    CHECK(run_16host_distributed_trial(sw, base_url, cfg, tmap, ng_toks, false, false, true) == 0);
+    CHECK(run_16host_distributed_trial(sw, base_url, cfg, tmap, ng_toks, false, false, false, true) == 0);
     srv.truncate_filename.clear();
     srv.truncate_to_bytes = 0;
     printf("[ir2-test] 16-host atomic fail-closed ICI abort on truncated shard PASS\n");

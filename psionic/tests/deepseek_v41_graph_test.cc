@@ -259,7 +259,7 @@ static int test_all_ds41_modules_across_tp8_and_ep64(void) {
             if (compile_and_check_exec(mlir_fp, (int)reps, 57, true, nullptr) != 0) return 1;
         }
 
-        /* 3d. 3-layer DSpark block_size = 5 verifier */
+        /* 3d. 3-layer DSpark block_size = 5 verifier + bf16_dense + kv_seed + V=6 target_verify */
         {
             coax_t_TpuEmitResult r = tpu_ds41_emit_dspark_verify_module(out_v, cfg, lay4_s);
             CHECK(r.status == COAX_TpuEmitStatus_ok);
@@ -274,6 +274,28 @@ static int test_all_ds41_modules_across_tp8_and_ep64(void) {
                 CHECK(mlir.find("tensor<3x128x288x2560xui8>") != std::string::npos);
             }
             if (compile_and_check_exec(mlir, (int)reps, 48, true, nullptr) != 0) return 1;
+
+            coax_t_TpuDs41Config d1 = cfg;
+            d1.batch = 1;
+            d1.bf16_dense = true;
+            coax_t_TpuEmitResult rd = tpu_ds41_emit_dspark_verify_module(out_v, d1, lay4_s);
+            CHECK(rd.status == COAX_TpuEmitStatus_ok);
+            std::string mlir_d((const char *)buf.data(), (size_t)rd.written);
+            CHECK(mlir_d.find("f8E4M3FN") == std::string::npos);
+            if (compile_and_check_exec(mlir_d, (int)reps, 48, true, nullptr) != 0) return 1;
+
+            coax_t_TpuEmitResult rs = tpu_ds41_emit_dspark_kv_seed_module(out_v, d1, 5);
+            CHECK(rs.status == COAX_TpuEmitStatus_ok);
+            std::string mlir_s((const char *)buf.data(), (size_t)rs.written);
+            CHECK(mlir_s.find("tf.aliasing_output = 0 : i32") != std::string::npos);
+            if (compile_and_check_exec(mlir_s, (int)reps, 10, true, nullptr) != 0) return 1;
+
+            coax_t_TpuEmitResult rv = tpu_ds41_emit_target_verify_module(out_v, d1, 6, 1, lay4_s);
+            CHECK(rv.status == COAX_TpuEmitStatus_ok);
+            std::string mlir_v((const char *)buf.data(), (size_t)rv.written);
+            CHECK(mlir_v.find("%slot_pos_k: tensor<3xi32>") != std::string::npos);
+            CHECK(mlir_v.find("tf.aliasing_output = 4 : i32") != std::string::npos);
+            if (compile_and_check_exec(mlir_v, (int)reps, 57, true, nullptr) != 0) return 1;
         }
     }
 

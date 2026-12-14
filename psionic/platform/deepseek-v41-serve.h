@@ -598,9 +598,12 @@ static inline bool ds_v41_resolve_reasoning_effort(
         return true;
     }
     if (effort->type == DSJ_STR) {
-        if (effort->sval == "low")  { out_budget = 50;  return true; }
-        if (effort->sval == "high") { out_budget = 75;  return true; }
-        if (effort->sval == "max")  { out_budget = 100; return true; }
+        if (effort->sval == "none")    { out_budget = 0;   return true; }
+        if (effort->sval == "minimal") { out_budget = 25;  return true; }
+        if (effort->sval == "low")     { out_budget = 50;  return true; }
+        if (effort->sval == "medium")  { out_budget = 60;  return true; }
+        if (effort->sval == "high")    { out_budget = 75;  return true; }
+        if (effort->sval == "max" || effort->sval == "xhigh") { out_budget = 100; return true; }
         ds_set_err(err, "Invalid reasoning effort string for deepseek_v41: " + effort->sval);
         return false;
     }
@@ -608,7 +611,7 @@ static inline bool ds_v41_resolve_reasoning_effort(
         out_budget = (int)effort->ival;
         return true;
     }
-    ds_set_err(err, "Invalid reasoning effort for deepseek_v41: expected int in [1, 100] or low/high/max");
+    ds_set_err(err, "Invalid reasoning effort for deepseek_v41: expected int in [1, 100] or none/minimal/low/medium/high/max");
     return false;
 }
 
@@ -619,7 +622,7 @@ static inline bool ds_v41_render_reasoning_effort(
     int budget = 75;
     if (!ds_v41_resolve_reasoning_effort(effort, budget, err)) return false;
     out_prefix.clear();
-    if (index == 0 && thinking_mode == "thinking") {
+    if (index == 0 && thinking_mode == "thinking" && budget > 0) {
         out_prefix = "Reasoning Effort: " + std::to_string(budget) +
                      " (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
     }
@@ -1460,12 +1463,13 @@ static inline bool ds_v41_encode_messages(
     }
 
     /* Validate reasoning_effort upfront even when messages list is empty */
-    int dummy_budget = 75;
-    if (!ds_v41_resolve_reasoning_effort(reasoning_effort, dummy_budget, err)) return false;
+    int effort_budget = 75;
+    if (!ds_v41_resolve_reasoning_effort(reasoning_effort, effort_budget, err)) return false;
+    const std::string eff_thinking_mode = (effort_budget == 0) ? std::string("chat") : thinking_mode;
 
     for (size_t i = 0; i < num_to_render; i++) {
         std::string piece;
-        if (!ds_v41_render_message(i + context_len, full_messages, thinking_mode,
+        if (!ds_v41_render_message(i + context_len, full_messages, eff_thinking_mode,
                                    effective_drop, reasoning_effort, piece, err)) {
             return false;
         }
@@ -1705,6 +1709,119 @@ static inline bool ds_v41_parse_single_invoke_body(
     out_call.has_namespace = has_ns;
     out_call.arguments = args_json;
     return true;
+}
+
+static inline size_t ds_v41_count_occurrences(const std::vector<std::string> &haystacks, const std::string &needle) {
+    if (needle.empty()) return 0;
+    size_t total = 0;
+    for (size_t i = 0; i < haystacks.size(); i++) {
+        size_t pos = 0;
+        while ((pos = haystacks[i].find(needle, pos)) != std::string::npos) {
+            total++;
+            pos += needle.size();
+            if (total > 2) return total;
+        }
+    }
+    return total;
+}
+
+/* Reconcile DSML `<｜DSML｜ parameter>` tag-boundary whitespace drift (e.g. a stray
+   leading/trailing newline or 1-space/indentation mismatch right after `string="true">`)
+   against prior user / tool_result context texts. Never mutates an already-exact match. */
+static inline bool ds_v41_reconcile_dsml_tool_call(
+    DsV41ToolCall &tc, const std::vector<std::string> &context_texts
+) {
+    if (context_texts.empty() || tc.arguments.empty()) return false;
+    DsJsonVal args;
+    if (!ds_parse_json_strict(tc.arguments, args) || args.type != DSJ_OBJ) return false;
+
+    static const char *k_search_keys[] = { "old_string", "old_str", "search", "target", "target_content" };
+    static const char *k_replace_keys[] = { "new_string", "new_str", "replacement", "replace", "replacement_content" };
+
+    bool changed = false;
+    for (size_t ki = 0; ki < sizeof(k_search_keys) / sizeof(k_search_keys[0]); ki++) {
+        DsJsonVal *sv = args.get_mut(k_search_keys[ki]);
+        if (!sv || sv->type != DSJ_STR || sv->sval.empty()) continue;
+        const std::string orig = sv->sval;
+        if (ds_v41_count_occurrences(context_texts, orig) > 0) continue;
+
+        struct Cand {
+            std::string text;
+            bool strip_lead_nl;
+            bool strip_trail_nl;
+            std::string add_lead_ws;
+            bool strip_lead_sp;
+        };
+        std::vector<Cand> cands;
+        if (!orig.empty() && orig[0] == '\n') {
+            cands.push_back({orig.substr(1), true, false, "", false});
+            if (orig.size() > 2 && orig.back() == '\n') {
+                cands.push_back({orig.substr(1, orig.size() - 2), true, true, "", false});
+            }
+        }
+        if (!orig.empty() && orig.back() == '\n') {
+            cands.push_back({orig.substr(0, orig.size() - 1), false, true, "", false});
+        }
+        if (!orig.empty() && orig[0] == ' ') {
+            cands.push_back({orig.substr(1), false, false, "", true});
+        }
+        if (!orig.empty() && orig.back() == ' ') {
+            cands.push_back({orig.substr(0, orig.size() - 1), false, false, "", false});
+        }
+        /* Try adding common leading indentation (1..8 spaces or 1 tab) when first line lost
+           indentation right after `<｜DSML｜ parameter ... string="true">`. */
+        static const char *k_indents[] = { " ", "  ", "    ", "      ", "        ", "\t" };
+        for (size_t ii = 0; ii < sizeof(k_indents) / sizeof(k_indents[0]); ii++) {
+            std::string ind = k_indents[ii];
+            cands.push_back({ind + orig, false, false, ind, false});
+            if (!orig.empty() && orig[0] == '\n') {
+                cands.push_back({ind + orig.substr(1), true, false, ind, false});
+            }
+        }
+
+        int best_idx = -1;
+        size_t best_cnt = 0;
+        for (size_t ci = 0; ci < cands.size(); ci++) {
+            if (cands[ci].text.empty()) continue;
+            size_t cnt = ds_v41_count_occurrences(context_texts, cands[ci].text);
+            if (cnt == 1) {
+                best_idx = (int)ci;
+                best_cnt = 1;
+                break;
+            }
+            if (cnt > 0 && best_idx < 0) {
+                best_idx = (int)ci;
+                best_cnt = cnt;
+            }
+        }
+        if (best_idx >= 0 && best_cnt > 0) {
+            const Cand &win = cands[(size_t)best_idx];
+            sv->sval = win.text;
+            changed = true;
+            /* Mirror symmetric DSML boundary adjustments onto paired replacement key if present. */
+            DsJsonVal *rv = args.get_mut(k_replace_keys[ki]);
+            if (rv && rv->type == DSJ_STR && !rv->sval.empty()) {
+                if (win.strip_lead_nl && !rv->sval.empty() && rv->sval[0] == '\n') {
+                    rv->sval.erase(0, 1);
+                }
+                if (win.strip_trail_nl && !rv->sval.empty() && rv->sval.back() == '\n') {
+                    rv->sval.pop_back();
+                }
+                if (!win.add_lead_ws.empty() &&
+                    rv->sval.compare(0, win.add_lead_ws.size(), win.add_lead_ws) != 0) {
+                    rv->sval = win.add_lead_ws + rv->sval;
+                }
+                if (win.strip_lead_sp && !rv->sval.empty() && rv->sval[0] == ' ') {
+                    rv->sval.erase(0, 1);
+                }
+            }
+        }
+    }
+
+    if (changed) {
+        tc.arguments = ds_to_py_json(args);
+    }
+    return changed;
 }
 
 static inline bool ds_v41_contains_forbidden_sp(const std::string &s) {
@@ -2493,19 +2610,23 @@ struct DsV41StreamState {
     bool hit_stop_seq = false;
     bool client_alive = true;
     bool stream = false;
+    bool include_usage = true;
     int client_fd = -1;
     int tool_idx = 0;
     int reasoning_chunks = 0;
+    int reasoning_tokens = 0;
     int completion_tokens = 0;
     std::string req_id;
     long created = 0;
     std::string model_name;
     std::vector<std::string> stop_seqs;
+    std::vector<std::string> tool_reconcile_ctx;
 
     void init(
         int fd, bool is_stream, const std::string &id, long ts,
         const std::string &model, bool enable_thinking,
-        const std::vector<std::string> &stops = std::vector<std::string>()
+        const std::vector<std::string> &stops = std::vector<std::string>(),
+        bool stream_include_usage = true
     ) {
         mode = enable_thinking ? MODE_THINK : MODE_CONTENT;
         utf8.pending.clear();
@@ -2520,14 +2641,17 @@ struct DsV41StreamState {
         hit_stop_seq = false;
         client_alive = true;
         stream = is_stream;
+        include_usage = stream_include_usage;
         client_fd = fd;
         tool_idx = 0;
         reasoning_chunks = 0;
+        reasoning_tokens = 0;
         completion_tokens = 0;
         req_id = id;
         created = ts;
         model_name = model;
         stop_seqs = stops;
+        tool_reconcile_ctx.clear();
     }
 
     void emit_initial_role() {
@@ -2575,6 +2699,9 @@ struct DsV41StreamState {
     }
 
     void emit_parsed_tool_call(DsV41ToolCall &tc) {
+        if (!tool_reconcile_ctx.empty()) {
+            (void)ds_v41_reconcile_dsml_tool_call(tc, tool_reconcile_ctx);
+        }
         int idx = tool_idx++;
         char tcid[128];
         snprintf(tcid, sizeof(tcid), "call_%s_%d", req_id.empty() ? "dsv41" : req_id.c_str(), idx + 1);
@@ -2825,7 +2952,12 @@ struct DsV41StreamState {
 
     bool push_chunk(const std::string &chunk) {
         completion_tokens++;
-        return push_bytes(chunk.data(), chunk.size());
+        bool was_think = (mode == MODE_THINK);
+        bool stop = push_bytes(chunk.data(), chunk.size());
+        if (was_think && chunk != DS_V41_SP_THINK_END && chunk != DS_V41_SP_THINK_START) {
+            reasoning_tokens++;
+        }
+        return stop;
     }
 
     bool on_token(int tid, const DsV41Tokenizer &tok) {
@@ -2835,8 +2967,14 @@ struct DsV41StreamState {
             return true;
         }
         completion_tokens++;
+        bool was_think = (mode == MODE_THINK);
         const std::string &piece = tok.decode_piece(tid);
-        return push_bytes(piece.data(), piece.size());
+        bool stop = push_bytes(piece.data(), piece.size());
+        if (was_think && tid != DS_V41_TOK_END_THINK && tid != DS_V41_TOK_THINK &&
+            piece != DS_V41_SP_THINK_END && piece != DS_V41_SP_THINK_START) {
+            reasoning_tokens++;
+        }
+        return stop;
     }
 
     /* Flush any trailing held-back non-tag content (e.g. trailing `\n\n` at EOF without DSML)
@@ -2885,21 +3023,23 @@ struct DsV41StreamState {
             fin += "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"";
             fin += fin_reason;
             fin += "\"}]}\n\n";
-            char ubuf[768];
-            snprintf(ubuf, sizeof(ubuf),
-                     "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
-                     "\"choices\":[],"
-                     "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
-                     "\"prompt_tokens_details\":{\"cached_tokens\":%d},"
-                     "\"completion_tokens_details\":{\"reasoning_tokens\":%d}},"
-                     "\"psionic_metrics\":{\"ttft_ms\":%.2f,\"prefill_ms\":%.2f,\"decode_ms\":%.2f,"
-                     "\"decode_tok_s\":%.2f,\"avg_accept\":%.2f}}\n\n"
-                     "data: [DONE]\n\n",
-                     req_id.c_str(), created, model_name.c_str(),
-                     prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
-                     cached_tokens, reasoning_chunks,
-                     ttft_ms, ttft_ms, decode_ms, decode_tok_s, avg_accept);
-            fin += ubuf;
+            if (include_usage) {
+                char ubuf[768];
+                snprintf(ubuf, sizeof(ubuf),
+                         "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
+                         "\"choices\":[],"
+                         "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
+                         "\"prompt_tokens_details\":{\"cached_tokens\":%d},"
+                         "\"completion_tokens_details\":{\"reasoning_tokens\":%d}},"
+                         "\"psionic_metrics\":{\"ttft_ms\":%.2f,\"prefill_ms\":%.2f,\"decode_ms\":%.2f,"
+                         "\"decode_tok_s\":%.2f,\"avg_accept\":%.2f}}\n\n",
+                         req_id.c_str(), created, model_name.c_str(),
+                         prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
+                         cached_tokens, reasoning_tokens,
+                         ttft_ms, ttft_ms, decode_ms, decode_tok_s, avg_accept);
+                fin += ubuf;
+            }
+            fin += "data: [DONE]\n\n";
             DsV41SseEvent rec;
             rec.kind = "done";
             rec.raw_sse = fin;
@@ -2956,7 +3096,7 @@ struct DsV41StreamState {
                  "\"psionic_metrics\":{\"ttft_ms\":%.2f,\"prefill_ms\":%.2f,\"decode_ms\":%.2f,"
                  "\"decode_tok_s\":%.2f,\"avg_accept\":%.2f}}",
                  prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
-                 cached_tokens, reasoning_chunks,
+                 cached_tokens, reasoning_tokens,
                  ttft_ms, ttft_ms, decode_ms, decode_tok_s, avg_accept);
         out += ubuf;
         return out;
