@@ -23,6 +23,7 @@
    of memory. */
 #include "inkling-engine.h"
 #include "inkling-workspace.h"
+#include "inkling-dflash.h"
 #include "inkling-gguf.h"
 #include "inkling-safetensors.h"
 #include "cuda-host.h"
@@ -399,10 +400,12 @@ typedef struct {
     uint32_t dspark_anc;
     uint32_t dspark_pos;
     uint32_t dspark_abs_pos;
-    uint32_t dspark_toks[8];
-    float    dspark_probs[8];
-    uint32_t dspark_tree_toks[24];
-    float    dspark_tree_probs[24];
+    uint32_t dspark_toks[16];
+    float    dspark_probs[16];
+    uint32_t dspark_tree_toks[48];
+    float    dspark_tree_probs[48];
+    uint32_t dflash_meta[24];
+    uint8_t  dflash_out_pkt[1024];
     uint32_t tree_desc_u32[64];
     uint32_t tree_path_u32[32];
     uint8_t  embd_stage[32 * 2304 * 4];
@@ -423,23 +426,29 @@ typedef struct {
 
 typedef struct {
     int ready;
+    int is_dflash;
+    int df_nlayers, df_inter, df_block_size, df_swa_cap, df_full_cap, df_has_ref, df_has_tap_mix, df_mxfp8;
+    int32_t df_tap_slots[5];
     int kv_fp8;
-    float fuse_alpha[4][4];
+    float fuse_alpha[6][4];
     PcBuffer small_buf, weights_buf, scratch_buf;
     PcBuffer mask_embed, norm_w, mh_dflare_norm, mh_rnn_bias, rnn_w_step, inv_freq;
     PcBuffer rnn_ctx_q, rnn_ctx_d, mw1_q, mw1_d, fold_q, fold_d, fold_b;
-    CudaDsparkLayer layers[3];
+    PcBuffer fc_q, fc_d, kvctx_q, kvctx_d, hidden_norm, kn_ctx_all;
+    PcBuffer kv_k_all, kv_v_all, taps_cat_f32, taps_cat_bf16, act_mx, act_sc;
+    PcBuffer clamp_embs, dev_meta, prev_cb_bf16, fold_w_bf16, lm_swz_q, lm_swz_d;
+    CudaDsparkLayer layers[5];
     PcBuffer taps, last_taps, ctx_bf16, ctx_k_f32, ctx_v_f32;
     PcBuffer anchor_emb, f_rnn_bf16, res, x_bf16, qkv_f32, attn_bf16, tmp_f32;
     PcBuffer q_rot, k_rot, v_blk, attn_sk_o, attn_sk_ms;
     PcBuffer gu_f32, mlp_bf16, markov_in_bf16, rnn_ctx;
     PcBuffer rnn_state, rnn_state2, rnn_latent, base_logits;
     PcBuffer s1_m, s1_i, s1_s, draft_toks, draft_probs, tree_toks, tree_probs, dev_pos;
-    int32_t  last_tree_toks[24];
-    float    last_tree_probs[24];
+    int32_t  last_tree_toks[48];
+    float    last_tree_probs[48];
     int      has_tree_cands;
     uint32_t pos_host;
-    PcGraph  draft_graph[8];
+    PcGraph  draft_graph[16];
     PcGraph  absorb_graph[33][33];
     int pos, pending_pos0, pending_nb, pending_got;
     int skip_countdown, skip_mult, req_rounds, req_disabled;
@@ -560,6 +569,26 @@ struct InkSession {
     PcKernel k_tc_dspark_markov_step;
     PcKernel k_tc_dspark_fold_topk3_s1;
     PcKernel k_tc_dspark_logits_topk3_s2;
+    PcKernel k_tc_dflash_taps_unit_norm;
+    PcKernel k_tc_dflash_rmsn_act;
+    PcKernel k_tc_dflash_mix4_rmsn_act;
+    PcKernel k_tc_dflash_kv_absorb_nl;
+    PcKernel k_tc_dflash_block_prep_nb16;
+    PcKernel k_tc_dflash_qkv_rope_nb16;
+    PcKernel k_tc_dflash_attn_sk_nb16;
+    PcKernel k_tc_dflash_attn_reduce_nb16;
+    PcKernel k_tc_dflash_silu_act_nb16;
+    PcKernel k_tc_dflash_add_res;
+    PcKernel k_tc_dflash_refiner_ctx_prep;
+    PcKernel k_tc_dflash_topk_s1;
+    PcKernel k_tc_dflash_refiner_chain;
+    PcKernel k_tc_dflash_gru_step;
+    PcKernel k_tc_dflash_logits_s2;
+    PcKernel k_tc120_bf16_to_mxfp8_swz16;
+    PcKernel k_tc_f32t_to_bf16_row;
+    uint64_t dflash_rounds;
+    uint64_t dflash_drafted;
+    uint64_t dflash_accepted;
     int dp4a_q8_ready;
     int mxfp8_attn_swz;
     int nvfp4_moe_swz;
@@ -4300,6 +4329,23 @@ static void ink_cuda_pin_l2_persisting_window(InkSession *s, const PcDeviceInfo 
     }
 }
 
+static void ink_cuda_set_stream_l2_window(InkSession *s, PcBuffer base, size_t win_bytes, int miss_prop) {
+    if (!s || !s->stream || !base || win_bytes == 0 || s->l2_persist_limit_bytes == 0) return;
+    void *set_attr_sym = ps_cuda_resolve_driver_sym("cuStreamSetAttribute");
+    if (!set_attr_sym) set_attr_sym = ps_cuda_resolve_driver_sym("cuStreamSetAttribute_v2");
+    if (!set_attr_sym) return;
+    PsCuStreamSetAttributeFn fn_attr = NULL;
+    memcpy(&fn_attr, &set_attr_sym, sizeof fn_attr);
+    PsCudaStreamAttrValue val;
+    memset(&val, 0, sizeof val);
+    val.access_policy_window.base_ptr  = (void *)(uintptr_t)base;
+    val.access_policy_window.num_bytes = win_bytes;
+    val.access_policy_window.hit_ratio = 1.0f;
+    val.access_policy_window.hit_prop  = INK_CU_ACCESS_PROPERTY_PERSISTING;
+    val.access_policy_window.miss_prop = miss_prop;
+    (void)fn_attr(s->stream, PS_CUDA_CU_STREAM_ATTR_ACCESS_POLICY_WINDOW, &val);
+}
+
 static int is_loop_ctrl_tensor(const InkLayerTensors *L, const InkTensor *t) {
     for (int c = 0; c < 4; c++) {
         if (t == &L->loop_ctrl_down[c] || t == &L->loop_ctrl_gain[c] || t == &L->loop_ctrl_forget[c]) return 1;
@@ -4452,10 +4498,75 @@ static int dspark_upload_iq4_row(InkSession *s, FILE *f, MtpSpan sp, uint8_t *hb
     return 0;
 }
 
+static char g_ink_default_dflash_path[1024] = "";
+
+void ink_set_default_dflash_path(const char *dflash_path) {
+    if (!dflash_path) { g_ink_default_dflash_path[0] = '\0'; return; }
+    snprintf(g_ink_default_dflash_path, sizeof g_ink_default_dflash_path, "%s", dflash_path);
+}
+
+static int dflash_upload_weight(InkSession *s, FILE *f, InkDFlashSpan sp, uint8_t *hbuf, size_t hbuf_bytes,
+                                PcBuffer dst_q, PcBuffer dst_d, int64_t total_rows, int64_t row0_base,
+                                int64_t n_rows, int64_t cols) {
+    if (!s->dspark.df_mxfp8) {
+        MtpSpan msp = { .off = sp.off, .bytes = sp.bytes };
+        return dspark_upload_iq4_relayout(s, f, msp, hbuf, hbuf_bytes, dst_q, dst_d, total_rows, row0_base, n_rows, cols);
+    }
+    size_t row_bytes = (size_t)cols * 2;
+    size_t cap_bytes = hbuf_bytes < s->stage_bytes ? hbuf_bytes : s->stage_bytes;
+    int64_t piece = (int64_t)(cap_bytes / row_bytes);
+    piece = (piece >= n_rows) ? n_rows : ((piece / 16) * 16);
+    if (piece <= 0 || ink_df_seek(f, sp.off) != 0) return 1;
+    int64_t n_k128 = cols >> 7;
+    int64_t tot_r16 = (total_rows + 15) >> 4;
+    for (int64_t r = 0; r < n_rows; r += piece) {
+        int64_t n = (n_rows - r < piece) ? (n_rows - r) : piece;
+        size_t nb = (size_t)n * row_bytes;
+        if (fread(hbuf, 1, nb, f) != nb || pc_upload(s->stage, hbuf, nb, s->stream) != PC_OK) return 1;
+        int64_t items = ((n + 15) >> 4) * n_k128;
+        PcArg ma[6] = {
+            a_int(n), a_int(row0_base + r), a_int(cols),
+            a_u16v(s->stage, 0, n * cols),
+            a_u32v(dst_q, 0, tot_r16 * n_k128 * 512),
+            a_u32v(dst_d, 0, tot_r16 * n_k128 * 16),
+        };
+        if (pc_launch_groups(s->k_tc120_bf16_to_mxfp8_swz16, items, 128, ma, 6, s->stream) != PC_OK ||
+            pc_sync_stream(s->stream) != PC_OK) return 1;
+    }
+    return 0;
+}
+
+static int dflash_mm(InkSession *s, PcBuffer wq, PcBuffer wd, int64_t rows, int64_t cols, int64_t np,
+                     PcBuffer xb_buf, PcBuffer x_mx, PcBuffer x_sc, PcBuffer out_buf, int add_res) {
+    if (s->dspark.df_mxfp8) {
+        int64_t rtiles16 = (rows + 15) >> 4, n_k128 = cols >> 7, t_tiles = (np + 15) >> 4;
+        PcArg ga[10] = {
+            a_int(rows), a_int(cols), a_int(np), a_int(1), a_int(add_res ? 1 : 0),
+            a_u32v(wq, 0, rtiles16 * n_k128 * 512),
+            a_u32v(wd, 0, rtiles16 * n_k128 * 16),
+            a_u32v(x_mx, 0, np * (cols >> 2)),
+            a_u32v(x_sc, 0, np * n_k128),
+            a_f32v(out_buf, 0, np * rows),
+        };
+        PcStatus st = s->use_sm120_pdl
+            ? ps_cuda_launch_groups_pdl(s->k_tc120_mxfp8_gemm_swz_16_sk, t_tiles * rtiles16, 32, ga, 10, s->stream, 1)
+            : pc_launch_groups(s->k_tc120_mxfp8_gemm_swz_16_sk, t_tiles * rtiles16, 32, ga, 10, s->stream);
+        return (st == PC_OK) ? 0 : 1;
+    }
+    PcBuffer dst = add_res ? s->dspark.tmp_f32 : out_buf;
+    if (dspark_iq4_mm(s, wq, wd, rows, cols, np, xb_buf, 0, dst, 0) != 0) return 1;
+    if (add_res) {
+        int64_t tot = np * rows, grp = (tot + 255) / 256;
+        PcArg aa[2] = { a_f32v(dst, 0, tot), a_f32v(out_buf, 0, tot) };
+        if (pc_launch_groups(s->k_tc_dflash_add_res, grp, 256, aa, 2, s->stream) != PC_OK) return 1;
+    }
+    return 0;
+}
+
 static void ink_dspark_close(InkSession *s) {
     if (!s) return;
     CudaDspark *d = &s->dspark;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 16; i++) {
         if (d->draft_graph[i]) { pc_graph_free(d->draft_graph[i]); d->draft_graph[i] = NULL; }
     }
     for (int i = 0; i < 33; i++) {
@@ -4463,19 +4574,474 @@ static void ink_dspark_close(InkSession *s) {
             if (d->absorb_graph[i][j]) { pc_graph_free(d->absorb_graph[i][j]); d->absorb_graph[i][j] = NULL; }
         }
     }
-    for (int i = 0; i < 3; i++) {
-        free_buf(&d->layers[i].kv_k);
-        free_buf(&d->layers[i].kv_v);
+    if (!d->is_dflash) {
+        for (int i = 0; i < 5; i++) {
+            free_buf(&d->layers[i].kv_k);
+            free_buf(&d->layers[i].kv_v);
+        }
+    } else {
+        for (int i = 0; i < 5; i++) { d->layers[i].kv_k = 0; d->layers[i].kv_v = 0; }
     }
+    free_buf(&d->kv_k_all);
+    free_buf(&d->kv_v_all);
+    free_buf(&d->prev_cb_bf16);
+    free_buf(&d->fold_w_bf16);
+    free_buf(&d->lm_swz_q);
+    free_buf(&d->lm_swz_d);
     free_buf(&d->small_buf);
     free_buf(&d->weights_buf);
     free_buf(&d->scratch_buf);
     d->ready = 0;
+    d->is_dflash = 0;
+}
+
+static void df_wt_plan(int64_t rows, int64_t cols, int is_mx, size_t *w_sz, size_t *off_q, size_t *off_d) {
+    size_t qb = is_mx ? ((size_t)((rows + 15) >> 4) * (size_t)(cols >> 7) * 2048u)
+                      : ((size_t)rows * (size_t)(cols / 32) * 16u);
+    size_t db = is_mx ? ((size_t)((rows + 15) >> 4) * (size_t)(cols >> 7) * 64u)
+                      : ((size_t)rows * (size_t)(cols / 32) * 2u);
+    *off_q = *w_sz; *w_sz += (qb + 255u) & ~(size_t)255u;
+    *off_d = *w_sz; *w_sz += (db + 255u) & ~(size_t)255u;
+}
+
+static int ink_dflash_open_into(InkSession *s, const char *df_path) {
+    CudaDspark *d = &s->dspark;
+    const InkHParams *hp = &s->gguf.hp;
+    if (!s->can_verify_nb || !s->k_tc_dflash_taps_unit_norm || !s->k_tc_dflash_rmsn_act ||
+        !s->k_tc_dflash_kv_absorb_nl || !s->k_tc_dflash_block_prep_nb16 ||
+        !s->k_tc_dflash_qkv_rope_nb16 || !s->k_tc_dflash_attn_sk_nb16 ||
+        !s->k_tc_dflash_attn_reduce_nb16 || !s->k_tc_dflash_silu_act_nb16 ||
+        !s->k_tc_dflash_topk_s1 || !s->k_tc_dflash_refiner_chain) return 1;
+
+    FILE *f = fopen(df_path, "rb");
+    if (!f) return 1;
+    InkDFlashParsed P;
+    if (ink_dflash_parse_safetensors(f, &P) != 0) { fclose(f); return 1; }
+    int total_exec_slots = (int)(hp->loop_start + hp->loop_count * (hp->loop_end - hp->loop_start) + (hp->n_phys - hp->loop_end));
+    coax_t_InklingDFlashConfig acfg = {
+        .hidden_size = P.hidden_size, .num_layers = P.num_layers, .intermediate_size = P.intermediate_size,
+        .num_q_heads = P.num_q_heads, .num_kv_heads = P.num_kv_heads, .head_dim = P.head_dim,
+        .block_size = P.block_size, .sliding_window = P.sliding_window,
+        .rms_norm_eps = P.rms_norm_eps, .rope_theta = P.rope_theta,
+    };
+    for (int i = 0; i < 5; i++) acfg.target_tap_slots.e[i] = P.target_tap_slots[i];
+    if (inkling_dflash_admit_config(acfg, hp->n_embd, total_exec_slots) != COAX_InklingLoopStatus_ok) {
+        fclose(f); return 1;
+    }
+
+    int64_t d_dim = P.hidden_size, nl = P.num_layers, inter = P.intermediate_size;
+    int64_t nv = hp->n_vocab_unpadded > 0 ? hp->n_vocab_unpadded : hp->n_vocab;
+    int64_t pb = s->batch;
+    int is_mx = (s->sm120_tc_ready && s->k_tc120_bf16_to_mxfp8_swz16 && s->k_tc120_mxfp8_gemm_swz_16_sk &&
+                 s->k_sm120_mxfp8_quant && getenv("INK_DFLASH_IQ4") == NULL) ? 1 : 0;
+    d->df_mxfp8 = is_mx;
+    d->df_nlayers = (int)nl;
+    d->df_inter = (int)inter;
+    d->df_block_size = P.block_size;
+    d->df_swa_cap = (P.sliding_window + (int)pb < s->max_ctx) ? (P.sliding_window + (int)pb) : s->max_ctx;
+    d->df_full_cap = s->max_ctx;
+    d->df_has_ref = P.has_refiner;
+    d->df_has_tap_mix = P.has_tap_mix;
+    d->kv_fp8 = 0;
+    for (int i = 0; i < 5; i++) d->df_tap_slots[i] = P.target_tap_slots[i];
+
+#define ALIGN256(x) (((x) + 255u) & ~(size_t)255u)
+    size_t small_sz = 0;
+    size_t off_mask = small_sz; small_sz += ALIGN256(16 * (size_t)d_dim * 2);
+    size_t off_hnorm = small_sz; small_sz += ALIGN256((size_t)d_dim * 2);
+    size_t off_norm = small_sz; small_sz += ALIGN256((size_t)d_dim * 2);
+    size_t off_knctx = small_sz; small_sz += ALIGN256((size_t)nl * 128 * 2);
+    size_t off_ifrq = small_sz; small_sz += ALIGN256(64 * 4);
+    size_t off_mhdn = small_sz; small_sz += ALIGN256((size_t)d_dim * 2);
+    size_t off_mhrb = small_sz; small_sz += ALIGN256(768 * 2);
+    size_t off_rwst = small_sz; small_sz += ALIGN256(768 * 512 * 2);
+    size_t off_foldb = small_sz; small_sz += ALIGN256((size_t)nv * 4);
+    size_t off_dln[5], off_iln[5], off_pln[5], off_qn[5], off_kn[5];
+    for (int i = 0; i < nl; i++) {
+        off_dln[i] = small_sz; small_sz += ALIGN256((size_t)d_dim * 2);
+        off_iln[i] = small_sz; small_sz += ALIGN256((size_t)d_dim * 2);
+        off_pln[i] = small_sz; small_sz += ALIGN256((size_t)d_dim * 2);
+        off_qn[i]  = small_sz; small_sz += ALIGN256(128 * 2);
+        off_kn[i]  = small_sz; small_sz += ALIGN256(128 * 2);
+    }
+
+    size_t w_sz = 0, off_fcq, off_fcd, off_kvq = 0, off_kvd = 0, off_rcq = 0, off_rcd = 0;
+    size_t off_fwq = 0, off_fwd = 0;
+    size_t off_kcq[5] = {0}, off_kcd[5] = {0}, off_lq[5][4], off_ld[5][4];
+    df_wt_plan(d_dim, 5 * d_dim, is_mx, &w_sz, &off_fcq, &off_fcd);
+    if (P.has_tap_mix) {
+        for (int i = 0; i < nl; i++) df_wt_plan(2048, d_dim, is_mx, &w_sz, &off_kcq[i], &off_kcd[i]);
+    } else {
+        df_wt_plan(nl * 2048, d_dim, is_mx, &w_sz, &off_kvq, &off_kvd);
+    }
+    for (int i = 0; i < nl; i++) {
+        df_wt_plan(5120, d_dim, is_mx, &w_sz, &off_lq[i][0], &off_ld[i][0]);
+        df_wt_plan(d_dim, 3072, is_mx, &w_sz, &off_lq[i][1], &off_ld[i][1]);
+        df_wt_plan(2 * inter, d_dim, is_mx, &w_sz, &off_lq[i][2], &off_ld[i][2]);
+        df_wt_plan(d_dim, inter, is_mx, &w_sz, &off_lq[i][3], &off_ld[i][3]);
+    }
+    if (P.has_refiner) {
+        df_wt_plan(768, 2 * d_dim, is_mx, &w_sz, &off_rcq, &off_rcd);
+        off_fwq = w_sz; w_sz += ALIGN256((size_t)nv * 8 * 16);
+        off_fwd = w_sz; w_sz += ALIGN256((size_t)nv * 8 * 2);
+    }
+
+    int64_t max_act_cols = (5 * d_dim > 2 * inter) ? (5 * d_dim) : (2 * inter);
+    if (max_act_cols < 5120) max_act_cols = 5120;
+    int64_t max_np = (pb > 16) ? pb : 16;
+    size_t sc_sz = 0;
+    size_t off_taps  = sc_sz; sc_sz += ALIGN256(5 * (size_t)pb * (size_t)d_dim * 4);
+    size_t off_ltap  = sc_sz; sc_sz += ALIGN256(5 * (size_t)d_dim * 4);
+    size_t off_tcatf = sc_sz; sc_sz += ALIGN256((size_t)pb * 5 * (size_t)d_dim * 4);
+    size_t off_tcatb = sc_sz; sc_sz += ALIGN256((size_t)pb * 5 * (size_t)d_dim * 2);
+    size_t off_actmx = sc_sz; sc_sz += ALIGN256((size_t)max_np * (size_t)(max_act_cols / 4) * 4);
+    size_t off_actsc = sc_sz; sc_sz += ALIGN256((size_t)max_np * (size_t)(max_act_cols / 128) * 4);
+    size_t off_hraw  = sc_sz; sc_sz += ALIGN256((size_t)pb * (size_t)d_dim * 4);
+    size_t off_ctxb  = sc_sz; sc_sz += ALIGN256((size_t)pb * (size_t)d_dim * 2);
+    size_t off_kvraw = sc_sz; sc_sz += ALIGN256((size_t)pb * (size_t)nl * 2048 * 4);
+    size_t off_cemb  = sc_sz; sc_sz += ALIGN256(16 * (size_t)d_dim * 4);
+    size_t off_frnn  = sc_sz; sc_sz += ALIGN256((size_t)d_dim * 2);
+    size_t off_res   = sc_sz; sc_sz += ALIGN256(16 * (size_t)d_dim * 4);
+    size_t off_xb    = sc_sz; sc_sz += ALIGN256(16 * (size_t)d_dim * 2);
+    size_t off_qkv   = sc_sz; sc_sz += ALIGN256(16 * 5120 * 4);
+    size_t off_attb  = sc_sz; sc_sz += ALIGN256(16 * 3072 * 2);
+    size_t off_tmp   = sc_sz; sc_sz += ALIGN256(16 * (size_t)d_dim * 4);
+    size_t off_gu    = sc_sz; sc_sz += ALIGN256(16 * 2 * (size_t)inter * 4);
+    size_t off_mlpb  = sc_sz; sc_sz += ALIGN256(16 * (size_t)inter * 2);
+    size_t off_mkin  = sc_sz; sc_sz += ALIGN256(15 * 2 * (size_t)d_dim * 2);
+    size_t off_rctx  = sc_sz; sc_sz += ALIGN256(15 * 768 * 4);
+    size_t off_qrot  = sc_sz; sc_sz += ALIGN256(16 * 3072 * 4);
+    size_t off_krot  = sc_sz; sc_sz += ALIGN256(16 * 1024 * 4);
+    size_t off_vblk  = sc_sz; sc_sz += ALIGN256(16 * 1024 * 4);
+    size_t off_asko  = sc_sz; sc_sz += ALIGN256(16 * 24 * 8 * 128 * 4);
+    size_t off_askm  = sc_sz; sc_sz += ALIGN256(16 * 24 * 8 * 2 * 4);
+    size_t off_s1m   = sc_sz; sc_sz += ALIGN256(16 * 64 * 16 * 4);
+    size_t off_s1i   = sc_sz; sc_sz += ALIGN256(16 * 64 * 16 * 4);
+    size_t off_s1s   = sc_sz; sc_sz += ALIGN256(16 * 64 * 2 * 4);
+    size_t off_rst1  = sc_sz; sc_sz += ALIGN256(256 * 4);
+    size_t off_rst2  = sc_sz; sc_sz += ALIGN256(256 * 4);
+    size_t off_rlat  = sc_sz; sc_sz += ALIGN256(256 * 4);
+    size_t off_dtok  = sc_sz; sc_sz += ALIGN256(16 * 4);
+    size_t off_dprb  = sc_sz; sc_sz += ALIGN256(16 * 4);
+    size_t off_ttok  = sc_sz; sc_sz += ALIGN256(48 * 4);
+    size_t off_tprb  = sc_sz; sc_sz += ALIGN256(48 * 4);
+    size_t off_meta  = sc_sz; sc_sz += ALIGN256(256);
+#undef ALIGN256
+
+    size_t tot_kv_slots = (size_t)(nl - 1) * (size_t)d->df_swa_cap + (size_t)d->df_full_cap;
+    size_t kv_each_b = tot_kv_slots * 1024 * 2;
+    size_t ref_extra_b = P.has_refiner ? ((size_t)nv * 256 * 4) : 0;
+    size_t total_need = small_sz + w_sz + sc_sz + 2 * kv_each_b + ref_extra_b;
+    size_t free_now = 0, total_now = 0;
+    if (pc_memory(&free_now, &total_now) != PC_OK) { fclose(f); return 1; }
+    size_t stage_reclaim = (!s->streaming && s->stage) ? s->stage_bytes : 0;
+    if (free_now + stage_reclaim < total_need + ((size_t)16 << 20)) {
+        fclose(f); return 1;
+    }
+
+    d->is_dflash = 1;
+    if (s->stage_bytes < ((size_t)24 << 20)) {
+        free_buf(&s->stage);
+        s->stage_bytes = 0;
+        if (alloc_zero(s, &s->stage, (size_t)24 << 20) != 0) {
+            s->error[0] = '\0'; ink_dspark_close(s); fclose(f); return 1;
+        }
+        s->stage_bytes = (size_t)24 << 20;
+    }
+    if (alloc_zero(s, &d->small_buf, small_sz) ||
+        alloc_zero(s, &d->weights_buf, w_sz) ||
+        alloc_zero(s, &d->scratch_buf, sc_sz) ||
+        (P.has_refiner && (alloc_zero(s, &d->prev_cb_bf16, (size_t)nv * 256 * 2) ||
+                           alloc_zero(s, &d->fold_w_bf16, (size_t)nv * 256 * 2)))) {
+        s->error[0] = '\0'; ink_dspark_close(s); fclose(f); return 1;
+    }
+
+    d->mask_embed   = d->small_buf + off_mask;
+    d->hidden_norm  = d->small_buf + off_hnorm;
+    d->norm_w       = d->small_buf + off_norm;
+    d->kn_ctx_all   = d->small_buf + off_knctx;
+    d->inv_freq     = d->small_buf + off_ifrq;
+    d->mh_dflare_norm = d->small_buf + off_mhdn;
+    d->mh_rnn_bias  = d->small_buf + off_mhrb;
+    d->rnn_w_step   = d->small_buf + off_rwst;
+    d->fold_b       = d->small_buf + off_foldb;
+    d->fc_q = d->weights_buf + off_fcq; d->fc_d = d->weights_buf + off_fcd;
+    d->kvctx_q = d->weights_buf + off_kvq; d->kvctx_d = d->weights_buf + off_kvd;
+    d->rnn_ctx_q = d->weights_buf + off_rcq; d->rnn_ctx_d = d->weights_buf + off_rcd;
+    d->fold_q = d->weights_buf + off_fwq; d->fold_d = d->weights_buf + off_fwd;
+    for (int i = 0; i < nl; i++) {
+        d->layers[i].dflare_norm  = d->small_buf + off_dln[i];
+        d->layers[i].input_ln     = d->small_buf + off_iln[i];
+        d->layers[i].post_attn_ln = d->small_buf + off_pln[i];
+        d->layers[i].q_norm       = d->small_buf + off_qn[i];
+        d->layers[i].k_norm       = d->small_buf + off_kn[i];
+        d->layers[i].kctx_q = d->weights_buf + off_kcq[i]; d->layers[i].kctx_d = d->weights_buf + off_kcd[i];
+        d->layers[i].qkv_q = d->weights_buf + off_lq[i][0]; d->layers[i].qkv_d = d->weights_buf + off_ld[i][0];
+        d->layers[i].o_q   = d->weights_buf + off_lq[i][1]; d->layers[i].o_d   = d->weights_buf + off_ld[i][1];
+        d->layers[i].gu_q  = d->weights_buf + off_lq[i][2]; d->layers[i].gu_d  = d->weights_buf + off_ld[i][2];
+        d->layers[i].dn_q  = d->weights_buf + off_lq[i][3]; d->layers[i].dn_d  = d->weights_buf + off_ld[i][3];
+    }
+    d->taps = d->scratch_buf + off_taps; d->last_taps = d->scratch_buf + off_ltap;
+    d->taps_cat_f32 = d->scratch_buf + off_tcatf; d->taps_cat_bf16 = d->scratch_buf + off_tcatb;
+    d->act_mx = d->scratch_buf + off_actmx; d->act_sc = d->scratch_buf + off_actsc;
+    d->ctx_k_f32 = d->scratch_buf + off_hraw; d->ctx_bf16 = d->scratch_buf + off_ctxb;
+    d->ctx_v_f32 = d->scratch_buf + off_kvraw; d->clamp_embs = d->scratch_buf + off_cemb;
+    d->f_rnn_bf16 = d->scratch_buf + off_frnn; d->res = d->scratch_buf + off_res;
+    d->x_bf16 = d->scratch_buf + off_xb; d->qkv_f32 = d->scratch_buf + off_qkv;
+    d->attn_bf16 = d->scratch_buf + off_attb; d->tmp_f32 = d->scratch_buf + off_tmp;
+    d->gu_f32 = d->scratch_buf + off_gu; d->mlp_bf16 = d->scratch_buf + off_mlpb;
+    d->markov_in_bf16 = d->scratch_buf + off_mkin; d->rnn_ctx = d->scratch_buf + off_rctx;
+    d->base_logits = s->spec_logits;
+    d->q_rot = d->scratch_buf + off_qrot; d->k_rot = d->scratch_buf + off_krot; d->v_blk = d->scratch_buf + off_vblk;
+    d->attn_sk_o = d->scratch_buf + off_asko; d->attn_sk_ms = d->scratch_buf + off_askm;
+    d->s1_m = d->scratch_buf + off_s1m; d->s1_i = d->scratch_buf + off_s1i; d->s1_s = d->scratch_buf + off_s1s;
+    d->rnn_state = d->scratch_buf + off_rst1; d->rnn_state2 = d->scratch_buf + off_rst2; d->rnn_latent = d->scratch_buf + off_rlat;
+    d->draft_toks = d->scratch_buf + off_dtok; d->draft_probs = d->scratch_buf + off_dprb;
+    d->tree_toks = d->scratch_buf + off_ttok; d->tree_probs = d->scratch_buf + off_tprb;
+    d->dev_meta = d->scratch_buf + off_meta; d->dev_pos = d->dev_meta;
+
+    size_t hbuf_bytes = (size_t)24 << 20;
+    uint8_t *hbuf = (uint8_t *)malloc(hbuf_bytes);
+    if (!hbuf) { ink_dspark_close(s); fclose(f); return 1; }
+
+    {
+        float ifreq[64];
+        for (int i = 0; i < 64; i++) ifreq[i] = powf(P.rope_theta, -(float)(2 * i) / 128.0f);
+        if (pc_upload(d->inv_freq, ifreq, sizeof ifreq, s->stream) != PC_OK) goto fail_df;
+    }
+
+#define DF_UP(SP, DST) do { \
+    if (ink_df_seek(f, (SP).off) != 0 || fread(hbuf, 1, (size_t)(SP).bytes, f) != (size_t)(SP).bytes || \
+        pc_upload((DST), hbuf, (size_t)(SP).bytes, s->stream) != PC_OK) goto fail_df; \
+} while (0)
+    DF_UP(P.slot_mask_embed, d->mask_embed);
+    DF_UP(P.hidden_norm, d->hidden_norm);
+    DF_UP(P.norm_weight, d->norm_w);
+    for (int i = 0; i < nl; i++) {
+        DF_UP(P.layers[i].input_ln, d->layers[i].input_ln);
+        DF_UP(P.layers[i].post_attn_ln, d->layers[i].post_attn_ln);
+        DF_UP(P.layers[i].q_norm, d->layers[i].q_norm);
+        DF_UP(P.layers[i].k_norm, d->layers[i].k_norm);
+        DF_UP(P.layers[i].k_norm_ctx, d->kn_ctx_all + (size_t)i * 128 * 2);
+    }
+
+    if (P.has_tap_mix) {
+        uint16_t tm_raw[24] = {0};
+        if (ink_df_seek(f, P.tap_mix.off) != 0 ||
+            fread(tm_raw, 2, (size_t)(nl + 1) * 4, f) != (size_t)(nl + 1) * 4) goto fail_df;
+        for (int r = 0; r <= nl; r++) {
+            for (int c = 0; c < 4; c++) d->fuse_alpha[r][c] = bf16_to_f32_cuda_host(tm_raw[r * 4 + c]);
+        }
+        for (int i = 0; i < nl; i++) DF_UP(P.layers[i].dflare_norm, d->layers[i].dflare_norm);
+    }
+
+    if (dflash_upload_weight(s, f, P.fc_weight, hbuf, hbuf_bytes, d->fc_q, d->fc_d, d_dim, 0, d_dim, 5 * d_dim) != 0) goto fail_df;
+    for (int i = 0; i < nl; i++) {
+        InkDFlashLayerSpans *LS = &P.layers[i];
+        CudaDsparkLayer *LD = &d->layers[i];
+        int kv_err = P.has_tap_mix
+            ? (dflash_upload_weight(s, f, LS->k_proj_ctx, hbuf, hbuf_bytes, LD->kctx_q, LD->kctx_d, 2048, 0, 1024, d_dim) ||
+               dflash_upload_weight(s, f, LS->v_proj_ctx, hbuf, hbuf_bytes, LD->kctx_q, LD->kctx_d, 2048, 1024, 1024, d_dim))
+            : (dflash_upload_weight(s, f, LS->k_proj_ctx, hbuf, hbuf_bytes, d->kvctx_q, d->kvctx_d, nl * 2048, i * 2048, 1024, d_dim) ||
+               dflash_upload_weight(s, f, LS->v_proj_ctx, hbuf, hbuf_bytes, d->kvctx_q, d->kvctx_d, nl * 2048, i * 2048 + 1024, 1024, d_dim));
+        if (kv_err ||
+            dflash_upload_weight(s, f, LS->q_proj, hbuf, hbuf_bytes, LD->qkv_q, LD->qkv_d, 5120, 0, 3072, d_dim) ||
+            dflash_upload_weight(s, f, LS->k_proj, hbuf, hbuf_bytes, LD->qkv_q, LD->qkv_d, 5120, 3072, 1024, d_dim) ||
+            dflash_upload_weight(s, f, LS->v_proj, hbuf, hbuf_bytes, LD->qkv_q, LD->qkv_d, 5120, 4096, 1024, d_dim) ||
+            dflash_upload_weight(s, f, LS->o_proj, hbuf, hbuf_bytes, LD->o_q, LD->o_d, d_dim, 0, d_dim, 3072) ||
+            dflash_upload_weight(s, f, LS->gate_proj, hbuf, hbuf_bytes, LD->gu_q, LD->gu_d, 2 * inter, 0, inter, d_dim) ||
+            dflash_upload_weight(s, f, LS->up_proj, hbuf, hbuf_bytes, LD->gu_q, LD->gu_d, 2 * inter, inter, inter, d_dim) ||
+            dflash_upload_weight(s, f, LS->down_proj, hbuf, hbuf_bytes, LD->dn_q, LD->dn_d, d_dim, 0, d_dim, inter))
+            goto fail_df;
+    }
+
+    if (P.has_refiner) {
+        DF_UP(P.ref_ctx_norm, d->mh_dflare_norm);
+        DF_UP(P.ref_rnn_b, d->mh_rnn_bias);
+        int64_t rcols = 512 + 2 * d_dim;
+        if (ink_df_seek(f, P.ref_rnn_w.off) != 0 || fread(hbuf, 1, (size_t)P.ref_rnn_w.bytes, f) != (size_t)P.ref_rnn_w.bytes) goto fail_df;
+        uint32_t *rw_step = (uint32_t *)malloc(768 * 512 * 2);
+        uint16_t *rw_ctx  = (uint16_t *)malloc((size_t)768 * (size_t)(2 * d_dim) * 2);
+        if (!rw_step || !rw_ctx) { free(rw_step); free(rw_ctx); goto fail_df; }
+        const uint16_t *rw = (const uint16_t *)hbuf;
+        for (int r = 0; r < 768; r++) {
+            int g_idx = r >> 8, lane_idx = r & 255;
+            const uint16_t *src_r = rw + (size_t)r * (size_t)rcols;
+            for (int m = 0; m < 256; m++) {
+                rw_step[((size_t)g_idx * 256 + (size_t)m) * 256 + (size_t)lane_idx] =
+                    (uint32_t)src_r[2 * m] | ((uint32_t)src_r[2 * m + 1] << 16);
+            }
+            memcpy(rw_ctx + (size_t)r * (size_t)(2 * d_dim), src_r + 512, (size_t)(2 * d_dim) * 2);
+        }
+        int ok_rw = (pc_upload(d->rnn_w_step, rw_step, 768 * 512 * 2, s->stream) == PC_OK &&
+                     pc_upload(s->stage, rw_ctx, (size_t)768 * (size_t)(2 * d_dim) * 2, s->stream) == PC_OK);
+        free(rw_step); free(rw_ctx);
+        if (!ok_rw) goto fail_df;
+        if (is_mx) {
+            int64_t nk = (2 * d_dim) >> 7;
+            PcArg ma[6] = { a_int(768), a_int(0), a_int(2 * d_dim), a_u16v(s->stage, 0, 768 * 2 * d_dim),
+                            a_u32v(d->rnn_ctx_q, 0, 48 * nk * 512), a_u32v(d->rnn_ctx_d, 0, 48 * nk * 16) };
+            if (pc_launch_groups(s->k_tc120_bf16_to_mxfp8_swz16, 48 * nk, 128, ma, 6, s->stream) != PC_OK) goto fail_df;
+        } else {
+            int64_t rblk = (2 * d_dim) / 32;
+            PcArg ra[7] = { a_int(768), a_int(0), a_int(768), a_int(rblk), a_u16v(s->stage, 0, 768 * 2 * d_dim),
+                            a_view(d->rnn_ctx_q, 0, 768 * rblk * 4), a_view(d->rnn_ctx_d, 0, 768 * rblk) };
+            if (call_k(s, K_BF16_TO_IQ4_RELAYOUT, 768 * rblk, 7, ra) != 0) goto fail_df;
+        }
+        if (pc_sync_stream(s->stream) != PC_OK) goto fail_df;
+    }
+#undef DF_UP
+
+    if (P.has_refiner) {
+        if (P.ref_tok_cb.bytes > 0 && P.tok_cb_rows > 0) {
+            int64_t copy_r = P.tok_cb_rows < nv ? P.tok_cb_rows : nv;
+            if (ink_df_seek(f, P.ref_tok_cb.off) != 0) goto fail_df;
+            uint16_t f8_lut[256];
+            for (int b = 0; b < 256; b++) {
+                int sg = (b >> 7) & 1, ex = (b >> 3) & 15, mn = b & 7;
+                float fv = (ex == 0 && mn == 0) || (ex == 15 && mn == 7) ? 0.0f
+                         : (ex == 0 ? ldexpf((float)mn, -9) : ldexpf(1.0f + (float)mn * 0.125f, ex - 7));
+                if (sg) fv = -fv;
+                uint32_t ub; memcpy(&ub, &fv, 4);
+                f8_lut[b] = (uint16_t)((ub + 0x7FFFu + ((ub >> 16) & 1u)) >> 16);
+            }
+            for (int64_t r0 = 0; r0 < copy_r; r0 += 8192) {
+                int64_t nr = (copy_r - r0 < 8192) ? (copy_r - r0) : 8192;
+                if (P.ref_tok_cb.dtype == 1) {
+                    size_t rb = (size_t)nr * 256;
+                    if (fread(hbuf, 1, rb, f) != rb) goto fail_df;
+                    uint16_t *dst16 = (uint16_t *)(hbuf + (8192 * 256));
+                    for (size_t k = 0; k < rb; k++) dst16[k] = f8_lut[hbuf[k]];
+                    if (pc_upload(d->prev_cb_bf16 + (size_t)r0 * 256 * 2, dst16, rb * 2, s->stream) != PC_OK) goto fail_df;
+                } else {
+                    size_t rb = (size_t)nr * 256 * 2;
+                    if (fread(hbuf, 1, rb, f) != rb ||
+                        pc_upload(d->prev_cb_bf16 + (size_t)r0 * 256 * 2, hbuf, rb, s->stream) != PC_OK) goto fail_df;
+                }
+            }
+        }
+        uint16_t *hb_raw = (uint16_t *)hbuf;
+        float *hb_f32 = (float *)(hbuf + (size_t)d_dim * 2);
+        if (ink_df_seek(f, P.ref_hid_b.off) != 0 || fread(hb_raw, 2, (size_t)d_dim, f) != (size_t)d_dim) goto fail_df;
+        for (int i = 0; i < d_dim; i++) hb_f32[i] = bf16_to_f32_cuda_host(hb_raw[i]);
+        if (pc_upload(d->tmp_f32, hb_f32, (size_t)d_dim * 4, s->stream) != PC_OK) goto fail_df;
+        if (dispatch_mv(s, &s->gguf.output, 1, nv, d_dim, 0, d->tmp_f32, 0, d->fold_b, 0) != 0) goto fail_df;
+
+        if (ink_df_seek(f, P.ref_hid_w.off) != 0 || fread(hbuf, 1, (size_t)P.ref_hid_w.bytes, f) != (size_t)P.ref_hid_w.bytes) goto fail_df;
+        if (s->gguf.output.type == INK_GGML_Q8_0 && s->k_tc_f32t_to_bf16_row) {
+            uint16_t *hw_t = (uint16_t *)malloc((size_t)256 * (size_t)d_dim * 2);
+            if (!hw_t) goto fail_df;
+            const uint16_t *hw = (const uint16_t *)hbuf;
+            for (int r = 0; r < d_dim; r++) for (int c = 0; c < 256; c++) hw_t[(size_t)c * (size_t)d_dim + r] = hw[(size_t)r * 256 + c];
+            int ok_hw = (pc_upload(s->stage, hw_t, (size_t)256 * (size_t)d_dim * 2, s->stream) == PC_OK);
+            free(hw_t);
+            if (!ok_hw) goto fail_df;
+            int64_t out_blocks = d_dim / 32;
+            int64_t lrows = (int64_t)(s->gguf.output.nbytes / (uint64_t)(out_blocks * 34));
+            PcBuffer out_tmp = s->stage + ((size_t)2 << 20);
+            for (int64_t row0 = 0; row0 < nv; row0 += 4096) {
+                int64_t vc = (nv - row0 < 4096) ? (nv - row0) : 4096;
+                int64_t warps = ((vc + 15) / 16) * (256 / 16);
+                PcArg ma[9] = {
+                    a_int(vc), a_int(lrows), a_int(d_dim), a_int(256), a_int(0),
+                    a_view(s->output_dev, row0 * 4, lrows * out_blocks * 8 - row0),
+                    a_view(s->output_dev, lrows * out_blocks * 32 + row0 * 2, lrows * out_blocks - row0),
+                    a_u32v(s->stage, 0, 256 * (d_dim / 2)),
+                    a_f32v(out_tmp, 0, 256 * vc)
+                };
+                if (call_k(s, K_Q8_MMA, warps, 9, ma) != 0) goto fail_df;
+                PcArg qa[6] = {
+                    a_int(vc), a_int(row0), a_int(8), a_f32v(out_tmp, 0, 256 * vc),
+                    a_view(d->fold_q, 0, nv * 8 * 4), a_view(d->fold_d, 0, nv * 8)
+                };
+                if (call_k(s, K_F32T_TO_IQ4_ROW, vc * 8, 6, qa) != 0) goto fail_df;
+                PcArg ba[4] = { a_int(vc), a_int(row0), a_f32v(out_tmp, 0, 256 * vc), a_u16v(d->fold_w_bf16, 0, nv * 256) };
+                if (pc_launch_groups(s->k_tc_f32t_to_bf16_row, ((vc * 256) + 255) / 256, 256, ba, 4, s->stream) != PC_OK) goto fail_df;
+            }
+        }
+        if (pc_sync_stream(s->stream) != PC_OK) goto fail_df;
+    }
+
+    if (is_mx && s->k_tc120_mxfp8_swizzle_16 && s->gguf.output.type == INK_GGML_Q8_0 &&
+        (d_dim % 128) == 0 && (s->gguf.output.nbytes % 34) == 0 && getenv("INK_DFLASH_Q8_LM") == NULL) {
+        size_t r16 = (size_t)((nv + 15) >> 4), nk128 = (size_t)(d_dim >> 7);
+        size_t swq_b = r16 * nk128 * 2048u, swd_b = r16 * nk128 * 64u;
+        size_t free_m = 0, tot_m = 0;
+        if (pc_memory(&free_m, &tot_m) == PC_OK && free_m > swq_b + swd_b + ((size_t)512 << 20) &&
+            pc_alloc((swq_b + 255u) & ~(size_t)255u, &d->lm_swz_q) == PC_OK &&
+            pc_alloc((swd_b + 255u) & ~(size_t)255u, &d->lm_swz_d) == PC_OK) {
+            int ok_swz = 1;
+            int64_t row_b = (d_dim / 32) * 34;
+            const uint8_t *osrc = s->gguf.map + s->gguf.output.offset;
+            PcBuffer raw_mx = s->stage + ((size_t)12 << 20);
+            for (int64_t r0 = 0; r0 < nv && ok_swz; r0 += 4096) {
+                int64_t nr = (nv - r0 < 4096) ? (nv - r0) : 4096;
+                int64_t rp = (nr + 15) & ~(int64_t)15;
+                if (repack_q8_to_mxfp8_dev(s, osrc + r0 * row_b, raw_mx, nr, d_dim, 0) != 0) { ok_swz = 0; break; }
+                PcArg swa[6] = {
+                    a_int(nr), a_int(d_dim),
+                    a_view(raw_mx, 0, nr * (d_dim / 4)),
+                    a_view(raw_mx, nr * d_dim, nr * (int64_t)nk128),
+                    a_view(d->lm_swz_q + (size_t)(r0 >> 4) * nk128 * 2048u, 0, rp * (d_dim / 4)),
+                    a_view(d->lm_swz_d + (size_t)(r0 >> 4) * nk128 * 64u,   0, rp * (int64_t)nk128),
+                };
+                if (pc_launch_groups(s->k_tc120_mxfp8_swizzle_16, (rp >> 4) * (int64_t)nk128, 128, swa, 6, s->stream) != PC_OK) ok_swz = 0;
+            }
+            if (!ok_swz || pc_sync_stream(s->stream) != PC_OK) {
+                free_buf(&d->lm_swz_q); free_buf(&d->lm_swz_d); s->error[0] = '\0';
+            } else {
+                total_need += swq_b + swd_b;
+            }
+        } else {
+            free_buf(&d->lm_swz_q); free_buf(&d->lm_swz_d);
+        }
+    }
+
+    free(hbuf);
+    fclose(f);
+    if (!s->streaming && s->stage) { free_buf(&s->stage); s->stage_bytes = 0; }
+    if (alloc_zero(s, &d->kv_k_all, kv_each_b) || alloc_zero(s, &d->kv_v_all, kv_each_b)) {
+        s->error[0] = '\0'; ink_dspark_close(s); return 1;
+    }
+    for (int i = 0; i < nl; i++) {
+        d->layers[i].is_swa = (i == 1) ? 0 : 1;
+        d->layers[i].kv_cap = (i == 1) ? d->df_full_cap : d->df_swa_cap;
+        size_t sl_off = (size_t)((i == 0) ? 0 : ((i == 1) ? d->df_swa_cap : (d->df_swa_cap + d->df_full_cap + (i - 2) * d->df_swa_cap))) * 1024 * 2;
+        d->layers[i].kv_k = d->kv_k_all + sl_off;
+        d->layers[i].kv_v = d->kv_v_all + sl_off;
+    }
+    d->pos = 0; d->pending_pos0 = 0; d->pending_nb = 0; d->pending_got = 0;
+    d->skip_countdown = 0; d->skip_mult = 1; d->req_rounds = 0; d->req_disabled = 0;
+    d->ema_acc = 4.0f; d->util_ema = 1.15f; d->ready = 1;
+    if (d->df_has_ref && s->l2_persist_limit_bytes >= (72ULL << 20) && s->l2_pinned_bytes > (42ULL << 20)) {
+        s->l2_pinned_bytes = (42ULL << 20);
+        ink_cuda_set_stream_l2_window(s, s->weights, (size_t)s->l2_pinned_bytes, INK_CU_ACCESS_PROPERTY_NORMAL);
+    }
+    fprintf(stderr, "psionic-cuda: DFlash-B%d ready (%d layers, I=%d, %s, %lld MB VRAM)\n",
+            d->df_block_size, d->df_nlayers, d->df_inter, is_mx ? "MXFP8-swz16" : "IQ4_NL", (long long)to_mb(total_need));
+    return 0;
+
+fail_df:
+    free(hbuf);
+    fclose(f);
+    s->error[0] = '\0';
+    ink_dspark_close(s);
+    return 1;
 }
 
 static void ink_dspark_open(InkSession *s, const char *gguf_path) {
     CudaDspark *d = &s->dspark;
     d->ready = 0;
+    d->is_dflash = 0;
+    {
+        char df_path[1024] = "";
+        if (ink_dflash_resolve_path(gguf_path, g_ink_default_dflash_path, df_path, sizeof df_path)) {
+            if (ink_dflash_open_into(s, df_path) == 0) return;
+        }
+        if (g_ink_default_dflash_path[0] == '0' && g_ink_default_dflash_path[1] == '\0') {
+            /* --no-dflash only disables DFlash; DSpark may still open unless INK_DSPARK=0 */
+        }
+    }
     const char *ds_env = getenv("INK_DSPARK");
     if (ds_env && ds_env[0] == '0') return;
     const InkHParams *hp = &s->gguf.hp;
@@ -4909,8 +5475,101 @@ fail_open:
     ink_dspark_close(s);
 }
 
+static int enqueue_dflash_absorb_body(InkSession *s, int stride_nb, int n_tok, int64_t pos_arg) {
+    CudaDspark *d = &s->dspark;
+    int64_t d_dim = s->gguf.hp.n_embd;
+    int64_t nl = d->df_nlayers;
+    int is_mx = d->df_mxfp8;
+    PcArg ta[6] = {
+        a_int(stride_nb), a_int(d_dim), a_f32(1e-6f),
+        a_f32v(d->taps, 0, (int64_t)5 * stride_nb * d_dim),
+        a_f32v(d->taps_cat_f32, 0, (int64_t)n_tok * 5 * d_dim),
+        a_u16v(d->taps_cat_bf16, 0, (int64_t)n_tok * 5 * d_dim),
+    };
+    PcStatus st = s->use_sm120_pdl
+        ? ps_cuda_launch_groups_pdl(s->k_tc_dflash_taps_unit_norm, (int64_t)n_tok * 5, 256, ta, 6, s->stream, 1)
+        : pc_launch_groups(s->k_tc_dflash_taps_unit_norm, (int64_t)n_tok * 5, 256, ta, 6, s->stream);
+    if (st != PC_OK) return 1;
+    if (is_mx) {
+        int64_t qitems = (int64_t)n_tok * ((5 * d_dim) >> 7);
+        PcArg qa[5] = {
+            a_int(n_tok), a_int(5 * d_dim),
+            a_f32v(d->taps_cat_f32, 0, (int64_t)n_tok * 5 * d_dim),
+            a_u32v(d->act_mx, 0, (int64_t)n_tok * ((5 * d_dim) >> 2)),
+            a_u32v(d->act_sc, 0, qitems),
+        };
+        st = s->use_sm120_pdl
+            ? ps_cuda_launch_groups_pdl(s->k_sm120_mxfp8_quant, qitems, 128, qa, 5, s->stream, 1)
+            : pc_launch_groups(s->k_sm120_mxfp8_quant, qitems, 128, qa, 5, s->stream);
+        if (st != PC_OK) return 1;
+    }
+    if (dflash_mm(s, d->fc_q, d->fc_d, d_dim, 5 * d_dim, n_tok, d->taps_cat_bf16, d->act_mx, d->act_sc, d->ctx_k_f32, 0) != 0) return 1;
+    int64_t nl_arg = nl;
+    if (d->df_has_tap_mix && s->k_tc_dflash_mix4_rmsn_act) {
+        int64_t lt = (int64_t)(n_tok - 1);
+        CALL(s, K_COPY, d_dim, a_int(d_dim), a_f32v(d->taps, lt * d_dim, d_dim), a_f32v(d->last_taps, 0, d_dim));
+        CALL(s, K_COPY, d_dim, a_int(d_dim), a_f32v(d->ctx_k_f32, lt * d_dim, d_dim), a_f32v(d->last_taps, d_dim, d_dim));
+        CALL(s, K_COPY, d_dim, a_int(d_dim), a_f32v(d->taps, (3LL * stride_nb + lt) * d_dim, d_dim), a_f32v(d->last_taps, 2 * d_dim, d_dim));
+        CALL(s, K_COPY, d_dim, a_int(d_dim), a_f32v(d->taps, (4LL * stride_nb + lt) * d_dim, d_dim), a_f32v(d->last_taps, 3 * d_dim, d_dim));
+        for (int li = 0; li < nl; li++) {
+            CudaDsparkLayer *L = &d->layers[li];
+            PcArg mxa[14] = {
+                a_int(stride_nb), a_int(d_dim), a_int(is_mx),
+                a_f32(d->fuse_alpha[li][0]), a_f32(d->fuse_alpha[li][1]),
+                a_f32(d->fuse_alpha[li][2]), a_f32(d->fuse_alpha[li][3]), a_f32(1e-6f),
+                a_f32v(d->taps, 0, (int64_t)5 * stride_nb * d_dim),
+                a_f32v(d->ctx_k_f32, 0, (int64_t)n_tok * d_dim),
+                a_u16v(L->dflare_norm, 0, d_dim),
+                a_u16v(d->ctx_bf16, 0, (int64_t)n_tok * d_dim),
+                a_u32v(d->act_mx, 0, (int64_t)n_tok * (d_dim >> 2)),
+                a_u32v(d->act_sc, 0, (int64_t)n_tok * (d_dim >> 7)),
+            };
+            st = s->use_sm120_pdl
+                ? ps_cuda_launch_groups_pdl(s->k_tc_dflash_mix4_rmsn_act, n_tok, 128, mxa, 14, s->stream, 1)
+                : pc_launch_groups(s->k_tc_dflash_mix4_rmsn_act, n_tok, 128, mxa, 14, s->stream);
+            if (st != PC_OK) return 1;
+            PcBuffer kv_dst = d->ctx_v_f32 + (size_t)li * (size_t)n_tok * 2048 * 4;
+            if (dflash_mm(s, L->kctx_q, L->kctx_d, 2048, d_dim, n_tok, d->ctx_bf16, d->act_mx, d->act_sc, kv_dst, 0) != 0) return 1;
+        }
+        nl_arg = -nl;
+    } else {
+        /* Save raw h_ctx[n_tok - 1] into d->last_taps[0..d_dim-1] for refiner ctx_norm! */
+        CALL(s, K_COPY, d_dim, a_int(d_dim),
+             a_f32v(d->ctx_k_f32, (int64_t)(n_tok - 1) * d_dim, d_dim),
+             a_f32v(d->last_taps, 0, d_dim));
+        PcArg ha[9] = {
+            a_int(d_dim), a_int(0), a_int(is_mx), a_f32(1e-6f),
+            a_f32v(d->ctx_k_f32, 0, (int64_t)n_tok * d_dim),
+            a_u16v(d->hidden_norm, 0, d_dim),
+            a_u16v(d->ctx_bf16, 0, (int64_t)n_tok * d_dim),
+            a_u32v(d->act_mx, 0, (int64_t)n_tok * (d_dim >> 2)),
+            a_u32v(d->act_sc, 0, (int64_t)n_tok * (d_dim >> 7)),
+        };
+        st = s->use_sm120_pdl
+            ? ps_cuda_launch_groups_pdl(s->k_tc_dflash_rmsn_act, n_tok, 128, ha, 9, s->stream, 1)
+            : pc_launch_groups(s->k_tc_dflash_rmsn_act, n_tok, 128, ha, 9, s->stream);
+        if (st != PC_OK) return 1;
+        if (dflash_mm(s, d->kvctx_q, d->kvctx_d, nl * 2048, d_dim, n_tok, d->ctx_bf16, d->act_mx, d->act_sc, d->ctx_v_f32, 0) != 0) return 1;
+    }
+    int64_t tot_kv_slots = (nl - 1) * d->df_swa_cap + d->df_full_cap;
+    PcArg ka[11] = {
+        a_int(pos_arg), a_int(nl_arg), a_int(d->df_swa_cap), a_int(d->df_full_cap), a_f32(1e-6f),
+        a_f32v(d->ctx_v_f32, 0, (int64_t)n_tok * nl * 2048),
+        a_u16v(d->kn_ctx_all, 0, nl * 128),
+        a_f32v(d->inv_freq, 0, 64),
+        a_u16v(d->kv_k_all, 0, tot_kv_slots * 1024),
+        a_u16v(d->kv_v_all, 0, tot_kv_slots * 1024),
+        a_u32v(d->dev_meta, 0, 24),
+    };
+    st = s->use_sm120_pdl
+        ? ps_cuda_launch_groups_pdl(s->k_tc_dflash_kv_absorb_nl, (int64_t)n_tok * nl * 8, 64, ka, 11, s->stream, 1)
+        : pc_launch_groups(s->k_tc_dflash_kv_absorb_nl, (int64_t)n_tok * nl * 8, 64, ka, 11, s->stream);
+    return (st == PC_OK) ? 0 : 1;
+}
+
 static int enqueue_dspark_absorb_body(InkSession *s, int stride_nb, int n_tok, int64_t pos_arg) {
     CudaDspark *d = &s->dspark;
+    if (d->is_dflash) return enqueue_dflash_absorb_body(s, stride_nb, n_tok, pos_arg);
     int64_t d_dim = 2304;
     int64_t kv_u16_stride = d->kv_fp8 ? 512 : 1024;
     for (int k = 0; k < 4; k++) {
@@ -4998,14 +5657,16 @@ static int ink_dspark_flush_pending(InkSession *s) {
             uint32_t *p_path = s->dma ? s->dma->tree_path_u32 : path_stk;
             for (int t = 0; t < n_tok && t < 32; t++) p_path[t] = (uint32_t)s->dspark_pending_path[t];
             if (pc_upload(s->tree_path_buf, p_path, (size_t)n_tok * 4, s->stream) != PC_OK) return 1;
+            int64_t ntaps_c = d->is_dflash ? 5 : 4;
+            int64_t d_dim_c = s->gguf.hp.n_embd;
             PcArg targs[5] = {
-                a_int(stride_nb), a_int(n_tok), a_int(2304),
+                a_int(stride_nb), a_int(n_tok), a_int(d_dim_c),
                 a_u32v(s->tree_path_buf, 0, n_tok),
-                a_f32v(d->taps, 0, (int64_t)4 * stride_nb * 2304),
+                a_f32v(d->taps, 0, ntaps_c * stride_nb * d_dim_c),
             };
             PcStatus tst = s->use_sm120_pdl
-                ? ps_cuda_launch_groups_pdl(s->k_tc_tree_taps_compact, 4, 256, targs, 5, s->stream, 1)
-                : pc_launch_groups(s->k_tc_tree_taps_compact, 4, 256, targs, 5, s->stream);
+                ? ps_cuda_launch_groups_pdl(s->k_tc_tree_taps_compact, ntaps_c, 256, targs, 5, s->stream, 1)
+                : pc_launch_groups(s->k_tc_tree_taps_compact, ntaps_c, 256, targs, 5, s->stream);
             if (tst != PC_OK) return 1;
         }
     }
@@ -5340,6 +6001,342 @@ static int ink_dspark_draft(InkSession *s, int32_t anchor, int count, int32_t *o
     return 0;
 }
 
+static int enqueue_dflash_draft_body(InkSession *s, int count) {
+    CudaDspark *d = &s->dspark;
+    const InkHParams *hp = &s->gguf.hp;
+    int64_t d_dim = hp->n_embd, nl = d->df_nlayers, inter = d->df_inter;
+    int64_t nv = hp->n_vocab_unpadded > 0 ? hp->n_vocab_unpadded : hp->n_vocab;
+    int64_t B = count + 1, pos_arg = s->capturing ? -1 : (int64_t)d->pos;
+    int is_mx = d->df_mxfp8;
+
+    if (enqueue_embed(s, B, d->clamp_embs) != 0) return 1;
+    if (d->df_has_ref) {
+        if (d->df_has_tap_mix) {
+            CALL(s, K_DSPARK_MIX_NORM, 1,
+                 a_int(1), a_int(d_dim),
+                 a_f32(d->fuse_alpha[nl][0]), a_f32(d->fuse_alpha[nl][1]),
+                 a_f32(d->fuse_alpha[nl][2]), a_f32(d->fuse_alpha[nl][3]),
+                 a_f32(1e-6f),
+                 a_f32v(d->last_taps, 0, 4 * d_dim),
+                 a_u16v(d->mh_dflare_norm, 0, d_dim),
+                 a_u16v(d->f_rnn_bf16, 0, d_dim));
+        } else {
+            PcArg fa[9] = {
+                a_int(d_dim), a_int(0), a_int(0), a_f32(1e-6f),
+                a_f32v(d->last_taps, 0, d_dim), a_u16v(d->mh_dflare_norm, 0, d_dim),
+                a_u16v(d->f_rnn_bf16, 0, d_dim), a_u32v(d->act_mx, 0, 1), a_u32v(d->act_sc, 0, 1),
+            };
+            PcStatus fst = s->use_sm120_pdl
+                ? ps_cuda_launch_groups_pdl(s->k_tc_dflash_rmsn_act, 1, 128, fa, 9, s->stream, 1)
+                : pc_launch_groups(s->k_tc_dflash_rmsn_act, 1, 128, fa, 9, s->stream);
+            if (fst != PC_OK) return 1;
+        }
+    }
+
+    PcArg ba[11] = {
+        a_int(d_dim), a_int(is_mx), a_f32(1e-6f),
+        a_f32v(d->clamp_embs, 0, B * d_dim), a_u16v(d->mask_embed, 0, 16 * d_dim),
+        a_u16v(d->layers[0].input_ln, 0, d_dim), a_u32v(d->dev_meta, 0, 24),
+        a_f32v(d->res, 0, B * d_dim), a_u16v(d->x_bf16, 0, B * d_dim),
+        a_u32v(d->act_mx, 0, B * (d_dim >> 2)), a_u32v(d->act_sc, 0, B * (d_dim >> 7)),
+    };
+    PcStatus st = s->use_sm120_pdl
+        ? ps_cuda_launch_groups_pdl(s->k_tc_dflash_block_prep_nb16, B, 128, ba, 11, s->stream, 1)
+        : pc_launch_groups(s->k_tc_dflash_block_prep_nb16, B, 128, ba, 11, s->stream);
+    if (st != PC_OK) return 1;
+
+    int64_t tot_kv_slots = (nl - 1) * d->df_swa_cap + d->df_full_cap;
+    for (int li = 0; li < nl; li++) {
+        CudaDsparkLayer *L = &d->layers[li];
+        PcBuffer next_ln = (li + 1 < nl) ? d->layers[li + 1].input_ln : d->norm_w;
+        if (dflash_mm(s, L->qkv_q, L->qkv_d, 5120, d_dim, B, d->x_bf16, d->act_mx, d->act_sc, d->qkv_f32, 0) != 0) return 1;
+        PcArg qa[10] = {
+            a_int(pos_arg), a_f32(1e-6f), a_f32v(d->qkv_f32, 0, B * 5120),
+            a_u16v(L->q_norm, 0, 128), a_u16v(L->k_norm, 0, 128), a_f32v(d->inv_freq, 0, 64),
+            a_f32v(d->q_rot, 0, B * 3072), a_f32v(d->k_rot, 0, B * 1024), a_f32v(d->v_blk, 0, B * 1024),
+            a_u32v(d->dev_meta, 0, 24),
+        };
+        st = s->use_sm120_pdl
+            ? ps_cuda_launch_groups_pdl(s->k_tc_dflash_qkv_rope_nb16, B * 24, 64, qa, 10, s->stream, 1)
+            : pc_launch_groups(s->k_tc_dflash_qkv_rope_nb16, B * 24, 64, qa, 10, s->stream);
+        if (st != PC_OK) return 1;
+        PcArg sa[14] = {
+            a_int(pos_arg), a_int(li), a_int(d->df_swa_cap), a_int(d->df_full_cap), a_int(B), a_int(4),
+            a_f32v(d->q_rot, 0, B * 3072), a_f32v(d->k_rot, 0, B * 1024), a_f32v(d->v_blk, 0, B * 1024),
+            a_u16v(d->kv_k_all, 0, tot_kv_slots * 1024), a_u16v(d->kv_v_all, 0, tot_kv_slots * 1024),
+            a_f32v(d->attn_sk_o, 0, B * 24 * 4 * 128), a_f32v(d->attn_sk_ms, 0, B * 24 * 4 * 2),
+            a_u32v(d->dev_meta, 0, 24),
+        };
+        st = s->use_sm120_pdl
+            ? ps_cuda_launch_groups_pdl(s->k_tc_dflash_attn_sk_nb16, B * 24 * 4, 32, sa, 14, s->stream, 1)
+            : pc_launch_groups(s->k_tc_dflash_attn_sk_nb16, B * 24 * 4, 32, sa, 14, s->stream);
+        if (st != PC_OK) return 1;
+        PcArg ra[7] = {
+            a_int(4), a_int(is_mx), a_f32v(d->attn_sk_o, 0, B * 24 * 4 * 128),
+            a_f32v(d->attn_sk_ms, 0, B * 24 * 4 * 2), a_u16v(d->attn_bf16, 0, B * 3072),
+            a_u32v(d->act_mx, 0, B * 768), a_u32v(d->act_sc, 0, B * 24),
+        };
+        st = s->use_sm120_pdl
+            ? ps_cuda_launch_groups_pdl(s->k_tc_dflash_attn_reduce_nb16, B, 128, ra, 7, s->stream, 1)
+            : pc_launch_groups(s->k_tc_dflash_attn_reduce_nb16, B, 128, ra, 7, s->stream);
+        if (st != PC_OK) return 1;
+        if (dflash_mm(s, L->o_q, L->o_d, d_dim, 3072, B, d->attn_bf16, d->act_mx, d->act_sc, d->res, 1) != 0) return 1;
+        PcArg pa[9] = {
+            a_int(d_dim), a_int(0), a_int(is_mx), a_f32(1e-6f),
+            a_f32v(d->res, 0, B * d_dim), a_u16v(L->post_attn_ln, 0, d_dim), a_u16v(d->x_bf16, 0, B * d_dim),
+            a_u32v(d->act_mx, 0, B * (d_dim >> 2)), a_u32v(d->act_sc, 0, B * (d_dim >> 7)),
+        };
+        st = s->use_sm120_pdl
+            ? ps_cuda_launch_groups_pdl(s->k_tc_dflash_rmsn_act, B, 128, pa, 9, s->stream, 1)
+            : pc_launch_groups(s->k_tc_dflash_rmsn_act, B, 128, pa, 9, s->stream);
+        if (st != PC_OK) return 1;
+        if (dflash_mm(s, L->gu_q, L->gu_d, 2 * inter, d_dim, B, d->x_bf16, d->act_mx, d->act_sc, d->gu_f32, 0) != 0) return 1;
+        PcArg ma[6] = {
+            a_int(inter), a_int(is_mx), a_f32v(d->gu_f32, 0, B * 2 * inter), a_u16v(d->mlp_bf16, 0, B * inter),
+            a_u32v(d->act_mx, 0, B * (inter >> 2)), a_u32v(d->act_sc, 0, B * (inter >> 7)),
+        };
+        st = s->use_sm120_pdl
+            ? ps_cuda_launch_groups_pdl(s->k_tc_dflash_silu_act_nb16, B, 128, ma, 6, s->stream, 1)
+            : pc_launch_groups(s->k_tc_dflash_silu_act_nb16, B, 128, ma, 6, s->stream);
+        if (st != PC_OK) return 1;
+        if (dflash_mm(s, L->dn_q, L->dn_d, d_dim, inter, B, d->mlp_bf16, d->act_mx, d->act_sc, d->res, 1) != 0) return 1;
+        PcArg na[9] = {
+            a_int(d_dim), a_int(0), a_int(is_mx), a_f32(1e-6f),
+            a_f32v(d->res, 0, B * d_dim), a_u16v(next_ln, 0, d_dim), a_u16v(d->x_bf16, 0, B * d_dim),
+            a_u32v(d->act_mx, 0, B * (d_dim >> 2)), a_u32v(d->act_sc, 0, B * (d_dim >> 7)),
+        };
+        st = s->use_sm120_pdl
+            ? ps_cuda_launch_groups_pdl(s->k_tc_dflash_rmsn_act, B, 128, na, 9, s->stream, 1)
+            : pc_launch_groups(s->k_tc_dflash_rmsn_act, B, 128, na, 9, s->stream);
+        if (st != PC_OK) return 1;
+    }
+
+    if (!s->no_mma && !s->oracle_q8 && d->lm_swz_q && d->lm_swz_d &&
+        is_mx && (d_dim % 128) == 0 && count >= 1 && count <= 15 && !s->profile) {
+        if (dflash_mm(s, d->lm_swz_q, d->lm_swz_d, nv, d_dim, count,
+                      d->x_bf16 + (size_t)d_dim * 2,
+                      d->act_mx + (size_t)d_dim,
+                      d->act_sc + (size_t)(d_dim >> 5),
+                      d->base_logits, 0) != 0) return 1;
+    } else if (!s->no_mma && !s->oracle_q8 && s->output_mxfp8 && s->output_mxfp8_dev &&
+               is_mx && (d_dim % 128) == 0 && count >= 1 && count <= 15 && !s->profile) {
+        int64_t n_k128 = d_dim / 128, rtiles = (nv + 63) / 64;
+        CALL(s, K_SM120_MXFP8_GEMM_NB8_SK, rtiles * ((count + 15) / 16),
+             a_int(nv), a_int(d_dim), a_int(count), a_int(1),
+             a_view(s->output_mxfp8_dev, 0, nv * (d_dim / 4)),
+             a_view(s->output_mxfp8_dev, nv * d_dim, nv * n_k128),
+             a_u32v(d->act_mx, d_dim / 4, (int64_t)count * (d_dim / 4)),
+             a_u32v(d->act_sc, n_k128, (int64_t)count * n_k128),
+             a_f32v(d->base_logits, 0, (int64_t)count * nv));
+    } else if (s->dp4a_q8_ready && s->k_tc_bf16_to_q8_1 && s->k_tc_q8_gemm_dp4a_nb16_sk &&
+               s->gguf.output.type == INK_GGML_Q8_0 && count >= 1 && count <= 15) {
+        int64_t blocks = d_dim / 32;
+        int64_t lrows = (int64_t)(s->gguf.output.nbytes / (uint64_t)(blocks * 34));
+        int64_t rtiles = (nv + 31) / 32;
+        PcArg qargs[5] = {
+            a_int(d_dim), a_int(d_dim / 2),
+            a_u32v(d->x_bf16, 0, B * (d_dim / 2)),
+            a_u32v(s->x_bf16, 0, (int64_t)count * (d_dim / 4)),
+            a_u16v(s->x_act_sc, 0, (int64_t)count * blocks),
+        };
+        st = s->use_sm120_pdl
+            ? ps_cuda_launch_groups_pdl(s->k_tc_bf16_to_q8_1, count, 256, qargs, 5, s->stream, 1)
+            : pc_launch_groups(s->k_tc_bf16_to_q8_1, count, 256, qargs, 5, s->stream);
+        if (st != PC_OK) return 1;
+        PcArg gargs[10] = {
+            a_int(nv), a_int(lrows), a_int(d_dim), a_int(count), a_int(1),
+            a_view(s->output_dev, 0, lrows * blocks * 8),
+            a_view(s->output_dev, lrows * blocks * 32, lrows * blocks),
+            a_u32v(s->x_bf16, 0, (int64_t)count * (d_dim / 4)),
+            a_u16v(s->x_act_sc, 0, (int64_t)count * blocks),
+            a_f32v(d->base_logits, 0, (int64_t)count * nv),
+        };
+        int64_t grid_dp4a = ((count + 7) / 8) * rtiles;
+        st = s->use_sm120_pdl
+            ? ps_cuda_launch_groups_pdl(s->k_tc_q8_gemm_dp4a_nb16_sk, grid_dp4a, 64, gargs, 10, s->stream, 1)
+            : pc_launch_groups(s->k_tc_q8_gemm_dp4a_nb16_sk, grid_dp4a, 64, gargs, 10, s->stream);
+        if (st != PC_OK) return 1;
+    } else if (s->gguf.output.type == INK_GGML_Q8_0) {
+        if (dispatch_q8_mma(s, &s->gguf.output, count, nv, d_dim, 0, d->x_bf16, d_dim / 2, d->base_logits, 0) != 0) return 1;
+    } else {
+        CALL(s, K_RMSNORM, count, a_int(d_dim), a_int(1), a_f32(1e-6f),
+             a_f32v(d->res, d_dim, (int64_t)count * d_dim), a_tensor_f32(s, &s->gguf.out_norm),
+             a_f32v(d->tmp_f32, 0, (int64_t)count * d_dim));
+        if (dispatch_mv(s, &s->gguf.output, count, nv, d_dim, 0, d->tmp_f32, 0, d->base_logits, 0) != 0) return 1;
+    }
+
+    int ref_cnt = (count <= 7) ? count : ((count <= 11) ? 5 : 0);
+    if (ref_cnt > 0 && d->df_has_ref && s->k_tc_dflash_refiner_ctx_prep) {
+        PcArg ca[8] = {
+            a_int(ref_cnt), a_int(d_dim), a_int(is_mx),
+            a_u16v(d->x_bf16, 0, B * d_dim), a_u16v(d->f_rnn_bf16, 0, d_dim),
+            a_u16v(d->markov_in_bf16, 0, (int64_t)ref_cnt * 2 * d_dim),
+            a_u32v(d->act_mx, 0, (int64_t)ref_cnt * ((2 * d_dim) >> 2)),
+            a_u32v(d->act_sc, 0, (int64_t)ref_cnt * ((2 * d_dim) >> 7)),
+        };
+        st = s->use_sm120_pdl
+            ? ps_cuda_launch_groups_pdl(s->k_tc_dflash_refiner_ctx_prep, ref_cnt, 128, ca, 8, s->stream, 1)
+            : pc_launch_groups(s->k_tc_dflash_refiner_ctx_prep, ref_cnt, 128, ca, 8, s->stream);
+        if (st != PC_OK) return 1;
+        if (dflash_mm(s, d->rnn_ctx_q, d->rnn_ctx_d, 768, 2 * d_dim, ref_cnt, d->markov_in_bf16, d->act_mx, d->act_sc, d->rnn_ctx, 0) != 0) return 1;
+    }
+
+    if (d->df_has_ref && s->gguf.output.type == INK_GGML_Q8_0 &&
+        s->k_tc_dflash_gru_step && s->k_tc_dspark_fold_topk3_s1 && s->k_tc_dflash_logits_s2) {
+        const int64_t n_ch = 188;
+        for (int step = 0; step < ref_cnt; step++) {
+            PcBuffer st_in  = (step & 1) ? d->rnn_state  : d->rnn_state2;
+            PcBuffer st_out = (step & 1) ? d->rnn_state2 : d->rnn_state;
+            PcArg ga[13] = {
+                a_int(step), a_int(0), a_int(nv),
+                a_u32v(d->dev_meta, 0, 24), a_u32v(d->draft_toks, 0, 16), a_u32v(d->tree_toks, 0, 48),
+                a_u16v(d->prev_cb_bf16, 0, nv * 256), a_u16v(d->rnn_w_step, 0, 768 * 512),
+                a_f32v(d->rnn_ctx, 0, (int64_t)ref_cnt * 768), a_u16v(d->mh_rnn_bias, 0, 768),
+                a_f32v(st_in, 0, 256), a_f32v(st_out, 0, 256), a_f32v(d->rnn_latent, 0, 256),
+            };
+            PcArg s1a[11] = {
+                a_int(nv), a_int(step), a_f32(hp->logit_softcap),
+                a_view(d->fold_q, 0, nv * 8 * 4), a_view(d->fold_d, 0, nv * 8),
+                a_f32v(d->rnn_latent, 0, 256),
+                a_f32v(d->base_logits, 0, (int64_t)count * nv), a_f32v(d->fold_b, 0, nv),
+                a_f32v(d->s1_m, 0, n_ch * 3), a_u32v(d->s1_i, 0, n_ch * 3), a_f32v(d->s1_s, 0, n_ch),
+            };
+            PcArg s2a[11] = {
+                a_int(n_ch), a_int(step), a_int(step), a_u32v(d->dev_meta, 0, 24),
+                a_f32v(d->s1_m, 0, n_ch * 3), a_u32v(d->s1_i, 0, n_ch * 3), a_f32v(d->s1_s, 0, n_ch),
+                a_u32v(d->draft_toks, 0, 16), a_f32v(d->draft_probs, 0, 16),
+                a_u32v(d->tree_toks, 0, 48), a_f32v(d->tree_probs, 0, 48),
+            };
+            PcStatus st0 = s->use_sm120_pdl ? ps_cuda_launch_groups_pdl(s->k_tc_dflash_gru_step, 1, 256, ga, 13, s->stream, 1)
+                                            : pc_launch_groups(s->k_tc_dflash_gru_step, 1, 256, ga, 13, s->stream);
+            PcStatus st1 = (st0 == PC_OK) ? (s->use_sm120_pdl ? ps_cuda_launch_groups_pdl(s->k_tc_dspark_fold_topk3_s1, n_ch, 256, s1a, 11, s->stream, 1)
+                                                              : pc_launch_groups(s->k_tc_dspark_fold_topk3_s1, n_ch, 256, s1a, 11, s->stream)) : st0;
+            PcStatus st2 = (st1 == PC_OK) ? (s->use_sm120_pdl ? ps_cuda_launch_groups_pdl(s->k_tc_dflash_logits_s2, 1, 256, s2a, 11, s->stream, 1)
+                                                              : pc_launch_groups(s->k_tc_dflash_logits_s2, 1, 256, s2a, 11, s->stream)) : st1;
+            if (st2 != PC_OK) return 1;
+        }
+        if (count > ref_cnt) {
+            int tail_cnt = count - ref_cnt;
+            PcArg tt1[8] = {
+                a_int(nv), a_int(d->df_has_ref), a_f32(hp->logit_softcap),
+                a_f32v(d->base_logits, (int64_t)ref_cnt * nv, (int64_t)tail_cnt * nv), a_f32v(d->fold_b, 0, nv),
+                a_f32v(d->s1_m, 0, (int64_t)tail_cnt * 1024), a_u32v(d->s1_i, 0, (int64_t)tail_cnt * 1024),
+                a_f32v(d->s1_s, 0, (int64_t)tail_cnt * 128),
+            };
+            st = s->use_sm120_pdl
+                ? ps_cuda_launch_groups_pdl(s->k_tc_dflash_topk_s1, (int64_t)tail_cnt * 64, 256, tt1, 8, s->stream, 1)
+                : pc_launch_groups(s->k_tc_dflash_topk_s1, (int64_t)tail_cnt * 64, 256, tt1, 8, s->stream);
+            if (st != PC_OK) return 1;
+            PcArg trc[16] = {
+                a_int(((int64_t)ref_cnt << 8) | tail_cnt), a_int(nv | (1LL << 30)), a_f32(hp->logit_softcap),
+                a_u32v(d->dev_meta, 0, 24),
+                a_f32v(d->s1_m, 0, (int64_t)tail_cnt * 1024), a_u32v(d->s1_i, 0, (int64_t)tail_cnt * 1024), a_f32v(d->s1_s, 0, (int64_t)tail_cnt * 128),
+                a_u16v(d->small_buf, 0, 256), a_u16v(d->rnn_w_step, 0, 768 * 512),
+                a_f32v(d->rnn_ctx, 0, (int64_t)count * 768), a_u16v(d->mh_rnn_bias, 0, 768),
+                a_u16v(d->small_buf, 0, 256),
+                a_u32v(d->draft_toks, 0, 16), a_f32v(d->draft_probs, 0, 16),
+                a_u32v(d->tree_toks, 0, 48), a_f32v(d->tree_probs, 0, 48),
+            };
+            st = s->use_sm120_pdl
+                ? ps_cuda_launch_groups_pdl(s->k_tc_dflash_refiner_chain, 1, 256, trc, 16, s->stream, 1)
+                : pc_launch_groups(s->k_tc_dflash_refiner_chain, 1, 256, trc, 16, s->stream);
+            if (st != PC_OK) return 1;
+        }
+        return 0;
+    }
+
+    PcArg t1a[8] = {
+        a_int(nv), a_int(d->df_has_ref), a_f32(hp->logit_softcap),
+        a_f32v(d->base_logits, 0, (int64_t)count * nv), a_f32v(d->fold_b, 0, nv),
+        a_f32v(d->s1_m, 0, (int64_t)count * 1024), a_u32v(d->s1_i, 0, (int64_t)count * 1024),
+        a_f32v(d->s1_s, 0, (int64_t)count * 128),
+    };
+    st = s->use_sm120_pdl
+        ? ps_cuda_launch_groups_pdl(s->k_tc_dflash_topk_s1, (int64_t)count * 64, 256, t1a, 8, s->stream, 1)
+        : pc_launch_groups(s->k_tc_dflash_topk_s1, (int64_t)count * 64, 256, t1a, 8, s->stream);
+    if (st != PC_OK) return 1;
+
+    PcBuffer pcb = d->df_has_ref ? d->prev_cb_bf16 : d->small_buf;
+    PcBuffer fwb = d->df_has_ref ? d->fold_w_bf16  : d->small_buf;
+    int64_t pcb_len = d->df_has_ref ? (nv * 256) : 256;
+    PcArg rca[16] = {
+        a_int(count), a_int(nv), a_f32(hp->logit_softcap),
+        a_u32v(d->dev_meta, 0, 24),
+        a_f32v(d->s1_m, 0, (int64_t)count * 1024), a_u32v(d->s1_i, 0, (int64_t)count * 1024), a_f32v(d->s1_s, 0, (int64_t)count * 128),
+        a_u16v(pcb, 0, pcb_len), a_u16v(d->rnn_w_step, 0, 768 * 512),
+        a_f32v(d->rnn_ctx, 0, (int64_t)count * 768), a_u16v(d->mh_rnn_bias, 0, 768),
+        a_u16v(fwb, 0, pcb_len),
+        a_u32v(d->draft_toks, 0, 16), a_f32v(d->draft_probs, 0, 16),
+        a_u32v(d->tree_toks, 0, 48), a_f32v(d->tree_probs, 0, 48),
+    };
+    st = s->use_sm120_pdl
+        ? ps_cuda_launch_groups_pdl(s->k_tc_dflash_refiner_chain, 1, 256, rca, 16, s->stream, 1)
+        : pc_launch_groups(s->k_tc_dflash_refiner_chain, 1, 256, rca, 16, s->stream);
+    return (st == PC_OK) ? 0 : 1;
+}
+
+static int ink_dflash_draft(InkSession *s, const coax_t_InklingDFlashHybridPlan *plan, int count,
+                            int32_t *out_toks, float *out_probs) {
+    CudaDspark *d = &s->dspark;
+    if (!d->ready || !d->is_dflash || count < 1 || count > 15) return 1;
+    if (d->pos + d->pending_got != s->pos || s->pos < 1) return 1;
+    double began = pc_seconds();
+    if (d->pending_got > 0 && ink_dspark_flush_pending(s) != 0) return 1;
+    if (d->pos != s->pos) return 1;
+
+    int clamped = (int)plan->clamped_ngram_count;
+    if (upload_embd_rows_batch(s, plan->input_tokens.e, clamped + 1) != 0) return 1;
+    uint32_t meta_stk[24] = {0};
+    uint32_t *pm = s->dma ? s->dma->dflash_meta : meta_stk;
+    pm[0] = (uint32_t)d->pos;
+    pm[1] = plan->clamped_slot_mask;
+    pm[2] = (uint32_t)clamped;
+    pm[3] = (uint32_t)d->df_has_ref;
+    for (int j = 0; j < 16; j++) pm[4 + j] = (j <= clamped) ? (uint32_t)plan->input_tokens.e[j] : 0u;
+    if (pc_upload(d->dev_meta, pm, 20 * 4, s->stream) != PC_OK) return 1;
+
+    if (!s->no_graph && !s->profile) {
+        if (!d->draft_graph[count]) {
+            int64_t nv_w = s->gguf.hp.n_vocab_unpadded > 0 ? s->gguf.hp.n_vocab_unpadded : s->gguf.hp.n_vocab;
+            size_t fold_win = ((size_t)nv_w * 8u * 18u + 511u) & ~(size_t)511u;
+            if (d->df_has_ref && d->fold_q && fold_win <= (40ULL << 20)) {
+                ink_cuda_set_stream_l2_window(s, d->fold_q, fold_win, INK_CU_ACCESS_PROPERTY_STREAMING);
+            }
+            if (pc_capture_begin(s->stream) != PC_OK) return 1;
+            s->capturing = 1;
+            if (enqueue_dflash_draft_body(s, count) != 0) {
+                PcGraph tmp = NULL; pc_capture_end(s->stream, &tmp); if (tmp) pc_graph_free(tmp);
+                s->capturing = 0;
+                if (s->l2_pinned_bytes > 0) ink_cuda_set_stream_l2_window(s, s->weights, (size_t)s->l2_pinned_bytes, INK_CU_ACCESS_PROPERTY_NORMAL);
+                return 1;
+            }
+            s->capturing = 0;
+            int cap_rc = (pc_capture_end(s->stream, &d->draft_graph[count]) != PC_OK) ? 1 : 0;
+            if (s->l2_pinned_bytes > 0) ink_cuda_set_stream_l2_window(s, s->weights, (size_t)s->l2_pinned_bytes, INK_CU_ACCESS_PROPERTY_NORMAL);
+            if (cap_rc != 0) return 1;
+            began = pc_seconds();
+        }
+        if (pc_replay(d->draft_graph[count], s->stream) != PC_OK) return 1;
+    } else {
+        if (enqueue_dflash_draft_body(s, count) != 0) return 1;
+    }
+
+    uint8_t pkt_stk[1024];
+    uint8_t *pkt = s->dma ? s->dma->dflash_out_pkt : pkt_stk;
+    if (pc_download(pkt, d->draft_toks, 1024, s->stream) != PC_OK ||
+        pc_sync_stream(s->stream) != PC_OK) return 1;
+    const uint32_t *h_toks = (const uint32_t *)(const void *)(pkt + 0);
+    const float    *h_probs = (const float *)(const void *)(pkt + 256);
+    const uint32_t *h_ttoks = (const uint32_t *)(const void *)(pkt + 512);
+    const float    *h_tprobs = (const float *)(const void *)(pkt + 768);
+    double dt = pc_seconds() - began;
+    s->total_gpu_seconds += dt; d->draft_gpu_s += dt; d->last_draft_s = dt;
+    for (int i = 0; i < count; i++) { out_toks[i] = (int32_t)h_toks[i + 1]; out_probs[i] = h_probs[i]; }
+    for (int i = 0; i < 48; i++) { d->last_tree_toks[i] = (int32_t)h_ttoks[i]; d->last_tree_probs[i] = h_tprobs[i]; }
+    d->has_tree_cands = 1;
+    return 0;
+}
+
 int ink_open(const char *gguf_path, const char *kernel_path, int max_ctx, InkSession **out, char *err, size_t err_bytes) {
     return ink_open_lora(gguf_path, kernel_path, NULL, max_ctx, 0, out, err, err_bytes);
 }
@@ -5348,6 +6345,9 @@ int ink_open_ex(const char *gguf_path, const char *kernel_path, int max_ctx,
                 int loop_count_override, InkSession **out, char *err, size_t err_bytes) {
     return ink_open_lora(gguf_path, kernel_path, NULL, max_ctx, loop_count_override, out, err, err_bytes);
 }
+
+static void abort_capture(InkSession *s);
+static int enqueue_body_ex(InkSession *s, int64_t np, int compute_logits, int active_loops);
 
 int ink_open_lora(const char *gguf_path, const char *kernel_path, const char *lora_path, int max_ctx,
                   int loop_count_override, InkSession **out, char *err, size_t err_bytes) {
@@ -5525,6 +6525,23 @@ int ink_open_lora(const char *gguf_path, const char *kernel_path, const char *lo
             (void)pc_kernel(s->module, "ink_tc_dspark_markov_step", &s->k_tc_dspark_markov_step);
             (void)pc_kernel(s->module, "ink_tc_dspark_fold_topk3_s1", &s->k_tc_dspark_fold_topk3_s1);
             (void)pc_kernel(s->module, "ink_tc_dspark_logits_topk3_s2", &s->k_tc_dspark_logits_topk3_s2);
+            (void)pc_kernel(s->module, "ink_tc_dflash_taps_unit_norm", &s->k_tc_dflash_taps_unit_norm);
+            (void)pc_kernel(s->module, "ink_tc_dflash_rmsn_act", &s->k_tc_dflash_rmsn_act);
+            (void)pc_kernel(s->module, "ink_tc_dflash_mix4_rmsn_act", &s->k_tc_dflash_mix4_rmsn_act);
+            (void)pc_kernel(s->module, "ink_tc_dflash_kv_absorb_nl", &s->k_tc_dflash_kv_absorb_nl);
+            (void)pc_kernel(s->module, "ink_tc_dflash_block_prep_nb16", &s->k_tc_dflash_block_prep_nb16);
+            (void)pc_kernel(s->module, "ink_tc_dflash_qkv_rope_nb16", &s->k_tc_dflash_qkv_rope_nb16);
+            (void)pc_kernel(s->module, "ink_tc_dflash_attn_sk_nb16", &s->k_tc_dflash_attn_sk_nb16);
+            (void)pc_kernel(s->module, "ink_tc_dflash_attn_reduce_nb16", &s->k_tc_dflash_attn_reduce_nb16);
+            (void)pc_kernel(s->module, "ink_tc_dflash_silu_act_nb16", &s->k_tc_dflash_silu_act_nb16);
+            (void)pc_kernel(s->module, "ink_tc_dflash_add_res", &s->k_tc_dflash_add_res);
+            (void)pc_kernel(s->module, "ink_tc_dflash_refiner_ctx_prep", &s->k_tc_dflash_refiner_ctx_prep);
+            (void)pc_kernel(s->module, "ink_tc_dflash_topk_s1", &s->k_tc_dflash_topk_s1);
+            (void)pc_kernel(s->module, "ink_tc_dflash_refiner_chain", &s->k_tc_dflash_refiner_chain);
+            (void)pc_kernel(s->module, "ink_tc_dflash_gru_step", &s->k_tc_dflash_gru_step);
+            (void)pc_kernel(s->module, "ink_tc_dflash_logits_s2", &s->k_tc_dflash_logits_s2);
+            (void)pc_kernel(s->module, "ink_tc120_bf16_to_mxfp8_swz16", &s->k_tc120_bf16_to_mxfp8_swz16);
+            (void)pc_kernel(s->module, "ink_tc_f32t_to_bf16_row", &s->k_tc_f32t_to_bf16_row);
             if (getenv("INK_NO_DP4A") == NULL && !s->oracle_q8 && !s->no_mma && !s->no_tables &&
                 s->k_tc_mix_rmsn_q8_1 && s->k_tc_rmsn_q8_1 && s->k_tc_attn_sk_reduce_q8_1 &&
                 s->k_tc_q8_proj_dp4a_nb16 && s->k_tc_q8_gemm_dp4a_nb16_sk &&
@@ -6441,6 +7458,39 @@ int ink_open_lora(const char *gguf_path, const char *kernel_path, const char *lo
     s->pld_ema3 = 0.50f;
     ink_dspark_open(s, gguf_path);
     if (!s->streaming) { free_buf(&s->stage); s->stage_bytes = 0; }
+    if (s->dspark.ready && s->dspark.is_dflash && hp->n_embd == 2304 && !s->no_graph && !s->profile &&
+        getenv("INK_NO_EAGER_GRAPHS") == NULL) {
+        const int df_cnts[3] = {7, 11, 15};
+        for (int ci = 0; ci < 3; ci++) {
+            int cnt = df_cnts[ci];
+            if (!s->dspark.draft_graph[cnt] && pc_capture_begin(s->stream) == PC_OK) {
+                s->capturing = 1;
+                int bad = enqueue_dflash_draft_body(s, cnt);
+                s->capturing = 0;
+                if (bad || pc_capture_end(s->stream, &s->dspark.draft_graph[cnt]) != PC_OK) {
+                    if (bad) abort_capture(s);
+                    s->dspark.draft_graph[cnt] = NULL;
+                }
+            }
+        }
+        int max_warm = s->max_verify_nb < 16 ? s->max_verify_nb : 16;
+        for (int nb = 2; nb <= max_warm; nb++) {
+            for (int tm = 0; tm < 2; tm++) {
+                if (tm == 1 && (nb < 3 || !s->tree_desc_buf)) continue;
+                PcGraph *vg = tm ? &s->tree_verify_graph[nb] : &s->verify_graph[nb];
+                if (*vg || pc_capture_begin(s->stream) != PC_OK) continue;
+                s->capturing = 1; s->spec_recording = 1; s->tree_active = tm;
+                int bad = enqueue_body_ex(s, nb, 2, (int)hp->loop_count);
+                s->tree_active = 0; s->spec_recording = 0; s->capturing = 0;
+                if (bad || pc_capture_end(s->stream, vg) != PC_OK) {
+                    if (bad) abort_capture(s);
+                    *vg = NULL;
+                } else {
+                    s->graph_captures++;
+                }
+            }
+        }
+    }
     *out = s;
     return 0;
 }
@@ -6681,7 +7731,8 @@ void ink_reset(InkSession *s) {
         s->dspark.skip_mult = 1;
         s->dspark.req_rounds = 0;
         s->dspark.req_disabled = 0;
-        s->dspark.util_ema = 1.10f;
+        s->dspark.ema_acc = s->dspark.is_dflash ? 3.5f : 3.0f;
+        s->dspark.util_ema = 1.15f;
     }
 }
 
@@ -6855,15 +7906,17 @@ void ink_prefix_save(InkSession *s, const int32_t *tokens, int n_tokens, int sav
             if (st == PC_OK) s->snaps[slot].swa_win = win;
         }
         if (st == PC_OK && save_ds && s->snaps[slot].swa_kv) {
+            int n_dl = s->dspark.is_dflash ? s->dspark.df_nlayers : 3;
+            int n_swa_dl = (n_dl > 1) ? (n_dl - 1) : 1;
             size_t dkv_b = s->dspark.kv_fp8 ? 1024 : 2048;
             if (!s->snaps[slot].dspark_swa_kv) {
-                s->snaps[slot].dspark_swa_kv = (uint8_t *)malloc((size_t)2 * 2 * 1024 * dkv_b);
+                s->snaps[slot].dspark_swa_kv = (uint8_t *)malloc((size_t)n_swa_dl * 2 * 1024 * dkv_b);
             }
             if (s->snaps[slot].dspark_swa_kv) {
                 int ds_win = (n_tokens < 1024) ? n_tokens : 1024;
                 int ds_p0 = n_tokens - ds_win;
                 uint8_t *sd = s->snaps[slot].dspark_swa_kv;
-                for (int li = 0; st == PC_OK && li < 3; li++) {
+                for (int li = 0; st == PC_OK && li < n_dl; li++) {
                     const CudaDsparkLayer *L = &s->dspark.layers[li];
                     if (!L->is_swa) continue;
                     int cap = L->kv_cap;
@@ -6972,11 +8025,12 @@ int ink_prefix_restore(InkSession *s, const int32_t *tokens, int n_tokens) {
         int ds_has_backup = (s->snaps[best].dspark_swa_kv != NULL && s->snaps[best].dspark_swa_win >= ds_need_win);
         if (ds_swa_live || ds_has_backup) {
             if (!ds_swa_live) {
+                int n_dl = s->dspark.is_dflash ? s->dspark.df_nlayers : 3;
                 size_t dkv_b = s->dspark.kv_fp8 ? 1024 : 2048;
                 int ds_win = s->snaps[best].dspark_swa_win;
                 int ds_p0 = sp - ds_win;
                 const uint8_t *ss = s->snaps[best].dspark_swa_kv;
-                for (int li = 0; st == PC_OK && li < 3; li++) {
+                for (int li = 0; st == PC_OK && li < n_dl; li++) {
                     const CudaDsparkLayer *L = &s->dspark.layers[li];
                     if (!L->is_swa) continue;
                     int cap = L->kv_cap;
@@ -7015,7 +8069,8 @@ int ink_prefix_restore(InkSession *s, const int32_t *tokens, int n_tokens) {
         s->dspark.skip_mult = 1;
         s->dspark.req_rounds = 0;
         s->dspark.req_disabled = 0;
-        s->dspark.util_ema = 1.10f;
+        s->dspark.ema_acc = s->dspark.is_dflash ? 3.5f : 3.0f;
+        s->dspark.util_ema = 1.15f;
     }
     if (sp == n_tokens && s->snaps[best].has_logits) {
         memcpy(s->logits_host, s->snaps[best].logits, (size_t)hp->n_vocab * sizeof(float));
@@ -7544,10 +8599,18 @@ static int enqueue_body_ex(InkSession *s, int64_t np, int compute_logits, int ac
     int end = (int)hp->loop_end;
     int loop_len = end - start;
     int cap_taps = s->dspark.ready ? 1 : 0;
+    int cap_df = (cap_taps && s->dspark.is_dflash) ? 1 : 0;
+    int64_t fin_tap_off = (cap_df ? 4 : 3) * nd;
 
     /* 2. Prelude layers [0 .. start). */
     for (int il = 0; il < start; il++) {
-        if (cap_taps && il == 5) {
+        if (cap_df) {
+            for (int tm = 0; tm < 4; tm++) {
+                if (il == s->dspark.df_tap_slots[tm]) {
+                    CALL(s, K_COPY, nd, a_int(nd), a_f32v(s->cur, 0, nd), a_f32v(s->dspark.taps, (int64_t)tm * nd, nd));
+                }
+            }
+        } else if (cap_taps && il == 5) {
             CALL(s, K_COPY, nd, a_int(nd), a_f32v(s->cur, 0, nd), a_f32v(s->dspark.taps, 0, nd));
         }
         if (do_probe) {
@@ -7620,13 +8683,20 @@ static int enqueue_body_ex(InkSession *s, int64_t np, int compute_logits, int ac
             }
         }
         for (int ip = start; ip < end; ip++) {
-            if (cap_taps && pass == 1 && ip == 11) {
+            int il = (pass == 0) ? ip : (int)hp->n_phys + (pass - 1) * loop_len + (ip - start);
+            int exec_slot = start + pass * loop_len + (ip - start);
+            if (cap_df) {
+                for (int tm = 0; tm < 4; tm++) {
+                    if (exec_slot == s->dspark.df_tap_slots[tm] ||
+                        (active_loops == 2 && pass == 1 && ip == end - 1 && tm == 3)) {
+                        CALL(s, K_COPY, nd, a_int(nd), a_f32v(s->cur, 0, nd), a_f32v(s->dspark.taps, (int64_t)tm * nd, nd));
+                    }
+                }
+            } else if (cap_taps && pass == 1 && ip == 11) {
                 CALL(s, K_COPY, nd, a_int(nd), a_f32v(s->cur, 0, nd), a_f32v(s->dspark.taps, nd, nd));
             } else if (cap_taps && ((pass == 2 && ip == 17) || (active_loops == 2 && pass == 1 && ip == 17))) {
                 CALL(s, K_COPY, nd, a_int(nd), a_f32v(s->cur, 0, nd), a_f32v(s->dspark.taps, 2 * nd, nd));
             }
-            int il = (pass == 0) ? ip : (int)hp->n_phys + (pass - 1) * loop_len + (ip - start);
-            int exec_slot = start + pass * loop_len + (ip - start);
             int use_coop_l = can_coop_layer(s, ip, np, pass > 0);
             if (pass > 0 && !use_coop_l) {
                 /* The four messages of this layer, from the previous pass. */
@@ -7683,6 +8753,13 @@ static int enqueue_body_ex(InkSession *s, int64_t np, int compute_logits, int ac
     /* 4. Coda layers [end .. n_phys). */
     for (int il = end; il < hp->n_phys; il++) {
         int exec_slot = start + (int)hp->loop_count * loop_len + (il - end);
+        if (cap_df) {
+            for (int tm = 0; tm < 4; tm++) {
+                if (exec_slot == s->dspark.df_tap_slots[tm]) {
+                    CALL(s, K_COPY, nd, a_int(nd), a_f32v(s->cur, 0, nd), a_f32v(s->dspark.taps, (int64_t)tm * nd, nd));
+                }
+            }
+        }
         if (do_probe) {
             s->telem_cap_exec_slot = exec_slot;
             if (exec_slot == s->telem_cap_target_moe_slot && s->telem_ev[2]) pc_record(s->telem_ev[2], s->stream);
@@ -7705,28 +8782,28 @@ static int enqueue_body_ex(InkSession *s, int64_t np, int compute_logits, int ac
     if (compute_logits == 2) {
         if (dispatch_spec_logits(s, np, n_blocks) != 0) return 1;
         if (cap_taps) {
-            CALL(s, K_COPY, nd, a_int(nd), a_f32v(s->spec_hidden, 0, nd), a_f32v(s->dspark.taps, 3 * nd, nd));
+            CALL(s, K_COPY, nd, a_int(nd), a_f32v(s->spec_hidden, 0, nd), a_f32v(s->dspark.taps, fin_tap_off, nd));
         }
     } else if (compute_logits) {
         if (cap_taps && np > 1) {
             CALL(s, K_MIX, np, a_int(d), a_int(n_blocks), a_int(1), a_int(stack),
                  a_f32v(s->blocks, 0, INK_MAX_BLOCKS * stack), a_f32v(s->cur, 0, nd),
-                 a_tensor_f32(s, &s->gguf.out_res_query), a_f32v(s->dspark.taps, 3 * nd, nd));
+                 a_tensor_f32(s, &s->gguf.out_res_query), a_f32v(s->dspark.taps, fin_tap_off, nd));
             CALL(s, K_RMSNORM, np, a_int(d), a_int(1), a_f32(hp->rms_eps),
-                 a_f32v(s->dspark.taps, 3 * nd, nd), a_tensor_f32(s, &s->gguf.out_norm),
-                 a_f32v(s->dspark.taps, 3 * nd, nd));
+                 a_f32v(s->dspark.taps, fin_tap_off, nd), a_tensor_f32(s, &s->gguf.out_norm),
+                 a_f32v(s->dspark.taps, fin_tap_off, nd));
         }
         if (dispatch_output_logits(s, np, n_blocks) != 0) return 1;
         if (cap_taps && np == 1) {
-            CALL(s, K_COPY, d, a_int(d), a_f32v(s->norm_buf, 0, d), a_f32v(s->dspark.taps, 3 * d, d));
+            CALL(s, K_COPY, d, a_int(d), a_f32v(s->norm_buf, 0, d), a_f32v(s->dspark.taps, fin_tap_off, d));
         }
     } else if (cap_taps) {
         CALL(s, K_MIX, np, a_int(d), a_int(n_blocks), a_int(1), a_int(stack),
              a_f32v(s->blocks, 0, INK_MAX_BLOCKS * stack), a_f32v(s->cur, 0, nd),
-             a_tensor_f32(s, &s->gguf.out_res_query), a_f32v(s->dspark.taps, 3 * nd, nd));
+             a_tensor_f32(s, &s->gguf.out_res_query), a_f32v(s->dspark.taps, fin_tap_off, nd));
         CALL(s, K_RMSNORM, np, a_int(d), a_int(1), a_f32(hp->rms_eps),
-             a_f32v(s->dspark.taps, 3 * nd, nd), a_tensor_f32(s, &s->gguf.out_norm),
-             a_f32v(s->dspark.taps, 3 * nd, nd));
+             a_f32v(s->dspark.taps, fin_tap_off, nd), a_tensor_f32(s, &s->gguf.out_norm),
+             a_f32v(s->dspark.taps, fin_tap_off, nd));
     }
     if (do_probe && s->telem_ev[7]) pc_record(s->telem_ev[7], s->stream);
     return 0;
@@ -9525,6 +10602,10 @@ void ink_session_get_rc10_stats(const InkSession *s, InkRc10Stats *out) {
     out->zdr_ngram_wipes        = s->zdr_ngram_wipes;
     out->workspace_index_bytes  = s->workspace_index_bytes;
     out->rc10c_exec_mode        = s->rc10c_exec_mode;
+    out->dflash_rounds          = s->dflash_rounds;
+    out->dflash_drafted         = s->dflash_drafted;
+    out->dflash_accepted        = s->dflash_accepted;
+    out->dflash_active          = (s->dspark.ready && s->dspark.is_dflash) ? 1 : 0;
 }
 
 static int run_varloop_fast_one_cuda(InkSession *s, int32_t tok_id, int pos_at, uint32_t out_top2[4]) {
@@ -9604,13 +10685,14 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
     int allow_spec = (!s->is_slot_clone && s->can_verify_nb && compute_logits && !s->profile && getenv("INK_NO_SPEC") == NULL);
     if (allow_spec) {
         int32_t ng_draft[31] = {0};
-        int32_t ds_toks[7] = {0};
-        float ds_probs[7] = {0};
+        int32_t ds_toks[15] = {0};
+        float ds_probs[15] = {0};
         int32_t suf_toks[24] = {0};
         int32_t draft[31] = {0};
         int match_n = 0;
         int ng_len = ink_pld_draft_cuda(s, token_id, ng_draft, &match_n);
-        int ds_len = 0, suf_len = 0;
+        int ng_coalesce_len = ng_len;
+        int ds_len = 0, suf_len = 0, df_deep_ok = 0;
         int max_v_draft = (s->max_verify_nb > 1 ? s->max_verify_nb - 1 : 7);
         if (s->pos + 1 + max_v_draft > s->max_ctx) max_v_draft = s->max_ctx - s->pos - 1;
         if (max_v_draft > 31) max_v_draft = 31;
@@ -9621,19 +10703,67 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
         int used_dspark = 0;
         int tried_dspark = 0;
 
-        /* Prefer zero-cost PLD only on high-confidence >=4-gram matches; otherwise run Native Coax CUDA DSpark! */
-        if (!(ng_len >= 1 && match_n >= 4) &&
+        /* RC-10D: #authority scheduler + Hybrid AST N-gram -> DFlash clamping (B = 12..16), or DSpark fallback! */
+        int ds_skip_now = (s->dspark.ready && s->dspark.skip_countdown > 0) ? 1 : 0;
+        if (ds_skip_now) {
+            s->dspark.skip_countdown--;
+            if (s->dspark.skip_countdown == 0) {
+                if (s->dspark.ema_acc < 1.5f) s->dspark.ema_acc = 1.5f;
+                if (s->dspark.util_ema < 1.02f) s->dspark.util_ema = 1.02f;
+            }
+        } else if (s->dspark.ready && s->dspark.ema_acc < 1.5f) {
+            s->dspark.ema_acc = 1.5f;
+        }
+        coax_t_InklingDFlashSchedDecision sdec = inkling_dflash_select_drafter(
+            1, max_v_draft + 1,
+            (s->dspark.ready && s->dspark.is_dflash) ? 1 : 0,
+            (s->dspark.ready && !s->dspark.is_dflash) ? 1 : 0,
+            s->dspark.ema_acc, s->dspark.ema_acc);
+        int df_mode = (sdec.status == COAX_InklingLoopStatus_ok) ? (int)sdec.drafter_mode : 0;
+        int pure_ng_bypass = s->dspark.is_dflash ? (ng_len >= 5 && match_n >= 4) : (ng_len >= 1 && match_n >= 4);
+        if (!pure_ng_bypass && !ds_skip_now && df_mode > 0 &&
             s->dspark.ready && !s->dspark.req_disabled &&
             s->dspark.pos + s->dspark.pending_got == s->pos &&
-            s->pos >= 1 && s->pos + 1 < s->max_ctx && s->dspark.skip_countdown == 0) {
+            s->pos >= 1 && s->pos + 1 < s->max_ctx) {
             int max_c = s->max_ctx - s->pos - 1;
-            const char *k_env = getenv("INK_DSPARK_K");
-            int def_k = s->sm120_tc_ready ? 7 : 5;
-            int k_cap = (k_env && atoi(k_env) >= 1 && atoi(k_env) <= 7) ? atoi(k_env) : def_k;
-            if (max_c > k_cap) max_c = k_cap;
+            int draft_ok = 0, ng_clamp = 0;
             tried_dspark = 1;
-            if (ink_dspark_draft(s, token_id, max_c, ds_toks, ds_probs) == 0) {
+            if (s->dspark.is_dflash) {
+                int b_cap = (s->dspark.ema_acc >= 6.2f) ? 15 : ((s->dspark.ema_acc >= 5.2f) ? 11 : 7);
+                if (b_cap > s->dspark.df_block_size - 1) b_cap = s->dspark.df_block_size - 1;
+                if (sdec.draft_budget > 0 && sdec.draft_budget < b_cap) b_cap = (int)sdec.draft_budget;
+                const char *dfk_env = getenv("INK_DFLASH_K");
+                if (dfk_env && atoi(dfk_env) >= 7 && atoi(dfk_env) <= 15) b_cap = atoi(dfk_env);
+                if (max_c > b_cap) max_c = b_cap;
+                if (max_c >= 7) {
+                    ng_clamp = (match_n >= 3 && ng_len >= 1 && ng_len <= 4) ? ng_len : 0;
+                    coax_rv_s32 ngrv = { .data = ng_draft, .count = ng_len };
+                    coax_t_InklingDFlashHybridPlan hplan = inkling_dflash_plan_ngram_hybrid(
+                        max_c + 1, hp->n_vocab, token_id, ng_clamp, ngrv);
+                    if (hplan.status == COAX_InklingLoopStatus_ok && !hplan.bypass_dflash &&
+                        ink_dflash_draft(s, &hplan, max_c, ds_toks, ds_probs) == 0) {
+                        draft_ok = 1;
+                        if (hplan.clamped_ngram_count > 0) ng_coalesce_len = 0;
+                    }
+                }
+            } else {
+                const char *k_env = getenv("INK_DSPARK_K");
+                int def_k = s->sm120_tc_ready ? 7 : 5;
+                int k_cap = (k_env && atoi(k_env) >= 1 && atoi(k_env) <= 7) ? atoi(k_env) : def_k;
+                if (max_c > k_cap) max_c = k_cap;
+                if (ink_dspark_draft(s, token_id, max_c, ds_toks, ds_probs) == 0) draft_ok = 1;
+            }
+            if (draft_ok) {
                 ds_len = max_c;
+                if (s->dspark.is_dflash && ds_len > 7) {
+                    float cum7 = 1.0f;
+                    for (int k7 = 0; k7 < 7; k7++) cum7 *= ds_probs[k7];
+                    if (cum7 >= 0.45f) df_deep_ok = 1;
+                    else ds_len = 7;
+                }
+                if (s->dspark.is_dflash && ng_clamp == 0 && min_cum > 0.0f && ds_len > 3 && ds_probs[0] < 0.42f) {
+                    ds_len = (ds_probs[0] < 0.24f) ? 0 : 3;
+                }
                 /* Zero-cost 0.010 us AST N-gram suffix continuation after DSpark chain! */
                 int dm_pre = 0;
                 float cum_p = 1.0f, e_pre = 0.0f;
@@ -9653,6 +10783,10 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
                     coax_rv_u64 k_rv   = { .data = s->ngram_keys, .count = INK_NGRAM_TOTAL };
                     coax_rv_u32 r_rv   = { .data = s->ngram_refs, .count = INK_NGRAM_TOTAL };
                     int max_suf = s->sm120_tc_ready ? 24 : 8;
+                    if (s->dspark.is_dflash) {
+                        int df_suf_cap = (15 - dm_pre > 0) ? (15 - dm_pre) : 0;
+                        if (max_suf > df_suf_cap) max_suf = df_suf_cap;
+                    }
                     for (int shop = 0; shop < 3 && dm_pre + suf_len < max_v_draft && suf_len < max_suf &&
                          s->pos + 1 + dm_pre + suf_len <= s->max_ctx; shop++) {
                         int rem_m = max_v_draft - dm_pre - suf_len;
@@ -9678,17 +10812,19 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
         }
 
         int m = 0;
+        float chain_eacc = 0.0f;
         if (max_v_draft >= 1) {
-            coax_rv_s32 ng_rv  = { .data = ng_draft, .count = ng_len };
+            coax_rv_s32 ng_rv  = { .data = ng_draft, .count = ng_coalesce_len };
             coax_rv_s32 ds_rv  = { .data = ds_toks,  .count = ds_len };
             coax_rv_f32 dsp_rv = { .data = ds_probs, .count = ds_len };
             coax_rv_s32 suf_rv = { .data = suf_toks, .count = suf_len };
             coax_v_s32  out_v  = { .data = draft,    .count = max_v_draft };
             coax_t_InklingDraftCoalesceResult cr = inkling_draft_tree_coalesce(
-                ng_rv, ng_len, match_n, ds_rv, dsp_rv, ds_len, suf_rv, suf_len,
+                ng_rv, ng_coalesce_len, match_n, ds_rv, dsp_rv, ds_len, suf_rv, suf_len,
                 max_v_draft, min_cum, min_eacc, out_v);
             if (cr.status == COAX_InklingLoopStatus_ok && cr.count > 0) {
                 m = (int)cr.count;
+                chain_eacc = cr.expected_acc;
                 used_dspark = (cr.source == 2 || cr.source == 3) ? 1 : 0;
             }
         }
@@ -9696,25 +10832,27 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
             /* Low-confidence token: skip verify and run fast B=1 instead of losing on m=1! */
             s->dspark.rounds++;
             s->dspark.req_rounds++;
+            if (s->dspark.is_dflash) s->dflash_rounds++;
             s->dspark.ema_acc = 0.80f * s->dspark.ema_acc;
             double b1 = s->dspark.b1_ema_s > 1e-4 ? s->dspark.b1_ema_s : 0.0109;
             double denom = s->dspark.last_draft_s + b1;
             float util = (denom > 1e-6) ? (float)(b1 / denom) : 0.8f;
             s->dspark.util_ema = 0.70f * s->dspark.util_ema + 0.30f * util;
-            if (s->dspark.req_rounds >= 3 && s->dspark.util_ema < 0.94f) {
-                s->dspark.skip_countdown = 6 * s->dspark.skip_mult;
-                if (s->dspark.skip_mult < 4) s->dspark.skip_mult *= 2;
+            float util_thr = s->dspark.is_dflash ? 0.85f : 0.94f;
+            if (s->dspark.req_rounds >= 3 && s->dspark.util_ema < util_thr) {
+                s->dspark.skip_countdown = s->dspark.is_dflash ? 2 : (6 * s->dspark.skip_mult);
+                if (!s->dspark.is_dflash && s->dspark.skip_mult < 4) s->dspark.skip_mult *= 2;
             }
         }
 
         /* RC-10E (psionic#1261): Confidence-guided branching tree verification when DSpark Top-3 emits alternative branches! */
         if (used_dspark && suf_len == 0 && s->dspark.has_tree_cands && s->tree_desc_buf && s->tree_path_buf &&
             m >= 1 && max_v_draft >= 2 && getenv("INK_NO_TREE_SPEC") == NULL) {
-            int32_t c_par[32], c_tok[32], spine_idx[8];
+            int32_t c_par[32], c_tok[32], spine_idx[16];
             float c_prb[32];
             int nc = 0;
             spine_idx[0] = -1;
-            for (int step = 0; step < ds_len && nc + 3 <= 32; step++) {
+            for (int step = 0; step < ds_len && step < 16 && nc + 3 <= 32; step++) {
                 int par_cand = (step == 0) ? -1 : spine_idx[step - 1];
                 if (step > 0 && par_cand < 0) break;
                 spine_idx[step] = -1;
@@ -9731,9 +10869,10 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
                 if (c_par[ci] == -1 && ci != spine_idx[0]) { alt0_cand = ci; break; }
             }
             if (alt0_cand >= 0 && ds_len >= 2) {
+                int alt_sl = s->dspark.is_dflash ? 15 : 7;
                 for (int r = 0; r < 3 && nc < 32; r++) {
-                    int32_t tk = s->dspark.last_tree_toks[7 * 3 + r];
-                    float pr = s->dspark.last_tree_probs[7 * 3 + r];
+                    int32_t tk = s->dspark.last_tree_toks[alt_sl * 3 + r];
+                    float pr = s->dspark.last_tree_probs[alt_sl * 3 + r];
                     if (tk < 0 || tk >= hp->n_vocab || pr < 0.08f) continue;
                     c_par[nc] = alt0_cand; c_tok[nc] = tk; c_prb[nc] = pr; nc++;
                 }
@@ -9743,8 +10882,13 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
             uint8_t t_dep[32] = {0};
             uint32_t t_msk[32] = {0};
             int max_tnodes = 1 + max_v_draft;
+            if (s->dspark.is_dflash) {
+                int tcap = df_deep_ok ? 16 : 8;
+                if (max_tnodes > tcap) max_tnodes = tcap;
+            }
             int max_tdepth = s->max_ctx - s->pos - 1;
-            if (max_tdepth > 7) max_tdepth = 7;
+            int dep_cap = s->dspark.is_dflash ? 15 : 7;
+            if (max_tdepth > dep_cap) max_tdepth = dep_cap;
             coax_t_InklingTreeBuildResult tb = inkling_tree_build_confidence(
                 token_id, (coax_rv_s32){c_par, nc}, (coax_rv_s32){c_tok, nc}, (coax_rv_f32){c_prb, nc},
                 nc, max_tnodes, max_tdepth, min_cum,
@@ -9754,7 +10898,11 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
             if (tb.status == COAX_InklingLoopStatus_ok && tb.nb >= 3) {
                 for (int ti = 1; ti < (int)tb.nb; ti++) if (t_par[ti] != ti - 1) { has_branch = 1; break; }
             }
-            if (has_branch && tb.expected_acc >= min_eacc) {
+            float tree_min_eacc = min_eacc;
+            if (s->sm120_tc_ready && s->dspark.is_dflash && chain_eacc + 0.65f > tree_min_eacc) {
+                tree_min_eacc = chain_eacc + 0.65f;
+            }
+            if (has_branch && tb.expected_acc >= tree_min_eacc) {
                 if (s->dspark.ready && s->dspark.pending_got > 0) {
                     if (ink_dspark_flush_pending(s) != 0) return 1;
                 }
@@ -9775,15 +10923,20 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
                 s->tree_rounds++; s->tree_nodes_verified += (uint64_t)tnb; s->tree_accepted += (uint64_t)n_acc;
                 s->dspark.rounds++; s->dspark.req_rounds++;
                 s->dspark.drafted += (uint64_t)(tnb - 1); s->dspark.accepted += (uint64_t)n_acc;
+                if (s->dspark.is_dflash) {
+                    s->dflash_rounds++;
+                    s->dflash_drafted += (uint64_t)(tnb - 1);
+                    s->dflash_accepted += (uint64_t)n_acc;
+                }
                 s->dspark.ema_acc = 0.75f * s->dspark.ema_acc + 0.25f * (float)n_acc;
-                double b1 = s->dspark.b1_ema_s > 1e-4 ? s->dspark.b1_ema_s : 0.0060;
+                double b1 = s->dspark.b1_ema_s > 1e-4 ? s->dspark.b1_ema_s : 0.0095;
                 double round_s = s->dspark.last_draft_s + s->dspark.last_verify_s;
                 float util = (round_s > 1e-6) ? (float)((double)(1 + n_acc) * b1 / round_s) : 1.0f;
                 s->dspark.util_ema = 0.70f * s->dspark.util_ema + 0.30f * util;
                 if (util >= 1.05f) s->dspark.skip_mult = 1;
-                else if (s->dspark.req_rounds >= 3 && s->dspark.util_ema < 0.94f) {
-                    s->dspark.skip_countdown = 6 * s->dspark.skip_mult;
-                    if (s->dspark.skip_mult < 4) s->dspark.skip_mult *= 2;
+                else if (s->dspark.req_rounds >= 3 && s->dspark.util_ema < (s->dspark.is_dflash ? 0.85f : 0.94f)) {
+                    s->dspark.skip_countdown = s->dspark.is_dflash ? 2 : (6 * s->dspark.skip_mult);
+                    if (!s->dspark.is_dflash && s->dspark.skip_mult < 4) s->dspark.skip_mult *= 2;
                 }
                 s->spec_rounds++; s->spec_drafted += (uint64_t)(tnb - 1); s->spec_accepted += (uint64_t)n_acc;
                 ink_sess_hist_push(s, token_id);
@@ -9830,6 +10983,11 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
                 s->dspark.req_rounds++;
                 s->dspark.drafted += (uint64_t)m;
                 s->dspark.accepted += (uint64_t)n_acc;
+                if (s->dspark.is_dflash) {
+                    s->dflash_rounds++;
+                    s->dflash_drafted += (uint64_t)m;
+                    s->dflash_accepted += (uint64_t)n_acc;
+                }
                 s->dspark.ema_acc = 0.75f * s->dspark.ema_acc + 0.25f * (float)n_acc;
                 double b1 = s->dspark.b1_ema_s > 1e-4 ? s->dspark.b1_ema_s : 0.0109;
                 double round_s = s->dspark.last_draft_s + s->dspark.last_verify_s;
@@ -9837,9 +10995,9 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
                 s->dspark.util_ema = 0.70f * s->dspark.util_ema + 0.30f * util;
                 if (util >= 1.05f) {
                     s->dspark.skip_mult = 1;
-                } else if (s->dspark.req_rounds >= 3 && s->dspark.util_ema < 0.94f) {
-                    s->dspark.skip_countdown = 6 * s->dspark.skip_mult;
-                    if (s->dspark.skip_mult < 4) s->dspark.skip_mult *= 2;
+                } else if (s->dspark.req_rounds >= 3 && s->dspark.util_ema < (s->dspark.is_dflash ? 0.85f : 0.94f)) {
+                    s->dspark.skip_countdown = s->dspark.is_dflash ? 2 : (6 * s->dspark.skip_mult);
+                    if (!s->dspark.is_dflash && s->dspark.skip_mult < 4) s->dspark.skip_mult *= 2;
                 }
                 if (getenv("INK_DSPARK_TRACE") != NULL) {
                     fprintf(stderr, "[CUDA-DSPARK pos=%d m=%d acc=%d avg=%.2f ema=%.2f util=%.2f(ema=%.2f) sk=%d dr=%.2fms vf=%.2fms b1=%.2fms]\n",

@@ -6517,6 +6517,7 @@ static int handle_metrics(Server *sv, int fd, const char *origin, int keep_alive
                  mid, rc10.sm120_fp4_fp8_active);
         buf_adds(&out, line);
         char rc10_ext[2048];
+        double df_avg = rc10.dflash_rounds > 0 ? ((double)rc10.dflash_accepted / (double)rc10.dflash_rounds) : 0.0;
         snprintf(rc10_ext, sizeof rc10_ext,
                  "# TYPE psionic_rc10_tree_rounds_total counter\n"
                  "psionic_rc10_tree_rounds_total{model_name=\"%s\"} %llu\n"
@@ -6529,13 +6530,25 @@ static int handle_metrics(Server *sv, int fd, const char *origin, int keep_alive
                  "# TYPE psionic_rc10_workspace_index_bytes gauge\n"
                  "psionic_rc10_workspace_index_bytes{model_name=\"%s\"} %lld\n"
                  "# TYPE psionic_rc10_exec_mode gauge\n"
-                 "psionic_rc10_exec_mode{model_name=\"%s\"} %d\n",
+                 "psionic_rc10_exec_mode{model_name=\"%s\"} %d\n"
+                 "# TYPE psionic_rc10_dflash_rounds_total counter\n"
+                 "psionic_rc10_dflash_rounds_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_dflash_drafted_total counter\n"
+                 "psionic_rc10_dflash_drafted_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_dflash_accepted_total counter\n"
+                 "psionic_rc10_dflash_accepted_total{model_name=\"%s\"} %llu\n"
+                 "# TYPE psionic_rc10_dflash_avg_accept_len gauge\n"
+                 "psionic_rc10_dflash_avg_accept_len{model_name=\"%s\"} %.4f\n",
                  mid, (unsigned long long)rc10.tree_rounds,
                  mid, (unsigned long long)rc10.tree_nodes_verified,
                  mid, (unsigned long long)rc10.tree_accepted,
                  mid, (unsigned long long)rc10.zdr_ngram_wipes,
                  mid, (long long)rc10.workspace_index_bytes,
-                 mid, rc10.rc10c_exec_mode);
+                 mid, rc10.rc10c_exec_mode,
+                 mid, (unsigned long long)rc10.dflash_rounds,
+                 mid, (unsigned long long)rc10.dflash_drafted,
+                 mid, (unsigned long long)rc10.dflash_accepted,
+                 mid, df_avg);
         buf_adds(&out, rc10_ext);
     }
 #ifdef INKLING_HAS_BATCH_SCHEDULER
@@ -7080,6 +7093,8 @@ int main(int argc, char **argv) {
         if ((!strcmp(argv[i], "--model") || !strcmp(argv[i], "-m")) && i + 1 < argc) gguf = argv[++i];
         else if ((!strcmp(argv[i], "--kernels") || !strcmp(argv[i], "--metal")) && i + 1 < argc) metal = argv[++i];
         else if (!strcmp(argv[i], "--lora") && i + 1 < argc) lora = argv[++i];
+        else if (!strcmp(argv[i], "--dflash") && i + 1 < argc) ink_set_default_dflash_path(argv[++i]);
+        else if (!strcmp(argv[i], "--no-dflash")) ink_set_default_dflash_path("0");
         else if ((!strcmp(argv[i], "--mmproj") || !strcmp(argv[i], "--vision")) && i + 1 < argc) vision_path = argv[++i];
         else if (!strcmp(argv[i], "--verify-signer") && i + 1 < argc) verify_signer = argv[++i];
         else if (!strcmp(argv[i], "--verify-pq-signer") && i + 1 < argc) verify_pq_signer = argv[++i];

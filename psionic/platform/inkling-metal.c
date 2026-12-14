@@ -3,6 +3,7 @@
 #include "metal-host.h"
 #include "json-schema.h"
 #include "inkling-workspace.h"
+#include "inkling-dflash.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -265,6 +266,11 @@ enum {
     K_TREE_KV_COMPACT_LAYER,
     K_DSPARK_FOLD_TOPK3_S1,
     K_DSPARK_LOGITS_TOPK3_S2,
+    K_DFLASH_TAPS_UNIT_NORM,
+    K_DFLASH_RMSN_BF16,
+    K_DFLASH_BLOCK_PREP_NB16,
+    K_DFLASH_QKV_ROPE_ATTN_NB16,
+    K_DFLASH_TOPK_S1,
     K_COUNT
 };
 
@@ -504,6 +510,11 @@ static const char *const k_names[K_COUNT] = {
     "ink_tree_kv_compact_layer",
     "ink_dspark_fold_topk3_s1",
     "ink_dspark_logits_topk3_s2",
+    "ink_dflash_taps_unit_norm",
+    "ink_dflash_rmsn_bf16",
+    "ink_dflash_block_prep_nb16",
+    "ink_dflash_qkv_rope_attn_nb16",
+    "ink_dflash_topk_s1",
 };
 
 static const int64_t k_lanes[K_COUNT] = {
@@ -742,6 +753,11 @@ static const int64_t k_lanes[K_COUNT] = {
     256,    /* K_TREE_KV_COMPACT_LAYER */
     256,    /* K_DSPARK_FOLD_TOPK3_S1 */
     64,     /* K_DSPARK_LOGITS_TOPK3_S2 */
+    256,    /* K_DFLASH_TAPS_UNIT_NORM */
+    256,    /* K_DFLASH_RMSN_BF16 */
+    256,    /* K_DFLASH_BLOCK_PREP_NB16 */
+    256,    /* K_DFLASH_QKV_ROPE_ATTN_NB16 */
+    256,    /* K_DFLASH_TOPK_S1 */
 };
 
 typedef struct {
@@ -820,8 +836,39 @@ typedef struct {
     MtpSpan mh_hidden_b;     /* [2304] bf16 */
     MtpSpan mh_rnn_w;        /* [768, 5120] bf16 */
     MtpSpan fuse_weight;     /* [4, 4] bf16 */
-    float fuse_alpha[4][4];  /* softmax(fuse_weight, axis=-1) */
-    DsparkLayer layers[3];
+    float fuse_alpha[6][4];  /* softmax(fuse_weight) or DFlash tap_mix [nl+1, 4] */
+    DsparkLayer layers[INK_DFLASH_MAX_LAYERS];
+
+    /* RC-10D (psionic#1259): 5-Tap Parallel DFlash (B = 8..16, K = 7..15) state */
+    int is_dflash;
+    int df_has_tap_mix;
+    int df_num_layers;
+    int df_inter;
+    int df_block_size;
+    int df_swa;
+    int df_has_refiner;
+    int df_tok_cb_rows;
+    float df_rms_eps;
+    int32_t df_tap_slots[5];
+    MtpSpan df_fc;
+    MtpSpan df_hidden_norm;
+    MtpSpan df_slot_mask;
+    MtpSpan df_ref_ctx_norm;
+    MtpSpan df_ref_hid_w;
+    MtpSpan df_ref_hid_b;
+    MtpSpan df_ref_rnn_w;
+    MtpSpan df_ref_rnn_b;
+    MtpSpan df_ref_tok_proj;
+    MtpSpan df_ref_tok_cb;
+    PmBuffer df_cat_bf16;
+    PmBuffer df_ctx_f32;
+    PmBuffer df_clamp_embs;
+    PmBuffer df_fold_w_bf16;
+    PmBuffer df_tok_cb_bf16;
+    PmBuffer df_s1_ms;
+    uint64_t dflash_rounds;
+    uint64_t dflash_drafted;
+    uint64_t dflash_accepted;
 
     PmBuffer inv_freq;       /* [64] f32 RoPE inverse frequencies (theta=1e6) */
     PmBuffer rnn_w_step;     /* [768 * 512] bf16 (u16) */
@@ -870,8 +917,8 @@ typedef struct {
     PmBuffer tree_toks;      /* [8 * 3] u32 top-3 tokens per step + alt step */
     PmBuffer tree_probs;     /* [8 * 3] f32 top-3 probs per step + alt step */
     int      has_tree_cands;
-    int32_t  last_tree_toks[24];
-    float    last_tree_probs[24];
+    int32_t  last_tree_toks[48];
+    float    last_tree_probs[48];
 
     int pos;
     int pending_pos0;
@@ -3841,13 +3888,30 @@ static int mtp_find_span(const char *hdr, int64_t data_start, size_t file_size,
     return 0;
 }
 
+static char g_ink_default_dflash_path[1024] = "";
+
+void ink_set_default_dflash_path(const char *path) {
+    if (!path || !path[0]) {
+        g_ink_default_dflash_path[0] = '\0';
+        return;
+    }
+    snprintf(g_ink_default_dflash_path, sizeof g_ink_default_dflash_path, "%s", path);
+}
+
 static void ink_dspark_close(InkSession *s) {
     if (!s) return;
     DsparkState *d = &s->dspark;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < INK_DFLASH_MAX_LAYERS; i++) {
         pm_free(d->layers[i].kv_k); d->layers[i].kv_k = NULL;
         pm_free(d->layers[i].kv_v); d->layers[i].kv_v = NULL;
     }
+    pm_free(d->df_cat_bf16); d->df_cat_bf16 = NULL;
+    pm_free(d->df_ctx_f32); d->df_ctx_f32 = NULL;
+    pm_free(d->df_clamp_embs); d->df_clamp_embs = NULL;
+    pm_free(d->df_fold_w_bf16); d->df_fold_w_bf16 = NULL;
+    pm_free(d->df_tok_cb_bf16); d->df_tok_cb_bf16 = NULL;
+    pm_free(d->df_s1_ms); d->df_s1_ms = NULL;
+    d->is_dflash = 0;
     pm_free(d->inv_freq); d->inv_freq = NULL;
     pm_free(d->rnn_w_step); d->rnn_w_step = NULL;
     pm_free(d->rnn_w_ctx); d->rnn_w_ctx = NULL;
@@ -3906,9 +3970,257 @@ static void ink_dspark_close(InkSession *s) {
     d->ready = 0;
 }
 
+static MtpSpan df_span_to_mtp(const InkDFlashSpan *sp) {
+    MtpSpan m = { .off = sp->off, .bytes = sp->bytes };
+    return m;
+}
+
+static int ink_dflash_open_into(InkSession *s, const char *df_path) {
+    DsparkState *d = &s->dspark;
+    const InkHParams *hp = &s->gguf.hp;
+    if (!s->can_verify_nb || !s->fast_buf ||
+        (s->fast_output_s.qs.off < 0 && s->gguf.output.type != INK_GGML_Q8_0)) return 1;
+    if (s->budget.device_ram_mb > 0 && s->budget.headroom_mb < 1536) return 1;
+
+    FILE *f = fopen(df_path, "rb");
+    if (!f) return 1;
+    InkDFlashParsed P;
+    if (ink_dflash_parse_safetensors(f, &P) != 0) { fclose(f); return 1; }
+    fclose(f);
+    if (P.num_q_heads != 24 || P.num_kv_heads != 8 || P.head_dim != 128) return 1;
+
+    int total_exec_slots = (int)(hp->loop_start + hp->loop_count * (hp->loop_end - hp->loop_start) + (hp->n_phys - hp->loop_end));
+    coax_t_InklingDFlashConfig acfg = {
+        .hidden_size = P.hidden_size, .num_layers = P.num_layers, .intermediate_size = P.intermediate_size,
+        .num_q_heads = P.num_q_heads, .num_kv_heads = P.num_kv_heads, .head_dim = P.head_dim,
+        .block_size = P.block_size, .sliding_window = P.sliding_window,
+        .rms_norm_eps = P.rms_norm_eps, .rope_theta = P.rope_theta,
+    };
+    for (int i = 0; i < 5; i++) acfg.target_tap_slots.e[i] = P.target_tap_slots[i];
+    if (inkling_dflash_admit_config(acfg, hp->n_embd, total_exec_slots) != COAX_InklingLoopStatus_ok) return 1;
+
+    int fd = open(df_path, O_RDONLY);
+    if (fd < 0) return 1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 64) { close(fd); return 1; }
+    size_t page = (size_t)getpagesize();
+    size_t msize = ((size_t)st.st_size + page - 1) & ~(page - 1);
+    void *map = mmap(NULL, msize, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map == MAP_FAILED) { close(fd); return 1; }
+    d->fd = fd; d->map = map; d->map_size = msize;
+    if (pm_wrap(map, msize, &d->mtp_buf) != PM_OK) { ink_dspark_close(s); return 1; }
+
+    int64_t d_dim = P.hidden_size, nl = P.num_layers, inter = P.intermediate_size;
+    int64_t nv = hp->n_vocab_unpadded > 0 ? hp->n_vocab_unpadded : hp->n_vocab;
+    int64_t pb = s->prefill_b;
+    d->is_dflash = 1;
+    d->df_has_tap_mix = P.has_tap_mix;
+    d->df_num_layers = (int)nl;
+    d->df_inter = (int)inter;
+    d->df_block_size = P.block_size;
+    d->df_swa = P.sliding_window;
+    d->df_has_refiner = P.has_refiner;
+    d->df_tok_cb_rows = P.tok_cb_rows;
+    d->df_rms_eps = P.rms_norm_eps;
+    for (int i = 0; i < 5; i++) d->df_tap_slots[i] = P.target_tap_slots[i];
+    if (P.has_tap_mix) {
+        const uint16_t *tm_raw = (const uint16_t *)((const uint8_t *)map + P.tap_mix.off);
+        for (int r = 0; r <= nl; r++) {
+            for (int c = 0; c < 4; c++) d->fuse_alpha[r][c] = bf16_to_f32_host(tm_raw[r * 4 + c]);
+        }
+    }
+    d->df_fc = df_span_to_mtp(&P.fc_weight);
+    d->df_hidden_norm = df_span_to_mtp(&P.hidden_norm);
+    d->df_slot_mask = df_span_to_mtp(&P.slot_mask_embed);
+    d->norm_w = df_span_to_mtp(&P.norm_weight);
+    for (int i = 0; i < nl; i++) {
+        DsparkLayer *L = &d->layers[i];
+        L->is_swa = (i == 1) ? 0 : 1;
+        int swa_cap = P.sliding_window + (int)pb;
+        L->kv_cap = L->is_swa ? (swa_cap < s->max_ctx ? swa_cap : s->max_ctx) : s->max_ctx;
+        if (P.has_tap_mix) L->dflare_norm = df_span_to_mtp(&P.layers[i].dflare_norm);
+        L->input_ln = df_span_to_mtp(&P.layers[i].input_ln);
+        L->post_attn_ln = df_span_to_mtp(&P.layers[i].post_attn_ln);
+        L->q_norm = df_span_to_mtp(&P.layers[i].q_norm);
+        L->k_norm = df_span_to_mtp(&P.layers[i].k_norm);
+        L->k_norm_ctx = df_span_to_mtp(&P.layers[i].k_norm_ctx);
+        L->q_proj = df_span_to_mtp(&P.layers[i].q_proj);
+        L->k_proj = df_span_to_mtp(&P.layers[i].k_proj);
+        L->v_proj = df_span_to_mtp(&P.layers[i].v_proj);
+        L->k_proj_ctx = df_span_to_mtp(&P.layers[i].k_proj_ctx);
+        L->v_proj_ctx = df_span_to_mtp(&P.layers[i].v_proj_ctx);
+        L->o_proj = df_span_to_mtp(&P.layers[i].o_proj);
+        L->gate_proj = df_span_to_mtp(&P.layers[i].gate_proj);
+        L->up_proj = df_span_to_mtp(&P.layers[i].up_proj);
+        L->down_proj = df_span_to_mtp(&P.layers[i].down_proj);
+        if (alloc_buf_unset(s, &L->kv_k, (size_t)L->kv_cap * 1024 * 2) ||
+            alloc_buf_unset(s, &L->kv_v, (size_t)L->kv_cap * 1024 * 2)) {
+            ink_dspark_close(s); return 1;
+        }
+    }
+    if (alloc_buf_unset(s, &d->inv_freq, 64 * 4) ||
+        alloc_buf_unset(s, &d->taps, (size_t)5 * (size_t)pb * (size_t)d_dim * 4) ||
+        alloc_buf(s, &d->last_taps, (size_t)5 * (size_t)d_dim * 4) ||
+        alloc_buf_unset(s, &d->df_cat_bf16, (size_t)pb * 5 * (size_t)d_dim * 2) ||
+        alloc_buf_unset(s, &d->df_ctx_f32, (size_t)pb * (size_t)d_dim * 4) ||
+        alloc_buf_unset(s, &d->ctx_bf16, (size_t)pb * (size_t)d_dim * 2) ||
+        alloc_buf_unset(s, &d->ctx_k_f32, (size_t)pb * 1024 * 4) ||
+        alloc_buf_unset(s, &d->ctx_v_f32, (size_t)pb * 1024 * 4) ||
+        alloc_buf(s, &d->df_clamp_embs, 16 * (size_t)d_dim * 4) ||
+        alloc_buf_unset(s, &d->anchor_emb, (size_t)d_dim * 4) ||
+        alloc_buf_unset(s, &d->res, 16 * (size_t)d_dim * 4) ||
+        alloc_buf_unset(s, &d->x_bf16, 16 * (size_t)d_dim * 2) ||
+        alloc_buf_unset(s, &d->x_f32, 16 * (size_t)d_dim * 4) ||
+        alloc_buf_unset(s, &d->q_f32, 16 * 3072 * 4) ||
+        alloc_buf_unset(s, &d->k_f32, 16 * 1024 * 4) ||
+        alloc_buf_unset(s, &d->v_f32, 16 * 1024 * 4) ||
+        alloc_buf_unset(s, &d->attn_bf16, 16 * 3072 * 2) ||
+        alloc_buf_unset(s, &d->tmp_f32, 16 * (size_t)d_dim * 4) ||
+        alloc_buf_unset(s, &d->gate_f32, 16 * (size_t)inter * 4) ||
+        alloc_buf_unset(s, &d->up_f32, 16 * (size_t)inter * 4) ||
+        alloc_buf_unset(s, &d->mlp_bf16, 16 * (size_t)inter * 2) ||
+        alloc_buf(s, &d->fold_b, (size_t)nv * 4) ||
+        alloc_buf_unset(s, &d->base_logits, (size_t)15 * (size_t)nv * 4) ||
+        alloc_buf_unset(s, &d->s1_m, 15 * 64 * 2 * 4) ||
+        alloc_buf_unset(s, &d->s1_i, 15 * 64 * 2 * 4) ||
+        alloc_buf_unset(s, &d->df_s1_ms, 15 * 64 * 2 * 4)) {
+        ink_dspark_close(s); return 1;
+    }
+    float *ifreq = (float *)pm_contents(d->inv_freq);
+    for (int i = 0; i < 64; i++) ifreq[i] = powf(P.rope_theta, -(float)(2 * i) / 128.0f);
+    pm_mark_readonly(d->inv_freq);
+    if (P.has_refiner) {
+        d->df_ref_ctx_norm = df_span_to_mtp(&P.ref_ctx_norm);
+        d->df_ref_rnn_w = df_span_to_mtp(&P.ref_rnn_w);
+        d->df_ref_rnn_b = df_span_to_mtp(&P.ref_rnn_b);
+        d->df_ref_hid_w = df_span_to_mtp(&P.ref_hid_w);
+        d->df_ref_hid_b = df_span_to_mtp(&P.ref_hid_b);
+        d->df_ref_tok_proj = df_span_to_mtp(&P.ref_tok_proj);
+        d->df_ref_tok_cb = df_span_to_mtp(&P.ref_tok_cb);
+        if (alloc_buf_unset(s, &d->f_rnn_bf16, (size_t)d_dim * 2) ||
+            alloc_buf_unset(s, &d->markov_in_bf16, 15 * 2 * (size_t)d_dim * 2) ||
+            alloc_buf_unset(s, &d->rnn_ctx, 15 * 768 * 4) ||
+            alloc_buf_unset(s, &d->rnn_w_step, 768 * 512 * 2) ||
+            alloc_buf_unset(s, &d->rnn_w_ctx, (size_t)768 * 2 * (size_t)d_dim * 2) ||
+            alloc_buf(s, &d->df_fold_w_bf16, (size_t)nv * 256 * 2) ||
+            alloc_buf(s, &d->df_tok_cb_bf16, (size_t)nv * 256 * 2)) {
+            ink_dspark_close(s); return 1;
+        }
+        int64_t rcols = 512 + 2 * d_dim;
+        const uint16_t *rw = (const uint16_t *)((const uint8_t *)map + P.ref_rnn_w.off);
+        uint16_t *rw_step = (uint16_t *)pm_contents(d->rnn_w_step);
+        uint16_t *rw_ctx = (uint16_t *)pm_contents(d->rnn_w_ctx);
+        for (int r = 0; r < 768; r++) {
+            memcpy(rw_step + (size_t)r * 512, rw + (size_t)r * (size_t)rcols, 512 * 2);
+            memcpy(rw_ctx + (size_t)r * 2 * (size_t)d_dim, rw + (size_t)r * (size_t)rcols + 512, 2 * (size_t)d_dim * 2);
+        }
+        if (P.ref_tok_cb.bytes > 0 && P.tok_cb_rows > 0) {
+            int64_t cr = P.tok_cb_rows < nv ? P.tok_cb_rows : nv;
+            uint16_t *cb_dst = (uint16_t *)pm_contents(d->df_tok_cb_bf16);
+            if (P.ref_tok_cb.dtype == 1) {
+                const uint8_t *cb8 = (const uint8_t *)map + P.ref_tok_cb.off;
+                uint16_t f8_lut[256];
+                for (int b = 0; b < 256; b++) {
+                    int sg = (b >> 7) & 1, ex = (b >> 3) & 15, mn = b & 7;
+                    float fv = ((ex == 0 && mn == 0) || (ex == 15 && mn == 7)) ? 0.0f
+                             : (ex == 0 ? ldexpf((float)mn, -9) : ldexpf(1.0f + (float)mn * 0.125f, ex - 7));
+                    if (sg) fv = -fv;
+                    uint32_t ub; memcpy(&ub, &fv, 4);
+                    f8_lut[b] = (uint16_t)((ub + 0x7FFFu + ((ub >> 16) & 1u)) >> 16);
+                }
+                for (size_t k = 0; k < (size_t)cr * 256; k++) cb_dst[k] = f8_lut[cb8[k]];
+            } else {
+                memcpy(cb_dst, (const uint8_t *)map + P.ref_tok_cb.off, (size_t)cr * 256 * 2);
+            }
+        }
+        const uint16_t *hb = (const uint16_t *)((const uint8_t *)map + P.ref_hid_b.off);
+        float *hb_f32 = (float *)pm_contents(d->anchor_emb);
+        for (int i = 0; i < d_dim; i++) hb_f32[i] = bf16_to_f32_host(hb[i]);
+        {
+            PmBatch b = NULL;
+            if (pm_begin_concurrent(&b) != PM_OK) { ink_dspark_close(s); return 1; }
+            if (s->fast_output_s.qs.off >= 0 && s->fast_output_is_q4s) {
+                PmArg args[] = { a_int(nv), a_int(d_dim), a_int(1), a_int(0), a_int(0), a_int(0), a_f32(0.0f),
+                                 a_fast_u32(s, &s->fast_output_s.qs), a_fast_u16(s, &s->fast_output_s.ds),
+                                 a_f32v(d->anchor_emb, 0, d_dim), a_f32v(d->fold_b, 0, nv) };
+                if (call_k(s, b, K_DV_Q4S_MMA32_NB, (nv + 31) / 32, 11, args) != 0 || pm_wait(b, NULL) != PM_OK) { ink_dspark_close(s); return 1; }
+            } else if (s->fast_output_s.qs.off >= 0) {
+                PmArg args[] = { a_int(nv), a_int(d_dim), a_int(1), a_int(0), a_int(0), a_int(0), a_f32(0.0f),
+                                 a_fast_u32(s, &s->fast_output_s.qs), a_fast_u16(s, &s->fast_output_s.ds),
+                                 a_f32v(d->anchor_emb, 0, d_dim), a_f32v(d->fold_b, 0, nv) };
+                if (call_k(s, b, K_DV_Q8S_NB, (nv + 7) / 8, 11, args) != 0 || pm_wait(b, NULL) != PM_OK) { ink_dspark_close(s); return 1; }
+            } else {
+                PmArg args[] = { a_int(nv), a_int(d_dim), a_int(1), a_int(0), a_int(0), a_int(0), a_f32(0.0f),
+                                 a_tensor_u16(s, &s->gguf.output), a_f32v(d->anchor_emb, 0, d_dim), a_f32v(d->fold_b, 0, nv) };
+                if (call_k(s, b, K_DV_Q8_MMA32_NB, (nv + 31) / 32, 10, args) != 0 || pm_wait(b, NULL) != PM_OK) { ink_dspark_close(s); return 1; }
+            }
+        }
+        PmBuffer tmp_w = NULL, tmp_sl = NULL;
+        const int64_t w_off = 327680, blk_per_row = d_dim / 32;
+        if (pm_alloc_unset(((size_t)w_off * 4) + (size_t)4096 * (size_t)d_dim * 2, &tmp_w) != PM_OK ||
+            pm_alloc_unset((size_t)4096 * 256 * 4, &tmp_sl) != PM_OK) {
+            pm_free(tmp_w); pm_free(tmp_sl); ink_dspark_close(s); return 1;
+        }
+        const uint16_t *hw = (const uint16_t *)((const uint8_t *)map + P.ref_hid_w.off);
+        uint16_t *hw_t = (uint16_t *)pm_contents(tmp_w);
+        for (int r = 0; r < d_dim; r++) for (int c = 0; c < 256; c++) hw_t[(size_t)c * (size_t)d_dim + r] = hw[(size_t)r * 256 + c];
+        uint16_t *fw_dst = (uint16_t *)pm_contents(d->df_fold_w_bf16);
+        for (int64_t row0 = 0; row0 < nv; row0 += 4096) {
+            int64_t vc = (nv - row0 < 4096) ? (nv - row0) : 4096;
+            PmBatch b = NULL;
+            if (pm_begin_concurrent(&b) != PM_OK) { pm_free(tmp_w); pm_free(tmp_sl); ink_dspark_close(s); return 1; }
+            if (s->fast_output_s.qs.off >= 0 && !s->fast_output_is_q4s) {
+                PmArg dq[] = { a_int(vc), a_int(d_dim), a_buf(s->fast_buf, s->fast_output_s.qs.off + row0 * blk_per_row * 32, vc * blk_per_row * 8),
+                               a_buf(s->fast_buf, s->fast_output_s.ds.off + row0 * blk_per_row * 2, vc * blk_per_row), a_u32v(tmp_w, w_off, vc * (d_dim / 2)) };
+                if (call_k(s, b, K_DEQUANT_Q8S_BF16, (vc + 7) / 8, 5, dq) != 0) { pm_abort(b); pm_free(tmp_w); pm_free(tmp_sl); ink_dspark_close(s); return 1; }
+            } else if (s->fast_output_s.qs.off >= 0) {
+                PmArg dq[] = { a_int(vc), a_int(d_dim), a_buf(s->fast_buf, s->fast_output_s.qs.off + row0 * blk_per_row * 16, vc * blk_per_row * 4),
+                               a_buf(s->fast_buf, s->fast_output_s.ds.off + row0 * blk_per_row * 2, vc * blk_per_row), a_u32v(tmp_w, w_off, vc * (d_dim / 2)) };
+                if (call_k(s, b, K_DEQUANT_Q4S_BF16, (vc + 7) / 8, 5, dq) != 0) { pm_abort(b); pm_free(tmp_w); pm_free(tmp_sl); ink_dspark_close(s); return 1; }
+            } else {
+                PmArg dq[] = { a_int(vc), a_int(d_dim), a_buf(s->weights_buf, (int64_t)s->gguf.output.offset + row0 * blk_per_row * 34, vc * blk_per_row * 17),
+                               a_u32v(tmp_w, w_off, vc * (d_dim / 2)) };
+                if (call_k(s, b, K_DEQUANT_Q8_BF16, (vc + 3) / 4, 4, dq) != 0) { pm_abort(b); pm_free(tmp_w); pm_free(tmp_sl); ink_dspark_close(s); return 1; }
+            }
+            pm_barrier(b);
+            PmArg mm[] = { a_int(256), a_int(d_dim), a_int(vc), a_u32v(tmp_w, 0, 256 * (d_dim / 2)),
+                           a_u16v(tmp_w, w_off * 2, vc * d_dim), a_f32v(tmp_sl, 0, vc * 256) };
+            if (call_k(s, b, K_MM_BF16, ((vc + 63) / 64) * 2, 6, mm) != 0 || pm_wait(b, NULL) != PM_OK) { pm_free(tmp_w); pm_free(tmp_sl); ink_dspark_close(s); return 1; }
+            const float *sl = (const float *)pm_contents(tmp_sl);
+            uint16_t *dst_r = fw_dst + (size_t)row0 * 256;
+            for (size_t k = 0; k < (size_t)vc * 256; k++) {
+                uint32_t ub; memcpy(&ub, &sl[k], 4);
+                dst_r[k] = (uint16_t)((ub + 0x7FFFu + ((ub >> 16) & 1u)) >> 16);
+            }
+        }
+        pm_free(tmp_w);
+        pm_free(tmp_sl);
+        pm_mark_readonly(d->rnn_w_step);
+        pm_mark_readonly(d->rnn_w_ctx);
+        pm_mark_readonly(d->df_fold_w_bf16);
+        pm_mark_readonly(d->df_tok_cb_bf16);
+        pm_mark_readonly(d->fold_b);
+    }
+    d->pos = 0; d->pending_pos0 = 0; d->pending_nb = 0; d->pending_got = 0;
+    d->skip_countdown = 0; d->consec_unprof = 0;
+    d->ema_acc = 4.0f; d->ema_draft_ms = 2.0f; d->ema_cal = 0.90f;
+    d->ema_net_speedup = 1.25f; d->last_draft_ms = 2.0f;
+    d->ready = 1;
+    fprintf(stderr, "psionic-metal: DFlash-B%d ready (%d layers, I=%d)\n",
+            d->df_block_size, d->df_num_layers, d->df_inter);
+    return 0;
+}
+
 static void ink_dspark_open(InkSession *s, const char *gguf_path) {
     DsparkState *d = &s->dspark;
     d->ready = 0;
+    d->is_dflash = 0;
+    if (!(g_ink_default_dflash_path[0] == '0' && g_ink_default_dflash_path[1] == '\0')) {
+        char df_path[1024] = "";
+        if (ink_dflash_resolve_path(gguf_path, g_ink_default_dflash_path, df_path, sizeof df_path)) {
+            if (ink_dflash_open_into(s, df_path) == 0) return;
+        }
+    }
     const char *ds_env = getenv("INK_DSPARK");
     /* Default ON whenever mtp.safetensors is present (Cascade utility gate prevents open-prose slowdowns); opt-out via INK_DSPARK=0 */
     if (ds_env && ds_env[0] == '0') return;
@@ -4253,8 +4565,68 @@ static void ink_dspark_open(InkSession *s, const char *gguf_path) {
 static int ink_dspark_enqueue_absorb(InkSession *s, PmBatch batch, int stride_nb, int n_tok, int pos0) {
     DsparkState *d = &s->dspark;
     if (!d->ready || n_tok <= 0 || n_tok > stride_nb) return 0;
-    int64_t d_dim = 2304;
+    int64_t d_dim = s->gguf.hp.n_embd;
     int64_t cp_items = (d_dim + INK_NT - 1) / INK_NT;
+    if (d->is_dflash) {
+        CALL(s, batch, K_DFLASH_TAPS_UNIT_NORM, (int64_t)n_tok * 5,
+             a_int(stride_nb), a_int(d_dim), a_f32(d->df_rms_eps),
+             a_f32v(d->taps, 0, (int64_t)5 * stride_nb * d_dim),
+             a_u16v(d->df_cat_bf16, 0, (int64_t)n_tok * 5 * d_dim));
+        pm_barrier(batch);
+        if (dspark_mm_bf16(s, batch, d_dim, 5 * d_dim, n_tok, d->mtp_buf, d->df_fc.off,
+                           d->df_cat_bf16, 0, d->df_ctx_f32, 0) != 0) return 1;
+        pm_barrier(batch);
+        if (d->df_has_tap_mix) {
+            int64_t lt = (int64_t)(n_tok - 1), n_elems = (int64_t)n_tok * d_dim;
+            int64_t batch_cp = (n_elems + INK_NT - 1) / INK_NT;
+            CALL(s, batch, K_COPY, cp_items, a_int(d_dim), a_f32v(d->taps, lt * d_dim, d_dim), a_f32v(d->last_taps, 0, d_dim));
+            CALL(s, batch, K_COPY, cp_items, a_int(d_dim), a_f32v(d->df_ctx_f32, lt * d_dim, d_dim), a_f32v(d->last_taps, d_dim, d_dim));
+            CALL(s, batch, K_COPY, cp_items, a_int(d_dim), a_f32v(d->taps, (3LL * stride_nb + lt) * d_dim, d_dim), a_f32v(d->last_taps, 2 * d_dim, d_dim));
+            CALL(s, batch, K_COPY, cp_items, a_int(d_dim), a_f32v(d->taps, (4LL * stride_nb + lt) * d_dim, d_dim), a_f32v(d->last_taps, 3 * d_dim, d_dim));
+            CALL(s, batch, K_COPY, batch_cp, a_int(n_elems), a_f32v(d->df_ctx_f32, 0, n_elems), a_f32v(d->taps, (int64_t)stride_nb * d_dim, n_elems));
+            CALL(s, batch, K_COPY, batch_cp, a_int(n_elems), a_f32v(d->taps, 3LL * stride_nb * d_dim, n_elems), a_f32v(d->taps, 2LL * stride_nb * d_dim, n_elems));
+            pm_barrier(batch);
+            CALL(s, batch, K_COPY, batch_cp, a_int(n_elems), a_f32v(d->taps, 4LL * stride_nb * d_dim, n_elems), a_f32v(d->taps, 3LL * stride_nb * d_dim, n_elems));
+            pm_barrier(batch);
+        } else {
+            CALL(s, batch, K_COPY, cp_items, a_int(d_dim),
+                 a_f32v(d->df_ctx_f32, (int64_t)(n_tok - 1) * d_dim, d_dim),
+                 a_f32v(d->last_taps, 0, d_dim));
+            CALL(s, batch, K_DFLASH_RMSN_BF16, n_tok, a_int(d_dim), a_f32(d->df_rms_eps),
+                 a_f32v(d->df_ctx_f32, 0, (int64_t)n_tok * d_dim),
+                 a_mtp_u16(d, &d->df_hidden_norm),
+                 a_u16v(d->ctx_bf16, 0, (int64_t)n_tok * d_dim));
+            pm_barrier(batch);
+        }
+        for (int li = 0; li < d->df_num_layers; li++) {
+            DsparkLayer *L = &d->layers[li];
+            if (d->df_has_tap_mix) {
+                CALL(s, batch, K_DSPARK_MIX_NORM, n_tok,
+                     a_int(stride_nb), a_int(d_dim),
+                     a_f32(d->fuse_alpha[li][0]), a_f32(d->fuse_alpha[li][1]),
+                     a_f32(d->fuse_alpha[li][2]), a_f32(d->fuse_alpha[li][3]),
+                     a_f32(d->df_rms_eps),
+                     a_f32v(d->taps, 0, (int64_t)4 * stride_nb * d_dim),
+                     a_mtp_u16(d, &L->dflare_norm),
+                     a_u16v(d->ctx_bf16, 0, (int64_t)n_tok * d_dim));
+                pm_barrier(batch);
+            }
+            if (dspark_mm_bf16(s, batch, 1024, d_dim, n_tok, d->mtp_buf, L->k_proj_ctx.off, d->ctx_bf16, 0, d->ctx_k_f32, 0) != 0 ||
+                dspark_mm_bf16(s, batch, 1024, d_dim, n_tok, d->mtp_buf, L->v_proj_ctx.off, d->ctx_bf16, 0, d->ctx_v_f32, 0) != 0) return 1;
+            pm_barrier(batch);
+            CALL(s, batch, K_DSPARK_KV_ABSORB, (int64_t)n_tok * 8,
+                 a_int(pos0), a_int(L->kv_cap), a_int(L->is_swa), a_f32(d->df_rms_eps),
+                 a_f32v(d->ctx_k_f32, 0, (int64_t)n_tok * 1024), a_f32v(d->ctx_v_f32, 0, (int64_t)n_tok * 1024),
+                 a_mtp_u16(d, &L->k_norm_ctx), a_f32v(d->inv_freq, 0, 64),
+                 a_u16v(L->kv_k, 0, (int64_t)L->kv_cap * 1024), a_u16v(L->kv_v, 0, (int64_t)L->kv_cap * 1024));
+            pm_barrier(batch);
+        }
+        d->pos = pos0 + n_tok;
+        s->dspark_live_len = d->pos;
+        int ds_cap = d->layers[0].kv_cap;
+        if (ds_cap > 0 && d->pos - ds_cap > s->dspark_swa_valid_from) s->dspark_swa_valid_from = d->pos - ds_cap;
+        return 0;
+    }
     /* Copy last absorbed token's 4 taps into d->last_taps for MarkovHead f_rnn */
     for (int k = 0; k < 4; k++) {
         int64_t src_off = ((int64_t)k * stride_nb + (n_tok - 1)) * d_dim;
@@ -4308,12 +4680,13 @@ static int ink_dspark_flush_pending(InkSession *s, PmBatch batch) {
     d->pending_nb = 0;
     if (pos0 != d->pos) return 0;
     if (was_tree && n_tok > 1) {
-        int64_t d_dim = 2304;
+        int64_t d_dim = s->gguf.hp.n_embd;
+        int ntaps = d->is_dflash ? 5 : 4;
         int64_t cp_items = (d_dim + INK_NT - 1) / INK_NT;
         for (int t = 1; t < n_tok; t++) {
             int win_t = s->dspark_pending_path[t];
             if (win_t > t && win_t < stride_nb) {
-                for (int k = 0; k < 4; k++) {
+                for (int k = 0; k < ntaps; k++) {
                     CALL(s, batch, K_COPY, cp_items, a_int(d_dim),
                          a_f32v(d->taps, ((int64_t)k * stride_nb + win_t) * d_dim, d_dim),
                          a_f32v(d->taps, ((int64_t)k * stride_nb + t) * d_dim, d_dim));
@@ -4323,6 +4696,244 @@ static int ink_dspark_flush_pending(InkSession *s, PmBatch batch) {
         }
     }
     return ink_dspark_enqueue_absorb(s, batch, stride_nb, n_tok, pos0);
+}
+
+static int ink_dflash_draft(InkSession *s, const coax_t_InklingDFlashHybridPlan *plan, int count,
+                            int32_t *out_toks, float *out_probs) {
+    DsparkState *d = &s->dspark;
+    const InkHParams *hp = &s->gguf.hp;
+    if (!d->ready || !d->is_dflash || !plan || count < 1 || count > 15) return 1;
+    if (d->pos + d->pending_got != s->pos || s->pos < 1) return 1;
+    int64_t d_dim = hp->n_embd, nl = d->df_num_layers, inter = d->df_inter;
+    int64_t nv = hp->n_vocab_unpadded > 0 ? hp->n_vocab_unpadded : hp->n_vocab;
+    int64_t B = count + 1;
+    uint32_t cmask = plan->clamped_slot_mask;
+    int clamped_cnt = (int)plan->clamped_ngram_count;
+    d->has_tree_cands = 0;
+
+    PmBatch batch = NULL;
+    if (pm_begin_concurrent(&batch) != PM_OK) return 1;
+    if (d->pending_got > 0 && ink_dspark_flush_pending(s, batch) != 0) { pm_abort(batch); return 1; }
+    if (d->pos != s->pos) { pm_abort(batch); return 1; }
+
+    for (int t = 0; t < B; t++) {
+        if (((cmask >> t) & 1u) == 0u) continue;
+        int32_t tid = plan->input_tokens.e[t];
+        if (s->gguf.tok_embd.type == INK_GGML_Q8_0 && !s->ablate_has_emb) {
+            CALL(s, batch, K_EMBED_Q8, 1, a_int(tid), a_int(d_dim),
+                 a_tensor_u16(s, &s->gguf.tok_embd), a_tensor_f32(s, &s->gguf.tok_norm),
+                 a_f32(hp->rms_eps), a_f32v(d->df_clamp_embs, (int64_t)t * d_dim, d_dim));
+        } else {
+            CALL(s, batch, K_EMBED_GGML, 1, a_int(tid), a_int(d_dim), a_int((int64_t)s->gguf.tok_embd.type),
+                 a_tensor_ggml_u16(s, &s->gguf.tok_embd), a_ggml_grids(s),
+                 a_tensor_f32(s, &s->gguf.tok_norm), a_f32(hp->rms_eps),
+                 a_int(s->ablate_has_emb ? 1 : 0), a_ablate_dirs(s),
+                 a_f32v(d->df_clamp_embs, (int64_t)t * d_dim, d_dim));
+        }
+    }
+    if (d->df_has_refiner) {
+        if (d->df_has_tap_mix) {
+            CALL(s, batch, K_DSPARK_MIX_NORM, 1,
+                 a_int(1), a_int(d_dim),
+                 a_f32(d->fuse_alpha[nl][0]), a_f32(d->fuse_alpha[nl][1]),
+                 a_f32(d->fuse_alpha[nl][2]), a_f32(d->fuse_alpha[nl][3]),
+                 a_f32(d->df_rms_eps),
+                 a_f32v(d->last_taps, 0, 4 * d_dim),
+                 a_mtp_u16(d, &d->df_ref_ctx_norm),
+                 a_u16v(d->f_rnn_bf16, 0, d_dim));
+        } else {
+            CALL(s, batch, K_DFLASH_RMSN_BF16, 1, a_int(d_dim), a_f32(d->df_rms_eps),
+                 a_f32v(d->last_taps, 0, d_dim), a_mtp_u16(d, &d->df_ref_ctx_norm),
+                 a_u16v(d->f_rnn_bf16, 0, d_dim));
+        }
+    }
+    pm_barrier(batch);
+    CALL(s, batch, K_DFLASH_BLOCK_PREP_NB16, B, a_int(d_dim), a_int((int64_t)cmask), a_f32(d->df_rms_eps),
+         a_f32v(d->df_clamp_embs, 0, B * d_dim), a_mtp_u16(d, &d->df_slot_mask),
+         a_mtp_u16(d, &d->layers[0].input_ln), a_f32v(d->res, 0, B * d_dim), a_u16v(d->x_bf16, 0, B * d_dim));
+    pm_barrier(batch);
+    for (int li = 0; li < nl; li++) {
+        DsparkLayer *L = &d->layers[li];
+        const MtpSpan *next_ln = (li + 1 < nl) ? &d->layers[li + 1].input_ln : &d->norm_w;
+        if (dspark_mm_bf16(s, batch, 3072, d_dim, B, d->mtp_buf, L->q_proj.off, d->x_bf16, 0, d->q_f32, 0) != 0 ||
+            dspark_mm_bf16(s, batch, 1024, d_dim, B, d->mtp_buf, L->k_proj.off, d->x_bf16, 0, d->k_f32, 0) != 0 ||
+            dspark_mm_bf16(s, batch, 1024, d_dim, B, d->mtp_buf, L->v_proj.off, d->x_bf16, 0, d->v_f32, 0) != 0) {
+            pm_abort(batch); return 1;
+        }
+        pm_barrier(batch);
+        CALL(s, batch, K_DFLASH_QKV_ROPE_ATTN_NB16, 24,
+             a_int(d->pos), a_int(B), a_int(L->kv_cap), a_int(L->is_swa), a_int(d->df_swa), a_f32(d->df_rms_eps),
+             a_f32v(d->q_f32, 0, B * 3072), a_f32v(d->k_f32, 0, B * 1024), a_f32v(d->v_f32, 0, B * 1024),
+             a_mtp_u16(d, &L->q_norm), a_mtp_u16(d, &L->k_norm), a_f32v(d->inv_freq, 0, 64),
+             a_u16v(L->kv_k, 0, (int64_t)L->kv_cap * 1024), a_u16v(L->kv_v, 0, (int64_t)L->kv_cap * 1024),
+             a_u16v(d->attn_bf16, 0, B * 3072));
+        pm_barrier(batch);
+        if (dspark_mm_bf16(s, batch, d_dim, 3072, B, d->mtp_buf, L->o_proj.off, d->attn_bf16, 0, d->tmp_f32, 0) != 0) { pm_abort(batch); return 1; }
+        pm_barrier(batch);
+        CALL(s, batch, K_DSPARK_ADD_NORM_BF16, B, a_int(d_dim), a_f32(d->df_rms_eps), a_int(0),
+             a_f32v(d->tmp_f32, 0, B * d_dim), a_f32v(d->res, 0, B * d_dim), a_mtp_u16(d, &L->post_attn_ln),
+             a_u16v(d->x_bf16, 0, B * d_dim), a_f32v(d->x_f32, 0, B * d_dim));
+        pm_barrier(batch);
+        if (dspark_mm_bf16(s, batch, inter, d_dim, B, d->mtp_buf, L->gate_proj.off, d->x_bf16, 0, d->gate_f32, 0) != 0 ||
+            dspark_mm_bf16(s, batch, inter, d_dim, B, d->mtp_buf, L->up_proj.off, d->x_bf16, 0, d->up_f32, 0) != 0) {
+            pm_abort(batch); return 1;
+        }
+        pm_barrier(batch);
+        CALL(s, batch, K_DSPARK_SILU_MUL_BF16, (B * inter + 255) / 256, a_int(B * inter),
+             a_f32v(d->gate_f32, 0, B * inter), a_f32v(d->up_f32, 0, B * inter), a_u16v(d->mlp_bf16, 0, B * inter));
+        pm_barrier(batch);
+        if (dspark_mm_bf16(s, batch, d_dim, inter, B, d->mtp_buf, L->down_proj.off, d->mlp_bf16, 0, d->tmp_f32, 0) != 0) { pm_abort(batch); return 1; }
+        pm_barrier(batch);
+        CALL(s, batch, K_DSPARK_ADD_NORM_BF16, B, a_int(d_dim), a_f32(d->df_rms_eps), a_int(li + 1 == nl ? 1 : 0),
+             a_f32v(d->tmp_f32, 0, B * d_dim), a_f32v(d->res, 0, B * d_dim), a_mtp_u16(d, next_ln),
+             a_u16v(d->x_bf16, 0, B * d_dim), a_f32v(d->x_f32, 0, B * d_dim));
+        pm_barrier(batch);
+    }
+    if (d->df_has_refiner) {
+        CALL(s, batch, K_DSPARK_MARKOV_CTX_PREP, count, a_int(d_dim),
+             a_u16v(d->x_bf16, 0, B * d_dim), a_u16v(d->f_rnn_bf16, 0, d_dim),
+             a_u16v(d->markov_in_bf16, 0, (int64_t)count * 2 * d_dim));
+    }
+    if (s->fast_output_s.qs.off >= 0 && s->fast_output_is_q4s) {
+        CALL(s, batch, K_DV_Q4S_MMA32_NB16, (nv + 31) / 32, a_int(nv), a_int(d_dim), a_int(count),
+             a_int(0), a_int(d_dim), a_int(0), a_f32(0.0f),
+             a_fast_u32(s, &s->fast_output_s.qs), a_fast_u16(s, &s->fast_output_s.ds),
+             a_f32v(d->x_f32, 0, B * d_dim), a_f32v(d->base_logits, 0, (int64_t)count * nv));
+    } else {
+        for (int off = 0; off < count; off += 8) {
+            int ch = (count - off < 8) ? (count - off) : 8;
+            if (s->fast_output_s.qs.off >= 0) {
+                CALL(s, batch, K_DV_Q8S_NB, (nv + 7) / 8, a_int(nv), a_int(d_dim), a_int(ch),
+                     a_int(0), a_int((off + 1) * d_dim), a_int(0), a_f32(0.0f),
+                     a_fast_u32(s, &s->fast_output_s.qs), a_fast_u16(s, &s->fast_output_s.ds),
+                     a_f32v(d->x_f32, 0, B * d_dim), a_f32v(d->base_logits, (int64_t)off * nv, (int64_t)ch * nv));
+            } else {
+                CALL(s, batch, K_DV_Q8_MMA32_NB, (nv + 31) / 32, a_int(nv), a_int(d_dim), a_int(ch),
+                     a_int(0), a_int((off + 1) * d_dim), a_int(0), a_f32(0.0f),
+                     a_tensor_u16(s, &s->gguf.output),
+                     a_f32v(d->x_f32, 0, B * d_dim), a_f32v(d->base_logits, (int64_t)off * nv, (int64_t)ch * nv));
+            }
+        }
+    }
+    pm_barrier(batch);
+    if (d->df_has_refiner && dspark_mm_bf16(s, batch, 768, 2 * d_dim, count, d->rnn_w_ctx, 0, d->markov_in_bf16, 0, d->rnn_ctx, 0) != 0) {
+        pm_abort(batch); return 1;
+    }
+    CALL(s, batch, K_DFLASH_TOPK_S1, (int64_t)count * 64,
+         a_int(nv), a_int(d->df_has_refiner), a_f32(hp->logit_softcap),
+         a_f32v(d->base_logits, 0, (int64_t)count * nv), a_f32v(d->fold_b, 0, nv),
+         a_f32v(d->s1_m, 0, (int64_t)count * 128), a_u32v(d->s1_i, 0, (int64_t)count * 128),
+         a_f32v(d->df_s1_ms, 0, (int64_t)count * 128));
+    double gpu_s = 0.0;
+    if (pm_wait(batch, &gpu_s) != PM_OK) return 1;
+    s->total_gpu_seconds += gpu_s;
+    d->draft_gpu_s += gpu_s;
+    d->last_draft_s = gpu_s;
+    d->last_draft_ms = (float)(gpu_s * 1000.0);
+    memset(d->last_tree_toks, 0, sizeof d->last_tree_toks);
+    memset(d->last_tree_probs, 0, sizeof d->last_tree_probs);
+    const float *s1_m = (const float *)pm_contents(d->s1_m);
+    const uint32_t *s1_i = (const uint32_t *)pm_contents(d->s1_i);
+    const float *s1_ms = (const float *)pm_contents(d->df_s1_ms);
+    const uint16_t *cb_bf16 = d->df_has_refiner ? (const uint16_t *)pm_contents(d->df_tok_cb_bf16) : NULL;
+    const uint16_t *rw_step = d->df_has_refiner ? (const uint16_t *)pm_contents(d->rnn_w_step) : NULL;
+    const float *rctx = d->df_has_refiner ? (const float *)pm_contents(d->rnn_ctx) : NULL;
+    const uint16_t *rbias = d->df_has_refiner ? ((const uint16_t *)((const uint8_t *)d->map + d->df_ref_rnn_b.off)) : NULL;
+    const uint16_t *fw_bf16 = d->df_has_refiner ? (const uint16_t *)pm_contents(d->df_fold_w_bf16) : NULL;
+    float in_vec[512] = {0}, st0[256] = {0}, lat[256] = {0};
+    uint32_t prev_tok = (uint32_t)plan->input_tokens.e[0], alt_id = 0u;
+    int has_alt = 0;
+
+    for (int pass = 0; pass < count + (has_alt ? 1 : 0); pass++) {
+        int is_alt = (pass >= count);
+        int step = is_alt ? 1 : pass;
+        int out_slot = is_alt ? 15 : step;
+        uint32_t ptok = is_alt ? alt_id : prev_tok;
+        if (d->df_has_refiner) {
+            if (is_alt) memcpy(in_vec, st0, sizeof st0);
+            uint32_t safe_pt = (ptok < (uint32_t)nv) ? ptok : 0u;
+            for (int c = 0; c < 256; c++) in_vec[256 + c] = bf16_to_f32_host(cb_bf16[(size_t)safe_pt * 256 + c]);
+            float next_st[256];
+            for (int c = 0; c < 256; c++) {
+                const uint16_t *wg = rw_step + (size_t)c * 512, *wc = rw_step + (size_t)(256 + c) * 512, *wo = rw_step + (size_t)(512 + c) * 512;
+                float gs = 0.0f, cs = 0.0f, os = 0.0f;
+                for (int k = 0; k < 512; k++) {
+                    float xk = in_vec[k];
+                    gs += bf16_to_f32_host(wg[k]) * xk;
+                    cs += bf16_to_f32_host(wc[k]) * xk;
+                    os += bf16_to_f32_host(wo[k]) * xk;
+                }
+                float gv = 1.0f / (1.0f + expf(-(gs + rctx[(size_t)step * 768 + c] + bf16_to_f32_host(rbias[c]))));
+                float cv = tanhf(cs + rctx[(size_t)step * 768 + 256 + c] + bf16_to_f32_host(rbias[256 + c]));
+                lat[c] = tanhf(os + rctx[(size_t)step * 768 + 512 + c] + bf16_to_f32_host(rbias[512 + c]));
+                next_st[c] = gv * in_vec[c] + (1.0f - gv) * cv;
+            }
+            if (!is_alt) { memcpy(in_vec, next_st, sizeof next_st); if (step == 0) memcpy(st0, next_st, sizeof st0); }
+        }
+        if (!is_alt && step < clamped_cnt) {
+            int32_t ctok = plan->input_tokens.e[1 + step];
+            out_toks[step] = ctok; out_probs[step] = 1.0f;
+            d->last_tree_toks[out_slot * 3] = ctok; d->last_tree_probs[out_slot * 3] = 1.0f;
+            prev_tok = (uint32_t)ctok;
+            continue;
+        }
+        float sm_v[128], cscr[32], cbase[32]; uint32_t sm_id[128], cid[32];
+        memcpy(sm_v, s1_m + (size_t)step * 128, sizeof sm_v);
+        memcpy(sm_id, s1_i + (size_t)step * 128, sizeof sm_id);
+        for (int r = 0; r < 32; r++) {
+            float bv = -1.0e30f; int bi = -1;
+            for (int c = 0; c < 128; c++) {
+                if (sm_id[c] == 0xFFFFFFFFu) continue;
+                int dup = 0;
+                for (int p = 0; p < r; p++) if (cid[p] == sm_id[c]) { dup = 1; break; }
+                if (dup) { sm_id[c] = 0xFFFFFFFFu; continue; }
+                if (sm_v[c] > bv || (sm_v[c] == bv && (bi < 0 || sm_id[c] < sm_id[bi]))) { bv = sm_v[c]; bi = c; }
+            }
+            cid[r] = (bi >= 0) ? sm_id[bi] : 0u;
+            cbase[r] = (bi >= 0) ? bv : -1.0e30f;
+            float dot = 0.0f;
+            if (d->df_has_refiner && cid[r] < (uint32_t)nv) {
+                const uint16_t *fr = fw_bf16 + (size_t)cid[r] * 256;
+                for (int k = 0; k < 256; k++) dot += bf16_to_f32_host(fr[k]) * lat[k];
+            }
+            float raw = cbase[r] + dot;
+            cscr[r] = (hp->logit_softcap > 0.0f) ? (hp->logit_softcap * tanhf(raw / hp->logit_softcap)) : raw;
+            if (bi >= 0) sm_id[bi] = 0xFFFFFFFFu;
+        }
+        float gm1 = -1.0e30f, gm2 = -1.0e30f, gm3 = -1.0e30f;
+        uint32_t gi1 = cid[0], gi2 = 0u, gi3 = 0u;
+        for (int r = 0; r < 32; r++) {
+            float v = cscr[r]; uint32_t id = cid[r];
+            if (v > gm1) { gm3 = gm2; gi3 = gi2; gm2 = gm1; gi2 = gi1; gm1 = v; gi1 = id; }
+            else if (v > gm2 && id != gi1) { gm3 = gm2; gi3 = gi2; gm2 = v; gi2 = id; }
+            else if (v > gm3 && id != gi1 && id != gi2) { gm3 = v; gi3 = id; }
+        }
+        float bg_mx = gm1, bg_s = 0.0f, base_all = 0.0f;
+        for (int ch = 0; ch < 64; ch++) { int64_t mb = ((int64_t)step * 64 + ch) * 2; if (s1_ms[mb + 1] > 0.0f) bg_mx = fmaxf(bg_mx, s1_ms[mb]); }
+        for (int ch = 0; ch < 64; ch++) { int64_t mb = ((int64_t)step * 64 + ch) * 2; if (s1_ms[mb + 1] > 0.0f) base_all += s1_ms[mb + 1] * expf(s1_ms[mb] - bg_mx); }
+        if (!d->df_has_refiner) {
+            bg_s = base_all;
+        } else {
+            float ref_s = 0.0f, b32_s = 0.0f;
+            for (int r = 0; r < 32; r++) {
+                ref_s += expf(cscr[r] - bg_mx);
+                float bsc = (hp->logit_softcap > 0.0f) ? (hp->logit_softcap * tanhf(cbase[r] / hp->logit_softcap)) : cbase[r];
+                b32_s += expf(bsc - bg_mx);
+            }
+            bg_s = ref_s + fmaxf(base_all - b32_s, 0.0f);
+        }
+        float p1 = (bg_s > 0.0f) ? (expf(gm1 - bg_mx) / bg_s) : 0.0f;
+        float p2 = (bg_s > 0.0f && gm2 > -1.0e29f) ? (expf(gm2 - bg_mx) / bg_s) : 0.0f;
+        float p3 = (bg_s > 0.0f && gm3 > -1.0e29f) ? (expf(gm3 - bg_mx) / bg_s) : 0.0f;
+        if (!is_alt) {
+            out_toks[step] = (int32_t)gi1; out_probs[step] = p1; prev_tok = gi1;
+            if (step == 0 && d->df_has_refiner && count >= 2 && p2 >= 0.06f) { has_alt = 1; alt_id = gi2; }
+        }
+        d->last_tree_toks[out_slot * 3] = (int32_t)gi1; d->last_tree_toks[out_slot * 3 + 1] = (int32_t)gi2; d->last_tree_toks[out_slot * 3 + 2] = (int32_t)gi3;
+        d->last_tree_probs[out_slot * 3] = p1; d->last_tree_probs[out_slot * 3 + 1] = p2; d->last_tree_probs[out_slot * 3 + 2] = p3;
+    }
+    d->has_tree_cands = 1;
+    return 0;
 }
 
 static int ink_dspark_draft(InkSession *s, int32_t anchor, int count, int32_t *out_toks, float *out_probs) {
@@ -5604,7 +6215,7 @@ static void ink_disk_cache_save(InkSession *s, const int32_t *tokens, int n_toke
 
     const InkHParams *hp = &s->gguf.hp;
     int win = (hp->swa > 0) ? (n_tokens < (int)hp->swa ? n_tokens : (int)hp->swa) : 0;
-    int save_ds = (s->dspark.ready && s->dspark.pos == n_tokens);
+    int save_ds = (s->dspark.ready && !s->dspark.is_dflash && s->dspark.pos == n_tokens);
     int ds_win = save_ds ? (n_tokens < 1024 ? n_tokens : 1024) : 0;
     InkDiskSnapHdr hdr;
     memset(&hdr, 0, sizeof hdr);
@@ -5827,13 +6438,13 @@ static int ink_disk_cache_restore(InkSession *s, const int32_t *tokens, int n_to
         size_t lb = (size_t)hp->n_vocab * sizeof(float);
         if (best_sp == n_tokens) {
             fail = ink_read_all(fd, pm_contents(s->logits_buf[0]), lb);
-        } else if (best_hdr.has_dspark && s->dspark.ready) {
+        } else if (best_hdr.has_dspark && s->dspark.ready && !s->dspark.is_dflash) {
             if (lseek(fd, (off_t)lb, SEEK_CUR) < 0) fail = 1;
         }
     }
     int ds_restored = 0;
     int ds_p0 = 0;
-    if (!fail && best_hdr.has_dspark && s->dspark.ready) {
+    if (!fail && best_hdr.has_dspark && s->dspark.ready && !s->dspark.is_dflash) {
         int ds_win = best_hdr.dspark_swa_win;
         ds_p0 = best_sp - ds_win;
         fail = ink_read_all(fd, pm_contents(s->dspark.last_taps), (size_t)4 * 2304 * sizeof(float));
@@ -6087,18 +6698,19 @@ static int ink_l3_apply_sidecar_cb(void *engine_ctx,
     int ds_restored = 0;
     int ds_p0 = 0;
     if (shdr.has_dspark) {
+        int ds_can = (s->dspark.ready && !s->dspark.is_dflash);
         int ds_win = shdr.dspark_swa_win;
         ds_p0 = n_tokens - ds_win;
         size_t taps_b = (size_t)4 * 2304 * sizeof(float);
         if (cur + taps_b > sidecar_len) return -1;
-        if (s->dspark.ready) memcpy(pm_contents(s->dspark.last_taps), sidecar_buf + cur, taps_b);
+        if (ds_can) memcpy(pm_contents(s->dspark.last_taps), sidecar_buf + cur, taps_b);
         cur += taps_b;
         for (int li = 0; li < 3; li++) {
             int is_ds_swa = (li != 1);
             if (!is_ds_swa) {
                 size_t nb = (size_t)n_tokens * 1024u * sizeof(uint16_t);
                 if (cur + 2u * nb > sidecar_len) return -1;
-                if (s->dspark.ready) {
+                if (ds_can) {
                     memcpy(pm_contents(s->dspark.layers[li].kv_k), sidecar_buf + cur, nb);
                     memcpy(pm_contents(s->dspark.layers[li].kv_v), sidecar_buf + cur + nb, nb);
                 }
@@ -6106,7 +6718,7 @@ static int ink_l3_apply_sidecar_cb(void *engine_ctx,
             } else if (ds_win > 0) {
                 size_t wb = (size_t)ds_win * 1024u * sizeof(uint16_t);
                 if (cur + 2u * wb > sidecar_len) return -1;
-                if (s->dspark.ready) {
+                if (ds_can) {
                     DsparkLayer *L = &s->dspark.layers[li];
                     int cap = L->kv_cap;
                     int r0 = ds_p0 % cap;
@@ -6124,7 +6736,7 @@ static int ink_l3_apply_sidecar_cb(void *engine_ctx,
                 cur += 2u * wb;
             }
         }
-        if (s->dspark.ready) ds_restored = 1;
+        if (ds_can) ds_restored = 1;
     }
     if (cur != sidecar_len) return -1;
 
@@ -6203,7 +6815,7 @@ int ink_l3_commit_session(InkSession *s, PsionicL3Store *store,
     const int tail_rows  = n_tokens - blk_rows;
     const int win        = (hp->swa > 0) ? (n_tokens < (int)hp->swa ? n_tokens : (int)hp->swa) : 0;
     const int p0         = n_tokens - win;
-    const int save_ds    = (s->dspark.ready && s->dspark.pos == n_tokens) ? 1 : 0;
+    const int save_ds    = (s->dspark.ready && !s->dspark.is_dflash && s->dspark.pos == n_tokens) ? 1 : 0;
     const int ds_win     = save_ds ? (n_tokens < 1024 ? n_tokens : 1024) : 0;
     const int eff_lg     = has_logits ? 1 : 0;
 
@@ -6383,11 +6995,12 @@ void ink_prefix_save(InkSession *s, const int32_t *tokens, int n_tokens, int sav
         }
     }
     if (s->dspark.ready) {
+        size_t lt_bytes = (size_t)(s->dspark.is_dflash ? 5 : 4) * (size_t)hp->n_embd * sizeof(float);
         if (!s->snaps[slot].dspark_last_taps) {
-            s->snaps[slot].dspark_last_taps = (float *)malloc(4 * 2304 * sizeof(float));
+            s->snaps[slot].dspark_last_taps = (float *)malloc((size_t)5 * (size_t)hp->n_embd * sizeof(float));
         }
         if (s->snaps[slot].dspark_last_taps) {
-            memcpy(s->snaps[slot].dspark_last_taps, pm_contents(s->dspark.last_taps), 4 * 2304 * sizeof(float));
+            memcpy(s->snaps[slot].dspark_last_taps, pm_contents(s->dspark.last_taps), lt_bytes);
             s->snaps[slot].dspark_pos = s->dspark.pos;
         }
     } else {
@@ -6446,14 +7059,15 @@ void ink_prefix_save(InkSession *s, const int32_t *tokens, int n_tokens, int sav
        restores keep DSpark speculative decoding warm across arbitrary SWA ring wraps. */
     s->snaps[slot].dspark_swa_win = 0;
     if (s->snaps[slot].swa_kv && s->dspark.ready && s->dspark.pos == n_tokens) {
+        int ds_nl = s->dspark.is_dflash ? s->dspark.df_num_layers : 3;
         if (!s->snaps[slot].dspark_swa_kv) {
-            s->snaps[slot].dspark_swa_kv = (uint16_t *)malloc((size_t)2 * 2 * 1024 * 1024 * sizeof(uint16_t));
+            s->snaps[slot].dspark_swa_kv = (uint16_t *)malloc((size_t)(INK_DFLASH_MAX_LAYERS - 1) * 2 * 1024 * 1024 * sizeof(uint16_t));
         }
         if (s->snaps[slot].dspark_swa_kv) {
             int ds_win = (n_tokens < 1024) ? n_tokens : 1024;
             int ds_p0 = n_tokens - ds_win;
             uint16_t *sd = s->snaps[slot].dspark_swa_kv;
-            for (int li = 0; li < 3; li++) {
+            for (int li = 0; li < ds_nl; li++) {
                 const DsparkLayer *L = &s->dspark.layers[li];
                 if (!L->is_swa) continue;
                 int cap = L->kv_cap;
@@ -6588,8 +7202,9 @@ int ink_prefix_restore(InkSession *s, const int32_t *tokens, int n_tokens) {
             if (!ds_swa_live) {
                 int ds_win = s->snaps[best].dspark_swa_win;
                 int ds_p0 = sp - ds_win;
+                int ds_nl = s->dspark.is_dflash ? s->dspark.df_num_layers : 3;
                 const uint16_t *ss = s->snaps[best].dspark_swa_kv;
-                for (int li = 0; li < 3; li++) {
+                for (int li = 0; li < ds_nl; li++) {
                     DsparkLayer *L = &s->dspark.layers[li];
                     if (!L->is_swa) continue;
                     int cap = L->kv_cap;
@@ -6607,7 +7222,8 @@ int ink_prefix_restore(InkSession *s, const int32_t *tokens, int n_tokens) {
                 }
                 s->dspark_swa_valid_from = ds_p0;
             }
-            memcpy(pm_contents(s->dspark.last_taps), s->snaps[best].dspark_last_taps, 4 * 2304 * sizeof(float));
+            memcpy(pm_contents(s->dspark.last_taps), s->snaps[best].dspark_last_taps,
+                   (size_t)(s->dspark.is_dflash ? 5 : 4) * (size_t)hp->n_embd * sizeof(float));
             s->dspark.pos = sp;
             s->dspark_live_len = sp;
         } else {
@@ -6742,9 +7358,12 @@ static int enqueue_step_ex(InkSession *s, PmBatch *bp, int32_t token_id, PmBuffe
     int end = (int)hp->loop_end;
     int loop_len = end - start;
 
+    int cap_df = (cap_taps && s->dspark.is_dflash);
+    int fin_tap = cap_df ? 4 : 3;
+
     /* 2. Prelude layers [0 .. start) */
     for (int il = 0; il < start; il++) {
-        if (cap_taps && il == 5) {
+        if (cap_taps && !cap_df && il == 5) {
             CALL(s, batch, K_COPY, (d + INK_NT - 1) / INK_NT, a_int(d),
                  a_f32v(s->cur, 0, d), a_f32v(s->dspark.taps, (0 * tap_stride + tap_slot) * d, d));
             pm_barrier(batch);
@@ -6756,6 +7375,15 @@ static int enqueue_step_ex(InkSession *s, PmBatch *bp, int32_t token_id, PmBuffe
                 if (dt < 0.0) { s->telem_cap_active = 0; s->telem_cap_do_cal = 0; return 1; }
                 batch = *bp;
                 s->telem_cal_extra_s += dt;
+            }
+        }
+        if (cap_df) {
+            for (int tm = 0; tm < 4; tm++) {
+                if (il == s->dspark.df_tap_slots[tm]) {
+                    CALL(s, batch, K_COPY, (d + INK_NT - 1) / INK_NT, a_int(d),
+                         a_f32v(s->cur, 0, d), a_f32v(s->dspark.taps, ((int64_t)tm * tap_stride + tap_slot) * d, d));
+                    pm_barrier(batch);
+                }
             }
         }
         if (dispatch_layer(s, bp, il, il, &n_blocks, 0, -1, tau) != 0) { s->telem_cap_active = 0; s->telem_cap_do_cal = 0; return 1; }
@@ -6814,7 +7442,17 @@ static int enqueue_step_ex(InkSession *s, PmBatch *bp, int32_t token_id, PmBuffe
             pm_barrier(batch);
         }
         for (int ip = start; ip < end; ip++) {
-            if (cap_taps && pass == 1 && ip == 11) {
+            int il = (pass == 0) ? ip : (int)hp->n_phys + (pass - 1) * loop_len + (ip - start);
+            int exec_slot = start + pass * loop_len + (ip - start);
+            if (cap_df) {
+                for (int tm = 0; tm < 4; tm++) {
+                    if (exec_slot == s->dspark.df_tap_slots[tm] || (eff_loops == 2 && pass == 1 && ip == end - 1 && tm == 3)) {
+                        CALL(s, batch, K_COPY, (d + INK_NT - 1) / INK_NT, a_int(d),
+                             a_f32v(s->cur, 0, d), a_f32v(s->dspark.taps, ((int64_t)tm * tap_stride + tap_slot) * d, d));
+                        pm_barrier(batch);
+                    }
+                }
+            } else if (cap_taps && pass == 1 && ip == 11) {
                 CALL(s, batch, K_COPY, (d + INK_NT - 1) / INK_NT, a_int(d),
                      a_f32v(s->cur, 0, d), a_f32v(s->dspark.taps, (1 * tap_stride + tap_slot) * d, d));
                 pm_barrier(batch);
@@ -6823,8 +7461,6 @@ static int enqueue_step_ex(InkSession *s, PmBatch *bp, int32_t token_id, PmBuffe
                      a_f32v(s->cur, 0, d), a_f32v(s->dspark.taps, (2 * tap_stride + tap_slot) * d, d));
                 pm_barrier(batch);
             }
-            int il = (pass == 0) ? ip : (int)hp->n_phys + (pass - 1) * loop_len + (ip - start);
-            int exec_slot = start + pass * loop_len + (ip - start);
             if (do_probe) {
                 s->telem_cap_exec_slot = exec_slot;
                 if (do_cal && exec_slot == s->telem_cap_target_moe_slot && exec_slot > 0) {
@@ -6857,6 +7493,15 @@ static int enqueue_step_ex(InkSession *s, PmBatch *bp, int32_t token_id, PmBuffe
                 if (dt < 0.0) { s->telem_cap_active = 0; s->telem_cap_do_cal = 0; return 1; }
                 batch = *bp;
                 s->telem_cal_extra_s += dt;
+            }
+        }
+        if (cap_df) {
+            for (int tm = 0; tm < 4; tm++) {
+                if (exec_slot == s->dspark.df_tap_slots[tm]) {
+                    CALL(s, batch, K_COPY, (d + INK_NT - 1) / INK_NT, a_int(d),
+                         a_f32v(s->cur, 0, d), a_f32v(s->dspark.taps, ((int64_t)tm * tap_stride + tap_slot) * d, d));
+                    pm_barrier(batch);
+                }
             }
         }
         if (dispatch_layer(s, bp, il, il, &n_blocks, 0, -1, tau) != 0) { s->telem_cap_active = 0; s->telem_cap_do_cal = 0; return 1; }
@@ -6892,7 +7537,7 @@ static int enqueue_step_ex(InkSession *s, PmBatch *bp, int32_t token_id, PmBuffe
         pm_barrier(batch);
         if (cap_taps) {
             CALL(s, batch, K_COPY, (d + INK_NT - 1) / INK_NT, a_int(d),
-                 a_f32v(h_dst, 0, d), a_f32v(s->dspark.taps, (3 * tap_stride + tap_slot) * d, d));
+                 a_f32v(h_dst, 0, d), a_f32v(s->dspark.taps, ((int64_t)fin_tap * tap_stride + tap_slot) * d, d));
         }
         int64_t nv = hp->n_vocab_unpadded > 0 ? hp->n_vocab_unpadded : hp->n_vocab;
         if (s->can_verify_nb && getenv("INK_NO_MMA32") == NULL && s->fast_buf && s->fast_output_s.qs.off >= 0 && s->fast_output_is_q4s) {
@@ -6944,7 +7589,7 @@ static int enqueue_step_ex(InkSession *s, PmBatch *bp, int32_t token_id, PmBuffe
                  a_f32v(s->cur, 0, d),
                  a_tensor_f32(s, &s->gguf.out_res_query),
                  a_tensor_f32(s, &s->gguf.out_norm),
-                 a_f32v(s->dspark.taps, (3 * tap_stride + tap_slot) * d, d));
+                 a_f32v(s->dspark.taps, ((int64_t)fin_tap * tap_stride + tap_slot) * d, d));
             pm_barrier(batch);
         }
         if (advance_state) s->argmax_valid = 0;
@@ -8042,10 +8687,20 @@ static int run_chunk_ex(InkSession *s, const int32_t *tokens, int nb, int comput
     if (do_pprof) { prof_active = 1; memset(prof_ms, 0, sizeof prof_ms); }
     int cap_taps = (!save_spec_hist && s->dspark.ready &&
                     !s->dspark.req_disabled && getenv("INK_NO_SPEC") == NULL && s->dspark.pos == s->pos);
+    int cap_df = (cap_taps && s->dspark.is_dflash);
+    int fin_tap = cap_df ? 4 : 3;
 
     /* 2. Prelude layers [0 .. start) */
     for (int il = 0; il < start; il++) {
-        if (cap_taps && il == 5) {
+        if (cap_df) {
+            for (int tm = 0; tm < 4; tm++) {
+                if (il == s->dspark.df_tap_slots[tm]) {
+                    CALL(s, batch, K_COPY, (bd + INK_NT - 1) / INK_NT, a_int(bd),
+                         a_f32v(s->cur, 0, bd), a_f32v(s->dspark.taps, (int64_t)tm * bd, bd));
+                    pm_barrier(batch);
+                }
+            }
+        } else if (cap_taps && il == 5) {
             CALL(s, batch, K_COPY, (bd + INK_NT - 1) / INK_NT, a_int(bd),
                  a_f32v(s->cur, 0, bd), a_f32v(s->dspark.taps, 0, bd));
             pm_barrier(batch);
@@ -8090,7 +8745,17 @@ static int run_chunk_ex(InkSession *s, const int32_t *tokens, int nb, int comput
             pm_barrier(batch);
         }
         for (int ip = start; ip < end; ip++) {
-            if (cap_taps && pass == 1 && ip == 11) {
+            int il = (pass == 0) ? ip : (int)hp->n_phys + (pass - 1) * (end - start) + (ip - start);
+            int exec_slot = start + pass * (end - start) + (ip - start);
+            if (cap_df) {
+                for (int tm = 0; tm < 4; tm++) {
+                    if (exec_slot == s->dspark.df_tap_slots[tm]) {
+                        CALL(s, batch, K_COPY, (bd + INK_NT - 1) / INK_NT, a_int(bd),
+                             a_f32v(s->cur, 0, bd), a_f32v(s->dspark.taps, (int64_t)tm * bd, bd));
+                        pm_barrier(batch);
+                    }
+                }
+            } else if (cap_taps && pass == 1 && ip == 11) {
                 CALL(s, batch, K_COPY, (bd + INK_NT - 1) / INK_NT, a_int(bd),
                      a_f32v(s->cur, 0, bd), a_f32v(s->dspark.taps, 1 * bd, bd));
                 pm_barrier(batch);
@@ -8099,7 +8764,6 @@ static int run_chunk_ex(InkSession *s, const int32_t *tokens, int nb, int comput
                      a_f32v(s->cur, 0, bd), a_f32v(s->dspark.taps, 2 * bd, bd));
                 pm_barrier(batch);
             }
-            int il = (pass == 0) ? ip : (int)hp->n_phys + (pass - 1) * (end - start) + (ip - start);
             if (pass == 0) {
                 if (dispatch_layer_batch(s, &batch, il, ip, &n_blocks, 0, nb, save_spec_hist, force_fp32) != 0) { pm_wait(batch, NULL); return 1; }
             } else {
@@ -8117,6 +8781,16 @@ static int run_chunk_ex(InkSession *s, const int32_t *tokens, int nb, int comput
 
     /* 4. Coda layers [end .. n_phys) */
     for (int il = end; il < hp->n_phys; il++) {
+        int exec_slot = start + (int)hp->loop_count * (end - start) + (il - end);
+        if (cap_df) {
+            for (int tm = 0; tm < 4; tm++) {
+                if (exec_slot == s->dspark.df_tap_slots[tm]) {
+                    CALL(s, batch, K_COPY, (bd + INK_NT - 1) / INK_NT, a_int(bd),
+                         a_f32v(s->cur, 0, bd), a_f32v(s->dspark.taps, (int64_t)tm * bd, bd));
+                    pm_barrier(batch);
+                }
+            }
+        }
         if (dispatch_layer_batch(s, &batch, il, il, &n_blocks, 0, nb, save_spec_hist, force_fp32) != 0) { pm_wait(batch, NULL); return 1; }
     }
     if (do_pprof) {
@@ -8148,11 +8822,11 @@ static int run_chunk_ex(InkSession *s, const int32_t *tokens, int nb, int comput
         if (cap_taps) {
             CALL(s, batch, K_RMSNORM, nb, a_int(d), a_int(1), a_f32(hp->rms_eps),
                  a_f32v(s->norm_buf, 0, bd), a_tensor_f32(s, &s->gguf.out_norm),
-                 a_f32v(s->dspark.taps, 3 * bd, bd));
+                 a_f32v(s->dspark.taps, (int64_t)fin_tap * bd, bd));
             pm_barrier(batch);
             if (compute_logits_mode == 1) {
                 CALL(s, batch, K_COPY, (d + INK_NT - 1) / INK_NT, a_int(d),
-                     a_f32v(s->dspark.taps, 3 * bd + last_off, d), a_f32v(s->norm_buf, last_off, d));
+                     a_f32v(s->dspark.taps, (int64_t)fin_tap * bd + last_off, d), a_f32v(s->norm_buf, last_off, d));
                 pm_barrier(batch);
             }
         } else {
@@ -8986,10 +9660,12 @@ static int ink_verify_batch(InkSession *s, const int32_t *tokens, int nb) {
     int start = (int)hp->loop_start;
     int end = (int)hp->loop_end;
     int loop_len = end - start;
+    int cap_df = (cap_taps && s->dspark.is_dflash);
+    int fin_tap = cap_df ? 4 : 3;
 
     /* 2. Prelude layers [0 .. start) */
     for (int il = 0; il < start; il++) {
-        if (cap_taps && il == 5) {
+        if (cap_taps && !cap_df && il == 5) {
             CALL(s, batch, K_COPY, (bd + INK_NT - 1) / INK_NT, a_int(bd),
                  a_f32v(s->cur, 0, bd), a_f32v(s->dspark.taps, 0, bd));
             pm_barrier(batch);
@@ -9000,6 +9676,15 @@ static int ink_verify_batch(InkSession *s, const int32_t *tokens, int nb) {
                 double dt = telem_split_wait(s, &batch, 0);
                 if (dt < 0.0) { s->telem_cap_active = 0; s->telem_cap_do_cal = 0; return 1; }
                 s->telem_cal_extra_s += dt;
+            }
+        }
+        if (cap_df) {
+            for (int tm = 0; tm < 4; tm++) {
+                if (il == s->dspark.df_tap_slots[tm]) {
+                    CALL(s, batch, K_COPY, (bd + INK_NT - 1) / INK_NT, a_int(bd),
+                         a_f32v(s->cur, 0, bd), a_f32v(s->dspark.taps, (int64_t)tm * bd, bd));
+                    pm_barrier(batch);
+                }
             }
         }
         if (dispatch_layer_nb(s, &batch, il, il, &n_blocks, 0, nb) != 0) { s->telem_cap_active = 0; s->telem_cap_do_cal = 0; if (batch) pm_abort(batch); return 1; }
@@ -9052,7 +9737,17 @@ static int ink_verify_batch(InkSession *s, const int32_t *tokens, int nb) {
             pm_barrier(batch);
         }
         for (int ip = start; ip < end; ip++) {
-            if (cap_taps && pass == 1 && ip == 11) {
+            int il = (pass == 0) ? ip : (int)hp->n_phys + (pass - 1) * loop_len + (ip - start);
+            int exec_slot = start + pass * loop_len + (ip - start);
+            if (cap_df) {
+                for (int tm = 0; tm < 4; tm++) {
+                    if (exec_slot == s->dspark.df_tap_slots[tm]) {
+                        CALL(s, batch, K_COPY, (bd + INK_NT - 1) / INK_NT, a_int(bd),
+                             a_f32v(s->cur, 0, bd), a_f32v(s->dspark.taps, (int64_t)tm * bd, bd));
+                        pm_barrier(batch);
+                    }
+                }
+            } else if (cap_taps && pass == 1 && ip == 11) {
                 CALL(s, batch, K_COPY, (bd + INK_NT - 1) / INK_NT, a_int(bd),
                      a_f32v(s->cur, 0, bd), a_f32v(s->dspark.taps, 1 * bd, bd));
                 pm_barrier(batch);
@@ -9061,8 +9756,6 @@ static int ink_verify_batch(InkSession *s, const int32_t *tokens, int nb) {
                      a_f32v(s->cur, 0, bd), a_f32v(s->dspark.taps, 2 * bd, bd));
                 pm_barrier(batch);
             }
-            int il = (pass == 0) ? ip : (int)hp->n_phys + (pass - 1) * loop_len + (ip - start);
-            int exec_slot = start + pass * loop_len + (ip - start);
             if (do_probe) {
                 s->telem_cap_exec_slot = exec_slot;
                 if (do_cal && exec_slot == s->telem_cap_target_moe_slot && exec_slot > 0) {
@@ -9090,6 +9783,15 @@ static int ink_verify_batch(InkSession *s, const int32_t *tokens, int nb) {
                 s->telem_cal_extra_s += dt;
             }
         }
+        if (cap_df) {
+            for (int tm = 0; tm < 4; tm++) {
+                if (exec_slot == s->dspark.df_tap_slots[tm]) {
+                    CALL(s, batch, K_COPY, (bd + INK_NT - 1) / INK_NT, a_int(bd),
+                         a_f32v(s->cur, 0, bd), a_f32v(s->dspark.taps, (int64_t)tm * bd, bd));
+                    pm_barrier(batch);
+                }
+            }
+        }
         if (dispatch_layer_nb(s, &batch, il, il, &n_blocks, 0, nb) != 0) { s->telem_cap_active = 0; s->telem_cap_do_cal = 0; if (batch) pm_abort(batch); return 1; }
         if (do_probe) {
             CALL(s, batch, K_COPY, (d + INK_NT - 1) / INK_NT, a_int(d),
@@ -9114,7 +9816,7 @@ static int ink_verify_batch(InkSession *s, const int32_t *tokens, int nb) {
     pm_barrier(batch);
     if (cap_taps) {
         CALL(s, batch, K_COPY, (bd + INK_NT - 1) / INK_NT, a_int(bd),
-             a_f32v(s->spec_hidden, 0, bd), a_f32v(s->dspark.taps, 3 * bd, bd));
+             a_f32v(s->spec_hidden, 0, bd), a_f32v(s->dspark.taps, (int64_t)fin_tap * bd, bd));
     }
     if (s->fast_output_s.qs.off >= 0 && s->fast_output_is_q4s && getenv("INK_NO_MMA32") == NULL) {
         CALL(s, batch, K_DV_Q4S_MMA32_NB16, (nv + 31) / 32, a_int(nv), a_int(d), a_int(nb),
@@ -10330,6 +11032,11 @@ static void ink_record_spec_outcome(InkSession *s, int used_dspark, int m, int m
         s->dspark.rounds++;
         s->dspark.drafted += m;
         s->dspark.accepted += n_acc;
+        if (s->dspark.is_dflash) {
+            s->dspark.dflash_rounds++;
+            s->dspark.dflash_drafted += (uint64_t)m;
+            s->dspark.dflash_accepted += (uint64_t)n_acc;
+        }
         s->dspark.ema_acc = 0.75f * s->dspark.ema_acc + 0.25f * (float)n_acc;
         if (pred_e > 0.20f) {
             float obs_cal = (float)n_acc / pred_e;
@@ -10442,7 +11149,7 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
     /* Sprint E + RC-10 Box-2: Online-timed E(k)/c(k) Hybrid PLD + DSpark + Bit-Exact B=2..32 Verifier! */
     if (allow_spec && !s->inflight_active) {
         int32_t draft[INK_SPEC_MAX_NB - 1];
-        float ds_probs[7] = {0};
+        float ds_probs[15] = {0};
         int match_n = 0;
         int m = s->pen_active ? 0 : ink_pld_draft(s, token_id, draft, &match_n);
         int used_dspark = 0;
@@ -10480,9 +11187,10 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
            and coalesce with zero-cost AST N-gram suffix continuation via #authority inkling_draft_tree_coalesce! */
         int32_t ng_draft[INK_SPEC_MAX_NB - 1] = {0};
         int ng_len = m;
+        int ng_coalesce_len = ng_len;
         for (int k = 0; k < ng_len && k < INK_SPEC_MAX_NB - 1; k++) ng_draft[k] = draft[k];
-        int32_t ds_toks[7] = {0};
-        float ds_probs_cal[7] = {0};
+        int32_t ds_toks[15] = {0};
+        float ds_probs_cal[15] = {0};
         int32_t suf_toks[24] = {0};
         int ds_len = 0, suf_len = 0;
         const char *mp_env = getenv("INK_DSPARK_MIN_P");
@@ -10498,17 +11206,49 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
         if (s->pos + 1 + max_v_draft > s->max_ctx) max_v_draft = s->max_ctx - s->pos - 1;
         if (max_v_draft > (use_nb16_fast ? 15 : 7)) max_v_draft = use_nb16_fast ? 15 : 7;
 
-        if (!(ng_len >= 1 && match_n >= 4) &&
+        if (s->dspark.ready && s->dspark.skip_countdown == 0 && s->dspark.ema_acc < 1.5f) {
+            s->dspark.ema_acc = 1.5f;
+        }
+        coax_t_InklingDFlashSchedDecision sdec = inkling_dflash_select_drafter(
+            1, max_v_draft + 1,
+            (s->dspark.ready && s->dspark.is_dflash) ? 1 : 0,
+            (s->dspark.ready && !s->dspark.is_dflash) ? 1 : 0,
+            s->dspark.ema_acc, s->dspark.ema_acc);
+        int df_mode = (sdec.status == COAX_InklingLoopStatus_ok) ? (int)sdec.drafter_mode : 0;
+        int pure_ng_bypass = s->dspark.is_dflash ? (ng_len >= 5 && match_n >= 4) : (ng_len >= 1 && match_n >= 4);
+        if (!pure_ng_bypass && df_mode > 0 &&
             s->dspark.ready && !s->dspark.req_disabled &&
             s->dspark.pos + s->dspark.pending_got == s->pos &&
             s->pos >= 1 && s->pos + 1 < s->max_ctx && s->dspark.skip_countdown == 0) {
             int max_c = s->max_ctx - s->pos - 1;
-            const char *k_env = getenv("INK_DSPARK_K");
-            int k_cap = (k_env && atoi(k_env) >= 1 && atoi(k_env) <= 7) ? atoi(k_env)
-                      : (s->dspark.ema_acc >= 3.0f ? 7 : 5);
-            if (max_c > k_cap) max_c = k_cap;
+            int draft_ok = 0;
             tried_dspark = 1;
-            if (ink_dspark_draft(s, token_id, max_c, ds_toks, ds_probs) == 0) {
+            if (s->dspark.is_dflash) {
+                int b_cap = s->dspark.df_block_size - 1;
+                if (sdec.draft_budget > 0 && sdec.draft_budget < b_cap) b_cap = (int)sdec.draft_budget;
+                if (b_cap > max_v_draft) b_cap = max_v_draft;
+                const char *dfk_env = getenv("INK_DFLASH_K");
+                if (dfk_env && atoi(dfk_env) >= 7 && atoi(dfk_env) <= 15) b_cap = atoi(dfk_env);
+                if (max_c > b_cap) max_c = b_cap;
+                if (max_c >= 7) {
+                    int ng_clamp = (match_n >= 3 && ng_len >= 1) ? ng_len : 0;
+                    coax_rv_s32 ngrv = { .data = ng_draft, .count = ng_len };
+                    coax_t_InklingDFlashHybridPlan hplan = inkling_dflash_plan_ngram_hybrid(
+                        max_c + 1, hp->n_vocab, token_id, ng_clamp, ngrv);
+                    if (hplan.status == COAX_InklingLoopStatus_ok && !hplan.bypass_dflash &&
+                        ink_dflash_draft(s, &hplan, max_c, ds_toks, ds_probs) == 0) {
+                        draft_ok = 1;
+                        if (hplan.clamped_ngram_count > 0) ng_coalesce_len = 0;
+                    }
+                }
+            } else {
+                const char *k_env = getenv("INK_DSPARK_K");
+                int k_cap = (k_env && atoi(k_env) >= 1 && atoi(k_env) <= 7) ? atoi(k_env)
+                          : (s->dspark.ema_acc >= 3.0f ? 7 : 5);
+                if (max_c > k_cap) max_c = k_cap;
+                if (ink_dspark_draft(s, token_id, max_c, ds_toks, ds_probs) == 0) draft_ok = 1;
+            }
+            if (draft_ok) {
                 float cal = s->sampled_mode ? 0.82f : 1.0f;
                 ds_len = max_c;
                 int dm_pre = 0;
@@ -10556,14 +11296,14 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
                 }
             }
         }
-        if (max_v_draft >= 1 && (ng_len > 0 || ds_len > 0)) {
-            coax_rv_s32 ng_rv  = { .data = ng_draft, .count = ng_len };
+        if (max_v_draft >= 1 && (ng_coalesce_len > 0 || ds_len > 0)) {
+            coax_rv_s32 ng_rv  = { .data = ng_draft, .count = ng_coalesce_len };
             coax_rv_s32 ds_rv  = { .data = ds_toks,  .count = ds_len };
             coax_rv_f32 dsp_rv = { .data = ds_probs_cal, .count = ds_len };
             coax_rv_s32 suf_rv = { .data = suf_toks, .count = suf_len };
             coax_v_s32  out_v  = { .data = draft,    .count = max_v_draft };
             coax_t_InklingDraftCoalesceResult cr = inkling_draft_tree_coalesce(
-                ng_rv, ng_len, match_n, ds_rv, dsp_rv, ds_len, suf_rv, suf_len,
+                ng_rv, ng_coalesce_len, match_n, ds_rv, dsp_rv, ds_len, suf_rv, suf_len,
                 max_v_draft, min_cum, min_eacc, out_v);
             if (cr.status == COAX_InklingLoopStatus_ok && cr.count > 0) {
                 m = (int)cr.count;
@@ -10587,9 +11327,9 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
             int32_t c_tok[32];
             float   c_prb[32];
             int     nc = 0;
-            int     spine_idx[8];
+            int     spine_idx[16];
             spine_idx[0] = -1;
-            for (int step = 0; step < ds_len && nc + 3 <= 32; step++) {
+            for (int step = 0; step < ds_len && step < 16 && nc + 3 <= 32; step++) {
                 int par_cand = (step == 0) ? -1 : spine_idx[step - 1];
                 if (step > 0 && par_cand < 0) break;
                 spine_idx[step] = -1;
@@ -10610,9 +11350,10 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
                 if (c_par[ci] == -1 && ci != spine_idx[0]) { alt0_cand = ci; break; }
             }
             if (alt0_cand >= 0 && ds_len >= 2) {
+                int alt_sl = s->dspark.is_dflash ? 15 : 7;
                 for (int r = 0; r < 3 && nc < 32; r++) {
-                    int32_t tk = s->dspark.last_tree_toks[7 * 3 + r];
-                    float   pr = s->dspark.last_tree_probs[7 * 3 + r];
+                    int32_t tk = s->dspark.last_tree_toks[alt_sl * 3 + r];
+                    float   pr = s->dspark.last_tree_probs[alt_sl * 3 + r];
                     if (tk < 0 || tk >= hp->n_vocab || pr < 0.08f) continue;
                     c_par[nc] = alt0_cand;
                     c_tok[nc] = tk;
@@ -10635,7 +11376,8 @@ int ink_step(InkSession *s, int32_t token_id, int compute_logits) {
             coax_v_s8   oa_v  = { .data = t_anc,  .count = 96 };
             int max_tnodes = 1 + max_v_draft;
             int max_tdepth = s->max_ctx - s->pos - 1;
-            if (max_tdepth > 7) max_tdepth = 7;
+            int dep_cap = s->dspark.is_dflash ? 15 : 7;
+            if (max_tdepth > dep_cap) max_tdepth = dep_cap;
             coax_t_InklingTreeBuildResult tb = inkling_tree_build_confidence(
                 token_id, cp_rv, ct_rv, cb_rv, nc, max_tnodes, max_tdepth, min_cum,
                 ot_v, op_v, od_v, om_v, oa_v);
@@ -12059,6 +12801,10 @@ void ink_session_get_rc10_stats(const InkSession *s, InkRc10Stats *out) {
     out->zdr_ngram_wipes        = s->zdr_ngram_wipes;
     out->workspace_index_bytes  = s->workspace_index_bytes;
     out->rc10c_exec_mode        = 0;
+    out->dflash_rounds          = s->dspark.dflash_rounds;
+    out->dflash_drafted         = s->dspark.dflash_drafted;
+    out->dflash_accepted        = s->dspark.dflash_accepted;
+    out->dflash_active          = (s->dspark.ready && s->dspark.is_dflash) ? 1 : 0;
 }
 
 void ink_set_request_workspace_tokens(InkSession *s, const int32_t *tokens, int n_tokens) {

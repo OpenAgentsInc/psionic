@@ -122,6 +122,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--model") && i + 1 < argc) gguf = argv[++i];
         else if ((!strcmp(argv[i], "--kernels") || !strcmp(argv[i], "--metal")) && i + 1 < argc) metal = argv[++i];
         else if (!strcmp(argv[i], "--lora") && i + 1 < argc) lora = argv[++i];
+        else if (!strcmp(argv[i], "--dflash") && i + 1 < argc) ink_set_default_dflash_path(argv[++i]);
+        else if (!strcmp(argv[i], "--no-dflash")) ink_set_default_dflash_path("0");
         else if (!strcmp(argv[i], "--tokens") && i + 1 < argc) token_list = argv[++i];
         else if (!strcmp(argv[i], "--dump-logits") && i + 1 < argc) dump_logits = argv[++i];
         else if (!strcmp(argv[i], "--prompt") && i + 1 < argc) prompt = argv[++i];

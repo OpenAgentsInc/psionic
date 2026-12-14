@@ -277,7 +277,14 @@ typedef struct {
     uint64_t zdr_ngram_wipes;
     int64_t  workspace_index_bytes;
     int      rc10c_exec_mode;
+    uint64_t dflash_rounds;
+    uint64_t dflash_drafted;
+    uint64_t dflash_accepted;
+    int      dflash_active;
 } InkRc10Stats;
+
+/* RC-10D (psionic#1259): Optional explicit --dflash <path> override ("0" disables DFlash). */
+void ink_set_default_dflash_path(const char *dflash_path);
 
 /* RC-10E (psionic#1261): Compact 256 B device-resident confidence-guided tree descriptor (nb <= 32).
    parent[t] doubles as conv_anc(t-1), while conv_anc2[t] / conv_anc3[t] hold conv_anc(t-2) / conv_anc(t-3)

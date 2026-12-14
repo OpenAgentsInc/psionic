@@ -1035,6 +1035,165 @@ static int test_rc10f_zdr_isolation_and_workspace_index(const char *kernels_path
     return 0;
 }
 
+/* ---- 5. RC-10D (#1259): Real GPU 5-Tap Parallel DFlash-B16 + Hybrid N-Gram Clamping Parity ---- */
+
+typedef struct {
+    char name[96];
+    int  dtype; /* 0 = BF16, 1 = F8_E4M3 */
+    size_t nbytes;
+    size_t off;
+} SynthStSpan;
+
+static void add_st_span(SynthStSpan *arr, size_t *cnt, size_t *off, const char *name, int dtype, size_t nbytes) {
+    SynthStSpan *s = &arr[(*cnt)++];
+    snprintf(s->name, sizeof s->name, "%s", name);
+    s->dtype = dtype;
+    s->nbytes = nbytes;
+    s->off = *off;
+    *off += nbytes;
+}
+
+static int write_synth_dflash_safetensors(const char *st_path) {
+    const int d = 384, nl = 4, inter = 512, nv = 288;
+    SynthStSpan sp[96];
+    size_t nsp = 0, doff = 0;
+    add_st_span(sp, &nsp, &doff, "fc.weight", 0, (size_t)d * 5 * d * 2);
+    add_st_span(sp, &nsp, &doff, "tap_mix.weight", 0, (size_t)(nl + 1) * 4 * 2);
+    add_st_span(sp, &nsp, &doff, "hidden_norm.weight", 0, (size_t)d * 2);
+    add_st_span(sp, &nsp, &doff, "slot_mask_embed.weight", 0, 16ULL * d * 2);
+    add_st_span(sp, &nsp, &doff, "norm.weight", 0, (size_t)d * 2);
+    for (int i = 0; i < nl; i++) {
+        char nb[96];
+        snprintf(nb, sizeof nb, "layers.%d.dflare_norm.weight", i);              add_st_span(sp, &nsp, &doff, nb, 0, (size_t)d * 2);
+        snprintf(nb, sizeof nb, "layers.%d.input_layernorm.weight", i);          add_st_span(sp, &nsp, &doff, nb, 0, (size_t)d * 2);
+        snprintf(nb, sizeof nb, "layers.%d.post_attention_layernorm.weight", i); add_st_span(sp, &nsp, &doff, nb, 0, (size_t)d * 2);
+        snprintf(nb, sizeof nb, "layers.%d.self_attn.q_norm.weight", i);         add_st_span(sp, &nsp, &doff, nb, 0, 128 * 2);
+        snprintf(nb, sizeof nb, "layers.%d.self_attn.k_norm.weight", i);         add_st_span(sp, &nsp, &doff, nb, 0, 128 * 2);
+        snprintf(nb, sizeof nb, "layers.%d.self_attn.k_norm_ctx.weight", i);     add_st_span(sp, &nsp, &doff, nb, 0, 128 * 2);
+        snprintf(nb, sizeof nb, "layers.%d.self_attn.q_proj.weight", i);         add_st_span(sp, &nsp, &doff, nb, 0, 3072ULL * d * 2);
+        snprintf(nb, sizeof nb, "layers.%d.self_attn.k_proj.weight", i);         add_st_span(sp, &nsp, &doff, nb, 0, 1024ULL * d * 2);
+        snprintf(nb, sizeof nb, "layers.%d.self_attn.v_proj.weight", i);         add_st_span(sp, &nsp, &doff, nb, 0, 1024ULL * d * 2);
+        snprintf(nb, sizeof nb, "layers.%d.self_attn.k_proj_ctx.weight", i);     add_st_span(sp, &nsp, &doff, nb, 0, 1024ULL * d * 2);
+        snprintf(nb, sizeof nb, "layers.%d.self_attn.v_proj_ctx.weight", i);     add_st_span(sp, &nsp, &doff, nb, 0, 1024ULL * d * 2);
+        snprintf(nb, sizeof nb, "layers.%d.self_attn.o_proj.weight", i);         add_st_span(sp, &nsp, &doff, nb, 0, (size_t)d * 3072 * 2);
+        snprintf(nb, sizeof nb, "layers.%d.mlp.gate_proj.weight", i);            add_st_span(sp, &nsp, &doff, nb, 0, (size_t)inter * d * 2);
+        snprintf(nb, sizeof nb, "layers.%d.mlp.up_proj.weight", i);              add_st_span(sp, &nsp, &doff, nb, 0, (size_t)inter * d * 2);
+        snprintf(nb, sizeof nb, "layers.%d.mlp.down_proj.weight", i);            add_st_span(sp, &nsp, &doff, nb, 0, (size_t)d * inter * 2);
+    }
+    add_st_span(sp, &nsp, &doff, "refiner.ctx_norm.weight", 0, (size_t)d * 2);
+    add_st_span(sp, &nsp, &doff, "refiner.rnn_proj.weight", 0, (size_t)768 * (512 + 2 * d) * 2);
+    add_st_span(sp, &nsp, &doff, "refiner.rnn_proj.bias", 0, 768 * 2);
+    add_st_span(sp, &nsp, &doff, "refiner.hidden_out.weight", 0, (size_t)d * 256 * 2);
+    add_st_span(sp, &nsp, &doff, "refiner.hidden_out.bias", 0, (size_t)d * 2);
+    add_st_span(sp, &nsp, &doff, "refiner.tok_codebook.weight", 1, (size_t)nv * 256);
+    char *hdr = (char *)calloc(1, 32768);
+    if (!hdr) return 1;
+    int hl = snprintf(hdr, 32768,
+        "{\"__metadata__\":{\"hidden_size\":\"384\",\"num_layers\":\"4\",\"intermediate_size\":\"512\","
+        "\"num_q_heads\":\"24\",\"num_kv_heads\":\"8\",\"head_dim\":\"128\",\"block_size\":\"16\","
+        "\"sliding_window\":\"1024\",\"rms_norm_eps\":\"0.000001\",\"rope_theta\":\"1000000.0\","
+        "\"tap_slot_0\":\"0\",\"tap_slot_1\":\"2\",\"tap_slot_2\":\"4\",\"tap_slot_3\":\"6\",\"tap_slot_4\":\"7\"}");
+    for (size_t i = 0; i < nsp; i++) {
+        hl += snprintf(hdr + hl, (size_t)(32768 - hl),
+            ",\"%s\":{\"dtype\":\"%s\",\"shape\":[%zu],\"data_offsets\":[%zu,%zu]}",
+            sp[i].name, sp[i].dtype == 1 ? "F8_E4M3" : "BF16",
+            sp[i].dtype == 1 ? sp[i].nbytes : (sp[i].nbytes / 2), sp[i].off, sp[i].off + sp[i].nbytes);
+    }
+    hl += snprintf(hdr + hl, (size_t)(32768 - hl), "}");
+    while ((hl & 7) != 0) hdr[hl++] = ' ';
+    uint64_t hlen64 = (uint64_t)hl;
+    FILE *f = fopen(st_path, "wb");
+    if (!f) { free(hdr); return 1; }
+    if (fwrite(&hlen64, 1, 8, f) != 8 || fwrite(hdr, 1, (size_t)hl, f) != (size_t)hl) { fclose(f); free(hdr); return 1; }
+    free(hdr);
+    uint8_t *payload = (uint8_t *)calloc(1, doff);
+    if (!payload) { fclose(f); return 1; }
+    uint32_t rng_st = 9001u;
+    for (size_t i = 0; i < nsp; i++) {
+        if (sp[i].dtype == 1) {
+            uint8_t *p8 = payload + sp[i].off;
+            for (size_t k = 0; k < sp[i].nbytes; k++) p8[k] = (uint8_t)(0x28u + (xorshift32(&rng_st) & 7u));
+        } else {
+            uint16_t *p16 = (uint16_t *)(payload + sp[i].off);
+            int is_norm = (strstr(sp[i].name, "norm") != NULL);
+            int is_tmix = (strcmp(sp[i].name, "tap_mix.weight") == 0);
+            for (size_t k = 0; k < sp[i].nbytes / 2; k++) {
+                float fv = is_norm ? 1.0f : (is_tmix ? 0.25f : (((float)((int)(xorshift32(&rng_st) % 21u) - 10)) * 0.008f));
+                uint32_t ub; memcpy(&ub, &fv, 4);
+                p16[k] = (uint16_t)(ub >> 16);
+            }
+        }
+    }
+    int ok = (fwrite(payload, 1, doff, f) == doff);
+    free(payload);
+    fclose(f);
+    return ok ? 0 : 1;
+}
+
+static int test_rc10d_dflash_b16_gpu_parity(const char *kernels_path) {
+    char dir_tpl[] = "/tmp/oa-rc10d-dflash-XXXXXX";
+    char *dir = mkdtemp(dir_tpl);
+    CHECK(dir != NULL);
+    char model_path[512], lora_path[512], df_path[512];
+    snprintf(model_path, sizeof model_path, "%s/synth-inkling.gguf", dir);
+    snprintf(lora_path, sizeof lora_path, "%s/synth-surgical-l1-2.gguf", dir);
+    snprintf(df_path, sizeof df_path, "%s/Inkling-2-Mini-DFlash-B16.safetensors", dir);
+    CHECK(write_synth_inkling_gguf(model_path, lora_path) == 0);
+    CHECK(write_synth_dflash_safetensors(df_path) == 0);
+
+    char err[512] = {0};
+    InkSession *s_ora = NULL, *s_df = NULL;
+    ink_set_default_dflash_path("0");
+    CHECK(ink_open_lora(model_path, kernels_path, lora_path, 512, 0, &s_ora, err, sizeof err) == 0);
+    ink_set_default_dflash_path("");
+    CHECK(ink_open_lora(model_path, kernels_path, lora_path, 512, 0, &s_df, err, sizeof err) == 0);
+
+    InkRc10Stats st0, st_df;
+    ink_session_get_rc10_stats(s_ora, &st0);
+    ink_session_get_rc10_stats(s_df, &st_df);
+    CHECK(st0.dflash_active == 0);
+    CHECK(st_df.dflash_active == 1);
+
+    const int32_t prompt[16] = { 256, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 };
+    InkSampleParams greedy_sp = { .temperature = 0.0f, .top_p = 1.0f, .top_k = 1 };
+    uint64_t rng_o = 5150ULL, rng_d = 5150ULL;
+    int32_t gold[20] = {0}, got[20] = {0};
+
+    setenv("INK_NO_SPEC", "1", 1);
+    CHECK(ink_prefill(s_ora, prompt, 16, 1) == 0);
+    for (int i = 0; i < 20; i++) {
+        gold[i] = ink_sample(s_ora, &greedy_sp, &rng_o);
+        if (i + 1 < 20) CHECK(ink_step(s_ora, gold[i], 1) == 0);
+    }
+    unsetenv("INK_NO_SPEC");
+
+    setenv("INK_DSPARK_MIN_P", "0.0", 1);
+    setenv("INK_DSPARK_MIN_EACC", "0.0", 1);
+    CHECK(ink_prefill(s_df, prompt, 16, 1) == 0);
+    int32_t pred_hint[8] = { prompt[13], prompt[14], prompt[15], gold[0], gold[1], gold[2], gold[3], -1 };
+    ink_set_prediction(s_df, pred_hint, 7);
+    for (int i = 0; i < 20; i++) {
+        got[i] = ink_sample(s_df, &greedy_sp, &rng_d);
+        CHECK(got[i] == gold[i]);
+        if (i + 1 < 20) CHECK(ink_step(s_df, got[i], 1) == 0);
+    }
+    unsetenv("INK_DSPARK_MIN_P");
+    unsetenv("INK_DSPARK_MIN_EACC");
+
+    ink_session_get_rc10_stats(s_df, &st_df);
+    CHECK(st_df.dflash_rounds > 0 && st_df.dflash_drafted > 0 && st_df.dflash_accepted >= 3);
+    fprintf(stderr, "[rc10d-test] GPU DFlash-B16 + hybrid N-gram parity 20/20 exact (rounds=%llu, drafted=%llu, accepted=%llu)!\n",
+            (unsigned long long)st_df.dflash_rounds, (unsigned long long)st_df.dflash_drafted, (unsigned long long)st_df.dflash_accepted);
+
+    ink_close(s_df);
+    ink_close(s_ora);
+    unlink(df_path);
+    unlink(lora_path);
+    unlink(model_path);
+    rmdir(dir);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *kernels = (argc > 1) ? argv[1] : NULL;
     char kbuf[4200];
@@ -1047,6 +1206,7 @@ int main(int argc, char **argv) {
     if (test_gpu_session_l2_varloop_and_scaffold(kernels) != 0) return 1;
     if (test_gpu_tree_spec_zero_ulp_parity(kernels) != 0) return 1;
     if (test_rc10f_zdr_isolation_and_workspace_index(kernels) != 0) return 1;
+    if (test_rc10d_dflash_b16_gpu_parity(kernels) != 0) return 1;
     printf("inkling_rc10_l2_varloop_test: PASS\n");
     return 0;
 }

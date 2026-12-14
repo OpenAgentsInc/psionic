@@ -2700,3 +2700,299 @@ inkling_tree_verify_lossless :: (
     #assert !r.allow_session_ngram && !r.allow_global_workspace && r.require_slot_wipe;
     #assert r.source != INKLING_DRAFT_SRC_SESSION && r.source != INKLING_DRAFT_SRC_WORKSPACE;
 }
+
+// ============================================================================
+// RC-10D (psionic#1259): #authority 5-Tap Parallel DFlash (B = 8..16, K = 7..15)
+// Config Admission, Hybrid AST N-Gram -> DFlash Clamping, & Drafter Scheduler
+// ============================================================================
+
+INKLING_DFLASH_MIN_BLOCK :: 8;
+INKLING_DFLASH_MAX_BLOCK :: 16;
+INKLING_DFLASH_MODE_NONE :: 0;
+INKLING_DFLASH_MODE_DSPARK :: 1;
+INKLING_DFLASH_MODE_DFLASH :: 2;
+
+InklingDFlashConfig :: struct {
+    hidden_size: int;
+    num_layers: int;
+    intermediate_size: int;
+    num_q_heads: int;
+    num_kv_heads: int;
+    head_dim: int;
+    block_size: int;
+    sliding_window: int;
+    rms_norm_eps: f32;
+    rope_theta: f32;
+    target_tap_slots: [5] s32;
+}
+
+InklingDFlashHybridPlan :: struct {
+    status: InklingLoopStatus;
+    block_size: int;
+    clamped_ngram_count: int;
+    dflash_start_slot: int;
+    dflash_fill_count: int;
+    clamped_slot_mask: u32;
+    bypass_dflash: bool;
+    input_tokens: [16] s32;
+}
+
+InklingDFlashSchedDecision :: struct {
+    status: InklingLoopStatus;
+    drafter_mode: int;
+    block_size: int;
+    draft_budget: int;
+}
+
+inkling_dflash_admit_config :: (
+    cfg: InklingDFlashConfig,
+    target_dim: int,
+    total_exec_slots: int
+) -> InklingLoopStatus #export_c #effects(all) {
+    if target_dim < 256 || total_exec_slots < 5 {
+        return InklingLoopStatus.shape;
+    }
+    if cfg.hidden_size != target_dim || cfg.num_layers < 4 || cfg.num_layers > 5 ||
+       cfg.intermediate_size < target_dim || cfg.intermediate_size > 4 * target_dim ||
+       (cfg.intermediate_size % 256) != 0 || cfg.num_q_heads != 24 || cfg.num_kv_heads != 8 ||
+       cfg.head_dim != 128 {
+        return InklingLoopStatus.shape;
+    }
+    if cfg.block_size < INKLING_DFLASH_MIN_BLOCK || cfg.block_size > INKLING_DFLASH_MAX_BLOCK ||
+       cfg.sliding_window < 64 || cfg.sliding_window > 32768 {
+        return InklingLoopStatus.limit;
+    }
+    if !(cfg.rms_norm_eps > 0.0f32 && cfg.rms_norm_eps <= 0.01f32) ||
+       !(cfg.rope_theta >= 10000.0f32 && cfg.rope_theta <= 100000000.0f32) {
+        return InklingLoopStatus.shape;
+    }
+    for i: 0..<5 {
+        ts := cast(int) cfg.target_tap_slots[i];
+        if ts < 0 || ts >= total_exec_slots { return InklingLoopStatus.limit; }
+        if i > 0 && ts <= cast(int) cfg.target_tap_slots[i - 1] { return InklingLoopStatus.shape; }
+    }
+    return InklingLoopStatus.ok;
+}
+
+inkling_dflash_plan_ngram_hybrid :: (
+    block_size: int,
+    vocab_size: int,
+    anchor_tok: int,
+    ngram_count: int,
+    ngram_tokens: [] const s32
+) -> InklingDFlashHybridPlan #export_c #effects(all) {
+    if block_size < INKLING_DFLASH_MIN_BLOCK || block_size > INKLING_DFLASH_MAX_BLOCK ||
+       vocab_size < 1 || ngram_count < 0 {
+        return InklingDFlashHybridPlan.{status = InklingLoopStatus.shape};
+    }
+    if anchor_tok < 0 || anchor_tok >= vocab_size {
+        return InklingDFlashHybridPlan.{status = InklingLoopStatus.limit};
+    }
+    max_drafts := block_size - 1;
+    clamped := ifx ngram_count < max_drafts then ngram_count else max_drafts; // mutant: equivalent (equal at ngram_count == max_drafts)
+    if ngram_tokens.count < clamped {
+        return InklingDFlashHybridPlan.{status = InklingLoopStatus.capacity};
+    }
+    plan := InklingDFlashHybridPlan.{
+        status = InklingLoopStatus.ok,
+        block_size = block_size,
+        clamped_ngram_count = clamped,
+        dflash_start_slot = clamped,
+        dflash_fill_count = max_drafts - clamped,
+        clamped_slot_mask = (cast(u32) 1 << cast(u32) (clamped + 1)) - 1,
+        bypass_dflash = (clamped == max_drafts)
+    };
+    plan.input_tokens[0] = cast(s32) anchor_tok;
+    for i: 0..<clamped {
+        nt := cast(int) ngram_tokens[i];
+        if nt < 0 || nt >= vocab_size {
+            return InklingDFlashHybridPlan.{status = InklingLoopStatus.limit};
+        }
+        plan.input_tokens[i + 1] = ngram_tokens[i];
+    }
+    for j: (clamped + 1)..<block_size {
+        plan.input_tokens[j] = -1;
+    }
+    return plan;
+}
+
+inkling_dflash_select_drafter :: (
+    active_batch_slots: int,
+    max_verify_nb: int,
+    dflash_ready: bool,
+    dspark_ready: bool,
+    dflash_ema_acc: f32,
+    dspark_ema_acc: f32
+) -> InklingDFlashSchedDecision #export_c #effects(all) {
+    if active_batch_slots < 1 || active_batch_slots > 32 ||
+       max_verify_nb < 1 || max_verify_nb > 32 {
+        return InklingDFlashSchedDecision.{status = InklingLoopStatus.limit};
+    }
+    if !(dflash_ema_acc >= 0.0f32 && dflash_ema_acc <= 32.0f32) ||
+       !(dspark_ema_acc >= 0.0f32 && dspark_ema_acc <= 32.0f32) {
+        return InklingDFlashSchedDecision.{status = InklingLoopStatus.shape};
+    }
+    if active_batch_slots >= 3 || max_verify_nb < 2 {
+        return InklingDFlashSchedDecision.{status = InklingLoopStatus.ok, drafter_mode = INKLING_DFLASH_MODE_NONE, block_size = 1, draft_budget = 0};
+    }
+    max_d := max_verify_nb - 1;
+    if active_batch_slots == 2 {
+        if dflash_ready && dflash_ema_acc >= 3.0f32 && max_d >= 7 {
+            bud2 := ifx max_d < 11 then max_d else 11; // mutant: equivalent (equal at max_d == 11)
+            return InklingDFlashSchedDecision.{status = InklingLoopStatus.ok, drafter_mode = INKLING_DFLASH_MODE_DFLASH, block_size = bud2 + 1, draft_budget = bud2};
+        }
+        return InklingDFlashSchedDecision.{status = InklingLoopStatus.ok, drafter_mode = INKLING_DFLASH_MODE_NONE, block_size = 1, draft_budget = 0};
+    }
+    if dflash_ready && dflash_ema_acc >= 1.25f32 && max_d >= 7 {
+        target_k := ifx dflash_ema_acc >= 2.5f32 then 15 else 11;
+        bud1 := ifx max_d < target_k then max_d else target_k; // mutant: equivalent (equal at max_d == target_k)
+        return InklingDFlashSchedDecision.{status = InklingLoopStatus.ok, drafter_mode = INKLING_DFLASH_MODE_DFLASH, block_size = bud1 + 1, draft_budget = bud1};
+    }
+    if dspark_ready && dspark_ema_acc >= 1.15f32 {
+        bud_s := ifx max_d < 7 then max_d else 7; // mutant: equivalent (equal at max_d == 7)
+        return InklingDFlashSchedDecision.{status = InklingLoopStatus.ok, drafter_mode = INKLING_DFLASH_MODE_DSPARK, block_size = bud_s + 1, draft_budget = bud_s};
+    }
+    return InklingDFlashSchedDecision.{status = InklingLoopStatus.ok, drafter_mode = INKLING_DFLASH_MODE_NONE, block_size = 1, draft_budget = 0};
+}
+
+#test "RC-10D 5-tap DFlash config admission, hybrid AST N-gram clamping, and drafter scheduler" {
+    inf32 := 1e38f32 * 100.0f32;
+    nan32 := inf32 - inf32;
+    cfg := InklingDFlashConfig.{
+        hidden_size = 2304, num_layers = 4, intermediate_size = 4608,
+        num_q_heads = 24, num_kv_heads = 8, head_dim = 128,
+        block_size = 16, sliding_window = 2048,
+        rms_norm_eps = 1e-6f32, rope_theta = 1000000.0f32,
+        target_tap_slots = [5] s32.[5, 17, 29, 41, 47]
+    };
+    #assert inkling_dflash_admit_config(cfg, 2304, 48) == InklingLoopStatus.ok;
+    c_min := InklingDFlashConfig.{
+        hidden_size = 64, num_layers = 4, intermediate_size = 256,
+        num_q_heads = 24, num_kv_heads = 8, head_dim = 128,
+        block_size = 8, sliding_window = 64,
+        rms_norm_eps = 0.01f32, rope_theta = 10000.0f32,
+        target_tap_slots = [5] s32.[0, 1, 2, 3, 4]
+    };
+    c_min_eq := c_min; c_min_eq.hidden_size = 256;
+    #assert inkling_dflash_admit_config(c_min_eq, 256, 5) == InklingLoopStatus.ok;
+    c_255 := c_min_eq; c_255.hidden_size = 255;
+    #assert inkling_dflash_admit_config(c_255, 255, 5) == InklingLoopStatus.shape;
+    c_max := cfg; c_max.num_layers = 5; c_max.intermediate_size = 9216; c_max.sliding_window = 32768; c_max.rope_theta = 100000000.0f32;
+    #assert inkling_dflash_admit_config(c_max, 2304, 48) == InklingLoopStatus.ok;
+
+    #assert inkling_dflash_admit_config(c_min_eq, 256, 4) == InklingLoopStatus.shape;
+    bad := cfg; bad.hidden_size = 2048; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.shape;
+    bad = cfg; bad.num_layers = 3; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.shape;
+    bad = cfg; bad.num_layers = 6; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.shape;
+    bad = cfg; bad.intermediate_size = 2048; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.shape;
+    bad = cfg; bad.intermediate_size = 9472; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.shape;
+    bad = cfg; bad.intermediate_size = 4600; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.shape;
+    bad = cfg; bad.num_q_heads = 16; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.shape;
+    bad = cfg; bad.num_kv_heads = 4; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.shape;
+    bad = cfg; bad.head_dim = 64; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.shape;
+    bad = cfg; bad.block_size = 7; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.limit;
+    bad = cfg; bad.block_size = 17; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.limit;
+    bad = cfg; bad.sliding_window = 63; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.limit;
+    bad = cfg; bad.sliding_window = 32769; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.limit;
+    bad = cfg; bad.rms_norm_eps = 0.0f32; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.shape;
+    bad = cfg; bad.rms_norm_eps = 0.02f32; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.shape;
+    bad = cfg; bad.rms_norm_eps = nan32; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.shape;
+    bad = cfg; bad.rope_theta = 9999.0f32; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.shape;
+    bad = cfg; bad.rope_theta = 100000016.0f32; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.shape;
+    bad = cfg; bad.rope_theta = nan32; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.shape;
+    bad = cfg; bad.target_tap_slots = [5] s32.[-1, 17, 29, 41, 47]; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.limit;
+    bad = cfg; bad.target_tap_slots = [5] s32.[5, 17, 29, 41, 48]; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.limit;
+    bad = cfg; bad.target_tap_slots = [5] s32.[5, 5, 29, 41, 47]; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.shape;
+    bad = cfg; bad.target_tap_slots = [5] s32.[5, 20, 19, 41, 47]; #assert inkling_dflash_admit_config(bad, 2304, 48) == InklingLoopStatus.shape;
+
+    // Hybrid AST N-gram -> DFlash clamping across m=0, m=4, m=15, and refusals.
+    ng := [16] s32.[0, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 199999, 116];
+    hp0 := inkling_dflash_plan_ngram_hybrid(8, 200000, 0, 0, ng[0..<0]);
+    #assert hp0.status == InklingLoopStatus.ok && hp0.block_size == 8 && hp0.clamped_ngram_count == 0;
+    #assert hp0.dflash_start_slot == 0 && hp0.dflash_fill_count == 7 && hp0.clamped_slot_mask == 1 && !hp0.bypass_dflash;
+    #assert hp0.input_tokens[0] == 0 && hp0.input_tokens[1] == -1 && hp0.input_tokens[7] == -1;
+
+    hp4 := inkling_dflash_plan_ngram_hybrid(16, 200000, 199999, 4, ng[..]);
+    #assert hp4.status == InklingLoopStatus.ok && hp4.block_size == 16 && hp4.clamped_ngram_count == 4;
+    #assert hp4.dflash_start_slot == 4 && hp4.dflash_fill_count == 11 && hp4.clamped_slot_mask == 31 && !hp4.bypass_dflash;
+    #assert hp4.input_tokens[0] == 199999 && hp4.input_tokens[1] == 0 && hp4.input_tokens[4] == 104 && hp4.input_tokens[5] == -1 && hp4.input_tokens[15] == -1;
+
+    hp_full := inkling_dflash_plan_ngram_hybrid(16, 200000, 5, 20, ng[..]);
+    #assert hp_full.status == InklingLoopStatus.ok && hp_full.clamped_ngram_count == 15 && hp_full.dflash_fill_count == 0 && hp_full.bypass_dflash;
+    #assert hp_full.clamped_slot_mask == 65535 && hp_full.input_tokens[15] == 199999;
+
+    ng_z := [1] s32.[0];
+    #assert inkling_dflash_plan_ngram_hybrid(8, 1, 0, 1, ng_z[..]).status == InklingLoopStatus.ok;
+    #assert inkling_dflash_plan_ngram_hybrid(7, 200000, 0, 0, ng[..]).status == InklingLoopStatus.shape;
+    #assert inkling_dflash_plan_ngram_hybrid(17, 200000, 0, 0, ng[..]).status == InklingLoopStatus.shape;
+    #assert inkling_dflash_plan_ngram_hybrid(8, 0, 0, 0, ng[..]).status == InklingLoopStatus.shape;
+    #assert inkling_dflash_plan_ngram_hybrid(8, 200000, 0, -1, ng[..]).status == InklingLoopStatus.shape;
+    #assert inkling_dflash_plan_ngram_hybrid(8, 200000, -1, 0, ng[..]).status == InklingLoopStatus.limit;
+    #assert inkling_dflash_plan_ngram_hybrid(8, 200000, 200000, 0, ng[..]).status == InklingLoopStatus.limit;
+    #assert inkling_dflash_plan_ngram_hybrid(8, 200000, 0, 3, ng[0..<2]).status == InklingLoopStatus.capacity;
+    ng_neg := [2] s32.[5, -1]; ng_oob := [2] s32.[5, 200000];
+    #assert inkling_dflash_plan_ngram_hybrid(8, 200000, 0, 2, ng_neg[..]).status == InklingLoopStatus.limit;
+    #assert inkling_dflash_plan_ngram_hybrid(8, 200000, 0, 2, ng_oob[..]).status == InklingLoopStatus.limit;
+
+    // Scheduler policy across C=1, C=2, C>=3, DFlash B=12/B=16, DSpark fallback, and K=0.
+    sd_b16 := inkling_dflash_select_drafter(1, 32, true, true, 2.5f32, 2.0f32);
+    #assert sd_b16.status == InklingLoopStatus.ok && sd_b16.drafter_mode == INKLING_DFLASH_MODE_DFLASH && sd_b16.block_size == 16 && sd_b16.draft_budget == 15;
+    sd_b12 := inkling_dflash_select_drafter(1, 32, true, true, 1.25f32, 2.0f32);
+    #assert sd_b12.status == InklingLoopStatus.ok && sd_b12.drafter_mode == INKLING_DFLASH_MODE_DFLASH && sd_b12.block_size == 12 && sd_b12.draft_budget == 11;
+    sd_cap := inkling_dflash_select_drafter(1, 8, true, false, 4.0f32, 0.0f32);
+    #assert sd_cap.status == InklingLoopStatus.ok && sd_cap.drafter_mode == INKLING_DFLASH_MODE_DFLASH && sd_cap.block_size == 8 && sd_cap.draft_budget == 7;
+    sd_ds := inkling_dflash_select_drafter(1, 7, true, true, 5.0f32, 1.15f32);
+    #assert sd_ds.status == InklingLoopStatus.ok && sd_ds.drafter_mode == INKLING_DFLASH_MODE_DSPARK && sd_ds.block_size == 7 && sd_ds.draft_budget == 6;
+    sd_ds8 := inkling_dflash_select_drafter(1, 16, true, true, 1.20f32, 1.15f32);
+    #assert sd_ds8.status == InklingLoopStatus.ok && sd_ds8.drafter_mode == INKLING_DFLASH_MODE_DSPARK && sd_ds8.block_size == 8 && sd_ds8.draft_budget == 7;
+    sd_low := inkling_dflash_select_drafter(1, 16, false, true, 0.0f32, 1.10f32);
+    #assert sd_low.status == InklingLoopStatus.ok && sd_low.drafter_mode == INKLING_DFLASH_MODE_NONE && sd_low.block_size == 1 && sd_low.draft_budget == 0;
+    sd_c2_ok := inkling_dflash_select_drafter(2, 16, true, true, 3.0f32, 3.0f32);
+    #assert sd_c2_ok.status == InklingLoopStatus.ok && sd_c2_ok.drafter_mode == INKLING_DFLASH_MODE_DFLASH && sd_c2_ok.block_size == 12 && sd_c2_ok.draft_budget == 11;
+    sd_c2_cap := inkling_dflash_select_drafter(2, 8, true, true, 3.0f32, 3.0f32);
+    #assert sd_c2_cap.status == InklingLoopStatus.ok && sd_c2_cap.drafter_mode == INKLING_DFLASH_MODE_DFLASH && sd_c2_cap.block_size == 8 && sd_c2_cap.draft_budget == 7;
+    sd_c2_no := inkling_dflash_select_drafter(2, 16, true, true, 2.9f32, 3.0f32);
+    #assert sd_c2_no.status == InklingLoopStatus.ok && sd_c2_no.drafter_mode == INKLING_DFLASH_MODE_NONE && sd_c2_no.block_size == 1 && sd_c2_no.draft_budget == 0;
+    sd_nb2 := inkling_dflash_select_drafter(1, 2, false, true, 0.0f32, 1.5f32);
+    #assert sd_nb2.status == InklingLoopStatus.ok && sd_nb2.drafter_mode == INKLING_DFLASH_MODE_DSPARK && sd_nb2.block_size == 2 && sd_nb2.draft_budget == 1;
+    sd_c2_nb7 := inkling_dflash_select_drafter(2, 7, true, true, 4.0f32, 3.0f32);
+    #assert sd_c2_nb7.status == InklingLoopStatus.ok && sd_c2_nb7.drafter_mode == INKLING_DFLASH_MODE_NONE && sd_c2_nb7.draft_budget == 0;
+    sd_c3 := inkling_dflash_select_drafter(3, 32, true, true, 32.0f32, 32.0f32);
+    #assert sd_c3.status == InklingLoopStatus.ok && sd_c3.drafter_mode == INKLING_DFLASH_MODE_NONE && sd_c3.block_size == 1 && sd_c3.draft_budget == 0;
+    sd_c32 := inkling_dflash_select_drafter(32, 1, true, true, 5.0f32, 5.0f32);
+    #assert sd_c32.status == InklingLoopStatus.ok && sd_c32.drafter_mode == INKLING_DFLASH_MODE_NONE;
+    sd_nb1 := inkling_dflash_select_drafter(1, 1, true, true, 5.0f32, 5.0f32);
+    #assert sd_nb1.status == InklingLoopStatus.ok && sd_nb1.drafter_mode == INKLING_DFLASH_MODE_NONE && sd_nb1.draft_budget == 0;
+
+    #assert inkling_dflash_select_drafter(0, 16, true, true, 2.0f32, 2.0f32).status == InklingLoopStatus.limit;
+    #assert inkling_dflash_select_drafter(33, 16, true, true, 2.0f32, 2.0f32).status == InklingLoopStatus.limit;
+    #assert inkling_dflash_select_drafter(1, 0, true, true, 2.0f32, 2.0f32).status == InklingLoopStatus.limit;
+    #assert inkling_dflash_select_drafter(1, 33, true, true, 2.0f32, 2.0f32).status == InklingLoopStatus.limit;
+    #assert inkling_dflash_select_drafter(1, 16, true, true, -0.1f32, 2.0f32).status == InklingLoopStatus.shape;
+    #assert inkling_dflash_select_drafter(1, 16, true, true, 32.1f32, 2.0f32).status == InklingLoopStatus.shape;
+    #assert inkling_dflash_select_drafter(1, 16, true, true, nan32, 2.0f32).status == InklingLoopStatus.shape;
+    #assert inkling_dflash_select_drafter(1, 16, true, true, 2.0f32, -0.1f32).status == InklingLoopStatus.shape;
+    #assert inkling_dflash_select_drafter(1, 16, true, true, 2.0f32, 32.1f32).status == InklingLoopStatus.shape;
+    #assert inkling_dflash_select_drafter(1, 16, true, true, 2.0f32, nan32).status == InklingLoopStatus.shape;
+}
+
+#forall "RC-10D hybrid AST N-gram -> DFlash clamping preserves exact prefix bijection and mask partition" seed: 0..<32 {
+    bs := 8 + (seed % 9);
+    ng_cnt := seed % 18;
+    ng: [18] s32;
+    for i: 0..<18 { ng[i] = cast(s32) (10 + i * 3 + (seed % 5)); }
+    p := inkling_dflash_plan_ngram_hybrid(bs, 1024, 7, ng_cnt, ng[..]);
+    #assert p.status == InklingLoopStatus.ok && p.block_size == bs;
+    #assert p.clamped_ngram_count + p.dflash_fill_count == bs - 1;
+    #assert p.dflash_start_slot == p.clamped_ngram_count;
+    #assert p.bypass_dflash == (p.dflash_fill_count == 0);
+    #assert p.input_tokens[0] == 7 && (p.clamped_slot_mask & 1) == 1;
+    for j: 1..<bs {
+        bit := (p.clamped_slot_mask >> cast(u32) j) & 1;
+        if j <= p.clamped_ngram_count {
+            #assert bit == 1 && p.input_tokens[j] == ng[j - 1];
+        } else {
+            #assert bit == 0 && p.input_tokens[j] == -1;
+        }
+    }
+}

@@ -314,3 +314,38 @@ Measured with `POST /v1/chat/completions` `"prediction": {"type": "content", "co
 | **Apple M5 Max (`Metal 4`, `--moe-compact q2s4`, target `>= 220 tok/s`)** | `60.70 tok/s` | `241.25 tok/s` | **`272.78 tok/s`** (`4.49x`) | **`361.21 tok/s`** (`5.95x`) | `507` (`+0`) | **`EXACT` (`d1fc9c814667`)** |
 
 *\*Note: Both Blackwell `sm_120a` (`IQ4_NL` -> `MXFP8` + `NVFP4`) and Apple M5 Max (`Metal 4` `Q2S4` compact MoE) converge to the exact same `320`-token SHA-256 (`d1fc9c814667`).*
+
+---
+
+## 9. RC-10D (`psionic#1259`): Parallel `Inkling-2-Mini-DFlash-B16` (`K = 8..16`) Block Drafter + Hybrid `AST N-Gram -> DFlash` Clamping
+
+### 9.1 Architecture & Archived GCS Checkpoint (`gs://openagentsgemini-psionic-ergo-us/inkling2-mini-dflash/`)
+
+- **5-Tap Recurrent Hidden-State Conditioning (`exec_slot = {5, 17, 29, 41, 47}`):** Captures prelude exit (`5`), Loop 1 exit (`17`), Loop 2 exit (`29`), Loop 3 exit (`41`), and coda exit (`47`) across `Inkling-2-Mini`'s `6 + 3x12 + 6 = 48` stream (`[5 x 2304 = 11,520] -> W_ctx: [2304, 11520]` + `tap_mix [5, 4]` + per-layer `dflare_norm`), feeding a `4`-layer (`d = 2304, I = 9216, 24Q / 8KV, head_dim = 128`, QK-norm + NeoX RoPE + SwiGLU, 2-tier block attention + rank-`256` token-conditioned refiner) parallel `DFlash` (`B = 8..16`, `K = 7..15`) drafter sharing the target model's frozen `tok_embd` and `output` LM head (`16`-row swizzled `MXFP8` on `sm_120a`).
+- **On-Policy Teacher Rollout & Block-Parallel Training (`0` Benchmark Overlap):** Trained on `31,784` on-policy positions across `96` greenfield rollouts (`C11`, `TypeScript`/Effect, `Rust`, `Python`, `Coax`, SQL, unit tests, `<think>` chains, and tool-call JSON/XML — zero overlap with benchmark prompts) with full-rank Cholesky context-KV alignment (`val_kv_rel_mse = 0.09833`) + joint `B in {8, 12, 16}` block-parallel cross-entropy / soft-KL (`w_k = exp(-k / tau)`), reaching held-out `best_val_accept_len = 3.2552` (`top1_k1 = 0.7839, top1_k2 = 0.6224, top1_k4 = 0.4766, top1_k8 = 0.2370`).
+- **Archived Artifacts & SHA-256 (`gs://openagentsgemini-psionic-ergo-us/inkling2-mini-dflash/`):**
+  - `Inkling-2-Mini-DFlash-B16.safetensors` (`811,854,504 B`): `65884014038173315fd27df7306664bb399c71b68a772ce6f8324f948a3ed608`
+  - `Inkling-2-Mini-DFlash-B16.gguf` (`863,066,656 B`): `8dcef0b69105335af7972d38a7cfb8c0611184a00fd07a071cc5f4a360a28f6e`
+  - `config.json`: `b9350758f591e718eb1a8a6c3673f7a6dab79d4ae0044cdf8e4d7bf4c338bd88`
+  - `training_metrics.json`: `5bf3c3feaf76dfd2251f45ac5fabbe76a3a5bce68efc96b01725399b62751f4d`
+
+### 9.2 `#authority` Hybrid Clamping, `ptxas` Spill Audit & Standalone CUDA Graph Draft Latency
+
+- **`#authority` Verification (`psionic/lib/inkling-loop.coax`):** `inkling_dflash_admit_config`, `inkling_dflash_plan_ngram_hybrid`, `inkling_dflash_select_drafter` — `14/14` `#test`/`#forall` passed; `coax mutate --changed origin/main` -> **`187 mutants, 181 killed, 0 survived, 6 marked equivalent`**.
+- **Zero-Spill `ptxas` Audit (`sm_90a` & `sm_120a`):** `196` kernels verified with **`0 B` stack frame, `0 B` spill stores, `0 B` spill loads** across both `sm_90a` and `sm_120a`.
+- **Sanitizer Parity (`-Wall -Wextra -Werror`, plain `-O2` & `-fsanitize=address,undefined`):** `inkling_rc10_l2_varloop_test` **PASS** on both Apple M5 Max (`Metal 4`) and NVIDIA RTX PRO 6000 Blackwell (`CUDA 12.8`, `20/20` exact `DFlash-B16` + hybrid N-gram GPU parity).
+- **Standalone Single-Graph `DFlash` Draft Pass Latency (`RTX PRO 6000 Blackwell`, `AMD SEV + NVIDIA CC: ON`, gate `<= 2.500 ms`):**
+  - `B = 8 (K = 7)`: **`2.227 ms/round`** (`PASS`)
+  - `B = 12 (K = 11)`: **`2.442 ms/round`** (`PASS`)
+  - `B = 16 (K = 15)`: **`2.391 ms/round`** (`PASS`)
+
+### 9.3 Live `batch = 1` HTTP SSE Decode on Confidential Blackwell (`#1259` Closed, `100%` Exact SHA-256 Parity)
+
+Measured on ephemeral `g4-standard-48` `oa-goal-rc10d` (`AMD SEV + NVIDIA CC: ON`, `psionic-inkling-serve --varloop-lossless --dflash Inkling-2-Mini-DFlash-B16.safetensors --max-slots 1 --ctx 4096`, `psionic_rc10_graph_recapture_stalls_total = 0`, `psionic_rc10_dflash_rounds_total = 132`, `psionic_rc10_dflash_drafted_total = 933`, `psionic_rc10_dflash_accepted_total = 452`, `psionic_rc10_dflash_avg_accept_len = 3.4242` overall / `3.8077` unconstrained):
+
+| Workload (`batch = 1`, `AMD SEV + NVIDIA CC: ON`) | Tokens | `08e722eb` Baseline | `#1261` `DSpark` Tree | `INK_NO_SPEC=1` Oracle | **`DFlash-B16` `--zdr` (Pass 1)** | **`DFlash-B16` Warm** | Speedup vs `08e722eb` | Greedy SHA-256 Parity |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **1. Cold Novel C11 (`no-think`, gate `>= 280 tok/s`)** | `256` | `124.7 tok/s` | `248.37 tok/s` | `154.48 tok/s` | **`282.55 tok/s`** (`232.56` E2E) | **`283.65 tok/s`** | **`2.28x` (`+127.5%`)** | **`EXACT` (`0855a31ffa36`)** |
+| **2. Cold Novel TypeScript + `<think>` (gate `>= 220 tok/s`)** | `384` | `92.3 tok/s` | `392.39 tok/s` | `148.74 tok/s` | **`388.69 tok/s`** (`333.26` E2E) | **`392.36 tok/s`** | **`4.25x` (`+325.1%`)** | **`EXACT` (`52123996d013`)** |
+| **3. Cold IDE AST Patch (Turn 1 / `+ prediction`)** | `320` | `411.4 tok/s` | `677.44 tok/s` | `138.98 tok/s` | **`632.53 tok/s`** (`743.72` w/ `prediction`) | **`632.69 tok/s`** | **`1.81x` (`+80.8%` w/ `prediction`)** | **`EXACT` (`d1fc9c814667`)** |
+| **4. Warm Multi-Turn Pass 2 (`nb=32` hybrid bypass)** | `256` | `686.9 tok/s` | `828.56 tok/s` | `154.48 tok/s` | — | **`857.78 tok/s`** | **`1.25x` (`+24.9%`)** | **`EXACT` (`0855a31ffa36`)** |

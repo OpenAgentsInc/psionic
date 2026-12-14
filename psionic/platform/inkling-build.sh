@@ -1843,6 +1843,247 @@ kernel void ink_dspark_logits_topk3_s2(constant ink_args_dspark_logits_topk3_s2 
   }
 }
 
+// ============================================================================
+// RC-10D (psionic#1259): Metal 4 5-Tap Parallel DFlash (B = 8..16, K = 7..15)
+// ============================================================================
+
+static inline float ink_bf16(uint16_t u) { return as_type<float>((uint32_t)u << 16u); }
+static inline uint16_t ink_f32_bf16(float f) {
+  uint32_t u = as_type<uint32_t>(f);
+  return (uint16_t)((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+struct ink_args_dflash_taps_unit_norm {
+  int64_t coax_items;
+  int64_t l_stride_nb;
+  int64_t l_d;
+  float   l_eps; uint8_t coax_pad0[4];
+  coax_v_f32 l_taps;
+  coax_v_u16 l_cat_bf16;
+};
+
+kernel void ink_dflash_taps_unit_norm(constant ink_args_dflash_taps_unit_norm &a [[buffer(0)]],
+    device atomic_uint *coax_errors [[buffer(1)]],
+    uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]]) {
+  (void)coax_errors;
+  if (tpg != 256u || (int64_t)tgid >= a.coax_items || a.l_d <= 0) return;
+  (void)a.l_eps;
+  int64_t tok = (int64_t)tgid / 5, tap = (int64_t)tgid % 5;
+  int64_t sb = (tap * a.l_stride_nb + tok) * a.l_d, db = (tok * 5 + tap) * a.l_d;
+  for (int64_t i = (int64_t)tid; i < a.l_d; i += 256) a.l_cat_bf16.data[db + i] = ink_f32_bf16(a.l_taps.data[sb + i]);
+}
+
+struct ink_args_dflash_rmsn_bf16 {
+  int64_t coax_items;
+  int64_t l_d;
+  float   l_eps; uint8_t coax_pad0[4];
+  coax_v_f32 l_x;
+  coax_v_u16 l_w_bf16;
+  coax_v_u16 l_out_bf16;
+};
+
+kernel void ink_dflash_rmsn_bf16(constant ink_args_dflash_rmsn_bf16 &a [[buffer(0)]],
+    device atomic_uint *coax_errors [[buffer(1)]],
+    uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]]) {
+  (void)coax_errors;
+  if (tpg != 256u || (int64_t)tgid >= a.coax_items || a.l_d <= 0) return;
+  threadgroup float tg_ss[8];
+  int64_t b = (int64_t)tgid * a.l_d;
+  float ss = 0.0f;
+  for (int64_t i = (int64_t)tid; i < a.l_d; i += 256) { float v = a.l_x.data[b + i]; ss = fma(v, v, ss); }
+  ss = simd_sum(ss);
+  if ((tid & 31u) == 0u) tg_ss[tid >> 5u] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = tg_ss[0] + tg_ss[1] + tg_ss[2] + tg_ss[3] + tg_ss[4] + tg_ss[5] + tg_ss[6] + tg_ss[7];
+  float inv = rsqrt(tot / (float)a.l_d + a.l_eps);
+  for (int64_t i = (int64_t)tid; i < a.l_d; i += 256) {
+    a.l_out_bf16.data[b + i] = ink_f32_bf16(a.l_x.data[b + i] * inv * ink_bf16(a.l_w_bf16.data[i]));
+  }
+}
+
+struct ink_args_dflash_block_prep_nb16 {
+  int64_t coax_items;
+  int64_t l_d;
+  int64_t l_cmask;
+  float   l_eps; uint8_t coax_pad0[4];
+  coax_v_f32 l_clamp_embs;
+  coax_v_u16 l_slot_mask_bf16;
+  coax_v_u16 l_ln0_bf16;
+  coax_v_f32 l_res_out;
+  coax_v_u16 l_out_bf16;
+};
+
+kernel void ink_dflash_block_prep_nb16(constant ink_args_dflash_block_prep_nb16 &a [[buffer(0)]],
+    device atomic_uint *coax_errors [[buffer(1)]],
+    uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]]) {
+  (void)coax_errors;
+  if (tpg != 256u || (int64_t)tgid >= a.coax_items || a.l_d <= 0) return;
+  threadgroup float tg_ss[8];
+  int64_t b = (int64_t)tgid * a.l_d;
+  bool is_cl = (((uint32_t)a.l_cmask >> tgid) & 1u) != 0u;
+  float ss = 0.0f;
+  for (int64_t i = (int64_t)tid; i < a.l_d; i += 256) {
+    float v = is_cl ? a.l_clamp_embs.data[b + i] : ink_bf16(a.l_slot_mask_bf16.data[b + i]);
+    a.l_res_out.data[b + i] = v;
+    ss = fma(v, v, ss);
+  }
+  ss = simd_sum(ss);
+  if ((tid & 31u) == 0u) tg_ss[tid >> 5u] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = tg_ss[0] + tg_ss[1] + tg_ss[2] + tg_ss[3] + tg_ss[4] + tg_ss[5] + tg_ss[6] + tg_ss[7];
+  float inv = rsqrt(tot / (float)a.l_d + a.l_eps);
+  for (int64_t i = (int64_t)tid; i < a.l_d; i += 256) {
+    a.l_out_bf16.data[b + i] = ink_f32_bf16(a.l_res_out.data[b + i] * inv * ink_bf16(a.l_ln0_bf16.data[i]));
+  }
+}
+
+struct ink_args_dflash_qkv_rope_attn_nb16 {
+  int64_t coax_items;
+  int64_t l_pos0;
+  int64_t l_B;
+  int64_t l_kv_cap;
+  int64_t l_is_swa;
+  int64_t l_swa;
+  float   l_eps; uint8_t coax_pad0[4];
+  coax_v_f32 l_q_raw;
+  coax_v_f32 l_k_raw;
+  coax_v_f32 l_v_raw;
+  coax_v_u16 l_qn_bf16;
+  coax_v_u16 l_kn_bf16;
+  coax_v_f32 l_inv_freq;
+  coax_v_u16 l_k_cache;
+  coax_v_u16 l_v_cache;
+  coax_v_u16 l_out_bf16;
+};
+
+kernel void ink_dflash_qkv_rope_attn_nb16(constant ink_args_dflash_qkv_rope_attn_nb16 &a [[buffer(0)]],
+    device atomic_uint *coax_errors [[buffer(1)]],
+    uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]]) {
+  (void)coax_errors;
+  if (tpg != 256u || (int64_t)tgid >= a.coax_items || a.l_B <= 0 || a.l_B > 16) return;
+  threadgroup float tk0[512], tk1[512], tk2[512], tk3[512];
+  threadgroup float tv0[512], tv1[512], tv2[512], tv3[512];
+  int64_t h = (int64_t)tgid, kh = h / 3;
+  uint warp = tid >> 5u, lane = tid & 31u;
+  uint d0 = lane, d1 = lane + 32u, d2 = lane + 64u, d3 = lane + 96u;
+  float scale = 0.0883883476f;
+  for (int64_t t = (int64_t)warp; t < a.l_B; t += 8) {
+    float pos = (float)(a.l_pos0 + t);
+    float a0 = pos * a.l_inv_freq.data[d0], c0 = cos(a0), s0 = sin(a0);
+    float a1 = pos * a.l_inv_freq.data[d1], c1 = cos(a1), s1 = sin(a1);
+    int64_t kb = t * 1024 + kh * 128;
+    float k0 = a.l_k_raw.data[kb + d0], k1 = a.l_k_raw.data[kb + d1], k2 = a.l_k_raw.data[kb + d2], k3 = a.l_k_raw.data[kb + d3];
+    float ki = rsqrt(simd_sum(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3) * (1.0f / 128.0f) + a.l_eps);
+    k0 *= ki * ink_bf16(a.l_kn_bf16.data[d0]); k1 *= ki * ink_bf16(a.l_kn_bf16.data[d1]);
+    k2 *= ki * ink_bf16(a.l_kn_bf16.data[d2]); k3 *= ki * ink_bf16(a.l_kn_bf16.data[d3]);
+    uint bs = (uint)t * 32u + lane;
+    tk0[bs] = k0 * c0 - k2 * s0; tk2[bs] = k2 * c0 + k0 * s0;
+    tk1[bs] = k1 * c1 - k3 * s1; tk3[bs] = k3 * c1 + k1 * s1;
+    tv0[bs] = a.l_v_raw.data[kb + d0]; tv1[bs] = a.l_v_raw.data[kb + d1];
+    tv2[bs] = a.l_v_raw.data[kb + d2]; tv3[bs] = a.l_v_raw.data[kb + d3];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  int64_t k_start = (a.l_is_swa != 0 && a.l_pos0 > a.l_swa) ? (a.l_pos0 - a.l_swa) : 0;
+  for (int64_t t = (int64_t)warp; t < a.l_B; t += 8) {
+    float pos = (float)(a.l_pos0 + t);
+    float a0 = pos * a.l_inv_freq.data[d0], c0 = cos(a0), s0 = sin(a0);
+    float a1 = pos * a.l_inv_freq.data[d1], c1 = cos(a1), s1 = sin(a1);
+    int64_t qb = t * 3072 + h * 128;
+    float r0 = a.l_q_raw.data[qb + d0], r1 = a.l_q_raw.data[qb + d1], r2 = a.l_q_raw.data[qb + d2], r3 = a.l_q_raw.data[qb + d3];
+    float qi = rsqrt(simd_sum(r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3) * (1.0f / 128.0f) + a.l_eps);
+    r0 *= qi * ink_bf16(a.l_qn_bf16.data[d0]); r1 *= qi * ink_bf16(a.l_qn_bf16.data[d1]);
+    r2 *= qi * ink_bf16(a.l_qn_bf16.data[d2]); r3 *= qi * ink_bf16(a.l_qn_bf16.data[d3]);
+    float q0 = (r0 * c0 - r2 * s0) * scale, q2 = (r2 * c0 + r0 * s0) * scale;
+    float q1 = (r1 * c1 - r3 * s1) * scale, q3 = (r3 * c1 + r1 * s1) * scale;
+    float m = -1.0e30f, lsum = 0.0f, o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    for (int64_t kp = k_start; kp < a.l_pos0; kp++) {
+      int64_t sl = (a.l_is_swa != 0) ? (kp % a.l_kv_cap) : kp;
+      int64_t cb = sl * 1024 + kh * 128;
+      float sc = simd_sum(q0 * ink_bf16(a.l_k_cache.data[cb + d0]) + q1 * ink_bf16(a.l_k_cache.data[cb + d1]) +
+                          q2 * ink_bf16(a.l_k_cache.data[cb + d2]) + q3 * ink_bf16(a.l_k_cache.data[cb + d3]));
+      float mn = max(m, sc), al = (lsum > 0.0f) ? exp(m - mn) : 0.0f, wt = exp(sc - mn);
+      m = mn; lsum = lsum * al + wt;
+      o0 = o0 * al + wt * ink_bf16(a.l_v_cache.data[cb + d0]); o1 = o1 * al + wt * ink_bf16(a.l_v_cache.data[cb + d1]);
+      o2 = o2 * al + wt * ink_bf16(a.l_v_cache.data[cb + d2]); o3 = o3 * al + wt * ink_bf16(a.l_v_cache.data[cb + d3]);
+    }
+    int64_t bi_lim = (t < 8 && a.l_B > 8) ? 8 : a.l_B;
+    for (int64_t bi = 0; bi < bi_lim; bi++) {
+      uint bs = (uint)bi * 32u + lane;
+      float sc = simd_sum(q0 * tk0[bs] + q1 * tk1[bs] + q2 * tk2[bs] + q3 * tk3[bs]);
+      float mn = max(m, sc), al = (lsum > 0.0f) ? exp(m - mn) : 0.0f, wt = exp(sc - mn);
+      m = mn; lsum = lsum * al + wt;
+      o0 = o0 * al + wt * tv0[bs]; o1 = o1 * al + wt * tv1[bs];
+      o2 = o2 * al + wt * tv2[bs]; o3 = o3 * al + wt * tv3[bs];
+    }
+    float inv_l = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
+    a.l_out_bf16.data[qb + d0] = ink_f32_bf16(o0 * inv_l); a.l_out_bf16.data[qb + d1] = ink_f32_bf16(o1 * inv_l);
+    a.l_out_bf16.data[qb + d2] = ink_f32_bf16(o2 * inv_l); a.l_out_bf16.data[qb + d3] = ink_f32_bf16(o3 * inv_l);
+  }
+}
+
+struct ink_args_dflash_topk_s1 {
+  int64_t coax_items;
+  int64_t l_nv;
+  int64_t l_has_ref;
+  float   l_cap; uint8_t coax_pad0[4];
+  coax_v_f32 l_base;
+  coax_v_f32 l_fold_b;
+  coax_v_f32 l_out_m2;
+  coax_v_u32 l_out_i2;
+  coax_v_f32 l_out_ms;
+};
+
+kernel void ink_dflash_topk_s1(constant ink_args_dflash_topk_s1 &a [[buffer(0)]],
+    device atomic_uint *coax_errors [[buffer(1)]],
+    uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]]) {
+  (void)coax_errors;
+  if (tpg != 256u || (int64_t)tgid >= a.coax_items || a.l_nv <= 0) return;
+  threadgroup float tg_m1[256], tg_m2[256], tg_smx[256], tg_ss[256];
+  threadgroup uint32_t tg_i1[256], tg_i2[256];
+  int64_t slot = (int64_t)tgid >> 6, chunk = (int64_t)tgid & 63;
+  int64_t csz = (a.l_nv + 63) >> 6, lo = chunk * csz, hi = min(lo + csz, a.l_nv);
+  float m1 = -1.0e30f, m2 = -1.0e30f, smx = -1.0e30f, ssum = 0.0f;
+  uint32_t i1 = 0xFFFFFFFFu, i2 = 0xFFFFFFFFu;
+  int64_t b_off = slot * a.l_nv;
+  for (int64_t j = lo + (int64_t)tid; j < hi; j += 256) {
+    float raw = a.l_base.data[b_off + j] + ((a.l_has_ref != 0) ? a.l_fold_b.data[j] : 0.0f);
+    if (raw > m1) { m2 = m1; i2 = i1; m1 = raw; i1 = (uint32_t)j; }
+    else if (raw > m2) { m2 = raw; i2 = (uint32_t)j; }
+    float sc = (a.l_cap > 0.0f) ? (a.l_cap * tanh(raw / a.l_cap)) : raw;
+    float nmx = max(smx, sc);
+    ssum = ((ssum > 0.0f) ? (ssum * exp(smx - nmx)) : 0.0f) + exp(sc - nmx);
+    smx = nmx;
+  }
+  tg_m1[tid] = m1; tg_m2[tid] = m2; tg_i1[tid] = i1; tg_i2[tid] = i2; tg_smx[tid] = smx; tg_ss[tid] = ssum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float gm1 = -1.0e30f, gm2 = -1.0e30f, gmx = -1.0e30f, gss = 0.0f;
+    uint32_t gi1 = 0xFFFFFFFFu, gi2 = 0xFFFFFFFFu;
+    for (int t = 0; t < 256; t++) {
+      if (tg_ss[t] > 0.0f) gmx = max(gmx, tg_smx[t]);
+      uint32_t c1 = tg_i1[t], c2 = tg_i2[t]; float v1 = tg_m1[t], v2 = tg_m2[t];
+      if (c1 != 0xFFFFFFFFu && c1 != gi1 && c1 != gi2) {
+        if (v1 > gm1 || (v1 == gm1 && c1 < gi1)) { gm2 = gm1; gi2 = gi1; gm1 = v1; gi1 = c1; }
+        else if (v1 > gm2 || (v1 == gm2 && c1 < gi2)) { gm2 = v1; gi2 = c1; }
+      }
+      if (c2 != 0xFFFFFFFFu && c2 != gi1 && c2 != gi2) {
+        if (v2 > gm1 || (v2 == gm1 && c2 < gi1)) { gm2 = gm1; gi2 = gi1; gm1 = v2; gi1 = c2; }
+        else if (v2 > gm2 || (v2 == gm2 && c2 < gi2)) { gm2 = v2; gi2 = c2; }
+      }
+    }
+    for (int t = 0; t < 256; t++) if (tg_ss[t] > 0.0f) gss += tg_ss[t] * exp(tg_smx[t] - gmx);
+    int64_t ob = (int64_t)tgid * 2;
+    a.l_out_m2.data[ob] = gm1; a.l_out_m2.data[ob + 1] = gm2;
+    a.l_out_i2.data[ob] = gi1; a.l_out_i2.data[ob + 1] = gi2;
+    a.l_out_ms.data[ob] = gmx; a.l_out_ms.data[ob + 1] = gss;
+  }
+}
+
 INK_METAL4_COMPACT_MOE_EOF
 
 # Validate the emitted Metal kernel source at build time whenever the macOS Metal toolchain is installed,
